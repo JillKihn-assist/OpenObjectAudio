@@ -1,0 +1,105 @@
+# E-AC-3 / JOC 载体边界
+
+本模块提供 libooa 的首个格式专用载体实现。C++ 接口处于内部草案阶段；通用场景模型、时间线与宿主 ABI 单独定义。
+
+## 标准依据
+
+- [ETSI TS 102 366 V1.4.1（2017）](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf)：E.1.2 定义同步帧语法，E.1.3.1 定义字段语义，F.1/F.2 定义 ISO BMFF 中的字节序与 sample 组合。
+- [ETSI TS 102 366 V1.2.1（2008）](https://www.etsi.org/deliver/etsi_TS/102300_102399/102366/01.02.01_60/ts_102366v010201p.pdf)：E.1.3.1.4、E.1.3.1.5 定义历史低采样率语法。
+- [Dolby：Dolby Digital Plus in Transport Streams](https://dolby.my.site.com/professionalsupport/s/article/An-overview-of-Dolby-Digital-Plus-in-Transport-Streams)：说明同步字与 AC-3 / E-AC-3 的 `bsid` 区分。
+- [FFmpeg 8.0 的官方解析器文档](https://www.ffmpeg.org/doxygen/8.0/ac3__parser_8c_source.html)：用作历史采样率字段的兼容性核对；实现来自上述公开规范。
+
+## 已实现范围
+
+| 层次 | 当前行为 |
+| --- | --- |
+| 位读取 | MSB-first，单次读取 0～64 bit，支持跳过与字节对齐；失败保留游标和输出值 |
+| 固定帧头 | 解析同步字到 `bsid` 的 45 bit 前缀，需要 6 个输入字节 |
+| 帧长度 | `frmsiz` 推导完整同步帧字节数；验证前缀与尾部 CRC 所需的最低空间 |
+| 类型 | 独立子流、依赖子流、由 AC-3 转换的独立子流 |
+| 格式识别 | 接受 `bsid` 11～16；其他值返回明确的格式支持错误 |
+| 采样率 | 48、44.1、32 kHz，以及 2008 版定义的 24、22.05、16 kHz |
+| 块数量 | 全采样率支持 1、2、3、6 blocks；历史低采样率固定 6 blocks |
+| 声道相关前缀 | 保留 `acmod` 与 `lfeon`；实际声道身份需要后续 BSI / channel map 解释 |
+| 字节序 | 大端与逐 16 bit 字交换；帧视图保留输入字节序 |
+| 连续分帧 | 从已知同步边界开始，严格按声明长度推进，返回借用的完整帧视图 |
+| 完整 sample | 核验子流顺序、固定前缀配置和各子流累计六块的分组结构 |
+
+2017 版将 `fscod = 3` 标为 reserved。库同时接受 2008 版明确规定的 `fscod2 = 0/1/2` 历史语法；`fscod2 = 3` 返回 `reserved_sample_rate`。采样率数值可以直接区分该历史分支。
+
+`sample_count()` 表示当前同步帧每条编码声道的时间长度。每块对应 256 个样本。依赖子流与其独立子流共享时间区间，求和时应依据子流组织关系。
+
+## 同步帧与访问单元
+
+`Eac3SyncframeReader` 读取单个同步帧。`inspect_eac3_access_unit` 接受调用方界定的一个完整 ISO BMFF E-AC-3 sample；此层的访问单元按 ETSI Annex F.2 包含每条子流六块音频，时长为 1536 / sample_rate 秒。
+
+检查器要求每个时间组从独立子流 0 开始，独立 ID 递增。每个独立子流后面的依赖子流 ID 从 0 递增。类型 2 子流独立解码，其后接依赖子流时返回 `invalid_substream_order`。同一时间组的所有子流须有相同采样率和块数；时间组之间保留子流数量、顺序、类型、`bsid`、`acmod`、`lfeon` 与采样率。不同时间组允许采用不同块数和帧长，例如 1 + 2 + 3 块构成一个完整 sample。
+
+检查器使用有界栈存储，覆盖最多 8 条独立子流、每条最多 8 条依赖子流。该格式的分组规则集中在 `eac3_access_unit` 模块，供上层将时间和流身份转换为通用表示。
+
+## 输入、所有权与错误
+
+所有解析入口接受 `std::span<const std::uint8_t>`，调用期间输入须有效。`BitReader`、`Eac3SyncframeReader` 和返回的帧视图借用输入；拥有者须保证其生命周期和内容稳定。解析过程使用固定栈空间，保持无分配、无 I/O、无异常抛出。
+
+`parse_eac3_syncframe_header` 只要求前缀可读。其成功结果可以用于提前获取帧长；完整载荷由 `Eac3SyncframeReader` 检查是否到齐。
+
+| 结果 | 含义 |
+| --- | --- |
+| `end_of_input` | 帧读取器恰好到达输入末尾 |
+| `truncated_header` | 输入不足 6 字节 |
+| `invalid_syncword` | 当前边界的同步字错误 |
+| `unsupported_bitstream_id` | 固定位置上的 `bsid` 超出当前 E-AC-3 范围，包含 AC-3 和保留值 |
+| `reserved_stream_type` | 保留的类型 3 |
+| `reserved_sample_rate` | 历史语法中的保留 `fscod2` 值 |
+| `invalid_frame_size` | 声明长度容纳不了已解析前缀与尾部 CRC |
+| `truncated_frame` | 完整前缀声明的帧长超过剩余输入 |
+| `invalid_substream_order` | sample 子流起点、顺序或依赖关系错误 |
+| `inconsistent_substream_configuration` | sample 各时间组的前缀配置或子流集合有差异 |
+| `invalid_block_count` | 时间组块数有差异，或完整 sample 累计块数偏离六块 |
+
+错误结果的 `byte_offset` 指向发生问题的帧起点；缺少后续子流或音频块时指向输入末尾。错误时 `header`、`frame`、`info` 供值初始化使用，业务读取以 `error == none` 为前提。
+
+读取失败保留位置，调用方负责补齐数据或结束处理。宿主可以在已验证的同步边界构造新读取器完成 reset/seek。容器解复用、增量字节缓存和丢失同步后的恢复由各自上层负责。
+
+## 验证证据
+
+`tests/access_unit_tests.cpp` 包含纯内存行为测试：跨字节位读取、64 bit 值、读取失败的状态保留、前缀字段组合、历史采样率、所有 `bsid` 值、两种字节序、帧长上下界、每个前缀和帧截断点、载荷内同步字、混合帧长、子流分组及最大子流组合。
+
+2026-11-28 使用 FFmpeg 9.0.2 生成 9 组自写正弦信号：48 / 44.1 / 32 kHz，各含 mono / stereo / 5.1，合计 162 个真实编码同步帧。解析出的偏移、长度、采样率、块时长和声道模式与 ffprobe 对齐；ffprobe 解码帧均为 1536 个样本，FFmpeg 离线解码完成。逐 16 bit 字交换后的同一批 162 帧取得一致结果。44.1 kHz 语料包含相邻不同帧长。
+
+ffprobe 的裸流时长使用 `1/90000` 时间基。验证使用整数时间基和 `nb_samples`，保留量化差异。
+
+低采样率使用独立构造的头字段测试和改写前缀的分帧探针。FFmpeg 9.0.2 解码器报告 `Reduced sampling rate is not implemented`，因此该组证据覆盖字段和边界解析；真实低采样率 PCM 解码仍待验证。
+
+复现基础测试：
+
+```sh
+c++ -std=c++20 -Wall -Wextra -Wpedantic -Werror \
+  -fsanitize=address,undefined -fno-omit-frame-pointer -g \
+  -Iinclude src/bit_reader.cpp src/eac3_access_unit.cpp \
+  tests/access_unit_tests.cpp -o /tmp/ooa-carrier-tests
+/tmp/ooa-carrier-tests
+```
+
+生成一条自有双声道素材并比较实际帧边界：
+
+```sh
+ffmpeg -hide_banner -v error -y -f lavfi \
+  -i 'aevalsrc=0.125*sin(2*PI*317*t)|0.125*sin(2*PI*426*t):s=44100:d=0.65:c=stereo' \
+  -c:a eac3 -b:a 192k -f eac3 /tmp/ooa-synthetic.eac3
+/tmp/ooa-carrier-tests --inspect /tmp/ooa-synthetic.eac3
+ffprobe -v error -f eac3 -show_packets -show_streams \
+  -show_entries packet=pos,size,duration:stream=sample_rate,time_base \
+  -of json /tmp/ooa-synthetic.eac3
+ffprobe -v error -show_frames -show_entries frame=nb_samples \
+  -of json /tmp/ooa-synthetic.eac3
+ffmpeg -hide_banner -v error -i /tmp/ooa-synthetic.eac3 -f null -
+```
+
+`--inspect` 的 TSV 列依次为字节偏移、帧字节数、采样率、样本数、`acmod`、`lfeon`。生成和解码命令全程离线无声。测试语料为自写信号，下载的标准、外部音频与生成文件均留在仓库外。
+
+## 后续格式工作
+
+完整 BSI、CRC、压缩音频语法、基础 PCM 解码、EMDF、JOC、OAMD 和对象绑定属于后续实现与验收范围。当前成功结果只证明已检查的前缀、边界和分组属性；载荷保持待验证状态。
+
+`ec-3` 容器标签、扩展字段存在或字段非零仅提供载体信息。JOC 能力报告需要 payload 识别、重构结果与元数据绑定的独立证据。当前接口保留对象音频能力为未评估状态。

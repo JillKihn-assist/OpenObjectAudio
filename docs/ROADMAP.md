@@ -1,0 +1,212 @@
+# OpenObjectAudio 交付路线图
+
+文档版本：0.2 · 核对日期：2026-11-28
+
+路线图以可测结果划分阶段。每个阶段交付代码、可复现测试、能力清单和公开文档；阶段通过仅覆盖其明确列出的 profile 与行为。架构及公共接口见 [ARCHITECTURE.md](ARCHITECTURE.md) 和 [API_DESIGN.md](API_DESIGN.md)，证据层级见 [VALIDATION.md](VALIDATION.md)。
+
+## 1. 交付顺序与依赖
+
+```mermaid
+flowchart TD
+    M0[M0 职责和验证基线] --> M1[M1 流式载体与基础 PCM]
+    M0 --> M2[M2 SceneFrame 与已知场景渲染]
+    M1 --> M3[M3 JOC 与 OAMD 工具实现]
+    M3 --> M4[M4 绑定及语义完整性]
+    M2 --> M4
+    M4 --> M5[M5 libooa 与 CLI 的有限范围预览]
+    M5 --> M6[M6 C ABI 1 与首个稳定 profile]
+    M6 --> A[逐个新格式适配器]
+```
+
+M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要真实绑定证据和 M2 的 renderer。新格式可以先开展规范与依赖调查，生产支持依照同样门槛逐项进入。
+
+## 2. 当前基线
+
+| 部分 | 当前状态 | 已界定边界 |
+| --- | --- | --- |
+| C++20 核心约束 | 已建立 | UI、设备、播放器与核心分离 |
+| bit reader / E-AC-3 前缀与 AU 检查 | 内部原型 | 固定前缀、帧长、子流分组；完整 BSI/CRC/PCM 待实现 |
+| scene / speaker geometry | 内部原型 | 合成单声道对象轨迹、物理几何、真实身份排列；流式 frame 和 renderer 待实现 |
+| 语料登记与验证 | 离线工具 | 本地文件来源、许可声明、大小和哈希；格式正确性单独验证 |
+| 基础解码后端 | 固定版本评估 | FFmpeg 9.0.2 增益与 reset 已有针对性探针；生产构建与完整输入域待验收 |
+| JOC / OAMD / semantic binding | 待实现 | 独立公开规范实现；外部项目测量仅作对照线索 |
+| C ABI / `ooa` CLI | 设计草案 | 生命周期、能力和输出语义稳定后实现、冻结 |
+
+所有构建/测试结果以对应版本的命令输出为准。上述原型说明功能边界，完整格式支持尚未进入发布范围。
+
+## 3. M0：架构和证据基线
+
+**产物**：模块职责、C ABI 草案、场景与时间模型、V1–V6 验证规范、来源/许可 manifest、内部原型。
+
+**验收**：
+
+- `ObjectId`、`SignalId`、PCM plane 与原作者 stem 的关系有独立定义。
+- 格式前缀解析、基础 PCM、重构、绑定和渲染分别报告状态。
+- C++ 原型与公开 ABI 承诺区分清楚，未知/不支持/损坏各有处理规则。
+- 依赖和语料身份可追溯，测试在离线文件/内存中执行。
+
+**当前缺口**：独立规范语义向量与真实profile语料矩阵需要建立；二者分别提供规范合同与实际兼容性证据。外部项目的unresolved状态保持为该项目的限制案例，OOA按公开规范和自身测试推进。
+
+## 4. M1：流式载体与基础 PCM
+
+**产物**：任意分块 framer、完整支持范围内的 BSI/EMDF 定界、固定基础 decoder 适配、真实 channel layout、增益记录、时间/trim/drain/reset 结果。
+
+首选评估 `libavcodec`，复用成熟基础解码。固定完整源码版本、构建选项和依赖闭包；参考实现和生产依赖分别登记。候选配置和已有问题见 [DECODER_INTEGRATION.md](DECODER_INTEGRATION.md)。
+
+M1首个实验核对EMDF在auxdata与audblk skipfld中的真实承载和后端导出位置。已有公开样本在skip field内携带非字节对齐EMDF，因此auxdata-only只构成明确受限能力。具体候选是为固定后端的现有语法入口添加受控payload导出hook；比较公开side-data能力、补丁维护面和有限补充解析，再决定生产路径。原始bit范围、归一payload及基础PCM须可独立核对，保持成熟后端拥有音频语法状态。固定9.0.2的多dependent能力缺口作为独立codec扩展任务：逐子流历史、add/replace与channel map分别验收。已测无dependent子集可先推进，额外拓扑先报告能力缺口。
+
+**验收**：
+
+| 任务 | 可观测门槛 |
+| --- | --- |
+| framing | 完整 AU、单字节、同步字拆分、固定种子随机分块产生同一 AU 序列；长度截断有确定位置 |
+| 子流/呈现 | 两个独立节目用可辨识信号分别选择，默认值和不存在选择有确定结果；所选dependent substream完整交付 |
+| EMDF | auxdata/skipfld按声明位置验证；非字节对齐源bit范围与归一payload一致；hook启用前后基础PCM一致 |
+| 配置边界 | 类型化pending描述足够创建renderer；config_id确认；EOF叠加backpressure、连续两次配置变化与重复finish可完成排空 |
+| PCM | 各路独立脉冲与音调的身份、数值、帧数与参考相符；源布局和后端输出排列有明确映射 |
+| 增益 | dialnorm、DRC、noise generation 等实际使用选项逐项覆盖，原始元数据与已应用状态一致 |
+| reset | 同配置新建实例与 reset 后重放一致；全部显式配置保持，压缩/滤波历史完全更新 |
+| 时间 | PTS/timebase映射、负preroll、分块和drain等价；同一码流的不同容器裁剪视图保留相同核心PCM，宿主最终长度分别正确 |
+| 后端边界 | 识别但不能解码的有效格式返回 unsupported，后端错误保留来源 |
+| 分发 | 对最终 binary 查询 license/configuration 并审查依赖；可复现生产构建完成 |
+
+已观察到的 reset 风险：候选 FFmpeg 的 flush 可将 `target_level` 和 `cons_noisegen` 重置。首期在工作线程重建 context，统一应用初始化配置；优化 flush 路径须有完整状态回归。现有普通 6 声道 probe 的通过范围限于该输入。
+
+历史 reduced-rate E-AC-3 的头可以被 parser 识别，而选定 decoder 可能拒绝基础解码。此类输入同时进入正向语法和负向能力测试。raw elementary stream 输出长度也单独于有效内容长度记录。
+
+**退出条件**：V1、V2、相关 V6 通过所声明矩阵。此时可交付基础声道工具，JOC 支持状态保持独立。
+
+## 5. M2：流式场景与已知输入的 renderer
+
+**产物**：不可变 SceneFrame、已验证信号绑定、起点状态及帧内更新、typed coordinates、显式 SpeakerLayout、工作线程 renderer、合成场景创建入口。
+
+固定libear组件的独立实验已验证极坐标直接声点对象（distance=1、extent/diffuse=0）与ADM loudspeaker-gain ramp。在48kHz短向量上，标准2/6/8/10声道布局对Python EAR完整ObjectRenderer的最大PCM误差为2.7939677e-8，分块差为0；其中标准10声道为4+5+0。5.1.2/7.1.2 top-side完成Python极坐标/时序组件对照，完整ObjectRenderer仍有custom layout准入限制。固定版本与组件范围见[rendering.md](rendering.md)。这些是后端实验结果，产品renderer、增量调度及完整生命周期继续由M2交付。
+
+**验收**：
+
+- 合成对象使用不同频率/时段标记，交换 ElementId 或 signal binding 能被检测。
+- bed、object 和 HOA 描述可独立保留；首个 renderer 明确列出可执行的类型及属性。
+- SceneFrame 随机切分保持位置、幅度和最终 PCM 连续；跨帧 ramp、同 sample 事件、停用/移除和空隙可重复。
+- OOA物理坐标、ADM cube/polar和OAMD anchoring分别测试；同一原生坐标与PCM在不同目标screen context下产生预期变化；source reference、nominal/actual几何分别入后端，缺失必要上下文有明确结果。
+- 2、6、8、10 通道为真实缓冲，逐路脉冲检测 side/rear、top-front/top-side、LFE；2→多声道及多声道→2 使用已声明策略。
+- renderer 能力检查真实属性组合；必需属性缺失导致 strict 失败，显式降级生成可核对的损失列表。
+- 内存随活跃元素和队列容量有界；持续播放长度增长保持稳态内存，持有额外帧的宿主内存另行统计。
+
+**退出条件**：已知场景的 V5 与 V6 通过；此阶段可发布明确子集的空间渲染能力，JOC 绑定尚待 M4。
+
+## 6. M3：JOC 重构和 OAMD 解析
+
+**产物**：按公开规范建立的JOC工具、QMF、OAMD原生模型、EMDF payload处理、incremental状态和诊断。实现保留条款到测试向量的映射。
+
+首个规范场景目标收敛为48kHz、1536-sample AU、单programme、JOC idx0/extension0、OAMD version0、dynamic-only、单位clipgain和稳定topology；先验证无LFE同序绑定，再加入单LFE及其slot/时间推导。bed/ISF、七路输入、非单位clipgain和额外扩展按可检测条件另行准入。矩阵下标文本问题、bed位序及clipgain施加位置分别保留独立验证任务。
+
+**验收**：
+
+| 领域 | 门槛 |
+| --- | --- |
+| 参数和工具 | 声明 profile 的频带、量化、稀疏/矩阵表示、参数复用与插值逐项通过独立向量 |
+| 数值 | QMF 分析/合成与独立公式或向量相符；误差预算在测试前固定 |
+| 原生 metadata | 语法、默认值、显式/继承属性、时间及未知元素边界正确，保留解释状态 |
+| 信号域 | 基础PCM增益/排列与JOC预期一致；重构signal可追溯到AU/行，LFEbypass独立；额外叠加基础呈现及误用基础PCM作bed的注入被检测 |
+| 时间 | 首帧、短块、跨 AU 参数、flush/drain、filter history 的位置与延迟明确 |
+| 失败 | 关键字段截断、真实不支持工具、损坏数据与资源上限各有独立测试 |
+
+可用原生信号和元数据分别导出诊断。工具功能与不同工具组合的覆盖分别报告。V3 通过保持在重构范围内。
+
+**退出条件**：范围明确的 V1/V3 和相关 V6 通过。输出仍可处于 binding unresolved；strict complete_scene 按状态拒绝。
+
+## 7. M4：身份绑定与完整语义
+
+**产物**：目标 profile 的 SignalId/ElementId 绑定规则、presentation/bed/LFE 关系、时间与 gain 关系、完整语义准入矩阵、明确的剩余缺口。
+
+**规范语义证据**：依据公开标准的对象essence/metadata合同、JOC重构索引、类别顺序、LFE bypass和时间规则建立逐条推导。用独立构造的可辨识参数/位流向量验证映射，显式覆盖LFE插入、bed位序及两对象交换；期望值由规范或独立计算产生。共享obj索引作为整体合同推导记录其依据与假设。
+
+**真实profile证据**：使用可追溯的节目和工具组合，记录实际语法、兼容策略与端到端输出。可取得的已知编码输入/编码记录或独立逐对象参考进一步增强交叉验证。Netflix Open Content的ADM主素材可提供场景来源，具体JOC配对与再分发条款按资产另行登记。[Netflix Open Content](https://opencontent.netflix.com/)
+
+**验收**：
+
+1. 交换两个对象的 PCM 行、交换 metadata 身份、偏移 metadata 时间均会导致检测失败。
+2. 对象数量、signal 数量和 bed/ISF/dynamic 分类由明确载体规则解释，每个输出信号具有来源和消费关系。
+3. 同一源对象跨帧绑定稳定；重构行数、元数据对象数和源编码 stem 数分别报告。
+4. size、zone、snap、screen、divergence、trim 等目标 profile 的必需属性全部消费，或作为 profile 限制明确排除并拒绝相应输入。
+5. dialnorm/DRC/object/mix gain 在正确阶段各应用一次，原始编码选项与输出处理记录一致。
+6. 分别记录独立规范向量、真实节目回归和可取得的外部参考比较；逐声道/运动误差阈值按相应信号和参考重复性预先校准。原作者stem恢复与厂商renderer等价属于另外的声明范围。
+
+外部解码器的对象数、非零高度和分支消融是有用的差分证据。绑定状态未验证的外部输出只进入诊断对照。ADM renderer 的一致性覆盖共同 ADM 语义；特定厂商 renderer 等价性采用独立证据声明。
+
+**退出条件**：complete_scene以目标规范profile的V4通过、对象PCM和必需metadata完整为门槛；complete_render另需目标renderer的V5通过。必需语义及映射边界均有独立向量覆盖。真实节目兼容与厂商renderer等价分别记录其证据状态；缺少外部参考时保留该项pending。M2的通用场景能力保持独立交付。
+
+## 8. M5：有限范围的 libooa 与 CLI 预览
+
+**产物**：C ABI 0.x、`ooa` CLI、安装/链接示例、能力与损失报告、至少两个消费者。建议消费者为离线 C 程序和独立 FFI 宿主；播放器接入随后验证其 transport。
+
+CLI 子命令按实际实现逐项提供：
+
+| 命令方向 | 输入/输出 | 发布条件 |
+| --- | --- | --- |
+| `capabilities` | 当前构建和后端能力，机器可读报告 | 能力查询与 API 一致 |
+| `inspect` | 结构、时间、profile、阶段与原生 metadata 报告 | 允许部分结果，报告明确已知程度 |
+| `decode --base` | 真实基础布局 PCM 和处理记录 | V2 通过 |
+| `decode --scene` | 流式 PCM 与场景数据 | V3/V4 通过所选 profile |
+| `render` | 带具体 speaker layout 的 PCM | 目标 renderer 语义与 V5 通过 |
+| `verify` | 版本、语料和预期结果的可复现校验报告 | 明确 reference 与误差配置 |
+
+命令的最终参数由实际数据格式和消费者验证后冻结。核心保留 I/O 中立性，容器读写优先采用成熟库。大型导出采用流式写入，格式选择与最小交换 schema 在实现前定稿。
+
+**验收**：C11编译/链接、FFI调用、输入接受计数、backpressure、immutable frame生命周期、异常与失败恢复、旧/新接口前缀及数组stride、重复旧尺寸输出、pending config ID和EOF组合、宿主trim求交、drain/reset/seek、工作线程性能与内存上限。
+
+首个播放器使用后台解码和后台渲染，音频回调只消费已准备 PCM。设备、插件效果链和实际扬声器测试作为宿主结果记录。OOA 的离线验证保持无声执行。
+
+## 9. M6：C ABI 1 与首个稳定 profile
+
+**产物**：稳定 C ABI、冻结的 supported profile 清单、可复现源码/二进制包、依赖许可与 notices、完整验证报告、迁移与支持政策。
+
+**稳定发布门槛**：
+
+- 指定 profile 的 V1–V6 全部通过；每个排除项对应确定的 unsupported 路径。
+- 所有公开方法的所有权、线程资格、状态推进和时间语义有实际消费者验证。
+- ASan/UBSan、解析 fuzz 与真实状态序列测试覆盖新增代码；已知崩溃/越界问题完成修复。
+- 长流、随机分块、频繁 reset/seek、真实多声道输出与资源上限测试通过。
+- 对比报告采用固定的参考版本、对齐/gain 规则、误差阈值和语料哈希，未覆盖工具组合公开列出。
+- 安装包中的库、头文件、ABI 和能力清单互相匹配，CI 能从公开源码与可用依赖重复构建。
+- 完整支持声明写明标准/profile/工具/布局范围；更广的 Atmos 品牌或全载体兼容声明需相应独立证明。
+
+实时 renderer 资格可以在稳定 ABI 之后单独发布。其门槛包含逐方法分配/锁/I/O 审计、固定最大容量、最坏观测耗时和分位数据、deadline miss/underrun 计数、目标 CPU/OS/编译配置。工作线程吞吐数据单独保留。
+
+## 10. 新格式准入
+
+每个新 adapter 在开始生产实现前提交一份简短的格式范围记录：具体标准版本与 profile、输入边界、参考依赖、许可/分发条件、可用语料、可观测真值、共享模型缺口及第一个消费者。
+
+| 方向 | 最小首个交付 | 额外验收重点 |
+| --- | --- | --- |
+| ADM/BW64 | 读取一个明确 profile，创建流式 SceneFrame | TrackUID 绑定、programme、block 时序、坐标、转换损失 |
+| IAMF | 一个明确版本/profile 的音频元素与 mix presentation | 子流/参数重构、trim、presentation gain、原生渲染语义 |
+| MPEG-H | 一个明确 transport/profile 的能力调查和可验证 decoder 接口 | channel/object/HOA、交互、loudness、依赖和分发资格 |
+| TrueHD 对象音频 | major-sync/presentation 与对象信号/metadata 接口 | 矩阵插值、ISF/OAMD、随机访问、语义绑定、renderer 缺口 |
+
+共享模型发生必要变化时先扩展当前有消费者的类型和测试。第三方动态插件 ABI 在出现独立分发需求后再评估。新格式的调查成功、基础解码成功和完整空间呈现成功分别进入支持矩阵。
+
+## 11. 全局验收矩阵
+
+| 主题 | 原型阶段 | 稳定发布阶段 |
+| --- | --- | --- |
+| 格式识别 | 已知头/字段与反例 | 完整已声明语法、关键工具及真实组合 |
+| 音频 | 合成基础/对象输入 | 独立参考、帧数/延迟/gain、真实节目与特征信号 |
+| 身份 | 独立规范向量与单/双对象可辨识信号 | bed/object/HOA、LFE/位序与presentation规则，交换故障注入及真实profile回归 |
+| 时间 | sample 边界、短轨迹 | rational 大时间轴、跨帧状态、seek/preroll/trim/tail |
+| 布局 | 2/6/8/10 独立缓冲 | 每个发布布局的方向、角色、升配/降混与空间属性 |
+| 流式 | 任意分块与有限队列 | 长流稳态内存、backpressure、失效 epoch、配置切换 |
+| 错误 | 截断/损坏/unsupported | 稳定诊断、恢复边界、资源上限与 fuzz 结果 |
+| ABI | 生命周期示例 | 两个消费者、旧二进制、各目标平台兼容 |
+| 发布 | 本地可复现报告 | 公开来源、许可清单、构建CI、支持矩阵和迁移文档 |
+
+## 12. 待关闭的设计问题
+
+1. 首个JOC profile的准确工具组合、独立规范向量及真实节目矩阵：以M3/M4分别建立的证据确定。
+2. 官方QWIN/Huffman附件已取得；归档其哈希、来源，以及[ETSI软件版权政策](https://www.etsi.org/resources/intellectual-property-rights/)对该附件和实现用途的适用条款与notice，第三方表格许可单独保留。
+3. 公共流式场景交换格式：CLI 实际导出消费者形成后，选择成熟容器与最小 metadata schema；保留有损转换报告。
+4. 完整 renderer 的共同语义范围：先核实 libear 实际能力，再决定补齐组件或引入其他实现。
+5. 实时准备与执行的最终接口：以真实 renderer 的状态、分配和性能测试决定，初期使用工作线程。
+6. 平台与 ABI 发布矩阵：macOS 首个宿主先验证，Linux/Windows 的库接口和构建资格独立完成。
+
+这些问题各自具有完成阶段和证据门槛。阶段推进以实际交付和测试结果更新，代码量与单个演示输出只作为进度信息。

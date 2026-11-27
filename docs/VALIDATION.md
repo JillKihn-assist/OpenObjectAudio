@@ -1,0 +1,107 @@
+# OpenObjectAudio 验证与语料规范
+
+本文定义格式能力的证明条件。验收记录应标明库版本、依赖版本、语料哈希、配置、参考实现、比较方法和未覆盖范围。表中的门槛是验收要求；实现状态由对应测试记录确认。
+
+## 证据分层
+
+| 层级 | 验证对象 | 可接受证据 | 能力声明范围 |
+| --- | --- | --- | --- |
+| V1 载体解析 | E-AC-3 AU、子流、长度、时间；EMDF/JOC/OAMD字段 | 公开规范对应条款、自写已知位序列、独立解析结果；截断和损坏输入 | 已覆盖语法及工具组合 |
+| V2 基础解码 | 兼容层PCM、声道身份、采样数、增益、延迟 | 已知声道信号、固定基础解码器、独立解码器对照 | 已覆盖E-AC-3声道音频 |
+| V3 对象重构 | JOC变换、重构系数、历史状态、对象PCM | 独立公式/向量、已知编码素材、重构分支消融、参考重构数据 | 已验证的JOC重构profile |
+| V4 语义绑定 | 重构行、OAMD对象、bed/LFE身份、时间区间 | 规范合同推导与独立可辨识参数/位流向量；真实编码记录或独立逐对象输出作为额外对照；身份/时间故障注入 | 明确规范profile内的绑定，真实兼容和外部等价分别记录 |
+| V5 空间渲染 | 位置、运动、增益及已支持空间属性 | 可计算合成场景、独立renderer、约定布局的逐声道参考PCM | 已验证属性与扬声器几何 |
+| V6 宿主生命周期 | chunk、drain、reset、seek、取消、格式切换、实际缓冲 | 同一流不同切分/调用序列的一致性、时序与内存检查 | 经过验证的宿主协议 |
+
+每个层级独立报告 `passed / failed / pending / not_applicable`，并附证据标识和证明范围（独立规范向量、真实profile回归或外部等价对照）。JOC标记、对象数量、动态坐标和高度声道能量分别证明其直接观察项。V4通过需要能够区分对象身份；V5通过需要能够区分位置和时间。JOC有损重构的比较对象采用解码语义允许的信号与误差范围，原始stems仅作为已知编码输入。
+
+## 语料与使用条件
+
+语料分为自写合成素材、授权公开素材和受本地许可约束的外部素材。仓库保存生成器、小型自写向量、许可明确的元数据及manifest；外部电影、音乐、完整媒体、下载缓存与参考PCM保存在独立语料目录。
+
+截至2026-11-28，优先来源如下。
+
+| 来源 | 当前可核验事实 | 适合用途 | 使用与证明边界 |
+| --- | --- | --- | --- |
+| 自写PCM/场景与位流向量 | 输入波形、对象身份和每个事件由测试作者确定 | 路由、增益、插值、边界解析、流式一致性 | 编码器生成的普通E-AC-3覆盖V2；有效JOC需相应编码链 |
+| [Netflix Open Content](https://opencontent.netflix.com/) | 官方声明CC BY 4.0；Sol Levante提供ADM/DAMF，Nocturne提供ADM WAV，Meridian提供Atmos BWAV ADM | 场景读取、对象运动和渲染的真实节目覆盖 | 保存具体资产许可与署名；配对JOC需保存编码器版本、选项、输入/输出哈希 |
+| [Apple HLS Examples](https://developer.apple.com/streaming/examples/) | Advanced stream公开列出Atmos | 真实HLS、容器、E-AC-3 JOC兼容性；回归已知限制 | 页面可访问性与媒体再分发权分别记录；当前保留外部本地语料，redistribution=unknown |
+| [Dolby Online Delivery Kit](https://ott.dolby.com/OnDelKits/DDP/Dolby_Digital_Plus_Online_Delivery_Kit_v1.4.1/Start_Here.html) | 官方提供本地下载/在线测试信号和测试说明 | 声道识别、复用与基础解码；逐文件确认JOC内容 | 先保存该版本实际使用条款；将确认后的文件登记为本地外部语料 |
+| [EBU ADM Renderer测试素材入口](https://github.com/ebu/ebu_adm_renderer/blob/master/README.md#test-files) | 作者列出EBU与S3A素材入口 | ADM场景与renderer比较 | 每项资产单独核验许可；软件许可证与音视频资产许可分别记录 |
+
+当前公开检索提供了许可清楚的ADM主素材入口。规范语义验证可先依据公开对象essence/metadata合同建立独立向量，并覆盖共享对象索引的推导、LFE bypass/插入、bed位序和定时更新。精确配对的开放JOC码流、编码记录和独立对象输出可进一步扩充真实profile与跨实现证据。可用公开/授权编码链或已有合法参考输出与自写定位场景、获授权ADM共同登记来源。商业参考作为可选对照，其访问与输出证据尚未具备时保持该对照项pending。
+
+已有Apple样本快照的拼接MP4 SHA-256为 `4dd4ea2a3611ce543f59829c96a8bdefa740164bb66903f859c5f7826f57bf9a`。外部OpenJOC `26bc4ea8db0360b715ea7c70027024c30acdefe8` 在该样本上产生8/10声道PCM和非零高度贡献，同时严格ADM导出仍因verified binding unresolved失败。该记录可复用为外部实现的回归输入和限制案例；其该样本verified binding状态保持pending。OOA按自身规范向量与实际profile结果判断V4，外部项目policy与标准合同分别登记。
+
+## 独立参考与比较
+
+| 参考 | 适合验证 | 独立性要求 |
+| --- | --- | --- |
+| 公开标准公式与自写解析向量 | 字段、量化、时间、增益、几何不变量 | 期望值由规范或单独计算得出 |
+| FFmpeg和可用的系统E-AC-3解码器 | V2兼容层的PCM和布局 | 若FFmpeg是被测依赖，其CLI只提供接入一致性；增加另一实现作独立对照 |
+| [EBU ADM Renderer](https://github.com/ebu/ebu_adm_renderer) / [ITU-R BS.2127](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I) | 约定ADM语义的V5参考 | 固定版本、布局和共同支持的属性；OAMD到ADM转换另行验证 |
+| OpenJOC等公开作者实现 | JOC/OAMD差分诊断与覆盖线索 | 记录其绑定状态、profile和已知限制；沿用其算法时视作同源验证 |
+| [Dolby Reference Player](https://professionalsupport.dolby.com/s/dolby-reference-player?language=en_US) 或合法参考SDK | 载体与目标speaker render的外部对照 | 记录受支持的版本、配置、输出路径及许可；官方页面确认CLI和指定布局渲染，PCM离线导出命令需实际安装文档确认 |
+
+EAR的[软件许可证](https://github.com/ebu/ebu_adm_renderer/blob/master/LICENSE)为BSD-3-Clause-Clear；它提供ADM renderer参考。Dolby renderer语义、JOC对象映射与EAR之间的对应关系属于额外证明任务。
+
+比较时先固定采样率、声道身份/几何、dialnorm/DRC、重采样、trim和延迟。记录全局延迟与增益，随后比较逐声道峰值误差、RMS误差、相关性、输出长度和对象事件偏移。采用一个已知或独立测得的对齐值；保留未经对齐的原始指标，防止逐窗口重新对齐掩盖时间错误。跨实现误差门槛需按所用编码工具与参考重复性校准，再固定到测试配置。未校准门槛的结果归为测量记录。
+
+## 最小可辨识语料矩阵
+
+- 基础音频：静音、脉冲、各声道独立音调、不同频段与电平；立体声和5.1；已支持采样率、AU block count、两个可辨识独立节目选择与dependent substream；dialnorm、DRC与声道映射变化。
+- 重构：按已支持profile覆盖重构工具、频带边界、参数复用、首帧、连续帧和尾部；使用能够隔离一个工具影响的输入，并增加真实编码组合。
+- 绑定：独立规范向量至少含两个不同频率或时段标记的对象，分别位于相反方向；交换对象ID、交换PCM行、偏移metadata事件均触发失败。JOC/OAMD索引合同、bed位序、LFE插入、ISF/动态类别与时间分别验证，推导假设随向量保存；额外叠加基础downmix、按同名speaker label误取基础PCM作bed的故障注入同样触发失败。
+- 运动：前后/左右/上下轨迹、跨AU更新、子帧更新、静止后启动；比较预期更新时间、轨迹方向、过渡连续性。对size、spread、zone、snap等属性逐项声明能力。
+- 空间上下文：保持PCM和原生坐标一致，变更已支持的目标screen context得到预期结果；source reference与target context、nominal与actual几何分别核验，必要上下文缺失时拒绝。
+- 错误输入：关键字段截断、长度越界、子流缺失、不支持profile、CRC损坏和EOF残片；每种输入对应稳定类别与恢复策略。
+- EMDF出口：覆盖auxdata及audblk skipfld的实际支持范围，源bit定位与归一payload独立重提取一致，hook前后基础PCM保持一致。
+
+合成场景和真实编码各承担一部分覆盖。一个节目可覆盖多个工具，却很难单独证明行与对象的对应；对象数量相等只构成结构条件。
+
+## 真实2/6/8/10声道验收
+
+布局以有序speaker ID和几何定义。2对应stereo，6对应5.1，8对应5.1.2，10对应7.1.2；具体侧/后/高度位置由布局定义确定。主声道LFE归属、height位置与实际缓冲顺序一起进入报告。
+
+1. 输出缓冲容量和stride按真实声道数计算，逐声道写入独立标记；检查每一路、边界guard及输出有效样本数。
+2. 对每个speaker位置送入已知单对象，比较该布局的预期分配；5.1.2和7.1.2分别覆盖左右高度与侧/后方辨别。
+3. 记录完整声道脉冲响应、增益和能量流向。缺少源贡献时，静音可以是正确结果；存在定位贡献时，目标方向必须能由信号区分。
+4. 对2→6/8/10、6→2和多对象→2/6/8/10运行升配/降混测试；固定中心、环绕与LFE策略及总电平边界。
+5. 交换左右、交换侧/后、把所有height置零、把同一PCM复制到height的故障注入应触发对应断言。此类验收检查真实信号逻辑。
+
+上述步骤为离线PCM验收。物理设备通道协商、驱动、扬声器接线和听音验收由宿主单独记录。
+
+## 流式与宿主验收
+
+同一输入以完整AU、单字节、跨同步字/长度字段/metadata边界、固定随机种子分块送入。相同初始状态、配置与结束策略下，PCM、metadata事件和诊断应一致。对backpressure检查已消费字节数，保证重试既无丢失也无重复。
+
+EOF执行drain并分别报告codec已知区间、内容长度已知程度、codec尾部和渲染尾部；缺失末尾字段归类为truncated。同一压缩输入与PTS采用两个容器裁剪视图时，核心PCM一致，宿主经源sample映射求交后分别得到预期长度。preroll/padding仍进入DSP历史，raw内容终点缺少证据时保持unknown。
+
+首次与后续配置均测试receive→CONFIG_CHANGED→pending_config→按类型化信息创建renderer→accept_config(config_id,epoch)→新帧。组合EOF先到、队列背压、重复finish、连续两次配置变化，确认input_closed保留直至END；错误config_id保持pending数据与view有效。
+
+reset后同一流须与新建session结果一致，同时验证全部解码选项。seek从合法恢复点预解码，校验metadata和滤波历史；取消后旧epoch的播放资格失效，已移交frame在最后release前仍可读。配置切换在边界报告采样率、呈现、必要语义及容量。
+
+失败注入在实际分配/后端边界执行：decoder数据路径失败进入Error；renderer完整预检失败保持状态，执行中失败的本次全块PCM弃用并进入Error；reset后再处理与新建实例一致。旧尺寸输出对象连续查询、可扩展数组stride、跨decoder销毁的frame生命周期进入ABI验收。
+
+内存安全测试覆盖有界输入与真实长度字段，使用ASan/UBSan。性能报告同时列出离线吞吐、每AU分位耗时、峰值内存、队列上限和取消响应；平均吞吐与实时回调资格分别验收。
+
+## 离线manifest工具
+
+`tools/corpus_manifest.py`仅读取本地文件，使用Python标准库逐块计算SHA-256。`record`生成单资产manifest，多个记录可合并到同一`assets`数组；`verify`核对必需追溯字段、实际长度与哈希。许可文本和授权判断由登记者提供；`matched`仅表示文件身份一致。
+
+```sh
+python3 tools/corpus_manifest.py record /tmp/ooa-corpus/tone.eac3 \
+  --root /tmp/ooa-corpus --id tone-eac3-v1 \
+  --source urn:openobjectaudio:synthetic:tone-v1 \
+  --license CC0-1.0 --terms https://creativecommons.org/publicdomain/zero/1.0/ \
+  --redistribution permitted --purpose base-decode \
+  --derivation 'self-authored PCM; record encoder version, options and parent hash' \
+  > /tmp/ooa-corpus/manifest.json
+python3 tools/corpus_manifest.py verify /tmp/ooa-corpus/manifest.json \
+  --root /tmp/ooa-corpus
+PYTHONDONTWRITEBYTECODE=1 python3 tests/corpus_manifest_tests.py -v
+```
+
+格式版本为1。每项包含`id`、相对`path`、`source`、`license`、`terms`、`redistribution`、`size_bytes`、`sha256`和`purposes`；派生素材附`derivation`。外部授权不明时填写`license=unknown`、具体条款/来源入口及`redistribution=unknown`。资产条目还可保留取得日期、署名文本、条款快照哈希、编码profile和参考结果标识。绝对路径、目录越界及重复ID会被拒绝。
+
+工具退出码：0为登记成功或全部匹配，1为文件缺失/读取失败/内容不符，2为输入manifest或命令错误。输出逐文件状态，内容不符同时给出预期和实测字段。manifest工具只验证追溯与文件身份，格式能力由前述测试决定。
