@@ -4,6 +4,7 @@ project(OpenObjectAudio LANGUAGES CXX)
 option(OOA_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 set(OOA_FFMPEG_PREFIX "" CACHE PATH "Prefix built by tools/build_ffmpeg_backend.py")
 set(OOA_KISSFFT_PREFIX "" CACHE PATH "Prefix built by tools/build_kissfft.py")
+set(OOA_LIBEAR_PREFIX "" CACHE PATH "Prefix built by tools/build_libear.py")
 set(OOA_ETSI_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_etsi_tables.py")
 
 add_library(ooa STATIC
@@ -13,6 +14,7 @@ add_library(ooa STATIC
     src/emdf.cpp
     src/joc_decoder.cpp
     src/joc_reconstruction.cpp
+    src/oamd.cpp
     src/scene.cpp
     src/scene_frame.cpp
     src/speaker_layout.cpp
@@ -71,6 +73,11 @@ if(BUILD_TESTING)
     set_target_properties(ooa_joc_decoder_tests PROPERTIES CXX_EXTENSIONS OFF)
     add_test(NAME ooa.joc_decoder_synthetic COMMAND ooa_joc_decoder_tests)
 
+    add_executable(ooa_oamd_tests tests/oamd_tests.cpp)
+    target_link_libraries(ooa_oamd_tests PRIVATE ooa)
+    set_target_properties(ooa_oamd_tests PROPERTIES CXX_EXTENSIONS OFF)
+    add_test(NAME ooa.oamd COMMAND ooa_oamd_tests)
+
     add_test(NAME ooa.corpus_manifest
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/corpus_manifest_tests.py"
     )
@@ -116,6 +123,9 @@ if(OOA_KISSFFT_PREFIX)
     add_library(ooa_qmf STATIC src/qmf.cpp)
     target_link_libraries(ooa_qmf PUBLIC ooa PRIVATE kissfft::kissfft-double)
     set_target_properties(ooa_qmf PROPERTIES CXX_EXTENSIONS OFF)
+    add_library(ooa_joc_signal STATIC src/joc_signal_decoder.cpp)
+    target_link_libraries(ooa_joc_signal PUBLIC ooa PRIVATE ooa_qmf)
+    set_target_properties(ooa_joc_signal PROPERTIES CXX_EXTENSIONS OFF)
     if(BUILD_TESTING)
         if(OOA_ETSI_TABLES_DIR)
             add_executable(ooa_qmf_tests tests/qmf_tests.cpp)
@@ -124,9 +134,34 @@ if(OOA_KISSFFT_PREFIX)
                 OOA_TEST_ETSI_HEADER="${ooa_etsi_header}")
             set_target_properties(ooa_qmf_tests PROPERTIES CXX_EXTENSIONS OFF)
             add_test(NAME ooa.qmf_official_window COMMAND ooa_qmf_tests)
+
+            add_executable(ooa_joc_signal_tests tests/joc_signal_decoder_tests.cpp)
+            target_link_libraries(ooa_joc_signal_tests PRIVATE ooa_joc_signal)
+            target_compile_definitions(ooa_joc_signal_tests PRIVATE
+                OOA_TEST_ETSI_HEADER="${ooa_etsi_header}")
+            set_target_properties(ooa_joc_signal_tests PROPERTIES CXX_EXTENSIONS OFF)
+            add_test(NAME ooa.joc_signal COMMAND ooa_joc_signal_tests)
         else()
             message(STATUS "QMF window validation requires OOA_ETSI_TABLES_DIR")
         endif()
+    endif()
+endif()
+
+if(OOA_LIBEAR_PREFIX)
+    include(cmake/OOALibear.cmake)
+    add_library(ooa_renderer STATIC src/renderers/ear_renderer.cpp)
+    target_link_libraries(ooa_renderer PUBLIC ooa PRIVATE ooa_libear)
+    # Keep the pinned Boost headers ahead of inherited host include paths.
+    target_include_directories(ooa_renderer BEFORE PRIVATE "${OOA_LIBEAR_PREFIX}/include")
+    set_target_properties(ooa_renderer PROPERTIES
+        CXX_EXTENSIONS OFF
+        NO_SYSTEM_FROM_IMPORTED ON
+    )
+    if(BUILD_TESTING)
+        add_executable(ooa_renderer_tests tests/renderer_tests.cpp)
+        target_link_libraries(ooa_renderer_tests PRIVATE ooa_renderer)
+        set_target_properties(ooa_renderer_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.renderer COMMAND ooa_renderer_tests)
     endif()
 endif()
 
@@ -153,5 +188,12 @@ if(OOA_FFMPEG_PREFIX)
         target_link_libraries(ooa_eac3_decoder_tests PRIVATE ooa_eac3_backend)
         set_target_properties(ooa_eac3_decoder_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME ooa.eac3_decoder COMMAND ooa_eac3_decoder_tests)
+
+        if(OOA_LIBEAR_PREFIX)
+            add_executable(ooa_decoder_renderer_tests tests/decoder_renderer_tests.cpp)
+            target_link_libraries(ooa_decoder_renderer_tests PRIVATE ooa_eac3_backend ooa_renderer)
+            set_target_properties(ooa_decoder_renderer_tests PROPERTIES CXX_EXTENSIONS OFF)
+            add_test(NAME ooa.decoder_renderer COMMAND ooa_decoder_renderer_tests)
+        endif()
     endif()
 endif()

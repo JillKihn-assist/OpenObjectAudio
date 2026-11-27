@@ -1,0 +1,39 @@
+--- a/src/object_based/polar_extent.cpp
++++ b/src/object_based/polar_extent.cpp
+@@ -3,6 +3,7 @@
+ #include <xsimd/memory/xsimd_aligned_allocator.hpp>
+ #include "../common/geom.hpp"
+ #include "../common/helpers/eigen_helpers.hpp"
++#include "ear/exceptions.hpp"
+ 
+ const double PI = boost::math::constants::pi<double>();
+ 
+@@ -43,7 +44,12 @@
+         const Eigen::Ref<const Eigen::MatrixXd> &positions) {
+       Eigen::MatrixXd results(psp->numberOfOutputChannels(), positions.rows());
+       for (int i = 0; i < positions.rows(); ++i) {
+-        results.col(i) = psp->handle(positions.row(i)).get();
++        auto gains = psp->handle(positions.row(i));
++        if (!gains) {
++          throw invalid_argument(
++              "speaker layout does not cover all panning directions");
++        }
++        results.col(i) = *gains;
+       }
+       return results;
+     }
+@@ -257,8 +263,12 @@
+     double ammountPoint = 1.0 - ammount_spread;
+     out.setZero();
+     if (ammountPoint > 1e-10) {
+-      out.array() +=
+-          ammountPoint * psp->handle(position).get().array().square();
++      auto gains = psp->handle(position);
++      if (!gains) {
++        throw invalid_argument(
++            "speaker layout does not cover the requested panning direction");
++      }
++      out.array() += ammountPoint * gains->array().square();
+     }
+     if (ammount_spread > 1e-10) {
+       // minimum width and height as above

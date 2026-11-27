@@ -228,6 +228,12 @@ void scene_time() {
     invalid.objects[0].segments[0].last.gain = 1.0;
     invalid.objects[0].segments[0].last.position.z = std::numeric_limits<double>::quiet_NaN();
     require(validate_scene(invalid, 1).error == SceneError::invalid_state, "nonfinite object position rejected");
+    ObjectTrack crossing{1,0,{{0,48000,{{0,1,0},1},{{0,-2,0},1}}}};
+    require(sample_object(crossing,16000)->position.y == 0, "track crosses origin at the exact sample");
+    constexpr std::int64_t long_span = std::int64_t{1} << 54;
+    crossing.segments = {{0,long_span,{{0,1,0},1},{{},0}}};
+    require(sample_object(crossing,long_span-1)->position.y == std::ldexp(1.,-54),
+            "track preserves last positive sample before origin");
     require(!sample_object(ObjectTrack{}, 0), "empty track inactive");
     require(static_cast<bool>(validate_scene({48000, {}}, 0)), "empty scene has no PCM requirement");
 }

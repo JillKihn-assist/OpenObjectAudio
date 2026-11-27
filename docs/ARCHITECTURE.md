@@ -264,13 +264,13 @@ decoder数据路径失败统一进入需reset的Error状态；已移交帧按引
 
 ## 12. 当前实现与待验证决策
 
-仓库当前提供内部 C++ 原型：有界 bit reader、E-AC-3 连续及增量分帧、ISO BMFF AU 结构核验、EMDF 与 JOC 参数解码、物理坐标与源/目标 speaker layout、拥有型 SceneFrame，以及 JOC 矩阵重构。可选后端包含固定 FFmpeg 的基础 PCM/元数据事务和 KISS FFT 上的 QMF 分析/合成。OAMD、对象语义绑定、完整 renderer、端到端流式 session 和公开 C ABI 继续按阶段交付。
+仓库当前提供内部 C++ 原型：有界 bit reader、E-AC-3 连续及增量分帧、ISO BMFF AU 结构核验、EMDF/JOC/OAMD 原生解码、物理坐标与源/目标 speaker layout、拥有型 SceneFrame。可选组件包含固定 FFmpeg 的基础 PCM/元数据事务、QMF 与流式 JOC 信号重构，以及 libear 已知场景直接声 renderer。原生床身份和参考播放位置分别声明。对象语义绑定、完整空间属性、端到端 session 和公开 C ABI 继续按阶段交付。
 
 公开头文件中的 C++ 类型当前处于内部 draft 阶段。已有解析和几何测试支持其自身范围，测试数量与通过状态以当前构建记录为准。
 
 | 决策 | 当前方向 | 稳定前所需证据 |
 | --- | --- | --- |
-| 基础 E-AC-3 后端 | 先评估固定版 libavcodec | 依赖子流、增益、延迟、原生 metadata、许可组合 |
+| 基础 E-AC-3 后端 | 固定版 libavcodec 及受控补丁 | 完整依赖子流组合、增益、时间及更多真实节目 |
 | 首个 JOC profile | 由可分发语料与公开规则确定 | 工具组合及绑定判据；通过后写入明确 profile 清单 |
 | 帧与事件边界 | 起点状态 + 区间内更新 | 跨帧 ramp、动态对象生命周期、随机分块等价 |
 | PCM 精度 | C ABI 首期 float32 planar | 解码误差预算、重构稳定性、renderer 数值参考 |

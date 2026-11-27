@@ -58,9 +58,15 @@ struct MonoObject {
     std::vector<ObjectMotion> updates;  // Subsequent activations in this frame.
 };
 
+// Reference playback positions for the bed's native surround_left/right pair.
+enum class SurroundReference { as_labelled, side_pair };
+
 struct DirectSpeakers {
     SpeakerLayout layout;
     std::vector<SignalId> signals; // One signal per speaker in layout order.
+    SurroundReference surround_reference{SurroundReference::as_labelled};
+
+    [[nodiscard]] SpeakerRole playback_role(std::size_t channel) const noexcept;
 };
 
 struct SceneElement {

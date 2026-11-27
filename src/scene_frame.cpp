@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/scene_frame.hpp"
+#include "sample_interpolation.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -59,6 +60,22 @@ bool valid_blob(const NativeBlob& blob) noexcept {
     return remaining == 0 || (blob.bytes.back() & ((1U << (8 - remaining)) - 1U)) == 0;
 }
 
+bool valid_bed_layout(const DirectSpeakers& bed) {
+    switch (bed.surround_reference) {
+    case SurroundReference::as_labelled:
+        return static_cast<bool>(validate_layout(bed.layout, LayoutPurpose::source_description));
+    case SurroundReference::side_pair: {
+        // Validate identities after resolving the reference, including collisions
+        // between a native surround channel and a separately authored side channel.
+        auto speakers = bed.layout;
+        for (std::size_t i = 0; i < speakers.size(); ++i)
+            speakers[i].role = bed.playback_role(i);
+        return static_cast<bool>(validate_layout(speakers, LayoutPurpose::source_description));
+    }
+    }
+    return false;
+}
+
 FrameError validate_frame(const SceneFrameData& data) {
     const auto& info = data.info;
     if (info.sample_rate == 0) return FrameError::invalid_sample_rate;
@@ -89,8 +106,7 @@ FrameError validate_frame(const SceneFrameData& data) {
             if (error != FrameError::none) return error;
         } else {
             const auto& bed = std::get<DirectSpeakers>(element.content);
-            if (bed.signals.size() != bed.layout.size() ||
-                !validate_layout(bed.layout, LayoutPurpose::source_description))
+            if (bed.signals.size() != bed.layout.size() || !valid_bed_layout(bed))
                 return FrameError::invalid_bed;
             for (auto id : bed.signals)
                 if (!signals.contains(id)) return FrameError::unknown_signal;
@@ -105,13 +121,20 @@ FrameError validate_frame(const SceneFrameData& data) {
 double fraction(std::int64_t begin, std::int64_t end, std::int64_t sample) noexcept {
     if (sample >= end) return 1.0;
     if (sample <= begin) return 0.0;
-    auto span = [begin](std::int64_t time) {
-        return static_cast<std::uint64_t>(time) - static_cast<std::uint64_t>(begin);
-    };
-    return static_cast<double>(span(sample)) / static_cast<double>(span(end));
+    return static_cast<double>(detail::sample_distance(begin, sample)) /
+           static_cast<double>(detail::sample_distance(begin, end));
 }
 
 } // namespace
+
+SpeakerRole DirectSpeakers::playback_role(std::size_t channel) const noexcept {
+    const auto role = layout[channel].role;
+    if (surround_reference == SurroundReference::side_pair) {
+        if (role == SpeakerRole::surround_left) return SpeakerRole::side_left;
+        if (role == SpeakerRole::surround_right) return SpeakerRole::side_right;
+    }
+    return role;
+}
 
 SceneFrameResult SceneFrame::create(const SceneFrameData& input) {
     const auto error = validate_frame(input);
@@ -132,11 +155,11 @@ const ObjectMotion& motion_at(const MonoObject& object, std::int64_t sample) noe
 }
 
 ObjectState sample_physical(const PhysicalRamp& ramp, std::int64_t sample) noexcept {
-    const auto t = fraction(ramp.begin_sample, ramp.end_sample, sample);
-    const auto& a = ramp.first.position;
-    const auto& b = ramp.last.position;
-    return {{std::lerp(a.x, b.x, t), std::lerp(a.y, b.y, t), std::lerp(a.z, b.z, t)},
-            std::lerp(ramp.first.gain, ramp.last.gain, t)};
+    if (sample >= ramp.end_sample) return ramp.last;
+    if (sample <= ramp.begin_sample) return ramp.first;
+    return detail::interpolate_physical(ramp.first, ramp.last,
+                                        detail::sample_distance(sample, ramp.end_sample),
+                                        detail::sample_distance(ramp.begin_sample, sample));
 }
 
 double gain_ramp_fraction(const AdmPolarRamp& ramp, std::int64_t sample) noexcept {

@@ -1,0 +1,64 @@
+{
+  "project": "libear",
+  "repository": "https://github.com/ebu/libear",
+  "version": "0.9.0",
+  "commit": "2db69f8fcea0bc5db8a78e14a9c2ae6ed4283c15",
+  "archive_url": "https://codeload.github.com/ebu/libear/tar.gz/2db69f8fcea0bc5db8a78e14a9c2ae6ed4283c15",
+  "archive_sha256": "60da7f28a343266ef83312807d9cee0f2fabd057d1ca2129d339d43999882f9b",
+  "archive_root": "libear-2db69f8fcea0bc5db8a78e14a9c2ae6ed4283c15",
+  "patch_sha256": "1f7b4acf4b40715903794b81df269f78c4a4551dea1fcbd83176b4285a19826e",
+  "source_date_epoch": 1712698185,
+  "license": "Apache-2.0",
+  "license_files": ["LICENSE"],
+  "spherical_design": {
+    "source_file": "resources/Design_5200_100_random.dat",
+    "sha256": "dcd01c9aaf33f57c8de80993bfd2c943832e629f619ad839f21642e900570ced",
+    "authors": ["Manuel Gräf", "Daniel Potts"],
+    "source_url": "https://www-user.tu-chemnitz.de/~potts/workgroup/graef/quadrature/index.php.en",
+    "notice_file": "resources/README.md",
+    "redistribution_terms": "unconfirmed"
+  },
+  "dependencies": {
+    "eigen": {
+      "project": "Eigen",
+      "repository": "https://gitlab.com/libeigen/eigen",
+      "version": "3.4.0",
+      "commit": "3147391d946bb4b6c68edd901f2add6ac1f31f8c",
+      "archive_url": "https://gitlab.com/libeigen/eigen/-/archive/3147391d946bb4b6c68edd901f2add6ac1f31f8c/eigen-3147391d946bb4b6c68edd901f2add6ac1f31f8c.tar.gz",
+      "archive_sha256": "0c8c490764f9c2a793133491adca0cd073b73e0bde965c68cbe58d91b5ed4261",
+      "archive_root": "eigen-3147391d946bb4b6c68edd901f2add6ac1f31f8c",
+      "source_directory": "submodules/eigen",
+      "license": "MPL-2.0 and per-file notices (EIGEN_MPL2_ONLY)",
+      "license_files": ["COPYING.APACHE", "COPYING.BSD", "COPYING.GPL", "COPYING.LGPL", "COPYING.MINPACK", "COPYING.MPL2", "COPYING.README"]
+    },
+    "xsimd": {
+      "project": "xsimd",
+      "repository": "https://github.com/xtensor-stack/xsimd",
+      "version": "12.1.1",
+      "commit": "c1247bffa8fc36de7380a5cd42673a3b32f74c97",
+      "archive_url": "https://codeload.github.com/xtensor-stack/xsimd/tar.gz/c1247bffa8fc36de7380a5cd42673a3b32f74c97",
+      "archive_sha256": "464fa383597862826b434ef29682b2a256d8474a2238c05dc7bff3640e6639c1",
+      "archive_root": "xsimd-c1247bffa8fc36de7380a5cd42673a3b32f74c97",
+      "source_directory": "submodules/xsimd",
+      "license": "BSD-3-Clause",
+      "license_files": ["LICENSE"]
+    },
+    "boost": {
+      "project": "Boost",
+      "repository": "https://github.com/boostorg/boost",
+      "version": "1.92.0",
+      "archive_url": "https://github.com/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz",
+      "archive_sha256": "ea7b982002cc9dfbe59b0b217b206f470dc75f3de0bb2973d844118934d82411",
+      "archive_root": "boost-1.92.0",
+      "license": "BSL-1.0 and per-file notices",
+      "license_files": ["LICENSE_1_0.txt"]
+    },
+    "kissfft": {
+      "project": "KISS FFT",
+      "repository": "https://github.com/mborgerding/kissfft",
+      "source_directory": "submodules/kissfft",
+      "license": "BSD-3-Clause",
+      "license_files": ["COPYING", "LICENSES/BSD-3-Clause", "LICENSES/Unlicense"]
+    }
+  }
+}

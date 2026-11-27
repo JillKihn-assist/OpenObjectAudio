@@ -238,7 +238,7 @@ void dependent_channels() {
         unsigned map;
         SpeakerRole role;
     };
-    constexpr Mapping mappings[]{{0x4000, SpeakerRole::centre}, {0x1000, SpeakerRole::side_left},
+    constexpr Mapping mappings[]{{0x4000, SpeakerRole::centre}, {0x1000, SpeakerRole::surround_left},
                                  {0x0100, SpeakerRole::back_centre}, {0x0002, SpeakerRole::lfe2}};
     for (const auto [map, role] : mappings) {
         auto dep = tone(true, 112, map);
@@ -480,7 +480,7 @@ void multichannel_planes() {
         const auto donor = isolated.decode(six_groups(equivalent), 0, 0);
         CHECK(result && donor && result.frames.size() == 6 && donor.frames.size() == 6);
         const std::array expected_roles{Role::front_left, Role::front_right, Role::centre, Role::lfe,
-                                        Role::rear_left, Role::rear_right, Role::side_left, Role::side_right,
+                                        Role::rear_left, Role::rear_right, Role::surround_left, Role::surround_right,
                                         Role::top_front_left, Role::top_front_right};
         for (std::size_t group = 0; group < 6; ++group) {
             const auto& output = result.frames[group];

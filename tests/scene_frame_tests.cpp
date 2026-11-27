@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -186,6 +187,14 @@ void timing() {
     check(gain_ramp_fraction({lo,hi,{},{}}, 0) == 0.5, "ramp across full signed domain");
     check(gain_ramp_fraction({hi-4,hi,{},{}}, hi-3) == 0.25, "single sample at extreme PTS");
     check(sample_physical({1,1,{{},0},{{},3}}, 1).gain == 3, "instantaneous gain update");
+    PhysicalRamp crossing{0,48000,{{1e-220,1,0},1},{{1e-220,-2,0},1}};
+    const auto miss = sample_physical(crossing, 16000);
+    check(miss.position.y == 0 && miss.position.x == 1e-220, "exact crossing with a tiny lateral offset");
+    constexpr std::int64_t span = std::int64_t{1} << 54;
+    check(sample_physical({0,span,{{0,1,0},1},{{},0}}, span-1).position.y == std::ldexp(1.,-54),
+          "last positive sample before origin");
+    check(sample_physical({lo,hi,{{-1,0,0},1},{{1,0,0},1}}, 0).position.x == std::ldexp(1.,-64),
+          "odd full-width interval preserves one-sample numerator at its midpoint");
 }
 
 void invalid_inputs() {
@@ -218,6 +227,17 @@ void invalid_inputs() {
     auto stereo = make_layout(LayoutPreset::stereo);
     reject([&](auto& d){ d.elements[0].content = DirectSpeakers{stereo, {vocal}}; }, FrameError::invalid_bed);
     reject([&](auto& d){ d.elements[0].content = DirectSpeakers{stereo, {vocal,SignalId{42}}}; }, FrameError::unknown_signal);
+    for (const auto pair : {std::pair{SpeakerRole::surround_left, SpeakerRole::side_left},
+                            std::pair{SpeakerRole::side_right, SpeakerRole::surround_right}}) {
+        DirectSpeakers bed{{{pair.first, {}, 0}, {pair.second, {}, 0}}, {vocal, strings}};
+        auto data = example();
+        data.elements[0].content = bed;
+        check(static_cast<bool>(SceneFrame::create(data)), "distinct as-labelled source identities");
+        bed.surround_reference = SurroundReference::side_pair;
+        reject([&](auto& d){ d.elements[0].content = bed; }, FrameError::invalid_bed);
+    }
+    reject([&](auto& d){ d.elements[0].content = DirectSpeakers{
+        stereo, {vocal, strings}, static_cast<SurroundReference>(2)}; }, FrameError::invalid_bed);
 }
 } // namespace
 

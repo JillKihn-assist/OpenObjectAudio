@@ -2,9 +2,9 @@
 
 ## 当前能力
 
-`speaker_layout.hpp` 提供明确的扬声器身份、物理坐标、布局验证与声道重排。`scene.hpp` 提供采样时间轴上的对象位置及幅度增益插值。两者属于内部 C++20 原型，公开场景协议与 ABI 仍在设计中。
+`speaker_layout.hpp` 提供扬声器身份、物理坐标、布局验证与声道重排。`scene_frame.hpp` 提供拥有型 PCM、元素/信号身份及原始 ramp。`renderer.hpp` 的可选 `EarRenderer` 在工作线程将已绑定场景渲染为目标布局的真实 PCM。接口属于内部 C++20 原型。
 
-当前实现的输出为几何、映射索引和对象状态。扬声器增益计算、PCM 混音、声场渲染、距离补偿及格式元数据适配属于后续 renderer 交付范围。通用场景需要分别表达对象、声道床、HOA、音频引用及增量更新；当前 `ObjectTrack` 只覆盖已知单声道对象信号的时间片段。
+直接声路径支持物理点对象、ADM polar 点对象的扬声器增益 ramp，以及 DirectSpeakers 的身份路由。输出拥有独立存储，保留目标顺序、媒体区间和 codec-valid 信息。算法延迟与尾部为零。extent、diffuse、screen、zone、格式专用属性和完整 HOA 渲染分别进入后续准入。
 
 ## 坐标与身份
 
@@ -23,6 +23,8 @@ z =  distance × sin(elevation)
 命名角色与 custom ID 决定扬声器身份，位置决定实际几何。`top_front`、`top_side`、`top_middle` 是独立角色；宿主适配器依据真实端点语义建立映射。custom 角色使用正整数 ID，允许任意有效方向和正距离。LFE 的位置可省略，LFE 的信号路由由独立身份表达。
 
 `validate_layout` 检查身份唯一、坐标有限、角度范围和位置完整性。其职责是验证几何描述；具体 renderer 的三角剖分、层数、共面位置及标准安装范围由 renderer 准入规则检查。
+
+`EarRenderer` 在工作线程构造实际 panner，并检查方向性扬声器所在位置的单位点源响应。后端缺少方向覆盖或端点响应不符时，安装仍可用于已声明的声道床身份路由；对象处理返回对应能力错误。通过端点验证的安装在运行时继续检查实际请求方向的后端结果。连续空间的数值资格独立于端点检查。
 
 ## 布局预设
 
@@ -44,15 +46,23 @@ BS.2051 表 5 的 2+5+0 使用 U±030；表 10 的 U±090 表示侧上方。`5.1
 
 `ObjectScene.sample_rate` 定义每秒采样帧数，`ObjectSegment` 采用有符号 64 位采样帧时间。区间为 `[begin_frame, end_frame)`，负值支持 preroll；相邻区间共享边界由后一区间负责，时间空隙返回空状态。改变采样率或播放 epoch 时，调用方建立对应的新场景时间基准。
 
-`ObjectTrack.id` 是场景内身份，`pcm_channel` 是调用方提供的对象 PCM 引用。格式适配器负责证明该对应关系。两者的数字可独立取值，对象身份与作者 stem 身份分别处理。当前验证要求一个对象轨道引用一个独立 PCM 通道；额外 PCM 可属于独立床通道。此原型尚待通用 SceneFrame 与音频引用模型替换。
+早期 `ObjectTrack.id` / `pcm_channel` 原型仍用于几何采样验证。当前 `SceneFrame` 通过 `ElementId` 和 `SignalId` 分别表达场景与信号身份，拥有每个 plane 的 PCM，按已声明绑定引用。对象身份与作者 stem 身份分别处理。
 
 `sample_object` 在经过验证且保持只读的轨道上执行 O(log N) 查找，使用物理 Cartesian 位置线性插值与线性幅度增益。增益 0 为静音、1 为单位增益；距离仅描述位置。时间差通过整数计算保留大时间戳下的单帧精度。该函数无分配、无锁、无 I/O；构造、修改和验证场景在工作线程进行。
 
-该线性轨迹定义适用于 OOA 的基础行为验证。ADM block 的 `jumpPosition`、插值时长及 loudspeaker-gain ramp 需要独立适配；对象轨迹插值和 renderer 增益插值分别进行验收。
+`EarRenderer` 对物理轨迹逐采样求 Cartesian 位置，再计算相应点源增益。ADM polar ramp 在两个端点的扬声器增益向量间插值，距离限定为 1。两条路径保留各自的时间语义。跨帧沿用原始 ramp 起止时间，不规则切分保持相同 PCM。相同 epoch 内的处理连续推进，reset 建立新的时间基准。
+
+## 原生床与播放参考
+
+`DirectSpeakers::surround_reference` 默认采用 `as_labelled`，具名与 custom 床按原身份路由。`side_pair` 明确将该床的原生 Ls/Rs 投向侧方端点，其他声道沿用其身份。源解码器根据原生呈现选择该参考，物理输出布局独立保存。手工构造的床若在投影后产生身份冲突，会在 SceneFrame 创建时被拒绝。
+
+E-AC-3 的 Ls/Rs 统一存为 `surround_left/right`，后环绕及 surround-direct 各有独立身份。对于水平层恰由 L/R/C/Ls/Rs/后环绕对组成的源呈现，格式适配器声明 `side_pair`；LFE 和高度端点各自路由。该规则结合编码声道身份和 BS.2051 的参考安装位置，属于 OOA 的呈现策略。JOC 始终按原生 Ls/Rs 取矩阵列。
+
+固定床直通要求目标提供所声明端点。跨布局分配、兼容声道呈现选择与降混有独立策略；例如前高源与侧高目标保持不同身份。同为八个输出的 7.1 与 5.1.2 需要不同映射。
 
 ## 成熟 renderer 选择
 
-建议以 **libear 作为可选 C++ ADM 渲染依赖，以 Python EAR 作为离线参考实现**。两者的格式边界是 ADM / ITU ADM Renderer；JOC、OAMD、IAB 等输入仍需要各自的元数据适配与语义证据。
+**libear 是可选 C++ 直接声渲染依赖，Python EAR 是离线参考实现。** 两者的格式边界是 ADM / ITU ADM Renderer；JOC、OAMD、IAB 等输入各自建立元数据适配与语义证据。
 
 本次审阅的固定版本：
 
@@ -77,7 +87,7 @@ BS.2051 表 5 的 2+5+0 使用 U±030；表 10 的 U±090 表示侧上方。`5.1
 
 `GainCalculatorObjects::calculate` 使用临时 Eigen 动态向量，初始化及异常也需要明确边界。生产接入时应在工作线程计算增益和准备状态，实时线程只执行经过内存与延迟验证的 DSP。任意 custom 布局的行为在 upstream 文档中被列为可能随版本变化，因此版本固定与实际几何测试必须同时保留。
 
-libear 的构建依赖包含 Boost、Eigen、xsimd 与 KISS FFT。接入时固定这些版本，保留各自许可及 notices，并记录静态或动态链接方式。目前依赖处于源码评估阶段，库内的场景基础仍只依赖 C++20 标准库。
+libear 的构建依赖包含 Boost、Eigen、xsimd 与 KISS FFT。[固定构建工具与来源记录](../third_party/libear/README.md) 提供离线静态安装，并保存依赖许可、实际构建参数和文件摘要。球面点集保留其独立来源说明及再分发条件的核查状态。核心场景类型继续只依赖 C++20 标准库。
 
 ### 验收顺序
 
@@ -87,4 +97,4 @@ libear 的构建依赖包含 Boost、Eigen、xsimd 与 KISS FFT。接入时固�
 4. 每种元数据属性均具备来源语义、能力判定及错误路径；zone/screen 等扩展通过对应参考样例后进入支持矩阵。
 5. JOC、OAMD 或其他发行格式的映射验证独立进行，公开标准 renderer 的一致性与特定厂商 renderer 的等价性分别报告。
 
-当前测试覆盖几何数值、身份映射、每路独立脉冲重排及场景采样时序。libear 完整 DSP 接入、硬件声场和厂商参考渲染属于待验证范围。
+当前测试覆盖几何、身份映射、实际基础解码至床直通、对象逐路 PCM、分帧、reset 和时间边界。七种布局的直接声输出已与固定 Python EAR 参考进行数值对照。完整空间属性、硬件声场和特定厂商 renderer 等价性分别验收。

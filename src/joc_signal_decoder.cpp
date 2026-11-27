@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "ooa/joc_signal_decoder.hpp"
+#include "ooa/qmf.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <limits>
+
+namespace ooa {
+namespace {
+
+using Status = JocSignalStatus;
+using Boundary = JocSignalBoundary;
+constexpr std::size_t hop = std::tuple_size_v<JocQmfSlot>;
+constexpr std::size_t max_channels = 7;
+constexpr std::size_t max_rows = 16;
+static_assert(JocReconstructor::frame_slots * hop == JocSignalDecoder::frame_samples);
+// After its final input slot each §7 filter can contribute nine further slots.
+static_assert(2 * (640 / hop - 1) * hop == JocSignalDecoder::tail_samples);
+
+struct BasePlanes {
+    std::array<std::span<const float>, max_channels> channels{};
+    std::span<const float> lfe;
+};
+
+std::optional<BasePlanes> base_planes(const SceneFrame& frame, unsigned config,
+                                      unsigned channels) {
+    const auto& data = frame.data();
+    if (data.elements.size() != 1) return std::nullopt;
+    const auto* bed = std::get_if<DirectSpeakers>(&data.elements[0].content);
+    if (!bed) return std::nullopt;
+
+    // TS 103 420 Table 47 names the native matrix columns; LFE bypasses the matrix.
+    using Role = SpeakerRole;
+    std::array roles{Role::front_left, Role::front_right, Role::centre, Role::surround_left,
+                     Role::surround_right, Role::rear_left, Role::rear_right};
+    if (config == 2) {
+        roles[5] = Role::top_front_left;
+        roles[6] = Role::top_front_right;
+    }
+    const auto expected = std::span(roles).first(channels);
+    BasePlanes planes;
+    for (std::size_t i = 0; i < bed->signals.size(); ++i) {
+        const auto id = bed->signals[i];
+        const auto previous = std::span(bed->signals).first(i);
+        if (std::ranges::find(previous, id) != previous.end()) return std::nullopt;
+        const auto& samples = frame.plane(id)->samples; // Validated by SceneFrame.
+        const auto role = bed->layout[i].role;
+        if (role == Role::lfe) {
+            planes.lfe = samples;
+        } else {
+            const auto ch = std::ranges::find(expected, role);
+            if (ch == expected.end()) return std::nullopt;
+            planes.channels[ch - expected.begin()] = samples;
+        }
+    }
+    for (auto plane : std::span(planes.channels).first(channels))
+        if (plane.empty()) return std::nullopt;
+    return planes;
+}
+
+struct Continuity {
+    std::uint64_t epoch{};
+    std::uint32_t rate{};
+    std::int64_t next_input{};
+    unsigned sequence{}, config{};
+    std::size_t rows{};
+    bool lfe{};
+};
+
+Boundary boundary_for(const std::optional<Continuity>& last, const JocDecodedFrame& joc,
+                      const FrameInfo& base, bool lfe) {
+    if (!last) return Boundary::stream_start;
+    if (last->rate != base.sample_rate || last->config != joc.downmix_config ||
+        last->rows != joc.objects.size() || last->lfe != lfe)
+        return Boundary::configuration_change;
+    if (joc.reset_history || last->epoch != base.epoch || last->next_input != base.start_sample ||
+        joc.sequence_count != last->sequence % 1023 + 1)
+        return Boundary::discontinuity;
+    return Boundary::continuous;
+}
+
+template<class Bank>
+std::vector<Bank> make_banks(std::size_t count, std::span<const float, 640> window) {
+    std::vector<Bank> banks;
+    banks.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) banks.emplace_back(window);
+    return banks;
+}
+
+Status validate_profile(const JocDecodedFrame& joc) {
+    constexpr std::array<unsigned, 5> counts{5, 7, 7, 5, 7}; // Table 48.
+    if (joc.downmix_config >= counts.size() || joc.channels != counts[joc.downmix_config] ||
+        joc.objects.empty() || joc.objects.size() > max_rows || joc.sequence_count > 1023 ||
+        !std::isfinite(joc.clip_gain) || joc.clip_gain < 1.0 || joc.clip_gain > 8.75)
+        return Status::invalid_parameters;
+    if (joc.downmix_config >= 3) return Status::unsupported_phase_shift;
+    if (joc.clip_gain != 1.0) return Status::unsupported_clip_gain;
+    return Status::ok;
+}
+
+} // namespace
+
+struct JocSignalBlock::Planes {
+    Planes(std::size_t row_count, std::size_t samples, bool with_lfe)
+        : rows(row_count), lfe(with_lfe ? samples : 0) {
+        for (auto& row : rows) row.resize(samples);
+    }
+    std::vector<std::vector<float>> rows;
+    std::vector<float> lfe;
+};
+
+std::size_t JocSignalBlock::row_count() const noexcept { return planes_ ? planes_->rows.size() : 0; }
+
+std::span<const float> JocSignalBlock::row(std::size_t index) const noexcept {
+    return std::span(planes_->rows[index]).subspan(offset_, info_.sample_count);
+}
+
+std::span<const float> JocSignalBlock::lfe() const noexcept {
+    if (!planes_ || planes_->lfe.empty()) return {};
+    return std::span(planes_->lfe).subspan(offset_, info_.sample_count);
+}
+
+struct JocSignalDecoder::State {
+    explicit State(std::span<const float, 640> prototype) {
+        std::ranges::copy(prototype, window.begin());
+    }
+
+    std::array<float, 640> window;
+    std::vector<QmfAnalysis> analysis;
+    std::vector<QmfSynthesis> synthesis;
+    JocReconstructor matrix;
+    // Each coded endpoint uses at most seven columns × 23 bands (Tables 48, 50).
+    std::array<std::array<std::uint8_t, max_channels * 23>, max_rows> end_coefficients;
+    std::array<JocObjectMatrix, max_rows> endpoints; // Views into end_coefficients.
+    std::array<float, peak_delay_samples> lfe_history{};
+    std::optional<Continuity> last;
+    JocSignalBlock pending;
+    bool closed{}, failed{};
+
+    bool reconstruct(const BasePlanes& source, JocSignalBlock::Planes& target, bool tail) {
+        std::array<JocQmfSlot, max_channels> x;
+        std::array<JocQmfSlot, max_rows> z;
+        std::array<double, hop> pcm;
+        const auto samples = target.rows.front().size();
+        for (std::size_t n = 0; n < samples; n += hop) {
+            for (std::size_t ch = 0; ch < analysis.size(); ++ch) {
+                if (tail) pcm.fill(0);
+                else std::ranges::copy(source.channels[ch].subspan(n, hop), pcm.begin());
+                analysis[ch].process(pcm, x[ch]);
+            }
+            const auto status = matrix.process(std::span(x).first(analysis.size()),
+                                               std::span(z).first(synthesis.size()));
+            assert(status == JocReconstructionStatus::ok);
+            (void)status;
+            for (std::size_t obj = 0; obj < synthesis.size(); ++obj) {
+                synthesis[obj].process(z[obj], pcm);
+                for (std::size_t i = 0; i < hop; ++i) {
+                    if (!(std::abs(pcm[i]) <= std::numeric_limits<float>::max())) return false;
+                    target.rows[obj][n + i] = static_cast<float>(pcm[i]);
+                }
+            }
+        }
+        if (!target.lfe.empty()) {
+            auto dst = std::ranges::copy(lfe_history, target.lfe.begin()).out;
+            if (!tail) {
+                std::ranges::copy(source.lfe.first(frame_samples - peak_delay_samples), dst);
+                std::ranges::copy(source.lfe.last(peak_delay_samples), lfe_history.begin());
+            }
+        }
+        return true;
+    }
+
+    Status enqueue(const BasePlanes& source, std::shared_ptr<JocSignalBlock::Planes> pcm,
+                   std::int64_t input_start, Boundary boundary, bool tail) {
+        if (!reconstruct(source, *pcm, tail)) {
+            failed = true;
+            return Status::numerical_failure;
+        }
+        pending.info_.epoch = last->epoch;
+        pending.info_.sample_rate = last->rate;
+        pending.info_.start_sample = input_start - peak_delay_samples;
+        pending.info_.sample_count = tail ? tail_samples : frame_samples;
+        pending.info_.filter_tail = tail;
+        pending.info_.boundary = boundary;
+        pending.planes_ = std::move(pcm);
+        return Status::ok;
+    }
+
+    Status drain_tail() {
+        auto pcm = std::make_shared<JocSignalBlock::Planes>(last->rows, tail_samples, last->lfe);
+        // §6.6.5 carries the final coded point into the next frame, including
+        // steep offsets beyond slot 23. EOF policy holds that endpoint while
+        // draining §7 filter history. No parameter frame is consumed here.
+        const auto status = matrix.begin_frame(analysis.size(), std::span(endpoints).first(last->rows), 1);
+        assert(status == JocReconstructionStatus::ok);
+        (void)status;
+        auto result = enqueue({}, std::move(pcm), last->next_input, Boundary::continuous, true);
+        last.reset();
+        return result;
+    }
+};
+
+JocSignalDecoder::JocSignalDecoder(std::span<const float, 640> window)
+    : state_(std::make_unique<State>(window)) {}
+JocSignalDecoder::~JocSignalDecoder() = default;
+
+Status JocSignalDecoder::submit(const JocDecodedFrame& joc, const SceneFrame& base) {
+    auto& st = *state_;
+    if (st.failed) return Status::numerical_failure;
+    if (st.closed) return Status::input_closed;
+    if (st.pending.info_.sample_count) return Status::need_output;
+    if (auto status = validate_profile(joc); status != Status::ok) return status;
+    const auto& info = base.data().info;
+    if (info.sample_count != frame_samples ||
+        info.start_sample < std::numeric_limits<std::int64_t>::min() + peak_delay_samples ||
+        info.start_sample > std::numeric_limits<std::int64_t>::max() -
+                            (frame_samples + tail_samples - peak_delay_samples))
+        return Status::invalid_interval;
+    const auto source = base_planes(base, joc.downmix_config, joc.channels);
+    if (!source) return Status::incompatible_base_layout;
+
+    const auto count = joc.objects.size();
+    std::array<JocObjectMatrix, max_rows> rows;
+    for (std::size_t i = 0; i < count; ++i) {
+        auto row = joc.objects[i].matrix();
+        if (!row) return Status::missing_matrix;
+        rows[i] = *row;
+    }
+
+    const bool has_lfe = !source->lfe.empty();
+    const auto boundary = boundary_for(st.last, joc, info, has_lfe);
+    auto pcm = std::make_shared<JocSignalBlock::Planes>(count, frame_samples, has_lfe);
+    auto analysis = st.analysis.size() == joc.channels ? std::vector<QmfAnalysis>{} :
+                    make_banks<QmfAnalysis>(joc.channels, st.window);
+    auto synthesis = st.synthesis.size() == count ? std::vector<QmfSynthesis>{} :
+                     make_banks<QmfSynthesis>(count, st.window);
+
+    JocReconstructor fresh;
+    auto& next = boundary == Boundary::continuous ? st.matrix : fresh;
+    if (next.begin_frame(joc.channels, std::span(rows).first(count), joc.clip_gain) !=
+        JocReconstructionStatus::ok) return Status::invalid_parameters;
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& row = rows[i];
+        const auto final_point = row.coefficients.last(joc.channels * row.band_count);
+        auto saved = std::span(st.end_coefficients[i]).first(final_point.size());
+        std::ranges::copy(final_point, saved.begin());
+        st.endpoints[i] = {row.band_count, row.quantization_steps, 1, JocSlope::smooth, {}, saved};
+    }
+
+    if (boundary != Boundary::continuous) {
+        st.matrix = std::move(fresh);
+        if (analysis.empty()) {
+            for (auto& bank : st.analysis) bank.reset();
+        } else {
+            st.analysis = std::move(analysis);
+        }
+        if (synthesis.empty()) {
+            for (auto& bank : st.synthesis) bank.reset();
+        } else {
+            st.synthesis = std::move(synthesis);
+        }
+        st.lfe_history.fill(0);
+    }
+    st.last = Continuity{info.epoch, info.sample_rate, info.start_sample + frame_samples,
+                         joc.sequence_count, joc.downmix_config, count, has_lfe};
+    return st.enqueue(*source, std::move(pcm), info.start_sample, boundary, false);
+}
+
+JocSignalResult JocSignalDecoder::receive(std::size_t max_samples) {
+    auto& st = *state_;
+    if (st.failed) return {Status::numerical_failure, {}};
+    if (max_samples == 0) return {Status::invalid_chunk_size, {}};
+    if (!st.pending.info_.sample_count) {
+        if (!st.closed) return {Status::need_input, {}};
+        if (!st.last) return {Status::end_of_stream, {}};
+        if (auto status = st.drain_tail(); status != Status::ok) return {status, {}};
+    }
+    auto block = st.pending;
+    block.info_.sample_count = static_cast<std::uint32_t>(
+        std::min<std::size_t>(block.info_.sample_count, max_samples));
+    st.pending.info_.sample_count -= block.info_.sample_count;
+    if (st.pending.info_.sample_count) {
+        st.pending.info_.start_sample += block.info_.sample_count;
+        st.pending.offset_ += block.info_.sample_count;
+        st.pending.info_.boundary = Boundary::continuous;
+    } else {
+        st.pending = {};
+    }
+    return {Status::ok, std::move(block)};
+}
+
+void JocSignalDecoder::finish() noexcept { state_->closed = true; }
+void JocSignalDecoder::reset() noexcept {
+    state_->pending = {};
+    state_->last.reset();
+    state_->closed = false;
+    state_->failed = false;
+}
+
+} // namespace ooa

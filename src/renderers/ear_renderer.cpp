@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "ooa/renderer.hpp"
+
+#include <ear/bs2051.hpp>
+#include <ear/dsp/gain_interpolator.hpp>
+#include <ear/exceptions.hpp>
+#include <ear/gain_calculators.hpp>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <limits>
+#include <string_view>
+
+namespace ooa {
+namespace {
+
+using Gains = std::vector<float>;
+using Planes = std::vector<std::vector<float>>;
+using SampleIndex = ear::dsp::SampleIndex;
+
+// All integer sample offsets in a window are exactly representable by the
+// float interpolator, and its signed long subtraction fits even on LLP64.
+constexpr std::uint32_t window_size = 1u << 24;
+
+std::string_view ear_label(SpeakerRole role) noexcept {
+    using enum SpeakerRole;
+    switch (role) {
+    case front_left: return "M+030";
+    case front_right: return "M-030";
+    case centre: return "M+000";
+    case lfe: return "LFE1";
+    case surround_left: return "M+110";
+    case surround_right: return "M-110";
+    case side_left: return "M+090";
+    case side_right: return "M-090";
+    case rear_left: return "M+135";
+    case rear_right: return "M-135";
+    case top_front_left: return "U+030";
+    case top_front_right: return "U-030";
+    case top_side_left: return "U+090";
+    case top_side_right: return "U-090";
+    case top_rear_left: return "U+110";
+    case top_rear_right: return "U-110";
+    default: return {};
+    }
+}
+
+// Keep libear's channel order: its BS.2051 triangulations use canonical
+// indices. Map to the host order only when accumulating the output.
+struct PannerLayout {
+    ear::Layout layout;
+    std::vector<std::size_t> target_indices;
+};
+
+std::optional<PannerLayout> panner_layout(const SpeakerLayout& target) {
+    struct Profile { const char* base; const char* with_top_sides; };
+    constexpr Profile profiles[] = {{"0+2+0", nullptr}, {"0+5+0", nullptr}, {"2+5+0", nullptr},
+                                    {"0+7+0", nullptr}, {"4+5+0", nullptr},
+                                    {"0+5+0", "ooa-512-side"}, {"0+7+0", "ooa-712-side"}};
+    for (const auto& profile : profiles) {
+        auto layout = ear::getLayout(profile.base);
+        if (profile.with_top_sides) {
+            auto upper = ear::getLayout("9+10+3");
+            layout.name(profile.with_top_sides);
+            layout.channels().push_back(upper.channelWithName("U+090"));
+            layout.channels().push_back(upper.channelWithName("U-090"));
+        }
+        if (layout.channels().size() != target.size()) continue;
+        std::vector<std::size_t> indices;
+        for (auto& channel : layout.channels()) {
+            auto found = std::find_if(target.begin(), target.end(), [&](const Speaker& speaker) {
+                return ear_label(speaker.role) == channel.name();
+            });
+            if (found == target.end()) break;
+            indices.push_back(static_cast<std::size_t>(found - target.begin()));
+            if (!channel.isLfe()) {
+                // The direct panner consumes direction. Speaker distance is
+                // preserved in the output descriptor for host calibration.
+                channel.polarPosition({found->position->azimuth, found->position->elevation, 1.0});
+            }
+        }
+        if (indices.size() != target.size()) continue;
+        bool valid = true;
+        layout.checkPositions([&](const std::string&) { valid = false; });
+        if (valid) return PannerLayout{std::move(layout), std::move(indices)};
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+struct ObjectBuffer {
+    explicit ObjectBuffer(std::size_t channels, std::size_t samples)
+        : planes(channels, std::vector<float>(samples)), pointers(channels) {}
+    Planes planes;
+    std::vector<float*> pointers;
+
+    void apply(const float* input, std::size_t offset, std::size_t count, const Gains& first,
+               const Gains& last, SampleIndex phase = 0, SampleIndex duration = 0) {
+        using Dsp = ear::dsp::LinearInterpVector;
+        while (count) {
+            auto chunk = static_cast<SampleIndex>(std::min<std::size_t>(count, window_size));
+            for (std::size_t c = 0; c < planes.size(); ++c) pointers[c] = planes[c].data() + offset;
+            auto in = input + offset;
+            if (duration == 0) {
+                Dsp::apply_constant(&in, pointers.data(), 0, chunk, last);
+            } else {
+                Dsp::apply_interp(&in, pointers.data(), 0, chunk, phase, 0, duration, first, last);
+                phase += chunk;
+            }
+            offset += chunk;
+            count -= chunk;
+        }
+    }
+};
+
+void mix(const std::vector<float>& signal, std::vector<float>& out) {
+    for (std::size_t i = 0; i < signal.size(); ++i) out[i] += signal[i];
+}
+
+void render_bed(const DirectSpeakers& bed, const SceneFrame& frame, RenderedAudio& out) {
+    for (std::size_t i = 0; i < bed.layout.size(); ++i) {
+        const auto role = bed.playback_role(i);
+        auto target = std::find_if(out.layout.begin(), out.layout.end(), [&](const Speaker& speaker) {
+            return role == speaker.role && bed.layout[i].custom_id == speaker.custom_id;
+        });
+        if (target == out.layout.end()) throw RenderError::missing_speaker;
+        mix(frame.plane(bed.signals[i])->samples, out.planes[target - out.layout.begin()]);
+    }
+}
+
+std::uint64_t elapsed(std::int64_t begin, std::int64_t end) noexcept {
+    return static_cast<std::uint64_t>(end) - static_cast<std::uint64_t>(begin);
+}
+
+void gains_at(const Gains& first, const Gains& last, std::uint64_t phase,
+              std::uint64_t duration, Gains& out) {
+    // Subtract in integer samples before converting to double, including
+    // near the end of a ramp spanning more than 2^53 samples.
+    const bool nearer_end = phase > duration / 2;
+    const auto& from = nearer_end ? last : first;
+    const auto& to = nearer_end ? first : last;
+    const auto distance = nearer_end ? duration - phase : phase;
+    const auto fraction = static_cast<double>(distance) / static_cast<double>(duration);
+    for (std::size_t i = 0; i < out.size(); ++i)
+        out[i] = static_cast<float>(std::lerp(static_cast<double>(from[i]),
+                                              static_cast<double>(to[i]), fraction));
+}
+
+} // namespace
+
+struct EarRenderer::ObjectPanner {
+    ObjectPanner(const ear::Layout& layout, std::vector<std::size_t> target_indices)
+        : calculator(layout), targets(std::move(target_indices)),
+          direct(targets.size()), diffuse(targets.size()) {}
+
+    ear::GainCalculatorObjects calculator;
+    std::vector<std::size_t> targets;
+    std::vector<double> direct, diffuse;
+
+    void calculate(double azimuth, double elevation, double gain) {
+        ear::ObjectsTypeMetadata metadata;
+        metadata.position = ear::PolarPosition{azimuth, elevation, 1.0};
+        metadata.gain = gain;
+        calculator.calculate(metadata, direct, diffuse);
+    }
+
+    bool reproduces_speaker_directions(const ear::Layout& layout) {
+        // The backend builds regions from nominal facets and real positions.
+        // Installation angle limits alone do not detect overlapping regions.
+        for (std::size_t i = 0; i < layout.channels().size(); ++i) {
+            const auto& channel = layout.channels()[i];
+            if (channel.isLfe()) continue;
+            const auto p = channel.polarPosition();
+            calculate(p.azimuth, p.elevation, 1.0);
+            for (std::size_t c = 0; c < direct.size(); ++c)
+                if (!(std::abs(direct[c] - (i == c ? 1.0 : 0.0)) <= 1e-6)) return false;
+        }
+        return true;
+    }
+
+    void gains(double azimuth, double elevation, double gain, Gains& out) {
+        calculate(azimuth, elevation, gain);
+        for (std::size_t c = 0; c < direct.size(); ++c) {
+            if (!(std::abs(direct[c]) <= std::numeric_limits<float>::max()))
+                throw RenderError::numeric_overflow;
+            out[c] = static_cast<float>(direct[c]);
+        }
+    }
+
+    void gains(const AdmPolarState& state, Gains& out) {
+        if (state.distance != 1.0) throw RenderError::unsupported_adm_distance;
+        gains(state.azimuth, state.elevation, state.gain, out);
+    }
+
+    void gains(const ObjectState& state, Gains& out) {
+        const auto p = state.position;
+        const auto scale = std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)});
+        if (scale == 0.0) throw RenderError::undefined_physical_direction;
+        const auto direction = *to_polar({p.x / scale, p.y / scale, p.z / scale});
+        gains(direction.azimuth, direction.elevation, state.gain, out);
+    }
+
+    void render(const AdmPolarRamp& ramp, const float* input, ObjectBuffer& out,
+                std::int64_t origin, std::int64_t sample, std::int64_t stop) {
+        Gains last(targets.size());
+        gains(ramp.last, last);
+        if (sample < ramp.end_sample) {
+            Gains first(targets.size()), a(targets.size()), b(targets.size());
+            gains(ramp.first, first);
+            const auto duration = elapsed(ramp.begin_sample, ramp.end_sample);
+            // Align the DSP window to the original ramp so a re-framed stream
+            // evaluates the same endpoint values and the same local phase.
+            while (sample < std::min(stop, ramp.end_sample)) {
+                const auto phase = elapsed(ramp.begin_sample, sample);
+                const auto offset = phase % window_size;
+                const auto window_end = std::min<std::uint64_t>(window_size, duration - (phase - offset));
+                // The set bits in window_end partition this window into
+                // descending powers of two. Its highest bit differing from
+                // offset selects the subwindow containing this sample.
+                const auto length = std::bit_floor(offset ^ window_end);
+                const auto local = offset % length;
+                const auto base = phase - local;
+                const auto count = std::min<std::uint64_t>(length - local, stop - sample);
+                gains_at(first, last, base, duration, a);
+                gains_at(first, last, base + length, duration, b);
+                out.apply(input, sample - origin, count, a, b, static_cast<SampleIndex>(local),
+                          static_cast<SampleIndex>(length));
+                sample += static_cast<std::int64_t>(count);
+            }
+        }
+        out.apply(input, sample - origin, stop - sample, last, last);
+    }
+
+    void render(const PhysicalRamp& ramp, const float* input, ObjectBuffer& out,
+                std::int64_t origin, std::int64_t sample, std::int64_t stop) {
+        Gains values(targets.size());
+        for (; sample < std::min(stop, ramp.end_sample); ++sample) {
+            gains(sample_physical(ramp, sample), values);
+            auto offset = static_cast<std::size_t>(sample - origin);
+            for (std::size_t c = 0; c < values.size(); ++c)
+                out.planes[c][offset] = input[offset] * values[c];
+        }
+        if (sample < stop) {
+            gains(ramp.last, values);
+            out.apply(input, sample - origin, stop - sample, values, values);
+        }
+    }
+
+    void render(const MonoObject& object, const SceneFrame& frame, ObjectBuffer& buffer,
+                RenderedAudio& out) {
+        const auto origin = out.info.start_sample;
+        const auto* input = frame.plane(object.signal)->samples.data();
+        const ObjectMotion* active = &object.initial;
+        auto begin = origin;
+        auto render_until = [&](std::int64_t stop) {
+            std::visit([&](const auto& ramp) { render(ramp, input, buffer, origin, begin, stop); },
+                       *active);
+            begin = stop;
+        };
+        for (const auto& update : object.updates) {
+            render_until(std::visit([](const auto& ramp) { return ramp.begin_sample; }, update));
+            active = &update;
+        }
+        render_until(origin + out.info.sample_count);
+        for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], out.planes[targets[c]]);
+    }
+};
+
+EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch)
+    : target_(std::move(target)), sample_rate_(sample_rate), epoch_(epoch) {
+    if (auto layout = panner_layout(target_)) {
+        try {
+            auto panner = std::make_unique<ObjectPanner>(layout->layout, std::move(layout->target_indices));
+            if (panner->reproduces_speaker_directions(layout->layout)) objects_ = std::move(panner);
+        } catch (const ear::invalid_argument&) {
+            // The backend found an uncovered direction during setup. Native
+            // bed routing remains available on this validated target.
+        }
+    }
+}
+
+EarRenderer::~EarRenderer() = default;
+
+RendererSetup EarRenderer::create(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch) {
+    if (!validate_layout(target)) return {RenderError::invalid_layout, {}};
+    if (sample_rate == 0) return {RenderError::invalid_sample_rate, {}};
+    try {
+        auto renderer = std::unique_ptr<EarRenderer>(new EarRenderer(std::move(target), sample_rate, epoch));
+        return {RenderError::none, std::move(renderer)};
+    } catch (const std::bad_alloc&) {
+        throw;
+    } catch (const std::exception&) {
+        return {RenderError::backend_failure, {}};
+    }
+}
+
+bool EarRenderer::supports_objects() const noexcept { return objects_ != nullptr; }
+
+RenderResult EarRenderer::process(const SceneFrame& frame) {
+    const auto& data = frame.data();
+    const auto& info = data.info;
+    if (drained_) return {RenderError::drained, {}};
+    if (epoch_ != info.epoch) return {RenderError::epoch_mismatch, {}};
+    if (sample_rate_ != info.sample_rate) return {RenderError::sample_rate_mismatch, {}};
+    if (next_sample_ && *next_sample_ != info.start_sample) return {RenderError::discontinuity, {}};
+    RenderedAudio out{info, target_, Planes(target_.size(), std::vector<float>(info.sample_count))};
+    std::optional<ObjectBuffer> buffer;
+    try {
+        for (const auto& element : data.elements) {
+            if (const auto* object = std::get_if<MonoObject>(&element.content)) {
+                if (!objects_) return {RenderError::unsupported_object_layout, {}};
+                if (!buffer) buffer.emplace(target_.size(), info.sample_count);
+                objects_->render(*object, frame, *buffer, out);
+            } else {
+                render_bed(std::get<DirectSpeakers>(element.content), frame, out);
+            }
+        }
+        for (const auto& plane : out.planes)
+            if (!std::all_of(plane.begin(), plane.end(), [](float x) { return std::isfinite(x); }))
+                return {RenderError::numeric_overflow, {}};
+    } catch (RenderError error) {
+        return {error, {}};
+    } catch (const ear::invalid_argument&) {
+        return {RenderError::unsupported_object_layout, {}};
+    } catch (const std::bad_alloc&) {
+        throw;
+    } catch (const std::exception&) {
+        return {RenderError::backend_failure, {}};
+    }
+    next_sample_ = info.start_sample + info.sample_count;
+    return {RenderError::none, std::move(out)};
+}
+
+void EarRenderer::reset(std::uint64_t epoch) noexcept {
+    epoch_ = epoch;
+    next_sample_.reset();
+    drained_ = false;
+}
+
+} // namespace ooa

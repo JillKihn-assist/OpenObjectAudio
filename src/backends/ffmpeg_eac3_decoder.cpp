@@ -65,8 +65,8 @@ SpeakerRole speaker_role(AVChannel channel, std::uint64_t source) {
     case AV_CHAN_FRONT_RIGHT: return SpeakerRole::front_right;
     case AV_CHAN_FRONT_CENTER: return SpeakerRole::centre;
     case AV_CHAN_LOW_FREQUENCY: return SpeakerRole::lfe;
-    case AV_CHAN_SIDE_LEFT: return SpeakerRole::side_left;
-    case AV_CHAN_SIDE_RIGHT: return SpeakerRole::side_right;
+    case AV_CHAN_SIDE_LEFT: return SpeakerRole::surround_left;
+    case AV_CHAN_SIDE_RIGHT: return SpeakerRole::surround_right;
     case AV_CHAN_BACK_LEFT: return SpeakerRole::rear_left;
     case AV_CHAN_BACK_RIGHT: return SpeakerRole::rear_right;
     case AV_CHAN_BACK_CENTER: return SpeakerRole::back_centre;
@@ -89,6 +89,17 @@ SpeakerRole speaker_role(AVChannel channel, std::uint64_t source) {
     case AV_CHAN_TOP_BACK_RIGHT: return SpeakerRole::top_rear_right;
     default: fail(Status::unsupported_channel, Stage::audio_frame, source, channel);
     }
+}
+
+SurroundReference surround_reference(std::uint64_t mask) noexcept {
+    constexpr auto overhead = AV_CH_TOP_FRONT_LEFT | AV_CH_TOP_FRONT_CENTER | AV_CH_TOP_FRONT_RIGHT |
+                              AV_CH_TOP_SIDE_LEFT | AV_CH_TOP_CENTER | AV_CH_TOP_SIDE_RIGHT |
+                              AV_CH_TOP_BACK_LEFT | AV_CH_TOP_BACK_CENTER | AV_CH_TOP_BACK_RIGHT |
+                              AV_CH_TOP_SURROUND_LEFT | AV_CH_TOP_SURROUND_RIGHT;
+    const auto horizontal = mask & ~(overhead | AV_CH_LOW_FREQUENCY | AV_CH_LOW_FREQUENCY_2);
+    // OOA presents Ls/Rs at the side positions for the complete seven-channel
+    // horizontal layer (TS 102 366 Annex I; BS.2051 system I).
+    return horizontal == AV_CH_LAYOUT_7POINT0 ? SurroundReference::side_pair : SurroundReference::as_labelled;
 }
 
 std::vector<std::uint8_t> pack_bits(BitRange range) {
@@ -201,6 +212,7 @@ struct FfmpegEac3Decoder::Impl {
         const bool dual_mono = first.frame.header.audio_coding_mode == 0;
         if (dual_mono) decoded.selected_dual_mono_programme = options.dual_mono_programme;
         DirectSpeakers bed;
+        bed.surround_reference = surround_reference(frame->ch_layout.u.mask);
         for (int i = 0; i < frame->ch_layout.nb_channels; ++i) {
             auto channel = av_channel_layout_channel_from_index(&frame->ch_layout, i);
             if (dual_mono && channel != AV_CHAN_LOW_FREQUENCY) {

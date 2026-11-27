@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/scene.hpp"
+#include "sample_interpolation.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -10,11 +11,6 @@ bool valid_state(const ObjectState& state) noexcept {
     return is_valid(state.position) && std::isfinite(state.gain) && state.gain >= 0.0;
 }
 
-// Unsigned subtraction gives the exact nonnegative distance between ordered
-// int64 timestamps, including intervals spanning zero and larger than INT64_MAX.
-std::uint64_t frame_distance(std::int64_t later, std::int64_t earlier) noexcept {
-    return static_cast<std::uint64_t>(later) - static_cast<std::uint64_t>(earlier);
-}
 } // namespace
 
 SceneValidation validate_scene(const ObjectScene& scene, std::size_t pcm_channels) noexcept {
@@ -45,12 +41,9 @@ std::optional<ObjectState> sample_object(const ObjectTrack& track, std::int64_t 
     if (it == track.segments.begin()) return std::nullopt;
     --it;
     if (frame >= it->end_frame) return std::nullopt;
-    const double fraction = static_cast<double>(frame_distance(frame, it->begin_frame))
-                          / static_cast<double>(frame_distance(it->end_frame, it->begin_frame));
-    return ObjectState{{std::lerp(it->first.position.x, it->last.position.x, fraction),
-                        std::lerp(it->first.position.y, it->last.position.y, fraction),
-                        std::lerp(it->first.position.z, it->last.position.z, fraction)},
-                       std::lerp(it->first.gain, it->last.gain, fraction)};
+    return detail::interpolate_physical(it->first, it->last,
+                                        detail::sample_distance(frame, it->end_frame),
+                                        detail::sample_distance(it->begin_frame, frame));
 }
 
 } // namespace ooa
