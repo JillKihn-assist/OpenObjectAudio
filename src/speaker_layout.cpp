@@ -96,14 +96,16 @@ SpeakerLayout make_layout(LayoutPreset preset) {
     return speakers;
 }
 
-LayoutValidation validate_layout(std::span<const Speaker> layout) noexcept {
+LayoutValidation validate_layout(std::span<const Speaker> layout, LayoutPurpose purpose) noexcept {
     if (layout.empty()) return {LayoutError::empty, 0};
     for (std::size_t i = 0; i < layout.size(); ++i) {
         const auto& speaker = layout[i];
         if (!valid_role(speaker.role)
             || ((speaker.role == SpeakerRole::custom) != (speaker.custom_id != 0)))
             return {LayoutError::invalid_identity, i};
-        if (!speaker.position && speaker.role != SpeakerRole::lfe)
+        const bool requires_position = speaker.role == SpeakerRole::custom ||
+            (purpose == LayoutPurpose::rendering_target && speaker.role != SpeakerRole::lfe);
+        if (!speaker.position && requires_position)
             return {LayoutError::missing_position, i};
         if (speaker.position && (!is_valid(*speaker.position) || speaker.position->distance == 0.0))
             return {LayoutError::invalid_position, i};

@@ -43,8 +43,8 @@ enum class SpeakerRole {
 
 struct Speaker {
     SpeakerRole role{SpeakerRole::custom};
-    // Non-LFE speakers require a direction and positive distance. LFE has no
-    // directional panning position; its optional physical placement is separate.
+    // Named source channels may carry only a role. Directional output speakers
+    // and custom channels require a position. LFE placement is optional.
     std::optional<PolarPosition> position;
     // Positive and unique for custom speakers; zero for named roles.
     std::uint32_t custom_id{};
@@ -73,7 +73,10 @@ struct LayoutValidation {
     explicit operator bool() const noexcept { return error == LayoutError::none; }
 };
 
-LayoutValidation validate_layout(std::span<const Speaker> layout) noexcept;
+enum class LayoutPurpose { rendering_target, source_description };
+
+LayoutValidation validate_layout(std::span<const Speaker> layout,
+                                 LayoutPurpose purpose = LayoutPurpose::rendering_target) noexcept;
 
 enum class MappingError {
     none, invalid_source, invalid_target, channel_count_mismatch,

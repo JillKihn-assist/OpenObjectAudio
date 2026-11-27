@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "ooa/scene.hpp"
+
+#include <memory>
+#include <string>
+#include <variant>
+
+namespace ooa {
+
+enum class ElementId : std::uint64_t {};
+enum class SignalId : std::uint64_t {};
+
+struct CodecValidRange {
+    // Known codec trim boundaries within this frame; end is exclusive.
+    std::optional<std::uint32_t> begin;
+    std::optional<std::uint32_t> end;
+};
+
+struct FrameInfo {
+    std::uint64_t epoch{};
+    std::uint32_t sample_rate{};
+    std::int64_t start_sample{};
+    std::uint32_t sample_count{};
+    CodecValidRange codec_valid;
+};
+
+struct SignalPlane {
+    SignalId id{};
+    std::vector<float> samples;
+};
+
+struct AdmPolarState {
+    double azimuth{};   // ADM degrees, left positive.
+    double elevation{}; // ADM degrees, up positive.
+    double distance{1.0};
+    double gain{1.0};   // Linear amplitude.
+};
+
+template <class State>
+struct FrameRamp {
+    // Original absolute sample positions, including endpoints outside this frame.
+    // At and after end_sample, last is held. A zero-duration ramp sets last.
+    std::int64_t begin_sample{};
+    std::int64_t end_sample{};
+    State first;
+    State last;
+};
+
+using PhysicalRamp = FrameRamp<ObjectState>;
+using AdmPolarRamp = FrameRamp<AdmPolarState>;
+using ObjectMotion = std::variant<PhysicalRamp, AdmPolarRamp>;
+
+struct MonoObject {
+    SignalId signal{};
+    ObjectMotion initial;               // Already in effect at frame start.
+    std::vector<ObjectMotion> updates;  // Subsequent activations in this frame.
+};
+
+struct DirectSpeakers {
+    SpeakerLayout layout;
+    std::vector<SignalId> signals; // One signal per speaker in layout order.
+};
+
+struct SceneElement {
+    ElementId id{};
+    std::variant<MonoObject, DirectSpeakers> content;
+};
+
+struct NativeBlob {
+    std::string format_namespace;
+    std::uint64_t version{};
+    std::uint64_t payload_id{};
+    std::uint64_t access_unit{};
+    std::uint64_t source_byte_offset{}; // Original stream offset of source syncframe.
+    bool word_swapped{}; // Source bit coordinates refer to the unswapped syncframe.
+    std::uint64_t source_bit_offset{};
+    std::uint64_t bit_count{};
+    std::vector<std::uint8_t> bytes; // Normalized MSB-first; unused low bits zero.
+};
+
+struct SceneFrameData {
+    FrameInfo info;
+    std::vector<SignalPlane> planes;
+    // Adapter supplies the active set at start_sample. Introductions and removals
+    // start a new frame; subsequent frames can carry an unfinished initial ramp.
+    std::vector<SceneElement> elements;
+    std::vector<NativeBlob> blobs;
+};
+
+enum class FrameError {
+    none, invalid_sample_rate, invalid_interval, invalid_codec_range,
+    invalid_signal_id, duplicate_signal_id, invalid_pcm_length, nonfinite_pcm,
+    invalid_element_id, duplicate_element_id, unknown_signal, invalid_bed,
+    invalid_motion, conflicting_update, invalid_blob
+};
+
+class SceneFrame;
+struct SceneFrameResult {
+    FrameError error{};
+    std::shared_ptr<const SceneFrame> frame;
+    explicit operator bool() const noexcept { return frame != nullptr; }
+};
+
+class SceneFrame final {
+public:
+    // Worker operation. Copies PCM and metadata into independent storage.
+    // Allocation errors propagate.
+    [[nodiscard]] static SceneFrameResult create(const SceneFrameData& input);
+    [[nodiscard]] const SceneFrameData& data() const noexcept { return data_; }
+    [[nodiscard]] const SignalPlane* plane(SignalId id) const noexcept;
+private:
+    explicit SceneFrame(const SceneFrameData& input) : data_(input) {}
+    SceneFrame(const SceneFrame&) = delete;
+    SceneFrame& operator=(const SceneFrame&) = delete;
+    SceneFrameData data_;
+};
+
+// Borrowed from a validated frame, with sample in the frame's half-open interval.
+[[nodiscard]] const ObjectMotion& motion_at(const MonoObject& object, std::int64_t sample) noexcept;
+[[nodiscard]] ObjectState sample_physical(const PhysicalRamp& ramp, std::int64_t sample) noexcept;
+// Interpolate the two endpoint loudspeaker gain vectors using this fraction.
+[[nodiscard]] double gain_ramp_fraction(const AdmPolarRamp& ramp, std::int64_t sample) noexcept;
+
+} // namespace ooa

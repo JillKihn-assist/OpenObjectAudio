@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "ooa/scene_frame.hpp"
+
+#include <algorithm>
+#include <array>
+#include <future>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace {
+using namespace ooa;
+constexpr SignalId vocal{91}, strings{28};
+constexpr ElementId lead{19}, rear{44};
+
+void check(bool condition, const char* why) {
+    if (!condition) throw std::runtime_error(why);
+}
+
+MonoObject& object(SceneFrameData& data, std::size_t index = 0) {
+    return std::get<MonoObject>(data.elements.at(index).content);
+}
+
+SceneFrameData example() {
+    PhysicalRamp initial{-8, 0, {{-4, 0, 2}, 0.0}, {{4, 8, -6}, 2.0}};
+    PhysicalRamp update{1, 3, {{4, 8, -6}, 2.0}, {{8, 0, -2}, 0.0}};
+    AdmPolarRamp adm{-6, 2, {30, 0, 1, 1}, {-30, 0, 1, 0.5}};
+    return {{9, 48000, -4, 8, {2, {}}},
+            {{vocal, {2,-2,3,-3,4,-4,5,-5}}, {strings, {1,1,1,1,1,1,1,1}}},
+            {{lead, MonoObject{vocal, initial, {update}}}, {rear, MonoObject{strings, adm, {}}}},
+            {{"etsi.emdf", 0, 14, 37, 4096, true, 13, 10, {0x8d, 0x80}}}};
+}
+
+auto build(const SceneFrameData& data) {
+    auto r = SceneFrame::create(data);
+    check(static_cast<bool>(r), "valid frame construction");
+    return r.frame;
+}
+
+void ownership() {
+    auto frame = [] {
+        auto data = example();
+        auto result = build(data);
+        data.planes[0].samples[0] = 0;
+        data.elements[0].id = ElementId{32};
+        object(data).updates.clear();
+        data.blobs[0].bytes.clear();
+        return result;
+    }();
+    auto reader = [frame] {
+        const auto& data = frame->data();
+        const auto& blob = data.blobs.at(0);
+        const auto& lead_object = std::get<MonoObject>(data.elements.at(0).content);
+        return data.info.epoch == 9 && data.info.start_sample == -4 &&
+               data.info.codec_valid.begin == 2 && !data.info.codec_valid.end &&
+               data.elements[0].id == lead && lead_object.updates.size() == 1 &&
+               frame->plane(lead_object.signal)->samples[0] == 2 &&
+               blob.source_bit_offset == 13 && blob.bit_count == 10 && blob.word_swapped &&
+               blob.source_byte_offset == 4096 && blob.access_unit == 37 &&
+               blob.bytes == std::vector<std::uint8_t>{0x8d, 0x80};
+    };
+    auto reading = std::async(std::launch::async, reader);
+    check(reader() && reading.get(), "readers retain frame and nested storage after upstream teardown");
+}
+
+void retained_writable_aliases() {
+    auto input = example();
+    float& sample = input.planes.front().samples.front();
+    ElementId& id = input.elements.front().id;
+    auto& ramp = std::get<PhysicalRamp>(object(input).updates.front());
+    auto& byte = input.blobs.front().bytes.front();
+    auto result = SceneFrame::create(std::move(input));
+    check(static_cast<bool>(result), "frame created from an rvalue");
+    sample = 42;
+    id = ElementId{77};
+    ramp.end_sample = 99;
+    byte = 0;
+    const auto& snapshot = result.frame->data();
+    const auto& stored = std::get<MonoObject>(snapshot.elements.front().content);
+    check(result.frame->plane(stored.signal)->samples.front() == 2 &&
+          snapshot.elements.front().id == lead &&
+          std::get<PhysicalRamp>(stored.updates.front()).end_sample == 3 &&
+          snapshot.blobs.front().bytes.front() == 0x8d, "frame owns independent nested storage");
+}
+
+void role_only_bed() {
+    SceneFrameData input;
+    input.info = {1, 48000, 0, 2, {}};
+    input.planes = {{strings, {5,6}}, {vocal, {1,2}}};
+    SpeakerLayout roles{{SpeakerRole::front_left, {}, 0}, {SpeakerRole::front_right, {}, 0}};
+    input.elements.push_back({lead, DirectSpeakers{roles, {vocal, strings}}});
+    auto frame = build(input);
+    const auto& bed = std::get<DirectSpeakers>(frame->data().elements.front().content);
+    check(bed.layout[0].role == SpeakerRole::front_left && !bed.layout[0].position &&
+          frame->plane(bed.signals[0])->samples[1] == 2, "FL label binds left PCM");
+    check(bed.layout[1].role == SpeakerRole::front_right && !bed.layout[1].position &&
+          frame->plane(bed.signals[1])->samples[1] == 6, "FR label binds right PCM");
+}
+
+void bindings() {
+    auto data = example();
+    std::reverse(data.planes.begin(), data.planes.end());
+    data.elements.push_back({ElementId{70}, MonoObject{strings, object(data, 1).initial, {}}});
+    auto frame = build(data);
+    for (const auto& element : frame->data().elements) {
+        const auto signal = std::get<MonoObject>(element.content).signal;
+        const auto plane = frame->plane(signal);
+        check(plane && plane->samples[1] == (element.id == lead ? -2 : 1),
+              "stable binding across plane permutation and intentional reuse");
+    }
+    check(!frame->plane(SignalId{5}), "unbound signal lookup");
+}
+
+void beds() {
+    constexpr std::array presets{LayoutPreset::stereo, LayoutPreset::surround_5_1,
+                                  LayoutPreset::itu_2_5_0, LayoutPreset::surround_7_1_2_top_side};
+    constexpr std::array<std::size_t, 4> counts{2, 6, 8, 10};
+    for (std::size_t p = 0; p < presets.size(); ++p) {
+        SceneFrameData data;
+        data.info = {1, 48000, 0, 1, {}};
+        DirectSpeakers bed{make_layout(presets[p]), {}};
+        check(bed.layout.size() == counts[p], "bed channel count");
+        for (std::size_t i = 0; i < counts[p]; ++i) {
+            const SignalId id{100 + i};
+            bed.signals.push_back(id);
+            data.planes.push_back({id, {static_cast<float>(i + 1)}});
+        }
+        std::reverse(data.planes.begin(), data.planes.end());
+        data.elements.push_back({ElementId{45}, bed});
+        auto result = SceneFrame::create(data);
+        check(static_cast<bool>(result), "owned bed frame");
+        const auto& output = std::get<DirectSpeakers>(result.frame->data().elements[0].content);
+        for (std::size_t i = 0; i < counts[p]; ++i) {
+            check(output.layout[i].role == bed.layout[i].role &&
+                  result.frame->plane(output.signals[i])->samples.at(0) == static_cast<float>(i + 1),
+                  "speaker identity addresses original signal");
+        }
+        if (counts[p] >= 6) check(output.layout[3].role == SpeakerRole::lfe, "LFE role preserved");
+    }
+}
+
+struct Sample {
+    ObjectState physical;
+    double fraction;
+};
+
+Sample read(const SceneFrame& frame, std::int64_t t) {
+    auto& elements = frame.data().elements;
+    const auto& motion = motion_at(std::get<MonoObject>(elements[0].content), t);
+    const auto& adm = motion_at(std::get<MonoObject>(elements[1].content), t);
+    return {sample_physical(std::get<PhysicalRamp>(motion), t),
+            gain_ramp_fraction(std::get<AdmPolarRamp>(adm), t)};
+}
+
+void timing() {
+    auto data = example();
+    auto whole = build(data);
+    auto left = data;
+    auto right = data;
+    // Split exactly at a property update. The second frame starts with its snapshot.
+    left.info.sample_count = 5;
+    right.info.start_sample = 1;
+    right.info.sample_count = 3;
+    right.info.codec_valid = {0, {}};
+    object(left).updates.clear();
+    object(right).initial = object(right).updates.front();
+    object(right).updates.clear();
+    for (auto& p : left.planes) p.samples.resize(5);
+    for (auto& p : right.planes) p.samples.erase(p.samples.begin(), p.samples.begin() + 5);
+    const auto a = build(left), b = build(right);
+    constexpr std::array<double, 8> x{0,1,2,3,4,4,6,8};
+    constexpr std::array<double, 8> gain{1,1.25,1.5,1.75,2,2,1,0};
+    constexpr std::array<double, 8> t_adm{0.25,0.375,0.5,0.625,0.75,0.875,1,1};
+    for (std::size_t i = 0; i < 8; ++i) {
+        const auto t = -4 + static_cast<std::int64_t>(i);
+        auto full = read(*whole, t);
+        auto split = read(t < 1 ? *a : *b, t);
+        check(full.physical.position.x == x[i] && full.physical.gain == gain[i] &&
+              full.fraction == t_adm[i], "physical state and ADM speaker-gain fraction");
+        check(split.physical.position.x == x[i] && split.physical.gain == gain[i] &&
+              split.fraction == t_adm[i], "split preserves original ramp phase");
+    }
+    const auto lo = std::numeric_limits<std::int64_t>::min();
+    const auto hi = std::numeric_limits<std::int64_t>::max();
+    check(gain_ramp_fraction({lo,hi,{},{}}, 0) == 0.5, "ramp across full signed domain");
+    check(gain_ramp_fraction({hi-4,hi,{},{}}, hi-3) == 0.25, "single sample at extreme PTS");
+    check(sample_physical({1,1,{{},0},{{},3}}, 1).gain == 3, "instantaneous gain update");
+}
+
+void invalid_inputs() {
+    auto reject = [](auto mutate, FrameError expected) {
+        auto data = example();
+        mutate(data);
+        auto r = SceneFrame::create(data);
+        check(r.error == expected && !r.frame, "invalid frame rejected atomically");
+    };
+    reject([](auto& d){ d.planes[0].samples.pop_back(); }, FrameError::invalid_pcm_length);
+    reject([](auto& d){ d.planes[0].samples[0] = std::numeric_limits<float>::quiet_NaN(); }, FrameError::nonfinite_pcm);
+    reject([](auto& d){ d.planes[0].id = strings; }, FrameError::duplicate_signal_id);
+    reject([](auto& d){ d.elements[0].id = rear; }, FrameError::duplicate_element_id);
+    reject([](auto& d){ d.planes[0].id = {}; }, FrameError::invalid_signal_id);
+    reject([](auto& d){ d.elements[1].id = {}; }, FrameError::invalid_element_id);
+    reject([](auto& d){ object(d).signal = SignalId{82}; }, FrameError::unknown_signal);
+    reject([](auto& d){ d.info.sample_rate = 0; }, FrameError::invalid_sample_rate);
+    reject([](auto& d){ d.info.start_sample = std::numeric_limits<std::int64_t>::max()-7; }, FrameError::invalid_interval);
+    reject([](auto& d){ d.info.codec_valid.end = 1; }, FrameError::invalid_codec_range);
+    reject([](auto& d){ d.info.codec_valid.end = 9; }, FrameError::invalid_codec_range);
+    reject([](auto& d){ d.info.sample_count = UINT32_MAX; }, FrameError::invalid_pcm_length);
+    reject([](auto& d){ std::get<PhysicalRamp>(object(d).updates[0]).begin_sample = -1; }, FrameError::conflicting_update);
+    reject([](auto& d){ object(d).updates.push_back(PhysicalRamp{4,5,{},{}}); }, FrameError::conflicting_update);
+    reject([](auto& d){ object(d).updates.push_back(PhysicalRamp{1,1,{},{}}); }, FrameError::conflicting_update);
+    reject([](auto& d){ std::get<PhysicalRamp>(object(d).initial).first.gain = -1; }, FrameError::invalid_motion);
+    reject([](auto& d){ std::get<AdmPolarRamp>(object(d,1).initial).last.azimuth = 190; }, FrameError::invalid_motion);
+    reject([](auto& d){ d.blobs[0].bytes.back() |= 1; }, FrameError::invalid_blob);
+    reject([](auto& d){ d.blobs[0].bit_count = 17; }, FrameError::invalid_blob);
+    reject([](auto& d){ d.blobs[0].source_bit_offset = UINT64_MAX-4; }, FrameError::invalid_blob);
+    auto stereo = make_layout(LayoutPreset::stereo);
+    reject([&](auto& d){ d.elements[0].content = DirectSpeakers{stereo, {vocal}}; }, FrameError::invalid_bed);
+    reject([&](auto& d){ d.elements[0].content = DirectSpeakers{stereo, {vocal,SignalId{42}}}; }, FrameError::unknown_signal);
+}
+} // namespace
+
+int main() {
+    try {
+        ownership();
+        retained_writable_aliases();
+        role_only_bed();
+        bindings();
+        beds();
+        timing();
+        invalid_inputs();
+        std::cout << "Scene frame tests passed\n";
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

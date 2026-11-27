@@ -110,6 +110,8 @@ void layouts_and_mapping() {
     wrong = surround;
     wrong[0].position.reset();
     require(validate_layout(wrong).error == LayoutError::missing_position, "directional speaker needs position");
+    require(static_cast<bool>(validate_layout(wrong, LayoutPurpose::source_description)),
+            "named source channel conveys identity with an unknown position");
     require(!surround[3].position, "LFE has no invented directional position");
     auto measured = surround;
     measured[3].position = PolarPosition{70.0, -20.0, 2.5};
@@ -118,9 +120,15 @@ void layouts_and_mapping() {
     wrong = surround;
     wrong[0].position->distance = 0.0;
     require(validate_layout(wrong).error == LayoutError::invalid_position, "speaker at listener rejected");
+    require(validate_layout(wrong, LayoutPurpose::source_description).error == LayoutError::invalid_position,
+            "supplied source geometry must have positive distance");
     SpeakerLayout custom{{SpeakerRole::custom, PolarPosition{180.0, 10.0, 2.0}, 41},
                          {SpeakerRole::custom, PolarPosition{40.0, 70.0, 3.0}, 42}};
     require(static_cast<bool>(validate_layout(custom)), "custom geometry accepted");
+    auto unknown_geometry = custom;
+    unknown_geometry[1].position.reset();
+    require(validate_layout(unknown_geometry, LayoutPurpose::source_description).error == LayoutError::missing_position,
+            "custom source channels carry explicit geometry");
     auto equivalent = custom;
     equivalent[0].position->azimuth = -180.0;
     require(static_cast<bool>(make_channel_permutation(custom, equivalent)), "wrapped physical direction matches");
