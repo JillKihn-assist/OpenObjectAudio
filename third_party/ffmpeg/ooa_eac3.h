@@ -10,6 +10,22 @@ extern "C" {
 
 struct AVCodecContext;
 
+typedef struct OOAEC3HeaderV1 {
+    int stream_type;
+    int substream_id;
+    int acmod;
+    int lfe_on;
+    int sample_rate;
+    int num_blocks;
+    int channel_map_present;
+    uint16_t channel_map; /* Effective dependent map, including the acmod/lfeon default. */
+    int parser_detail;    /* Original syntax parser status, zero otherwise. */
+} OOAEC3HeaderV1;
+
+/* Inspect the BSI of one complete big-endian E-AC-3 syncframe. The input
+ * needs no padding. On failure only parser_detail is available. */
+int ooa_eac3_parse_header_v1(const uint8_t *syncframe, int size, OOAEC3HeaderV1 *out);
+
 enum { OOA_EAC3_SKIP, OOA_EAC3_AUX };
 enum { OOA_EAC3_BIG_ENDIAN, OOA_EAC3_WORD_SWAPPED };
 

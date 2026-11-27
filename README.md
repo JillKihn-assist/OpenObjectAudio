@@ -4,7 +4,7 @@ Open-source object-audio decoding, scene representation, and spatial rendering.
 
 OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标是提供独立于 UI 框架的对象音频处理核心 `libooa` 与版本化 C 接口。
 
-项目处于内部原型阶段。当前代码提供 E-AC-3 固定头与访问单元检查、合成对象场景和扬声器几何工具。生产级基础音频解码、JOC 重构、对象绑定和空间渲染仍处于设计与验证阶段，格式支持以各阶段的测试证据为准。
+项目处于内部原型阶段。当前代码提供 E-AC-3 分帧、EMDF 和 JOC 参数解析、拥有型场景帧、扬声器几何与对象 QMF 矩阵计算。可选的固定 FFmpeg 后端交付基础 PCM 和元数据，KISS FFT 后端提供 QMF 分析与合成。端到端对象解码、语义绑定和空间渲染依照分阶段验证继续开发。
 
 ## 研发范围
 
@@ -26,13 +26,18 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 
 | 模块 | 当前范围 |
 | --- | --- |
-| `BitReader` | 有界位读取、跳过和字节对齐 |
-| E-AC-3 检查 | 固定前缀到 `bsid`、连续同步帧定界、调用方提供的完整访问单元的子流顺序与块数检查 |
-| 场景原型 | 合成对象轨迹、整数 sample 时间、位置与线性增益插值、PCM 通道绑定检查 |
+| `BitReader` | 有界位读取、非字节对齐位范围、跳过和字节对齐 |
+| E-AC-3 检查 | 固定前缀到 `bsid`、连续与任意分块同步帧定界、完整访问单元的子流顺序与块数检查 |
+| EMDF | 容器与 payload 配置、精确源位范围、保护字段及未验证状态 |
+| 场景帧 | 拥有型 PCM、独立元素/信号身份、具名声道床、原始 ramp 端点和原生 metadata |
+| JOC 数学内核 | 已解析量化矩阵的频带展开、逐时隙插值、跨帧历史及对象 QMF 输出 |
+| JOC payload | Huffman、dense/sparse 参数及频率差分；缺少 side info 的行保留未确定状态 |
+| 可选 QMF | 固定 64 带分析/合成、流式历史、reset 与尾部，采用标准正文矩阵 |
 | 扬声器几何 | 物理坐标换算、2/6/8/10 通道布局、按扬声器身份与几何建立通道排列 |
+| 可选 FFmpeg 后端 | 固定源码构建、skip/aux 语法边界导出、基础 PCM 与元数据事务验证 |
 | 语料清单工具 | 来源和使用条件记录、文件大小与 SHA-256 校验 |
 
-`include/ooa/*.hpp` 是实验性内部 C++ 接口，可随原型演进。当前 CMake 的 `ooa` 静态目标用于当前原型的开发与测试；版本化 C ABI、安装包和稳定宿主接口按设计草案及真实消费者验证后交付。访问单元检查的有效性范围限于已解析前缀和结构；完整 BSI、CRC、音频 payload、EMDF/OAMD 和 JOC 处理列入后续阶段。
+`include/ooa/*.hpp` 是实验性内部 C++ 接口，可随原型演进。当前 CMake 的 `ooa` 静态目标用于开发与测试；版本化 C ABI、安装包和稳定宿主接口按设计草案及真实消费者验证后交付。EMDF 解析成功表示字段及边界有效，保护算法状态单独报告。OAMD 解码、对象绑定、完整对象渲染，以及未验证的 JOC 语义组合继续独立验收。
 
 ## 构建与测试
 
@@ -46,7 +51,7 @@ cmake --build /tmp/openobjectaudio-build/release --parallel
 ctest --test-dir /tmp/openobjectaudio-build/release --output-on-failure
 ```
 
-CTest 注册访问单元、场景与几何、语料清单三组行为测试。只构建静态核心时可设置 `-DBUILD_TESTING=OFF`，此时 Python 依赖也随测试关闭。
+CTest 注册载体、EMDF、场景、几何、JOC 数学内核及语料清单的行为测试。只构建静态核心时可设置 `-DBUILD_TESTING=OFF`，此时 Python 依赖也随测试关闭。
 
 Clang、AppleClang 或 GCC 开发构建可同时启用 ASan 和 UBSan：
 
@@ -57,6 +62,19 @@ cmake --build /tmp/openobjectaudio-build/sanitize --parallel
 UBSAN_OPTIONS=halt_on_error=1 \
   ctest --test-dir /tmp/openobjectaudio-build/sanitize --output-on-failure
 ```
+
+可选后端的准备步骤见 [FFmpeg](third_party/ffmpeg/README.md)、[KISS FFT](third_party/kissfft/README.md) 和 [ETSI 表数据](third_party/etsi/README.md)。给定本地构建与提取目录后，CMake 同时启用对应目标和具名验证项：
+
+```sh
+cmake -S . -B /tmp/openobjectaudio-build/full -DCMAKE_BUILD_TYPE=Release \
+  -DOOA_FFMPEG_PREFIX=/tmp/ooa-ffmpeg \
+  -DOOA_KISSFFT_PREFIX=/tmp/ooa-kissfft \
+  -DOOA_ETSI_TABLES_DIR=/tmp/ooa-etsi
+cmake --build /tmp/openobjectaudio-build/full --parallel
+ctest --test-dir /tmp/openobjectaudio-build/full --output-on-failure
+```
+
+`ooa_eac3_backend` 在宿主工作线程交付拥有型基础音频帧，`ooa_qmf` 提供可组合的分析与合成。默认 JOC 参数测试使用独立合成码表，官方表测试作为单独的 CTest 项注册。
 
 ## 开发原则
 

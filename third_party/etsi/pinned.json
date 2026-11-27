@@ -1,0 +1,9 @@
+{
+  "standard": "ETSI TS 103 420 V1.2.1 (2018-10)",
+  "huffman_reference": "Annex A.1, Tables A.1 to A.6",
+  "prot64_reference": "Clause 7.4, QWIN",
+  "source_url": "https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p0.zip",
+  "archive_sha256": "a79cf108c4529b7d9ca9525c871183a70b1732ed6df03a3d85b2f31be46eeced",
+  "member": "ts_103420_tables.c",
+  "member_sha256": "4db8ae83e3c2e9269e88365be92a1a3ed6a9e6ee3851afac8ca03902723b1fcd"
+}

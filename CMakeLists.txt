@@ -3,12 +3,15 @@ project(OpenObjectAudio LANGUAGES CXX)
 
 option(OOA_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 set(OOA_FFMPEG_PREFIX "" CACHE PATH "Prefix built by tools/build_ffmpeg_backend.py")
+set(OOA_KISSFFT_PREFIX "" CACHE PATH "Prefix built by tools/build_kissfft.py")
+set(OOA_ETSI_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_etsi_tables.py")
 
 add_library(ooa STATIC
     src/bit_reader.cpp
     src/eac3_access_unit.cpp
     src/eac3_stream_framer.cpp
     src/emdf.cpp
+    src/joc_decoder.cpp
     src/joc_reconstruction.cpp
     src/scene.cpp
     src/scene_frame.cpp
@@ -63,17 +66,92 @@ if(BUILD_TESTING)
     set_target_properties(ooa_joc_reconstruction_tests PROPERTIES CXX_EXTENSIONS OFF)
     add_test(NAME ooa.joc_reconstruction COMMAND ooa_joc_reconstruction_tests)
 
+    add_executable(ooa_joc_decoder_tests tests/joc_decoder_tests.cpp)
+    target_link_libraries(ooa_joc_decoder_tests PRIVATE ooa)
+    set_target_properties(ooa_joc_decoder_tests PROPERTIES CXX_EXTENSIONS OFF)
+    add_test(NAME ooa.joc_decoder_synthetic COMMAND ooa_joc_decoder_tests)
+
     add_test(NAME ooa.corpus_manifest
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/corpus_manifest_tests.py"
     )
 endif()
 
+if(OOA_ETSI_TABLES_DIR)
+    set(ooa_etsi_pin_file "${PROJECT_SOURCE_DIR}/third_party/etsi/pinned.json")
+    set(ooa_etsi_receipt "${OOA_ETSI_TABLES_DIR}/provenance.json")
+    set(ooa_etsi_header "${OOA_ETSI_TABLES_DIR}/ooa_etsi_tables.hpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${ooa_etsi_pin_file}" "${ooa_etsi_receipt}" "${ooa_etsi_header}")
+    file(READ "${ooa_etsi_pin_file}" ooa_etsi_pin)
+    file(READ "${ooa_etsi_receipt}" ooa_etsi_provenance)
+    foreach(ooa_etsi_key IN ITEMS archive_sha256 member_sha256)
+        string(JSON ooa_expected GET "${ooa_etsi_pin}" "${ooa_etsi_key}")
+        string(JSON ooa_generated GET "${ooa_etsi_provenance}" "${ooa_etsi_key}")
+        if(NOT ooa_expected STREQUAL ooa_generated)
+            message(FATAL_ERROR "ETSI table provenance differs from pinned ${ooa_etsi_key}")
+        endif()
+    endforeach()
+    # Reproducible ASCII/LF header from the pinned TS 103 420 V1.2.1 attachment.
+    set(ooa_etsi_header_sha256 "865f82763ba96caa1a94f420f21b8f5f9908c7420e12eaca500d72b769da981d")
+    file(SHA256 "${ooa_etsi_header}" ooa_header_digest)
+    string(JSON ooa_recorded_digest ERROR_VARIABLE ooa_receipt_error
+        GET "${ooa_etsi_provenance}" output_sha256 ooa_etsi_tables.hpp)
+    if(ooa_receipt_error OR NOT ooa_header_digest STREQUAL ooa_recorded_digest
+            OR NOT ooa_header_digest STREQUAL ooa_etsi_header_sha256)
+        message(FATAL_ERROR "ETSI ooa_etsi_tables.hpp SHA-256 differs from the pinned output or its provenance. Regenerate the tables with tools/extract_etsi_tables.py")
+    endif()
+    if(BUILD_TESTING)
+        file(REAL_PATH "${ooa_etsi_header}" ooa_etsi_header)
+        add_executable(ooa_joc_decoder_conformance_tests tests/joc_decoder_tests.cpp)
+        target_link_libraries(ooa_joc_decoder_conformance_tests PRIVATE ooa)
+        target_compile_definitions(ooa_joc_decoder_conformance_tests PRIVATE
+            OOA_TEST_ETSI_HEADER="${ooa_etsi_header}")
+        set_target_properties(ooa_joc_decoder_conformance_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.joc_decoder_official_tables COMMAND ooa_joc_decoder_conformance_tests)
+    endif()
+endif()
+
+if(OOA_KISSFFT_PREFIX)
+    include(cmake/OOAKissfft.cmake)
+    add_library(ooa_qmf STATIC src/qmf.cpp)
+    target_link_libraries(ooa_qmf PUBLIC ooa PRIVATE kissfft::kissfft-double)
+    set_target_properties(ooa_qmf PROPERTIES CXX_EXTENSIONS OFF)
+    if(BUILD_TESTING)
+        if(OOA_ETSI_TABLES_DIR)
+            add_executable(ooa_qmf_tests tests/qmf_tests.cpp)
+            target_link_libraries(ooa_qmf_tests PRIVATE ooa_qmf)
+            target_compile_definitions(ooa_qmf_tests PRIVATE
+                OOA_TEST_ETSI_HEADER="${ooa_etsi_header}")
+            set_target_properties(ooa_qmf_tests PROPERTIES CXX_EXTENSIONS OFF)
+            add_test(NAME ooa.qmf_official_window COMMAND ooa_qmf_tests)
+        else()
+            message(STATUS "QMF window validation requires OOA_ETSI_TABLES_DIR")
+        endif()
+    endif()
+endif()
+
 if(OOA_FFMPEG_PREFIX)
     include(cmake/OOAFfmpeg.cmake)
+    add_library(ooa_eac3_backend STATIC src/backends/ffmpeg_eac3_decoder.cpp)
+    target_link_libraries(ooa_eac3_backend PUBLIC ooa PRIVATE ooa_ffmpeg_dependencies)
+    target_include_directories(ooa_eac3_backend PUBLIC
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/backends>"
+    )
+    set_target_properties(ooa_eac3_backend PROPERTIES CXX_EXTENSIONS OFF)
     if(BUILD_TESTING)
         add_executable(ooa_ffmpeg_observer_tests tests/ffmpeg_observer_tests.cpp)
         target_link_libraries(ooa_ffmpeg_observer_tests PRIVATE ooa ooa_ffmpeg_dependencies)
         set_target_properties(ooa_ffmpeg_observer_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME ooa.ffmpeg_observer COMMAND ooa_ffmpeg_observer_tests)
+
+        add_executable(ooa_ffmpeg_dependent_tests tests/ffmpeg_dependent_tests.cpp)
+        target_link_libraries(ooa_ffmpeg_dependent_tests PRIVATE ooa ooa_ffmpeg_dependencies)
+        set_target_properties(ooa_ffmpeg_dependent_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.ffmpeg_dependent COMMAND ooa_ffmpeg_dependent_tests)
+
+        add_executable(ooa_eac3_decoder_tests tests/eac3_decoder_tests.cpp)
+        target_link_libraries(ooa_eac3_decoder_tests PRIVATE ooa_eac3_backend)
+        set_target_properties(ooa_eac3_decoder_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.eac3_decoder COMMAND ooa_eac3_decoder_tests)
     endif()
 endif()

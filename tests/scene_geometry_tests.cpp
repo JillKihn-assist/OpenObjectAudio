@@ -141,6 +141,42 @@ void layouts_and_mapping() {
     require(validate_layout(custom).error == LayoutError::invalid_identity, "custom id zero rejected");
 }
 
+void extended_source_roles() {
+    using namespace ooa;
+    using enum SpeakerRole;
+    const std::array directional{back_centre, front_left_of_centre, front_right_of_centre,
+                                 surround_direct_left, surround_direct_right, wide_left, wide_right,
+                                 top_front_centre, top_surround_left, top_surround_right,
+                                 top_side_left, top_side_right, top_rear_left, top_rear_right};
+    SpeakerLayout channels{{lfe, {}, 0}, {lfe2, {}, 0}};
+    require(static_cast<bool>(validate_layout(channels)), "LFE and LFE2 accept independent outputs");
+    for (auto role : directional) {
+        channels.push_back({role, {}, 0});
+        const auto target_check = validate_layout(channels);
+        require(target_check.error == LayoutError::missing_position &&
+                target_check.speaker_index == channels.size() - 1,
+                "each directional output requires geometry");
+        require(static_cast<bool>(validate_layout(channels, LayoutPurpose::source_description)),
+                "named source conveys identity alone");
+        // Equal synthetic directions isolate the role from the geometry in the permutation.
+        channels.back().position = PolarPosition{0, 0, 1};
+    }
+    auto target = channels;
+    std::reverse(target.begin(), target.end());
+    target[target.size() - 2].position = PolarPosition{60, 0, 2};
+    auto reordered = make_channel_permutation(channels, target);
+    require(static_cast<bool>(reordered), "extended roles admit exact reorder");
+    for (std::size_t i = 0; i < target.size(); ++i) {
+        require(reordered.source_for_target[i] == channels.size() - i - 1,
+                "each source reaches its distinct destination, including two LFE outputs");
+    }
+    for (int unknown : {-1, static_cast<int>(lfe2) + 1}) {
+        SpeakerLayout invalid{{static_cast<SpeakerRole>(unknown), {}, 0}};
+        require(validate_layout(invalid, LayoutPurpose::source_description).error ==
+                LayoutError::invalid_identity, "source rejects out-of-range role");
+    }
+}
+
 void scene_time() {
     using namespace ooa;
     ObjectScene scene{48000, {{7, 0, {{-4, 4, {{-1.0, 1.0, 0.0}, 0.0}, {{1.0, 1.0, 2.0}, 1.0}},
@@ -201,6 +237,7 @@ int main() {
     try {
         geometry();
         layouts_and_mapping();
+        extended_source_roles();
         scene_time();
         std::cout << "scene geometry: " << checks << " behavior checks passed\n";
         return 0;

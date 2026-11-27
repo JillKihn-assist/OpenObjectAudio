@@ -1,0 +1,9 @@
+{
+  "project": "KISS FFT",
+  "repository": "https://github.com/mborgerding/kissfft",
+  "version": "131.2.0",
+  "commit": "7bce4153c6bc8aba2db0e889e576f9d00505cbe1",
+  "archive_url": "https://codeload.github.com/mborgerding/kissfft/tar.gz/refs/tags/131.2.0",
+  "archive_sha256": "205a8f6a448ef12b091f8ac6a514b5091bb5f6b0b543431ed75f673116cf5cbf",
+  "license": "BSD-3-Clause"
+}

@@ -15,7 +15,11 @@ bool same_identity(const Speaker& a, const Speaker& b) noexcept {
 }
 
 bool valid_role(SpeakerRole role) noexcept {
-    return role >= SpeakerRole::front_left && role <= SpeakerRole::custom;
+    return role >= SpeakerRole::front_left && role <= SpeakerRole::lfe2;
+}
+
+bool is_lfe(SpeakerRole role) noexcept {
+    return role == SpeakerRole::lfe || role == SpeakerRole::lfe2;
 }
 
 bool same_position(const Speaker& a, const Speaker& b) noexcept {
@@ -104,7 +108,7 @@ LayoutValidation validate_layout(std::span<const Speaker> layout, LayoutPurpose 
             || ((speaker.role == SpeakerRole::custom) != (speaker.custom_id != 0)))
             return {LayoutError::invalid_identity, i};
         const bool requires_position = speaker.role == SpeakerRole::custom ||
-            (purpose == LayoutPurpose::rendering_target && speaker.role != SpeakerRole::lfe);
+            (purpose == LayoutPurpose::rendering_target && !is_lfe(speaker.role));
         if (!speaker.position && requires_position)
             return {LayoutError::missing_position, i};
         if (speaker.position && (!is_valid(*speaker.position) || speaker.position->distance == 0.0))
@@ -129,7 +133,7 @@ ChannelPermutation make_channel_permutation(std::span<const Speaker> source,
         if (it == source.end()) return {MappingError::missing_identity, {}};
         // LFE is a dedicated signal, so routing follows its identity. Physical
         // subwoofer placement is handled by calibration and bass management.
-        if (speaker.role != SpeakerRole::lfe && !same_position(*it, speaker))
+        if (!is_lfe(speaker.role) && !same_position(*it, speaker))
             return {MappingError::geometry_mismatch, {}};
         result.source_for_target.push_back(static_cast<std::size_t>(it - source.begin()));
     }

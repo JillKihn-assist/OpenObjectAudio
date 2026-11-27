@@ -264,7 +264,7 @@ decoder数据路径失败统一进入需reset的Error状态；已移交帧按引
 
 ## 12. 当前实现与待验证决策
 
-截至文档核对日期，仓库提供内部 C++ 原型：边界检查 bit reader；E-AC-3 固定头、连续同步帧与 ISO BMFF AU 前缀核验；物理坐标、speaker layout、通道排列；按 sample 区间采样的合成 object track。完整 BSI/CRC、增量压缩输入、基础 PCM decoder、JOC/OAMD、流式 SceneFrame、renderer 和 C ABI 仍属于后续交付。
+仓库当前提供内部 C++ 原型：有界 bit reader、E-AC-3 连续及增量分帧、ISO BMFF AU 结构核验、EMDF 与 JOC 参数解码、物理坐标与源/目标 speaker layout、拥有型 SceneFrame，以及 JOC 矩阵重构。可选后端包含固定 FFmpeg 的基础 PCM/元数据事务和 KISS FFT 上的 QMF 分析/合成。OAMD、对象语义绑定、完整 renderer、端到端流式 session 和公开 C ABI 继续按阶段交付。
 
 公开头文件中的 C++ 类型当前处于内部 draft 阶段。已有解析和几何测试支持其自身范围，测试数量与通过状态以当前构建记录为准。
 

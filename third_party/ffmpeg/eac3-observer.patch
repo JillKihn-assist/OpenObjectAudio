@@ -28,17 +28,50 @@
  #include "ac3dsp.h"
  #include "avcodec.h"
  #include "bswapdsp.h"
-@@ -94,6 +95,9 @@
+@@ -94,6 +95,10 @@
 
      AVChannelLayout downmix_layout;
      SHORTFLOAT *downmix_coeffs[2];              ///< stereo downmix coefficients
 +
++    struct AC3DecodeContext *gain_reader;   ///< syntax workspace for extension DRC
 +    OOAEC3ObserverV1 ooa_observer;
 +    void *ooa_opaque;
 
  // Start of flushable fields.
  // frame_type must be the flushable field, or the offset changed in ac3_decode_flush().
-@@ -272,7 +276,7 @@
+@@ -187,9 +192,8 @@
+     int fbw_channels;                           ///< number of full-bandwidth channels
+     int channels;                               ///< number of total channels
+     int lfe_ch;                                 ///< index of LFE channel
+-    int downmixed;                              ///< indicates if coeffs are currently downmixed
++    int downmixed[2];                              ///< indicates if coeffs are currently downmixed
+     int output_mode;                            ///< output channel configuration
+-    int prev_output_mode;                       ///< output channel configuration for previous frame
+     int out_channels;                           ///< number of output channels
+     int prev_bit_rate;                          ///< stream bit rate, in bits-per-second for previous frame
+ ///@}
+@@ -239,7 +243,7 @@
+
+ ///@name Zero-mantissa dithering
+     int dither_flag[AC3_MAX_CHANNELS];      ///< dither flags                           (dithflg)
+-    AVLFG dith_state;                       ///< for dither generation
++    AVLFG dith_state[2];                       ///< for dither generation
+ ///@}
+
+ ///@name IMDCT
+@@ -260,6 +264,11 @@
+ ///@}
+ } AC3DecodeContext;
+
++static inline AVLFG *ac3_dither(AC3DecodeContext *s)
++{
++    return &s->dith_state[s->frame_type == EAC3_FRAME_TYPE_DEPENDENT];
++}
++
+ struct AC3HeaderInfo;
+
+ /**
+@@ -272,7 +281,7 @@
   * Decode mantissas in a single channel for the entire frame.
   * This is used when AHT mode is enabled.
   */
@@ -75,15 +108,70 @@
  #include "kbdwin.h"
 
  #if (!USE_FIXED)
-@@ -165,7 +166,7 @@
+@@ -122,7 +123,8 @@
+         return AVERROR(ENOMEM);
+
+     ff_ac3dsp_init(&s->ac3dsp);
+-    av_lfg_init(&s->dith_state, 0);
++    for (int stream = 0; stream < 2; stream++)
++        av_lfg_init(&s->dith_state[stream], 0);
+
+     if (USE_FIXED)
+         avctx->sample_fmt = AV_SAMPLE_FMT_S16P;
+@@ -130,12 +132,8 @@
+         avctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+
+     ac3_downmix(avctx);
+-    s->downmixed = 1;
+-
+-    for (i = 0; i < AC3_MAX_CHANNELS; i++) {
++    for (i = 0; i < AC3_MAX_CHANNELS; i++)
+         s->xcfptr[i] = s->transform_coeffs[i];
+-        s->dlyptr[i] = s->delay[i];
+-    }
+
+ #if USE_FIXED
+     ff_ac3_init_static();
+@@ -154,20 +152,23 @@
+     memset(&s->frame_type, 0, sizeof(*s) - offsetof(AC3DecodeContext, frame_type));
+
+     AC3_RENAME(ff_kbd_window_init)(s->window, 5.0, 256);
+-    av_lfg_init(&s->dith_state, 0);
++    for (int stream = 0; stream < 2; stream++)
++        av_lfg_init(&s->dith_state[stream], 0);
+ }
+
+ /**
+  * Common function to parse AC-3 or E-AC-3 frame header
+  */
+-static int parse_frame_header(AC3DecodeContext *s)
++static int parse_frame_header(AC3DecodeContext *s, const AC3HeaderInfo *parsed)
+ {
      AC3HeaderInfo hdr;
-     int err;
-
+-    int err;
+-
 -    err = ff_ac3_parse_header(&s->gbc, &hdr);
-+    err = ff_ac3_parse_header_ex(&s->gbc, &hdr, !!s->ooa_observer);
-     if (err)
-         return err;
+-    if (err)
+-        return err;
++    if (parsed) {
++        hdr = *parsed;
++    } else {
++        int ret = ff_ac3_parse_header_ex(&s->gbc, &hdr, !!s->ooa_observer, NULL);
++        if (ret < 0)
++            return ret;
++    }
 
+     /* get decoding parameters from header info */
+     s->bit_alloc_params.sr_code     = hdr.sr_code;
+@@ -412,7 +413,7 @@
+         case 0:
+             /* random noise with approximate range of -0.707 to 0.707 */
+             if (dither)
+-                mantissa = (((av_lfg_get(&s->dith_state)>>8)*181)>>8) - 5931008;
++                mantissa = (((av_lfg_get(ac3_dither(s))>>8)*181)>>8) - 5931008;
+             else
+                 mantissa = 0;
+             break;
 @@ -488,7 +489,7 @@
      }
  }
@@ -150,17 +238,95 @@
  }
 
  /**
-@@ -953,7 +963,8 @@
+@@ -606,30 +616,31 @@
+ /**
+  * Upmix delay samples from stereo to original channel layout.
+  */
+-static void ac3_upmix_delay(AC3DecodeContext *s)
+-{
+-    int channel_data_size = sizeof(s->delay[0]);
++static void ac3_upmix_delay(AC3DecodeContext *s, int offset)
++{
++    INTFLOAT (*delay)[AC3_BLOCK_SIZE] = s->delay + offset;
++    int channel_data_size = sizeof(delay[0]);
+     switch (s->channel_mode) {
+     case AC3_CHMODE_DUALMONO:
+     case AC3_CHMODE_STEREO:
+         /* upmix mono to stereo */
+-        memcpy(s->delay[1], s->delay[0], channel_data_size);
++        memcpy(delay[1], delay[0], channel_data_size);
+         break;
+     case AC3_CHMODE_2F2R:
+-        memset(s->delay[3], 0, channel_data_size);
++        memset(delay[3], 0, channel_data_size);
+         av_fallthrough;
+     case AC3_CHMODE_2F1R:
+-        memset(s->delay[2], 0, channel_data_size);
++        memset(delay[2], 0, channel_data_size);
+         break;
+     case AC3_CHMODE_3F2R:
+-        memset(s->delay[4], 0, channel_data_size);
++        memset(delay[4], 0, channel_data_size);
+         av_fallthrough;
+     case AC3_CHMODE_3F1R:
+-        memset(s->delay[3], 0, channel_data_size);
++        memset(delay[3], 0, channel_data_size);
+         av_fallthrough;
+     case AC3_CHMODE_3F:
+-        memcpy(s->delay[2], s->delay[1], channel_data_size);
+-        memset(s->delay[1], 0, channel_data_size);
++        memcpy(delay[2], delay[1], channel_data_size);
++        memset(delay[1], 0, channel_data_size);
+         break;
+     }
+ }
+@@ -950,10 +961,18 @@
+     return 0;
+ }
+
++static INTFLOAT ac3_drc_gain(const AC3DecodeContext *s, int program)
++{
++    return s->heavy_compression && s->compression_exists[program] ?
++           s->heavy_dynamic_range[program] : s->dynamic_range[program];
++}
++
  /**
   * Decode a single audio block from the AC-3 bitstream.
   */
 -static int decode_audio_block(AC3DecodeContext *s, int blk, int offset)
 +static int decode_audio_block(AC3DecodeContext *s, int blk, int offset,
-+                              OOAEC3RegionV1 *region)
++                              OOAEC3RegionV1 *region, const INTFLOAT *programme_gain,
++                              INTFLOAT *capture_gain)
  {
      int fbw_channels = s->fbw_channels;
      int channel_mode = s->channel_mode;
-@@ -1262,12 +1273,24 @@
+@@ -982,8 +1001,7 @@
+     }
+
+     /* dynamic range */
+-    i = !s->channel_mode;
+-    do {
++    for (i = 0; i < (s->channel_mode ? 1 : 2); i++) {
+         if (get_bits1(gbc)) {
+             /* Allow asymmetric application of DRC when drc_scale > 1.
+                Amplification of quiet sounds is enhanced */
+@@ -996,7 +1014,14 @@
+         } else if (blk == 0) {
+             s->dynamic_range[i] = AC3_DYNAMIC_RANGE1;
+         }
+-    } while (i--);
++    }
++
++    if (capture_gain) {
++        capture_gain[0] = ac3_drc_gain(s, 0);
++        capture_gain[1] = s->channel_mode ? capture_gain[0] : ac3_drc_gain(s, 1);
++        if (blk + 1 == s->num_blocks)
++            return 0;
++    }
+
+     /* spectral extension strategy */
+     if (s->eac3 && (!blk || get_bits1(gbc))) {
+@@ -1262,12 +1287,27 @@
      /* unused dummy data */
      if (s->skip_syntax && get_bits1(gbc)) {
          int skipl = get_bits(gbc, 9);
@@ -183,13 +349,60 @@
 +    ret = decode_transform_coeffs(s, blk);
 +    if (ret < 0)
 +        return ret;
++
++    if (capture_gain)
++        return 0;
 
      /* TODO: generate enhanced coupling coordinates and uncouple */
 
-@@ -1345,6 +1368,30 @@
-     return 0;
- }
+@@ -1277,14 +1317,8 @@
 
+     /* apply scaling to coefficients (headroom, dynrng) */
+     for (ch = 1; ch <= s->channels; ch++) {
+-        int audio_channel = 0;
+-        INTFLOAT gain;
+-        if (s->channel_mode == AC3_CHMODE_DUALMONO && ch <= 2)
+-            audio_channel = 2-ch;
+-        if (s->heavy_compression && s->compression_exists[audio_channel])
+-            gain = s->heavy_dynamic_range[audio_channel];
+-        else
+-            gain = s->dynamic_range[audio_channel];
++        int audio_channel = s->channel_mode == AC3_CHMODE_DUALMONO && ch == 2;
++        INTFLOAT gain = programme_gain ? programme_gain[audio_channel] : ac3_drc_gain(s, audio_channel);
+
+ #if USE_FIXED
+         scale_coefs(s->transform_coeffs[ch], s->fixed_coeffs[ch], gain, 256);
+@@ -1311,9 +1345,9 @@
+     if (different_transforms) {
+         /* the delay samples have already been downmixed, so we upmix the delay
+            samples in order to reconstruct all channels before downmixing. */
+-        if (s->downmixed) {
+-            s->downmixed = 0;
+-            ac3_upmix_delay(s);
++        if (s->downmixed[!!offset]) {
++            s->downmixed[!!offset] = 0;
++            ac3_upmix_delay(s, offset);
+         }
+
+         do_imdct(s, s->channels, offset);
+@@ -1333,8 +1367,8 @@
+                                           s->out_channels, s->fbw_channels, 256);
+         }
+
+-        if (downmix_output && !s->downmixed) {
+-            s->downmixed = 1;
++        if (downmix_output && !s->downmixed[!!offset]) {
++            s->downmixed[!!offset] = 1;
+             AC3_RENAME(ff_ac3dsp_downmix)(&s->ac3dsp, s->dlyptr, s->downmix_coeffs,
+                                           s->out_channels, s->fbw_channels, 128);
+         }
+@@ -1342,6 +1376,68 @@
+         do_imdct(s, s->out_channels, offset);
+     }
+
++    return 0;
++}
++
 +/* TS 102 366 E.1.2.5-6: auxdatae precedes encinfo and the 16-bit CRC.
 + * When present, the 14-bit length precedes auxdatae; user bits end there. */
 +static int ooa_observe_aux(AC3DecodeContext *s, OOAEC3RegionV1 *region)
@@ -214,28 +427,73 @@
 +    return 0;
 +}
 +
- /**
-  * Decode a single AC-3 frame.
-  */
-@@ -1363,10 +1410,15 @@
-     enum AVMatrixEncoding matrix_encoding;
-     uint64_t mask;
++static int ac3_syncframe_crc(const uint8_t *buf, int size)
++{
++    return av_crc(av_crc_get_table(AV_CRC_16_ANSI), 0, buf + 2, size - 2);
++}
++
++/* Walk the dependent audio syntax far enough to read each block's gain.
++ * The ordinary decode pass delivers the regions in source order and synthesizes
++ * both streams with these gains before their respective IMDCT overlap. */
++static int read_extension_gains(AC3DecodeContext *s, const uint8_t *buf, const AC3HeaderInfo *hdr,
++                                int header_bits, INTFLOAT gains[AC3_MAX_BLOCKS][2])
++{
++    AC3DecodeContext *reader = s->gain_reader;
++    int ret;
++    if (!reader) {
++        reader = s->gain_reader = av_mallocz(sizeof(*reader));
++        if (!reader)
++            return AVERROR(ENOMEM);
++        reader->avctx = s->avctx;
++        reader->ac3dsp = s->ac3dsp;
++    }
++    reader->superframe_size = 0;
++    reader->heavy_compression = s->heavy_compression;
++    reader->drc_scale = s->drc_scale;
++    reader->ooa_observer = s->ooa_observer;
++    if ((ret = init_get_bits8(&reader->gbc, buf, hdr->frame_size)) < 0)
++        return ret;
++    skip_bits_long(&reader->gbc, header_bits);
++    if ((ret = parse_frame_header(reader, hdr)) < 0)
++        return ret;
++    for (int blk = 0; blk < reader->num_blocks; blk++) {
++        if ((ret = decode_audio_block(reader, blk, 0, NULL, NULL, gains[blk])) < 0)
++            return ret;
++        if (get_bits_left(&reader->gbc) < 18)
++            return AVERROR_INVALIDDATA;
++    }
+     return 0;
+ }
 
+@@ -1361,12 +1457,24 @@
+     uint8_t extended_channel_map[EAC3_MAX_CHANNELS];
+     const SHORTFLOAT *output[AC3_MAX_CHANNELS];
+     enum AVMatrixEncoding matrix_encoding;
+-    uint64_t mask;
++    uint64_t mask, independent_mask = 0;
++
 +    OOAEC3RegionV1 region;
 +    int observing = !!s->ooa_observer;
-+
++    const int compatibility_mix =
++        !av_channel_layout_compare(&s->downmix_layout, &(AVChannelLayout)AV_CHANNEL_LAYOUT_MONO) ||
++        !av_channel_layout_compare(&s->downmix_layout, &(AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO);
++    INTFLOAT gains[AC3_MAX_BLOCKS][2];
++    int use_extension_gain = 0, extension_crc = -1;
++    AC3HeaderInfo following;
++    int following_error = 0, following_header_bits = 0;
+
      s->superframe_size = 0;
 
 -    buf_size = full_buf_size;
 -    i = ff_ac3_find_syncword(buf, buf_size);
-+    buf_size = observing ? FFMIN(full_buf_size, AC3_FRAME_BUFFER_SIZE) : full_buf_size;
++    buf_size = FFMIN(full_buf_size, AC3_FRAME_BUFFER_SIZE);
 +    if (observing && buf_size < 2)
 +        return AVERROR_INVALIDDATA;
 +    i = observing ? 0 : ff_ac3_find_syncword(buf, buf_size);
      if (i < 0 || i > 10)
          return i;
      buf += i;
-@@ -1377,10 +1429,19 @@
+@@ -1377,16 +1485,19 @@
      if (buf_size >= 2 && AV_RB16(buf) == 0x770B) {
          // seems to be byte-swapped AC-3
          int cnt = FFMIN(buf_size, AC3_FRAME_BUFFER_SIZE) >> 1;
@@ -250,27 +508,49 @@
 +                            (const uint16_t *) src, cnt);
      } else
          memcpy(s->input_buffer, buf, FFMIN(buf_size, AC3_FRAME_BUFFER_SIZE));
-+
+
+-    /* if consistent noise generation is enabled, seed the linear feedback generator
+-     * with the contents of the AC-3 frame so that the noise is identical across
+-     * decodes given the same AC-3 frame data, for use with non-linear edititing software. */
+-    if (s->consistent_noise_generation)
+-        av_lfg_init_from_data(&s->dith_state, s->input_buffer, FFMIN(buf_size, AC3_FRAME_BUFFER_SIZE));
 +    if (observing)
 +        region.byte_order = AV_RB16(buf) == 0x770B ? OOA_EAC3_WORD_SWAPPED : OOA_EAC3_BIG_ENDIAN;
 
-     /* if consistent noise generation is enabled, seed the linear feedback generator
-      * with the contents of the AC-3 frame so that the noise is identical across
-@@ -1397,6 +1458,8 @@
-     /* parse the syncinfo */
-     err = parse_frame_header(s);
+     buf = s->input_buffer;
+ dependent_frame:
+@@ -1395,8 +1506,12 @@
+         return ret;
 
+     /* parse the syncinfo */
+-    err = parse_frame_header(s);
+-
++    if (got_independent_frame)
++        skip_bits_long(&s->gbc, following_header_bits);
++    err = parse_frame_header(s, got_independent_frame ? &following : NULL);
++
 +    if (observing && err)
 +        return err;
      if (err) {
          switch (err) {
          case AC3_PARSE_ERROR_SYNC:
-@@ -1448,6 +1511,18 @@
-                 err = AC3_PARSE_ERROR_CRC;
-             }
+@@ -1440,8 +1555,10 @@
+             err = AC3_PARSE_ERROR_FRAME_SIZE;
+         } else if (avctx->err_recognition & (AV_EF_CRCCHECK|AV_EF_CAREFUL)) {
+             /* check for crc mismatch */
+-            if (av_crc(av_crc_get_table(AV_CRC_16_ANSI), 0, &buf[2],
+-                       s->frame_size - 2)) {
++            int crc = got_independent_frame && extension_crc >= 0 ?
++                      extension_crc : ac3_syncframe_crc(buf, s->frame_size);
++            extension_crc = -1;
++            if (crc) {
+                 av_log(avctx, AV_LOG_ERROR, "frame CRC mismatch\n");
+                 if (avctx->err_recognition & AV_EF_EXPLODE)
+                     return AVERROR_INVALIDDATA;
+@@ -1450,10 +1567,51 @@
          }
-+    }
-+
+     }
+
 +    if (observing) {
 +        if (err)
 +            return AVERROR_INVALIDDATA;
@@ -281,21 +561,65 @@
 +        region.packet_byte_offset = avctx->internal->in_pkt_initial_size - full_buf_size + (buf - s->input_buffer);
 +        region.stream_type        = s->frame_type;
 +        region.substream_id       = s->substreamid;
++    }
++
+     if (s->frame_type == EAC3_FRAME_TYPE_DEPENDENT && !got_independent_frame) {
+         av_log(avctx, AV_LOG_WARNING, "Ignoring dependent frame without independent frame.\n");
+         *got_frame_ptr = 0;
+         return FFMIN(full_buf_size, s->frame_size);
++    }
++
++    if (!err && s->consistent_noise_generation)
++        av_lfg_init_from_data(ac3_dither(s), buf, s->frame_size);
++
++    /* Keep the lookahead separate from the current stream's audio bitreader. */
++    if (buf_size - s->frame_size > 16) {
++        GetBitContext gb;
++        int available = buf_size - s->frame_size;
++        init_get_bits8(&gb, buf + s->frame_size, available);
++        following_error = ff_ac3_parse_header_ex(&gb, &following, observing, NULL);
++        following_header_bits = get_bits_count(&gb);
++        if (!following_error && following_header_bits > following.frame_size * 8 - 18)
++            following_error = AVERROR_INVALIDDATA;
++        if (!err && !following_error && !compatibility_mix && !got_independent_frame &&
++            (USE_FIXED || s->drc_scale || s->heavy_compression) &&
++            following.frame_type == EAC3_FRAME_TYPE_DEPENDENT &&
++            following.frame_size <= available && following.num_blocks == s->num_blocks &&
++            following.sample_rate == s->sample_rate) {
++            const uint8_t *extension = buf + s->frame_size;
++            if (avctx->err_recognition & (AV_EF_CRCCHECK | AV_EF_CAREFUL))
++                extension_crc = ac3_syncframe_crc(extension, following.frame_size);
++            if (extension_crc <= 0) {
++                ret = read_extension_gains(s, extension, &following, following_header_bits, gains);
++                if (ret < 0)
++                    return ret;
++                use_extension_gain = 1;
++            }
++        }
      }
 
-     if (s->frame_type == EAC3_FRAME_TYPE_DEPENDENT && !got_independent_frame) {
-@@ -1527,7 +1602,9 @@
+     /* channel config */
+@@ -1519,6 +1677,7 @@
+     channel_map = ff_ac3_dec_channel_map[s->output_mode & ~AC3_OUTPUT_LFEON][s->lfe_on];
+     offset = s->frame_type == EAC3_FRAME_TYPE_DEPENDENT ? AC3_MAX_CHANNELS : 0;
+     for (ch = 0; ch < AC3_MAX_CHANNELS; ch++) {
++        s->dlyptr[ch] = s->delay[ch + offset];
+         output[ch] = s->output[ch + offset];
+         s->outptr[ch] = s->output[ch + offset];
+     }
+@@ -1527,7 +1686,10 @@
              s->outptr[channel_map[ch]] = s->output_buffer[ch + offset];
      }
      for (blk = 0; blk < s->num_blocks; blk++) {
 -        if (!err && decode_audio_block(s, blk, offset)) {
-+        if (!err && (ret = decode_audio_block(s, blk, offset, observing ? &region : NULL))) {
++        if (!err && (ret = decode_audio_block(s, blk, offset, observing ? &region : NULL,
++                                               use_extension_gain && !offset ? gains[blk] : NULL, NULL))) {
 +            if (observing)
 +                return ret;
              av_log(avctx, AV_LOG_ERROR, "error decoding the audio block\n");
              err = 1;
          }
-@@ -1542,6 +1619,9 @@
+@@ -1542,34 +1704,36 @@
          }
      }
 
@@ -305,36 +629,151 @@
      /* keep last block for error concealment in next frame */
      for (ch = 0; ch < s->out_channels; ch++)
          memcpy(s->output[ch + offset], output[ch], AC3_BLOCK_SIZE*sizeof(SHORTFLOAT));
-@@ -1552,6 +1632,8 @@
-         int err;
 
+     /* check if there is dependent frame */
+     if (buf_size > s->frame_size) {
+-        AC3HeaderInfo hdr;
+-        int err;
+-
          if (buf_size - s->frame_size <= 16) {
 +            if (observing)
 +                return AVERROR_INVALIDDATA;
              skip = buf_size - s->frame_size;
              goto skip;
          }
-@@ -1559,12 +1641,16 @@
-         if ((ret = init_get_bits8(&s->gbc, buf + s->frame_size, buf_size - s->frame_size)) < 0)
-             return ret;
 
+-        if ((ret = init_get_bits8(&s->gbc, buf + s->frame_size, buf_size - s->frame_size)) < 0)
+-            return ret;
+-
 -        err = ff_ac3_parse_header(&s->gbc, &hdr);
-+        err = ff_ac3_parse_header_ex(&s->gbc, &hdr, observing);
-         if (err)
-             return err;
-
-         if (hdr.frame_type == EAC3_FRAME_TYPE_DEPENDENT) {
+-        if (err)
+-            return err;
+-
+-        if (hdr.frame_type == EAC3_FRAME_TYPE_DEPENDENT) {
+-            if (hdr.num_blocks != s->num_blocks || s->sample_rate != hdr.sample_rate) {
++        if (following_error)
++            return following_error;
++
++        if (following.frame_type == EAC3_FRAME_TYPE_DEPENDENT) {
 +            if (observing && got_independent_frame)
 +                return AVERROR(ENOSYS);
-             if (hdr.num_blocks != s->num_blocks || s->sample_rate != hdr.sample_rate) {
++            if (following.num_blocks != s->num_blocks || s->sample_rate != following.sample_rate) {
 +                if (observing)
 +                    return AVERROR_INVALIDDATA;
                  av_log(avctx, AV_LOG_WARNING, "Ignoring non-compatible dependent frame.\n");
              } else {
                  buf += s->frame_size;
+                 buf_size -= s->frame_size;
+-                s->prev_output_mode = s->output_mode;
++                independent_mask = mask;
+                 s->prev_bit_rate = s->bit_rate;
+                 got_independent_frame = 1;
+                 goto dependent_frame;
+@@ -1596,59 +1760,33 @@
+         extended_channel_map[ch] = ch;
+
+     if (s->frame_type == EAC3_FRAME_TYPE_DEPENDENT) {
+-        uint64_t ich_layout = ff_ac3_channel_layout_tab[s->prev_output_mode & ~AC3_OUTPUT_LFEON];
+-        int channel_map_size = ff_ac3_channels_tab[s->output_mode & ~AC3_OUTPUT_LFEON] + s->lfe_on;
+-        uint64_t channel_layout;
+-        int extend = 0;
+-
+-        if (s->prev_output_mode & AC3_OUTPUT_LFEON)
+-            ich_layout |= AV_CH_LOW_FREQUENCY;
+-
+-        channel_layout = ich_layout;
+-        for (ch = 0; ch < 16; ch++) {
+-            if (s->channel_map & (1 << (EAC3_MAX_CHANNELS - ch - 1))) {
+-                channel_layout |= ff_eac3_custom_channel_map_locations[ch][1];
+-            }
+-        }
+-        if (av_popcount64(channel_layout) > EAC3_MAX_CHANNELS) {
+-            av_log(avctx, AV_LOG_ERROR, "Too many channels (%d) coded\n",
+-                   av_popcount64(channel_layout));
+-            return AVERROR_INVALIDDATA;
+-        }
+-
++        mask = independent_mask;
++        /* Explicit mono/stereo playback uses the independent downmix (E.2.8.2). */
++        if (!compatibility_mix) {
++            uint8_t plane_by_channel[64], plane_by_coded[AC3_MAX_CHANNELS];
++            int coded = 0, plane = 0;
++
++            for (uint64_t ids = independent_mask; ids; ids &= ids - 1)
++                plane_by_channel[ff_ctzll(ids)] = plane++;
++
++            /* output_buffer is in native order; chanmap enumerates coded order. */
++            for (ch = 0; ch < s->channels; ch++)
++                plane_by_coded[channel_map[ch]] = offset + ch;
++            for (int bit = 0; bit < 16; bit++) {
++                if (s->channel_map & (1 << (15 - bit))) {
++                    uint64_t locations = ff_eac3_custom_channel_map_locations[bit];
++                    mask |= locations;
++                    for (; locations; locations &= locations - 1)
++                        plane_by_channel[ff_ctzll(locations)] = plane_by_coded[coded++];
++                }
++            }
++
++            plane = 0;
++            for (uint64_t ids = mask; ids; ids &= ids - 1)
++                extended_channel_map[plane++] = plane_by_channel[ff_ctzll(ids)];
++        }
+         av_channel_layout_uninit(&avctx->ch_layout);
+-        av_channel_layout_from_mask(&avctx->ch_layout, channel_layout);
+-
+-        for (ch = 0; ch < EAC3_MAX_CHANNELS; ch++) {
+-            if (s->channel_map & (1 << (EAC3_MAX_CHANNELS - ch - 1))) {
+-                if (ff_eac3_custom_channel_map_locations[ch][0]) {
+-                    int index = av_channel_layout_index_from_channel(&avctx->ch_layout,
+-                                                                     ff_ctzll(ff_eac3_custom_channel_map_locations[ch][1]));
+-                    if (index < 0)
+-                        return AVERROR_INVALIDDATA;
+-                    if (extend >= channel_map_size)
+-                        break;
+-
+-                    extended_channel_map[index] = offset + channel_map[extend++];
+-                } else {
+-                    int i;
+-
+-                    for (i = 0; i < 64; i++) {
+-                        if ((1ULL << i) & ff_eac3_custom_channel_map_locations[ch][1]) {
+-                            int index = av_channel_layout_index_from_channel(&avctx->ch_layout, i);
+-                            if (index < 0)
+-                                return AVERROR_INVALIDDATA;
+-                            if (extend >= channel_map_size)
+-                                break;
+-
+-                            extended_channel_map[index] = offset + channel_map[extend++];
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-
+-        ac3_downmix(avctx);
++        av_channel_layout_from_mask(&avctx->ch_layout, mask);
+     }
+
+     /* get output buffer */
+@@ -1742,6 +1880,7 @@
+     av_tx_uninit(&s->tx_128);
+     av_freep(&s->fdsp);
+     av_freep(&s->downmix_coeffs[0]);
++    av_freep(&s->gain_reader);
+
+     return 0;
+ }
 --- a/libavcodec/ac3_parser.c
 +++ b/libavcodec/ac3_parser.c
-@@ -127,7 +127,7 @@
+@@ -28,6 +28,7 @@
+ #include "ac3defs.h"
+ #include "ac3tab.h"
+ #include "ac3_parser.h"
++#include "ooa_eac3.h"
+ #include "ac3_parser_internal.h"
+ #include "aac_ac3_parser.h"
+ #include "get_bits.h"
+@@ -127,7 +128,7 @@
      return 0;
  }
 
@@ -343,7 +782,26 @@
  {
      if (hdr->frame_type == EAC3_FRAME_TYPE_RESERVED)
          return AC3_PARSE_ERROR_FRAME_TYPE;
-@@ -273,6 +273,8 @@
+@@ -148,14 +149,14 @@
+     if (hdr->frame_type == EAC3_FRAME_TYPE_DEPENDENT) {
+         hdr->channel_map_present = get_bits1(gbc);
+         if (hdr->channel_map_present) {
+-            int64_t channel_layout = 0;
++            uint64_t channel_layout = 0;
+             int channel_map = get_bits(gbc, 16);
+
+             for (int i = 0; i < 16; i++)
+                 if (channel_map & (1 << (EAC3_MAX_CHANNELS - i - 1)))
+-                    channel_layout |= ff_eac3_custom_channel_map_locations[i][1];
+-
+-            if (av_popcount64(channel_layout) > EAC3_MAX_CHANNELS) {
++                    channel_layout |= ff_eac3_custom_channel_map_locations[i];
++
++            if (av_popcount64(channel_layout) != hdr->channels) {
+                 return AC3_PARSE_ERROR_CHANNEL_MAP;
+             }
+             hdr->channel_map = channel_map;
+@@ -273,6 +274,8 @@
                  skip_bits(gbc, 7);
                  hdr->eac3_extension_type_a = get_bits1(gbc);
                  if (hdr->eac3_extension_type_a) {
@@ -352,16 +810,16 @@
                      hdr->complexity_index_type_a = get_bits(gbc, 8);
                      i++;
                  }
-@@ -285,7 +287,7 @@
+@@ -285,7 +288,7 @@
      return 0;
  }
 
 -int ff_ac3_parse_header(GetBitContext *gbc, AC3HeaderInfo *hdr)
-+int ff_ac3_parse_header_ex(GetBitContext *gbc, AC3HeaderInfo *hdr, int strict)
++static int parse_syncframe_header(GetBitContext *gbc, AC3HeaderInfo *hdr, int strict)
  {
      int frame_size_code;
 
-@@ -382,7 +384,7 @@
+@@ -382,7 +385,7 @@
                          (hdr->num_blocks * 256);
          hdr->channels = ff_ac3_channels_tab[hdr->channel_mode] + hdr->lfe_on;
 
@@ -370,15 +828,76 @@
          if (ret < 0)
              return ret;
      }
-@@ -391,6 +393,11 @@
+@@ -390,7 +393,72 @@
+     if (hdr->lfe_on)
          hdr->channel_layout |= AV_CH_LOW_FREQUENCY;
 
++    /* TS 102 366 E.1.3.1.7: absent chanmap uses acmod and lfeon. */
++    if (hdr->frame_type == EAC3_FRAME_TYPE_DEPENDENT && !hdr->channel_map_present) {
++        for (int i = 0; i < 16; i++)
++            if (hdr->channel_layout & ff_eac3_custom_channel_map_locations[i])
++                hdr->channel_map |= 1 << (15 - i);
++    }
++
      return 0;
++}
++
++int ff_ac3_parse_header_ex(GetBitContext *gbc, AC3HeaderInfo *hdr, int strict, int *detail)
++{
++    int ret = parse_syncframe_header(gbc, hdr, strict);
++    if (detail)
++        *detail = ret;
++    if (!strict)
++        return ret;
++    switch (ret) {
++    case AC3_PARSE_ERROR_FRAME_TYPE:
++        return hdr->substreamid ? AVERROR(ENOSYS) : AVERROR_INVALIDDATA;
++    case AC3_PARSE_ERROR_SYNC:
++    case AC3_PARSE_ERROR_BSID:
++    case AC3_PARSE_ERROR_SAMPLE_RATE:
++    case AC3_PARSE_ERROR_FRAME_SIZE:
++    case AC3_PARSE_ERROR_CHANNEL_MAP:
++        return AVERROR_INVALIDDATA;
++    default:
++        return ret;
++    }
++}
++
++int ooa_eac3_parse_header_v1(const uint8_t *syncframe, int size, OOAEC3HeaderV1 *out)
++{
++    /* frmsiz represents an 11-bit count of 16-bit words minus one. */
++    enum { max_frame_size = 2 * (1 << 11) };
++    uint8_t padded[max_frame_size + AV_INPUT_BUFFER_PADDING_SIZE];
++    AC3HeaderInfo hdr;
++    GetBitContext gb;
++    int ret;
++    if (!out || !syncframe)
++        return AVERROR(EINVAL);
++    *out = (OOAEC3HeaderV1){ 0 };
++    if (size < AC3_HEADER_SIZE || size > max_frame_size)
++        return AVERROR_INVALIDDATA;
++    memcpy(padded, syncframe, size);
++    memset(padded + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
++    init_get_bits8(&gb, padded, size);
++    ret = ff_ac3_parse_header_ex(&gb, &hdr, 1, &out->parser_detail);
++    if (ret < 0)
++        return ret;
++    if (hdr.bitstream_id <= 10 || hdr.frame_size != size || get_bits_left(&gb) < 0)
++        return AVERROR_INVALIDDATA;
++    out->stream_type = hdr.frame_type;
++    out->substream_id = hdr.substreamid;
++    out->acmod = hdr.channel_mode;
++    out->lfe_on = hdr.lfe_on;
++    out->sample_rate = hdr.sample_rate;
++    out->num_blocks = hdr.num_blocks;
++    out->channel_map_present = hdr.channel_map_present;
++    out->channel_map = hdr.channel_map;
++    return 0;
 +}
 +
 +int ff_ac3_parse_header(GetBitContext *gbc, AC3HeaderInfo *hdr)
 +{
-+    return ff_ac3_parse_header_ex(gbc, hdr, 0);
++    return parse_syncframe_header(gbc, hdr, 0);
  }
 
  // TODO: Better way to pass AC3HeaderInfo fields to mov muxer.
@@ -388,12 +907,21 @@
   * @return 0 on success and AC3_PARSE_ERROR_* values otherwise.
   */
  int ff_ac3_parse_header(GetBitContext *gbc, AC3HeaderInfo *hdr);
-+int ff_ac3_parse_header_ex(GetBitContext *gbc, AC3HeaderInfo *hdr, int strict);
++int ff_ac3_parse_header_ex(GetBitContext *gbc, AC3HeaderInfo *hdr, int strict, int *detail);
 
  int avpriv_ac3_parse_header(AC3HeaderInfo **hdr, const uint8_t *buf,
                              size_t size);
 --- a/libavcodec/eac3dec.c
 +++ b/libavcodec/eac3dec.c
+@@ -140,7 +140,7 @@
+                 nscale = -1.0;
+ #endif
+             for (i = 0; i < s->spx_band_sizes[bnd]; i++) {
+-                UINTFLOAT noise = (INTFLOAT)(nscale * (int32_t)av_lfg_get(&s->dith_state));
++                UINTFLOAT noise = (INTFLOAT)(nscale * (int32_t)av_lfg_get(ac3_dither(s)));
+                 s->transform_coeffs[ch][bin]   *= sscale;
+                 s->transform_coeffs[ch][bin++] += noise;
+             }
 @@ -192,7 +192,7 @@
      pre_mant[5] = even0 - odd0;
  }
@@ -412,6 +940,15 @@
                          group_code = 26;
                      }
                      gaq_gain[gs++] = ff_ac3_ungroup_3_in_5_bits_tab[group_code][0];
+@@ -238,7 +240,7 @@
+         if (!hebap) {
+             /* zero-mantissa dithering */
+             for (blk = 0; blk < 6; blk++) {
+-                s->pre_mantissa[ch][bin][blk] = (av_lfg_get(&s->dith_state) & 0x7FFFFF) - 0x400000;
++                s->pre_mantissa[ch][bin][blk] = (av_lfg_get(ac3_dither(s)) & 0x7FFFFF) - 0x400000;
+             }
+         } else if (hebap < 8) {
+             /* Vector Quantization */
 @@ -283,6 +285,7 @@
          }
          idct6(s->pre_mantissa[ch][bin]);
@@ -420,3 +957,65 @@
  }
 
  static int ff_eac3_parse_header(AC3DecodeContext *s, const AC3HeaderInfo *hdr)
+@@ -332,7 +335,8 @@
+             s->level_gain[i] = powf(2.0f,
+                 (float)(s->target_level - s->dialog_normalization[i])/6.0f);
+         }
+-        if (hdr->compression_exists[i]) {
++        s->compression_exists[i] = hdr->compression_exists[i];
++        if (s->compression_exists[i]) {
+             s->heavy_dynamic_range[i] = AC3_HEAVY_RANGE(hdr->heavy_dynamic_range[i]);
+         }
+     }
+--- a/libavcodec/ac3tab.c
++++ b/libavcodec/ac3tab.c
+@@ -161,21 +161,21 @@
+     LEVEL_MINUS_9DB
+ };
+
+-const uint64_t ff_eac3_custom_channel_map_locations[16][2] = {
+-    { 1, AV_CH_FRONT_LEFT },
+-    { 1, AV_CH_FRONT_CENTER },
+-    { 1, AV_CH_FRONT_RIGHT },
+-    { 1, AV_CH_SIDE_LEFT },
+-    { 1, AV_CH_SIDE_RIGHT },
+-    { 0, AV_CH_FRONT_LEFT_OF_CENTER | AV_CH_FRONT_RIGHT_OF_CENTER },
+-    { 0, AV_CH_BACK_LEFT | AV_CH_BACK_RIGHT },
+-    { 0, AV_CH_BACK_CENTER },
+-    { 0, AV_CH_TOP_CENTER },
+-    { 0, AV_CH_SURROUND_DIRECT_LEFT | AV_CH_SURROUND_DIRECT_RIGHT },
+-    { 0, AV_CH_WIDE_LEFT | AV_CH_WIDE_RIGHT },
+-    { 0, AV_CH_TOP_FRONT_LEFT | AV_CH_TOP_FRONT_RIGHT},
+-    { 0, AV_CH_TOP_FRONT_CENTER },
+-    { 0, AV_CH_TOP_BACK_LEFT | AV_CH_TOP_BACK_RIGHT },
+-    { 0, AV_CH_LOW_FREQUENCY_2 },
+-    { 1, AV_CH_LOW_FREQUENCY },
++const uint64_t ff_eac3_custom_channel_map_locations[16] = {
++    AV_CH_FRONT_LEFT,
++    AV_CH_FRONT_CENTER,
++    AV_CH_FRONT_RIGHT,
++    AV_CH_SIDE_LEFT,
++    AV_CH_SIDE_RIGHT,
++    AV_CH_FRONT_LEFT_OF_CENTER | AV_CH_FRONT_RIGHT_OF_CENTER,
++    AV_CH_BACK_LEFT | AV_CH_BACK_RIGHT,
++    AV_CH_BACK_CENTER,
++    AV_CH_TOP_CENTER,
++    AV_CH_SURROUND_DIRECT_LEFT | AV_CH_SURROUND_DIRECT_RIGHT,
++    AV_CH_WIDE_LEFT | AV_CH_WIDE_RIGHT,
++    AV_CH_TOP_FRONT_LEFT | AV_CH_TOP_FRONT_RIGHT,
++    AV_CH_TOP_FRONT_CENTER,
++    AV_CH_TOP_SURROUND_LEFT | AV_CH_TOP_SURROUND_RIGHT,
++    AV_CH_LOW_FREQUENCY_2,
++    AV_CH_LOW_FREQUENCY,
+ };
+--- a/libavcodec/ac3tab.h
++++ b/libavcodec/ac3tab.h
+@@ -47,7 +47,7 @@
+ extern const uint8_t  ff_ac3_band_start_tab[AC3_CRITICAL_BANDS+1];
+ extern const uint8_t  ff_ac3_bin_to_band_tab[253];
+ extern const float    ff_ac3_gain_levels[9];
+-extern const uint64_t ff_eac3_custom_channel_map_locations[16][2];
++extern const uint64_t ff_eac3_custom_channel_map_locations[16];
+ FF_VISIBILITY_POP_HIDDEN
+
+ #define COMMON_CHANNEL_MAP \
