@@ -54,15 +54,17 @@ def main():
         archive.extractall(output, filter="data")
     source = output / RELEASE
     inputs = Path(__file__).resolve().parents[1] / "third_party" / "ffmpeg"
-    patch = inputs / "eac3-observer.patch"
-    header = inputs / "ooa_eac3.h"
     # Keep the exact modifications alongside their corresponding source.
     materials = output / "ooa-inputs"
     materials.mkdir()
-    patch = Path(shutil.copy(patch, materials))
-    header = Path(shutil.copy(header, materials))
-    with patch.open("rb") as data:
-        subprocess.run(["patch", "-p1"], cwd=source, stdin=data, check=True)
+    patch_names = ["eac3-observer.patch"]
+    if args.with_file_io:
+        patch_names.append("matroska-padding.patch")
+    patches = [Path(shutil.copy(inputs / name, materials)) for name in patch_names]
+    header = Path(shutil.copy(inputs / "ooa_eac3.h", materials))
+    for patch in patches:
+        with patch.open("rb") as data:
+            subprocess.run(["patch", "-p1"], cwd=source, stdin=data, check=True)
     shutil.copy(header, source / "libavcodec")
     profile_options = FILE_IO_OPTIONS if args.with_file_io else ["--disable-avformat"]
     configure = [str(source / "configure"), f"--prefix={output}", *OPTIONS, *profile_options]
@@ -77,7 +79,7 @@ def main():
     effective = {name: next(line.split(" ", 2)[2].strip('"') for line in config
                             if line.startswith(f"#define {name} "))
                  for name in ("FFMPEG_CONFIGURATION", "FFMPEG_LICENSE")}
-    files = [patch, header, output / "lib" / "libavcodec.a", output / "lib" / "libavutil.a",
+    files = [*patches, header, output / "lib" / "libavcodec.a", output / "lib" / "libavutil.a",
              output / "COPYING.LGPLv2.1"]
     if args.with_file_io:
         files.append(output / "lib" / "libavformat.a")

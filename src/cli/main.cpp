@@ -175,16 +175,24 @@ struct Interval {
 // Cuts stay on the source clock through decoder delay and output frame splitting.
 class ContainerCuts {
   public:
-    int64_t add(const AVStream &stream, const AVPacket &packet, bool mov, int64_t sample_count,
-                uint64_t leading, uint64_t trailing) {
+    int64_t add(const InputFile &input, const AVPacket &packet, const PacketSamples &samples,
+                uint64_t &leading, uint64_t &trailing) {
+        const auto sample_count = samples.count;
         if (next_ > INT64_MAX - sample_count) throw std::runtime_error("container sample clock overflow");
         remaining_skip_ = std::max(leading, remaining_skip_);
         int64_t begin = std::min<uint64_t>(sample_count, remaining_skip_);
         remaining_skip_ -= begin;
+        if (input.matroska()) {
+            // CodecDelay advances independently, even where Block padding overlaps it.
+            begin = std::max(begin, samples.block_leading);
+            leading = begin;
+            trailing = std::max<uint64_t>(trailing, samples.block_trailing);
+        }
         if (trailing > static_cast<uint64_t>(sample_count)) throw std::runtime_error("discard padding reaches an earlier container packet");
         int64_t end = sample_count - static_cast<int64_t>(trailing);
+        const auto &stream = input.stream();
         const auto rate = stream.codecpar->sample_rate;
-        if (mov && rate > 0) {
+        if (input.mov() && rate > 0) {
             const auto delta = [&](int64_t ticks) {
                 // Only offsets inside this AU affect its intersection.
                 if (ticks <= 0) return int64_t{0};
@@ -389,7 +397,7 @@ class Consumer {
         const auto *skip = av_packet_get_side_data(&p, AV_PKT_DATA_SKIP_SAMPLES, &size);
         if (skip && size < 10) throw std::runtime_error("truncated packet trim side data");
         uint64_t leading = skip ? AV_RL32(skip) : 0;
-        const uint64_t trailing = skip ? AV_RL32(skip + 4) : 0;
+        uint64_t trailing = skip ? AV_RL32(skip + 4) : 0;
         const auto rate = s.codecpar->sample_rate;
         // On sequential AC-3/E-AC-3 reads, FFmpeg 9.0.2 MOV injects
         // edit-list leading trim in media ticks. Trailing discard uses PCM samples.
@@ -399,7 +407,7 @@ class Consumer {
         if (!input_.raw()) {
             if (!samples.first_primary && (pts.valid || dts.valid || leading || trailing))
                 throw std::runtime_error("timed container packet has no primary frame start");
-            sample_begin = cuts_.add(s, p, input_.mov(), samples.count, leading, trailing);
+            sample_begin = cuts_.add(input_, p, samples, leading, trailing);
         }
         const bool file_offset = (input_.raw() || input_.mov()) && p.pos >= 0;
         const bool payload_position = file_offset || (p.pos >= 0 && std::string_view(input_.format()) == "wav");

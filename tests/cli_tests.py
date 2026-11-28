@@ -109,23 +109,52 @@ def mp4_tracks(tracks, faststart=False, *, itun_smpb=None):
     return ftyp + box("mdat", payload) + movie(len(ftyp) + 8)
 
 
+def ebml_vint(value, width=None):
+    if width is None:
+        width = next(n for n in range(1, 9) if value < (1 << (7 * n)) - 1)
+    return ((1 << (7 * width)) | value).to_bytes(width, "big")
+
+
 def ebml(tag, data):
-    width = next(n for n in range(1, 9) if len(data) < (1 << (7 * n)) - 1)
-    return bytes.fromhex(tag) + ((1 << (7 * width)) | len(data)).to_bytes(width, "big") + data
+    return bytes.fromhex(tag) + ebml_vint(len(data)) + data
 
 
-def matroska(blocks):
-    return matroska_tracks([mkv_audio()], ((1, ms, block, padding) for ms, block, padding in blocks))
+def matroska(blocks, *, codec_delay_ns=None):
+    return matroska_tracks([mkv_audio(codec_delay_ns=codec_delay_ns)], ((1, *block) for block in blocks))
 
 
-def mkv_audio(codec=b"A_EAC3", *, title=None, language=None, default=True):
+def mkv_audio(codec=b"A_EAC3", *, title=None, language=None, default=True, codec_delay_ns=None):
     audio = ebml("e1", ebml("b5", struct.pack(">d", 48000)) + ebml("9f", b"\x01") + ebml("6264", b"\x10"))
     track = ebml("83", b"\x02") + ebml("86", codec) + ebml("88", bytes([default])) + audio
     if title is not None:
         track += ebml("536e", title.encode())
     if language is not None:
         track += ebml("22b59c", language.encode())
+    if codec_delay_ns is not None:
+        track += ebml("56aa", codec_delay_ns.to_bytes(4, "big"))
     return track
+
+
+def mkv_block(track, ms, payload, lacing=None):
+    if lacing is None:
+        return bytes([0x80 | track]) + struct.pack(">hB", ms, 0) + payload
+
+    flags = {"xiph": 0x02, "fixed": 0x04, "ebml": 0x06}[lacing]
+    sizes = list(map(len, payload))
+    header = bytes([len(payload) - 1])
+    if lacing == "fixed":
+        assert len(set(sizes)) == 1
+    elif lacing == "xiph":
+        for size in sizes[:-1]:
+            header += b"\xff" * (size // 255) + bytes([size % 255])
+    else:
+        header += ebml_vint(sizes[0])
+        for previous, current in zip(sizes[:-2], sizes[1:-1]):
+            delta = current - previous
+            width = next(n for n in range(1, 9) if abs(delta) < (1 << (7 * n - 1)))
+            bias = (1 << (7 * width - 1)) - 1
+            header += ebml_vint(delta + bias, width)
+    return bytes([0x80 | track]) + struct.pack(">hB", ms, flags) + header + b"".join(payload)
 
 
 def matroska_tracks(tracks, blocks):
@@ -134,10 +163,16 @@ def matroska_tracks(tracks, blocks):
     track_table = b"".join(ebml("ae", ebml("d7", bytes([index])) + ebml("73c5", bytes([index])) + track)
                            for index, track in enumerate(tracks, start=1))
     cluster = ebml("e7", bytes([125]))
-    for track, ms, block, padding_ns in blocks:
-        data = bytes([0x80 | track]) + struct.pack(">hB", ms, 0) + block
-        if padding_ns:
-            cluster += ebml("a0", ebml("a1", data) + ebml("75a2", padding_ns.to_bytes(8, "big", signed=True)))
+    for track, ms, block, padding_ns, *lacing in blocks:
+        mode, duration_ms = lacing or (None, None)
+        data = mkv_block(track, ms, block, mode)
+        if padding_ns or duration_ms is not None:
+            group = ebml("a1", data)
+            if duration_ms is not None:
+                group += ebml("9b", duration_ms.to_bytes(2, "big"))
+            if padding_ns is not None:
+                group += ebml("75a2", padding_ns.to_bytes(8, "big", signed=True))
+            cluster += ebml("a0", group)
         else:
             cluster += ebml("a3", data)
     return header + ebml("18538067", info + ebml("1654ae6b", track_table) + ebml("1f43b675", cluster))
@@ -756,6 +791,158 @@ class FileConsumerTests(unittest.TestCase):
                 self.assertEqual(frames[1]["written"], [{"source_sample": 304, "output_sample": 256, "samples": 464}])
             else:
                 self.assertEqual(wav_payload(wav), source)
+
+    def test_matroska_fixed_laces_trim_once_and_keep_selected_programme_clock(self):
+        path, groups = self.programmes()
+        reference = self.work / "programme.wav"
+        self.run_cli("decode", path, "--programme", 1, "--base", "-o", reference)
+        source = wav_payload(reference)
+        payload = [b"".join(group[:2]) for group in groups]
+        laces = [b"".join(payload[:3]), b"".join(payload[3:])]
+        container = self.work / "fixed.mka"
+        wav = container.with_suffix(".wav")
+        cases = (
+            (None, 0, 3072, [0, 0], [0, 0]),
+            (1, 0, 3024, [0, 0], [0, 48]),
+            (-1, 48, 3072, [48, 0], [0, 0]),
+            (33, 0, 1488, [0, 0], [48, 1536]),
+            (-33, 1584, 3072, [1536, 48], [0, 0]),
+        )
+        for padding_ms, begin, end, skip, discard in cases:
+            with self.subTest(padding_ms=padding_ms):
+                padding_ns = None if padding_ms is None else padding_ms * 1_000_000
+                container.write_bytes(matroska([(0, laces, padding_ns, "fixed", 64)]))
+                self.run_cli("decode", container, "--programme", 1, "--base", "-o", wav, "--overwrite")
+                self.assert_wave(wav, 1, end - begin)
+                self.assertEqual(wav_payload(wav), source[begin * 4:end * 4])
+
+                rows = self.rows(wav)
+                self.assert_programme(rows, 1)
+                packets = [r for r in rows if r["type"] == "packet"]
+                self.assertEqual([(r["start_sample"], r["sample_count"]) for r in packets],
+                                 [(0, 1536), (1536, 1536)])
+                self.assertGreater(packets[0]["file_position"], 0)
+                self.assertEqual(packets[0]["file_position"], packets[1]["file_position"])
+                self.assertEqual([r["skip_samples"] for r in packets], skip)
+                self.assertEqual([r["discard_padding"] for r in packets], discard)
+                times = [{"ticks": ticks, "num": 1, "den": 1000} for ticks in (125, 157)]
+                self.assertEqual([r["pts"] for r in packets], times)
+                frames = [r for r in rows if r["type"] == "frame"]
+                self.assertEqual([r["source_pts"] for r in frames], [t for t in times for _ in range(3)])
+                offsets = [sum(map(len, payload[:i])) + len(group[0]) for i, group in enumerate(groups)]
+                self.assertEqual([r["source_byte"] for r in frames], offsets)
+                for frame in frames:
+                    time = frame["pts"]
+                    self.assertEqual(Fraction(time["ticks"] * time["num"], time["den"]),
+                                     Fraction(125, 1000) + Fraction(frame["start_sample"], 48000))
+                writes = [span for frame in frames for span in frame["written"]]
+                self.assertEqual([span["source_sample"] - span["output_sample"] for span in writes],
+                                 [begin] * len(writes))
+                self.assertEqual(sum(span["samples"] for span in writes), end - begin)
+                self.assertEqual(rows[-1]["exported_samples"], end - begin)
+
+    def test_matroska_variable_laces_trim_across_unequal_payload_sizes(self):
+        short = self.work / "short.ec3"
+        subprocess.run([fixture, "short", short], check=True)
+        complete = self.raw.read_bytes()
+        half = len(complete) // 2
+        short_au = short.read_bytes()[:short.stat().st_size // 2]
+        laces = [short_au, complete[:half], complete[half:]]
+        self.assertGreater(len(laces[0]), len(laces[1]))
+        self.raw.write_bytes(b"".join(laces))
+        reference = self.work / "raw.wav"
+        self.run_cli("decode", self.raw, "--base", "-o", reference)
+        source = wav_payload(reference)
+        container = self.work / "variable.mka"
+        wav = container.with_suffix(".wav")
+        for mode in ("xiph", "ebml"):
+            for padding_ms, begin, end in ((0, 0, 4608), (33, 0, 3024), (-33, 1584, 4608)):
+                with self.subTest(mode=mode, padding_ms=padding_ms):
+                    container.write_bytes(matroska([(0, laces, padding_ms * 1_000_000, mode, 96)]))
+                    self.run_cli("decode", container, "--base", "-o", wav, "--overwrite")
+                    self.assert_wave(wav, 1, end - begin)
+                    self.assertEqual(wav_payload(wav), source[begin * 4:end * 4])
+
+    def test_matroska_adjacent_laced_blocks_have_independent_trim(self):
+        payload = self.raw.read_bytes()
+        half = len(payload) // 2
+        laces = [payload[:half], payload[half:]]
+        self.raw.write_bytes(payload * 2)
+        reference = self.work / "raw.wav"
+        self.run_cli("decode", self.raw, "--base", "-o", reference)
+        source = wav_payload(reference)
+        container = self.work / "adjacent.mka"
+        wav = container.with_suffix(".wav")
+        cases = (
+            (1, 1, [(0, 3024), (3072, 6096)]),
+            (-1, -1, [(48, 3072), (3120, 6144)]),
+            (-64, None, [(3072, 6144)]),
+            (None, 64, [(0, 3072)]),
+        )
+        for first, second, slices in cases:
+            with self.subTest(first=first, second=second):
+                blocks = [(ms, laces, None if pad is None else pad * 1_000_000, "fixed", 64)
+                          for ms, pad in ((0, first), (64, second))]
+                container.write_bytes(matroska(blocks))
+                self.run_cli("decode", container, "--base", "-o", wav, "--overwrite")
+                self.assert_wave(wav, 1, sum(end - begin for begin, end in slices))
+                self.assertEqual(wav_payload(wav), b"".join(source[begin * 4:end * 4] for begin, end in slices))
+                packets = [r for r in self.rows(wav) if r["type"] == "packet"]
+                positions = [r["file_position"] for r in packets]
+                self.assertEqual(positions, [positions[0], positions[0], positions[2], positions[2]])
+                self.assertLess(positions[0], positions[2])
+
+    def test_matroska_laced_padding_beyond_block_does_not_publish(self):
+        payload = self.raw.read_bytes()
+        half = len(payload) // 2
+        laces = [payload[:half], payload[half:]]
+        container = self.work / "excess-padding.mka"
+        # The old FFmpeg packet trim field narrows this to 48 samples.
+        wrapped_ns = (1 << 32) * 1_000_000_000 // 48_000 + 1_000_000
+        for padding_ns in (65_000_000, -65_000_000, wrapped_ns, -wrapped_ns):
+            with self.subTest(padding_ns=padding_ns):
+                wav = self.work / f"excess-{padding_ns}.wav"
+                sidecar = wav.with_suffix(".wav.jsonl")
+                container.write_bytes(matroska([
+                    (0, laces, None, "fixed", 64),
+                    (64, laces, padding_ns, "fixed", 64),
+                    (128, laces, None, "fixed", 64),
+                ]))
+                result = self.run_cli("decode", container, "--base", "-o", wav, ok=False)
+                self.assertIn(b"DiscardPadding", result.stderr)
+                self.assertFalse(wav.exists())
+                self.assertFalse(sidecar.exists())
+
+        wav = self.work / "existing.wav"
+        sidecar = wav.with_suffix(".wav.jsonl")
+        self.run_cli("decode", self.raw, "--base", "-o", wav)
+        original = wav.read_bytes(), sidecar.read_bytes()
+        self.run_cli("decode", container, "--base", "-o", wav, "--overwrite", ok=False)
+        self.assertEqual((wav.read_bytes(), sidecar.read_bytes()), original)
+
+    def test_matroska_codec_delay_intersects_first_block_padding(self):
+        payload = self.raw.read_bytes()
+        half = len(payload) // 2
+        laces = [payload[:half], payload[half:]]
+        reference = self.work / "raw.wav"
+        self.run_cli("decode", self.raw, "--base", "-o", reference)
+        source = wav_payload(reference)
+        container = self.work / "codec-delay.mka"
+        wav = container.with_suffix(".wav")
+        for laced in (False, True):
+            for padding_ms, begin, end in ((0, 96, 3072), (1, 96, 3024), (-1, 96, 3072), (-3, 144, 3072)):
+                with self.subTest(laced=laced, padding_ms=padding_ms):
+                    padding_ns = padding_ms * 1_000_000
+                    block = (0, laces, padding_ns, "fixed", 64) if laced else (0, payload, padding_ns)
+                    container.write_bytes(matroska([block], codec_delay_ns=2_000_000))
+                    self.run_cli("decode", container, "--base", "-o", wav, "--overwrite")
+                    self.assert_wave(wav, 1, end - begin)
+                    self.assertEqual(wav_payload(wav), source[begin * 4:end * 4])
+                    rows = self.rows(wav)
+                    self.assertEqual(rows[0]["initial_padding"], 96)
+                    packets = [r for r in rows if r["type"] == "packet"]
+                    times = [{"ticks": ticks, "num": 1, "den": 1000} for ticks in ((123, 155) if laced else (123,))]
+                    self.assertEqual([r["pts"] for r in packets], times)
 
     def test_multi_au_wave_packets(self):
         src = self.work / "core.ac3"

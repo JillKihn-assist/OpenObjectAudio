@@ -1,0 +1,81 @@
+--- a/libavformat/matroskadec.c
++++ b/libavformat/matroskadec.c
+@@ -433,6 +433,7 @@
+     MatroskaCluster current_cluster;
+ 
+     int is_webm;
++    int ooa_export_block_padding;
+ 
+     /* WebM DASH Manifest live flag */
+     int is_live;
+@@ -4147,6 +4148,26 @@
+     }
+ 
+     return 0;
++}
++
++static int matroska_export_block_padding(AVPacket *pkt, int64_t discard_padding)
++{
++    AVDictionary *metadata = NULL;
++    size_t size;
++    uint8_t *data;
++    int ret = av_dict_set_int(&metadata, "ooa_discard_padding_ns", discard_padding, 0);
++
++    if (ret < 0)
++        return ret;
++    data = av_packet_pack_dictionary(metadata, &size);
++    av_dict_free(&metadata);
++    if (!data)
++        return AVERROR(ENOMEM);
++
++    ret = av_packet_add_side_data(pkt, AV_PKT_DATA_STRINGS_METADATA, data, size);
++    if (ret < 0)
++        av_free(data);
++    return ret;
+ }
+ 
+ static int matroska_parse_frame(MatroskaDemuxContext *matroska,
+@@ -4230,7 +4251,14 @@
+         }
+     }
+ 
+-    if (discard_padding) {
++    if (discard_padding && matroska->ooa_export_block_padding) {
++        // Leave SKIP_SAMPLES to the generic demuxer for CodecDelay.
++        res = matroska_export_block_padding(pkt, discard_padding);
++        if (res < 0) {
++            av_packet_unref(pkt);
++            return res;
++        }
++    } else if (discard_padding) {
+         uint8_t *side_data = av_packet_new_side_data(pkt,
+                                                      AV_PKT_DATA_SKIP_SAMPLES,
+                                                      10);
+@@ -5032,12 +5060,27 @@
+     .read_close     = matroska_read_close,
+ };
+ #endif
++
++static const AVOption matroska_options[] = {
++    { "ooa_export_block_padding", "Export original Block DiscardPadding in signed nanoseconds",
++      offsetof(MatroskaDemuxContext, ooa_export_block_padding), AV_OPT_TYPE_BOOL,
++      { .i64 = 0 }, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
++    { NULL },
++};
+ 
++static const AVClass matroska_class = {
++    .class_name = "Matroska demuxer",
++    .item_name  = av_default_item_name,
++    .option     = matroska_options,
++    .version    = LIBAVUTIL_VERSION_INT,
++};
++
+ const FFInputFormat ff_matroska_demuxer = {
+     .p.name         = "matroska,webm",
+     .p.long_name    = NULL_IF_CONFIG_SMALL("Matroska / WebM"),
+     .p.extensions   = "mkv,mk3d,mka,mks,webm",
+     .p.mime_type    = "audio/webm,audio/x-matroska,video/webm,video/x-matroska",
++    .p.priv_class   = &matroska_class,
+     .priv_data_size = sizeof(MatroskaDemuxContext),
+     .flags_internal = FF_INFMT_FLAG_INIT_CLEANUP,
+     .read_probe     = matroska_probe,

@@ -26,7 +26,11 @@ ctest --test-dir /tmp/ooa-with-ffmpeg --output-on-failure
 
 ## 本地文件配置
 
-为新的输出目录指定 `--with-file-io`，即可在同一版本的 FFmpeg 中构建 libavformat。此配置启用 file 协议，AC-3、E-AC-3、MOV/MP4、Matroska 和 WAVE demuxer，以及 float32 little-endian PCM encoder 和 WAVE muxer。网络协议、avdevice 和 FFmpeg 命令行程序均关闭。WAVE demuxer 供测试复读导出结果。`ooa-backend.json` 记录 `file_io`、实际配置和 `libavformat.a` 的 SHA-256。
+为新的输出目录指定 `--with-file-io`，即可在同一版本的 FFmpeg 中构建 libavformat。此配置启用 file 协议，AC-3、E-AC-3、MOV/MP4、Matroska 和 WAVE demuxer，以及 float32 little-endian PCM encoder 和 WAVE muxer。网络协议、avdevice 和 FFmpeg 命令行程序均关闭。WAVE demuxer 供测试复读导出结果。
+
+`matroska-padding.patch` 属于本地文件配置。Matroska demuxer 的私有选项 `ooa_export_block_padding` 默认关闭。CLI 启用它后，非零的 Block `DiscardPadding` 以原始带符号纳秒值写入各 lace 的 packet 字典字段 `ooa_discard_padding_ns`。同一 Block 的各 lace 具有相同裁剪值。通用 demuxer 仍通过 `AV_PKT_DATA_SKIP_SAMPLES` 提供 CodecDelay。
+
+`ooa-backend.json` 记录实际配置以及 `matroska-padding.patch`、`libavformat.a` 的 SHA-256。CMake 配置时核对两项散列。安装 CLI 时，`OpenObjectAudio/cli-licenses/ffmpeg.json` 记录其 FFmpeg 输入；核心库的依赖清单只记录实际链接的解码配置。
 
 文件 CLI 使用 [Boost.Program_options](https://www.boost.org/library/1.92.0/program_options/) 解析参数，使用 [Boost.JSON](https://www.boost.org/library/1.92.0/json/) 写入逐行 JSON。两者复用 [libear 依赖记录](../libear/pinned.json) 中固定的 Boost 1.92.0 源码归档和 BSL-1.0 许可。Unix 构建入口调用该归档自带的 Boost.Build，保留实际静态库的哈希、构建参数和许可证。
 

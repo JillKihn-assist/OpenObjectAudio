@@ -31,6 +31,7 @@ bool supported_audio(const AVCodecParameters &codec);
 struct PacketSamples {
     int64_t count{};
     std::optional<uint64_t> first_primary; // Byte offset within this demuxed packet.
+    int64_t block_leading{}, block_trailing{};
 };
 
 class InputFile {
@@ -41,20 +42,26 @@ class InputFile {
     const char *format() const { return context_->iformat->name; }
     bool raw() const;
     bool mov() const;
+    bool matroska() const;
 
   private:
     struct PendingPacket {
         Packet packet;
         uint64_t begin, end;
         PacketSamples samples;
+        int rate{}; // ID 0 sample rate, or -1 for a change within the packet.
     };
     bool read_demuxed(AVPacket *packet);
+    bool queue_packet();
     void map_samples(const AVPacket &packet);
+    void apply_block_padding(size_t laces);
 
     InputContext context_;
     int index_{};
     ooa::Eac3StreamFramer framer_;
     std::deque<PendingPacket> pending_;
+    size_t ready_{};
+    bool eof_{};
     uint64_t packet_end_{}, framed_end_{};
 };
 

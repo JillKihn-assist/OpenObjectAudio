@@ -5,7 +5,7 @@ extern "C" {
 #include <libavutil/opt.h>
 }
 #include <algorithm>
-
+#include <charconv>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -14,6 +14,32 @@ extern "C" {
 
 namespace cli {
 namespace fs = std::filesystem;
+namespace {
+constexpr char block_padding_option[] = "ooa_export_block_padding";
+struct Dictionary {
+    AVDictionary *entries{};
+    ~Dictionary() { av_dict_free(&entries); }
+};
+bool is_matroska(const AVFormatContext &context) {
+    return std::string_view(context.iformat->name) == "matroska,webm";
+}
+int64_t block_padding_ns(const AVPacket &packet) {
+    size_t size = 0;
+    const auto *data = av_packet_get_side_data(&packet, AV_PKT_DATA_STRINGS_METADATA, &size);
+    if (!data) return 0;
+    Dictionary fields;
+    av_check(av_packet_unpack_dictionary(data, size, &fields.entries), "read Matroska Block metadata");
+    const auto *field = av_dict_get(fields.entries, "ooa_discard_padding_ns", nullptr, 0);
+    if (!field) return 0;
+    const std::string_view value(field->value);
+    int64_t ns;
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, ns);
+    if (parsed.ec != std::errc{} || parsed.ptr != end)
+        throw std::runtime_error("invalid Matroska DiscardPadding");
+    return ns;
+}
+}
 void av_check(int code, const char *operation) {
     if (code >= 0) return;
     char text[AV_ERROR_MAX_STRING_SIZE]{};
@@ -31,17 +57,24 @@ bool InputFile::raw() const {
 bool InputFile::mov() const {
     return std::string_view(format()).starts_with("mov,");
 }
+bool InputFile::matroska() const {
+    return is_matroska(*context_);
+}
 
 InputContext open_input(const fs::path &path) {
     if (!fs::is_regular_file(path)) throw std::runtime_error("input must be a local regular file");
     const auto filename = fs::absolute(path).string();
+    Dictionary options;
+    av_check(av_dict_set(&options.entries, block_padding_option, "1", 0), "set Matroska padding option");
     auto *context = avformat_alloc_context();
     if (!context) throw std::bad_alloc();
     // Preserve original container samples. The session frames raw byte chunks.
     context->flags |= AVFMT_FLAG_NOPARSE | AVFMT_FLAG_NOFILLIN;
-    const int status = avformat_open_input(&context, filename.c_str(), nullptr, nullptr);
+    const int status = avformat_open_input(&context, filename.c_str(), nullptr, &options.entries);
     InputContext input(context);
     av_check(status, "open input");
+    if (is_matroska(*input) && av_dict_get(options.entries, block_padding_option, nullptr, 0))
+        throw std::runtime_error("Matroska demuxer lacks Block padding support");
     return input;
 }
 
@@ -126,10 +159,62 @@ void InputFile::map_samples(const AVPacket &packet) {
         const auto &header = frame.frame.header;
         if (header.stream_type != ooa::Eac3StreamType::dependent && header.substream_id == 0) {
             auto owner = std::ranges::upper_bound(pending_, frame.byte_offset, {}, &PendingPacket::end);
-            if (!owner->samples.first_primary) owner->samples.first_primary = frame.byte_offset - owner->begin;
+            const auto rate = static_cast<int>(header.sample_rate_hz);
+            if (!owner->samples.first_primary) {
+                owner->samples.first_primary = frame.byte_offset - owner->begin;
+                owner->rate = rate;
+            } else if (owner->rate != rate) {
+                owner->rate = -1;
+            }
             owner->samples.count += header.sample_count();
         }
         framed_end_ = frame.byte_offset + frame.frame.bytes.size();
+    }
+}
+
+bool InputFile::queue_packet() {
+    if (eof_) return false;
+    auto next = make_packet();
+    if (!read_demuxed(next.get())) {
+        const auto end = framer_.finish();
+        if (end.status == ooa::Eac3FramingStatus::error)
+            throw std::runtime_error("truncated container syncframe at elementary byte " +
+                                     std::to_string(end.byte_offset));
+        eof_ = true;
+        return false;
+    }
+    const auto begin = packet_end_;
+    packet_end_ += static_cast<unsigned>(next->size);
+    pending_.push_back({std::move(next), begin, packet_end_, {}});
+    map_samples(*pending_.back().packet);
+    return true;
+}
+
+void InputFile::apply_block_padding(size_t laces) {
+    // The demuxer repeats the BlockGroup field on each lace.
+    const auto ns = block_padding_ns(*pending_.front().packet);
+    if (!ns) return;
+    int rate = 0;
+    int64_t total = 0;
+    for (size_t i = 0; i < laces; ++i) {
+        const auto &lace = pending_[i];
+        if (!lace.samples.count) continue;
+        if (lace.rate < 0 || (rate && rate != lace.rate))
+            throw std::runtime_error("Matroska DiscardPadding across a sample rate change");
+        rate = lace.rate;
+        total += lace.samples.count;
+    }
+    if (!rate) throw std::runtime_error("Matroska DiscardPadding without a primary frame");
+    // Convert before taking the magnitude: every supported PCM rate is below 1 GHz.
+    const auto trim = av_rescale_rnd(ns, rate, 1'000'000'000, AV_ROUND_NEAR_INF);
+    if (trim < -total || trim > total)
+        throw std::runtime_error("Matroska DiscardPadding exceeds Block sample count");
+    int64_t offset = 0;
+    for (size_t i = 0; i < laces; ++i) {
+        auto &samples = pending_[i].samples;
+        samples.block_leading = std::clamp(-trim - offset, int64_t{0}, samples.count);
+        offset += samples.count;
+        samples.block_trailing = std::clamp(trim - (total - offset), int64_t{0}, samples.count);
     }
 }
 
@@ -139,25 +224,27 @@ bool InputFile::read(AVPacket *packet, PacketSamples &samples) {
         samples = mov() ? PacketSamples{6 * 256, 0} : PacketSamples{};
         return read_demuxed(packet);
     }
-    while (pending_.empty() || pending_.front().end > framed_end_) {
-        auto next = make_packet();
-        if (!read_demuxed(next.get())) {
-            const auto end = framer_.finish();
-            if (end.status == ooa::Eac3FramingStatus::error)
-                throw std::runtime_error("truncated container syncframe at elementary byte " +
-                                         std::to_string(end.byte_offset));
-            return false;
+    if (!ready_) {
+        if (pending_.empty() && !queue_packet()) return false;
+        size_t count = 1;
+        if (matroska()) {
+            const auto pos = pending_.front().packet->pos;
+            while (count < pending_.size() || queue_packet()) {
+                if (pending_[count].packet->pos != pos) break;
+                ++count;
+            }
         }
-        const auto begin = packet_end_;
-        packet_end_ += static_cast<unsigned>(next->size);
-        pending_.push_back({std::move(next), begin, packet_end_, {}});
-        map_samples(*pending_.back().packet);
+        // A split syncframe may need bytes beyond the last packet in this group.
+        while (pending_[count - 1].end > framed_end_) queue_packet();
+        if (matroska()) apply_block_padding(count);
+        ready_ = count;
     }
     auto &first = pending_.front();
     av_packet_unref(packet);
     av_packet_move_ref(packet, first.packet.get());
     samples = first.samples;
     pending_.pop_front();
+    --ready_;
     return true;
 }
 

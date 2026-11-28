@@ -88,6 +88,8 @@ ooa render input.mkv --stream 2 --programme 1 --target 5.1.4 --native-profile oo
 
 输入记录中的 `initial_padding` 保留解复用器的原始头字段。packet 记录中的 `skip_samples` 和 `discard_padding` 使用实际 PCM 样本单位；当前固定 MOV 解复用器为顺序读取的 AC-3/E-AC-3 交付编辑列表的 leading 值时，以媒体 tick 计数，消费端按所选轨的时间基和采样率换算。其他已交付的样本单位保持原值。
 
+Matroska 的 `DiscardPadding` 作用于整个 Block。解复用适配器收齐其全部 lace，按主同步帧的实际采样率把原始有符号纳秒值换算到最近的 PCM 样本，再把首部或尾部裁剪分配给各包。裁剪可以跨越多个 lace，也可以覆盖整块；超过 Block 总样本数时返回错误。所有压缩音频继续送入解码器，以保留滤波历史。`CodecDelay` 沿源样本时钟推进，输出取它与 Block 裁剪各自可见区间的交集；两项同属首部时按较晚的可见起点交付。Matroska 的 packet 记录以 `skip_samples`、`discard_padding` 报告该包实际分配的裁剪，PTS/DTS 保持各包原值。
+
 `inspect`、`decode`、`render` 使用 `--programme N` 选择音轨内的 E-AC-3 独立节目，范围为 `0…7`，默认 `0`。`--stream` 选择容器音轨，两项可同时指定；例如 `--stream 2 --programme 1` 表示第三条容器流中的独立节目 ID 1。`tracks` 目录列出容器流，轨内节目的存在性由解码时的完整 AU 确认。
 
 输入 JSONL 的 `programme` 记录请求的原生 ID，配置和帧记录保留实际节目身份。所选节目缺席时返回解码诊断；文件输出沿用事务暂存，失败时保留既有目标文件。C API 宿主使用对应的 `presentation_source_id`。
