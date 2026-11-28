@@ -1,0 +1,13 @@
+set(prefix "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+set(files
+    "lib/@CMAKE_STATIC_LIBRARY_PREFIX@adm@CMAKE_STATIC_LIBRARY_SUFFIX@"
+    "lib/@CMAKE_STATIC_LIBRARY_PREFIX@expat@CMAKE_STATIC_LIBRARY_SUFFIX@"
+    "include/expat.h" "include/rapidxml/rapidxml.hpp" "include/adm/private/xml_parser.hpp"
+    "include/adm/private/rapidxml_utils.hpp" "include/boost/version.hpp"
+    "include/boost/rational.hpp" "include/boost/multiprecision/cpp_int.hpp")
+set(receipt "{}")
+foreach(path IN LISTS files)
+    file(SHA256 "${prefix}/${path}" sha)
+    string(JSON receipt SET "${receipt}" "${path}" "\"${sha}\"")
+endforeach()
+file(WRITE "${prefix}/share/ooa-adm/artifacts.json" "${receipt}\n")

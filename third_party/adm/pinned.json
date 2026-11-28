@@ -1,0 +1,19 @@
+{
+  "adm": {
+    "version": "0.14.0",
+    "url": "https://codeload.github.com/ebu/libadm/tar.gz/1f3e87dc37736ed42104969f00b6c4cbd43221e6",
+    "commit": "1f3e87dc37736ed42104969f00b6c4cbd43221e6",
+    "archive_sha256": "140d2b40e3b6c2ffe7595ceab41ec9c21109e7fd62f48986c40b24fc347e0d3c",
+    "patch_sha256": "8ca6a6bc7d53e8658cbde0be75785988033c42f613653890afda2e15b7fc782c",
+    "common_definitions_sha256": "0e621e68f21b3f29edc0028be26b975eee74b82a643f3b13799b38b18245dafa"
+  },
+  "expat": {
+    "version": "2.11.0",
+    "url": "https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.bz2",
+    "archive_sha256": "e4fad0deffe151dbb4ba23226211a4c607765bebfbe02772db3644a928482777"
+  },
+  "boost": {
+    "version": "1.92.0",
+    "pin": "third_party/libear/pinned.json"
+  }
+}

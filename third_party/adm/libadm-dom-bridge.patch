@@ -1,0 +1,316 @@
+--- a/submodules/rapidxml/rapidxml.hpp
++++ b/submodules/rapidxml/rapidxml.hpp
+@@ -1361,6 +1361,10 @@
+     public:
+ 
+         //! Constructs empty XML document
++        // Optional external source positions for trees built without a text buffer.
++        const void *origin_context = 0;
++        int (*origin_line)(const void *, const void *) = 0;
++
+         xml_document()
+             : xml_node<Ch>(node_document)
+         {
+--- a/include/adm/private/rapidxml_utils.hpp
++++ b/include/adm/private/rapidxml_utils.hpp
+@@ -2,18 +2,42 @@
+ 
+ #include "rapidxml/rapidxml.hpp"
+ #include <algorithm>
++#include <new>
++#include <stdexcept>
+ 
+ namespace adm {
+   namespace xml {
++    struct DomError : std::runtime_error {
++      DomError(const void *item, const char *reason) : std::runtime_error(reason), item(item) {}
++      const void *item;
++    };
++
++    template <typename Item, typename Fn>
++    auto withOrigin(Item *item, Fn fn) -> decltype(fn()) {
++      try { return fn(); }
++      catch (const DomError &) { throw; }
++      catch (const std::bad_alloc &) { throw; }
++      catch (const std::exception &e) {
++        if (item->document() && item->document()->origin_line) throw DomError(item, e.what());
++        throw;
++      }
++    }
++
+     template <typename It>
+     int countLines(It begin, It end) {
+       return static_cast<int>(std::count(begin, end, '\n'));
+     }
+ 
+     inline int getDocumentLine(rapidxml::xml_node<>* node) {
++      auto *doc = node->document();
++      if (!doc) return -1;
++      if (doc->origin_line) return doc->origin_line(doc->origin_context, node);
+       return countLines(node->document()->first_node()->name(), node->name());
+     }
+     inline int getDocumentLine(rapidxml::xml_attribute<>* attr) {
++      auto *doc = attr->document();
++      if (!doc) return -1;
++      if (doc->origin_line) return doc->origin_line(doc->origin_context, attr);
+       return countLines(attr->document()->first_node()->name(), attr->name());
+     }
+   }  // namespace xml
+--- a/include/adm/private/xml_parser.hpp
++++ b/include/adm/private/xml_parser.hpp
+@@ -79,9 +79,13 @@
+ 
+       std::shared_ptr<Document> parse();
+ 
++      static void buildGraphFromRoot(NodePtr root, std::shared_ptr<Document> dest);
+       bool hasUnresolvedReferences();
+ 
+      private:
++      explicit XmlParser(std::shared_ptr<Document> dest)
++          : options_(ParserOptions::none), document_(dest), idMap_(*dest) {}
++      void buildGraph(NodePtr root);
+       explicit XmlParser(
+           rapidxml::file<> file, ParserOptions options = ParserOptions::none,
+           std::shared_ptr<Document> destDocument = Document::create());
+@@ -95,7 +99,7 @@
+       std::shared_ptr<AudioTrackUid> parseAudioTrackUid(NodePtr node);
+       std::shared_ptr<AudioChannelFormat> parseAudioChannelFormat(NodePtr node);
+ 
+-      rapidxml::file<> xmlFile_;
++      boost::optional<rapidxml::file<>> xmlFile_;
+       ParserOptions options_;
+       std::shared_ptr<Document> document_;
+ 
+--- a/src/private/xml_parser.cpp
++++ b/src/private/xml_parser.cpp
+@@ -42,7 +42,7 @@
+ 
+     std::shared_ptr<Document> XmlParser::parse() {
+       rapidxml::xml_document<> xmlDocument;
+-      xmlDocument.parse<0>(xmlFile_.data());
++      xmlDocument.parse<0>(xmlFile_->data());
+ 
+       if (!xmlDocument.first_node())
+         throw error::XmlParsingError("xml document is empty");
+@@ -54,12 +54,23 @@
+       } else {
+         root = findAudioFormatExtendedNodeEbuCore(xmlDocument.first_node());
+       }
+-      if (root) {
++      if (!root) throw error::XmlParsingError("audioFormatExtended node not found");
++      buildGraph(root);
++      return document_;
++    }
++
++    void XmlParser::buildGraphFromRoot(NodePtr root, std::shared_ptr<Document> dest) {
++      XmlParser parser(std::move(dest));
++      parser.buildGraph(root);
++    }
++
++    void XmlParser::buildGraph(NodePtr root) {
+         // add ADM elements to ADM document
+         for (NodePtr node = root->first_node(); node;
+              node = node->next_sibling()) {
+           std::string nodeName(node->name(), node->name_size());
+ 
++          withOrigin(node, [&] {
+           if (nodeName == "audioProgramme") {
+             add(parseAudioProgramme(node));
+           } else if (nodeName == "audioContent") {
+@@ -77,6 +88,7 @@
+           } else if (nodeName == "audioTrackFormat") {
+             add(parseAudioTrackFormat(node));
+           }
++          });
+         }
+         resolveReferences(programmeContentRefs_);
+         resolveReferences(contentObjectRefs_);
+@@ -92,11 +104,7 @@
+         resolveReference(streamFormatChannelFormatRef_);
+         resolveReference(streamFormatPackFormatRef_);
+         resolveReferences(streamFormatTrackFormatRefs_);
+-      } else {
+-        throw error::XmlParsingError("audioFormatExtended node not found");
+-      }
+-      return document_;
+-    }  // namespace xml
++    }
+ 
+     /**
+      * @brief Find the top level element 'audioFormatExtended'
+@@ -360,7 +368,7 @@
+       if (audioChannelFormat->get<TypeDescriptor>() ==
+           TypeDefinition::DIRECT_SPEAKERS) {
+         for (auto& element : elements) {
+-          audioChannelFormat->add(parseAudioBlockFormatDirectSpeakers(element));
++          withOrigin(element, [&] { audioChannelFormat->add(parseAudioBlockFormatDirectSpeakers(element)); });
+         }
+       } else if (audioChannelFormat->get<TypeDescriptor>() ==
+                  TypeDefinition::MATRIX) {
+@@ -370,17 +378,17 @@
+       } else if (audioChannelFormat->get<TypeDescriptor>() ==
+                  TypeDefinition::OBJECTS) {
+         for (auto& element : elements) {
+-          audioChannelFormat->add(parseAudioBlockFormatObjects(element));
++          withOrigin(element, [&] { audioChannelFormat->add(parseAudioBlockFormatObjects(element)); });
+         }
+       } else if (audioChannelFormat->get<TypeDescriptor>() ==
+                  TypeDefinition::HOA) {
+         for (auto& element : elements) {
+-          audioChannelFormat->add(parseAudioBlockFormatHoa(element));
++          withOrigin(element, [&] { audioChannelFormat->add(parseAudioBlockFormatHoa(element)); });
+         }
+       } else if (audioChannelFormat->get<TypeDescriptor>() ==
+                  TypeDefinition::BINAURAL) {
+         for (auto& element : elements) {
+-          audioChannelFormat->add(parseAudioBlockFormatBinaural(element));
++          withOrigin(element, [&] { audioChannelFormat->add(parseAudioBlockFormatBinaural(element)); });
+         }
+       }
+       return audioChannelFormat;
+@@ -650,7 +658,11 @@
+ 
+     Gain parseGain(NodePtr node) {
+       auto unitAttr = node->first_attribute("gainUnit");
+-      double value = std::stod(node->value());
++      const std::string text(node->value());
++      const bool mute = unitAttr && std::string(unitAttr->value()) == "dB" &&
++                        (text == "-INF" || text == "-inf");
++      double value = mute ? -std::numeric_limits<double>::infinity()
++                          : detail::number<double>(text);
+       if (unitAttr) {
+         std::string unitAttrStr{unitAttr->value()};
+         if (unitAttrStr == "linear")
+@@ -694,7 +706,7 @@
+         auto type = parseAttribute<FrequencyType>(element, "typeDefinition");
+         if (type == "lowPass") {
+           setValue<LowPass>(element, frequency);
+-        } else if (type == "highpass") {
++        } else if (type == "highPass") {
+           setValue<HighPass>(element, frequency);
+         }
+       }
+@@ -702,7 +714,7 @@
+     }
+ 
+     Cartesian guessCartesianFlag(NodePtr node, const char* elementName) {
+-      auto element = detail::findElement(node, elementName);
++      auto element = node->first_node(elementName);
+       if (element) {
+         auto coordinate = element->first_attribute("coordinate");
+         if (coordinate) {
+@@ -826,7 +838,7 @@
+     }
+ 
+     DialogueId parseDialogueId(NodePtr node) {
+-      return DialogueId(std::stoi(node->value()));
++      return DialogueId(detail::number<int>(node->value()));
+     }
+ 
+     ContentKind parseContentKind(NodePtr node) {
+--- a/include/adm/private/xml_parser_helper.hpp
++++ b/include/adm/private/xml_parser_helper.hpp
+@@ -3,6 +3,9 @@
+ #include <functional>
+ #include <map>
+ #include <sstream>
++#include <locale>
++#include <cmath>
++#include <limits>
+ #include <string>
+ #include <cstring>
+ #include <vector>
+@@ -65,7 +68,11 @@
+        * not be found.
+        */
+       NodePtr findElement(NodePtr node, const char* name) {
+-        return node->first_node(name);
++        auto child = node->first_node(name);
++        if (child && child->next_sibling(name))
++          throw error::XmlParsingError(std::string("duplicate element ") + name,
++                                       getDocumentLine(child->next_sibling(name)));
++        return child;
+       }
+ 
+       /**
+@@ -88,24 +95,39 @@
+       template <typename T>
+       struct TypeTag {};
+ 
++      template <typename T>
++      T number(const std::string& text) {
++        if (text.find_first_not_of("0123456789+-.eE") != std::string::npos)
++          throw std::runtime_error("invalid decimal number: " + text);
++        std::istringstream input(text);
++        input.imbue(std::locale::classic());
++        T value;
++        if (!(input >> std::noskipws >> value) || !input.eof() || !std::isfinite(value))
++          throw std::runtime_error("invalid number: " + text);
++        return value;
++      }
++
+       inline int parseImpl(const std::string& v, TypeTag<int>) {
+-        return std::stoi(v);
++        return number<int>(v);
+       }
+       inline unsigned int parseImpl(const std::string& v,
+                                     TypeTag<unsigned int>) {
+-        return std::stoul(v);
++        if (!v.empty() && v.front() == '-') throw std::runtime_error("negative unsigned integer");
++        return number<unsigned int>(v);
+       }
+       inline std::string parseImpl(std::string v, TypeTag<std::string>) {
+         return v;
+       }
+       inline float parseImpl(const std::string& v, TypeTag<float>) {
+-        return std::stof(v);
++        return number<float>(v);
+       }
+       inline double parseImpl(const std::string& v, TypeTag<double>) {
+-        return std::stod(v);
++        return number<double>(v);
+       }
+       inline bool parseImpl(const std::string& v, TypeTag<bool>) {
+-        return std::stoi(v) != 0;
++        if (v == "1") return true;
++        if (v == "0") return false;
++        throw std::runtime_error("expected a 0/1 flag: " + v);
+       }
+ 
+       template <typename NT>
+@@ -124,7 +146,7 @@
+       auto attribute = node->first_attribute(attributeName);
+       boost::optional<NT> value;
+       if (attribute) {
+-        value = NT(parser(attribute->value()));
++        value = withOrigin(attribute, [&] { return NT(parser(attribute->value())); });
+         /*
+         try {
+           value = NT(parser(attribute->value()));
+@@ -189,7 +211,7 @@
+       auto element = detail::findElement(node, elementName);
+       boost::optional<NT> value;
+       if (element) {
+-        value = NT(parser(element));
++        value = withOrigin(element, [&] { return NT(parser(element)); });
+       }
+       return value;
+     }
+@@ -240,7 +262,7 @@
+                             Target& target) {
+       auto element = detail::findElement(node, elementName);
+       if (element) {
+-        detail::invokeSet(target, detail::parseDefault<NT>(element->value()));
++        withOrigin(element, [&] { detail::invokeSet(target, detail::parseDefault<NT>(element->value())); });
+       }
+     }
+ 
+@@ -305,7 +327,7 @@
+     NT parseValue(NodePtr node, Callable parser) {
+       auto value = node->value();
+       if (value) {
+-        return parser(value);
++        return withOrigin(node, [&] { return parser(value); });
+       } else {
+         std::stringstream errorString;
+         errorString << "element does not have a value";

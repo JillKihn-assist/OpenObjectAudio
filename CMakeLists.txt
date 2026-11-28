@@ -302,3 +302,8 @@ endif()
 
 include(GNUInstallDirs)
 include(cmake/OOAHost.cmake)
+
+set(OOA_ADM_PREFIX "" CACHE PATH "Private ADM/Expat prefix built by third_party/adm")
+if(OOA_ADM_PREFIX)
+    include(cmake/OOAAdm.cmake)
+endif()
