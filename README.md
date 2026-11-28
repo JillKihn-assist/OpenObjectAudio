@@ -4,7 +4,7 @@ Open-source object-audio decoding, scene representation, and spatial rendering.
 
 OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标是提供独立于 UI 框架的对象音频处理核心 `libooa` 与版本化 C 接口。
 
-项目处于 0.1.0 开发预览阶段。当前代码提供 AC-3/E-AC-3 分帧、EMDF/JOC/OAMD 原生解析、拥有型场景帧和扬声器几何。可选后端提供基础 PCM 解码、流式 JOC 信号重构、原生信号绑定及场景渲染。版本化 C 函数表和文件 CLI 已接入同一处理链。完整格式工具、空间属性组合与稳定宿主接口依照分阶段验证继续开发。
+项目处于 0.2.0 开发预览阶段。当前代码提供 AC-3/E-AC-3 分帧、EMDF/JOC/OAMD 原生解析、拥有型场景帧和扬声器几何。可选后端提供基础 PCM 解码、流式 JOC 信号重构、原生信号绑定及场景渲染。版本化 C 函数表和文件 CLI 已接入同一处理链。完整格式工具、空间属性组合与稳定宿主接口依照分阶段验证继续开发。
 
 ## 研发范围
 
@@ -38,7 +38,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | 可选 QMF | 固定 64 带分析/合成、流式历史、reset 与尾部，采用标准正文矩阵 |
 | 可选 JOC 信号 | 配置 0/1/2 与 48 kHz 配置 3/4 的具名相位模型、原生命名输入、对象分支增益恢复、独立 LFE 对齐、切片交付与 EOF 排空。默认 `encoded_downmix`，可显式选择 ETSI 印刷公式 `etsi_103420`。[增益合同](docs/formats/eac3-joc.md#对象分支的-clip-gain) |
 | ISF | 来源/目标身份明确的有符号矩阵、拥有型 setup 和混合场景；[数据与验证](docs/formats/isf.md) |
-| 原生房间 renderer | ROOM/SCREEN、三轴尺寸、divergence、zone、snap、源床、真实增益历史与多声道 PCM；具名呈现规则见[合同](docs/rendering-oamd.md) |
+| 原生房间 renderer | ROOM/SCREEN、三轴尺寸、divergence、zone、snap、源床、真实增益历史与多声道 PCM；默认 [S420/S448 v2](docs/rendering-oamd.md)，可选 [OOA room v1](docs/rendering-ooa-room.md) 提供床/动态 balance 与 ISF 整环恒定增益 |
 | 原生 JOC 场景 | 已定界载荷关联、逻辑信号/元素身份、拥有型原生属性及精确事件时间 |
 | 可选场景 renderer | 已绑定物理点对象、ADM polar 增益 ramp、具名床身份与播放参考、真实目标 PCM |
 | 扬声器几何 | 物理坐标换算、2/6/8/10 通道布局、按扬声器身份与几何建立通道排列 |

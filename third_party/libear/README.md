@@ -13,27 +13,10 @@ python3 tools/build_libear.py \
   --prefix /tmp/ooa-libear
 ```
 
-构建需要 Python 3.12 或更新版本、CMake 3.20 或更新版本、`patch` 和本机 C/C++ 工具链。脚本离线校验输入，构建 Release 静态库，启用 `EIGEN_MPL2_ONLY`，并关闭上游示例、单元测试和 SIMD 专用内核。安装包含 libear 公开头文件、Boost 头文件、上游 CMake 包与 `share/licenses/` 下的许可文本。归档、源码与安装目录存放在 Git 工作树之外。
+构建需要 Python 3.12 或更新版本、CMake 3.20 或更新版本、`patch` 和本机 C/C++ 工具链。脚本离线校验输入，构建 Release 静态库，启用 `EIGEN_MPL2_ONLY`，并关闭上游示例、单元测试和 SIMD 专用内核。安装包含 libear 公开头文件、Boost 头文件、私有静态库与 `share/licenses/` 下的许可文本。归档、源码与安装目录存放在 Git 工作树之外。
 
-本地补丁 `polar-extent-coverage.patch` 处理扬声器布局未覆盖的声像定位方向。libear 在初始化预计算及对象增益计算中检查 panner 的返回值，并以 `ear::invalid_argument` 报告缺少覆盖。补丁的 `patch_sha256` 写入 `ooa-libear.json`，上游版本号和许可文本沿用固定归档。
+私有构建标识为 `ooa-without-hoa`。`omit-hoa.patch` 从源文件清单、包装实现和安装头文件中裁去 HOA 解码器及球面积分点的生成步骤，保留 Objects、DirectSpeakers 和布局等接口。`polar-extent-coverage.patch` 在初始化预计算及对象增益计算时检查 panner 返回值，并以 `ear::invalid_argument` 报告缺少覆盖的方向。两项修改及上游署名随包记录在 `share/licenses/libear/NOTICE`。
 
-`ooa-libear.json` 记录归档与子模块身份、实际 CMake 选项、配置缓存的 SHA-256，以及每个已安装文件的 SHA-256。安装文件路径相对于前缀，便于迁移后校验。版本头文件采用 libear 提交的 UTC 时间，Apple 静态归档采用确定性时间戳。需要 ASan 和 UBSan 时，可为库及消费方设置 `CXXFLAGS='-g -fsanitize=address,undefined -fno-omit-frame-pointer'` 并使用独立的安装前缀。消费方的链接命令也需要 `-fsanitize=address,undefined`。
+`ooa-libear.json` 记录固定上游版本、私有构建标识、两项补丁摘要、实际配置及安装文件 SHA-256。归档、构建临时目录与安装目录存放在 Git 工作树之外。Apple 静态归档使用确定性时间戳。ASan 与 UBSan 构建可设置 `CXXFLAGS='-g -fsanitize=address,undefined -fno-omit-frame-pointer'` 并使用新的安装前缀，消费方同步使用相应链接参数。
 
-静态库包含由 `resources/Design_5200_100_random.dat` 生成的球面采样点集。安装保留上游来源说明 `share/licenses/libear/resources/README.md`，`ooa-libear.json` 记录点集作者、发布页和源文件的 SHA-256。该点集的独立再分发条款尚待确认。[原作者发布页](https://www-user.tu-chemnitz.de/~potts/workgroup/graef/quadrature/index.php.en)
-
-上游包导出 `ear` 静态目标。通过该包集成时，使用同一前缀内的 Boost 头文件。在独立消费工程中可采用以下配置，其中 `LIBEAR_PREFIX` 指向安装前缀。
-
-```cmake
-if(POLICY CMP0167)
-  cmake_policy(SET CMP0167 OLD)
-endif()
-set(Boost_NO_BOOST_CMAKE ON)
-set(Boost_NO_SYSTEM_PATHS ON)
-set(Boost_INCLUDE_DIR "${LIBEAR_PREFIX}/include")
-set(ear_USE_STATIC_LIBS ON)
-find_package(ear 0.9.0 EXACT CONFIG REQUIRED
-    PATHS "${LIBEAR_PREFIX}/lib/cmake/ear" NO_DEFAULT_PATH)
-target_link_libraries(consumer PRIVATE ear)
-```
-
-`ear` 传递 Boost 头文件和平台动态加载库。Eigen、xsimd 与内嵌 KISS FFT 属于库构建输入。宿主已创建 `Boost::boost` 或 `ear` 时，需检查目标解析到的归档和头文件是否属于同一前缀。上游 CMake 包提供 0.9.0 版本，固定提交身份由安装记录确认。
+OpenObjectAudio 通过 `OOA_LIBEAR_PREFIX` 校验收据、补丁和静态库，使用该前缀中的 libear 与 Boost 头文件。此私有前缀仅供 OpenObjectAudio 集成；上游完整包的 CMake 配置与 HOA API 由原版 libear 提供。

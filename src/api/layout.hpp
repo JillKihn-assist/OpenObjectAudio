@@ -24,7 +24,8 @@ template<class T> inline uint32_t prefix(uint32_t capacity);
         return last_complete(ends, capacity);                           \
     }
 OOA_LAYOUT(ooa_capability_query,
-    OOA_FIELD_END(struct_size), OOA_FIELD_END(feature), OOA_FIELD_END(required_flags))
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(feature), OOA_FIELD_END(required_flags),
+    OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile))
 OOA_LAYOUT(ooa_capability_info,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(supported),
     OOA_FIELD_END(library_version), OOA_FIELD_END(native_render_profile_known), OOA_FIELD_END(native_render_profile))
@@ -74,7 +75,7 @@ OOA_LAYOUT(ooa_frame_info,
     OOA_FIELD_END(carrier_timing), OOA_FIELD_END(downmix_known), OOA_FIELD_END(downmix_config),
     OOA_FIELD_END(signal_profile), OOA_FIELD_END(source_pts), OOA_FIELD_END(joc_error_known),
     OOA_FIELD_END(joc_error), OOA_FIELD_END(oamd_error_known), OOA_FIELD_END(oamd_error),
-    OOA_FIELD_END(inspect_joc_source), OOA_FIELD_END(inspect_oamd_source))
+    OOA_FIELD_END(inspect_joc_source), OOA_FIELD_END(inspect_oamd_source), OOA_FIELD_END(eac3_extension_type_a))
 OOA_LAYOUT(ooa_signal_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(signal_id),
     OOA_FIELD_END(samples), OOA_FIELD_END(sample_count), OOA_FIELD_END(sample_stride))
@@ -144,7 +145,7 @@ OOA_LAYOUT(ooa_render_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(profile), OOA_FIELD_END(sample_rate),
     OOA_FIELD_END(epoch), OOA_FIELD_END(layout), OOA_FIELD_END(speakers), OOA_FIELD_END(screen_known),
     OOA_FIELD_END(screen_bottom_left), OOA_FIELD_END(screen_width), OOA_FIELD_END(screen_height),
-    OOA_FIELD_END(cold_start_first_target))
+    OOA_FIELD_END(cold_start_first_target), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile))
 OOA_LAYOUT(ooa_audio_buffer,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(channel_count), OOA_FIELD_END(frame_capacity), OOA_FIELD_END(planes),
     OOA_FIELD_END(sample_strides))
@@ -152,7 +153,7 @@ OOA_LAYOUT(ooa_render_result,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(required_frames), OOA_FIELD_END(committed_frames), OOA_FIELD_END(output_frames),
     OOA_FIELD_END(start_sample), OOA_FIELD_END(epoch), OOA_FIELD_END(codec_valid), OOA_FIELD_END(delay_samples),
-    OOA_FIELD_END(filter_tail))
+    OOA_FIELD_END(filter_tail), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile))
 OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(abi_major),
     OOA_FIELD_END(abi_minor), OOA_FIELD_END(reserved), OOA_FIELD_END(query_capability),
@@ -193,4 +194,10 @@ template<class F> ooa_status guarded(F&& call) noexcept {
     catch (...) { return OOA_DEPENDENCY_ERROR; }
 }
 #define OOA_END_FIELD(T, f) (offsetof(T, f) + sizeof(T::f))
+template<class T> ooa_status validate_native_selection(const T& src, bool native) {
+    if (src.native_profile_known > 1) return OOA_INVALID_ARGUMENT;
+    if (!src.native_profile_known) return OOA_OK;
+    if (src.struct_size < OOA_END_FIELD(T, native_profile)) return OOA_ABI_MISMATCH;
+    return native ? OOA_OK : OOA_UNSUPPORTED;
+}
 } // namespace host

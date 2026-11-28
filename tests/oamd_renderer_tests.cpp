@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/oamd_renderer.hpp>
-#include OOA_TEST_ETSI_HEADER
+#include "../src/renderers/oamd_gains.hpp"
+#include "fixtures/oamd_render_stream.hpp"
 #ifdef OOA_TEST_ISF_HEADER
 #include OOA_TEST_ISF_HEADER
 #endif
@@ -20,6 +21,7 @@ using namespace ooa;
 using Error = OamdRenderError;
 using Role = SpeakerRole;
 using Layout = OamdLayout;
+constexpr auto room_v1 = OamdRenderProfile::ooa_room_v1;
 constexpr OamdTargetScreen screen{{.20, 0, -.45}, .50, 1.10};
 constexpr std::array presets{Layout::stereo,         Layout::surround_5_1,
                              Layout::surround_7_1,   Layout::surround_5_1_2_top_side,
@@ -46,100 +48,29 @@ OamdFrame decode(std::string_view hex) {
 constexpr auto point = "010c5c001803c164a740804002500000";
 constexpr auto centre_bed = "0011008628000c01e0b020b010708c0e1181c23038460708c0e1181c23038460708c014000";
 
-struct Stream {
-    JocSignalDecoder signal{ooa::etsi_ts103420::prot64};
-    JocSceneBinding binding;
-    void submit(const OamdFrame& native, std::int64_t start = 0, unsigned seq = 0, unsigned offset = 0,
-                std::optional<unsigned> duration = {}, JocSignalStatus expected = JocSignalStatus::ok,
-                std::optional<std::size_t> impulse_slot = {}) {
-        JocBindingOrigin owner;
-        owner.owner = {7, 48000, start, 1536, {}};
-        owner.oamd_config.sample_offset = offset;
-        owner.oamd_config.duration = duration;
-        CHECK(binding.submit(owner, native) == JocBindingStatus::ok);
-        SceneFrameData base;
-        base.info = owner.owner;
-        JocDecodedFrame joc;
-        joc.channels = 5;
-        joc.sequence_count = seq;
-        joc.clip_gain_x = 4;
-        joc.clip_gain = 1;
-        unsigned rows{};
-        bool lfe{}, impulse_lfe{};
-        std::optional<unsigned> impulse_row;
-        for (std::size_t i = 0; i < native.program.slots.size(); ++i) {
-            const auto& slot = native.program.slots[i];
-            const auto* bed = std::get_if<OamdBedSlot>(&slot);
-            if (bed && bed->speaker == OamdSpeaker::lfe) {
-                lfe = true;
-                impulse_lfe = i == impulse_slot;
-            } else {
-                if (i == impulse_slot) impulse_row = rows;
-                ++rows;
-            }
-        }
-        std::vector<Role> roles{Role::front_left, Role::front_right, Role::centre, Role::surround_left,
-                                Role::surround_right};
-        if (lfe) roles.push_back(Role::lfe);
-        DirectSpeakers bed;
-        for (std::size_t ch = 0; ch < roles.size(); ++ch) {
-            const SignalId id{100 - ch};
-            bed.signals.push_back(id);
-            bed.layout.push_back({roles[ch], {}, 0});
-            std::vector<float> data(1536);
-            if (impulse_slot) {
-                if (roles[ch] == (impulse_lfe ? Role::lfe : Role::front_left)) {
-                    data[211] = .75f;
-                    data[333] = -.5f;
-                }
-            } else {
-                for (unsigned i = 0; i < data.size(); ++i)
-                    data[i] = static_cast<float>(.23 * std::sin((i + 17) * (ch + 1) * .053));
-            }
-            base.planes.push_back({id, std::move(data)});
-        }
-        base.elements.push_back({ElementId{19}, std::move(bed)});
-        std::ranges::reverse(base.planes);
-        for (unsigned i = 0; i < rows; ++i) {
-            auto& row = joc.objects.emplace_back();
-            row.side_info_present = true;
-            row.band_count = row.data_points = 1;
-            row.quantization_steps = 96;
-            row.coefficients.assign(5, 48);
-            if (!impulse_slot) row.coefficients[i % 5] = 53 + i / 5;
-            else if (i == impulse_row) row.coefficients[0] = 53;
-        }
-        const auto frame = SceneFrame::create(base);
-        CHECK(frame);
-        CHECK(signal.submit(joc, *frame.frame) == expected);
-    }
-    std::shared_ptr<const JocBoundFrame> take(unsigned count) {
-        const auto raw = signal.receive(count);
-        CHECK(raw.status == JocSignalStatus::ok);
-        auto r = binding.bind(raw.block);
-        CHECK(r.status == JocBindingStatus::ok);
-        return r.frame;
-    }
-};
+using ooa::test::Stream;
 
 std::unique_ptr<OamdRenderer> renderer(SpeakerLayout layout,
-                                       OamdColdStart cold = OamdColdStart::silence_until_first_update) {
-    auto setup = OamdRenderer::create({std::move(layout), 48000, 7, screen, cold});
+                                       OamdColdStart cold = OamdColdStart::silence_until_first_update,
+                                       OamdRenderProfile profile = OamdRenderer::profile) {
+    auto setup = OamdRenderer::create({std::move(layout), 48000, 7, screen, cold, {}, profile});
     CHECK(setup.error == Error::none && setup.renderer);
+    CHECK(setup.renderer->render_profile() == profile);
     return std::move(setup.renderer);
 }
 
 void compare_planes(const JocBoundFrame& frame, SpeakerLayout canonical,
-                    const std::vector<double>& expected, unsigned ramp_samples = 7) {
+                    const std::vector<double>& expected, unsigned ramp_samples = 7,
+                    OamdRenderProfile profile = OamdRenderer::profile, std::size_t slot = 0) {
     auto target = canonical;
     std::ranges::reverse(target);
-    const auto processor = renderer(target);
+    const auto processor = renderer(target, OamdColdStart::silence_until_first_update, profile);
     const auto result = processor->process(frame);
     CHECK(result.error == Error::none && result.audio);
     const auto& audio = *result.audio;
     CHECK(audio.info.start_sample == -577 && audio.info.sample_count == 1536 && audio.info.epoch == 7);
     CHECK(audio.planes.size() == expected.size());
-    const auto pcm = frame.audio.row(0);
+    const auto pcm = frame.samples(frame.audio_owner->slots.at(slot).signal);
     CHECK(*std::ranges::max_element(pcm) > .01 && *std::ranges::min_element(pcm) < -.01);
     for (std::size_t c = 0; c < expected.size(); ++c) {
         const auto ch = expected.size() - 1 - c;
@@ -223,11 +154,181 @@ void target_warp() {
     }
 }
 
+// One bound slot carries a signed impulse pair. Compare every sample in every
+// (reversed) output plane, including the silent preroll and unused speakers.
+void room_row(std::string_view packet, Layout preset, std::size_t slot,
+              std::initializer_list<std::pair<Role, double>> sends) {
+    Stream stream;
+    stream.submit(decode(packet), 0, 0, 0, {}, JocSignalStatus::ok, slot);
+    const auto frame = stream.take(1536);
+    const auto pcm = frame->samples(frame->audio_owner->slots.at(slot).signal).subspan(577);
+    CHECK(*std::ranges::min_element(pcm) < -.01 && *std::ranges::max_element(pcm) > .01);
+    auto layout = make_oamd_layout(preset);
+    std::vector<double> gains(layout.size());
+    for (auto [role, gain] : sends) {
+        auto it = std::ranges::find(layout, role, &Speaker::role);
+        CHECK(it != layout.end());
+        gains[it - layout.begin()] = gain;
+    }
+    compare_planes(*frame, layout, gains, 0, room_v1, slot);
+}
+
+void room_beds() {
+    constexpr auto target = Layout::surround_5_1_4;
+    constexpr auto m = std::numbers::sqrt2 / 2;
+    constexpr auto off = "1e197fc436000221084210842108421084200100";
+    constexpr auto warp = "1e197fc436000221084210842108421084201100";
+    constexpr auto balance = "1e197fc4360002210842108421084210842402fe60f78000";
+    constexpr auto trim = "1e197fc4360002210842108421084210842302fe1a3200";
+    // B.10 label motion transports each nonzero Table 6 send. The two Tsl
+    // sends converge to Tbl under warp. The wide label retains half-power.
+    room_row(off, target, 10, {{Role::top_front_left, m}, {Role::top_rear_left, m}});
+    room_row(warp, target, 10, {{Role::top_rear_left, 1}});
+    room_row(warp, target, 8, {{Role::top_front_left, 1}});
+    room_row(off, target, 14, {{Role::front_left, m}});
+    room_row(warp, target, 14, {{Role::front_left, .61825621}, {Role::surround_left, .34316066}});
+    room_row(balance, target, 2, {{Role::surround_left, m}, {Role::surround_right, m}});
+    room_row(balance, target, 10, {{Role::top_front_left, std::sqrt(.75)}, {Role::top_rear_left, .5}});
+    room_row(trim, target, 12, {{Role::top_rear_left, std::pow(10., -12. / 20)}});
+    room_row(trim, Layout::surround_5_1, 12, {{Role::surround_left, m * std::pow(10., -3. / 20)}});
+    room_row("021920042600022100200000", target, 0, {{Role::top_rear_left, std::pow(10., -1.5 / 20)}});
+    // Two standard assignments carry Ls/Rs and Lb/Rb in different bed instances.
+    room_row("06190604280002210840201100", target, 0, {{Role::surround_left, m}});
+    room_row("061c204208085000044210804022", target, 0, {{Role::surround_left, 1}});
+    // Both wides get global warp. Only Rw gets listener +.5 and surround -6 dB.
+    constexpr auto override = "0219400426000221002412fe4a2fc000";
+    room_row(override, target, 0, {{Role::front_left, .61825621}, {Role::surround_left, .34316066}});
+    room_row(override, target, 1, {{Role::surround_right, m * std::pow(10., -.3)}});
+    // Source -6 dB plus a +6 dB stereo centre trim restores the original signal.
+    room_row("0019008426000294802302021fe000", Layout::stereo, 0, {{Role::front_left, m}, {Role::front_right, m}});
+    room_row("021901842800029492902512fe7a30f78000", target, 1, {{Role::lfe, std::pow(10., -.3)}});
+    room_row("021901842800029492902512fe7a30f78000", Layout::stereo, 1, {});
+}
+
+void room_lfe2_endpoint() {
+    auto source = std::make_shared<JocBindingMetadata>();
+    source->native = decode("021980842800029492902512fe7a30f78000");
+    CHECK(std::get<OamdBedSlot>(source->native.program.slots.at(1)).speaker == OamdSpeaker::lfe2);
+    CHECK(JocSceneBinding::check_topology(source->native, 1, true) == JocBindingStatus::unsupported_lfe_assignment);
+    // The label and its source gain exist before a JOC row can be identified.
+    const JocBoundUpdate event{source, 0, 0, 0, 0};
+    for (auto preset : presets) {
+        auto target = oamd_render::qualify(make_oamd_layout(preset));
+        CHECK(target);
+        target->profile = room_v1;
+        oamd_render::Matrix rows;
+        OamdRenderDiagnostic diagnostic;
+        CHECK(oamd_render::endpoint(*target, screen, event, rows, diagnostic) == Error::none);
+        for (std::size_t ch = 0; ch < target->layout.size(); ++ch) {
+            const double gain = target->layout[ch].role == Role::lfe ? std::pow(10., -.3) : 0;
+            CHECK(std::abs(rows.at(1).at(ch) - gain) < 1e-7);
+        }
+    }
+}
+
+void room_points() {
+    constexpr auto target = Layout::surround_5_1_4;
+    constexpr auto m = std::numbers::sqrt2 / 2;
+    // EBU EAR AllocentricPanner on the balanced room point at -8/15 or +8/15 height.
+    room_row("0108540004403d01004805fcc5cf00", target, 0,
+             {{Role::front_left, .66787446}, {Role::surround_left, .74427396}});
+    const std::initializer_list<std::pair<Role, double>> above{
+        {Role::front_left, .44689524}, {Role::surround_left, .49801648},
+        {Role::top_front_left, .74205965}, {Role::top_rear_left, .04014661}};
+    room_row("0108540004403f01004805fcc5cf00", target, 0, above);
+    // Alternate ID 7 carries a conflicting warp and two balances ahead of the default control.
+    room_row("014c5800004403f0100048725fcc5cf024002fe62e7800", target, 0, above);
+    room_row("0108540004403e0100460590bfe0", Layout::surround_7_1, 0,
+             {{Role::side_left, .928653}, {Role::rear_left, .37094960}});
+    // The sole slot disables trim/balance while the frame still applies warp.
+    room_row("0108540004403e01004825fc945f80", target, 0,
+             {{Role::front_left, .05064917}, {Role::surround_left, .99871651}});
+    // Warp saturates Y=47/62 at the rear wall; top balance -.5 then halves it.
+    room_row("010854000440bfe1004625fc41e0", target, 0, {{Role::top_front_left, m}, {Role::top_rear_left, m}});
+    room_row("010854000440fbe1004605fc3464", target, 0, {{Role::top_rear_left, std::pow(10., -.6)}});
+    room_row("0108580005297c0804004604043fc0", Layout::stereo, 0, {{Role::front_left, m}, {Role::front_right, m}});
+
+    // Both packets use Y=15/62, Z=8/15, surround -6 and height -12 dB.
+    // Snap selects one upper speaker; elevation exclusion pans on the ground.
+    const double y = 15. / 62;
+    const double scalar = std::pow(10., (-6 * 2 * y - 12 * 8. / 15) / 20);
+    room_row("0108540004403f01104605fc3464", target, 0, {{Role::top_front_left, scalar}});
+    room_row("0108540004403f00004605fc3464", target, 0,
+             {{Role::front_left, scalar * std::cos(std::numbers::pi * y)},
+              {Role::surround_left, scalar * std::sin(std::numbers::pi * y)}});
+    // The screen maps Z=0 to .1 and blends toward the source with weight Y/8.
+    const double z = .1 * (1 - y / 8), b = .5 * z, balanced = (1 - b) * y + b;
+    room_row("0108580004403e0122804805fc7465e0", target, 0,
+             {{Role::surround_left, std::pow(10., (-6 * 2 * balanced - 12 * z) / 20)}});
+}
+
+void room_overlap() {
+    constexpr auto off = "1e197fc436000221084210842108421084200100";
+    constexpr auto warp = "1e197fc436000221084210842108421084201100";
+    Stream stream;
+    stream.submit(decode(off), 0, 0, 0, 3072);
+    const auto first = stream.take(1536);
+    stream.submit(decode(warp), 1536, 1);
+    const auto second = stream.take(1536);
+    for (auto preset : {Layout::surround_7_1_2_top_side, Layout::surround_5_1_4}) {
+        const auto r = renderer(make_oamd_layout(preset), OamdColdStart::first_target, room_v1);
+        CHECK(r->process(*first).audio);
+        const auto result = r->process(*second);
+        if (preset == Layout::surround_5_1_4) {
+            // Tsl is the first bed whose transported row differs on this target.
+            CHECK(result.error == Error::ambiguous_frame_controls && !result.audio && result.diagnostic);
+            CHECK(result.diagnostic->source == first->audio_owner && result.diagnostic->slot_index == 10);
+            auto retry = *second;
+            std::erase(retry.payloads, first->audio_owner);
+            CHECK(r->process(retry).audio);
+        } else {
+            CHECK(result.error == Error::none && result.audio);
+        }
+    }
+}
+
+void room_interrupted_ramp() {
+    const auto layout = make_oamd_layout(Layout::surround_7_1);
+    auto r = renderer(layout, OamdColdStart::silence_until_first_update, room_v1);
+    const auto run = [&](unsigned chunk) {
+        Stream stream;
+        stream.submit(decode("01086c08090c403e0101280fa01000460590bfe0"));
+        std::vector<std::vector<float>> actual(layout.size());
+        for (unsigned done = 0; done < 1536;) {
+            const auto frame = stream.take(std::min(chunk, 1536 - done));
+            const auto output = r->process(*frame);
+            CHECK(output.audio);
+            const auto input = frame->audio.row(0);
+            for (std::size_t ch = 0; ch < layout.size(); ++ch) {
+                const double a = layout[ch].role == Role::side_left ? .9286529995722622 :
+                                 layout[ch].role == Role::rear_left ? .37094960086976775 : 0;
+                const double b = layout[ch].role == Role::rear_left ? 1 : 0;
+                for (std::size_t n = 0; n < input.size(); ++n) {
+                    const auto t = frame->audio.info().start_sample + static_cast<std::int64_t>(n);
+                    // At t=256 the next 513-sample ramp starts at the last applied gain.
+                    const double gain = t < 256 ? a * std::clamp((t + 1) / 513., 0., 1.) :
+                        std::lerp(a * 256. / 513, b, std::min(1., (t - 255) / 513.));
+                    CHECK(std::abs(output.audio->planes[ch][n] - input[n] * gain) < 2e-7);
+                }
+                const auto& plane = output.audio->planes[ch];
+                actual[ch].insert(actual[ch].end(), plane.begin(), plane.end());
+            }
+            done += frame->audio.info().sample_count;
+        }
+        return actual;
+    };
+    const auto whole = run(1536);
+    r->drain();
+    r->reset(7);
+    CHECK(run(257) == whole);
+}
+
 struct SpatialCase {
     const char* name;
     const char* hex;
     std::array<double, 8> gains;
 };
+
 // Self-authored OAMD payloads. Expected endpoints use EBU Python EAR's
 // AllocentricPanner with S448 speaker targets and independent NumPy extent integration.
 constexpr SpatialCase cases[] = {
@@ -947,6 +1048,17 @@ void routing() {
 
 int main() {
     try {
+        auto config = OamdRenderConfig{make_oamd_layout(Layout::stereo), 48000};
+        CHECK(OamdRenderer::create(config).renderer->render_profile() == OamdRenderProfile::native_room_s420_s448_v2);
+        for (auto profile : {OamdRenderProfile::native_room_s420_s448_v1, static_cast<OamdRenderProfile>(99)}) {
+            config.profile = profile;
+            CHECK(OamdRenderer::create(config).error == Error::unsupported_profile);
+        }
+        room_beds();
+        room_lfe2_endpoint();
+        room_points();
+        room_overlap();
+        room_interrupted_ramp();
         supplied_isf_matrix();
 #ifdef OOA_TEST_ISF_HEADER
         official_isf_render();

@@ -1,6 +1,6 @@
 # libooa C API 与数据契约
 
-文档版本：0.3 设计基线 · ABI 状态：0.1.0 开发预览，稳定契约待冻结
+文档版本：0.3 设计基线 · ABI 状态：0.2.0 开发预览，稳定契约待冻结
 
 本文为公开接口的完整设计基线。当前实现和调用约定见 [HOST_API.md](HOST_API.md) 与 `include/ooa/ooa.h`；能力范围以实际构建及输入准入结果为准。函数表、字段和数值常量在第一版实现与宿主验证完成后冻结；当前 `include/ooa/*.hpp` 是内部 C++ 原型。总体职责见 [ARCHITECTURE.md](ARCHITECTURE.md)，验证条件见 [VALIDATION.md](VALIDATION.md)。
 
@@ -275,6 +275,8 @@ codec reconstruction gain、dialnorm、DRC、object gain、mix gain 与 host vol
 reference 策略保留动态范围并执行必要的编码重构；playback 策略选择已支持的标准处理。初始选项及后端实验结果见 [DECODER_INTEGRATION.md](DECODER_INTEGRATION.md)。API 的默认行为以命名策略定义，后端默认选项在适配器初始化与 reset 中均显式覆盖。
 
 ## 7. Renderer 接口
+
+ABI 1.1 通过配置和能力查询的尾部字段选择原生算法，并在结果中返回实际身份。1.0 的旧前缀继续采用原默认算法。精确字段、ID 和调用约束见 [宿主接口](HOST_API.md#原生-profile-选择)。
 
 ### 7.1 配置与输出
 

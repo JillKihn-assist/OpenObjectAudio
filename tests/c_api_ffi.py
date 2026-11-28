@@ -98,6 +98,15 @@ class Target(C.Structure):
     _fields_ = [("size", U), ("flags", U), ("profile", U), ("rate", U), ("epoch", L), ("layout", U)]
 
 
+class TargetV10(C.Structure):
+    _fields_ = Target._fields_ + [("speakers", Array), ("screen_known", U), ("bottom_left", C.c_double * 3),
+                                  ("width", C.c_double), ("height", C.c_double), ("cold_start", U)]
+
+
+class TargetV11(C.Structure):
+    _fields_ = TargetV10._fields_ + [("reserved", U), ("native_known", U), ("native_id", U)]
+
+
 class Buffer(C.Structure):
     _fields_ = [("size", U), ("channels", U), ("capacity", U), ("data", C.POINTER(FP)),
                 ("strides", C.POINTER(U))]
@@ -105,6 +114,14 @@ class Buffer(C.Structure):
 
 class Result(C.Structure):
     _fields_ = out_header + [("needed", U), ("committed", U), ("count", U)]
+
+
+class ResultV10(C.Structure):
+    _fields_ = Result._fields_ + [("start", I), ("epoch", L), ("valid", Range), ("delay", U), ("tail", U)]
+
+
+class ResultV11(C.Structure):
+    _fields_ = ResultV10._fields_ + [("native_known", U), ("native_id", U)]
 
 
 class DecoderConfig(C.Structure):
@@ -224,4 +241,73 @@ if feature(0):
     assert call("frame_signal", [P, U, P], f, 0, C.byref(view)) == 0 and view.count == 1536
     pcm = view.samples[:view.count]
     assert min(pcm) < 0 < max(pcm)
+    release(f)
+
+
+if feature(1) and feature(3):
+    # Authored 48 kHz 5.0(side) tones at 440/800/600/900/240 Hz, one
+    # 96 kbit/s E-AC-3 frame with cfg0 JOC and a top-rear L/R OAMD bed.
+    # Both rows fold to their surrounds at 1/sqrt(2). For 5.1 the stream
+    # signals -6 dB surround and height trim, with the right slot exempt.
+    # room_v1 caps the combined left attenuation at -6 dB.
+    payload = Path(__file__).with_name("c_api_room.ec3").read_bytes()
+    owner = C.create_string_buffer(payload)
+    cfg = DecoderConfig(C.sizeof(DecoderConfig), 0, 0, 2, 0, 0, 21)
+    d, f = P(), P()
+    assert call("decoder_create", [P, P], C.byref(cfg), C.byref(d)) == 0
+    chunk = Input(C.sizeof(Input), 0, C.addressof(owner), len(payload), 21)
+    consumed = L()
+    assert call("decoder_push", [P, P, P], d, C.byref(chunk), C.byref(consumed)) == 0
+    assert consumed.value == len(payload)
+    assert call("decoder_receive", [P, P], d, C.byref(f)) == 4
+    pending = Config(C.sizeof(Config))
+    assert call("decoder_pending_config", [P, P], d, C.byref(pending)) == 0
+    assert call("decoder_accept_config", [P, L, L], d, pending.id, 21) == 0
+    assert call("decoder_receive", [P, P], d, C.byref(f)) == 0
+    call("decoder_destroy", [P], d, result=None)
+    info = FrameInfo(C.sizeof(FrameInfo))
+    assert call("frame_info", [P, P], f, C.byref(info)) == 0
+    rows = []
+    for i in range(2):
+        signal = Signal(C.sizeof(Signal))
+        assert call("frame_signal", [P, U, P], f, i, C.byref(signal)) == 0
+        rows.append(signal.samples[:info.count])
+
+    legacy = TargetV10(C.sizeof(TargetV10), 0, 1, 48000, 21, 2)
+    padding = TargetV10.cold_start.offset + C.sizeof(U)
+    C.memset(C.addressof(legacy) + padding, 0xA7, C.sizeof(legacy) - padding)
+    room = TargetV11(C.sizeof(TargetV11), 0, 1, 48000, 21, 2)
+    room.native_known, room.native_id = 1, 2
+    for target, profile, left_trim in ((legacy, 1, 1.0), (room, 2, 10 ** (-6 / 20))):
+        renderer = P()
+        assert call("renderer_create", [P, P], C.byref(target), C.byref(renderer)) == 0
+        pcm = [(F * info.count)() for _ in range(6)]
+        channels = (FP * 6)(*pcm)
+        buffer = Buffer(C.sizeof(Buffer), 6, info.count, channels, None)
+        # An old or partial result and a 1.1 result must return the same PCM.
+        for capacity, written in ((C.sizeof(ResultV10), C.sizeof(ResultV10)),
+                                  (ResultV11.native_id.offset + 2, ResultV11.native_id.offset),
+                                  (C.sizeof(ResultV11), C.sizeof(ResultV11))):
+            result = ResultV11()
+            C.memset(C.byref(result), 0xA7, C.sizeof(result))
+            result.size = capacity
+            assert call("renderer_process", [P] * 4, renderer, f, C.byref(buffer), C.byref(result)) == 0
+            assert result.start == info.start and result.count == info.count
+            assert result.written == written and result.required == C.sizeof(result)
+            if result.written >= ResultV11.native_known.offset + C.sizeof(U):
+                assert result.native_known == 1
+            if capacity == C.sizeof(result):
+                assert result.native_id == profile
+            else:
+                assert bytes(result)[result.written:] == bytes([0xA7]) * (C.sizeof(result) - result.written)
+            for ch in range(4):
+                assert not any(pcm[ch])
+            for ch in range(2):
+                trim = left_trim if ch == 0 else 1.0
+                expected = [x * trim * 2 ** -0.5 if info.start + k >= 0 else 0.0
+                            for k, x in enumerate(rows[ch])]
+                assert max(expected) > 0.01 and min(expected) < -0.01
+                assert max(abs(actual - ref) for actual, ref in zip(pcm[4 + ch], expected)) < 1e-7
+            assert call("renderer_reset", [P, L], renderer, 21) == 0
+        call("renderer_destroy", [P], renderer, result=None)
     release(f)

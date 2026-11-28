@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(OpenObjectAudio VERSION 0.1.0 LANGUAGES C CXX)
+project(OpenObjectAudio VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
@@ -233,6 +233,7 @@ if(OOA_LIBEAR_PREFIX)
             src/renderers/oamd_renderer.cpp
             src/renderers/oamd_gains.cpp
             src/renderers/oamd_isf.cpp
+            src/renderers/oamd_isf_controls.cpp
         )
         target_link_libraries(ooa_oamd_renderer PUBLIC ooa_joc_scene_binding PRIVATE ooa_libear)
         target_include_directories(ooa_oamd_renderer BEFORE PRIVATE "${OOA_LIBEAR_PREFIX}/include")
@@ -248,6 +249,12 @@ if(OOA_LIBEAR_PREFIX)
             if(OOA_ETSI_ISF_TABLES_DIR)
                 target_compile_definitions(ooa_oamd_renderer_tests PRIVATE
                     OOA_TEST_ISF_HEADER="${ooa_isf_header}")
+                add_executable(ooa_oamd_isf_controls_tests tests/oamd_isf_controls_tests.cpp)
+                target_link_libraries(ooa_oamd_isf_controls_tests PRIVATE ooa_oamd_renderer)
+                target_compile_definitions(ooa_oamd_isf_controls_tests PRIVATE
+                    OOA_TEST_ETSI_HEADER="${ooa_etsi_header}" OOA_TEST_ISF_HEADER="${ooa_isf_header}")
+                set_target_properties(ooa_oamd_isf_controls_tests PROPERTIES CXX_EXTENSIONS OFF)
+                add_test(NAME ooa.oamd_isf_controls COMMAND ooa_oamd_isf_controls_tests)
             endif()
             set_target_properties(ooa_oamd_renderer_tests PROPERTIES CXX_EXTENSIONS OFF)
             add_test(NAME ooa.oamd_renderer COMMAND ooa_oamd_renderer_tests)

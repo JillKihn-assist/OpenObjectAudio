@@ -1,0 +1,8 @@
+libear 0.9.0
+Copyright 2019 The libear Authors
+Licensed under the Apache License, Version 2.0.
+
+OpenObjectAudio modifications
+- Report uncovered panning directions during polar extent initialization and gain calculation.
+- Omit the HOA gain calculator and its spherical quadrature data from the private static library and headers.
+The Objects and DirectSpeakers gain calculators remain available.

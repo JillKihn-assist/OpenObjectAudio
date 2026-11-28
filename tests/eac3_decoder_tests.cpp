@@ -128,6 +128,38 @@ Bytes tone(bool dependent, unsigned mantissa, unsigned map = 0x4000) {
 
 using eac3_fixture::ac3_mono;
 
+void source_extension_marker() {
+    const auto substream = [](bool dependent, bool marked) {
+        auto frame = eac3_fixture::mono_frame(6, false, false, dependent);
+        if (!marked) {
+            // Preserve addbsil and clear both encoded additional BSI bytes.
+            eac3_fixture::write(frame.bytes, frame.addbsil_offset + 6, 16, 0);
+            eac3_fixture::update_crc(frame.bytes);
+        }
+        return frame.bytes;
+    };
+    FfmpegEac3Decoder decoder;
+    const auto check_group = [&](Bytes primary, const Bytes& dependent, bool expected) {
+        append(primary, dependent);
+        const auto result = decoder.decode(primary, 0, 0);
+        CHECK(result && result.frames.size() == 1);
+        CHECK(result.frames[0].eac3_extension_type_a == expected);
+    };
+    const auto primary = substream(false, false), marked_primary = substream(false, true);
+    const auto dependent = substream(true, false), marked_dependent = substream(true, true);
+    check_group(marked_primary, dependent, true);
+    check_group(primary, dependent, false);
+    check_group(primary, marked_dependent, true);
+    check_group(marked_primary, marked_dependent, true);
+    decoder.reset(9, 0);
+    check_group(primary, dependent, false);
+
+    decoder.reset(10, 0);
+    const auto core = eac3_fixture::ac3_mono();
+    check_group(core, marked_dependent, true);
+    check_group(core, dependent, false);
+}
+
 void ac3_presentation() {
     const auto core = ac3_mono();
     const auto donor = tone(false, 112);
@@ -590,6 +622,7 @@ void multichannel_planes() {
 
 int main() {
     try {
+        source_extension_marker();
         ac3_presentation();
         lifecycle();
         failures();

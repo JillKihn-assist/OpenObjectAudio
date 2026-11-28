@@ -18,7 +18,7 @@ enum class OamdLayout {
 };
 [[nodiscard]] SpeakerLayout make_oamd_layout(OamdLayout preset);
 
-enum class OamdRenderProfile { native_room_s420_s448_v1 = 0, native_room_s420_s448_v2 = 1 };
+enum class OamdRenderProfile { native_room_s420_s448_v1 = 0, native_room_s420_s448_v2 = 1, ooa_room_v1 = 2 };
 enum class OamdColdStart { silence_until_first_update, first_target };
 struct OamdRenderConfig {
     SpeakerLayout target;
@@ -28,6 +28,7 @@ struct OamdRenderConfig {
     OamdColdStart cold_start{OamdColdStart::silence_until_first_update};
     // create() copies the supplied matrices for the selected target.
     std::span<const OamdIsfMatrixView> isf_matrices{};
+    OamdRenderProfile profile{OamdRenderProfile::native_room_s420_s448_v2};
 };
 
 enum class OamdRenderError {
@@ -54,7 +55,9 @@ enum class OamdRenderError {
     undefined_position,
     empty_zone,
     numeric_overflow,
-    invalid_isf_matrix
+    invalid_isf_matrix,
+    unsupported_profile,
+    unsupported_isf_trim
 };
 struct OamdRenderDiagnostic {
     std::shared_ptr<const JocBindingMetadata> source;
@@ -76,6 +79,8 @@ struct OamdRendererSetup {
 // Serial worker. The S420 room/screen, actual-speaker snap and zone profile
 // uses S448 nominal panner targets, Cartesian extent, divergence and D+1 ramps.
 // V2 applies the S420 Y warp to the direct 5.1, 5.1.2 and 5.1.4 targets.
+// OOA room v1 transports labelled bed sends and applies height-dependent
+// front/back balance and capped surround/height trim to beds and points.
 // Exterior positions project radially onto the room. LFE routes exclusively to
 // a target LFE plane. A stereo target presents the two full-range planes.
 // Before the first known event the output is silent. With a current event at
@@ -84,9 +89,14 @@ struct OamdRendererSetup {
 // pre-seek ramp requires replay. Continuous playback carries the last applied gain.
 class OamdRenderer final {
 public:
+    // Default for configurations that omit the profile field.
     static constexpr auto profile = OamdRenderProfile::native_room_s420_s448_v2;
     static constexpr std::uint32_t latency_samples = 0;
+    [[nodiscard]] static constexpr bool supports_profile(OamdRenderProfile value) noexcept {
+        return value == profile || value == OamdRenderProfile::ooa_room_v1;
+    }
     [[nodiscard]] static OamdRendererSetup create(OamdRenderConfig config);
+    [[nodiscard]] OamdRenderProfile render_profile() const noexcept;
     ~OamdRenderer();
     // Render the full media interval, including filter preroll and tail. Errors
     // preserve the last successful position and gains for retry.

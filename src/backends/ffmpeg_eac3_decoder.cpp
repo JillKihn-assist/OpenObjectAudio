@@ -206,6 +206,7 @@ struct FfmpegEac3Decoder::Impl {
         const auto source = origin + first.byte_offset;
         DecodedBaseFrame decoded;
         decoded.access_unit = au;
+        decoded.eac3_extension_type_a = context->profile == AV_PROFILE_EAC3_DDP_ATMOS;
         decoded.source_byte_offset = source;
         decoded.metadata_owner_byte_offset = origin + inputs.back().byte_offset;
         SceneFrameData data;

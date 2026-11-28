@@ -1,3 +1,4 @@
 @PACKAGE_INIT@
+set_and_check(OpenObjectAudio_NOTICES_DIR "@PACKAGE_CMAKE_INSTALL_DATADIR@/OpenObjectAudio/licenses")
 include("${CMAKE_CURRENT_LIST_DIR}/OpenObjectAudioTargets.cmake")
 check_required_components(OpenObjectAudio)

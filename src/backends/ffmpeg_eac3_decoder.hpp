@@ -62,6 +62,7 @@ struct DecodedBaseFrame {
     std::uint64_t metadata_owner_byte_offset{}; // Last selected syncframe (TS 103 420 §8.2).
     // Set for independent acmod 0. The chosen original programme occupies the centre plane.
     std::optional<Eac3DualMonoProgramme> selected_dual_mono_programme;
+    bool eac3_extension_type_a{}; // Asserted by a selected syncframe in this group.
     std::shared_ptr<const SceneFrame> scene;
     std::vector<Eac3DecodedRegion> regions;
     // Payload and protection spans borrow the immutable scene's NativeBlob.

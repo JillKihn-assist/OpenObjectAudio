@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 0u
+#define OOA_ABI_MINOR 1u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -84,7 +84,11 @@ enum { OOA_ACCESS_UNIT, OOA_BYTE_STREAM };
 enum { OOA_INSPECT, OOA_BASE_AUDIO, OOA_COMPLETE_SCENE };
 enum { OOA_CLIP_ENCODED_DOWNMIX, OOA_CLIP_ETSI_103420 };
 enum { OOA_SCENE_PROFILE, OOA_OAMD_PROFILE };
-enum { OOA_NATIVE_RENDER_S420_S448_V1 = 0, OOA_NATIVE_RENDER_S420_S448_V2 = 1 };
+enum {
+    OOA_NATIVE_RENDER_S420_S448_V1 = 0,
+    OOA_NATIVE_RENDER_S420_S448_V2 = 1,
+    OOA_NATIVE_RENDER_OOA_ROOM_V1 = 2
+};
 enum { OOA_SIGNAL_UNSHIFTED, OOA_SIGNAL_PHASE_48K_V1 };
 enum {
     OOA_CARRIER_OK,
@@ -200,8 +204,12 @@ enum {
     OOA_STAGE_HOST_DELIVERY
 };
 enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, OOA_CAP_ISF, OOA_CAP_REALTIME };
+/* For OOA_CAP_OAMD_RENDER, a known profile selects one algorithm. The query
+   returns OOA_OK and supported=0 for unavailable IDs. Omitting the selection
+   queries the default. Other features reject an explicit selection. */
 typedef struct {
     uint32_t struct_size, feature, required_flags;
+    uint32_t native_profile_known, native_profile;
 } ooa_capability_query;
 typedef struct {
     OOA_OUT_HEADER;
@@ -316,6 +324,8 @@ typedef struct {
     ooa_time source_pts;
     uint32_t joc_error_known, joc_error, oamd_error_known, oamd_error;
     ooa_payload_location inspect_joc_source, inspect_oamd_source;
+    /* Valid when source_known. Set if any selected E-AC-3 syncframe in the owning group asserted type A. */
+    uint32_t eac3_extension_type_a;
 } ooa_frame_info;
 typedef struct {
     OOA_OUT_HEADER;
@@ -484,6 +494,11 @@ typedef struct {
     ooa_vec3 screen_bottom_left;
     double screen_width, screen_height;
     uint32_t cold_start_first_target;
+    uint32_t reserved_v1_padding;
+    /* OOA_OAMD_PROFILE defaults to S420_S448_V2. Set known to 1 and supply
+       the full native_profile field to select an algorithm. An unavailable
+       selection or a selection on OOA_SCENE_PROFILE returns OOA_UNSUPPORTED. */
+    uint32_t native_profile_known, native_profile;
 } ooa_render_config;
 /* Each channel needs (frame_capacity-1)*sample_stride+1 writable floats when
    capacity is positive. Samples may be interleaved via disjoint stride
@@ -501,6 +516,8 @@ typedef struct {
     uint64_t epoch;
     ooa_range codec_valid;
     uint32_t delay_samples, filter_tail;
+    /* Actual native renderer instance, when present. */
+    uint32_t native_profile_known, native_profile;
 } ooa_render_result;
 
 /* create/receive clear the output handle before validation. Frame getters,

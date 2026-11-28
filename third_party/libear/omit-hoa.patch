@@ -1,0 +1,168 @@
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -1,10 +1,6 @@
+ # --- ear library ---
+ 
+-include(generate_points_file)
+-generate_points_file(
+-  "${PROJECT_SOURCE_DIR}/resources/Design_5200_100_random.dat"
+-  ${CMAKE_CURRENT_BINARY_DIR}/hoa_points_file.cpp)
+-
++# OpenObjectAudio private build: Objects and DirectSpeakers, without HOA.
+ add_library(ear
+   bs2051.cpp
+   bs2051_layouts.cpp
+@@ -22,8 +18,6 @@
+   dsp/variable_block_size_impl.cpp
+   gain_calculators.cpp
+   fft_kiss.cpp
+-  hoa/gain_calculator_hoa.cpp
+-  hoa/hoa.cpp
+   layout.cpp
+   screen.cpp
+   object_based/polar_extent.cpp
+@@ -31,7 +25,6 @@
+   object_based/polar_extent_simd.cpp
+   object_based/gain_calculator_objects.cpp
+   warnings.cpp
+-  ${CMAKE_CURRENT_BINARY_DIR}/hoa_points_file.cpp
+ )
+ 
+ target_include_directories(ear
+@@ -145,29 +138,6 @@
+ # export package
+ ############################################################
+ if(EAR_PACKAGE_AND_INSTALL)
+-  include(CMakePackageConfigHelpers)
+-
+-  configure_package_config_file(
+-    ${PROJECT_SOURCE_DIR}/config/earConfig.cmake.in
+-    ${PROJECT_BINARY_DIR}/earConfig.cmake
+-    INSTALL_DESTINATION
+-    ${INSTALL_CMAKE_DIR}
+-    PATH_VARS INSTALL_INCLUDE_DIR INSTALL_LIB_DIR INSTALL_CMAKE_DIR
+-  )
+-
+-  write_basic_package_version_file(
+-    ${PROJECT_BINARY_DIR}/earConfigVersion.cmake
+-    COMPATIBILITY SameMajorVersion
+-  )
+-
+-  ############################################################
+-  # install ear library
+-  ############################################################
+-  set_target_properties(ear PROPERTIES
+-    VERSION "${PROJECT_VERSION}"
+-    SOVERSION "${PROJECT_VERSION_MAJOR}"
+-  )
+-
+   install(DIRECTORY ${PROJECT_SOURCE_DIR}/include/ear/
+     DESTINATION ${INSTALL_INCLUDE_DIR}/ear
+   )
+@@ -175,29 +145,5 @@
+     DESTINATION ${INSTALL_INCLUDE_DIR}/ear/generated
+   )
+ 
+-  install(FILES
+-    ${PROJECT_BINARY_DIR}/earConfig.cmake
+-    ${PROJECT_BINARY_DIR}/earConfigVersion.cmake
+-    DESTINATION ${INSTALL_CMAKE_DIR}
+-  )
+-
+-  if(${BUILD_SHARED_LIBS})
+-    install(TARGETS ear
+-      EXPORT earTargetsShared
+-      LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
+-      RUNTIME DESTINATION "${INSTALL_BIN_DIR}"
+-      ARCHIVE DESTINATION "${INSTALL_LIB_DIR}"
+-      PUBLIC_HEADER DESTINATION "${INSTALL_INCLUDE_DIR}"
+-    )
+-    install(EXPORT earTargetsShared DESTINATION ${INSTALL_CMAKE_DIR})
+-  else()
+-    install(TARGETS ear
+-      EXPORT earTargetsStatic
+-      LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
+-      RUNTIME DESTINATION "${INSTALL_LIB_DIR}"
+-      ARCHIVE DESTINATION "${INSTALL_LIB_DIR}"
+-      PUBLIC_HEADER DESTINATION "${INSTALL_INCLUDE_DIR}"
+-    )
+-    install(EXPORT earTargetsStatic DESTINATION ${INSTALL_CMAKE_DIR})
+-  endif()
++  install(TARGETS ear ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")
+ endif()
+--- a/src/gain_calculators.cpp
++++ b/src/gain_calculators.cpp
+@@ -1,8 +1,8 @@
++// OpenObjectAudio private build: omit the HOA calculator.
+ #include "ear/gain_calculators.hpp"
+ 
+ #include <boost/make_unique.hpp>
+ #include "direct_speakers/gain_calculator_direct_speakers.hpp"
+-#include "hoa/gain_calculator_hoa.hpp"
+ #include "object_based/gain_calculator_objects.hpp"
+ 
+ namespace ear {
+@@ -52,25 +52,4 @@
+       const ObjectsTypeMetadata&, std::vector<float>&, std::vector<float>&,
+       const WarningCB&);
+ 
+-  // HOA
+-
+-  GainCalculatorHOA::~GainCalculatorHOA() = default;
+-
+-  GainCalculatorHOA::GainCalculatorHOA(const Layout& layout)
+-      : _impl(boost::make_unique<GainCalculatorHOAImpl>(layout)){};
+-
+-  template <typename T>
+-  void GainCalculatorHOA::calculate(const HOATypeMetadata& metadata,
+-                                    std::vector<std::vector<T>>& gains,
+-                                    const WarningCB& warning_cb) {
+-    _impl->calculate(metadata, gains, warning_cb);
+-  };
+-
+-  template EAR_EXPORT void GainCalculatorHOA::calculate<double>(
+-      const HOATypeMetadata&, std::vector<std::vector<double>>&,
+-      const WarningCB&);
+-  template EAR_EXPORT void GainCalculatorHOA::calculate<float>(
+-      const HOATypeMetadata&, std::vector<std::vector<float>>&,
+-      const WarningCB&);
+-
+ }  // namespace ear
+--- a/include/ear/gain_calculators.hpp
++++ b/include/ear/gain_calculators.hpp
+@@ -1,3 +1,4 @@
++// OpenObjectAudio private build: omit the HOA calculator.
+ #pragma once
+ #include <map>
+ #include <memory>
+@@ -12,7 +13,6 @@
+ 
+   class GainCalculatorDirectSpeakersImpl;
+   class GainCalculatorObjectsImpl;
+-  class GainCalculatorHOAImpl;
+ 
+   /// Gain calculator for typeDefinition == "DirectSpeakers"
+   class EAR_EXPORT GainCalculatorDirectSpeakers {
+@@ -63,22 +63,4 @@
+     std::unique_ptr<GainCalculatorObjectsImpl> _impl;
+   };
+ 
+-  /// Gain calculator for typeDefinition == "HOA"
+-  class EAR_EXPORT GainCalculatorHOA {
+-   public:
+-    GainCalculatorHOA(const Layout& layout);
+-    ~GainCalculatorHOA();
+-
+-    /// Calculate a decode matrix for metadata.
+-    /// Gains contains one vector of per-loudspeaker gains per
+-    /// input channel, and must be the right size before calling.
+-    template <typename T>
+-    void calculate(const HOATypeMetadata& metadata,
+-                   std::vector<std::vector<T>>& gains,
+-                   const WarningCB& warning_cb = default_warning_cb);
+-
+-   private:
+-    std::unique_ptr<GainCalculatorHOAImpl> _impl;
+-  };
+-
+ }  // namespace ear

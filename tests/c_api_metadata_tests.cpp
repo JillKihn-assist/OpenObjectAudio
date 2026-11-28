@@ -84,6 +84,45 @@ ooa_frame* inspect(const ooa_api_v1& a, const Bytes& au, uint32_t policy = OOA_C
     return f;
 }
 
+void encoded_source_marker(const ooa_api_v1& a, bool joc_supported) {
+    const auto marked = eac3_fixture::mono_frame(6, false, false).bytes;
+    const auto check_source = [&](const Bytes& bytes, bool type_a, bool with_metadata) {
+        auto* f = inspect(a, bytes);
+        ooa_frame_info info{sizeof(info)};
+        CHECK(a.frame_info(f, &info) == OOA_OK && info.source_known && info.eac3_extension_type_a == type_a);
+        CHECK(info.base_decoded && !info.signals_reconstructed && !info.scene_bound);
+        CHECK(info.inspect_joc_source.known == with_metadata && info.inspect_oamd_source.known == with_metadata);
+        CHECK(info.joc_decoded == (with_metadata && joc_supported) && info.oamd_decoded == with_metadata);
+        CHECK(info.source_count == unsigned(with_metadata) && !info.filter_tail);
+        CHECK(info.carrier_status == (with_metadata ? OOA_CARRIER_OK : OOA_CARRIER_MISSING_BOTH));
+        a.frame_release(f);
+    };
+    const auto short_group = eac3_fixture::mono_frame(3, false, false).bytes;
+    auto ordinary = short_group;
+    ordinary.insert(ordinary.end(), short_group.begin(), short_group.end());
+    check_source(ordinary, false, false);
+    check_source(marked, true, false);
+    check_source(eac3_fixture::mono_with_joc_oamd(), true, true);
+
+    if (joc_supported) {
+        ooa_decoder_config cfg{sizeof(cfg)};
+        cfg.intent = OOA_COMPLETE_SCENE;
+        ooa_decoder* decoder{};
+        CHECK(a.decoder_create(&cfg, &decoder) == OOA_OK);
+        ooa_input input{sizeof(input)};
+        input.bytes = marked.data();
+        input.byte_count = marked.size();
+        uint64_t used{};
+        CHECK(a.decoder_push(decoder, &input, &used) == OOA_OK && used == marked.size());
+        ooa_frame* frame{};
+        CHECK(a.decoder_receive(decoder, &frame) == OOA_BINDING_UNRESOLVED && !frame);
+        ooa_diagnostic diagnostic{sizeof(diagnostic)};
+        CHECK(a.decoder_diagnostic(decoder, &diagnostic) == OOA_OK && diagnostic.stage == OOA_STAGE_CARRIER &&
+              diagnostic.detail == OOA_CARRIER_MISSING_BOTH && diagnostic.au_known && diagnostic.access_unit == 0);
+        a.decoder_destroy(decoder);
+    }
+}
+
 void check_payload(const ooa_api_v1& a, const ooa_frame* frame, const ooa_payload_location& location,
                    const Bytes& au, std::span<const uint8_t> payload) {
     CHECK(location.known && location.source_byte_offset == 945 && location.bit_count == 8 * payload.size());
@@ -141,6 +180,7 @@ int main() {
     ooa_frame_info info{sizeof(info)};
     q.feature = OOA_CAP_JOC;
     CHECK(a.query_capability(&q, &cap) == OOA_OK);
+    encoded_source_marker(a, cap.supported);
     CHECK(a.frame_info(frame, &info) == OOA_OK && info.joc_decoded == cap.supported && !info.oamd_decoded &&
           !info.inspect_oamd_source.known && !info.inspect_joc_source.error_bit_known &&
           info.carrier_status == OOA_CARRIER_MISSING_OAMD);

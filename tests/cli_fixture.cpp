@@ -5,6 +5,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/intreadwrite.h>
 }
+#include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <string_view>
@@ -33,6 +34,38 @@ static void write_motion(std::ostream &output) {
     cli::require(api.frame_info(f, &info), "frame_info");
     std::vector<cli::Plane> planes;
     output << cli::json::serialize(cli::frame_metadata(api, f, info, planes));
+}
+
+static void write_marker_prefixes(std::ostream &output) {
+    ooa_api_v1 api{};
+    cli::require(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
+    auto config = cli::sized<ooa_decoder_config>();
+    ooa_decoder *decoder{};
+    cli::require(api.decoder_create(&config, &decoder), "decoder_create");
+    std::unique_ptr<ooa_decoder, decltype(api.decoder_destroy)> session(decoder, api.decoder_destroy);
+    const auto bytes = eac3_fixture::mono_frame(6, false, false).bytes;
+    auto input = cli::sized<ooa_input>();
+    input.bytes = bytes.data();
+    input.byte_count = bytes.size();
+    uint64_t consumed{};
+    cli::require(api.decoder_push(decoder, &input, &consumed), "decoder_push");
+    ooa_frame *f{};
+    if (api.decoder_receive(decoder, &f) != OOA_CONFIG_CHANGED)
+        throw std::runtime_error("missing initial decoder configuration");
+    auto stream = cli::sized<ooa_stream_config>();
+    cli::require(api.decoder_pending_config(decoder, &stream), "decoder_pending_config");
+    cli::require(api.decoder_accept_config(decoder, stream.config_id, 0), "decoder_accept_config");
+    cli::require(api.decoder_receive(decoder, &f), "decoder_receive");
+    std::unique_ptr<ooa_frame, decltype(api.frame_release)> frame(f, api.frame_release);
+
+    constexpr auto offset = offsetof(ooa_frame_info, eac3_extension_type_a);
+    for (auto capacity : {offset, offset + sizeof(ooa_frame_info::eac3_extension_type_a)}) {
+        auto info = cli::sized<ooa_frame_info>();
+        info.struct_size = static_cast<uint32_t>(capacity);
+        cli::require(api.frame_info(f, &info), "frame_info");
+        std::vector<cli::Plane> planes;
+        output << cli::json::serialize(cli::frame_metadata(api, f, info, planes)) << '\n';
+    }
 }
 
 int main(int argc, char **argv) {
@@ -75,6 +108,8 @@ int main(int argc, char **argv) {
     std::ofstream out(argv[2], std::ios::binary);
     if (mode == "motion") {
         write_motion(out);
+    } else if (mode == "marker-prefixes") {
+        write_marker_prefixes(out);
     } else if (mode == "native") {
         auto paired = eac3_fixture::mono_with_joc_oamd();
         eac3_fixture::write(paired, 6013 + 12, 8, (5 << 5) | 17);

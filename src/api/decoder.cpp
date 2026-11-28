@@ -103,6 +103,7 @@ void decoded_views(ooa_frame& f, const DecoderSessionFrame& decoded, uint32_t in
     v.dts = time_out(decoded.source_dts);
     v.source_pts = time_out(decoded.source_pts);
     v.base_decoded = 1;
+    v.eac3_extension_type_a = decoded.base->eac3_extension_type_a;
     v.carrier_status = uint32_t(decoded.carrier);
     v.strict_wrapper = decoded.strict_wrapper;
     v.carrier_timing_known = decoded.carrier_timing.has_value();

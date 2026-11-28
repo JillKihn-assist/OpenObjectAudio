@@ -42,7 +42,8 @@ static void test_prefix(void) {
     for (size_t i = sizeof(ooa_api_v1); i < sizeof(storage); ++i)
         CHECK(storage[i] == 0xcc);
     CHECK(ooa_get_api(55, 0, sizeof(copied), &copied) == OOA_ABI_MISMATCH && !copied.query_capability);
-    CHECK(ooa_get_api(1, 1, sizeof(copied), &copied) == OOA_ABI_MISMATCH && !copied.renderer_create);
+    CHECK(ooa_get_api(1, OOA_ABI_MINOR + 1, sizeof(copied), &copied) == OOA_ABI_MISMATCH &&
+          !copied.renderer_create);
 
     ooa_capability_info info;
     memset(&info, 0xbf, sizeof(info));
@@ -56,6 +57,51 @@ static void test_prefix(void) {
     }
     query.required_flags = 1;
     CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+}
+
+static void test_native_profiles(void) {
+    ooa_capability_query q = INIT(ooa_capability_query);
+    ooa_capability_info info = INIT(ooa_capability_info);
+    q.feature = OOA_CAP_OAMD_RENDER;
+    CHECK(api.query_capability(&q, &info) == OOA_OK);
+    const int native = info.supported;
+    CHECK(!native || (info.native_render_profile_known &&
+                      info.native_render_profile == OOA_NATIVE_RENDER_S420_S448_V2));
+    ooa_render_config cfg = INIT(ooa_render_config);
+    cfg.layout = OOA_5_1;
+    cfg.sample_rate = 48000;
+    cfg.profile = OOA_OAMD_PROFILE;
+    q.native_profile_known = cfg.native_profile_known = 1;
+    const uint32_t ids[] = {OOA_NATIVE_RENDER_S420_S448_V2, OOA_NATIVE_RENDER_OOA_ROOM_V1,
+                            OOA_NATIVE_RENDER_S420_S448_V1, UINT32_MAX};
+    ooa_renderer* renderer;
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        q.native_profile = cfg.native_profile = ids[i];
+        CHECK(api.query_capability(&q, &info) == OOA_OK && info.native_render_profile_known &&
+              info.native_render_profile == ids[i] && info.supported == (native && i < 2));
+        renderer = (void*)1;
+        if (info.supported) {
+            CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK && renderer);
+            ooa_render_result result = INIT(ooa_render_result);
+            CHECK(api.renderer_drain(renderer, &result) == OOA_END && result.native_profile_known &&
+                  result.native_profile == ids[i]);
+            api.renderer_destroy(renderer);
+        } else
+            CHECK(api.renderer_create(&cfg, &renderer) == OOA_UNSUPPORTED && !renderer);
+    }
+    cfg.profile = OOA_SCENE_PROFILE;
+    q.feature = OOA_CAP_SCENE_RENDER;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    CHECK(api.renderer_create(&cfg, &renderer) == OOA_UNSUPPORTED && !renderer);
+    q.native_profile_known = cfg.native_profile_known = 2;
+    CHECK(api.query_capability(&q, &info) == OOA_INVALID_ARGUMENT);
+    CHECK(api.renderer_create(&cfg, &renderer) == OOA_INVALID_ARGUMENT && !renderer);
+    q.native_profile_known = cfg.native_profile_known = 1;
+    q.struct_size = offsetof(ooa_capability_query, native_profile) + 3;
+    cfg.struct_size = offsetof(ooa_render_config, native_profile) + 3;
+    info.native_render_profile = 909;
+    CHECK(api.query_capability(&q, &info) == OOA_ABI_MISMATCH && info.native_render_profile == 909);
+    CHECK(api.renderer_create(&cfg, &renderer) == OOA_ABI_MISMATCH && !renderer);
 }
 
 static void test_decoder(const char* fixture) {
@@ -280,6 +326,7 @@ static void test_motion(void) {
 int main(int argc, char** argv) {
     CHECK(argc == 2 && ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api) == OOA_OK);
     test_prefix();
+    test_native_profiles();
     test_decoder(argv[1]);
     test_motion();
     if (supports(OOA_CAP_SCENE_RENDER)) {

@@ -87,11 +87,14 @@ struct OamdRenderer::State {
 
 OamdRenderer::OamdRenderer(std::unique_ptr<State> state) : state_(std::move(state)) {}
 OamdRenderer::~OamdRenderer() = default;
+OamdRenderProfile OamdRenderer::render_profile() const noexcept { return state_->target.profile; }
 
 OamdRendererSetup OamdRenderer::create(OamdRenderConfig config) {
+    if (!supports_profile(config.profile)) return {Error::unsupported_profile, {}};
     if (config.sample_rate == 0) return {Error::invalid_sample_rate, {}};
     auto target = oamd_render::qualify(std::move(config.target));
     if (!target) return {Error::invalid_layout, {}};
+    target->profile = config.profile;
     if (config.screen) {
         const auto& s = *config.screen;
         if (!(s.width > 0 && s.height > 0) || !std::isfinite(s.bottom_left.x) ||

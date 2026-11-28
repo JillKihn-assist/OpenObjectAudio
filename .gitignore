@@ -5,3 +5,4 @@ cmake-build-*/
 corpus/external/
 .superpowers/
 .DS_Store
+__pycache__/

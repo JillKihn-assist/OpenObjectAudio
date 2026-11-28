@@ -39,10 +39,11 @@ def cmake_cache(build):
     return values
 
 
-def build_package(args, pin, patch, prefix, work):
+def build_package(args, pin, patches, prefix, work):
     dependencies = pin["dependencies"]
     source = extract(args.libear_archive, pin, work)
-    subprocess.run(["patch", "-p1", "-f", "-F", "0"], cwd=source, input=patch, check=True)
+    for patch in patches:
+        subprocess.run(["patch", "-p1", "-f", "-F", "0"], cwd=source, input=patch, check=True)
     sources = {"libear": source}
     for name in ("eigen", "xsimd"):
         dependency = dependencies[name]
@@ -92,7 +93,6 @@ def build_package(args, pin, patch, prefix, work):
         "Boost_INCLUDE_DIR:PATH": str(boost),
         "INSTALL_INCLUDE_DIR:PATH": "include",
         "INSTALL_LIB_DIR:PATH": "lib",
-        "INSTALL_CMAKE_DIR:PATH": "lib/cmake/ear",
     }
     configure = ["cmake", "-S", str(source), "-B", str(build),
                  f"-DCMAKE_INSTALL_PREFIX={prefix}"]
@@ -106,13 +106,13 @@ def build_package(args, pin, patch, prefix, work):
     (boost / "boost").rename(staged / "include" / "boost")
     for name, directory in sources.items():
         component = pin if name == "libear" else dependencies[name]
-        files = component["license_files"]
-        if name == "libear":
-            files = [*files, pin["spherical_design"]["notice_file"]]
-        for filename in files:
+        for filename in component["license_files"]:
             destination = staged / "share" / "licenses" / name / filename
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(directory / filename, destination)
+
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "third_party/libear/NOTICE",
+                    staged / "share/licenses/libear/NOTICE")
 
     cache = cmake_cache(build)
     configuration_keys = [name.split(":", 1)[0] for name in options]
@@ -152,12 +152,15 @@ def main():
     if prefix.exists():
         parser.error(f"installation directory already exists: {prefix}")
     try:
-        patch = manifest.with_name("polar-extent-coverage.patch").read_bytes()
-        if hashlib.sha256(patch).hexdigest() != pin["patch_sha256"]:
-            raise ValueError("libear patch SHA-256 differs from pinned.json")
+        patches = []
+        for filename, expected in pin["patches_sha256"].items():
+            patch = manifest.with_name(filename).read_bytes()
+            if hashlib.sha256(patch).hexdigest() != expected:
+                raise ValueError(f"{filename} SHA-256 differs from pinned.json")
+            patches.append(patch)
         prefix.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".ooa-libear-", dir=prefix.parent) as temporary:
-            build_package(args, pin, patch, prefix, Path(temporary))
+            build_package(args, pin, patches, prefix, Path(temporary))
     except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     print(prefix / "ooa-libear.json")

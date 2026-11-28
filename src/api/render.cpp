@@ -115,6 +115,16 @@ void native_detail(ooa_diagnostic& out, const OamdRenderDiagnostic& g) {
         out.issue_bit = g.native_issue->bit;
     }
 }
+ooa_render_result render_result(const ooa_renderer* r) {
+    ooa_render_result result{};
+#ifdef OOA_HAVE_OAMD_RENDERER
+    if (r && r->native) {
+        result.native_profile_known = 1;
+        result.native_profile = static_cast<uint32_t>(r->native->render_profile());
+    }
+#endif
+    return result;
+}
 } // namespace
 
 ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer** out) noexcept {
@@ -128,6 +138,9 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
             return s;
         if (c.required_flags || c.profile > OOA_OAMD_PROFILE)
             return OOA_UNSUPPORTED;
+        s = validate_native_selection(c, c.profile == OOA_OAMD_PROFILE);
+        if (s != OOA_OK)
+            return s;
         if (!c.sample_rate || c.screen_known > 1 || c.cold_start_first_target > 1)
             return OOA_INVALID_ARGUMENT;
         if (c.screen_known && c.struct_size < OOA_END_FIELD(ooa_render_config, screen_height))
@@ -154,6 +167,8 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
         } else {
 #ifdef OOA_HAVE_OAMD_RENDERER
             OamdRenderConfig config{r->layout, c.sample_rate, c.epoch};
+            if (c.native_profile_known)
+                config.profile = static_cast<OamdRenderProfile>(c.native_profile);
             if (c.screen_known)
                 config.screen =
                     OamdTargetScreen{{c.screen_bottom_left.x, c.screen_bottom_left.y, c.screen_bottom_left.z},
@@ -184,7 +199,7 @@ ooa_status OOA_CALL renderer_speaker(const ooa_renderer* r, uint32_t i, ooa_spea
 }
 ooa_status OOA_CALL renderer_process(ooa_renderer* r, const ooa_frame* f, const ooa_audio_buffer* buffer,
                                      ooa_render_result* out) noexcept {
-    ooa_render_result result{};
+    auto result = render_result(r);
     auto s = output(out, result);
     if (s != OOA_OK)
         return s;
@@ -264,7 +279,7 @@ ooa_status OOA_CALL renderer_process(ooa_renderer* r, const ooa_frame* f, const 
     return s;
 }
 ooa_status OOA_CALL renderer_drain(ooa_renderer* r, ooa_render_result* out) noexcept {
-    ooa_render_result result{};
+    auto result = render_result(r);
     auto s = output(out, result);
     if (s != OOA_OK)
         return s;

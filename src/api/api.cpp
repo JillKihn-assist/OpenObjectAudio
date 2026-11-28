@@ -13,6 +13,9 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         return status;
     if (q.required_flags)
         return OOA_UNSUPPORTED;
+    status = validate_native_selection(q, q.feature == OOA_CAP_OAMD_RENDER);
+    if (status != OOA_OK)
+        return status;
     ooa_capability_info result{};
     result.library_version = OOA_VERSION_STRING;
     switch (q.feature) {
@@ -26,23 +29,30 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_SCENE_RENDER:
 #endif
 #ifdef OOA_HAVE_OAMD_RENDERER
-    case OOA_CAP_OAMD_RENDER:
 #ifdef OOA_ISF_HEADER
     case OOA_CAP_ISF:
 #endif
 #endif
         result.supported = 1;
         break;
+    case OOA_CAP_OAMD_RENDER:
+        if (q.native_profile_known) {
+            result.native_render_profile_known = 1;
+            result.native_render_profile = q.native_profile;
+        }
+#ifdef OOA_HAVE_OAMD_RENDERER
+        else {
+            result.native_render_profile_known = 1;
+            result.native_render_profile = static_cast<uint32_t>(ooa::OamdRenderer::profile);
+        }
+        result.supported = ooa::OamdRenderer::supports_profile(
+            static_cast<ooa::OamdRenderProfile>(result.native_render_profile));
+#endif
+        break;
     default:
         if (q.feature > OOA_CAP_REALTIME)
             return OOA_UNSUPPORTED;
     }
-#ifdef OOA_HAVE_OAMD_RENDERER
-    if (q.feature == OOA_CAP_OAMD_RENDER) {
-        result.native_render_profile_known = 1;
-        result.native_render_profile = static_cast<uint32_t>(ooa::OamdRenderer::profile);
-    }
-#endif
     return output(out, result);
 }
 } // namespace host

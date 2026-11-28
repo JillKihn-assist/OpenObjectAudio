@@ -136,9 +136,12 @@ install(EXPORT OpenObjectAudioTargets NAMESPACE OOA:: DESTINATION "${CMAKE_INSTA
 include(CMakePackageConfigHelpers)
 configure_package_config_file("${PROJECT_SOURCE_DIR}/cmake/OpenObjectAudioConfig.cmake.in"
     "${PROJECT_BINARY_DIR}/OpenObjectAudioConfig.cmake"
-    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OpenObjectAudio")
+    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OpenObjectAudio"
+    PATH_VARS CMAKE_INSTALL_DATADIR)
 write_basic_package_version_file("${PROJECT_BINARY_DIR}/OpenObjectAudioConfigVersion.cmake"
     VERSION ${PROJECT_VERSION} COMPATIBILITY ExactVersion)
 install(FILES "${PROJECT_BINARY_DIR}/OpenObjectAudioConfig.cmake"
     "${PROJECT_BINARY_DIR}/OpenObjectAudioConfigVersion.cmake"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OpenObjectAudio")
+
+include("${CMAKE_CURRENT_LIST_DIR}/OOAInstallNotices.cmake")

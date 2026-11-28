@@ -6,18 +6,14 @@
   "archive_url": "https://codeload.github.com/ebu/libear/tar.gz/2db69f8fcea0bc5db8a78e14a9c2ae6ed4283c15",
   "archive_sha256": "60da7f28a343266ef83312807d9cee0f2fabd057d1ca2129d339d43999882f9b",
   "archive_root": "libear-2db69f8fcea0bc5db8a78e14a9c2ae6ed4283c15",
-  "patch_sha256": "1f7b4acf4b40715903794b81df269f78c4a4551dea1fcbd83176b4285a19826e",
+  "build_variant": "ooa-without-hoa",
+  "patches_sha256": {
+    "polar-extent-coverage.patch": "1f7b4acf4b40715903794b81df269f78c4a4551dea1fcbd83176b4285a19826e",
+    "omit-hoa.patch": "74e4adca540dfa65d97102d1f247bb74e3148f96124352f205bbe700a66cd5c0"
+  },
   "source_date_epoch": 1712698185,
   "license": "Apache-2.0",
   "license_files": ["LICENSE"],
-  "spherical_design": {
-    "source_file": "resources/Design_5200_100_random.dat",
-    "sha256": "dcd01c9aaf33f57c8de80993bfd2c943832e629f619ad839f21642e900570ced",
-    "authors": ["Manuel Gräf", "Daniel Potts"],
-    "source_url": "https://www-user.tu-chemnitz.de/~potts/workgroup/graef/quadrature/index.php.en",
-    "notice_file": "resources/README.md",
-    "redistribution_terms": "unconfirmed"
-  },
   "dependencies": {
     "eigen": {
       "project": "Eigen",

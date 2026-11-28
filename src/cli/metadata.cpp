@@ -2,6 +2,7 @@
 #include "metadata.hpp"
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <stdexcept>
 
 namespace cli {
@@ -385,6 +386,7 @@ object frame_metadata(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_f
                                {"begin_sample", known(g.ramp_known, g.begin_sample)},
                                {"end_sample", known(g.ramp_known, g.end_sample)}});
     }
+    constexpr auto marker_end = offsetof(ooa_frame_info, eac3_extension_type_a) + sizeof(f.eac3_extension_type_a);
     return {{"type", "frame"},
             {"epoch", f.epoch},
             {"start_sample", f.start_sample},
@@ -402,6 +404,7 @@ object frame_metadata(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_f
             {"sequence", f.sequence},
             {"config", f.config_id},
             {"presentation_id", f.presentation_id},
+            {"eac3_extension_type_a", known(f.source_known && f.written_size >= marker_end, bool(f.eac3_extension_type_a))},
             {"carrier_status", f.carrier_status},
             {"strict_wrapper", bool(f.strict_wrapper)},
             {"carrier_timing", known(f.carrier_timing_known, f.carrier_timing)},

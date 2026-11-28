@@ -130,6 +130,37 @@ class FileConsumerTests(unittest.TestCase):
         self.assertEqual(wav.read_bytes(), before)
         self.run_cli("decode", self.raw, "--base", "-o", self.raw, "--overwrite", ok=False)
 
+    def test_native_profiles(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        if not caps["features"]["oamd_render"]:
+            self.assertEqual(caps["native_render_profiles"], {})
+            return
+        self.assertEqual(caps["native_render_profile"], 1)
+        self.assertEqual(caps["native_render_profiles"], {"s420-s448-v2": 1, "ooa-room-v1": 2})
+        if not caps["features"]["joc"]:
+            return
+        source = Path(__file__).with_name("c_api_room.ec3")
+        waves = []
+        for name, profile in ((None, 1), ("s420-s448-v2", 1), ("ooa-room-v1", 2)):
+            wav = self.work / f"{name}.wav"
+            args = ("--native-profile", name) if name else ()
+            self.run_cli("render", source, "--target", "5.1", *args, "-o", wav)
+            self.assert_wave(wav, 6, 2688)
+            frames = [r for r in self.rows(wav) if r["type"] == "frame"]
+            self.assertEqual([r["render"]["native_profile"] for r in frames], [profile, profile])
+            waves.append(memoryview(wav_payload(wav)).cast("f"))
+        default, explicit_v2, room = waves
+        self.assertEqual(default, explicit_v2)
+        for ch in (4, 5):
+            self.assertLess(min(room[ch::6]), -0.01)
+            self.assertGreater(max(room[ch::6]), 0.01)
+        self.assertLess(max(abs(a * 10 ** (-6 / 20) - b) for a, b in zip(default[4::6], room[4::6])), 1e-7)
+        self.assertEqual(room[5::6], default[5::6])
+        refused = self.work / "refused.wav"
+        for args in (("--native-profile", "unknown"), ("--base", "--native-profile", "ooa-room-v1")):
+            self.run_cli("render", source, "--target", "5.1", *args, "-o", refused, ok=False)
+            self.assertFalse(refused.exists())
+
     def test_ac3_core_and_dependent_keep_both_signals(self):
         pcm = {}
         for mode in ["ac3", "donor", "dependent"]:
@@ -178,6 +209,14 @@ class FileConsumerTests(unittest.TestCase):
             f.truncate(path.stat().st_size - len(payload) // 2)
         self.run_cli("decode", path, "--base", "-o", wav, "--overwrite", ok=False)
         self.assertEqual((wav.read_bytes(), sidecar.read_bytes()), original)
+
+    def test_source_marker_at_frame_info_prefix_boundary(self):
+        path = self.work / "prefixes.jsonl"
+        subprocess.run([fixture, "marker-prefixes", path], check=True)
+        shorter, complete = (json.loads(line) for line in path.read_text().splitlines())
+        self.assertEqual((shorter["au"], complete["au"]), (0, 0))
+        self.assertIsNone(shorter["eac3_extension_type_a"])
+        self.assertIs(complete["eac3_extension_type_a"], True)
 
     def test_update_fields_match_motion_kind(self):
         subprocess.run([fixture, "native", self.raw], check=True)

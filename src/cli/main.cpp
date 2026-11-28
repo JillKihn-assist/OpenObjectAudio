@@ -19,6 +19,7 @@ using json::value;
 
 struct Options {
     std::string command, input, output, target;
+    std::optional<uint32_t> native_profile;
     bool scene{}, base{}, overwrite{};
 };
 const std::map<std::string, std::pair<uint32_t, unsigned>> targets{
@@ -26,13 +27,15 @@ const std::map<std::string, std::pair<uint32_t, unsigned>> targets{
     {"5.1.2", {OOA_5_1_2_TOP_SIDE, 8}}, {"5.1.2-top-front", {OOA_5_1_2_TOP_FRONT, 8}},
     {"5.1.4", {OOA_5_1_4, 10}},         {"7.1", {OOA_7_1, 8}},
     {"7.1.2", {OOA_7_1_2_TOP_SIDE, 10}}};
+const std::map<std::string, uint32_t> native_profiles{
+    {"s420-s448-v2", OOA_NATIVE_RENDER_S420_S448_V2}, {"ooa-room-v1", OOA_NATIVE_RENDER_OOA_ROOM_V1}};
 
 void usage() {
     std::cout << "ooa capabilities\n"
                  "ooa inspect INPUT [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa decode INPUT (--base | --scene) --output FILE.wav [--overwrite]\n"
                  "ooa render INPUT --target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2} "
-                 "[--base] --output FILE.wav [--overwrite]\n";
+                 "[--base | --native-profile {s420-s448-v2,ooa-room-v1}] --output FILE.wav [--overwrite]\n";
 }
 Options parse(int argc, char **argv) {
     Options o;
@@ -47,7 +50,9 @@ Options parse(int argc, char **argv) {
     }
     if (decode || render) flags.add_options()("base", po::bool_switch(&o.base), "decode base channels");
     if (decode) flags.add_options()("scene", po::bool_switch(&o.scene), "reconstruct complete scene");
-    if (render) flags.add_options()("target", po::value(&o.target)->required(), "target layout");
+    if (render)
+        flags.add_options()("target", po::value(&o.target)->required(), "target layout")(
+            "native-profile", po::value<std::string>(), "native OAMD rendering algorithm");
     po::positional_options_description position;
     if (inspect || decode || render) position.add("input", 1);
     po::variables_map vars;
@@ -61,6 +66,12 @@ Options parse(int argc, char **argv) {
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
     if (render && !targets.contains(o.target)) throw po::error("unknown target layout");
+    if (vars.count("native-profile")) {
+        if (o.base) throw po::error("--native-profile requires native OAMD rendering");
+        const auto it = native_profiles.find(vars["native-profile"].as<std::string>());
+        if (it == native_profiles.end()) throw po::error("unknown native profile");
+        o.native_profile = it->second;
+    }
     return o;
 }
 void emit(std::ostream &out, object row) {
@@ -81,11 +92,22 @@ void capabilities(const ooa_api_v1 &api) {
         version = info.library_version;
         if (info.native_render_profile_known) native_profile = info.native_render_profile;
     }
+    object supported_profiles;
+    for (const auto &[name, id] : native_profiles) {
+        auto query = sized<ooa_capability_query>();
+        query.feature = OOA_CAP_OAMD_RENDER;
+        query.native_profile_known = 1;
+        query.native_profile = id;
+        auto info = sized<ooa_capability_info>();
+        require(api.query_capability(&query, &info), "query_capability");
+        if (info.supported) supported_profiles[name] = info.native_render_profile;
+    }
     emit(std::cout, {{"type", "capabilities"},
                      {"abi_major", api.abi_major},
                      {"abi_minor", api.abi_minor},
                      {"library_version", version},
                      {"native_render_profile", std::move(native_profile)},
+                     {"native_render_profiles", std::move(supported_profiles)},
                      {"features", features}});
 }
 ooa_time media_time(int64_t ticks, AVRational tb) {
@@ -266,6 +288,8 @@ class Consumer {
             auto rc = sized<ooa_render_config>();
             rc.epoch = epoch_;
             rc.profile = c.profile;
+            rc.native_profile_known = options_.native_profile.has_value();
+            rc.native_profile = options_.native_profile.value_or(0);
             rc.sample_rate = c.sample_rate;
             rc.layout = targets.at(options_.target).first;
             ooa_renderer *r = nullptr;
@@ -386,6 +410,7 @@ class Consumer {
             for (auto p : outputs)
                 planes.push_back({p, 1});
             row["render"] = object{{"start_sample", start},
+                                   {"native_profile", rr.native_profile_known ? value(rr.native_profile) : value(nullptr)},
                                    {"output_frames", count},
                                    {"codec_valid", valid_range(valid)},
                                    {"delay_samples", rr.delay_samples},

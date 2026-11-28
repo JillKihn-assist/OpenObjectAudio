@@ -465,7 +465,7 @@
      return 0;
  }
 
-@@ -1361,12 +1457,24 @@
+@@ -1361,12 +1457,25 @@
      uint8_t extended_channel_map[EAC3_MAX_CHANNELS];
      const SHORTFLOAT *output[AC3_MAX_CHANNELS];
      enum AVMatrixEncoding matrix_encoding;
@@ -481,6 +481,7 @@
 +    int use_extension_gain = 0, extension_crc = -1;
 +    AC3HeaderInfo following;
 +    int following_error = 0, following_header_bits = 0;
++    int group_type_a = 0;
 
      s->superframe_size = 0;
 
@@ -493,7 +494,7 @@
      if (i < 0 || i > 10)
          return i;
      buf += i;
-@@ -1377,16 +1485,19 @@
+@@ -1377,16 +1486,19 @@
      if (buf_size >= 2 && AV_RB16(buf) == 0x770B) {
          // seems to be byte-swapped AC-3
          int cnt = FFMIN(buf_size, AC3_FRAME_BUFFER_SIZE) >> 1;
@@ -519,7 +520,7 @@
 
      buf = s->input_buffer;
  dependent_frame:
-@@ -1395,8 +1506,12 @@
+@@ -1395,8 +1507,12 @@
          return ret;
 
      /* parse the syncinfo */
@@ -534,7 +535,7 @@
      if (err) {
          switch (err) {
          case AC3_PARSE_ERROR_SYNC:
-@@ -1440,8 +1555,15 @@
+@@ -1440,8 +1556,15 @@
              err = AC3_PARSE_ERROR_FRAME_SIZE;
          } else if (avctx->err_recognition & (AV_EF_CRCCHECK|AV_EF_CAREFUL)) {
              /* check for crc mismatch */
@@ -552,7 +553,7 @@
                  av_log(avctx, AV_LOG_ERROR, "frame CRC mismatch\n");
                  if (avctx->err_recognition & AV_EF_EXPLODE)
                      return AVERROR_INVALIDDATA;
-@@ -1450,10 +1572,51 @@
+@@ -1450,10 +1573,51 @@
          }
      }
 
@@ -604,7 +605,7 @@
      }
 
      /* channel config */
-@@ -1519,6 +1682,7 @@
+@@ -1519,6 +1683,7 @@
      channel_map = ff_ac3_dec_channel_map[s->output_mode & ~AC3_OUTPUT_LFEON][s->lfe_on];
      offset = s->frame_type == EAC3_FRAME_TYPE_DEPENDENT ? AC3_MAX_CHANNELS : 0;
      for (ch = 0; ch < AC3_MAX_CHANNELS; ch++) {
@@ -612,7 +613,7 @@
          output[ch] = s->output[ch + offset];
          s->outptr[ch] = s->output[ch + offset];
      }
-@@ -1527,7 +1691,10 @@
+@@ -1527,7 +1692,10 @@
              s->outptr[channel_map[ch]] = s->output_buffer[ch + offset];
      }
      for (blk = 0; blk < s->num_blocks; blk++) {
@@ -624,12 +625,16 @@
              av_log(avctx, AV_LOG_ERROR, "error decoding the audio block\n");
              err = 1;
          }
-@@ -1542,34 +1709,36 @@
+@@ -1542,34 +1710,40 @@
          }
      }
 
 +    if (observing && (ret = ooa_observe_aux(s, &region)) < 0)
 +        return ret;
++
++    /* Capture the group's source marker before a dependent header replaces s. */
++    if (!err && s->eac3 && s->eac3_extension_type_a == 1)
++        group_type_a = 1;
 +
      /* keep last block for error concealment in next frame */
      for (ch = 0; ch < s->out_channels; ch++)
@@ -674,7 +679,16 @@
                  s->prev_bit_rate = s->bit_rate;
                  got_independent_frame = 1;
                  goto dependent_frame;
-@@ -1596,59 +1765,33 @@
+@@ -1584,7 +1758,7 @@
+     if (!err) {
+         avctx->sample_rate = s->sample_rate;
+         avctx->bit_rate    = s->bit_rate + s->prev_bit_rate;
+-        avctx->profile     = s->eac3_extension_type_a == 1 ? AV_PROFILE_EAC3_DDP_ATMOS : AV_PROFILE_UNKNOWN;
++        avctx->profile     = group_type_a ? AV_PROFILE_EAC3_DDP_ATMOS : AV_PROFILE_UNKNOWN;
+     }
+
+     if (!avctx->sample_rate) {
+@@ -1596,59 +1770,33 @@
          extended_channel_map[ch] = ch;
 
      if (s->frame_type == EAC3_FRAME_TYPE_DEPENDENT) {
@@ -760,7 +774,7 @@
      }
 
      /* get output buffer */
-@@ -1742,6 +1885,7 @@
+@@ -1742,6 +1890,7 @@
      av_tx_uninit(&s->tx_128);
      av_freep(&s->fdsp);
      av_freep(&s->downmix_coeffs[0]);

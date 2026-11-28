@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.1.0，开发函数表 ABI 1.0。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.1。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -23,7 +23,7 @@ ctest --test-dir /tmp/ooa-build --output-on-failure
 cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 ```
 
-当前在 macOS arm64 验证了构建、C11 宿主链接与安装迁移。安装提供共享库、C 头文件、CMake 包及启用时的 `ooa` 命令。安装目录相对于前缀时，可整体迁移安装目录。宿主以 `find_package(OpenObjectAudio 0.1.0 EXACT CONFIG REQUIRED)` 查找，再链接 `OOA::ooa`。发布打包还需收集对应构建的依赖许可、notice 与源码材料。
+当前在 macOS arm64 验证了构建、C11 宿主链接与安装迁移。安装提供共享库、C 头文件、CMake 包及启用时的 `ooa` 命令。安装目录相对于前缀时，可整体迁移安装目录。宿主以 `find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)` 查找，再链接 `OOA::ooa`。发布打包还需收集对应构建的依赖许可、notice 与源码材料。
 
 ## 状态推进
 
@@ -52,7 +52,15 @@ JOC 尾部由 decoder_receive 交付并经过 renderer；当前直接声 rendere
 
 检查意图成功解析 JOC 时，`frame_gain` 提供一条 `OOA_GAIN_CLIP` 记录，包含原始 `raw_x/raw_y` 和所选 `policy`，独立 JOC 载荷也可查询。检查记录的 `applied` 与 `ramp_known` 均为零。重构记录通过这两个标志标明实际应用的目标增益和斜坡。
 
-能力查询表示此构建包含哪些模块。实际输入是否满足完整场景条件由解码会话准入，目标渲染是否支持所需属性由 renderer 诊断。原生 renderer 当前报告 `native_room_s420_s448_v2`；其[目标、warp 和床/ISF 边界](rendering-oamd.md)构成当前支持范围。`OOA_COMPLETE_SCENE` 成功说明该帧的必需信号与绑定完整，具体目标仍需完成渲染验收。
+原生渲染能力查询报告当前构建是否提供所选 profile。`OOA_COMPLETE_SCENE` 成功表示该帧所需的信号与绑定完整。`renderer_process` 成功表示该帧已按所选 profile 的规则渲染到目标布局，结果中带有实际执行的算法标识。超出该算法准入范围的输入或控制组合由 renderer 诊断。默认的 `native_room_s420_s448_v2` 采用固定床路由和中性 ISF 矩阵，床与 ISF 的原始 trim 可读，发送系数按 v2 的兼容规则保持原值。宿主可显式选择 `ooa_room_v1` 以执行其支持的床和 ISF 控制。[原生渲染规则](rendering-oamd.md)
+
+`ooa_frame_info.eac3_extension_type_a` 描述所属音频组中已选 E-AC-3 同步帧的 type-A 标记。读取前，宿主同时核对 `source_known` 与 `written_size` 是否覆盖该成员；旧结构前缀及合成帧的此项信息为未知。已知字段为零表示该组未声明标记，为一表示至少一个已选同步帧声明标记；滤波尾部沿用所属源组的值。JOC 解析、对象绑定和完整渲染能力仍由各自结果确定。
+
+## 原生 profile 选择
+
+`ooa_render_config` 尾部的 `native_profile_known` 和 `native_profile` 选择原生算法。known 为零或使用 1.0 的结构前缀时采用 S420/S448 v2（ID 1）；显式 ID 2 选择 OOA room v1。`ooa_render_result` 的对应字段报告实际实例。scene renderer 接收通用场景参数，原生选择用于 OAMD renderer。
+
+能力查询以 `OOA_CAP_OAMD_RENDER` 和相同选择字段核对支持。known 为真时，返回的 supported 描述请求的 ID；历史 ID 0 及未知 ID 返回不支持。算法支持、输入语义准入和具体目标渲染分别检查。1.0 的函数表及输出结构前缀继续工作；需要显式选择的宿主请求 ABI 1.1。LP64 的旧配置尾部填充保留为兼容空间。
 
 ## CLI
 
@@ -61,7 +69,7 @@ ooa capabilities
 ooa inspect input.ec3 --output report.jsonl
 ooa decode input.ec3 --base --output base.wav
 ooa decode input.ec3 --scene --output signals.wav
-ooa render input.ec3 --target 5.1.4 --output rendered.wav
+ooa render input.ec3 --target 5.1.4 --native-profile ooa-room-v1 --output rendered.wav
 ```
 
 原生渲染目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`，其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围，多个候选音轨要求先选出单轨文件。
