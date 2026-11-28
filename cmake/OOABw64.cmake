@@ -1,0 +1,62 @@
+get_filename_component(ooa_bw64_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+set(ooa_bw64_pin_file "${ooa_bw64_root}/third_party/bw64/pinned.json")
+set(ooa_bw64_patch "${ooa_bw64_root}/third_party/bw64/bounded-reader.patch")
+set(ooa_bw64_receipt "${OOA_BW64_PREFIX}/ooa-bw64.json")
+set(ooa_bw64_include "${OOA_BW64_PREFIX}/include")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${ooa_bw64_pin_file}" "${ooa_bw64_patch}" "${ooa_bw64_receipt}")
+
+file(READ "${ooa_bw64_pin_file}" ooa_bw64_pin)
+file(READ "${ooa_bw64_receipt}" ooa_bw64_build)
+foreach(ooa_key IN ITEMS version commit archive_sha256 build_variant patches_sha256)
+    string(JSON ooa_expected GET "${ooa_bw64_pin}" "${ooa_key}")
+    string(JSON ooa_built GET "${ooa_bw64_build}" "${ooa_key}")
+    if(NOT ooa_expected STREQUAL ooa_built)
+        message(FATAL_ERROR "libbw64 build differs from pinned ${ooa_key}; rebuild third_party/bw64")
+    endif()
+endforeach()
+file(SHA256 "${ooa_bw64_patch}" ooa_actual)
+string(JSON ooa_expected GET "${ooa_bw64_pin}" patches_sha256 bounded-reader.patch)
+if(NOT ooa_actual STREQUAL ooa_expected)
+    message(FATAL_ERROR "libbw64 bounded-reader.patch differs from pinned.json")
+endif()
+
+string(JSON ooa_bw64_header_count LENGTH "${ooa_bw64_build}" headers_sha256)
+math(EXPR ooa_bw64_last_header "${ooa_bw64_header_count} - 1")
+foreach(ooa_index RANGE 0 "${ooa_bw64_last_header}")
+    string(JSON ooa_name MEMBER "${ooa_bw64_build}" headers_sha256 "${ooa_index}")
+    set(ooa_header "${ooa_bw64_include}/bw64/${ooa_name}")
+    file(SHA256 "${ooa_header}" ooa_actual)
+    string(JSON ooa_expected GET "${ooa_bw64_build}" headers_sha256 "${ooa_name}")
+    if(NOT ooa_actual STREQUAL ooa_expected)
+        message(FATAL_ERROR "installed libbw64 header ${ooa_name} differs from its build receipt")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ooa_header}")
+endforeach()
+
+add_library(ooa_bw64_source STATIC "${ooa_bw64_root}/src/adm/bw64_source.cpp")
+target_compile_features(ooa_bw64_source PUBLIC cxx_std_20)
+target_include_directories(ooa_bw64_source PUBLIC
+    "$<BUILD_INTERFACE:${ooa_bw64_root}/src/adm>")
+target_include_directories(ooa_bw64_source SYSTEM PRIVATE "${ooa_bw64_include}")
+set_target_properties(ooa_bw64_source PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_EXTENSIONS OFF
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
+
+if(OOA_ENABLE_SANITIZERS)
+    target_compile_options(ooa_bw64_source PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(ooa_bw64_source PUBLIC -fsanitize=address,undefined)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(ooa_bw64_source_tests "${ooa_bw64_root}/tests/bw64_source_tests.cpp")
+    target_link_libraries(ooa_bw64_source_tests PRIVATE ooa_bw64_source)
+    set_target_properties(ooa_bw64_source_tests PROPERTIES CXX_EXTENSIONS OFF)
+    add_test(NAME ooa.bw64_source COMMAND ooa_bw64_source_tests)
+    if(UNIX)
+        add_test(NAME ooa.bw64_sparse COMMAND ooa_bw64_source_tests sparse)
+    endif()
+endif()

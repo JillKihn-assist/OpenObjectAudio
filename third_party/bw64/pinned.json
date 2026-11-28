@@ -1,0 +1,17 @@
+{
+  "project": "libbw64",
+  "repository": "https://github.com/ebu/libbw64",
+  "version": "0.10.0",
+  "commit": "d3dae5c74deada286994c8a4c2a03edd82d65589",
+  "archive_url": "https://codeload.github.com/ebu/libbw64/tar.gz/d3dae5c74deada286994c8a4c2a03edd82d65589",
+  "archive_sha256": "ecd233219c3ade2f55b1ccb7eb28f08c21bd896476b0208b8e4ed7d8fb6a7e89",
+  "archive_root": "libbw64-d3dae5c74deada286994c8a4c2a03edd82d65589",
+  "build_variant": "ooa-bounded-reader-v1",
+  "patches_sha256": {
+    "bounded-reader.patch": "c79706148b82b8724b3bfabff7aa9babb52233c6497540facd17ff59ddfb738c"
+  },
+  "license": "Apache-2.0",
+  "license_files": [
+    "LICENSE"
+  ]
+}

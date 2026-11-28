@@ -1,0 +1,957 @@
+diff --git a/include/bw64/chunks.hpp b/include/bw64/chunks.hpp
+--- a/include/bw64/chunks.hpp
++++ b/include/bw64/chunks.hpp
+@@ -267,6 +267,7 @@
+     void write(std::ostream& stream) const override { stream << data_; }
+ 
+     const std::string& data() const { return data_; }
++    std::string takeData() { return std::move(data_); }
+ 
+    private:
+     std::string data_;
+@@ -278,7 +279,8 @@
+   class AudioId {
+    public:
+     AudioId(uint16_t trackIndex, const std::string& uid,
+-            const std::string trackRef, const std::string& packRef) {
++            const std::string trackRef, const std::string& packRef,
++            uint32_t sourceRow = 0) : sourceRow_(sourceRow) {
+       if (uid.size() > 12) {
+         std::stringstream errorString;
+         errorString << "uid \'" << uid << "\' is too long (" << uid.size()
+@@ -316,6 +318,7 @@
+      * @returns Track index of the AudioId
+      */
+     uint16_t trackIndex() const { return trackIndex_; };
++    uint32_t sourceRow() const { return sourceRow_; }
+     /*
+      * @brief audioTrackUID getter
+      *
+@@ -358,6 +361,7 @@
+ 
+    private:
+     uint16_t trackIndex_;
++    uint32_t sourceRow_;
+     char uid_[12];
+     char trackRef_[14];
+     char packRef_[11];
+@@ -370,7 +374,7 @@
+    public:
+     ChnaChunk(){};
+     ChnaChunk(std::initializer_list<AudioId> audioIds) : audioIds_(audioIds){};
+-    ChnaChunk(std::vector<AudioId> audioIds) : audioIds_(audioIds){};
++    ChnaChunk(std::vector<AudioId> audioIds) : audioIds_(std::move(audioIds)){};
+ 
+     uint32_t id() const override { return utils::fourCC("chna"); }
+     uint64_t size() const override {
+@@ -380,7 +384,7 @@
+     /// @brief NumTracks getter
+     uint16_t numTracks() const {
+       std::set<uint16_t> trackIndices;
+-      for (auto audioId : audioIds()) {
++      for (const auto& audioId : audioIds_) {
+         trackIndices.insert(audioId.trackIndex());
+       }
+       return static_cast<uint16_t>(trackIndices.size());
+@@ -391,13 +395,14 @@
+     }
+     /// @brief AudioIds getter
+     std::vector<AudioId> audioIds() const { return audioIds_; }
++    std::vector<AudioId> takeAudioIds() { return std::move(audioIds_); }
+     /// @brief Add AudioId to AudioId table
+     void addAudioId(AudioId id) { audioIds_.push_back(id); }
+ 
+     void write(std::ostream& stream) const override {
+       utils::writeValue(stream, numTracks());
+       utils::writeValue(stream, numUids());
+-      for (auto audioId : audioIds()) {
++      for (const auto& audioId : audioIds_) {
+         audioId.write(stream);
+       }
+     }
+@@ -415,7 +420,7 @@
+     DataSize64Chunk(
+         uint64_t bw64Size = 0, uint64_t dataSize = 0,
+         std::map<uint32_t, uint64_t> table = std::map<uint32_t, uint64_t>())
+-        : bw64Size_(bw64Size), dataSize_(dataSize), table_(table) {
++        : bw64Size_(bw64Size), dataSize_(dataSize), table_(std::move(table)) {
+       dummySize_ = 0;
+     }
+ 
+diff --git a/include/bw64/parser.hpp b/include/bw64/parser.hpp
+--- a/include/bw64/parser.hpp
++++ b/include/bw64/parser.hpp
+@@ -4,10 +4,26 @@
+  * Collection of parser functions, which construct chunk objects from istreams.
+  */
+ #pragma once
++#include <algorithm>
++#include <bitset>
+ #include "chunks.hpp"
+ #include "utils.hpp"
+ 
+ namespace bw64 {
++
++  enum class ReadErrorKind { corrupt, unsupported, resource, io };
++
++  class ReadError : public std::runtime_error {
++   public:
++    static constexpr uint64_t unknownPosition = (std::numeric_limits<uint64_t>::max)();
++
++    ReadError(ReadErrorKind kind, const std::string& message,
++              uint64_t position = unknownPosition)
++        : std::runtime_error(message), kind(kind), position(position) {}
++
++    ReadErrorKind kind;
++    uint64_t position;
++  };
+ 
+   ///@brief Parse ExtraData from input stream
+   inline std::shared_ptr<ExtraData> parseExtraData(std::istream& stream) {
+@@ -26,7 +42,7 @@
+ 
+   /// @brief Parse FormatInfoChunk from input stream
+   inline std::shared_ptr<FormatInfoChunk> parseFormatInfoChunk(
+-      std::istream& stream, uint32_t id, uint64_t size) {
++      std::istream& stream, uint32_t id, uint64_t size, bool strictPcm = false) {
+     if (id != utils::fourCC("fmt ")) {
+       std::stringstream errorString;
+       errorString << "chunkId != 'fmt '";
+@@ -55,7 +71,7 @@
+     if (size >= 18) {
+       utils::readValue(stream, cbSize);
+ 
+-      if (size != 18 + cbSize) {
++      if (size != 18u + cbSize) {
+         throw std::runtime_error("fmt chunk is not as specified in cbSize");
+       }
+     } else {
+@@ -72,23 +88,46 @@
+             "WAVE_FORMAT_PCM fmt chunk should not have extra data");
+       }
+     } else if (formatTag == 0xfffe) {
+-      if (cbSize != 22) {
++      constexpr uint16_t extensibleSize = 22;
++      if (cbSize < extensibleSize || (!strictPcm && cbSize > extensibleSize)) {
+         std::stringstream errorString;
+-        errorString << "WAVE_FORMAT_EXTENSIBLE fmt chunk must have 22 bytes of "
+-                       "extra data, but has "
+-                    << cbSize;
++        errorString << "WAVE_FORMAT_EXTENSIBLE fmt chunk must have "
++                    << (strictPcm ? "at least " : "") << extensibleSize
++                    << " bytes of extra data, but has " << cbSize;
+         throw std::runtime_error(errorString.str());
+       }
+ 
+       extraData = parseExtraData(stream);
+ 
+-      if (extraData->subFormat() != 1) {
+-        throw std::runtime_error("subformat unsupported");
++      const std::string pcmGuidTail("\x00\x00\x00\x00\x10\x00\x80"
++                                   "\x00\x00\xaa\x00\x38\x9b\x71", 14);
++      if (extraData->subFormat() != 1 ||
++          (strictPcm && extraData->subFormatString() != pcmGuidTail)) {
++        throw ReadError(ReadErrorKind::unsupported, "WAVE extensible subtype is not PCM");
++      }
++      if (strictPcm) {
++        if (extraData->validBitsPerSample() == 0 ||
++            extraData->validBitsPerSample() > bitsPerSample) {
++          throw std::runtime_error("invalid WAVE extensible valid bit depth");
++        }
++        if (extraData->validBitsPerSample() != bitsPerSample) {
++          throw ReadError(ReadErrorKind::unsupported,
++                          "WAVE extensible valid bits must fill the PCM word");
++        }
++      }
++      if (cbSize > extensibleSize) {
++        stream.seekg(cbSize - extensibleSize, std::ios::cur);
++        if (!stream.good())
++          throw std::runtime_error("file error while seeking past WAVE format extension");
+       }
+     } else {
+       std::stringstream errorString;
+       errorString << "format unsupported: " << formatTag;
+-      throw std::runtime_error(errorString.str());
++      throw ReadError(ReadErrorKind::unsupported, errorString.str());
++    }
++
++    if (bitsPerSample != 16 && bitsPerSample != 24 && bitsPerSample != 32) {
++      throw ReadError(ReadErrorKind::unsupported, "unsupported PCM word depth");
+     }
+ 
+     auto formatInfoChunk = std::make_shared<FormatInfoChunk>(
+@@ -120,41 +159,54 @@
+       errorString << "chunkId != 'axml'";
+       throw std::runtime_error(errorString.str());
+     }
+-    std::string data(size, 0);
+-    // since c++11, std::string[0] returns a valid reference to a null byte for
+-    // size==0
+-    utils::readChunk(stream, &data[0], size);
++    if (size > std::string().max_size() ||
++        size > static_cast<uint64_t>((std::numeric_limits<std::streamsize>::max)())) {
++      throw ReadError(ReadErrorKind::resource, "AXML exceeds addressable storage");
++    }
++    std::string data(static_cast<size_t>(size), 0);
++    utils::readChunk(stream, &data[0], data.size());
+     return std::make_shared<AxmlChunk>(std::move(data));
+   }
+ 
+   ///@brief Parse AudioId from input stream
+-  inline AudioId parseAudioId(std::istream& stream) {
++  inline AudioId parseAudioId(std::istream& stream, uint32_t row = 0,
++                              bool validateUnused = false) {
+     uint16_t trackIndex;
+     char uid[12];
+     char trackRef[14];
+     char packRef[11];
++    char pad;
+ 
+     utils::readValue(stream, trackIndex);
+     utils::readValue(stream, uid);
+     utils::readValue(stream, trackRef);
+     utils::readValue(stream, packRef);
+-    stream.seekg(1, std::ios::cur);  // skip padding
+-    if (!stream.good())
+-      throw std::runtime_error("file error while seeking past audioId padding");
++    utils::readValue(stream, pad);
++
++    if (validateUnused && trackIndex == 0) {
++      const auto allZero = [](const char* begin, const char* end) {
++        return std::all_of(begin, end, [](char byte) { return byte == 0; });
++      };
++      if (pad != 0 || !allZero(uid, uid + sizeof(uid)) ||
++          !allZero(trackRef, trackRef + sizeof(trackRef)) ||
++          !allZero(packRef, packRef + sizeof(packRef))) {
++        throw std::runtime_error("nonzero bytes in an unused CHNA slot");
++      }
++    }
+ 
+     return AudioId(trackIndex, std::string(uid, 12), std::string(trackRef, 14),
+-                   std::string(packRef, 11));
++                   std::string(packRef, 11), row);
+   }
+ 
+   ///@brief Parse ChnaChunk from input stream
+-  inline std::shared_ptr<ChnaChunk> parseChnaChunk(std::istream& stream,
+-                                                   uint32_t id, uint64_t size) {
++  inline std::shared_ptr<ChnaChunk> parseChnaChunk(
++      std::istream& stream, uint32_t id, uint64_t size,
++      uint32_t maxSlots = (std::numeric_limits<uint32_t>::max)(),
++      bool validateCapacity = false) {
+     if (id != utils::fourCC("chna")) {
+-      std::stringstream errorString;
+-      errorString << "chunkId != 'chna'";
+-      throw std::runtime_error(errorString.str());
+-    }
+-    if (size < 4) {
++      throw std::runtime_error("chunkId != 'chna'");
++    }
++    if (size < 4 || (validateCapacity && (size - 4) % 40 != 0)) {
+       throw std::runtime_error("illegal chna chunk size");
+     }
+ 
+@@ -162,28 +214,41 @@
+     uint16_t numTracks;
+     utils::readValue(stream, numTracks);
+     utils::readValue(stream, numUids);
+-    auto chnaChunk = std::make_shared<ChnaChunk>();
+-    for (int i = 0; i < numUids; ++i) {
+-      auto audioId = parseAudioId(stream);
+-      chnaChunk->addAudioId(audioId);
+-    }
+-
+-    if (chnaChunk->numUids() != numUids) {
+-      std::stringstream errorString;
+-      errorString << "numUids != '" << chnaChunk->numUids() << "'";
+-      throw std::runtime_error(errorString.str());
+-    }
+-    if (chnaChunk->numTracks() != numTracks) {
+-      std::stringstream errorString;
+-      errorString << "numTracks != '" << chnaChunk->numTracks() << "'";
+-      throw std::runtime_error(errorString.str());
+-    }
+-    return chnaChunk;
++    const uint64_t capacity = (size - 4) / 40;
++    if (numUids > capacity || (validateCapacity && numTracks > numUids)) {
++      throw std::runtime_error("CHNA counts exceed slot capacity");
++    }
++    const uint64_t numSlots = validateCapacity ? capacity : numUids;
++    if (numSlots > maxSlots) {
++      throw ReadError(ReadErrorKind::resource, "CHNA slot budget exceeded");
++    }
++
++    std::vector<AudioId> audioIds;
++    audioIds.reserve(numUids);
++    std::bitset<65536> referencedTracks;
++    for (uint32_t row = 0; row < numSlots; ++row) {
++      auto audioId = parseAudioId(stream, row, validateCapacity);
++      if (validateCapacity && audioId.trackIndex() == 0) {
++        continue;
++      }
++      if (audioIds.size() == numUids) {
++        throw std::runtime_error("more active CHNA slots than numUIDs");
++      }
++      referencedTracks.set(audioId.trackIndex());
++      audioIds.push_back(std::move(audioId));
++    }
++    if (audioIds.size() != numUids || referencedTracks.count() != numTracks) {
++      throw std::runtime_error("CHNA counts differ from occupied slots and referenced tracks");
++    }
++    return std::make_shared<ChnaChunk>(std::move(audioIds));
+   }
+ 
+   /// @brief Construct DataSize64Chunk from input stream
+   inline std::shared_ptr<DataSize64Chunk> parseDataSize64Chunk(
+-      std::istream& stream, uint32_t id, uint64_t size) {
++      std::istream& stream, uint32_t id, uint64_t size,
++      uint32_t maxEntries = (std::numeric_limits<uint32_t>::max)(),
++      bool validateEntries = false, uint64_t minRiffSize = 0,
++      uint64_t maxRiffSize = (std::numeric_limits<uint64_t>::max)()) {
+     if (id != utils::fourCC("ds64")) {
+       std::stringstream errorString;
+       errorString << "chunkId != 'ds64'";
+@@ -203,6 +268,9 @@
+     uint64_t dataSize;
+     uint64_t dummySize;
+     utils::readValue(stream, bw64Size);
++    if (bw64Size < minRiffSize || bw64Size > maxRiffSize) {
++      throw std::runtime_error("ds64 RIFF size does not contain the first chunk or fit the stream");
++    }
+     utils::readValue(stream, dataSize);
+     utils::readValue(stream, dummySize);
+     utils::readValue(stream, tableLength);
+@@ -210,6 +278,10 @@
+     const uint64_t minSize = headerLength + tableLength * tableEntryLength;
+     if (size < minSize) {
+       throw std::runtime_error("ds64 chunk too short to hold table entries");
++    }
++
++    if (tableLength > maxEntries) {
++      throw ReadError(ReadErrorKind::resource, "ds64 table budget exceeded");
+     }
+ 
+     std::map<uint32_t, uint64_t> table;
+@@ -218,14 +290,23 @@
+       uint64_t size;
+       utils::readValue(stream, id);
+       utils::readValue(stream, size);
+-      table[id] = size;
++      if (validateEntries) {
++        if (id == utils::fourCC("data") || id == utils::fourCC("ds64")) {
++          throw std::runtime_error("invalid ds64 table chunk identifier");
++        }
++        if (!table.emplace(id, size).second) {
++          throw std::runtime_error("duplicate ds64 table chunk identifier");
++        }
++      } else {
++        table[id] = size;
++      }
+     }
+     // skip junk data
+     stream.seekg(size - minSize, std::ios::cur);
+     if (!stream.good())
+       throw std::runtime_error("file error while seeking past ds64 chunk");
+ 
+-    return std::make_shared<DataSize64Chunk>(bw64Size, dataSize, table);
++    return std::make_shared<DataSize64Chunk>(bw64Size, dataSize, std::move(table));
+   }
+ 
+   inline std::shared_ptr<DataChunk> parseDataChunk(std::istream& /* stream */,
+diff --git a/include/bw64/reader.hpp b/include/bw64/reader.hpp
+--- a/include/bw64/reader.hpp
++++ b/include/bw64/reader.hpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <fstream>
+ #include <memory>
++#include <set>
+ #include <sstream>
+ #include <stdexcept>
+ #include <stdint.h>
+@@ -16,6 +17,15 @@
+ #include <iostream>
+ 
+ namespace bw64 {
++
++  /// Limits for the seekable PCM/AXML/CHNA reader. Unused payloads are skipped.
++  struct ReaderLimits {
++    uint64_t maxAxmlBytes = (std::numeric_limits<uint64_t>::max)();
++    uint32_t maxChnaSlots = (std::numeric_limits<uint32_t>::max)();
++    uint32_t maxDs64Entries = (std::numeric_limits<uint32_t>::max)();
++    size_t maxChunks = (std::numeric_limits<size_t>::max)();
++    size_t maxPcmBytes = (std::numeric_limits<size_t>::max)();
++  };
+ 
+   /**
+    * @brief Representation of a BW64 file
+@@ -38,65 +48,33 @@
+      * @note For convenience, you might consider using the `readFile` helper
+      * function.
+      */
+-    Bw64Reader(const char* filename) {
+-      fileStream_.open(filename, std::fstream::in | std::fstream::binary);
++    Bw64Reader(const char* filename)
++        : fileStream_(filename, std::ios::in | std::ios::binary),
++          stream_(fileStream_) {
+       if (!fileStream_.is_open()) {
+         std::stringstream errorString;
+         errorString << "Could not open file: " << filename;
+         throw std::runtime_error(errorString.str());
+       }
+-      readRiffChunk();
+-      if (fileFormat_ == utils::fourCC("BW64") ||
+-          fileFormat_ == utils::fourCC("RF64")) {
+-        auto chunkHeader = parseHeader();
+-        if (chunkHeader.id != utils::fourCC("ds64")) {
+-          throw std::runtime_error(
+-              "mandatory ds64 chunk for BW64 or RF64 file not found");
+-        }
+-        auto ds64Chunk =
+-            parseDataSize64Chunk(fileStream_, chunkHeader.id, chunkHeader.size);
+-        chunks_.push_back(ds64Chunk);
+-        chunkHeaders_.push_back(chunkHeader);
+-      }
+-      parseChunkHeaders();
+-      for (auto chunkHeader : chunkHeaders_) {
+-        if (chunkHeader.id != utils::fourCC("ds64")) {
+-          auto chunk = parseChunk(fileStream_, chunkHeader);
+-          chunks_.push_back(chunk);
+-        }
+-      }
+-
+-      auto fmtChunk = formatChunk();
+-      if (!fmtChunk) {
+-        throw std::runtime_error("mandatory fmt chunk not found");
+-      }
+-      channelCount_ = fmtChunk->channelCount();
+-      formatTag_ = fmtChunk->formatTag();
+-      sampleRate_ = fmtChunk->sampleRate();
+-      bitsPerSample_ = fmtChunk->bitsPerSample();
+-
+-      if (!dataChunk())
+-        throw std::runtime_error("mandatory data chunk not found");
+-
+-      seek(0);
+-    }
+-
+-    /// close the file
+-    ///
+-    /// It is recommended to call this before the destructor, to handle
+-    /// exceptions.
++      initialize();
++    }
++
++    /// Read selected chunks from a borrowed seekable stream, starting at byte 0.
++    Bw64Reader(std::istream& stream, ReaderLimits limits)
++        : stream_(stream), limits_(limits), bounded_(true) {
++      initialize();
++    }
++
++    /// Close the owned file, if any. Borrowed streams stay open.
+     void close() {
+       if (!fileStream_.is_open()) return;
+-
++      fileStream_.clear();
+       fileStream_.close();
+-
+-      if (!fileStream_.good())
++      if (fileStream_.fail())
+         throw std::runtime_error("file error detected when closing");
+     }
+ 
+-    /// destructor; this will close the file if it has not already been done,
+-    /// but it is recommended to call close() first to handle exceptions
+-    ~Bw64Reader() { close(); }
++    ~Bw64Reader() noexcept = default;
+ 
+     /// @brief Get file format (RIFF, BW64 or RF64)
+     uint32_t fileFormat() const { return fileFormat_; }
+@@ -110,15 +88,10 @@
+     uint32_t sampleRate() const { return sampleRate_; };
+     /// @brief Get bit depth
+     uint16_t bitDepth() const { return bitsPerSample_; };
+-    /// @brief Get number of frames
+-    uint64_t numberOfFrames() const {
+-      return dataChunk()->size() / blockAlignment();
+-    }
+-    /// @brief Get block alignment
+-    uint16_t blockAlignment() const {
+-      return utils::safeCast<uint16_t>(static_cast<uint32_t>(channels()) *
+-                                       bitDepth() / 8);
+-    }
++    /// @brief Get number of complete frames
++    uint64_t numberOfFrames() const { return frameCount_; }
++    /// @brief Get block alignment in bytes
++    uint16_t blockAlignment() const { return blockAlignment_; }
+ 
+     template <typename ChunkType>
+     std::vector<std::shared_ptr<ChunkType>> chunksWithId(
+@@ -215,39 +188,32 @@
+       }
+     }
+ 
+-    /**
+-     * @brief Seek a frame position in the DataChunk
+-     */
++    uint64_t chunkPosition(uint32_t id) const { return getChunkHeader(id).position; }
++
++    /// Seek a frame position with the original clamping behavior.
+     void seek(int32_t offset, std::ios_base::seekdir way = std::ios::beg) {
+-      auto numberOfFramesInt = utils::safeCast<int64_t>(numberOfFrames());
+-
+-      // where to seek relative to according to way
+-      int64_t startFrame = 0;
++      uint64_t base = 0;
+       if (way == std::ios::cur) {
+-        startFrame = tell();
+-      } else if (way == std::ios::beg) {
+-        startFrame = 0;
++        base = tell();
+       } else if (way == std::ios::end) {
+-        startFrame = numberOfFramesInt;
+-      }
+-
+-      // requested frame number, clamped to a frame within the data chunk
+-      int64_t frame = startFrame + offset;
+-      if (frame < 0)
+-        frame = 0;
+-      else if (frame > numberOfFramesInt)
+-        frame = numberOfFramesInt;
+-
+-      // the position in the file of the frame
+-      const int64_t dataStartPos =
+-          getChunkHeader(utils::fourCC("data")).position + 8;
+-      const int64_t framePos =
+-          dataStartPos + frame * static_cast<int64_t>(blockAlignment());
+-
+-      fileStream_.seekg(framePos);
+-
+-      if (!fileStream_.good())
+-        throw std::runtime_error("file error while seeking");
++        base = numberOfFrames();
++      }
++
++      if (offset < 0) {
++        const auto distance = static_cast<uint64_t>(-static_cast<int64_t>(offset));
++        seekFrame(base - (std::min)(base, distance));
++      } else {
++        seekFrame(base + (std::min)(numberOfFrames() - base,
++                                   static_cast<uint64_t>(offset)));
++      }
++    }
++
++    /// Seek using an absolute 64-bit frame position, including EOF.
++    void seekFrame(uint64_t frame) {
++      if (frame > numberOfFrames()) throw std::out_of_range("PCM seek past EOF");
++      // The validated data extent proves the product and sum fit streamoff.
++      seekTo(dataStart_ + frame * blockAlignment());
++      cursor_ = frame;
+     }
+ 
+     /**
+@@ -261,49 +227,163 @@
+     template <typename T, typename std::enable_if<
+                               std::is_floating_point<T>::value, int>::type = 0>
+     uint64_t read(T* outBuffer, uint64_t frames) {
+-      if (tell() + frames > numberOfFrames()) {
+-        frames = numberOfFrames() - tell();
+-      }
+-
++      const auto byteLimit = (std::min)(limits_.maxPcmBytes,
++          static_cast<size_t>((std::numeric_limits<std::streamsize>::max)()));
++      frames = (std::min)(frames, numberOfFrames() - tell());
++      frames = (std::min)(frames, static_cast<uint64_t>(byteLimit / blockAlignment()));
++
++      const uint64_t position = dataStart_ + cursor_ * blockAlignment();
++      if (!stream_.good()) {
++        throw ReadError(ReadErrorKind::io, "PCM stream needs a successful seek", position);
++      }
+       if (frames) {
+-        rawDataBuffer_.resize(frames * blockAlignment());
+-        fileStream_.read(rawDataBuffer_.data(), frames * blockAlignment());
+-        if (fileStream_.eof())
+-          throw std::runtime_error("file ended while reading frames");
+-        if (!fileStream_.good())
+-          throw std::runtime_error("file error while reading frames");
+-
+-        utils::decodePcmSamples(rawDataBuffer_.data(), outBuffer,
++        const auto bytes = static_cast<size_t>(frames * blockAlignment());
++        if (bytes > rawDataCapacity_) {
++          const auto grown = rawDataCapacity_ +
++              (std::min)(rawDataCapacity_, byteLimit - rawDataCapacity_);
++          const auto capacity = (std::max)(grown, bytes);
++          rawDataBuffer_.reset();
++          rawDataCapacity_ = 0;
++          rawDataBuffer_.reset(new char[capacity]);
++          rawDataCapacity_ = capacity;
++        }
++        at(position, [&] {
++          utils::readChunk(stream_, rawDataBuffer_.get(), bytes);
++        });
++        utils::decodePcmSamples(rawDataBuffer_.get(), outBuffer,
+                                 frames * channels(), bitDepth());
+-      }
+-
++        cursor_ += frames;
++      }
+       return frames;
+     }
+ 
+-    /**
+-     * @brief Tell the current frame position of the dataChunk
+-     *
+-     * @returns current frame position of the dataChunk
+-     */
+-    uint64_t tell() {
+-      return ((uint64_t)fileStream_.tellg() -
+-              getChunkHeader(utils::fourCC("data")).position - 8u) /
+-             formatChunk()->blockAlignment();
+-    }
+-
+-    /**
+-     * @brief Check if end of data is reached
+-     *
+-     * @returns `true` if end of data is reached and otherwise `false`
+-     */
+-    bool eof() { return tell() == numberOfFrames(); }
++    /// The logical frame cursor advances only after a successful read or seek.
++    uint64_t tell() const { return cursor_; }
++
++    /// @brief Check if end of data is reached
++    bool eof() const { return tell() == numberOfFrames(); }
+ 
+    private:
++    template <typename Function>
++    auto at(uint64_t position, Function function) -> decltype(function()) {
++      try {
++        return function();
++      } catch (const ReadError& error) {
++        if (error.position != ReadError::unknownPosition) throw;
++        throw ReadError(error.kind, error.what(), position);
++      } catch (const std::runtime_error& error) {
++        throw ReadError(stream_.good() ? ReadErrorKind::corrupt : ReadErrorKind::io,
++                        error.what(), position);
++      }
++    }
++
++    void seekTo(uint64_t position) {
++      stream_.clear();
++      stream_.seekg(static_cast<std::streamoff>(position), std::ios::beg);
++      if (!stream_.good()) {
++        throw ReadError(ReadErrorKind::io, "could not seek in WAVE stream", position);
++      }
++    }
++
++    uint64_t riffEnd(uint64_t riffSize) const {
++      if (riffSize < 4 || riffSize > physicalEnd_ - 8) {
++        throw ReadError(ReadErrorKind::corrupt, "RIFF extent exceeds stream or WAVE header", 0);
++      }
++      return riffSize + 8;
++    }
++
++    void appendHeader(const ChunkHeader& header) {
++      if (chunkHeaders_.size() == limits_.maxChunks) {
++        throw ReadError(ReadErrorKind::resource, "chunk header budget exceeded", header.position);
++      }
++      chunkHeaders_.push_back(header);
++    }
++
++    void initialize() {
++      stream_.clear();
++      stream_.seekg(0, std::ios::end);
++      const std::streamoff end = stream_.tellg();
++      if (end < 0 || !stream_.good()) {
++        throw ReadError(ReadErrorKind::io, "could not measure seekable WAVE stream");
++      }
++      physicalEnd_ = static_cast<uint64_t>(end);
++      if (physicalEnd_ < 12) {
++        throw ReadError(ReadErrorKind::corrupt, "truncated RIFF/WAVE header", 0);
++      }
++
++      seekTo(0);
++      at(0, [&] { readRiffChunk(); });
++      const bool extended = fileFormat_ == utils::fourCC("BW64") ||
++                            fileFormat_ == utils::fourCC("RF64");
++      if (bounded_ && !extended && fileSize_ == UINT32_MAX) {
++        throw ReadError(ReadErrorKind::corrupt, "RIFF size sentinel requires BW64 or RF64", 0);
++      }
++      // The legacy filename reader keeps scanning the physical file. The
++      // bounded mode honors the declared form, even when extra bytes follow.
++      uint64_t endOfRiff = !bounded_ || fileSize_ == UINT32_MAX
++                              ? physicalEnd_ : riffEnd(fileSize_);
++      uint64_t firstHeader = 12;
++      if (extended) {
++        auto header = parseHeader(firstHeader, endOfRiff);
++        if (header.id != utils::fourCC("ds64")) {
++          throw ReadError(ReadErrorKind::corrupt, "BW64/RF64 requires a first ds64 chunk",
++                          firstHeader);
++        }
++        firstHeader = nextHeader(header, endOfRiff);
++        appendHeader(header);
++        const bool replacesRiffSize = bounded_ && fileSize_ == UINT32_MAX;
++        const auto minRiffSize = replacesRiffSize ? firstHeader - 8u : 0u;
++        const auto maxRiffSize = replacesRiffSize
++            ? physicalEnd_ - 8u : (std::numeric_limits<uint64_t>::max)();
++        ds64_ = at(header.position, [&] {
++          return parseDataSize64Chunk(stream_, header.id, header.size,
++                                      limits_.maxDs64Entries, bounded_,
++                                      minRiffSize, maxRiffSize);
++        });
++        if (replacesRiffSize) endOfRiff = ds64_->bw64Size() + 8u;
++        chunks_.push_back(ds64_);
++      }
++
++      parseChunkHeaders(firstHeader, endOfRiff);
++      for (const auto& header : chunkHeaders_) {
++        if (header.id == utils::fourCC("ds64")) continue;
++        auto parsed = at(header.position, [&] { return materialize(header); });
++        if (parsed) chunks_.push_back(std::move(parsed));
++      }
++
++      auto fmtChunk = formatChunk();
++      if (!fmtChunk) {
++        throw ReadError(ReadErrorKind::corrupt, "mandatory fmt chunk not found");
++      }
++      auto pcmChunk = dataChunk();
++      if (!pcmChunk) {
++        throw ReadError(ReadErrorKind::corrupt, "mandatory data chunk not found");
++      }
++
++      channelCount_ = fmtChunk->channelCount();
++      formatTag_ = fmtChunk->formatTag();
++      sampleRate_ = fmtChunk->sampleRate();
++      bitsPerSample_ = fmtChunk->bitsPerSample();
++      blockAlignment_ = fmtChunk->blockAlignment();
++      const auto dataHeader = getChunkHeader(utils::fourCC("data"));
++      dataStart_ = dataHeader.position + 8u;
++      frameCount_ = pcmChunk->size() / blockAlignment();
++      if (bounded_ && pcmChunk->size() % blockAlignment() != 0) {
++        throw ReadError(ReadErrorKind::corrupt, "data chunk ends in a partial PCM frame",
++                        dataHeader.position);
++      }
++      if (blockAlignment() > limits_.maxPcmBytes) {
++        throw ReadError(ReadErrorKind::resource, "PCM byte budget cannot hold one frame",
++                        dataHeader.position);
++      }
++      seekFrame(0);
++    }
++
+     void readRiffChunk() {
+       uint32_t riffType;
+-      utils::readValue(fileStream_, fileFormat_);
+-      utils::readValue(fileStream_, fileSize_);
+-      utils::readValue(fileStream_, riffType);
++      utils::readValue(stream_, fileFormat_);
++      utils::readValue(stream_, fileSize_);
++      utils::readValue(stream_, riffType);
+ 
+       if (fileFormat_ != utils::fourCC("RIFF") &&
+           fileFormat_ != utils::fourCC("BW64") &&
+@@ -315,7 +395,7 @@
+       }
+     }
+ 
+-    ChunkHeader getChunkHeader(uint32_t id) {
++    ChunkHeader getChunkHeader(uint32_t id) const {
+       auto foundHeader = std::find_if(
+           chunkHeaders_.begin(), chunkHeaders_.end(),
+           [id](const ChunkHeader header) { return header.id == id; });
+@@ -327,64 +407,103 @@
+       throw std::runtime_error(errorMsg.str());
+     }
+ 
+-    ChunkHeader parseHeader() {
+-      uint32_t chunkId;
+-      uint32_t chunkSize;
+-      uint64_t position = fileStream_.tellg();
+-      utils::readValue(fileStream_, chunkId);
+-      utils::readValue(fileStream_, chunkSize);
+-      uint64_t chunkSize64 = getChunkSize64(chunkId, chunkSize);
+-      return ChunkHeader(chunkId, chunkSize64, position);
+-    }
+-
+-    uint64_t getChunkSize64(uint32_t id, uint64_t chunkSize) {
+-      if (ds64Chunk()) {
+-        if (id == utils::fourCC("BW64") || id == utils::fourCC("RF64")) {
+-          return ds64Chunk()->bw64Size();
++    ChunkHeader parseHeader(uint64_t position, uint64_t end) {
++      if (position > end || end - position < 8) {
++        throw ReadError(ReadErrorKind::corrupt, "incomplete chunk header", position);
++      }
++
++      seekTo(position);
++      return at(position, [&] {
++        uint32_t chunkId;
++        uint32_t chunkSize;
++        utils::readValue(stream_, chunkId);
++        utils::readValue(stream_, chunkSize);
++        return ChunkHeader(chunkId, resolveSize(chunkId, chunkSize, position), position);
++      });
++    }
++
++    uint64_t resolveSize(uint32_t id, uint32_t size, uint64_t position) {
++      if (size != UINT32_MAX) return size;
++      if (ds64_) {
++        if (id == utils::fourCC("data")) return ds64_->dataSize();
++        if (ds64_->hasChunkSize(id) &&
++            (!bounded_ || usedSizeEntries_.insert(id).second)) {
++          return ds64_->getChunkSize(id);
+         }
+-        if (id == utils::fourCC("data")) {
+-          return ds64Chunk()->dataSize();
++      }
++      throw ReadError(ReadErrorKind::corrupt, "chunk size sentinel has no unique ds64 size",
++                      position);
++    }
++
++    uint64_t nextHeader(const ChunkHeader& header, uint64_t end) const {
++      const uint64_t payload = header.position + 8u;
++      if (payload > end || header.size > end - payload ||
++          (header.size == end - payload && header.size % 2 != 0)) {
++        throw ReadError(ReadErrorKind::corrupt, "chunk or pad exceeds RIFF extent",
++                        header.position);
++      }
++      return payload + header.size + header.size % 2;
++    }
++
++    void parseChunkHeaders(uint64_t position, uint64_t end) {
++      std::set<uint32_t> essential;
++      while (position < end) {
++        if (!bounded_ && end - position < 8) break;
++        const auto header = parseHeader(position, end);
++        position = nextHeader(header, end);
++
++        if (bounded_ && header.id == utils::fourCC("ds64")) {
++          throw ReadError(ReadErrorKind::corrupt, "unexpected ds64 chunk", header.position);
+         }
+-        if (ds64Chunk()->hasChunkSize(id)) {
+-          return ds64Chunk()->getChunkSize(id);
++        if (bounded_ && (header.id == utils::fourCC("fmt ") ||
++                         header.id == utils::fourCC("data") ||
++                         header.id == utils::fourCC("chna") ||
++                         header.id == utils::fourCC("axml") ||
++                         header.id == utils::fourCC("bxml") ||
++                         header.id == utils::fourCC("sxml")) &&
++            !essential.insert(header.id).second) {
++          throw ReadError(ReadErrorKind::corrupt, "duplicate WAVE chunk", header.position);
+         }
+-      }
+-      return chunkSize;
+-    }
+-
+-    void parseChunkHeaders() {
+-      // get the absolute end of the file
+-      const std::streamoff start = fileStream_.tellg();
+-      fileStream_.seekg(0, std::ios::end);
+-      const std::streamoff end = fileStream_.tellg();
+-      fileStream_.seekg(start, std::ios::beg);
+-
+-      const std::streamoff header_size = 8;
+-
+-      while (fileStream_.tellg() + header_size <= end) {
+-        auto chunkHeader = parseHeader();
+-
+-        // determine chunk size, skipping a padding byte
+-        std::streamoff chunk_size =
+-            utils::safeCast<std::streamoff>(chunkHeader.size);
+-        if (chunk_size % 2 != 0)
+-          chunk_size = utils::safeAdd<std::streamoff>(chunk_size, 1);
+-
+-        std::streamoff chunk_end =
+-            utils::safeAdd<std::streamoff>(fileStream_.tellg(), chunk_size);
+-
+-        if (chunk_end > end)
+-          throw std::runtime_error("chunk ends after end of file");
+-
+-        fileStream_.seekg(chunk_size, std::ios::cur);
+-        if (!fileStream_.good())
+-          throw std::runtime_error("file error while seeking past chunk");
+-
+-        chunkHeaders_.push_back(chunkHeader);
+-      }
++
++        appendHeader(header);
++      }
++    }
++
++    std::shared_ptr<Chunk> materialize(const ChunkHeader& header) {
++      if (!bounded_) return parseChunk(stream_, header);
++
++      if (header.id == utils::fourCC("fmt ")) {
++        seekTo(header.position + 8);
++        return parseFormatInfoChunk(stream_, header.id, header.size, true);
++      }
++      if (header.id == utils::fourCC("data")) {
++        return parseDataChunk(stream_, header.id, header.size);
++      }
++      if (header.id == utils::fourCC("axml")) {
++        if (header.size > limits_.maxAxmlBytes) {
++          throw ReadError(ReadErrorKind::resource, "AXML byte budget exceeded");
++        }
++        seekTo(header.position + 8);
++        return parseAxmlChunk(stream_, header.id, header.size);
++      }
++      if (header.id == utils::fourCC("chna")) {
++        seekTo(header.position + 8);
++        return parseChnaChunk(stream_, header.id, header.size, limits_.maxChnaSlots, true);
++      }
++      return nullptr;
+     }
+ 
+     std::ifstream fileStream_;
++    std::istream& stream_;
++    ReaderLimits limits_;
++    bool bounded_ = false;
++    std::shared_ptr<DataSize64Chunk> ds64_;
++    std::set<uint32_t> usedSizeEntries_;
++    uint64_t physicalEnd_ = 0;
++    uint64_t dataStart_ = 0;
++    uint64_t frameCount_ = 0;
++    uint64_t cursor_ = 0;
++    uint16_t blockAlignment_ = 0;
+     uint32_t fileFormat_;
+     uint32_t fileSize_;
+     uint16_t channelCount_;
+@@ -392,7 +511,8 @@
+     uint16_t formatTag_;
+     uint16_t bitsPerSample_;
+ 
+-    std::vector<char> rawDataBuffer_;
++    std::unique_ptr<char[]> rawDataBuffer_;
++    size_t rawDataCapacity_ = 0;
+     std::vector<std::shared_ptr<Chunk>> chunks_;
+     std::vector<ChunkHeader> chunkHeaders_;
+   };
+diff --git a/include/bw64/utils.hpp b/include/bw64/utils.hpp
+--- a/include/bw64/utils.hpp
++++ b/include/bw64/utils.hpp
+@@ -134,19 +134,15 @@
+       static_assert(sizeof(IntT) >= bytes, "IntT must be larger than bytes");
+       constexpr int bits = bytes * 8;
+ 
+-      // when converting from a char to an int, sign extension occurs and the
+-      // high bit is replicated to the high bytes
+-      //
+-      // we don't want this for the low bytes (since the high bit of these is
+-      // not a sign bit), but we do for the high byte. for example when reading
+-      // 24 bits into an int32, the high byte needs to be filled with the sign
+-      // bit
+-      //
+-      // an explicit cast to IntT is used because int can technically be 16 bits
+-      IntT value = 0;
+-      for (size_t i = 0; i < (bytes - 1); i++)
+-        value |= (static_cast<IntT>(buffer[i]) & 0xff) << (i * 8);
+-      value |= static_cast<IntT>(buffer[bytes - 1]) << ((bytes - 1) * 8);
++      // Assemble the little-endian word independent of host char signedness.
++      uint32_t word = 0;
++      for (size_t i = 0; i < bytes; ++i) {
++        word |= static_cast<uint32_t>(static_cast<unsigned char>(buffer[i]))
++                << (i * 8);
++      }
++      constexpr int64_t range = int64_t{1} << bits;
++      const auto value = static_cast<IntT>(static_cast<int64_t>(word) -
++                                           ((word >= range / 2) ? range : 0));
+ 
+       constexpr T scale_inv = T{1} / scaleFactor<T, bits>();
+ 
