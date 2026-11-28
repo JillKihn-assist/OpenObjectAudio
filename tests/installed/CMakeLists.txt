@@ -24,3 +24,13 @@ add_test(NAME ooa.installed_c_api
 add_test(NAME ooa.installed_c_api_ffi
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_ffi.py" "$<TARGET_FILE:OOA::ooa>"
 )
+
+# The installed Python package with the installed library and, when present, CLI.
+set(OOA_TEST_FIXTURE "" CACHE FILEPATH "Optional build-tree ooa_cli_fixture that generates multi-programme inputs")
+set(ooa_python_args --library "$<TARGET_FILE:OOA::ooa>" --python-dir "${OpenObjectAudio_PYTHON_DIR}")
+if(OOA_TEST_FIXTURE)
+    list(APPEND ooa_python_args --fixture "${OOA_TEST_FIXTURE}")
+endif()
+add_test(NAME ooa.installed_python
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../python_wrapper_tests.py" ${ooa_python_args}
+)
