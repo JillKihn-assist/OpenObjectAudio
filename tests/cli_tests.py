@@ -22,6 +22,38 @@ def words(*items):
     return struct.pack(">" + "I" * len(items), *items)
 
 
+def programme_groups(payload):
+    """Split authored independent E-AC-3 frames at each substream-zero syncframe."""
+    groups = []
+    offset = 0
+    while offset < len(payload):
+        sync, header = struct.unpack_from(">HH", payload, offset)
+        end = offset + 2 * ((header & 0x7ff) + 1)
+        assert sync == 0x0b77 and end <= len(payload)
+        if (header >> 11) & 7 == 0:
+            groups.append([])
+        groups[-1].append(payload[offset:end])
+        offset = end
+    return groups
+
+
+def ec3_specific_box(samples):
+    """Describe authored 48 kHz independent E-AC-3 streams without dependents."""
+    groups = [group for sample in samples for group in programme_groups(sample)]
+    peak_kbps = 0
+    for group in groups:
+        blocks = (1, 2, 3, 6)[(group[0][4] >> 4) & 3]
+        peak_kbps = max(peak_kbps, sum(map(len, group)) * 8 * 48 // (blocks * 256))
+    first_group = groups[0]
+    substreams = bytearray()
+    for frame in first_group:
+        fscod = frame[4] >> 6
+        bsid = frame[5] >> 3
+        acmod_and_lfe = frame[4] & 0x0f
+        substreams.extend((fscod << 6 | bsid << 1, acmod_and_lfe, 0))
+    return box("dec3", struct.pack(">H", peak_kbps << 3 | (len(first_group) - 1)) + substreams)
+
+
 def mp4(payload, skip, extent, faststart=False):
     """Two equal-sized six-block samples, with a one-entry track edit at 48 kHz."""
     half = len(payload) // 2
@@ -44,8 +76,9 @@ def mp4_tracks(tracks, faststart=False, *, itun_smpb=None):
     mvhd = full("mvhd", words(0, 0, 48000, extent, 65536) + b"\x01\x00" + bytes(10)
                 + matrix + bytes(24) + words(len(tracks) + 1))
     hdlr = full("hdlr", words(0) + b"soun" + bytes(12) + b"audio\0")
-    entry = bytes(6) + b"\x00\x01" + bytes(8) + struct.pack(">HHII", 1, 16, 0, 48000 << 16)
-    stsd = full("stsd", words(1) + box("ec-3", entry + box("dec3", bytes.fromhex("0180200200"))))
+    entry = bytes(6) + b"\x00\x01" + bytes(8) + struct.pack(">HHII", 2, 16, 0, 48000 << 16)
+    descriptions = [full("stsd", words(1) + box("ec-3", entry + ec3_specific_box(samples)))
+                    for samples, _, _, _ in tracks]
     metadata = b""
     if itun_smpb is not None:
         custom = box("----", full("mean", b"com.apple.iTunes") + full("name", b"iTunSMPB")
@@ -65,7 +98,7 @@ def mp4_tracks(tracks, faststart=False, *, itun_smpb=None):
             stsc = full("stsc", words(1, 1, 1, 1))
             stsz = full("stsz", words(0, len(samples), *(len(sample) for sample in samples)))
             stco = full("stco", words(len(samples), *(first_chunk + offset for offset in offsets[index])))
-            stbl = box("stbl", stsd + stts + stsc + stsz + stco)
+            stbl = box("stbl", descriptions[index] + stts + stsc + stsz + stco)
             dref = full("dref", words(1) + box("url ", words(1)))
             minf = box("minf", full("smhd", words(0)) + box("dinf", dref) + stbl)
             track_boxes.append(box("trak", tkhd + edits + box("mdia", mdhd + hdlr + minf)))
@@ -155,6 +188,221 @@ class FileConsumerTests(unittest.TestCase):
 
     def catalog(self, path):
         return [json.loads(row) for row in self.run_cli("tracks", path).stdout.splitlines()]
+
+    def programmes(self):
+        path = self.work / "programmes.ec3"
+        subprocess.run([fixture, "programmes", path], check=True)
+        return path, programme_groups(path.read_bytes())
+
+    def inspect(self, path, *args):
+        return [json.loads(row) for row in self.run_cli("inspect", path, *args).stdout.splitlines()]
+
+    def assert_programme(self, rows, programme, *, stream=0):
+        self.assertEqual((rows[0]["stream"], rows[0]["programme"]), (stream, programme))
+        for kind in ("configuration", "frame"):
+            identity = [(r["presentation_source_id"], r["presentation_id"])
+                        for r in rows if r["type"] == kind]
+            self.assertTrue(identity)
+            self.assertEqual(set(identity), {(programme, programme + 1)})
+
+    def assert_missing_programme(self, result, *, au, sample):
+        diagnostic, = (json.loads(row) for row in result.stderr.splitlines() if row.startswith(b"{"))
+        self.assertEqual((diagnostic["status"], diagnostic["au"], diagnostic["sample"]), (-4, au, sample))
+
+    def test_raw_programmes_select_distinct_pcm_and_source_offsets(self):
+        path, groups = self.programmes()
+        primary = self.work / "primary-only.ec3"
+        primary.write_bytes(b"".join(group[0] for group in groups))
+        reference = self.work / "primary-only.wav"
+        self.run_cli("decode", primary, "--base", "-o", reference)
+        expected = memoryview(wav_payload(reference)).cast("f")
+        self.assertGreater(max(map(abs, expected)), 0.01)
+        for programme, scale in ((None, 1), (0, 1), (1, 4), (7, 8)):
+            with self.subTest(programme=programme):
+                args = () if programme is None else ("--programme", programme)
+                wav = self.work / f"programme-{programme}.wav"
+                self.run_cli("decode", path, *args, "--base", "-o", wav)
+                self.assert_wave(wav, 1, 3072)
+                pcm = memoryview(wav_payload(wav)).cast("f")
+                self.assertEqual(list(pcm), [scale * p for p in expected])
+
+                selected = programme or 0
+                rows = self.inspect(path, *args)
+                self.assert_programme(rows, selected)
+                self.assert_programme(self.rows(wav), selected)
+                frames = [r for r in rows if r["type"] == "frame"]
+                self.assertEqual([r["au"] for r in frames], [0, 0, 0, 1, 1, 1])
+                self.assertEqual([r["start_sample"] for r in frames], [0, 256, 768, 1536, 1792, 2304])
+                offsets = []
+                offset = 0
+                for group in groups:
+                    offsets.append(offset + sum(map(len, group[:selected])))
+                    offset += sum(map(len, group))
+                self.assertEqual([r["source_byte"] for r in frames], offsets)
+                config, = (r for r in rows if r["type"] == "configuration")
+                self.assertEqual(config["source_byte"], offsets[0])
+
+    def test_mp4_track_and_programme_keep_edit_and_group_clock(self):
+        path, groups = self.programmes()
+        reference = self.work / "raw.wav"
+        self.run_cli("decode", path, "--programme", 1, "--base", "-o", reference)
+        source = wav_payload(reference)
+        sizes = [sum(map(len, group[:2])) for group in groups]
+        samples = [b"".join(frame for group in units for frame in group[:2])
+                   for units in (groups[:3], groups[3:])]
+        other = self.raw.read_bytes()
+        half = len(other) // 2
+        track = samples, 43, 2517, 96000
+        container = self.work / "programmes.mp4"
+        container.write_bytes(mp4_tracks([track, ([other[:half], other[half:]], 127, 2441, 48000)]))
+        self.assertEqual([r["stream"] for r in self.catalog(container)], [0, 1])
+        wav = container.with_suffix(".wav")
+        self.run_cli("decode", container, "--stream", 0, "--programme", 1, "--base", "-o", wav)
+        self.assert_wave(wav, 1, 2517)
+        self.assertEqual(wav_payload(wav), source[43 * 4:(43 + 2517) * 4])
+        rows = self.rows(wav)
+        self.assert_programme(rows, 1, stream=0)
+        self.assertEqual(rows[0]["time_base"], [1, 96000])
+        packets = [r for r in rows if r["type"] == "packet"]
+        self.assertEqual([r["pts"]["ticks"] for r in packets], [-86, 2986])
+        self.assertEqual([r["skip_samples"] for r in packets], [43, 0])
+        self.assertEqual([r["sample_count"] for r in packets], [1536, 1536])
+        frames = [r for r in rows if r["type"] == "frame"]
+        offsets = []
+        for index, packet in enumerate(packets):
+            for i in range(index * 3, index * 3 + 3):
+                offsets.append(packet["file_position"] + sum(sizes[index * 3:i]) + len(groups[i][0]))
+        self.assertEqual([r["source_byte"] for r in frames], offsets)
+        for index, frame in enumerate(frames):
+            self.assertEqual(frame["source_pts"], packets[index // 3]["pts"])
+            time = frame["pts"]
+            self.assertEqual(Fraction(time["ticks"] * time["num"], time["den"]),
+                             Fraction(frame["start_sample"] - 43, 48000))
+        config, = (r for r in rows if r["type"] == "configuration")
+        self.assertEqual((config["source_byte"], config["pts"]), (offsets[0], packets[0]["pts"]))
+        error = self.run_cli("inspect", container, "--stream", 1, "--programme", 1, ok=False)
+        self.assert_missing_programme(error, au=0, sample=0)
+
+    def test_matroska_nonfirst_programme_keeps_pts_and_discards_padding_once(self):
+        path, groups = self.programmes()
+        reference = self.work / "raw.wav"
+        self.run_cli("decode", path, "--programme", 1, "--base", "-o", reference)
+        source = wav_payload(reference)
+        payload = [b"".join(group[:2]) for group in groups]
+        ticks = [0, 5, 23, 39, 44, 55]
+        padding = [0, -1_000_000, 0, 0, 0, 2_000_000]
+        container = self.work / "programmes.mka"
+        container.write_bytes(matroska(zip(ticks, payload, padding)))
+        wav = container.with_suffix(".wav")
+        self.run_cli("decode", container, "--programme", 1, "--base", "-o", wav)
+        self.assert_wave(wav, 1, 3072 - 48 - 96)
+        self.assertEqual(wav_payload(wav), source[:256 * 4] + source[304 * 4:(3072 - 96) * 4])
+        rows = self.rows(wav)
+        self.assert_programme(rows, 1)
+        packets = [r for r in rows if r["type"] == "packet"]
+        self.assertEqual([r["sample_count"] for r in packets], [256, 512, 768] * 2)
+        self.assertEqual([r["skip_samples"] for r in packets], [0, 48, 0, 0, 0, 0])
+        self.assertEqual([r["discard_padding"] for r in packets], [0, 0, 0, 0, 0, 96])
+        frames = [r for r in rows if r["type"] == "frame"]
+        offsets = [sum(map(len, payload[:i])) + len(group[0]) for i, group in enumerate(groups)]
+        times = [{"ticks": 125 + t, "num": 1, "den": 1000} for t in ticks]
+        self.assertEqual([r["source_byte"] for r in frames], offsets)
+        self.assertEqual([r["pts"] for r in frames], times)
+        self.assertEqual([r["source_pts"] for r in frames], times)
+
+    def test_selected_programme_scene_and_native_render(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        if not caps["features"]["oamd_render"] or not caps["features"]["joc"]:
+            self.skipTest("native JOC rendering unavailable")
+        room = Path(__file__).with_name("c_api_room.ec3")
+        selected = self.work / "room-id1.ec3"
+        subprocess.run([fixture, "programme-scene", selected, room], check=True)
+        selected_data = selected.read_bytes()
+        cores = []
+        for mode in ("donor", "native"):
+            core = self.work / f"{mode}.ec3"
+            subprocess.run([fixture, mode, core], check=True)
+            data = core.read_bytes()
+            cores.append(data[:len(data) // 4])
+        main, alternate = (self.work / f"room-{i}.ec3" for i in range(2))
+        for path, core in zip((main, alternate), cores):
+            path.write_bytes(core + selected_data)
+
+        unselected, = (r for r in self.inspect(main) if r["type"] == "frame")
+        self.assertFalse(unselected["joc_decoded"])
+        self.assertFalse(unselected["oamd_decoded"])
+        alternate_primary, = (r for r in self.inspect(alternate) if r["type"] == "frame")
+        self.assertTrue(alternate_primary["joc_decoded"] and alternate_primary["oamd_decoded"])
+        rows = self.inspect(main, "--programme", 1)
+        self.assert_programme(rows, 1)
+        frame, = (r for r in rows if r["type"] == "frame")
+        self.assertTrue(frame["joc_decoded"] and frame["oamd_decoded"])
+        for key in ("source_byte", "inspect_joc_source", "inspect_oamd_source"):
+            offset = frame[key] if key == "source_byte" else frame[key]["source_byte_offset"]
+            self.assertEqual(offset, len(cores[0]))
+
+        for command, args, channels in (("decode", ("--scene",), 2), ("render", ("--target", "5.1"), 6)):
+            with self.subTest(command=command):
+                outputs = []
+                for path in (main, alternate):
+                    wav = self.work / f"{command}-{path.stem}.wav"
+                    self.run_cli(command, path, "--programme", 1, *args, "-o", wav)
+                    self.assert_wave(wav, channels, 2688)
+                    rows = self.rows(wav)
+                    self.assert_programme(rows, 1)
+                    frames = [r for r in rows if r["type"] == "frame"]
+                    self.assertEqual([r["filter_tail"] for r in frames], [False, True])
+                    self.assertTrue(all(r["signals_reconstructed"] and r["scene_bound"] for r in frames))
+                    if command == "render":
+                        self.assertEqual([r["render"]["native_profile"] for r in frames], [1, 1])
+                    pcm = wav_payload(wav)
+                    samples = memoryview(pcm).cast("f")
+                    # The room source places its two objects at the surround pair.
+                    for ch in (0, 1) if channels == 2 else (4, 5):
+                        self.assertGreater(max(map(abs, samples[ch::channels])), 0.01)
+                    outputs.append(pcm)
+                self.assertEqual(outputs[0], outputs[1])
+
+    def test_missing_programme_rolls_back_after_a_valid_access_unit(self):
+        path, groups = self.programmes()
+        wav = self.work / "selected.wav"
+        sidecar = self.work / "selected.wav.jsonl"
+        self.run_cli("decode", path, "--programme", 1, "--base", "-o", wav)
+        before = wav.read_bytes(), sidecar.read_bytes()
+        complete = b"".join(frame for group in groups[:3] for frame in group)
+        path.write_bytes(complete + b"".join(group[0] for group in groups[3:]))
+        result = self.run_cli("inspect", path, "--programme", 1, ok=False)
+        self.assert_missing_programme(result, au=1, sample=1536)
+        frames = [r for r in map(json.loads, result.stdout.splitlines()) if r["type"] == "frame"]
+        self.assertEqual([r["au"] for r in frames], [0, 0, 0])
+
+        absent = self.work / "absent.wav"
+        directory = set(self.work.iterdir())
+        for output, args in ((absent, ()), (wav, ("--overwrite",))):
+            result = self.run_cli("decode", path, "--programme", 1, "--base", "-o", output, *args, ok=False)
+            self.assert_missing_programme(result, au=1, sample=1536)
+            self.assertEqual((wav.read_bytes(), sidecar.read_bytes()), before)
+            self.assertEqual(set(self.work.iterdir()), directory)
+
+    def test_invalid_programmes_are_rejected_before_media_io(self):
+        missing = self.work / "does-not-exist.ec3"
+        wav = self.work / "existing.wav"
+        sidecar = self.work / "existing.wav.jsonl"
+        self.run_cli("decode", self.raw, "--base", "-o", wav)
+        before = wav.read_bytes(), sidecar.read_bytes()
+        directory = set(self.work.iterdir())
+        for selection in ((-1,), (8,), ("999999999999999999999",), ("1.5",), ("five",), (1, 1), (1, 0)):
+            with self.subTest(selection=selection):
+                args = [arg for n in selection for arg in ("--programme", n)]
+                result = self.run_cli("decode", missing, "--base", "-o", wav, "--overwrite", *args, ok=False)
+                self.assertIn(b"programme", result.stderr)
+                self.assertNotIn(b"does-not-exist", result.stderr)
+                self.assertEqual((wav.read_bytes(), sidecar.read_bytes()), before)
+                self.assertEqual(set(self.work.iterdir()), directory)
+        for command in (("tracks", self.raw), ("capabilities",)):
+            result = self.run_cli(*command, "--programme", 0, ok=False)
+            self.assertIn(b"programme", result.stderr)
+            self.assertFalse(result.stdout)
 
     def assert_selected_decode(self, container, single, index, count, *, explicit=True):
         wav = self.work / f"{container.stem}-{index}.wav"

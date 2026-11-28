@@ -21,6 +21,7 @@ using json::value;
 struct Options {
     std::string command, input, output, target;
     std::optional<unsigned> stream;
+    uint32_t programme{};
     std::optional<uint32_t> native_profile;
     bool scene{}, base{}, overwrite{};
 };
@@ -35,10 +36,13 @@ const std::map<std::string, uint32_t> native_profiles{
 void usage() {
     std::cout << "ooa capabilities\n"
                  "ooa tracks INPUT\n"
-                 "ooa inspect INPUT [--stream N] [--output REPORT.jsonl] [--overwrite]\n"
-                 "ooa decode INPUT [--stream N] (--base | --scene) --output FILE.wav [--overwrite]\n"
-                 "ooa render INPUT [--stream N] --target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2} "
-                 "[--base | --native-profile {s420-s448-v2,ooa-room-v1}] --output FILE.wav [--overwrite]\n";
+                 "ooa inspect INPUT [--stream N] [--programme N] [--output REPORT.jsonl] [--overwrite]\n"
+                 "ooa decode INPUT [--stream N] [--programme N] (--base | --scene) --output FILE.wav [--overwrite]\n"
+                 "ooa render INPUT [--stream N] [--programme N] "
+                 "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2} "
+                 "[--base | --native-profile {s420-s448-v2,ooa-room-v1}] --output FILE.wav [--overwrite]\n"
+                 "--stream N selects the container stream by index.\n"
+                 "--programme N selects an independent E-AC-3 programme within that stream (0-7, default 0).\n";
 }
 Options parse(int argc, char **argv) {
     Options o;
@@ -52,6 +56,7 @@ Options parse(int argc, char **argv) {
         flags.add_options()("input", po::value(&o.input)->required(), "local input file");
     if (consume) {
         flags.add_options()("stream", po::value<int>(), "zero-based container stream index")(
+            "programme", po::value<int>(), "independent E-AC-3 programme ID (0-7, default 0)")(
             "output,o", po::value(&o.output), "output path")(
             "overwrite", po::bool_switch(&o.overwrite), "replace existing output");
     }
@@ -74,6 +79,11 @@ Options parse(int argc, char **argv) {
         const int index = vars["stream"].as<int>();
         if (index < 0) throw po::error("--stream must be a non-negative stream index");
         o.stream = static_cast<unsigned>(index);
+    }
+    if (vars.count("programme")) {
+        const int id = vars["programme"].as<int>();
+        if (id < 0 || id > 7) throw po::error("--programme must be an integer from 0 to 7");
+        o.programme = static_cast<uint32_t>(id);
     }
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
@@ -229,6 +239,7 @@ class Consumer {
         cfg.epoch = epoch_;
         cfg.intent = inspect_ ? OOA_INSPECT : (options.base ? OOA_BASE_AUDIO : OOA_COMPLETE_SCENE);
         cfg.input_mode = input_.mov() ? OOA_ACCESS_UNIT : OOA_BYTE_STREAM;
+        cfg.presentation_source_id = options.programme;
         cfg.clip_policy = OOA_CLIP_ENCODED_DOWNMIX;
         ooa_decoder *decoder = nullptr;
         require(api_.decoder_create(&cfg, &decoder), "decoder_create");
@@ -238,6 +249,7 @@ class Consumer {
              {{"type", "input"},
               {"format", input_.format()},
               {"stream", s.index},
+              {"programme", options.programme},
               {"intent", cfg.intent},
               {"mode", cfg.input_mode},
               {"byte_coordinates",

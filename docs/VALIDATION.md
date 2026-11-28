@@ -120,6 +120,16 @@ E-AC-3 后端的自写八节目 AU 使用可辨识的直写 mantissa 信号。�
 
 2026-11-28，macOS arm64 Release、ASan/UBSan 与 Linux arm64 Release 的完整构建各通过 30 项 CTest，各安装 SDK 通过 2 项 C11／ctypes 消费测试。上述五份真实素材在新 macOS SDK 中以默认 ID 0、`ooa-room-v1`、5.1.4 渲染，WAVE 文件与节目选择改动前的冻结 SDK 输出逐字节相同。多节目功能的输入来自自写合成素材，真实多节目编码兼容仍需扩展语料。
 
+## 文件工具的节目选择
+
+`inspect`、`decode` 和 `render` 的 `--programme` 使用自写八节目短时间组验证：默认与显式 ID 0 一致，ID 1 和 7 的完整 PCM 对应预定幅度，源字节位置与各节目同步帧一致。双轨 MP4 的实际 `dec3` 描述与两个节目匹配，选轨和节目 ID 独立组合；96 kHz 容器时间基下，裁剪后的 PCM 与所选裸流的预期切片逐字节一致。Matroska 的独立、未使用 lacing 的块验证短组 PTS 跳变与首尾裁剪。所选原生 JOC 场景同时验证对象 PCM 和 5.1 渲染，并替换未选节目的音频及元数据，确认所选结果保持一致。
+
+无效参数在媒体 I/O 前失败；节目在后续 AU 缺席时保留此前发布的输出文件，暂存文件被回收。stdout 检查输出保留错误发生前已经交付的记录。完整 CLI 套件为 26 项行为测试。
+
+### Matroska 已知裁剪缺陷
+
+固定 FFmpeg 9.0.2 解复用器会把一个 laced Block 的 DiscardPadding 交付给其中每个包，当前 CLI 按包应用该值。一个 Block 内打包两个各含 1536 样本的 AU、声明一次 ±1 ms 裁剪时，48 kHz 下应输出 3024 个样本，实际输出 2976 个样本。该组合需要按 Block 作用域修正裁剪；上述 Matroska 通过记录限定为未使用 lacing 的块。
+
 ## 离线manifest工具
 
 `tools/corpus_manifest.py`仅读取本地文件，使用Python标准库逐块计算SHA-256。`record`生成单资产manifest，多个记录可合并到同一`assets`数组；`verify`核对必需追溯字段、实际长度与哈希。许可文本和授权判断由登记者提供；`matched`仅表示文件身份一致。

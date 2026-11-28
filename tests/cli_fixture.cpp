@@ -8,7 +8,31 @@ extern "C" {
 #include <cstddef>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string_view>
+
+static void write_frame(std::ostream &out, const std::vector<uint8_t> &bytes) {
+    out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+}
+
+static void set_programme(std::vector<uint8_t> &bytes, unsigned id) {
+    eac3_fixture::write(bytes, 18, 3, id);
+    eac3_fixture::update_crc(bytes);
+}
+
+static void write_programmes(std::ostream &out) {
+    // Equal coding and timing, with a distinct first mantissa in each programme.
+    constexpr std::array mantissas{2048u, 8192u, 9216u, 10240u, 11264u, 12288u, 13312u, 16384u};
+    const std::array<std::optional<uint8_t>, 2> extra{};
+    for (auto blocks : {1, 2, 3, 1, 2, 3}) {
+        for (std::size_t i = 0; i < mantissas.size(); ++i) {
+            auto frame = eac3_fixture::channel_frame(1, false, mantissas[i], false, {}, {},
+                                                      {std::span(extra).first(blocks - 1)});
+            set_programme(frame, i);
+            write_frame(out, frame);
+        }
+    }
+}
 
 static void write_motion(std::ostream &output) {
     ooa_api_v1 api{};
@@ -69,8 +93,20 @@ static void write_marker_prefixes(std::ostream &output) {
 }
 
 int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    const auto mode = std::string_view(argv[1]);
+    if (mode == "programme-scene") {
+        if (argc != 4) return 2;
+        std::ifstream source(argv[3], std::ios::binary);
+        std::vector<uint8_t> scene{std::istreambuf_iterator<char>(source), {}};
+        if (scene.empty()) return 1;
+        set_programme(scene, 1);
+        std::ofstream out(argv[2], std::ios::binary);
+        write_frame(out, scene);
+        return out ? 0 : 1;
+    }
     if (argc != 3) return 2;
-    if (std::string_view(argv[1]) == "wave") {
+    if (mode == "wave") {
         AVFormatContext *input = nullptr;
         if (avformat_open_input(&input, argv[2], nullptr, nullptr) < 0) return 1;
         if (input->nb_streams != 1 || input->streams[0]->codecpar->codec_id != AV_CODEC_ID_PCM_F32LE) return 1;
@@ -89,7 +125,6 @@ int main(int argc, char **argv) {
         avformat_close_input(&input);
         return status == AVERROR_EOF ? 0 : 1;
     }
-    const auto mode = std::string_view(argv[1]);
     if (mode.starts_with("signed-")) {
         const int channels = std::stoi(std::string(mode.substr(7)));
         std::vector<std::vector<float>> samples(channels, std::vector<float>(11));
@@ -110,6 +145,8 @@ int main(int argc, char **argv) {
         write_motion(out);
     } else if (mode == "marker-prefixes") {
         write_marker_prefixes(out);
+    } else if (mode == "programmes") {
+        write_programmes(out);
     } else if (mode == "native") {
         auto paired = eac3_fixture::mono_with_joc_oamd();
         eac3_fixture::write(paired, 6013 + 12, 8, (5 << 5) | 17);

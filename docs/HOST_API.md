@@ -77,7 +77,7 @@ ooa inspect input.ec3 --output report.jsonl
 ooa decode input.ec3 --base --output base.wav
 ooa decode input.ec3 --scene --output signals.wav
 ooa render input.ec3 --target 5.1.4 --native-profile ooa-room-v1 --output rendered.wav
-ooa render input.mkv --stream 2 --target 5.1.4 --native-profile ooa-room-v1 --output selected.wav
+ooa render input.mkv --stream 2 --programme 1 --target 5.1.4 --native-profile ooa-room-v1 --output selected.wav
 ```
 
 原生渲染目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`，其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围。
@@ -88,7 +88,9 @@ ooa render input.mkv --stream 2 --target 5.1.4 --native-profile ooa-room-v1 --ou
 
 输入记录中的 `initial_padding` 保留解复用器的原始头字段。packet 记录中的 `skip_samples` 和 `discard_padding` 使用实际 PCM 样本单位；当前固定 MOV 解复用器为顺序读取的 AC-3/E-AC-3 交付编辑列表的 leading 值时，以媒体 tick 计数，消费端按所选轨的时间基和采样率换算。其他已交付的样本单位保持原值。
 
-容器的流索引和 E-AC-3 音轨内部的独立节目 ID 各有含义。`--stream` 只选择容器音轨；文件 CLI 在该轨内采用默认节目 ID 0。C API 宿主通过 `presentation_source_id` 选择轨内 ID `0…7`。
+`inspect`、`decode`、`render` 使用 `--programme N` 选择音轨内的 E-AC-3 独立节目，范围为 `0…7`，默认 `0`。`--stream` 选择容器音轨，两项可同时指定；例如 `--stream 2 --programme 1` 表示第三条容器流中的独立节目 ID 1。`tracks` 目录列出容器流，轨内节目的存在性由解码时的完整 AU 确认。
+
+输入 JSONL 的 `programme` 记录请求的原生 ID，配置和帧记录保留实际节目身份。所选节目缺席时返回解码诊断；文件输出沿用事务暂存，失败时保留既有目标文件。C API 宿主使用对应的 `presentation_source_id`。
 
 音频输出配有 `FILE.wav.jsonl`，记录输入包、原生与有效属性、信号和扬声器身份、配置、源时间与实际导出切片。配置记录在确认成功后写入，epoch 与该配置的帧一致。配置变化产生带 config ID 的后续 WAVE。标准 WAVE mask 无法完整表达的输出通过 sidecar 保留身份与顺序。
 
