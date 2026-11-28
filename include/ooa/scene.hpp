@@ -5,7 +5,6 @@
 
 namespace ooa {
 
-// Internal C++ prototype; the public scene contract and ABI remain in design.
 // Object IDs identify tracks in this scene, independently of PCM channel indices
 // and of any authoring stem identity. A format adapter establishes that binding.
 struct ObjectState {
@@ -49,11 +48,11 @@ struct SceneValidation {
 
 // Setup/worker validation. Each track binds exactly one distinct PCM channel.
 // Extra PCM channels may belong to beds; an empty scene carries no objects.
-SceneValidation validate_scene(const ObjectScene& scene, std::size_t pcm_channels) noexcept;
+OOA_CPP_PUBLIC SceneValidation validate_scene(const ObjectScene& scene, std::size_t pcm_channels) noexcept;
 
 // The track must belong to a validated, unchanged scene. Allocation-free O(log N).
 // Linear Cartesian motion and linear amplitude interpolation; gaps yield nullopt.
 // These are OOA scene semantics, separate from ADM's loudspeaker-gain ramps.
-std::optional<ObjectState> sample_object(const ObjectTrack& track, std::int64_t frame) noexcept;
+OOA_CPP_PUBLIC std::optional<ObjectState> sample_object(const ObjectTrack& track, std::int64_t frame) noexcept;
 
 } // namespace ooa

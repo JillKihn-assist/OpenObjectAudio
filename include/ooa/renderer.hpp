@@ -35,25 +35,25 @@ struct RendererSetup {
 // consists of the frame's bound elements. Native sidecar blobs remain opaque.
 class EarRenderer final {
 public:
-    [[nodiscard]] static RendererSetup create(SpeakerLayout target, std::uint32_t sample_rate,
-                                               std::uint64_t epoch);
-    ~EarRenderer();
+    [[nodiscard]] static OOA_CPP_PUBLIC RendererSetup create(SpeakerLayout target, std::uint32_t sample_rate,
+        std::uint64_t epoch);
+    OOA_CPP_PUBLIC ~EarRenderer();
 
     // Any valid target admits identity-matched DirectSpeakers. Polar point
     // objects require a qualified role set and measured unit response at each
     // installed speaker direction. An uncovered source direction can still
     // return unsupported_object_layout for that frame.
-    [[nodiscard]] bool supports_objects() const noexcept;
+    [[nodiscard]] OOA_CPP_PUBLIC bool supports_objects() const noexcept;
     // Qualified target for ADM DirectSpeakers. Source metadata and fallback
     // direction are checked when processing each element.
-    [[nodiscard]] bool supports_adm_direct_speakers() const noexcept;
+    [[nodiscard]] OOA_CPP_PUBLIC bool supports_adm_direct_speakers() const noexcept;
     // Renders the entire media interval, including codec preroll and padding.
     // An error returns no audio and preserves the next accepted sample position.
-    [[nodiscard]] RenderResult process(const SceneFrame& frame);
+    [[nodiscard]] OOA_CPP_PUBLIC RenderResult process(const SceneFrame& frame);
     static constexpr std::uint32_t latency_samples = 0;
     // The direct path has no tail. drain() immediately marks end of output.
     void drain() noexcept { drained_ = true; }
-    void reset(std::uint64_t new_epoch) noexcept;
+    OOA_CPP_PUBLIC void reset(std::uint64_t new_epoch) noexcept;
 
 private:
     struct ObjectPanner;

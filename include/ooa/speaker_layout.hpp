@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "ooa/cpp_export.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -24,11 +26,11 @@ struct PolarPosition {
     double distance{1.0};
 };
 
-bool is_valid(CartesianPosition position) noexcept;
-bool is_valid(PolarPosition position) noexcept;
-std::optional<CartesianPosition> to_cartesian(PolarPosition position) noexcept;
+OOA_CPP_PUBLIC bool is_valid(CartesianPosition position) noexcept;
+OOA_CPP_PUBLIC bool is_valid(PolarPosition position) noexcept;
+OOA_CPP_PUBLIC std::optional<CartesianPosition> to_cartesian(PolarPosition position) noexcept;
 // At the origin the canonical result is {0, 0, 0}; at a pole azimuth is zero.
-std::optional<PolarPosition> to_polar(CartesianPosition position) noexcept;
+OOA_CPP_PUBLIC std::optional<PolarPosition> to_polar(CartesianPosition position) noexcept;
 
 enum class SpeakerRole {
     front_left, front_right, centre, lfe,
@@ -65,7 +67,7 @@ enum class LayoutPreset {
     surround_7_1_2_top_side // OOA geometry using U+090/U-090, 10 channels
 };
 
-SpeakerLayout make_layout(LayoutPreset preset);
+OOA_CPP_PUBLIC SpeakerLayout make_layout(LayoutPreset preset);
 
 enum class LayoutError {
     none, empty, invalid_identity, duplicate_identity,
@@ -80,8 +82,8 @@ struct LayoutValidation {
 
 enum class LayoutPurpose { rendering_target, source_description };
 
-LayoutValidation validate_layout(std::span<const Speaker> layout,
-                                 LayoutPurpose purpose = LayoutPurpose::rendering_target) noexcept;
+OOA_CPP_PUBLIC LayoutValidation validate_layout(std::span<const Speaker> layout,
+    LayoutPurpose purpose = LayoutPurpose::rendering_target) noexcept;
 
 enum class MappingError {
     none, invalid_source, invalid_target, channel_count_mismatch,
@@ -99,7 +101,7 @@ struct ChannelPermutation {
 // and directional speaker positions (relative Cartesian tolerance 1e-9).
 // LFE routing uses its identity independently of physical subwoofer placement.
 // Downmixing or rendering onto different geometry belongs to a renderer.
-ChannelPermutation make_channel_permutation(std::span<const Speaker> source,
-                                            std::span<const Speaker> target);
+OOA_CPP_PUBLIC ChannelPermutation make_channel_permutation(std::span<const Speaker> source,
+    std::span<const Speaker> target);
 
 } // namespace ooa

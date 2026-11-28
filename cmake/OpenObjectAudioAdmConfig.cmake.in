@@ -1,0 +1,4 @@
+@PACKAGE_INIT@
+set_and_check(OpenObjectAudioAdm_NOTICES_DIR "@PACKAGE_ooa_adm_notice_dir@")
+include("${CMAKE_CURRENT_LIST_DIR}/OpenObjectAudioAdmTargets.cmake")
+check_required_components(OpenObjectAudioAdm)

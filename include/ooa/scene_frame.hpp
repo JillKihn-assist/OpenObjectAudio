@@ -82,7 +82,7 @@ struct DirectSpeakers {
     std::vector<SignalId> signals; // One signal per speaker in layout order.
     SurroundReference surround_reference{SurroundReference::as_labelled};
 
-    [[nodiscard]] SpeakerRole playback_role(std::size_t channel) const noexcept;
+    [[nodiscard]] OOA_CPP_PUBLIC SpeakerRole playback_role(std::size_t channel) const noexcept;
 };
 
 // One ADM DirectSpeakers channel with constant metadata over the frame.
@@ -143,9 +143,9 @@ class SceneFrame final {
 public:
     // Worker operation. Copies PCM and metadata into independent storage.
     // Allocation errors propagate.
-    [[nodiscard]] static SceneFrameResult create(const SceneFrameData& input);
+    [[nodiscard]] static OOA_CPP_PUBLIC SceneFrameResult create(const SceneFrameData& input);
     [[nodiscard]] const SceneFrameData& data() const noexcept { return data_; }
-    [[nodiscard]] const SignalPlane* plane(SignalId id) const noexcept;
+    [[nodiscard]] OOA_CPP_PUBLIC const SignalPlane* plane(SignalId id) const noexcept;
 private:
     explicit SceneFrame(const SceneFrameData& input) : data_(input) {}
     SceneFrame(const SceneFrame&) = delete;
@@ -154,9 +154,9 @@ private:
 };
 
 // Borrowed from a validated frame, with sample in the frame's half-open interval.
-[[nodiscard]] const ObjectMotion& motion_at(const MonoObject& object, std::int64_t sample) noexcept;
-[[nodiscard]] ObjectState sample_physical(const PhysicalRamp& ramp, std::int64_t sample) noexcept;
+[[nodiscard]] OOA_CPP_PUBLIC const ObjectMotion& motion_at(const MonoObject& object, std::int64_t sample) noexcept;
+[[nodiscard]] OOA_CPP_PUBLIC ObjectState sample_physical(const PhysicalRamp& ramp, std::int64_t sample) noexcept;
 // Interpolate the two endpoint loudspeaker gain vectors of a valid ramp.
-[[nodiscard]] double gain_ramp_fraction(const AdmPolarRamp& ramp, std::int64_t sample) noexcept;
+[[nodiscard]] OOA_CPP_PUBLIC double gain_ramp_fraction(const AdmPolarRamp& ramp, std::int64_t sample) noexcept;
 
 } // namespace ooa
