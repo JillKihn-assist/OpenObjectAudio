@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "ooa/cpp_export.hpp"
+#include "ooa/scene_frame.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <iosfwd>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ooa {
+
+enum class AdmErrorKind {
+    invalid_argument, io, invalid_data, unsupported, resource_limit, missing_programme, ambiguous_binding
+};
+enum class AdmStage { container, xml, binding, timeline, reader };
+
+struct AdmDiagnostic {
+    AdmErrorKind kind;
+    AdmStage stage;
+    std::string message;
+    std::optional<std::string> source;
+    // Byte offsets are relative to the container or AXML payload, according to stage.
+    std::optional<std::uint64_t> byte_offset;
+    std::optional<std::size_t> xml_line;   // One-based.
+    std::optional<std::size_t> xml_column; // Zero-based.
+    std::optional<std::uint32_t> chna_row; // Zero-based.
+};
+
+class OOA_CPP_PUBLIC AdmReaderError final : public std::runtime_error {
+public:
+    explicit AdmReaderError(AdmDiagnostic diagnostic);
+    ~AdmReaderError() noexcept override;
+    [[nodiscard]] const AdmDiagnostic& diagnostic() const noexcept { return diagnostic_; }
+
+private:
+    AdmDiagnostic diagnostic_;
+};
+
+struct AdmReaderLimits {
+    // All capacities are positive and apply to one reader.
+    std::size_t max_axml_bytes = 16 * 1024 * 1024;
+    std::size_t max_xml_expanded_name_bytes = 32 * 1024 * 1024;
+    std::size_t max_xml_nodes = 250'000;
+    std::size_t max_xml_depth = 128;
+    std::size_t max_graph_depth = 128;
+    std::size_t max_expanded_paths = 100'000;
+    std::size_t max_time_digits = 128;
+    std::size_t max_binding_work = 2'000'000;
+    std::size_t max_compiled_blocks = 100'000;
+    std::size_t max_compiled_items = 16'384;
+    std::size_t max_endpoint_checks = 2'000'000;
+    // Variable-length DirectSpeakers metadata expanded for one frame plan.
+    std::size_t max_frame_metadata_bytes = 8 * 1024 * 1024;
+    std::size_t max_container_chunks = 65'536;
+    std::uint32_t max_chna_slots = 65'536;
+    std::uint32_t max_ds64_entries = 4'096;
+    // Requested encoded, interleaved and planar PCM payload for one read.
+    std::size_t max_pcm_bytes_per_read = 1024 * 1024;
+};
+
+struct AdmReaderOptions {
+    std::optional<std::string> programme_id;
+    std::uint64_t epoch{};
+    AdmReaderLimits limits;
+};
+
+struct AdmProgrammeInfo {
+    std::string id, name;
+    std::optional<std::string> start, end; // Original ADM time strings.
+};
+
+struct AdmPathOccurrence {
+    std::string id;
+    std::size_t occurrence{}; // Zero-based among references to this ID from the same parent.
+};
+
+struct AdmElementSource {
+    ElementId element{};
+    SignalId signal{};
+    std::optional<AdmPathOccurrence> content;
+    std::vector<AdmPathOccurrence> object_path;
+    std::vector<std::string> pack_path;
+    std::size_t pack_instance{}, slot{};
+    std::string channel_id;
+    std::optional<std::string> uid; // Absent for an explicitly silent slot.
+    std::optional<std::uint32_t> physical_track; // One-based.
+    std::optional<std::uint32_t> chna_row;       // Zero-based.
+};
+
+struct AdmMetadata {
+    std::uint32_t sample_rate{}, channels{}, bits_per_sample{};
+    std::uint64_t source_frames{}, readable_frames{};
+    std::optional<std::uint64_t> declared_programme_frames;
+    std::optional<std::string> selected_programme;
+    std::vector<AdmProgrammeInfo> programmes;
+    std::optional<unsigned> explicit_version;
+    std::string_view profile = "adm_direct_polar_v1";
+    std::vector<AdmElementSource> elements;
+    // Exact authored AXML. Its shared owner also retains the immutable parse graph.
+    std::shared_ptr<const std::string> axml;
+};
+
+// Experimental matching-compiler/stdlib interface. Serialize calls on one worker.
+// Accepts BW64, RF64 and RIFF PCM with CHNA and either authored AXML or common definitions.
+// Input and request failures use AdmReaderError. Allocation failures propagate.
+class AdmReader final {
+public:
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmReader> open(
+        const std::filesystem::path& path, AdmReaderOptions options = {});
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmReader> open(
+        std::unique_ptr<std::istream> stream, AdmReaderOptions options = {});
+    OOA_CPP_PUBLIC ~AdmReader() noexcept;
+    AdmReader(const AdmReader&) = delete;
+    AdmReader& operator=(const AdmReader&) = delete;
+
+    // A positive request may return fewer frames at a scene boundary or resource limit.
+    // A null frame indicates exact EOF. Delivered frames own their data.
+    [[nodiscard]] OOA_CPP_PUBLIC std::shared_ptr<const SceneFrame> read(std::uint32_t max_frames);
+    // Readable EOF is a legal seek position. Failure preserves logical position and epoch.
+    // A successful seek reestablishes the input cursor after an I/O failure.
+    OOA_CPP_PUBLIC void seek(std::uint64_t sample, std::uint64_t new_epoch);
+    [[nodiscard]] OOA_CPP_PUBLIC std::uint64_t position() const noexcept;
+    [[nodiscard]] OOA_CPP_PUBLIC std::shared_ptr<const AdmMetadata> metadata() const noexcept;
+
+private:
+    struct Impl;
+    explicit AdmReader(std::unique_ptr<Impl> impl) noexcept;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace ooa
