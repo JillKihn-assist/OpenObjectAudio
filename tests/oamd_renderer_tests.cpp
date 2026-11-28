@@ -22,10 +22,12 @@ using Error = OamdRenderError;
 using Role = SpeakerRole;
 using Layout = OamdLayout;
 constexpr auto room_v1 = OamdRenderProfile::ooa_room_v1;
+constexpr std::array profiles{OamdRenderer::profile, room_v1, OamdRenderProfile::ooa_isf_reference_v1};
 constexpr OamdTargetScreen screen{{.20, 0, -.45}, .50, 1.10};
 constexpr std::array presets{Layout::stereo,         Layout::surround_5_1,
                              Layout::surround_7_1,   Layout::surround_5_1_2_top_side,
-                             Layout::surround_5_1_4, Layout::surround_7_1_2_top_side};
+                             Layout::surround_5_1_4, Layout::surround_7_1_2_top_side,
+                             Layout::surround_7_1_4};
 #define CHECK(x)                                                                                             \
     do {                                                                                                     \
         if (!(x)) throw std::runtime_error(std::to_string(__LINE__) + " " #x);                               \
@@ -151,6 +153,29 @@ void target_warp() {
             CHECK(std::ranges::any_of(result.audio->planes.front(), [](float s) { return std::abs(s) > .01f; }));
         }
         CHECK(std::get<OamdTrim>(b->audio_owner->native.elements.at(1).data).warp_mode == 1);
+    }
+}
+
+void surround_7_1_4_trim() {
+    const auto layout = make_oamd_layout(Layout::surround_7_1_4);
+    constexpr double y = 15. / 62;
+    const double amplitude = std::pow(10., -6 * (2 * y) / 20);
+    const double angle = std::numbers::pi * y;
+    std::vector<double> expected(layout.size());
+    expected[0] = amplitude * std::cos(angle);
+    expected[4] = amplitude * std::sin(angle);
+    // Identical left-wall points at Y=15/62, with the warp bit off and on.
+    for (const auto* packet : {"0108540004403e01004002", "0108540004403e01004022"}) {
+        auto native = decode(packet);
+        auto& trim = std::get<OamdTrim>(native.elements.at(1).data);
+        trim.mode = OamdTrimMode::custom;
+        trim.configs.assign(9, {OamdTrimMode::custom});
+        trim.configs[7].surround_db = -12;
+        trim.configs[8].surround_db = -6;
+        Stream stream;
+        stream.submit(native);
+        const auto frame = stream.take(1536);
+        for (const auto profile : profiles) compare_planes(*frame, layout, expected, 0, profile);
     }
 }
 
@@ -287,9 +312,13 @@ void room_overlap() {
     }
 }
 
-void room_interrupted_ramp() {
-    const auto layout = make_oamd_layout(Layout::surround_7_1);
+void room_interrupted_ramp(Layout preset) {
+    const auto layout = make_oamd_layout(preset);
     auto r = renderer(layout, OamdColdStart::silence_until_first_update, room_v1);
+    // The packet sets listener balance to +.5 for 7.1. The same left-wall
+    // source at Y=15/62 uses defaults for 7.1.4 and arrives at Y=1 in both.
+    constexpr double angle = std::numbers::pi * (15. / 62);
+    const bool balanced = preset == Layout::surround_7_1;
     const auto run = [&](unsigned chunk) {
         Stream stream;
         stream.submit(decode("01086c08090c403e0101280fa01000460590bfe0"));
@@ -300,8 +329,10 @@ void room_interrupted_ramp() {
             CHECK(output.audio);
             const auto input = frame->audio.row(0);
             for (std::size_t ch = 0; ch < layout.size(); ++ch) {
-                const double a = layout[ch].role == Role::side_left ? .9286529995722622 :
-                                 layout[ch].role == Role::rear_left ? .37094960086976775 : 0;
+                double a = 0;
+                if (layout[ch].role == Role::front_left && !balanced) a = std::cos(angle);
+                if (layout[ch].role == Role::side_left) a = balanced ? std::cos(angle / 2) : std::sin(angle);
+                if (layout[ch].role == Role::rear_left && balanced) a = std::sin(angle / 2);
                 const double b = layout[ch].role == Role::rear_left ? 1 : 0;
                 for (std::size_t n = 0; n < input.size(); ++n) {
                     const auto t = frame->audio.info().start_sample + static_cast<std::int64_t>(n);
@@ -401,6 +432,7 @@ const std::vector<double> point_gains[] = {
     {0.468545769, 0, 0.229832672, 0, 0.730396879, 0.169491909, 0.406736643, 0},
     {0.468545769, 0, 0.229832672, 0, 0.730396879, 0.169491909, 0.400356989, 0, 0.0717563835, 0},
     {0.468545769, 0, 0.229832672, 0, 0.730396879, 0.169491909, 0, 0, 0.406736643, 0},
+    {0.468545769, 0, 0.229832672, 0, 0.730396879, 0.169491909, 0, 0, 0.400356989, 0, 0.0717563835, 0},
 };
 
 void spatial() {
@@ -802,11 +834,11 @@ void supplied_isf_matrix() {
 }
 
 #ifdef OOA_TEST_ISF_HEADER
-// A.25: 2.x, 5.x, 7.x, 5.x.2, 5.x.4, 7.x.2 for each qualified preset.
-// Rows are in M/U/L/Z order. These six matrices use native output order, excluding LFE.
+// A.25–A.26: 2.x, 5.x, 7.x, 5.x.2, 5.x.4, 7.x.2, 7.x.4 for each qualified preset.
+// Rows are in M/U/L/Z order. The matrices use native output order, excluding LFE.
 void official_isf_render() {
     using namespace etsi_ts103190;
-    constexpr std::size_t modes[]{0, 1, 2, 4, 5, 6};
+    constexpr std::size_t modes[]{0, 1, 2, 4, 5, 6, 7};
     double worst{};
     for (unsigned scene = 0; scene <= isf_packets.size(); ++scene) {
         const bool mixed = scene == isf_packets.size();
@@ -954,7 +986,8 @@ void crossed_endpoint_pcm() {
 double ground_bed_gain(std::size_t slot, bool rear_pair, Role out, Layout layout) {
     constexpr double m = std::numbers::sqrt2 / 2;
     const bool stereo = layout == Layout::stereo;
-    const bool seven = layout == Layout::surround_7_1 || layout == Layout::surround_7_1_2_top_side;
+    const bool seven = layout == Layout::surround_7_1 || layout == Layout::surround_7_1_2_top_side ||
+                       layout == Layout::surround_7_1_4;
     if (slot < 2) return out == (slot == 0 ? Role::front_left : Role::front_right);
     if (slot == 2) return stereo ? m : double(out == Role::centre);
     if (slot == 3) return out == Role::lfe;
@@ -1006,6 +1039,27 @@ void distributed_beds() {
     }
 }
 
+void surround_7_1_4_bed_endpoints() {
+    const auto layout = make_oamd_layout(Layout::surround_7_1_4);
+    // Table 6, configuration 3. Each source is separately excited, including
+    // the LFE bypass and both top-side beds, which each have two sends.
+    const auto native = decode("1e197fc436000221084210842108421084200100");
+    constexpr std::array channels{0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 8u, 9u, 10u, 11u};
+    for (std::size_t slot = 0; slot < channels.size(); ++slot) {
+        Stream stream;
+        stream.submit(native, 0, 0, 0, {}, JocSignalStatus::ok, slot);
+        const auto frame = stream.take(1536);
+        std::vector<double> expected(layout.size());
+        const auto ch = channels[slot];
+        if (slot == 10 || slot == 11) {
+            expected[ch] = expected[ch + 2] = std::numbers::sqrt2 / 2;
+        } else {
+            expected[ch] = 1;
+        }
+        for (const auto profile : profiles) compare_planes(*frame, layout, expected, 0, profile, slot);
+    }
+}
+
 void routing() {
     // One actual LFE followed by two independent JOC rows. Turn the rows into
     // a centre and top-side bed pair; each retains its own signed excitation.
@@ -1036,7 +1090,7 @@ void routing() {
                 if (role == Role::top_side_left) expected = top;
                 if (preset == Layout::surround_5_1 && role == Role::surround_left) expected = top * m;
                 if (preset == Layout::surround_7_1 && role == Role::side_left) expected = top * m;
-                if (preset == Layout::surround_5_1_4 &&
+                if ((preset == Layout::surround_5_1_4 || preset == Layout::surround_7_1_4) &&
                     (role == Role::top_front_left || role == Role::top_rear_left))
                     expected = top * m;
                 CHECK(std::abs(r.audio->planes[ch][n] - expected) < 1e-7);
@@ -1058,17 +1112,20 @@ int main() {
         room_lfe2_endpoint();
         room_points();
         room_overlap();
-        room_interrupted_ramp();
+        room_interrupted_ramp(Layout::surround_7_1);
+        room_interrupted_ramp(Layout::surround_7_1_4);
         supplied_isf_matrix();
 #ifdef OOA_TEST_ISF_HEADER
         official_isf_render();
 #endif
         spatial();
         target_warp();
+        surround_7_1_4_trim();
         routing();
         crossed_endpoint_pcm();
         adjacent_divergence_pcm();
         distributed_beds();
+        surround_7_1_4_bed_endpoints();
         overlapping_controls();
         unknown_coverage_splits();
         anchor_control_overlaps();

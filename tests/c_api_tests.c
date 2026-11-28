@@ -73,6 +73,12 @@ static void test_native_profiles(void) {
     cfg.sample_rate = 48000;
     cfg.profile = OOA_OAMD_PROFILE;
     ooa_renderer* renderer;
+    if (!native) {
+        cfg.layout = OOA_7_1_4;
+        renderer = (void*)1;
+        CHECK(api.renderer_create(&cfg, &renderer) == OOA_UNSUPPORTED && !renderer);
+        cfg.layout = OOA_5_1;
+    }
     q.struct_size = offsetof(ooa_capability_query, native_profile_known);
     cfg.struct_size = offsetof(ooa_render_config, native_profile_known);
     q.native_profile_known = cfg.native_profile_known = 1;
@@ -134,6 +140,105 @@ static void update_eac3_crc(unsigned char* bytes, size_t count) {
     }
     bytes[count - 2] = (unsigned char)(crc >> 8);
     bytes[count - 1] = (unsigned char)crc;
+}
+
+static void test_native_7_1_4_pcm(const ooa_frame* frame, const ooa_frame_info* info,
+                                  const ooa_signal_view* signal) {
+    static const struct {
+        uint32_t role;
+        double azimuth, elevation;
+        double gain;
+    } speakers[] = {
+        /* SR3.1.0.0 to 704, M2. LFE and the four heights have no M2 send. */
+        {OOA_FRONT_LEFT, 30, 0, 0.4477916727},
+        {OOA_FRONT_RIGHT, -30, 0, -0.3872392437},
+        {OOA_CENTRE, 0, 0, -0.05642524758},
+        {OOA_LFE, 0, 0, 0},
+        {OOA_SIDE_LEFT, 90, 0, 0.5337829194},
+        {OOA_SIDE_RIGHT, -90, 0, -0.1509235218},
+        {OOA_REAR_LEFT, 135, 0, 0.6927342562},
+        {OOA_REAR_RIGHT, -135, 0, 0.2103460729},
+        {OOA_TOP_FRONT_LEFT, 30, 30, 0},
+        {OOA_TOP_FRONT_RIGHT, -30, 30, 0},
+        {OOA_TOP_REAR_LEFT, 135, 30, 0},
+        {OOA_TOP_REAR_RIGHT, -135, 30, 0},
+    };
+    enum { channels = sizeof(speakers) / sizeof(speakers[0]), frames = 1536, stride = 2 };
+    ooa_render_config config = INIT(ooa_render_config);
+    config.epoch = info->epoch;
+    config.sample_rate = info->sample_rate;
+    config.layout = OOA_7_1_4;
+    config.profile = OOA_OAMD_PROFILE;
+    const uint32_t profiles[] = {
+        OOA_NATIVE_RENDER_S420_S448_V2, OOA_NATIVE_RENDER_S420_S448_V2, OOA_NATIVE_RENDER_OOA_ROOM_V1,
+        OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1,
+    };
+    float storage[channels][stride * frames], *planes[channels];
+    uint32_t strides[channels];
+    for (uint32_t ch = 0; ch < channels; ++ch) {
+        planes[ch] = storage[ch];
+        strides[ch] = stride;
+    }
+    double worst = 0, peak = 0;
+    for (size_t p = 0; p < sizeof(profiles) / sizeof(profiles[0]); ++p) {
+        config.native_profile_known = p != 0;
+        config.native_profile = profiles[p];
+        ooa_renderer* renderer = NULL;
+        CHECK(api.renderer_create(&config, &renderer) == OOA_OK && renderer);
+        for (uint32_t ch = 0; ch < channels; ++ch) {
+            ooa_speaker_view view = INIT(ooa_speaker_view);
+            CHECK(api.renderer_speaker(renderer, ch, &view) == OOA_OK);
+            CHECK(view.speaker.role == speakers[ch].role && view.speaker.custom_id == 0);
+            CHECK(view.speaker.position_known == (view.speaker.role != OOA_LFE));
+            if (view.speaker.position_known)
+                CHECK(view.speaker.azimuth == speakers[ch].azimuth && view.speaker.elevation == speakers[ch].elevation &&
+                      view.speaker.distance == 1);
+            for (unsigned n = 0; n < stride * frames; ++n)
+                storage[ch][n] = 438;
+        }
+        ooa_speaker_view end = INIT(ooa_speaker_view);
+        CHECK(api.renderer_speaker(renderer, channels, &end) == OOA_INVALID_ARGUMENT);
+        ooa_audio_buffer buffer = {sizeof(buffer), channels - 1, frames, planes, strides};
+        ooa_render_result result = INIT(ooa_render_result);
+        CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_INVALID_ARGUMENT);
+        buffer.channel_count = channels;
+        buffer.frame_capacity = frames - 1;
+        CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_BUFFER_TOO_SMALL &&
+              result.required_frames == frames && !result.output_frames && !result.committed_frames);
+        for (uint32_t ch = 0; ch < channels; ++ch)
+            for (unsigned n = 0; n < stride * frames; ++n)
+                CHECK(storage[ch][n] == 438);
+        buffer.frame_capacity = frames;
+        CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK);
+        CHECK(result.native_profile_known && result.native_profile == profiles[p] &&
+              result.required_frames == frames && result.committed_frames == frames && result.output_frames == frames &&
+              result.start_sample == info->start_sample && result.epoch == info->epoch && !result.delay_samples &&
+              result.codec_valid.begin_known == info->codec_valid.begin_known &&
+              result.codec_valid.end_known == info->codec_valid.end_known &&
+              result.codec_valid.begin == info->codec_valid.begin && result.codec_valid.end == info->codec_valid.end &&
+              result.filter_tail == info->filter_tail);
+        int positive = 0, negative = 0;
+        for (uint32_t ch = 0; ch < channels; ++ch) {
+            for (uint64_t n = 0; n < frames; ++n) {
+                CHECK(storage[ch][n * stride + 1] == 438);
+                const double source = signal->samples[n * signal->sample_stride];
+                const int64_t time = info->start_sample + (int64_t)n;
+                const double ramp = time < 0 ? 0 : (time < 7 ? (time + 1) / 8.0 : 1);
+                const double sample = storage[ch][n * stride];
+                const double error = fabs(sample - source * speakers[ch].gain * ramp);
+                CHECK(error < 2e-6);
+                worst = fmax(worst, error);
+                peak = fmax(peak, fabs(sample));
+                if (ch == 0) {
+                    positive |= sample > .01;
+                    negative |= sample < -.01;
+                }
+            }
+        }
+        CHECK(positive && negative);
+        api.renderer_destroy(renderer);
+    }
+    printf("7.1.4 C API: %d planes x %d frames, max PCM error %.9g, peak %.9g\n", channels, frames, worst, peak);
 }
 
 static void test_native_isf_pcm(const char* room) {
@@ -247,6 +352,7 @@ static void test_native_isf_pcm(const char* room) {
         }
         api.renderer_destroy(renderer);
     }
+    test_native_7_1_4_pcm(frame, &info, &signal);
     api.frame_release(frame);
 }
 
@@ -404,10 +510,10 @@ static void layout_case(uint32_t preset, uint32_t channels) {
     cfg.epoch = 8;
     ooa_renderer* r = NULL;
     CHECK(api.renderer_create(&cfg, &r) == OOA_OK);
-    ooa_speaker speakers[10];
-    ooa_plane_desc planes[10];
-    uint64_t ids[10];
-    float samples[10][2];
+    ooa_speaker speakers[12];
+    ooa_plane_desc planes[12];
+    uint64_t ids[12];
+    float samples[12][2];
     for (uint32_t i = 0; i < channels; i++) {
         ooa_speaker_view view = INIT(ooa_speaker_view);
         CHECK(api.renderer_speaker(r, i, &view) == OOA_OK);
@@ -438,8 +544,8 @@ static void layout_case(uint32_t preset, uint32_t channels) {
     ooa_element_view view = INIT(ooa_element_view);
     CHECK(api.frame_element(frame, 0, &view) == OOA_OK && view.signal_count == channels &&
           view.signal_ids[0] == 101);
-    float storage[10][4], *outputs[10];
-    uint32_t strides[10];
+    float storage[12][4], *outputs[12];
+    uint32_t strides[12];
     for (uint32_t i = 0; i < channels; i++) {
         outputs[i] = storage[i];
         strides[i] = 2;
@@ -529,6 +635,17 @@ static void test_motion(void) {
         CHECK(api.renderer_reset(r, 0) == OOA_OK && api.renderer_process(r, f, &b, &result) == OOA_OK);
         api.frame_release(bad);
         api.renderer_destroy(r);
+        if (supports(OOA_CAP_OAMD_RENDER)) {
+            cfg.layout = OOA_7_1_4;
+            CHECK(api.renderer_create(&cfg, &r) == OOA_OK);
+            float storage[12][4], *outputs[12];
+            for (uint32_t i = 0; i < 12; ++i)
+                outputs[i] = storage[i];
+            b.channel_count = 12;
+            b.planes = outputs;
+            CHECK(api.renderer_process(r, f, &b, &result) == OOA_UNSUPPORTED && !result.output_frames);
+            api.renderer_destroy(r);
+        }
     }
     api.frame_release(f);
 }
@@ -546,6 +663,8 @@ int main(int argc, char** argv) {
         layout_case(OOA_5_1, 6);
         layout_case(OOA_5_1_2_TOP_SIDE, 8);
         layout_case(OOA_7_1_2_TOP_SIDE, 10);
+        if (supports(OOA_CAP_OAMD_RENDER))
+            layout_case(OOA_7_1_4, 12);
     }
     api.frame_release(NULL);
     api.frame_retain(NULL);

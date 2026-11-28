@@ -29,7 +29,9 @@
 
 各算法均保留源字段、来源与实际执行的 profile。公式和数值合同见 [v2](rendering-oamd.md)、[room v1](rendering-ooa-room.md) 与 [ISF reference v1](rendering-isf-reference.md)。商业 renderer 的数值等价需要另外的参考验证。
 
-原生目标布局为 stereo、5.1、7.1、5.1.2 顶侧、5.1.4、7.1.2 顶侧，分别产生 2、6、8、8、10、10 个独立 PCM 平面，支持同一布局的通道顺序置换。自定义扬声器阵列需要独立的几何和分配规则。通用场景 renderer 另提供具名扬声器床与 ADM 点场景，使用独立的目标和坐标规则。详见[通用渲染合同](rendering.md)。
+原生 C/C++ 目标布局为 stereo、5.1、7.1、5.1.2 顶侧、5.1.4、7.1.2 顶侧、7.1.4，分别产生 2、6、8、8、10、10、12 个独立 PCM 平面，支持同一布局的通道顺序置换。7.1.4 使用侧环绕、后环绕、顶前和顶后各一对，具体顺序与几何见[原生渲染合同](rendering-oamd.md#714-目标)。CLI 的目标入口见[文件工具](HOST_API.md#cli)。
+
+自定义扬声器阵列需要独立的几何和分配规则。通用场景 renderer 的具名床可按身份直送到上述 12 路目标；ADM 点对象仍使用其单独验收的目标集合，7.1.4 返回 `unsupported_object_layout`。详见[通用渲染合同](rendering.md)。
 
 ## 构建与宿主
 

@@ -50,6 +50,8 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 
 `renderer_process` 每次消费一个完整不可变帧，把平面 float32 写入调用方的声道指针与 stride。容量不足时返回所需帧数并保持 renderer 状态。输出顺序通过 `renderer_speaker` 查询，与创建配置一致。输出布局按扬声器身份和几何匹配；8 路与 10 路分别可能代表不同空间布局。
 
+C ABI 的 `OOA_7_1_4`（值 8）提供 12 路目标，适用于三个原生 profile。PCM 顺序为 L、R、C、LFE、侧左、侧右、后左、后右、顶前左、顶前右、顶后左、顶后右。调用方为 `ooa_audio_buffer` 提供 12 路存储；`OOA_LAYOUT_CUSTOM` 可表达同一几何的其他顺序。C++ 对应 `OamdLayout::surround_7_1_4`。此布局追加值沿用 ABI 1.1 的结构和函数表；实际可用性通过创建实例检查，几何及控制合同见[7.1.4 目标](rendering-oamd.md#714-目标)。
+
 JOC 尾部由 decoder_receive 交付并经过 renderer；当前直接声 renderer 的 drain 结束处理并返回 END。布局变更创建新 renderer，所需增益历史由宿主预滚重建。基础音频回退必须通过显式意图选择。
 
 ## 原生信息和能力
@@ -80,7 +82,7 @@ ooa render input.ec3 --target 5.1.4 --native-profile ooa-room-v1 --output render
 ooa render input.mkv --stream 2 --programme 1 --target 5.1.4 --native-profile ooa-room-v1 --output selected.wav
 ```
 
-原生渲染目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`，其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围。
+CLI 的原生渲染目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`，其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器。7.1.4 通过上述 C/C++ 接口选择。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围。
 
 `ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。目录仅描述文件头信息，`codec_supported` 表示 AC-3/E-AC-3 编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。
 

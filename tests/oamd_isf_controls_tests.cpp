@@ -23,11 +23,11 @@ using Role = SpeakerRole;
 using ooa::test::Stream;
 constexpr auto reference_v1 = OamdRenderProfile::ooa_isf_reference_v1;
 
-// TS 103 190-2 A.25 modes in the renderer's supported physical layouts.
+// TS 103 190-2 A.25–A.26 modes in the renderer's supported physical layouts.
 constexpr std::array presets{Layout::stereo, Layout::surround_5_1, Layout::surround_7_1,
                              Layout::surround_5_1_2_top_side, Layout::surround_5_1_4,
-                             Layout::surround_7_1_2_top_side};
-constexpr std::array modes{0, 1, 2, 4, 5, 6};
+                             Layout::surround_7_1_2_top_side, Layout::surround_7_1_4};
+constexpr std::array modes{0, 1, 2, 4, 5, 6, 7};
 
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(std::to_string(__LINE__) + " " #x); } while (false)
 
@@ -137,7 +137,8 @@ void controlled_pcm(const std::array<const char*, 5>& packets) {
             }
         }
     }
-    std::cout << "5 bound formats x 6 permuted targets, max PCM error " << worst << '\n';
+    std::cout << packets.size() << " bound formats x " << presets.size()
+              << " permuted targets, max PCM error " << worst << '\n';
 }
 
 void matrix_only_30_tracks() {
@@ -256,8 +257,8 @@ void constant_boundaries() {
         CHECK(baseline.audio && upper == baseline.audio->planes);
     }
     render(warp_constant_packet, Layout::surround_5_1_4, Error::unsupported_warp);
-    CHECK(render(warp_constant_packet, Layout::surround_7_1_2_top_side, Error::none) ==
-          render(constant_packet, Layout::surround_7_1_2_top_side, Error::none));
+    for (const auto layout : {Layout::surround_7_1_2_top_side, Layout::surround_7_1_4})
+        CHECK(render(warp_constant_packet, layout, Error::none) == render(constant_packet, layout, Error::none));
 }
 
 void overlapping_constant_controls() {
@@ -398,12 +399,14 @@ std::array<double, 2> copan(double fraction) {
     return {std::cos(angle), std::sin(angle)};
 }
 
-// Closed-form projection on the six physical layouts, in their A.25 column
-// order. The reference sources are exclusively on the floor or height plane.
-std::array<double, 9> projected(std::size_t target, std::array<double, 3> q) {
+using ReferenceRow = std::array<double, 11>;
+
+// Closed-form projection in ISF column order. The reference sources are
+// exclusively on the floor or height plane.
+ReferenceRow projected(std::size_t target, std::array<double, 3> q) {
     const auto [x, y, z] = q;
     const auto [left, right] = copan(x);
-    std::array<double, 9> row{};
+    ReferenceRow row{};
     if (target == 0) {
         row[0] = left;
         row[1] = right;
@@ -411,12 +414,13 @@ std::array<double, 9> projected(std::size_t target, std::array<double, 3> q) {
     }
     if (target >= 3 && z == 1) {
         const auto [tl, tr] = copan(2 * (x - .25));
-        if (target == 4) {
+        if (target == 4 || target == 6) {
+            const auto col = target == 4 ? 5 : 7;
             const auto [front, rear] = copan(2 * (y - .25));
-            row[5] = front * tl;
-            row[6] = front * tr;
-            row[7] = rear * tl;
-            row[8] = rear * tr;
+            row[col] = front * tl;
+            row[col + 1] = front * tr;
+            row[col + 2] = rear * tl;
+            row[col + 3] = rear * tr;
         } else {
             const auto col = target == 3 ? 5 : 7;
             row[col] = tl;
@@ -428,7 +432,7 @@ std::array<double, 9> projected(std::size_t target, std::array<double, 3> q) {
     const auto [side_at_back, rear] = copan(2 * y - 1);
     const auto [fl, c_left] = copan(2 * x);
     const auto [c_right, fr] = copan(2 * x - 1);
-    const bool rear_pair = target == 2 || target == 5;
+    const bool rear_pair = target == 2 || target == 5 || target == 6;
     const double sides = rear_pair ? side * side_at_back : side;
     row[0] = x <= .5 ? front * fl : 0;
     row[1] = x >= .5 ? front * fr : 0;
@@ -447,8 +451,8 @@ double linear_db(double db) { return std::pow(10., db / 20); }
 // Calculate a fixed neutral residual separately and add the controlled sends.
 // This oracle shares the supplied tables with the renderer and computes its own
 // projection, weighting, and accumulation.
-std::array<double, 9> reference_row(unsigned format, std::size_t target, std::size_t input,
-                                    const OamdTrimConfig& trim, bool request_warp) {
+ReferenceRow reference_row(unsigned format, std::size_t target, std::size_t input,
+                           const OamdTrimConfig& trim, bool request_warp) {
     const auto& neutral = isf_matrices[10 * format + modes[target]];
     const auto& ref = isf_matrices[10 * format + 5];
     const bool middle = neutral.inputs[input].ring == OamdRing::middle;
@@ -459,7 +463,7 @@ std::array<double, 9> reference_row(unsigned format, std::size_t target, std::si
     const double surround = custom ? trim.surround_db.value_or(0) : 0;
     const double centre = custom && target == 0 ? trim.centre_db.value_or(0) : 0;
     const double ring_db = middle ? 0 : height;
-    std::array<double, 9> residual{}, controlled{};
+    ReferenceRow residual{}, controlled{};
     for (std::size_t col = 0; col < neutral.outputs.size(); ++col)
         residual[col] = neutral.coefficients[input * neutral.outputs.size() + col];
     for (std::size_t k = 0; k < reference_positions.size(); ++k) {
@@ -581,7 +585,7 @@ void isolate_slot(OamdFrame& frame, std::size_t slot, double db) {
 
 void reference_pcm_grid() {
     const auto combined = custom_trim(6, -16, -6, .5, -.5);
-    constexpr std::array config_index{0, 1, 2, 4, 7, 5};
+    constexpr std::array config_index{0, 1, 2, 4, 7, 5, 8};
     double worst{}, peak{}, max_energy_ratio{};
     double minimum_change = std::numeric_limits<double>::infinity(), min_energy_ratio = minimum_change;
     for (unsigned fmt = 0; fmt < pcm_packets.size(); ++fmt) {
@@ -591,6 +595,7 @@ void reference_pcm_grid() {
             auto& trim = std::get<OamdTrim>(native.elements.at(1).data);
             trim.configs.assign(9, {});
             trim.configs[config_index[p]] = combined;
+            if (presets[p] == Layout::surround_7_1_4) trim.configs[7] = custom_trim(0, 0, -1.5);
             const auto& exemptions = trim.disable_for_object;
             const auto& update = source_update(native);
             const auto canonical = make_oamd_layout(presets[p]);
@@ -602,7 +607,7 @@ void reference_pcm_grid() {
             auto processor = renderer(layout, std::span(bank).first(p == 4 ? 1 : 2), reference_v1);
             auto ordered = renderer(canonical, isf_matrices, reference_v1);
             auto baseline = renderer(layout);
-            std::vector<std::array<double, 9>> gains;
+            std::vector<ReferenceRow> gains;
             for (std::size_t i = 0; i < update.objects.size(); ++i) {
                 const bool exempt = !exemptions.empty() && exemptions[i];
                 auto row = reference_row(fmt, p, i, exempt ? OamdTrimConfig{} : combined, true);
@@ -654,7 +659,8 @@ void reference_pcm_grid() {
             max_energy_ratio = std::max(max_energy_ratio, energy / prior_energy);
         }
     }
-    std::cout << "ISF reference PCM: 5 formats x 6 targets, max absolute error " << worst
+    std::cout << "ISF reference PCM: " << pcm_packets.size() << " formats x " << presets.size()
+              << " targets, max absolute error " << worst
               << ", peak sample " << peak << ", minimum per-case peak change " << minimum_change
               << ", energy ratio " << min_energy_ratio << " to " << max_energy_ratio << '\n';
 }
@@ -846,6 +852,19 @@ void reference_table_diagnostics() {
     const auto rejected = OamdRenderer::create({stereo, 48000, 7, {}, OamdColdStart::first_target, bank, reference_v1});
     CHECK(rejected.error == Error::invalid_isf_matrix && !rejected.renderer);
     CHECK(renderer(stereo, bank)->process(*frame).audio);
+
+    const auto surround = make_oamd_layout(Layout::surround_7_1_4);
+    // 902 and 704 have eleven columns each. Only 704 has the four top
+    // roles of this target. The reference profile separately needs 504.
+    const std::array matrices{isf_matrices[8], isf_matrices[7], reference.front()};
+    for (const auto profile : {OamdRenderer::profile, OamdRenderProfile::ooa_room_v1, reference_v1}) {
+        const auto wrong = renderer(surround, std::span(matrices).first(1), profile)->process(*frame);
+        CHECK(wrong.error == Error::missing_isf_matrix && !wrong.audio && wrong.diagnostic);
+        CHECK(wrong.diagnostic->source == frame->audio_owner && wrong.diagnostic->slot_index == 3);
+        CHECK(renderer(surround, matrices, profile)->process(*frame).audio);
+    }
+    CHECK(renderer(surround, std::span(matrices).first(2), reference_v1)->process(*frame).error ==
+          Error::missing_isf_matrix);
 }
 
 void reference_overlapping_controls() {

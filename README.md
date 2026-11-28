@@ -44,7 +44,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | 原生房间 renderer | ROOM/SCREEN、三轴尺寸、divergence、zone、snap、源床、真实增益历史与多声道 PCM；默认 [S420/S448 v2](docs/rendering-oamd.md)，可选 [OOA room v1](docs/rendering-ooa-room.md) 提供床/动态 balance 与 ISF 整环恒定增益；C/C++ 可显式选择 [ISF reference v1](docs/rendering-isf-reference.md) 的角向控制工程近似 |
 | 原生 JOC 场景 | 已定界载荷关联、逻辑信号/元素身份、拥有型原生属性及精确事件时间 |
 | 可选场景 renderer | 已绑定物理点对象、ADM polar 增益 ramp、具名床身份与播放参考、真实目标 PCM |
-| 扬声器几何 | 物理坐标换算、2/6/8/10 通道布局、按扬声器身份与几何建立通道排列 |
+| 扬声器几何 | 物理坐标换算、2/6/8/10 通道布局，以及原生 C/C++ 的 7.1.4 十二通道目标；按扬声器身份与几何建立通道排列 |
 | 可选 FFmpeg 后端 | 固定源码构建、所选节目至多八个 dependent 与 16 个具名基础 PCM 声道、skip/aux 语法边界导出和元数据事务 |
 | 解码会话与 C API | E-AC-3 独立节目 ID 0…7 选择、配置确认、输入背压、EOF 与 reset、独立持有帧、原生及有效属性视图；按实际构建查询模块能力 |
 | 文件 CLI | 本地文件检查、容器选轨与轨内节目选择、基础/对象 PCM 导出、六种原生目标布局及通用场景的顶前 5.1.2 渲染，配套 JSONL 时间/语义报告 |

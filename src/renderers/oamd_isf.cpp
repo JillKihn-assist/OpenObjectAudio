@@ -11,7 +11,7 @@ namespace {
 using Label = IsfOutputSpeaker;
 using Role = SpeakerRole;
 
-// The six qualified native layouts implement TS 103 448 Annex A. Its Tl/Tr
+// The qualified native layouts use TS 103 448 Annex A. Its Tl/Tr
 // pair occupies the top-side positions. A top-front pair has separate labels.
 Label output_label(Role role) {
     switch (role) {

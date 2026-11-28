@@ -141,7 +141,8 @@ enum {
     OOA_5_1_2_TOP_SIDE,
     OOA_7_1_2_TOP_SIDE,
     OOA_7_1,
-    OOA_5_1_4
+    OOA_5_1_4,
+    OOA_7_1_4
 };
 enum {
     OOA_FRONT_LEFT,

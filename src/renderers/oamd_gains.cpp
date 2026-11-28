@@ -32,6 +32,13 @@ SpeakerLayout make_oamd_layout(OamdLayout preset) {
         layout.push_back({Role::top_rear_right, PolarPosition{-135, 30, 1}, 0});
         return layout;
     }
+    case OamdLayout::surround_7_1_4: {
+        auto layout = make_oamd_layout(OamdLayout::surround_7_1);
+        const auto height_layout = make_oamd_layout(OamdLayout::surround_5_1_4);
+        const auto first_top = std::ranges::find(height_layout, Role::top_front_left, &Speaker::role);
+        layout.insert(layout.end(), first_top, height_layout.end());
+        return layout;
+    }
     }
     throw std::invalid_argument("unknown OAMD speaker layout");
 }
@@ -41,22 +48,21 @@ using Error = OamdRenderError;
 using Label = OamdSpeaker;
 
 std::optional<Target> qualify(SpeakerLayout layout) {
-    constexpr std::array presets{OamdLayout::stereo,         OamdLayout::surround_5_1,
-                                 OamdLayout::surround_7_1,   OamdLayout::surround_5_1_2_top_side,
-                                 OamdLayout::surround_5_1_4, OamdLayout::surround_7_1_2_top_side};
-    for (auto preset : presets) {
+    using Layout = OamdLayout;
+    constexpr struct {
+        Layout preset;
+        unsigned mid, top;
+    } presets[]{
+        {Layout::stereo, 0, 0},
+        {Layout::surround_5_1, 2, 0},
+        {Layout::surround_7_1, 4, 0},
+        {Layout::surround_5_1_2_top_side, 2, 2},
+        {Layout::surround_5_1_4, 2, 4},
+        {Layout::surround_7_1_2_top_side, 4, 2},
+        {Layout::surround_7_1_4, 4, 4},
+    };
+    for (auto [preset, mid, top] : presets) {
         if (!make_channel_permutation(make_oamd_layout(preset), layout)) continue;
-        const unsigned mid =
-            preset == OamdLayout::stereo
-                ? 0
-                : (preset == OamdLayout::surround_7_1 || preset == OamdLayout::surround_7_1_2_top_side ? 4
-                                                                                                       : 2);
-        const unsigned top = preset == OamdLayout::surround_5_1_4
-                                 ? 4
-                                 : (preset == OamdLayout::surround_7_1_2_top_side ||
-                                            preset == OamdLayout::surround_5_1_2_top_side
-                                        ? 2
-                                        : 0);
         return Target{std::move(layout), {}, mid, top, OamdRenderer::profile, {}};
     }
     return {};
@@ -530,7 +536,7 @@ Error calculate(const Target& target, const std::optional<OamdTargetScreen>& scr
                 Matrix& gains, OamdRenderDiagnostic& diagnostic) {
     const auto& native = event.source->native;
     const auto* controls = controls_of(source->native);
-    // Direct 5.1.X targets have one qualified surround pair. Stereo and 7.1.X bypass this stage.
+    // The OOA native profiles apply warp to 5.1.X. Stereo and 7.1.X bypass this stage.
     const bool warp = target.mid == 2 && controls && controls->warp_mode == 1;
     const bool room_controls = uses_ooa_room_controls(target);
     const auto& objects = event.effective().objects;

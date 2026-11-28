@@ -14,7 +14,8 @@ enum class OamdLayout {
     surround_7_1,
     surround_5_1_2_top_side,
     surround_5_1_4,
-    surround_7_1_2_top_side
+    surround_7_1_2_top_side,
+    surround_7_1_4
 };
 [[nodiscard]] SpeakerLayout make_oamd_layout(OamdLayout preset);
 
