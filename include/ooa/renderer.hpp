@@ -8,7 +8,8 @@ namespace ooa {
 enum class RenderError {
     none, invalid_layout, invalid_sample_rate, epoch_mismatch, sample_rate_mismatch,
     discontinuity, drained, missing_speaker, unsupported_object_layout,
-    unsupported_adm_distance, undefined_physical_direction, numeric_overflow, backend_failure
+    unsupported_adm_distance, undefined_physical_direction, numeric_overflow, backend_failure,
+    unsupported_adm_direct_speaker
 };
 
 struct RenderedAudio {
@@ -20,6 +21,7 @@ struct RenderedAudio {
 struct RenderResult {
     RenderError error{};
     std::optional<RenderedAudio> audio;
+    std::optional<ElementId> element{}; // Source element for a per-element error.
 };
 
 class EarRenderer;
@@ -42,6 +44,9 @@ public:
     // installed speaker direction. An uncovered source direction can still
     // return unsupported_object_layout for that frame.
     [[nodiscard]] bool supports_objects() const noexcept;
+    // Qualified target for ADM DirectSpeakers. Source metadata and fallback
+    // direction are checked when processing each element.
+    [[nodiscard]] bool supports_adm_direct_speakers() const noexcept;
     // Renders the entire media interval, including codec preroll and padding.
     // An error returns no audio and preserves the next accepted sample position.
     [[nodiscard]] RenderResult process(const SceneFrame& frame);
@@ -52,6 +57,7 @@ public:
 
 private:
     struct ObjectPanner;
+    struct AdmDirectPanner;
     EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch);
     SpeakerLayout target_;
     std::uint32_t sample_rate_;
@@ -59,6 +65,7 @@ private:
     std::optional<std::int64_t> next_sample_;
     bool drained_{};
     std::unique_ptr<ObjectPanner> objects_;
+    std::unique_ptr<AdmDirectPanner> adm_direct_;
 };
 
 } // namespace ooa

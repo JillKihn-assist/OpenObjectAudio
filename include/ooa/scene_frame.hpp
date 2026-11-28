@@ -85,9 +85,23 @@ struct DirectSpeakers {
     [[nodiscard]] SpeakerRole playback_role(std::size_t channel) const noexcept;
 };
 
+// One ADM DirectSpeakers channel with constant metadata over the frame.
+struct AdmDirectSpeaker {
+    SignalId signal{};
+    PolarPosition position{};
+    std::vector<std::string> speaker_labels; // Authored order.
+    std::optional<std::string> common_pack_id; // Common pack directly referencing the channel.
+    // Absent bounds use the nominal coordinate. An azimuth range may wrap at 180 degrees.
+    std::optional<double> azimuth_min, azimuth_max;
+    std::optional<double> elevation_min, elevation_max;
+    std::optional<double> distance_min, distance_max;
+    std::optional<double> low_pass, high_pass; // ADM channel frequency metadata in Hz.
+    double gain{1.0}; // Effective linear amplitude gain.
+};
+
 struct SceneElement {
     ElementId id{};
-    std::variant<MonoObject, DirectSpeakers> content;
+    std::variant<MonoObject, DirectSpeakers, AdmDirectSpeaker> content;
 };
 
 struct NativeBlob {
@@ -115,7 +129,7 @@ enum class FrameError {
     none, invalid_sample_rate, invalid_interval, invalid_codec_range,
     invalid_signal_id, duplicate_signal_id, invalid_pcm_length, nonfinite_pcm,
     invalid_element_id, duplicate_element_id, unknown_signal, invalid_bed,
-    invalid_motion, conflicting_update, invalid_blob
+    invalid_motion, conflicting_update, invalid_blob, invalid_adm_direct_speaker
 };
 
 class SceneFrame;

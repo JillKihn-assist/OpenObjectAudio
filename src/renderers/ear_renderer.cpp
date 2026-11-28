@@ -135,8 +135,8 @@ struct ObjectBuffer {
     }
 };
 
-void mix(const std::vector<float>& signal, std::vector<float>& out) {
-    for (std::size_t i = 0; i < signal.size(); ++i) out[i] += signal[i];
+void mix(const std::vector<float>& signal, std::vector<float>& out, float gain = 1.0f) {
+    for (std::size_t i = 0; i < signal.size(); ++i) out[i] += signal[i] * gain;
 }
 
 void render_bed(const DirectSpeakers& bed, const SceneFrame& frame, RenderedAudio& out) {
@@ -291,16 +291,64 @@ struct EarRenderer::ObjectPanner {
     }
 };
 
+struct EarRenderer::AdmDirectPanner {
+    AdmDirectPanner(const ear::Layout& layout, std::vector<std::size_t> target_indices)
+        : calculator(layout), targets(std::move(target_indices)), gains(targets.size()) {}
+
+    ear::GainCalculatorDirectSpeakers calculator;
+    std::vector<std::size_t> targets;
+    std::vector<double> gains;
+
+    void render(const AdmDirectSpeaker& speaker, const SceneFrame& frame, RenderedAudio& out) {
+        const auto& p = speaker.position;
+        ear::PolarSpeakerPosition position{p.azimuth, p.elevation, p.distance};
+        if (speaker.azimuth_min) position.azimuthMin = *speaker.azimuth_min;
+        if (speaker.azimuth_max) position.azimuthMax = *speaker.azimuth_max;
+        if (speaker.elevation_min) position.elevationMin = *speaker.elevation_min;
+        if (speaker.elevation_max) position.elevationMax = *speaker.elevation_max;
+        if (speaker.distance_min) position.distanceMin = *speaker.distance_min;
+        if (speaker.distance_max) position.distanceMax = *speaker.distance_max;
+
+        ear::DirectSpeakersTypeMetadata metadata;
+        metadata.position = position;
+        metadata.speakerLabels = speaker.speaker_labels;
+        if (speaker.common_pack_id) metadata.audioPackFormatID = *speaker.common_pack_id;
+        if (speaker.low_pass) metadata.channelFrequency.lowPass = *speaker.low_pass;
+        if (speaker.high_pass) metadata.channelFrequency.highPass = *speaker.high_pass;
+        try {
+            calculator.calculate(metadata, gains, [](const ear::Warning&) {});
+        } catch (const ear::adm_error&) {
+            // The pinned calculator rejects an absent common-pack label before
+            // resolving routes, and reports an origin only if fallback is needed.
+            if (speaker.common_pack_id && speaker.speaker_labels.empty())
+                throw RenderError::unsupported_adm_direct_speaker;
+            throw RenderError::undefined_physical_direction;
+        } catch (const ear::invalid_argument&) {
+            throw RenderError::unsupported_adm_direct_speaker;
+        }
+
+        const auto& input = frame.plane(speaker.signal)->samples;
+        for (std::size_t c = 0; c < targets.size(); ++c) {
+            const double effective_gain = gains[c] * speaker.gain;
+            if (!(std::abs(effective_gain) <= std::numeric_limits<float>::max()))
+                throw RenderError::numeric_overflow;
+            const auto gain = static_cast<float>(effective_gain);
+            if (gain != 0.0f) mix(input, out.planes[targets[c]], gain);
+        }
+    }
+};
+
 EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch)
     : target_(std::move(target)), sample_rate_(sample_rate), epoch_(epoch) {
     if (auto layout = panner_layout(target_)) {
         try {
-            auto panner = std::make_unique<ObjectPanner>(layout->layout, std::move(layout->target_indices));
+            auto panner = std::make_unique<ObjectPanner>(layout->layout, layout->target_indices);
             if (panner->reproduces_speaker_directions(layout->layout)) objects_ = std::move(panner);
         } catch (const ear::invalid_argument&) {
             // The backend found an uncovered direction during setup. Native
             // bed routing remains available on this validated target.
         }
+        adm_direct_ = std::make_unique<AdmDirectPanner>(layout->layout, std::move(layout->target_indices));
     }
 }
 
@@ -320,6 +368,7 @@ RendererSetup EarRenderer::create(SpeakerLayout target, std::uint32_t sample_rat
 }
 
 bool EarRenderer::supports_objects() const noexcept { return objects_ != nullptr; }
+bool EarRenderer::supports_adm_direct_speakers() const noexcept { return adm_direct_ != nullptr; }
 
 RenderResult EarRenderer::process(const SceneFrame& frame) {
     const auto& data = frame.data();
@@ -330,28 +379,31 @@ RenderResult EarRenderer::process(const SceneFrame& frame) {
     if (next_sample_ && *next_sample_ != info.start_sample) return {RenderError::discontinuity, {}};
     RenderedAudio out{info, target_, Planes(target_.size(), std::vector<float>(info.sample_count))};
     std::optional<ObjectBuffer> buffer;
-    try {
-        for (const auto& element : data.elements) {
+    for (const auto& element : data.elements) {
+        try {
             if (const auto* object = std::get_if<MonoObject>(&element.content)) {
-                if (!objects_) return {RenderError::unsupported_object_layout, {}};
+                if (!objects_) return {RenderError::unsupported_object_layout, {}, element.id};
                 if (!buffer) buffer.emplace(target_.size(), info.sample_count);
                 objects_->render(*object, frame, *buffer, out);
+            } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
+                render_bed(*bed, frame, out);
             } else {
-                render_bed(std::get<DirectSpeakers>(element.content), frame, out);
+                if (!adm_direct_) return {RenderError::unsupported_adm_direct_speaker, {}, element.id};
+                adm_direct_->render(std::get<AdmDirectSpeaker>(element.content), frame, out);
             }
+        } catch (RenderError error) {
+            return {error, {}, element.id};
+        } catch (const ear::invalid_argument&) {
+            return {RenderError::unsupported_object_layout, {}, element.id};
+        } catch (const std::bad_alloc&) {
+            throw;
+        } catch (const std::exception&) {
+            return {RenderError::backend_failure, {}, element.id};
         }
-        for (const auto& plane : out.planes)
-            if (!std::all_of(plane.begin(), plane.end(), [](float x) { return std::isfinite(x); }))
-                return {RenderError::numeric_overflow, {}};
-    } catch (RenderError error) {
-        return {error, {}};
-    } catch (const ear::invalid_argument&) {
-        return {RenderError::unsupported_object_layout, {}};
-    } catch (const std::bad_alloc&) {
-        throw;
-    } catch (const std::exception&) {
-        return {RenderError::backend_failure, {}};
     }
+    for (const auto& plane : out.planes)
+        if (!std::all_of(plane.begin(), plane.end(), [](float x) { return std::isfinite(x); }))
+            return {RenderError::numeric_overflow, {}};
     next_sample_ = info.start_sample + info.sample_count;
     return {RenderError::none, std::move(out)};
 }

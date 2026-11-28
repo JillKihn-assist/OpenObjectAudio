@@ -20,13 +20,17 @@ auto end_sample(const ObjectMotion& motion) noexcept {
     return std::visit([](const auto& ramp) { return ramp.end_sample; }, motion);
 }
 
+bool finite_nonnegative(double value) noexcept {
+    return std::isfinite(value) && value >= 0.0;
+}
+
 bool valid(const ObjectState& state) noexcept {
-    return is_valid(state.position) && std::isfinite(state.gain) && state.gain >= 0.0;
+    return is_valid(state.position) && finite_nonnegative(state.gain);
 }
 
 bool valid(const AdmPolarState& state) noexcept {
     return is_valid(PolarPosition{state.azimuth, state.elevation, state.distance}) &&
-           std::isfinite(state.gain) && state.gain >= 0.0;
+           finite_nonnegative(state.gain);
 }
 
 bool valid(SampleFraction value) noexcept {
@@ -111,6 +115,22 @@ bool valid_bed_layout(const DirectSpeakers& bed) {
     return false;
 }
 
+bool valid(const AdmDirectSpeaker& speaker) noexcept {
+    const auto p = speaker.position;
+    const PolarPosition min{speaker.azimuth_min.value_or(p.azimuth),
+                            speaker.elevation_min.value_or(p.elevation),
+                            speaker.distance_min.value_or(p.distance)};
+    const PolarPosition max{speaker.azimuth_max.value_or(p.azimuth),
+                            speaker.elevation_max.value_or(p.elevation),
+                            speaker.distance_max.value_or(p.distance)};
+    // Only elevation and distance have linearly ordered bounds.
+    return is_valid(p) && is_valid(min) && is_valid(max) &&
+           min.elevation <= max.elevation && min.distance <= max.distance &&
+           finite_nonnegative(speaker.low_pass.value_or(0.0)) &&
+           finite_nonnegative(speaker.high_pass.value_or(0.0)) &&
+           finite_nonnegative(speaker.gain);
+}
+
 FrameError validate_frame(const SceneFrameData& data) {
     const auto& info = data.info;
     if (info.sample_rate == 0) return FrameError::invalid_sample_rate;
@@ -139,12 +159,15 @@ FrameError validate_frame(const SceneFrameData& data) {
             if (!signals.contains(object->signal)) return FrameError::unknown_signal;
             const auto error = validate_object(*object, info.start_sample, info.start_sample + info.sample_count);
             if (error != FrameError::none) return error;
-        } else {
-            const auto& bed = std::get<DirectSpeakers>(element.content);
-            if (bed.signals.size() != bed.layout.size() || !valid_bed_layout(bed))
+        } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
+            if (bed->signals.size() != bed->layout.size() || !valid_bed_layout(*bed))
                 return FrameError::invalid_bed;
-            for (auto id : bed.signals)
+            for (auto id : bed->signals)
                 if (!signals.contains(id)) return FrameError::unknown_signal;
+        } else {
+            const auto& speaker = std::get<AdmDirectSpeaker>(element.content);
+            if (!signals.contains(speaker.signal)) return FrameError::unknown_signal;
+            if (!valid(speaker)) return FrameError::invalid_adm_direct_speaker;
         }
     }
     for (const auto& blob : data.blobs)

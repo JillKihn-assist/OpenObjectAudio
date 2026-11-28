@@ -141,6 +141,55 @@ void beds() {
     }
 }
 
+void adm_direct_speaker_metadata() {
+    auto data = example();
+    AdmDirectSpeaker speaker;
+    speaker.signal = strings;
+    speaker.position = {155, 0, 1};
+    speaker.speaker_labels = {"private:unmapped", "M-110"};
+    speaker.azimuth_min = 100;
+    speaker.azimuth_max = -100;
+    speaker.elevation_min = -10;
+    speaker.distance_max = 1.25;
+    speaker.low_pass = 200;
+    speaker.high_pass = 60;
+    speaker.gain = .625;
+    data.elements.front().content = speaker;
+    auto result = build(data);
+    auto& writable = std::get<AdmDirectSpeaker>(data.elements.front().content);
+    writable.speaker_labels.clear();
+    writable.azimuth_max.reset();
+    writable.gain = 0;
+    const auto& stored = std::get<AdmDirectSpeaker>(result->data().elements.front().content);
+    check(stored.speaker_labels == speaker.speaker_labels &&
+          stored.azimuth_min == 100 && stored.azimuth_max == -100 &&
+          stored.elevation_min == -10 && !stored.elevation_max &&
+          !stored.distance_min && stored.distance_max == 1.25 &&
+          stored.low_pass == 200 && stored.high_pass == 60 && stored.gain == .625 &&
+          result->plane(stored.signal)->samples[0] == 1,
+          "frame preserves authored metadata and shares the bound signal");
+
+    const auto reject = [&](auto edit, FrameError error = FrameError::invalid_adm_direct_speaker) {
+        writable = speaker;
+        edit(writable);
+        const auto invalid = SceneFrame::create(data);
+        check(invalid.error == error && !invalid.frame, "invalid direct speaker scene");
+    };
+    constexpr auto nan = std::numeric_limits<double>::quiet_NaN();
+    constexpr auto inf = std::numeric_limits<double>::infinity();
+    reject([](auto& s) { s.signal = SignalId{700}; }, FrameError::unknown_signal);
+    reject([](auto& s) { s.position.azimuth = 181; });
+    reject([=](auto& s) { s.azimuth_max = nan; });
+    reject([](auto& s) { s.elevation_min = -91; });
+    reject([](auto& s) { s.elevation_min = 1; }); // Omitted maximum is nominal.
+    reject([](auto& s) { s.distance_max = .5; }); // Omitted minimum is nominal.
+    reject([](auto& s) { s.distance_min = -.1; });
+    reject([=](auto& s) { s.low_pass = inf; });
+    reject([](auto& s) { s.high_pass = -1; });
+    reject([=](auto& s) { s.gain = nan; });
+    reject([](auto& s) { s.gain = -.5; });
+}
+
 struct Sample {
     ObjectState physical;
     double fraction;
@@ -303,6 +352,7 @@ int main() {
         role_only_bed();
         bindings();
         beds();
+        adm_direct_speaker_metadata();
         timing();
         fractional_timing();
         invalid_inputs();

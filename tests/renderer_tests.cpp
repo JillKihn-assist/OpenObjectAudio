@@ -45,6 +45,244 @@ SceneFrameData point(std::int64_t start, std::uint32_t count, ObjectMotion motio
             {{singer, MonoObject{voice, std::move(motion), {}}}}, {}};
 }
 
+SceneFrameData direct_source(AdmDirectSpeaker speaker) {
+    speaker.signal = voice;
+    return {{7, 48000, -17, 5, {1, 4}},
+            {{voice, {.625f, -.25f, 0, -.875f, .125f}}},
+            {{singer, std::move(speaker)}}, {}};
+}
+
+void check_direct_pcm(EarRenderer& session, const AdmDirectSpeaker& speaker,
+                      const std::vector<double>& gains, const char* message) {
+    session.reset(7);
+    const auto input = direct_source(speaker);
+    const auto output = render(session, input);
+    check(output.planes.size() == gains.size(), "ADM DirectSpeakers output channel count");
+    for (std::size_t c = 0; c < gains.size(); ++c)
+        for (std::size_t i = 0; i < input.info.sample_count; ++i)
+            close(output.planes[c][i], input.planes[0].samples[i] * gains[c], 1e-6, message);
+}
+
+void adm_direct_ear_reference() {
+    using enum SpeakerRole;
+    auto itu_4_5_0 = make_layout(LayoutPreset::itu_2_5_0);
+    itu_4_5_0.push_back({top_rear_left, PolarPosition{110,30,1}, 0});
+    itu_4_5_0.push_back({top_rear_right, PolarPosition{-110,30,1}, 0});
+    const auto side_layout = make_layout(LayoutPreset::surround_7_1_2_top_side);
+    const std::array layouts{
+        make_layout(LayoutPreset::stereo), make_layout(LayoutPreset::surround_5_1),
+        make_layout(LayoutPreset::itu_2_5_0), itu_4_5_0, side_layout,
+    };
+    // Python EAR 5bb17b4 DirectSpeakersPanner with Common Definitions AP_00010003.
+    // Rows use [L, R, C, LFE, Ls, Rs] source order. The top-side target has
+    // its own 0+7+0 base and U±090 channels, with no standard layout alias.
+    constexpr double downmix = .3535533905932738;
+    const std::array<std::vector<double>, 6> stereo_gains{
+        {{.5,0}, {0,.5}, {downmix,downmix}, {0,0}, {downmix,0}, {0,downmix}}
+    };
+    constexpr std::array retained{0, 1, 2, 3, 4, 5};
+    constexpr std::array retained_side{0, 1, 2, 3, 6, 7};
+    const std::array<std::vector<double>, 5> upper_gains{{
+        {.7894452337692042,0},
+        {.42230984077395856,0,0,0,.9064515422158393,0},
+        {.1027703775075952,0,0,0,.9370300414697541,0,.33378578593184166,0},
+        {.12426942007786024,0,0,0,.26673356053793035,0,.40361208213833066,0,.8663184207139037,0},
+        {.05668057356278213,0,0,0,.04451882903572061,0,0,0,.9973993114304233,0},
+    }};
+    constexpr std::array labels{"M+030", "M-030", "M+000", "LFE", "M+110", "M-110"};
+    constexpr std::array positions{PolarPosition{30,0,1}, PolarPosition{-30,0,1},
+                                   PolarPosition{0,0,1}, PolarPosition{0,-30,1},
+                                   PolarPosition{110,0,1}, PolarPosition{-110,0,1}};
+    for (std::size_t layout = 0; layout < layouts.size(); ++layout) {
+        auto target = layouts[layout];
+        std::reverse(target.begin(), target.end());
+        auto session = renderer(target);
+        check(session->supports_adm_direct_speakers(), "qualified ADM DirectSpeakers target");
+        for (std::size_t s = 0; s < labels.size(); ++s) {
+            AdmDirectSpeaker speaker;
+            speaker.position = positions[s];
+            speaker.speaker_labels = {std::string("urn:itu:bs:2051:0:speaker:") + labels[s]};
+            speaker.common_pack_id = "AP_00010003";
+            if (s == 3) speaker.low_pass = 120;
+            speaker.gain = .5;
+            std::vector<double> expected(target.size());
+            if (layout == 0) expected = stereo_gains[s];
+            else expected[(layout == layouts.size() - 1 ? retained_side : retained)[s]] = .5;
+            std::reverse(expected.begin(), expected.end());
+            check_direct_pcm(*session, speaker, expected, "common pack signed PCM in target order");
+        }
+        AdmDirectSpeaker upper;
+        upper.position = {87,28,1};
+        auto expected = upper_gains[layout];
+        std::reverse(expected.begin(), expected.end());
+        check_direct_pcm(*session, upper, expected, "unlabelled upper point uses real target geometry");
+    }
+    auto sides = renderer(side_layout);
+    AdmDirectSpeaker surround;
+    surround.position = {110,0,1};
+    surround.speaker_labels = {"M+110"};
+    check_direct_pcm(*sides, surround, {0,0,0,0,.7773342756337348,0,.6290877712410065,0,0,0},
+                     "custom pack geometry uses both installed side and rear");
+    surround.common_pack_id = "AP_00010003";
+    check_direct_pcm(*sides, surround, {0,0,0,0,0,0,1,0,0,0},
+                     "common pack rule takes precedence over geometric fallback");
+}
+
+void adm_direct_routing() {
+    static constexpr const char* lfe_urn = "urn:itu:bs:2051:0:speaker:LFE";
+    auto stereo = renderer(make_layout(LayoutPreset::stereo));
+    auto installed = make_layout(LayoutPreset::surround_5_1);
+    installed[4].position = PolarPosition{100,0,1.7};
+    auto surround = renderer(installed);
+    AdmDirectSpeaker speaker;
+    speaker.position = {30,0,1};
+    speaker.speaker_labels = {lfe_urn};
+    check_direct_pcm(*stereo, speaker, {0,0}, "LFE URN is omitted in stereo without frequency metadata");
+    check_direct_pcm(*surround, speaker, {0,0,0,1,0,0}, "LFE URN goes to the dedicated plane");
+
+    speaker.speaker_labels.clear();
+    speaker.low_pass = 120;
+    check_direct_pcm(*stereo, speaker, {0,0}, "low pass alone designates LFE");
+    speaker.high_pass = 50;
+    check_direct_pcm(*stereo, speaker, {1,0}, "band pass does not designate LFE");
+    speaker = {};
+    speaker.speaker_labels = {"private:unmapped", "M-030", "M+030"};
+    check_direct_pcm(*stereo, speaker, {0,1}, "first usable label wins");
+    speaker.position = {0,0,0};
+    speaker.speaker_labels = {"M+030"};
+    check_direct_pcm(*stereo, speaker, {1,0}, "label supplies a route for the origin");
+    speaker = {};
+    speaker.position = {14,0,.7};
+    check_direct_pcm(*stereo, speaker, {.9295002195110167,.3688215583842296},
+                     "no common pack or label uses a nonunit polar direction");
+
+    speaker.position = {68,0,1};
+    speaker.azimuth_min = 30;
+    speaker.azimuth_max = 110;
+    check_direct_pcm(*surround, speaker, {1,0,0,0,0,0},
+                     "nearest bounded candidate uses nominal direction with adjusted installation");
+    speaker.position.azimuth = 155;
+    speaker.azimuth_min = 100;
+    speaker.azimuth_max = -100;
+    check_direct_pcm(*surround, speaker, {0,0,0,0,1,0}, "azimuth bounds cross the rear seam");
+    speaker.position.azimuth = 68;
+    speaker.azimuth_min = -180;
+    speaker.azimuth_max = 180;
+    check_direct_pcm(*surround, speaker, {1,0,0,0,0,0}, "full azimuth bounds admit front left");
+    speaker.azimuth_min = 180;
+    speaker.azimuth_max = -180;
+    check_direct_pcm(*surround, speaker, {.6523579396722999,0,0,0,.7579110228427293,0},
+                     "single rear azimuth uses actual installation for fallback");
+
+    speaker = {};
+    speaker.position = {106,6,.5};
+    speaker.azimuth_min = 99;
+    speaker.azimuth_max = 111;
+    speaker.elevation_min = 0;
+    speaker.distance_max = 1;
+    check_direct_pcm(*surround, speaker, {0,0,0,0,1,0}, "lower elevation and upper distance bounds");
+    speaker.position = {106,-6,1.5};
+    speaker.elevation_min.reset();
+    speaker.distance_max.reset();
+    speaker.elevation_max = 0;
+    speaker.distance_min = 1;
+    check_direct_pcm(*surround, speaker, {0,0,0,0,1,0}, "upper elevation and lower distance bounds");
+    speaker.elevation_max.reset();
+    speaker.distance_min.reset();
+    check_direct_pcm(*surround, speaker, {0,0,0,0,.9845528918623111,.1750874156687468},
+                     "omitted bounds take the source coordinate");
+}
+
+void adm_direct_mixing_and_lifecycle() {
+    auto stereo = renderer(make_layout(LayoutPreset::stereo));
+    AdmDirectSpeaker centre;
+    centre.speaker_labels = {"M+000"};
+    centre.common_pack_id = "AP_00010003";
+    centre.gain = .625 * .8;
+    auto input = direct_source(centre);
+    input.planes.push_back({drum, {-.875f, .125f, .5f, -.375f, 0}});
+    const auto start = input.info.start_sample;
+    const AdmPolarState left{30,0,1,.25}, right{-30,0,1,.375};
+    input.elements.push_back({kit, MonoObject{voice, AdmPolarRamp{start,start,left,left}, {}}});
+    input.elements.push_back({ElementId{72}, MonoObject{drum, AdmPolarRamp{start,start,right,right}, {}}});
+    input.elements.push_back({ElementId{81}, DirectSpeakers{{{SpeakerRole::front_left,{},0}}, {drum}}});
+    AdmDirectSpeaker shared;
+    shared.signal = voice;
+    shared.speaker_labels = {"M-030"};
+    shared.gain = .125;
+    input.elements.push_back({ElementId{90}, shared});
+    const auto owned = render(*stereo, input);
+    constexpr double centre_gain = .35355339059327384;
+    for (std::size_t i = 0; i < input.info.sample_count; ++i) {
+        const double voice_pcm = input.planes[0].samples[i], drum_pcm = input.planes[1].samples[i];
+        close(owned.planes[0][i], (centre_gain + .25)*voice_pcm + drum_pcm, 1e-6,
+              "ADM, object, and bed contribute once to left");
+        close(owned.planes[1][i], (centre_gain + .125)*voice_pcm + .375*drum_pcm, 1e-6,
+              "two ADM elements can add the same signal");
+    }
+    check(owned.info.start_sample == start && owned.info.sample_count == 5 &&
+          owned.info.codec_valid.begin == 1 && owned.info.codec_valid.end == 4 &&
+          EarRenderer::latency_samples == 0, "direct path preserves media time and codec trim");
+
+    const auto snapshot = owned.planes;
+    stereo->drain();
+    rejects(*stereo, input, RenderError::drained);
+    stereo->reset(8);
+    std::size_t offset = 0;
+    for (std::uint32_t count : {2, 1, 2}) {
+        auto part = input;
+        part.info = {8, 48000, start + static_cast<std::int64_t>(offset), count, {}};
+        for (auto& plane : part.planes)
+            plane.samples = {plane.samples.begin() + offset, plane.samples.begin() + offset + count};
+        const auto output = render(*stereo, part);
+        for (std::size_t c = 0; c < output.planes.size(); ++c)
+            check(std::equal(output.planes[c].begin(), output.planes[c].end(),
+                             owned.planes[c].begin() + offset), "direct PCM is sample-identical after split and reset");
+        offset += count;
+    }
+    stereo.reset();
+    check(owned.planes == snapshot, "owned PCM remains available after subsequent processing and teardown");
+}
+
+void adm_direct_failures() {
+    auto stereo = renderer(make_layout(LayoutPreset::stereo));
+    AdmDirectSpeaker speaker;
+    speaker.speaker_labels = {"M+030"};
+    auto input = direct_source(speaker);
+    (void)render(*stereo, input);
+    input.info.start_sample += input.info.sample_count;
+    constexpr ElementId failed_id{612};
+    AdmDirectSpeaker unresolved;
+    unresolved.signal = voice;
+    unresolved.position.distance = 0;
+    input.elements.push_back({failed_id, unresolved});
+    auto& unresolved_element = std::get<AdmDirectSpeaker>(input.elements.back().content);
+    auto rejection = [&](EarRenderer& session, RenderError error, std::optional<ElementId> element) {
+        const auto result = session.process(*frame(input));
+        check(result.error == error && !result.audio && result.element == element,
+              "direct render failure reports the element and no partial PCM");
+    };
+    rejection(*stereo, RenderError::undefined_physical_direction, failed_id);
+    unresolved_element.common_pack_id = "AP_00010003";
+    rejection(*stereo, RenderError::unsupported_adm_direct_speaker, failed_id);
+    unresolved_element.common_pack_id.reset();
+    unresolved_element.speaker_labels = {"M-030"};
+    unresolved_element.gain = std::numeric_limits<double>::max();
+    rejection(*stereo, RenderError::numeric_overflow, failed_id);
+    unresolved_element.gain = .5;
+    const auto retry = render(*stereo, input);
+    close(retry.planes[0][0], .625, 1e-6, "first element appears once after retry");
+    close(retry.planes[1][0], .3125, 1e-6, "corrected same-timestamp route appears after retry");
+    rejection(*stereo, RenderError::discontinuity, std::nullopt);
+
+    auto custom = renderer({{SpeakerRole::custom, PolarPosition{45,0,1}, 7}});
+    check(!custom->supports_adm_direct_speakers() && !custom->supports_objects(),
+          "custom target retains identity routing only");
+    rejection(*custom, RenderError::unsupported_adm_direct_speaker, singer);
+    input.elements = {{kit, DirectSpeakers{{{SpeakerRole::custom,PolarPosition{20,0,2},7}}, {voice}}}};
+    check(render(*custom, input).planes[0] == input.planes[0].samples, "custom identity bed still routes");
+}
+
 void identities() {
     for (auto preset : {LayoutPreset::stereo, LayoutPreset::surround_5_1,
                         LayoutPreset::itu_2_5_0, LayoutPreset::surround_5_1_2_top_side,
@@ -272,6 +510,14 @@ void layout_admission_at_installed_speakers() {
     for (std::size_t i = 0; i < target.size(); ++i)
         check(bed.planes[i][0] == (target[i].role == SpeakerRole::top_side_left ? 1 : 0),
               "same installation retains bed identity routing");
+    check(session->supports_adm_direct_speakers(), "direct speaker admission is independent of objects");
+    AdmDirectSpeaker labelled;
+    labelled.signal = voice;
+    labelled.speaker_labels = {"U+090"};
+    input.elements = {{kit, labelled}};
+    ++input.info.start_sample;
+    const auto direct = render(*session, input);
+    check(direct.planes == bed.planes, "explicit ADM label routes on the same installation");
     target[3].position->azimuth = 101; // Left surround in reversed order.
     session = renderer(target);
     check(session->supports_objects(), "nearby installation reproduces its speaker directions");
@@ -413,6 +659,10 @@ int main() {
     try {
         identities();
         bed_surround_reference();
+        adm_direct_ear_reference();
+        adm_direct_routing();
+        adm_direct_mixing_and_lifecycle();
+        adm_direct_failures();
         python_ear_reference();
         motion_and_updates();
         split_equivalence();
