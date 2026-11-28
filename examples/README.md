@@ -1,0 +1,52 @@
+# C11 宿主示例
+
+这些示例只使用安装后的 `ooa/ooa.h` 和 `OOA::ooa` 共享库目标。构建仅启用 C 编译器，程序通过标准输入输出文件接口读取数据、打印统计，全程无声执行。
+
+## 构建
+
+先按 [宿主接口](../docs/HOST_API.md) 构建并安装 OOA 0.2.0，再从源码仓库根目录执行：
+
+```sh
+cmake -S examples -B /tmp/ooa-examples \
+  -DCMAKE_PREFIX_PATH=/path/to/ooa-install
+cmake --build /tmp/ooa-examples
+```
+
+示例也可作为独立目录使用：复制本目录，给 `CMAKE_PREFIX_PATH` 指定 SDK 安装前缀即可。SDK 的可选模块决定可执行的处理范围：文件解码需要 FFmpeg 与 KISS FFT，完整 JOC 场景还需要 ETSI 表，合成场景渲染需要 libear。缺失后端时示例报告 `OOA_UNSUPPORTED` 并以非零状态退出。
+
+## 裸流解码
+
+```sh
+/tmp/ooa-examples/ooa_c_decode tests/c_api_mono.ac3
+/tmp/ooa-examples/ooa_c_decode tests/c_api_room.ec3
+/tmp/ooa-examples/ooa_c_decode --scene --chunk-size 7 tests/c_api_room.ec3
+```
+
+输入为裸 AC-3/E-AC-3 同步帧流。默认 `base` 输出统计来自基础声道 PCM；`--scene` 请求 `OOA_COMPLETE_SCENE`，统计来自已重构并绑定的对象场景信号。信号数量由文件和处理意图决定，信号尚未渲染为目标扬声器输出。MP4、Matroska 等容器可使用库配套的 `ooa` CLI。
+
+`--chunk-size N` 设置每次文件读取的字节数，默认 4096。示例保留未接受的输入，遇到 `OOA_NEED_OUTPUT` 时接收帧、处理配置事件，再重投剩余字节；读块边界无需对齐同步帧。首个配置沿用创建 epoch，后续配置使用新 epoch，并确认实际 `config_id`。文件结束后调用 `decoder_finish`，继续接收配置事件和滤波尾部，直到 `OOA_END`。每个交付帧在统计完成后释放。
+
+输出包含：
+
+- `config`：配置 ID、epoch、采样率、信号数量和元素数量。
+- `signal`：当前配置下每路信号的 ID、样本总数和绝对峰值。
+- `summary`：处理意图、接受字节数、配置与交付帧数量、PCM 时间帧总数、所有信号的标量样本总数，以及背压/部分接受次数。
+
+`pcm_frames` 包括解码器交付的滤波前后缀；裸流缺少容器的有效内容裁剪信息，该数值描述实际交付的样本区间。多个采样率配置的时间帧数分别属于各自采样率，合计值用于交付计数。
+
+例如，自制 `c_api_room.ec3` 在基础模式交付 5 路信号、1536 个时间帧；场景模式交付 2 路信号、2688 个时间帧，包含滤波尾部。截断输入、缺少完整场景、不可用后端和文件错误以非零状态结束，并将状态及可用的解码位置写入标准错误。
+
+## 合成场景渲染
+
+```sh
+/tmp/ooa-examples/ooa_c_render
+```
+
+该程序创建一个左声道床和两个 PCM 样本，使用明确的立体声布局渲染，输出两行：
+
+```text
+0.5 0
+-0.25 0
+```
+
+输入场景及输出缓冲均由宿主提供，设备输出与播放器状态由集成应用管理。

@@ -1,0 +1,49 @@
+# OpenObjectAudio 支持范围
+
+库版本 0.2.0，C ABI 1.1，开发预览。范围按输入解码、对象绑定、渲染算法与构建能力分别说明；首个稳定版依照[路线图 M6](ROADMAP.md)验收。
+
+## 载体与节目
+
+| 层次 | 当前范围 | 准入边界 |
+| --- | --- | --- |
+| 载体解析 | AC-3/E-AC-3 连续与分块输入、两种字节序、完整 AU 分组 | 帧头成功仅确认前缀；完整音频语法和 CRC 由解码后端检查 |
+| 基础音频解码 | 独立节目 ID 0，至多一个 dependent；AC-3 core 与 E-AC-3 dependent 配对、声道 add/replace 和 channel map | 额外独立节目、多个 dependent、converted-from-AC-3 类型返回不支持；历史低采样率的识别与后端解码能力分别报告 |
+| JOC 重构 | 配置 0/1/2 未移相路径；配置 3/4 的具名 48 kHz 相位模型；每组 1536 样本、最多 16 条重构行 | 移相路径的其他采样率、缺少矩阵行或基础声道身份不匹配各有诊断 |
+| 对象属性 | OAMD v0；床、ISF 与动态对象槽位，位置、增益、尺寸、区域、屏幕、snap、divergence、trim 及来源 | 未知必需属性、保留语义与前驱歧义按实际消费阶段诊断 |
+| 原生绑定 | 同一来源与容器内的唯一 JOC/OAMD 配对；默认数据集、信号身份、精确样本时间、唯一 LFE 旁路 | LFE2、多 LFE 返回不支持的赋值诊断；缺失、多余或行数不匹配分别返回绑定诊断 |
+| 文件工具 | AC-3/E-AC-3 裸流及已启用的 MOV/MP4、Matroska、WAVE 解复用 | 文件 CLI 依赖带文件 I/O 的构建；多个候选音轨需先选出单轨输入 |
+
+分帧、基础 PCM、对象重构、场景绑定和目标渲染分别构成成功条件。完整场景输出含真实信号与元数据；目标布局的呈现还需满足所选 renderer 的工具合同。
+
+对应实现与行为验证：[载体](formats/eac3-joc.md)、[绑定](formats/joc-scene-binding.md)、[子流测试](../tests/ffmpeg_dependent_tests.cpp)、[解码会话测试](../tests/decoder_session_tests.cpp)、[JOC 信号测试](../tests/joc_signal_decoder_tests.cpp)。
+
+## 原生渲染算法
+
+| 算法 | 执行规则 | 仍待扩展的范围 |
+| --- | --- | --- |
+| `native_room_s420_s448_v2`，ID 1，默认 | ROOM/SCREEN、三轴尺寸、divergence、zone/snap、动态点 trim 与适用的 5.1.X warp；床固定路由、ISF 中性有符号矩阵 | 适用 balance 与非动态 warp 组合按准入诊断；床和 ISF 的源 trim 保留，发送系数遵循该算法的中性规则 |
+| `ooa_room_v1`，ID 2，显式选择 | 床和动态点的 warp、两层 balance、封顶 trim；ISF 整环恒定增益 | ISF 角向 warp/balance、非恒定 trim、立体声中环的非零 centre trim 以及自定义扬声器阵列继续独立开发 |
+
+两个算法均保留源字段、来源与实际执行的 profile。它们各自的公式和数值合同见 [v2](rendering-oamd.md) 与 [room v1](rendering-ooa-room.md)。商业 renderer 的数值等价需要另外的参考验证。
+
+原生目标布局为 stereo、5.1、7.1、5.1.2 顶侧、5.1.4、7.1.2 顶侧，分别产生 2、6、8、8、10、10 个独立 PCM 平面，支持同一布局的通道顺序置换。通用场景 renderer 另提供具名扬声器床与 ADM 点场景；其目标、坐标及属性遵循[通用渲染合同](rendering.md)。
+
+## 构建与宿主
+
+`query_capability` 报告当前二进制中的模块和算法可用性。具体输入的节目、属性组合与目标布局由相应处理入口验证。
+
+| 构建或接口 | 当前合同 |
+| --- | --- |
+| 默认无后端构建 | 合成帧创建、持有及查询可用；未编入的解码与渲染入口返回 `OOA_UNSUPPORTED` |
+| 完整构建 | 按固定 FFmpeg、KISS FFT、libear 和标准表配置启用相应模块；CLI 另需固定 Boost 组件 |
+| C ABI | C11 头文件、版本化函数表、旧结构前缀、不可变帧及独立引用所有权；当前为预发布兼容验证阶段 |
+| 线程 | decoder 与 renderer 在宿主工作线程串行调用；`OOA_CAP_REALTIME` 为 false。音频设备回调消费宿主准备的 PCM |
+| 平台证据 | macOS arm64 已验证构建、安装迁移、C11 与 Python FFI 消费；Linux、Windows 和其他架构需要对应运行验收 |
+
+库独立于 JUCE、播放器界面和系统输出设备。Moonwake 是集成客户端，其设备协商、效果链和物理扬声器验收归宿主管理。C 接口的调用步骤与示例见[宿主接口](HOST_API.md)。
+
+## 稳定版验收与后续格式
+
+现有验证包括定向边界/状态测试、ASan/UBSan、独立公式与向量，以及五份真实 JOC 素材的完整解码和布局/分块对照。首个稳定 profile 仍需完成覆盖引导解析测试、长期资源与状态序列验证、可重复 CI 和支持平台矩阵，以及公开 ABI 冻结清单。有限次测试的成功范围随对应版本和配置记录。
+
+完整 ISF 角向控制、JOC 的 LFE2 来源绑定及更广的编码工具组合单独推进。TrueHD 对象音频、ADM/BW64 输入、IAMF 与 MPEG-H 属于后续格式方向，各自需要适配器、来源与语义证据。规范向量、真实节目兼容、厂商参考输出和物理声场依据[验证规范](VALIDATION.md)分别报告。

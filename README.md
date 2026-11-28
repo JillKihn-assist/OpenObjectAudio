@@ -12,12 +12,15 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 - 对象场景采用明确的坐标、声道语义和时间基准。
 - 渲染器根据实际扬声器几何输出 PCM，覆盖立体声与带高度声道的布局。
 - 流式读取、时间戳、重置与跳转保持可重复。
-- 稳定 C 接口服务 C++、Rust 等宿主；Moonwake 是首个计划集成客户端。
+- 版本化 C 接口服务 C++、Rust 等宿主；Moonwake 是首个集成客户端；库的接口、支持范围和发布节奏独立维护。
 
 ## 设计文档
 
+- [当前支持范围](docs/SUPPORT.md)：0.2.0 的载体、节目、渲染算法、目标布局与平台边界。
+
 - [顶层架构](docs/ARCHITECTURE.md)：模块职责、流式场景、时间、内存、线程与能力边界。
 - [宿主接口与 CLI](docs/HOST_API.md)：当前可构建接口、安装、调用和能力边界。
+- [独立 C11 示例](examples/README.md)：使用已安装 SDK 进行流式解码与合成场景渲染。
 - [C ABI 设计](docs/API_DESIGN.md)：完整目标契约及后续冻结条件。
 - [研发路线图](docs/ROADMAP.md)：阶段产物与发布门槛。
 - [解码器集成](docs/DECODER_INTEGRATION.md)、[E-AC-3 / JOC](docs/formats/eac3-joc.md)、[OAMD](docs/formats/oamd.md)、[原生绑定](docs/formats/joc-scene-binding.md)、[渲染](docs/rendering.md)、[相位模型](docs/algorithms/joc-phase.md)：技术合同、依赖与已核对的范围。

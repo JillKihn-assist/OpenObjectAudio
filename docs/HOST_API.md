@@ -27,6 +27,8 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 
 ## 状态推进
 
+当前 `ooa_decoder_config.presentation_source_id` 只接受 `0`，选择独立节目 ID 0；非零值返回 `OOA_UNSUPPORTED`。所选节目支持至多一个 dependent 子流。额外独立节目、多个 dependent 及 converted-from-AC-3 类型由解码阶段报告不支持。分帧器能识别的拓扑范围见[载体文档](formats/eac3-joc.md)，解码与渲染范围见[支持矩阵](SUPPORT.md)。
+
 1. 以 `ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api)` 获取表。检查返回状态、字段完整写入长度和所需函数指针。
 2. 清零配置并填写 `struct_size`，选择 `OOA_INSPECT`、`OOA_BASE_AUDIO` 或 `OOA_COMPLETE_SCENE`，设置初始 epoch。意图区分结构检查、基础声道 PCM 和完整原生场景。
 3. `decoder_push` 接受 AU 或任意字节分块，返回实际接受数。`OOA_NEED_OUTPUT` 时先调用 receive，再重投尚未接受的字节。
@@ -80,4 +82,4 @@ MOV/MP4 以完整六块 AU 交付。Matroska、WAVE 适配器复用核心同步�
 
 裸流导出保留实际解码范围及滤波前后缀，作者内容终点标为未知。容器导出按可见的包时间、skip/discard 与有效范围求交，报告实际写出的源样本区间。输出先暂存，成功排空并完成文件后再写入最终路径；已有目标需显式 `--overwrite`。
 
-[C 渲染示例](../examples/c_render.c)只创建合成 PCM 并输出数字。测试中的 C11 与独立 ctypes 消费者验证函数表、实际 PCM、容量、所有权和状态转换；自动测试保持无声、无原生窗口。
+[独立 C11 示例](../examples/README.md)通过安装后的 `OOA::ooa` 目标构建。流式解码示例读取裸流，演示部分输入接受、背压、配置确认和 EOF 排空，打印实际 PCM 统计；渲染示例创建合成场景并输出两个样本。测试中的 C11 与独立 ctypes 消费者验证函数表、实际 PCM、容量、所有权和状态转换；自动测试保持无声、无原生窗口。

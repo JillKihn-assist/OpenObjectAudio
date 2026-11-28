@@ -46,5 +46,8 @@ int main(void) {
     }
     api.renderer_destroy(renderer);
     api.frame_release(frame);
+    if (status != OOA_OK)
+        fprintf(stderr, "Rendering failed: OOA status %d%s\n", (int)status,
+                status == OOA_UNSUPPORTED ? " (this SDK needs the scene renderer / libear)" : "");
     return status == OOA_OK ? 0 : 1;
 }
