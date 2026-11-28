@@ -53,7 +53,7 @@
 | Python 封装 | 安装在 `share/OpenObjectAudio/python` 的 ctypes 封装，提供基础声道解码会话与 Python 自有 PCM；场景、渲染与播放不在首期范围，见 [PYTHON.md](PYTHON.md) |
 | 构建与校验工具 | [`tools/build_sdk.py`](SDK_BUILD.md) 从本地固定材料构建默认核心或完整 SDK 并验证安装；[`tools/verify_audio.py`](VERIFY_AUDIO.md) 按清单比较 CLI 输出与参考 |
 | 线程 | decoder 与 renderer 在宿主工作线程串行调用；`OOA_CAP_REALTIME` 为 false。音频设备回调消费宿主准备的 PCM |
-| 平台证据 | macOS arm64 和 Ubuntu 24.04 arm64／GCC 13 已验证完整 Release 构建、安装迁移、C11／ctypes 消费及 CLI；macOS 另有 ASan/UBSan 验证。Linux x64、Windows 及其他平台/构建组合继续独立验收 |
+| 平台证据 | macOS arm64 和 Ubuntu 24.04 arm64／GCC 13 已验证完整 Release 构建、安装迁移、C11／ctypes 消费及 CLI；macOS 另有 ASan/UBSan 验证。Ubuntu 24.04 x64／GCC 13 已验证完整 Release 构建（Unix Makefiles 与 Ninja Multi-Config）、安装迁移、C11／ctypes／Python／ADM C++ 消费及 CLI，ASan/UBSan 构建同样全部通过，见[验证记录](VALIDATION.md#linux-x64-完整后端)。Windows 及其他平台/构建组合继续独立验收 |
 
 库独立于 JUCE、播放器界面和系统输出设备。Moonwake 是集成客户端，其设备协商、效果链和物理扬声器验收归宿主管理。C 接口的调用步骤与示例见[宿主接口](HOST_API.md)。
 
