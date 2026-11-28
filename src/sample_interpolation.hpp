@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "ooa/scene.hpp"
+#include "ooa/scene_frame.hpp"
 
 #include <algorithm>
 #include <array>
@@ -74,6 +74,27 @@ inline ObjectState interpolate_physical(const ObjectState& first, const ObjectSt
 
 inline std::uint64_t sample_distance(std::int64_t first, std::int64_t last) noexcept {
     return static_cast<std::uint64_t>(last) - static_cast<std::uint64_t>(first);
+}
+
+inline bool has_fractional_endpoints(const AdmPolarRamp& ramp) noexcept {
+    return ramp.begin_fraction.numerator != 0 || ramp.end_fraction.numerator != 0;
+}
+
+struct AdmRampDistances {
+    double from_begin;
+    double to_end;
+};
+
+// The sample is inside [begin_sample, end_sample).
+inline AdmRampDistances adm_ramp_distances(const AdmPolarRamp& ramp, std::int64_t sample) noexcept {
+    const auto [begin_num, begin_den] = ramp.begin_fraction;
+    const auto [end_num, end_den] = ramp.end_fraction;
+    // Take the complement before converting so a fraction near one cannot
+    // erase the remaining distance at the final active sample.
+    return {static_cast<double>(sample_distance(ramp.begin_sample, sample)) +
+                static_cast<double>(begin_num) / static_cast<double>(begin_den),
+            static_cast<double>(sample_distance(sample, ramp.end_sample) - 1) +
+                static_cast<double>(end_den - end_num) / static_cast<double>(end_den)};
 }
 
 } // namespace ooa::detail

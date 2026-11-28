@@ -313,6 +313,62 @@ void precise_ramp_samples() {
     }
 }
 
+void fractional_ramp_samples() {
+    auto session = renderer(make_layout(LayoutPreset::stereo));
+    constexpr auto lo = std::numeric_limits<std::int64_t>::min();
+    constexpr auto hi = std::numeric_limits<std::int64_t>::max();
+    const AdmPolarState left{30,0,1,1}, right{-30,0,1,1};
+    constexpr std::array pcm{.5f, -.75f, .25f, -1.f};
+    // Independent Python EAR stereo gains at samples 1..4 for (.5, 2.5).
+    // Apply the signed input to the two endpoint-gain sequences.
+    constexpr float expected[][4]{{.375f, -.1875f, 0, 0}, {.125f, -.5625f, .25f, -1}};
+    for (const auto origin : std::array<std::int64_t, 3>{lo, 0, hi - 5}) {
+        const AdmPolarRamp ramp{origin + 1, origin + 3, left, right, {1, 2}, {1, 2}};
+        const auto run = [&](std::uint32_t offset, std::uint32_t count) {
+            auto scene = point(origin + 1 + offset, count, ramp);
+            scene.planes[0].samples.assign(pcm.begin() + offset, pcm.begin() + offset + count);
+            return render(*session, scene);
+        };
+        session->reset(7);
+        const auto whole = run(0, 4);
+        for (std::size_t c = 0; c < whole.planes.size(); ++c)
+            for (std::size_t i = 0; i < pcm.size(); ++i)
+                close(whole.planes[c][i], expected[c][i], 1e-6, "fractional signed PCM");
+
+        const auto check_range = [&](const RenderedAudio& chunk, std::uint32_t offset) {
+            for (std::size_t c = 0; c < chunk.planes.size(); ++c)
+                check(std::equal(chunk.planes[c].begin(), chunk.planes[c].end(),
+                                 whole.planes[c].begin() + offset),
+                      "original fractional PCM survives reframing and seek");
+        };
+        for (const auto boundary : {1u, 2u, 3u}) {
+            session->reset(7);
+            check_range(run(0, boundary), 0);
+            check_range(run(boundary, 4 - boundary), boundary);
+        }
+        session->reset(7);
+        check_range(run(1, 2), 1);
+    }
+
+    session->reset(7);
+    const AdmPolarRamp long_fade{lo, hi, left, right, {}, {1, 2}};
+    const auto tail = render(*session, point(hi - 1, 1, long_fade));
+    const auto residual = std::ldexp(1., -65);
+    close(tail.planes[0][0], residual, residual * 2e-7, "fractional residual across full clock span");
+    close(tail.planes[1][0], 1, 1e-6, "fractional final gain across full clock span");
+
+    session->reset(7);
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    const AdmPolarRamp short_fade{0, 1, left, right, {1, 2}, {max - 1, max}};
+    const auto short_tail = render(*session, point(0, 2, short_fade));
+    const auto short_residual = std::ldexp(1., -63);
+    close(short_tail.planes[0][0], short_residual, short_residual * 2e-7,
+          "fractional endpoint complement remains positive");
+    close(short_tail.planes[1][0], 1, 1e-6, "fractional endpoint nearly reached");
+    close(short_tail.planes[0][1], 0, 1e-6, "fractional ramp holds final left gain");
+    close(short_tail.planes[1][1], 1, 1e-6, "fractional ramp holds final right gain");
+}
+
 void admission() {
     auto target = make_layout(LayoutPreset::surround_5_1);
     auto session = renderer(target);
@@ -365,6 +421,7 @@ int main() {
         admission();
         layout_admission_at_installed_speakers();
         precise_ramp_samples();
+        fractional_ramp_samples();
         std::cout << "Known-scene renderer PCM, timing, geometry and lifecycle passed\n";
         return 0;
     } catch (const std::exception& ex) {

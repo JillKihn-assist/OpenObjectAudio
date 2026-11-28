@@ -7,6 +7,7 @@
 #include <iterator>
 #include <limits>
 #include <unordered_set>
+#include <utility>
 
 namespace ooa {
 namespace {
@@ -28,9 +29,43 @@ bool valid(const AdmPolarState& state) noexcept {
            std::isfinite(state.gain) && state.gain >= 0.0;
 }
 
+bool valid(SampleFraction value) noexcept {
+    return value.numerator < value.denominator;
+}
+
+bool fraction_less(SampleFraction a, SampleFraction b) noexcept {
+    // Equal integer parts leave two remainders to compare. Taking reciprocals
+    // reverses their order and avoids a potentially overflowing cross product.
+    bool reversed = false;
+    for (;;) {
+        const auto a_integer = a.numerator / a.denominator;
+        const auto b_integer = b.numerator / b.denominator;
+        if (a_integer != b_integer)
+            return reversed ? a_integer > b_integer : a_integer < b_integer;
+        a.numerator %= a.denominator;
+        b.numerator %= b.denominator;
+        if (a.numerator == 0 || b.numerator == 0)
+            return reversed ? a.numerator > b.numerator : a.numerator < b.numerator;
+        std::swap(a.numerator, a.denominator);
+        std::swap(b.numerator, b.denominator);
+        reversed = !reversed;
+    }
+}
+
+bool ordered_endpoints(const PhysicalRamp& ramp) noexcept {
+    return ramp.begin_sample <= ramp.end_sample;
+}
+
+bool ordered_endpoints(const AdmPolarRamp& ramp) noexcept {
+    return valid(ramp.begin_fraction) && valid(ramp.end_fraction) &&
+           (ramp.begin_sample < ramp.end_sample ||
+            (ramp.begin_sample == ramp.end_sample &&
+             !fraction_less(ramp.begin_fraction, ramp.end_fraction)));
+}
+
 bool valid_motion(const ObjectMotion& motion) noexcept {
     return std::visit([](const auto& ramp) {
-        return ramp.begin_sample <= ramp.end_sample && valid(ramp.first) && valid(ramp.last);
+        return ordered_endpoints(ramp) && valid(ramp.first) && valid(ramp.last);
     }, motion);
 }
 
@@ -163,7 +198,12 @@ ObjectState sample_physical(const PhysicalRamp& ramp, std::int64_t sample) noexc
 }
 
 double gain_ramp_fraction(const AdmPolarRamp& ramp, std::int64_t sample) noexcept {
-    return fraction(ramp.begin_sample, ramp.end_sample, sample);
+    if (!detail::has_fractional_endpoints(ramp))
+        return fraction(ramp.begin_sample, ramp.end_sample, sample);
+    if (sample >= ramp.end_sample) return 1.0;
+    if (sample < ramp.begin_sample) return 0.0;
+    const auto [from_begin, to_end] = detail::adm_ramp_distances(ramp, sample);
+    return from_begin / (from_begin + to_end);
 }
 
 } // namespace ooa

@@ -197,6 +197,57 @@ void timing() {
           "odd full-width interval preserves one-sample numerator at its midpoint");
 }
 
+void fractional_timing() {
+    constexpr auto lo = std::numeric_limits<std::int64_t>::min();
+    constexpr auto hi = std::numeric_limits<std::int64_t>::max();
+    for (const auto origin : std::array<std::int64_t, 3>{lo, 0, hi - 3}) {
+        const AdmPolarRamp ramp{origin + 1, origin + 3, {}, {}, {1, 2}, {1, 2}};
+        check(gain_ramp_fraction(ramp, origin) == 0 &&
+              gain_ramp_fraction(ramp, origin + 1) == .25 &&
+              gain_ramp_fraction(ramp, origin + 2) == .75 &&
+              gain_ramp_fraction(ramp, origin + 3) == 1,
+              "half-sample endpoints maintain phase at any clock position");
+    }
+    const AdmPolarRamp thirds{1, 4, {}, {}, {1, 3}, {2, 3}};
+    check(std::abs(gain_ramp_fraction(thirds, 1) - .125) < 1e-15 &&
+          std::abs(gain_ramp_fraction(thirds, 2) - .5) < 1e-15 &&
+          std::abs(gain_ramp_fraction(thirds, 3) - .875) < 1e-15,
+          "different fractional residues affect duration and starting phase");
+    const AdmPolarRamp span{lo, hi, {}, {}, {1, 2}, {1, 3}};
+    check(gain_ramp_fraction(span, lo) == std::ldexp(1., -65) &&
+          gain_ramp_fraction(span, 0) == .5 && gain_ramp_fraction(span, hi) == 1,
+          "fractional ramp spans the full signed clock");
+
+    auto data = example();
+    auto& adm = object(data, 1);
+    std::get<AdmPolarRamp>(adm.initial).end_sample = 0;
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    const SampleFraction one_third{max / 3, max};
+    const SampleFraction near_one{max - 1, max}, below_near_one{max - 2, max - 1};
+    const AdmPolarRamp instant{1, 1, {}, {}, {1, 3}, one_third};
+    const AdmPolarRamp short_ramp{2, 2, {}, {}, near_one, below_near_one};
+    adm.updates = {instant, short_ramp};
+    const auto scene = build(data);
+    const auto& object = std::get<MonoObject>(scene->data().elements[1].content);
+    check(&motion_at(object, 0) == &object.initial &&
+          &motion_at(object, 1) == &object.updates[0] &&
+          &motion_at(object, 2) == &object.updates[1],
+          "fractional motion updates activate at their integer ceilings");
+    for (const auto& update : object.updates) {
+        const auto& ramp = std::get<AdmPolarRamp>(update);
+        check(gain_ramp_fraction(ramp, ramp.begin_sample - 1) == 0 &&
+              gain_ramp_fraction(ramp, ramp.begin_sample) == 1,
+              "same-ceiling endpoints hold the final value at the first covered sample");
+    }
+
+    adm.updates[1] = AdmPolarRamp{2, 2, {}, {}, below_near_one, near_one};
+    check(SceneFrame::create(data).error == FrameError::invalid_motion,
+          "same-ceiling endpoint order is exact even when both fractions round to one");
+    adm.updates = {instant, AdmPolarRamp{1, 1, {}, {}, {1, 4}, {1, 4}}};
+    check(SceneFrame::create(data).error == FrameError::conflicting_update,
+          "distinct real updates still require distinct integer activation samples");
+}
+
 void invalid_inputs() {
     auto reject = [](auto mutate, FrameError expected) {
         auto data = example();
@@ -221,6 +272,10 @@ void invalid_inputs() {
     reject([](auto& d){ object(d).updates.push_back(PhysicalRamp{1,1,{},{}}); }, FrameError::conflicting_update);
     reject([](auto& d){ std::get<PhysicalRamp>(object(d).initial).first.gain = -1; }, FrameError::invalid_motion);
     reject([](auto& d){ std::get<AdmPolarRamp>(object(d,1).initial).last.azimuth = 190; }, FrameError::invalid_motion);
+    reject([](auto& d){ std::get<AdmPolarRamp>(object(d,1).initial).begin_fraction = {0, 0}; },
+           FrameError::invalid_motion);
+    reject([](auto& d){ std::get<AdmPolarRamp>(object(d,1).initial).end_fraction = {3, 3}; },
+           FrameError::invalid_motion);
     reject([](auto& d){ d.blobs[0].bytes.back() |= 1; }, FrameError::invalid_blob);
     reject([](auto& d){ d.blobs[0].bit_count = 17; }, FrameError::invalid_blob);
     reject([](auto& d){ d.blobs[0].source_bit_offset = UINT64_MAX-4; }, FrameError::invalid_blob);
@@ -249,6 +304,7 @@ int main() {
         bindings();
         beds();
         timing();
+        fractional_timing();
         invalid_inputs();
         std::cout << "Scene frame tests passed\n";
     } catch (const std::exception& e) {

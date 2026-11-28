@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/renderer.hpp"
+#include "../sample_interpolation.hpp"
 
 #include <ear/bs2051.hpp>
 #include <ear/dsp/gain_interpolator.hpp>
@@ -112,6 +113,26 @@ struct ObjectBuffer {
             count -= chunk;
         }
     }
+
+    void apply_fractional(const float* input, const AdmPolarRamp& ramp,
+                          std::int64_t origin, std::int64_t sample, std::int64_t stop,
+                          const Gains& first, const Gains& last) {
+        for (; sample < stop; ++sample) {
+            const auto [from_begin, to_end] = detail::adm_ramp_distances(ramp, sample);
+            // Use the shorter distance directly so very small gains survive
+            // even when the phase measured from the other endpoint rounds to 1.
+            const bool nearer_end = to_end < from_begin;
+            const auto& from = nearer_end ? last : first;
+            const auto& to = nearer_end ? first : last;
+            const auto fraction = std::min(from_begin, to_end) / (from_begin + to_end);
+            const auto offset = static_cast<std::size_t>(sample - origin);
+            for (std::size_t c = 0; c < planes.size(); ++c) {
+                const auto gain = std::lerp(static_cast<double>(from[c]),
+                                            static_cast<double>(to[c]), fraction);
+                planes[c][offset] = input[offset] * static_cast<float>(gain);
+            }
+        }
+    }
 };
 
 void mix(const std::vector<float>& signal, std::vector<float>& out) {
@@ -127,10 +148,6 @@ void render_bed(const DirectSpeakers& bed, const SceneFrame& frame, RenderedAudi
         if (target == out.layout.end()) throw RenderError::missing_speaker;
         mix(frame.plane(bed.signals[i])->samples, out.planes[target - out.layout.begin()]);
     }
-}
-
-std::uint64_t elapsed(std::int64_t begin, std::int64_t end) noexcept {
-    return static_cast<std::uint64_t>(end) - static_cast<std::uint64_t>(begin);
 }
 
 void gains_at(const Gains& first, const Gains& last, std::uint64_t phase,
@@ -206,27 +223,34 @@ struct EarRenderer::ObjectPanner {
         Gains last(targets.size());
         gains(ramp.last, last);
         if (sample < ramp.end_sample) {
-            Gains first(targets.size()), a(targets.size()), b(targets.size());
+            Gains first(targets.size());
             gains(ramp.first, first);
-            const auto duration = elapsed(ramp.begin_sample, ramp.end_sample);
-            // Align the DSP window to the original ramp so a re-framed stream
-            // evaluates the same endpoint values and the same local phase.
-            while (sample < std::min(stop, ramp.end_sample)) {
-                const auto phase = elapsed(ramp.begin_sample, sample);
-                const auto offset = phase % window_size;
-                const auto window_end = std::min<std::uint64_t>(window_size, duration - (phase - offset));
-                // The set bits in window_end partition this window into
-                // descending powers of two. Its highest bit differing from
-                // offset selects the subwindow containing this sample.
-                const auto length = std::bit_floor(offset ^ window_end);
-                const auto local = offset % length;
-                const auto base = phase - local;
-                const auto count = std::min<std::uint64_t>(length - local, stop - sample);
-                gains_at(first, last, base, duration, a);
-                gains_at(first, last, base + length, duration, b);
-                out.apply(input, sample - origin, count, a, b, static_cast<SampleIndex>(local),
-                          static_cast<SampleIndex>(length));
-                sample += static_cast<std::int64_t>(count);
+            if (detail::has_fractional_endpoints(ramp)) {
+                const auto ramp_stop = std::min(stop, ramp.end_sample);
+                out.apply_fractional(input, ramp, origin, sample, ramp_stop, first, last);
+                sample = ramp_stop;
+            } else {
+                Gains a(targets.size()), b(targets.size());
+                const auto duration = detail::sample_distance(ramp.begin_sample, ramp.end_sample);
+                // Align DSP windows to the original ramp to preserve the
+                // endpoint values and local phase after reframing.
+                while (sample < std::min(stop, ramp.end_sample)) {
+                    const auto phase = detail::sample_distance(ramp.begin_sample, sample);
+                    const auto offset = phase % window_size;
+                    const auto window_end = std::min<std::uint64_t>(window_size, duration - (phase - offset));
+                    // The set bits in window_end partition this window into
+                    // descending powers of two. Its highest bit differing from
+                    // offset selects the subwindow containing this sample.
+                    const auto length = std::bit_floor(offset ^ window_end);
+                    const auto local = offset % length;
+                    const auto base = phase - local;
+                    const auto count = std::min<std::uint64_t>(length - local, stop - sample);
+                    gains_at(first, last, base, duration, a);
+                    gains_at(first, last, base + length, duration, b);
+                    out.apply(input, sample - origin, count, a, b, static_cast<SampleIndex>(local),
+                              static_cast<SampleIndex>(length));
+                    sample += static_cast<std::int64_t>(count);
+                }
             }
         }
         out.apply(input, sample - origin, stop - sample, last, last);

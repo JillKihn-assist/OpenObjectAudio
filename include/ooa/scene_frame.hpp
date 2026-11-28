@@ -49,7 +49,23 @@ struct FrameRamp {
 };
 
 using PhysicalRamp = FrameRamp<ObjectState>;
-using AdmPolarRamp = FrameRamp<AdmPolarState>;
+
+struct SampleFraction {
+    std::uint64_t numerator{};
+    std::uint64_t denominator{1};
+};
+
+struct AdmPolarRamp {
+    // Each integer is the ceiling of the original absolute sample position.
+    std::int64_t begin_sample{};
+    std::int64_t end_sample{};
+    AdmPolarState first;
+    AdmPolarState last;
+    // Subtract each fraction in [0, 1) from its integer to get the true endpoint.
+    SampleFraction begin_fraction{};
+    SampleFraction end_fraction{};
+};
+
 using ObjectMotion = std::variant<PhysicalRamp, AdmPolarRamp>;
 
 struct MonoObject {
@@ -126,7 +142,7 @@ private:
 // Borrowed from a validated frame, with sample in the frame's half-open interval.
 [[nodiscard]] const ObjectMotion& motion_at(const MonoObject& object, std::int64_t sample) noexcept;
 [[nodiscard]] ObjectState sample_physical(const PhysicalRamp& ramp, std::int64_t sample) noexcept;
-// Interpolate the two endpoint loudspeaker gain vectors using this fraction.
+// Interpolate the two endpoint loudspeaker gain vectors of a valid ramp.
 [[nodiscard]] double gain_ramp_fraction(const AdmPolarRamp& ramp, std::int64_t sample) noexcept;
 
 } // namespace ooa
