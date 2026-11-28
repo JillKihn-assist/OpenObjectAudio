@@ -550,7 +550,7 @@ diff --git a/include/bw64/reader.hpp b/include/bw64/reader.hpp
      }
  
      /**
-@@ -261,49 +227,163 @@
+@@ -261,49 +227,167 @@
      template <typename T, typename std::enable_if<
                                std::is_floating_point<T>::value, int>::type = 0>
      uint64_t read(T* outBuffer, uint64_t frames) {
@@ -636,8 +636,10 @@ diff --git a/include/bw64/reader.hpp b/include/bw64/reader.hpp
 +    }
 +
 +    void seekTo(uint64_t position) {
-+      stream_.clear();
-+      stream_.seekg(static_cast<std::streamoff>(position), std::ios::beg);
++      at(position, [&] {
++        stream_.clear();
++        stream_.seekg(static_cast<std::streamoff>(position), std::ios::beg);
++      });
 +      if (!stream_.good()) {
 +        throw ReadError(ReadErrorKind::io, "could not seek in WAVE stream", position);
 +      }
@@ -658,9 +660,11 @@ diff --git a/include/bw64/reader.hpp b/include/bw64/reader.hpp
 +    }
 +
 +    void initialize() {
-+      stream_.clear();
-+      stream_.seekg(0, std::ios::end);
-+      const std::streamoff end = stream_.tellg();
++      const std::streamoff end = at(ReadError::unknownPosition, [&] {
++        stream_.clear();
++        stream_.seekg(0, std::ios::end);
++        return stream_.tellg();
++      });
 +      if (end < 0 || !stream_.good()) {
 +        throw ReadError(ReadErrorKind::io, "could not measure seekable WAVE stream");
 +      }
@@ -748,7 +752,7 @@ diff --git a/include/bw64/reader.hpp b/include/bw64/reader.hpp
  
        if (fileFormat_ != utils::fourCC("RIFF") &&
            fileFormat_ != utils::fourCC("BW64") &&
-@@ -315,7 +395,7 @@
+@@ -315,7 +399,7 @@
        }
      }
  
@@ -757,7 +761,7 @@ diff --git a/include/bw64/reader.hpp b/include/bw64/reader.hpp
        auto foundHeader = std::find_if(
            chunkHeaders_.begin(), chunkHeaders_.end(),
            [id](const ChunkHeader header) { return header.id == id; });
-@@ -327,64 +407,103 @@
+@@ -327,64 +411,103 @@
        throw std::runtime_error(errorMsg.str());
      }
  
@@ -913,7 +917,7 @@ diff --git a/include/bw64/reader.hpp b/include/bw64/reader.hpp
      uint32_t fileFormat_;
      uint32_t fileSize_;
      uint16_t channelCount_;
-@@ -392,7 +511,8 @@
+@@ -392,7 +515,8 @@
      uint16_t formatTag_;
      uint16_t bitsPerSample_;
  

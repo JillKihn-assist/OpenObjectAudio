@@ -112,8 +112,13 @@ Bw64Source::Bw64Source(std::unique_ptr<std::istream> stream, const Bw64Limits& l
         throw Bw64Error(Bw64ErrorKind::invalid_argument, std::nullopt, "missing BW64 input stream");
     }
 
-    // Translate stream flags into the same typed errors for all owned streams.
-    stream_->exceptions(std::ios::goodbit);
+    if (!stream_->rdbuf()) {
+        throw Bw64Error(Bw64ErrorKind::io, std::nullopt, "missing BW64 input stream buffer");
+    }
+
+    // Reset incoming state before enabling rethrow of exceptions from the input buffer.
+    stream_->clear();
+    stream_->exceptions(std::ios::badbit);
     with_bw64([&] {
         const bw64::ReaderLimits bounds{limits.max_axml_bytes, limits.max_chna_slots,
             limits.max_ds64_entries, limits.max_chunks, limits.max_pcm_bytes};

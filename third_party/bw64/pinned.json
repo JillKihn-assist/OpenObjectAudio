@@ -8,7 +8,7 @@
   "archive_root": "libbw64-d3dae5c74deada286994c8a4c2a03edd82d65589",
   "build_variant": "ooa-bounded-reader-v1",
   "patches_sha256": {
-    "bounded-reader.patch": "c79706148b82b8724b3bfabff7aa9babb52233c6497540facd17ff59ddfb738c"
+    "bounded-reader.patch": "0c6432121552902000595ba267fe2bf27ce6686616971c23f9384fe72737cff8"
   },
   "license": "Apache-2.0",
   "license_files": [

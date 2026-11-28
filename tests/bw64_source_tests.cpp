@@ -385,6 +385,19 @@ void malformed_format_chna_and_budgets() {
     expect_error(Bw64ErrorKind::invalid_argument, [] { Bw64Source source(std::unique_ptr<std::istream>{}); });
 }
 
+enum class StreamException { none, allocation, io };
+
+void throw_stream_exception(StreamException failure) {
+    if (failure == StreamException::allocation) throw std::bad_alloc{};
+    if (failure == StreamException::io) throw std::ios_base::failure("injected stream failure");
+}
+
+struct SeekException {
+    std::ios::seekdir direction;
+    std::streamoff offset;
+    StreamException failure;
+};
+
 class ControlledBuffer : public std::stringbuf {
 public:
     explicit ControlledBuffer(std::string bytes) : std::stringbuf(std::move(bytes), std::ios::in) {}
@@ -392,13 +405,19 @@ public:
     bool short_read{};
     bool unseekable{};
     std::optional<std::streamoff> rejected_seek;
+    StreamException read_exception{};
+    std::optional<SeekException> seek_exception;
 
 private:
     std::streamsize xsgetn(char* out, std::streamsize requested) override {
+        throw_stream_exception(read_exception);
         return std::stringbuf::xsgetn(out, requested - (short_read && requested > 0 ? 1 : 0));
     }
 
     pos_type seekoff(off_type offset, std::ios::seekdir direction, std::ios::openmode mode) override {
+        if (seek_exception && seek_exception->direction == direction && seek_exception->offset == offset) {
+            throw_stream_exception(seek_exception->failure);
+        }
         if (unseekable || (direction == std::ios::beg && rejected_seek == offset)) {
             return pos_type(off_type(-1));
         }
@@ -448,6 +467,74 @@ void stream_failure_and_recovery() {
     auto short_header = std::make_unique<ControlledStream>(basic());
     short_header->buffer.short_read = true;
     expect_error(Bw64ErrorKind::io, [&] { Bw64Source invalid(std::move(short_header)); }, 0);
+}
+
+template <class Operation>
+void expect_bad_alloc(Operation operation) {
+    try {
+        operation();
+    } catch (const std::bad_alloc&) {
+        return;
+    }
+    throw std::runtime_error("stream operation swallowed std::bad_alloc");
+}
+
+void expect_unpositioned_open_io(std::unique_ptr<std::istream> input) {
+    try {
+        Bw64Source source(std::move(input));
+    } catch (const Bw64Error& error) {
+        CHECK(error.kind == Bw64ErrorKind::io && !error.offset);
+        return;
+    }
+    throw std::runtime_error("stream without a measurable extent was accepted");
+}
+
+void stream_exception_types_and_recovery() {
+    auto input = std::make_unique<ControlledStream>(basic());
+    auto& control = input->buffer;
+    input->seekg(7);
+    input->setstate(std::ios::badbit | std::ios::eofbit);
+    Bw64Source source(std::move(input));
+    std::array<float, 2> samples{8.0f, 8.0f};
+
+    control.read_exception = StreamException::allocation;
+    expect_bad_alloc([&] { source.read(samples); });
+    CHECK(source.position() == 0 && samples == std::array{8.0f, 8.0f});
+    control.read_exception = StreamException::none;
+    expect_error(Bw64ErrorKind::io, [&] { source.read(samples); }, 44);
+    source.seek(0);
+    CHECK(source.read(samples) == 1 && samples == std::array{.5f, -.5f});
+
+    control.seek_exception = SeekException{std::ios::beg, 44, StreamException::allocation};
+    expect_bad_alloc([&] { source.seek(0); });
+    CHECK(source.position() == 1);
+    control.seek_exception->failure = StreamException::io;
+    expect_error(Bw64ErrorKind::io, [&] { source.seek(0); }, 44);
+    CHECK(source.position() == 1);
+    control.seek_exception.reset();
+    source.seek(0);
+
+    samples.fill(8.0f);
+    control.read_exception = StreamException::io;
+    expect_error(Bw64ErrorKind::io, [&] { source.read(samples); }, 44);
+    CHECK(source.position() == 0 && samples == std::array{8.0f, 8.0f});
+    control.read_exception = StreamException::none;
+    source.seek(0);
+    CHECK(source.read(samples) == 1 && samples == std::array{.5f, -.5f});
+
+    expect_unpositioned_open_io(std::make_unique<std::istream>(nullptr));
+
+    auto cannot_measure = std::make_unique<ControlledStream>(basic());
+    cannot_measure->buffer.seek_exception = SeekException{std::ios::end, 0, StreamException::io};
+    expect_unpositioned_open_io(std::move(cannot_measure));
+
+    auto cannot_scan = std::make_unique<ControlledStream>(basic());
+    cannot_scan->buffer.seek_exception = SeekException{std::ios::beg, 12, StreamException::io};
+    expect_error(Bw64ErrorKind::io, [&] { Bw64Source invalid(std::move(cannot_scan)); }, 12);
+
+    auto cannot_read_header = std::make_unique<ControlledStream>(basic());
+    cannot_read_header->buffer.read_exception = StreamException::allocation;
+    expect_bad_alloc([&] { Bw64Source invalid(std::move(cannot_read_header)); });
 }
 
 void allocation_failure_keeps_pcm_position() {
@@ -576,6 +663,7 @@ int main(int argc, char** argv) {
             extensible_pcm_extensions();
             malformed_format_chna_and_budgets();
             stream_failure_and_recovery();
+            stream_exception_types_and_recovery();
             allocation_failure_keeps_pcm_position();
             many_chna_slots();
         }
