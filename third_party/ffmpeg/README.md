@@ -4,7 +4,11 @@
 
 `eac3-observer.patch` 复用 AC-3/E-AC-3 已有语法解析，在 skip/aux 边界交付精确位范围。`ooa_eac3.h` 定义同步借用的回调、packet 坐标与错误处理。调用方在整个解码事务成功后提交数据，并在失败时丢弃候选。
 
-OOA 适配器从完整访问单元选定一个 independent 节目。每个观察器解码上下文只接收该节目的原始同步帧。私有 BSI 接口和观察器解码接受 independent ID 0…7；每组可带一个 ID 为 0 的 dependent，归属由它紧随的 independent 确定。观察事件保留原始子流 ID。普通 FFmpeg 解码入口沿用上游的 ID 0 规则。启用 `cons_noisegen` 时，FFmpeg 使用原始同步帧字节生成噪声种子，子流 ID 与 CRC 也参与计算。
+OOA 适配器从完整访问单元选定一个 independent 节目。观察器解码上下文接收该节目的原始同步帧，每组含一个 independent（ID 0…7 或 AC-3 核心）及最多八个从 ID 0 起连续编号的 dependent。私有 BSI 接口返回 AC-3/E-AC-3 的有效声道位置，观察事件携带码流子流 ID 以及同步帧在 packet 中的起点。普通 FFmpeg 解码入口保留 ID 0 规则。
+
+每个编码源分别保存 IMDCT 重叠样本、输出缓冲和噪声状态。启用 `cons_noisegen` 时，噪声种子来自该源同步帧的原始内容，包含子流 ID 和 CRC。按传输位置映射每个 dependent 的平面，可以替换 independent 的同名位置或加入新位置，每组最多输出 16 个具名声道。多个 dependent 同时占用同一位置和多 dependent 组中的双单声道标为 unsupported。
+
+多 dependent 组采用最后 dependent 的 `compr` 与逐块 `dynrng` 作为完整节目的 DRC，各源分别保留 dialnorm。中间 dependent 需要省略压缩词及逐块动态范围词，末 dependent 需要携带压缩词。增益预读复用音频语法解析，skip/aux 回调由各源实际解码时依次交付。显式 mono/stereo 兼容下混使用 independent 的音频。每个同步帧分别校验边界，九个最大尺寸的 E-AC-3 同步帧可组成 36,864 字节的时间组。
 
 补丁在同一音频组的各个已解码同步帧中读取 FFmpeg 解析出的 `eac3_extension_type_a`。任一 E-AC-3 子流置位时，组输出的 codec profile 为 `AV_PROFILE_EAC3_DDP_ATMOS`。每组独立计算，AC-3 核心帧自身贡献零。此标记描述码流声明。JOC、OAMD 及场景重构由各自的处理结果报告。
 
@@ -23,6 +27,16 @@ ctest --test-dir /tmp/ooa-with-ffmpeg --output-on-failure
 ```
 
 默认配置启用 E-AC-3 decoder 和 AC-3 parser，采用 scalar 实现进行数值验证。可通过 `CFLAGS`、`LDFLAGS` 启用 sanitizer；主库和测试需使用相应构建配置。CMake 核对构建记录中的补丁与私有头版本。
+
+## 耦合 AC-3 测试素材
+
+`tests/fixtures/ffmpeg/coupled_core.ac3` 含两个 384 字节的 48 kHz、96 kbit/s AC-3 同步帧。左、右声道分别为 557 Hz 和 733 Hz 的正弦波，LFE 输入为数字静音。该素材用于比较带声道耦合的 2.1 核心单独解码及其与 E-AC-3 dependent 组合时的 PCM。测试直接读取素材。以下命令可使用 FFmpeg 9.0.2（Homebrew 9.0.2_1，Apple clang 21.0.0）重建，SHA-256 为 `a64193dae3931255dcf9c246e55b1eee0c5179c6dc6e5ff919bcd5b42b930b14`。
+
+```sh
+ffmpeg -hide_banner -loglevel error -f lavfi \
+  -i 'aevalsrc=0.2*sin(2*PI*557*t)|0.2*sin(2*PI*733*t)|0:sample_rate=48000:channel_layout=2.1' \
+  -frames:a 2 -c:a ac3 -b:a 96k coupled_core.ac3
+```
 
 ## 本地文件配置
 

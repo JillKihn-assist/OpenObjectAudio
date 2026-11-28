@@ -20,7 +20,7 @@ FFmpeg[许可说明](https://ffmpeg.org/legal.html)区分默认LGPL与启用GPL�
 
 原版公开API在该样本仅交付downmix side-data。首个实现候选为固定后端的私有C shim与同步region observer：由现有skip/aux语法边界导出有序region，OOA持有原始AU并在worker调用返回前复制所需描述或payload。每次输入事务在成功解码后提交region，后端失败/concealment使该事务失效；一AU可有多个region及payload。正式typed side-data可作为后续上游接口方向。该私有后端边界与公开libooa ABI分别维护。
 
-固定后端当前按原生 ID 0…7 选择一个独立节目和至多一个 ID 0 dependent，包括普通 AC-3 core 与 E-AC-3 dependent 的组合。每子流持有独立噪声及音频历史，按原生 channel map 执行新增或替换；AC-3 的两个 CRC 分区分别验证。所选节目含多个 dependent 的组合仍需独立准入。未选节目通过完整 AU 结构验证后跳过，所选原始字节、CRC 和身份保持原值。相关源码：[parser限制](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3_parser.c#L130)、[音频block skip入口](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1262)、[dependent处理](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1550)。
+固定后端当前按原生 ID 0…7 选择一个独立节目和至多八个 ID 0…7 dependent，包括普通 AC-3 core 与 E-AC-3 dependent 的组合。每子流持有独立噪声及音频历史，按原生 channel map 执行新增或替换；AC-3 的两个 CRC 分区分别验证。多个 dependent 的最后一个提供扩展呈现的 DRC，前序 dependent 保持相应增益字段缺席。每个编码源独立维护 overlap、窗和噪声历史；dependent 可替换 independent 的对应位置，dependent 之间位置相争及多 dependent 双单声道按支持边界返回诊断。最终基础呈现最多 16 个具名位置。未选节目通过完整 AU 结构验证后跳过，所选原始字节、CRC 和身份保持原值。相关源码：[parser限制](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3_parser.c#L130)、[音频block skip入口](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1262)、[dependent处理](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1550)。
 
 明确选择公开接口、最小受控补丁或有限补充解析后，固定版本/补丁/许可与维护范围。完整音频语法状态继续归基础后端，源字段定界与payload语义的所有权分别记录。承载位置的支持清单包含auxdata、skipfld及实际覆盖向量。
 

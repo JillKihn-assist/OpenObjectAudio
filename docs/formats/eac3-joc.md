@@ -39,9 +39,11 @@
 
 ## 独立节目解码
 
-固定解码后端从每个已验证时间组提取原生 independent ID 0…7 中的一个节目及其至多一个 ID 0 dependent。独立 ID 0 的字节起点标记时间组；所选 independent 起点标记音频来源；所选最后一个同步帧的起点标记 EMDF 元数据 owner。输入的子流 ID、CRC 和载荷字节保持原值，word-swapped 输入在送入后端时恢复标准字节序。
+固定解码后端从每个已验证时间组提取原生 independent ID 0…7 中的一个节目及其至多八个 ID 0…7 dependent。独立 ID 0 的字节起点标记时间组；所选 independent 起点标记音频来源；所选最后一个同步帧的起点标记 EMDF 元数据 owner。输入的子流 ID、CRC 和载荷字节保持原值，word-swapped 输入在送入后端时恢复标准字节序。
 
-未选节目参与帧边界、顺序与组内一致性检查，其音频语法、CRC 和元数据保持跳过。后端仅维护所选节目的解码历史与配置；所选节目缺席返回 `presentation_not_found`，所选额外 dependent 返回 `additional_dependent`。节目选择及 PTS/DTS 映射见[宿主接口](../HOST_API.md#状态推进)。
+未选节目参与帧边界、顺序与组内一致性检查，其音频语法、CRC 和元数据保持跳过。后端仅维护所选节目的解码历史与配置；所选节目缺席返回 `presentation_not_found`，dependent 之间争用同一位置返回 `conflicting_dependent_channels`，多 dependent 的双单声道及超过 16 个最终位置各有拓扑诊断。节目选择及 PTS/DTS 映射见[宿主接口](../HOST_API.md#状态推进)。
+
+多 dependent 的基础呈现采用最后一个 dependent 的逐块动态增益和重压缩词，前面的 dependent 保持相应存在标志为零。编码源的 dialnorm、随机噪声、overlap 和窗状态分别保留；每个同步帧独立验证长度与 CRC。最多九个同步帧的组可以达到 36,864 字节，元数据来源仍保留每帧的实际位坐标。单 dependent 的既有兼容行为保持。一般元素流的多 dependent 解码与 CMAF 对象 profile、JOC 信号布局资格分别验收。
 
 ## 输入、所有权与错误
 

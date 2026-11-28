@@ -9,6 +9,7 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <limits>
 #include <utility>
 
@@ -139,9 +140,34 @@ void copy_syncframe(const Eac3SyncframeView& frame, std::uint8_t* out) {
             out[i] = frame.bytes[i ^ 1U];
 }
 
+OOAEC3HeaderV1 channel_header(const Eac3SyncframeResult& input, std::uint64_t origin) {
+    const auto source = origin + input.byte_offset;
+    // frmsiz encodes an 11-bit word count minus one.
+    std::array<std::uint8_t, 2 * (1 << 11)> normalized;
+    auto bytes = input.frame.bytes;
+    if (input.frame.header.byte_order == Eac3ByteOrder::word_swapped) {
+        copy_syncframe(input.frame, normalized.data());
+        bytes = std::span(normalized).first(bytes.size());
+    }
+    OOAEC3HeaderV1 parsed{};
+    const int status = ooa_eac3_parse_header_v1(bytes.data(), input.frame.header.frame_bytes, &parsed);
+    if (parsed.parser_detail && status == AVERROR_INVALIDDATA)
+        fail(Status::corrupt_audio, Stage::bitstream_header, source, parsed.parser_detail);
+    check_ffmpeg(status, Stage::bitstream_header, source);
+    return parsed;
+}
+
+int mapped_channel_count(std::uint16_t map) noexcept {
+    // TS 102 366 table E.1.4 assigns two locations to each of these map bits.
+    constexpr std::uint16_t pairs = 0x0400 | 0x0200 | 0x0040 | 0x0020 | 0x0010 | 0x0004;
+    return std::popcount(map) + std::popcount(static_cast<std::uint16_t>(map & pairs));
+}
+
+constexpr std::size_t max_dependents = 1 << 3;
+
 struct SelectedTimeGroup {
     std::size_t byte_offset{};
-    std::array<Eac3SyncframeResult, 2> frames;
+    std::array<Eac3SyncframeResult, 1 + max_dependents> frames;
     std::size_t frame_count{};
 
     std::span<const Eac3SyncframeResult> inputs() const noexcept {
@@ -177,7 +203,7 @@ struct FfmpegEac3Decoder::Impl {
         std::uint32_t sample_rate;
         std::uint8_t acmod;
         bool lfe;
-        std::optional<DependentChannels> dependent;
+        std::array<std::optional<DependentChannels>, max_dependents> dependents;
         bool operator==(const StreamConfig&) const = default;
     };
     std::optional<StreamConfig> format;
@@ -281,33 +307,44 @@ struct FfmpegEac3Decoder::Impl {
     }
 
     StreamConfig inspect_config(std::span<const Eac3SyncframeResult> inputs, std::uint64_t origin) const {
-        const auto& h = inputs.front().frame.header;
+        const auto& primary = inputs.front();
+        const auto& h = primary.frame.header;
         if (h.stream_type == Eac3StreamType::converted_from_ac3)
-            fail(Status::unsupported_substream, Stage::input, origin + inputs.front().byte_offset,
+            fail(Status::unsupported_substream, Stage::input, origin + primary.byte_offset,
                  static_cast<int>(Eac3SubstreamIssue::converted_from_ac3));
         StreamConfig config{h.stream_type, h.sample_rate_hz, h.audio_coding_mode, h.lfe_on, {}};
-        if (inputs.size() == 2) {
-            const auto& dependent = inputs[1];
+        if (inputs.size() == 1) return config;
+
+        const bool multiple = inputs.size() > 2;
+        if (h.audio_coding_mode == 0) {
+            const auto issue = multiple ? Eac3SubstreamIssue::dual_mono_with_multiple_dependents :
+                                          Eac3SubstreamIssue::dual_mono_with_dependent;
+            const auto offset = multiple ? primary.byte_offset : inputs[1].byte_offset;
+            fail(Status::unsupported_substream, Stage::input, origin + offset, static_cast<int>(issue));
+        }
+
+        const std::uint16_t primary_map = multiple ? channel_header(primary, origin).channel_map : 0;
+        std::uint16_t dependent_map = 0;
+        const auto dependents = inputs.subspan(1);
+        for (std::size_t id = 0; id < dependents.size(); ++id) {
+            const auto& dependent = dependents[id];
             const auto dep_source = origin + dependent.byte_offset;
-            if (h.audio_coding_mode == 0)
-                fail(Status::unsupported_substream, Stage::input, dep_source,
-                     static_cast<int>(Eac3SubstreamIssue::dual_mono_with_dependent));
-            OOAEC3HeaderV1 parsed{};
-            // frmsiz encodes an 11-bit word count minus one.
-            std::array<std::uint8_t, 2 * (1 << 11)> normalized;
-            auto bytes = dependent.frame.bytes;
-            if (dependent.frame.header.byte_order == Eac3ByteOrder::word_swapped) {
-                copy_syncframe(dependent.frame, normalized.data());
-                bytes = std::span(normalized).first(bytes.size());
+            const auto parsed = channel_header(dependent, origin);
+            if (parsed.acmod == 0 && (multiple || !parsed.channel_map_present)) {
+                const auto issue = multiple ? Eac3SubstreamIssue::dual_mono_with_multiple_dependents :
+                                              Eac3SubstreamIssue::dual_mono_dependent_without_channel_map;
+                fail(Status::unsupported_substream, Stage::input, dep_source, static_cast<int>(issue));
             }
-            const int status = ooa_eac3_parse_header_v1(bytes.data(), dependent.frame.header.frame_bytes, &parsed);
-            if (parsed.parser_detail && status == AVERROR_INVALIDDATA)
-                fail(Status::corrupt_audio, Stage::bitstream_header, dep_source, parsed.parser_detail);
-            check_ffmpeg(status, Stage::bitstream_header, dep_source);
-            if (parsed.acmod == 0 && !parsed.channel_map_present)
-                fail(Status::unsupported_substream, Stage::input, dep_source,
-                     static_cast<int>(Eac3SubstreamIssue::dual_mono_dependent_without_channel_map));
-            config.dependent = DependentChannels{parsed.acmod, parsed.lfe_on != 0, parsed.channel_map};
+            if (multiple) {
+                if (dependent_map & parsed.channel_map)
+                    fail(Status::unsupported_substream, Stage::input, dep_source,
+                         static_cast<int>(Eac3SubstreamIssue::conflicting_dependent_channels));
+                dependent_map |= parsed.channel_map;
+                if (mapped_channel_count(primary_map | dependent_map) > 16)
+                    fail(Status::unsupported_substream, Stage::input, dep_source,
+                         static_cast<int>(Eac3SubstreamIssue::channel_union_exceeds_limit));
+            }
+            config.dependents[id] = DependentChannels{parsed.acmod, parsed.lfe_on != 0, parsed.channel_map};
         }
         return config;
     }
@@ -379,7 +416,7 @@ Eac3DecodeResult FfmpegEac3Decoder::decode(std::span<const std::uint8_t> au, std
                  static_cast<int>(Eac3SubstreamIssue::presentation_not_found));
 
         // The AU validator guarantees at most six groups and the same sequential
-        // programme IDs in each. A dependent belongs to the preceding independent.
+        // programme IDs in each. At most eight dependents belong to the preceding independent.
         std::array<SelectedTimeGroup, 6> time_groups;
         std::size_t group_count = 0;
         bool selected_owner = false;
@@ -396,12 +433,8 @@ Eac3DecodeResult FfmpegEac3Decoder::decode(std::span<const std::uint8_t> au, std
                     group.frame_count = 1;
                 }
             } else if (selected_owner) {
-                if (header.substream_id != 0)
-                    fail(Status::unsupported_substream, Stage::input, origin + input.byte_offset,
-                         static_cast<int>(Eac3SubstreamIssue::additional_dependent));
                 auto& group = time_groups[group_count - 1];
-                group.frames[1] = input;
-                group.frame_count = 2;
+                group.frames[group.frame_count++] = input;
             }
         }
         const auto groups = std::span(time_groups).first(group_count);

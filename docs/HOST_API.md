@@ -29,9 +29,9 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 
 ## 状态推进
 
-`ooa_decoder_config.presentation_source_id` 接受原生独立节目 ID `0…7`，默认选择 `0`。每个 session 解码一个节目及其至多一个 ID 0 dependent。pending 配置和帧中的 `presentation_source_id` 保留原生 ID，`presentation_id` 为 `presentation_source_id + 1`。reset 保留选择；切换节目通过新 session 和 epoch 完成。
+`ooa_decoder_config.presentation_source_id` 接受原生独立节目 ID `0…7`，默认选择 `0`。每个 session 解码一个节目及其按顺序排列的至多八个 dependent（ID 0…7），交付最多 16 个具名基础 PCM 声道。pending 配置和帧中的 `presentation_source_id` 保留原生 ID，`presentation_id` 为 `presentation_source_id + 1`。reset 保留选择；切换节目通过新 session 和 epoch 完成。
 
-超出 `0…7` 的选择在创建时返回 `OOA_UNSUPPORTED`。完整 AU 确认所选节目缺席时，诊断位于 `OOA_STAGE_BASE`，后端原因是 `presentation_not_found`。所选节目含多个 dependent 或 converted-from-AC-3 类型时按实际拓扑报告不支持。整个 AU 先验证帧边界与分组结构；音频语法、CRC、JOC 和 OAMD 仅处理所选节目，未选节目的合法额外 dependent 保留为跳过内容。分组规则见[载体文档](formats/eac3-joc.md)，解码与渲染范围见[支持矩阵](SUPPORT.md)。
+超出 `0…7` 的选择在创建时返回 `OOA_UNSUPPORTED`。完整 AU 确认所选节目缺席时，诊断位于 `OOA_STAGE_BASE`，后端原因是 `presentation_not_found`。多个 dependent 分别补充独立位置或替换 independent 的对应位置；两个 dependent 争用同一位置、多 dependent 中出现双单声道、最终位置超过 16 个以及 converted-from-AC-3 类型按实际拓扑报告不支持。整个 AU 先验证帧边界与分组结构；音频语法、CRC、JOC 和 OAMD 仅处理所选节目，未选节目的合法额外 dependent 保留为跳过内容。分组规则见[载体文档](formats/eac3-joc.md)，解码与渲染范围见[支持矩阵](SUPPORT.md)。
 
 1. 以 `ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api)` 获取表。检查返回状态、字段完整写入长度和所需函数指针。
 2. 清零配置并填写 `struct_size`，选择 `OOA_INSPECT`、`OOA_BASE_AUDIO` 或 `OOA_COMPLETE_SCENE`，设置初始 epoch。意图区分结构检查、基础声道 PCM 和完整原生场景。

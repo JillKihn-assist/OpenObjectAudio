@@ -15,11 +15,13 @@ struct ProgrammeGain {
 };
 
 struct ChannelCoding {
-    // Optional second and third blocks. Each entry carries programme one's
-    // dynrng update; an empty entry reuses the preceding block's word.
+    // One entry per block after the first. An absent programme-one dynrng word
+    // reuses the preceding block's value.
     std::span<const std::optional<uint8_t>> later_dynrng{};
     unsigned short_transform_mask{};
     bool dither_only{};
+    unsigned substream_id{};
+    bool last_dependent = true;
 };
 
 // TS 102 366 E.1.2: 48 kHz audio blocks with uncoupled channels.
@@ -31,10 +33,12 @@ inline std::vector<uint8_t> channel_frame(unsigned acmod, bool lfe, unsigned fir
     constexpr std::array<unsigned, 8> full_band_channels{2, 1, 2, 3, 3, 4, 4, 5};
     const unsigned fbw = full_band_channels.at(acmod);
     const unsigned channels = fbw + lfe;
-    if (coding.later_dynrng.size() > 2) throw std::invalid_argument("block count");
+    if (coding.later_dynrng.size() > 2 && coding.later_dynrng.size() != 5)
+        throw std::invalid_argument("block count");
     const auto blocks = 1u + static_cast<unsigned>(coding.later_dynrng.size());
     std::vector<uint8_t> bytes(128 + (coding.dither_only ? 0 : (fbw * 73 + lfe * 7) * 2 * blocks));
-    if (dependent && !gain[0].compr) gain[0].compr = 0; // E.2.8.5: last dependent
+    if (bytes.size() > 4096) throw std::invalid_argument("syncframe size");
+    if (dependent && coding.last_dependent && !gain[0].compr) gain[0].compr = 0;
     int pos = 0;
     const auto put = [&](int width, unsigned value) {
         write(bytes, pos, width, value);
@@ -43,9 +47,9 @@ inline std::vector<uint8_t> channel_frame(unsigned acmod, bool lfe, unsigned fir
 
     put(16, 0x0b77);
     put(2, dependent);
-    put(3, 0);                       // substream 0
+    put(3, coding.substream_id);
     put(11, bytes.size() / 2 - 1);
-    put(4, blocks - 1);              // fscod and numblkscod
+    put(4, blocks == 6 ? 3 : blocks - 1);              // fscod and numblkscod
     put(3, acmod);
     put(1, lfe);
     put(5, 16);                      // bsid
@@ -59,14 +63,15 @@ inline std::vector<uint8_t> channel_frame(unsigned acmod, bool lfe, unsigned fir
         if (chanmap) put(16, *chanmap);
     }
     put(2, 0);                       // mixmdate, infomdate
-    if (!dependent) put(1, 1);       // convsync
+    if (!dependent && blocks < 6) put(1, 1); // convsync
     put(1, 0);                       // addbsie
+    if (blocks == 6) put(2, 2);      // AC-3 style exponents, AHT disabled
     put(10, coding.short_transform_mask ? 64 : 0); // blkswe
     if (acmod > 1) put(blocks, 0);   // cplinu then cplstre reuse
     for (unsigned block = 0; block < blocks; ++block)
         for (unsigned ch = 0; ch < fbw; ++ch) put(2, block == 0 ? 3 : 0); // D45 then reuse
     if (lfe) put(blocks, 1u << (blocks - 1)); // LFE D15 then reuse
-    if (!dependent) put(1, 0);       // convexpstre
+    if (!dependent) put(blocks == 6 ? 5 * fbw : 1, 0); // converter exponents
     put(10, coding.dither_only ? 0 : 1023);
     if (blocks > 1) put(1, 0);       // blkstrtinfoe
 

@@ -9,6 +9,9 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <stdexcept>
 
@@ -51,7 +54,7 @@ struct Decoder {
     }
 };
 
-Planes samples(const Decoder& d, int sample_count) {
+Planes samples(const Decoder& d, int sample_count, AVChannel silent_role = AV_CHAN_NONE) {
     const auto* f = d.frame;
     require(f->decode_error_flags == 0 && f->format == AV_SAMPLE_FMT_FLTP &&
             f->nb_samples == sample_count && f->ch_layout.order == AV_CHANNEL_ORDER_NATIVE,
@@ -60,7 +63,7 @@ Planes samples(const Decoder& d, int sample_count) {
     for (int i = 0; i < f->ch_layout.nb_channels; ++i) {
         const auto id = av_channel_layout_channel_from_index(&f->ch_layout, i);
         const auto* pcm = reinterpret_cast<const float*>(f->extended_data[i]);
-        require(std::any_of(pcm, pcm + f->nb_samples, [](float v) { return v != 0; }),
+        require(id == silent_role || std::any_of(pcm, pcm + f->nb_samples, [](float v) { return v != 0; }),
                 "empty channel plane");
         planes[id].assign(pcm, pcm + f->nb_samples);
     }
@@ -171,8 +174,12 @@ void parsed_headers() {
     require(independent.stream_type == 0 && independent.substream_id == 0 &&
             independent.acmod == 1 && independent.lfe_on == 0 &&
             independent.sample_rate == 48000 && independent.num_blocks == 6 &&
-            !independent.channel_map_present && !independent.channel_map && !independent.parser_detail,
+            !independent.channel_map_present && independent.channel_map == 0x4000 && !independent.parser_detail,
             "independent six-block header");
+
+    const auto core = read(eac3_fixture::ac3_mono());
+    require(core.stream_type == OOA_AC3_CORE && core.substream_id == 0 && !core.channel_map_present &&
+            core.channel_map == 0x4000, "AC-3 core effective mono locations");
 
     const auto implicit = read(channel_frame(6, true, 8192, true));
     const auto custom = read(channel_frame(6, true, 8192, true, 0xb801));
@@ -295,6 +302,226 @@ void compatibility_noise() {
     }
 }
 
+Bytes joined(const Bytes& first, const Bytes& second) {
+    auto result = first;
+    result.insert(result.end(), second.begin(), second.end());
+    return result;
+}
+
+void multiple_source_history() {
+    using eac3_fixture::ProgrammeGain;
+    const std::array<std::optional<uint8_t>, 2> no_updates{};
+    for (bool heavy : {false, true}) {
+        Decoder group, independent, rear, centre;
+        for (auto* d : {&group, &independent, &rear, &centre}) {
+            require(av_opt_set_int(d->ctx->priv_data, "heavy_compr", heavy, 0) == 0 &&
+                    av_opt_set_double(d->ctx->priv_data, "drc_scale", 0.75, 0) == 0 &&
+                    av_opt_set_int(d->ctx->priv_data, "target_level", -31, 0) == 0,
+                    "configure per-source dialnorm and extension DRC");
+        }
+        for (unsigned frame = 0; frame < 4; ++frame) {
+            const uint8_t word = frame % 2 ? 0x2d : 0xe0;
+            const std::array<std::optional<uint8_t>, 2> updates{word, std::nullopt};
+            const std::array<ProgrammeGain, 2> owner{{{26, word, 0xd2}, {}}};
+            auto primary_gain = owner, rear_gain = owner;
+            primary_gain[0].dialnorm = 31;
+            rear_gain[0].dialnorm = 29;
+            const std::array<ProgrammeGain, 2> ignored{{{31, 0xf0, 0x20}, {}}};
+            const std::array<ProgrammeGain, 2> intermediate{{{29, {}, {}}, {}}};
+            const unsigned rear_switch = frame == 1 ? 2 : 0, centre_switch = frame == 2;
+            const unsigned mantissa = 512 + frame * 512;
+            const auto base = channel_frame(7, true, mantissa, false, {}, ignored, {no_updates});
+            const auto d0 = channel_frame(2, false, 8192 + mantissa, true, 0x0200, intermediate,
+                                           {no_updates, rear_switch, false, 0, false});
+            const auto d1 = channel_frame(1, false, 4096 + mantissa, true, 0x4000, owner,
+                                           {updates, centre_switch, false, 1});
+            require(group.read(base, joined(d0, d1), true) == 0 &&
+                    independent.read(channel_frame(7, true, mantissa, false, {}, primary_gain, {updates}), {}, true) == 0 &&
+                    rear.read(channel_frame(2, false, 8192 + mantissa, false, {}, rear_gain, {updates, rear_switch}), {}, true) == 0 &&
+                    centre.read(channel_frame(1, false, 4096 + mantissa, false, {}, owner, {updates, centre_switch}), {}, true) == 0,
+                    "native presentation and three isolated gain-matched sources");
+            auto expected = samples(independent, 768);
+            const auto surrounds = samples(rear, 768);
+            expected[AV_CHAN_BACK_LEFT] = surrounds.at(AV_CHAN_FRONT_LEFT);
+            expected[AV_CHAN_BACK_RIGHT] = surrounds.at(AV_CHAN_FRONT_RIGHT);
+            expected[AV_CHAN_FRONT_CENTER] = samples(centre, 768).at(AV_CHAN_FRONT_CENTER);
+            require(samples(group, 768) == expected, "all source gains, windows and overlap");
+        }
+    }
+}
+
+void source_noise_isolation() {
+    for (bool raw_seed : {false, true}) {
+        for (bool change_rear : {false, true}) {
+            Decoder control, changed;
+            for (auto* d : {&control, &changed})
+                require(av_opt_set_int(d->ctx->priv_data, "cons_noisegen", raw_seed, 0) == 0,
+                        "set per-source noise strategy");
+            for (unsigned frame = 0; frame < 4; ++frame) {
+                const auto base = channel_frame(7, false, 0, false, {}, {}, {.dither_only = true});
+                auto stream = [&](bool rear, bool perturb) {
+                    const unsigned change = perturb && frame == 1;
+                    return channel_frame(rear ? 2 : 1, false, 512, true, rear ? 0x0200 : 0x4000, {},
+                                         {.short_transform_mask = change, .dither_only = !change,
+                                          .substream_id = rear ? 0u : 1u, .last_dependent = !rear});
+                };
+                require(control.read(base, joined(stream(true, false), stream(false, false)), true) == 0 &&
+                        changed.read(base, joined(stream(true, change_rear), stream(false, !change_rear)), true) == 0,
+                        "decode isolated noise histories");
+                auto expected = samples(control, 256), actual = samples(changed, 256);
+                for (const auto& [role, plane] : expected) {
+                    const bool changed_source = change_rear ? role == AV_CHAN_BACK_LEFT || role == AV_CHAN_BACK_RIGHT
+                                                            : role == AV_CHAN_FRONT_CENTER;
+                    if (!changed_source) require(actual.at(role) == plane, "unrelated source dither changed");
+                    else if (frame == 1) require(actual.at(role) != plane, "perturbation produced equal PCM");
+                }
+            }
+        }
+    }
+}
+
+void maximum_group() {
+    struct Location { unsigned map; AVChannel first, second = AV_CHAN_NONE; };
+    const std::array<Location, 8> locations{{
+        {0x0200, AV_CHAN_BACK_LEFT, AV_CHAN_BACK_RIGHT}, {0x4000, AV_CHAN_FRONT_CENTER},
+        {0x8000, AV_CHAN_FRONT_LEFT}, {0x0400, AV_CHAN_FRONT_LEFT_OF_CENTER, AV_CHAN_FRONT_RIGHT_OF_CENTER},
+        {0x0020, AV_CHAN_WIDE_LEFT, AV_CHAN_WIDE_RIGHT}, {0x0010, AV_CHAN_TOP_FRONT_LEFT, AV_CHAN_TOP_FRONT_RIGHT},
+        {0x0080, AV_CHAN_TOP_CENTER}, {0x0008, AV_CHAN_TOP_FRONT_CENTER}
+    }};
+    const auto base = channel_frame(7, true, 1536);
+    auto expected = decode(base);
+    const auto padded = [](Bytes f) {
+        f.resize(f.size() - 2);
+        f.resize(4096);
+        eac3_fixture::write(f, 21, 11, 2047);
+        eac3_fixture::update_crc(f);
+        return f;
+    };
+    Bytes compact, large, over_limit, collision;
+    for (unsigned id = 0; id < locations.size(); ++id) {
+        const auto& channel = locations[id];
+        const bool pair = channel.second != AV_CHAN_NONE;
+        const unsigned level = 3072 + id * 2048;
+        const auto reference = decode(channel_frame(pair ? 2 : 1, false, level));
+        expected[channel.first] = reference.at(pair ? AV_CHAN_FRONT_LEFT : AV_CHAN_FRONT_CENTER);
+        if (pair) expected[channel.second] = reference.at(AV_CHAN_FRONT_RIGHT);
+        const auto make = [&](unsigned map) {
+            return channel_frame(pair ? 2 : 1, false, level, true, map, {},
+                                 {.substream_id = id, .last_dependent = id == 7});
+        };
+        const auto dep = make(channel.map);
+        compact = joined(compact, dep);
+        large = joined(large, padded(dep));
+        over_limit = joined(over_limit, id == 2 ? make(0x0100) : dep);
+        collision = joined(collision, id == 2 ? make(0x4000) : dep);
+    }
+    require(expected.size() == 16 && decode(base, compact, true) == expected &&
+            decode(padded(base), large, true) == expected, "eight dependents; 16 native PCM planes; 36864-byte group");
+    Decoder history;
+    require(history.read(base, compact, true) == 0 && history.read(base, compact, true) == 0 &&
+            samples(history, 256) != expected, "second group carries per-source overlap");
+    avcodec_flush_buffers(history.ctx);
+    require(history.read(base, compact, true) == 0 && samples(history, 256) == expected,
+            "flush resets all nine encoded-source histories");
+    for (const auto* invalid : {&over_limit, &collision}) {
+        Decoder d;
+        require(d.read(base, *invalid, true) == AVERROR(ENOSYS) && d.frame->nb_samples == 0,
+                "unsupported layout publishes no PCM");
+    }
+}
+
+void lfe_transform_window() {
+    const auto base = channel_frame(7, true, 2048);
+    const auto last = channel_frame(1, true, 8192, true, 0x4001, {}, {.short_transform_mask = 1, .substream_id = 1});
+    const auto expected = decode(channel_frame(1, true, 8192, false, {}, {}, {.short_transform_mask = 1}));
+    for (unsigned rear_window : {1u, 2u}) {
+        const auto middle = channel_frame(2, false, 4096, true, 0x0200, {},
+                                          {.short_transform_mask = rear_window, .last_dependent = false});
+        const auto actual = decode(base, joined(middle, last), true);
+        require(actual.at(AV_CHAN_FRONT_CENTER) == expected.at(AV_CHAN_FRONT_CENTER) &&
+                actual.at(AV_CHAN_LOW_FREQUENCY) == expected.at(AV_CHAN_LOW_FREQUENCY),
+                "last mono+LFE source retains its own short and long transforms");
+    }
+}
+
+void coupled_ac3_extension() {
+    const auto path = std::filesystem::path(__FILE__).parent_path() / "fixtures/ffmpeg/coupled_core.ac3";
+    std::ifstream input(path, std::ios::binary);
+    Bytes core_bytes{std::istreambuf_iterator<char>(input), {}};
+    require(core_bytes.size() == 768, "read two 96 kb/s AC-3 core syncframes");
+    const std::array<std::optional<uint8_t>, 5> updates{};
+    const auto last = channel_frame(6, false, 0, true, {}, {}, {.later_dynrng = updates, .dither_only = true, .substream_id = 1});
+    const auto last_reference = channel_frame(6, false, 0, false, {}, {}, {.later_dynrng = updates, .dither_only = true});
+    for (bool mono : {false, true}) {
+        Decoder whole, core, first_source, last_source;
+        const unsigned mode = mono ? 1 : 2;
+        const auto first = channel_frame(mode, false, 0, true, mono ? 0x4000 : 0x0200, {},
+                                         {.later_dynrng = updates, .dither_only = true, .last_dependent = false});
+        const auto first_reference = channel_frame(mode, false, 0, false, {}, {}, {.later_dynrng = updates, .dither_only = true});
+        for (size_t offset : {0u, 384u}) {
+            Bytes group(core_bytes.begin() + offset, core_bytes.begin() + offset + 384);
+            require(whole.read(group, joined(first, last), true) == 0 && core.read(group, {}, true) == 0 &&
+                    first_source.read(first_reference, {}, true) == 0 && last_source.read(last_reference, {}, true) == 0,
+                    "decode coupled AC-3 with two six-block E-AC-3 dependents and isolated sources");
+            auto expected = samples(last_source, 1536);
+            expected[AV_CHAN_LOW_FREQUENCY] = samples(core, 1536, AV_CHAN_LOW_FREQUENCY).at(AV_CHAN_LOW_FREQUENCY);
+            auto pcm = samples(first_source, 1536);
+            if (mono) {
+                expected[AV_CHAN_FRONT_CENTER] = pcm.at(AV_CHAN_FRONT_CENTER);
+            } else {
+                expected[AV_CHAN_BACK_LEFT] = pcm.at(AV_CHAN_FRONT_LEFT);
+                expected[AV_CHAN_BACK_RIGHT] = pcm.at(AV_CHAN_FRONT_RIGHT);
+            }
+            require(samples(whole, 1536, AV_CHAN_LOW_FREQUENCY) == expected, "coupling, dither and overlap match each encoded source");
+        }
+    }
+}
+
+void configured_flush() {
+    Decoder decoder;
+    require(av_opt_set_int(decoder.ctx->priv_data, "heavy_compr", 1, 0) == 0 &&
+            av_opt_set_int(decoder.ctx->priv_data, "target_level", -31, 0) == 0 &&
+            av_opt_set_double(decoder.ctx->priv_data, "drc_scale", 0.75, 0) == 0 &&
+            av_opt_set_int(decoder.ctx->priv_data, "cons_noisegen", 1, 0) == 0, "configure flush comparison");
+    const auto base = channel_frame(7, true, 2048);
+    const auto first = channel_frame(2, false, 4096, true, 0x0200, {}, {.dither_only = true, .last_dependent = false});
+    const auto last = channel_frame(1, false, 8192, true, 0x4000, {{{26, 0xe0, 0x20}, {}}}, {.substream_id = 1});
+    const auto deps = joined(first, last);
+    require(decoder.read(base, deps, true) == 0, "configured decoder initial PCM");
+    const auto fresh = samples(decoder, 256);
+    avcodec_flush_buffers(decoder.ctx);
+    require(decoder.read(base, deps, true) == 0 && samples(decoder, 256) == fresh,
+            "configured decoder reproduces first-group gains, dither and zero overlap after flush");
+    double scale;
+    require(av_opt_get_double(decoder.ctx->priv_data, "drc_scale", 0, &scale) == 0 && scale == 0.75,
+            "light DRC scale also survives flush with heavy DRC enabled");
+}
+
+void multiple_dependent_failures() {
+    const std::array<std::optional<uint8_t>, 2> no_updates{}, later_word{std::nullopt, 0};
+    const auto base = channel_frame(7, true, 1536, false, {}, {}, {no_updates});
+    const auto last = channel_frame(1, false, 8192, true, 0x4000, {}, {.later_dynrng = no_updates, .substream_id = 1});
+    const auto middle = channel_frame(2, false, 4096, true, 0x0200, {}, {.later_dynrng = no_updates, .last_dependent = false});
+    const auto check = [&](const Bytes& first, const Bytes& second, int error) {
+        Decoder decoder;
+        require(decoder.read(base, joined(first, second), true) == error && decoder.frame->nb_samples == 0,
+                "invalid extension transaction publishes no PCM");
+    };
+    check(channel_frame(2, false, 4096, true, 0x0200, {}, {no_updates}), last, AVERROR_INVALIDDATA);
+    check(channel_frame(2, false, 4096, true, 0x0200, {}, {.later_dynrng = later_word, .last_dependent = false}),
+          last, AVERROR_INVALIDDATA);
+    check(middle, channel_frame(1, false, 8192, true, 0x4000, {},
+                               {.later_dynrng = no_updates, .substream_id = 1, .last_dependent = false}), AVERROR_INVALIDDATA);
+    auto crc = last;
+    crc.back() ^= 1;
+    check(middle, crc, AVERROR_INVALIDDATA);
+    const auto dual = channel_frame(0, false, 4096, true, 0x0200, {}, {.later_dynrng = no_updates, .last_dependent = false});
+    check(dual, last, AVERROR(ENOSYS));
+    Decoder ordinary;
+    require(ordinary.read(base, joined(middle, last), false) < 0 && ordinary.frame->nb_samples == 0,
+            "ordinary decoder retains its dependent ID zero restriction");
+}
+
 void dependent_transaction() {
     const auto base = channel_frame(7, true, 2048);
     auto dependent = channel_frame(2, false, 8192, true, 0x0200);
@@ -322,6 +549,13 @@ int main() {
         native_stereo_history();
         extended_programme_history();
         compatibility_noise();
+        multiple_source_history();
+        source_noise_isolation();
+        maximum_group();
+        lfe_transform_window();
+        coupled_ac3_extension();
+        configured_flush();
+        multiple_dependent_failures();
         dependent_transaction();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

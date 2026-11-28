@@ -18,13 +18,14 @@ typedef struct OOAEC3HeaderV1 {
     int sample_rate;
     int num_blocks;
     int channel_map_present;
-    uint16_t channel_map; /* Effective dependent map, including the acmod/lfeon default. */
+    uint16_t channel_map; /* Effective Table E.1.4 locations, including acmod/lfeon defaults. */
     int parser_detail;    /* Original syntax parser status, zero otherwise. */
 } OOAEC3HeaderV1;
 
-/* Inspect the BSI of one complete big-endian E-AC-3 syncframe without padding.
- * Independent IDs 0..7 retain their source identity. Dependent and converted
- * syncframes require ID 0. On failure only parser_detail is available. */
+/* Inspect one complete big-endian AC-3 or E-AC-3 syncframe without padding.
+ * Independent and dependent IDs retain their source identity. AC-3 returns
+ * OOA_AC3_CORE with implicit ID 0. Converted E-AC-3 requires ID 0.
+ * On failure only parser_detail is available. */
 int ooa_eac3_parse_header_v1(const uint8_t *syncframe, int size, OOAEC3HeaderV1 *out);
 
 enum { OOA_AC3_CORE = 3 }; /* Observer identity for an AC-3 syncframe (implicit ID 0). */
@@ -56,7 +57,8 @@ typedef int (*OOAEC3ObserverV1)(void *opaque, const OOAEC3RegionV1 *region);
  * Normalize individually stored syncframes before packing a mixed-order source.
  * byte_order describes the submitted packet. The caller selects one independent
  * programme for the lifetime of the context and submits its original syncframes.
- * Each independent may be followed by its first dependent (ID 0). */
+ * Each independent may be followed by up to eight consecutive dependents
+ * starting at ID 0. Each encoded source retains its own synthesis history. */
 int ooa_eac3_set_observer_v1(struct AVCodecContext *ctx,
                              OOAEC3ObserverV1 observer, void *opaque);
 

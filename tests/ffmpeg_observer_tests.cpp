@@ -210,15 +210,50 @@ void nonzero_dependent() {
     eac3_fixture::write(dep.bytes, 18, 3, 1);
     eac3_fixture::update_crc(dep.bytes);
     OOAEC3HeaderV1 hdr{};
-    require(ooa_eac3_parse_header_v1(dep.bytes.data(), static_cast<int>(dep.bytes.size()), &hdr) ==
-            AVERROR(ENOSYS), "private BSI rejects dependent ID1");
+    require(ooa_eac3_parse_header_v1(dep.bytes.data(), static_cast<int>(dep.bytes.size()), &hdr) == 0 &&
+            hdr.stream_type == 1 && hdr.substream_id == 1, "private BSI preserves dependent ID1");
     auto packet = eac3_fixture::mono_frame(2, true, false).bytes;
     packet.insert(packet.end(), dep.bytes.begin(), dep.bytes.end());
     Events events;
     Decoder observer;
     observer.set(&events);
-    require(observer.decode(packet) == AVERROR(ENOSYS) && observer.frames.empty(),
-            "nonzero dependent lookahead fails before publishing PCM");
+    require(observer.decode(packet) == AVERROR_INVALIDDATA && observer.frames.empty(),
+            "dependent sequence must start at zero");
+}
+
+
+void multiple_region_origins() {
+    const auto independent = eac3_fixture::mono_frame(2, true, true);
+    // D0 uses mono_frame's centre map, skip fields, and absent compression word.
+    const auto middle = eac3_fixture::mono_frame(2, true, true, true);
+    const std::array<std::optional<uint8_t>, 1> updates{0x20};
+    eac3_fixture::Frame last;
+    last.bytes = eac3_fixture::channel_frame(2, false, 8192, true, 0x0200, {},
+                                               {.later_dynrng = updates, .substream_id = 1});
+    constexpr std::array<uint8_t, 1> payload{0x5e};
+    eac3_fixture::put_auxiliary_data(last.bytes, payload);
+    last.aux = {static_cast<int>(last.bytes.size()) * 8 - 40, 8, payload.front()};
+    auto packet = independent.bytes;
+    packet.insert(packet.end(), middle.bytes.begin(), middle.bytes.end());
+    packet.insert(packet.end(), last.bytes.begin(), last.bytes.end());
+    for (int order : {OOA_EAC3_BIG_ENDIAN, OOA_EAC3_WORD_SWAPPED}) {
+        if (order == OOA_EAC3_WORD_SWAPPED)
+            for (size_t i = 0; i < packet.size(); i += 2) std::swap(packet[i], packet[i + 1]);
+        Events events;
+        Decoder decoder;
+        decoder.set(&events);
+        require(decoder.decode(packet) == 0 && decoder.frames.size() == 1 &&
+                events.items.size() == 7, "seven actual fields in one three-source group");
+        check_events(events, 0, independent, 0, order);
+        check_events(events, 3, middle, independent.bytes.size(), order, 1);
+        check_events(events, 6, last, independent.bytes.size() + middle.bytes.size(), order, 1, 1);
+        Events rejected;
+        Decoder abort;
+        rejected.fail_at = 7;
+        abort.set(&rejected);
+        require(abort.decode(packet) == AVERROR_EXTERNAL && abort.frames.empty() &&
+                rejected.items.size() == 7, "last source callback aborts the whole group");
+    }
 }
 
 void strict_extension_and_aht() {
@@ -347,6 +382,7 @@ int main() {
         paired_substreams();
         selected_independent();
         nonzero_dependent();
+        multiple_region_origins();
         strict_extension_and_aht();
         packet_byte_order();
         failures();

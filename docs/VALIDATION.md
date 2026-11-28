@@ -110,7 +110,7 @@ Linux 验证在禁止联网的运行容器内完成，源目录只读；依赖�
 
 每份输出具有 10 个独立 PCM 平面。该对照测量同一实现跨平台/编译器的数值差异；跨实现误差预算与商业 renderer 等价性继续按独立参考验收。
 
-[安装消费工程](../tests/installed/README.md)复用现有 C 与 ctypes 行为测试。[基础工作流](../.github/workflows/core.yml)在 Ubuntu x64、Ubuntu arm64 和 macOS 标签上构建默认核心、执行测试、迁移安装目录后运行 SDK 消费测试。工作流中的命令已在本地 macOS arm64 和 Linux arm64 实际通过；云端 Actions 和 Linux x64 尚未运行。Linux sanitizer、其他架构、Windows 和跨平台内存趋势继续独立验证。
+[安装消费工程](../tests/installed/README.md)复用现有 C 与 ctypes 行为测试。[基础工作流](../.github/workflows/core.yml)在 Ubuntu x64、Ubuntu arm64 和 macOS 标签上构建默认核心、执行测试、迁移安装目录后运行 SDK 消费测试。工作流中的命令已在本地 macOS arm64 和 Linux arm64 实际通过；[GitHub Actions 的 45d541a 运行](https://github.com/SamKuler/OpenObjectAudio/actions/runs/46157846440)已在 Ubuntu x64、Ubuntu arm64 与 macOS 三个任务中通过默认核心和迁移安装消费测试。Linux x64 完整后端仍待验收。Linux sanitizer、其他架构、Windows 和跨平台内存趋势继续独立验证。
 
 ## 独立节目选择验证
 
@@ -132,7 +132,19 @@ E-AC-3 后端的自写八节目 AU 使用可辨识的直写 mantissa 信号。�
 
 自写样本覆盖 fixed-size、Xiph、EBML 三种 lacing。一个 Block 包含两个各为 1536 样本的 AU，48 kHz 下正负 1 ms 裁剪均导出 3024 个样本；跨越一个 lace 的裁剪、整块裁空、相邻 Block 的相同裁剪值，以及 CodecDelay 与正负裁剪组合均与裸流预期 PCM 切片逐字节比较。非首节目另核对独立源身份、各包 PTS 和字节坐标。超过 Block 的裁剪及会在旧 32 位字段回卷的大纳秒值返回错误，失败时保留已有输出文件。
 
-CLI 套件扩为 31 项行为测试，另保留独立生成的 23 份合法样本 PCM 对照与 4 份超界样本的诊断。完整 Block 与完整同步帧分别约束队列释放和 EOF；WAVE 跨包同步帧、其他容器编辑区间及节目选择的既有回归继续执行。
+块级裁剪阶段的 CLI 套件包含 31 项行为测试，另保留独立生成的 23 份合法样本 PCM 对照与 4 份超界样本的诊断。完整 Block 与完整同步帧分别约束队列释放和 EOF；WAVE 跨包同步帧、其他容器编辑区间及节目选择的既有回归继续执行。
+
+## 多 dependent 基础 PCM
+
+自写信号以 I5.1、D0 后置一对和 D1 中置替换验证连续重叠、异步短窗、各源 dialnorm，以及最后 dependent 的轻/重动态增益。末端动态范围词的逐块更新与沿用按独立声源的同一选项比较。分别改变 D0 与 D1 的噪声输入后，其他来源的原字节及 PCM 保持一致。
+
+最大组合为 I + D0…D7。紧凑帧和每帧填充到 4096 字节的组合均形成 16 个真实、非零、具名位置；按原生传输映射进行新增或替换，并逐平面对照独立编码源。末端 CRC、元数据或回调失败验证整个时间组及所在 AU 的输出原子性。两个 dependent 争用位置、多 dependent 双单声道、超过 16 个最终位置及不合规的增益标记分别验证诊断。
+
+宿主测试覆盖最终声道集合相同而来源映射变化的配置确认、末 dependent 的真实 JOC/OAMD 载荷归属、EOF 和 reset。第 32 项 CLI 测试使用所选 I1+D0…D7，导出 16 × 3072 个 float32 样本，共 196,608 字节，与九路独立声源的参考逐字节相等；双轨 Matroska 的第二轨与同一裸流输出一致。新增多 dependent 的依据来自自写合成素材。五份既有真实 JOC 素材用于默认节目、旧布局与原生渲染回归，分别记录其实际覆盖范围。
+
+跨源隐含语法状态另有独立反例：LFE 长窗与无 dither、mono 的无耦合状态、LFE delta 位分配，以及非立体声耦合的相位使用。延后首次启用 CPL/SPX 的隐式标准频带与显式同表输出逐样本一致；块内显式更新的非默认频带在后续省略字段时继续保留。私有 FFmpeg 上下文 flush 保留配置选项并清空音频历史。耦合 AC-3 双正弦素材及精确生成配方随测试源码保存。
+
+2026-11-28 的修订构建在 macOS arm64 Release、ASan/UBSan 和 Linux arm64 Release 各通过 30 项核心 CTest及 2 项独立安装 C11／ctypes 消费测试，CLI 套件为 32 项。五份既有 JOC 素材使用修订 macOS SDK、`ooa-room-v1`、5.1.4 完整渲染，WAVE 与之前冻结 SDK 的输出逐字节相同。上述证据分别覆盖合成多 dependent 信号和已知真实素材回归。
 
 ## 离线manifest工具
 

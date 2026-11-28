@@ -23,14 +23,14 @@ def words(*items):
 
 
 def programme_groups(payload):
-    """Split authored independent E-AC-3 frames at each substream-zero syncframe."""
+    """Split authored E-AC-3 frames at each independent substream-zero syncframe."""
     groups = []
     offset = 0
     while offset < len(payload):
         sync, header = struct.unpack_from(">HH", payload, offset)
         end = offset + 2 * ((header & 0x7ff) + 1)
         assert sync == 0x0b77 and end <= len(payload)
-        if (header >> 11) & 7 == 0:
+        if header >> 11 == 0:
             groups.append([])
         groups[-1].append(payload[offset:end])
         offset = end
@@ -123,8 +123,8 @@ def matroska(blocks, *, codec_delay_ns=None):
     return matroska_tracks([mkv_audio(codec_delay_ns=codec_delay_ns)], ((1, *block) for block in blocks))
 
 
-def mkv_audio(codec=b"A_EAC3", *, title=None, language=None, default=True, codec_delay_ns=None):
-    audio = ebml("e1", ebml("b5", struct.pack(">d", 48000)) + ebml("9f", b"\x01") + ebml("6264", b"\x10"))
+def mkv_audio(codec=b"A_EAC3", *, title=None, language=None, default=True, codec_delay_ns=None, channels=1):
+    audio = ebml("e1", ebml("b5", struct.pack(">d", 48000)) + ebml("9f", bytes([channels])) + ebml("6264", b"\x10"))
     track = ebml("83", b"\x02") + ebml("86", codec) + ebml("88", bytes([default])) + audio
     if title is not None:
         track += ebml("536e", title.encode())
@@ -663,6 +663,78 @@ class FileConsumerTests(unittest.TestCase):
         self.assertEqual(stereo[1::2], b)
         segment = next(row for row in self.rows(self.work / "dependent.wav") if row["type"] == "segment")
         self.assertEqual([s["name"] for s in segment["speakers"]], ["centre", "surround_left"])
+
+    def test_multi_dependent_programme_exports_sixteen_named_signals(self):
+        raw = self.work / "multi-dependent.ec3"
+        subprocess.run([fixture, "multi-dependent", raw], check=True)
+        groups = programme_groups(raw.read_bytes())
+        # The PCM references are independent encodings of I1 and D0…D7 with the same coefficients.
+        donors = []
+        for source, channels in enumerate((6, 1, 1, 2, 2, 1, 1, 2, 2)):
+            path = self.work / f"source-{source}.ec3"
+            wav = path.with_suffix(".wav")
+            subprocess.run([fixture, "multi-dependent-donor", path, str(source)], check=True)
+            self.run_cli("decode", path, "--base", "-o", wav)
+            self.assert_wave(wav, channels, 3072)
+            pcm = memoryview(wav_payload(wav)).cast("f")
+            donors.append([pcm[ch::channels] for ch in range(channels)])
+
+        expected = [
+            ("front_left", 1, 0), ("front_right", 2, 0), ("centre", 0, 2), ("lfe", 0, 3),
+            ("rear_left", 3, 0), ("rear_right", 3, 1),
+            ("front_left_of_centre", 4, 0), ("front_right_of_centre", 4, 1), ("back_centre", 5, 0),
+            ("surround_left", 0, 4), ("surround_right", 0, 5), ("top_centre", 6, 0),
+            ("top_front_left", 7, 0), ("top_front_right", 7, 1),
+            ("top_surround_left", 8, 0), ("top_surround_right", 8, 1),
+        ]
+        roles = [role for role, _, _ in expected]
+        wav = raw.with_suffix(".wav")
+        self.run_cli("decode", raw, "--programme", 1, "--base", "-o", wav)
+        self.assertEqual(self.assert_wave(wav, 16, 3072), 0)
+        payload = wav_payload(wav)
+        pcm = memoryview(payload).cast("f")
+        for index, (role, source, channel) in enumerate(expected):
+            with self.subTest(speaker=role):
+                output = pcm[index::16]
+                self.assertGreater(max(map(abs, output)), 0.01)
+                self.assertEqual(output.tobytes(), donors[source][channel].tobytes())
+
+        def check_rows(rows, stream):
+            self.assert_programme(rows, 1, stream=stream)
+            configuration, = (row for row in rows if row["type"] == "configuration")
+            segment, = (row for row in rows if row["type"] == "segment")
+            self.assertEqual((configuration["signals"], segment["channels"], segment["wave_mask"]), (16, 16, 0))
+            for row in (configuration, segment):
+                self.assertEqual([speaker["name"] for speaker in row["speakers"]], roles)
+            frames = [row for row in rows if row["type"] == "frame"]
+            self.assertEqual([(r["au"], r["start_sample"], r["sample_count"]) for r in frames],
+                             [(0, 0, 768), (0, 768, 768), (1, 1536, 768), (1, 2304, 768)])
+            self.assertEqual(len(set(segment["signal_ids"])), 16)
+            for frame in frames:
+                bed, = frame["elements"]
+                self.assertEqual([speaker["name"] for speaker in bed["speakers"]], roles)
+                self.assertEqual(frame["signal_ids"], segment["signal_ids"])
+                self.assertEqual(bed["signals"], segment["signal_ids"])
+            return frames
+
+        frames = check_rows(self.rows(wav), 0)
+        group_sizes = [sum(map(len, group)) for group in groups]
+        self.assertEqual([frame["source_byte"] for frame in frames],
+                         [sum(group_sizes[:index]) + len(group[0]) for index, group in enumerate(groups)])
+
+        container = self.work / "multi-dependent.mka"
+        other = self.raw.read_bytes()
+        midpoint = len(other) // 2
+        units = [b"".join(frame for group in groups[first:first + 2] for frame in group) for first in (0, 2)]
+        container.write_bytes(matroska_tracks([mkv_audio(), mkv_audio(channels=16)], [
+            (1, 0, other[:midpoint], 0), (2, 0, units[0], 0),
+            (1, 32, other[midpoint:], 0), (2, 32, units[1], 0),
+        ]))
+        container_wav = self.work / "container.wav"
+        self.run_cli("decode", container, "--stream", 1, "--programme", 1, "--base", "-o", container_wav)
+        self.assertEqual(self.assert_wave(container_wav, 16, 3072), 0)
+        self.assertEqual(wav_payload(container_wav), payload)
+        check_rows(self.rows(container_wav), 1)
 
     def test_container_edits_apply_once(self):
         output = self.work / "reference.wav"

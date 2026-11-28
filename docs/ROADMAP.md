@@ -28,7 +28,7 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 | bit reader / E-AC-3 / EMDF | 内部实现与行为验证 | AC-3/E-AC-3 前缀、增量分帧、AU 分组和 EMDF 容器；固定后端负责所支持音频语法及 CRC |
 | scene / speaker geometry | 内部实现与行为验证 | 拥有型 frame、原始 ramp、源身份/播放参考/目标几何；可选直接声 renderer |
 | 语料登记与验证 | 离线工具 | 本地文件来源、许可声明、大小和哈希；格式正确性单独验证 |
-| 基础解码后端 | 固定 FFmpeg worker 已接入 | 基础 PCM、元数据事务与状态回归；完整多 dependent 及更多真实节目仍待验收 |
+| 基础解码后端 | 固定 FFmpeg worker 已接入 | 最多八个 dependent、16 个具名位置、末端 DRC 与逐源历史已接入；更多真实编码组合继续验收 |
 | JOC 参数与信号 | 内部实现与行为验证 | 参数、QMF、配置 0/1/2、48 kHz 具名相位模型、clip gain 恢复、LFE 对齐与排空；其他移相采样率与缺行继续准入 |
 | OAMD | 原生解析与行为验证 | 节目、槽位、属性来源、时间及原始元素；语法歧义具有显式诊断 |
 | 原生房间 renderer | 默认 S420/S448 v2 与显式 OOA room v1 已实现 | 位置、尺寸、divergence、zone/snap、实际 gain 历史；room v1 提供床/动态点的 warp、balance、封顶 trim 与 ISF 整环恒定 trim；完整 ISF 角向控制与自定义阵列继续推进 |
@@ -56,7 +56,7 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 
 首选评估 `libavcodec`，复用成熟基础解码。固定完整源码版本、构建选项和依赖闭包；参考实现和生产依赖分别登记。候选配置和已有问题见 [DECODER_INTEGRATION.md](DECODER_INTEGRATION.md)。
 
-固定 FFmpeg 9.0.2 后端已在 auxdata 与 audblk skipfld 的语法入口导出有界 payload，保留非字节对齐的原始 bit 范围、归一 payload 及基础 PCM。当前解码支持选择独立节目 ID 0…7 及其至多一个 ID 0 dependent，包含 AC-3 core 配对、add/replace、channel map 与子流历史的行为验证。多个节目的实际 PCM、所选元数据、时标和配置边界由合成分组输入验证；所选节目含多个 dependent 和额外拓扑继续作为独立 codec 扩展任务。
+固定 FFmpeg 9.0.2 后端已在 auxdata 与 audblk skipfld 的语法入口导出有界 payload，保留非字节对齐的原始 bit 范围、归一 payload 及基础 PCM。当前解码支持选择独立节目 ID 0…7 及其至多八个 ID 0…7 dependent，包含 AC-3 core 配对、add/replace、channel map 与子流历史的行为验证。多个节目的实际 PCM、所选元数据、时标和配置边界由合成分组输入验证；多 dependent 的最终 DRC、逐源历史和 16 个具名位置具有合成信号对照。dependent 之间相争位置、双单声道及更广的真实编码组合继续单独验收。
 
 **验收**：
 

@@ -34,6 +34,40 @@ static void write_programmes(std::ostream &out) {
     }
 }
 
+static void write_multi_dependent(std::ostream &out, std::optional<unsigned> donor = {}) {
+    struct Source {
+        unsigned acmod;
+        bool lfe;
+        uint16_t map;
+        unsigned mantissa;
+    };
+    // I1, then D0…D7. The first two dependents replace L/R; the others add positions.
+    constexpr std::array sources{
+        Source{7, true, 0, 2048},     Source{1, false, 0x8000, 6144}, Source{1, false, 0x2000, 7168},
+        Source{2, false, 0x0200, 8192}, Source{2, false, 0x0400, 9216}, Source{1, false, 0x0100, 10240},
+        Source{1, false, 0x0080, 11264}, Source{2, false, 0x0010, 12288}, Source{2, false, 0x0004, 13312},
+    };
+    const std::array<std::optional<uint8_t>, 2> extra{};
+    for (unsigned group = 0; group < 4; ++group) {
+        const auto encode = [&](unsigned index, bool multiplexed) {
+            const auto &s = sources.at(index);
+            const bool dependent = multiplexed && index > 0;
+            return eac3_fixture::channel_frame(
+                s.acmod, s.lfe, s.mantissa + group * 64, dependent, s.map, {},
+                {.later_dynrng = extra,
+                 .substream_id = multiplexed ? (dependent ? index - 1 : 1u) : 0u,
+                 .last_dependent = index + 1 == sources.size()});
+        };
+        if (donor) {
+            write_frame(out, encode(*donor, false));
+            continue;
+        }
+        write_frame(out, eac3_fixture::channel_frame(1, false, 4096, false, {}, {}, {.later_dynrng = extra}));
+        for (unsigned index = 0; index < sources.size(); ++index)
+            write_frame(out, encode(index, true));
+    }
+}
+
 static void write_motion(std::ostream &output) {
     ooa_api_v1 api{};
     cli::require(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
@@ -105,6 +139,12 @@ int main(int argc, char **argv) {
         write_frame(out, scene);
         return out ? 0 : 1;
     }
+    if (mode == "multi-dependent-donor") {
+        if (argc != 4 || std::string_view(argv[3]).size() != 1 || argv[3][0] < '0' || argv[3][0] > '8') return 2;
+        std::ofstream out(argv[2], std::ios::binary);
+        write_multi_dependent(out, static_cast<unsigned>(argv[3][0] - '0'));
+        return out ? 0 : 1;
+    }
     if (argc != 3) return 2;
     if (mode == "wave") {
         AVFormatContext *input = nullptr;
@@ -147,6 +187,8 @@ int main(int argc, char **argv) {
         write_marker_prefixes(out);
     } else if (mode == "programmes") {
         write_programmes(out);
+    } else if (mode == "multi-dependent") {
+        write_multi_dependent(out);
     } else if (mode == "native") {
         auto paired = eac3_fixture::mono_with_joc_oamd();
         eac3_fixture::write(paired, 6013 + 12, 8, (5 << 5) | 17);
