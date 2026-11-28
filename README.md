@@ -19,7 +19,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 - [顶层架构](docs/ARCHITECTURE.md)：模块职责、流式场景、时间、内存、线程与能力边界。
 - [C ABI 草案](docs/API_DESIGN.md)：目标接口、所有权和状态推进规则。
 - [研发路线图](docs/ROADMAP.md)：阶段产物与发布门槛。
-- [解码器集成](docs/DECODER_INTEGRATION.md)、[E-AC-3 / JOC](docs/formats/eac3-joc.md)、[OAMD](docs/formats/oamd.md)、[渲染](docs/rendering.md)：技术合同、依赖与已核对的范围。
+- [解码器集成](docs/DECODER_INTEGRATION.md)、[E-AC-3 / JOC](docs/formats/eac3-joc.md)、[OAMD](docs/formats/oamd.md)、[原生绑定](docs/formats/joc-scene-binding.md)、[渲染](docs/rendering.md)：技术合同、依赖与已核对的范围。
 - [验证方案](docs/VALIDATION.md)：语料来源、行为测试与分阶段证据。
 
 ## 当前实现
@@ -33,8 +33,10 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | JOC 数学内核 | 已解析量化矩阵的频带展开、逐时隙插值、跨帧历史及对象 QMF 输出 |
 | JOC payload | Huffman、dense/sparse 参数及频率差分；缺少 side info 的行保留未确定状态 |
 | OAMD v0 | 节目与 slot、原生属性和来源、更新时序、trim/扩展、拥有型原始位范围 |
+| OAMD 坐标 | ROOM 距离投影、有限/无穷远、SCREEN 目标变换，保留 speaker/ISF 锚点 |
 | 可选 QMF | 固定 64 带分析/合成、流式历史、reset 与尾部，采用标准正文矩阵 |
 | 可选 JOC 信号 | 未相移配置 0/1/2、命名输入、单位 clip gain、独立 LFE 对齐、切片交付与 EOF 排空 |
+| 原生 JOC 场景 | 已定界载荷关联、逻辑信号/元素身份、拥有型原生属性及精确事件时间 |
 | 可选场景 renderer | 已绑定物理点对象、ADM polar 增益 ramp、具名床身份与播放参考、真实目标 PCM |
 | 扬声器几何 | 物理坐标换算、2/6/8/10 通道布局、按扬声器身份与几何建立通道排列 |
 | 可选 FFmpeg 后端 | 固定源码构建、skip/aux 语法边界导出、基础 PCM 与元数据事务验证 |
@@ -78,7 +80,7 @@ cmake --build /tmp/openobjectaudio-build/full --parallel
 ctest --test-dir /tmp/openobjectaudio-build/full --output-on-failure
 ```
 
-`ooa_eac3_backend` 在宿主工作线程交付拥有型基础音频帧，`ooa_qmf` 提供可组合的分析与合成，`ooa_joc_signal` 管理信号重构与排空，`ooa_renderer` 消费已绑定场景。默认 JOC 参数测试使用独立合成码表，官方表测试作为单独的 CTest 项注册。
+`ooa_eac3_backend` 在宿主工作线程交付拥有型基础音频帧，`ooa_qmf` 提供可组合的分析与合成，`ooa_joc_signal` 管理信号重构与排空，`ooa_joc_scene_binding` 交付原生绑定帧，`ooa_renderer` 消费通用已绑定场景。默认 JOC 参数测试使用独立合成码表，官方表测试作为单独的 CTest 项注册。
 
 ## 开发原则
 

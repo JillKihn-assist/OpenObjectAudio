@@ -430,6 +430,8 @@ void extensions() {
     CHECK(data.object_element_index == 1 && data.divergence_present && data.precision_present);
     CHECK(data.precision[0][1][0] == -2 && data.precision[2][1][1] == 2);
     auto& updates = objs(f, 1).updates;
+    CHECK(!updates[0].objects[0].divergence_reused && !updates[0].objects[1].divergence_reused);
+    CHECK(updates[1].objects[1].divergence_reused);
     CHECK(updates[0].objects[0].divergence.value == 0 &&
           updates[1].objects[1].divergence.origin == OamdOrigin::previous_update);
     CHECK(updates[0].objects[1].divergence.value == .608529 &&
@@ -767,6 +769,22 @@ void independent_extension_history() {
     const auto unknown = decode(d, reuse);
     const auto& unresolved = objs(unknown).updates[0].objects[0].divergence;
     CHECK(!unresolved.value && unresolved.origin == OamdOrigin::unresolved_extension);
+    CHECK(objs(unknown).updates[0].objects[0].divergence_reused);
+
+    const auto reserved = decode(d, hex_payload("01085400045f7e0100a27c20"));
+    const auto& direct = objs(reserved).updates[0].objects[0];
+    CHECK(!direct.divergence.value && direct.divergence.origin == OamdOrigin::reserved);
+    CHECK(!direct.divergence_reused);
+    const auto inherited = decode(d, reuse);
+    const auto& copied = objs(inherited).updates[0].objects[0];
+    CHECK(!copied.divergence.value && copied.divergence.origin == OamdOrigin::reserved);
+    CHECK(copied.divergence_reused);
+    // Two divergence extensions compete, even though only one signalled reuse.
+    const auto duplicate = decode(d, hex_payload("010c5400045f7e0100a066503400"));
+    const auto& conflict = objs(duplicate).updates[0].objects[0];
+    CHECK(has(duplicate, OamdIssue::ambiguous_extension));
+    CHECK(!conflict.divergence.value && conflict.divergence.origin == OamdOrigin::unresolved_extension);
+    CHECK(!conflict.divergence_reused);
 }
 
 void resolved_precision_origin() {

@@ -77,11 +77,13 @@ Eac3DecodeResult mixed_metadata_au() {
     auto result = decoder.decode(au, 9, 4000);
     CHECK(result && result.accepted_bytes == au.size() && result.frames.size() == 2);
     CHECK(result.frames[0].scene->data().info.start_sample == -256);
+    CHECK(result.frames[0].metadata_owner_byte_offset == 4000);
     CHECK(result.frames[0].regions.size() == 3);
     CHECK(result.frames[0].regions[2].block_index == 2);
     CHECK(result.frames[0].regions[2].container_starts.empty());
     CHECK(result.frames[0].scene->data().blobs[2].bytes == (Bytes{0x34, 0x62}));
     const auto& second_frame = result.frames[1];
+    CHECK(second_frame.metadata_owner_byte_offset == 4000 + first.bytes.size());
     const auto& data = second_frame.scene->data();
     CHECK(data.info.epoch == 21 && data.info.start_sample == 512 && data.info.sample_count == 768);
     CHECK(data.info.sample_rate == 48000 && !data.info.codec_valid.begin && !data.info.codec_valid.end);

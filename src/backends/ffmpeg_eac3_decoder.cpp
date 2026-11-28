@@ -206,6 +206,7 @@ struct FfmpegEac3Decoder::Impl {
         DecodedBaseFrame decoded;
         decoded.access_unit = au;
         decoded.source_byte_offset = source;
+        decoded.metadata_owner_byte_offset = origin + inputs.back().byte_offset;
         SceneFrameData data;
         data.info = {epoch, static_cast<std::uint32_t>(frame->sample_rate), start,
                      static_cast<std::uint32_t>(frame->nb_samples), {}};

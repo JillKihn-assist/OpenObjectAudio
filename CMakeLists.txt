@@ -15,6 +15,7 @@ add_library(ooa STATIC
     src/joc_decoder.cpp
     src/joc_reconstruction.cpp
     src/oamd.cpp
+    src/oamd_coordinates.cpp
     src/scene.cpp
     src/scene_frame.cpp
     src/speaker_layout.cpp
@@ -78,6 +79,11 @@ if(BUILD_TESTING)
     set_target_properties(ooa_oamd_tests PROPERTIES CXX_EXTENSIONS OFF)
     add_test(NAME ooa.oamd COMMAND ooa_oamd_tests)
 
+    add_executable(ooa_oamd_coordinates_tests tests/oamd_coordinates_tests.cpp)
+    target_link_libraries(ooa_oamd_coordinates_tests PRIVATE ooa)
+    set_target_properties(ooa_oamd_coordinates_tests PROPERTIES CXX_EXTENSIONS OFF)
+    add_test(NAME ooa.oamd_coordinates COMMAND ooa_oamd_coordinates_tests)
+
     add_test(NAME ooa.corpus_manifest
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/corpus_manifest_tests.py"
     )
@@ -126,6 +132,9 @@ if(OOA_KISSFFT_PREFIX)
     add_library(ooa_joc_signal STATIC src/joc_signal_decoder.cpp)
     target_link_libraries(ooa_joc_signal PUBLIC ooa PRIVATE ooa_qmf)
     set_target_properties(ooa_joc_signal PROPERTIES CXX_EXTENSIONS OFF)
+    add_library(ooa_joc_scene_binding STATIC src/joc_scene_binding.cpp)
+    target_link_libraries(ooa_joc_scene_binding PUBLIC ooa_joc_signal)
+    set_target_properties(ooa_joc_scene_binding PROPERTIES CXX_EXTENSIONS OFF)
     if(BUILD_TESTING)
         if(OOA_ETSI_TABLES_DIR)
             add_executable(ooa_qmf_tests tests/qmf_tests.cpp)
@@ -141,6 +150,13 @@ if(OOA_KISSFFT_PREFIX)
                 OOA_TEST_ETSI_HEADER="${ooa_etsi_header}")
             set_target_properties(ooa_joc_signal_tests PROPERTIES CXX_EXTENSIONS OFF)
             add_test(NAME ooa.joc_signal COMMAND ooa_joc_signal_tests)
+
+            add_executable(ooa_joc_scene_binding_tests tests/joc_scene_binding_tests.cpp)
+            target_link_libraries(ooa_joc_scene_binding_tests PRIVATE ooa_joc_scene_binding)
+            target_compile_definitions(ooa_joc_scene_binding_tests PRIVATE
+                OOA_TEST_ETSI_HEADER="${ooa_etsi_header}")
+            set_target_properties(ooa_joc_scene_binding_tests PROPERTIES CXX_EXTENSIONS OFF)
+            add_test(NAME ooa.joc_scene_binding COMMAND ooa_joc_scene_binding_tests)
         else()
             message(STATUS "QMF window validation requires OOA_ETSI_TABLES_DIR")
         endif()
@@ -167,7 +183,7 @@ endif()
 
 if(OOA_FFMPEG_PREFIX)
     include(cmake/OOAFfmpeg.cmake)
-    add_library(ooa_eac3_backend STATIC src/backends/ffmpeg_eac3_decoder.cpp)
+    add_library(ooa_eac3_backend STATIC src/backends/ffmpeg_eac3_decoder.cpp src/backends/joc_payload_selection.cpp)
     target_link_libraries(ooa_eac3_backend PUBLIC ooa PRIVATE ooa_ffmpeg_dependencies)
     target_include_directories(ooa_eac3_backend PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/backends>"
@@ -188,6 +204,11 @@ if(OOA_FFMPEG_PREFIX)
         target_link_libraries(ooa_eac3_decoder_tests PRIVATE ooa_eac3_backend)
         set_target_properties(ooa_eac3_decoder_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME ooa.eac3_decoder COMMAND ooa_eac3_decoder_tests)
+
+        add_executable(ooa_joc_payload_selection_tests tests/joc_payload_selection_tests.cpp)
+        target_link_libraries(ooa_joc_payload_selection_tests PRIVATE ooa_eac3_backend)
+        set_target_properties(ooa_joc_payload_selection_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.joc_payload_selection COMMAND ooa_joc_payload_selection_tests)
 
         if(OOA_LIBEAR_PREFIX)
             add_executable(ooa_decoder_renderer_tests tests/decoder_renderer_tests.cpp)

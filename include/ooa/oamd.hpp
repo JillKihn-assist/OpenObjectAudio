@@ -118,6 +118,9 @@ struct OamdZones {
 enum class OamdUpdateMode { defaults, full, reuse, mixed };
 struct OamdObjectState {
     bool active{};
+    // The uniquely associated divergence extension coded object_div_mode=1
+    // for this update and slot, independently of the predecessor's availability.
+    bool divergence_reused{};
     OamdUpdateMode basic_mode{}, render_mode{};
     std::optional<unsigned> basic_mask, render_mask; // Packed fields for mixed updates.
     OamdValue<double> gain_db, priority;

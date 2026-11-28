@@ -59,6 +59,7 @@ struct Eac3DecodedRegion {
 struct DecodedBaseFrame {
     std::uint64_t access_unit{};
     std::uint64_t source_byte_offset{}; // First syncframe of this time group.
+    std::uint64_t metadata_owner_byte_offset{}; // Last selected syncframe (TS 103 420 §8.2).
     // Set for independent acmod 0. The chosen original programme occupies the centre plane.
     std::optional<Eac3DualMonoProgramme> selected_dual_mono_programme;
     std::shared_ptr<const SceneFrame> scene;

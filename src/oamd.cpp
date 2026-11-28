@@ -430,7 +430,7 @@ OamdTrim read_trim(Syntax& s, OamdFrame& f) {
     return trim;
 }
 
-OamdValue<double> divergence(Syntax& s, OamdFrame& f, const OamdValue<double>* previous) {
+OamdValue<double> divergence(Syntax& s, OamdFrame& f, const OamdValue<double>* previous, bool& reused) {
     if (!s.read(1)) return {defaults, 0};
     const auto mode_bit = s.position();
     const auto div_mode = s.read(2);
@@ -439,6 +439,7 @@ OamdValue<double> divergence(Syntax& s, OamdFrame& f, const OamdValue<double>* p
         return {coded, table[s.read(2)]};
     }
     if (div_mode == 1) {
+        reused = true;
         if (previous && previous->value) return inherited(*previous, OamdOrigin::previous_update);
         if (previous && previous->origin != OamdOrigin::missing_predecessor) return *previous;
         issue(f, OamdIssue::missing_predecessor, mode_bit);
@@ -463,7 +464,7 @@ OamdValue<double> divergence(Syntax& s, OamdFrame& f, const OamdValue<double>* p
 
 OamdExtension read_extension(Syntax& s, OamdFrame& f, std::size_t owner,
                              const std::vector<OamdValue<double>>& history) {
-    const auto& updates = std::get<OamdObjects>(f.elements[owner].data).updates;
+    auto& updates = std::get<OamdObjects>(f.elements[owner].data).updates;
     OamdExtension ext;
     ext.object_element_index = owner;
     ext.divergence_present = s.read(1);
@@ -474,9 +475,9 @@ OamdExtension read_extension(Syntax& s, OamdFrame& f, std::size_t owner,
             const auto* previous = history.empty() ? nullptr : &history[slot];
             for (unsigned b = 0; b < updates.size(); ++b) {
                 auto& value = ext.divergence[b][slot];
-                if (updates[b].objects[slot].active &&
-                    std::holds_alternative<OamdDynamicSlot>(f.program.slots[slot]))
-                    value = divergence(s, f, previous);
+                auto& object = updates[b].objects[slot];
+                if (object.active && std::holds_alternative<OamdDynamicSlot>(f.program.slots[slot]))
+                    value = divergence(s, f, previous, object.divergence_reused);
                 previous = &value;
             }
         }
@@ -616,9 +617,10 @@ std::vector<OamdValue<double>> parse_elements(OamdFrame& f, const std::vector<Oa
                 auto& state = updates[b].objects[slot];
                 if (!state.active || !std::holds_alternative<OamdDynamicSlot>(f.program.slots[slot]))
                     continue;
-                if (ambiguous_div)
+                if (ambiguous_div) {
                     state.divergence = {OamdOrigin::unresolved_extension, {}};
-                else if (div)
+                    state.divergence_reused = false;
+                } else if (div)
                     state.divergence = div->divergence[b][slot];
                 if (ambiguous_precision)
                     state.position = {OamdOrigin::unresolved_extension, {}};
