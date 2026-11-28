@@ -2,6 +2,7 @@
 #include "metadata.hpp"
 #include <boost/program_options.hpp>
 extern "C" {
+#include <libavutil/avstring.h>
 #include <libavutil/intreadwrite.h>
 }
 #include <algorithm>
@@ -19,6 +20,7 @@ using json::value;
 
 struct Options {
     std::string command, input, output, target;
+    std::optional<unsigned> stream;
     std::optional<uint32_t> native_profile;
     bool scene{}, base{}, overwrite{};
 };
@@ -32,21 +34,26 @@ const std::map<std::string, uint32_t> native_profiles{
 
 void usage() {
     std::cout << "ooa capabilities\n"
-                 "ooa inspect INPUT [--output REPORT.jsonl] [--overwrite]\n"
-                 "ooa decode INPUT (--base | --scene) --output FILE.wav [--overwrite]\n"
-                 "ooa render INPUT --target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2} "
+                 "ooa tracks INPUT\n"
+                 "ooa inspect INPUT [--stream N] [--output REPORT.jsonl] [--overwrite]\n"
+                 "ooa decode INPUT [--stream N] (--base | --scene) --output FILE.wav [--overwrite]\n"
+                 "ooa render INPUT [--stream N] --target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2} "
                  "[--base | --native-profile {s420-s448-v2,ooa-room-v1}] --output FILE.wav [--overwrite]\n";
 }
 Options parse(int argc, char **argv) {
     Options o;
     o.command = argv[1];
     const auto inspect = o.command == "inspect", decode = o.command == "decode", render = o.command == "render";
-    if (!inspect && !decode && !render && o.command != "capabilities") throw po::error("unknown command");
+    const bool consume = inspect || decode || render;
+    const bool has_input = consume || o.command == "tracks";
+    if (!has_input && o.command != "capabilities") throw po::error("unknown command");
     po::options_description flags("Options");
-    if (inspect || decode || render) {
-        flags.add_options()("input", po::value(&o.input)->required(), "local AC-3/E-AC-3 input")(
-            "output,o", po::value(&o.output), "output path")("overwrite", po::bool_switch(&o.overwrite),
-                                                             "replace existing output");
+    if (has_input)
+        flags.add_options()("input", po::value(&o.input)->required(), "local input file");
+    if (consume) {
+        flags.add_options()("stream", po::value<int>(), "zero-based container stream index")(
+            "output,o", po::value(&o.output), "output path")(
+            "overwrite", po::bool_switch(&o.overwrite), "replace existing output");
     }
     if (decode || render) flags.add_options()("base", po::bool_switch(&o.base), "decode base channels");
     if (decode) flags.add_options()("scene", po::bool_switch(&o.scene), "reconstruct complete scene");
@@ -54,7 +61,7 @@ Options parse(int argc, char **argv) {
         flags.add_options()("target", po::value(&o.target)->required(), "target layout")(
             "native-profile", po::value<std::string>(), "native OAMD rendering algorithm");
     po::positional_options_description position;
-    if (inspect || decode || render) position.add("input", 1);
+    if (has_input) position.add("input", 1);
     po::variables_map vars;
     po::store(po::command_line_parser(argc - 1, argv + 1)
                   .options(flags)
@@ -63,6 +70,11 @@ Options parse(int argc, char **argv) {
                   .run(),
               vars);
     po::notify(vars);
+    if (vars.count("stream")) {
+        const int index = vars["stream"].as<int>();
+        if (index < 0) throw po::error("--stream must be a non-negative stream index");
+        o.stream = static_cast<unsigned>(index);
+    }
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
     if (render && !targets.contains(o.target)) throw po::error("unknown target layout");
@@ -77,6 +89,40 @@ Options parse(int argc, char **argv) {
 void emit(std::ostream &out, object row) {
     out << json::serialize(row) << '\n';
     if (!out) throw std::runtime_error("metadata write failed");
+}
+void tracks(const fs::path &path) {
+    const auto input = open_input(path);
+    for (unsigned i = 0; i < input->nb_streams; ++i) {
+        const auto &stream = *input->streams[i];
+        const auto &codec = *stream.codecpar;
+        const char *media_type = av_get_media_type_string(codec.codec_type);
+        const bool audio = codec.codec_type == AVMEDIA_TYPE_AUDIO;
+        const auto metadata = [&](const char *key) -> value {
+            const auto *entry = av_dict_get(stream.metadata, key, nullptr, 0);
+            if (!entry || !*entry->value) return nullptr;
+            const std::string_view text(entry->value);
+            auto *next = reinterpret_cast<const uint8_t *>(text.data());
+            const auto *end = next + text.size();
+            while (next < end) {
+                int32_t codepoint{};
+                if (av_utf8_decode(&codepoint, &next, end, AV_UTF8_FLAG_ACCEPT_NON_CHARACTERS) < 0)
+                    return nullptr;
+            }
+            return value(text);
+        };
+        emit(std::cout, {{"type", "track"},
+                         {"stream", stream.index},
+                         {"media_type", media_type ? value(media_type) : value(nullptr)},
+                         {"codec", codec.codec_id == AV_CODEC_ID_NONE
+                                       ? value(nullptr) : value(avcodec_get_name(codec.codec_id))},
+                         {"codec_supported", supported_audio(codec)},
+                         {"sample_rate", audio && codec.sample_rate > 0 ? value(codec.sample_rate) : value(nullptr)},
+                         {"channels", audio && codec.ch_layout.nb_channels > 0
+                                          ? value(codec.ch_layout.nb_channels) : value(nullptr)},
+                         {"title", metadata("title")},
+                         {"language", metadata("language")},
+                         {"default", bool(stream.disposition & AV_DISPOSITION_DEFAULT)}});
+    }
 }
 void capabilities(const ooa_api_v1 &api) {
     static const char *names[] = {"decode", "joc", "scene_render", "oamd_render", "isf", "realtime"};
@@ -168,7 +214,7 @@ class ContainerCuts {
 class Consumer {
   public:
     Consumer(const ooa_api_v1 &api, const Options &options)
-        : api_(api), options_(options), input_(options.input), renderer_(nullptr, api.renderer_destroy),
+        : api_(api), options_(options), input_(options.input, options.stream), renderer_(nullptr, api.renderer_destroy),
           decoder_(nullptr, api.decoder_destroy) {
         inspect_ = options.command == "inspect";
         render_ = options.command == "render";
@@ -330,7 +376,13 @@ class Consumer {
         size_t size = 0;
         const auto *skip = av_packet_get_side_data(&p, AV_PKT_DATA_SKIP_SAMPLES, &size);
         if (skip && size < 10) throw std::runtime_error("truncated packet trim side data");
-        const uint64_t leading = skip ? AV_RL32(skip) : 0, trailing = skip ? AV_RL32(skip + 4) : 0;
+        uint64_t leading = skip ? AV_RL32(skip) : 0;
+        const uint64_t trailing = skip ? AV_RL32(skip + 4) : 0;
+        const auto rate = s.codecpar->sample_rate;
+        // On sequential AC-3/E-AC-3 reads, FFmpeg 9.0.2 MOV injects
+        // edit-list leading trim in media ticks. Trailing discard uses PCM samples.
+        if (leading && input_.mov() && rate > 0)
+            leading = av_rescale_q_rnd(leading, s.time_base, {1, rate}, AV_ROUND_UP);
         value sample_begin;
         if (!input_.raw()) {
             if (!samples.first_primary && (pts.valid || dts.valid || leading || trailing))
@@ -462,6 +514,10 @@ int main(int argc, char **argv) {
     }
     try {
         auto options = parse(argc, argv);
+        if (options.command == "tracks") {
+            tracks(options.input);
+            return 0;
+        }
         ooa_api_v1 api{};
         require(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
         if (options.command == "capabilities")

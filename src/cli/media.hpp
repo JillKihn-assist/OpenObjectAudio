@@ -21,6 +21,13 @@ struct PacketDelete {
 using Packet = std::unique_ptr<AVPacket, PacketDelete>;
 Packet make_packet();
 
+struct InputContextDelete {
+    void operator()(AVFormatContext *p) const { avformat_close_input(&p); }
+};
+using InputContext = std::unique_ptr<AVFormatContext, InputContextDelete>;
+InputContext open_input(const std::filesystem::path &path);
+bool supported_audio(const AVCodecParameters &codec);
+
 struct PacketSamples {
     int64_t count{};
     std::optional<uint64_t> first_primary; // Byte offset within this demuxed packet.
@@ -28,9 +35,7 @@ struct PacketSamples {
 
 class InputFile {
   public:
-    explicit InputFile(const std::filesystem::path &path);
-    ~InputFile();
-    InputFile(const InputFile &) = delete;
+    InputFile(const std::filesystem::path &path, std::optional<unsigned> stream_index);
     bool read(AVPacket *packet, PacketSamples &samples);
     const AVStream &stream() const { return *context_->streams[index_]; }
     const char *format() const { return context_->iformat->name; }
@@ -46,7 +51,7 @@ class InputFile {
     bool read_demuxed(AVPacket *packet);
     void map_samples(const AVPacket &packet);
 
-    AVFormatContext *context_{};
+    InputContext context_;
     int index_{};
     ooa::Eac3StreamFramer framer_;
     std::deque<PendingPacket> pending_;

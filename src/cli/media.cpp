@@ -32,41 +32,57 @@ bool InputFile::mov() const {
     return std::string_view(format()).starts_with("mov,");
 }
 
-InputFile::InputFile(const fs::path &path) {
+InputContext open_input(const fs::path &path) {
     if (!fs::is_regular_file(path)) throw std::runtime_error("input must be a local regular file");
-    context_ = avformat_alloc_context();
-    if (!context_) throw std::bad_alloc();
-    try {
-        // Preserve original container samples. The session frames raw byte chunks.
-        context_->flags |= AVFMT_FLAG_NOPARSE | AVFMT_FLAG_NOFILLIN;
-        av_check(avformat_open_input(&context_, fs::absolute(path).string().c_str(), nullptr, nullptr),
-                 "open input");
+    const auto filename = fs::absolute(path).string();
+    auto *context = avformat_alloc_context();
+    if (!context) throw std::bad_alloc();
+    // Preserve original container samples. The session frames raw byte chunks.
+    context->flags |= AVFMT_FLAG_NOPARSE | AVFMT_FLAG_NOFILLIN;
+    const int status = avformat_open_input(&context, filename.c_str(), nullptr, nullptr);
+    InputContext input(context);
+    av_check(status, "open input");
+    return input;
+}
+
+bool supported_audio(const AVCodecParameters &codec) {
+    return codec.codec_type == AVMEDIA_TYPE_AUDIO &&
+           (codec.codec_id == AV_CODEC_ID_EAC3 || codec.codec_id == AV_CODEC_ID_AC3);
+}
+
+InputFile::InputFile(const fs::path &path, std::optional<unsigned> stream_index)
+    : context_(open_input(path)) {
+    if (stream_index) {
+        if (*stream_index >= context_->nb_streams)
+            throw std::runtime_error("stream index " + std::to_string(*stream_index) + " is not in the input");
+        index_ = context_->streams[*stream_index]->index;
+        const auto &codec = *stream().codecpar;
+        if (codec.codec_type != AVMEDIA_TYPE_AUDIO)
+            throw std::runtime_error("stream " + std::to_string(index_) + " is not audio");
+        if (!supported_audio(codec))
+            throw std::runtime_error("unsupported audio codec for stream " + std::to_string(index_) +
+                                     ": " + avcodec_get_name(codec.codec_id));
+    } else {
         index_ = -1;
         for (unsigned i = 0; i < context_->nb_streams; ++i) {
-            const auto *codec = context_->streams[i]->codecpar;
-            if (codec->codec_id != AV_CODEC_ID_EAC3 && codec->codec_id != AV_CODEC_ID_AC3) continue;
+            const auto &candidate = *context_->streams[i];
+            if (!supported_audio(*candidate.codecpar)) continue;
             if (index_ >= 0)
-                throw std::runtime_error("multiple AC-3/E-AC-3 tracks; select one track before decoding");
-            index_ = static_cast<int>(i);
+                throw std::runtime_error("multiple AC-3/E-AC-3 audio tracks; list with 'ooa tracks INPUT' "
+                                         "and select one with --stream N");
+            index_ = candidate.index;
         }
         if (index_ < 0) throw std::runtime_error("no AC-3/E-AC-3 audio track");
-        const auto *par = stream().codecpar;
-        if (av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data,
-                                    AV_PKT_DATA_ENCRYPTION_INIT_INFO))
-            throw std::runtime_error("encrypted audio track");
-    } catch (...) {
-        avformat_close_input(&context_);
-        throw;
     }
-}
-InputFile::~InputFile() {
-    avformat_close_input(&context_);
+    const auto *par = stream().codecpar;
+    if (av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_ENCRYPTION_INIT_INFO))
+        throw std::runtime_error("encrypted audio track");
 }
 
 bool InputFile::read_demuxed(AVPacket *packet) {
     for (;;) {
         av_packet_unref(packet);
-        int status = av_read_frame(context_, packet);
+        int status = av_read_frame(context_.get(), packet);
         if (status == AVERROR_EOF) {
             av_check(context_->pb->error, "read input");
             if (mov()) {

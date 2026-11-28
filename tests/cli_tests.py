@@ -24,26 +24,52 @@ def words(*items):
 
 def mp4(payload, skip, extent, faststart=False):
     """Two equal-sized six-block samples, with a one-entry track edit at 48 kHz."""
+    half = len(payload) // 2
+    return mp4_tracks([([payload[:half], payload[half:]], skip, extent, 48000)], faststart)
+
+
+def mp4_tracks(tracks, faststart=False, *, itun_smpb=None):
+    """Interleave one-sample chunks from tracks with independent edits and time bases."""
     ftyp = box("ftyp", b"isom" + words(0) + b"isomiso6")
+    extent = max(track[2] for track in tracks)
+    offsets = [[] for _ in tracks]
+    payload = bytearray()
+    for sample_index in range(max(len(track[0]) for track in tracks)):
+        for track_index, (samples, _, _, _) in enumerate(tracks):
+            if sample_index < len(samples):
+                offsets[track_index].append(len(payload))
+                payload.extend(samples[sample_index])
+
     matrix = words(65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30)
     mvhd = full("mvhd", words(0, 0, 48000, extent, 65536) + b"\x01\x00" + bytes(10)
-                + matrix + bytes(24) + words(2))
-    tkhd = box("tkhd", words(7, 0, 0, 1, 0, extent) + bytes(12) + b"\x01\x00\x00\x00" + matrix + bytes(8))
-    elst = full("elst", words(1, extent, skip, 65536))
-    mdhd = full("mdhd", words(0, 0, 48000, 3072, 0))
+                + matrix + bytes(24) + words(len(tracks) + 1))
     hdlr = full("hdlr", words(0) + b"soun" + bytes(12) + b"audio\0")
     entry = bytes(6) + b"\x00\x01" + bytes(8) + struct.pack(">HHII", 1, 16, 0, 48000 << 16)
     stsd = full("stsd", words(1) + box("ec-3", entry + box("dec3", bytes.fromhex("0180200200"))))
-    stts = full("stts", words(1, 2, 1536))
-    stsc = full("stsc", words(1, 1, 2, 1))
-    stsz = full("stsz", words(len(payload)//2, 2))
+    metadata = b""
+    if itun_smpb is not None:
+        custom = box("----", full("mean", b"com.apple.iTunes") + full("name", b"iTunSMPB")
+                     + full("data", words(0) + itun_smpb))
+        handler = full("hdlr", words(0) + b"mdirappl" + bytes(9))
+        metadata = box("udta", full("meta", handler + box("ilst", custom)))
+
     def movie(first_chunk):
-        stco = full("stco", words(1, first_chunk))
-        stbl = box("stbl", stsd + stts + stsc + stsz + stco)
-        dref = full("dref", words(1) + box("url ", words(1)))
-        minf = box("minf", full("smhd", words(0)) + box("dinf", dref) + stbl)
-        trak = box("trak", tkhd + box("edts", elst) + box("mdia", mdhd + hdlr + minf))
-        return box("moov", mvhd + trak)
+        track_boxes = []
+        for index, (samples, skip, extent, clock) in enumerate(tracks):
+            step = 1536 * clock // 48000
+            tkhd = box("tkhd", words(7, 0, 0, index + 1, 0, extent) + bytes(12)
+                       + b"\x01\x00\x00\x00" + matrix + bytes(8))
+            edits = b"" if skip is None else box("edts", full("elst", words(1, extent, skip * clock // 48000, 65536)))
+            mdhd = full("mdhd", words(0, 0, clock, len(samples) * step, 0))
+            stts = full("stts", words(1, len(samples), step))
+            stsc = full("stsc", words(1, 1, 1, 1))
+            stsz = full("stsz", words(0, len(samples), *(len(sample) for sample in samples)))
+            stco = full("stco", words(len(samples), *(first_chunk + offset for offset in offsets[index])))
+            stbl = box("stbl", stsd + stts + stsc + stsz + stco)
+            dref = full("dref", words(1) + box("url ", words(1)))
+            minf = box("minf", full("smhd", words(0)) + box("dinf", dref) + stbl)
+            track_boxes.append(box("trak", tkhd + edits + box("mdia", mdhd + hdlr + minf)))
+        return box("moov", mvhd + b"".join(track_boxes) + metadata)
 
     if faststart:
         return ftyp + movie(len(ftyp) + len(movie(0)) + 8) + box("mdat", payload)
@@ -56,19 +82,32 @@ def ebml(tag, data):
 
 
 def matroska(blocks):
+    return matroska_tracks([mkv_audio()], ((1, ms, block, padding) for ms, block, padding in blocks))
+
+
+def mkv_audio(codec=b"A_EAC3", *, title=None, language=None, default=True):
+    audio = ebml("e1", ebml("b5", struct.pack(">d", 48000)) + ebml("9f", b"\x01") + ebml("6264", b"\x10"))
+    track = ebml("83", b"\x02") + ebml("86", codec) + ebml("88", bytes([default])) + audio
+    if title is not None:
+        track += ebml("536e", title.encode())
+    if language is not None:
+        track += ebml("22b59c", language.encode())
+    return track
+
+
+def matroska_tracks(tracks, blocks):
     header = ebml("1a45dfa3", ebml("4282", b"matroska") + ebml("4287", bytes([4])) + ebml("4285", bytes([2])))
     info = ebml("1549a966", ebml("2ad7b1", bytes.fromhex("0f4240")) + ebml("4d80", b"OOA") + ebml("5741", b"OOA"))
-    audio = ebml("e1", ebml("b5", struct.pack(">d", 48000)) + ebml("9f", bytes([1])))
-    track = ebml("ae", ebml("d7", bytes([1])) + ebml("73c5", bytes([1])) + ebml("83", bytes([2]))
-                 + ebml("86", b"A_EAC3") + audio)
+    track_table = b"".join(ebml("ae", ebml("d7", bytes([index])) + ebml("73c5", bytes([index])) + track)
+                           for index, track in enumerate(tracks, start=1))
     cluster = ebml("e7", bytes([125]))
-    for ms, block, padding_ns in blocks:
-        data = bytes([0x81]) + struct.pack(">hB", ms, 0) + block
+    for track, ms, block, padding_ns in blocks:
+        data = bytes([0x80 | track]) + struct.pack(">hB", ms, 0) + block
         if padding_ns:
             cluster += ebml("a0", ebml("a1", data) + ebml("75a2", padding_ns.to_bytes(8, "big", signed=True)))
         else:
             cluster += ebml("a3", data)
-    return header + ebml("18538067", info + ebml("1654ae6b", track) + ebml("1f43b675", cluster))
+    return header + ebml("18538067", info + ebml("1654ae6b", track_table) + ebml("1f43b675", cluster))
 
 
 def compressed_wave(fmt, samples, payload):
@@ -113,6 +152,169 @@ class FileConsumerTests(unittest.TestCase):
         fields = subprocess.check_output([fixture, "wave", path], text=True).split()
         self.assertEqual(list(map(int, fields[:3])), [48000, channels, count])
         return int(fields[3])
+
+    def catalog(self, path):
+        return [json.loads(row) for row in self.run_cli("tracks", path).stdout.splitlines()]
+
+    def assert_selected_decode(self, container, single, index, count, *, explicit=True):
+        wav = self.work / f"{container.stem}-{index}.wav"
+        reference = self.work / f"{container.stem}-{index}-reference.wav"
+        self.run_cli("decode", single, "--base", "-o", reference)
+        args = ("--stream", str(index)) if explicit else ()
+        self.run_cli("decode", container, *args, "--base", "-o", wav)
+        self.assert_wave(wav, 1, count)
+        self.assertEqual(wav_payload(wav), wav_payload(reference))
+        actual, expected = self.rows(wav), self.rows(reference)
+        self.assertEqual(actual[0]["stream"], index)
+        for key in ("time_base", "start", "duration", "initial_padding", "trailing_padding"):
+            self.assertEqual(actual[0][key], expected[0][key])
+        packet_keys = ("pts", "dts", "duration_ticks", "start_sample", "sample_count",
+                       "skip_samples", "discard_padding", "bytes", "elementary_offset")
+        frame_keys = ("pts", "source_pts", "start_sample", "sample_count", "written")
+        for kind, keys in (("packet", packet_keys), ("frame", frame_keys)):
+            self.assertEqual([tuple(row[k] for k in keys) for row in actual if row["type"] == kind],
+                             [tuple(row[k] for k in keys) for row in expected if row["type"] == kind])
+        return wav
+
+    def test_mkv_catalog_selects_absolute_indexes_and_track_padding(self):
+        path = self.work / "languages.mka"
+        a = self.raw.read_bytes()
+        donor = self.work / "donor.ec3"
+        subprocess.run([fixture, "donor", donor], check=True)
+        b = donor.read_bytes()
+        first = [(0, a[:len(a)//2], 0), (32, a[len(a)//2:], 2_000_000)]
+        second = [(ms, b[i*len(b)//4:(i+1)*len(b)//4], -1_000_000 if i == 0 else 0)
+                  for i, ms in enumerate((6, 38, 70, 102))]
+        video = ebml("83", b"\x01") + ebml("86", b"V_VP8") + ebml("e0", ebml("b0", b"\x10") + ebml("ba", b"\x10"))
+        pcm = mkv_audio(b"A_PCM/INT/LIT", title="Reference", default=False)
+        english = mkv_audio(title="English", language="eng", default=False)
+        japanese = mkv_audio(title="日本語", language="jpn")
+        blocks = [(1, 0, bytes(32), 0)]
+        for index, entries in ((3, first), (4, second)):
+            blocks += [(index, *entry) for entry in entries]
+        blocks.sort(key=lambda row: row[1])
+        path.write_bytes(matroska_tracks([pcm, video, english, japanese], blocks))
+
+        rows = self.catalog(path)
+        self.assertEqual([r["stream"] for r in rows], [0, 1, 2, 3])
+        self.assertEqual([r["media_type"] for r in rows], ["audio", "video", "audio", "audio"])
+        self.assertEqual([r["codec"] for r in rows], ["pcm_s16le", "vp8", "eac3", "eac3"])
+        self.assertEqual([r["codec_supported"] for r in rows], [False, False, True, True])
+        self.assertEqual([r["sample_rate"] for r in rows], [48000, None, 48000, 48000])
+        self.assertEqual([r["channels"] for r in rows], [1, None, 1, 1])
+        self.assertEqual([r["title"] for r in rows], ["Reference", None, "English", "日本語"])
+        self.assertEqual([r["language"] for r in rows[2:]], ["eng", "jpn"])
+        self.assertEqual([rows[i]["default"] for i in (0, 2, 3)], [False, False, True])
+
+        refs = [self.work / "english.mka", self.work / "japanese.mka"]
+        refs[0].write_bytes(matroska(first))
+        refs[1].write_bytes(matroska(second))
+        a_wav = self.assert_selected_decode(path, refs[0], 2, 3072 - 96)
+        b_wav = self.assert_selected_decode(path, refs[1], 3, 6144 - 48)
+        self.assertNotEqual(wav_payload(a_wav)[:1024], wav_payload(b_wav)[:1024])
+        inspected = [json.loads(row) for row in self.run_cli("inspect", path, "--stream", "3").stdout.splitlines()]
+        self.assertEqual(inspected[0]["stream"], 3)
+        self.assertEqual([r for r in inspected if r["type"] == "packet"],
+                         [r for r in self.rows(b_wav) if r["type"] == "packet"])
+        error = self.run_cli("inspect", path, ok=False)
+        self.assertIn(b"--stream", error.stderr)
+        for args in (("--stream", "-1"), ("--stream", "4"), ("--stream", "1"), ("--stream", "0"),
+                     ("--stream", "99999999999999999999999"), ("--stream", "bad"), ("--stream",)):
+            with self.subTest(args=args):
+                sidecar = Path(str(a_wav) + ".jsonl")
+                before = a_wav.read_bytes(), sidecar.read_bytes()
+                self.run_cli("decode", path, "--base", "-o", a_wav, "--overwrite", *args, ok=False)
+                self.assertEqual((a_wav.read_bytes(), sidecar.read_bytes()), before)
+
+        lone = self.work / "single-candidate.mka"
+        lone.write_bytes(matroska_tracks([pcm, english], [(1, 0, bytes(32), 0),
+                                                         *((2, *entry) for entry in first)]))
+        self.assert_selected_decode(lone, refs[0], 1, 3072 - 96, explicit=False)
+        unsupported = self.work / "pcm.mka"
+        unsupported.write_bytes(matroska_tracks([pcm], [(1, 0, bytes(32), 0)]))
+        row, = self.catalog(unsupported)
+        self.assertFalse(row["codec_supported"])
+        self.run_cli("inspect", unsupported, ok=False)
+
+    def test_track_catalog_stays_utf8_with_invalid_header_metadata(self):
+        path = self.work / "invalid-title.mka"
+        path.write_bytes(matroska_tracks([mkv_audio() + ebml("536e", b"\xff")], []))
+        row, = self.catalog(path)
+        self.assertIsNone(row["title"])
+        self.assertTrue(row["codec_supported"])
+
+    def test_mp4_selected_track_preserves_its_edit_and_clock(self):
+        a = self.raw.read_bytes()
+        donor = self.work / "donor.ec3"
+        subprocess.run([fixture, "donor", donor], check=True)
+        b = donor.read_bytes()
+        tracks = [([a[:len(a)//2], a[len(a)//2:]], 127, 2441, 48000),
+                  ([b[i*len(b)//4:(i+1)*len(b)//4] for i in range(4)], 43, 5711, 96000)]
+        both = self.work / "two.mp4"
+        both.write_bytes(mp4_tracks(tracks))
+        for i, (_, skip, extent, clock) in enumerate(tracks):
+            reference = self.work / f"ref-{i}.mp4"
+            reference.write_bytes(mp4_tracks([tracks[i]]))
+            wav = self.assert_selected_decode(both, reference, i, extent)
+            rows = self.rows(wav)
+            self.assertEqual(rows[0]["time_base"], [1, clock])
+            packets = [row for row in rows if row["type"] == "packet"]
+            self.assertEqual(packets[0]["pts"]["ticks"], -skip * clock // 48000)
+            self.assertEqual(sum(row["skip_samples"] for row in packets), skip)
+            raw = self.raw if i == 0 else donor
+            raw_wave = self.work / f"raw-{i}.wav"
+            self.run_cli("decode", raw, "--base", "-o", raw_wave)
+            self.assertEqual(wav_payload(wav), wav_payload(raw_wave)[skip*4:(skip+extent)*4])
+
+    def test_selected_scene_is_independent_from_base_track(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        if not caps["features"]["oamd_render"] or not caps["features"]["joc"]:
+            self.skipTest("native JOC rendering unavailable")
+        base = self.raw.read_bytes()
+        scene = Path(__file__).with_name("c_api_room.ec3").read_bytes()
+        base_blocks = [(0, base[:len(base)//2], 0), (32, base[len(base)//2:], 0)]
+        scene_blocks = [(0, scene, 0)]
+        path = self.work / "scene.mka"
+        path.write_bytes(matroska_tracks([mkv_audio(), mkv_audio()],
+                                        [(1, *base_blocks[0]), (2, *scene_blocks[0]), (1, *base_blocks[1])]))
+        self.assertEqual([r["codec_supported"] for r in self.catalog(path)], [True, True])
+        reference = self.work / "scene-reference.mka"
+        reference.write_bytes(matroska(scene_blocks))
+        for command, args in (("decode", ("--scene",)), ("render", ("--target", "5.1"))):
+            wav = self.work / f"{command}.wav"
+            ref = self.work / f"{command}-reference.wav"
+            self.run_cli(command, reference, *args, "-o", ref)
+            self.run_cli(command, path, "--stream", "1", *args, "-o", wav)
+            pcm = wav_payload(wav)
+            self.assertTrue(any(memoryview(pcm).cast("f")))
+            self.assertEqual(pcm, wav_payload(ref))
+            self.assertEqual(self.rows(wav)[0]["stream"], 1)
+            sidecar = Path(str(wav) + ".jsonl")
+            before = wav.read_bytes(), sidecar.read_bytes()
+            self.run_cli(command, path, "--stream", "0", *args, "-o", wav, "--overwrite", ok=False)
+            self.assertEqual((wav.read_bytes(), sidecar.read_bytes()), before)
+
+    def test_mp4_metadata_padding_is_separate_from_edit_list_packet_trim(self):
+        payload = self.raw.read_bytes()
+        half = len(payload) // 2
+        units = [payload[:half], payload[half:]]
+        reference = self.work / "raw.wav"
+        self.run_cli("decode", self.raw, "--base", "-o", reference)
+        # FFmpeg exposes iTunSMPB priming in the header. With an edit list it
+        # still injects the leading trim from the edit in the packet separately.
+        priming = b" 00000000 00000060 00000000 00000000000017A0"
+        for skip, extent in ((None, 3072), (43, 2517)):
+            path = self.work / f"priming-{skip}.mp4"
+            path.write_bytes(mp4_tracks([(units, skip, extent, 96000)], itun_smpb=priming))
+            wav = path.with_suffix(".wav")
+            self.run_cli("decode", path, "--base", "-o", wav)
+            self.assert_wave(wav, 1, extent)
+            rows = self.rows(wav)
+            self.assertEqual(rows[0]["initial_padding"], 48)
+            packets = [row for row in rows if row["type"] == "packet"]
+            start = skip or 0
+            self.assertEqual(sum(row["skip_samples"] for row in packets), start)
+            self.assertEqual(wav_payload(wav), wav_payload(reference)[start*4:(start+extent)*4])
 
     def test_raw_short_groups_and_overwrite(self):
         subprocess.run([fixture, "short", self.raw], check=True)

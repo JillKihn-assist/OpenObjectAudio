@@ -70,13 +70,23 @@ JOC 尾部由 decoder_receive 交付并经过 renderer；当前直接声 rendere
 
 ```sh
 ooa capabilities
+ooa tracks input.mkv
 ooa inspect input.ec3 --output report.jsonl
 ooa decode input.ec3 --base --output base.wav
 ooa decode input.ec3 --scene --output signals.wav
 ooa render input.ec3 --target 5.1.4 --native-profile ooa-room-v1 --output rendered.wav
+ooa render input.mkv --stream 2 --target 5.1.4 --native-profile ooa-room-v1 --output selected.wav
 ```
 
-原生渲染目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`，其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围，多个候选音轨要求先选出单轨文件。
+原生渲染目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`，其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围。
+
+`ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。目录仅描述文件头信息，`codec_supported` 表示 AC-3/E-AC-3 编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。
+
+`inspect`、`decode`、`render` 使用 `--stream N` 选择上述索引。只有一条受支持音频流时可省略，多条候选时需明确指定。显式选择不存在的流、非音频流或不支持的编码会报错。语言、标题和 default 标记供选择参考，未指定时沿用唯一候选规则。
+
+输入记录中的 `initial_padding` 保留解复用器的原始头字段。packet 记录中的 `skip_samples` 和 `discard_padding` 使用实际 PCM 样本单位；当前固定 MOV 解复用器为顺序读取的 AC-3/E-AC-3 交付编辑列表的 leading 值时，以媒体 tick 计数，消费端按所选轨的时间基和采样率换算。其他已交付的样本单位保持原值。
+
+容器的流索引和 E-AC-3 音轨内部的独立节目 ID 各有含义。`--stream` 只选择容器音轨；当前 C API 的 `presentation_source_id` 仍只接受 `0`。
 
 音频输出配有 `FILE.wav.jsonl`，记录输入包、原生与有效属性、信号和扬声器身份、配置、源时间与实际导出切片。配置记录在确认成功后写入，epoch 与该配置的帧一致。配置变化产生带 config ID 的后续 WAVE。标准 WAVE mask 无法完整表达的输出通过 sidecar 保留身份与顺序。
 
