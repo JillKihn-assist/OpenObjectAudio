@@ -129,6 +129,9 @@ if(OOA_CLI_BOOST_PREFIX)
         set_property(TARGET ooa_cli_fixture PROPERTY NO_SYSTEM_FROM_IMPORTED ON)
         add_test(NAME ooa.cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cli_tests.py"
             --cli "$<TARGET_FILE:ooa_cli>" --fixture "$<TARGET_FILE:ooa_cli_fixture>")
+        add_test(NAME ooa.verify_audio_cli
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/verify_audio_tests.py"
+                --cli "$<TARGET_FILE:ooa_cli>" --fixture "$<TARGET_FILE:ooa_cli_fixture>")
     endif()
     install(TARGETS ooa_cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()

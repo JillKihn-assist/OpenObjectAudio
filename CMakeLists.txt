@@ -96,6 +96,9 @@ if(BUILD_TESTING)
     add_test(NAME ooa.corpus_manifest
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/corpus_manifest_tests.py"
     )
+    add_test(NAME ooa.verify_audio
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_audio_tests.py"
+    )
 endif()
 
 if(OOA_ETSI_TABLES_DIR)
