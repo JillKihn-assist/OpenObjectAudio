@@ -24,6 +24,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 - [宿主接口与 CLI](docs/HOST_API.md)：当前可构建接口、安装、调用和能力边界。
 - [独立 C11 示例](examples/README.md)：使用已安装 SDK 进行流式解码与合成场景渲染。
 - [ADM C++ SDK](tests/installed_adm/README.md)：独立安装、文件读取、随机跳转和场景渲染。
+- [SDK 构建入口](docs/SDK_BUILD.md)：从本地固定材料构建、测试、安装并验证默认核心或完整 SDK。
 - [音频结果校验](docs/VERIFY_AUDIO.md)：按清单运行 CLI 并与回归或独立参考逐样本比较。
 - [C ABI 设计](docs/API_DESIGN.md)：完整目标契约及后续冻结条件。
 - [研发路线图](docs/ROADMAP.md)：阶段产物与发布门槛。
@@ -83,6 +84,14 @@ UBSAN_OPTIONS=halt_on_error=1 \
 ```
 
 安装包可用性通过[独立 C11／ctypes 消费工程](tests/installed/README.md)验证。[基础 CI](.github/workflows/core.yml)执行默认核心与迁移后的安装测试；完整后端按固定依赖单独构建，实际平台结果见[验证记录](docs/VALIDATION.md)。
+
+[`tools/build_sdk.py`](docs/SDK_BUILD.md) 用同一套依赖脚本完成默认核心或完整后端的构建、测试、安装与迁移验证，并按内容身份复用依赖：
+
+```sh
+python3 tools/build_sdk.py materials --check /path/to/materials
+python3 tools/build_sdk.py build --config full --materials /path/to/materials \
+  --cache /tmp/ooa-sdk/cache --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install
+```
 
 可选后端的准备步骤见 [FFmpeg](third_party/ffmpeg/README.md)、[KISS FFT](third_party/kissfft/README.md)、[libear](third_party/libear/README.md) 和 [ETSI 表数据](third_party/etsi/README.md)。给定本地构建与提取目录后，CMake 同时启用对应目标和具名验证项：
 

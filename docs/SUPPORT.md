@@ -50,6 +50,7 @@
 | 默认无后端构建 | 合成帧创建、持有及查询可用；未编入的解码与渲染入口返回 `OOA_UNSUPPORTED` |
 | 完整构建 | 按固定 FFmpeg、KISS FFT、libear 和标准表配置启用相应模块；CLI 另需固定 Boost 组件 |
 | C ABI | C11 头文件、版本化函数表、旧结构前缀、不可变帧及独立引用所有权；当前为预发布兼容验证阶段 |
+| 构建与校验工具 | [`tools/build_sdk.py`](SDK_BUILD.md) 从本地固定材料构建默认核心或完整 SDK 并验证安装；[`tools/verify_audio.py`](VERIFY_AUDIO.md) 按清单比较 CLI 输出与参考 |
 | 线程 | decoder 与 renderer 在宿主工作线程串行调用；`OOA_CAP_REALTIME` 为 false。音频设备回调消费宿主准备的 PCM |
 | 平台证据 | macOS arm64 和 Ubuntu 24.04 arm64／GCC 13 已验证完整 Release 构建、安装迁移、C11／ctypes 消费及 CLI；macOS 另有 ASan/UBSan 验证。Linux x64、Windows 及其他平台/构建组合继续独立验收 |
 
