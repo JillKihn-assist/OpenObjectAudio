@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "timeline.hpp"
+#include "ooa/renderer.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <iostream>
+#include <set>
+
+using namespace ooa;
+using namespace ooa::adm_detail;
+namespace {
+constexpr XmlLimits xml_limits{12u << 20, 64, 110000, 64, 200000, 128, 24u << 20};
+constexpr TimelineLimits limits{20000, 64, 40000, 8u << 20};
+using Kind = BindingErrorKind;
+const std::string ac = "AC_00031001", pack = "AP_00031001", uid = "ATU_00000001";
+const std::vector<ChnaEntry> mono{{1, uid, ac + "_00", pack, 0}};
+
+void check(bool ok, const std::string& name) {
+    if (!ok)
+        throw std::runtime_error(name);
+}
+template <class Fn> BindingError rejects(Kind kind, Fn f) {
+    try {
+        f();
+    } catch (const BindingError& e) {
+        check(e.kind == kind, "unexpected diagnostic " + std::string(e.what()));
+        return e;
+    }
+    throw std::runtime_error("expected a binding or timeline diagnostic");
+}
+std::string ref(std::string name, const std::string& id) {
+    return "<" + name + ">" + id + "</" + name + ">";
+}
+std::string timecode(int n, int d) {
+    auto num = std::to_string(n), den = std::to_string(d);
+    return "00:00:00." + std::string(den.size() - num.size(), '0') + num + "S" + den;
+}
+std::string attr(std::string name, const std::string& value) { return " " + name + "='" + value + "'"; }
+std::string times(int start, int duration, int base = 48000) {
+    return attr("rtime", timecode(start, base)) + attr("duration", timecode(duration, base));
+}
+std::string object(const std::string& id, const std::string& body, const std::string& attrs = {}) {
+    return "<audioObject audioObjectID='" + id + "' audioObjectName='Object'" + attrs + ">" + body +
+           "</audioObject>";
+}
+std::string track_refs(std::string p = pack, std::string u = uid) {
+    return ref("audioPackFormatIDRef", p) + ref("audioTrackUIDRef", u);
+}
+std::string channel(std::string id, std::string contents) {
+    return "<audioChannelFormat audioChannelFormatID='" + id + "' audioChannelFormatName='Channel'>" +
+           contents + "</audioChannelFormat>";
+}
+std::string defs(std::string ch, std::string p, std::string body) {
+    return channel(ch, body) + "<audioPackFormat audioPackFormatID='" + p +
+           "' audioPackFormatName='Pack'>" + ref("audioChannelFormatIDRef", ch) + "</audioPackFormat>";
+}
+std::string position(int az = 0) {
+    return "<position coordinate='azimuth'>" + std::to_string(az) +
+           "</position><position coordinate='elevation'>0</position>";
+}
+std::string block(std::string body, std::string attrs = {}, int az = 0) {
+    return "<audioBlockFormat" + attrs + ">" + position(az) + body + "</audioBlockFormat>";
+}
+std::string gain(int value) { return ref("gain", std::to_string(value)); }
+BoundPresentation bind_source(std::string body, const std::vector<ChnaEntry>& tracks = mono,
+                              PcmFormat fmt = {48000, 2, 24, 8}) {
+    auto xml = body.empty()
+                   ? std::string{}
+                   : "<audioFormatExtended version='ITU-R_BS.2076-3'>" + body + "</audioFormatExtended>";
+    auto doc = std::make_shared<ParsedDocument>(parse_document(std::move(xml), tracks, xml_limits));
+    return compile_presentation(std::move(doc), fmt, {}, {1000000});
+}
+BoundPresentation source(std::string blocks, std::string obj_args = {}, std::string controls = {},
+                         std::uint32_t rate = 48000) {
+    return bind_source(defs(ac, pack, blocks) + object("AO_1001", track_refs() + controls, obj_args), mono,
+                       {rate, 1, 24, 8});
+}
+std::shared_ptr<const SceneFrame> frame(const PlannedFrame& plan, std::int64_t at, std::uint32_t rate) {
+    SceneFrameData data;
+    data.info = {7, rate, at, plan.sample_count, {}};
+    std::set<SignalId> signals;
+    for (const auto& e : plan.elements) {
+        auto signal = std::holds_alternative<MonoObject>(e.content)
+                          ? std::get<MonoObject>(e.content).signal
+                          : std::get<AdmDirectSpeaker>(e.content).signal;
+        if (signals.insert(signal).second)
+            data.planes.push_back(
+                {signal, std::vector<float>(plan.sample_count, static_cast<float>(signal))});
+    }
+    data.elements = plan.elements;
+    auto out = SceneFrame::create(data);
+    check(bool(out), "invalid planned SceneFrame " + std::to_string(int(out.error)));
+    return out.frame;
+}
+std::vector<std::vector<float>> render(const CompiledTimeline& scene, std::int64_t start,
+                                       std::initializer_list<int> pieces) {
+    auto rate = scene.presentation().source.sample_rate;
+    auto renderer = EarRenderer::create(make_layout(LayoutPreset::surround_5_1), rate, 7);
+    check(bool(renderer.renderer), "renderer setup");
+    std::vector<std::vector<float>> output(6);
+    for (int n : pieces) {
+        while (n) {
+            auto plan = scene.plan_frame(start, n);
+            check(plan.sample_count > 0 && plan.sample_count <= static_cast<unsigned>(n),
+                  "nonempty planned interval");
+            auto audio = renderer.renderer->process(*frame(plan, start, rate));
+            check(audio.error == RenderError::none && audio.audio.has_value(),
+                  "renderer rejected elements");
+            for (std::size_t i = 0; i < output.size(); ++i) {
+                const auto& p = audio.audio->planes[i];
+                output[i].insert(output[i].end(), p.begin(), p.end());
+            }
+            n -= plan.sample_count;
+            start += plan.sample_count;
+        }
+    }
+    return output;
+}
+void expect(const std::vector<float>& actual, std::vector<float> wanted) {
+    check(actual.size() == wanted.size(), "PCM length");
+    for (std::size_t i = 0; i < wanted.size(); ++i)
+        check(std::abs(actual[i] - wanted[i]) < 2e-5f, "PCM[" + std::to_string(i) +
+                                                           "]=" + std::to_string(actual[i]) +
+                                                           ", expected " + std::to_string(wanted[i]));
+}
+void fractional() {
+    for (int rate : {44100, 48000}) {
+        const int base = 4 * rate;
+        auto blocks = block(gain(0), times(0, 0, base)) + block(gain(6), times(0, 1, base)) +
+                      block(gain(2), times(1, 2, base)) +
+                      block(gain(10) + "<jumpPosition interpolationLength='6S" + std::to_string(base) +
+                                "'>1</jumpPosition>",
+                            times(3, 12, base)) +
+                      block(gain(5), times(16, 8, base));
+        auto out = compile_timeline(
+            source(blocks, attr("start", timecode(1, base)) + attr("duration", timecode(24, base)), {},
+                   rate),
+            limits);
+        const auto full = render(out, 0, {8});
+        expect(full[2], {0, 2, 22.f / 3, 10, 0, 5, 5, 0});
+        for (int i : {0, 1, 3, 4, 5})
+            expect(full[i], std::vector<float>(8, 0));
+        check(render(out, 0, {1, 2, 4, 1}) == full, "arbitrary read segmentation");
+        expect(render(out, 2, {6})[2], {22.f / 3, 10, 0, 5, 5, 0});
+        auto p = out.plan_frame(2, 8);
+        const auto& ramp = std::get<AdmPolarRamp>(std::get<MonoObject>(p.elements.at(0).content).initial);
+        check(ramp.begin_sample == 1 && ramp.end_sample == 3 && ramp.end_fraction.numerator == 1 &&
+                  ramp.end_fraction.denominator == 2 && ramp.first.gain == 2 && ramp.last.gain == 10,
+              "seek original endpoints");
+        check(out.plan_frame(8, 1).sample_count == 0 && out.plan_frame(8, 1).elements.empty(), "exact EOF");
+        for (auto [at, n] : std::array<std::pair<int, int>, 3>{{{-1, 1}, {9, 1}, {2, 0}}}) {
+            try {
+                out.plan_frame(at, n);
+            } catch (const std::invalid_argument&) {
+                continue;
+            }
+            throw std::runtime_error("invalid read interval accepted");
+        }
+    }
+}
+
+void motion_and_gain() {
+    auto motion =
+        block(gain(2), times(0, 0), 30) +
+        block(gain(6) + "<jumpPosition interpolationLength='10S48000'>0</jumpPosition>", times(0, 4), -30) +
+        block(gain(3) + "<jumpPosition>1</jumpPosition>", times(4, 2), 30);
+    auto scene = compile_timeline(source(motion, {}, "<gain>0.5</gain>"), limits);
+    auto pcm = render(scene, 0, {8});
+    expect(pcm[0], {1, .75f, .5f, .25f, 1.5f, 1.5f, 0, 0});
+    expect(pcm[1], {0, .75f, 1.5f, 2.25f, 0, 0, 0, 0});
+    expect(pcm[2], std::vector<float>(8, 0));
+    auto silent = compile_timeline(source(motion, {}, "<gain>2</gain><mute>1</mute>"), limits);
+    for (const auto& p : render(silent, 0, {8}))
+        expect(p, std::vector<float>(8, 0));
+    auto gap = compile_timeline(
+        source(block(gain(0), times(0, 2, 192000)) + block(gain(4), times(3, 7, 192000))), limits);
+    expect(render(gap, 0, {4})[2], {0, 4, 4, 0});
+}
+void validation() {
+    auto invalid = [&](std::string b, std::string attrs = {}) {
+        return rejects(Kind::invalid, [&] { compile_timeline(source(b, attrs), limits); });
+    };
+    invalid(block({}, times(0, 3, 192000)) + block({}, times(2, 4, 192000)));
+    invalid(block({}, attr("rtime", timecode(0, 48000))));
+    invalid(block({}) + block({}, times(0, 1)));
+    invalid(block("<jumpPosition interpolationLength='3S48000'>1</jumpPosition>", times(0, 2)));
+    invalid(block({}, times(0, 3, 192000)), attr("duration", timecode(2, 192000)));
+    invalid(block("<jumpPosition interpolationLength='3S48000'>1</jumpPosition>"),
+            attr("duration", timecode(2, 48000)));
+    invalid(block({}, times(9, 3)), attr("duration", timecode(11, 48000)));
+    auto e = rejects(Kind::unsupported, [&] {
+        compile_timeline(
+            source(block("<width>2</width>", attr("audioBlockFormatID", "AB_00031001_00000001"))), limits);
+    });
+    check(e.where.line == 1 &&
+              e.path.find("AO_1001/AP_00031001/AC_00031001/AB_00031001_00000001[0]") != e.path.npos &&
+              e.path.ends_with("/width"),
+          "source provenance");
+    for (const auto* body :
+         {"<position coordinate='distance'>0.5</position>", "<screenRef>1</screenRef>",
+          "<zoneExclusion><zone minAzimuth='-45'/></zoneExclusion>", "<channelLock>1</channelLock>",
+          "<objectDivergence>0.4</objectDivergence>", "<headLocked>1</headLocked>", "<future/>"})
+        rejects(Kind::unsupported, [&] { compile_timeline(source(block(body)), limits); });
+    auto neutral =
+        block("<cartesian>0</cartesian><width>0</width><height>0</height><depth>0</depth>"
+              "<diffuse>0</diffuse><screenRef>0</screenRef><position coordinate='distance'>1</position>"
+              "<importance>10</importance><channelLock maxDistance='0.5'>0</channelLock>"
+              "<objectDivergence azimuthRange='45'>0</objectDivergence><headLocked>0</headLocked>"
+              "<headphoneVirtualise bypass='0' DRR='130'/><f:gain xmlns:f='urn:ignored'>9</f:gain>");
+    auto scene = compile_timeline(bind_source(defs(ac, pack, neutral) + object("AO_1001", track_refs()) +
+                                              channel("AC_00031002", block("<headLocked>1</headLocked>"))),
+                                  limits);
+    expect(render(scene, 0, {1})[2], {1});
+    auto damaged = source(block({}));
+    auto mutable_doc = std::make_shared<ParsedDocument>(*damaged.document);
+    mutable_doc->elements.at(ac).blocks[0].id = "AB_00031002_00000001";
+    damaged.document = mutable_doc;
+    rejects(Kind::invalid, [&] { compile_timeline(std::move(damaged), limits); });
+}
+
+void containment() {
+    auto leaf = [](std::string blocks, std::string child_attrs, std::string parent_attrs) {
+        return bind_source(defs(ac, pack, blocks) +
+                               object("AO_1001", ref("audioObjectIDRef", "AO_1002"), parent_attrs) +
+                               object("AO_1002", track_refs(), child_attrs),
+                           mono, {48000, 1, 24, 12});
+    };
+    auto open = attr("start", timecode(5, 48000));
+    auto late = compile_timeline(leaf(block(gain(3)), open, {}), limits);
+    expect(render(late, 0, {12})[2], {0, 0, 0, 0, 0, 3, 3, 3, 3, 3, 3, 3});
+    auto parent = attr("start", timecode(2, 48000)) + attr("duration", timecode(7, 48000));
+    auto child = attr("start", timecode(3, 48000));
+    auto in =
+        compile_timeline(leaf(block({}), child + attr("duration", timecode(5, 48000)), parent), limits);
+    expect(render(in, 0, {12})[2], {0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0});
+    auto beyond = leaf(block({}, times(0, 7)), child, parent);
+    check(bool(beyond.implicit_containment), "binder defers unresolved implicit containment");
+    rejects(Kind::invalid, [&] { compile_timeline(std::move(beyond), limits); });
+    rejects(Kind::unsupported,
+            [&] { compile_timeline(leaf(block({}, times(0, 4)), child, parent), limits); });
+}
+void shared_channel() {
+    auto rows = mono;
+    rows.push_back({2, "ATU_00000002", ac + "_00", pack, 1});
+    auto scene =
+        compile_timeline(bind_source(defs(ac, pack, block(gain(2), times(0, 3))) +
+                                         object("AO_1001", track_refs() + "<gain>0.5</gain>") +
+                                         object("AO_1002", track_refs(pack, "ATU_00000002") + gain(3),
+                                                attr("start", timecode(2, 48000))),
+                                     rows),
+                         limits);
+    auto p = scene.plan_frame(2, 1);
+    check(scene.presentation().channels.size() == 1 && p.elements.size() == 2 &&
+              p.elements[0].id != p.elements[1].id,
+          "per-item source identity on shared channel");
+    auto held = frame(p, 2, 48000);
+    expect(render(scene, 0, {8})[2], {1, 1, 13, 12, 12, 0, 0, 0});
+    check(held->data().planes.size() == 2 && held->data().planes[0].samples[0] == 1 &&
+              held->data().planes[1].samples[0] == 2,
+          "unmodified source samples");
+}
+void direct() {
+    const std::string ds = "AC_00011001", ap = "AP_00011001";
+    auto b =
+        block("<speakerLabel>private:unmapped</speakerLabel><speakerLabel>M+030</speakerLabel>"
+              "<speakerLabel>private:unmapped</speakerLabel><position coordinate='distance'>0</position>"
+              "<jumpPosition interpolationLength='12S48000'>0</jumpPosition>" +
+                  gain(2),
+              times(0, 2)) +
+        block("<speakerLabel>M-030</speakerLabel><position coordinate='azimuth' bound='min'>-45</position>"
+              "<position coordinate='azimuth' bound='max'>-15</position><jumpPosition>1</jumpPosition>",
+              times(2, 4), -30);
+    auto s = compile_timeline(
+        bind_source(defs(ds, ap, "<frequency typeDefinition='highPass'>160</frequency>" + b) +
+                        object("AO_1001", track_refs(ap, uid) + "<gain>0.5</gain>"),
+                    {{1, uid, ds + "_00", ap, 0}}),
+        limits);
+    auto p = s.plan_frame(0, 8);
+    const auto& speaker = std::get<AdmDirectSpeaker>(p.elements.at(0).content);
+    check(p.sample_count == 2 && !speaker.common_pack_id && speaker.position.distance == 0 &&
+              speaker.high_pass == 160 &&
+              speaker.speaker_labels ==
+                  std::vector<std::string>{"private:unmapped", "M+030", "private:unmapped"},
+          "direct speaker authored properties");
+    auto other = s.plan_frame(2, 8);
+    auto second = std::get<AdmDirectSpeaker>(other.elements.at(0).content);
+    check(second.azimuth_min == -45 && second.azimuth_max == -15 && !second.low_pass,
+          "second speaker bounds");
+    auto pcm = render(s, 0, {8});
+    expect(pcm[0], {1, 1, 0, 0, 0, 0, 0, 0});
+    expect(pcm[1], {0, 0, .5f, .5f, .5f, .5f, 0, 0});
+    rejects(Kind::unsupported, [&] {
+        compile_timeline(
+            bind_source(defs(ds, ap,
+                             block(gain(2), times(0, 1)) +
+                                 block("<jumpPosition interpolationLength='1S48000'>1</jumpPosition>",
+                                       times(1, 3))) +
+                            object("AO_1001", track_refs(ap, uid)),
+                        {{1, uid, ds + "_00", ap, 0}}),
+            limits);
+    });
+    std::vector<ChnaEntry> common;
+    for (int i = 1; i <= 6; ++i)
+        common.push_back({unsigned(i), "ATU_0000000" + std::to_string(i),
+                          "AC_0001000" + std::to_string(i) + "_00", "AP_00010003", unsigned(i - 1)});
+    auto std_scene = compile_timeline(bind_source({}, common, {48000, 6, 24, 1}), limits);
+    auto cp = std_scene.plan_frame(0, 1);
+    auto lfe = std::get<AdmDirectSpeaker>(cp.elements.at(3).content);
+    check(lfe.common_pack_id == "AP_00010003" && lfe.low_pass == 120 && !lfe.speaker_labels.empty(),
+          "common LFE properties");
+    auto mixed = render(std_scene, 0, {1});
+    for (std::size_t i = 0; i < 6; ++i)
+        expect(mixed[i], {float(i + 1)});
+}
+void frame_label_budget() {
+    const std::string label = "private:monitor-alternate-for-main";
+    const std::string ch = "AC_00011001", ap = "AP_00011001";
+    auto definitions =
+        defs(ch, ap,
+             block(ref("speakerLabel", label) + ref("speakerLabel", "M+030") + ref("speakerLabel", label)));
+    auto test_source = [&](int second_start) {
+        return bind_source(
+            definitions + object("AO_1001", track_refs(ap, uid), attr("duration", timecode(2, 48000))) +
+                object("AO_1002", track_refs(ap, "ATU_00000002"),
+                       attr("start", timecode(second_start, 48000)) + attr("duration", timecode(2, 48000))),
+            {{1, uid, ch + "_00", ap, 0}, {2, "ATU_00000002", ch + "_00", ap, 1}});
+    };
+    const auto one =
+        sizeof(std::vector<std::string>) + 3 * sizeof(std::string) + 2 * (label.size() + 1) + 6;
+    auto budget = limits;
+    budget.max_frame_metadata_bytes = one * 2;
+    auto both = compile_timeline(test_source(1), budget);
+    expect(render(both, 0, {4})[0], {1, 3, 2, 0});
+    auto held = frame(both.plan_frame(1, 1), 1, 48000);
+    auto labels = std::get<AdmDirectSpeaker>(held->data().elements.at(1).content).speaker_labels;
+    check(labels == std::vector<std::string>{label, "M+030", label},
+          "frame byte accounting preserves label occurrences");
+    --budget.max_frame_metadata_bytes;
+    auto short_budget = compile_timeline(test_source(1), budget);
+    auto error = rejects(Kind::resource_limit, [&] { short_budget.plan_frame(1, 1); });
+    check(error.path.find("AO_1002") != error.path.npos && error.where.line == 1,
+          "budget error source occurrence");
+    expect(render(short_budget, 2, {1})[0], {2});
+    budget.max_frame_metadata_bytes = one;
+    auto separate = compile_timeline(test_source(2), budget);
+    expect(render(separate, 0, {1, 2, 1})[0], {1, 1, 2, 2});
+
+    const std::vector<ChnaEntry> common_mono{{1, uid, "AC_00010003_00", "AP_00010001", 0}};
+    budget.max_frame_metadata_bytes = sizeof(std::vector<std::string>) + sizeof(std::string) +
+                                      sizeof("urn:itu:bs:2051:0:speaker:M+000") +
+                                      sizeof(std::optional<std::string>) + sizeof("AP_00010001");
+    auto common = compile_timeline(bind_source({}, common_mono), budget);
+    expect(render(common, 0, {1})[2], {1});
+    --budget.max_frame_metadata_bytes;
+    auto too_small = compile_timeline(bind_source({}, common_mono), budget);
+    rejects(Kind::resource_limit, [&] { too_small.plan_frame(0, 1); });
+}
+void gain_domain() {
+    for (const auto* value : {"<gain>-1</gain>", "<gain gainUnit='dB'>6200</gain>"}) {
+        auto e = rejects(Kind::unsupported, [&] { compile_timeline(source(block(value)), limits); });
+        check(e.path.find("AC_00031001/audioBlockFormat[0]/gain") != e.path.npos && e.where.line == 1,
+              "gain exceeds profile with source provenance");
+    }
+    try {
+        source(block("<gain>1a</gain>"));
+    } catch (const XmlError& e) {
+        check(e.kind == XmlErrorKind::invalid, "malformed gain remains XML invalid");
+        return;
+    }
+    throw std::runtime_error("malformed gain accepted");
+}
+void frame_lifetime() {
+    auto held = [] {
+        auto scene = compile_timeline(source(block(gain(2))), limits);
+        return frame(scene.plan_frame(0, 2), 0, scene.presentation().source.sample_rate);
+    }();
+    auto renderer = EarRenderer::create(make_layout(LayoutPreset::surround_5_1), 48000, 7);
+    auto out = renderer.renderer->process(*held);
+    check(bool(out.audio), "owned frame after timeline destruction");
+    expect(out.audio->planes[2], {2, 2});
+}
+void wide_and_capacity() {
+    const std::string denominator = "18446744073709551617";
+    const std::string one = "00:00:00.00000000000000000001S" + denominator;
+    const std::string complement = "00:00:00.18446744073709551616S" + denominator;
+    auto good = source(block({}, attr("rtime", complement) + attr("duration", timecode(2, 48000))),
+                       attr("start", one), {}, 1);
+    auto accepted = compile_timeline(std::move(good), limits);
+    auto p = accepted.plan_frame(1, 1);
+    auto r = std::get<AdmPolarRamp>(std::get<MonoObject>(p.elements.at(0).content).initial);
+    check(r.begin_sample == 1 && r.begin_fraction.numerator == 0 && r.begin_fraction.denominator == 1,
+          "wide cancellation");
+    rejects(Kind::unsupported, [&] { compile_timeline(source(block({}), attr("start", one)), limits); });
+    auto invisible = block(gain(7), attr("rtime", one) +
+                                        attr("duration", "00:00:00.00000000000000000000S" + denominator)) +
+                     block(gain(1), attr("rtime", one) + attr("duration", timecode(3, 48000)));
+    // An unrepresentable visible ramp start must still fail.
+    rejects(Kind::unsupported, [&] { compile_timeline(source(invisible), limits); });
+    // This zero-duration event participates in the source timeline, but
+    // needs no SceneFrame fraction because its interval contains no sample.
+    auto clipped =
+        compile_timeline(source(block({}, attr("rtime", one) + attr("duration", timecode(0, 48000))) +
+                                block(gain(5), times(2, 1))),
+                         limits);
+    expect(render(clipped, 0, {3})[2], {0, 0, 5});
+    std::string blocks;
+    for (int i = 0; i < 16000; ++i)
+        blocks += block({}, times(i, 1));
+    auto dense =
+        bind_source(defs(ac, pack, blocks) + object("AO_1001", track_refs()), mono, {48000, 1, 24, 16000});
+    for (auto budget : std::array<TimelineLimits, 3>{
+             {{15999, 1, 16000, 0}, {16000, 0, 16000, 0}, {16000, 1, 15999, 0}}}) {
+        auto copy = dense;
+        rejects(Kind::resource_limit, [&] { compile_timeline(std::move(copy), budget); });
+    }
+    auto timeline = compile_timeline(std::move(dense), {16000, 1, 16000, 0});
+    expect(render(timeline, 15999, {1})[2], {1});
+}
+} // namespace
+int main() {
+    try {
+        fractional();
+        motion_and_gain();
+        validation();
+        containment();
+        shared_channel();
+        direct();
+        frame_label_budget();
+        gain_domain();
+        frame_lifetime();
+        wide_and_capacity();
+        std::cout
+            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, 16000 blocks passed\n";
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

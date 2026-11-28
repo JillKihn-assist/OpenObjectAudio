@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "binding.hpp"
+
+namespace ooa::adm_detail {
+
+// Total shared block records, bound items scanned per plan, and block visits
+// validating the absolute ramp endpoints for each distinct (channel, origin).
+struct TimelineLimits {
+    std::size_t max_blocks, max_items, max_endpoint_checks;
+    // Per plan: nonempty label vectors (container, string records and terminated
+    // text), plus each present common pack (optional<string> and terminated text).
+    std::size_t max_frame_metadata_bytes;
+};
+
+struct PlannedFrame {
+    std::uint32_t sample_count{};
+    std::vector<SceneElement> elements;
+};
+
+class CompiledTimeline {
+public:
+    const BoundPresentation& presentation() const noexcept;
+    // Exact EOF yields {0,{}}. A negative start, start past EOF or zero
+    // capacity throws std::invalid_argument. Returned metadata owns its values.
+    PlannedFrame plan_frame(std::int64_t start, std::uint32_t max_frames) const;
+
+private:
+    struct Data;
+    std::shared_ptr<const Data> data_;
+    explicit CompiledTimeline(std::shared_ptr<const Data> data) : data_(std::move(data)) {}
+    friend CompiledTimeline compile_timeline(BoundPresentation&&, const TimelineLimits&);
+};
+
+CompiledTimeline compile_timeline(BoundPresentation&& presentation, const TimelineLimits& limits);
+
+} // namespace ooa::adm_detail

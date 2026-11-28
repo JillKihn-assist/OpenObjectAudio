@@ -1,0 +1,526 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "timeline.hpp"
+
+#include <adm/elements.hpp>
+#include <adm/utilities/id_assignment.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <map>
+
+namespace ooa::adm_detail {
+namespace {
+using Kind = BindingErrorKind;
+using Integer = boost::multiprecision::cpp_int;
+// Times below are exact samples relative to the owning channel's object origin.
+using Samples = ExactSeconds;
+using Target = std::variant<AdmPolarState, AdmDirectSpeaker>;
+
+struct Block {
+    Samples begin, ramp_end;
+    std::optional<Samples> end; // One untimed block has an open end.
+    Target target;
+    // Empty optional means these labels alone exceed the frame budget.
+    std::optional<std::size_t> label_bytes;
+    bool from_previous{};
+};
+
+struct Channel {
+    std::vector<Block> blocks;
+    std::size_t loudest{};
+    Samples untimed_jump_length; // Compared with each owning object's explicit duration.
+};
+
+struct ItemTime {
+    Samples origin;
+    std::int64_t end; // Readable exclusive end of the object, clipped to PCM.
+};
+
+struct Context {
+    std::string path;
+    XmlLocation where;
+    [[noreturn]] void fail(Kind kind, std::string field, std::string detail) const {
+        throw BindingError(kind, field.empty() ? path : path + "/" + field, where, std::move(detail));
+    }
+};
+
+std::string item_path(const BoundPresentation& bound, const BoundItem& item) {
+    auto path = bound.programme.value_or("");
+    auto append = [&](const std::string& id) {
+        if (!path.empty())
+            path += '/';
+        path += id;
+    };
+    if (item.content)
+        append(item.content->id);
+    for (const auto& object : item.objects)
+        append(object.id);
+    for (const auto& pack : item.pack_path)
+        append(pack);
+    append(bound.channels.at(item.channel_index).id);
+    return path;
+}
+
+const SourceElement* authored(const ParsedDocument& doc, const std::string& channel) {
+    const auto iter = doc.elements.find(channel);
+    return iter == doc.elements.end() ? nullptr : &iter->second;
+}
+
+Context block_context(const Context& channel, const SourceElement* source, std::size_t index) {
+    const auto* block = source ? &source->blocks.at(index) : nullptr;
+    auto name = block && !block->id.empty() ? block->id : std::string("audioBlockFormat");
+    return {channel.path + "/" + name + "[" + std::to_string(index) + "]",
+            block ? block->where : channel.where};
+}
+
+template <class Parameter, class Container> std::optional<double> parameter(const Container& source) {
+    if (source.template has<Parameter>())
+        return source.template get<Parameter>().get();
+    return {};
+}
+
+double block_gain(const Target& target) {
+    return std::visit([](const auto& state) { return state.gain; }, target);
+}
+
+template <class Position> PolarPosition polar(const Position& pos) {
+    return {pos.template get<adm::Azimuth>().get(), pos.template get<adm::Elevation>().get(),
+            pos.template get<adm::Distance>().get()};
+}
+
+AdmPolarState read_target(const adm::AudioBlockFormatObjects& block, const adm::AudioChannelFormat&,
+                          const SourceBlock*, const Context& ctx) {
+    if (!block.has<adm::SphericalPosition>())
+        ctx.fail(Kind::unsupported, "position", "Cartesian object position");
+    const auto p = polar(block.get<adm::SphericalPosition>());
+    if (p.distance != 1.0)
+        ctx.fail(Kind::unsupported, "position/distance", "object panner requires unit distance");
+    return {p.azimuth, p.elevation, p.distance, block.get<adm::Gain>().asLinear()};
+}
+
+AdmDirectSpeaker read_target(const adm::AudioBlockFormatDirectSpeakers& block,
+                             const adm::AudioChannelFormat& channel, const SourceBlock* source,
+                             const Context& ctx) {
+    if (!block.has<adm::SphericalSpeakerPosition>())
+        ctx.fail(Kind::unsupported, "position", "Cartesian DirectSpeakers position");
+    const auto p = block.get<adm::SphericalSpeakerPosition>();
+    AdmDirectSpeaker result;
+    result.position = polar(p);
+    result.azimuth_min = parameter<adm::AzimuthMin>(p);
+    result.azimuth_max = parameter<adm::AzimuthMax>(p);
+    result.elevation_min = parameter<adm::ElevationMin>(p);
+    result.elevation_max = parameter<adm::ElevationMax>(p);
+    result.distance_min = parameter<adm::DistanceMin>(p);
+    result.distance_max = parameter<adm::DistanceMax>(p);
+    if (result.elevation_min.value_or(result.position.elevation) >
+            result.elevation_max.value_or(result.position.elevation) ||
+        result.distance_min.value_or(result.position.distance) >
+            result.distance_max.value_or(result.position.distance))
+        ctx.fail(Kind::invalid, "position/bound", "reversed speaker bounds");
+    if (source) {
+        result.speaker_labels = source->speaker_labels;
+    } else {
+        for (const auto& label : block.get<adm::SpeakerLabels>())
+            result.speaker_labels.push_back(label.get());
+    }
+    if (channel.has<adm::Frequency>()) {
+        const auto frequency = channel.get<adm::Frequency>();
+        result.low_pass = parameter<adm::LowPass>(frequency);
+        result.high_pass = parameter<adm::HighPass>(frequency);
+    }
+    result.gain = block.get<adm::Gain>().asLinear();
+    return result;
+}
+
+bool consumed(const SourceProperty& p, const adm::AudioBlockFormatObjects& b, const SourceBlock&) {
+    if (p.attribute && !p.parent_property) {
+        if (p.path == "audioBlockFormat/channelLock" && p.local_name == "maxDistance")
+            return !b.get<adm::ChannelLock>().get<adm::ChannelLockFlag>().get();
+        if (p.path == "audioBlockFormat/objectDivergence" && p.local_name == "azimuthRange")
+            return b.get<adm::ObjectDivergence>().get<adm::Divergence>().get() == 0;
+    }
+    if (p.attribute || p.parent_property || p.path != "audioBlockFormat")
+        return false;
+    if (p.local_name == "cartesian")
+        return !b.get<adm::Cartesian>().get();
+    if (p.local_name == "width")
+        return b.get<adm::Width>().get() == 0;
+    if (p.local_name == "height")
+        return b.get<adm::Height>().get() == 0;
+    if (p.local_name == "depth")
+        return b.get<adm::Depth>().get() == 0;
+    if (p.local_name == "diffuse")
+        return b.get<adm::Diffuse>().get() == 0;
+    if (p.local_name == "screenRef")
+        return !b.get<adm::ScreenRef>().get();
+    if (p.local_name == "channelLock")
+        return !b.get<adm::ChannelLock>().get<adm::ChannelLockFlag>().get();
+    if (p.local_name == "objectDivergence")
+        return b.get<adm::ObjectDivergence>().get<adm::Divergence>().get() == 0;
+    return false;
+}
+
+bool consumed(const SourceProperty& p, const adm::AudioBlockFormatDirectSpeakers&,
+              const SourceBlock& source) {
+    if (p.attribute || p.parent_property || p.path != "audioBlockFormat")
+        return false;
+    if (p.local_name == "cartesian")
+        return p.value == "0";
+    if (p.local_name == "jumpPosition")
+        return p.value == "0" || !source.interpolation_length ||
+               source.interpolation_length->seconds == Samples{};
+    return false;
+}
+
+template <class B>
+bool supported_property(const ParsedDocument& doc, const SourceProperty& p, const B& b,
+                        const SourceBlock& source) {
+    if (!p.parent_property && p.path == "audioBlockFormat" && !p.attribute) {
+        if (p.local_name == "headLocked")
+            return !b.template get<adm::HeadLocked>().get();
+        if (p.local_name == "importance")
+            return b.template get<adm::Importance>().get() == 10;
+        if (p.local_name == "headphoneVirtualise")
+            return p.value.find_first_not_of(" \r\n\t") == std::string::npos;
+    }
+    if (p.parent_property && p.attribute) {
+        const auto& parent = doc.properties[*p.parent_property];
+        if (!parent.parent_property && parent.path == "audioBlockFormat" &&
+            parent.local_name == "headphoneVirtualise") {
+            auto headphone = b.template get<adm::HeadphoneVirtualise>();
+            if (p.local_name == "bypass")
+                return !headphone.template get<adm::Bypass>().get();
+            if (p.local_name == "DRR")
+                return headphone.template get<adm::DirectToReverberantRatio>().get() == 130;
+        }
+    }
+    return consumed(p, b, source);
+}
+
+bool charge(std::size_t& remaining, std::size_t bytes) {
+    if (bytes > remaining)
+        return false;
+    remaining -= bytes;
+    return true;
+}
+
+std::optional<std::size_t> label_bytes(const std::vector<std::string>& labels, std::size_t limit) {
+    if (labels.empty())
+        return 0;
+    auto remaining = limit;
+    if (!charge(remaining, sizeof(labels)) || !charge(remaining, labels.size() * sizeof(std::string)))
+        return {};
+    for (const auto& label : labels)
+        if (!charge(remaining, label.size() + 1))
+            return {};
+    return limit - remaining;
+}
+
+template <class B>
+Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel, const Context& ctx,
+                     const std::vector<const SourceProperty*>& properties, std::size_t& remaining,
+                     std::size_t frame_metadata_limit) {
+    const auto* source = authored(*bound.document, channel.id);
+    auto typed = channel.definition->getElements<B>();
+    if (typed.empty() || (source && typed.size() != source->blocks.size()))
+        ctx.fail(Kind::invalid, "audioBlockFormat", "source and typed block counts disagree or are empty");
+    if (!source && (!adm::isCommonDefinitionsId(channel.definition->get<adm::AudioChannelFormatId>()) ||
+                    typed.size() != 1 || typed.front().template has<adm::Duration>() ||
+                    !typed.front().template isDefault<adm::Rtime>()))
+        ctx.fail(Kind::invalid, "audioBlockFormat", "expected an untimed common definition");
+    if (typed.size() > remaining)
+        ctx.fail(Kind::resource_limit, {}, "shared block limit");
+    remaining -= typed.size();
+    for (auto* p : properties) {
+        if (p->block_index && *p->block_index >= typed.size())
+            ctx.fail(Kind::invalid, p->path, "property has no corresponding block");
+        const auto scope = p->block_index ? block_context(ctx, source, *p->block_index) : ctx;
+        if (!p->block_index || !supported_property(*bound.document, *p, typed[*p->block_index],
+                                                   source->blocks.at(*p->block_index)))
+            Context{scope.path, p->where}.fail(Kind::unsupported, p->path + "/" + p->local_name,
+                                               "unsupported selected ADM property");
+    }
+    Channel result;
+    result.blocks.reserve(typed.size());
+    const Samples rate(bound.source.sample_rate);
+    for (const auto& value : typed) {
+        const auto index = result.blocks.size();
+        const auto block_ctx = block_context(ctx, source, index);
+        const SourceBlock* raw = source ? &source->blocks[index] : nullptr;
+        if (raw && !raw->id.empty() &&
+            raw->id != adm::formatId(value.template get<adm::AudioBlockFormatId>()))
+            block_ctx.fail(Kind::invalid, "audioBlockFormatID", "source and typed block IDs disagree");
+        Block block;
+        block.target = read_target(value, *channel.definition, raw, block_ctx);
+        if constexpr (std::is_same_v<B, adm::AudioBlockFormatDirectSpeakers>)
+            block.label_bytes =
+                label_bytes(std::get<AdmDirectSpeaker>(block.target).speaker_labels, frame_metadata_limit);
+        const double gain = block_gain(block.target);
+        if (!std::isfinite(gain) || gain < 0)
+            block_ctx.fail(Kind::unsupported, "gain",
+                           "block gain exceeds the finite nonnegative linear amplitude profile");
+        if (raw &&
+            (raw->rtime.has_value() != raw->duration.has_value() || (typed.size() > 1 && !raw->duration)))
+            block_ctx.fail(Kind::invalid, "rtime/duration", "timed blocks require a start and duration");
+        if (raw && raw->duration) {
+            if (raw->rtime->seconds < Samples{} || raw->duration->seconds < Samples{})
+                block_ctx.fail(Kind::invalid, "rtime/duration", "negative block interval");
+            block.begin = raw->rtime->seconds * rate;
+            block.end = block.begin + raw->duration->seconds * rate;
+            if (index && block.begin < *result.blocks.back().end)
+                block_ctx.fail(Kind::invalid, "rtime", "authored block overlaps its predecessor");
+        }
+        block.ramp_end = block.begin;
+        if constexpr (std::is_same_v<B, adm::AudioBlockFormatObjects>) {
+            const bool jump =
+                value.template get<adm::JumpPosition>().template get<adm::JumpPositionFlag>().get();
+            const Samples length = jump && raw && raw->interpolation_length
+                                       ? raw->interpolation_length->seconds * rate
+                                       : Samples{};
+            if (length < Samples{} || (block.end && block.begin + length > *block.end))
+                block_ctx.fail(Kind::invalid, "jumpPosition/interpolationLength",
+                               "jump length outside block interval");
+            if (!block.end)
+                result.untimed_jump_length = length;
+            if (index && block.begin == *result.blocks.back().end) {
+                block.from_previous = true;
+                block.ramp_end = jump ? block.begin + length : *block.end;
+            }
+        }
+        if (index && gain > block_gain(result.blocks[result.loudest].target))
+            result.loudest = index;
+        result.blocks.push_back(std::move(block));
+    }
+    return result;
+}
+
+Integer ceiling(const Samples& samples) {
+    return (samples.numerator() + samples.denominator() - 1) / samples.denominator();
+}
+
+std::int64_t clipped_ceiling(const Samples& samples, std::int64_t limit) {
+    return samples >= Samples(limit) ? limit : ceiling(samples).convert_to<std::int64_t>();
+}
+
+struct Endpoint {
+    std::int64_t sample;
+    SampleFraction fraction;
+};
+Endpoint endpoint(const Samples& absolute, const Context& ctx) {
+    const auto at = ceiling(absolute);
+    // absolute is reduced. Its complementary remainder shares the denominator.
+    if (at > std::numeric_limits<std::int64_t>::max() ||
+        absolute.denominator() > std::numeric_limits<std::uint64_t>::max())
+        ctx.fail(Kind::unsupported, "time", "absolute ADM ramp endpoint exceeds SceneFrame representation");
+    const Integer remainder = at * absolute.denominator() - absolute.numerator();
+    return {at.convert_to<std::int64_t>(),
+            {remainder.convert_to<std::uint64_t>(), absolute.denominator().convert_to<std::uint64_t>()}};
+}
+
+} // namespace
+
+struct CompiledTimeline::Data {
+    BoundPresentation bound;
+    std::size_t frame_metadata_limit{};
+    std::vector<Channel> channels;
+    std::vector<ItemTime> times;
+};
+
+const BoundPresentation& CompiledTimeline::presentation() const noexcept { return data_->bound; }
+
+CompiledTimeline compile_timeline(BoundPresentation&& presentation, const TimelineLimits& limits) {
+    auto data = std::make_shared<CompiledTimeline::Data>();
+    data->bound = std::move(presentation);
+    data->frame_metadata_limit = limits.max_frame_metadata_bytes;
+    const auto& bound = data->bound;
+    if (bound.items.size() > limits.max_items)
+        throw BindingError(Kind::resource_limit, bound.programme.value_or("presentation"), {},
+                           "timeline item limit");
+    std::map<std::string, std::vector<const SourceProperty*>> properties;
+    std::vector<const BoundItem*> examples(bound.channels.size());
+    for (const auto& item : bound.items) {
+        if (!examples.at(item.channel_index))
+            examples[item.channel_index] = &item;
+    }
+    for (const auto& channel : bound.channels)
+        properties.try_emplace(channel.id);
+    for (const auto& p : bound.document->properties) {
+        if (p.kind == PropertyKind::processing && p.alternative_id.empty()) {
+            auto it = properties.find(p.owner_id);
+            if (it != properties.end())
+                it->second.push_back(&p);
+        }
+    }
+    auto remaining = limits.max_blocks;
+    for (const auto& channel : bound.channels) {
+        const auto* item = examples.at(data->channels.size());
+        const auto* source = authored(*bound.document, channel.id);
+        Context ctx{item ? item_path(bound, *item) : channel.id, source ? source->where : XmlLocation{}};
+        const auto type = channel.definition->get<adm::TypeDescriptor>();
+        if (type == adm::TypeDefinition::OBJECTS) {
+            if (channel.definition->has<adm::Frequency>())
+                ctx.fail(Kind::unsupported, "frequency", "object channel frequency");
+            data->channels.push_back(
+                read_channel<adm::AudioBlockFormatObjects>(bound, channel, ctx, properties.at(channel.id),
+                                                           remaining, limits.max_frame_metadata_bytes));
+        } else if (type == adm::TypeDefinition::DIRECT_SPEAKERS) {
+            data->channels.push_back(read_channel<adm::AudioBlockFormatDirectSpeakers>(
+                bound, channel, ctx, properties.at(channel.id), remaining,
+                limits.max_frame_metadata_bytes));
+        } else
+            ctx.fail(Kind::unsupported, "typeDefinition",
+                     "channel type outside DirectSpeakers and Objects");
+    }
+
+    const Samples rate(bound.source.sample_rate);
+    const auto eof = static_cast<std::int64_t>(bound.readable_frames);
+    // Same channel and origin produce the same absolute ramp endpoints. Check
+    // the union of readable intervals once; all such intervals share a start.
+    struct Window {
+        std::int64_t end;
+        const BoundItem* example;
+    };
+    std::vector<std::map<Samples, Window>> windows(bound.channels.size());
+    for (const auto& item : bound.items) {
+        const auto index = item.channel_index;
+        const auto& channel = data->channels[index];
+        const auto& blocks = channel.blocks;
+        const auto* source = authored(*bound.document, bound.channels[index].id);
+        Context ctx{item_path(bound, item), source ? source->where : XmlLocation{}};
+        const auto origin = item.start * rate;
+        if (blocks.back().end) {
+            // Ordered, non-overlapping relative intervals make the last end the maximum.
+            const auto end = origin + *blocks.back().end;
+            const auto last = block_context(ctx, source, blocks.size() - 1);
+            if (item.duration && *blocks.back().end > *item.duration * rate)
+                last.fail(Kind::invalid, "duration", "block exceeds its object's authored end");
+            for (const auto& ancestor : item.ancestors)
+                if (end > ancestor.end * rate)
+                    last.fail(Kind::invalid, "duration", "block exceeds explicit ancestor " + ancestor.id);
+        }
+        if (item.duration && channel.untimed_jump_length > *item.duration * rate)
+            block_context(ctx, source, 0)
+                .fail(Kind::invalid, "jumpPosition/interpolationLength",
+                      "jump length exceeds the untimed block's object duration");
+        if (!std::isfinite(block_gain(blocks[channel.loudest].target) * item.gain))
+            block_context(ctx, source, channel.loudest)
+                .fail(Kind::unsupported, "gain", "effective amplitude exceeds double");
+        auto end = item.duration ? clipped_ceiling(origin + *item.duration * rate, eof) : eof;
+        data->times.push_back({origin, end});
+        if (std::holds_alternative<AdmPolarState>(blocks.front().target)) {
+            auto [it, inserted] = windows[index].try_emplace(origin, Window{end, &item});
+            if (!inserted && it->second.end < end)
+                it->second = {end, &item};
+        }
+    }
+    if (bound.implicit_containment)
+        throw *bound.implicit_containment;
+
+    auto checks = limits.max_endpoint_checks;
+    for (std::size_t i = 0; i < windows.size(); ++i) {
+        const auto& blocks = data->channels[i].blocks;
+        const auto* source = authored(*bound.document, bound.channels[i].id);
+        for (const auto& [origin, window] : windows[i]) {
+            const Context ctx{item_path(bound, *window.example), source ? source->where : XmlLocation{}};
+            for (std::size_t j = 0; j < blocks.size(); ++j) {
+                if (!checks)
+                    ctx.fail(Kind::resource_limit, {}, "absolute ramp endpoint check limit");
+                --checks;
+                const auto& block = blocks[j];
+                const auto begin = origin + block.begin;
+                const auto first = clipped_ceiling(begin, window.end);
+                if (first == window.end)
+                    break;
+                if (block.end && origin + *block.end <= Samples(first))
+                    continue;
+                // Empty sampled intervals still contributed their targets to
+                // the next ramp. They require no public endpoint encoding.
+                const auto details = block_context(ctx, source, j);
+                endpoint(begin, details);
+                endpoint(origin + block.ramp_end, details);
+            }
+        }
+    }
+    return CompiledTimeline(std::move(data));
+}
+
+PlannedFrame CompiledTimeline::plan_frame(std::int64_t start, std::uint32_t max_frames) const {
+    const auto& bound = data_->bound;
+    const auto eof = static_cast<std::int64_t>(bound.readable_frames);
+    if (start < 0 || start > eof || max_frames == 0)
+        throw std::invalid_argument("invalid ADM frame interval");
+    PlannedFrame plan;
+    struct ActiveBlock {
+        std::size_t item;
+        const Block* block;
+    };
+    std::vector<ActiveBlock> active;
+    auto remaining_metadata = data_->frame_metadata_limit;
+    auto end = start + std::min<std::int64_t>(max_frames, eof - start);
+    if (start == end)
+        return plan;
+    for (std::size_t i = 0; i < bound.items.size(); ++i) {
+        const auto& item = bound.items[i];
+        const auto& time = data_->times[i];
+        if (start >= time.end)
+            continue;
+        const auto& blocks = data_->channels[item.channel_index].blocks;
+        const auto relative = Samples(start) - time.origin;
+        auto next = std::upper_bound(blocks.begin(), blocks.end(), relative,
+                                     [](const Samples& t, const Block& b) { return t < b.begin; });
+        if (next != blocks.end() && time.origin + next->begin < Samples(time.end))
+            end = clipped_ceiling(time.origin + next->begin, end);
+        if (next == blocks.begin())
+            continue;
+        auto current = std::prev(next);
+        if (current->end && relative >= *current->end)
+            continue;
+        end = std::min(end, time.end);
+        if (current->end)
+            end = clipped_ceiling(time.origin + *current->end, end);
+        if (std::holds_alternative<AdmDirectSpeaker>(current->target)) {
+            if (!current->label_bytes || !charge(remaining_metadata, *current->label_bytes) ||
+                (item.common_pack_id && (!charge(remaining_metadata, sizeof(item.common_pack_id)) ||
+                                         !charge(remaining_metadata, item.common_pack_id->size() + 1)))) {
+                const auto* source = authored(*bound.document, bound.channels[item.channel_index].id);
+                block_context({item_path(bound, item), source ? source->where : XmlLocation{}}, source,
+                              current - blocks.begin())
+                    .fail(Kind::resource_limit, {}, "frame metadata byte limit");
+            }
+        }
+        active.push_back({i, &*current});
+    }
+
+    // The entire active set fits before any variable-length metadata is copied.
+    plan.elements.reserve(active.size());
+    for (const auto& [i, current] : active) {
+        const auto& item = bound.items[i];
+        const auto& time = data_->times[i];
+        if (auto* last = std::get_if<AdmPolarState>(&current->target)) {
+            // The original predecessor may have occupied no integer samples.
+            auto first =
+                current->from_previous ? std::get<AdmPolarState>(std::prev(current)->target) : *last;
+            auto target = *last;
+            first.gain *= item.gain;
+            target.gain *= item.gain;
+            const auto begin = endpoint(time.origin + current->begin, {});
+            const auto finish = endpoint(time.origin + current->ramp_end, {});
+            plan.elements.push_back(
+                {item.element, MonoObject{item.signal,
+                                          AdmPolarRamp{begin.sample, finish.sample, first, target,
+                                                       begin.fraction, finish.fraction},
+                                          {}}});
+        } else {
+            auto speaker = std::get<AdmDirectSpeaker>(current->target);
+            speaker.signal = item.signal;
+            speaker.common_pack_id = item.common_pack_id;
+            speaker.gain *= item.gain;
+            plan.elements.push_back({item.element, std::move(speaker)});
+        }
+    }
+    plan.sample_count = static_cast<std::uint32_t>(end - start);
+    return plan;
+}
+
+} // namespace ooa::adm_detail
