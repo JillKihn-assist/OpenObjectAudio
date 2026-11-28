@@ -64,7 +64,7 @@ JOC 尾部由 decoder_receive 交付并经过 renderer；当前直接声 rendere
 
 ## 原生 profile 选择
 
-`ooa_render_config` 尾部的 `native_profile_known` 和 `native_profile` 选择原生算法。known 为零或使用 1.0 的结构前缀时采用 S420/S448 v2（ID 1）；显式 ID 2 选择 OOA room v1。`ooa_render_result` 的对应字段报告实际实例。scene renderer 接收通用场景参数，原生选择用于 OAMD renderer。
+`ooa_render_config` 尾部的 `native_profile_known` 和 `native_profile` 选择原生算法。known 为零或使用 1.0 的结构前缀时采用 S420/S448 v2（ID 1）；显式 ID 2 选择 OOA room v1，ID 3 选择 [OOA ISF reference v1](rendering-isf-reference.md)。`ooa_render_result` 的对应字段报告实际实例。scene renderer 接收通用场景参数，原生选择用于 OAMD renderer。
 
 能力查询以 `OOA_CAP_OAMD_RENDER` 和相同选择字段核对支持。known 为真时，返回的 supported 描述请求的 ID；历史 ID 0 及未知 ID 返回不支持。算法支持、输入语义准入和具体目标渲染分别检查。1.0 的函数表及输出结构前缀继续工作；需要显式选择的宿主请求 ABI 1.1。LP64 的旧配置尾部填充保留为兼容空间。
 

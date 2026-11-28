@@ -146,6 +146,18 @@ E-AC-3 后端的自写八节目 AU 使用可辨识的直写 mantissa 信号。�
 
 2026-11-28 的修订构建在 macOS arm64 Release、ASan/UBSan 和 Linux arm64 Release 各通过 30 项核心 CTest及 2 项独立安装 C11／ctypes 消费测试，CLI 套件为 32 项。五份既有 JOC 素材使用修订 macOS SDK、`ooa-room-v1`、5.1.4 完整渲染，WAVE 与之前冻结 SDK 的输出逐字节相同。上述证据分别覆盖合成多 dependent 信号和已知真实素材回归。
 
+## ISF reference v1 的工程合同验证
+
+算法 ID 3 的固定 5.1.4 参考残差定义见[profile 文档](rendering-isf-reference.md)。六种输入格式与六种目标的 486 个独立矩阵行对照，最大绝对误差为 `2.77556e−16`。五种 JOC 可绑定格式经过 QMF/JOC、绑定及 renderer 的 30 组 PCM 对照，最大绝对误差为 `8.48931e−8`；30 槽格式保持矩阵层范围。
+
+自写 OAMD 字节与解析后配置的控制向量覆盖 stereo centre、非恒定 trim、分层 balance、适用的 warp、正 centre gain、逐槽豁免与源 gain。强衰减的极性翻转峰值为 `0.0388791`；跨环相消中，两个槽位对输出的单项贡献峰值约为 `0.0604118`，相加后峰值为 `8.36863e−9`。组合控制的测量 PCM 能量与对应恒定 height 对照之比为 `0.00876107…1.28466`，与算法公开的非单调边界一致。
+
+默认、禁用和整环恒定增益对照旧 profile，目标及输入表排列、D+1 ramp 过零、负前卷、257/1536 切片与 reset 分别检验。独立审查另随机排列目标表与参考表，在创建后覆写并释放其来源缓冲，验证 18,711 条 stereo 行，最大误差 `2.498e−16`。
+
+C11 消费者通过真实合成 E-AC-3/JOC ISF 帧选择 ID 3，逐样本验证 centre −6 dB 控制，最大绝对误差为 `9.72e−9`。同一帧在默认 v2 使用中性矩阵，在 room-v1 返回对应控制诊断。旧头编译的消费者加载新库继续通过，C ABI 结构与函数表保持 1.1 布局。
+
+macOS arm64 Release、ASan/UBSan 与 Linux arm64 Release 均通过完整 30 项 CTest及独立安装 C11／ctypes 消费。五份既有真实 JOC 素材通过新 SDK 的 room-v1/5.1.4 路径渲染，WAVE 与冻结基线逐字节一致。新角向控制的执行证据来自自写信号与公开公式，标准或商业控制兼容仍需独立受控参考。
+
 ## 离线manifest工具
 
 `tools/corpus_manifest.py`仅读取本地文件，使用Python标准库逐块计算SHA-256。`record`生成单资产manifest，多个记录可合并到同一`assets`数组；`verify`核对必需追溯字段、实际长度与哈希。许可文本和授权判断由登记者提供；`matched`仅表示文件身份一致。

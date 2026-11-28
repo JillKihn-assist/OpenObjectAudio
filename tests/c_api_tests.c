@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/ooa.h>
 #include <float.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -71,14 +72,28 @@ static void test_native_profiles(void) {
     cfg.layout = OOA_5_1;
     cfg.sample_rate = 48000;
     cfg.profile = OOA_OAMD_PROFILE;
-    q.native_profile_known = cfg.native_profile_known = 1;
-    const uint32_t ids[] = {OOA_NATIVE_RENDER_S420_S448_V2, OOA_NATIVE_RENDER_OOA_ROOM_V1,
-                            OOA_NATIVE_RENDER_S420_S448_V1, UINT32_MAX};
     ooa_renderer* renderer;
+    q.struct_size = offsetof(ooa_capability_query, native_profile_known);
+    cfg.struct_size = offsetof(ooa_render_config, native_profile_known);
+    q.native_profile_known = cfg.native_profile_known = 1;
+    q.native_profile = cfg.native_profile = OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1;
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == native);
+    if (native) {
+        CHECK(info.native_render_profile_known && info.native_render_profile == OOA_NATIVE_RENDER_S420_S448_V2);
+        CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK && renderer);
+        ooa_render_result result = INIT(ooa_render_result);
+        CHECK(api.renderer_drain(renderer, &result) == OOA_END && result.native_profile_known &&
+              result.native_profile == OOA_NATIVE_RENDER_S420_S448_V2);
+        api.renderer_destroy(renderer);
+    }
+    q.struct_size = sizeof(q);
+    cfg.struct_size = sizeof(cfg);
+    const uint32_t ids[] = {OOA_NATIVE_RENDER_S420_S448_V2, OOA_NATIVE_RENDER_OOA_ROOM_V1,
+                            OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1, OOA_NATIVE_RENDER_S420_S448_V1, UINT32_MAX};
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
         q.native_profile = cfg.native_profile = ids[i];
         CHECK(api.query_capability(&q, &info) == OOA_OK && info.native_render_profile_known &&
-              info.native_render_profile == ids[i] && info.supported == (native && i < 2));
+              info.native_render_profile == ids[i] && info.supported == (native && i < 3));
         renderer = (void*)1;
         if (info.supported) {
             CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK && renderer);
@@ -108,6 +123,131 @@ static void read_fixture(const char* fixture, unsigned char* data, size_t size) 
     FILE* file = fopen(fixture, "rb");
     CHECK(file && fread(data, 1, size, file) == size && fgetc(file) == EOF);
     fclose(file);
+}
+
+static void update_eac3_crc(unsigned char* bytes, size_t count) {
+    uint16_t crc = 0;
+    for (size_t i = 2; i < count - 2; ++i) {
+        crc ^= (uint16_t)(bytes[i] << 8);
+        for (int bit = 0; bit < 8; ++bit)
+            crc = (uint16_t)((crc << 1) ^ ((crc & 0x8000) ? 0x8005 : 0));
+    }
+    bytes[count - 2] = (unsigned char)(crc >> 8);
+    bytes[count - 1] = (unsigned char)crc;
+}
+
+static void test_native_isf_pcm(const char* room) {
+    if (!supports(OOA_CAP_DECODE) || !supports(OOA_CAP_JOC) || !supports(OOA_CAP_ISF))
+        return;
+
+    /* Authored EMDF with OAMD SR3.1.0.0 and a -6 dB centre trim. Only M2
+       is active, with a unity object gain and a 7-sample ramp at sample zero.
+       JOC cfg0 reconstructs M2 from the front-left downmix channel.
+       Both payloads use the same TS 103 420 Table 56 group. */
+    const unsigned char emdf[] = {
+        0x58, 0x38, 0x00, 0x32, 0x1a, 0xcc, 0x80, 0x20, 0x01, 0x80, 0x31, 0x01,
+        0x0a, 0x00, 0x03, 0x00, 0x7c, 0x2a, 0x0b, 0x40, 0x80, 0xc0, 0x18, 0x03,
+        0x00, 0x60, 0x0c, 0x01, 0x80, 0x30, 0x06, 0x00, 0xc0, 0x03, 0x8c, 0x80,
+        0x20, 0x00, 0xc0, 0x0c, 0x40, 0x00, 0x10, 0x10, 0x10, 0x10, 0x00, 0xae,
+        0x00, 0x00, 0x00, 0x14, 0x00, 0x00,
+    };
+    enum { room_bytes = 432, coded_bytes = 384, frames = 1536 };
+    unsigned char data[coded_bytes + sizeof(emdf) + 4];
+    read_fixture(room, data, room_bytes);
+    memcpy(data + coded_bytes, emdf, sizeof(emdf));
+    const unsigned frame_size = sizeof(data) / 2 - 1;
+    data[2] = (unsigned char)((data[2] & 0xf8u) | (frame_size >> 8));
+    data[3] = (unsigned char)frame_size;
+    const unsigned aux_footer = (sizeof(emdf) * 8 << 2) | 2;
+    data[sizeof(data) - 4] = (unsigned char)(aux_footer >> 8);
+    data[sizeof(data) - 3] = (unsigned char)aux_footer;
+    update_eac3_crc(data, sizeof(data));
+
+    ooa_decoder_config decoder_config = INIT(ooa_decoder_config);
+    decoder_config.intent = OOA_COMPLETE_SCENE;
+    ooa_decoder* decoder = NULL;
+    CHECK(api.decoder_create(&decoder_config, &decoder) == OOA_OK && decoder);
+    ooa_input input = INIT(ooa_input);
+    input.bytes = data;
+    input.byte_count = sizeof(data);
+    uint64_t consumed = 0;
+    CHECK(api.decoder_push(decoder, &input, &consumed) == OOA_OK && consumed == sizeof(data));
+    ooa_frame* frame = NULL;
+    CHECK(api.decoder_receive(decoder, &frame) == OOA_CONFIG_CHANGED && !frame);
+    ooa_stream_config pending = INIT(ooa_stream_config);
+    CHECK(api.decoder_pending_config(decoder, &pending) == OOA_OK);
+    CHECK(api.decoder_accept_config(decoder, pending.config_id, 0) == OOA_OK);
+    CHECK(api.decoder_receive(decoder, &frame) == OOA_OK && frame);
+    api.decoder_destroy(decoder);
+
+    ooa_frame_info info = INIT(ooa_frame_info);
+    CHECK(api.frame_info(frame, &info) == OOA_OK && info.scene_bound && info.signals_reconstructed &&
+          info.profile == OOA_OAMD_PROFILE && info.sample_count == frames && info.signal_count == 4 &&
+          info.codec_valid.begin_known && info.codec_valid.end_known && info.codec_valid.end == frames);
+    uint64_t signal_id = 0;
+    for (uint32_t i = 0; i < info.element_count; ++i) {
+        ooa_element_view element = INIT(ooa_element_view);
+        CHECK(api.frame_element(frame, i, &element) == OOA_OK);
+        if (element.kind == OOA_OAMD_ISF && element.isf_format == 0 && element.isf_ring == 0 && element.isf_number == 2) {
+            CHECK(element.signal_count == 1);
+            signal_id = element.signal_ids[0];
+        }
+    }
+    CHECK(signal_id);
+    ooa_signal_view signal = INIT(ooa_signal_view);
+    for (uint32_t i = 0; i < info.signal_count; ++i) {
+        CHECK(api.frame_signal(frame, i, &signal) == OOA_OK);
+        if (signal.signal_id == signal_id)
+            break;
+    }
+    CHECK(signal.signal_id == signal_id && signal.samples && signal.sample_count == frames);
+
+    ooa_render_config config = INIT(ooa_render_config);
+    config.epoch = info.epoch;
+    config.sample_rate = info.sample_rate;
+    config.layout = OOA_STEREO;
+    config.profile = OOA_OAMD_PROFILE;
+    config.native_profile_known = 1;
+    float samples[2][frames], *planes[] = {samples[0], samples[1]};
+    ooa_audio_buffer buffer = {sizeof(buffer), 2, frames, planes, NULL};
+    ooa_render_result result = INIT(ooa_render_result);
+    const uint32_t profiles[] = {
+        OOA_NATIVE_RENDER_S420_S448_V2, OOA_NATIVE_RENDER_OOA_ROOM_V1, OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1,
+    };
+    /* Annex A.2.1 M2 stereo row. The residual centre term on each plane is
+       -0.056425247341394424 * (10^(-6/20) - 1) / sqrt(2). */
+    const double coefficients[][2] = {
+        {1.3069385290145874, -0.17469273507595062},
+        {1.326840497478528, -0.15479076661201008},
+    };
+    for (size_t p = 0; p < sizeof(profiles) / sizeof(profiles[0]); ++p) {
+        config.native_profile = profiles[p];
+        ooa_renderer* renderer = NULL;
+        CHECK(api.renderer_create(&config, &renderer) == OOA_OK && renderer);
+        const ooa_status status = api.renderer_process(renderer, frame, &buffer, &result);
+        CHECK(result.native_profile_known && result.native_profile == profiles[p]);
+        if (profiles[p] == OOA_NATIVE_RENDER_OOA_ROOM_V1) {
+            CHECK(status == OOA_UNSUPPORTED && !result.output_frames);
+        } else {
+            CHECK(status == OOA_OK && result.output_frames == frames && result.committed_frames == frames &&
+                  result.start_sample == info.start_sample && result.epoch == info.epoch);
+            const double* gains = coefficients[profiles[p] == OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1];
+            double peak = 0;
+            for (uint64_t i = info.codec_valid.begin; i < info.codec_valid.end; ++i) {
+                if (info.start_sample + (int64_t)i < 7)
+                    continue;
+                const double source = signal.samples[i * signal.sample_stride];
+                const double magnitude = fabs(source);
+                if (magnitude > peak)
+                    peak = magnitude;
+                for (unsigned ch = 0; ch < 2; ++ch)
+                    CHECK(fabs(samples[ch][i] - source * gains[ch]) < 2e-6);
+            }
+            CHECK(peak > 0.01);
+        }
+        api.renderer_destroy(renderer);
+    }
+    api.frame_release(frame);
 }
 
 static void test_decoder(const char* fixture) {
@@ -202,14 +342,7 @@ static void test_programme_selection(const char* mono, const char* room) {
     read_fixture(room, second, room_bytes);
     /* Author the second syncframe as independent ID 1, including its CRC. */
     second[2] = (unsigned char)((second[2] & ~0x38u) | 0x08u);
-    uint16_t crc = 0;
-    for (size_t i = 2; i < room_bytes - 2; ++i) {
-        crc ^= (uint16_t)(second[i] << 8);
-        for (int bit = 0; bit < 8; ++bit)
-            crc = (uint16_t)((crc << 1) ^ ((crc & 0x8000) ? 0x8005 : 0));
-    }
-    second[room_bytes - 2] = (unsigned char)(crc >> 8);
-    second[room_bytes - 1] = (unsigned char)crc;
+    update_eac3_crc(second, room_bytes);
 
     for (uint32_t source = 0; source < 2; ++source) {
         ooa_decoder_config config = INIT(ooa_decoder_config);
@@ -404,6 +537,7 @@ int main(int argc, char** argv) {
     CHECK(argc == 3 && ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api) == OOA_OK);
     test_prefix();
     test_native_profiles();
+    test_native_isf_pcm(argv[2]);
     test_decoder(argv[1]);
     test_programme_selection(argv[1], argv[2]);
     test_motion();

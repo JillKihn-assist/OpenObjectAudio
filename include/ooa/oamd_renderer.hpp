@@ -18,7 +18,12 @@ enum class OamdLayout {
 };
 [[nodiscard]] SpeakerLayout make_oamd_layout(OamdLayout preset);
 
-enum class OamdRenderProfile { native_room_s420_s448_v1 = 0, native_room_s420_s448_v2 = 1, ooa_room_v1 = 2 };
+enum class OamdRenderProfile {
+    native_room_s420_s448_v1 = 0,
+    native_room_s420_s448_v2 = 1,
+    ooa_room_v1 = 2,
+    ooa_isf_reference_v1 = 3,
+};
 enum class OamdColdStart { silence_until_first_update, first_target };
 struct OamdRenderConfig {
     SpeakerLayout target;
@@ -26,7 +31,8 @@ struct OamdRenderConfig {
     std::uint64_t epoch{};
     std::optional<OamdTargetScreen> screen;
     OamdColdStart cold_start{OamdColdStart::silence_until_first_update};
-    // create() copies the supplied matrices for the selected target.
+    // create() copies the supplied matrices for the selected target and,
+    // with ooa_isf_reference_v1, for the fixed 5.1.4 reference layout.
     std::span<const OamdIsfMatrixView> isf_matrices{};
     OamdRenderProfile profile{OamdRenderProfile::native_room_s420_s448_v2};
 };
@@ -93,7 +99,8 @@ public:
     static constexpr auto profile = OamdRenderProfile::native_room_s420_s448_v2;
     static constexpr std::uint32_t latency_samples = 0;
     [[nodiscard]] static constexpr bool supports_profile(OamdRenderProfile value) noexcept {
-        return value == profile || value == OamdRenderProfile::ooa_room_v1;
+        return value == profile || value == OamdRenderProfile::ooa_room_v1 ||
+               value == OamdRenderProfile::ooa_isf_reference_v1;
     }
     [[nodiscard]] static OamdRendererSetup create(OamdRenderConfig config);
     [[nodiscard]] OamdRenderProfile render_profile() const noexcept;

@@ -1,0 +1,88 @@
+# ISF reference v1
+
+`ooa_isf_reference_v1`（算法 ID 3）定义一套显式选择的 OOA 参考呈现残差规则。它为 ISF 提供 warp、分层 balance、非恒定 surround/height trim 和立体声 centre trim。床与动态点沿用 [OOA room v1](rendering-ooa-room.md) 的规则。默认算法仍为 S420/S448 v2，已有 room-v1 的语义保持。
+
+此算法是工程近似，支持范围由下述公式定义。原始 ISF 编码场景的恢复与商业 renderer 等价性采用另外的参考验收。强非均匀控制可以改变系数极性，输出能量可以随衰减量非单调变化；有限浮点 PCM 保留这些实际结果。
+
+## 选择和输入
+
+C++ 使用 `OamdRenderProfile::ooa_isf_reference_v1`。C ABI 1.1 在 `ooa_render_config` 中设置 `native_profile_known=1`、`native_profile=OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1`。能力查询、创建实例及 `ooa_render_result` 使用相同算法 ID，函数表和结构布局保持不变。
+
+ISF 输入需要实际目标和固定 5.1.4 参考目标的标准有符号矩阵。两者按格式、输入槽身份和扬声器身份读取并复制；缺少被渲染格式的参考行返回 `missing_isf_matrix`。固定参考全频列顺序为 L、R、C、Ls、Rs、Tfl、Tfr、Tbl、Tbr，LFE 沿既有旁路。旧算法使用原有表依赖。
+
+当前 CLI 的具名选择仍为 S420/S448 v2 和 room-v1；本算法通过 C/C++ 接口选择。
+
+## 参考残差公式
+
+令 `d_t,i` 为输入槽 i 到实际目标的中性行，`d_ref,i` 为该槽到固定 5.1.4 的中性行。系数来自 TS 103 190-2 的标准矩阵。参考扬声器坐标 `q_k` 和点声像向量 `p_t(q)` 使用现有 S448 声像规则。
+
+| 参考角色 | ROOM 坐标 |
+| --- | --- |
+| L、R、C | `(0,0,0)`、`(1,0,0)`、`(0.5,0,0)` |
+| Ls、Rs | `(0,0.5,0)`、`(1,0.5,0)` |
+| Tfl、Tfr | `(0.25,0.25,1)`、`(0.75,0.25,1)` |
+| Tbl、Tbr | `(0.25,0.75,1)`、`(0.75,0.75,1)` |
+
+M 环使用监听层 balance，U/L/Z 使用顶底层 balance。设其值为 b；warp 沿现有目标门控，仅对 5.1、5.1.2、5.1.4 生效。先计算 `yw=min(1,2y)`（warp 开）或 `yw=y`（warp 关），再计算：
+
+```text
+y′ = (1−|b|) yw + max(b,0)
+T(q) = (q.x, y′, q.z)
+```
+
+源环高度 `zr` 在 M 为 0，在 U/L/Z 为 1。省略的 surround 和 height trim 取零，分别记为 s、h。对 custom trim：
+
+```text
+alpha = 1                       （M）
+alpha = 10^(h/20)               （U/L/Z）
+wcentre = 1 − clamp((max(|q.x−0.5|, y′, zr)−0.05)/0.1, 0, 1)
+db_k = max(s min(2y′,1) + h zr, min(s,h))
+db_k += wcentre × centre_db     （仅 stereo）
+a_k = 10^(db_k/20)
+```
+
+默认、禁用及槽豁免采用 `alpha=a_k=1`、`b=0`；全局 warp 保持其独立语义。trim 使用源环高度，声像使用参考扬声器高度。
+
+最终有符号增益行：
+
+```text
+g_t,i = alpha d_t,i
+      + Σ_k d_ref,i[k] × (a_k p_t(T(q_k)) − alpha p_t(q_k))
+```
+
+九个参考发送按固定角色顺序进行 double 累加，端点最后转换为 float。源对象 gain 由公共端点路径单独应用一次。中性控制以及无方向位移的整环恒定 trim 直接复用或缩放实际目标行，保持已有 PCM 的精确结果。
+
+## 数值与投影边界
+
+公式中的中性残差 `d_t,i−Σ d_ref,i[k]p_t(q_k)` 可以为负。衰减参考发送后，该残差可能主导输出。算法保留有符号线性叠加；负系数截断、逐行能量归一化或平方能量混合会改变其数学定义。
+
+SR3.1.0.0 输入到 stereo 的独立 double 算术向量如下，源 gain 为 0 dB：
+
+| 控制与槽 | 左、右系数 |
+| --- | --- |
+| M2，centre −6 dB | `1.3268404975, −0.1547907666` |
+| M2，surround −6 dB | `0.8644755975, −0.2472429390` |
+| U1，surround −36 dB、height 0 | `−0.2983576690, −0.2983576690` |
+| U1，height −12 dB，surround 0 或 −6 dB | `0.1538535410, 0.1538535410` |
+
+第一项也说明 centre 衰减可能削弱一个负参考发送，使单个基分量的目标系数增大。强 surround 向量确认了实际极性翻转。它们描述有符号基分量的相干结果。
+
+纯 Y 位移经过 stereo 点声像投影时可能保持同一增益；参考 C 与 surround 发送则使 centre 和非恒定 surround 控制可见。输出维度能表达的变化由明确的参考几何与目标声像共同决定。
+
+每行在应用源 gain 前满足保守界：
+
+```text
+||g_i||₂ ≤ alpha ||d_t,i||₂ + Σ_k |d_ref,i[k]| (a_k + alpha)
+```
+
+合法 surround/height 给出 `alpha≤1`；centre 最大 +6 dB 时 `a_k≤1.995263`。六格式、六目标、每组 600 种控制组合的离线扫描覆盖 291,600 行，采样最大绝对系数为 2.266650434，最大行 L2 范数为 2.596183827，全部满足上述界。这些采样峰值仅描述所测网格。
+
+## 时序与验证
+
+槽豁免、活动状态、源身份和控制冲突沿用公共端点流程。相同有效端点允许来源控制共存；不同端点报告原来源与槽。D+1 ramp 在增益矩阵端点之间线性过渡，打断时从实际当前增益继续，保留 epoch、reset、负前卷及切片语义。
+
+矩阵验证覆盖六种标准格式和六种实际目标。五种当前 JOC 可绑定格式通过真实 QMF/JOC、原生绑定和 renderer 检查 PCM；30 轨格式保持矩阵层范围。独立系数、符号相消、非恒定控制、正 centre gain、参考表排列、目标排列、旧 profile 对照及 C API 消费分别提供证据。
+
+## 兼容性参考
+
+TS 103 190-2 §5.10.3 给出中性 ISF 矩阵接口。[WO2015054033A2](https://patents.google.com/patent/WO2015054033A2/en) 描述环槽角度与有限 Fourier 形式；[EP3314916B1](https://data.epo.org/publication-server/rest/v1.2/publication-dates/20200729/patents/EP3314916NWB1/document.pdf) 描述 ROOM 与 ISF 的几何映射。这些材料补充了表示和几何依据。连续编码系数、控制消费位置以及同一 essence 的受控多声道参考仍需补齐，方可建立相应兼容性合同。

@@ -6,11 +6,13 @@ OAMD 的 ISF 槽位保留格式号、M/U/L/Z 环以及环内序号。六种源�
 
 [TS 103 190-2 V1.2.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.02.01_60/ts_10319002v010201p.pdf) §5.10.3、Annex A.2.1 和伴随 C 文件提供六种输入格式乘十种输出布局的 60 张矩阵。系数按输入行、输出列排列，LFE 单独路由。矩阵保留负权重和超单位幅度。例如 SR3.1.0.0 的 M2 到立体声约为 `[+1.3069385, -0.1746927]`。
 
-`OamdIsfMatrixView` 包含三个只读 span：输入 `OamdIsfSlot`、输出 `IsfOutputSpeaker` 与行优先系数。`OamdRenderConfig::isf_matrices` 在 `create()` 调用期间有效；创建过程筛选目标对应的候选，验证身份、尺寸、重复匹配和数值，再复制所选数据。调用方之后释放或修改视图缓冲不会影响渲染器。reset 保留目标表。
+`OamdIsfMatrixView` 提供输入 `OamdIsfSlot`、输出 `IsfOutputSpeaker` 和行优先系数三个只读 span。调用方需保持 `OamdRenderConfig::isf_matrices` 在 `create()` 调用期间有效。创建过程按扬声器身份筛选候选，验证输入槽身份、尺寸、重复匹配和数值，再复制所选数据。调用返回后即可释放或修改视图缓冲。`reset()` 保留已复制的矩阵。
+
+S420/S448 v2（ID 1）和 OOA room v1（ID 2）按实际目标布局选表。OOA ISF reference v1（ID 3）同时选取实际目标和固定 5.1.4 参考布局的矩阵，按输入格式配对。当实际目标为 5.1.4 时，同一张表同时用作目标矩阵和参考矩阵。参考矩阵的全频发送参与角向控制的残差计算。详见 [ISF reference v1](../rendering-isf-reference.md)。
 
 ISF 矩阵的输出身份独立于 S420 床标签。附件的两高度 Tl/Tr 对应此原生 profile 的顶侧 U±090。9.x 的 Lscr/Rscr 是屏幕对。附件的 9.0.2 列序为七个主层、屏幕对、顶部对；9.0.4 为七个主层、四顶部、屏幕对。提取器依据各表实际顺序标记身份，消费方再按目标扬声器顺序映射。
 
-当前原生 renderer 的六种目标保留其[既定标称几何](../rendering-oamd.md)。表缺失返回 `missing_isf_matrix`，选中配置无效返回 `invalid_isf_matrix`。其他目标的系数不会参与当前目标的校验与混合。活动 ISF 的未实现 warp/balance 有各自诊断。
+原生 renderer 为六种目标布局使用既定标称几何。`create()` 遇到无效候选矩阵时返回 `invalid_isf_matrix`。渲染活动 ISF 槽位时，缺少该格式所需的任一矩阵返回 `missing_isf_matrix`。超出所选算法范围的控制组合返回相应诊断。详见 [OAMD 原生房间渲染](../rendering-oamd.md)和[支持范围](../SUPPORT.md#原生渲染算法)。
 
 ## 本地提取与构建
 

@@ -39,9 +39,6 @@ SpeakerLayout make_oamd_layout(OamdLayout preset) {
 namespace oamd_render {
 using Error = OamdRenderError;
 using Label = OamdSpeaker;
-using XYZ = std::array<double, 3>;
-using Targets = std::vector<XYZ>;
-using Gains = std::vector<double>;
 
 std::optional<Target> qualify(SpeakerLayout layout) {
     constexpr std::array presets{OamdLayout::stereo,         OamdLayout::surround_5_1,
@@ -60,14 +57,21 @@ std::optional<Target> qualify(SpeakerLayout layout) {
                                             preset == OamdLayout::surround_5_1_2_top_side
                                         ? 2
                                         : 0);
-        return Target{std::move(layout), {}, mid, top};
+        return Target{std::move(layout), {}, mid, top, OamdRenderer::profile, {}};
     }
     return {};
 }
 
 namespace {
+bool uses_ooa_room_controls(const Target& target) {
+    return target.profile == OamdRenderProfile::ooa_room_v1 ||
+           target.profile == OamdRenderProfile::ooa_isf_reference_v1;
+}
+
 constexpr double half_pi = std::numbers::pi / 2;
 constexpr double clamp01(double x) { return std::clamp(x, 0.0, 1.0); }
+
+} // namespace
 
 // S448 Annex A maps a qualified physical speaker identity to a panner coordinate.
 XYZ coordinate(Role role) {
@@ -91,6 +95,7 @@ XYZ coordinate(Role role) {
     }
 }
 
+namespace {
 bool included(Role role, OamdZones zones) {
     if (role == Role::lfe) return false;
     if (coordinate(role)[2] == 1) return zones.elevation;
@@ -110,11 +115,8 @@ bool included(Role role, OamdZones zones) {
     return false;
 }
 
-// The compact panner vector excludes LFE and follows the caller's output order.
-struct PannerSpeakers {
-    Targets positions;
-    std::vector<std::size_t> channels;
-};
+} // namespace
+
 PannerSpeakers panner_speakers(const Target& target, OamdZones zones) {
     PannerSpeakers speakers;
     for (std::size_t ch = 0; ch < target.layout.size(); ++ch) {
@@ -127,6 +129,7 @@ PannerSpeakers panner_speakers(const Target& target, OamdZones zones) {
     return speakers;
 }
 
+namespace {
 XYZ snap_to(const Targets& speakers, const XYZ& position) {
     // S448 §5.1.4 coordinate order, applied to the S420 eligible actual speakers.
     const auto rank = [&](const XYZ& q) {
@@ -159,6 +162,8 @@ Gains axis_gains(const Targets& speakers, unsigned axis, double value) {
     return gains;
 }
 
+} // namespace
+
 Gains point_gains(const Targets& speakers, const XYZ& position) {
     auto result = axis_gains(speakers, 0, position[0]);
     for (unsigned axis = 1; axis != 3; ++axis) {
@@ -168,6 +173,7 @@ Gains point_gains(const Targets& speakers, const XYZ& position) {
     return result;
 }
 
+namespace {
 void normalize(Gains& gains) {
     double energy{};
     for (double x : gains) energy += x * x;
@@ -244,6 +250,8 @@ Gains panner(const Targets& speakers, XYZ position, const XYZ& size, double dive
     return size == XYZ{} ? point_gains(speakers, position) : extent_gains(speakers, position, size);
 }
 
+} // namespace
+
 double trim_db(const OamdTrimConfig& trim, const Target& target, const XYZ& position) {
     const auto [x, y, z] = position;
     if (trim.mode == OamdTrimMode::disabled) return 0;
@@ -252,7 +260,7 @@ double trim_db(const OamdTrimConfig& trim, const Target& target, const XYZ& posi
         const double surround = trim.surround_db.value_or(0), height = trim.height_db.value_or(0);
         const double surround_weight = std::min(2 * y, 1.), height_weight = std::abs(z);
         const double centre_db = target.mid == 0 ? centre * trim.centre_db.value_or(0) : 0;
-        if (target.profile == OamdRenderProfile::ooa_room_v1)
+        if (uses_ooa_room_controls(target))
             return centre_db + std::max(surround * surround_weight + height * height_weight,
                                         std::min(surround, height));
         return centre_db + surround * surround_weight + height * height_weight;
@@ -261,13 +269,18 @@ double trim_db(const OamdTrimConfig& trim, const Target& target, const XYZ& posi
     return limit * clamp01(clamp01(y / .6) + clamp01((std::abs(z) - .2) / .8));
 }
 
-double warped_y(double y, bool warp) { return warp ? std::min(1., 2 * y) : y; }
+static double warped_y(double y, bool warp) { return warp ? std::min(1., 2 * y) : y; }
 
 // Listener and top/bottom balance converge on the front or rear wall after warp.
-double controlled_y(const XYZ& position, bool warp, const OamdTrimConfig& trim) {
+double controlled_y(double y, bool warp, double balance) {
+    return (1 - std::abs(balance)) * warped_y(y, warp) + std::max(balance, 0.);
+}
+
+namespace {
+double room_y(const XYZ& position, bool warp, const OamdTrimConfig& trim) {
     const double balance = std::lerp(trim.balance_listener.value_or(0.), trim.balance_top_bottom.value_or(0.),
                                      std::abs(position[2]));
-    return (1 - std::abs(balance)) * warped_y(position[1], warp) + std::max(balance, 0.);
+    return controlled_y(position[1], warp, balance);
 }
 
 // S420 Table B.10, transformed from ADM into native room coordinates.
@@ -372,7 +385,7 @@ Error unavailable(OamdOrigin origin, OamdRenderDiagnostic& diagnostic) {
 }
 
 void apply_bed_controls(const Target& target, XYZ position, const OamdTrimConfig& trim, bool warp, Gains& row) {
-    const double y = controlled_y(position, warp, trim);
+    const double y = room_y(position, warp, trim);
     const double delta = y - position[1];
     if (delta != 0.) {
         const auto [speakers, channels] = panner_speakers(target, {OamdHorizontalZone::all, true});
@@ -422,8 +435,8 @@ Error dynamic_gains(const Target& target, const std::optional<OamdTargetScreen>&
         std::max({std::abs(room.x - .5), std::abs(room.y - .5), std::abs(room.z) / 2, .5});
     const double scale = .5 / half_radius;
     XYZ position{.5 + (room.x - .5) * scale, .5 + (room.y - .5) * scale, room.z * scale};
-    const bool room_v1 = target.profile == OamdRenderProfile::ooa_room_v1;
-    position[1] = room_v1 ? controlled_y(position, warp, trim) : warped_y(position[1], warp);
+    const bool room_controls = uses_ooa_room_controls(target);
+    position[1] = room_controls ? room_y(position, warp, trim) : warped_y(position[1], warp);
     const auto controlled = position;
     if (!state.zones.value) return unavailable(state.zones.origin, diagnostic);
     if (!state.snap.value) return unavailable(state.snap.origin, diagnostic);
@@ -441,7 +454,7 @@ Error dynamic_gains(const Target& target, const std::optional<OamdTargetScreen>&
             return unavailable(state.size.origin, diagnostic);
         gains = panner(speakers, position, state.size.value.value_or(XYZ{}), *state.divergence.value);
     }
-    const auto trim_gain = std::pow(10., trim_db(trim, target, room_v1 ? controlled : position) / 20);
+    const auto trim_gain = std::pow(10., trim_db(trim, target, room_controls ? controlled : position) / 20);
     result.assign(target.layout.size(), 0);
     for (std::size_t i = 0; i < channels.size(); ++i) result[channels[i]] = gains[i] * trim_gain;
     return Error::none;
@@ -519,7 +532,7 @@ Error calculate(const Target& target, const std::optional<OamdTargetScreen>& scr
     const auto* controls = controls_of(source->native);
     // Direct 5.1.X targets have one qualified surround pair. Stereo and 7.1.X bypass this stage.
     const bool warp = target.mid == 2 && controls && controls->warp_mode == 1;
-    const bool room_v1 = target.profile == OamdRenderProfile::ooa_room_v1;
+    const bool room_controls = uses_ooa_room_controls(target);
     const auto& objects = event.effective().objects;
     gains.assign(objects.size(), std::vector<float>(target.layout.size()));
     diagnostic = {source, {}, {}, {}, {}};
@@ -531,15 +544,15 @@ Error calculate(const Target& target, const std::optional<OamdTargetScreen>& scr
         if (state.additional_table_data.bit_count) return Error::unsupported_element;
         if (!state.gain_db.value) return unavailable(state.gain_db.origin, diagnostic);
         const auto selected = select_trim(controls, target, i);
-        if (!room_v1 && (selected.balance_listener || selected.balance_top_bottom))
+        if (!room_controls && (selected.balance_listener || selected.balance_top_bottom))
             return Error::unsupported_balance;
         const auto& slot = native.program.slots[i];
         Gains row;
         if (const auto* bed = std::get_if<OamdBedSlot>(&slot)) {
             const bool lfe = bed->speaker == Label::lfe || bed->speaker == Label::lfe2;
-            if (warp && !room_v1 && !lfe) return Error::unsupported_warp;
+            if (warp && !room_controls && !lfe) return Error::unsupported_warp;
             row = bed_gains(target, *bed, native.program.slots);
-            if (room_v1 && !lfe) {
+            if (room_controls && !lfe) {
                 const auto position = bed_position(bed->speaker);
                 if (!position) return Error::invalid_bound_frame;
                 apply_bed_controls(target, *position, selected, warp, row);

@@ -7,16 +7,42 @@
 namespace ooa::oamd_render {
 using Matrix = std::vector<std::vector<float>>; // [bound input slot][actual output plane]
 
+using IsfMatrices = std::array<Matrix, detail::isf_rings.size()>;
+using XYZ = std::array<double, 3>;
+using Targets = std::vector<XYZ>;
+using Gains = std::vector<double>;
+
+struct PannerSpeakers {
+    Targets positions; // Full-band speakers in the caller's output order.
+    std::vector<std::size_t> channels;
+};
+inline constexpr std::array isf_reference_roles{
+    SpeakerRole::front_left, SpeakerRole::front_right, SpeakerRole::centre,
+    SpeakerRole::surround_left, SpeakerRole::surround_right, SpeakerRole::top_front_left,
+    SpeakerRole::top_front_right, SpeakerRole::top_rear_left, SpeakerRole::top_rear_right};
+struct IsfReference {
+    IsfMatrices matrices; // [format][canonical input row][reference role]
+    PannerSpeakers speakers;
+    std::array<Gains, isf_reference_roles.size()> neutral_sends;
+};
+
 struct Target {
     SpeakerLayout layout;
-    std::array<Matrix, detail::isf_rings.size()> isf; // [format][canonical M/U/L/Z row][target plane]
+    IsfMatrices isf; // [format][canonical M/U/L/Z row][target plane]
     unsigned mid{}, top{}; // S448 surround/rear and upper speaker counts.
     OamdRenderProfile profile{OamdRenderer::profile};
+    std::optional<IsfReference> reference;
 };
 [[nodiscard]] std::optional<Target> qualify(SpeakerLayout layout);
 
+[[nodiscard]] XYZ coordinate(SpeakerRole role);
+[[nodiscard]] PannerSpeakers panner_speakers(const Target& target, OamdZones zones);
+[[nodiscard]] Gains point_gains(const Targets& speakers, const XYZ& position);
+[[nodiscard]] double controlled_y(double y, bool warp, double balance);
+[[nodiscard]] double trim_db(const OamdTrimConfig& trim, const Target& target, const XYZ& position);
+
 [[nodiscard]] OamdRenderError prepare_isf(Target& target, std::span<const OamdIsfMatrixView> tables);
-[[nodiscard]] const std::vector<float>* isf_row(const Target& target, OamdIsfSlot slot);
+[[nodiscard]] const std::vector<float>* isf_row(const IsfMatrices& matrices, OamdIsfSlot slot);
 [[nodiscard]] OamdRenderError isf_control_row(const Target& target, OamdIsfSlot slot,
                                               const OamdTrimConfig& trim, bool warp,
                                               std::vector<double>& row);

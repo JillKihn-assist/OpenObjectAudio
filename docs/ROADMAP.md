@@ -1,6 +1,6 @@
 # OpenObjectAudio 交付路线图
 
-文档版本：0.2 · 核对日期：2026-11-28
+文档版本：0.2 · 核对日期：2026-11-29
 
 路线图以可测结果划分阶段。每个阶段交付代码、可复现测试、能力清单和公开文档；阶段通过仅覆盖其明确列出的 profile 与行为。架构及公共接口见 [ARCHITECTURE.md](ARCHITECTURE.md) 和 [API_DESIGN.md](API_DESIGN.md)，证据层级见 [VALIDATION.md](VALIDATION.md)。
 
@@ -31,7 +31,7 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 | 基础解码后端 | 固定 FFmpeg worker 已接入 | 最多八个 dependent、16 个具名位置、末端 DRC 与逐源历史已接入；更多真实编码组合继续验收 |
 | JOC 参数与信号 | 内部实现与行为验证 | 参数、QMF、配置 0/1/2、48 kHz 具名相位模型、clip gain 恢复、LFE 对齐与排空；其他移相采样率与缺行继续准入 |
 | OAMD | 原生解析与行为验证 | 节目、槽位、属性来源、时间及原始元素；语法歧义具有显式诊断 |
-| 原生房间 renderer | 默认 S420/S448 v2 与显式 OOA room v1 已实现 | 位置、尺寸、divergence、zone/snap、实际 gain 历史；room v1 提供床/动态点的 warp、balance、封顶 trim 与 ISF 整环恒定 trim；完整 ISF 角向控制与自定义阵列继续推进 |
+| 原生房间 renderer | 默认 S420/S448 v2 与显式 OOA room v1、OOA ISF reference v1 | 共享空间端点和增益过渡。room v1 提供床、动态点的 warp、balance、封顶 trim 与 ISF 整环恒定 trim。ISF reference v1 以固定 5.1.4 参考矩阵实现 ISF 角向控制的工程近似。标准兼容、商业参考和自定义扬声器阵列各有独立验收范围。见[支持矩阵](SUPPORT.md#原生渲染算法) |
 | semantic binding | 原生适配器已实现并验证 | 载体关联、slot/信号、时间和覆盖区间；时间前驱下的有效端点已实现；通用场景转换继续推进 |
 | C ABI / `ooa` CLI | 0.2.0 / ABI 1.1 开发预览 | 函数表、会话、原生视图、文件解复用与导出已实现；支持矩阵及稳定宿主验收继续推进 |
 

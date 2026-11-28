@@ -41,15 +41,11 @@ std::optional<unsigned> row_index(OamdIsfSlot slot) {
     if (ring >= counts.size() || slot.number == 0 || slot.number > counts[ring]) return {};
     return std::accumulate(counts.begin(), counts.begin() + ring, slot.number - 1);
 }
-} // namespace
+using IndexedLabels = std::vector<std::pair<std::size_t, Label>>;
 
-OamdRenderError prepare_isf(Target& target, std::span<const OamdIsfMatrixView> tables) {
+OamdRenderError read_matrices(std::span<const OamdIsfMatrixView> tables, const IndexedLabels& speakers,
+                              std::size_t planes, IsfMatrices& matrices) {
     using Error = OamdRenderError;
-    if (tables.empty()) return Error::none;
-    std::vector<std::pair<std::size_t, Label>> speakers;
-    for (std::size_t i = 0; i < target.layout.size(); ++i)
-        if (target.layout[i].role != Role::lfe) speakers.emplace_back(i, output_label(target.layout[i].role));
-
     for (const auto& table : tables) {
         if (table.outputs.size() != speakers.size()) continue;
         for (auto label : table.outputs)
@@ -79,9 +75,9 @@ OamdRenderError prepare_isf(Target& target, std::span<const OamdIsfMatrixView> t
         if (!std::ranges::all_of(table.coefficients, [](float x) { return std::isfinite(x); }))
             return Error::invalid_isf_matrix;
 
-        auto& matrix = target.isf[format];
+        auto& matrix = matrices[format];
         if (!matrix.empty()) return Error::invalid_isf_matrix;
-        matrix.assign(rows, std::vector<float>(target.layout.size()));
+        matrix.assign(rows, std::vector<float>(planes));
         for (std::size_t i = 0; i < rows; ++i)
             for (auto [out, col] : columns)
                 matrix[i][out] = table.coefficients[source_rows[i] * table.outputs.size() + col];
@@ -89,9 +85,31 @@ OamdRenderError prepare_isf(Target& target, std::span<const OamdIsfMatrixView> t
     return Error::none;
 }
 
-const std::vector<float>* isf_row(const Target& target, OamdIsfSlot slot) {
+} // namespace
+
+OamdRenderError prepare_isf(Target& target, std::span<const OamdIsfMatrixView> tables) {
+    using Error = OamdRenderError;
+    if (tables.empty()) return Error::none;
+    IndexedLabels actual;
+    for (std::size_t i = 0; i < target.layout.size(); ++i)
+        if (target.layout[i].role != Role::lfe) actual.emplace_back(i, output_label(target.layout[i].role));
+    const auto error = read_matrices(tables, actual, target.layout.size(), target.isf);
+    if (error != Error::none || target.profile != OamdRenderProfile::ooa_isf_reference_v1) return error;
+
+    auto& reference = target.reference.emplace();
+    IndexedLabels labels;
+    reference.speakers = panner_speakers(target, {OamdHorizontalZone::all, true});
+    for (std::size_t k = 0; k < isf_reference_roles.size(); ++k) {
+        const auto role = isf_reference_roles[k];
+        labels.emplace_back(k, output_label(role));
+        reference.neutral_sends[k] = point_gains(reference.speakers.positions, coordinate(role));
+    }
+    return read_matrices(tables, labels, labels.size(), reference.matrices);
+}
+
+const std::vector<float>* isf_row(const IsfMatrices& matrices, OamdIsfSlot slot) {
     const auto row = row_index(slot);
-    if (!row || target.isf[slot.format].empty()) return nullptr;
-    return &target.isf[slot.format][*row];
+    if (!row || matrices[slot.format].empty()) return nullptr;
+    return &matrices[slot.format][*row];
 }
 } // namespace ooa::oamd_render

@@ -21,14 +21,15 @@
 
 ## 原生渲染算法
 
-| 算法 | 执行规则 | 仍待扩展的范围 |
+| 算法 | 执行规则 | 准入与数值边界 |
 | --- | --- | --- |
 | `native_room_s420_s448_v2`，ID 1，默认 | ROOM/SCREEN、三轴尺寸、divergence、zone/snap、动态点 trim 与适用的 5.1.X warp；床固定路由、ISF 中性有符号矩阵 | 适用 balance 与非动态 warp 组合按准入诊断；床和 ISF 的源 trim 保留，发送系数遵循该算法的中性规则 |
-| `ooa_room_v1`，ID 2，显式选择 | 床和动态点的 warp、两层 balance、封顶 trim；ISF 整环恒定增益 | ISF 角向 warp/balance、非恒定 trim、立体声中环的非零 centre trim 以及自定义扬声器阵列继续独立开发 |
+| `ooa_room_v1`，ID 2，显式选择 | 床和动态点的 warp、两层 balance、封顶 trim；ISF 整环恒定增益 | 活动 ISF 槽位遇到生效的角向 warp、balance、非恒定 trim 或立体声中环非零 centre trim 时返回对应诊断 |
+| `ooa_isf_reference_v1`，ID 3，C/C++ 显式选择 | 以实际目标矩阵和固定 5.1.4 参考矩阵实现 ISF warp、分层 balance、非恒定 trim 与立体声 centre trim。床和动态点沿用 room v1 | Warp 适用于 5.1.X。工程近似允许系数极性翻转和能量随衰减量非单调变化 |
 
-两个算法均保留源字段、来源与实际执行的 profile。它们各自的公式和数值合同见 [v2](rendering-oamd.md) 与 [room v1](rendering-ooa-room.md)。商业 renderer 的数值等价需要另外的参考验证。
+各算法均保留源字段、来源与实际执行的 profile。公式和数值合同见 [v2](rendering-oamd.md)、[room v1](rendering-ooa-room.md) 与 [ISF reference v1](rendering-isf-reference.md)。商业 renderer 的数值等价需要另外的参考验证。
 
-原生目标布局为 stereo、5.1、7.1、5.1.2 顶侧、5.1.4、7.1.2 顶侧，分别产生 2、6、8、8、10、10 个独立 PCM 平面，支持同一布局的通道顺序置换。通用场景 renderer 另提供具名扬声器床与 ADM 点场景；其目标、坐标及属性遵循[通用渲染合同](rendering.md)。
+原生目标布局为 stereo、5.1、7.1、5.1.2 顶侧、5.1.4、7.1.2 顶侧，分别产生 2、6、8、8、10、10 个独立 PCM 平面，支持同一布局的通道顺序置换。自定义扬声器阵列需要独立的几何和分配规则。通用场景 renderer 另提供具名扬声器床与 ADM 点场景，使用独立的目标和坐标规则。详见[通用渲染合同](rendering.md)。
 
 ## 构建与宿主
 
@@ -48,4 +49,4 @@
 
 现有验证包括定向边界/状态测试、ASan/UBSan、独立公式与向量，以及五份真实 JOC 素材的完整解码和布局/分块对照。[持续流测试](../tests/STREAM_LIFETIME.md)另验证自写 cfg0 双床场景的序号回绕、完整排空后 reset、保留帧寿命及 2/6/8/10 路输出，并提供 macOS 进程内存取样。首个稳定 profile 仍需完成覆盖引导解析测试、更多工具组合与状态序列的资源验证、云端 CI 运行记录和支持平台矩阵，以及公开 ABI 冻结清单。有限次测试的成功范围随对应版本和配置记录。
 
-完整 ISF 角向控制、JOC 的 LFE2 来源绑定及更广的编码工具组合单独推进。TrueHD 对象音频、ADM/BW64 输入、IAMF 与 MPEG-H 属于后续格式方向，各自需要适配器、来源与语义证据。规范向量、真实节目兼容、厂商参考输出和物理声场依据[验证规范](VALIDATION.md)分别报告。
+ISF 角向控制的兼容性研究仍需确定连续编码系数、控制施加位置，并取得同一信号的受控多声道参考。JOC 的 LFE2 来源绑定及更广的编码工具组合各有独立的准入条件。TrueHD 对象音频、ADM/BW64 输入、IAMF 与 MPEG-H 各自需要适配器、来源与语义证据。规范向量、真实节目兼容、厂商参考输出和物理声场的证据要求见[验证规范](VALIDATION.md)。

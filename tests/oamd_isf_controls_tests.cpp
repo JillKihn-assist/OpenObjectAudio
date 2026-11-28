@@ -5,8 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <iostream>
+#include <limits>
+#include <numbers>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 
@@ -17,6 +21,13 @@ using Error = OamdRenderError;
 using Layout = OamdLayout;
 using Role = SpeakerRole;
 using ooa::test::Stream;
+constexpr auto reference_v1 = OamdRenderProfile::ooa_isf_reference_v1;
+
+// TS 103 190-2 A.25 modes in the renderer's supported physical layouts.
+constexpr std::array presets{Layout::stereo, Layout::surround_5_1, Layout::surround_7_1,
+                             Layout::surround_5_1_2_top_side, Layout::surround_5_1_4,
+                             Layout::surround_7_1_2_top_side};
+constexpr std::array modes{0, 1, 2, 4, 5, 6};
 
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(std::to_string(__LINE__) + " " #x); } while (false)
 
@@ -55,6 +66,9 @@ constexpr auto slow_packet = "0620215000efff10842104808346068c0d181a30346068c0d1
 constexpr auto centre_constant_packet = "0620215000e00f1084210580838460708c0e1181c23038460708c0e1181c2303846780";
 constexpr auto top_constant_packet = "0620215000e00f10842105c087465c7465c7465c7465c7465c7465c7465c7465c7465fc0";
 constexpr auto warp_constant_packet = "0620215000e00f10842104848346068c0d181a30346068c0d181a303467800";
+constexpr auto positive_centre_packet = "0620215000e00f108421681010020040080100200400801000";
+constexpr auto surround_packet = "0620215000e00f1084216810280500a0140280500a01402800";
+constexpr auto strong_surround_packet = "0620215000e00f10842168102f05e0bc1782f05e0bc1782f00";
 
 OamdFrame decode(std::string_view hex) {
     std::vector<std::uint8_t> bytes;
@@ -75,11 +89,6 @@ std::unique_ptr<OamdRenderer> renderer(SpeakerLayout layout,
 }
 
 void controlled_pcm(const std::array<const char*, 5>& packets) {
-    // TS 103 190-2 A.25 decoder modes for the six physical target layouts.
-    constexpr std::array presets{Layout::stereo, Layout::surround_5_1, Layout::surround_7_1,
-                                 Layout::surround_5_1_2_top_side, Layout::surround_5_1_4,
-                                 Layout::surround_7_1_2_top_side};
-    constexpr std::array modes{0, 1, 2, 4, 5, 6};
     double worst{};
     for (std::size_t fmt = 0; fmt < packets.size(); ++fmt) {
         const auto native = decode(packets[fmt]);
@@ -333,9 +342,7 @@ void interrupted_constant_ramp() {
 }
 
 void controls_and_provenance() {
-    constexpr auto centre = "0620215000e00f108421681010020040080100200400801000";
     constexpr auto upper_centre = "0620214000e00fa841681010020040080100200400801000";
-    constexpr auto surround = "0620215000e00f1084216810280500a0140280500a01402800";
     constexpr auto exempt_surround = "0620215000e00f1084216810280500a0140280500a014028f8";
     constexpr auto listener = "0620215000e00f10842170110b90b90b90b90b90b90b90b90b80";
     constexpr auto upper_listener = "0620214000e00fa84170110b90b90b90b90b90b90b90b90b80";
@@ -366,10 +373,10 @@ void controls_and_provenance() {
             CHECK(actual.diagnostic->slot_index == slot);
         }
     };
-    check(centre, Layout::stereo, Error::unsupported_isf_trim);
-    check(centre, Layout::surround_5_1, Error::none);
+    check(positive_centre_packet, Layout::stereo, Error::unsupported_isf_trim);
+    check(positive_centre_packet, Layout::surround_5_1, Error::none);
     check(upper_centre, Layout::stereo, Error::none);
-    check(surround, Layout::surround_7_1, Error::unsupported_isf_trim);
+    check(surround_packet, Layout::surround_7_1, Error::unsupported_isf_trim);
     check(exempt_surround, Layout::stereo, Error::none);
     check(listener, Layout::surround_5_1, Error::unsupported_balance);
     check(upper_listener, Layout::surround_5_1, Error::none);
@@ -377,6 +384,563 @@ void controls_and_provenance() {
     check(warp, Layout::surround_5_1_2_top_side, Error::unsupported_warp);
     check(warp, Layout::surround_7_1_2_top_side, Error::none);
     check(height_packet, Layout::stereo, Error::missing_isf_matrix, 0, {});
+}
+
+constexpr std::array<std::array<double, 3>, 9> reference_positions{{
+    {0, 0, 0}, {1, 0, 0}, {.5, 0, 0}, {0, .5, 0}, {1, .5, 0},
+    {.25, .25, 1}, {.75, .25, 1}, {.25, .75, 1}, {.75, .75, 1},
+}};
+
+std::array<double, 2> copan(double fraction) {
+    if (fraction <= 0) return {1, 0};
+    if (fraction >= 1) return {0, 1};
+    const double angle = fraction * std::numbers::pi / 2;
+    return {std::cos(angle), std::sin(angle)};
+}
+
+// Closed-form projection on the six physical layouts, in their A.25 column
+// order. The reference sources are exclusively on the floor or height plane.
+std::array<double, 9> projected(std::size_t target, std::array<double, 3> q) {
+    const auto [x, y, z] = q;
+    const auto [left, right] = copan(x);
+    std::array<double, 9> row{};
+    if (target == 0) {
+        row[0] = left;
+        row[1] = right;
+        return row;
+    }
+    if (target >= 3 && z == 1) {
+        const auto [tl, tr] = copan(2 * (x - .25));
+        if (target == 4) {
+            const auto [front, rear] = copan(2 * (y - .25));
+            row[5] = front * tl;
+            row[6] = front * tr;
+            row[7] = rear * tl;
+            row[8] = rear * tr;
+        } else {
+            const auto col = target == 3 ? 5 : 7;
+            row[col] = tl;
+            row[col + 1] = tr;
+        }
+        return row;
+    }
+    const auto [front, side] = copan(2 * y);
+    const auto [side_at_back, rear] = copan(2 * y - 1);
+    const auto [fl, c_left] = copan(2 * x);
+    const auto [c_right, fr] = copan(2 * x - 1);
+    const bool rear_pair = target == 2 || target == 5;
+    const double sides = rear_pair ? side * side_at_back : side;
+    row[0] = x <= .5 ? front * fl : 0;
+    row[1] = x >= .5 ? front * fr : 0;
+    row[2] = front * (x <= .5 ? c_left : c_right);
+    row[3] = sides * left;
+    row[4] = sides * right;
+    if (rear_pair) {
+        row[5] = rear * left;
+        row[6] = rear * right;
+    }
+    return row;
+}
+
+double linear_db(double db) { return std::pow(10., db / 20); }
+
+// Calculate a fixed neutral residual separately and add the controlled sends.
+// This oracle shares the supplied tables with the renderer and computes its own
+// projection, weighting, and accumulation.
+std::array<double, 9> reference_row(unsigned format, std::size_t target, std::size_t input,
+                                    const OamdTrimConfig& trim, bool request_warp) {
+    const auto& neutral = isf_matrices[10 * format + modes[target]];
+    const auto& ref = isf_matrices[10 * format + 5];
+    const bool middle = neutral.inputs[input].ring == OamdRing::middle;
+    const bool custom = trim.mode == OamdTrimMode::custom;
+    const bool warp = request_warp && (target == 1 || target == 3 || target == 4);
+    const double b = custom ? (middle ? trim.balance_listener : trim.balance_top_bottom).value_or(0) : 0;
+    const double height = custom ? trim.height_db.value_or(0) : 0;
+    const double surround = custom ? trim.surround_db.value_or(0) : 0;
+    const double centre = custom && target == 0 ? trim.centre_db.value_or(0) : 0;
+    const double ring_db = middle ? 0 : height;
+    std::array<double, 9> residual{}, controlled{};
+    for (std::size_t col = 0; col < neutral.outputs.size(); ++col)
+        residual[col] = neutral.coefficients[input * neutral.outputs.size() + col];
+    for (std::size_t k = 0; k < reference_positions.size(); ++k) {
+        const auto before = projected(target, reference_positions[k]);
+        auto pos = reference_positions[k];
+        if (warp) pos[1] = std::min(1., 2 * pos[1]);
+        pos[1] = std::lerp(pos[1], b > 0 ? 1. : 0., std::abs(b));
+        const auto after = projected(target, pos);
+        const double centre_weight = middle ? std::clamp((.15 - std::max(std::abs(pos[0] - .5), pos[1])) / .1,
+                                                         0., 1.) : 0.;
+        const double send_db = centre * centre_weight + std::max(std::min(surround, height),
+                                                                ring_db + surround * std::min(1., 2 * pos[1]));
+        const double send = ref.coefficients[input * reference_positions.size() + k];
+        for (std::size_t col = 0; col < neutral.outputs.size(); ++col) {
+            residual[col] -= send * before[col];
+            controlled[col] += linear_db(send_db) * send * after[col];
+        }
+    }
+    for (std::size_t col = 0; col < neutral.outputs.size(); ++col)
+        controlled[col] += linear_db(ring_db) * residual[col];
+    return controlled;
+}
+
+OamdTrimConfig custom_trim(double centre, double surround, double height,
+                           double listener = 0, double top = 0) {
+    const auto field = [](double value) -> std::optional<double> {
+        return value == 0 ? std::nullopt : std::optional(value);
+    };
+    return {OamdTrimMode::custom, field(centre), field(surround), field(height), field(top), field(listener)};
+}
+
+OamdFrame with_controls(OamdFrame frame, const OamdTrimConfig& config, bool warp = false) {
+    auto& trim = std::get<OamdTrim>(frame.elements.at(1).data);
+    trim.mode = config.mode;
+    trim.warp_mode = warp;
+    trim.configs.assign(config.mode == OamdTrimMode::custom ? 9 : 0, config);
+    return frame;
+}
+
+std::size_t full_band_index(std::size_t channel) { return channel < 3 ? channel : channel - 1; }
+
+bool same_pcm(std::span<const float> a, std::span<const float> b) {
+    const auto bits = [](float x) { return std::bit_cast<std::uint32_t>(x); };
+    return std::ranges::equal(a, b, std::equal_to{}, bits, bits);
+}
+
+bool same_pcm(const RenderedAudio& a, const RenderedAudio& b) {
+    return std::ranges::equal(a.planes, b.planes, [](const auto& x, const auto& y) { return same_pcm(x, y); });
+}
+
+struct ReversedTable {
+    explicit ReversedTable(const OamdIsfMatrixView& table)
+        : inputs(table.inputs.rbegin(), table.inputs.rend()), outputs(table.outputs.rbegin(), table.outputs.rend()),
+          coefficients(table.coefficients.rbegin(), table.coefficients.rend()) {}
+
+    OamdIsfMatrixView view() const { return {inputs, outputs, coefficients}; }
+
+    std::vector<OamdIsfSlot> inputs;
+    std::vector<IsfOutputSpeaker> outputs;
+    std::vector<float> coefficients;
+};
+
+void reference_matrix_oracle() {
+    const auto trim = custom_trim(6, -16, -6, .5, -.5);
+    double worst{}, peak{}, largest_row_energy{};
+    std::size_t rows{};
+    for (unsigned fmt = 0; fmt < 6; ++fmt) {
+        for (std::size_t p = 0; p < presets.size(); ++p) {
+            const auto canonical = make_oamd_layout(presets[p]);
+            auto layout = canonical;
+            std::ranges::reverse(layout);
+            auto target = oamd_render::qualify(layout);
+            auto original = oamd_render::qualify(canonical);
+            CHECK(target && original);
+            target->profile = original->profile = reference_v1;
+            CHECK(oamd_render::prepare_isf(*original, isf_matrices) == Error::none);
+            const auto& table = isf_matrices[10 * fmt + modes[p]];
+            const auto& ref = isf_matrices[10 * fmt + 5];
+            const ReversedTable reversed_target(table), reversed_ref(ref);
+            const std::array bank{reversed_ref.view(), reversed_target.view()};
+            CHECK(oamd_render::prepare_isf(*target, std::span(bank).first(p == 4 ? 1 : 2)) == Error::none);
+            for (std::size_t i = 0; i < table.inputs.size(); ++i) {
+                const bool warp = p == 1 || p == 3 || p == 4;
+                const auto expected = reference_row(fmt, p, i, trim, warp);
+                std::vector<double> actual, normal_order;
+                CHECK(oamd_render::isf_control_row(*target, table.inputs[i], trim, warp, actual) == Error::none);
+                CHECK(oamd_render::isf_control_row(*original, table.inputs[i], trim, warp, normal_order) == Error::none);
+                CHECK(actual.size() == layout.size());
+                CHECK(std::ranges::equal(actual, std::views::reverse(normal_order)));
+                double row_energy{};
+                for (std::size_t out = 0; out < layout.size(); ++out) {
+                    const std::size_t canonical_channel = layout.size() - 1 - out;
+                    const double sample = actual[out];
+                    const double want = layout[out].role == Role::lfe ? 0 : expected[full_band_index(canonical_channel)];
+                    const double error = std::abs(sample - want);
+                    CHECK(error < 2e-12);
+                    worst = std::max(worst, error);
+                    peak = std::max(peak, std::abs(sample));
+                    row_energy += sample * sample;
+                }
+                largest_row_energy = std::max(largest_row_energy, row_energy);
+                ++rows;
+            }
+        }
+    }
+    std::cout << "ISF reference matrix: " << rows << " rows, max absolute error " << worst
+              << ", peak coefficient " << peak << ", maximum row energy " << largest_row_energy << '\n';
+}
+
+const auto& source_update(const OamdFrame& frame) {
+    return std::get<OamdObjects>(frame.elements.at(0).data).updates.at(0);
+}
+
+void isolate_slot(OamdFrame& frame, std::size_t slot, double db) {
+    auto& update = std::get<OamdObjects>(frame.elements.at(0).data).updates.at(0);
+    for (std::size_t i = 0; i < update.objects.size(); ++i) update.objects[i].active = i == slot;
+    update.objects[slot].gain_db.value = db;
+}
+
+void reference_pcm_grid() {
+    const auto combined = custom_trim(6, -16, -6, .5, -.5);
+    constexpr std::array config_index{0, 1, 2, 4, 7, 5};
+    double worst{}, peak{}, max_energy_ratio{};
+    double minimum_change = std::numeric_limits<double>::infinity(), min_energy_ratio = minimum_change;
+    for (unsigned fmt = 0; fmt < pcm_packets.size(); ++fmt) {
+        const auto constant = decode(pcm_packets[fmt]);
+        for (std::size_t p = 0; p < presets.size(); ++p) {
+            auto native = with_controls(constant, combined, true);
+            auto& trim = std::get<OamdTrim>(native.elements.at(1).data);
+            trim.configs.assign(9, {});
+            trim.configs[config_index[p]] = combined;
+            const auto& exemptions = trim.disable_for_object;
+            const auto& update = source_update(native);
+            const auto canonical = make_oamd_layout(presets[p]);
+            auto layout = canonical;
+            std::ranges::reverse(layout);
+            const ReversedTable ref(isf_matrices[10 * fmt + 5]);
+            const ReversedTable target(isf_matrices[10 * fmt + modes[p]]);
+            const std::array bank{ref.view(), target.view()};
+            auto processor = renderer(layout, std::span(bank).first(p == 4 ? 1 : 2), reference_v1);
+            auto ordered = renderer(canonical, isf_matrices, reference_v1);
+            auto baseline = renderer(layout);
+            std::vector<std::array<double, 9>> gains;
+            for (std::size_t i = 0; i < update.objects.size(); ++i) {
+                const bool exempt = !exemptions.empty() && exemptions[i];
+                auto row = reference_row(fmt, p, i, exempt ? OamdTrimConfig{} : combined, true);
+                for (double& coefficient : row) {
+                    const auto& object = update.objects[i];
+                    coefficient *= object.active ? linear_db(object.gain_db.value.value()) : 0;
+                }
+                gains.push_back(row);
+            }
+            Stream stream, old;
+            stream.submit(native);
+            old.submit(constant);
+            double change{}, energy{}, prior_energy{};
+            for (const unsigned count : {612u, 3u, 921u}) {
+                const auto frame = stream.take(count);
+                const auto result = processor->process(*frame);
+                const auto original = ordered->process(*frame);
+                const auto prior = baseline->process(*old.take(count));
+                CHECK(result.error == Error::none && result.audio && original.audio && prior.audio);
+                const auto& audio = *result.audio;
+                CHECK(std::ranges::equal(audio.layout, layout, std::equal_to{}, &Speaker::role, &Speaker::role));
+                for (std::size_t out = 0; out < layout.size(); ++out) {
+                    const auto canonical_channel = layout.size() - 1 - out;
+                    CHECK(same_pcm(audio.planes[out], original.audio->planes[canonical_channel]));
+                    const auto col = full_band_index(canonical_channel);
+                    for (unsigned n = 0; n < count; ++n) {
+                        const auto time = audio.info.start_sample + n;
+                        const double phase = std::clamp((time - 31) / 8., 0., 1.);
+                        double expected{};
+                        if (layout[out].role != Role::lfe) {
+                            for (std::size_t r = 0; r < gains.size(); ++r)
+                                expected += frame->audio.row(r)[n] * gains[r][col] * phase;
+                        }
+                        const double sample = audio.planes[out][n];
+                        const double before = prior.audio->planes[out][n];
+                        const double residual = std::abs(sample - expected);
+                        CHECK(residual < 2e-6);
+                        worst = std::max(worst, residual);
+                        peak = std::max(peak, std::abs(sample));
+                        change = std::max(change, std::abs(sample - before));
+                        energy += sample * sample;
+                        prior_energy += before * before;
+                    }
+                }
+            }
+            CHECK(change > .01 && prior_energy > 0);
+            minimum_change = std::min(minimum_change, change);
+            min_energy_ratio = std::min(min_energy_ratio, energy / prior_energy);
+            max_energy_ratio = std::max(max_energy_ratio, energy / prior_energy);
+        }
+    }
+    std::cout << "ISF reference PCM: 5 formats x 6 targets, max absolute error " << worst
+              << ", peak sample " << peak << ", minimum per-case peak change " << minimum_change
+              << ", energy ratio " << min_energy_ratio << " to " << max_energy_ratio << '\n';
+}
+
+void reference_exact_paths() {
+    for (std::size_t fmt = 0; fmt < pcm_packets.size(); ++fmt) {
+        for (const auto target : presets) {
+            const auto layout = make_oamd_layout(target);
+            const auto neutral = decode(pcm_packets[fmt]);
+            for (const auto& metadata : {with_controls(neutral, {}), with_controls(neutral, {OamdTrimMode::disabled}),
+                                        with_controls(neutral, custom_trim(0, 0, 0)),
+                                        neutral, decode(constant_pcm_packets[fmt])}) {
+                Stream stream;
+                stream.submit(metadata);
+                const auto frame = stream.take(1536);
+                const auto actual = renderer(layout, isf_matrices, reference_v1)->process(*frame);
+                const auto want = renderer(layout)->process(*frame);
+                CHECK(actual.audio && want.audio && same_pcm(*actual.audio, *want.audio));
+                const auto& trim = std::get<OamdTrim>(metadata.elements.at(1).data);
+                if (trim.mode != OamdTrimMode::custom) {
+                    const auto defaults = renderer(layout, isf_matrices, OamdRenderer::profile)->process(*frame);
+                    CHECK(defaults.audio && same_pcm(*actual.audio, *defaults.audio));
+                }
+            }
+        }
+    }
+}
+
+void reference_stereo_vectors() {
+    // Independently evaluated from the ETSI float32 matrices and the analytic
+    // stereo projection. M2 and U1 are exercised as isolated reconstructed slots.
+    constexpr auto stereo = Layout::stereo;
+    const auto layout = make_oamd_layout(stereo);
+    struct Case {
+        unsigned slot;
+        const char* packet;
+        std::array<double, 2> coefficients;
+    };
+    const std::array cases{
+        Case{1, "0620215000e00f1084216810180300600c0180300600c01800", {1.326840497478528, -.15479076661201008}},
+        Case{1, positive_centre_packet, {1.2672288813447878, -.21440238274575027}},
+        Case{1, surround_packet, {.8644755975334333, -.247242939006303}},
+        Case{3, strong_surround_packet, {-.2983576690493177, -.2983576690493177}},
+        Case{3, "0620215000e00f10842104408346068c0d181a30346068c0d181a3034600", {.15385354100068868, .15385354100068868}},
+    };
+    double worst{}, inverted_peak{};
+    for (const auto& test : cases) {
+        auto native = decode(test.packet);
+        isolate_slot(native, test.slot, -6.);
+        auto untrimmed = with_controls(native, {});
+        Stream stream, old;
+        stream.submit(native, 0, 0, 0, {}, JocSignalStatus::ok, test.slot);
+        old.submit(untrimmed, 0, 0, 0, {}, JocSignalStatus::ok, test.slot);
+        const auto frame = stream.take(1536);
+        const auto rendered = renderer(layout, isf_matrices, reference_v1)->process(*frame);
+        const auto neutral = renderer(layout)->process(*old.take(1536));
+        CHECK(rendered.audio && neutral.audio);
+        for (unsigned col = 0; col < 2; ++col) {
+            for (unsigned n = 0; n < 1536; ++n) {
+                const auto absolute = frame->audio.info().start_sample + n;
+                const double phase = std::clamp((absolute - 31) / 8., 0., 1.);
+                const double expected = phase * frame->audio.row(test.slot)[n] * linear_db(-6.) * test.coefficients[col];
+                const double sample = rendered.audio->planes[col][n];
+                const double discrepancy = std::abs(sample - expected);
+                CHECK(discrepancy < 2e-6);
+                worst = std::max(worst, discrepancy);
+                if (test.slot == 3 && test.coefficients[col] < 0 && std::abs(sample) > 1e-4) {
+                    CHECK(sample * neutral.audio->planes[col][n] < 0);
+                    inverted_peak = std::max(inverted_peak, std::abs(sample));
+                }
+            }
+        }
+    }
+    CHECK(inverted_peak > .01);
+    std::cout << "ISF reference stereo fixed vectors: max PCM error " << worst
+              << ", inverted PCM peak " << inverted_peak << '\n';
+}
+
+void reference_signed_cancellation() {
+    const auto layout = make_oamd_layout(Layout::stereo);
+    auto native = decode(strong_surround_packet);
+    isolate_slot(native, 0, 0.);
+    auto& upper = std::get<OamdObjects>(native.elements.at(0).data).updates.at(0).objects.at(3);
+    upper.active = true;
+    upper.gain_db.value = -6.;
+    // Correlate M1 and U1 using independently computed signed stereo endpoints.
+    constexpr double m1 = .8506363206204297, u1 = -.2983576690493177;
+    const double m1_amplitude = -.5 * u1 * linear_db(-6.) / m1;
+    const auto stimulus = [m1_amplitude](Role role, unsigned n) {
+        const double amplitude = role == Role::front_left ? m1_amplitude : role == Role::surround_left ? .5 : 0.;
+        return static_cast<float>(amplitude * std::sin(.053 * n));
+    };
+    Stream stream;
+    stream.submit(native, 0, 0, 0, {}, JocSignalStatus::ok, {}, stimulus);
+    const auto frame = stream.take(1536);
+    const auto result = renderer(layout, isf_matrices, reference_v1)->process(*frame);
+    CHECK(result.audio);
+    double cancelled_peak{}, unsummed_peak{};
+    for (const auto& plane : result.audio->planes) {
+        for (unsigned n = 617; n < 1536; ++n) {
+            const double a = frame->audio.row(0)[n] * m1, b = frame->audio.row(3)[n] * u1 * linear_db(-6.);
+            CHECK(std::abs(plane[n] - (a + b)) < 2e-6);
+            cancelled_peak = std::max(cancelled_peak, std::abs(static_cast<double>(plane[n])));
+            unsummed_peak = std::max(unsummed_peak, std::max(std::abs(a), std::abs(b)));
+        }
+    }
+    CHECK(cancelled_peak < 2e-6 && unsummed_peak > .02);
+    std::cout << "ISF reference signed cancellation: peak " << cancelled_peak
+              << ", independent input peak " << unsummed_peak << '\n';
+}
+
+void reference_directionality() {
+    struct Case {
+        std::size_t target, slot;
+        OamdTrimConfig trim;
+        bool warp, exempt, changes_pcm;
+    };
+    const auto listener = custom_trim(0, 0, 0, 1.);
+    const auto top = custom_trim(0, 0, 0, 0., -1.);
+    const std::array cases{
+        Case{4, 1, listener, false, false, true},
+        Case{4, 1, listener, false, true, false},
+        Case{4, 3, top, false, false, true},
+        Case{4, 3, top, false, true, false},
+        Case{4, 3, {}, true, false, true},
+        Case{4, 3, top, true, true, true},
+        Case{0, 1, listener, true, false, false},
+        Case{5, 3, {}, true, false, false},
+    };
+    double min_change = std::numeric_limits<double>::infinity(), worst{};
+    for (const auto& test : cases) {
+        auto native = with_controls(decode(default_packet), test.trim, test.warp);
+        isolate_slot(native, test.slot, 0.);
+        if (test.exempt) std::get<OamdTrim>(native.elements.at(1).data).disable_for_object.assign(4, true);
+        Stream stream, old;
+        stream.submit(native, 0, 0, 0, {}, JocSignalStatus::ok, test.slot);
+        old.submit(with_controls(native, {}), 0, 0, 0, {}, JocSignalStatus::ok, test.slot);
+        const auto frame = stream.take(1536);
+        const auto layout = make_oamd_layout(presets[test.target]);
+        const auto result = renderer(layout, isf_matrices, reference_v1)->process(*frame);
+        const auto neutral = renderer(layout)->process(*old.take(1536));
+        CHECK(result.audio && neutral.audio);
+        if (!test.changes_pcm) CHECK(same_pcm(*result.audio, *neutral.audio));
+        const auto row = reference_row(0, test.target, test.slot, test.exempt ? OamdTrimConfig{} : test.trim, test.warp);
+        double change{};
+        for (std::size_t out = 0; out < layout.size(); ++out) {
+            for (unsigned n = 0; n < 1536; ++n) {
+                const double phase = std::clamp((frame->audio.info().start_sample + n - 31) / 8., 0., 1.);
+                const double expected = layout[out].role == Role::lfe ? 0. :
+                    phase * frame->audio.row(test.slot)[n] * row[full_band_index(out)];
+                const double sample = result.audio->planes[out][n];
+                const double error = std::abs(sample - expected);
+                CHECK(error < 2e-6);
+                worst = std::max(worst, error);
+                change = std::max(change, std::abs(sample - neutral.audio->planes[out][n]));
+            }
+        }
+        if (test.changes_pcm) {
+            CHECK(change > .01);
+            min_change = std::min(min_change, change);
+        }
+    }
+    std::cout << "ISF reference directional controls: max PCM error " << worst
+              << ", minimum directional peak change " << min_change << '\n';
+}
+
+void reference_table_diagnostics() {
+    auto native = decode(default_packet);
+    isolate_slot(native, 3, 0.);
+    Stream stream;
+    stream.submit(native);
+    const auto frame = stream.take(1536);
+    const auto stereo = make_oamd_layout(Layout::stereo);
+    const std::span target(isf_matrices, 1);
+    const std::span reference(isf_matrices + 5, 1);
+    for (const auto bank : {target, reference}) {
+        const auto result = renderer(stereo, bank, reference_v1)->process(*frame);
+        CHECK(result.error == Error::missing_isf_matrix && !result.audio && result.diagnostic);
+        CHECK(result.diagnostic->source == frame->audio_owner);
+        CHECK(result.diagnostic->element_index == frame->updates.at(0).element_index);
+        CHECK(result.diagnostic->slot_index == 3);
+    }
+    CHECK(renderer(stereo, target)->process(*frame).audio);
+    CHECK(renderer(stereo, target, OamdRenderer::profile)->process(*frame).audio);
+
+    ReversedTable malformed(reference.front());
+    malformed.coefficients.at(5) = std::numeric_limits<float>::quiet_NaN();
+    const std::array bank{target.front(), malformed.view()};
+    const auto rejected = OamdRenderer::create({stereo, 48000, 7, {}, OamdColdStart::first_target, bank, reference_v1});
+    CHECK(rejected.error == Error::invalid_isf_matrix && !rejected.renderer);
+    CHECK(renderer(stereo, bank)->process(*frame).audio);
+}
+
+void reference_overlapping_controls() {
+    struct Case {
+        Layout target;
+        bool no_trim, warp, conflict;
+    };
+    const std::array cases{Case{Layout::stereo, false, true, false},
+                           Case{Layout::surround_5_1_4, true, false, false},
+                           Case{Layout::surround_5_1_4, false, false, true},
+                           Case{Layout::surround_5_1_4, true, true, true}};
+    for (const auto& test : cases) {
+        auto neutral = decode(default_packet);
+        isolate_slot(neutral, 3, 0.);
+        auto moved = with_controls(neutral, custom_trim(0, 0, 0, 0., 1.), test.warp);
+        if (test.no_trim) std::get<OamdTrim>(moved.elements.at(1).data).disable_for_object.assign(4, true);
+        // Effective endpoints must be compared even if both source blocks carry silence.
+        const auto silence = [](Role, unsigned) { return 0.f; };
+        Stream stream;
+        auto processor = renderer(make_oamd_layout(test.target), isf_matrices, reference_v1);
+        stream.submit(neutral, 0, 0, 0, 3072, JocSignalStatus::ok, {}, silence);
+        const auto first = stream.take(1536);
+        CHECK(processor->process(*first).audio);
+        stream.submit(moved, 1536, 1, 0, {}, JocSignalStatus::ok, {}, silence);
+        const auto second = stream.take(1536);
+        const auto result = processor->process(*second);
+        if (test.conflict) {
+            CHECK(result.error == Error::ambiguous_frame_controls && !result.audio && result.diagnostic);
+            CHECK(result.diagnostic->source == first->audio_owner && result.diagnostic->slot_index == 3);
+        } else {
+            CHECK(result.error == Error::none && result.audio);
+        }
+    }
+}
+
+void reference_signed_timeline() {
+    const auto layout = make_oamd_layout(Layout::stereo);
+    auto processor = renderer(layout, isf_matrices, reference_v1);
+    auto slow = with_controls(decode(slow_packet), {});
+    auto flipped = decode(strong_surround_packet);
+    isolate_slot(slow, 3, -6.);
+    isolate_slot(flipped, 3, -6.);
+    const double start_gain = .6125019788742065 * linear_db(-6.);
+    const double end_gain = -.2983576690493177 * linear_db(-6.);
+    double worst{};
+    const auto run = [&](unsigned chunk) {
+        Stream stream;
+        std::vector<float> pcm;
+        auto next = std::int64_t{-577};
+        bool positive{}, negative{};
+        const auto consume = [&](unsigned remaining) {
+            while (remaining) {
+                const auto count = std::min(chunk, remaining);
+                remaining -= count;
+                const auto frame = stream.take(count);
+                const auto result = processor->process(*frame);
+                CHECK(result.error == Error::none && result.audio && result.audio->info.start_sample == next);
+                for (unsigned n = 0; n < count; ++n, ++next) {
+                    // The first ramp is interrupted at exactly 1536/2048 of its span.
+                    const auto gain = next < 1568 ? start_gain * std::clamp((next - 31) / 2048., 0., 1.) :
+                        std::lerp(.75 * start_gain, end_gain, std::clamp((next - 1567) / 8., 0., 1.));
+                    const double input = frame->audio.row(3)[n];
+                    const double sample = result.audio->planes[0][n];
+                    const double error = std::abs(sample - gain * input);
+                    CHECK(error < 2e-6 && sample == result.audio->planes[1][n]);
+                    worst = std::max(worst, error);
+                    if (next < 32) CHECK(sample == 0.);
+                    if (next >= 1568 && next <= 1575) {
+                        if (sample * input > 1e-8) positive = true;
+                        if (sample * input < -1e-8) negative = true;
+                    }
+                    pcm.push_back(static_cast<float>(sample));
+                }
+            }
+        };
+        stream.submit(slow);
+        consume(1536);
+        stream.submit(flipped, 1536, 1);
+        consume(1536);
+        stream.binding.finish();
+        stream.signal.finish();
+        consume(1152);
+        CHECK(positive && negative && stream.signal.receive(1).status == JocSignalStatus::end_of_stream);
+        return pcm;
+    };
+    const auto full = run(1536);
+    processor->reset(7);
+    CHECK(same_pcm(run(257), full));
+    processor->reset(7);
+    CHECK(same_pcm(run(1536), full));
+    processor->reset(8);
+    Stream stale;
+    stale.submit(slow);
+    CHECK(processor->process(*stale.take(1536)).error == Error::epoch_mismatch);
+    std::cout << "ISF reference signed D+1 ramp, preroll, reset and 257/1536 slices: max PCM error " << worst << '\n';
 }
 } // namespace
 
@@ -391,6 +955,15 @@ int main() {
         overlapping_constant_controls();
         interrupted_constant_ramp();
         controls_and_provenance();
+        reference_stereo_vectors();
+        reference_signed_cancellation();
+        reference_matrix_oracle();
+        reference_pcm_grid();
+        reference_exact_paths();
+        reference_directionality();
+        reference_table_diagnostics();
+        reference_overlapping_controls();
+        reference_signed_timeline();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

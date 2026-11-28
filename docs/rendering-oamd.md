@@ -4,7 +4,7 @@
 
 ## 呈现规则
 
-库 0.2.0 另提供显式可选的 [`ooa_room_v1`](rendering-ooa-room.md)。本节描述默认 v2，两个算法共用帧所有权、定时过渡和目标扬声器身份。
+库 0.2.0 提供默认 v2 和两个显式可选算法。三者共用帧所有权、定时过渡和目标扬声器身份。本节描述默认 v2 的呈现规则。其他算法见 [`ooa_room_v1`](rendering-ooa-room.md)和 [`ooa_isf_reference_v1`](rendering-isf-reference.md)。
 
 默认 profile 为 `native_room_s420_s448_v2`（编号 1）。编号 0 保留为 v1 的历史身份。ROOM、SCREEN、实际扬声器 snap 和区域身份采用 [TS 103 420](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf)；轴向声像、三轴尺寸、divergence、目标增益过渡及动态点的默认 trim 采用 [TS 103 448](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf) 的对应算法。该具名组合具有独立数值合同，商业 renderer 等价性另行验证。
 
