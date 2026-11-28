@@ -2,7 +2,7 @@
 
 私有组件 `ooa_adm_document` 使用 Expat 2.11.0 解析 AXML，使用 libadm 0.14.0 建立定义图和读取内嵌 common definitions。版本、来源、归档散列及补丁散列见 [pinned.json](pinned.json)。
 
-在新的构建目录中使用固定的本地归档。Boost 头文件与许可来自按本库 libear 配方生成的 1.92.0 前缀。
+依赖配方需要 CMake 3.24+、Git 和 C/C++ 编译器。在新的构建目录中使用固定的本地归档。Boost 头文件与许可来自按本库 libear 配方生成的 1.92.0 前缀。
 
 ```sh
 cmake -S third_party/adm -B build/adm-deps \

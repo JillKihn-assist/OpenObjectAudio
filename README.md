@@ -6,6 +6,8 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 
 项目处于 0.2.0 开发预览阶段。当前代码提供 AC-3/E-AC-3 分帧、EMDF/JOC/OAMD 原生解析、拥有型场景帧和扬声器几何。可选后端提供基础 PCM 解码、流式 JOC 信号重构、原生信号绑定及场景渲染。版本化 C 函数表和文件 CLI 已接入同一处理链。完整格式工具、空间属性组合与稳定宿主接口依照分阶段验证继续开发。
 
+可选 ADM/BW64 组件通过实验性 C++ SDK 读取点对象与 DirectSpeakers 场景，交付逐源 PCM、轨道身份和精确时间，再由通用 renderer 生成目标 PCM。具体字段和读取合同见 [ADM/BW64](docs/formats/adm-bw64.md)。
+
 ## 研发范围
 
 - 以 Dolby Digital Plus / JOC 为首个载体，保留基础音频、对象信号和定时元数据。
@@ -21,8 +23,10 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 - [顶层架构](docs/ARCHITECTURE.md)：模块职责、流式场景、时间、内存、线程与能力边界。
 - [宿主接口与 CLI](docs/HOST_API.md)：当前可构建接口、安装、调用和能力边界。
 - [独立 C11 示例](examples/README.md)：使用已安装 SDK 进行流式解码与合成场景渲染。
+- [ADM C++ SDK](tests/installed_adm/README.md)：独立安装、文件读取、随机跳转和场景渲染。
 - [C ABI 设计](docs/API_DESIGN.md)：完整目标契约及后续冻结条件。
 - [研发路线图](docs/ROADMAP.md)：阶段产物与发布门槛。
+- [格式生态与优先级](docs/ECOSYSTEM.md)：ADM/BW64、IAMF/OAR、耳机、HOA 与其他载体的实施顺序。
 - [解码器集成](docs/DECODER_INTEGRATION.md)、[E-AC-3 / JOC](docs/formats/eac3-joc.md)、[OAMD](docs/formats/oamd.md)、[原生绑定](docs/formats/joc-scene-binding.md)、[渲染](docs/rendering.md)、[相位模型](docs/algorithms/joc-phase.md)：技术合同、依赖与已核对的范围。
 - [验证方案](docs/VALIDATION.md)：语料来源、行为测试与分阶段证据。
 
@@ -44,13 +48,14 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | 原生房间 renderer | ROOM/SCREEN、三轴尺寸、divergence、zone、snap、源床、真实增益历史与多声道 PCM；默认 [S420/S448 v2](docs/rendering-oamd.md)，可选 [OOA room v1](docs/rendering-ooa-room.md) 提供床/动态 balance 与 ISF 整环恒定增益；C/C++ 可显式选择 [ISF reference v1](docs/rendering-isf-reference.md) 的角向控制工程近似 |
 | 原生 JOC 场景 | 已定界载荷关联、逻辑信号/元素身份、拥有型原生属性及精确事件时间 |
 | 可选场景 renderer | 已绑定物理点对象、ADM polar 增益 ramp、具名床身份与播放参考、真实目标 PCM |
+| 可选 ADM/BW64 | 整数 PCM 与 AXML/CHNA、节目选择、唯一 pack 分配、分数采样时间线、分块和 seek；独立实验性 C++ SDK |
 | 扬声器几何 | 物理坐标换算、2/6/8/10 通道布局，以及原生 C/C++ 的 7.1.4 十二通道目标；按扬声器身份与几何建立通道排列 |
 | 可选 FFmpeg 后端 | 固定源码构建、所选节目至多八个 dependent 与 16 个具名基础 PCM 声道、skip/aux 语法边界导出和元数据事务 |
 | 解码会话与 C API | E-AC-3 独立节目 ID 0…7 选择、配置确认、输入背压、EOF 与 reset、独立持有帧、原生及有效属性视图；按实际构建查询模块能力 |
 | 文件 CLI | 本地文件检查、容器选轨与轨内节目选择、基础/对象 PCM 导出、六种原生目标布局及通用场景的顶前 5.1.2 渲染，配套 JSONL 时间/语义报告 |
 | 语料清单工具 | 来源和使用条件记录、文件大小与 SHA-256 校验 |
 
-`include/ooa/*.hpp` 是实验性内部 C++ 接口，可随原型演进。CMake 的 `ooa` 静态目标用于核心开发；`ooa_shared` 生成宿主使用的 `libooa`，可选 `ooa_cli` 生成命令行 `ooa`。C 头文件位于 `include/ooa/ooa.h`，当前函数表仍处于预发布验证阶段。EMDF 解析成功表示字段及边界有效，保护算法状态单独报告。对象绑定、完整原生属性渲染及其他 JOC 语义组合继续独立验收。
+C++ 接口处于实验阶段。ADM 套件安装其明确列出的公共头文件及 `libooa_adm`，消费方使用匹配的 C++ 工具链并随套件重新构建。其余内部 C++ 接口继续随实现演进。CMake 的 `ooa` 静态目标用于核心开发；`ooa_shared` 生成宿主使用的 `libooa`，可选 `ooa_cli` 生成命令行 `ooa`。C 头文件位于 `include/ooa/ooa.h`，当前函数表仍处于预发布验证阶段。EMDF 解析成功表示字段及边界有效，保护算法状态单独报告。对象绑定、完整原生属性渲染及其他 JOC 语义组合继续独立验收。
 
 ## 构建与测试
 

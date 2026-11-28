@@ -19,6 +19,14 @@
 
 对应实现与行为验证：[载体](formats/eac3-joc.md)、[绑定](formats/joc-scene-binding.md)、[子流测试](../tests/ffmpeg_dependent_tests.cpp)、[解码会话测试](../tests/decoder_session_tests.cpp)、[JOC 信号测试](../tests/joc_signal_decoder_tests.cpp)。
 
+## ADM/BW64 与通用场景
+
+独立实验性 C++ SDK 的 `adm_direct_polar_v1` 提供 BW64/RF64/RIFF 的 16/24/32 位整数 PCM、AXML/CHNA、programme 选择、实际轨道关联、唯一 pack 分配、分数时间线及随机 seek。输出为带来源谱系的拥有型 `SceneFrame`，支持单位距离 polar 点对象与块内固定的 ADM DirectSpeakers。完整字段、版本、增益和错误边界见 [ADM/BW64 合同](formats/adm-bw64.md)。
+
+公开包为 `OpenObjectAudioAdm`，导入目标为 `OpenObjectAudioAdm::adm`。这套 C++ 接口使用匹配的编译器/标准库 ABI，并随套件重新编译客户端。[安装与独立消费](../tests/installed_adm/README.md)包含迁移后的读取、seek、渲染和与原版 libadm、旧 C SDK 同进程使用的验证。
+
+通用 DirectSpeakers 连续增益自动化、Cartesian、活动 extent/diffuse/divergence、屏幕/zone/channelLock、Matrix、HOA、活动 AVS、双耳及 S-ADM 等仍需独立实现。源字段保留、选中处理和最终 PCM 各自构成验收范围。
+
 ## 原生渲染算法
 
 | 算法 | 执行规则 | 准入与数值边界 |
@@ -51,4 +59,4 @@
 
 现有验证包括定向边界/状态测试、ASan/UBSan、独立公式与向量，以及五份真实 JOC 素材的完整解码和布局/分块对照。[持续流测试](../tests/STREAM_LIFETIME.md)另验证自写 cfg0 双床场景的序号回绕、完整排空后 reset、保留帧寿命及 2/6/8/10 路输出，并提供 macOS 进程内存取样。首个稳定 profile 仍需完成覆盖引导解析测试、更多工具组合与状态序列的资源验证、云端 CI 运行记录和支持平台矩阵，以及公开 ABI 冻结清单。有限次测试的成功范围随对应版本和配置记录。
 
-ISF 角向控制的兼容性研究仍需确定连续编码系数、控制施加位置，并取得同一信号的受控多声道参考。JOC 的 LFE2 来源绑定及更广的编码工具组合各有独立的准入条件。TrueHD 对象音频、ADM/BW64 输入、IAMF 与 MPEG-H 各自需要适配器、来源与语义证据。规范向量、真实节目兼容、厂商参考输出和物理声场的证据要求见[验证规范](VALIDATION.md)。
+ISF 角向控制的兼容性研究仍需确定连续编码系数、控制施加位置，并取得同一信号的受控多声道参考。JOC 的 LFE2 来源绑定及更广的编码工具组合各有独立的准入条件。ADM/BW64 按上述 profile 交付；IAMF/OAR、耳机、HOA、S-ADM 及更多编码载体按[优先级](ECOSYSTEM.md)推进。规范向量、真实节目兼容、厂商参考输出和物理声场的证据要求见[验证规范](VALIDATION.md)。

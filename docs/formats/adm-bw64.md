@@ -1,0 +1,63 @@
+# ADM/BW64 读取与渲染
+
+`adm_direct_polar_v1` 将多轨 PCM、ADM 场景和 CHNA 轨道关联编译为拥有型 `SceneFrame`。接口位于 [adm_reader.hpp](../../include/ooa/adm_reader.hpp)，通过独立的实验性 C++20 SDK 安装。现有 C ABI 1.1 和文件 CLI 保持各自的输入范围。
+
+## 输入 profile
+
+| 内容 | 已实现范围 |
+| --- | --- |
+| 容器 | BW64、RF64、RIFF/WAVE；声明范围、ds64 替代尺寸、奇数补齐、尾置元数据及 64 位定位 |
+| PCM | 小端有符号 16、24、32 位整数；WAVEFORMATEXTENSIBLE 的完整 PCM GUID、与字宽相等的有效位，以及合法扩展尾 |
+| 元数据 | AXML 与 CHNA；无 AXML 时可由 CHNA 和固定 common definitions 唯一建立的场景 |
+| XML | 明确的 EBUCore、ituADM 与裸 audioFormatExtended 入口；命名空间与有效字段按所在路径解释，原始 AXML 字节完整保留 |
+| 轨道关联 | UID → AC，以及 UID → AT → AS → AC；实际 PCM 轨号来自 CHNA；允许跨 UID 复用物理轨 |
+| 呈现 | 显式 programme 或默认最小数值 ID；无 programme 时选择根对象；complementary 组默认选择组根 |
+| 点对象 | polar、单位距离、零 extent/diffuse/divergence；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
+| DirectSpeakers | polar 位置与 bounds、原序标签、最近 common pack、LFE 频率信息；块内固定路由和增益 |
+
+AXML 声明可读取 BS.2076-0 至 -3 的已实现字段，省略版本对应第 0 版。直接 AC 形式要求有 AXML 的来源使用第 2 版或更新版本；真正无 AXML 的 CHNA-only 输入按独立的容器关联规则读取。已声明字段的合法性和所选呈现的可渲染性分别检查。[BS.2076-3](https://www.itu.int/rec/R-REC-BS.2076-3-202502-I/en) · [BS.2088-2](https://www.itu.int/rec/R-REC-BS.2088-2-202511-I/en)
+
+PCM 转换采用二次幂归一化。16/24 位整数可以精确表示为 float，32 位整数的低位按 float 精度舍入。20 位、不同有效位宽、IEEE float 和压缩 PCM 载体留待独立适配。
+
+输入需要可定位的流。普通合法 WAV 缺少所需 ADM 关联时返回 `unsupported`；显式空 AXML 返回 XML `invalid_data`。无 AXML 且存在尚未解释的 bxml/sxml 时，返回未支持的元数据载体。有效 AXML 可与独立的其他 XML 区块共存。
+
+## 源身份与呈现选择
+
+每个输出元素保存 programme/content 上下文、完整对象路径、相同引用的出现序号、pack 实例和槽、channel ID、UID、CHNA 原始行与物理轨号。一个对象可以同时拥有自己的音轨和子对象；每条被选择的路径分别建立元素。共享定义保持一次存储，元素与 PCM 轨的数量独立。
+
+绑定按 pack 槽、channel 与 UID 的 pack 祖先关系求解。完整实例交换属于同一分配，改变立体声实例内的左右轨分组可能产生多个解。无解、歧义和搜索工作量超限分别提供诊断。`ATU_00000000` 表示显式静音槽；缺失的真实 UID 产生关联错误。
+
+同一物理轨可供多个元素使用，单帧只交付一份相应 PCM 平面。静音槽可以共用零平面，但各自保留元素身份。`ElementId`、`SignalId` 和来源谱系在分块读取与 seek 中保持稳定。元数据采用规范化十六进制 ID；原始大小写仍可从 AXML 字节查阅。
+
+## 时间与增益
+
+文件样本 0 对应所选节目的起点。`audioProgramme.start` 是对外时间码。存在 `end` 时，声明时长为 `end − start`，声明帧数向上取整，实际可读帧数为声明帧数与源 PCM 帧数的较小值。缺少 `end` 时读取到源末尾。元数据分别交付源长度、声明长度与实际长度。
+
+对象 start 位于同一节目时间轴，子对象起点沿该轴解释。明确的对象和祖先时限先验证，之后才按可读长度裁剪。省略子对象 duration 时保留缺省语义；有限祖先下无法按本 profile 确认隐式包含关系的组合返回 `unsupported`，附带父子来源。
+
+源时间使用精确有理数。活动区间在采样时刻取 `[ceil(start), ceil(end))`，运动仍使用原来的分数端点。首块或间隙后的块立即采用其目标；连续 Objects 块在前后扬声器增益向量之间线性插值，jump 可设置较短插值时长。零时长和没有覆盖整数采样的块仍参与下一段的前态计算。[BS.2127-1 §§6–7](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I/en)
+
+块增益和所属对象的有效增益各应用一次，原始 PCM 平面保持源幅度。叶对象的静音和已启用初始增益范围参与处理。有子对象的非中性父增益/静音、活动 AVS、实际超出 profile 的空间或交互处理会在选中呈现中给出诊断。
+
+DirectSpeakers 采用 BS.2127 的块内固定增益合同，相邻块在边界切换。显式非零有效插值长度返回 `unsupported`。BS.2076-3 §9.3 描述的通用 DirectSpeakers 连续增益自动化属于后续功能。
+
+## C++ 消费与所有权
+
+使用[独立安装说明](../../tests/installed_adm/README.md)配置 `OpenObjectAudioAdm::adm`。一个 worker 串行使用一个 reader：
+
+1. `AdmReader::open(path, options)` 或传入独占的 `std::istream`；打开阶段完成元数据、选择、绑定与时序验证。
+2. 保存 `metadata()`，按其采样率和相同 epoch 创建 `EarRenderer`。
+3. 循环调用 `read(max_frames)`，把每个拥有型帧交给 renderer。一次调用可以少于请求帧数；空指针表示精确 EOF。
+4. 跳转时调用 `seek(sample, new_epoch)` 并对 renderer 执行 `reset(new_epoch)`。seek 后保留跨越目标样本的原始运动端点。
+
+读取失败保持逻辑位置和 epoch。I/O 可通过下一次成功 seek 恢复；PCM 已读出、公共帧尚未交付时的分配失败也保留原逻辑位置。调用方分别处理 `AdmReaderError` 和实际 `std::bad_alloc`。诊断包含容器/XML/绑定/时间线/读取阶段，以及已知的字节位置、XML 行列、CHNA 行或来源路径。
+
+帧和元数据可以在 reader 销毁后继续使用。原始 AXML 使用共享别名持有，其所有者同时保留不可变解析图。宿主持有多少个返回帧，由宿主决定。动态卸载前释放该共享库创建的全部对象和异常。实验性 C++ 套件要求匹配的编译器、标准库和 ABI，更新套件时重新构建客户端。
+
+## 资源与验证边界
+
+所有解析、编译、读取和当前 renderer 都在工作线程运行。限制按真实成本分别计量：XML 字节/节点/展开名称、图深度和路径、绑定搜索、共享块、端点预检、每帧可变元数据和 PCM 请求负载。默认 PCM 请求预算为 1 MiB，当前计划的可变元数据预算为 8 MiB；这些计数独立于分配器开销和进程 RSS。创建 `SceneFrame` 时，输入计划与返回帧可能同时持有一份元数据。
+
+自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
+
+Cartesian、活动 extent/diffuse/divergence、屏幕/zone/channelLock、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。这里的通用点对象/DirectSpeakers 目标集合见[渲染合同](../rendering.md)，原生 OAMD 的 7.1.4 资格单独维护。

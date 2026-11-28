@@ -1,6 +1,6 @@
 # OpenObjectAudio 交付路线图
 
-文档版本：0.2 · 核对日期：2026-11-29
+文档版本：0.3 · 核对日期：2026-11-29
 
 路线图以可测结果划分阶段。每个阶段交付代码、可复现测试、能力清单和公开文档；阶段通过仅覆盖其明确列出的 profile 与行为。架构及公共接口见 [ARCHITECTURE.md](ARCHITECTURE.md) 和 [API_DESIGN.md](API_DESIGN.md)，证据层级见 [VALIDATION.md](VALIDATION.md)。
 
@@ -33,6 +33,7 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 | OAMD | 原生解析与行为验证 | 节目、槽位、属性来源、时间及原始元素；语法歧义具有显式诊断 |
 | 原生房间 renderer | 默认 S420/S448 v2 与显式 OOA room v1、OOA ISF reference v1 | 共享空间端点和增益过渡。room v1 提供床、动态点的 warp、balance、封顶 trim 与 ISF 整环恒定 trim。ISF reference v1 以固定 5.1.4 参考矩阵实现 ISF 角向控制的工程近似。标准兼容、商业参考和自定义扬声器阵列各有独立验收范围。见[支持矩阵](SUPPORT.md#原生渲染算法) |
 | semantic binding | 原生适配器已实现并验证 | 载体关联、slot/信号、时间和覆盖区间；时间前驱下的有效端点已实现；通用场景转换继续推进 |
+| ADM/BW64 | 实验性 C++ 读取与渲染链路 | 点对象、块内固定 DirectSpeakers、programme、CHNA/pack 关联、精确时间及 seek；更多属性和制作 profile 继续独立验收 |
 | C ABI / `ooa` CLI | 0.2.0 / ABI 1.1 开发预览 | 函数表、会话、原生视图、文件解复用与导出已实现；支持矩阵及稳定宿主验收继续推进 |
 
 当前载体、节目、算法与布局边界集中记录在[支持矩阵](SUPPORT.md)。所有构建/测试结果以对应版本的命令输出为准；稳定发布按 M6 的各项门槛验收。
@@ -85,7 +86,7 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 
 **产物**：不可变 SceneFrame、已验证信号绑定、起点状态及帧内更新、typed coordinates、显式 SpeakerLayout、工作线程 renderer、合成场景创建入口。
 
-固定libear组件的独立实验已验证极坐标直接声点对象（distance=1、extent/diffuse=0）与ADM loudspeaker-gain ramp。在48kHz短向量上，标准2/6/8/10声道布局对Python EAR完整ObjectRenderer的最大PCM误差为2.7939677e-8，分块差为0；其中标准10声道为4+5+0。5.1.2/7.1.2 top-side完成Python极坐标/时序组件对照，完整ObjectRenderer仍有custom layout准入限制。固定版本与组件范围见[rendering.md](rendering.md)。这些是后端实验结果，产品renderer、增量调度及完整生命周期继续由M2交付。
+固定 libear 与通用 renderer 已验证单位距离、零 extent/diffuse 的 polar 点对象及 ADM 扬声器增益渐变。分数采样端点保留源相位，DirectSpeakers 消费标签、common pack、极坐标范围和频率元数据。标准目标与自定义顶侧目标采用各自明确的参考路径，见[渲染合同](rendering.md)。ADM/BW64 读取链进一步验证真实文件、源身份、分块与 seek；更多属性和实时执行资格按独立范围推进。
 
 **验收**：
 
@@ -180,16 +181,22 @@ CLI 子命令按实际实现逐项提供：
 
 实时 renderer 资格可以在稳定 ABI 之后单独发布。其门槛包含逐方法分配/锁/I/O 审计、固定最大容量、最坏观测耗时和分位数据、deadline miss/underrun 计数、目标 CPU/OS/编译配置。工作线程吞吐数据单独保留。
 
-## 10. 新格式准入
+## 10. 新格式准入与实施优先级
 
-每个新 adapter 在开始生产实现前提交一份简短的格式范围记录：具体标准版本与 profile、输入边界、参考依赖、许可/分发条件、可用语料、可观测真值、共享模型缺口及第一个消费者。
+每个新 adapter 在开始生产实现前提交一份简短的格式范围记录：具体标准版本与 profile、输入边界、参考依赖、许可/分发条件、可用语料、可观测真值、共享模型缺口及第一个消费者。依赖候选、标准分工与当前接入点见[格式生态](ECOSYSTEM.md)。
 
-| 方向 | 最小首个交付 | 额外验收重点 |
+| 优先级 | 方向 | 首个交付与验收重点 |
 | --- | --- | --- |
-| ADM/BW64 | 读取一个明确 profile，创建流式 SceneFrame | TrackUID 绑定、programme、block 时序、坐标、转换损失 |
-| IAMF | 一个明确版本/profile 的音频元素与 mix presentation | 子流/参数重构、trim、presentation gain、原生渲染语义 |
-| MPEG-H | 一个明确 transport/profile 的能力调查和可验证 decoder 接口 | channel/object/HOA、交互、loudness、依赖和分发资格 |
-| TrueHD 对象音频 | major-sync/presentation 与对象信号/metadata 接口 | 矩阵插值、ISF/OAMD、随机访问、语义绑定、renderer 缺口 |
+| P0 | ADM/BW64 | 具名点对象/DirectSpeakers profile、独立 C++ 读取组件；实际 TrackUID/PCM 绑定、programme、精确 block 时序、分块/seek、独立渲染与安装消费 |
+| P0 | 既有格式和接口 | 新依赖组合下保留 JOC 原生 profile、旧 C ABI 和独立宿主行为 |
+| P1.1 | IAMF 与 OAR | 渲染前的元素信号与参数、mix presentation、trim/gain；具名对象子集和独立 OAR 输出 |
+| P1.2 | 耳机渲染 | HRTF/BRIR 数据与坐标、真实两耳响应、延迟/尾部及具名输出 profile |
+| P1.3 | HOA | 由实际适配器交付的系数，首先验证一阶 ACN/SN3D 的身份、极性、旋转和输出 |
+| P2 | S-ADM | 元数据帧与独立 PCM 同步、状态保持和重同步，逐项增加运输范围 |
+| P2 | TrueHD 对象音频 | presentation 与真实对象信号、OAMD/ISF、随机访问、时钟和语义绑定 |
+| P2 | MPEG-H、DTS:X | 具体 transport/profile 的渲染前接口、可用参考、交互/重构工具和分发资格 |
+
+P0 先闭合一个完整消费链路。后续方向以可验证的接口和素材推进，成熟 decoder 的目标 PCM 接口与对象信号输出分别验收。
 
 共享模型发生必要变化时先扩展当前有消费者的类型和测试。第三方动态插件 ABI 在出现独立分发需求后再评估。新格式的调查成功、基础解码成功和完整空间呈现成功分别进入支持矩阵。
 
