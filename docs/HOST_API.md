@@ -23,7 +23,9 @@ ctest --test-dir /tmp/ooa-build --output-on-failure
 cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 ```
 
-当前在 macOS arm64 验证了完整构建、C11 宿主链接与安装迁移；Linux arm64 已验证 GCC 13 的无外部后端构建、14 项核心测试及迁移后的 C11 消费。Linux 完整解码与渲染后端继续单独验收。安装提供共享库、C 头文件、CMake 包及启用时的 `ooa` 命令。安装目录相对于前缀时，可整体迁移安装目录。宿主以 `find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)` 查找，再链接 `OOA::ooa`。发布打包还需收集对应构建的依赖许可、notice 与源码材料。
+当前在 macOS arm64 和 Ubuntu 24.04 arm64／GCC 13 验证了完整 Release 构建、C11／ctypes 宿主链接与安装迁移。两个平台的完整构建均包含固定解码、渲染后端与 CLI；具体运行范围见[验证记录](VALIDATION.md)。安装提供共享库、C 头文件、CMake 包及启用时的 `ooa` 命令。安装目录相对于前缀时，可整体迁移安装目录。宿主以 `find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)` 查找，再链接 `OOA::ooa`。发布打包还需收集对应构建的依赖许可、notice 与源码材料。
+
+安装后可通过[独立 SDK 消费测试](../tests/installed/README.md)验证导出的 CMake 包、C11 接口、ctypes 加载及已启用的解码/渲染行为。测试工程直接链接指定安装前缀，也适用于无后端的最小构建。
 
 ## 状态推进
 

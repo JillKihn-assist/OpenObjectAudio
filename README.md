@@ -76,6 +76,8 @@ UBSAN_OPTIONS=halt_on_error=1 \
   ctest --test-dir /tmp/openobjectaudio-build/sanitize --output-on-failure
 ```
 
+安装包可用性通过[独立 C11／ctypes 消费工程](tests/installed/README.md)验证。[基础 CI](.github/workflows/core.yml)执行默认核心与迁移后的安装测试；完整后端按固定依赖单独构建，实际平台结果见[验证记录](docs/VALIDATION.md)。
+
 可选后端的准备步骤见 [FFmpeg](third_party/ffmpeg/README.md)、[KISS FFT](third_party/kissfft/README.md)、[libear](third_party/libear/README.md) 和 [ETSI 表数据](third_party/etsi/README.md)。给定本地构建与提取目录后，CMake 同时启用对应目标和具名验证项：
 
 ```sh

@@ -94,9 +94,23 @@ reset后同一流须与新建session结果一致，同时验证全部解码选�
 | 平台与构建 | 实际验证范围 |
 | --- | --- |
 | macOS arm64，完整后端 | Release 和 ASan/UBSan 均通过 30 项 CTest；上述持续流与独立安装 SDK 消费 |
-| Linux arm64，Ubuntu 24.04 容器，GCC 13.3 | 无外部后端的 Release 构建通过 14 项 CTest；共享库和 CMake 包安装、目录迁移、独立 C11 帧所有权与能力查询；示例准确报告缺失的解码/渲染后端 |
+| Linux arm64，Ubuntu 24.04 容器，GCC 13.3 | 完整 Release 构建通过 30 项 CTest，包含固定 FFmpeg、KISS FFT、libear、JOC/ISF 标准表及 CLI；最小构建通过 14 项 CTest。完整/最小 SDK 分别通过迁移后的 2 项 C11／ctypes 安装测试 |
 
-Linux 验证在禁止联网的运行容器内完成，源目录只读；安装消费项目仅启用 C 编译器。上述 Linux 结果覆盖核心及公共接口，完整第三方后端、其他架构、Windows 和跨平台内存趋势继续单独验证。
+Linux 验证在禁止联网的运行容器内完成，源目录只读；依赖由相同固定归档和现有构建工具生成。完整安装 SDK 另挂载到含空格的新路径，容器未挂载生产构建和依赖前缀。CLI 和 C11 示例运行成功，动态加载记录指向新 SDK 目录。安装测试明确使用 C11 标准，ctypes 加载导入目标的实际共享库；macOS 的完整与最小安装前缀也通过相同两项测试。
+
+五份已有外部 JOC 素材在 Linux CLI 中使用 `ooa-room-v1` 渲染到 5.1.4，每路样本数与使用相同源码及依赖版本的最终 macOS SDK 当次输出相同。逐样本比较保持原始对齐、增益和通道顺序，结果如下；RMS 列为各通道 RMS 误差的最大值。
+
+| 素材 | 每路样本数 | 最大绝对差 | 最大通道 RMS 差 |
+| --- | ---: | ---: | ---: |
+| Apple 完整 E-AC-3 样本 | 4,725,888 | 8.941e−8 | 2.629e−9 |
+| ICL DEE 514 | 99,200 | 1.490e−7 | 1.150e−8 |
+| ICL DEE 714 | 60,800 | 1.192e−7 | 5.955e−9 |
+| ICL DEE 916 | 79,232 | 1.490e−7 | 5.796e−9 |
+| cfg4 512 样本 | 39,296 | 2.235e−8 | 3.894e−9 |
+
+每份输出具有 10 个独立 PCM 平面。该对照测量同一实现跨平台/编译器的数值差异；跨实现误差预算与商业 renderer 等价性继续按独立参考验收。
+
+[安装消费工程](../tests/installed/README.md)复用现有 C 与 ctypes 行为测试。[基础工作流](../.github/workflows/core.yml)在 Ubuntu x64、Ubuntu arm64 和 macOS 标签上构建默认核心、执行测试、迁移安装目录后运行 SDK 消费测试。工作流中的命令已在本地 macOS arm64 和 Linux arm64 实际通过；云端 Actions 和 Linux x64 尚未运行。Linux sanitizer、其他架构、Windows 和跨平台内存趋势继续独立验证。
 
 ## 离线manifest工具
 
