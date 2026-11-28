@@ -1,12 +1,12 @@
 # libooa C API 与数据契约
 
-文档版本：0.2 设计草案 · ABI 状态：尚未发布
+文档版本：0.3 设计基线 · ABI 状态：0.1.0 开发预览，稳定契约待冻结
 
-本文为公开接口的设计基线。函数表、字段和数值常量在第一版实现与宿主验证完成后冻结；当前 `include/ooa/*.hpp` 是内部 C++ 原型。总体职责见 [ARCHITECTURE.md](ARCHITECTURE.md)，验证条件见 [VALIDATION.md](VALIDATION.md)。
+本文为公开接口的完整设计基线。当前实现和调用约定见 [HOST_API.md](HOST_API.md) 与 `include/ooa/ooa.h`；能力范围以实际构建及输入准入结果为准。函数表、字段和数值常量在第一版实现与宿主验证完成后冻结；当前 `include/ooa/*.hpp` 是内部 C++ 原型。总体职责见 [ARCHITECTURE.md](ARCHITECTURE.md)，验证条件见 [VALIDATION.md](VALIDATION.md)。
 
 ## 1. 分发和版本
 
-计划交付 `libooa`、C 头文件 `ooa/ooa.h`、版本/能力清单和 `ooa` CLI。公开头文件兼容 C11，C++ 调用通过 `extern "C"`。公开接口使用固定宽度整数、浮点数、指针和 opaque handle；STL、C++ 异常、平台音频类型与后端结构留在库内。
+开发预览提供 `libooa`、C 头文件 `ooa/ooa.h`、版本/能力清单和 `ooa` CLI。公开头文件兼容 C11，C++ 调用通过 `extern "C"`。公开接口使用固定宽度整数、浮点数、指针和 opaque handle；STL、C++ 异常、平台音频类型与后端结构留在库内。
 
 唯一的 bootstrap 导出符号为 `ooa_get_api`，返回对应主版本的函数表。函数表大小与 ABI major/minor 分开协商。静态库使用同一入口；安装目标的 platform ABI 规定指针宽度和调用约定，跨进程传输另行序列化。
 
@@ -25,7 +25,7 @@
 
 ## 2. 最小接口草案
 
-下列声明表达入口及所有权。描述结构在后续各节定义字段语义；生产头文件须补全这些结构并固定值。此草案本身尚无可链接实现。
+下列声明表达入口及所有权。描述结构在后续各节定义字段语义；生产头文件须补全这些结构并固定值。下面省略了附加的原生来源、控制和增益视图，完整可链接声明见安装头文件。
 
 ```c
 #include <stdint.h>
@@ -97,10 +97,8 @@ typedef struct ooa_api_v1 {
     ooa_status (*renderer_create)(const ooa_render_config *, ooa_renderer **);
     void       (*renderer_destroy)(ooa_renderer *);
     ooa_status (*renderer_process)(ooa_renderer *, const ooa_frame *,
-                                   uint32_t frame_offset, uint32_t frame_count,
-                                   ooa_audio_buffer *, ooa_render_result *);
-    ooa_status (*renderer_drain)(ooa_renderer *, ooa_audio_buffer *,
-                                 ooa_render_result *);
+                                   const ooa_audio_buffer *, ooa_render_result *);
+    ooa_status (*renderer_drain)(ooa_renderer *, ooa_render_result *);
     ooa_status (*renderer_reset)(ooa_renderer *, uint64_t new_epoch);
     ooa_status (*renderer_diagnostic)(const ooa_renderer *, ooa_diagnostic *);
 } ooa_api_v1;
@@ -172,7 +170,7 @@ presentation selector 在创建时指定 `default` 或 `source_id`。首个 E-AC
 
 AU 包装规则属于具体格式。例如 ISO BMFF E-AC-3 sample 的分组约束只在对应入口生效。通用 API 采用实际 AU 的 sample 数。
 
-`ooa_input` 包含结构长度、只读 bytes 指针/长度、epoch、PTS/DTS、来源 byte offset 及有效标志。有效 time base 的 num/den 均为正整数，按最大公约数约分；ticks 可为负。整数缩放或区间求和溢出返回明确错误。byte stream 的 PTS 只锚定已知 AU 起点；在任意残片上提供含糊的时间戳返回参数错误。容器适配层负责把 packet 内多 AU 的时间拆分为正确锚点。
+`ooa_input` 包含结构长度、只读 bytes 指针/长度、epoch、PTS/DTS、来源 byte offset 及有效标志。有效 time base 的 num/den 均为正整数，按最大公约数约分；ticks 可为负。整数缩放或区间求和溢出返回明确错误。byte stream 的 PTS/DTS 可锚定每个主时间组的同步字起点，同一 AU 内可携带多个独立时标。后续输出按实际采样率和样本差从最近的 PTS 外推。同步帧内部的续片沿用既有锚点。容器适配层将包的时间戳交给包内首个主时间组。
 
 `decoder_push` 返回前库已经消费或拥有被接受的字节。调用者随后可复用输入缓冲。`OOA_OK` 表示至少接受一个字节；空输入通过参数规则处理，EOF 使用独立 finish。`OOA_NEED_OUTPUT` 总是消费零字节，调用者先 receive 再重试同一前缀。
 
@@ -290,9 +288,9 @@ target context 或实际布局变化通过创建新 renderer 生效，decoder �
 
 `ooa_audio_buffer` 包含 planar float32 指针数组、channel count、frame capacity 和每路 stride。输出 channel 顺序与创建时的 layout 完全一致。第一版输入输出采样率一致，重采样由宿主完成。
 
-`renderer_process` 接受单帧的连续 slice；输出与输入 slice 相同数量的 sample frames。DSP 引入的延迟通过结果时间映射和 codec 有效区间显式报告；初始延迟对应的输出为声明的算法前缀。尾部由 drain 返回。空间不足时返回所需容量，输入消费与 renderer 状态均保持原样。
+`renderer_process` 接受一个完整的不可变帧，输出与输入帧相同数量的 sample frames。宿主在渲染后按实际设备块大小切分 PCM。DSP 延迟、输出时间和 codec 有效区间由结果描述。当前直接声 renderer 的附加延迟为零；JOC 滤波尾部由 decoder_receive 作为帧交付，经相同 renderer 处理，renderer_drain 最后报告 END。空间不足时返回所需容量，输入消费与 renderer 状态均保持原样。
 
-成功调用后 renderer 的消费位置推进 slice 长度。相邻调用须在同一 epoch 连续，时序间隙由宿主提供明确的静音/失效区间或 reset。帧本身只在调用期间借用，renderer 的持续状态保存必要的 DSP 历史，不保存悬空视图。
+成功调用后 renderer 的消费位置推进整帧长度。相邻调用须在同一 epoch 连续，时序间隙由宿主提供明确的静音/失效区间或 reset。帧本身只在调用期间借用，renderer 的持续状态保存必要的 DSP 历史，不保存悬空视图。
 
 `ooa_render_result` 包含已提交输入 frame count、实际输出 frame count、输出到源 sample 的时间映射、codec 有效区间与已知程度、信号延迟、尾部状态、已消费的语义和损失报告。最终容器/seek 裁剪由宿主按第 5.2 节求交。drain 结束后继续 process 需要 reset。renderer 重置恢复与新建同配置实例等价的状态。
 
@@ -308,7 +306,7 @@ target context 或实际布局变化通过创建新 renderer 生效，decoder �
 
 decoder reset 保留创建时的策略与资源上限，重新应用后端配置，清空所有解码/重构/metadata 历史，并设置调用者提供的新 epoch。epoch 在同一宿主播放会话内唯一，旧值的复用需以所有旧输出均已回收为前提。renderer reset 独立清空自己的 DSP 状态。跨模块的 reset 顺序由宿主负责。
 
-seek 是宿主操作：定位可恢复 AU → 为 decoder/renderer 建立同一新 epoch → 投递 preroll → 保留其 metadata 和滤波贡献 → 只输出目标 sample 后的有效内容。API 单独报告随机访问条件、已知 preroll 和精确性，保持媒体时间与处理等待时间分离。
+seek 是宿主操作：定位可恢复 AU → 为 decoder/renderer 建立同一新 epoch → 投递 preroll → 保留其 metadata 和滤波贡献 → 只输出目标 sample 后的有效内容。随机访问条件、最小安全 preroll 和 checkpoint 查询属于后续接口。当前 reset 将源样本时钟重新从零起算；有状态 JOC/OAMD 的精确 seek 可从已知起点重放，宿主保留输入 PTS 与源样本映射，并裁去目标前结果。任意 AU 的冷启动精度需单独验证。
 
 取消采用宿主 generation/epoch 和有界调用：停止提供新输入，当前调用完成后丢弃旧 epoch 结果，再 reset 或销毁。首期在持有同一 session 调用时从其他线程销毁属于调用契约错误；若实测单次调用无法满足响应预算，再引入具有明确内存序和后端边界的取消入口。
 
@@ -327,9 +325,8 @@ config change、损坏恢复和 seek 都通过新 epoch 阻断旧结果。旧帧
 | decoder_receive：UNSUPPORTED / BINDING_UNRESOLVED / LIMIT_EXCEEDED / OUT_OF_MEMORY / CORRUPT / TRUNCATED / DEPENDENCY_ERROR | `*frame=NULL`；已移交帧继续有效 | Error；诊断后reset或destroy |
 | accept_config：ID/epoch/状态不合法 | 消费0，pending view保留 | INVALID_ARGUMENT/INVALID_STATE；修正后确认 |
 | accept_config / decoder或renderer reset：重建资源或后端失败 | 本次转换未提交，已移交帧继续有效 | Error；诊断后reset或destroy |
-| renderer process/drain：INVALID_ARGUMENT / INVALID_STATE / BUFFER_TOO_SMALL / UNSUPPORTED / BINDING_UNRESOLVED / LIMIT_EXCEEDED | 输入提交0、输出0，输出缓冲保持原值 | 完整slice的预检在DSP前完成；保持renderer状态，修正输入/容量/配置后重试 |
+| renderer process/drain：INVALID_ARGUMENT / INVALID_STATE / BUFFER_TOO_SMALL / UNSUPPORTED / BINDING_UNRESOLVED / LIMIT_EXCEEDED | 输入提交0、输出0，输出缓冲保持原值 | 整帧预检在DSP前完成；保持renderer状态，修正输入/容量/配置后重试 |
 | renderer process/drain：OUT_OF_MEMORY / DEPENDENCY_ERROR（含数值失败） | 输入提交0、可用输出0；输出缓冲内容未指定，本次全块弃用 | DSP可能已推进，renderer进入Error；诊断后reset或destroy |
-| renderer drain：BUFFER_TOO_SMALL | 输出0，缓冲和DSP状态保持 | 提供所需容量后重试 |
 | destroy / release | 配对回收，空句柄为空操作 | 释放完成后视图按引用规则失效 |
 
 renderer 在执行阶段才发现的后端限制归为 DEPENDENCY_ERROR；公开 UNSUPPORTED 始终由完整预检产生。首版不交付失败调用的部分PCM，也不承诺回滚中间DSP状态。decoder的数据路径失败同样统一进入Error；准确的字节消费量用于定位恢复边界，继续解码通过reset完成。

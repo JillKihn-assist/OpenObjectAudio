@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "metadata.hpp"
+#include <array>
+#include <cmath>
+#include <stdexcept>
+
+namespace cli {
+using json::array;
+using json::object;
+using json::value;
+void require(ooa_status status, const char *operation) {
+    if (status != OOA_OK)
+        throw std::runtime_error(std::string(operation) + " returned " + std::to_string(status));
+}
+
+value timestamp(ooa_time t) {
+    if (!t.valid) return nullptr;
+    return object{{"ticks", t.ticks}, {"num", t.time_base.num}, {"den", t.time_base.den}};
+}
+template <class T> value known(uint32_t present, T v) {
+    return present ? value(v) : value(nullptr);
+}
+static value payload_location(const ooa_payload_location &location) {
+    if (!location.known) return nullptr;
+    return object{{"blob_index", location.blob_index},
+                  {"word_swapped", bool(location.word_swapped)},
+                  {"source_byte_offset", location.source_byte_offset},
+                  {"source_bit_offset", location.source_bit_offset},
+                  {"bit_count", location.bit_count},
+                  {"error_bit", known(location.error_bit_known, location.error_bit)}};
+}
+value valid_range(ooa_range r) {
+    return object{{"begin", known(r.begin_known, r.begin)}, {"end", known(r.end_known, r.end)}};
+}
+value speaker(const ooa_speaker &s) {
+    static constexpr const char *names[] = {"front_left",
+                                            "front_right",
+                                            "centre",
+                                            "lfe",
+                                            "surround_left",
+                                            "surround_right",
+                                            "side_left",
+                                            "side_right",
+                                            "rear_left",
+                                            "rear_right",
+                                            "top_front_left",
+                                            "top_front_right",
+                                            "top_side_left",
+                                            "top_side_right",
+                                            "top_middle_left",
+                                            "top_middle_right",
+                                            "top_rear_left",
+                                            "top_rear_right",
+                                            "top_centre",
+                                            "custom",
+                                            "back_centre",
+                                            "front_left_of_centre",
+                                            "front_right_of_centre",
+                                            "surround_direct_left",
+                                            "surround_direct_right",
+                                            "wide_left",
+                                            "wide_right",
+                                            "top_front_centre",
+                                            "top_surround_left",
+                                            "top_surround_right",
+                                            "lfe2"};
+    return object{
+        {"role", s.role},
+        {"name", s.role < std::size(names) ? names[s.role] : "unknown"},
+        {"custom_id", s.custom_id},
+        {"polar", s.position_known ? value(array{s.azimuth, s.elevation, s.distance}) : value(nullptr)}};
+}
+uint64_t ordered_mask(const std::vector<uint32_t> &roles) {
+    // WAVE channels follow increasing 32-bit channel-mask bits. Preserve the
+    // host order, and leave the mask unspecified where it cannot encode it.
+    uint64_t mask = 0, last = 0;
+    for (auto role : roles) {
+        uint64_t bit = 0;
+        switch (role) {
+        case OOA_FRONT_LEFT:
+            bit = AV_CH_FRONT_LEFT;
+            break;
+        case OOA_FRONT_RIGHT:
+            bit = AV_CH_FRONT_RIGHT;
+            break;
+        case OOA_CENTRE:
+            bit = AV_CH_FRONT_CENTER;
+            break;
+        case OOA_LFE:
+            bit = AV_CH_LOW_FREQUENCY;
+            break;
+        case OOA_SIDE_LEFT:
+            bit = AV_CH_SIDE_LEFT;
+            break;
+        case OOA_SIDE_RIGHT:
+            bit = AV_CH_SIDE_RIGHT;
+            break;
+        case OOA_REAR_LEFT:
+            bit = AV_CH_BACK_LEFT;
+            break;
+        case OOA_REAR_RIGHT:
+            bit = AV_CH_BACK_RIGHT;
+            break;
+        case OOA_TOP_FRONT_LEFT:
+            bit = AV_CH_TOP_FRONT_LEFT;
+            break;
+        case OOA_TOP_FRONT_RIGHT:
+            bit = AV_CH_TOP_FRONT_RIGHT;
+            break;
+        case OOA_TOP_REAR_LEFT:
+            bit = AV_CH_TOP_BACK_LEFT;
+            break;
+        case OOA_TOP_REAR_RIGHT:
+            bit = AV_CH_TOP_BACK_RIGHT;
+            break;
+        default:
+            return 0;
+        }
+        if (bit <= last) return 0;
+        last = bit;
+        mask |= bit;
+    }
+    return mask;
+}
+array speaker_list(ooa_array list) {
+    array result;
+    auto data = static_cast<const unsigned char *>(list.data);
+    for (uint32_t i = 0; i < list.count; ++i)
+        result.push_back(speaker(*reinterpret_cast<const ooa_speaker *>(data + size_t(i) * list.stride)));
+    return result;
+}
+static value slot(const ooa_slot &s) {
+    return object{{"kind", s.kind},
+                  {"bed_instance", s.bed_instance},
+                  {"bed_role", s.bed_role},
+                  {"isf_format", s.isf_format},
+                  {"isf_ring", s.isf_ring},
+                  {"isf_number", s.isf_number},
+                  {"dynamic_ordinal", s.dynamic_ordinal}};
+}
+object configuration(const ooa_stream_config &c, uint64_t accepted_epoch) {
+    array slots;
+    for (uint32_t i = 0; i < c.slot_count; ++i)
+        slots.push_back(slot(c.slots[i]));
+    return {{"type", "configuration"},
+            {"slots", std::move(slots)},
+            {"id", c.config_id},
+            {"epoch", accepted_epoch},
+            {"au", c.access_unit},
+            {"source_byte", c.source_byte_offset},
+            {"start_sample", c.start_sample},
+            {"sample_rate", c.sample_rate},
+            {"presentation_source_id", c.presentation_source_id},
+            {"profile", c.profile},
+            {"presentation_id", c.presentation_id},
+            {"downmix_config", known(c.downmix_known, c.downmix_config)},
+            {"signal_profile", known(c.signal_profile_known, c.signal_profile)},
+            {"max_block_samples", c.max_block_samples},
+            {"signals", c.signal_count},
+            {"elements", c.element_count},
+            {"speakers", speaker_list(c.speakers)},
+            {"pts", timestamp(c.pts)},
+            {"delay_samples", c.delay_samples},
+            {"tail_samples", c.tail_samples}};
+}
+namespace {
+value number(double x) {
+    if (std::isfinite(x)) return value(x);
+    return value(std::isnan(x) ? "nan" : (x < 0 ? "-inf" : "+inf"));
+}
+value property(ooa_value v) {
+    return object{{"origin", v.origin}, {"value", v.present ? number(v.value) : value(nullptr)}};
+}
+value vec(ooa_vec3 v) {
+    return array{v.x, v.y, v.z};
+}
+value endpoint(ooa_endpoint e) {
+    return object{{"position", vec(e.position)}, {"gain", number(e.gain)}};
+}
+value ints(const int32_t (&v)[3]) {
+    return array{v[0], v[1], v[2]};
+}
+value state(const ooa_oamd_state *p) {
+    if (!p) return nullptr;
+    const auto &s = *p;
+    return object{{"active", bool(s.active)},
+                  {"basic_mode", s.basic_mode},
+                  {"render_mode", s.render_mode},
+                  {"basic_mask", known(s.basic_mask_known, s.basic_mask)},
+                  {"render_mask", known(s.render_mask_known, s.render_mask)},
+                  {"gain_previous_object", bool(s.gain_previous_object)},
+                  {"divergence_reused", bool(s.divergence_reused)},
+                  {"gain_db", property(s.gain_db)},
+                  {"priority", property(s.priority)},
+                  {"divergence", property(s.divergence)},
+                  {"divergence_temporal", property(s.divergence_temporal)},
+                  {"temporal_candidate_known", bool(s.temporal_candidate_known)},
+                  {"snap", property(s.snap)},
+                  {"position", s.position_known ? vec(s.position) : value(nullptr)},
+                  {"position_origin", s.position_origin},
+                  {"differential", bool(s.differential)},
+                  {"coarse", ints(s.coarse)},
+                  {"distance_factor", property(s.distance_factor)},
+                  {"delta", s.delta_known ? ints(s.delta) : value(nullptr)},
+                  {"delta_distance", property(s.delta_distance)},
+                  {"precision_fifths", s.precision_known ? ints(s.precision_fifths) : value(nullptr)},
+                  {"base_coarse", s.base_known ? ints(s.base_coarse) : value(nullptr)},
+                  {"base_origin", s.base_origin},
+                  {"base_differential", bool(s.base_differential)},
+                  {"base_distance", property(s.base_distance)},
+                  {"zones", s.zones_known ? value(array{s.horizontal_zone, s.elevation_zone}) : value(nullptr)},
+                  {"zones_origin", s.zones_origin},
+                  {"size", s.size_known ? vec(s.size) : value(nullptr)},
+                  {"size_origin", s.size_origin},
+                  {"screen", s.screen_known ? value(object{{"referenced", bool(s.screen_referenced)},
+                                                           {"factor", s.screen_factor},
+                                                           {"depth_factor", s.depth_factor}})
+                                            : value(nullptr)},
+                  {"screen_origin", s.screen_origin},
+                  {"additional_bit_offset", s.additional_bit_offset},
+                  {"additional_bit_count", s.additional_bit_count}};
+}
+std::string hex_bytes(const uint8_t *bytes, uint64_t count) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string result;
+    if (count > result.max_size() / 2) throw std::length_error("metadata byte length exceeds string capacity");
+    result.reserve(static_cast<size_t>(count) * 2);
+    for (size_t i = 0; i < count; ++i) {
+        result += digits[bytes[i] >> 4];
+        result += digits[bytes[i] & 15];
+    }
+    return result;
+}
+} // namespace
+object frame_metadata(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_info &f,
+                      std::vector<Plane> &planes) {
+    array signals, elements, updates, sources, controls, blobs, gains;
+    for (uint32_t i = 0; i < f.signal_count; ++i) {
+        auto s = sized<ooa_signal_view>();
+        require(api.frame_signal(frame, i, &s), "frame_signal");
+        signals.emplace_back(s.signal_id);
+        planes.push_back({s.samples, s.sample_stride});
+        if (s.sample_count != f.sample_count) throw std::runtime_error("inconsistent PCM plane extent");
+    }
+    for (uint32_t i = 0; i < f.element_count; ++i) {
+        auto e = sized<ooa_element_view>();
+        require(api.frame_element(frame, i, &e), "frame_element");
+        array ids;
+        for (uint32_t j = 0; j < e.signal_count; ++j)
+            ids.emplace_back(e.signal_ids[j]);
+        elements.push_back(object{{"id", e.element_id},
+                                  {"kind", e.kind},
+                                  {"signals", std::move(ids)},
+                                  {"speakers", speaker_list(e.speakers)},
+                                  {"surround_side_pair", bool(e.surround_side_pair)},
+                                  {"bed_instance", e.bed_instance},
+                                  {"bed_role", e.bed_role},
+                                  {"isf_format", e.isf_format},
+                                  {"isf_ring", e.isf_ring},
+                                  {"isf_number", e.isf_number},
+                                  {"dynamic_ordinal", e.dynamic_ordinal},
+                                  {"lfe_bypass", bool(e.lfe_bypass)},
+                                  {"joc_row", e.joc_row}});
+    }
+    for (uint32_t i = 0; i < f.update_count; ++i) {
+        auto u = sized<ooa_update_view>();
+        require(api.frame_update(frame, i, &u), "frame_update");
+        object update{{"element_id", u.element_id},
+                      {"kind", u.kind},
+                      {"activation", u.activation},
+                      {"begin_sample", known(u.absolute_time_known, u.begin_sample)},
+                      {"end_sample", known(u.absolute_time_known, u.end_sample)}};
+        if (u.kind == OOA_OAMD_NATIVE) {
+            update["slot"] = u.slot_known ? slot(u.slot) : value(nullptr);
+            update["source_index"] = u.source_index;
+            update["native_element_index"] = u.native_element_index;
+            update["native_update_index"] = u.native_update_index;
+            update["slot_index"] = u.slot_index;
+            update["block_offset_factor"] = u.block_offset_factor;
+            update["payload_sample_offset"] = u.payload_sample_offset;
+            update["ramp_samples"] = u.ramp_samples;
+            update["native"] = state(u.native_state);
+            update["effective"] = state(u.effective_state);
+        } else if (u.kind == OOA_PHYSICAL_LINEAR || u.kind == OOA_ADM_POLAR) {
+            update["first"] = endpoint(u.first);
+            update["last"] = endpoint(u.last);
+        }
+        updates.emplace_back(std::move(update));
+    }
+    for (uint32_t i = 0; i < f.blob_count; ++i) {
+        auto b = sized<ooa_blob_view>();
+        require(api.frame_blob(frame, i, &b), "frame_blob");
+        blobs.push_back(object{{"namespace", b.format_namespace},
+                               {"version", b.version},
+                               {"payload_id", b.payload_id},
+                               {"au", b.access_unit},
+                               {"source_byte", b.source_byte_offset},
+                               {"source_bit", b.source_bit_offset},
+                               {"bits", b.bit_count},
+                               {"word_swapped", bool(b.word_swapped)},
+                               {"hex", hex_bytes(b.bytes, b.byte_count)}});
+    }
+    for (uint32_t i = 0; i < f.source_count; ++i) {
+        auto s = sized<ooa_source_view>();
+        require(api.frame_source(frame, i, &s), "frame_source");
+        array issues;
+        for (uint32_t j = 0; j < s.issue_count; ++j) {
+            auto issue = sized<ooa_issue_view>();
+            require(api.frame_issue(frame, i, j, &issue), "frame_issue");
+            issues.push_back(object{{"issue", issue.issue}, {"payload_bit", issue.payload_bit}});
+        }
+        sources.push_back(
+            object{{"au", s.access_unit},
+                   {"source_byte", s.source_byte_offset},
+                   {"source_bit", s.source_bit_offset},
+                   {"applies_at", known(s.applies_at_known, s.applies_at)},
+                   {"coverage_end", known(s.coverage_end_known, s.coverage_end)},
+                   {"word_swapped", bool(s.word_swapped)},
+                   {"audio_owner", bool(s.audio_owner)},
+                   {"intersects_frame", bool(s.intersects_frame)},
+                   {"prior_unknown_coverage", bool(s.prior_unknown_coverage)},
+                   {"object_count", s.object_count},
+                   {"dynamic_count", s.dynamic_count},
+                   {"distribute_bed_channels", bool(s.distribute_bed_channels)},
+                   {"alternate_ids_present", bool(s.alternate_ids_present)},
+                   {"emdf", object{{"sample_offset", known(s.sample_offset_known, s.sample_offset)},
+                                   {"duration", known(s.duration_known, s.duration)},
+                                   {"group_id", known(s.group_id_known, s.group_id)},
+                                   {"codec_data", known(s.codec_data_known, s.codec_data)},
+                                   {"discard_unknown", bool(s.discard_unknown)},
+                                   {"frame_aligned", known(s.frame_aligned_known, bool(s.frame_aligned))},
+                                   {"create_duplicate", bool(s.create_duplicate)},
+                                   {"remove_duplicate", bool(s.remove_duplicate)},
+                                   {"priority", known(s.priority_known, s.priority)},
+                                   {"proc_allowed", known(s.proc_allowed_known, s.proc_allowed)}}},
+                   {"content_description", s.content_description},
+                   {"dynamic_only", bool(s.dynamic_only)},
+                   {"lfe_present", bool(s.lfe_present)},
+                   {"isf_format", known(s.isf_format_known, s.isf_format)},
+                   {"reserved_bit_offset", s.reserved_bit_offset},
+                   {"reserved_bit_count", s.reserved_bit_count},
+                   {"hex", hex_bytes(s.payload, s.payload_bytes)},
+                   {"issues", std::move(issues)}});
+    }
+    for (uint32_t i = 0; i < f.control_count; ++i) {
+        auto c = sized<ooa_control_view>();
+        require(api.frame_control(frame, i, &c), "frame_control");
+        array trims, disabled;
+        for (uint32_t j = 0; j < c.trim_count; ++j) {
+            auto t = c.trim_configs[j];
+            trims.push_back(object{{"mode", t.mode},
+                                   {"centre_db", property(t.centre_db)},
+                                   {"surround_db", property(t.surround_db)},
+                                   {"height_db", property(t.height_db)},
+                                   {"balance_top_bottom", property(t.balance_top_bottom)},
+                                   {"balance_listener", property(t.balance_listener)}});
+        }
+        for (uint32_t j = 0; j < c.disable_count; ++j)
+            disabled.emplace_back(bool(c.disable_for_object[j]));
+        controls.push_back(object{{"source_index", c.source_index},
+                                  {"native_element_index", c.native_element_index},
+                                  {"id", c.id},
+                                  {"alternate_id", c.alternate_id},
+                                  {"discard_unknown", bool(c.discard_unknown)},
+                                  {"body_bit_offset", c.body_bit_offset},
+                                  {"body_bit_count", c.body_bit_count},
+                                  {"trim_present", bool(c.trim_present)},
+                                  {"warp_mode", c.warp_mode},
+                                  {"trim_mode", c.trim_mode},
+                                  {"trim_reserved", c.trim_reserved},
+                                  {"trims", std::move(trims)},
+                                  {"disable_for_object", std::move(disabled)}});
+    }
+    for (uint32_t i = 0; i < f.gain_count; ++i) {
+        auto g = sized<ooa_gain_view>();
+        require(api.frame_gain(frame, i, &g), "frame_gain");
+        gains.push_back(object{{"kind", g.kind},
+                               {"applied", bool(g.applied)},
+                               {"policy", g.policy},
+                               {"linear", g.kind == OOA_GAIN_CLIP && !g.applied ? value(nullptr) : number(g.linear)},
+                               {"parameter", known(g.parameter_known, g.parameter)},
+                               {"raw_x", g.raw_x},
+                               {"raw_y", g.raw_y},
+                               {"start_linear", known(g.ramp_known, g.start_linear)},
+                               {"begin_sample", known(g.ramp_known, g.begin_sample)},
+                               {"end_sample", known(g.ramp_known, g.end_sample)}});
+    }
+    return {{"type", "frame"},
+            {"epoch", f.epoch},
+            {"start_sample", f.start_sample},
+            {"sample_count", f.sample_count},
+            {"sample_rate", f.sample_rate},
+            {"codec_valid", valid_range(f.codec_valid)},
+            {"profile", f.profile},
+            {"intent", f.intent},
+            {"presentation_source_id", f.presentation_source_id},
+            {"au", known(f.source_known, f.access_unit)},
+            {"source_byte", known(f.source_known, f.source_byte_offset)},
+            {"pts", timestamp(f.pts)},
+            {"dts", timestamp(f.dts)},
+            {"source_pts", timestamp(f.source_pts)},
+            {"sequence", f.sequence},
+            {"config", f.config_id},
+            {"presentation_id", f.presentation_id},
+            {"carrier_status", f.carrier_status},
+            {"strict_wrapper", bool(f.strict_wrapper)},
+            {"carrier_timing", known(f.carrier_timing_known, f.carrier_timing)},
+            {"downmix_config", known(f.downmix_known, f.downmix_config)},
+            {"signal_profile", f.scene_bound ? value(f.signal_profile) : value(nullptr)},
+            {"filter_tail", bool(f.filter_tail)},
+            {"delay_samples", f.delay_samples},
+            {"tail_samples", f.tail_samples},
+            {"base_decoded", bool(f.base_decoded)},
+            {"inspect_joc_source", payload_location(f.inspect_joc_source)},
+            {"inspect_oamd_source", payload_location(f.inspect_oamd_source)},
+            {"joc_error", known(f.joc_error_known, f.joc_error)},
+            {"oamd_error", known(f.oamd_error_known, f.oamd_error)},
+            {"joc_decoded", bool(f.joc_decoded)},
+            {"oamd_decoded", bool(f.oamd_decoded)},
+            {"signals_reconstructed", bool(f.signals_reconstructed)},
+            {"scene_bound", bool(f.scene_bound)},
+            {"signal_ids", std::move(signals)},
+            {"elements", std::move(elements)},
+            {"updates", std::move(updates)},
+            {"blobs", std::move(blobs)},
+            {"sources", std::move(sources)},
+            {"controls", std::move(controls)},
+            {"gains", std::move(gains)}};
+}
+object diagnostic(const ooa_diagnostic &d) {
+    return {{"type", "diagnostic"},
+            {"status", d.status},
+            {"stage", d.stage},
+            {"backend", d.backend_known ? value(object{{"stage", d.backend_stage},
+                                                       {"status", d.backend_status},
+                                                       {"detail", d.backend_detail}})
+                                        : value(nullptr)},
+            {"detail", d.detail},
+            {"epoch", d.epoch},
+            {"byte", known(d.byte_known, d.source_byte_offset)},
+            {"bit", known(d.bit_known, d.source_bit_offset)},
+            {"au", known(d.au_known, d.access_unit)},
+            {"sample", known(d.sample_known, d.sample)},
+            {"message", d.message ? d.message : ""},
+            {"element", known(d.element_known, d.element_index)},
+            {"slot", known(d.slot_known, d.slot_index)},
+            {"issue_bit", known(d.issue_known, d.issue_bit)},
+            {"native_issue", known(d.issue_known, d.native_issue)},
+            {"origin", known(d.origin_known, d.property_origin)}};
+}
+} // namespace cli

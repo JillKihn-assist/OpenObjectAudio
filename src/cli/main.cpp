@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "metadata.hpp"
+#include <boost/program_options.hpp>
+extern "C" {
+#include <libavutil/intreadwrite.h>
+}
+#include <algorithm>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <optional>
+
+namespace cli {
+namespace fs = std::filesystem;
+namespace po = boost::program_options;
+using json::object;
+using json::value;
+
+struct Options {
+    std::string command, input, output, target;
+    bool scene{}, base{}, overwrite{};
+};
+const std::map<std::string, std::pair<uint32_t, unsigned>> targets{
+    {"2.0", {OOA_STEREO, 2}},           {"5.1", {OOA_5_1, 6}},
+    {"5.1.2", {OOA_5_1_2_TOP_SIDE, 8}}, {"5.1.2-top-front", {OOA_5_1_2_TOP_FRONT, 8}},
+    {"5.1.4", {OOA_5_1_4, 10}},         {"7.1", {OOA_7_1, 8}},
+    {"7.1.2", {OOA_7_1_2_TOP_SIDE, 10}}};
+
+void usage() {
+    std::cout << "ooa capabilities\n"
+                 "ooa inspect INPUT [--output REPORT.jsonl] [--overwrite]\n"
+                 "ooa decode INPUT (--base | --scene) --output FILE.wav [--overwrite]\n"
+                 "ooa render INPUT --target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2} "
+                 "[--base] --output FILE.wav [--overwrite]\n";
+}
+Options parse(int argc, char **argv) {
+    Options o;
+    o.command = argv[1];
+    const auto inspect = o.command == "inspect", decode = o.command == "decode", render = o.command == "render";
+    if (!inspect && !decode && !render && o.command != "capabilities") throw po::error("unknown command");
+    po::options_description flags("Options");
+    if (inspect || decode || render) {
+        flags.add_options()("input", po::value(&o.input)->required(), "local AC-3/E-AC-3 input")(
+            "output,o", po::value(&o.output), "output path")("overwrite", po::bool_switch(&o.overwrite),
+                                                             "replace existing output");
+    }
+    if (decode || render) flags.add_options()("base", po::bool_switch(&o.base), "decode base channels");
+    if (decode) flags.add_options()("scene", po::bool_switch(&o.scene), "reconstruct complete scene");
+    if (render) flags.add_options()("target", po::value(&o.target)->required(), "target layout");
+    po::positional_options_description position;
+    if (inspect || decode || render) position.add("input", 1);
+    po::variables_map vars;
+    po::store(po::command_line_parser(argc - 1, argv + 1)
+                  .options(flags)
+                  .positional(position)
+                  .style(po::command_line_style::default_style & ~po::command_line_style::allow_guessing)
+                  .run(),
+              vars);
+    po::notify(vars);
+    if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
+    if ((decode || render) && o.output.empty()) throw po::error("--output is required");
+    if (render && !targets.contains(o.target)) throw po::error("unknown target layout");
+    return o;
+}
+void emit(std::ostream &out, object row) {
+    out << json::serialize(row) << '\n';
+    if (!out) throw std::runtime_error("metadata write failed");
+}
+void capabilities(const ooa_api_v1 &api) {
+    static const char *names[] = {"decode", "joc", "scene_render", "oamd_render", "isf", "realtime"};
+    object features;
+    value native_profile;
+    std::string version;
+    for (uint32_t i = 0; i < std::size(names); ++i) {
+        auto query = sized<ooa_capability_query>();
+        query.feature = i;
+        auto info = sized<ooa_capability_info>();
+        require(api.query_capability(&query, &info), "query_capability");
+        features[names[i]] = bool(info.supported);
+        version = info.library_version;
+        if (info.native_render_profile_known) native_profile = info.native_render_profile;
+    }
+    emit(std::cout, {{"type", "capabilities"},
+                     {"abi_major", api.abi_major},
+                     {"abi_minor", api.abi_minor},
+                     {"library_version", version},
+                     {"native_render_profile", std::move(native_profile)},
+                     {"features", features}});
+}
+ooa_time media_time(int64_t ticks, AVRational tb) {
+    return {ticks, {tb.num, tb.den}, ticks != AV_NOPTS_VALUE, 0};
+}
+struct Interval {
+    int64_t begin, end;
+};
+// Cuts stay on the source clock through decoder delay and output frame splitting.
+class ContainerCuts {
+  public:
+    int64_t add(const AVStream &stream, const AVPacket &packet, bool mov, int64_t sample_count,
+                uint64_t leading, uint64_t trailing) {
+        if (next_ > INT64_MAX - sample_count) throw std::runtime_error("container sample clock overflow");
+        remaining_skip_ = std::max(leading, remaining_skip_);
+        int64_t begin = std::min<uint64_t>(sample_count, remaining_skip_);
+        remaining_skip_ -= begin;
+        if (trailing > static_cast<uint64_t>(sample_count)) throw std::runtime_error("discard padding reaches an earlier container packet");
+        int64_t end = sample_count - static_cast<int64_t>(trailing);
+        const auto rate = stream.codecpar->sample_rate;
+        if (mov && rate > 0) {
+            const auto delta = [&](int64_t ticks) {
+                // Only offsets inside this AU affect its intersection.
+                if (ticks <= 0) return int64_t{0};
+                if (av_compare_ts(ticks, stream.time_base, sample_count, AVRational{1, rate}) >= 0) return sample_count;
+                return av_rescale_q_rnd(ticks, stream.time_base, {1, rate}, AV_ROUND_UP);
+            };
+            if (packet.duration > 0) end = std::min(end, delta(packet.duration));
+            if (stream.start_time != AV_NOPTS_VALUE && packet.pts != AV_NOPTS_VALUE) {
+                const auto start = av_sat_sub64(stream.start_time, packet.pts);
+                begin = std::max(begin, delta(start));
+                if (stream.duration > 0) end = std::min(end, delta(av_sat_add64(start, stream.duration)));
+            }
+        }
+        if (!(packet.flags & AV_PKT_FLAG_DISCARD) && begin < end) {
+            if (!spans_.empty() && spans_.back().end == next_ + begin)
+                spans_.back().end = next_ + end;
+            else
+                spans_.push_back({next_ + begin, next_ + end});
+        }
+        const auto first = next_;
+        next_ += sample_count;
+        return first;
+    }
+    template <class F> void intersect(int64_t begin, int64_t end, F visit) const {
+        auto it =
+            std::lower_bound(spans_.begin(), spans_.end(), begin, [](auto s, auto n) { return s.end <= n; });
+        for (; it != spans_.end() && it->begin < end; ++it)
+            visit(std::max(begin, it->begin), std::min(end, it->end));
+    }
+
+  private:
+    std::vector<Interval> spans_;
+    int64_t next_{};
+    uint64_t remaining_skip_{};
+};
+
+class Consumer {
+  public:
+    Consumer(const ooa_api_v1 &api, const Options &options)
+        : api_(api), options_(options), input_(options.input), renderer_(nullptr, api.renderer_destroy),
+          decoder_(nullptr, api.decoder_destroy) {
+        inspect_ = options.command == "inspect";
+        render_ = options.command == "render";
+        if (!options.output.empty()) {
+            outputs_ = std::make_unique<Outputs>(options.output, options.overwrite);
+            const auto path = inspect_ ? options.output : options.output + ".jsonl";
+            file_.exceptions(std::ios::badbit | std::ios::failbit);
+            file_.open(stage(path));
+            report_ = &file_;
+        }
+        auto cfg = sized<ooa_decoder_config>();
+        cfg.epoch = epoch_;
+        cfg.intent = inspect_ ? OOA_INSPECT : (options.base ? OOA_BASE_AUDIO : OOA_COMPLETE_SCENE);
+        cfg.input_mode = input_.mov() ? OOA_ACCESS_UNIT : OOA_BYTE_STREAM;
+        cfg.clip_policy = OOA_CLIP_ENCODED_DOWNMIX;
+        ooa_decoder *decoder = nullptr;
+        require(api_.decoder_create(&cfg, &decoder), "decoder_create");
+        decoder_.reset(decoder);
+        const auto &s = input_.stream();
+        emit(*report_,
+             {{"type", "input"},
+              {"format", input_.format()},
+              {"stream", s.index},
+              {"intent", cfg.intent},
+              {"mode", cfg.input_mode},
+              {"byte_coordinates",
+               input_.raw() || input_.mov() ? "file_or_elementary_if_unavailable" : "elementary"},
+              {"time_base", json::array{s.time_base.num, s.time_base.den}},
+              {"start", input_.raw() ? value(nullptr) : timestamp(media_time(s.start_time, s.time_base))},
+              {"duration", input_.raw() ? value(nullptr) : timestamp(media_time(s.duration, s.time_base))},
+              {"initial_padding", s.codecpar->initial_padding},
+              {"trailing_padding", s.codecpar->trailing_padding},
+              {"author_content_extent", "unknown"},
+              {"export_extent",
+               input_.raw() ? "decoded_including_filter_preroll_and_tail" : "container_packet_intersections"}});
+    }
+
+    void run() {
+        auto packet = make_packet();
+        PacketSamples samples;
+        while (input_.read(packet.get(), samples))
+            push(*packet, samples);
+        fail(api_.decoder_finish(decoder_.get()), false, "decoder_finish");
+        if (receive() != OOA_END) throw std::runtime_error("decoder requested input after finish");
+        finish_segment();
+        if (frames_ == 0) throw std::runtime_error("input produced no frames");
+        emit(*report_, {{"type", "end"},
+                        {"frames", frames_},
+                        {"packets", packets_},
+                        {"segments", segments_},
+                        {"exported_samples", exported_}});
+        if (outputs_) {
+            file_.close();
+            outputs_->publish();
+        }
+    }
+
+  private:
+    const ooa_api_v1 &api_;
+    const Options &options_;
+    InputFile input_;
+    std::unique_ptr<ooa_renderer, decltype(ooa_api_v1::renderer_destroy)> renderer_;
+    std::unique_ptr<ooa_decoder, decltype(ooa_api_v1::decoder_destroy)> decoder_;
+    std::unique_ptr<Outputs> outputs_;
+    std::ofstream file_;
+    std::ostream *report_{&std::cout};
+    std::unique_ptr<WaveFile> wave_;
+    ContainerCuts cuts_;
+    uint64_t epoch_{1}, config_{}, packets_{}, frames_{}, segments_{}, exported_{}, elementary_{};
+    fs::path segment_;
+    bool inspect_{}, render_{};
+    json::array speakers_;
+    std::vector<uint32_t> roles_;
+
+    fs::path stage(const fs::path &path) {
+        if (fs::exists(path) && fs::equivalent(path, options_.input))
+            throw std::runtime_error("output aliases input");
+        return outputs_->stage(path);
+    }
+    void fail(ooa_status status, bool renderer, const char *name) {
+        if (status == OOA_OK) return;
+        auto d = sized<ooa_diagnostic>();
+        auto result = renderer ? api_.renderer_diagnostic(renderer_.get(), &d)
+                               : api_.decoder_diagnostic(decoder_.get(), &d);
+        if (result == OOA_OK) {
+            auto row = diagnostic(d);
+            row["operation"] = name;
+            emit(std::cerr, std::move(row));
+        }
+        require(status, name);
+    }
+    void finish_segment() {
+        if (renderer_) {
+            auto result = sized<ooa_render_result>();
+            auto status = api_.renderer_drain(renderer_.get(), &result);
+            if (status != OOA_END) fail(status, true, "renderer_drain");
+            renderer_.reset();
+        }
+        if (wave_) {
+            wave_->close();
+            emit(*report_, {{"type", "segment_end"},
+                            {"file", segment_.filename().string()},
+                            {"samples", wave_->samples()}});
+            wave_.reset();
+        }
+    }
+    void configure() {
+        auto c = sized<ooa_stream_config>();
+        fail(api_.decoder_pending_config(decoder_.get(), &c), false, "decoder_pending_config");
+        finish_segment();
+        if (config_) ++epoch_;
+        config_ = c.config_id;
+        auto accepted = configuration(c, epoch_);
+        speakers_ = speaker_list(c.speakers);
+        roles_.clear();
+        if (render_) {
+            auto rc = sized<ooa_render_config>();
+            rc.epoch = epoch_;
+            rc.profile = c.profile;
+            rc.sample_rate = c.sample_rate;
+            rc.layout = targets.at(options_.target).first;
+            ooa_renderer *r = nullptr;
+            require(api_.renderer_create(&rc, &r), "renderer_create");
+            renderer_.reset(r);
+            speakers_.clear();
+            for (uint32_t i = 0; i < targets.at(options_.target).second; ++i) {
+                auto v = sized<ooa_speaker_view>();
+                fail(api_.renderer_speaker(r, i, &v), true, "renderer_speaker");
+                speakers_.push_back(speaker(v.speaker));
+                roles_.push_back(v.speaker.role);
+            }
+        } else if (options_.base) {
+            for (auto &s : speakers_)
+                roles_.push_back(static_cast<uint32_t>(s.as_object().at("role").to_number<uint64_t>()));
+        } else
+            speakers_.clear();
+        fail(api_.decoder_accept_config(decoder_.get(), config_, epoch_), false, "decoder_accept_config");
+        emit(*report_, std::move(accepted));
+    }
+    ooa_status receive() {
+        for (;;) {
+            ooa_frame *raw = nullptr;
+            auto status = api_.decoder_receive(decoder_.get(), &raw);
+            if (status == OOA_NEED_INPUT || status == OOA_END) return status;
+            if (status == OOA_CONFIG_CHANGED) {
+                configure();
+                continue;
+            }
+            fail(status, false, "decoder_receive");
+            std::unique_ptr<ooa_frame, decltype(api_.frame_release)> frame(raw, api_.frame_release);
+            output(frame.get());
+        }
+    }
+    void push(const AVPacket &p, const PacketSamples &samples) {
+        const auto &s = input_.stream();
+        auto pts = media_time(p.pts, s.time_base), dts = media_time(p.dts, s.time_base);
+        size_t size = 0;
+        const auto *skip = av_packet_get_side_data(&p, AV_PKT_DATA_SKIP_SAMPLES, &size);
+        if (skip && size < 10) throw std::runtime_error("truncated packet trim side data");
+        const uint64_t leading = skip ? AV_RL32(skip) : 0, trailing = skip ? AV_RL32(skip + 4) : 0;
+        value sample_begin;
+        if (!input_.raw()) {
+            if (!samples.first_primary && (pts.valid || dts.valid || leading || trailing))
+                throw std::runtime_error("timed container packet has no primary frame start");
+            sample_begin = cuts_.add(s, p, input_.mov(), samples.count, leading, trailing);
+        }
+        const bool file_offset = (input_.raw() || input_.mov()) && p.pos >= 0;
+        const bool payload_position = file_offset || (p.pos >= 0 && std::string_view(input_.format()) == "wav");
+        emit(*report_, {{"type", "packet"},
+                        {"index", packets_++},
+                        {"bytes", p.size},
+                        {"file_position", p.pos >= 0 ? value(p.pos) : value(nullptr)},
+                        {"elementary_offset", elementary_},
+                        {"source_offset_is_file", file_offset},
+                        {"file_position_is_payload", payload_position},
+                        {"start_sample", sample_begin},
+                        {"sample_count", input_.raw() ? value(nullptr) : value(samples.count)},
+                        {"pts", timestamp(pts)},
+                        {"dts", timestamp(dts)},
+                        {"duration_ticks", p.duration > 0 ? value(p.duration) : value(nullptr)},
+                        {"discard", bool(p.flags & AV_PKT_FLAG_DISCARD)},
+                        {"skip_samples", leading},
+                        {"discard_padding", trailing}});
+        uint64_t offset = 0;
+        while (offset < static_cast<unsigned>(p.size)) {
+            auto in = sized<ooa_input>();
+            in.epoch = epoch_;
+            in.bytes = p.data + offset;
+            in.byte_count = p.size - offset;
+            in.offset_known = 1;
+            in.source_byte_offset = (file_offset ? uint64_t(p.pos) : elementary_) + offset;
+            if (samples.first_primary && offset < *samples.first_primary)
+                in.byte_count = *samples.first_primary - offset;
+            if (samples.first_primary == offset) {
+                in.pts = pts;
+                in.dts = dts;
+            }
+            uint64_t consumed = 0;
+            auto status = api_.decoder_push(decoder_.get(), &in, &consumed);
+            if (status != OOA_NEED_OUTPUT && status != OOA_NEED_INPUT) fail(status, false, "decoder_push");
+            if (consumed > in.byte_count || (!consumed && status != OOA_NEED_OUTPUT))
+                throw std::runtime_error("decoder consumed invalid byte count");
+            offset += consumed;
+            receive();
+        }
+        elementary_ += static_cast<unsigned>(p.size);
+    }
+    void output(const ooa_frame *frame) {
+        auto info = sized<ooa_frame_info>();
+        require(api_.frame_info(frame, &info), "frame_info");
+        std::vector<Plane> planes;
+        auto row = frame_metadata(api_, frame, info, planes);
+        ++frames_;
+        if (inspect_) {
+            emit(*report_, std::move(row));
+            return;
+        }
+        auto start = info.start_sample;
+        auto count = info.sample_count;
+        auto valid = info.codec_valid;
+        std::vector<std::vector<float>> storage;
+        if (render_) {
+            storage.resize(roles_.size(), std::vector<float>(count));
+            std::vector<float *> outputs;
+            for (auto &channel : storage)
+                outputs.push_back(channel.data());
+            auto b = sized<ooa_audio_buffer>();
+            b.channel_count = static_cast<uint32_t>(outputs.size());
+            b.planes = outputs.data();
+            b.frame_capacity = count;
+            auto rr = sized<ooa_render_result>();
+            fail(api_.renderer_process(renderer_.get(), frame, &b, &rr), true, "renderer_process");
+            start = rr.start_sample;
+            count = rr.output_frames;
+            valid = rr.codec_valid;
+            planes.clear();
+            for (auto p : outputs)
+                planes.push_back({p, 1});
+            row["render"] = object{{"start_sample", start},
+                                   {"output_frames", count},
+                                   {"codec_valid", valid_range(valid)},
+                                   {"delay_samples", rr.delay_samples},
+                                   {"filter_tail", bool(rr.filter_tail)}};
+        }
+        if (!wave_) {
+            segment_ = options_.output;
+            if (segments_++)
+                segment_ = segment_.parent_path() / (segment_.stem().string() + ".config-" +
+                                                     std::to_string(config_) + segment_.extension().string());
+            const auto mask = ordered_mask(roles_);
+            wave_ = std::make_unique<WaveFile>(stage(segment_), info.sample_rate,
+                                               static_cast<int>(planes.size()), mask);
+            emit(*report_, {{"type", "segment"},
+                            {"config", config_},
+                            {"file", segment_.filename().string()},
+                            {"channels", planes.size()},
+                            {"rate", info.sample_rate},
+                            {"wave_mask", planes.size() > 2 || info.sample_rate > 48000 ? mask : 0},
+                            {"speakers", speakers_},
+                            {"signal_ids", render_ ? value(nullptr) : row.at("signal_ids")},
+                            {"target", render_ ? value(options_.target) : value(nullptr)}});
+        }
+        json::array slices;
+        const auto write = [&](int64_t begin, int64_t end) {
+            if (begin >= end) return;
+            auto length = static_cast<uint32_t>(end - begin);
+            slices.push_back(
+                object{{"source_sample", begin}, {"output_sample", wave_->samples()}, {"samples", length}});
+            wave_->append(planes, static_cast<uint32_t>(begin - start), length);
+            exported_ += length;
+        };
+        if (input_.raw())
+            write(start, start + count);
+        else
+            cuts_.intersect(start + (valid.begin_known ? valid.begin : 0),
+                            start + (valid.end_known ? valid.end : count), write);
+        row["written"] = std::move(slices);
+        emit(*report_, std::move(row));
+    }
+};
+} // namespace cli
+int main(int argc, char **argv) {
+    using namespace cli;
+    if (argc < 2 || std::string_view(argv[1]) == "--help" ||
+        (argc == 3 && std::string_view(argv[2]) == "--help")) {
+        usage();
+        return argc < 2 ? 2 : 0;
+    }
+    try {
+        auto options = parse(argc, argv);
+        ooa_api_v1 api{};
+        require(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
+        if (options.command == "capabilities")
+            capabilities(api);
+        else
+            Consumer(api, options).run();
+        return 0;
+    } catch (const boost::program_options::error &e) {
+        std::cerr << e.what() << '\n';
+        return 2;
+    } catch (const std::exception &e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

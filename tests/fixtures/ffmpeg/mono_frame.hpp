@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <span>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -126,6 +128,38 @@ inline Frame mono_frame(int blocks, bool skip_fields, bool aux, bool dependent =
     }
     update_crc(frame.bytes);
     return frame;
+}
+
+// Default OAMD with two dynamic slots and a cfg0 two-row JOC parameter set in EMDF group two.
+inline constexpr std::array<std::uint8_t, 42> two_slot_emdf{
+        0x58,0x38,0x00,0x26,0x1a,0xcc,0x80,0x20,0x00,0xf0,0x18,0x23,0x60,0x00,
+        0x28,0xe9,0x02,0xc0,0x20,0x4a,0x52,0x16,0x01,0x00,0x03,0x8c,0x80,0x20,
+        0x00,0x90,0x04,0x40,0x00,0x10,0x10,0x15,0xc0,0x54,0x00,0x14,0x00,0x00};
+
+inline void put_auxiliary_data(std::vector<uint8_t>& frame, std::span<const uint8_t> container) {
+    const int footer = static_cast<int>(frame.size()) * 8 - 32;
+    for (std::size_t i = 0; i < container.size(); ++i)
+        write(frame, footer - 8 * static_cast<int>(container.size() - i), 8, container[i]);
+    write(frame, footer, 14, container.size() * 8);
+    write(frame, footer + 14, 1, 1);
+    update_crc(frame);
+}
+
+inline std::vector<uint8_t> mono_with_joc_oamd() {
+    auto bytes = mono_frame(6, false, false).bytes;
+    put_auxiliary_data(bytes, two_slot_emdf);
+    return bytes;
+}
+
+// Authored 32 kbit/s mono AC-3 with six dither-only blocks, a 16-bit skip
+// field in block 2 and 13 auxiliary bits. Both CRC partitions are encoded.
+inline std::vector<uint8_t> ac3_mono() {
+    std::vector<uint8_t> bytes{
+        0x0b,0x77,0x66,0x20,0x00,0x40,0x2f,0x80,0x2b,0x01,0x9f,0x3e,0x7c,0xf9,
+        0xf3,0xe2,0x00,0x20,0x00,0x10,0x04,0x04,0x04,0x24,0x68,0x80,0x20,0x08};
+    bytes.resize(122);
+    bytes.insert(bytes.end(), {0x15,0x93,0x00,0x36,0x0f,0xce});
+    return bytes;
 }
 
 } // namespace eac3_fixture

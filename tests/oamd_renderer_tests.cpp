@@ -130,7 +130,7 @@ std::unique_ptr<OamdRenderer> renderer(SpeakerLayout layout,
 }
 
 void compare_planes(const JocBoundFrame& frame, SpeakerLayout canonical,
-                    const std::vector<double>& expected) {
+                    const std::vector<double>& expected, unsigned ramp_samples = 7) {
     auto target = canonical;
     std::ranges::reverse(target);
     const auto processor = renderer(target);
@@ -145,9 +145,81 @@ void compare_planes(const JocBoundFrame& frame, SpeakerLayout canonical,
         const auto ch = expected.size() - 1 - c;
         CHECK(audio.layout[c].role == canonical[ch].role && audio.planes[c].size() == pcm.size());
         for (unsigned i = 0; i < pcm.size(); ++i) {
-            const double ramp = std::clamp((static_cast<int>(i) - 576) / 8., 0., 1.);
+            const double ramp = std::clamp((static_cast<int>(i) - 576) / (1. + ramp_samples), 0., 1.);
             CHECK(std::abs(audio.planes[c][i] - pcm[i] * ramp * expected[ch]) < 2e-7);
         }
+    }
+}
+
+void target_warp() {
+    // The sole point is on the left wall at Y=15/62. Only the warp bit differs within each pair.
+    constexpr std::array points{"0108540004403e01004002", "0108540004403e01004022"};
+    constexpr std::array stereo_trim{"0108540004403e010046040a3fc0", "0108540004403e010046240a3fc0"};
+    constexpr auto five_one_family = [](Layout layout) {
+        return layout == Layout::surround_5_1 || layout == Layout::surround_5_1_2_top_side ||
+               layout == Layout::surround_5_1_4;
+    };
+    for (unsigned warp : {0u, 1u}) {
+        Stream stream;
+        stream.submit(decode(points[warp]));
+        const auto frame = stream.take(1536);
+        for (auto preset : presets) {
+            const auto layout = make_oamd_layout(preset);
+            const double y = warp && five_one_family(preset) ? 30. / 62 : 15. / 62;
+            const double angle = std::numbers::pi * y; // Side speaker at Y=0.5.
+            std::vector<double> gains;
+            for (const auto& speaker : layout) {
+                double gain = 0;
+                if (speaker.role == Role::front_left) gain = preset == Layout::stereo ? 1 : std::cos(angle);
+                if (speaker.role == Role::surround_left || speaker.role == Role::side_left)
+                    gain = std::sin(angle);
+                gains.push_back(gain);
+            }
+            compare_planes(*frame, layout, gains, 0);
+        }
+        CHECK(std::get<OamdTrim>(frame->updates.at(0).source->native.elements.at(1).data).warp_mode == warp);
+
+        Stream stereo;
+        stereo.submit(decode(stereo_trim[warp]));
+        const auto trimmed = stereo.take(1536);
+        // The two-speaker point gains alone cannot expose Y. The -6 dB surround trim can.
+        const double direct_trim = std::pow(10., -6 * (30. / 62) / 20);
+        compare_planes(*trimmed, make_oamd_layout(Layout::stereo), {direct_trim, 0}, 0);
+        const auto& trim = std::get<OamdTrim>(trimmed->audio_owner->native.elements.at(1).data);
+        CHECK(trim.warp_mode == warp && trim.configs.at(0).surround_db == -6.);
+    }
+
+    constexpr std::array beds{"121917c430000221084210842100200100", "121917c430000221084210842100201100"};
+    constexpr std::array isf{"0620214000110842010008", "0620214000110842010088"};
+    std::span<const OamdIsfMatrixView> matrices;
+#ifdef OOA_TEST_ISF_HEADER
+    matrices = etsi_ts103190::isf_matrices;
+#endif
+    for (const auto& pair : {beds, isf}) {
+        Stream off, on;
+        off.submit(decode(pair[0]));
+        on.submit(decode(pair[1]));
+        const auto a = off.take(1536), b = on.take(1536);
+        const bool needs_matrix = std::holds_alternative<OamdIsfSlot>(b->audio_owner->native.program.slots[0]);
+        for (auto preset : presets) {
+            auto layout = make_oamd_layout(preset);
+            std::ranges::reverse(layout);
+            auto setup =
+                OamdRenderer::create({layout, 48000, 7, screen, OamdColdStart::first_target, matrices});
+            CHECK(setup.renderer);
+            const auto result = setup.renderer->process(*b);
+            if (five_one_family(preset) || (needs_matrix && matrices.empty())) {
+                const auto expected = five_one_family(preset) ? Error::unsupported_warp : Error::missing_isf_matrix;
+                CHECK(result.error == expected && !result.audio && result.diagnostic);
+                CHECK(result.diagnostic->source == b->audio_owner && result.diagnostic->slot_index == 0);
+                continue;
+            }
+            setup.renderer->reset(7);
+            const auto plain = setup.renderer->process(*a);
+            CHECK(result.audio && plain.audio && result.audio->planes == plain.audio->planes);
+            CHECK(std::ranges::any_of(result.audio->planes.front(), [](float s) { return std::abs(s) > .01f; }));
+        }
+        CHECK(std::get<OamdTrim>(b->audio_owner->native.elements.at(1).data).warp_mode == 1);
     }
 }
 
@@ -880,6 +952,7 @@ int main() {
         official_isf_render();
 #endif
         spatial();
+        target_warp();
         routing();
         crossed_endpoint_pcm();
         adjacent_divergence_pcm();

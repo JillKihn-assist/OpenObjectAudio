@@ -35,7 +35,12 @@ JocCarrierTiming JocPayloadPair::signal_timing() const noexcept {
 JocPayloadSelection select_joc_payloads(const DecodedBaseFrame& frame) {
     std::size_t oamd_count = 0, joc_count = 0;
     bool earlier_oamd = false, earlier_joc = false;
-    std::optional<JocPayloadPair> pair;
+    JocPayloadSelection selected{};
+    auto record = [&](std::optional<JocCarrierPayload>& single, std::size_t& count,
+                      const EmdfPayload& p, std::size_t region) {
+        if (++count == 1) single = JocCarrierPayload{frame.scene, region, p};
+        else single.reset();
+    };
     for (std::size_t r = 0; r < frame.regions.size(); ++r) {
         const auto& region = frame.regions[r];
         const auto& blob = frame.scene->data().blobs[r];
@@ -47,14 +52,14 @@ JocPayloadSelection select_joc_payloads(const DecodedBaseFrame& frame) {
                 const auto id = container.payloads[p].id;
                 if (id == 11) {
                     if (owner) {
-                        ++oamd_count;
+                        record(selected.oamd, oamd_count, container.payloads[p], r);
                         oamd = p;
                     } else {
                         earlier_oamd = true;
                     }
                 } else if (id == 14) {
                     if (owner) {
-                        ++joc_count;
+                        record(selected.joc, joc_count, container.payloads[p], r);
                         joc = p;
                     } else {
                         earlier_joc = true;
@@ -62,27 +67,32 @@ JocPayloadSelection select_joc_payloads(const DecodedBaseFrame& frame) {
                 }
             }
             if (oamd && joc && oamd_count == 1 && joc_count == 1) {
-                pair = JocPayloadPair{frame.scene, r, region.kind, region.stream_type,
-                                      region.substream_id, region.block_index, region.container_starts[c],
-                                      std::move(container), *oamd, *joc};
+                selected.pair = JocPayloadPair{frame.scene, r, region.kind, region.stream_type,
+                                               region.substream_id, region.block_index, region.container_starts[c],
+                                               std::move(container), *oamd, *joc};
             }
         }
     }
 
     using Status = JocCarrierStatus;
-    if (oamd_count > 1 && joc_count > 1) return {Status::ambiguous_payloads, {}};
-    if (oamd_count > 1) return {Status::duplicate_oamd, {}};
-    if (joc_count > 1) return {Status::duplicate_joc, {}};
-    if (!oamd_count && !joc_count)
-        return {earlier_oamd || earlier_joc ? Status::wrong_owner : Status::missing_both, {}};
-    if (!oamd_count) return {earlier_oamd ? Status::split_owners : Status::missing_oamd, {}};
-    if (!joc_count) return {earlier_joc ? Status::split_owners : Status::missing_joc, {}};
-    if (!pair) return {Status::split_containers, {}};
-    const auto& oamd_group = pair->oamd().config.group_id;
-    const auto& joc_group = pair->joc().config.group_id;
-    if (!oamd_group || !joc_group) return {Status::missing_group, {}};
-    if (oamd_group != joc_group) return {Status::different_groups, {}};
-    return {Status::ok, std::move(pair)};
+    const auto association = [&] {
+        if (oamd_count > 1 && joc_count > 1) return Status::ambiguous_payloads;
+        if (oamd_count > 1) return Status::duplicate_oamd;
+        if (joc_count > 1) return Status::duplicate_joc;
+        if (!oamd_count && !joc_count)
+            return earlier_oamd || earlier_joc ? Status::wrong_owner : Status::missing_both;
+        if (!oamd_count) return earlier_oamd ? Status::split_owners : Status::missing_oamd;
+        if (!joc_count) return earlier_joc ? Status::split_owners : Status::missing_joc;
+        if (!selected.pair) return Status::split_containers;
+        const auto& oamd_group = selected.oamd->payload.config.group_id;
+        const auto& joc_group = selected.joc->payload.config.group_id;
+        if (!oamd_group || !joc_group) return Status::missing_group;
+        if (oamd_group != joc_group) return Status::different_groups;
+        return Status::ok;
+    };
+    selected.status = association();
+    if (selected.status != Status::ok) selected.pair.reset();
+    return selected;
 }
 
 } // namespace ooa

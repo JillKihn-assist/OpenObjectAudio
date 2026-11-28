@@ -1,0 +1,4 @@
+{
+    global: ooa_get_api;
+    local: *;
+};

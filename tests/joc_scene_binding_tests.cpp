@@ -291,6 +291,27 @@ void timeline(int cuts) {
     CHECK(bits.read(7, raw) && raw == 0x5b);
 }
 
+void configuration_admission() {
+    const auto dynamics = metadata();
+    CHECK(JocSceneBinding::check_topology(dynamics, 2, false) == S::ok);
+    CHECK(JocSceneBinding::check_topology(dynamics, 1, false) == S::incompatible_rows);
+    CHECK(JocSceneBinding::check_topology(dynamics, 2, true) == S::unexpected_lfe);
+    CHECK(JocSceneBinding::check_topology(metadata(with_lfe), 2, false) == S::missing_lfe);
+    CHECK(JocSceneBinding::check_topology(metadata(with_lfe), 2, true) == S::ok);
+
+    auto origin = source(-256, 32);
+    origin.owner.sample_count = 256; // Inspect also accepts short native time groups.
+    auto interval = origin.interval();
+    CHECK(interval && interval->applies_at == -224 && interval->coverage_end == 0);
+    origin.oamd_config.sample_offset = 256;
+    interval = origin.interval();
+    CHECK(interval && interval->applies_at == 0 && !interval->coverage_end);
+    origin.oamd_config.duration = 420;
+    CHECK(origin.interval()->coverage_end == 420);
+    origin.owner.start_sample = std::numeric_limits<std::int64_t>::max() - 255;
+    CHECK(!origin.interval());
+}
+
 void rejected_transactions() {
     const auto good = signal(), lfe = signal(0, 2, true);
     JocSceneBinding b;
@@ -1036,6 +1057,7 @@ int main() {
     try {
         identity_and_sources();
         for (int cuts = 0; cuts < 3; ++cuts) timeline(cuts);
+        configuration_admission();
         rejected_transactions();
         for (unsigned config : {3, 4}) shifted_timeline(config);
         signal_clock_transactions();

@@ -35,9 +35,19 @@ struct JocPayloadPair {
     [[nodiscard]] JocCarrierTiming signal_timing() const noexcept;
 };
 
+// One unique payload in the selected programme's metadata-owner syncframe.
+struct JocCarrierPayload {
+    std::shared_ptr<const SceneFrame> scene;
+    std::size_t region_index{};
+    EmdfPayload payload;
+    [[nodiscard]] const NativeBlob& blob() const noexcept { return scene->data().blobs[region_index]; }
+};
+
 struct JocPayloadSelection {
     JocCarrierStatus status;
     std::optional<JocPayloadPair> pair;
+    // Individually unique in the owner; usable for inspection even when association fails.
+    std::optional<JocCarrierPayload> oamd, joc;
 };
 
 // Worker operation on one successfully decoded time group.

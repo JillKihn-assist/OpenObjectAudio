@@ -33,7 +33,7 @@ ElementId element_id(const OamdSlot& slot) {
     return ElementId{3 * category + std::get<OamdDynamicSlot>(slot).ordinal};
 }
 
-Status bind_slots(const OamdFrame& frame, std::vector<JocBoundSlot>& slots,
+Status bind_slots(const OamdFrame& frame, std::vector<JocBoundSlot>* slots,
                   std::size_t& rows, bool& lfe) {
     const auto& program = frame.program;
     if (program.slots.empty() ||
@@ -42,7 +42,7 @@ Status bind_slots(const OamdFrame& frame, std::vector<JocBoundSlot>& slots,
                    diagnostic.issue == OamdIssue::reserved_program_category;
         })) return Status::unresolved_program;
 
-    slots.reserve(program.slots.size());
+    if (slots) slots->reserve(program.slots.size());
     for (const auto& slot : program.slots) {
         const auto* bed = std::get_if<OamdBedSlot>(&slot);
         if (bed && bed->speaker == OamdSpeaker::lfe2)
@@ -50,12 +50,19 @@ Status bind_slots(const OamdFrame& frame, std::vector<JocBoundSlot>& slots,
         if (bed && bed->speaker == OamdSpeaker::lfe) {
             if (lfe) return Status::unsupported_lfe_assignment;
             lfe = true;
-            slots.push_back({element_id(slot), SignalId{1}, slot, BaseLfe{}});
+            if (slots) slots->push_back({element_id(slot), SignalId{1}, slot, BaseLfe{}});
         } else {
-            slots.push_back({element_id(slot), SignalId{2 + rows}, slot, JocRow{rows}});
+            if (slots) slots->push_back({element_id(slot), SignalId{2 + rows}, slot, JocRow{rows}});
             ++rows;
         }
     }
+    return Status::ok;
+}
+
+Status match_audio(std::size_t required_rows, bool required_lfe, std::size_t rows, bool has_lfe) noexcept {
+    if (required_rows != rows) return Status::incompatible_rows;
+    if (required_lfe && !has_lfe) return Status::missing_lfe;
+    if (!required_lfe && has_lfe) return Status::unexpected_lfe;
     return Status::ok;
 }
 
@@ -113,6 +120,25 @@ JocBoundUpdate resolve(const Pending& pending, const std::optional<JocBoundUpdat
 
 } // namespace
 
+std::optional<JocCarrierInterval> JocBindingOrigin::interval() const noexcept {
+    const auto start = owner.start_sample;
+    const auto offset = oamd_config.sample_offset.value_or(0);
+    if (offset > 2047 || start > max_sample - offset) return {};
+    const auto applies_at = start + offset;
+    std::optional<std::int64_t> coverage_end;
+    if (const auto duration = oamd_config.duration) {
+        // H.2.2.3.4: at most two groups of variable_bits(11).
+        constexpr std::uint64_t max_duration = (2048ULL << 11) + 2047;
+        if (*duration > max_duration || applies_at > max_sample - static_cast<std::int64_t>(*duration))
+            return {};
+        coverage_end = applies_at + static_cast<std::int64_t>(*duration);
+    } else if (offset < owner.sample_count) {
+        if (start > max_sample - owner.sample_count) return {};
+        coverage_end = start + owner.sample_count;
+    }
+    return JocCarrierInterval{applies_at, coverage_end};
+}
+
 const OamdUpdate& JocBoundUpdate::native() const noexcept {
     return std::get<OamdObjects>(source->native.elements[element_index].data).updates[update_index];
 }
@@ -142,6 +168,14 @@ struct JocSceneBinding::State {
 JocSceneBinding::JocSceneBinding() : state_(std::make_unique<State>()) {}
 JocSceneBinding::~JocSceneBinding() = default;
 
+Status JocSceneBinding::check_topology(const OamdFrame& frame, std::size_t rows, bool has_lfe) {
+    std::size_t required_rows{};
+    bool required_lfe{};
+    if (auto status = bind_slots(frame, nullptr, required_rows, required_lfe); status != Status::ok)
+        return status;
+    return match_audio(required_rows, required_lfe, rows, has_lfe);
+}
+
 Status JocSceneBinding::submit(JocBindingOrigin origin, const OamdFrame& frame) {
     auto& state = *state_;
     if (state.closed) return Status::input_closed;
@@ -159,28 +193,18 @@ Status JocSceneBinding::submit(JocBindingOrigin origin, const OamdFrame& frame) 
         if (state.owner->native.program.slots != frame.program.slots)
             return Status::topology_change;
     }
-    const auto offset = origin.oamd_config.sample_offset.value_or(0);
-    if (offset > 2047 || start > max_sample - offset) return Status::invalid_interval;
-    const auto applies_at = start + offset;
-    std::optional<std::int64_t> coverage_end;
-    if (const auto duration = origin.oamd_config.duration) {
-        // H.2.2.3.4: at most two groups of variable_bits(11).
-        constexpr std::uint64_t max_duration = (2048ULL << 11) + 2047;
-        if (*duration > max_duration || applies_at > max_sample - static_cast<std::int64_t>(*duration))
-            return Status::invalid_interval;
-        coverage_end = applies_at + static_cast<std::int64_t>(*duration);
-    } else if (offset < frame_samples) {
-        coverage_end = start + frame_samples;
-    }
+    const auto interval = origin.interval();
+    if (!interval) return Status::invalid_interval;
+    const auto applies_at = interval->applies_at;
 
     auto source = std::make_shared<JocBindingMetadata>();
     source->origin = std::move(origin);
     source->applies_at = applies_at;
-    source->coverage_end = coverage_end;
+    source->coverage_end = interval->coverage_end;
     source->native = frame;
     std::size_t rows{};
     bool lfe{};
-    if (auto status = bind_slots(source->native, source->slots, rows, lfe); status != Status::ok)
+    if (auto status = bind_slots(source->native, &source->slots, rows, lfe); status != Status::ok)
         return status;
 
     // §5.3.2 permits eight updates per object per codec frame. All default
@@ -243,9 +267,8 @@ JocBindingResult JocSceneBinding::bind(const JocSignalBlock& block) {
     if (info.start_sample != next) return {Status::incompatible_audio, {}};
     if (last && info.boundary != JocSignalBoundary::continuous)
         return {Status::discontinuity, {}};
-    if (state.rows != block.row_count()) return {Status::incompatible_rows, {}};
-    if (state.lfe && block.lfe().empty()) return {Status::missing_lfe, {}};
-    if (!state.lfe && !block.lfe().empty()) return {Status::unexpected_lfe, {}};
+    if (auto status = match_audio(state.rows, state.lfe, block.row_count(), !block.lfe().empty()); status != Status::ok)
+        return {status, {}};
 
     const auto end = next + info.sample_count;
     const auto update_end = std::ranges::lower_bound(state.updates, end, {}, &Pending::start);

@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
-project(OpenObjectAudio LANGUAGES CXX)
+project(OpenObjectAudio VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 option(OOA_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 set(OOA_FFMPEG_PREFIX "" CACHE PATH "Prefix built by tools/build_ffmpeg_backend.py")
@@ -8,6 +13,7 @@ set(OOA_LIBEAR_PREFIX "" CACHE PATH "Prefix built by tools/build_libear.py")
 set(OOA_ETSI_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_etsi_tables.py")
 set(OOA_ETSI_ISF_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_etsi_isf_tables.py")
 set(OOA_ETSI_ISF_ARCHIVE "" CACHE FILEPATH "Local TS 103 190-2 archive for independent ISF table tests")
+set(OOA_CLI_BOOST_PREFIX "" CACHE PATH "Prefix built by tools/build_cli_boost.py; enables the file CLI")
 
 add_library(ooa STATIC
     src/bit_reader.cpp
@@ -35,6 +41,7 @@ if(OOA_ENABLE_SANITIZERS)
     target_compile_options(ooa PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(ooa PUBLIC -fsanitize=address,undefined)
 endif()
+
 
 include(CTest)
 if(BUILD_TESTING)
@@ -285,3 +292,6 @@ if(OOA_FFMPEG_PREFIX)
         endif()
     endif()
 endif()
+
+include(GNUInstallDirs)
+include(cmake/OOAHost.cmake)

@@ -2,7 +2,7 @@
 
 文档版本：0.2 设计草案 · 核对日期：2026-11-28
 
-本文定义 libooa 的职责、数据契约和发布门槛。文中的目标接口和处理路径属于设计；当前实现范围见第 12 节。[API_DESIGN.md](API_DESIGN.md) 定义 C ABI 草案，[ROADMAP.md](ROADMAP.md) 定义可测交付。
+本文定义 libooa 的职责、数据契约和发布门槛。文中的目标接口和处理路径属于设计；当前实现范围见第 12 节。[API_DESIGN.md](API_DESIGN.md) 定义 C ABI 设计基线，[HOST_API.md](HOST_API.md) 记录当前开发预览，[ROADMAP.md](ROADMAP.md) 定义可测交付。
 
 ## 1. 定位与范围
 
@@ -61,7 +61,7 @@ flowchart TD
 | `adapters/joc_scene` | OAMD 到场景的身份绑定、时序、presentation 与语义记录 | `scene`、原生元数据 | 活跃对象、更新状态、绑定证据 |
 | `render` | 场景到目标扬声器 PCM，已支持语义的空间处理和增益 | `scene`、`geometry`、选定 renderer 后端 | panner、ramp、滤波和延迟历史 |
 | `api` | C ABI、错误转换、能力查询与所有权 | 以上库内模块 | opaque handle |
-| `tools/ooa`、可选 `io` | 文件/容器读写、报告、CLI 策略 | 公共 API、选定 I/O 库 | 文件句柄、seek 索引、输出事务 |
+| `tools/ooa`、可选 `io` | 文件/容器读写、报告、CLI 策略 | 公共 C API、核心同步帧读取器、选定 I/O 库 | 文件句柄、seek 索引、输出事务 |
 | 宿主 transport | 线程、预解码队列、取消、时钟、seek、设备和效果链 | 公共 API | 播放生命周期 |
 
 表中的目录是目标职责映射，迁移可随功能实现分批完成。首期以一个 libooa 分发单元提供核心能力，内部模块边界通过头文件和测试保持。
@@ -264,7 +264,7 @@ decoder数据路径失败统一进入需reset的Error状态；已移交帧按引
 
 ## 12. 当前实现与待验证决策
 
-仓库当前提供内部 C++ 原型：有界 bit reader、E-AC-3 连续及增量分帧、ISO BMFF AU 结构核验、EMDF/JOC/OAMD 原生解码、物理坐标与源/目标 speaker layout、拥有型 SceneFrame。可选组件包含固定 FFmpeg 的基础 PCM/元数据事务、QMF 与流式 JOC 信号重构，以及 libear 已知场景直接声 renderer。原生床身份和参考播放位置分别声明。对象语义绑定、完整空间属性、端到端 session 和公开 C ABI 继续按阶段交付。
+仓库当前提供内部 C++ 原型：有界 bit reader、E-AC-3 连续及增量分帧、ISO BMFF AU 结构核验、EMDF/JOC/OAMD 原生解码、物理坐标与源/目标 speaker layout、拥有型 SceneFrame。可选组件包含固定 FFmpeg 的基础 PCM/元数据事务、QMF 与流式 JOC 信号重构，以及 libear 已知场景直接声 renderer。原生床身份和参考播放位置分别声明。原生信号绑定、有效端点、端到端 DecoderSession、C 函数表和文件 CLI 已接入。完整空间属性、更多载体和稳定宿主交付继续按阶段验证。
 
 公开头文件中的 C++ 类型当前处于内部 draft 阶段。已有解析和几何测试支持其自身范围，测试数量与通过状态以当前构建记录为准。
 

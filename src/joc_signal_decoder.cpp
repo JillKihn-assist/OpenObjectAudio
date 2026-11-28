@@ -20,10 +20,7 @@ static_assert(JocReconstructor::frame_slots * hop == JocSignalDecoder::frame_sam
 // After its final input slot each §7 filter can contribute nine further slots.
 static_assert(2 * (640 / hop - 1) * hop == JocSignalDecoder::tail_samples);
 
-struct SignalProfile {
-    JocSignalProfile name;
-    JocSignalTiming timing;
-};
+using SignalProfile = JocSignalFormat;
 constexpr std::uint32_t phase_delay = detail::JocPhase48k::center * hop;
 constexpr SignalProfile phase_48k{JocSignalProfile::ooa_phase_48k_v1,
     {JocSignalTiming{}.delay_samples + phase_delay, JocSignalTiming{}.tail_samples + 2 * phase_delay}};
@@ -126,7 +123,35 @@ Status validate_profile(const JocDecodedFrame& joc, std::uint32_t rate) {
     return Status::ok;
 }
 
+Status prepare_input(const JocDecodedFrame& joc, const SceneFrame& base, std::optional<BasePlanes>& source,
+                     std::array<JocObjectMatrix, max_rows>& rows) {
+    const auto& info = base.data().info;
+    if (auto status = validate_profile(joc, info.sample_rate); status != Status::ok) return status;
+    const auto profile = profile_for(joc.downmix_config);
+    if (info.sample_count != JocSignalDecoder::frame_samples ||
+        info.start_sample < std::numeric_limits<std::int64_t>::min() + profile.timing.delay_samples ||
+        info.start_sample > std::numeric_limits<std::int64_t>::max() -
+                            (JocSignalDecoder::frame_samples + profile.timing.tail_samples - profile.timing.delay_samples))
+        return Status::invalid_interval;
+    source = base_planes(base, joc.downmix_config, joc.channels);
+    if (!source) return Status::incompatible_base_layout;
+
+    const auto count = joc.objects.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        auto row = joc.objects[i].matrix();
+        if (!row) return Status::missing_matrix;
+        rows[i] = *row;
+    }
+
+    return Status::ok;
+}
+
 } // namespace
+
+std::optional<JocSignalFormat> joc_signal_format(unsigned config) noexcept {
+    if (config > 4) return {};
+    return profile_for(config);
+}
 
 struct JocSignalBlock::Planes {
     Planes(std::size_t row_count, std::size_t samples, bool with_lfe)
@@ -240,6 +265,8 @@ struct JocSignalDecoder::State {
         pending.info_.boundary = boundary;
         pending.info_.profile = profile.name;
         pending.info_.timing = profile.timing;
+        pending.info_.clip_gain = tail ? std::nullopt :
+            std::optional{JocSignalInfo::ClipRamp{gain.start, gain.target}};
         pending.planes_ = std::move(pcm);
         return Status::ok;
     }
@@ -257,30 +284,23 @@ JocSignalDecoder::JocSignalDecoder(std::span<const float, 640> window, JocSignal
     : state_(std::make_unique<State>(window, options)) {}
 JocSignalDecoder::~JocSignalDecoder() = default;
 
+Status JocSignalDecoder::check_input(const JocDecodedFrame& joc, const SceneFrame& base) {
+    std::optional<BasePlanes> source;
+    std::array<JocObjectMatrix, max_rows> rows;
+    return prepare_input(joc, base, source, rows);
+}
+
 Status JocSignalDecoder::submit(const JocDecodedFrame& joc, const SceneFrame& base) {
     auto& st = *state_;
     if (st.failed) return Status::numerical_failure;
     if (st.closed) return Status::input_closed;
     if (st.pending.info_.sample_count) return Status::need_output;
-    const auto& info = base.data().info;
-    if (auto status = validate_profile(joc, info.sample_rate); status != Status::ok) return status;
-    const auto profile = profile_for(joc.downmix_config);
-    if (info.sample_count != frame_samples ||
-        info.start_sample < std::numeric_limits<std::int64_t>::min() + profile.timing.delay_samples ||
-        info.start_sample > std::numeric_limits<std::int64_t>::max() -
-                            (frame_samples + profile.timing.tail_samples - profile.timing.delay_samples))
-        return Status::invalid_interval;
-    const auto source = base_planes(base, joc.downmix_config, joc.channels);
-    if (!source) return Status::incompatible_base_layout;
-
-    const auto count = joc.objects.size();
+    std::optional<BasePlanes> source;
     std::array<JocObjectMatrix, max_rows> rows;
-    for (std::size_t i = 0; i < count; ++i) {
-        auto row = joc.objects[i].matrix();
-        if (!row) return Status::missing_matrix;
-        rows[i] = *row;
-    }
-
+    if (const auto status = prepare_input(joc, base, source, rows); status != Status::ok) return status;
+    const auto count = joc.objects.size();
+    const auto& info = base.data().info;
+    const auto profile = profile_for(joc.downmix_config);
     const bool has_lfe = !source->lfe.empty();
     const auto boundary = boundary_for(st.last, joc, info, has_lfe);
     auto pcm = std::make_shared<JocSignalBlock::Planes>(count, frame_samples, has_lfe);

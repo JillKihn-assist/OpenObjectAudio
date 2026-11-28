@@ -86,6 +86,8 @@ public:
     FfmpegEac3Decoder(const FfmpegEac3Decoder&) = delete;
     FfmpegEac3Decoder& operator=(const FfmpegEac3Decoder&) = delete;
     void reset(std::uint64_t epoch, std::int64_t start_sample) noexcept;
+    // Change the public generation label for future frames, retaining codec history.
+    void set_epoch(std::uint64_t epoch) noexcept;
     [[nodiscard]] Eac3DecodeResult decode(std::span<const std::uint8_t> access_unit,
                                           std::uint64_t access_unit_id,
                                           std::uint64_t source_byte_offset);

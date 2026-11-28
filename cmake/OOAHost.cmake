@@ -1,0 +1,144 @@
+# Composite worker and public C boundary share the same decoding/rendering modules.
+if(TARGET ooa_eac3_backend AND TARGET ooa_joc_scene_binding)
+    add_library(ooa_decoder_session STATIC src/decoder_session.cpp)
+    target_link_libraries(ooa_decoder_session PUBLIC ooa_eac3_backend ooa_joc_scene_binding)
+    set_target_properties(ooa_decoder_session PROPERTIES CXX_EXTENSIONS OFF)
+    if(BUILD_TESTING AND OOA_ETSI_TABLES_DIR)
+        add_executable(ooa_decoder_session_tests tests/decoder_session_tests.cpp)
+        target_link_libraries(ooa_decoder_session_tests PRIVATE ooa_decoder_session)
+        target_compile_definitions(ooa_decoder_session_tests PRIVATE OOA_TEST_ETSI_HEADER="${ooa_etsi_header}")
+        add_test(NAME ooa.decoder_session COMMAND ooa_decoder_session_tests)
+    endif()
+endif()
+
+add_library(ooa_api_objects OBJECT
+    src/api/api.cpp src/api/decoder.cpp src/api/frame.cpp src/api/native.cpp src/api/render.cpp)
+target_link_libraries(ooa_api_objects PRIVATE ooa)
+target_compile_definitions(ooa_api_objects PRIVATE OOA_BUILD_SHARED OOA_VERSION_STRING="${PROJECT_VERSION}")
+set_target_properties(ooa_api_objects PROPERTIES CXX_EXTENSIONS OFF)
+set(ooa_host_modules ooa)
+foreach(ooa_module_macro IN ITEMS
+        "ooa_decoder_session|OOA_HAVE_DECODER"
+        "ooa_joc_scene_binding|OOA_HAVE_BINDING"
+        "ooa_renderer|OOA_HAVE_RENDERER"
+        "ooa_oamd_renderer|OOA_HAVE_OAMD_RENDERER")
+    string(REPLACE "|" ";" ooa_pair "${ooa_module_macro}")
+    list(GET ooa_pair 0 ooa_module)
+    list(GET ooa_pair 1 ooa_macro)
+    if(TARGET ${ooa_module})
+        target_link_libraries(ooa_api_objects PRIVATE ${ooa_module})
+        target_compile_definitions(ooa_api_objects PRIVATE ${ooa_macro})
+        list(APPEND ooa_host_modules ${ooa_module})
+    endif()
+endforeach()
+# Keep only leaf modules on the final link line; their dependencies carry the core.
+if(TARGET ooa_decoder_session OR TARGET ooa_oamd_renderer)
+    list(REMOVE_ITEM ooa_host_modules ooa_joc_scene_binding)
+endif()
+list(LENGTH ooa_host_modules ooa_host_module_count)
+if(ooa_host_module_count GREATER 1)
+    list(REMOVE_ITEM ooa_host_modules ooa)
+endif()
+if(OOA_ETSI_TABLES_DIR)
+    target_compile_definitions(ooa_api_objects PRIVATE OOA_ETSI_HEADER="${ooa_etsi_header}")
+endif()
+if(OOA_ETSI_ISF_TABLES_DIR)
+    target_compile_definitions(ooa_api_objects PRIVATE OOA_ISF_HEADER="${ooa_isf_header}")
+endif()
+
+add_library(ooa_c STATIC $<TARGET_OBJECTS:ooa_api_objects>)
+target_link_libraries(ooa_c PRIVATE ${ooa_host_modules})
+target_include_directories(ooa_c PUBLIC "${PROJECT_SOURCE_DIR}/include")
+
+add_library(ooa_shared SHARED $<TARGET_OBJECTS:ooa_api_objects>)
+target_link_libraries(ooa_shared PRIVATE ${ooa_host_modules})
+target_include_directories(ooa_shared PUBLIC
+    "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+set_target_properties(ooa_shared PROPERTIES OUTPUT_NAME ooa EXPORT_NAME ooa
+    VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
+if(APPLE)
+    target_link_options(ooa_shared PRIVATE "LINKER:-exported_symbols_list,${PROJECT_SOURCE_DIR}/cmake/ooa.exports")
+    set_property(TARGET ooa_shared APPEND PROPERTY LINK_DEPENDS "${PROJECT_SOURCE_DIR}/cmake/ooa.exports")
+elseif(UNIX)
+    target_link_options(ooa_shared PRIVATE "LINKER:--version-script=${PROJECT_SOURCE_DIR}/cmake/ooa.map")
+    set_property(TARGET ooa_shared APPEND PROPERTY LINK_DEPENDS "${PROJECT_SOURCE_DIR}/cmake/ooa.map")
+endif()
+
+if(BUILD_TESTING)
+    add_executable(ooa_c_api_tests tests/c_api_tests.c)
+    target_compile_features(ooa_c_api_tests PRIVATE c_std_11)
+    set_target_properties(ooa_c_api_tests PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(ooa_c_api_tests PRIVATE ooa_shared)
+    add_test(NAME ooa.c_api COMMAND ooa_c_api_tests "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3")
+    add_test(NAME ooa.c_api_ffi COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/c_api_ffi.py" "$<TARGET_FILE:ooa_shared>")
+    add_executable(ooa_c_api_allocation_tests tests/c_api_allocation_tests.cpp)
+    target_compile_features(ooa_c_api_allocation_tests PRIVATE cxx_std_20)
+    target_link_libraries(ooa_c_api_allocation_tests PRIVATE ooa_c)
+    add_test(NAME ooa.c_api_allocation COMMAND ooa_c_api_allocation_tests "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3")
+    add_executable(ooa_c_api_metadata_tests tests/c_api_metadata_tests.cpp)
+    target_compile_features(ooa_c_api_metadata_tests PRIVATE cxx_std_20)
+    target_link_libraries(ooa_c_api_metadata_tests PRIVATE ooa_shared)
+    add_test(NAME ooa.c_api_metadata COMMAND ooa_c_api_metadata_tests)
+endif()
+
+
+if(OOA_CLI_BOOST_PREFIX)
+    if(NOT TARGET ooa_decoder_session OR NOT TARGET ooa_ffmpeg_file_io)
+        message(FATAL_ERROR "The CLI requires KISS FFT and a FFmpeg prefix built with --with-file-io")
+    endif()
+    include("${PROJECT_SOURCE_DIR}/cmake/OOACliBoost.cmake")
+    add_executable(ooa_cli src/cli/main.cpp src/cli/media.cpp src/cli/metadata.cpp)
+    target_compile_features(ooa_cli PRIVATE cxx_std_20)
+    target_link_libraries(ooa_cli PRIVATE ooa_shared ooa_ffmpeg_file_io ooa_cli_boost ooa)
+    target_include_directories(ooa_cli BEFORE PRIVATE "${OOA_CLI_BOOST_PREFIX}/include")
+    set_target_properties(ooa_cli PROPERTIES OUTPUT_NAME ooa CXX_EXTENSIONS OFF NO_SYSTEM_FROM_IMPORTED ON)
+    if(UNIX)
+        set(ooa_cli_rpath "${CMAKE_INSTALL_FULL_LIBDIR}")
+        if(NOT IS_ABSOLUTE "${CMAKE_INSTALL_BINDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+            file(RELATIVE_PATH ooa_cli_libdir "/${CMAKE_INSTALL_BINDIR}" "/${CMAKE_INSTALL_LIBDIR}")
+            if(APPLE)
+                set(ooa_cli_rpath "@loader_path/${ooa_cli_libdir}")
+            else()
+                set(ooa_cli_rpath "$ORIGIN/${ooa_cli_libdir}")
+            endif()
+        endif()
+        set_property(TARGET ooa_cli PROPERTY INSTALL_RPATH "${ooa_cli_rpath}")
+    endif()
+    if(BUILD_TESTING)
+        add_executable(ooa_cli_fixture tests/cli_fixture.cpp src/cli/media.cpp src/cli/metadata.cpp)
+        target_compile_features(ooa_cli_fixture PRIVATE cxx_std_20)
+        target_link_libraries(ooa_cli_fixture PRIVATE ooa_shared ooa_ffmpeg_file_io ooa_cli_boost ooa)
+        target_include_directories(ooa_cli_fixture BEFORE PRIVATE "${OOA_CLI_BOOST_PREFIX}/include")
+        set_property(TARGET ooa_cli_fixture PROPERTY NO_SYSTEM_FROM_IMPORTED ON)
+        add_test(NAME ooa.cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cli_tests.py"
+            --cli "$<TARGET_FILE:ooa_cli>" --fixture "$<TARGET_FILE:ooa_cli_fixture>")
+    endif()
+    install(TARGETS ooa_cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
+
+if(OOA_ENABLE_SANITIZERS)
+    foreach(ooa_consumer IN ITEMS
+            ooa_c_api_tests ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_cli ooa_cli_fixture)
+        if(TARGET ${ooa_consumer})
+            target_compile_options(${ooa_consumer} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_link_options(${ooa_consumer} PRIVATE -fsanitize=address,undefined)
+        endif()
+    endforeach()
+endif()
+
+install(TARGETS ooa_shared EXPORT OpenObjectAudioTargets
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}" RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+install(FILES include/ooa/ooa.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa")
+install(EXPORT OpenObjectAudioTargets NAMESPACE OOA:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OpenObjectAudio")
+include(CMakePackageConfigHelpers)
+configure_package_config_file("${PROJECT_SOURCE_DIR}/cmake/OpenObjectAudioConfig.cmake.in"
+    "${PROJECT_BINARY_DIR}/OpenObjectAudioConfig.cmake"
+    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OpenObjectAudio")
+write_basic_package_version_file("${PROJECT_BINARY_DIR}/OpenObjectAudioConfigVersion.cmake"
+    VERSION ${PROJECT_VERSION} COMPATIBILITY ExactVersion)
+install(FILES "${PROJECT_BINARY_DIR}/OpenObjectAudioConfig.cmake"
+    "${PROJECT_BINARY_DIR}/OpenObjectAudioConfigVersion.cmake"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OpenObjectAudio")

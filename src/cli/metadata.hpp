@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "media.hpp"
+#include <ooa/ooa.h>
+#include <boost/json.hpp>
+
+namespace cli {
+namespace json = boost::json;
+template <class T> T sized() {
+    T result{};
+    result.struct_size = sizeof(T);
+    return result;
+}
+void require(ooa_status status, const char *operation);
+json::value timestamp(ooa_time);
+json::value valid_range(ooa_range);
+json::value speaker(const ooa_speaker &);
+json::array speaker_list(ooa_array);
+json::object configuration(const ooa_stream_config &, uint64_t accepted_epoch);
+json::object frame_metadata(const ooa_api_v1 &, const ooa_frame *, const ooa_frame_info &,
+                            std::vector<Plane> &);
+json::object diagnostic(const ooa_diagnostic &);
+uint64_t ordered_mask(const std::vector<uint32_t> &roles);
+} // namespace cli

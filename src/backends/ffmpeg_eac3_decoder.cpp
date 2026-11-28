@@ -334,6 +334,10 @@ void FfmpegEac3Decoder::reset(std::uint64_t epoch, std::int64_t start_sample) no
     impl_->failed = false;
 }
 
+void FfmpegEac3Decoder::set_epoch(std::uint64_t epoch) noexcept {
+    impl_->epoch = epoch;
+}
+
 Eac3DecodeResult FfmpegEac3Decoder::decode(std::span<const std::uint8_t> au, std::uint64_t au_id,
                                            std::uint64_t origin) {
     if (impl_->failed) return {{Status::reset_required, Stage::input, 0, origin, {}}, 0, {}};

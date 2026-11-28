@@ -18,7 +18,7 @@ enum class OamdLayout {
 };
 [[nodiscard]] SpeakerLayout make_oamd_layout(OamdLayout preset);
 
-enum class OamdRenderProfile { native_room_s420_s448_v1 };
+enum class OamdRenderProfile { native_room_s420_s448_v1 = 0, native_room_s420_s448_v2 = 1 };
 enum class OamdColdStart { silence_until_first_update, first_target };
 struct OamdRenderConfig {
     SpeakerLayout target;
@@ -75,6 +75,7 @@ struct OamdRendererSetup {
 
 // Serial worker. The S420 room/screen, actual-speaker snap and zone profile
 // uses S448 nominal panner targets, Cartesian extent, divergence and D+1 ramps.
+// V2 applies the S420 Y warp to the direct 5.1, 5.1.2 and 5.1.4 targets.
 // Exterior positions project radially onto the room. LFE routes exclusively to
 // a target LFE plane. A stereo target presents the two full-range planes.
 // Before the first known event the output is silent. With a current event at
@@ -83,7 +84,7 @@ struct OamdRendererSetup {
 // pre-seek ramp requires replay. Continuous playback carries the last applied gain.
 class OamdRenderer final {
 public:
-    static constexpr auto profile = OamdRenderProfile::native_room_s420_s448_v1;
+    static constexpr auto profile = OamdRenderProfile::native_room_s420_s448_v2;
     static constexpr std::uint32_t latency_samples = 0;
     [[nodiscard]] static OamdRendererSetup create(OamdRenderConfig config);
     ~OamdRenderer();

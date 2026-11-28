@@ -7,6 +7,11 @@
 
 namespace ooa {
 
+struct JocCarrierInterval {
+    std::int64_t applies_at{};
+    std::optional<std::int64_t> coverage_end;
+};
+
 // Origin of the associated default OAMD payload in the selected programme.
 // source_byte_offset locates the actual carrier syncframe. source_bit_offset
 // is measured within its normalized (unswapped) bytes.
@@ -15,6 +20,7 @@ struct JocBindingOrigin {
     std::uint64_t access_unit{}, source_byte_offset{}, source_bit_offset{};
     EmdfPayloadConfig oamd_config;
     bool word_swapped{};
+    [[nodiscard]] std::optional<JocCarrierInterval> interval() const noexcept;
 };
 
 struct JocRow { std::size_t index{}; };
@@ -86,6 +92,9 @@ class JocSceneBinding {
 public:
     JocSceneBinding();
     ~JocSceneBinding();
+    // Verify the declared native slots against the available reconstructed rows
+    // and identified LFE plane before a host prepares its scene configuration.
+    [[nodiscard]] static JocBindingStatus check_topology(const OamdFrame& frame, std::size_t rows, bool has_lfe);
     [[nodiscard]] JocBindingStatus submit(JocBindingOrigin origin, const OamdFrame& frame);
     [[nodiscard]] JocBindingResult bind(const JocSignalBlock& block);
     void finish() noexcept;

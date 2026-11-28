@@ -18,7 +18,22 @@ cmake --build /tmp/ooa-with-ffmpeg --parallel
 ctest --test-dir /tmp/ooa-with-ffmpeg --output-on-failure
 ```
 
-构建入口只启用所需 codec/parser，当前采用 scalar 配置用于数值验证。可通过 `CFLAGS`、`LDFLAGS` 启用 sanitizer；主库和测试需使用相应构建配置。CMake 核对构建记录中的补丁与私有头版本。
+默认配置启用 E-AC-3 decoder 和 AC-3 parser，采用 scalar 实现进行数值验证。可通过 `CFLAGS`、`LDFLAGS` 启用 sanitizer；主库和测试需使用相应构建配置。CMake 核对构建记录中的补丁与私有头版本。
+
+## 本地文件配置
+
+为新的输出目录指定 `--with-file-io`，即可在同一版本的 FFmpeg 中构建 libavformat。此配置启用 file 协议，AC-3、E-AC-3、MOV/MP4、Matroska 和 WAVE demuxer，以及 float32 little-endian PCM encoder 和 WAVE muxer。网络协议、avdevice 和 FFmpeg 命令行程序均关闭。WAVE demuxer 供测试复读导出结果。`ooa-backend.json` 记录 `file_io`、实际配置和 `libavformat.a` 的 SHA-256。
+
+文件 CLI 使用 [Boost.Program_options](https://www.boost.org/library/1.92.0/program_options/) 解析参数，使用 [Boost.JSON](https://www.boost.org/library/1.92.0/json/) 写入逐行 JSON。两者复用 [libear 依赖记录](../libear/pinned.json) 中固定的 Boost 1.92.0 源码归档和 BSL-1.0 许可。Unix 构建入口调用该归档自带的 Boost.Build，保留实际静态库的哈希、构建参数和许可证。
+
+```sh
+python3 tools/build_ffmpeg_backend.py --with-file-io \
+  --archive /path/to/ffmpeg-9.0.2.tar.xz --output /tmp/ooa-file-ffmpeg
+python3 tools/build_cli_boost.py \
+  --archive /path/to/boost-1.92.0-b2-nodocs.tar.xz --output /tmp/ooa-cli-boost
+```
+
+在主库构建参数中指定 `OOA_FFMPEG_PREFIX` 和 `OOA_CLI_BOOST_PREFIX` 指向上述目录，目标 `ooa_cli` 生成可执行文件 `ooa`。AddressSanitizer/UndefinedBehaviorSanitizer 使用独立前缀，FFmpeg 通过 `CFLAGS` 和 `LDFLAGS` 配置，Boost 通过 `--sanitizers` 配置。
 
 ## 许可与来源
 

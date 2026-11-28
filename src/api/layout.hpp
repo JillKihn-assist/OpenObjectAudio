@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <ooa/ooa.h>
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <new>
+#include <limits>
+
+namespace host {
+// Copy up to the last complete ABI field, including padding before it.
+template<size_t N> uint32_t last_complete(const uint32_t (&ends)[N], uint32_t cap) {
+    const auto end = std::upper_bound(ends, ends + N, cap);
+    return end == ends ? 0 : end[-1];
+}
+template<class T> inline uint32_t prefix(uint32_t capacity);
+#define OOA_FIELD_END(f) (offsetof(T, f) + sizeof(T::f))
+#define OOA_LAYOUT(type, ...)                                           \
+    template<> inline uint32_t prefix<type>(uint32_t capacity) {         \
+        using T = type;                                                 \
+        if (capacity >= sizeof(T)) return sizeof(T);                    \
+        constexpr uint32_t ends[] = { __VA_ARGS__ };                    \
+        return last_complete(ends, capacity);                           \
+    }
+OOA_LAYOUT(ooa_capability_query,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(feature), OOA_FIELD_END(required_flags))
+OOA_LAYOUT(ooa_capability_info,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(supported),
+    OOA_FIELD_END(library_version), OOA_FIELD_END(native_render_profile_known), OOA_FIELD_END(native_render_profile))
+OOA_LAYOUT(ooa_decoder_config,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(input_mode), OOA_FIELD_END(intent),
+    OOA_FIELD_END(presentation_source_id), OOA_FIELD_END(clip_policy), OOA_FIELD_END(epoch))
+OOA_LAYOUT(ooa_input,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(bytes), OOA_FIELD_END(byte_count),
+    OOA_FIELD_END(epoch), OOA_FIELD_END(offset_known), OOA_FIELD_END(source_byte_offset), OOA_FIELD_END(pts),
+    OOA_FIELD_END(dts))
+OOA_LAYOUT(ooa_speaker,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(role), OOA_FIELD_END(custom_id), OOA_FIELD_END(position_known),
+    OOA_FIELD_END(azimuth), OOA_FIELD_END(elevation), OOA_FIELD_END(distance))
+OOA_LAYOUT(ooa_speaker_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(speaker))
+OOA_LAYOUT(ooa_stream_config,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(config_id),
+    OOA_FIELD_END(epoch), OOA_FIELD_END(access_unit), OOA_FIELD_END(source_byte_offset),
+    OOA_FIELD_END(start_sample), OOA_FIELD_END(sample_rate), OOA_FIELD_END(presentation_source_id),
+    OOA_FIELD_END(profile), OOA_FIELD_END(max_block_samples), OOA_FIELD_END(signal_count),
+    OOA_FIELD_END(element_count), OOA_FIELD_END(speakers), OOA_FIELD_END(pts), OOA_FIELD_END(delay_samples),
+    OOA_FIELD_END(tail_samples), OOA_FIELD_END(presentation_id), OOA_FIELD_END(downmix_known),
+    OOA_FIELD_END(downmix_config), OOA_FIELD_END(signal_profile_known), OOA_FIELD_END(signal_profile),
+    OOA_FIELD_END(slots), OOA_FIELD_END(slot_count))
+OOA_LAYOUT(ooa_diagnostic,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(status),
+    OOA_FIELD_END(stage), OOA_FIELD_END(detail), OOA_FIELD_END(epoch), OOA_FIELD_END(byte_known),
+    OOA_FIELD_END(bit_known), OOA_FIELD_END(au_known), OOA_FIELD_END(sample_known),
+    OOA_FIELD_END(source_byte_offset), OOA_FIELD_END(source_bit_offset), OOA_FIELD_END(access_unit),
+    OOA_FIELD_END(sample), OOA_FIELD_END(message), OOA_FIELD_END(element_known), OOA_FIELD_END(slot_known),
+    OOA_FIELD_END(issue_known), OOA_FIELD_END(origin_known), OOA_FIELD_END(element_index),
+    OOA_FIELD_END(slot_index), OOA_FIELD_END(issue_bit), OOA_FIELD_END(native_issue),
+    OOA_FIELD_END(property_origin), OOA_FIELD_END(backend_known), OOA_FIELD_END(backend_stage),
+    OOA_FIELD_END(backend_status), OOA_FIELD_END(backend_detail))
+OOA_LAYOUT(ooa_frame_info,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(epoch),
+    OOA_FIELD_END(sample_rate), OOA_FIELD_END(sample_count), OOA_FIELD_END(start_sample),
+    OOA_FIELD_END(codec_valid), OOA_FIELD_END(profile), OOA_FIELD_END(signal_count), OOA_FIELD_END(element_count),
+    OOA_FIELD_END(update_count), OOA_FIELD_END(blob_count), OOA_FIELD_END(access_unit),
+    OOA_FIELD_END(source_byte_offset), OOA_FIELD_END(pts), OOA_FIELD_END(dts), OOA_FIELD_END(source_known),
+    OOA_FIELD_END(intent), OOA_FIELD_END(presentation_source_id), OOA_FIELD_END(filter_tail),
+    OOA_FIELD_END(delay_samples), OOA_FIELD_END(tail_samples), OOA_FIELD_END(source_count),
+    OOA_FIELD_END(control_count), OOA_FIELD_END(gain_count), OOA_FIELD_END(base_decoded),
+    OOA_FIELD_END(joc_decoded), OOA_FIELD_END(oamd_decoded), OOA_FIELD_END(signals_reconstructed),
+    OOA_FIELD_END(scene_bound), OOA_FIELD_END(sequence), OOA_FIELD_END(config_id), OOA_FIELD_END(presentation_id),
+    OOA_FIELD_END(carrier_status), OOA_FIELD_END(strict_wrapper), OOA_FIELD_END(carrier_timing_known),
+    OOA_FIELD_END(carrier_timing), OOA_FIELD_END(downmix_known), OOA_FIELD_END(downmix_config),
+    OOA_FIELD_END(signal_profile), OOA_FIELD_END(source_pts), OOA_FIELD_END(joc_error_known),
+    OOA_FIELD_END(joc_error), OOA_FIELD_END(oamd_error_known), OOA_FIELD_END(oamd_error),
+    OOA_FIELD_END(inspect_joc_source), OOA_FIELD_END(inspect_oamd_source))
+OOA_LAYOUT(ooa_signal_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(signal_id),
+    OOA_FIELD_END(samples), OOA_FIELD_END(sample_count), OOA_FIELD_END(sample_stride))
+OOA_LAYOUT(ooa_element_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(element_id), OOA_FIELD_END(kind), OOA_FIELD_END(surround_side_pair), OOA_FIELD_END(signal_ids),
+    OOA_FIELD_END(signal_count), OOA_FIELD_END(speakers), OOA_FIELD_END(bed_instance), OOA_FIELD_END(bed_role),
+    OOA_FIELD_END(isf_format), OOA_FIELD_END(isf_ring), OOA_FIELD_END(isf_number), OOA_FIELD_END(dynamic_ordinal),
+    OOA_FIELD_END(lfe_bypass), OOA_FIELD_END(joc_row))
+OOA_LAYOUT(ooa_motion,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(kind), OOA_FIELD_END(begin_sample), OOA_FIELD_END(end_sample),
+    OOA_FIELD_END(first), OOA_FIELD_END(last))
+OOA_LAYOUT(ooa_update_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(element_id), OOA_FIELD_END(kind), OOA_FIELD_END(activation), OOA_FIELD_END(begin_sample),
+    OOA_FIELD_END(end_sample), OOA_FIELD_END(first), OOA_FIELD_END(last), OOA_FIELD_END(source_index),
+    OOA_FIELD_END(native_element_index), OOA_FIELD_END(native_update_index), OOA_FIELD_END(slot_index),
+    OOA_FIELD_END(block_offset_factor), OOA_FIELD_END(payload_sample_offset), OOA_FIELD_END(ramp_samples),
+    OOA_FIELD_END(native_state), OOA_FIELD_END(effective_state), OOA_FIELD_END(absolute_time_known),
+    OOA_FIELD_END(slot_known), OOA_FIELD_END(slot))
+OOA_LAYOUT(ooa_blob_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(format_namespace), OOA_FIELD_END(version), OOA_FIELD_END(payload_id), OOA_FIELD_END(access_unit),
+    OOA_FIELD_END(source_byte_offset), OOA_FIELD_END(source_bit_offset), OOA_FIELD_END(bit_count),
+    OOA_FIELD_END(bytes), OOA_FIELD_END(byte_count), OOA_FIELD_END(word_swapped))
+OOA_LAYOUT(ooa_source_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(access_unit), OOA_FIELD_END(source_byte_offset), OOA_FIELD_END(source_bit_offset),
+    OOA_FIELD_END(applies_at), OOA_FIELD_END(coverage_end), OOA_FIELD_END(coverage_end_known),
+    OOA_FIELD_END(word_swapped), OOA_FIELD_END(audio_owner), OOA_FIELD_END(intersects_frame),
+    OOA_FIELD_END(prior_unknown_coverage), OOA_FIELD_END(object_count), OOA_FIELD_END(dynamic_count),
+    OOA_FIELD_END(distribute_bed_channels), OOA_FIELD_END(alternate_ids_present), OOA_FIELD_END(payload),
+    OOA_FIELD_END(payload_bytes), OOA_FIELD_END(issue_count), OOA_FIELD_END(applies_at_known),
+    OOA_FIELD_END(sample_offset_known), OOA_FIELD_END(sample_offset), OOA_FIELD_END(duration_known),
+    OOA_FIELD_END(group_id_known), OOA_FIELD_END(duration), OOA_FIELD_END(group_id),
+    OOA_FIELD_END(codec_data_known), OOA_FIELD_END(codec_data), OOA_FIELD_END(discard_unknown),
+    OOA_FIELD_END(frame_aligned_known), OOA_FIELD_END(frame_aligned), OOA_FIELD_END(create_duplicate),
+    OOA_FIELD_END(remove_duplicate), OOA_FIELD_END(priority_known), OOA_FIELD_END(priority),
+    OOA_FIELD_END(proc_allowed_known), OOA_FIELD_END(proc_allowed), OOA_FIELD_END(content_description),
+    OOA_FIELD_END(dynamic_only), OOA_FIELD_END(lfe_present), OOA_FIELD_END(isf_format_known),
+    OOA_FIELD_END(isf_format), OOA_FIELD_END(reserved_bit_offset), OOA_FIELD_END(reserved_bit_count))
+OOA_LAYOUT(ooa_issue_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(issue),
+    OOA_FIELD_END(payload_bit))
+OOA_LAYOUT(ooa_control_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(source_index), OOA_FIELD_END(native_element_index), OOA_FIELD_END(id),
+    OOA_FIELD_END(alternate_id), OOA_FIELD_END(discard_unknown), OOA_FIELD_END(body_bit_offset),
+    OOA_FIELD_END(body_bit_count), OOA_FIELD_END(trim_present), OOA_FIELD_END(warp_mode), OOA_FIELD_END(trim_mode),
+    OOA_FIELD_END(trim_reserved), OOA_FIELD_END(trim_configs), OOA_FIELD_END(trim_count),
+    OOA_FIELD_END(disable_for_object), OOA_FIELD_END(disable_count))
+OOA_LAYOUT(ooa_gain_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(kind),
+    OOA_FIELD_END(applied), OOA_FIELD_END(policy), OOA_FIELD_END(linear), OOA_FIELD_END(raw_x),
+    OOA_FIELD_END(raw_y), OOA_FIELD_END(ramp_known), OOA_FIELD_END(start_linear), OOA_FIELD_END(begin_sample),
+    OOA_FIELD_END(end_sample), OOA_FIELD_END(parameter_known), OOA_FIELD_END(parameter))
+OOA_LAYOUT(ooa_plane_desc,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(signal_id), OOA_FIELD_END(samples), OOA_FIELD_END(sample_stride))
+OOA_LAYOUT(ooa_element_desc,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(kind), OOA_FIELD_END(element_id), OOA_FIELD_END(signal_ids),
+    OOA_FIELD_END(signal_count), OOA_FIELD_END(speakers), OOA_FIELD_END(motions), OOA_FIELD_END(surround_side_pair))
+OOA_LAYOUT(ooa_frame_desc,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(epoch), OOA_FIELD_END(sample_rate),
+    OOA_FIELD_END(sample_count), OOA_FIELD_END(start_sample), OOA_FIELD_END(codec_valid), OOA_FIELD_END(planes),
+    OOA_FIELD_END(elements))
+OOA_LAYOUT(ooa_render_config,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(profile), OOA_FIELD_END(sample_rate),
+    OOA_FIELD_END(epoch), OOA_FIELD_END(layout), OOA_FIELD_END(speakers), OOA_FIELD_END(screen_known),
+    OOA_FIELD_END(screen_bottom_left), OOA_FIELD_END(screen_width), OOA_FIELD_END(screen_height),
+    OOA_FIELD_END(cold_start_first_target))
+OOA_LAYOUT(ooa_audio_buffer,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(channel_count), OOA_FIELD_END(frame_capacity), OOA_FIELD_END(planes),
+    OOA_FIELD_END(sample_strides))
+OOA_LAYOUT(ooa_render_result,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(required_frames), OOA_FIELD_END(committed_frames), OOA_FIELD_END(output_frames),
+    OOA_FIELD_END(start_sample), OOA_FIELD_END(epoch), OOA_FIELD_END(codec_valid), OOA_FIELD_END(delay_samples),
+    OOA_FIELD_END(filter_tail))
+OOA_LAYOUT(ooa_api_v1,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(abi_major),
+    OOA_FIELD_END(abi_minor), OOA_FIELD_END(reserved), OOA_FIELD_END(query_capability),
+    OOA_FIELD_END(decoder_create), OOA_FIELD_END(decoder_destroy), OOA_FIELD_END(decoder_push),
+    OOA_FIELD_END(decoder_receive), OOA_FIELD_END(decoder_finish), OOA_FIELD_END(decoder_reset),
+    OOA_FIELD_END(decoder_pending_config), OOA_FIELD_END(decoder_accept_config), OOA_FIELD_END(decoder_diagnostic),
+    OOA_FIELD_END(frame_create), OOA_FIELD_END(frame_retain), OOA_FIELD_END(frame_release),
+    OOA_FIELD_END(frame_info), OOA_FIELD_END(frame_signal), OOA_FIELD_END(frame_element),
+    OOA_FIELD_END(frame_update), OOA_FIELD_END(frame_blob), OOA_FIELD_END(renderer_create),
+    OOA_FIELD_END(renderer_destroy), OOA_FIELD_END(renderer_process), OOA_FIELD_END(renderer_drain),
+    OOA_FIELD_END(renderer_reset), OOA_FIELD_END(renderer_diagnostic), OOA_FIELD_END(frame_source),
+    OOA_FIELD_END(frame_issue), OOA_FIELD_END(frame_control), OOA_FIELD_END(frame_gain),
+    OOA_FIELD_END(renderer_speaker))
+#undef OOA_LAYOUT
+#undef OOA_FIELD_END
+template<class T> ooa_status input(const T* src, T& value, uint32_t minimum) {
+    if (!src) return OOA_INVALID_ARGUMENT;
+    uint32_t capacity;
+    std::memcpy(&capacity, src, sizeof(capacity));
+    if (capacity < minimum) return OOA_ABI_MISMATCH;
+    std::memcpy(&value, src, prefix<T>(capacity));
+    return OOA_OK;
+}
+template<class T> ooa_status output(T* dst, T value) {
+    if (!dst) return OOA_INVALID_ARGUMENT;
+    uint32_t capacity;
+    std::memcpy(&capacity, dst, sizeof(capacity));
+    if (capacity < 3 * sizeof(uint32_t)) return OOA_ABI_MISMATCH;
+    value.struct_size = capacity;
+    value.written_size = prefix<T>(capacity);
+    value.required_size = sizeof(T);
+    std::memcpy(dst, &value, value.written_size);
+    return OOA_OK;
+}
+template<class F> ooa_status guarded(F&& call) noexcept {
+    try { return call(); }
+    catch (const std::bad_alloc&) { return OOA_OUT_OF_MEMORY; }
+    catch (...) { return OOA_DEPENDENCY_ERROR; }
+}
+#define OOA_END_FIELD(T, f) (offsetof(T, f) + sizeof(T::f))
+} // namespace host

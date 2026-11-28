@@ -442,6 +442,8 @@ Error calculate(const Target& target, const std::optional<OamdTargetScreen>& scr
                 Matrix& gains, OamdRenderDiagnostic& diagnostic) {
     const auto& native = event.source->native;
     const auto* controls = controls_of(source->native);
+    // Direct 5.1.X targets have one qualified surround pair. Stereo and 7.1.X bypass this stage.
+    const bool warp = target.mid == 2 && controls && controls->warp_mode == 1;
     const auto& objects = event.effective().objects;
     gains.assign(objects.size(), std::vector<float>(target.layout.size()));
     diagnostic = {source, {}, {}, {}, {}};
@@ -455,7 +457,6 @@ Error calculate(const Target& target, const std::optional<OamdTargetScreen>& scr
         const auto selected = select_trim(controls, target, i);
         if (selected.balance_listener || selected.balance_top_bottom) return Error::unsupported_balance;
         const auto& slot = native.program.slots[i];
-        const bool warp = controls && controls->warp_mode == 1;
         Gains row;
         if (const auto* bed = std::get_if<OamdBedSlot>(&slot)) {
             const bool lfe = bed->speaker == Label::lfe || bed->speaker == Label::lfe2;

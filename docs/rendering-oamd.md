@@ -4,7 +4,7 @@
 
 ## 呈现规则
 
-当前 profile 为 `native_room_s420_s448_v1`。ROOM、SCREEN、实际扬声器 snap 和区域身份采用 [TS 103 420](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf)；轴向声像、三轴尺寸、divergence、目标增益过渡及默认 trim 采用 [TS 103 448](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf) 的对应算法。该具名组合具有独立数值合同，商业 renderer 等价性另行验证。
+当前 profile 为 `native_room_s420_s448_v2`（编号 1）。编号 0 保留为 v1 的历史身份。ROOM、SCREEN、实际扬声器 snap 和区域身份采用 [TS 103 420](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf)；轴向声像、三轴尺寸、divergence、目标增益过渡及默认 trim 采用 [TS 103 448](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf) 的对应算法。该具名组合具有独立数值合同，商业 renderer 等价性另行验证。
 
 | 输入 | 执行语义 |
 | --- | --- |
@@ -19,6 +19,8 @@
 | priority | 保留源排序信息，完整混音保持其幅度 |
 
 `make_oamd_layout` 提供 stereo、5.1、7.1、5.1.2 顶侧、5.1.4 和 7.1.2 顶侧，分别交付 2、6、8、8、10、10 个 PCM 平面。预设采用此 profile 的标称安装位置；创建时核对角色与几何，输出顺序可以置换。设备校准和 bass management 由宿主承担。这些目标每个逻辑角色只有一个物理扬声器，`distribute_bed_channels` 置位时仍采用 S448 表 6。原始分配标志保留；自定义墙面阵列需要另行提供成员几何与分配规则。5.1 源的 Ls 到 7.1 目标落在侧方通道，后方通道仍为零。
+
+v2 在目标匹配 5.1、5.1.2 或 5.1.4 且源 `warp_mode == 1` 时执行 5.1.X warp。此时活动动态点采用 `Y′ = min(1, 2Y)`，活动非 LFE 标签床和 ISF 变换返回 `unsupported_warp`。其余情况下，动态点采用原坐标，固定床及 ISF 沿用各自支持的路由与矩阵。目标匹配依据扬声器身份和几何，同为 8 路的 5.1.2 与 7.1 具有各自语义。原生 warp 位始终保留。
 
 [ISF](formats/isf.md) 使用调用方提供的标准有符号矩阵。自定义阵列、尚未确证的 balance/warp 组合及保留工具具有类型化错误与原生来源。源属性保持可读取。每份成功结果仅声明当前实际执行的 profile。
 

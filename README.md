@@ -4,7 +4,7 @@ Open-source object-audio decoding, scene representation, and spatial rendering.
 
 OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标是提供独立于 UI 框架的对象音频处理核心 `libooa` 与版本化 C 接口。
 
-项目处于内部原型阶段。当前代码提供 AC-3/E-AC-3 分帧、EMDF/JOC/OAMD 原生解析、拥有型场景帧和扬声器几何。可选后端提供基础 PCM 解码、流式 JOC 信号重构、原生信号绑定及场景渲染。完整格式工具、空间属性组合与稳定宿主接口依照分阶段验证继续开发。
+项目处于 0.1.0 开发预览阶段。当前代码提供 AC-3/E-AC-3 分帧、EMDF/JOC/OAMD 原生解析、拥有型场景帧和扬声器几何。可选后端提供基础 PCM 解码、流式 JOC 信号重构、原生信号绑定及场景渲染。版本化 C 函数表和文件 CLI 已接入同一处理链。完整格式工具、空间属性组合与稳定宿主接口依照分阶段验证继续开发。
 
 ## 研发范围
 
@@ -17,7 +17,8 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 ## 设计文档
 
 - [顶层架构](docs/ARCHITECTURE.md)：模块职责、流式场景、时间、内存、线程与能力边界。
-- [C ABI 草案](docs/API_DESIGN.md)：目标接口、所有权和状态推进规则。
+- [宿主接口与 CLI](docs/HOST_API.md)：当前可构建接口、安装、调用和能力边界。
+- [C ABI 设计](docs/API_DESIGN.md)：完整目标契约及后续冻结条件。
 - [研发路线图](docs/ROADMAP.md)：阶段产物与发布门槛。
 - [解码器集成](docs/DECODER_INTEGRATION.md)、[E-AC-3 / JOC](docs/formats/eac3-joc.md)、[OAMD](docs/formats/oamd.md)、[原生绑定](docs/formats/joc-scene-binding.md)、[渲染](docs/rendering.md)、[相位模型](docs/algorithms/joc-phase.md)：技术合同、依赖与已核对的范围。
 - [验证方案](docs/VALIDATION.md)：语料来源、行为测试与分阶段证据。
@@ -42,9 +43,11 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | 可选场景 renderer | 已绑定物理点对象、ADM polar 增益 ramp、具名床身份与播放参考、真实目标 PCM |
 | 扬声器几何 | 物理坐标换算、2/6/8/10 通道布局、按扬声器身份与几何建立通道排列 |
 | 可选 FFmpeg 后端 | 固定源码构建、skip/aux 语法边界导出、基础 PCM 与元数据事务验证 |
+| 解码会话与 C API | 配置确认、输入背压、EOF 与 reset、独立持有帧、原生及有效属性视图；按实际构建查询模块能力 |
+| 文件 CLI | 本地文件检查、基础/对象 PCM 导出、六种原生目标布局及通用场景的顶前 5.1.2 渲染，配套 JSONL 时间/语义报告 |
 | 语料清单工具 | 来源和使用条件记录、文件大小与 SHA-256 校验 |
 
-`include/ooa/*.hpp` 是实验性内部 C++ 接口，可随原型演进。当前 CMake 的 `ooa` 静态目标用于开发与测试；版本化 C ABI、安装包和稳定宿主接口按设计草案及真实消费者验证后交付。EMDF 解析成功表示字段及边界有效，保护算法状态单独报告。对象绑定、完整原生属性渲染及其他 JOC 语义组合继续独立验收。
+`include/ooa/*.hpp` 是实验性内部 C++ 接口，可随原型演进。CMake 的 `ooa` 静态目标用于核心开发；`ooa_shared` 生成宿主使用的 `libooa`，可选 `ooa_cli` 生成命令行 `ooa`。C 头文件位于 `include/ooa/ooa.h`，当前函数表仍处于预发布验证阶段。EMDF 解析成功表示字段及边界有效，保护算法状态单独报告。对象绑定、完整原生属性渲染及其他 JOC 语义组合继续独立验收。
 
 ## 构建与测试
 
@@ -58,7 +61,7 @@ cmake --build /tmp/openobjectaudio-build/release --parallel
 ctest --test-dir /tmp/openobjectaudio-build/release --output-on-failure
 ```
 
-CTest 注册载体、EMDF、场景、几何、JOC 数学内核及语料清单的行为测试。只构建静态核心时可设置 `-DBUILD_TESTING=OFF`，此时 Python 依赖也随测试关闭。
+CTest 注册载体、EMDF、场景、几何、JOC 数学内核及语料清单的行为测试。关闭测试时可设置 `-DBUILD_TESTING=OFF`，此时 Python 依赖也随测试关闭。
 
 Clang、AppleClang 或 GCC 开发构建可同时启用 ASan 和 UBSan：
 

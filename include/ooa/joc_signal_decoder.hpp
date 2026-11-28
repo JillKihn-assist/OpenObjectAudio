@@ -28,6 +28,13 @@ struct JocSignalTiming {
     bool operator==(const JocSignalTiming&) const = default;
 };
 
+struct JocSignalFormat {
+    JocSignalProfile name;
+    JocSignalTiming timing;
+};
+// Reconstruction profile of a decoded downmix configuration (0 through 4).
+[[nodiscard]] std::optional<JocSignalFormat> joc_signal_format(unsigned downmix_config) noexcept;
+
 enum class JocClipGainInterpretation {
     etsi_103420,    // 1 + (y/32) * 2^(x-4), printed in §6.3.3.2.
     encoded_downmix // (1 + y/32) * 2^(x-4) restores the encoded downmix.
@@ -48,6 +55,9 @@ struct JocSignalInfo {
     bool filter_tail{}; // Samples produced while draining the filter histories.
     JocSignalProfile profile{JocSignalProfile::unshifted};
     JocSignalTiming timing{};
+    // Input-domain linear ramp at owner samples 0..256; absent on the filter tail.
+    struct ClipRamp { double start{}, target{}; };
+    std::optional<ClipRamp> clip_gain;
 };
 
 // A slice owns its backing storage. Row indices are JOC matrix indices.
@@ -84,6 +94,10 @@ public:
 
     explicit JocSignalDecoder(std::span<const float, 640> window, JocSignalOptions options = {});
     ~JocSignalDecoder();
+
+    // Check profile, timing, available parameter rows and identified source planes
+    // before a host acknowledges a pending stream configuration.
+    [[nodiscard]] static JocSignalStatus check_input(const JocDecodedFrame& parameters, const SceneFrame& base);
 
     // One complete parameter frame and one decoded base bed, identified by
     // speaker roles and signal IDs. Drain the previous block before submitting.
