@@ -60,7 +60,7 @@ std::optional<Target> qualify(SpeakerLayout layout) {
                                             preset == OamdLayout::surround_5_1_2_top_side
                                         ? 2
                                         : 0);
-        return Target{std::move(layout), mid, top};
+        return Target{std::move(layout), {}, mid, top};
     }
     return {};
 }
@@ -442,7 +442,7 @@ Error calculate(const Target& target, const std::optional<OamdTargetScreen>& scr
                 Matrix& gains, OamdRenderDiagnostic& diagnostic) {
     const auto& native = event.source->native;
     const auto* controls = controls_of(source->native);
-    const auto& objects = event.native().objects;
+    const auto& objects = event.effective().objects;
     gains.assign(objects.size(), std::vector<float>(target.layout.size()));
     diagnostic = {source, {}, {}, {}, {}};
     if (source == event.source) diagnostic.element_index = event.element_index;
@@ -459,12 +459,13 @@ Error calculate(const Target& target, const std::optional<OamdTargetScreen>& scr
         Gains row;
         if (const auto* bed = std::get_if<OamdBedSlot>(&slot)) {
             const bool lfe = bed->speaker == Label::lfe || bed->speaker == Label::lfe2;
-            if (source->native.program.distribute_bed_channels && !lfe)
-                return Error::unsupported_bed_distribution;
             if (warp && !lfe) return Error::unsupported_warp;
             row = bed_gains(target, *bed, native.program.slots);
-        } else if (std::holds_alternative<OamdIsfSlot>(slot)) {
-            return Error::unsupported_isf;
+        } else if (const auto* isf = std::get_if<OamdIsfSlot>(&slot)) {
+            if (warp) return Error::unsupported_warp;
+            const auto* coefficients = isf_row(target, *isf);
+            if (!coefficients) return Error::missing_isf_matrix;
+            row.assign(coefficients->begin(), coefficients->end());
         } else if (const auto err =
                        dynamic_gains(target, screen, state, slot, selected, warp, row, diagnostic);
                    err != Error::none) {
@@ -494,9 +495,7 @@ Error compare_controls(const Target& target, const std::optional<OamdTargetScree
     if (other == event.source) return Error::none;
     const auto& own = event.source->native;
     const auto& peer = other->native;
-    if (!controls_of(own) && !controls_of(peer) &&
-        own.program.distribute_bed_channels == peer.program.distribute_bed_channels)
-        return Error::none;
+    if (!controls_of(own) && !controls_of(peer)) return Error::none;
     // Use the same endpoint rules for both claims. Speaker anchors have unit
     // trim. An unsupported control retains its own source and its typed error.
     Matrix alternative;

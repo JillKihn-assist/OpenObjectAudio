@@ -40,7 +40,10 @@ struct JocBoundUpdate {
     std::shared_ptr<const JocBindingMetadata> source;
     std::size_t element_index{}, update_index{};
     std::int64_t start_sample{}, end_sample{};
+    // Present when media-time references change a decoded property.
+    std::shared_ptr<const OamdUpdate> resolved;
     [[nodiscard]] const OamdUpdate& native() const noexcept;
+    [[nodiscard]] const OamdUpdate& effective() const noexcept { return resolved ? *resolved : native(); }
 };
 
 // PCM and metadata are owned. IDs are scoped to one continuous programme.
@@ -74,8 +77,10 @@ struct JocBindingResult {
 };
 
 // Serial decoder worker. Submit the associated OAMD of a complete 1536-sample
-// owner, then bind all its regular signal slices. finish() admits its filter tail.
-// Epoch, topology or signal continuity changes require a matching decoder reset.
+// owner, then bind all its regular signal slices. The first accepted slice
+// supplies the signal profile, preroll delay and filter tail for this sequence.
+// Metadata stays on the owner's media clock. finish() admits the final tail.
+// Epoch, profile, timing, topology or continuity changes require a matching reset.
 // Returned frames retain original raw metadata, unapplied gains and PCM.
 class JocSceneBinding {
 public:

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/joc_scene_binding.hpp>
+#include "oamd_references.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -11,10 +12,14 @@ namespace {
 using Status = JocBindingStatus;
 using Source = std::shared_ptr<const JocBindingMetadata>;
 constexpr std::int64_t frame_samples = JocSignalDecoder::frame_samples;
-constexpr std::int64_t delay = JocSignalDecoder::peak_delay_samples;
-constexpr std::int64_t tail = JocSignalDecoder::tail_samples;
 constexpr auto max_sample = std::numeric_limits<std::int64_t>::max();
 constexpr auto min_sample = std::numeric_limits<std::int64_t>::min();
+
+// submit() checks the exclusive owner end before evaluating the signal clock.
+bool fits_signal_interval(std::int64_t start, JocSignalTiming timing) {
+    return start >= min_sample + timing.delay_samples &&
+           start + frame_samples - timing.delay_samples <= max_sample - timing.tail_samples;
+}
 
 // Category and native identity are separate from slot rank and plane storage.
 // Each low field is wider than the corresponding OAMD v0 transmitted field.
@@ -54,108 +59,56 @@ Status bind_slots(const OamdFrame& frame, std::vector<JocBoundSlot>& slots,
     return Status::ok;
 }
 
-// Known values may come from different signalled updates. If no value is
-// available, preserve the native reason (e.g. reserved versus missing).
-template<class T, class Equal = std::equal_to<>>
-bool same_input(const OamdValue<T>& a, const OamdValue<T>& b, Equal equal = {}) {
-    if (a.value && b.value) return equal(*a.value, *b.value);
-    return !a.value && !b.value && a.origin == b.origin;
+struct Pending {
+    JocBoundUpdate event;
+    // Owner submission order, then event time within that owner. The decoder
+    // supplies the actual coded divergence value (including extension ambiguity).
+    std::uint64_t ordinal{};
+    std::int64_t start() const { return event.start_sample; }
+};
+
+bool same_divergence(const OamdValue<double>& a, const OamdValue<double>& b) {
+    return a.value == b.value && (a.value || a.origin == b.origin);
 }
 
-bool reuses(OamdUpdateMode mode, const std::optional<unsigned>& mask, unsigned bit) {
-    return mode == OamdUpdateMode::reuse || (mode == OamdUpdateMode::mixed && !(*mask & bit));
-}
-
-// §5.6.1.1: only a differential predecessor is clamped before adding deltas.
-// Current-block precision, distance and screen metadata are independent inputs.
-std::array<int, 3> delta_base(const OamdPosition& p) {
-    auto coarse = p.coarse;
-    if (p.differential) {
-        coarse[0] = std::clamp(coarse[0], 0, 62);
-        coarse[1] = std::clamp(coarse[1], 0, 62);
-        coarse[2] = std::clamp(coarse[2], -15, 15);
+void resolve_divergence(OamdObjectState& object, const JocBoundUpdate* previous, std::size_t slot,
+                        bool adjacent, bool unique_predecessor) {
+    const auto temporal = previous ? previous->effective().objects[slot].divergence : OamdValue<double>{};
+    if (!adjacent) {
+        if (!same_divergence(object.divergence, temporal)) {
+            object.divergence = {OamdOrigin::ambiguous_predecessor, {}};
+            object.divergence_temporal_candidate = temporal;
+        }
+        return;
     }
-    return coarse;
+    if (!previous || !unique_predecessor) return;
+    object.divergence = {temporal.value ? OamdOrigin::previous_update : temporal.origin, temporal.value};
+    if (temporal.origin == OamdOrigin::ambiguous_predecessor) object.divergence_temporal_candidate = temporal;
 }
 
-bool same_block_inputs(const OamdObjectState& event, const OamdObjectState& coded,
-                       const OamdObjectState& temporal) {
-    const auto basic = [&](unsigned bit) { return reuses(event.basic_mode, event.basic_mask, bit); };
-    const auto render = [&](unsigned bit) { return reuses(event.render_mode, event.render_mask, bit); };
-    if ((basic(1) && !same_input(coded.gain_db, temporal.gain_db)) ||
-        (basic(2) && !same_input(coded.priority, temporal.priority))) return false;
-
-    if (render(1)) {
-        // Reuse carries coarse coordinates and distance. The current block
-        // supplies its own refinement, including a return to zero refinement.
-        if (!same_input(coded.position, temporal.position, [](const auto& a, const auto& b) {
-            return a.coarse == b.coarse && a.differential == b.differential &&
-                   a.distance_factor == b.distance_factor;
-        })) return false;
-    } else if ((event.position.value && event.position.value->differential) ||
-               event.position.origin == OamdOrigin::missing_predecessor) {
-        if (!same_input(coded.position, temporal.position, [](const auto& a, const auto& b) {
-            return delta_base(a) == delta_base(b);
-        })) return false;
-    }
-    if (render(2) && !same_input(coded.zones, temporal.zones, [](const auto& a, const auto& b) {
-            return a.horizontal == b.horizontal && a.elevation == b.elevation;
-        })) return false;
-    if (render(4) && !same_input(coded.size, temporal.size)) return false;
-    if (render(8) && !same_input(coded.screen, temporal.screen, [](const auto& a, const auto& b) {
-            return a.referenced == b.referenced && a.screen_factor == b.screen_factor &&
-                   a.depth_factor == b.depth_factor;
-        })) return false;
-    // Full reuse also inherits snap. Mixed/full updates carry a snap bit.
-    return event.render_mode != OamdUpdateMode::reuse || same_input(coded.snap, temporal.snap);
-}
-
-bool accepts_predecessor(const JocBoundUpdate& event, const JocBoundUpdate* previous) {
-    const auto& element = std::get<OamdObjects>(event.source->native.elements[event.element_index].data);
-    const auto& states = element.updates[event.update_index].objects;
-    constexpr OamdValue<double> missing_predecessor{};
-    for (std::size_t slot = 0; slot < states.size(); ++slot) {
-        const auto& state = states[slot];
-        const auto* temporal = previous ? &previous->native().objects[slot] : nullptr;
-        // For mode 1 the resolved native value represents the input divergence,
-        // including the decoder's consensus at a multi-element owner boundary.
-        if (state.divergence_reused && !same_input(state.divergence,
-                temporal ? temporal->divergence : missing_predecessor))
-            return false;
-        if (event.update_index) {
-            // The previous block of this element precedes this event in every
-            // accepted timeline. Only an inserted intervening event changes it.
-            const auto& coded = element.updates[event.update_index - 1].objects[slot];
-            if (!same_block_inputs(state, coded, *temporal)) return false;
+JocBoundUpdate resolve(const Pending& pending, const std::optional<JocBoundUpdate>& previous,
+                       std::uint64_t last_ordinal) {
+    auto event = pending.event;
+    const auto& native = event.native();
+    const bool adjacent = pending.ordinal == last_ordinal + 1;
+    const bool unique_predecessor = event.update_index != 0 || event.source->native.unique_divergence_predecessor;
+    const auto* prior = previous ? &previous->effective() : nullptr;
+    std::shared_ptr<OamdUpdate> resolved;
+    for (std::size_t i = 0; i < native.objects.size(); ++i) {
+        const auto& raw = native.objects[i];
+        auto object = raw;
+        const auto* old = prior ? &prior->objects[i] : nullptr;
+        const auto& slots = resolved ? resolved->objects : native.objects;
+        detail::resolve_oamd_references(object, old, i ? &slots[i - 1] : nullptr);
+        if (object.divergence_reused)
+            resolve_divergence(object, previous ? &*previous : nullptr, i, adjacent, unique_predecessor);
+        if (object != raw) {
+            if (!resolved) resolved = std::make_shared<OamdUpdate>(native);
+            resolved->objects[i] = std::move(object);
         }
     }
-    return true;
-}
-
-Status order_updates(std::vector<JocBoundUpdate>& pending, const Source& source,
-                     const std::optional<JocBoundUpdate>& current,
-                     std::optional<std::int64_t> last_owner_final_start) {
-    // Validate the final timeline once. An intermediate insertion order can
-    // create a temporary predecessor that no sample will ever observe.
-    std::ranges::sort(pending, {}, &JocBoundUpdate::start_sample);
-    const JocBoundUpdate* previous = current ? &*current : nullptr;
-    for (const auto& event : pending) {
-        if (previous && event.start_sample == previous->start_sample) return Status::conflicting_time;
-        bool changed = previous && previous->source == source; // Existing event after an insertion.
-        if (event.source == source) {
-            if (event.update_index) {
-                changed = !previous || previous->source != source ||
-                          previous->element_index != event.element_index ||
-                          previous->update_index + 1 != event.update_index;
-            } else {
-                const auto prior_start = previous ? std::optional{previous->start_sample} : std::nullopt;
-                changed = prior_start != last_owner_final_start;
-            }
-        }
-        if (changed && !accepts_predecessor(event, previous)) return Status::dependent_update_order;
-        previous = &event;
-    }
-    return Status::ok;
+    event.resolved = std::move(resolved);
+    return event;
 }
 
 } // namespace
@@ -176,15 +129,14 @@ std::span<const float> JocBoundFrame::samples(SignalId id) const noexcept {
 struct JocSceneBinding::State {
     Source owner;
     std::size_t rows{};
-    bool lfe{}, closed{}, started{};
-    std::int64_t next_audio{}, regular_end{};
+    bool lfe{}, closed{};
+    std::optional<JocSignalInfo> last_audio;
+    std::uint32_t regular_remaining{}, tail_remaining{};
     std::vector<Source> payloads;
     Source prior_unknown_coverage;
     std::optional<JocBoundUpdate> previous, current;
-    // Time boundary of the latest owner carrying object updates. Used only
-    // to recognize uninterrupted submission order, never as a property value.
-    std::optional<std::int64_t> last_owner_final_start;
-    std::vector<JocBoundUpdate> updates;
+    std::uint64_t submitted_ordinal{}, delivered_ordinal{};
+    std::vector<Pending> updates;
 };
 
 JocSceneBinding::JocSceneBinding() : state_(std::make_unique<State>()) {}
@@ -193,11 +145,12 @@ JocSceneBinding::~JocSceneBinding() = default;
 Status JocSceneBinding::submit(JocBindingOrigin origin, const OamdFrame& frame) {
     auto& state = *state_;
     if (state.closed) return Status::input_closed;
-    if (state.owner && state.next_audio != state.regular_end) return Status::need_audio;
+    if (state.regular_remaining) return Status::need_audio;
     const auto& info = origin.owner;
     const auto start = info.start_sample;
     if (info.sample_count != frame_samples || info.sample_rate == 0 ||
-        start < min_sample + delay || start > max_sample - (frame_samples + tail - delay))
+        start > max_sample - frame_samples ||
+        (state.last_audio && !fits_signal_interval(start, state.last_audio->timing)))
         return Status::invalid_interval;
     if (state.owner) {
         const auto& last = state.owner->origin.owner;
@@ -207,7 +160,7 @@ Status JocSceneBinding::submit(JocBindingOrigin origin, const OamdFrame& frame) 
             return Status::topology_change;
     }
     const auto offset = origin.oamd_config.sample_offset.value_or(0);
-    if (offset > 2047) return Status::invalid_interval;
+    if (offset > 2047 || start > max_sample - offset) return Status::invalid_interval;
     const auto applies_at = start + offset;
     std::optional<std::int64_t> coverage_end;
     if (const auto duration = origin.oamd_config.duration) {
@@ -233,8 +186,7 @@ Status JocSceneBinding::submit(JocBindingOrigin origin, const OamdFrame& frame) 
     // §5.3.2 permits eight updates per object per codec frame. All default
     // object elements share the programme's slots and may contribute updates.
     std::size_t count{};
-    std::vector<JocBoundUpdate> pending;
-    std::optional<std::int64_t> owner_final_start;
+    std::vector<Pending> pending;
     for (std::size_t element = 0; element < frame.elements.size(); ++element) {
         const auto* objects = std::get_if<OamdObjects>(&frame.elements[element].data);
         if (!objects) continue;
@@ -242,27 +194,27 @@ Status JocSceneBinding::submit(JocBindingOrigin origin, const OamdFrame& frame) 
         if (count > 8) return Status::too_many_updates;
         for (std::size_t i = 0; i < objects->updates.size(); ++i) {
             const auto& update = objects->updates[i];
+            if (update.objects.size() != frame.program.slots.size()) return Status::unresolved_program;
             if (applies_at > max_sample - update.start_sample) return Status::invalid_interval;
             const auto begin = applies_at + update.start_sample;
             if (begin > max_sample - update.ramp_samples) return Status::invalid_interval;
-            JocBoundUpdate event{source, element, i, begin, begin + update.ramp_samples};
-            pending.push_back(std::move(event));
-            if (!owner_final_start || begin > *owner_final_start) owner_final_start = begin;
+            pending.push_back({{source, element, i, begin, begin + update.ramp_samples, {}}, 0});
         }
     }
-    if (owner_final_start) {
+    auto ordinal = state.submitted_ordinal;
+    if (!pending.empty()) {
+        std::ranges::sort(pending, {}, &Pending::start);
+        for (auto& update : pending) update.ordinal = ++ordinal;
         pending.insert(pending.end(), state.updates.begin(), state.updates.end());
-        auto status = order_updates(pending, source, state.current, state.last_owner_final_start);
-        if (status != Status::ok) return status;
+        std::ranges::sort(pending, {}, &Pending::start);
+        if (std::ranges::adjacent_find(pending, std::equal_to<>{}, &Pending::start) != pending.end())
+            return Status::conflicting_time;
     }
     state.payloads.push_back(source);
-    if (owner_final_start) {
-        state.updates = std::move(pending);
-        state.last_owner_final_start = owner_final_start;
-    }
-    if (!state.owner) state.next_audio = start - delay;
+    if (!pending.empty()) state.updates = std::move(pending);
+    state.submitted_ordinal = ordinal;
     state.owner = std::move(source);
-    state.regular_end = start - delay + frame_samples;
+    state.regular_remaining = frame_samples;
     state.rows = rows;
     state.lfe = lfe;
     return Status::ok;
@@ -273,22 +225,30 @@ JocBindingResult JocSceneBinding::bind(const JocSignalBlock& block) {
     if (!state.owner) return {state.closed ? Status::end_of_stream : Status::need_metadata, {}};
     const auto& info = block.info();
     const auto& origin = state.owner->origin.owner;
-    const bool at_tail = state.next_audio >= state.regular_end;
+    const bool at_tail = state.regular_remaining == 0;
     if (at_tail && !state.closed) return {Status::need_metadata, {}};
-    const auto limit = state.regular_end + (at_tail ? tail : 0);
-    if (state.next_audio == limit) return {Status::end_of_stream, {}};
+    auto& remaining = at_tail ? state.tail_remaining : state.regular_remaining;
+    if (remaining == 0) return {Status::end_of_stream, {}};
     if (info.filter_tail != at_tail || info.epoch != origin.epoch ||
-        info.sample_rate != origin.sample_rate || info.start_sample != state.next_audio ||
-        info.sample_count == 0 || info.sample_count > limit - state.next_audio)
+        info.sample_rate != origin.sample_rate || info.sample_count == 0 ||
+        info.sample_count > remaining)
         return {Status::incompatible_audio, {}};
-    if (state.started && info.boundary != JocSignalBoundary::continuous)
+    const auto& last = state.last_audio;
+    if (last && (info.profile != last->profile || info.timing != last->timing))
+        return {Status::discontinuity, {}};
+    if (!last && !fits_signal_interval(origin.start_sample, info.timing))
+        return {Status::invalid_interval, {}};
+    const auto next = last ? last->start_sample + last->sample_count
+                           : origin.start_sample - info.timing.delay_samples;
+    if (info.start_sample != next) return {Status::incompatible_audio, {}};
+    if (last && info.boundary != JocSignalBoundary::continuous)
         return {Status::discontinuity, {}};
     if (state.rows != block.row_count()) return {Status::incompatible_rows, {}};
     if (state.lfe && block.lfe().empty()) return {Status::missing_lfe, {}};
     if (!state.lfe && !block.lfe().empty()) return {Status::unexpected_lfe, {}};
 
-    const auto end = state.next_audio + info.sample_count;
-    const auto update_end = std::ranges::lower_bound(state.updates, end, {}, &JocBoundUpdate::start_sample);
+    const auto end = next + info.sample_count;
+    const auto update_end = std::ranges::lower_bound(state.updates, end, {}, &Pending::start);
     auto frame = std::make_shared<JocBoundFrame>();
     frame->audio = block;
     frame->audio_owner = state.owner;
@@ -301,7 +261,16 @@ JocBindingResult JocSceneBinding::bind(const JocSignalBlock& block) {
     }
     frame->previous = state.previous;
     frame->current = state.current;
-    frame->updates.assign(state.updates.begin(), update_end);
+    auto current = state.current;
+    auto previous = state.previous;
+    auto ordinal = state.delivered_ordinal;
+    for (auto it = state.updates.begin(); it != update_end; ++it) {
+        auto update = resolve(*it, current, ordinal);
+        previous = current;
+        current = update;
+        ordinal = it->ordinal;
+        frame->updates.push_back(std::move(update));
+    }
 
     for (const auto& payload : frame->payloads) {
         if (!payload->coverage_end && (!state.prior_unknown_coverage ||
@@ -311,13 +280,13 @@ JocBindingResult JocSceneBinding::bind(const JocSignalBlock& block) {
     std::erase_if(state.payloads, [end](const Source& payload) {
         return payload->applies_at < end && payload->coverage_end.value_or(payload->applies_at) <= end;
     });
-    for (const auto& update : frame->updates) {
-        state.previous = state.current;
-        state.current = update;
-    }
+    state.previous = std::move(previous);
+    state.current = std::move(current);
+    state.delivered_ordinal = ordinal;
     state.updates.erase(state.updates.begin(), update_end);
-    state.next_audio = end;
-    state.started = true;
+    if (!last) state.tail_remaining = info.timing.tail_samples;
+    remaining -= info.sample_count;
+    state.last_audio = info;
     return {Status::ok, std::move(frame)};
 }
 

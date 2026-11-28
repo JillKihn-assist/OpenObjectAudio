@@ -24,6 +24,9 @@ using ooa::etsi_ts103420::prot64;
 constexpr auto normal = "03046c00051d205804094a42c02000";
 constexpr auto swapped = "03046c00052948580408e902c02000";
 constexpr auto with_lfe = "05847000051d25290b00810b70580400";
+// Same LFE and dynamic slots in two object elements. Starts 0 and 32,
+// with respective ramp lengths 0 and 512.
+constexpr auto with_lfe_pair = "05887000051d25290b00810b705804003800168e929485804085b82c0200";
 // Standard L/R/LFE, second bed L/R, ISF M1/M2/M3/U1, one dynamic.
 constexpr auto mixed = "127c202a00800442400028e9292164749490b23a4a48591dbc580400";
 // so=18, bo=3/8/10, ramp=512/2048/0. First dynamic inactive at bo=8.
@@ -60,9 +63,11 @@ JocBindingOrigin source(std::int64_t start, std::optional<std::uint16_t> offset 
     return origin;
 }
 
-JocDecodedFrame parameters(std::size_t count, unsigned sequence, bool swap_rows = false) {
+JocDecodedFrame parameters(std::size_t count, unsigned sequence, bool swap_rows = false,
+                           unsigned config = 0) {
     JocDecodedFrame p;
-    p.channels = 5;
+    p.downmix_config = config;
+    p.channels = config == 4 ? 7 : 5;
     p.sequence_count = sequence;
     p.clip_gain_x = 4;
     p.clip_gain = 1;
@@ -72,17 +77,18 @@ JocDecodedFrame parameters(std::size_t count, unsigned sequence, bool swap_rows 
         row.side_info_present = true;
         row.band_count = row.data_points = 1;
         row.quantization_steps = 96;
-        row.coefficients.assign(5, 48);
-        row.coefficients[(swap_rows ? 1 - r : r) % 5] = 53;
+        row.coefficients.assign(p.channels, 48);
+        row.coefficients[(swap_rows ? 1 - r : r) % p.channels] = 53;
     }
     return p;
 }
 
-std::shared_ptr<const SceneFrame> base(std::int64_t start, bool lfe = false) {
+std::shared_ptr<const SceneFrame> base(std::int64_t start, bool lfe = false, bool heights = false) {
     SceneFrameData data;
     data.info = source(start).owner;
     std::vector<Role> roles{Role::front_left, Role::front_right, Role::centre,
                             Role::surround_left, Role::surround_right};
+    if (heights) roles.insert(roles.end(), {Role::top_front_left, Role::top_front_right});
     if (lfe) roles.push_back(Role::lfe);
     DirectSpeakers bed;
     for (unsigned c = 0; c < roles.size(); ++c) {
@@ -338,15 +344,13 @@ void rejected_transactions() {
     // The update at 2016 fully reuses the signalled sample-zero properties.
     CHECK(b.submit(source(0), metadata("0304740807e51d2058040a25290b008140")) == S::ok);
     CHECK(b.bind(good).status == S::ok);
-    CHECK(b.submit(source(1536), metadata(swapped)) == S::dependent_update_order);
-    CHECK(b.submit(source(1536), metadata()) == S::ok); // inserted predecessor has the same properties
+    CHECK(b.submit(source(1536), metadata(swapped)) == S::ok);
     b.reset();
     CHECK(b.submit(source(0), metadata(maximum)) == S::ok);
     CHECK(b.bind(good).status == S::ok);
     // A pending update at 2047 falls between this new owner's 1536 and
     // 2304 updates; the latter reuses properties decoded from its first.
-    CHECK(b.submit(source(1536), metadata("030474080305294858040a23a40b008140")) == S::dependent_update_order);
-    CHECK(b.submit(source(1536), metadata("0304740803051d2058040a25290b008140")) == S::ok);
+    CHECK(b.submit(source(1536), metadata("030474080305294858040a23a40b008140")) == S::ok);
     b.reset();
     CHECK(b.submit(source(0), metadata("0304740807e51d2058040a25290b008140")) == S::ok);
     CHECK(b.bind(good).status == S::ok);
@@ -358,8 +362,16 @@ void rejected_transactions() {
     const auto hi = std::numeric_limits<std::int64_t>::max();
     const auto lo = std::numeric_limits<std::int64_t>::min();
     b.reset();
-    CHECK(b.submit(source(lo + 576), metadata()) == S::invalid_interval);
-    CHECK(b.submit(source(hi - 2110), metadata()) == S::invalid_interval);
+    // Owner metadata has its own clock. The first actual block supplies
+    // the preroll and tail needed to validate the audio interval.
+    for (auto start : {lo + 576, hi - 2110}) {
+        CHECK(b.submit(source(start), metadata()) == S::ok);
+        CHECK(b.submit(source(0), metadata()) == S::need_audio);
+        CHECK(b.bind(good).status == S::invalid_interval);
+        b.reset();
+    }
+    CHECK(b.submit(source(hi - 1535), metadata()) == S::invalid_interval);
+    CHECK(b.submit(source(hi - 2046, 2047), metadata()) == S::invalid_interval);
     from = source(hi - 3000, 512);
     from.oamd_config.duration = 3000;
     CHECK(b.submit(from, metadata()) == S::invalid_interval); // explicit coverage endpoint
@@ -367,6 +379,181 @@ void rejected_transactions() {
     CHECK(b.submit(source(hi - 3000, 2047), metadata(maximum)) == S::invalid_interval); // event start
     CHECK(b.submit(source(lo + 577), metadata()) == S::ok);
     CHECK(b.bind(signal(lo + 577)).status == S::ok);
+}
+
+void shifted_timeline(unsigned config) {
+    const std::array<int, 4> events{0, 32, 1536, 2047};
+    const std::array<int, 4> ramps{0, 512, 0, 0};
+    // Source owners -1536, 0, 1536. The second wrapper starts after the third.
+    const std::array<int, 3> onsets{0, 2047, 1536}, ends{32, 2048, 3072};
+    JocSceneBinding binding;
+    JocSignalDecoder signals(prot64);
+    std::shared_ptr<const JocBoundFrame> held;
+    int next = -1536 - 1217;
+    auto read_to = [&](int until, int owner, bool tail = false) {
+        while (next < until) {
+            auto raw = signals.receive(until - next);
+            CHECK(raw.status == JocSignalStatus::ok);
+            auto result = binding.bind(raw.block);
+            CHECK(result.status == S::ok);
+            const auto& f = *result.frame;
+            const auto& info = f.audio.info();
+            CHECK(info.start_sample == next && info.filter_tail == tail);
+            CHECK(info.profile == JocSignalProfile::ooa_phase_48k_v1);
+            CHECK((info.timing == JocSignalTiming{1217, 2432}));
+            CHECK(f.audio_owner->origin.owner.start_sample == (owner - 1) * 1536);
+            const int end = next + static_cast<int>(info.sample_count);
+            CHECK(next < end && end <= until);
+            const auto first = std::ranges::lower_bound(events, next) - events.begin();
+            const auto last = std::ranges::lower_bound(events, end) - events.begin();
+            CHECK(f.updates.size() == last - first);
+            CHECK(bool(f.current) == (first > 0) && bool(f.previous) == (first > 1));
+            if (f.current) CHECK(f.current->start_sample == events[first - 1]);
+            if (f.previous) CHECK(f.previous->start_sample == events[first - 2]);
+            for (auto i = first; i < last; ++i) {
+                const auto& u = f.updates[i - first];
+                CHECK(u.start_sample == events[i] && u.end_sample == events[i] + ramps[i]);
+                if (i == 1) held = result.frame;
+            }
+            std::size_t overlaps{};
+            for (int i = 0; i <= owner; ++i) {
+                if (onsets[i] >= end || ends[i] <= next) continue;
+                CHECK(overlaps < f.payloads.size());
+                const auto& payload = f.payloads[overlaps++];
+                CHECK(payload->origin.owner.start_sample == (i - 1) * 1536);
+                CHECK(payload->applies_at == onsets[i] && payload->coverage_end == ends[i]);
+            }
+            CHECK(f.payloads.size() == overlaps);
+            const auto lfe = f.samples(f.audio_owner->slots.front().signal);
+            CHECK(lfe.data() == raw.block.lfe().data() && lfe.size() == info.sample_count);
+            for (int t = next; t < end; ++t) {
+                const float expected = t < -1536 || t >= 3072 ? 0 : static_cast<float>(
+                    .25 * std::sin(2 * std::numbers::pi * 55 * ((t + 1536) % 1536) / 48000));
+                CHECK(lfe[t - next] == expected);
+            }
+            next = end;
+        }
+    };
+    auto submit = [&](int owner, std::optional<unsigned> duration) {
+        const int start = (owner - 1) * 1536;
+        auto origin = source(start, onsets[owner] - start);
+        origin.oamd_config.duration = duration;
+        CHECK(binding.submit(origin, metadata(owner == 0 ? with_lfe_pair : with_lfe)) == S::ok);
+        CHECK(signals.submit(parameters(2, owner, false, config), *base(start, true, config == 4))
+              == JocSignalStatus::ok);
+    };
+    submit(0, 32);
+    read_to(-1217, 0);
+    submit(1, 1);
+    for (int end : {0, 32, 33, 319}) read_to(end, 1);
+    submit(2, {});
+    read_to(1536, 2);
+    read_to(1855, 2);
+    binding.finish();
+    signals.finish();
+    for (int end : {2047, 2048, 3072, 4287}) read_to(end, 2, true);
+    CHECK(signals.receive(1).status == JocSignalStatus::end_of_stream);
+    CHECK(binding.bind({}).status == S::end_of_stream);
+    binding.reset();
+    signals.reset();
+    CHECK(held && held->audio_owner->origin.owner.start_sample == 0);
+    CHECK(held->updates.front().source->origin.owner.start_sample == -1536);
+    CHECK(held->updates.front().source->native.payload == metadata(with_lfe_pair).payload);
+    CHECK(held->samples(held->audio_owner->slots.front().signal).front() != 0);
+}
+
+void signal_clock_transactions() {
+    JocSceneBinding binding;
+    JocSignalDecoder shifted(prot64), dry(prot64), early(prot64), later(prot64);
+    auto input = [](JocSignalDecoder& decoder, std::int64_t start, unsigned config, unsigned seq = 0) {
+        CHECK(decoder.submit(parameters(2, seq, false, config), *base(start)) == JocSignalStatus::ok);
+    };
+    auto read = [](JocSignalDecoder& decoder, unsigned count) {
+        auto result = decoder.receive(count);
+        CHECK(result.status == JocSignalStatus::ok);
+        return result.block;
+    };
+    CHECK(binding.submit(source(0), metadata()) == S::ok);
+    // A rejected first block leaves the choice of profile open.
+    CHECK(binding.bind(signal(0, 1)).status == S::incompatible_rows);
+    input(shifted, 0, 3);
+    CHECK(binding.bind(read(shifted, 64)).status == S::ok);
+    CHECK(binding.submit(source(1536), metadata()) == S::need_audio);
+    // Both independent workers reach the expected media sample, with matching
+    // row count, epoch and rate. One uses the dry clock, the other is draining.
+    input(dry, -640, 0);
+    read(dry, 64);
+    const auto wrong_clock = read(dry, 1);
+    CHECK(wrong_clock.info().start_sample == 64 - 1217);
+    CHECK(wrong_clock.info().boundary == JocSignalBoundary::continuous);
+    CHECK(binding.bind(wrong_clock).status == S::discontinuity);
+    input(early, 64 - 1536, 3);
+    read(early, 1536);
+    early.finish();
+    const auto early_tail = read(early, 1);
+    CHECK(early_tail.info().start_sample == wrong_clock.info().start_sample);
+    CHECK(binding.bind(early_tail).status == S::incompatible_audio);
+    CHECK(binding.bind(read(shifted, 1536)).status == S::ok);
+    shifted.finish();
+    const auto tail = read(shifted, 1);
+    CHECK(binding.bind(tail).status == S::need_metadata);
+    binding.finish();
+    input(later, 0, 3);
+    read(later, 1536);
+    input(later, 1536, 3, 1);
+    const auto late_regular = read(later, 1);
+    CHECK(late_regular.info().start_sample == tail.info().start_sample);
+    CHECK(binding.bind(late_regular).status == S::incompatible_audio);
+    const auto next_tail = read(shifted, 1);
+    CHECK(binding.bind(next_tail).status == S::incompatible_audio);
+    CHECK(binding.bind(tail).status == S::ok);
+    CHECK(binding.bind(next_tail).status == S::ok);
+    binding.reset();
+    CHECK(binding.submit(source(-640), metadata()) == S::ok);
+    CHECK(binding.bind(signal(-640)).status == S::ok);
+}
+
+void signal_interval_bounds() {
+    const auto lo = std::numeric_limits<std::int64_t>::min();
+    const auto hi = std::numeric_limits<std::int64_t>::max();
+    JocSignalDecoder shifted(prot64);
+    CHECK(shifted.submit(parameters(2, 0, false, 3), *base(0)) == JocSignalStatus::ok);
+    const auto phase_block = shifted.receive(1536).block;
+    // These metadata intervals fit the dry clock. A failed probe with the
+    // longer phase preroll or tail leaves the owner available for the dry PCM.
+    for (auto start : {lo + 577, hi - 2111}) {
+        JocSceneBinding binding;
+        CHECK(binding.submit(source(start), metadata()) == S::ok);
+        CHECK(binding.bind(phase_block).status == S::invalid_interval);
+        CHECK(binding.bind(signal(start)).status == S::ok);
+    }
+    for (unsigned config : {0, 3}) {
+        const int delay = config == 0 ? 577 : 1217, tail = config == 0 ? 1152 : 2432;
+        const auto last_owner = hi - (1536 + tail - delay);
+        for (auto start : {lo + delay, last_owner, last_owner - 1535}) {
+            JocSceneBinding binding;
+            JocSignalDecoder signals(prot64);
+            CHECK(binding.submit(source(start), metadata()) == S::ok);
+            CHECK(signals.submit(parameters(2, 0, false, config), *base(start)) == JocSignalStatus::ok);
+            if (start == last_owner) binding.finish(); // The regular audio is still pending.
+            auto regular = binding.bind(signals.receive(1536).block);
+            CHECK(regular.status == S::ok && regular.frame->audio.info().start_sample == start - delay);
+            if (start == last_owner - 1535)
+                CHECK(binding.submit(source(start + 1536), metadata()) == S::invalid_interval);
+            binding.finish();
+            signals.finish();
+            auto end = start - delay + 1536;
+            for (;;) {
+                auto raw = signals.receive(1536);
+                if (raw.status == JocSignalStatus::end_of_stream) break;
+                CHECK(raw.status == JocSignalStatus::ok && binding.bind(raw.block).status == S::ok);
+                CHECK(raw.block.info().start_sample == end);
+                end += raw.block.info().sample_count;
+            }
+            CHECK(end == start - delay + 1536 + tail);
+            CHECK(binding.bind({}).status == S::end_of_stream);
+        }
+    }
 }
 
 void coverage_without_endpoint() {
@@ -407,7 +594,9 @@ void owners_without_updates() {
     OamdDecoder decoder;
     auto owner = [&](unsigned sequence, std::string_view hex) {
         auto start = static_cast<std::int64_t>(sequence) * 1536;
-        CHECK(binding.submit(source(start), metadata(decoder, hex)) == S::ok);
+        auto decoded = metadata(decoder, hex);
+        if (hex == full) std::get<OamdObjects>(decoded.elements[0].data).updates[0].objects[0].divergence.value = 1;
+        CHECK(binding.submit(source(start), decoded) == S::ok);
         CHECK(signals.submit(parameters(1, sequence), *base(start)) == JocSignalStatus::ok);
         auto result = binding.bind(signals.receive(1536).block);
         CHECK(result.status == S::ok);
@@ -422,16 +611,20 @@ void owners_without_updates() {
     CHECK(later->current && later->current->source == active->audio_owner && later->updates.empty());
     CHECK(later->current->native().objects[0].active && later->current->start_sample == 1536);
     CHECK(std::get<OamdTrim>(later->audio_owner->native.elements[0].data).mode == OamdTrimMode::defaults);
-    const auto unknown = owner(3, orphan);
+    const auto after_trim = owner(3, "01085400045f7e0100a068");
+    CHECK(after_trim->updates[0].native().objects[0].divergence.value == 0);
+    CHECK(after_trim->updates[0].effective().objects[0].divergence.value == 1);
+    const auto unknown = owner(4, orphan);
     const auto& native = unknown->audio_owner->native;
-    CHECK(unknown->current->source == active->audio_owner && unknown->updates.empty());
+    CHECK(unknown->current->source == after_trim->audio_owner && unknown->updates.empty());
     CHECK(native.issues.size() == 1 && native.issues[0].issue == OamdIssue::missing_object_element);
     CHECK(std::holds_alternative<std::monostate>(native.elements[0].data));
     CHECK(native.payload == metadata(orphan).payload);
-    const auto reused = owner(4, "01085400045f7e0100a068");
+    const auto reused = owner(5, "01085400045f7e0100a068");
     const auto& state = reused->updates.front().native().objects[0];
     CHECK(state.divergence_reused && state.divergence.origin == OamdOrigin::unresolved_extension);
     CHECK(!state.divergence.value);
+    CHECK(reused->updates.front().effective().objects[0].divergence == state.divergence);
 }
 
 void multiple_object_elements() {
@@ -441,7 +634,10 @@ void multiple_object_elements() {
         JocSceneBinding b;
         JocSignalDecoder audio(prot64);
         OamdDecoder decoder;
-        CHECK(b.submit(source(0), metadata(decoder, hex)) == S::ok);
+        auto owners = metadata(decoder, hex);
+        auto& later = std::get<OamdObjects>(owners.elements[hex == ordered ? 1 : 0].data);
+        later.updates[0].objects[0].divergence.value = 1;
+        CHECK(b.submit(source(0), owners) == S::ok);
         CHECK(audio.submit(parameters(1, 0), *base(0)) == JocSignalStatus::ok);
         auto first = b.bind(audio.receive(577 + 32).block).frame;
         auto second = b.bind(audio.receive(1).block).frame;
@@ -461,6 +657,9 @@ void multiple_object_elements() {
         const auto& slot = continued->updates[0].native().objects[0];
         CHECK(slot.divergence_reused && slot.divergence.origin == OamdOrigin::previous_update);
         CHECK(slot.divergence.value == 0 && continued->current->start_sample == 32);
+        CHECK(continued->current->effective().objects[0].divergence.value == 1);
+        // Both original candidates supplied 0. The adjusted later element has no unique reference.
+        CHECK(continued->updates[0].effective().objects[0].divergence == slot.divergence);
     }
     JocSceneBinding b;
     CHECK(b.submit(source(0), metadata("01085400045f7e010024000300")) == S::conflicting_time);
@@ -484,7 +683,8 @@ void multiple_object_elements() {
 void divergence_reuse_order() {
     constexpr auto reserved = "01085400045f7e0100a27c20", orphan = "010544f840";
     constexpr auto reuse = "01085400045f7e0100a068", explicit_one = "01085400045f7e0100a066";
-    for (std::string_view initial : {reserved, orphan, explicit_one}) {
+    constexpr auto explicit_half = "01085400045f7e0100a060"; // Table 41, index 0.
+    for (std::string_view initial : {reserved, orphan, explicit_half, explicit_one}) {
         for (std::string_view delayed : {reserved, reuse}) {
             OamdDecoder decoder;
             JocSceneBinding b;
@@ -503,45 +703,43 @@ void divergence_reuse_order() {
             // A directly coded reserved value remains independent. A mode-1
             // reuse of the very same unavailable value depends on its source.
             const bool changes_value = delayed == reuse && initial != explicit_one;
-            if (changes_value) {
-                CHECK(b.submit(source(3072), present) == S::dependent_update_order);
-                CHECK(b.submit(source(3072, 512), present) == S::ok);
-            } else {
-                CHECK(b.submit(source(3072), present) == S::ok);
-            }
+            CHECK(b.submit(source(3072), present) == S::ok);
             auto r = audio(2);
             CHECK(r->updates.size() == 2);
-            const auto& from = r->updates[changes_value ? 0 : 1];
+            const auto& from = r->updates[1];
             CHECK(from.start_sample == 3583);
-            const auto expected = delayed == reuse && initial == explicit_one ? std::optional{1.0} : std::nullopt;
-            CHECK(from.native().objects[0].divergence.value == expected);
-            CHECK(from.native().objects[0].divergence_reused == (delayed == reuse));
-            CHECK(r->updates[changes_value ? 1 : 0].native().objects[0].divergence.value == 1.0);
+            const auto& raw = from.native().objects[0];
+            CHECK(raw.divergence_reused == (delayed == reuse));
+            if (delayed == reuse && initial == explicit_half) CHECK(raw.divergence.value == .500755);
+            const auto& effective = from.effective().objects[0];
+            if (changes_value) {
+                CHECK(!effective.divergence.value &&
+                      effective.divergence.origin == OamdOrigin::ambiguous_predecessor);
+                CHECK(effective.divergence_temporal_candidate ==
+                      r->updates[0].effective().objects[0].divergence);
+                CHECK(effective.gain_db == raw.gain_db && effective.position == raw.position);
+            } else {
+                CHECK(effective.divergence == raw.divergence);
+            }
+            CHECK(r->updates[0].effective().objects[0].divergence.value == 1.0);
         }
     }
 }
 
 void divergence_reuse_at_start() {
     constexpr auto reuse = "01085400045f7e0100a068", explicit_one = "01085400045f7e0100a066";
-    constexpr struct {
-        std::string_view first, second;
-        S expected;
-    } cases[] = {
-        {reuse, reuse, S::ok},
-        {explicit_one, reuse, S::dependent_update_order},
-        {reuse, explicit_one, S::dependent_update_order},
-    };
-    for (const auto& test : cases) {
+    const std::pair<std::string_view, std::string_view> cases[]{
+        {reuse, reuse}, {explicit_one, reuse}, {reuse, explicit_one}};
+    for (const auto& [first_payload, second_payload] : cases) {
         OamdDecoder decoder;
         JocSceneBinding binding;
         JocSignalDecoder signals(prot64);
-        CHECK(binding.submit(source(0, 2047), metadata(decoder, test.first)) == S::ok);
+        CHECK(binding.submit(source(0, 2047), metadata(decoder, first_payload)) == S::ok);
         CHECK(signals.submit(parameters(1, 0), *base(0)) == JocSignalStatus::ok);
         auto first = binding.bind(signals.receive(1536).block);
         CHECK(first.status == S::ok && first.frame->updates.empty());
 
-        CHECK(binding.submit(source(1536), metadata(decoder, test.second)) == test.expected);
-        if (test.expected == S::dependent_update_order) continue;
+        CHECK(binding.submit(source(1536), metadata(decoder, second_payload)) == S::ok);
 
         CHECK(signals.submit(parameters(1, 1), *base(1536)) == JocSignalStatus::ok);
         auto result = binding.bind(signals.receive(1536).block);
@@ -551,11 +749,20 @@ void divergence_reuse_at_start() {
         CHECK(!frame.current && frame.updates.size() == 2);
         CHECK(frame.updates[0].start_sample == 1536 && frame.updates[1].start_sample == 2047);
         for (const auto& event : frame.updates) {
-            const auto& object = event.native().objects[0];
-            CHECK(object.divergence_reused && !object.divergence.value);
-            CHECK(object.divergence.origin == OamdOrigin::missing_predecessor);
-            const auto& issues = event.source->native.issues;
-            CHECK(issues.size() == 1 && issues[0].issue == OamdIssue::missing_predecessor);
+            const auto& object = event.effective().objects[0];
+            const auto& raw = event.native().objects[0];
+            if (!raw.divergence_reused) {
+                CHECK(object.divergence.value == 1);
+            } else {
+                CHECK(!object.divergence.value);
+                CHECK(object.divergence.origin == (first_payload == second_payload
+                                                       ? OamdOrigin::missing_predecessor
+                                                       : OamdOrigin::ambiguous_predecessor));
+                if (first_payload == explicit_one)
+                    CHECK(raw.divergence.value == 1);
+                else
+                    CHECK(raw.divergence.origin == OamdOrigin::missing_predecessor);
+            }
         }
     }
 }
@@ -569,8 +776,6 @@ void differential_predecessor() {
     CHECK(b.submit(source(0), metadata("01046c0807e5292858040d19002000")) == S::ok);
     CHECK(signals.submit(parameters(1, 0), *base(0)) == JocSignalStatus::ok);
     CHECK(b.bind(signals.receive(1536).block).status == S::ok);
-    CHECK(b.submit(source(1536), metadata("01045800050b24580400")) == S::dependent_update_order);
-    CHECK(b.submit(source(1536), metadata("01045c00050a5142c02000")) == S::dependent_update_order);
     CHECK(b.submit(source(1536), metadata("01045800050b28580400")) == S::ok);
     CHECK(signals.submit(parameters(1, 1), *base(1536)) == JocSignalStatus::ok);
     auto result = b.bind(signals.receive(1536).block).frame;
@@ -580,6 +785,179 @@ void differential_predecessor() {
     CHECK(before.gain_db.value == 10 && after.gain_db.value == 0);
     CHECK(after.priority.origin == OamdOrigin::previous_update && after.priority.value == 1);
     CHECK(after.position.value->differential && after.position.value->coarse[0] == 11);
+}
+
+// A0/A1/A2 and the interposed B0, with independent directory permutations.
+constexpr auto cross_a = "030842a0807e7f69220a2e214696378c928cd515944691378a0521925000";
+constexpr auto cross_ar = "0309486494002150403f3fb491051710a34b1bc649466a8aca23489bc500";
+constexpr auto cross_b = "03087c000d0ac62a4a355fb08c408326753b00a233cc";
+constexpr auto cross_br = "03094467983e0006856315251aafd8462041933a9d80";
+constexpr auto cross_b_ambiguous = "030c7c000d0ac62a4a355fb08c408326753b00a233cc51190000";
+
+void temporal_endpoints() {
+    using XYZ = std::array<int, 3>;
+    const auto close = [](double a, double b) { return std::abs(a - b) < 1e-12; };
+    for (auto a : {cross_a, cross_ar}) {
+        for (auto b : {cross_b, cross_br, cross_b_ambiguous}) {
+            // The phase profile delivers 1984/2016 in filter tail, the real profile in regular PCM.
+            for (unsigned config : {0, 3}) {
+                JocBoundUpdate saved;
+                {
+                    JocSceneBinding binder;
+                    JocSignalDecoder audio(prot64);
+                    OamdDecoder decoder;
+                    auto submit = [&](int owner, std::string_view payload) {
+                        const int start = 1536 * owner;
+                        CHECK(binder.submit(source(start), metadata(decoder, payload)) == S::ok);
+                        CHECK(audio.submit(parameters(2, owner, false, config), *base(start)) ==
+                              JocSignalStatus::ok);
+                    };
+                    int next = config ? -1217 : -577;
+                    auto take = [&](int end) {
+                        auto block = audio.receive(end - next);
+                        CHECK(block.status == JocSignalStatus::ok &&
+                              block.block.info().sample_count == end - next);
+                        auto bound = binder.bind(block.block);
+                        CHECK(bound.status == S::ok && bound.frame->audio.info().start_sample == next);
+                        next = end;
+                        return bound.frame;
+                    };
+                    submit(0, a);
+                    auto first = take(next + 1536);
+                    const auto& a0 = first->updates.at(0);
+                    CHECK(!a0.resolved &&
+                          close(a0.effective().objects[0].position.value->coordinates[0], 10.2 / 62));
+                    submit(1, b);
+                    CHECK(take(1536)->updates.empty());
+                    auto bf = take(config ? 1855 : 1984);
+                    const auto& b0 = bf->updates.at(0).effective().objects[0];
+                    CHECK((b0.standard_position().value->coarse == XYZ{49, 20, 2}));
+                    CHECK(b0.standard_position().value->distance_factor == 2);
+                    if (b == cross_b_ambiguous) {
+                        CHECK(!b0.position.value && !b0.precision_fifths);
+                        CHECK(b0.position.origin == OamdOrigin::unresolved_extension);
+                    } else {
+                        CHECK(close(b0.position.value->coordinates[0], 48.6 / 62));
+                        CHECK(close(bf->updates[0].effective().objects[1].position.value->coordinates[0],
+                                    7.8 / 62));
+                    }
+                    if (config) {
+                        binder.finish();
+                        audio.finish();
+                        CHECK(take(1984)->updates.empty());
+                    }
+                    auto one = take(2016);
+                    saved = one->updates.at(0);
+                    CHECK(saved.start_sample == 1984 && saved.resolved && saved.source == a0.source);
+                    const auto& x = saved.effective().objects[0];
+                    const auto& y = saved.effective().objects[1];
+                    CHECK(x.gain_db.value == 10 && x.priority.value == .75 && x.snap.value == true);
+                    CHECK((x.position.value->coarse == XYZ{52, 18, 3}) &&
+                          x.position.value->distance_factor == 2.5);
+                    CHECK(close(x.position.value->coordinates[0], 52.4 / 62) && x.screen.value->referenced);
+                    CHECK(x.zones.value->horizontal == OamdHorizontalZone::exclude_side &&
+                          x.size.value->at(0) == 15. / 31);
+                    CHECK(y.gain_db.value == 10 && y.gain_db.origin == OamdOrigin::previous_object);
+                    CHECK(y.priority.value == .5 && y.size.value->at(0) == 9. / 31 && y.snap.value == false);
+                    CHECK(close(y.position.value->coordinates[0], 8. / 62));
+                    auto two = take(2017);
+                    CHECK(two->current->resolved == saved.resolved && two->previous->start_sample == 1536);
+                    const auto& a2 = two->updates.at(0).effective().objects;
+                    CHECK(a2[0].gain_db.value == 10 && a2[1].gain_db.value == 10);
+                    CHECK(close(a2[0].position.value->coordinates[0], 52. / 62));
+                    CHECK(a2[0].position.origin == OamdOrigin::precision_update);
+                    CHECK(close(a2[1].position.value->coordinates[0], 8. / 62));
+                    binder.reset();
+                    audio.reset();
+                    decoder.reset();
+                    submit(0, a);
+                    CHECK(binder.bind(audio.receive(1536).block)
+                              .frame->updates.at(0)
+                              .effective()
+                              .objects[0]
+                              .gain_db.value == -4);
+                }
+                CHECK(saved.native().objects[0].gain_db.value == -4 &&
+                      saved.effective().objects[0].gain_db.value == 10);
+                CHECK((saved.native().objects[0].position.value->coarse == XYZ{13, 9, 2}));
+                CHECK(close(saved.native().objects[0].position.value->coordinates[0], 13.4 / 62));
+                CHECK(saved.source->native.payload == metadata(a).payload);
+            }
+        }
+    }
+
+    constexpr auto m =
+        "030842a080424369220a2e214696378c928cd515944691378a01f000b42b18a928d57ec231020c99d4ec00";
+    constexpr auto mr =
+        "03087c002d0ac62a4a355fb08c408326753b002150402121b491051710a34b1bc649466a8aca23489bc500";
+    constexpr auto full = "0108680800452528b88409bc42002c001285e2a48200";
+    for (auto bytes : {m, mr, full}) {
+        JocSceneBinding binder;
+        JocSignalDecoder audio(prot64);
+        CHECK(binder.submit(source(0), metadata(bytes)) == S::ok);
+        CHECK(audio.submit(parameters(bytes == full ? 1 : 2, 0), *base(0)) == JocSignalStatus::ok);
+        CHECK(binder.bind(audio.receive(577 + 64).block).frame->updates.size() == 2);
+        auto frame = binder.bind(audio.receive(32).block).frame;
+        const auto& event = frame->updates.at(0);
+        CHECK(event.start_sample == 64 && event.native().objects[0].gain_db.value == -4);
+        CHECK(event.effective().objects[0].gain_db.value == 10);
+        CHECK((event.effective().objects[0].position.value->coarse == XYZ{52, 18, 3}));
+        CHECK(close(event.effective().objects[0].position.value->coordinates[0], 52. / 62));
+        auto next = binder.bind(audio.receive(1).block).frame;
+        CHECK(next->current->resolved == event.resolved);
+        if (bytes != full) CHECK(next->updates.at(0).effective().objects[1].gain_db.value == 10);
+    }
+}
+
+void unavailable_reference_operands() {
+    constexpr auto uncertain_a = "030c42a0807e7f69220a2e214696378c928cd515944691378a0521925002888000";
+    constexpr auto div_a = "030842a0807e7f69220a2e214696378c928cd515944691378a05230b4000";
+    constexpr auto div_b = "03087c000d0ac62a4a355fb08c408326753b00a26730";
+    for (auto reason : {OamdOrigin::signalled, OamdOrigin::reserved, OamdOrigin::missing_predecessor}) {
+        JocSceneBinding binder;
+        JocSignalDecoder audio(prot64);
+        auto a = metadata(uncertain_a);
+        // Distance is transmitted in A1 independently of its differential axes or refinement.
+        auto& a1 = std::get<OamdObjects>(a.elements[0].data).updates.at(1).objects[0];
+        a1.base_without_precision.value->distance_factor = 4.;
+        CHECK(binder.submit(source(0), a) == S::ok);
+        CHECK(audio.submit(parameters(2, 0), *base(0)) == JocSignalStatus::ok);
+        CHECK(binder.bind(audio.receive(1536).block).status == S::ok);
+        auto b = metadata(cross_b);
+        auto& state = std::get<OamdObjects>(b.elements[0].data).updates[0].objects[0];
+        if (reason != OamdOrigin::signalled) state.position = {reason, {}};
+        CHECK(binder.submit(source(1536), b) == S::ok);
+        CHECK(audio.submit(parameters(2, 1), *base(1536)) == JocSignalStatus::ok);
+        auto frame = binder.bind(audio.receive(1536).block).frame;
+        const auto& event = frame->updates.at(1);
+        const auto& before = event.native().objects[0];
+        const auto& after = event.effective().objects[0];
+        CHECK(!before.position.value && !after.position.value && !after.precision_fifths);
+        CHECK(before.position_delta && (before.position_delta->axes == std::array{3, -2, 1}));
+        CHECK((before.standard_position().value->coarse == std::array{13, 9, 2}));
+        if (reason == OamdOrigin::signalled) {
+            CHECK((after.standard_position().value->coarse == std::array{52, 18, 3}));
+            CHECK(after.standard_position().value->distance_factor == 4.);
+        } else {
+            CHECK(!after.standard_position().value && after.standard_position().origin == reason);
+            CHECK(!frame->updates.at(2).effective().objects[0].standard_position().value);
+        }
+    }
+    JocSceneBinding binder;
+    JocSignalDecoder audio(prot64);
+    OamdDecoder decoder;
+    CHECK(binder.submit(source(0), metadata(decoder, div_a)) == S::ok);
+    CHECK(audio.submit(parameters(2, 0), *base(0)) == JocSignalStatus::ok);
+    CHECK(binder.bind(audio.receive(1536).block).status == S::ok);
+    CHECK(binder.submit(source(1536), metadata(decoder, div_b)) == S::ok);
+    CHECK(audio.submit(parameters(2, 1), *base(1536)) == JocSignalStatus::ok);
+    auto frame = binder.bind(audio.receive(1536).block).frame;
+    for (unsigned i : {1, 2}) {
+        const auto& e = frame->updates.at(i);
+        CHECK(e.native().objects[0].divergence.value == .500755);
+        CHECK(!e.effective().objects[0].divergence.value);
+        CHECK(e.effective().objects[0].divergence.origin == OamdOrigin::ambiguous_predecessor);
+    }
 }
 
 void zero_duration_onset() {
@@ -659,15 +1037,20 @@ int main() {
         identity_and_sources();
         for (int cuts = 0; cuts < 3; ++cuts) timeline(cuts);
         rejected_transactions();
+        for (unsigned config : {3, 4}) shifted_timeline(config);
+        signal_clock_transactions();
+        signal_interval_bounds();
         owners_without_updates();
         multiple_object_elements();
         divergence_reuse_order();
         divergence_reuse_at_start();
         differential_predecessor();
+        temporal_endpoints();
+        unavailable_reference_operands();
         coverage_without_endpoint();
         zero_duration_onset();
         finite_horizon_and_ownership();
-        std::cout << "Native signal identity, 3 sample-by-sample timelines, source ownership and transaction checks passed\n";
+        std::cout << "Native signal identity, unshifted and phase timelines, source ownership and clock transactions passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

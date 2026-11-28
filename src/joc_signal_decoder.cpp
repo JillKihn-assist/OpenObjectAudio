@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/joc_signal_decoder.hpp"
 #include "ooa/qmf.hpp"
+#include "joc_phase.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -19,6 +20,18 @@ static_assert(JocReconstructor::frame_slots * hop == JocSignalDecoder::frame_sam
 // After its final input slot each §7 filter can contribute nine further slots.
 static_assert(2 * (640 / hop - 1) * hop == JocSignalDecoder::tail_samples);
 
+struct SignalProfile {
+    JocSignalProfile name;
+    JocSignalTiming timing;
+};
+constexpr std::uint32_t phase_delay = detail::JocPhase48k::center * hop;
+constexpr SignalProfile phase_48k{JocSignalProfile::ooa_phase_48k_v1,
+    {JocSignalTiming{}.delay_samples + phase_delay, JocSignalTiming{}.tail_samples + 2 * phase_delay}};
+
+constexpr SignalProfile profile_for(unsigned config) {
+    return config >= 3 ? phase_48k : SignalProfile{JocSignalProfile::unshifted, {}};
+}
+
 struct BasePlanes {
     std::array<std::span<const float>, max_channels> channels{};
     std::span<const float> lfe;
@@ -35,7 +48,7 @@ std::optional<BasePlanes> base_planes(const SceneFrame& frame, unsigned config,
     using Role = SpeakerRole;
     std::array roles{Role::front_left, Role::front_right, Role::centre, Role::surround_left,
                      Role::surround_right, Role::rear_left, Role::rear_right};
-    if (config == 2) {
+    if (config == 2 || config == 4) {
         roles[5] = Role::top_front_left;
         roles[6] = Role::top_front_right;
     }
@@ -99,7 +112,7 @@ std::vector<Bank> make_banks(std::size_t count, std::span<const float, 640> wind
     return banks;
 }
 
-Status validate_profile(const JocDecodedFrame& joc) {
+Status validate_profile(const JocDecodedFrame& joc, std::uint32_t rate) {
     constexpr std::array<unsigned, 5> counts{5, 7, 7, 5, 7}; // Table 48.
     if (joc.downmix_config >= counts.size() || joc.channels != counts[joc.downmix_config] ||
         joc.objects.empty() || joc.objects.size() > max_rows || joc.sequence_count > 1023 ||
@@ -108,7 +121,8 @@ Status validate_profile(const JocDecodedFrame& joc) {
     const double printed = 1.0 + std::ldexp(joc.clip_gain_y / 32.0,
                                            static_cast<int>(joc.clip_gain_x) - 4);
     if (joc.clip_gain != printed) return Status::invalid_parameters;
-    if (joc.downmix_config >= 3) return Status::unsupported_phase_shift;
+    if (profile_for(joc.downmix_config).name == phase_48k.name && rate != 48000)
+        return Status::unsupported_phase_shift;
     return Status::ok;
 }
 
@@ -145,16 +159,18 @@ struct JocSignalDecoder::State {
     ClipGainRamp gain;
     std::vector<QmfAnalysis> analysis;
     std::vector<QmfSynthesis> synthesis;
+    std::optional<detail::JocPhase48k> phase;
     JocReconstructor matrix;
     // Each coded endpoint uses at most seven columns × 23 bands (Tables 48, 50).
     std::array<std::array<std::uint8_t, max_channels * 23>, max_rows> end_coefficients;
     std::array<JocObjectMatrix, max_rows> endpoints; // Views into end_coefficients.
-    std::array<float, peak_delay_samples> lfe_history{};
+    std::array<float, phase_48k.timing.delay_samples> lfe_history{};
     std::optional<Continuity> last;
     JocSignalBlock pending;
     bool closed{}, failed{};
 
-    bool reconstruct(const BasePlanes& source, JocSignalBlock::Planes& target, bool tail) {
+    bool reconstruct(const BasePlanes& source, JocSignalBlock::Planes& target,
+                     const JocSignalTiming& timing, bool tail) {
         std::array<JocQmfSlot, max_channels> x;
         std::array<JocQmfSlot, max_rows> z;
         std::array<double, hop> pcm;
@@ -163,6 +179,13 @@ struct JocSignalDecoder::State {
         for (std::size_t n = 0; n < samples; n += hop) {
             if (!tail) {
                 for (std::size_t i = 0; i < hop; ++i) scales[i] = gain.at(n + i);
+            } else if (n % frame_samples == 0) {
+                // Hold the final declared point even for steep offsets beyond
+                // slot 23. The reconstructor consumes up to one frame per begin.
+                const auto status = matrix.begin_frame(analysis.size(),
+                    std::span(endpoints).first(synthesis.size()), 1);
+                assert(status == JocReconstructionStatus::ok);
+                (void)status;
             }
             for (std::size_t ch = 0; ch < analysis.size(); ++ch) {
                 if (tail) pcm.fill(0);
@@ -172,8 +195,9 @@ struct JocSignalDecoder::State {
                 }
                 analysis[ch].process(pcm, x[ch]);
             }
-            const auto status = matrix.process(std::span(x).first(analysis.size()),
-                                               std::span(z).first(synthesis.size()));
+            auto input = std::span(x).first(analysis.size());
+            if (phase) phase->process(input);
+            const auto status = matrix.process(input, std::span(z).first(synthesis.size()));
             assert(status == JocReconstructionStatus::ok);
             (void)status;
             for (std::size_t obj = 0; obj < synthesis.size(); ++obj) {
@@ -185,9 +209,10 @@ struct JocSignalDecoder::State {
             }
         }
         if (!target.lfe.empty()) {
-            auto dst = std::ranges::copy(lfe_history, target.lfe.begin()).out;
+            auto dst = std::ranges::copy(std::span(lfe_history).first(timing.delay_samples),
+                                         target.lfe.begin()).out;
             if (!tail) {
-                constexpr std::size_t history_start = frame_samples - peak_delay_samples;
+                const std::size_t history_start = frame_samples - timing.delay_samples;
                 for (std::size_t n = 0; n < frame_samples; ++n) {
                     const double sample = source.lfe[n] * gain.at(n);
                     if (std::abs(sample) > std::numeric_limits<float>::max()) return false;
@@ -202,28 +227,26 @@ struct JocSignalDecoder::State {
 
     Status enqueue(const BasePlanes& source, std::shared_ptr<JocSignalBlock::Planes> pcm,
                    std::int64_t input_start, Boundary boundary, bool tail) {
-        if (!reconstruct(source, *pcm, tail)) {
+        const auto profile = profile_for(last->config);
+        if (!reconstruct(source, *pcm, profile.timing, tail)) {
             failed = true;
             return Status::numerical_failure;
         }
         pending.info_.epoch = last->epoch;
         pending.info_.sample_rate = last->rate;
-        pending.info_.start_sample = input_start - peak_delay_samples;
-        pending.info_.sample_count = tail ? tail_samples : frame_samples;
+        pending.info_.start_sample = input_start - profile.timing.delay_samples;
+        pending.info_.sample_count = tail ? profile.timing.tail_samples : frame_samples;
         pending.info_.filter_tail = tail;
         pending.info_.boundary = boundary;
+        pending.info_.profile = profile.name;
+        pending.info_.timing = profile.timing;
         pending.planes_ = std::move(pcm);
         return Status::ok;
     }
 
     Status drain_tail() {
-        auto pcm = std::make_shared<JocSignalBlock::Planes>(last->rows, tail_samples, last->lfe);
-        // §6.6.5 carries the final coded point into the next frame, including
-        // steep offsets beyond slot 23. EOF policy holds that endpoint while
-        // draining §7 filter history. No parameter frame is consumed here.
-        const auto status = matrix.begin_frame(analysis.size(), std::span(endpoints).first(last->rows), 1);
-        assert(status == JocReconstructionStatus::ok);
-        (void)status;
+        auto pcm = std::make_shared<JocSignalBlock::Planes>(
+            last->rows, profile_for(last->config).timing.tail_samples, last->lfe);
         auto result = enqueue({}, std::move(pcm), last->next_input, Boundary::continuous, true);
         last.reset();
         return result;
@@ -239,12 +262,13 @@ Status JocSignalDecoder::submit(const JocDecodedFrame& joc, const SceneFrame& ba
     if (st.failed) return Status::numerical_failure;
     if (st.closed) return Status::input_closed;
     if (st.pending.info_.sample_count) return Status::need_output;
-    if (auto status = validate_profile(joc); status != Status::ok) return status;
     const auto& info = base.data().info;
+    if (auto status = validate_profile(joc, info.sample_rate); status != Status::ok) return status;
+    const auto profile = profile_for(joc.downmix_config);
     if (info.sample_count != frame_samples ||
-        info.start_sample < std::numeric_limits<std::int64_t>::min() + peak_delay_samples ||
+        info.start_sample < std::numeric_limits<std::int64_t>::min() + profile.timing.delay_samples ||
         info.start_sample > std::numeric_limits<std::int64_t>::max() -
-                            (frame_samples + tail_samples - peak_delay_samples))
+                            (frame_samples + profile.timing.tail_samples - profile.timing.delay_samples))
         return Status::invalid_interval;
     const auto source = base_planes(base, joc.downmix_config, joc.channels);
     if (!source) return Status::incompatible_base_layout;
@@ -264,6 +288,9 @@ Status JocSignalDecoder::submit(const JocDecodedFrame& joc, const SceneFrame& ba
                     make_banks<QmfAnalysis>(joc.channels, st.window);
     auto synthesis = st.synthesis.size() == count ? std::vector<QmfSynthesis>{} :
                      make_banks<QmfSynthesis>(count, st.window);
+    std::optional<detail::JocPhase48k> fresh_phase;
+    if (boundary != Boundary::continuous && profile.name == phase_48k.name)
+        fresh_phase.emplace(joc.channels);
 
     JocReconstructor fresh;
     auto& next = boundary == Boundary::continuous ? st.matrix : fresh;
@@ -280,6 +307,7 @@ Status JocSignalDecoder::submit(const JocDecodedFrame& joc, const SceneFrame& ba
 
     if (boundary != Boundary::continuous) {
         st.matrix = std::move(fresh);
+        st.phase = std::move(fresh_phase);
         if (analysis.empty()) {
             for (auto& bank : st.analysis) bank.reset();
         } else {

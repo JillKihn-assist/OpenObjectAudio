@@ -62,7 +62,7 @@ bool valid_event(const JocBoundUpdate& event, const std::vector<OamdSlot>& slots
         return false;
     const auto* element = std::get_if<OamdObjects>(&event.source->native.elements[event.element_index].data);
     if (!element || event.update_index >= element->updates.size()) return false;
-    const auto& update = element->updates[event.update_index];
+    const auto& update = event.effective();
     return update.objects.size() == slots.size() && update.ramp_samples <= 2048 &&
            event.start_sample <= std::numeric_limits<std::int64_t>::max() - update.ramp_samples &&
            event.end_sample == event.start_sample + update.ramp_samples;
@@ -99,6 +99,8 @@ OamdRendererSetup OamdRenderer::create(OamdRenderConfig config) {
             !std::isfinite(s.bottom_left.x + s.width) || !std::isfinite(s.bottom_left.z + s.height))
             return {Error::invalid_screen, {}};
     }
+    if (const auto error = oamd_render::prepare_isf(*target, config.isf_matrices); error != Error::none)
+        return {error, {}};
     auto state = std::make_unique<State>(State{
         std::move(*target), config.screen, config.sample_rate, config.epoch, config.cold_start, {}, {}, {}});
     return {Error::none, std::unique_ptr<OamdRenderer>(new OamdRenderer(std::move(state)))};
@@ -194,7 +196,7 @@ OamdRenderResult OamdRenderer::process(const JocBoundFrame& frame) {
                 error != Error::none)
                 return error;
         }
-        ramp.apply(std::move(next), event.native().ramp_samples, st.cold_start);
+        ramp.apply(std::move(next), event.effective().ramp_samples, st.cold_start);
         return Error::none;
     };
     if (!st.next && frame.current) {

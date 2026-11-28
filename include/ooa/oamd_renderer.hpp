@@ -3,6 +3,7 @@
 
 #include <ooa/joc_scene_binding.hpp>
 #include <ooa/oamd_coordinates.hpp>
+#include <ooa/oamd_isf.hpp>
 #include <ooa/renderer.hpp>
 
 namespace ooa {
@@ -25,6 +26,8 @@ struct OamdRenderConfig {
     std::uint64_t epoch{};
     std::optional<OamdTargetScreen> screen;
     OamdColdStart cold_start{OamdColdStart::silence_until_first_update};
+    // create() copies the supplied matrices for the selected target.
+    std::span<const OamdIsfMatrixView> isf_matrices{};
 };
 
 enum class OamdRenderError {
@@ -43,13 +46,15 @@ enum class OamdRenderError {
     unsupported_element,
     ambiguous_frame_controls,
     unsupported_bed_distribution,
-    unsupported_isf,
+    missing_isf_matrix,
+    unsupported_isf = missing_isf_matrix, // Previous name for absent ISF support.
     unsupported_balance,
     unsupported_warp,
     missing_screen,
     undefined_position,
     empty_zone,
-    numeric_overflow
+    numeric_overflow,
+    invalid_isf_matrix
 };
 struct OamdRenderDiagnostic {
     std::shared_ptr<const JocBindingMetadata> source;

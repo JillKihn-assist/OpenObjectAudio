@@ -754,6 +754,8 @@ void independent_extension_history() {
     for (unsigned i = 0; i < 2; ++i) {
         const auto& state = objs(ambiguous, i).updates[0].objects[0];
         CHECK(!state.position.value && state.position.origin == OamdOrigin::unresolved_extension);
+        CHECK(!state.precision_fifths && state.standard_position().value);
+        CHECK((state.standard_position().value->coarse == std::array{i == 0 ? 13 : 44, 45, 3}));
         CHECK(state.divergence.value == 0 && state.divergence.origin == OamdOrigin::defaulted);
     }
     const auto zeros = decode(d, reuse);
@@ -796,6 +798,7 @@ void resolved_precision_origin() {
     CHECK(near(updates[1].objects[0].position.value->coordinates[0], 13.0 / 62));
     CHECK(updates[1].objects[0].render_mode == OamdUpdateMode::reuse);
     CHECK(updates[1].objects[0].position.origin == OamdOrigin::precision_update);
+    CHECK(updates[1].objects[0].standard_position().origin == OamdOrigin::previous_update);
 
     const auto refined = decode(d, hex_payload("010860a641022889b6cc2050a22940"));
     const auto& finer = objs(refined).updates;

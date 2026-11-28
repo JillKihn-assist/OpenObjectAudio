@@ -1,0 +1,30 @@
+# Intermediate Spatial Format 矩阵渲染
+
+OAMD 的 ISF 槽位保留格式号、M/U/L/Z 环以及环内序号。六种源拓扑来自 TS 103 420 Table 11b，对应 TS 103 190-2 Table 83。`OamdRenderer` 接受带有这些源身份及目标身份的有符号矩阵，与同一场景的声道床、动态对象分别混合。
+
+## 数据和接口
+
+[TS 103 190-2 V1.2.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.02.01_60/ts_10319002v010201p.pdf) §5.10.3、Annex A.2.1 和伴随 C 文件提供六种输入格式乘十种输出布局的 60 张矩阵。系数按输入行、输出列排列，LFE 单独路由。矩阵保留负权重和超单位幅度。例如 SR3.1.0.0 的 M2 到立体声约为 `[+1.3069385, -0.1746927]`。
+
+`OamdIsfMatrixView` 包含三个只读 span：输入 `OamdIsfSlot`、输出 `IsfOutputSpeaker` 与行优先系数。`OamdRenderConfig::isf_matrices` 在 `create()` 调用期间有效；创建过程筛选目标对应的候选，验证身份、尺寸、重复匹配和数值，再复制所选数据。调用方之后释放或修改视图缓冲不会影响渲染器。reset 保留目标表。
+
+ISF 矩阵的输出身份独立于 S420 床标签。附件的两高度 Tl/Tr 对应此原生 profile 的顶侧 U±090。9.x 的 Lscr/Rscr 是屏幕对。附件的 9.0.2 列序为七个主层、屏幕对、顶部对；9.0.4 为七个主层、四顶部、屏幕对。提取器依据各表实际顺序标记身份，消费方再按目标扬声器顺序映射。
+
+当前原生 renderer 的六种目标保留其[既定标称几何](../rendering-oamd.md)。表缺失返回 `missing_isf_matrix`，选中配置无效返回 `invalid_isf_matrix`。其他目标的系数不会参与当前目标的校验与混合。活动 ISF 的未实现 warp/balance 有各自诊断。
+
+## 本地提取与构建
+
+附件与生成系数留在 Git 之外。`third_party/etsi/isf-pinned.json` 固定官方归档、C 文件、来源和权利说明。提取器生成 `ooa_etsi_isf_tables.hpp` 与 `provenance.json`；CMake 核对来源及生成头文件摘要。
+
+```sh
+python3 tools/extract_etsi_isf_tables.py /path/to/ts_103190_tables.zip /path/to/isf-tables
+cmake -S . -B build -DOOA_ETSI_ISF_TABLES_DIR=/path/to/isf-tables
+```
+
+使用方把生成头中的 `ooa::etsi_ts103190::isf_matrices` 传给 setup。渲染核心的运行时接口与表来源分离。启用测试时可另设 `OOA_ETSI_ISF_ARCHIVE`，用原 C 编译结果、独立十进制解析及生成视图进行数据核对。标准数据权利与项目原创适配代码分别保留来源说明；正式分发另行核对。[ETSI 数据说明](../../third_party/etsi/README.md)
+
+## 验证范围
+
+60 张矩阵的 6,723 个系数经三种路径逐值核对。逐分量冲激和随机带符号 PCM 验证权重、列顺序及实际物理身份；六种源格式的 46 个 M 行和 26 个 U 行另作 9/9.0.2/9.0.4 跨表物理响应对照。
+
+实际原生路径覆盖五种可由当前 JOC 工作器交付的 ISF 格式与六种目标，包含 C/LFE 床、ISF 和动态对象混合、负权重、对象增益、inactive、排列置换、ramp 内切片、EOF 与 reset。浮点输出与独立 double 点积的最大绝对误差为 2.76×10⁻⁷。第六种 SR15.9.5.1 需要 30 路输入，当前 JOC 最多交付 16 行，因此该格式的验证范围为元数据与矩阵系数。

@@ -1,0 +1,9 @@
+{
+  "standard": "ETSI TS 103 190-2 V1.2.1 (2018-02)",
+  "reference": "5.10.3, Table 83, Annex A.2.1 Tables A.25 and A.26, Annex A.3",
+  "source_url": "https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.02.01_60/ts_10319002v010201p0.zip",
+  "archive_sha256": "44105a06e9b3f075e8900476a135996bc8211c88bf5df52108fb10e8c7eef9c6",
+  "member": "ts_103190_tables_part2.c",
+  "member_sha256": "2ee628a25e61eeed1ead1fa94cf21eac314e3c2f312e5aac6130763b9926cb7e",
+  "notice": "Coefficient data from ETSI TS 103 190-2. ETSI and its contributors retain their rights. See https://www.etsi.org/resources/intellectual-property-rights/."
+}

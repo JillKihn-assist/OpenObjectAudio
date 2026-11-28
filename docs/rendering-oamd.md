@@ -1,6 +1,6 @@
 # OAMD 原生房间渲染
 
-`OamdRenderer` 在串行工作线程消费拥有型 `JocBoundFrame`，产生具有实际输出声道和媒体区间的 `RenderedAudio`。源 slot、信号引用和元数据时间来自[原生绑定](formats/joc-scene-binding.md)。`EarRenderer` 继续负责通用物理及 ADM 点场景，两者使用各自的坐标和时序合同。
+`OamdRenderer` 在串行工作线程消费拥有型 `JocBoundFrame` 的有效端点，产生具有实际输出声道和媒体区间的 `RenderedAudio`。源 slot、信号引用和元数据时间来自[原生绑定](formats/joc-scene-binding.md)。`EarRenderer` 继续负责通用物理及 ADM 点场景，两者使用各自的坐标和时序合同。
 
 ## 呈现规则
 
@@ -18,9 +18,9 @@
 | 对象 gain / inactive | 对象幅度与空间端点相乘；inactive 的新目标为零并遵循原 ramp |
 | priority | 保留源排序信息，完整混音保持其幅度 |
 
-`make_oamd_layout` 提供 stereo、5.1、7.1、5.1.2 顶侧、5.1.4 和 7.1.2 顶侧，分别交付 2、6、8、8、10、10 个 PCM 平面。预设采用此 profile 的标称安装位置；创建时核对角色与几何，输出顺序可以置换。设备校准和 bass management 由宿主承担。
+`make_oamd_layout` 提供 stereo、5.1、7.1、5.1.2 顶侧、5.1.4 和 7.1.2 顶侧，分别交付 2、6、8、8、10、10 个 PCM 平面。预设采用此 profile 的标称安装位置；创建时核对角色与几何，输出顺序可以置换。设备校准和 bass management 由宿主承担。这些目标每个逻辑角色只有一个物理扬声器，`distribute_bed_channels` 置位时仍采用 S448 表 6。原始分配标志保留；自定义墙面阵列需要另行提供成员几何与分配规则。5.1 源的 Ls 到 7.1 目标落在侧方通道，后方通道仍为零。
 
-ISF、阵列床分发、尚未确证的 balance/warp 组合及保留工具具有类型化错误与原生来源。源属性保持可读取。每份成功结果仅声明当前实际执行的 profile。
+[ISF](formats/isf.md) 使用调用方提供的标准有符号矩阵。自定义阵列、尚未确证的 balance/warp 组合及保留工具具有类型化错误与原生来源。源属性保持可读取。每份成功结果仅声明当前实际执行的 profile。
 
 ## 时序与生命周期
 

@@ -20,6 +20,14 @@ enum class JocSignalStatus {
 
 enum class JocSignalBoundary { continuous, stream_start, discontinuity, configuration_change };
 
+enum class JocSignalProfile { unshifted, ooa_phase_48k_v1 };
+
+struct JocSignalTiming {
+    std::uint32_t delay_samples{577};
+    std::uint32_t tail_samples{1152};
+    bool operator==(const JocSignalTiming&) const = default;
+};
+
 enum class JocClipGainInterpretation {
     etsi_103420,    // 1 + (y/32) * 2^(x-4), printed in §6.3.3.2.
     encoded_downmix // (1 + y/32) * 2^(x-4) restores the encoded downmix.
@@ -32,12 +40,14 @@ struct JocSignalOptions {
 struct JocSignalInfo {
     std::uint64_t epoch{};
     std::uint32_t sample_rate{};
-    // Media sample of the first PCM value. Includes preroll and compensates
-    // the 577-sample peak delay of the unity analysis/synthesis cascade.
+    // Media sample of the first PCM value, including preroll. The decoder
+    // subtracts timing.delay_samples from the physical output clock.
     std::int64_t start_sample{};
     std::uint32_t sample_count{};
     JocSignalBoundary boundary{};
     bool filter_tail{}; // Samples produced while draining the filter histories.
+    JocSignalProfile profile{JocSignalProfile::unshifted};
+    JocSignalTiming timing{};
 };
 
 // A slice owns its backing storage. Row indices are JOC matrix indices.
@@ -68,15 +78,17 @@ struct JocSignalResult {
 class JocSignalDecoder {
 public:
     static constexpr std::uint32_t frame_samples = 1536;
-    static constexpr std::uint32_t peak_delay_samples = 577;
-    static constexpr std::uint32_t tail_samples = 1152;
+    // Unshifted QMF timing. Each delivered slice carries its active timing.
+    static constexpr std::uint32_t peak_delay_samples = JocSignalTiming{}.delay_samples;
+    static constexpr std::uint32_t tail_samples = JocSignalTiming{}.tail_samples;
 
     explicit JocSignalDecoder(std::span<const float, 640> window, JocSignalOptions options = {});
     ~JocSignalDecoder();
 
     // One complete parameter frame and one decoded base bed, identified by
     // speaker roles and signal IDs. Drain the previous block before submitting.
-    // Configs 0/1/2 accept fully transmitted matrix rows. Gain fields x, y and
+    // Configs 0/1/2 use unshifted QMF. Configs 3/4 use the measured
+    // ooa_phase_48k_v1 approximation at 48 kHz. Gain fields x, y and
     // the printed scalar must agree as supplied by JocDecoder. Object inputs,
     // including LFE, use the selected scale. A continuous change ramps from the
     // previous scale at input sample 0 to the new scale at sample 256.

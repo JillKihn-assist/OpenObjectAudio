@@ -2,15 +2,20 @@
 #pragma once
 
 #include <ooa/oamd_renderer.hpp>
+#include "../oamd_isf_format.hpp"
 
 namespace ooa::oamd_render {
 using Matrix = std::vector<std::vector<float>>; // [bound input slot][actual output plane]
 
 struct Target {
     SpeakerLayout layout;
+    std::array<Matrix, detail::isf_rings.size()> isf; // [format][canonical M/U/L/Z row][target plane]
     unsigned mid{}, top{}; // S448 surround/rear and upper speaker counts.
 };
 [[nodiscard]] std::optional<Target> qualify(SpeakerLayout layout);
+
+[[nodiscard]] OamdRenderError prepare_isf(Target& target, std::span<const OamdIsfMatrixView> tables);
+[[nodiscard]] const std::vector<float>* isf_row(const Target& target, OamdIsfSlot slot);
 
 // A frame control element applies to the object update carried by its source.
 // This also checks unsupported standalone elements before rendering their interval.

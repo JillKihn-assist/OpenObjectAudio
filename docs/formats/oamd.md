@@ -18,7 +18,7 @@
 
 输入 `BitRange` 可从任意位开始。失败报告相对于 payload 的位置，并保留上一成功帧的解码历史。seek、节目断点和适用序列缺失由宿主调用 `reset()`。已返回帧的生命周期独立于解码器和源缓冲。
 
-`active` 与 slot 身份分别保存。停用对象保留其槽位；后续对象的编号保持稳定。缺少前驱时，依赖前驱的属性保留不可用状态。扩展位置细分按本次更新读取，当前未传的细分分量归零，粗精度位置可依规范复用。
+`active` 与 slot 身份分别保存。停用对象保留其槽位；后续对象的编号保持稳定。缺少前驱时，依赖前驱的属性保留不可用状态。解析器保留用于后续求值的标准精度位置、差分操作数、同块前一对象增益引用以及当前细分量。完整位置的细分关联有歧义时，已知的粗位置和距离仍可独立保留。扩展位置细分按本次更新读取，当前未传的细分分量归零，粗精度位置可依规范复用。
 
 ## 2. 位序与节目槽位
 
@@ -64,11 +64,11 @@ ramp_end = event + ramp_duration
 
 原生更新可能越过当前 1536 样本帧。最大原生起点偏移为 `31 + 32×63 = 2047`；保存完整时间，按半开区间安排后续事件。ramp 从 event 开始，终点达到本次属性值；零长 ramp 在 event 生效。首帧缺少所需前驱值时，保留其可用性状态。
 
-`JocSignalDecoder` 对当前已验证 QWIN 报告 577 样本主峰延迟。raw tick `t` 的重构输出标记为媒体位置 `t−577`，旁路 LFE 延迟 577 后采用相同媒体坐标。元数据继续使用原始媒体时间。EOF 延伸最后编码矩阵端点，依次排空分析与合成历史，共 1152 个样本；这是 OOA 明确的 EOF 策略。真实下一帧缺少 side info 具有独立的可用性语义。
+`JocSignalDecoder` 的输出携带实际 profile 与 `timing`。未移相路径的延迟/尾部为 577/1152 样本；48 kHz `ooa_phase_48k_v1` 为 1217/2432。物理样本 t 的输出标为 `t−delay_samples`，LFE 使用同一延迟和媒体轴。元数据继续使用原始媒体时间。EOF 保持最后编码矩阵端点并排空该 profile 的全部历史；真实下一帧缺少 side info 具有独立语义。[相位与时钟合同](../algorithms/joc-phase.md)
 
 OAMD `object_gain` 在 renderer 或声明烘焙的导出器施加一次，幅值为 `10^(dB/20)`。JOC clip gain、基础解码的 dialnorm/DRC 与对象属性增益分别记录。
 
-`JocSignalDecoder` 对配置 0/1/2 的非 LFE 输入在 QMF 分析前恢复 clip gain，对对象分支的 LFE 旁路在对齐延迟前应用相同幅度。基础声道呈现的 PCM 保持原幅度。默认使用 `encoded_downmix`，可通过 `JocSignalOptions::clip_gain_interpretation` 显式选择 ETSI 印刷公式 `etsi_103420`。连续帧的增益变化采用 256 样本线性过渡。[增益合同](eac3-joc.md#对象分支的-clip-gain)
+`JocSignalDecoder` 对可执行 profile 的非 LFE 输入在 QMF 分析前恢复 clip gain，对对象分支的 LFE 旁路在对齐延迟前应用相同幅度。基础声道呈现的 PCM 保持原幅度。默认使用 `encoded_downmix`，可通过 `JocSignalOptions::clip_gain_interpretation` 显式选择 ETSI 印刷公式 `etsi_103420`。连续帧的增益变化采用 256 样本线性过渡。[增益合同](eac3-joc.md#对象分支的-clip-gain)
 
 ## 5. 坐标与渲染边界
 

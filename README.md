@@ -19,7 +19,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 - [顶层架构](docs/ARCHITECTURE.md)：模块职责、流式场景、时间、内存、线程与能力边界。
 - [C ABI 草案](docs/API_DESIGN.md)：目标接口、所有权和状态推进规则。
 - [研发路线图](docs/ROADMAP.md)：阶段产物与发布门槛。
-- [解码器集成](docs/DECODER_INTEGRATION.md)、[E-AC-3 / JOC](docs/formats/eac3-joc.md)、[OAMD](docs/formats/oamd.md)、[原生绑定](docs/formats/joc-scene-binding.md)、[渲染](docs/rendering.md)：技术合同、依赖与已核对的范围。
+- [解码器集成](docs/DECODER_INTEGRATION.md)、[E-AC-3 / JOC](docs/formats/eac3-joc.md)、[OAMD](docs/formats/oamd.md)、[原生绑定](docs/formats/joc-scene-binding.md)、[渲染](docs/rendering.md)、[相位模型](docs/algorithms/joc-phase.md)：技术合同、依赖与已核对的范围。
 - [验证方案](docs/VALIDATION.md)：语料来源、行为测试与分阶段证据。
 
 ## 当前实现
@@ -35,7 +35,8 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | OAMD v0 | 节目与 slot、原生属性和来源、更新时序、trim/扩展、拥有型原始位范围 |
 | OAMD 坐标 | ROOM 距离投影、有限/无穷远、SCREEN 目标变换，保留 speaker/ISF 锚点 |
 | 可选 QMF | 固定 64 带分析/合成、流式历史、reset 与尾部，采用标准正文矩阵 |
-| 可选 JOC 信号 | 未相移配置 0/1/2、命名输入、对象分支的输入增益恢复、独立 LFE 对齐、切片交付与 EOF 排空。默认 `encoded_downmix`，可显式选择 ETSI 印刷公式 `etsi_103420`。[增益合同](docs/formats/eac3-joc.md#对象分支的-clip-gain) |
+| 可选 JOC 信号 | 配置 0/1/2 与 48 kHz 配置 3/4 的具名相位模型、原生命名输入、对象分支增益恢复、独立 LFE 对齐、切片交付与 EOF 排空。默认 `encoded_downmix`，可显式选择 ETSI 印刷公式 `etsi_103420`。[增益合同](docs/formats/eac3-joc.md#对象分支的-clip-gain) |
+| ISF | 来源/目标身份明确的有符号矩阵、拥有型 setup 和混合场景；[数据与验证](docs/formats/isf.md) |
 | 原生房间 renderer | ROOM/SCREEN、三轴尺寸、divergence、zone、snap、源床、真实增益历史与多声道 PCM；具名呈现规则见[合同](docs/rendering-oamd.md) |
 | 原生 JOC 场景 | 已定界载荷关联、逻辑信号/元素身份、拥有型原生属性及精确事件时间 |
 | 可选场景 renderer | 已绑定物理点对象、ADM polar 增益 ramp、具名床身份与播放参考、真实目标 PCM |

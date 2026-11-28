@@ -6,6 +6,8 @@ set(OOA_FFMPEG_PREFIX "" CACHE PATH "Prefix built by tools/build_ffmpeg_backend.
 set(OOA_KISSFFT_PREFIX "" CACHE PATH "Prefix built by tools/build_kissfft.py")
 set(OOA_LIBEAR_PREFIX "" CACHE PATH "Prefix built by tools/build_libear.py")
 set(OOA_ETSI_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_etsi_tables.py")
+set(OOA_ETSI_ISF_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_etsi_isf_tables.py")
+set(OOA_ETSI_ISF_ARCHIVE "" CACHE FILEPATH "Local TS 103 190-2 archive for independent ISF table tests")
 
 add_library(ooa STATIC
     src/bit_reader.cpp
@@ -124,6 +126,45 @@ if(OOA_ETSI_TABLES_DIR)
     endif()
 endif()
 
+if(OOA_ETSI_ISF_TABLES_DIR)
+    set(ooa_isf_pin_file "${PROJECT_SOURCE_DIR}/third_party/etsi/isf-pinned.json")
+    set(ooa_isf_receipt "${OOA_ETSI_ISF_TABLES_DIR}/provenance.json")
+    set(ooa_isf_header "${OOA_ETSI_ISF_TABLES_DIR}/ooa_etsi_isf_tables.hpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${ooa_isf_pin_file}" "${ooa_isf_receipt}" "${ooa_isf_header}")
+    file(READ "${ooa_isf_pin_file}" ooa_isf_pin)
+    file(READ "${ooa_isf_receipt}" ooa_isf_provenance)
+    foreach(ooa_isf_key IN ITEMS archive_sha256 member_sha256)
+        string(JSON ooa_expected GET "${ooa_isf_pin}" "${ooa_isf_key}")
+        string(JSON ooa_generated GET "${ooa_isf_provenance}" "${ooa_isf_key}")
+        if(NOT ooa_expected STREQUAL ooa_generated)
+            message(FATAL_ERROR "ISF table provenance differs from pinned ${ooa_isf_key}")
+        endif()
+    endforeach()
+    set(ooa_isf_header_sha256 "ec3c429c291490b5d2a9990dd78638629533de08a10638b6caf289e0e093392a")
+    file(SHA256 "${ooa_isf_header}" ooa_isf_digest)
+    string(JSON ooa_isf_recorded ERROR_VARIABLE ooa_isf_receipt_error
+        GET "${ooa_isf_provenance}" generated_header_sha256)
+    if(ooa_isf_receipt_error OR NOT ooa_isf_digest STREQUAL ooa_isf_recorded
+            OR NOT ooa_isf_digest STREQUAL ooa_isf_header_sha256)
+        message(FATAL_ERROR "ISF header SHA-256 differs from the pinned output or its provenance")
+    endif()
+    file(REAL_PATH "${ooa_isf_header}" ooa_isf_header)
+    if(BUILD_TESTING AND OOA_ETSI_ISF_ARCHIVE)
+        set(ooa_isf_test_args --cxx "${CMAKE_CXX_COMPILER}")
+        if(OOA_LIBEAR_PREFIX)
+            list(APPEND ooa_isf_test_args --libear-prefix "${OOA_LIBEAR_PREFIX}")
+            if(OOA_ENABLE_SANITIZERS)
+                list(APPEND ooa_isf_test_args --sanitizers)
+            endif()
+        endif()
+        add_test(NAME ooa.isf_tables
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/isf_tables_tests.py"
+                "${OOA_ETSI_ISF_ARCHIVE}" "${OOA_ETSI_ISF_TABLES_DIR}"
+                ${ooa_isf_test_args})
+    endif()
+endif()
+
 if(OOA_KISSFFT_PREFIX)
     include(cmake/OOAKissfft.cmake)
     add_library(ooa_qmf STATIC src/qmf.cpp)
@@ -184,6 +225,7 @@ if(OOA_LIBEAR_PREFIX)
         add_library(ooa_oamd_renderer STATIC
             src/renderers/oamd_renderer.cpp
             src/renderers/oamd_gains.cpp
+            src/renderers/oamd_isf.cpp
         )
         target_link_libraries(ooa_oamd_renderer PUBLIC ooa_joc_scene_binding PRIVATE ooa_libear)
         target_include_directories(ooa_oamd_renderer BEFORE PRIVATE "${OOA_LIBEAR_PREFIX}/include")
@@ -196,6 +238,10 @@ if(OOA_LIBEAR_PREFIX)
             target_link_libraries(ooa_oamd_renderer_tests PRIVATE ooa_oamd_renderer)
             target_compile_definitions(ooa_oamd_renderer_tests PRIVATE
                 OOA_TEST_ETSI_HEADER="${ooa_etsi_header}")
+            if(OOA_ETSI_ISF_TABLES_DIR)
+                target_compile_definitions(ooa_oamd_renderer_tests PRIVATE
+                    OOA_TEST_ISF_HEADER="${ooa_isf_header}")
+            endif()
             set_target_properties(ooa_oamd_renderer_tests PROPERTIES CXX_EXTENSIONS OFF)
             add_test(NAME ooa.oamd_renderer COMMAND ooa_oamd_renderer_tests)
         endif()

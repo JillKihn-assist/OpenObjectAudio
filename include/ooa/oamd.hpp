@@ -15,6 +15,7 @@ namespace ooa {
 // Bit offsets in OAMD slices and diagnostics are relative to the first payload bit.
 struct OamdSlice {
     std::size_t offset{}, bit_count{};
+    bool operator==(const OamdSlice&) const = default;
 };
 
 enum class OamdSpeaker {
@@ -82,12 +83,14 @@ enum class OamdOrigin {
     unresolved_extension,
     // A position combines inherited/default coarse coordinates with the
     // current refinement, including a change back to zero refinement.
-    precision_update
+    precision_update,
+    ambiguous_predecessor
 };
 
 template <class T> struct OamdValue {
     OamdOrigin origin{OamdOrigin::missing_predecessor};
     std::optional<T> value;
+    bool operator==(const OamdValue&) const = default;
 };
 
 // Native room/screen values C from §5.2.1, before screen transforms, room-boundary
@@ -98,10 +101,24 @@ struct OamdPosition {
     // Standard-precision inputs to the coordinate equations (signed Z).
     std::array<int, 3> coarse{};
     bool differential{};
+    bool operator==(const OamdPosition&) const = default;
+};
+// Reference for a position update before applying that update's own precision.
+struct OamdStandardPosition {
+    std::array<int, 3> coarse{};
+    std::optional<double> distance_factor;
+    bool differential{};
+    bool operator==(const OamdStandardPosition&) const = default;
+};
+struct OamdPositionDelta {
+    std::array<int, 3> axes{};
+    std::optional<double> distance_factor; // Distance from this differential update.
+    bool operator==(const OamdPositionDelta&) const = default;
 };
 struct OamdScreen {
     bool referenced{};
     double screen_factor{}, depth_factor{};
+    bool operator==(const OamdScreen&) const = default;
 };
 enum class OamdHorizontalZone {
     all,
@@ -114,6 +131,7 @@ enum class OamdHorizontalZone {
 struct OamdZones {
     OamdHorizontalZone horizontal{};
     bool elevation{};
+    bool operator==(const OamdZones&) const = default;
 };
 enum class OamdUpdateMode { defaults, full, reuse, mixed };
 struct OamdObjectState {
@@ -131,6 +149,17 @@ struct OamdObjectState {
     OamdValue<bool> snap;
     OamdValue<double> divergence;
     OamdSlice additional_table_data;
+    // On a bound mode-1 conflict, native() retains the coded candidate and
+    // this value retains the previous timed endpoint (including its origin).
+    std::optional<OamdValue<double>> divergence_temporal_candidate;
+    bool gain_from_previous_object{};
+    std::optional<OamdPositionDelta> position_delta;
+    // A missing precision has multiple candidate extensions. Omitted axes are zero.
+    std::optional<std::array<int, 3>> precision_fifths{std::array<int, 3>{}};
+    // Base endpoint retained separately when precision association is ambiguous.
+    OamdValue<OamdStandardPosition> base_without_precision;
+    [[nodiscard]] OamdValue<OamdStandardPosition> standard_position() const noexcept;
+    bool operator==(const OamdObjectState&) const = default;
 };
 struct OamdUpdate {
     unsigned block_offset_factor{}, start_sample{}, ramp_samples{}; // Payload-relative PCM time.
@@ -196,6 +225,9 @@ struct OamdFrame {
     std::vector<OamdDiagnostic> issues;
     // Payload bits are owned and packed MSB first from bit zero.
     std::vector<std::uint8_t> payload;
+    // A first-block divergence reference enters this payload with one identifiable
+    // predecessor block. Multiple candidate elements and orphan tools lack that edge.
+    bool unique_divergence_predecessor{};
     [[nodiscard]] BitRange range(OamdSlice slice) const noexcept {
         return {payload, slice.offset, slice.bit_count};
     }
@@ -227,6 +259,7 @@ class OamdDecoder {
   private:
     std::vector<OamdSlot> previous_slots_;
     std::vector<OamdValue<double>> previous_divergence_;
+    bool previous_divergence_unique_{};
 };
 
 } // namespace ooa

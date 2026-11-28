@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/oamd.hpp>
+#include "oamd_isf_format.hpp"
+#include "oamd_references.hpp"
 
 #include <algorithm>
 #include <array>
@@ -149,17 +151,15 @@ void read_program(Syntax& s, OamdFrame& frame) {
             for (unsigned bed = 0; bed < count; ++bed) read_bed(s, frame, bed);
         }
         if (array_flag(p.content_description, 4, 2)) {
-            constexpr unsigned rings[][4]{{3, 1, 0, 0}, {5, 3, 0, 0}, {7, 3, 0, 0},
-                                          {9, 5, 0, 0}, {7, 5, 3, 0}, {15, 9, 5, 1}};
             const auto bit = s.position();
             const auto format = s.read(3);
             p.isf_format = format;
-            if (format >= std::size(rings)) {
+            if (format >= detail::isf_rings.size()) {
                 issue(frame, OamdIssue::reserved_isf, bit);
                 unknown_count = true;
             } else {
                 for (unsigned ring = 0; ring < 4; ++ring)
-                    for (unsigned n = 1; n <= rings[format][ring]; ++n)
+                    for (unsigned n = 1; n <= detail::isf_rings[format][ring]; ++n)
                         p.slots.emplace_back(OamdIsfSlot{format, static_cast<OamdRing>(ring), n});
             }
         }
@@ -173,7 +173,8 @@ void read_program(Syntax& s, OamdFrame& frame) {
     for (unsigned n = 0; n < p.dynamic_count; ++n) p.slots.emplace_back(OamdDynamicSlot{n});
     if (p.slots.size() > p.object_count || (!unknown_count && p.slots.size() != p.object_count))
         throw Failure{OamdError::inconsistent_program, count_bit};
-    if (p.slots.size() != p.object_count || (p.isf_format && *p.isf_format >= 6)) p.slots.clear();
+    if (p.slots.size() != p.object_count || (p.isf_format && *p.isf_format >= detail::isf_rings.size()))
+        p.slots.clear();
 }
 
 OamdObjects timing(Syntax& s, unsigned objects) {
@@ -217,16 +218,11 @@ constexpr auto defaults = OamdOrigin::defaulted;
 constexpr auto coded = OamdOrigin::signalled;
 constexpr double inf = std::numeric_limits<double>::infinity();
 
-void basic_info(Syntax& s, OamdObjectState& state, const OamdObjectState* old,
-                const OamdObjectState* neighbor) {
+void basic_info(Syntax& s, OamdObjectState& state, bool has_neighbor) {
     if (state.basic_mode == OamdUpdateMode::defaults) {
         state.gain_db = {defaults, -inf};
         state.priority = {defaults, 0};
         return;
-    }
-    if (old) {
-        state.gain_db = inherited(old->gain_db, OamdOrigin::previous_update);
-        state.priority = inherited(old->priority, OamdOrigin::previous_update);
     }
     if (state.basic_mode == OamdUpdateMode::reuse) return;
     const auto mask = state.basic_mode == OamdUpdateMode::full ? 3 : s.read(2);
@@ -245,8 +241,8 @@ void basic_info(Syntax& s, OamdObjectState& state, const OamdObjectState* old,
             break;
         }
         case 3:
-            state.gain_db = neighbor ? inherited(neighbor->gain_db, OamdOrigin::previous_object)
-                                     : OamdValue<double>{defaults, 0};
+            if (has_neighbor) state.gain_from_previous_object = true;
+            else state.gain_db = {defaults, 0};
             break;
         }
     }
@@ -269,22 +265,16 @@ void refine(OamdPosition& p, const std::array<int, 3>& fifths) {
     }
 }
 
-OamdValue<OamdPosition> position(Syntax& s, const OamdObjectState* old) {
+void position(Syntax& s, OamdObjectState& state, bool first_block) {
     constexpr double distances[]{1.1, 1.3, 1.6, 2.0,  2.5,  3.2, 4.0,  5.0,
                                  6.3, 7.9, 10,  12.6, 15.8, 20,  25.1, 50.1};
     OamdPosition p;
-    p.differential = old && s.read(1);
+    p.differential = !first_block && s.read(1);
     if (p.differential) {
-        for (unsigned axis = 0; axis < 3; ++axis) {
-            const auto bits = static_cast<int>(s.read(3));
-            const int delta = bits >= 4 ? bits - 8 : bits;
-            if (old->position.value) {
-                const auto& previous = *old->position.value;
-                int base = previous.coarse[axis];
-                if (previous.differential)
-                    base = std::clamp(base, axis == 2 ? -15 : 0, axis == 2 ? 15 : 62);
-                p.coarse[axis] = base + delta;
-            }
+        auto& delta = state.position_delta.emplace();
+        for (int& axis : delta.axes) {
+            const int bits = static_cast<int>(s.read(3));
+            axis = bits >= 4 ? bits - 8 : bits;
         }
     } else {
         p.coarse[0] = static_cast<int>(s.read(6));
@@ -293,12 +283,15 @@ OamdValue<OamdPosition> position(Syntax& s, const OamdObjectState* old) {
         p.coarse[2] = sign * static_cast<int>(s.read(4));
     }
     if (s.read(1)) p.distance_factor = s.read(1) ? inf : distances[s.read(4)];
-    if (p.differential && !old->position.value) return {old->position.origin, {}};
-    refine(p, {});
-    return {coded, p};
+    if (state.position_delta) {
+        state.position_delta->distance_factor = p.distance_factor;
+    } else {
+        refine(p, {});
+        state.position = {coded, p};
+    }
 }
 
-void render_info(Syntax& s, OamdFrame& f, OamdObjectState& state, const OamdObjectState* old) {
+void render_info(Syntax& s, OamdFrame& f, OamdObjectState& state, bool first_block) {
     if (state.render_mode == OamdUpdateMode::defaults) {
         state.position = {defaults, OamdPosition{{.5, .5, 0}, {}, {31, 31, 0}, false}};
         state.zones = {defaults, OamdZones{OamdHorizontalZone::all, true}};
@@ -307,19 +300,12 @@ void render_info(Syntax& s, OamdFrame& f, OamdObjectState& state, const OamdObje
         state.snap = {defaults, false};
         return;
     }
-    if (old) {
-        state.position = inherited(old->position, OamdOrigin::previous_update);
-        state.zones = inherited(old->zones, OamdOrigin::previous_update);
-        state.size = inherited(old->size, OamdOrigin::previous_update);
-        state.screen = inherited(old->screen, OamdOrigin::previous_update);
-        state.snap = inherited(old->snap, OamdOrigin::previous_update);
-    }
     if (state.render_mode == OamdUpdateMode::reuse) return;
     // Table 31 assigns position to array index 3; §5.5.11 prints mirrored indices.
     // This mapping preserves the explicit V1.1.1 §5.5.11 packed mask.
     const auto mask = state.render_mode == OamdUpdateMode::full ? 15 : s.read(4);
     if (state.render_mode == OamdUpdateMode::mixed) state.render_mask = mask;
-    if (array_flag(mask, 4, 3)) state.position = position(s, old);
+    if (array_flag(mask, 4, 3)) position(s, state, first_block);
     if (array_flag(mask, 4, 2)) {
         const auto bit = s.position();
         const auto zone = s.read(3);
@@ -372,9 +358,10 @@ OamdObjects read_objects(Syntax& s, OamdFrame& f) {
             const auto* old = b ? &result.updates[b - 1].objects[slot] : nullptr;
             state.active = !s.read(1);
             state.basic_mode = mode(s, state.active, b == 0);
-            basic_info(s, state, old, slot ? &objects[slot - 1] : nullptr);
+            basic_info(s, state, slot != 0);
             state.render_mode = mode(s, state.active && dynamic, b == 0);
-            render_info(s, f, state, old);
+            render_info(s, f, state, b == 0);
+            detail::resolve_oamd_references(state, old, slot ? &objects[slot - 1] : nullptr);
             state.divergence = {defaults, 0};
             if (s.read(1)) state.additional_table_data = s.take(8 * (s.read(4) + 1));
         }
@@ -526,11 +513,22 @@ void read_directory(Syntax& s, OamdFrame& f) {
 // Table 29 reuses coarse position, while §5.6.6.4.2 independently defaults
 // untransmitted precision bits to zero in each update. The origin describes
 // the resulting position after both operations.
-void apply_precision(OamdValue<OamdPosition>& position, const OamdValue<OamdPosition>* previous,
-                     const std::array<int, 3>& fifths) {
+void apply_precision(OamdObjectState& state, const OamdValue<OamdPosition>* previous) {
+    auto& position = state.position;
+    if (!state.precision_fifths) {
+        if (position.value) {
+            const auto& p = *position.value;
+            state.base_without_precision = {
+                position.origin, OamdStandardPosition{p.coarse, p.distance_factor, p.differential}};
+        } else {
+            state.base_without_precision = {position.origin, {}};
+        }
+        position = {OamdOrigin::unresolved_extension, {}};
+        return;
+    }
     if (!position.value) return;
-    if (fifths != std::array<int, 3>{}) {
-        refine(*position.value, fifths);
+    refine(*position.value, *state.precision_fifths);
+    if (*state.precision_fifths != std::array<int, 3>{}) {
         if (position.origin != coded) position.origin = OamdOrigin::precision_update;
     } else if (position.origin == OamdOrigin::previous_update && previous && previous->value &&
                position.value->coordinates != previous->value->coordinates) {
@@ -538,7 +536,8 @@ void apply_precision(OamdValue<OamdPosition>& position, const OamdValue<OamdPosi
     }
 }
 
-std::vector<OamdValue<double>> parse_elements(OamdFrame& f, const std::vector<OamdValue<double>>& history) {
+std::vector<OamdValue<double>> parse_elements(OamdFrame& f, const std::vector<OamdValue<double>>& history,
+                                               bool& next_unique) {
     std::vector<std::size_t> owners, extensions;
     for (std::size_t i = 0; i < f.elements.size(); ++i) {
         auto& el = f.elements[i];
@@ -602,6 +601,7 @@ std::vector<OamdValue<double>> parse_elements(OamdFrame& f, const std::vector<Oa
     }
     if (owners.empty()) {
         if (!ambiguous_div) return history;
+        next_unique = false;
         std::vector<OamdValue<double>> next(f.program.slots.size(), {defaults, 0});
         for (std::size_t slot = 0; slot < next.size(); ++slot)
             if (std::holds_alternative<OamdDynamicSlot>(f.program.slots[slot]))
@@ -609,6 +609,7 @@ std::vector<OamdValue<double>> parse_elements(OamdFrame& f, const std::vector<Oa
         return next;
     }
 
+    next_unique = owners.size() == 1 && !ambiguous_div;
     std::vector<OamdValue<double>> next;
     for (auto owner : owners) {
         auto& updates = std::get<OamdObjects>(f.elements[owner].data).updates;
@@ -622,11 +623,11 @@ std::vector<OamdValue<double>> parse_elements(OamdFrame& f, const std::vector<Oa
                     state.divergence_reused = false;
                 } else if (div)
                     state.divergence = div->divergence[b][slot];
-                if (ambiguous_precision)
-                    state.position = {OamdOrigin::unresolved_extension, {}};
-                else if (precision) {
+                if (ambiguous_precision || precision) {
+                    if (ambiguous_precision) state.precision_fifths.reset();
+                    else state.precision_fifths = precision->precision[b][slot];
                     const auto* previous = b ? &updates[b - 1].objects[slot].position : nullptr;
-                    apply_precision(state.position, previous, precision->precision[b][slot]);
+                    apply_precision(state, previous);
                 }
             }
         }
@@ -663,6 +664,57 @@ std::vector<std::uint8_t> pack_payload(BitRange payload, BitReader reader) {
 
 } // namespace
 
+OamdValue<OamdStandardPosition> OamdObjectState::standard_position() const noexcept {
+    if (!precision_fifths) return base_without_precision;
+    if (!position.value) return {position.origin, {}};
+    const auto& p = *position.value;
+    const auto origin =
+        position.origin == OamdOrigin::precision_update
+            ? (render_mode == OamdUpdateMode::defaults ? defaults : OamdOrigin::previous_update)
+            : position.origin;
+    return {origin, OamdStandardPosition{p.coarse, p.distance_factor, p.differential}};
+}
+
+void detail::resolve_oamd_references(OamdObjectState& state, const OamdObjectState* previous,
+                                     const OamdObjectState* neighbor) {
+    const auto reuses = [](OamdUpdateMode mode, std::optional<unsigned> mask, unsigned bit) {
+        return mode == OamdUpdateMode::reuse || (mode == OamdUpdateMode::mixed && mask && !(*mask & bit));
+    };
+    constexpr auto prior = OamdOrigin::previous_update;
+    if (state.gain_from_previous_object)
+        state.gain_db = neighbor ? inherited(neighbor->gain_db, OamdOrigin::previous_object)
+                                 : OamdValue<double>{defaults, 0};
+    if (!previous) return;
+    if (reuses(state.basic_mode, state.basic_mask, 1)) state.gain_db = inherited(previous->gain_db, prior);
+    if (reuses(state.basic_mode, state.basic_mask, 2)) state.priority = inherited(previous->priority, prior);
+    const auto render = [&](unsigned bit) { return reuses(state.render_mode, state.render_mask, bit); };
+    if (render(2)) state.zones = inherited(previous->zones, prior);
+    if (render(4)) state.size = inherited(previous->size, prior);
+    if (render(8)) state.screen = inherited(previous->screen, prior);
+    if (state.render_mode == OamdUpdateMode::reuse) state.snap = inherited(previous->snap, prior);
+    if (!render(1) && !state.position_delta) return;
+
+    auto base = inherited(previous->standard_position(), prior);
+    if (base.value) {
+        auto& p = *base.value;
+        if (const auto& delta = state.position_delta) {
+            for (unsigned axis = 0; axis < 3; ++axis) {
+                if (p.differential)
+                    p.coarse[axis] = std::clamp(p.coarse[axis], axis == 2 ? -15 : 0, axis == 2 ? 15 : 62);
+                p.coarse[axis] += delta->axes[axis];
+            }
+            p.differential = true;
+            const auto current = state.standard_position();
+            p.distance_factor = current.value ? current.value->distance_factor : delta->distance_factor;
+            base.origin = coded;
+        }
+        state.position = {base.origin, OamdPosition{{}, p.distance_factor, p.coarse, p.differential}};
+    } else {
+        state.position = {base.origin, {}};
+    }
+    apply_precision(state, &previous->position);
+}
+
 OamdDecodeResult OamdDecoder::decode(BitRange payload) {
     OamdDecodeResult result;
     const auto view = BitReader::from_range(payload);
@@ -679,10 +731,13 @@ OamdDecodeResult OamdDecoder::decode(BitRange payload) {
         read_directory(s, frame);
         if (payload.bit_count % 8) throw Failure{OamdError::truncated, payload.bit_count};
         const std::vector<OamdValue<double>> empty;
-        auto next =
-            parse_elements(frame, previous_slots_ == frame.program.slots ? previous_divergence_ : empty);
+        const bool same_slots = previous_slots_ == frame.program.slots;
+        frame.unique_divergence_predecessor = same_slots && previous_divergence_unique_;
+        bool next_unique = frame.unique_divergence_predecessor;
+        auto next = parse_elements(frame, same_slots ? previous_divergence_ : empty, next_unique);
         previous_slots_ = frame.program.slots;
         previous_divergence_ = std::move(next);
+        previous_divergence_unique_ = next_unique;
         result.frame = std::move(frame);
         result.consumed_bits = payload.bit_count;
     } catch (const Failure& failure) {
@@ -695,6 +750,7 @@ OamdDecodeResult OamdDecoder::decode(BitRange payload) {
 void OamdDecoder::reset() noexcept {
     previous_slots_.clear();
     previous_divergence_.clear();
+    previous_divergence_unique_ = false;
 }
 
 } // namespace ooa

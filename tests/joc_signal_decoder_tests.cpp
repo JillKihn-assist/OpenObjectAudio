@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
 
 namespace {
@@ -31,7 +32,8 @@ std::vector<Role> roles(unsigned config) {
     std::vector<Role> result{Role::front_left, Role::front_right, Role::centre,
                              Role::surround_left, Role::surround_right};
     if (config == 1) result.insert(result.end(), {Role::rear_left, Role::rear_right});
-    if (config == 2) result.insert(result.end(), {Role::top_front_left, Role::top_front_right});
+    if (config == 2 || config == 4)
+        result.insert(result.end(), {Role::top_front_left, Role::top_front_right});
     return result;
 }
 
@@ -92,7 +94,7 @@ JocDecodedFrame parameters(unsigned config, unsigned seq, int part, std::size_t 
                            GainCode gain = unity) {
     JocDecodedFrame joc;
     joc.downmix_config = config;
-    joc.channels = config == 0 ? 5 : 7;
+    joc.channels = static_cast<unsigned>(roles(config).size());
     joc.sequence_count = seq;
     joc.clip_gain_x = gain.x;
     joc.clip_gain_y = gain.y;
@@ -119,7 +121,7 @@ JocDecodedFrame parameters(unsigned config, unsigned seq, int part, std::size_t 
 // Independent realization: QMF banks coupled by per-band scalar weights for the
 // known fixture, with explicit endpoint history and independent LFE delay.
 Pcm reference(const Pcm& first, const Pcm& second, std::size_t channels, std::size_t rows,
-              std::array<double, 2> gains) {
+              std::array<double, 2> gains, bool shifted) {
     auto restored = [&](std::size_t ch, int sample) {
         if (sample < frame) return first[ch][sample] * gains[0];
         const int n = sample - frame;
@@ -130,15 +132,25 @@ Pcm reference(const Pcm& first, const Pcm& second, std::size_t channels, std::si
     std::vector<QmfSynthesis> s;
     for (std::size_t i = 0; i < channels; ++i) a.emplace_back(prot64);
     for (std::size_t i = 0; i < rows; ++i) s.emplace_back(prot64);
-    Pcm out(rows + (first.size() > channels), std::vector<float>(2 * frame + tail));
-    std::vector<JocQmfSlot> bands(channels);
-    for (int t = 0; t < 48 + 18; ++t) {
-        for (std::size_t ch = 0; ch < channels; ++ch) {
+    const int slots = 48 + (shifted ? 38 : 18);
+    Pcm out(rows + (first.size() > channels), std::vector<float>(slots * 64));
+    std::vector<std::vector<JocQmfSlot>> analysis(channels, std::vector<JocQmfSlot>(slots));
+    for (std::size_t ch = 0; ch < channels; ++ch) {
+        for (int t = 0; t < slots; ++t) {
             std::array<double, 64> x{};
             for (int j = 0; t < 48 && j < 64; ++j)
                 x[j] = restored(ch, t * 64 + j);
-            a[ch].process(x, bands[ch]);
+            a[ch].process(x, analysis[ch][t]);
         }
+    }
+    // Direct centered convolution on the full analysis sequence. The measured
+    // coefficient vector is rounded to nine decimals for this PCM oracle.
+    constexpr std::complex<double> lowband[]{
+        {.094750294,-1.196151944}, {.092474810,-.183549131}, {.085923142,-.151178130},
+        {.075850159,-.111305045}, {.063397635,-.075060834}, {.049866221,-.047560993},
+        {.036590776,-.028750948}, {.024629153,-.016459238}, {.014842188,-.008773880},
+        {.007468491,-.004102010}, {.002710253,-.001625664}};
+    for (int t = 0; t < slots; ++t) {
         for (std::size_t r = 0; r < rows; ++r) {
             JocQmfSlot z;
             for (int k = 0; k < 64; ++k) {
@@ -150,7 +162,22 @@ Pcm reference(const Pcm& first, const Pcm& second, std::size_t channels, std::si
                 else if (t < 28) gain = first1;
                 else if (t < 48) gain = step(r, b, 1, 0);
                 else gain = step(r, b, 1, 1);
-                z[k] = bands[selected(r, channels)][k] * (gain * 820 / 4096);
+                const auto ch = selected(r, channels);
+                const int center = shifted ? t - 10 : t;
+                std::complex<double> sample = center >= 0 ? analysis[ch][center][k] : 0.;
+                if (shifted && (ch == 3 || ch == 4)) {
+                    if (k == 0) {
+                        sample = {};
+                        for (int d = -10; d <= 10; ++d) {
+                            const int index = center - d;
+                            if (index >= 0)
+                                sample += lowband[std::abs(d)] * analysis[ch][index][0];
+                        }
+                    } else {
+                        sample *= std::complex<double>(0, -1);
+                    }
+                }
+                z[k] = sample * (gain * 820 / 4096);
             }
             std::array<double, 64> pcm;
             s[r].process(z, pcm);
@@ -159,7 +186,7 @@ Pcm reference(const Pcm& first, const Pcm& second, std::size_t channels, std::si
     }
     if (first.size() > channels) {
         for (int n = 0; n < 2 * frame; ++n)
-            out.back()[n + delay] = static_cast<float>(restored(channels, n));
+            out.back()[n + (shifted ? 1217 : delay)] = static_cast<float>(restored(channels, n));
     }
     return out;
 }
@@ -190,6 +217,8 @@ void append(Pcm& output, const JocSignalBlock& block) {
 Pcm run_pair(JocSignalDecoder& worker, unsigned config, bool with_lfe, std::size_t chunk,
              const std::array<GainCode, 2>& codes, std::array<double, 2> gains) {
     const auto labels = roles(config);
+    const auto profile = config >= 3 ? JocSignalProfile::ooa_phase_48k_v1 : JocSignalProfile::unshifted;
+    const JocSignalTiming timing = config >= 3 ? JocSignalTiming{1217, 2432} : JocSignalTiming{};
     const auto rows = config == 2 ? 16 : labels.size();
     const auto a = signal(labels.size() + with_lfe, 0), b = signal(a.size(), 1);
     const std::int64_t origin = -123456789012LL;
@@ -220,8 +249,9 @@ Pcm run_pair(JocSignalDecoder& worker, unsigned config, bool with_lfe, std::size
             auto result = worker.receive(chunk);
             const auto& info = result.block.info();
             check(result.status == Status::ok && info.sample_count > 0 && !info.filter_tail &&
-                  info.start_sample == origin + consumed - delay && info.epoch == 8 &&
-                  info.sample_rate == 48000, "regular output clock");
+                  info.start_sample == origin + consumed - timing.delay_samples && info.epoch == 8 &&
+                  info.sample_rate == 48000 && info.profile == profile && info.timing == timing,
+                  "regular output clock and active signal profile");
             check(info.boundary == (consumed == 0 ? Boundary::stream_start : Boundary::continuous),
                   "first slice boundary, 1023 to 1 continuity");
             consumed += info.sample_count;
@@ -229,19 +259,31 @@ Pcm run_pair(JocSignalDecoder& worker, unsigned config, bool with_lfe, std::size
         }
     }
     worker.finish();
-    while (consumed < 2 * frame + tail) {
+    while (consumed < 2 * frame + timing.tail_samples) {
         auto result = worker.receive(chunk);
         const auto& info = result.block.info();
         check(result.status == Status::ok && info.sample_count > 0 && info.filter_tail &&
-              info.start_sample == origin + consumed - delay && info.boundary == Boundary::continuous,
+              info.start_sample == origin + consumed - timing.delay_samples &&
+              info.boundary == Boundary::continuous && info.profile == profile && info.timing == timing,
               "tail on contiguous media clock");
         append(actual, result.block);
         consumed += info.sample_count;
     }
-    check(consumed == 2 * frame + tail && worker.receive(1).status == Status::end_of_stream &&
+    check(consumed == 2 * frame + timing.tail_samples && worker.receive(1).status == Status::end_of_stream &&
           worker.receive(99).status == Status::end_of_stream, "exact stable EOF");
-    const auto expected = reference(a, b, labels.size(), rows, gains);
+    const auto expected = reference(a, b, labels.size(), rows, gains, config >= 3);
     compare(actual, expected, 2e-7);
+    if (config >= 3) {
+        const auto row = labels.size() - 1 - 3; // Ls
+        const auto& observed = actual[row];
+        const auto& ideal = expected[row];
+        double energy = 0, residual = 0;
+        for (std::size_t n = ideal.size() - 64; n < ideal.size(); ++n) {
+            energy += double(ideal[n]) * ideal[n];
+            residual += std::pow(double(observed[n]) - ideal[n], 2);
+        }
+        check(energy > 0 && residual < 1e-10 * energy, "last surround tail hop retains signal");
+    }
     if (with_lfe) check(actual.back() == expected.back(), "sample-exact restored LFE including delay and tail");
     return actual;
 }
@@ -250,8 +292,8 @@ void gain_vectors() {
     constexpr GainCode min{0,0,1,.0625}, low{0,31,1.060546875,.123046875},
                        high{7,0,1,8}, max{7,31,8.75,15.75};
     constexpr std::array pairs{std::array{boosted, low}, std::array{min, max}, std::array{high, unity}};
-    for (unsigned config : {0, 1, 2}) {
-        const auto& codes = pairs[config];
+    for (unsigned config : {0, 1, 2, 3, 4}) {
+        const auto& codes = pairs[config % pairs.size()];
         for (bool lfe : {false, true}) {
             for (bool printed : {false, true}) {
                 const auto gains = printed ? std::array{codes[0].printed, codes[1].printed}
@@ -277,7 +319,7 @@ Pcm full_output(JocSignalDecoder& worker, Boundary expected) {
     Pcm result;
     append(result, block.block);
     worker.finish();
-    auto last = worker.receive(tail);
+    auto last = worker.receive(block.block.info().timing.tail_samples);
     check(last.status == Status::ok && last.block.info().filter_tail, "finished sequence tail");
     append(result, last.block);
     check(worker.receive(1).status == Status::end_of_stream, "finished sequence end");
@@ -309,11 +351,12 @@ void boundaries() {
     }
 }
 
-void validation_and_ownership() {
-    auto params = parameters(0, 0, 0, 0, {0, 31, 1.060546875, .123046875});
-    auto src = base(signal(6, 0), roles(0), 0);
-    const auto next = parameters(0, 1, 1, 0, boosted);
-    auto next_base = base(signal(6, 1), roles(0), frame);
+void validation_and_ownership(unsigned config) {
+    const JocSignalTiming timing = config == 3 ? JocSignalTiming{1217, 2432} : JocSignalTiming{};
+    auto params = parameters(config, 0, 0, 0, {0, 31, 1.060546875, .123046875});
+    auto src = base(signal(6, 0), roles(config), 0);
+    const auto next = parameters(config, 1, 1, 0, boosted);
+    auto next_base = base(signal(6, 1), roles(config), frame);
     JocSignalDecoder worker(prot64), control(prot64);
     for (auto* w : {&worker, &control}) {
         check(w->submit(params, *src) == Status::ok, "good initial input");
@@ -339,16 +382,17 @@ void validation_and_ownership() {
     bad.clip_gain = std::numeric_limits<double>::quiet_NaN();
     check(worker.submit(bad, *next_base) == Status::invalid_parameters, "malformed gain");
     for (unsigned config : {3, 4}) {
-        bad = parameters(0, 1, 1);
-        bad.downmix_config = config;
-        bad.channels = config == 3 ? 5 : 7;
-        check(worker.submit(bad, *next_base) == Status::unsupported_phase_shift, "phase tool result");
+        bad = parameters(config, 1, 1);
+        auto other_rate = base(signal(bad.channels, 1), roles(config), frame, 8, 44100);
+        check(worker.submit(bad, *other_rate) == Status::unsupported_phase_shift, "phase sample rate");
     }
     bad.downmix_config = 5;
     check(worker.submit(bad, *next_base) == Status::invalid_parameters, "reserved config");
     auto wrong = base(signal(8, 1), roles(1), frame);
     check(worker.submit(parameters(2, 1, 1), *wrong) == Status::incompatible_base_layout,
           "top-front and rear identities differ");
+    check(worker.submit(parameters(4, 1, 1), *wrong) == Status::incompatible_base_layout,
+          "shifted height columns require top-front identities");
     auto aliased = base(signal(6, 1), roles(0), frame, 8, 48000, true);
     check(worker.submit(next, *aliased) == Status::incompatible_base_layout, "reused source signal");
     auto missing = roles(0);
@@ -366,9 +410,23 @@ void validation_and_ownership() {
           "partial parameter frame");
     auto lo = std::numeric_limits<std::int64_t>::min();
     auto hi = std::numeric_limits<std::int64_t>::max();
-    for (auto at : {lo + delay - 1, hi - frame - tail + delay + 1}) {
+    for (auto at : {lo + timing.delay_samples - 1,
+                    hi - frame - timing.tail_samples + timing.delay_samples + 1}) {
         check(worker.submit(next, *base(signal(5, 0), roles(0), at)) == Status::invalid_interval,
               "clock bounds include preroll and tail");
+    }
+    for (auto at : {lo + timing.delay_samples, hi - frame - timing.tail_samples + timing.delay_samples}) {
+        JocSignalDecoder edge(prot64);
+        check(edge.submit(next, *base(signal(5, 0), roles(config), at)) == Status::ok,
+              "exact representable interval accepted");
+        edge.finish();
+        auto regular = edge.receive(frame);
+        auto end = edge.receive(timing.tail_samples - 1);
+        auto final = edge.receive(1);
+        check(regular.block.info().start_sample == at - timing.delay_samples &&
+              end.block.info().start_sample == at - timing.delay_samples + frame &&
+              final.block.info().start_sample == at - timing.delay_samples + frame + timing.tail_samples - 1 &&
+              edge.receive(1).status == Status::end_of_stream, "exact preroll and final sample labels");
     }
 
     check(worker.submit(next, *next_base) == Status::ok && control.submit(next, *next_base) == Status::ok,
@@ -399,12 +457,13 @@ void validation_and_ownership() {
 }
 
 void aligned_impulses() {
-    for (unsigned config : {0, 1, 2}) {
+    for (unsigned config : {0, 1, 2, 3, 4}) {
         struct Probe { Role role; unsigned column; float pulse; };
         std::vector<Probe> probes{{Role::surround_right, 4, -.25f}, {Role::centre, 2, .5f},
                                   {Role::surround_left, 3, .125f}};
         if (config == 1) probes.insert(probes.end(), {{Role::rear_right, 6, -.375f}, {Role::rear_left, 5, .25f}});
-        if (config == 2) probes.insert(probes.end(), {{Role::top_front_right, 6, -.375f}, {Role::top_front_left, 5, .25f}});
+        if (config == 2 || config == 4)
+            probes.insert(probes.end(), {{Role::top_front_right, 6, -.375f}, {Role::top_front_left, 5, .25f}});
         auto p = parameters(config, 0, 0, probes.size());
         Pcm zeros(p.channels + 1, std::vector<float>(frame));
         auto pcm = zeros;
@@ -430,10 +489,22 @@ void aligned_impulses() {
         p.sequence_count = 1;
         check(worker.submit(p, *base(pcm, labels, frame, 8, 48000, false, ref)) == Status::ok, "named impulses");
         auto actual = full_output(worker, Boundary::continuous);
-        for (int n = 0; n < frame + tail; ++n) {
-            const double impulse = n == delay ? 1.0 : (n == frame - 1 + delay ? -1.5 : 0.0);
+        const int latency = config >= 3 ? 1217 : delay;
+        const int last = frame - 1 + latency;
+        for (int n = 0; n < static_cast<int>(actual.front().size()); ++n) {
+            const double impulse = n == latency ? 1.0 : (n == last ? -1.5 : 0.0);
             check(actual.back()[n] == impulse * .5, "sample-exact delayed LFE bypass");
             for (std::size_t r = 0; r < probes.size(); ++r) {
+                if (config >= 3 && (probes[r].column == 3 || probes[r].column == 4)) {
+                    // Independently measured signed lobes, impulse phases 0 and 63.
+                    if (n == latency - 1 || n == latency + 1 || n == last - 1 || n == last + 1) {
+                        const bool first = n < last - 1;
+                        const double lobe = n < (first ? latency : last) ? -.635128 : .638090;
+                        const double peak = lobe * (first ? 1 : -1.5) * probes[r].pulse * (5.0 * 820 / 4096);
+                        check(std::abs(actual[r][n] - peak) < 1e-6, "signed surround impulse lobes");
+                    }
+                    continue;
+                }
                 const double expected = impulse * probes[r].pulse * (5.0 * 820 / 4096);
                 check(std::abs(actual[r][n] - expected) < (impulse ? 1e-6 : 2.3e-4),
                       "native matrix column and first/last impulse QMF phase");
@@ -442,20 +513,23 @@ void aligned_impulses() {
     }
 }
 
-void same_size_config_change() {
-    auto p = parameters(1, 3, 0);
-    auto q = parameters(2, 4, 1);
+void compare_new_history(unsigned previous_config, unsigned config, Boundary boundary) {
+    auto p = parameters(previous_config, 3, 0);
+    auto q = parameters(config, 4, 1);
+    q.reset_history = boundary == Boundary::discontinuity;
     JocSignalDecoder worker(prot64), fresh(prot64);
-    check(worker.submit(p, *base(signal(7, 0), roles(1), 0)) == Status::ok, "7.X base");
-    check(worker.receive(frame).status == Status::ok, "7.X output");
-    auto input = base(signal(7, 1), roles(2), frame);
+    check(worker.submit(p, *base(signal(p.channels + 1, 0), roles(previous_config), 0)) == Status::ok,
+          "previous base configuration accepted");
+    check(worker.receive(frame).status == Status::ok, "regular output before change");
+    if (boundary == Boundary::stream_start) worker.reset();
+    auto input = base(signal(q.channels + 1, 1), roles(config), frame);
     check(worker.submit(q, *input) == Status::ok && fresh.submit(q, *input) == Status::ok,
-          "5.X + 2 base");
-    compare(full_output(worker, Boundary::configuration_change), full_output(fresh, Boundary::stream_start));
+          "new base configuration accepted");
+    compare(full_output(worker, boundary), full_output(fresh, Boundary::stream_start));
 }
 
-void numerical_failure() {
-    auto p = parameters(0, 0, 0, 1);
+void numerical_failure(unsigned config) {
+    auto p = parameters(config, 0, 0, 1);
     auto& row = p.objects.front();
     row.data_points = 1;
     row.band_count = 1;
@@ -471,7 +545,7 @@ void numerical_failure() {
     check(fresh.submit(p, *normal) == Status::ok, "fresh numerical comparison");
     compare(full_output(worker, Boundary::stream_start), full_output(fresh, Boundary::stream_start));
 
-    auto boosted_lfe = parameters(0, 0, 0, 1, boosted);
+    auto boosted_lfe = parameters(config, 0, 0, 1, boosted);
     for (int pulse : {0, frame - 1}) {
         Pcm pcm(6, std::vector<float>(frame));
         pcm.back()[pulse] = std::numeric_limits<float>::max();
@@ -480,6 +554,43 @@ void numerical_failure() {
               worker.receive(frame).status == Status::numerical_failure,
               "LFE restoration overflow in output or delayed history");
     }
+    Pcm late(5, std::vector<float>(frame));
+    late[0].back() = std::numeric_limits<float>::max();
+    worker.reset();
+    check(worker.submit(p, *base(late, roles(config), 0)) == Status::ok, "retained final impulse");
+    worker.finish();
+    check(worker.receive(frame).status == Status::ok &&
+          worker.receive(64).status == Status::numerical_failure &&
+          worker.receive(1).status == Status::numerical_failure, "overflow in buffered tail requires reset");
+}
+
+void low_frequency_transfer() {
+    constexpr double f = 20, omega = 2 * std::numbers::pi * f / 48000;
+    constexpr int frames = 24;
+    JocSignalDecoder worker(prot64);
+    auto p = parameters(3, 1, 0, 1);
+    auto& row = p.objects[0];
+    row.data_points = row.band_count = 1;
+    row.coefficients.assign(5, 48);
+    row.coefficients[3] = 53;
+    Pcm out;
+    for (int part = 0; part < frames; ++part) {
+        Pcm x(5, std::vector<float>(frame));
+        for (int n = 0; n < frame; ++n)
+            x[3][n] = static_cast<float>(.4 * std::sin(omega * (n + part * frame)));
+        p.sequence_count = part + 1;
+        check(worker.submit(p, *base(x, roles(3), part * frame)) == Status::ok, "20 Hz known tone");
+        append(out, worker.receive(frame).block);
+    }
+    // Ten complete periods in the settled region, relative to the media clock.
+    std::complex<double> coefficient{};
+    constexpr int count = 24000;
+    for (int n = 4800; n < 4800 + count; ++n)
+        coefficient += double(out[0][n + 1217]) * std::polar(1.0, -omega * n);
+    const auto transfer = coefficient * std::complex<double>(0, 2) / (count * .4 * 5 * 820 / 4096);
+    check(std::abs(std::abs(transfer) - .99957) < .001 &&
+          std::abs(std::arg(transfer) * 180 / std::numbers::pi + 36.46) < .1,
+          "measured lowband gain and signed phase at 20 Hz");
 }
 
 } // namespace
@@ -488,10 +599,16 @@ int main() {
     try {
         gain_vectors();
         boundaries();
-        validation_and_ownership();
+        for (unsigned config : {0, 3}) {
+            validation_and_ownership(config);
+            numerical_failure(config);
+        }
         aligned_impulses();
-        same_size_config_change();
-        numerical_failure();
+        for (auto pair : {std::pair{1u,2u}, {3u,4u}, {4u,3u}, {0u,3u}, {3u,0u}, {4u,0u}})
+            compare_new_history(pair.first, pair.second, Boundary::configuration_change);
+        compare_new_history(3, 3, Boundary::discontinuity);
+        compare_new_history(4, 4, Boundary::stream_start);
+        low_frequency_transfer();
         std::cout << samples_compared << " PCM comparisons, maximum absolute error " << worst_error << '\n';
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
