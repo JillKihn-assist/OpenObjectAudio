@@ -439,6 +439,103 @@ class FileConsumerTests(unittest.TestCase):
             self.assertIn(b"programme", result.stderr)
             self.assertFalse(result.stdout)
 
+    def catalogue(self, path, *args):
+        return [json.loads(row) for row in self.run_cli("programmes", path, *args).stdout.splitlines()]
+
+    def assert_catalogue(self, rows, stream, programmes, *, time_groups, syncframes):
+        """programmes: (stream_type, dependents) for IDs 0, 1, ..."""
+        expected = [{"type": "programme", "stream": stream, "programme": id, "stream_type": kind,
+                     "dependents": dependents, "sample_rate": 48000, "observation": "first_access_unit",
+                     "time_groups": time_groups, "syncframes": syncframes}
+                    for id, (kind, dependents) in enumerate(programmes)]
+        self.assertEqual(rows, expected)
+
+    def catalogue_failure(self, path, *args):
+        result = self.run_cli("programmes", path, *args, ok=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        diagnostic, = (json.loads(row) for row in result.stderr.splitlines() if row.startswith(b"{"))
+        self.assertEqual((diagnostic["operation"], diagnostic["stage"]), ("programmes", "framing"))
+        return diagnostic
+
+    def test_programme_catalogue_reports_first_access_unit(self):
+        self.assert_catalogue(self.catalogue(self.raw), 0, [("independent", 0)], time_groups=2, syncframes=2)
+
+        # Eight programmes, IDs 0...7, in one-, two- and three-block groups.
+        path, groups = self.programmes()
+        rows = self.catalogue(path)
+        self.assert_catalogue(rows, 0, [("independent", 0)] * 8, time_groups=3, syncframes=24)
+        for row in rows:
+            listed = self.inspect(path, "--programme", row["programme"])
+            self.assert_programme(listed, row["programme"])
+
+        # Programme 1 carries D0...D7; programme 0 has none.
+        multi = self.work / "multi-dependent.ec3"
+        subprocess.run([fixture, "multi-dependent", multi], check=True)
+        self.assert_catalogue(self.catalogue(multi), 0, [("independent", 0), ("independent", 8)],
+                              time_groups=2, syncframes=20)
+
+        # An AC-3 core supplies programme 0 for its E-AC-3 dependent.
+        for mode, dependents in (("ac3", 0), ("dependent", 1)):
+            with self.subTest(mode=mode):
+                core = self.work / f"{mode}.ac3"
+                subprocess.run([fixture, mode, core], check=True)
+                self.assert_catalogue(self.catalogue(core), 0, [("ac3_core", dependents)],
+                                      time_groups=1, syncframes=1 + dependents)
+
+        # The selection is the container stream; programme IDs stay native to that stream.
+        other = self.raw.read_bytes()
+        midpoint = len(other) // 2
+        multi_groups = programme_groups(multi.read_bytes())
+        units = [b"".join(f for group in multi_groups[first:first + 2] for f in group) for first in (0, 2)]
+        container = self.work / "two-tracks.mka"
+        container.write_bytes(matroska_tracks([mkv_audio(), mkv_audio(channels=16)], [
+            (1, 0, other[:midpoint], 0), (2, 0, units[0], 0),
+            (1, 32, other[midpoint:], 0), (2, 32, units[1], 0)]))
+        self.assert_catalogue(self.catalogue(container, "--stream", 1), 1,
+                              [("independent", 0), ("independent", 8)], time_groups=2, syncframes=20)
+        self.assert_catalogue(self.catalogue(container, "--stream", 0), 0, [("independent", 0)],
+                              time_groups=2, syncframes=2)
+        self.run_cli("programmes", container, ok=False)
+
+        samples = [b"".join(frame for group in unit for frame in group[:2]) for unit in (groups[:3], groups[3:])]
+        mp4_file = self.work / "programmes.mp4"
+        mp4_file.write_bytes(mp4_tracks([(samples, None, 3072, 48000)]))
+        self.assert_catalogue(self.catalogue(mp4_file), 0, [("independent", 0)] * 2, time_groups=3, syncframes=6)
+
+        core = (self.work / "ac3.ac3").read_bytes()
+        fmt = struct.pack("<HHIIHHH", 0x2000, 1, 48000, 4000, 3840, 16, 0)
+        wrapped = self.work / "core.wav"
+        wrapped.write_bytes(compressed_wave(fmt, 6144, core))
+        self.assert_catalogue(self.catalogue(wrapped), 0, [("ac3_core", 0)], time_groups=1, syncframes=1)
+
+    def test_programme_catalogue_rejects_incomplete_or_inconsistent_units(self):
+        path, groups = self.programmes()
+        first_unit = b"".join(frame for group in groups[:3] for frame in group)
+        truncated = self.work / "truncated.ec3"
+        truncated.write_bytes(first_unit[:-1])
+        self.assertEqual(self.catalogue_failure(truncated)["error"], "truncated_frame")
+
+        # The second time group lacks programme 7.
+        inconsistent = self.work / "inconsistent.ec3"
+        inconsistent.write_bytes(b"".join(b"".join(group[:7] if index == 1 else group)
+                                          for index, group in enumerate(groups)))
+        diagnostic = self.catalogue_failure(inconsistent)
+        self.assertEqual(diagnostic["error"], "inconsistent_substream_configuration")
+
+        # A dependent cannot open an access unit.
+        multi = self.work / "multi-dependent.ec3"
+        subprocess.run([fixture, "multi-dependent", multi], check=True)
+        frames = [frame for group in programme_groups(multi.read_bytes()) for frame in group]
+        orphan = self.work / "orphan.ec3"
+        orphan.write_bytes(b"".join(frames[2:]))
+        self.assertEqual(self.catalogue_failure(orphan)["error"], "invalid_substream_order")
+
+        empty = self.work / "empty.ec3"
+        empty.write_bytes(b"")
+        self.run_cli("programmes", empty, ok=False)
+        self.run_cli("programmes", path, "--programme", 1, ok=False)
+        self.run_cli("programmes", path, "--output", self.work / "x.jsonl", ok=False)
+
     def assert_selected_decode(self, container, single, index, count, *, explicit=True):
         wav = self.work / f"{container.stem}-{index}.wav"
         reference = self.work / f"{container.stem}-{index}-reference.wav"

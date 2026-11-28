@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "metadata.hpp"
+#include "../decoder_session_input.hpp"
+#include <ooa/eac3_access_unit.hpp>
 #include <boost/program_options.hpp>
 extern "C" {
 #include <libavutil/avstring.h>
@@ -36,27 +38,31 @@ const std::map<std::string, uint32_t> native_profiles{
 void usage() {
     std::cout << "ooa capabilities\n"
                  "ooa tracks INPUT\n"
+                 "ooa programmes INPUT [--stream N]\n"
                  "ooa inspect INPUT [--stream N] [--programme N] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa decode INPUT [--stream N] [--programme N] (--base | --scene) --output FILE.wav [--overwrite]\n"
                  "ooa render INPUT [--stream N] [--programme N] "
                  "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2} "
                  "[--base | --native-profile {s420-s448-v2,ooa-room-v1}] --output FILE.wav [--overwrite]\n"
                  "--stream N selects the container stream by index.\n"
-                 "--programme N selects an independent E-AC-3 programme within that stream (0-7, default 0).\n";
+                 "--programme N selects an independent E-AC-3 programme within that stream (0-7, default 0).\n"
+                 "programmes lists the independent programmes observed in the stream's first complete access unit.\n";
 }
 Options parse(int argc, char **argv) {
     Options o;
     o.command = argv[1];
     const auto inspect = o.command == "inspect", decode = o.command == "decode", render = o.command == "render";
     const bool consume = inspect || decode || render;
-    const bool has_input = consume || o.command == "tracks";
+    const bool catalogue = o.command == "programmes";
+    const bool has_input = consume || catalogue || o.command == "tracks";
     if (!has_input && o.command != "capabilities") throw po::error("unknown command");
     po::options_description flags("Options");
     if (has_input)
         flags.add_options()("input", po::value(&o.input)->required(), "local input file");
+    if (consume || catalogue)
+        flags.add_options()("stream", po::value<int>(), "zero-based container stream index");
     if (consume) {
-        flags.add_options()("stream", po::value<int>(), "zero-based container stream index")(
-            "programme", po::value<int>(), "independent E-AC-3 programme ID (0-7, default 0)")(
+        flags.add_options()("programme", po::value<int>(), "independent E-AC-3 programme ID (0-7, default 0)")(
             "output,o", po::value(&o.output), "output path")(
             "overwrite", po::bool_switch(&o.overwrite), "replace existing output");
     }
@@ -132,6 +138,87 @@ void tracks(const fs::path &path) {
                          {"title", metadata("title")},
                          {"language", metadata("language")},
                          {"default", bool(stream.disposition & AV_DISPOSITION_DEFAULT)}});
+    }
+}
+const char *framing_error_name(ooa::Eac3Error error) {
+    static constexpr const char *names[] = {"none",
+                                            "end_of_input",
+                                            "truncated_header",
+                                            "invalid_syncword",
+                                            "unsupported_bitstream_id",
+                                            "reserved_stream_type",
+                                            "reserved_sample_rate",
+                                            "invalid_frame_size",
+                                            "truncated_frame",
+                                            "invalid_substream_order",
+                                            "inconsistent_substream_configuration",
+                                            "invalid_block_count"};
+    const auto index = static_cast<size_t>(error);
+    return index < std::size(names) ? names[index] : "unknown";
+}
+[[noreturn]] void framing_failure(const char *error, std::optional<uint64_t> offset) {
+    emit(std::cerr, {{"type", "diagnostic"},
+                     {"operation", "programmes"},
+                     {"stage", "framing"},
+                     {"error", error},
+                     {"elementary_offset", offset ? value(*offset) : value(nullptr)}});
+    throw std::runtime_error(std::string("first access unit: ") + error +
+                             (offset ? " at elementary byte " + std::to_string(*offset) : std::string()));
+}
+// Lists the independent programmes of the first complete access unit. The same
+// grouping as decoding assembles byte streams; MOV samples are complete AUs.
+void programmes(const Options &options) {
+    InputFile input(options.input, options.stream);
+    auto packet = make_packet();
+    PacketSamples samples;
+    std::vector<uint8_t> unit;
+    if (input.mov()) {
+        if (!input.read(packet.get(), samples)) framing_failure("end_of_input", 0);
+        unit.assign(packet->data, packet->data + packet->size);
+    } else {
+        ooa::session_detail::StreamAssembly assembly;
+        std::optional<ooa::session_detail::AccessUnit> ready;
+        ooa::DecoderDiagnostic diagnostic;
+        const auto check = [&](ooa::DecoderStatus status) {
+            if (status == ooa::DecoderStatus::ok || status == ooa::DecoderStatus::end) return;
+            const char *error = status == ooa::DecoderStatus::limit_exceeded   ? "limit_exceeded"
+                                : status == ooa::DecoderStatus::out_of_memory ? "out_of_memory"
+                                                                               : framing_error_name(
+                                                                                     static_cast<ooa::Eac3Error>(diagnostic.detail));
+            framing_failure(error, diagnostic.byte_offset);
+        };
+        while (!ready && input.read(packet.get(), samples)) {
+            auto bytes = std::span<const uint8_t>(packet->data, packet->size);
+            while (!bytes.empty() && !ready) {
+                const auto pushed = assembly.push({.bytes = bytes}, 0, ready, diagnostic);
+                check(pushed.status);
+                if (!pushed.consumed_bytes && !ready) throw std::runtime_error("framing made no progress");
+                bytes = bytes.subspan(pushed.consumed_bytes);
+            }
+        }
+        if (!ready) check(assembly.finish(ready, diagnostic));
+        if (!ready) framing_failure("end_of_input", 0);
+        unit = std::move(ready->bytes);
+    }
+    const auto inspected = ooa::inspect_eac3_access_unit(unit);
+    if (inspected.error != ooa::Eac3Error::none)
+        framing_failure(framing_error_name(inspected.error), inspected.byte_offset);
+    const auto &info = inspected.info;
+    for (unsigned id = 0; id < info.independent_substreams; ++id) {
+        const auto &programme = info.programmes[id];
+        const char *type = programme.stream_type == ooa::Eac3StreamType::ac3_core ? "ac3_core"
+                           : programme.stream_type == ooa::Eac3StreamType::converted_from_ac3
+                               ? "converted_from_ac3"
+                               : "independent";
+        emit(std::cout, {{"type", "programme"},
+                         {"stream", input.stream().index},
+                         {"programme", id},
+                         {"stream_type", type},
+                         {"dependents", unsigned{programme.dependent_substreams}},
+                         {"sample_rate", info.sample_rate_hz},
+                         {"observation", "first_access_unit"},
+                         {"time_groups", unsigned{info.time_groups}},
+                         {"syncframes", info.syncframe_count}});
     }
 }
 void capabilities(const ooa_api_v1 &api) {
@@ -536,6 +623,10 @@ int main(int argc, char **argv) {
         auto options = parse(argc, argv);
         if (options.command == "tracks") {
             tracks(options.input);
+            return 0;
+        }
+        if (options.command == "programmes") {
+            programmes(options);
             return 0;
         }
         ooa_api_v1 api{};

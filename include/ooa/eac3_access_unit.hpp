@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -78,12 +79,21 @@ private:
     std::size_t position_{};
 };
 
+struct Eac3ProgrammeInfo {
+    Eac3StreamType stream_type{}; // independent, converted_from_ac3 or ac3_core.
+    std::uint8_t dependent_substreams{};
+};
+
 struct Eac3AccessUnitInfo {
     std::size_t syncframe_count{};
     std::uint32_t sample_rate_hz{};
     std::uint16_t samples_per_substream{};
     std::uint8_t independent_substreams{};
     std::uint8_t dependent_substreams{}; // Total across all independent substreams.
+    std::uint8_t time_groups{};          // Primary syncframe groups: 1, 2, 3 or 6.
+    // Indexed by independent substream ID; the first independent_substreams entries
+    // are valid. Every time group repeats this configuration.
+    std::array<Eac3ProgrammeInfo, 8> programmes{};
 };
 
 struct Eac3AccessUnitResult {
