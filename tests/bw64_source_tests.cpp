@@ -6,9 +6,29 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <random>
 #include <sstream>
 #include <utility>
+
+namespace {
+
+thread_local bool fail_next_array_allocation{};
+
+} // namespace
+
+void* operator new[](std::size_t size) {
+    if (std::exchange(fail_next_array_allocation, false)) throw std::bad_alloc{};
+    return ::operator new(size);
+}
+
+void operator delete[](void* allocation) noexcept {
+    ::operator delete(allocation);
+}
+
+void operator delete[](void* allocation, std::size_t) noexcept {
+    ::operator delete(allocation);
+}
 
 namespace {
 
@@ -430,6 +450,29 @@ void stream_failure_and_recovery() {
     expect_error(Bw64ErrorKind::io, [&] { Bw64Source invalid(std::move(short_header)); }, 0);
 }
 
+void allocation_failure_keeps_pcm_position() {
+    const auto pcm = "\x00\x40\x00\xc0\x00\x20\x00\xe0\x00\x80\x00\x00"sv;
+    auto source = open(riff("RIFF", chunk("fmt ", format(16)) + chunk("data", pcm)));
+    std::array<float, 4> samples{};
+    CHECK(source.read(std::span(samples).first<2>()) == 1);
+    CHECK(source.position() == 1);
+    samples.fill(8.0f);
+
+    // The larger read must grow the source's encoded PCM scratch.
+    fail_next_array_allocation = true;
+    bool allocation_failed = false;
+    try {
+        source.read(samples);
+    } catch (const std::bad_alloc&) {
+        allocation_failed = true;
+    }
+    CHECK(allocation_failed && !fail_next_array_allocation);
+    CHECK(source.position() == 1 && samples == std::array{8.0f, 8.0f, 8.0f, 8.0f});
+    source.seek(1);
+    CHECK(source.read(samples) == 2 && samples == std::array{.25f, -.25f, -1.0f, 0.0f});
+    CHECK(source.position() == 3 && source.read(samples) == 0);
+}
+
 void many_chna_slots() {
     constexpr unsigned row_count = 16000;
     std::string rows;
@@ -533,6 +576,7 @@ int main(int argc, char** argv) {
             extensible_pcm_extensions();
             malformed_format_chna_and_budgets();
             stream_failure_and_recovery();
+            allocation_failure_keeps_pcm_position();
             many_chna_slots();
         }
     } catch (const std::exception& error) {

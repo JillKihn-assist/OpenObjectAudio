@@ -35,8 +35,6 @@ decltype(auto) with_bw64(Operation&& operation) {
         const auto offset = error.position != bw64::ReadError::unknownPosition
             ? std::optional(error.position) : std::nullopt;
         throw Bw64Error(source_error_kind(error.kind), offset, error.what());
-    } catch (const std::bad_alloc&) {
-        throw Bw64Error(Bw64ErrorKind::resource_limit, std::nullopt, "BW64 storage allocation failed");
     } catch (const std::length_error&) {
         throw Bw64Error(Bw64ErrorKind::resource_limit, std::nullopt, "BW64 storage is not addressable");
     }
