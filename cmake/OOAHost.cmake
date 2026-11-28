@@ -81,6 +81,14 @@ if(BUILD_TESTING)
     target_compile_features(ooa_c_api_metadata_tests PRIVATE cxx_std_20)
     target_link_libraries(ooa_c_api_metadata_tests PRIVATE ooa_shared)
     add_test(NAME ooa.c_api_metadata COMMAND ooa_c_api_metadata_tests)
+    if(TARGET ooa_decoder_session AND TARGET ooa_oamd_renderer AND OOA_ETSI_TABLES_DIR)
+        add_executable(ooa_stream_lifetime_tests tests/stream_lifetime_tests.cpp)
+        target_compile_features(ooa_stream_lifetime_tests PRIVATE cxx_std_20)
+        target_link_libraries(ooa_stream_lifetime_tests PRIVATE ooa_shared)
+        set_target_properties(ooa_stream_lifetime_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.stream_lifetime COMMAND ooa_stream_lifetime_tests
+            "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
+    endif()
 endif()
 
 
@@ -120,7 +128,8 @@ endif()
 
 if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
-            ooa_c_api_tests ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_cli ooa_cli_fixture)
+            ooa_c_api_tests ooa_c_api_allocation_tests ooa_c_api_metadata_tests
+            ooa_stream_lifetime_tests ooa_cli ooa_cli_fixture)
         if(TARGET ${ooa_consumer})
             target_compile_options(${ooa_consumer} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
             target_link_options(${ooa_consumer} PRIVATE -fsanitize=address,undefined)

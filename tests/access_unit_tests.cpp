@@ -246,7 +246,7 @@ void framing_tests() {
     CHECK(parsed.frame.header.byte_order == ooa::Eac3ByteOrder::word_swapped);
     CHECK(reader.next().error == ooa::Eac3Error::end_of_input && reader.position() == data.size());
     for (std::size_t size = 1; size < first.size(); ++size) {
-        ooa::Eac3SyncframeReader truncated(std::span(first).first(size));
+        ooa::Eac3SyncframeReader truncated{std::span(first).first(size)};
         const auto error = size < 6 ? ooa::Eac3Error::truncated_header : ooa::Eac3Error::truncated_frame;
         CHECK(truncated.next().error == error);
         CHECK(truncated.position() == 0 && truncated.next().error == error);
