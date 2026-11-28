@@ -1,0 +1,65 @@
+--- a/src/direct_speakers/gain_calculator_direct_speakers.cpp
++++ b/src/direct_speakers/gain_calculator_direct_speakers.cpp
+@@ -7,6 +7,7 @@
+ #include "../common/helpers/eigen_helpers.hpp"
+ #include "../common/point_source_panner.hpp"
+ #include "../common/screen_edge_lock.hpp"
++#include "ear/exceptions.hpp"
+ #include "ear/helpers/assert.hpp"
+ #include "ear/layout.hpp"
+ #include "ear/metadata.hpp"
+@@ -143,8 +144,9 @@
+     if (std::regex_search(label, idMatch, SPEAKER_URN_REGEX)) {
+       ret = idMatch[1].str();
+     }
+-    if (_substitutions.count(label)) {
+-      ret = _substitutions.at(label);
++    auto substitution = _substitutions.find(ret);
++    if (substitution != _substitutions.end()) {
++      return substitution->second;
+     }
+     return ret;
+   }
+@@ -165,14 +167,15 @@
+     double distMax =
+         boost::get_optional_value_or(pos.distanceMax, pos.distance);
+     for (int i = 0; i < _nChannels; ++i) {
+-      Channel channel = _layout.channels()[i];
+       if (isLfe == _isLfe[i]) {
+         if ((insideAngleRange(_azimuths(i), azMin, azMax, tol) ||
+              std::abs(_elevations(i)) >= 90.0 - tol) &&
+             (_elevations(i) > elMin - tol) && (_elevations(i) < elMax + tol) &&
+             (_distances(i) > distMin - tol) &&
+             (_distances(i) < distMax + tol)) {
+-          double distance = (_positions.row(i) - cartPosition).norm();
++          auto nominal = _layout.channels()[i].polarPositionNominal();
++          Eigen::RowVector3d candidate = toCartesianVector3d(nominal);
++          double distance = (candidate - cartPosition).norm();
+           candidates.push_back(std::make_pair(i, distance));
+         }
+       }
+@@ -312,9 +315,21 @@
+       }
+       return;
+     } else {
+-      Eigen::Vector3d pos = toCartesianVector3d(shiftedPosition);
+-      Eigen::VectorXd gains = _pointSourcePanner->handle(pos).get();
+-      mask_write(direct, !_isLfe, gains);
++      const auto& pos = boost::get<PolarSpeakerPosition>(shiftedPosition);
++      if (pos.distance == 0.0) {
++        throw adm_error("DirectSpeakers point-source fallback requires a direction");
++      }
++      // Point-source panning uses direction only. Use a unit vector to keep
++      // the solver independent of the scale used for bounds matching.
++      auto gains = _pointSourcePanner->handle(cart(pos.azimuth, pos.elevation, 1.0));
++      if (!gains) {
++        throw invalid_argument(
++            "speaker layout does not cover the requested panning direction");
++      }
++      if (!gains->allFinite()) {
++        throw invalid_argument("speaker layout produced non-finite panning gains");
++      }
++      mask_write(direct, !_isLfe, *gains);
+       return;
+     }
+   }

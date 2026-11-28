@@ -15,8 +15,12 @@ python3 tools/build_libear.py \
 
 构建需要 Python 3.12 或更新版本、CMake 3.20 或更新版本、`patch` 和本机 C/C++ 工具链。脚本离线校验输入，构建 Release 静态库，启用 `EIGEN_MPL2_ONLY`，并关闭上游示例、单元测试和 SIMD 专用内核。安装包含 libear 公开头文件、Boost 头文件、私有静态库与 `share/licenses/` 下的许可文本。归档、源码与安装目录存放在 Git 工作树之外。
 
-私有构建标识为 `ooa-without-hoa`。`omit-hoa.patch` 从源文件清单、包装实现和安装头文件中裁去 HOA 解码器及球面积分点的生成步骤，保留 Objects、DirectSpeakers 和布局等接口。`polar-extent-coverage.patch` 在初始化预计算及对象增益计算时检查 panner 返回值，并以 `ear::invalid_argument` 报告缺少覆盖的方向。两项修改及上游署名随包记录在 `share/licenses/libear/NOTICE`。
+私有构建标识为 `ooa-without-hoa-adm-v1`。
 
-`ooa-libear.json` 记录固定上游版本、私有构建标识、两项补丁摘要、实际配置及安装文件 SHA-256。归档、构建临时目录与安装目录存放在 Git 工作树之外。Apple 静态归档使用确定性时间戳。ASan 与 UBSan 构建可设置 `CXXFLAGS='-g -fsanitize=address,undefined -fno-omit-frame-pointer'` 并使用新的安装前缀，消费方同步使用相应链接参数。
+- `omit-hoa.patch` 从源文件清单、包装实现和安装头文件中裁去 HOA 解码器及球面积分点的生成步骤，保留 Objects、DirectSpeakers 和布局等接口。
+- `polar-extent-coverage.patch` 在初始化预计算及对象增益计算时检查 panner 返回值，并以 `ear::invalid_argument` 报告缺少覆盖的方向。
+- `adm-direct-speakers.patch` 依据 [ITU-R BS.2127-1 第 8 节](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I/en) 使用标称扬声器位置选择极坐标范围内的最近候选，对 URN 提取后的扬声器名称应用现有别名，并为最终点声源回退报告无方向或无有效增益解。
+
+补丁及上游署名随包记录在 `share/licenses/libear/NOTICE`。`ooa-libear.json` 记录固定上游版本、私有构建标识、补丁摘要、实际配置及安装文件 SHA-256。Apple 静态归档使用确定性时间戳。ASan 与 UBSan 构建可设置 `CXXFLAGS='-g -fsanitize=address,undefined -fno-omit-frame-pointer'` 并使用新的安装前缀，消费方同步使用相应链接参数。
 
 OpenObjectAudio 通过 `OOA_LIBEAR_PREFIX` 校验收据、补丁和静态库，使用该前缀中的 libear 与 Boost 头文件。此私有前缀仅供 OpenObjectAudio 集成；上游完整包的 CMake 配置与 HOA API 由原版 libear 提供。

@@ -5,4 +5,5 @@ Licensed under the Apache License, Version 2.0.
 OpenObjectAudio modifications
 - Report uncovered panning directions during polar extent initialization and gain calculation.
 - Omit the HOA gain calculator and its spherical quadrature data from the private static library and headers.
+- Use nominal loudspeaker positions for DirectSpeakers polar bounds selection, apply substitutions to speaker labels extracted from URNs, and report undefined or uncovered point-source directions.
 The Objects and DirectSpeakers gain calculators remain available.

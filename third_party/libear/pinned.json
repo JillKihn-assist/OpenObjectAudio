@@ -6,10 +6,11 @@
   "archive_url": "https://codeload.github.com/ebu/libear/tar.gz/2db69f8fcea0bc5db8a78e14a9c2ae6ed4283c15",
   "archive_sha256": "60da7f28a343266ef83312807d9cee0f2fabd057d1ca2129d339d43999882f9b",
   "archive_root": "libear-2db69f8fcea0bc5db8a78e14a9c2ae6ed4283c15",
-  "build_variant": "ooa-without-hoa",
+  "build_variant": "ooa-without-hoa-adm-v1",
   "patches_sha256": {
     "polar-extent-coverage.patch": "1f7b4acf4b40715903794b81df269f78c4a4551dea1fcbd83176b4285a19826e",
-    "omit-hoa.patch": "74e4adca540dfa65d97102d1f247bb74e3148f96124352f205bbe700a66cd5c0"
+    "omit-hoa.patch": "74e4adca540dfa65d97102d1f247bb74e3148f96124352f205bbe700a66cd5c0",
+    "adm-direct-speakers.patch": "7bfcbcf6fa9ecd73880b15cc795229cab9d25e7d4e9dbed2c6cd9590f6d02f99"
   },
   "source_date_epoch": 1712698185,
   "license": "Apache-2.0",
