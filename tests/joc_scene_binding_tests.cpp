@@ -64,6 +64,7 @@ JocDecodedFrame parameters(std::size_t count, unsigned sequence, bool swap_rows 
     JocDecodedFrame p;
     p.channels = 5;
     p.sequence_count = sequence;
+    p.clip_gain_x = 4;
     p.clip_gain = 1;
     p.objects.resize(count);
     for (std::size_t r = 0; r < count; ++r) {

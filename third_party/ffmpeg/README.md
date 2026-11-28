@@ -2,7 +2,7 @@
 
 后端基于 [FFmpeg 9.0.2 官方源码包](https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz)，SHA-256 为 `8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e`。本目录保存对该版本的补丁和私有 C 接口；完整源码由构建入口从调用方提供的本地归档解包。
 
-`eac3-observer.patch` 复用 E-AC-3 已有语法解析，在 skip/aux 边界交付精确位范围。`ooa_eac3.h` 定义同步借用的回调、packet 坐标与错误处理。调用方在整个解码事务成功后提交数据，并在失败时丢弃候选。
+`eac3-observer.patch` 复用 AC-3/E-AC-3 已有语法解析，在 skip/aux 边界交付精确位范围。`ooa_eac3.h` 定义同步借用的回调、packet 坐标与错误处理。调用方在整个解码事务成功后提交数据，并在失败时丢弃候选。
 
 ## 构建
 

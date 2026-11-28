@@ -128,11 +128,11 @@ void header_tests() {
                                 CHECK(parsed.header.lfe_on == (lfe != 0));
                                 CHECK(parsed.header.byte_order == (swapped ? ooa::Eac3ByteOrder::word_swapped : ooa::Eac3ByteOrder::big_endian));
                             }
-    for (unsigned bsid = 0; bsid < 32; ++bsid) {
+    for (unsigned bsid = 11; bsid < 32; ++bsid) {
         auto fields = HeaderFields{};
         fields.bsid = bsid;
         const auto parsed = ooa::parse_eac3_syncframe_header(frame(fields));
-        CHECK(parsed.error == (bsid >= 11 && bsid <= 16 ? ooa::Eac3Error::none : ooa::Eac3Error::unsupported_bitstream_id));
+        CHECK(parsed.error == (bsid <= 16 ? ooa::Eac3Error::none : ooa::Eac3Error::unsupported_bitstream_id));
         if (parsed.error == ooa::Eac3Error::none)
             CHECK(parsed.header.bitstream_id == bsid);
     }
@@ -168,6 +168,61 @@ void header_tests() {
     auto bad_sync = frame();
     bad_sync[0] = 0x80;
     CHECK(ooa::parse_eac3_syncframe_header(bad_sync).error == ooa::Eac3Error::invalid_syncword);
+}
+
+void ac3_header_tests() {
+    // Low size codes in words, in 48/44.1/32 kHz order (TS 102 366 Table 4.13).
+    constexpr unsigned sizes[][3]{
+        {64,69,96}, {80,87,120}, {96,104,144}, {112,121,168}, {128,139,192},
+        {160,174,240}, {192,208,288}, {224,243,336}, {256,278,384}, {320,348,480},
+        {384,417,576}, {448,487,672}, {512,557,768}, {640,696,960}, {768,835,1152},
+        {896,975,1344}, {1024,1114,1536}, {1152,1253,1728}, {1280,1393,1920}};
+    constexpr unsigned rates[]{48000, 44100, 32000};
+    constexpr unsigned lfe_mask[]{16, 16, 4, 4, 4, 1, 4, 1};
+    for (unsigned rate = 0; rate < 3; ++rate) {
+        for (unsigned code = 0; code < 38; ++code) {
+            for (unsigned bsid = 0; bsid <= 10; ++bsid) {
+                const unsigned mode = (code + bsid) % 8;
+                const bool lfe = (code + rate) % 2;
+                // Set every mix-level field opposite to lfeon.
+                const auto channel = (mode << 5) | (lfe ? lfe_mask[mode] : 31 ^ lfe_mask[mode]);
+                std::array<std::uint8_t, 8> prefix{0x0b, 0x77, 0xb2, 0xe3,
+                    static_cast<std::uint8_t>((rate << 6) | code), static_cast<std::uint8_t>(bsid << 3),
+                    static_cast<std::uint8_t>(channel), 0};
+                for (bool swapped : {false, true}) {
+                    if (swapped)
+                        for (std::size_t i = 0; i < prefix.size(); i += 2) std::swap(prefix[i], prefix[i + 1]);
+                    const unsigned minimum = swapped ? 8 : 7;
+                    const auto parsed = ooa::parse_eac3_syncframe_header(std::span(prefix).first(minimum));
+                    CHECK(parsed.error == ooa::Eac3Error::none);
+                    const auto& h = parsed.header;
+                    CHECK(h.stream_type == ooa::Eac3StreamType::ac3_core && h.substream_id == 0);
+                    CHECK(h.sample_count() == 1536 && h.audio_blocks == 6 && h.bitstream_id == bsid);
+                    CHECK(h.frame_bytes == 2 * (sizes[code / 2][rate] + (rate == 1 ? code % 2 : 0)));
+                    CHECK(h.sample_rate_hz == rates[rate] >> (bsid > 8 ? bsid - 8 : 0));
+                    CHECK(h.audio_coding_mode == mode && h.lfe_on == lfe);
+                    CHECK(ooa::parse_eac3_syncframe_header(std::span(prefix).first(minimum - 1)).error
+                          == ooa::Eac3Error::truncated_header);
+                }
+            }
+        }
+    }
+
+    std::vector<std::uint8_t> ac3(128);
+    ac3[0] = 0x0b; ac3[1] = 0x77; ac3[5] = 8 << 3; ac3[6] = 0x20;
+    auto mixed = ac3;
+    append(mixed, frame({1, 0}));
+    const auto group = ooa::inspect_eac3_access_unit(mixed);
+    CHECK(group.error == ooa::Eac3Error::none && group.info.syncframe_count == 2);
+    CHECK(group.info.independent_substreams == 1 && group.info.dependent_substreams == 1);
+    CHECK(group.info.samples_per_substream == 1536);
+    for (unsigned code = 38; code < 64; ++code) {
+        ac3[4] = static_cast<std::uint8_t>(code);
+        ooa::Eac3SyncframeReader reader(ac3);
+        CHECK(reader.next().error == ooa::Eac3Error::invalid_frame_size && reader.position() == 0);
+    }
+    ac3[4] = 3 << 6;
+    CHECK(ooa::parse_eac3_syncframe_header(ac3).error == ooa::Eac3Error::reserved_sample_rate);
 }
 
 void framing_tests() {
@@ -310,9 +365,10 @@ int main(int argc, char** argv) {
         CHECK(argc == 1);
         bit_reader_tests();
         header_tests();
+        ac3_header_tests();
         framing_tests();
         access_unit_tests();
-        std::cout << "access_unit_tests: 4 groups passed\n";
+        std::cout << "access_unit_tests: 5 groups passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "access_unit_tests: " << error.what() << '\n';

@@ -69,6 +69,16 @@ struct Continuity {
     bool lfe{};
 };
 
+struct ClipGainRamp {
+    double start{}, target{};
+
+    double at(std::size_t n) const noexcept {
+        constexpr std::size_t duration = 256;
+        if (n >= duration) return target;
+        return start + (target - start) * (static_cast<double>(n) / duration);
+    }
+};
+
 Boundary boundary_for(const std::optional<Continuity>& last, const JocDecodedFrame& joc,
                       const FrameInfo& base, bool lfe) {
     if (!last) return Boundary::stream_start;
@@ -93,10 +103,12 @@ Status validate_profile(const JocDecodedFrame& joc) {
     constexpr std::array<unsigned, 5> counts{5, 7, 7, 5, 7}; // Table 48.
     if (joc.downmix_config >= counts.size() || joc.channels != counts[joc.downmix_config] ||
         joc.objects.empty() || joc.objects.size() > max_rows || joc.sequence_count > 1023 ||
-        !std::isfinite(joc.clip_gain) || joc.clip_gain < 1.0 || joc.clip_gain > 8.75)
+        joc.clip_gain_x > 7 || joc.clip_gain_y > 31)
         return Status::invalid_parameters;
+    const double printed = 1.0 + std::ldexp(joc.clip_gain_y / 32.0,
+                                           static_cast<int>(joc.clip_gain_x) - 4);
+    if (joc.clip_gain != printed) return Status::invalid_parameters;
     if (joc.downmix_config >= 3) return Status::unsupported_phase_shift;
-    if (joc.clip_gain != 1.0) return Status::unsupported_clip_gain;
     return Status::ok;
 }
 
@@ -123,11 +135,14 @@ std::span<const float> JocSignalBlock::lfe() const noexcept {
 }
 
 struct JocSignalDecoder::State {
-    explicit State(std::span<const float, 640> prototype) {
+    State(std::span<const float, 640> prototype, JocSignalOptions options)
+        : interpretation(options.clip_gain_interpretation) {
         std::ranges::copy(prototype, window.begin());
     }
 
     std::array<float, 640> window;
+    const JocClipGainInterpretation interpretation;
+    ClipGainRamp gain;
     std::vector<QmfAnalysis> analysis;
     std::vector<QmfSynthesis> synthesis;
     JocReconstructor matrix;
@@ -143,11 +158,18 @@ struct JocSignalDecoder::State {
         std::array<JocQmfSlot, max_channels> x;
         std::array<JocQmfSlot, max_rows> z;
         std::array<double, hop> pcm;
+        std::array<double, hop> scales;
         const auto samples = target.rows.front().size();
         for (std::size_t n = 0; n < samples; n += hop) {
+            if (!tail) {
+                for (std::size_t i = 0; i < hop; ++i) scales[i] = gain.at(n + i);
+            }
             for (std::size_t ch = 0; ch < analysis.size(); ++ch) {
                 if (tail) pcm.fill(0);
-                else std::ranges::copy(source.channels[ch].subspan(n, hop), pcm.begin());
+                else {
+                    for (std::size_t i = 0; i < hop; ++i)
+                        pcm[i] = source.channels[ch][n + i] * scales[i];
+                }
                 analysis[ch].process(pcm, x[ch]);
             }
             const auto status = matrix.process(std::span(x).first(analysis.size()),
@@ -165,8 +187,14 @@ struct JocSignalDecoder::State {
         if (!target.lfe.empty()) {
             auto dst = std::ranges::copy(lfe_history, target.lfe.begin()).out;
             if (!tail) {
-                std::ranges::copy(source.lfe.first(frame_samples - peak_delay_samples), dst);
-                std::ranges::copy(source.lfe.last(peak_delay_samples), lfe_history.begin());
+                constexpr std::size_t history_start = frame_samples - peak_delay_samples;
+                for (std::size_t n = 0; n < frame_samples; ++n) {
+                    const double sample = source.lfe[n] * gain.at(n);
+                    if (std::abs(sample) > std::numeric_limits<float>::max()) return false;
+                    const auto restored = static_cast<float>(sample);
+                    if (n < history_start) dst[n] = restored;
+                    else lfe_history[n - history_start] = restored;
+                }
             }
         }
         return true;
@@ -202,8 +230,8 @@ struct JocSignalDecoder::State {
     }
 };
 
-JocSignalDecoder::JocSignalDecoder(std::span<const float, 640> window)
-    : state_(std::make_unique<State>(window)) {}
+JocSignalDecoder::JocSignalDecoder(std::span<const float, 640> window, JocSignalOptions options)
+    : state_(std::make_unique<State>(window, options)) {}
 JocSignalDecoder::~JocSignalDecoder() = default;
 
 Status JocSignalDecoder::submit(const JocDecodedFrame& joc, const SceneFrame& base) {
@@ -239,7 +267,7 @@ Status JocSignalDecoder::submit(const JocDecodedFrame& joc, const SceneFrame& ba
 
     JocReconstructor fresh;
     auto& next = boundary == Boundary::continuous ? st.matrix : fresh;
-    if (next.begin_frame(joc.channels, std::span(rows).first(count), joc.clip_gain) !=
+    if (next.begin_frame(joc.channels, std::span(rows).first(count), 1.0) !=
         JocReconstructionStatus::ok) return Status::invalid_parameters;
 
     for (std::size_t i = 0; i < count; ++i) {
@@ -264,6 +292,10 @@ Status JocSignalDecoder::submit(const JocDecodedFrame& joc, const SceneFrame& ba
         }
         st.lfe_history.fill(0);
     }
+    const double scale = st.interpretation == JocClipGainInterpretation::encoded_downmix
+        ? std::ldexp(1.0 + joc.clip_gain_y / 32.0, static_cast<int>(joc.clip_gain_x) - 4)
+        : joc.clip_gain;
+    st.gain = {boundary == Boundary::continuous ? st.gain.target : scale, scale};
     st.last = Continuity{info.epoch, info.sample_rate, info.start_sample + frame_samples,
                          joc.sequence_count, joc.downmix_config, count, has_lfe};
     return st.enqueue(*source, std::move(pcm), info.start_sample, boundary, false);

@@ -20,6 +20,15 @@ enum class JocSignalStatus {
 
 enum class JocSignalBoundary { continuous, stream_start, discontinuity, configuration_change };
 
+enum class JocClipGainInterpretation {
+    etsi_103420,    // 1 + (y/32) * 2^(x-4), printed in §6.3.3.2.
+    encoded_downmix // (1 + y/32) * 2^(x-4) restores the encoded downmix.
+};
+
+struct JocSignalOptions {
+    JocClipGainInterpretation clip_gain_interpretation{JocClipGainInterpretation::encoded_downmix};
+};
+
 struct JocSignalInfo {
     std::uint64_t epoch{};
     std::uint32_t sample_rate{};
@@ -62,13 +71,17 @@ public:
     static constexpr std::uint32_t peak_delay_samples = 577;
     static constexpr std::uint32_t tail_samples = 1152;
 
-    explicit JocSignalDecoder(std::span<const float, 640> window);
+    explicit JocSignalDecoder(std::span<const float, 640> window, JocSignalOptions options = {});
     ~JocSignalDecoder();
 
     // One complete parameter frame and one decoded base bed, identified by
     // speaker roles and signal IDs. Drain the previous block before submitting.
-    // Configs 0/1/2 accept unit clip gain and fully transmitted matrix rows.
+    // Configs 0/1/2 accept fully transmitted matrix rows. Gain fields x, y and
+    // the printed scalar must agree as supplied by JocDecoder. Object inputs,
+    // including LFE, use the selected scale. A continuous change ramps from the
+    // previous scale at input sample 0 to the new scale at sample 256.
     // Splices, time gaps and topology changes start with fresh filter history.
+    // Each new sequence applies its first scale immediately.
     // The first output slice carries the boundary. To retain a preceding stream's
     // tail, finish and receive through end_of_stream before calling reset().
     // Validation failures preserve history.

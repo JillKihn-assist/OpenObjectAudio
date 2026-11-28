@@ -4,7 +4,7 @@ Open-source object-audio decoding, scene representation, and spatial rendering.
 
 OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标是提供独立于 UI 框架的对象音频处理核心 `libooa` 与版本化 C 接口。
 
-项目处于内部原型阶段。当前代码提供 E-AC-3 分帧、EMDF/JOC/OAMD 原生解析、拥有型场景帧和扬声器几何。可选后端提供基础 PCM 解码、流式 JOC 信号重构及已知场景直接声渲染。端到端对象语义绑定、完整格式工具与空间属性依照分阶段验证继续开发。
+项目处于内部原型阶段。当前代码提供 AC-3/E-AC-3 分帧、EMDF/JOC/OAMD 原生解析、拥有型场景帧和扬声器几何。可选后端提供基础 PCM 解码、流式 JOC 信号重构、原生信号绑定及场景渲染。完整格式工具、空间属性组合与稳定宿主接口依照分阶段验证继续开发。
 
 ## 研发范围
 
@@ -27,7 +27,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | 模块 | 当前范围 |
 | --- | --- |
 | `BitReader` | 有界位读取、非字节对齐位范围、跳过和字节对齐 |
-| E-AC-3 检查 | 固定前缀到 `bsid`、连续与任意分块同步帧定界、完整访问单元的子流顺序与块数检查 |
+| AC-3 / E-AC-3 检查 | 各自的帧长、采样率和声道前缀、连续与任意分块同步帧定界、完整访问单元的子流顺序与块数检查 |
 | EMDF | 容器与 payload 配置、精确源位范围、保护字段及未验证状态 |
 | 场景帧 | 拥有型 PCM、独立元素/信号身份、具名声道床、原始 ramp 端点和原生 metadata |
 | JOC 数学内核 | 已解析量化矩阵的频带展开、逐时隙插值、跨帧历史及对象 QMF 输出 |
@@ -35,7 +35,8 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | OAMD v0 | 节目与 slot、原生属性和来源、更新时序、trim/扩展、拥有型原始位范围 |
 | OAMD 坐标 | ROOM 距离投影、有限/无穷远、SCREEN 目标变换，保留 speaker/ISF 锚点 |
 | 可选 QMF | 固定 64 带分析/合成、流式历史、reset 与尾部，采用标准正文矩阵 |
-| 可选 JOC 信号 | 未相移配置 0/1/2、命名输入、单位 clip gain、独立 LFE 对齐、切片交付与 EOF 排空 |
+| 可选 JOC 信号 | 未相移配置 0/1/2、命名输入、对象分支的输入增益恢复、独立 LFE 对齐、切片交付与 EOF 排空。默认 `encoded_downmix`，可显式选择 ETSI 印刷公式 `etsi_103420`。[增益合同](docs/formats/eac3-joc.md#对象分支的-clip-gain) |
+| 原生房间 renderer | ROOM/SCREEN、三轴尺寸、divergence、zone、snap、源床、真实增益历史与多声道 PCM；具名呈现规则见[合同](docs/rendering-oamd.md) |
 | 原生 JOC 场景 | 已定界载荷关联、逻辑信号/元素身份、拥有型原生属性及精确事件时间 |
 | 可选场景 renderer | 已绑定物理点对象、ADM polar 增益 ramp、具名床身份与播放参考、真实目标 PCM |
 | 扬声器几何 | 物理坐标换算、2/6/8/10 通道布局、按扬声器身份与几何建立通道排列 |
@@ -80,7 +81,7 @@ cmake --build /tmp/openobjectaudio-build/full --parallel
 ctest --test-dir /tmp/openobjectaudio-build/full --output-on-failure
 ```
 
-`ooa_eac3_backend` 在宿主工作线程交付拥有型基础音频帧，`ooa_qmf` 提供可组合的分析与合成，`ooa_joc_signal` 管理信号重构与排空，`ooa_joc_scene_binding` 交付原生绑定帧，`ooa_renderer` 消费通用已绑定场景。默认 JOC 参数测试使用独立合成码表，官方表测试作为单独的 CTest 项注册。
+`ooa_eac3_backend` 在宿主工作线程交付拥有型基础音频帧，`ooa_qmf` 提供可组合的分析与合成，`ooa_joc_signal` 管理信号重构与排空，`ooa_joc_scene_binding` 交付原生绑定帧，`ooa_renderer` 消费通用已绑定场景，`ooa_oamd_renderer` 消费原生绑定帧。默认 JOC 参数测试使用独立合成码表，官方表测试作为单独的 CTest 项注册。
 
 ## 开发原则
 

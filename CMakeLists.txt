@@ -179,6 +179,27 @@ if(OOA_LIBEAR_PREFIX)
         set_target_properties(ooa_renderer_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME ooa.renderer COMMAND ooa_renderer_tests)
     endif()
+
+    if(TARGET ooa_joc_scene_binding)
+        add_library(ooa_oamd_renderer STATIC
+            src/renderers/oamd_renderer.cpp
+            src/renderers/oamd_gains.cpp
+        )
+        target_link_libraries(ooa_oamd_renderer PUBLIC ooa_joc_scene_binding PRIVATE ooa_libear)
+        target_include_directories(ooa_oamd_renderer BEFORE PRIVATE "${OOA_LIBEAR_PREFIX}/include")
+        set_target_properties(ooa_oamd_renderer PROPERTIES
+            CXX_EXTENSIONS OFF
+            NO_SYSTEM_FROM_IMPORTED ON
+        )
+        if(BUILD_TESTING AND OOA_ETSI_TABLES_DIR)
+            add_executable(ooa_oamd_renderer_tests tests/oamd_renderer_tests.cpp)
+            target_link_libraries(ooa_oamd_renderer_tests PRIVATE ooa_oamd_renderer)
+            target_compile_definitions(ooa_oamd_renderer_tests PRIVATE
+                OOA_TEST_ETSI_HEADER="${ooa_etsi_header}")
+            set_target_properties(ooa_oamd_renderer_tests PROPERTIES CXX_EXTENSIONS OFF)
+            add_test(NAME ooa.oamd_renderer COMMAND ooa_oamd_renderer_tests)
+        endif()
+    endif()
 endif()
 
 if(OOA_FFMPEG_PREFIX)

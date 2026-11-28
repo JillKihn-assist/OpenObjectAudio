@@ -25,12 +25,13 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 | 部分 | 当前状态 | 已界定边界 |
 | --- | --- | --- |
 | C++20 核心约束 | 已建立 | UI、设备、播放器与核心分离 |
-| bit reader / E-AC-3 / EMDF | 内部实现与行为验证 | 前缀、增量分帧、AU 分组和 EMDF 容器；固定后端负责所支持音频语法及 CRC |
+| bit reader / E-AC-3 / EMDF | 内部实现与行为验证 | AC-3/E-AC-3 前缀、增量分帧、AU 分组和 EMDF 容器；固定后端负责所支持音频语法及 CRC |
 | scene / speaker geometry | 内部实现与行为验证 | 拥有型 frame、原始 ramp、源身份/播放参考/目标几何；可选直接声 renderer |
 | 语料登记与验证 | 离线工具 | 本地文件来源、许可声明、大小和哈希；格式正确性单独验证 |
 | 基础解码后端 | 固定 FFmpeg worker 已接入 | 基础 PCM、元数据事务与状态回归；完整多 dependent 及更多真实节目仍待验收 |
-| JOC 参数与信号 | 内部实现与行为验证 | 参数、QMF、配置 0/1/2 重构、LFE 对齐与排空；相移、缺行、非单位 clip gain 单独准入 |
+| JOC 参数与信号 | 内部实现与行为验证 | 参数、QMF、配置 0/1/2 重构、具名 clip gain 恢复、LFE 对齐与排空；相移与缺行继续准入 |
 | OAMD | 原生解析与行为验证 | 节目、槽位、属性来源、时间及原始元素；语法歧义具有显式诊断 |
+| 原生房间 renderer | S420/S448 组合 profile 已实现 | 位置、尺寸、divergence、zone/snap、床路由和实际 gain 历史；ISF、balance/阵列等工具继续实现 |
 | semantic binding | 原生适配器已实现并验证 | 载体关联、slot/信号、时间和覆盖区间；通用场景转换及重排后的依赖字段重解继续实现 |
 | C ABI / `ooa` CLI | 设计草案 | 生命周期、能力和输出语义稳定后实现、冻结 |
 
@@ -100,7 +101,9 @@ M1首个实验核对EMDF在auxdata与audblk skipfld中的真实承载和后端�
 
 **产物**：按公开规范建立的JOC工具、QMF、OAMD原生模型、EMDF payload处理、incremental状态和诊断。实现保留条款到测试向量的映射。
 
-首个规范场景目标收敛为48kHz、1536-sample AU、单programme、JOC idx0/extension0、OAMD version0、dynamic-only、单位clipgain和稳定topology；先验证无LFE同序绑定，再加入单LFE及其slot/时间推导。bed/ISF、七路输入、非单位clipgain和额外扩展按可检测条件另行准入。矩阵下标文本问题、bed位序及clipgain施加位置分别保留独立验证任务。
+首轮场景绑定基线采用 48 kHz、1536 样本 AU、单 programme、JOC idx0/extension0、OAMD v0、dynamic-only、单位 clip gain 和稳定拓扑。先验证无 LFE 的同序绑定，再验证单 LFE 的槽位及时间对齐。bed、ISF、七路输入及额外扩展各有独立的准入条件，矩阵下标与 bed 位序分别依据独立向量验证。
+
+当前信号工作器支持未相移配置 0/1/2 的输入增益恢复。默认采用 `encoded_downmix`，可显式选择 ETSI 印刷公式 `etsi_103420`。合成向量覆盖非单位码字，真实单位增益流用于兼容性回归。本机仍待使用真实非单位增益码流及配对的厂商 RAW 对象 PCM 进行逐路验证。[增益合同](formats/eac3-joc.md#对象分支的-clip-gain)
 
 **验收**：
 

@@ -66,7 +66,9 @@ ramp_end = event + ramp_duration
 
 `JocSignalDecoder` 对当前已验证 QWIN 报告 577 样本主峰延迟。raw tick `t` 的重构输出标记为媒体位置 `t−577`，旁路 LFE 延迟 577 后采用相同媒体坐标。元数据继续使用原始媒体时间。EOF 延伸最后编码矩阵端点，依次排空分析与合成历史，共 1152 个样本；这是 OOA 明确的 EOF 策略。真实下一帧缺少 side info 具有独立的可用性语义。
 
-OAMD `object_gain` 在 renderer 或声明烘焙的导出器施加一次，幅值为 `10^(dB/20)`。JOC clip gain、基础解码的 dialnorm/DRC 与对象属性增益分别记录。当前信号组件执行单位 clip gain，非单位应用位置及作用域继续单独验证。
+OAMD `object_gain` 在 renderer 或声明烘焙的导出器施加一次，幅值为 `10^(dB/20)`。JOC clip gain、基础解码的 dialnorm/DRC 与对象属性增益分别记录。
+
+`JocSignalDecoder` 对配置 0/1/2 的非 LFE 输入在 QMF 分析前恢复 clip gain，对对象分支的 LFE 旁路在对齐延迟前应用相同幅度。基础声道呈现的 PCM 保持原幅度。默认使用 `encoded_downmix`，可通过 `JocSignalOptions::clip_gain_interpretation` 显式选择 ETSI 印刷公式 `etsi_103420`。连续帧的增益变化采用 256 样本线性过渡。[增益合同](eac3-joc.md#对象分支的-clip-gain)
 
 ## 5. 坐标与渲染边界
 
@@ -80,4 +82,6 @@ S420 Annex B 为资料性 ADM 转换。Table B.3/B.5 的印刷裁剪式 `min(0,m
 
 自写比特向量覆盖位边界、默认与继承、更新时序、unknown 元素范围、trim/扩展、失败后的状态与 reset。实际载荷涵盖 Apple 动态节目及独立作者公开的 DEE 合成 bed 素材。独立逐输入时隙测量确认标准 bed 顺序，包括 9.1.6 的 Lw/Rw 位于最后两行。该测量辨别声道对应，完整 config3/4 相位处理有单独的数值准入门槛。[Apple 官方素材入口](https://developer.apple.com/streaming/examples/advanced-stream-dv-atmos.html) · [固定合成素材及生成信息](https://github.com/iainchesworthlabs/iclforge/tree/5b4d9cd23663458b4d3b84d1666383eca310c957/testdata/object-fixture)
 
-多标签非标准 bed、mixed-render 分支的真实编码器互操作、缺矩阵语义、非单位 clip gain 和全部目标渲染属性分别记录剩余覆盖。最终支持声明依据 [VALIDATION.md](../VALIDATION.md) 中语法、信号、绑定、渲染与运行时各阶段证据。
+合成数值向量覆盖两种 clip gain 解释、连续帧过渡与 LFE 对齐，真实单位增益流用于兼容性回归。真实非单位增益节目仍待在本机使用配对的厂商 RAW 对象 PCM 逐路比对。
+
+多标签非标准 bed、mixed-render 分支的真实编码器互操作、缺矩阵语义和全部目标渲染属性分别记录剩余覆盖。最终支持声明依据 [VALIDATION.md](../VALIDATION.md) 中语法、信号、绑定、渲染与运行时各阶段证据。

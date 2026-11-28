@@ -1,13 +1,11 @@
 #include <ooa/eac3_access_unit.hpp>
-#include <ooa/bit_reader.hpp>
 
 #include <array>
 
 namespace ooa {
 
 Eac3HeaderResult parse_eac3_syncframe_header(std::span<const std::uint8_t> bytes) noexcept {
-    constexpr std::size_t prefix_bytes = 6;
-    if (bytes.size() < prefix_bytes)
+    if (bytes.size() < 6)
         return {Eac3Error::truncated_header, {}};
 
     Eac3ByteOrder order{};
@@ -18,39 +16,56 @@ Eac3HeaderResult parse_eac3_syncframe_header(std::span<const std::uint8_t> bytes
     else
         return {Eac3Error::invalid_syncword, {}};
 
-    std::array<std::uint8_t, prefix_bytes> prefix{};
-    for (std::size_t i = 0; i < prefix.size(); ++i)
-        prefix[i] = bytes[order == Eac3ByteOrder::word_swapped ? i ^ 1U : i];
-    BitReader bits(prefix);
-    const auto field = [&bits](unsigned count) {
-        std::uint64_t value = 0;
-        // The six-byte prefix contains all 45 bits read below.
-        (void) bits.read(count, value);
-        return value;
+    const auto byte = [&](std::size_t index) {
+        return bytes[order == Eac3ByteOrder::word_swapped ? index ^ 1U : index];
     };
-    (void) field(16);
-    const auto stream_type = field(2);
+    constexpr std::array<std::uint32_t, 3> rates{48000, 44100, 32000};
     Eac3SyncframeHeader header{};
     header.byte_order = order;
-    header.substream_id = static_cast<std::uint8_t>(field(3));
-    header.frame_bytes = static_cast<std::uint16_t>((field(11) + 1) * 2);
-    const auto rate_code = field(2);
-    const auto blocks_or_rate2 = field(2);
-    header.audio_coding_mode = static_cast<std::uint8_t>(field(3));
-    header.lfe_on = field(1) != 0;
-    header.bitstream_id = static_cast<std::uint8_t>(field(5));
+    header.bitstream_id = byte(5) >> 3;
+    const unsigned rate_code = byte(4) >> 6;
+    if (header.bitstream_id <= 10) {
+        // TS 102 366 Tables 4.1 and 4.13. At 44.1 kHz the low bit selects
+        // the shorter or longer integer word count for the same bitrate.
+        constexpr std::array<unsigned, 19> kbps{
+            32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640};
+        const unsigned size_code = byte(4) & 63;
+        if (rate_code == 3)
+            return {Eac3Error::reserved_sample_rate, {}};
+        if (size_code >= kbps.size() * 2)
+            return {Eac3Error::invalid_frame_size, {}};
+        if (bytes.size() < (order == Eac3ByteOrder::word_swapped ? 8U : 7U))
+            return {Eac3Error::truncated_header, {}};
+        const unsigned bitrate = kbps[size_code / 2];
+        const unsigned words = bitrate * (1536 * 1000 / 16) / rates[rate_code]
+                             + (rate_code == 1 ? size_code % 2 : 0);
+        header.frame_bytes = static_cast<std::uint16_t>(words * 2);
+        const auto shift = header.bitstream_id > 8 ? header.bitstream_id - 8 : 0;
+        header.sample_rate_hz = rates[rate_code] >> shift;
+        header.audio_blocks = 6;
+        header.stream_type = Eac3StreamType::ac3_core;
+        // The conditional cmixlev, surmixlev and dsurmod fields precede lfeon.
+        const auto mode = header.audio_coding_mode = byte(6) >> 5;
+        unsigned lfe_mask = 0x10;
+        if ((mode & 1U) && mode != 1) lfe_mask >>= 2;
+        if ((mode & 4U) || mode == 2) lfe_mask >>= 2;
+        header.lfe_on = (byte(6) & lfe_mask) != 0;
+        return {Eac3Error::none, header};
+    }
 
-    // AC-3 also places bsid at bit 40; classify before interpreting other fields.
-    if (header.bitstream_id < 11 || header.bitstream_id > 16)
+    if (header.bitstream_id > 16)
         return {Eac3Error::unsupported_bitstream_id, {}};
+    const unsigned stream_type = byte(2) >> 6;
     if (stream_type == 3)
         return {Eac3Error::reserved_stream_type, {}};
     header.stream_type = static_cast<Eac3StreamType>(stream_type);
-    // A frame must at least contain this prefix and the trailing 16-bit CRC.
-    if (header.frame_bytes < prefix_bytes + 2)
+    header.substream_id = (byte(2) >> 3) & 7;
+    header.frame_bytes = static_cast<std::uint16_t>((((byte(2) & 7) << 8) + byte(3) + 1) * 2);
+    if (header.frame_bytes < 8) // Six-byte prefix and trailing CRC.
         return {Eac3Error::invalid_frame_size, {}};
-
-    constexpr std::array<std::uint32_t, 3> rates{48000, 44100, 32000};
+    header.audio_coding_mode = (byte(4) >> 1) & 7;
+    header.lfe_on = (byte(4) & 1) != 0;
+    const unsigned blocks_or_rate2 = (byte(4) >> 4) & 3;
     constexpr std::array<std::uint8_t, 4> blocks{1, 2, 3, 6};
     if (rate_code == 3) {
         // ETSI TS 102 366 V1.2.1 E.1.3.1.5 reduced-rate syntax.
@@ -153,7 +168,7 @@ Eac3AccessUnitResult inspect_eac3_access_unit(std::span<const std::uint8_t> samp
             next_dependent_id = 0;
             current_independent_type = header.stream_type;
         } else {
-            if (current_independent_type != Eac3StreamType::independent
+            if (current_independent_type == Eac3StreamType::converted_from_ac3
                 || header.substream_id != next_dependent_id)
                 return {Eac3Error::invalid_substream_order, parsed.byte_offset, {}};
             ++next_dependent_id;

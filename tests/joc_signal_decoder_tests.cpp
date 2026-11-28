@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -81,12 +82,21 @@ int step(std::size_t row, unsigned band, int part, int point) {
     return (1 + static_cast<int>((row * 3 + band * 2) % 7)) * (point ? 2 : -1) + part;
 }
 
-JocDecodedFrame parameters(unsigned config, unsigned seq, int part, std::size_t row_count = 0) {
+struct GainCode {
+    unsigned x, y;
+    double printed, encoded;
+};
+constexpr GainCode unity{4, 0, 1, 1}, boosted{5, 6, 1.375, 2.375};
+
+JocDecodedFrame parameters(unsigned config, unsigned seq, int part, std::size_t row_count = 0,
+                           GainCode gain = unity) {
     JocDecodedFrame joc;
     joc.downmix_config = config;
     joc.channels = config == 0 ? 5 : 7;
     joc.sequence_count = seq;
-    joc.clip_gain = 1.0;
+    joc.clip_gain_x = gain.x;
+    joc.clip_gain_y = gain.y;
+    joc.clip_gain = gain.printed;
     joc.objects.resize(row_count ? row_count : joc.channels);
     for (std::size_t i = 0; i < joc.objects.size(); ++i) {
         auto& row = joc.objects[i];
@@ -108,7 +118,14 @@ JocDecodedFrame parameters(unsigned config, unsigned seq, int part, std::size_t 
 
 // Independent realization: QMF banks coupled by per-band scalar weights for the
 // known fixture, with explicit endpoint history and independent LFE delay.
-Pcm reference(const Pcm& first, const Pcm& second, std::size_t channels, std::size_t rows) {
+Pcm reference(const Pcm& first, const Pcm& second, std::size_t channels, std::size_t rows,
+              std::array<double, 2> gains) {
+    auto restored = [&](std::size_t ch, int sample) {
+        if (sample < frame) return first[ch][sample] * gains[0];
+        const int n = sample - frame;
+        const double gain = n < 256 ? ((256 - n) * gains[0] + n * gains[1]) / 256 : gains[1];
+        return second[ch][n] * gain;
+    };
     std::vector<QmfAnalysis> a;
     std::vector<QmfSynthesis> s;
     for (std::size_t i = 0; i < channels; ++i) a.emplace_back(prot64);
@@ -119,7 +136,7 @@ Pcm reference(const Pcm& first, const Pcm& second, std::size_t channels, std::si
         for (std::size_t ch = 0; ch < channels; ++ch) {
             std::array<double, 64> x{};
             for (int j = 0; t < 48 && j < 64; ++j)
-                x[j] = (t < 24 ? first : second)[ch][(t % 24) * 64 + j];
+                x[j] = restored(ch, t * 64 + j);
             a[ch].process(x, bands[ch]);
         }
         for (std::size_t r = 0; r < rows; ++r) {
@@ -141,8 +158,8 @@ Pcm reference(const Pcm& first, const Pcm& second, std::size_t channels, std::si
         }
     }
     if (first.size() > channels) {
-        std::ranges::copy(first.back(), out.back().begin() + delay);
-        std::ranges::copy(second.back(), out.back().begin() + delay + frame);
+        for (int n = 0; n < 2 * frame; ++n)
+            out.back()[n + delay] = static_cast<float>(restored(channels, n));
     }
     return out;
 }
@@ -170,31 +187,37 @@ void append(Pcm& output, const JocSignalBlock& block) {
 
 // Both decode and drain can be read in slices, including one sample and cuts
 // across the 64-sample QMF phase and the 577-sample bypass delay.
-Pcm run_pair(unsigned config, bool with_lfe, bool split) {
+Pcm run_pair(JocSignalDecoder& worker, unsigned config, bool with_lfe, std::size_t chunk,
+             const std::array<GainCode, 2>& codes, std::array<double, 2> gains) {
     const auto labels = roles(config);
     const auto rows = config == 2 ? 16 : labels.size();
     const auto a = signal(labels.size() + with_lfe, 0), b = signal(a.size(), 1);
     const std::int64_t origin = -123456789012LL;
-    auto window = prot64;
-    JocSignalDecoder worker(window);
-    window.fill(0);
-    constexpr std::array<std::size_t, 7> cuts{1, 62, 64, 575, 2, 167, 93};
-    std::size_t cut{};
     int consumed{};
     Pcm actual;
     check(worker.receive(1).status == Status::need_input, "initial need input");
     for (int part = 0; part < 2; ++part) {
-        auto params = parameters(config, part == 0 ? 1023 : 1, part, rows);
+        auto params = parameters(config, part == 0 ? 1023 : 1, part, rows, codes[part]);
         const auto reference = config == 1 ? SurroundReference::side_pair : SurroundReference::as_labelled;
-        auto source = base(part ? b : a, labels, origin + part * frame, 8, 48000, false, reference);
+        const auto& input = part ? b : a;
+        auto source = base(input, labels, origin + part * frame, 8, 48000, false, reference);
         check(worker.submit(params, *source) == Status::ok, "accepted parameter and PCM frame");
-        check(worker.submit(params, *source) == Status::need_output, "backpressure consumes no frame");
+        for (std::size_t ch = 0; ch < input.size(); ++ch) {
+            const auto& retained = source->plane(SignalId{31 + ch * 2})->samples;
+            check(std::memcmp(retained.data(), input[ch].data(), frame * sizeof(float)) == 0,
+                  "caller retains bit-identical encoded base presentation");
+        }
+        if (part == 0) {
+            auto next = parameters(config, 1, 1, rows, codes[1]);
+            auto next_source = base(b, labels, origin + frame, 8, 48000, false, reference);
+            check(worker.submit(next, *next_source) == Status::need_output, "retry changed gain after output");
+        }
         params.objects.clear();
         source.reset();
         if (part == 1) worker.finish();
         while (consumed < (part + 1) * frame) {
             check(worker.receive(0).status == Status::invalid_chunk_size, "zero chunk preserves output");
-            auto result = worker.receive(split ? cuts[cut++ % cuts.size()] : frame + tail);
+            auto result = worker.receive(chunk);
             const auto& info = result.block.info();
             check(result.status == Status::ok && info.sample_count > 0 && !info.filter_tail &&
                   info.start_sample == origin + consumed - delay && info.epoch == 8 &&
@@ -207,7 +230,7 @@ Pcm run_pair(unsigned config, bool with_lfe, bool split) {
     }
     worker.finish();
     while (consumed < 2 * frame + tail) {
-        auto result = worker.receive(split ? cuts[cut++ % cuts.size()] : frame + tail);
+        auto result = worker.receive(chunk);
         const auto& info = result.block.info();
         check(result.status == Status::ok && info.sample_count > 0 && info.filter_tail &&
               info.start_sample == origin + consumed - delay && info.boundary == Boundary::continuous,
@@ -217,8 +240,35 @@ Pcm run_pair(unsigned config, bool with_lfe, bool split) {
     }
     check(consumed == 2 * frame + tail && worker.receive(1).status == Status::end_of_stream &&
           worker.receive(99).status == Status::end_of_stream, "exact stable EOF");
-    compare(actual, reference(a, b, labels.size(), rows), 2e-7);
+    const auto expected = reference(a, b, labels.size(), rows, gains);
+    compare(actual, expected, 2e-7);
+    if (with_lfe) check(actual.back() == expected.back(), "sample-exact restored LFE including delay and tail");
     return actual;
+}
+
+void gain_vectors() {
+    constexpr GainCode min{0,0,1,.0625}, low{0,31,1.060546875,.123046875},
+                       high{7,0,1,8}, max{7,31,8.75,15.75};
+    constexpr std::array pairs{std::array{boosted, low}, std::array{min, max}, std::array{high, unity}};
+    for (unsigned config : {0, 1, 2}) {
+        const auto& codes = pairs[config];
+        for (bool lfe : {false, true}) {
+            for (bool printed : {false, true}) {
+                const auto gains = printed ? std::array{codes[0].printed, codes[1].printed}
+                                           : std::array{codes[0].encoded, codes[1].encoded};
+                Pcm full;
+                for (std::size_t chunk : {1536, 257, 1}) {
+                    auto window = prot64;
+                    auto worker = printed ? JocSignalDecoder(window, {JocClipGainInterpretation::etsi_103420})
+                                          : JocSignalDecoder(window);
+                    window.fill(0);
+                    auto pcm = run_pair(worker, config, lfe, chunk, codes, gains);
+                    if (chunk == 1536) full = std::move(pcm);
+                    else compare(pcm, full);
+                }
+            }
+        }
+    }
 }
 
 Pcm full_output(JocSignalDecoder& worker, Boundary expected) {
@@ -236,17 +286,18 @@ Pcm full_output(JocSignalDecoder& worker, Boundary expected) {
 
 void boundaries() {
     const auto old = base(signal(6, 0), roles(0), 100);
-    const auto previous = parameters(0, 20, 0);
+    const auto previous = parameters(0, 20, 0, 0, {7, 31, 8.75, 15.75});
     for (int change = 0; change < 10; ++change) {
         unsigned config = change == 5 ? 1 : 0;
         bool lfe = change != 7;
-        auto next = parameters(config, change == 0 ? 25 : 21, 1, change == 4 ? 2 : 5);
+        auto next = parameters(config, change == 0 ? 25 : 21, 1, change == 4 ? 2 : 5, boosted);
         if (change == 1) next.reset_history = true;
         if (change == 8) next.sequence_count = 0;
         auto src = base(signal(roles(config).size() + lfe, 1), roles(config),
                         100 + frame + (change == 2), change == 3 ? 9 : 8,
                         change == 6 ? 44100 : 48000);
-        JocSignalDecoder worker(prot64), fresh(prot64);
+        const JocSignalOptions options{JocClipGainInterpretation::etsi_103420};
+        JocSignalDecoder worker(prot64, options), fresh(prot64, options);
         check(worker.submit(previous, *old) == Status::ok, "previous sequence accepted");
         check(worker.receive(frame).status == Status::ok, "regular output before boundary");
         if (change == 9) worker.reset();
@@ -259,9 +310,9 @@ void boundaries() {
 }
 
 void validation_and_ownership() {
-    auto params = parameters(0, 0, 0);
+    auto params = parameters(0, 0, 0, 0, {0, 31, 1.060546875, .123046875});
     auto src = base(signal(6, 0), roles(0), 0);
-    const auto next = parameters(0, 1, 1);
+    const auto next = parameters(0, 1, 1, 0, boosted);
     auto next_base = base(signal(6, 1), roles(0), frame);
     JocSignalDecoder worker(prot64), control(prot64);
     for (auto* w : {&worker, &control}) {
@@ -277,8 +328,14 @@ void validation_and_ownership() {
     bad.objects.back().side_info_present = false;
     check(worker.submit(bad, *next_base) == Status::missing_matrix, "no inferred absent row");
     bad = next;
+    bad.clip_gain_x = 8;
+    check(worker.submit(bad, *next_base) == Status::invalid_parameters, "coded exponent exceeds three bits");
+    bad = next;
+    bad.clip_gain_y = 32;
+    check(worker.submit(bad, *next_base) == Status::invalid_parameters, "coded fraction exceeds five bits");
+    bad = next;
     bad.clip_gain = 2;
-    check(worker.submit(bad, *next_base) == Status::unsupported_clip_gain, "unimplemented gain");
+    check(worker.submit(bad, *next_base) == Status::invalid_parameters, "printed scalar and fields disagree");
     bad.clip_gain = std::numeric_limits<double>::quiet_NaN();
     check(worker.submit(bad, *next_base) == Status::invalid_parameters, "malformed gain");
     for (unsigned config : {3, 4}) {
@@ -328,11 +385,11 @@ void validation_and_ownership() {
     {
         JocSignalDecoder scoped(prot64);
         check(scoped.submit(params, *src) == Status::ok, "own inputs");
-        auto slice = scoped.receive(123);
+        auto slice = scoped.receive(777);
         saved = scoped.receive(141).block;
         append(saved_copy, saved);
         scoped.reset();
-        check(slice.block.row_count() == 5 && slice.block.lfe().size() == 123, "pending reset ownership");
+        check(slice.block.row_count() == 5 && slice.block.lfe().size() == 777, "pending reset ownership");
         src.reset();
         params.objects.clear();
     }
@@ -413,13 +470,23 @@ void numerical_failure() {
     JocSignalDecoder fresh(prot64);
     check(fresh.submit(p, *normal) == Status::ok, "fresh numerical comparison");
     compare(full_output(worker, Boundary::stream_start), full_output(fresh, Boundary::stream_start));
+
+    auto boosted_lfe = parameters(0, 0, 0, 1, boosted);
+    for (int pulse : {0, frame - 1}) {
+        Pcm pcm(6, std::vector<float>(frame));
+        pcm.back()[pulse] = std::numeric_limits<float>::max();
+        worker.reset();
+        check(worker.submit(boosted_lfe, *base(pcm, roles(0), 0)) == Status::numerical_failure &&
+              worker.receive(frame).status == Status::numerical_failure,
+              "LFE restoration overflow in output or delayed history");
+    }
 }
+
 } // namespace
 
 int main() {
     try {
-        for (unsigned config : {0, 1, 2})
-            for (bool lfe : {false, true}) compare(run_pair(config, lfe, true), run_pair(config, lfe, false));
+        gain_vectors();
         boundaries();
         validation_and_ownership();
         aligned_impulses();

@@ -26,6 +26,7 @@ typedef struct OOAEC3HeaderV1 {
  * needs no padding. On failure only parser_detail is available. */
 int ooa_eac3_parse_header_v1(const uint8_t *syncframe, int size, OOAEC3HeaderV1 *out);
 
+enum { OOA_AC3_CORE = 3 }; /* Observer identity for an AC-3 syncframe (implicit ID 0). */
 enum { OOA_EAC3_SKIP, OOA_EAC3_AUX };
 enum { OOA_EAC3_BIG_ENDIAN, OOA_EAC3_WORD_SWAPPED };
 
@@ -33,7 +34,7 @@ typedef struct OOAEC3RegionV1 {
     const uint8_t *syncframe; /* Normalized, most significant bit first. */
     int syncframe_size;       /* Bytes. */
     int packet_byte_offset;   /* Relative to the submitted AVPacket.data. */
-    int stream_type;
+    int stream_type;          /* E-AC-3 strmtyp 0..2, or OOA_AC3_CORE. */
     int substream_id;
     int kind;                 /* Skip field or declared auxiliary user bits. */
     int block_index;          /* Zero based, -1 for auxiliary data. */

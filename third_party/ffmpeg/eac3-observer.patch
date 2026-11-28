@@ -403,7 +403,7 @@
 +    return 0;
 +}
 +
-+/* TS 102 366 E.1.2.5-6: auxdatae precedes encinfo and the 16-bit CRC.
++/* TS 102 366 4.3.4-5 and E.1.2.5-6: the flag precedes the final 17 bits.
 + * When present, the 14-bit length precedes auxdatae; user bits end there. */
 +static int ooa_observe_aux(AC3DecodeContext *s, OOAEC3RegionV1 *region)
 +{
@@ -534,32 +534,37 @@
      if (err) {
          switch (err) {
          case AC3_PARSE_ERROR_SYNC:
-@@ -1440,8 +1555,10 @@
+@@ -1440,8 +1555,15 @@
              err = AC3_PARSE_ERROR_FRAME_SIZE;
          } else if (avctx->err_recognition & (AV_EF_CRCCHECK|AV_EF_CAREFUL)) {
              /* check for crc mismatch */
 -            if (av_crc(av_crc_get_table(AV_CRC_16_ANSI), 0, &buf[2],
 -                       s->frame_size - 2)) {
-+            int crc = got_independent_frame && extension_crc >= 0 ?
++            /* AC-3 carries independent CRCs for two word-aligned spans (6.10.1). */
++            int split = ((s->frame_size >> 2) + (s->frame_size >> 4)) * 2;
++            int crc = observing && !s->eac3 ?
++                      (ac3_syncframe_crc(buf, split) ||
++                       av_crc(av_crc_get_table(AV_CRC_16_ANSI), 0, buf + split, s->frame_size - split)) :
++                      got_independent_frame && extension_crc >= 0 ?
 +                      extension_crc : ac3_syncframe_crc(buf, s->frame_size);
 +            extension_crc = -1;
 +            if (crc) {
                  av_log(avctx, AV_LOG_ERROR, "frame CRC mismatch\n");
                  if (avctx->err_recognition & AV_EF_EXPLODE)
                      return AVERROR_INVALIDDATA;
-@@ -1450,10 +1567,51 @@
+@@ -1450,10 +1572,51 @@
          }
      }
 
 +    if (observing) {
 +        if (err)
 +            return AVERROR_INVALIDDATA;
-+        if (!s->eac3 || (s->frame_type == EAC3_FRAME_TYPE_DEPENDENT && !got_independent_frame))
++        if (s->frame_type == EAC3_FRAME_TYPE_DEPENDENT && !got_independent_frame)
 +            return AVERROR(ENOSYS);
 +        region.syncframe          = buf;
 +        region.syncframe_size     = s->frame_size;
 +        region.packet_byte_offset = avctx->internal->in_pkt_initial_size - full_buf_size + (buf - s->input_buffer);
-+        region.stream_type        = s->frame_type;
++        region.stream_type        = s->eac3 ? s->frame_type : OOA_AC3_CORE;
 +        region.substream_id       = s->substreamid;
 +    }
 +
@@ -599,7 +604,7 @@
      }
 
      /* channel config */
-@@ -1519,6 +1677,7 @@
+@@ -1519,6 +1682,7 @@
      channel_map = ff_ac3_dec_channel_map[s->output_mode & ~AC3_OUTPUT_LFEON][s->lfe_on];
      offset = s->frame_type == EAC3_FRAME_TYPE_DEPENDENT ? AC3_MAX_CHANNELS : 0;
      for (ch = 0; ch < AC3_MAX_CHANNELS; ch++) {
@@ -607,7 +612,7 @@
          output[ch] = s->output[ch + offset];
          s->outptr[ch] = s->output[ch + offset];
      }
-@@ -1527,7 +1686,10 @@
+@@ -1527,7 +1691,10 @@
              s->outptr[channel_map[ch]] = s->output_buffer[ch + offset];
      }
      for (blk = 0; blk < s->num_blocks; blk++) {
@@ -619,7 +624,7 @@
              av_log(avctx, AV_LOG_ERROR, "error decoding the audio block\n");
              err = 1;
          }
-@@ -1542,34 +1704,36 @@
+@@ -1542,34 +1709,36 @@
          }
      }
 
@@ -669,7 +674,7 @@
                  s->prev_bit_rate = s->bit_rate;
                  got_independent_frame = 1;
                  goto dependent_frame;
-@@ -1596,59 +1760,33 @@
+@@ -1596,59 +1765,33 @@
          extended_channel_map[ch] = ch;
 
      if (s->frame_type == EAC3_FRAME_TYPE_DEPENDENT) {
@@ -755,7 +760,7 @@
      }
 
      /* get output buffer */
-@@ -1742,6 +1880,7 @@
+@@ -1742,6 +1885,7 @@
      av_tx_uninit(&s->tx_128);
      av_freep(&s->fdsp);
      av_freep(&s->downmix_coeffs[0]);

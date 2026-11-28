@@ -163,6 +163,7 @@ struct FfmpegEac3Decoder::Impl {
         bool operator==(const DependentChannels&) const = default;
     };
     struct StreamConfig {
+        Eac3StreamType primary_type;
         std::uint32_t sample_rate;
         std::uint8_t acmod;
         bool lfe;
@@ -238,7 +239,8 @@ struct FfmpegEac3Decoder::Impl {
             const auto& input = *match;
             const auto& header = input.frame.header;
             NativeBlob blob;
-            blob.format_namespace = event.kind == Eac3RegionKind::skip ? "eac3.skipfld" : "eac3.auxdata";
+            blob.format_namespace = header.stream_type == Eac3StreamType::ac3_core ? "ac3." : "eac3.";
+            blob.format_namespace += event.kind == Eac3RegionKind::skip ? "skipfld" : "auxdata";
             blob.access_unit = au;
             blob.source_byte_offset = origin + input.byte_offset;
             blob.word_swapped = header.byte_order == Eac3ByteOrder::word_swapped;
@@ -267,7 +269,7 @@ struct FfmpegEac3Decoder::Impl {
         for (const auto& input : inputs)
             copy_syncframe(input.frame, packet->data + (input.byte_offset - first.byte_offset));
 
-        StreamConfig config{h.sample_rate_hz, h.audio_coding_mode, h.lfe_on, {}};
+        StreamConfig config{h.stream_type, h.sample_rate_hz, h.audio_coding_mode, h.lfe_on, {}};
         if (inputs.size() == 2) {
             const auto& dependent = inputs[1];
             const auto dep_source = origin + dependent.byte_offset;
@@ -361,7 +363,7 @@ Eac3DecodeResult FfmpegEac3Decoder::decode(std::span<const std::uint8_t> au, std
             std::array<Eac3SyncframeResult, 2> inputs;
             inputs[0] = reader.next();
             const auto& primary = inputs[0].frame.header;
-            if (primary.stream_type != Eac3StreamType::independent)
+            if (primary.stream_type == Eac3StreamType::converted_from_ac3)
                 fail(Status::unsupported_substream, Stage::input, origin + inputs[0].byte_offset,
                      static_cast<int>(Eac3SubstreamIssue::converted_from_ac3));
             const std::size_t count = 1 + inspected.info.dependent_substreams;

@@ -20,7 +20,7 @@ FFmpeg[许可说明](https://ffmpeg.org/legal.html)区分默认LGPL与启用GPL�
 
 原版公开API在该样本仅交付downmix side-data。首个实现候选为固定后端的私有C shim与同步region observer：由现有skip/aux语法边界导出有序region，OOA持有原始AU并在worker调用返回前复制所需描述或payload。每次输入事务在成功解码后提交region，后端失败/concealment使该事务失效；一AU可有多个region及payload。正式typed side-data可作为后续上游接口方向。该私有后端边界与公开libooa ABI分别维护。
 
-固定9.0.2源码仍限制substream ID和dependent组合。首批实验覆盖independent0、无dependent、48kHz、6blocks、5.1(side)；其他拓扑在进入后端前按能力明确拒绝。生产多dependent支持需要各子流历史、add/replace规则与最终channel map，而非单独放开ID检查。相关源码：[parser限制](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3_parser.c#L130)、[音频block skip入口](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1262)、[dependent处理](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1550)。
+固定后端当前执行独立节目 0 和至多一个 dependent，包括普通 AC-3 core 与 E-AC-3 dependent 的组合。每子流持有独立噪声及音频历史，按原生 channel map 执行新增或替换；AC-3 的两个 CRC 分区分别验证。完整多 dependent、更多节目选择及其组合仍需独立准入。相关源码：[parser限制](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3_parser.c#L130)、[音频block skip入口](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1262)、[dependent处理](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1550)。
 
 明确选择公开接口、最小受控补丁或有限补充解析后，固定版本/补丁/许可与维护范围。完整音频语法状态继续归基础后端，源字段定界与payload语义的所有权分别记录。承载位置的支持清单包含auxdata、skipfld及实际覆盖向量。
 
@@ -32,7 +32,7 @@ FFmpeg[许可说明](https://ffmpeg.org/legal.html)区分默认LGPL与启用GPL�
 
 内部时间以源采样率下的64位样本索引表示；容器时间通过有理数转换一次进入该域。metadata更新保留AU内样本偏移与作用区间。基础codec延迟、JOC分析/合成滤波延迟和renderer延迟分别计量，随后组合成已验证的时序关系。
 
-为每个对象PCM区间保存来源AU、重构行和对应metadata区间。绑定根据公开规范的对象essence/定时metadata合同及独立语义向量建立，实际profile兼容与跨实现对照另行报告。完整JOC场景消费非LFE重构essence与已确认LFEbypass；基础PCM承担downmix重构输入或独立基础呈现，普通bed对象按重构绑定取信号。每份贡献只进入目标呈现一次。兼容层PCM可作为显式选择的能力输出，其speaker身份和对象PCM分别描述。
+为每个对象PCM区间保存来源AU、重构行和对应metadata区间。绑定根据公开规范的对象essence/定时metadata合同及独立语义向量建立，实际profile兼容与跨实现对照另行报告。完整JOC场景消费非LFE重构essence与已对齐的LFE；对象分支的clip gain在QMF之前作用于全部基础输入和LFE，独立基础呈现保留原PCM。基础PCM承担downmix重构输入或独立基础呈现，普通bed对象按重构绑定取信号。每份贡献只进入目标呈现一次。兼容层PCM可作为显式选择的能力输出，其speaker身份和对象PCM分别描述。
 
 帧的codec_valid区间只包含codec证据可确定的信息；raw内容终点未知时保留unknown。容器首尾trim和复杂edit list保持在宿主，按renderer提供的源sample映射与codec区间、seek目标区间求交。所有必要preroll/padding先进入JOC与renderer历史，最终消费阶段再裁剪一次。后端自动skip样本的策略必须显式控制，并证明保留了所选profile所需历史。
 

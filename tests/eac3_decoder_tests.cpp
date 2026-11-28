@@ -126,6 +126,95 @@ Bytes tone(bool dependent, unsigned mantissa, unsigned map = 0x4000) {
     return fixture.bytes;
 }
 
+// Authored 32 kbit/s mono AC-3 with six dither-only blocks, a 16-bit skip
+// field in block 2 and 13 auxiliary bits. Both CRC partitions are encoded.
+Bytes ac3_mono() {
+    Bytes bytes{
+        0x0b,0x77,0x66,0x20,0x00,0x40,0x2f,0x80,0x2b,0x01,0x9f,0x3e,0x7c,0xf9,
+        0xf3,0xe2,0x00,0x20,0x00,0x10,0x04,0x04,0x04,0x24,0x68,0x80,0x20,0x08};
+    bytes.resize(122);
+    append(bytes, {0x15,0x93,0x00,0x36,0x0f,0xce});
+    return bytes;
+}
+
+void ac3_presentation() {
+    const auto core = ac3_mono();
+    const auto donor = tone(false, 112);
+    for (auto map : {0x4000u, 0x1000u}) {
+        auto dependent = tone(true, 112, map);
+        const auto aux_start = set_aux(dependent, container(), 0);
+        FfmpegEac3Decoder whole, independent, extension;
+        for (int group = 0; group < 4; ++group) {
+            const bool swap_core = group % 2;
+            Bytes mixed = swap_core ? swap_words(core) : core;
+            append(mixed, swap_core ? dependent : swap_words(dependent));
+            const std::size_t origin = 303 + group * mixed.size();
+            const auto result = whole.decode(mixed, group, origin);
+            const auto base = independent.decode(core, group, origin);
+            const auto source = extension.decode(donor, group, origin);
+            CHECK(result && result.frames.size() == 1 && result.accepted_bytes == mixed.size());
+            CHECK(base && source && base.frames[0].metadata_owner_byte_offset == origin);
+            const auto& out = result.frames[0];
+            CHECK(out.source_byte_offset == origin && out.metadata_owner_byte_offset == origin + core.size());
+            const auto& data = out.scene->data();
+            CHECK(data.info.start_sample == group * 1536 && data.info.sample_count == 1536);
+            const auto& bed = std::get<DirectSpeakers>(data.elements.at(0).content);
+            const auto& core_pcm = base.frames[0].scene->data().planes.at(0).samples;
+            const auto& donor_pcm = source.frames[0].scene->data().planes.at(0).samples;
+            CHECK(core_pcm != donor_pcm);
+            CHECK(bed.layout.size() == (map == 0x4000 ? 1 : 2));
+            CHECK(bed.layout.front().role == SpeakerRole::centre);
+            if (map != 0x4000) {
+                CHECK(bed.layout.back().role == SpeakerRole::surround_left);
+                CHECK(out.scene->plane(bed.signals.front())->samples == core_pcm);
+            }
+            CHECK(out.scene->plane(bed.signals.back())->samples == donor_pcm);
+            CHECK(out.regions.size() == 3);
+            const auto& skip = data.blobs[0];
+            const auto& aux = data.blobs[1];
+            CHECK(out.regions[0].stream_type == Eac3StreamType::ac3_core && out.regions[0].block_index == 2);
+            CHECK(skip.format_namespace == "ac3.skipfld" && skip.source_byte_offset == origin);
+            CHECK(skip.word_swapped == swap_core && skip.source_bit_offset == 183 && skip.bit_count == 16);
+            CHECK(skip.bytes == Bytes({0x12, 0x34}));
+            CHECK(out.regions[1].stream_type == Eac3StreamType::ac3_core && out.regions[1].block_index == -1);
+            CHECK(aux.format_namespace == "ac3.auxdata" && aux.source_byte_offset == origin);
+            CHECK(aux.source_bit_offset == 979 && aux.bit_count == 13 && aux.bytes == Bytes({0xac, 0x98}));
+            CHECK(out.regions[2].stream_type == Eac3StreamType::dependent);
+            CHECK(data.blobs[2].source_byte_offset == out.metadata_owner_byte_offset);
+            CHECK(data.blobs[2].source_bit_offset == static_cast<unsigned>(aux_start));
+            CHECK(data.blobs[2].word_swapped != swap_core && out.container(2, 0).payloads.size() == 2);
+        }
+    }
+
+    FfmpegEac3Decoder decoder;
+    const auto initial = decoder.decode(core, 0, 0);
+    CHECK(initial);
+    const auto switched = decoder.decode(donor, 1, core.size());
+    CHECK(switched.diagnostic.status == Eac3DecodeStatus::configuration_changed);
+    CHECK(switched.accepted_bytes == 0 && switched.frames.empty());
+    for (bool leading_crc : {true, false}) {
+        auto broken = core;
+        if (leading_crc) {
+            broken[2] ^= 1;
+            // Preserve the whole-frame residue; the leading partition still fails.
+            eac3_fixture::update_crc(broken);
+        } else {
+            broken.back() ^= 1;
+        }
+        decoder.reset(4, 12000);
+        append(broken, tone(true, 112));
+        const auto rejected = decoder.decode(broken, 2, 500);
+        CHECK(rejected.diagnostic.status == Eac3DecodeStatus::corrupt_audio);
+        CHECK(rejected.accepted_bytes == 0 && rejected.frames.empty());
+        CHECK(decoder.decode(core, 2, 500).diagnostic.status == Eac3DecodeStatus::reset_required);
+        decoder.reset(5, 12000);
+        const auto replay = decoder.decode(swap_words(core), 2, 500);
+        CHECK(replay && replay.frames[0].scene->data().info.epoch == 5);
+        CHECK(replay.frames[0].scene->data().info.start_sample == 12000);
+        CHECK(replay.frames[0].scene->data().planes[0].samples == initial.frames[0].scene->data().planes[0].samples);
+    }
+}
+
 void lifecycle() {
     auto copied = mixed_metadata_au();
     auto again = copied;
@@ -510,6 +599,7 @@ void multichannel_planes() {
 
 int main() {
     try {
+        ac3_presentation();
         lifecycle();
         failures();
         dependent_channels();

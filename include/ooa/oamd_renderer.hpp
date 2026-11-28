@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <ooa/joc_scene_binding.hpp>
+#include <ooa/oamd_coordinates.hpp>
+#include <ooa/renderer.hpp>
+
+namespace ooa {
+
+enum class OamdLayout {
+    stereo,
+    surround_5_1,
+    surround_7_1,
+    surround_5_1_2_top_side,
+    surround_5_1_4,
+    surround_7_1_2_top_side
+};
+[[nodiscard]] SpeakerLayout make_oamd_layout(OamdLayout preset);
+
+enum class OamdRenderProfile { native_room_s420_s448_v1 };
+enum class OamdColdStart { silence_until_first_update, first_target };
+struct OamdRenderConfig {
+    SpeakerLayout target;
+    std::uint32_t sample_rate{};
+    std::uint64_t epoch{};
+    std::optional<OamdTargetScreen> screen;
+    OamdColdStart cold_start{OamdColdStart::silence_until_first_update};
+};
+
+enum class OamdRenderError {
+    none,
+    invalid_layout,
+    invalid_sample_rate,
+    invalid_screen,
+    epoch_mismatch,
+    sample_rate_mismatch,
+    discontinuity,
+    topology_change,
+    drained,
+    invalid_bound_frame,
+    missing_metadata,
+    reserved_metadata,
+    unsupported_element,
+    ambiguous_frame_controls,
+    unsupported_bed_distribution,
+    unsupported_isf,
+    unsupported_balance,
+    unsupported_warp,
+    missing_screen,
+    undefined_position,
+    empty_zone,
+    numeric_overflow
+};
+struct OamdRenderDiagnostic {
+    std::shared_ptr<const JocBindingMetadata> source;
+    std::optional<std::size_t> element_index, slot_index;
+    std::optional<OamdDiagnostic> native_issue;
+    std::optional<OamdOrigin> property_origin;
+};
+struct OamdRenderResult {
+    OamdRenderError error{};
+    std::optional<RenderedAudio> audio;
+    std::optional<OamdRenderDiagnostic> diagnostic;
+};
+class OamdRenderer;
+struct OamdRendererSetup {
+    OamdRenderError error{};
+    std::unique_ptr<OamdRenderer> renderer;
+};
+
+// Serial worker. The S420 room/screen, actual-speaker snap and zone profile
+// uses S448 nominal panner targets, Cartesian extent, divergence and D+1 ramps.
+// Exterior positions project radially onto the room. LFE routes exclusively to
+// a target LFE plane. A stereo target presents the two full-range planes.
+// Before the first known event the output is silent. With a current event at
+// cold start, the silence policy runs its ramp from zero at its original onset,
+// while first_target applies its endpoint immediately. Recovering an interrupted
+// pre-seek ramp requires replay. Continuous playback carries the last applied gain.
+class OamdRenderer final {
+public:
+    static constexpr auto profile = OamdRenderProfile::native_room_s420_s448_v1;
+    static constexpr std::uint32_t latency_samples = 0;
+    [[nodiscard]] static OamdRendererSetup create(OamdRenderConfig config);
+    ~OamdRenderer();
+    // Render the full media interval, including filter preroll and tail. Errors
+    // preserve the last successful position and gains for retry.
+    [[nodiscard]] OamdRenderResult process(const JocBoundFrame& frame);
+    void drain() noexcept;
+    void reset(std::uint64_t new_epoch) noexcept;
+
+private:
+    struct State;
+    explicit OamdRenderer(std::unique_ptr<State> state);
+    std::unique_ptr<State> state_;
+};
+
+} // namespace ooa

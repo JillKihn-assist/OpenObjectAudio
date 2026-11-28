@@ -29,7 +29,7 @@ public:
     void reset() noexcept;
 
 private:
-    // E-AC-3 frmsiz is eleven bits, in two-byte words minus one.
+    // E-AC-3 carries up to 2048 words. The longest AC-3 frame is 1920 words.
     std::array<std::uint8_t, 4096> buffer_{};
     std::size_t buffered_{};
     std::size_t required_{6};

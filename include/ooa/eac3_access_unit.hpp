@@ -6,7 +6,9 @@
 
 namespace ooa {
 
-enum class Eac3StreamType : std::uint8_t { independent, dependent, converted_from_ac3 };
+// The first three values are transmitted E-AC-3 strmtyp codes. AC-3 uses
+// separate header syntax and supplies independent substream zero.
+enum class Eac3StreamType : std::uint8_t { independent, dependent, converted_from_ac3, ac3_core };
 enum class Eac3ByteOrder : std::uint8_t { big_endian, word_swapped };
 
 enum class Eac3Error : std::uint8_t {
@@ -45,7 +47,8 @@ struct Eac3HeaderResult {
     Eac3SyncframeHeader header{}; // Meaningful only when error == none.
 };
 
-// Inspects the fixed prefix through bsid (45 bits), requiring six input bytes.
+// Reads through bsid for E-AC-3 (six bytes) or lfeon for AC-3 (seven bytes,
+// eight in word-swapped order). AC-3 supplies independent substream zero.
 // Accepts the 2008 reduced-rate syntax as well as the 2017 full-rate syntax.
 // Success validates this prefix and its size bound, not the BSI, CRC or payload.
 [[nodiscard]] Eac3HeaderResult parse_eac3_syncframe_header(

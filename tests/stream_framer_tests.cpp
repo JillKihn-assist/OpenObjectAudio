@@ -62,6 +62,7 @@ void chunk_equivalence(std::span<const std::uint8_t> stream, std::uint32_t seed,
                 const auto expected = reference.next();
                 CHECK(expected.error == ooa::Eac3Error::none);
                 CHECK(result.byte_offset == expected.byte_offset);
+                CHECK(result.frame.header.stream_type == expected.frame.header.stream_type);
                 CHECK(result.frame.header.frame_bytes == expected.frame.header.frame_bytes);
                 CHECK(result.frame.header.byte_order == expected.frame.header.byte_order);
                 CHECK(result.frame.header.sample_count() == expected.frame.header.sample_count());
@@ -94,6 +95,23 @@ void chunk_tests() {
                 const auto data = frame(bytes, blocks, swapped);
                 stream.insert(stream.end(), data.begin(), data.end());
             }
+    // 44.1 kHz, high size code of the 32 kbit/s pair, followed by E-AC-3.
+    std::vector<std::uint8_t> ac3(140);
+    ac3[0] = 0x0b; ac3[1] = 0x77; ac3[4] = 0x41; ac3[5] = 0x40; ac3[6] = 0xe1;
+    for (bool swapped : {false, true}) {
+        if (swapped)
+            for (std::size_t i = 0; i < ac3.size(); i += 2) std::swap(ac3[i], ac3[i + 1]);
+        stream.insert(stream.end(), ac3.begin(), ac3.end());
+        auto dependent = frame(200, 3, false);
+        dependent[2] |= 0x40;
+        stream.insert(stream.end(), dependent.begin(), dependent.end());
+        for (std::size_t n = 1; n < ac3.size(); ++n) {
+            ooa::Eac3StreamFramer partial;
+            CHECK(partial.push(std::span(ac3).first(n)).consumed_bytes == n);
+            CHECK(partial.finish().error == (n < (swapped ? 8u : 7u) ?
+                  ooa::Eac3Error::truncated_header : ooa::Eac3Error::truncated_frame));
+        }
+    }
     chunk_equivalence(stream, 1, 0);
     chunk_equivalence(stream, 1, 1);
     for (std::uint32_t seed = 1; seed != 20; ++seed)
