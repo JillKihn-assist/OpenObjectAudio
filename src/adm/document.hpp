@@ -60,6 +60,7 @@ struct SourceRef {
 struct SourceElement {
     XmlLocation where;
     std::vector<SourceRef> references;
+    std::optional<XmlLocation> unassigned_track; // Reserved track-format marker on a UID.
     std::optional<SourceTime> start, end, duration;
     std::vector<SourceBlock> blocks;
 };

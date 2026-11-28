@@ -123,6 +123,53 @@ struct Projector {
         throw XmlError(XmlErrorKind::invalid, arena.origin(item), reason);
     }
 
+    void require_version(unsigned minimum, Text owner, Text field, const void* item) {
+        if (out.explicit_version.value_or(0) < minimum)
+            invalid(item, std::string(owner) + "/" + std::string(field) + " requires BS.2076-" +
+                              std::to_string(minimum) + " or newer");
+    }
+
+    // Inspect authored fields before libadm supplies defaults or links the graph.
+    void check_version(Text owner, Text parent, Node& n) {
+        const Text field = n.name();
+        if (parent == "audioBlockFormat") {
+            const bool objects = owner.starts_with("AC_0003"), matrix = owner.starts_with("AC_0002");
+            if (one_of(field, {"headLocked", "headphoneVirtualise"}) ||
+                (!objects && one_of(field, {"gain", "importance"})))
+                require_version(2, owner, field, &n);
+            if (field == "gain") {
+                if (const auto* unit = n.first_attribute("gainUnit"))
+                    require_version(2, owner, "gain/gainUnit", unit);
+            }
+            if (field == "jumpPosition") {
+                if (!objects)
+                    require_version(matrix ? 2 : 3, owner, field, &n);
+                const auto* length = n.first_attribute("interpolationLength");
+                if (length && Text(length->value()).find('S') != Text::npos)
+                    require_version(3, owner, "jumpPosition/interpolationLength", length);
+            }
+            if (field == "cartesian" && owner.starts_with("AC_0001"))
+                require_version(3, owner, field, &n);
+        } else if ((parent == "audioObject" &&
+                    one_of(field, {"gain", "mute", "positionOffset", "headLocked", "alternativeValueSet",
+                                   "audioObjectLabel", "audioComplementaryObjectGroupLabel"})) ||
+                   (parent == "audioProgramme" &&
+                    one_of(field, {"alternativeValueSetIDRef", "audioProgrammeLabel", "authoringInformation"})) ||
+                   (parent == "audioContent" &&
+                    one_of(field, {"alternativeValueSetIDRef", "audioContentLabel"})) ||
+                   (parent == "audioTrackUID" && field == "audioChannelFormatIDRef")) {
+            require_version(2, owner, field, &n);
+        } else if (parent == "audioObject" && field == "audioObjectInteraction") {
+            for (auto* range = n.first_node("gainInteractionRange"); range;
+                 range = range->next_sibling("gainInteractionRange")) {
+                if (const auto* unit = range->first_attribute("gainUnit"))
+                    require_version(2, owner, "audioObjectInteraction/gainInteractionRange/gainUnit", unit);
+            }
+        } else if (parent == "audioFormatExtended" && one_of(field, {"tagList", "profileList"})) {
+            require_version(3, parent, field, &n);
+        }
+    }
+
     std::size_t property(const std::string& owner, const std::string& alt, std::optional<std::size_t> block,
                          Text path, Text name, Text value, const void* item, PropertyKind kind,
                          bool attribute = false, std::optional<std::size_t> parent = {}) {
@@ -229,6 +276,7 @@ struct Projector {
         std::optional<bool> cartesian;
         for (auto* child = n.first_node(); child; child = child->next_sibling()) {
             const Text field = child->name();
+            check_version(owner, "audioBlockFormat", *child);
             // Common, Objects and HOA controls have distinct typed consumers. Text
             // normalization happens before projecting the value or linking the graph.
             const bool control =
@@ -348,10 +396,21 @@ struct Projector {
         for (auto* child = n.first_node(); child;) {
             auto* next = child->next_sibling();
             const Text field = child->name();
+            check_version(id, parent, *child);
             if (is_reference(parent, field)) {
                 scalar(*child);
                 auto target =
                     located(arena.origin(child), [&] { return reference_id(field, child->value()); });
+                if (parent == "audioTrackUID" && field == "audioTrackFormatIDRef" &&
+                    target == unassigned_track_format) {
+                    if (def.unassigned_track)
+                        invalid(child, "duplicate unassigned track marker in " + id);
+                    def.unassigned_track = arena.origin(child);
+                    attributes(*child, id, {}, field, {});
+                    n.remove_node(child);
+                    child = next;
+                    continue;
+                }
                 def.references.push_back({std::string(field), target, arena.origin(child)});
                 child->value(arena.copy(target));
                 attributes(*child, id, {}, field, {});
@@ -384,6 +443,12 @@ struct Projector {
             } else
                 opaque(*child, id, {}, parent);
             child = next;
+        }
+        if (def.unassigned_track) {
+            for (const auto& ref : def.references)
+                if (one_of(ref.field, {"audioTrackFormatIDRef", "audioChannelFormatIDRef"}))
+                    throw XmlError(XmlErrorKind::invalid, ref.where,
+                                   "track conflicts with unassigned UID " + id);
         }
     }
 
@@ -423,11 +488,21 @@ struct Projector {
                 child->value(arena.copy(value));
                 def.references.push_back({field, value, where});
             };
+            const bool unused = target == unassigned_track_format;
             for (const auto& ref : def.references)
-                if (ref.field == (direct ? "audioTrackFormatIDRef" : "audioChannelFormatIDRef"))
+                if (ref.field == (direct ? "audioTrackFormatIDRef" : "audioChannelFormatIDRef") ||
+                    (unused && ref.field == track_field))
                     throw XmlError(XmlErrorKind::invalid, where,
-                                   "CHNA track reference kind conflicts with XML UID " + id);
-            merge_ref(track_field, target);
+                                   "CHNA track conflicts with XML UID " + id);
+            if (unused) {
+                if (!def.unassigned_track)
+                    def.unassigned_track = where;
+            } else {
+                if (def.unassigned_track)
+                    throw XmlError(XmlErrorKind::invalid, where,
+                                   "CHNA track conflicts with unassigned XML UID " + id);
+                merge_ref(track_field, target);
+            }
             if (!c.pack_ref.empty()) {
                 const auto pack =
                     located(where, [&] { return canonical<adm::parseAudioPackFormatId>(c.pack_ref); });
@@ -542,6 +617,7 @@ ParsedDocument parse_document(std::string axml, std::span<const ChnaEntry> chna,
     }
     p.attributes(*arena.root, {}, {}, "audioFormatExtended", {"version"});
     for (auto* n = arena.root->first_node(); n; n = n->next_sibling()) {
+        p.check_version({}, "audioFormatExtended", *n);
         auto t = std::find_if(std::begin(types), std::end(types),
                               [&](const auto& t) { return t.element == n->name(); });
         if (t != std::end(types))

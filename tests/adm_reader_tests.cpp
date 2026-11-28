@@ -117,7 +117,7 @@ std::string stereo_bw64_header(std::uint64_t data_bytes, std::size_t trailing_by
     return riff("BW64", chunk("ds64", ds64) + fmt + chunk("data", "", sentinel), sentinel);
 }
 
-constexpr auto invalid_axml = R"(<ebuCoreMain><coreMetadata><format><audioFormatExtended>
+constexpr auto invalid_axml = R"(<ebuCoreMain><coreMetadata><format><audioFormatExtended version="ITU-R_BS.2076-2">
 <audioObject audioObjectID="AO_1001" audioObjectName="o"><gain>1.5tail</gain></audioObject>
 </audioFormatExtended></format></coreMetadata></ebuCoreMain>)"sv;
 
@@ -218,6 +218,72 @@ void common_and_lifetime() {
     CHECK(rendered.audio->planes[0] == std::vector(left.begin(), left.end()));
     CHECK(rendered.audio->planes[1] == std::vector(right.begin(), right.end()));
 #endif
+}
+
+void unassigned_tracks_and_versions() {
+    const std::string pack = "AP_00010002", unused_uid = "ATU_00000040";
+    const auto channel_rows = row(1, "ATU_00000001", "AT_00010001_01", pack) +
+                              row(2, "ATU_00000002", "AT_00010002_01", pack);
+    const auto unused = row(3, unused_uid, "AT_00000000_00", pack);
+    const auto make_xml = [&](std::string_view version, std::string_view processing, bool select_unused) {
+        std::string xml = "<audioFormatExtended";
+        if (!version.empty()) xml += " version='ITU-R_BS.2076-" + std::string(version) + "'";
+        xml += "><audioProgramme audioProgrammeID='APR_1001' audioProgrammeName='Stereo'>"
+               "<audioContentIDRef>ACO_1001</audioContentIDRef></audioProgramme>"
+               "<audioContent audioContentID='ACO_1001' audioContentName='Main'>"
+               "<audioObjectIDRef>AO_1001</audioObjectIDRef></audioContent>"
+               "<audioObject audioObjectID='AO_1001' audioObjectName='Stereo'>\n";
+        xml.append(processing);
+        xml += "<audioPackFormatIDRef>" + pack + "</audioPackFormatIDRef>"
+               "<audioTrackUIDRef>ATU_00000001</audioTrackUIDRef><audioTrackUIDRef>" +
+               (select_unused ? unused_uid : "ATU_00000002") + "</audioTrackUIDRef></audioObject>";
+        return xml + "<audioTrackUID UID='" + unused_uid + "'><audioTrackFormatIDRef>AT_00000000_00"
+                     "</audioTrackFormatIDRef></audioTrackUID></audioFormatExtended>";
+    };
+    const auto file = [&](const std::string& xml, std::string_view assignments) {
+        const std::array<std::int16_t, 6> words{16384, 8192, 12345, -8192, -4096, -12345};
+        return riff("RIFF", format(3) + std::string(assignments) + (xml.empty() ? "" : chunk("axml", xml)) +
+                            chunk("data", pcm(words)));
+    };
+    const auto mixed = chna(3, 3, unused + channel_rows);
+    const auto check_scene = [&](const std::string& xml, bool muted) {
+        auto reader = open(file(xml, mixed));
+        CHECK(reader->metadata()->elements.size() == 2);
+        auto frame = reader->read(10);
+        CHECK(frame->data().planes.size() == 2 && frame->data().info.sample_count == 2);
+        const std::vector<float> l{.5f, -.25f}, r{.25f, -.125f};
+        CHECK(frame->plane(SignalId(1))->samples == l && frame->plane(SignalId(2))->samples == r);
+        CHECK(reader->metadata()->elements[0].chna_row == 1 && reader->metadata()->elements[1].chna_row == 2);
+        for (const auto& element : frame->data().elements)
+            CHECK(std::get<AdmDirectSpeaker>(element.content).gain == (muted ? 0. : 1.));
+#if OOA_TEST_ADM_RENDERER
+        auto renderer = EarRenderer::create(make_layout(LayoutPreset::stereo), 48000, frame->data().info.epoch);
+        const auto rendered = renderer.renderer->process(*frame);
+        const std::vector<float> zeros(2, 0.f);
+        CHECK(rendered.audio && rendered.audio->planes[0] == (muted ? zeros : l) &&
+              rendered.audio->planes[1] == (muted ? zeros : r));
+#endif
+    };
+    check_scene("", false);
+    for (const auto* version : {"", "0", "1"}) {
+        check_scene(make_xml(version, "", false), false);
+        const auto bad = rejects(AdmErrorKind::invalid_data, AdmStage::xml, [&] {
+            open(file(make_xml(version, "<mute>1</mute>", false), mixed));
+        });
+        CHECK(bad.xml_line == 2 && bad.message.find("AO_1001/mute") != std::string::npos);
+    }
+    for (const auto* version : {"2", "3"}) {
+        check_scene(make_xml(version, "<mute>1</mute>", false), true);
+        check_scene(make_xml(version, "<gain>1</gain><mute>0</mute>", false), false);
+    }
+    auto selected = rejects(AdmErrorKind::invalid_data, AdmStage::binding, [&] {
+        open(file(make_xml("1", "", true), mixed));
+    });
+    CHECK(selected.chna_row == 0 && selected.message.find(unused_uid) != std::string::npos);
+    auto empty = open(file("", chna(1, 1, unused)));
+    const auto frame = empty->read(2);
+    CHECK(empty->metadata()->elements.empty() && frame->data().info.sample_count == 2 &&
+          frame->data().elements.empty() && frame->data().planes.empty());
 }
 
 void programmes_and_fractional_activity() {
@@ -549,6 +615,7 @@ int main(int argc, char** argv) {
         } else {
             CHECK(argc == 1);
             common_and_lifetime();
+            unassigned_tracks_and_versions();
             programmes_and_fractional_activity();
             input_diagnostics_and_limits();
             transactional_reads();

@@ -277,6 +277,8 @@ class Compiler {
             throw BindingError(Kind::invalid, path, ref.where, "selected UID has no CHNA physical track");
         const auto& track = *row->second;
         const XmlLocation where{0, 0, 0, track.row};
+        if (track.track_ref == unassigned_track_format)
+            throw BindingError(Kind::invalid, path, where, "selected UID names an unassigned CHNA track");
         if (!track.track_index || track.track_index > result.source.channels)
             throw BindingError(Kind::invalid, path, where, "physical track outside PCM channels");
         auto uid = doc.definitions->lookup(adm::parseAudioTrackUidId(ref.id));
@@ -307,6 +309,17 @@ class Compiler {
                 stream->get<adm::FormatDescriptor>() != adm::FormatDefinition::PCM)
                 throw BindingError(Kind::unsupported, path + "/" + at + "/" + as, where,
                                    "track and stream must describe PCM");
+            const auto track_id = format->get<adm::AudioTrackFormatId>();
+            const auto stream_id = stream->get<adm::AudioStreamFormatId>();
+            if (track_id.get<adm::TypeDescriptor>() != stream_id.get<adm::TypeDescriptor>() ||
+                track_id.get<adm::AudioTrackFormatIdValue>().get() !=
+                    stream_id.get<adm::AudioStreamFormatIdValue>().get())
+                throw BindingError(Kind::invalid, path + "/" + at + "/" + as, origin(at),
+                                   "encoded track ID disagrees with its stream ID");
+            if (track_id.get<adm::AudioTrackFormatIdCounter>().get() != 1 ||
+                stream->getAudioTrackFormatReferences().size() != 1)
+                throw BindingError(Kind::invalid, path + "/" + at + "/" + as, origin(at),
+                                   "PCM stream requires a single track format with counter 01");
             channel = stream->getReference<adm::AudioChannelFormat>();
             if (stream->getReference<adm::AudioPackFormat>())
                 throw BindingError(Kind::unsupported, path + "/" + as, where, "pack-based stream");
@@ -668,8 +681,10 @@ class Compiler {
                 s.path = "CHNA";
                 std::vector<PathOccurrence> tracks;
                 for (const auto& [id, row] : rows)
-                    tracks.push_back({id, 0, {0, 0, 0, row->row}});
-                allocate(s, {}, tracks, false);
+                    if (row->track_ref != unassigned_track_format)
+                        tracks.push_back({id, 0, {0, 0, 0, row->row}});
+                if (!tracks.empty())
+                    allocate(s, {}, tracks, false);
             } else
                 for (const auto& object : objects)
                     if (!children.contains(object.id))

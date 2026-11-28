@@ -15,7 +15,9 @@
 | 点对象 | polar、单位距离、零 extent/diffuse/divergence；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
 | DirectSpeakers | polar 位置与 bounds、原序标签、最近 common pack、LFE 频率信息；块内固定路由和增益 |
 
-AXML 声明可读取 BS.2076-0 至 -3 的已实现字段，省略版本对应第 0 版。直接 AC 形式要求有 AXML 的来源使用第 2 版或更新版本；真正无 AXML 的 CHNA-only 输入按独立的容器关联规则读取。已声明字段的合法性和所选呈现的可渲染性分别检查。[BS.2076-3](https://www.itu.int/rec/R-REC-BS.2076-3-202502-I/en) · [BS.2088-2](https://www.itu.int/rec/R-REC-BS.2088-2-202511-I/en)
+AXML 按声明的 BS.2076 版本解释已实现字段，省略版本按第 0 版读取。第 0、1 版支持经典 PCM 轨道关联及 Objects 块的线性增益。第 2 版增加对象 gain、mute、positionOffset、AVS、headLocked、块级 headphoneVirtualise、DirectSpeakers 块的 gain 与 importance，以及增益单位和长格式分数时间。直接 UID → AC 关联从第 2 版开始。第 3 版支持分数形式的短 interpolationLength，以及 DirectSpeakers 的显式 cartesian 标志和 jumpPosition。早期版本也允许以 X/Y/Z 描述扬声器位置，本 profile 的渲染范围为 polar。[BS.2076 各版本](https://www.itu.int/rec/R-REC-BS.2076/en)
+
+打开文件时按字段的所有者、所在位置和声明版本检查 AXML。出现在较早版本的上述字段，即使取中性值，也会产生带来源位置的 XML 错误。对版本合法的处理字段，按所选节目判断能否渲染。CHNA 补入的直接 AC 关联在选中轨道时检查 AXML 版本；只有 CHNA 的输入按容器规则分配。[BS.2088-2](https://www.itu.int/rec/R-REC-BS.2088-2-202511-I/en)
 
 PCM 转换采用二次幂归一化。16/24 位整数可以精确表示为 float，32 位整数的低位按 float 精度舍入。20 位、不同有效位宽、IEEE float 和压缩 PCM 载体留待独立适配。
 
@@ -25,7 +27,9 @@ PCM 转换采用二次幂归一化。16/24 位整数可以精确表示为 float�
 
 每个输出元素保存 programme/content 上下文、完整对象路径、相同引用的出现序号、pack 实例和槽、channel ID、UID、CHNA 原始行与物理轨号。一个对象可以同时拥有自己的音轨和子对象；每条被选择的路径分别建立元素。共享定义保持一次存储，元素与 PCM 轨的数量独立。
 
-绑定按 pack 槽、channel 与 UID 的 pack 祖先关系求解。完整实例交换属于同一分配，改变立体声实例内的左右轨分组可能产生多个解。无解、歧义和搜索工作量超限分别提供诊断。`ATU_00000000` 表示显式静音槽；缺失的真实 UID 产生关联错误。
+绑定按 pack 槽、channel 与 UID 的 pack 祖先关系求解。经典 PCM 路径要求 `AT_yyyyxxxx_01` 与实际引用的 `AS_yyyyxxxx` 具有相同的类型和编号；每个 PCM stream 关联一个 track format。同一 track format 可由多个 UID 使用。完整实例交换属于同一分配，改变立体声实例内的左右轨分组可能产生多个解。无解、歧义和搜索工作量超限分别提供诊断。
+
+`AT_00000000_00` 标记尚未分配的物理轨。其原始 CHNA 行、UID 与轨号保留，自动分配跳过这条记录；节目显式选择该 UID 时返回带行号的绑定错误。只有未分配记录的 CHNA 产生按源时长读取的空场景。对象中的 `ATU_00000000` 则占用一个明确的静音槽。全零 CHNA 存储槽属于预留容量。[BS.2076-3 §6](https://www.itu.int/rec/R-REC-BS.2076-3-202502-I/en)
 
 同一物理轨可供多个元素使用，单帧只交付一份相应 PCM 平面。静音槽可以共用零平面，但各自保留元素身份。`ElementId`、`SignalId` 和来源谱系在分块读取与 seek 中保持稳定。元数据采用规范化十六进制 ID；原始大小写仍可从 AXML 字节查阅。
 

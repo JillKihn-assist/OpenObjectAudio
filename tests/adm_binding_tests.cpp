@@ -296,6 +296,20 @@ void routing_and_work() {
     auto stream_error =
         rejects(K::invalid, [&] { compile_xml(chain + stream("AS_00031002", right), classic_tracks); });
     check(stream_error.path.ends_with(at) && stream_error.where.line, "conflicting authored stream claims");
+    for (const std::string bad_id : {"AT_00031002_01", "AT_00011001_01", "AT_00031001_00", "AT_00031001_02"}) {
+        auto bad_chain = chain;
+        for (auto pos = bad_chain.find(at); pos != std::string::npos; pos = bad_chain.find(at, pos + bad_id.size()))
+            bad_chain.replace(pos, at.size(), bad_id);
+        auto bad_rows = classic_tracks;
+        bad_rows.front().track_ref = bad_id;
+        auto error = rejects(K::invalid, [&] { compile_xml(bad_chain, bad_rows); });
+        check(error.where.line && error.path.ends_with("/" + bad_id + "/" + as),
+              "selected PCM enforces encoded stream identity and first track counter");
+    }
+    const auto extra_track = "<audioTrackFormat audioTrackFormatID='AT_00031001_02' audioTrackFormatName='T2' "
+                             "formatLabel='0001'>" + ref("audioStreamFormatIDRef", as) + "</audioTrackFormat>";
+    auto multiple = rejects(K::invalid, [&] { compile_xml(chain + extra_track, classic_tracks); });
+    check(multiple.where.line && multiple.path.ends_with(at + "/" + as), "PCM stream has a single track format");
 
     auto root = std::string("AP_00031004");
     auto member = ref("audioPackFormatIDRef", mono);
@@ -382,10 +396,14 @@ void carrier_version() {
         return compile_presentation(std::move(parsed), pcm, {}, {100000});
     };
     for (auto v : {std::optional<unsigned>{}, std::optional<unsigned>{0}, std::optional<unsigned>{1}}) {
-        for (bool from_xml : {false, true}) {
-            auto error = rejects(K::invalid, [&] { compile(ao + (from_xml ? authored : ""), v, {direct}); });
-            check(error.path.ends_with(u1) && (from_xml ? error.where.line == 2 : error.where.chna_row == 7),
-                  "pre-2076-2 direct AC reports the selected UID and its actual reference origin");
+        auto error = rejects(K::invalid, [&] { compile(ao, v, {direct}); });
+        check(error.path.ends_with(u1) && error.where.chna_row == 7, "selected pre-2076-2 CHNA direct AC");
+        try {
+            compile(ao + authored, v, {direct});
+            throw std::runtime_error("pre-2076-2 authored direct AC accepted");
+        } catch (const XmlError& e) {
+            check(e.kind == XmlErrorKind::invalid && e.where.line == 2,
+                  "pre-2076-2 authored direct AC reports its XML source");
         }
         auto old = compile(ao, v, {classic, {2, u2, ch + "_00", cp, 9}});
         check(old.items.size() == 1 && old.items.front().uid == u1 && old.channels.front().id == ch,

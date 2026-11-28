@@ -61,7 +61,7 @@ void namespaces() {
         require(d.axml == xml && d.elements.contains("AO_1001"), "default namespace");
         if (*uri) {
             auto named = "<p:" + wrapper + " xmlns:p='" + uri +
-                         "'><p:coreMetadata><p:format><p:audioFormatExtended>"
+                         "'><p:coreMetadata><p:format><p:audioFormatExtended version='ITU-R_BS.2076-2'>"
                          "<p:audioObject audioObjectID='AO_1001' "
                          "audioObjectName='Object'><p:gain>0.5</p:gain></p:audioObject>"
                          "</p:audioFormatExtended></p:format></p:coreMetadata></p:" +
@@ -72,7 +72,7 @@ void namespaces() {
                     "named namespace typed gain");
         }
     }
-    auto d = parse("<ituADM xmlns='urn:metadata-schema:adm'><audioFormatExtended><audioObject "
+    auto d = parse("<ituADM xmlns='urn:metadata-schema:adm'><audioFormatExtended version='ITU-R_BS.2076-2'><audioObject "
                    "audioObjectID='AO_1001' audioObjectName='n'>"
                    "<gain xmlns=''>42</gain><x:ignored xmlns:x='urn:other'><gain>9</gain></x:ignored>"
                    "<x:gain "
@@ -81,7 +81,7 @@ void namespaces() {
     require(d.definitions->lookup(adm::parseAudioObjectId("AO_1001"))->get<adm::Gain>().asLinear() == 0.25,
             "segmented scalar and foreign isolation");
     require(d.properties.size() == 3 && d.properties[0].uri.empty() && d.properties[1].uri == "urn:other" &&
-                d.properties[1].kind == PropertyKind::foreign_extension && !d.explicit_version,
+                d.properties[1].kind == PropertyKind::foreign_extension && d.explicit_version == 2,
             "foreign QName retention");
     rejects("<ituADM><audioFormatExtended/><audioFormatExtended/></ituADM>");
     rejects("<audioFormatExtended><audioFormatExtended/></audioFormatExtended>");
@@ -92,6 +92,40 @@ void namespaces() {
             XmlErrorKind::unsupported);
     rejects("<audioFormatExtended version='ITU-R_BS.2076-99'/>", XmlErrorKind::unsupported);
     rejects("<x xmlns='urn:other'><audioFormatExtended xmlns=''/></x>", XmlErrorKind::unsupported);
+}
+void versioned_controls() {
+    const auto xml = [](unsigned v, std::string body) {
+        return "<audioFormatExtended version='ITU-R_BS.2076-" + std::to_string(v) + "'>\n" + body +
+               "</audioFormatExtended>";
+    };
+    const auto bed = [](std::string fields) {
+        return "<audioChannelFormat audioChannelFormatID='AC_00011001' audioChannelFormatName='Bed'>" +
+               block(std::move(fields)) + "</audioChannelFormat>";
+    };
+    auto boundary = [&](unsigned v, std::string body, std::string owner) {
+        const auto bad = rejects(xml(v - 1, body));
+        require(bad.where.line == 3 && std::string(bad.what()).find(owner) != std::string::npos,
+                "version diagnostic retains field origin and owner");
+        const auto good = xml(v, body);
+        require(parse(good).axml == good, "first legal version retains authored metadata");
+    };
+    for (const auto* field : {"<gain>1</gain>", "<mute>0</mute>", "<positionOffset coordinate='azimuth'>0</positionOffset>",
+                              "<headLocked>0</headLocked>", "<alternativeValueSet alternativeValueSetID='AVS_1001_0001'/>"})
+        boundary(2, object(std::string("\n") + field), "AO_1001");
+    for (const auto* field : {"<gain>1</gain>", "<importance>10</importance>", "<headLocked>0</headLocked>",
+                              "<headphoneVirtualise bypass='0'/>"})
+        boundary(2, bed(std::string("\n") + field), "AC_00011001");
+    boundary(2, channel(block("\n<gain gainUnit='linear'>1</gain>")), "AC_00031001");
+    boundary(2, object("<audioObjectInteraction onOffInteract='0'>\n"
+                       "<gainInteractionRange bound='min' gainUnit='linear'>1</gainInteractionRange>"
+                       "</audioObjectInteraction>", "AO_1001", "interact='1'"), "AO_1001");
+    boundary(3, channel(block("\n<jumpPosition interpolationLength='1S48000'>1</jumpPosition>")), "AC_00031001");
+    boundary(3, bed("\n<cartesian>0</cartesian>"), "AC_00011001");
+    boundary(3, bed("\n<jumpPosition>0</jumpPosition>"), "AC_00011001");
+    const auto legacy = parse(xml(0, channel(block("<gain>0.5</gain><importance>10</importance>"))));
+    require(legacy.definitions->lookup(adm::parseAudioChannelFormatId("AC_00031001"))
+                ->getElements<adm::AudioBlockFormatObjects>().front().get<adm::Gain>().asLinear() == .5,
+            "original Objects linear gain");
 }
 void timing_and_fields() {
     auto d = parse(afe(
@@ -296,6 +330,25 @@ void occurrences_and_chna() {
             "owned origin and silent definition");
     auto c = parse("", rows);
     require(c.axml.empty() && c.elements.size() == 2, "CHNA-only");
+    const std::vector<ChnaEntry> unused{{3, "ATU_00000040", "AT_00000000_00", "", 4}};
+    for (bool authored : {false, true}) {
+        const std::string uid = "<audioTrackUID UID='ATU_00000040'>\n";
+        const auto input = authored ? afe(uid + "<audioTrackFormatIDRef>AT_00000000_00</audioTrackFormatIDRef>"
+                                                "</audioTrackUID>") : "";
+        const auto doc = parse(input, unused);
+        const auto& marker = doc.elements.at("ATU_00000040").unassigned_track;
+        require(marker && (authored ? marker->line == 2 : marker->chna_row == 4) && doc.axml == input &&
+                    doc.chna.at(0).row == 4 && doc.chna.at(0).track_index == 3 &&
+                    doc.chna.at(0).track_ref == "AT_00000000_00" &&
+                    !doc.definitions->lookup(adm::parseAudioTrackUidId("ATU_00000040"))->getReference<adm::AudioTrackFormat>(),
+                "unassigned UID retains its source, original row and physical index");
+        if (authored) {
+            auto assigned = unused;
+            assigned.front().track_ref = "AT_00010001_01";
+            require(rejects(input, XmlErrorKind::invalid, assigned).where.chna_row == 4,
+                    "active CHNA conflicts with authored unassigned marker");
+        }
+    }
     std::reverse(rows.begin(), rows.end());
     auto reordered = parse(xml, rows);
     require(reordered.elements.at("AO_1001").references.back().id == r.back().id &&
@@ -412,6 +465,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         namespaces();
+        versioned_controls();
         timing_and_fields();
         block_projection();
         unreferenced_channel_scalars();

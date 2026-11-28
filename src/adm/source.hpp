@@ -3,8 +3,11 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace ooa::adm_detail {
+
+inline constexpr std::string_view unassigned_track_format = "AT_00000000_00";
 
 struct PcmFormat {
     std::uint32_t sample_rate{};
