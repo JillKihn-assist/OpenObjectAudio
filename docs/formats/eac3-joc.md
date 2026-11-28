@@ -37,6 +37,12 @@
 
 检查器使用有界栈存储，覆盖最多 8 条独立子流、每条最多 8 条依赖子流。该格式的分组规则集中在 `eac3_access_unit` 模块，供上层将时间和流身份转换为通用表示。
 
+## 独立节目解码
+
+固定解码后端从每个已验证时间组提取原生 independent ID 0…7 中的一个节目及其至多一个 ID 0 dependent。独立 ID 0 的字节起点标记时间组；所选 independent 起点标记音频来源；所选最后一个同步帧的起点标记 EMDF 元数据 owner。输入的子流 ID、CRC 和载荷字节保持原值，word-swapped 输入在送入后端时恢复标准字节序。
+
+未选节目参与帧边界、顺序与组内一致性检查，其音频语法、CRC 和元数据保持跳过。后端仅维护所选节目的解码历史与配置；所选节目缺席返回 `presentation_not_found`，所选额外 dependent 返回 `additional_dependent`。节目选择及 PTS/DTS 映射见[宿主接口](../HOST_API.md#状态推进)。
+
 ## 输入、所有权与错误
 
 所有解析入口接受 `std::span<const std::uint8_t>`，调用期间输入须有效。`BitReader`、`Eac3SyncframeReader` 和返回的帧视图借用输入；拥有者须保证其生命周期和内容稳定。解析过程使用固定栈空间，保持无分配、无 I/O、无异常抛出。

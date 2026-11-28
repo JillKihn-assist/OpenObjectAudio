@@ -139,6 +139,16 @@ void copy_syncframe(const Eac3SyncframeView& frame, std::uint8_t* out) {
             out[i] = frame.bytes[i ^ 1U];
 }
 
+struct SelectedTimeGroup {
+    std::size_t byte_offset{};
+    std::array<Eac3SyncframeResult, 2> frames;
+    std::size_t frame_count{};
+
+    std::span<const Eac3SyncframeResult> inputs() const noexcept {
+        return std::span(frames).first(frame_count);
+    }
+};
+
 } // namespace
 
 EmdfContainer DecodedBaseFrame::container(std::size_t region, std::size_t index) const {
@@ -260,16 +270,21 @@ struct FfmpegEac3Decoder::Impl {
         return decoded;
     }
 
-    StreamConfig prepare_packet(std::span<const Eac3SyncframeResult> inputs, std::uint64_t origin) {
+    void prepare_packet(std::span<const Eac3SyncframeResult> inputs, std::uint64_t origin) {
         const auto& first = inputs.front();
         const auto source = origin + first.byte_offset;
-        const auto& h = first.frame.header;
         const auto size = inputs.back().byte_offset - first.byte_offset + inputs.back().frame.bytes.size();
         av_packet_unref(packet);
         check_ffmpeg(av_new_packet(packet, static_cast<int>(size)), Stage::configure, source);
         for (const auto& input : inputs)
             copy_syncframe(input.frame, packet->data + (input.byte_offset - first.byte_offset));
+    }
 
+    StreamConfig inspect_config(std::span<const Eac3SyncframeResult> inputs, std::uint64_t origin) const {
+        const auto& h = inputs.front().frame.header;
+        if (h.stream_type == Eac3StreamType::converted_from_ac3)
+            fail(Status::unsupported_substream, Stage::input, origin + inputs.front().byte_offset,
+                 static_cast<int>(Eac3SubstreamIssue::converted_from_ac3));
         StreamConfig config{h.stream_type, h.sample_rate_hz, h.audio_coding_mode, h.lfe_on, {}};
         if (inputs.size() == 2) {
             const auto& dependent = inputs[1];
@@ -278,8 +293,14 @@ struct FfmpegEac3Decoder::Impl {
                 fail(Status::unsupported_substream, Stage::input, dep_source,
                      static_cast<int>(Eac3SubstreamIssue::dual_mono_with_dependent));
             OOAEC3HeaderV1 parsed{};
-            const int status = ooa_eac3_parse_header_v1(packet->data + first.frame.bytes.size(),
-                                                        dependent.frame.header.frame_bytes, &parsed);
+            // frmsiz encodes an 11-bit word count minus one.
+            std::array<std::uint8_t, 2 * (1 << 11)> normalized;
+            auto bytes = dependent.frame.bytes;
+            if (dependent.frame.header.byte_order == Eac3ByteOrder::word_swapped) {
+                copy_syncframe(dependent.frame, normalized.data());
+                bytes = std::span(normalized).first(bytes.size());
+            }
+            const int status = ooa_eac3_parse_header_v1(bytes.data(), dependent.frame.header.frame_bytes, &parsed);
             if (parsed.parser_detail && status == AVERROR_INVALIDDATA)
                 fail(Status::corrupt_audio, Stage::bitstream_header, dep_source, parsed.parser_detail);
             check_ffmpeg(status, Stage::bitstream_header, dep_source);
@@ -352,42 +373,61 @@ Eac3DecodeResult FfmpegEac3Decoder::decode(std::span<const std::uint8_t> au, std
             fail(Status::invalid_access_unit, Stage::input, origin + inspected.byte_offset,
                  static_cast<int>(inspected.error));
 
-        if (inspected.info.independent_substreams > 1 || inspected.info.dependent_substreams > 1) {
-            Eac3SyncframeReader topology(au);
-            Eac3SyncframeResult input;
-            do { input = topology.next(); } while (input.frame.header.substream_id == 0);
-            const auto issue = input.frame.header.stream_type == Eac3StreamType::dependent ?
-                               Eac3SubstreamIssue::additional_dependent : Eac3SubstreamIssue::additional_independent;
-            fail(Status::unsupported_substream, Stage::input, origin + input.byte_offset, static_cast<int>(issue));
-        }
-        Eac3DecodeResult result{};
+        const auto selected_id = impl_->options.independent_substream_id;
+        if (selected_id >= inspected.info.independent_substreams)
+            fail(Status::unsupported_substream, Stage::input, origin,
+                 static_cast<int>(Eac3SubstreamIssue::presentation_not_found));
+
+        // The AU validator guarantees at most six groups and the same sequential
+        // programme IDs in each. A dependent belongs to the preceding independent.
+        std::array<SelectedTimeGroup, 6> time_groups;
+        std::size_t group_count = 0;
+        bool selected_owner = false;
         Eac3SyncframeReader reader(au);
-        auto start = impl_->next_sample;
-        std::optional<Impl::StreamConfig> au_format;
         while (reader.position() < au.size()) {
-            std::array<Eac3SyncframeResult, 2> inputs;
-            inputs[0] = reader.next();
-            const auto& primary = inputs[0].frame.header;
-            if (primary.stream_type == Eac3StreamType::converted_from_ac3)
-                fail(Status::unsupported_substream, Stage::input, origin + inputs[0].byte_offset,
-                     static_cast<int>(Eac3SubstreamIssue::converted_from_ac3));
-            const std::size_t count = 1 + inspected.info.dependent_substreams;
-            if (count == 2) inputs[1] = reader.next();
-            if (!impl_->context) impl_->open(origin);
-            const std::span<const Eac3SyncframeResult> group(inputs.data(), count);
-            const auto config = impl_->prepare_packet(group, origin);
+            const auto input = reader.next();
+            const auto& header = input.frame.header;
+            if (header.stream_type != Eac3StreamType::dependent) {
+                if (header.substream_id == 0) time_groups[group_count++].byte_offset = input.byte_offset;
+                selected_owner = header.substream_id == selected_id;
+                if (selected_owner) {
+                    auto& group = time_groups[group_count - 1];
+                    group.frames[0] = input;
+                    group.frame_count = 1;
+                }
+            } else if (selected_owner) {
+                if (header.substream_id != 0)
+                    fail(Status::unsupported_substream, Stage::input, origin + input.byte_offset,
+                         static_cast<int>(Eac3SubstreamIssue::additional_dependent));
+                auto& group = time_groups[group_count - 1];
+                group.frames[1] = input;
+                group.frame_count = 2;
+            }
+        }
+        const auto groups = std::span(time_groups).first(group_count);
+        std::optional<Impl::StreamConfig> au_format;
+        for (const auto& group : groups) {
+            const auto inputs = group.inputs();
+            const auto config = impl_->inspect_config(inputs, origin);
             if (au_format && *au_format != config)
-                fail(Status::invalid_access_unit, Stage::input, origin + inputs[0].byte_offset,
+                fail(Status::invalid_access_unit, Stage::input, origin + inputs.front().byte_offset,
                      static_cast<int>(Eac3Error::inconsistent_substream_configuration));
             au_format = config;
-            // Validate the rest of a changed AU before offering it for retry.
-            if (impl_->format && *impl_->format != config) continue;
-            auto decoded = impl_->decode_group(group, au_id, origin, start);
-            start += decoded.scene->data().info.sample_count;
-            result.frames.push_back(std::move(decoded));
         }
         if (impl_->format && impl_->format != au_format)
             fail(Status::configuration_changed, Stage::input, origin);
+
+        if (!impl_->context) impl_->open(origin + groups.front().inputs().front().byte_offset);
+        Eac3DecodeResult result{};
+        auto start = impl_->next_sample;
+        for (const auto& group : groups) {
+            const auto inputs = group.inputs();
+            impl_->prepare_packet(inputs, origin);
+            auto decoded = impl_->decode_group(inputs, au_id, origin, start);
+            decoded.time_group_byte_offset = origin + group.byte_offset;
+            start += decoded.scene->data().info.sample_count;
+            result.frames.push_back(std::move(decoded));
+        }
         impl_->format = au_format;
         impl_->next_sample = start;
         result.accepted_bytes = au.size();

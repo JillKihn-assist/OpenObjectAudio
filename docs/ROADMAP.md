@@ -56,7 +56,7 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 
 首选评估 `libavcodec`，复用成熟基础解码。固定完整源码版本、构建选项和依赖闭包；参考实现和生产依赖分别登记。候选配置和已有问题见 [DECODER_INTEGRATION.md](DECODER_INTEGRATION.md)。
 
-固定 FFmpeg 9.0.2 后端已在 auxdata 与 audblk skipfld 的语法入口导出有界 payload，保留非字节对齐的原始 bit 范围、归一 payload 及基础 PCM。当前解码支持独立节目 ID 0 与至多一个 dependent，包含 AC-3 core 配对、add/replace、channel map 与子流历史的行为验证。多个独立节目、多个 dependent 和额外拓扑继续作为独立 codec 扩展任务。
+固定 FFmpeg 9.0.2 后端已在 auxdata 与 audblk skipfld 的语法入口导出有界 payload，保留非字节对齐的原始 bit 范围、归一 payload 及基础 PCM。当前解码支持选择独立节目 ID 0…7 及其至多一个 ID 0 dependent，包含 AC-3 core 配对、add/replace、channel map 与子流历史的行为验证。多个节目的实际 PCM、所选元数据、时标和配置边界由合成分组输入验证；所选节目含多个 dependent 和额外拓扑继续作为独立 codec 扩展任务。
 
 **验收**：
 

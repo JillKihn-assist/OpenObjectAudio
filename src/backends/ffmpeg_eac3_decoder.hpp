@@ -15,6 +15,7 @@ struct Eac3DecoderOptions {
     int target_level = 0;
     bool cons_noisegen = true;
     Eac3DualMonoProgramme dual_mono_programme = Eac3DualMonoProgramme::first;
+    unsigned independent_substream_id{};
 };
 
 enum class Eac3DecodeStatus {
@@ -26,7 +27,8 @@ enum class Eac3DecodeStatus {
 
 enum class Eac3SubstreamIssue {
     additional_independent, additional_dependent, converted_from_ac3,
-    dual_mono_with_dependent, dual_mono_dependent_without_channel_map
+    dual_mono_with_dependent, dual_mono_dependent_without_channel_map,
+    presentation_not_found
 };
 
 enum class Eac3DecodeStage {
@@ -58,7 +60,8 @@ struct Eac3DecodedRegion {
 // SceneFrame blob at each region index owns all field bits, including user data.
 struct DecodedBaseFrame {
     std::uint64_t access_unit{};
-    std::uint64_t source_byte_offset{}; // First syncframe of this time group.
+    std::uint64_t time_group_byte_offset{}; // Independent ID 0 anchors each time group.
+    std::uint64_t source_byte_offset{}; // Selected independent syncframe.
     std::uint64_t metadata_owner_byte_offset{}; // Last selected syncframe (TS 103 420 §8.2).
     // Set for independent acmod 0. The chosen original programme occupies the centre plane.
     std::optional<Eac3DualMonoProgramme> selected_dual_mono_programme;

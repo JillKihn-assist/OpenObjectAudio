@@ -16,6 +16,7 @@ target_link_libraries(ooa_installed_c_api_tests PRIVATE OOA::ooa)
 
 add_test(NAME ooa.installed_c_api
     COMMAND ooa_installed_c_api_tests "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_mono.ac3"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_room.ec3"
 )
 add_test(NAME ooa.installed_c_api_ffi
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_ffi.py" "$<TARGET_FILE:OOA::ooa>"

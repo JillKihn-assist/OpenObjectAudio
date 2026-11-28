@@ -111,8 +111,8 @@ bool complete_update(const JocBoundUpdate& event) noexcept {
 } // namespace
 
 struct DecoderSession::State {
-    DecoderSessionConfig options;
-    const Eac3DecoderOptions base_options{};
+    const DecoderSessionConfig options;
+    const Eac3DecoderOptions base_options;
     FfmpegEac3Decoder backend;
     std::optional<JocDecoder> parameters;
     OamdDecoder metadata;
@@ -132,7 +132,8 @@ struct DecoderSession::State {
     bool have_offset{}, closed{}, ended{}, failed{}, draining{};
 
     explicit State(DecoderSessionConfig config)
-        : options(config), backend(base_options, config.initial_epoch), epoch(config.initial_epoch) {}
+        : options(config), base_options{.independent_substream_id = config.source_id},
+          backend(base_options, config.initial_epoch), epoch(config.initial_epoch) {}
 
     Status fail(Status status, Stage stage, int detail, std::uint64_t offset,
                 std::uint64_t au, std::int64_t sample, std::optional<std::uint64_t> bit = {}) {
@@ -167,7 +168,7 @@ struct DecoderSession::State {
         bool first = true;
         for (auto& b : decoded.frames) {
             const auto& info = b.scene->data().info;
-            const bool timed = time != packet.times.end() && time->offset == b.source_byte_offset;
+            const bool timed = time != packet.times.end() && time->offset == b.time_group_byte_offset;
             if (timed) {
                 source_pts = time->pts;
                 source_dts = time->dts;
@@ -274,6 +275,8 @@ struct DecoderSession::State {
         const auto& data = b.scene->data();
         const auto& info = data.info;
         auto& f = p.format;
+        f.source_id = options.source_id;
+        f.presentation_id = f.source_id + 1;
         f.access_unit = b.access_unit;
         f.byte_offset = b.source_byte_offset;
         f.start_sample = info.start_sample;
@@ -375,6 +378,8 @@ struct DecoderSession::State {
         out->base = p.source.base;
         out->base_options = base_options;
         out->config_id = active->config_id;
+        out->source_id = active->source_id;
+        out->presentation_id = active->presentation_id;
         out->info = b.scene->data().info;
         out->source_pts = p.source.pts;
         out->source_dts = p.source.dts;
@@ -504,7 +509,7 @@ DecoderSession::create(DecoderSessionConfig config, std::optional<DecoderTables>
         return {Status::invalid_argument, nullptr};
     if (config.intent != DecoderIntent::inspect && config.intent != DecoderIntent::base_audio &&
         config.intent != DecoderIntent::complete_scene) return {Status::invalid_argument, nullptr};
-    if (config.source_id != 0) return {Status::unsupported, nullptr};
+    if (config.source_id >= 8) return {Status::unsupported, nullptr};
     if (config.clip_gain != JocClipGainInterpretation::encoded_downmix &&
         config.clip_gain != JocClipGainInterpretation::etsi_103420) return {Status::unsupported, nullptr};
     try {

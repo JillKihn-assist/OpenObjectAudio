@@ -157,9 +157,9 @@ create/receive 的输出 handle 指针必须有效，调用一开始将 `*out` �
 
 `ooa_decoder_config` 的最小字段：结构长度、codec/profile 或自动识别意图、输入模式、decode intent、presentation selector、语法/兼容策略、增益策略、资源限制和初始 epoch。默认采用严格语法；兼容规则使用命名策略和版本。默认的实际资源上限作为能力结果返回，输入可提出更小的上限。
 
-presentation selector 在创建时指定 `default` 或 `source_id`。首个 E-AC-3 适配器以原生 independent substream ID 表达 source_id，default 选择 Programme 1（ID 0）；输出只包含该节目及其全部适用 dependent substreams。默认选择依据 [ETSI TS 102 366 E.2.8.3–E.2.8.4](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf)。
+presentation selector 在创建时指定 `default` 或 `source_id`。首个 E-AC-3 适配器以原生 independent substream ID 表达 source_id，default 选择 Programme 1（ID 0）；当前选择范围为 ID 0…7，输出包含该节目及至多一个 ID 0 dependent。默认选择依据 [ETSI TS 102 366 E.2.8.3–E.2.8.4](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf)。
 
-适配器能力声明可选择的范围。实现仅支持默认节目的 profile 对其他选择返回 UNSUPPORTED；已完成节目目录或完整 AU 分组确认所选节目不存在时，以同一状态及 `presentation_not_found` 原因拒绝。目录仍需数据时返回 NEED_INPUT，EOF 时作最终判定。公共 PresentationId 和原生选择值同时出现在 pending 配置与帧描述中。切换选择在首版通过重建 decoder、新 epoch 和必要 preroll 完成。
+适配器能力声明可选择的范围。超出选择范围时返回 UNSUPPORTED；已完成节目目录或完整 AU 分组确认所选节目不存在时，以同一状态及 `presentation_not_found` 原因拒绝。目录仍需数据时返回 NEED_INPUT，EOF 时作最终判定。公共 PresentationId 为原生选择值加一，两者同时出现在 pending 配置与帧描述中。切换选择在首版通过重建 decoder、新 epoch 和必要 preroll 完成。
 
 输入模式在创建时固定：
 

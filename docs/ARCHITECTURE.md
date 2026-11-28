@@ -115,7 +115,7 @@ IAMF v2.0.0 的模型包含 channel、scene、object audio elements，解码、�
 
 重构对象代表码流中的重构音频实体。编码器可能做过分组、合并或有损编码；原作者 stem 身份仅在素材显式提供且映射得到保留时成立。
 
-首个 E-AC-3 选择器支持 default 与所声明范围内的 independent substream ID，每个 session 交付一个已选节目及其适用 dependent substreams。default 指向 Programme 1；不可用或超出实现范围的选择有明确错误。动态选择通过新 session/epoch 与 preroll 完成。具体规则见 [API_DESIGN.md](API_DESIGN.md)。
+首个 E-AC-3 选择器支持 default 与原生 independent substream ID 0…7，每个 session 交付一个已选节目及其至多一个 ID 0 dependent。default 指向 Programme 1；不可用或超出实现范围的选择有明确错误。动态选择通过新 session/epoch 与 preroll 完成。具体规则见 [API_DESIGN.md](API_DESIGN.md)。
 
 ### 4.1 三类元素
 

@@ -39,7 +39,15 @@
 
  // Start of flushable fields.
  // frame_type must be the flushable field, or the offset changed in ac3_decode_flush().
-@@ -187,9 +192,8 @@
+@@ -122,7 +127,6 @@
+     int lfe_mix_level_exists;               ///< indicates if lfemixlevcod is specified (lfemixlevcode)
+     int lfe_mix_level;                      ///< LFE mix level index                    (lfemixlevcod)
+     int eac3;                               ///< indicates if current frame is E-AC-3
+-    int eac3_subsbtreamid_found;            ///< bitstream has E-AC-3 additional substream(s)
+     int eac3_extension_type_a;              ///< bitstream has E-AC-3 extension type A enabled frame(s)
+     int dolby_surround_mode;                ///< dolby surround mode                    (dsurmod)
+     int dolby_surround_ex_mode;             ///< dolby surround ex mode                 (dsurexmod)
+@@ -187,9 +191,8 @@
      int fbw_channels;                           ///< number of full-bandwidth channels
      int channels;                               ///< number of total channels
      int lfe_ch;                                 ///< index of LFE channel
@@ -50,7 +58,7 @@
      int out_channels;                           ///< number of output channels
      int prev_bit_rate;                          ///< stream bit rate, in bits-per-second for previous frame
  ///@}
-@@ -239,7 +243,7 @@
+@@ -239,7 +242,7 @@
 
  ///@name Zero-mantissa dithering
      int dither_flag[AC3_MAX_CHANNELS];      ///< dither flags                           (dithflg)
@@ -59,7 +67,7 @@
  ///@}
 
  ///@name IMDCT
-@@ -260,6 +264,11 @@
+@@ -260,6 +263,11 @@
  ///@}
  } AC3DecodeContext;
 
@@ -71,7 +79,7 @@
  struct AC3HeaderInfo;
 
  /**
-@@ -272,7 +281,7 @@
+@@ -272,7 +280,7 @@
   * Decode mantissas in a single channel for the entire frame.
   * This is used when AHT mode is enabled.
   */
@@ -792,7 +800,7 @@
  #include "ac3_parser_internal.h"
  #include "aac_ac3_parser.h"
  #include "get_bits.h"
-@@ -127,7 +128,7 @@
+@@ -127,11 +128,12 @@
      return 0;
  }
 
@@ -801,7 +809,13 @@
  {
      if (hdr->frame_type == EAC3_FRAME_TYPE_RESERVED)
          return AC3_PARSE_ERROR_FRAME_TYPE;
-@@ -148,14 +149,14 @@
+-    if (hdr->substreamid)
++    /* OOA submits one preselected independent programme per decoder context. */
++    if (hdr->substreamid && (!strict || hdr->frame_type != EAC3_FRAME_TYPE_INDEPENDENT))
+         return AC3_PARSE_ERROR_FRAME_TYPE;
+
+     skip_bits(gbc, 5); // skip bitstream id
+@@ -148,14 +150,14 @@
      if (hdr->frame_type == EAC3_FRAME_TYPE_DEPENDENT) {
          hdr->channel_map_present = get_bits1(gbc);
          if (hdr->channel_map_present) {
@@ -820,7 +834,7 @@
                  return AC3_PARSE_ERROR_CHANNEL_MAP;
              }
              hdr->channel_map = channel_map;
-@@ -273,6 +274,8 @@
+@@ -273,6 +275,8 @@
                  skip_bits(gbc, 7);
                  hdr->eac3_extension_type_a = get_bits1(gbc);
                  if (hdr->eac3_extension_type_a) {
@@ -829,7 +843,7 @@
                      hdr->complexity_index_type_a = get_bits(gbc, 8);
                      i++;
                  }
-@@ -285,7 +288,7 @@
+@@ -285,7 +289,7 @@
      return 0;
  }
 
@@ -838,7 +852,7 @@
  {
      int frame_size_code;
 
-@@ -382,7 +385,7 @@
+@@ -382,7 +386,7 @@
                          (hdr->num_blocks * 256);
          hdr->channels = ff_ac3_channels_tab[hdr->channel_mode] + hdr->lfe_on;
 
@@ -847,7 +861,7 @@
          if (ret < 0)
              return ret;
      }
-@@ -390,7 +393,72 @@
+@@ -390,7 +394,72 @@
      if (hdr->lfe_on)
          hdr->channel_layout |= AV_CH_LOW_FREQUENCY;
 
@@ -976,7 +990,26 @@
  }
 
  static int ff_eac3_parse_header(AC3DecodeContext *s, const AC3HeaderInfo *hdr)
-@@ -332,7 +335,8 @@
+@@ -301,18 +304,6 @@
+         return AC3_PARSE_ERROR_FRAME_TYPE;
+     }
+
+-    /* The substream id indicates which substream this frame belongs to. each
+-       independent stream has its own substream id, and the dependent streams
+-       associated to an independent stream have matching substream id's. */
+-    if (s->substreamid) {
+-        /* only decode substream with id=0. skip any additional substreams. */
+-        if (!s->eac3_subsbtreamid_found) {
+-            s->eac3_subsbtreamid_found = 1;
+-            avpriv_request_sample(s->avctx, "Additional substreams");
+-        }
+-        return AC3_PARSE_ERROR_FRAME_TYPE;
+-    }
+-
+     if (s->bit_alloc_params.sr_code == EAC3_SR_CODE_REDUCED) {
+         /* The E-AC-3 specification does not tell how to handle reduced sample
+            rates in bit allocation.  The best assumption would be that it is
+@@ -332,7 +323,8 @@
              s->level_gain[i] = powf(2.0f,
                  (float)(s->target_level - s->dialog_normalization[i])/6.0f);
          }

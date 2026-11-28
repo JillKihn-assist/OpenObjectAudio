@@ -112,6 +112,14 @@ Linux 验证在禁止联网的运行容器内完成，源目录只读；依赖�
 
 [安装消费工程](../tests/installed/README.md)复用现有 C 与 ctypes 行为测试。[基础工作流](../.github/workflows/core.yml)在 Ubuntu x64、Ubuntu arm64 和 macOS 标签上构建默认核心、执行测试、迁移安装目录后运行 SDK 消费测试。工作流中的命令已在本地 macOS arm64 和 Linux arm64 实际通过；云端 Actions 和 Linux x64 尚未运行。Linux sanitizer、其他架构、Windows 和跨平台内存趋势继续独立验证。
 
+## 独立节目选择验证
+
+E-AC-3 后端的自写八节目 AU 使用可辨识的直写 mantissa 信号。默认 ID 0 与显式 ID 0、1、7 的 PCM 分别同对应单节目信号逐样本一致；私有 FFmpeg 观察器另覆盖 ID 1…7 连续三组的音频与原始身份。所选 dependent 的声道替换、增益和连续 overlap，与独立节目对照验证。未选节目改变声道配置、增加合法 dependent 或出现坏 CRC 时，所选结果保持一致；结构错误与所选音频错误分别触发相应诊断。
+
+会话测试覆盖分块及混合字节序、负 PTS/DTS 和组间时标跳变、配置确认、EOF、reset，以及所选 JOC/OAMD/type-A 元数据与滤波尾部的归属。固定后端的 dither 以原始编码字节初始化；跨节目隔离测试保持所选 ID 和字节不变，替换未选节目后比较 PCM 与元数据。安装后的 C11 消费者验证非零节目解码和旧配置前缀默认选择 ID 0。
+
+2026-11-28，macOS arm64 Release、ASan/UBSan 与 Linux arm64 Release 的完整构建各通过 30 项 CTest，各安装 SDK 通过 2 项 C11／ctypes 消费测试。上述五份真实素材在新 macOS SDK 中以默认 ID 0、`ooa-room-v1`、5.1.4 渲染，WAVE 文件与节目选择改动前的冻结 SDK 输出逐字节相同。多节目功能的输入来自自写合成素材，真实多节目编码兼容仍需扩展语料。
+
 ## 离线manifest工具
 
 `tools/corpus_manifest.py`仅读取本地文件，使用Python标准库逐块计算SHA-256。`record`生成单资产manifest，多个记录可合并到同一`assets`数组；`verify`核对必需追溯字段、实际长度与哈希。许可文本和授权判断由登记者提供；`matched`仅表示文件身份一致。

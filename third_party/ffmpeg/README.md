@@ -4,6 +4,8 @@
 
 `eac3-observer.patch` 复用 AC-3/E-AC-3 已有语法解析，在 skip/aux 边界交付精确位范围。`ooa_eac3.h` 定义同步借用的回调、packet 坐标与错误处理。调用方在整个解码事务成功后提交数据，并在失败时丢弃候选。
 
+OOA 适配器从完整访问单元选定一个 independent 节目。每个观察器解码上下文只接收该节目的原始同步帧。私有 BSI 接口和观察器解码接受 independent ID 0…7；每组可带一个 ID 为 0 的 dependent，归属由它紧随的 independent 确定。观察事件保留原始子流 ID。普通 FFmpeg 解码入口沿用上游的 ID 0 规则。启用 `cons_noisegen` 时，FFmpeg 使用原始同步帧字节生成噪声种子，子流 ID 与 CRC 也参与计算。
+
 补丁在同一音频组的各个已解码同步帧中读取 FFmpeg 解析出的 `eac3_extension_type_a`。任一 E-AC-3 子流置位时，组输出的 codec profile 为 `AV_PROFILE_EAC3_DDP_ATMOS`。每组独立计算，AC-3 核心帧自身贡献零。此标记描述码流声明。JOC、OAMD 及场景重构由各自的处理结果报告。
 
 ## 构建

@@ -29,7 +29,9 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 
 ## 状态推进
 
-当前 `ooa_decoder_config.presentation_source_id` 只接受 `0`，选择独立节目 ID 0；非零值返回 `OOA_UNSUPPORTED`。所选节目支持至多一个 dependent 子流。额外独立节目、多个 dependent 及 converted-from-AC-3 类型由解码阶段报告不支持。分帧器能识别的拓扑范围见[载体文档](formats/eac3-joc.md)，解码与渲染范围见[支持矩阵](SUPPORT.md)。
+`ooa_decoder_config.presentation_source_id` 接受原生独立节目 ID `0…7`，默认选择 `0`。每个 session 解码一个节目及其至多一个 ID 0 dependent。pending 配置和帧中的 `presentation_source_id` 保留原生 ID，`presentation_id` 为 `presentation_source_id + 1`。reset 保留选择；切换节目通过新 session 和 epoch 完成。
+
+超出 `0…7` 的选择在创建时返回 `OOA_UNSUPPORTED`。完整 AU 确认所选节目缺席时，诊断位于 `OOA_STAGE_BASE`，后端原因是 `presentation_not_found`。所选节目含多个 dependent 或 converted-from-AC-3 类型时按实际拓扑报告不支持。整个 AU 先验证帧边界与分组结构；音频语法、CRC、JOC 和 OAMD 仅处理所选节目，未选节目的合法额外 dependent 保留为跳过内容。分组规则见[载体文档](formats/eac3-joc.md)，解码与渲染范围见[支持矩阵](SUPPORT.md)。
 
 1. 以 `ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api)` 获取表。检查返回状态、字段完整写入长度和所需函数指针。
 2. 清零配置并填写 `struct_size`，选择 `OOA_INSPECT`、`OOA_BASE_AUDIO` 或 `OOA_COMPLETE_SCENE`，设置初始 epoch。意图区分结构检查、基础声道 PCM 和完整原生场景。
@@ -44,7 +46,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 
 帧拥有 PCM 与元数据。receive 返回一个引用，`frame_retain` / `frame_release` 管理生命周期。getter 中的指针在该帧至少保留一个引用期间有效，decoder reset 或销毁保持已交付帧的内容。单个 decoder 或 renderer 的可变操作在工作线程串行执行。当前 `OOA_CAP_REALTIME` 为 false，设备回调消费宿主提前准备的 PCM。
 
-源样本索引、媒体 PTS/DTS 和字节位置分开表示。PTS 使用整数 tick 与有理时间基，滤波输出的媒体起点按精确采样偏移换算。`source_pts` 与 `dts` 保留所属 AU 内最近一次显式提供的原始时标。字节流模式可在同一 AU 内的各主时间组更新时标。后续组的媒体 PTS 按样本数外推。`codec_valid` 分别标识两端是否已知，`filter_tail`、delay 和 tail 长度保留算法贡献。宿主应先渲染所有维持历史所需的帧，再将 codec、容器及 seek 范围求交。
+源样本索引、媒体 PTS/DTS 和字节位置分开表示。PTS 使用整数 tick 与有理时间基，滤波输出的媒体起点按精确采样偏移换算。`source_pts` 与 `dts` 保留所属 AU 内最近一次显式提供的原始时标。字节流模式可在同一 AU 内的各主时间组更新时标。每组时标锚定独立 ID 0 的起点，组内所选节目的字节位置保留为来源位置；选择非零节目时沿用该时间组的 PTS/DTS。后续组的媒体 PTS 按样本数外推。`codec_valid` 分别标识两端是否已知，`filter_tail`、delay 和 tail 长度保留算法贡献。宿主应先渲染所有维持历史所需的帧，再将 codec、容器及 seek 范围求交。
 
 `renderer_process` 每次消费一个完整不可变帧，把平面 float32 写入调用方的声道指针与 stride。容量不足时返回所需帧数并保持 renderer 状态。输出顺序通过 `renderer_speaker` 查询，与创建配置一致。输出布局按扬声器身份和几何匹配；8 路与 10 路分别可能代表不同空间布局。
 
@@ -86,7 +88,7 @@ ooa render input.mkv --stream 2 --target 5.1.4 --native-profile ooa-room-v1 --ou
 
 输入记录中的 `initial_padding` 保留解复用器的原始头字段。packet 记录中的 `skip_samples` 和 `discard_padding` 使用实际 PCM 样本单位；当前固定 MOV 解复用器为顺序读取的 AC-3/E-AC-3 交付编辑列表的 leading 值时，以媒体 tick 计数，消费端按所选轨的时间基和采样率换算。其他已交付的样本单位保持原值。
 
-容器的流索引和 E-AC-3 音轨内部的独立节目 ID 各有含义。`--stream` 只选择容器音轨；当前 C API 的 `presentation_source_id` 仍只接受 `0`。
+容器的流索引和 E-AC-3 音轨内部的独立节目 ID 各有含义。`--stream` 只选择容器音轨；文件 CLI 在该轨内采用默认节目 ID 0。C API 宿主通过 `presentation_source_id` 选择轨内 ID `0…7`。
 
 音频输出配有 `FILE.wav.jsonl`，记录输入包、原生与有效属性、信号和扬声器身份、配置、源时间与实际导出切片。配置记录在确认成功后写入，epoch 与该配置的帧一致。配置变化产生带 config ID 的后续 WAVE。标准 WAVE mask 无法完整表达的输出通过 sidecar 保留身份与顺序。
 

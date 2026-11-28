@@ -30,7 +30,7 @@ struct DecoderSessionConfig {
     DecoderInputMode input_mode{DecoderInputMode::access_unit};
     DecoderIntent intent{DecoderIntent::base_audio};
     std::uint64_t initial_epoch{};
-    unsigned source_id{}; // Programme 1 has independent substream ID zero.
+    unsigned source_id{}; // Native independent substream ID, 0–7. The presentation ID is source_id + 1.
     JocClipGainInterpretation clip_gain{JocClipGainInterpretation::encoded_downmix};
 };
 struct DecoderTables {

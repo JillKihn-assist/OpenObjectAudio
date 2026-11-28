@@ -104,11 +104,15 @@ static void test_native_profiles(void) {
     CHECK(api.renderer_create(&cfg, &renderer) == OOA_ABI_MISMATCH && !renderer);
 }
 
+static void read_fixture(const char* fixture, unsigned char* data, size_t size) {
+    FILE* file = fopen(fixture, "rb");
+    CHECK(file && fread(data, 1, size, file) == size && fgetc(file) == EOF);
+    fclose(file);
+}
+
 static void test_decoder(const char* fixture) {
     unsigned char data[128];
-    FILE* file = fopen(fixture, "rb");
-    CHECK(file && fread(data, 1, sizeof(data), file) == sizeof(data));
-    fclose(file);
+    read_fixture(fixture, data, sizeof(data));
     ooa_decoder_config config = INIT(ooa_decoder_config);
     config.intent = OOA_BASE_AUDIO;
     config.epoch = 15;
@@ -185,6 +189,79 @@ static void test_decoder(const char* fixture) {
         api.renderer_destroy(r);
     }
     api.frame_release(frame);
+}
+
+static void test_programme_selection(const char* mono, const char* room) {
+    if (!supports(OOA_CAP_DECODE))
+        return;
+
+    enum { core_bytes = 128, room_bytes = 432, source_offset = 1903 };
+    unsigned char data[core_bytes + room_bytes];
+    read_fixture(mono, data, core_bytes);
+    unsigned char* second = data + core_bytes;
+    read_fixture(room, second, room_bytes);
+    /* Author the second syncframe as independent ID 1, including its CRC. */
+    second[2] = (unsigned char)((second[2] & ~0x38u) | 0x08u);
+    uint16_t crc = 0;
+    for (size_t i = 2; i < room_bytes - 2; ++i) {
+        crc ^= (uint16_t)(second[i] << 8);
+        for (int bit = 0; bit < 8; ++bit)
+            crc = (uint16_t)((crc << 1) ^ ((crc & 0x8000) ? 0x8005 : 0));
+    }
+    second[room_bytes - 2] = (unsigned char)(crc >> 8);
+    second[room_bytes - 1] = (unsigned char)crc;
+
+    for (uint32_t source = 0; source < 2; ++source) {
+        ooa_decoder_config config = INIT(ooa_decoder_config);
+        config.intent = OOA_BASE_AUDIO;
+        config.presentation_source_id = 1;
+        if (!source)
+            config.struct_size = offsetof(ooa_decoder_config, presentation_source_id);
+        ooa_decoder* decoder = NULL;
+        CHECK(api.decoder_create(&config, &decoder) == OOA_OK && decoder);
+
+        ooa_input input = INIT(ooa_input);
+        input.bytes = data;
+        input.byte_count = sizeof(data);
+        input.offset_known = 1;
+        input.source_byte_offset = source_offset;
+        input.pts = (ooa_time){-431, {1, 48000}, 1, 0};
+        input.dts = (ooa_time){-509, {1, 48000}, 1, 0};
+        uint64_t consumed = 0;
+        CHECK(api.decoder_push(decoder, &input, &consumed) == OOA_OK && consumed == sizeof(data));
+        CHECK(api.decoder_finish(decoder) == OOA_OK);
+        ooa_frame* frame = NULL;
+        CHECK(api.decoder_receive(decoder, &frame) == OOA_CONFIG_CHANGED && !frame);
+
+        const uint64_t selected_offset = source_offset + source * core_bytes;
+        const uint32_t channels = source ? 5 : 1;
+        ooa_stream_config pending = INIT(ooa_stream_config);
+        CHECK(api.decoder_pending_config(decoder, &pending) == OOA_OK &&
+              pending.presentation_source_id == source && pending.presentation_id == source + 1 &&
+              pending.source_byte_offset == selected_offset && pending.speakers.count == channels &&
+              pending.pts.valid && pending.pts.ticks == -431);
+        CHECK(api.decoder_accept_config(decoder, pending.config_id, 0) == OOA_OK);
+        CHECK(api.decoder_receive(decoder, &frame) == OOA_OK && frame);
+        ooa_frame_info info = INIT(ooa_frame_info);
+        CHECK(api.frame_info(frame, &info) == OOA_OK && info.presentation_source_id == source &&
+              info.presentation_id == source + 1 && info.config_id == pending.config_id &&
+              info.source_byte_offset == selected_offset && info.signal_count == channels &&
+              info.sample_count == 1536 && info.source_pts.valid && info.source_pts.ticks == -431 &&
+              info.dts.valid && info.dts.ticks == -509);
+
+        int nonzero = 0;
+        for (uint32_t ch = 0; ch < channels; ++ch) {
+            ooa_signal_view signal = INIT(ooa_signal_view);
+            CHECK(api.frame_signal(frame, ch, &signal) == OOA_OK && signal.samples &&
+                  signal.sample_count == info.sample_count && signal.sample_stride == 1);
+            for (uint32_t i = 0; i < signal.sample_count; ++i)
+                nonzero |= signal.samples[i] != 0;
+        }
+        CHECK(nonzero);
+        api.frame_release(frame);
+        CHECK(api.decoder_receive(decoder, &frame) == OOA_END && !frame);
+        api.decoder_destroy(decoder);
+    }
 }
 
 static void layout_case(uint32_t preset, uint32_t channels) {
@@ -324,10 +401,11 @@ static void test_motion(void) {
 }
 
 int main(int argc, char** argv) {
-    CHECK(argc == 2 && ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api) == OOA_OK);
+    CHECK(argc == 3 && ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api) == OOA_OK);
     test_prefix();
     test_native_profiles();
     test_decoder(argv[1]);
+    test_programme_selection(argv[1], argv[2]);
     test_motion();
     if (supports(OOA_CAP_SCENE_RENDER)) {
         layout_case(OOA_STEREO, 2);

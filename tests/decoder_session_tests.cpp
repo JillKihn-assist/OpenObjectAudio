@@ -27,8 +27,13 @@ Bytes repeat(const Bytes& a, int count) {
     for (int i = 0; i < count; ++i) out.insert(out.end(), a.begin(), a.end());
     return out;
 }
-std::unique_ptr<DecoderSession> create(DecoderInputMode mode = DecoderInputMode::access_unit) {
-    auto [status, decoder] = DecoderSession::create({mode, DecoderIntent::base_audio, 2});
+Bytes independent_id(Bytes frame, unsigned id) {
+    eac3_fixture::write(frame, 18, 3, id);
+    eac3_fixture::update_crc(frame);
+    return frame;
+}
+std::unique_ptr<DecoderSession> create(DecoderInputMode mode = DecoderInputMode::access_unit, unsigned source = 0) {
+    auto [status, decoder] = DecoderSession::create({mode, DecoderIntent::base_audio, 2, source});
     CHECK(status == Status::ok && decoder);
     return std::move(decoder);
 }
@@ -94,24 +99,103 @@ void short_groups() {
 }
 
 void short_group_timestamps() {
-    const auto bytes = eac3_fixture::mono_frame(2, false, false).bytes;
-    const auto group = std::span(bytes);
-    auto d = create(DecoderInputMode::byte_stream);
-    CHECK(d->push({group, 2, 100, DecoderTime{100, 1, 48000}, DecoderTime{95, 1, 48000}}).consumed_bytes == group.size());
-    // The second packet resets the media clock inside the AU, starting with a fragmented header.
-    CHECK(d->push({group.first(1), 2, {}, DecoderTime{-23, 1, 48000}, DecoderTime{-28, 1, 48000}}).consumed_bytes == 1);
-    CHECK(d->push({group.subspan(1), 2}).consumed_bytes == group.size() - 1);
-    CHECK(d->push({group, 2}).consumed_bytes == group.size());
-    CHECK(d->finish() == Status::ok && d->accept_config(config(*d).config_id, 2) == Status::ok);
-    for (unsigned i = 0; i < 3; ++i) {
-        auto out = d->receive().frame;
-        CHECK(out && out->base->access_unit == 0 && out->base->source_byte_offset == 100 + i * group.size());
-        CHECK(out->info.start_sample == i * 512 && out->media_time &&
-              out->media_time->ticks == (i == 0 ? 100 : i == 1 ? -23 : 489));
-        CHECK(out->source_pts && out->source_pts->ticks == (i == 0 ? 100 : -23));
-        CHECK(out->source_dts && out->source_dts->ticks == (i == 0 ? 95 : -28));
+    const std::array<std::optional<std::uint8_t>, 1> later_gain{};
+    const auto primary = eac3_fixture::channel_frame(2, false, 6000, false, {}, {}, {.later_dynrng = later_gain});
+    const auto secondary = independent_id(eac3_fixture::mono_frame(2, true, true).bytes, 1);
+    constexpr std::uint64_t start_byte = 100;
+    for (bool swapped : {false, true}) {
+        auto bytes = chain(primary, secondary);
+        if (swapped)
+            for (std::size_t i = 0; i < bytes.size(); i += 2) std::swap(bytes[i], bytes[i + 1]);
+        const auto group = std::span(bytes);
+        auto d = create(DecoderInputMode::byte_stream, 1);
+        CHECK(d->push({group.first(primary.size()), 2, start_byte, DecoderTime{-800, 1, 48000},
+                       DecoderTime{-810, 1, 48000}}).consumed_bytes == primary.size());
+        const auto selected = group.subspan(primary.size());
+        CHECK(d->push({selected, 2, {}, DecoderTime{88, 1, 48000}}).status == Status::invalid_argument);
+        CHECK(d->push({selected, 2}).consumed_bytes == selected.size());
+        // A fragmented ID 0 header carries the new clock anchor inside this AU.
+        CHECK(d->push({group.first(1), 2, {}, DecoderTime{-23, 1, 48000},
+                       DecoderTime{-28, 1, 48000}}).consumed_bytes == 1);
+        for (std::size_t pos = 1; pos < group.size();) {
+            const auto piece = group.subspan(pos, std::min<std::size_t>(17, group.size() - pos));
+            const auto pushed = d->push({piece, 2});
+            CHECK(pushed.status == Status::ok && pushed.consumed_bytes == piece.size());
+            pos += pushed.consumed_bytes;
+        }
+        CHECK(d->push({group, 2}).consumed_bytes == group.size());
+        CHECK(d->receive().status == Status::need_input);
+        CHECK(d->finish() == Status::ok);
+        const auto& pending = config(*d);
+        CHECK(pending.source_id == 1 && pending.presentation_id == 2 && pending.signal_count == 1);
+        CHECK(pending.byte_offset == start_byte + primary.size() && pending.media_time &&
+              pending.media_time->ticks == -800);
+        CHECK(d->accept_config(pending.config_id, 2) == Status::ok);
+        constexpr std::array media_ticks{-800, -23, 489};
+        for (unsigned i = 0; i < media_ticks.size(); ++i) {
+            const auto out = d->receive().frame;
+            const auto selected_offset = start_byte + i * group.size() + primary.size();
+            CHECK(out && out->source_id == 1 && out->presentation_id == 2 && out->base->access_unit == 0);
+            CHECK(out->base->source_byte_offset == selected_offset && out->base->metadata_owner_byte_offset == selected_offset);
+            CHECK(out->info.start_sample == i * 512 && out->info.sample_count == 512 && out->media_time &&
+                  out->media_time->ticks == media_ticks[i] && out->media_time->den == 48000);
+            CHECK(out->source_pts && out->source_pts->ticks == (i == 0 ? -800 : -23));
+            CHECK(out->source_dts && out->source_dts->ticks == (i == 0 ? -810 : -28));
+            for (const auto& blob : out->base->scene->data().blobs)
+                CHECK(blob.source_byte_offset == selected_offset && blob.word_swapped == swapped);
+            CHECK(!out->base->scene->data().blobs.empty());
+        }
+        CHECK(d->receive().status == Status::end);
     }
-    CHECK(d->receive().status == Status::end);
+}
+
+void programme_lifecycle() {
+    const auto mono = eac3_fixture::channel_frame(1, false, 6000);
+    const auto stereo = eac3_fixture::channel_frame(2, false, 14000);
+    std::array sessions{create(), create(DecoderInputMode::access_unit, 1)};
+    FfmpegEac3Decoder first_reference({}, 2), second_reference({}, 2);
+    const std::array reference{&first_reference, &second_reference};
+    std::array<std::uint64_t, 2> epoch{2, 2}, config_id{};
+    std::uint64_t origin = 640;
+    for (unsigned au = 0; au < 3; ++au) {
+        const auto& primary = au == 0 ? mono : stereo;
+        const auto& secondary = au == 2 ? mono : stereo;
+        const auto group = chain(primary, independent_id(secondary, 1));
+        const auto bytes = repeat(group, 6);
+        for (unsigned source = 0; source < sessions.size(); ++source) {
+            CHECK(sessions[source]->push({bytes, epoch[source], origin}).consumed_bytes == bytes.size());
+            if (au == 2) CHECK(sessions[source]->finish() == Status::ok);
+        }
+        for (unsigned source = 0; source < sessions.size(); ++source) {
+            auto& session = *sessions[source];
+            const auto& original = source ? secondary : primary;
+            const auto selected_offset = origin + (source ? primary.size() : 0);
+            if (au == 0 || au == source + 1) {
+                const auto& pending = config(session);
+                CHECK(pending.source_id == source && pending.presentation_id == source + 1);
+                CHECK(pending.byte_offset == selected_offset && pending.start_sample == 1536 * au);
+                CHECK(pending.config_id > config_id[source]);
+                config_id[source] = pending.config_id;
+                if (au > 0) {
+                    CHECK(session.accept_config(config_id[source], epoch[source]) == Status::invalid_argument);
+                    ++epoch[source];
+                    reference[source]->reset(epoch[source], 1536 * au);
+                }
+                CHECK(session.accept_config(config_id[source], epoch[source]) == Status::ok);
+            }
+            const auto expected = reference[source]->decode(repeat(original, 6), au, selected_offset);
+            CHECK(expected && expected.frames.size() == 6);
+            for (unsigned i = 0; i < expected.frames.size(); ++i) {
+                const auto out = session.receive().frame;
+                CHECK(out && out->source_id == source && out->presentation_id == source + 1);
+                CHECK(out->base->source_byte_offset == selected_offset + i * group.size() && out->base->access_unit == au);
+                CHECK(out->config_id == config_id[source] && out->info.epoch == epoch[source]);
+                expect_pcm(expected.frames[i], *out);
+            }
+            CHECK(session.receive().status == (au == 2 ? Status::end : Status::need_input));
+        }
+        origin += bytes.size();
+    }
 }
 
 void byte_boundaries() {
@@ -194,22 +278,24 @@ void ac3_with_extension() {
 
 void errors_and_epochs() {
     const auto a = eac3_fixture::mono_frame(6, false, false).bytes;
-    auto multi = a;
-    eac3_fixture::write(multi, 18, 3, 1); // Programme two.
-    eac3_fixture::update_crc(multi);
-    auto d = create();
-    auto units = chain(a, multi);
-    CHECK(d->push({units, 2, 90}).consumed_bytes == units.size());
-    CHECK(d->receive().status == Status::unsupported);
-    CHECK(d->diagnostic().backend && d->diagnostic().byte_offset == 90 + a.size());
-    CHECK(d->diagnostic().backend->detail == static_cast<int>(Eac3SubstreamIssue::additional_independent));
+    const auto two_programmes = chain(a, independent_id(a, 1));
+    auto d = create(DecoderInputMode::access_unit, 1);
+    CHECK(d->push({a, 2, 90}).consumed_bytes == a.size());
+    CHECK(d->receive().status == Status::unsupported && !d->pending_config());
+    CHECK(d->diagnostic().stage == DecoderStage::base && d->diagnostic().backend &&
+          d->diagnostic().access_unit == 0 && d->diagnostic().sample == 0);
+    CHECK(d->diagnostic().backend->detail == static_cast<int>(Eac3SubstreamIssue::presentation_not_found));
     CHECK(d->receive().status == Status::invalid_state && d->finish() == Status::invalid_state);
     CHECK(d->reset(3) == Status::ok);
     CHECK(d->push({a, 3, std::numeric_limits<std::uint64_t>::max()}).status == Status::invalid_argument);
-    CHECK(d->push({a, 3, {}, DecoderTime{std::numeric_limits<std::int64_t>::max(), 1, 48000}}).status == Status::ok);
-    CHECK(d->accept_config(config(*d).config_id, 3) == Status::ok);
-    CHECK(d->receive().frame->media_time->ticks == std::numeric_limits<std::int64_t>::max());
-    CHECK(d->push({a, 3}).status == Status::ok && d->receive().status == Status::limit_exceeded);
+    CHECK(d->push({two_programmes, 3, {}, DecoderTime{std::numeric_limits<std::int64_t>::max(), 1, 48000}}).status == Status::ok);
+    const auto& recovered = config(*d);
+    CHECK(recovered.source_id == 1 && recovered.presentation_id == 2 && recovered.start_sample == 0);
+    CHECK(d->accept_config(recovered.config_id, 3) == Status::ok);
+    const auto first = d->receive().frame;
+    CHECK(first && first->source_id == 1 && first->info.epoch == 3 && first->info.start_sample == 0);
+    CHECK(first->media_time && first->media_time->ticks == std::numeric_limits<std::int64_t>::max());
+    CHECK(d->push({two_programmes, 3}).status == Status::ok && d->receive().status == Status::limit_exceeded);
     CHECK(d->diagnostic().stage == DecoderStage::timeline);
     d = create(DecoderInputMode::byte_stream);
     const auto bytes = std::span(a);
@@ -229,7 +315,8 @@ void errors_and_epochs() {
     auto failure = d->push({bad, 5, 122});
     CHECK(failure.status == Status::corrupt && failure.consumed_bytes == 6);
     CHECK(d->diagnostic().byte_offset == 122);
-    CHECK(DecoderSession::create({.source_id = 1}).first == Status::unsupported);
+    CHECK(DecoderSession::create({.source_id = 7}).first == Status::ok);
+    CHECK(DecoderSession::create({.source_id = 8}).first == Status::unsupported);
 }
 
 void backend_continuity() {
@@ -441,6 +528,106 @@ void inspect_source_epoch_and_storage() {
     check_payload(joc, hex_bytes("008800020202b80a80"));
 }
 
+void selected_scene_programme() {
+    std::ifstream fixture(OOA_TEST_PROGRAMME_SCENE_PATH, std::ios::binary);
+    CHECK(fixture);
+    const auto room = independent_id(Bytes{std::istreambuf_iterator<char>(fixture), {}}, 1);
+    const auto ac3 = eac3_fixture::ac3_mono();
+    const auto paired = eac3_fixture::mono_with_joc_oamd();
+    const auto ac3_and_room = chain(ac3, room);
+    const auto paired_and_room = chain(paired, room);
+    constexpr std::uint64_t origin = 513;
+    const auto inspect_programme = [&](const Bytes& bytes, unsigned source) {
+        auto [status, decoder] = DecoderSession::create({.intent = DecoderIntent::inspect, .source_id = source}, tables());
+        CHECK(status == Status::ok && decoder->push({bytes, 0, origin}).consumed_bytes == bytes.size());
+        const auto& pending = config(*decoder);
+        CHECK(pending.source_id == source && pending.presentation_id == source + 1);
+        CHECK(decoder->accept_config(pending.config_id, 0) == Status::ok);
+        const auto frame = decoder->receive().frame;
+        CHECK(frame && frame->source_id == source && frame->presentation_id == source + 1 && !frame->bound);
+        return frame;
+    };
+    const auto plain = inspect_programme(ac3_and_room, 0);
+    CHECK(plain->carrier == JocCarrierStatus::missing_both && !plain->base->eac3_extension_type_a);
+    CHECK(!plain->inspect_joc_source && !plain->inspect_oamd_source);
+    const auto tagged = inspect_programme(paired_and_room, 0);
+    CHECK(tagged->carrier == JocCarrierStatus::ok && tagged->base->eac3_extension_type_a);
+    CHECK(tagged->inspect_native && tagged->inspect_parameters);
+    const auto selected = inspect_programme(paired_and_room, 1);
+    CHECK(selected->carrier == JocCarrierStatus::ok && !selected->base->eac3_extension_type_a);
+    CHECK(selected->inspect_native && selected->inspect_parameters && selected->inspect_origin);
+    CHECK(selected->inspect_native->program.slots != tagged->inspect_native->program.slots);
+    CHECK(selected->base->source_byte_offset == origin + paired.size());
+    CHECK(selected->inspect_origin->source_byte_offset == selected->base->source_byte_offset);
+    CHECK(selected->inspect_joc_source && selected->inspect_oamd_source);
+    CHECK(selected->inspect_joc_source->blob().source_byte_offset == selected->base->source_byte_offset);
+    CHECK(selected->inspect_oamd_source->blob().source_byte_offset == selected->base->source_byte_offset);
+
+    const auto independent = independent_id(eac3_fixture::mono_frame(6, false, false).bytes, 1);
+    auto dependent = eac3_fixture::mono_frame(6, false, false, true).bytes;
+    eac3_fixture::put_auxiliary_data(dependent, eac3_fixture::two_slot_emdf);
+    const auto attached = inspect_programme(chain(chain(ac3, independent), dependent), 1);
+    const auto owner_offset = origin + ac3.size() + independent.size();
+    CHECK(attached->base->source_byte_offset == origin + ac3.size() && attached->base->metadata_owner_byte_offset == owner_offset);
+    CHECK(attached->carrier == JocCarrierStatus::ok && attached->inspect_native && attached->inspect_parameters);
+    CHECK(attached->inspect_joc_source && attached->inspect_oamd_source && attached->inspect_origin);
+    CHECK(attached->inspect_joc_source->blob().source_byte_offset == owner_offset && attached->inspect_origin->source_byte_offset == owner_offset);
+    CHECK(attached->inspect_oamd_source->blob().source_byte_offset == owner_offset);
+
+    const std::array packets{std::span(ac3_and_room), std::span(paired_and_room)};
+    const std::array selected_offsets{origin + ac3.size(), origin + paired.size()};
+    std::array<std::unique_ptr<DecoderSession>, 2> decoders;
+    std::uint32_t delay{}, tail{};
+    for (std::size_t i = 0; i < decoders.size(); ++i) {
+        auto [status, decoder] = DecoderSession::create({.intent = DecoderIntent::complete_scene, .source_id = 1}, tables());
+        CHECK(status == Status::ok && decoder->push({packets[i], 0, origin, DecoderTime{-67, 1, 48000}}).status == Status::ok);
+        CHECK(decoder->finish() == Status::ok);
+        const auto& pending = config(*decoder);
+        CHECK(pending.source_id == 1 && pending.presentation_id == 2 && pending.byte_offset == selected_offsets[i]);
+        CHECK(pending.media_time && pending.media_time->ticks == -67 && pending.signal_timing);
+        delay = pending.signal_timing->delay_samples;
+        tail = pending.signal_timing->tail_samples;
+        CHECK(decoder->accept_config(pending.config_id, 0) == Status::ok);
+        decoders[i] = std::move(decoder);
+    }
+    std::uint32_t regular_samples = 0, tail_samples = 0;
+    bool nonzero = false;
+    for (;;) {
+        const std::array results{decoders[0]->receive(), decoders[1]->receive()};
+        CHECK(results[0].status == results[1].status);
+        if (results[0].status == Status::end) break;
+        CHECK(results[0].status == Status::ok);
+        for (std::size_t i = 0; i < results.size(); ++i) {
+            const auto& frame = results[i].frame;
+            CHECK(frame && frame->bound && frame->source_id == 1 && frame->presentation_id == 2 && frame->config_id == 1);
+            CHECK(frame->base->source_byte_offset == selected_offsets[i] && !frame->base->eac3_extension_type_a);
+            CHECK(frame->bound->audio_owner->origin.source_byte_offset == selected_offsets[i]);
+            CHECK(frame->media_time && frame->media_time->ticks == -67 + frame->info.start_sample);
+        }
+        const auto& f = *results[0].frame;
+        const auto& first = *f.bound;
+        const auto& second = *results[1].frame->bound;
+        CHECK(first.audio_owner->native.payload == second.audio_owner->native.payload);
+        CHECK(first.audio.info().filter_tail == second.audio.info().filter_tail);
+        CHECK(first.updates.size() == second.updates.size());
+        for (std::size_t i = 0; i < first.updates.size(); ++i)
+            CHECK(first.updates[i].effective().objects == second.updates[i].effective().objects);
+        for (const auto& slot : first.audio_owner->slots) {
+            const auto signal = first.samples(slot.signal);
+            CHECK(signal.size() == f.info.sample_count && std::ranges::equal(signal, second.samples(slot.signal)));
+            nonzero |= std::ranges::any_of(signal, [](float sample) { return sample != 0; });
+        }
+        if (first.audio.info().filter_tail) {
+            CHECK(f.info.start_sample == 1536 - std::int64_t(delay) + tail_samples);
+            tail_samples += f.info.sample_count;
+        } else {
+            CHECK(f.info.start_sample == -std::int64_t(delay));
+            regular_samples += f.info.sample_count;
+        }
+    }
+    CHECK(regular_samples == 1536 && tail_samples == tail && tail > 0 && nonzero);
+}
+
 void repeated_joc_boundary(std::span<const std::uint8_t> au) {
     auto [status, d] = DecoderSession::create({.intent = DecoderIntent::complete_scene, .initial_epoch = 5}, tables());
     CHECK(status == Status::ok);
@@ -590,6 +777,7 @@ void corpus(const char* path) {
 int main(int argc, char** argv) try {
     short_groups();
     short_group_timestamps();
+    programme_lifecycle();
     byte_boundaries();
     ac3_with_extension();
     errors_and_epochs();
@@ -598,6 +786,7 @@ int main(int argc, char** argv) try {
     strict_scene();
     independent_inspection();
     inspect_source_epoch_and_storage();
+    selected_scene_programme();
     for (int i = 1; i < argc; ++i) corpus(argv[i]);
 #endif
     return 0;

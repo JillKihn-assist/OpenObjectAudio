@@ -1,4 +1,4 @@
-#include "fixtures/ffmpeg/mono_frame.hpp"
+#include "fixtures/ffmpeg/dependent_frame.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -82,11 +82,11 @@ struct Decoder {
 };
 
 void check_events(const Events& events, size_t start, const eac3_fixture::Frame& frame,
-                  int packet_offset = 0, int order = OOA_EAC3_BIG_ENDIAN, int type = 0) {
+                  int packet_offset = 0, int order = OOA_EAC3_BIG_ENDIAN, int type = 0, int substream = 0) {
     auto check_field = [&](const eac3_fixture::Field& field, int kind, int block) {
         const auto& event = events.items.at(start++);
         require(event.syncframe == frame.bytes, "borrowed bytes normalized and copied");
-        require(event.packet_offset == packet_offset && event.stream_type == type && event.substream == 0 &&
+        require(event.packet_offset == packet_offset && event.stream_type == type && event.substream == substream &&
                 event.order == order && event.block == block && event.kind == kind, "region origin");
         require(event.offset == field.offset && event.count == field.count, "field bit range");
         unsigned value = 0;
@@ -159,6 +159,66 @@ void paired_substreams() {
     require(events.items.size() == 5, "all fields across both substreams");
     check_events(events, 0, first);
     check_events(events, 2, dep, static_cast<int>(first.bytes.size()), OOA_EAC3_BIG_ENDIAN, 1);
+}
+
+void selected_independent() {
+    for (int id = 1; id <= 7; ++id) {
+        const auto control = eac3_fixture::mono_frame(2, true, true);
+        auto selected = control;
+        eac3_fixture::write(selected.bytes, 18, 3, id);
+        eac3_fixture::update_crc(selected.bytes);
+        OOAEC3HeaderV1 hdr{};
+        require(ooa_eac3_parse_header_v1(selected.bytes.data(), static_cast<int>(selected.bytes.size()), &hdr) == 0 &&
+                hdr.stream_type == 0 && hdr.substream_id == id, "private BSI preserves independent ID");
+
+        Decoder observed, reference, compatible;
+        Events events;
+        observed.set(&events);
+        require(compatible.decode(selected.bytes) == AVERROR_INVALIDDATA && compatible.frames.empty(),
+                "ordinary decoder rejects standalone additional independent");
+        // The stereo dependent adds back channels and supplies dynamic gains.
+        const std::array<std::optional<uint8_t>, 1> updates{0x2d};
+        const std::array<eac3_fixture::ProgrammeGain, 2> gains{{{31, 0, 0xe0}, {}}};
+        eac3_fixture::Frame extension;
+        extension.bytes = eac3_fixture::channel_frame(2, false, 8192, true, 0x0200, gains,
+                                    {.later_dynrng = updates, .short_transform_mask = 2});
+        constexpr std::array<uint8_t, 1> payload{0x94};
+        eac3_fixture::put_auxiliary_data(extension.bytes, payload);
+        extension.aux = {static_cast<int>(extension.bytes.size()) * 8 - 32 - 8, 8, payload.front()};
+        auto packet = selected.bytes;
+        packet.insert(packet.end(), extension.bytes.begin(), extension.bytes.end());
+        auto control_packet = control.bytes;
+        control_packet.insert(control_packet.end(), extension.bytes.begin(), extension.bytes.end());
+        for (size_t group = 0; group < 3; ++group) {
+            require(observed.decode(packet) == 0 && reference.decode(control_packet) == 0,
+                    "decode fixed independent with dependent zero");
+            const auto& pcm = observed.frames.back();
+            require(pcm.size() == 3 * 512 && pcm == reference.frames.back() &&
+                    std::any_of(pcm.begin(), pcm.begin() + 512, [](float x) { return x != 0; }) &&
+                    std::any_of(pcm.begin() + 512, pcm.end(), [](float x) { return x != 0; }),
+                    "retained and added PCM match ID0 across dither, gains and overlap");
+            require(events.items.size() == 4 * (group + 1), "selected independent and dependent fields");
+            check_events(events, group * 4, selected, 0, OOA_EAC3_BIG_ENDIAN, 0, id);
+            check_events(events, group * 4 + 3, extension, static_cast<int>(selected.bytes.size()),
+                         OOA_EAC3_BIG_ENDIAN, 1);
+        }
+    }
+}
+
+void nonzero_dependent() {
+    auto dep = eac3_fixture::mono_frame(2, true, false, true);
+    eac3_fixture::write(dep.bytes, 18, 3, 1);
+    eac3_fixture::update_crc(dep.bytes);
+    OOAEC3HeaderV1 hdr{};
+    require(ooa_eac3_parse_header_v1(dep.bytes.data(), static_cast<int>(dep.bytes.size()), &hdr) ==
+            AVERROR(ENOSYS), "private BSI rejects dependent ID1");
+    auto packet = eac3_fixture::mono_frame(2, true, false).bytes;
+    packet.insert(packet.end(), dep.bytes.begin(), dep.bytes.end());
+    Events events;
+    Decoder observer;
+    observer.set(&events);
+    require(observer.decode(packet) == AVERROR(ENOSYS) && observer.frames.empty(),
+            "nonzero dependent lookahead fails before publishing PCM");
 }
 
 void strict_extension_and_aht() {
@@ -285,6 +345,8 @@ int main() {
         regions_and_pcm();
         auxiliary_boundaries();
         paired_substreams();
+        selected_independent();
+        nonzero_dependent();
         strict_extension_and_aht();
         packet_byte_order();
         failures();

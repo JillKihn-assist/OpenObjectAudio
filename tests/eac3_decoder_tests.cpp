@@ -28,7 +28,7 @@ Bytes swap_words(Bytes bytes) {
     return bytes;
 }
 
-Bytes container() {
+Bytes container(unsigned key = 2) {
     Bytes bytes(16);
     int pos = 0;
     const auto put = [&](int width, unsigned value) {
@@ -37,7 +37,9 @@ Bytes container() {
     };
     put(16, 0x5838);
     put(16, 0); // Body length filled below.
-    put(5, 2); // Version zero, key 2.
+    put(2, 0); // Version zero.
+    put(3, std::min(key, 7U));
+    if (key >= 7) put(4, 2 * (key - 7)); // Fixture keys fit one extension group.
     for (const auto id : {11U, 14U}) {
         put(5, id);
         put(5, 1); // No timing/group/codec data, discard_unknown.
@@ -124,6 +126,12 @@ Bytes tone(bool dependent, unsigned mantissa, unsigned map = 0x4000) {
     if (dependent) eac3_fixture::write(fixture.bytes, 52, 16, map);
     eac3_fixture::update_crc(fixture.bytes);
     return fixture.bytes;
+}
+
+Bytes with_substream_id(Bytes bytes, unsigned id) {
+    eac3_fixture::write(bytes, 18, 3, id);
+    eac3_fixture::update_crc(bytes);
+    return bytes;
 }
 
 using eac3_fixture::ac3_mono;
@@ -312,25 +320,12 @@ void failures() {
     const auto ordinary = decoder.decode(au, 7, 0);
     CHECK(ordinary && ordinary.frames[1].regions.back().container_starts.empty());
 
-    auto extra = tone(false, 23);
-    eac3_fixture::write(extra, 18, 3, 1);
-    eac3_fixture::update_crc(extra);
-    au = tone(false, 42);
-    append(au, extra);
-    const auto unsupported = decoder.decode(au, 8, 500);
-    CHECK(unsupported.diagnostic.status == Eac3DecodeStatus::unsupported_substream);
-    CHECK(unsupported.frames.empty() && unsupported.accepted_bytes == 0);
-    CHECK(unsupported.diagnostic.detail == static_cast<int>(Eac3SubstreamIssue::additional_independent));
-    CHECK(unsupported.diagnostic.source_byte_offset == 500 + extra.size());
     decoder.reset(3, 0);
     const auto dep = tone(true, 64);
-    extra = dep;
-    eac3_fixture::write(extra, 18, 3, 1);
-    eac3_fixture::update_crc(extra);
     au = tone(false, 42);
     append(au, dep);
     const auto extra_offset = au.size();
-    append(au, extra);
+    append(au, with_substream_id(dep, 1));
     const auto multiple = decoder.decode(au, 9, 600);
     CHECK(multiple.diagnostic.status == Eac3DecodeStatus::unsupported_substream);
     CHECK(multiple.diagnostic.detail == static_cast<int>(Eac3SubstreamIssue::additional_dependent));
@@ -400,6 +395,168 @@ Bytes six_groups(const Bytes& primary, const Bytes& dependent = {}) {
         append(au, dependent);
     }
     return au;
+}
+
+void independent_programmes() {
+    std::array<Bytes, 8> sources, encoded;
+    std::array<std::size_t, 8> offsets{};
+    std::size_t group_size = 0;
+    for (unsigned id = 0; id < sources.size(); ++id) {
+        sources[id] = eac3_fixture::channel_frame(id == 3 ? 2 : 1, false, 1024 + 3072 * id);
+        set_aux(sources[id], container(id), 0);
+        encoded[id] = with_substream_id(sources[id], id);
+        offsets[id] = group_size;
+        group_size += sources[id].size();
+    }
+    Bytes multiplexed;
+    for (unsigned group = 0; group < 6; ++group)
+        for (unsigned id = 0; id < encoded.size(); ++id)
+            append(multiplexed, (group + id) % 2 ? swap_words(encoded[id]) : encoded[id]);
+
+    constexpr std::uint64_t origin = 3000;
+    FfmpegEac3Decoder default_decoder;
+    const auto first = default_decoder.decode(multiplexed, 17, origin);
+    CHECK(first && first.accepted_bytes == multiplexed.size() && first.frames.size() == 6);
+    for (const unsigned id : {0u, 1u, 7u}) {
+        FfmpegEac3Decoder decoder({.independent_substream_id = id}, 9, -256), standalone;
+        const auto actual = decoder.decode(multiplexed, 17, origin);
+        const auto expected = standalone.decode(six_groups(sources[id]), 0, 0);
+        CHECK(actual && actual.accepted_bytes == multiplexed.size() && actual.frames.size() == 6);
+        CHECK(expected && expected.frames.size() == actual.frames.size());
+        for (unsigned i = 0; i < actual.frames.size(); ++i) {
+            const auto& frame = actual.frames[i];
+            const auto& data = frame.scene->data();
+            const auto group_start = origin + i * group_size;
+            CHECK(frame.access_unit == 17 && frame.time_group_byte_offset == group_start);
+            CHECK(frame.source_byte_offset == group_start + offsets[id]);
+            CHECK(frame.metadata_owner_byte_offset == frame.source_byte_offset);
+            CHECK(data.info.epoch == 9 && data.info.start_sample == 256 * (static_cast<int>(i) - 1));
+            CHECK(data.info.sample_count == 256 && data.planes.size() == 1);
+            CHECK(data.planes[0].samples == expected.frames[i].scene->data().planes[0].samples);
+            CHECK((data.planes[0].samples == first.frames[i].scene->data().planes[0].samples) == (id == 0));
+            CHECK(frame.regions.size() == 1 && data.blobs.size() == 1);
+            CHECK(frame.regions[0].substream_id == id && frame.container(0, 0).key_id == id);
+            CHECK(data.blobs[0].source_byte_offset == frame.source_byte_offset);
+            CHECK(data.blobs[0].word_swapped == ((i + id) % 2 != 0));
+        }
+    }
+}
+
+void dependent_programme_selection() {
+    using eac3_fixture::channel_frame;
+    using Gain = eac3_fixture::ProgrammeGain;
+    const auto first = channel_frame(1, false, 1024);
+    const auto changed_first = channel_frame(2, true, 1536);
+    const auto first_dep = channel_frame(1, false, 2048, true, 0x8000);
+    const auto extra_dep = with_substream_id(first_dep, 1);
+    for (const bool heavy : {false, true}) {
+        const Eac3DecoderOptions opts{.drc_scale = 1, .heavy_compr = heavy, .target_level = -31};
+        auto selected_opts = opts;
+        selected_opts.independent_substream_id = 1;
+        FfmpegEac3Decoder selected(selected_opts), standalone(opts), fresh(opts);
+        for (unsigned au = 0; au < 3; ++au) {
+            const auto primary = channel_frame(2, false, au == 1 ? 0 : 4096);
+            auto dependent = channel_frame(1, false, au == 1 ? 0 : 5120, true, 0x2000,
+                                           {Gain{25, 0x20, 0xe0}, Gain{}});
+            const auto fields = container(7);
+            set_aux(dependent, fields, 0);
+            const auto selected_primary = with_substream_id(primary, 1);
+            const auto isolated = six_groups(primary, dependent);
+            Bytes prefix = au == 0 ? first : changed_first;
+            append(prefix, first_dep);
+            if (au != 0) append(prefix, extra_dep);
+            Bytes multiplexed;
+            const auto group_size = prefix.size() + primary.size() + dependent.size();
+            for (int group = 0; group < 6; ++group) {
+                append(multiplexed, prefix);
+                append(multiplexed, selected_primary);
+                append(multiplexed, swap_words(dependent));
+            }
+            const auto origin = 300 + au * 50000;
+            const auto result = selected.decode(multiplexed, au, origin);
+            const auto reference = standalone.decode(isolated, au, 0);
+            CHECK(result && reference && result.frames.size() == 6);
+            for (unsigned i = 0; i < result.frames.size(); ++i) {
+                const auto& out = result.frames[i];
+                const auto& data = out.scene->data();
+                const auto& expected = reference.frames[i].scene->data();
+                const auto& bed = std::get<DirectSpeakers>(data.elements[0].content);
+                CHECK(bed.layout.size() == 2);
+                CHECK(bed.layout[0].role == SpeakerRole::front_left && bed.layout[1].role == SpeakerRole::front_right);
+                CHECK(data.planes[0].samples == expected.planes[0].samples);
+                CHECK(data.planes[1].samples == expected.planes[1].samples);
+                CHECK(data.info.start_sample == 1536 * au + 256 * i);
+                CHECK(out.time_group_byte_offset == origin + i * group_size);
+                CHECK(out.source_byte_offset == out.time_group_byte_offset + prefix.size());
+                CHECK(out.metadata_owner_byte_offset == out.source_byte_offset + primary.size());
+                CHECK(out.regions.size() == 1 && out.regions[0].stream_type == Eac3StreamType::dependent);
+                CHECK(out.regions[0].substream_id == 0 && out.container(0, 0).key_id == 7);
+                CHECK(data.blobs[0].source_byte_offset == out.metadata_owner_byte_offset && data.blobs[0].word_swapped);
+            }
+            if (au == 1) {
+                const auto cold = fresh.decode(isolated, 0, 0);
+                CHECK(cold);
+                const auto& overlap = result.frames[0].scene->data().planes;
+                const auto& reset = cold.frames[0].scene->data().planes;
+                CHECK(overlap[0].samples != reset[0].samples && overlap[1].samples != reset[1].samples);
+            }
+        }
+    }
+}
+
+void programme_selection_failures() {
+    using eac3_fixture::channel_frame;
+    using Status = Eac3DecodeStatus;
+    const auto first = channel_frame(1, false, 1024);
+    const auto next = with_substream_id(channel_frame(1, false, 4096), 1);
+    auto bad_first = first;
+    bad_first.back() ^= 1;
+    auto bad_next = next;
+    bad_next.back() ^= 1;
+    constexpr std::uint64_t origin = 877;
+    FfmpegEac3Decoder decoder({.independent_substream_id = 1});
+    const auto reject = [&](const Bytes& au, Status status, std::uint64_t offset) {
+        const auto result = decoder.decode(au, 5, origin);
+        CHECK(result.diagnostic.status == status && result.frames.empty() && result.accepted_bytes == 0);
+        CHECK(result.diagnostic.source_byte_offset == origin + offset);
+        CHECK(decoder.decode(au, 6, origin).diagnostic.status == Status::reset_required);
+        decoder.reset(7, 0);
+        return result.diagnostic.detail;
+    };
+    CHECK(reject(ac3_mono(), Status::unsupported_substream, 0) ==
+          static_cast<int>(Eac3SubstreamIssue::presentation_not_found));
+    CHECK(reject(six_groups(first), Status::unsupported_substream, 0) ==
+          static_cast<int>(Eac3SubstreamIssue::presentation_not_found));
+    auto independent = six_groups(bad_first, next);
+    const auto intact = decoder.decode(independent, 0, origin);
+    CHECK(intact && intact.frames.size() == 6 && intact.accepted_bytes == independent.size());
+    std::copy(bad_next.begin(), bad_next.end(), independent.end() - bad_next.size());
+    CHECK(reject(independent, Status::corrupt_audio, independent.size() - next.size()) != 0);
+
+    independent[0] = 0;
+    CHECK(reject(independent, Status::invalid_access_unit, 0) == static_cast<int>(Eac3Error::invalid_syncword));
+
+    const auto dep = channel_frame(1, false, 1024, true);
+    Bytes group = first;
+    append(group, bad_next);
+    append(group, dep);
+    const auto extra = group.size();
+    append(group, with_substream_id(dep, 1));
+    CHECK(reject(six_groups(group), Status::unsupported_substream, extra) ==
+          static_cast<int>(Eac3SubstreamIssue::additional_dependent));
+
+    group = first;
+    append(group, next);
+    append(group, channel_frame(0, false, 4096, true, 0xa000));
+    auto malformed = six_groups(group);
+    const auto unnamed = channel_frame(0, false, 4096, true);
+    malformed.resize(5 * group.size());
+    append(malformed, first);
+    append(malformed, next);
+    append(malformed, unnamed);
+    std::copy(bad_next.begin(), bad_next.end(), malformed.begin() + first.size());
+    CHECK(reject(malformed, Status::unsupported_substream, malformed.size() - unnamed.size()) ==
+          static_cast<int>(Eac3SubstreamIssue::dual_mono_dependent_without_channel_map));
 }
 
 void history_boundaries() {
@@ -628,6 +785,9 @@ int main() {
         failures();
         dependent_channels();
         multichannel_planes();
+        independent_programmes();
+        dependent_programme_selection();
+        programme_selection_failures();
         history_boundaries();
         intra_au_and_bsi_errors();
         dual_mono_programmes();
