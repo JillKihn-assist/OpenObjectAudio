@@ -13,6 +13,9 @@ set_target_properties(ooa_installed_c_api_tests PROPERTIES
     C_EXTENSIONS OFF
 )
 target_link_libraries(ooa_installed_c_api_tests PRIVATE OOA::ooa)
+if(UNIX)
+    target_link_libraries(ooa_installed_c_api_tests PRIVATE m)
+endif()
 
 add_test(NAME ooa.installed_c_api
     COMMAND ooa_installed_c_api_tests "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_mono.ac3"

@@ -71,6 +71,9 @@ if(BUILD_TESTING)
     target_compile_features(ooa_c_api_tests PRIVATE c_std_11)
     set_target_properties(ooa_c_api_tests PROPERTIES C_EXTENSIONS OFF)
     target_link_libraries(ooa_c_api_tests PRIVATE ooa_shared)
+    if(UNIX)
+        target_link_libraries(ooa_c_api_tests PRIVATE m)
+    endif()
     add_test(NAME ooa.c_api COMMAND ooa_c_api_tests "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3"
         "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
     add_test(NAME ooa.c_api_ffi COMMAND "${Python3_EXECUTABLE}" -B
