@@ -36,7 +36,8 @@ ENV_VARIABLES = ("CC", "CXX", "CPPFLAGS", "CFLAGS", "CXXFLAGS", "LDFLAGS", "AR",
                  "CMAKE_TOOLCHAIN_FILE", "CMAKE_GENERATOR", "CMAKE_GENERATOR_PLATFORM",
                  "CMAKE_GENERATOR_TOOLSET")
 PREFIX_VARIABLES = ("OOA_FFMPEG_PREFIX", "OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ETSI_TABLES_DIR",
-                    "OOA_ETSI_ISF_TABLES_DIR", "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX")
+                    "OOA_ETSI_ISF_TABLES_DIR", "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX",
+                    "OOA_OAR_PREFIX", "OOA_IAMF_PREFIX")
 
 
 class BuildError(RuntimeError):
@@ -185,7 +186,7 @@ def components() -> list[Component]:
                   cmake="OOA_OAR_PREFIX"),
         # libiamf compiled against the OAR prefix above.
         Component("iamf", ["libiamf"],
-                  ["third_party/iamf/CMakeLists.txt", "third_party/iamf/pinned.json",
+                  ["third_party/iamf/CMakeLists.txt", "third_party/iamf/pinned.json", "third_party/iamf/observer.patch",
                    "third_party/iamf/receipt.cmake.in"],
                   cmake_recipe("third_party/iamf", "-DIAMF_ARCHIVE={libiamf}", "-DOAR_PREFIX={oar_prefix}"),
                   cmake="OOA_IAMF_PREFIX", depends=["oar"]),

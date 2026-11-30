@@ -21,7 +21,7 @@
 
 ## IAMF 与 OAR
 
-IAMF v2.0.0 与 OAR v1.0.0 已完成[格式范围与依赖评估](formats/iamf-oar.md)：渲染前元素信号取自 libiamf 2.0.1 的 presentation 接点，liboar（`a7a5cc8`，含双耳渲染器）与仅 LPCM 的 libiamf 有离线固定配方，可由 `tools/build_sdk.py` 构建。IAMF 适配器与 OAR 渲染模块尚未加入，库目前不读取 IAMF，也不经 OAR 渲染。
+IAMF v2.0.0 与 OAR v1.0.0 已完成[格式范围与依赖评估](formats/iamf-oar.md)：渲染前元素信号取自 libiamf 2.0.1 的 presentation 接点，liboar（`a7a5cc8`，含双耳渲染器）与仅 LPCM 的 libiamf 有离线固定配方，可由 `tools/build_sdk.py` 构建。实验性 C++ 组件 `ooa_iamf_adapter` 读取原始 IAMF OBU 序列中的 48 kHz LPCM：交付所选 mix presentation 各元素的渲染前 PCM、元素与信号身份、按子块精确时间的位置与增益参数，并把对象（极坐标）与 mono/stereo 声道元素绑定为场景帧，见[适配器](formats/iamf-oar.md#适配器)。其他编码、容器、场景元素的场景绑定与 OAR 渲染尚未提供；C ABI 与 CLI 不读取 IAMF。
 
 ## ADM/BW64 与通用场景
 

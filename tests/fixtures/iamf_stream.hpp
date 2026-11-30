@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: Apache-2.0
+// Authored IAMF v2 OBU sequences with LPCM substreams for the IAMF adapter tests.
+// Field order follows IAMF v2.0.0 (sections 3.2 to 3.13); every OBU is written
+// with an explicit obu_size, and with an extension header where asked.
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+namespace iamf_fixture {
+
+using Bytes = std::vector<std::uint8_t>;
+
+enum ObuType : unsigned {
+    codec_config = 0,
+    audio_element = 1,
+    mix_presentation = 2,
+    parameter_block = 3,
+    temporal_delimiter = 4,
+    audio_frame = 5, // explicit substream ID; 6 + id carries IDs 0..17 implicitly
+    sequence_header = 31,
+};
+
+inline void leb128(Bytes& out, std::uint64_t value) {
+    do {
+        std::uint8_t byte = value & 0x7f;
+        value >>= 7;
+        if (value) byte |= 0x80;
+        out.push_back(byte);
+    } while (value);
+}
+inline void be16(Bytes& out, unsigned value) {
+    out.push_back(static_cast<std::uint8_t>(value >> 8));
+    out.push_back(static_cast<std::uint8_t>(value));
+}
+inline void be32(Bytes& out, std::uint32_t value) {
+    be16(out, value >> 16);
+    be16(out, value & 0xffff);
+}
+inline void append(Bytes& out, const Bytes& more) { out.insert(out.end(), more.begin(), more.end()); }
+inline void tag(Bytes& out, std::string_view four) { out.insert(out.end(), four.begin(), four.end()); }
+
+// MSB-first bit fields, padded with zero bits to a whole byte.
+struct Bits {
+    Bytes bytes;
+    unsigned used{};
+    void put(unsigned width, std::uint32_t value) {
+        for (unsigned i = 0; i < width; ++i, ++used) {
+            if (used % 8 == 0) bytes.push_back(0);
+            if (value >> (width - 1 - i) & 1) bytes.back() |= 0x80 >> (used % 8);
+        }
+    }
+};
+
+inline std::uint8_t obu_type_byte(unsigned type) { return static_cast<std::uint8_t>(type << 3); }
+
+inline Bytes obu(unsigned type, const Bytes& payload) {
+    Bytes out{obu_type_byte(type)};
+    leb128(out, payload.size());
+    append(out, payload);
+    return out;
+}
+
+// The same OBU with obu_extension_flag set: extension_header_size and its
+// bytes precede the payload inside obu_size (IAMF section 3.2).
+inline Bytes obu_with_extension(unsigned type, const Bytes& payload, const Bytes& extension) {
+    Bytes inner;
+    leb128(inner, extension.size());
+    append(inner, extension);
+    append(inner, payload);
+    Bytes out{static_cast<std::uint8_t>(obu_type_byte(type) | 1)};
+    leb128(out, inner.size());
+    append(out, inner);
+    return out;
+}
+
+// Rewrites a single OBU with an extension header.
+inline Bytes with_extension(const Bytes& plain, const Bytes& extension) {
+    std::size_t i = 1;
+    while (plain[i] & 0x80) ++i;
+    return obu_with_extension(plain[0] >> 3, Bytes(plain.begin() + std::ptrdiff_t(i + 1), plain.end()), extension);
+}
+
+// Advanced-1 (4) admits object and channel elements in one mix presentation.
+inline Bytes ia_sequence_header(unsigned primary = 4, unsigned additional = 4) {
+    Bytes p;
+    tag(p, "iamf");
+    p.push_back(static_cast<std::uint8_t>(primary));
+    p.push_back(static_cast<std::uint8_t>(additional));
+    return obu(sequence_header, p);
+}
+
+inline Bytes lpcm_codec_config(unsigned id, unsigned samples_per_frame, unsigned sample_size = 16,
+                               std::uint32_t sample_rate = 48000, std::string_view codec = "ipcm") {
+    Bytes p;
+    leb128(p, id);
+    tag(p, codec);
+    leb128(p, samples_per_frame);
+    be16(p, 0);  // audio_roll_distance
+    p.push_back(0x01); // sample_format_flags: little-endian
+    p.push_back(static_cast<std::uint8_t>(sample_size));
+    be32(p, sample_rate);
+    return obu(codec_config, p);
+}
+
+// One layer of a scalable channel layout: loudspeaker_layout code, the
+// substreams this layer adds and how many of them are coupled pairs.
+struct ChannelLayer {
+    unsigned layout{};
+    unsigned substreams{};
+    unsigned coupled{};
+};
+
+inline Bytes layered_channel_element(unsigned id, unsigned codec, const std::vector<unsigned>& substreams,
+                                     const std::vector<ChannelLayer>& layers) {
+    Bytes p;
+    leb128(p, id);
+    p.push_back(0 << 5); // audio_element_type CHANNEL_BASED
+    leb128(p, codec);
+    leb128(p, substreams.size());
+    for (auto s : substreams) leb128(p, s);
+    leb128(p, 0); // num_parameters
+    p.push_back(static_cast<std::uint8_t>(layers.size() << 5));
+    for (const auto& layer : layers) {
+        p.push_back(static_cast<std::uint8_t>(layer.layout << 4)); // no output gain, no recon gain
+        p.push_back(static_cast<std::uint8_t>(layer.substreams));
+        p.push_back(static_cast<std::uint8_t>(layer.coupled));
+    }
+    return obu(audio_element, p);
+}
+
+// One single-layer channel element. Layout codes: 0 mono, 1 stereo, 2 5.1, ...
+inline Bytes channel_element(unsigned id, unsigned codec, const std::vector<unsigned>& substreams,
+                             unsigned layout, unsigned coupled) {
+    return layered_channel_element(id, codec, substreams,
+                                   {{layout, static_cast<unsigned>(substreams.size()), coupled}});
+}
+
+// Object element with one mono substream per object.
+inline Bytes object_element(unsigned id, unsigned codec, const std::vector<unsigned>& substreams) {
+    Bytes p;
+    leb128(p, id);
+    p.push_back(2 << 5); // audio_element_type OBJECT_BASED
+    leb128(p, codec);
+    leb128(p, substreams.size());
+    for (auto s : substreams) leb128(p, s);
+    leb128(p, 0); // num_parameters
+    leb128(p, 1); // objects_config_size
+    p.push_back(static_cast<std::uint8_t>(substreams.size()));
+    return obu(audio_element, p);
+}
+
+struct Polar {
+    int azimuth{};   // degrees, left positive
+    int elevation{}; // degrees, up positive
+    unsigned distance{127}; // normalized distance * 127
+};
+
+// param_definition with mode 1: parameter blocks carry their own durations.
+inline void parameter_definition(Bytes& p, unsigned id, unsigned rate) {
+    leb128(p, id);
+    leb128(p, rate);
+    p.push_back(0x80); // param_definition_mode 1
+}
+
+inline void polar_bits(Bits& bits, const Polar& value) {
+    bits.put(9, static_cast<std::uint32_t>(value.azimuth) & 0x1ff);
+    bits.put(8, static_cast<std::uint32_t>(value.elevation) & 0xff);
+    bits.put(7, value.distance);
+}
+
+struct MixElement {
+    unsigned element_id{};
+    unsigned mix_gain_id{};
+    std::int16_t default_gain_q78{};
+    // Object elements: a polar position definition (polar or dual polar).
+    std::optional<unsigned> position_id;
+    std::vector<Polar> default_positions;
+    unsigned position_rate{}; // 0: the presentation's parameter rate
+    std::optional<std::int16_t> gain_offset_q78;
+};
+
+inline Bytes mix_presentation_obu(unsigned id, unsigned rate, const std::vector<MixElement>& elements,
+                                  unsigned output_gain_id) {
+    Bytes p;
+    leb128(p, id);
+    leb128(p, 0); // count_label
+    leb128(p, 1); // num_sub_mixes
+    leb128(p, elements.size());
+    for (const auto& e : elements) {
+        leb128(p, e.element_id);
+        // headphones_rendering_mode 0, element_gain_offset_flag, binaural profile 0
+        p.push_back(e.gain_offset_q78 ? 0x20 : 0);
+        Bytes extension;
+        if (e.position_id || e.gain_offset_q78) {
+            leb128(extension, e.position_id ? 1 : 0); // num_parameters
+            if (e.position_id) {
+                leb128(extension, e.default_positions.size() == 1 ? 3 : 6); // POLAR or DUAL_POLAR
+                parameter_definition(extension, *e.position_id, e.position_rate ? e.position_rate : rate);
+                Bits bits;
+                for (const auto& value : e.default_positions) polar_bits(bits, value);
+                append(extension, bits.bytes);
+            }
+            if (e.gain_offset_q78) {
+                extension.push_back(0); // element_gain_offset_type: value
+                be16(extension, static_cast<std::uint16_t>(*e.gain_offset_q78));
+            }
+        }
+        leb128(p, extension.size());
+        append(p, extension);
+        parameter_definition(p, e.mix_gain_id, rate);
+        be16(p, static_cast<std::uint16_t>(e.default_gain_q78));
+    }
+    parameter_definition(p, output_gain_id, rate);
+    be16(p, 0);
+    leb128(p, 1);         // num_layouts
+    p.push_back(0x80);    // loudspeaker convention, sound system A (stereo)
+    p.push_back(0);       // info_type
+    be16(p, 0xe800);      // integrated loudness -24 LKFS (Q7.8)
+    be16(p, 0xff00);      // digital peak -1 dBFS
+    return obu(mix_presentation, p);
+}
+
+struct PolarSubblock {
+    unsigned duration{};
+    unsigned animation{}; // 0 STEP, 3 INTER_LINEAR
+    std::vector<Polar> values; // start (STEP) or end (INTER_LINEAR) per object
+};
+
+inline Bytes polar_block(unsigned id, const std::vector<PolarSubblock>& subblocks) {
+    Bytes p;
+    leb128(p, id);
+    unsigned duration = 0;
+    for (const auto& s : subblocks) duration += s.duration;
+    leb128(p, duration);
+    leb128(p, 0); // constant_subblock_duration
+    leb128(p, subblocks.size());
+    for (const auto& s : subblocks) {
+        leb128(p, s.duration);
+        leb128(p, s.animation);
+        Bits bits;
+        for (const auto& value : s.values) polar_bits(bits, value);
+        append(p, bits.bytes);
+    }
+    return obu(parameter_block, p);
+}
+
+struct GainSubblock {
+    unsigned duration{};
+    unsigned animation{}; // 0 STEP, 1 LINEAR
+    std::int16_t start_q78{}, end_q78{};
+};
+
+inline Bytes gain_block(unsigned id, const std::vector<GainSubblock>& subblocks) {
+    Bytes p;
+    leb128(p, id);
+    unsigned duration = 0;
+    for (const auto& s : subblocks) duration += s.duration;
+    leb128(p, duration);
+    leb128(p, 0);
+    leb128(p, subblocks.size());
+    for (const auto& s : subblocks) {
+        leb128(p, s.duration);
+        leb128(p, s.animation);
+        Bits bits;
+        bits.put(16, static_cast<std::uint16_t>(s.start_q78));
+        if (s.animation == 1) bits.put(16, static_cast<std::uint16_t>(s.end_q78));
+        append(p, bits.bytes);
+    }
+    return obu(parameter_block, p);
+}
+
+// 16-bit little-endian LPCM; one or two interleaved channels per substream.
+inline Bytes lpcm_frame(unsigned substream, const std::vector<std::int16_t>& interleaved) {
+    Bytes p;
+    for (auto v : interleaved) {
+        p.push_back(static_cast<std::uint8_t>(v));
+        p.push_back(static_cast<std::uint8_t>(static_cast<std::uint16_t>(v) >> 8));
+    }
+    if (substream <= 17) return obu(6 + substream, p);
+    Bytes explicit_id;
+    leb128(explicit_id, substream);
+    append(explicit_id, p);
+    return obu(audio_frame, explicit_id);
+}
+
+// A tone with its own frequency, polarity and onset for each signal.
+inline std::int16_t tone(unsigned signal, std::int64_t sample) {
+    const double frequency = 250.0 * (signal + 1);
+    const double sign = signal % 2 ? -1.0 : 1.0;
+    const double value = sign * 0.5 * std::sin(2 * 3.141592653589793 * frequency * double(sample) / 48000.0);
+    return static_cast<std::int16_t>(std::lround(value * 32767));
+}
+
+} // namespace iamf_fixture

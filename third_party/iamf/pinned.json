@@ -18,6 +18,9 @@
   "codecs": [
     "ipcm"
   ],
+  "patches_sha256": {
+    "observer.patch": "f12b2d416f38ff30f244f3cbdcd43a134af0b2176cce8ca6e3f1d8e00e124840"
+  },
   "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
   "license_files": [
     "LICENSE",

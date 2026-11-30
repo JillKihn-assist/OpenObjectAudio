@@ -29,7 +29,7 @@ libiamf 的 `iamf_presentation.c` 是可维护的接点。每个时间单元中�
 1. `iamf_presentation_priv_update_element_downmix_info`、`..._gain_offset`、`..._mix_gain` 与 `..._positions`：从参数数据库取出覆盖本帧的子块（以 `parameter_rate` 计的整数时长、动画类型、起止与控制值），转换后交给渲染器；
 2. `iamf_renderer_add_element_audio_data(element->block)`：元素的 planar float PCM，附带本帧的 skip、padding 与二次 skip/padding。
 
-这些调用之后才进入 OAR 渲染。因此适配器通过一个固定补丁在此处登记观察回调：激活 presentation 时报告元素表（ID、类型、声道数、采样率、帧长、输入布局、所属 sub-mix），每个时间单元报告元素的渲染前 PCM 及其原始参数子块。补丁不改动解码与重建过程，也不改变 libiamf 的渲染输出，补丁文件及其 SHA-256 随适配器提交固定。导出原始子块而不是 libiamf 换算后的浮点时长，适配器以有理数时间计算精确的子块边界。
+这些调用之后才进入 OAR 渲染。因此适配器通过固定补丁 [`observer.patch`](../../third_party/iamf/observer.patch) 在此处登记观察回调（新增公开头 `IAMF_observer.h` 与 `IAMF_decoder_set_observer`）：激活 presentation 时报告元素表（ID、类型、声道数、采样率、帧长、输入布局、所属 sub-mix、增益与位置参数 ID），每个时间单元报告元素的渲染前 PCM、本帧交给渲染器的原始参数子块，以及 presentation 的输出 mix gain。参数数据库的查询没有副作用，补丁不改动解码、重建与渲染过程。导出以 `parameter_rate` 计的整数子块时长，而不是 libiamf 换算后的浮点时长，适配器据此计算精确的子块边界；libiamf 已把 INTER_LINEAR 子块的起点填为前一子块的终点。
 
 iamf-tools 的内部处理链同样能够提供渲染前帧，但其构建需要 Protocol Buffers 与较大的 C++ 依赖闭包，公开解码接口也不交付元素信号；首个适配器采用 libiamf。iamf-tools 的编码器接口可作为后续生成对照素材的候选。
 
@@ -83,6 +83,28 @@ OAR 的双耳渲染器（OBR）把通道和对象元素编码为三阶 Ambisonic
 | 呈现 | 按 ID 选择 mix presentation；缺省时取第一个；OAR 渲染至多两个 sub-mix，各用自己的输出 mix gain | 交互选择以外的偏好规则、两个以上的 sub-mix |
 
 适配器分别报告四个阶段：容器与 OBU 解析、基础解码、元素信号提取、参数与对象绑定。截断 OBU、非法大小与引用、超过上限的元素或声道数、缺失或冲突的 mix presentation、不支持的编码或 profile 都有确定的错误码与诊断，不越界、不静默降级。
+
+## 适配器
+
+实验性 C++ 组件 `ooa_iamf_adapter`（[`iamf_reader.hpp`](../../include/ooa/iamf_reader.hpp)）在配置 `OOA_IAMF_PREFIX` 与 `OOA_OAR_PREFIX` 时构建；未给出时核心构建不依赖 IAMF。CMake 核对两个前缀的固定记录、产物散列，以及 libiamf 前缀所用的 liboar 收据。C ABI 1.1 与既有 E-AC-3/JOC、ADM/BW64 行为不变。
+
+`IamfReader` 在工作线程串行使用：`push()` 缓存字节并解码每个完整时间单元，`pop()` 依次交付 `IamfFrame`，`finish()` 结束输入，`reset()` 丢弃全部状态（之后须从描述符 OBU 重新开始）。每帧包含：
+
+- 时间单元序号、该单元第一个 OBU 的字节偏移，以及以元素采样率计的起始样本与样本数；
+- 各元素的渲染前 PCM，每个声道或对象一个平面；场景模型中的信号与元素 ID 为 `2^40 | 元素 ID << 8 | 序号`，标记位使元素 0 的第 0 路不与空身份 0 重合，IAMF 原始元素 ID 保留在 `IamfElementFrame::element_id`；对象序号沿用元素声明的子流顺序；
+- 元素 mix gain 与对象位置参数：覆盖本帧的全部子块。每个子块给出所在参数块的起始样本、块内以 `parameter_rate` 计的起点与时长，以及按 IAMF 7.5 节换算的样本区间：参数块起点加 `floor(tick × 采样率 ÷ parameter_rate)`，与输入分块无关。值为解码后的 IAMF 量（dB、度与归一化距离、单位立方体坐标）；无参数块时标记为默认值。是否有位置参数取自描述符的存在标记，参数 ID 0 照常交付；
+- presentation 的输出 mix gain；
+- 场景帧绑定，或说明不能绑定的原因。
+
+绑定规则：对象元素的极坐标位置成为 `MonoObject` 的零时长 `AdmPolarRamp`，在子块换算后的起始样本生效（STEP，以及起止相同的线性子块）；本帧内恒定的元素 mix gain 与 element gain offset 合成对象的线性增益，只应用一次；单层 mono/stereo 声道元素成为具名 `DirectSpeakers`。IAMF 的线性极坐标运动沿最短大圆弧匀速移动（7.5.2 节），而场景模型的 ADM 坡道在起止位置的扬声器增益之间插值，两者轨迹不同，因此运动中的位置不绑定。以下情况交付完整的元素 PCM 与参数，但不生成场景帧，并给出原因：运动中的极坐标位置、动画化的 mix gain、非 0 dB 的输出 mix gain 或声道元素增益、笛卡尔或贝塞尔位置、mono/stereo 以外的声道布局、场景元素。
+
+OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`extension_header_size` 及其字节）都在 `obu_size` 之内，描述符检查从其后的载荷开始，交给 libiamf 的 OBU 保持原样；扩展头或裁剪计数越过 `obu_size` 时报告无效数据。声道元素在描述符阶段即核对 `num_layers`：libiamf 只解码与其输出布局匹配的那一层，可伸缩多层元素会被当成该层的完整元素交付，因此声明多层时返回 `unsupported`。
+
+流结束时，若 libiamf 已收到当前时间单元中所选 presentation 的部分音频帧而单元未完成（例如缺少最后一个必需子流），`finish()` 报告截断并列出缺少的子流；libiamf 自身会静默丢弃这样的单元。此前已完整解码的单元仍可 `pop()`。
+
+诊断按阶段区分：`obu`（OBU 帧结构、超过 8 字节的 leb128 长度、越过 `obu_size` 的扩展头或裁剪计数、超过 2 MB 的 OBU、IA 序列头、元素引用未知编码配置、mix presentation 引用未知元素、截断的末尾 OBU 或时间单元）、`codec`（非 LPCM 编码、48 kHz 以外的采样率）、`element`（元素数或声道总数超过上限，默认 28/28；单个元素超过 255 路；可伸缩多层声道元素；libiamf 拒绝的单元数据）、`binding`（见上）。失败后读取器保持失败状态，直至 `reset()`。
+
+`ooa.iamf_reader` 使用 [自写 LPCM 码流](../../tests/fixtures/iamf_stream.hpp)：两个对象（不同频率与极性的音调）与一个立体声床，对象位置每帧先 STEP 再 INTER_LINEAR。测试验证四路信号逐样本等于写入值、元素与信号身份、交换子流顺序即交换对象身份；元素 ID 0 与位置参数 ID 0 的 PCM、位置、绑定，以及与元素 1 同场时身份互不重合；子块的样本区间与块内刻度；运动位置不绑定并说明原因，STEP 位置绑定到换算后的样本（移动子块边界随之移动）；32 kHz 位置时钟上刻度 1 的边界落在样本 1，刻度 3 落在样本 4，1、7 字节及随机分块结果相同；恒定增益只应用一次、动画增益不绑定；整块与分块输入、`reset()` 后重放一致；序列头与 LPCM 编码配置带零长度或非零长度扩展头时与无扩展的解码结果相同，越界的扩展头被拒绝；完整结束、末尾 OBU 截断、最后一个必需子流缺失三种结尾，后两种报告截断且前三个单元仍可取出；立体声基础层加 5.1 增强层的元素被拒绝；截断 OBU、超长 leb128、超限 OBU、Opus、44.1 kHz、未知 profile、未知编码配置与元素引用、缺少 mix presentation、元素数与声道数超限各返回确定的阶段与状态。
 
 ## 场景模型的缺口与第一个消费者
 
