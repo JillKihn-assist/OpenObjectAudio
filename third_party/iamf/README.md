@@ -1,0 +1,24 @@
+# IAMF 解码依赖
+
+私有 IAMF 适配器使用 libiamf 2.0.1 的静态库。libiamf 仓库的完整标签树带有约 5 GB 一致性测试素材，固定材料因此只取解码器源码目录 `code/`，以固定提交的 `git archive` 普通 tar 提供。版本、来源、散列与许可见 [pinned.json](pinned.json)，接点评估见[格式范围与依赖评估](../../docs/formats/iamf-oar.md)。
+
+```sh
+git init libiamf && cd libiamf
+git fetch --depth 1 --filter=blob:none https://github.com/AOMediaCodec/libiamf.git 63cafdd9b2d7bdba08cfeec2f008718198d7362e
+git sparse-checkout set --no-cone code
+git -c core.autocrlf=false checkout 63cafdd9b2d7bdba08cfeec2f008718198d7362e
+git -c core.autocrlf=false -c core.eol=lf archive --format=tar --prefix=libiamf-2.0.1/ \
+  63cafdd9b2d7bdba08cfeec2f008718198d7362e code > libiamf-2.0.1-code.tar
+```
+
+配方需要 CMake 3.28+ 与 C11 编译器，以及 [OAR 配方](../oar/README.md)安装的前缀。libiamf 自身的 CMake 会下载编码库并构建其 OAR 子模块；本配方不使用它，而是把 `code/src` 与 wav 写出器编译为静态库 `iamf`，链接时与 OAR 前缀中的同一份 liboar 配合。配置时核对 OAR 前缀的提交与 libiamf 2.0.1 的子模块提交一致。不获取任何编码库，解码器只启用 LPCM（`ipcm`）。
+
+```sh
+cmake -S third_party/iamf -B build/iamf-deps -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX=/path/to/iamf-prefix \
+  -DIAMF_ARCHIVE=/path/to/libiamf-2.0.1-code.tar -DOAR_PREFIX=/path/to/oar-prefix
+cmake --build build/iamf-deps --parallel
+cmake --install build/iamf-deps
+```
+
+前缀包含 `lib/iamf` 静态库、`include/iamf/` 的公开头文件、`ooa-iamf.json`（固定记录、所用 OAR 前缀收据的 SHA-256，以及库与头文件的 SHA-256）、`share/licenses/libiamf/`（LICENSE、PATENTS、Speex 重采样器与 wav 写出器的随附许可）和 `share/ooa-iamf/pinned.json`。消费方按 `ooa-iamf.json` 与 `ooa-oar.json` 的链接列表依次链接 libiamf 与 liboar。

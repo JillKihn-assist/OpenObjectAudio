@@ -7,9 +7,9 @@
 | 配置 | 内容 |
 | --- | --- |
 | `--config core` | 默认核心，无外部材料。解码与渲染入口按能力查询返回不支持 |
-| `--config full` | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm 与 Expat、libbw64、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵；产物包括 `ooa` CLI 与实验性 ADM C++ SDK |
+| `--config full` | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm 与 Expat、libbw64、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵，以及 IAMF/OAR 工作线的 liboar（含双耳渲染器及其 Abseil、PFFFT、Eigen 依赖）与仅 LPCM 的 libiamf 2.0.1 前缀；产物包括 `ooa` CLI 与实验性 ADM C++ SDK |
 
-`--variant release` 生成 Release 产物。`--variant sanitize` 以 Debug 和 `OOA_ENABLE_SANITIZERS=ON` 构建 libooa；FFmpeg、KISS FFT、libear 与 libadm/Expat 通过 `CFLAGS`、`CXXFLAGS`、`LDFLAGS` 追加 `-fsanitize=address,undefined`，Boost 使用 `--sanitizers`。两种变体的依赖、构建目录和安装目录各自独立。
+`--variant release` 生成 Release 产物。`--variant sanitize` 以 Debug 和 `OOA_ENABLE_SANITIZERS=ON` 构建 libooa；FFmpeg、KISS FFT、libear 与 libadm/Expat 通过 `CFLAGS`、`CXXFLAGS`、`LDFLAGS` 追加 `-fsanitize=address,undefined`，Boost 使用 `--sanitizers`。GCC 在 UBSan 下不能编译 Abseil 哈希容器中的常量表达式，因此 OAR 配方中的 C++ 部分（Abseil 与双耳渲染器）只用 ASan，liboar 的 C 源码与 libiamf 两者都用。两种变体的依赖、构建目录和安装目录各自独立。
 
 构建、安装和 CTest 都显式传递配置名（`--config Release|Debug`、`ctest -C`），程序按单配置或多配置生成器的目录布局查找，因此 `CMAKE_GENERATOR` 可以是 Unix Makefiles、Ninja 或 Ninja Multi-Config 等。Windows 上未设置时使用 CMake 默认的 Visual Studio 生成器；默认核心配置已用 MSVC 验证，完整配置的 FFmpeg 等依赖脚本需要 Unix 工具链。
 
@@ -29,6 +29,10 @@ python3 tools/build_sdk.py materials --check /path/to/materials
 | libadm 0.14.0、Expat 2.11.0 | [adm/pinned.json](../third_party/adm/pinned.json) |
 | libbw64 0.10.0 | [bw64/pinned.json](../third_party/bw64/pinned.json) |
 | ETSI TS 103 420 V1.2.1 与 TS 103 190-2 V1.2.1 电子附件 | [third_party/etsi](../third_party/etsi/README.md)；使用与分发条件见该说明 |
+| liboar（a7a5cc8）、Abseil 20250512.1、GoogleTest 1.17.0、PFFFT（0aec032） | [oar/pinned.json](../third_party/oar/pinned.json)；Eigen 沿用 libear 的固定归档 |
+| libiamf 2.0.1 的 `code/` 目录 | [iamf/pinned.json](../third_party/iamf/pinned.json) |
+
+PFFFT 与 libiamf 没有发布归档。这两项材料是固定提交的 `git archive` 普通 tar（libiamf 只取 `code/`，完整标签树约含 5 GB 一致性测试素材），以 LF 换行写出；`materials` 输出的 `git` 字段给出仓库、提交、目录前缀和路径，[完整 SDK 工作流](../.github/workflows/full-linux.yml) 据此生成并核对摘要。
 
 缺少材料时，入口仍构建材料齐全且依赖已就绪的组件，然后逐项列出缺失材料的名称、地址和摘要，以退出码 3 结束，不进入 libooa 构建。
 
@@ -46,7 +50,7 @@ python3 tools/build_sdk.py build --config full --materials /path/to/materials \
 
 产物位置：
 
-- `CACHE/<组件>/<身份>/prefix`：依赖前缀，CMake 通过对应的 `OOA_*_PREFIX` / `OOA_ETSI_*_DIR` 使用；同一目录还保存 `ooa-sdk.log` 与完成记录 `ooa-sdk-component.json`。libadm 配方以 libear 前缀提供 Boost 头文件与许可。
+- `CACHE/<组件>/<身份>/prefix`：依赖前缀，CMake 通过对应的 `OOA_*_PREFIX` / `OOA_ETSI_*_DIR` 使用；同一目录还保存 `ooa-sdk.log` 与完成记录 `ooa-sdk-component.json`。libadm 配方以 libear 前缀提供 Boost 头文件与许可；libiamf 配方编译到 liboar 前缀上，两者共用同一份 OAR。
 - `BUILD/<配置>-<变体>`：libooa 构建树、构建树身份记录 `ooa-sdk-tree.json`，以及本次运行的报告 `ooa-sdk-build.json`。
 - `INSTALL/<配置>-<变体>`：安装好的 SDK。安装先写入同级私有目录，迁移到带空格的路径后运行消费测试，全部通过才替换同名旧 SDK；失败时删除未发布的副本与消费端构建树，原有 SDK 保持不变。
 
@@ -56,7 +60,7 @@ python3 tools/build_sdk.py build --config full --materials /path/to/materials \
 
 每个依赖组件的身份是以下内容的 SHA-256：
 
-- 组件使用的归档摘要，以及所依赖组件的身份（libadm 依赖 libear）；
+- 组件使用的归档摘要，以及所依赖组件的身份（libadm 依赖 libear，libiamf 依赖 liboar）；
 - 对结果有影响的仓库文件内容，包括构建脚本与 CMake 配方、全部补丁、私有头、固定版本记录与 NOTICE；libear 的补丁列表取自其 `pinned.json`；
 - 步骤模板（不含路径与并行度）；
 - 影响产物或目标平台的环境：`CC`、`CXX`、`CPPFLAGS`、`CFLAGS`、`CXXFLAGS`、`LDFLAGS`、`AR`、`RANLIB`、`MACOSX_DEPLOYMENT_TARGET`、`SDKROOT`、`DEVELOPER_DIR`、`CMAKE_OSX_ARCHITECTURES`、`CMAKE_TOOLCHAIN_FILE`、`CMAKE_GENERATOR`、`CMAKE_GENERATOR_PLATFORM`、`CMAKE_GENERATOR_TOOLSET`，以及 `CMAKE_TOOLCHAIN_FILE` 所指文件内容的 SHA-256（路径不变、原地修改其中的编译参数也会选中新身份；该文件再包含的文件不跟踪）；
@@ -87,4 +91,4 @@ CMake 只在首次配置时从环境读取编译器与编译参数。入口因�
 
 ## 验证
 
-`tests/build_sdk_tests.py` 用脚本化组件验证：二次运行复用、归档改名后按内容复用、仓库输入/编译参数/工具链/变体变化后重建、部署目标/SDK/生成器/预处理参数变化后重建、依赖前缀传递及依赖身份变化后重建、不随变体变化的数据共享、失败构建不被复用及重跑、被改动或缺少完成记录的前缀重建、材料按摘要识别。`build` 命令另以模拟的 CMake 端到端运行：分开的构建与安装目录可重复构建安装；构建与安装目录相同、等价、互相包含或缓存位于构建树内时，在写入前报错且原文件保留；原地修改工具链文件后依赖重建、构建树重新配置且新参数生效，下一次无改动运行复用；`prune` 以真实构建报告删除旧前缀与失败构建，保留其他工具的目录、组件目录中的普通文件、无完成记录的目录和无标记的构建目录，以核心配置的空组件报告删除全部前缀而其他文件仍在，非构建报告被拒绝且不删除任何内容；构建树在编译参数或编译器变化后重新配置，未记录身份的已配置目录不被沿用；程序在单配置与多配置布局中都能找到。CTest 名称为 `ooa.build_sdk`。实际平台记录见[验证方案](VALIDATION.md#sdk-构建入口)。
+`tests/build_sdk_tests.py` 用脚本化组件验证：二次运行复用、归档改名后按内容复用、仓库输入/编译参数/工具链/变体变化后重建、部署目标/SDK/生成器/预处理参数变化后重建、依赖前缀传递及依赖身份变化后重建、不随变体变化的数据共享、失败构建不被复用及重跑、被改动或缺少完成记录的前缀重建、材料按摘要识别。`build` 命令另以模拟的 CMake 端到端运行：分开的构建与安装目录可重复构建安装；构建与安装目录相同、等价、互相包含或缓存位于构建树内时，在写入前报错且原文件保留；原地修改工具链文件后依赖重建、构建树重新配置且新参数生效，下一次无改动运行复用；`prune` 以真实构建报告删除旧前缀与失败构建，保留其他工具的目录、组件目录中的普通文件、无完成记录的目录和无标记的构建目录，以核心配置的空组件报告删除全部前缀而其他文件仍在，非构建报告被拒绝且不删除任何内容；构建树在编译参数或编译器变化后重新配置，未记录身份的已配置目录不被沿用；程序在单配置与多配置布局中都能找到。真实组件表另经检查：每个组件的材料均已固定、仓库输入存在、`{名称_prefix}` 占位符只引用已声明的依赖，git 材料给出提交、目录前缀和路径，普通 tar 材料按内容获得 `.tar` 扩展名。CTest 名称为 `ooa.build_sdk`。实际平台记录见[验证方案](VALIDATION.md#sdk-构建入口)。

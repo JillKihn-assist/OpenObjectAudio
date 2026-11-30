@@ -61,7 +61,7 @@ P0 的 ADM 接口采用独立的实验性 C++ 组件。现有 C ABI 1.1 保持�
 
 `libiamf` v2.0.1 和 `iamf-tools` v4.0.0 的公开 decoder 接口交付目标布局 PCM。OOA 的对象适配还需要元素重构完成、空间渲染开始之前的独立 PCM 与参数边界。首先评估可维护的上游接点或小型固定补丁，复用已有 codec 和重构过程。[libiamf C 接口](https://github.com/AOMediaCodec/libiamf/blob/v2.0.1/code/include/IAMF_decoder.h) · [iamf-tools decoder 接口](https://github.com/AOMediaCodec/iamf-tools/blob/v4.0.0/iamf/include/iamf_tools/iamf_decoder_interface.h)
 
-OAR v1.0.0 的 C 接口可以直接接收音频元素 PCM、位置和增益，再生成扬声器或双耳 PCM。ROAR v1.1.0 是另一个候选实现，具有自己的元数据粒度、尾部和限幅器合同。应选择一个后端建立首个可重复输出，再单独比较其他实现。IAMF 格式支持和 OAR 渲染支持分别登记。[OAR C API](https://github.com/AOMediaCodec/oar/blob/v1.0.0/include/oar.h) · [ROAR API](https://github.com/AOMediaCodec/roar/blob/v1.1.0/include/roar.h)
+OAR v1.0.0 的 C 接口可以直接接收音频元素 PCM、位置和增益，再生成扬声器或双耳 PCM。ROAR v1.1.0 是另一个候选实现，具有自己的元数据粒度、尾部和限幅器合同。应选择一个后端建立首个可重复输出，再单独比较其他实现。IAMF 格式支持和 OAR 渲染支持分别登记。首个后端的评估、版本选择与固定配方见[IAMF 与 OAR 格式范围](formats/iamf-oar.md)：libiamf 2.0.1 的 presentation 接点在 OAR 渲染之前交付元素 PCM 与参数子块，libiamf 与渲染模块共用 libiamf 子模块提交的同一份 liboar。[OAR C API](https://github.com/AOMediaCodec/oar/blob/v1.0.0/include/oar.h) · [ROAR API](https://github.com/AOMediaCodec/roar/blob/v1.1.0/include/roar.h)
 
 ### 耳机与声场
 

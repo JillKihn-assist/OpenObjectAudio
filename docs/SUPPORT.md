@@ -19,6 +19,10 @@
 
 对应实现与行为验证：[载体](formats/eac3-joc.md)、[绑定](formats/joc-scene-binding.md)、[子流测试](../tests/ffmpeg_dependent_tests.cpp)、[解码会话测试](../tests/decoder_session_tests.cpp)、[JOC 信号测试](../tests/joc_signal_decoder_tests.cpp)。
 
+## IAMF 与 OAR
+
+IAMF v2.0.0 与 OAR v1.0.0 已完成[格式范围与依赖评估](formats/iamf-oar.md)：渲染前元素信号取自 libiamf 2.0.1 的 presentation 接点，liboar（`a7a5cc8`，含双耳渲染器）与仅 LPCM 的 libiamf 有离线固定配方，可由 `tools/build_sdk.py` 构建。IAMF 适配器与 OAR 渲染模块尚未加入，库目前不读取 IAMF，也不经 OAR 渲染。
+
 ## ADM/BW64 与通用场景
 
 独立实验性 C++ SDK 的 `adm_direct_polar_v1` 提供 BW64/RF64/RIFF 的 16/24/32 位整数 PCM、AXML/CHNA、programme 选择、实际轨道关联、唯一 pack 分配、分数时间线及随机 seek。输出为带来源谱系的拥有型 `SceneFrame`，支持单位距离 polar 点对象与块内固定的 ADM DirectSpeakers。完整字段、版本、增益和错误边界见 [ADM/BW64 合同](formats/adm-bw64.md)。

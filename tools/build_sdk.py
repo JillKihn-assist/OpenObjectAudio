@@ -76,6 +76,7 @@ def material_pins() -> dict[str, dict]:
     dependencies = libear["dependencies"]
     etsi, isf = load_json("third_party/etsi/pinned.json"), load_json("third_party/etsi/isf-pinned.json")
     adm = load_json("third_party/adm/pinned.json")
+    oar, iamf = load_json("third_party/oar/pinned.json"), load_json("third_party/iamf/pinned.json")
     etsi_terms = "ETSI copyright; see third_party/etsi/README.md"
     pins = {
         "ffmpeg": ffmpeg_pin(),
@@ -93,10 +94,24 @@ def material_pins() -> dict[str, dict]:
                      "archive_sha256": etsi["archive_sha256"], "license": etsi_terms},
         "etsi-isf": {"project": isf["standard"], "archive_url": isf["source_url"],
                      "archive_sha256": isf["archive_sha256"], "license": etsi_terms},
+        "oar": oar,
+        "abseil": oar["dependencies"]["abseil"],
+        "googletest": oar["dependencies"]["googletest"],
+        "pffft": oar["dependencies"]["pffft"],
+        "libiamf": iamf,
     }
-    return {name: {"name": name, "project": pin.get("project"), "version": pin.get("version"),
-                   "url": pin["archive_url"], "sha256": pin["archive_sha256"], "license": pin.get("license")}
-            for name, pin in pins.items()}
+    return {name: material_row(name, pin) for name, pin in pins.items()}
+
+
+def material_row(name: str, pin: dict) -> dict:
+    row = {"name": name, "project": pin.get("project"), "version": pin.get("version"),
+           "url": pin["archive_url"], "sha256": pin["archive_sha256"], "license": pin.get("license")}
+    if "git_url" in pin:
+        # No release archive exists: the material is `git archive` of a commit,
+        # limited to the listed paths, as a plain tar with LF line endings.
+        row["git"] = {"url": pin["git_url"], "commit": pin["commit"], "prefix": pin["archive_prefix"],
+                      "paths": pin["archive_paths"]}
+    return row
 
 
 class Component:
@@ -160,6 +175,20 @@ def components() -> list[Component]:
         Component("etsi-joc-tables", ["etsi-joc"], ["tools/extract_etsi_tables.py", "third_party/etsi/pinned.json"],
                   [[py, "tools/extract_etsi_tables.py", "{etsi-joc}", "{prefix}"]],
                   variant_sensitive=False, cmake="OOA_ETSI_TABLES_DIR"),
+        # OAR with its binaural renderer; Eigen is the same archive as libear's.
+        Component("oar", ["oar", "abseil", "googletest", "pffft", "eigen"],
+                  ["third_party/oar/CMakeLists.txt", "third_party/oar/pinned.json", "third_party/oar/null-vector-reset.patch",
+                   "third_party/oar/receipt.cmake.in", "third_party/libear/pinned.json"],
+                  cmake_recipe("third_party/oar", "-DOAR_ARCHIVE={oar}", "-DABSEIL_ARCHIVE={abseil}",
+                               "-DGOOGLETEST_ARCHIVE={googletest}", "-DPFFFT_ARCHIVE={pffft}",
+                               "-DEIGEN_ARCHIVE={eigen}"),
+                  cmake="OOA_OAR_PREFIX"),
+        # libiamf compiled against the OAR prefix above.
+        Component("iamf", ["libiamf"],
+                  ["third_party/iamf/CMakeLists.txt", "third_party/iamf/pinned.json",
+                   "third_party/iamf/receipt.cmake.in"],
+                  cmake_recipe("third_party/iamf", "-DIAMF_ARCHIVE={libiamf}", "-DOAR_PREFIX={oar_prefix}"),
+                  cmake="OOA_IAMF_PREFIX", depends=["oar"]),
         Component("etsi-isf-tables", ["etsi-isf"],
                   ["tools/extract_etsi_isf_tables.py", "third_party/etsi/isf-pinned.json"],
                   [[py, "-B", "tools/extract_etsi_isf_tables.py", "{etsi-isf}", "{prefix}"]],
@@ -190,8 +219,10 @@ def stage_material(path: Path, name: str, directory: Path) -> Path:
     """Gives an archive a conventional name, since some recipes (CMake FetchContent)
     choose the extractor by file extension. Content alone identified the archive."""
     with path.open("rb") as data:
-        head = data.read(8)
+        head = data.read(262)
     suffix = next((suffix for magic, suffix in ARCHIVE_MAGIC if head.startswith(magic)), "")
+    if not suffix and head[257:262] == b"ustar":
+        suffix = ".tar"
     directory.mkdir(parents=True, exist_ok=True)
     staged = directory / f"{name}{suffix}"
     try:

@@ -231,6 +231,8 @@ ISF 用例由测试夹具把同一素材改写为 SR3.1.0.0 ISF：两路原 JOC 
 | 完整 Release，Ninja Multi-Config | 同上：41 项 CTest、4 项迁移后的安装消费测试，重跑时 8 个依赖组件全部复用 |
 | 完整 ASan/UBSan（Debug，依赖同样插桩），Unix Makefiles | 同上：41 项 CTest、4 项迁移后的安装消费测试，重跑时 8 个依赖组件全部复用 |
 
+同日加入 IAMF/OAR 工作线的 [liboar](../third_party/oar/README.md) 与 [libiamf](../third_party/iamf/README.md) 组件后，三个任务再次通过 41 项 CTest 与 4 项迁移后的安装消费测试，重跑时 10 个依赖组件全部复用。首次构建 liboar（含 Abseil 与双耳渲染器）用时 71–92 秒，libiamf 2–4 秒。runner 上由固定提交生成的 PFFFT 与 libiamf `git archive` 与本机生成的固定摘要一致。sanitize 任务中 Abseil 与双耳渲染器的 C++ 代码只用 ASan，原因见 [SDK 构建入口](SDK_BUILD.md)。两份配方另在本机 Windows MSVC 19.52（Ninja）上构建；消费程序链接 liboar 与 libiamf 后，把方位 +90° 的对象渲染为双耳（左右峰值 0.97 / 0.07）与 5.1.4（侧环绕 0.93），libiamf 报告解码能力 `iamf.005.005.ipcm`。目前 libooa 尚不使用这两个前缀。
+
 完整 SDK 工作流在推送到 `main`、改动文档以外内容的 PR 以及手动触发时运行；同一 PR 或分支的新推送会取消尚未完成的旧运行，`main` 上的运行逐个保留。默认核心由[基础工作流](../.github/workflows/core.yml)在 Ubuntu x64、Ubuntu arm64 与 macOS 上构建，安装消费测试包括 `ooa.installed_python`，并在缺少解码后端时验证能力错误。不同 runner 之间恢复的依赖缓存按内容身份校验后复用。由 ETSI 附件生成的表不写入 Actions 缓存，每次运行重新提取。上述结果为同一实现在 Linux x64 上的构建与行为证据；跨实现误差预算与商业 renderer 等价性仍按独立参考验收。
 
 ## Windows 默认核心

@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Cache identity and reuse tests for tools/build_sdk.py with scripted components."""
+import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -167,8 +170,11 @@ class CacheTests(unittest.TestCase):
             archive.writestr("a.txt", "x")
         bz = self.materials / "89"
         bz.write_bytes(b"BZh91AY&SY")
+        tar = self.materials / "cd"
+        with tarfile.open(tar, "w") as archive:
+            archive.addfile(tarfile.TarInfo("pffft/pffft.c"), io.BytesIO())
         for path, name, suffix in ((gz, "libadm", ".tar.gz"), (zipped, "etsi-joc", ".zip"), (bz, "expat", ".tar.bz2"),
-                                   (self.archive, "alpha", "")):
+                                   (tar, "pffft", ".tar"), (self.archive, "alpha", "")):
             with self.subTest(name=name):
                 staged = build_sdk.stage_material(path, name, stage)
                 self.assertEqual(staged.name, name + suffix)
@@ -388,6 +394,25 @@ class PinTests(unittest.TestCase):
             for path in component.inputs:
                 self.assertTrue((build_sdk.ROOT / path).is_file(), path)
         self.assertEqual(json.loads(json.dumps(pins)), pins)
+
+    def test_dependency_prefixes_name_declared_dependencies(self):
+        names = {component.name for component in build_sdk.components()}
+        for component in build_sdk.components():
+            used = {word[1:-len("_prefix}")] for step in component.steps for argument in step
+                    for word in re.findall(r"\{[a-z0-9-]+_prefix\}", argument)}
+            self.assertLessEqual(used, set(component.depends), component.name)
+            self.assertLessEqual(set(component.depends), names, component.name)
+
+    def test_git_materials_name_a_commit_prefix_and_paths(self):
+        pins = build_sdk.material_pins()
+        for name, paths in (("pffft", []), ("libiamf", ["code"])):
+            with self.subTest(name=name):
+                git = pins[name]["git"]
+                self.assertRegex(git["commit"], "^[0-9a-f]{40}$")
+                self.assertTrue(git["url"].startswith("https://") and git["prefix"].endswith("/"))
+                self.assertEqual(git["paths"], paths)
+        # OBR's Eigen is the archive libear already pins.
+        self.assertIn("eigen", next(c for c in build_sdk.components() if c.name == "oar").materials)
 
 
 if __name__ == "__main__":
