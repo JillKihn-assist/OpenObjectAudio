@@ -1,0 +1,4 @@
+@PACKAGE_INIT@
+set_and_check(OpenObjectAudioIamf_NOTICES_DIR "@PACKAGE_ooa_iamf_notice_dir@")
+include("${CMAKE_CURRENT_LIST_DIR}/OpenObjectAudioIamfTargets.cmake")
+check_required_components(OpenObjectAudioIamf)

@@ -93,6 +93,15 @@ jobs:
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
 
+      # The comparison table of the IAMF/OAR pipeline test (OAR against the
+      # library's libear renderer for the same IAMF scenes), for the record.
+      - name: OAR and libear energy shares
+        if: matrix.variant == 'release'
+        run: |
+          set -euo pipefail
+          program=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name ooa_iamf_oar_pipeline_tests -type f | head -n 1)
+          "$program" 2> /dev/null
+
       - name: Rerun reuses every dependency
         run: |
           python3 tools/build_sdk.py build --config full --variant ${{ matrix.variant }} \

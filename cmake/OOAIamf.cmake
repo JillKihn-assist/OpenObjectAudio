@@ -82,3 +82,27 @@ if(BUILD_TESTING)
     set_target_properties(ooa_iamf_reader_tests PROPERTIES CXX_EXTENSIONS OFF)
     add_test(NAME ooa.iamf_reader COMMAND ooa_iamf_reader_tests)
 endif()
+
+# OAR rendering of IAMF frames to named loudspeakers or two ears.
+add_library(ooa_oar_renderer STATIC src/iamf/oar_renderer.cpp)
+target_link_libraries(ooa_oar_renderer PUBLIC ooa PRIVATE ooa_iamf_dependencies)
+set_target_properties(ooa_oar_renderer PROPERTIES CXX_EXTENSIONS OFF)
+
+if(BUILD_TESTING)
+    add_executable(ooa_oar_renderer_tests tests/oar_renderer_tests.cpp)
+    target_link_libraries(ooa_oar_renderer_tests PRIVATE ooa_oar_renderer)
+    set_target_properties(ooa_oar_renderer_tests PROPERTIES CXX_EXTENSIONS OFF)
+    add_test(NAME ooa.oar_renderer COMMAND ooa_oar_renderer_tests)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(ooa_iamf_oar_pipeline_tests tests/iamf_oar_pipeline_tests.cpp)
+    target_link_libraries(ooa_iamf_oar_pipeline_tests PRIVATE ooa_iamf_adapter ooa_oar_renderer)
+    if(TARGET ooa_renderer)
+        # The same scenes through the library's libear renderer, for comparison.
+        target_link_libraries(ooa_iamf_oar_pipeline_tests PRIVATE ooa_renderer)
+        target_compile_definitions(ooa_iamf_oar_pipeline_tests PRIVATE OOA_TEST_EAR_RENDERER)
+    endif()
+    set_target_properties(ooa_iamf_oar_pipeline_tests PROPERTIES CXX_EXTENSIONS OFF)
+    add_test(NAME ooa.iamf_oar_pipeline COMMAND ooa_iamf_oar_pipeline_tests)
+endif()

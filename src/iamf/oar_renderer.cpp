@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "ooa/oar_renderer.hpp"
+
+extern "C" {
+#include <oar.h>
+}
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <map>
+#include <numbers>
+#include <set>
+#include <string>
+
+namespace ooa {
+namespace {
+
+struct Layout {
+    oar_layout_t oar;
+    std::vector<OarChannel> channels;
+};
+
+OarChannel speaker(const char* name, SpeakerRole role, double azimuth, double elevation = 0) {
+    return {name, Speaker{role, PolarPosition{azimuth, elevation, 1.0}, 0}};
+}
+OarChannel lfe() { return {"LFE1", Speaker{SpeakerRole::lfe, std::nullopt, 0}}; }
+
+// Channel order and nominal directions of OAR's target layouts (liboar
+// doc/loudspeaker_layout_channel_order.md; BS.2051 systems A, B, I, D, J).
+Layout layout(OarTarget target) {
+    using R = SpeakerRole;
+    const auto front = std::vector{speaker("M+030", R::front_left, 30), speaker("M-030", R::front_right, -30)};
+    auto front_centre = front;
+    front_centre.push_back(speaker("M+000", R::centre, 0));
+    front_centre.push_back(lfe());
+    auto with = [](std::vector<OarChannel> base, std::initializer_list<OarChannel> more) {
+        base.insert(base.end(), more);
+        return base;
+    };
+    switch (target) {
+    case OarTarget::stereo:
+        return {ck_oar_layout_stereo, front};
+    case OarTarget::surround_5_1:
+        return {ck_oar_layout_51, with(front_centre, {speaker("M+110", R::surround_left, 110),
+                                                      speaker("M-110", R::surround_right, -110)})};
+    case OarTarget::surround_7_1:
+        return {ck_oar_layout_71, with(front_centre, {speaker("M+090", R::side_left, 90), speaker("M-090", R::side_right, -90),
+                                                      speaker("M+135", R::rear_left, 135),
+                                                      speaker("M-135", R::rear_right, -135)})};
+    case OarTarget::surround_5_1_4:
+        return {ck_oar_layout_514,
+                with(front_centre, {speaker("M+110", R::surround_left, 110), speaker("M-110", R::surround_right, -110),
+                                    speaker("U+030", R::top_front_left, 30, 30), speaker("U-030", R::top_front_right, -30, 30),
+                                    speaker("U+110", R::top_rear_left, 110, 30), speaker("U-110", R::top_rear_right, -110, 30)})};
+    case OarTarget::surround_7_1_4:
+        return {ck_oar_layout_714,
+                with(front_centre, {speaker("M+090", R::side_left, 90), speaker("M-090", R::side_right, -90),
+                                    speaker("M+135", R::rear_left, 135), speaker("M-135", R::rear_right, -135),
+                                    speaker("U+045", R::top_front_left, 45, 30), speaker("U-045", R::top_front_right, -45, 30),
+                                    speaker("U+135", R::top_rear_left, 135, 30), speaker("U-135", R::top_rear_right, -135, 30)})};
+    case OarTarget::binaural:
+        return {ck_oar_layout_binaural, {{"left_ear", std::nullopt}, {"right_ear", std::nullopt}}};
+    }
+    return {ck_oar_layout_none, {}};
+}
+
+// IAMF loudspeaker_layout codes 0..8 (IAMF v2.0.0 section 3.6.2) and their OAR inputs.
+std::optional<oar_layout_t> input_layout(std::uint32_t code) {
+    constexpr oar_layout_t layouts[]{ck_oar_layout_mono, ck_oar_layout_stereo, ck_oar_layout_51,
+                                     ck_oar_layout_512,  ck_oar_layout_514,    ck_oar_layout_71,
+                                     ck_oar_layout_712,  ck_oar_layout_714,    ck_oar_layout_312};
+    if (code < std::size(layouts)) return layouts[code];
+    return std::nullopt;
+}
+
+animation_type_t animation(IamfAnimation value) {
+    return value == IamfAnimation::linear ? ck_animation_type_linear : ck_animation_type_step;
+}
+
+// liboar's binaural renderer: filter lengths at 48 kHz per profile (direct
+// 256, ambient and reverberant 8192) and the block lengths it accepts.
+constexpr std::uint32_t binaural_rate = 48000, binaural_min_block = 32, binaural_max_block = 16384;
+std::uint32_t filter_length(std::uint32_t profile) { return profile == 1 ? 256 : 8192; }
+
+constexpr double degrees = 180.0 / std::numbers::pi;
+
+std::array<double, 3> unit_vector(double azimuth, double elevation) {
+    const double t = azimuth / degrees, p = elevation / degrees;
+    return {std::cos(p) * std::sin(-t), std::cos(p) * std::cos(-t), std::sin(p)};
+}
+
+// A polar position at interpolation factor a: azimuth and elevation along the
+// shortest great circle, distance linearly (IAMF section 7.5.2).
+std::array<double, 3> polar_at(const std::array<IamfAnimatedValue, 3>& v, double a) {
+    if (a <= 0) return {v[0].start, v[1].start, v[2].start};
+    if (a >= 1) return {v[0].end, v[1].end, v[2].end};
+    const auto p = unit_vector(v[0].start, v[1].start), q = unit_vector(v[0].end, v[1].end);
+    const double distance = (1 - a) * v[2].start + a * v[2].end;
+    const double omega = std::acos(std::clamp(p[0] * q[0] + p[1] * q[1] + p[2] * q[2], -1.0, 1.0));
+    if (omega < 1e-12) return {v[0].start, v[1].start, distance};
+    const double wa = std::sin((1 - a) * omega) / std::sin(omega), wb = std::sin(a * omega) / std::sin(omega);
+    const double x = wa * p[0] + wb * q[0], y = wa * p[1] + wb * q[1], z = wa * p[2] + wb * q[2];
+    return {-std::atan2(x, y) * degrees, std::asin(std::clamp(z, -1.0, 1.0)) * degrees, distance};
+}
+
+} // namespace
+
+struct OarRenderer::State {
+    OarRendererConfig config;
+    std::vector<IamfElementInfo> elements;
+    std::vector<OarChannel> channels;
+    oar_t* oar{};
+    std::map<std::uint32_t, int> groups;               // IAMF sub-mix -> OAR group.
+    std::map<std::uint32_t, std::uint32_t> offset_ids; // Element -> gain ID of its gain offset.
+    std::uint32_t tail{}, position_unit{};
+    bool drained{}, broken{};
+    OarDiagnostic diagnostic;
+    std::vector<float> input, output;
+
+    ~State() { destroy(); }
+    void destroy() {
+        if (oar) oar_destroy(oar);
+        oar = nullptr;
+    }
+
+    OarStatus fail(OarStatus status, std::string message, int error = 0, std::optional<std::uint32_t> id = {}) {
+        diagnostic = {status, id, error, std::move(message)};
+        return status;
+    }
+    // A liboar call failed after it took part of a frame.
+    OarStatus fail_backend(std::string message, int error, std::optional<std::uint32_t> id = {}) {
+        broken = true;
+        return fail(OarStatus::renderer_failure, std::move(message), error, id);
+    }
+
+    OarStatus build() {
+        destroy();
+        groups.clear();
+        drained = broken = false;
+        const auto target = layout(config.target);
+        oar_config_t c{target.oar, config.block_samples, config.sample_rate};
+        oar = oar_create(&c);
+        if (!oar) return fail(OarStatus::renderer_failure, "oar_create failed");
+        oar_enable_limiter(oar, 0);
+        oar_enable_loudness_processor(oar, 0);
+        if (config.target != OarTarget::binaural) {
+            const int r = oar_set_metadata_unit_to_process(oar, ck_metadata_object_positions, position_unit);
+            if (r != ck_oar_ok) return fail(OarStatus::invalid_argument, "position unit", r);
+        }
+        for (const auto& e : elements) {
+            if (!groups.contains(e.sub_mix)) {
+                const int gid = oar_add_audio_group(oar);
+                if (gid < 0) return fail(OarStatus::unsupported, "OAR accepts at most two sub-mixes", gid, e.id);
+                groups[e.sub_mix] = gid;
+            }
+            oar_audio_element_config_t ec{};
+            if (e.type == IamfElementType::object_based) {
+                ec.type = ck_object_based;
+                ec.obc.num_objects = static_cast<int>(e.channels);
+            } else if (e.type == IamfElementType::scene_based) {
+                ec.type = ck_scene_based;
+                const auto order = static_cast<int>(std::lround(std::sqrt(double(e.channels)))) - 1;
+                if ((order + 1) * (order + 1) != int(e.channels) || order > 4)
+                    return fail(OarStatus::unsupported, "scene element channel count", 0, e.id);
+                ec.sbc.order = static_cast<oar_hoa_t>(order);
+            } else {
+                const auto in = e.loudspeaker_layout ? input_layout(*e.loudspeaker_layout) : std::nullopt;
+                if (!in) return fail(OarStatus::unsupported, "channel element layout", 0, e.id);
+                ec.type = ck_channel_based;
+                ec.cbc.layout = *in;
+            }
+            ec.parameters.flags = def_parameter_set_flag_iamf_element_rendering_config;
+            ec.parameters.element_rendering_config.headphones_rendering_mode =
+                static_cast<oar_headphones_rendering_mode_t>(e.headphones_rendering_mode);
+            ec.parameters.element_rendering_config.binaural_filter_profile =
+                static_cast<oar_binaural_filter_profile_t>(e.binaural_filter_profile);
+            const int r = oar_add_audio_element(oar, static_cast<std::uint32_t>(groups[e.sub_mix]), e.id, &ec);
+            if (r != ck_oar_ok) return fail(OarStatus::unsupported, "oar_add_audio_element", r, e.id);
+        }
+        if (oar_get_number_of_output_channels(oar) != channels.size())
+            return fail(OarStatus::renderer_failure, "unexpected OAR output channel count");
+        return OarStatus::ok;
+    }
+
+    // An element's gain offset enters liboar as a gain of its own, under an ID
+    // that no parameter of the presentation uses: the highest free IDs.
+    void choose_offset_ids() {
+        std::set<std::uint32_t> used;
+        for (const auto& e : elements) {
+            used.insert(e.mix_gain_parameter_id);
+            if (e.position_parameter_id) used.insert(*e.position_parameter_id);
+        }
+        std::uint32_t next = 0xffffffffu;
+        for (const auto& e : elements) {
+            if (!e.gain_offset_db) continue;
+            while (used.contains(next)) --next;
+            offset_ids[e.id] = next;
+            used.insert(next--);
+        }
+    }
+
+    // The parts of a parameter's subblocks inside [first, first + count),
+    // with linear values evaluated at the cut points: polar directions on the
+    // great circle and every other value linearly (IAMF section 7.5).
+    struct Segment {
+        std::uint32_t samples{};
+        IamfAnimation animation{};
+        std::array<std::array<IamfAnimatedValue, 3>, 2> values{};
+        std::uint32_t count{};
+    };
+    static std::optional<std::vector<Segment>> segments(const IamfParameter& p, std::int64_t first, std::uint32_t count) {
+        std::vector<Segment> out;
+        std::int64_t cursor = first;
+        for (const auto& s : p.subblocks) {
+            if (s.animation == IamfAnimation::bezier) return std::nullopt;
+            const auto begin = std::max(s.begin_sample, first);
+            const auto end = std::min(s.end_sample, first + count);
+            if (end <= begin) continue;
+            if (begin != cursor) return std::nullopt; // Gap: the parameter does not cover the frame.
+            Segment seg;
+            seg.samples = static_cast<std::uint32_t>(end - begin);
+            seg.animation = s.animation;
+            seg.count = s.count;
+            seg.values = s.values;
+            if (s.animation == IamfAnimation::linear) {
+                const auto at = [&](std::int64_t n) {
+                    return double(n - s.begin_sample) / double(s.end_sample - s.begin_sample);
+                };
+                for (std::uint32_t k = 0; k < 2; ++k) {
+                    auto& v = seg.values[k];
+                    if (p.type == IamfParameterType::polar) {
+                        const auto a = polar_at(s.values[k], at(begin)), b = polar_at(s.values[k], at(end));
+                        for (int c = 0; c < 3; ++c) v[c].start = a[c], v[c].end = b[c];
+                    } else {
+                        for (auto& x : v) {
+                            const double from = x.start, to = x.end;
+                            x.start = from + (to - from) * at(begin);
+                            x.end = from + (to - from) * at(end);
+                        }
+                    }
+                }
+            }
+            out.push_back(seg);
+            cursor = end;
+        }
+        if (cursor != first + count) return std::nullopt;
+        return out;
+    }
+
+    static std::vector<oar_metadata_t> gain_metadata(std::uint32_t id, const std::vector<Segment>& parts) {
+        std::vector<oar_metadata_t> out;
+        for (const auto& s : parts) {
+            oar_metadata_t m{};
+            m.type = ck_metadata_gain;
+            m.gain.id = id;
+            m.gain.param_type = ck_param_animated;
+            m.gain.animated_gains.animation_type = animation(s.animation);
+            m.gain.animated_gains.data.start = static_cast<float>(s.values[0][0].start);
+            m.gain.animated_gains.data.end =
+                static_cast<float>(s.animation == IamfAnimation::linear ? s.values[0][0].end : s.values[0][0].start);
+            m.duration = static_cast<int>(s.samples);
+            out.push_back(m);
+        }
+        return out;
+    }
+
+    static std::vector<oar_metadata_t> position_metadata(const IamfElementInfo& e, IamfParameterType type,
+                                                         const std::vector<Segment>& parts) {
+        std::vector<oar_metadata_t> out;
+        for (const auto& s : parts) {
+            oar_metadata_t m{};
+            m.type = ck_metadata_object_positions;
+            m.object_positions.param_type = ck_param_animated;
+            m.object_positions.num_objects = e.channels;
+            m.duration = static_cast<int>(s.samples);
+            const bool linear = s.animation == IamfAnimation::linear;
+            for (std::uint32_t k = 0; k < e.channels; ++k) {
+                const auto& v = s.values[k];
+                auto data = [&](const IamfAnimatedValue& x) {
+                    animated_data_float32_t d{};
+                    d.start = static_cast<float>(x.start);
+                    d.end = static_cast<float>(linear ? x.end : x.start);
+                    return d;
+                };
+                if (type == IamfParameterType::polar) {
+                    m.object_positions.position_type = ck_polar;
+                    m.object_positions.animated_polar_positions[k] = {animation(s.animation), data(v[0]), data(v[1]), data(v[2])};
+                } else {
+                    m.object_positions.position_type = ck_cartesian;
+                    m.object_positions.animated_cartesian_positions[k] = {animation(s.animation), data(v[0]), data(v[1]),
+                                                                          data(v[2])};
+                }
+            }
+            out.push_back(m);
+        }
+        return out;
+    }
+
+    OarStatus render_block(std::vector<std::vector<float>>& planes) {
+        const auto n = config.block_samples;
+        output.assign(std::size_t(n) * channels.size(), 0.0f);
+        oar_audio_block_t out{output.data(), static_cast<std::uint32_t>(channels.size()), n};
+        const int r = oar_render(oar, &out);
+        if (r != ck_oar_ok) return fail_backend("oar_render", r);
+        planes.assign(channels.size(), {});
+        for (std::size_t c = 0; c < channels.size(); ++c)
+            planes[c].assign(output.begin() + std::ptrdiff_t(c * n), output.begin() + std::ptrdiff_t((c + 1) * n));
+        return OarStatus::ok;
+    }
+
+    OarStatus feed(const IamfElementInfo& e, const float* samples) {
+        oar_audio_block_t block{const_cast<float*>(samples), e.channels, config.block_samples};
+        const int r = oar_update_audio_element_data(oar, e.id, &block);
+        return r == ck_oar_ok ? OarStatus::ok : fail_backend("element data", r, e.id);
+    }
+
+    OarStatus usable() {
+        if (!oar || broken) return fail(OarStatus::invalid_state, "renderer failed; reset() it");
+        if (drained) return fail(OarStatus::invalid_state, "renderer drained; reset() it");
+        return OarStatus::ok;
+    }
+};
+
+OarRenderer::OarRenderer(std::unique_ptr<State> state) : state_(std::move(state)) {}
+OarRenderer::~OarRenderer() = default;
+
+std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config,
+                                                 std::span<const IamfElementInfo> elements, OarDiagnostic& diagnostic) {
+    auto state = std::make_unique<State>();
+    state->config = config;
+    state->elements.assign(elements.begin(), elements.end());
+    state->channels = layout(config.target).channels;
+    diagnostic = {};
+    auto refuse = [&](OarStatus status, std::string message, std::optional<std::uint32_t> id = {}) {
+        diagnostic = {status, id, 0, std::move(message)};
+        return nullptr;
+    };
+    if (!config.block_samples || !config.sample_rate || elements.empty() || state->channels.empty())
+        return refuse(OarStatus::invalid_argument, "block length, sample rate and elements are required");
+    const bool binaural = config.target == OarTarget::binaural;
+    // Checked here: liboar's binaural renderer aborts the process on other block lengths.
+    if (binaural && (config.block_samples < binaural_min_block || config.block_samples > binaural_max_block))
+        return refuse(OarStatus::invalid_argument, "binaural rendering takes blocks of 32 to 16384 samples");
+    if (binaural && config.sample_rate != binaural_rate)
+        return refuse(OarStatus::unsupported, "binaural rendering takes 48 kHz, the rate of its filters");
+    if (binaural && config.position_unit_samples && config.position_unit_samples != config.block_samples)
+        return refuse(OarStatus::unsupported, "binaural rendering updates positions once per block");
+    if (config.position_unit_samples > config.block_samples)
+        return refuse(OarStatus::invalid_argument, "position updates longer than a block");
+    state->position_unit = config.position_unit_samples ? config.position_unit_samples
+                           : binaural                   ? config.block_samples
+                                                        : 1;
+    for (const auto& e : elements) {
+        if (e.sample_rate != config.sample_rate)
+            return refuse(OarStatus::unsupported, "element sample rate differs from the renderer", e.id);
+        if (e.type == IamfElementType::object_based && !e.position_parameter_id)
+            return refuse(OarStatus::unsupported, "object element without a position parameter", e.id);
+        if (binaural && !(e.type == IamfElementType::channel_based && e.headphones_rendering_mode == 0))
+            state->tail = std::max(state->tail, filter_length(e.binaural_filter_profile) - 1);
+    }
+    state->choose_offset_ids();
+    if (state->build() != OarStatus::ok) {
+        diagnostic = state->diagnostic;
+        return nullptr;
+    }
+    return std::unique_ptr<OarRenderer>(new OarRenderer(std::move(state)));
+}
+
+const std::vector<OarChannel>& OarRenderer::channels() const noexcept { return state_->channels; }
+std::uint32_t OarRenderer::delay_samples() const noexcept { return 0; }
+std::uint32_t OarRenderer::tail_samples() const noexcept { return state_->tail; }
+std::uint32_t OarRenderer::position_update_samples() const noexcept { return state_->position_unit; }
+const OarDiagnostic& OarRenderer::diagnostic() const noexcept { return state_->diagnostic; }
+
+OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<float>>& output) {
+    auto& s = *state_;
+    if (const auto r = s.usable(); r != OarStatus::ok) return r;
+    const auto n = s.config.block_samples;
+    if (frame.info.sample_count != n || frame.info.sample_rate != s.config.sample_rate ||
+        frame.elements.size() != s.elements.size())
+        return s.fail(OarStatus::invalid_argument, "frame does not match the renderer configuration");
+    const auto first = frame.info.start_sample;
+
+    // Everything that can refuse the frame is checked before liboar sees any of it.
+    struct Prepared {
+        const IamfElementInfo* info;
+        const IamfElementFrame* frame;
+        std::vector<oar_metadata_t> metadata;
+    };
+    std::vector<Prepared> prepared;
+    for (const auto& info : s.elements) {
+        const auto it = std::ranges::find(frame.elements, info.id, &IamfElementFrame::element_id);
+        if (it == frame.elements.end() || it->planes.size() != info.channels)
+            return s.fail(OarStatus::invalid_argument, "frame lacks an element", 0, info.id);
+        for (const auto& plane : it->planes)
+            if (plane.samples.size() != n) return s.fail(OarStatus::invalid_argument, "plane length", 0, info.id);
+        Prepared p{&info, &*it, {}};
+        const auto gain = State::segments(it->mix_gain, first, n);
+        if (!gain) return s.fail(OarStatus::unsupported, "gain parameter outside the rendered subset", 0, info.id);
+        p.metadata = State::gain_metadata(info.mix_gain_parameter_id, *gain);
+        if (info.gain_offset_db) {
+            oar_metadata_t m{};
+            m.type = ck_metadata_gain;
+            m.gain.id = s.offset_ids.at(info.id);
+            m.gain.param_type = ck_param_animated;
+            m.gain.animated_gains.animation_type = ck_animation_type_step;
+            m.gain.animated_gains.data.start = m.gain.animated_gains.data.end = static_cast<float>(*info.gain_offset_db);
+            m.duration = static_cast<int>(n);
+            p.metadata.push_back(m);
+        }
+        if (info.type == IamfElementType::object_based) {
+            if (!it->position) return s.fail(OarStatus::invalid_argument, "object frame without positions", 0, info.id);
+            const auto parts = State::segments(*it->position, first, n);
+            if (!parts) return s.fail(OarStatus::unsupported, "position parameter outside the rendered subset", 0, info.id);
+            for (const auto& part : *parts)
+                if (part.count < info.channels)
+                    return s.fail(OarStatus::unsupported, "fewer positions than objects", 0, info.id);
+            const auto positions = State::position_metadata(info, it->position->type, *parts);
+            p.metadata.insert(p.metadata.end(), positions.begin(), positions.end());
+        }
+        prepared.push_back(std::move(p));
+    }
+    std::vector<std::pair<int, std::vector<oar_metadata_t>>> group_gains;
+    for (std::uint32_t sub_mix = 0; sub_mix < frame.output_mix_gains.size(); ++sub_mix) {
+        const auto& g = frame.output_mix_gains[sub_mix];
+        const auto group = s.groups.find(sub_mix);
+        if (group == s.groups.end())
+            return s.fail(OarStatus::invalid_argument, "output mix gain for a sub-mix without elements");
+        const auto parts = State::segments(g, first, n);
+        if (!parts) return s.fail(OarStatus::unsupported, "output mix gain outside the rendered subset");
+        group_gains.emplace_back(group->second, State::gain_metadata(g.id, *parts));
+    }
+
+    for (const auto& p : prepared) {
+        for (auto m : p.metadata) {
+            const int r = oar_update_audio_element_metadata(s.oar, p.info->id, &m);
+            if (r != ck_oar_ok) return s.fail_backend("element metadata", r, p.info->id);
+        }
+        s.input.resize(std::size_t(n) * p.info->channels);
+        for (std::size_t c = 0; c < p.info->channels; ++c)
+            std::ranges::copy(p.frame->planes[c].samples, s.input.begin() + std::ptrdiff_t(c * n));
+        if (const auto r = s.feed(*p.info, s.input.data()); r != OarStatus::ok) return r;
+    }
+    for (auto& [group, metadata] : group_gains)
+        for (auto m : metadata) {
+            const int r = oar_update_metadata(s.oar, static_cast<std::uint32_t>(group), &m);
+            if (r != ck_oar_ok) return s.fail_backend("output mix gain", r);
+        }
+    return s.render_block(output);
+}
+
+OarStatus OarRenderer::drain(std::vector<std::vector<float>>& output) {
+    auto& s = *state_;
+    if (const auto r = s.usable(); r != OarStatus::ok) return r;
+    output.assign(s.channels.size(), {});
+    const auto n = s.config.block_samples;
+    std::vector<float> silence;
+    std::vector<std::vector<float>> block;
+    while (output[0].size() < s.tail) {
+        for (const auto& e : s.elements) {
+            silence.assign(std::size_t(n) * e.channels, 0.0f);
+            if (const auto r = s.feed(e, silence.data()); r != OarStatus::ok) return r;
+        }
+        if (const auto r = s.render_block(block); r != OarStatus::ok) return r;
+        for (std::size_t c = 0; c < block.size(); ++c)
+            output[c].insert(output[c].end(), block[c].begin(), block[c].end());
+    }
+    for (auto& plane : output) plane.resize(s.tail);
+    s.drained = true;
+    return OarStatus::ok;
+}
+
+OarStatus OarRenderer::reset() { return state_->build(); }
+
+} // namespace ooa

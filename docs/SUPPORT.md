@@ -21,7 +21,7 @@
 
 ## IAMF 与 OAR
 
-IAMF v2.0.0 与 OAR v1.0.0 已完成[格式范围与依赖评估](formats/iamf-oar.md)：渲染前元素信号取自 libiamf 2.0.1 的 presentation 接点，liboar（`a7a5cc8`，含双耳渲染器）与仅 LPCM 的 libiamf 有离线固定配方，可由 `tools/build_sdk.py` 构建。实验性 C++ 组件 `ooa_iamf_adapter` 读取原始 IAMF OBU 序列中的 48 kHz LPCM：交付所选 mix presentation 各元素的渲染前 PCM、元素与信号身份、按子块精确时间的位置与增益参数，并把对象（极坐标）与 mono/stereo 声道元素绑定为场景帧，见[适配器](formats/iamf-oar.md#适配器)。其他编码、容器、场景元素的场景绑定与 OAR 渲染尚未提供；C ABI 与 CLI 不读取 IAMF。
+IAMF v2.0.0 与 OAR v1.0.0 已完成[格式范围与依赖评估](formats/iamf-oar.md)：渲染前元素信号取自 libiamf 2.0.1 的 presentation 接点，liboar（`a7a5cc8`，含双耳渲染器）与仅 LPCM 的 libiamf 有离线固定配方，可由 `tools/build_sdk.py` 构建。实验性 C++ 组件 `ooa_iamf_adapter` 读取原始 IAMF OBU 序列中的 48 kHz LPCM：交付所选 mix presentation 各元素的渲染前 PCM、元素与信号身份、按子块精确时间的位置与增益参数，并把对象（极坐标）与 mono/stereo 声道元素绑定为场景帧，见[适配器](formats/iamf-oar.md#适配器)。实验性 `ooa_oar_renderer` 把这些帧经 liboar 渲染到 stereo、5.1、7.1、5.1.4、7.1.4（2、6、8、10、12 路）与双耳，声明延迟与尾部；扬声器目标逐样本更新位置，双耳目标只接受 48 kHz、32–16384 样本的块，且每块更新一次位置，见 [OAR 渲染器](formats/iamf-oar.md#oar-渲染器)。运动中的极坐标位置沿大圆弧移动，不绑定到场景帧；可伸缩多层声道元素被拒绝。两者打包为可迁移的 `OpenObjectAudioIamf` C++ SDK。其他编码与容器、场景元素的场景绑定尚未提供；C ABI 与 CLI 不读取 IAMF。
 
 ## ADM/BW64 与通用场景
 

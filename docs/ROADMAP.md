@@ -189,8 +189,8 @@ CLI 子命令按实际实现逐项提供：
 | --- | --- | --- |
 | P0 | ADM/BW64 | 具名点对象/DirectSpeakers profile、独立 C++ 读取组件；实际 TrackUID/PCM 绑定、programme、精确 block 时序、分块/seek、独立渲染与安装消费 |
 | P0 | 既有格式和接口 | 新依赖组合下保留 JOC 原生 profile、旧 C ABI 和独立宿主行为 |
-| P1.1 | IAMF 与 OAR | 渲染前的元素信号与参数、mix presentation、trim/gain；具名对象子集和独立 OAR 输出。格式范围、提取接点与固定依赖见[格式范围记录](formats/iamf-oar.md) |
-| P1.2 | 耳机渲染 | HRTF/BRIR 数据与坐标、真实两耳响应、延迟/尾部及具名输出 profile |
+| P1.1 | IAMF 与 OAR | 渲染前的元素信号与参数、mix presentation、trim/gain；具名对象子集和独立 OAR 输出。格式范围、提取接点与固定依赖见[格式范围记录](formats/iamf-oar.md)；48 kHz LPCM 子集的适配器与 OAR 扬声器渲染已实现 |
+| P1.2 | 耳机渲染 | HRTF/BRIR 数据与坐标、真实两耳响应、延迟/尾部及具名输出 profile。OAR 双耳输出已实现，嵌入滤波器的测量来源数据集尚未公开 |
 | P1.3 | HOA | 由实际适配器交付的系数，首先验证一阶 ACN/SN3D 的身份、极性、旋转和输出 |
 | P2 | S-ADM | 元数据帧与独立 PCM 同步、状态保持和重同步，逐项增加运输范围 |
 | P2 | TrueHD 对象音频 | presentation 与真实对象信号、OAMD/ISF、随机访问、时钟和语义绑定 |

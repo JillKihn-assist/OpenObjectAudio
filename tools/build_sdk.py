@@ -489,7 +489,7 @@ def build(args) -> int:
     staging = install_root / f".{name}.staging-{token}"
     relocated = install_root / f".{name} relocated-{token}"
     scratch = [build_dir / f"installed-consumer-{token}", build_dir / f"installed-adm-consumer-{token}",
-               build_dir / f"adm-fixtures-{token}"]
+               build_dir / f"adm-fixtures-{token}", build_dir / f"installed-iamf-consumer-{token}"]
     final = install_root / name
     consumers = []
 
@@ -509,6 +509,8 @@ def build(args) -> int:
         if adm_writer and any(relocated.glob("lib*/cmake/OpenObjectAudioAdm")):
             run([str(adm_writer), "--write-fixtures", str(scratch[2])], log, env=env)
             consume("tests/installed_adm", scratch[1], f"-DOOA_ADM_FIXTURE_DIR={scratch[2]}")
+        if any(relocated.glob("lib*/cmake/OpenObjectAudioIamf")):
+            consume("tests/installed_iamf", scratch[3])
         previous = install_root / f".{name}.previous-{token}"
         if final.exists():
             final.rename(previous)

@@ -54,7 +54,7 @@ python3 tools/build_sdk.py build --config full --materials /path/to/materials \
 - `BUILD/<配置>-<变体>`：libooa 构建树、构建树身份记录 `ooa-sdk-tree.json`，以及本次运行的报告 `ooa-sdk-build.json`。
 - `INSTALL/<配置>-<变体>`：安装好的 SDK。安装先写入同级私有目录，迁移到带空格的路径后运行消费测试，全部通过才替换同名旧 SDK；失败时删除未发布的副本与消费端构建树，原有 SDK 保持不变。
 
-消费测试为 [tests/installed](../tests/installed/README.md) 的 C11、ctypes 与 Python 封装测试；完整配置另用构建树中的 `ooa_cli_fixture` 生成多节目输入，并以 `ooa_adm_reader_tests --write-fixtures` 生成的自写 BW64 素材运行 [tests/installed_adm](../tests/installed_adm/README.md)。`--skip-tests` 只跳过构建树中的 CTest；安装消费测试始终执行。
+消费测试为 [tests/installed](../tests/installed/README.md) 的 C11、ctypes 与 Python 封装测试；完整配置另用构建树中的 `ooa_cli_fixture` 生成多节目输入，并以 `ooa_adm_reader_tests --write-fixtures` 生成的自写 BW64 素材运行 [tests/installed_adm](../tests/installed_adm/README.md)，安装了 IAMF/OAR 套件时再运行 [tests/installed_iamf](../tests/installed_iamf/README.md)。`--skip-tests` 只跳过构建树中的 CTest；安装消费测试始终执行。
 
 ## 缓存身份
 

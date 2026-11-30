@@ -1,0 +1,21 @@
+# IAMF/OAR C++ SDK 安装验证
+
+实验性 IAMF/OAR 套件通过 `OpenObjectAudioIamf::iamf` 提供 [IAMF 适配器](../../docs/formats/iamf-oar.md#适配器)（`IamfReader`）、[OAR 渲染器](../../docs/formats/iamf-oar.md#oar-渲染器)（`OarRenderer`）以及二者接口使用的场景类型。libiamf、liboar 及其双耳渲染器、Abseil 是共享库内部的静态后端，不导出符号。宿主使用与共享库匹配的目标架构、C++ 编译器、标准库和 ABI 选项。
+
+套件在配置 `OOA_OAR_PREFIX` 与 `OOA_IAMF_PREFIX` 时构建，两个前缀分别来自 [OAR](../../third_party/oar/README.md) 与 [libiamf](../../third_party/iamf/README.md) 的固定配方。`OpenObjectAudioIamf_NOTICES_DIR` 指向依赖来源、补丁、收据与许可。
+
+```cmake
+find_package(OpenObjectAudioIamf 0.2.0 EXACT CONFIG REQUIRED)
+target_link_libraries(my_iamf_client PRIVATE OpenObjectAudioIamf::iamf)
+```
+
+本工程在迁移后的安装目录中运行 `ooa.installed_iamf`：用仓库的[码流写出器](../fixtures/iamf_stream.hpp)生成 LPCM IAMF 流，经安装的 `IamfReader` 解出元素 PCM 与场景帧，再由安装的 `OarRenderer` 渲染到 5.1 与双耳，核对信号身份、+110° 声源落在左环绕、左耳更响、输出有限，以及双耳尾部的长度。Windows 上测试把安装目录的 `bin` 加到 `PATH` 前端（需要 CMake 3.22）。
+
+```sh
+cmake -S tests/installed_iamf -B /tmp/iamf-consumer -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH="/path/to/relocated SDK"
+cmake --build /tmp/iamf-consumer
+ctest --test-dir /tmp/iamf-consumer --output-on-failure
+```
+
+[`tools/build_sdk.py`](../../docs/SDK_BUILD.md) 在完整配置中迁移安装目录后自动运行本工程。
