@@ -367,19 +367,19 @@ class RealCliTests(unittest.TestCase):
         self.planes = [donors[source][channel] for _, source, channel in self.order]
         self.assertTrue(all(max(map(abs, plane)) > 0.01 for plane in self.planes))
 
-    def verify(self, planes, *, speakers=None, mode="exact", **limits):
+    def verify(self, planes, *, speakers=None, mode="exact", case=None, **limits):
         reference = self.root / "reference.wav"
         write_wave(reference, 48000, planes)
         manifest = self.root / "manifest.json"
         segment = {"sample_rate": 48000, "samples": len(planes[0]),
                    "speakers": speakers or [name for name, _, _ in self.order],
                    "pcm": {"mode": mode, **limits}, "reference": {"kind": "independent", "wav": str(reference)}}
-        manifest.write_text(json.dumps({"schema_version": 1, "cases": [{
+        case = case or {
             "id": "multi-dependent-programme-1", "input": {"path": str(self.input)},
             "command": ["decode", "{input}", "--programme", "1", "--base", "--output", "{output}"],
-            "segments": [segment],
             "metadata": [{"type": "configuration", "path": "presentation_source_id", "equals": 1},
-                         {"type": "configuration", "path": "signals", "equals": 16}]}]}))
+                         {"type": "configuration", "path": "signals", "equals": 16}]}
+        manifest.write_text(json.dumps({"schema_version": 1, "cases": [{**case, "segments": [segment]}]}))
         work = self.root / "work"
         call = subprocess.run([sys.executable, "-B", Path(verify_audio.__file__), manifest, "--cli", cli,
                                "--work", work, "--report", self.root / "report.json"], capture_output=True)
@@ -405,6 +405,38 @@ class RealCliTests(unittest.TestCase):
         code, report = self.verify([p[:-256] for p in self.planes])
         self.assertEqual(code, 1)
         self.assertIn("sample_count", report["cases"][0]["segments"][0]["failures"])
+
+    def test_rendered_7_1_4_speakers_carry_their_bed_signals(self):
+        caps = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
+        if not caps["features"]["oamd_render"] or not caps["features"]["joc"]:
+            self.skipTest("native JOC rendering unavailable")
+        room = Path(__file__).with_name("c_api_room.ec3")
+        scene = self.root / "scene.wav"
+        subprocess.run([cli, "decode", room, "--scene", "-o", scene], check=True, capture_output=True)
+        with verify_audio.FloatWave(scene) as wave:
+            values = verify_audio.floats(wave.read(wave.frames))
+        beds = [list(values[0::2]), list(values[1::2])]
+        silent = [0.0] * len(beds[0])
+        names = ["front_left", "front_right", "centre", "lfe", "side_left", "side_right", "rear_left",
+                 "rear_right", "top_front_left", "top_front_right", "top_rear_left", "top_rear_right"]
+        case = {"id": "room-7.1.4", "input": {"path": str(room)},
+                "command": ["render", "{input}", "--target", "7.1.4", "--output", "{output}"],
+                "metadata": [{"type": "segment", "path": "target", "equals": "7.1.4"},
+                             {"type": "frame", "path": "render.native_profile", "equals": 1}]}
+        # The source's top-back bed pair feeds the top-rear speakers directly (S448
+        # Table 6). The renderer's float gain path differs from the decoded rows by
+        # about 1e-5 at most, far below the signal level the mutations move.
+        limits = {"mode": "tolerance", "max_abs_error": 1e-4, "rms_error": 1e-5}
+        code, report = self.verify([silent] * 10 + beds, speakers=names, case=case, **limits)
+        self.assertEqual(code, 0, report)
+        per_channel = report["cases"][0]["segments"][0]["pcm"]["per_channel"]
+        self.assertTrue(all(c["max_abs_error"] == 0 for c in per_channel[:10]))
+        for label, planes in (("swapped", [silent] * 10 + beds[::-1]),
+                              ("side", [silent] * 4 + beds + [silent] * 6)):
+            with self.subTest(label):
+                code, report = self.verify(planes, speakers=names, case=case, **limits)
+                self.assertEqual(code, 1)
+                self.assertIn("max_abs_error", report["cases"][0]["segments"][0]["failures"])
 
     def test_corrupt_input_reports_process_failure(self):
         self.input.write_bytes(self.input.read_bytes()[:-1])

@@ -2,6 +2,7 @@
 """Headless file/ABI consumer tests with two edits of the same synthetic AC-3 family stream."""
 import argparse
 import json
+import math
 from fractions import Fraction
 from pathlib import Path
 import struct
@@ -183,6 +184,32 @@ def compressed_wave(fmt, samples, payload):
     chunks += b"fact" + struct.pack("<II", 4, samples)
     chunks += b"data" + struct.pack("<I", len(payload)) + payload
     return b"RIFF" + struct.pack("<I", len(chunks) + 4) + b"WAVE" + chunks
+
+
+def put_bits(data, offset, width, value):
+    for i in range(width):
+        mask = 0x80 >> ((offset + i) % 8)
+        if value >> (width - 1 - i) & 1:
+            data[(offset + i) // 8] |= mask
+        else:
+            data[(offset + i) // 8] &= ~mask & 0xff
+
+
+def get_bits(data, offset, width):
+    value = 0
+    for i in range(offset, offset + width):
+        value = value << 1 | (data[i // 8] >> (7 - i % 8)) & 1
+    return value
+
+
+def eac3_crc(frame):
+    """CRC-16 (x^16 + x^15 + x^2 + 1) over a syncframe after its syncword, excluding the stored CRC."""
+    crc = 0
+    for byte in frame[2:-2]:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = (crc << 1 ^ (0x8005 if crc & 0x8000 else 0)) & 0xffff
+    return crc
 
 
 def wav_payload(path):
@@ -714,16 +741,22 @@ class FileConsumerTests(unittest.TestCase):
 
     def test_native_profiles(self):
         caps = json.loads(self.run_cli("capabilities").stdout)
+        # The C API's own answer for every profile ID 0…255, independent of the CLI's names.
+        listing = self.work / "profiles.txt"
+        subprocess.run([fixture, "native-profiles", listing], check=True)
+        self.assertEqual(sorted(caps["native_render_profiles"].values()),
+                         [int(line) for line in listing.read_text().split()])
         if not caps["features"]["oamd_render"]:
             self.assertEqual(caps["native_render_profiles"], {})
             return
         self.assertEqual(caps["native_render_profile"], 1)
-        self.assertEqual(caps["native_render_profiles"], {"s420-s448-v2": 1, "ooa-room-v1": 2})
+        self.assertEqual(caps["native_render_profiles"],
+                         {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3})
         if not caps["features"]["joc"]:
             return
         source = Path(__file__).with_name("c_api_room.ec3")
         waves = []
-        for name, profile in ((None, 1), ("s420-s448-v2", 1), ("ooa-room-v1", 2)):
+        for name, profile in ((None, 1), ("s420-s448-v2", 1), ("ooa-room-v1", 2), ("ooa-isf-reference-v1", 3)):
             wav = self.work / f"{name}.wav"
             args = ("--native-profile", name) if name else ()
             self.run_cli("render", source, "--target", "5.1", *args, "-o", wav)
@@ -731,8 +764,10 @@ class FileConsumerTests(unittest.TestCase):
             frames = [r for r in self.rows(wav) if r["type"] == "frame"]
             self.assertEqual([r["render"]["native_profile"] for r in frames], [profile, profile])
             waves.append(memoryview(wav_payload(wav)).cast("f"))
-        default, explicit_v2, room = waves
+        default, explicit_v2, room, isf_reference = waves
         self.assertEqual(default, explicit_v2)
+        # ISF reference v1 renders beds by the room-v1 rules.
+        self.assertEqual(isf_reference, room)
         for ch in (4, 5):
             self.assertLess(min(room[ch::6]), -0.01)
             self.assertGreater(max(room[ch::6]), 0.01)
@@ -742,6 +777,129 @@ class FileConsumerTests(unittest.TestCase):
         for args in (("--native-profile", "unknown"), ("--base", "--native-profile", "ooa-room-v1")):
             self.run_cli("render", source, "--target", "5.1", *args, "-o", refused, ok=False)
             self.assertFalse(refused.exists())
+
+    def test_render_7_1_4_keeps_side_rear_and_height_pairs_apart(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        if not caps["features"]["oamd_render"] or not caps["features"]["joc"]:
+            self.skipTest("native JOC rendering unavailable")
+        room = Path(__file__).with_name("c_api_room.ec3")
+        original = bytearray(room.read_bytes())
+        self.assertEqual(eac3_crc(original), int.from_bytes(original[-2:], "big"))
+        frame, = (r for r in self.inspect(room) if r["type"] == "frame")
+        # The OAMD payload opens with the version, object count, program flags and
+        # bed flags (16 bits). The 10-bit standard bed mask follows; this source
+        # assigns its two JOC rows to the top-back pair.
+        mask_bit = frame["inspect_oamd_source"]["source_bit_offset"] + 16
+        self.assertEqual(get_bits(original, mask_bit, 10), 1 << 7)
+
+        def residual(channel, signal):
+            """Least-squares gain of signal in channel and the energy left over, relative to the channel."""
+            gain = sum(a * b for a, b in zip(channel, signal)) / sum(b * b for b in signal)
+            rest = sum((a - gain * b) ** 2 for a, b in zip(channel, signal))
+            return gain, rest / sum(a * a for a in channel)
+
+        names = ["front_left", "front_right", "centre", "lfe", "side_left", "side_right", "rear_left",
+                 "rear_right", "top_front_left", "top_front_right", "top_rear_left", "top_rear_right"]
+        # Standard bed mask bit, the bed roles it assigns, and the 7.1.4 speakers they feed.
+        for bit, bed_roles, speakers in ((3, (4, 5), (4, 5)), (4, (6, 7), (6, 7)),
+                                         (5, (8, 9), (8, 9)), (7, (12, 13), (10, 11))):
+            with self.subTest(bed_roles=bed_roles):
+                data = bytearray(original)
+                put_bits(data, mask_bit, 10, 1 << bit)
+                data[-2:] = eac3_crc(data).to_bytes(2, "big")
+                source = self.work / f"bed-{bit}.ec3"
+                source.write_bytes(data)
+                scene = self.work / f"bed-{bit}-scene.wav"
+                self.run_cli("decode", source, "--scene", "-o", scene)
+                elements = [e for r in self.rows(scene) if r["type"] == "frame" for e in r["elements"]]
+                self.assertEqual({(e["bed_role"], e["joc_row"]) for e in elements},
+                                 {(bed_roles[0], 0), (bed_roles[1], 1)})
+                rows = memoryview(wav_payload(scene)).cast("f")
+                signals = (rows[0::2], rows[1::2])
+
+                wav = self.work / f"bed-{bit}.wav"
+                self.run_cli("render", source, "--target", "7.1.4", "-o", wav)
+                # Side speakers precede rear ones, an order WAVE channel masks cannot express.
+                self.assertEqual(self.assert_wave(wav, 12, 2688), 0)
+                rows = self.rows(wav)
+                segment, = (r for r in rows if r["type"] == "segment")
+                self.assertEqual((segment["target"], [s["name"] for s in segment["speakers"]]), ("7.1.4", names))
+                self.assertEqual([r["render"]["native_profile"] for r in rows if r["type"] == "frame"], [1, 1])
+                pcm = memoryview(wav_payload(wav)).cast("f")
+                for ch, name in enumerate(names):
+                    channel = pcm[ch::12]
+                    if ch not in speakers:
+                        self.assertFalse(any(channel), name)
+                        continue
+                    # S448 Table 6 routes each bed channel directly to its speaker:
+                    # its own row fits at unit gain, the other row does not.
+                    own = speakers.index(ch)
+                    gain, rest = residual(channel, signals[own])
+                    self.assertAlmostEqual(gain, 1, delta=1e-3, msg=name)
+                    self.assertLess(rest, 1e-6, name)
+                    gain, rest = residual(channel, signals[1 - own])
+                    self.assertTrue(abs(gain - 1) > 0.05 or rest > 1e-3, name)
+
+    def test_isf_reference_renders_the_listener_balance_other_profiles_refuse(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        if not all(caps["features"][f] for f in ("oamd_render", "joc", "isf")):
+            self.skipTest("native ISF rendering unavailable")
+        room = Path(__file__).with_name("c_api_room.ec3")
+        # SR3.1.0.0 ISF (M1, M2, M3, U1) on the room source's two JOC rows plus two
+        # zero-matrix rows; "16" sets every trim configuration's listener balance to +1.
+        neutral, back = self.work / "isf-neutral.ec3", self.work / "isf-back.ec3"
+        subprocess.run([fixture, "isf-scene", neutral, room, "neutral"], check=True)
+        subprocess.run([fixture, "isf-scene", back, room, "16"], check=True)
+
+        scene = self.work / "isf-scene.wav"
+        self.run_cli("decode", back, "--scene", "-o", scene)
+        elements = [e for r in self.rows(scene) if r["type"] == "frame" for e in r["elements"]]
+        self.assertEqual([(e["isf_format"], e["isf_number"], e["joc_row"]) for e in elements[:4]],
+                         [(0, 1, 0), (0, 2, 1), (0, 3, 2), (0, 1, 3)])
+        self.assertEqual(len({e["isf_ring"] for e in elements[:3]}), 1)
+        self.assertNotEqual(elements[3]["isf_ring"], elements[0]["isf_ring"])
+        rows = memoryview(wav_payload(scene)).cast("f")
+        self.assertGreater(min(max(map(abs, rows[0::4])), max(map(abs, rows[1::4]))), 0.01)
+        self.assertNotEqual(list(rows[0::4]), list(rows[1::4]))
+        for row in (2, 3):
+            self.assertFalse(any(rows[row::4]))
+
+        # 5.1.4: L, R, C, LFE, Ls, Rs, Tfl, Tfr, Tbl, Tbr. Neutral controls reuse the
+        # target's ISF matrix in every profile.
+        profiles = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3}
+        outputs = []
+        for name, profile in profiles.items():
+            wav = self.work / f"neutral-{name}.wav"
+            self.run_cli("render", neutral, "--target", "5.1.4", "--native-profile", name, "-o", wav)
+            self.assert_wave(wav, 10, 2688)
+            self.assertEqual([r["render"]["native_profile"] for r in self.rows(wav) if r["type"] == "frame"],
+                             [profile, profile])
+            outputs.append(wav_payload(wav))
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertEqual(outputs[0], outputs[2])
+        neutral_pcm = memoryview(outputs[2]).cast("f")
+
+        # A listener balance on the M ring is refused by v2 and room v1 ...
+        refused = self.work / "refused.wav"
+        for name in ("s420-s448-v2", "ooa-room-v1"):
+            with self.subTest(profile=name):
+                error = self.run_cli("render", back, "--target", "5.1.4", "--native-profile", name, "-o", refused,
+                                     ok=False)
+                diagnostic = [json.loads(l) for l in error.stderr.splitlines() if l.startswith(b"{")][-1]
+                self.assertEqual(diagnostic["detail"], 16)  # OamdRenderError::unsupported_balance
+                self.assertFalse(refused.exists())
+        # ... and moved to the back by ISF reference v1: at +1 every reference send of
+        # the M ring lands on the rear wall, so the front speakers fall silent.
+        wav = self.work / "back.wav"
+        self.run_cli("render", back, "--target", "5.1.4", "--native-profile", "ooa-isf-reference-v1", "-o", wav)
+        self.assertEqual([r["render"]["native_profile"] for r in self.rows(wav) if r["type"] == "frame"], [3, 3])
+        pcm = memoryview(wav_payload(wav)).cast("f")
+        self.assertTrue(all(math.isfinite(v) for v in pcm))
+        energy = lambda samples, ch: sum(v * v for v in samples[ch::10])
+        for ch in (0, 1, 2):
+            self.assertGreater(max(map(abs, neutral_pcm[ch::10])), 0.01)
+            self.assertLess(max(map(abs, pcm[ch::10])), 1e-6)
+        self.assertGreater(energy(pcm, 4) + energy(pcm, 5), energy(neutral_pcm, 4) + energy(neutral_pcm, 5))
 
     def test_ac3_core_and_dependent_keep_both_signals(self):
         pcm = {}

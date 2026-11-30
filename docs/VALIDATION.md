@@ -209,6 +209,14 @@ macOS arm64 Release、ASan/UBSan 与 Linux arm64 Release 均通过完整 30 项 
 样本数包含裸流的滤波前后缀。输出保留真实信号的路由，未驱动的平面为零。旧头编译的 C11 调用方对四种算法选择和六个既有目标的 176 个 PCM 平面进行对照，1,081,344 字节 float32 数据与 `e83ed41` 基线一致；五份真实素材的旧 room-v1/5.1.4 WAVE 也逐字节一致。
 
 macOS arm64 Release、Debug ASan/UBSan 和 Linux arm64 Release 各通过完整 30 项 CTest与安装后的 2 项 C11／ctypes 消费测试。无可选后端的 macOS Release 构建通过 14 项核心测试，新目标按既有模块能力返回 `OOA_UNSUPPORTED`。这批验证覆盖原生渲染和宿主接口；通用场景的具名床可直通 12 路，ADM 点对象保留其原有布局准入范围。
+### CLI 入口
+
+`ooa render --target 7.1.4` 与 `--native-profile ooa-isf-reference-v1` 由 `ooa.cli` 验证。7.1.4 用例把自写 `c_api_room.ec3` 的 OAMD 标准床掩码依次改为侧环绕、后环绕、顶前和顶后各一对（重算 E-AC-3 CRC），先由 `decode --scene` 核对两路 JOC 信号绑定到对应床角色，再渲染为 12 路：sidecar 的扬声器顺序为 L、R、C、LFE、侧对、后对、顶前对、顶后对，未驱动的 10 路逐样本为零；被驱动的每路以单位增益拟合自身床信号，残余能量低于其能量的 10⁻⁶，另一路床信号则不能以单位增益拟合。`ooa.verify_audio_cli` 用解码出的床信号组装 12 路独立参考，按 `max_abs_error=1e−4`、`rms_error=1e−5` 判定通过（实测分别约为 1.0×10⁻⁵ 与 5.5×10⁻⁷，未驱动的 10 路误差为零），左右交换或移到侧对的参考均被检出。
+
+ISF 用例由测试夹具把同一素材改写为 SR3.1.0.0 ISF：两路原 JOC 行作为 M1、M2，另两行为零矩阵的 M3、U1，trim 为默认或九组配置均为 +1 的监听层 balance；夹具用库自带的 EMDF、OAMD 与 JOC 解析器复核改写结果。中性控制下三个 profile 渲染到 5.1.4 的 PCM 逐字节相同；+1 balance 时 v2 与 room v1 均以 `unsupported_balance` 拒绝且不发布输出，ISF reference v1 把 M 环参考发送全部移到后墙，L/R/C 的最大幅度低于 10⁻⁶，Ls/Rs 能量高于中性控制。`capabilities` 的 `native_render_profiles` 与测试夹具直接经 C 接口查询 ID 0…255 的结果一致。
+
+2026-11-30 Linux x64 完整 SDK 的 Release（Unix Makefiles、Ninja Multi-Config）与 ASan/UBSan 构建均通过上述用例及全部 41 项 CTest。
+
 ## SDK 构建入口
 
 [`tools/build_sdk.py`](SDK_BUILD.md) 用仓库已有的固定依赖脚本与第三方 CMake 配方构建依赖，再构建、测试、安装 libooa，并在迁移后的安装目录运行 C11、ctypes、Python 封装与 ADM C++ SDK 消费测试。缓存身份、复用、构建树重新配置与失败处理由 `ooa.build_sdk` 的脚本化组件测试覆盖。

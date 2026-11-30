@@ -1,15 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fixtures/ffmpeg/dependent_frame.hpp"
 #include "../src/cli/metadata.hpp"
+#ifdef OOA_TEST_ETSI_HEADER
+#include <ooa/emdf.hpp>
+#include <ooa/joc_decoder.hpp>
+#include <ooa/oamd.hpp>
+#include OOA_TEST_ETSI_HEADER
+#endif
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/intreadwrite.h>
 }
 #include <cstddef>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <string_view>
+#include <variant>
 
 static void write_frame(std::ostream &out, const std::vector<uint8_t> &bytes) {
     out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
@@ -126,6 +135,214 @@ static void write_marker_prefixes(std::ostream &output) {
     }
 }
 
+#ifdef OOA_TEST_ETSI_HEADER
+namespace isf_scene {
+using Bytes = std::vector<uint8_t>;
+
+unsigned bit_at(const Bytes &bytes, std::size_t bit) { return bytes.at(bit / 8) >> (7 - bit % 8) & 1; }
+unsigned field(const Bytes &bytes, std::size_t bit, unsigned width) {
+    unsigned value = 0;
+    for (unsigned i = 0; i < width; ++i) value = value << 1 | bit_at(bytes, bit + i);
+    return value;
+}
+
+struct Bits {
+    Bytes bytes;
+    std::size_t count{};
+    void put(unsigned width, uint64_t value) {
+        for (unsigned i = 0; i < width; ++i, ++count) {
+            if (count % 8 == 0) bytes.push_back(0);
+            if (value >> (width - 1 - i) & 1) bytes.back() |= 0x80 >> (count % 8);
+        }
+    }
+    void copy(const Bytes &source, std::size_t begin, std::size_t end) {
+        for (auto bit = begin; bit < end; ++bit) put(1, bit_at(source, bit));
+    }
+    void align() { put((8 - count % 8) % 8, 0); }
+    void append(const Bits &other) { copy(other.bytes, 0, other.count); }
+};
+
+ooa::JocCodebooks codebooks() {
+    using namespace ooa::etsi_ts103420;
+    return {joc_huff_code_coarse_generic,      joc_huff_code_fine_generic,
+            joc_huff_code_coarse_coeff_sparse, joc_huff_code_fine_coeff_sparse,
+            joc_huff_code_5ch_pos_index_sparse, joc_huff_code_7ch_pos_index_sparse};
+}
+
+// TS 103 420 OAMD: four ISF slots of SR3.1.0.0 (M1, M2, M3, U1), all active at 0 dB
+// from sample zero, then a trim element. With a balance its nine configurations
+// carry only that listener balance; without one the trim uses the defaults.
+Bits oamd(std::optional<int> balance) {
+    Bits objects, trim, payload;
+    objects.put(1, 0); // b_discard_unknown_element
+    objects.put(2, 0); // no sample offset
+    objects.put(3, 0); // one block update
+    objects.put(6, 0); // block offset factor
+    objects.put(2, 0); // no ramp
+    objects.put(1, 1); // no reserved timing bits
+    for (int slot = 0; slot < 4; ++slot) {
+        objects.put(1, 0); // active
+        objects.put(2, 0); // gain 0 dB
+        objects.put(1, 1); // default priority
+        objects.put(1, 0); // no additional table data
+    }
+    objects.align();
+    trim.put(1, 0);               // b_discard_unknown_element
+    trim.put(4, 0);               // warp off, reserved
+    trim.put(2, balance ? 2 : 0); // custom or default trim
+    for (int config = 0; balance && config < 9; ++config) {
+        trim.put(2, 0);       // transmitted, not disabled
+        trim.put(5, 0b10000); // listener balance only
+        trim.put(1, *balance > 0);
+        trim.put(4, std::abs(*balance) - 1); // |balance| = (code + 1) / 16
+    }
+    trim.put(1, 0); // no per-slot exemptions
+    trim.align();
+    payload.put(2, 0);      // version
+    payload.put(5, 3);      // four slots
+    payload.put(1, 0);      // not dynamic-only
+    payload.put(4, 0b0010); // content: ISF only
+    payload.put(3, 0);      // SR3.1.0.0
+    payload.put(1, 0);      // no alternate IDs
+    payload.put(4, 2);      // two elements
+    for (auto [id, element] : {std::pair{1u, &objects}, std::pair{2u, &trim}}) {
+        payload.put(4, id);
+        payload.put(4, element->bytes.size() - 1); // element size in bytes, one group
+        payload.put(1, 0);
+        payload.append(*element);
+    }
+    payload.align();
+    return payload;
+}
+
+// Codeword of symbol zero, an unchanged quantized value, in a JOC Huffman tree.
+std::vector<unsigned> zero_codeword(ooa::JocHuffmanTree tree) {
+    std::vector<std::pair<int, std::vector<unsigned>>> pending{{0, {}}};
+    while (!pending.empty()) {
+        auto [node, path] = std::move(pending.back());
+        pending.pop_back();
+        for (unsigned branch = 0; branch < 2; ++branch) {
+            auto next = path;
+            next.push_back(branch);
+            const int child = tree[static_cast<std::size_t>(node)][branch];
+            if (child == -1) return next;
+            if (child > 0) pending.emplace_back(child, std::move(next));
+        }
+    }
+    throw std::runtime_error("no zero symbol");
+}
+
+// The source's two transmitted JOC rows followed by two rows whose dense one-band
+// matrices stay at the zero level, so their reconstructed signals are silent.
+Bits four_rows(const Bytes &frame, ooa::BitRange joc) {
+    constexpr unsigned channels_for_config[]{5, 7, 7, 5, 7};
+    auto decoder = ooa::JocDecoder::create(codebooks());
+    auto source = decoder->decode(joc);
+    if (source.error != ooa::JocDecodeError::none || source.frame.objects.size() != 2)
+        throw std::runtime_error("the source needs two JOC rows");
+    auto bit = joc.start_bit + 30; // downmix, object count, extension, clip gain, sequence
+    for (int row = 0; row < 2; ++row) {
+        if (!bit_at(frame, bit++)) continue;
+        const bool steep = bit_at(frame, bit + 5);
+        bit += 7 + (steep ? 5 * (bit_at(frame, bit + 6) + 1) : 0);
+    }
+    Bits rows;
+    rows.copy(frame, joc.start_bit, joc.start_bit + 3);
+    rows.put(6, 3); // four objects
+    rows.copy(frame, joc.start_bit + 9, bit);
+    for (int row = 0; row < 2; ++row) {
+        rows.put(1, 1); // side information present
+        rows.put(3, 0); // one parameter band
+        rows.put(4, 0); // dense, 96 steps, smooth, one data point
+    }
+    rows.copy(frame, bit, joc.start_bit + joc.bit_count - source.frame.padding_bits);
+    const auto zero = zero_codeword(ooa::etsi_ts103420::joc_huff_code_coarse_generic);
+    for (unsigned n = 0; n < 2 * channels_for_config[field(frame, joc.start_bit, 3)]; ++n)
+        for (auto b : zero) rows.put(1, b);
+    rows.align();
+    return rows;
+}
+
+ooa::EmdfParseResult container(const Bytes &frame) {
+    const auto footer = frame.size() * 8 - 32; // auxdatal, auxdatae, crcrsv, crc2
+    const auto bits = field(frame, footer, 14);
+    return ooa::parse_emdf(frame, footer - bits, bits);
+}
+
+// Replace the OAMD and JOC payloads of a single E-AC-3 syncframe whose auxiliary
+// data holds one EMDF container with exactly those two payloads. Audio blocks
+// stay; the frame grows by whole words when the new container needs room.
+Bytes build(const Bytes &source, std::optional<int> balance) {
+    const auto parsed = container(source);
+    if (parsed.error != ooa::EmdfError{} || parsed.container.payloads.size() != 2 ||
+        parsed.container.payloads[0].id != 11 || parsed.container.payloads[1].id != 14)
+        throw std::runtime_error("the source needs one OAMD and one JOC payload");
+    const auto start = source.size() * 8 - 32 - parsed.consumed_bits;
+    const auto &oamd_range = parsed.container.payloads[0].data;
+    const auto &joc_range = parsed.container.payloads[1].data;
+    if (oamd_range.bit_count >= 256 * 8 || joc_range.bit_count >= 256 * 8)
+        throw std::runtime_error("payload sizes need one variable_bits(8) group");
+    const auto new_oamd = oamd(balance);
+    const auto new_joc = four_rows(source, joc_range);
+    Bits body; // version, key, payload IDs, configurations and protection are kept
+    body.copy(source, start + 32, oamd_range.start_bit - 9);
+    body.put(9, new_oamd.bytes.size() << 1);
+    body.append(new_oamd);
+    body.copy(source, oamd_range.start_bit + oamd_range.bit_count, joc_range.start_bit - 9);
+    body.put(9, new_joc.bytes.size() << 1);
+    body.append(new_joc);
+    body.copy(source, joc_range.start_bit + joc_range.bit_count,
+              start + parsed.consumed_bits - parsed.container.padding_bits);
+    body.align();
+    Bits tail;
+    tail.put(16, 0x5838);
+    tail.put(16, body.bytes.size());
+    tail.append(body);
+    const auto aux_bits = tail.count;
+    tail.put(14, aux_bits);
+    tail.put(1, 1); // auxdatae
+
+    const auto size = std::max(source.size(), 2 * ((start + tail.count + 17 + 15) / 16));
+    Bytes frame(source.begin(), source.begin() + static_cast<std::ptrdiff_t>((start + 7) / 8));
+    frame.resize(size);
+    eac3_fixture::write(frame, static_cast<int>(start), static_cast<int>((8 - start % 8) % 8), 0);
+    const auto new_start = size * 8 - 17 - tail.count;
+    for (std::size_t i = 0; i < tail.count; ++i)
+        eac3_fixture::write(frame, static_cast<int>(new_start + i), 1, bit_at(tail.bytes, i));
+    eac3_fixture::write(frame, 21, 11, static_cast<unsigned>(size / 2 - 1)); // frmsiz
+    eac3_fixture::update_crc(frame);
+
+    // Check the result with the library's own EMDF, OAMD and JOC parsers.
+    const auto check = container(frame);
+    if (check.error != ooa::EmdfError{} || check.container.payloads.size() != 2)
+        throw std::runtime_error("rebuilt EMDF");
+    auto decoded = ooa::OamdDecoder{}.decode(check.container.payloads[0].data);
+    if (decoded.error != ooa::OamdError::none || decoded.frame.program.slots.size() != 4 ||
+        !std::holds_alternative<ooa::OamdIsfSlot>(decoded.frame.program.slots[0]))
+        throw std::runtime_error("rebuilt OAMD");
+    auto rows = ooa::JocDecoder::create(codebooks())->decode(check.container.payloads[1].data);
+    if (rows.error != ooa::JocDecodeError::none || rows.frame.objects.size() != 4)
+        throw std::runtime_error("rebuilt JOC");
+    return frame;
+}
+} // namespace isf_scene
+#endif
+
+// The C API's answer for every native render profile ID 0…255, one supported ID per line.
+static void write_native_profiles(std::ostream &output) {
+    ooa_api_v1 api{};
+    cli::require(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
+    for (uint32_t id = 0; id < 256; ++id) {
+        auto query = cli::sized<ooa_capability_query>();
+        query.feature = OOA_CAP_OAMD_RENDER;
+        query.native_profile_known = 1;
+        query.native_profile = id;
+        auto info = cli::sized<ooa_capability_info>();
+        cli::require(api.query_capability(&query, &info), "query_capability");
+        if (info.supported) output << id << '\n';
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     const auto mode = std::string_view(argv[1]);
@@ -144,6 +361,24 @@ int main(int argc, char **argv) {
         std::ofstream out(argv[2], std::ios::binary);
         write_multi_dependent(out, static_cast<unsigned>(argv[3][0] - '0'));
         return out ? 0 : 1;
+    }
+    if (mode == "isf-scene") {
+#ifdef OOA_TEST_ETSI_HEADER
+        // isf-scene OUT SOURCE {neutral | BALANCE}: BALANCE is ±1…16, in sixteenths.
+        if (argc != 5) return 2;
+        std::optional<int> balance;
+        if (std::string_view(argv[4]) != "neutral") {
+            balance = std::stoi(argv[4]);
+            if (*balance == 0 || std::abs(*balance) > 16) return 2;
+        }
+        std::ifstream source(argv[3], std::ios::binary);
+        const auto scene = isf_scene::build({std::istreambuf_iterator<char>(source), {}}, balance);
+        std::ofstream out(argv[2], std::ios::binary);
+        write_frame(out, scene);
+        return out ? 0 : 1;
+#else
+        return 2;
+#endif
     }
     if (argc != 3) return 2;
     if (mode == "wave") {
@@ -187,6 +422,8 @@ int main(int argc, char **argv) {
         write_marker_prefixes(out);
     } else if (mode == "programmes") {
         write_programmes(out);
+    } else if (mode == "native-profiles") {
+        write_native_profiles(out);
     } else if (mode == "multi-dependent") {
         write_multi_dependent(out);
     } else if (mode == "native") {

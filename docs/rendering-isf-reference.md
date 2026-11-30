@@ -10,7 +10,7 @@ C++ 使用 `OamdRenderProfile::ooa_isf_reference_v1`。C ABI 1.1 在 `ooa_render
 
 ISF 输入需要实际目标和固定 5.1.4 参考目标的标准有符号矩阵。两者按格式、输入槽身份和扬声器身份读取并复制；缺少被渲染格式的参考行返回 `missing_isf_matrix`。固定参考全频列顺序为 L、R、C、Ls、Rs、Tfl、Tfr、Tbl、Tbr，LFE 沿既有旁路。旧算法使用原有表依赖。
 
-当前 CLI 的具名选择仍为 S420/S448 v2 和 room-v1；本算法通过 C/C++ 接口选择。
+CLI 以 `--native-profile ooa-isf-reference-v1` 选择本算法，sidecar 每帧的 `render.native_profile` 为 3。
 
 ## 参考残差公式
 
