@@ -11,7 +11,7 @@
 
 `--variant release` 生成 Release 产物。`--variant sanitize` 以 Debug 和 `OOA_ENABLE_SANITIZERS=ON` 构建 libooa；FFmpeg、KISS FFT、libear 与 libadm/Expat 通过 `CFLAGS`、`CXXFLAGS`、`LDFLAGS` 追加 `-fsanitize=address,undefined`，Boost 使用 `--sanitizers`。两种变体的依赖、构建目录和安装目录各自独立。
 
-构建、安装和 CTest 都显式传递配置名（`--config Release|Debug`、`ctest -C`），程序按单配置或多配置生成器的目录布局查找，因此 `CMAKE_GENERATOR` 可以是 Unix Makefiles、Ninja 或 Ninja Multi-Config 等。
+构建、安装和 CTest 都显式传递配置名（`--config Release|Debug`、`ctest -C`），程序按单配置或多配置生成器的目录布局查找，因此 `CMAKE_GENERATOR` 可以是 Unix Makefiles、Ninja 或 Ninja Multi-Config 等。Windows 上未设置时使用 CMake 默认的 Visual Studio 生成器；默认核心配置已用 MSVC 验证，完整配置的 FFmpeg 等依赖脚本需要 Unix 工具链。
 
 ## 外部材料
 

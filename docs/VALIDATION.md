@@ -225,6 +225,16 @@ macOS arm64 Release、Debug ASan/UBSan 和 Linux arm64 Release 各通过完整 3
 
 完整 SDK 工作流在推送到 `main`、改动文档以外内容的 PR 以及手动触发时运行；同一 PR 或分支的新推送会取消尚未完成的旧运行，`main` 上的运行逐个保留。默认核心由[基础工作流](../.github/workflows/core.yml)在 Ubuntu x64、Ubuntu arm64 与 macOS 上构建，安装消费测试包括 `ooa.installed_python`，并在缺少解码后端时验证能力错误。不同 runner 之间恢复的依赖缓存按内容身份校验后复用。由 ETSI 附件生成的表不写入 Actions 缓存，每次运行重新提取。上述结果为同一实现在 Linux x64 上的构建与行为证据；跨实现误差预算与商业 renderer 等价性仍按独立参考验收。
 
+## Windows 默认核心
+
+内部静态核心以 `ooa_core` 为文件名，公开共享库独占 `ooa.dll` 及其导入库 `ooa.lib`，CMake 目标名与 `OOA::ooa` 保持不变。安装消费工程在 Windows 上把迁移后的 `bin` 加到各测试的 `PATH` 前端。补丁文件在各平台按原字节检出，其固定哈希不受换行转换影响。
+
+2026-11-30 的[基础工作流](../.github/workflows/core.yml)在 GitHub Actions `windows-latest` 上使用 Visual Studio 18 2026 生成器、MSVC 19.52.37029 与 Python 3.15.2：默认核心 Release 通过 16 项 CTest；安装目录迁移到含空格的新路径后，`ooa.installed_c_api`、`ooa.installed_c_api_ffi`、`ooa.installed_python` 通过。Ubuntu x64 与 Ubuntu arm64 同一工作流继续通过。macOS 任务当日在 fork 上多次重试都未取得 GitHub 托管的 macOS arm64 runner（排队 15 分钟后取消），这些改动尚未在 macOS 上运行。
+
+本机 Windows 11 x64、Visual Studio 2026 Build Tools（MSVC 19.52）、CMake 4.4 另验证 Ninja、Ninja Multi-Config 与 Visual Studio 18 2026 三种生成器：Release 均通过 16 项 CTest，迁移后的消费工程在 Ninja 与 Visual Studio 生成器下通过 3 项测试（多配置消费端的 Release 与 Debug 配置均通过）。`tools/build_sdk.py build --config core` 在 Visual Studio 生成器下完成构建、测试、安装迁移与消费。
+
+MSVC Debug 配置（`_ITERATOR_DEBUG_LEVEL=2`）中 16 项里的 `ooa.c_api_allocation` 终止：调试迭代器在 `noexcept` 移动操作中分配代理对象，测试注入的 `bad_alloc` 因而触发 `std::terminate`。以 `_ITERATOR_DEBUG_LEVEL=0` 构建的 Debug 配置中该测试通过，其余 15 项在默认 Debug 配置中通过。完整后端（FFmpeg 文件 I/O 等依赖的构建脚本需要 Unix 工具链）、CLI 与 ADM SDK 未在 Windows 上验证。
+
 ## 离线manifest工具
 
 `tools/corpus_manifest.py`仅读取本地文件，使用Python标准库逐块计算SHA-256。`record`生成单资产manifest，多个记录可合并到同一`assets`数组；`verify`核对必需追溯字段、实际长度与哈希。许可文本和授权判断由登记者提供；`matched`仅表示文件身份一致。
