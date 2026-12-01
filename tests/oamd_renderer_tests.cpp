@@ -1060,6 +1060,146 @@ void surround_7_1_4_bed_endpoints() {
     }
 }
 
+// 9.1.6 takes the S448 Table A.9 (22.2) speakers of a 9.1.6 room. Every check
+// names outputs by role; compare_planes also reverses the output order.
+void surround_9_1_6() {
+    using R = Role;
+    const auto layout = make_oamd_layout(Layout::surround_9_1_6);
+    const std::vector<R> roles{R::front_left,     R::front_right,     R::centre,        R::lfe,
+                               R::side_left,      R::side_right,      R::rear_left,     R::rear_right,
+                               R::wide_left,      R::wide_right,      R::top_front_left, R::top_front_right,
+                               R::top_side_left,  R::top_side_right,  R::top_rear_left, R::top_rear_right};
+    constexpr std::array<std::array<double, 2>, 16> polar{{{30, 0},   {-30, 0},  {0, 0},    {0, 0},
+                                                           {90, 0},   {-90, 0},  {135, 0},  {-135, 0},
+                                                           {60, 0},   {-60, 0},  {30, 30},  {-30, 30},
+                                                           {90, 30},  {-90, 30}, {135, 30}, {-135, 30}}};
+    CHECK(layout.size() == roles.size());
+    for (std::size_t i = 0; i < layout.size(); ++i) {
+        CHECK(layout[i].role == roles[i]);
+        if (roles[i] == R::lfe) continue;
+        CHECK(layout[i].position && layout[i].position->azimuth == polar[i][0] &&
+              layout[i].position->elevation == polar[i][1] && layout[i].position->distance == 1);
+    }
+    const auto target = oamd_render::qualify(layout);
+    CHECK(target && target->mid == 6 && target->top == 6);
+
+    // Table 6, configuration 7: the sixteen-slot bed (Lw/Rw in the last two slots)
+    // reaches the output of its own identity alone, at unit gain, under every profile.
+    const auto native = decode("1e197fc436000221084210842108421084200100");
+    const std::array<OamdSpeaker, 16> labels{
+        OamdSpeaker::left,           OamdSpeaker::right,           OamdSpeaker::centre,
+        OamdSpeaker::lfe,            OamdSpeaker::left_surround,   OamdSpeaker::right_surround,
+        OamdSpeaker::left_back,      OamdSpeaker::right_back,      OamdSpeaker::top_front_left,
+        OamdSpeaker::top_front_right, OamdSpeaker::top_side_left,  OamdSpeaker::top_side_right,
+        OamdSpeaker::top_back_left,  OamdSpeaker::top_back_right,  OamdSpeaker::left_wide,
+        OamdSpeaker::right_wide};
+    CHECK(native.program.slots.size() == labels.size());
+    constexpr std::array outputs{0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 10u, 11u, 12u, 13u, 14u, 15u, 8u, 9u};
+    for (std::size_t slot = 0; slot < labels.size(); ++slot) {
+        CHECK(std::get<OamdBedSlot>(native.program.slots[slot]).speaker == labels[slot]);
+        Stream stream;
+        stream.submit(native, 0, 0, 0, {}, JocSignalStatus::ok, slot);
+        const auto frame = stream.take(1536);
+        std::vector<double> expected(layout.size());
+        expected[outputs[slot]] = 1;
+        for (const auto profile : profiles) compare_planes(*frame, layout, expected, 0, profile, slot);
+    }
+
+    // Point panning on the Table A.9 targets, against hand-computed gains: a
+    // point halfway between two targets gives each cos(pi/4); one on a target
+    // reaches it alone.
+    const auto all = oamd_render::panner_speakers(*target, {OamdHorizontalZone::all, true});
+    CHECK(all.positions.size() == 15);
+    const auto gains_at = [&](const oamd_render::PannerSpeakers& speakers, const oamd_render::XYZ& position) {
+        const auto gains = oamd_render::point_gains(speakers.positions, position);
+        std::vector<double> out(layout.size());
+        for (std::size_t i = 0; i < gains.size(); ++i) out[speakers.channels[i]] = gains[i];
+        return out;
+    };
+    const double h = std::numbers::sqrt2 / 2;
+    const struct {
+        oamd_render::XYZ position;
+        std::vector<std::pair<std::size_t, double>> sends;
+    } points[]{
+        {{0, .2929 / 2, 0}, {{0, h}, {8, h}}},            // L to Lw
+        {{1, (.2929 + .5) / 2, 0}, {{9, h}, {5, h}}},     // Rw to Rss
+        {{0, .75, 0}, {{4, h}, {6, h}}},                  // Lss to Lb
+        {{0, .2929, 0}, {{8, 1}}},                        // Lw
+        {{.5, 0, 0}, {{2, 1}}},                           // C
+        {{.25, .375, 1}, {{10, h}, {12, h}}},             // Tfl to Tsl
+        {{.75, .625, 1}, {{13, h}, {15, h}}},             // Tsr to Tbr
+        {{0, 0, .5}, {{0, h}, {10, h}}},                  // L to Tfl
+    };
+    for (const auto& [position, sends] : points) {
+        std::vector<double> expected(layout.size());
+        for (const auto& [channel, gain] : sends) expected[channel] = gain;
+        const auto actual = gains_at(all, position);
+        for (std::size_t ch = 0; ch < layout.size(); ++ch) CHECK(std::abs(actual[ch] - expected[ch]) < 1e-12);
+    }
+    // S420 Table A.7 puts the wide pair in the side zone only.
+    const auto zone = [&](OamdHorizontalZone horizontal, bool elevation) {
+        std::vector<R> out;
+        for (const auto ch : oamd_render::panner_speakers(*target, {horizontal, elevation}).channels)
+            out.push_back(layout[ch].role);
+        return out;
+    };
+    using Z = OamdHorizontalZone;
+    CHECK((zone(Z::exclude_side, false) == std::vector{R::front_left, R::front_right, R::centre, R::rear_left,
+                                                         R::rear_right}));
+    CHECK((zone(Z::exclude_back, false) == std::vector{R::front_left, R::front_right, R::centre, R::side_left,
+                                                         R::side_right, R::wide_left, R::wide_right}));
+    CHECK((zone(Z::surround_only, false) == std::vector{R::side_left, R::side_right}));
+    CHECK((zone(Z::screen_only, false) == std::vector{R::front_left, R::front_right, R::centre}));
+    CHECK((zone(Z::centre_and_back_only, true) == std::vector{R::centre, R::rear_left, R::rear_right,
+                                                                R::top_front_left, R::top_front_right,
+                                                                R::top_side_left, R::top_side_right,
+                                                                R::top_rear_left, R::top_rear_right}));
+    // With the side zone excluded, a point at the wide target pans between L and Lb.
+    const double a = std::numbers::pi / 2 * .2929;
+    const auto no_side = gains_at(oamd_render::panner_speakers(*target, {Z::exclude_side, true}), {0, .2929, 0});
+    CHECK(std::abs(no_side[0] - std::cos(a)) < 1e-12 && std::abs(no_side[6] - std::sin(a)) < 1e-12);
+
+    // S448 Pseudocode 16 caps the default trim at 0 dB; num_mid = num_top = 6
+    // select Table 7 configuration 8, as 7.1.4 does. The left-wall point at
+    // Y = 15/62 pans between L and Lw.
+    CHECK(oamd_render::trim_db({}, *target, {0, 1, 1}) == 0);
+    constexpr double y = 15. / 62;
+    const double amplitude = std::pow(10., -6 * (2 * y) / 20), angle = std::numbers::pi / 2 * y / .2929;
+    std::vector<double> expected(layout.size());
+    expected[0] = amplitude * std::cos(angle);
+    expected[8] = amplitude * std::sin(angle);
+    for (const auto* packet : {"0108540004403e01004002", "0108540004403e01004022"}) {
+        auto trimmed = decode(packet);
+        auto& trim = std::get<OamdTrim>(trimmed.elements.at(1).data);
+        trim.mode = OamdTrimMode::custom;
+        trim.configs.assign(9, {OamdTrimMode::custom});
+        trim.configs[7].surround_db = -12;
+        trim.configs[8].surround_db = -6;
+        Stream stream;
+        stream.submit(trimmed);
+        const auto frame = stream.take(1536);
+        // 9.1.6 is not a 5.1.X target, so the warp bit is bypassed.
+        for (const auto profile : profiles) compare_planes(*frame, layout, expected, 0, profile);
+    }
+
+    // No TS 103 190-2 matrix has wide or six upper outputs: ISF slots are refused
+    // when rendered, with the slot that needs the matrix.
+    std::span<const OamdIsfMatrixView> matrices;
+#ifdef OOA_TEST_ISF_HEADER
+    matrices = etsi_ts103190::isf_matrices;
+#endif
+    Stream isf;
+    isf.submit(decode("0620214000110842010008"));
+    const auto isf_frame = isf.take(1536);
+    for (const auto profile : profiles) {
+        auto setup = OamdRenderer::create({layout, 48000, 7, screen, OamdColdStart::first_target, matrices, profile});
+        CHECK(setup.renderer);
+        const auto result = setup.renderer->process(*isf_frame);
+        CHECK(result.error == Error::missing_isf_matrix && !result.audio && result.diagnostic);
+        CHECK(result.diagnostic->slot_index == 0);
+    }
+}
+
 void routing() {
     // One actual LFE followed by two independent JOC rows. Turn the rows into
     // a centre and top-side bed pair; each retains its own signed excitation.
@@ -1126,6 +1266,7 @@ int main() {
         adjacent_divergence_pcm();
         distributed_beds();
         surround_7_1_4_bed_endpoints();
+        surround_9_1_6();
         overlapping_controls();
         unknown_coverage_splits();
         anchor_control_overlaps();

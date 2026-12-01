@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 
 namespace ooa::oamd_render {
@@ -13,7 +14,8 @@ using Role = SpeakerRole;
 
 // The qualified native layouts use TS 103 448 Annex A. Its Tl/Tr
 // pair occupies the top-side positions. A top-front pair has separate labels.
-Label output_label(Role role) {
+// No Annex A.2.1 matrix has a wide output.
+std::optional<Label> output_label(Role role) {
     switch (role) {
     case Role::front_left: return Label::left;
     case Role::front_right: return Label::right;
@@ -30,6 +32,8 @@ Label output_label(Role role) {
     case Role::top_front_right: return Label::top_front_right;
     case Role::top_rear_left: return Label::top_back_left;
     case Role::top_rear_right: return Label::top_back_right;
+    case Role::wide_left:
+    case Role::wide_right: return {};
     default: throw std::logic_error("unqualified ISF target");
     }
 }
@@ -91,8 +95,13 @@ OamdRenderError prepare_isf(Target& target, std::span<const OamdIsfMatrixView> t
     using Error = OamdRenderError;
     if (tables.empty()) return Error::none;
     IndexedLabels actual;
-    for (std::size_t i = 0; i < target.layout.size(); ++i)
-        if (target.layout[i].role != Role::lfe) actual.emplace_back(i, output_label(target.layout[i].role));
+    for (std::size_t i = 0; i < target.layout.size(); ++i) {
+        if (target.layout[i].role == Role::lfe) continue;
+        const auto label = output_label(target.layout[i].role);
+        // A target without a matrix renders ISF slots as missing_isf_matrix.
+        if (!label) return Error::none;
+        actual.emplace_back(i, *label);
+    }
     const auto error = read_matrices(tables, actual, target.layout.size(), target.isf);
     if (error != Error::none || target.profile != OamdRenderProfile::ooa_isf_reference_v1) return error;
 
@@ -101,7 +110,7 @@ OamdRenderError prepare_isf(Target& target, std::span<const OamdIsfMatrixView> t
     reference.speakers = panner_speakers(target, {OamdHorizontalZone::all, true});
     for (std::size_t k = 0; k < isf_reference_roles.size(); ++k) {
         const auto role = isf_reference_roles[k];
-        labels.emplace_back(k, output_label(role));
+        labels.emplace_back(k, *output_label(role));
         reference.neutral_sends[k] = point_gains(reference.speakers.positions, coordinate(role));
     }
     return read_matrices(tables, labels, labels.size(), reference.matrices);

@@ -510,10 +510,10 @@ static void layout_case(uint32_t preset, uint32_t channels) {
     cfg.epoch = 8;
     ooa_renderer* r = NULL;
     CHECK(api.renderer_create(&cfg, &r) == OOA_OK);
-    ooa_speaker speakers[12];
-    ooa_plane_desc planes[12];
-    uint64_t ids[12];
-    float samples[12][2];
+    ooa_speaker speakers[16];
+    ooa_plane_desc planes[16];
+    uint64_t ids[16];
+    float samples[16][2];
     for (uint32_t i = 0; i < channels; i++) {
         ooa_speaker_view view = INIT(ooa_speaker_view);
         CHECK(api.renderer_speaker(r, i, &view) == OOA_OK);
@@ -544,8 +544,8 @@ static void layout_case(uint32_t preset, uint32_t channels) {
     ooa_element_view view = INIT(ooa_element_view);
     CHECK(api.frame_element(frame, 0, &view) == OOA_OK && view.signal_count == channels &&
           view.signal_ids[0] == 101);
-    float storage[12][4], *outputs[12];
-    uint32_t strides[12];
+    float storage[16][4], *outputs[16];
+    uint32_t strides[16];
     for (uint32_t i = 0; i < channels; i++) {
         outputs[i] = storage[i];
         strides[i] = 2;
@@ -572,6 +572,54 @@ static void layout_case(uint32_t preset, uint32_t channels) {
     CHECK(api.renderer_process(r, frame, &b, &result) == OOA_OK);
     api.renderer_destroy(r);
     api.frame_release(frame);
+}
+
+/* OOA_9_1_6 under every native profile: sixteen named outputs at the S448
+   Table A.9 positions, appended after the existing layout values. */
+static void test_native_9_1_6(void) {
+    static const struct {
+        uint32_t role;
+        double azimuth, elevation;
+    } speakers[] = {
+        {OOA_FRONT_LEFT, 30, 0},       {OOA_FRONT_RIGHT, -30, 0},      {OOA_CENTRE, 0, 0},
+        {OOA_LFE, 0, 0},               {OOA_SIDE_LEFT, 90, 0},         {OOA_SIDE_RIGHT, -90, 0},
+        {OOA_REAR_LEFT, 135, 0},       {OOA_REAR_RIGHT, -135, 0},      {OOA_WIDE_LEFT, 60, 0},
+        {OOA_WIDE_RIGHT, -60, 0},      {OOA_TOP_FRONT_LEFT, 30, 30},   {OOA_TOP_FRONT_RIGHT, -30, 30},
+        {OOA_TOP_SIDE_LEFT, 90, 30},   {OOA_TOP_SIDE_RIGHT, -90, 30},  {OOA_TOP_REAR_LEFT, 135, 30},
+        {OOA_TOP_REAR_RIGHT, -135, 30},
+    };
+    CHECK(OOA_9_1_6 == 9 && OOA_7_1_4 == 8);
+    ooa_render_config cfg = INIT(ooa_render_config);
+    cfg.layout = OOA_9_1_6;
+    cfg.sample_rate = 48000;
+    cfg.profile = OOA_OAMD_PROFILE;
+    cfg.native_profile_known = 1;
+    const uint32_t ids[] = {OOA_NATIVE_RENDER_S420_S448_V2, OOA_NATIVE_RENDER_OOA_ROOM_V1,
+                            OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1};
+    for (size_t p = 0; p < sizeof(ids) / sizeof(ids[0]); ++p) {
+        cfg.native_profile = ids[p];
+        ooa_renderer* renderer = (void*)1;
+        if (!supports(OOA_CAP_OAMD_RENDER)) {
+            CHECK(api.renderer_create(&cfg, &renderer) == OOA_UNSUPPORTED && !renderer);
+            continue;
+        }
+        CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK && renderer);
+        for (uint32_t ch = 0; ch < 16; ++ch) {
+            ooa_speaker_view view = INIT(ooa_speaker_view);
+            CHECK(api.renderer_speaker(renderer, ch, &view) == OOA_OK);
+            CHECK(view.speaker.role == speakers[ch].role && view.speaker.custom_id == 0);
+            CHECK(view.speaker.position_known == (view.speaker.role != OOA_LFE));
+            if (view.speaker.position_known)
+                CHECK(view.speaker.azimuth == speakers[ch].azimuth &&
+                      view.speaker.elevation == speakers[ch].elevation && view.speaker.distance == 1);
+        }
+        ooa_speaker_view end = INIT(ooa_speaker_view);
+        CHECK(api.renderer_speaker(renderer, 16, &end) == OOA_INVALID_ARGUMENT);
+        ooa_render_result result = INIT(ooa_render_result);
+        CHECK(api.renderer_drain(renderer, &result) == OOA_END && result.native_profile_known &&
+              result.native_profile == ids[p]);
+        api.renderer_destroy(renderer);
+    }
 }
 
 static void test_motion(void) {
@@ -654,6 +702,7 @@ int main(int argc, char** argv) {
     CHECK(argc == 3 && ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api) == OOA_OK);
     test_prefix();
     test_native_profiles();
+    test_native_9_1_6();
     test_native_isf_pcm(argv[2]);
     test_decoder(argv[1]);
     test_programme_selection(argv[1], argv[2]);
@@ -663,8 +712,10 @@ int main(int argc, char** argv) {
         layout_case(OOA_5_1, 6);
         layout_case(OOA_5_1_2_TOP_SIDE, 8);
         layout_case(OOA_7_1_2_TOP_SIDE, 10);
-        if (supports(OOA_CAP_OAMD_RENDER))
+        if (supports(OOA_CAP_OAMD_RENDER)) {
             layout_case(OOA_7_1_4, 12);
+            layout_case(OOA_9_1_6, 16);
+        }
     }
     api.frame_release(NULL);
     api.frame_retain(NULL);

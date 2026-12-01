@@ -15,7 +15,10 @@ enum class OamdLayout {
     surround_5_1_2_top_side,
     surround_5_1_4,
     surround_7_1_2_top_side,
-    surround_7_1_4
+    surround_7_1_4,
+    // L, R, C, LFE, Ls, Rs, Lb, Rb, Lw, Rw, Tfl, Tfr, Tsl, Tsr, Tbl, Tbr: the
+    // S448 Table A.9 (22.2) speakers and panner targets of a 9.1.6 room.
+    surround_9_1_6
 };
 [[nodiscard]] SpeakerLayout make_oamd_layout(OamdLayout preset);
 

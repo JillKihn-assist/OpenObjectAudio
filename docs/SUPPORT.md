@@ -41,9 +41,9 @@ IAMF v2.0.0 与 OAR v1.0.0 已完成[格式范围与依赖评估](formats/iamf-o
 
 各算法均保留源字段、来源与实际执行的 profile。公式和数值合同见 [v2](rendering-oamd.md)、[room v1](rendering-ooa-room.md) 与 [ISF reference v1](rendering-isf-reference.md)。商业 renderer 的数值等价需要另外的参考验证。
 
-原生 C/C++ 目标布局为 stereo、5.1、7.1、5.1.2 顶侧、5.1.4、7.1.2 顶侧、7.1.4，分别产生 2、6、8、8、10、10、12 个独立 PCM 平面，支持同一布局的通道顺序置换。7.1.4 使用侧环绕、后环绕、顶前和顶后各一对，具体顺序与几何见[原生渲染合同](rendering-oamd.md#714-目标)。CLI 提供同样的 7 个目标，见[文件工具](HOST_API.md#cli)。
+原生 C/C++ 目标布局为 stereo、5.1、7.1、5.1.2 顶侧、5.1.4、7.1.2 顶侧、7.1.4、9.1.6，分别产生 2、6、8、8、10、10、12、16 个独立 PCM 平面，支持同一布局的通道顺序置换。7.1.4 使用侧环绕、后环绕、顶前和顶后各一对，具体顺序与几何见[原生渲染合同](rendering-oamd.md#714-目标)。9.1.6 在 7.1.4 之外增加前宽与顶侧两对，扬声器与声像器坐标取自 S448 的 22.2 配置（表 A.9），床、动态点与 LFE 可渲染，ISF 因没有对应矩阵返回 `missing_isf_matrix`，见 [9.1.6 目标](rendering-oamd.md#916-目标)。CLI 提供同样的 8 个目标，见[文件工具](HOST_API.md#cli)。
 
-自定义扬声器阵列需要独立的几何和分配规则。通用场景 renderer 的具名床可按身份直送到上述 12 路目标；ADM 点对象仍使用其单独验收的目标集合，7.1.4 返回 `unsupported_object_layout`。详见[通用渲染合同](rendering.md)。
+自定义扬声器阵列需要独立的几何和分配规则。通用场景 renderer 的具名床可按身份直送到上述 12 路与 16 路目标；ADM 点对象仍使用其单独验收的目标集合，7.1.4 与 9.1.6 返回 `unsupported_object_layout`。详见[通用渲染合同](rendering.md)。
 
 ## 构建与宿主
 

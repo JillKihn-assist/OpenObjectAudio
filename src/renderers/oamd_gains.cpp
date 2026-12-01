@@ -39,6 +39,19 @@ SpeakerLayout make_oamd_layout(OamdLayout preset) {
         layout.insert(layout.end(), first_top, height_layout.end());
         return layout;
     }
+    case OamdLayout::surround_9_1_6: {
+        // S448 Table A.9 gives these speakers BS.2051 positions M+60, U+030, U+90 and U+135.
+        auto layout = make_oamd_layout(OamdLayout::surround_7_1);
+        layout.push_back({Role::wide_left, PolarPosition{60, 0, 1}, 0});
+        layout.push_back({Role::wide_right, PolarPosition{-60, 0, 1}, 0});
+        layout.push_back({Role::top_front_left, PolarPosition{30, 30, 1}, 0});
+        layout.push_back({Role::top_front_right, PolarPosition{-30, 30, 1}, 0});
+        layout.push_back({Role::top_side_left, PolarPosition{90, 30, 1}, 0});
+        layout.push_back({Role::top_side_right, PolarPosition{-90, 30, 1}, 0});
+        layout.push_back({Role::top_rear_left, PolarPosition{135, 30, 1}, 0});
+        layout.push_back({Role::top_rear_right, PolarPosition{-135, 30, 1}, 0});
+        return layout;
+    }
     }
     throw std::invalid_argument("unknown OAMD speaker layout");
 }
@@ -60,6 +73,9 @@ std::optional<Target> qualify(SpeakerLayout layout) {
         {Layout::surround_5_1_4, 2, 4},
         {Layout::surround_7_1_2_top_side, 4, 2},
         {Layout::surround_7_1_4, 4, 4},
+        // Not an S448 Table A.1 configuration: the subset of its 22.2 speakers
+        // (Lss, Rss, Lb, Rb, Lw, Rw at mid level; six upper) in a 9.1.6 room.
+        {Layout::surround_9_1_6, 6, 6},
     };
     for (auto [preset, mid, top] : presets) {
         if (!make_channel_permutation(make_oamd_layout(preset), layout)) continue;
@@ -97,6 +113,9 @@ XYZ coordinate(Role role) {
     case Role::top_side_right: return {.75, .5, 1};
     case Role::top_rear_left: return {.25, .75, 1};
     case Role::top_rear_right: return {.75, .75, 1};
+    // Table A.9 (22.2) panner targets.
+    case Role::wide_left: return {0, .2929, 0};
+    case Role::wide_right: return {1, .2929, 0};
     default: throw std::logic_error("unqualified panner target");
     }
 }
@@ -108,7 +127,9 @@ bool included(Role role, OamdZones zones) {
     const bool screen = role == Role::front_left || role == Role::front_right || role == Role::centre;
     const bool surround = role == Role::surround_left || role == Role::surround_right ||
                           role == Role::side_left || role == Role::side_right;
-    const bool side = role == Role::side_left || role == Role::side_right;
+    // S420 Table A.7: wide speakers belong to the side zone only.
+    const bool wide = role == Role::wide_left || role == Role::wide_right;
+    const bool side = role == Role::side_left || role == Role::side_right || wide;
     const bool back = !screen && !side;
     switch (zones.horizontal) {
     case OamdHorizontalZone::all: return true;
@@ -271,7 +292,9 @@ double trim_db(const OamdTrimConfig& trim, const Target& target, const XYZ& posi
                                         std::min(surround, height));
         return centre_db + surround * surround_weight + height * height_weight;
     }
-    const double limit = -4.5 + 3 * target.mid / 4. + 1.5 * target.top / 4.;
+    // S448 Pseudocode 16.
+    const double limit =
+        std::min(0., -4.5 + 3 * std::min(1., target.mid / 4.) + 1.5 * std::min(1., target.top / 4.));
     return limit * clamp01(clamp01(y / .6) + clamp01((std::abs(z) - .2) / .8));
 }
 
@@ -330,7 +353,7 @@ Gains bed_gains(const Target& target, const OamdBedSlot& bed, const std::vector<
                       label == Label::left_wide || label == Label::top_front_left ||
                       label == Label::top_side_left || label == Label::top_back_left;
     const auto front = left ? Role::front_left : Role::front_right;
-    const auto surround = target.mid == 4 ? (left ? Role::side_left : Role::side_right)
+    const auto surround = target.mid >= 4 ? (left ? Role::side_left : Role::side_right)
                                           : (left ? Role::surround_left : Role::surround_right);
     const auto rear = left ? Role::rear_left : Role::rear_right;
     const auto top_front = left ? Role::top_front_left : Role::top_front_right;
@@ -354,19 +377,25 @@ Gains bed_gains(const Target& target, const OamdBedSlot& bed, const std::vector<
         if (!target.mid)
             send(front, g * m);
         else
-            send(surround, target.mid == 4 ? 1 : g);
+            send(surround, target.mid >= 4 ? 1 : g);
         break;
     case Label::left_back:
     case Label::right_back:
         if (!target.mid)
             send(front, .5);
-        else if (target.mid == 4)
+        else if (target.mid >= 4)
             send(rear, 1);
         else
             send(surround, m);
         break;
     case Label::left_wide:
-    case Label::right_wide: send(front, target.mid ? m : .5); break;
+    case Label::right_wide:
+        // Configuration 7 (22.2) routes Lw/Rw to their own speakers.
+        if (target.mid == 6)
+            send(left ? Role::wide_left : Role::wide_right, 1);
+        else
+            send(front, target.mid ? m : .5);
+        break;
     default: {
         const bool side = label == Label::top_side_left || label == Label::top_side_right;
         if (!target.mid)
@@ -375,7 +404,10 @@ Gains bed_gains(const Target& target, const OamdBedSlot& bed, const std::vector<
             send(surround, m);
         else if (target.top == 2)
             send(top_side, side ? 1 : m);
-        else if (side) {
+        else if (target.top == 6) { // Configuration 7 (22.2): each upper bed to its own speaker.
+            const bool back = label == Label::top_back_left || label == Label::top_back_right;
+            send(side ? top_side : back ? top_rear : top_front, 1);
+        } else if (side) {
             send(top_front, m);
             send(top_rear, m);
         } else
@@ -479,7 +511,10 @@ OamdTrimConfig select_trim(const OamdTrim* trim, const Target& target, std::size
         if (!trim->disable_for_object.empty() && trim->disable_for_object[slot]) {
             result.mode = OamdTrimMode::disabled;
         } else if (trim->mode == OamdTrimMode::custom) {
-            result = trim->configs[target.mid / 2 + 3 * (target.top / 2)];
+            // S448 Table 7: rows num_mid 0, 2 or 3, at least 4; columns num_top 0, 2, more than 2.
+            const unsigned row = target.mid == 0 ? 0 : target.mid < 4 ? 1 : 2;
+            const unsigned column = target.top == 0 ? 0 : target.top <= 2 ? 1 : 2;
+            result = trim->configs[row + 3 * column];
         } else
             result.mode = trim->mode;
     }
