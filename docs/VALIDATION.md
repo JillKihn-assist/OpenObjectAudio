@@ -277,7 +277,7 @@ OAR 与本库 libear 渲染器对同一 IAMF 场景（单对象、仰角 0、单
 
 `describe_iamf()` 与 presentation 选择由 `ooa.iamf_reader` 验证：自写流的序列头 profile、LPCM 编码配置、两个元素（类型、子流、声道数、层数与布局代码）与两个 mix presentation（两种语言的标注、各元素标注、mix gain 定义与布局）逐项与写入值相同；停在描述符中途的前缀在流未结束时需要更多输入、在流结束时为无效数据；Opus、44.1 kHz 与多层声道元素照样被描述，并给出各自的阶段与原因；presentation 100 与 200 分别解码各自的元素，ID 7 返回 `not_found`。CLI 的 IAMF 路径由 `ooa.cli` 的 `IamfFileTests` 验证，内容见[格式说明](formats/iamf-oar.md#命令行)。
 
-外部素材是 libiamf v2.0.1 一致性素材中的 `test_000409` 与 `test_000818`（iamf-tools 编码，附 iamf-tools 的参考渲染），来源、许可与 SHA-256 见[语料清单](../tests/corpus/iamf-conformance.json)。2026-12-01 [完整 SDK 工作流](../.github/workflows/full-linux.yml)的 Ninja Multi-Config 与 ASan/UBSan 任务在建好的 SDK 迁移安装后，以安装目录中的 `bin/ooa` 渲染它们，再用 `tools/verify_audio.py` 与参考比较：
+外部素材是 libiamf v2.0.1 一致性素材中的 `test_000409`、`test_000818`、`test_000809` 与 `test_000822`（iamf-tools 编码，附 iamf-tools 的参考渲染），来源、许可与 SHA-256 见[语料清单](../tests/corpus/iamf-conformance.json)。2026-12-01 [完整 SDK 工作流](../.github/workflows/full-linux.yml)的 Ninja Multi-Config 与 ASan/UBSan 任务在建好的 SDK 迁移安装后，以安装目录中的 `bin/ooa` 渲染它们，再用 `tools/verify_audio.py` 与参考比较：
 
 | 用例 | 最大绝对误差 | RMS 误差 |
 | --- | --- | --- |
@@ -285,8 +285,10 @@ OAR 与本库 libear 渲染器对同一 IAMF 场景（单对象、仰角 0、单
 | `test_000409` presentation 43 → 2.0 | 3.05×10⁻⁵ | 1.76×10⁻⁵ |
 | `test_000818` presentation 42 → 2.0 | 3.05×10⁻⁵ | 1.76×10⁻⁵ |
 | `test_000818` presentation 42 → 5.1.4 | 3.05×10⁻⁵ | 1.76×10⁻⁵ |
+| `test_000809` presentation 42 → 9.1.6 | 3.08×10⁻⁵ | 1.76×10⁻⁵ |
+| `test_000822` presentation 42 → 9.1.6 | 3.05×10⁻⁵ | 1.76×10⁻⁵ |
 
-误差即 16 位参考的一个量化步长；样本数（裁去末尾 640 个样本后的 240000）、声道顺序与 sidecar 中的 presentation 都相符。把 `test_000409` 两个 presentation 的参考互换后，两例都在最大绝对误差与 RMS 上失败。本机 Windows 11、MSVC 19.52 上以安装的 IAMF C++ SDK 解码、渲染这两份素材，结果相同（无时间偏移，各声道误差不超过一个量化步长）。iamf-tools 与 liboar 都出自 AOM，渲染算法可能同源；这一对照证明解码、presentation 选择、裁剪、增益、声道身份与顺序，不作为独立渲染算法的证据。
+误差即 16 位参考的一个量化步长；样本数（裁去末尾 640 个样本后的 240000）、声道顺序与 sidecar 中的 presentation 都相符。把 `test_000409` 两个 presentation 的参考互换后，两例都在最大绝对误差与 RMS 上失败。`test_000809` 的 16 位参考在满幅处削波，按 `reference_saturates` 比较：渲染输出在 8890 个样本上超出满幅（各中层声道 905 至 1584 个，上层没有），这些样本限制到参考格式的范围后比较；本机以 IAMF C++ SDK 渲染同一素材，各声道输出超出满幅的样本数与参考处于满幅的样本数相同，其余样本误差不超过一个量化步长。两份 9.1.6 素材的对象都在缺省位置，参考中可区分的输出是中置、M+030 与 M−030、U+045 与 U−045，其余中层与上层声道的身份由 `ooa.oar_renderer` 按扬声器方向验证。本机 Windows 11、MSVC 19.52 上以安装的 IAMF C++ SDK 解码、渲染这两份素材，结果相同（无时间偏移，各声道误差不超过一个量化步长）。iamf-tools 与 liboar 都出自 AOM，渲染算法可能同源；这一对照证明解码、presentation 选择、裁剪、增益、声道身份与顺序，不作为独立渲染算法的证据。
 
 从新安装的 SDK 直接运行，选择不同 presentation 得到不同输出：
 

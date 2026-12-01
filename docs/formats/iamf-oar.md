@@ -143,10 +143,11 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 
 ## 一致性素材
 
-libiamf v2.0.1（提交 `63cafdd`）的一致性素材由 iamf-tools 按 `.textproto` 编码，并附 iamf-tools 对各 presentation 与布局的参考渲染，许可为 BSD 3-Clause Clear 与 AOM 专利许可。[语料清单](../../tests/corpus/iamf-conformance.json)记录所用 6 个文件的来源、提交、许可、大小与 SHA-256，[校验清单](../../tests/corpus/iamf-conformance-verify.json)用 `tools/verify_audio.py` 把安装后的 CLI 输出与参考渲染比较：
+libiamf v2.0.1（提交 `63cafdd`）的一致性素材由 iamf-tools 按 `.textproto` 编码，并附 iamf-tools 对各 presentation 与布局的参考渲染，许可为 BSD 3-Clause Clear 与 AOM 专利许可。[语料清单](../../tests/corpus/iamf-conformance.json)记录所用 10 个文件的来源、提交、许可、大小与 SHA-256，[校验清单](../../tests/corpus/iamf-conformance-verify.json)用 `tools/verify_audio.py` 把安装后的 CLI 输出与参考渲染比较：
 
 - `test_000409`：两个立体声 LPCM 元素，mix presentation 42 与 43 的元素 mix gain 不同；分别渲染到立体声，与各自参考比较，交换参考时两例都超出容差，说明选择确实改变输出；
-- `test_000818`：Base-Advanced profile 的单极坐标与双极坐标对象，presentation 42 渲染到立体声与 5.1.4（sound system D，顺序与 OAR 的 5.1.4 相同）。
+- `test_000818`：Base-Advanced profile 的单极坐标与双极坐标对象，presentation 42 渲染到立体声与 5.1.4（sound system D，顺序与 OAR 的 5.1.4 相同）；
+- `test_000809` 与 `test_000822`：Base-Advanced profile 的九个双极坐标对象元素与 Cart8／双 Cart8 对象元素，presentation 42 渲染到 9.1.6（sound system 13，顺序与 OAR 的 9.1.6 相同）。`test_000809` 的参考在满幅处削波（各中层声道约 0.4%–0.7% 的样本），按 `reference_saturates` 比较。两份素材的对象都在缺省位置，参考中可区分的声道是中置、±30° 一对与上层 ±45° 一对（其中左右互换的差别在 10⁻² 量级）；±60°、±90°、±135° 与上层 ±90°、±135° 各声道在参考中信号相同，它们的身份由 `ooa.oar_renderer` 按扬声器方向逐一验证。
 
 参考为 16 位 PCM，容差为两个量化步长（最大绝对误差 6.2×10⁻⁵，RMS 3×10⁻⁵）。iamf-tools 与 liboar 同属 AOM 的实现，渲染算法可能同源，因此这一对照证明的是解码、presentation 选择、末尾裁剪、增益、声道身份与顺序的一致，不作为独立渲染算法的证据。素材不入库，CI 按清单下载并核对摘要。
 
