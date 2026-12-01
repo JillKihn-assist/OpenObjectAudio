@@ -34,7 +34,8 @@ const std::map<std::string, std::pair<uint32_t, unsigned>> targets{
     {"2.0", {OOA_STEREO, 2}},           {"5.1", {OOA_5_1, 6}},
     {"5.1.2", {OOA_5_1_2_TOP_SIDE, 8}}, {"5.1.2-top-front", {OOA_5_1_2_TOP_FRONT, 8}},
     {"5.1.4", {OOA_5_1_4, 10}},         {"7.1", {OOA_7_1, 8}},
-    {"7.1.2", {OOA_7_1_2_TOP_SIDE, 10}}, {"7.1.4", {OOA_7_1_4, 12}}};
+    {"7.1.2", {OOA_7_1_2_TOP_SIDE, 10}}, {"7.1.4", {OOA_7_1_4, 12}},
+    {"9.1.6", {OOA_9_1_6, 16}}};
 // Every selectable native render profile in ooa.h (ID 0 is historical and never
 // supported). render accepts these names and capabilities queries each one.
 const std::map<std::string, uint32_t> native_profiles{
@@ -114,8 +115,7 @@ Options parse(int argc, char **argv) {
     }
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
-    if (render && !targets.contains(o.target) && o.target != "binaural" && o.target != "9.1.6")
-        throw po::error("unknown target layout");
+    if (render && !targets.contains(o.target) && o.target != "binaural") throw po::error("unknown target layout");
     if (vars.count("native-profile")) {
         if (o.base) throw po::error("--native-profile requires native OAMD rendering");
         const auto it = native_profiles.find(vars["native-profile"].as<std::string>());
@@ -688,8 +688,7 @@ int main(int argc, char **argv) {
         auto options = parse(argc, argv);
         if (!options.input.empty() && is_iamf(options.input)) return run_iamf(options);
         if (options.presentation) throw po::error("--presentation selects a mix presentation of an IAMF file");
-        if (options.target == "binaural" || options.target == "9.1.6")
-            throw po::error(options.target + " rendering applies to IAMF input");
+        if (options.target == "binaural") throw po::error("binaural rendering applies to IAMF input");
         if (options.command == "tracks") {
             tracks(options.input);
             return 0;

@@ -779,6 +779,23 @@ class FileConsumerTests(unittest.TestCase):
             self.assertFalse(refused.exists())
 
     def test_render_7_1_4_keeps_side_rear_and_height_pairs_apart(self):
+        names = ["front_left", "front_right", "centre", "lfe", "side_left", "side_right", "rear_left",
+                 "rear_right", "top_front_left", "top_front_right", "top_rear_left", "top_rear_right"]
+        # Standard bed mask bit, the bed roles it assigns, and the 7.1.4 speakers they feed.
+        self.check_bed_pairs("7.1.4", names, ((3, (4, 5), (4, 5)), (4, (6, 7), (6, 7)),
+                                              (5, (8, 9), (8, 9)), (7, (12, 13), (10, 11))))
+
+    def test_render_9_1_6_feeds_every_bed_pair_its_own_speakers(self):
+        names = ["front_left", "front_right", "centre", "lfe", "side_left", "side_right", "rear_left",
+                 "rear_right", "wide_left", "wide_right", "top_front_left", "top_front_right", "top_side_left",
+                 "top_side_right", "top_rear_left", "top_rear_right"]
+        # S448 Table 6 configuration 7: the top-side and wide pairs, which 7.1.4
+        # splits or folds, reach their own 9.1.6 speakers.
+        self.check_bed_pairs("9.1.6", names, ((3, (4, 5), (4, 5)), (4, (6, 7), (6, 7)), (5, (8, 9), (10, 11)),
+                                              (6, (10, 11), (12, 13)), (7, (12, 13), (14, 15)),
+                                              (8, (14, 15), (8, 9))))
+
+    def check_bed_pairs(self, target, names, cases):
         caps = json.loads(self.run_cli("capabilities").stdout)
         if not caps["features"]["oamd_render"] or not caps["features"]["joc"]:
             self.skipTest("native JOC rendering unavailable")
@@ -798,11 +815,7 @@ class FileConsumerTests(unittest.TestCase):
             rest = sum((a - gain * b) ** 2 for a, b in zip(channel, signal))
             return gain, rest / sum(a * a for a in channel)
 
-        names = ["front_left", "front_right", "centre", "lfe", "side_left", "side_right", "rear_left",
-                 "rear_right", "top_front_left", "top_front_right", "top_rear_left", "top_rear_right"]
-        # Standard bed mask bit, the bed roles it assigns, and the 7.1.4 speakers they feed.
-        for bit, bed_roles, speakers in ((3, (4, 5), (4, 5)), (4, (6, 7), (6, 7)),
-                                         (5, (8, 9), (8, 9)), (7, (12, 13), (10, 11))):
+        for bit, bed_roles, speakers in cases:
             with self.subTest(bed_roles=bed_roles):
                 data = bytearray(original)
                 put_bits(data, mask_bit, 10, 1 << bit)
@@ -817,17 +830,17 @@ class FileConsumerTests(unittest.TestCase):
                 rows = memoryview(wav_payload(scene)).cast("f")
                 signals = (rows[0::2], rows[1::2])
 
-                wav = self.work / f"bed-{bit}.wav"
-                self.run_cli("render", source, "--target", "7.1.4", "-o", wav)
+                wav = self.work / f"bed-{bit}-{target}.wav"
+                self.run_cli("render", source, "--target", target, "-o", wav)
                 # Side speakers precede rear ones, an order WAVE channel masks cannot express.
-                self.assertEqual(self.assert_wave(wav, 12, 2688), 0)
+                self.assertEqual(self.assert_wave(wav, len(names), 2688), 0)
                 rows = self.rows(wav)
                 segment, = (r for r in rows if r["type"] == "segment")
-                self.assertEqual((segment["target"], [s["name"] for s in segment["speakers"]]), ("7.1.4", names))
+                self.assertEqual((segment["target"], [s["name"] for s in segment["speakers"]]), (target, names))
                 self.assertEqual([r["render"]["native_profile"] for r in rows if r["type"] == "frame"], [1, 1])
                 pcm = memoryview(wav_payload(wav)).cast("f")
                 for ch, name in enumerate(names):
-                    channel = pcm[ch::12]
+                    channel = pcm[ch::len(names)]
                     if ch not in speakers:
                         self.assertFalse(any(channel), name)
                         continue
@@ -1540,7 +1553,6 @@ class IamfFileTests(unittest.TestCase):
         subprocess.run([fixture, "complete", eac3], check=True)
         self.run_cli("render", eac3, "--presentation", 1, "--target", "5.1", "-o", output, code=2)
         self.run_cli("render", eac3, "--target", "binaural", "-o", output, code=2)
-        self.run_cli("render", eac3, "--target", "9.1.6", "-o", output, code=2)
 
 
 if __name__ == "__main__":

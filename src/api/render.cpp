@@ -53,6 +53,9 @@ ooa_status target(const ooa_render_config& c, SpeakerLayout& result) {
     case OOA_7_1_4:
         result = make_oamd_layout(OamdLayout::surround_7_1_4);
         break;
+    case OOA_9_1_6:
+        result = make_oamd_layout(OamdLayout::surround_9_1_6);
+        break;
 #endif
     default:
         return OOA_UNSUPPORTED;
