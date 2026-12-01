@@ -119,9 +119,10 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 | 7.1（8） | L、R、C、LFE1、M+090 侧左 90°、M−090 侧右、M+135 后左 135°、M−135 后右 |
 | 5.1.4（10） | 5.1 之后 U+030 顶前左 30°/30°、U−030、U+110 顶后左 110°/30°、U−110 |
 | 7.1.4（12） | 7.1 之后 U+045 顶前左 45°/30°、U−045、U+135 顶后左 135°/30°、U−135 |
+| 9.1.6（16） | M+060 前宽左 60°、M−060 前宽右、M+000 C、LFE1、M+135 后左 135°、M−135 后右、M+030 L 30°、M−030 R、M+090 侧左 90°、M−090 侧右、U+045 顶前左 45°/30°、U−045、U+135 顶后左 135°/30°、U−135、U+090 顶侧左 90°/30°、U−090 |
 | 双耳（2） | left_ear、right_ear |
 
-顺序与 liboar 的 `doc/loudspeaker_layout_channel_order.md` 一致，名义方位取 BS.2051 对应系统的标称值，LFE 不带位置。
+顺序与 liboar 的 `doc/loudspeaker_layout_channel_order.md` 一致，名义方位取 BS.2051 对应系统的标称值，LFE 不带位置。9.1.6 取 liboar 的 `ck_oar_layout_916`（BS.2051 系统 H 的子集），方向与 liboar 对象渲染器 `layout.c` 中这些声道的位置相同，上层仰角 30°。liboar 与 BS.2051 把 ±60° 一对称为前左／前右、±30° 一对称为前中左／前中右；本库按方向给角色：±60° 为 `wide_left`／`wide_right`，±30° 为 `front_left`／`front_right`，与 E-AC-3 的 Lw/Rw 和 L/R 含义一致。输出名称保留 liboar 的通道标签（`M+060` 等），WAVE 声道掩码不能表达这一顺序，身份记在 sidecar。
 
 - 对象元素按 OAR 对象输入（每元素 1 或 2 个对象）渲染。位置子块按适配器换算的样本区间裁到本帧，参数时钟可以与采样率不同；STEP 保持起值，线性动画在裁切点按原子块求值：极坐标方向沿最短大圆弧（与 liboar 在一段内的球面插值一致），距离与其他量线性。贝塞尔动画或子块未覆盖整帧时返回 `unsupported`。
 - 单层声道元素按 IAMF 布局代码 0–8 映射到 OAR 输入布局；场景元素按声道数映射到 0–4 阶。
@@ -132,13 +133,13 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 - 扬声器输出无延迟、无尾部。双耳输出的 `delay_samples` 为 0（响应从输入样本处开始，HRIR 主峰约在其后 102 个样本），`tail_samples` 为滤波器长度减一：Direct 255，Ambient 与 Reverberant 8191；实测超过 10⁻⁴ 的响应分别在第 252、8173、8174 个样本内结束。`drain()` 送入静音块，交付最后一帧之后的 `tail_samples` 个样本。
 - 双耳配置取元素的 `binaural_filter_profile`。`headphones_rendering_mode` 为 0 的声道元素按 IAMF 规定渲染为立体声，不经双耳滤波器，也不计入尾部。
 
-`ooa.oar_renderer` 直接构造帧来验证渲染器，含 +170°→−170° 经正后方、+30°→−30° 经中置、带仰角路径与独立计算的大圆弧参考逐样本对照，两个 sub-mix 只衰减第二组，被拒绝的帧之后与干净实例逐样本相同，与 mix gain 同 ID 的 gain offset 各应用一次，双耳块长与采样率限制，块内左→右→左与整块保持左侧的双耳输出相同；`ooa.iamf_oar_pipeline` 把自写 IAMF 流经适配器交给渲染器，并在构建了 libear 渲染器时与之对照；`ooa.installed_iamf` 在迁移后的安装目录中运行。结果见[验证记录](../VALIDATION.md#iamf-适配器与-oar-渲染)。
+`ooa.oar_renderer` 直接构造帧来验证渲染器，含 9.1.6 的 16 路名称、角色与顺序，各扬声器方向的脉冲以单位增益、正极性只落在对应输出，镜像方向逐路镜像，水平声源只在中层、仰角 30° 以上的声源只在上层，声像保持功率，+170°→−170° 经正后方、+30°→−30° 经中置、带仰角路径与独立计算的大圆弧参考逐样本对照，两个 sub-mix 只衰减第二组，被拒绝的帧之后与干净实例逐样本相同，与 mix gain 同 ID 的 gain offset 各应用一次，双耳块长与采样率限制，块内左→右→左与整块保持左侧的双耳输出相同；`ooa.iamf_oar_pipeline` 把自写 IAMF 流经适配器交给渲染器，并在构建了 libear 渲染器时与之对照；`ooa.installed_iamf` 在迁移后的安装目录中运行。结果见[验证记录](../VALIDATION.md#iamf-适配器与-oar-渲染)。
 
 ## 命令行
 
 完整配置的 CLI 读取原始 IAMF 文件：`programmes` 列出全部 mix presentation，`inspect` 输出描述符与所选 presentation 每个时间单元的参数，`render --presentation ID --target {2.0,5.1,7.1,5.1.4,7.1.4,binaural}` 经 OAR 渲染输出 WAVE 与 sidecar，命令与字段见[宿主接口](../HOST_API.md#iamf-原始文件)。导出每帧的有效样本，被裁剪的输入样本先置零再渲染，最后一个有效样本之后写出渲染器声明的尾部。
 
-`ooa.cli` 以自写的两节目文件验证：两个 mix presentation 共用对象元素 10 与立体声元素 20，presentation 1 在第 3 个单元把对象从 +30° 移到 +110°（参数更新），presentation 2 只含对象、位置取定义的缺省值 −30°，最后一个单元裁去 80 个样本。测试核对目录与 inspect 各行、两个 presentation 的 5.1 输出逐样本等于各自预期（对象与床落在各自扬声器，参数更新后对象转到左环绕）、导出长度为有效样本数、双耳输出在裁剪后的终点之后带 8191 个样本的尾部，以及不存在的 presentation、对 IAMF 使用 `--programme`、`decode`、`--base`、`--native-profile`、非 OAR 目标或流 1，对 E-AC-3 使用 `--presentation` 或 `binaural` 时的退出码。
+`ooa.cli` 以自写的两节目文件验证：两个 mix presentation 共用对象元素 10 与立体声元素 20，presentation 1 在第 3 个单元把对象从 +30° 移到 +110°（参数更新），presentation 2 只含对象、位置取定义的缺省值 −30°，最后一个单元裁去 80 个样本。测试核对目录与 inspect 各行、两个 presentation 的 5.1 输出逐样本等于各自预期（对象与床落在各自扬声器，参数更新后对象转到左环绕）、9.1.6 输出的 16 路身份（对象与床落在 ±30° 一对，+110° 的对象在侧左与后左之间保持功率，其余输出为零）、导出长度为有效样本数、双耳输出在裁剪后的终点之后带 8191 个样本的尾部，以及不存在的 presentation、对 IAMF 使用 `--programme`、`decode`、`--base`、`--native-profile`、非 OAR 目标或流 1，对 E-AC-3 使用 `--presentation` 或 `binaural` 时的退出码。
 
 ## 一致性素材
 

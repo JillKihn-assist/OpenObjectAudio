@@ -123,7 +123,7 @@ ooa render input.iamf --presentation 43 --target binaural --output ears.wav
 
 - `programmes` 与 `tracks` 只读描述符，不解码：`programmes` 每个 mix presentation 一行（`presentation`、按语言的 `annotations`、各 sub-mix 的元素与布局、`renderable` 及不能渲染的原因），编码或布局超出本库范围的 presentation 也会列出。
 - `inspect` 先输出 `input`、`sequence`（profile 与描述符字节数）、`codec_config`、`audio_element`（类型、编码、子流、声道数、可伸缩层数与布局代码）、`presentation` 各行，再解码所选 presentation，输出 `configuration`（各元素的 IamfElementInfo）与每个时间单元一行 `unit`：字节偏移、起始样本、有效范围、各元素的信号 ID、mix gain 与位置子块（样本区间、块内刻度、动画与数值）、输出 mix gain 以及场景绑定结果。
-- `render` 的目标为 `2.0`、`5.1`、`7.1`、`5.1.4`、`7.1.4` 与 `binaural`，经 [OAR 渲染器](formats/iamf-oar.md#oar-渲染器)输出 float32 WAVE。sidecar 的 `segment` 记录扬声器身份（耳机为 `left_ear`／`right_ear`）、`delay_samples`、`tail_samples` 与位置更新粒度，`unit` 行另含 `render` 与实际写出的切片。导出每帧的有效样本；有效范围之外的输入样本先置零再渲染，不留痕迹；最后一个有效样本之后继续写出 `tail_samples` 个样本的渲染尾部（扬声器目标为 0，双耳为滤波器长度减一）。
+- `render` 的目标为 `2.0`、`5.1`、`7.1`、`5.1.4`、`7.1.4`、`9.1.6`（16 路，顺序与身份见[格式说明](formats/iamf-oar.md#oar-渲染器)，`wave_mask` 为 0）与 `binaural`，经 [OAR 渲染器](formats/iamf-oar.md#oar-渲染器)输出 float32 WAVE。sidecar 的 `segment` 记录扬声器身份（耳机为 `left_ear`／`right_ear`）、`delay_samples`、`tail_samples` 与位置更新粒度，`unit` 行另含 `render` 与实际写出的切片。导出每帧的有效样本；有效范围之外的输入样本先置零再渲染，不留痕迹；最后一个有效样本之后继续写出 `tail_samples` 个样本的渲染尾部（扬声器目标为 0，双耳为滤波器长度减一）。
 - 所选 presentation 不存在时 stderr 输出 `{"type":"diagnostic","status":"not_found",…}` 并列出码流中的 ID，编码、采样率、层数或 sub-mix 数超出范围时给出对应阶段与原因，退出码为 1；输出文件不发布。
 
 [独立 C11 示例](../examples/README.md)通过安装后的 `OOA::ooa` 目标构建。流式解码示例读取裸流，演示部分输入接受、背压、配置确认和 EOF 排空，打印实际 PCM 统计；渲染示例创建合成场景并输出两个样本。测试中的 C11 与独立 ctypes 消费者验证函数表、实际 PCM、容量、所有权和状态转换；自动测试保持无声、无原生窗口。

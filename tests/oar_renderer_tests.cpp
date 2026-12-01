@@ -158,6 +158,57 @@ void test_speaker_identity_and_routing() {
     }
 }
 
+// 9.1.6: sixteen named outputs in liboar's order. A source at each
+// loudspeaker's direction reaches that output alone, with positive polarity
+// and unit gain; mirrored directions give mirrored outputs; elevated sources
+// stay on the upper layer.
+void test_9_1_6_identity_symmetry_and_height() {
+    using R = SpeakerRole;
+    auto r = renderer(OarTarget::surround_9_1_6);
+    const auto& channels = r->channels();
+    const std::vector<std::string> names{"M+060", "M-060", "M+000", "LFE1",  "M+135", "M-135", "M+030", "M-030",
+                                         "M+090", "M-090", "U+045", "U-045", "U+135", "U-135", "U+090", "U-090"};
+    const std::vector<R> roles{R::wide_left,      R::wide_right,      R::centre,         R::lfe,
+                               R::rear_left,      R::rear_right,      R::front_left,     R::front_right,
+                               R::side_left,      R::side_right,      R::top_front_left, R::top_front_right,
+                               R::top_rear_left,  R::top_rear_right,  R::top_side_left,  R::top_side_right};
+    CHECK(channels.size() == 16 && r->delay_samples() == 0 && r->tail_samples() == 0);
+    for (std::size_t i = 0; i < 16; ++i) CHECK(channels[i].name == names[i] && channels[i].speaker->role == roles[i]);
+    // The mirror of each output: left and right pairs swap, centre and LFE stay.
+    auto mirror = [](std::size_t c) { return c < 4 && c >= 2 ? c : (c % 2 ? c - 1 : c + 1); };
+    for (std::size_t i = 0; i < 16; ++i) {
+        if (roles[i] == R::lfe) continue;
+        const auto& p = *channels[i].speaker->position;
+        const auto out = render(*renderer(OarTarget::surround_9_1_6), still(p.azimuth, p.elevation, impulse()));
+        for (std::size_t c = 0; c < 16; ++c) {
+            if (c == i)
+                CHECK(std::abs(out[c][100] - 1.0) < 1e-5);
+            else
+                CHECK(std::abs(out[c][100]) < 1e-5);
+            for (std::size_t n = 0; n < block; ++n)
+                if (n != 100) CHECK(out[c][n] == 0);
+        }
+        const auto mirrored = render(*renderer(OarTarget::surround_9_1_6), still(-p.azimuth, p.elevation, impulse()));
+        for (std::size_t c = 0; c < 16; ++c) CHECK(std::abs(mirrored[mirror(c)][100] - out[c][100]) < 1e-6);
+    }
+    // Between two loudspeakers of a pair's side, a source pans across them and
+    // mirrors exactly; above the listener it stays on the six upper outputs.
+    for (const auto& [azimuth, elevation] : {std::pair{75.0, 0.0}, std::pair{20.0, 10.0}, std::pair{112.5, 30.0},
+                                             std::pair{0.0, 60.0}, std::pair{160.0, 45.0}}) {
+        const auto out = render(*renderer(OarTarget::surround_9_1_6), still(azimuth, elevation, impulse()));
+        const auto mirrored = render(*renderer(OarTarget::surround_9_1_6), still(-azimuth, elevation, impulse()));
+        double total = 0, upper = 0;
+        for (std::size_t c = 0; c < 16; ++c) {
+            CHECK(std::abs(mirrored[mirror(c)][100] - out[c][100]) < 1e-6);
+            total += out[c][100] * out[c][100];
+            if (c >= 10) upper += out[c][100] * out[c][100];
+        }
+        CHECK(std::abs(total - 1.0) < 1e-4); // power-preserving pan
+        if (elevation >= 30) CHECK(upper > 0.999 * total);
+        if (elevation == 0) CHECK(upper < 1e-9);
+    }
+}
+
 // Loudspeaker gains for a static source, from an impulse.
 std::vector<double> gains(OarTarget target, double azimuth, double elevation = 0) {
     const auto out = render(*renderer(target), still(azimuth, elevation, impulse()));
@@ -534,6 +585,7 @@ int main() {
         test_speaker_identity_and_routing();
         test_moving_source_follows_its_position();
         test_moving_source_takes_the_great_circle();
+        test_9_1_6_identity_symmetry_and_height();
         test_gains_apply_once();
         test_gain_offset_takes_a_free_parameter_id();
         test_output_gains_follow_their_sub_mix();

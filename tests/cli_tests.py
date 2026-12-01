@@ -1423,7 +1423,8 @@ class IamfFileTests(unittest.TestCase):
     def test_capabilities_report_iamf_rendering(self):
         self.assertEqual(self.capabilities["codecs"], ["ipcm"])
         self.assertEqual(self.capabilities["sample_rates"], [48000])
-        self.assertEqual(sorted(self.capabilities["targets"]), ["2.0", "5.1", "5.1.4", "7.1", "7.1.4", "binaural"])
+        self.assertEqual(sorted(self.capabilities["targets"]),
+                         ["2.0", "5.1", "5.1.4", "7.1", "7.1.4", "9.1.6", "binaural"])
 
     def test_catalogue_and_inspect_list_presentations_elements_and_codecs(self):
         presentations = self.lines(self.run_cli("programmes", self.iamf))
@@ -1484,6 +1485,32 @@ class IamfFileTests(unittest.TestCase):
         written = sum(s["samples"] for r in rows if r["type"] == "unit" for s in r["written"])
         self.assertEqual((written, rows[-1]["exported_samples"]), (length, length))
 
+    def test_9_1_6_output_keeps_sixteen_named_outputs(self):
+        output, rows = self.render(1, "9.1.6")
+        segment = next(r for r in rows if r["type"] == "segment")
+        self.assertEqual([(s["label"], s["name"]) for s in segment["speakers"]], [
+            ("M+060", "wide_left"), ("M-060", "wide_right"), ("M+000", "centre"), ("LFE1", "lfe"),
+            ("M+135", "rear_left"), ("M-135", "rear_right"), ("M+030", "front_left"), ("M-030", "front_right"),
+            ("M+090", "side_left"), ("M-090", "side_right"), ("U+045", "top_front_left"), ("U-045", "top_front_right"),
+            ("U+135", "top_rear_left"), ("U-135", "top_rear_right"), ("U+090", "top_side_left"), ("U-090", "top_side_right")])
+        self.assertEqual([s["polar"][:2] for s in segment["speakers"] if s["polar"]][:3], [[60, 0], [-60, 0], [0, 0]])
+        # No WAVE channel mask can express this order; the sidecar carries it.
+        self.assertEqual((segment["channels"], segment["wave_mask"]), (16, 0))
+        planes = self.planes(output, 16)
+        self.assertEqual(len(planes[0]), 4 * 480 - 80)
+        for n in list(range(1, 959)) + list(range(962, 1840)):
+            obj, bed_l, bed_r = iamf_tone(0, n), iamf_tone(1, n), iamf_tone(2, n)
+            # The bed and the object at +30 land on the +-30 pair; at +110 the
+            # object pans between the side and rear left outputs, power preserved.
+            self.assertAlmostEqual(planes[6][n], bed_l + (obj if n < 960 else 0), delta=2e-5)
+            self.assertAlmostEqual(planes[7][n], bed_r, delta=2e-5)
+            if n > 961:
+                self.assertAlmostEqual(planes[8][n] ** 2 + planes[4][n] ** 2, obj * obj, delta=2e-5)
+                self.assertGreater(planes[8][n] * obj, -1e-9)
+                self.assertGreater(planes[4][n] * obj, -1e-9)
+            for c in (0, 1, 2, 3, 5, 9, 10, 11, 12, 13, 14, 15):
+                self.assertEqual(planes[c][n], 0)
+
     def test_binaural_output_runs_the_tail_past_the_trimmed_end(self):
         output, rows = self.render(2, "binaural")
         segment = next(r for r in rows if r["type"] == "segment")
@@ -1513,6 +1540,7 @@ class IamfFileTests(unittest.TestCase):
         subprocess.run([fixture, "complete", eac3], check=True)
         self.run_cli("render", eac3, "--presentation", 1, "--target", "5.1", "-o", output, code=2)
         self.run_cli("render", eac3, "--target", "binaural", "-o", output, code=2)
+        self.run_cli("render", eac3, "--target", "9.1.6", "-o", output, code=2)
 
 
 if __name__ == "__main__":
