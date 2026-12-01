@@ -382,6 +382,44 @@ class VerifierTests(unittest.TestCase):
                                        max_abs_error=0.5 / 32768 + 1e-9, rms_error=0.5 / 32768))
         self.assertTrue(report["ok"], report)
 
+    def test_saturated_integer_reference_limits_the_output_first(self):
+        # A 16-bit reference clipped at full scale: the output overshoots it on
+        # channel 0 by 0.5 and on channel 1 below -1, as float output can.
+        loud = [float32([v * 6 for v in plane]) for plane in self.planes[:2]]
+        clipped = [[max(-32768, min(32767, round(v * 32768))) for v in plane] for plane in loud]
+        reference = self.root / "clipped.wav"
+        write_pcm_wave(reference, 48000, clipped, 16)
+        speakers = self.speakers[:2]
+        limits = {"max_abs_error": 0.5 / 32768 + 1e-9, "rms_error": 0.5 / 32768}
+        plain = self.verify(self.case(self.scenario(loud, speakers=speakers), mode="tolerance", speakers=speakers,
+                                      reference=reference, **limits))
+        self.assertEqual(self.failures(plain), {"max_abs_error", "rms_error"})
+        report = self.verify(self.case(self.scenario(loud, speakers=speakers), mode="tolerance", speakers=speakers,
+                                       reference=reference, reference_saturates=True, **limits))
+        self.assertTrue(report["ok"], report)
+        pcm = report["cases"][0]["segments"][0]["pcm"]
+        overshoot = [sum(1 for v in plane if not -1.0 <= v <= 32767 / 32768) for plane in loud]
+        self.assertTrue(all(overshoot))
+        self.assertEqual([c["saturated_actual"] for c in pcm["per_channel"]], overshoot)
+        self.assertEqual(pcm["saturated_actual"], sum(overshoot))
+        self.assertEqual(pcm["saturated_to"], [-1.0, 32767 / 32768])
+        # Limiting the output does not hide an output that stops short of a clipped sample.
+        short = [list(plane) for plane in loud]
+        peak = max(range(self.frames), key=lambda n: short[0][n])
+        short[0][peak] = 0.5
+        report = self.verify(self.case(self.scenario(short, speakers=speakers), mode="tolerance", speakers=speakers,
+                                       reference=reference, reference_saturates=True, **limits))
+        self.assertEqual(self.failures(report), {"max_abs_error", "rms_error"})
+        # A float reference holds any value, so the option is refused there; exact mode never limits.
+        report = self.verify(self.case(self.scenario(), mode="tolerance", reference_saturates=True,
+                                       max_abs_error=1e-6, rms_error=1e-6))
+        self.assertEqual(self.failures(report), {"saturation_needs_integer_reference"})
+        for case in (self.case(self.scenario(), reference_saturates=True),
+                     self.case(self.scenario(), mode="tolerance", reference_saturates="yes",
+                               max_abs_error=1e-6, rms_error=1e-6)):
+            with self.subTest(case=case["segments"][0]["pcm"]), self.assertRaises(verify_audio.ManifestError):
+                self.verify(case)
+
     def test_references_named_by_corpus_asset(self):
         corpus = self.root / "corpus"
         corpus.mkdir()
