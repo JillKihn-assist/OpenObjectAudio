@@ -3,6 +3,7 @@
 # its binaural renderer and Abseil stay private static backends.
 add_library(ooa_iamf_shared SHARED
     src/iamf/reader.cpp
+    src/iamf/descriptors.cpp
     src/iamf/oar_renderer.cpp
     src/scene.cpp
     src/scene_frame.cpp

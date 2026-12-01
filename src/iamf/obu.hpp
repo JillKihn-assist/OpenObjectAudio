@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+// IAMF OBU framing and descriptor payload parsing shared by describe_iamf()
+// and IamfReader. Every reader is bounded by its span; a malformed or
+// truncated payload yields nothing.
+#pragma once
+
+#include "ooa/iamf_reader.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+
+namespace ooa::iamf_detail {
+
+constexpr unsigned obu_codec_config = 0;
+constexpr unsigned obu_audio_element = 1;
+constexpr unsigned obu_mix_presentation = 2;
+constexpr unsigned obu_parameter_block = 3;
+constexpr unsigned obu_temporal_delimiter = 4;
+constexpr unsigned obu_audio_frame = 5;     // Explicit substream ID.
+constexpr unsigned obu_audio_frame_id0 = 6; // 6..23 carry substream IDs 0..17.
+constexpr unsigned obu_audio_frame_id17 = 23;
+constexpr unsigned obu_sequence_header = 31;
+constexpr std::size_t obu_max_size = 2u << 20; // IAMF section 3.2: an OBU is at most 2 MB.
+constexpr std::uint32_t profile_advanced_2 = 5; // IAMF section 4: Simple 0 ... Advanced-2 5.
+
+inline bool audio_frame(unsigned type) { return type >= obu_audio_frame && type <= obu_audio_frame_id17; }
+inline bool descriptor(unsigned type) {
+    return type == obu_sequence_header || type == obu_codec_config || type == obu_audio_element ||
+           type == obu_mix_presentation;
+}
+
+std::optional<std::uint64_t> read_leb128(std::span<const std::uint8_t> bytes, std::size_t& i);
+
+struct Obu {
+    unsigned type{};
+    std::uint8_t flags{};  // obu_redundant_copy, the trimming / optional-fields flag, obu_extension_flag.
+    std::size_t header{};  // Header byte and obu_size.
+    std::size_t payload{}; // obu_size: optional header fields and the payload.
+    std::size_t body{};    // Offset of the payload proper from the start of the OBU.
+    std::size_t size() const { return header + payload; }
+};
+
+enum class Framing { complete, need_more, invalid_size, invalid_header, too_large };
+
+// One OBU header (IAMF section 3.2): obu_type, obu_redundant_copy, a flag that
+// is obu_trimming_status_flag on audio frames, obu_extension_flag and
+// obu_size; then the trim counts and the extension header when flagged. The
+// optional fields lie inside obu_size. leb128 values longer than 8 bytes are invalid.
+Framing frame_obu(std::span<const std::uint8_t> bytes, Obu& obu);
+
+std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8_t> payload);
+std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload);
+std::optional<IamfPresentationDescriptor> parse_mix_presentation(std::span<const std::uint8_t> payload);
+
+} // namespace ooa::iamf_detail

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/iamf_reader.hpp"
 
+#include "obu.hpp"
+
 extern "C" {
 #include <IAMF_decoder.h>
 #include <IAMF_observer.h>
@@ -13,136 +15,14 @@ extern "C" {
 #include <limits>
 #include <map>
 #include <set>
+#include <string>
 #include <string_view>
 #include <utility>
 
 namespace ooa {
 namespace {
 
-constexpr unsigned obu_sequence_header = 31;
-constexpr unsigned obu_codec_config = 0;
-constexpr unsigned obu_audio_element = 1;
-constexpr unsigned obu_mix_presentation = 2;
-constexpr unsigned obu_audio_frame = 5;        // Explicit substream ID.
-constexpr unsigned obu_audio_frame_id0 = 6;    // 6..23 carry substream IDs 0..17.
-constexpr unsigned obu_audio_frame_id17 = 23;
-constexpr unsigned obu_max_size = 2u << 20; // IAMF section 3.2: an OBU is at most 2 MB.
-
-bool audio_frame(unsigned type) { return type >= obu_audio_frame && type <= obu_audio_frame_id17; }
-
-std::optional<std::uint64_t> read_leb128(std::span<const std::uint8_t> bytes, std::size_t& i) {
-    std::uint64_t value = 0;
-    for (unsigned shift = 0; shift < 56; shift += 7) {
-        if (i >= bytes.size()) return std::nullopt;
-        const auto byte = bytes[i++];
-        value |= std::uint64_t(byte & 0x7f) << shift;
-        if (!(byte & 0x80)) return value;
-    }
-    return std::nullopt;
-}
-
-struct Obu {
-    unsigned type{};
-    std::size_t header{};  // Header byte and obu_size.
-    std::size_t payload{}; // obu_size: optional header fields and the payload.
-    std::size_t body{};    // Offset of the payload proper from the start of the OBU.
-    std::size_t size() const { return header + payload; }
-};
-
-enum class Framing { complete, need_more, invalid_size, invalid_header, too_large };
-
-// One OBU header (IAMF section 3.2): obu_type, obu_redundant_copy, a flag that
-// is obu_trimming_status_flag on audio frames, obu_extension_flag and
-// obu_size; then the trim counts and the extension header when flagged. The
-// optional fields lie inside obu_size. leb128 values longer than 8 bytes are invalid.
-Framing frame_obu(std::span<const std::uint8_t> bytes, Obu& obu) {
-    if (bytes.empty()) return Framing::need_more;
-    obu.type = bytes[0] >> 3;
-    std::uint64_t size = 0;
-    std::size_t i = 1;
-    for (unsigned shift = 0;; shift += 7, ++i) {
-        if (i >= bytes.size()) return Framing::need_more;
-        if (i > 8) return Framing::invalid_size;
-        size |= std::uint64_t(bytes[i] & 0x7f) << shift;
-        if (!(bytes[i] & 0x80)) break;
-    }
-    obu.header = i + 1;
-    if (size + obu.header > obu_max_size) return Framing::too_large;
-    obu.payload = static_cast<std::size_t>(size);
-    if (bytes.size() - obu.header < obu.payload) return Framing::need_more;
-    const auto within = bytes.first(obu.size());
-    std::size_t at = obu.header;
-    if (audio_frame(obu.type) && (bytes[0] & 0x02))
-        if (!read_leb128(within, at) || !read_leb128(within, at)) return Framing::invalid_header;
-    if (bytes[0] & 0x01) {
-        const auto extension = read_leb128(within, at);
-        if (!extension || *extension > within.size() - at) return Framing::invalid_header;
-        at += static_cast<std::size_t>(*extension);
-    }
-    obu.body = at;
-    return Framing::complete;
-}
-
-// The fields of an audio element descriptor this adapter checks (IAMF section 3.6).
-struct AudioElement {
-    std::uint64_t id{}, codec{};
-    unsigned type{};
-    std::vector<std::uint64_t> substreams;
-    unsigned layers{}; // Channel elements: num_layers of the scalable channel layout.
-};
-
-// Skips a ParamDefinition() (IAMF section 3.6.1).
-bool skip_param_definition(std::span<const std::uint8_t> p, std::size_t& i) {
-    if (!read_leb128(p, i) || !read_leb128(p, i) || i >= p.size()) return false;
-    const bool mode = p[i++] & 0x80;
-    if (mode) return true;
-    const auto duration = read_leb128(p, i), constant = read_leb128(p, i);
-    if (!duration || !constant) return false;
-    if (*constant) return true;
-    const auto count = read_leb128(p, i);
-    if (!count || *count > p.size()) return false;
-    for (std::uint64_t k = 0; k < *count; ++k)
-        if (!read_leb128(p, i)) return false;
-    return true;
-}
-
-std::optional<AudioElement> parse_audio_element(std::span<const std::uint8_t> p) {
-    AudioElement e;
-    std::size_t i = 0;
-    const auto id = read_leb128(p, i);
-    if (!id || i >= p.size()) return std::nullopt;
-    e.id = *id;
-    e.type = p[i++] >> 5;
-    const auto codec = read_leb128(p, i), substreams = read_leb128(p, i);
-    if (!codec || !substreams || *substreams > p.size()) return std::nullopt;
-    e.codec = *codec;
-    for (std::uint64_t k = 0; k < *substreams; ++k) {
-        const auto s = read_leb128(p, i);
-        if (!s) return std::nullopt;
-        e.substreams.push_back(*s);
-    }
-    const auto parameters = read_leb128(p, i);
-    if (!parameters || *parameters > p.size()) return std::nullopt;
-    for (std::uint64_t k = 0; k < *parameters; ++k) {
-        const auto type = read_leb128(p, i);
-        if (!type) return std::nullopt;
-        if (*type == 1) { // DEMIXING: definition, then dmixp_mode and default_w bytes.
-            if (!skip_param_definition(p, i) || i + 2 > p.size()) return std::nullopt;
-            i += 2;
-        } else if (*type == 2) { // RECON_GAIN
-            if (!skip_param_definition(p, i)) return std::nullopt;
-        } else {
-            const auto size = read_leb128(p, i);
-            if (!size || *size > p.size() - i) return std::nullopt;
-            i += static_cast<std::size_t>(*size);
-        }
-    }
-    if (e.type == 0) { // CHANNEL_BASED: scalable_channel_layout_config
-        if (i >= p.size()) return std::nullopt;
-        e.layers = p[i] >> 5;
-    }
-    return e;
-}
+using namespace iamf_detail;
 
 IamfAnimation animation(std::uint32_t value) {
     return value == IAMF_OBSERVED_LINEAR ? IamfAnimation::linear
@@ -188,6 +68,7 @@ struct IamfReader::State {
     std::map<std::uint32_t, Timeline> timelines;
     std::vector<float> scratch;
     std::vector<std::uint64_t> codec_configs;                       // Descriptor IDs seen so far.
+    std::set<std::uint32_t> presentation_ids;
     std::map<std::uint64_t, std::vector<std::uint64_t>> substreams; // Audio element -> substream IDs.
     // Data OBUs libiamf took since it last completed a temporal unit.
     std::set<std::uint64_t> unit_substreams;
@@ -471,52 +352,45 @@ struct IamfReader::State {
         if (obu.type == obu_sequence_header) {
             if (payload.size() < 6 || std::memcmp(payload.data(), "iamf", 4) != 0)
                 return fail(IamfStage::obu, IamfStatus::invalid_data, offset, "IA sequence header without iamf code");
-            if (payload[4] > IA_PROFILE_ADVANCED_2 && payload[5] > IA_PROFILE_ADVANCED_2)
+            if (payload[4] > profile_advanced_2 && payload[5] > profile_advanced_2)
                 return fail(IamfStage::obu, IamfStatus::unsupported, offset, "IA profile beyond Advanced-2");
         } else if (obu.type == obu_codec_config) {
-            std::size_t i = 0;
-            const auto id = read_leb128(payload, i);
-            if (!id || i + 4 > payload.size())
-                return fail(IamfStage::codec, IamfStatus::invalid_data, offset, "truncated codec config");
-            const std::string_view codec(reinterpret_cast<const char*>(payload.data() + i), 4);
-            if (codec != "ipcm")
+            const auto codec = parse_codec_config(payload);
+            if (!codec) return fail(IamfStage::codec, IamfStatus::invalid_data, offset, "truncated codec config");
+            if (codec->codec != "ipcm")
                 return fail(IamfStage::codec, IamfStatus::unsupported, offset,
-                            "codec " + std::string(codec) + " is outside the LPCM subset");
-            codec_configs.push_back(*id);
+                            "codec " + codec->codec + " is outside the LPCM subset");
+            if (codec->sample_rate != 48000u)
+                return fail(IamfStage::codec, IamfStatus::unsupported, offset, "only 48 kHz LPCM is implemented");
+            codec_configs.push_back(codec->id);
         } else if (obu.type == obu_audio_element) {
             const auto e = parse_audio_element(payload);
             if (!e) return fail(IamfStage::obu, IamfStatus::invalid_data, offset, "truncated audio element");
-            const auto id = static_cast<std::uint32_t>(e->id);
-            if (std::ranges::find(codec_configs, e->codec) == codec_configs.end())
+            if (std::ranges::find(codec_configs, e->codec_config_id) == codec_configs.end())
                 return fail(IamfStage::obu, IamfStatus::invalid_data, offset,
-                            "audio element references an unknown codec config", 0, id);
+                            "audio element references an unknown codec config", 0, e->id);
             // libiamf decodes only the layer that matches its output layout, so a
             // scalable element would arrive as that layer alone.
-            if (e->type == 0 && e->layers == 0)
-                return fail(IamfStage::obu, IamfStatus::invalid_data, offset, "channel element without layers", 0, id);
-            if (e->type == 0 && e->layers != 1)
+            if (e->type == IamfElementType::channel_based && e->layers == 0)
+                return fail(IamfStage::obu, IamfStatus::invalid_data, offset, "channel element without layers", 0, e->id);
+            if (e->type == IamfElementType::channel_based && e->layers != 1)
                 return fail(IamfStage::element, IamfStatus::unsupported, offset,
                             "channel element with " + std::to_string(e->layers) +
                                 " scalable layers; only single-layer channel elements are implemented",
-                            0, id);
-            substreams[e->id] = e->substreams;
+                            0, e->id);
+            substreams[e->id] = std::vector<std::uint64_t>(e->substreams.begin(), e->substreams.end());
         } else if (obu.type == obu_mix_presentation) {
-            // mix_presentation_id, count_label, num_sub_mixes, then the first
-            // sub-mix's element IDs; checked when no labels precede them.
-            std::size_t i = 0;
-            const auto id = read_leb128(payload, i);
-            const auto labels = read_leb128(payload, i);
-            const auto sub_mixes = read_leb128(payload, i);
-            const auto count = read_leb128(payload, i);
-            const auto element = read_leb128(payload, i);
-            if (!id || !labels || !sub_mixes || !count)
-                return fail(IamfStage::obu, IamfStatus::invalid_data, offset, "truncated mix presentation");
-            if (!*sub_mixes || !*count)
+            const auto p = parse_mix_presentation(payload);
+            if (!p) return fail(IamfStage::obu, IamfStatus::invalid_data, offset, "truncated mix presentation");
+            if (p->sub_mixes.empty() ||
+                std::ranges::any_of(p->sub_mixes, [](const auto& s) { return s.elements.empty(); }))
                 return fail(IamfStage::obu, IamfStatus::invalid_data, offset, "mix presentation without elements");
-            if (!*labels && element && !substreams.contains(*element))
-                return fail(IamfStage::obu, IamfStatus::invalid_data, offset,
-                            "mix presentation references an unknown audio element", 0,
-                            static_cast<std::uint32_t>(*element));
+            for (const auto& sub : p->sub_mixes)
+                for (const auto& e : sub.elements)
+                    if (!substreams.contains(e.element_id))
+                        return fail(IamfStage::obu, IamfStatus::invalid_data, offset,
+                                    "mix presentation references an unknown audio element", 0, e.element_id);
+            presentation_ids.insert(p->id);
         }
         return IamfStatus::ok;
     }
@@ -611,12 +485,23 @@ struct IamfReader::State {
         if (!configured && length) {
             std::uint32_t taken = 0;
             const int result = IAMF_decoder_configure(decoder, buffer.data(), static_cast<std::uint32_t>(length), &taken);
+            // libiamf refuses to configure for a presentation it does not find.
+            if (result < 0 && result != IAMF_ERR_BUFFER_TOO_SMALL && !observer_failure && config.mix_presentation_id &&
+                !presentation_ids.empty() && !presentation_ids.contains(*config.mix_presentation_id))
+                return fail(IamfStage::obu, IamfStatus::not_found, consumed,
+                            "mix presentation " + std::to_string(*config.mix_presentation_id) + " is not in the stream",
+                            result);
             if (const auto status = after_call(result, consumed); status != IamfStatus::ok) return status;
             // libiamf keeps the descriptors it consumed, also when it needs more input.
             used = taken;
             consumed += taken;
             if (result == IAMF_OK) {
                 if (!presentation) return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "no mix presentation");
+                // libiamf falls back to another presentation when the selected one is missing.
+                if (config.mix_presentation_id && *presentation != *config.mix_presentation_id)
+                    return fail(IamfStage::obu, IamfStatus::not_found, consumed,
+                                "mix presentation " + std::to_string(*config.mix_presentation_id) +
+                                    " is not in the stream");
                 configured = true;
                 unit_offset = consumed;
                 IAMF_StreamInfo* stream = IAMF_decoder_get_stream_info(decoder);

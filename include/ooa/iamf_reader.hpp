@@ -28,6 +28,7 @@ enum class IamfStatus : std::uint8_t {
     unsupported,    // Valid IAMF outside the implemented subset.
     resource_limit, // Exceeds a declared limit.
     invalid_state,  // Call order violation, or a previous failure.
+    not_found,      // The selected mix presentation is not in the stream.
 };
 
 struct IamfDiagnostic {
@@ -123,6 +124,79 @@ struct IamfReaderConfig {
     std::uint32_t max_channels{28};
     std::uint32_t max_buffered_bytes{2u << 20}; // One maximal OBU.
 };
+
+// The descriptor OBUs of an IA sequence as written, whatever their codecs:
+// what a stream offers before anything is decoded.
+struct IamfCodecDescriptor {
+    std::uint32_t id{};
+    std::string codec; // Four-character code: ipcm, Opus, mp4a, fLaC.
+    std::uint32_t samples_per_frame{};
+    std::int16_t roll_distance{};
+    std::optional<std::uint32_t> sample_rate; // LPCM only; other codecs carry it in their own configuration.
+    std::optional<std::uint32_t> sample_size; // LPCM bits per sample.
+};
+
+struct IamfElementDescriptor {
+    std::uint32_t id{};
+    IamfElementType type{};
+    std::uint32_t codec_config_id{};
+    std::vector<std::uint32_t> substreams;
+    std::uint32_t channels{};                        // Of the highest layer, the objects, or the ambisonics output.
+    std::uint32_t layers{};                          // Channel elements: scalable layers.
+    std::optional<std::uint32_t> loudspeaker_layout; // Channel elements: the highest layer's IAMF code.
+};
+
+struct IamfLabel {
+    std::string language;
+    std::string text;
+};
+
+struct IamfMixElement {
+    std::uint32_t element_id{};
+    std::vector<std::string> annotations; // One per presentation label language.
+    std::uint32_t headphones_rendering_mode{};
+    std::uint32_t binaural_filter_profile{};
+    std::uint32_t mix_gain_parameter_id{};
+    double default_mix_gain_db{};
+};
+
+struct IamfLayoutDescriptor {
+    std::uint32_t layout_type{};                // 2: loudspeakers (sound system convention), 3: binaural.
+    std::optional<std::uint32_t> sound_system;  // IAMF sound system code for layout type 2.
+};
+
+struct IamfSubMixDescriptor {
+    std::vector<IamfMixElement> elements;
+    std::uint32_t output_mix_gain_parameter_id{};
+    double default_output_mix_gain_db{};
+    std::vector<IamfLayoutDescriptor> layouts;
+};
+
+struct IamfPresentationDescriptor {
+    std::uint32_t id{};
+    std::vector<IamfLabel> annotations;
+    std::vector<IamfSubMixDescriptor> sub_mixes;
+};
+
+struct IamfDescriptors {
+    std::uint32_t primary_profile{}, additional_profile{};
+    std::vector<IamfCodecDescriptor> codecs;
+    std::vector<IamfElementDescriptor> elements;
+    std::vector<IamfPresentationDescriptor> presentations;
+    std::uint64_t descriptor_bytes{}; // Where the first data OBU begins.
+};
+
+// Reads the descriptor OBUs at the start of an IAMF stream. Returns ok once a
+// data OBU follows them (or at_end after complete descriptors), need_input when
+// the bytes stop inside them, or a diagnostic for malformed input. Codecs and
+// layouts outside what this library decodes are listed, not refused.
+[[nodiscard]] OOA_CPP_PUBLIC IamfStatus describe_iamf(std::span<const std::uint8_t> bytes, bool at_end,
+                                                      IamfDescriptors& descriptors, IamfDiagnostic& diagnostic);
+
+// Why this library cannot decode and render a mix presentation, or nothing
+// when it can: the stage and message IamfReader would report.
+[[nodiscard]] OOA_CPP_PUBLIC std::optional<IamfDiagnostic> iamf_presentation_support(const IamfDescriptors& descriptors,
+                                                                                    std::uint32_t presentation_id);
 
 // Serial worker. push() buffers bytes and decodes every complete temporal unit;
 // pop() returns them in order. reset() discards all state; the next push starts

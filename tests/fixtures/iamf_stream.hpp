@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace iamf_fixture {
@@ -184,15 +186,26 @@ struct MixElement {
     std::optional<std::int16_t> gain_offset_q78;
 };
 
+inline void string(Bytes& out, std::string_view text) {
+    out.insert(out.end(), text.begin(), text.end());
+    out.push_back(0);
+}
+
+// Optional labels: (language, presentation annotation) pairs; each element is
+// annotated "element <id>" in every language.
 inline Bytes mix_presentation_obu(unsigned id, unsigned rate, const std::vector<MixElement>& elements,
-                                  unsigned output_gain_id) {
+                                  unsigned output_gain_id,
+                                  const std::vector<std::pair<std::string_view, std::string_view>>& labels = {}) {
     Bytes p;
     leb128(p, id);
-    leb128(p, 0); // count_label
+    leb128(p, labels.size()); // count_label
+    for (const auto& label : labels) string(p, label.first);
+    for (const auto& label : labels) string(p, label.second);
     leb128(p, 1); // num_sub_mixes
     leb128(p, elements.size());
     for (const auto& e : elements) {
         leb128(p, e.element_id);
+        for (std::size_t k = 0; k < labels.size(); ++k) string(p, "element " + std::to_string(e.element_id));
         // headphones_rendering_mode 0, element_gain_offset_flag, binaural profile 0
         p.push_back(e.gain_offset_q78 ? 0x20 : 0);
         Bytes extension;
@@ -275,17 +288,26 @@ inline Bytes gain_block(unsigned id, const std::vector<GainSubblock>& subblocks)
 }
 
 // 16-bit little-endian LPCM; one or two interleaved channels per substream.
-inline Bytes lpcm_frame(unsigned substream, const std::vector<std::int16_t>& interleaved) {
+// Nonzero trims set obu_trimming_status_flag and precede the payload inside
+// obu_size (IAMF section 3.2).
+inline Bytes lpcm_frame(unsigned substream, const std::vector<std::int16_t>& interleaved, unsigned trim_end = 0,
+                        unsigned trim_start = 0) {
     Bytes p;
+    if (substream > 17) leb128(p, substream);
     for (auto v : interleaved) {
         p.push_back(static_cast<std::uint8_t>(v));
         p.push_back(static_cast<std::uint8_t>(static_cast<std::uint16_t>(v) >> 8));
     }
-    if (substream <= 17) return obu(6 + substream, p);
-    Bytes explicit_id;
-    leb128(explicit_id, substream);
-    append(explicit_id, p);
-    return obu(audio_frame, explicit_id);
+    const unsigned type = substream <= 17 ? 6 + substream : audio_frame;
+    if (!trim_end && !trim_start) return obu(type, p);
+    Bytes inner;
+    leb128(inner, trim_end);
+    leb128(inner, trim_start);
+    append(inner, p);
+    Bytes out{static_cast<std::uint8_t>(obu_type_byte(type) | 0x02)};
+    leb128(out, inner.size());
+    append(out, inner);
+    return out;
 }
 
 // A tone with its own frequency, polarity and onset for each signal.

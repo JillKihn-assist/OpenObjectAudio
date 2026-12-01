@@ -88,7 +88,9 @@ OAR 的双耳渲染器（OBR）把通道和对象元素编码为三阶 Ambisonic
 
 实验性 C++ 组件 `ooa_iamf_adapter`（[`iamf_reader.hpp`](../../include/ooa/iamf_reader.hpp)）在配置 `OOA_IAMF_PREFIX` 与 `OOA_OAR_PREFIX` 时构建；未给出时核心构建不依赖 IAMF。CMake 核对两个前缀的固定记录、产物散列，以及 libiamf 前缀所用的 liboar 收据。C ABI 1.1 与既有 E-AC-3/JOC、ADM/BW64 行为不变。
 
-`IamfReader` 在工作线程串行使用：`push()` 缓存字节并解码每个完整时间单元，`pop()` 依次交付 `IamfFrame`，`finish()` 结束输入，`reset()` 丢弃全部状态（之后须从描述符 OBU 重新开始）。每帧包含：
+`describe_iamf()` 不解码，只读开头的描述符 OBU：IA 序列头的 profile、编码配置（四字符编码、帧长、LPCM 的采样率与位深、Opus 的 48 kHz、FLAC STREAMINFO 的采样率与位深）、音频元素（类型、编码配置、子流、声道数、可伸缩层数与最高层布局代码）与 mix presentation（按语言的标注、各 sub-mix 的元素及其标注、渲染配置、mix gain 定义与布局）。本库不解码的编码与布局同样列出，`iamf_presentation_support()` 说明某个 presentation 不能解码与渲染的阶段与原因（未知 ID、非 LPCM、非 48 kHz、多层声道元素、超过两个 sub-mix、引用缺失）。冗余副本按 `obu_redundant_copy` 跳过，同一 ID 的非冗余重复报无效数据。
+
+`IamfReader` 按 `mix_presentation_id` 选择 presentation；码流中没有该 ID 时返回 `not_found`（libiamf 自身会拒绝配置，不改选其他 presentation）。`IamfReader` 在工作线程串行使用：`push()` 缓存字节并解码每个完整时间单元，`pop()` 依次交付 `IamfFrame`，`finish()` 结束输入，`reset()` 丢弃全部状态（之后须从描述符 OBU 重新开始）。每帧包含：
 
 - 时间单元序号、该单元第一个 OBU 的字节偏移，以及以元素采样率计的起始样本与样本数；
 - 各元素的渲染前 PCM，每个声道或对象一个平面；场景模型中的信号与元素 ID 为 `2^40 | 元素 ID << 8 | 序号`，标记位使元素 0 的第 0 路不与空身份 0 重合，IAMF 原始元素 ID 保留在 `IamfElementFrame::element_id`；对象序号沿用元素声明的子流顺序；

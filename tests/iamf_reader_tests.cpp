@@ -12,6 +12,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <variant>
 
 using namespace iamf_fixture;
@@ -46,6 +47,8 @@ struct Options {
     std::optional<Bytes> sequence_extension, codec_extension;
     bool layered_bed = false; // stereo base layer plus a 5.1 enhancement layer
     bool omit_last_bed = false;
+    std::vector<std::pair<std::string_view, std::string_view>> labels; // of mix presentation 100
+    bool second_presentation = false; // mix presentation 200: the bed alone
 };
 
 // Objects carry signals 0 and 1, the stereo bed signals 2 and 3; each signal
@@ -68,7 +71,9 @@ Bytes stream(const Options& o = {}) {
                                            o.object_gain_q78, o.position, {{30, 0, 127}, {-30, 0, 127}},
                                            o.position_rate},
                                           {o.bed_id, bed_gain_id, 0, {}, {}}},
-                                         output_gain_id));
+                                         output_gain_id, o.labels));
+    if (o.second_presentation)
+        append(out, mix_presentation_obu(200, 48000, {{o.bed_id, 50, -6 * 256, {}, {}}}, 51));
     const unsigned ticks = frame * o.position_rate / 48000;
     for (unsigned u = 0; u < frames; ++u) {
         append(out, obu(temporal_delimiter, {}));
@@ -382,6 +387,75 @@ void test_end_of_stream() {
     }
 }
 
+// The descriptors as written, whatever this library decodes, and the choice of
+// mix presentation.
+void test_descriptors_and_selection() {
+    const auto bytes = stream({.labels = {{"en-us", "objects and bed"}, {"fr-fr", "objets et lit"}},
+                               .second_presentation = true});
+    IamfDescriptors d;
+    IamfDiagnostic diagnostic;
+    CHECK(describe_iamf(bytes, false, d, diagnostic) == IamfStatus::ok);
+    CHECK(d.primary_profile == 4 && d.additional_profile == 4 && (bytes[d.descriptor_bytes] >> 3) == temporal_delimiter);
+    CHECK(d.codecs.size() == 1 && d.codecs[0].id == 1 && d.codecs[0].codec == "ipcm" && d.codecs[0].sample_rate == 48000u &&
+          d.codecs[0].sample_size == 16u && d.codecs[0].samples_per_frame == frame);
+    CHECK(d.elements.size() == 2);
+    const auto& object = d.elements[0];
+    CHECK(object.id == object_element_id && object.type == IamfElementType::object_based && object.channels == 2 &&
+          object.substreams == (std::vector<std::uint32_t>{0, 1}) && object.codec_config_id == 1);
+    const auto& bed = d.elements[1];
+    CHECK(bed.id == bed_element_id && bed.type == IamfElementType::channel_based && bed.layers == 1 &&
+          bed.loudspeaker_layout == 1u && bed.channels == 2 && bed.substreams == std::vector<std::uint32_t>{2});
+    CHECK(d.presentations.size() == 2);
+    const auto& first = d.presentations[0];
+    CHECK(first.id == 100 && first.annotations.size() == 2 && first.annotations[0].language == "en-us" &&
+          first.annotations[0].text == "objects and bed" && first.annotations[1].text == "objets et lit");
+    CHECK(first.sub_mixes.size() == 1 && first.sub_mixes[0].elements.size() == 2 &&
+          first.sub_mixes[0].elements[0].element_id == object_element_id &&
+          first.sub_mixes[0].elements[0].annotations == (std::vector<std::string>{"element 10", "element 10"}) &&
+          first.sub_mixes[0].elements[0].mix_gain_parameter_id == object_gain_id &&
+          first.sub_mixes[0].output_mix_gain_parameter_id == output_gain_id);
+    CHECK(first.sub_mixes[0].layouts.size() == 1 && first.sub_mixes[0].layouts[0].layout_type == 2 &&
+          first.sub_mixes[0].layouts[0].sound_system == 0u);
+    const auto& second = d.presentations[1];
+    CHECK(second.id == 200 && second.annotations.empty() && second.sub_mixes[0].elements.size() == 1 &&
+          second.sub_mixes[0].elements[0].element_id == bed_element_id &&
+          second.sub_mixes[0].elements[0].default_mix_gain_db == -6);
+    // A prefix that stops inside the descriptors needs more input; at the end it is truncation.
+    for (std::size_t n : {std::size_t{1}, std::size_t{7}, std::size_t(d.descriptor_bytes - 1)}) {
+        IamfDescriptors partial;
+        CHECK(describe_iamf(std::span(bytes).first(n), false, partial, diagnostic) == IamfStatus::need_input);
+        CHECK(describe_iamf(std::span(bytes).first(n), true, partial, diagnostic) == IamfStatus::invalid_data);
+    }
+    CHECK(!iamf_presentation_support(d, 100) && !iamf_presentation_support(d, 200));
+    const auto absent = iamf_presentation_support(d, 7);
+    CHECK(absent && absent->status == IamfStatus::not_found);
+    // Each presentation decodes its own elements.
+    for (std::uint32_t id : {100u, 200u}) {
+        IamfReader reader({.mix_presentation_id = id});
+        const auto decoded = decode(reader, bytes);
+        CHECK(reader.mix_presentation_id() == id && decoded.size() == frames);
+        CHECK(reader.elements().size() == (id == 100 ? 2u : 1u) && decoded[0].elements.size() == reader.elements().size());
+    }
+    // A presentation the stream does not carry is refused, not replaced by another.
+    IamfReader missing({.mix_presentation_id = 7});
+    auto status = missing.push(bytes);
+    if (status == IamfStatus::ok || status == IamfStatus::need_input) status = missing.finish();
+    CHECK(status == IamfStatus::not_found && missing.diagnostic().message.find("7") != std::string::npos);
+    // Codecs, rates and layers the reader refuses are still described, with the reason.
+    for (const auto& [options, stage, text] : {std::tuple{Options{.codec = "Opus"}, IamfStage::codec, "Opus"},
+                                               std::tuple{Options{.sample_rate = 44100}, IamfStage::codec, "48 kHz"},
+                                               std::tuple{Options{.layered_bed = true}, IamfStage::element, "2 scalable"}}) {
+        IamfDescriptors other;
+        CHECK(describe_iamf(stream(options), false, other, diagnostic) == IamfStatus::ok && other.presentations.size() == 1);
+        const auto reason = iamf_presentation_support(other, 100);
+        CHECK(reason && reason->stage == stage && reason->status == IamfStatus::unsupported &&
+              reason->message.find(text) != std::string::npos);
+    }
+    IamfDescriptors layered;
+    CHECK(describe_iamf(stream({.layered_bed = true}), false, layered, diagnostic) == IamfStatus::ok);
+    CHECK(layered.elements[1].layers == 2 && layered.elements[1].channels == 6 && layered.elements[1].loudspeaker_layout == 2u);
+}
+
 IamfDiagnostic rejection(const Bytes& bytes, IamfReaderConfig config = {}) {
     IamfReader reader(config);
     auto status = reader.push(bytes);
@@ -457,6 +531,7 @@ int main() {
         test_chunking_reset_and_replay();
         test_obu_extension_headers();
         test_end_of_stream();
+        test_descriptors_and_selection();
         test_rejected_input();
     } catch (const std::exception& error) {
         std::cerr << "iamf reader test failed: " << error.what() << '\n';
