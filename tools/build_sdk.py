@@ -417,7 +417,7 @@ def run(command: list[str], log, **kwargs) -> None:
         raise BuildError(f"command failed with exit {call.returncode}: {' '.join(map(str, command))}")
 
 
-def build(args) -> int:
+def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     pins = material_pins()
     report: dict = {"tool": "build_sdk", "schema": SCHEMA, "config": args.config, "variant": args.variant,
                     "source": str(ROOT)}
@@ -428,8 +428,7 @@ def build(args) -> int:
         print(f"[build_sdk] {message}", flush=True)
 
     name = f"{args.config}-{args.variant}"
-    build_dir = args.build.resolve() / name
-    install_root = args.install.resolve()
+    install_root = final.parent
     build_type = "Debug" if args.variant == "sanitize" else "Release"
     selected = components() if args.config == "full" else []
     needed = sorted({material for component in selected for material in component.materials})
@@ -439,7 +438,7 @@ def build(args) -> int:
                            for material in needed if material in archives}
     report["missing_materials"] = missing
     machine = toolchain()
-    cache = Cache(args.cache.resolve(), log, machine)
+    cache = Cache(cache_root, log, machine)
     prefixes: dict[str, str] = {}
     built: dict[str, dict] = {}
     report["components"] = []
@@ -490,7 +489,6 @@ def build(args) -> int:
     relocated = install_root / f".{name} relocated-{token}"
     scratch = [build_dir / f"installed-consumer-{token}", build_dir / f"installed-adm-consumer-{token}",
                build_dir / f"adm-fixtures-{token}", build_dir / f"installed-iamf-consumer-{token}"]
-    final = install_root / name
     consumers = []
 
     def consume(source: str, tree: Path, *definitions: str) -> None:
@@ -637,21 +635,23 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--jobs must be positive")
     if args.config == "full" and not args.materials:
         parser.error("--config full needs --materials")
-    for path in (args.cache, args.build, args.install):
-        if path.resolve().is_relative_to(ROOT):
-            parser.error(f"keep build products outside the source tree: {path}")
     # Publishing an SDK replaces its directory and a changed build tree is deleted, so the
     # build tree, the installed SDK and the cache must not be the same directory or contain
     # one another. Checked before anything is written.
     name = f"{args.config}-{args.variant}"
-    tree, sdk, cache = args.build.resolve() / name, args.install.resolve() / name, args.cache.resolve()
+    tree, sdk, cache = (args.build / name).resolve(), (args.install / name).resolve(), args.cache.resolve()
+    for path in (tree, sdk):
+        if overlaps(ROOT, path):
+            parser.error(f"build products overlap the source tree: {path}")
+    if contains(ROOT, cache):
+        parser.error(f"keep the dependency cache outside the source tree: {cache}")
     if overlaps(tree, sdk):
         parser.error(f"--build and --install overlap for {name}: {tree} and {sdk}")
     for label, directory in (("build tree", tree), ("installed SDK", sdk)):
         if contains(directory, cache):
             parser.error(f"--cache {cache} lies in the {label} {directory}")
     try:
-        return build(args)
+        return build(args, tree, sdk, cache)
     except BuildError as error:
         print(f"[build_sdk] error: {error}", file=sys.stderr)
         return 1
