@@ -1,0 +1,13 @@
+set(prefix "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+file(READ "@CMAKE_CURRENT_SOURCE_DIR@/pinned.json" receipt)
+set(library "lib/@CMAKE_STATIC_LIBRARY_PREFIX@iamf@CMAKE_STATIC_LIBRARY_SUFFIX@")
+set(artifacts "{}")
+foreach(path IN ITEMS "${library}" include/iamf/IAMF_decoder.h include/iamf/IAMF_defines.h include/iamf/IAMF_observer.h)
+    file(SHA256 "${prefix}/${path}" sha)
+    string(JSON artifacts SET "${artifacts}" "${path}" "\"${sha}\"")
+endforeach()
+string(JSON receipt SET "${receipt}" link "[\"${library}\"]")
+# libiamf links against liboar's common containers and limiter: record which prefix.
+string(JSON receipt SET "${receipt}" oar_receipt_sha256 "\"@oar_receipt_sha@\"")
+string(JSON receipt SET "${receipt}" artifacts_sha256 "${artifacts}")
+file(WRITE "${prefix}/ooa-iamf.json" "${receipt}\n")

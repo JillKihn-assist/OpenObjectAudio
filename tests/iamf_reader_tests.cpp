@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: Apache-2.0
+// Behaviour of the IAMF adapter on authored LPCM streams: pre-render element
+// PCM and identity, parameter subblock times, scene binding, chunking, reset,
+// end of stream, and rejection of malformed or unsupported input.
+#include "fixtures/iamf_stream.hpp"
+#include "ooa/iamf_reader.hpp"
+
+#include <cmath>
+#include <functional>
+#include <iostream>
+#include <random>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <variant>
+
+using namespace iamf_fixture;
+using namespace ooa;
+
+namespace {
+#define CHECK(expr) do { if (!(expr)) throw std::runtime_error(std::to_string(__LINE__) + ": " #expr); } while (false)
+
+constexpr unsigned frame = 480;
+constexpr unsigned frames = 4;
+constexpr unsigned object_element_id = 10, bed_element_id = 20;
+constexpr unsigned position_id = 40, object_gain_id = 30, bed_gain_id = 31, output_gain_id = 32;
+
+struct Options {
+    std::vector<unsigned> object_substreams{0, 1}; // object 0, object 1
+    std::int16_t object_gain_q78 = 0;
+    std::optional<GainSubblock> object_gain_block;
+    unsigned first_subblock = frame / 2; // samples of the first (STEP) subblock
+    unsigned second_animation = 3;       // INTER_LINEAR; 0 holds the target as a STEP
+    std::string_view codec = "ipcm";
+    std::uint32_t sample_rate = 48000;
+    unsigned primary_profile = 4;
+    bool mix_presentation = true;
+    unsigned element_codec = 1;
+    unsigned object_id = object_element_id;
+    std::optional<unsigned> mixed_object_element; // Element ID the mix presentation names
+    unsigned bed_id = bed_element_id;
+    unsigned position = position_id;
+    unsigned position_rate = 48000;
+    // Position subblocks of unit u on the position clock; empty: the default above.
+    std::function<std::vector<PolarSubblock>(unsigned)> positions;
+    std::optional<Bytes> sequence_extension, codec_extension;
+    bool layered_bed = false; // stereo base layer plus a 5.1 enhancement layer
+    bool omit_last_bed = false;
+};
+
+// Objects carry signals 0 and 1, the stereo bed signals 2 and 3; each signal
+// has its own frequency and polarity. Object positions step to (30 + 10 u, 0)
+// for the first subblock of unit u, then move linearly to (-60 - u, 15).
+Bytes stream(const Options& o = {}) {
+    Bytes out;
+    const auto header = ia_sequence_header(o.primary_profile, o.primary_profile);
+    append(out, o.sequence_extension ? with_extension(header, *o.sequence_extension) : header);
+    const auto codec = lpcm_codec_config(1, frame, 16, o.sample_rate, o.codec);
+    append(out, o.codec_extension ? with_extension(codec, *o.codec_extension) : codec);
+    append(out, object_element(o.object_id, o.element_codec, o.object_substreams));
+    if (o.layered_bed)
+        append(out, layered_channel_element(o.bed_id, 1, {2, 3, 4, 5}, {{1, 1, 1}, {2, 3, 1}}));
+    else
+        append(out, channel_element(o.bed_id, 1, {2}, 1, 1));
+    if (o.mix_presentation)
+        append(out, mix_presentation_obu(100, 48000,
+                                         {{o.mixed_object_element.value_or(o.object_id), object_gain_id,
+                                           o.object_gain_q78, o.position, {{30, 0, 127}, {-30, 0, 127}},
+                                           o.position_rate},
+                                          {o.bed_id, bed_gain_id, 0, {}, {}}},
+                                         output_gain_id));
+    const unsigned ticks = frame * o.position_rate / 48000;
+    for (unsigned u = 0; u < frames; ++u) {
+        append(out, obu(temporal_delimiter, {}));
+        std::vector<PolarSubblock> blocks;
+        if (o.positions) {
+            blocks = o.positions(u);
+        } else {
+            const Polar step{30 + 10 * int(u), 0, 127}, target{-60 - int(u), 15, 100};
+            const unsigned first = o.first_subblock * o.position_rate / 48000;
+            blocks = {{first, 0, {step, {-step.azimuth, 0, 127}}},
+                      {ticks - first, o.second_animation, {target, {-target.azimuth, 15, 100}}}};
+        }
+        append(out, polar_block(o.position, blocks));
+        if (o.object_gain_block) append(out, gain_block(object_gain_id, {*o.object_gain_block}));
+        for (unsigned object = 0; object < 2; ++object) {
+            std::vector<std::int16_t> pcm(frame);
+            for (unsigned n = 0; n < frame; ++n) pcm[n] = tone(object, std::int64_t(u) * frame + n);
+            append(out, lpcm_frame(object, pcm));
+        }
+        if (o.omit_last_bed && u + 1 == frames) break;
+        std::vector<std::int16_t> stereo(2 * frame);
+        for (unsigned n = 0; n < frame; ++n) {
+            stereo[2 * n] = o.layered_bed ? 0 : tone(2, std::int64_t(u) * frame + n);
+            stereo[2 * n + 1] = o.layered_bed ? 0 : tone(3, std::int64_t(u) * frame + n);
+        }
+        append(out, lpcm_frame(2, stereo));
+        if (o.layered_bed) { // The enhancement layer alone carries identifiable signals.
+            std::vector<std::int16_t> pair(2 * frame), mono(frame);
+            for (unsigned n = 0; n < frame; ++n) pair[2 * n] = pair[2 * n + 1] = mono[n] = tone(7, n);
+            append(out, lpcm_frame(3, pair));
+            append(out, lpcm_frame(4, mono));
+            append(out, lpcm_frame(5, mono));
+        }
+    }
+    return out;
+}
+
+std::vector<IamfFrame> drain(IamfReader& reader) {
+    std::vector<IamfFrame> result;
+    while (auto f = reader.pop()) result.push_back(std::move(*f));
+    return result;
+}
+
+std::vector<IamfFrame> decode(IamfReader& reader, const Bytes& bytes, std::size_t chunk = 0) {
+    std::vector<IamfFrame> result;
+    if (!chunk) chunk = bytes.size();
+    std::mt19937 random(7);
+    for (std::size_t at = 0; at < bytes.size();) {
+        const auto size = chunk == 1000000 ? 1 + random() % 97 : chunk;
+        const auto n = std::min(size, bytes.size() - at);
+        const auto status = reader.push(std::span(bytes).subspan(at, n));
+        CHECK(status == IamfStatus::ok || status == IamfStatus::need_input);
+        at += n;
+        for (auto& f : drain(reader)) result.push_back(std::move(f));
+    }
+    const auto status = reader.finish();
+    CHECK(status == IamfStatus::ok || status == IamfStatus::end_of_stream);
+    for (auto& f : drain(reader)) result.push_back(std::move(f));
+    return result;
+}
+
+std::vector<IamfFrame> decode(const Bytes& bytes, std::size_t chunk = 0, IamfReaderConfig config = {}) {
+    IamfReader reader(config);
+    return decode(reader, bytes, chunk);
+}
+
+const IamfElementFrame& element(const IamfFrame& f, unsigned id) {
+    for (const auto& e : f.elements)
+        if (e.element_id == id) return e;
+    throw std::runtime_error("missing element");
+}
+
+void test_element_pcm_and_identity() {
+    IamfReader reader;
+    const auto result = decode(reader, stream());
+    CHECK(reader.mix_presentation_id() == 100u);
+    const auto& infos = reader.elements();
+    CHECK(infos.size() == 2);
+    CHECK(infos[0].id == object_element_id && infos[0].type == IamfElementType::object_based &&
+          infos[0].channels == 2 && infos[0].position_parameter_id == position_id &&
+          infos[0].mix_gain_parameter_id == object_gain_id && !infos[0].loudspeaker_layout);
+    CHECK(infos[1].id == bed_element_id && infos[1].type == IamfElementType::channel_based &&
+          infos[1].channels == 2 && infos[1].loudspeaker_layout == 1u && !infos[1].position_parameter_id);
+    CHECK(result.size() == frames);
+    for (unsigned u = 0; u < frames; ++u) {
+        const auto& f = result[u];
+        CHECK(f.unit == u && f.info.start_sample == std::int64_t(u) * frame && f.info.sample_count == frame &&
+              f.info.sample_rate == 48000 && !f.info.codec_valid.begin);
+        unsigned signal = 0;
+        for (unsigned id : {object_element_id, bed_element_id}) {
+            const auto& e = element(f, id);
+            CHECK(e.planes.size() == 2);
+            for (unsigned c = 0; c < 2; ++c, ++signal) {
+                CHECK(e.planes[c].id == iamf_signal_id(id, c));
+                for (unsigned n = 0; n < frame; ++n)
+                    CHECK(e.planes[c].samples[n] == tone(signal, std::int64_t(u) * frame + n) / 32768.0f);
+            }
+        }
+    }
+    // Object identity follows the element's substream order.
+    const auto swapped = decode(stream({.object_substreams = {1, 0}}));
+    const auto& objects = element(swapped[0], object_element_id).planes;
+    CHECK(objects[0].samples[1] == tone(1, 1) / 32768.0f && objects[1].samples[1] == tone(0, 1) / 32768.0f);
+}
+
+// Element ID 0 and position parameter ID 0 are valid IAMF IDs.
+void test_zero_element_and_parameter_ids() {
+    IamfReader reader;
+    const auto result = decode(reader, stream({.second_animation = 0, .object_id = 0, .bed_id = 1, .position = 0}));
+    const auto& infos = reader.elements();
+    CHECK(infos.size() == 2 && infos[0].id == 0 && infos[0].position_parameter_id == 0u && infos[1].id == 1);
+    CHECK(result.size() == frames);
+    std::set<std::uint64_t> signals;
+    for (const auto& f : result) {
+        const auto& objects = element(f, 0);
+        CHECK(objects.position && objects.position->id == 0 && objects.position->subblocks.size() == 2);
+        for (unsigned c = 0; c < 2; ++c) {
+            CHECK(objects.planes[c].id == iamf_signal_id(0, c) && objects.planes[c].id != SignalId{});
+            for (unsigned n = 0; n < frame; ++n)
+                CHECK(objects.planes[c].samples[n] == tone(c, std::int64_t(f.unit) * frame + n) / 32768.0f);
+        }
+        CHECK(f.scene && !f.binding_error);
+        const auto& data = f.scene->data();
+        CHECK(data.planes.size() == 4 && data.elements.size() == 3);
+        std::set<std::uint64_t> ids;
+        for (const auto& plane : data.planes) signals.insert(static_cast<std::uint64_t>(plane.id));
+        for (const auto& e : data.elements) ids.insert(static_cast<std::uint64_t>(e.id));
+        CHECK(ids.size() == 3 && !ids.contains(0));
+        const auto& object = std::get<MonoObject>(data.elements[0].content);
+        CHECK(data.elements[0].id == iamf_element_id(0, 0) && object.signal == iamf_signal_id(0, 0) &&
+              std::get<AdmPolarRamp>(object.initial).first.azimuth == 30 + 10.0 * double(f.unit));
+    }
+    CHECK(signals.size() == 4 && !signals.contains(0));
+}
+
+void test_parameter_times_and_scene_binding() {
+    const auto result = decode(stream());
+    for (unsigned u = 0; u < frames; ++u) {
+        const auto& e = element(result[u], object_element_id);
+        CHECK(e.position && e.position->type == IamfParameterType::polar && e.position->rate == 48000 &&
+              e.position->subblocks.size() == 2);
+        const auto& [step, move] = std::pair(e.position->subblocks[0], e.position->subblocks[1]);
+        const std::int64_t start = std::int64_t(u) * frame;
+        CHECK(step.begin_sample == start && step.end_sample == start + frame / 2 && step.block_start_sample == start &&
+              step.begin_tick == 0 && step.duration_ticks == frame / 2 && step.animation == IamfAnimation::step);
+        CHECK(move.begin_sample == start + frame / 2 && move.end_sample == start + frame &&
+              move.block_start_sample == start && move.begin_tick == frame / 2 && move.duration_ticks == frame / 2 &&
+              move.animation == IamfAnimation::linear);
+        CHECK(step.values[0][0].start == 30 + 10.0 * u && step.values[1][0].start == -(30 + 10.0 * u));
+        // INTER_LINEAR starts where the previous subblock ended.
+        CHECK(move.values[0][0].start == 30 + 10.0 * u && move.values[0][0].end == -60.0 - u &&
+              move.values[0][1].end == 15 && std::abs(move.values[0][2].end - 100 / 127.0) < 1e-6);
+        CHECK(e.mix_gain.defaulted && e.mix_gain.id == object_gain_id);
+        // A moving position follows the great circle; the scene model cannot
+        // carry that, so the frame keeps its parameters and states why.
+        CHECK(!result[u].scene && result[u].binding_error && result[u].binding_error->element_id == object_element_id &&
+              result[u].binding_error->message.find("great circle") != std::string::npos);
+    }
+    // Held positions bind: each object starts at the step position, then steps to the target.
+    const auto held = decode(stream({.second_animation = 0}));
+    for (unsigned u = 0; u < frames; ++u) {
+        const auto& scene = held[u].scene;
+        CHECK(scene && !held[u].binding_error);
+        const auto& data = scene->data();
+        CHECK(data.planes.size() == 4 && data.elements.size() == 3);
+        const auto& object = std::get<MonoObject>(data.elements[0].content);
+        CHECK(data.elements[0].id == iamf_element_id(object_element_id, 0) &&
+              object.signal == iamf_signal_id(object_element_id, 0));
+        const auto& initial = std::get<AdmPolarRamp>(object.initial);
+        CHECK(initial.begin_sample == std::int64_t(u) * frame && initial.end_sample == initial.begin_sample &&
+              initial.first.azimuth == 30 + 10.0 * u && initial.first.gain == 1);
+        CHECK(object.updates.size() == 1);
+        const auto& update = std::get<AdmPolarRamp>(object.updates[0]);
+        CHECK(update.begin_sample == std::int64_t(u) * frame + frame / 2 && update.end_sample == update.begin_sample &&
+              update.last.azimuth == -60.0 - u && update.last.elevation == 15);
+        const auto& bed = std::get<DirectSpeakers>(data.elements[2].content);
+        CHECK(bed.layout.size() == 2 && bed.layout[0].role == SpeakerRole::front_left &&
+              bed.signals[1] == iamf_signal_id(bed_element_id, 1));
+    }
+    // Moving the boundary between the subblocks moves the update.
+    const auto shifted = decode(stream({.first_subblock = frame / 4, .second_animation = 0}));
+    const auto& object = std::get<MonoObject>(shifted[1].scene->data().elements[0].content);
+    CHECK(std::get<AdmPolarRamp>(object.updates[0]).begin_sample == frame + frame / 4);
+    // A constant element gain enters each object's gain once.
+    const auto quieter = decode(stream({.object_gain_q78 = -6 * 256, .second_animation = 0}));
+    const auto& gained = std::get<MonoObject>(quieter[0].scene->data().elements[0].content);
+    CHECK(std::abs(std::get<AdmPolarRamp>(gained.initial).first.gain - std::pow(10.0, -6.0 / 20)) < 1e-12);
+    // An animated element gain is delivered but not bound.
+    const auto animated = decode(stream({.object_gain_block = GainSubblock{frame, 1, 0, -12 * 256}, .second_animation = 0}));
+    CHECK(!animated[0].scene && animated[0].binding_error &&
+          animated[0].binding_error->element_id == object_element_id);
+    const auto& gain = element(animated[0], object_element_id).mix_gain;
+    CHECK(!gain.defaulted && gain.subblocks.size() == 1 && gain.subblocks[0].animation == IamfAnimation::linear &&
+          gain.subblocks[0].values[0][0].end == -12);
+    CHECK(element(animated[0], object_element_id).planes[0].samples == element(result[0], object_element_id).planes[0].samples);
+}
+
+// Positions on a 32 kHz clock against 48 kHz audio: a subblock boundary at
+// tick t applies from sample floor(t * 48000 / 32000) of its parameter block.
+void test_parameter_clock_conversion() {
+    const Polar left{30, 0, 127}, right{-30, 0, 127};
+    auto moving = [&](unsigned) {
+        return std::vector<PolarSubblock>{{1, 0, {left, right}}, {2, 3, {right, left}}, {317, 0, {right, left}}};
+    };
+    const auto bytes = stream({.position_rate = 32000, .positions = moving});
+    const auto whole = decode(bytes);
+    CHECK(whole.size() == frames);
+    for (std::size_t chunk : {std::size_t{0}, std::size_t{1}, std::size_t{7}, std::size_t{1000000}}) {
+        const auto result = chunk ? decode(bytes, chunk) : whole;
+        for (unsigned u = 0; u < frames; ++u) {
+            const auto& p = *element(result[u], object_element_id).position;
+            const std::int64_t start = std::int64_t(u) * frame;
+            CHECK(p.rate == 32000 && p.subblocks.size() == 3);
+            // Ticks [0, 1), [1, 3), [3, 320) become samples [0, 1), [1, 4), [4, 480).
+            const std::int64_t bounds[]{0, 1, 4, 480};
+            for (unsigned s = 0; s < 3; ++s)
+                CHECK(p.subblocks[s].begin_sample == start + bounds[s] && p.subblocks[s].end_sample == start + bounds[s + 1] &&
+                      p.subblocks[s].block_start_sample == start);
+            CHECK(p.subblocks[1].animation == IamfAnimation::linear && p.subblocks[1].values[0][0].start == 30 &&
+                  p.subblocks[1].values[0][0].end == -30);
+        }
+    }
+    // The step at tick 1 binds to sample 1 of each unit.
+    auto stepping = [&](unsigned) { return std::vector<PolarSubblock>{{1, 0, {left, right}}, {319, 0, {right, left}}}; };
+    const auto held = decode(stream({.position_rate = 32000, .positions = stepping}));
+    for (unsigned u = 0; u < frames; ++u) {
+        const auto& object = std::get<MonoObject>(held[u].scene->data().elements[0].content);
+        CHECK(object.updates.size() == 1);
+        const auto& update = std::get<AdmPolarRamp>(object.updates[0]);
+        CHECK(update.begin_sample == std::int64_t(u) * frame + 1 && update.last.azimuth == -30);
+    }
+}
+
+bool same(const std::vector<IamfFrame>& a, const std::vector<IamfFrame>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i].info.start_sample != b[i].info.start_sample || a[i].elements.size() != b[i].elements.size())
+            return false;
+        for (std::size_t e = 0; e < a[i].elements.size(); ++e) {
+            const auto& x = a[i].elements[e];
+            const auto& y = b[i].elements[e];
+            if (x.element_id != y.element_id || x.planes.size() != y.planes.size()) return false;
+            for (std::size_t c = 0; c < x.planes.size(); ++c)
+                if (x.planes[c].id != y.planes[c].id || x.planes[c].samples != y.planes[c].samples) return false;
+            if (x.position.has_value() != y.position.has_value()) return false;
+            if (x.position) {
+                if (x.position->subblocks.size() != y.position->subblocks.size()) return false;
+                for (std::size_t s = 0; s < x.position->subblocks.size(); ++s)
+                    if (x.position->subblocks[s].begin_sample != y.position->subblocks[s].begin_sample ||
+                        x.position->subblocks[s].end_sample != y.position->subblocks[s].end_sample ||
+                        x.position->subblocks[s].values[0][0].end != y.position->subblocks[s].values[0][0].end)
+                        return false;
+            }
+        }
+    }
+    return true;
+}
+
+void test_chunking_reset_and_replay() {
+    const auto bytes = stream();
+    const auto whole = decode(bytes);
+    for (std::size_t chunk : {std::size_t{1}, std::size_t{7}, std::size_t{1000000}})
+        CHECK(same(decode(bytes, chunk), whole));
+    IamfReader reader;
+    const auto first = decode(reader, bytes, 13);
+    reader.reset();
+    CHECK(reader.elements().empty() && !reader.mix_presentation_id());
+    CHECK(same(decode(reader, bytes), first));
+    // After finish() the reader accepts nothing until reset.
+    CHECK(reader.push(bytes) == IamfStatus::invalid_state);
+}
+
+// Extension headers sit inside obu_size before the payload; the descriptors
+// behind them read as without them, and libiamf receives the OBUs unchanged.
+void test_obu_extension_headers() {
+    const auto plain = decode(stream());
+    CHECK(same(decode(stream({.sequence_extension = Bytes{}, .codec_extension = Bytes{0xa5, 0x5a, 0x01}})), plain));
+    CHECK(same(decode(stream({.sequence_extension = Bytes{0x12, 0x34}, .codec_extension = Bytes{}}), 7), plain));
+    // An extension longer than the rest of the OBU is refused.
+    Bytes bad = ia_sequence_header();
+    append(bad, Bytes{static_cast<std::uint8_t>(obu_type_byte(codec_config) | 1), 2, 5, 0});
+    IamfReader reader;
+    CHECK(reader.push(bad) == IamfStatus::invalid_data);
+    const auto& d = reader.diagnostic();
+    CHECK(d.stage == IamfStage::obu && d.status == IamfStatus::invalid_data && d.byte_offset == 8 &&
+          d.message.find("extension") != std::string::npos);
+}
+
+// The end of the stream: complete, cut inside an OBU, or after complete OBUs
+// but without the last unit's bed substream. Units decoded before stay available.
+void test_end_of_stream() {
+    {
+        IamfReader reader;
+        CHECK(decode(reader, stream()).size() == frames);
+    }
+    const auto good = stream();
+    for (const auto& bytes : {Bytes(good.begin(), good.end() - 3), stream({.omit_last_bed = true})}) {
+        IamfReader reader;
+        const auto status = reader.push(bytes);
+        CHECK(status == IamfStatus::ok);
+        CHECK(reader.finish() == IamfStatus::invalid_data);
+        const auto& d = reader.diagnostic();
+        CHECK(d.stage == IamfStage::obu && d.status == IamfStatus::invalid_data);
+        const auto result = drain(reader);
+        CHECK(result.size() == frames - 1);
+        for (unsigned u = 0; u + 1 < frames; ++u)
+            CHECK(result[u].unit == u && element(result[u], bed_element_id).planes[0].samples[5] ==
+                                             tone(2, std::int64_t(u) * frame + 5) / 32768.0f);
+        if (bytes.size() != good.size() - 3)
+            CHECK(d.message.find("missing substreams 2") != std::string::npos && d.byte_offset < bytes.size());
+    }
+}
+
+IamfDiagnostic rejection(const Bytes& bytes, IamfReaderConfig config = {}) {
+    IamfReader reader(config);
+    auto status = reader.push(bytes);
+    if (status == IamfStatus::ok || status == IamfStatus::need_input) status = reader.finish();
+    CHECK(status != IamfStatus::ok && status != IamfStatus::end_of_stream && status != IamfStatus::need_input);
+    CHECK(reader.diagnostic().status == status);
+    // A failed reader stays failed.
+    CHECK(reader.push(bytes) == IamfStatus::invalid_state);
+    return reader.diagnostic();
+}
+
+void test_rejected_input() {
+    const auto good = stream();
+    // Truncated last OBU: the frames before it were complete.
+    {
+        Bytes truncated(good.begin(), good.end() - 3);
+        const auto d = rejection(truncated);
+        CHECK(d.stage == IamfStage::obu && d.status == IamfStatus::invalid_data && d.byte_offset < truncated.size());
+    }
+    // obu_size with more than eight leb128 bytes.
+    {
+        Bytes bad = ia_sequence_header();
+        bad.push_back(obu_type_byte(sequence_header));
+        bad.insert(bad.end(), 9, 0x80);
+        bad.push_back(0);
+        const auto d = rejection(bad);
+        CHECK(d.stage == IamfStage::obu && d.status == IamfStatus::invalid_data && d.byte_offset == 8);
+    }
+    // Declared OBU beyond the 2 MB limit.
+    {
+        Bytes bad = ia_sequence_header();
+        bad.push_back(obu_type_byte(temporal_delimiter));
+        leb128(bad, 3u << 20);
+        const auto d = rejection(bad);
+        CHECK(d.stage == IamfStage::obu && d.status == IamfStatus::resource_limit);
+    }
+    // Unsupported codec, sample rate and profile.
+    CHECK(rejection(stream({.codec = "Opus"})).stage == IamfStage::codec);
+    CHECK(rejection(stream({.codec = "Opus"})).status == IamfStatus::unsupported);
+    const auto rate = rejection(stream({.sample_rate = 44100}));
+    CHECK(rate.stage == IamfStage::codec && rate.status == IamfStatus::unsupported);
+    const auto profile = rejection(stream({.primary_profile = 7}));
+    CHECK(profile.stage == IamfStage::obu && profile.status == IamfStatus::unsupported);
+    // Reference to a codec configuration that does not exist.
+    const auto reference = rejection(stream({.element_codec = 9}));
+    CHECK(reference.stage == IamfStage::obu && reference.status == IamfStatus::invalid_data &&
+          reference.element_id == object_element_id);
+    // A mix presentation naming an element that does not exist.
+    const auto missing = rejection(stream({.mixed_object_element = 11}));
+    CHECK(missing.stage == IamfStage::obu && missing.status == IamfStatus::invalid_data && missing.element_id == 11u);
+    // No mix presentation.
+    CHECK(rejection(stream({.mix_presentation = false})).status == IamfStatus::invalid_data);
+    // Element and channel limits.
+    const auto elements = rejection(good, {.max_elements = 1});
+    CHECK(elements.stage == IamfStage::element && elements.status == IamfStatus::resource_limit);
+    const auto channels = rejection(good, {.max_channels = 3});
+    CHECK(channels.stage == IamfStage::element && channels.status == IamfStatus::resource_limit);
+    // A stereo base layer with a 5.1 enhancement layer: libiamf would decode the
+    // base layer alone for a stereo output, so the element is refused.
+    const auto layered = rejection(stream({.layered_bed = true}));
+    CHECK(layered.stage == IamfStage::element && layered.status == IamfStatus::unsupported &&
+          layered.element_id == bed_element_id && layered.message.find("2 scalable layers") != std::string::npos);
+}
+
+} // namespace
+
+int main() {
+    try {
+        test_element_pcm_and_identity();
+        test_zero_element_and_parameter_ids();
+        test_parameter_times_and_scene_binding();
+        test_parameter_clock_conversion();
+        test_chunking_reset_and_replay();
+        test_obu_extension_headers();
+        test_end_of_stream();
+        test_rejected_input();
+    } catch (const std::exception& error) {
+        std::cerr << "iamf reader test failed: " << error.what() << '\n';
+        return 1;
+    }
+    return 0;
+}

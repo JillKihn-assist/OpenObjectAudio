@@ -127,6 +127,10 @@ if(OOA_CLI_BOOST_PREFIX)
         target_link_libraries(ooa_cli_fixture PRIVATE ooa_shared ooa_ffmpeg_file_io ooa_cli_boost ooa)
         target_include_directories(ooa_cli_fixture BEFORE PRIVATE "${OOA_CLI_BOOST_PREFIX}/include")
         set_property(TARGET ooa_cli_fixture PROPERTY NO_SYSTEM_FROM_IMPORTED ON)
+        if(OOA_ETSI_TABLES_DIR)
+            # The ISF scene builder checks its JOC rows with the pinned Huffman tables.
+            target_compile_definitions(ooa_cli_fixture PRIVATE OOA_TEST_ETSI_HEADER="${ooa_etsi_header}")
+        endif()
         add_test(NAME ooa.cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cli_tests.py"
             --cli "$<TARGET_FILE:ooa_cli>" --fixture "$<TARGET_FILE:ooa_cli_fixture>")
         add_test(NAME ooa.verify_audio_cli

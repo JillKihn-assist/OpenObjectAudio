@@ -189,8 +189,8 @@ CLI 子命令按实际实现逐项提供：
 | --- | --- | --- |
 | P0 | ADM/BW64 | 具名点对象/DirectSpeakers profile、独立 C++ 读取组件；实际 TrackUID/PCM 绑定、programme、精确 block 时序、分块/seek、独立渲染与安装消费 |
 | P0 | 既有格式和接口 | 新依赖组合下保留 JOC 原生 profile、旧 C ABI 和独立宿主行为 |
-| P1.1 | IAMF 与 OAR | 渲染前的元素信号与参数、mix presentation、trim/gain；具名对象子集和独立 OAR 输出 |
-| P1.2 | 耳机渲染 | HRTF/BRIR 数据与坐标、真实两耳响应、延迟/尾部及具名输出 profile |
+| P1.1 | IAMF 与 OAR | 渲染前的元素信号与参数、mix presentation、trim/gain；具名对象子集和独立 OAR 输出。格式范围、提取接点与固定依赖见[格式范围记录](formats/iamf-oar.md)；48 kHz LPCM 子集的适配器与 OAR 扬声器渲染已实现 |
+| P1.2 | 耳机渲染 | HRTF/BRIR 数据与坐标、真实两耳响应、延迟/尾部及具名输出 profile。OAR 双耳输出已实现，嵌入滤波器的测量来源数据集尚未公开 |
 | P1.3 | HOA | 由实际适配器交付的系数，首先验证一阶 ACN/SN3D 的身份、极性、旋转和输出 |
 | P2 | S-ADM | 元数据帧与独立 PCM 同步、状态保持和重同步，逐项增加运输范围 |
 | P2 | TrueHD 对象音频 | presentation 与真实对象信号、OAMD/ISF、随机访问、时钟和语义绑定 |
@@ -221,6 +221,6 @@ P0 先闭合一个完整消费链路。后续方向以可验证的接口和素�
 3. 公共流式场景交换格式：CLI 实际导出消费者形成后，选择成熟容器与最小 metadata schema；保留有损转换报告。
 4. 完整 renderer 的共同语义范围：先核实 libear 实际能力，再决定补齐组件或引入其他实现。
 5. 实时准备与执行的最终接口：以真实 renderer 的状态、分配和性能测试决定，初期使用工作线程。
-6. 平台与 ABI 发布矩阵：macOS arm64 与 Ubuntu 24.04 arm64 的完整 Release SDK 已验证；基础 CI 已配置，云端运行记录、Linux x64、Windows 和其他构建组合继续独立完成。
+6. 平台与 ABI 发布矩阵：macOS arm64 与 Ubuntu 24.04 arm64 的完整 Release SDK 已验证；Ubuntu 24.04 x64 的完整 SDK 与 Windows x64 的默认核心已有云端运行记录。Windows 完整后端和其他构建组合继续独立完成。
 
 这些问题各自具有完成阶段和证据门槛。阶段推进以实际交付和测试结果更新，代码量与单个演示输出只作为进度信息。

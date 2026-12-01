@@ -41,6 +41,8 @@ jobs:
 
       # The workflow fetches each pinned archive from the source recorded by the
       # repository and checks its SHA-256. build_sdk.py itself never downloads.
+      # Materials without a release archive are `git archive` tars of a pinned
+      # commit, limited to the recorded paths and written with LF line endings.
       - name: Fetch pinned materials
         run: |
           set -euo pipefail
@@ -49,8 +51,23 @@ jobs:
           python3 tools/build_sdk.py materials | python3 -c '
           import json, sys
           for row in json.load(sys.stdin):
-              print(row["sha256"], row["url"])' | while read -r sha url; do
-            curl -fsSL --retry 3 -o "$materials/$sha" "$url"
+              git = row.get("git")
+              print(row["sha256"], row["url"], *((git["url"], git["commit"], git["prefix"], *git["paths"]) if git else ()))
+          ' | while read -r sha url repo commit prefix paths; do
+            if [ -z "${repo:-}" ]; then
+              curl -fsSL --retry 3 -o "$materials/$sha" "$url"
+            else
+              tree="$RUNNER_TEMP/git-$sha"
+              git init -q "$tree"
+              git -C "$tree" fetch -q --depth 1 --filter=blob:none "$repo" "$commit"
+              if [ -n "${paths:-}" ]; then
+                git -C "$tree" sparse-checkout set --no-cone $paths
+              fi
+              git -C "$tree" -c core.autocrlf=false checkout -q "$commit"
+              git -C "$tree" -c core.autocrlf=false -c core.eol=lf archive --format=tar \
+                --prefix="$prefix" "$commit" ${paths:-} > "$materials/$sha"
+              rm -rf "$tree"
+            fi
             echo "$sha  $materials/$sha" | sha256sum -c -
           done
           python3 tools/build_sdk.py materials --check "$materials" > /dev/null
@@ -75,6 +92,15 @@ jobs:
           python3 tools/build_sdk.py build --config full --variant ${{ matrix.variant }} \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
+
+      # The comparison table of the IAMF/OAR pipeline test (OAR against the
+      # library's libear renderer for the same IAMF scenes), for the record.
+      - name: OAR and libear energy shares
+        if: matrix.variant == 'release'
+        run: |
+          set -euo pipefail
+          program=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name ooa_iamf_oar_pipeline_tests -type f | head -n 1)
+          "$program" 2> /dev/null
 
       - name: Rerun reuses every dependency
         run: |

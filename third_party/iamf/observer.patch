@@ -1,0 +1,497 @@
+diff --git a/code/include/IAMF_observer.h b/code/include/IAMF_observer.h
+new file mode 100644
+index 0000000..c78777b
+--- /dev/null
++++ b/code/include/IAMF_observer.h
+@@ -0,0 +1,119 @@
++/*
++ * OpenObjectAudio addition to libiamf 2.0.1, distributed under the terms of
++ * libiamf (BSD 3-Clause Clear License and Alliance for Open Media Patent
++ * License 1.0).
++ *
++ * Observes the selected mix presentation before rendering: its audio elements,
++ * each element's reconstructed PCM per temporal unit, and the parameter
++ * subblocks libiamf hands to its renderer for that unit. Callbacks run on the
++ * decoding thread inside IAMF_decoder_configure / IAMF_decoder_decode; the
++ * data they receive is valid for the duration of the call only.
++ */
++#ifndef IAMF_OBSERVER_H
++#define IAMF_OBSERVER_H
++
++#include <stdint.h>
++
++#include "IAMF_decoder.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define IAMF_OBSERVED_MAX_OBJECTS 2
++
++typedef enum {
++  IAMF_OBSERVED_CHANNEL_BASED = 0,
++  IAMF_OBSERVED_SCENE_BASED = 1,
++  IAMF_OBSERVED_OBJECT_BASED = 2,
++} IAMF_ObservedElementType;
++
++/* Interpolation of one subblock, as passed to the renderer. */
++typedef enum {
++  IAMF_OBSERVED_STEP = 0,
++  IAMF_OBSERVED_LINEAR = 1,
++  IAMF_OBSERVED_BEZIER = 2,
++} IAMF_ObservedAnimation;
++
++typedef struct {
++  float start, end, control, control_relative_time;
++} IAMF_ObservedValue;
++
++typedef struct {
++  /* Duration in ticks of the parameter's rate; 0 for a defaulted value,
++     which holds for the whole frame. */
++  uint32_t duration;
++  uint32_t animation;  /* IAMF_ObservedAnimation */
++  uint32_t count;      /* objects for positions, 1 for a gain */
++  /* Gains use values[0][0] in dB. Polar positions use [object][0..2] for
++     azimuth and elevation in degrees and the normalized distance; Cartesian
++     positions use x, y, z normalized to the unit cube. */
++  IAMF_ObservedValue values[IAMF_OBSERVED_MAX_OBJECTS][3];
++} IAMF_ObservedSubblock;
++
++typedef struct {
++  uint32_t parameter_id;
++  uint32_t parameter_rate;
++  uint32_t parameter_type; /* IAMF param_definition_type: 0 mix gain, 3 polar,
++                              4/5 Cartesian, 6 dual polar, 7/8 dual Cartesian */
++  /* 1 when no parameter block covers this frame and the definition's default
++     applies; 0 with subblock_count 0 when an earlier block still runs. */
++  uint32_t defaulted;
++  uint32_t subblock_count;
++  const IAMF_ObservedSubblock* subblocks;
++} IAMF_ObservedParameter;
++
++typedef struct {
++  uint32_t element_id;
++  uint32_t sub_mix_index;
++  uint32_t type; /* IAMF_ObservedElementType */
++  uint32_t channels;
++  uint32_t sampling_rate;
++  uint32_t samples_per_frame;
++  int32_t loudspeaker_layout; /* channel-based input layout, -1 otherwise */
++  uint32_t headphones_rendering_mode;
++  uint32_t binaural_filter_profile;
++  uint32_t mix_gain_parameter_id;
++  uint32_t position_parameter_id; /* object-based elements; 0 otherwise */
++  uint32_t has_position;
++  uint32_t gain_offset_enabled;
++  float gain_offset_db;
++} IAMF_ObservedElement;
++
++typedef struct {
++  const IAMF_ObservedElement* element;
++  /* Planar float PCM: channel c starts at samples + c * stride. */
++  const float* samples;
++  uint32_t channels;
++  uint32_t stride;
++  uint32_t frames;
++  uint32_t skip, padding, second_skip, second_padding;
++  /* Subblocks cover frames - second_skip - second_padding at the element's
++     sampling rate, starting after second_skip. */
++  IAMF_ObservedParameter mix_gain;
++  IAMF_ObservedParameter position; /* parameter_id 0 when absent */
++  int32_t demixing_mode;           /* -1 when the element has none */
++} IAMF_ObservedElementFrame;
++
++typedef struct {
++  void* user;
++  /* The presentation libiamf activated, with its elements. */
++  void (*presentation)(void* user, uint32_t mix_presentation_id,
++                       const IAMF_ObservedElement* elements, uint32_t count);
++  /* One element's pre-render PCM and parameters for one temporal unit. */
++  void (*element_frame)(void* user, const IAMF_ObservedElementFrame* frame);
++  /* After all elements of the unit: the output mix gains of the presentation. */
++  void (*presentation_frame)(void* user, const IAMF_ObservedParameter* gains,
++                             uint32_t count, uint32_t frames);
++} IAMF_Observer;
++
++/* Copies the callbacks; a zeroed observer removes them. Set before
++   IAMF_decoder_configure to receive the presentation description. */
++int IAMF_decoder_set_observer(IAMF_DecoderHandle handle,
++                              const IAMF_Observer* observer);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* IAMF_OBSERVER_H */
+diff --git a/code/src/iamf_dec/iamf_decoder.c b/code/src/iamf_dec/iamf_decoder.c
+index ba038a1..a594aa5 100644
+--- a/code/src/iamf_dec/iamf_decoder.c
++++ b/code/src/iamf_dec/iamf_decoder.c
+@@ -338,6 +338,11 @@ static int iamf_decoder_priv_enable_mix_presentation(
+ 
+   debug("enable mix presentation id %u, %p", mpo->mix_presentation_id, mpo);
+ 
++  if (iamf_presentation_set_observer(pst, &ctx->observer) != IAMF_OK) {
++    iamf_presentation_destroy(pst);
++    return IAMF_ERR_ALLOC_FAIL;
++  }
++
+   iamf_database_disable_parameter_blocks(database);
+   iamf_database_enable_mix_presentation_parameter_blocks(
+       database, mpo->mix_presentation_id);
+@@ -1525,3 +1530,12 @@ void IAMF_decoder_free_stream_info(iamf_stream_info_t *info) {
+ 
+   def_free(info);
+ }
++
++int IAMF_decoder_set_observer(IAMF_DecoderHandle handle,
++                              const IAMF_Observer *observer) {
++  if (!handle || !observer) return IAMF_ERR_BAD_ARG;
++  handle->ctx.observer = *observer;
++  if (handle->presentation)
++    return iamf_presentation_set_observer(handle->presentation, observer);
++  return IAMF_OK;
++}
+diff --git a/code/src/iamf_dec/iamf_decoder_private.h b/code/src/iamf_dec/iamf_decoder_private.h
+index d61673e..51f3971 100644
+--- a/code/src/iamf_dec/iamf_decoder_private.h
++++ b/code/src/iamf_dec/iamf_decoder_private.h
+@@ -67,6 +67,8 @@ struct IAMF_DecoderContext {
+   } cache;
+ 
+   iamf_database_t database;
++
++  IAMF_Observer observer;
+ };
+ 
+ typedef struct IAMF_DecoderContext iamf_decoder_context_t;
+diff --git a/code/src/iamf_dec/iamf_presentation.c b/code/src/iamf_dec/iamf_presentation.c
+index df5c1ee..bc1a0fa 100644
+--- a/code/src/iamf_dec/iamf_presentation.c
++++ b/code/src/iamf_dec/iamf_presentation.c
+@@ -19,6 +19,8 @@
+ 
+ #include "iamf_presentation.h"
+ 
++#include "IAMF_observer.h"
++
+ #include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -95,6 +97,10 @@ typedef struct IamfPresentation {
+ 
+   float loudnesses[def_max_sub_mixes];
+   int num_loudnesses;
++
++  IAMF_Observer observer;
++  IAMF_ObservedElement* observed_elements;
++  uint32_t num_observed_elements;
+ } iamf_presentation_t;
+ 
+ /**
+@@ -1259,6 +1265,248 @@ static int iamf_presentation_priv_init_loudness(iamf_presentation_t* self,
+   return IAMF_OK;
+ }
+ 
++static void _observe_value(IAMF_ObservedValue* value,
++                           const animated_data_float32_t* data) {
++  value->start = data->start;
++  value->end = data->end;
++  value->control = data->control;
++  value->control_relative_time = data->control_relative_time;
++}
++
++static void _observe_subblock(IAMF_ObservedSubblock* out, uint32_t type,
++                              const parameter_subblock_t* subblock) {
++  out->duration = subblock->subblock_duration;
++  if (type == ck_iamf_parameter_type_mix_gain) {
++    const mix_gain_parameter_subblock_t* gain =
++        (const mix_gain_parameter_subblock_t*)subblock;
++    out->animation = gain->gain_db.animation_type;
++    out->count = 1;
++    _observe_value(&out->values[0][0], &gain->gain_db.data);
++  } else if (iamf_parameter_type_is_polar(type)) {
++    const polars_parameter_subblock_t* polars =
++        (const polars_parameter_subblock_t*)subblock;
++    out->count = polars->num_polars < IAMF_OBSERVED_MAX_OBJECTS
++                     ? polars->num_polars
++                     : IAMF_OBSERVED_MAX_OBJECTS;
++    for (uint32_t k = 0; k < out->count; ++k) {
++      out->animation = polars->polars[k].animation_type;
++      _observe_value(&out->values[k][0], &polars->polars[k].azimuth);
++      _observe_value(&out->values[k][1], &polars->polars[k].elevation);
++      _observe_value(&out->values[k][2], &polars->polars[k].distance);
++    }
++  } else if (iamf_parameter_type_is_cartesian(type)) {
++    const cartesians_parameter_subblock_t* cartesians =
++        (const cartesians_parameter_subblock_t*)subblock;
++    out->count = cartesians->num_cartesians < IAMF_OBSERVED_MAX_OBJECTS
++                     ? cartesians->num_cartesians
++                     : IAMF_OBSERVED_MAX_OBJECTS;
++    for (uint32_t k = 0; k < out->count; ++k) {
++      out->animation = cartesians->cartesians[k].animation_type;
++      _observe_value(&out->values[k][0], &cartesians->cartesians[k].x);
++      _observe_value(&out->values[k][1], &cartesians->cartesians[k].y);
++      _observe_value(&out->values[k][2], &cartesians->cartesians[k].z);
++    }
++  }
++}
++
++static void _observe_default(IAMF_ObservedSubblock* out,
++                             const parameter_base_t* base) {
++  out->animation = IAMF_OBSERVED_STEP;
++  if (base->type == ck_iamf_parameter_type_mix_gain) {
++    out->count = 1;
++    out->values[0][0].start =
++        ((const mix_gain_parameter_base_t*)base)->default_mix_gain_db;
++  } else if (iamf_parameter_type_is_polar(base->type)) {
++    const polars_parameter_base_t* polars =
++        (const polars_parameter_base_t*)base;
++    out->count = polars->num_polars < IAMF_OBSERVED_MAX_OBJECTS
++                     ? polars->num_polars
++                     : IAMF_OBSERVED_MAX_OBJECTS;
++    for (uint32_t k = 0; k < out->count; ++k) {
++      out->values[k][0].start = polars->default_polars[k].azimuth;
++      out->values[k][1].start = polars->default_polars[k].elevation;
++      out->values[k][2].start = polars->default_polars[k].distance;
++    }
++  } else if (iamf_parameter_type_is_cartesian(base->type)) {
++    const cartesians_parameter_base_t* cartesians =
++        (const cartesians_parameter_base_t*)base;
++    out->count = cartesians->num_cartesians < IAMF_OBSERVED_MAX_OBJECTS
++                     ? cartesians->num_cartesians
++                     : IAMF_OBSERVED_MAX_OBJECTS;
++    for (uint32_t k = 0; k < out->count; ++k) {
++      out->values[k][0].start = cartesians->default_cartesians[k].x;
++      out->values[k][1].start = cartesians->default_cartesians[k].y;
++      out->values[k][2].start = cartesians->default_cartesians[k].z;
++    }
++  }
++}
++
++/* Reads the same subblocks the update functions hand to the renderer. The
++   database lookup has no side effects. */
++static int _observe_parameter(iamf_presentation_t* self, uint32_t pid,
++                              fraction_t frames, IAMF_ObservedParameter* out,
++                              IAMF_ObservedSubblock** storage) {
++  parameter_subblock_t** subblocks = 0;
++  parameter_base_t* base = 0;
++  int n;
++
++  memset(out, 0, sizeof(*out));
++  *storage = 0;
++  if (pid == (uint32_t)def_i32_id_none) return IAMF_OK;
++  base = iamf_database_get_parameter_base(self->database, pid);
++  if (!base) return IAMF_OK;
++  out->parameter_id = pid;
++  out->parameter_rate = base->parameter_rate;
++  out->parameter_type = base->type;
++  n = iamf_database_get_subblocks(self->database, pid, frames, &subblocks);
++  if (n > 0) {
++    *storage = def_mallocz(IAMF_ObservedSubblock, n);
++    if (!*storage) {
++      def_free(subblocks);
++      return IAMF_ERR_ALLOC_FAIL;
++    }
++    for (int i = 0; i < n; ++i)
++      if (subblocks[i]) _observe_subblock(&(*storage)[i], base->type, subblocks[i]);
++    out->subblock_count = n;
++  } else if (n < 0) {
++    *storage = def_mallocz(IAMF_ObservedSubblock, 1);
++    if (!*storage) return IAMF_ERR_ALLOC_FAIL;
++    _observe_default(*storage, base);
++    out->defaulted = 1;
++    out->subblock_count = 1;
++  }
++  out->subblocks = *storage;
++  if (subblocks) def_free(subblocks);
++  return IAMF_OK;
++}
++
++static const IAMF_ObservedElement* _observed_element(iamf_presentation_t* self,
++                                                     uint32_t id) {
++  for (uint32_t i = 0; i < self->num_observed_elements; ++i)
++    if (self->observed_elements[i].element_id == id)
++      return &self->observed_elements[i];
++  return 0;
++}
++
++static int iamf_presentation_priv_observe_element(
++    iamf_presentation_t* self, iamf_presentation_element_t* element) {
++  IAMF_ObservedElementFrame frame;
++  IAMF_ObservedSubblock* gains = 0;
++  IAMF_ObservedSubblock* positions = 0;
++  iamf_audio_block_t* block = element->block;
++  fraction_t frames;
++  int ret;
++
++  memset(&frame, 0, sizeof(frame));
++  frame.element = _observed_element(self, element->element_id);
++  if (!frame.element) return IAMF_ERR_INTERNAL;
++  frame.samples = block->data;
++  frame.channels = block->num_channels;
++  frame.stride = block->num_samples_per_channel;
++  frame.frames = block->num_samples_per_channel;
++  frame.skip = block->skip;
++  frame.padding = block->padding;
++  frame.second_skip = block->second_skip;
++  frame.second_padding = block->second_padding;
++  frames.numerator =
++      block->num_samples_per_channel - block->second_skip - block->second_padding;
++  frames.denominator = element->sampling_rate;
++  ret = _observe_parameter(self, element->mix_gain_id, frames, &frame.mix_gain, &gains);
++  if (ret == IAMF_OK && frame.element->has_position)
++    ret = _observe_parameter(self, element->in.position_id, frames,
++                             &frame.position, &positions);
++  frame.demixing_mode = def_dmx_mode_none;
++  if (element->scheme == ck_audio_element_type_channel_based)
++    frame.demixing_mode = iamf_database_get_audio_element_demix_mode(
++        self->database, element->element_id,
++        (fraction_t){.numerator = 1, .denominator = element->sampling_rate});
++  if (ret == IAMF_OK) self->observer.element_frame(self->observer.user, &frame);
++  if (gains) def_free(gains);
++  if (positions) def_free(positions);
++  return ret;
++}
++
++static int iamf_presentation_priv_observe_output_gains(iamf_presentation_t* self,
++                                                       fraction_t frames) {
++  int count = vector_size(self->output_mix_gain_ids);
++  IAMF_ObservedParameter* gains = 0;
++  IAMF_ObservedSubblock** storage = 0;
++  int ret = IAMF_OK;
++
++  if (count < 0) count = 0;
++  if (count) {
++    gains = def_mallocz(IAMF_ObservedParameter, count);
++    storage = def_mallocz(IAMF_ObservedSubblock*, count);
++    if (!gains || !storage) ret = IAMF_ERR_ALLOC_FAIL;
++  }
++  for (int g = 0; ret == IAMF_OK && g < count; ++g)
++    ret = _observe_parameter(
++        self, def_value_wrap_u32(vector_at(self->output_mix_gain_ids, g)),
++        frames, &gains[g], &storage[g]);
++  if (ret == IAMF_OK)
++    self->observer.presentation_frame(self->observer.user, gains, count,
++                                      frames.numerator);
++  for (int g = 0; storage && g < count; ++g)
++    if (storage[g]) def_free(storage[g]);
++  if (storage) def_free(storage);
++  if (gains) def_free(gains);
++  return ret;
++}
++
++int iamf_presentation_set_observer(iamf_presentation_t* self,
++                                   const IAMF_Observer* observer) {
++  hash_map_iterator_t* iter = 0;
++  uint32_t count = 0;
++
++  if (!self || !observer) return IAMF_ERR_BAD_ARG;
++  self->observer = *observer;
++  if (self->observed_elements) def_free(self->observed_elements);
++  self->observed_elements = 0;
++  self->num_observed_elements = 0;
++  if (!self->elements || !hash_map_size(self->elements)) return IAMF_OK;
++
++  self->observed_elements =
++      def_mallocz(IAMF_ObservedElement, hash_map_size(self->elements));
++  if (!self->observed_elements) return IAMF_ERR_ALLOC_FAIL;
++  iter = hash_map_iterator_new(self->elements);
++  if (!iter) return IAMF_ERR_ALLOC_FAIL;
++  do {
++    iamf_presentation_element_t* element = def_value_wrap_type_ptr(
++        iamf_presentation_element_t, hash_map_iterator_get_value(iter));
++    IAMF_ObservedElement* out = &self->observed_elements[count++];
++    out->element_id = element->element_id;
++    out->sub_mix_index = element->sub_mix_index;
++    out->type = element->scheme;
++    out->channels = element->num_channels;
++    out->sampling_rate = element->sampling_rate;
++    out->samples_per_frame = element->number_samples_per_frame;
++    out->loudspeaker_layout =
++        element->scheme == ck_audio_element_type_channel_based
++            ? (int32_t)element->in.layout
++            : -1;
++    out->headphones_rendering_mode =
++        element->rendering_config.headphones_rendering_mode;
++    out->binaural_filter_profile =
++        element->rendering_config.binaural_filter_profile;
++    out->mix_gain_parameter_id = element->mix_gain_id;
++    if (element->scheme == ck_audio_element_type_object_based) {
++      parameter_base_t* position = iamf_database_get_parameter_base(
++          self->database, element->in.position_id);
++      out->position_parameter_id = element->in.position_id;
++      out->has_position =
++          position && iamf_parameter_type_is_coordinate(position->type);
++    }
++    out->gain_offset_enabled = element->enable_gain_offset ? 1 : 0;
++    out->gain_offset_db = element->gain_offset.offset;
++  } while (!hash_map_iterator_next(iter) && count < hash_map_size(self->elements));
++  hash_map_iterator_delete(iter);
++  self->num_observed_elements = count;
++  if (self->observer.presentation)
++    self->observer.presentation(self->observer.user, self->id,
++                                self->observed_elements, count);
++  return IAMF_OK;
++}
++
+ iamf_presentation_t* iamf_presentation_create(
+     uint32_t id, iamf_database_t* database,
+     iamf_element_reconstructor_t* reconstructor, iamf_layout_t layout) {
+@@ -1350,6 +1598,7 @@ iamf_presentation_t* iamf_presentation_create(
+ }
+ 
+ void iamf_presentation_destroy(iamf_presentation_t* self) {
++  if (self && self->observed_elements) def_free(self->observed_elements);
+   if (!self) return;
+ 
+   if (self->output_mix_gain_ids) vector_free(self->output_mix_gain_ids, 0);
+@@ -1604,6 +1853,14 @@ iamf_audio_block_t* iamf_presentation_process(iamf_presentation_t* self) {
+ 
+     iamf_presentation_priv_update_element_positions(self, element);
+ 
++    if (self->observer.element_frame) {
++      ret = iamf_presentation_priv_observe_element(self, element);
++      if (ret != IAMF_OK) {
++        error("Failed to observe element_id: %u", element->element_id);
++        break;
++      }
++    }
++
+     ret = iamf_renderer_add_element_audio_data(&self->renderer, element->block);
+     if (ret != IAMF_OK) {
+       error("Failed to add audio data for element_id: %u", element->element_id);
+@@ -1616,6 +1873,12 @@ iamf_audio_block_t* iamf_presentation_process(iamf_presentation_t* self) {
+   if (ret != IAMF_OK) return 0;
+ 
+   iamf_presentation_priv_update_output_mix_gain(self, block, num_samples_frac);
++  if (self->observer.presentation_frame &&
++      iamf_presentation_priv_observe_output_gains(self, num_samples_frac) !=
++          IAMF_OK) {
++    iamf_presentation_priv_delete_all_audio_blocks(self);
++    return 0;
++  }
+ 
+   iamf_audio_block_t* output_block = iamf_audio_block_new(
+       self->id, num_output_samples, iamf_layout_channels_count(&self->layout));
+diff --git a/code/src/iamf_dec/iamf_presentation.h b/code/src/iamf_dec/iamf_presentation.h
+index 38253bb..7dd794f 100644
+--- a/code/src/iamf_dec/iamf_presentation.h
++++ b/code/src/iamf_dec/iamf_presentation.h
+@@ -20,6 +20,7 @@
+ #ifndef __IAMF_PRESENTATION_H__
+ #define __IAMF_PRESENTATION_H__
+ 
++#include "IAMF_observer.h"
+ #include "IAMF_defines.h"
+ #include "chashmap.h"
+ #include "iamf_audio_block.h"
+@@ -56,6 +57,8 @@ int iamf_presentation_get_element_gain_offset(iamf_presentation_t* self,
+  *
+  * @return    0 on success, non-zero error code on failure.
+  */
++int iamf_presentation_set_observer(iamf_presentation_t* self,
++                                   const IAMF_Observer* observer);
+ int iamf_presentation_set_loudness(iamf_presentation_t* self,
+                                    float target_loudness_lkfs);
+ 

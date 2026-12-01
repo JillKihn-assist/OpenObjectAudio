@@ -19,6 +19,10 @@
 
 对应实现与行为验证：[载体](formats/eac3-joc.md)、[绑定](formats/joc-scene-binding.md)、[子流测试](../tests/ffmpeg_dependent_tests.cpp)、[解码会话测试](../tests/decoder_session_tests.cpp)、[JOC 信号测试](../tests/joc_signal_decoder_tests.cpp)。
 
+## IAMF 与 OAR
+
+IAMF v2.0.0 与 OAR v1.0.0 已完成[格式范围与依赖评估](formats/iamf-oar.md)：渲染前元素信号取自 libiamf 2.0.1 的 presentation 接点，liboar（`a7a5cc8`，含双耳渲染器）与仅 LPCM 的 libiamf 有离线固定配方，可由 `tools/build_sdk.py` 构建。实验性 C++ 组件 `ooa_iamf_adapter` 读取原始 IAMF OBU 序列中的 48 kHz LPCM：交付所选 mix presentation 各元素的渲染前 PCM、元素与信号身份、按子块精确时间的位置与增益参数，并把对象（极坐标）与 mono/stereo 声道元素绑定为场景帧，见[适配器](formats/iamf-oar.md#适配器)。实验性 `ooa_oar_renderer` 把这些帧经 liboar 渲染到 stereo、5.1、7.1、5.1.4、7.1.4（2、6、8、10、12 路）与双耳，声明延迟与尾部；扬声器目标逐样本更新位置，双耳目标只接受 48 kHz、32–16384 样本的块，且每块更新一次位置，见 [OAR 渲染器](formats/iamf-oar.md#oar-渲染器)。运动中的极坐标位置沿大圆弧移动，不绑定到场景帧；可伸缩多层声道元素被拒绝。两者打包为可迁移的 `OpenObjectAudioIamf` C++ SDK。其他编码与容器、场景元素的场景绑定尚未提供；C ABI 与 CLI 不读取 IAMF。
+
 ## ADM/BW64 与通用场景
 
 独立实验性 C++ SDK 的 `adm_direct_polar_v1` 提供 BW64/RF64/RIFF 的 16/24/32 位整数 PCM、AXML/CHNA、programme 选择、实际轨道关联、唯一 pack 分配、分数时间线及随机 seek。输出为带来源谱系的拥有型 `SceneFrame`，支持单位距离 polar 点对象与块内固定的 ADM DirectSpeakers。完整字段、版本、增益和错误边界见 [ADM/BW64 合同](formats/adm-bw64.md)。
@@ -33,11 +37,11 @@
 | --- | --- | --- |
 | `native_room_s420_s448_v2`，ID 1，默认 | ROOM/SCREEN、三轴尺寸、divergence、zone/snap、动态点 trim 与适用的 5.1.X warp；床固定路由、ISF 中性有符号矩阵 | 适用 balance 与非动态 warp 组合按准入诊断；床和 ISF 的源 trim 保留，发送系数遵循该算法的中性规则 |
 | `ooa_room_v1`，ID 2，显式选择 | 床和动态点的 warp、两层 balance、封顶 trim；ISF 整环恒定增益 | 活动 ISF 槽位遇到生效的角向 warp、balance、非恒定 trim 或立体声中环非零 centre trim 时返回对应诊断 |
-| `ooa_isf_reference_v1`，ID 3，C/C++ 显式选择 | 以实际目标矩阵和固定 5.1.4 参考矩阵实现 ISF warp、分层 balance、非恒定 trim 与立体声 centre trim。床和动态点沿用 room v1 | Warp 适用于 5.1.X。工程近似允许系数极性翻转和能量随衰减量非单调变化 |
+| `ooa_isf_reference_v1`，ID 3，C/C++ 与 CLI 显式选择 | 以实际目标矩阵和固定 5.1.4 参考矩阵实现 ISF warp、分层 balance、非恒定 trim 与立体声 centre trim。床和动态点沿用 room v1 | Warp 适用于 5.1.X。工程近似允许系数极性翻转和能量随衰减量非单调变化 |
 
 各算法均保留源字段、来源与实际执行的 profile。公式和数值合同见 [v2](rendering-oamd.md)、[room v1](rendering-ooa-room.md) 与 [ISF reference v1](rendering-isf-reference.md)。商业 renderer 的数值等价需要另外的参考验证。
 
-原生 C/C++ 目标布局为 stereo、5.1、7.1、5.1.2 顶侧、5.1.4、7.1.2 顶侧、7.1.4，分别产生 2、6、8、8、10、10、12 个独立 PCM 平面，支持同一布局的通道顺序置换。7.1.4 使用侧环绕、后环绕、顶前和顶后各一对，具体顺序与几何见[原生渲染合同](rendering-oamd.md#714-目标)。CLI 的目标入口见[文件工具](HOST_API.md#cli)。
+原生 C/C++ 目标布局为 stereo、5.1、7.1、5.1.2 顶侧、5.1.4、7.1.2 顶侧、7.1.4，分别产生 2、6、8、8、10、10、12 个独立 PCM 平面，支持同一布局的通道顺序置换。7.1.4 使用侧环绕、后环绕、顶前和顶后各一对，具体顺序与几何见[原生渲染合同](rendering-oamd.md#714-目标)。CLI 提供同样的 7 个目标，见[文件工具](HOST_API.md#cli)。
 
 自定义扬声器阵列需要独立的几何和分配规则。通用场景 renderer 的具名床可按身份直送到上述 12 路目标；ADM 点对象仍使用其单独验收的目标集合，7.1.4 返回 `unsupported_object_layout`。详见[通用渲染合同](rendering.md)。
 
@@ -53,7 +57,7 @@
 | Python 封装 | 安装在 `share/OpenObjectAudio/python` 的 ctypes 封装，提供基础声道解码会话与 Python 自有 PCM；场景、渲染与播放不在首期范围，见 [PYTHON.md](PYTHON.md) |
 | 构建与校验工具 | [`tools/build_sdk.py`](SDK_BUILD.md) 从本地固定材料构建默认核心或完整 SDK 并验证安装；[`tools/verify_audio.py`](VERIFY_AUDIO.md) 按清单比较 CLI 输出与参考 |
 | 线程 | decoder 与 renderer 在宿主工作线程串行调用；`OOA_CAP_REALTIME` 为 false。音频设备回调消费宿主准备的 PCM |
-| 平台证据 | macOS arm64 和 Ubuntu 24.04 arm64／GCC 13 已验证完整 Release 构建、安装迁移、C11／ctypes 消费及 CLI；macOS 另有 ASan/UBSan 验证。Ubuntu 24.04 x64／GCC 13 已验证完整 Release 构建（Unix Makefiles 与 Ninja Multi-Config）、安装迁移、C11／ctypes／Python／ADM C++ 消费及 CLI，ASan/UBSan 构建同样全部通过，见[验证记录](VALIDATION.md#linux-x64-完整后端)。Windows 及其他平台/构建组合继续独立验收 |
+| 平台证据 | macOS arm64 和 Ubuntu 24.04 arm64／GCC 13 已验证完整 Release 构建、安装迁移、C11／ctypes 消费及 CLI；macOS 另有 ASan/UBSan 验证。Ubuntu 24.04 x64／GCC 13 已验证完整 Release 构建（Unix Makefiles 与 Ninja Multi-Config）、安装迁移、C11／ctypes／Python／ADM C++ 消费及 CLI，ASan/UBSan 构建同样全部通过，见[验证记录](VALIDATION.md#linux-x64-完整后端)。Windows x64／MSVC 19.52 已验证默认核心的 Release 构建（Visual Studio、Ninja、Ninja Multi-Config 生成器）、CTest、安装迁移及 C11／ctypes／Python 消费，见[验证记录](VALIDATION.md#windows-默认核心)；MSVC Debug 不在支持范围内：默认调试迭代器（`_ITERATOR_DEBUG_LEVEL=2`）下 `ooa.c_api_allocation` 终止，只有以 `_ITERATOR_DEBUG_LEVEL=0` 构建的 Debug 通过全部核心测试；Windows 完整后端与 CLI、其他平台/构建组合继续独立验收 |
 
 库独立于 JUCE、播放器界面和系统输出设备。Moonwake 是集成客户端，其设备协商、效果链和物理扬声器验收归宿主管理。C 接口的调用步骤与示例见[宿主接口](HOST_API.md)。
 

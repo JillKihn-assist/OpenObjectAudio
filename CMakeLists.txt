@@ -29,7 +29,9 @@ add_library(ooa STATIC
     src/speaker_layout.cpp
 )
 target_compile_features(ooa PUBLIC cxx_std_20)
-set_target_properties(ooa PROPERTIES CXX_EXTENSIONS OFF)
+# The public shared library owns the name ooa (ooa.dll and its ooa.lib import
+# library on Windows), so the internal static core uses its own file name.
+set_target_properties(ooa PROPERTIES CXX_EXTENSIONS OFF OUTPUT_NAME ooa_core)
 target_include_directories(ooa PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
 )
@@ -322,4 +324,14 @@ if(TARGET ooa_adm_document)
 endif()
 if(TARGET ooa_adm_reader AND TARGET ooa_libear)
     include(cmake/OOAAdmSdk.cmake)
+endif()
+
+set(OOA_OAR_PREFIX "" CACHE PATH "Private liboar prefix built by third_party/oar")
+set(OOA_IAMF_PREFIX "" CACHE PATH "Private libiamf prefix built by third_party/iamf")
+if(OOA_IAMF_PREFIX)
+    if(NOT OOA_OAR_PREFIX)
+        message(FATAL_ERROR "OOA_IAMF_PREFIX requires the liboar prefix it was built against (OOA_OAR_PREFIX)")
+    endif()
+    include(cmake/OOAIamf.cmake)
+    include(cmake/OOAIamfSdk.cmake)
 endif()

@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: Apache-2.0
+// Experimental IAMF v2 adapter: pre-render audio element PCM, element and
+// signal identity, parameter subblocks at exact times, and the binding of the
+// selected mix presentation to owning scene frames. See docs/formats/iamf-oar.md.
+#pragma once
+
+#include "ooa/cpp_export.hpp"
+#include "ooa/scene_frame.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace ooa {
+
+// Each stage reports separately; an earlier stage failing stops the later ones.
+enum class IamfStage : std::uint8_t { obu, codec, element, binding };
+
+enum class IamfStatus : std::uint8_t {
+    ok,
+    need_input,     // No complete temporal unit buffered.
+    end_of_stream,  // finish() was called and every frame was delivered.
+    invalid_data,   // Malformed or inconsistent input.
+    unsupported,    // Valid IAMF outside the implemented subset.
+    resource_limit, // Exceeds a declared limit.
+    invalid_state,  // Call order violation, or a previous failure.
+};
+
+struct IamfDiagnostic {
+    IamfStage stage{};
+    IamfStatus status{};
+    std::uint64_t byte_offset{}; // Stream offset of the OBU or unit involved.
+    std::optional<std::uint32_t> element_id;
+    int decoder_error{};         // libiamf error code, 0 when not involved.
+    std::string message;
+};
+
+enum class IamfElementType : std::uint8_t { channel_based, scene_based, object_based };
+
+struct IamfElementInfo {
+    std::uint32_t id{};
+    IamfElementType type{};
+    std::uint32_t channels{};       // Objects for an object element.
+    std::uint32_t sample_rate{};
+    std::uint32_t samples_per_frame{};
+    std::optional<std::uint32_t> loudspeaker_layout; // IAMF code, channel elements.
+    std::uint32_t sub_mix{};
+    std::uint32_t headphones_rendering_mode{};
+    std::uint32_t binaural_filter_profile{};
+    std::uint32_t mix_gain_parameter_id{};
+    std::optional<std::uint32_t> position_parameter_id;
+    std::optional<double> gain_offset_db;
+};
+
+enum class IamfAnimation : std::uint8_t { step, linear, bezier };
+
+struct IamfAnimatedValue {
+    double start{}, end{}, control{}, control_relative_time{};
+};
+
+// One subblock. Values are the decoded IAMF quantities: gains in dB; polar
+// azimuth and elevation in degrees (left and up positive) and the normalized
+// distance; Cartesian x, y, z in the unit cube.
+struct IamfSubblock {
+    // Where the subblock applies, in samples of the element's clock from the
+    // start of the stream: its parameter block's first sample plus
+    // floor(ticks * sample_rate / parameter_rate) (IAMF section 7.5). A linear
+    // value moves from start at begin_sample to end at end_sample, the next
+    // subblock's begin_sample.
+    std::int64_t begin_sample{};
+    std::int64_t end_sample{};
+    // On the parameter's own clock: the first sample of the parameter block,
+    // and ticks of parameter_rate counted from that sample.
+    std::int64_t block_start_sample{};
+    std::uint64_t begin_tick{};
+    std::uint64_t duration_ticks{};
+    IamfAnimation animation{};
+    std::uint32_t count{}; // Objects for positions, 1 for a gain.
+    std::array<std::array<IamfAnimatedValue, 3>, 2> values{};
+};
+
+enum class IamfParameterType : std::uint8_t { mix_gain, polar, cartesian };
+
+struct IamfParameter {
+    std::uint32_t id{};
+    std::uint32_t rate{};
+    IamfParameterType type{};
+    bool defaulted{}; // No parameter block covered this frame; the definition's default holds.
+    std::vector<IamfSubblock> subblocks; // Every subblock overlapping the frame.
+};
+
+struct IamfElementFrame {
+    std::uint32_t element_id{};
+    // One plane per channel or object, pre-render, in the element's channel order.
+    std::vector<SignalPlane> planes;
+    IamfParameter mix_gain;
+    std::optional<IamfParameter> position;
+};
+
+struct IamfFrame {
+    std::uint64_t unit{};          // Temporal unit index from stream start.
+    std::uint64_t source_byte_offset{}; // First byte of the unit's OBUs.
+    FrameInfo info;                // start_sample counts all decoded samples.
+    std::vector<IamfElementFrame> elements;
+    std::vector<IamfParameter> output_mix_gains;
+    // Object and channel elements bound to the scene model when every element
+    // of the presentation is representable; otherwise null with binding_error
+    // set, and the parameters above stay as delivered. Moving polar positions
+    // are not bound: IAMF moves them along the great circle (section 7.5.2),
+    // while the scene model's ADM ramps interpolate loudspeaker gains.
+    std::shared_ptr<const SceneFrame> scene;
+    std::optional<IamfDiagnostic> binding_error;
+};
+
+struct IamfReaderConfig {
+    std::optional<std::uint32_t> mix_presentation_id; // Default: libiamf's choice.
+    std::uint64_t epoch{};
+    std::uint32_t max_elements{28};  // IAMF Advanced-2 limits.
+    std::uint32_t max_channels{28};
+    std::uint32_t max_buffered_bytes{2u << 20}; // One maximal OBU.
+};
+
+// Serial worker. push() buffers bytes and decodes every complete temporal unit;
+// pop() returns them in order. reset() discards all state; the next push starts
+// with the descriptor OBUs again.
+class IamfReader final {
+public:
+    OOA_CPP_PUBLIC explicit IamfReader(IamfReaderConfig config = {});
+    OOA_CPP_PUBLIC ~IamfReader();
+    IamfReader(const IamfReader&) = delete;
+    IamfReader& operator=(const IamfReader&) = delete;
+
+    [[nodiscard]] OOA_CPP_PUBLIC IamfStatus push(std::span<const std::uint8_t> bytes);
+    [[nodiscard]] OOA_CPP_PUBLIC IamfStatus finish();
+    [[nodiscard]] OOA_CPP_PUBLIC std::optional<IamfFrame> pop();
+    OOA_CPP_PUBLIC void reset();
+
+    [[nodiscard]] OOA_CPP_PUBLIC const std::vector<IamfElementInfo>& elements() const noexcept;
+    [[nodiscard]] OOA_CPP_PUBLIC std::optional<std::uint32_t> mix_presentation_id() const noexcept;
+    [[nodiscard]] OOA_CPP_PUBLIC const IamfDiagnostic& diagnostic() const noexcept;
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+// Scene-model identities: bit 40 set, the IAMF audio_element_id in bits 8 to
+// 39 and the channel or object index below. The marker keeps element 0,
+// channel 0 apart from the null identity; the IAMF ID itself stays in
+// IamfElementFrame::element_id.
+inline constexpr std::uint64_t iamf_identity_marker = std::uint64_t{1} << 40;
+[[nodiscard]] constexpr ElementId iamf_element_id(std::uint32_t element, std::uint32_t index) noexcept {
+    return ElementId{iamf_identity_marker | (std::uint64_t{element} << 8) | (index & 0xff)};
+}
+[[nodiscard]] constexpr SignalId iamf_signal_id(std::uint32_t element, std::uint32_t index) noexcept {
+    return SignalId{iamf_identity_marker | (std::uint64_t{element} << 8) | (index & 0xff)};
+}
+
+} // namespace ooa

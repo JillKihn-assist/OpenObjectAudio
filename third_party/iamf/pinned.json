@@ -1,0 +1,31 @@
+{
+  "project": "libiamf",
+  "repository": "https://github.com/AOMediaCodec/libiamf",
+  "specification": "IAMF 2.0.0, AOMedia Final Deliverable 2026-08-10",
+  "version": "2.0.1",
+  "commit": "63cafdd9b2d7bdba08cfeec2f008718198d7362e",
+  "git_url": "https://github.com/AOMediaCodec/libiamf.git",
+  "archive_url": "git+https://github.com/AOMediaCodec/libiamf.git#63cafdd9b2d7bdba08cfeec2f008718198d7362e:code",
+  "archive_command": "git -c core.autocrlf=false -c core.eol=lf archive --format=tar --prefix=libiamf-2.0.1/ 63cafdd9b2d7bdba08cfeec2f008718198d7362e code",
+  "archive_prefix": "libiamf-2.0.1/",
+  "archive_paths": [
+    "code"
+  ],
+  "archive_note": "Only the code/ directory: the tag's full tree carries about 5 GB of conformance vectors",
+  "archive_sha256": "4bbf057fef9cf5d1ddcaa7063ee0575ab0e2063c87acc3b4f08405bbb2a9fa1d",
+  "archive_root": "libiamf-2.0.1/code",
+  "oar_commit": "a7a5cc890ee088e71ff6dc13628e6e7fe74a1481",
+  "codecs": [
+    "ipcm"
+  ],
+  "patches_sha256": {
+    "observer.patch": "f12b2d416f38ff30f244f3cbdcd43a134af0b2176cce8ca6e3f1d8e00e124840"
+  },
+  "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+  "license_files": [
+    "LICENSE",
+    "PATENTS",
+    "src/iamf_dec/resample.license",
+    "dep_external/src/wav/dep_wavwriter.license"
+  ]
+}

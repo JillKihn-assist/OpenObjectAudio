@@ -34,3 +34,13 @@ endif()
 add_test(NAME ooa.installed_python
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../python_wrapper_tests.py" ${ooa_python_args}
 )
+
+# Windows resolves DLLs through PATH. Every test uses the installed ooa.dll in
+# place, wherever the SDK directory has been moved.
+if(WIN32)
+    if(CMAKE_VERSION VERSION_LESS 3.22)
+        message(FATAL_ERROR "the Windows consumer tests need CMake 3.22 or newer")
+    endif()
+    set_tests_properties(ooa.installed_c_api ooa.installed_c_api_ffi ooa.installed_python PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<SHELL_PATH:$<TARGET_FILE_DIR:OOA::ooa>>")
+endif()

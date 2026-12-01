@@ -1,0 +1,13 @@
+diff --git a/src/common/cvector.c b/src/common/cvector.c
+index dae0f54..a2c1cc2 100644
+--- a/src/common/cvector.c
++++ b/src/common/cvector.c
+@@ -68,7 +68,7 @@ void vector_reset(vector_t* v, func_value_wrap_ptr_free_t free_func) {
+     if (free_func)
+       for (int i = 0; i < v->count; ++i) free_func(v->items[i].ptr);
+     v->count = 0;
+-    memset(v->items, 0, v->capacity * sizeof(value_wrap_t));
++    if (v->items) memset(v->items, 0, v->capacity * sizeof(value_wrap_t));
+   }
+ }
+ 

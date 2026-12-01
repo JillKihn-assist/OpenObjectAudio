@@ -209,6 +209,14 @@ macOS arm64 Release、ASan/UBSan 与 Linux arm64 Release 均通过完整 30 项 
 样本数包含裸流的滤波前后缀。输出保留真实信号的路由，未驱动的平面为零。旧头编译的 C11 调用方对四种算法选择和六个既有目标的 176 个 PCM 平面进行对照，1,081,344 字节 float32 数据与 `e83ed41` 基线一致；五份真实素材的旧 room-v1/5.1.4 WAVE 也逐字节一致。
 
 macOS arm64 Release、Debug ASan/UBSan 和 Linux arm64 Release 各通过完整 30 项 CTest与安装后的 2 项 C11／ctypes 消费测试。无可选后端的 macOS Release 构建通过 14 项核心测试，新目标按既有模块能力返回 `OOA_UNSUPPORTED`。这批验证覆盖原生渲染和宿主接口；通用场景的具名床可直通 12 路，ADM 点对象保留其原有布局准入范围。
+### CLI 入口
+
+`ooa render --target 7.1.4` 与 `--native-profile ooa-isf-reference-v1` 由 `ooa.cli` 验证。7.1.4 用例把自写 `c_api_room.ec3` 的 OAMD 标准床掩码依次改为侧环绕、后环绕、顶前和顶后各一对（重算 E-AC-3 CRC），先由 `decode --scene` 核对两路 JOC 信号绑定到对应床角色，再渲染为 12 路：sidecar 的扬声器顺序为 L、R、C、LFE、侧对、后对、顶前对、顶后对，未驱动的 10 路逐样本为零；被驱动的每路以单位增益拟合自身床信号，残余能量低于其能量的 10⁻⁶，另一路床信号则不能以单位增益拟合。`ooa.verify_audio_cli` 用解码出的床信号组装 12 路独立参考，按 `max_abs_error=1e−4`、`rms_error=1e−5` 判定通过（实测分别约为 1.0×10⁻⁵ 与 5.5×10⁻⁷，未驱动的 10 路误差为零），左右交换或移到侧对的参考均被检出。
+
+ISF 用例由测试夹具把同一素材改写为 SR3.1.0.0 ISF：两路原 JOC 行作为 M1、M2，另两行为零矩阵的 M3、U1，trim 为默认或九组配置均为 +1 的监听层 balance；夹具用库自带的 EMDF、OAMD 与 JOC 解析器复核改写结果。中性控制下三个 profile 渲染到 5.1.4 的 PCM 逐字节相同；+1 balance 时 v2 与 room v1 均以 `unsupported_balance` 拒绝且不发布输出，ISF reference v1 把 M 环参考发送全部移到后墙，L/R/C 的最大幅度低于 10⁻⁶，Ls/Rs 能量高于中性控制。`capabilities` 的 `native_render_profiles` 与测试夹具直接经 C 接口查询 ID 0…255 的结果一致。
+
+2026-11-30 Linux x64 完整 SDK 的 Release（Unix Makefiles、Ninja Multi-Config）与 ASan/UBSan 构建均通过上述用例及全部 41 项 CTest。
+
 ## SDK 构建入口
 
 [`tools/build_sdk.py`](SDK_BUILD.md) 用仓库已有的固定依赖脚本与第三方 CMake 配方构建依赖，再构建、测试、安装 libooa，并在迁移后的安装目录运行 C11、ctypes、Python 封装与 ADM C++ SDK 消费测试。缓存身份、复用、构建树重新配置与失败处理由 `ooa.build_sdk` 的脚本化组件测试覆盖。
@@ -223,7 +231,47 @@ macOS arm64 Release、Debug ASan/UBSan 和 Linux arm64 Release 各通过完整 3
 | 完整 Release，Ninja Multi-Config | 同上：41 项 CTest、4 项迁移后的安装消费测试，重跑时 8 个依赖组件全部复用 |
 | 完整 ASan/UBSan（Debug，依赖同样插桩），Unix Makefiles | 同上：41 项 CTest、4 项迁移后的安装消费测试，重跑时 8 个依赖组件全部复用 |
 
+同日加入 IAMF/OAR 工作线的 [liboar](../third_party/oar/README.md) 与 [libiamf](../third_party/iamf/README.md) 组件后，三个任务再次通过 41 项 CTest 与 4 项迁移后的安装消费测试，重跑时 10 个依赖组件全部复用。首次构建 liboar（含 Abseil 与双耳渲染器）用时 71–92 秒，libiamf 2–4 秒。runner 上由固定提交生成的 PFFFT 与 libiamf `git archive` 与本机生成的固定摘要一致。sanitize 任务中 Abseil 与双耳渲染器的 C++ 代码只用 ASan，原因见 [SDK 构建入口](SDK_BUILD.md)。两份配方另在本机 Windows MSVC 19.52（Ninja）上构建；消费程序链接 liboar 与 libiamf 后，把方位 +90° 的对象渲染为双耳（左右峰值 0.97 / 0.07）与 5.1.4（侧环绕 0.93），libiamf 报告解码能力 `iamf.005.005.ipcm`。使用这两个前缀构建的适配器与渲染器见 [IAMF 适配器与 OAR 渲染](#iamf-适配器与-oar-渲染)。
+
 完整 SDK 工作流在推送到 `main`、改动文档以外内容的 PR 以及手动触发时运行；同一 PR 或分支的新推送会取消尚未完成的旧运行，`main` 上的运行逐个保留。默认核心由[基础工作流](../.github/workflows/core.yml)在 Ubuntu x64、Ubuntu arm64 与 macOS 上构建，安装消费测试包括 `ooa.installed_python`，并在缺少解码后端时验证能力错误。不同 runner 之间恢复的依赖缓存按内容身份校验后复用。由 ETSI 附件生成的表不写入 Actions 缓存，每次运行重新提取。上述结果为同一实现在 Linux x64 上的构建与行为证据；跨实现误差预算与商业 renderer 等价性仍按独立参考验收。
+
+## Windows 默认核心
+
+内部静态核心以 `ooa_core` 为文件名，公开共享库独占 `ooa.dll` 及其导入库 `ooa.lib`，CMake 目标名与 `OOA::ooa` 保持不变。安装消费工程在 Windows 上把迁移后的 `bin` 加到各测试的 `PATH` 前端。补丁文件在各平台按原字节检出，其固定哈希不受换行转换影响。
+
+2026-11-30 的[基础工作流](../.github/workflows/core.yml)在 GitHub Actions `windows-latest` 上使用 Visual Studio 18 2026 生成器、MSVC 19.52.37029 与 Python 3.15.2：默认核心 Release 通过 16 项 CTest；安装目录迁移到含空格的新路径后，`ooa.installed_c_api`、`ooa.installed_c_api_ffi`、`ooa.installed_python` 通过。Ubuntu x64 与 Ubuntu arm64 同一工作流继续通过。macOS 任务当日在 fork 上多次重试都未取得 GitHub 托管的 macOS arm64 runner（排队 15 分钟后取消），这些改动尚未在 macOS 上运行。
+
+本机 Windows 11 x64、Visual Studio 2026 Build Tools（MSVC 19.52）、CMake 4.4 另验证 Ninja、Ninja Multi-Config 与 Visual Studio 18 2026 三种生成器：Release 均通过 16 项 CTest，迁移后的消费工程在 Ninja 与 Visual Studio 生成器下通过 3 项测试（多配置消费端的 Release 与 Debug 配置均通过）。`tools/build_sdk.py build --config core` 在 Visual Studio 生成器下完成构建、测试、安装迁移与消费。
+
+MSVC Debug 配置（`_ITERATOR_DEBUG_LEVEL=2`）中 16 项里的 `ooa.c_api_allocation` 终止：调试迭代器在 `noexcept` 移动操作中分配代理对象，测试注入的 `bad_alloc` 因而触发 `std::terminate`。以 `_ITERATOR_DEBUG_LEVEL=0` 构建的 Debug 配置中该测试通过，其余 15 项在默认 Debug 配置中通过。完整后端（FFmpeg 文件 I/O 等依赖的构建脚本需要 Unix 工具链）、CLI 与 ADM SDK 未在 Windows 上验证。
+
+## IAMF 适配器与 OAR 渲染
+
+[格式范围](formats/iamf-oar.md)中的 IAMF 适配器、OAR 渲染器与 `OpenObjectAudioIamf` 套件以自写 48 kHz LPCM IAMF 流和直接构造的帧验证，素材生成见 [`iamf_stream.hpp`](../tests/fixtures/iamf_stream.hpp)。
+
+| 项目 | 内容 |
+| --- | --- |
+| `ooa.iamf_reader` | 两个对象与立体声床逐样本等于写入值；信号身份与子流顺序；元素 ID 0、位置参数 ID 0 的 PCM、位置与绑定，身份与元素 1 不重合；STEP 与 INTER_LINEAR 子块的样本区间、块内刻度与数值；运动位置不绑定并说明原因，STEP 位置绑定到换算后的样本（移动子块边界随之移动）；32 kHz 位置时钟的刻度 1、3 落在样本 1、4，与分块无关；恒定增益只应用一次、动画增益不绑定；1、7 字节与随机分块及 `reset()` 重放与整块一致；带扩展头的序列头与编码配置解码不变、越界扩展头被拒绝；末尾 OBU 截断与缺少最后必需子流都报告截断，此前单元仍可取出；多层声道元素被拒绝；12 类拒绝的阶段与状态 |
+| `ooa.oar_renderer` | 2/6/8/10 路的角色与顺序；各扬声器方向的脉冲无延迟、主要落在该扬声器，LFE 为零；运动声源单调、无帧边界台阶，且每个样本携带一个样本之前位置的增益（单元为一整块时晚一块）；+170°→−170° 与 +30°→−30° 跨帧运动的中点在正后方与中置，三条路径逐样本等于按 IAMF 7.5.2 节独立计算的大圆弧位置的静态增益；增益只应用一次，与 mix gain 同 ID 的 gain offset 另取 ID；两个 sub-mix 中只有第二组按 −24 dB 衰减；被拒绝的帧之后与干净实例逐样本相同；reset 与 drain；双耳声级差 > 6 dB、250/500 Hz 远侧耳相位滞后 20–60 个样本、耳间差随频率变化、Direct／Ambient／Reverberant 的响应在声明尾部内结束、运动声源无台阶、reset 与新实例一致；双耳块长 16、31、16385、20000 与 96 kHz 在创建时被拒绝，32 与 16384 可渲染；双耳位置逐块生效：块内左→右→左与整块保持左侧输出相同；拒绝的配置 |
+| `ooa.iamf_oar_pipeline` | 自写流经适配器交给渲染器，输出 5.1 与双耳；元素 ID 0 与位置参数 ID 0 的对象渲染到其方向；32 kHz 位置时钟在刻度 1 的 STEP 于样本 1 生效（渲染输出晚一样本）；构建了 libear 时以同一场景对照 OAR 与 libear（下表） |
+| `ooa.installed_iamf` | 迁移到含空格路径后的安装目录中解码、渲染 5.1 与双耳 |
+
+2026-11-30 的[完整 SDK 工作流](../.github/workflows/full-linux.yml)（runner 与工具链同上）在三个任务中构建 liboar、libiamf 与上述组件：Release（Unix Makefiles 与 Ninja Multi-Config）及 ASan/UBSan 均通过 44 项 CTest；安装目录迁移到含空格的新路径后，`ooa.installed_c_api`、`ooa.installed_c_api_ffi`、`ooa.installed_python`、`ooa.installed_adm` 与 `ooa.installed_iamf` 通过；重跑时 10 个依赖组件全部复用。sanitize 任务中 libiamf 与 liboar 的 C 代码同时启用 ASan 与 UBSan，Abseil 与双耳渲染器的 C++ 代码只用 ASan；UBSan 报告的 liboar `vector_reset()` 对空指针调用 `memset` 由[固定补丁](../third_party/oar/README.md)修正。
+
+OAR 与本库 libear 渲染器对同一 IAMF 场景（单对象、仰角 0、单位距离，每个时间单元一个方位，跳过单元开头 100 个样本）在 5.1 上的能量分配。两者在 8 个方位上三位小数相同，下表只列一次；这说明两条路径的坐标、方位符号、声道顺序与声像分配一致，不替代跨实现误差预算。
+
+| 方位 | L | R | C | LFE | Ls | Rs |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0° | 0 | 0 | 1.000 | 0 | 0 | 0 |
+| +30° | 1.000 | 0 | 0 | 0 | 0 | 0 |
+| −30° | 0 | 1.000 | 0 | 0 | 0 | 0 |
+| +110° | 0 | 0 | 0 | 0 | 1.000 | 0 |
+| −110° | 0 | 0 | 0 | 0 | 0 | 1.000 |
+| +60° | 0.701 | 0 | 0 | 0 | 0.299 | 0 |
+| −60° | 0 | 0.701 | 0 | 0 | 0 | 0.299 |
+| 180° | 0 | 0 | 0 | 0 | 0.500 | 0.500 |
+
+[IAMF/OAR Windows 工作流](../.github/workflows/iamf-windows.yml)在 GitHub Actions `windows-latest` 上以 Visual Studio 18 2026 生成器与 MSVC 19.52.37029 构建 liboar、libiamf 与带适配器和渲染器的 OOA（Release）：19 项 CTest 通过（默认核心 16 项与上表前三项；未构建 libear，没有对照表）；安装目录迁移到含空格的新路径后，`tests/installed` 的三项与 `ooa.installed_iamf` 通过。liboar 首次构建约 2.5 分钟。本机 Windows 11、MSVC 19.52、Ninja 下结果相同。
 
 ## 离线manifest工具
 

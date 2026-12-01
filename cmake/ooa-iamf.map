@@ -1,0 +1,6 @@
+{
+    global:
+        _ZN3ooa*;
+        _ZNK3ooa*;
+    local: *;
+};

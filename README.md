@@ -8,6 +8,8 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 
 可选 ADM/BW64 组件通过实验性 C++ SDK 读取点对象与 DirectSpeakers 场景，交付逐源 PCM、轨道身份和精确时间，再由通用 renderer 生成目标 PCM。具体字段和读取合同见 [ADM/BW64](docs/formats/adm-bw64.md)。
 
+可选 IAMF/OAR 组件读取 IAMF v2 原始 OBU 中的 48 kHz LPCM，交付所选 mix presentation 各元素的渲染前 PCM、身份与按子块精确时间的位置和增益，并经 OAR 渲染到 2–12 路扬声器或双耳。范围与依赖评估见 [IAMF 与 OAR](docs/formats/iamf-oar.md)。
+
 ## 研发范围
 
 - 以 Dolby Digital Plus / JOC 为首个载体，保留基础音频、对象信号和定时元数据。
@@ -24,6 +26,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 - [宿主接口与 CLI](docs/HOST_API.md)：当前可构建接口、安装、调用和能力边界。
 - [独立 C11 示例](examples/README.md)：使用已安装 SDK 进行流式解码与合成场景渲染。
 - [ADM C++ SDK](tests/installed_adm/README.md)：独立安装、文件读取、随机跳转和场景渲染。
+- [IAMF/OAR C++ SDK](tests/installed_iamf/README.md)：独立安装、IAMF 元素读取与 OAR 扬声器、双耳渲染。
 - [SDK 构建入口](docs/SDK_BUILD.md)：从本地固定材料构建、测试、安装并验证默认核心或完整 SDK。
 - [Python 基础解码封装](docs/PYTHON.md)：通过安装的 libooa 解码基础声道 PCM。
 - [音频结果校验](docs/VERIFY_AUDIO.md)：按清单运行 CLI 并与回归或独立参考逐样本比较。
@@ -52,6 +55,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | 原生 JOC 场景 | 已定界载荷关联、逻辑信号/元素身份、拥有型原生属性及精确事件时间 |
 | 可选场景 renderer | 已绑定物理点对象、ADM polar 增益 ramp、具名床身份与播放参考、真实目标 PCM |
 | 可选 ADM/BW64 | 整数 PCM 与 AXML/CHNA、节目选择、唯一 pack 分配、分数采样时间线、分块和 seek；独立实验性 C++ SDK |
+| 可选 IAMF/OAR | IAMF v2 LPCM 元素的渲染前 PCM、元素与信号身份、精确子块时间的位置与增益、场景帧绑定；OAR 扬声器与双耳渲染；独立实验性 C++ SDK |
 | 扬声器几何 | 物理坐标换算、2/6/8/10 通道布局，以及原生 C/C++ 的 7.1.4 十二通道目标；按扬声器身份与几何建立通道排列 |
 | 可选 FFmpeg 后端 | 固定源码构建、所选节目至多八个 dependent 与 16 个具名基础 PCM 声道、skip/aux 语法边界导出和元数据事务 |
 | 解码会话与 C API | E-AC-3 独立节目 ID 0…7 选择、配置确认、输入背压、EOF 与 reset、独立持有帧、原生及有效属性视图；按实际构建查询模块能力 |
@@ -94,7 +98,7 @@ python3 tools/build_sdk.py build --config full --materials /path/to/materials \
   --cache /tmp/ooa-sdk/cache --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install
 ```
 
-可选后端的准备步骤见 [FFmpeg](third_party/ffmpeg/README.md)、[KISS FFT](third_party/kissfft/README.md)、[libear](third_party/libear/README.md) 和 [ETSI 表数据](third_party/etsi/README.md)。给定本地构建与提取目录后，CMake 同时启用对应目标和具名验证项：
+可选后端的准备步骤见 [FFmpeg](third_party/ffmpeg/README.md)、[KISS FFT](third_party/kissfft/README.md)、[libear](third_party/libear/README.md)、[ETSI 表数据](third_party/etsi/README.md)、[OAR](third_party/oar/README.md) 和 [libiamf](third_party/iamf/README.md)。给定本地构建与提取目录后，CMake 同时启用对应目标和具名验证项：
 
 ```sh
 cmake -S . -B /tmp/openobjectaudio-build/full -DCMAKE_BUILD_TYPE=Release \
@@ -106,7 +110,7 @@ cmake --build /tmp/openobjectaudio-build/full --parallel
 ctest --test-dir /tmp/openobjectaudio-build/full --output-on-failure
 ```
 
-`ooa_eac3_backend` 在宿主工作线程交付拥有型基础音频帧，`ooa_qmf` 提供可组合的分析与合成，`ooa_joc_signal` 管理信号重构与排空，`ooa_joc_scene_binding` 交付原生绑定帧，`ooa_renderer` 消费通用已绑定场景，`ooa_oamd_renderer` 消费原生绑定帧。默认 JOC 参数测试使用独立合成码表，官方表测试作为单独的 CTest 项注册。
+`ooa_eac3_backend` 在宿主工作线程交付拥有型基础音频帧，`ooa_qmf` 提供可组合的分析与合成，`ooa_joc_signal` 管理信号重构与排空，`ooa_joc_scene_binding` 交付原生绑定帧，`ooa_renderer` 消费通用已绑定场景，`ooa_oamd_renderer` 消费原生绑定帧；同时给出 `OOA_OAR_PREFIX` 与 `OOA_IAMF_PREFIX` 时，`ooa_iamf_adapter` 读取 IAMF，`ooa_oar_renderer` 经 OAR 渲染，`ooa_iamf_shared` 生成 `OpenObjectAudioIamf` 套件。默认 JOC 参数测试使用独立合成码表，官方表测试作为单独的 CTest 项注册。
 
 ## 开发原则
 

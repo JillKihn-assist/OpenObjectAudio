@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: Apache-2.0
+// Experimental OAR renderer for IAMF frames: element PCM, positions and gains
+// rendered by liboar to named loudspeakers or to two ears.
+// See docs/formats/iamf-oar.md.
+#pragma once
+
+#include "ooa/iamf_reader.hpp"
+
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace ooa {
+
+enum class OarTarget : std::uint8_t {
+    stereo,         // L, R
+    surround_5_1,   // L, R, C, LFE, Ls, Rs
+    surround_7_1,   // L, R, C, LFE, Lss, Rss, Lrs, Rrs
+    surround_5_1_4, // 5.1 then Ltf, Rtf, Ltb, Rtb
+    surround_7_1_4, // 7.1 then Ltf, Rtf, Ltb, Rtb
+    binaural,       // left ear, right ear
+};
+
+enum class OarStatus : std::uint8_t { ok, invalid_argument, unsupported, renderer_failure, invalid_state };
+
+struct OarChannel {
+    std::string name;             // OAR channel label, e.g. "M+030", or "left_ear".
+    std::optional<Speaker> speaker; // Role and nominal position; absent for ears.
+};
+
+struct OarRendererConfig {
+    OarTarget target{OarTarget::stereo};
+    // Loudspeaker targets take any rate; binaural takes 48 kHz, the rate of
+    // liboar's binaural filters, so that the declared tail holds.
+    std::uint32_t sample_rate{48000};
+    // Samples per IAMF frame; every frame must have this length. Binaural
+    // rendering takes 32 to 16384 samples (liboar's binaural renderer).
+    std::uint32_t block_samples{};
+    // Samples per object-position update. 0 selects the finest the target
+    // supports, as position_update_samples() reports: one sample for
+    // loudspeakers, one block for binaural, whose renderer takes the position
+    // at the start of each block. Loudspeakers take 1 to block_samples (liboar
+    // evaluates a position at the start of each unit and crossfades over it, so
+    // one block delays a change by a block); binaural takes only block_samples.
+    std::uint32_t position_unit_samples{};
+};
+
+struct OarDiagnostic {
+    OarStatus status{};
+    std::optional<std::uint32_t> element_id;
+    int oar_error{};
+    std::string message;
+};
+
+// Serial worker on the decoding thread; not a realtime renderer. The limiter
+// and loudness processing stay off, so the output is the linear OAR rendering.
+class OarRenderer final {
+public:
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<OarRenderer> create(
+        const OarRendererConfig& config, std::span<const IamfElementInfo> elements, OarDiagnostic& diagnostic);
+    OOA_CPP_PUBLIC ~OarRenderer();
+    OarRenderer(const OarRenderer&) = delete;
+    OarRenderer& operator=(const OarRenderer&) = delete;
+
+    [[nodiscard]] OOA_CPP_PUBLIC const std::vector<OarChannel>& channels() const noexcept;
+    // Samples before an input sample appears at the output, and the number of
+    // samples a response continues after its input sample (filter length - 1).
+    [[nodiscard]] OOA_CPP_PUBLIC std::uint32_t delay_samples() const noexcept;
+    [[nodiscard]] OOA_CPP_PUBLIC std::uint32_t tail_samples() const noexcept;
+    // Samples per object-position update in effect.
+    [[nodiscard]] OOA_CPP_PUBLIC std::uint32_t position_update_samples() const noexcept;
+
+    // One block per output channel, block_samples long. Each sub-mix's output
+    // mix gain (frame.output_mix_gains[i] for sub-mix i) applies to its own
+    // elements. A frame refused by validation leaves the renderer as it was;
+    // if liboar fails after taking part of a frame, the renderer refuses
+    // further calls until reset().
+    [[nodiscard]] OOA_CPP_PUBLIC OarStatus render(const IamfFrame& frame, std::vector<std::vector<float>>& output);
+    // After the last frame: the remaining tail_samples of every channel.
+    [[nodiscard]] OOA_CPP_PUBLIC OarStatus drain(std::vector<std::vector<float>>& output);
+    // Discards filter history and pending metadata; the next frame renders as from a fresh instance.
+    [[nodiscard]] OOA_CPP_PUBLIC OarStatus reset();
+    [[nodiscard]] OOA_CPP_PUBLIC const OarDiagnostic& diagnostic() const noexcept;
+
+private:
+    struct State;
+    explicit OarRenderer(std::unique_ptr<State> state);
+    std::unique_ptr<State> state_;
+};
+
+} // namespace ooa

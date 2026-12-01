@@ -2,7 +2,7 @@
 
 `ooa_room_v1`（ID 2）是一套具名的 OOA 房间呈现规则。它支持原生标签床和动态点的房间位移、两层 balance 与有上限的 trim，并为 ISF 提供整环恒定增益。源坐标、标签、槽身份、原始控制和定时更新均保留。商业 renderer 的数值一致性采用单独证据。
 
-默认的 [S420/S448 v2](rendering-oamd.md) 保持已有行为。C++ 创建时设置 `OamdRenderConfig::profile`，C ABI 1.1 使用 `native_profile_known/native_profile`，CLI 使用 `--native-profile ooa-room-v1`。每个实例及其 C 渲染结果返回实际 profile。
+默认的 [S420/S448 v2](rendering-oamd.md) 保持已有行为。C++ 创建时设置 `OamdRenderConfig::profile`，C ABI 1.1 使用 `native_profile_known/native_profile`，CLI 使用 `--native-profile ooa-room-v1`（ISF reference v1 为 `ooa-isf-reference-v1`）。每个实例及其 C 渲染结果返回实际 profile。
 
 ## 标签床与动态点
 

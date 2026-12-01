@@ -1,2 +1,4 @@
 # A blank context line in a unified patch contains one required space.
-*.patch whitespace=-blank-at-eol
+# Patches are pinned by SHA-256, so checkouts keep their bytes on every
+# platform (no CRLF conversion on Windows).
+*.patch -text whitespace=-blank-at-eol
