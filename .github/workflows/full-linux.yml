@@ -55,7 +55,7 @@ jobs:
               print(row["sha256"], row["url"], *((git["url"], git["commit"], git["prefix"], *git["paths"]) if git else ()))
           ' | while read -r sha url repo commit prefix paths; do
             if [ -z "${repo:-}" ]; then
-              curl -fsSL --retry 3 -o "$materials/$sha" "$url"
+              curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$materials/$sha" "$url"
             else
               tree="$RUNNER_TEMP/git-$sha"
               git init -q "$tree"
@@ -112,11 +112,19 @@ jobs:
           corpus="$RUNNER_TEMP/iamf-corpus"
           mkdir -p "$corpus"
           python3 - "$corpus" <<'EOF'
-          import hashlib, json, sys, urllib.request
+          import hashlib, json, sys, time, urllib.request
           from pathlib import Path
           out = Path(sys.argv[1])
+          def fetch(url):
+              for attempt in range(5):
+                  try:
+                      return urllib.request.urlopen(url).read()
+                  except OSError:
+                      if attempt == 4:
+                          raise
+                      time.sleep(5)
           for asset in json.loads(Path("tests/corpus/iamf-conformance.json").read_text())["assets"]:
-              data = urllib.request.urlopen(asset["source"]).read()
+              data = fetch(asset["source"])
               if hashlib.sha256(data).hexdigest() != asset["sha256"]:
                   sys.exit(f"{asset['id']}: SHA-256 mismatch")
               (out / asset["path"]).write_bytes(data)

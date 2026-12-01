@@ -39,9 +39,17 @@ jobs:
           mkdir -p "$materials"
           python tools/build_sdk.py materials > "$RUNNER_TEMP/materials.json"
           python - "$RUNNER_TEMP/materials.json" "$materials" <<'EOF'
-          import hashlib, json, subprocess, sys, tempfile, urllib.request
+          import hashlib, json, subprocess, sys, tempfile, time, urllib.request
           from pathlib import Path
           rows, out = json.loads(Path(sys.argv[1]).read_text()), Path(sys.argv[2])
+          def fetch(url):
+              for attempt in range(5):
+                  try:
+                      return urllib.request.urlopen(url).read()
+                  except OSError:
+                      if attempt == 4:
+                          raise
+                      time.sleep(5)
           for row in rows:
               if not {"oar", "iamf"} & set(row["needed_by"]):
                   continue
@@ -58,7 +66,7 @@ jobs:
                       data = run("-c", "core.eol=lf", "archive", "--format=tar", f"--prefix={git['prefix']}",
                                  git["commit"], *git["paths"])
               else:
-                  data = urllib.request.urlopen(row["url"]).read()
+                  data = fetch(row["url"])
               if hashlib.sha256(data).hexdigest() != row["sha256"]:
                   sys.exit(f"{row['name']}: SHA-256 mismatch")
               suffix = ".tar.gz" if data[:2] == b"\x1f\x8b" else ".tar"
