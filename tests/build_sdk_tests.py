@@ -190,7 +190,7 @@ class BuildCommandTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.base = Path(directory.name)
+        self.base = Path(directory.name).resolve()
         self.repo = self.base / "repo"
         self.repo.mkdir()
         (self.repo / "step.py").write_text(STEP)
@@ -277,6 +277,73 @@ class BuildCommandTests(unittest.TestCase):
         self.assertFalse(self.cache.exists())
         self.assertEqual(sorted(p.relative_to(shared).as_posix() for p in shared.rglob("*")),
                          ["full-release", "full-release/keep.txt", "notes.txt"])
+
+    def link_directory(self, link, target):
+        link.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError as error:
+            if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+                self.skipTest("directory symlinks require Windows developer mode or privilege")
+            raise
+
+    def test_configuration_symlinks_are_checked_before_writing(self):
+        # Resolve the configuration directory itself, including containment and
+        # source/cache aliases; none of these layouts may enter the build phase.
+        cases = ("same target", "SDK inside tree", "tree inside SDK", "cache inside tree",
+                 "tree in source", "SDK in source", "tree contains source")
+        for case in cases:
+            with self.subTest(case), tempfile.TemporaryDirectory(dir=self.base) as directory:
+                base = Path(directory)
+                trees, sdks, cache = base / "build", base / "install", base / "cache"
+                tree, sdk = base / "real-tree", base / "real-sdk"
+                if case == "same target":
+                    tree = sdk
+                elif case == "SDK inside tree":
+                    sdk = tree / "sdk"
+                elif case == "tree inside SDK":
+                    tree = sdk / "build"
+                elif case == "cache inside tree":
+                    cache = tree / "cache"
+                elif case == "tree in source":
+                    tree = self.repo / "generated"
+                elif case == "SDK in source":
+                    sdk = self.repo / "generated"
+                elif case == "tree contains source":
+                    tree = self.base
+                for target in (tree, sdk):
+                    target.mkdir(parents=True, exist_ok=True)
+                    (target / "keep.txt").write_text("keep")
+                self.link_directory(trees / "full-release", tree)
+                self.link_directory(sdks / "full-release", sdk)
+                before = {p.relative_to(self.base): p.read_bytes() for p in self.base.rglob("*") if p.is_file()}
+                with self.assertRaises(SystemExit) as refused:
+                    self.build(cache=cache, trees=trees, sdks=sdks)
+                self.assertEqual(refused.exception.code, 2)
+                self.assertEqual(self.commands, [])
+                self.assertEqual(before, {p.relative_to(self.base): p.read_bytes()
+                                         for p in self.base.rglob("*") if p.is_file()})
+                self.assertFalse(cache.exists())
+                self.assertTrue((trees / "full-release").is_symlink())
+                self.assertTrue((sdks / "full-release").is_symlink())
+
+    def test_separate_configuration_symlinks_survive_reuse_and_reconfigure(self):
+        tree, sdk = self.base / "real-tree", self.base / "real-sdk"
+        tree.mkdir()
+        sdk.mkdir()
+        self.link_directory(self.trees / "full-release", tree)
+        self.link_directory(self.sdks / "full-release", sdk)
+        for expected in ("fresh", "reused", "reconfigured"):
+            if expected == "reconfigured":
+                os.environ["CFLAGS"] = "-OOA_RECONFIGURE"
+            with self.subTest(expected):
+                self.assertEqual(self.build(), 0)
+                self.assertEqual(self.report()["build_tree"], expected)
+                self.assertEqual(self.report()["install"], str(sdk.resolve()))
+                self.assertTrue((self.trees / "full-release").is_symlink())
+                self.assertTrue((self.sdks / "full-release").is_symlink())
+                self.assertTrue((tree / "CMakeCache.txt").is_file())
+                self.assertEqual((sdk / "lib/ooa.txt").read_text(), "sdk")
 
     def test_toolchain_file_edited_in_place_rebuilds_dependencies_and_reconfigures(self):
         toolchain = self.base / "toolchain.cmake"
