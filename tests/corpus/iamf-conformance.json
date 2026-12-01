@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "assets": [
+    {
+      "id": "test_000409",
+      "path": "test_000409.iamf",
+      "source": "https://raw.githubusercontent.com/AOMediaCodec/libiamf/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000409.iamf",
+      "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+      "terms": "libiamf repository LICENSE (BSD 3-Clause Clear) and PATENTS (Alliance for Open Media Patent License 1.0) at 63cafdd9b2d7bdba08cfeec2f008718198d7362e; the matching .textproto carries the same notice",
+      "redistribution": "permitted",
+      "size_bytes": 1926848,
+      "sha256": "bf938e261ccced4486588ea4baaad95634a4d455a548f00a2e1b0b1a9fd56de1",
+      "purposes": [
+        "iamf-raw-input",
+        "presentation-selection"
+      ],
+      "derivation": "IA sequence encoded by iamf-tools from test_000409.textproto: two stereo LPCM elements (300, 301) in mix presentations 42 and 43 with different element mix gains"
+    },
+    {
+      "id": "test_000409_p42_stereo",
+      "path": "test_000409_rendered_id_42_sub_mix_0_layout_0.wav",
+      "source": "https://raw.githubusercontent.com/AOMediaCodec/libiamf/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000409_rendered_id_42_sub_mix_0_layout_0.wav",
+      "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+      "terms": "libiamf repository LICENSE (BSD 3-Clause Clear) and PATENTS (Alliance for Open Media Patent License 1.0) at 63cafdd9b2d7bdba08cfeec2f008718198d7362e; the matching .textproto carries the same notice",
+      "redistribution": "permitted",
+      "size_bytes": 960044,
+      "sha256": "8cacc3ec74374c1da4c832fc02074678f80a6e417628c11774ad2387b9edfcf4",
+      "purposes": [
+        "reference-render"
+      ],
+      "derivation": "rendered by iamf-tools for mix presentation 42, sub-mix 0, layout 0 (sound system A, stereo), 16-bit PCM"
+    },
+    {
+      "id": "test_000409_p43_stereo",
+      "path": "test_000409_rendered_id_43_sub_mix_0_layout_0.wav",
+      "source": "https://raw.githubusercontent.com/AOMediaCodec/libiamf/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000409_rendered_id_43_sub_mix_0_layout_0.wav",
+      "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+      "terms": "libiamf repository LICENSE (BSD 3-Clause Clear) and PATENTS (Alliance for Open Media Patent License 1.0) at 63cafdd9b2d7bdba08cfeec2f008718198d7362e; the matching .textproto carries the same notice",
+      "redistribution": "permitted",
+      "size_bytes": 960044,
+      "sha256": "0b426af05471edbc102a5a99b7c8888833ef88c86fab0fe2d61328cde4171fcf",
+      "purposes": [
+        "reference-render"
+      ],
+      "derivation": "rendered by iamf-tools for mix presentation 43, sub-mix 0, layout 0 (sound system A, stereo), 16-bit PCM"
+    },
+    {
+      "id": "test_000818",
+      "path": "test_000818.iamf",
+      "source": "https://raw.githubusercontent.com/AOMediaCodec/libiamf/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000818.iamf",
+      "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+      "terms": "libiamf repository LICENSE (BSD 3-Clause Clear) and PATENTS (Alliance for Open Media Patent License 1.0) at 63cafdd9b2d7bdba08cfeec2f008718198d7362e; the matching .textproto carries the same notice",
+      "redistribution": "permitted",
+      "size_bytes": 1445460,
+      "sha256": "303f63bca78cb134e3791d283827e4e4bb44807e64f0a40d8b69b0be4b9680fa",
+      "purposes": [
+        "iamf-raw-input",
+        "object-positions"
+      ],
+      "derivation": "IA sequence encoded by iamf-tools from test_000818.textproto: Base-Advanced profile, LPCM mono polar and dual polar object elements in mix presentation 42"
+    },
+    {
+      "id": "test_000818_p42_stereo",
+      "path": "test_000818_rendered_id_42_sub_mix_0_layout_0.wav",
+      "source": "https://raw.githubusercontent.com/AOMediaCodec/libiamf/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000818_rendered_id_42_sub_mix_0_layout_0.wav",
+      "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+      "terms": "libiamf repository LICENSE (BSD 3-Clause Clear) and PATENTS (Alliance for Open Media Patent License 1.0) at 63cafdd9b2d7bdba08cfeec2f008718198d7362e; the matching .textproto carries the same notice",
+      "redistribution": "permitted",
+      "size_bytes": 960044,
+      "sha256": "77d8e63ccb85f57642f5312a6ebc95ee737549762a1272d27be1758fd76949e8",
+      "purposes": [
+        "reference-render"
+      ],
+      "derivation": "rendered by iamf-tools for mix presentation 42, sub-mix 0, layout 0 (sound system A, stereo), 16-bit PCM"
+    },
+    {
+      "id": "test_000818_p42_5_1_4",
+      "path": "test_000818_rendered_id_42_sub_mix_0_layout_1.wav",
+      "source": "https://raw.githubusercontent.com/AOMediaCodec/libiamf/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000818_rendered_id_42_sub_mix_0_layout_1.wav",
+      "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+      "terms": "libiamf repository LICENSE (BSD 3-Clause Clear) and PATENTS (Alliance for Open Media Patent License 1.0) at 63cafdd9b2d7bdba08cfeec2f008718198d7362e; the matching .textproto carries the same notice",
+      "redistribution": "permitted",
+      "size_bytes": 4800044,
+      "sha256": "1b54cbddd9e2f1b35697b14631c0a74739a0065464214a90a1fcb67af7f3efe6",
+      "purposes": [
+        "reference-render"
+      ],
+      "derivation": "rendered by iamf-tools for mix presentation 42, sub-mix 0, layout 1 (sound system D, 5.1.4), 16-bit PCM"
+    }
+  ]
+}

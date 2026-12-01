@@ -1,0 +1,205 @@
+{
+  "schema_version": 1,
+  "corpus": {
+    "manifest": "iamf-conformance.json",
+    "root": "iamf-conformance"
+  },
+  "cases": [
+    {
+      "id": "test_000409-presentation-42-stereo",
+      "input": {
+        "asset": "test_000409"
+      },
+      "command": [
+        "render",
+        "{input}",
+        "--presentation",
+        "42",
+        "--target",
+        "2.0",
+        "--output",
+        "{output}"
+      ],
+      "segments": [
+        {
+          "sample_rate": 48000,
+          "samples": 240000,
+          "speakers": [
+            "front_left",
+            "front_right"
+          ],
+          "reference": {
+            "kind": "independent",
+            "asset": "test_000409_p42_stereo"
+          },
+          "pcm": {
+            "mode": "tolerance",
+            "max_abs_error": 6.2e-05,
+            "rms_error": 3e-05
+          }
+        }
+      ],
+      "metadata": [
+        {
+          "type": "input",
+          "path": "presentation",
+          "equals": 42
+        },
+        {
+          "type": "configuration",
+          "path": "elements.0.element_id",
+          "equals": 300
+        }
+      ]
+    },
+    {
+      "id": "test_000409-presentation-43-stereo",
+      "input": {
+        "asset": "test_000409"
+      },
+      "command": [
+        "render",
+        "{input}",
+        "--presentation",
+        "43",
+        "--target",
+        "2.0",
+        "--output",
+        "{output}"
+      ],
+      "segments": [
+        {
+          "sample_rate": 48000,
+          "samples": 240000,
+          "speakers": [
+            "front_left",
+            "front_right"
+          ],
+          "reference": {
+            "kind": "independent",
+            "asset": "test_000409_p43_stereo"
+          },
+          "pcm": {
+            "mode": "tolerance",
+            "max_abs_error": 6.2e-05,
+            "rms_error": 3e-05
+          }
+        }
+      ],
+      "metadata": [
+        {
+          "type": "input",
+          "path": "presentation",
+          "equals": 43
+        },
+        {
+          "type": "configuration",
+          "path": "elements.0.element_id",
+          "equals": 300
+        }
+      ]
+    },
+    {
+      "id": "test_000818-presentation-42-stereo",
+      "input": {
+        "asset": "test_000818"
+      },
+      "command": [
+        "render",
+        "{input}",
+        "--presentation",
+        "42",
+        "--target",
+        "2.0",
+        "--output",
+        "{output}"
+      ],
+      "segments": [
+        {
+          "sample_rate": 48000,
+          "samples": 240000,
+          "speakers": [
+            "front_left",
+            "front_right"
+          ],
+          "reference": {
+            "kind": "independent",
+            "asset": "test_000818_p42_stereo"
+          },
+          "pcm": {
+            "mode": "tolerance",
+            "max_abs_error": 6.2e-05,
+            "rms_error": 3e-05
+          }
+        }
+      ],
+      "metadata": [
+        {
+          "type": "input",
+          "path": "presentation",
+          "equals": 42
+        },
+        {
+          "type": "configuration",
+          "path": "elements.0.element_id",
+          "equals": 300
+        }
+      ]
+    },
+    {
+      "id": "test_000818-presentation-42-5.1.4",
+      "input": {
+        "asset": "test_000818"
+      },
+      "command": [
+        "render",
+        "{input}",
+        "--presentation",
+        "42",
+        "--target",
+        "5.1.4",
+        "--output",
+        "{output}"
+      ],
+      "segments": [
+        {
+          "sample_rate": 48000,
+          "samples": 240000,
+          "speakers": [
+            "front_left",
+            "front_right",
+            "centre",
+            "lfe",
+            "surround_left",
+            "surround_right",
+            "top_front_left",
+            "top_front_right",
+            "top_rear_left",
+            "top_rear_right"
+          ],
+          "reference": {
+            "kind": "independent",
+            "asset": "test_000818_p42_5_1_4"
+          },
+          "pcm": {
+            "mode": "tolerance",
+            "max_abs_error": 6.2e-05,
+            "rms_error": 3e-05
+          }
+        }
+      ],
+      "metadata": [
+        {
+          "type": "input",
+          "path": "presentation",
+          "equals": 42
+        },
+        {
+          "type": "configuration",
+          "path": "elements.0.element_id",
+          "equals": 300
+        }
+      ]
+    }
+  ]
+}

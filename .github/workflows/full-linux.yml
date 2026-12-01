@@ -102,6 +102,61 @@ jobs:
           program=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name ooa_iamf_oar_pipeline_tests -type f | head -n 1)
           "$program" 2> /dev/null
 
+      # libiamf's conformance vectors (encoded and rendered by iamf-tools),
+      # rendered by the installed CLI and compared with their reference renders.
+      # The two mix presentations of test_000409 must each fail against the
+      # other's reference, so the selection is seen to change the output.
+      - name: IAMF conformance vectors through the installed CLI
+        run: |
+          set -euo pipefail
+          corpus="$RUNNER_TEMP/iamf-corpus"
+          mkdir -p "$corpus"
+          python3 - "$corpus" <<'EOF'
+          import hashlib, json, sys, urllib.request
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          for asset in json.loads(Path("tests/corpus/iamf-conformance.json").read_text())["assets"]:
+              data = urllib.request.urlopen(asset["source"]).read()
+              if hashlib.sha256(data).hexdigest() != asset["sha256"]:
+                  sys.exit(f"{asset['id']}: SHA-256 mismatch")
+              (out / asset["path"]).write_bytes(data)
+          EOF
+          cli="$RUNNER_TEMP/install/full-${{ matrix.variant }}/bin/ooa"
+          python3 tools/verify_audio.py tests/corpus/iamf-conformance-verify.json --cli "$cli" \
+            --corpus-root "$corpus" --work "$RUNNER_TEMP/iamf-verify" --report "$RUNNER_TEMP/iamf-verify.json"
+          python3 - "$RUNNER_TEMP/iamf-verify.json" <<'EOF'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          print("case | max abs error | rms error | bit exact")
+          for case in report["cases"]:
+              pcm = case["segments"][0]["pcm"]
+              print(f'{case["id"]} | {pcm["max_abs_error"]:.3g} | {pcm["rms_error"]:.3g} | {pcm["bit_exact"]}')
+          EOF
+          python3 - "$cli" "$corpus" "$RUNNER_TEMP" <<'EOF'
+          import json, subprocess, sys
+          from pathlib import Path
+          cli, corpus, temp = sys.argv[1:]
+          document = json.loads(Path("tests/corpus/iamf-conformance-verify.json").read_text())
+          swap = {"test_000409_p42_stereo": "test_000409_p43_stereo", "test_000409_p43_stereo": "test_000409_p42_stereo"}
+          cases = [c for c in document["cases"] if c["id"].startswith("test_000409")]
+          for case in cases:
+              reference = case["segments"][0]["reference"]
+              reference["asset"] = swap[reference["asset"]]
+          document["cases"] = cases
+          manifest = Path("tests/corpus/swapped-presentations.json")
+          manifest.write_text(json.dumps(document))
+          try:
+              call = subprocess.run([sys.executable, "tools/verify_audio.py", manifest, "--cli", cli, "--corpus-root", corpus,
+                                     "--work", f"{temp}/iamf-swapped", "--report", f"{temp}/iamf-swapped.json"])
+          finally:
+              manifest.unlink()
+          report = json.load(open(f"{temp}/iamf-swapped.json"))
+          failures = [set(case["segments"][0]["failures"]) for case in report["cases"]]
+          print("swapped references:", [sorted(f) for f in failures])
+          if call.returncode != 1 or not all("max_abs_error" in f for f in failures):
+              sys.exit("the two presentations of test_000409 rendered alike")
+          EOF
+
       - name: Rerun reuses every dependency
         run: |
           python3 tools/build_sdk.py build --config full --variant ${{ matrix.variant }} \

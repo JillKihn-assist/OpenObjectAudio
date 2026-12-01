@@ -8,7 +8,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 
 可选 ADM/BW64 组件通过实验性 C++ SDK 读取点对象与 DirectSpeakers 场景，交付逐源 PCM、轨道身份和精确时间，再由通用 renderer 生成目标 PCM。具体字段和读取合同见 [ADM/BW64](docs/formats/adm-bw64.md)。
 
-可选 IAMF/OAR 组件读取 IAMF v2 原始 OBU 中的 48 kHz LPCM，交付所选 mix presentation 各元素的渲染前 PCM、身份与按子块精确时间的位置和增益，并经 OAR 渲染到 2–12 路扬声器或双耳。范围与依赖评估见 [IAMF 与 OAR](docs/formats/iamf-oar.md)。
+可选 IAMF/OAR 组件读取 IAMF v2 原始 OBU 中的 48 kHz LPCM，交付所选 mix presentation 各元素的渲染前 PCM、身份与按子块精确时间的位置和增益，并经 OAR 渲染到 2–12 路扬声器或双耳；完整配置的 `ooa` CLI 可列出原始 IAMF 文件的 mix presentation 并选择其一渲染。范围与依赖评估见 [IAMF 与 OAR](docs/formats/iamf-oar.md)。
 
 ## 研发范围
 

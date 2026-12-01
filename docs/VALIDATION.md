@@ -273,6 +273,32 @@ OAR 与本库 libear 渲染器对同一 IAMF 场景（单对象、仰角 0、单
 
 [IAMF/OAR Windows 工作流](../.github/workflows/iamf-windows.yml)在 GitHub Actions `windows-latest` 上以 Visual Studio 18 2026 生成器与 MSVC 19.52.37029 构建 liboar、libiamf 与带适配器和渲染器的 OOA（Release）：19 项 CTest 通过（默认核心 16 项与上表前三项；未构建 libear，没有对照表）；安装目录迁移到含空格的新路径后，`tests/installed` 的三项与 `ooa.installed_iamf` 通过。liboar 首次构建约 2.5 分钟。本机 Windows 11、MSVC 19.52、Ninja 下结果相同。
 
+### IAMF 文件与 CLI
+
+`describe_iamf()` 与 presentation 选择由 `ooa.iamf_reader` 验证：自写流的序列头 profile、LPCM 编码配置、两个元素（类型、子流、声道数、层数与布局代码）与两个 mix presentation（两种语言的标注、各元素标注、mix gain 定义与布局）逐项与写入值相同；停在描述符中途的前缀在流未结束时需要更多输入、在流结束时为无效数据；Opus、44.1 kHz 与多层声道元素照样被描述，并给出各自的阶段与原因；presentation 100 与 200 分别解码各自的元素，ID 7 返回 `not_found`。CLI 的 IAMF 路径由 `ooa.cli` 的 `IamfFileTests` 验证，内容见[格式说明](formats/iamf-oar.md#命令行)。
+
+外部素材是 libiamf v2.0.1 一致性素材中的 `test_000409` 与 `test_000818`（iamf-tools 编码，附 iamf-tools 的参考渲染），来源、许可与 SHA-256 见[语料清单](../tests/corpus/iamf-conformance.json)。2026-12-01 [完整 SDK 工作流](../.github/workflows/full-linux.yml)的 Ninja Multi-Config 与 ASan/UBSan 任务在建好的 SDK 迁移安装后，以安装目录中的 `bin/ooa` 渲染它们，再用 `tools/verify_audio.py` 与参考比较：
+
+| 用例 | 最大绝对误差 | RMS 误差 |
+| --- | --- | --- |
+| `test_000409` presentation 42 → 2.0 | 3.05×10⁻⁵ | 1.76×10⁻⁵ |
+| `test_000409` presentation 43 → 2.0 | 3.05×10⁻⁵ | 1.76×10⁻⁵ |
+| `test_000818` presentation 42 → 2.0 | 3.05×10⁻⁵ | 1.76×10⁻⁵ |
+| `test_000818` presentation 42 → 5.1.4 | 3.05×10⁻⁵ | 1.76×10⁻⁵ |
+
+误差即 16 位参考的一个量化步长；样本数（裁去末尾 640 个样本后的 240000）、声道顺序与 sidecar 中的 presentation 都相符。把 `test_000409` 两个 presentation 的参考互换后，两例都在最大绝对误差与 RMS 上失败。本机 Windows 11、MSVC 19.52 上以安装的 IAMF C++ SDK 解码、渲染这两份素材，结果相同（无时间偏移，各声道误差不超过一个量化步长）。iamf-tools 与 liboar 都出自 AOM，渲染算法可能同源；这一对照证明解码、presentation 选择、裁剪、增益、声道身份与顺序，不作为独立渲染算法的证据。
+
+从新安装的 SDK 直接运行，选择不同 presentation 得到不同输出：
+
+```sh
+curl -LO https://raw.githubusercontent.com/AOMediaCodec/libiamf/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000409.iamf
+SDK/bin/ooa programmes test_000409.iamf
+SDK/bin/ooa render test_000409.iamf --presentation 42 --target 2.0 --output p42.wav
+SDK/bin/ooa render test_000409.iamf --presentation 43 --target 2.0 --output p43.wav
+python3 tools/verify_audio.py tests/corpus/iamf-conformance-verify.json --cli SDK/bin/ooa \
+  --corpus-root /path/to/corpus --work /tmp/iamf-verify --report /tmp/iamf-verify.json
+```
+
 ## 离线manifest工具
 
 `tools/corpus_manifest.py`仅读取本地文件，使用Python标准库逐块计算SHA-256。`record`生成单资产manifest，多个记录可合并到同一`assets`数组；`verify`核对必需追溯字段、实际长度与哈希。许可文本和授权判断由登记者提供；`matched`仅表示文件身份一致。

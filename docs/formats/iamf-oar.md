@@ -140,10 +140,19 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 
 `ooa.cli` 以自写的两节目文件验证：两个 mix presentation 共用对象元素 10 与立体声元素 20，presentation 1 在第 3 个单元把对象从 +30° 移到 +110°（参数更新），presentation 2 只含对象、位置取定义的缺省值 −30°，最后一个单元裁去 80 个样本。测试核对目录与 inspect 各行、两个 presentation 的 5.1 输出逐样本等于各自预期（对象与床落在各自扬声器，参数更新后对象转到左环绕）、导出长度为有效样本数、双耳输出在裁剪后的终点之后带 8191 个样本的尾部，以及不存在的 presentation、对 IAMF 使用 `--programme`、`decode`、`--base`、`--native-profile`、非 OAR 目标或流 1，对 E-AC-3 使用 `--presentation` 或 `binaural` 时的退出码。
 
+## 一致性素材
+
+libiamf v2.0.1（提交 `63cafdd`）的一致性素材由 iamf-tools 按 `.textproto` 编码，并附 iamf-tools 对各 presentation 与布局的参考渲染，许可为 BSD 3-Clause Clear 与 AOM 专利许可。[语料清单](../../tests/corpus/iamf-conformance.json)记录所用 6 个文件的来源、提交、许可、大小与 SHA-256，[校验清单](../../tests/corpus/iamf-conformance-verify.json)用 `tools/verify_audio.py` 把安装后的 CLI 输出与参考渲染比较：
+
+- `test_000409`：两个立体声 LPCM 元素，mix presentation 42 与 43 的元素 mix gain 不同；分别渲染到立体声，与各自参考比较，交换参考时两例都超出容差，说明选择确实改变输出；
+- `test_000818`：Base-Advanced profile 的单极坐标与双极坐标对象，presentation 42 渲染到立体声与 5.1.4（sound system D，顺序与 OAR 的 5.1.4 相同）。
+
+参考为 16 位 PCM，容差为两个量化步长（最大绝对误差 6.2×10⁻⁵，RMS 3×10⁻⁵）。iamf-tools 与 liboar 同属 AOM 的实现，渲染算法可能同源，因此这一对照证明的是解码、presentation 选择、末尾裁剪、增益、声道身份与顺序的一致，不作为独立渲染算法的证据。素材不入库，CI 按清单下载并核对摘要。
+
 ## 场景模型的缺口与消费者
 
 对象元素映射到拥有型帧中的对象，位置与增益保留子块时间；单层 mono/stereo 声道元素映射到具名扬声器床。本库的场景模型尚无 HOA 元素类型，场景元素的 PCM 由适配器交付并可经 OAR 渲染，但不进入场景帧的空间绑定。OAR 渲染器直接消费适配器的帧；场景帧绑定可交给本库既有的 libear 渲染器，两条路径的对照见验证记录。
 
 ## 语料与可观测真值
 
-测试使用自写 LPCM IAMF 码流：每个元素携带不同频率、极性或时段的可辨识信号，位置与增益参数块覆盖子块边界。真值来自写入的信号与参数本身：元素 PCM 与源信号逐样本相同，交换对象身份或偏移参数时间可被检出。libiamf 仓库的一致性测试素材体量大、许可随该仓库，暂不进入本库测试。
+测试使用自写 LPCM IAMF 码流：每个元素携带不同频率、极性或时段的可辨识信号，位置与增益参数块覆盖子块边界。真值来自写入的信号与参数本身：元素 PCM 与源信号逐样本相同，交换对象身份或偏移参数时间可被检出。外部素材取 libiamf 一致性素材中的 LPCM 用例（见上节），以清单记录来源与摘要，不进入仓库。
