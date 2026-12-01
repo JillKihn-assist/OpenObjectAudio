@@ -88,6 +88,13 @@ add_library(ooa_oar_renderer STATIC src/iamf/oar_renderer.cpp)
 target_link_libraries(ooa_oar_renderer PUBLIC ooa PRIVATE ooa_iamf_dependencies)
 set_target_properties(ooa_oar_renderer PROPERTIES CXX_EXTENSIONS OFF)
 
+# The CLI reads raw IAMF files through the adapter and renders them with OAR.
+if(TARGET ooa_cli)
+    target_sources(ooa_cli PRIVATE src/cli/iamf.cpp)
+    target_link_libraries(ooa_cli PRIVATE ooa_iamf_adapter ooa_oar_renderer)
+    target_compile_definitions(ooa_cli PRIVATE OOA_CLI_IAMF)
+endif()
+
 if(BUILD_TESTING)
     add_executable(ooa_oar_renderer_tests tests/oar_renderer_tests.cpp)
     target_link_libraries(ooa_oar_renderer_tests PRIVATE ooa_oar_renderer)

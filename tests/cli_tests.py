@@ -1374,6 +1374,147 @@ class FileConsumerTests(unittest.TestCase):
         self.run_cli("inspect", self.raw, ok=False)
 
 
+def iamf_tone(signal, sample):
+    """The fixture's tone (tests/fixtures/iamf_stream.hpp) as the float the decoder delivers."""
+    value = (-1.0 if signal % 2 else 1.0) * 0.5 * math.sin(2 * math.pi * 250.0 * (signal + 1) * sample / 48000.0)
+    scaled = value * 32767
+    rounded = math.floor(scaled + 0.5) if scaled >= 0 else -math.floor(-scaled + 0.5)
+    return rounded / 32768.0
+
+
+class IamfFileTests(unittest.TestCase):
+    """Raw IAMF files: catalogue, inspect and render of a chosen mix presentation."""
+
+    @classmethod
+    def setUpClass(cls):
+        caps = json.loads(subprocess.run([cli, "capabilities"], capture_output=True, check=True).stdout)
+        if not caps.get("iamf"):
+            raise unittest.SkipTest("this CLI was built without IAMF support")
+        cls.capabilities = caps["iamf"]
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.work = Path(self.directory.name)
+        self.iamf = self.work / "two.iamf"
+        subprocess.run([fixture, "iamf-presentations", self.iamf], check=True)
+
+    def run_cli(self, *args, code=0):
+        call = subprocess.run([cli, *map(str, args)], capture_output=True)
+        self.assertEqual(call.returncode, code, call.stderr.decode(errors="replace"))
+        return call
+
+    def lines(self, call):
+        return [json.loads(row) for row in call.stdout.splitlines()]
+
+    def rows(self, path):
+        return [json.loads(row) for row in Path(str(path) + ".jsonl").read_text().splitlines()]
+
+    def planes(self, path, channels):
+        data = wav_payload(path)
+        values = struct.unpack("<%df" % (len(data) // 4), data)
+        return [values[c::channels] for c in range(channels)]
+
+    def render(self, presentation, target):
+        output = self.work / f"p{presentation}-{target}.wav"
+        self.run_cli("render", self.iamf, "--presentation", presentation, "--target", target, "-o", output)
+        return output, self.rows(output)
+
+    def test_capabilities_report_iamf_rendering(self):
+        self.assertEqual(self.capabilities["codecs"], ["ipcm"])
+        self.assertEqual(self.capabilities["sample_rates"], [48000])
+        self.assertEqual(sorted(self.capabilities["targets"]), ["2.0", "5.1", "5.1.4", "7.1", "7.1.4", "binaural"])
+
+    def test_catalogue_and_inspect_list_presentations_elements_and_codecs(self):
+        presentations = self.lines(self.run_cli("programmes", self.iamf))
+        self.assertEqual([r["presentation"] for r in presentations], [1, 2])
+        self.assertEqual(presentations[0]["annotations"], [{"language": "en-us", "text": "object and bed"}])
+        self.assertEqual([[e["element_id"] for e in r["sub_mixes"][0]["elements"]] for r in presentations], [[10, 20], [10]])
+        self.assertTrue(all(r["renderable"] for r in presentations))
+        track, = self.lines(self.run_cli("tracks", self.iamf))
+        self.assertEqual((track["codec"], track["codec_supported"], track["sample_rate"]), ("iamf", True, 48000))
+
+        rows = self.lines(self.run_cli("inspect", self.iamf, "--presentation", 2))
+        kinds = [r["type"] for r in rows]
+        self.assertEqual(kinds[:7], ["input", "sequence", "codec_config", "audio_element", "audio_element",
+                                     "presentation", "presentation"])
+        self.assertEqual((rows[0]["presentation"], rows[0]["presentation_selected"]), (2, True))
+        codec = rows[2]
+        self.assertEqual((codec["codec"], codec["sample_rate"], codec["sample_size"], codec["samples_per_frame"]),
+                         ("ipcm", 48000, 16, 480))
+        obj, bed = rows[3], rows[4]
+        self.assertEqual((obj["element_id"], obj["element_type"], obj["channels"], obj["substreams"]),
+                         (10, "object_based", 1, [0]))
+        self.assertEqual((bed["element_id"], bed["element_type"], bed["channels"], bed["layers"], bed["loudspeaker_layout"]),
+                         (20, "channel_based", 2, 1, 1))
+        configuration = rows[7]
+        self.assertEqual((configuration["type"], configuration["presentation"]), ("configuration", 2))
+        self.assertEqual([(e["element_id"], e["position_parameter_id"]) for e in configuration["elements"]], [(10, 41)])
+        units = [r for r in rows if r["type"] == "unit"]
+        self.assertEqual([u["start_sample"] for u in units], [0, 480, 960, 1440])
+        self.assertEqual(units[-1]["codec_valid"], {"begin": 0, "end": 400})
+        position = units[0]["elements"][0]["position"]
+        self.assertEqual((position["id"], position["defaulted"], position["subblocks"][0]["values"][0][0][0]), (41, True, -30))
+        self.assertEqual(rows[-1], {"type": "end", "units": 4, "exported_samples": 0})
+        # Without a choice the first mix presentation is used.
+        default = self.lines(self.run_cli("inspect", self.iamf))
+        self.assertEqual((default[0]["presentation"], default[0]["presentation_selected"]), (1, False))
+
+    def test_each_presentation_renders_its_own_elements(self):
+        first, rows = self.render(1, "5.1")
+        segment = next(r for r in rows if r["type"] == "segment")
+        self.assertEqual([s["name"] for s in segment["speakers"]],
+                         ["front_left", "front_right", "centre", "lfe", "surround_left", "surround_right"])
+        self.assertEqual((segment["channels"], segment["tail_samples"], segment["delay_samples"]), (6, 0, 0))
+        length = 4 * 480 - 80
+        left, right, centre, lfe, ls, rs = self.planes(first, 6)
+        self.assertEqual(len(left), length)
+        for n in list(range(1, 959)) + list(range(962, length)):
+            obj, bed_l, bed_r = iamf_tone(0, n), iamf_tone(1, n), iamf_tone(2, n)
+            # The object sits at +30 degrees for units 0 and 1, at +110 from unit 2.
+            self.assertAlmostEqual(left[n], bed_l + (obj if n < 960 else 0), delta=2e-5)
+            self.assertAlmostEqual(ls[n], obj if n > 961 else 0, delta=2e-5)
+            self.assertAlmostEqual(right[n], bed_r, delta=2e-5)
+            self.assertEqual((centre[n], lfe[n], rs[n]), (0, 0, 0))
+        second, _ = self.render(2, "5.1")
+        left2, right2, centre2, lfe2, ls2, rs2 = self.planes(second, 6)
+        for n in range(1, length):
+            self.assertAlmostEqual(right2[n], iamf_tone(0, n), delta=2e-5)
+            self.assertEqual((left2[n], centre2[n], ls2[n]), (0, 0, 0))
+        written = sum(s["samples"] for r in rows if r["type"] == "unit" for s in r["written"])
+        self.assertEqual((written, rows[-1]["exported_samples"]), (length, length))
+
+    def test_binaural_output_runs_the_tail_past_the_trimmed_end(self):
+        output, rows = self.render(2, "binaural")
+        segment = next(r for r in rows if r["type"] == "segment")
+        self.assertEqual([s["name"] for s in segment["speakers"]], ["left_ear", "right_ear"])
+        tail = segment["tail_samples"]
+        self.assertEqual(tail, 8191)
+        left, right = self.planes(output, 2)
+        self.assertEqual(len(left), 1840 + tail)
+        self.assertGreater(sum(v * v for v in left[1840:]) + sum(v * v for v in right[1840:]), 0)
+        units = [r for r in rows if r["type"] == "unit"]
+        self.assertEqual([u["render"]["last"] for u in units], [False, False, False, True])
+
+    def test_selection_errors(self):
+        output = self.work / "refused.wav"
+        missing = self.run_cli("render", self.iamf, "--presentation", 9, "--target", "5.1", "-o", output, code=1)
+        diagnostic = [json.loads(l) for l in missing.stderr.splitlines() if l.startswith(b"{")][-1]
+        self.assertEqual(diagnostic["status"], "not_found")
+        self.assertIn("the stream has 1, 2", diagnostic["message"])
+        self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+        self.run_cli("inspect", self.iamf, "--presentation", 9, code=1)
+        for args in (("--programme", 1, "--target", "5.1"), ("--target", "5.1.2"), ("--stream", 1, "--target", "5.1"),
+                     ("--target", "5.1", "--base"), ("--target", "5.1", "--native-profile", "ooa-room-v1")):
+            with self.subTest(args=args):
+                self.run_cli("render", self.iamf, *args, "-o", output, code=2)
+        self.run_cli("decode", self.iamf, "--base", "-o", output, code=2)
+        eac3 = self.work / "two.ec3"
+        subprocess.run([fixture, "complete", eac3], check=True)
+        self.run_cli("render", eac3, "--presentation", 1, "--target", "5.1", "-o", output, code=2)
+        self.run_cli("render", eac3, "--target", "binaural", "-o", output, code=2)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, required=True)

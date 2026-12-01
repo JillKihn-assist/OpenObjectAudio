@@ -3,6 +3,7 @@
 #include "media.hpp"
 #include <ooa/ooa.h>
 #include <boost/json.hpp>
+#include <ostream>
 
 namespace cli {
 namespace json = boost::json;
@@ -21,4 +22,6 @@ json::object frame_metadata(const ooa_api_v1 &, const ooa_frame *, const ooa_fra
                             std::vector<Plane> &);
 json::object diagnostic(const ooa_diagnostic &);
 uint64_t ordered_mask(const std::vector<uint32_t> &roles);
+// One JSONL row; throws when the stream fails.
+void emit(std::ostream &out, json::object row);
 } // namespace cli

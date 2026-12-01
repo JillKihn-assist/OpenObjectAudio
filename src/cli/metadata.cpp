@@ -71,6 +71,10 @@ value speaker(const ooa_speaker &s) {
         {"custom_id", s.custom_id},
         {"polar", s.position_known ? value(array{s.azimuth, s.elevation, s.distance}) : value(nullptr)}};
 }
+void emit(std::ostream &out, object row) {
+    out << json::serialize(row) << '\n';
+    if (!out) throw std::runtime_error("metadata write failed");
+}
 uint64_t ordered_mask(const std::vector<uint32_t> &roles) {
     // WAVE channels follow increasing 32-bit channel-mask bits. Preserve the
     // host order, and leave the mask unspecified where it cannot encode it.

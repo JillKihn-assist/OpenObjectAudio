@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fixtures/ffmpeg/dependent_frame.hpp"
+#include "fixtures/iamf_stream.hpp"
 #include "../src/cli/metadata.hpp"
 #ifdef OOA_TEST_ETSI_HEADER
 #include <ooa/emdf.hpp>
@@ -343,9 +344,52 @@ static void write_native_profiles(std::ostream &output) {
     }
 }
 
+namespace iamf_presentations {
+using namespace iamf_fixture;
+// A raw IAMF file with two mix presentations over the same two elements:
+// object element 10 (one object, substream 0, tone 0) and stereo element 20
+// (substream 1, tones 1 and 2). Mix presentation 1, "object and bed", places
+// the object at +30 degrees for units 0 and 1 and at +110 degrees from unit 2,
+// with the bed. Mix presentation 2, "object alone", keeps the object at the
+// default of its position definition, -30 degrees. Units of 480 samples; the
+// audio frames of the last unit trim 80 samples at the end.
+Bytes build() {
+    constexpr unsigned frame = 480, units = 4, trim = 80;
+    Bytes out;
+    append(out, ia_sequence_header());
+    append(out, lpcm_codec_config(1, frame));
+    append(out, object_element(10, 1, {0}));
+    append(out, channel_element(20, 1, {1}, 1, 1));
+    append(out, mix_presentation_obu(1, 48000, {{10, 30, 0, 40, {{30, 0, 127}}}, {20, 31, 0, {}, {}}}, 32,
+                                     {{"en-us", "object and bed"}}));
+    append(out, mix_presentation_obu(2, 48000, {{10, 33, 0, 41, {{-30, 0, 127}}}}, 34, {{"en-us", "object alone"}}));
+    for (unsigned u = 0; u < units; ++u) {
+        append(out, obu(temporal_delimiter, {}));
+        append(out, polar_block(40, {{frame, 0, {{u < 2 ? 30 : 110, 0, 127}}}}));
+        std::vector<std::int16_t> object(frame), bed(2 * frame);
+        for (unsigned n = 0; n < frame; ++n) {
+            const auto at = std::int64_t(u) * frame + n;
+            object[n] = tone(0, at);
+            bed[2 * n] = tone(1, at);
+            bed[2 * n + 1] = tone(2, at);
+        }
+        const unsigned cut = u + 1 == units ? trim : 0;
+        append(out, lpcm_frame(0, object, cut));
+        append(out, lpcm_frame(1, bed, cut));
+    }
+    return out;
+}
+} // namespace iamf_presentations
+
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     const auto mode = std::string_view(argv[1]);
+    if (mode == "iamf-presentations") {
+        const auto bytes = iamf_presentations::build();
+        std::ofstream(argv[2], std::ios::binary).write(reinterpret_cast<const char *>(bytes.data()),
+                                                        static_cast<std::streamsize>(bytes.size()));
+        return 0;
+    }
     if (mode == "programme-scene") {
         if (argc != 4) return 2;
         std::ifstream source(argv[3], std::ios::binary);

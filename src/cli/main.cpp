@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "iamf.hpp"
 #include "metadata.hpp"
 #include "../decoder_session_input.hpp"
 #include <ooa/eac3_access_unit.hpp>
@@ -8,6 +9,7 @@ extern "C" {
 #include <libavutil/intreadwrite.h>
 }
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -23,7 +25,8 @@ using json::value;
 struct Options {
     std::string command, input, output, target;
     std::optional<unsigned> stream;
-    uint32_t programme{};
+    std::optional<uint32_t> programme;    // E-AC-3 independent programme.
+    std::optional<uint32_t> presentation; // IAMF mix presentation.
     std::optional<uint32_t> native_profile;
     bool scene{}, base{}, overwrite{};
 };
@@ -43,15 +46,20 @@ void usage() {
     std::cout << "ooa capabilities\n"
                  "ooa tracks INPUT\n"
                  "ooa programmes INPUT [--stream N]\n"
-                 "ooa inspect INPUT [--stream N] [--programme N] [--output REPORT.jsonl] [--overwrite]\n"
+                 "ooa inspect INPUT [--stream N] [--programme N | --presentation ID] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa decode INPUT [--stream N] [--programme N] (--base | --scene) --output FILE.wav [--overwrite]\n"
-                 "ooa render INPUT [--stream N] [--programme N] "
-                 "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2,7.1.4} "
+                 "ooa render INPUT [--stream N] [--programme N | --presentation ID] "
+                 "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2,7.1.4,binaural} "
                  "[--base | --native-profile {s420-s448-v2,ooa-room-v1,ooa-isf-reference-v1}] "
                  "--output FILE.wav [--overwrite]\n"
                  "--stream N selects the container stream by index.\n"
                  "--programme N selects an independent E-AC-3 programme within that stream (0-7, default 0).\n"
-                 "programmes lists the independent programmes observed in the stream's first complete access unit.\n";
+                 "--presentation ID selects an IAMF mix presentation by its mix_presentation_id "
+                 "(default: the first in the stream).\n"
+                 "programmes lists the independent programmes observed in the stream's first complete access unit,\n"
+                 "or the mix presentations of a raw IAMF file.\n"
+                 "A raw IAMF file (OBUs starting with an IA sequence header) renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4\n"
+                 "or binaural; decode, --base and --native-profile apply to E-AC-3 input.\n";
 }
 Options parse(int argc, char **argv) {
     Options o;
@@ -66,6 +74,8 @@ Options parse(int argc, char **argv) {
         flags.add_options()("input", po::value(&o.input)->required(), "local input file");
     if (consume || catalogue)
         flags.add_options()("stream", po::value<int>(), "zero-based container stream index");
+    if (o.command == "inspect" || o.command == "render")
+        flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id");
     if (consume) {
         flags.add_options()("programme", po::value<int>(), "independent E-AC-3 programme ID (0-7, default 0)")(
             "output,o", po::value(&o.output), "output path")(
@@ -96,9 +106,15 @@ Options parse(int argc, char **argv) {
         if (id < 0 || id > 7) throw po::error("--programme must be an integer from 0 to 7");
         o.programme = static_cast<uint32_t>(id);
     }
+    if (vars.count("presentation")) {
+        const auto id = vars["presentation"].as<int64_t>();
+        if (id < 0 || id > int64_t{UINT32_MAX}) throw po::error("--presentation must be an integer from 0 to 4294967295");
+        if (o.programme) throw po::error("--programme selects an E-AC-3 programme and --presentation an IAMF one");
+        o.presentation = static_cast<uint32_t>(id);
+    }
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
-    if (render && !targets.contains(o.target)) throw po::error("unknown target layout");
+    if (render && !targets.contains(o.target) && o.target != "binaural") throw po::error("unknown target layout");
     if (vars.count("native-profile")) {
         if (o.base) throw po::error("--native-profile requires native OAMD rendering");
         const auto it = native_profiles.find(vars["native-profile"].as<std::string>());
@@ -106,10 +122,6 @@ Options parse(int argc, char **argv) {
         o.native_profile = it->second;
     }
     return o;
-}
-void emit(std::ostream &out, object row) {
-    out << json::serialize(row) << '\n';
-    if (!out) throw std::runtime_error("metadata write failed");
 }
 void tracks(const fs::path &path) {
     const auto input = open_input(path);
@@ -256,7 +268,12 @@ void capabilities(const ooa_api_v1 &api) {
                      {"library_version", version},
                      {"native_render_profile", std::move(native_profile)},
                      {"native_render_profiles", std::move(supported_profiles)},
-                     {"features", features}});
+                     {"features", features},
+#ifdef OOA_CLI_IAMF
+                     {"iamf", iamf_capabilities()}});
+#else
+                     {"iamf", nullptr}});
+#endif
 }
 ooa_time media_time(int64_t ticks, AVRational tb) {
     return {ticks, {tb.num, tb.den}, ticks != AV_NOPTS_VALUE, 0};
@@ -339,7 +356,7 @@ class Consumer {
         cfg.epoch = epoch_;
         cfg.intent = inspect_ ? OOA_INSPECT : (options.base ? OOA_BASE_AUDIO : OOA_COMPLETE_SCENE);
         cfg.input_mode = input_.mov() ? OOA_ACCESS_UNIT : OOA_BYTE_STREAM;
-        cfg.presentation_source_id = options.programme;
+        cfg.presentation_source_id = options.programme.value_or(0);
         cfg.clip_policy = OOA_CLIP_ENCODED_DOWNMIX;
         ooa_decoder *decoder = nullptr;
         require(api_.decoder_create(&cfg, &decoder), "decoder_create");
@@ -349,7 +366,7 @@ class Consumer {
              {{"type", "input"},
               {"format", input_.format()},
               {"stream", s.index},
-              {"programme", options.programme},
+              {"programme", options.programme.value_or(0)},
               {"intent", cfg.intent},
               {"mode", cfg.input_mode},
               {"byte_coordinates",
@@ -616,6 +633,48 @@ class Consumer {
         emit(*report_, std::move(row));
     }
 };
+// A raw IAMF file starts with an IA sequence header OBU: obu_type 31, obu_size,
+// an optional extension header, then the four bytes "iamf".
+bool is_iamf(const fs::path &path) {
+    std::ifstream file(path, std::ios::binary);
+    std::array<unsigned char, 32> head{};
+    file.read(reinterpret_cast<char *>(head.data()), head.size());
+    const auto size = static_cast<size_t>(file.gcount());
+    if (size < 6 || head[0] >> 3 != 31) return false;
+    size_t i = 1;
+    while (i < size && head[i] & 0x80) ++i;
+    ++i;
+    if (head[0] & 1) {
+        uint64_t extension = 0;
+        for (unsigned shift = 0; i < size; shift += 7) {
+            extension |= uint64_t(head[i] & 0x7f) << shift;
+            if (!(head[i++] & 0x80)) break;
+        }
+        i += extension;
+    }
+    return i + 4 <= size && std::equal(head.begin() + i, head.begin() + i + 4, "iamf");
+}
+int run_iamf(const Options &options) {
+    if (options.stream.value_or(0) != 0) throw po::error("a raw IAMF file has one stream, 0");
+    if (options.programme) throw po::error("--programme selects an E-AC-3 programme; use --presentation for IAMF");
+    if (options.command == "decode") throw po::error("decode applies to E-AC-3; render or inspect an IAMF file");
+    if (options.base || options.native_profile) throw po::error("--base and --native-profile apply to E-AC-3 input");
+#ifdef OOA_CLI_IAMF
+    if (options.command == "render" && !iamf_target(options.target))
+        throw po::error("IAMF renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4 or binaural");
+    const IamfRequest request{options.command, options.input, options.output, options.target, options.presentation,
+                              options.overwrite};
+    if (options.command == "tracks")
+        iamf_tracks(options.input);
+    else if (options.command == "programmes")
+        iamf_presentations(request);
+    else
+        iamf_consume(request);
+    return 0;
+#else
+    throw std::runtime_error("this ooa build has no IAMF support (configure with OOA_OAR_PREFIX and OOA_IAMF_PREFIX)");
+#endif
+}
 } // namespace cli
 int main(int argc, char **argv) {
     using namespace cli;
@@ -626,6 +685,9 @@ int main(int argc, char **argv) {
     }
     try {
         auto options = parse(argc, argv);
+        if (!options.input.empty() && is_iamf(options.input)) return run_iamf(options);
+        if (options.presentation) throw po::error("--presentation selects a mix presentation of an IAMF file");
+        if (options.target == "binaural") throw po::error("binaural rendering applies to IAMF input");
         if (options.command == "tracks") {
             tracks(options.input);
             return 0;
