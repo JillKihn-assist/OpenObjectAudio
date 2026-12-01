@@ -166,6 +166,34 @@ jobs:
               sys.exit("the two presentations of test_000409 rendered alike")
           EOF
 
+      # A 9.1.6 bed coded by the Dolby Encoding Engine, one channel per 0.1 s
+      # slice; rendered by the installed CLI to 9.1.6 under every native
+      # profile, each slice must land on the speaker of the channel that played.
+      - name: E-AC-3/JOC 9.1.6 bed identity through the installed CLI
+        run: |
+          set -euo pipefail
+          corpus="$RUNNER_TEMP/joc-corpus"
+          mkdir -p "$corpus"
+          python3 - "$corpus" <<'EOF'
+          import hashlib, json, sys, time, urllib.request
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          for asset in json.loads(Path("tests/corpus/eac3-joc-9-1-6.json").read_text())["assets"]:
+              for attempt in range(5):
+                  try:
+                      data = urllib.request.urlopen(asset["source"]).read()
+                      break
+                  except OSError:
+                      if attempt == 4:
+                          raise
+                      time.sleep(5)
+              if hashlib.sha256(data).hexdigest() != asset["sha256"]:
+                  sys.exit(f"{asset['id']}: SHA-256 mismatch")
+              (out / asset["path"]).write_bytes(data)
+          EOF
+          python3 tests/eac3_916_identity.py --cli "$RUNNER_TEMP/install/full-${{ matrix.variant }}/bin/ooa" \
+            --input "$corpus/dee_joc_916.ec3" --work "$RUNNER_TEMP/joc-916"
+
       - name: Rerun reuses every dependency
         run: |
           python3 tools/build_sdk.py build --config full --variant ${{ matrix.variant }} \

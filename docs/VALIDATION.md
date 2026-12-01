@@ -217,6 +217,36 @@ ISF 用例由测试夹具把同一素材改写为 SR3.1.0.0 ISF：两路原 JOC 
 
 2026-11-30 Linux x64 完整 SDK 的 Release（Unix Makefiles、Ninja Multi-Config）与 ASan/UBSan 构建均通过上述用例及全部 41 项 CTest。
 
+## 原生 9.1.6 十六通道目标
+
+`OamdLayout::surround_9_1_6` 与 `OOA_9_1_6` 的规则取自 S448 22.2 配置的对应条目，见[原生渲染合同](rendering-oamd.md#916-目标)。`ooa.oamd_renderer` 的 `surround_9_1_6()` 分项验证：
+
+- **身份与几何**：16 路角色与名义位置逐项核对；布局资格给出 `num_mid = num_top = 6`。
+- **床**：16 槽位床（Lw/Rw 位于最后两槽）的每个槽位单独以有符号脉冲对激励，在三个 profile 下只落在同身份的输出，增益为 1，其余 15 路逐样本为零；比较前把输出顺序反转，按角色而非下标核对。
+- **动态点**：八个位置的声像增益与手算值（两目标中点各为 cos(π/4)，目标点为 1）比较，覆盖 L 与 Lw、Rw 与 Rss、Lss 与 Lb、顶前与顶侧、顶侧与顶后以及中层与上层之间。
+- **区域**：排除侧区域时 Lw/Rw 与侧对一起排除，排除后区域时保留，仅环绕、仅屏幕与中置加后方各自给出 S420 表 A.7 的扬声器；排除侧区域后 Lw 位置的点在 L 与 Lb 之间声像。
+- **Trim**：默认上限为 0 dB；自定义 trim 选配置 8（配置 7 写入不同值），左墙 Y=15/62 的点按 L、Lw 之间的声像与 −6 dB 环绕 trim 得到预期 PCM，warp 位开关结果相同。
+- **ISF**：三个 profile 下活动 ISF 槽位返回 `missing_isf_matrix`，诊断给出槽位 0。
+
+C 接口测试核对 `OOA_9_1_6 == 9`、`OOA_7_1_4 == 8`，三个 profile 下 16 路角色与位置，越界序号返回 `OOA_INVALID_ARGUMENT`；通用场景 renderer 的 16 路具名床按身份直送。CLI 测试把 `c_api_room.ec3` 的标准床掩码依次改为侧、后、顶前、顶侧、顶后与前宽各一对，`--target 9.1.6` 的 16 路输出中只有对应两路分别以单位增益承载各自的 JOC 行。
+
+本机 Windows 11、MSVC 19.52（libear、KISS FFT 以本机配方构建）通过包括上述测试在内的 24 项 CTest（`ooa.isf_tables` 的 C 编译步骤在 MSVC 上不可运行，未计入）。逐项变异后测试均失败：Lw/Rw 床折入前方、Lw 的声像 Y 改为 0.25、Lw/Rw 不属侧区域、顶侧床拆为顶前与顶后、trim 索引恢复为 `mid/2 + 3·(top/2)` 或把 `num_mid = 6` 归入第二行、默认上限去掉两个 `min`、交换 Lw/Rw 的输出顺序、ISF 准备遇到前宽时抛出。
+
+实际 9.1.6 输入是 [iclforge](https://github.com/iainchesworthlabs/iclforge/tree/5b4d9cd23663458b4d3b84d1666383eca310c957/testdata/object-fixture) 的 `dee_joc_916.ec3`：生成脚本让 L、R、C、LFE、Ls、Rs、Lrs、Rrs、Lw、Rw、Ltf、Rtf、Ltm、Rtm、Ltr、Rtr 各自在第 k 个 0.1 s 片段单独发声，Dolby Encoding Engine 编码为 E-AC-3 JOC。来源、许可与 SHA-256 见[语料清单](../tests/corpus/eac3-joc-9-1-6.json)。`tests/eac3_916_identity.py` 用安装后的 CLI 以三个 profile 渲染到 9.1.6，取每个片段中段的能量。2026-12-01 [完整 SDK 工作流](../.github/workflows/full-linux.yml)的三个任务结果相同：
+
+| 片段声道 | 最响输出 | 领先次响输出（dB） |
+| --- | --- | ---: |
+| L、R、C | front_left、front_right、centre | 122.5、82.3、79.8 |
+| LFE | 全部静音 | — |
+| Ls、Rs | side_left、side_right | 74.4、75.5 |
+| Lrs、Rrs | rear_left、rear_right | 88.3、84.2 |
+| Lw、Rw | wide_left、wide_right | 82.3、85.4 |
+| Ltf、Rtf | top_front_left、top_front_right | 89.7、89.6 |
+| Ltm、Rtm | top_side_left、top_side_right | 86.4、84.4 |
+| Ltr、Rtr | top_rear_left、top_rear_right | 95.6、91.9 |
+
+15 个有声片段的能量全部落在同身份输出（占片段能量的比例四舍五入为 1.0000）。LFE 片段的测试音为 332 Hz，高于编码器的 LFE 低通，编码流中没有该声道的信号，所有输出在该片段静音。素材只有床，动态点的 9.1.6 声像由上面的手算值验证；与商业渲染器的逐样本一致性尚无参考。
+
 ## SDK 构建入口
 
 [`tools/build_sdk.py`](SDK_BUILD.md) 用仓库已有的固定依赖脚本与第三方 CMake 配方构建依赖，再构建、测试、安装 libooa，并在迁移后的安装目录运行 C11、ctypes、Python 封装与 ADM C++ SDK 消费测试。缓存身份、复用、构建树重新配置与失败处理由 `ooa.build_sdk` 的脚本化组件测试覆盖。
