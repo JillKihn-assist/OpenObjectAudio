@@ -1,0 +1,103 @@
+name: Full SDK (Linux x64)
+
+# The full build fetches every pinned archive and builds all dependencies, so
+# it runs for main, for pull requests that change more than documentation, and
+# on demand.
+'on':
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**.md']
+  pull_request:
+    paths-ignore: ['docs/**', '**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same pull request or branch cancels the older run; runs
+# on main are kept so every main commit has its own record.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  full:
+    name: ${{ matrix.variant }} (${{ matrix.generator }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {variant: release, generator: Unix Makefiles, slug: make}
+          - {variant: sanitize, generator: Unix Makefiles, slug: make}
+          - {variant: release, generator: Ninja Multi-Config, slug: ninja-multi}
+    env:
+      CMAKE_GENERATOR: ${{ matrix.generator }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The workflow fetches each pinned archive from the source recorded by the
+      # repository and checks its SHA-256. build_sdk.py itself never downloads.
+      - name: Fetch pinned materials
+        run: |
+          set -euo pipefail
+          materials="$RUNNER_TEMP/materials"
+          mkdir -p "$materials"
+          python3 tools/build_sdk.py materials | python3 -c '
+          import json, sys
+          for row in json.load(sys.stdin):
+              print(row["sha256"], row["url"])' | while read -r sha url; do
+            curl -fsSL --retry 3 -o "$materials/$sha" "$url"
+            echo "$sha  $materials/$sha" | sha256sum -c -
+          done
+          python3 tools/build_sdk.py materials --check "$materials" > /dev/null
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/ooa-cache
+          key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.variant }}-${{ matrix.slug }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
+          restore-keys: ooa-deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.variant }}-${{ matrix.slug }}-
+
+      - name: Toolchain
+        run: |
+          if [ "$CMAKE_GENERATOR" != "Unix Makefiles" ] && ! command -v ninja > /dev/null; then
+            sudo apt-get install -y ninja-build
+          fi
+          uname -srm; . /etc/os-release; echo "$PRETTY_NAME"
+          gcc --version | head -n 1; cmake --version | head -n 1; python3 --version
+          echo "generator: $CMAKE_GENERATOR"; if command -v ninja > /dev/null; then ninja --version; fi
+
+      - name: Build, test, install and consume the full SDK
+        run: |
+          python3 tools/build_sdk.py build --config full --variant ${{ matrix.variant }} \
+            --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
+            --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
+
+      - name: Rerun reuses every dependency
+        run: |
+          python3 tools/build_sdk.py build --config full --variant ${{ matrix.variant }} \
+            --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
+            --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4 --skip-tests
+          python3 - "$RUNNER_TEMP/build/full-${{ matrix.variant }}/ooa-sdk-build.json" <<'EOF'
+          import json, sys
+          components = json.load(open(sys.argv[1]))["components"]
+          print({c["component"]: c["reused"] for c in components})
+          sys.exit(0 if components and all(c["reused"] for c in components) else 1)
+          EOF
+
+      - name: Build logs
+        if: failure()
+        run: |
+          find ~/ooa-cache -maxdepth 3 -name ooa-sdk.log -exec sh -c 'echo "== $1"; tail -n 80 "$1"' _ {} \;
+
+      # Only this run's prefixes are saved. Tables derived from the ETSI
+      # attachments are regenerated on every run rather than cached.
+      - name: Prune the dependency cache
+        if: always()
+        run: |
+          report="$RUNNER_TEMP/build/full-${{ matrix.variant }}/ooa-sdk-build.json"
+          if [ -f "$report" ]; then python3 tools/build_sdk.py prune --cache ~/ooa-cache --keep "$report"; fi
+          rm -rf ~/ooa-cache/etsi-joc-tables ~/ooa-cache/etsi-isf-tables

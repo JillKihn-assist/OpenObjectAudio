@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Build, test and install the OpenObjectAudio SDK from pinned local materials.
+
+Dependencies are built by the existing tools/build_*.py, tools/extract_*.py and
+third_party CMake recipes into a content-addressed cache. Nothing is downloaded:
+materials are local archives identified by their pinned SHA-256.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA = 2
+SANITIZER_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer"
+SANITIZER_LINK_FLAGS = "-fsanitize=address,undefined"
+SEAL = "ooa-sdk-component.json"
+# Written into a component build directory before anything else, so that prune can tell an
+# unfinished build of this tool from other data in a shared cache.
+WORK_MARKER = "ooa-sdk-work.json"
+TREE_RECORD = "ooa-sdk-tree.json"
+# Environment that compilers, linkers, CMake or the Apple toolchain read and that
+# changes what a build produces (target platform, generator, flags).
+ENV_VARIABLES = ("CC", "CXX", "CPPFLAGS", "CFLAGS", "CXXFLAGS", "LDFLAGS", "AR", "RANLIB",
+                 "MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "DEVELOPER_DIR", "CMAKE_OSX_ARCHITECTURES",
+                 "CMAKE_TOOLCHAIN_FILE", "CMAKE_GENERATOR", "CMAKE_GENERATOR_PLATFORM",
+                 "CMAKE_GENERATOR_TOOLSET")
+PREFIX_VARIABLES = ("OOA_FFMPEG_PREFIX", "OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ETSI_TABLES_DIR",
+                    "OOA_ETSI_ISF_TABLES_DIR", "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX")
+
+
+class BuildError(RuntimeError):
+    pass
+
+
+def digest_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as data:
+        while chunk := data.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def canonical(value) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def load_json(relative: str) -> dict:
+    return json.loads((ROOT / relative).read_text())
+
+
+def ffmpeg_pin() -> dict:
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import build_ffmpeg_backend as script
+    finally:
+        sys.path.pop(0)
+    return {"project": "FFmpeg", "version": script.RELEASE.removeprefix("ffmpeg-"),
+            "archive_url": f"https://ffmpeg.org/releases/{script.RELEASE}.tar.xz",
+            "archive_sha256": script.ARCHIVE_SHA256, "license": "LGPL-2.1-or-later (selected configuration)"}
+
+
+def material_pins() -> dict[str, dict]:
+    """Every external archive the full SDK consumes, keyed by a short name."""
+    libear = load_json("third_party/libear/pinned.json")
+    dependencies = libear["dependencies"]
+    etsi, isf = load_json("third_party/etsi/pinned.json"), load_json("third_party/etsi/isf-pinned.json")
+    adm = load_json("third_party/adm/pinned.json")
+    etsi_terms = "ETSI copyright; see third_party/etsi/README.md"
+    pins = {
+        "ffmpeg": ffmpeg_pin(),
+        "kissfft": load_json("third_party/kissfft/pinned.json"),
+        "libear": libear,
+        "eigen": dependencies["eigen"],
+        "xsimd": dependencies["xsimd"],
+        "boost": dependencies["boost"],
+        "libadm": {"project": "libadm", "version": adm["adm"]["version"], "archive_url": adm["adm"]["url"],
+                   "archive_sha256": adm["adm"]["archive_sha256"], "license": "Apache-2.0"},
+        "expat": {"project": "Expat", "version": adm["expat"]["version"], "archive_url": adm["expat"]["url"],
+                  "archive_sha256": adm["expat"]["archive_sha256"], "license": "MIT"},
+        "libbw64": load_json("third_party/bw64/pinned.json"),
+        "etsi-joc": {"project": etsi["standard"], "archive_url": etsi["source_url"],
+                     "archive_sha256": etsi["archive_sha256"], "license": etsi_terms},
+        "etsi-isf": {"project": isf["standard"], "archive_url": isf["source_url"],
+                     "archive_sha256": isf["archive_sha256"], "license": etsi_terms},
+    }
+    return {name: {"name": name, "project": pin.get("project"), "version": pin.get("version"),
+                   "url": pin["archive_url"], "sha256": pin["archive_sha256"], "license": pin.get("license")}
+            for name, pin in pins.items()}
+
+
+class Component:
+    """A dependency prefix produced by an existing repository script or CMake recipe."""
+
+    def __init__(self, name, materials, inputs, steps, *, variant_sensitive=True, cmake=None, depends=()):
+        self.name = name
+        self.materials = materials  # Material names in step placeholders.
+        self.inputs = inputs  # Repository files whose content affects the result.
+        # Argument templates run in order from the repository root. Placeholders:
+        # {python}, {prefix}, {work}, {jobs}, material names and {<dependency>_prefix}.
+        self.steps = steps
+        self.variant_sensitive = variant_sensitive
+        self.cmake = cmake  # CMake cache variable that receives the prefix.
+        self.depends = tuple(depends)
+
+
+def cmake_recipe(source: str, *definitions: str) -> list[list[str]]:
+    build = "{work}/build"
+    return [["cmake", "-S", source, "-B", build, "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_INSTALL_PREFIX={prefix}",
+             *definitions],
+            ["cmake", "--build", build, "--config", "Release", "--parallel", "{jobs}"],
+            ["cmake", "--install", build, "--config", "Release"]]
+
+
+def components() -> list[Component]:
+    py = "{python}"
+    ear_patches = sorted(load_json("third_party/libear/pinned.json")["patches_sha256"])
+    return [
+        Component("kissfft", ["kissfft"], ["tools/build_kissfft.py", "third_party/kissfft/pinned.json"],
+                  [[py, "tools/build_kissfft.py", "{kissfft}", "{prefix}"]], cmake="OOA_KISSFFT_PREFIX"),
+        Component("ffmpeg-file-io", ["ffmpeg"],
+                  ["tools/build_ffmpeg_backend.py", "third_party/ffmpeg/eac3-observer.patch",
+                   "third_party/ffmpeg/matroska-padding.patch", "third_party/ffmpeg/ooa_eac3.h"],
+                  [[py, "tools/build_ffmpeg_backend.py", "--with-file-io", "--archive", "{ffmpeg}",
+                    "--output", "{prefix}", "--jobs", "{jobs}"]], cmake="OOA_FFMPEG_PREFIX"),
+        Component("cli-boost", ["boost"], ["tools/build_cli_boost.py", "third_party/libear/pinned.json"],
+                  [[py, "tools/build_cli_boost.py", "--archive", "{boost}", "--output", "{prefix}",
+                    "--jobs", "{jobs}", "{boost_sanitizers}"]], cmake="OOA_CLI_BOOST_PREFIX"),
+        Component("libear", ["libear", "eigen", "xsimd", "boost"],
+                  ["tools/build_libear.py", "third_party/libear/pinned.json", "third_party/libear/NOTICE",
+                   *(f"third_party/libear/{patch}" for patch in ear_patches)],
+                  [[py, "tools/build_libear.py", "--libear-archive", "{libear}", "--eigen-archive", "{eigen}",
+                    "--xsimd-archive", "{xsimd}", "--boost-archive", "{boost}", "--prefix", "{prefix}",
+                    "--jobs", "{jobs}"]], cmake="OOA_LIBEAR_PREFIX"),
+        # Boost headers and license come from the libear prefix, as the recipe requires.
+        Component("adm", ["libadm", "expat"],
+                  ["third_party/adm/CMakeLists.txt", "third_party/adm/pinned.json",
+                   "third_party/adm/libadm-dom-bridge.patch", "third_party/adm/receipt.cmake.in"],
+                  cmake_recipe("third_party/adm", "-DADM_ARCHIVE={libadm}", "-DEXPAT_ARCHIVE={expat}",
+                               "-DBOOST_PREFIX={libear_prefix}"),
+                  cmake="OOA_ADM_PREFIX", depends=["libear"]),
+        # Headers, patch receipt and license only: nothing is compiled.
+        Component("bw64", ["libbw64"],
+                  ["third_party/bw64/CMakeLists.txt", "third_party/bw64/pinned.json",
+                   "third_party/bw64/bounded-reader.patch"],
+                  [["cmake", "-S", "third_party/bw64", "-B", "{work}/build", "-DOOA_BW64_ARCHIVE={libbw64}",
+                    "-DCMAKE_INSTALL_PREFIX={prefix}"],
+                   ["cmake", "--install", "{work}/build", "--config", "Release"]],
+                  variant_sensitive=False, cmake="OOA_BW64_PREFIX"),
+        Component("etsi-joc-tables", ["etsi-joc"], ["tools/extract_etsi_tables.py", "third_party/etsi/pinned.json"],
+                  [[py, "tools/extract_etsi_tables.py", "{etsi-joc}", "{prefix}"]],
+                  variant_sensitive=False, cmake="OOA_ETSI_TABLES_DIR"),
+        Component("etsi-isf-tables", ["etsi-isf"],
+                  ["tools/extract_etsi_isf_tables.py", "third_party/etsi/isf-pinned.json"],
+                  [[py, "-B", "tools/extract_etsi_isf_tables.py", "{etsi-isf}", "{prefix}"]],
+                  variant_sensitive=False, cmake="OOA_ETSI_ISF_TABLES_DIR"),
+    ]
+
+
+def scan_materials(directories: list[Path], pins: dict[str, dict]) -> dict[str, Path]:
+    """Identifies archives by content, so local file names do not matter."""
+    wanted = {pin["sha256"]: name for name, pin in pins.items()}
+    found: dict[str, Path] = {}
+    for directory in directories:
+        if not directory.is_dir():
+            raise BuildError(f"materials directory does not exist: {directory}")
+        for path in sorted(directory.iterdir()):
+            if not path.is_file():
+                continue
+            name = wanted.get(digest_file(path))
+            if name and name not in found:
+                found[name] = path.resolve()
+    return found
+
+
+ARCHIVE_MAGIC = ((b"\x1f\x8b", ".tar.gz"), (b"BZh", ".tar.bz2"), (b"\xfd7zXZ\x00", ".tar.xz"), (b"PK\x03\x04", ".zip"))
+
+
+def stage_material(path: Path, name: str, directory: Path) -> Path:
+    """Gives an archive a conventional name, since some recipes (CMake FetchContent)
+    choose the extractor by file extension. Content alone identified the archive."""
+    with path.open("rb") as data:
+        head = data.read(8)
+    suffix = next((suffix for magic, suffix in ARCHIVE_MAGIC if head.startswith(magic)), "")
+    directory.mkdir(parents=True, exist_ok=True)
+    staged = directory / f"{name}{suffix}"
+    try:
+        os.link(path, staged)
+    except OSError:
+        shutil.copyfile(path, staged)
+    return staged
+
+
+def tool_output(command: list[str]) -> str | None:
+    try:
+        call = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return (call.stdout + call.stderr).strip() if call.returncode == 0 else None
+
+
+def toolchain() -> dict:
+    """Compilers and build tools any step may invoke, by resolved path and version."""
+    names = {"cc", "c++", "gcc", "g++", "clang", "clang++", "cmake", "make", "ninja", "patch", "git"}
+    for variable in ("CC", "CXX"):
+        if os.environ.get(variable):
+            names.add(os.environ[variable].split()[0])
+    tools = {}
+    for name in sorted(names):
+        path = shutil.which(name)
+        if path:
+            tools[name] = {"path": os.path.realpath(path), "version": tool_output([path, "--version"])}
+    machine = {"tools": tools, "python": sys.version,
+               "platform": {"system": platform.system(), "machine": platform.machine(),
+                            "libc": list(platform.libc_ver()), "mac": platform.mac_ver()[0]}}
+    if platform.system() == "Darwin":
+        machine["apple"] = {"developer_dir": tool_output(["xcode-select", "-p"]),
+                            "sdk_path": tool_output(["xcrun", "--show-sdk-path"]),
+                            "sdk_version": tool_output(["xcrun", "--show-sdk-version"])}
+    return machine
+
+
+def variant_environment(variant: str) -> dict[str, str]:
+    env = dict(os.environ)
+    if variant == "sanitize":
+        for variable, flags in (("CFLAGS", SANITIZER_FLAGS), ("CXXFLAGS", SANITIZER_FLAGS),
+                                ("LDFLAGS", SANITIZER_LINK_FLAGS)):
+            env[variable] = " ".join(filter(None, [env.get(variable), flags]))
+    return env
+
+
+def selected_environment(env: dict) -> dict:
+    selected = {name: env.get(name) for name in ENV_VARIABLES}
+    # CMake reads compilers and flags from the toolchain file, so its content counts, not
+    # only its path. Files it includes in turn are not followed.
+    if env.get("CMAKE_TOOLCHAIN_FILE"):
+        path = Path(env["CMAKE_TOOLCHAIN_FILE"]).expanduser()
+        selected["CMAKE_TOOLCHAIN_FILE_SHA256"] = digest_file(path) if path.is_file() else None
+    return selected
+
+
+class Cache:
+    def __init__(self, root: Path, log, machine: dict):
+        self.root = root
+        self.log = log
+        self.machine = machine
+
+    def identity(self, component: Component, variant: str, materials: dict[str, dict], env: dict,
+                 dependencies: dict[str, dict] | None = None) -> dict:
+        return {
+            "schema": SCHEMA,
+            "component": component.name,
+            "variant": variant if component.variant_sensitive else None,
+            "materials": {name: materials[name]["sha256"] for name in component.materials},
+            "repository_inputs": {path: digest_file(ROOT / path) for path in component.inputs},
+            "steps": component.steps,
+            "environment": selected_environment(env) if component.variant_sensitive else None,
+            "dependencies": {name: (dependencies or {})[name]["key"] for name in component.depends},
+            "toolchain": self.machine,
+        }
+
+    @staticmethod
+    def key(identity: dict) -> str:
+        return hashlib.sha256(canonical(identity)).hexdigest()[:24]
+
+    @staticmethod
+    def contents(directory: Path) -> dict[str, str]:
+        return {path.relative_to(directory).as_posix(): digest_file(path)
+                for path in sorted(directory.rglob("*")) if path.is_file() and not path.is_symlink()}
+
+    def valid(self, directory: Path, identity: dict) -> tuple[bool, str]:
+        seal = directory / SEAL
+        if not seal.is_file():
+            return False, "no completion record"
+        try:
+            record = json.loads(seal.read_text())
+        except (OSError, json.JSONDecodeError):
+            return False, "unreadable completion record"
+        if record.get("identity") != identity:
+            return False, "identity differs"
+        if self.contents(directory / "prefix") != record.get("files"):
+            return False, "prefix contents differ from the completion record"
+        return True, "reused"
+
+    def ensure(self, component: Component, variant: str, archives: dict[str, Path], materials: dict[str, dict],
+               jobs: int, dependencies: dict[str, dict] | None = None) -> dict:
+        dependencies = dependencies or {}
+        env = variant_environment(variant if component.variant_sensitive else "release")
+        identity = self.identity(component, variant, materials, env, dependencies)
+        key = self.key(identity)
+        home = self.root / component.name
+        final = home / key
+        if final.exists():
+            ok, reason = self.valid(final, identity)
+            if ok:
+                self.log(f"{component.name}: reusing {final}")
+                return {"component": component.name, "key": key, "prefix": str(final / "prefix"), "reused": True}
+            self.log(f"{component.name}: cached {final} rejected ({reason}); rebuilding")
+            shutil.rmtree(final)
+        home.mkdir(parents=True, exist_ok=True)
+        work = home / f".build-{key}-{secrets.token_hex(4)}"
+        work.mkdir()
+        (work / WORK_MARKER).write_text(json.dumps({"tool": "build_sdk", "component": component.name, "key": key}))
+        prefix = work / "prefix"
+        scratch = work / "scratch"
+        staged = {name: stage_material(archives[name], name, scratch / "materials") for name in component.materials}
+        values = {"python": sys.executable, "prefix": str(prefix), "work": str(scratch), "jobs": str(jobs),
+                  "boost_sanitizers": "--sanitizers" if component.variant_sensitive and variant == "sanitize" else None,
+                  **{name: str(path) for name, path in staged.items()},
+                  **{f"{name}_prefix": dependencies[name]["prefix"] for name in component.depends}}
+        commands = [[part.format(**values) if "{" in part else part for part in step
+                     if part != "{boost_sanitizers}" or values["boost_sanitizers"]] for step in component.steps]
+        log_path = work / "ooa-sdk.log"
+        started = time.monotonic()
+        self.log(f"{component.name}: building in {work} (log {log_path})")
+        with log_path.open("w") as log:
+            for command in commands:
+                log.write(json.dumps({"command": command}) + "\n")
+                log.flush()
+                call = subprocess.run(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+                if call.returncode != 0:
+                    raise BuildError(f"{component.name} failed with exit {call.returncode}; see {log_path}")
+        if not prefix.is_dir():
+            raise BuildError(f"{component.name} produced no prefix; see {log_path}")
+        shutil.rmtree(scratch, ignore_errors=True)
+        record = {"identity": identity, "key": key, "commands": commands,
+                  "seconds": round(time.monotonic() - started, 1), "files": self.contents(prefix)}
+        (work / SEAL).write_text(json.dumps(record, indent=2) + "\n")
+        (work / WORK_MARKER).unlink()
+        try:
+            work.rename(final)
+        except OSError:
+            # Another run completed the same identity first; keep the verified one.
+            ok, _ = self.valid(final, identity)
+            if not ok:
+                raise
+            shutil.rmtree(work)
+        self.log(f"{component.name}: completed in {record['seconds']} s")
+        return {"component": component.name, "key": key, "prefix": str(final / "prefix"), "reused": False,
+                "seconds": record["seconds"]}
+
+
+def prepare_tree(build_dir: Path, identity: dict, log) -> str:
+    """CMake reads compilers and flags only when a tree is first configured, so a
+    tree configured for a different identity is removed before reuse."""
+    record = build_dir / TREE_RECORD
+    if not build_dir.exists():
+        return "fresh"
+    try:
+        previous = json.loads(record.read_text())
+    except (OSError, json.JSONDecodeError):
+        previous = None
+    if previous == identity:
+        return "reused"
+    if previous is None and not (build_dir / "CMakeCache.txt").exists():
+        return "fresh"
+    log(f"build tree {build_dir} was configured for another toolchain or environment; reconfiguring")
+    shutil.rmtree(build_dir)
+    return "reconfigured"
+
+
+def built_program(build_dir: Path, name: str, build_type: str) -> Path | None:
+    """Single-configuration generators place programs in the tree, multi-configuration ones per config."""
+    filename = name + (".exe" if os.name == "nt" else "")
+    for candidate in (build_dir / filename, build_dir / build_type / filename):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def run(command: list[str], log, **kwargs) -> None:
+    log("$ " + " ".join(map(str, command)))
+    call = subprocess.run(command, **kwargs)
+    if call.returncode != 0:
+        raise BuildError(f"command failed with exit {call.returncode}: {' '.join(map(str, command))}")
+
+
+def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
+    pins = material_pins()
+    report: dict = {"tool": "build_sdk", "schema": SCHEMA, "config": args.config, "variant": args.variant,
+                    "source": str(ROOT)}
+    logs: list[str] = []
+
+    def log(message: str) -> None:
+        logs.append(message)
+        print(f"[build_sdk] {message}", flush=True)
+
+    name = f"{args.config}-{args.variant}"
+    install_root = final.parent
+    build_type = "Debug" if args.variant == "sanitize" else "Release"
+    selected = components() if args.config == "full" else []
+    needed = sorted({material for component in selected for material in component.materials})
+    archives = scan_materials([d.resolve() for d in args.materials], pins) if needed else {}
+    missing = [pins[material] for material in needed if material not in archives]
+    report["materials"] = {material: {"path": str(archives[material]), "sha256": pins[material]["sha256"]}
+                           for material in needed if material in archives}
+    report["missing_materials"] = missing
+    machine = toolchain()
+    cache = Cache(cache_root, log, machine)
+    prefixes: dict[str, str] = {}
+    built: dict[str, dict] = {}
+    report["components"] = []
+    blocked = []
+    for component in selected:
+        absent = [m for m in component.materials if m not in archives]
+        absent += [f"component {d}" for d in component.depends if d not in built]
+        if absent:
+            blocked.append({"component": component.name, "missing": absent})
+            log(f"{component.name}: skipped, missing {', '.join(absent)}")
+            continue
+        result = cache.ensure(component, args.variant, archives, pins, args.jobs, built)
+        built[component.name] = result
+        report["components"].append(result)
+        prefixes[component.cmake] = result["prefix"]
+    report["blocked_components"] = blocked
+    if blocked:
+        report["status"] = "missing_materials"
+        write_report(build_dir, report, log)
+        for pin in missing:
+            print(f"missing material {pin['name']}: {pin['url']} sha256 {pin['sha256']}", file=sys.stderr)
+        return 3
+
+    env = variant_environment(args.variant)
+    if args.variant == "sanitize":
+        env.setdefault("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+    tree_identity = {"schema": SCHEMA, "variant": args.variant, "build_type": build_type,
+                     "environment": selected_environment(env), "toolchain": machine}
+    report["build_tree"] = prepare_tree(build_dir, tree_identity, log)
+    configure = ["cmake", "-S", str(ROOT), "-B", str(build_dir), f"-DCMAKE_BUILD_TYPE={build_type}",
+                 f"-DOOA_ENABLE_SANITIZERS={'ON' if args.variant == 'sanitize' else 'OFF'}"]
+    configure += [f"-D{variable}={prefixes.get(variable, '')}" for variable in PREFIX_VARIABLES]
+    configure.append(f"-DOOA_ETSI_ISF_ARCHIVE={archives.get('etsi-isf', '')}")
+    report["cmake_configure"] = configure
+    (build_dir / TREE_RECORD).unlink(missing_ok=True)
+    run(configure, log, env=env)
+    (build_dir / TREE_RECORD).write_text(json.dumps(tree_identity, indent=2) + "\n")
+    run(["cmake", "--build", str(build_dir), "--config", build_type, "--parallel", str(args.jobs)], log, env=env)
+    if not args.skip_tests:
+        run(["ctest", "--test-dir", str(build_dir), "-C", build_type, "--output-on-failure", "-j", str(args.jobs)],
+            log, env=env)
+    report["tests"] = "skipped" if args.skip_tests else "passed"
+
+    # Install into a private directory, move it once to prove relocation, consume it there, then publish.
+    install_root.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_hex(4)
+    staging = install_root / f".{name}.staging-{token}"
+    relocated = install_root / f".{name} relocated-{token}"
+    scratch = [build_dir / f"installed-consumer-{token}", build_dir / f"installed-adm-consumer-{token}",
+               build_dir / f"adm-fixtures-{token}"]
+    consumers = []
+
+    def consume(source: str, tree: Path, *definitions: str) -> None:
+        run(["cmake", "-S", str(ROOT / source), "-B", str(tree), f"-DCMAKE_BUILD_TYPE={build_type}",
+             f"-DCMAKE_PREFIX_PATH={relocated}", *definitions], log, env=env)
+        run(["cmake", "--build", str(tree), "--config", build_type, "--parallel", str(args.jobs)], log, env=env)
+        run(["ctest", "--test-dir", str(tree), "-C", build_type, "--output-on-failure"], log, env=env)
+        consumers.append(source)
+
+    try:
+        run(["cmake", "--install", str(build_dir), "--config", build_type, "--prefix", str(staging)], log, env=env)
+        staging.rename(relocated)
+        fixture = built_program(build_dir, "ooa_cli_fixture", build_type)
+        consume("tests/installed", scratch[0], f"-DOOA_TEST_FIXTURE={fixture or ''}")
+        adm_writer = built_program(build_dir, "ooa_adm_reader_tests", build_type)
+        if adm_writer and any(relocated.glob("lib*/cmake/OpenObjectAudioAdm")):
+            run([str(adm_writer), "--write-fixtures", str(scratch[2])], log, env=env)
+            consume("tests/installed_adm", scratch[1], f"-DOOA_ADM_FIXTURE_DIR={scratch[2]}")
+        previous = install_root / f".{name}.previous-{token}"
+        if final.exists():
+            final.rename(previous)
+        relocated.rename(final)
+        if previous.exists():
+            shutil.rmtree(previous)
+    finally:
+        # An unpublished SDK never stays behind; the published one keeps its name.
+        for leftover in (*scratch, staging, relocated):
+            if leftover.exists():
+                shutil.rmtree(leftover)
+    report["install"] = str(final)
+    report["installed_consumers"] = consumers
+    report["status"] = "ok"
+    write_report(build_dir, report, log)
+    return 0
+
+
+def write_report(build_dir: Path, report: dict, log) -> None:
+    build_dir.mkdir(parents=True, exist_ok=True)
+    path = build_dir / "ooa-sdk-build.json"
+    path.write_text(json.dumps(report, indent=2) + "\n")
+    log(f"report {path}")
+
+
+def materials(args) -> int:
+    pins = material_pins()
+    present = scan_materials([d.resolve() for d in args.check], pins) if args.check else {}
+    rows = []
+    for pin in pins.values():
+        users = [c.name for c in components() if pin["name"] in c.materials]
+        row = {**pin, "needed_by": users}
+        if args.check:
+            row["present"] = str(present[pin["name"]]) if pin["name"] in present else None
+        rows.append(row)
+    print(json.dumps(rows, indent=2))
+    return 0 if not args.check or len(present) == len(pins) else 3
+
+
+def made_here(home: Path, entry: Path) -> bool:
+    """Whether a cache entry is this tool's: a sealed prefix whose record names this component
+    and key, or an unfinished build directory carrying its marker. Anything else in a shared
+    cache belongs to someone else."""
+    if entry.is_symlink() or not entry.is_dir():
+        return False
+    unfinished = entry.name.startswith(".build-")
+    try:
+        record = json.loads((entry / (WORK_MARKER if unfinished else SEAL)).read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(record, dict):
+        return False
+    if unfinished:
+        return record.get("tool") == "build_sdk" and record.get("component") == home.name \
+            and entry.name.startswith(f".build-{record.get('key')}-")
+    identity = record.get("identity")
+    return record.get("key") == entry.name and isinstance(identity, dict) and identity.get("component") == home.name
+
+
+def prune(args) -> int:
+    """Removes this tool's cached prefixes and unfinished builds that none of the given reports uses."""
+    keep = set()
+    for report in args.keep:
+        try:
+            document = json.loads(report.read_text())
+            if document.get("tool") != "build_sdk" or not isinstance(document.get("components"), list):
+                raise ValueError("not a build_sdk report")
+            keep.update(Path(c["prefix"]).parent.resolve() for c in document["components"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            raise BuildError(f"cannot use {report} as a build report: {error}") from error
+    removed, untouched = [], []
+    root = args.cache.resolve()
+    for home in sorted(p for p in root.iterdir() if p.is_dir() and not p.is_symlink()) if root.is_dir() else []:
+        for entry in sorted(home.iterdir()):
+            if entry.resolve() in keep:
+                continue
+            if made_here(home, entry):
+                shutil.rmtree(entry)
+                removed.append(str(entry))
+            else:
+                untouched.append(str(entry))
+    print(json.dumps({"kept": sorted(map(str, keep)), "removed": removed, "untouched": untouched}, indent=2))
+    return 0
+
+
+def contains(outer: Path, inner: Path) -> bool:
+    """Whether resolved path inner is outer or lies below it (case-insensitively where the OS is)."""
+    outer, inner = Path(os.path.normcase(outer)), Path(os.path.normcase(inner))
+    return inner == outer or inner.is_relative_to(outer)
+
+
+def overlaps(a: Path, b: Path) -> bool:
+    return contains(a, b) or contains(b, a)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    listing = commands.add_parser("materials", help="list the pinned archives the full SDK needs")
+    listing.add_argument("--check", type=Path, action="append", help="report which archives a directory holds")
+    sdk = commands.add_parser("build", help="build dependencies, then build, test, install and consume the SDK")
+    sdk.add_argument("--config", choices=("core", "full"), default="core")
+    sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
+    sdk.add_argument("--materials", type=Path, action="append", default=[],
+                     help="directory of local archives (repeatable); required for --config full")
+    sdk.add_argument("--cache", type=Path, required=True, help="reusable dependency prefixes")
+    sdk.add_argument("--build", type=Path, required=True, help="OOA build trees, one per configuration")
+    sdk.add_argument("--install", type=Path, required=True, help="installed SDKs, one per configuration")
+    sdk.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
+    sdk.add_argument("--skip-tests", action="store_true", help="skip the build-tree CTest run")
+    cleanup = commands.add_parser("prune", help="delete cached prefixes that the given build reports do not use")
+    cleanup.add_argument("--cache", type=Path, required=True)
+    cleanup.add_argument("--keep", type=Path, action="append", required=True, help="ooa-sdk-build.json to keep")
+    args = parser.parse_args(argv)
+    if args.command == "materials":
+        return materials(args)
+    if args.command == "prune":
+        try:
+            return prune(args)
+        except BuildError as error:
+            print(f"[build_sdk] error: {error}", file=sys.stderr)
+            return 1
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if args.config == "full" and not args.materials:
+        parser.error("--config full needs --materials")
+    # Publishing an SDK replaces its directory and a changed build tree is deleted, so the
+    # build tree, the installed SDK and the cache must not be the same directory or contain
+    # one another. Checked before anything is written.
+    name = f"{args.config}-{args.variant}"
+    tree, sdk, cache = (args.build / name).resolve(), (args.install / name).resolve(), args.cache.resolve()
+    for path in (tree, sdk):
+        if overlaps(ROOT, path):
+            parser.error(f"build products overlap the source tree: {path}")
+    if contains(ROOT, cache):
+        parser.error(f"keep the dependency cache outside the source tree: {cache}")
+    if overlaps(tree, sdk):
+        parser.error(f"--build and --install overlap for {name}: {tree} and {sdk}")
+    for label, directory in (("build tree", tree), ("installed SDK", sdk)):
+        if contains(directory, cache):
+            parser.error(f"--cache {cache} lies in the {label} {directory}")
+    try:
+        return build(args, tree, sdk, cache)
+    except BuildError as error:
+        print(f"[build_sdk] error: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

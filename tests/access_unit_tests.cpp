@@ -215,7 +215,9 @@ void ac3_header_tests() {
     const auto group = ooa::inspect_eac3_access_unit(mixed);
     CHECK(group.error == ooa::Eac3Error::none && group.info.syncframe_count == 2);
     CHECK(group.info.independent_substreams == 1 && group.info.dependent_substreams == 1);
-    CHECK(group.info.samples_per_substream == 1536);
+    CHECK(group.info.samples_per_substream == 1536 && group.info.time_groups == 1);
+    CHECK(group.info.programmes[0].stream_type == ooa::Eac3StreamType::ac3_core);
+    CHECK(group.info.programmes[0].dependent_substreams == 1);
     for (unsigned code = 38; code < 64; ++code) {
         ac3[4] = static_cast<std::uint8_t>(code);
         ooa::Eac3SyncframeReader reader(ac3);
@@ -264,6 +266,7 @@ void framing_tests() {
 
 void access_unit_tests() {
     using Error = ooa::Eac3Error;
+    using ooa::Eac3StreamType;
     CHECK(ooa::inspect_eac3_access_unit({}).error == Error::invalid_block_count);
     auto single = ooa::inspect_eac3_access_unit(frame());
     CHECK(single.error == Error::none && single.info.samples_per_substream == 1536);
@@ -283,6 +286,12 @@ void access_unit_tests() {
         CHECK(inspected.info.syncframe_count == combination.size() * 5);
         CHECK(inspected.info.independent_substreams == 2 && inspected.info.dependent_substreams == 3);
         CHECK(inspected.info.samples_per_substream == 1536 && inspected.info.sample_rate_hz == 48000);
+        // Dependents belong to the preceding independent substream of their group.
+        CHECK(inspected.info.time_groups == combination.size());
+        CHECK(inspected.info.programmes[0].stream_type == Eac3StreamType::independent);
+        CHECK(inspected.info.programmes[0].dependent_substreams == 2);
+        CHECK(inspected.info.programmes[1].stream_type == Eac3StreamType::independent);
+        CHECK(inspected.info.programmes[1].dependent_substreams == 1);
         sample.pop_back();
         CHECK(ooa::inspect_eac3_access_unit(sample).error == Error::truncated_frame);
     }
@@ -293,7 +302,9 @@ void access_unit_tests() {
     append(sample, frame({1, 1}));
     CHECK(ooa::inspect_eac3_access_unit(sample).error == Error::invalid_substream_order);
     sample = frame({2, 0});
-    CHECK(ooa::inspect_eac3_access_unit(sample).error == Error::none);
+    const auto converted = ooa::inspect_eac3_access_unit(sample);
+    CHECK(converted.error == Error::none);
+    CHECK(converted.info.programmes[0].stream_type == Eac3StreamType::converted_from_ac3);
     append(sample, frame({1, 0}));
     CHECK(ooa::inspect_eac3_access_unit(sample).error == Error::invalid_substream_order);
     sample = frame();
@@ -331,6 +342,9 @@ void access_unit_tests() {
     inspected = ooa::inspect_eac3_access_unit(sample);
     CHECK(inspected.error == Error::none && inspected.info.syncframe_count == 432);
     CHECK(inspected.info.independent_substreams == 8 && inspected.info.dependent_substreams == 64);
+    CHECK(inspected.info.time_groups == 6);
+    for (const auto& programme : inspected.info.programmes)
+        CHECK(programme.stream_type == Eac3StreamType::independent && programme.dependent_substreams == 8);
 }
 
 // Optional oracle mode: one TSV row per real encoded syncframe.

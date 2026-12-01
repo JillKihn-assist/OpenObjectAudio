@@ -25,7 +25,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 
 当前在 macOS arm64 和 Ubuntu 24.04 arm64／GCC 13 验证了完整 Release 构建、C11／ctypes 宿主链接与安装迁移。两个平台的完整构建均包含固定解码、渲染后端与 CLI；具体运行范围见[验证记录](VALIDATION.md)。安装提供共享库、C 头文件、CMake 包及启用时的 `ooa` 命令。安装目录相对于前缀时，可整体迁移安装目录。宿主以 `find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)` 查找，再链接 `OOA::ooa`。发布打包还需收集对应构建的依赖许可、notice 与源码材料。
 
-安装后可通过[独立 SDK 消费测试](../tests/installed/README.md)验证导出的 CMake 包、C11 接口、ctypes 加载及已启用的解码/渲染行为。测试工程直接链接指定安装前缀，也适用于无后端的最小构建。
+安装后可通过[独立 SDK 消费测试](../tests/installed/README.md)验证导出的 CMake 包、C11 接口、ctypes 加载及已启用的解码/渲染行为。测试工程直接链接指定安装前缀，也适用于无后端的最小构建。[`tools/build_sdk.py`](SDK_BUILD.md) 把依赖构建、库构建、测试、安装和迁移后的消费测试串成一条可重跑的流程。安装目录另含 [Python 基础解码封装](PYTHON.md)，CMake 包以 `OpenObjectAudio_PYTHON_DIR` 给出其位置。
 
 ## 状态推进
 
@@ -75,6 +75,7 @@ JOC 尾部由 decoder_receive 交付并经过 renderer；当前直接声 rendere
 ```sh
 ooa capabilities
 ooa tracks input.mkv
+ooa programmes input.mkv --stream 2
 ooa inspect input.ec3 --output report.jsonl
 ooa decode input.ec3 --base --output base.wav
 ooa decode input.ec3 --scene --output signals.wav
@@ -92,7 +93,11 @@ CLI 的原生渲染目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`
 
 Matroska 的 `DiscardPadding` 作用于整个 Block。解复用适配器收齐其全部 lace，按主同步帧的实际采样率把原始有符号纳秒值换算到最近的 PCM 样本，再把首部或尾部裁剪分配给各包。裁剪可以跨越多个 lace，也可以覆盖整块；超过 Block 总样本数时返回错误。所有压缩音频继续送入解码器，以保留滤波历史。`CodecDelay` 沿源样本时钟推进，输出取它与 Block 裁剪各自可见区间的交集；两项同属首部时按较晚的可见起点交付。Matroska 的 packet 记录以 `skip_samples`、`discard_padding` 报告该包实际分配的裁剪，PTS/DTS 保持各包原值。
 
-`inspect`、`decode`、`render` 使用 `--programme N` 选择音轨内的 E-AC-3 独立节目，范围为 `0…7`，默认 `0`。`--stream` 选择容器音轨，两项可同时指定；例如 `--stream 2 --programme 1` 表示第三条容器流中的独立节目 ID 1。`tracks` 目录列出容器流，轨内节目的存在性由解码时的完整 AU 确认。
+`inspect`、`decode`、`render` 使用 `--programme N` 选择音轨内的 E-AC-3 独立节目，范围为 `0…7`，默认 `0`。`--stream` 选择容器音轨，两项可同时指定；例如 `--stream 2 --programme 1` 表示第三条容器流中的独立节目 ID 1。`tracks` 目录列出容器流，`programmes` 列出一条音轨首个完整 AU 中的节目，解码时由每个完整 AU 确认所选节目的存在性。
+
+`ooa programmes INPUT [--stream N]` 读取所选音轨的首个完整 AU，每个观察到的独立节目输出一行 JSONL：`stream` 为容器流索引；`programme` 为原生独立节目 ID，可直接传给 `--programme`；`stream_type` 为 `independent`、`ac3_core` 或 `converted_from_ac3`；`dependents` 为该节目在此 AU 中的 dependent 子流数；`sample_rate` 为同步帧声明的采样率；`observation` 固定为 `first_access_unit`；`time_groups` 与 `syncframes` 给出该 AU 的主时间组数与同步帧数。流选择、容器范围和错误语义与 `inspect` 相同。裸流、Matroska 与 WAVE 按解码会话的字节流规则组装首个 AU，MOV/MP4 以首个 sample 为 AU；随后按载体解析检查子流顺序、各时间组的配置一致性与六块时长。
+
+目录只描述首个完整 AU，后续 AU 的节目集合可能不同。它不解码音频，节目的基础解码、JOC、绑定与渲染资格由对应命令判断。基础声道数和最终合并布局取决于 dependent 的 channel map 与解码合并，目录不报告。首个 AU 不完整、子流顺序错误或配置不一致时，stderr 输出一行 `{"type":"diagnostic","operation":"programmes","stage":"framing","error":…,"elementary_offset":…}`，退出码为 1。
 
 输入 JSONL 的 `programme` 记录请求的原生 ID，配置和帧记录保留实际节目身份。所选节目缺席时返回解码诊断；文件输出沿用事务暂存，失败时保留既有目标文件。C API 宿主使用对应的 `presentation_source_id`。
 

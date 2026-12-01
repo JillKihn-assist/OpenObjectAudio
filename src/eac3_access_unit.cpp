@@ -146,6 +146,7 @@ Eac3AccessUnitResult inspect_eac3_access_unit(std::span<const std::uint8_t> samp
             if (!have_primary)
                 info.sample_rate_hz = header.sample_rate_hz;
             have_primary = true;
+            ++info.time_groups;
             group_blocks = header.audio_blocks;
             total_blocks += group_blocks;
             if (total_blocks > 6)
@@ -180,10 +181,13 @@ Eac3AccessUnitResult inspect_eac3_access_unit(std::span<const std::uint8_t> samp
         } else {
             // Sequential three-bit IDs above bound the first group to 72 frames.
             configuration[group_position] = header;
-            if (independent)
+            if (independent) {
                 ++info.independent_substreams;
-            else
+                info.programmes[header.substream_id].stream_type = header.stream_type;
+            } else {
                 ++info.dependent_substreams;
+                ++info.programmes[next_independent_id - 1].dependent_substreams;
+            }
         }
         ++group_position;
         ++info.syncframe_count;

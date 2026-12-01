@@ -142,7 +142,7 @@ Linux 验证在禁止联网的运行容器内完成，源目录只读；依赖�
 
 每份输出具有 10 个独立 PCM 平面。该对照测量同一实现跨平台/编译器的数值差异；跨实现误差预算与商业 renderer 等价性继续按独立参考验收。
 
-[安装消费工程](../tests/installed/README.md)复用现有 C 与 ctypes 行为测试。[基础工作流](../.github/workflows/core.yml)在 Ubuntu x64、Ubuntu arm64 和 macOS 标签上构建默认核心、执行测试、迁移安装目录后运行 SDK 消费测试。工作流中的命令已在本地 macOS arm64 和 Linux arm64 实际通过；[GitHub Actions 的 45d541a 运行](https://github.com/SamKuler/OpenObjectAudio/actions/runs/46157846440)已在 Ubuntu x64、Ubuntu arm64 与 macOS 三个任务中通过默认核心和迁移安装消费测试。Linux x64 完整后端仍待验收。Linux sanitizer、其他架构、Windows 和跨平台内存趋势继续独立验证。
+[安装消费工程](../tests/installed/README.md)复用现有 C 与 ctypes 行为测试。[基础工作流](../.github/workflows/core.yml)在 Ubuntu x64、Ubuntu arm64 和 macOS 标签上构建默认核心、执行测试、迁移安装目录后运行 SDK 消费测试。工作流中的命令已在本地 macOS arm64 和 Linux arm64 实际通过；[GitHub Actions 的 45d541a 运行](https://github.com/SamKuler/OpenObjectAudio/actions/runs/46157846440)已在 Ubuntu x64、Ubuntu arm64 与 macOS 三个任务中通过默认核心和迁移安装消费测试。Linux x64 完整后端的 Release 与 ASan/UBSan 结果见 [SDK 构建入口](#linux-x64-完整后端)。Linux arm64 sanitizer、其他架构、Windows 和跨平台内存趋势继续独立验证。
 
 ## 独立节目选择验证
 
@@ -209,6 +209,21 @@ macOS arm64 Release、ASan/UBSan 与 Linux arm64 Release 均通过完整 30 项 
 样本数包含裸流的滤波前后缀。输出保留真实信号的路由，未驱动的平面为零。旧头编译的 C11 调用方对四种算法选择和六个既有目标的 176 个 PCM 平面进行对照，1,081,344 字节 float32 数据与 `e83ed41` 基线一致；五份真实素材的旧 room-v1/5.1.4 WAVE 也逐字节一致。
 
 macOS arm64 Release、Debug ASan/UBSan 和 Linux arm64 Release 各通过完整 30 项 CTest与安装后的 2 项 C11／ctypes 消费测试。无可选后端的 macOS Release 构建通过 14 项核心测试，新目标按既有模块能力返回 `OOA_UNSUPPORTED`。这批验证覆盖原生渲染和宿主接口；通用场景的具名床可直通 12 路，ADM 点对象保留其原有布局准入范围。
+## SDK 构建入口
+
+[`tools/build_sdk.py`](SDK_BUILD.md) 用仓库已有的固定依赖脚本与第三方 CMake 配方构建依赖，再构建、测试、安装 libooa，并在迁移后的安装目录运行 C11、ctypes、Python 封装与 ADM C++ SDK 消费测试。缓存身份、复用、构建树重新配置与失败处理由 `ooa.build_sdk` 的脚本化组件测试覆盖。
+
+### Linux x64 完整后端
+
+2026-11-30 在 GitHub Actions `ubuntu-24.04` x86_64 runner 上运行 [完整 SDK 工作流](../.github/workflows/full-linux.yml)：Ubuntu 24.04.5 LTS、Linux 7.0.0、GCC 13.3.0、CMake 3.31.6、Python 3.12.3。依赖为 FFmpeg 9.0.2（文件 I/O 配置）、KISS FFT 131.2.0、libear 0.9.0（Eigen 3.4.0、xsimd 12.1.1、Boost 1.92.0 头文件）、CLI 用 Boost 1.92.0、libadm 0.14.0 与 Expat 2.11.0、libbw64 0.10.0，以及 TS 103 420 V1.2.1 与 TS 103 190-2 V1.2.1 表；归档从各固定来源取得并核对 SHA-256。
+
+| 构建 | 结果 |
+| --- | --- |
+| 完整 Release，Unix Makefiles | 构建树 41 项 CTest 通过，含 `ooa.cli`、`ooa.verify_audio_cli`、ADM/BW64 与固定标准表测试；安装目录迁移到含空格的新路径后，`ooa.installed_c_api`、`ooa.installed_c_api_ffi`、`ooa.installed_python` 与 `ooa.installed_adm` 通过；重跑时 8 个依赖组件全部复用 |
+| 完整 Release，Ninja Multi-Config | 同上：41 项 CTest、4 项迁移后的安装消费测试，重跑时 8 个依赖组件全部复用 |
+| 完整 ASan/UBSan（Debug，依赖同样插桩），Unix Makefiles | 同上：41 项 CTest、4 项迁移后的安装消费测试，重跑时 8 个依赖组件全部复用 |
+
+完整 SDK 工作流在推送到 `main`、改动文档以外内容的 PR 以及手动触发时运行；同一 PR 或分支的新推送会取消尚未完成的旧运行，`main` 上的运行逐个保留。默认核心由[基础工作流](../.github/workflows/core.yml)在 Ubuntu x64、Ubuntu arm64 与 macOS 上构建，安装消费测试包括 `ooa.installed_python`，并在缺少解码后端时验证能力错误。不同 runner 之间恢复的依赖缓存按内容身份校验后复用。由 ETSI 附件生成的表不写入 Actions 缓存，每次运行重新提取。上述结果为同一实现在 Linux x64 上的构建与行为证据；跨实现误差预算与商业 renderer 等价性仍按独立参考验收。
 
 ## 离线manifest工具
 

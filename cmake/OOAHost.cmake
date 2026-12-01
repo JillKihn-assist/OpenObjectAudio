@@ -106,6 +106,8 @@ if(OOA_CLI_BOOST_PREFIX)
     target_compile_features(ooa_cli PRIVATE cxx_std_20)
     target_link_libraries(ooa_cli PRIVATE ooa_shared ooa_ffmpeg_file_io ooa_cli_boost ooa)
     target_include_directories(ooa_cli BEFORE PRIVATE "${OOA_CLI_BOOST_PREFIX}/include")
+    # programmes reuses the session's header-only byte-stream AU assembly.
+    target_include_directories(ooa_cli PRIVATE "$<TARGET_PROPERTY:ooa_eac3_backend,INTERFACE_INCLUDE_DIRECTORIES>")
     set_target_properties(ooa_cli PROPERTIES OUTPUT_NAME ooa CXX_EXTENSIONS OFF NO_SYSTEM_FROM_IMPORTED ON)
     if(UNIX)
         set(ooa_cli_rpath "${CMAKE_INSTALL_FULL_LIBDIR}")
@@ -127,6 +129,9 @@ if(OOA_CLI_BOOST_PREFIX)
         set_property(TARGET ooa_cli_fixture PROPERTY NO_SYSTEM_FROM_IMPORTED ON)
         add_test(NAME ooa.cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cli_tests.py"
             --cli "$<TARGET_FILE:ooa_cli>" --fixture "$<TARGET_FILE:ooa_cli_fixture>")
+        add_test(NAME ooa.verify_audio_cli
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/verify_audio_tests.py"
+                --cli "$<TARGET_FILE:ooa_cli>" --fixture "$<TARGET_FILE:ooa_cli_fixture>")
     endif()
     install(TARGETS ooa_cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
@@ -146,6 +151,8 @@ install(TARGETS ooa_shared EXPORT OpenObjectAudioTargets
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}" RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(FILES include/ooa/ooa.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa")
+install(DIRECTORY python/ooa DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/python"
+    FILES_MATCHING PATTERN "*.py")
 install(EXPORT OpenObjectAudioTargets NAMESPACE OOA:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OpenObjectAudio")
 include(CMakePackageConfigHelpers)
 configure_package_config_file("${PROJECT_SOURCE_DIR}/cmake/OpenObjectAudioConfig.cmake.in"

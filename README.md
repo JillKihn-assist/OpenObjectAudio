@@ -24,6 +24,9 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 - [宿主接口与 CLI](docs/HOST_API.md)：当前可构建接口、安装、调用和能力边界。
 - [独立 C11 示例](examples/README.md)：使用已安装 SDK 进行流式解码与合成场景渲染。
 - [ADM C++ SDK](tests/installed_adm/README.md)：独立安装、文件读取、随机跳转和场景渲染。
+- [SDK 构建入口](docs/SDK_BUILD.md)：从本地固定材料构建、测试、安装并验证默认核心或完整 SDK。
+- [Python 基础解码封装](docs/PYTHON.md)：通过安装的 libooa 解码基础声道 PCM。
+- [音频结果校验](docs/VERIFY_AUDIO.md)：按清单运行 CLI 并与回归或独立参考逐样本比较。
 - [C ABI 设计](docs/API_DESIGN.md)：完整目标契约及后续冻结条件。
 - [研发路线图](docs/ROADMAP.md)：阶段产物与发布门槛。
 - [格式生态与优先级](docs/ECOSYSTEM.md)：ADM/BW64、IAMF/OAR、耳机、HOA 与其他载体的实施顺序。
@@ -52,7 +55,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | 扬声器几何 | 物理坐标换算、2/6/8/10 通道布局，以及原生 C/C++ 的 7.1.4 十二通道目标；按扬声器身份与几何建立通道排列 |
 | 可选 FFmpeg 后端 | 固定源码构建、所选节目至多八个 dependent 与 16 个具名基础 PCM 声道、skip/aux 语法边界导出和元数据事务 |
 | 解码会话与 C API | E-AC-3 独立节目 ID 0…7 选择、配置确认、输入背压、EOF 与 reset、独立持有帧、原生及有效属性视图；按实际构建查询模块能力 |
-| 文件 CLI | 本地文件检查、容器选轨与轨内节目选择、基础/对象 PCM 导出、六种原生目标布局及通用场景的顶前 5.1.2 渲染，配套 JSONL 时间/语义报告 |
+| 文件 CLI | 本地文件检查、容器选轨、首个完整 AU 的节目目录与轨内节目选择、基础/对象 PCM 导出、六种原生目标布局及通用场景的顶前 5.1.2 渲染，配套 JSONL 时间/语义报告 |
 | 语料清单工具 | 来源和使用条件记录、文件大小与 SHA-256 校验 |
 
 C++ 接口处于实验阶段。ADM 套件安装其明确列出的公共头文件及 `libooa_adm`，消费方使用匹配的 C++ 工具链并随套件重新构建。其余内部 C++ 接口继续随实现演进。CMake 的 `ooa` 静态目标用于核心开发；`ooa_shared` 生成宿主使用的 `libooa`，可选 `ooa_cli` 生成命令行 `ooa`。C 头文件位于 `include/ooa/ooa.h`，当前函数表仍处于预发布验证阶段。EMDF 解析成功表示字段及边界有效，保护算法状态单独报告。对象绑定、完整原生属性渲染及其他 JOC 语义组合继续独立验收。
@@ -82,6 +85,14 @@ UBSAN_OPTIONS=halt_on_error=1 \
 ```
 
 安装包可用性通过[独立 C11／ctypes 消费工程](tests/installed/README.md)验证。[基础 CI](.github/workflows/core.yml)执行默认核心与迁移后的安装测试；完整后端按固定依赖单独构建，实际平台结果见[验证记录](docs/VALIDATION.md)。
+
+[`tools/build_sdk.py`](docs/SDK_BUILD.md) 用同一套依赖脚本完成默认核心或完整后端的构建、测试、安装与迁移验证，并按内容身份复用依赖：
+
+```sh
+python3 tools/build_sdk.py materials --check /path/to/materials
+python3 tools/build_sdk.py build --config full --materials /path/to/materials \
+  --cache /tmp/ooa-sdk/cache --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install
+```
 
 可选后端的准备步骤见 [FFmpeg](third_party/ffmpeg/README.md)、[KISS FFT](third_party/kissfft/README.md)、[libear](third_party/libear/README.md) 和 [ETSI 表数据](third_party/etsi/README.md)。给定本地构建与提取目录后，CMake 同时启用对应目标和具名验证项：
 
