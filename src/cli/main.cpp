@@ -51,7 +51,7 @@ void usage() {
                  "ooa inspect INPUT [--stream N] [--programme N | --presentation ID] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa decode INPUT [--stream N] [--programme N] (--base | --scene) --output FILE.wav [--overwrite]\n"
                  "ooa render INPUT [--stream N] [--programme N | --presentation ID] "
-                 "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2,7.1.4,binaural} "
+                 "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2,7.1.4,9.1.6,binaural} "
                  "[--base | --native-profile {s420-s448-v2,ooa-room-v1,ooa-isf-reference-v1}] "
                  "--output FILE.wav [--overwrite]\n"
                  "--stream N selects the container stream by index.\n"
@@ -60,8 +60,8 @@ void usage() {
                  "(default: the first in the stream).\n"
                  "programmes lists the independent programmes observed in the stream's first complete access unit,\n"
                  "or the mix presentations of a raw IAMF file.\n"
-                 "A raw IAMF file (OBUs starting with an IA sequence header) renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4\n"
-                 "or binaural; decode, --base and --native-profile apply to E-AC-3 input.\n";
+                 "A raw IAMF file (OBUs starting with an IA sequence header) renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4,\n"
+                 "9.1.6 or binaural; decode, --base and --native-profile apply to E-AC-3 input.\n";
 }
 Options parse(int argc, char **argv) {
     Options o;
@@ -116,7 +116,8 @@ Options parse(int argc, char **argv) {
     }
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
-    if (render && !targets.contains(o.target) && o.target != "binaural") throw po::error("unknown target layout");
+    if (render && !targets.contains(o.target) && o.target != "binaural" && o.target != "9.1.6")
+        throw po::error("unknown target layout");
     if (vars.count("native-profile")) {
         if (o.base) throw po::error("--native-profile requires native OAMD rendering");
         const auto it = native_profiles.find(vars["native-profile"].as<std::string>());
@@ -661,7 +662,7 @@ int run_iamf(const Options &options) {
     if (options.base || options.native_profile) throw po::error("--base and --native-profile apply to E-AC-3 input");
 #ifdef OOA_CLI_IAMF
     if (options.command == "render" && !iamf_target(options.target))
-        throw po::error("IAMF renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4 or binaural");
+        throw po::error("IAMF renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4, 9.1.6 or binaural");
     const IamfRequest request{options.command, options.input, options.output, options.target, options.presentation,
                               options.overwrite};
     if (options.command == "tracks")
@@ -687,7 +688,8 @@ int main(int argc, char **argv) {
         auto options = parse(argc, argv);
         if (!options.input.empty() && is_iamf(options.input)) return run_iamf(options);
         if (options.presentation) throw po::error("--presentation selects a mix presentation of an IAMF file");
-        if (options.target == "binaural") throw po::error("binaural rendering applies to IAMF input");
+        if (options.target == "binaural" || options.target == "9.1.6")
+            throw po::error(options.target + " rendering applies to IAMF input");
         if (options.command == "tracks") {
             tracks(options.input);
             return 0;

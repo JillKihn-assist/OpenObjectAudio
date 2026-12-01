@@ -21,6 +21,11 @@ enum class OarTarget : std::uint8_t {
     surround_5_1_4, // 5.1 then Ltf, Rtf, Ltb, Rtb
     surround_7_1_4, // 7.1 then Ltf, Rtf, Ltb, Rtb
     binaural,       // left ear, right ear
+    // 16 outputs, liboar's order (BS.2051 system H subset): Lw, Rw, C, LFE,
+    // Lrs, Rrs, L, R, Lss, Rss, Ltf, Rtf, Ltb, Rtb, Lts, Rts. The +-60 degree
+    // pair, which liboar and BS.2051 call front left/right, has the wide
+    // roles; the +-30 degree pair the front left/right roles.
+    surround_9_1_6,
 };
 
 enum class OarStatus : std::uint8_t { ok, invalid_argument, unsupported, renderer_failure, invalid_state };

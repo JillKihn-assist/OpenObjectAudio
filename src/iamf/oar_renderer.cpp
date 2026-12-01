@@ -64,6 +64,16 @@ Layout layout(OarTarget target) {
                                     speaker("U+135", R::top_rear_left, 135, 30), speaker("U-135", R::top_rear_right, -135, 30)})};
     case OarTarget::binaural:
         return {ck_oar_layout_binaural, {{"left_ear", std::nullopt}, {"right_ear", std::nullopt}}};
+    case OarTarget::surround_9_1_6:
+        // Directions are liboar's own for these channels (layout.c), upper layer at 30 degrees.
+        return {ck_oar_layout_916,
+                {speaker("M+060", R::wide_left, 60), speaker("M-060", R::wide_right, -60), speaker("M+000", R::centre, 0),
+                 lfe(), speaker("M+135", R::rear_left, 135), speaker("M-135", R::rear_right, -135),
+                 speaker("M+030", R::front_left, 30), speaker("M-030", R::front_right, -30),
+                 speaker("M+090", R::side_left, 90), speaker("M-090", R::side_right, -90),
+                 speaker("U+045", R::top_front_left, 45, 30), speaker("U-045", R::top_front_right, -45, 30),
+                 speaker("U+135", R::top_rear_left, 135, 30), speaker("U-135", R::top_rear_right, -135, 30),
+                 speaker("U+090", R::top_side_left, 90, 30), speaker("U-090", R::top_side_right, -90, 30)}};
     }
     return {ck_oar_layout_none, {}};
 }

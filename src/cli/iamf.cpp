@@ -17,7 +17,8 @@ using namespace ooa;
 namespace {
 const std::map<std::string, OarTarget> targets{{"2.0", OarTarget::stereo},          {"5.1", OarTarget::surround_5_1},
                                                {"7.1", OarTarget::surround_7_1},    {"5.1.4", OarTarget::surround_5_1_4},
-                                               {"7.1.4", OarTarget::surround_7_1_4}, {"binaural", OarTarget::binaural}};
+                                               {"7.1.4", OarTarget::surround_7_1_4}, {"9.1.6", OarTarget::surround_9_1_6},
+                                               {"binaural", OarTarget::binaural}};
 constexpr std::size_t chunk_bytes = 1 << 20;
 
 const char *name(IamfElementType type) {
