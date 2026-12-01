@@ -86,6 +86,64 @@
         "reference-render"
       ],
       "derivation": "rendered by iamf-tools for mix presentation 42, sub-mix 0, layout 1 (sound system D, 5.1.4), 16-bit PCM"
+    },
+    {
+      "id": "test_000809",
+      "path": "test_000809.iamf",
+      "source": "https://raw.githubusercontent.com/AOMediaCodec/libiamf/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000809.iamf",
+      "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+      "terms": "libiamf repository LICENSE (BSD 3-Clause Clear) and PATENTS (Alliance for Open Media Patent License 1.0) at 63cafdd9b2d7bdba08cfeec2f008718198d7362e; the matching .textproto carries the same notice",
+      "redistribution": "permitted",
+      "size_bytes": 8670088,
+      "sha256": "a63252a60affaa76d25a4d8e8d9d595b6cd20f336067be70bd97b37beac3cafc",
+      "purposes": [
+        "iamf-raw-input",
+        "object-positions"
+      ],
+      "derivation": "IA sequence encoded by iamf-tools from test_000809.textproto: Base-Advanced profile, nine LPCM object elements (300-308) of two objects each, dual polar positions at their defaults, -3 dB element mix gains, in mix presentation 42"
+    },
+    {
+      "id": "test_000809_p42_9_1_6",
+      "path": "test_000809_rendered_id_42_sub_mix_0_layout_1.wav",
+      "source": "https://raw.githubusercontent.com/AOMediaCodec/libiamf/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000809_rendered_id_42_sub_mix_0_layout_1.wav",
+      "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+      "terms": "libiamf repository LICENSE (BSD 3-Clause Clear) and PATENTS (Alliance for Open Media Patent License 1.0) at 63cafdd9b2d7bdba08cfeec2f008718198d7362e; the matching .textproto carries the same notice",
+      "redistribution": "permitted",
+      "size_bytes": 7680044,
+      "sha256": "fd3e4da2466a3c1ed35949a25068c3a1f12f1d4bc995e4fbdb80a06f2b3c1d1a",
+      "purposes": [
+        "reference-render"
+      ],
+      "derivation": "rendered by iamf-tools for mix presentation 42, sub-mix 0, layout 1 (sound system 13, 9.1.6), 16-bit PCM; samples beyond full scale are clipped"
+    },
+    {
+      "id": "test_000822",
+      "path": "test_000822.iamf",
+      "source": "https://raw.githubusercontent.com/AOMediaCodec/libiamf/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000822.iamf",
+      "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+      "terms": "libiamf repository LICENSE (BSD 3-Clause Clear) and PATENTS (Alliance for Open Media Patent License 1.0) at 63cafdd9b2d7bdba08cfeec2f008718198d7362e; the matching .textproto carries the same notice",
+      "redistribution": "permitted",
+      "size_bytes": 1445460,
+      "sha256": "d3b89534c400191acd3a79e2413658f1decf5c165dd345de3dd56ccc1a5764b9",
+      "purposes": [
+        "iamf-raw-input",
+        "object-positions"
+      ],
+      "derivation": "IA sequence encoded by iamf-tools from test_000822.textproto: Base-Advanced profile, LPCM mono Cart8 and dual Cart8 object elements (300, 301) at their default positions in mix presentation 42"
+    },
+    {
+      "id": "test_000822_p42_9_1_6",
+      "path": "test_000822_rendered_id_42_sub_mix_0_layout_1.wav",
+      "source": "https://raw.githubusercontent.com/AOMediaCodec/libiamf/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000822_rendered_id_42_sub_mix_0_layout_1.wav",
+      "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+      "terms": "libiamf repository LICENSE (BSD 3-Clause Clear) and PATENTS (Alliance for Open Media Patent License 1.0) at 63cafdd9b2d7bdba08cfeec2f008718198d7362e; the matching .textproto carries the same notice",
+      "redistribution": "permitted",
+      "size_bytes": 7680044,
+      "sha256": "578adcf4575e6438627ebc68e36f30e37d3fa170b7f62a1ef493524efa72f1c9",
+      "purposes": [
+        "reference-render"
+      ],
+      "derivation": "rendered by iamf-tools for mix presentation 42, sub-mix 0, layout 1 (sound system 13, 9.1.6), 16-bit PCM"
     }
   ]
 }

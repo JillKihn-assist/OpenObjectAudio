@@ -135,10 +135,11 @@ jobs:
           python3 - "$RUNNER_TEMP/iamf-verify.json" <<'EOF'
           import json, sys
           report = json.load(open(sys.argv[1]))
-          print("case | max abs error | rms error | bit exact")
+          print("case | max abs error | rms error | bit exact | output samples limited to the clipped reference")
           for case in report["cases"]:
               pcm = case["segments"][0]["pcm"]
-              print(f'{case["id"]} | {pcm["max_abs_error"]:.3g} | {pcm["rms_error"]:.3g} | {pcm["bit_exact"]}')
+              print(f'{case["id"]} | {pcm["max_abs_error"]:.3g} | {pcm["rms_error"]:.3g} | {pcm["bit_exact"]}'
+                    f' | {pcm.get("saturated_actual", "-")}')
           EOF
           python3 - "$cli" "$corpus" "$RUNNER_TEMP" <<'EOF'
           import json, subprocess, sys
