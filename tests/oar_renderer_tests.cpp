@@ -12,6 +12,7 @@
 #include <iostream>
 #include <numbers>
 #include <stdexcept>
+#include <span>
 #include <string>
 
 using namespace ooa;
@@ -105,8 +106,10 @@ Planes render(OarRenderer& r, const std::vector<IamfFrame>& frames) {
 }
 
 double energy(const std::vector<float>& x, std::size_t from = 0, std::size_t to = SIZE_MAX) {
+    // Bounded by the vector before the loop, so GCC sees no index past its end.
+    const std::size_t end = std::min(to, x.size()), begin = std::min(from, end);
     double e = 0;
-    for (std::size_t i = from; i < std::min(to, x.size()); ++i) e += double(x[i]) * x[i];
+    for (const float v : std::span(x).subspan(begin, end - begin)) e += double(v) * v;
     return e;
 }
 
