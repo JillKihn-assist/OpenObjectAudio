@@ -109,10 +109,14 @@ class FloatWave:
                 tag = PCM
             else:
                 raise WaveError("extensible WAVE subformat is neither IEEE float nor PCM")
+        # The range an integer file can hold, as the float32 values read() returns.
+        self.full_scale = None
         if tag == IEEE_FLOAT and bits == 32:
             self.sample_format = "float32"
         elif tag == PCM and bits in (16, 24, 32):
             self.sample_format = f"s{bits}"
+            step = 2.0 ** (bits - 1)
+            self.full_scale = (-1.0, array.array("f", [(step - 1) / step])[0])
         else:
             raise WaveError(f"WAVE format tag {tag} with {bits}-bit samples is not float32 or 16/24/32-bit PCM")
         self.sample_bytes = bits // 8
@@ -186,10 +190,14 @@ class ChannelStats:
         self.first_difference = None
         self.nonfinite_actual = 0
         self.nonfinite_reference = 0
+        self.saturated = 0
 
 
-def compare_pcm(actual: FloatWave, reference: FloatWave, mode: str) -> dict:
-    """Compares the overlapping frames sample by sample in the original channel order."""
+def compare_pcm(actual: FloatWave, reference: FloatWave, mode: str,
+                saturate: tuple[float, float] | None = None) -> dict:
+    """Compares the overlapping frames sample by sample in the original channel order.
+    With saturate, output samples beyond that range are first limited to it, as
+    writing them to the reference's integer format would; they are counted."""
     channels = min(actual.channels, reference.channels)
     stats = [ChannelStats() for _ in range(channels)]
     frame = 0
@@ -228,6 +236,13 @@ def compare_pcm(actual: FloatWave, reference: FloatWave, mode: str) -> dict:
                     stat.nonfinite_reference += 1
                 if same:
                     continue
+                if saturate is not None:
+                    if a > saturate[1]:
+                        a = saturate[1]
+                        stat.saturated += 1
+                    elif a < saturate[0]:
+                        a = saturate[0]
+                        stat.saturated += 1
                 error = abs(a - r)
                 if error != error:  # NaN on either side counts as an unbounded difference.
                     error = math.inf
@@ -250,12 +265,18 @@ def compare_pcm(actual: FloatWave, reference: FloatWave, mode: str) -> dict:
                             "first_difference_frame": stat.first_difference,
                             "nonfinite_actual": stat.nonfinite_actual,
                             "nonfinite_reference": stat.nonfinite_reference})
+        if saturate is not None:
+            per_channel[-1]["saturated_actual"] = stat.saturated
     # Identical means the same shape and the same bytes; two empty segments of one shape are identical.
     identical = exact_bytes and actual.channels == reference.channels and actual.frames == reference.frames
-    return {"mode": mode, "compared_frames": frame, "bit_exact": identical,
-            "max_abs_error": max((c["max_abs_error"] for c in per_channel), default=0.0),
-            "rms_error": max((c["rms_error"] for c in per_channel), default=0.0),
-            "per_channel": per_channel}
+    result = {"mode": mode, "compared_frames": frame, "bit_exact": identical,
+              "max_abs_error": max((c["max_abs_error"] for c in per_channel), default=0.0),
+              "rms_error": max((c["rms_error"] for c in per_channel), default=0.0),
+              "per_channel": per_channel}
+    if saturate is not None:
+        result["saturated_to"] = list(saturate)
+        result["saturated_actual"] = sum(stat.saturated for stat in stats)
+    return result
 
 
 def json_number(value):
@@ -379,6 +400,10 @@ def validate(document: object) -> list[dict]:
                 require(all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
                             for v in limits),
                         f"{name}: tolerance comparison needs explicit finite max_abs_error and rms_error")
+            saturates = pcm.get("reference_saturates", False)
+            require(type(saturates) is bool, f"{name}: reference_saturates must be true or false")
+            require(not saturates or pcm["mode"] == "tolerance",
+                    f"{name}: reference_saturates applies to tolerance comparisons")
         for check in case.get("metadata", []):
             require(isinstance(check, dict) and isinstance(check.get("type"), str)
                     and isinstance(check.get("path"), str) and "equals" in check,
@@ -474,7 +499,14 @@ def check_segment(expected: dict, produced: dict | None, directory: Path, pinned
                     named = layouts[side]["speakers"]
                     if named is not None and named != expected["speakers"][:len(named)]:
                         failures.append(failure)
-            pcm = compare_pcm(actual, reference, expected["pcm"]["mode"])
+            # A reference stored as integer PCM cannot hold values beyond full scale. When
+            # the manifest says it was clipped there, the output is limited the same way.
+            saturate = None
+            if expected["pcm"].get("reference_saturates"):
+                saturate = reference.full_scale
+                if saturate is None:
+                    failures.append("saturation_needs_integer_reference")
+            pcm = compare_pcm(actual, reference, expected["pcm"]["mode"], saturate)
     except WaveError as error:
         failures.append("invalid_wave")
         result["detail"] = str(error)
