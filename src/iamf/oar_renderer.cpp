@@ -4,11 +4,14 @@
 extern "C" {
 #include <oar.h>
 }
+#include <absl/base/log_severity.h>
+#include <absl/log/globals.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <map>
+#include <mutex>
 #include <numbers>
 #include <set>
 #include <string>
@@ -84,6 +87,14 @@ constexpr std::uint32_t binaural_rate = 48000, binaural_min_block = 32, binaural
 std::uint32_t filter_length(std::uint32_t profile) { return profile == 1 ? 256 : 8192; }
 
 constexpr double degrees = 180.0 / std::numbers::pi;
+
+// liboar's binaural renderer logs every element it adds through Abseil at
+// INFO level; the host's stderr is not the place for that. Warnings and errors
+// still reach it.
+void quiet_backend_logs() {
+    static std::once_flag once;
+    std::call_once(once, [] { absl::SetMinLogLevel(absl::LogSeverityAtLeast::kWarning); });
+}
 
 std::array<double, 3> unit_vector(double azimuth, double elevation) {
     const double t = azimuth / degrees, p = elevation / degrees;
@@ -327,6 +338,7 @@ OarRenderer::~OarRenderer() = default;
 
 std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config,
                                                  std::span<const IamfElementInfo> elements, OarDiagnostic& diagnostic) {
+    quiet_backend_logs();
     auto state = std::make_unique<State>();
     state->config = config;
     state->elements.assign(elements.begin(), elements.end());
