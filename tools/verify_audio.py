@@ -19,9 +19,11 @@ import corpus_manifest  # noqa: E402  (shared provenance checks)
 TOOL_VERSION = "1"
 SCHEMA_VERSION = 1
 CHUNK_FRAMES = 1 << 15
+PCM = 1
 IEEE_FLOAT = 3
 EXTENSIBLE = 0xFFFE
 FLOAT_SUBFORMAT = bytes.fromhex("0300000000001000800000aa00389b71")
+PCM_SUBFORMAT = bytes.fromhex("0100000000001000800000aa00389b71")
 REFERENCE_KINDS = ("regression", "independent")
 # WAVE_FORMAT_EXTENSIBLE channel-mask bits and the speaker names the ooa CLI reports for
 # those positions. Channels take the set bits in increasing order.
@@ -45,7 +47,9 @@ def sha256(path: Path) -> str:
 
 
 class FloatWave:
-    """Streams interleaved IEEE float32 samples from a RIFF or RF64 WAVE file."""
+    """Streams interleaved samples as float32 from a RIFF or RF64 WAVE file holding
+    IEEE float32 or 16-, 24- or 32-bit integer PCM. Integer samples become
+    value / 2^(bits-1), so a float equal to that value compares exactly."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -99,24 +103,46 @@ class FloatWave:
             if len(fmt) < 40:
                 raise WaveError("truncated WAVE_FORMAT_EXTENSIBLE header")
             self.channel_mask = int.from_bytes(fmt[20:24], "little")
-            if fmt[24:40] != FLOAT_SUBFORMAT:
-                raise WaveError("extensible WAVE subformat is not IEEE float")
-        elif tag != IEEE_FLOAT:
-            raise WaveError(f"WAVE format tag {tag} is not IEEE float")
-        if bits != 32 or self.channels < 1 or block_align != 4 * self.channels:
-            raise WaveError("only interleaved float32 WAVE files are supported")
+            if fmt[24:40] == FLOAT_SUBFORMAT:
+                tag = IEEE_FLOAT
+            elif fmt[24:40] == PCM_SUBFORMAT:
+                tag = PCM
+            else:
+                raise WaveError("extensible WAVE subformat is neither IEEE float nor PCM")
+        if tag == IEEE_FLOAT and bits == 32:
+            self.sample_format = "float32"
+        elif tag == PCM and bits in (16, 24, 32):
+            self.sample_format = f"s{bits}"
+        else:
+            raise WaveError(f"WAVE format tag {tag} with {bits}-bit samples is not float32 or 16/24/32-bit PCM")
+        self.sample_bytes = bits // 8
+        if self.channels < 1 or block_align != self.sample_bytes * self.channels:
+            raise WaveError("only interleaved WAVE files are supported")
         if self.data_bytes % block_align:
             raise WaveError("data chunk ends inside a sample frame")
         self.frames = self.data_bytes // block_align
         self.remaining = self.data_bytes
 
     def read(self, frames: int) -> bytes:
-        count = min(self.remaining, frames * 4 * self.channels)
+        """Up to frames frames as little-endian float32 bytes."""
+        count = min(self.remaining, frames * self.sample_bytes * self.channels)
         data = self.file.read(count)
         if len(data) != count:
             raise WaveError("data chunk is shorter than its declared size")
         self.remaining -= count
-        return data
+        if self.sample_format == "float32":
+            return data
+        if self.sample_bytes == 3:
+            data = b"".join(b"\0" + data[i:i + 3] for i in range(0, len(data), 3))
+        integers = array.array("h" if self.sample_bytes == 2 else "i")
+        integers.frombytes(data)
+        if sys.byteorder != "little":
+            integers.byteswap()
+        scale = 1.0 / (32768.0 if self.sample_bytes == 2 else 2147483648.0)
+        values = array.array("f", (v * scale for v in integers))
+        if sys.byteorder != "little":
+            values.byteswap()
+        return values.tobytes()
 
     def close(self) -> None:
         self.file.close()
@@ -340,8 +366,9 @@ def validate(document: object) -> list[dict]:
                                            and all(type(v) is kind for v in values)),
                         f"{name}: segment {label} must be a nonempty array")
             reference = segment.get("reference")
-            require(isinstance(reference, dict) and isinstance(reference.get("wav"), str),
-                    f"{name}: segment reference.wav must be a path")
+            require(isinstance(reference, dict) and
+                    (isinstance(reference.get("wav"), str) != isinstance(reference.get("asset"), str)),
+                    f"{name}: segment reference must name exactly one of wav (a path) or asset (a corpus id)")
             require(reference.get("kind") in REFERENCE_KINDS,
                     f"{name}: reference kind must be one of {', '.join(REFERENCE_KINDS)}")
             pcm = segment.get("pcm")
@@ -366,10 +393,17 @@ def local_file(base: Path, relative: str) -> Path:
     return path if path.is_absolute() else base / path
 
 
-def pin_reference(segment: dict, base: Path, work: Path) -> dict:
+def pin_reference(segment: dict, base: Path, work: Path, assets: dict) -> dict:
     """Fixes a reference's identity before the CLI runs. It must already exist and
-    must lie outside the work directory, where this run writes its outputs."""
-    path = local_file(base, segment["reference"]["wav"]).resolve()
+    must lie outside the work directory, where this run writes its outputs. A
+    reference named by corpus asset was checked against the corpus manifest."""
+    reference = segment["reference"]
+    if "asset" in reference:
+        if reference["asset"] not in assets:
+            raise ManifestError(f"unknown corpus asset {reference['asset']}")
+        path = assets[reference["asset"]].resolve()
+    else:
+        path = local_file(base, reference["wav"]).resolve()
     if path.is_relative_to(work.resolve()):
         return {"path": path, "failure": "reference_inside_work"}
     if not path.is_file():
@@ -379,8 +413,8 @@ def pin_reference(segment: dict, base: Path, work: Path) -> dict:
 
 def check_segment(expected: dict, produced: dict | None, directory: Path, pinned: dict) -> dict:
     result = {"file": produced.get("file") if produced else None,
-              "reference": {"kind": expected["reference"]["kind"], "wav": expected["reference"]["wav"],
-                            "pinned_sha256": pinned["sha256"]},
+              "reference": {"kind": expected["reference"]["kind"], "wav": expected["reference"].get("wav"),
+                            "asset": expected["reference"].get("asset"), "pinned_sha256": pinned["sha256"]},
               "failures": []}
     failures = result["failures"]
     if produced is None:
@@ -417,6 +451,7 @@ def check_segment(expected: dict, produced: dict | None, directory: Path, pinned
             result["sample_rate"] = {"expected": expected["sample_rate"], "actual": actual.sample_rate,
                                      "reference": reference.sample_rate, "sidecar": produced.get("rate")}
             result["channels"] = {"expected": declared, "actual": actual.channels, "reference": reference.channels}
+            result["sample_format"] = {"actual": actual.sample_format, "reference": reference.sample_format}
             result["samples"] = {"expected": expected["samples"], "actual": actual.frames,
                                  "reference": reference.frames, "sidecar": produced.get("end_samples")}
             if actual.sample_rate != expected["sample_rate"] or reference.sample_rate != expected["sample_rate"]:
@@ -484,7 +519,7 @@ def run_case(case: dict, command_prefix: list[str], base: Path, work: Path, asse
     else:
         result["failures"].append("missing_input")
     # References are pinned before the run, so this run's outputs can never serve as one.
-    pinned = [pin_reference(segment, base, work) for segment in case["segments"]]
+    pinned = [pin_reference(segment, base, work, assets) for segment in case["segments"]]
     problems = [{"segment": index, "reference": str(p["path"]), "failure": p["failure"]}
                 for index, p in enumerate(pinned) if "failure" in p]
     if problems:
@@ -535,14 +570,14 @@ def run_case(case: dict, command_prefix: list[str], base: Path, work: Path, asse
     return result
 
 
-def corpus_assets(document: dict, base: Path) -> tuple[dict, dict | None]:
+def corpus_assets(document: dict, base: Path, root_override: Path | None = None) -> tuple[dict, dict | None]:
     corpus = document.get("corpus")
     if corpus is None:
         return {}, None
     require(isinstance(corpus, dict) and isinstance(corpus.get("manifest"), str) and isinstance(corpus.get("root"), str),
             "corpus must name manifest and root paths")
     manifest_path = local_file(base, corpus["manifest"])
-    root = local_file(base, corpus["root"])
+    root = root_override or local_file(base, corpus["root"])
     provenance = json.loads(manifest_path.read_text(encoding="utf-8"))
     try:
         report = corpus_manifest.verify(provenance, root)
@@ -570,7 +605,8 @@ def build_identity(command_prefix: list[str]) -> dict:
     return identity
 
 
-def run(manifest_path: Path, command_prefix: list[str], work: Path, cases: list[str] | None = None) -> dict:
+def run(manifest_path: Path, command_prefix: list[str], work: Path, cases: list[str] | None = None,
+        corpus_root: Path | None = None) -> dict:
     document = json.loads(manifest_path.read_text(encoding="utf-8"))
     selected = validate(document)
     if cases:
@@ -581,7 +617,7 @@ def run(manifest_path: Path, command_prefix: list[str], work: Path, cases: list[
     if work.exists() and any(work.iterdir()):
         raise ManifestError(f"work directory must be empty or absent: {work}")
     work.mkdir(parents=True, exist_ok=True)
-    assets, corpus = corpus_assets(document, base)
+    assets, corpus = corpus_assets(document, base, corpus_root)
     report = {"tool": "verify_audio", "tool_version": TOOL_VERSION, "schema_version": SCHEMA_VERSION,
               "manifest": {"path": str(manifest_path), "sha256": sha256(manifest_path)},
               "build": build_identity(command_prefix), "corpus": corpus,
@@ -606,9 +642,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--work", type=Path, required=True, help="empty or new directory for case outputs")
     parser.add_argument("--report", type=Path, help="write the JSON report here instead of stdout")
     parser.add_argument("--case", action="append", help="run only the named case (repeatable)")
+    parser.add_argument("--corpus-root", type=Path, help="corpus directory, instead of the manifest's corpus.root")
     args = parser.parse_args(argv)
     try:
-        report = run(args.manifest, [str(args.cli.resolve())], args.work.resolve(), args.case)
+        report = run(args.manifest, [str(args.cli.resolve())], args.work.resolve(), args.case,
+                     args.corpus_root.resolve() if args.corpus_root else None)
     except (ManifestError, OSError, UnicodeError, json.JSONDecodeError) as error:
         print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False), file=sys.stderr)
         return 2

@@ -76,6 +76,19 @@ def write_wave(path, rate, planes, *, extensible=False, mask=0):
     path.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
 
 
+def write_pcm_wave(path, rate, planes, bits, *, extensible=False):
+    """Integer PCM; planes hold integers of the given width."""
+    frames, channels, width = len(planes[0]), len(planes), bits // 8
+    data = b"".join(planes[c][i].to_bytes(width, "little", signed=True) for i in range(frames) for c in range(channels))
+    if extensible:
+        fmt = struct.pack("<HHIIHHHHI", 0xFFFE, channels, rate, rate * width * channels, width * channels, bits, 22, bits, 0)
+        fmt += verify_audio.PCM_SUBFORMAT
+    else:
+        fmt = struct.pack("<HHIIHH", 1, channels, rate, rate * width * channels, width * channels, bits)
+    body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", len(data)) + data
+    path.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+
+
 def tone(channel, frames, rate=48000):
     """Distinct frequency and polarity per channel so that swaps and shifts change samples."""
     frequency = 220.0 * (channel + 1) + 37.0
@@ -329,15 +342,78 @@ class VerifierTests(unittest.TestCase):
             with self.subTest(case=case), self.assertRaises(verify_audio.ManifestError):
                 self.verify(case)
 
-    def test_streaming_reader_rejects_non_float_and_odd_lengths(self):
-        pcm16 = self.root / "pcm16.wav"
-        fmt = struct.pack("<HHIIHH", 1, 1, 48000, 96000, 2, 16)
+    def test_streaming_reader_rejects_other_formats_and_odd_lengths(self):
+        pcm8 = self.root / "pcm8.wav"
+        fmt = struct.pack("<HHIIHH", 1, 1, 48000, 48000, 1, 8)
         body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", 2) + b"\0\0"
-        pcm16.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+        pcm8.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
         with self.assertRaises(verify_audio.WaveError):
-            verify_audio.FloatWave(pcm16)
-        report = self.verify(self.case(self.scenario(), reference=pcm16))
+            verify_audio.FloatWave(pcm8)
+        report = self.verify(self.case(self.scenario(), reference=pcm8))
         self.assertEqual(self.failures(report), {"invalid_wave"})
+        odd = self.root / "odd.wav"
+        fmt = struct.pack("<HHIIHH", 1, 2, 48000, 192000, 4, 16)
+        body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", 6) + bytes(6)
+        odd.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+        with self.assertRaises(verify_audio.WaveError):
+            verify_audio.FloatWave(odd)
+
+    def test_integer_pcm_references_compare_as_scaled_floats(self):
+        # 16-bit samples of the tones; outputs that carry exactly value / 32768 match bit for bit.
+        quantized = [[max(-32768, min(32767, round(v * 32768))) for v in plane] for plane in self.planes]
+        exact = [[v / 32768.0 for v in plane] for plane in quantized]
+        references = {}
+        for bits, extensible in ((16, False), (24, True), (32, False)):
+            path = self.root / f"s{bits}.wav"
+            write_pcm_wave(path, 48000, [[v << (bits - 16) for v in plane] for plane in quantized], bits,
+                           extensible=extensible)
+            references[bits] = path
+            with verify_audio.FloatWave(path) as wave:
+                self.assertEqual((wave.sample_format, wave.frames, wave.channels), (f"s{bits}", self.frames, 6))
+            report = self.verify(self.case(self.scenario(exact), reference=path))
+            self.assertTrue(report["ok"], report)
+            segment = report["cases"][0]["segments"][0]
+            self.assertTrue(segment["pcm"]["bit_exact"])
+            self.assertEqual(segment["sample_format"], {"actual": "float32", "reference": f"s{bits}"})
+        # The unquantized tones differ from the 16-bit reference by at most half a step.
+        report = self.verify(self.case(self.scenario(), reference=references[16]))
+        self.assertEqual(self.failures(report), {"pcm_not_exact"})
+        report = self.verify(self.case(self.scenario(), mode="tolerance", reference=references[16],
+                                       max_abs_error=0.5 / 32768 + 1e-9, rms_error=0.5 / 32768))
+        self.assertTrue(report["ok"], report)
+
+    def test_references_named_by_corpus_asset(self):
+        corpus = self.root / "corpus"
+        corpus.mkdir()
+        reference = corpus / "tones.wav"
+        write_wave(reference, 48000, self.planes)
+        size, digest = verify_audio.corpus_manifest.fingerprint(reference)
+        (self.root / "corpus.json").write_text(json.dumps({"schema_version": 1, "assets": [{
+            "id": "tones", "path": "tones.wav", "source": "authored", "license": "CC0-1.0", "terms": "test",
+            "redistribution": "permitted", "size_bytes": size, "sha256": digest, "purposes": ["reference"]}]}))
+        case = self.case(self.scenario())
+        case["segments"][0]["reference"] = {"kind": "independent", "asset": "tones"}
+
+        def verify(corpus_root, *cases):
+            self.runs += 1
+            manifest = self.root / f"manifest-{self.runs}.json"
+            manifest.write_text(json.dumps({"schema_version": 1, "corpus": {"manifest": "corpus.json", "root": "absent"},
+                                            "cases": list(cases)}))
+            return verify_audio.run(manifest, [sys.executable, str(self.fake)], self.root / f"work-{self.runs}",
+                                    corpus_root=corpus_root)
+
+        report = verify(corpus, case)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["cases"][0]["segments"][0]["reference"]["asset"], "tones")
+        with self.assertRaises(verify_audio.ManifestError):
+            verify(corpus, {**case, "segments": [{**case["segments"][0], "reference": {"kind": "independent",
+                                                                                         "asset": "other"}}]})
+        with self.assertRaises(verify_audio.ManifestError):
+            verify(corpus, {**case, "segments": [{**case["segments"][0], "reference": {
+                "kind": "independent", "asset": "tones", "wav": str(reference)}}]})
+        # A reference whose bytes no longer match the corpus manifest fails the corpus check.
+        reference.write_bytes(reference.read_bytes()[:-4] + b"\0\0\0\0")
+        self.assertFalse(verify(corpus, case)["ok"])
 
 
 class RealCliTests(unittest.TestCase):
