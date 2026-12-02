@@ -137,7 +137,7 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 
 ## 命令行
 
-完整配置的 CLI 读取原始 IAMF 文件：`programmes` 列出全部 mix presentation，`inspect` 输出描述符与所选 presentation 每个时间单元的参数，`render --presentation ID --target {2.0,5.1,7.1,5.1.4,7.1.4,binaural}` 经 OAR 渲染输出 WAVE 与 sidecar，命令与字段见[宿主接口](../HOST_API.md#iamf-原始文件)。导出每帧的有效样本，被裁剪的输入样本先置零再渲染，最后一个有效样本之后写出渲染器声明的尾部。
+完整配置的 CLI 读取原始 IAMF 文件：`programmes` 列出全部 mix presentation，`inspect` 输出描述符与所选 presentation 每个时间单元的参数，`render --presentation ID --target {2.0,5.1,7.1,5.1.4,7.1.4,9.1.6,binaural}` 经 OAR 渲染输出 WAVE 与 sidecar，命令与字段见[宿主接口](../HOST_API.md#iamf-原始文件)。导出每帧的有效样本，被裁剪的输入样本先置零再渲染，最后一个有效样本之后写出渲染器声明的尾部。
 
 `ooa.cli` 以自写的两节目文件验证：两个 mix presentation 共用对象元素 10 与立体声元素 20，presentation 1 在第 3 个单元把对象从 +30° 移到 +110°（参数更新），presentation 2 只含对象、位置取定义的缺省值 −30°，最后一个单元裁去 80 个样本。测试核对目录与 inspect 各行、两个 presentation 的 5.1 输出逐样本等于各自预期（对象与床落在各自扬声器，参数更新后对象转到左环绕）、9.1.6 输出的 16 路身份（对象与床落在 ±30° 一对，+110° 的对象在侧左与后左之间保持功率，其余输出为零）、导出长度为有效样本数、双耳输出在裁剪后的终点之后带 8191 个样本的尾部，以及不存在的 presentation、对 IAMF 使用 `--programme`、`decode`、`--base`、`--native-profile`、非 OAR 目标或流 1，对 E-AC-3 使用 `--presentation` 或 `binaural` 时的退出码。
 
