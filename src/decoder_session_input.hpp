@@ -19,9 +19,7 @@ struct AccessUnit {
     std::vector<GroupTime> times; // Only explicitly timestamped primary group starts.
 };
 
-// TS 102 366 F.2: at most six one-block time groups, each with eight
-// independent streams of up to nine syncframes of up to 2048 words.
-constexpr std::size_t max_au_bytes = 6 * 8 * 9 * 4096;
+constexpr std::size_t max_au_bytes = eac3_max_access_unit_bytes;
 
 class StreamAssembly {
 public:

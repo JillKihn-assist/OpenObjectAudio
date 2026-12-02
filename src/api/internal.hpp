@@ -97,4 +97,5 @@ ooa_status OOA_CALL frame_issue(const ooa_frame*, uint32_t source, uint32_t inde
 ooa_status OOA_CALL frame_control(const ooa_frame*, uint32_t, ooa_control_view*) noexcept;
 ooa_status OOA_CALL frame_gain(const ooa_frame*, uint32_t, ooa_gain_view*) noexcept;
 ooa_status OOA_CALL renderer_speaker(const ooa_renderer*, uint32_t, ooa_speaker_view*) noexcept;
+ooa_status OOA_CALL access_unit_probe(const ooa_probe_input*, ooa_access_unit_info*) noexcept;
 } // namespace host

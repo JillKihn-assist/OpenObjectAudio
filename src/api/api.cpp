@@ -100,7 +100,8 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          frame_issue,
                          frame_control,
                          frame_gain,
-                         renderer_speaker};
+                         renderer_speaker,
+                         access_unit_probe};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

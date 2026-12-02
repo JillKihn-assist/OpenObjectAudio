@@ -79,6 +79,10 @@ private:
     std::size_t position_{};
 };
 
+// TS 102 366 F.2: at most six one-block time groups, each with eight
+// independent streams of up to nine syncframes of up to 2048 words.
+inline constexpr std::size_t eac3_max_access_unit_bytes = 6 * 8 * 9 * 4096;
+
 struct Eac3ProgrammeInfo {
     Eac3StreamType stream_type{}; // independent, converted_from_ac3 or ac3_core.
     std::uint8_t dependent_substreams{};

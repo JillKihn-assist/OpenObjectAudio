@@ -13,7 +13,7 @@ if(TARGET ooa_eac3_backend AND TARGET ooa_joc_scene_binding)
 endif()
 
 add_library(ooa_api_objects OBJECT
-    src/api/api.cpp src/api/decoder.cpp src/api/frame.cpp src/api/native.cpp src/api/render.cpp)
+    src/api/api.cpp src/api/decoder.cpp src/api/frame.cpp src/api/native.cpp src/api/probe.cpp src/api/render.cpp)
 target_link_libraries(ooa_api_objects PRIVATE ooa)
 target_compile_definitions(ooa_api_objects PRIVATE OOA_BUILD_SHARED OOA_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(ooa_api_objects PROPERTIES CXX_EXTENSIONS OFF)

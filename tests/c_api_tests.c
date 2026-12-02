@@ -511,6 +511,82 @@ static void test_programme_selection(const char* mono, const char* room) {
     }
 }
 
+#if OOA_ABI_MINOR >= 2
+/* ABI 1.2: one unit of an AC-3 core (programme 0) and an E-AC-3 independent
+   substream re-authored as programme 1, twice. Every prefix of the first unit
+   needs more bytes, or is truncated at the end; the unit ends where the next
+   unit's first syncframe header begins, or at the end of the bytes. */
+static void test_access_unit_probe(const char* mono, const char* room) {
+    enum { core_bytes = 128, room_bytes = 432, unit = core_bytes + room_bytes };
+    unsigned char data[2 * unit];
+    read_fixture(mono, data, core_bytes);
+    read_fixture(room, data + core_bytes, room_bytes);
+    data[core_bytes + 2] = (unsigned char)((data[core_bytes + 2] & ~0x38u) | 0x08u);
+    update_eac3_crc(data + core_bytes, room_bytes);
+    memcpy(data + unit, data, unit);
+
+    ooa_probe_input in = INIT(ooa_probe_input);
+    in.bytes = data;
+    in.byte_count = sizeof(data);
+    ooa_access_unit_info info = INIT(ooa_access_unit_info);
+    CHECK(api.access_unit_probe(&in, &info) == OOA_OK && info.written_size == sizeof(info));
+    CHECK(info.byte_count == unit && info.sample_rate == 48000 && info.sample_count == 1536 &&
+          info.syncframe_count == 2 && info.time_groups == 1 && info.programme_count == 2 &&
+          info.dependent_substreams == 0 && info.programmes[0].stream_type == OOA_PROGRAMME_AC3_CORE &&
+          info.programmes[1].stream_type == OOA_PROGRAMME_INDEPENDENT && info.programmes[0].dependent_substreams == 0);
+    for (uint64_t n = 0; n <= unit + 7; ++n) {
+        for (uint32_t at_end = 0; at_end < 2; ++at_end) {
+            in.byte_count = n;
+            in.at_end = at_end;
+            memset(&info, 0, sizeof(info));
+            info.struct_size = sizeof(info);
+            const ooa_status status = api.access_unit_probe(&in, &info);
+            if (n == core_bytes && at_end) /* The stream may end after programme 0's syncframe. */
+                CHECK(status == OOA_OK && info.byte_count == core_bytes && info.programme_count == 1);
+            else if (n == unit && at_end)
+                CHECK(status == OOA_OK && info.byte_count == unit);
+            else if (n == unit + 7)
+                CHECK(status == OOA_OK && info.byte_count == unit);
+            else if (!at_end)
+                CHECK(status == OOA_NEED_INPUT);
+            else
+                CHECK(status == OOA_TRUNCATED && info.error_byte_offset <= n);
+        }
+    }
+    in.at_end = 0;
+    in.byte_count = sizeof(data);
+    /* The next unit starts where the first ended. */
+    in.bytes = data + unit;
+    in.byte_count = unit;
+    in.at_end = 1;
+    CHECK(api.access_unit_probe(&in, &info) == OOA_OK && info.byte_count == unit);
+    /* Bytes that do not start at programme 0, or at a syncword, are not a unit. */
+    in.bytes = data + core_bytes;
+    in.byte_count = room_bytes;
+    CHECK(api.access_unit_probe(&in, &info) == OOA_CORRUPT && info.error_byte_offset == 0);
+    unsigned char bad[unit];
+    memcpy(bad, data, unit);
+    bad[0] ^= 0xff;
+    in.bytes = bad;
+    in.byte_count = unit;
+    CHECK(api.access_unit_probe(&in, &info) == OOA_CORRUPT && info.error_byte_offset == 0);
+    /* An older, shorter output structure keeps its complete prefix. */
+    in.bytes = data;
+    ooa_access_unit_info older;
+    memset(&older, 0xab, sizeof(older));
+    older.struct_size = offsetof(ooa_access_unit_info, programmes);
+    CHECK(api.access_unit_probe(&in, &older) == OOA_OK && older.byte_count == unit &&
+          older.written_size == offsetof(ooa_access_unit_info, programmes) && older.required_size == sizeof(older) &&
+          ((unsigned char*)&older)[offsetof(ooa_access_unit_info, programmes)] == 0xab);
+    in.required_flags = 1;
+    CHECK(api.access_unit_probe(&in, &info) == OOA_UNSUPPORTED);
+    in.required_flags = 0;
+    in.bytes = NULL;
+    CHECK(api.access_unit_probe(&in, &info) == OOA_INVALID_ARGUMENT);
+    CHECK(api.access_unit_probe(NULL, &info) == OOA_INVALID_ARGUMENT);
+}
+#endif
+
 static void layout_case(uint32_t preset, uint32_t channels) {
     ooa_render_config cfg = INIT(ooa_render_config);
     cfg.sample_rate = 48000;
@@ -714,6 +790,9 @@ int main(int argc, char** argv) {
     test_native_isf_pcm(argv[2]);
     test_decoder(argv[1]);
     test_programme_selection(argv[1], argv[2]);
+#if OOA_ABI_MINOR >= 2
+    test_access_unit_probe(argv[1], argv[2]);
+#endif
     test_motion();
     if (supports(OOA_CAP_SCENE_RENDER)) {
         layout_case(OOA_STEREO, 2);

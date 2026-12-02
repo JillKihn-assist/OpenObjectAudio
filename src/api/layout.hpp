@@ -166,7 +166,15 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(renderer_destroy), OOA_FIELD_END(renderer_process), OOA_FIELD_END(renderer_drain),
     OOA_FIELD_END(renderer_reset), OOA_FIELD_END(renderer_diagnostic), OOA_FIELD_END(frame_source),
     OOA_FIELD_END(frame_issue), OOA_FIELD_END(frame_control), OOA_FIELD_END(frame_gain),
-    OOA_FIELD_END(renderer_speaker))
+    OOA_FIELD_END(renderer_speaker), OOA_FIELD_END(access_unit_probe))
+OOA_LAYOUT(ooa_probe_input,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(bytes), OOA_FIELD_END(byte_count),
+    OOA_FIELD_END(at_end), OOA_FIELD_END(reserved))
+OOA_LAYOUT(ooa_access_unit_info,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(byte_count),
+    OOA_FIELD_END(sample_rate), OOA_FIELD_END(sample_count), OOA_FIELD_END(syncframe_count),
+    OOA_FIELD_END(time_groups), OOA_FIELD_END(programme_count), OOA_FIELD_END(dependent_substreams),
+    OOA_FIELD_END(programmes), OOA_FIELD_END(error_byte_offset))
 #undef OOA_LAYOUT
 #undef OOA_FIELD_END
 template<class T> ooa_status input(const T* src, T& value, uint32_t minimum) {

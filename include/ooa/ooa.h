@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 1u
+#define OOA_ABI_MINOR 2u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -523,6 +523,36 @@ typedef struct {
     uint32_t native_profile_known, native_profile;
 } ooa_render_result;
 
+/* ABI 1.2: the access unit at the start of an E-AC-3/AC-3 byte stream, framed
+   as the byte-stream decoder frames it, and the programmes it carries (ETSI TS
+   102 366 F.2). bytes must start at a syncframe of independent substream 0.
+   at_end says that no bytes follow; otherwise the unit is complete only once
+   the next unit's first syncframe header is in bytes. A host lists the
+   programmes of a stream with the first unit and finds where later units
+   start for seeking; nothing is decoded and no state is kept. */
+typedef struct {
+    uint32_t struct_size, required_flags;
+    const uint8_t* bytes;
+    uint64_t byte_count;
+    uint32_t at_end, reserved;
+} ooa_probe_input;
+enum { OOA_PROGRAMME_INDEPENDENT, OOA_PROGRAMME_CONVERTED_FROM_AC3, OOA_PROGRAMME_AC3_CORE };
+/* Programme ID i is presentation_source_id i of ooa_decoder_config. */
+typedef struct {
+    uint32_t stream_type, dependent_substreams;
+} ooa_programme_info;
+/* On OK every field describes the unit. NEED_INPUT asks for more bytes.
+   TRUNCATED, CORRUPT or UNSUPPORTED report the failing syncframe's offset in
+   error_byte_offset (and the end of bytes for an incomplete unit). */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint64_t byte_count;
+    uint32_t sample_rate, sample_count, syncframe_count, time_groups;
+    uint32_t programme_count, dependent_substreams;
+    ooa_programme_info programmes[8];
+    uint64_t error_byte_offset;
+} ooa_access_unit_info;
+
 /* create/receive clear the output handle before validation. Frame getters,
    retain and release may run concurrently while the caller owns a reference.
    pending_config views survive repeated reads and finish until their pending
@@ -562,6 +592,8 @@ typedef struct {
     ooa_status(OOA_CALL* frame_control)(const ooa_frame*, uint32_t, ooa_control_view*);
     ooa_status(OOA_CALL* frame_gain)(const ooa_frame*, uint32_t, ooa_gain_view*);
     ooa_status(OOA_CALL* renderer_speaker)(const ooa_renderer*, uint32_t, ooa_speaker_view*);
+    /* ABI 1.2 */
+    ooa_status(OOA_CALL* access_unit_probe)(const ooa_probe_input*, ooa_access_unit_info*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);
