@@ -110,7 +110,7 @@ MOV/MP4 以完整六块 AU 交付。Matroska、WAVE 适配器复用核心同步�
 
 ### IAMF 原始文件
 
-同时给出 `OOA_OAR_PREFIX` 与 `OOA_IAMF_PREFIX` 构建的 CLI 读取原始 IAMF 文件（以 IA 序列头 OBU 开头的 OBU 序列，按文件头识别，不经 FFmpeg），`capabilities` 的 `iamf` 字段列出编码、采样率与目标；未启用时该字段为 `null`，IAMF 输入报错退出。
+同时给出 `OOA_OAR_PREFIX` 与 `OOA_IAMF_PREFIX` 构建的 CLI 读取原始 IAMF 文件（以 IA 序列头 OBU 开头的 OBU 序列，不经 FFmpeg；识别与 `IamfReader` 共用有界的 OBU 分帧，只读到首个 OBU 的结尾、至多 2 MB，文件在一致的序列头内部结束时按 IAMF 报告截断），`capabilities` 的 `iamf` 字段列出编码、采样率与目标；未启用时该字段为 `null`，IAMF 输入报错退出。
 
 ```sh
 ooa programmes input.iamf
@@ -121,7 +121,7 @@ ooa render input.iamf --presentation 43 --target binaural --output ears.wav
 
 选择语义与 E-AC-3 分开：`--stream` 是容器流（原始 IAMF 只有流 0），`--presentation ID` 是 IAMF 的 `mix_presentation_id`（缺省为码流中第一个 mix presentation），`--programme` 只用于 E-AC-3 独立节目，对 IAMF 输入报参数错误；`--presentation` 用于 E-AC-3 输入同样报参数错误。`decode`、`--base` 与 `--native-profile` 只适用于 E-AC-3。
 
-- `programmes` 与 `tracks` 只读描述符，不解码：`programmes` 每个 mix presentation 一行（`presentation`、按语言的 `annotations`、各 sub-mix 的元素与布局、`renderable` 及不能渲染的原因），编码或布局超出本库范围的 presentation 也会列出。
+- `programmes` 与 `tracks` 只读描述符，不解码：`programmes` 每个 mix presentation 一行（`presentation`、按语言的 `annotations`、各 sub-mix 的元素与布局、`renderable` 及不能渲染的原因），编码或布局超出本库范围的 presentation 也会列出。`renderable` 与读取的结果一致：每个 presentation 先经 `iamf_presentation_support()`，再由只读入描述符 OBU 的 `IamfReader` 配置一次，`render` 对不能渲染的 presentation 以同一原因退出。
 - `inspect` 先输出 `input`、`sequence`（profile 与描述符字节数）、`codec_config`、`audio_element`（类型、编码、子流、声道数、可伸缩层数与布局代码）、`presentation` 各行，再解码所选 presentation，输出 `configuration`（各元素的 IamfElementInfo）与每个时间单元一行 `unit`：字节偏移、起始样本、有效范围、各元素的信号 ID、mix gain 与位置子块（样本区间、块内刻度、动画与数值）、输出 mix gain 以及场景绑定结果。
 - `render` 的目标为 `2.0`、`5.1`、`7.1`、`5.1.4`、`7.1.4` 与 `binaural`，经 [OAR 渲染器](formats/iamf-oar.md#oar-渲染器)输出 float32 WAVE。sidecar 的 `segment` 记录扬声器身份（耳机为 `left_ear`／`right_ear`）、`delay_samples`、`tail_samples` 与位置更新粒度，`unit` 行另含 `render` 与实际写出的切片。导出每帧的有效样本；有效范围之外的输入样本先置零再渲染，不留痕迹；最后一个有效样本之后继续写出 `tail_samples` 个样本的渲染尾部（扬声器目标为 0，双耳为滤波器长度减一）。
 - 所选 presentation 不存在时 stderr 输出 `{"type":"diagnostic","status":"not_found",…}` 并列出码流中的 ID，编码、采样率、层数或 sub-mix 数超出范围时给出对应阶段与原因，退出码为 1；输出文件不发布。
