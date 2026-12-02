@@ -34,7 +34,7 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 | 原生房间 renderer | 默认 S420/S448 v2 与显式 OOA room v1、OOA ISF reference v1 | 共享空间端点和增益过渡。room v1 提供床、动态点的 warp、balance、封顶 trim 与 ISF 整环恒定 trim。ISF reference v1 以固定 5.1.4 参考矩阵实现 ISF 角向控制的工程近似。标准兼容、商业参考和自定义扬声器阵列各有独立验收范围。见[支持矩阵](SUPPORT.md#原生渲染算法) |
 | semantic binding | 原生适配器已实现并验证 | 载体关联、slot/信号、时间和覆盖区间；时间前驱下的有效端点已实现；通用场景转换继续推进 |
 | ADM/BW64 | 实验性 C++ 读取与渲染链路 | 点对象、块内固定 DirectSpeakers、programme、CHNA/pack 关联、精确时间及 seek；更多属性和制作 profile 继续独立验收 |
-| C ABI / `ooa` CLI | 0.2.0 / ABI 1.1 开发预览 | 函数表、会话、原生视图、文件解复用与导出已实现；支持矩阵及稳定宿主验收继续推进 |
+| C ABI / `ooa` CLI | 0.2.0 / ABI 1.2 开发预览 | 函数表、会话、原生视图、文件解复用与导出已实现；支持矩阵及稳定宿主验收继续推进 |
 
 当前载体、节目、算法与布局边界集中记录在[支持矩阵](SUPPORT.md)。所有构建/测试结果以对应版本的命令输出为准；稳定发布按 M6 的各项门槛验收。
 
@@ -168,6 +168,8 @@ CLI 子命令按实际实现逐项提供：
 ## 9. M6：C ABI 1 与首个稳定 profile
 
 **产物**：稳定 C ABI、冻结的 supported profile 清单、可复现源码/二进制包、依赖许可与 notices、完整验证报告、迁移与支持政策。
+
+候选的首个 profile 与按下列门槛逐项整理的证据和缺口见[首个稳定 profile](PROFILE.md)。
 
 **稳定发布门槛**：
 

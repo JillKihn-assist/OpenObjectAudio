@@ -308,7 +308,7 @@ target context 或实际布局变化通过创建新 renderer 生效，decoder �
 
 decoder reset 保留创建时的策略与资源上限，重新应用后端配置，清空所有解码/重构/metadata 历史，并设置调用者提供的新 epoch。epoch 在同一宿主播放会话内唯一，旧值的复用需以所有旧输出均已回收为前提。renderer reset 独立清空自己的 DSP 状态。跨模块的 reset 顺序由宿主负责。
 
-seek 是宿主操作：定位可恢复 AU → 为 decoder/renderer 建立同一新 epoch → 投递 preroll → 保留其 metadata 和滤波贡献 → 只输出目标 sample 后的有效内容。随机访问条件、最小安全 preroll 和 checkpoint 查询属于后续接口。当前 reset 将源样本时钟重新从零起算；有状态 JOC/OAMD 的精确 seek 可从已知起点重放，宿主保留输入 PTS 与源样本映射，并裁去目标前结果。任意 AU 的冷启动精度需单独验证。
+seek 是宿主操作：定位可恢复 AU → 为 decoder/renderer 建立同一新 epoch → 投递 preroll → 保留其 metadata 和滤波贡献 → 只输出目标 sample 后的有效内容。ABI 1.2 的 `access_unit_probe` 给出 E-AC-3 访问单元的边界与节目；预滚动长度由解码器滤波历史与 OAMD 增益斜坡决定，宿主可从帧的更新视图计算，见[宿主接口](HOST_API.md#访问单元seek-与目标切换)。checkpoint 查询属于后续接口。当前 reset 将源样本时钟重新从零起算；有状态 JOC/OAMD 的精确 seek 可从已知起点重放，宿主保留输入 PTS 与源样本映射，并裁去目标前结果。冷启动精度由[最小播放宿主](VALIDATION.md#播放宿主)逐样本测量。
 
 取消采用宿主 generation/epoch 和有界调用：停止提供新输入，当前调用完成后丢弃旧 epoch 结果，再 reset 或销毁。首期在持有同一 session 调用时从其他线程销毁属于调用契约错误；若实测单次调用无法满足响应预算，再引入具有明确内存序和后端边界的取消入口。
 

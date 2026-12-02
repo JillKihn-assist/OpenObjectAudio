@@ -1,6 +1,6 @@
 # OpenObjectAudio 支持范围
 
-库版本 0.2.0，C ABI 1.1，开发预览。范围按输入解码、对象绑定、渲染算法与构建能力分别说明；首个稳定版依照[路线图 M6](ROADMAP.md)验收。
+库版本 0.2.0，C ABI 1.2，开发预览。范围按输入解码、对象绑定、渲染算法与构建能力分别说明；首个稳定版依照[路线图 M6](ROADMAP.md)验收，候选范围与逐项证据见[首个稳定 profile](PROFILE.md)。
 
 ## 载体与节目
 
@@ -53,13 +53,13 @@ IAMF v2.0.0 与 OAR v1.0.0 已完成[格式范围与依赖评估](formats/iamf-o
 | --- | --- |
 | 默认无后端构建 | 合成帧创建、持有及查询可用；未编入的解码与渲染入口返回 `OOA_UNSUPPORTED` |
 | 完整构建 | 按固定 FFmpeg、KISS FFT、libear 和标准表配置启用相应模块；CLI 另需固定 Boost 组件 |
-| C ABI | C11 头文件、版本化函数表、旧结构前缀、不可变帧及独立引用所有权；当前为预发布兼容验证阶段 |
+| C ABI | C11 头文件、版本化函数表、旧结构前缀、不可变帧及独立引用所有权；ABI 1.2 的 `access_unit_probe` 列出节目并定位访问单元，按 ABI 1.1 头文件编译的宿主照常运行；当前为预发布兼容验证阶段 |
 | Python 封装 | 安装在 `share/OpenObjectAudio/python` 的 ctypes 封装，提供基础声道解码会话与 Python 自有 PCM；场景、渲染与播放不在首期范围，见 [PYTHON.md](PYTHON.md) |
 | 构建与校验工具 | [`tools/build_sdk.py`](SDK_BUILD.md) 从本地固定材料构建默认核心或完整 SDK 并验证安装；[`tools/verify_audio.py`](VERIFY_AUDIO.md) 按清单比较 CLI 输出与参考 |
 | 线程 | decoder 与 renderer 在宿主工作线程串行调用；`OOA_CAP_REALTIME` 为 false。音频设备回调消费宿主准备的 PCM |
 | 平台证据 | macOS arm64 和 Ubuntu 24.04 arm64／GCC 13 已验证完整 Release 构建、安装迁移、C11／ctypes 消费及 CLI；macOS 另有 ASan/UBSan 验证。Ubuntu 24.04 x64／GCC 13 已验证完整 Release 构建（Unix Makefiles 与 Ninja Multi-Config）、安装迁移、C11／ctypes／Python／ADM C++ 消费及 CLI，ASan/UBSan 构建同样全部通过，见[验证记录](VALIDATION.md#linux-x64-完整后端)。Windows x64／MSVC 19.52 已验证默认核心的 Release 构建（Visual Studio、Ninja、Ninja Multi-Config 生成器）、CTest、安装迁移及 C11／ctypes／Python 消费，见[验证记录](VALIDATION.md#windows-默认核心)；MSVC Debug 不在支持范围内：默认调试迭代器（`_ITERATOR_DEBUG_LEVEL=2`）下 `ooa.c_api_allocation` 终止，只有以 `_ITERATOR_DEBUG_LEVEL=0` 构建的 Debug 通过全部核心测试。Windows x64／MSVC 19.52 另已验证完整 Release 构建（Visual Studio 生成器，FFmpeg 经 MSYS2 以 MSVC 构建）、42 项 CTest、迁移后的 C11／ctypes／Python／ADM／IAMF 消费及安装目录中的 CLI，见[验证记录](VALIDATION.md#windows-x64-完整后端)；Windows 完整配置不含 sanitizer 变体与 Debug 配置。其他平台/构建组合继续独立验收 |
 
-库独立于 JUCE、播放器界面和系统输出设备。Moonwake 是集成客户端，其设备协商、效果链和物理扬声器验收归宿主管理。C 接口的调用步骤与示例见[宿主接口](HOST_API.md)。
+库独立于 JUCE、播放器界面和系统输出设备。Moonwake 是集成客户端，其设备协商、效果链和物理扬声器验收归宿主管理。C 接口的调用步骤与示例见[宿主接口](HOST_API.md)；只用 `ooa/ooa.h` 的[最小播放宿主](../tests/player_host.c)完成打开、选节目、读取、seek、切换目标与排空，见[验证记录](VALIDATION.md#播放宿主)。
 
 ## 稳定版验收与后续格式
 

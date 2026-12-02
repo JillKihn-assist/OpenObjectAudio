@@ -21,6 +21,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 ## 设计文档
 
 - [当前支持范围](docs/SUPPORT.md)：0.2.0 的载体、节目、渲染算法、目标布局与平台边界。
+- [首个稳定 profile](docs/PROFILE.md)：候选的 E-AC-3/JOC 范围及按 M6 门槛整理的证据与缺口。
 
 - [顶层架构](docs/ARCHITECTURE.md)：模块职责、流式场景、时间、内存、线程与能力边界。
 - [宿主接口与 CLI](docs/HOST_API.md)：当前可构建接口、安装、调用和能力边界。
