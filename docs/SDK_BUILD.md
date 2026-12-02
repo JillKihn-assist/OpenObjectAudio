@@ -11,7 +11,26 @@
 
 `--variant release` 生成 Release 产物。`--variant sanitize` 以 Debug 和 `OOA_ENABLE_SANITIZERS=ON` 构建 libooa；FFmpeg、KISS FFT、libear 与 libadm/Expat 通过 `CFLAGS`、`CXXFLAGS`、`LDFLAGS` 追加 `-fsanitize=address,undefined`，Boost 使用 `--sanitizers`。GCC 在 UBSan 下不能编译 Abseil 哈希容器中的常量表达式，因此 OAR 配方中的 C++ 部分（Abseil 与双耳渲染器）只用 ASan，liboar 的 C 源码与 libiamf 两者都用。两种变体的依赖、构建目录和安装目录各自独立。
 
-构建、安装和 CTest 都显式传递配置名（`--config Release|Debug`、`ctest -C`），程序按单配置或多配置生成器的目录布局查找，因此 `CMAKE_GENERATOR` 可以是 Unix Makefiles、Ninja 或 Ninja Multi-Config 等。Windows 上未设置时使用 CMake 默认的 Visual Studio 生成器；默认核心配置已用 MSVC 验证，完整配置的 FFmpeg 等依赖脚本需要 Unix 工具链。
+构建、安装和 CTest 都显式传递配置名（`--config Release|Debug`、`ctest -C`），程序按单配置或多配置生成器的目录布局查找，因此 `CMAKE_GENERATOR` 可以是 Unix Makefiles、Ninja 或 Ninja Multi-Config 等。Windows 上未设置时使用 CMake 默认的 Visual Studio 生成器。
+
+### Windows 完整配置
+
+完整配置在 Windows x64 上用 MSVC 构建全部依赖，只支持 `--variant release`。需要：
+
+- MSVC 的编译环境：在 x64 Native Tools 命令行中运行，或先执行 Visual Studio 的 `vcvars64.bat`。FFmpeg 的 MSVC 工具链从 `PATH` 调用 `cl`、`lib` 与 `link`，其余组件经 CMake 找到同一编译器。
+- MSYS2 的 `make` 与 `patch`（以及 MSYS2 自带的 `sh`），例如 `C:\msys64\usr\bin\pacman -S make patch diffutils`，并把 `C:\msys64\usr\bin` 追加到 `PATH` 末尾。只有 FFmpeg 配方使用它们：配方取 `PATH` 中第一个同时含有 `sh`、`make` 与 `patch` 的目录（单独的 MinGW `make` 或 Git 的 `sh` 不算），并让这个目录在 FFmpeg 的 configure 与 Makefile 中排在 Windows 自带的同名工具之前；FFmpeg 的 `compat/windows/mslink` 调用 `cl` 旁边的 `link.exe`，不会用到 MSYS2 的 `link`。
+- Python 3.11 以上与 CMake。
+
+FFmpeg 以 `--toolchain=msvc` 和 `-MD` 构建（与 CMake 默认的 DLL C 运行库一致），静态库名为 `<名称>.lib`（如 `avcodec.lib`），configure 找到的系统库（如 `bcrypt`）记在收据中并由 CMake 链接。CLI 用的 Boost 以 `bootstrap.bat` 与 MSVC 工具集构建 64 位静态库（`--layout=system`，关闭自动链接）。libear 配方把 `-DEIGEN_MPL2_ONLY` 放在 `CMAKE_CXX_FLAGS_INIT`，保留 MSVC 默认的 `/EHsc /GR`。
+
+```bat
+call "%ProgramFiles%\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
+set PATH=%PATH%;C:\msys64\usr\bin
+python tools\build_sdk.py build --config full --variant release --materials D:\ooa-materials ^
+  --cache D:\ooa-cache --build D:\ooa-build --install D:\ooa-sdk --jobs 8
+```
+
+Sanitizer 变体与 Debug 配置不在 Windows 完整配置的支持范围内（MSVC Debug 的情况见[验证记录](VALIDATION.md#windows-默认核心)）。
 
 ## 外部材料
 

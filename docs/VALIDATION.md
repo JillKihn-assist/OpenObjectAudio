@@ -273,7 +273,22 @@ C 接口测试核对 `OOA_9_1_6 == 9`、`OOA_7_1_4 == 8`，三个 profile 下 16
 
 本机 Windows 11 x64、Visual Studio 2026 Build Tools（MSVC 19.52）、CMake 4.4 另验证 Ninja、Ninja Multi-Config 与 Visual Studio 18 2026 三种生成器：Release 均通过 16 项 CTest，迁移后的消费工程在 Ninja 与 Visual Studio 生成器下通过 3 项测试（多配置消费端的 Release 与 Debug 配置均通过）。`tools/build_sdk.py build --config core` 在 Visual Studio 生成器下完成构建、测试、安装迁移与消费。
 
-MSVC Debug 配置（`_ITERATOR_DEBUG_LEVEL=2`）中 16 项里的 `ooa.c_api_allocation` 终止：调试迭代器在 `noexcept` 移动操作中分配代理对象，测试注入的 `bad_alloc` 因而触发 `std::terminate`。以 `_ITERATOR_DEBUG_LEVEL=0` 构建的 Debug 配置中该测试通过，其余 15 项在默认 Debug 配置中通过。完整后端（FFmpeg 文件 I/O 等依赖的构建脚本需要 Unix 工具链）、CLI 与 ADM SDK 未在 Windows 上验证。
+MSVC Debug 配置（`_ITERATOR_DEBUG_LEVEL=2`）中 16 项里的 `ooa.c_api_allocation` 终止：调试迭代器在 `noexcept` 移动操作中分配代理对象，测试注入的 `bad_alloc` 因而触发 `std::terminate`。以 `_ITERATOR_DEBUG_LEVEL=0` 构建的 Debug 配置中该测试通过，其余 15 项在默认 Debug 配置中通过。完整后端、CLI 与 ADM SDK 的 Windows 记录见下一节。
+
+## Windows x64 完整后端
+
+[Windows 完整 SDK 工作流](../.github/workflows/full-windows.yml)在 GitHub Actions `windows-latest` 上运行 `tools/build_sdk.py build --config full --variant release`：Visual Studio 18 2026 生成器、MSVC 19.52.37029（`vcvars64` 环境）、CMake 4.5.0、Python 3.12.10，FFmpeg 的 configure 与 Makefile 用 MSYS2 的 GNU Make 4.4.1。前提条件与各配方在 MSVC 上的做法见 [SDK 构建入口](SDK_BUILD.md#windows-完整配置)。2026-12-02 的运行结果：
+
+| 项目 | 结果 |
+| --- | --- |
+| 依赖 | KISS FFT、带文件 I/O 的 FFmpeg 9.0.2、CLI 用 Boost、libear、libadm/Expat、libbw64、两组 ETSI 表、liboar、libiamf 全部以 MSVC 构建；重跑时 10 个组件全部复用 |
+| 构建树 CTest | 42 项全部通过，含 `ooa.cli`、`ooa.verify_audio_cli`、`ooa.oamd_renderer`、`ooa.oamd_isf_controls`、`ooa.isf_tables`（含 libear PCM 部分）、ADM/BW64 与 IAMF/OAR 测试 |
+| 迁移后的安装目录（路径含空格） | `ooa.installed_c_api`、`ooa.installed_c_api_ffi`、`ooa.installed_python`、`ooa.installed_adm`、`ooa.installed_iamf` 通过 |
+| 安装目录中的 CLI | `capabilities` 报告 ABI 1.1、库 0.2.0、`decode`/`joc`/`scene_render`/`oamd_render`/`isf` 可用及三个原生 profile；libiamf 一致性素材 6 例与 Linux 结果相同（最大绝对误差 3.05×10⁻⁵，`test_000809` 的 9.1.6 为 3.08×10⁻⁵ 并限制 8890 个样本）；DEE 9.1.6 床在三个 profile 下 15 个有声片段都落在同身份输出，领先次响输出 74.4–122.5 dB，与 Linux 相同 |
+
+自动验证不打开音频设备；经声卡的多声道回放需要人工验证。Windows 上的 sanitizer 变体与 Debug 配置不在完整配置的支持范围内，`build_sdk.py` 对 Windows 完整配置的 `--variant sanitize` 直接报错。完整配置只用 Visual Studio 生成器验证过。
+
+本机 Windows 11、MSVC 19.52 上以同样的 libear、KISS FFT 配方和 ETSI 表构建原生渲染器配置，25 项 CTest 通过（含 `ooa.isf_tables`、`ooa.oamd_renderer` 与 `ooa.oamd_isf_controls`）；CLI 用 Boost 的 Windows 配方本机构建出 `libboost_program_options.lib`、`libboost_json.lib` 与 `libboost_container.lib`。本机没有 MSYS2，FFmpeg 只在 CI 上构建。
 
 ## IAMF 适配器与 OAR 渲染
 
