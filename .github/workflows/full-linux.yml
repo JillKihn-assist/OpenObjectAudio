@@ -113,6 +113,16 @@ jobs:
             "$program"
           done
 
+      # The minimal player host's tables on the self-written stream, for the
+      # record (CTest runs the same checks): seeks with 0 to 4 access units of
+      # pre-roll and target switches, against continuous playback.
+      - name: Player host tables
+        if: matrix.variant == 'release'
+        run: |
+          set -euo pipefail
+          host=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name ooa_player_host -type f | head -n 1)
+          "$host" --seek-exact 1 --switch-exact 0 --repeat 48 tests/c_api_room.ec3
+
       # libiamf's conformance vectors (encoded and rendered by iamf-tools),
       # rendered by the installed CLI and compared with their reference renders.
       # The two mix presentations of test_000409 must each fail against the
@@ -208,6 +218,12 @@ jobs:
           EOF
           python3 tests/eac3_916_identity.py --cli "$RUNNER_TEMP/install/full-${{ matrix.variant }}/bin/ooa" \
             --input "$corpus/dee_joc_916.ec3" --work "$RUNNER_TEMP/joc-916"
+          # The minimal player host on the same Dolby-encoded stream, whose
+          # OAMD ramps follow each other without a gap: seeks with three access
+          # units of pre-roll, and switches whose new renderer first renders
+          # three retained frames, give continuous playback's samples.
+          host=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name ooa_player_host -type f | head -n 1)
+          "$host" --seek-exact 3 --switch-exact 3 "$corpus/dee_joc_916.ec3"
 
       - name: Rerun reuses every dependency
         run: |

@@ -105,6 +105,16 @@ if(BUILD_TESTING)
         set_target_properties(ooa_stream_lifetime_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME ooa.stream_lifetime COMMAND ooa_stream_lifetime_tests
             "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
+        # A player through ooa.h alone; the installed SDK builds the same host (tests/installed).
+        add_executable(ooa_player_host tests/player_host.c)
+        target_compile_features(ooa_player_host PRIVATE c_std_11)
+        set_target_properties(ooa_player_host PROPERTIES C_EXTENSIONS OFF)
+        target_link_libraries(ooa_player_host PRIVATE ooa_shared)
+        if(UNIX)
+            target_link_libraries(ooa_player_host PRIVATE m)
+        endif()
+        add_test(NAME ooa.player_host COMMAND ooa_player_host --seek-exact 1 --switch-exact 0 --repeat 48 "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
+        set_tests_properties(ooa.player_host PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()
 

@@ -96,6 +96,13 @@ jobs:
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
 
+      # The minimal player host's tables, as in the Linux workflow.
+      - name: Player host tables
+        run: |
+          set -euo pipefail
+          host=$(find "$RUNNER_TEMP/build/full-release" -name ooa_player_host.exe -type f | head -n 1)
+          "$host" --seek-exact 1 --switch-exact 0 --repeat 48 tests/c_api_room.ec3
+
       # The tables of the Opus tests, as in the Linux workflow.
       - name: Opus comparison tables
         run: |
@@ -147,6 +154,8 @@ jobs:
           python tests/iamf_mp4_equivalence.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-mp4"
           python tests/iamf_opus_conformance.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-opus"
           python tests/eac3_916_identity.py --cli "$cli" --input "$corpus/dee_joc_916.ec3" --work "$RUNNER_TEMP/joc-916"
+          host=$(find "$RUNNER_TEMP/build/full-release" -name ooa_player_host.exe -type f | head -n 1)
+          "$host" --seek-exact 3 --switch-exact 3 "$corpus/dee_joc_916.ec3"
 
       - name: Rerun reuses every dependency
         run: |

@@ -33,6 +33,18 @@ add_test(NAME ooa.installed_c_api_abi_1_1
     COMMAND ooa_installed_c_api_abi_1_1_tests "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_mono.ac3"
         "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_room.ec3"
 )
+
+# A minimal player through ooa.h alone: index, programmes, playback, seek with
+# pre-roll, target switch and drain; 77 when the SDK does not decode JOC.
+add_executable(ooa_installed_player_host ../player_host.c)
+set_target_properties(ooa_installed_player_host PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+target_link_libraries(ooa_installed_player_host PRIVATE OOA::ooa)
+if(UNIX)
+    target_link_libraries(ooa_installed_player_host PRIVATE m)
+endif()
+add_test(NAME ooa.installed_player
+    COMMAND ooa_installed_player_host --seek-exact 1 --switch-exact 0 --repeat 48 "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_room.ec3")
+set_tests_properties(ooa.installed_player PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME ooa.installed_c_api_ffi
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_ffi.py" "$<TARGET_FILE:OOA::ooa>"
 )
@@ -54,6 +66,6 @@ if(WIN32)
         message(FATAL_ERROR "the Windows consumer tests need CMake 3.22 or newer")
     endif()
     set_tests_properties(ooa.installed_c_api ooa.installed_c_api_abi_1_1 ooa.installed_c_api_ffi ooa.installed_python
-        PROPERTIES
+        ooa.installed_player PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<SHELL_PATH:$<TARGET_FILE_DIR:OOA::ooa>>")
 endif()
