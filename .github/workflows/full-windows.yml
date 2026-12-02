@@ -1,0 +1,170 @@
+name: Full SDK (Windows x64)
+
+# The full backend on Windows with MSVC: every pinned dependency, the library,
+# its CLI and the installed consumers, built by tools/build_sdk.py like the
+# Linux workflow. FFmpeg's configure and Makefiles run in MSYS2 with MSVC.
+'on':
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**.md']
+  pull_request:
+    paths-ignore: ['docs/**', '**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  full:
+    name: release (Visual Studio)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # As in the Linux workflow: each pinned archive from its recorded source,
+      # checked against its SHA-256; git materials are LF `git archive` tars.
+      - name: Fetch pinned materials
+        run: |
+          set -euo pipefail
+          materials="$RUNNER_TEMP/materials"
+          mkdir -p "$materials"
+          python tools/build_sdk.py materials | python -c '
+          import json, sys
+          for row in json.load(sys.stdin):
+              git = row.get("git")
+              print(row["sha256"], row["url"], *((git["url"], git["commit"], git["prefix"], *git["paths"]) if git else ()))
+          ' | tr -d '\r' | while read -r sha url repo commit prefix paths; do
+            if [ -z "${repo:-}" ]; then
+              curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$materials/$sha" "$url"
+            else
+              tree="$RUNNER_TEMP/git-$sha"
+              git init -q "$tree"
+              git -C "$tree" fetch -q --depth 1 --filter=blob:none "$repo" "$commit"
+              if [ -n "${paths:-}" ]; then
+                git -C "$tree" sparse-checkout set --no-cone $paths
+              fi
+              git -C "$tree" -c core.autocrlf=false checkout -q "$commit"
+              git -C "$tree" -c core.autocrlf=false -c core.eol=lf archive --format=tar \
+                --prefix="$prefix" "$commit" ${paths:-} > "$materials/$sha"
+              rm -rf "$tree"
+            fi
+            echo "$sha  $materials/$sha" | sha256sum -c -
+          done
+          python tools/build_sdk.py materials --check "$materials" > /dev/null
+
+      # The cache holds content-addressed dependency prefixes, which stay valid
+      # when a later step fails, so every run saves its own (see the last step).
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/ooa-cache
+          key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-vs-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}-${{ github.run_id }}
+          restore-keys: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-vs-
+
+      # FFmpeg's MSVC toolchain calls cl, lib and link from PATH, so the
+      # compiler environment of the newest Visual Studio is exported for the
+      # later steps. MSYS2 supplies make and patch; only the FFmpeg recipe
+      # looks them up, from the directory added to PATH in the build step.
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' \
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')
+          printf '@call "%s" > nul\r\n@set\r\n' "$vs/VC/Auxiliary/Build/vcvars64.bat" > "$RUNNER_TEMP/vcvars.bat"
+          cmd //c "$(cygpath -w "$RUNNER_TEMP/vcvars.bat")" | tr -d '\r' |
+            grep -iE '^(PATH|INCLUDE|LIB|LIBPATH|VCINSTALLDIR|VCToolsInstallDir|VCToolsVersion|VSINSTALLDIR|WindowsSdkDir|WindowsSDKVersion|UCRTVersion|UniversalCRTSdkDir|Platform)=' \
+            >> "$GITHUB_ENV"
+          /c/msys64/usr/bin/pacman.exe -S --noconfirm --needed make patch diffutils > /dev/null
+          /c/msys64/usr/bin/make.exe --version | head -n 1
+          cmake --version | head -n 1; python --version
+
+      - name: Build, test, install and consume the full SDK
+        run: |
+          set -euo pipefail
+          cl 2>&1 | head -n 1
+          export PATH="$PATH:/c/msys64/usr/bin"
+          python tools/build_sdk.py build --config full --variant release \
+            --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
+            --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
+
+      # The installed CLI renders real multichannel files: libiamf's conformance
+      # vectors against their iamf-tools references, and the Dolby-encoded
+      # 9.1.6 bed slice by slice, as in the Linux workflow.
+      - name: Installed CLI on real material
+        run: |
+          set -euo pipefail
+          cli="$RUNNER_TEMP/install/full-release/bin/ooa.exe"
+          corpus="$RUNNER_TEMP/corpus"
+          mkdir -p "$corpus"
+          python - "$corpus" <<'EOF'
+          import hashlib, json, sys, time, urllib.request
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          for manifest in ("tests/corpus/iamf-conformance.json", "tests/corpus/eac3-joc-9-1-6.json"):
+              for asset in json.loads(Path(manifest).read_text())["assets"]:
+                  for attempt in range(5):
+                      try:
+                          data = urllib.request.urlopen(asset["source"]).read()
+                          break
+                      except OSError:
+                          if attempt == 4:
+                              raise
+                          time.sleep(5)
+                  if hashlib.sha256(data).hexdigest() != asset["sha256"]:
+                      sys.exit(f"{asset['id']}: SHA-256 mismatch")
+                  (out / asset["path"]).write_bytes(data)
+          EOF
+          "$cli" capabilities
+          python tools/verify_audio.py tests/corpus/iamf-conformance-verify.json --cli "$cli" \
+            --corpus-root "$corpus" --work "$RUNNER_TEMP/iamf-verify" --report "$RUNNER_TEMP/iamf-verify.json"
+          python - "$RUNNER_TEMP/iamf-verify.json" <<'EOF'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          print("case | max abs error | rms error | output samples limited to the clipped reference")
+          for case in report["cases"]:
+              pcm = case["segments"][0]["pcm"]
+              print(f'{case["id"]} | {pcm["max_abs_error"]:.3g} | {pcm["rms_error"]:.3g} | {pcm.get("saturated_actual", "-")}')
+          EOF
+          python tests/eac3_916_identity.py --cli "$cli" --input "$corpus/dee_joc_916.ec3" --work "$RUNNER_TEMP/joc-916"
+
+      - name: Rerun reuses every dependency
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:/c/msys64/usr/bin"
+          python tools/build_sdk.py build --config full --variant release \
+            --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
+            --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4 --skip-tests
+          python - "$RUNNER_TEMP/build/full-release/ooa-sdk-build.json" <<'EOF'
+          import json, sys
+          components = json.load(open(sys.argv[1]))["components"]
+          print({c["component"]: c["reused"] for c in components})
+          sys.exit(0 if components and all(c["reused"] for c in components) else 1)
+          EOF
+
+      - name: Build logs
+        if: failure()
+        run: |
+          find ~/ooa-cache "$RUNNER_TEMP/build" -maxdepth 4 \( -name ooa-sdk.log -o -name configure.log -o -name build.log \) \
+            -exec sh -c 'echo "== $1"; tail -n 200 "$1"' _ {} \; || true
+
+      - name: Prune the dependency cache
+        if: always()
+        run: |
+          report="$RUNNER_TEMP/build/full-release/ooa-sdk-build.json"
+          if [ -f "$report" ]; then python tools/build_sdk.py prune --cache ~/ooa-cache --keep "$report"; fi
+          rm -rf ~/ooa-cache/etsi-joc-tables ~/ooa-cache/etsi-isf-tables
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always()
+        with:
+          path: ~/ooa-cache
+          key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-vs-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}-${{ github.run_id }}
