@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ooa/iamf_mp4.hpp>
+
+#include <algorithm>
+#include <limits>
+#include <map>
+#include <set>
+#include <utility>
+
+namespace ooa {
+namespace {
+constexpr std::uint32_t code(const char (&s)[5]) {
+    return std::uint32_t(std::uint8_t(s[0])) << 24 | std::uint32_t(std::uint8_t(s[1])) << 16 |
+           std::uint32_t(std::uint8_t(s[2])) << 8 | std::uint32_t(std::uint8_t(s[3]));
+}
+
+struct Failure {
+    IamfMp4Status status;
+    std::uint64_t offset;
+    std::string message;
+};
+[[noreturn]] void fail(IamfMp4Status status, std::uint64_t offset, std::string message) {
+    throw Failure{status, offset, std::move(message)};
+}
+[[noreturn]] void invalid(std::uint64_t offset, std::string message) {
+    fail(IamfMp4Status::invalid_data, offset, std::move(message));
+}
+
+// Big-endian fields of one box body; `base` is the body's file offset.
+class Cursor {
+public:
+    Cursor(std::span<const std::uint8_t> bytes, std::uint64_t base) : bytes_(bytes), base_(base) {}
+    std::uint64_t uint(unsigned n) {
+        need(n);
+        std::uint64_t value = 0;
+        for (unsigned i = 0; i < n; ++i) value = value << 8 | bytes_[at_ + i];
+        at_ += n;
+        return value;
+    }
+    std::uint32_t u32() { return static_cast<std::uint32_t>(uint(4)); }
+    std::uint64_t u64() { return uint(8); }
+    std::int16_t s16() { return static_cast<std::int16_t>(static_cast<std::uint16_t>(uint(2))); }
+    void skip(std::size_t n) {
+        need(n);
+        at_ += n;
+    }
+    std::span<const std::uint8_t> take(std::size_t n) {
+        need(n);
+        const auto out = bytes_.subspan(at_, n);
+        at_ += n;
+        return out;
+    }
+    std::uint64_t leb128() {
+        std::uint64_t value = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto byte = static_cast<std::uint8_t>(uint(1));
+            value |= std::uint64_t(byte & 0x7f) << (7 * i);
+            if (!(byte & 0x80)) return value;
+        }
+        invalid(offset(), "leb128 longer than 8 bytes");
+    }
+    std::size_t remaining() const noexcept { return bytes_.size() - at_; }
+    std::uint64_t offset() const noexcept { return base_ + at_; }
+
+private:
+    void need(std::size_t n) const {
+        if (n > bytes_.size() - at_) invalid(offset(), "box field past the end of its box");
+    }
+    std::span<const std::uint8_t> bytes_;
+    std::uint64_t base_;
+    std::size_t at_{};
+};
+
+struct Box {
+    std::uint32_t type{};
+    std::span<const std::uint8_t> body;
+    std::uint64_t offset{};      // Of the box header.
+    std::uint64_t body_offset{}; // Of the body.
+    Cursor cursor() const { return {body, body_offset}; }
+};
+
+std::vector<Box> children(std::span<const std::uint8_t> data, std::uint64_t offset) {
+    std::vector<Box> out;
+    std::size_t at = 0;
+    while (at < data.size()) {
+        Cursor c(data.subspan(at), offset + at);
+        if (c.remaining() < 8) invalid(offset + at, "truncated box header");
+        std::uint64_t size = c.u32();
+        const auto type = c.u32();
+        std::size_t header = 8;
+        if (size == 1) {
+            if (c.remaining() < 8) invalid(offset + at, "truncated box header");
+            size = c.u64();
+            header = 16;
+        } else if (size == 0) {
+            size = data.size() - at;
+        }
+        if (size < header || size > data.size() - at) invalid(offset + at, "box size exceeds its container");
+        out.push_back({type, data.subspan(at + header, static_cast<std::size_t>(size) - header), offset + at,
+                       offset + at + header});
+        at += static_cast<std::size_t>(size);
+    }
+    return out;
+}
+
+const Box* find(const std::vector<Box>& boxes, std::uint32_t type) {
+    const auto it = std::ranges::find(boxes, type, &Box::type);
+    return it == boxes.end() ? nullptr : &*it;
+}
+
+struct FullBox {
+    unsigned version;
+    std::uint32_t flags;
+};
+FullBox full_box(Cursor& c) {
+    const auto word = c.u32();
+    return {word >> 24, word & 0xffffff};
+}
+
+// The child boxes in the rest of a body.
+std::vector<Box> rest(Cursor& c) {
+    const auto offset = c.offset();
+    return children(c.take(c.remaining()), offset);
+}
+
+struct Defaults {
+    std::uint32_t description{1}, duration{}, size{};
+};
+
+struct Parser {
+    std::uint64_t file_size;
+    const IamfMp4Limits& limits;
+    IamfMp4File& file;
+    std::map<std::uint32_t, Defaults> trex;           // track_ID -> movie fragment defaults
+    std::map<std::uint32_t, std::size_t> iamf_tracks; // track_ID -> index in file.tracks
+    std::map<std::uint32_t, std::uint64_t> next_time; // track_ID -> end of its samples so far
+
+    void check_payload(std::uint64_t offset, std::uint64_t size, std::uint64_t where) const {
+        if (offset > file_size || size > file_size - offset) invalid(where, "sample data past the end of the file");
+    }
+    void add_sample(IamfMp4Track& track, IamfMp4Sample sample, std::uint64_t where) {
+        if (track.samples.size() >= limits.max_samples) fail(IamfMp4Status::unsupported, where, "too many samples");
+        check_payload(sample.offset, sample.size, where);
+        track.samples.push_back(sample);
+    }
+
+    void movie(const Box& moov) {
+        const auto boxes = children(moov.body, moov.body_offset);
+        const auto* mvhd = find(boxes, code("mvhd"));
+        if (!mvhd) invalid(moov.offset, "no mvhd box");
+        auto c = mvhd->cursor();
+        c.skip(full_box(c).version == 1 ? 16 : 8);
+        file.movie_timescale = c.u32();
+        if (const auto* mvex = find(boxes, code("mvex"))) {
+            for (const auto& box : children(mvex->body, mvex->body_offset)) {
+                if (box.type != code("trex")) continue;
+                auto t = box.cursor();
+                full_box(t);
+                const auto id = t.u32();
+                Defaults d;
+                d.description = t.u32();
+                d.duration = t.u32();
+                d.size = t.u32();
+                trex[id] = d;
+            }
+        }
+        for (const auto& box : boxes) {
+            if (box.type != code("trak")) continue;
+            const auto index = file.track_count++;
+            track(box, index);
+        }
+    }
+
+    void track(const Box& trak, std::uint32_t index) {
+        const auto boxes = children(trak.body, trak.body_offset);
+        const auto* mdia = find(boxes, code("mdia"));
+        if (!mdia) return;
+        const auto media = children(mdia->body, mdia->body_offset);
+        const auto* minf = find(media, code("minf"));
+        if (!minf) return;
+        const auto info = children(minf->body, minf->body_offset);
+        const auto* stbl = find(info, code("stbl"));
+        if (!stbl) return;
+        const auto table = children(stbl->body, stbl->body_offset);
+        const auto* stsd = find(table, code("stsd"));
+        if (!stsd) return;
+        auto c = stsd->cursor();
+        full_box(c);
+        const auto entry_count = c.u32();
+        const auto entries = rest(c);
+        if (std::ranges::none_of(entries, [](const Box& b) { return b.type == code("iamf"); })) return;
+        file.iamf_entry_seen = true;
+        if (entry_count != 1 || entries.size() != 1)
+            fail(IamfMp4Status::unsupported, stsd->offset, "an IAMF track with several sample entries");
+
+        IamfMp4Track out;
+        out.index = index;
+        const auto* tkhd = find(boxes, code("tkhd"));
+        if (!tkhd) invalid(trak.offset, "no tkhd box");
+        auto t = tkhd->cursor();
+        t.skip(full_box(t).version == 1 ? 16 : 8);
+        out.track_id = t.u32();
+        const auto* mdhd = find(media, code("mdhd"));
+        if (!mdhd) invalid(mdia->offset, "no mdhd box");
+        auto m = mdhd->cursor();
+        m.skip(full_box(m).version == 1 ? 16 : 8);
+        out.timescale = m.u32();
+        if (!out.timescale) invalid(mdhd->offset, "zero media timescale");
+
+        sample_entry(entries.front(), out);
+        edits(boxes, out);
+        sample_table(table, out);
+        roll(table, out);
+        next_time[out.track_id] =
+            out.samples.empty() ? 0 : out.samples.back().decode_time + out.samples.back().duration;
+        iamf_tracks[out.track_id] = file.tracks.size();
+        file.tracks.push_back(std::move(out));
+    }
+
+    // AudioSampleEntry('iamf') with its IAConfigurationBox (section 6.2.3, 6.2.4).
+    static void sample_entry(const Box& entry, IamfMp4Track& track) {
+        auto c = entry.cursor();
+        c.skip(6); // SampleEntry reserved
+        c.skip(2); // data_reference_index
+        const auto version = c.uint(2);
+        if (version != 0)
+            fail(IamfMp4Status::unsupported, entry.offset, "IAMF sample entry is not a version 0 AudioSampleEntry");
+        c.skip(6 + 2 + 2 + 2 + 2 + 4); // reserved, channelcount, samplesize, pre_defined, reserved, samplerate
+        const auto boxes = rest(c);
+        const auto* iacb = find(boxes, code("iacb"));
+        if (!iacb) invalid(entry.offset, "IAMF sample entry without an iacb box");
+        auto b = iacb->cursor();
+        const auto version_byte = b.uint(1);
+        if (version_byte != 1)
+            fail(IamfMp4Status::unsupported, iacb->offset,
+                 "iacb configurationVersion " + std::to_string(version_byte) + " is not 1");
+        const auto size = b.leb128();
+        if (size > b.remaining()) invalid(b.offset(), "configOBUs past the end of the iacb box");
+        track.descriptors_offset = b.offset();
+        const auto obus = b.take(static_cast<std::size_t>(size));
+        track.descriptors.assign(obus.begin(), obus.end());
+    }
+
+    static void edits(const std::vector<Box>& trak, IamfMp4Track& track) {
+        const auto* edts = find(trak, code("edts"));
+        if (!edts) return;
+        const auto* elst = find(children(edts->body, edts->body_offset), code("elst"));
+        if (!elst) return;
+        auto c = elst->cursor();
+        const auto version = full_box(c).version;
+        const auto count = c.u32();
+        if (count > c.remaining() / (version == 1 ? 20 : 12)) invalid(elst->offset, "elst entry count");
+        for (std::uint32_t i = 0; i < count; ++i) {
+            IamfMp4Edit edit;
+            if (version == 1) {
+                edit.segment_duration = c.u64();
+                edit.media_time = static_cast<std::int64_t>(c.u64());
+            } else {
+                edit.segment_duration = c.u32();
+                edit.media_time = static_cast<std::int32_t>(c.u32());
+            }
+            const auto rate = c.s16();
+            c.skip(2); // media_rate_fraction
+            if (edit.media_time != -1 && rate != 1)
+                fail(IamfMp4Status::unsupported, elst->offset, "an edit with a media rate other than 1");
+            track.edits.push_back(edit);
+        }
+    }
+
+    void sample_table(const std::vector<Box>& table, IamfMp4Track& track) {
+        if (find(table, code("stz2"))) fail(IamfMp4Status::unsupported, 0, "compact sample sizes (stz2)");
+        if (const auto* ctts = find(table, code("ctts"))) {
+            // Section 6.2.2: CTS equals DTS; ctts is not used.
+            auto c = ctts->cursor();
+            full_box(c);
+            const auto count = c.u32();
+            if (count > c.remaining() / 8) invalid(ctts->offset, "ctts entry count");
+            for (std::uint32_t i = 0; i < count; ++i) {
+                c.u32();
+                if (c.u32()) invalid(ctts->offset, "composition offsets in an IAMF track");
+            }
+        }
+        const auto* stsz = find(table, code("stsz"));
+        const auto* stts = find(table, code("stts"));
+        const auto* stsc = find(table, code("stsc"));
+        const auto* stco = find(table, code("stco"));
+        const auto* co64 = find(table, code("co64"));
+        if (!stsz || !stts || !stsc || (!stco && !co64)) invalid(0, "IAMF track without a complete sample table");
+
+        auto sizes = stsz->cursor();
+        full_box(sizes);
+        const auto uniform = sizes.u32();
+        const auto count = sizes.u32();
+        if (count > limits.max_samples) fail(IamfMp4Status::unsupported, stsz->offset, "too many samples");
+        if (!uniform && count > sizes.remaining() / 4) invalid(stsz->offset, "stsz entry count");
+
+        auto times = stts->cursor();
+        full_box(times);
+        const auto runs = times.u32();
+        if (runs > times.remaining() / 8) invalid(stts->offset, "stts entry count");
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> durations;
+        std::uint64_t timed = 0;
+        for (std::uint32_t i = 0; i < runs; ++i) {
+            const auto n = times.u32(), delta = times.u32();
+            durations.emplace_back(n, delta);
+            timed += n;
+        }
+        if (timed != count) invalid(stts->offset, "stts and stsz sample counts differ");
+
+        auto chunks_box = stsc->cursor();
+        full_box(chunks_box);
+        const auto chunk_runs = chunks_box.u32();
+        if (chunk_runs > chunks_box.remaining() / 12) invalid(stsc->offset, "stsc entry count");
+        struct Run {
+            std::uint32_t first, samples;
+        };
+        std::vector<Run> layout;
+        for (std::uint32_t i = 0; i < chunk_runs; ++i) {
+            const auto first = chunks_box.u32(), samples = chunks_box.u32(), description = chunks_box.u32();
+            if (description != 1) invalid(stsc->offset, "sample description index other than 1");
+            if (!samples || !first || (!layout.empty() && first <= layout.back().first) ||
+                (layout.empty() && first != 1))
+                invalid(stsc->offset, "stsc runs out of order");
+            layout.push_back({first, samples});
+        }
+        auto offsets_box = (co64 ? co64 : stco)->cursor();
+        full_box(offsets_box);
+        const auto chunk_count = offsets_box.u32();
+        if (chunk_count > offsets_box.remaining() / (co64 ? 8 : 4)) invalid(0, "chunk offset count");
+
+        std::size_t run = 0, duration_run = 0;
+        std::uint32_t in_duration_run = 0;
+        std::uint64_t decode_time = 0, sample = 0;
+        for (std::uint32_t chunk = 1; chunk <= chunk_count; ++chunk) {
+            while (run + 1 < layout.size() && layout[run + 1].first <= chunk) ++run;
+            std::uint64_t offset = co64 ? offsets_box.u64() : offsets_box.u32();
+            if (layout.empty()) invalid(stsc->offset, "chunks without stsc runs");
+            for (std::uint32_t i = 0; i < layout[run].samples; ++i, ++sample) {
+                if (sample >= count) invalid(stsc->offset, "chunks hold more samples than stsz");
+                const std::uint32_t size = uniform ? uniform : sizes.u32();
+                while (in_duration_run == durations[duration_run].first) {
+                    ++duration_run;
+                    in_duration_run = 0;
+                }
+                const auto duration = durations[duration_run].second;
+                ++in_duration_run;
+                add_sample(track, {offset, size, duration, decode_time}, stsz->offset);
+                if (size > std::numeric_limits<std::uint64_t>::max() - offset) invalid(stsz->offset, "sample offset");
+                offset += size;
+                decode_time += duration;
+            }
+        }
+        if (sample != count) invalid(stsc->offset, "chunks hold fewer samples than stsz");
+    }
+
+    // The 'roll' sample group: every IAMF sample carries audio_roll_distance (section 6.2.2).
+    static void roll(const std::vector<Box>& table, IamfMp4Track& track) {
+        std::set<std::int16_t> distances;
+        for (const auto& box : table) {
+            if (box.type != code("sgpd")) continue;
+            auto c = box.cursor();
+            const auto version = full_box(c).version;
+            if (c.u32() != code("roll")) continue;
+            std::uint32_t length = 2;
+            if (version >= 1) length = c.u32();
+            if (version >= 2) c.u32();
+            const auto count = c.u32();
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto size = version >= 1 && length == 0 ? c.u32() : length;
+                if (size < 2) invalid(box.offset, "roll entry shorter than its distance");
+                const auto at = c.offset();
+                auto entry = Cursor(c.take(size), at);
+                distances.insert(entry.s16());
+            }
+        }
+        if (distances.size() > 1) invalid(0, "an IAMF track with several roll distances");
+        if (!distances.empty()) track.roll_distance = *distances.begin();
+    }
+
+    void fragment(const Box& moof) {
+        std::uint64_t previous_end = moof.offset; // Data end of the previous track fragment.
+        for (const auto& traf : children(moof.body, moof.body_offset)) {
+            if (traf.type != code("traf")) continue;
+            const auto boxes = children(traf.body, traf.body_offset);
+            const auto* tfhd = find(boxes, code("tfhd"));
+            if (!tfhd) invalid(traf.offset, "traf without tfhd");
+            auto c = tfhd->cursor();
+            const auto flags = full_box(c).flags;
+            const auto id = c.u32();
+            Defaults d = trex.contains(id) ? trex[id] : Defaults{};
+            std::uint64_t base = flags & 0x20000 ? moof.offset : previous_end;
+            if (flags & 0x1) base = c.u64();
+            if (flags & 0x2) d.description = c.u32();
+            if (flags & 0x8) d.duration = c.u32();
+            if (flags & 0x10) d.size = c.u32();
+            if (flags & 0x20) c.u32();
+            const auto it = iamf_tracks.find(id);
+            IamfMp4Track* track = it == iamf_tracks.end() ? nullptr : &file.tracks[it->second];
+            if (track && d.description != 1) invalid(tfhd->offset, "sample description index other than 1");
+            std::uint64_t decode_time = next_time[id];
+            if (const auto* tfdt = find(boxes, code("tfdt"))) {
+                auto t = tfdt->cursor();
+                decode_time = full_box(t).version == 1 ? t.u64() : t.u32();
+            }
+            std::uint64_t position = base;
+            for (const auto& box : boxes) {
+                if (box.type != code("trun")) continue;
+                auto r = box.cursor();
+                const auto trun_flags = full_box(r).flags;
+                const auto count = r.u32();
+                if (trun_flags & 0x1) {
+                    const auto delta = static_cast<std::int32_t>(r.u32());
+                    if (delta < 0 && std::uint64_t(-std::int64_t(delta)) > base) invalid(box.offset, "data offset");
+                    position = base + delta;
+                }
+                if (trun_flags & 0x4) r.u32();
+                const unsigned per_sample = 4 * (!!(trun_flags & 0x100) + !!(trun_flags & 0x200) +
+                                                 !!(trun_flags & 0x400) + !!(trun_flags & 0x800));
+                if (per_sample && count > r.remaining() / per_sample) invalid(box.offset, "trun sample count");
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    const auto duration = trun_flags & 0x100 ? r.u32() : d.duration;
+                    const auto size = trun_flags & 0x200 ? r.u32() : d.size;
+                    if (trun_flags & 0x400) r.u32();
+                    if (trun_flags & 0x800 && r.u32()) invalid(box.offset, "composition offsets in an IAMF track");
+                    if (track) {
+                        track->fragmented = true;
+                        add_sample(*track, {position, size, duration, decode_time}, box.offset);
+                    }
+                    if (size > std::numeric_limits<std::uint64_t>::max() - position) invalid(box.offset, "data offset");
+                    position += size;
+                    decode_time += duration;
+                }
+            }
+            next_time[id] = decode_time;
+            previous_end = position;
+        }
+    }
+};
+
+} // namespace
+
+IamfMp4File read_iamf_mp4(std::uint64_t file_size, const IamfMp4ReadAt& read, const IamfMp4Limits& limits) {
+    IamfMp4File file;
+    try {
+        auto load = [&](std::uint64_t offset, std::uint64_t size) {
+            if (size > limits.max_box_bytes) fail(IamfMp4Status::unsupported, offset, "box larger than the limit");
+            std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+            if (!read(offset, bytes)) fail(IamfMp4Status::read_error, offset, "read failed");
+            return bytes;
+        };
+        std::vector<std::pair<Box, std::vector<std::uint8_t>>> moov, moofs;
+        for (std::uint64_t at = 0; at < file_size;) {
+            if (file_size - at < 8) {
+                if (!at) fail(IamfMp4Status::not_mp4, 0, "not an ISO base media file");
+                invalid(at, "truncated box header");
+            }
+            const auto head = load(at, std::min<std::uint64_t>(16, file_size - at));
+            Cursor c(head, at);
+            std::uint64_t size = c.u32();
+            const auto type = c.u32();
+            std::uint64_t header = 8;
+            if (!at && type != code("ftyp")) fail(IamfMp4Status::not_mp4, 0, "no ftyp box at the start");
+            if (size == 1) {
+                if (c.remaining() < 8) invalid(at, "truncated box header");
+                size = c.u64();
+                header = 16;
+            } else if (size == 0) {
+                size = file_size - at;
+            }
+            if (size < header || size > file_size - at) invalid(at, "box extends past the end of the file");
+            if (type == code("moov") || type == code("moof")) {
+                if (type == code("moov") && !moov.empty()) invalid(at, "two moov boxes");
+                auto body = load(at + header, size - header);
+                Box box{type, {}, at, at + header};
+                (type == code("moov") ? moov : moofs).emplace_back(box, std::move(body));
+            }
+            at += size;
+        }
+        if (moov.empty()) invalid(0, "no moov box");
+        Parser parser{file_size, limits, file};
+        auto& [movie, movie_bytes] = moov.front();
+        movie.body = movie_bytes;
+        parser.movie(movie);
+        for (auto& [box, bytes] : moofs) {
+            box.body = bytes;
+            parser.fragment(box);
+        }
+        if (file.tracks.empty()) fail(IamfMp4Status::no_iamf_track, 0, "no IAMF track");
+        file.status = IamfMp4Status::ok;
+    } catch (const Failure& failure) {
+        file.status = failure.status;
+        file.error_offset = failure.offset;
+        file.message = failure.message;
+        file.tracks.clear();
+    }
+    return file;
+}
+
+std::size_t iamf_mp4_preroll_start(std::size_t target, std::int16_t roll_distance) noexcept {
+    const std::size_t frames = roll_distance < 0 ? std::size_t(-std::int32_t(roll_distance)) : 0;
+    return target > frames ? target - frames : 0;
+}
+
+} // namespace ooa

@@ -72,7 +72,7 @@ add_library(ooa_iamf_dependencies INTERFACE)
 target_include_directories(ooa_iamf_dependencies INTERFACE "${OOA_IAMF_PREFIX}/include/iamf" "${OOA_OAR_PREFIX}/include/oar")
 target_link_libraries(ooa_iamf_dependencies INTERFACE ${ooa_iamf_libraries})
 
-add_library(ooa_iamf_adapter STATIC src/iamf/reader.cpp src/iamf/descriptors.cpp)
+add_library(ooa_iamf_adapter STATIC src/iamf/reader.cpp src/iamf/descriptors.cpp src/iamf/mp4.cpp)
 target_link_libraries(ooa_iamf_adapter PUBLIC ooa PRIVATE ooa_iamf_dependencies)
 set_target_properties(ooa_iamf_adapter PROPERTIES CXX_EXTENSIONS OFF)
 
@@ -81,6 +81,10 @@ if(BUILD_TESTING)
     target_link_libraries(ooa_iamf_reader_tests PRIVATE ooa_iamf_adapter)
     set_target_properties(ooa_iamf_reader_tests PROPERTIES CXX_EXTENSIONS OFF)
     add_test(NAME ooa.iamf_reader COMMAND ooa_iamf_reader_tests)
+    add_executable(ooa_iamf_mp4_tests tests/iamf_mp4_tests.cpp)
+    target_link_libraries(ooa_iamf_mp4_tests PRIVATE ooa_iamf_adapter)
+    set_target_properties(ooa_iamf_mp4_tests PROPERTIES CXX_EXTENSIONS OFF)
+    add_test(NAME ooa.iamf_mp4 COMMAND ooa_iamf_mp4_tests)
 endif()
 
 # OAR rendering of IAMF frames to named loudspeakers or two ears.

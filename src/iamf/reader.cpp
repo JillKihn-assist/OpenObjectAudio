@@ -74,7 +74,7 @@ struct IamfReader::State {
     std::set<std::uint64_t> unit_substreams;
     bool unit_open{};
 
-    explicit State(IamfReaderConfig c) : config(c) { open(); }
+    explicit State(IamfReaderConfig c) : config(c), next_sample(c.start_sample) { open(); }
     ~State() { close(); }
 
     void open() {
