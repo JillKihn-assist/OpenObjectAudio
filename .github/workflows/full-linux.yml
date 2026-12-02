@@ -102,6 +102,17 @@ jobs:
           program=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name ooa_iamf_oar_pipeline_tests -type f | head -n 1)
           "$program" 2> /dev/null
 
+      # The tables of the Opus tests, for the record: decoding against FFmpeg's
+      # own Opus decoder, and seeking against decoding from the start.
+      - name: Opus comparison tables
+        if: matrix.variant == 'release'
+        run: |
+          set -euo pipefail
+          for name in ooa_iamf_opus_reference_tests ooa_iamf_opus_tests; do
+            program=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name "$name" -type f | head -n 1)
+            "$program"
+          done
+
       # libiamf's conformance vectors (encoded and rendered by iamf-tools),
       # rendered by the installed CLI and compared with their reference renders.
       # The two mix presentations of test_000409 must each fail against the

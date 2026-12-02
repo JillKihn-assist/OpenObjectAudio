@@ -64,7 +64,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/ooa-toolchain.txt" "${selected}")
 CMAKE_PROGRAMS = ("CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER", "CMAKE_LINKER", "CMAKE_AR")
 PREFIX_VARIABLES = ("OOA_FFMPEG_PREFIX", "OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ETSI_TABLES_DIR",
                     "OOA_ETSI_ISF_TABLES_DIR", "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX",
-                    "OOA_OAR_PREFIX", "OOA_IAMF_PREFIX")
+                    "OOA_OAR_PREFIX", "OOA_IAMF_PREFIX", "OOA_OPUS_REFERENCE_PREFIX")
 
 
 class BuildError(RuntimeError):
@@ -177,6 +177,11 @@ def components() -> list[Component]:
                    "third_party/ffmpeg/matroska-padding.patch", "third_party/ffmpeg/ooa_eac3.h"],
                   [[py, "tools/build_ffmpeg_backend.py", "--with-file-io", "--archive", "{ffmpeg}",
                     "--output", "{prefix}", "--jobs", "{jobs}"]], cmake="OOA_FFMPEG_PREFIX"),
+        # FFmpeg's own Opus decoder from the same release, the independent reference of
+        # the IAMF Opus tests; nothing links it into the installed SDK.
+        Component("opus-reference", ["ffmpeg"], ["tools/build_ffmpeg_backend.py"],
+                  [[py, "tools/build_ffmpeg_backend.py", "--opus-reference", "--archive", "{ffmpeg}",
+                    "--output", "{prefix}", "--jobs", "{jobs}"]], cmake="OOA_OPUS_REFERENCE_PREFIX"),
         Component("cli-boost", ["boost"], ["tools/build_cli_boost.py", "third_party/libear/pinned.json"],
                   [[py, "tools/build_cli_boost.py", "--archive", "{boost}", "--output", "{prefix}",
                     "--jobs", "{jobs}", "{boost_sanitizers}"]], cmake="OOA_CLI_BOOST_PREFIX"),

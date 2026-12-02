@@ -336,6 +336,8 @@ endif()
 
 set(OOA_OAR_PREFIX "" CACHE PATH "Private liboar prefix built by third_party/oar")
 set(OOA_IAMF_PREFIX "" CACHE PATH "Private libiamf prefix built by third_party/iamf")
+set(OOA_OPUS_REFERENCE_PREFIX "" CACHE PATH
+    "FFmpeg Opus decoder built by tools/build_ffmpeg_backend.py --opus-reference, for the Opus tests")
 if(OOA_IAMF_PREFIX)
     if(NOT OOA_OAR_PREFIX)
         message(FATAL_ERROR "OOA_IAMF_PREFIX requires the liboar prefix it was built against (OOA_OAR_PREFIX)")

@@ -110,6 +110,16 @@ if(BUILD_TESTING)
         target_include_directories(ooa_iamf_opus_tests PRIVATE "${OOA_IAMF_PREFIX}/include")
         set_target_properties(ooa_iamf_opus_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME ooa.iamf_opus COMMAND ooa_iamf_opus_tests)
+        if(OOA_OPUS_REFERENCE_PREFIX)
+            # The same packets decoded by FFmpeg's Opus decoder, independent of libopus.
+            include(cmake/OOAOpusReference.cmake)
+            add_executable(ooa_iamf_opus_reference_tests tests/iamf_opus_reference_tests.cpp)
+            target_link_libraries(ooa_iamf_opus_reference_tests PRIVATE
+                ooa_iamf_adapter ooa_iamf_dependencies ooa_opus_reference)
+            target_include_directories(ooa_iamf_opus_reference_tests PRIVATE "${OOA_IAMF_PREFIX}/include")
+            set_target_properties(ooa_iamf_opus_reference_tests PROPERTIES CXX_EXTENSIONS OFF)
+            add_test(NAME ooa.iamf_opus_reference COMMAND ooa_iamf_opus_reference_tests)
+        endif()
     endif()
 endif()
 

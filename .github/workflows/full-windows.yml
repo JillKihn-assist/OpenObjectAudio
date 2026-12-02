@@ -96,6 +96,15 @@ jobs:
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
 
+      # The tables of the Opus tests, as in the Linux workflow.
+      - name: Opus comparison tables
+        run: |
+          set -euo pipefail
+          for name in ooa_iamf_opus_reference_tests ooa_iamf_opus_tests; do
+            program=$(find "$RUNNER_TEMP/build/full-release" -name "$name.exe" -type f | head -n 1)
+            "$program"
+          done
+
       # The installed CLI renders real multichannel files: libiamf's conformance
       # vectors against their iamf-tools references, and the Dolby-encoded
       # 9.1.6 bed slice by slice, as in the Linux workflow.
