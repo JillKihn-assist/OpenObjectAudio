@@ -4,6 +4,7 @@ import argparse
 import array
 import hashlib
 import json
+import os
 from pathlib import Path
 import random
 import re
@@ -84,6 +85,36 @@ void mix(const ooa::OamdIsfMatrixView& m) {
 """
 
 
+# The probes exchange raw float32 on stdin and stdout, which Windows opens in text mode.
+BINARY_STDIO = """
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+static void binary_stdio(void) { _setmode(_fileno(stdin), _O_BINARY); _setmode(_fileno(stdout), _O_BINARY); }
+#else
+static void binary_stdio(void) {}
+#endif
+"""
+
+
+def msvc(compiler):
+    return Path(compiler).stem.lower() in ("cl", "clang-cl")
+
+
+def compile_program(compiler, source, output, *, cpp, includes=(), libraries=(), sanitizers=False):
+    """Builds one test program with a GCC/Clang-style or an MSVC-style driver."""
+    if msvc(compiler):
+        command = [compiler, "/nologo", "/std:c++20" if cpp else "/TC", "/EHsc",
+                   *(f"/I{directory}" for directory in includes), *(["/fsanitize=address"] if sanitizers else []),
+                   str(source), *map(str, libraries), f"/Fe{output}", f"/Fo{output.parent}\\"]
+    else:
+        command = [compiler, *(["-std=c++20"] if cpp else []), *(f"-I{directory}" for directory in includes),
+                   str(source), *map(str, libraries),
+                   *(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sanitizers else []),
+                   "-o", str(output)]
+    subprocess.run(command, check=True)
+
+
 def verify(args, work):
     pin = json.loads((ROOT / "third_party/etsi/isf-pinned.json").read_text())
     with ZipFile(args.archive) as z:
@@ -91,13 +122,13 @@ def verify(args, work):
     if hashlib.sha256(data).hexdigest() != pin["member_sha256"]:
         raise ValueError("expected pinned ETSI C attachment")
     source = data.decode("ascii")
-    c_code = ['#include <stdio.h>', source, 'int main(void) {']
+    c_code = ['#include <stdio.h>', BINARY_STDIO, source, 'int main(void) {', 'binary_stdio();']
     cpp_code = ['#include "ooa_etsi_isf_tables.hpp"', '#include <cstdio>', '#include <cstdlib>',
-                '#include <iterator>', 'using namespace ooa;', 'using namespace ooa::etsi_ts103190;']
+                '#include <iterator>', BINARY_STDIO, 'using namespace ooa;', 'using namespace ooa::etsi_ts103190;']
     cpp_code += ['#include <algorithm>', PHYSICAL_RESPONSE]
     if args.libear_prefix:
         cpp_code.append(KERNEL)
-    cpp_code += ['int main() {', 'size_t index = 0;', 'static_assert(std::size(isf_matrices) == 60);']
+    cpp_code += ['int main() {', 'binary_stdio();', 'size_t index = 0;', 'static_assert(std::size(isf_matrices) == 60);']
     for fmt, code in enumerate(FORMATS):
         views = [fmt * len(MODES) + list(MODES).index(m) for m in ("9", "902", "904", "702")]
         arguments = ", ".join(f"isf_matrices[{i}]" for i in views)
@@ -143,16 +174,22 @@ def verify(args, work):
     c_file, cpp_file = work / "original.c", work / "generated.cpp"
     c_file.write_text("\n".join(c_code))
     cpp_file.write_text("\n".join(cpp_code))
-    subprocess.run([args.cc, str(c_file), "-o", str(work / "original")], check=True)
-    extra = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitizers else []
+    suffix = ".exe" if os.name == "nt" else ""
+    original, generated = work / f"original{suffix}", work / f"generated{suffix}"
+    # MSVC's driver compiles C as well, so it serves when no C compiler is given.
+    cc = args.cc or (args.cxx if msvc(args.cxx) else "cc")
+    compile_program(cc, c_file, original, cpp=False)
+    includes, libraries = [ROOT / "include", args.generated], []
     if args.libear_prefix:
-        extra += ["-I", str(args.libear_prefix / "include"), str(args.libear_prefix / "lib/libear.a")]
-    subprocess.run([args.cxx, "-std=c++20", "-I", str(ROOT / "include"), "-I", str(args.generated),
-                    str(cpp_file), *extra, "-o", str(work / "generated")], check=True)
-    if subprocess.check_output([work / "original"]) != parsed.tobytes():
+        includes.append(args.libear_prefix / "include")
+        libraries.append(next(path for path in (args.libear_prefix / "lib/libear.a", args.libear_prefix / "lib/ear.lib")
+                              if path.is_file()))
+    compile_program(args.cxx, cpp_file, generated, cpp=True, includes=includes, libraries=libraries,
+                    sanitizers=args.sanitizers)
+    if subprocess.check_output([original]) != parsed.tobytes():
         raise ValueError("C arrays and Python binary32 conversion differ")
     actual = array.array("f")
-    actual.frombytes(subprocess.check_output([work / "generated"], input=stimuli.tobytes()))
+    actual.frombytes(subprocess.check_output([generated], input=stimuli.tobytes()))
     if not args.libear_prefix:
         if actual != parsed:
             raise ValueError("generated views differ from C arrays")
@@ -179,7 +216,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("generated", type=Path)
-    parser.add_argument("--cc", default="cc")
+    parser.add_argument("--cc", help="C compiler (default: cc, or the --cxx driver when it is MSVC's)")
     parser.add_argument("--cxx", default="c++")
     parser.add_argument("--libear-prefix", type=Path)
     parser.add_argument("--sanitizers", action="store_true")
