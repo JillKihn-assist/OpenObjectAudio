@@ -350,7 +350,7 @@ struct IamfReader::State {
     // Scans descriptor OBUs before libiamf sees them: profiles, codecs, references and layers.
     IamfStatus check_descriptor(const Obu& obu, std::span<const std::uint8_t> payload, std::uint64_t offset) {
         if (obu.type == obu_sequence_header) {
-            if (payload.size() < 6 || std::memcmp(payload.data(), "iamf", 4) != 0)
+            if (!ia_code(payload))
                 return fail(IamfStage::obu, IamfStatus::invalid_data, offset, "IA sequence header without iamf code");
             if (payload[4] > profile_advanced_2 && payload[5] > profile_advanced_2)
                 return fail(IamfStage::obu, IamfStatus::unsupported, offset, "IA profile beyond Advanced-2");

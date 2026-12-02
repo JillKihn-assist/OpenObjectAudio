@@ -104,7 +104,7 @@ if(OOA_CLI_BOOST_PREFIX)
     include("${PROJECT_SOURCE_DIR}/cmake/OOACliBoost.cmake")
     add_executable(ooa_cli src/cli/main.cpp src/cli/media.cpp src/cli/metadata.cpp)
     target_compile_features(ooa_cli PRIVATE cxx_std_20)
-    target_link_libraries(ooa_cli PRIVATE ooa_shared ooa_ffmpeg_file_io ooa_cli_boost ooa)
+    target_link_libraries(ooa_cli PRIVATE ooa_shared ooa_ffmpeg_file_io ooa_cli_boost ooa ooa_iamf_obu)
     target_include_directories(ooa_cli BEFORE PRIVATE "${OOA_CLI_BOOST_PREFIX}/include")
     # programmes reuses the session's header-only byte-stream AU assembly.
     target_include_directories(ooa_cli PRIVATE "$<TARGET_PROPERTY:ooa_eac3_backend,INTERFACE_INCLUDE_DIRECTORIES>")

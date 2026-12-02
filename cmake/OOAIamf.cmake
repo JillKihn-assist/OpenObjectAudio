@@ -73,6 +73,7 @@ target_include_directories(ooa_iamf_dependencies INTERFACE "${OOA_IAMF_PREFIX}/i
 target_link_libraries(ooa_iamf_dependencies INTERFACE ${ooa_iamf_libraries})
 
 add_library(ooa_iamf_adapter STATIC src/iamf/reader.cpp src/iamf/descriptors.cpp)
+target_link_libraries(ooa_iamf_adapter PRIVATE ooa_iamf_obu)
 target_link_libraries(ooa_iamf_adapter PUBLIC ooa PRIVATE ooa_iamf_dependencies)
 set_target_properties(ooa_iamf_adapter PROPERTIES CXX_EXTENSIONS OFF)
 

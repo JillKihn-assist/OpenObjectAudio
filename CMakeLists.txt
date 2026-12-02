@@ -308,6 +308,14 @@ if(OOA_FFMPEG_PREFIX)
     endif()
 endif()
 
+# IAMF OBU framing: the IAMF adapter reads with it, and the CLI recognises
+# IAMF files with it also when the adapter is not built.
+if(OOA_CLI_BOOST_PREFIX OR OOA_IAMF_PREFIX)
+    add_library(ooa_iamf_obu STATIC src/iamf/obu.cpp)
+    target_link_libraries(ooa_iamf_obu PUBLIC ooa)
+    set_target_properties(ooa_iamf_obu PROPERTIES CXX_EXTENSIONS OFF)
+endif()
+
 include(GNUInstallDirs)
 include(cmake/OOAHost.cmake)
 

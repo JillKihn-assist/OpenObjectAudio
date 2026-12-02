@@ -3,6 +3,7 @@
 // PCM and identity, parameter subblock times, scene binding, chunking, reset,
 // end of stream, and rejection of malformed or unsupported input.
 #include "fixtures/iamf_stream.hpp"
+#include "../src/iamf/obu.hpp"
 #include "ooa/iamf_reader.hpp"
 
 #include <cmath>
@@ -520,6 +521,56 @@ void test_rejected_input() {
           layered.element_id == bed_element_id && layered.message.find("2 scalable layers") != std::string::npos);
 }
 
+// Format detection shares the reader's framing (iamf_detail::sequence_start):
+// an IA sequence header with or without a long extension header is IAMF, every
+// prefix of one needs more bytes, and broken sizes, oversized OBUs,
+// extensions past obu_size, other OBU types or codes are refused as soon as
+// they show, without reading past the bytes given.
+void test_sequence_start() {
+    using iamf_detail::SequenceStart;
+    const auto start = [](const Bytes& bytes) { return iamf_detail::sequence_start(bytes); };
+    const Bytes plain = ia_sequence_header();
+    const Bytes long_extension = with_extension(plain, Bytes(100, 0x5a));
+    for (const auto& header : {plain, long_extension}) {
+        CHECK(start(header) == SequenceStart::iamf);
+        Bytes stream = header;
+        append(stream, lpcm_codec_config(1, 480));
+        CHECK(start(stream) == SequenceStart::iamf);
+        for (std::size_t n = 0; n < header.size(); ++n)
+            CHECK(start(Bytes(header.begin(), header.begin() + std::ptrdiff_t(n))) == SequenceStart::need_more);
+        // The reader takes the same bytes.
+        IamfDescriptors described;
+        IamfDiagnostic diagnostic;
+        CHECK(describe_iamf(stream, true, described, diagnostic) == IamfStatus::ok && described.primary_profile == 4);
+    }
+    // Another code: refused once its first byte is present, also before the OBU ends.
+    Bytes other_code = long_extension;
+    const auto code_at = other_code.size() - 6;
+    other_code[code_at] = 'x';
+    CHECK(start(other_code) == SequenceStart::other);
+    CHECK(start(Bytes(other_code.begin(), other_code.begin() + std::ptrdiff_t(code_at + 1))) == SequenceStart::other);
+    CHECK(start(Bytes(other_code.begin(), other_code.begin() + std::ptrdiff_t(code_at))) == SequenceStart::need_more);
+    // A payload too short for both profiles.
+    CHECK(start(obu(sequence_header, Bytes{'i', 'a', 'm', 'f', 4})) == SequenceStart::other);
+    // Other OBU types.
+    CHECK(start(lpcm_codec_config(1, 480)) == SequenceStart::other);
+    CHECK(start(obu(temporal_delimiter, {})) == SequenceStart::other);
+    // obu_size in nine bytes, and a size beyond 2 MB.
+    CHECK(start(Bytes{0xf8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01}) == SequenceStart::other);
+    Bytes huge{0xf8};
+    leb128(huge, 3u << 20);
+    CHECK(start(huge) == SequenceStart::other);
+    // Extension sizes past obu_size: in a complete and an incomplete OBU, 2^55 bytes,
+    // nine leb128 bytes; an extension size still arriving needs more bytes.
+    CHECK(start(Bytes{0xf9, 0x02, 0x05, 'i'}) == SequenceStart::other);
+    CHECK(start(Bytes{0xf9, 0x40, 0x7f}) == SequenceStart::other);
+    CHECK(start(Bytes{0xf9, 0x40, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40}) == SequenceStart::other);
+    CHECK(start(Bytes{0xf9, 0x40, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01}) == SequenceStart::other);
+    CHECK(start(Bytes{0xf9, 0x40, 0x80, 0x80}) == SequenceStart::need_more);
+    // An MPEG audio frame header has the same first five bits.
+    CHECK(start(Bytes{0xff, 0xfb, 0x90, 0x64, 0x00, 0x0f, 0xf0, 0x00}) == SequenceStart::other);
+}
+
 } // namespace
 
 int main() {
@@ -530,6 +581,7 @@ int main() {
         test_parameter_clock_conversion();
         test_chunking_reset_and_replay();
         test_obu_extension_headers();
+        test_sequence_start();
         test_end_of_stream();
         test_descriptors_and_selection();
         test_rejected_input();

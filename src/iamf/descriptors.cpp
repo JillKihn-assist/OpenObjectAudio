@@ -91,46 +91,6 @@ bool mix_gain_definition(Cursor& c, std::uint32_t& id, double& default_db) {
 
 } // namespace
 
-std::optional<std::uint64_t> read_leb128(std::span<const std::uint8_t> bytes, std::size_t& i) {
-    std::uint64_t value = 0;
-    for (unsigned shift = 0; shift < 56; shift += 7) {
-        if (i >= bytes.size()) return std::nullopt;
-        const auto byte = bytes[i++];
-        value |= std::uint64_t(byte & 0x7f) << shift;
-        if (!(byte & 0x80)) return value;
-    }
-    return std::nullopt;
-}
-
-Framing frame_obu(std::span<const std::uint8_t> bytes, Obu& obu) {
-    if (bytes.empty()) return Framing::need_more;
-    obu.type = bytes[0] >> 3;
-    obu.flags = bytes[0] & 0x07;
-    std::uint64_t size = 0;
-    std::size_t i = 1;
-    for (unsigned shift = 0;; shift += 7, ++i) {
-        if (i >= bytes.size()) return Framing::need_more;
-        if (i > 8) return Framing::invalid_size;
-        size |= std::uint64_t(bytes[i] & 0x7f) << shift;
-        if (!(bytes[i] & 0x80)) break;
-    }
-    obu.header = i + 1;
-    if (size + obu.header > obu_max_size) return Framing::too_large;
-    obu.payload = static_cast<std::size_t>(size);
-    if (bytes.size() - obu.header < obu.payload) return Framing::need_more;
-    const auto within = bytes.first(obu.size());
-    std::size_t at = obu.header;
-    if (audio_frame(obu.type) && (bytes[0] & 0x02))
-        if (!read_leb128(within, at) || !read_leb128(within, at)) return Framing::invalid_header;
-    if (bytes[0] & 0x01) {
-        const auto extension = read_leb128(within, at);
-        if (!extension || *extension > within.size() - at) return Framing::invalid_header;
-        at += static_cast<std::size_t>(*extension);
-    }
-    obu.body = at;
-    return Framing::complete;
-}
-
 std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8_t> payload) {
     Cursor c(payload);
     IamfCodecDescriptor codec;
@@ -304,7 +264,7 @@ IamfStatus describe_iamf(std::span<const std::uint8_t> bytes, bool at_end, IamfD
         if (!header && obu.type != obu_sequence_header)
             return fail(IamfStatus::invalid_data, at, "stream does not start with an IA sequence header");
         if (obu.type == obu_sequence_header) {
-            if (payload.size() < 6 || std::string_view(reinterpret_cast<const char*>(payload.data()), 4) != "iamf")
+            if (!ia_code(payload))
                 return fail(IamfStatus::invalid_data, at, "IA sequence header without iamf code");
             if (!header) out.primary_profile = payload[4], out.additional_profile = payload[5];
             header = true;

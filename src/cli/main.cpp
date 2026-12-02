@@ -2,6 +2,7 @@
 #include "iamf.hpp"
 #include "metadata.hpp"
 #include "../decoder_session_input.hpp"
+#include "../iamf/obu.hpp"
 #include <ooa/eac3_access_unit.hpp>
 #include <boost/program_options.hpp>
 extern "C" {
@@ -15,6 +16,7 @@ extern "C" {
 #include <limits>
 #include <map>
 #include <optional>
+#include <vector>
 
 namespace cli {
 namespace fs = std::filesystem;
@@ -633,26 +635,24 @@ class Consumer {
         emit(*report_, std::move(row));
     }
 };
-// A raw IAMF file starts with an IA sequence header OBU: obu_type 31, obu_size,
-// an optional extension header, then the four bytes "iamf".
+// A raw IAMF file starts with an IA sequence header OBU (iamf_detail::
+// sequence_start, as IamfReader reads it). The file is read only as far as
+// that OBU reaches, at most its 2 MB bound. A file that ends while its bytes
+// are still a consistent prefix is IAMF: the IAMF path reports the truncation.
 bool is_iamf(const fs::path &path) {
+    namespace iamf = ooa::iamf_detail;
     std::ifstream file(path, std::ios::binary);
-    std::array<unsigned char, 32> head{};
-    file.read(reinterpret_cast<char *>(head.data()), head.size());
-    const auto size = static_cast<size_t>(file.gcount());
-    if (size < 6 || head[0] >> 3 != 31) return false;
-    size_t i = 1;
-    while (i < size && head[i] & 0x80) ++i;
-    ++i;
-    if (head[0] & 1) {
-        uint64_t extension = 0;
-        for (unsigned shift = 0; i < size; shift += 7) {
-            extension |= uint64_t(head[i] & 0x7f) << shift;
-            if (!(head[i++] & 0x80)) break;
-        }
-        i += extension;
+    std::vector<uint8_t> head;
+    for (std::size_t want = 64;; want = std::min(want * 2, iamf::obu_max_size)) {
+        const auto have = head.size();
+        head.resize(want);
+        file.read(reinterpret_cast<char *>(head.data() + have), static_cast<std::streamsize>(want - have));
+        head.resize(have + static_cast<std::size_t>(file.gcount()));
+        const auto start = iamf::sequence_start(head);
+        if (start != iamf::SequenceStart::need_more) return start == iamf::SequenceStart::iamf;
+        if (head.size() < want) return !head.empty();
+        if (want == iamf::obu_max_size) return false;
     }
-    return i + 4 <= size && std::equal(head.begin() + i, head.begin() + i + 4, "iamf");
 }
 int run_iamf(const Options &options) {
     if (options.stream.value_or(0) != 0) throw po::error("a raw IAMF file has one stream, 0");

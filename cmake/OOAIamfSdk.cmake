@@ -4,6 +4,7 @@
 add_library(ooa_iamf_shared SHARED
     src/iamf/reader.cpp
     src/iamf/descriptors.cpp
+    src/iamf/obu.cpp
     src/iamf/oar_renderer.cpp
     src/scene.cpp
     src/scene_frame.cpp

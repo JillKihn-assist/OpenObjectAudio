@@ -1496,6 +1496,58 @@ class IamfFileTests(unittest.TestCase):
         units = [r for r in rows if r["type"] == "unit"]
         self.assertEqual([u["render"]["last"] for u in units], [False, False, False, True])
 
+    @staticmethod
+    def leb128(value):
+        out = bytearray()
+        while True:
+            out.append(value & 0x7f | (0x80 if value > 0x7f else 0))
+            value >>= 7
+            if not value:
+                return bytes(out)
+
+    def test_detection_reads_the_sequence_header_as_the_reader_does(self):
+        """An IA sequence header with a 200-byte extension header is IAMF and renders as without it;
+        a file cut inside the header reports the truncation on the IAMF path; broken sizes, an
+        extension past obu_size, another code and an MPEG audio frame header are not IAMF."""
+        data = self.iamf.read_bytes()
+        self.assertEqual(data[0] >> 3, 31)
+        size, i = 0, 1
+        while True:
+            size |= (data[i] & 0x7f) << (7 * (i - 1))
+            i += 1
+            if not data[i - 1] & 0x80:
+                break
+        payload, rest = data[i:i + size], data[i + size:]
+        inner = self.leb128(200) + bytes(200) + payload
+        extended = self.work / "extended.iamf"
+        extended.write_bytes(bytes([data[0] | 1]) + self.leb128(len(inner)) + inner + rest)
+        self.assertEqual(self.lines(self.run_cli("programmes", extended)), self.lines(self.run_cli("programmes", self.iamf)))
+        renders = []
+        for source in (self.iamf, extended):
+            output = self.work / f"{source.stem}.wav"
+            self.run_cli("render", source, "--presentation", 1, "--target", "5.1", "-o", output)
+            renders.append(wav_payload(output))
+        self.assertEqual(renders[0], renders[1])
+
+        truncated = self.work / "truncated.iamf"
+        truncated.write_bytes(data[:i + 3])
+        call = self.run_cli("programmes", truncated, code=1)
+        diagnostic = [json.loads(l) for l in call.stderr.splitlines() if l.startswith(b"{")][-1]
+        self.assertEqual((diagnostic["format"], diagnostic["stage"], diagnostic["status"]), ("iamf", "obu", "invalid_data"))
+        self.assertIn("truncated", diagnostic["message"])
+
+        for name, head in (("size.bin", bytes([0xf8] + [0x80] * 8 + [0x01]) + bytes(16)),
+                           ("extension.bin", bytes([0xf9, 0x02, 0x05]) + b"iamf"),
+                           ("huge-extension.bin", bytes([0xf9, 0x40] + [0x80] * 7 + [0x40]) + bytes(64)),
+                           ("code.bin", bytes([0xf8, 0x06]) + b"iamx" + bytes([4, 4])),
+                           ("mpeg.bin", bytes([0xff, 0xfb, 0x90, 0x64, 0x00]) + bytes(400))):
+            with self.subTest(name=name):
+                path = self.work / name
+                path.write_bytes(head)
+                call = self.run_cli("programmes", path, code=1)
+                self.assertNotIn(b'"format":"iamf"', call.stderr)
+                self.assertIn(b"open input", call.stderr)
+
     def test_selection_errors(self):
         output = self.work / "refused.wav"
         missing = self.run_cli("render", self.iamf, "--presentation", 9, "--target", "5.1", "-o", output, code=1)

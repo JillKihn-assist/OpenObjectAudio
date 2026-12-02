@@ -6,6 +6,7 @@
 
 #include "ooa/iamf_reader.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -49,6 +50,21 @@ enum class Framing { complete, need_more, invalid_size, invalid_header, too_larg
 // obu_size; then the trim counts and the extension header when flagged. The
 // optional fields lie inside obu_size. leb128 values longer than 8 bytes are invalid.
 Framing frame_obu(std::span<const std::uint8_t> bytes, Obu& obu);
+
+// An IA sequence header payload opens with ia_code "iamf" and the two profile
+// bytes (section 3.4).
+inline bool ia_code(std::span<const std::uint8_t> payload) {
+    return payload.size() >= 6 && std::equal(payload.begin(), payload.begin() + 4, "iamf");
+}
+
+enum class SequenceStart { iamf, other, need_more };
+
+// Whether bytes begin an IA sequence as IamfReader and describe_iamf() read
+// one: the first OBU frames within its bounds, is an IA sequence header and
+// carries ia_code. need_more while the bytes are a consistent prefix of one;
+// an invalid size or extension, a size beyond 2 MB, another OBU type or other
+// code bytes give other as soon as they are seen.
+SequenceStart sequence_start(std::span<const std::uint8_t> bytes);
 
 std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8_t> payload);
 std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload);
