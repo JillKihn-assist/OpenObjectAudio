@@ -5,7 +5,7 @@ name: Full SDK (Windows x64)
 # Linux workflow. FFmpeg's configure and Makefiles run in MSYS2 with MSVC.
 'on':
   push:
-    branches: [main]
+    branches: [main, scratch/windows-full]
     paths-ignore: ['docs/**', '**.md']
   pull_request:
     paths-ignore: ['docs/**', '**.md']
