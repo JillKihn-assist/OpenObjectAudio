@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Renders libiamf conformance vectors from their raw IA sequences and from
+their MP4 encapsulations (tests/corpus/iamf-conformance.json) with the
+installed CLI. The two renders of each presentation must be the same file,
+byte for byte, with the same unit timeline, and every MP4 sample's decode time
+and duration must agree with its decoded unit."""
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+CASES = [
+    ("test_000409.iamf", "test_000409_s.mp4", 42, "2.0"),
+    ("test_000409.iamf", "test_000409_s.mp4", 43, "2.0"),
+    ("test_000409.iamf", "test_000409_f.mp4", 42, "2.0"),
+    ("test_000409.iamf", "test_000409_f.mp4", 43, "2.0"),
+    ("test_000818.iamf", "test_000818_s.mp4", 42, "5.1.4"),
+]
+TIMELINE = ("unit", "start_sample", "sample_count", "codec_valid", "written")
+
+
+def render(cli, source, presentation, target, output):
+    subprocess.run([str(cli), "render", str(source), "--presentation", str(presentation), "--target", target,
+                    "--output", str(output), "--overwrite"], check=True, stdout=subprocess.DEVNULL)
+    return [json.loads(line) for line in Path(str(output) + ".jsonl").read_text().splitlines()]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cli", type=Path, required=True)
+    parser.add_argument("--corpus", type=Path, required=True)
+    parser.add_argument("--work", type=Path, required=True)
+    args = parser.parse_args(argv)
+    args.work.mkdir(parents=True, exist_ok=True)
+    failures = []
+    print("raw | mp4 | presentation | target | units | wave bytes equal | timeline equal | container mismatches")
+    for raw, mp4, presentation, target in CASES:
+        a, b = args.work / f"{raw}-{presentation}.wav", args.work / f"{mp4}-{presentation}.wav"
+        raw_rows = render(args.cli, args.corpus / raw, presentation, target, a)
+        mp4_rows = render(args.cli, args.corpus / mp4, presentation, target, b)
+        same_wave = a.read_bytes() == b.read_bytes()
+        units = [r for r in raw_rows if r["type"] == "unit"], [r for r in mp4_rows if r["type"] == "unit"]
+        same_timeline = len(units[0]) == len(units[1]) and all(
+            all(x[key] == y[key] for key in TIMELINE) for x, y in zip(*units))
+        container = mp4_rows[-1].get("container") or {}
+        mismatches = container.get("timeline_mismatches")
+        print(f"{raw} | {mp4} | {presentation} | {target} | {len(units[1])} | {same_wave} | {same_timeline} | {mismatches}")
+        if not same_wave or not same_timeline or mismatches != 0 or mp4_rows[0].get("format") != "iamf-mp4":
+            failures.append(f"{mp4} presentation {presentation}")
+    for failure in failures:
+        print(f"differs: {failure}", file=sys.stderr)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

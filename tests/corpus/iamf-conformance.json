@@ -144,6 +144,51 @@
         "reference-render"
       ],
       "derivation": "rendered by iamf-tools for mix presentation 42, sub-mix 0, layout 1 (sound system 13, 9.1.6), 16-bit PCM"
+    },
+    {
+      "id": "test_000409_mp4",
+      "path": "test_000409_s.mp4",
+      "source": "https://raw.githubusercontent.com/AOMediaCodec/libiamf/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000409_s.mp4",
+      "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+      "terms": "libiamf repository LICENSE (BSD 3-Clause Clear) and PATENTS (Alliance for Open Media Patent License 1.0) at 63cafdd9b2d7bdba08cfeec2f008718198d7362e; the matching .textproto carries the same notice",
+      "redistribution": "permitted",
+      "size_bytes": 1928462,
+      "sha256": "1a1266ab07b48c8b6e68dfd4b95ed089afd673e1e7613f80e7dd63e10bcdaa51",
+      "purposes": [
+        "iamf-mp4-input",
+        "presentation-selection"
+      ],
+      "derivation": "test_000409 as an IAMF track of an ISO base media file (iamf-tools, standalone: one moov with the sample table)"
+    },
+    {
+      "id": "test_000409_fragmented_mp4",
+      "path": "test_000409_f.mp4",
+      "source": "https://raw.githubusercontent.com/AOMediaCodec/libiamf/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000409_f.mp4",
+      "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+      "terms": "libiamf repository LICENSE (BSD 3-Clause Clear) and PATENTS (Alliance for Open Media Patent License 1.0) at 63cafdd9b2d7bdba08cfeec2f008718198d7362e; the matching .textproto carries the same notice",
+      "redistribution": "permitted",
+      "size_bytes": 1929442,
+      "sha256": "dd019e5e11f57c85397c73c9d3c0bde28fe6f53dc1b6a763b4ca391e016dccae",
+      "purposes": [
+        "iamf-mp4-input",
+        "presentation-selection"
+      ],
+      "derivation": "test_000409 as an IAMF track of a fragmented ISO base media file (iamf-tools: the samples in a moof/trun)"
+    },
+    {
+      "id": "test_000818_mp4",
+      "path": "test_000818_s.mp4",
+      "source": "https://raw.githubusercontent.com/AOMediaCodec/libiamf/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000818_s.mp4",
+      "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+      "terms": "libiamf repository LICENSE (BSD 3-Clause Clear) and PATENTS (Alliance for Open Media Patent License 1.0) at 63cafdd9b2d7bdba08cfeec2f008718198d7362e; the matching .textproto carries the same notice",
+      "redistribution": "permitted",
+      "size_bytes": 1447074,
+      "sha256": "abda9e70f0c840c4ccd3543129377372f705d9d5503f7e8ec2418ed83062e54a",
+      "purposes": [
+        "iamf-mp4-input",
+        "presentation-selection"
+      ],
+      "derivation": "test_000818 as an IAMF track of an ISO base media file (iamf-tools, standalone)"
     }
   ]
 }

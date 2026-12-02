@@ -105,7 +105,8 @@ jobs:
       # libiamf's conformance vectors (encoded and rendered by iamf-tools),
       # rendered by the installed CLI and compared with their reference renders.
       # The two mix presentations of test_000409 must each fail against the
-      # other's reference, so the selection is seen to change the output.
+      # other's reference, so the selection is seen to change the output. Their
+      # MP4 encapsulations must render to the same files as the raw sequences.
       - name: IAMF conformance vectors through the installed CLI
         run: |
           set -euo pipefail
@@ -141,6 +142,7 @@ jobs:
               print(f'{case["id"]} | {pcm["max_abs_error"]:.3g} | {pcm["rms_error"]:.3g} | {pcm["bit_exact"]}'
                     f' | {pcm.get("saturated_actual", "-")}')
           EOF
+          python3 tests/iamf_mp4_equivalence.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-mp4"
           python3 - "$cli" "$corpus" "$RUNNER_TEMP" <<'EOF'
           import json, subprocess, sys
           from pathlib import Path

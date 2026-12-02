@@ -134,6 +134,7 @@ jobs:
               pcm = case["segments"][0]["pcm"]
               print(f'{case["id"]} | {pcm["max_abs_error"]:.3g} | {pcm["rms_error"]:.3g} | {pcm.get("saturated_actual", "-")}')
           EOF
+          python tests/iamf_mp4_equivalence.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-mp4"
           python tests/eac3_916_identity.py --cli "$cli" --input "$corpus/dee_joc_916.ec3" --work "$RUNNER_TEMP/joc-916"
 
       - name: Rerun reuses every dependency

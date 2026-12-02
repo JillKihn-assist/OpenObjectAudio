@@ -76,7 +76,7 @@ OAR 的双耳渲染器（OBR）把通道和对象元素编码为三阶 Ambisonic
 | 范围 | 首个子集 | 明确不支持（返回确定的 unsupported 诊断） |
 | --- | --- | --- |
 | Profile | IA 序列头的 primary/additional profile 在 libiamf 2.0.1 支持范围内（其能力串为 `iamf.005.005.ipcm`，即至 Advanced-2） | 更高或保留的 profile 值 |
-| 载体 | 原始 IAMF OBU 序列，任意分块输入 | MP4/ISOBMFF 等容器封装 |
+| 载体 | 原始 IAMF OBU 序列，任意分块输入；ISO 基础媒体文件中的 IAMF 轨（普通与分片，见 [MP4 中的 IAMF](#mp4-中的-iamf)） | 一条轨中的多个样本项、`stz2` 样本大小、速率不为 1 的 edit、其他容器（Matroska 等） |
 | 编码 | LPCM（`ipcm`），48 kHz | Opus、AAC-LC、FLAC 及其他采样率 |
 | 元素 | 对象元素（1 或 2 个对象）与单层声道元素；场景元素按 ACN 身份交付 PCM | 可伸缩多层声道元素（声明多层即拒绝）、场景元素到场景模型的绑定 |
 | 参数 | 对象位置（极坐标、笛卡尔）、mix gain、element gain offset，子块边界按 IAMF 7.5 节换算到样本 | demixing 与 recon gain 参数的应用、贝塞尔动画的渲染 |
@@ -135,11 +135,21 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 
 `ooa.oar_renderer` 直接构造帧来验证渲染器，含 9.1.6 的 16 路名称、角色与顺序，各扬声器方向的脉冲以单位增益、正极性只落在对应输出，镜像方向逐路镜像，水平声源只在中层、仰角 30° 以上的声源只在上层，声像保持功率，+170°→−170° 经正后方、+30°→−30° 经中置、带仰角路径与独立计算的大圆弧参考逐样本对照，两个 sub-mix 只衰减第二组，被拒绝的帧之后与干净实例逐样本相同，与 mix gain 同 ID 的 gain offset 各应用一次，双耳块长与采样率限制，块内左→右→左与整块保持左侧的双耳输出相同；`ooa.iamf_oar_pipeline` 把自写 IAMF 流经适配器交给渲染器，并在构建了 libear 渲染器时与之对照；`ooa.installed_iamf` 在迁移后的安装目录中运行。结果见[验证记录](../VALIDATION.md#iamf-适配器与-oar-渲染)。
 
+## MP4 中的 IAMF
+
+`read_iamf_mp4()`（`ooa/iamf_mp4.hpp`）按 IAMF 第 6 节读取 ISO 基础媒体文件：找到以 `iamf` 样本项描述的轨，取其 `iacb` 盒中的描述符（configurationVersion 必须为 1），以及每个样本的文件偏移、大小、时长与解码时间——普通文件来自 `stts`、`stsz`、`stsc`、`stco`/`co64`，分片文件来自 `trex`、`tfhd`、`tfdt`、`trun`（含 default-base-is-moof 与旧式基址）。一个样本就是一个不带时间分隔符的时间单元，描述符之后接上连续样本的字节即为 `IamfReader` 可读的 IA 序列。edit 列表与 `roll` 样本组原样报告。读取只把 `moov` 与各 `moof` 载入内存（各不超过 64 MiB），样本数受上限约束，每个盒的大小、条目数与样本数据范围都在文件内核对；其他轨只计数，不解析。
+
+- 裁剪：音频帧 OBU 中的 `num_samples_to_trim_at_start/end` 是解码器必须执行的规则（IAMF 3.2 节），由 `IamfReader` 应用；MP4 样本时长不含末尾裁剪的样本（6.2.2 节），CLI 逐单元核对。6.2.2 节要求有裁剪时写 `elst`，规范没有给出两者冲突时的取舍，CLI 只报告二者是否一致。
+- 时间：IAMF 轨的合成时间等于解码时间（6.2.2 节），带非零合成偏移（`ctts` 或 `trun` 中的偏移）的文件被拒绝。
+- 随机访问：从样本 k 开始解码时，从 `iamf_mp4_preroll_start(k, audio_roll_distance)` 返回的样本送入，丢弃 k 之前的帧（3.5 节；LPCM 的距离为 0，Opus 为 −⌈3840／每帧样本数⌉）。`IamfReaderConfig::start_sample` 设为第一个送入样本的解码时间，帧时间与从头解码一致。
+
+`ooa.iamf_mp4` 用自写文件验证：同一份描述符与时间单元写成普通文件（`stco`、`co64`、每块两个样本、前面多一条非 IAMF 轨并用 64 位 `mdat` 大小）与分片文件（一个或两个 `moof`、default-base-is-moof 与旧式基址），读出的描述符与样本逐字节等于写入值，解码结果（PCM、元素与信号身份、位置子块、时间与裁剪）与带时间分隔符的原始序列逐样本相同，样本时长与解码时间等于各帧的有效时长与起点；从每个样本开始解码的结果等于从头解码的对应帧；edit 与 `roll` 照写报告；非 MP4、没有 IAMF 轨、截断、样本数据越界、`stts` 与 `stsz` 不符、合成偏移、`iacb` 版本 2、两个样本项、超出样本数或盒大小上限、读取失败分别返回对应状态，任意截断都不成功。
+
 ## 命令行
 
-完整配置的 CLI 读取原始 IAMF 文件：`programmes` 列出全部 mix presentation，`inspect` 输出描述符与所选 presentation 每个时间单元的参数，`render --presentation ID --target {2.0,5.1,7.1,5.1.4,7.1.4,binaural}` 经 OAR 渲染输出 WAVE 与 sidecar，命令与字段见[宿主接口](../HOST_API.md#iamf-原始文件)。导出每帧的有效样本，被裁剪的输入样本先置零再渲染，最后一个有效样本之后写出渲染器声明的尾部。
+完整配置的 CLI 读取原始 IAMF 文件与 MP4 中的 IAMF 轨：`programmes` 列出全部 mix presentation，`inspect` 输出描述符与所选 presentation 每个时间单元的参数，`render --presentation ID --target {2.0,5.1,7.1,5.1.4,7.1.4,binaural}` 经 OAR 渲染输出 WAVE 与 sidecar，命令与字段见[宿主接口](../HOST_API.md#iamf-原始文件)。导出每帧的有效样本，被裁剪的输入样本先置零再渲染，最后一个有效样本之后写出渲染器声明的尾部。MP4 输入按 `--stream` 选择轨，渲染结果与同一内容的原始序列相同，报告另含容器时间线的核对。
 
-`ooa.cli` 以自写的两节目文件验证：两个 mix presentation 共用对象元素 10 与立体声元素 20，presentation 1 在第 3 个单元把对象从 +30° 移到 +110°（参数更新），presentation 2 只含对象、位置取定义的缺省值 −30°，最后一个单元裁去 80 个样本。测试核对目录与 inspect 各行、两个 presentation 的 5.1 输出逐样本等于各自预期（对象与床落在各自扬声器，参数更新后对象转到左环绕）、9.1.6 输出的 16 路身份（对象与床落在 ±30° 一对，+110° 的对象在侧左与后左之间保持功率，其余输出为零）、导出长度为有效样本数、双耳输出在裁剪后的终点之后带 8191 个样本的尾部，以及不存在的 presentation、对 IAMF 使用 `--programme`、`decode`、`--base`、`--native-profile`、非 OAR 目标或流 1，对 E-AC-3 使用 `--presentation` 或 `binaural` 时的退出码。
+`ooa.cli` 以自写的两节目文件验证：两个 mix presentation 共用对象元素 10 与立体声元素 20，presentation 1 在第 3 个单元把对象从 +30° 移到 +110°（参数更新），presentation 2 只含对象、位置取定义的缺省值 −30°，最后一个单元裁去 80 个样本。测试核对目录与 inspect 各行、两个 presentation 的 5.1 输出逐样本等于各自预期（对象与床落在各自扬声器，参数更新后对象转到左环绕）、9.1.6 输出的 16 路身份（对象与床落在 ±30° 一对，+110° 的对象在侧左与后左之间保持功率，其余输出为零）、导出长度为有效样本数、双耳输出在裁剪后的终点之后带 8191 个样本的尾部，以及不存在的 presentation、对 IAMF 使用 `--programme`、`decode`、`--base`、`--native-profile`、非 OAR 目标或流 1，对 E-AC-3 使用 `--presentation` 或 `binaural` 时的退出码。同一文件写成普通 MP4、分片 MP4 与前面多一条非 IAMF 轨的 MP4 后，渲染出的 WAVE 与原始文件逐字节相同，各单元的时间、裁剪与写出区间相同，`unit` 行的容器样本序号、解码时间与时长一致，`source_byte_offset` 指向文件中该单元的第一个 OBU；`--stream` 指向非 IAMF 轨或不存在的轨时报参数错误。
 
 ## 一致性素材
 
