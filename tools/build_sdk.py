@@ -635,6 +635,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--jobs must be positive")
     if args.config == "full" and not args.materials:
         parser.error("--config full needs --materials")
+    if args.config == "full" and args.variant == "sanitize" and os.name == "nt":
+        # The sanitizer flags of the dependency recipes are GCC/Clang options.
+        parser.error("on Windows the full configuration is built as --variant release")
     # Publishing an SDK replaces its directory and a changed build tree is deleted, so the
     # build tree, the installed SDK and the cache must not be the same directory or contain
     # one another. Checked before anything is written.

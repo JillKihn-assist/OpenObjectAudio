@@ -62,6 +62,11 @@ FetchContent_Declare(ooa_adm SOURCE_DIR "${CMAKE_BINARY_DIR}/adm-${patch_id}/src
     PATCH_COMMAND "${GIT_EXECUTABLE}" apply --whitespace=nowarn "${patch}")
 FetchContent_Declare(ooa_expat URL "${EXPAT_ARCHIVE}" URL_HASH SHA256=${expat_sha})
 FetchContent_MakeAvailable(ooa_adm ooa_expat)
+# Expat names its MSVC static library libexpat plus a per-configuration postfix
+# (MD for this Release build); one name keeps the prefix layout the same on every
+# platform (expat.lib, libexpat.a elsewhere, where the Release postfix is empty).
+set_target_properties(expat PROPERTIES OUTPUT_NAME expat RELEASE_POSTFIX "" DEBUG_POSTFIX ""
+    RELWITHDEBINFO_POSTFIX "" MINSIZEREL_POSTFIX "")
 install(TARGETS adm ARCHIVE DESTINATION lib)
 install(DIRECTORY "${ooa_adm_SOURCE_DIR}/include/adm" DESTINATION include)
 install(FILES "${ooa_adm_BINARY_DIR}/adm/version.hpp" "${ooa_adm_BINARY_DIR}/adm/export.h" DESTINATION include/adm)

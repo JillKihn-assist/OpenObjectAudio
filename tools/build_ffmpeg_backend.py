@@ -30,6 +30,29 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+POSIX_TOOLS = ("sh", "make", "patch")
+
+
+def posix_tools():
+    """On Windows, FFmpeg's configure and Makefiles run in an MSYS2 shell with MSVC.
+    sh, make and patch come from the first PATH directory holding all three (MSYS2's
+    usr/bin; a MinGW make alone or Git's sh alone does not qualify), which then
+    precedes Windows' own find and sort. compat/windows/mslink calls the link.exe beside cl."""
+    if os.name != "nt":
+        return {name: name for name in POSIX_TOOLS}, dict(os.environ)
+    path = os.environ.get("PATH", "")
+    for directory in filter(None, path.split(os.pathsep)):
+        found = {name: Path(directory) / f"{name}.exe" for name in POSIX_TOOLS}
+        if all(tool.is_file() for tool in found.values()):
+            env = dict(os.environ, PATH=os.pathsep.join([directory, path]))
+            return {name: str(tool) for name, tool in found.items()}, env
+    raise SystemExit("building FFmpeg with MSVC needs MSYS2's sh, make and patch in one PATH directory")
+
+
+def unix_path(path):
+    return str(path).replace("\\", "/")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
@@ -47,6 +70,8 @@ def main():
     if output.exists() and any(output.iterdir()):
         parser.error(f"output directory must be empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
+    windows = os.name == "nt"
+    tools, env = posix_tools()
     build = output / "build"
     build.mkdir()
     with tarfile.open(args.archive, "r:xz") as archive:
@@ -64,28 +89,40 @@ def main():
     header = Path(shutil.copy(inputs / "ooa_eac3.h", materials))
     for patch in patches:
         with patch.open("rb") as data:
-            subprocess.run(["patch", "-p1"], cwd=source, stdin=data, check=True)
+            subprocess.run([tools["patch"], "-p1"], cwd=source, stdin=data, env=env, check=True)
     shutil.copy(header, source / "libavcodec")
     profile_options = FILE_IO_OPTIONS if args.with_file_io else ["--disable-avformat"]
-    configure = [str(source / "configure"), f"--prefix={output}", *OPTIONS, *profile_options]
+    # MSVC builds use the DLL C runtime (-MD), as CMake's default for the libraries linked with them.
+    platform_options = ["--toolchain=msvc", "--extra-cflags=-MD"] if windows else []
+    configure = [unix_path(source / "configure"), f"--prefix={unix_path(output)}", *OPTIONS, *profile_options,
+                 *platform_options]
     with (output / "configure.log").open("w") as log:
-        subprocess.run(configure, cwd=build, stdout=log, stderr=subprocess.STDOUT, check=True)
+        subprocess.run([tools["sh"], *configure] if windows else configure, cwd=build, env=env, stdout=log,
+                       stderr=subprocess.STDOUT, check=True)
     with (output / "build.log").open("w") as log:
-        subprocess.run(["make", f"-j{args.jobs}", "install-libs", "install-headers"],
-                       cwd=build, stdout=log, stderr=subprocess.STDOUT, check=True)
+        subprocess.run([tools["make"], f"-j{args.jobs}", "install-libs", "install-headers"],
+                       cwd=build, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
     shutil.copy(header, output / "include" / "libavcodec")
     shutil.copy(source / "COPYING.LGPLv2.1", output)
     config = (build / "config.h").read_text().splitlines()
     effective = {name: next(line.split(" ", 2)[2].strip('"') for line in config
                             if line.startswith(f"#define {name} "))
                  for name in ("FFMPEG_CONFIGURATION", "FFMPEG_LICENSE")}
-    files = [*patches, header, output / "lib" / "libavcodec.a", output / "lib" / "libavutil.a",
+    # FFmpeg names its MSVC static libraries <name>.lib and the others lib<name>.a.
+    archive = (lambda name: f"{name}.lib") if windows else (lambda name: f"lib{name}.a")
+    files = [*patches, header, output / "lib" / archive("avcodec"), output / "lib" / archive("avutil"),
              output / "COPYING.LGPLv2.1"]
     if args.with_file_io:
-        files.append(output / "lib" / "libavformat.a")
+        files.append(output / "lib" / archive("avformat"))
+    # System libraries the static archives need, as configure found them.
+    extralibs = {}
+    for line in (build / "ffbuild" / "config.mak").read_text().splitlines():
+        for unit in ("avcodec", "avformat", "avutil"):
+            if line.startswith(f"EXTRALIBS-{unit}="):
+                extralibs[unit] = line.split("=", 1)[1].split()
     report = {"release": RELEASE, "source": f"https://ffmpeg.org/releases/{RELEASE}.tar.xz",
               "archive_sha256": ARCHIVE_SHA256, "configure": configure, **effective,
-              "file_io": args.with_file_io,
+              "file_io": args.with_file_io, "extralibs": extralibs,
               "sha256": {p.name: digest(p) for p in files}}
     (output / "ooa-backend.json").write_text(json.dumps(report, indent=2) + "\n")
     print(output / "ooa-backend.json")

@@ -17,15 +17,37 @@ foreach(ooa_backend_file IN ITEMS eac3-observer.patch ooa_eac3.h)
 endforeach()
 
 find_package(Threads REQUIRED)
+# FFmpeg names its MSVC static libraries <name>.lib and the others lib<name>.a.
+if(MSVC)
+    set(ooa_ffmpeg_prefix "")
+    set(ooa_ffmpeg_suffix .lib)
+else()
+    set(ooa_ffmpeg_prefix lib)
+    set(ooa_ffmpeg_suffix .a)
+endif()
 add_library(ooa_ffmpeg_dependencies INTERFACE)
 target_include_directories(ooa_ffmpeg_dependencies INTERFACE "${OOA_FFMPEG_PREFIX}/include")
 target_link_libraries(ooa_ffmpeg_dependencies INTERFACE
-    "${OOA_FFMPEG_PREFIX}/lib/libavcodec.a"
-    "${OOA_FFMPEG_PREFIX}/lib/libavutil.a"
+    "${OOA_FFMPEG_PREFIX}/lib/${ooa_ffmpeg_prefix}avcodec${ooa_ffmpeg_suffix}"
+    "${OOA_FFMPEG_PREFIX}/lib/${ooa_ffmpeg_prefix}avutil${ooa_ffmpeg_suffix}"
     Threads::Threads ${CMAKE_DL_LIBS}
 )
 if(UNIX)
     target_link_libraries(ooa_ffmpeg_dependencies INTERFACE m)
+endif()
+if(MSVC)
+    # The system libraries configure found (bcrypt for avutil's random seed, for example).
+    foreach(ooa_unit IN ITEMS avcodec avformat avutil)
+        string(JSON ooa_count ERROR_VARIABLE ooa_missing LENGTH "${ooa_backend_manifest}" extralibs ${ooa_unit})
+        if(ooa_missing OR ooa_count EQUAL 0)
+            continue()
+        endif()
+        math(EXPR ooa_last "${ooa_count} - 1")
+        foreach(ooa_index RANGE ${ooa_last})
+            string(JSON ooa_library GET "${ooa_backend_manifest}" extralibs ${ooa_unit} ${ooa_index})
+            target_link_libraries(ooa_ffmpeg_dependencies INTERFACE "${ooa_library}")
+        endforeach()
+    endforeach()
 endif()
 
 string(JSON ooa_file_io ERROR_VARIABLE ooa_file_io_error GET "${ooa_backend_manifest}" file_io)
@@ -38,9 +60,10 @@ if(NOT ooa_file_io_error AND ooa_file_io)
     if(ooa_matroska_error OR NOT ooa_matroska_actual STREQUAL ooa_matroska_expected)
         message(FATAL_ERROR "Rebuild the FFmpeg file backend for the current matroska-padding.patch")
     endif()
-    set(ooa_avformat "${OOA_FFMPEG_PREFIX}/lib/libavformat.a")
+    set(ooa_avformat "${OOA_FFMPEG_PREFIX}/lib/${ooa_ffmpeg_prefix}avformat${ooa_ffmpeg_suffix}")
     file(SHA256 "${ooa_avformat}" ooa_avformat_actual)
-    string(JSON ooa_avformat_expected GET "${ooa_backend_manifest}" sha256 libavformat.a)
+    string(JSON ooa_avformat_expected GET "${ooa_backend_manifest}" sha256
+        "${ooa_ffmpeg_prefix}avformat${ooa_ffmpeg_suffix}")
     if(NOT ooa_avformat_actual STREQUAL ooa_avformat_expected)
         message(FATAL_ERROR "FFmpeg avformat archive differs from its build receipt")
     endif()
