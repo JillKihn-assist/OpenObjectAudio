@@ -1496,6 +1496,34 @@ class IamfFileTests(unittest.TestCase):
         units = [r for r in rows if r["type"] == "unit"]
         self.assertEqual([u["render"]["last"] for u in units], [False, False, False, True])
 
+    def test_catalogue_and_reading_agree_presentation_by_presentation(self):
+        """In one file, presentation 1 is 48 kHz LPCM; 2 to 5 use Opus, 44.1 kHz, two layers and a codec
+        config beyond the profile's limits. The catalogue lists 1 as renderable and each other one with
+        the reason rendering gives; rendering 1 (also by default) works, the others fail with that reason."""
+        mixed = self.work / "mixed.iamf"
+        subprocess.run([fixture, "iamf-mixed", mixed], check=True)
+        rows = {row["presentation"]: row for row in self.lines(self.run_cli("programmes", mixed))}
+        self.assertEqual(sorted(rows), [1, 2, 3, 4, 5])
+        self.assertEqual([rows[p]["renderable"] for p in sorted(rows)], [True, False, False, False, False])
+        self.assertIsNone(rows[1]["reason"])
+        for text, p in (("codec Opus", 2), ("48 kHz", 3), ("2 scalable layers", 4), ("codec config 5", 5)):
+            self.assertIn(text, rows[p]["reason"])
+        for args in ((), ("--presentation", 1)):
+            output = self.work / f"mixed{len(args)}.wav"
+            self.run_cli("render", mixed, *args, "--target", "2.0", "-o", output)
+            first = [r for r in self.rows(output) if r["type"] == "input"][0]
+            self.assertEqual(first["presentation"], 1)
+            left, right = self.planes(output, 2)
+            self.assertEqual(len(left), 3 * 480)
+        for p in (2, 3, 4, 5):
+            with self.subTest(presentation=p):
+                output = self.work / f"refused{p}.wav"
+                call = self.run_cli("render", mixed, "--presentation", p, "--target", "2.0", "-o", output, code=1)
+                diagnostic = [json.loads(l) for l in call.stderr.splitlines() if l.startswith(b"{")][-1]
+                self.assertEqual(diagnostic["status"], "unsupported")
+                self.assertEqual(diagnostic["message"], rows[p]["reason"])
+                self.assertFalse(output.exists())
+
     @staticmethod
     def leb128(value):
         out = bytearray()

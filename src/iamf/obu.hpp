@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 
 namespace ooa::iamf_detail {
 
@@ -65,6 +66,21 @@ enum class SequenceStart { iamf, other, need_more };
 // an invalid size or extension, a size beyond 2 MB, another OBU type or other
 // code bytes give other as soon as they are seen.
 SequenceStart sequence_start(std::span<const std::uint8_t> bytes);
+
+// One OBU of the descriptor section, read the same way by describe_iamf()
+// and IamfReader: the IA sequence header first, then codec configs, audio
+// elements and mix presentations, each recorded once by ID (a redundant copy
+// of a known ID is skipped, a repeat without obu_redundant_copy is invalid).
+// A data OBU (types 3 to 23) ends the section; reserved types are skipped.
+// Nothing here decides what this library decodes: iamf_presentation_support()
+// does, for the presentation that is selected.
+struct DescriptorStep {
+    bool ends{};
+    std::optional<std::string> error; // Invalid data, described.
+    std::optional<std::uint32_t> element;
+};
+DescriptorStep record_descriptor(IamfDescriptors& out, bool& header, const Obu& obu,
+                                 std::span<const std::uint8_t> payload);
 
 std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8_t> payload);
 std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload);

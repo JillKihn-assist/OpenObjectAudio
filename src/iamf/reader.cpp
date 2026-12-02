@@ -67,8 +67,10 @@ struct IamfReader::State {
     };
     std::map<std::uint32_t, Timeline> timelines;
     std::vector<float> scratch;
-    std::vector<std::uint64_t> codec_configs;                       // Descriptor IDs seen so far.
-    std::set<std::uint32_t> presentation_ids;
+    IamfDescriptors descriptors; // Recorded before libiamf sees them.
+    bool header_seen{}, descriptors_done{}, selected{};
+    std::uint32_t selected_id{};
+    std::uint64_t recorded_until{}; // Stream offset after the last recorded OBU.
     std::map<std::uint64_t, std::vector<std::uint64_t>> substreams; // Audio element -> substream IDs.
     // Data OBUs libiamf took since it last completed a temporal unit.
     std::set<std::uint64_t> unit_substreams;
@@ -146,7 +148,7 @@ struct IamfReader::State {
             observer_fail(IamfStage::element, IamfStatus::resource_limit, "too many element channels");
         for (const auto& e : elements) {
             if (e.sample_rate != 48000)
-                observer_fail(IamfStage::codec, IamfStatus::unsupported, "only 48 kHz LPCM is implemented", e.id);
+                observer_fail(IamfStage::codec, IamfStatus::unsupported, "only 48 kHz streams are decoded", e.id);
             if (e.channels == 0)
                 observer_fail(IamfStage::element, IamfStatus::invalid_data, "element without channels", e.id);
             if (e.channels > 255)
@@ -347,51 +349,45 @@ struct IamfReader::State {
         frame.scene = std::move(scene.frame);
     }
 
-    // Scans descriptor OBUs before libiamf sees them: profiles, codecs, references and layers.
+    // Records the descriptor OBUs before libiamf sees them, as describe_iamf()
+    // reads them. What this library decodes is decided once they are complete,
+    // for the selected presentation only (select()).
     IamfStatus check_descriptor(const Obu& obu, std::span<const std::uint8_t> payload, std::uint64_t offset) {
-        if (obu.type == obu_sequence_header) {
-            if (!ia_code(payload))
-                return fail(IamfStage::obu, IamfStatus::invalid_data, offset, "IA sequence header without iamf code");
-            if (payload[4] > profile_advanced_2 && payload[5] > profile_advanced_2)
-                return fail(IamfStage::obu, IamfStatus::unsupported, offset, "IA profile beyond Advanced-2");
-        } else if (obu.type == obu_codec_config) {
-            const auto codec = parse_codec_config(payload);
-            if (!codec) return fail(IamfStage::codec, IamfStatus::invalid_data, offset, "truncated codec config");
-            if (codec->codec != "ipcm")
-                return fail(IamfStage::codec, IamfStatus::unsupported, offset,
-                            "codec " + codec->codec + " is outside the LPCM subset");
-            if (codec->sample_rate != 48000u)
-                return fail(IamfStage::codec, IamfStatus::unsupported, offset, "only 48 kHz LPCM is implemented");
-            codec_configs.push_back(codec->id);
-        } else if (obu.type == obu_audio_element) {
-            const auto e = parse_audio_element(payload);
-            if (!e) return fail(IamfStage::obu, IamfStatus::invalid_data, offset, "truncated audio element");
-            if (std::ranges::find(codec_configs, e->codec_config_id) == codec_configs.end())
-                return fail(IamfStage::obu, IamfStatus::invalid_data, offset,
-                            "audio element references an unknown codec config", 0, e->id);
-            // libiamf decodes only the layer that matches its output layout, so a
-            // scalable element would arrive as that layer alone.
-            if (e->type == IamfElementType::channel_based && e->layers == 0)
-                return fail(IamfStage::obu, IamfStatus::invalid_data, offset, "channel element without layers", 0, e->id);
-            if (e->type == IamfElementType::channel_based && e->layers != 1)
-                return fail(IamfStage::element, IamfStatus::unsupported, offset,
-                            "channel element with " + std::to_string(e->layers) +
-                                " scalable layers; only single-layer channel elements are implemented",
-                            0, e->id);
-            substreams[e->id] = std::vector<std::uint64_t>(e->substreams.begin(), e->substreams.end());
-        } else if (obu.type == obu_mix_presentation) {
-            const auto p = parse_mix_presentation(payload);
-            if (!p) return fail(IamfStage::obu, IamfStatus::invalid_data, offset, "truncated mix presentation");
-            if (p->sub_mixes.empty() ||
-                std::ranges::any_of(p->sub_mixes, [](const auto& s) { return s.elements.empty(); }))
-                return fail(IamfStage::obu, IamfStatus::invalid_data, offset, "mix presentation without elements");
-            for (const auto& sub : p->sub_mixes)
-                for (const auto& e : sub.elements)
-                    if (!substreams.contains(e.element_id))
-                        return fail(IamfStage::obu, IamfStatus::invalid_data, offset,
-                                    "mix presentation references an unknown audio element", 0, e.element_id);
-            presentation_ids.insert(p->id);
-        }
+        if (descriptors_done) return IamfStatus::ok;
+        const auto step = record_descriptor(descriptors, header_seen, obu, payload);
+        if (step.error)
+            return fail(obu.type == obu_codec_config ? IamfStage::codec : IamfStage::obu, IamfStatus::invalid_data, offset,
+                        *step.error, 0, step.element);
+        descriptors_done = step.ends;
+        return IamfStatus::ok;
+    }
+
+    // libiamf does not configure the selected presentation although the
+    // descriptors carry it: it configures another one, fails, or never
+    // completes. Its checks of the IA profile (IAMF section 6.2) or of the
+    // descriptors dropped the presentation.
+    IamfStatus dropped(int error) {
+        return fail(IamfStage::obu, IamfStatus::unsupported, consumed,
+                    "libiamf does not configure mix presentation " + std::to_string(selected_id) +
+                        ": its checks of the IA profile or the descriptors drop it",
+                    error);
+    }
+
+    // The presentation libiamf will decode (the configured ID, or the first in
+    // the stream) and whether this library can: iamf_presentation_support(),
+    // the same answer describe_iamf() callers get, so a presentation the
+    // catalogue lists as renderable is not refused for another one's codecs,
+    // rates or layers.
+    IamfStatus select() {
+        if (!header_seen) return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "no IA sequence header");
+        if (descriptors.presentations.empty())
+            return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "no mix presentation");
+        const auto id = config.mix_presentation_id.value_or(descriptors.presentations.front().id);
+        selected_id = id;
+        if (const auto refusal = iamf_presentation_support(descriptors, id))
+            return fail(refusal->stage, refusal->status, consumed, refusal->message, 0, refusal->element_id);
+        for (const auto& e : descriptors.elements)
+            substreams[e.id] = std::vector<std::uint64_t>(e.substreams.begin(), e.substreams.end());
         return IamfStatus::ok;
     }
 
@@ -414,10 +410,12 @@ struct IamfReader::State {
             case Framing::complete:
                 break;
             }
-            if (!configured) {
+            // Each OBU is recorded once, also when it waits in the buffer for the next call.
+            if (!configured && consumed + length >= recorded_until) {
                 const auto status =
                     check_descriptor(obu, span.subspan(obu.body, obu.size() - obu.body), consumed + length);
                 if (status != IamfStatus::ok) return status;
+                recorded_until = consumed + length + obu.size();
             }
             length += obu.size();
         }
@@ -482,26 +480,25 @@ struct IamfReader::State {
         std::size_t length = 0;
         if (const auto status = complete_prefix(length); status != IamfStatus::ok) return status;
         std::size_t used = 0;
-        if (!configured && length) {
+        // libiamf configures once every descriptor is known and the selected presentation is decodable.
+        if (!selected && (descriptors_done || at_end)) {
+            if (const auto status = select(); status != IamfStatus::ok) return status;
+            selected = true;
+        }
+        if (selected && !configured && length) {
             std::uint32_t taken = 0;
             const int result = IAMF_decoder_configure(decoder, buffer.data(), static_cast<std::uint32_t>(length), &taken);
-            // libiamf refuses to configure for a presentation it does not find.
-            if (result < 0 && result != IAMF_ERR_BUFFER_TOO_SMALL && !observer_failure && config.mix_presentation_id &&
-                !presentation_ids.empty() && !presentation_ids.contains(*config.mix_presentation_id))
-                return fail(IamfStage::obu, IamfStatus::not_found, consumed,
-                            "mix presentation " + std::to_string(*config.mix_presentation_id) + " is not in the stream",
-                            result);
+            // The descriptors carry the selected presentation (select()): libiamf refusing to configure drops it.
+            if (result < 0 && result != IAMF_ERR_BUFFER_TOO_SMALL && !observer_failure) return dropped(result);
             if (const auto status = after_call(result, consumed); status != IamfStatus::ok) return status;
             // libiamf keeps the descriptors it consumed, also when it needs more input.
             used = taken;
             consumed += taken;
             if (result == IAMF_OK) {
                 if (!presentation) return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "no mix presentation");
-                // libiamf falls back to another presentation when the selected one is missing.
-                if (config.mix_presentation_id && *presentation != *config.mix_presentation_id)
-                    return fail(IamfStage::obu, IamfStatus::not_found, consumed,
-                                "mix presentation " + std::to_string(*config.mix_presentation_id) +
-                                    " is not in the stream");
+                // The stream carries the selected presentation (select()); libiamf
+                // configures another one when its IA profile checks drop it.
+                if (*presentation != selected_id) return dropped(0);
                 configured = true;
                 unit_offset = consumed;
                 IAMF_StreamInfo* stream = IAMF_decoder_get_stream_info(decoder);
@@ -530,6 +527,9 @@ struct IamfReader::State {
         if (buffer.size() > config.max_buffered_bytes)
             return fail(IamfStage::obu, IamfStatus::resource_limit, consumed, "incomplete OBU beyond the buffer limit");
         if (at_end) {
+            // Complete descriptors that libiamf still does not configure: its IA
+            // profile checks dropped the selected presentation.
+            if (!configured && selected && descriptors_done) return dropped(0);
             if (!configured) return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "descriptors incomplete");
             if (!buffer.empty())
                 return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "truncated OBU at end of stream");

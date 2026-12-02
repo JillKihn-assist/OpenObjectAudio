@@ -76,18 +76,48 @@ class Source {
     std::ifstream file_;
 };
 
-IamfDescriptors describe(const fs::path &path, const char *operation) {
+// The descriptors and, for each mix presentation, why IamfReader would not
+// decode it. The answer is the reader's own: iamf_presentation_support(), then
+// a reader configured for that presentation on the descriptor OBUs alone, so
+// libiamf's IA profile checks count as well. A presentation listed as
+// renderable is the one reading delivers.
+struct Catalogue {
+    IamfDescriptors descriptors;
+    std::map<std::uint32_t, std::optional<IamfDiagnostic>> refusals;
+
+    std::optional<IamfDiagnostic> refusal(std::uint32_t id) const {
+        const auto it = refusals.find(id);
+        return it == refusals.end() ? iamf_presentation_support(descriptors, id) : it->second;
+    }
+};
+
+Catalogue describe(const fs::path &path, const char *operation) {
     Source source(path);
     std::vector<std::uint8_t> bytes, chunk;
-    IamfDescriptors descriptors;
+    Catalogue catalogue;
+    auto &descriptors = catalogue.descriptors;
     IamfDiagnostic d;
     for (;;) {
         const bool more = source.read(chunk);
         bytes.insert(bytes.end(), chunk.begin(), chunk.end());
         const auto status = describe_iamf(bytes, !more, descriptors, d);
-        if (status == IamfStatus::ok) return descriptors;
+        if (status == IamfStatus::ok) break;
         if (status != IamfStatus::need_input) fail(d, operation);
     }
+    // The descriptor OBUs and a temporal delimiter, which ends them for libiamf.
+    bytes.resize(descriptors.descriptor_bytes);
+    bytes.insert(bytes.end(), {std::uint8_t(4 << 3), 0});
+    for (const auto &p : descriptors.presentations) {
+        auto reason = iamf_presentation_support(descriptors, p.id);
+        if (!reason) {
+            IamfReader reader({.mix_presentation_id = p.id});
+            auto status = reader.push(bytes);
+            if (status == IamfStatus::ok || status == IamfStatus::need_input) status = reader.finish();
+            if (status != IamfStatus::ok && status != IamfStatus::end_of_stream) reason = reader.diagnostic();
+        }
+        catalogue.refusals[p.id] = std::move(reason);
+    }
+    return catalogue;
 }
 
 array labels(const std::vector<IamfLabel> &values) {
@@ -118,7 +148,7 @@ object element_row(const IamfElementDescriptor &e, const IamfDescriptors &all) {
             {"layers", e.type == IamfElementType::channel_based ? value(e.layers) : value(nullptr)},
             {"loudspeaker_layout", optional(e.loudspeaker_layout)}};
 }
-object presentation_row(const IamfPresentationDescriptor &p, const IamfDescriptors &all) {
+object presentation_row(const IamfPresentationDescriptor &p, const Catalogue &catalogue) {
     array sub_mixes;
     for (const auto &sub : p.sub_mixes) {
         array elements, layouts;
@@ -139,7 +169,7 @@ object presentation_row(const IamfPresentationDescriptor &p, const IamfDescripto
                                    {"default_output_mix_gain_db", sub.default_output_mix_gain_db},
                                    {"layouts", std::move(layouts)}});
     }
-    const auto reason = iamf_presentation_support(all, p.id);
+    const auto reason = catalogue.refusal(p.id);
     return {{"type", "presentation"},
             {"presentation", p.id},
             {"annotations", labels(p.annotations)},
@@ -317,12 +347,13 @@ class Render {
     std::uint64_t exported_{};
 };
 
-std::uint32_t select(const IamfRequest &request, const IamfDescriptors &d, const char *operation) {
+std::uint32_t select(const IamfRequest &request, const Catalogue &catalogue, const char *operation) {
+    const auto &d = catalogue.descriptors;
     if (d.presentations.empty())
         fail({IamfStage::obu, IamfStatus::invalid_data, d.descriptor_bytes, {}, 0, "no mix presentation"}, operation);
     // Without a choice, the first mix presentation in the stream.
     const auto id = request.presentation.value_or(d.presentations.front().id);
-    if (auto reason = iamf_presentation_support(d, id)) {
+    if (auto reason = catalogue.refusal(id)) {
         if (reason->status == IamfStatus::not_found) {
             std::string available;
             for (const auto &p : d.presentations) available += (available.empty() ? "" : ", ") + std::to_string(p.id);
@@ -337,8 +368,9 @@ std::uint32_t select(const IamfRequest &request, const IamfDescriptors &d, const
 bool iamf_target(const std::string &target) { return targets.contains(target); }
 
 void iamf_tracks(const fs::path &input) {
-    const auto d = describe(input, "tracks");
-    const bool supported = std::ranges::any_of(d.presentations, [&](const auto &p) { return !iamf_presentation_support(d, p.id); });
+    const auto catalogue = describe(input, "tracks");
+    const auto &d = catalogue.descriptors;
+    const bool supported = std::ranges::any_of(d.presentations, [&](const auto &p) { return !catalogue.refusal(p.id); });
     emit(std::cout, {{"type", "track"},
                      {"stream", 0},
                      {"media_type", "audio"},
@@ -352,15 +384,16 @@ void iamf_tracks(const fs::path &input) {
 }
 
 void iamf_presentations(const IamfRequest &request) {
-    const auto d = describe(request.input, "programmes");
-    for (const auto &p : d.presentations) emit(std::cout, presentation_row(p, d));
+    const auto catalogue = describe(request.input, "programmes");
+    for (const auto &p : catalogue.descriptors.presentations) emit(std::cout, presentation_row(p, catalogue));
 }
 
 void iamf_consume(const IamfRequest &request) {
     const bool inspect = request.command == "inspect";
     const char *operation = inspect ? "inspect" : "render";
-    const auto d = describe(request.input, operation);
-    const auto id = select(request, d, operation);
+    const auto catalogue = describe(request.input, operation);
+    const auto &d = catalogue.descriptors;
+    const auto id = select(request, catalogue, operation);
     std::unique_ptr<Outputs> outputs;
     std::ofstream file;
     std::ostream *report = &std::cout;
@@ -386,7 +419,7 @@ void iamf_consume(const IamfRequest &request) {
                    {"descriptor_bytes", d.descriptor_bytes}});
     for (const auto &c : d.codecs) emit(*report, codec_row(c));
     for (const auto &e : d.elements) emit(*report, element_row(e, d));
-    for (const auto &p : d.presentations) emit(*report, presentation_row(p, d));
+    for (const auto &p : d.presentations) emit(*report, presentation_row(p, catalogue));
 
     IamfReader reader({.mix_presentation_id = id, .epoch = 1});
     std::optional<Render> render;

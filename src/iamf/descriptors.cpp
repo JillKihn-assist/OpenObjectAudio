@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -227,6 +228,44 @@ std::optional<IamfPresentationDescriptor> parse_mix_presentation(std::span<const
     return p;
 }
 
+DescriptorStep record_descriptor(IamfDescriptors& out, bool& header, const Obu& obu,
+                                 std::span<const std::uint8_t> payload) {
+    const bool redundant = obu.flags & 0x04;
+    auto invalid = [](std::string message, std::optional<std::uint32_t> element = {}) {
+        return DescriptorStep{false, std::move(message), element};
+    };
+    if (!header && obu.type != obu_sequence_header) return invalid("stream does not start with an IA sequence header");
+    if (obu.type == obu_sequence_header) {
+        if (!ia_code(payload)) return invalid("IA sequence header without iamf code");
+        if (!header) out.primary_profile = payload[4], out.additional_profile = payload[5];
+        header = true;
+    } else if (obu.type == obu_codec_config) {
+        auto codec = parse_codec_config(payload);
+        if (!codec) return invalid("truncated codec config");
+        if (std::ranges::none_of(out.codecs, [&](const auto& c) { return c.id == codec->id; }))
+            out.codecs.push_back(std::move(*codec));
+        else if (!redundant)
+            return invalid("codec config ID " + std::to_string(codec->id) + " repeated");
+    } else if (obu.type == obu_audio_element) {
+        auto element = parse_audio_element(payload);
+        if (!element) return invalid("truncated audio element");
+        if (std::ranges::none_of(out.elements, [&](const auto& e) { return e.id == element->id; }))
+            out.elements.push_back(std::move(*element));
+        else if (!redundant)
+            return invalid("audio element ID repeated", element->id);
+    } else if (obu.type == obu_mix_presentation) {
+        auto presentation = parse_mix_presentation(payload);
+        if (!presentation) return invalid("truncated mix presentation");
+        if (std::ranges::none_of(out.presentations, [&](const auto& p) { return p.id == presentation->id; }))
+            out.presentations.push_back(std::move(*presentation));
+        else if (!redundant)
+            return invalid("mix presentation ID " + std::to_string(presentation->id) + " repeated");
+    } else if (obu.type < 24) {
+        return {true, std::nullopt, std::nullopt};
+    }
+    return {};
+}
+
 } // namespace iamf_detail
 
 using namespace iamf_detail;
@@ -259,44 +298,46 @@ IamfStatus describe_iamf(std::span<const std::uint8_t> bytes, bool at_end, IamfD
         case Framing::complete:
             break;
         }
-        const auto payload = rest.subspan(obu.body, obu.size() - obu.body);
-        const bool redundant = obu.flags & 0x04;
-        if (!header && obu.type != obu_sequence_header)
-            return fail(IamfStatus::invalid_data, at, "stream does not start with an IA sequence header");
-        if (obu.type == obu_sequence_header) {
-            if (!ia_code(payload))
-                return fail(IamfStatus::invalid_data, at, "IA sequence header without iamf code");
-            if (!header) out.primary_profile = payload[4], out.additional_profile = payload[5];
-            header = true;
-        } else if (obu.type == obu_codec_config) {
-            auto codec = parse_codec_config(payload);
-            if (!codec) return fail(IamfStatus::invalid_data, at, "truncated codec config");
-            if (std::ranges::none_of(out.codecs, [&](const auto& c) { return c.id == codec->id; }))
-                out.codecs.push_back(std::move(*codec));
-            else if (!redundant)
-                return fail(IamfStatus::invalid_data, at, "codec config ID " + std::to_string(codec->id) + " repeated");
-        } else if (obu.type == obu_audio_element) {
-            auto element = parse_audio_element(payload);
-            if (!element) return fail(IamfStatus::invalid_data, at, "truncated audio element");
-            if (std::ranges::none_of(out.elements, [&](const auto& e) { return e.id == element->id; }))
-                out.elements.push_back(std::move(*element));
-            else if (!redundant)
-                return fail(IamfStatus::invalid_data, at, "audio element ID repeated", element->id);
-        } else if (obu.type == obu_mix_presentation) {
-            auto presentation = parse_mix_presentation(payload);
-            if (!presentation) return fail(IamfStatus::invalid_data, at, "truncated mix presentation");
-            if (std::ranges::none_of(out.presentations, [&](const auto& p) { return p.id == presentation->id; }))
-                out.presentations.push_back(std::move(*presentation));
-            else if (!redundant)
-                return fail(IamfStatus::invalid_data, at, "mix presentation ID " + std::to_string(presentation->id) +
-                                                              " repeated");
-        } else if (obu.type < 24) { // A data OBU ends the descriptors; reserved types 24 to 30 are skipped.
+        const auto step = record_descriptor(out, header, obu, rest.subspan(obu.body, obu.size() - obu.body));
+        if (step.error) return fail(IamfStatus::invalid_data, at, *step.error, step.element);
+        if (step.ends) {
             out.descriptor_bytes = at;
             return IamfStatus::ok;
         }
         at += obu.size();
     }
 }
+
+namespace {
+
+// libiamf applies the IA profile rules from Base-Advanced up (the stream's
+// additional profile, capped at Advanced-2, IAMF section 6.2) and drops what
+// breaks them.
+bool profile_rules(const IamfDescriptors& descriptors) {
+    constexpr std::uint32_t base_advanced = 3;
+    return std::min(descriptors.additional_profile, profile_advanced_2) >= base_advanced;
+}
+
+// The codec configs libiamf keeps: in stream order, at most two, the second
+// only beside an LPCM config, with the same frame size and sample rate. It
+// drops the others, and with them every element and presentation that uses
+// one.
+std::vector<std::uint32_t> kept_codec_configs(const IamfDescriptors& descriptors) {
+    std::vector<const IamfCodecDescriptor*> kept;
+    for (const auto& c : descriptors.codecs) {
+        const bool lpcm_kept = std::ranges::any_of(kept, [](const auto* k) { return k->codec == "ipcm"; });
+        const bool fits = kept.size() < 2 && (kept.empty() || lpcm_kept || c.codec == "ipcm") &&
+                          std::ranges::all_of(kept, [&](const auto* k) {
+                              return k->samples_per_frame == c.samples_per_frame && k->sample_rate == c.sample_rate;
+                          });
+        if (fits || !profile_rules(descriptors)) kept.push_back(&c);
+    }
+    std::vector<std::uint32_t> ids;
+    for (const auto* c : kept) ids.push_back(c->id);
+    return ids;
+}
+
+} // namespace
 
 std::optional<IamfDiagnostic> iamf_presentation_support(const IamfDescriptors& descriptors, std::uint32_t id) {
     auto refuse = [&](IamfStage stage, IamfStatus status, std::string message, std::optional<std::uint32_t> element = {}) {
@@ -309,6 +350,7 @@ std::optional<IamfDiagnostic> iamf_presentation_support(const IamfDescriptors& d
         return refuse(IamfStage::obu, IamfStatus::not_found, "mix presentation " + std::to_string(id) + " is not in the stream");
     if (p->sub_mixes.empty()) return refuse(IamfStage::obu, IamfStatus::invalid_data, "mix presentation without elements");
     if (p->sub_mixes.size() > 2) return refuse(IamfStage::element, IamfStatus::unsupported, "OAR accepts at most two sub-mixes");
+    const auto kept = kept_codec_configs(descriptors);
     for (const auto& sub : p->sub_mixes) {
         if (sub.elements.empty()) return refuse(IamfStage::obu, IamfStatus::invalid_data, "mix presentation without elements");
         for (const auto& m : sub.elements) {
@@ -325,12 +367,36 @@ std::optional<IamfDiagnostic> iamf_presentation_support(const IamfDescriptors& d
                               e->id);
             if (c->sample_rate != 48000u)
                 return refuse(IamfStage::codec, IamfStatus::unsupported, "only 48 kHz LPCM is implemented", e->id);
+            if (std::ranges::find(kept, c->id) == kept.end())
+                return refuse(IamfStage::codec, IamfStatus::unsupported,
+                              "codec config " + std::to_string(c->id) +
+                                  " breaks the profile's limits (at most two codec configs, one of them LPCM, with one "
+                                  "frame size and sample rate)",
+                              e->id);
+            if (e->type == IamfElementType::channel_based && e->layers == 0)
+                return refuse(IamfStage::obu, IamfStatus::invalid_data, "channel element without layers", e->id);
             if (e->type == IamfElementType::channel_based && e->layers != 1)
                 return refuse(IamfStage::element, IamfStatus::unsupported,
                               "channel element with " + std::to_string(e->layers) +
                                   " scalable layers; only single-layer channel elements are implemented",
                               e->id);
         }
+    }
+    // The profile's rules for the presentation itself: with two codec configs
+    // in the stream it needs two sub-mixes, and its first sub-mix uses one
+    // codec config.
+    if (profile_rules(descriptors)) {
+        if (p->sub_mixes.size() == 1 && kept.size() > 1)
+            return refuse(IamfStage::obu, IamfStatus::unsupported,
+                          "a mix presentation of one sub-mix beside two codec configs breaks the profile's limits");
+        std::set<std::uint32_t> first;
+        for (const auto& m : p->sub_mixes.front().elements)
+            if (const auto e = std::ranges::find(descriptors.elements, m.element_id, &IamfElementDescriptor::id);
+                e != descriptors.elements.end())
+                first.insert(e->codec_config_id);
+        if (first.size() > 1)
+            return refuse(IamfStage::obu, IamfStatus::unsupported,
+                          "the first sub-mix uses two codec configs, which breaks the profile's limits");
     }
     return std::nullopt;
 }

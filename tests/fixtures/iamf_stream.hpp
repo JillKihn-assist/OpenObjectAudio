@@ -193,49 +193,60 @@ inline void string(Bytes& out, std::string_view text) {
 
 // Optional labels: (language, presentation annotation) pairs; each element is
 // annotated "element <id>" in every language.
-inline Bytes mix_presentation_obu(unsigned id, unsigned rate, const std::vector<MixElement>& elements,
-                                  unsigned output_gain_id,
+// One mix presentation with one sub-mix per entry of sub_mixes, each with its
+// elements, its own output mix gain parameter and a stereo layout.
+inline Bytes mix_presentation_obu(unsigned id, unsigned rate, const std::vector<std::vector<MixElement>>& sub_mixes,
+                                  const std::vector<unsigned>& output_gain_ids,
                                   const std::vector<std::pair<std::string_view, std::string_view>>& labels = {}) {
     Bytes p;
     leb128(p, id);
     leb128(p, labels.size()); // count_label
     for (const auto& label : labels) string(p, label.first);
     for (const auto& label : labels) string(p, label.second);
-    leb128(p, 1); // num_sub_mixes
-    leb128(p, elements.size());
-    for (const auto& e : elements) {
-        leb128(p, e.element_id);
-        for (std::size_t k = 0; k < labels.size(); ++k) string(p, "element " + std::to_string(e.element_id));
-        // headphones_rendering_mode 0, element_gain_offset_flag, binaural profile 0
-        p.push_back(e.gain_offset_q78 ? 0x20 : 0);
-        Bytes extension;
-        if (e.position_id || e.gain_offset_q78) {
-            leb128(extension, e.position_id ? 1 : 0); // num_parameters
-            if (e.position_id) {
-                leb128(extension, e.default_positions.size() == 1 ? 3 : 6); // POLAR or DUAL_POLAR
-                parameter_definition(extension, *e.position_id, e.position_rate ? e.position_rate : rate);
-                Bits bits;
-                for (const auto& value : e.default_positions) polar_bits(bits, value);
-                append(extension, bits.bytes);
+    leb128(p, sub_mixes.size()); // num_sub_mixes
+    for (std::size_t s = 0; s < sub_mixes.size(); ++s) {
+        const auto& elements = sub_mixes[s];
+        leb128(p, elements.size());
+        for (const auto& e : elements) {
+            leb128(p, e.element_id);
+            for (std::size_t k = 0; k < labels.size(); ++k) string(p, "element " + std::to_string(e.element_id));
+            // headphones_rendering_mode 0, element_gain_offset_flag, binaural profile 0
+            p.push_back(e.gain_offset_q78 ? 0x20 : 0);
+            Bytes extension;
+            if (e.position_id || e.gain_offset_q78) {
+                leb128(extension, e.position_id ? 1 : 0); // num_parameters
+                if (e.position_id) {
+                    leb128(extension, e.default_positions.size() == 1 ? 3 : 6); // POLAR or DUAL_POLAR
+                    parameter_definition(extension, *e.position_id, e.position_rate ? e.position_rate : rate);
+                    Bits bits;
+                    for (const auto& value : e.default_positions) polar_bits(bits, value);
+                    append(extension, bits.bytes);
+                }
+                if (e.gain_offset_q78) {
+                    extension.push_back(0); // element_gain_offset_type: value
+                    be16(extension, static_cast<std::uint16_t>(*e.gain_offset_q78));
+                }
             }
-            if (e.gain_offset_q78) {
-                extension.push_back(0); // element_gain_offset_type: value
-                be16(extension, static_cast<std::uint16_t>(*e.gain_offset_q78));
-            }
+            leb128(p, extension.size());
+            append(p, extension);
+            parameter_definition(p, e.mix_gain_id, rate);
+            be16(p, static_cast<std::uint16_t>(e.default_gain_q78));
         }
-        leb128(p, extension.size());
-        append(p, extension);
-        parameter_definition(p, e.mix_gain_id, rate);
-        be16(p, static_cast<std::uint16_t>(e.default_gain_q78));
+        parameter_definition(p, output_gain_ids.at(s), rate);
+        be16(p, 0);
+        leb128(p, 1);         // num_layouts
+        p.push_back(0x80);    // loudspeaker convention, sound system A (stereo)
+        p.push_back(0);       // info_type
+        be16(p, 0xe800);      // integrated loudness -24 LKFS (Q7.8)
+        be16(p, 0xff00);      // digital peak -1 dBFS
     }
-    parameter_definition(p, output_gain_id, rate);
-    be16(p, 0);
-    leb128(p, 1);         // num_layouts
-    p.push_back(0x80);    // loudspeaker convention, sound system A (stereo)
-    p.push_back(0);       // info_type
-    be16(p, 0xe800);      // integrated loudness -24 LKFS (Q7.8)
-    be16(p, 0xff00);      // digital peak -1 dBFS
     return obu(mix_presentation, p);
+}
+
+inline Bytes mix_presentation_obu(unsigned id, unsigned rate, const std::vector<MixElement>& elements,
+                                  unsigned output_gain_id,
+                                  const std::vector<std::pair<std::string_view, std::string_view>>& labels = {}) {
+    return mix_presentation_obu(id, rate, std::vector<std::vector<MixElement>>{elements}, {output_gain_id}, labels);
 }
 
 struct PolarSubblock {
@@ -316,6 +327,57 @@ inline std::int16_t tone(unsigned signal, std::int64_t sample) {
     const double sign = signal % 2 ? -1.0 : 1.0;
     const double value = sign * 0.5 * std::sin(2 * 3.141592653589793 * frequency * double(sample) / 48000.0);
     return static_cast<std::int16_t>(std::lround(value * 32767));
+}
+
+// One stream, five mix presentations of one element each, 480-sample units:
+// presentation 1 holds stereo 48 kHz LPCM element 10 (substream 0, tones 0
+// and 1); presentations 2 to 5 hold element 20 in Opus, element 30 in 44.1 kHz
+// LPCM, element 40 with a stereo base layer and a 5.1 layer, and element 50 in
+// 48 kHz LPCM whose codec config has 960-sample frames, which the profile's
+// codec config limits rule out. Only substream 0 carries audio frames.
+struct MixedPresentations {
+    Bytes bytes;
+    std::size_t descriptor_bytes{};
+    static constexpr unsigned frame = 480, units = 3;
+};
+inline MixedPresentations mixed_presentations() {
+    constexpr unsigned frame = MixedPresentations::frame;
+    MixedPresentations m;
+    auto& s = m.bytes;
+    append(s, ia_sequence_header());
+    append(s, lpcm_codec_config(1, frame));
+    Bytes opus;
+    leb128(opus, 2);
+    tag(opus, "Opus");
+    leb128(opus, 960);
+    be16(opus, static_cast<std::uint16_t>(-4));
+    opus.push_back(1); // OpusSpecific: version, channels, pre_skip, input rate, gain, mapping family
+    opus.push_back(2);
+    be16(opus, 312);
+    be32(opus, 48000);
+    be16(opus, 0);
+    opus.push_back(0);
+    append(s, obu(codec_config, opus));
+    append(s, lpcm_codec_config(3, frame, 16, 44100));
+    append(s, lpcm_codec_config(5, 2 * frame));
+    append(s, channel_element(10, 1, {0}, 1, 1));
+    append(s, channel_element(20, 2, {1}, 1, 1));
+    append(s, channel_element(30, 3, {2}, 1, 1));
+    append(s, layered_channel_element(40, 1, {3, 4, 5, 6}, {{1, 1, 1}, {2, 3, 1}}));
+    append(s, channel_element(50, 5, {7}, 1, 1));
+    for (unsigned p = 1; p <= 5; ++p)
+        append(s, mix_presentation_obu(p, 48000, {{10 * p, 40 + p, 0, {}, {}}}, 50 + p, {{"en-us", "p"}}));
+    m.descriptor_bytes = s.size();
+    for (unsigned u = 0; u < MixedPresentations::units; ++u) {
+        append(s, obu(temporal_delimiter, {}));
+        std::vector<std::int16_t> stereo(2 * frame);
+        for (unsigned n = 0; n < frame; ++n) {
+            stereo[2 * n] = tone(0, std::int64_t(u) * frame + n);
+            stereo[2 * n + 1] = tone(1, std::int64_t(u) * frame + n);
+        }
+        append(s, lpcm_frame(0, stereo));
+    }
+    return m;
 }
 
 } // namespace iamf_fixture

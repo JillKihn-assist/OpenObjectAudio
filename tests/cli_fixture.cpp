@@ -384,6 +384,11 @@ Bytes build() {
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     const auto mode = std::string_view(argv[1]);
+    if (mode == "iamf-mixed") {
+        std::ofstream out(argv[2], std::ios::binary);
+        write_frame(out, iamf_fixture::mixed_presentations().bytes);
+        return out ? 0 : 1;
+    }
     if (mode == "iamf-presentations") {
         const auto bytes = iamf_presentations::build();
         std::ofstream(argv[2], std::ios::binary).write(reinterpret_cast<const char *>(bytes.data()),
