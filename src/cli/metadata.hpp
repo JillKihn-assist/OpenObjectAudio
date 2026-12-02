@@ -22,6 +22,8 @@ json::object frame_metadata(const ooa_api_v1 &, const ooa_frame *, const ooa_fra
                             std::vector<Plane> &);
 json::object diagnostic(const ooa_diagnostic &);
 uint64_t ordered_mask(const std::vector<uint32_t> &roles);
+// Whether a file is a raw IA sequence (starts with an IA sequence header OBU).
+bool is_iamf(const std::filesystem::path &path);
 // One JSONL row; throws when the stream fails.
 void emit(std::ostream &out, json::object row);
 } // namespace cli

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Raw IAMF files in the CLI: tracks, the mix presentation catalogue, inspect,
-// and render through the IAMF adapter and the OAR renderer.
+// IAMF in the CLI, raw or as an IAMF track of an ISO base media file: tracks,
+// the mix presentation catalogue, inspect, and render through the IAMF
+// adapter and the OAR renderer.
 #pragma once
 #include "metadata.hpp"
 #include <cstdint>
@@ -12,11 +13,14 @@ namespace cli {
 struct IamfRequest {
     std::string command, input, output, target;
     std::optional<std::uint32_t> presentation;
+    std::optional<unsigned> stream; // The MP4 track index; a raw file has stream 0.
     bool overwrite{};
 };
 // The target names render accepts for IAMF input.
 bool iamf_target(const std::string &name);
-void iamf_tracks(const std::filesystem::path &input);
+// Whether an ISO base media file has an IAMF sample entry.
+bool iamf_mp4(const std::filesystem::path &input);
+void iamf_tracks(const std::filesystem::path &input, std::optional<unsigned> stream);
 void iamf_presentations(const IamfRequest &request);
 void iamf_consume(const IamfRequest &request);
 json::object iamf_capabilities();

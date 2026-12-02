@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <fstream>
 #include <stdexcept>
 
 namespace cli {
@@ -454,5 +455,26 @@ object diagnostic(const ooa_diagnostic &d) {
             {"issue_bit", known(d.issue_known, d.issue_bit)},
             {"native_issue", known(d.issue_known, d.native_issue)},
             {"origin", known(d.origin_known, d.property_origin)}};
+}
+// A raw IAMF file starts with an IA sequence header OBU: obu_type 31, obu_size,
+// an optional extension header, then the four bytes "iamf".
+bool is_iamf(const std::filesystem::path &path) {
+    std::ifstream file(path, std::ios::binary);
+    std::array<unsigned char, 32> head{};
+    file.read(reinterpret_cast<char *>(head.data()), head.size());
+    const auto size = static_cast<std::size_t>(file.gcount());
+    if (size < 6 || head[0] >> 3 != 31) return false;
+    std::size_t i = 1;
+    while (i < size && head[i] & 0x80) ++i;
+    ++i;
+    if (head[0] & 1) {
+        std::uint64_t extension = 0;
+        for (unsigned shift = 0; i < size; shift += 7) {
+            extension |= std::uint64_t(head[i] & 0x7f) << shift;
+            if (!(head[i++] & 0x80)) break;
+        }
+        i += extension;
+    }
+    return i + 4 <= size && std::equal(head.begin() + i, head.begin() + i + 4, "iamf");
 }
 } // namespace cli
