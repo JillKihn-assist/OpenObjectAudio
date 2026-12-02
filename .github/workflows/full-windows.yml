@@ -106,8 +106,9 @@ jobs:
           done
 
       # The installed CLI renders real multichannel files: libiamf's conformance
-      # vectors against their iamf-tools references, and the Dolby-encoded
-      # 9.1.6 bed slice by slice, as in the Linux workflow.
+      # vectors against their iamf-tools references (the Opus ones by libiamf's
+      # rule for lossy codecs), and the Dolby-encoded 9.1.6 bed slice by slice,
+      # as in the Linux workflow.
       - name: Installed CLI on real material
         run: |
           set -euo pipefail
@@ -144,6 +145,7 @@ jobs:
               print(f'{case["id"]} | {pcm["max_abs_error"]:.3g} | {pcm["rms_error"]:.3g} | {pcm.get("saturated_actual", "-")}')
           EOF
           python tests/iamf_mp4_equivalence.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-mp4"
+          python tests/iamf_opus_conformance.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-opus"
           python tests/eac3_916_identity.py --cli "$cli" --input "$corpus/dee_joc_916.ec3" --work "$RUNNER_TEMP/joc-916"
 
       - name: Rerun reuses every dependency
