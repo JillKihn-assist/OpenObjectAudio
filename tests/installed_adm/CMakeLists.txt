@@ -29,3 +29,14 @@ if(OOA_TEST_COEXISTENCE)
     set_target_properties(ooa_installed_adm_coexist PROPERTIES CXX_EXTENSIONS OFF ENABLE_EXPORTS ON)
     add_test(NAME ooa.installed_adm_coexist COMMAND ooa_installed_adm_coexist "${OOA_ADM_FIXTURE_DIR}")
 endif()
+
+# Windows resolves DLLs through PATH: use the installed ADM DLL in place, wherever
+# the SDK directory has been moved. A missing DLL would otherwise stop the test
+# at a loader dialog.
+if(WIN32)
+    if(CMAKE_VERSION VERSION_LESS 3.22)
+        message(FATAL_ERROR "the Windows consumer tests need CMake 3.22 or newer")
+    endif()
+    set_tests_properties(ooa.installed_adm PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<SHELL_PATH:$<TARGET_FILE_DIR:OpenObjectAudioAdm::adm>>")
+endif()
