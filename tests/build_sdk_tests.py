@@ -106,6 +106,53 @@ class CacheTests(unittest.TestCase):
         self.cache.machine = {"tools": {"cc": "upgraded"}}
         self.assertNotEqual(self.ensure()["key"], first["key"])
 
+    def test_msvc_options_and_search_paths_select_a_new_build(self):
+        first = self.ensure()
+        for variable, value in (("CL", "/O1"), ("_CL_", "/DOOA_REVIEW=1"), ("LINK", "/DEBUG"), ("_LINK_", "/LTCG"),
+                                ("INCLUDE", "C:/other/include"), ("LIB", "C:/other/lib"), ("LIBPATH", "C:/other")):
+            with self.subTest(variable=variable), mock.patch.dict(os.environ, {variable: value}):
+                changed = self.ensure()
+                self.assertFalse(changed["reused"])
+                self.assertNotEqual(changed["key"], first["key"])
+        self.assertTrue(self.ensure()["reused"])
+
+    def test_tools_found_on_path_are_the_identity(self):
+        """Two directories each hold a compiler named like MSVC's cl and an sh, which print a
+        different version. The one PATH selects is recorded with its path, banner and, for
+        the MSVC names, its digest; switching PATH alone rebuilds, going back reuses."""
+        directories = []
+        for label in ("A", "B"):
+            directory = self.materials.parent / f"tools-{label}"
+            directory.mkdir()
+            for name in ("cl", "sh"):
+                if os.name == "nt":
+                    (directory / f"{name}.bat").write_text(f"@echo {name} version {label}\r\n@exit /b 2\r\n")
+                else:
+                    script = directory / name
+                    script.write_text(f"#!/bin/sh\necho {name} version {label}\nexit 2\n")
+                    script.chmod(0o755)
+            directories.append(directory)
+        machines = []
+        with mock.patch.object(build_sdk, "MSVC_TOOLS", ("cl",)):
+            for directory in directories:
+                with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([str(directory), os.environ["PATH"]])}):
+                    machines.append(build_sdk.toolchain())
+        a, b = machines
+        self.assertEqual(Path(a["tools"]["cl"]["path"]).parent, directories[0].resolve())
+        self.assertEqual((a["tools"]["cl"]["version"], b["tools"]["cl"]["version"]), ("cl version A", "cl version B"))
+        self.assertNotEqual(a["tools"]["cl"]["sha256"], b["tools"]["cl"]["sha256"])
+        self.assertEqual(Path(b["tools"]["sh"]["path"]).parent, directories[1].resolve())
+        self.cache.machine = a
+        first = self.ensure()
+        self.assertTrue(self.ensure()["reused"])
+        self.cache.machine = b
+        switched = self.ensure()
+        self.assertFalse(switched["reused"])
+        self.assertNotEqual(switched["key"], first["key"])
+        self.cache.machine = a
+        self.assertEqual(self.ensure()["prefix"], first["prefix"])
+        self.assertEqual(self.runs(), 2)
+
     def test_target_platform_and_generator_select_a_new_build(self):
         first = self.ensure()
         for variable, value in (("MACOSX_DEPLOYMENT_TARGET", "13.0"), ("SDKROOT", "/sdk"),
@@ -252,6 +299,18 @@ class BuildCommandTests(unittest.TestCase):
             arguments += ["--keep", str(report)]
         with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
             return build_sdk.main(arguments)
+
+    def test_msvc_options_rebuild_dependencies_and_reconfigure_the_tree(self):
+        self.assertEqual(self.build(), 0)
+        self.assertTrue(all(not c["reused"] for c in self.report()["components"]))
+        self.assertEqual(self.build(), 0)
+        self.assertEqual(self.report()["build_tree"], "reused")
+        self.assertTrue(all(c["reused"] for c in self.report()["components"]))
+        with mock.patch.dict(os.environ, {"CL": "/DOOA_REVIEW=1"}):
+            self.assertEqual(self.build(), 0)
+            report = self.report()
+            self.assertEqual(report["build_tree"], "reconfigured")
+            self.assertTrue(all(not c["reused"] for c in report["components"]))
 
     def test_separate_directories_build_and_install_again(self):
         for run in range(2):

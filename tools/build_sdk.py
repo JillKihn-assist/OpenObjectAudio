@@ -34,7 +34,13 @@ TREE_RECORD = "ooa-sdk-tree.json"
 ENV_VARIABLES = ("CC", "CXX", "CPPFLAGS", "CFLAGS", "CXXFLAGS", "LDFLAGS", "AR", "RANLIB",
                  "MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "DEVELOPER_DIR", "CMAKE_OSX_ARCHITECTURES",
                  "CMAKE_TOOLCHAIN_FILE", "CMAKE_GENERATOR", "CMAKE_GENERATOR_PLATFORM",
-                 "CMAKE_GENERATOR_TOOLSET")
+                 "CMAKE_GENERATOR_TOOLSET",
+                 # MSVC's cl and link add options from CL, _CL_, LINK and _LINK_, and find headers
+                 # and libraries through INCLUDE, LIB and LIBPATH.
+                 "CL", "_CL_", "LINK", "_LINK_", "INCLUDE", "LIB", "LIBPATH")
+# The MSVC compiler, linker and librarian the Windows builds call from PATH (CMake when no
+# CC/CXX is set, FFmpeg's MSVC toolchain always).
+MSVC_TOOLS = ("cl", "link", "lib") if os.name == "nt" else ()
 PREFIX_VARIABLES = ("OOA_FFMPEG_PREFIX", "OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ETSI_TABLES_DIR",
                     "OOA_ETSI_ISF_TABLES_DIR", "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX",
                     "OOA_OAR_PREFIX", "OOA_IAMF_PREFIX")
@@ -241,17 +247,36 @@ def tool_output(command: list[str]) -> str | None:
     return (call.stdout + call.stderr).strip() if call.returncode == 0 else None
 
 
+def tool_banner(command: list[str]) -> str | None:
+    """The version banner a tool prints when run bare, whatever its exit status: MSVC's
+    tools print it (cl to stderr, link and lib to stdout) beside their usage. The first
+    line naming a version, else the first line."""
+    try:
+        call = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = [line.strip() for line in (call.stderr + "\n" + call.stdout).splitlines() if line.strip()]
+    return next((line for line in lines if "Version" in line), lines[0] if lines else None)
+
+
 def toolchain() -> dict:
-    """Compilers and build tools any step may invoke, by resolved path and version."""
-    names = {"cc", "c++", "gcc", "g++", "clang", "clang++", "cmake", "make", "ninja", "patch", "git"}
+    """Compilers and build tools any step may invoke, by resolved path and version: the ones
+    PATH selects, as the steps find them. sh runs configure scripts (FFmpeg's, through MSYS2
+    on Windows). MSVC's tools carry their banner and the digest of the executable."""
+    names = {"cc", "c++", "gcc", "g++", "clang", "clang++", "cmake", "make", "ninja", "patch", "git", "sh"}
     for variable in ("CC", "CXX"):
         if os.environ.get(variable):
             names.add(os.environ[variable].split()[0])
     tools = {}
-    for name in sorted(names):
+    for name in sorted(names | set(MSVC_TOOLS)):
         path = shutil.which(name)
-        if path:
-            tools[name] = {"path": os.path.realpath(path), "version": tool_output([path, "--version"])}
+        if not path:
+            continue
+        resolved = os.path.realpath(path)
+        if name in MSVC_TOOLS:
+            tools[name] = {"path": resolved, "version": tool_banner([path]), "sha256": digest_file(Path(resolved))}
+        else:
+            tools[name] = {"path": resolved, "version": tool_output([path, "--version"])}
     machine = {"tools": tools, "python": sys.version,
                "platform": {"system": platform.system(), "machine": platform.machine(),
                             "libc": list(platform.libc_ver()), "mac": platform.mac_ver()[0]}}

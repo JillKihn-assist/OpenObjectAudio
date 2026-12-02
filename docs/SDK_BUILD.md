@@ -82,8 +82,8 @@ python3 tools/build_sdk.py build --config full --materials /path/to/materials \
 - 组件使用的归档摘要，以及所依赖组件的身份（libadm 依赖 libear，libiamf 依赖 liboar）；
 - 对结果有影响的仓库文件内容，包括构建脚本与 CMake 配方、全部补丁、私有头、固定版本记录与 NOTICE；libear 的补丁列表取自其 `pinned.json`；
 - 步骤模板（不含路径与并行度）；
-- 影响产物或目标平台的环境：`CC`、`CXX`、`CPPFLAGS`、`CFLAGS`、`CXXFLAGS`、`LDFLAGS`、`AR`、`RANLIB`、`MACOSX_DEPLOYMENT_TARGET`、`SDKROOT`、`DEVELOPER_DIR`、`CMAKE_OSX_ARCHITECTURES`、`CMAKE_TOOLCHAIN_FILE`、`CMAKE_GENERATOR`、`CMAKE_GENERATOR_PLATFORM`、`CMAKE_GENERATOR_TOOLSET`，以及 `CMAKE_TOOLCHAIN_FILE` 所指文件内容的 SHA-256（路径不变、原地修改其中的编译参数也会选中新身份；该文件再包含的文件不跟踪）；
-- 系统与架构、C 库版本、Python 版本，`cc`、`c++`、`gcc`、`g++`、`clang`、`clang++`、`cmake`、`make`、`ninja`、`patch`、`git` 的实际路径与版本输出，以及 macOS 上的开发者目录、SDK 路径与版本。
+- 影响产物或目标平台的环境：`CC`、`CXX`、`CPPFLAGS`、`CFLAGS`、`CXXFLAGS`、`LDFLAGS`、`AR`、`RANLIB`、`MACOSX_DEPLOYMENT_TARGET`、`SDKROOT`、`DEVELOPER_DIR`、`CMAKE_OSX_ARCHITECTURES`、`CMAKE_TOOLCHAIN_FILE`、`CMAKE_GENERATOR`、`CMAKE_GENERATOR_PLATFORM`、`CMAKE_GENERATOR_TOOLSET`，MSVC 读取的 `CL`、`_CL_`、`LINK`、`_LINK_` 与 `INCLUDE`、`LIB`、`LIBPATH`，以及 `CMAKE_TOOLCHAIN_FILE` 所指文件内容的 SHA-256（路径不变、原地修改其中的编译参数也会选中新身份；该文件再包含的文件不跟踪）；
+- 系统与架构、C 库版本、Python 版本，`cc`、`c++`、`gcc`、`g++`、`clang`、`clang++`、`cmake`、`make`、`ninja`、`patch`、`git`、`sh` 的实际路径与版本输出（按 `PATH` 解析，与各步骤找到的相同），Windows 上另有 MSVC 的 `cl`、`link`、`lib` 的路径、版本横幅与可执行文件的 SHA-256，以及 macOS 上的开发者目录、SDK 路径与版本。核心配置的构建树按同一套工具链与环境判定是否重新配置。
 
 只含数据或头文件的组件（ETSI 表、libbw64）仍包含工具链信息，但不区分 Release 与 sanitizer 变体，也不随编译参数变化。
 
