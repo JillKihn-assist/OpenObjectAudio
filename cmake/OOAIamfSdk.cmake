@@ -5,6 +5,7 @@ add_library(ooa_iamf_shared SHARED
     src/iamf/reader.cpp
     src/iamf/descriptors.cpp
     src/iamf/obu.cpp
+    src/iamf/mp4.cpp
     src/iamf/oar_renderer.cpp
     src/scene.cpp
     src/scene_frame.cpp
@@ -55,7 +56,7 @@ install(TARGETS ooa_iamf_shared EXPORT OpenObjectAudioIamfTargets
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT OpenObjectAudioIamf
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT OpenObjectAudioIamf
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT OpenObjectAudioIamf)
-install(FILES include/ooa/iamf_reader.hpp include/ooa/oar_renderer.hpp include/ooa/cpp_export.hpp
+install(FILES include/ooa/iamf_reader.hpp include/ooa/iamf_mp4.hpp include/ooa/oar_renderer.hpp include/ooa/cpp_export.hpp
     include/ooa/scene.hpp include/ooa/scene_frame.hpp include/ooa/speaker_layout.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa" COMPONENT OpenObjectAudioIamf)
 install(EXPORT OpenObjectAudioIamfTargets NAMESPACE OpenObjectAudioIamf::

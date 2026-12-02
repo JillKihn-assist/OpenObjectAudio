@@ -120,6 +120,9 @@ struct IamfFrame {
 struct IamfReaderConfig {
     std::optional<std::uint32_t> mix_presentation_id; // Default: the first mix presentation in the stream.
     std::uint64_t epoch{};
+    // Media time of the first pushed temporal unit, in samples: the decode
+    // time of a container sample when decoding starts after a seek.
+    std::int64_t start_sample{};
     std::uint32_t max_elements{28};  // IAMF Advanced-2 limits.
     std::uint32_t max_channels{28};
     std::uint32_t max_buffered_bytes{2u << 20}; // One maximal OBU.
