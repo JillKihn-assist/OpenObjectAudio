@@ -331,7 +331,7 @@ inline std::int16_t tone(unsigned signal, std::int64_t sample) {
 
 // One stream, five mix presentations of one element each, 480-sample units:
 // presentation 1 holds stereo 48 kHz LPCM element 10 (substream 0, tones 0
-// and 1); presentations 2 to 5 hold element 20 in Opus, element 30 in 44.1 kHz
+// and 1); presentations 2 to 5 hold element 20 in FLAC, element 30 in 44.1 kHz
 // LPCM, element 40 with a stereo base layer and a 5.1 layer, and element 50 in
 // 48 kHz LPCM whose codec config has 960-sample frames, which the profile's
 // codec config limits rule out. Only substream 0 carries audio frames.
@@ -346,18 +346,21 @@ inline MixedPresentations mixed_presentations() {
     auto& s = m.bytes;
     append(s, ia_sequence_header());
     append(s, lpcm_codec_config(1, frame));
-    Bytes opus;
-    leb128(opus, 2);
-    tag(opus, "Opus");
-    leb128(opus, 960);
-    be16(opus, static_cast<std::uint16_t>(-4));
-    opus.push_back(1); // OpusSpecific: version, channels, pre_skip, input rate, gain, mapping family
-    opus.push_back(2);
-    be16(opus, 312);
-    be32(opus, 48000);
-    be16(opus, 0);
-    opus.push_back(0);
-    append(s, obu(codec_config, opus));
+    Bytes flac;
+    leb128(flac, 2);
+    tag(flac, "fLaC");
+    leb128(flac, 2 * frame);
+    be16(flac, 0);
+    flac.push_back(0x80); // The last METADATA_BLOCK: STREAMINFO, 34 bytes.
+    flac.push_back(0);
+    be16(flac, 34);
+    be16(flac, 2 * frame); // minimum and maximum block size
+    be16(flac, 2 * frame);
+    flac.insert(flac.end(), 6, 0); // frame sizes unknown
+    // 48000 Hz in 20 bits, 2 channels and 16 bits (minus one), no total sample count.
+    be32(flac, (48000u << 12) | (1u << 9) | (15u << 4));
+    flac.insert(flac.end(), 4 + 16, 0); // total samples (low bits), MD5
+    append(s, obu(codec_config, flac));
     append(s, lpcm_codec_config(3, frame, 16, 44100));
     append(s, lpcm_codec_config(5, 2 * frame));
     append(s, channel_element(10, 1, {0}, 1, 1));

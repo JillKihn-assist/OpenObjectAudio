@@ -444,7 +444,7 @@ void test_descriptors_and_selection() {
     if (status == IamfStatus::ok || status == IamfStatus::need_input) status = missing.finish();
     CHECK(status == IamfStatus::not_found && missing.diagnostic().message.find("7") != std::string::npos);
     // Codecs, rates and layers the reader refuses are still described, with the reason.
-    for (const auto& [options, stage, text] : {std::tuple{Options{.codec = "Opus"}, IamfStage::codec, "Opus"},
+    for (const auto& [options, stage, text] : {std::tuple{Options{.codec = "mp4a"}, IamfStage::codec, "mp4a"},
                                                std::tuple{Options{.sample_rate = 44100}, IamfStage::codec, "48 kHz"},
                                                std::tuple{Options{.layered_bed = true}, IamfStage::element, "2 scalable"}}) {
         IamfDescriptors other;
@@ -495,9 +495,9 @@ void test_rejected_input() {
         const auto d = rejection(bad);
         CHECK(d.stage == IamfStage::obu && d.status == IamfStatus::resource_limit);
     }
-    // Unsupported codec, sample rate and profile.
-    CHECK(rejection(stream({.codec = "Opus"})).stage == IamfStage::codec);
-    CHECK(rejection(stream({.codec = "Opus"})).status == IamfStatus::unsupported);
+    // Undecoded codec, sample rate and profile.
+    CHECK(rejection(stream({.codec = "mp4a"})).stage == IamfStage::codec);
+    CHECK(rejection(stream({.codec = "mp4a"})).status == IamfStatus::unsupported);
     const auto rate = rejection(stream({.sample_rate = 44100}));
     CHECK(rate.stage == IamfStage::codec && rate.status == IamfStatus::unsupported);
     const auto profile = rejection(stream({.primary_profile = 7}));
@@ -523,8 +523,8 @@ void test_rejected_input() {
           layered.element_id == bed_element_id && layered.message.find("2 scalable layers") != std::string::npos);
 }
 
-// The stream of mixed_presentations(): presentation 1 plain LPCM, 2 to 5 an
-// Opus element, a 44.1 kHz element, a layered element and a codec config the
+// The stream of mixed_presentations(): presentation 1 plain LPCM, 2 to 5 a
+// FLAC element, a 44.1 kHz element, a layered element and a codec config the
 // profile's limits rule out (libiamf drops it). The catalogue (iamf_presentation_support) and
 // the reader give the same answer for each: presentation 1 decodes, also when
 // chosen by default, and the others are refused with the catalogue's stage,
@@ -540,7 +540,7 @@ void test_presentations_are_judged_alone() {
           described.descriptor_bytes == descriptors_end);
     CHECK(!iamf_presentation_support(s) && !iamf_presentation_support(s, {.mix_presentation_id = 1}));
     const std::tuple<unsigned, IamfStage, const char*> refused[]{
-        {2, IamfStage::codec, "codec Opus"}, {3, IamfStage::codec, "48 kHz"}, {4, IamfStage::element, "2 scalable"},
+        {2, IamfStage::codec, "codec fLaC"}, {3, IamfStage::codec, "48 kHz"}, {4, IamfStage::element, "2 scalable"},
         {5, IamfStage::codec, "codec config 5 breaks the profile's limits"}};
     for (const auto& [id, stage, text] : refused) {
         const auto reason = iamf_presentation_support(s, {.mix_presentation_id = id});

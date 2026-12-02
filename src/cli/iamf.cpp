@@ -743,7 +743,9 @@ void iamf_consume(const IamfRequest &request) {
 json::object iamf_capabilities() {
     array names;
     for (const auto &[target, _] : targets) names.push_back(value(target));
-    return {{"codecs", array{"ipcm"}},
+    array codecs;
+    for (const auto &codec : iamf_decoded_codecs()) codecs.push_back(value(codec));
+    return {{"codecs", std::move(codecs)},
             {"sample_rates", array{48000}},
             {"targets", std::move(names)},
             {"max_sub_mixes", 2},

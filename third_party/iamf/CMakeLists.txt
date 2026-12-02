@@ -5,18 +5,21 @@ include(FetchContent)
 # Static libiamf for the private OOA IAMF adapter. The pinned archive holds
 # libiamf's code/ directory; this recipe compiles it against the liboar prefix
 # from third_party/oar instead of libiamf's own OAR submodule, so one OAR is
-# linked. Codec libraries are not fetched: only LPCM (ipcm) is decoded.
+# linked. Besides LPCM (ipcm), libiamf decodes Opus with the pinned libopus,
+# built here from its release archive; AAC and FLAC stay disabled.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_INSTALL_LIBDIR lib CACHE PATH "" FORCE)
 set(IAMF_ARCHIVE "" CACHE FILEPATH "Local pinned libiamf code/ tar")
 set(OAR_PREFIX "" CACHE PATH "Prefix built by third_party/oar")
+set(OPUS_ARCHIVE "" CACHE FILEPATH "Local pinned libopus release archive")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/pinned.json")
 
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/pinned.json" pin)
 string(JSON iamf_sha GET "${pin}" archive_sha256)
 string(JSON oar_commit GET "${pin}" oar_commit)
-if(NOT EXISTS "${IAMF_ARCHIVE}")
-    message(FATAL_ERROR "Supply the local IAMF_ARCHIVE")
+string(JSON opus_sha GET "${pin}" dependencies opus archive_sha256)
+if(NOT EXISTS "${IAMF_ARCHIVE}" OR NOT EXISTS "${OPUS_ARCHIVE}")
+    message(FATAL_ERROR "Supply the local IAMF_ARCHIVE and OPUS_ARCHIVE")
 endif()
 if(NOT EXISTS "${OAR_PREFIX}/ooa-oar.json")
     message(FATAL_ERROR "OAR_PREFIX must be a prefix installed by third_party/oar")
@@ -36,6 +39,16 @@ if(NOT patch_sha STREQUAL expected)
 endif()
 find_package(Git REQUIRED)
 
+# Static libopus without programs, tests or package files. Intrinsics are off,
+# so every machine runs the same C code and decodes to the same samples.
+foreach(option OPUS_BUILD_SHARED_LIBRARY OPUS_BUILD_TESTING OPUS_BUILD_PROGRAMS OPUS_INSTALL_PKG_CONFIG_MODULE
+        OPUS_INSTALL_CMAKE_CONFIG_MODULE BUILD_TESTING)
+    set(${option} OFF CACHE BOOL "" FORCE)
+endforeach()
+set(OPUS_DISABLE_INTRINSICS ON CACHE BOOL "" FORCE)
+FetchContent_Declare(opus URL "${OPUS_ARCHIVE}" URL_HASH SHA256=${opus_sha})
+FetchContent_MakeAvailable(opus)
+
 # libiamf's own CMake would fetch codecs and build its OAR submodule.
 # The observer patch exposes the selected presentation's elements before rendering.
 string(SUBSTRING "${patch_sha}" 0 16 patch_id)
@@ -48,6 +61,13 @@ file(GLOB_RECURSE sources LIST_DIRECTORIES FALSE "${code}/src/*.c" "${code}/dep_
 list(SORT sources)
 add_library(iamf STATIC ${sources})
 set_target_properties(iamf PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_compile_definitions(iamf PRIVATE CONFIG_OPUS_CODEC)
+target_link_libraries(iamf PRIVATE opus)
+# libiamf includes <opus/opus.h>, as libopus installs it; the source tree keeps
+# the headers directly in include/.
+file(GLOB opus_headers "${opus_SOURCE_DIR}/include/*.h")
+file(COPY ${opus_headers} DESTINATION "${CMAKE_BINARY_DIR}/opus-include/opus")
+target_include_directories(iamf PRIVATE "${CMAKE_BINARY_DIR}/opus-include")
 target_include_directories(iamf PRIVATE
     "${code}/include" "${code}/dep_external/include"
     "${OAR_PREFIX}/include/oar" "${OAR_PREFIX}/include/oar/internal"
@@ -57,6 +77,7 @@ install(TARGETS iamf ARCHIVE DESTINATION lib)
 install(FILES "${code}/include/IAMF_decoder.h" "${code}/include/IAMF_defines.h" "${code}/include/IAMF_observer.h"
     DESTINATION include/iamf)
 install(FILES "${code}/LICENSE" "${code}/PATENTS" DESTINATION share/licenses/libiamf)
+install(FILES "${opus_SOURCE_DIR}/COPYING" DESTINATION share/licenses/opus)
 install(FILES "${code}/src/iamf_dec/resample.license" DESTINATION share/licenses/libiamf RENAME speex-resampler.license)
 install(FILES "${code}/dep_external/src/wav/dep_wavwriter.license" DESTINATION share/licenses/libiamf)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/pinned.json" "${patch}" DESTINATION share/ooa-iamf)

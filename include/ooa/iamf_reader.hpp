@@ -196,6 +196,9 @@ struct IamfDescriptors {
 [[nodiscard]] OOA_CPP_PUBLIC IamfStatus describe_iamf(std::span<const std::uint8_t> bytes, bool at_end,
                                                       IamfDescriptors& descriptors, IamfDiagnostic& diagnostic);
 
+// The codecs IamfReader decodes, as IAMF codec_id four-character codes.
+[[nodiscard]] OOA_CPP_PUBLIC std::vector<std::string> iamf_decoded_codecs();
+
 // What IamfReader(config) makes of a stream's descriptor OBUs: nothing when
 // it configures the selected mix presentation (config.mix_presentation_id, or
 // the first in the stream), otherwise the diagnostic it reports. That covers

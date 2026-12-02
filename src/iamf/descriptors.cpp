@@ -339,6 +339,8 @@ std::vector<std::uint32_t> kept_codec_configs(const IamfDescriptors& descriptors
 
 } // namespace
 
+std::vector<std::string> iamf_decoded_codecs() { return decoded_codecs(); }
+
 std::optional<IamfDiagnostic> iamf_detail::presentation_precheck(const IamfDescriptors& descriptors, std::uint32_t id) {
     auto refuse = [&](IamfStage stage, IamfStatus status, std::string message, std::optional<std::uint32_t> element = {}) {
         return IamfDiagnostic{stage, status, 0, element, 0, std::move(message)};
@@ -362,11 +364,8 @@ std::optional<IamfDiagnostic> iamf_detail::presentation_precheck(const IamfDescr
             if (c == descriptors.codecs.end())
                 return refuse(IamfStage::obu, IamfStatus::invalid_data, "audio element references an unknown codec config",
                               e->id);
-            if (c->codec != "ipcm")
-                return refuse(IamfStage::codec, IamfStatus::unsupported, "codec " + c->codec + " is outside the LPCM subset",
-                              e->id);
-            if (c->sample_rate != 48000u)
-                return refuse(IamfStage::codec, IamfStatus::unsupported, "only 48 kHz LPCM is implemented", e->id);
+            if (const auto refusal = codec_refusal(c->codec, c->sample_rate))
+                return refuse(IamfStage::codec, IamfStatus::unsupported, *refusal, e->id);
             if (std::ranges::find(kept, c->id) == kept.end())
                 return refuse(IamfStage::codec, IamfStatus::unsupported,
                               "codec config " + std::to_string(c->id) +

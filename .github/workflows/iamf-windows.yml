@@ -84,7 +84,7 @@ jobs:
           cmake --build "$RUNNER_TEMP/oar-build" --config Release --parallel 4
           cmake --install "$RUNNER_TEMP/oar-build" --config Release
           cmake -S third_party/iamf -B "$RUNNER_TEMP/iamf-build" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/iamf" \
-            -DIAMF_ARCHIVE="$m/libiamf.tar" -DOAR_PREFIX="$RUNNER_TEMP/oar"
+            -DIAMF_ARCHIVE="$m/libiamf.tar" -DOPUS_ARCHIVE="$m/opus.tar.gz" -DOAR_PREFIX="$RUNNER_TEMP/oar"
           cmake --build "$RUNNER_TEMP/iamf-build" --config Release --parallel 4
           cmake --install "$RUNNER_TEMP/iamf-build" --config Release
 

@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace ooa::iamf_detail {
 
@@ -28,6 +29,24 @@ constexpr std::size_t obu_max_size = 2u << 20; // IAMF section 3.2: an OBU is at
 constexpr std::uint32_t profile_advanced_2 = 5; // IAMF section 4: Simple 0 ... Advanced-2 5.
 
 inline bool audio_frame(unsigned type) { return type >= obu_audio_frame && type <= obu_audio_frame_id17; }
+
+// The codecs this build's libiamf decodes: LPCM always, Opus with the pinned libopus.
+inline const std::vector<std::string>& decoded_codecs() {
+#ifdef OOA_IAMF_OPUS
+    static const std::vector<std::string> codecs{"ipcm", "Opus"};
+#else
+    static const std::vector<std::string> codecs{"ipcm"};
+#endif
+    return codecs;
+}
+// Why a codec configuration is not decoded, or nothing when it is: a decoded
+// codec at 48 kHz, the rate of the renderers.
+inline std::optional<std::string> codec_refusal(const std::string& codec, std::optional<std::uint32_t> rate) {
+    const auto& codecs = decoded_codecs();
+    if (std::ranges::find(codecs, codec) == codecs.end()) return "codec " + codec + " is not decoded by this build";
+    if (rate != 48000u) return "only 48 kHz streams are decoded";
+    return {};
+}
 inline bool descriptor(unsigned type) {
     return type == obu_sequence_header || type == obu_codec_config || type == obu_audio_element ||
            type == obu_mix_presentation;

@@ -51,6 +51,7 @@ struct IamfReader::State {
     std::vector<std::uint8_t> buffer;
     std::uint64_t consumed{};        // Stream bytes handed to libiamf.
     std::uint64_t unit_offset{};     // First byte of the unit being decoded.
+    bool unit_delivered{};           // libiamf delivered a unit during the current call.
     std::uint64_t units{};
     std::int64_t next_sample{};
     std::vector<IamfElementInfo> elements;
@@ -260,6 +261,7 @@ struct IamfReader::State {
         pending = {};
         frame.unit = units++;
         frame.source_byte_offset = unit_offset;
+        unit_delivered = true;
         frame.info.epoch = config.epoch;
         frame.info.start_sample = next_sample;
         if (frame.elements.empty()) frame.info.sample_count = frames;
@@ -517,7 +519,9 @@ struct IamfReader::State {
             note_taken(used, used + taken);
             used += taken;
             consumed += taken;
-            if (result > 0) {
+            // A unit is complete when libiamf delivers it, also one trimmed whole that yields no samples.
+            if (result > 0 || unit_delivered) {
+                unit_delivered = false;
                 unit_offset = consumed;
                 unit_open = false;
                 unit_substreams.clear();

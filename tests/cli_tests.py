@@ -1434,7 +1434,7 @@ class IamfFileTests(unittest.TestCase):
         return output, self.rows(output)
 
     def test_capabilities_report_iamf_rendering(self):
-        self.assertEqual(self.capabilities["codecs"], ["ipcm"])
+        self.assertEqual(self.capabilities["codecs"], ["ipcm", "Opus"])
         self.assertEqual(self.capabilities["sample_rates"], [48000])
         self.assertEqual(sorted(self.capabilities["targets"]),
                          ["2.0", "5.1", "5.1.4", "7.1", "7.1.4", "9.1.6", "binaural"])
@@ -1537,7 +1537,7 @@ class IamfFileTests(unittest.TestCase):
         self.assertEqual([u["render"]["last"] for u in units], [False, False, False, True])
 
     def test_catalogue_and_reading_agree_presentation_by_presentation(self):
-        """In one file, presentation 1 is 48 kHz LPCM; 2 to 5 use Opus, 44.1 kHz, two layers and a codec
+        """In one file, presentation 1 is 48 kHz LPCM; 2 to 5 use FLAC, 44.1 kHz, two layers and a codec
         config beyond the profile's limits. The catalogue lists 1 as renderable and each other one with
         the reason rendering gives; rendering 1 (also by default) works, the others fail with that reason."""
         mixed = self.work / "mixed.iamf"
@@ -1546,7 +1546,7 @@ class IamfFileTests(unittest.TestCase):
         self.assertEqual(sorted(rows), [1, 2, 3, 4, 5])
         self.assertEqual([rows[p]["renderable"] for p in sorted(rows)], [True, False, False, False, False])
         self.assertIsNone(rows[1]["reason"])
-        for text, p in (("codec Opus", 2), ("48 kHz", 3), ("2 scalable layers", 4), ("codec config 5", 5)):
+        for text, p in (("codec fLaC", 2), ("48 kHz", 3), ("2 scalable layers", 4), ("codec config 5", 5)):
             self.assertIn(text, rows[p]["reason"])
         for args in ((), ("--presentation", 1)):
             output = self.work / f"mixed{len(args)}.wav"
