@@ -11,14 +11,16 @@ git -c core.autocrlf=false -c core.eol=lf archive --format=tar --prefix=libiamf-
   63cafdd9b2d7bdba08cfeec2f008718198d7362e code > libiamf-2.0.1-code.tar
 ```
 
-配方需要 CMake 3.28+ 与 C11 编译器，以及 [OAR 配方](../oar/README.md)安装的前缀。libiamf 自身的 CMake 会下载编码库并构建其 OAR 子模块；本配方不使用它，而是应用固定补丁 [observer.patch](observer.patch)（为所选 mix presentation 增加渲染前观察回调，见[适配器](../../docs/formats/iamf-oar.md#适配器)），再把 `code/src` 与 wav 写出器编译为静态库 `iamf`，链接时与 OAR 前缀中的同一份 liboar 配合。配置时核对 OAR 前缀的提交与 libiamf 2.0.1 的子模块提交一致。不获取任何编码库，解码器只启用 LPCM（`ipcm`）。
+配方需要 CMake 3.28+ 与 C11 编译器，以及 [OAR 配方](../oar/README.md)安装的前缀。libiamf 自身的 CMake 会下载编码库并构建其 OAR 子模块；本配方不使用它，而是应用固定补丁 [observer.patch](observer.patch)（为所选 mix presentation 增加渲染前观察回调，见[适配器](../../docs/formats/iamf-oar.md#适配器)），再把 `code/src` 与 wav 写出器编译为静态库 `iamf`，链接时与 OAR 前缀中的同一份 liboar 配合。配置时核对 OAR 前缀的提交与 libiamf 2.0.1 的子模块提交一致。
+
+解码器启用 LPCM（`ipcm`）与 Opus。Opus 由 [libopus 1.5.2](https://opus-codec.org/) 的官方发布包构建（版本、来源与 SHA-256 记在 `pinned.json` 的 `dependencies.opus`，另见 Xiph 的 [SHA256SUMS](https://downloads.xiph.org/releases/opus/SHA256SUMS.txt)）：只构建静态库，不构建程序、测试与包配置文件，关闭 SIMD 内建函数，各机器运行同一份 C 代码。AAC（fdk-aac 的许可另有限制）与 FLAC 不构建，相应流在适配器中以原因拒绝。
 
 ```sh
 cmake -S third_party/iamf -B build/iamf-deps -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX=/path/to/iamf-prefix \
-  -DIAMF_ARCHIVE=/path/to/libiamf-2.0.1-code.tar -DOAR_PREFIX=/path/to/oar-prefix
+  -DIAMF_ARCHIVE=/path/to/libiamf-2.0.1-code.tar -DOPUS_ARCHIVE=/path/to/opus-1.5.2.tar.gz   -DOAR_PREFIX=/path/to/oar-prefix
 cmake --build build/iamf-deps --parallel
 cmake --install build/iamf-deps
 ```
 
-前缀包含 `lib/iamf` 静态库、`include/iamf/` 的公开头文件（含补丁新增的 `IAMF_observer.h`）、`ooa-iamf.json`（固定记录、所用 OAR 前缀收据的 SHA-256，以及库与头文件的 SHA-256）、`share/licenses/libiamf/`（LICENSE、PATENTS、Speex 重采样器与 wav 写出器的随附许可）和 `share/ooa-iamf/` 下的 `pinned.json` 与所用补丁。消费方按 `ooa-iamf.json` 与 `ooa-oar.json` 的链接列表依次链接 libiamf 与 liboar。
+前缀包含 `lib/iamf` 与 `lib/opus` 静态库、`include/iamf/` 的公开头文件（含补丁新增的 `IAMF_observer.h`）与 `include/opus/`、`ooa-iamf.json`（固定记录及其中的解码编码列表、所用 OAR 前缀收据的 SHA-256，以及库与头文件的 SHA-256）、`share/licenses/libiamf/`（LICENSE、PATENTS、Speex 重采样器与 wav 写出器的随附许可）、`share/licenses/opus/COPYING`（BSD-3-Clause）和 `share/ooa-iamf/` 下的 `pinned.json` 与所用补丁。消费方按 `ooa-iamf.json` 与 `ooa-oar.json` 的链接列表依次链接 libiamf、libopus 与 liboar；适配器只接受收据所列的编码。

@@ -7,7 +7,7 @@
 | 配置 | 内容 |
 | --- | --- |
 | `--config core` | 默认核心，无外部材料。解码与渲染入口按能力查询返回不支持 |
-| `--config full` | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm 与 Expat、libbw64、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵，以及 IAMF/OAR 工作线的 liboar（含双耳渲染器及其 Abseil、PFFFT、Eigen 依赖）与仅 LPCM 的 libiamf 2.0.1 前缀；产物包括 `ooa` CLI 与实验性 ADM C++ SDK |
+| `--config full` | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm 与 Expat、libbw64、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵，以及 IAMF/OAR 工作线的 liboar（含双耳渲染器及其 Abseil、PFFFT、Eigen 依赖）与解码 LPCM 和 Opus 的 libiamf 2.0.1 前缀（含 libopus 1.5.2），以及只供测试的 FFmpeg Opus 参考解码器前缀；产物包括 `ooa` CLI 与实验性 ADM C++ SDK |
 
 `--variant release` 生成 Release 产物。`--variant sanitize` 以 Debug 和 `OOA_ENABLE_SANITIZERS=ON` 构建 libooa；FFmpeg、KISS FFT、libear 与 libadm/Expat 通过 `CFLAGS`、`CXXFLAGS`、`LDFLAGS` 追加 `-fsanitize=address,undefined`，Boost 使用 `--sanitizers`。GCC 在 UBSan 下不能编译 Abseil 哈希容器中的常量表达式，因此 OAR 配方中的 C++ 部分（Abseil 与双耳渲染器）只用 ASan，liboar 的 C 源码与 libiamf 两者都用。两种变体的依赖、构建目录和安装目录各自独立。
 
@@ -49,7 +49,7 @@ python3 tools/build_sdk.py materials --check /path/to/materials
 | libbw64 0.10.0 | [bw64/pinned.json](../third_party/bw64/pinned.json) |
 | ETSI TS 103 420 V1.2.1 与 TS 103 190-2 V1.2.1 电子附件 | [third_party/etsi](../third_party/etsi/README.md)；使用与分发条件见该说明 |
 | liboar（a7a5cc8）、Abseil 20250512.1、GoogleTest 1.17.0、PFFFT（0aec032） | [oar/pinned.json](../third_party/oar/pinned.json)；Eigen 沿用 libear 的固定归档 |
-| libiamf 2.0.1 的 `code/` 目录 | [iamf/pinned.json](../third_party/iamf/pinned.json) |
+| libiamf 2.0.1 的 `code/` 目录、libopus 1.5.2 | [iamf/pinned.json](../third_party/iamf/pinned.json) |
 
 PFFFT 与 libiamf 没有发布归档。这两项材料是固定提交的 `git archive` 普通 tar（libiamf 只取 `code/`，完整标签树约含 5 GB 一致性测试素材），以 LF 换行写出；`materials` 输出的 `git` 字段给出仓库、提交、目录前缀和路径，[完整 SDK 工作流](../.github/workflows/full-linux.yml) 据此生成并核对摘要。
 
@@ -69,7 +69,7 @@ python3 tools/build_sdk.py build --config full --materials /path/to/materials \
 
 产物位置：
 
-- `CACHE/<组件>/<身份>/prefix`：依赖前缀，CMake 通过对应的 `OOA_*_PREFIX` / `OOA_ETSI_*_DIR` 使用；同一目录还保存 `ooa-sdk.log` 与完成记录 `ooa-sdk-component.json`。libadm 配方以 libear 前缀提供 Boost 头文件与许可；libiamf 配方应用固定的观察回调补丁后编译到 liboar 前缀上，两者共用同一份 OAR；libooa 以 `OOA_OAR_PREFIX`、`OOA_IAMF_PREFIX` 构建 IAMF 适配器。
+- `CACHE/<组件>/<身份>/prefix`：依赖前缀，CMake 通过对应的 `OOA_*_PREFIX` / `OOA_ETSI_*_DIR` 使用；同一目录还保存 `ooa-sdk.log` 与完成记录 `ooa-sdk-component.json`。libadm 配方以 libear 前缀提供 Boost 头文件与许可；libiamf 配方应用固定的观察回调补丁后编译到 liboar 前缀上，两者共用同一份 OAR，同时构建 libopus；libooa 以 `OOA_OAR_PREFIX`、`OOA_IAMF_PREFIX` 构建 IAMF 适配器。`opus-reference` 组件由同一 FFmpeg 源码包只构建 FFmpeg 自己的 Opus 解码器（`OOA_OPUS_REFERENCE_PREFIX`），只有测试 `ooa.iamf_opus_reference` 链接它，不进入安装的 SDK。
 - `BUILD/<配置>-<变体>`：libooa 构建树、构建树身份记录 `ooa-sdk-tree.json`，以及本次运行的报告 `ooa-sdk-build.json`。
 - `INSTALL/<配置>-<变体>`：安装好的 SDK。安装先写入同级私有目录，迁移到带空格的路径后运行消费测试，全部通过才替换同名旧 SDK；失败时删除未发布的副本与消费端构建树，原有 SDK 保持不变。
 

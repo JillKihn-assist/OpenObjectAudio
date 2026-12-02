@@ -68,16 +68,18 @@ OAR 的双耳渲染器（OBR）把通道和对象元素编码为三阶 Ambisonic
 | Eigen | `3147391`，仅 MPL-2.0 部分 | 沿用 libear 的固定归档 | MPL-2.0 |
 | GoogleTest | 1.17.0 | 同上，仅满足 OBR 构建声明，不进入产物 | BSD-3-Clause |
 | libiamf | 2.0.1 | [third_party/iamf](../../third_party/iamf/README.md)（`code/` 目录的 `git archive`） | BSD-3-Clause-Clear、AOM 专利许可 1.0；Speex 重采样器与 wav 写出器的随附许可 |
+| libopus | 1.5.2 | 同上（官方发布包，关闭 SIMD 内建函数） | BSD-3-Clause |
+| FFmpeg 的 Opus 解码器 | 9.0.2 | [third_party/ffmpeg](../../third_party/ffmpeg/README.md#opus-参考解码器)，只作测试的独立参考，不进入产物 | LGPL-2.1-or-later |
 
-首个子集只解 LPCM，不获取 Opus、FLAC 与 fdk-aac。fdk-aac 的许可另附专利与使用条件，接入 AAC 前需要单独的许可审查；Opus 与 FLAC 可按同样方式固定后加入。
+libiamf 解 LPCM 与 Opus，不获取 FLAC 与 fdk-aac。fdk-aac 的许可另附专利与使用条件，接入 AAC 前需要单独的许可审查；FLAC 可按同样方式固定后加入。
 
 ## 首个交付子集
 
 | 范围 | 首个子集 | 明确不支持（返回确定的 unsupported 诊断） |
 | --- | --- | --- |
-| Profile | IA 序列头的 primary/additional profile 在 libiamf 2.0.1 支持范围内（其能力串为 `iamf.005.005.ipcm`，即至 Advanced-2） | 更高或保留的 profile 值 |
+| Profile | IA 序列头的 primary/additional profile 在 libiamf 2.0.1 支持范围内（启用 Opus 后其能力串为 `iamf.005.005.ipcm;iamf.005.005.Opus`，即至 Advanced-2） | 更高或保留的 profile 值 |
 | 载体 | 原始 IAMF OBU 序列，任意分块输入；ISO 基础媒体文件中的 IAMF 轨（普通与分片，见 [MP4 中的 IAMF](#mp4-中的-iamf)） | 一条轨中的多个样本项、`stz2` 样本大小、速率不为 1 的 edit、其他容器（Matroska 等） |
-| 编码 | LPCM（`ipcm`），48 kHz | Opus、AAC-LC、FLAC 及其他采样率 |
+| 编码 | LPCM（`ipcm`）与 Opus（见 [Opus](#opus)），48 kHz | AAC-LC、FLAC 及其他采样率 |
 | 元素 | 对象元素（1 或 2 个对象）与单层声道元素；场景元素按 ACN 身份交付 PCM | 可伸缩多层声道元素（声明多层即拒绝）、场景元素到场景模型的绑定 |
 | 参数 | 对象位置（极坐标、笛卡尔）、mix gain、element gain offset，子块边界按 IAMF 7.5 节换算到样本 | demixing 与 recon gain 参数的应用、贝塞尔动画的渲染 |
 | 呈现 | 按 ID 选择 mix presentation；缺省时取第一个；OAR 渲染至多两个 sub-mix，各用自己的输出 mix gain | 交互选择以外的偏好规则、两个以上的 sub-mix |
@@ -88,7 +90,7 @@ OAR 的双耳渲染器（OBR）把通道和对象元素编码为三阶 Ambisonic
 
 实验性 C++ 组件 `ooa_iamf_adapter`（[`iamf_reader.hpp`](../../include/ooa/iamf_reader.hpp)）在配置 `OOA_IAMF_PREFIX` 与 `OOA_OAR_PREFIX` 时构建；未给出时核心构建不依赖 IAMF。CMake 核对两个前缀的固定记录、产物散列，以及 libiamf 前缀所用的 liboar 收据。C ABI 1.1 与既有 E-AC-3/JOC、ADM/BW64 行为不变。
 
-`describe_iamf()` 不解码，只读开头的描述符 OBU：IA 序列头的 profile、编码配置（四字符编码、帧长、LPCM 的采样率与位深、Opus 的 48 kHz、FLAC STREAMINFO 的采样率与位深）、音频元素（类型、编码配置、子流、声道数、可伸缩层数与最高层布局代码）与 mix presentation（按语言的标注、各 sub-mix 的元素及其标注、渲染配置、mix gain 定义与布局）。本库不解码的编码与布局同样列出。`iamf_presentation_support(bytes, config)` 给出按 `config` 构造的 `IamfReader` 对码流描述符 OBU 的结果：能配置所选 presentation 时为空，否则为该读取器报告的诊断（阶段、状态、消息与元素相同）；它只读描述符 OBU，之后的数据 OBU 仍可能无效。读取器先按描述符判断所选 presentation 能否解码与渲染（未知 ID 为 `not_found`；非 LPCM、非 48 kHz、多层声道元素、超过两个 sub-mix、引用缺失，以及 libiamf 按 IA profile（IAMF 6.2 节，Base-Advanced 及以上）舍弃的编码配置与 presentation：至多两个编码配置，第二个须与 LPCM 配置并存，帧长与采样率相同；有两个编码配置时只有一个 sub-mix 的 presentation，以及首个 sub-mix 用到两个编码配置的 presentation），只判断所选 presentation：其他 presentation 使用的编码、采样率或多层元素不妨碍所选 presentation 解码。随后由 libiamf 配置所选 presentation，它因其他检查仍不配置时（例如 Base-Advanced 中排在其他 presentation 之后的对象 presentation），按不支持报告，不改用其他 presentation；元素数与声道数上限同样按 `config` 判断。冗余副本按 `obu_redundant_copy` 跳过，同一 ID 的非冗余重复报无效数据。
+`describe_iamf()` 不解码，只读开头的描述符 OBU：IA 序列头的 profile、编码配置（四字符编码、帧长、LPCM 的采样率与位深、Opus 的 48 kHz、FLAC STREAMINFO 的采样率与位深）、音频元素（类型、编码配置、子流、声道数、可伸缩层数与最高层布局代码）与 mix presentation（按语言的标注、各 sub-mix 的元素及其标注、渲染配置、mix gain 定义与布局）。本库不解码的编码与布局同样列出。`iamf_presentation_support(bytes, config)` 给出按 `config` 构造的 `IamfReader` 对码流描述符 OBU 的结果：能配置所选 presentation 时为空，否则为该读取器报告的诊断（阶段、状态、消息与元素相同）；它只读描述符 OBU，之后的数据 OBU 仍可能无效。读取器先按描述符判断所选 presentation 能否解码与渲染（未知 ID 为 `not_found`；本构建不解码的编码（解码 LPCM 与 Opus）、非 48 kHz、多层声道元素、超过两个 sub-mix、引用缺失，以及 libiamf 按 IA profile（IAMF 6.2 节，Base-Advanced 及以上）舍弃的编码配置与 presentation：至多两个编码配置，第二个须与 LPCM 配置并存，帧长与采样率相同；有两个编码配置时只有一个 sub-mix 的 presentation，以及首个 sub-mix 用到两个编码配置的 presentation），只判断所选 presentation：其他 presentation 使用的编码、采样率或多层元素不妨碍所选 presentation 解码。随后由 libiamf 配置所选 presentation，它因其他检查仍不配置时（例如 Base-Advanced 中排在其他 presentation 之后的对象 presentation），按不支持报告，不改用其他 presentation；元素数与声道数上限同样按 `config` 判断。冗余副本按 `obu_redundant_copy` 跳过，同一 ID 的非冗余重复报无效数据。
 
 `IamfReader` 按 `mix_presentation_id` 选择 presentation，未指定时为码流中第一个 mix presentation；两种情况都把所选 ID 交给 libiamf（libiamf 自行选择时优先立体声 presentation）。码流中没有该 ID 时返回 `not_found`，不改选其他 presentation。`IamfReader` 在工作线程串行使用：`push()` 缓存字节并解码每个完整时间单元，`pop()` 依次交付 `IamfFrame`，`finish()` 结束输入，`reset()` 丢弃全部状态（之后须从描述符 OBU 重新开始）。每帧包含：
 
@@ -104,7 +106,7 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 
 流结束时，若 libiamf 已收到当前时间单元中所选 presentation 的部分音频帧而单元未完成（例如缺少最后一个必需子流），`finish()` 报告截断并列出缺少的子流；libiamf 自身会静默丢弃这样的单元。此前已完整解码的单元仍可 `pop()`。
 
-诊断按阶段区分：`obu`（OBU 帧结构、超过 8 字节的 leb128 长度、越过 `obu_size` 的扩展头或裁剪计数、超过 2 MB 的 OBU、IA 序列头、元素引用未知编码配置、mix presentation 引用未知元素、截断的末尾 OBU 或时间单元）、`codec`（所选 presentation 的非 LPCM 编码、48 kHz 以外的采样率、超出 profile 限制的编码配置）、`element`（元素数或声道总数超过上限，默认 28/28；单个元素超过 255 路；所选 presentation 的可伸缩多层声道元素；libiamf 拒绝的单元数据）、`binding`（见上）。失败后读取器保持失败状态，直至 `reset()`。
+诊断按阶段区分：`obu`（OBU 帧结构、超过 8 字节的 leb128 长度、越过 `obu_size` 的扩展头或裁剪计数、超过 2 MB 的 OBU、IA 序列头、元素引用未知编码配置、mix presentation 引用未知元素、截断的末尾 OBU 或时间单元）、`codec`（所选 presentation 中本构建不解码的编码、48 kHz 以外的采样率、超出 profile 限制的编码配置）、`element`（元素数或声道总数超过上限，默认 28/28；单个元素超过 255 路；所选 presentation 的可伸缩多层声道元素；libiamf 拒绝的单元数据）、`binding`（见上）。失败后读取器保持失败状态，直至 `reset()`。
 
 `ooa.iamf_reader` 使用 [自写 LPCM 码流](../../tests/fixtures/iamf_stream.hpp)：两个对象（不同频率与极性的音调）与一个立体声床，对象位置每帧先 STEP 再 INTER_LINEAR。测试验证四路信号逐样本等于写入值、元素与信号身份、交换子流顺序即交换对象身份；元素 ID 0 与位置参数 ID 0 的 PCM、位置、绑定，以及与元素 1 同场时身份互不重合；子块的样本区间与块内刻度；运动位置不绑定并说明原因，STEP 位置绑定到换算后的样本（移动子块边界随之移动）；32 kHz 位置时钟上刻度 1 的边界落在样本 1，刻度 3 落在样本 4，1、7 字节及随机分块结果相同；恒定增益只应用一次、动画增益不绑定；整块与分块输入、`reset()` 后重放一致；序列头与 LPCM 编码配置带零长度或非零长度扩展头时与无扩展的解码结果相同，越界的扩展头被拒绝；完整结束、末尾 OBU 截断、最后一个必需子流缺失三种结尾，后两种报告截断且前三个单元仍可取出；立体声基础层加 5.1 增强层的元素被拒绝；截断 OBU、超长 leb128、超限 OBU、Opus、44.1 kHz、未知 profile、未知编码配置与元素引用、缺少 mix presentation、元素数与声道数超限各返回确定的阶段与状态。
 
@@ -146,6 +148,20 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 
 `ooa.iamf_mp4` 用自写文件验证：同一份描述符与时间单元写成普通文件（`stco`、`co64`、每块两个样本、前面多一条非 IAMF 轨并用 64 位 `mdat` 大小）与分片文件（一个或两个 `moof`、default-base-is-moof 与旧式基址），也在 IAMF 轨之前或之后加一条视频轨，其样本带正（版本 0 的 `ctts`／`trun`）或负（版本 1）合成偏移，分片中 IAMF 轨的数据接在视频轨之后。读出的描述符与样本逐字节等于写入值，与单独封装的 IAMF 轨相同，解码结果（PCM、元素与信号身份、位置子块、时间与裁剪）与带时间分隔符的原始序列逐样本相同，样本时长与解码时间等于各帧的有效时长与起点；从每个样本开始解码的结果等于从头解码的对应帧；edit 照写报告；`roll` 组写在 `stbl`、各 `traf`（映射到 `stbl` 或本 `traf` 的描述）或版本 2 默认项中时距离相同、全部样本归属、预滚动起点相同，只写组描述（`stbl` 或各 `traf`）时同样如此并标为推定，只在 `stbl` 中映射的分片文件没有归属，部分映射只计入其样本；全部轨都有摘要，`iacb` 版本 2 的 IAMF 轨不可读时另外两条照常读取；6 个与 4 个样本的两条轨以每轨 4 个样本为上限读取时（普通与分片），4 个样本的一条照常读出，与不设上限时相同，另一条的摘要给出原因；非 MP4、没有 IAMF 轨、截断、样本数据越界、`stts` 与 `stsz` 不符、IAMF 轨的合成偏移（普通与分片，旁边有无视频轨）、`iacb` 版本 2、两个样本项、超出样本数或盒大小上限、读取失败分别返回对应状态，任意截断都不成功。
 
+## Opus
+
+libiamf 以固定的 libopus 解码 Opus 子流（IAMF 3.11.1 节）：每个子流是一路单声道或耦合立体声 Opus 流，解为 16 位后除以 32768。编码配置的 `pre_skip` 由音频帧 OBU 的起始裁剪表达，裁剪超过一帧时开头几帧整帧不交付；末尾的填充由最后一帧的末尾裁剪去掉。两者都按 3.2 节由 `IamfReader` 执行，帧的 `codec_valid` 给出有效样本区间。
+
+随机访问按 3.5 节：要从第 k 帧（含 seek 目标样本的帧）输出，从 `iamf_mp4_preroll_start(k, audio_roll_distance)` 返回的帧开始送入，`audio_roll_distance` 为 −⌈3840／每帧样本数⌉，即 80 ms 的预滚动；`start_sample` 设为该帧的解码时间，丢弃第 k 帧之前的帧与目标样本之前的样本。预滚动到达流开头时，输出与从头解码相同；否则解码器状态在预滚动后收敛于从头解码的状态，但不保证逐样本相同（RFC 7845 4.6 节建议至少 80 ms 预滚动）。CELT 的频带能量按帧间预测，误差每 20 ms 约减 6 dB；SILK 的长时预测把误差带到后续帧，收敛快慢取决于信号。
+
+`ooa.iamf_opus` 用固定的 libopus 自写码流验证，覆盖 CELT（2.5、5、20、60 ms 帧，单声道、立体声，受限低延迟应用的 pre-skip 为 120）、SILK（20、40 ms）与 hybrid（10、20 ms），每个包的 TOC 都核对编码模式：
+
+- 裁剪：有效样本逐样本等于 libopus 解码同一批包后去掉 pre-skip 与末尾裁剪的结果；短于 pre-skip 的帧整帧不交付；CELT 输出与源信号在无偏移时误差最小（偏移 ±1、±24 个样本都更大）。
+- seek：在流开头、预滚动刚好不到开头的第一帧、三个伪随机位置与最后一个样本处 seek，输出逐样本等于新建的 libopus 解码器从同一帧送入同一批包、丢弃同样样本的结果，长度与末尾裁剪不变。与从头解码比较：预滚动到达开头时相同；CELT 的预滚动至少把目标之后 200 ms 的误差能量减半，且这一段通过 Opus 一致性测试的 `opus_compare` 判据（质量不低于 0）；SILK 与 hybrid 只报告这一差别。
+- MP4：同一码流写成普通与分片 MP4，解码结果与原始序列相同。
+
+`ooa.iamf_opus_reference` 以 FFmpeg 自己的 Opus 解码器（固定的 FFmpeg 9.0.2，不经 libopus）作为独立参考，解码同一批包：从头解码与上述 seek（同样的预滚动起点、裁剪与丢弃）各段都要通过 `opus_compare` 判据，即 RFC 6716 第 6 节判断解码器输出与参考解码器输出一致的规则（[移植](../../tests/fixtures/opus_compare.hpp)自 libopus 1.5.2 的 `opus_compare.c`，以 FFmpeg 的输出为参考），并且对齐：把参考偏移 ±1、±24 个样本，差别都更大。
+
 ## 命令行
 
 完整配置的 CLI 读取原始 IAMF 文件与 MP4 中的 IAMF 轨：`programmes` 列出全部 mix presentation，`inspect` 输出描述符与所选 presentation 每个时间单元的参数，`render --presentation ID --target {2.0,5.1,7.1,5.1.4,7.1.4,9.1.6,binaural}` 经 OAR 渲染输出 WAVE 与 sidecar，命令与字段见[宿主接口](../HOST_API.md#iamf-原始文件)。导出每帧的有效样本，被裁剪的输入样本先置零再渲染，最后一个有效样本之后写出渲染器声明的尾部。MP4 输入按 `--stream` 选择轨，渲染结果与同一内容的原始序列相同，报告另含容器时间线的核对。
@@ -154,13 +170,15 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 
 ## 一致性素材
 
-libiamf v2.0.1（提交 `63cafdd`）的一致性素材由 iamf-tools 按 `.textproto` 编码，并附 iamf-tools 对各 presentation 与布局的参考渲染，许可为 BSD 3-Clause Clear 与 AOM 专利许可。[语料清单](../../tests/corpus/iamf-conformance.json)记录所用 13 个文件的来源、提交、许可、大小与 SHA-256，[校验清单](../../tests/corpus/iamf-conformance-verify.json)用 `tools/verify_audio.py` 把安装后的 CLI 输出与参考渲染比较：
+libiamf v2.0.1（提交 `63cafdd`）的一致性素材由 iamf-tools 按 `.textproto` 编码，并附 iamf-tools 对各 presentation 与布局的参考渲染，许可为 BSD 3-Clause Clear 与 AOM 专利许可。[语料清单](../../tests/corpus/iamf-conformance.json)记录所用 28 个文件的来源、提交、许可、大小与 SHA-256，[校验清单](../../tests/corpus/iamf-conformance-verify.json)用 `tools/verify_audio.py` 把安装后的 CLI 输出与参考渲染比较：
 
 - `test_000409`：两个立体声 LPCM 元素，mix presentation 42 与 43 的元素 mix gain 不同；分别渲染到立体声，与各自参考比较，交换参考时两例都超出容差，说明选择确实改变输出；
 - `test_000818`：Base-Advanced profile 的单极坐标与双极坐标对象，presentation 42 渲染到立体声与 5.1.4（sound system D，顺序与 OAR 的 5.1.4 相同）；
 - `test_000809` 与 `test_000822`：Base-Advanced profile 的九个双极坐标对象元素与 Cart8／双 Cart8 对象元素，presentation 42 渲染到 9.1.6（sound system 13，顺序与 OAR 的 9.1.6 相同）。`test_000809` 的参考在满幅处削波（各中层声道约 0.4%–0.7% 的样本），按 `reference_saturates` 比较。两份素材的对象都在缺省位置，参考中可区分的声道是中置、±30° 一对与上层 ±45° 一对（其中左右互换的差别在 10⁻² 量级）；±60°、±90°、±135° 与上层 ±90°、±135° 各声道在参考中信号相同，它们的身份由 `ooa.oar_renderer` 按扬声器方向逐一验证。
 
 参考为 16 位 PCM，容差为两个量化步长（最大绝对误差 6.2×10⁻⁵，RMS 3×10⁻⁵）。iamf-tools 与 liboar 同属 AOM 的实现，渲染算法可能同源，因此这一对照证明的是解码、presentation 选择、末尾裁剪、增益、声道身份与顺序的一致，不作为独立渲染算法的证据。`test_000409` 的普通与分片 MP4 和 `test_000818` 的普通 MP4 按同样的容差与参考比较，并与各自的原始序列渲染出相同的文件。素材不入库，CI 按清单下载并核对摘要。
+
+Opus 素材 `test_000020`、`test_000023`、`test_000024`、`test_000035`、`test_000212` 与 `test_000216`（20、5、60 ms 帧，受限低延迟应用，单声道元素与五个子流的 5.1.2 元素，后两者两端都有裁剪）的参考渲染来自编码器的输入信号，不是同一批包的解码结果。[`tests/iamf_opus_conformance.py`](../../tests/iamf_opus_conformance.py) 因此采用 libiamf 自己对有损编码的规则（其 `run_decode_and_psnr_test.py`）：输出写成 16 位后，各声道对参考的 PSNR（峰值 65535）平均高于 30 dB；输出的声道数与长度与参考相同，偏移一个样本时 PSNR 下降。解码本身由 [Opus](#opus) 一节的独立参考对照验证。`test_000020`、`test_000023`（分片）与 `test_000212` 的 MP4 与各自的原始序列渲染出相同的文件。
 
 ## 场景模型的缺口与消费者
 

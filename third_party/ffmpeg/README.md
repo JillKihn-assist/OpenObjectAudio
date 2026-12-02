@@ -57,6 +57,14 @@ python3 tools/build_cli_boost.py \
 
 在主库构建参数中指定 `OOA_FFMPEG_PREFIX` 和 `OOA_CLI_BOOST_PREFIX` 指向上述目录，目标 `ooa_cli` 生成可执行文件 `ooa`。AddressSanitizer/UndefinedBehaviorSanitizer 使用独立前缀，FFmpeg 通过 `CFLAGS` 和 `LDFLAGS` 配置，Boost 通过 `--sanitizers` 配置。
 
+## Opus 参考解码器
+
+`--opus-reference` 以同一 FFmpeg 9.0.2 官方源码包构建另一个独立前缀：不打补丁，只启用 FFmpeg 自己的 Opus decoder（不依赖 libopus，SILK 输出经 libswresample 重采样），关闭 libavformat、程序和汇编优化。它是 IAMF Opus 测试 `ooa.iamf_opus_reference` 的独立参考，用于和 libiamf 内的 libopus 解码同一批压缩数据；库、CLI 与安装的 SDK 都不链接它。主库构建参数 `OOA_OPUS_REFERENCE_PREFIX` 指向该前缀时（同时需要启用 Opus 的 `OOA_IAMF_PREFIX`）才生成这一测试；`ooa-backend.json` 的 `opus_reference` 为 `true`。
+
+```sh
+python3 tools/build_ffmpeg_backend.py --opus-reference   --archive /path/to/ffmpeg-9.0.2.tar.xz --output /tmp/ooa-opus-reference
+```
+
 ## 许可与来源
 
 FFmpeg 保留原项目身份与版权。本目录的 FFmpeg 修改和私有后端头按 LGPL-2.1-or-later 提供；OOA 的 Apache-2.0 许可用于其原创核心和适配代码。当前最小构建报告为 LGPL-2.1-or-later。实际组合以构建记录及依赖闭包为准。[FFmpeg 许可说明](https://ffmpeg.org/legal.html)
