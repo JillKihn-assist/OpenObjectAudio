@@ -74,7 +74,6 @@ def build_package(args, pin, patches, prefix, work):
     env = dict(os.environ, SOURCE_DATE_EPOCH=str(pin["source_date_epoch"]), TZ="UTC", ZERO_AR_DATE="1")
     env.pop("DESTDIR", None)
     env.pop("CMAKE_INSTALL_MODE", None)
-    cxx_flags = " ".join(filter(None, [env.get("CXXFLAGS"), "-DEIGEN_MPL2_ONLY"]))
     options = {
         "BUILD_SHARED_LIBS": "OFF",
         "EAR_HIDE_INTERNAL_SYMBOLS": "ON",
@@ -85,7 +84,9 @@ def build_package(args, pin, patches, prefix, work):
         "EAR_USE_INTERNAL_XSIMD": "ON",
         "EAR_SIMD": "OFF",
         "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_CXX_FLAGS": cxx_flags,
+        # Added to each platform's default flags (MSVC needs its /EHsc /GR) and to
+        # CXXFLAGS from the environment; setting CMAKE_CXX_FLAGS would replace them.
+        "CMAKE_CXX_FLAGS_INIT": "-DEIGEN_MPL2_ONLY",
         "CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP": "ON",
         "CMAKE_POLICY_DEFAULT_CMP0167": "OLD",
         "Boost_NO_BOOST_CMAKE": "ON",
@@ -116,7 +117,7 @@ def build_package(args, pin, patches, prefix, work):
 
     cache = cmake_cache(build)
     configuration_keys = [name.split(":", 1)[0] for name in options]
-    configuration_keys.extend(["CMAKE_GENERATOR", "CMAKE_CXX_COMPILER", "CMAKE_CXX_FLAGS_RELEASE",
+    configuration_keys.extend(["CMAKE_GENERATOR", "CMAKE_CXX_COMPILER", "CMAKE_CXX_FLAGS", "CMAKE_CXX_FLAGS_RELEASE",
                                "CMAKE_EXE_LINKER_FLAGS", "CMAKE_OSX_ARCHITECTURES",
                                "CMAKE_CACHE_MAJOR_VERSION", "CMAKE_CACHE_MINOR_VERSION",
                                "CMAKE_CACHE_PATCH_VERSION"])
