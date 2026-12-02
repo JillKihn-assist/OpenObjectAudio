@@ -76,6 +76,18 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME ooa.c_api COMMAND ooa_c_api_tests "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3"
         "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
+    # The same tests built against the ABI 1.1 header, as an existing host was,
+    # run against this library.
+    add_executable(ooa_c_api_abi_1_1_tests tests/c_api_tests.c)
+    target_compile_features(ooa_c_api_abi_1_1_tests PRIVATE c_std_11)
+    set_target_properties(ooa_c_api_abi_1_1_tests PROPERTIES C_EXTENSIONS OFF)
+    target_include_directories(ooa_c_api_abi_1_1_tests BEFORE PRIVATE "${PROJECT_SOURCE_DIR}/tests/abi/1.1")
+    target_link_libraries(ooa_c_api_abi_1_1_tests PRIVATE ooa_shared)
+    if(UNIX)
+        target_link_libraries(ooa_c_api_abi_1_1_tests PRIVATE m)
+    endif()
+    add_test(NAME ooa.c_api_abi_1_1 COMMAND ooa_c_api_abi_1_1_tests "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3"
+        "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
     add_test(NAME ooa.c_api_ffi COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/c_api_ffi.py" "$<TARGET_FILE:ooa_shared>")
     add_executable(ooa_c_api_allocation_tests tests/c_api_allocation_tests.cpp)

@@ -35,15 +35,23 @@ static void test_prefix(void) {
     ooa_api_v1 copied = {0};
     memcpy(&copied, storage, partial);
     CHECK(copied.struct_size == partial && copied.written_size == offsetof(ooa_api_v1, decoder_create));
-    CHECK(copied.required_size == sizeof(copied) && copied.query_capability);
+    /* A host built against an older header sees the newer, larger table's size. */
+    CHECK(copied.required_size >= sizeof(copied) && copied.query_capability);
     for (size_t i = copied.written_size; i < sizeof(storage); ++i)
         CHECK(storage[i] == 0xcc);
     memset(storage, 0xcc, sizeof(storage));
     CHECK(ooa_get_api(1, 0, sizeof(storage), storage) == OOA_OK);
-    for (size_t i = sizeof(ooa_api_v1); i < sizeof(storage); ++i)
+    /* The library fills a larger buffer up to its own table, which a newer
+       library makes longer than this header's; nothing beyond that. */
+    uint32_t written = 0;
+    memcpy(&written, storage + offsetof(ooa_api_v1, written_size), sizeof(written));
+    CHECK(written >= sizeof(ooa_api_v1) && written <= sizeof(storage));
+    for (size_t i = written; i < sizeof(storage); ++i)
         CHECK(storage[i] == 0xcc);
     CHECK(ooa_get_api(55, 0, sizeof(copied), &copied) == OOA_ABI_MISMATCH && !copied.query_capability);
-    CHECK(ooa_get_api(1, OOA_ABI_MINOR + 1, sizeof(copied), &copied) == OOA_ABI_MISMATCH &&
+    /* One minor beyond the library's own, which can be newer than this header. */
+    CHECK(api.abi_minor >= OOA_ABI_MINOR &&
+          ooa_get_api(1, api.abi_minor + 1, sizeof(copied), &copied) == OOA_ABI_MISMATCH &&
           !copied.renderer_create);
 
     ooa_capability_info info;
