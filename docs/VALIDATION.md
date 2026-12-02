@@ -346,6 +346,21 @@ python3 tools/verify_audio.py tests/corpus/iamf-conformance-verify.json --cli SD
   --corpus-root /path/to/corpus --work /tmp/iamf-verify --report /tmp/iamf-verify.json
 ```
 
+### MP4 中的 IAMF
+
+`read_iamf_mp4()` 由 `ooa.iamf_mp4` 以自写文件验证，内容见[格式说明](formats/iamf-oar.md#mp4-中的-iamf)；CLI 的 MP4 路径由 `ooa.cli` 验证。外部素材另取同一批一致性素材中 `test_000409` 的普通与分片 MP4（`_s.mp4`、`_f.mp4`）和 `test_000818` 的普通 MP4，与原始 `.iamf` 出自同一次 iamf-tools 编码，见[语料清单](../tests/corpus/iamf-conformance.json)。2026-12-02 的完整 SDK 工作流（Linux 三个任务与 Windows）以安装目录中的 CLI 处理它们：
+
+- 五个 MP4 用例按上表规则与 iamf-tools 参考比较，最大绝对误差 3.05×10⁻⁵、RMS 误差 1.76×10⁻⁵，与原始文件相同，`input` 行的格式为 `iamf-mp4`。
+- [`tests/iamf_mp4_equivalence.py`](../tests/iamf_mp4_equivalence.py) 分别渲染原始文件与 MP4，两者的 WAVE 逐字节相同，各单元的时间、裁剪与写出区间相同；MP4 样本的解码时间与时长和解码出的单元全部一致（235 个 1024 样本的单元，最后一个裁去 640 个样本）。
+
+| 原始文件 | MP4 | presentation → 目标 | 单元 | WAVE 相同 | 时间线相同 | 容器时间不一致的单元 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `test_000409.iamf` | `test_000409_s.mp4` | 42 → 2.0 | 235 | 是 | 是 | 0 |
+| `test_000409.iamf` | `test_000409_s.mp4` | 43 → 2.0 | 235 | 是 | 是 | 0 |
+| `test_000409.iamf` | `test_000409_f.mp4`（分片） | 42 → 2.0 | 235 | 是 | 是 | 0 |
+| `test_000409.iamf` | `test_000409_f.mp4`（分片） | 43 → 2.0 | 235 | 是 | 是 | 0 |
+| `test_000818.iamf` | `test_000818_s.mp4` | 42 → 5.1.4 | 235 | 是 | 是 | 0 |
+
 ## 离线manifest工具
 
 `tools/corpus_manifest.py`仅读取本地文件，使用Python标准库逐块计算SHA-256。`record`生成单资产manifest，多个记录可合并到同一`assets`数组；`verify`核对必需追溯字段、实际长度与哈希。许可文本和授权判断由登记者提供；`matched`仅表示文件身份一致。
