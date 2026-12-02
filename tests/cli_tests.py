@@ -1615,6 +1615,54 @@ class IamfFileTests(unittest.TestCase):
                 call = self.run_cli("programmes", path, code=1)
                 self.assertNotIn(b'"format":"iamf"', call.stderr)
                 self.assertIn(b"open input", call.stderr)
+    def test_mp4_tracks_render_like_the_raw_file(self):
+        raw, raw_rows = self.render(1, "5.1.4")
+        raw_units = [r for r in raw_rows if r["type"] == "unit"]
+        for layout, stream in (("mp4", 0), ("fragmented", 0), ("leading", 1)):
+            with self.subTest(layout=layout):
+                source = self.work / f"two-{layout}.mp4"
+                subprocess.run([fixture, "iamf-presentations", source, layout], check=True)
+                output = self.work / f"{layout}.wav"
+                self.run_cli("render", source, "--presentation", 1, "--target", "5.1.4", "-o", output)
+                # The same descriptors and temporal units give the same PCM and the same timeline.
+                self.assertEqual(wav_payload(output), wav_payload(raw))
+                rows = self.rows(output)
+                first = rows[0]
+                self.assertEqual((first["type"], first["format"], first["stream"], first["presentation"]),
+                                 ("input", "iamf-mp4", stream, 1))
+                container = next(r for r in rows if r["type"] == "container")
+                self.assertEqual((container["container"], container["timescale"], container["samples"],
+                                  container["fragmented"], container["edits"], container["roll_distance"]),
+                                 ("mp4", 48000, 4, layout == "fragmented", [], None))
+                units = [r for r in rows if r["type"] == "unit"]
+                self.assertEqual(len(units), len(raw_units))
+                data = source.read_bytes()
+                time = 0
+                for i, (unit, reference) in enumerate(zip(units, raw_units)):
+                    for key in ("start_sample", "sample_count", "codec_valid", "elements", "written"):
+                        self.assertEqual(unit[key], reference[key], key)
+                    duration = 400 if i == 3 else 480
+                    self.assertEqual(unit["container"], {"sample": i, "decode_time": time, "duration": duration,
+                                                         "consistent": True})
+                    time += duration
+                    # Offsets are file coordinates: each unit starts with its parameter block OBU.
+                    self.assertEqual(data[unit["source_byte_offset"]] >> 3, 3)
+                end = rows[-1]
+                self.assertEqual(end["container"], {"units": 4, "timeline_mismatches": 0, "edit_consistent": None})
+
+    def test_mp4_stream_selection(self):
+        source = self.work / "leading.mp4"
+        subprocess.run([fixture, "iamf-presentations", source, "leading"], check=True)
+        track, = self.lines(self.run_cli("tracks", source))
+        self.assertEqual((track["stream"], track["codec"]), (1, "iamf"))
+        self.assertEqual([r["presentation"] for r in self.lines(self.run_cli("programmes", source, "--stream", 1))],
+                         [1, 2])
+        call = self.run_cli("programmes", source, "--stream", 0, code=2)
+        self.assertIn("stream 0 is not an IAMF track; IAMF tracks: 1", call.stderr.decode())
+        self.run_cli("inspect", source, "--stream", 7, code=2)
+        rows = self.lines(self.run_cli("inspect", source, "--stream", 1, "--presentation", 2))
+        self.assertEqual((rows[0]["format"], rows[0]["stream"]), ("iamf-mp4", 1))
+        self.assertEqual(sum(r["type"] == "unit" for r in rows), 4)
 
     def test_selection_errors(self):
         output = self.work / "refused.wav"

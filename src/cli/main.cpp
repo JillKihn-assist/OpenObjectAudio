@@ -2,7 +2,6 @@
 #include "iamf.hpp"
 #include "metadata.hpp"
 #include "../decoder_session_input.hpp"
-#include "../iamf/obu.hpp"
 #include <ooa/eac3_access_unit.hpp>
 #include <boost/program_options.hpp>
 extern "C" {
@@ -636,37 +635,25 @@ class Consumer {
         emit(*report_, std::move(row));
     }
 };
-// A raw IAMF file starts with an IA sequence header OBU (iamf_detail::
-// sequence_start, as IamfReader reads it). The file is read only as far as
-// that OBU reaches, at most its 2 MB bound. A file that ends while its bytes
-// are still a consistent prefix is IAMF: the IAMF path reports the truncation.
-bool is_iamf(const fs::path &path) {
-    namespace iamf = ooa::iamf_detail;
-    std::ifstream file(path, std::ios::binary);
-    std::vector<uint8_t> head;
-    for (std::size_t want = 64;; want = std::min(want * 2, iamf::obu_max_size)) {
-        const auto have = head.size();
-        head.resize(want);
-        file.read(reinterpret_cast<char *>(head.data() + have), static_cast<std::streamsize>(want - have));
-        head.resize(have + static_cast<std::size_t>(file.gcount()));
-        const auto start = iamf::sequence_start(head);
-        if (start != iamf::SequenceStart::need_more) return start == iamf::SequenceStart::iamf;
-        if (head.size() < want) return !head.empty();
-        if (want == iamf::obu_max_size) return false;
-    }
+bool is_iamf_mp4(const fs::path &path) {
+#ifdef OOA_CLI_IAMF
+    return iamf_mp4(path);
+#else
+    (void)path;
+    return false;
+#endif
 }
 int run_iamf(const Options &options) {
-    if (options.stream.value_or(0) != 0) throw po::error("a raw IAMF file has one stream, 0");
     if (options.programme) throw po::error("--programme selects an E-AC-3 programme; use --presentation for IAMF");
     if (options.command == "decode") throw po::error("decode applies to E-AC-3; render or inspect an IAMF file");
     if (options.base || options.native_profile) throw po::error("--base and --native-profile apply to E-AC-3 input");
 #ifdef OOA_CLI_IAMF
     if (options.command == "render" && !iamf_target(options.target))
         throw po::error("IAMF renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4, 9.1.6 or binaural");
-    const IamfRequest request{options.command, options.input, options.output, options.target, options.presentation,
-                              options.overwrite};
+    const IamfRequest request{options.command, options.input,         options.output, options.target,
+                              options.presentation, options.stream, options.overwrite};
     if (options.command == "tracks")
-        iamf_tracks(options.input);
+        iamf_tracks(options.input, options.stream);
     else if (options.command == "programmes")
         iamf_presentations(request);
     else
@@ -686,7 +673,7 @@ int main(int argc, char **argv) {
     }
     try {
         auto options = parse(argc, argv);
-        if (!options.input.empty() && is_iamf(options.input)) return run_iamf(options);
+        if (!options.input.empty() && (is_iamf(options.input) || is_iamf_mp4(options.input))) return run_iamf(options);
         if (options.presentation) throw po::error("--presentation selects a mix presentation of an IAMF file");
         if (options.target == "binaural") throw po::error("binaural rendering applies to IAMF input");
         if (options.command == "tracks") {

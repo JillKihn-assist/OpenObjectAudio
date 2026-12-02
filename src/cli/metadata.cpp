@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "metadata.hpp"
+#include "../iamf/obu.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <fstream>
 #include <stdexcept>
+#include <vector>
 
 namespace cli {
 using json::array;
@@ -454,5 +458,24 @@ object diagnostic(const ooa_diagnostic &d) {
             {"issue_bit", known(d.issue_known, d.issue_bit)},
             {"native_issue", known(d.issue_known, d.native_issue)},
             {"origin", known(d.origin_known, d.property_origin)}};
+}
+// A raw IAMF file starts with an IA sequence header OBU (iamf_detail::
+// sequence_start, as IamfReader reads it). The file is read only as far as
+// that OBU reaches, at most its 2 MB bound. A file that ends while its bytes
+// are still a consistent prefix is IAMF: the IAMF path reports the truncation.
+bool is_iamf(const std::filesystem::path &path) {
+    namespace iamf = ooa::iamf_detail;
+    std::ifstream file(path, std::ios::binary);
+    std::vector<std::uint8_t> head;
+    for (std::size_t want = 64;; want = std::min(want * 2, iamf::obu_max_size)) {
+        const auto have = head.size();
+        head.resize(want);
+        file.read(reinterpret_cast<char *>(head.data() + have), static_cast<std::streamsize>(want - have));
+        head.resize(have + static_cast<std::size_t>(file.gcount()));
+        const auto start = iamf::sequence_start(head);
+        if (start != iamf::SequenceStart::need_more) return start == iamf::SequenceStart::iamf;
+        if (head.size() < want) return !head.empty();
+        if (want == iamf::obu_max_size) return false;
+    }
 }
 } // namespace cli
