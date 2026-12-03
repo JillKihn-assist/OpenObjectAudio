@@ -6,7 +6,9 @@
 
 #include "iamf_stream.hpp"
 
+#include <algorithm>
 #include <optional>
+#include <stdexcept>
 
 namespace iamf_mp4_fixture {
 
@@ -71,22 +73,44 @@ inline Sequence presentations() {
     return s;
 }
 
+// Where the 'roll' sample group of the IAMF tracks is written (ISO/IEC 14496-12
+// 8.9). Every placement but movie_unmapped puts every sample in the group, the
+// described ones only by implication.
+enum class RollPlacement {
+    movie,            // 'sgpd' in 'stbl'; an 'sbgp' in 'stbl', or in each 'traf' naming the movie entry.
+    movie_default,    // A version 2 'sgpd' in 'stbl' whose default entry covers every sample.
+    fragment,         // 'sgpd' and 'sbgp' in each 'traf' (fragmented files).
+    fragment_default, // A version 2 'sgpd' in each 'traf' (fragmented files).
+    movie_unmapped,   // 'sgpd' and 'sbgp' in 'stbl' only, which hold no sample of a fragmented file.
+    movie_described,  // A version 1 'sgpd' in 'stbl' and no 'sbgp' anywhere, as libiamf's files have.
+    fragment_described, // A version 1 'sgpd' in each 'traf' and no 'sbgp' anywhere.
+};
+
+// A video track beside the IAMF tracks, with composition offsets as B-frames have.
+struct Video {
+    bool before = true;               // Its 'trak' and each of its 'traf' boxes precede the IAMF ones.
+    std::int32_t composition_offset{}; // Of every other sample; negative ones use version 1 boxes.
+};
+constexpr unsigned video_samples = 6, video_duration = 3000, video_timescale = 90000;
+
 struct Options {
     bool fragmented = false;
     unsigned fragments = 1;          // Movie fragments, each with its share of the samples.
     bool base_is_moof = true;        // tfhd default-base-is-moof; otherwise the legacy base.
     bool co64 = false;
     unsigned samples_per_chunk = 1;
-    bool leading_track = false;      // A non-IAMF audio track before the IAMF track.
-    bool iamf_track = true;
-    bool second_entry = false;       // A second sample entry in the IAMF track.
-    unsigned iacb_version = 1;
-    bool composition_offsets = false;
+    bool leading_track = false;      // A non-IAMF audio track without samples before every other track.
+    std::optional<Video> video;
+    std::vector<unsigned> iacb_versions{1}; // One IAMF track per entry, each with its iacb version.
+    bool second_entry = false;       // A second sample entry in the IAMF tracks.
+    bool composition_offsets = false; // In the IAMF tracks.
     bool large_mdat = false;         // 64-bit mdat size.
     std::uint32_t extra_timed_samples = 0; // stts claims samples that stsz lacks.
     std::uint64_t chunk_offset_shift = 0;  // Added to every chunk offset.
     std::vector<std::pair<std::uint64_t, std::int64_t>> edits; // segment_duration, media_time
     std::optional<std::int16_t> roll;
+    RollPlacement roll_placement = RollPlacement::movie;
+    std::optional<std::uint32_t> roll_members; // An 'sbgp' that maps only the first samples.
     std::uint32_t timescale = 48000;
 };
 
@@ -122,6 +146,23 @@ inline Bytes audio_entry(std::string_view type, const Bytes& children) {
     return box(type, b);
 }
 
+// A VisualSampleEntry('avc1') without its configuration: the reader only skips video tracks.
+inline Bytes video_entry() {
+    Bytes b(6, 0);
+    be16(b, 1);
+    append(b, Bytes(16, 0));
+    be16(b, 320);
+    be16(b, 240);
+    be32(b, 0x00480000);
+    be32(b, 0x00480000);
+    be32(b, 0);
+    be16(b, 1);
+    append(b, Bytes(32, 0));
+    be16(b, 0x18);
+    be16(b, 0xffff);
+    return box("avc1", b);
+}
+
 inline Bytes iacb(const Bytes& descriptors, unsigned version) {
     Bytes b{static_cast<std::uint8_t>(version)};
     iamf_fixture::leb128(b, descriptors.size());
@@ -130,7 +171,7 @@ inline Bytes iacb(const Bytes& descriptors, unsigned version) {
 }
 
 inline Bytes track_box(std::uint32_t id, std::uint32_t timescale, const Bytes& entries, std::uint32_t entry_count,
-                       const Bytes& tables, const Bytes& edts) {
+                       const Bytes& tables, const Bytes& edts, std::string_view handler = "soun") {
     Bytes tkhd;
     be32(tkhd, 0);
     be32(tkhd, 0);
@@ -145,7 +186,7 @@ inline Bytes track_box(std::uint32_t id, std::uint32_t timescale, const Bytes& e
     be16(mdhd, 0x55c4); // und
     be16(mdhd, 0);
     Bytes hdlr(4, 0);
-    tag(hdlr, "soun");
+    tag(hdlr, handler);
     append(hdlr, Bytes(13, 0));
     Bytes stsd;
     be32(stsd, entry_count);
@@ -155,7 +196,7 @@ inline Bytes track_box(std::uint32_t id, std::uint32_t timescale, const Bytes& e
     Bytes dref;
     be32(dref, 1);
     append(dref, full("url ", 0, 1, {}));
-    Bytes minf = full("smhd", 0, 0, Bytes(4, 0));
+    Bytes minf = handler == "vide" ? full("vmhd", 0, 1, Bytes(8, 0)) : full("smhd", 0, 0, Bytes(4, 0));
     append(minf, box("dinf", full("dref", 0, 0, dref)));
     append(minf, box("stbl", stbl));
     Bytes mdia = full("mdhd", 0, 0, mdhd);
@@ -175,25 +216,61 @@ inline Bytes empty_tables() {
     return t;
 }
 
-inline Bytes roll_group(std::int16_t distance, std::uint32_t samples) {
-    Bytes sgpd;
-    tag(sgpd, "roll");
-    be32(sgpd, 2); // default_length
-    be32(sgpd, 1);
-    be16(sgpd, static_cast<std::uint16_t>(distance));
-    Bytes sbgp;
-    tag(sbgp, "roll");
-    be32(sbgp, 1);
-    be32(sbgp, samples);
-    be32(sbgp, 1);
-    Bytes out = full("sgpd", 1, 0, sgpd);
-    append(out, full("sbgp", 0, 0, sbgp));
+// A 'roll' sample group description with one entry; version 2 makes it the default.
+inline Bytes roll_description(std::int16_t distance, unsigned version) {
+    Bytes b;
+    tag(b, "roll");
+    be32(b, 2); // default_length
+    if (version >= 2) be32(b, 1); // default_group_description_index
+    be32(b, 1);
+    be16(b, static_cast<std::uint16_t>(distance));
+    return full("sgpd", version, 0, b);
+}
+// One run of samples in a 'roll' group.
+inline Bytes roll_mapping(std::uint32_t samples, std::uint32_t index) {
+    Bytes b;
+    tag(b, "roll");
+    be32(b, 1);
+    be32(b, samples);
+    be32(b, index);
+    return full("sbgp", 0, 0, b);
+}
+
+// One track as the file stores it: its samples, durations and composition offsets.
+struct TrackData {
+    std::uint32_t id{};
+    bool iamf{};
+    unsigned iacb_version{1};
+    std::vector<Bytes> samples;
+    std::vector<std::uint32_t> durations;
+    std::vector<std::int32_t> offsets; // Composition offsets.
+};
+
+inline std::vector<TrackData> tracks_of(const Sequence& s, const Options& o) {
+    std::vector<TrackData> out;
+    std::uint32_t id = o.leading_track ? 2 : 1;
+    auto video = [&] {
+        TrackData v{id++, false};
+        for (unsigned i = 0; i < video_samples; ++i) {
+            v.samples.push_back(Bytes(20 + i, static_cast<std::uint8_t>(0xe0 + i)));
+            v.durations.push_back(video_duration);
+            v.offsets.push_back(i % 2 ? o.video->composition_offset : 0);
+        }
+        out.push_back(std::move(v));
+    };
+    if (o.video && o.video->before) video();
+    for (const auto version : o.iacb_versions) {
+        TrackData a{id++, true, version, s.units, s.durations};
+        a.offsets.assign(s.units.size(), o.composition_offsets ? 1 : 0);
+        out.push_back(std::move(a));
+    }
+    if (o.video && !o.video->before) video();
     return out;
 }
 
 // The whole file. Without fragments the media data follows 'ftyp' and 'moov'
 // comes last; with fragments 'moov' holds empty tables and each 'moof' is
-// followed by its own 'mdat'.
+// followed by its own 'mdat'. Track IDs follow 'moov' order from 1.
 inline Bytes write(const Sequence& s, const Options& o = {}) {
     Bytes ftyp;
     tag(ftyp, "iso6");
@@ -201,7 +278,8 @@ inline Bytes write(const Sequence& s, const Options& o = {}) {
     tag(ftyp, "iso6");
     tag(ftyp, "iamf");
     const auto file_type = box("ftyp", ftyp);
-    const std::uint32_t iamf_id = o.leading_track ? 2 : 1;
+    const auto tracks = tracks_of(s, o);
+    const std::uint32_t next_id = tracks.empty() ? 2 : tracks.back().id + 1;
 
     Bytes mvhd;
     be32(mvhd, 0);
@@ -209,10 +287,13 @@ inline Bytes write(const Sequence& s, const Options& o = {}) {
     be32(mvhd, o.timescale);
     be32(mvhd, 0);
     append(mvhd, Bytes(4 + 2 + 2 + 8 + 36 + 24, 0));
-    be32(mvhd, iamf_id + 1);
-    Bytes entries = audio_entry("iamf", iacb(s.descriptors, o.iacb_version));
-    if (o.second_entry) append(entries, audio_entry("iamf", iacb(s.descriptors, o.iacb_version)));
-    const std::uint32_t entry_count = o.second_entry ? 2 : 1;
+    be32(mvhd, next_id);
+    auto entries_of = [&](const TrackData& track) {
+        if (!track.iamf) return video_entry();
+        Bytes entries = audio_entry("iamf", iacb(s.descriptors, track.iacb_version));
+        if (o.second_entry) append(entries, audio_entry("iamf", iacb(s.descriptors, track.iacb_version)));
+        return entries;
+    };
     Bytes edts;
     if (!o.edits.empty()) {
         Bytes elst;
@@ -225,29 +306,72 @@ inline Bytes write(const Sequence& s, const Options& o = {}) {
         }
         edts = box("edts", full("elst", 0, 0, elst));
     }
-    const auto leading = o.leading_track
-                             ? track_box(1, o.timescale, audio_entry("mp4a", {}), 1, empty_tables(), {})
-                             : Bytes{};
-    auto movie = [&](const Bytes& iamf_tables, bool fragmented) {
+    const bool negative = o.video && o.video->composition_offset < 0;
+    auto movie = [&](const std::vector<Bytes>& tables, bool fragmented) {
         Bytes moov = full("mvhd", 0, 0, mvhd);
         if (fragmented) {
-            Bytes trex;
-            be32(trex, iamf_id);
-            be32(trex, 1);
-            be32(trex, 0);
-            be32(trex, 0);
-            be32(trex, 0);
-            append(moov, box("mvex", full("trex", 0, 0, trex)));
+            Bytes mvex;
+            for (const auto& track : tracks) {
+                Bytes trex;
+                be32(trex, track.id);
+                be32(trex, 1);
+                be32(trex, 0);
+                be32(trex, 0);
+                be32(trex, 0);
+                append(mvex, full("trex", 0, 0, trex));
+            }
+            append(moov, box("mvex", mvex));
         }
-        append(moov, leading);
-        if (o.iamf_track) append(moov, track_box(iamf_id, o.timescale, entries, entry_count, iamf_tables, edts));
+        if (o.leading_track) append(moov, track_box(1, o.timescale, audio_entry("mp4a", {}), 1, empty_tables(), {}));
+        for (std::size_t i = 0; i < tracks.size(); ++i) {
+            const auto& track = tracks[i];
+            if (track.iamf)
+                append(moov, track_box(track.id, o.timescale, entries_of(track), o.second_entry ? 2 : 1, tables[i], edts));
+            else
+                append(moov, track_box(track.id, video_timescale, entries_of(track), 1, tables[i], {}, "vide"));
+        }
         return box("moov", moov);
     };
-    const auto count = static_cast<std::uint32_t>(s.units.size());
+    auto roll_tables = [&](std::uint32_t samples, bool fragmented) {
+        Bytes out;
+        if (!o.roll) return out;
+        switch (o.roll_placement) {
+        case RollPlacement::movie:
+            append(out, roll_description(*o.roll, 1));
+            if (!fragmented) append(out, roll_mapping(o.roll_members.value_or(samples), 1));
+            break;
+        case RollPlacement::movie_default:
+            append(out, roll_description(*o.roll, 2));
+            break;
+        case RollPlacement::movie_unmapped:
+            append(out, roll_description(*o.roll, 1));
+            append(out, roll_mapping(samples, 1));
+            break;
+        case RollPlacement::movie_described:
+            append(out, roll_description(*o.roll, 1));
+            break;
+        default:
+            break;
+        }
+        return out;
+    };
+    auto roll_fragment = [&](std::uint32_t samples) {
+        Bytes out;
+        if (!o.roll) return out;
+        if (o.roll_placement == RollPlacement::movie) append(out, roll_mapping(o.roll_members.value_or(samples), 1));
+        if (o.roll_placement == RollPlacement::fragment) {
+            append(out, roll_description(*o.roll, 1));
+            append(out, roll_mapping(o.roll_members.value_or(samples), 0x10001));
+        }
+        if (o.roll_placement == RollPlacement::fragment_default) append(out, roll_description(*o.roll, 2));
+        if (o.roll_placement == RollPlacement::fragment_described) append(out, roll_description(*o.roll, 1));
+        return out;
+    };
 
     if (!o.fragmented) {
         Bytes payload;
-        for (const auto& unit : s.units) append(payload, unit);
+        for (const auto& track : tracks)
+            for (const auto& sample : track.samples) append(payload, sample);
         Bytes mdat;
         if (o.large_mdat) {
             be32(mdat, 1);
@@ -257,91 +381,124 @@ inline Bytes write(const Sequence& s, const Options& o = {}) {
             be32(mdat, static_cast<std::uint32_t>(8 + payload.size()));
             tag(mdat, "mdat");
         }
-        const std::uint64_t data = file_type.size() + mdat.size();
+        std::uint64_t at = file_type.size() + mdat.size();
         append(mdat, payload);
-
-        Bytes stts;
-        be32(stts, count + (o.extra_timed_samples ? 1 : 0));
-        for (const auto d : s.durations) {
-            be32(stts, 1);
-            be32(stts, d);
+        std::vector<Bytes> all_tables;
+        for (const auto& track : tracks) {
+            const auto count = static_cast<std::uint32_t>(track.samples.size());
+            Bytes stts;
+            be32(stts, count + (track.iamf && o.extra_timed_samples ? 1 : 0));
+            for (const auto d : track.durations) {
+                be32(stts, 1);
+                be32(stts, d);
+            }
+            if (track.iamf && o.extra_timed_samples) {
+                be32(stts, o.extra_timed_samples);
+                be32(stts, 480);
+            }
+            Bytes stsz;
+            be32(stsz, 0);
+            be32(stsz, count);
+            for (const auto& sample : track.samples) be32(stsz, static_cast<std::uint32_t>(sample.size()));
+            const unsigned per_chunk = track.iamf ? std::max(1u, o.samples_per_chunk) : count;
+            Bytes stsc, offsets;
+            be32(stsc, 1);
+            be32(stsc, 1);
+            be32(stsc, per_chunk);
+            be32(stsc, 1);
+            std::vector<std::uint64_t> chunks;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                if (i % per_chunk == 0) chunks.push_back(at + (track.iamf ? o.chunk_offset_shift : 0));
+                at += track.samples[i].size();
+            }
+            if (count % per_chunk) throw std::runtime_error("the last chunk would be short");
+            const bool wide = track.iamf && o.co64;
+            be32(offsets, static_cast<std::uint32_t>(chunks.size()));
+            for (const auto chunk : chunks) wide ? be64(offsets, chunk) : be32(offsets, static_cast<std::uint32_t>(chunk));
+            Bytes tables = full("stts", 0, 0, stts);
+            append(tables, full("stsc", 0, 0, stsc));
+            append(tables, full("stsz", 0, 0, stsz));
+            append(tables, full(wide ? "co64" : "stco", 0, 0, offsets));
+            if (std::ranges::any_of(track.offsets, [](std::int32_t v) { return v != 0; })) {
+                Bytes ctts;
+                be32(ctts, count);
+                for (const auto offset : track.offsets) {
+                    be32(ctts, 1);
+                    be32(ctts, static_cast<std::uint32_t>(offset));
+                }
+                append(tables, full("ctts", track.iamf || !negative ? 0 : 1, 0, ctts));
+            }
+            if (track.iamf) append(tables, roll_tables(count, false));
+            all_tables.push_back(std::move(tables));
         }
-        if (o.extra_timed_samples) {
-            be32(stts, o.extra_timed_samples);
-            be32(stts, 480);
-        }
-        Bytes stsz;
-        be32(stsz, 0);
-        be32(stsz, count);
-        for (const auto& unit : s.units) be32(stsz, static_cast<std::uint32_t>(unit.size()));
-        const unsigned per_chunk = std::max(1u, o.samples_per_chunk);
-        Bytes stsc, offsets;
-        be32(stsc, 1);
-        be32(stsc, 1);
-        be32(stsc, per_chunk);
-        be32(stsc, 1);
-        std::vector<std::uint64_t> chunks;
-        std::uint64_t at = data;
-        for (std::uint32_t i = 0; i < count; ++i) {
-            if (i % per_chunk == 0) chunks.push_back(at + o.chunk_offset_shift);
-            at += s.units[i].size();
-        }
-        if (count % per_chunk) throw std::runtime_error("the last chunk would be short");
-        be32(offsets, static_cast<std::uint32_t>(chunks.size()));
-        for (const auto chunk : chunks) o.co64 ? be64(offsets, chunk) : be32(offsets, static_cast<std::uint32_t>(chunk));
-        Bytes tables = full("stts", 0, 0, stts);
-        append(tables, full("stsc", 0, 0, stsc));
-        append(tables, full("stsz", 0, 0, stsz));
-        append(tables, full(o.co64 ? "co64" : "stco", 0, 0, offsets));
-        if (o.composition_offsets) {
-            Bytes ctts;
-            be32(ctts, 1);
-            be32(ctts, count);
-            be32(ctts, 1);
-            append(tables, full("ctts", 0, 0, ctts));
-        }
-        if (o.roll) append(tables, roll_group(*o.roll, count));
         Bytes out = file_type;
         append(out, mdat);
-        append(out, movie(tables, false));
+        append(out, movie(all_tables, false));
         return out;
     }
 
-    Bytes tables = empty_tables();
-    if (o.roll) append(tables, roll_group(*o.roll, 0));
+    std::vector<Bytes> all_tables;
+    for (const auto& track : tracks) {
+        Bytes tables = empty_tables();
+        if (track.iamf) append(tables, roll_tables(0, true));
+        all_tables.push_back(std::move(tables));
+    }
     Bytes out = file_type;
-    append(out, movie(tables, true));
+    append(out, movie(all_tables, true));
     const unsigned parts = std::max(1u, o.fragments);
-    std::uint64_t decode = 0;
+    std::vector<std::uint64_t> decode(tracks.size(), 0);
     for (unsigned f = 0; f < parts; ++f) {
-        const std::uint32_t first = count * f / parts, end = count * (f + 1) / parts;
+        // Each track's share of samples in this fragment, its data following the previous track's.
+        auto range = [&](const TrackData& track) {
+            const auto count = static_cast<std::uint32_t>(track.samples.size());
+            return std::pair{count * f / parts, count * (f + 1) / parts};
+        };
         Bytes payload;
-        for (std::uint32_t i = first; i < end; ++i) append(payload, s.units[i]);
-        auto fragment = [&](std::uint32_t data_offset) {
-            Bytes tfhd;
-            be32(tfhd, iamf_id);
-            Bytes tfdt;
-            be64(tfdt, decode);
-            Bytes trun;
-            be32(trun, end - first);
-            be32(trun, data_offset);
-            for (std::uint32_t i = first; i < end; ++i) {
-                be32(trun, s.durations[i]);
-                be32(trun, static_cast<std::uint32_t>(s.units[i].size()));
-            }
-            Bytes traf = full("tfhd", 0, o.base_is_moof ? 0x20000 : 0, tfhd);
-            append(traf, full("tfdt", 1, 0, tfdt));
-            append(traf, full("trun", 0, 0x301, trun));
+        for (const auto& track : tracks) {
+            const auto [first, end] = range(track);
+            for (std::uint32_t i = first; i < end; ++i) append(payload, track.samples[i]);
+        }
+        auto fragment = [&](std::uint64_t moof_size) {
+            Bytes moof;
             Bytes mfhd;
             be32(mfhd, f + 1);
-            Bytes moof = full("mfhd", 0, 0, mfhd);
-            append(moof, box("traf", traf));
+            append(moof, full("mfhd", 0, 0, mfhd));
+            std::uint64_t data = moof_size + 8; // From the start of 'moof' to this track's data.
+            for (std::size_t t = 0; t < tracks.size(); ++t) {
+                const auto& track = tracks[t];
+                const auto [first, end] = range(track);
+                Bytes tfhd;
+                be32(tfhd, track.id);
+                Bytes tfdt;
+                be64(tfdt, decode[t]);
+                const bool offsets = std::ranges::any_of(track.offsets, [](std::int32_t v) { return v != 0; });
+                // The legacy base of a later traf is the end of the previous one's data.
+                const bool data_offset = o.base_is_moof || t == 0;
+                Bytes trun;
+                be32(trun, end - first);
+                if (data_offset) be32(trun, static_cast<std::uint32_t>(data));
+                for (std::uint32_t i = first; i < end; ++i) {
+                    be32(trun, track.durations[i]);
+                    be32(trun, static_cast<std::uint32_t>(track.samples[i].size()));
+                    if (offsets) be32(trun, static_cast<std::uint32_t>(track.offsets[i]));
+                    data += track.samples[i].size();
+                }
+                const std::uint32_t flags = (data_offset ? 0x1 : 0) | 0x300 | (offsets ? 0x800 : 0);
+                Bytes traf = full("tfhd", 0, o.base_is_moof ? 0x20000 : 0, tfhd);
+                append(traf, full("tfdt", 1, 0, tfdt));
+                append(traf, full("trun", track.iamf || !negative ? 0 : 1, flags, trun));
+                if (track.iamf) append(traf, roll_fragment(end - first));
+                append(moof, box("traf", traf));
+            }
             return box("moof", moof);
         };
         const auto size = fragment(0).size();
-        append(out, fragment(static_cast<std::uint32_t>(size + 8)));
+        append(out, fragment(size));
         append(out, box("mdat", payload));
-        for (std::uint32_t i = first; i < end; ++i) decode += s.durations[i];
+        for (std::size_t t = 0; t < tracks.size(); ++t) {
+            const auto [first, end] = range(tracks[t]);
+            for (std::uint32_t i = first; i < end; ++i) decode[t] += tracks[t].durations[i];
+        }
     }
     return out;
 }

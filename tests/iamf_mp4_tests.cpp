@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // IAMF tracks in ISO base media files: the 'iacb' descriptors and samples of
-// plain and fragmented files, decoding equal to the raw IA sequence, decoding
-// from a later sample, and refusals of malformed or unsupported files.
+// plain and fragmented files, also beside a video track with composition
+// offsets, decoding equal to the raw IA sequence, decoding from a later sample,
+// 'roll' groups of equivalent files, every track's summary, and refusals of
+// malformed or unsupported files.
 #include "fixtures/iamf_mp4.hpp"
 #include "ooa/iamf_mp4.hpp"
 #include "ooa/iamf_reader.hpp"
@@ -73,6 +75,12 @@ void same_frame(const IamfFrame& a, const IamfFrame& b) {
     }
 }
 
+// A video track before or after the IAMF track, its samples with positive
+// composition offsets (version 0 boxes) or negative ones (version 1), as
+// B-frames have: in 'ctts' or in each 'trun', with default-base-is-moof or the
+// legacy base, where the IAMF track's data follows the video track's.
+constexpr mp4::Video video_before{true, 6000}, video_after{false, -3000};
+
 void plain_and_fragmented_files() {
     const auto s = mp4::presentations();
     const auto raw = s.raw();
@@ -87,20 +95,41 @@ void plain_and_fragmented_files() {
             {.fragmented = true},
             {.fragmented = true, .fragments = 2},
             {.fragmented = true, .fragments = 2, .base_is_moof = false, .leading_track = true},
+            {.video = video_before},
+            {.video = video_after},
+            {.fragmented = true, .fragments = 2, .video = video_before},
+            {.fragmented = true, .fragments = 2, .video = video_after},
+            {.fragmented = true, .fragments = 2, .base_is_moof = false, .video = video_before},
+            {.fragmented = true, .fragments = 2, .base_is_moof = false, .video = video_after},
         };
         for (const auto& options : layouts) {
             const auto file = mp4::write(s, options);
             const auto parsed = parse(file);
             CHECK(parsed.status == IamfMp4Status::ok && parsed.movie_timescale == 48000);
-            CHECK(parsed.track_count == (options.leading_track ? 2u : 1u) && parsed.tracks.size() == 1);
+            const unsigned leading = options.leading_track, before = options.video && options.video->before;
+            CHECK(parsed.track_count == 1 + leading + bool(options.video) && parsed.tracks.size() == 1);
+            CHECK(parsed.all_tracks.size() == parsed.track_count);
             const auto& track = parsed.tracks.front();
-            CHECK(track.index == (options.leading_track ? 1u : 0u));
-            CHECK(track.track_id == (options.leading_track ? 2u : 1u) && track.timescale == 48000);
+            CHECK(track.index == leading + before);
+            CHECK(track.track_id == track.index + 1 && track.timescale == 48000);
+            if (options.video) {
+                const auto& video = parsed.all_tracks[before ? leading : leading + 1];
+                CHECK(!video.iamf && video.handler == "vide" && video.sample_entries == std::vector<std::string>{"avc1"});
+            }
+            // The IAMF track reads as the same track stored alone.
+            auto alone_options = options;
+            alone_options.video.reset();
+            const auto alone = mp4::write(s, alone_options);
+            const auto alone_track = parse(alone).tracks.front();
+            CHECK(sequence(file, track, 0, 4) == sequence(alone, alone_track, 0, 4));
+            for (std::size_t i = 0; i < 4; ++i)
+                CHECK(track.samples[i].decode_time == alone_track.samples[i].decode_time &&
+                      track.samples[i].duration == alone_track.samples[i].duration);
             CHECK(track.fragmented == options.fragmented && track.descriptors == s.descriptors);
             CHECK(Bytes(file.begin() + static_cast<std::ptrdiff_t>(track.descriptors_offset),
                         file.begin() + static_cast<std::ptrdiff_t>(track.descriptors_offset + s.descriptors.size())) ==
                   s.descriptors);
-            CHECK(track.samples.size() == 4 && track.edits.empty() && !track.roll_distance);
+            CHECK(track.samples.size() == 4 && track.edits.empty() && !track.roll_distance && !track.roll_samples);
             std::uint64_t time = 0;
             for (std::size_t i = 0; i < 4; ++i) {
                 const auto& sample = track.samples[i];
@@ -157,6 +186,86 @@ void edits_and_roll_are_reported() {
     }
 }
 
+// The same 'roll' group written at movie level (an 'sbgp' in 'stbl' or, in
+// fragmented files, in each 'traf'), as a version 2 default, or in each track
+// fragment gives every sample the same distance, so the same pre-roll start.
+// Descriptions that an 'sbgp' elsewhere leaves without the fragments' samples
+// give none; a partial 'sbgp' counts only its samples. A description in
+// 'stbl' or in each 'traf' that nothing maps, as libiamf's conformance files
+// are written, stands for every sample of its scope, and roll_implied says so.
+void roll_groups_of_equivalent_files() {
+    using mp4::RollPlacement;
+    const auto s = mp4::presentations();
+    struct Case {
+        mp4::Options options;
+        std::optional<std::int16_t> distance;
+        std::uint64_t members;
+        bool implied;
+    };
+    const Case cases[] = {
+        {{.roll = -2, .roll_placement = RollPlacement::movie}, -2, 4, false},
+        {{.roll = -2, .roll_placement = RollPlacement::movie_default}, -2, 4, false},
+        {{.video = video_before, .roll = -2}, -2, 4, false},
+        {{.fragmented = true, .fragments = 2, .roll = -2, .roll_placement = RollPlacement::movie}, -2, 4, false},
+        {{.fragmented = true, .fragments = 2, .roll = -2, .roll_placement = RollPlacement::movie_default}, -2, 4, false},
+        {{.fragmented = true, .fragments = 2, .roll = -2, .roll_placement = RollPlacement::fragment}, -2, 4, false},
+        {{.fragmented = true, .fragments = 2, .roll = -2, .roll_placement = RollPlacement::fragment_default}, -2, 4,
+         false},
+        {{.fragmented = true, .fragments = 2, .base_is_moof = false, .video = video_after, .roll = -2,
+          .roll_placement = RollPlacement::fragment},
+         -2, 4, false},
+        {{.roll = -2, .roll_placement = RollPlacement::movie_described}, -2, 4, true},
+        {{.fragmented = true, .fragments = 2, .roll = -2, .roll_placement = RollPlacement::movie_described}, -2, 4,
+         true},
+        {{.fragmented = true, .fragments = 2, .roll = -2, .roll_placement = RollPlacement::fragment_described}, -2,
+         4, true},
+        {{.fragmented = true, .fragments = 2, .roll = -2, .roll_placement = RollPlacement::movie_unmapped}, {}, 0,
+         false},
+        {{.roll = -2, .roll_members = 1}, -2, 1, false},
+        {{.fragmented = true, .fragments = 2, .roll = -2, .roll_placement = RollPlacement::fragment, .roll_members = 1},
+         -2, 2, false},
+    };
+    for (const auto& [options, distance, members, implied] : cases) {
+        const auto parsed = parse(mp4::write(s, options));
+        CHECK(parsed.status == IamfMp4Status::ok);
+        const auto& track = parsed.tracks.front();
+        CHECK(track.roll_distance == distance && track.roll_samples == members && track.roll_implied == implied);
+        CHECK(iamf_mp4_preroll_start(3, track.roll_distance.value_or(0)) == (distance ? 1u : 3u));
+    }
+}
+
+// Every track is summarised in 'moov' order, and an IAMF track that cannot be
+// read leaves the others readable; with none readable, the file reports the
+// first one's reason.
+void every_track_is_summarised() {
+    const auto s = mp4::presentations();
+    const auto file = mp4::write(s, {.leading_track = true, .video = video_before, .iacb_versions = {1, 2, 1}});
+    const auto parsed = parse(file);
+    CHECK(parsed.status == IamfMp4Status::ok && parsed.track_count == 5 && parsed.all_tracks.size() == 5);
+    const auto& all = parsed.all_tracks;
+    for (std::uint32_t i = 0; i < 5; ++i) CHECK(all[i].index == i && all[i].track_id == i + 1);
+    CHECK(!all[0].iamf && all[0].handler == "soun" && all[0].sample_entries == std::vector<std::string>{"mp4a"});
+    CHECK(!all[1].iamf && all[1].handler == "vide" && all[1].sample_entries == std::vector<std::string>{"avc1"});
+    for (const auto i : {2u, 4u}) CHECK(all[i].iamf && all[i].status == IamfMp4Status::ok && all[i].message.empty());
+    CHECK(all[3].iamf && all[3].status == IamfMp4Status::unsupported &&
+          all[3].message.find("configurationVersion 2") != std::string::npos && all[3].error_offset > 0 &&
+          std::string_view(reinterpret_cast<const char*>(file.data() + all[3].error_offset + 4), 4) == "iacb");
+    CHECK(parsed.tracks.size() == 2 && parsed.tracks[0].index == 2 && parsed.tracks[1].index == 4);
+    for (const auto& track : parsed.tracks) {
+        CHECK(track.descriptors == s.descriptors && track.samples.size() == 4);
+        for (std::size_t i = 0; i < 4; ++i)
+            CHECK(Bytes(file.begin() + static_cast<std::ptrdiff_t>(track.samples[i].offset),
+                        file.begin() + static_cast<std::ptrdiff_t>(track.samples[i].offset + track.samples[i].size)) ==
+                  s.units[i]);
+    }
+
+    const auto unreadable = parse(mp4::write(s, {.video = video_after, .iacb_versions = {2}}));
+    CHECK(unreadable.status == IamfMp4Status::unsupported && unreadable.tracks.empty());
+    CHECK(unreadable.all_tracks.size() == 2 && unreadable.all_tracks[0].iamf && !unreadable.all_tracks[1].iamf);
+    CHECK(unreadable.message == unreadable.all_tracks[0].message &&
+          unreadable.error_offset == unreadable.all_tracks[0].error_offset);
+}
+
 void refusals() {
     const auto s = mp4::presentations();
     auto expect = [](const IamfMp4File& f, IamfMp4Status status, std::string_view text) {
@@ -166,7 +275,7 @@ void refusals() {
     };
     expect(parse(s.raw()), IamfMp4Status::not_mp4, "ftyp");
     expect(parse(Bytes{0, 0, 0}), IamfMp4Status::not_mp4, "not an ISO");
-    auto none = parse(mp4::write(s, {.leading_track = true, .iamf_track = false}));
+    auto none = parse(mp4::write(s, {.leading_track = true, .iacb_versions = {}}));
     expect(none, IamfMp4Status::no_iamf_track, "no IAMF track");
     CHECK(!none.iamf_entry_seen && none.track_count == 1);
 
@@ -176,8 +285,13 @@ void refusals() {
     expect(parse(mp4::write(s, {.chunk_offset_shift = 1u << 20})), IamfMp4Status::invalid_data,
            "sample data past the end");
     expect(parse(mp4::write(s, {.extra_timed_samples = 2})), IamfMp4Status::invalid_data, "sample counts differ");
-    expect(parse(mp4::write(s, {.composition_offsets = true})), IamfMp4Status::invalid_data, "composition offsets");
-    auto version = parse(mp4::write(s, {.iacb_version = 2}));
+    // Composition offsets stay refused in an IAMF track, beside video or not.
+    for (const auto& options : {mp4::Options{.composition_offsets = true},
+                                mp4::Options{.video = video_before, .composition_offsets = true},
+                                mp4::Options{.fragmented = true, .composition_offsets = true},
+                                mp4::Options{.fragmented = true, .video = video_after, .composition_offsets = true}})
+        expect(parse(mp4::write(s, options)), IamfMp4Status::invalid_data, "composition offsets in an IAMF track");
+    auto version = parse(mp4::write(s, {.iacb_versions = {2}}));
     expect(version, IamfMp4Status::unsupported, "configurationVersion 2");
     CHECK(version.iamf_entry_seen);
     expect(parse(mp4::write(s, {.second_entry = true})), IamfMp4Status::unsupported, "several sample entries");
@@ -201,6 +315,8 @@ int main() {
         plain_and_fragmented_files();
         decoding_from_a_later_sample();
         edits_and_roll_are_reported();
+        roll_groups_of_equivalent_files();
+        every_track_is_summarised();
         refusals();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

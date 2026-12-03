@@ -18,7 +18,7 @@ namespace ooa {
 // each one temporal unit without a temporal delimiter. Descriptors followed by
 // the bytes of consecutive samples form an IA sequence for IamfReader. Trimming
 // stays in the Audio Frame OBUs, which IamfReader applies; the edit list and
-// the 'roll' sample group are reported as written.
+// the samples' 'roll' sample group are reported as written.
 enum class IamfMp4Status : std::uint8_t { ok, not_mp4, no_iamf_track, invalid_data, unsupported, read_error };
 
 struct IamfMp4Sample {
@@ -41,8 +41,32 @@ struct IamfMp4Track {
     std::uint64_t descriptors_offset{};    // Of configOBUs in the file.
     std::vector<IamfMp4Sample> samples;
     std::vector<IamfMp4Edit> edits;
-    std::optional<std::int16_t> roll_distance; // 'roll' sample group, in samples (one sample is one frame).
+    // The 'roll' sample group the samples belong to, in samples (one sample is one
+    // frame): movie-level or track-fragment descriptions, associated through
+    // 'sbgp' boxes or a version 2 'sgpd' default (ISO/IEC 14496-12 8.9). Samples
+    // of one track never carry different distances; roll_samples counts the
+    // members (IAMF section 6.2.2 makes every Opus or AAC sample one). A track
+    // with descriptions but no 'sbgp' or default at all, as libiamf's
+    // conformance files are written, takes the single description of each
+    // 'stbl' or 'traf' for its samples, and roll_implied says so.
+    std::optional<std::int16_t> roll_distance;
+    std::uint64_t roll_samples{};
+    bool roll_implied{};
     bool fragmented{};               // Samples from movie fragments.
+};
+
+// Any track of the file, in 'moov' order.
+struct IamfMp4TrackSummary {
+    std::uint32_t index{};    // Position among all tracks, as IamfMp4Track::index.
+    std::uint32_t track_id{}; // 0 without a 'tkhd' box.
+    std::string handler;      // 'hdlr' handler_type, such as "soun" or "vide"; empty without one.
+    std::vector<std::string> sample_entries; // 'stsd' entry types, such as "iamf", "mp4a" or "avc1".
+    bool iamf{};              // An 'iamf' sample entry.
+    // For an IAMF track: ok when it is among IamfMp4File::tracks, otherwise why
+    // it cannot be read; the file's other tracks stay readable.
+    IamfMp4Status status{};
+    std::uint64_t error_offset{};
+    std::string message;
 };
 
 struct IamfMp4Limits {
@@ -55,9 +79,10 @@ struct IamfMp4File {
     IamfMp4Status status{};
     std::uint32_t movie_timescale{};  // 'mvhd'
     std::uint32_t track_count{};      // All tracks, whatever their sample entries.
-    std::vector<IamfMp4Track> tracks; // IAMF tracks only.
+    std::vector<IamfMp4TrackSummary> all_tracks; // Every track, also when no IAMF track is readable.
+    std::vector<IamfMp4Track> tracks; // Readable IAMF tracks only.
     bool iamf_entry_seen{};           // An 'iamf' sample entry exists, usable or not.
-    std::uint64_t error_offset{};
+    std::uint64_t error_offset{}; // The file's, or its first IAMF track's when none is readable.
     std::string message;
 };
 
@@ -65,7 +90,10 @@ struct IamfMp4File {
 using IamfMp4ReadAt = std::function<bool(std::uint64_t offset, std::span<std::uint8_t> out)>;
 
 // Parses the box structure and the IAMF tracks' sample tables; sample payloads
-// are not read. Other tracks are counted but not parsed.
+// are not read. Other tracks are summarised; their samples are skipped, also
+// in movie fragments, where IAMF's constraints (no composition offsets) apply
+// to IAMF tracks alone. An IAMF track that cannot be read is reported in its
+// summary; the status is ok while one IAMF track is readable.
 [[nodiscard]] OOA_CPP_PUBLIC IamfMp4File read_iamf_mp4(std::uint64_t file_size, const IamfMp4ReadAt& read,
                                                       const IamfMp4Limits& limits = {});
 

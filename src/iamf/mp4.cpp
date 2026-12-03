@@ -127,6 +127,117 @@ struct Defaults {
     std::uint32_t description{1}, duration{}, size{};
 };
 
+std::string fourcc(std::uint32_t value) {
+    std::string out(4, ' ');
+    for (int i = 0; i < 4; ++i) out[std::size_t(i)] = static_cast<char>(value >> (24 - 8 * i));
+    return out;
+}
+
+// The entries of a 'roll' sample group description (ISO/IEC 14496-12 8.9.3).
+struct Roll {
+    std::vector<std::int16_t> distances; // By group_description_index - 1.
+    std::uint32_t default_index{};       // Version 2: the entry of the samples no 'sbgp' maps.
+};
+
+std::optional<Roll> roll_descriptions(const std::vector<Box>& boxes) {
+    std::optional<Roll> out;
+    for (const auto& box : boxes) {
+        if (box.type != code("sgpd")) continue;
+        auto c = box.cursor();
+        const auto version = full_box(c).version;
+        if (c.u32() != code("roll")) continue;
+        if (out) invalid(box.offset, "two 'roll' sample group descriptions");
+        Roll roll;
+        std::uint32_t length = 2;
+        if (version >= 1) length = c.u32();
+        if (version >= 2) roll.default_index = c.u32();
+        const auto count = c.u32();
+        if (count > c.remaining() / 2) invalid(box.offset, "sgpd entry count");
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto size = version >= 1 && length == 0 ? c.u32() : length;
+            if (size < 2) invalid(box.offset, "roll entry shorter than its distance");
+            const auto at = c.offset();
+            auto entry = Cursor(c.take(size), at);
+            roll.distances.push_back(entry.s16());
+        }
+        out = std::move(roll);
+    }
+    return out;
+}
+
+// The runs of a 'roll' sample-to-group box (8.9.2): sample counts and group indices.
+struct RollMap {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> runs;
+    std::uint64_t offset{};
+};
+
+std::optional<RollMap> roll_mapping(const std::vector<Box>& boxes) {
+    std::optional<RollMap> out;
+    for (const auto& box : boxes) {
+        if (box.type != code("sbgp")) continue;
+        auto c = box.cursor();
+        const auto version = full_box(c).version;
+        if (c.u32() != code("roll")) continue;
+        if (out) invalid(box.offset, "two 'roll' sample-to-group boxes");
+        if (version == 1) c.u32(); // grouping_type_parameter
+        const auto count = c.u32();
+        if (count > c.remaining() / 8) invalid(box.offset, "sbgp entry count");
+        RollMap map{{}, box.offset};
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto samples = c.u32();
+            map.runs.emplace_back(samples, c.u32());
+        }
+        out = std::move(map);
+    }
+    return out;
+}
+
+// The 'roll' groups of one track's samples so far: as 'sbgp' boxes and
+// defaults associate them, and as they would be if the single description in
+// each scope ('traf', else 'stbl') stood for its samples, which writers that
+// never map them (libiamf's conformance files) intend.
+struct TrackRoll {
+    std::optional<Roll> movie; // The descriptions in 'stbl'.
+    std::set<std::int16_t> distances, implied_distances;
+    std::uint64_t members{}, implied_members{};
+    bool mapped{};            // An 'sbgp' or a default entry appeared.
+    std::uint64_t conflict{}, implied_conflict{}; // Where a second distance appears.
+
+    // Gives the next `count` samples their groups: the runs in order, then the
+    // default entry for the samples the runs leave. In a track fragment an index
+    // above 0x10000 names the fragment's own description (8.9.4).
+    void associate(std::uint64_t count, const std::optional<RollMap>& map, const std::optional<Roll>& local,
+                   std::uint32_t default_index, std::uint64_t where) {
+        auto member = [&](std::uint32_t index, std::uint64_t n, std::uint64_t at) {
+            if (!index || !n) return;
+            const Roll* table = movie ? &*movie : nullptr;
+            if (index > 0x10000) {
+                table = local ? &*local : nullptr;
+                index -= 0x10000;
+            }
+            if (!table || index > table->distances.size()) invalid(at, "a 'roll' group index without a description");
+            if (distances.insert(table->distances[index - 1]).second && distances.size() == 2) conflict = at;
+            members += n;
+        };
+        std::uint64_t covered = 0;
+        if (map) {
+            for (const auto& [samples, index] : map->runs) {
+                const auto n = std::min<std::uint64_t>(samples, count - covered);
+                member(index, n, map->offset);
+                covered += n;
+            }
+        }
+        member(default_index, count - covered, where);
+        mapped |= map || default_index;
+        const Roll* scope = local ? &*local : movie ? &*movie : nullptr;
+        if (!map && !default_index && count && scope && scope->distances.size() == 1) {
+            if (implied_distances.insert(scope->distances.front()).second && implied_distances.size() == 2)
+                implied_conflict = where;
+            implied_members += count;
+        }
+    }
+};
+
 struct Parser {
     std::uint64_t file_size;
     const IamfMp4Limits& limits;
@@ -134,6 +245,7 @@ struct Parser {
     std::map<std::uint32_t, Defaults> trex;           // track_ID -> movie fragment defaults
     std::map<std::uint32_t, std::size_t> iamf_tracks; // track_ID -> index in file.tracks
     std::map<std::uint32_t, std::uint64_t> next_time; // track_ID -> end of its samples so far
+    std::map<std::uint32_t, TrackRoll> rolls;         // track_ID -> 'roll' groups of its samples
 
     void check_payload(std::uint64_t offset, std::uint64_t size, std::uint64_t where) const {
         if (offset > file_size || size > file_size - offset) invalid(where, "sample data past the end of the file");
@@ -172,10 +284,24 @@ struct Parser {
     }
 
     void track(const Box& trak, std::uint32_t index) {
+        auto& summary = file.all_tracks.emplace_back();
+        summary.index = index;
         const auto boxes = children(trak.body, trak.body_offset);
+        const auto* tkhd = find(boxes, code("tkhd"));
+        if (tkhd) {
+            auto t = tkhd->cursor();
+            t.skip(full_box(t).version == 1 ? 16 : 8);
+            summary.track_id = t.u32();
+        }
         const auto* mdia = find(boxes, code("mdia"));
         if (!mdia) return;
         const auto media = children(mdia->body, mdia->body_offset);
+        if (const auto* hdlr = find(media, code("hdlr"))) {
+            auto h = hdlr->cursor();
+            full_box(h);
+            h.u32(); // pre_defined
+            summary.handler = fourcc(h.u32());
+        }
         const auto* minf = find(media, code("minf"));
         if (!minf) return;
         const auto info = children(minf->body, minf->body_offset);
@@ -188,29 +314,43 @@ struct Parser {
         full_box(c);
         const auto entry_count = c.u32();
         const auto entries = rest(c);
-        if (std::ranges::none_of(entries, [](const Box& b) { return b.type == code("iamf"); })) return;
+        for (const auto& entry : entries) summary.sample_entries.push_back(fourcc(entry.type));
+        summary.iamf = std::ranges::any_of(entries, [](const Box& b) { return b.type == code("iamf"); });
+        if (!summary.iamf) return;
         file.iamf_entry_seen = true;
-        if (entry_count != 1 || entries.size() != 1)
-            fail(IamfMp4Status::unsupported, stsd->offset, "an IAMF track with several sample entries");
+        try {
+            if (entry_count != 1 || entries.size() != 1)
+                fail(IamfMp4Status::unsupported, stsd->offset, "an IAMF track with several sample entries");
+            if (!tkhd) invalid(trak.offset, "no tkhd box");
+            iamf_track(summary.track_id, index, media, *mdia, *stbl, table, entries.front(), boxes);
+        } catch (const Failure& failure) {
+            // The other tracks stay readable.
+            summary.status = failure.status;
+            summary.error_offset = failure.offset;
+            summary.message = failure.message;
+        }
+    }
 
+    void iamf_track(std::uint32_t id, std::uint32_t index, const std::vector<Box>& media, const Box& mdia,
+                    const Box& stbl, const std::vector<Box>& table, const Box& entry, const std::vector<Box>& trak) {
         IamfMp4Track out;
         out.index = index;
-        const auto* tkhd = find(boxes, code("tkhd"));
-        if (!tkhd) invalid(trak.offset, "no tkhd box");
-        auto t = tkhd->cursor();
-        t.skip(full_box(t).version == 1 ? 16 : 8);
-        out.track_id = t.u32();
+        out.track_id = id;
         const auto* mdhd = find(media, code("mdhd"));
-        if (!mdhd) invalid(mdia->offset, "no mdhd box");
+        if (!mdhd) invalid(mdia.offset, "no mdhd box");
         auto m = mdhd->cursor();
         m.skip(full_box(m).version == 1 ? 16 : 8);
         out.timescale = m.u32();
         if (!out.timescale) invalid(mdhd->offset, "zero media timescale");
 
-        sample_entry(entries.front(), out);
-        edits(boxes, out);
+        sample_entry(entry, out);
+        edits(trak, out);
         sample_table(table, out);
-        roll(table, out);
+        auto& roll = rolls[out.track_id];
+        roll = {};
+        roll.movie = roll_descriptions(table);
+        roll.associate(out.samples.size(), roll_mapping(table), std::nullopt,
+                       roll.movie ? roll.movie->default_index : 0, stbl.offset);
         next_time[out.track_id] =
             out.samples.empty() ? 0 : out.samples.back().decode_time + out.samples.back().duration;
         iamf_tracks[out.track_id] = file.tracks.size();
@@ -354,30 +494,6 @@ struct Parser {
         if (sample != count) invalid(stsc->offset, "chunks hold fewer samples than stsz");
     }
 
-    // The 'roll' sample group: every IAMF sample carries audio_roll_distance (section 6.2.2).
-    static void roll(const std::vector<Box>& table, IamfMp4Track& track) {
-        std::set<std::int16_t> distances;
-        for (const auto& box : table) {
-            if (box.type != code("sgpd")) continue;
-            auto c = box.cursor();
-            const auto version = full_box(c).version;
-            if (c.u32() != code("roll")) continue;
-            std::uint32_t length = 2;
-            if (version >= 1) length = c.u32();
-            if (version >= 2) c.u32();
-            const auto count = c.u32();
-            for (std::uint32_t i = 0; i < count; ++i) {
-                const auto size = version >= 1 && length == 0 ? c.u32() : length;
-                if (size < 2) invalid(box.offset, "roll entry shorter than its distance");
-                const auto at = c.offset();
-                auto entry = Cursor(c.take(size), at);
-                distances.insert(entry.s16());
-            }
-        }
-        if (distances.size() > 1) invalid(0, "an IAMF track with several roll distances");
-        if (!distances.empty()) track.roll_distance = *distances.begin();
-    }
-
     void fragment(const Box& moof) {
         std::uint64_t previous_end = moof.offset; // Data end of the previous track fragment.
         for (const auto& traf : children(moof.body, moof.body_offset)) {
@@ -404,6 +520,7 @@ struct Parser {
                 decode_time = full_box(t).version == 1 ? t.u64() : t.u32();
             }
             std::uint64_t position = base;
+            const std::size_t first_sample = track ? track->samples.size() : 0;
             for (const auto& box : boxes) {
                 if (box.type != code("trun")) continue;
                 auto r = box.cursor();
@@ -422,7 +539,10 @@ struct Parser {
                     const auto duration = trun_flags & 0x100 ? r.u32() : d.duration;
                     const auto size = trun_flags & 0x200 ? r.u32() : d.size;
                     if (trun_flags & 0x400) r.u32();
-                    if (trun_flags & 0x800 && r.u32()) invalid(box.offset, "composition offsets in an IAMF track");
+                    // Section 6.2.2: CTS equals DTS in an IAMF track; other tracks (video
+                    // with B-frames) have offsets of either sign (trun version 1).
+                    const auto composition = trun_flags & 0x800 ? r.u32() : 0;
+                    if (track && composition) invalid(box.offset, "composition offsets in an IAMF track");
                     if (track) {
                         track->fragmented = true;
                         add_sample(*track, {position, size, duration, decode_time}, box.offset);
@@ -432,8 +552,32 @@ struct Parser {
                     decode_time += duration;
                 }
             }
+            if (track) {
+                auto& roll = rolls[id];
+                const auto local = roll_descriptions(boxes);
+                const auto default_index = local && local->default_index ? 0x10000 + local->default_index
+                                           : roll.movie                   ? roll.movie->default_index
+                                                                          : 0;
+                roll.associate(track->samples.size() - first_sample, roll_mapping(boxes), local, default_index,
+                               traf.offset);
+            }
             next_time[id] = decode_time;
             previous_end = position;
+        }
+    }
+
+    // Each track's 'roll' distance, once every sample has its groups.
+    // A track that maps no sample takes the implied association.
+    void finish_rolls() {
+        for (auto& track : file.tracks) {
+            const auto& roll = rolls[track.track_id];
+            track.roll_implied = !roll.mapped && roll.implied_members;
+            const auto& distances = track.roll_implied ? roll.implied_distances : roll.distances;
+            if (distances.size() > 1)
+                invalid(track.roll_implied ? roll.implied_conflict : roll.conflict,
+                        "an IAMF track with several roll distances");
+            if (!distances.empty()) track.roll_distance = *distances.begin();
+            track.roll_samples = track.roll_implied ? roll.implied_members : roll.members;
         }
     }
 };
@@ -486,13 +630,23 @@ IamfMp4File read_iamf_mp4(std::uint64_t file_size, const IamfMp4ReadAt& read, co
             box.body = bytes;
             parser.fragment(box);
         }
-        if (file.tracks.empty()) fail(IamfMp4Status::no_iamf_track, 0, "no IAMF track");
+        parser.finish_rolls();
+        if (file.tracks.empty()) {
+            const auto first = std::ranges::find_if(file.all_tracks, &IamfMp4TrackSummary::iamf);
+            if (first == file.all_tracks.end()) fail(IamfMp4Status::no_iamf_track, 0, "no IAMF track");
+            // No IAMF track is readable: the file reports the first one's reason.
+            file.status = first->status;
+            file.error_offset = first->error_offset;
+            file.message = first->message;
+            return file;
+        }
         file.status = IamfMp4Status::ok;
     } catch (const Failure& failure) {
         file.status = failure.status;
         file.error_offset = failure.offset;
         file.message = failure.message;
         file.tracks.clear();
+        file.all_tracks.clear();
     }
     return file;
 }
