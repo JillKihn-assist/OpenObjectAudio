@@ -813,6 +813,49 @@ void resolved_precision_origin() {
 }
 
 } // namespace
+// A property an update reuses from its predecessor across access units
+// (divergence mode 1, ETSI TS 103 420 5.6.6.3.4) lives as long as the decoder's
+// history. Eight reusing updates in a row keep the value the last coded update
+// gave. After reset the same eight updates report missing_predecessor and carry
+// no value, although their ramps are zero (complete at once) and each starts an
+// access unit: neither restores the property. The first update that codes it
+// again is the recovery point; reuse after it keeps the new value.
+void reused_property_needs_a_recovery_point() {
+    const auto with = [](unsigned mode, unsigned code) {
+        Bits ext;
+        ext.put(1, 1); // divergence present
+        ext.put(1, 1); // object 1: divergence signalled
+        ext.put(mode, 2);
+        if (mode == 2) ext.put(code, 6);
+        ext.put(0, 1); // no precision
+        return packet(2, dynamic(true), {{1, plain_objects(2, true)}, {5, ext}});
+    };
+    const auto coded = with(2, 32), recoded = with(2, 26), reuse = with(1, 0);
+    const auto object = [](const OamdFrame& f) -> const OamdObjectState& { return objs(f).updates[0].objects[1]; };
+    OamdDecoder d;
+    auto f = decode(d, coded);
+    CHECK(f.issues.empty() && object(f).divergence.value == .704833 && objs(f).updates[0].ramp_samples == 0);
+    for (int unit = 0; unit < 8; ++unit) {
+        f = decode(d, reuse);
+        CHECK(f.issues.empty() && object(f).divergence_reused && objs(f).updates[0].ramp_samples == 0);
+        CHECK(object(f).divergence.origin == OamdOrigin::previous_update && object(f).divergence.value == .704833);
+    }
+    d.reset();
+    for (int unit = 0; unit < 8; ++unit) {
+        f = decode(d, reuse);
+        CHECK(has(f, OamdIssue::missing_predecessor) && object(f).divergence_reused);
+        CHECK(object(f).divergence.origin == OamdOrigin::missing_predecessor && !object(f).divergence.value);
+        CHECK(objs(f).updates[0].ramp_samples == 0 && object(f).active && object(f).position.value);
+    }
+    f = decode(d, recoded);
+    CHECK(f.issues.empty() && object(f).divergence.origin == OamdOrigin::signalled &&
+          object(f).divergence.value == .500755);
+    for (int unit = 0; unit < 2; ++unit) {
+        f = decode(d, reuse);
+        CHECK(f.issues.empty() && object(f).divergence.value == .500755);
+    }
+}
+
 int main() {
     try {
         layout();
@@ -825,6 +868,7 @@ int main() {
         temporal_predecessor();
         independent_extension_history();
         resolved_precision_origin();
+        reused_property_needs_a_recovery_point();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;
