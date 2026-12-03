@@ -633,6 +633,46 @@ void test_profile_rules() {
     CHECK(status == IamfStatus::end_of_stream && first.mix_presentation_id() == 1u);
 }
 
+// Without an ID the reader decodes the first presentation, and tells libiamf
+// so: left to itself, libiamf prefers presentation 2, a stereo element on a
+// stereo layout, to presentation 1, a mono element. Reading by default and
+// with each ID delivers the chosen presentation's whole stream.
+void test_default_presentation() {
+    Bytes s;
+    append(s, ia_sequence_header());
+    append(s, lpcm_codec_config(1, frame));
+    append(s, channel_element(10, 1, {0}, 0, 0));
+    append(s, channel_element(20, 1, {1}, 1, 1));
+    append(s, mix_presentation_obu(1, 48000, {{10, 41, 0, {}, {}}}, 51));
+    append(s, mix_presentation_obu(2, 48000, {{20, 42, 0, {}, {}}}, 52));
+    for (unsigned u = 0; u < frames; ++u) {
+        append(s, obu(temporal_delimiter, {}));
+        std::vector<std::int16_t> mono(frame), stereo(2 * frame);
+        for (unsigned n = 0; n < frame; ++n) {
+            const auto at = std::int64_t(u) * frame + n;
+            mono[n] = tone(0, at);
+            stereo[2 * n] = tone(1, at);
+            stereo[2 * n + 1] = tone(2, at);
+        }
+        append(s, lpcm_frame(0, mono));
+        append(s, lpcm_frame(1, stereo));
+    }
+    const std::tuple<std::optional<std::uint32_t>, std::uint32_t, unsigned, std::vector<unsigned>> cases[]{
+        {{}, 1, 10, {0}}, {1, 1, 10, {0}}, {2, 2, 20, {1, 2}}};
+    for (const auto& [chosen, id, element_id, signals] : cases) {
+        IamfReader reader({.mix_presentation_id = chosen});
+        const auto decoded = decode(reader, s);
+        CHECK(reader.mix_presentation_id() == id && decoded.size() == frames);
+        for (unsigned u = 0; u < frames; ++u) {
+            const auto& e = decoded[u].elements;
+            CHECK(e.size() == 1 && e[0].element_id == element_id && e[0].planes.size() == signals.size());
+            for (std::size_t c = 0; c < signals.size(); ++c)
+                for (unsigned n = 0; n < frame; ++n)
+                    CHECK(e[0].planes[c].samples[n] == tone(signals[c], std::int64_t(u) * frame + n) / 32768.0f);
+        }
+    }
+}
+
 // Format detection shares the reader's framing (iamf_detail::sequence_start):
 // an IA sequence header with or without a long extension header is IAMF, every
 // prefix of one needs more bytes, and broken sizes, oversized OBUs,
@@ -696,6 +736,7 @@ int main() {
         test_sequence_start();
         test_presentations_are_judged_alone();
         test_profile_rules();
+        test_default_presentation();
         test_end_of_stream();
         test_descriptors_and_selection();
         test_rejected_input();

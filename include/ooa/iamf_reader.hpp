@@ -118,7 +118,7 @@ struct IamfFrame {
 };
 
 struct IamfReaderConfig {
-    std::optional<std::uint32_t> mix_presentation_id; // Default: libiamf's choice.
+    std::optional<std::uint32_t> mix_presentation_id; // Default: the first mix presentation in the stream.
     std::uint64_t epoch{};
     std::uint32_t max_elements{28};  // IAMF Advanced-2 limits.
     std::uint32_t max_channels{28};

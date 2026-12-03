@@ -85,7 +85,6 @@ struct IamfReader::State {
         IAMF_decoder_set_profile(decoder, IA_PROFILE_ADVANCED_2);
         IAMF_decoder_output_layout_set_sound_system(decoder, SOUND_SYSTEM_A);
         IAMF_decoder_peak_limiter_enable(decoder, 0);
-        if (config.mix_presentation_id) IAMF_decoder_set_mix_presentation_id(decoder, *config.mix_presentation_id);
         IAMF_Observer observer{};
         observer.user = this;
         observer.presentation = [](void* user, std::uint32_t id, const IAMF_ObservedElement* e, std::uint32_t n) {
@@ -373,11 +372,12 @@ struct IamfReader::State {
                     error);
     }
 
-    // The presentation libiamf will decode (the configured ID, or the first in
-    // the stream) and whether this library can: iamf_presentation_support(),
-    // the same answer describe_iamf() callers get, so a presentation the
-    // catalogue lists as renderable is not refused for another one's codecs,
-    // rates or layers.
+    // The presentation to decode (the configured ID, or the first in the
+    // stream) and whether this library can: iamf_presentation_support(), the
+    // same answer describe_iamf() callers get, so a presentation the catalogue
+    // lists as renderable is not refused for another one's codecs, rates or
+    // layers. libiamf is given the ID either way: by itself it would prefer a
+    // stereo presentation to the first one.
     IamfStatus select() {
         if (!header_seen) return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "no IA sequence header");
         if (descriptors.presentations.empty())
@@ -386,6 +386,7 @@ struct IamfReader::State {
         selected_id = id;
         if (const auto refusal = iamf_presentation_support(descriptors, id))
             return fail(refusal->stage, refusal->status, consumed, refusal->message, 0, refusal->element_id);
+        IAMF_decoder_set_mix_presentation_id(decoder, id);
         for (const auto& e : descriptors.elements)
             substreams[e.id] = std::vector<std::uint64_t>(e.substreams.begin(), e.substreams.end());
         return IamfStatus::ok;
