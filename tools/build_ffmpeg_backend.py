@@ -31,22 +31,31 @@ def digest(path):
 
 
 POSIX_TOOLS = ("sh", "make", "patch")
+EXECUTABLE_SUFFIX = ".exe" if os.name == "nt" else ""
+
+
+def msys_tools(path):
+    """sh, make and patch from the first directory of a PATH value that holds all three
+    (MSYS2's usr/bin; a MinGW make alone or Git's sh alone does not qualify), by file, or
+    None. tools/build_sdk.py records this selection in its cache identity."""
+    for directory in filter(None, path.split(os.pathsep)):
+        found = {name: Path(directory) / f"{name}{EXECUTABLE_SUFFIX}" for name in POSIX_TOOLS}
+        if all(tool.is_file() for tool in found.values()):
+            return {name: str(tool) for name, tool in found.items()}
+    return None
 
 
 def posix_tools():
-    """On Windows, FFmpeg's configure and Makefiles run in an MSYS2 shell with MSVC.
-    sh, make and patch come from the first PATH directory holding all three (MSYS2's
-    usr/bin; a MinGW make alone or Git's sh alone does not qualify), which then
-    precedes Windows' own find and sort. compat/windows/mslink calls the link.exe beside cl."""
+    """On Windows, FFmpeg's configure and Makefiles run in an MSYS2 shell with MSVC:
+    sh, make and patch come from msys_tools(), whose directory then precedes Windows' own
+    find and sort. compat/windows/mslink calls the link.exe beside cl."""
     if os.name != "nt":
         return {name: name for name in POSIX_TOOLS}, dict(os.environ)
     path = os.environ.get("PATH", "")
-    for directory in filter(None, path.split(os.pathsep)):
-        found = {name: Path(directory) / f"{name}.exe" for name in POSIX_TOOLS}
-        if all(tool.is_file() for tool in found.values()):
-            env = dict(os.environ, PATH=os.pathsep.join([directory, path]))
-            return {name: str(tool) for name, tool in found.items()}, env
-    raise SystemExit("building FFmpeg with MSVC needs MSYS2's sh, make and patch in one PATH directory")
+    tools = msys_tools(path)
+    if not tools:
+        raise SystemExit("building FFmpeg with MSVC needs MSYS2's sh, make and patch in one PATH directory")
+    return tools, dict(os.environ, PATH=os.pathsep.join([str(Path(tools["sh"]).parent), path]))
 
 
 def unix_path(path):

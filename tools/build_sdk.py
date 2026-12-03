@@ -18,7 +18,10 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+
+import build_ffmpeg_backend
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = 2
@@ -33,14 +36,32 @@ TREE_RECORD = "ooa-sdk-tree.json"
 # changes what a build produces (target platform, generator, flags).
 ENV_VARIABLES = ("CC", "CXX", "CPPFLAGS", "CFLAGS", "CXXFLAGS", "LDFLAGS", "AR", "RANLIB",
                  "MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "DEVELOPER_DIR", "CMAKE_OSX_ARCHITECTURES",
-                 "CMAKE_TOOLCHAIN_FILE", "CMAKE_GENERATOR", "CMAKE_GENERATOR_PLATFORM",
-                 "CMAKE_GENERATOR_TOOLSET",
+                 "CMAKE_TOOLCHAIN_FILE", "CMAKE_GENERATOR", "CMAKE_GENERATOR_INSTANCE",
+                 "CMAKE_GENERATOR_PLATFORM", "CMAKE_GENERATOR_TOOLSET",
                  # MSVC's cl and link add options from CL, _CL_, LINK and _LINK_, and find headers
                  # and libraries through INCLUDE, LIB and LIBPATH.
                  "CL", "_CL_", "LINK", "_LINK_", "INCLUDE", "LIB", "LIBPATH")
 # The MSVC compiler, linker and librarian the Windows builds call from PATH (CMake when no
 # CC/CXX is set, FFmpeg's MSVC toolchain always).
 MSVC_TOOLS = ("cl", "link", "lib") if os.name == "nt" else ()
+# FFmpeg's recipe on Windows runs sh, make and patch from one MSYS2 directory, which need
+# not be the first sh on PATH (Git's).
+MSYS_TOOLS = os.name == "nt"
+# What CMake selects when a recipe configures: a Visual Studio generator picks its instance
+# and toolset by itself, so its compiler need not be the cl on PATH.
+CMAKE_PROBE = """cmake_minimum_required(VERSION 3.21)
+project(ooa_toolchain_probe C CXX)
+set(selected "")
+foreach(name IN ITEMS CMAKE_GENERATOR CMAKE_GENERATOR_INSTANCE CMAKE_GENERATOR_PLATFORM CMAKE_GENERATOR_TOOLSET
+        CMAKE_VS_PLATFORM_TOOLSET CMAKE_VS_PLATFORM_TOOLSET_VERSION CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION
+        CMAKE_C_COMPILER CMAKE_C_COMPILER_ID CMAKE_C_COMPILER_VERSION
+        CMAKE_CXX_COMPILER CMAKE_CXX_COMPILER_ID CMAKE_CXX_COMPILER_VERSION CMAKE_LINKER CMAKE_AR
+        CMAKE_OSX_SYSROOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    string(APPEND selected "${name}=${${name}}\\n")
+endforeach()
+file(WRITE "${CMAKE_BINARY_DIR}/ooa-toolchain.txt" "${selected}")
+"""
+CMAKE_PROGRAMS = ("CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER", "CMAKE_LINKER", "CMAKE_AR")
 PREFIX_VARIABLES = ("OOA_FFMPEG_PREFIX", "OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ETSI_TABLES_DIR",
                     "OOA_ETSI_ISF_TABLES_DIR", "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX",
                     "OOA_OAR_PREFIX", "OOA_IAMF_PREFIX")
@@ -259,10 +280,50 @@ def tool_banner(command: list[str]) -> str | None:
     return next((line for line in lines if "Version" in line), lines[0] if lines else None)
 
 
+def cmake_selection() -> dict | None:
+    """What CMake selects for a recipe configured as the recipes are (this environment, no
+    generator argument): the generator with its instance, platform and toolset (a Visual
+    Studio generator picks the instance and toolset by itself), the C and C++ compilers with
+    their versions, the linker and the archiver, each program with its digest. None when
+    CMake cannot configure a C and C++ project."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
+        source, build = Path(scratch) / "source", Path(scratch) / "build"
+        source.mkdir()
+        (source / "CMakeLists.txt").write_text(CMAKE_PROBE)
+        try:
+            call = subprocess.run(["cmake", "-S", str(source), "-B", str(build)], capture_output=True, text=True,
+                                  timeout=600)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        record = build / "ooa-toolchain.txt"
+        if call.returncode or not record.is_file():
+            return None
+        selected = dict(line.split("=", 1) for line in record.read_text().splitlines() if "=" in line)
+    for name in CMAKE_PROGRAMS:
+        program = Path(selected.get(name, ""))
+        if selected.get(name) and program.is_file():
+            selected[f"{name}_SHA256"] = digest_file(program)
+    return selected
+
+
+def msys_selection() -> dict | None:
+    """The sh, make and patch FFmpeg's Windows recipe runs (build_ffmpeg_backend.msys_tools
+    on this PATH), each with its version and digest, and the MSYS2 runtime beside them."""
+    tools = build_ffmpeg_backend.msys_tools(os.environ.get("PATH", ""))
+    if not tools:
+        return None
+    selected = {name: {"path": os.path.realpath(path), "version": tool_output([path, "--version"]),
+                       "sha256": digest_file(Path(path))} for name, path in tools.items()}
+    runtime = Path(tools["sh"]).parent / "msys-2.0.dll"
+    selected["runtime_sha256"] = digest_file(runtime) if runtime.is_file() else None
+    return selected
+
+
 def toolchain() -> dict:
     """Compilers and build tools any step may invoke, by resolved path and version: the ones
-    PATH selects, as the steps find them. sh runs configure scripts (FFmpeg's, through MSYS2
-    on Windows). MSVC's tools carry their banner and the digest of the executable."""
+    PATH selects, as the steps find them, what CMake selects (cmake_selection()) and, on
+    Windows, the MSYS2 tools FFmpeg's recipe selects (msys_selection()). sh runs configure
+    scripts. MSVC's tools carry their banner and the digest of the executable."""
     names = {"cc", "c++", "gcc", "g++", "clang", "clang++", "cmake", "make", "ninja", "patch", "git", "sh"}
     for variable in ("CC", "CXX"):
         if os.environ.get(variable):
@@ -277,9 +338,11 @@ def toolchain() -> dict:
             tools[name] = {"path": resolved, "version": tool_banner([path]), "sha256": digest_file(Path(resolved))}
         else:
             tools[name] = {"path": resolved, "version": tool_output([path, "--version"])}
-    machine = {"tools": tools, "python": sys.version,
+    machine = {"tools": tools, "cmake": cmake_selection(), "python": sys.version,
                "platform": {"system": platform.system(), "machine": platform.machine(),
                             "libc": list(platform.libc_ver()), "mac": platform.mac_ver()[0]}}
+    if MSYS_TOOLS:
+        machine["msys"] = msys_selection()
     if platform.system() == "Darwin":
         machine["apple"] = {"developer_dir": tool_output(["xcode-select", "-p"]),
                             "sdk_path": tool_output(["xcrun", "--show-sdk-path"]),

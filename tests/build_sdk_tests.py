@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import build_ffmpeg_backend  # noqa: E402
 import build_sdk  # noqa: E402
 
 # Writes one output derived from the archive, repository input and compile flags (from the
@@ -133,7 +134,7 @@ class CacheTests(unittest.TestCase):
                     script.chmod(0o755)
             directories.append(directory)
         machines = []
-        with mock.patch.object(build_sdk, "MSVC_TOOLS", ("cl",)):
+        with mock.patch.object(build_sdk, "MSVC_TOOLS", ("cl",)), mock.patch.object(build_sdk, "cmake_selection", dict):
             for directory in directories:
                 with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([str(directory), os.environ["PATH"]])}):
                     machines.append(build_sdk.toolchain())
@@ -153,10 +154,90 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(self.ensure()["prefix"], first["prefix"])
         self.assertEqual(self.runs(), 2)
 
+    def test_cmake_selection_is_what_cmake_configures(self):
+        """The probe configures a C and C++ project as the recipes do and reports the
+        generator and the programs it chose, which exist and carry their digests. A Visual
+        Studio generator's compiler lies in the instance it picked, not where PATH points."""
+        selected = build_sdk.cmake_selection()
+        self.assertIsNotNone(selected)
+        self.assertTrue(selected["CMAKE_GENERATOR"])
+        for name in ("CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER"):
+            self.assertTrue(Path(selected[name]).is_file(), selected[name])
+            self.assertEqual(selected[f"{name}_SHA256"], build_sdk.digest_file(Path(selected[name])))
+        if selected["CMAKE_GENERATOR"].startswith("Visual Studio"):
+            instance = Path(selected["CMAKE_GENERATOR_INSTANCE"]).resolve()
+            self.assertIn(instance, Path(selected["CMAKE_CXX_COMPILER"]).resolve().parents)
+
+    def test_generator_instance_alone_selects_a_new_build(self):
+        """Another Visual Studio instance (CMAKE_GENERATOR_INSTANCE, or a newer installation the
+        generator prefers) changes the compiler CMake uses while PATH and the cl on it stay the
+        same: the selection is the identity, so the build is redone; the same selection reuses."""
+        def selection(instance):
+            compiler = f"C:/VS/{instance}/VC/Tools/MSVC/14.50/bin/Hostx64/x64/cl.exe"
+            return {"CMAKE_GENERATOR": "Visual Studio 18 2026", "CMAKE_GENERATOR_INSTANCE": f"C:/VS/{instance}",
+                    "CMAKE_CXX_COMPILER": compiler, "CMAKE_CXX_COMPILER_SHA256": instance * 8}
+        machines = {}
+        for instance in ("BuildTools", "Enterprise"):
+            with mock.patch.object(build_sdk, "cmake_selection", lambda instance=instance: selection(instance)):
+                machines[instance] = build_sdk.toolchain()
+        self.assertEqual(machines["BuildTools"]["tools"], machines["Enterprise"]["tools"])
+        self.cache.machine = machines["BuildTools"]
+        first = self.ensure()
+        self.assertTrue(self.ensure()["reused"])
+        self.cache.machine = machines["Enterprise"]
+        other = self.ensure()
+        self.assertFalse(other["reused"])
+        self.assertNotEqual(other["key"], first["key"])
+        self.assertTrue(self.ensure()["reused"])
+        self.assertEqual(self.runs(), 2)
+
+    def test_msys_tools_are_the_ones_ffmpeg_runs(self):
+        """Git's directory, first on PATH, holds an sh alone; MSYS2's holds sh, make and patch.
+        FFmpeg's recipe runs MSYS2's three (build_ffmpeg_backend.msys_tools), and the identity
+        records those: updating MSYS2's sh rebuilds, an unchanged selection reuses."""
+        def tool(directory, name, version):
+            path = directory / f"{name}{build_ffmpeg_backend.EXECUTABLE_SUFFIX}"
+            path.write_text(f"#!/bin/sh\necho {name} {version}\n")
+            path.chmod(0o755)
+        git, msys = self.materials.parent / "git-bin", self.materials.parent / "msys-bin"
+        git.mkdir()
+        msys.mkdir()
+        tool(git, "sh", "git")
+        for name in build_ffmpeg_backend.POSIX_TOOLS:
+            tool(msys, name, "msys 1")
+        path = os.pathsep.join([str(git), str(msys), os.environ["PATH"]])
+        selected = build_ffmpeg_backend.msys_tools(path)
+        self.assertEqual({Path(p).parent for p in selected.values()}, {msys})
+
+        # The stand-ins are not programs: their versions are not asked for, so
+        # Windows never tries to start them (it would show a dialog).
+        def machine():
+            with mock.patch.dict(os.environ, {"PATH": path}), mock.patch.object(build_sdk, "MSYS_TOOLS", True), \
+                    mock.patch.object(build_sdk, "cmake_selection", dict), \
+                    mock.patch.object(build_sdk, "tool_output", lambda command: "not run"):
+                return build_sdk.toolchain()
+        before = machine()
+        self.assertEqual(Path(before["tools"]["sh"]["path"]).parent, git.resolve())
+        self.assertEqual({Path(before["msys"][name]["path"]).parent for name in build_ffmpeg_backend.POSIX_TOOLS},
+                         {msys.resolve()})
+        self.cache.machine = before
+        first = self.ensure()
+        self.cache.machine = machine()
+        self.assertTrue(self.ensure()["reused"])
+        tool(msys, "sh", "msys 2")
+        self.cache.machine = machine()
+        updated = self.ensure()
+        self.assertFalse(updated["reused"])
+        self.assertNotEqual(updated["key"], first["key"])
+        self.cache.machine = machine()
+        self.assertTrue(self.ensure()["reused"])
+        self.assertEqual(self.runs(), 2)
+
     def test_target_platform_and_generator_select_a_new_build(self):
         first = self.ensure()
         for variable, value in (("MACOSX_DEPLOYMENT_TARGET", "13.0"), ("SDKROOT", "/sdk"),
-                                ("CMAKE_GENERATOR", "Ninja Multi-Config"), ("CPPFLAGS", "-DX=1")):
+                                ("CMAKE_GENERATOR", "Ninja Multi-Config"), ("CPPFLAGS", "-DX=1"),
+                                ("CMAKE_GENERATOR_INSTANCE", "C:/VS/Enterprise")):
             with self.subTest(variable=variable), mock.patch.dict(os.environ, {variable: value}):
                 changed = self.ensure()
                 self.assertFalse(changed["reused"])
