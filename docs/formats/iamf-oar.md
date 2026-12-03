@@ -150,7 +150,7 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 
 ## Opus
 
-libiamf 以固定的 libopus 解码 Opus 子流（IAMF 3.11.1 节）：每个子流是一路单声道或耦合立体声 Opus 流，解为 16 位后除以 32768。编码配置的 `pre_skip` 由音频帧 OBU 的起始裁剪表达，裁剪超过一帧时开头几帧整帧不交付；末尾的填充由最后一帧的末尾裁剪去掉。两者都按 3.2 节由 `IamfReader` 执行，帧的 `codec_valid` 给出有效样本区间。
+libiamf 以固定的 libopus 解码 Opus 子流（IAMF 3.13.1 节）：每个子流是一路单声道或耦合立体声 Opus 流，解为 16 位后除以 32768。编码配置的 `pre_skip` 由音频帧 OBU 的起始裁剪表达，裁剪超过一帧时开头几帧整帧不交付；末尾的填充由最后一帧的末尾裁剪去掉。两者都按 3.2 节由 `IamfReader` 执行，帧的 `codec_valid` 给出有效样本区间。
 
 随机访问按 3.5 节：要从第 k 帧（含 seek 目标样本的帧）输出，从 `iamf_mp4_preroll_start(k, audio_roll_distance)` 返回的帧开始送入，`audio_roll_distance` 为 −⌈3840／每帧样本数⌉，即 80 ms 的预滚动；`start_sample` 设为该帧的解码时间，丢弃第 k 帧之前的帧与目标样本之前的样本。预滚动到达流开头时，输出与从头解码相同；否则解码器状态在预滚动后收敛于从头解码的状态，但不保证逐样本相同（RFC 7845 4.6 节建议至少 80 ms 预滚动）。CELT 的频带能量按帧间预测，误差每 20 ms 约减 6 dB；SILK 的长时预测把误差带到后续帧，收敛快慢取决于信号。
 
@@ -158,9 +158,9 @@ libiamf 以固定的 libopus 解码 Opus 子流（IAMF 3.11.1 节）：每个子
 
 - 裁剪：有效样本逐样本等于 libopus 解码同一批包后去掉 pre-skip 与末尾裁剪的结果；短于 pre-skip 的帧整帧不交付；CELT 输出与源信号在无偏移时误差最小（偏移 ±1、±24 个样本都更大）。
 - seek：在流开头、预滚动刚好不到开头的第一帧、三个伪随机位置与最后一个样本处 seek，输出逐样本等于新建的 libopus 解码器从同一帧送入同一批包、丢弃同样样本的结果，长度与末尾裁剪不变。与从头解码比较：预滚动到达开头时相同；CELT 的预滚动至少把目标之后 200 ms 的误差能量减半，且这一段通过 Opus 一致性测试的 `opus_compare` 判据（质量不低于 0）；SILK 与 hybrid 只报告这一差别。
-- MP4：同一码流写成普通与分片 MP4，解码结果与原始序列相同。
+- MP4：同一码流写成普通与分片 MP4，`roll` 组写在 `stbl`、各 `traf` 或版本 2 默认项中，或像 libiamf 的一致性素材那样只写组描述（推定归属），读出的距离都等于编码配置的 `audio_roll_distance`、全部样本归属；解码结果与原始序列相同，按读出的距离预滚动后在开头附近、中间与最后一个样本处 seek，起始帧与原始序列的 seek 相同，输出逐样本相同。
 
-`ooa.iamf_opus_reference` 以 FFmpeg 自己的 Opus 解码器（固定的 FFmpeg 9.0.2，不经 libopus）作为独立参考，解码同一批包：从头解码与上述 seek（同样的预滚动起点、裁剪与丢弃）各段都要通过 `opus_compare` 判据，即 RFC 6716 第 6 节判断解码器输出与参考解码器输出一致的规则（[移植](../../tests/fixtures/opus_compare.hpp)自 libopus 1.5.2 的 `opus_compare.c`，以 FFmpeg 的输出为参考），并且对齐：把参考偏移 ±1、±24 个样本，差别都更大。
+`ooa.iamf_opus_reference` 以 FFmpeg 自己的 Opus 解码器（固定的 FFmpeg 9.0.2，不经 libopus）作为独立参考，解码同一批包：从头解码与上述 seek（同样的预滚动起点、裁剪与丢弃）各段都要通过 `opus_compare` 判据，即 RFC 6716 第 6 节判断解码器输出与参考解码器输出一致的规则（[移植](../../tests/fixtures/opus_compare.hpp)自 libopus 1.5.2 的 `opus_compare.c`，以 FFmpeg 的输出为参考），并且对齐：在 ±48 个样本内找出参考与输出最吻合的偏移，CELT 必须是 0 且该处信噪比不低于 80 dB；SILK 与 hybrid 的输出经过 RFC 6716 留给实现的重采样器（libopus 自带，FFmpeg 用 libswresample），两个解码器相差几个样本与一段滤波响应，因此最佳偏移在 ±3 个样本内、该处信噪比不低于 20 dB 即可。
 
 ## 命令行
 
