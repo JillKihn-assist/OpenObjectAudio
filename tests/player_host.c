@@ -14,6 +14,8 @@
                       continuous playback's samples from the target on
    --switch-exact W   switches whose new renderer first renders W or more
                       retained frames must give continuous rendering's samples
+   --restart-at K     with --repeat: the JOC sequence count starts again at
+                      copy K, a new configuration (repeatable)
 
    After a restart the output differs from continuous playback until two
    histories are rebuilt. The decoder's (filters and JOC interpolation) takes
@@ -27,7 +29,14 @@
    pre-roll and for target switches whose new renderer first renders 0 to 4
    retained frames, and checks that the output agrees once nothing is carried
    and the decoder has caught up. Byte chunking and 200 seek and reset cycles
-   must change nothing. */
+   must change nothing.
+
+   Each new configuration after the first is accepted with a new epoch: the
+   old configuration's filter tail comes first, rendered as before, then the
+   renderer restarts with the new epoch and the retained frames, which belong
+   to the old configuration, are released. The output keeps each frame's
+   codec-valid samples; every comparison first requires both outputs to hold
+   each sample of the agreed interval exactly once. */
 #include <ooa/ooa.h>
 
 #include <math.h>
@@ -47,6 +56,7 @@
 #define INIT(type) {.struct_size = sizeof(type)}
 #define NEVER INT64_MAX
 #define MAX_WARM 4
+#define MAX_RESTARTS 4
 
 static ooa_api_v1 api;
 
@@ -58,7 +68,7 @@ typedef struct {
 } Stream;
 
 /* Audio on the source sample clock: sample t of channel c lives at
-   pcm[(t - first) * channels + c]; written marks the samples written. */
+   pcm[(t - first) * channels + c]; written counts the writes of each sample. */
 typedef struct {
     float* pcm;
     unsigned char* written;
@@ -141,16 +151,23 @@ static uint64_t joc_sequence_bit(const unsigned char* unit, size_t size) {
     return bit;
 }
 
-static Stream repeat_unit(const unsigned char* unit, size_t size, uint32_t count) {
+/* count copies of one access unit with consecutive JOC sequence counts, which
+   start again at 1 at each copy in restarts. */
+static Stream repeat_unit(const unsigned char* unit, size_t size, uint32_t count, const uint32_t* restarts,
+                          uint32_t restart_count) {
     Stream s = {0};
     s.size = size * count;
     s.bytes = malloc(s.size);
     CHECK(s.bytes);
     const uint64_t bit = joc_sequence_bit(unit, size);
+    uint32_t start = 0;
     for (uint32_t k = 0; k < count; ++k) {
+        for (uint32_t r = 0; r < restart_count; ++r)
+            if (restarts[r] == k)
+                start = k;
         unsigned char* copy = s.bytes + (size_t)k * size;
         memcpy(copy, unit, size);
-        write_bits(copy, bit, 10, k % 1023 + 1);
+        write_bits(copy, bit, 10, (k - start) % 1023 + 1);
         update_eac3_crc(copy, size);
     }
     return s;
@@ -203,6 +220,25 @@ static void output_free(Output* o) {
     free(o->written);
     o->pcm = NULL;
     o->written = NULL;
+}
+
+static Output output_copy(const Output* o) {
+    Output copy = *o;
+    copy.pcm = malloc((size_t)o->length * o->channels * sizeof(float));
+    copy.written = malloc((size_t)o->length);
+    CHECK(copy.pcm && copy.written);
+    memcpy(copy.pcm, o->pcm, (size_t)o->length * o->channels * sizeof(float));
+    memcpy(copy.written, o->written, (size_t)o->length);
+    return copy;
+}
+
+static void output_write(Output* o, int64_t t, const float* values, size_t stride) {
+    const int64_t at = t - o->first;
+    CHECK(at >= 0 && at < o->length);
+    for (uint32_t c = 0; c < o->channels; ++c)
+        o->pcm[(size_t)at * o->channels + c] = values[c * stride];
+    if (o->written[at] < 255)
+        ++o->written[at];
 }
 
 static void ramp_log_clear(RampLog* log) {
@@ -260,9 +296,17 @@ static int64_t ramp_settled(const RampLog* log) {
     return NEVER;
 }
 
+/* What a ramp of D + 1 samples leaves of a difference at sample `at`:
+   1 - k / (D + 1) after k of its samples, none once it reaches its target. */
+static double ramp_left(const Ramp* ramp, int64_t at) {
+    const int64_t length = ramp->end - ramp->begin + 1, consumed = at - ramp->begin;
+    return consumed >= length ? 0 : consumed <= 0 ? 1 : 1 - (double)consumed / (double)length;
+}
+
 /* The fraction of a cold start's gain difference still carried at sample
-   `until`: an update beginning k samples into the previous ramp of D + 1
-   samples keeps 1 - k / (D + 1) of it, a completed ramp none. */
+   `until`: each update that begins within the previous ramp keeps what that
+   ramp leaves, and the ramp in effect at `until` leaves its share of the
+   rest, none once complete. */
 static double carried(const RampLog* log, int64_t until) {
     if (!log->count)
         return 1;
@@ -270,13 +314,10 @@ static double carried(const RampLog* log, int64_t until) {
     if (first->end == first->begin || first->end < log->start)
         return 0;
     double fraction = 1;
-    for (uint32_t i = 1; i < log->count && log->ramps[i].begin <= until; ++i) {
-        const Ramp* previous = &log->ramps[i - 1];
-        const int64_t length = previous->end - previous->begin + 1;
-        const int64_t consumed = log->ramps[i].begin - previous->begin;
-        fraction *= consumed >= length ? 0 : 1 - (double)consumed / (double)length;
-    }
-    return fraction;
+    uint32_t i = 1;
+    for (; i < log->count && log->ramps[i].begin <= until; ++i)
+        fraction *= ramp_left(&log->ramps[i - 1], log->ramps[i].begin);
+    return fraction * ramp_left(&log->ramps[i - 1], until);
 }
 
 typedef struct {
@@ -284,6 +325,10 @@ typedef struct {
     ooa_renderer* renderer;
     uint32_t layout, programme, channels;
     uint64_t epoch;
+    int configured;   /* A configuration is active: the next one needs a new epoch. */
+    uint32_t configs; /* Configurations accepted since the start or the last seek. */
+    /* Frames of the first configuration rendered whose OAMD lacks a predecessor. */
+    uint32_t missing_predecessor;
     int64_t base;      /* Source sample of the decoder's sample zero. */
     int64_t keep_from; /* Output before this source sample is discarded. */
     Output* out;
@@ -294,8 +339,9 @@ typedef struct {
     uint32_t history_count;
     /* A target switch: from the first frame starting at or after switch_sample,
        a new renderer for switch_layout writes to switch_out; it first renders
-       the last `warm` retained frames and discards that output. */
-    uint32_t switch_layout, warm, switched;
+       the last `warm` retained frames, at most those of the current
+       configuration (warm_used), and discards that output. */
+    uint32_t switch_layout, warm, warm_used, switched;
     int64_t switch_sample, switched_at;
     Output* switch_out;
 } Player;
@@ -316,13 +362,34 @@ static ooa_renderer* make_renderer(uint32_t layout, uint32_t sample_rate, uint64
     return renderer;
 }
 
-/* Renders one frame (or drains when frame is NULL) into out, keeping the
-   samples at or after keep_from when keep is set. */
+/* Whether a frame's OAMD reports a property whose predecessor this decoder
+   has not seen (reset since). */
+static int lacks_predecessor(const ooa_frame* frame) {
+    ooa_frame_info info = INIT(ooa_frame_info);
+    CHECK(api.frame_info(frame, &info) == OOA_OK);
+    for (uint32_t s = 0; s < info.source_count; ++s) {
+        ooa_source_view source = INIT(ooa_source_view);
+        CHECK(api.frame_source(frame, s, &source) == OOA_OK);
+        for (uint32_t i = 0; i < source.issue_count; ++i) {
+            ooa_issue_view issue = INIT(ooa_issue_view);
+            CHECK(api.frame_issue(frame, s, i, &issue) == OOA_OK);
+            if (issue.issue == OOA_ISSUE_MISSING_PREDECESSOR)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* Renders one frame (or drains when frame is NULL) into out, keeping its
+   codec-valid samples at or after keep_from when keep is set. */
 static ooa_status render(Player* p, const ooa_frame* frame, int keep) {
     enum { max_channels = 16 };
     uint32_t capacity = 4096;
-    if (frame)
+    if (frame) {
         ramp_log_frame(&p->ramps, frame, p->base);
+        if (p->configs <= 1)
+            p->missing_predecessor += (uint32_t)lacks_predecessor(frame);
+    }
     for (;;) {
         float* planes[max_channels];
         float* storage = malloc((size_t)capacity * p->channels * sizeof(float));
@@ -339,15 +406,14 @@ static ooa_status render(Player* p, const ooa_frame* frame, int keep) {
             continue;
         }
         if ((status == OOA_OK || status == OOA_END) && keep) {
-            for (uint32_t i = 0; i < result.output_frames; ++i) {
+            const uint32_t begin = result.codec_valid.begin_known ? result.codec_valid.begin : 0;
+            const uint32_t end = result.codec_valid.end_known && result.codec_valid.end < result.output_frames
+                                     ? result.codec_valid.end
+                                     : result.output_frames;
+            for (uint32_t i = begin; i < end; ++i) {
                 const int64_t t = p->base + result.start_sample + i;
-                if (t < p->keep_from)
-                    continue;
-                const int64_t at = t - p->out->first;
-                CHECK(at >= 0 && at < p->out->length);
-                for (uint32_t c = 0; c < p->channels; ++c)
-                    p->out->pcm[(size_t)at * p->channels + c] = planes[c][i];
-                p->out->written[at] = 1;
+                if (t >= p->keep_from)
+                    output_write(p->out, t, storage + i, capacity);
             }
         }
         free(storage);
@@ -363,16 +429,23 @@ static void record_decoded(Player* p, const ooa_frame* frame) {
         p->decoded->pcm = calloc((size_t)p->decoded->length * info.signal_count, sizeof(float));
         CHECK(p->decoded->pcm);
     }
-    CHECK(info.signal_count == p->decoded->channels);
+    CHECK(info.signal_count == p->decoded->channels && info.signal_count <= 64);
+    ooa_signal_view views[64];
     for (uint32_t c = 0; c < info.signal_count; ++c) {
-        ooa_signal_view view = INIT(ooa_signal_view);
-        CHECK(api.frame_signal(frame, c, &view) == OOA_OK && view.sample_count == info.sample_count);
-        for (uint32_t i = 0; i < view.sample_count; ++i) {
-            const int64_t at = p->base + info.start_sample + i - p->decoded->first;
-            CHECK(at >= 0 && at < p->decoded->length);
-            p->decoded->pcm[(size_t)at * p->decoded->channels + c] = view.samples[(size_t)i * view.sample_stride];
-            p->decoded->written[at] = 1;
-        }
+        views[c] = (ooa_signal_view)INIT(ooa_signal_view);
+        CHECK(api.frame_signal(frame, c, &views[c]) == OOA_OK && views[c].sample_count == info.sample_count);
+    }
+    const uint32_t begin = info.codec_valid.begin_known ? info.codec_valid.begin : 0;
+    const uint32_t end = info.codec_valid.end_known && info.codec_valid.end < info.sample_count ? info.codec_valid.end
+                                                                                                : info.sample_count;
+    float values[64];
+    for (uint32_t i = begin; i < end; ++i) {
+        const int64_t t = p->base + info.start_sample + i;
+        if (t < p->keep_from)
+            continue;
+        for (uint32_t c = 0; c < info.signal_count; ++c)
+            values[c] = views[c].samples[(size_t)i * views[c].sample_stride];
+        output_write(p->decoded, t, values, 1);
     }
 }
 
@@ -400,7 +473,21 @@ static void receive_all(Player* p) {
         if (status == OOA_CONFIG_CHANGED) {
             ooa_stream_config pending = INIT(ooa_stream_config);
             CHECK(api.decoder_pending_config(p->decoder, &pending) == OOA_OK);
-            CHECK(api.decoder_accept_config(p->decoder, pending.config_id, p->epoch) == OOA_OK);
+            if (p->configured) {
+                /* A later configuration: the old one's tail is rendered; its
+                   frames carry the old epoch, so the renderer restarts with the
+                   new one and the retained frames go. */
+                const uint64_t old = p->epoch++;
+                CHECK(api.decoder_accept_config(p->decoder, pending.config_id, old) == OOA_INVALID_ARGUMENT);
+                CHECK(api.decoder_accept_config(p->decoder, pending.config_id, p->epoch) == OOA_OK);
+                CHECK(api.renderer_reset(p->renderer, p->epoch) == OOA_OK);
+                ramp_log_clear(&p->ramps);
+                forget_history(p);
+            } else {
+                CHECK(api.decoder_accept_config(p->decoder, pending.config_id, p->epoch) == OOA_OK);
+            }
+            p->configured = 1;
+            ++p->configs;
             if (!p->renderer) {
                 p->renderer = make_renderer(p->layout, pending.sample_rate, p->epoch, &p->channels);
                 ramp_log_clear(&p->ramps);
@@ -409,6 +496,8 @@ static void receive_all(Player* p) {
             continue;
         }
         CHECK(status == OOA_OK && frame);
+        ooa_frame_info frame_info = INIT(ooa_frame_info);
+        CHECK(api.frame_info(frame, &frame_info) == OOA_OK && frame_info.epoch == p->epoch);
         if (p->decoded)
             record_decoded(p, frame);
         if (p->switch_layout && !p->switched) {
@@ -419,8 +508,9 @@ static void receive_all(Player* p) {
                 p->renderer = make_renderer(p->switch_layout, info.sample_rate, p->epoch, &p->channels);
                 ramp_log_clear(&p->ramps);
                 p->out = p->switch_out;
-                CHECK(p->warm <= p->history_count);
-                for (uint32_t i = p->history_count - p->warm; i < p->history_count; ++i)
+                /* The retained frames are the current configuration's. */
+                p->warm_used = p->warm < p->history_count ? p->warm : p->history_count;
+                for (uint32_t i = p->history_count - p->warm_used; i < p->history_count; ++i)
                     CHECK(render(p, p->history[i], 0) == OOA_OK);
                 p->switched = 1;
                 p->switched_at = p->keep_from = p->base + info.start_sample;
@@ -490,6 +580,8 @@ static void seek(Player* p, const Stream* s, uint32_t first, int64_t keep_from) 
         CHECK(api.renderer_reset(p->renderer, p->epoch) == OOA_OK);
     ramp_log_clear(&p->ramps);
     forget_history(p);
+    p->configured = 0;
+    p->configs = p->missing_predecessor = 0;
     p->base = (int64_t)first * s->samples_per_unit;
     p->keep_from = keep_from;
 }
@@ -504,21 +596,52 @@ static Output play_all(const Stream* s, uint32_t layout, uint32_t channels, size
     return out;
 }
 
-/* The largest difference between a and b over the source samples both wrote
-   from `from` on, and the first sample from which they agree exactly. */
+/* Why o does not hold each source sample of [from, to) exactly once, or NULL;
+   with `only`, also a sample written outside the interval. `at` receives the
+   first sample at fault. */
+static const char* coverage_error(const Output* o, int64_t from, int64_t to, int only, int64_t* at) {
+    *at = from;
+    if (from >= to || from < o->first || to > o->first + o->length)
+        return "lies outside the output";
+    for (int64_t i = 0; i < o->length; ++i) {
+        const int64_t t = o->first + i;
+        const int inside = t >= from && t < to;
+        *at = t;
+        if (inside && !o->written[i])
+            return "is missing";
+        if ((inside || only) && o->written[i] > 1)
+            return "is written more than once";
+        if (!inside && only && o->written[i])
+            return "is written outside the interval";
+    }
+    return NULL;
+}
+
+static void require_coverage(const Output* o, int64_t from, int64_t to, int only) {
+    int64_t at = 0;
+    const char* error = coverage_error(o, from, to, only, &at);
+    if (error) {
+        fprintf(stderr, "output over [%lld, %lld): sample %lld %s\n", (long long)from, (long long)to, (long long)at,
+                error);
+        exit(1);
+    }
+}
+
+/* The largest difference between a and b over the source samples [from, to),
+   which both must hold exactly once, and the first sample from which they
+   agree exactly. */
 typedef struct {
     double max_abs;
     int64_t identical_from, compared;
 } Difference;
 
-static Difference compare(const Output* a, const Output* b, int64_t from) {
-    Difference d = {0, from, 0};
+static Difference compare(const Output* a, const Output* b, int64_t from, int64_t to) {
     CHECK(a->channels == b->channels && a->first == b->first && a->length == b->length);
-    for (int64_t t = from; t - a->first < a->length; ++t) {
+    require_coverage(a, from, to, 0);
+    require_coverage(b, from, to, 0);
+    Difference d = {0, from, to - from};
+    for (int64_t t = from; t < to; ++t) {
         const int64_t i = t - a->first;
-        if (i < 0 || !a->written[i] || !b->written[i])
-            continue;
-        ++d.compared;
         for (uint32_t c = 0; c < a->channels; ++c) {
             const double e = fabs((double)a->pcm[i * a->channels + c] - b->pcm[i * a->channels + c]);
             if (e > 0)
@@ -528,6 +651,43 @@ static Difference compare(const Output* a, const Output* b, int64_t from) {
         }
     }
     return d;
+}
+
+/* The end of the run of written samples that starts at `from`. */
+static int64_t written_until(const Output* o, int64_t from) {
+    int64_t t = from;
+    while (t - o->first < o->length && o->written[t - o->first])
+        ++t;
+    return t;
+}
+
+/* Negative controls: copies of an output that cover [from, to) with the first
+   or the last sample dropped, a hole in the middle, a sample written twice or
+   one written before the interval are refused, at that sample. Comparing only
+   the samples both outputs hold would accept each of them. */
+static void comparator_controls(const Output* o, int64_t from, int64_t to) {
+    const struct {
+        const char* name;
+        int64_t t;
+        unsigned char written;
+        const char* error;
+    } cases[] = {{"head dropped", from, 0, "is missing"},
+                 {"tail dropped", to - 1, 0, "is missing"},
+                 {"hole", from + (to - from) / 2, 0, "is missing"},
+                 {"duplicate", from + (to - from) / 3, 2, "is written more than once"},
+                 {"outside", from - 1, 1, "is written outside the interval"}};
+    require_coverage(o, from, to, 1);
+    printf("comparator controls:");
+    for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+        Output copy = output_copy(o);
+        copy.written[cases[k].t - copy.first] = cases[k].written;
+        int64_t at = 0;
+        const char* error = coverage_error(&copy, from, to, 1, &at);
+        CHECK(error && strcmp(error, cases[k].error) == 0 && at == cases[k].t);
+        printf(" %s refused at %lld;", cases[k].name, (long long)at);
+        output_free(&copy);
+    }
+    printf("\n");
 }
 
 /* How the stream's OAMD updates follow each other: the ramp lengths, the
@@ -564,13 +724,15 @@ int main(int argc, char** argv) {
         printf("this library does not decode JOC; nothing to play\n");
         return 77;
     }
-    uint32_t seek_exact = UINT32_MAX, switch_exact = UINT32_MAX;
+    uint32_t seek_exact = UINT32_MAX, switch_exact = UINT32_MAX, restarts[MAX_RESTARTS], restart_count = 0;
     int arg = 1;
     for (; arg + 1 < argc && strncmp(argv[arg], "--", 2) == 0 && strcmp(argv[arg], "--repeat") != 0; arg += 2) {
         if (strcmp(argv[arg], "--seek-exact") == 0)
             seek_exact = (uint32_t)atoi(argv[arg + 1]);
         else if (strcmp(argv[arg], "--switch-exact") == 0)
             switch_exact = (uint32_t)atoi(argv[arg + 1]);
+        else if (strcmp(argv[arg], "--restart-at") == 0 && restart_count < MAX_RESTARTS)
+            restarts[restart_count++] = (uint32_t)atoi(argv[arg + 1]);
         else
             CHECK(!"unknown option");
     }
@@ -578,20 +740,23 @@ int main(int argc, char** argv) {
     if (argc - arg == 3 && strcmp(argv[arg], "--repeat") == 0) {
         size_t size = 0;
         unsigned char* unit = read_file(argv[arg + 2], &size);
-        s = repeat_unit(unit, size, (uint32_t)atoi(argv[arg + 1]));
+        s = repeat_unit(unit, size, (uint32_t)atoi(argv[arg + 1]), restarts, restart_count);
         free(unit);
     } else {
-        CHECK(argc - arg == 1);
+        CHECK(argc - arg == 1 && !restart_count);
         s.bytes = read_file(argv[arg], &s.size);
     }
     index_units(&s);
     printf("access units %u, %u samples each at %u Hz, programmes %u\n", s.count, s.samples_per_unit,
            s.sample_rate, s.programmes);
     CHECK(s.count >= 8 && s.programmes >= 1);
-    const int64_t unit = s.samples_per_unit;
+    const int64_t unit = s.samples_per_unit, end = (int64_t)s.count * unit;
+    for (uint32_t r = 0; r < restart_count; ++r)
+        CHECK(restarts[r] > 0 && restarts[r] < s.count);
 
     const uint32_t layout = OOA_5_1_4, channels = 10;
-    /* The whole file once, keeping the decoded signals and the updates. */
+    /* The whole file once, keeping the decoded signals and the updates. Its
+       codec-valid samples are the source's, each once. */
     Output reference = output_new(&s, channels), decoded_reference = output_new(&s, 0);
     {
         Player p = open_player(0, layout, &reference, 1);
@@ -599,17 +764,26 @@ int main(int argc, char** argv) {
         push(&p, s.bytes, s.size, s.size);
         finish(&p);
         print_ramps(&p.ramps);
+        printf("configurations %u, the later ones accepted with epochs 2 to %llu\n", p.configs,
+               (unsigned long long)p.epoch);
+        CHECK(p.configs >= 1 && p.epoch == p.configs);
+        if (restart_count)
+            CHECK(p.configs == restart_count + 1);
         close_player(&p);
     }
+    require_coverage(&reference, 0, end, 1);
+    require_coverage(&decoded_reference, 0, end, 1);
+    comparator_controls(&reference, 0, end);
 
     /* Byte chunking changes nothing. */
     const size_t chunks[] = {1, 7, 4096};
     for (size_t i = 0; i < sizeof(chunks) / sizeof(chunks[0]); ++i) {
         Output chunked = play_all(&s, layout, channels, chunks[i], NULL);
-        const Difference d = compare(&reference, &chunked, reference.first);
+        require_coverage(&chunked, 0, end, 1);
+        const Difference d = compare(&reference, &chunked, 0, end);
         printf("chunks of %zu bytes: max difference %g over %lld samples\n", chunks[i], d.max_abs,
                (long long)d.compared);
-        CHECK(d.max_abs == 0 && d.compared > 0);
+        CHECK(d.max_abs == 0 && d.compared == end);
         output_free(&chunked);
     }
 
@@ -618,7 +792,7 @@ int main(int argc, char** argv) {
     const uint32_t targets[] = {1, 2, 3, s.count / 3, s.count / 2, s.count - 5};
     int64_t decoder_span = 0;
     printf("seek target | pre-roll units | max difference from the target | decoded signals identical after | "
-           "gain difference carried to the target | output identical after\n");
+           "gain difference carried to the target | output identical after | frames lacking an OAMD predecessor\n");
     for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
         const uint32_t k = targets[i];
         for (uint32_t pre = 0; pre <= 4 && pre <= k; ++pre) {
@@ -629,15 +803,16 @@ int main(int argc, char** argv) {
             seek(&p, &s, k - pre, restart);
             push(&p, s.bytes + s.offsets[k - pre], s.size - s.offsets[k - pre], 4096);
             finish(&p);
-            const Difference rendered = compare(&reference, &out, restart);
-            const Difference signals = compare(&decoded_reference, &decoded, restart);
-            const Difference target = compare(&reference, &out, at);
+            require_coverage(&out, restart, end, 1);
+            require_coverage(&decoded, restart, end, 1);
+            const Difference rendered = compare(&reference, &out, restart, end);
+            const Difference signals = compare(&decoded_reference, &decoded, restart, end);
+            const Difference target = compare(&reference, &out, at, end);
             const int64_t settled = ramp_settled(&p.ramps);
             const int64_t expected = settled > signals.identical_from ? settled : signals.identical_from;
-            printf("%u | %u | %g | %lld | %.3g | %lld\n", k, pre, target.max_abs,
+            printf("%u | %u | %g | %lld | %.3g | %lld | %u\n", k, pre, target.max_abs,
                    (long long)(signals.identical_from - restart), carried(&p.ramps, at),
-                   (long long)(rendered.identical_from - restart));
-            CHECK(rendered.compared > 0 && signals.compared > 0);
+                   (long long)(rendered.identical_from - restart), p.missing_predecessor);
             /* The decoder catches up within one access unit. From the later of
                that and a completed ramp on, the output is continuous playback's. */
             CHECK(signals.identical_from - restart < unit);
@@ -645,7 +820,7 @@ int main(int argc, char** argv) {
             if (expected <= at)
                 CHECK(target.max_abs == 0);
             if (pre >= seek_exact)
-                CHECK(target.max_abs == 0);
+                CHECK(target.max_abs == 0 && p.missing_predecessor == 0);
             decoder_span = signals.identical_from - restart > decoder_span ? signals.identical_from - restart
                                                                             : decoder_span;
             close_player(&p);
@@ -656,34 +831,42 @@ int main(int argc, char** argv) {
     printf("decoded signals identical at most %lld samples after the restart\n", (long long)decoder_span);
 
     /* A target switch from 5.1.4 to 9.1.6 at the frame that starts access unit
-       k: a new renderer, first rendering the last `warm` frames (discarded). */
+       k: a new renderer, first rendering the last `warm` frames (discarded).
+       One unit after a restart, fewer frames of the new configuration exist. */
     Output reference_916 = play_all(&s, OOA_9_1_6, 16, s.size, NULL);
-    printf("target switch at sample | retained frames rendered first | max difference from the switch | "
-           "gain difference carried to the switch | output identical after the renderer's first sample\n");
-    for (uint32_t warm = 0; warm <= MAX_WARM; ++warm) {
-        Output before = output_new(&s, channels), after = output_new(&s, 16);
-        Player p = open_player(0, layout, &before, 1);
-        p.switch_layout = OOA_9_1_6;
-        p.switch_sample = (int64_t)(s.count / 2) * unit;
-        p.switch_out = &after;
-        p.warm = warm;
-        push(&p, s.bytes, s.size, 4096);
-        finish(&p);
-        CHECK(p.switched);
-        const int64_t start = p.ramps.start, settled = ramp_settled(&p.ramps);
-        const Difference d = compare(&reference_916, &after, p.switched_at);
-        const Difference from_start = compare(&reference_916, &after, start);
-        printf("%lld | %u | %g | %.3g | %lld\n", (long long)p.switched_at, warm, d.max_abs,
-               carried(&p.ramps, p.switched_at), (long long)(from_start.identical_from - start));
-        CHECK(d.compared > 0);
-        CHECK(d.identical_from <= (settled > p.switched_at ? settled : p.switched_at));
-        if (settled <= p.switched_at)
-            CHECK(d.max_abs == 0);
-        if (warm >= switch_exact)
-            CHECK(d.max_abs == 0);
-        close_player(&p);
-        output_free(&before);
-        output_free(&after);
+    require_coverage(&reference_916, 0, end, 1);
+    printf("target switch at sample | retained frames rendered first (asked) | max difference from the switch | "
+           "gain difference carried to the switch | output identical after the switch\n");
+    const uint32_t switches[] = {s.count / 2, restart_count ? restarts[0] + 1 : s.count / 2};
+    for (uint32_t w = 0; w < (restart_count ? 2u : 1u); ++w) {
+        for (uint32_t warm = 0; warm <= MAX_WARM; ++warm) {
+            Output before = output_new(&s, channels), after = output_new(&s, 16);
+            Player p = open_player(0, layout, &before, 1);
+            p.switch_layout = OOA_9_1_6;
+            p.switch_sample = (int64_t)switches[w] * unit;
+            p.switch_out = &after;
+            p.warm = warm;
+            push(&p, s.bytes, s.size, 4096);
+            finish(&p);
+            CHECK(p.switched);
+            require_coverage(&before, 0, p.switched_at, 1);
+            require_coverage(&after, p.switched_at, end, 1);
+            const int64_t settled = ramp_settled(&p.ramps);
+            const Difference kept = compare(&reference, &before, 0, p.switched_at);
+            const Difference d = compare(&reference_916, &after, p.switched_at, end);
+            printf("%lld | %u (%u) | %g | %.3g | %lld\n", (long long)p.switched_at, p.warm_used, warm, d.max_abs,
+                   carried(&p.ramps, p.switched_at), (long long)(d.identical_from - p.switched_at));
+            CHECK(kept.max_abs == 0);
+            CHECK(p.warm_used == warm || (w == 1 && p.warm_used < warm));
+            CHECK(d.identical_from <= (settled > p.switched_at ? settled : p.switched_at));
+            if (settled <= p.switched_at)
+                CHECK(d.max_abs == 0);
+            if (warm >= switch_exact && w == 0)
+                CHECK(d.max_abs == 0);
+            close_player(&p);
+            output_free(&before);
+            output_free(&after);
+        }
     }
 
     /* Many seek and reset cycles on one decoder and renderer give the same
@@ -693,6 +876,7 @@ int main(int argc, char** argv) {
         Player p = open_player(0, layout, &out, 1);
         const uint32_t k = s.count / 2, pre = 2;
         const int64_t at = (int64_t)k * unit;
+        int64_t until = 0;
         for (int cycle = 0; cycle < 200; ++cycle) {
             memset(out.written, 0, (size_t)out.length);
             seek(&p, &s, k - pre, at);
@@ -700,12 +884,17 @@ int main(int argc, char** argv) {
             if (!cycle) {
                 memcpy(first.pcm, out.pcm, (size_t)out.length * channels * sizeof(float));
                 memcpy(first.written, out.written, (size_t)out.length);
+                until = written_until(&first, at);
+                /* The pushed units deliver at least the frame that holds the target. */
+                CHECK(until > at);
+                require_coverage(&first, at, until, 1);
                 continue;
             }
-            const Difference d = compare(&first, &out, at);
-            CHECK(d.max_abs == 0 && d.compared > 0);
+            require_coverage(&out, at, until, 1);
+            const Difference d = compare(&first, &out, at, until);
+            CHECK(d.max_abs == 0);
         }
-        const Difference d = compare(&reference, &first, at);
+        const Difference d = compare(&reference, &first, at, until);
         printf("200 seek and reset cycles: identical; %lld samples compared, %g from continuous playback\n",
                (long long)d.compared, d.max_abs);
         close_player(&p);

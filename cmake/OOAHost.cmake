@@ -115,6 +115,10 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME ooa.player_host COMMAND ooa_player_host --seek-exact 1 --switch-exact 0 --repeat 48 "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
         set_tests_properties(ooa.player_host PROPERTIES SKIP_RETURN_CODE 77)
+        # The JOC sequence restarts at copies 16 and 32: three configurations.
+        add_test(NAME ooa.player_host_configurations COMMAND ooa_player_host --seek-exact 1 --switch-exact 0
+            --restart-at 16 --restart-at 32 --repeat 48 "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
+        set_tests_properties(ooa.player_host_configurations PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()
 

@@ -115,13 +115,15 @@ jobs:
 
       # The minimal player host's tables on the self-written stream, for the
       # record (CTest runs the same checks): seeks with 0 to 4 access units of
-      # pre-roll and target switches, against continuous playback.
+      # pre-roll and target switches, against continuous playback, then the
+      # same with the JOC sequence restarting at copies 16 and 32.
       - name: Player host tables
         if: matrix.variant == 'release'
         run: |
           set -euo pipefail
           host=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name ooa_player_host -type f | head -n 1)
           "$host" --seek-exact 1 --switch-exact 0 --repeat 48 tests/c_api_room.ec3
+          "$host" --seek-exact 1 --switch-exact 0 --restart-at 16 --restart-at 32 --repeat 48 tests/c_api_room.ec3
 
       # libiamf's conformance vectors (encoded and rendered by iamf-tools),
       # rendered by the installed CLI and compared with their reference renders.
