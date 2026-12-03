@@ -339,7 +339,7 @@ std::vector<std::uint32_t> kept_codec_configs(const IamfDescriptors& descriptors
 
 } // namespace
 
-std::optional<IamfDiagnostic> iamf_presentation_support(const IamfDescriptors& descriptors, std::uint32_t id) {
+std::optional<IamfDiagnostic> iamf_detail::presentation_precheck(const IamfDescriptors& descriptors, std::uint32_t id) {
     auto refuse = [&](IamfStage stage, IamfStatus status, std::string message, std::optional<std::uint32_t> element = {}) {
         return IamfDiagnostic{stage, status, 0, element, 0, std::move(message)};
     };

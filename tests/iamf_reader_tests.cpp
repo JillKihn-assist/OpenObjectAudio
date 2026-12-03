@@ -427,8 +427,9 @@ void test_descriptors_and_selection() {
         CHECK(describe_iamf(std::span(bytes).first(n), false, partial, diagnostic) == IamfStatus::need_input);
         CHECK(describe_iamf(std::span(bytes).first(n), true, partial, diagnostic) == IamfStatus::invalid_data);
     }
-    CHECK(!iamf_presentation_support(d, 100) && !iamf_presentation_support(d, 200));
-    const auto absent = iamf_presentation_support(d, 7);
+    CHECK(!iamf_presentation_support(bytes, {.mix_presentation_id = 100}) &&
+          !iamf_presentation_support(bytes, {.mix_presentation_id = 200}));
+    const auto absent = iamf_presentation_support(bytes, {.mix_presentation_id = 7});
     CHECK(absent && absent->status == IamfStatus::not_found);
     // Each presentation decodes its own elements.
     for (std::uint32_t id : {100u, 200u}) {
@@ -447,8 +448,9 @@ void test_descriptors_and_selection() {
                                                std::tuple{Options{.sample_rate = 44100}, IamfStage::codec, "48 kHz"},
                                                std::tuple{Options{.layered_bed = true}, IamfStage::element, "2 scalable"}}) {
         IamfDescriptors other;
-        CHECK(describe_iamf(stream(options), false, other, diagnostic) == IamfStatus::ok && other.presentations.size() == 1);
-        const auto reason = iamf_presentation_support(other, 100);
+        const auto other_bytes = stream(options);
+        CHECK(describe_iamf(other_bytes, false, other, diagnostic) == IamfStatus::ok && other.presentations.size() == 1);
+        const auto reason = iamf_presentation_support(other_bytes);
         CHECK(reason && reason->stage == stage && reason->status == IamfStatus::unsupported &&
               reason->message.find(text) != std::string::npos);
     }
@@ -536,32 +538,27 @@ void test_presentations_are_judged_alone() {
     IamfDiagnostic diagnostic;
     CHECK(describe_iamf(s, true, described, diagnostic) == IamfStatus::ok && described.presentations.size() == 5 &&
           described.descriptor_bytes == descriptors_end);
-    CHECK(!iamf_presentation_support(described, 1));
+    CHECK(!iamf_presentation_support(s) && !iamf_presentation_support(s, {.mix_presentation_id = 1}));
     const std::tuple<unsigned, IamfStage, const char*> refused[]{
         {2, IamfStage::codec, "codec Opus"}, {3, IamfStage::codec, "48 kHz"}, {4, IamfStage::element, "2 scalable"},
         {5, IamfStage::codec, "codec config 5 breaks the profile's limits"}};
     for (const auto& [id, stage, text] : refused) {
-        const auto reason = iamf_presentation_support(described, id);
+        const auto reason = iamf_presentation_support(s, {.mix_presentation_id = id});
         CHECK(reason && reason->stage == stage && reason->status == IamfStatus::unsupported &&
               reason->element_id == 10 * id && reason->message.find(text) != std::string::npos);
         const auto d = rejection(s, {.mix_presentation_id = id});
         CHECK(d.stage == reason->stage && d.status == reason->status && d.element_id == reason->element_id &&
-              d.message == reason->message);
+              d.message == reason->message && d.byte_offset == reason->byte_offset);
     }
     CHECK(rejection(s, {.mix_presentation_id = 9}).status == IamfStatus::not_found);
-    // The descriptor OBUs alone, ended by a temporal delimiter, give the same
-    // answers: the CLI's catalogue asks the reader this way.
-    Bytes descriptors(s.begin(), s.begin() + std::ptrdiff_t(descriptors_end));
-    append(descriptors, obu(temporal_delimiter, {}));
+    // The descriptor OBUs alone give the same answers: the CLI asks this way.
+    const Bytes descriptors(s.begin(), s.begin() + std::ptrdiff_t(descriptors_end));
     for (unsigned id = 1; id <= 5; ++id) {
-        IamfReader reader({.mix_presentation_id = id});
-        auto status = reader.push(descriptors);
-        if (status == IamfStatus::ok || status == IamfStatus::need_input) status = reader.finish();
-        const auto reason = iamf_presentation_support(described, id);
-        CHECK(reason ? status == reason->status && reader.diagnostic().message == reason->message
-                     : status == IamfStatus::end_of_stream);
+        const auto whole = iamf_presentation_support(s, {.mix_presentation_id = id});
+        const auto head = iamf_presentation_support(descriptors, {.mix_presentation_id = id});
+        CHECK(bool(whole) == bool(head) && (!whole || (whole->status == head->status && whole->message == head->message)));
     }
-    CHECK(iamf_presentation_support(described, 9)->status == IamfStatus::not_found);
+    CHECK(iamf_presentation_support(descriptors, {.mix_presentation_id = 9})->status == IamfStatus::not_found);
 
     for (const auto chosen : {std::optional<std::uint32_t>{1}, std::optional<std::uint32_t>{}}) {
         IamfReader reader({.mix_presentation_id = chosen});
@@ -587,11 +584,12 @@ void test_presentations_are_judged_alone() {
 // The profile's limits on presentations, which libiamf enforces by dropping
 // them (IAMF section 6.2). With two LPCM configs of one frame size both
 // kept, a presentation of one sub-mix is refused, and so is one whose first
-// sub-mix mixes the two configs; the catalogue and the reader give the
-// same reason. A rule the catalogue does not model, an object presentation
-// after another one in a Base-Advanced stream, is caught when libiamf
-// configures: the reader reports the drop instead of decoding another
-// presentation or calling the descriptors incomplete.
+// sub-mix mixes the two configs; iamf_presentation_support() and the reader
+// give the same reason. A rule the descriptor precheck does not model, an
+// object presentation after another one in a Base-Advanced stream, is caught
+// when libiamf configures: the reader reports the drop instead of decoding
+// another presentation or calling the descriptors incomplete, and so does
+// iamf_presentation_support().
 void test_profile_rules() {
     Bytes s;
     append(s, ia_sequence_header());
@@ -609,7 +607,7 @@ void test_profile_rules() {
     CHECK(describe_iamf(s, true, d, diagnostic) == IamfStatus::ok && d.presentations.size() == 2);
     for (const auto& [id, text] : {std::pair{1u, "one sub-mix beside two codec configs"},
                                    std::pair{2u, "first sub-mix uses two codec configs"}}) {
-        const auto reason = iamf_presentation_support(d, id);
+        const auto reason = iamf_presentation_support(s, {.mix_presentation_id = id});
         CHECK(reason && reason->status == IamfStatus::unsupported && reason->message.find(text) != std::string::npos);
         const auto refused = rejection(s, {.mix_presentation_id = id});
         CHECK(refused.status == reason->status && refused.message == reason->message);
@@ -623,10 +621,14 @@ void test_profile_rules() {
     append(base, mix_presentation_obu(1, 48000, {{10, 41, 0, {}, {}}}, 51));
     append(base, mix_presentation_obu(2, 48000, {{30, 42, 0, 43, {{30, 0, 127}}}}, 52));
     append(base, obu(temporal_delimiter, {}));
-    CHECK(describe_iamf(base, true, d, diagnostic) == IamfStatus::ok && !iamf_presentation_support(d, 2));
+    CHECK(describe_iamf(base, true, d, diagnostic) == IamfStatus::ok && !iamf_detail::presentation_precheck(d, 2));
     const auto dropped = rejection(base, {.mix_presentation_id = 2});
     CHECK(dropped.status == IamfStatus::unsupported &&
           dropped.message.find("libiamf does not configure mix presentation 2") == 0);
+    const auto support = iamf_presentation_support(base, {.mix_presentation_id = 2});
+    CHECK(support && support->stage == dropped.stage && support->status == dropped.status &&
+          support->message == dropped.message);
+    CHECK(!iamf_presentation_support(base) && !iamf_presentation_support(base, {.mix_presentation_id = 1}));
     IamfReader first({.mix_presentation_id = 1});
     auto status = first.push(base);
     if (status == IamfStatus::ok || status == IamfStatus::need_input) status = first.finish();
@@ -636,7 +638,9 @@ void test_profile_rules() {
 // Without an ID the reader decodes the first presentation, and tells libiamf
 // so: left to itself, libiamf prefers presentation 2, a stereo element on a
 // stereo layout, to presentation 1, a mono element. Reading by default and
-// with each ID delivers the chosen presentation's whole stream.
+// with each ID delivers the chosen presentation's whole stream, and
+// iamf_presentation_support() answers for the same configuration, its limits
+// included.
 void test_default_presentation() {
     Bytes s;
     append(s, ia_sequence_header());
@@ -660,6 +664,7 @@ void test_default_presentation() {
     const std::tuple<std::optional<std::uint32_t>, std::uint32_t, unsigned, std::vector<unsigned>> cases[]{
         {{}, 1, 10, {0}}, {1, 1, 10, {0}}, {2, 2, 20, {1, 2}}};
     for (const auto& [chosen, id, element_id, signals] : cases) {
+        CHECK(!iamf_presentation_support(s, {.mix_presentation_id = chosen}));
         IamfReader reader({.mix_presentation_id = chosen});
         const auto decoded = decode(reader, s);
         CHECK(reader.mix_presentation_id() == id && decoded.size() == frames);
@@ -671,6 +676,12 @@ void test_default_presentation() {
                     CHECK(e[0].planes[c].samples[n] == tone(signals[c], std::int64_t(u) * frame + n) / 32768.0f);
         }
     }
+    const IamfReaderConfig mono_only{.mix_presentation_id = 2, .max_channels = 1};
+    const auto limit = iamf_presentation_support(s, mono_only);
+    const auto refused = rejection(s, mono_only);
+    CHECK(limit && limit->status == IamfStatus::resource_limit && limit->stage == refused.stage &&
+          limit->status == refused.status && limit->message == refused.message);
+    CHECK(!iamf_presentation_support(s, {.max_channels = 1}));
 }
 
 // Format detection shares the reader's framing (iamf_detail::sequence_start):

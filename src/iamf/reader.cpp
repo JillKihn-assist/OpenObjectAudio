@@ -373,18 +373,17 @@ struct IamfReader::State {
     }
 
     // The presentation to decode (the configured ID, or the first in the
-    // stream) and whether this library can: iamf_presentation_support(), the
-    // same answer describe_iamf() callers get, so a presentation the catalogue
-    // lists as renderable is not refused for another one's codecs, rates or
-    // layers. libiamf is given the ID either way: by itself it would prefer a
-    // stereo presentation to the first one.
+    // stream) and whether this library can (presentation_precheck()), so a
+    // presentation is not refused for another one's codecs, rates or layers.
+    // libiamf is given the ID either way: by itself it would prefer a stereo
+    // presentation to the first one.
     IamfStatus select() {
         if (!header_seen) return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "no IA sequence header");
         if (descriptors.presentations.empty())
             return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "no mix presentation");
         const auto id = config.mix_presentation_id.value_or(descriptors.presentations.front().id);
         selected_id = id;
-        if (const auto refusal = iamf_presentation_support(descriptors, id))
+        if (const auto refusal = presentation_precheck(descriptors, id))
             return fail(refusal->stage, refusal->status, consumed, refusal->message, 0, refusal->element_id);
         IAMF_decoder_set_mix_presentation_id(decoder, id);
         for (const auto& e : descriptors.elements)
@@ -582,6 +581,22 @@ void IamfReader::reset() {
     auto config = state_->config;
     state_.reset();
     state_ = std::make_unique<State>(config);
+}
+
+std::optional<IamfDiagnostic> iamf_presentation_support(std::span<const std::uint8_t> bytes, const IamfReaderConfig& config) {
+    IamfDescriptors descriptors;
+    IamfDiagnostic described;
+    std::vector<std::uint8_t> head(bytes.begin(), bytes.end());
+    if (describe_iamf(bytes, true, descriptors, described) == IamfStatus::ok) {
+        // The descriptor OBUs, then a temporal delimiter, which ends them for libiamf.
+        head.resize(descriptors.descriptor_bytes);
+        head.insert(head.end(), {std::uint8_t(obu_temporal_delimiter << 3), 0});
+    }
+    IamfReader reader(config);
+    auto status = reader.push(head);
+    if (status == IamfStatus::ok || status == IamfStatus::need_input) status = reader.finish();
+    if (status == IamfStatus::ok || status == IamfStatus::end_of_stream) return std::nullopt;
+    return reader.diagnostic();
 }
 
 const std::vector<IamfElementInfo>& IamfReader::elements() const noexcept { return state_->elements; }

@@ -193,10 +193,16 @@ struct IamfDescriptors {
 [[nodiscard]] OOA_CPP_PUBLIC IamfStatus describe_iamf(std::span<const std::uint8_t> bytes, bool at_end,
                                                       IamfDescriptors& descriptors, IamfDiagnostic& diagnostic);
 
-// Why this library cannot decode and render a mix presentation, or nothing
-// when it can: the stage and message IamfReader would report.
-[[nodiscard]] OOA_CPP_PUBLIC std::optional<IamfDiagnostic> iamf_presentation_support(const IamfDescriptors& descriptors,
-                                                                                    std::uint32_t presentation_id);
+// What IamfReader(config) makes of a stream's descriptor OBUs: nothing when
+// it configures the selected mix presentation (config.mix_presentation_id, or
+// the first in the stream), otherwise the diagnostic it reports. That covers
+// a presentation this library cannot decode and render, one libiamf's IA
+// profile checks drop (IAMF section 6.2), an ID the stream does not carry
+// (not_found), the reader's limits and malformed descriptors. bytes begins the
+// stream; nothing after the descriptor OBUs is read, so data OBUs can still be
+// invalid.
+[[nodiscard]] OOA_CPP_PUBLIC std::optional<IamfDiagnostic> iamf_presentation_support(std::span<const std::uint8_t> bytes,
+                                                                                    const IamfReaderConfig& config = {});
 
 // Serial worker. push() buffers bytes and decodes every complete temporal unit;
 // pop() returns them in order. reset() discards all state; the next push starts

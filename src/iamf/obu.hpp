@@ -72,8 +72,8 @@ SequenceStart sequence_start(std::span<const std::uint8_t> bytes);
 // elements and mix presentations, each recorded once by ID (a redundant copy
 // of a known ID is skipped, a repeat without obu_redundant_copy is invalid).
 // A data OBU (types 3 to 23) ends the section; reserved types are skipped.
-// Nothing here decides what this library decodes: iamf_presentation_support()
-// does, for the presentation that is selected.
+// Nothing here decides what this library decodes: presentation_precheck()
+// and libiamf do, for the presentation that is selected.
 struct DescriptorStep {
     bool ends{};
     std::optional<std::string> error; // Invalid data, described.
@@ -81,6 +81,14 @@ struct DescriptorStep {
 };
 DescriptorStep record_descriptor(IamfDescriptors& out, bool& header, const Obu& obu,
                                  std::span<const std::uint8_t> payload);
+
+// What the descriptors alone show about decoding a mix presentation: why this
+// library cannot (an unknown ID, a codec other than LPCM, a rate other than
+// 48 kHz, a multi-layer channel element, more than two sub-mixes, a missing
+// reference, or a codec config or presentation the IA profile rules drop),
+// or nothing. IamfReader asks it before libiamf configures, which can still
+// drop the presentation; iamf_presentation_support() gives both answers.
+std::optional<IamfDiagnostic> presentation_precheck(const IamfDescriptors& descriptors, std::uint32_t id);
 
 std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8_t> payload);
 std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload);

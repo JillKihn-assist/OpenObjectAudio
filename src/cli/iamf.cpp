@@ -77,17 +77,17 @@ class Source {
 };
 
 // The descriptors and, for each mix presentation, why IamfReader would not
-// decode it. The answer is the reader's own: iamf_presentation_support(), then
-// a reader configured for that presentation on the descriptor OBUs alone, so
-// libiamf's IA profile checks count as well. A presentation listed as
-// renderable is the one reading delivers.
+// decode it: iamf_presentation_support(), a reader configured for that
+// presentation on the descriptor OBUs, so libiamf's IA profile checks count as
+// well. A presentation listed as renderable is the one reading delivers.
 struct Catalogue {
     IamfDescriptors descriptors;
+    std::vector<std::uint8_t> head; // The descriptor OBUs.
     std::map<std::uint32_t, std::optional<IamfDiagnostic>> refusals;
 
     std::optional<IamfDiagnostic> refusal(std::uint32_t id) const {
         const auto it = refusals.find(id);
-        return it == refusals.end() ? iamf_presentation_support(descriptors, id) : it->second;
+        return it == refusals.end() ? iamf_presentation_support(head, {.mix_presentation_id = id}) : it->second;
     }
 };
 
@@ -104,19 +104,10 @@ Catalogue describe(const fs::path &path, const char *operation) {
         if (status == IamfStatus::ok) break;
         if (status != IamfStatus::need_input) fail(d, operation);
     }
-    // The descriptor OBUs and a temporal delimiter, which ends them for libiamf.
     bytes.resize(descriptors.descriptor_bytes);
-    bytes.insert(bytes.end(), {std::uint8_t(4 << 3), 0});
-    for (const auto &p : descriptors.presentations) {
-        auto reason = iamf_presentation_support(descriptors, p.id);
-        if (!reason) {
-            IamfReader reader({.mix_presentation_id = p.id});
-            auto status = reader.push(bytes);
-            if (status == IamfStatus::ok || status == IamfStatus::need_input) status = reader.finish();
-            if (status != IamfStatus::ok && status != IamfStatus::end_of_stream) reason = reader.diagnostic();
-        }
-        catalogue.refusals[p.id] = std::move(reason);
-    }
+    catalogue.head = std::move(bytes);
+    for (const auto &p : descriptors.presentations)
+        catalogue.refusals[p.id] = iamf_presentation_support(catalogue.head, {.mix_presentation_id = p.id});
     return catalogue;
 }
 
