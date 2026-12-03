@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Opus in IAMF (sections 3.11.1, 3.2, 3.5) with streams encoded here by the
+// Opus in IAMF (sections 3.13.1, 3.2, 3.5) with streams encoded here by the
 // pinned libopus in every coding mode (tests/fixtures/iamf_opus.hpp).
 //
 // - Pre-skip and end trims: IamfReader's valid samples are, bit for bit,
@@ -138,21 +138,61 @@ void seeking_matches_libopus_and_converges() {
     }
 }
 
-void mp4_track_decodes_as_the_raw_sequence() {
+// An MP4 track decodes as the raw sequence, and its 'roll' group, in 'stbl',
+// in each 'traf' or as a version 2 default, or only described as libiamf's
+// conformance files have it (implied), gives every sample the codec config's
+// audio_roll_distance. A host seeking with that distance starts at the same
+// frame as the raw seek and gets the same samples.
+void mp4_tracks_decode_and_seek_as_the_raw_sequence() {
+    using mp4::RollPlacement;
     const auto e = encode(streams().front(), rate / 2);
-    for (const bool fragmented : {false, true}) {
-        const auto file = mp4::write(e.sequence, {.fragmented = fragmented, .roll = e.roll});
+    const mp4::Options encapsulations[] = {
+        {.roll = e.roll, .roll_placement = RollPlacement::movie},
+        {.roll = e.roll, .roll_placement = RollPlacement::movie_default},
+        {.fragmented = true, .fragments = 2, .roll = e.roll, .roll_placement = RollPlacement::movie},
+        {.fragmented = true, .fragments = 2, .roll = e.roll, .roll_placement = RollPlacement::fragment},
+        {.fragmented = true, .fragments = 2, .roll = e.roll, .roll_placement = RollPlacement::fragment_default},
+        {.roll = e.roll, .roll_placement = RollPlacement::movie_described},
+        {.fragmented = true, .fragments = 2, .roll = e.roll, .roll_placement = RollPlacement::fragment_described},
+    };
+    const auto frame = e.settings.frame;
+    const std::size_t total = e.source.size() / e.settings.channels;
+    for (const auto& options : encapsulations) {
+        const auto file = mp4::write(e.sequence, options);
         const auto parsed = read_iamf_mp4(file.size(), [&](std::uint64_t at, std::span<std::uint8_t> out) {
             if (at > file.size() || out.size() > file.size() - at) return false;
             std::memcpy(out.data(), file.data() + at, out.size());
             return true;
         });
-        CHECK(parsed.status == IamfMp4Status::ok && parsed.tracks.front().roll_distance == e.roll);
-        Bytes sequence = parsed.tracks.front().descriptors;
-        for (const auto& s : parsed.tracks.front().samples)
-            sequence.insert(sequence.end(), file.begin() + static_cast<std::ptrdiff_t>(s.offset),
-                            file.begin() + static_cast<std::ptrdiff_t>(s.offset + s.size));
-        CHECK(valid(decode(sequence)) == valid(decode(e.sequence.raw())));
+        CHECK(parsed.status == IamfMp4Status::ok);
+        const auto& track = parsed.tracks.front();
+        CHECK(track.roll_distance == e.roll && track.roll_samples == e.frames());
+        CHECK(track.roll_implied == (options.roll_placement == RollPlacement::movie_described ||
+                                     options.roll_placement == RollPlacement::fragment_described));
+        auto from = [&](std::size_t first) {
+            Bytes sequence = track.descriptors;
+            for (std::size_t i = first; i < track.samples.size(); ++i)
+                sequence.insert(sequence.end(), file.begin() + static_cast<std::ptrdiff_t>(track.samples[i].offset),
+                                file.begin() + static_cast<std::ptrdiff_t>(track.samples[i].offset + track.samples[i].size));
+            return decode(sequence, static_cast<std::int64_t>(track.samples[first].decode_time));
+        };
+        CHECK(valid(from(0)) == valid(decode(e.sequence.raw())));
+        for (const std::size_t p : {std::size_t{1}, total / 3, total / 2 + 7, total - 1}) {
+            const std::size_t at = p + e.pre_skip, target = at / frame;
+            const auto first = iamf_mp4_preroll_start(target, *track.roll_distance);
+            std::size_t raw_first = 0;
+            const auto expected = seek(e, p, true, raw_first);
+            CHECK(first == raw_first && track.samples[first].decode_time == first * frame);
+            std::vector<float> out;
+            const auto frames = from(first);
+            for (std::size_t i = target - first; i < frames.size(); ++i) {
+                const auto& f = frames[i];
+                std::size_t begin = f.info.codec_valid.begin.value_or(0);
+                if (first + i == target) begin = std::max<std::size_t>(begin, at % frame);
+                interleave(f, begin, f.info.codec_valid.end.value_or(f.info.sample_count), out);
+            }
+            CHECK(out == expected);
+        }
     }
 }
 
@@ -163,7 +203,7 @@ int main() {
         CHECK((iamf_decoded_codecs() == std::vector<std::string>{"ipcm", "Opus"}));
         trims_match_libopus();
         seeking_matches_libopus_and_converges();
-        mp4_track_decodes_as_the_raw_sequence();
+        mp4_tracks_decode_and_seek_as_the_raw_sequence();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

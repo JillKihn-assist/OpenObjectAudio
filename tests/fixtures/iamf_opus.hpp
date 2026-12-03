@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Opus IAMF streams encoded with the pinned libopus for the Opus tests: one
 // channel element (mono or stereo, one substream) whose audio frames carry
-// the encoder's lookahead as start trims (pre_skip, IAMF section 3.11.1) and
+// the encoder's lookahead as start trims (pre_skip, IAMF section 3.13.1) and
 // the padding after the source as the end trim of the last frame. Also the
 // decoding both Opus tests share: IamfReader from the start or after a seek,
 // and libopus fed the same packets.
@@ -108,16 +108,18 @@ struct Encoded {
     unsigned trim_end_of(std::size_t f) const { return f + 1 == frames() ? trim_end : 0u; }
 };
 
-inline Bytes opus_codec_config(unsigned frame, std::int16_t roll, unsigned channels, unsigned pre_skip) {
+inline Bytes opus_codec_config(unsigned frame, std::int16_t roll, unsigned pre_skip) {
     using namespace iamf_fixture;
     Bytes p;
     leb128(p, 1);
     tag(p, "Opus");
     leb128(p, frame);
     be16(p, static_cast<std::uint16_t>(roll));
-    // OpusSpecific (section 3.11.1): the Ogg Opus ID header without its magic, big-endian.
+    // OpusSpecific (section 3.13.1): the Ogg Opus ID header without its magic, big-endian.
+    // Output Channel Count is 2 whatever the substream holds (mono or coupled
+    // stereo, from the audio element and each packet's TOC).
     p.push_back(1); // version
-    p.push_back(static_cast<std::uint8_t>(channels));
+    p.push_back(2); // output_channel_count
     be16(p, pre_skip);
     be32(p, rate);  // input_sample_rate
     be16(p, 0);     // output_gain
@@ -164,7 +166,7 @@ inline Encoded encode(const Settings& s, std::size_t samples) {
     std::vector<float> input(e.source);
     input.resize(frames * s.frame * s.channels, 0.0f);
     append(e.sequence.descriptors, ia_sequence_header());
-    append(e.sequence.descriptors, opus_codec_config(s.frame, e.roll, s.channels, e.pre_skip));
+    append(e.sequence.descriptors, opus_codec_config(s.frame, e.roll, e.pre_skip));
     append(e.sequence.descriptors, channel_element(20, 1, {0}, s.channels == 2 ? 1 : 0, s.channels == 2 ? 1 : 0));
     append(e.sequence.descriptors, mix_presentation_obu(1, rate, {{20, 31, 0, {}, {}}}, 32, {{"en-us", "opus"}}));
     for (std::size_t f = 0; f < frames; ++f) {

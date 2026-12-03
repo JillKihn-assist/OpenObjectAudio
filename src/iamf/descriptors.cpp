@@ -105,7 +105,7 @@ std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8
         codec.sample_size = size;
         codec.sample_rate = rate;
     } else if (codec.codec == "Opus") {
-        codec.sample_rate = 48000; // IAMF decodes Opus at 48 kHz (section 3.11.1).
+        codec.sample_rate = 48000; // IAMF decodes Opus at 48 kHz (section 3.13.1).
     } else if (codec.codec == "fLaC") {
         // The first METADATA_BLOCK is STREAMINFO: sample rate in 20 bits after 10 bytes.
         std::uint32_t header{}, length{};
