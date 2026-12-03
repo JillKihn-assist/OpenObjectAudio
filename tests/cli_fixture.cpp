@@ -354,8 +354,10 @@ int main(int argc, char **argv) {
         return out ? 0 : 1;
     }
     if (mode == "iamf-presentations") {
-        // iamf-presentations OUT [mp4 | fragmented | leading]: the raw IA sequence, or the same
-        // descriptors and units as an IAMF track; leading puts a non-IAMF track first.
+        // iamf-presentations OUT [mp4 | fragmented | leading | tracks]: the raw IA sequence, or the
+        // same descriptors and units as an IAMF track; leading puts a non-IAMF track first; tracks
+        // holds a non-IAMF audio track, a video track with composition offsets, two IAMF tracks
+        // and one whose iacb version 2 is unsupported.
         const auto sequence = iamf_mp4_fixture::presentations();
         const std::string_view layout = argc > 3 ? argv[3] : "";
         iamf_fixture::Bytes bytes;
@@ -364,6 +366,10 @@ int main(int argc, char **argv) {
         else if (layout == "mp4" || layout == "fragmented" || layout == "leading")
             bytes = iamf_mp4_fixture::write(sequence, {.fragmented = layout == "fragmented",
                                                        .leading_track = layout == "leading"});
+        else if (layout == "tracks")
+            bytes = iamf_mp4_fixture::write(sequence, {.leading_track = true,
+                                                       .video = iamf_mp4_fixture::Video{true, 3000},
+                                                       .iacb_versions = {1, 1, 2}});
         else
             return 2;
         std::ofstream(argv[2], std::ios::binary).write(reinterpret_cast<const char *>(bytes.data()),

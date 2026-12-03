@@ -653,7 +653,7 @@ int run_iamf(const Options &options) {
     const IamfRequest request{options.command, options.input,         options.output, options.target,
                               options.presentation, options.stream, options.overwrite};
     if (options.command == "tracks")
-        iamf_tracks(options.input, options.stream);
+        iamf_tracks(options.input);
     else if (options.command == "programmes")
         iamf_presentations(request);
     else

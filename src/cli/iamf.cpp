@@ -8,6 +8,7 @@
 #include <iostream>
 #include <map>
 #include <stdexcept>
+#include <variant>
 
 namespace cli {
 namespace fs = std::filesystem;
@@ -78,6 +79,23 @@ const char *name(IamfMp4Status status) {
     return names[static_cast<int>(status)];
 }
 
+// Where the descriptor bytes of an IA sequence lie in its file: the 'iacb'
+// configOBUs of an MP4 track, which the track's first sample follows in the
+// sequence, or the start of a raw file.
+struct DescriptorPlacement {
+    bool mp4{};
+    std::uint64_t offset{}, size{}, first_sample{};
+    std::uint64_t file_offset(std::uint64_t at) const {
+        if (!mp4) return at;
+        return at < size ? offset + at : first_sample + (at - size);
+    }
+};
+DescriptorPlacement placement_of(const IamfMp4Track &track) {
+    const auto end = track.descriptors_offset + track.descriptors.size();
+    return {true, track.descriptors_offset, track.descriptors.size(),
+            track.samples.empty() ? end : track.samples.front().offset};
+}
+
 // The IA sequence of an input: a raw IAMF file as it is, or an IAMF track of
 // an ISO base media file (IAMF section 6), its 'iacb' descriptors followed by
 // its samples. Offsets in the sequence map back to file offsets.
@@ -98,6 +116,14 @@ class Input {
         movie_timescale_ = mp4.movie_timescale;
         const auto it = stream ? std::ranges::find(mp4.tracks, *stream, &IamfMp4Track::index) : mp4.tracks.begin();
         if (it == mp4.tracks.end()) {
+            // An IAMF track that cannot be read reports why; any other track is the wrong stream.
+            const auto summary = std::ranges::find(mp4.all_tracks, *stream, &IamfMp4TrackSummary::index);
+            if (summary != mp4.all_tracks.end() && summary->iamf) {
+                emit(std::cerr, {{"type", "diagnostic"}, {"operation", "open"}, {"format", "iamf-mp4"},
+                                 {"status", name(summary->status)}, {"byte_offset", summary->error_offset},
+                                 {"message", summary->message}});
+                throw std::runtime_error("IAMF in MP4: " + summary->message);
+            }
             std::string available;
             for (const auto &t : mp4.tracks) available += (available.empty() ? "" : ", ") + std::to_string(t.index);
             throw boost::program_options::error("stream " + std::to_string(*stream) + " is not an IAMF track; IAMF tracks: " +
@@ -138,6 +164,7 @@ class Input {
     }
 
     const IamfMp4Track *track() const { return track_ ? &*track_ : nullptr; }
+    DescriptorPlacement descriptor_placement() const { return track_ ? placement_of(*track_) : DescriptorPlacement{}; }
     unsigned stream() const { return track_ ? track_->index : 0; }
     std::uint32_t movie_timescale() const { return movie_timescale_; }
 
@@ -167,35 +194,56 @@ class Input {
 // decode it: iamf_presentation_support(), a reader configured for that
 // presentation on the descriptor OBUs, so libiamf's IA profile checks count as
 // well. A presentation listed as renderable is the one reading delivers.
+// Diagnostics carry file offsets.
 struct Catalogue {
     IamfDescriptors descriptors;
     std::vector<std::uint8_t> head; // The descriptor OBUs.
+    DescriptorPlacement placement;
     std::map<std::uint32_t, std::optional<IamfDiagnostic>> refusals;
 
     std::optional<IamfDiagnostic> refusal(std::uint32_t id) const {
         const auto it = refusals.find(id);
-        return it == refusals.end() ? iamf_presentation_support(head, {.mix_presentation_id = id}) : it->second;
+        return it == refusals.end() ? support(id) : it->second;
+    }
+    std::optional<IamfDiagnostic> support(std::uint32_t id) const {
+        auto reason = iamf_presentation_support(head, {.mix_presentation_id = id});
+        if (reason) reason->byte_offset = placement.file_offset(reason->byte_offset);
+        return reason;
     }
 };
+
+// The catalogue of an IA sequence's leading bytes; the descriptor diagnostic
+// when they are malformed or end inside the descriptors.
+std::variant<Catalogue, IamfDiagnostic> catalogue_of(std::vector<std::uint8_t> bytes, bool at_end,
+                                                     const DescriptorPlacement &placement) {
+    Catalogue catalogue;
+    IamfDiagnostic d;
+    const auto status = describe_iamf(bytes, at_end, catalogue.descriptors, d);
+    if (status != IamfStatus::ok) {
+        d.byte_offset = placement.file_offset(d.byte_offset);
+        return d;
+    }
+    bytes.resize(catalogue.descriptors.descriptor_bytes);
+    catalogue.head = std::move(bytes);
+    catalogue.placement = placement;
+    for (const auto &p : catalogue.descriptors.presentations) catalogue.refusals[p.id] = catalogue.support(p.id);
+    return catalogue;
+}
 
 Catalogue describe(const fs::path &path, std::optional<unsigned> stream, const char *operation) {
     Input source(path, stream);
     std::vector<std::uint8_t> bytes, chunk;
-    Catalogue catalogue;
-    auto &descriptors = catalogue.descriptors;
+    IamfDescriptors descriptors;
     IamfDiagnostic d;
     for (;;) {
         const bool more = source.read(chunk);
         bytes.insert(bytes.end(), chunk.begin(), chunk.end());
         const auto status = describe_iamf(bytes, !more, descriptors, d);
-        if (status == IamfStatus::ok) break;
-        if (status != IamfStatus::need_input) fail(d, operation);
+        if (status == IamfStatus::need_input) continue;
+        auto result = catalogue_of(std::move(bytes), !more, source.descriptor_placement());
+        if (auto *refused = std::get_if<IamfDiagnostic>(&result)) fail(*refused, operation);
+        return std::get<Catalogue>(std::move(result));
     }
-    bytes.resize(descriptors.descriptor_bytes);
-    catalogue.head = std::move(bytes);
-    for (const auto &p : descriptors.presentations)
-        catalogue.refusals[p.id] = iamf_presentation_support(catalogue.head, {.mix_presentation_id = p.id});
-    return catalogue;
 }
 
 array labels(const std::vector<IamfLabel> &values) {
@@ -456,20 +504,88 @@ bool iamf_mp4(const fs::path &input) {
     return mp4.status == IamfMp4Status::ok || mp4.iamf_entry_seen;
 }
 
-void iamf_tracks(const fs::path &input, std::optional<unsigned> stream) {
-    const auto catalogue = describe(input, stream, "tracks");
-    const auto &d = catalogue.descriptors;
-    const bool supported = std::ranges::any_of(d.presentations, [&](const auto &p) { return !catalogue.refusal(p.id); });
-    emit(std::cout, {{"type", "track"},
-                     {"stream", Input(input, stream).stream()},
-                     {"media_type", "audio"},
-                     {"codec", "iamf"},
-                     {"codec_supported", supported},
-                     {"sample_rate", d.codecs.empty() ? value(nullptr) : optional(d.codecs.front().sample_rate)},
-                     {"channels", nullptr},
-                     {"title", nullptr},
-                     {"language", nullptr},
-                     {"default", true}});
+namespace {
+// A track row of an IA sequence's catalogue: supported when a mix presentation
+// renders, otherwise the first presentation's reason.
+object iamf_track_row(unsigned stream, const std::variant<Catalogue, IamfDiagnostic> &described, bool selected) {
+    value sample_rate = nullptr, diagnostic = nullptr;
+    bool supported = false;
+    if (const auto *refused = std::get_if<IamfDiagnostic>(&described)) {
+        diagnostic = diagnostic_row(*refused, "tracks");
+    } else {
+        const auto &catalogue = std::get<Catalogue>(described);
+        const auto &d = catalogue.descriptors;
+        supported = std::ranges::any_of(d.presentations, [&](const auto &p) { return !catalogue.refusal(p.id); });
+        if (!d.codecs.empty()) sample_rate = optional(d.codecs.front().sample_rate);
+        if (!supported && !d.presentations.empty())
+            diagnostic = diagnostic_row(*catalogue.refusal(d.presentations.front().id), "tracks");
+        else if (!supported)
+            diagnostic = diagnostic_row({IamfStage::obu, IamfStatus::invalid_data,
+                                         catalogue.placement.file_offset(d.descriptor_bytes), {}, 0,
+                                         "no mix presentation"},
+                                        "tracks");
+    }
+    return {{"type", "track"},          {"stream", stream},       {"media_type", "audio"},
+            {"codec", "iamf"},          {"codec_supported", supported}, {"sample_rate", sample_rate},
+            {"channels", nullptr},      {"title", nullptr},       {"language", nullptr},
+            {"default", selected},      {"diagnostic", diagnostic}};
+}
+
+const char *media_type(const std::string &handler) {
+    if (handler == "soun") return "audio";
+    if (handler == "vide") return "video";
+    if (handler == "text" || handler == "sbtl" || handler == "subt") return "subtitle";
+    return "data";
+}
+} // namespace
+
+void iamf_tracks(const fs::path &input) {
+    if (is_iamf(input)) {
+        emit(std::cout, iamf_track_row(0, describe(input, 0, "tracks"), true));
+        return;
+    }
+    // Every track of an MP4 file, by its index in 'moov'; --stream selects the IAMF ones.
+    std::ifstream file(input, std::ios::binary);
+    if (!file) throw std::runtime_error("cannot open " + input.string());
+    const auto mp4 = read_mp4(file);
+    if (mp4.all_tracks.empty()) {
+        emit(std::cerr, {{"type", "diagnostic"}, {"operation", "tracks"}, {"format", "iamf-mp4"},
+                         {"status", name(mp4.status)}, {"byte_offset", mp4.error_offset}, {"message", mp4.message}});
+        throw std::runtime_error("IAMF in MP4: " + mp4.message);
+    }
+    for (const auto &summary : mp4.all_tracks) {
+        const auto track = std::ranges::find(mp4.tracks, summary.index, &IamfMp4Track::index);
+        const bool selected = !mp4.tracks.empty() && mp4.tracks.front().index == summary.index;
+        object row;
+        if (track != mp4.tracks.end()) {
+            row = iamf_track_row(summary.index, catalogue_of(track->descriptors, true, placement_of(*track)), selected);
+        } else {
+            value diagnostic = nullptr;
+            if (summary.iamf)
+                diagnostic = object{{"type", "diagnostic"}, {"operation", "tracks"}, {"format", "iamf-mp4"},
+                                    {"status", name(summary.status)}, {"byte_offset", summary.error_offset},
+                                    {"message", summary.message}};
+            else
+                diagnostic = object{{"type", "diagnostic"}, {"operation", "tracks"}, {"format", "iamf-mp4"},
+                                    {"status", "unsupported"}, {"byte_offset", nullptr},
+                                    {"message", "not an IAMF track; the IAMF path reads IAMF tracks only"}};
+            row = {{"type", "track"},
+                   {"stream", summary.index},
+                   {"media_type", media_type(summary.handler)},
+                   {"codec", summary.iamf               ? value("iamf")
+                             : summary.sample_entries.empty() ? value(nullptr)
+                                                              : value(summary.sample_entries.front())},
+                   {"codec_supported", false},
+                   {"sample_rate", nullptr},
+                   {"channels", nullptr},
+                   {"title", nullptr},
+                   {"language", nullptr},
+                   {"default", false},
+                   {"diagnostic", std::move(diagnostic)}};
+        }
+        row["track_id"] = summary.track_id;
+        emit(std::cout, row);
+    }
 }
 
 void iamf_presentations(const IamfRequest &request) {
@@ -519,6 +635,8 @@ void iamf_consume(const IamfRequest &request) {
                        {"fragmented", track->fragmented},
                        {"edits", std::move(edits)},
                        {"roll_distance", optional(track->roll_distance)},
+                       {"roll_samples", track->roll_samples},
+                       {"roll_implied", track->roll_implied},
                        {"descriptor_offset", track->descriptors_offset}});
     }
     emit(*report, {{"type", "sequence"}, {"primary_profile", d.primary_profile}, {"additional_profile", d.additional_profile},

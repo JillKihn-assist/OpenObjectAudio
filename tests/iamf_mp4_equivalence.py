@@ -4,7 +4,8 @@
 their MP4 encapsulations (tests/corpus/iamf-conformance.json) with the
 installed CLI. The two renders of each presentation must be the same file,
 byte for byte, with the same unit timeline, and every MP4 sample's decode time
-and duration must agree with its decoded unit."""
+and duration must agree with its decoded unit. The 'roll' distance and the
+number of samples in its group are printed as each file states them."""
 
 import argparse
 import json
@@ -36,7 +37,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.work.mkdir(parents=True, exist_ok=True)
     failures = []
-    print("raw | mp4 | presentation | target | units | wave bytes equal | timeline equal | container mismatches")
+    print("raw | mp4 | presentation | target | units | wave bytes equal | timeline equal | container mismatches"
+          " | roll distance (samples in the group)")
     for raw, mp4, presentation, target in CASES:
         a, b = args.work / f"{raw}-{presentation}.wav", args.work / f"{mp4}-{presentation}.wav"
         raw_rows = render(args.cli, args.corpus / raw, presentation, target, a)
@@ -47,7 +49,11 @@ def main(argv=None):
             all(x[key] == y[key] for key in TIMELINE) for x, y in zip(*units))
         container = mp4_rows[-1].get("container") or {}
         mismatches = container.get("timeline_mismatches")
-        print(f"{raw} | {mp4} | {presentation} | {target} | {len(units[1])} | {same_wave} | {same_timeline} | {mismatches}")
+        track = next((r for r in mp4_rows if r["type"] == "container"), {})
+        implied = ", implied" if track.get("roll_implied") else ""
+        roll = f"{track.get('roll_distance')} ({track.get('roll_samples')} of {track.get('samples')}{implied})"
+        print(f"{raw} | {mp4} | {presentation} | {target} | {len(units[1])} | {same_wave} | {same_timeline} | {mismatches}"
+              f" | {roll}")
         if not same_wave or not same_timeline or mismatches != 0 or mp4_rows[0].get("format") != "iamf-mp4":
             failures.append(f"{mp4} presentation {presentation}")
     for failure in failures:

@@ -20,7 +20,7 @@ struct IamfRequest {
 bool iamf_target(const std::string &name);
 // Whether an ISO base media file has an IAMF sample entry.
 bool iamf_mp4(const std::filesystem::path &input);
-void iamf_tracks(const std::filesystem::path &input, std::optional<unsigned> stream);
+void iamf_tracks(const std::filesystem::path &input);
 void iamf_presentations(const IamfRequest &request);
 void iamf_consume(const IamfRequest &request);
 json::object iamf_capabilities();

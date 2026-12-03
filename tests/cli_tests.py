@@ -1632,8 +1632,9 @@ class IamfFileTests(unittest.TestCase):
                                  ("input", "iamf-mp4", stream, 1))
                 container = next(r for r in rows if r["type"] == "container")
                 self.assertEqual((container["container"], container["timescale"], container["samples"],
-                                  container["fragmented"], container["edits"], container["roll_distance"]),
-                                 ("mp4", 48000, 4, layout == "fragmented", [], None))
+                                  container["fragmented"], container["edits"], container["roll_distance"],
+                                  container["roll_samples"], container["roll_implied"]),
+                                 ("mp4", 48000, 4, layout == "fragmented", [], None, 0, False))
                 units = [r for r in rows if r["type"] == "unit"]
                 self.assertEqual(len(units), len(raw_units))
                 data = source.read_bytes()
@@ -1653,8 +1654,8 @@ class IamfFileTests(unittest.TestCase):
     def test_mp4_stream_selection(self):
         source = self.work / "leading.mp4"
         subprocess.run([fixture, "iamf-presentations", source, "leading"], check=True)
-        track, = self.lines(self.run_cli("tracks", source))
-        self.assertEqual((track["stream"], track["codec"]), (1, "iamf"))
+        rows = self.lines(self.run_cli("tracks", source))
+        self.assertEqual([(r["stream"], r["codec"], r["default"]) for r in rows], [(0, "mp4a", False), (1, "iamf", True)])
         self.assertEqual([r["presentation"] for r in self.lines(self.run_cli("programmes", source, "--stream", 1))],
                          [1, 2])
         call = self.run_cli("programmes", source, "--stream", 0, code=2)
@@ -1663,6 +1664,46 @@ class IamfFileTests(unittest.TestCase):
         rows = self.lines(self.run_cli("inspect", source, "--stream", 1, "--presentation", 2))
         self.assertEqual((rows[0]["format"], rows[0]["stream"]), ("iamf-mp4", 1))
         self.assertEqual(sum(r["type"] == "unit" for r in rows), 4)
+
+    def test_mp4_tracks_lists_every_track(self):
+        """tracks lists every track by its index in 'moov': the non-IAMF audio and the video track
+        (with composition offsets) are not read on the IAMF path, the two IAMF tracks are, the first
+        by default, and the track whose iacb version 2 is unsupported carries its diagnostic in file
+        coordinates. Each listed IAMF index selects its track for programmes and render; the others
+        are refused."""
+        source = self.work / "tracks.mp4"
+        subprocess.run([fixture, "iamf-presentations", source, "tracks"], check=True)
+        rows = self.lines(self.run_cli("tracks", source))
+        self.assertEqual([(r["stream"], r["track_id"], r["media_type"], r["codec"], r["codec_supported"], r["default"])
+                          for r in rows],
+                         [(0, 1, "audio", "mp4a", False, False), (1, 2, "video", "avc1", False, False),
+                          (2, 3, "audio", "iamf", True, True), (3, 4, "audio", "iamf", True, False),
+                          (4, 5, "audio", "iamf", False, False)])
+        self.assertEqual([r["diagnostic"] is None for r in rows], [False, False, True, True, False])
+        refused = rows[4]["diagnostic"]
+        self.assertEqual((refused["format"], refused["status"]), ("iamf-mp4", "unsupported"))
+        self.assertIn("configurationVersion 2", refused["message"])
+        data = source.read_bytes()
+        self.assertEqual(data[refused["byte_offset"] + 4:refused["byte_offset"] + 8], b"iacb")
+        raw, _ = self.render(1, "2.0")
+        for row in rows:
+            stream = row["stream"]
+            with self.subTest(stream=stream):
+                if row["codec_supported"]:
+                    programmes = self.lines(self.run_cli("programmes", source, "--stream", stream))
+                    self.assertEqual([p["presentation"] for p in programmes], [1, 2])
+                    output = self.work / f"track-{stream}.wav"
+                    self.run_cli("render", source, "--stream", stream, "--presentation", 1, "--target", "2.0",
+                                 "-o", output)
+                    self.assertEqual(wav_payload(output), wav_payload(raw))
+                    first = self.rows(output)[0]
+                    self.assertEqual((first["format"], first["stream"]), ("iamf-mp4", stream))
+                elif row["codec"] == "iamf":
+                    call = self.run_cli("programmes", source, "--stream", stream, code=1)
+                    self.assertIn(b"configurationVersion 2", call.stderr)
+                else:
+                    call = self.run_cli("programmes", source, "--stream", stream, code=2)
+                    self.assertIn(f"stream {stream} is not an IAMF track; IAMF tracks: 2, 3", call.stderr.decode())
 
     def test_selection_errors(self):
         output = self.work / "refused.wav"
