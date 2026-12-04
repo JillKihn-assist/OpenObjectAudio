@@ -504,7 +504,7 @@ static void receive_all(Player* p) {
         CHECK(status == OOA_OK && frame);
         ooa_frame_info frame_info = INIT(ooa_frame_info);
         CHECK(api.frame_info(frame, &frame_info) == OOA_OK && frame_info.epoch == p->epoch);
-        if (p->unit_ends && frame_info.access_unit < p->unit_count) {
+        if (p->unit_ends && !frame_info.filter_tail && frame_info.access_unit < p->unit_count) {
             const uint32_t valid_end = frame_info.codec_valid.end_known && frame_info.codec_valid.end < frame_info.sample_count
                                            ? frame_info.codec_valid.end
                                            : frame_info.sample_count;
@@ -890,8 +890,10 @@ int main(int argc, char** argv) {
     /* Many seek and reset cycles on one decoder and renderer give the same
        samples every time. Each cycle pushes units k - 2 to k + 1 without
        finish: unit k + 1's first sync frame completes unit k, but nothing
-       completes unit k + 1, so the window ends where continuous playback's
-       frames of unit k end, which the input fixes, not the cycles' output. */
+       completes unit k + 1, so the window ends at unit k's regular frames.
+       Filter tails emitted by a later configuration change or finish belong
+       to the full read only. The reference fixes this window independently
+       of the cycles' output. */
     {
         Output out = output_new(&s, channels), first = output_new(&s, channels);
         Player p = open_player(0, layout, &out, 1);
