@@ -684,6 +684,35 @@ void test_default_presentation() {
     CHECK(!iamf_presentation_support(s, {.max_channels = 1}));
 }
 
+// A complete descriptor set can exceed the retained-buffer limit even when
+// each OBU fits. The support query must configure it like a complete read,
+// including when the caller provides only the descriptor prefix.
+void test_support_descriptor_buffer() {
+    for (const auto [extension_size, buffer_limit] :
+         {std::pair{1000u, 2048u}, std::pair{40000u, 65536u}}) {
+        const auto bytes = stream({.sequence_extension = Bytes(extension_size, 0),
+                                   .codec_extension = Bytes(extension_size, 0),
+                                   .second_presentation = true});
+        IamfDescriptors descriptors;
+        IamfDiagnostic diagnostic;
+        CHECK(describe_iamf(bytes, true, descriptors, diagnostic) == IamfStatus::ok);
+        CHECK(descriptors.descriptor_bytes > buffer_limit);
+        for (std::size_t at = 0; at < bytes.size();) {
+            iamf_detail::Obu obu;
+            CHECK(iamf_detail::frame_obu(std::span(bytes).subspan(at), obu) == iamf_detail::Framing::complete);
+            CHECK(obu.size() <= buffer_limit);
+            at += obu.size();
+        }
+        const auto prefix = std::span(bytes).first(static_cast<std::size_t>(descriptors.descriptor_bytes));
+        for (const auto id : {std::optional<std::uint32_t>{}, std::optional<std::uint32_t>{200}}) {
+            const IamfReaderConfig config{.mix_presentation_id = id, .max_buffered_bytes = buffer_limit};
+            CHECK(decode(bytes, 0, config).size() == frames);
+            CHECK(!iamf_presentation_support(bytes, config));
+            CHECK(!iamf_presentation_support(prefix, config));
+        }
+    }
+}
+
 // Format detection shares the reader's framing (iamf_detail::sequence_start):
 // an IA sequence header with or without a long extension header is IAMF, every
 // prefix of one needs more bytes, and broken sizes, oversized OBUs,
@@ -748,6 +777,7 @@ int main() {
         test_presentations_are_judged_alone();
         test_profile_rules();
         test_default_presentation();
+        test_support_descriptor_buffer();
         test_end_of_stream();
         test_descriptors_and_selection();
         test_rejected_input();

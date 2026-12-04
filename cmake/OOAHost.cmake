@@ -119,6 +119,11 @@ if(BUILD_TESTING)
         add_test(NAME ooa.player_host_configurations COMMAND ooa_player_host --seek-exact 1 --switch-exact 0
             --restart-at 16 --restart-at 32 --repeat 48 "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
         set_tests_properties(ooa.player_host_configurations PROPERTIES SKIP_RETURN_CODE 77)
+        # AU 25 stays buffered in the partial reset cycle; its configuration
+        # change and the preceding AU's filter tail are only seen by the full read.
+        add_test(NAME ooa.player_host_pending_configuration COMMAND ooa_player_host --seek-exact 1 --switch-exact 0
+            --restart-at 25 --repeat 48 "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
+        set_tests_properties(ooa.player_host_pending_configuration PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()
 
