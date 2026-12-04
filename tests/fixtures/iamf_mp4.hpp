@@ -102,6 +102,7 @@ struct Options {
     bool leading_track = false;      // A non-IAMF audio track without samples before every other track.
     std::optional<Video> video;
     std::vector<unsigned> iacb_versions{1}; // One IAMF track per entry, each with its iacb version.
+    std::vector<Sequence> more_iamf;        // Further IAMF tracks, each with its own sequence.
     bool second_entry = false;       // A second sample entry in the IAMF tracks.
     bool composition_offsets = false; // In the IAMF tracks.
     bool large_mdat = false;         // 64-bit mdat size.
@@ -241,6 +242,7 @@ struct TrackData {
     std::uint32_t id{};
     bool iamf{};
     unsigned iacb_version{1};
+    Bytes descriptors;
     std::vector<Bytes> samples;
     std::vector<std::uint32_t> durations;
     std::vector<std::int32_t> offsets; // Composition offsets.
@@ -260,8 +262,13 @@ inline std::vector<TrackData> tracks_of(const Sequence& s, const Options& o) {
     };
     if (o.video && o.video->before) video();
     for (const auto version : o.iacb_versions) {
-        TrackData a{id++, true, version, s.units, s.durations};
+        TrackData a{id++, true, version, s.descriptors, s.units, s.durations};
         a.offsets.assign(s.units.size(), o.composition_offsets ? 1 : 0);
+        out.push_back(std::move(a));
+    }
+    for (const auto& more : o.more_iamf) {
+        TrackData a{id++, true, 1, more.descriptors, more.units, more.durations};
+        a.offsets.assign(more.units.size(), 0);
         out.push_back(std::move(a));
     }
     if (o.video && !o.video->before) video();
@@ -290,8 +297,8 @@ inline Bytes write(const Sequence& s, const Options& o = {}) {
     be32(mvhd, next_id);
     auto entries_of = [&](const TrackData& track) {
         if (!track.iamf) return video_entry();
-        Bytes entries = audio_entry("iamf", iacb(s.descriptors, track.iacb_version));
-        if (o.second_entry) append(entries, audio_entry("iamf", iacb(s.descriptors, track.iacb_version)));
+        Bytes entries = audio_entry("iamf", iacb(track.descriptors, track.iacb_version));
+        if (o.second_entry) append(entries, audio_entry("iamf", iacb(track.descriptors, track.iacb_version)));
         return entries;
     };
     Bytes edts;

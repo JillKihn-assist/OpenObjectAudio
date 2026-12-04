@@ -266,6 +266,35 @@ void every_track_is_summarised() {
           unreadable.error_offset == unreadable.all_tracks[0].error_offset);
 }
 
+// A per-track limit takes only the track that breaks it: of two LPCM tracks
+// with 6 and 4 samples read with max_samples = 4, in a plain and a fragmented
+// file, the 4-sample track stays readable, as without the limit, and the other
+// one's summary gives the reason and where it was found.
+void a_track_beyond_a_limit_leaves_the_others() {
+    const auto s = mp4::presentations();
+    auto longer = s;
+    for (std::size_t i = 0; i < 2; ++i) {
+        longer.units.push_back(s.units[i]);
+        longer.durations.push_back(s.durations[i]);
+    }
+    for (const bool fragmented : {false, true}) {
+        const auto file = mp4::write(s, {.fragmented = fragmented, .fragments = 2, .iacb_versions = {},
+                                         .more_iamf = {longer, s}});
+        const auto unlimited = parse(file);
+        CHECK(unlimited.status == IamfMp4Status::ok && unlimited.tracks.size() == 2);
+        CHECK(unlimited.tracks[0].samples.size() == 6 && unlimited.tracks[1].samples.size() == 4);
+        const auto limited = parse(file, {.max_samples = 4});
+        CHECK(limited.status == IamfMp4Status::ok && limited.tracks.size() == 1 && limited.all_tracks.size() == 2);
+        const auto& kept = limited.tracks.front();
+        CHECK(kept.index == 1 && kept.track_id == 2 && kept.samples.size() == 4 && kept.fragmented == fragmented);
+        CHECK(sequence(file, kept, 0, 4) == sequence(file, unlimited.tracks[1], 0, 4));
+        const auto& refused = limited.all_tracks[0];
+        CHECK(refused.iamf && refused.status == IamfMp4Status::unsupported && refused.error_offset > 0 &&
+              refused.message.find("too many samples") != std::string::npos);
+        CHECK(limited.all_tracks[1].status == IamfMp4Status::ok);
+    }
+}
+
 void refusals() {
     const auto s = mp4::presentations();
     auto expect = [](const IamfMp4File& f, IamfMp4Status status, std::string_view text) {
@@ -317,6 +346,7 @@ int main() {
         edits_and_roll_are_reported();
         roll_groups_of_equivalent_files();
         every_track_is_summarised();
+        a_track_beyond_a_limit_leaves_the_others();
         refusals();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

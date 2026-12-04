@@ -246,6 +246,22 @@ struct Parser {
     std::map<std::uint32_t, std::size_t> iamf_tracks; // track_ID -> index in file.tracks
     std::map<std::uint32_t, std::uint64_t> next_time; // track_ID -> end of its samples so far
     std::map<std::uint32_t, TrackRoll> rolls;         // track_ID -> 'roll' groups of its samples
+    std::set<std::uint32_t> dropped;                  // track_ID of IAMF tracks a fragment made unreadable
+
+    // An IAMF track whose fragment breaks a limit or a rule of its own is
+    // dropped with the reason in its summary; the other tracks stay readable.
+    void drop(std::uint32_t id, const Failure& failure) {
+        for (auto& summary : file.all_tracks) {
+            if (!summary.iamf || summary.track_id != id || summary.status != IamfMp4Status::ok) continue;
+            summary.status = failure.status;
+            summary.error_offset = failure.offset;
+            summary.message = failure.message;
+        }
+        dropped.insert(id);
+    }
+    void remove_dropped() {
+        std::erase_if(file.tracks, [&](const IamfMp4Track& t) { return dropped.contains(t.track_id); });
+    }
 
     void check_payload(std::uint64_t offset, std::uint64_t size, std::uint64_t where) const {
         if (offset > file_size || size > file_size - offset) invalid(where, "sample data past the end of the file");
@@ -512,8 +528,22 @@ struct Parser {
             if (flags & 0x10) d.size = c.u32();
             if (flags & 0x20) c.u32();
             const auto it = iamf_tracks.find(id);
-            IamfMp4Track* track = it == iamf_tracks.end() ? nullptr : &file.tracks[it->second];
-            if (track && d.description != 1) invalid(tfhd->offset, "sample description index other than 1");
+            IamfMp4Track* track =
+                it == iamf_tracks.end() || dropped.contains(id) ? nullptr : &file.tracks[it->second];
+            // A failure of the IAMF track's own samples drops that track; the fields
+            // are still read to place the data of the track fragments that follow.
+            const auto own = [&](auto&& step) {
+                if (!track) return;
+                try {
+                    step();
+                } catch (const Failure& failure) {
+                    drop(id, failure);
+                    track = nullptr;
+                }
+            };
+            own([&] {
+                if (d.description != 1) invalid(tfhd->offset, "sample description index other than 1");
+            });
             std::uint64_t decode_time = next_time[id];
             if (const auto* tfdt = find(boxes, code("tfdt"))) {
                 auto t = tfdt->cursor();
@@ -542,17 +572,17 @@ struct Parser {
                     // Section 6.2.2: CTS equals DTS in an IAMF track; other tracks (video
                     // with B-frames) have offsets of either sign (trun version 1).
                     const auto composition = trun_flags & 0x800 ? r.u32() : 0;
-                    if (track && composition) invalid(box.offset, "composition offsets in an IAMF track");
-                    if (track) {
+                    own([&] {
+                        if (composition) invalid(box.offset, "composition offsets in an IAMF track");
                         track->fragmented = true;
                         add_sample(*track, {position, size, duration, decode_time}, box.offset);
-                    }
+                    });
                     if (size > std::numeric_limits<std::uint64_t>::max() - position) invalid(box.offset, "data offset");
                     position += size;
                     decode_time += duration;
                 }
             }
-            if (track) {
+            own([&] {
                 auto& roll = rolls[id];
                 const auto local = roll_descriptions(boxes);
                 const auto default_index = local && local->default_index ? 0x10000 + local->default_index
@@ -560,7 +590,7 @@ struct Parser {
                                                                           : 0;
                 roll.associate(track->samples.size() - first_sample, roll_mapping(boxes), local, default_index,
                                traf.offset);
-            }
+            });
             next_time[id] = decode_time;
             previous_end = position;
         }
@@ -630,6 +660,7 @@ IamfMp4File read_iamf_mp4(std::uint64_t file_size, const IamfMp4ReadAt& read, co
             box.body = bytes;
             parser.fragment(box);
         }
+        parser.remove_dropped();
         parser.finish_rolls();
         if (file.tracks.empty()) {
             const auto first = std::ranges::find_if(file.all_tracks, &IamfMp4TrackSummary::iamf);
