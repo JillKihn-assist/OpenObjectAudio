@@ -602,11 +602,14 @@ std::optional<IamfDiagnostic> iamf_presentation_support(std::span<const std::uin
     IamfDiagnostic described;
     auto status = IamfStatus::need_input;
     if (describe_iamf(bytes, true, descriptors, described) == IamfStatus::ok) {
-        // The descriptor OBUs, then a temporal delimiter, which ends them for libiamf;
-        // nothing after the descriptors is copied.
-        static constexpr std::uint8_t delimiter[]{std::uint8_t(obu_temporal_delimiter << 3), 0};
-        status = feed(bytes.first(static_cast<std::size_t>(descriptors.descriptor_bytes)));
-        if (going(status)) status = reader.push(delimiter);
+        // Configure with the complete descriptor set and its boundary in one
+        // push, as a full read does. Splitting them leaves complete descriptors
+        // waiting in the reader's incomplete-input buffer. Copy only this prefix.
+        const auto prefix = bytes.first(static_cast<std::size_t>(descriptors.descriptor_bytes));
+        std::vector<std::uint8_t> head(prefix.begin(), prefix.end());
+        head.push_back(std::uint8_t(obu_temporal_delimiter << 3));
+        head.push_back(0);
+        status = reader.push(head);
     } else {
         status = feed(bytes); // The reader reports the malformed descriptors itself.
     }
