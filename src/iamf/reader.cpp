@@ -584,17 +584,29 @@ void IamfReader::reset() {
 }
 
 std::optional<IamfDiagnostic> iamf_presentation_support(std::span<const std::uint8_t> bytes, const IamfReaderConfig& config) {
+    IamfReader reader(config);
+    const auto going = [](IamfStatus s) { return s == IamfStatus::ok || s == IamfStatus::need_input; };
+    // In pieces, so that the reader refuses a malformed stream before buffering the rest.
+    const auto feed = [&](std::span<const std::uint8_t> part) {
+        constexpr std::size_t piece = 64u << 10;
+        auto status = IamfStatus::need_input;
+        for (std::size_t at = 0; at < part.size() && going(status); at += piece)
+            status = reader.push(part.subspan(at, std::min(piece, part.size() - at)));
+        return status;
+    };
     IamfDescriptors descriptors;
     IamfDiagnostic described;
-    std::vector<std::uint8_t> head(bytes.begin(), bytes.end());
+    auto status = IamfStatus::need_input;
     if (describe_iamf(bytes, true, descriptors, described) == IamfStatus::ok) {
-        // The descriptor OBUs, then a temporal delimiter, which ends them for libiamf.
-        head.resize(descriptors.descriptor_bytes);
-        head.insert(head.end(), {std::uint8_t(obu_temporal_delimiter << 3), 0});
+        // The descriptor OBUs, then a temporal delimiter, which ends them for libiamf;
+        // nothing after the descriptors is copied.
+        static constexpr std::uint8_t delimiter[]{std::uint8_t(obu_temporal_delimiter << 3), 0};
+        status = feed(bytes.first(static_cast<std::size_t>(descriptors.descriptor_bytes)));
+        if (going(status)) status = reader.push(delimiter);
+    } else {
+        status = feed(bytes); // The reader reports the malformed descriptors itself.
     }
-    IamfReader reader(config);
-    auto status = reader.push(head);
-    if (status == IamfStatus::ok || status == IamfStatus::need_input) status = reader.finish();
+    if (going(status)) status = reader.finish();
     if (status == IamfStatus::ok || status == IamfStatus::end_of_stream) return std::nullopt;
     return reader.diagnostic();
 }
