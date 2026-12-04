@@ -49,7 +49,7 @@ MSVC_TOOLS = ("cl", "link", "lib") if os.name == "nt" else ()
 MSYS_TOOLS = os.name == "nt"
 # What CMake selects when a recipe configures: a Visual Studio generator picks its instance
 # and toolset by itself, so its compiler need not be the cl on PATH.
-CMAKE_PROBE = """cmake_minimum_required(VERSION 3.21)
+CMAKE_PROBE = """cmake_minimum_required(VERSION 3.20)
 project(ooa_toolchain_probe C CXX)
 set(selected "")
 foreach(name IN ITEMS CMAKE_GENERATOR CMAKE_GENERATOR_INSTANCE CMAKE_GENERATOR_PLATFORM CMAKE_GENERATOR_TOOLSET
@@ -286,8 +286,11 @@ def cmake_selection() -> dict | None:
     Studio generator picks the instance and toolset by itself), the C and C++ compilers with
     their versions, the linker and the archiver, each program with its digest. None when
     CMake cannot configure a C and C++ project."""
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
-        source, build = Path(scratch) / "source", Path(scratch) / "build"
+    # The scratch tree goes even when Windows still holds a file in it (Python 3.9 has no
+    # TemporaryDirectory(ignore_cleanup_errors=)).
+    scratch = Path(tempfile.mkdtemp(prefix="ooa-toolchain-"))
+    try:
+        source, build = scratch / "source", scratch / "build"
         source.mkdir()
         (source / "CMakeLists.txt").write_text(CMAKE_PROBE)
         try:
@@ -299,6 +302,8 @@ def cmake_selection() -> dict | None:
         if call.returncode or not record.is_file():
             return None
         selected = dict(line.split("=", 1) for line in record.read_text().splitlines() if "=" in line)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
     for name in CMAKE_PROGRAMS:
         program = Path(selected.get(name, ""))
         if selected.get(name) and program.is_file():
