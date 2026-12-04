@@ -296,8 +296,10 @@ static int64_t ramp_settled(const RampLog* log) {
     return NEVER;
 }
 
-/* What a ramp of D + 1 samples leaves of a difference at sample `at`:
-   1 - k / (D + 1) after k of its samples, none once it reaches its target. */
+/* What a ramp of D + 1 samples leaves of a difference before sample `at`:
+   1 - k / (D + 1) after k of its samples, none once it reaches its target.
+   Its sample j renders (j + 1) / (D + 1) of the way, so it reaches the target
+   at its last sample, begin + D. */
 static double ramp_left(const Ramp* ramp, int64_t at) {
     const int64_t length = ramp->end - ramp->begin + 1, consumed = at - ramp->begin;
     return consumed >= length ? 0 : consumed <= 0 ? 1 : 1 - (double)consumed / (double)length;
@@ -306,7 +308,7 @@ static double ramp_left(const Ramp* ramp, int64_t at) {
 /* The fraction of a cold start's gain difference still carried at sample
    `until`: each update that begins within the previous ramp keeps what that
    ramp leaves, and the ramp in effect at `until` leaves its share of the
-   rest, none once complete. */
+   rest after rendering that sample, none at or after its last sample. */
 static double carried(const RampLog* log, int64_t until) {
     if (!log->count)
         return 1;
@@ -317,7 +319,7 @@ static double carried(const RampLog* log, int64_t until) {
     uint32_t i = 1;
     for (; i < log->count && log->ramps[i].begin <= until; ++i)
         fraction *= ramp_left(&log->ramps[i - 1], log->ramps[i].begin);
-    return fraction * ramp_left(&log->ramps[i - 1], until);
+    return fraction * ramp_left(&log->ramps[i - 1], until + 1);
 }
 
 typedef struct {
@@ -333,6 +335,10 @@ typedef struct {
     int64_t keep_from; /* Output before this source sample is discarded. */
     Output* out;
     Output* decoded; /* Optional: the decoded signals of every frame. */
+    /* Optional: for access unit j < unit_count, the end of the codec-valid
+       samples of its frames on the source clock. */
+    int64_t* unit_ends;
+    uint32_t unit_count;
     RampLog ramps;
     /* The last frames rendered, oldest first, kept for a target switch. */
     ooa_frame* history[MAX_WARM];
@@ -498,6 +504,14 @@ static void receive_all(Player* p) {
         CHECK(status == OOA_OK && frame);
         ooa_frame_info frame_info = INIT(ooa_frame_info);
         CHECK(api.frame_info(frame, &frame_info) == OOA_OK && frame_info.epoch == p->epoch);
+        if (p->unit_ends && frame_info.access_unit < p->unit_count) {
+            const uint32_t valid_end = frame_info.codec_valid.end_known && frame_info.codec_valid.end < frame_info.sample_count
+                                           ? frame_info.codec_valid.end
+                                           : frame_info.sample_count;
+            const int64_t end = p->base + frame_info.start_sample + valid_end;
+            int64_t* unit_end = &p->unit_ends[frame_info.access_unit];
+            *unit_end = end > *unit_end ? end : *unit_end;
+        }
         if (p->decoded)
             record_decoded(p, frame);
         if (p->switch_layout && !p->switched) {
@@ -758,9 +772,13 @@ int main(int argc, char** argv) {
     /* The whole file once, keeping the decoded signals and the updates. Its
        codec-valid samples are the source's, each once. */
     Output reference = output_new(&s, channels), decoded_reference = output_new(&s, 0);
+    int64_t* unit_ends = calloc(s.count, sizeof(int64_t));
+    CHECK(unit_ends);
     {
         Player p = open_player(0, layout, &reference, 1);
         p.decoded = &decoded_reference;
+        p.unit_ends = unit_ends;
+        p.unit_count = s.count;
         push(&p, s.bytes, s.size, s.size);
         finish(&p);
         print_ramps(&p.ramps);
@@ -870,13 +888,16 @@ int main(int argc, char** argv) {
     }
 
     /* Many seek and reset cycles on one decoder and renderer give the same
-       samples every time. */
+       samples every time. Each cycle pushes units k - 2 to k + 1 without
+       finish: unit k + 1's first sync frame completes unit k, but nothing
+       completes unit k + 1, so the window ends where continuous playback's
+       frames of unit k end, which the input fixes, not the cycles' output. */
     {
         Output out = output_new(&s, channels), first = output_new(&s, channels);
         Player p = open_player(0, layout, &out, 1);
         const uint32_t k = s.count / 2, pre = 2;
-        const int64_t at = (int64_t)k * unit;
-        int64_t until = 0;
+        const int64_t at = (int64_t)k * unit, until = unit_ends[k];
+        CHECK(until - at >= 2);
         for (int cycle = 0; cycle < 200; ++cycle) {
             memset(out.written, 0, (size_t)out.length);
             seek(&p, &s, k - pre, at);
@@ -884,9 +905,6 @@ int main(int argc, char** argv) {
             if (!cycle) {
                 memcpy(first.pcm, out.pcm, (size_t)out.length * channels * sizeof(float));
                 memcpy(first.written, out.written, (size_t)out.length);
-                until = written_until(&first, at);
-                /* The pushed units deliver at least the frame that holds the target. */
-                CHECK(until > at);
                 require_coverage(&first, at, until, 1);
                 continue;
             }
@@ -895,8 +913,19 @@ int main(int argc, char** argv) {
             CHECK(d.max_abs == 0);
         }
         const Difference d = compare(&reference, &first, at, until);
-        printf("200 seek and reset cycles: identical; %lld samples compared, %g from continuous playback\n",
-               (long long)d.compared, d.max_abs);
+        /* Negative control: the first and every later cycle kept only the first
+           sample. A window read off the first cycle's own output would accept
+           them; the window the input fixes refuses them. */
+        Output cut = output_copy(&first);
+        memset(cut.written + (at + 1 - cut.first), 0, (size_t)(until - at - 1));
+        int64_t fault = 0;
+        CHECK(written_until(&cut, at) == at + 1 && !coverage_error(&cut, at, at + 1, 1, &fault));
+        const char* error = coverage_error(&cut, at, until, 1, &fault);
+        CHECK(error && strcmp(error, "is missing") == 0 && fault == at + 1);
+        output_free(&cut);
+        printf("200 seek and reset cycles: identical over [%lld, %lld), %lld samples, %g from continuous playback; "
+               "all cycles cut to one sample refused at %lld\n",
+               (long long)at, (long long)until, (long long)d.compared, d.max_abs, (long long)fault);
         close_player(&p);
         output_free(&out);
         output_free(&first);
@@ -904,6 +933,7 @@ int main(int argc, char** argv) {
     output_free(&reference);
     output_free(&decoded_reference);
     output_free(&reference_916);
+    free(unit_ends);
     free(s.bytes);
     free(s.offsets);
     return 0;
