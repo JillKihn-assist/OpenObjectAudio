@@ -60,9 +60,13 @@ set(OOA_TEST_FIXTURE "" CACHE FILEPATH "Optional build-tree ooa_cli_fixture that
 # The capabilities the SDK must report: a list of ooa_capability_query feature
 # names, or "none" for an SDK without backends. Empty skips the comparison.
 set(OOA_EXPECTED_FEATURES "" CACHE STRING "Capabilities the installed libooa must report")
+set(OOA_ADM_FIXTURE_DIR "" CACHE PATH "Files written by ooa_adm_c_api_fixture, for the Python ADM reader tests")
 set(ooa_python_args --library "$<TARGET_FILE:OOA::ooa>" --python-dir "${OpenObjectAudio_PYTHON_DIR}")
 if(OOA_TEST_FIXTURE)
     list(APPEND ooa_python_args --fixture "${OOA_TEST_FIXTURE}")
+endif()
+if(OOA_ADM_FIXTURE_DIR)
+    list(APPEND ooa_python_args --adm-fixtures "${OOA_ADM_FIXTURE_DIR}")
 endif()
 if(OOA_EXPECTED_FEATURES)
     string(REPLACE ";" "," ooa_expected_features "${OOA_EXPECTED_FEATURES}")

@@ -1,6 +1,6 @@
-# Python 基础解码封装
+# Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线基础声道解码，只依赖 Python 3.9+ 标准库的 `ctypes`。SDK 安装时把它放在 `share/OpenObjectAudio/python/ooa`，CMake 包以 `OpenObjectAudio_PYTHON_DIR` 给出该目录。首期范围是基础音频解码会话；场景重构、渲染、播放设备与异步服务不在此封装中。
+`python/ooa` 通过版本化 C 函数表提供离线基础声道解码，只依赖 Python 3.9+ 标准库的 `ctypes`。SDK 安装时把它放在 `share/OpenObjectAudio/python/ooa`，CMake 包以 `OpenObjectAudio_PYTHON_DIR` 给出该目录。范围是基础音频解码会话与 ADM/BW64 读取；场景渲染、播放设备与异步服务不在此封装中。
 
 ```python
 import sys
@@ -54,10 +54,29 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 `Frame` 的 `planes` 是每个信号一个 `array('f')`，顺序与配置中的扬声器顺序一致；`signal_ids`、`start_sample`（源样本时钟）、`epoch`、`codec_valid`（帧内有效区间，未知端为 `None`）、`access_unit`、`source_byte_offset` 与 `filter_tail` 一并给出。库交付的帧在复制后立即释放，因此 Python 侧数据完全自有：关闭会话或丢弃库对象后仍然有效。会话只保留当前配置用于标注后续帧；确认新配置或 reset 后，旧配置只由已交付的帧继续持有，长时间反复 reset 不会累积。
 
+## ADM/BW64 读取
+
+`library.adm_reader(source, programme=None, epoch=0)` 经 libooa 的 ADM C 读取器（ABI 1.4，需要 `adm_read` 能力，缺少时抛出 `CapabilityError`）打开一个 ADM/BW64 来源，返回 `ooa.adm.AdmReader`。`source` 可以是路径、bytes 类对象或带 `seek()`／`read()` 的二进制文件；路径由读取器打开并在 `close()` 时关闭，传入的文件对象归调用方所有，读取器关闭后仍保持打开。`programme` 为 `audioProgrammeID` 字符串，缺省时由读取器选择数值最小的节目，没有节目时读取根对象。
+
+```python
+with library.adm_reader("input.wav", programme="APR_1001") as reader:
+    meta = reader.metadata                       # ooa.adm.AdmMetadata
+    print(meta.readable_frames, [p.id for p in meta.programmes])
+    for frame in reader:                         # ooa.scene.SceneFrame，读到可读长度为止
+        print(frame.start_sample, frame.sample_count, frame.signal_ids)
+    reader.seek(48000, epoch=2)                  # 新 epoch 下从该样本继续读取
+```
+
+`metadata` 在打开时复制：profile、采样率、声道数、位深、AXML 声明的版本、源帧数、节目声明的帧数、实际可读帧数、全部 `AdmProgramme`（ID、名称、原始起止时间）、所选节目、原始 AXML 字节，以及所选节目每个元素的 `AdmBinding`：元素与信号 ID、content、channel、TrackUID、对象路径（ID 与同一引用的出现序号）、pack 路径、pack 实例与槽、物理轨号（与 CHNA 相同，从 1 开始）和 CHNA 行（从 0 开始），静音槽的 TrackUID、轨号与 CHNA 行为 `None`。
+
+`read(max_frames=4096)` 返回下一个 `SceneFrame`，读到可读长度后返回 `None`；读取器也可直接迭代。帧在 Python 中拥有全部数据：`planes`（每个信号一个 `array('f')`，`plane(signal_id)` 按 ID 取用）、`signal_ids`、`start_sample`、`sample_count`（对象之间的间隙帧没有信号平面，仍有样本数）、`epoch` 与 `codec_valid`；`elements` 给出元素 ID、类型（`object`、`adm_direct_speaker` 等）、信号与扬声器，ADM DirectSpeakers 另有 `adm_direct_speaker`：位置、线性增益、位置范围、频率、common pack ID 与原序标签；`updates` 给出运动的类型、激活方式、整数样本端点、首末端点，以及 `begin_time`／`end_time`：整数端点减去 ADM polar 的分数后的精确时刻（`fractions.Fraction`）。`seek(sample, epoch=None)` 移到节目内的样本（可到可读终点），缺省 epoch 为当前加一；失败时位置与 epoch 不变。`position` 为下一个待交付的样本。
+
+打开、读取与跳转失败抛出 `ooa.Error`，其 `diagnostic` 给出 `stage`（`container`、`xml`、`binding`、`timeline`、`reader`）、状态名、字节偏移、XML 行列、CHNA 行与消息；文件对象读取时抛出的异常作为 `__cause__` 保留，读取器报告 `io_error`。帧与元数据在读取器关闭、被回收或库对象释放后仍然有效；关闭后再读取抛出 `ClosedError`。
+
 ## sanitizer 构建
 
 加载 ASan 构建的 libooa 时，Python 进程需要在启动时载入 sanitizer 运行时。Linux 上用 `LD_PRELOAD` 依次载入 libooa 依赖的 `libasan` 与 `libstdc++`；后者让 ASan 能解析 C++ 异常拦截，libooa 在部分路径内部抛出并捕获异常。宿主解释器自身的分配不计入泄漏检测。安装测试中的 `preload_sanitizer` 演示了这一步。
 
 ## 测试
 
-[安装消费工程](../tests/installed/README.md)中的 `ooa.installed_python` 使用安装后的库、包和 CLI 运行 `tests/python_wrapper_tests.py`：函数表与能力（核心 SDK 中验证 `CapabilityError`）；`from ooa import *` 导出文档中使用的名称；`c_api_mono.ac3`、`coupled_core.ac3` 的 PCM 与 CLI 逐位一致，1、7、4096 字节分块与整块相同；节目 0、1、7 的选择与 CLI 一致且互不相同；16 个具名信号的身份与顺序；缺席节目与超范围节目的错误；超出 C 类型的整数被拒绝；配置变化的 epoch 与各段 PCM，以及从 `2⁶⁴−1` 回绕到 `0`；200 次 decode/reset 后不残留旧配置；手动 push/receive、END 重复、reset 重放；重复 close、关闭后使用、异常退出、截断输入，以及示例程序的输出。完整 SDK 通过 `OOA_TEST_FIXTURE` 使用构建树的 `ooa_cli_fixture` 生成多节目输入。
+[安装消费工程](../tests/installed/README.md)中的 `ooa.installed_python` 使用安装后的库、包和 CLI 运行 `tests/python_wrapper_tests.py`：函数表与能力（核心 SDK 中验证 `CapabilityError`）；`from ooa import *` 导出文档中使用的名称；`c_api_mono.ac3`、`coupled_core.ac3` 的 PCM 与 CLI 逐位一致，1、7、4096 字节分块与整块相同；节目 0、1、7 的选择与 CLI 一致且互不相同；16 个具名信号的身份与顺序；缺席节目与超范围节目的错误；超出 C 类型的整数被拒绝；配置变化的 epoch 与各段 PCM，以及从 `2⁶⁴−1` 回绕到 `0`；200 次 decode/reset 后不残留旧配置；手动 push/receive、END 重复、reset 重放；重复 close、关闭后使用、异常退出、截断输入，以及示例程序的输出。完整 SDK 通过 `OOA_TEST_FIXTURE` 使用构建树的 `ooa_cli_fixture` 生成多节目输入。给出 `OOA_ADM_FIXTURE_DIR`（`ooa_adm_c_api_fixture` 写入的目录）时另测 ADM 读取：节目、长度、TrackUID、CHNA 行与对象路径；PCM 与 DirectSpeakers 字段；运动的精确分数时刻；seek、position、关闭后的帧与元数据；路径、bytes、memoryview 与文件对象读出相同的帧，文件对象不被关闭；节目缺席、XML 损坏与文件读取异常的诊断。

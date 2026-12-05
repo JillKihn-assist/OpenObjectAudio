@@ -645,17 +645,20 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         package_dirs = {config.stem.removesuffix("Config"): config.parent
                         for config in relocated.rglob("OpenObjectAudio*Config.cmake") if config.is_file()}
         fixture = built_program(build_dir, "ooa_cli_fixture", build_type)
+        # The ADM files for the C11 and Python consumers.
+        adm_c_writer = built_program(build_dir, "ooa_adm_c_api_fixture", build_type)
+        fixtures = adm_c_scratch / "fixtures"
+        if adm_c_writer:
+            fixtures.mkdir(parents=True)
+            run([str(adm_c_writer), str(fixtures)], log, env=env)
         consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}",
-                f"-DOOA_EXPECTED_FEATURES={';'.join(CONFIG_FEATURES[args.config]) or 'none'}")
+                f"-DOOA_EXPECTED_FEATURES={';'.join(CONFIG_FEATURES[args.config]) or 'none'}",
+                f"-DOOA_ADM_FIXTURE_DIR={fixtures if adm_c_writer else ''}")
         adm_writer = built_program(build_dir, "ooa_adm_reader_tests", build_type)
         if adm_writer and "OpenObjectAudioAdm" in package_dirs:
             run([str(adm_writer), "--write-fixtures", str(scratch[2])], log, env=env)
             consume("tests/installed_adm", scratch[1], "OpenObjectAudioAdm", f"-DOOA_ADM_FIXTURE_DIR={scratch[2]}")
-        adm_c_writer = built_program(build_dir, "ooa_adm_c_api_fixture", build_type)
         if adm_c_writer:
-            fixtures = adm_c_scratch / "fixtures"
-            fixtures.mkdir(parents=True)
-            run([str(adm_c_writer), str(fixtures)], log, env=env)
             consume("tests/installed_adm_c", adm_c_scratch / "build", "OpenObjectAudio",
                     f"-DOOA_ADM_C_FIXTURE_DIR={fixtures}")
         if "OpenObjectAudioIamf" in package_dirs:
