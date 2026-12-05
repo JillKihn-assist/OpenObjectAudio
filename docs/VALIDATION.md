@@ -488,6 +488,28 @@ MP4：`test_000020_s.mp4`、`test_000023_f.mp4`（分片）与 `test_000212_s.mp
 
 三平台各在一个 Release 任务执行长流观测，Linux 使用 Unix Makefiles 配置。每次运行使用自写 JOC 双床素材，包含 4 个周期，每周期 8,192 个访问单元，同一会话执行两次 reset，最后一周期用新会话重放。各次运行内部的场景和 2/6/8/10 路 PCM 摘要在四周期内一致，三平台之间的摘要各不相同。每个平台记录 30 个进程内存检查点。Linux 记录 RSS，macOS 记录 RSS 与 physical footprint，Windows 记录工作集与私有提交量。通用内存上限、实时资格和商业渲染等价性仍需各自的证据。采样指标和时点见[持续流测试](../tests/STREAM_LIFETIME.md)。
 
+## ABI 1.4 ADM C 接口验证
+
+2026-12-05 的本地验证使用 `df78db26648fff7f9e0c48326d1e3ecc00b2de34` 的生产源码，库版本为 `0.2.0`。分配故障测试由 `7660167ede996103115c61eabe9403191560136b` 修订，并在两平台定向复验及 Linux sanitizer 全套中通过。固定版本的 ADM、Expat、libbw64 和 libear 按仓库配方构建。新增 ADM 行为测试使用自写 BW64 素材，既有回归使用仓库测试素材。运行过程无音频设备、无窗口；Linux 在禁用网络的容器中验证。
+
+| 平台与配置 | CTest 结果 | 安装后消费 |
+| --- | --- | --- |
+| macOS arm64，AppleClang 21，Release，默认核心 | 20/20，包含无 ADM 能力的入口 | — |
+| macOS arm64，Release，ADM/BW64 读取器，未启用渲染后端 | 28/28 | 6 项通过；两个播放示例按能力跳过 |
+| macOS arm64，Release，ADM/BW64、libear、E-AC-3/JOC、CLI | 51/51 | 9/9 |
+| Ubuntu 24.04 arm64，GCC 13.3，Release，相同原生组件 | 51/51 | 9/9 |
+| Ubuntu 24.04 arm64，GCC 13.3，ASan/UBSan，核心与 ADM/BW64、libear | 32/32 | ADM C11 2/2 |
+
+Linux sanitizer 构建采用 `-O1 -g1`，libadm、Expat 和 libear 同样启用 ASan/UBSan；保留泄漏和分配/释放配对检查。该构建未启用 E-AC-3/JOC 后端或 IAMF/OAR。
+
+纯 C 消费者覆盖按偏移读取回调、短读和 I/O 错误、原始错误偏移、节目选择、精确 seek、EOF、epoch、AXML 与 CHNA 身份、重复对象路径、显式静音槽，以及销毁读取器后继续使用帧和元数据。极坐标斜坡使用分数采样端点和独立的立体声增益期望值。ADM DirectSpeakers 在 stereo、5.1、5.1.2 顶前/顶侧和 7.1.2 顶侧目标按扬声器身份逐样本比较；另有十路各不相同的有符号 PCM，验证 7.1.2 的全部输出。ADM DirectSpeakers 在 7.1.4 和 9.1.6 上的渲染拒绝路径单独检查，通用具名床的布局能力保持独立。
+
+分配失败回归在预热 PCM 缓冲后，遍历一次实际读取中的 37 个分配点，并检查一次元数据句柄分配失败。失败后以较小容量重读仍得到原位置、epoch 和 PCM。临时对照构建移除 C 帧交付回滚时，第 29 个分配点触发游标错误。macOS Release 与启用第一方桥接/读取器 ASan/UBSan 的定向构建均通过该回归。Linux Release 和上述完整依赖 sanitizer 配置也通过相同的 37 处读取和一次元数据分配失败检查。
+
+迁移安装验证在新目录加载 SDK；纯 C 工程只消费 `ooa.h` 与 `OOA::ooa`。macOS 纯 C 消费测试显式把 `CXX` 指向不存在的文件；Linux 独立消费容器只挂载迁移 SDK、消费者源码与素材，以及独立输出目录。动态加载记录确认使用迁移后的库，动态导出保持唯一 `ooa_get_api`。冻结 ABI 1.1、1.2、1.3 头文件的宿主在构建树中通过；安装消费者另覆盖 1.1 和 1.3。SDK 编排器的 34 项测试包含安装消费失败后保留旧 SDK 的回归。一次实际的 `--skip-tests` 安装仍运行迁移后的三组消费测试，共 9 项通过。
+
+以上 ABI 1.4 配置未启用 IAMF/OAR。本次尚未验证 ABI 1.4 的 Windows 构建及 IAMF/OAR 联合配置；ABI 1.3 的三平台记录对应前节的独立提交。ADM 属性和布局支持范围见[ADM/BW64 合同](formats/adm-bw64.md)。
+
 ## 离线manifest工具
 
 `tools/corpus_manifest.py`仅读取本地文件，使用Python标准库逐块计算SHA-256。`record`生成单资产manifest，多个记录可合并到同一`assets`数组；`verify`核对必需追溯字段、实际长度与哈希。许可文本和授权判断由登记者提供；`matched`仅表示文件身份一致。
