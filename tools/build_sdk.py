@@ -605,7 +605,15 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         if not resolved or Path(resolved).resolve() != directory.resolve():
             raise BuildError(f"{source} resolved {package_dir} to {resolved!r}, expected {directory}")
         run(["cmake", "--build", str(tree), "--config", build_type, "--parallel", str(args.jobs)], log, env=env)
-        run(["ctest", "--test-dir", str(tree), "-C", build_type, "--output-on-failure"], log, env=env)
+        test_env = env.copy()
+        if os.name != "nt":
+            # All OOA packages install their config in <libdir>/cmake/<package>.
+            # Windows CTests prepend the imported target's DLL directory to PATH.
+            variable = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+            libdir = str(directory.parent.parent)
+            inherited = env.get(variable)
+            test_env[variable] = libdir + os.pathsep + inherited if inherited else libdir
+        run(["ctest", "--test-dir", str(tree), "-C", build_type, "--output-on-failure"], log, env=test_env)
         consumers.append(source)
 
     try:

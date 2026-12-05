@@ -473,6 +473,54 @@ class BuildCommandTests(unittest.TestCase):
         self.assertEqual(previous.read_bytes(), b"previous published SDK")
         self.assert_iamf_scratch_cleaned()
 
+    @unittest.skipIf(os.name == "nt", "Windows consumer CTests set PATH from the imported DLL target")
+    def test_installed_consumer_loads_relocated_library(self):
+        # Build two different implementations with the same loader name. The
+        # consumer's exit status identifies the implementation actually called.
+        (self.repo / "identity.c").write_text("int sdk_id(void) { return SDK_ID; }\n")
+        (self.repo / "CMakeLists.txt").write_text("""
+cmake_minimum_required(VERSION 3.20)
+project(sdk_identity C)
+foreach(name IN ITEMS ooa other)
+    add_library(${name} SHARED identity.c)
+    set_target_properties(${name} PROPERTIES OUTPUT_NAME ooa LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/${name}>")
+endforeach()
+target_compile_definitions(ooa PRIVATE SDK_ID=0)
+target_compile_definitions(other PRIVATE SDK_ID=42)
+install(TARGETS ooa EXPORT sdk LIBRARY DESTINATION lib/custom)
+install(EXPORT sdk FILE OpenObjectAudioConfig.cmake DESTINATION lib/custom/cmake/OpenObjectAudio)
+""")
+        consumer = self.repo / "tests/installed"
+        consumer.mkdir(parents=True)
+        (consumer / "main.c").write_text("int sdk_id(void);\nint main(void) { return sdk_id(); }\n")
+        (consumer / "CMakeLists.txt").write_text("""
+cmake_minimum_required(VERSION 3.20)
+project(consumer C)
+find_package(OpenObjectAudio CONFIG REQUIRED)
+add_executable(consumer main.c)
+target_link_libraries(consumer PRIVATE ooa)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/consumer-$<CONFIG>.txt" CONTENT "$<TARGET_FILE:consumer>")
+enable_testing()
+add_test(NAME loaded_sdk COMMAND consumer)
+""")
+        shadow = self.trees / "core-release/other"
+        variable = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+        controls = []
+
+        def run(command, log, **kwargs):
+            if command[:2] == ["ctest", "--test-dir"]:
+                exe = (Path(command[2]) / "consumer-Release.txt").read_text()
+                controls.append(subprocess.run([exe], env=os.environ).returncode)
+                self.assertEqual(kwargs["env"][variable].split(os.pathsep)[1:], [str(shadow)])
+            else:
+                self.assertEqual(kwargs["env"][variable], str(shadow))
+            result = subprocess.run(command, capture_output=True, text=True, **kwargs)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        with mock.patch.dict(os.environ, {variable: str(shadow)}), mock.patch.object(build_sdk, "run", run):
+            self.assertEqual(self.build("core", skip_tests=True), 0)
+        self.assertEqual(controls, [42])
+
     def test_relocated_sdk_wins_over_same_version_package_root(self):
         self.with_iamf_c = True
         relative_config = Path("lib/cmake/OpenObjectAudio/OpenObjectAudioConfig.cmake")
