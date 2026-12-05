@@ -45,6 +45,7 @@ ROLES = ["front_left", "front_right", "centre", "lfe", "surround_left", "surroun
          "top_surround_left", "top_surround_right", "lfe2"]
 ACCESS_UNIT, BYTE_STREAM = 0, 1
 BASE_AUDIO = 1
+INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
 
 U32, U64, I32, I64, F64 = C.c_uint32, C.c_uint64, C.c_int32, C.c_int64, C.c_double
@@ -251,6 +252,7 @@ class StreamConfig:
     start_sample: int
     delay_samples: int
     tail_samples: int
+    profile: int = 0  # The render profile the frames need: 0 scene, 1 native OAMD.
 
 
 @dataclass(frozen=True)
@@ -383,8 +385,16 @@ class Library:
         if not self._capability(FEATURES.index(feature))[0]:
             raise CapabilityError(feature)
 
-    def decoder(self, *, programme: int = 0, input_mode: str = "byte_stream", epoch: int = 1) -> "Decoder":
-        return Decoder(self, programme=programme, input_mode=input_mode, epoch=epoch)
+    def decoder(self, *, programme: int = 0, input_mode: str = "byte_stream", epoch: int = 1,
+                intent: str = "base", native: bool = False) -> "Decoder":
+        return Decoder(self, programme=programme, input_mode=input_mode, epoch=epoch, intent=intent, native=native)
+
+    def renderer(self, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
+                 native_profile: str | None = None, cold_start_first_target: bool = False):
+        """A scene or native OAMD renderer for a named layout. See ooa.render.Renderer."""
+        from .render import Renderer
+        return Renderer(self, layout, sample_rate=sample_rate, epoch=epoch, profile=profile,
+                        native_profile=native_profile, cold_start_first_target=cold_start_first_target)
 
     def iamf_reader(self, *, presentation: int | None = None, epoch: int = 0, start_sample: int = 0):
         """A reader of raw IAMF bytes (ABI 1.3). See ooa.iamf.IamfReader."""
@@ -399,16 +409,25 @@ class Library:
 
 
 class Decoder:
-    """A base-audio decoding session. Use as a context manager or call close().
+    """An E-AC-3/AC-3 decoding session. Use as a context manager or call close().
 
     Low-level steps mirror the C API: push() returns the accepted byte count and
     stops early under backpressure; receive() yields frames, configuration events,
     None for more input, or END. decode() drives that loop for whole inputs.
+
+    intent "base" decodes the base channels into Frame copies; "scene" decodes the
+    complete scene (JOC objects with their OAMD metadata) and "inspect" the
+    metadata, both into ooa.scene.SceneFrame copies. native=True hands out
+    ooa.scene.NativeFrame references instead, which renderers consume.
     """
 
-    def __init__(self, library: Library, *, programme: int = 0, input_mode: str = "byte_stream", epoch: int = 1):
+    def __init__(self, library: Library, *, programme: int = 0, input_mode: str = "byte_stream", epoch: int = 1,
+                 intent: str = "base", native: bool = False):
         if input_mode not in ("byte_stream", "access_unit"):
             raise ValueError("input_mode must be byte_stream or access_unit")
+        if intent not in INTENTS:
+            raise ValueError("intent must be base, scene or inspect")
+        self.intent, self.native = intent, bool(native)
         programme, epoch = unsigned("programme", programme, 32), unsigned("epoch", epoch, 64)
         library.require("decode")
         self.library = library
@@ -420,7 +439,7 @@ class Decoder:
         self._handle = P()
         config = sized(DecoderConfig)
         config.input_mode = BYTE_STREAM if input_mode == "byte_stream" else ACCESS_UNIT
-        config.intent = BASE_AUDIO
+        config.intent = INTENTS[intent]
         config.presentation_source_id = programme
         config.clip_policy = CLIP_ENCODED_DOWNMIX
         config.epoch = epoch
@@ -532,7 +551,8 @@ class Decoder:
             speakers.append(speaker(entry))
         return StreamConfig(raw.config_id, self.epoch, raw.sample_rate, raw.presentation_source_id,
                             raw.presentation_id, tuple(speakers), raw.signal_count, raw.access_unit,
-                            raw.source_byte_offset, raw.start_sample, raw.delay_samples, raw.tail_samples)
+                            raw.source_byte_offset, raw.start_sample, raw.delay_samples, raw.tail_samples,
+                            raw.profile)
 
     def accept_config(self, config: StreamConfig, epoch: int | None = None) -> StreamConfig:
         """Accepts a pending configuration. The first one keeps the creation (or reset)
@@ -565,7 +585,13 @@ class Decoder:
             return self.pending_config()
         if status != OK:
             self._fail("decoder_receive", status)
+        if self.native:
+            from .scene import NativeFrame
+            return NativeFrame(self.library, out)  # The caller now owns this reference.
         try:
+            if self.intent != "base":
+                from .scene import copy_frame
+                return copy_frame(self.library, out)
             return self._copy(out)
         finally:
             self.library.call("frame_release", out)

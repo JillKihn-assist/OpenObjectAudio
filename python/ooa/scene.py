@@ -12,14 +12,14 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Optional, Tuple
 
-from . import (F64, I64, OUT_HEADER, P, U32, U64, Array, Error, FrameInfoStruct, Range, SignalView, Speaker,
+from . import (F64, I32, I64, OUT_HEADER, P, U32, U64, Array, Error, FrameInfoStruct, Range, SignalView, Speaker,
                SpeakerStruct, sized, speaker)
 
 ELEMENT_KINDS = ["direct_speakers", "object", "oamd_bed", "oamd_isf", "oamd_dynamic", "adm_direct_speaker"]
 UPDATE_KINDS = ["physical_linear", "adm_polar", "oamd_native"]
 ACTIVATIONS = ["previous", "initial", "update", "unbound_update"]
 OBJECT, ADM_DIRECT_SPEAKER = 1, 5
-ADM_POLAR = 1
+ADM_POLAR, OAMD_NATIVE = 1, 2
 
 
 class Vec3(C.Structure):
@@ -54,6 +54,25 @@ class UpdateView(C.Structure):
         ("payload_sample_offset", U32), ("ramp_samples", U32), ("native_state", P), ("effective_state", P),
         ("absolute_time_known", U32), ("slot_known", U32), ("slot", SlotStruct), ("begin_fraction", FractionStruct),
         ("end_fraction", FractionStruct)]
+
+
+class SourceView(C.Structure):
+    _fields_ = OUT_HEADER + [
+        ("access_unit", U64), ("source_byte_offset", U64), ("source_bit_offset", U64), ("applies_at", I64),
+        ("coverage_end", I64), ("coverage_end_known", U32), ("word_swapped", U32), ("audio_owner", U32),
+        ("intersects_frame", U32), ("prior_unknown_coverage", U32), ("object_count", U32), ("dynamic_count", U32),
+        ("distribute_bed_channels", U32), ("alternate_ids_present", U32), ("payload", P), ("payload_bytes", U64),
+        ("issue_count", U32), ("applies_at_known", U32), ("sample_offset_known", U32), ("sample_offset", U32),
+        ("duration_known", U32), ("group_id_known", U32), ("duration", U64), ("group_id", U64),
+        ("codec_data_known", U32), ("codec_data", U32), ("discard_unknown", U32), ("frame_aligned_known", U32),
+        ("frame_aligned", U32), ("create_duplicate", U32), ("remove_duplicate", U32), ("priority_known", U32),
+        ("priority", U32), ("proc_allowed_known", U32), ("proc_allowed", U32), ("content_description", U32),
+        ("dynamic_only", U32), ("lfe_present", U32), ("isf_format_known", U32), ("isf_format", U32),
+        ("reserved_bit_offset", U64), ("reserved_bit_count", U64)]
+
+
+class IssueView(C.Structure):
+    _fields_ = OUT_HEADER + [("issue", U32), ("payload_bit", U64)]
 
 
 class OptionalDouble(C.Structure):
@@ -95,12 +114,28 @@ class AdmDirectSpeaker:
 
 
 @dataclass(frozen=True)
+class NativeSlot:
+    """Where a native OAMD element sits: bed instance and role, ISF format, ring and
+    one-based number, or the zero-based dynamic ordinal; its LFE bypass and JOC row."""
+    bed_instance: int
+    bed_role: int
+    isf_format: int
+    isf_ring: int
+    isf_number: int
+    dynamic_ordinal: int
+    lfe_bypass: bool
+    joc_row: int
+
+
+@dataclass(frozen=True)
 class Element:
     id: int
     kind: str  # One of ELEMENT_KINDS.
     signal_ids: Tuple[int, ...]
     speakers: Tuple[Speaker, ...]  # Beds: one per signal.
     adm_direct_speaker: Optional[AdmDirectSpeaker] = None
+    surround_side_pair: bool = False  # A bed whose surround pair plays on the side speakers.
+    native_slot: Optional[NativeSlot] = None  # OAMD beds, ISF and dynamic objects.
 
 
 @dataclass(frozen=True)
@@ -122,6 +157,25 @@ class Update:
     # Exact endpoints: begin_sample and end_sample less the ADM polar fractions.
     begin_time: Optional[Fraction] = None
     end_time: Optional[Fraction] = None
+    source_index: Optional[int] = None  # OAMD updates: the source carrying them and their ramp.
+    ramp_samples: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class Source:
+    """A native metadata payload (OAMD) that the frame's scene comes from."""
+    access_unit: int
+    source_byte_offset: int
+    source_bit_offset: int
+    applies_at: Optional[int]  # Sample where its metadata takes effect.
+    coverage_end: Optional[int]
+    audio_owner: bool  # It belongs to the access unit that carried the frame's audio.
+    object_count: int
+    dynamic_count: int
+    lfe_present: bool
+    isf_format: Optional[int]
+    payload: bytes = field(repr=False)
+    issues: Tuple[Tuple[int, int], ...] = ()  # (OOA_ISSUE_* code, payload bit)
 
 
 @dataclass(frozen=True)
@@ -136,6 +190,7 @@ class SceneFrame:
     planes: Tuple[array.array, ...] = field(repr=False)
     elements: Tuple[Element, ...] = ()
     updates: Tuple[Update, ...] = ()
+    sources: Tuple[Source, ...] = ()
 
     def plane(self, signal_id: int) -> array.array:
         return self.planes[self.signal_ids.index(signal_id)]
@@ -194,8 +249,12 @@ def copy_frame(library, frame) -> SceneFrame:
                          for n in range(e.speakers.count))
         kind = ELEMENT_KINDS[e.kind] if e.kind < len(ELEMENT_KINDS) else str(e.kind)
         direct = _direct_speaker(library, frame, i) if e.kind == ADM_DIRECT_SPEAKER else None
+        slot = None
+        if kind.startswith("oamd_"):
+            slot = NativeSlot(e.bed_instance, e.bed_role, e.isf_format, e.isf_ring, e.isf_number, e.dynamic_ordinal,
+                              bool(e.lfe_bypass), e.joc_row)
         elements.append(Element(e.element_id, kind, tuple(e.signal_ids[n] for n in range(e.signal_count)),
-                                speakers, direct))
+                                speakers, direct, bool(e.surround_side_pair), slot))
     updates = []
     for i in range(info.update_count):
         u = sized(UpdateView)
@@ -209,13 +268,31 @@ def copy_frame(library, frame) -> SceneFrame:
             if u.kind == ADM_POLAR:
                 begin_time -= _fraction(u.begin_fraction)
                 end_time -= _fraction(u.end_fraction)
+        native = u.kind == OAMD_NATIVE
         updates.append(Update(u.element_id, UPDATE_KINDS[u.kind] if u.kind < len(UPDATE_KINDS) else str(u.kind),
                               ACTIVATIONS[u.activation] if u.activation < len(ACTIVATIONS) else str(u.activation),
-                              begin, end, _endpoint(u.first), _endpoint(u.last), begin_time, end_time))
+                              begin, end, _endpoint(u.first), _endpoint(u.last), begin_time, end_time,
+                              u.source_index if native else None, u.ramp_samples if native else None))
+    sources = []
+    for i in range(info.source_count):
+        s = sized(SourceView)
+        _check("frame_source", library.call_typed("frame_source", (I32, P, U32, P), frame, i, C.addressof(s)))
+        issues = []
+        for n in range(s.issue_count):
+            v = sized(IssueView)
+            _check("frame_issue", library.call_typed("frame_issue", (I32, P, U32, U32, P), frame, i, n,
+                                                     C.addressof(v)))
+            issues.append((v.issue, v.payload_bit))
+        sources.append(Source(s.access_unit, s.source_byte_offset, s.source_bit_offset,
+                              s.applies_at if s.applies_at_known else None,
+                              s.coverage_end if s.coverage_end_known else None, bool(s.audio_owner), s.object_count,
+                              s.dynamic_count, bool(s.lfe_present), s.isf_format if s.isf_format_known else None,
+                              C.string_at(s.payload, s.payload_bytes) if s.payload and s.payload_bytes else b"",
+                              tuple(issues)))
     valid = info.codec_valid
     return SceneFrame(info.epoch, info.sample_rate, info.start_sample, info.sample_count,
                       (valid.begin if valid.begin_known else None, valid.end if valid.end_known else None),
-                      tuple(ids), tuple(planes), tuple(elements), tuple(updates))
+                      tuple(ids), tuple(planes), tuple(elements), tuple(updates), tuple(sources))
 
 
 class NativeFrame:

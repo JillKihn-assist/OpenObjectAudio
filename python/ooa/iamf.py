@@ -16,9 +16,9 @@ from typing import Iterable, Iterator, Optional, Tuple
 
 from . import (END, F64, I32, I64, NEED_INPUT, NEED_OUTPUT, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64,
                ClosedError, DiagnosticStruct, Error, Range, SpeakerStruct, Speaker, sized, speaker, unsigned)
+from .render import RenderedBlock, render_call
 from .scene import NativeFrame, SceneFrame
 
-BUFFER_TOO_SMALL = -1
 ELEMENT_TYPES = ["channel", "scene", "object"]
 PARAMETER_TYPES = ["mix_gain", "polar", "cartesian"]
 ANIMATIONS = ["step", "linear", "bezier"]
@@ -69,17 +69,6 @@ class OarInfo(C.Structure):
 
 class OarChannelView(C.Structure):
     _fields_ = OUT_HEADER + [("name", C.c_char_p), ("speaker_known", U32), ("speaker", SpeakerStruct)]
-
-
-class AudioBuffer(C.Structure):
-    _fields_ = [("struct_size", U32), ("channel_count", U32), ("frame_capacity", U32),
-                ("planes", C.POINTER(C.POINTER(C.c_float))), ("sample_strides", C.POINTER(U32))]
-
-
-class RenderResult(C.Structure):
-    _fields_ = OUT_HEADER + [("required_frames", U32), ("committed_frames", U32), ("output_frames", U32),
-                             ("start_sample", I64), ("epoch", U64), ("codec_valid", Range), ("delay_samples", U32),
-                             ("filter_tail", U32), ("native_profile_known", U32), ("native_profile", U32)]
 
 
 class ProbeInput(C.Structure):
@@ -407,24 +396,6 @@ class OarChannel:
     speaker: Optional[Speaker]
 
 
-@dataclass(frozen=True)
-class RenderedBlock:
-    """Rendered PCM owned by Python, one array('f') per output channel."""
-    start_sample: int
-    codec_valid: Tuple[Optional[int], Optional[int]]  # Frame-relative; None is an open edge.
-    planes: Tuple[array.array, ...]
-
-    @property
-    def sample_count(self) -> int:
-        return len(self.planes[0]) if self.planes else 0
-
-    def valid(self) -> Tuple[array.array, ...]:
-        """The planes cut to codec_valid."""
-        begin = self.codec_valid[0] or 0
-        end = self.sample_count if self.codec_valid[1] is None else self.codec_valid[1]
-        return tuple(p[begin:end] for p in self.planes)
-
-
 class OarRenderer:
     """Renders the frames of one reader generation through OAR.
 
@@ -489,43 +460,16 @@ class OarRenderer:
             diagnostic = diagnostic_dict(d)
         raise Error(operation, status, diagnostic)
 
-    def _run(self, operation: str, capacity: int, call) -> Optional[RenderedBlock]:
-        for _ in range(2):
-            planes = [(C.c_float * max(capacity, 1))() for _ in self.channels]
-            pointers = (C.POINTER(C.c_float) * len(planes))(*[C.cast(p, C.POINTER(C.c_float)) for p in planes])
-            buffer = sized(AudioBuffer)
-            buffer.channel_count = len(planes)
-            buffer.frame_capacity = capacity
-            buffer.planes = pointers
-            result = sized(RenderResult)
-            status = call(C.addressof(buffer), C.addressof(result))
-            if status == BUFFER_TOO_SMALL and result.required_frames > capacity:
-                capacity = result.required_frames
-                continue
-            if status == END:
-                return None
-            if status != OK:
-                self._fail(operation, status)
-            count = result.output_frames
-            copies = []
-            for p in planes:
-                values = array.array("f")
-                if count:
-                    values.frombytes(C.string_at(p, count * C.sizeof(C.c_float)))
-                copies.append(values)
-            valid = result.codec_valid
-            return RenderedBlock(result.start_sample, (valid.begin if valid.begin_known else None,
-                                                       valid.end if valid.end_known else None), tuple(copies))
-        self._fail(operation, BUFFER_TOO_SMALL)
-
     def process(self, frame: IamfFrame) -> RenderedBlock:
-        capacity = frame.info().sample_count
-        return self._run("renderer_process", capacity, lambda buffer, result: _call(
-            self.library, "renderer_process", self._live(), frame.handle(), buffer, result))
+        capacity, handle = frame.info().sample_count, frame.handle()
+        return render_call(self.library, len(self.channels), capacity, lambda buffer, result: _call(
+            self.library, "renderer_process", self._live(), handle, buffer, result),
+                           lambda status: self._fail("renderer_process", status))
 
     def drain(self) -> Optional[RenderedBlock]:
-        return self._run("renderer_drain_audio", max(self.tail_samples, 1), lambda buffer, result: _call(
-            self.library, "renderer_drain_audio", self._live(), buffer, result))
+        return render_call(self.library, len(self.channels), max(self.tail_samples, 1), lambda buffer, result: _call(
+            self.library, "renderer_drain_audio", self._live(), buffer, result),
+                           lambda status: self._fail("renderer_drain_audio", status))
 
     def reset(self, epoch: int) -> None:
         """Clears the filter history for a replay of the same generation."""

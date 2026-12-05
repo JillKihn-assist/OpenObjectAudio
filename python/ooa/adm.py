@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Iterator, Optional, Tuple
 
 from . import (I32, OK, OUT_HEADER, P, U32, U64, ClosedError, Error, STATUS_NAMES, sized, unsigned)
-from .scene import SceneFrame, copy_frame
+from .scene import NativeFrame, SceneFrame, copy_frame
 
 END, IO_ERROR = 3, -13
 STAGES = ["container", "xml", "binding", "timeline", "reader"]
@@ -255,6 +255,19 @@ class AdmReader:
             return copy_frame(self.library, out)
         finally:
             self.library.call("frame_release", out)
+
+    def read_native(self, max_frames: int = 4096) -> Optional[NativeFrame]:
+        """As read(), but hands out the native frame reference for a renderer;
+        the caller releases it."""
+        max_frames = unsigned("max_frames", max_frames, 32)
+        out, diagnostic = P(), sized(DiagnosticStruct)
+        status = self.library.call("adm_reader_read", self._live(), max_frames, C.byref(out),
+                                   C.addressof(diagnostic))
+        if status == END:
+            return None
+        if status != OK:
+            self._fail("adm_reader_read", status, diagnostic)
+        return NativeFrame(self.library, out)
 
     def seek(self, sample: int, epoch: Optional[int] = None) -> None:
         """Moves to a programme sample (the end is allowed) under a new epoch, by default
