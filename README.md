@@ -8,7 +8,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 
 可选 ADM/BW64 组件通过实验性 C++ SDK 读取点对象与 DirectSpeakers 场景，交付逐源 PCM、轨道身份和精确时间，再由通用 renderer 生成目标 PCM。具体字段和读取合同见 [ADM/BW64](docs/formats/adm-bw64.md)。
 
-可选 IAMF/OAR 组件读取原始 IAMF v2 OBU 序列以及普通或分片 MP4 中的 IAMF 轨，解码 48 kHz LPCM 与 Opus。组件交付所选 mix presentation 的渲染前元素 PCM、信号身份及子块位置和增益，可经 OAR 渲染到立体声、5.1、7.1、5.1.4、7.1.4、9.1.6 或双耳。完整配置的 `ooa` CLI 支持列出和选择两类输入中的 mix presentation。输入边界和依赖见 [IAMF 与 OAR](docs/formats/iamf-oar.md)。
+启用 IAMF/OAR 后，`libooa` 的 C ABI 1.3 接收原始 IAMF v2 描述符和时间单元，解码 48 kHz LPCM 与 Opus。宿主可选择 mix presentation，读取渲染前元素 PCM、信号身份及子块位置和增益，并经 OAR 生成立体声、5.1、7.1、5.1.4、7.1.4、9.1.6 或双耳 PCM。C++ SDK 与完整配置的 `ooa` CLI 还可读取普通或分片 MP4 中的 IAMF 轨。输入边界和依赖见 [IAMF 与 OAR](docs/formats/iamf-oar.md)。
 
 ## 研发范围
 
@@ -27,6 +27,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 - [宿主接口与 CLI](docs/HOST_API.md)：当前可构建接口、安装、调用和能力边界。
 - [独立 C11 示例](examples/README.md)：使用已安装 SDK 进行流式解码与合成场景渲染。
 - [ADM C++ SDK](tests/installed_adm/README.md)：独立安装、文件读取、随机跳转和场景渲染。
+- [IAMF/OAR C11 示例](examples/c_iamf_player.c)：通过 `libooa` 选择 presentation、解码与渲染，配套 [独立安装验收](tests/installed_iamf_c/README.md)。
 - [IAMF/OAR C++ SDK](tests/installed_iamf/README.md)：独立安装、IAMF 元素读取与 OAR 扬声器、双耳渲染。
 - [SDK 构建入口](docs/SDK_BUILD.md)：从本地固定材料构建、测试、安装并验证默认核心或完整 SDK。
 - [Python 基础解码封装](docs/PYTHON.md)：通过安装的 libooa 解码基础声道 PCM。
@@ -59,7 +60,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | 可选 IAMF/OAR | 独立实验性 C++ SDK；符合[绑定条件](docs/formats/iamf-oar.md#适配器)的极坐标对象与 mono/stereo 声道元素可进入通用场景帧。IAMF 场景元素的系数 PCM 可直接交由 OAR 渲染，通用 HOA 场景绑定尚待实现 |
 | 扬声器几何 | 物理坐标换算和具名通道排列；原生 JOC 扬声器目标覆盖 2、6、8、10、12、16 路。9.1.6 支持床、动态对象和 LFE，ISF 在该目标返回 `missing_isf_matrix` |
 | 可选 FFmpeg 后端 | 固定源码构建、所选节目至多八个 dependent 与 16 个具名基础 PCM 声道、skip/aux 语法边界导出和元数据事务 |
-| 解码会话与 C API | E-AC-3 独立节目 ID 0…7 选择、配置确认、输入背压、EOF 与 reset、独立持有帧、原生及有效属性视图；按实际构建查询模块能力 |
+| 解码会话与 C API | E-AC-3 独立节目 ID 0…7 选择、配置确认、输入背压、EOF 与 reset、独立持有帧、原生及有效属性视图；ABI 1.3 提供可选 IAMF 读取与 OAR 渲染、尾部排空，实际模块能力可查询 |
 | 文件 CLI | 本地文件检查、容器选轨、节目选择、PCM 导出及 JSONL 时间/语义报告；E-AC-3/JOC 提供八种原生目标和通用场景的顶前 5.1.2 渲染，IAMF 提供 OAR 扬声器与双耳渲染 |
 | 语料清单工具 | 来源和使用条件记录、文件大小与 SHA-256 校验 |
 
@@ -111,7 +112,7 @@ cmake --build /tmp/openobjectaudio-build/full --parallel
 ctest --test-dir /tmp/openobjectaudio-build/full --output-on-failure
 ```
 
-`ooa_eac3_backend` 在宿主工作线程交付拥有型基础音频帧，`ooa_qmf` 提供可组合的分析与合成，`ooa_joc_signal` 管理信号重构与排空，`ooa_joc_scene_binding` 交付原生绑定帧，`ooa_renderer` 消费通用已绑定场景，`ooa_oamd_renderer` 消费原生绑定帧；同时给出 `OOA_OAR_PREFIX` 与 `OOA_IAMF_PREFIX` 时，`ooa_iamf_adapter` 读取 IAMF，`ooa_oar_renderer` 经 OAR 渲染，`ooa_iamf_shared` 生成 `OpenObjectAudioIamf` 套件。默认 JOC 参数测试使用独立合成码表，官方表测试作为单独的 CTest 项注册。
+`ooa_eac3_backend` 在宿主工作线程交付拥有型基础音频帧，`ooa_qmf` 提供可组合的分析与合成，`ooa_joc_signal` 管理信号重构与排空，`ooa_joc_scene_binding` 交付原生绑定帧，`ooa_renderer` 消费通用已绑定场景，`ooa_oamd_renderer` 消费原生绑定帧。同时给出 `OOA_OAR_PREFIX` 与 `OOA_IAMF_PREFIX` 时，`ooa_iamf_adapter` 读取 IAMF，`ooa_oar_renderer` 经 OAR 渲染，两者供 `libooa` 的 C 接口和 `ooa_iamf_shared` 生成的 `OpenObjectAudioIamf` C++ 套件使用。默认 JOC 参数测试使用独立合成码表，官方表测试作为单独的 CTest 项注册。
 
 ## 开发原则
 

@@ -34,8 +34,8 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 | 原生房间 renderer | 默认 S420/S448 v2 与显式 OOA room v1、OOA ISF reference v1 | 共享空间端点和增益过渡。room v1 提供床、动态点的 warp、balance、封顶 trim 与 ISF 整环恒定 trim。ISF reference v1 以固定 5.1.4 参考矩阵实现 ISF 角向控制的工程近似。标准兼容、商业参考和自定义扬声器阵列各有独立验收范围。见[支持矩阵](SUPPORT.md#原生渲染算法) |
 | semantic binding | 原生适配器已实现并验证 | 载体关联、slot/信号、时间和覆盖区间；时间前驱下的有效端点已实现；通用场景转换继续推进 |
 | ADM/BW64 | 实验性 C++ 读取与渲染链路 | 点对象、块内固定 ADM DirectSpeakers、programme、CHNA/pack 关联、精确时间及 seek。7.1.4 和 9.1.6 的点对象返回 `unsupported_object_layout`，ADM DirectSpeakers 返回 `unsupported_adm_direct_speaker` |
-| IAMF/OAR | 实验性 C++ SDK 与完整配置 CLI | 原始 OBU、普通和分片 MP4 中的 IAMF 轨，48 kHz LPCM 与 Opus；mix presentation 选择、渲染前元素 PCM、子块位置和增益。OAR 提供六种扬声器布局（含 9.1.6）与双耳输出。场景元素可经 OAR 渲染，通用 HOA 场景绑定待实现 |
-| C ABI / `ooa` CLI | 0.2.0 / ABI 1.2 开发预览 | 函数表、会话、原生视图、文件解复用与导出已实现；支持矩阵及稳定宿主验收继续推进 |
+| IAMF/OAR | 可选 C ABI 1.3、实验性 C++ SDK 与完整配置 CLI | C 接口接收原始描述符与时间单元，C++ SDK 与 CLI 另可读取普通和分片 MP4 中的 IAMF 轨。支持 48 kHz LPCM 与 Opus、mix presentation 选择、渲染前元素 PCM、子块位置和增益。OAR 提供六种扬声器布局（含 9.1.6）与双耳输出。场景元素可经 OAR 渲染，通用 HOA 场景绑定待实现 |
+| C ABI / `ooa` CLI | 0.2.0 / ABI 1.3 开发预览 | 函数表、会话、原生视图及 CLI 的文件解复用与导出已实现。ABI 1.3 追加 IAMF/OAR 入口，保留 ABI 1.1 和 1.2 的函数表前缀 |
 
 当前载体、节目、算法与布局边界集中记录在[支持矩阵](SUPPORT.md)。所有构建/测试结果以对应版本的命令输出为准；稳定发布按 M6 的各项门槛验收。
 
@@ -192,7 +192,7 @@ CLI 子命令按实际实现逐项提供：
 | --- | --- | --- |
 | P0 | ADM/BW64 | 具名点对象/DirectSpeakers profile、独立 C++ 读取组件；实际 TrackUID/PCM 绑定、programme、精确 block 时序、分块/seek、独立渲染与安装消费 |
 | P0 | 既有格式和接口 | 新依赖组合下保留 JOC 原生 profile、旧 C ABI 和独立宿主行为 |
-| P1.1 | IAMF 与 OAR | 已交付的输入、编码和渲染范围见[格式合同](formats/iamf-oar.md)。公共宿主消费按 presentation 选择、源 PCM 与参数、trim、seek 和排空逐项验收 |
+| P1.1 | IAMF 与 OAR | 已实现原始 IAMF 与 OAR 的 [C 宿主入口](HOST_API.md#iamfoar-的-c-接口)，Linux 已完成[独立 C11 安装消费](../tests/installed_iamf_c/README.md)。按各平台继续验证 presentation 选择、源 PCM 与参数、trim、seek 和排空 |
 | P1.2 | 耳机渲染 | OAR 已提供 48 kHz 双耳输出，块长为 32–16384 样本，位置每块更新一次。嵌入滤波器的测量来源数据集尚未公开。其他双耳 profile 分别验收滤波数据、坐标、两耳响应、延迟和尾部 |
 | P1.3 | 通用 HOA 场景绑定 | IAMF 场景元素已有原生 OAR 路径。通用场景接口从一阶 ACN/SN3D 开始，验收系数身份、极性、归一化、旋转和输出 |
 | P2 | S-ADM | 元数据帧与独立 PCM 同步、状态保持和重同步，逐项增加运输范围 |
