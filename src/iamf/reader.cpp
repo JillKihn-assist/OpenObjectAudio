@@ -115,7 +115,9 @@ struct IamfReader::State {
 
     void observer_fail(IamfStage stage, IamfStatus status, std::string message,
                        std::optional<std::uint32_t> element = {}) {
-        if (!observer_failure) observer_failure = IamfDiagnostic{stage, status, unit_offset, element, 0, std::move(message)};
+        if (!observer_failure)
+            observer_failure = IamfDiagnostic{.stage = stage, .status = status, .element_id = element,
+                                              .message = std::move(message)};
     }
 
     void on_presentation(std::uint32_t id, std::span<const IAMF_ObservedElement> observed) {
@@ -275,14 +277,15 @@ struct IamfReader::State {
             return observer_fail(IamfStage::element, IamfStatus::resource_limit, "unit end exceeds sample clock");
         IamfFrame frame = std::move(pending);
         pending = {};
-        frame.unit = units++;
-        frame.source_byte_offset = unit_offset;
-        unit_delivered = true;
         frame.info.epoch = config.epoch;
         frame.info.start_sample = next_sample;
         if (frame.elements.empty()) frame.info.sample_count = frames;
         for (const auto& g : gains)
             frame.output_mix_gains.push_back(parameter(g, next_sample, frames, frame.info.sample_rate));
+        if (observer_failure) return;
+        frame.unit = units++;
+        frame.source_byte_offset = unit_offset;
+        unit_delivered = true;
         std::ranges::sort(frame.elements, {}, &IamfElementFrame::element_id);
         bind(frame);
         next_sample += frame.info.sample_count;
@@ -498,8 +501,8 @@ struct IamfReader::State {
 
     IamfStatus after_call(int result, std::uint64_t offset) {
         if (observer_failure) {
-            auto d = *observer_failure;
-            return fail(d.stage, d.status, d.byte_offset, d.message, 0, d.element_id);
+            auto& d = *observer_failure;
+            return fail(d.stage, d.status, unit_offset, std::move(d.message), 0, d.element_id);
         }
         if (result < 0 && result != IAMF_ERR_BUFFER_TOO_SMALL)
             return fail(configured ? IamfStage::element : IamfStage::obu, IamfStatus::invalid_data, offset,
@@ -542,10 +545,11 @@ struct IamfReader::State {
             std::uint32_t taken = 0;
             const int result = IAMF_decoder_decode(decoder, buffer.data() + used,
                                                    static_cast<std::uint32_t>(length - used), &taken, scratch.data());
+            // The synchronous observers run before decode returns the byte range
+            // ending at their unit's audio OBU. Resolve its start for errors and frames alike.
+            note_taken(used, used + taken);
             if (const auto status = after_call(result, consumed); status != IamfStatus::ok) return status;
             if (!taken) break;
-            // libiamf stops parsing right after the OBU that completes a unit.
-            note_taken(used, used + taken);
             if (unit_delivered) {
                 auto& frame = ready.back();
                 frame.source_byte_offset = unit_offset;

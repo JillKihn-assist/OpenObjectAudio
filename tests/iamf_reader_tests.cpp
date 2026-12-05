@@ -9,6 +9,7 @@
 #include <cmath>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -392,6 +393,47 @@ void test_negative_media_origin() {
             CHECK(after[j].begin_sample == before[j].begin_sample + origin);
             CHECK(after[j].end_sample == before[j].end_sample + origin);
             CHECK(after[j].block_start_sample == before[j].block_start_sample + origin);
+        }
+    }
+}
+
+void test_sample_clock_failure_offset() {
+    Bytes descriptors = ia_sequence_header();
+    append(descriptors, lpcm_codec_config(1, frame));
+    append(descriptors, channel_element(10, 1, {0}, 0, 0));
+    append(descriptors, mix_presentation_obu(100, 48000, {{10, 30, 0, {}, {}}}, 40));
+    for (bool delimiter : {false, true}) {
+        Bytes unit;
+        if (delimiter) append(unit, obu(temporal_delimiter, {}));
+        append(unit, gain_block(30, {{frame, 0, 0, 0}}));
+        append(unit, lpcm_frame(0, std::vector<std::int16_t>(frame)));
+        Bytes bytes = descriptors;
+        append(bytes, unit);
+        const auto second_offset = bytes.size();
+        append(bytes, unit);
+        for (bool bounded : {false, true}) {
+            for (auto chunk : {std::size_t{7}, bytes.size()}) {
+                constexpr auto origin = std::numeric_limits<std::int64_t>::max() - frame;
+                IamfReader reader({.start_sample = origin});
+                auto status = IamfStatus::need_input;
+                unsigned delivered = 0;
+                for (std::size_t pos = 0; pos < bytes.size();) {
+                    const auto piece = std::span(bytes).subspan(pos, std::min(chunk, bytes.size() - pos));
+                    auto accepted = piece.size();
+                    status = bounded ? reader.push_until_frame(piece, accepted) : reader.push(piece);
+                    while (auto first = reader.pop()) {
+                        CHECK(first->unit == 0 && first->info.start_sample == origin &&
+                              first->source_byte_offset == descriptors.size());
+                        ++delivered;
+                    }
+                    if (status != IamfStatus::need_input && status != IamfStatus::ok) break;
+                    CHECK(accepted > 0);
+                    pos += accepted;
+                }
+                const auto& d = reader.diagnostic();
+                CHECK(delivered == 1 && status == IamfStatus::resource_limit && d.status == status);
+                CHECK(d.stage == IamfStage::element && d.element_id == 10 && d.byte_offset == second_offset);
+            }
         }
     }
 }
@@ -822,6 +864,7 @@ int main() {
         test_parameter_clock_conversion();
         test_chunking_reset_and_replay();
         test_negative_media_origin();
+        test_sample_clock_failure_offset();
         test_offsets_without_delimiters();
         test_obu_extension_headers();
         test_sequence_start();
