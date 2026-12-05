@@ -473,6 +473,21 @@ seek 的 40 段中，长于 480 个样本的各段质量为 18.1–99.9；CELT �
 
 MP4：`test_000020_s.mp4`、`test_000023_f.mp4`（分片）与 `test_000212_s.mp4` 与各自原始序列渲染出相同的 WAVE 与单元时间线，样本时长全部一致。`test_000023_f.mp4` 的首个 `tfdt` 为 312（即 pre-skip），每个 MP4 样本的解码时间比对应单元的起点晚 312 个样本，其余文件为 0。三个文件都只写了一个版本 1 的 `roll` 组描述（`stbl` 中 −4，分片文件的 `traf` 中 −16），没有 `sbgp`；读取器把它推定为全部样本的归属（`roll_implied`），26／26、102／102、251／251 个样本，距离等于各自编码配置的 `audio_roll_distance`。这一素材还暴露了读取器的一个问题：首帧被 pre-skip 整帧裁去时，下一单元报告了被裁帧的首字节；修正后 `ooa.iamf_opus` 逐帧核对单元首字节。
 
+## ABI 1.3 三平台验证
+
+2026-12-05 的 GitHub Actions 验证对应提交 `3f436184ce2adc1d4f79b8fff5a20cc700065b8a`。完整 SDK 栏列出各任务的 CTest 结果。
+
+| 工作流 | 配置与结果 |
+| --- | --- |
+| [Linux 完整 SDK](https://github.com/SamKuler/OpenObjectAudio/actions/runs/47492081375) | `ubuntu-24.04`：Release（Unix Makefiles）、Release（Ninja Multi-Config）、ASan/UBSan（Unix Makefiles），各 54/54 |
+| [Windows 完整 SDK](https://github.com/SamKuler/OpenObjectAudio/actions/runs/47492085752) | `windows-latest`：Release（Visual Studio），52/52 |
+| [macOS 完整 SDK](https://github.com/SamKuler/OpenObjectAudio/actions/runs/47492055015) | `macos-26`：Release（Unix Makefiles），54/54 |
+| [默认核心](https://github.com/SamKuler/OpenObjectAudio/actions/runs/47492054924) | 5 个任务均通过，覆盖 Linux x64、Linux arm64、macOS、Windows 与 Python 3.9 |
+
+完整 SDK 的每个任务均通过迁移安装后的通用消费 5 项、ADM C++ 1 项、IAMF C++ 1 项和 [IAMF C11 2 项](../tests/installed_iamf_c/README.md)。正常 IAMF 码流的 C 接口测试覆盖输入背压、原生 PCM 与参数视图、reset、裁剪、双耳渲染与实际滤波尾部排空。另有阶段诊断和按 ABI 1.2 头文件编译的宿主兼容性测试。
+
+三平台各在一个 Release 任务执行长流观测，Linux 使用 Unix Makefiles 配置。每次运行使用自写 JOC 双床素材，包含 4 个周期，每周期 8,192 个访问单元，同一会话执行两次 reset，最后一周期用新会话重放。各次运行内部的场景和 2/6/8/10 路 PCM 摘要在四周期内一致，三平台之间的摘要各不相同。每个平台记录 30 个进程内存检查点。Linux 记录 RSS，macOS 记录 RSS 与 physical footprint，Windows 记录工作集与私有提交量。通用内存上限、实时资格和商业渲染等价性仍需各自的证据。采样指标和时点见[持续流测试](../tests/STREAM_LIFETIME.md)。
+
 ## 离线manifest工具
 
 `tools/corpus_manifest.py`仅读取本地文件，使用Python标准库逐块计算SHA-256。`record`生成单资产manifest，多个记录可合并到同一`assets`数组；`verify`核对必需追溯字段、实际长度与哈希。许可文本和授权判断由登记者提供；`matched`仅表示文件身份一致。

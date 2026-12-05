@@ -57,12 +57,12 @@ IAMF v2.0.0 与 OAR v1.0.0 已完成[格式范围与依赖评估](formats/iamf-o
 | Python 封装 | 安装在 `share/OpenObjectAudio/python` 的 ctypes 封装，提供基础声道解码会话与 Python 自有 PCM；场景、渲染与播放不在首期范围，见 [PYTHON.md](PYTHON.md) |
 | 构建与校验工具 | [`tools/build_sdk.py`](SDK_BUILD.md) 从本地固定材料构建默认核心或完整 SDK 并验证安装；[`tools/verify_audio.py`](VERIFY_AUDIO.md) 按清单比较 CLI 输出与参考 |
 | 线程 | decoder 与 renderer 在宿主工作线程串行调用；`OOA_CAP_REALTIME` 为 false。音频设备回调消费宿主准备的 PCM |
-| 平台证据 | macOS arm64 和 Ubuntu 24.04 arm64／GCC 13 已验证完整 Release 构建、安装迁移、C11／ctypes 消费及 CLI；macOS 另有 ASan/UBSan 验证。Ubuntu 24.04 x64／GCC 13 已验证完整 Release 构建（Unix Makefiles 与 Ninja Multi-Config）、安装迁移、C11／ctypes／Python／ADM C++ 消费及 CLI，ASan/UBSan 构建同样全部通过，见[验证记录](VALIDATION.md#linux-x64-完整后端)。Windows x64／MSVC 19.52 已验证默认核心的 Release 构建（Visual Studio、Ninja、Ninja Multi-Config 生成器）、CTest、安装迁移及 C11／ctypes／Python 消费，见[验证记录](VALIDATION.md#windows-默认核心)；MSVC Debug 不在支持范围内：默认调试迭代器（`_ITERATOR_DEBUG_LEVEL=2`）下 `ooa.c_api_allocation` 终止，只有以 `_ITERATOR_DEBUG_LEVEL=0` 构建的 Debug 通过全部核心测试。Windows x64／MSVC 19.52 另已验证完整 Release 构建（Visual Studio 生成器，FFmpeg 经 MSYS2 以 MSVC 构建）、42 项 CTest、迁移后的 C11／ctypes／Python／ADM／IAMF 消费及安装目录中的 CLI，见[验证记录](VALIDATION.md#windows-x64-完整后端)；Windows 完整配置不含 sanitizer 变体与 Debug 配置。其他平台/构建组合继续独立验收 |
+| 平台证据 | ABI 1.3 已通过 Linux、macOS、Windows 的完整 Release 工作流，以及 Linux ASan/UBSan 工作流。各完整任务均通过迁移安装后的通用、ADM C++、IAMF C++ 与 IAMF C11 消费测试。默认核心另覆盖 Linux arm64 与 Python 3.9。见[三平台验证](VALIDATION.md#abi-13-三平台验证)。MSVC 的默认 Debug 调试迭代器（`_ITERATOR_DEBUG_LEVEL=2`）仍超出支持范围，见[历史验证](VALIDATION.md#windows-默认核心) |
 
 库独立于 JUCE、播放器界面和系统输出设备。Moonwake 是集成客户端，其设备协商、效果链和物理扬声器验收归宿主管理。C 接口的调用步骤与示例见[宿主接口](HOST_API.md)；只用 `ooa/ooa.h` 的[最小播放宿主](../tests/player_host.c)完成打开、选节目、读取、seek、切换目标与排空，见[验证记录](VALIDATION.md#播放宿主)。
 
 ## 稳定版验收与后续格式
 
-现有验证包括定向边界/状态测试、ASan/UBSan、独立公式与向量，以及五份真实 JOC 素材的完整解码和布局/分块对照。[持续流测试](../tests/STREAM_LIFETIME.md)另验证自写 cfg0 双床场景的序号回绕、完整排空后 reset、保留帧寿命及 2/6/8/10 路输出，并提供 macOS 进程内存取样。首个稳定 profile 仍需完成覆盖引导解析测试、更多工具组合与状态序列的资源验证、云端 CI 运行记录和支持平台矩阵，以及公开 ABI 冻结清单。有限次测试的成功范围随对应版本和配置记录。
+现有验证包括定向边界/状态测试、ASan/UBSan、独立公式与向量，以及五份真实 JOC 素材的完整解码和布局/分块对照。[持续流测试](../tests/STREAM_LIFETIME.md)另验证自写 cfg0 双床场景的序号回绕、完整排空后 reset、保留帧寿命及 2/6/8/10 路输出，并在 Linux、macOS 与 Windows 的 Release 工作流记录进程内存。首个稳定 profile 仍需完成覆盖引导解析测试、更多工具组合与状态序列的资源验证、稳定版支持平台清单和公开 ABI 冻结。有限次测试的成功范围随对应版本和配置记录。
 
 ISF 角向控制的兼容性研究仍需确定连续编码系数、控制施加位置，并取得同一信号的受控多声道参考。JOC 的 LFE2 来源绑定及更广的编码工具组合各有独立的准入条件。ADM/BW64 按上述 profile 交付；IAMF/OAR、耳机、HOA、S-ADM 及更多编码载体按[优先级](ECOSYSTEM.md)推进。规范向量、真实节目兼容、厂商参考输出和物理声场的证据要求见[验证规范](VALIDATION.md)。
