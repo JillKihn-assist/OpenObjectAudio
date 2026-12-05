@@ -33,6 +33,16 @@ void operator delete(void* ptr) noexcept { std::free(ptr); }
 void operator delete[](void* ptr) noexcept { ::operator delete(ptr); }
 void operator delete(void* ptr, std::size_t) noexcept { ::operator delete(ptr); }
 void operator delete[](void* ptr, std::size_t) noexcept { ::operator delete(ptr); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+void* operator new[](std::size_t size, const std::nothrow_t& tag) noexcept { return ::operator new(size, tag); }
+void operator delete(void* ptr, const std::nothrow_t&) noexcept { ::operator delete(ptr); }
+void operator delete[](void* ptr, const std::nothrow_t&) noexcept { ::operator delete(ptr); }
 
 namespace {
 using Bytes = std::vector<uint8_t>;
