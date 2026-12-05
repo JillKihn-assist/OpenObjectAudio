@@ -24,6 +24,14 @@
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
 #endif
 
 namespace {
@@ -288,13 +296,25 @@ void checkpoint(std::string_view phase, std::uint32_t cycle, std::uint32_t au) {
 #if defined(__APPLE__)
     task_vm_info_data_t info{};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS &&
-        count >= TASK_VM_INFO_REV1_COUNT) {
-        std::cout << " rss_bytes=" << info.resident_size << " footprint_bytes=" << info.phys_footprint << std::endl;
-        return;
-    }
+    CHECK(task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS &&
+          count >= TASK_VM_INFO_REV1_COUNT);
+    std::cout << " rss_bytes=" << info.resident_size << " footprint_bytes=" << info.phys_footprint;
+#elif defined(__linux__)
+    std::ifstream statm{"/proc/self/statm"};
+    std::uint64_t virtual_pages{}, resident_pages{};
+    CHECK(statm >> virtual_pages >> resident_pages);
+    const auto page_size = sysconf(_SC_PAGESIZE);
+    CHECK(page_size > 0);
+    std::cout << " rss_bytes=" << resident_pages * static_cast<std::uint64_t>(page_size);
+#elif defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS_EX info{};
+    info.cb = static_cast<DWORD>(sizeof(info));
+    CHECK(K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&info), info.cb));
+    std::cout << " working_set_bytes=" << info.WorkingSetSize << " private_commit_bytes=" << info.PrivateUsage;
+#else
+    std::cout << " memory=unavailable";
 #endif
-    std::cout << " memory=unavailable" << std::endl;
+    std::cout << std::endl;
 }
 
 struct RunResult {
@@ -396,6 +416,7 @@ RunResult run(ooa_decoder* decoder, Outputs& outputs, Bytes packet, int sequence
         CHECK(outputs[i].peak[0] > .01f && outputs[i].peak[1] > .01f);
         result.output[i] = outputs[i].digest;
     }
+    if (measure) checkpoint("drained", cycle, count);
     return result;
 }
 } // namespace

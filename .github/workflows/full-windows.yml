@@ -62,12 +62,19 @@ jobs:
           done
           python tools/build_sdk.py materials --check "$materials" > /dev/null
 
-      # The cache holds content-addressed dependency prefixes, which stay valid
-      # when a later step fails, so every run saves its own (see the last step).
+      # A new runner image needs a new primary key for rebuilt prefixes.
+      - name: Identify runner image
+        id: cache-image
+        run: |
+          image_os=${ImageOS:-${IMAGE_OS:?missing runner image OS}}
+          image_version=${ImageVersion:-${IMAGE_VERSION:?missing runner image version}}
+          printf 'identity=%s-%s\n' "$image_os" "$image_version" >> "$GITHUB_OUTPUT"
+
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: deps-cache
         with:
           path: ~/ooa-cache
-          key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-vs-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}-${{ github.run_id }}
+          key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-vs-${{ steps.cache-image.outputs.identity }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
           restore-keys: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-vs-
 
       # FFmpeg's MSVC toolchain calls cl, lib and link from PATH, so the
@@ -88,6 +95,7 @@ jobs:
           cmake --version | head -n 1; python --version
 
       - name: Build, test, install and consume the full SDK
+        id: full-sdk
         run: |
           set -euo pipefail
           cl 2>&1 | head -n 1
@@ -95,6 +103,11 @@ jobs:
           python tools/build_sdk.py build --config full --variant release \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
+
+      - name: Observe long-stream process memory
+        timeout-minutes: 10
+        run: |
+          "$RUNNER_TEMP/build/full-release/Release/ooa_stream_lifetime_tests.exe" tests/c_api_room.ec3 8192
 
       # The minimal player host's tables, as in the Linux workflow.
       - name: Player host tables
@@ -185,8 +198,10 @@ jobs:
           if [ -f "$report" ]; then python tools/build_sdk.py prune --cache ~/ooa-cache --keep "$report"; fi
           rm -rf ~/ooa-cache/etsi-joc-tables ~/ooa-cache/etsi-isf-tables
 
+      # Seal the primary cache only after a complete SDK build, even if a
+      # subsequent check fails.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: always()
+        if: always() && steps.full-sdk.outcome == 'success' && steps.deps-cache.outputs.cache-hit != 'true'
         with:
           path: ~/ooa-cache
-          key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-vs-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}-${{ github.run_id }}
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}

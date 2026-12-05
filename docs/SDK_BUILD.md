@@ -13,6 +13,18 @@
 
 构建、安装和 CTest 都显式传递配置名（`--config Release|Debug`、`ctest -C`），程序按单配置或多配置生成器的目录布局查找，因此 `CMAKE_GENERATOR` 可以是 Unix Makefiles、Ninja 或 Ninja Multi-Config 等。Windows 上未设置时使用 CMake 默认的 Visual Studio 生成器。
 
+### macOS 完整配置
+
+[macOS 完整 SDK 工作流](../.github/workflows/full-macos.yml)使用 `macos-26` arm64 runner、Apple Clang 与 Unix Makefiles 构建 Release。它从固定来源取得归档并核对 SHA-256，运行 CTest 与迁移后的独立 SDK 消费测试，另记录长流资源观测和重跑时的依赖缓存复用。
+
+本地需要 Xcode 或 Xcode Command Line Tools、CMake 3.28 以上、Python 3.11 以上。先准备并核对下文的固定材料，再运行：
+
+```sh
+CMAKE_GENERATOR='Unix Makefiles' python3 tools/build_sdk.py build --config full --variant release \
+  --materials /path/to/materials --cache /tmp/ooa-sdk/cache \
+  --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install --jobs 3
+```
+
 ### Windows 完整配置
 
 完整配置在 Windows x64 上用 MSVC 构建全部依赖，只支持 `--variant release`。需要：
@@ -51,7 +63,7 @@ python3 tools/build_sdk.py materials --check /path/to/materials
 | liboar（a7a5cc8）、Abseil 20250512.1、GoogleTest 1.17.0、PFFFT（0aec032） | [oar/pinned.json](../third_party/oar/pinned.json)；Eigen 沿用 libear 的固定归档 |
 | libiamf 2.0.1 的 `code/` 目录、libopus 1.5.2 | [iamf/pinned.json](../third_party/iamf/pinned.json) |
 
-PFFFT 与 libiamf 没有发布归档。这两项材料是固定提交的 `git archive` 普通 tar（libiamf 只取 `code/`，完整标签树约含 5 GB 一致性测试素材），以 LF 换行写出；`materials` 输出的 `git` 字段给出仓库、提交、目录前缀和路径，[完整 SDK 工作流](../.github/workflows/full-linux.yml) 据此生成并核对摘要。
+PFFFT 与 libiamf 的构建材料为固定提交的 `git archive` 普通 tar，按 LF 换行写出。`materials` 输出的 `git` 字段给出仓库、提交、目录前缀和路径。macOS 工作流用部分克隆和稀疏检出生成 libiamf 的 `code/` 归档，再核对固定摘要。libiamf 完整标签树约含 5 GB 一致性测试素材。
 
 缺少材料时，入口仍构建材料齐全且依赖已就绪的组件，然后逐项列出缺失材料的名称、地址和摘要，以退出码 3 结束，不进入 libooa 构建。
 

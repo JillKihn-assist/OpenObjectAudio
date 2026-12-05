@@ -72,10 +72,18 @@ jobs:
           done
           python3 tools/build_sdk.py materials --check "$materials" > /dev/null
 
+      # A new runner image needs a new primary key for rebuilt prefixes.
+      - name: Identify runner image
+        id: cache-image
+        run: |
+          image_os=${ImageOS:-${IMAGE_OS:?missing runner image OS}}
+          image_version=${ImageVersion:-${IMAGE_VERSION:?missing runner image version}}
+          printf 'identity=%s-%s\n' "$image_os" "$image_version" >> "$GITHUB_OUTPUT"
+
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/ooa-cache
-          key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.variant }}-${{ matrix.slug }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
+          key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.variant }}-${{ matrix.slug }}-${{ steps.cache-image.outputs.identity }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
           restore-keys: ooa-deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.variant }}-${{ matrix.slug }}-
 
       - name: Toolchain
@@ -92,6 +100,12 @@ jobs:
           python3 tools/build_sdk.py build --config full --variant ${{ matrix.variant }} \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
+
+      - name: Observe long-stream process memory
+        if: matrix.variant == 'release' && matrix.slug == 'make'
+        timeout-minutes: 10
+        run: |
+          "$RUNNER_TEMP/build/full-release/ooa_stream_lifetime_tests" tests/c_api_room.ec3 8192
 
       # The comparison table of the IAMF/OAR pipeline test (OAR against the
       # library's libear renderer for the same IAMF scenes), for the record.
