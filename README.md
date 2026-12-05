@@ -8,7 +8,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 
 可选 ADM/BW64 组件通过实验性 C++ SDK 读取点对象与 DirectSpeakers 场景，交付逐源 PCM、轨道身份和精确时间，再由通用 renderer 生成目标 PCM。具体字段和读取合同见 [ADM/BW64](docs/formats/adm-bw64.md)。
 
-可选 IAMF/OAR 组件读取 IAMF v2 原始 OBU 中的 48 kHz LPCM，交付所选 mix presentation 各元素的渲染前 PCM、身份与按子块精确时间的位置和增益，并经 OAR 渲染到 2–12 路扬声器或双耳；完整配置的 `ooa` CLI 可列出原始 IAMF 文件的 mix presentation 并选择其一渲染。范围与依赖评估见 [IAMF 与 OAR](docs/formats/iamf-oar.md)。
+可选 IAMF/OAR 组件读取原始 IAMF v2 OBU 序列以及普通或分片 MP4 中的 IAMF 轨，解码 48 kHz LPCM 与 Opus。组件交付所选 mix presentation 的渲染前元素 PCM、信号身份及子块位置和增益，可经 OAR 渲染到立体声、5.1、7.1、5.1.4、7.1.4、9.1.6 或双耳。完整配置的 `ooa` CLI 支持列出和选择两类输入中的 mix presentation。输入边界和依赖见 [IAMF 与 OAR](docs/formats/iamf-oar.md)。
 
 ## 研发范围
 
@@ -54,16 +54,16 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | ISF | 来源/目标身份明确的有符号矩阵、拥有型 setup 和混合场景；[数据与验证](docs/formats/isf.md) |
 | 原生房间 renderer | ROOM/SCREEN、三轴尺寸、divergence、zone、snap、源床、真实增益历史与多声道 PCM；默认 [S420/S448 v2](docs/rendering-oamd.md)，可选 [OOA room v1](docs/rendering-ooa-room.md) 提供床/动态 balance 与 ISF 整环恒定增益；C/C++ 可显式选择 [ISF reference v1](docs/rendering-isf-reference.md) 的角向控制工程近似 |
 | 原生 JOC 场景 | 已定界载荷关联、逻辑信号/元素身份、拥有型原生属性及精确事件时间 |
-| 可选场景 renderer | 已绑定物理点对象、ADM polar 增益 ramp、具名床身份与播放参考、真实目标 PCM |
+| 可选场景 renderer | 已绑定物理点对象、ADM polar 增益 ramp、具名床身份与播放参考；7.1.4 和 9.1.6 可输出按身份直送的具名床，ADM 点对象使用其独立的目标集合 |
 | 可选 ADM/BW64 | 整数 PCM 与 AXML/CHNA、节目选择、唯一 pack 分配、分数采样时间线、分块和 seek；独立实验性 C++ SDK |
-| 可选 IAMF/OAR | IAMF v2 LPCM 元素的渲染前 PCM、元素与信号身份、精确子块时间的位置与增益、场景帧绑定；OAR 扬声器与双耳渲染；独立实验性 C++ SDK |
-| 扬声器几何 | 物理坐标换算、2/6/8/10 通道布局，以及原生 C/C++ 的 7.1.4 十二通道目标；按扬声器身份与几何建立通道排列 |
+| 可选 IAMF/OAR | 独立实验性 C++ SDK；符合[绑定条件](docs/formats/iamf-oar.md#适配器)的极坐标对象与 mono/stereo 声道元素可进入通用场景帧。IAMF 场景元素的系数 PCM 可直接交由 OAR 渲染，通用 HOA 场景绑定尚待实现 |
+| 扬声器几何 | 物理坐标换算和具名通道排列；原生 JOC 扬声器目标覆盖 2、6、8、10、12、16 路。9.1.6 支持床、动态对象和 LFE，ISF 在该目标返回 `missing_isf_matrix` |
 | 可选 FFmpeg 后端 | 固定源码构建、所选节目至多八个 dependent 与 16 个具名基础 PCM 声道、skip/aux 语法边界导出和元数据事务 |
 | 解码会话与 C API | E-AC-3 独立节目 ID 0…7 选择、配置确认、输入背压、EOF 与 reset、独立持有帧、原生及有效属性视图；按实际构建查询模块能力 |
-| 文件 CLI | 本地文件检查、容器选轨、首个完整 AU 的节目目录与轨内节目选择、基础/对象 PCM 导出、六种原生目标布局及通用场景的顶前 5.1.2 渲染，配套 JSONL 时间/语义报告 |
+| 文件 CLI | 本地文件检查、容器选轨、节目选择、PCM 导出及 JSONL 时间/语义报告；E-AC-3/JOC 提供八种原生目标和通用场景的顶前 5.1.2 渲染，IAMF 提供 OAR 扬声器与双耳渲染 |
 | 语料清单工具 | 来源和使用条件记录、文件大小与 SHA-256 校验 |
 
-C++ 接口处于实验阶段。ADM 套件安装其明确列出的公共头文件及 `libooa_adm`，消费方使用匹配的 C++ 工具链并随套件重新构建。其余内部 C++ 接口继续随实现演进。CMake 的 `ooa` 静态目标用于核心开发；`ooa_shared` 生成宿主使用的 `libooa`，可选 `ooa_cli` 生成命令行 `ooa`。C 头文件位于 `include/ooa/ooa.h`，当前函数表仍处于预发布验证阶段。EMDF 解析成功表示字段及边界有效，保护算法状态单独报告。对象绑定、完整原生属性渲染及其他 JOC 语义组合继续独立验收。
+C++ 接口处于实验阶段。ADM 和 IAMF 套件各自安装其公共头文件与库，消费方使用匹配的 C++ 工具链并随套件重新构建。内部 C++ 接口继续随实现演进。CMake 的 `ooa` 静态目标用于核心开发，`ooa_shared` 生成宿主使用的 `libooa`，可选 `ooa_cli` 生成命令行 `ooa`。C 头文件位于 `include/ooa/ooa.h`，当前函数表仍处于预发布验证阶段。EMDF 解析成功表示字段及边界有效，保护算法状态单独报告。对象绑定、原生属性渲染及其他 JOC 语义组合各自按支持范围验收。
 
 ## 构建与测试
 

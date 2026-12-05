@@ -1,6 +1,6 @@
 # OpenObjectAudio 交付路线图
 
-文档版本：0.3 · 核对日期：2026-11-29
+文档版本：0.3 · 核对日期：2026-12-05
 
 路线图以可测结果划分阶段。每个阶段交付代码、可复现测试、能力清单和公开文档；阶段通过仅覆盖其明确列出的 profile 与行为。架构及公共接口见 [ARCHITECTURE.md](ARCHITECTURE.md) 和 [API_DESIGN.md](API_DESIGN.md)，证据层级见 [VALIDATION.md](VALIDATION.md)。
 
@@ -15,10 +15,10 @@ flowchart TD
     M2 --> M4
     M4 --> M5[M5 libooa 与 CLI 的有限范围预览]
     M5 --> M6[M6 C ABI 1 与首个稳定 profile]
-    M6 --> A[逐个新格式适配器]
+    M6 --> A[逐个新格式稳定交付]
 ```
 
-M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要真实绑定证据和 M2 的 renderer。新格式可以先开展规范与依赖调查，生产支持依照同样门槛逐项进入。
+M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要真实绑定证据和 M2 的 renderer。ADM/BW64 与 IAMF/OAR 已有独立的实验性 C++ SDK，各格式的稳定交付分别验收。
 
 ## 2. 当前基线
 
@@ -33,12 +33,13 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 | OAMD | 原生解析与行为验证 | 节目、槽位、属性来源、时间及原始元素；语法歧义具有显式诊断 |
 | 原生房间 renderer | 默认 S420/S448 v2 与显式 OOA room v1、OOA ISF reference v1 | 共享空间端点和增益过渡。room v1 提供床、动态点的 warp、balance、封顶 trim 与 ISF 整环恒定 trim。ISF reference v1 以固定 5.1.4 参考矩阵实现 ISF 角向控制的工程近似。标准兼容、商业参考和自定义扬声器阵列各有独立验收范围。见[支持矩阵](SUPPORT.md#原生渲染算法) |
 | semantic binding | 原生适配器已实现并验证 | 载体关联、slot/信号、时间和覆盖区间；时间前驱下的有效端点已实现；通用场景转换继续推进 |
-| ADM/BW64 | 实验性 C++ 读取与渲染链路 | 点对象、块内固定 DirectSpeakers、programme、CHNA/pack 关联、精确时间及 seek；更多属性和制作 profile 继续独立验收 |
+| ADM/BW64 | 实验性 C++ 读取与渲染链路 | 点对象、块内固定 ADM DirectSpeakers、programme、CHNA/pack 关联、精确时间及 seek。7.1.4 和 9.1.6 的点对象返回 `unsupported_object_layout`，ADM DirectSpeakers 返回 `unsupported_adm_direct_speaker` |
+| IAMF/OAR | 实验性 C++ SDK 与完整配置 CLI | 原始 OBU、普通和分片 MP4 中的 IAMF 轨，48 kHz LPCM 与 Opus；mix presentation 选择、渲染前元素 PCM、子块位置和增益。OAR 提供六种扬声器布局（含 9.1.6）与双耳输出。场景元素可经 OAR 渲染，通用 HOA 场景绑定待实现 |
 | C ABI / `ooa` CLI | 0.2.0 / ABI 1.2 开发预览 | 函数表、会话、原生视图、文件解复用与导出已实现；支持矩阵及稳定宿主验收继续推进 |
 
 当前载体、节目、算法与布局边界集中记录在[支持矩阵](SUPPORT.md)。所有构建/测试结果以对应版本的命令输出为准；稳定发布按 M6 的各项门槛验收。
 
-原生 C/C++ 渲染目标已扩展至 7.1.4 的 12 路具名输出。三个原生算法共用其侧、后及四个高度端点，ISF 使用对应 `704` 矩阵。工具入口、通用场景对象布局和硬件输出分别按各自支持范围验收。
+JOC 原生 C/C++ 和 CLI 支持 7.1.4 的 12 路及 9.1.6 的 16 路具名输出。7.1.4 的 ISF 使用 `704` 矩阵。9.1.6 支持床、动态对象及 LFE，ISF 返回 `missing_isf_matrix`。布局几何与路由见[原生渲染合同](rendering-oamd.md#916-目标)。
 
 ## 3. M0：架构和证据基线
 
@@ -86,7 +87,7 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 
 **产物**：不可变 SceneFrame、已验证信号绑定、起点状态及帧内更新、typed coordinates、显式 SpeakerLayout、工作线程 renderer、合成场景创建入口。
 
-固定 libear 与通用 renderer 已验证单位距离、零 extent/diffuse 的 polar 点对象及 ADM 扬声器增益渐变。分数采样端点保留源相位，DirectSpeakers 消费标签、common pack、极坐标范围和频率元数据。标准目标与自定义顶侧目标采用各自明确的参考路径，见[渲染合同](rendering.md)。ADM/BW64 读取链进一步验证真实文件、源身份、分块与 seek；更多属性和实时执行资格按独立范围推进。
+固定 libear 与通用 renderer 已验证单位距离、零 extent/diffuse 的 polar 点对象及 ADM 扬声器增益渐变。分数采样端点保留源相位，`AdmDirectSpeaker` 消费标签、common pack、极坐标范围和频率元数据。通用 `DirectSpeakers` 床按身份直送，可用于 7.1.4 和 9.1.6。标准目标与自定义顶侧目标采用各自明确的参考路径，见[渲染合同](rendering.md)。ADM/BW64 读取链进一步验证真实文件、源身份、分块与 seek；更多属性和实时执行资格按独立范围推进。
 
 **验收**：
 
@@ -191,9 +192,9 @@ CLI 子命令按实际实现逐项提供：
 | --- | --- | --- |
 | P0 | ADM/BW64 | 具名点对象/DirectSpeakers profile、独立 C++ 读取组件；实际 TrackUID/PCM 绑定、programme、精确 block 时序、分块/seek、独立渲染与安装消费 |
 | P0 | 既有格式和接口 | 新依赖组合下保留 JOC 原生 profile、旧 C ABI 和独立宿主行为 |
-| P1.1 | IAMF 与 OAR | 渲染前的元素信号与参数、mix presentation、trim/gain；具名对象子集和独立 OAR 输出。格式范围、提取接点与固定依赖见[格式范围记录](formats/iamf-oar.md)；48 kHz LPCM 子集的适配器与 OAR 扬声器渲染已实现 |
-| P1.2 | 耳机渲染 | HRTF/BRIR 数据与坐标、真实两耳响应、延迟/尾部及具名输出 profile。OAR 双耳输出已实现，嵌入滤波器的测量来源数据集尚未公开 |
-| P1.3 | HOA | 由实际适配器交付的系数，首先验证一阶 ACN/SN3D 的身份、极性、旋转和输出 |
+| P1.1 | IAMF 与 OAR | 已交付的输入、编码和渲染范围见[格式合同](formats/iamf-oar.md)。公共宿主消费按 presentation 选择、源 PCM 与参数、trim、seek 和排空逐项验收 |
+| P1.2 | 耳机渲染 | OAR 已提供 48 kHz 双耳输出，块长为 32–16384 样本，位置每块更新一次。嵌入滤波器的测量来源数据集尚未公开。其他双耳 profile 分别验收滤波数据、坐标、两耳响应、延迟和尾部 |
+| P1.3 | 通用 HOA 场景绑定 | IAMF 场景元素已有原生 OAR 路径。通用场景接口从一阶 ACN/SN3D 开始，验收系数身份、极性、归一化、旋转和输出 |
 | P2 | S-ADM | 元数据帧与独立 PCM 同步、状态保持和重同步，逐项增加运输范围 |
 | P2 | TrueHD 对象音频 | presentation 与真实对象信号、OAMD/ISF、随机访问、时钟和语义绑定 |
 | P2 | MPEG-H、DTS:X | 具体 transport/profile 的渲染前接口、可用参考、交互/重构工具和分发资格 |
