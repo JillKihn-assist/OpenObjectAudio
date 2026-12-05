@@ -181,6 +181,7 @@ class Table(C.Structure):
 
 
 REQUIRED = [name for name, signature, minor in TABLE if signature and minor <= ABI_MINOR]
+MINORS = {name: minor for name, _, minor in TABLE}
 
 
 def unsigned(name: str, value, bits: int) -> int:
@@ -331,6 +332,19 @@ class Library:
             raise Error(name, -10)
         return entry(*args)
 
+    def call_typed(self, name: str, signature, *args):
+        """Calls a table entry with the given (restype, *argtypes); abi_mismatch when
+        the loaded library predates the entry."""
+        entry = self._calls.get(name)
+        if entry is None:
+            field = getattr(Table, name)
+            pointer = getattr(self._table, name)
+            if self.abi[1] < MINORS[name] or self._table.written_size < field.offset + field.size or not pointer:
+                raise Error(name, -10)
+            restype, *argtypes = signature
+            entry = self._calls[name] = C.CFUNCTYPE(restype, *argtypes)(pointer)
+        return entry(*args)
+
     def _query(self, feature: int, profile: int | None = None) -> CapabilityInfo:
         query, info = sized(CapabilityQuery), sized(CapabilityInfo)
         query.feature = feature
@@ -371,6 +385,11 @@ class Library:
 
     def decoder(self, *, programme: int = 0, input_mode: str = "byte_stream", epoch: int = 1) -> "Decoder":
         return Decoder(self, programme=programme, input_mode=input_mode, epoch=epoch)
+
+    def iamf_reader(self, *, presentation: int | None = None, epoch: int = 0, start_sample: int = 0):
+        """A reader of raw IAMF bytes (ABI 1.3). See ooa.iamf.IamfReader."""
+        from .iamf import IamfReader
+        return IamfReader(self, presentation=presentation, epoch=epoch, start_sample=start_sample)
 
     def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0):
         """Opens an ADM/BW64 source (a path, a bytes-like object or a seekable binary

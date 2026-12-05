@@ -216,3 +216,52 @@ def copy_frame(library, frame) -> SceneFrame:
     return SceneFrame(info.epoch, info.sample_rate, info.start_sample, info.sample_count,
                       (valid.begin if valid.begin_known else None, valid.end if valid.end_known else None),
                       tuple(ids), tuple(planes), tuple(elements), tuple(updates))
+
+
+class NativeFrame:
+    """One reference to a libooa frame, kept until release().
+
+    Renderers consume native frames. copy() returns a SceneFrame that Python
+    owns; the native frame's own views are valid only while it is held.
+    """
+
+    def __init__(self, library, handle):
+        self.library = library
+        self._handle = handle  # The reference handed over by the delivering call.
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+    def __del__(self):
+        try:
+            self.release()
+        except Exception:
+            pass
+
+    @property
+    def released(self) -> bool:
+        return not self._handle
+
+    def handle(self):
+        """The borrowed ooa_frame pointer, for calls into libooa."""
+        if not self._handle:
+            from . import ClosedError
+            raise ClosedError("frame is released")
+        return self._handle
+
+    def release(self) -> None:
+        """Drops this reference; copies made earlier stay valid."""
+        if self._handle:
+            handle, self._handle = self._handle, None
+            self.library.call("frame_release", handle)
+
+    def info(self) -> FrameInfoStruct:
+        info = sized(FrameInfoStruct)
+        _check("frame_info", self.library.call("frame_info", self.handle(), C.addressof(info)))
+        return info
+
+    def copy(self) -> SceneFrame:
+        return copy_frame(self.library, self.handle())
