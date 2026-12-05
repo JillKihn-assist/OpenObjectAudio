@@ -22,6 +22,7 @@ import tempfile
 import time
 
 import build_ffmpeg_backend
+from build_libear import cmake_cache
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = 2
@@ -587,13 +588,22 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     token = secrets.token_hex(4)
     staging = install_root / f".{name}.staging-{token}"
     relocated = install_root / f".{name} relocated-{token}"
+    iamf_c_scratch = build_dir / f"installed-iamf-c-consumer-{token}"
     scratch = [build_dir / f"installed-consumer-{token}", build_dir / f"installed-adm-consumer-{token}",
-               build_dir / f"adm-fixtures-{token}", build_dir / f"installed-iamf-consumer-{token}"]
+               build_dir / f"adm-fixtures-{token}", build_dir / f"installed-iamf-consumer-{token}", iamf_c_scratch]
     consumers = []
 
-    def consume(source: str, tree: Path, *definitions: str) -> None:
+    def consume(source: str, tree: Path, package: str, *definitions: str) -> None:
+        directory = package_dirs.get(package)
+        if directory is None:
+            raise BuildError(f"{package} package config missing from {relocated}")
+        package_dir = f"{package}_DIR"
         run(["cmake", "-S", str(ROOT / source), "-B", str(tree), f"-DCMAKE_BUILD_TYPE={build_type}",
-             f"-DCMAKE_PREFIX_PATH={relocated}", *definitions], log, env=env)
+             f"-DCMAKE_PREFIX_PATH={relocated}", f"-D{package_dir}:PATH={directory}", *definitions], log, env=env)
+        # CMake can fall back to another SDK when the requested version rejects this config.
+        resolved = cmake_cache(tree).get(package_dir)
+        if not resolved or Path(resolved).resolve() != directory.resolve():
+            raise BuildError(f"{source} resolved {package_dir} to {resolved!r}, expected {directory}")
         run(["cmake", "--build", str(tree), "--config", build_type, "--parallel", str(args.jobs)], log, env=env)
         run(["ctest", "--test-dir", str(tree), "-C", build_type, "--output-on-failure"], log, env=env)
         consumers.append(source)
@@ -601,14 +611,23 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     try:
         run(["cmake", "--install", str(build_dir), "--config", build_type, "--prefix", str(staging)], log, env=env)
         staging.rename(relocated)
+        package_dirs = {config.stem.removesuffix("Config"): config.parent
+                        for config in relocated.rglob("OpenObjectAudio*Config.cmake") if config.is_file()}
         fixture = built_program(build_dir, "ooa_cli_fixture", build_type)
-        consume("tests/installed", scratch[0], f"-DOOA_TEST_FIXTURE={fixture or ''}")
+        consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}")
         adm_writer = built_program(build_dir, "ooa_adm_reader_tests", build_type)
-        if adm_writer and any(relocated.glob("lib*/cmake/OpenObjectAudioAdm")):
+        if adm_writer and "OpenObjectAudioAdm" in package_dirs:
             run([str(adm_writer), "--write-fixtures", str(scratch[2])], log, env=env)
-            consume("tests/installed_adm", scratch[1], f"-DOOA_ADM_FIXTURE_DIR={scratch[2]}")
-        if any(relocated.glob("lib*/cmake/OpenObjectAudioIamf")):
-            consume("tests/installed_iamf", scratch[3])
+            consume("tests/installed_adm", scratch[1], "OpenObjectAudioAdm", f"-DOOA_ADM_FIXTURE_DIR={scratch[2]}")
+        if "OpenObjectAudioIamf" in package_dirs:
+            consume("tests/installed_iamf", scratch[3], "OpenObjectAudioIamf")
+        iamf_writer = built_program(build_dir, "ooa_iamf_c_api_fixture", build_type)
+        if iamf_writer:
+            iamf_c_scratch.mkdir()
+            full, seek, masked = (iamf_c_scratch / f"{kind}.iamf" for kind in ("full", "seek", "masked"))
+            run([str(iamf_writer), str(full), str(seek), str(masked)], log, env=env)
+            consume("tests/installed_iamf_c", iamf_c_scratch / "build", "OpenObjectAudio",
+                    f"-DOOA_IAMF_FIXTURE={full}", f"-DOOA_IAMF_SEEK_FIXTURE={seek}", f"-DOOA_IAMF_MASKED_FIXTURE={masked}")
         previous = install_root / f".{name}.previous-{token}"
         if final.exists():
             final.rename(previous)

@@ -389,6 +389,10 @@ void test_refused_frame_leaves_no_trace() {
     CHECK(r->render(uncovered, out) == OarStatus::unsupported);
     CHECK(r->render(short_plane, out) == OarStatus::invalid_argument);
     CHECK(render(*r, frames) == clean);
+    CHECK(r->diagnostic().status == OarStatus::ok && !r->diagnostic().element_id && r->diagnostic().message.empty());
+    CHECK(r->render(uncovered, out) == OarStatus::unsupported);
+    CHECK(r->reset() == OarStatus::ok);
+    CHECK(r->diagnostic().status == OarStatus::ok && !r->diagnostic().element_id && r->diagnostic().message.empty());
 }
 
 void test_reset_and_drain() {

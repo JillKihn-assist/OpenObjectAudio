@@ -50,6 +50,7 @@ struct IamfReader::State {
     bool configured{}, finished{}, failed{};
     std::vector<std::uint8_t> buffer;
     std::uint64_t consumed{};        // Stream bytes handed to libiamf.
+    std::size_t stream_count{}, remaining_streams{}; // Physical TU includes unselected audio substreams.
     std::uint64_t unit_offset{};     // First byte of the unit being decoded.
     bool unit_delivered{};           // libiamf delivered a unit during the current call.
     std::uint64_t units{};
@@ -63,7 +64,7 @@ struct IamfReader::State {
     // Subblocks of each parameter, keyed by parameter ID, and the sample where
     // the last delivered parameter block ends.
     struct Timeline {
-        std::int64_t end_sample{};
+        std::int64_t end_sample{std::numeric_limits<std::int64_t>::min()};
         std::vector<IamfSubblock> subblocks;
     };
     std::map<std::uint32_t, Timeline> timelines;
@@ -175,9 +176,6 @@ struct IamfReader::State {
         result.type = parameter_type(observed.parameter_type);
         result.defaulted = observed.defaulted != 0;
         if (!result.rate || !sample_rate) return result;
-        const auto samples = [&](std::uint64_t ticks) {
-            return static_cast<std::int64_t>(scale(ticks, sample_rate, result.rate).first);
-        };
         const auto end = first + count;
         auto convert = [&](const IAMF_ObservedSubblock& s) {
             IamfSubblock out;
@@ -211,12 +209,23 @@ struct IamfReader::State {
                 s.block_start_sample = block;
                 s.begin_tick = ticks;
                 s.duration_ticks = observed.subblocks[i].duration;
-                s.begin_sample = block + samples(ticks);
+                s.begin_sample = i ? timeline.end_sample : block;
                 ticks += s.duration_ticks;
-                s.end_sample = block + samples(ticks);
+                const auto whole = ticks / result.rate;
+                const auto part = (ticks % result.rate) * sample_rate / result.rate;
+                constexpr auto max_sample = std::numeric_limits<std::int64_t>::max();
+                if (whole > (std::uint64_t(max_sample) - part) / sample_rate) {
+                    observer_fail(IamfStage::element, IamfStatus::resource_limit, "parameter duration exceeds sample clock");
+                    return result;
+                }
+                const auto offset = static_cast<std::int64_t>(whole * sample_rate + part);
+                if (block > max_sample - offset) {
+                    observer_fail(IamfStage::element, IamfStatus::resource_limit, "parameter end exceeds sample clock");
+                    return result;
+                }
+                timeline.end_sample = s.end_sample = block + offset;
                 timeline.subblocks.push_back(s);
             }
-            timeline.end_sample = block + samples(ticks);
         }
         // A subblock shorter than a sample applies to no sample.
         for (const auto& s : timeline.subblocks)
@@ -249,14 +258,21 @@ struct IamfReader::State {
             plane.samples.assign(first, first + f.frames);
             out.planes.push_back(std::move(plane));
         }
+        if (f.second_skip > f.frames || f.second_padding > f.frames - f.second_skip)
+            return observer_fail(IamfStage::element, IamfStatus::invalid_data, "parameter window exceeds frame", info->id);
+        if (next_sample > std::numeric_limits<std::int64_t>::max() - f.frames)
+            return observer_fail(IamfStage::element, IamfStatus::resource_limit, "frame end exceeds sample clock", info->id);
         const auto start = next_sample + f.second_skip;
-        const auto span = f.frames - std::min(f.frames, f.second_skip + f.second_padding);
+        const auto span = f.frames - f.second_skip - f.second_padding;
         out.mix_gain = parameter(f.mix_gain, start, span, info->sample_rate);
         if (info->position_parameter_id) out.position = parameter(f.position, start, span, info->sample_rate);
         pending.elements.push_back(std::move(out));
     }
 
     void on_presentation_frame(std::span<const IAMF_ObservedParameter> gains, std::uint32_t frames) {
+        if (observer_failure) return;
+        if (next_sample > std::numeric_limits<std::int64_t>::max() - frames)
+            return observer_fail(IamfStage::element, IamfStatus::resource_limit, "unit end exceeds sample clock");
         IamfFrame frame = std::move(pending);
         pending = {};
         frame.unit = units++;
@@ -388,13 +404,15 @@ struct IamfReader::State {
         if (const auto refusal = presentation_precheck(descriptors, id))
             return fail(refusal->stage, refusal->status, consumed, refusal->message, 0, refusal->element_id);
         IAMF_decoder_set_mix_presentation_id(decoder, id);
-        for (const auto& e : descriptors.elements)
+        for (const auto& e : descriptors.elements) {
             substreams[e.id] = std::vector<std::uint64_t>(e.substreams.begin(), e.substreams.end());
+            stream_count += e.substreams.size();
+        }
         return IamfStatus::ok;
     }
 
     // Length of the leading complete OBUs, after checking their framing.
-    IamfStatus complete_prefix(std::size_t& length) {
+    IamfStatus complete_prefix(std::size_t& length, bool one_audio) {
         length = 0;
         while (length < buffer.size()) {
             Obu obu;
@@ -420,6 +438,7 @@ struct IamfReader::State {
                 recorded_until = consumed + length + obu.size();
             }
             length += obu.size();
+            if (one_audio && audio_frame(obu.type)) break;
         }
         return IamfStatus::ok;
     }
@@ -433,11 +452,21 @@ struct IamfReader::State {
     // Records the audio frames libiamf took in [begin, end) of the buffer that
     // belong to the selected presentation: a temporal unit not yet completed.
     void note_taken(std::size_t begin, std::size_t end) {
+        const auto first = begin;
         while (begin < end) {
             Obu obu;
             const auto span = std::span(buffer).subspan(begin, end - begin);
             if (frame_obu(span, obu) != Framing::complete) return;
+            // Under IAMF profile rules (section 4), all substreams share a
+            // clock and frame count. A physical TU ends after its last audio
+            // frame, including audio for presentations the decoder skipped.
+            // Redundant descriptors can appear between units (section 5.1).
+            if (obu.type == obu_temporal_delimiter || (!remaining_streams && !(obu.flags & 4) && !descriptor(obu.type))) {
+                unit_offset = consumed + (begin - first);
+                remaining_streams = stream_count;
+            }
             if (audio_frame(obu.type)) {
+                if (remaining_streams && !(obu.flags & 4)) --remaining_streams;
                 std::optional<std::uint64_t> id;
                 if (obu.type == obu_audio_frame) {
                     std::size_t i = obu.body;
@@ -478,9 +507,9 @@ struct IamfReader::State {
         return IamfStatus::ok;
     }
 
-    IamfStatus run(bool at_end) {
+    IamfStatus run(bool at_end, bool one_audio = false) {
         std::size_t length = 0;
-        if (const auto status = complete_prefix(length); status != IamfStatus::ok) return status;
+        if (const auto status = complete_prefix(length, one_audio); status != IamfStatus::ok) return status;
         std::size_t used = 0;
         // libiamf configures once every descriptor is known and the selected presentation is decodable.
         if (!selected && (descriptors_done || at_end)) {
@@ -517,18 +546,22 @@ struct IamfReader::State {
             if (!taken) break;
             // libiamf stops parsing right after the OBU that completes a unit.
             note_taken(used, used + taken);
+            if (unit_delivered) {
+                auto& frame = ready.back();
+                frame.source_byte_offset = unit_offset;
+                if (frame.binding_error) frame.binding_error->byte_offset = unit_offset;
+            }
             used += taken;
             consumed += taken;
             // A unit is complete when libiamf delivers it, also one trimmed whole that yields no samples.
             if (result > 0 || unit_delivered) {
                 unit_delivered = false;
-                unit_offset = consumed;
                 unit_open = false;
                 unit_substreams.clear();
             }
         }
         buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(used));
-        if (buffer.size() > config.max_buffered_bytes)
+        if ((!one_audio || !used) && buffer.size() > config.max_buffered_bytes)
             return fail(IamfStage::obu, IamfStatus::resource_limit, consumed, "incomplete OBU beyond the buffer limit");
         if (at_end) {
             // Complete descriptors that libiamf still does not configure: its IA
@@ -563,6 +596,35 @@ IamfStatus IamfReader::push(std::span<const std::uint8_t> bytes) {
     const auto status = s.run(false);
     if (status != IamfStatus::ok) return status;
     return s.ready.empty() ? IamfStatus::need_input : IamfStatus::ok;
+}
+
+IamfStatus IamfReader::push_until_frame(std::span<const std::uint8_t> bytes, std::size_t& accepted) {
+    auto& s = *state_;
+    accepted = 0;
+    if (!s.decoder) return s.fail(IamfStage::obu, IamfStatus::resource_limit, s.consumed, "libiamf decoder unavailable");
+    if (s.failed || s.finished) return IamfStatus::invalid_state;
+    if (!s.ready.empty()) return IamfStatus::ok;
+    while (!bytes.empty()) {
+        // Stage a short contiguous read for libiamf. Only bytes through the
+        // first delivered unit become accepted; the caller owns the suffix.
+        const auto piece = bytes.first(std::min<std::size_t>(bytes.size(), 64u << 10));
+        s.buffer.insert(s.buffer.end(), piece.begin(), piece.end());
+        accepted += piece.size();
+        for (;;) {
+            const auto previous = s.consumed;
+            const auto result = s.run(false, true);
+            if (result != IamfStatus::ok) return result;
+            if (!s.ready.empty()) {
+                const auto suffix = std::min(piece.size(), s.buffer.size());
+                s.buffer.resize(s.buffer.size() - suffix);
+                accepted -= suffix;
+                return IamfStatus::ok;
+            }
+            if (s.buffer.empty() || s.consumed == previous) break;
+        }
+        bytes = bytes.subspan(piece.size());
+    }
+    return IamfStatus::need_input;
 }
 
 IamfStatus IamfReader::finish() {

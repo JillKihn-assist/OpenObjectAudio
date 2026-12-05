@@ -35,6 +35,12 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         result.supported = 1;
         break;
+    case OOA_CAP_IAMF_DECODE:
+    case OOA_CAP_OAR_RENDER:
+#ifdef OOA_HAVE_IAMF
+        result.supported = 1;
+#endif
+        break;
     case OOA_CAP_OAMD_RENDER:
         if (q.native_profile_known) {
             result.native_render_profile_known = 1;
@@ -50,7 +56,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_REALTIME)
+        if (q.feature > OOA_CAP_OAR_RENDER)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);
@@ -101,7 +107,23 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          frame_control,
                          frame_gain,
                          renderer_speaker,
-                         access_unit_probe};
+                         access_unit_probe,
+                         iamf_presentations,
+                         iamf_reader_create,
+                         iamf_reader_destroy,
+                         iamf_reader_push,
+                         iamf_reader_receive,
+                         iamf_reader_finish,
+                         iamf_reader_reset,
+                         iamf_reader_diagnostic,
+                         iamf_frame,
+                         iamf_element,
+                         iamf_parameter,
+                         iamf_subblock,
+                         oar_create,
+                         oar_info,
+                         oar_channel,
+                         renderer_drain_audio};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

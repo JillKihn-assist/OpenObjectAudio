@@ -10,6 +10,7 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <numbers>
@@ -156,6 +157,7 @@ struct OarRenderer::State {
     }
 
     OarStatus build() {
+        diagnostic = {};
         destroy();
         groups.clear();
         drained = broken = false;
@@ -339,6 +341,7 @@ struct OarRenderer::State {
     OarStatus usable() {
         if (!oar || broken) return fail(OarStatus::invalid_state, "renderer failed; reset() it");
         if (drained) return fail(OarStatus::invalid_state, "renderer drained; reset() it");
+        diagnostic = {};
         return OarStatus::ok;
     }
 };
@@ -403,6 +406,10 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
         frame.elements.size() != s.elements.size())
         return s.fail(OarStatus::invalid_argument, "frame does not match the renderer configuration");
     const auto first = frame.info.start_sample;
+    const auto begin = frame.info.codec_valid.begin.value_or(0);
+    const auto end = frame.info.codec_valid.end.value_or(n);
+    if (end > n || begin > end || first > std::numeric_limits<std::int64_t>::max() - n)
+        return s.fail(OarStatus::invalid_argument, "frame sample range");
 
     // Everything that can refuse the frame is checked before liboar sees any of it.
     struct Prepared {
@@ -460,8 +467,15 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
             if (r != ck_oar_ok) return s.fail_backend("element metadata", r, p.info->id);
         }
         s.input.resize(std::size_t(n) * p.info->channels);
-        for (std::size_t c = 0; c < p.info->channels; ++c)
-            std::ranges::copy(p.frame->planes[c].samples, s.input.begin() + std::ptrdiff_t(c * n));
+        for (std::size_t c = 0; c < p.info->channels; ++c) {
+            // Exclude codec padding before any binaural filter can spread its
+            // signal into a later valid sample. The source planes stay intact.
+            auto* dst = s.input.data() + c * n;
+            const auto& src = p.frame->planes[c].samples;
+            std::fill_n(dst, begin, 0.0f);
+            std::copy(src.begin() + begin, src.begin() + end, dst + begin);
+            std::fill(dst + end, dst + n, 0.0f);
+        }
         if (const auto r = s.feed(*p.info, s.input.data()); r != OarStatus::ok) return r;
     }
     for (auto& [group, metadata] : group_gains)

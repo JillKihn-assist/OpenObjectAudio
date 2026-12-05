@@ -221,6 +221,9 @@ public:
     IamfReader& operator=(const IamfReader&) = delete;
 
     [[nodiscard]] OOA_CPP_PUBLIC IamfStatus push(std::span<const std::uint8_t> bytes);
+    // Accept a prefix of bytes up to one ready frame; pop it before retrying
+    // the remainder. An already queued frame returns ok with consumed = 0.
+    [[nodiscard]] OOA_CPP_PUBLIC IamfStatus push_until_frame(std::span<const std::uint8_t> bytes, std::size_t& consumed);
     [[nodiscard]] OOA_CPP_PUBLIC IamfStatus finish();
     [[nodiscard]] OOA_CPP_PUBLIC std::optional<IamfFrame> pop();
     OOA_CPP_PUBLIC void reset();

@@ -166,7 +166,23 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(renderer_destroy), OOA_FIELD_END(renderer_process), OOA_FIELD_END(renderer_drain),
     OOA_FIELD_END(renderer_reset), OOA_FIELD_END(renderer_diagnostic), OOA_FIELD_END(frame_source),
     OOA_FIELD_END(frame_issue), OOA_FIELD_END(frame_control), OOA_FIELD_END(frame_gain),
-    OOA_FIELD_END(renderer_speaker), OOA_FIELD_END(access_unit_probe))
+    OOA_FIELD_END(renderer_speaker), OOA_FIELD_END(access_unit_probe),
+    OOA_FIELD_END(iamf_presentations),
+    OOA_FIELD_END(iamf_reader_create),
+    OOA_FIELD_END(iamf_reader_destroy),
+    OOA_FIELD_END(iamf_reader_push),
+    OOA_FIELD_END(iamf_reader_receive),
+    OOA_FIELD_END(iamf_reader_finish),
+    OOA_FIELD_END(iamf_reader_reset),
+    OOA_FIELD_END(iamf_reader_diagnostic),
+    OOA_FIELD_END(iamf_frame),
+    OOA_FIELD_END(iamf_element),
+    OOA_FIELD_END(iamf_parameter),
+    OOA_FIELD_END(iamf_subblock),
+    OOA_FIELD_END(oar_create),
+    OOA_FIELD_END(oar_info),
+    OOA_FIELD_END(oar_channel),
+    OOA_FIELD_END(renderer_drain_audio))
 OOA_LAYOUT(ooa_probe_input,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(bytes), OOA_FIELD_END(byte_count),
     OOA_FIELD_END(at_end), OOA_FIELD_END(reserved))
@@ -175,6 +191,38 @@ OOA_LAYOUT(ooa_access_unit_info,
     OOA_FIELD_END(sample_rate), OOA_FIELD_END(sample_count), OOA_FIELD_END(syncframe_count),
     OOA_FIELD_END(time_groups), OOA_FIELD_END(programme_count), OOA_FIELD_END(dependent_substreams),
     OOA_FIELD_END(programmes), OOA_FIELD_END(error_byte_offset))
+OOA_LAYOUT(ooa_iamf_config,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(presentation_id_known),
+    OOA_FIELD_END(presentation_id), OOA_FIELD_END(epoch), OOA_FIELD_END(start_sample))
+OOA_LAYOUT(ooa_iamf_frame_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(element_count), OOA_FIELD_END(sub_mix_count), OOA_FIELD_END(binding_status),
+    OOA_FIELD_END(binding_message))
+OOA_LAYOUT(ooa_iamf_element_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(element_id), OOA_FIELD_END(type), OOA_FIELD_END(sub_mix),
+    OOA_FIELD_END(first_signal), OOA_FIELD_END(signal_count), OOA_FIELD_END(loudspeaker_layout_known),
+    OOA_FIELD_END(loudspeaker_layout), OOA_FIELD_END(headphones_rendering_mode), OOA_FIELD_END(binaural_filter_profile),
+    OOA_FIELD_END(position_known), OOA_FIELD_END(gain_offset_known), OOA_FIELD_END(gain_offset_db))
+OOA_LAYOUT(ooa_iamf_parameter_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(id), OOA_FIELD_END(rate), OOA_FIELD_END(type),
+    OOA_FIELD_END(defaulted), OOA_FIELD_END(subblock_count))
+OOA_LAYOUT(ooa_iamf_subblock_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(begin_sample), OOA_FIELD_END(end_sample), OOA_FIELD_END(block_start_sample),
+    OOA_FIELD_END(begin_tick), OOA_FIELD_END(duration_ticks), OOA_FIELD_END(animation),
+    OOA_FIELD_END(count), OOA_FIELD_END(values))
+OOA_LAYOUT(ooa_oar_config,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(target),
+    OOA_FIELD_END(position_unit_samples))
+OOA_LAYOUT(ooa_oar_info,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(channel_count), OOA_FIELD_END(delay_samples), OOA_FIELD_END(tail_samples),
+    OOA_FIELD_END(position_update_samples))
+OOA_LAYOUT(ooa_oar_channel_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(name), OOA_FIELD_END(speaker_known), OOA_FIELD_END(speaker))
 #undef OOA_LAYOUT
 #undef OOA_FIELD_END
 template<class T> ooa_status input(const T* src, T& value, uint32_t minimum) {

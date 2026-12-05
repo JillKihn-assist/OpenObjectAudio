@@ -347,6 +347,55 @@ void test_chunking_reset_and_replay() {
     CHECK(reader.push(bytes) == IamfStatus::invalid_state);
 }
 
+void test_offsets_without_delimiters() {
+    Bytes bytes = ia_sequence_header();
+    append(bytes, lpcm_codec_config(1, frame));
+    append(bytes, channel_element(10, 1, {0}, 0, 0));
+    append(bytes, channel_element(20, 1, {1}, 0, 0));
+    append(bytes, mix_presentation_obu(100, 48000, {{10, 30, 0, {}, {}}}, 40));
+    append(bytes, mix_presentation_obu(200, 48000, {{20, 31, 0, {}, {}}}, 41));
+    std::vector<std::size_t> offsets;
+    for (unsigned u = 0; u < frames; ++u) {
+        offsets.push_back(bytes.size());
+        if (u % 2) append(bytes, gain_block(30, {{frame, 0, 0, 0}}));
+        // Both substreams occur once. Each selection finishes first in
+        // some units and has another presentation's audio trailing it.
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto stream = (u + i) % 2;
+            std::vector<std::int16_t> pcm(frame);
+            for (unsigned n = 0; n < frame; ++n) pcm[n] = tone(stream, std::int64_t(u) * frame + n);
+            append(bytes, lpcm_frame(stream, pcm));
+        }
+    }
+    for (unsigned id : {100u, 200u})
+        for (std::size_t chunk : {std::size_t{7}, bytes.size()}) {
+            const auto decoded = decode(bytes, chunk, {.mix_presentation_id = id});
+            CHECK(decoded.size() == offsets.size());
+            for (std::size_t u = 0; u < decoded.size(); ++u)
+                CHECK(decoded[u].source_byte_offset == offsets[u]);
+        }
+}
+
+void test_negative_media_origin() {
+    // A preroll starting two units before media time zero crosses zero
+    // during decoding. Parameter endpoints move by the same exact offset.
+    constexpr std::int64_t origin = -2 * std::int64_t(frame);
+    const auto plain = decode(stream());
+    const auto shifted = decode(stream(), 7, {.start_sample = origin});
+    CHECK(shifted.size() == plain.size());
+    for (std::size_t i = 0; i < plain.size(); ++i) {
+        CHECK(shifted[i].info.start_sample == plain[i].info.start_sample + origin);
+        const auto& before = element(plain[i], object_element_id).position->subblocks;
+        const auto& after = element(shifted[i], object_element_id).position->subblocks;
+        CHECK(after.size() == before.size());
+        for (std::size_t j = 0; j < before.size(); ++j) {
+            CHECK(after[j].begin_sample == before[j].begin_sample + origin);
+            CHECK(after[j].end_sample == before[j].end_sample + origin);
+            CHECK(after[j].block_start_sample == before[j].block_start_sample + origin);
+        }
+    }
+}
+
 // Extension headers sit inside obu_size before the payload; the descriptors
 // behind them read as without them, and libiamf receives the OBUs unchanged.
 void test_obu_extension_headers() {
@@ -772,6 +821,8 @@ int main() {
         test_parameter_times_and_scene_binding();
         test_parameter_clock_conversion();
         test_chunking_reset_and_replay();
+        test_negative_media_origin();
+        test_offsets_without_delimiters();
         test_obu_extension_headers();
         test_sequence_start();
         test_presentations_are_judged_alone();

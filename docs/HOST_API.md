@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.2。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.3。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -26,6 +26,20 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 当前在 macOS arm64 和 Ubuntu 24.04 arm64／GCC 13 验证了完整 Release 构建、C11／ctypes 宿主链接与安装迁移。两个平台的完整构建均包含固定解码、渲染后端与 CLI；具体运行范围见[验证记录](VALIDATION.md)。安装提供共享库、C 头文件、CMake 包及启用时的 `ooa` 命令。安装目录相对于前缀时，可整体迁移安装目录。宿主以 `find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)` 查找，再链接 `OOA::ooa`。发布打包还需收集对应构建的依赖许可、notice 与源码材料。
 
 安装后可通过[独立 SDK 消费测试](../tests/installed/README.md)验证导出的 CMake 包、C11 接口、ctypes 加载及已启用的解码/渲染行为。测试工程直接链接指定安装前缀，也适用于无后端的最小构建。[`tools/build_sdk.py`](SDK_BUILD.md) 把依赖构建、库构建、测试、安装和迁移后的消费测试串成一条可重跑的流程。安装目录另含 [Python 基础解码封装](PYTHON.md)，CMake 包以 `OpenObjectAudio_PYTHON_DIR` 给出其位置。
+
+## IAMF/OAR 的 C 接口
+
+启用 `OOA_IAMF_PREFIX` 和配套的 `OOA_OAR_PREFIX` 后，安装包的 `OOA::ooa` 可在宿主工作线程读取原始 IAMF 描述符与时间单元，并调用 OAR。通过 `query_capability` 分别查询 `OOA_CAP_IAMF_DECODE` 与 `OOA_CAP_OAR_RENDER`。默认核心两项均回报 `supported=0`，创建入口回报 `OOA_UNSUPPORTED`。MP4 轨道提取由现有 IAMF C++ 接口、CLI 或宿主解复用器负责。
+
+1. 对以描述符开头的连续字节调用 `iamf_presentations`。数据 OBU 紧跟描述符时可列出 ID，只有完整描述符前缀时设置 `at_end`。零容量查询返回 `OOA_BUFFER_TOO_SMALL` 和所需数量；再次调用按文件顺序写入 ID。这是码流提供的 presentation 清单，能否解码取决于所选 presentation 的编码、布局及后端。
+2. 填写 `ooa_iamf_config` 并调用 `iamf_reader_create`。缺省选第一个 presentation；显式 ID 设置 `presentation_id_known=1`，允许 ID 为零。所选 ID 缺席时读取器回报 `OOA_NOT_FOUND`。`epoch` 标记时间轴；`start_sample` 是第一个输入时间单元的有符号样本位置。
+3. 调用 `iamf_reader_push(reader, bytes, size, &consumed)`，按实际接受量移动输入指针。产生一帧并留有输入时回报 `OOA_NEED_OUTPUT`，先 `iamf_reader_receive` 再投剩余字节。已有待取帧时接受量为零。全部接受时，`OOA_OK` 表示有帧，`OOA_NEED_INPUT` 表示等待后续字节。输入投完后 `iamf_reader_finish`，继续接收至 `OOA_END`。读取错误后 `iamf_reader_diagnostic` 提供阶段、字节位置、原生元素 ID（`element_known` 时的 `element_index`）与 libiamf 返回码。
+4. `frame_info` 报告 `OOA_IAMF_PROFILE`、原生 presentation ID、时间单元序号（`access_unit`）、起始字节偏移、epoch 和样本区间。偏移从本轮输入的描述符开头计数，指向该时间单元的首个 OBU；省略 temporal delimiter 的序列按所有音频子流的物理单元边界定位。`frame_signal` 提供元素顺序内的原始 PCM，每个信号 ID 由标记位、原生元素 ID 与平面序号组成。`iamf_frame` 给出原生元素与 sub-mix 的个数，以及通用场景绑定结果。`iamf_element.first_signal` 是该元素第一平面在 `frame_signal` 中的索引。通用绑定成功后可通过 `frame_element`、`frame_update` 查看转换结果；`frame_info.element_count` 只计通用元素。原生元素与参数在绑定失败的帧上同样可读。
+5. `iamf_parameter` 和 `iamf_subblock` 的 scope 选 `OOA_IAMF_ELEMENT_GAIN` 或 `OOA_IAMF_POSITION` 时按帧内元素索引取值；选 `OOA_IAMF_OUTPUT_GAIN` 时按 sub-mix 索引取值。参数保留 ID、时钟速率、默认值标志及覆盖本帧的所有子块。样本区间为半开区间，`begin_tick` 和 `duration_ticks` 属于参数时钟。`values[对象][分量]` 提供起点、终点、控制点及其相对时间；增益用 dB，极坐标用左正方位角、上正仰角（度）及归一化距离。笛卡尔位置沿用 IAMF 单位立方体坐标。可读取的动画类型与 OAR 实际支持的类型见[格式范围](formats/iamf-oar.md)。
+6. 调用 `oar_create`，传入持有的 IAMF 帧、扬声器布局或 `OOA_BINAURAL` 和所需位置更新粒度。诊断输出可为 NULL；创建失败时消息使用静态字符串。用 `oar_info` 读取实际通道数、时延、滤波尾长和位置更新粒度。按索引调用 `oar_channel` 得到 PCM 顺序、声道名称及扬声器身份；双耳名称为 `left_ear`、`right_ear`，`speaker_known=0`。
+7. 逐帧调用 `renderer_process`。首帧可从该代的任意已解码帧开始，后续样本须连续。`frame_signal` 保留完整原始块。OAR 在滤波前将 codec 有效区外的输入置零，返回完整输出块与原 `codec_valid`。两个端点均未知时取整块；存在 codec trim 时两个端点均已知。`OOA_BUFFER_TOO_SMALL` 返回所需帧数，可使用同一输入重试。
+8. `renderer_drain_audio` 首次交付完整的待排滤波输出，起点为最后原始块的结束样本；之后返回 `OOA_END`。无尾部或尚未交付输入时直接结束。若末帧从样本 S 开始、有效结束偏移为 E，则相应响应的结束位置为 S + E + tail_samples；其中一部分可能落在最后的 process 块中。宿主按该时间窗截取最后一块和 drain 输出。旧 `renderer_drain` 遇到实际待排尾部时回报 `OOA_NEED_OUTPUT`，此时仍可用 `renderer_drain_audio` 取出全部样本。
+9. `renderer_reset(renderer, epoch)` 以相同 epoch 清空滤波历史，供同一代帧重放。`iamf_reader_reset(reader, &config)` 开始新一代，可换 presentation、epoch 和媒体起点。准确 seek 由宿主选择编解码器预滚动位置，重新输入描述符与该位置起的时间单元，并用新一代的首帧创建 OAR。销毁读取器或 renderer 后，持有的帧与其借用视图继续有效，直至 `frame_release`。
 
 ## 状态推进
 
@@ -74,7 +88,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-按 ABI 1.1 头文件编译的宿主在 ABI 1.2 的库上照常运行：函数表与各结构按宿主声明的长度协商，库会写入更长的表，并报告更高的次版本。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口。ABI 1.1 和 1.2 宿主继续以原表容量协商，库只写入完整字段，并报告当前次版本与完整函数表大小。
 
 ## 原生信息和能力
 

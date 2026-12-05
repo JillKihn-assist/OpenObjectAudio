@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 2u
+#define OOA_ABI_MINOR 3u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -40,7 +40,8 @@ enum {
     OOA_LIMIT_EXCEEDED = -8,
     OOA_DEPENDENCY_ERROR = -9,
     OOA_ABI_MISMATCH = -10,
-    OOA_OUT_OF_MEMORY = -11
+    OOA_OUT_OF_MEMORY = -11,
+    OOA_NOT_FOUND = -12
 };
 typedef struct ooa_decoder ooa_decoder;
 typedef struct ooa_frame ooa_frame;
@@ -83,7 +84,7 @@ typedef struct {
 enum { OOA_ACCESS_UNIT, OOA_BYTE_STREAM };
 enum { OOA_INSPECT, OOA_BASE_AUDIO, OOA_COMPLETE_SCENE };
 enum { OOA_CLIP_ENCODED_DOWNMIX, OOA_CLIP_ETSI_103420 };
-enum { OOA_SCENE_PROFILE, OOA_OAMD_PROFILE };
+enum { OOA_SCENE_PROFILE, OOA_OAMD_PROFILE, OOA_IAMF_PROFILE };
 enum {
     OOA_NATIVE_RENDER_S420_S448_V1 = 0,
     OOA_NATIVE_RENDER_S420_S448_V2 = 1,
@@ -143,7 +144,8 @@ enum {
     OOA_7_1,
     OOA_5_1_4,
     OOA_7_1_4,
-    OOA_9_1_6
+    OOA_9_1_6,
+    OOA_BINAURAL
 };
 enum {
     OOA_FRONT_LEFT,
@@ -204,9 +206,15 @@ enum {
     OOA_STAGE_TIMELINE,
     OOA_STAGE_SCENE_RENDER,
     OOA_STAGE_OAMD_RENDER,
-    OOA_STAGE_HOST_DELIVERY
+    OOA_STAGE_HOST_DELIVERY,
+    OOA_STAGE_IAMF_OBU,
+    OOA_STAGE_IAMF_CODEC,
+    OOA_STAGE_IAMF_ELEMENT,
+    OOA_STAGE_IAMF_BINDING,
+    OOA_STAGE_OAR_RENDER
 };
-enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, OOA_CAP_ISF, OOA_CAP_REALTIME };
+enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, OOA_CAP_ISF, OOA_CAP_REALTIME,
+       OOA_CAP_IAMF_DECODE, OOA_CAP_OAR_RENDER };
 /* For OOA_CAP_OAMD_RENDER, a known profile selects one algorithm. The query
    returns OOA_OK and supported=0 for unavailable IDs. Omitting the selection
    queries the default. Other features reject an explicit selection. */
@@ -553,6 +561,70 @@ typedef struct {
     uint64_t error_byte_offset;
 } ooa_access_unit_info;
 
+/* ABI 1.3. Raw descriptor OBUs followed by temporal units. Zero config selects
+   the first presentation. start_sample is the media sample of the first input
+   unit, including any preroll. reset starts a new descriptor generation. */
+typedef struct ooa_iamf_reader ooa_iamf_reader;
+typedef struct {
+    uint32_t struct_size, required_flags, presentation_id_known, presentation_id;
+    uint64_t epoch;
+    int64_t start_sample;
+} ooa_iamf_config;
+enum { OOA_IAMF_CHANNEL, OOA_IAMF_SCENE, OOA_IAMF_OBJECT };
+enum { OOA_IAMF_ELEMENT_GAIN, OOA_IAMF_POSITION, OOA_IAMF_OUTPUT_GAIN };
+enum { OOA_IAMF_MIX_GAIN, OOA_IAMF_POLAR, OOA_IAMF_CARTESIAN };
+enum { OOA_IAMF_STEP, OOA_IAMF_LINEAR, OOA_IAMF_BEZIER };
+/* Native counts. frame_info.element_count counts generic scene elements.
+   binding_message, signal pointers and all frame views live with the frame. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t element_count, sub_mix_count;
+    ooa_status binding_status;
+    const char* binding_message;
+} ooa_iamf_frame_view;
+/* first_signal indexes frame_signal. element_id and loudspeaker_layout are
+   original IAMF IDs; zero is a valid ID. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t element_id, type, sub_mix, first_signal, signal_count;
+    uint32_t loudspeaker_layout_known, loudspeaker_layout;
+    uint32_t headphones_rendering_mode, binaural_filter_profile, position_known;
+    uint32_t gain_offset_known;
+    double gain_offset_db;
+} ooa_iamf_element_view;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t id, rate, type, defaulted, subblock_count;
+} ooa_iamf_parameter_view;
+typedef struct {
+    double start, end, control, control_relative_time;
+} ooa_iamf_animated_value;
+/* Half-open epoch sample interval and original parameter-clock ticks.
+   values[object][component]: gain in dB, polar degrees (left/up positive)
+   and normalized distance, or normalized Cartesian x/y/z. */
+typedef struct {
+    OOA_OUT_HEADER;
+    int64_t begin_sample, end_sample, block_start_sample;
+    uint64_t begin_tick, duration_ticks;
+    uint32_t animation, count;
+    ooa_iamf_animated_value values[2][3];
+} ooa_iamf_subblock_view;
+/* target uses OOA_STEREO, OOA_5_1, OOA_7_1, OOA_5_1_4, OOA_7_1_4,
+   OOA_9_1_6 or OOA_BINAURAL. Sample rate and block size come from the frame. */
+typedef struct {
+    uint32_t struct_size, required_flags, target, position_unit_samples;
+} ooa_oar_config;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t channel_count, delay_samples, tail_samples, position_update_samples;
+} ooa_oar_info;
+typedef struct {
+    OOA_OUT_HEADER;
+    const char* name;
+    uint32_t speaker_known;
+    ooa_speaker speaker;
+} ooa_oar_channel_view;
+
 /* create/receive clear the output handle before validation. Frame getters,
    retain and release may run concurrently while the caller owns a reference.
    pending_config views survive repeated reads and finish until their pending
@@ -594,6 +666,33 @@ typedef struct {
     ooa_status(OOA_CALL* renderer_speaker)(const ooa_renderer*, uint32_t, ooa_speaker_view*);
     /* ABI 1.2 */
     ooa_status(OOA_CALL* access_unit_probe)(const ooa_probe_input*, ooa_access_unit_info*);
+    /* ABI 1.3. On BUFFER_TOO_SMALL, presentations writes the needed count. */
+    ooa_status(OOA_CALL* iamf_presentations)(const ooa_probe_input*, uint32_t* ids, uint32_t capacity, uint32_t* count);
+    ooa_status(OOA_CALL* iamf_reader_create)(const ooa_iamf_config*, ooa_iamf_reader**);
+    void(OOA_CALL* iamf_reader_destroy)(ooa_iamf_reader*);
+    /* Advance by consumed_bytes. NEED_OUTPUT: receive before retrying the
+       suffix. OK: all bytes accepted and a frame is ready. NEED_INPUT: all
+       bytes accepted, no frame yet. Finish then receive through END. */
+    ooa_status(OOA_CALL* iamf_reader_push)(ooa_iamf_reader*, const uint8_t*, uint32_t byte_count, uint32_t* consumed_bytes);
+    ooa_status(OOA_CALL* iamf_reader_receive)(ooa_iamf_reader*, ooa_frame**);
+    ooa_status(OOA_CALL* iamf_reader_finish)(ooa_iamf_reader*);
+    ooa_status(OOA_CALL* iamf_reader_reset)(ooa_iamf_reader*, const ooa_iamf_config*);
+    ooa_status(OOA_CALL* iamf_reader_diagnostic)(const ooa_iamf_reader*, ooa_diagnostic*);
+    ooa_status(OOA_CALL* iamf_frame)(const ooa_frame*, ooa_iamf_frame_view*);
+    ooa_status(OOA_CALL* iamf_element)(const ooa_frame*, uint32_t index, ooa_iamf_element_view*);
+    /* ELEMENT_GAIN/POSITION index a native element; OUTPUT_GAIN indexes a sub-mix. */
+    ooa_status(OOA_CALL* iamf_parameter)(const ooa_frame*, uint32_t scope, uint32_t owner_index, ooa_iamf_parameter_view*);
+    ooa_status(OOA_CALL* iamf_subblock)(const ooa_frame*, uint32_t scope, uint32_t owner_index, uint32_t index, ooa_iamf_subblock_view*);
+    /* The frame supplies the selected presentation and decoder generation.
+       Diagnostic is optional. A create failure's message has static lifetime. */
+    ooa_status(OOA_CALL* oar_create)(const ooa_oar_config*, const ooa_frame*, ooa_renderer**, ooa_diagnostic*);
+    ooa_status(OOA_CALL* oar_info)(const ooa_renderer*, ooa_oar_info*);
+    ooa_status(OOA_CALL* oar_channel)(const ooa_renderer*, uint32_t index, ooa_oar_channel_view*);
+    /* Returns OK once when tail PCM exists, then END. Output begins after the
+       last full process block. The response to the last valid input ends at
+       that valid range's exclusive end plus tail_samples. Insufficient capacity
+       reports required_frames and preserves the tail for a retry. */
+    ooa_status(OOA_CALL* renderer_drain_audio)(ooa_renderer*, const ooa_audio_buffer*, ooa_render_result*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

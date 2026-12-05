@@ -15,6 +15,11 @@ set(OOA_ETSI_ISF_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_e
 set(OOA_ETSI_ISF_ARCHIVE "" CACHE FILEPATH "Local TS 103 190-2 archive for independent ISF table tests")
 set(OOA_CLI_BOOST_PREFIX "" CACHE PATH "Prefix built by tools/build_cli_boost.py; enables the file CLI")
 
+set(OOA_OAR_PREFIX "" CACHE PATH "Private liboar prefix built by third_party/oar")
+set(OOA_IAMF_PREFIX "" CACHE PATH "Private libiamf prefix built by third_party/iamf")
+set(OOA_OPUS_REFERENCE_PREFIX "" CACHE PATH
+    "FFmpeg Opus decoder built by tools/build_ffmpeg_backend.py --opus-reference, for the Opus tests")
+
 add_library(ooa STATIC
     src/bit_reader.cpp
     src/eac3_access_unit.cpp
@@ -317,6 +322,14 @@ if(OOA_CLI_BOOST_PREFIX OR OOA_IAMF_PREFIX)
 endif()
 
 include(GNUInstallDirs)
+if(OOA_IAMF_PREFIX)
+    if(NOT OOA_OAR_PREFIX)
+        message(FATAL_ERROR "OOA_IAMF_PREFIX requires the liboar prefix it was built against (OOA_OAR_PREFIX)")
+    endif()
+    include(cmake/OOAIamf.cmake)
+    include(cmake/OOAIamfSdk.cmake)
+endif()
+
 include(cmake/OOAHost.cmake)
 
 set(OOA_ADM_PREFIX "" CACHE PATH "Private ADM/Expat prefix built by third_party/adm")
@@ -332,16 +345,4 @@ if(TARGET ooa_adm_document)
 endif()
 if(TARGET ooa_adm_reader AND TARGET ooa_libear)
     include(cmake/OOAAdmSdk.cmake)
-endif()
-
-set(OOA_OAR_PREFIX "" CACHE PATH "Private liboar prefix built by third_party/oar")
-set(OOA_IAMF_PREFIX "" CACHE PATH "Private libiamf prefix built by third_party/iamf")
-set(OOA_OPUS_REFERENCE_PREFIX "" CACHE PATH
-    "FFmpeg Opus decoder built by tools/build_ffmpeg_backend.py --opus-reference, for the Opus tests")
-if(OOA_IAMF_PREFIX)
-    if(NOT OOA_OAR_PREFIX)
-        message(FATAL_ERROR "OOA_IAMF_PREFIX requires the liboar prefix it was built against (OOA_OAR_PREFIX)")
-    endif()
-    include(cmake/OOAIamf.cmake)
-    include(cmake/OOAIamfSdk.cmake)
 endif()

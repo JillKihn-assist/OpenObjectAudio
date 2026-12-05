@@ -57,6 +57,29 @@ void trims_match_libopus() {
             if (e.trim_start(f) == s.frame) ++whole;
         }
         CHECK(whole == e.pre_skip / s.frame);
+        if (whole) {
+            // Even a unit with zero valid samples must yield its own frame
+            // and stop the incremental reader before the following unit.
+            const auto bytes = e.sequence.raw();
+            IamfReader incremental;
+            std::size_t at = 0;
+            for (std::size_t f = 0; f < frames.size(); ++f) {
+                std::size_t consumed = 0;
+                const auto remaining = std::span(bytes).subspan(at);
+                CHECK(incremental.push_until_frame(remaining, consumed) == IamfStatus::ok);
+                CHECK(consumed == (f == 0 ? e.sequence.descriptors.size() : 0) + 2 + e.sequence.units[f].size());
+                at += consumed;
+                CHECK(incremental.push_until_frame(std::span(bytes).subspan(at), consumed) == IamfStatus::ok);
+                CHECK(consumed == 0);
+                const auto delivered = incremental.pop();
+                CHECK(delivered && delivered->unit == f && delivered->source_byte_offset == frames[f].source_byte_offset);
+                CHECK(delivered->info.codec_valid.begin == frames[f].info.codec_valid.begin &&
+                      delivered->info.codec_valid.end == frames[f].info.codec_valid.end);
+                CHECK(delivered->elements.at(0).planes.at(0).samples == frames[f].elements.at(0).planes.at(0).samples);
+                CHECK(!incremental.pop());
+            }
+            CHECK(at == bytes.size() && incremental.finish() == IamfStatus::end_of_stream && !incremental.pop());
+        }
         // Each frame names the first byte of its own unit (its temporal delimiter), also after units trimmed whole.
         std::uint64_t at = e.sequence.descriptors.size();
         for (std::size_t f = 0; f < frames.size(); ++f) {

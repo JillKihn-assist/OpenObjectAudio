@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -15,6 +16,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import build_ffmpeg_backend  # noqa: E402
 import build_sdk  # noqa: E402
+
+SOURCE_ROOT = build_sdk.ROOT
 
 # Writes one output derived from the archive, repository input and compile flags (from the
 # environment and, as CMake reads it, the toolchain file), and records each run.
@@ -339,6 +342,12 @@ class BuildCommandTests(unittest.TestCase):
                                         cmake="OOA_ALPHA")
         self.cache, self.trees, self.sdks = self.base / "cache", self.base / "build", self.base / "install"
         self.commands = []
+        self.iamf_fixture_name = "ooa_iamf_c_api_fixture" + (".exe" if os.name == "nt" else "")
+        self.with_iamf_c = False
+        self.fail_iamf_c = False
+        self.iamf_fixture_files = ()
+        self.iamf_consumer = None
+        self.iamf_ctest_runs = 0
         for target, value in (("ROOT", self.repo), ("components", lambda: [component]),
                               ("material_pins", lambda: pins), ("toolchain", lambda: {"tools": {"cc": "fixed"}}),
                               ("run", self.emulate)):
@@ -359,15 +368,52 @@ class BuildCommandTests(unittest.TestCase):
             tree.mkdir(parents=True, exist_ok=True)
             if not (tree / "CMakeCache.txt").exists():
                 toolchain = kwargs["env"].get("CMAKE_TOOLCHAIN_FILE")
-                (tree / "CMakeCache.txt").write_text(Path(toolchain).read_text() if toolchain else "")
+                flags = Path(toolchain).read_text() if toolchain else ""
+                package_dirs = [arg[2:] for arg in command if arg.startswith("-DOpenObjectAudio")]
+                (tree / "CMakeCache.txt").write_text("\n".join((flags, *package_dirs)))
+            if Path(command[2]) == self.repo / "tests/installed_iamf_c":
+                definitions = dict(arg[2:].split("=", 1) for arg in command if arg.startswith("-D"))
+                prefix = Path(definitions["CMAKE_PREFIX_PATH"])
+                self.assertEqual(prefix.parent, self.sdks)
+                self.assertNotEqual(prefix, self.sdks / "full-release")
+                self.assertTrue((prefix / "lib/ooa.txt").is_file())
+                names = ("OOA_IAMF_FIXTURE", "OOA_IAMF_SEEK_FIXTURE", "OOA_IAMF_MASKED_FIXTURE")
+                files = tuple(Path(definitions[name]) for name in names)
+                self.assertEqual(files, self.iamf_fixture_files)
+                self.assertEqual([path.read_bytes() for path in files], [b"full", b"seek", b"masked"])
+                self.iamf_consumer = tree
+        elif command[:2] == ["cmake", "--build"]:
+            tree = Path(command[2])
+            if self.with_iamf_c and tree == self.trees / "full-release":
+                config = tree / command[command.index("--config") + 1]
+                config.mkdir(exist_ok=True)
+                (config / self.iamf_fixture_name).touch()
+            if tree == self.iamf_consumer:
+                (tree / "linked-consumer").touch()
         elif command[:2] == ["cmake", "--install"]:
             library = Path(command[command.index("--prefix") + 1]) / "lib"
             library.mkdir(parents=True)
             (library / "ooa.txt").write_text("sdk")
+            package = library / "cmake/OpenObjectAudio"
+            package.mkdir(parents=True)
+            (package / "OpenObjectAudioConfig.cmake").touch()
+        elif Path(command[0]).name == self.iamf_fixture_name:
+            full, seek, masked = map(Path, command[1:])
+            self.iamf_fixture_files = (full, seek, masked)
+            for path, payload in zip(self.iamf_fixture_files, (b"full", b"seek", b"masked")):
+                path.write_bytes(payload)
+        elif command[:2] == ["ctest", "--test-dir"] and Path(command[2]) == self.iamf_consumer:
+            self.assertTrue((self.iamf_consumer / "linked-consumer").is_file())
+            self.assertTrue(all(path.is_file() for path in self.iamf_fixture_files))
+            self.iamf_ctest_runs += 1
+            if self.fail_iamf_c:
+                raise build_sdk.BuildError("IAMF installed consumer failed")
 
-    def build(self, config="full", cache=None, trees=None, sdks=None):
+    def build(self, config="full", cache=None, trees=None, sdks=None, *, skip_tests=False):
         arguments = ["build", "--config", config, "--materials", str(self.materials), "--cache",
                      str(cache or self.cache), "--build", str(trees or self.trees), "--install", str(sdks or self.sdks)]
+        if skip_tests:
+            arguments.append("--skip-tests")
         with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
             return build_sdk.main(arguments)
 
@@ -400,8 +446,105 @@ class BuildCommandTests(unittest.TestCase):
                 report = self.report()
                 self.assertEqual((report["status"], report["components"][0]["reused"]), ("ok", run == 1))
                 self.assertEqual(report["build_tree"], "fresh" if run == 0 else "reused")
+                self.assertEqual(report["installed_consumers"], ["tests/installed"])
                 self.assertEqual((self.sdks / "full-release" / "lib" / "ooa.txt").read_text(), "sdk")
         self.assertEqual(sorted(p.name for p in self.sdks.iterdir()), ["full-release"])
+
+    def assert_iamf_scratch_cleaned(self):
+        self.assertEqual(self.iamf_ctest_runs, 1)
+        self.assertFalse(self.iamf_consumer.exists())
+        self.assertTrue(all(not path.parent.exists() for path in self.iamf_fixture_files))
+        self.assertEqual(sorted(p.name for p in self.sdks.iterdir()), ["full-release"])
+
+    def test_iamf_c_consumer_runs_against_relocated_sdk_even_when_build_tests_are_skipped(self):
+        self.with_iamf_c = True
+        self.assertEqual(self.build(skip_tests=True), 0)
+        self.assertEqual(self.report()["installed_consumers"], ["tests/installed", "tests/installed_iamf_c"])
+        self.assertEqual(self.report()["tests"], "skipped")
+        self.assert_iamf_scratch_cleaned()
+
+    def test_failed_iamf_c_consumer_keeps_previous_sdk(self):
+        self.assertEqual(self.build(), 0)
+        previous = self.sdks / "full-release" / "lib/ooa.txt"
+        previous.write_bytes(b"previous published SDK")
+        self.with_iamf_c = True
+        self.fail_iamf_c = True
+        self.assertEqual(self.build(), 1)
+        self.assertEqual(previous.read_bytes(), b"previous published SDK")
+        self.assert_iamf_scratch_cleaned()
+
+    def test_relocated_sdk_wins_over_same_version_package_root(self):
+        self.with_iamf_c = True
+        relative_config = Path("lib/cmake/OpenObjectAudio/OpenObjectAudioConfig.cmake")
+        relative_library = Path("lib/ooa.txt")
+
+        def write_package(prefix, version):
+            config = prefix / relative_config
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text(
+                'add_library(OOA::ooa UNKNOWN IMPORTED)\n'
+                'set_target_properties(OOA::ooa PROPERTIES IMPORTED_LOCATION '
+                '"${CMAKE_CURRENT_LIST_DIR}/../../ooa.txt")\n'
+            )
+            (prefix / relative_library).write_text("SDK package")
+            config.with_name("OpenObjectAudioConfigVersion.cmake").write_text(
+                f'set(PACKAGE_VERSION {version})\n'
+                'if(PACKAGE_FIND_VERSION VERSION_EQUAL PACKAGE_VERSION)\n'
+                '    set(PACKAGE_VERSION_EXACT TRUE)\n'
+                'endif()\n'
+            )
+
+        shadow = self.base / "shadow SDK"
+        write_package(shadow, "0.2.0")
+        installed_version = "0.2.0"
+        probe = self.base / "record-sdk.cmake"
+        probe.write_text(
+            'function(record_sdk)\n'
+            '    file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/resolved-$<CONFIG>.txt" '
+            'CONTENT "${OpenObjectAudio_CONFIG}\\n$<TARGET_FILE:OOA::ooa>\\n")\n'
+            'endfunction()\n'
+            'cmake_language(DEFER CALL record_sdk)\n'
+        )
+        observed = []
+
+        def run_with_probe(command, log, **kwargs):
+            if command[:2] == ["cmake", "--install"]:
+                self.emulate(command, log, **kwargs)
+                write_package(Path(command[command.index("--prefix") + 1]), installed_version)
+                return
+            if command[:2] == ["cmake", "-S"] and Path(command[2]).parent == self.repo / "tests":
+                probe_command = command.copy()
+                probe_command[2] = str(SOURCE_ROOT / "tests" / Path(command[2]).name)
+                probe_command.append(f"-DCMAKE_PROJECT_INCLUDE={probe}")
+                result = subprocess.run(probe_command, capture_output=True, text=True, **kwargs)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                tree = Path(command[command.index("-B") + 1])
+                actual = (tree / "resolved-Release.txt").read_text().splitlines()
+                prefix = next(Path(arg.split("=", 1)[1]) for arg in command if arg.startswith("-DCMAKE_PREFIX_PATH="))
+                observed.append((Path(command[2]).name, prefix, [Path(path).resolve() for path in actual]))
+            self.emulate(command, log, **kwargs)
+
+        published_version = (self.sdks / "full-release" / relative_config).with_name("OpenObjectAudioConfigVersion.cmake")
+        with mock.patch.object(build_sdk, "run", run_with_probe):
+            with mock.patch.dict(os.environ, {"OpenObjectAudio_ROOT": str(shadow)}):
+                self.assertEqual(self.build(skip_tests=True), 0)
+                self.assertEqual([source for source, _, _ in observed], ["installed", "installed_iamf_c"])
+                for _, prefix, paths in observed:
+                    self.assertEqual(paths, [prefix / relative_config, prefix / relative_library])
+
+                # An incompatible staged config causes CMake to search again. Reject the
+                # fallback before building the consumer or publishing the staged SDK.
+                previous_version = published_version.read_bytes()
+                installed_version = "0.2.1"
+                observed.clear()
+                self.commands.clear()
+                self.assertEqual(self.build(skip_tests=True), 1)
+        (source, _, paths), = observed
+        self.assertEqual(source, "installed")
+        self.assertEqual(paths, [shadow / relative_config, shadow / relative_library])
+        build_trees = [Path(command[2]) for command in self.commands if command[:2] == ["cmake", "--build"]]
+        self.assertEqual(build_trees, [self.trees / "full-release"])
+        self.assertEqual(published_version.read_bytes(), previous_version)
 
     def test_overlapping_build_install_and_cache_are_refused_before_writing(self):
         shared = self.base / "shared"
@@ -540,6 +683,7 @@ class BuildCommandTests(unittest.TestCase):
         # A core build reports no components, so pruning against it keeps no prefix.
         self.assertEqual(self.build("core"), 0)
         self.assertEqual(self.report("core")["components"], [])
+        self.assertEqual(self.report("core")["installed_consumers"], ["tests/installed"])
         self.assertEqual(self.prune(self.trees / "core-release" / "ooa-sdk-build.json"), 0)
         self.assertFalse(current.exists())
         self.assertTrue(all(path.is_file() for path in foreign))

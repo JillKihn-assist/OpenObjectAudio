@@ -68,6 +68,26 @@ static void test_prefix(void) {
     CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
 }
 
+#if OOA_ABI_MINOR >= 3
+static void test_iamf_capabilities(void) {
+    CHECK(supports(OOA_CAP_IAMF_DECODE) == supports(OOA_CAP_OAR_RENDER));
+    if (!supports(OOA_CAP_IAMF_DECODE)) {
+        ooa_iamf_config config = INIT(ooa_iamf_config);
+        ooa_iamf_reader* reader = (void*)1;
+        CHECK(api.iamf_reader_create(&config, &reader) == OOA_UNSUPPORTED && !reader);
+        ooa_probe_input in = INIT(ooa_probe_input);
+        uint32_t count = 1;
+        CHECK(api.iamf_presentations(&in, NULL, 0, &count) == OOA_UNSUPPORTED && count == 0);
+        ooa_oar_config target = INIT(ooa_oar_config);
+        target.target = OOA_STEREO;
+        ooa_diagnostic diagnostic = INIT(ooa_diagnostic);
+        ooa_renderer* renderer = (void*)1;
+        CHECK(api.oar_create(&target, NULL, &renderer, &diagnostic) == OOA_UNSUPPORTED && !renderer);
+        CHECK(diagnostic.stage == OOA_STAGE_OAR_RENDER && diagnostic.status == OOA_UNSUPPORTED);
+    }
+}
+#endif
+
 static void test_native_profiles(void) {
     ooa_capability_query q = INIT(ooa_capability_query);
     ooa_capability_info info = INIT(ooa_capability_info);
@@ -785,6 +805,9 @@ static void test_motion(void) {
 int main(int argc, char** argv) {
     CHECK(argc == 3 && ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api) == OOA_OK);
     test_prefix();
+#if OOA_ABI_MINOR >= 3
+    test_iamf_capabilities();
+#endif
     test_native_profiles();
     test_native_9_1_6();
     test_native_isf_pcm(argv[2]);

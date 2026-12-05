@@ -77,7 +77,9 @@ public:
     // Samples per object-position update in effect.
     [[nodiscard]] OOA_CPP_PUBLIC std::uint32_t position_update_samples() const noexcept;
 
-    // One block per output channel, block_samples long. Each sub-mix's output
+    // One block per output channel, block_samples long. Codec-invalid input
+    // samples are silenced before filtering; source planes remain intact.
+    // Each sub-mix's output
     // mix gain (frame.output_mix_gains[i] for sub-mix i) applies to its own
     // elements. A frame refused by validation leaves the renderer as it was;
     // if liboar fails after taking part of a frame, the renderer refuses

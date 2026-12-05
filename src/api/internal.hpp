@@ -4,6 +4,9 @@
 #include <ooa/scene_frame.hpp>
 #include <ooa/joc_scene_binding.hpp>
 #include <atomic>
+#ifdef OOA_HAVE_IAMF
+#include <ooa/oar_renderer.hpp>
+#endif
 
 struct HostElement {
     ooa_element_view view{};
@@ -26,6 +29,10 @@ struct HostSource {
     std::optional<int64_t> applies_at, coverage_end;
 };
 struct ooa_frame {
+#ifdef OOA_HAVE_IAMF
+    std::optional<ooa::IamfFrame> iamf;
+    std::shared_ptr<const std::vector<ooa::IamfElementInfo>> iamf_elements;
+#endif
     mutable std::atomic<size_t> refs{1};
     ooa_frame_info info{};
     std::shared_ptr<const ooa::SceneFrame> scene;
@@ -98,4 +105,20 @@ ooa_status OOA_CALL frame_control(const ooa_frame*, uint32_t, ooa_control_view*)
 ooa_status OOA_CALL frame_gain(const ooa_frame*, uint32_t, ooa_gain_view*) noexcept;
 ooa_status OOA_CALL renderer_speaker(const ooa_renderer*, uint32_t, ooa_speaker_view*) noexcept;
 ooa_status OOA_CALL access_unit_probe(const ooa_probe_input*, ooa_access_unit_info*) noexcept;
+ooa_status OOA_CALL iamf_presentations(const ooa_probe_input*, uint32_t* ids, uint32_t capacity, uint32_t* count) noexcept;
+ooa_status OOA_CALL iamf_reader_create(const ooa_iamf_config*, ooa_iamf_reader**) noexcept;
+void OOA_CALL iamf_reader_destroy(ooa_iamf_reader*) noexcept;
+ooa_status OOA_CALL iamf_reader_push(ooa_iamf_reader*, const uint8_t*, uint32_t byte_count, uint32_t* consumed_bytes) noexcept;
+ooa_status OOA_CALL iamf_reader_receive(ooa_iamf_reader*, ooa_frame**) noexcept;
+ooa_status OOA_CALL iamf_reader_finish(ooa_iamf_reader*) noexcept;
+ooa_status OOA_CALL iamf_reader_reset(ooa_iamf_reader*, const ooa_iamf_config*) noexcept;
+ooa_status OOA_CALL iamf_reader_diagnostic(const ooa_iamf_reader*, ooa_diagnostic*) noexcept;
+ooa_status OOA_CALL iamf_frame(const ooa_frame*, ooa_iamf_frame_view*) noexcept;
+ooa_status OOA_CALL iamf_element(const ooa_frame*, uint32_t index, ooa_iamf_element_view*) noexcept;
+ooa_status OOA_CALL iamf_parameter(const ooa_frame*, uint32_t scope, uint32_t owner_index, ooa_iamf_parameter_view*) noexcept;
+ooa_status OOA_CALL iamf_subblock(const ooa_frame*, uint32_t scope, uint32_t owner_index, uint32_t index, ooa_iamf_subblock_view*) noexcept;
+ooa_status OOA_CALL oar_create(const ooa_oar_config*, const ooa_frame*, ooa_renderer**, ooa_diagnostic*) noexcept;
+ooa_status OOA_CALL oar_info(const ooa_renderer*, ooa_oar_info*) noexcept;
+ooa_status OOA_CALL oar_channel(const ooa_renderer*, uint32_t index, ooa_oar_channel_view*) noexcept;
+ooa_status OOA_CALL renderer_drain_audio(ooa_renderer*, const ooa_audio_buffer*, ooa_render_result*) noexcept;
 } // namespace host

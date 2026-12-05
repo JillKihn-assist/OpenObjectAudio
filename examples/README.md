@@ -50,3 +50,14 @@ cmake --build /tmp/ooa-examples
 ```
 
 输入场景及输出缓冲均由宿主提供，设备输出与播放器状态由集成应用管理。
+
+## IAMF 解码与渲染
+
+```sh
+/tmp/ooa-examples/ooa_c_iamf_player input.iamf 5.1
+/tmp/ooa-examples/ooa_c_iamf_player input.iamf binaural 0
+```
+
+使用启用了 IAMF/OAR 的 SDK。输入为原始 IAMF OBU 序列，以描述符开头。第三个参数为可选的 mix presentation ID，省略时选择文件中第一项。文件读取按固定字节数分块，读满一帧即可渲染；文件结束后先取尽解码帧，再排空 OAR。整个过程在调用方工作线程上执行。
+
+每路输出打印 OAR 声道名称和有效内容的峰值，汇总给出 presentation ID、采样率、完整 PCM 帧数、应用 codec 裁剪后的内容帧数、渲染延迟与排空帧数。排空帧数描述渲染器实际交付的完整尾部。宿主若要拼接可播放的文件，应从最后一个有效样本起保留渲染器声明的尾长，其中一部分可能已位于最后一个 PCM 块内。
