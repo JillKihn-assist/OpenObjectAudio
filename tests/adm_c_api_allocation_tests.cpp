@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ooa/ooa.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <new>
+#include <vector>
+
+namespace {
+thread_local bool counting{};
+thread_local std::size_t allocations{}, fail_at{};
+
+void check(bool success, const char* expression, int line) {
+    if (!success) {
+        std::fprintf(stderr, "line %d: %s (allocation %zu)\n", line, expression, fail_at);
+        std::abort();
+    }
+}
+#define CHECK(c) check((c), #c, __LINE__)
+} // namespace
+
+// Link ooa_c statically so the exception originates inside the reader or frame views.
+void* operator new(std::size_t size) {
+    if (counting && ++allocations == fail_at) throw std::bad_alloc();
+    if (auto* allocation = std::malloc(size ? size : 1)) return allocation;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete(void* ptr) noexcept { std::free(ptr); }
+void operator delete[](void* ptr) noexcept { ::operator delete(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { ::operator delete(ptr); }
+void operator delete[](void* ptr, std::size_t) noexcept { ::operator delete(ptr); }
+
+namespace {
+using Bytes = std::vector<uint8_t>;
+
+ooa_status OOA_CALL read_at(void* context, uint64_t offset, uint8_t* output, uint64_t size) {
+    const auto& bytes = *static_cast<const Bytes*>(context);
+    if (offset > bytes.size() || size > bytes.size() - offset) return OOA_IO_ERROR;
+    std::memcpy(output, bytes.data() + offset, static_cast<std::size_t>(size));
+    return OOA_OK;
+}
+
+template<class Operation>
+ooa_status measure(std::size_t failure, Operation operation) {
+    allocations = 0;
+    fail_at = failure; // Zero counts the entire successful path.
+    counting = true;
+    const auto status = operation();
+    counting = false;
+    return status;
+}
+
+uint64_t position(const ooa_api_v1& api, const ooa_adm_reader* reader) {
+    uint64_t result{};
+    CHECK(api.adm_reader_position(reader, &result) == OOA_OK);
+    return result;
+}
+
+void check_metadata(const ooa_api_v1& api, const ooa_adm_metadata* metadata) {
+    ooa_adm_metadata_view info{sizeof(info)};
+    CHECK(api.adm_metadata_info(metadata, &info) == OOA_OK);
+    CHECK(info.readable_frames == 4 && info.element_count == 2);
+    ooa_adm_binding_view left{sizeof(left)};
+    CHECK(api.adm_binding(metadata, 0, &left) == OOA_OK);
+    CHECK(left.physical_track_known && left.physical_track == 1 && left.signal_id == 1);
+}
+
+void check_retry(const ooa_api_v1& api, ooa_adm_reader* reader) {
+    ooa_frame* frame{};
+    CHECK(api.adm_reader_read(reader, 1, &frame, nullptr) == OOA_OK && frame);
+    ooa_frame_info info{sizeof(info)};
+    CHECK(api.frame_info(frame, &info) == OOA_OK && info.epoch == 91 && info.start_sample == 1);
+    CHECK(info.sample_count == 1 && info.signal_count == 2 && position(api, reader) == 2);
+    for (uint32_t i = 0; i < info.signal_count; ++i) {
+        ooa_signal_view signal{sizeof(signal)};
+        CHECK(api.frame_signal(frame, i, &signal) == OOA_OK && signal.sample_count == 1);
+        CHECK(signal.signal_id == i + 1 && signal.samples[0] == (i == 0 ? .125f : -.25f));
+    }
+    api.frame_release(frame);
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    CHECK(argc == 2);
+    std::ifstream file(argv[1], std::ios::binary);
+    CHECK(file.is_open());
+    Bytes bytes{std::istreambuf_iterator<char>(file), {}};
+    CHECK(!file.bad() && !bytes.empty());
+    ooa_api_v1 api{};
+    CHECK(ooa_get_api(1, 4, sizeof(api), &api) == OOA_OK);
+    ooa_adm_input input{sizeof(input), 0, &bytes, read_at, bytes.size()};
+    ooa_adm_reader* reader{};
+    CHECK(api.adm_reader_open(&input, nullptr, &reader, nullptr) == OOA_OK);
+
+    ooa_adm_metadata* retained{};
+    CHECK(api.adm_reader_metadata(reader, &retained) == OOA_OK);
+    ooa_adm_metadata* second = retained;
+    CHECK(measure(1, [&] { return api.adm_reader_metadata(reader, &second); }) == OOA_OUT_OF_MEMORY);
+    CHECK(!second && position(api, reader) == 0);
+    check_metadata(api, retained);
+    CHECK(api.adm_reader_metadata(reader, &second) == OOA_OK && second);
+    api.adm_metadata_release(second);
+
+    // Warm reusable PCM buffers before measuring allocations for each read at sample 1.
+    ooa_frame* frame{};
+    CHECK(api.adm_reader_read(reader, 4, &frame, nullptr) == OOA_OK && position(api, reader) == 4);
+    api.frame_release(frame);
+    CHECK(api.adm_reader_seek(reader, 1, 91, nullptr) == OOA_OK);
+    ooa_adm_diagnostic diagnostic{sizeof(diagnostic)};
+    auto read_three = [&] { return api.adm_reader_read(reader, 3, &frame, &diagnostic); };
+    CHECK(measure(0, read_three) == OOA_OK && frame);
+    const auto read_allocations = allocations;
+    CHECK(read_allocations > 0 && position(api, reader) == 4);
+    api.frame_release(frame);
+
+    // The final allocations belong to the C frame views, after the underlying
+    // AdmReader has already advanced. Retry at a smaller capacity after each failure.
+    for (std::size_t n = 1; n <= read_allocations; ++n) {
+        CHECK(api.adm_reader_seek(reader, 1, 91, nullptr) == OOA_OK);
+        frame = reinterpret_cast<ooa_frame*>(1);
+        CHECK(measure(n, read_three) == OOA_OUT_OF_MEMORY);
+        CHECK(!frame && diagnostic.status == OOA_OUT_OF_MEMORY);
+        CHECK(position(api, reader) == 1);
+        check_retry(api, reader);
+    }
+    api.adm_reader_destroy(reader);
+    check_metadata(api, retained);
+    api.adm_metadata_release(retained);
+    std::printf("verified %zu read allocation failures and metadata acquisition failure\n", read_allocations);
+}

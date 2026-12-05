@@ -12,6 +12,7 @@ struct HostElement {
     ooa_element_view view{};
     std::vector<uint64_t> signals;
     std::vector<ooa_speaker> speakers;
+    std::vector<const char*> adm_labels;
 };
 struct HostUpdate {
     ooa_update_view view{};
@@ -121,4 +122,16 @@ ooa_status OOA_CALL oar_create(const ooa_oar_config*, const ooa_frame*, ooa_rend
 ooa_status OOA_CALL oar_info(const ooa_renderer*, ooa_oar_info*) noexcept;
 ooa_status OOA_CALL oar_channel(const ooa_renderer*, uint32_t index, ooa_oar_channel_view*) noexcept;
 ooa_status OOA_CALL renderer_drain_audio(ooa_renderer*, const ooa_audio_buffer*, ooa_render_result*) noexcept;
+ooa_status OOA_CALL adm_reader_open(const ooa_adm_input*, const ooa_adm_config*, ooa_adm_reader**, ooa_adm_diagnostic*) noexcept;
+void OOA_CALL adm_reader_destroy(ooa_adm_reader*) noexcept;
+ooa_status OOA_CALL adm_reader_read(ooa_adm_reader*, uint32_t max_frames, ooa_frame**, ooa_adm_diagnostic*) noexcept;
+ooa_status OOA_CALL adm_reader_seek(ooa_adm_reader*, uint64_t sample, uint64_t new_epoch, ooa_adm_diagnostic*) noexcept;
+ooa_status OOA_CALL adm_reader_position(const ooa_adm_reader*, uint64_t* sample) noexcept;
+ooa_status OOA_CALL adm_reader_metadata(const ooa_adm_reader*, ooa_adm_metadata**) noexcept;
+void OOA_CALL adm_metadata_release(ooa_adm_metadata*) noexcept;
+ooa_status OOA_CALL adm_metadata_info(const ooa_adm_metadata*, ooa_adm_metadata_view*) noexcept;
+ooa_status OOA_CALL adm_programme(const ooa_adm_metadata*, uint64_t index, ooa_adm_programme_view*) noexcept;
+ooa_status OOA_CALL adm_binding(const ooa_adm_metadata*, uint64_t index, ooa_adm_binding_view*) noexcept;
+ooa_status OOA_CALL adm_binding_path(const ooa_adm_metadata*, uint64_t binding_index, uint32_t kind, uint64_t index, ooa_adm_path_view*) noexcept;
+ooa_status OOA_CALL adm_direct_speaker(const ooa_frame*, uint32_t element_index, ooa_adm_direct_speaker_view*) noexcept;
 } // namespace host

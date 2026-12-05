@@ -103,6 +103,11 @@ void scene_views(ooa_frame& f) {
                 out.signals.push_back(uint64_t(id));
             for (const auto& s : bed->layout)
                 out.speakers.push_back(speaker(s));
+        } else if (auto* direct = std::get_if<AdmDirectSpeaker>(&el.content)) {
+            out.view.kind = OOA_ADM_DIRECT_SPEAKER;
+            out.signals.push_back(uint64_t(direct->signal));
+            for (const auto& label : direct->speaker_labels)
+                out.adm_labels.push_back(label.c_str());
         } else {
             const auto& obj = std::get<MonoObject>(el.content);
             out.view.kind = OOA_OBJECT;
@@ -111,6 +116,10 @@ void scene_views(ooa_frame& f) {
                 auto& update = f.updates.emplace_back().view;
                 update.element_id = out.view.element_id;
                 update.kind = std::holds_alternative<PhysicalRamp>(m) ? OOA_PHYSICAL_LINEAR : OOA_ADM_POLAR;
+                if (const auto* polar = std::get_if<AdmPolarRamp>(&m)) {
+                    update.begin_fraction = {polar->begin_fraction.numerator, polar->begin_fraction.denominator};
+                    update.end_fraction = {polar->end_fraction.numerator, polar->end_fraction.denominator};
+                }
                 update.activation = activation;
                 update.absolute_time_known = 1;
                 std::visit(

@@ -110,7 +110,7 @@ ooa_status ooa_get_api(uint32_t required_major, uint32_t minimum_minor,
 
 bootstrap 检查主版本、最低次版本和表容量，返回实际 major/minor；table_size 是容量真源，返回的 struct_size 保持该值。兼容的旧表前缀可以成功返回。新增函数须同时满足其整个字段落在 table_size 与 written_size 内、指针非空、能力支持。首个 ABI 冻结前，为 Windows 导出和调用约定提供统一宏，并在 macOS、Linux、Windows 的目标架构上验证布局与调用。
 
-`frame_create` 让合成信号、ADM reader 和已有 PCM 宿主直接创建场景帧，避免为渲染单独引入虚构 codec。创建器在工作线程验证并深拷贝描述和 PCM。未来零拷贝入口在真实拷贝瓶颈与明确释放协议出现后单独加入。
+`frame_create` 接收合成信号和宿主已有的 PCM，在工作线程验证并深拷贝描述和 PCM。ABI 1.4 的 ADM 读取器直接交付 `ooa_frame` 与独立持有的绑定元数据。两种帧均可送入通用场景 renderer。[ADM/BW64 宿主接口](HOST_API.md#admbw64-的-c-接口)
 
 `ooa_rational` 与 `ooa_time` 是尺寸固定的值类型，新增语义通过外层可扩展结构或新值类型表达。所有句柄、帧与借用视图归属创建它们的库实例/API 表；配对操作使用同一实例，卸载动态库前释放其全部对象。
 
@@ -125,7 +125,7 @@ create/receive 的输出 handle 指针必须有效，调用一开始将 `*out` �
 | `OOA_OK` | 操作成功；具体接受/输出数量由对应结果给出 |
 | `OOA_NEED_INPUT` | receive 当前无帧，decoder 需要后续输入 |
 | `OOA_NEED_OUTPUT` | 输入队列受输出 backpressure 限制；本次输入消费为零 |
-| `OOA_END` | finish 后输出已排空 |
+| `OOA_END` | 已到达读取终点，或 finish 后输出已排空 |
 | `OOA_CONFIG_CHANGED` | receive到达配置边界；通过pending_config读取类型化配置并确认config_id |
 | `OOA_BUFFER_TOO_SMALL` | 输出空间不足；返回需求，保持当前待处理数据和状态 |
 | `OOA_INVALID_ARGUMENT` | 调用方的字段、容量或句柄契约错误 |
@@ -138,6 +138,8 @@ create/receive 的输出 handle 指针必须有效，调用一开始将 `*out` �
 | `OOA_DEPENDENCY_ERROR` | 已配置后端无法完成操作 |
 | `OOA_ABI_MISMATCH` | ABI 主/次版本或必需结构前缀不匹配 |
 | `OOA_OUT_OF_MEMORY` | 工作线程分配失败 |
+| `OOA_NOT_FOUND` | 输入中缺少显式选定的 programme 或 presentation |
+| `OOA_IO_ERROR` | 读取可定位的输入源失败，包括回调短读 |
 
 数值在头文件冻结时分配。正常流控制与错误使用不同数值区间。调用方按常量处理，通用错误文本只用于展示。
 
@@ -308,7 +310,9 @@ target context 或实际布局变化通过创建新 renderer 生效，decoder �
 
 decoder reset 保留创建时的策略与资源上限，重新应用后端配置，清空所有解码/重构/metadata 历史，并设置调用者提供的新 epoch。epoch 在同一宿主播放会话内唯一，旧值的复用需以所有旧输出均已回收为前提。renderer reset 独立清空自己的 DSP 状态。跨模块的 reset 顺序由宿主负责。
 
-seek 是宿主操作：定位可恢复 AU → 为 decoder/renderer 建立同一新 epoch → 投递 preroll → 保留其 metadata 和滤波贡献 → 只输出目标 sample 后的有效内容。ABI 1.2 的 `access_unit_probe` 给出 E-AC-3 访问单元的边界与节目；预滚动长度由解码器滤波历史与 OAMD 增益斜坡决定，宿主可从帧的更新视图计算，见[宿主接口](HOST_API.md#访问单元seek-与目标切换)。checkpoint 查询属于后续接口。当前 reset 将源样本时钟重新从零起算；有状态 JOC/OAMD 的精确 seek 可从已知起点重放，宿主保留输入 PTS 与源样本映射，并裁去目标前结果。冷启动精度由[最小播放宿主](VALIDATION.md#播放宿主)逐样本测量。
+E-AC-3 seek 是宿主操作：定位可恢复 AU → 为 decoder/renderer 建立同一新 epoch → 投递 preroll → 保留其 metadata 和滤波贡献 → 只输出目标 sample 后的有效内容。ABI 1.2 的 `access_unit_probe` 给出 E-AC-3 访问单元的边界与节目；预滚动长度由解码器滤波历史与 OAMD 增益斜坡决定，宿主可从帧的更新视图计算，见[宿主接口](HOST_API.md#访问单元seek-与目标切换)。checkpoint 查询属于后续接口。当前 reset 将源样本时钟重新从零起算；有状态 JOC/OAMD 的精确 seek 可从已知起点重放，宿主保留输入 PTS 与源样本映射，并裁去目标前结果。冷启动精度由[最小播放宿主](VALIDATION.md#播放宿主)逐样本测量。
+
+ADM 的 `adm_reader_seek` 以目标样本在源 PCM 中定位并更新 epoch。读取器保留跨越目标的原始分数采样区间，宿主用同一 epoch 重置或重建通用场景 renderer。[ADM/BW64 宿主接口](HOST_API.md#admbw64-的-c-接口)
 
 取消采用宿主 generation/epoch 和有界调用：停止提供新输入，当前调用完成后丢弃旧 epoch 结果，再 reset 或销毁。首期在持有同一 session 调用时从其他线程销毁属于调用契约错误；若实测单次调用无法满足响应预算，再引入具有明确内存序和后端边界的取消入口。
 

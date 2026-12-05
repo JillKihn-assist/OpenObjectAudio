@@ -1,10 +1,10 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.3。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.4。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
-`ooa_shared` 构建共享库 `libooa`，唯一公开入口为 `ooa_get_api`。C11 宿主使用 `ooa/ooa.h`，通过函数表管理 decoder、frame 和 renderer。核心的静态 C++ 模块仍用于库内开发。
+`ooa_shared` 构建共享库 `libooa`，唯一公开入口为 `ooa_get_api`。C11 宿主使用 `ooa/ooa.h`，通过函数表管理读取器、解码会话、帧和 renderer。核心的静态 C++ 模块仍用于库内开发。
 
 默认构建可创建、持有和检查合成场景帧。解码会话需要固定 FFmpeg 与 KISS FFT；完整 JOC 场景需要经校验的 ETSI 码表与 QMF 窗。renderer 需要固定 libear，ISF 另外需要标准矩阵。各项来源与构建步骤见 [README](../README.md) 的依赖链接。
 
@@ -23,9 +23,26 @@ ctest --test-dir /tmp/ooa-build --output-on-failure
 cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 ```
 
-当前在 macOS arm64 和 Ubuntu 24.04 arm64／GCC 13 验证了完整 Release 构建、C11／ctypes 宿主链接与安装迁移。两个平台的完整构建均包含固定解码、渲染后端与 CLI；具体运行范围见[验证记录](VALIDATION.md)。安装提供共享库、C 头文件、CMake 包及启用时的 `ooa` 命令。安装目录相对于前缀时，可整体迁移安装目录。宿主以 `find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)` 查找，再链接 `OOA::ooa`。发布打包还需收集对应构建的依赖许可、notice 与源码材料。
+安装提供共享库、C 头文件、CMake 包及启用时的 `ooa` 命令。安装目录相对于前缀时，可整体迁移安装目录。宿主以 `find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)` 查找，再链接 `OOA::ooa`。发布打包还需收集对应构建的依赖许可、notice 与源码材料。各版本的构建、安装迁移与平台结果见[验证记录](VALIDATION.md)。
 
 安装后可通过[独立 SDK 消费测试](../tests/installed/README.md)验证导出的 CMake 包、C11 接口、ctypes 加载及已启用的解码/渲染行为。测试工程直接链接指定安装前缀，也适用于无后端的最小构建。[`tools/build_sdk.py`](SDK_BUILD.md) 把依赖构建、库构建、测试、安装和迁移后的消费测试串成一条可重跑的流程。安装目录另含 [Python 基础解码封装](PYTHON.md)，CMake 包以 `OpenObjectAudio_PYTHON_DIR` 给出其位置。
+
+## ADM/BW64 的 C 接口
+
+ABI 1.4 将 `adm_direct_polar_v1` 读取器接入 `libooa`。构建时提供 `OOA_ADM_PREFIX` 和 `OOA_BW64_PREFIX`，宿主通过 `query_capability` 查询 `OOA_CAP_ADM_READ`。默认核心返回 `supported=0`，读取器打开入口返回 `OOA_UNSUPPORTED`。渲染另外查询 `OOA_CAP_SCENE_RENDER`，该能力由配置的 libear 后端提供。两项能力各自可用，具体输入和目标布局按[格式 profile](formats/adm-bw64.md)准入。
+
+用 `ooa_get_api(OOA_ABI_MAJOR, 4, sizeof(api), &api)` 获取包含 ADM 入口的函数表，检查返回状态、`written_size` 和对应函数指针。以下视图均由宿主清零并设置结构体容量。
+
+1. **打开输入**。清零 `ooa_adm_input` 并设置 `struct_size`，填写固定的 `byte_count`、`context` 和带 `OOA_CALL` 的 `read_at` 回调。长度至多为 `INT64_MAX`。回调同步读取库请求的非空、界内字节范围，填满 `dst` 后返回 `OOA_OK`。短读或读取错误应返回错误，库以 `OOA_IO_ERROR` 报告失败范围的起始偏移。回调目标缓冲区的借用限于当次回调。输入描述符和配置只在 `adm_reader_open` 期间借用。打开成功后，宿主保持数据源、上下文及回调有效，直至 `adm_reader_destroy` 返回。打开失败即结束借用。
+2. **选择节目**。向 `adm_reader_open` 传入 NULL 配置可采用默认节目选择、epoch 0 和默认资源预算。使用 `ooa_adm_config` 时，`programme_id` 为可选的 NUL 结尾字符串，借用期为打开调用；`epoch` 标识首段时间轴。可用 `ooa_adm_limits` 逐项覆盖预算，NULL、零值与超出结构体长度的字段都采用原默认值。要先列出节目，可打开默认呈现并取得元数据，再按所选 ID 打开新的读取器。
+3. **获取元数据**。`adm_reader_metadata` 每次交付一个独立持有的句柄，使用 `adm_metadata_release` 释放。`adm_metadata_info` 提供源 PCM 格式、源长度、实际可读长度、可选的节目声明长度、profile、所选节目和原始 AXML 字节。`adm_programme` 按索引返回 programme 的 ID、名称和原始时间字符串。`adm_binding` 交付元素与信号 ID，以及 content、channel、TrackUID、物理轨号与 CHNA 行；使用 `adm_binding_path` 查询对象路径及 pack 路径。物理轨号从 1 开始，查询索引、CHNA 行、pack 实例和槽及路径出现序号从 0 开始。可选字段以标志或 NULL 表示，缺少 AXML 时为 NULL 和零长度。
+4. **读取帧**。`adm_reader_read(reader, max_frames, &frame, diagnostic)` 要求正帧数。返回 `OOA_OK` 时交付一个 `ooa_frame` 引用，可在场景或资源边界处少于请求帧数。读到实际可读长度后返回 `OOA_END`，帧指针为 NULL。失败时帧指针为 NULL，逻辑位置和 epoch 保持原值。`adm_reader_position` 给出下一未交付样本的位置。`frame_info` 报告 `OOA_SCENE_PROFILE`。`frame_signal` 提供渲染前 PCM，`frame_element` 提供与绑定视图一致的元素和信号身份。
+5. **读取原生场景视图**。`frame_update` 的 `OOA_ADM_POLAR` 更新以整数采样时刻减去相应的 `begin_fraction` 或 `end_fraction` 表达每个绝对端点，分数为 `numerator / denominator`，分母至少为 1。其他更新类型的这两个字段为零。ADM 扬声器的 `kind` 为 `OOA_ADM_DIRECT_SPEAKER`，关联一个信号，输出路由由其原生元数据决定。`adm_direct_speaker` 按帧内元素索引提供位置、线性幅度增益、可选位置范围、频率字段、common pack ID 和原序扬声器标签。
+6. **渲染与跳转**。按元数据采样率和当前 epoch 以 `OOA_SCENE_PROFILE` 调用 `renderer_create`，用 `renderer_speaker` 查询目标顺序，再用 `renderer_process` 写入宿主提供的浮点 PCM 平面。跳转调用 `adm_reader_seek(reader, sample, new_epoch, diagnostic)`，成功后以目标 epoch 重置或重建 renderer。跳转可到达精确 EOF，超出可读长度时保持位置与 epoch。遇到 I/O 错误时，下一次成功 seek 可恢复读取。跨越目标样本的 polar 运动保留原始端点。
+
+同一读取器的操作和回调在宿主工作线程串行执行。已交付帧与元数据句柄在读取器销毁后保持有效。使用 `frame_retain` 和 `frame_release` 管理帧引用。帧内借用指针（含扬声器标签）有效至最后一个帧引用释放，元数据内字符串与 AXML 有效至对应元数据句柄释放。卸载共享库前释放其创建的所有句柄。[独立 C11 宿主示例](../examples/c_adm_player.c)
+
+打开、读取和跳转可接收由宿主初始化并设置 `struct_size` 的 `ooa_adm_diagnostic`，也可传 NULL。诊断报告状态、容器/XML/绑定/时间线/读取阶段和已知位置。字节偏移相对于出错的容器或 AXML，XML 行号从 1 开始，列与 CHNA 行从 0 开始。`message` 提供最多 255 字节的消息前缀，以 NUL 结尾。`message_bytes` 报告完整 UTF-8 消息的字节数（不含 NUL）。`OOA_OK` 与 `OOA_END` 清空位置和消息。诊断结构至少容纳输出头，过小时返回 `OOA_ABI_MISMATCH` 并保持读取状态。节目缺席、绑定歧义、损坏数据与资源超限分别报告 `OOA_NOT_FOUND`、`OOA_BINDING_UNRESOLVED`、`OOA_CORRUPT` 和 `OOA_LIMIT_EXCEEDED`。
 
 ## IAMF/OAR 的 C 接口
 
@@ -88,7 +105,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口。ABI 1.1 和 1.2 宿主继续以原表容量协商，库只写入完整字段，并报告当前次版本与完整函数表大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点。ABI 1.1、1.2 和 1.3 宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 

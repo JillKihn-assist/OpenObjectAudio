@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 3u
+#define OOA_ABI_MINOR 4u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -41,7 +41,8 @@ enum {
     OOA_DEPENDENCY_ERROR = -9,
     OOA_ABI_MISMATCH = -10,
     OOA_OUT_OF_MEMORY = -11,
-    OOA_NOT_FOUND = -12
+    OOA_NOT_FOUND = -12,
+    OOA_IO_ERROR = -13
 };
 typedef struct ooa_decoder ooa_decoder;
 typedef struct ooa_frame ooa_frame;
@@ -180,7 +181,7 @@ enum {
     OOA_TOP_SURROUND_RIGHT,
     OOA_LFE2
 };
-enum { OOA_DIRECT_SPEAKERS, OOA_OBJECT, OOA_OAMD_BED, OOA_OAMD_ISF, OOA_OAMD_DYNAMIC };
+enum { OOA_DIRECT_SPEAKERS, OOA_OBJECT, OOA_OAMD_BED, OOA_OAMD_ISF, OOA_OAMD_DYNAMIC, OOA_ADM_DIRECT_SPEAKER };
 enum { OOA_PHYSICAL_LINEAR, OOA_ADM_POLAR, OOA_OAMD_NATIVE };
 enum { OOA_PREVIOUS, OOA_INITIAL, OOA_UPDATE, OOA_UNBOUND_UPDATE };
 enum {
@@ -214,7 +215,7 @@ enum {
     OOA_STAGE_OAR_RENDER
 };
 enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, OOA_CAP_ISF, OOA_CAP_REALTIME,
-       OOA_CAP_IAMF_DECODE, OOA_CAP_OAR_RENDER };
+       OOA_CAP_IAMF_DECODE, OOA_CAP_OAR_RENDER, OOA_CAP_ADM_READ };
 /* For OOA_CAP_OAMD_RENDER, a known profile selects one algorithm. The query
    returns OOA_OK and supported=0 for unavailable IDs. Omitting the selection
    queries the default. Other features reject an explicit selection. */
@@ -392,6 +393,7 @@ typedef struct {
     double screen_factor, depth_factor;
     uint64_t additional_bit_offset, additional_bit_count;
 } ooa_oamd_state;
+typedef struct { uint64_t numerator, denominator; } ooa_sample_fraction;
 /* An unbound inspect update has element_id zero and a null effective_state.
    OAMD states are indexed by native slot. The current and previous snapshots
    retain their original activation times, including those before this frame. */
@@ -406,6 +408,8 @@ typedef struct {
     const ooa_oamd_state *native_state, *effective_state;
     uint32_t absolute_time_known, slot_known;
     ooa_slot slot;
+    /* ADM_POLAR times are begin_sample/end_sample less these fractions. */
+    ooa_sample_fraction begin_fraction, end_fraction;
 } ooa_update_view;
 typedef struct {
     OOA_OUT_HEADER;
@@ -625,6 +629,83 @@ typedef struct {
     ooa_speaker speaker;
 } ooa_oar_channel_view;
 
+/* Read an entire nonempty byte range or return a non-OK status. The context and
+   callback remain borrowed until reader destruction. Input/config descriptors
+   and programme_id are borrowed only during open. */
+typedef struct ooa_adm_reader ooa_adm_reader;
+typedef struct ooa_adm_metadata ooa_adm_metadata;
+typedef ooa_status (OOA_CALL *ooa_adm_read_at)(void* context, uint64_t offset, uint8_t* dst, uint64_t size);
+typedef struct {
+    uint32_t struct_size, required_flags;
+    void* context;
+    ooa_adm_read_at read_at;
+    uint64_t byte_count;  /* Fixed source extent, at most INT64_MAX. */
+} ooa_adm_input;
+typedef struct {
+    uint32_t struct_size;
+    uint64_t max_axml_bytes, max_xml_expanded_name_bytes, max_xml_nodes, max_xml_depth,
+        max_graph_depth, max_expanded_paths, max_time_digits, max_binding_work,
+        max_compiled_blocks, max_compiled_items, max_endpoint_checks, max_frame_metadata_bytes,
+        max_container_chunks;
+    uint32_t max_chna_slots, max_ds64_entries;
+    uint64_t max_pcm_bytes_per_read;
+} ooa_adm_limits;
+typedef struct {
+    uint32_t struct_size, required_flags;
+    const char* programme_id;
+    uint64_t epoch;
+    const ooa_adm_limits* limits;
+} ooa_adm_config;
+enum { OOA_ADM_STAGE_CONTAINER, OOA_ADM_STAGE_XML, OOA_ADM_STAGE_BINDING, OOA_ADM_STAGE_TIMELINE, OOA_ADM_STAGE_READER };
+/* Byte offsets use the container or AXML origin. XML lines are one-based,
+   columns and CHNA rows are zero-based. Callback I/O reports the first byte
+   of the requested range. */
+typedef struct {
+    OOA_OUT_HEADER;
+    ooa_status status;
+    uint32_t stage, byte_known, xml_line_known, xml_column_known, chna_row_known;
+    uint64_t byte_offset, xml_line, xml_column;
+    uint32_t chna_row;
+    uint64_t message_bytes;  /* Full UTF-8 message length excluding NUL. */
+    char message[256];       /* Always NUL terminated when written. */
+} ooa_adm_diagnostic;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t sample_rate, channels, bits_per_sample, declared_programme_frames_known, explicit_version_known, explicit_version;
+    uint64_t source_frames, readable_frames, declared_programme_frames, programme_count, element_count;
+    const char *profile, *selected_programme;
+    const uint8_t* axml;
+    uint64_t axml_bytes;
+} ooa_adm_metadata_view;
+typedef struct {
+    OOA_OUT_HEADER;
+    const char *id, *name, *start, *end;
+} ooa_adm_programme_view;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint64_t element_id, signal_id;
+    const char *content_id, *channel_id, *uid;
+    uint64_t content_occurrence, object_path_count, pack_path_count, pack_instance, slot;
+    uint32_t physical_track_known, physical_track, chna_row_known, chna_row;
+} ooa_adm_binding_view;
+enum { OOA_ADM_OBJECT_PATH, OOA_ADM_PACK_PATH };
+typedef struct {
+    OOA_OUT_HEADER;
+    const char *id;
+    uint64_t occurrence;  /* object references only, zero for pack path */
+} ooa_adm_path_view;
+typedef struct { uint32_t present; double value; } ooa_adm_optional_double;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint64_t signal_id;
+    double azimuth, elevation, distance, gain;
+    ooa_adm_optional_double azimuth_min, azimuth_max, elevation_min, elevation_max,
+        distance_min, distance_max, low_pass, high_pass;
+    const char* common_pack_id;
+    const char* const* speaker_labels;
+    uint64_t speaker_label_count;
+} ooa_adm_direct_speaker_view;
+
 /* create/receive clear the output handle before validation. Frame getters,
    retain and release may run concurrently while the caller owns a reference.
    pending_config views survive repeated reads and finish until their pending
@@ -693,6 +774,25 @@ typedef struct {
        that valid range's exclusive end plus tail_samples. Insufficient capacity
        reports required_frames and preserves the tail for a retry. */
     ooa_status(OOA_CALL* renderer_drain_audio)(ooa_renderer*, const ooa_audio_buffer*, ooa_render_result*);
+    /* ABI 1.4. A NULL config or a zero limit selects the reader defaults. Optional diagnostic
+       storage belongs to the caller. A successful read transfers one frame ref.
+       END and failure return no frame. Seek accepts readable EOF. After an I/O
+       error, seek to the current position to resume there with the chosen epoch.
+       Each metadata query returns an independently owned handle; its view
+       pointers remain valid until adm_metadata_release. Native DirectSpeakers
+       use the same element index as frame_element. */
+    ooa_status(OOA_CALL* adm_reader_open)(const ooa_adm_input*, const ooa_adm_config*, ooa_adm_reader**, ooa_adm_diagnostic*);
+    void(OOA_CALL* adm_reader_destroy)(ooa_adm_reader*);
+    ooa_status(OOA_CALL* adm_reader_read)(ooa_adm_reader*, uint32_t max_frames, ooa_frame**, ooa_adm_diagnostic*);
+    ooa_status(OOA_CALL* adm_reader_seek)(ooa_adm_reader*, uint64_t sample, uint64_t new_epoch, ooa_adm_diagnostic*);
+    ooa_status(OOA_CALL* adm_reader_position)(const ooa_adm_reader*, uint64_t* sample);
+    ooa_status(OOA_CALL* adm_reader_metadata)(const ooa_adm_reader*, ooa_adm_metadata**);
+    void(OOA_CALL* adm_metadata_release)(ooa_adm_metadata*);
+    ooa_status(OOA_CALL* adm_metadata_info)(const ooa_adm_metadata*, ooa_adm_metadata_view*);
+    ooa_status(OOA_CALL* adm_programme)(const ooa_adm_metadata*, uint64_t index, ooa_adm_programme_view*);
+    ooa_status(OOA_CALL* adm_binding)(const ooa_adm_metadata*, uint64_t index, ooa_adm_binding_view*);
+    ooa_status(OOA_CALL* adm_binding_path)(const ooa_adm_metadata*, uint64_t binding_index, uint32_t kind, uint64_t index, ooa_adm_path_view*);
+    ooa_status(OOA_CALL* adm_direct_speaker)(const ooa_frame*, uint32_t element_index, ooa_adm_direct_speaker_view*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

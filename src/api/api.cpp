@@ -35,6 +35,11 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         result.supported = 1;
         break;
+    case OOA_CAP_ADM_READ:
+#ifdef OOA_HAVE_ADM
+        result.supported = 1;
+#endif
+        break;
     case OOA_CAP_IAMF_DECODE:
     case OOA_CAP_OAR_RENDER:
 #ifdef OOA_HAVE_IAMF
@@ -56,7 +61,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_OAR_RENDER)
+        if (q.feature > OOA_CAP_ADM_READ)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);
@@ -123,7 +128,19 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          oar_create,
                          oar_info,
                          oar_channel,
-                         renderer_drain_audio};
+                         renderer_drain_audio,
+                         adm_reader_open,
+                         adm_reader_destroy,
+                         adm_reader_read,
+                         adm_reader_seek,
+                         adm_reader_position,
+                         adm_reader_metadata,
+                         adm_metadata_release,
+                         adm_metadata_info,
+                         adm_programme,
+                         adm_binding,
+                         adm_binding_path,
+                         adm_direct_speaker};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

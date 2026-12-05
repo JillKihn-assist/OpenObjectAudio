@@ -330,8 +330,6 @@ if(OOA_IAMF_PREFIX)
     include(cmake/OOAIamfSdk.cmake)
 endif()
 
-include(cmake/OOAHost.cmake)
-
 set(OOA_ADM_PREFIX "" CACHE PATH "Private ADM/Expat prefix built by third_party/adm")
 set(OOA_BW64_PREFIX "" CACHE PATH "Private libbw64 prefix built by third_party/bw64")
 if(OOA_ADM_PREFIX)
@@ -346,3 +344,5 @@ endif()
 if(TARGET ooa_adm_reader AND TARGET ooa_libear)
     include(cmake/OOAAdmSdk.cmake)
 endif()
+
+include(cmake/OOAHost.cmake)

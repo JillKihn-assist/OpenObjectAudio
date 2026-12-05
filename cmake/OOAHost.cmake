@@ -13,7 +13,7 @@ if(TARGET ooa_eac3_backend AND TARGET ooa_joc_scene_binding)
 endif()
 
 add_library(ooa_api_objects OBJECT
-    src/api/api.cpp src/api/decoder.cpp src/api/frame.cpp src/api/native.cpp src/api/probe.cpp src/api/render.cpp src/api/iamf.cpp)
+    src/api/api.cpp src/api/decoder.cpp src/api/frame.cpp src/api/native.cpp src/api/probe.cpp src/api/render.cpp src/api/iamf.cpp src/api/adm.cpp)
 target_link_libraries(ooa_api_objects PRIVATE ooa)
 target_compile_definitions(ooa_api_objects PRIVATE OOA_BUILD_SHARED OOA_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(ooa_api_objects PROPERTIES CXX_EXTENSIONS OFF)
@@ -23,7 +23,8 @@ foreach(ooa_module_macro IN ITEMS
         "ooa_joc_scene_binding|OOA_HAVE_BINDING"
         "ooa_renderer|OOA_HAVE_RENDERER"
         "ooa_oamd_renderer|OOA_HAVE_OAMD_RENDERER"
-        "ooa_iamf_adapter|OOA_HAVE_IAMF")
+        "ooa_iamf_adapter|OOA_HAVE_IAMF"
+        "ooa_adm_reader|OOA_HAVE_ADM")
     string(REPLACE "|" ";" ooa_pair "${ooa_module_macro}")
     list(GET ooa_pair 0 ooa_module)
     list(GET ooa_pair 1 ooa_macro)
@@ -81,7 +82,7 @@ if(BUILD_TESTING)
     add_test(NAME ooa.c_api COMMAND ooa_c_api_tests "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3"
         "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
     # Compile old hosts with the exact shipped headers and run them against the current binary.
-    foreach(minor IN ITEMS 1 2)
+    foreach(minor IN ITEMS 1 2 3)
         set(target ooa_c_api_abi_1_${minor}_tests)
         add_executable(${target} tests/c_api_tests.c)
         target_compile_features(${target} PRIVATE c_std_11)
@@ -100,6 +101,39 @@ if(BUILD_TESTING)
     target_compile_features(ooa_c_api_allocation_tests PRIVATE cxx_std_20)
     target_link_libraries(ooa_c_api_allocation_tests PRIVATE ooa_c)
     add_test(NAME ooa.c_api_allocation COMMAND ooa_c_api_allocation_tests "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3")
+    add_executable(ooa_adm_c_api_tests tests/adm_c_api_tests.c)
+    target_compile_features(ooa_adm_c_api_tests PRIVATE c_std_11)
+    target_link_libraries(ooa_adm_c_api_tests PRIVATE ooa_shared)
+    set_target_properties(ooa_adm_c_api_tests PROPERTIES C_EXTENSIONS OFF)
+    if(UNIX)
+        target_link_libraries(ooa_adm_c_api_tests PRIVATE m)
+    endif()
+    set(adm_fixture_dir "${PROJECT_BINARY_DIR}/adm-c-fixtures")
+    if(TARGET ooa_adm_reader)
+        add_executable(ooa_adm_c_api_fixture tests/adm_c_api_fixture.cpp)
+        target_compile_features(ooa_adm_c_api_fixture PRIVATE cxx_std_20)
+        add_test(NAME ooa.adm_c_api_fixture COMMAND ooa_adm_c_api_fixture "${adm_fixture_dir}")
+        set_tests_properties(ooa.adm_c_api_fixture PROPERTIES FIXTURES_SETUP adm_c_data)
+        add_test(NAME ooa.adm_c_api COMMAND ooa_adm_c_api_tests "${adm_fixture_dir}")
+        add_executable(ooa_adm_c_api_allocation_tests tests/adm_c_api_allocation_tests.cpp)
+        target_compile_features(ooa_adm_c_api_allocation_tests PRIVATE cxx_std_20)
+        target_link_libraries(ooa_adm_c_api_allocation_tests PRIVATE ooa_c)
+        add_test(NAME ooa.adm_c_api_allocation COMMAND ooa_adm_c_api_allocation_tests "${adm_fixture_dir}/common-stereo.wav")
+        set_tests_properties(ooa.adm_c_api ooa.adm_c_api_allocation PROPERTIES FIXTURES_REQUIRED adm_c_data)
+        if(TARGET ooa_renderer)
+            add_executable(ooa_c_adm_player examples/c_adm_player.c)
+            target_compile_features(ooa_c_adm_player PRIVATE c_std_11)
+            target_link_libraries(ooa_c_adm_player PRIVATE ooa_shared)
+            set_target_properties(ooa_c_adm_player PROPERTIES C_EXTENSIONS OFF)
+            if(UNIX)
+                target_link_libraries(ooa_c_adm_player PRIVATE m)
+            endif()
+            add_test(NAME ooa.c_adm_player COMMAND ooa_c_adm_player "${adm_fixture_dir}/common-stereo.wav" stereo)
+            set_tests_properties(ooa.c_adm_player PROPERTIES FIXTURES_REQUIRED adm_c_data SKIP_RETURN_CODE 77)
+        endif()
+    else()
+        add_test(NAME ooa.adm_c_api_disabled COMMAND ooa_adm_c_api_tests "${adm_fixture_dir}" --disabled)
+    endif()
     if(TARGET ooa_iamf_adapter)
         add_executable(ooa_iamf_c_api_fixture tests/iamf_c_api_fixture.cpp)
         target_compile_features(ooa_iamf_c_api_fixture PRIVATE cxx_std_20)
@@ -201,7 +235,9 @@ endif()
 
 if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
-            ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
+            ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
+            ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
+            ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
             ooa_stream_lifetime_tests ooa_cli ooa_cli_fixture)
         if(TARGET ${ooa_consumer})
             target_compile_options(${ooa_consumer} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)

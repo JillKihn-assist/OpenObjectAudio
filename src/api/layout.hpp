@@ -95,7 +95,8 @@ OOA_LAYOUT(ooa_update_view,
     OOA_FIELD_END(native_element_index), OOA_FIELD_END(native_update_index), OOA_FIELD_END(slot_index),
     OOA_FIELD_END(block_offset_factor), OOA_FIELD_END(payload_sample_offset), OOA_FIELD_END(ramp_samples),
     OOA_FIELD_END(native_state), OOA_FIELD_END(effective_state), OOA_FIELD_END(absolute_time_known),
-    OOA_FIELD_END(slot_known), OOA_FIELD_END(slot))
+    OOA_FIELD_END(slot_known), OOA_FIELD_END(slot),
+    OOA_FIELD_END(begin_fraction), OOA_FIELD_END(end_fraction))
 OOA_LAYOUT(ooa_blob_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(format_namespace), OOA_FIELD_END(version), OOA_FIELD_END(payload_id), OOA_FIELD_END(access_unit),
@@ -182,7 +183,19 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(oar_create),
     OOA_FIELD_END(oar_info),
     OOA_FIELD_END(oar_channel),
-    OOA_FIELD_END(renderer_drain_audio))
+    OOA_FIELD_END(renderer_drain_audio),
+    OOA_FIELD_END(adm_reader_open),
+    OOA_FIELD_END(adm_reader_destroy),
+    OOA_FIELD_END(adm_reader_read),
+    OOA_FIELD_END(adm_reader_seek),
+    OOA_FIELD_END(adm_reader_position),
+    OOA_FIELD_END(adm_reader_metadata),
+    OOA_FIELD_END(adm_metadata_release),
+    OOA_FIELD_END(adm_metadata_info),
+    OOA_FIELD_END(adm_programme),
+    OOA_FIELD_END(adm_binding),
+    OOA_FIELD_END(adm_binding_path),
+    OOA_FIELD_END(adm_direct_speaker))
 OOA_LAYOUT(ooa_probe_input,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(bytes), OOA_FIELD_END(byte_count),
     OOA_FIELD_END(at_end), OOA_FIELD_END(reserved))
@@ -223,6 +236,55 @@ OOA_LAYOUT(ooa_oar_info,
 OOA_LAYOUT(ooa_oar_channel_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(name), OOA_FIELD_END(speaker_known), OOA_FIELD_END(speaker))
+OOA_LAYOUT(ooa_adm_input,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(context),
+    OOA_FIELD_END(read_at), OOA_FIELD_END(byte_count))
+OOA_LAYOUT(ooa_adm_limits,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(max_axml_bytes),
+    OOA_FIELD_END(max_xml_expanded_name_bytes), OOA_FIELD_END(max_xml_nodes),
+    OOA_FIELD_END(max_xml_depth), OOA_FIELD_END(max_graph_depth), OOA_FIELD_END(max_expanded_paths),
+    OOA_FIELD_END(max_time_digits), OOA_FIELD_END(max_binding_work), OOA_FIELD_END(max_compiled_blocks),
+    OOA_FIELD_END(max_compiled_items), OOA_FIELD_END(max_endpoint_checks),
+    OOA_FIELD_END(max_frame_metadata_bytes), OOA_FIELD_END(max_container_chunks),
+    OOA_FIELD_END(max_chna_slots), OOA_FIELD_END(max_ds64_entries),
+    OOA_FIELD_END(max_pcm_bytes_per_read))
+OOA_LAYOUT(ooa_adm_config,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(programme_id),
+    OOA_FIELD_END(epoch), OOA_FIELD_END(limits))
+OOA_LAYOUT(ooa_adm_diagnostic,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(status), OOA_FIELD_END(stage), OOA_FIELD_END(byte_known),
+    OOA_FIELD_END(xml_line_known), OOA_FIELD_END(xml_column_known), OOA_FIELD_END(chna_row_known),
+    OOA_FIELD_END(byte_offset), OOA_FIELD_END(xml_line), OOA_FIELD_END(xml_column),
+    OOA_FIELD_END(chna_row), OOA_FIELD_END(message_bytes), OOA_FIELD_END(message))
+OOA_LAYOUT(ooa_adm_metadata_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(sample_rate), OOA_FIELD_END(channels), OOA_FIELD_END(bits_per_sample),
+    OOA_FIELD_END(declared_programme_frames_known), OOA_FIELD_END(explicit_version_known),
+    OOA_FIELD_END(explicit_version), OOA_FIELD_END(source_frames), OOA_FIELD_END(readable_frames),
+    OOA_FIELD_END(declared_programme_frames), OOA_FIELD_END(programme_count),
+    OOA_FIELD_END(element_count), OOA_FIELD_END(profile), OOA_FIELD_END(selected_programme),
+    OOA_FIELD_END(axml), OOA_FIELD_END(axml_bytes))
+OOA_LAYOUT(ooa_adm_programme_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(id), OOA_FIELD_END(name), OOA_FIELD_END(start), OOA_FIELD_END(end))
+OOA_LAYOUT(ooa_adm_binding_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(element_id), OOA_FIELD_END(signal_id), OOA_FIELD_END(content_id),
+    OOA_FIELD_END(channel_id), OOA_FIELD_END(uid), OOA_FIELD_END(content_occurrence),
+    OOA_FIELD_END(object_path_count), OOA_FIELD_END(pack_path_count), OOA_FIELD_END(pack_instance),
+    OOA_FIELD_END(slot), OOA_FIELD_END(physical_track_known), OOA_FIELD_END(physical_track),
+    OOA_FIELD_END(chna_row_known), OOA_FIELD_END(chna_row))
+OOA_LAYOUT(ooa_adm_path_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(id), OOA_FIELD_END(occurrence))
+OOA_LAYOUT(ooa_adm_direct_speaker_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(signal_id), OOA_FIELD_END(azimuth), OOA_FIELD_END(elevation), OOA_FIELD_END(distance),
+    OOA_FIELD_END(gain), OOA_FIELD_END(azimuth_min), OOA_FIELD_END(azimuth_max),
+    OOA_FIELD_END(elevation_min), OOA_FIELD_END(elevation_max), OOA_FIELD_END(distance_min),
+    OOA_FIELD_END(distance_max), OOA_FIELD_END(low_pass), OOA_FIELD_END(high_pass),
+    OOA_FIELD_END(common_pack_id), OOA_FIELD_END(speaker_labels), OOA_FIELD_END(speaker_label_count))
 #undef OOA_LAYOUT
 #undef OOA_FIELD_END
 template<class T> ooa_status input(const T* src, T& value, uint32_t minimum) {

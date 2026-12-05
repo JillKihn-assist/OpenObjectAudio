@@ -588,9 +588,11 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     token = secrets.token_hex(4)
     staging = install_root / f".{name}.staging-{token}"
     relocated = install_root / f".{name} relocated-{token}"
+    adm_c_scratch = build_dir / f"installed-adm-c-consumer-{token}"
     iamf_c_scratch = build_dir / f"installed-iamf-c-consumer-{token}"
     scratch = [build_dir / f"installed-consumer-{token}", build_dir / f"installed-adm-consumer-{token}",
-               build_dir / f"adm-fixtures-{token}", build_dir / f"installed-iamf-consumer-{token}", iamf_c_scratch]
+               build_dir / f"adm-fixtures-{token}", build_dir / f"installed-iamf-consumer-{token}",
+               adm_c_scratch, iamf_c_scratch]
     consumers = []
 
     def consume(source: str, tree: Path, package: str, *definitions: str) -> None:
@@ -627,6 +629,13 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         if adm_writer and "OpenObjectAudioAdm" in package_dirs:
             run([str(adm_writer), "--write-fixtures", str(scratch[2])], log, env=env)
             consume("tests/installed_adm", scratch[1], "OpenObjectAudioAdm", f"-DOOA_ADM_FIXTURE_DIR={scratch[2]}")
+        adm_c_writer = built_program(build_dir, "ooa_adm_c_api_fixture", build_type)
+        if adm_c_writer:
+            fixtures = adm_c_scratch / "fixtures"
+            fixtures.mkdir(parents=True)
+            run([str(adm_c_writer), str(fixtures)], log, env=env)
+            consume("tests/installed_adm_c", adm_c_scratch / "build", "OpenObjectAudio",
+                    f"-DOOA_ADM_C_FIXTURE_DIR={fixtures}")
         if "OpenObjectAudioIamf" in package_dirs:
             consume("tests/installed_iamf", scratch[3], "OpenObjectAudioIamf")
         iamf_writer = built_program(build_dir, "ooa_iamf_c_api_fixture", build_type)

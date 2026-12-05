@@ -1,6 +1,6 @@
 # OpenObjectAudio 顶层架构
 
-文档版本：0.3 设计草案 · 核对日期：2026-11-29
+文档版本：0.3 设计草案 · 核对日期：2026-12-05
 
 本文定义 libooa 的职责、数据契约和发布门槛。文中的目标接口和处理路径属于设计；当前实现范围见第 12 节。[API_DESIGN.md](API_DESIGN.md) 定义 C ABI 设计基线，[HOST_API.md](HOST_API.md) 记录当前开发预览，[ROADMAP.md](ROADMAP.md) 定义可测交付。
 
@@ -32,7 +32,9 @@ flowchart TD
     H --> C[版本化 C API]
     F --> C
     C --> D[Decoder session]
-    H --> A[实验性 ADM C++ Reader]
+    C --> A[可选 ADM Reader]
+    H --> E[实验性 ADM C++ SDK]
+    E --> A
     A --> X[BW64 PCM 与 ADM 来源投影]
     X --> S
     D --> P[载体 framing 与原生元数据解析]
@@ -62,13 +64,13 @@ flowchart TD
 | `codecs/eac3` | 基础 E-AC-3 PCM、原始声道顺序、codec 延迟与增益状态 | `core`、选定 codec 后端 | codec 历史和输出队列 |
 | `codecs/joc` | QMF、重构参数和对象信号合成 | `core`、基础 PCM 与定界后的 JOC 数据 | 滤波、插值和重构历史 |
 | `adapters/joc_scene` | OAMD 到场景的身份绑定、时序、presentation 与语义记录 | `scene`、原生元数据 | 活跃对象、更新状态、绑定证据 |
-| `adm`、可选 BW64 I/O | 源文档、节目选择、pack 分配、轨道身份与精确时间；按块交付 PCM | `scene`、libadm、libbw64、Expat | 一个拥有型输入、共享定义与谱系、不可变时间线、逻辑读取位置 |
+| `adm`、可选 BW64 I/O | 源文档、节目选择、pack 分配、轨道身份与精确时间；按块交付 PCM | `scene`、libadm、libbw64、Expat | 可定位输入、共享定义与谱系、不可变时间线、逻辑读取位置 |
 | `render` | 场景到目标扬声器 PCM，已支持语义的空间处理和增益 | `scene`、`geometry`、选定 renderer 后端 | panner、ramp、滤波和延迟历史 |
 | `api` | C ABI、错误转换、能力查询与所有权 | 以上库内模块 | opaque handle |
 | `tools/ooa`、可选 `io` | 文件/容器读写、报告、CLI 策略 | 公共 C API、核心同步帧读取器、选定 I/O 库 | 文件句柄、seek 索引、输出事务 |
 | 宿主 transport | 线程、预解码队列、取消、时钟、seek、设备和效果链 | 公共 API | 播放生命周期 |
 
-表中的目录是目标职责映射，迁移可随功能实现分批完成。C SDK 的 `libooa` 与实验性 ADM C++ SDK 的 `libooa_adm` 独立安装。后者私有链接固定依赖并隐藏其符号，公共头只包含第一方和标准库类型；两个套件通过各自接口消费拥有型数据。
+表中的目录是目标职责映射，迁移可随功能实现分批完成。启用 ADM 的 `libooa` 与实验性 C++ 套件的 `libooa_adm` 共享读取器实现，各自链接固定依赖并独立安装。C 接口借用宿主的同步 `read_at` 数据源，向宿主交付独立持有的帧和元数据。C++ 套件接收独占流或打开文件，公共头使用第一方和标准库类型。
 
 ### 3.1 JOC 的首条处理路径
 
@@ -270,7 +272,7 @@ decoder数据路径失败统一进入需reset的Error状态；已移交帧按引
 
 仓库当前提供内部 C++ 原型：有界 bit reader、E-AC-3 连续及增量分帧、ISO BMFF AU 结构核验、EMDF/JOC/OAMD 原生解码、物理坐标与源/目标 speaker layout、拥有型 SceneFrame。可选组件包含固定 FFmpeg 的基础 PCM/元数据事务、QMF 与流式 JOC 信号重构，以及 libear 已知场景直接声 renderer。原生床身份和参考播放位置分别声明。原生信号绑定、有效端点、端到端 DecoderSession、C 函数表和文件 CLI 已接入。完整空间属性、更多载体和稳定宿主交付继续按阶段验证。
 
-ADM/BW64 的 `adm_direct_polar_v1` 已实现原始 PCM 与来源绑定、分数采样时间线和通用场景读取。[独立 C++ 套件](../tests/installed_adm/README.md)公开 Reader、SceneFrame、扬声器几何及 EarRenderer 的明确子集，要求匹配的 C++ 工具链并随版本重新编译。其余 C++ 接口继续作为内部原型演进。具体输入和处理范围见 [ADM/BW64 合同](formats/adm-bw64.md)，测试数量和平台范围以对应构建记录为准。
+ADM/BW64 的 `adm_direct_polar_v1` 已实现原始 PCM 与来源绑定、分数采样时间线和通用场景读取。[C ABI 1.4](HOST_API.md#admbw64-的-c-接口)提供可选读取、seek、绑定元数据和 ADM 原生场景视图。渲染使用通用场景能力。[独立 C++ 套件](../tests/installed_adm/README.md)公开 Reader、SceneFrame、扬声器几何及 EarRenderer 的明确子集，要求匹配的 C++ 工具链并随版本重新编译。其余 C++ 接口继续作为内部原型演进。具体输入和处理范围见 [ADM/BW64 合同](formats/adm-bw64.md)，测试数量和平台范围以对应构建记录为准。
 
 | 决策 | 当前方向 | 稳定前所需证据 |
 | --- | --- | --- |

@@ -21,18 +21,19 @@ add_test(NAME ooa.installed_c_api
     COMMAND ooa_installed_c_api_tests "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_mono.ac3"
         "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_room.ec3"
 )
-# The same tests built against the ABI 1.1 header, as an existing host was.
-add_executable(ooa_installed_c_api_abi_1_1_tests ../c_api_tests.c)
-set_target_properties(ooa_installed_c_api_abi_1_1_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
-target_include_directories(ooa_installed_c_api_abi_1_1_tests BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../abi/1.1")
-target_link_libraries(ooa_installed_c_api_abi_1_1_tests PRIVATE OOA::ooa)
-if(UNIX)
-    target_link_libraries(ooa_installed_c_api_abi_1_1_tests PRIVATE m)
-endif()
-add_test(NAME ooa.installed_c_api_abi_1_1
-    COMMAND ooa_installed_c_api_abi_1_1_tests "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_mono.ac3"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_room.ec3"
-)
+# Rebuild the same host with each frozen ABI header and run it on the installed library.
+foreach(minor IN ITEMS 1 3)
+    set(target ooa_installed_c_api_abi_1_${minor}_tests)
+    add_executable(${target} ../c_api_tests.c)
+    set_target_properties(${target} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    target_include_directories(${target} BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../abi/1.${minor}")
+    target_link_libraries(${target} PRIVATE OOA::ooa)
+    if(UNIX)
+        target_link_libraries(${target} PRIVATE m)
+    endif()
+    add_test(NAME ooa.installed_c_api_abi_1_${minor}
+        COMMAND ${target} "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_mono.ac3" "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_room.ec3")
+endforeach()
 
 # A minimal player through ooa.h alone: index, programmes, playback, seek with
 # pre-roll, target switch and drain; 77 when the SDK does not decode JOC.
@@ -65,7 +66,7 @@ if(WIN32)
     if(CMAKE_VERSION VERSION_LESS 3.22)
         message(FATAL_ERROR "the Windows consumer tests need CMake 3.22 or newer")
     endif()
-    set_tests_properties(ooa.installed_c_api ooa.installed_c_api_abi_1_1 ooa.installed_c_api_ffi ooa.installed_python
-        ooa.installed_player PROPERTIES
+    set_tests_properties(ooa.installed_c_api ooa.installed_c_api_abi_1_1 ooa.installed_c_api_abi_1_3
+        ooa.installed_c_api_ffi ooa.installed_python ooa.installed_player PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<SHELL_PATH:$<TARGET_FILE_DIR:OOA::ooa>>")
 endif()

@@ -1,6 +1,6 @@
 # ADM/BW64 读取与渲染
 
-`adm_direct_polar_v1` 将多轨 PCM、ADM 场景和 CHNA 轨道关联编译为拥有型 `SceneFrame`。接口位于 [adm_reader.hpp](../../include/ooa/adm_reader.hpp)，通过独立的实验性 C++20 SDK 安装。现有 C ABI 1.1 和文件 CLI 保持各自的输入范围。
+`adm_direct_polar_v1` 将多轨 PCM、ADM 场景和 CHNA 轨道关联编译为拥有型场景帧。C11 宿主可通过 `libooa` 的 [C ABI 1.4](../HOST_API.md#admbw64-的-c-接口)读取，C++20 宿主可使用独立实验性 SDK 中的 [adm_reader.hpp](../../include/ooa/adm_reader.hpp)。两个接口使用同一读取器和场景时间线。
 
 ## 输入 profile
 
@@ -45,6 +45,12 @@ PCM 转换采用二次幂归一化。16/24 位整数可以精确表示为 float�
 
 DirectSpeakers 采用 BS.2127 的块内固定增益合同，相邻块在边界切换。显式非零有效插值长度返回 `unsupported`。BS.2076-3 §9.3 描述的通用 DirectSpeakers 连续增益自动化属于后续功能。
 
+## C11 消费
+
+宿主通过 `find_package(OpenObjectAudio CONFIG REQUIRED)` 链接 `OOA::ooa`。读取器从宿主提供的固定长度 `read_at` 数据源同步读取，打开时选择节目并验证绑定和时间线。每次读取交付拥有型 `ooa_frame`；独立元数据句柄提供节目清单、原始 AXML、TrackUID、物理轨号、CHNA 行及对象和 pack 路径。读取器销毁后，已持有的帧和元数据仍可独立访问。
+
+帧内的 `OOA_ADM_POLAR` 更新保留分数采样端点，`OOA_ADM_DIRECT_SPEAKER` 元素保留原生 polar 位置、范围、扬声器标签、common pack ID、增益和频率字段。具备 `OOA_CAP_SCENE_RENDER` 的构建可用通用 `OOA_SCENE_PROFILE` 生成目标 PCM。调用步骤和错误语义见[宿主接口](../HOST_API.md#admbw64-的-c-接口)，独立 C 工程见[安装消费](../../tests/installed_adm_c/README.md)。
+
 ## C++ 消费与所有权
 
 使用[独立安装说明](../../tests/installed_adm/README.md)配置 `OpenObjectAudioAdm::adm`。一个 worker 串行使用一个 reader：
@@ -64,4 +70,4 @@ DirectSpeakers 采用 BS.2127 的块内固定增益合同，相邻块在边界�
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-Cartesian、活动 extent/diffuse/divergence、屏幕/zone/channelLock、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。这里的通用点对象/DirectSpeakers 目标集合见[渲染合同](../rendering.md)，原生 OAMD 的 7.1.4 资格单独维护。
+Cartesian、活动 extent/diffuse/divergence、屏幕/zone/channelLock、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10 路目标，7.1.4 和 9.1.6 超出本 profile 的目标范围。具体几何见[渲染合同](../rendering.md)。
