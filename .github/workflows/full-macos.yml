@@ -2,7 +2,7 @@ name: Full SDK (macOS arm64)
 
 'on':
   push:
-    branches: [main]
+    branches: [main, 'feat/**']
     paths-ignore: ['docs/**', '**.md']
   pull_request:
     paths-ignore: ['docs/**', '**.md']
