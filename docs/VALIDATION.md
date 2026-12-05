@@ -508,7 +508,23 @@ Linux sanitizer 构建采用 `-O1 -g1`，libadm、Expat 和 libear 同样启用 
 
 迁移安装验证在新目录加载 SDK；纯 C 工程只消费 `ooa.h` 与 `OOA::ooa`。macOS 纯 C 消费测试显式把 `CXX` 指向不存在的文件；Linux 独立消费容器只挂载迁移 SDK、消费者源码与素材，以及独立输出目录。动态加载记录确认使用迁移后的库，动态导出保持唯一 `ooa_get_api`。冻结 ABI 1.1、1.2、1.3 头文件的宿主在构建树中通过；安装消费者另覆盖 1.1 和 1.3。SDK 编排器的 34 项测试包含安装消费失败后保留旧 SDK 的回归。一次实际的 `--skip-tests` 安装仍运行迁移后的三组消费测试，共 9 项通过。
 
-以上 ABI 1.4 配置未启用 IAMF/OAR。本次尚未验证 ABI 1.4 的 Windows 构建及 IAMF/OAR 联合配置；ABI 1.3 的三平台记录对应前节的独立提交。ADM 属性和布局支持范围见[ADM/BW64 合同](formats/adm-bw64.md)。
+以上本地 ABI 1.4 配置未启用 IAMF/OAR。Windows 与联合配置的后续 CI 结果见下一节；ABI 1.3 的三平台记录对应前节的独立提交。ADM 属性和布局支持范围见[ADM/BW64 合同](formats/adm-bw64.md)。
+
+## ABI 1.4 ADM/IAMF/OAR 联合 CI
+
+2026-12-05 的 GitHub Actions 验证对应提交 `d681b2a2efb6de9cf5a40b147ccb23ebec61d39f`。完整 SDK 同时启用 E-AC-3/JOC、ADM/BW64、libear、IAMF/OAR 与 CLI，两个格式的 C 接口在同一 `libooa` 中运行。
+
+| 工作流 | 配置与 CTest 结果 |
+| --- | --- |
+| [Windows 完整 SDK](https://github.com/SamKuler/OpenObjectAudio/actions/runs/47496615441) | `windows-latest`，Release（Visual Studio），57/57 |
+| [Linux 完整 SDK](https://github.com/SamKuler/OpenObjectAudio/actions/runs/47496620360) | `ubuntu-24.04`，Release（Unix Makefiles）、Release（Ninja Multi-Config）、ASan/UBSan（Unix Makefiles），各 59/59 |
+| [macOS 完整 SDK](https://github.com/SamKuler/OpenObjectAudio/actions/runs/47496594638) | `macos-26`，Release（Unix Makefiles），59/59 |
+| [Windows IAMF/OAR 独立配置](https://github.com/SamKuler/OpenObjectAudio/actions/runs/47496625475) | Release，27/27；ADM 不可用入口按能力返回 |
+| [默认核心](https://github.com/SamKuler/OpenObjectAudio/actions/runs/47496594717) | 5 个任务通过，覆盖 Windows、macOS、Linux x64/arm64 与 Python 3.9 |
+
+完整配置的每个任务均通过迁移安装后的 12 项消费测试：通用 C/Python 6 项、ADM C++ 1 项、ADM C11 2 项、IAMF C++ 1 项、IAMF C11 2 项。构建树同时验证冻结的 ABI 1.1、1.2、1.3 头文件宿主；安装消费者覆盖 1.1 和 1.3。Windows IAMF/OAR 独立配置另通过通用消费 6 项和 IAMF C++ 消费 1 项。
+
+Linux 与 Windows 完整配置继续运行安装后的 IAMF 参考音频、MP4 等价、Opus 和 E-AC-3/JOC 9.1.6 声道身份检查。三平台 Release 任务均完成长流资源观测，完整 SDK 的再次构建确认全部依赖得到复用。格式、profile 与渲染目标的支持边界仍以[支持矩阵](SUPPORT.md)为准。
 
 ## 离线manifest工具
 
