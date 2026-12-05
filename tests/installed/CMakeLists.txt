@@ -22,7 +22,7 @@ add_test(NAME ooa.installed_c_api
         "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_room.ec3"
 )
 # Rebuild the same host with each frozen ABI header and run it on the installed library.
-foreach(minor IN ITEMS 1 3)
+foreach(minor IN ITEMS 1 3 4)
     set(target ooa_installed_c_api_abi_1_${minor}_tests)
     add_executable(${target} ../c_api_tests.c)
     set_target_properties(${target} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
@@ -74,6 +74,7 @@ if(WIN32)
         message(FATAL_ERROR "the Windows consumer tests need CMake 3.22 or newer")
     endif()
     set_tests_properties(ooa.installed_c_api ooa.installed_c_api_abi_1_1 ooa.installed_c_api_abi_1_3
+        ooa.installed_c_api_abi_1_4
         ooa.installed_c_api_ffi ooa.installed_python ooa.installed_player PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<SHELL_PATH:$<TARGET_FILE_DIR:OOA::ooa>>")
 endif()

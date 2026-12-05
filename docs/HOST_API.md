@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.4。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.5。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -46,7 +46,7 @@ ABI 1.4 将 `adm_direct_polar_v1` 读取器接入 `libooa`。构建时提供 `OO
 
 ## IAMF/OAR 的 C 接口
 
-启用 `OOA_IAMF_PREFIX` 和配套的 `OOA_OAR_PREFIX` 后，安装包的 `OOA::ooa` 可在宿主工作线程读取原始 IAMF 描述符与时间单元，并调用 OAR。通过 `query_capability` 分别查询 `OOA_CAP_IAMF_DECODE` 与 `OOA_CAP_OAR_RENDER`。默认核心两项均回报 `supported=0`，创建入口回报 `OOA_UNSUPPORTED`。MP4 轨道提取由现有 IAMF C++ 接口、CLI 或宿主解复用器负责。
+启用 `OOA_IAMF_PREFIX` 和配套的 `OOA_OAR_PREFIX` 后，安装包的 `OOA::ooa` 可在宿主工作线程读取原始 IAMF 描述符与时间单元，并调用 OAR。通过 `query_capability` 分别查询 `OOA_CAP_IAMF_DECODE` 与 `OOA_CAP_OAR_RENDER`。默认核心两项均回报 `supported=0`，创建入口回报 `OOA_UNSUPPORTED`。ABI 1.5 另提供描述符目录和 MP4 中 IAMF 轨的样本表，见[下文](#描述符目录与-mp4-中的-iamf-轨abi-15)。
 
 1. 对以描述符开头的连续字节调用 `iamf_presentations`。数据 OBU 紧跟描述符时可列出 ID，只有完整描述符前缀时设置 `at_end`。零容量查询返回 `OOA_BUFFER_TOO_SMALL` 和所需数量；再次调用按文件顺序写入 ID。这是码流提供的 presentation 清单，能否解码取决于所选 presentation 的编码、布局及后端。
 2. 填写 `ooa_iamf_config` 并调用 `iamf_reader_create`。缺省选第一个 presentation；显式 ID 设置 `presentation_id_known=1`，允许 ID 为零。所选 ID 缺席时读取器回报 `OOA_NOT_FOUND`。`epoch` 标记时间轴；`start_sample` 是第一个输入时间单元的有符号样本位置。
@@ -57,6 +57,16 @@ ABI 1.4 将 `adm_direct_polar_v1` 读取器接入 `libooa`。构建时提供 `OO
 7. 逐帧调用 `renderer_process`。首帧可从该代的任意已解码帧开始，后续样本须连续。`frame_signal` 保留完整原始块。OAR 在滤波前将 codec 有效区外的输入置零，返回完整输出块与原 `codec_valid`。两个端点均未知时取整块；存在 codec trim 时两个端点均已知。`OOA_BUFFER_TOO_SMALL` 返回所需帧数，可使用同一输入重试。
 8. `renderer_drain_audio` 首次交付完整的待排滤波输出，起点为最后原始块的结束样本；之后返回 `OOA_END`。无尾部或尚未交付输入时直接结束。若末帧从样本 S 开始、有效结束偏移为 E，则相应响应的结束位置为 S + E + tail_samples；其中一部分可能落在最后的 process 块中。宿主按该时间窗截取最后一块和 drain 输出。旧 `renderer_drain` 遇到实际待排尾部时回报 `OOA_NEED_OUTPUT`，此时仍可用 `renderer_drain_audio` 取出全部样本。
 9. `renderer_reset(renderer, epoch)` 以相同 epoch 清空滤波历史，供同一代帧重放。`iamf_reader_reset(reader, &config)` 开始新一代，可换 presentation、epoch 和媒体起点。准确 seek 由宿主选择编解码器预滚动位置，重新输入描述符与该位置起的时间单元，并用新一代的首帧创建 OAR。销毁读取器或 renderer 后，持有的帧与其借用视图继续有效，直至 `frame_release`。
+
+### 描述符目录与 MP4 中的 IAMF 轨（ABI 1.5）
+
+ABI 1.5 让 C 宿主在解码前检查 IAMF 码流，并自行读取 MP4 中的 IAMF 轨。用 `ooa_get_api(OOA_ABI_MAJOR, 5, …)` 取得函数表。
+
+- **目录**：`iamf_catalogue_create` 接收以描述符开头的字节（`ooa_probe_input`，与 `iamf_presentations` 相同），字节停在描述符内部且未设 `at_end` 时返回 `OOA_NEED_INPUT`。成功时交付独立持有的目录句柄，由 `iamf_catalogue_release` 释放；视图中的字符串与数组属于目录，与输入字节无关。`iamf_catalogue_info` 给出 IA 序列头的两个 profile、编码配置/音频元素/mix presentation 的个数与描述符字节数（首个数据 OBU 的位置）。`iamf_codec` 给出编码配置 ID、四字符 `codec_id`、每帧样本数、`audio_roll_distance`、本库能否解码（`decoded`）及 LPCM 的采样率与位深；`iamf_audio_element` 给出元素 ID、类型、所用编码配置、子流 ID、声道数、可伸缩层数与最高层的 `loudspeaker_layout`。`iamf_presentation` 给出 ID、按语言的标签（`ooa_iamf_label` 数组）与 sub-mix 个数，并给出为该 presentation 创建的读取器对这些描述符的结论：`support` 为 `OOA_OK` 时可解码渲染，否则是读取器报告的状态、阶段（`OOA_STAGE_IAMF_*`）、元素与消息，例如编码、采样率、层数或 libiamf 的 IA profile 规则。`iamf_sub_mix`、`iamf_mix_element`（元素 ID、各标签语言的注释、耳机渲染模式、双耳滤波 profile、mix gain 参数 ID 与缺省值）与 `iamf_mix_layout`（布局类型与 `sound_system`）按 presentation、sub-mix 与序号逐层读取。描述符有误时创建返回 `OOA_CORRUPT` 等状态，可选的诊断给出 `OOA_STAGE_IAMF_OBU`、字节偏移与消息。
+- **MP4**：`iamf_mp4_open` 通过与 ADM 输入相同的 `read_at` 回调读取盒结构与样本表，不读样本数据；`max_box_bytes`、`max_samples`、`max_depth` 为零时取缺省上限。打开后句柄保存所需的全部内容，不再调用回调。没有可读 IAMF 轨或文件不是 ISO 基础媒体文件时返回相应状态（`OOA_NOT_FOUND`、`OOA_UNSUPPORTED`、`OOA_CORRUPT`、`OOA_IO_ERROR`），诊断给出文件偏移与原因。`iamf_mp4_info` 给出 movie 时间刻度、全部轨数与可读 IAMF 轨数；`iamf_mp4_track` 按 `moov` 中的序号描述每条轨（track ID、handler、样本项类型），IAMF 轨不可读时给出状态、文件偏移与原因；可读的 IAMF 轨另给出时间刻度、是否分片、样本数、edit 数、`roll` 样本组的距离、成员数与是否推定，以及 `iacb` 中的描述符字节和它们在文件中的偏移。`iamf_mp4_sample` 给出样本的文件偏移、大小、时长（不含末尾裁剪的样本）与解码时间，`iamf_mp4_edit` 照写给出 edit。
+- **读取与 seek**：宿主把轨的描述符送入 `iamf_reader_push`，再依次送入从文件读出的样本字节，二者连起来就是 IA 序列（MP4 样本不含时间分隔符）。`iamf_mp4_locate(track, decode_time)` 给出含该时刻的样本、按 `roll` 距离提前的预滚动起点样本及其解码时间；从预滚动起点读取时，把 `ooa_iamf_config.start_sample` 设为该解码时间（时间刻度等于采样率时直接相同），丢弃目标样本之前的帧。时刻在最后一个样本结束处或之后返回 `OOA_NOT_FOUND`。
+
+创建与打开先清零输出句柄。失败时诊断中的消息在同一线程下一次创建目录或打开 MP4 之前有效。目录与 MP4 句柄可在任意时刻释放，读取器与已交付帧不受影响。[验证](../tests/iamf_host_c_api_tests.c)
 
 ## 状态推进
 
@@ -105,7 +115,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点。ABI 1.1、1.2 和 1.3 宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口。ABI 1.1 至 1.4 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 

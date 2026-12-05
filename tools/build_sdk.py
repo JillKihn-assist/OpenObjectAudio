@@ -665,8 +665,14 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
             iamf_c_scratch.mkdir()
             full, seek, masked = (iamf_c_scratch / f"{kind}.iamf" for kind in ("full", "seek", "masked"))
             run([str(iamf_writer), str(full), str(seek), str(masked)], log, env=env)
+            host_files = []
+            host_writer = built_program(build_dir, "ooa_iamf_host_c_api_fixture", build_type)
+            if host_writer:
+                run([str(host_writer), str(iamf_c_scratch / "host")], log, env=env)
+                host_files = [f"-DOOA_IAMF_HOST_FIXTURE_DIR={iamf_c_scratch / 'host'}"]
             consume("tests/installed_iamf_c", iamf_c_scratch / "build", "OpenObjectAudio",
-                    f"-DOOA_IAMF_FIXTURE={full}", f"-DOOA_IAMF_SEEK_FIXTURE={seek}", f"-DOOA_IAMF_MASKED_FIXTURE={masked}")
+                    f"-DOOA_IAMF_FIXTURE={full}", f"-DOOA_IAMF_SEEK_FIXTURE={seek}", f"-DOOA_IAMF_MASKED_FIXTURE={masked}",
+                    *host_files)
         previous = install_root / f".{name}.previous-{token}"
         if final.exists():
             final.rename(previous)
