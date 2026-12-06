@@ -620,6 +620,39 @@ static void extent_file(const char* directory) {
     api.frame_release(frame);
 }
 
+/* The lock as authored; the source starts on the centre and leaves it. */
+static void channel_lock_file(const char* directory) {
+    source data = load(directory, "channel-lock.wav");
+    const ooa_adm_input input = input_for(&data);
+    ooa_adm_reader* reader = NULL;
+    ooa_frame* frame = NULL;
+    STATUS(api.adm_reader_open(&input, NULL, &reader, NULL), OOA_OK);
+    STATUS(api.adm_reader_read(reader, 4, &frame, NULL), OOA_OK);
+    api.adm_reader_destroy(reader);
+    free(data.bytes);
+    ooa_update_view update = INIT(ooa_update_view);
+    STATUS(api.frame_update(frame, 0, &update), OOA_OK);
+    CHECK(update.kind == OOA_ADM_POLAR && update.first_params && update.first_params->channel_lock == 1 &&
+          !update.first_params->max_distance_known && update.last_params && update.last_params->channel_lock == 1 &&
+          update.last_params->max_distance_known && fabs(update.last_params->max_distance - .1) < 1e-6);
+    if (has_feature(OOA_CAP_SCENE_RENDER)) {
+        ooa_renderer* render = renderer(OOA_5_1, 0);
+        float pcm[6][4];
+        float* planes[6];
+        for (uint32_t ch = 0; ch < 6; ++ch) planes[ch] = pcm[ch];
+        const ooa_audio_buffer output = {sizeof(output), 6, 4, planes, NULL};
+        ooa_render_result result = INIT(ooa_render_result);
+        STATUS(api.renderer_process(render, frame, &output, &result), OOA_OK);
+        ooa_speaker_view left = INIT(ooa_speaker_view), centre = INIT(ooa_speaker_view);
+        STATUS(api.renderer_speaker(render, 0, &left), OOA_OK);
+        STATUS(api.renderer_speaker(render, 2, &centre), OOA_OK);
+        CHECK(left.speaker.role == OOA_FRONT_LEFT && centre.speaker.role == OOA_CENTRE);
+        CHECK(fabsf(pcm[2][0] - .25f) <= 1e-6f && pcm[0][0] == 0 && pcm[0][3] > .1f && pcm[2][3] < pcm[2][0]);
+        api.renderer_destroy(render);
+    }
+    api.frame_release(frame);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 || (argc == 3 && strcmp(argv[2], "--disabled") == 0));
     STATUS(ooa_get_api(OOA_ABI_MAJOR, 4, sizeof(api), &api), OOA_OK);
@@ -652,5 +685,6 @@ int main(int argc, char** argv) {
     height_bed(argv[1]);
     cartesian(argv[1]);
     extent_file(argv[1]);
+    channel_lock_file(argv[1]);
     return 0;
 }

@@ -17,6 +17,8 @@ struct HostElement {
 struct HostUpdate {
     ooa_update_view view{};
     ooa_oamd_state native{}, effective{};
+    // ADM_POLAR processing parameters; frame_update points the view at them.
+    std::optional<ooa_adm_object_params> first_params, last_params;
 };
 struct HostControl {
     ooa_control_view view{};

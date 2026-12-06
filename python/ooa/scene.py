@@ -43,6 +43,11 @@ class ExtentStruct(C.Structure):
     _fields_ = [("width", F64), ("height", F64), ("depth", F64)]
 
 
+class ObjectParamsStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("channel_lock", U32), ("max_distance_known", U32), ("reserved", U32),
+                ("max_distance", F64)]
+
+
 class ElementView(C.Structure):
     _fields_ = OUT_HEADER + [
         ("element_id", U64), ("kind", U32), ("surround_side_pair", U32), ("signal_ids", C.POINTER(U64)),
@@ -57,7 +62,8 @@ class UpdateView(C.Structure):
         ("native_update_index", U32), ("slot_index", U32), ("block_offset_factor", U32),
         ("payload_sample_offset", U32), ("ramp_samples", U32), ("native_state", P), ("effective_state", P),
         ("absolute_time_known", U32), ("slot_known", U32), ("slot", SlotStruct), ("begin_fraction", FractionStruct),
-        ("end_fraction", FractionStruct), ("first_extent", ExtentStruct), ("last_extent", ExtentStruct)]
+        ("end_fraction", FractionStruct), ("first_extent", ExtentStruct), ("last_extent", ExtentStruct),
+        ("first_params", C.POINTER(ObjectParamsStruct)), ("last_params", C.POINTER(ObjectParamsStruct))]
 
 
 class SourceView(C.Structure):
@@ -146,11 +152,18 @@ class Element:
 
 
 @dataclass(frozen=True)
+class ChannelLock:
+    """ADM channelLock: move to the nearest loudspeaker, within max_distance if given."""
+    max_distance: Optional[float] = None
+
+
+@dataclass(frozen=True)
 class Endpoint:
     position: Tuple[float, float, float]  # Physical x, y, z, ADM azimuth, elevation, distance, or ADM X, Y, Z.
     gain: float
     # ADM width, height, depth: degrees and distance for polar, 0 to 1 for Cartesian.
     extent: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    channel_lock: Optional[ChannelLock] = None  # ADM polar endpoints only.
 
 
 @dataclass(frozen=True)
@@ -238,9 +251,14 @@ def _fraction(f: FractionStruct) -> Fraction:
     return Fraction(f.numerator, f.denominator) if f.numerator else Fraction(0)
 
 
-def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None) -> Endpoint:
+def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None, params=None) -> Endpoint:
     size = (extent.width, extent.height, extent.depth) if extent is not None else (0.0, 0.0, 0.0)
-    return Endpoint((e.position.x, e.position.y, e.position.z), e.gain, size)
+    lock = None
+    if params:
+        p = params.contents
+        if p.channel_lock:
+            lock = ChannelLock(p.max_distance if p.max_distance_known else None)
+    return Endpoint((e.position.x, e.position.y, e.position.z), e.gain, size, lock)
 
 
 def copy_frame(library, frame) -> SceneFrame:
@@ -283,7 +301,8 @@ def copy_frame(library, frame) -> SceneFrame:
         native = u.kind == OAMD_NATIVE
         updates.append(Update(u.element_id, UPDATE_KINDS[u.kind] if u.kind < len(UPDATE_KINDS) else str(u.kind),
                               ACTIVATIONS[u.activation] if u.activation < len(ACTIVATIONS) else str(u.activation),
-                              begin, end, _endpoint(u.first, u.first_extent), _endpoint(u.last, u.last_extent),
+                              begin, end, _endpoint(u.first, u.first_extent, u.first_params),
+                              _endpoint(u.last, u.last_extent, u.last_params),
                               begin_time, end_time,
                               u.source_index if native else None, u.ramp_samples if native else None))
     sources = []

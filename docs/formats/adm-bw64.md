@@ -12,7 +12,7 @@
 | XML | 明确的 EBUCore、ituADM 与裸 audioFormatExtended 入口；命名空间与有效字段按所在路径解释，原始 AXML 字节完整保留 |
 | 轨道关联 | UID → AC，以及 UID → AT → AS → AC；实际 PCM 轨号来自 CHNA；允许跨 UID 复用物理轨 |
 | 呈现 | 显式 programme 或默认最小数值 ID；无 programme 时选择根对象；complementary 组默认选择组根 |
-| 点对象 | polar 或 Cartesian 位置，距离不限于 1；width/height/depth 尺寸；零 diffuse/divergence；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
+| 点对象 | polar 或 Cartesian 位置，距离不限于 1；width/height/depth 尺寸；polar 块的 channelLock；零 diffuse/divergence；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
 | DirectSpeakers | polar 位置与 bounds，或不带 bounds 的 Cartesian 位置；原序标签、最近 common pack、LFE 频率信息；块内固定路由和增益 |
 
 AXML 按声明的 BS.2076 版本解释已实现字段，省略版本按第 0 版读取。第 0、1 版支持经典 PCM 轨道关联及 Objects 块的线性增益。第 2 版增加对象 gain、mute、positionOffset、AVS、headLocked、块级 headphoneVirtualise、DirectSpeakers 块的 gain 与 importance，以及增益单位和长格式分数时间。直接 UID → AC 关联从第 2 版开始。第 3 版支持分数形式的短 interpolationLength，以及 DirectSpeakers 的显式 cartesian 标志和 jumpPosition。Objects 与 DirectSpeakers 的位置可用 X/Y/Z 描述，坐标本身决定坐标系，显式 cartesian 标志须与之一致。[BS.2076 各版本](https://www.itu.int/rec/R-REC-BS.2076/en)
@@ -63,6 +63,10 @@ Objects 块的 width、height、depth 按原值进入场景帧（`AdmExtent`，C
 
 Objects 块的距离是相对于参考距离 1 的归一化值，polar 直接给出，Cartesian 由转换得到。距离不改变增益：BS.2127 的渲染器没有距离衰减，增益平方和始终为 1。距离只改变扩展：按 [BS.2127](https://www.itu.int/rec/R-REC-BS.2127/en) 的 extent 修正，尺寸 s 由 width/height 在 0…360° 间映射到 0.2…1，比较 4·atan2(s, 1) 与 4·atan2(s, d)，把 width、height 放大（d < 1）或缩小（d > 1）。因此距离小于 1 的点源也会展开，距离 0 时填满所有方向，与 360°×360° 的源相同；距离大于 1 的点源仍是点源，扩展源变窄。depth 在 d ± depth/2 两处（下限 0）各自按这一规则计算后合成。负的或非有限的距离返回 `invalid`（libadm 解析时已拒绝负值）；`audioPackFormat` 的 `absoluteDistance` 仍返回 `unsupported`。
 
+## channelLock
+
+polar 块的 `channelLock` 及其 `maxDistance` 进入场景帧（`AdmChannelLock`，C 接口为 `ooa_motion`／`ooa_update_view` 的 `first_params`／`last_params` 指向的 `ooa_adm_object_params`）。渲染按 [BS.2127](https://www.itu.int/rec/R-REC-BS.2127/en) 在扩展与发散之前移动位置：取对象位置（含距离）与各方向性扬声器实际位置（单位距离）之间的笛卡尔距离，有 `maxDistance` 时只考虑距离小于 maxDistance + 1e−5 的扬声器；距离相差在 1e−5 以内时依次取 |仰角|、仰角、|方位|、方位最小者。找到扬声器时，对象以该扬声器的位置、距离 1 继续渲染，尺寸照常；找不到时位置不变。`channelLock` 为 0 时 `maxDistance` 不起作用。BS.2127 在 allocentric 面板器中处理 Cartesian 块的 channelLock，带锁定的 Cartesian 块返回 `unsupported`。
+
 ## C11 消费
 
 宿主通过 `find_package(OpenObjectAudio CONFIG REQUIRED)` 链接 `OOA::ooa`。读取器从宿主提供的固定长度 `read_at` 数据源同步读取，打开时选择节目并验证绑定和时间线。每次读取交付拥有型 `ooa_frame`；独立元数据句柄提供节目清单、原始 AXML、TrackUID、物理轨号、CHNA 行及对象和 pack 路径。读取器销毁后，已持有的帧和元数据仍可独立访问。
@@ -92,4 +96,4 @@ Objects 块的距离是相对于参考距离 1 的归一化值，polar 直接给
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-allocentric 面板器、活动 diffuse/divergence、屏幕/zone/channelLock、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。
+allocentric 面板器、活动 diffuse/divergence、屏幕/zone、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。

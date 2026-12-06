@@ -218,6 +218,27 @@ constexpr std::string_view extent = R"(<audioFormatExtended version="ITU-R_BS.20
 
 constexpr std::array<std::int16_t, 4> mono{8192, 8192, 8192, 8192};
 
+// A source at +15 degrees, channel locked, is released over samples 0 to 4 to
+// a lock with maxDistance 0.1, within which no 5.1 loudspeaker lies.
+constexpr std::string_view channel_lock = R"(<audioFormatExtended version="ITU-R_BS.2076-2">
+<audioObject audioObjectID="AO_1001" audioObjectName="Locked">
+  <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef>
+</audioObject>
+<audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Locked">
+  <audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef>
+</audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="Locked">
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000001" rtime="00:00:00.00000" duration="00:00:00.00000">
+    <position coordinate="azimuth">15</position><position coordinate="elevation">0</position>
+    <channelLock>1</channelLock>
+  </audioBlockFormat>
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000002" rtime="00:00:00.00000" duration="00:00:00.00004S48000">
+    <position coordinate="azimuth">15</position><position coordinate="elevation">0</position>
+    <channelLock maxDistance="0.1">1</channelLock>
+  </audioBlockFormat>
+</audioChannelFormat>
+</audioFormatExtended>)";
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -239,6 +260,8 @@ int main(int argc, char** argv) {
                                               row(3, "ATU_00000003", "AC_00011002", "AP_00011001"),
                    cartesian, 3, three);
         write_bw64(dir / "extent.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), extent, 1, mono);
+        write_bw64(dir / "channel-lock.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), channel_lock, 1,
+                   mono);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

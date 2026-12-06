@@ -200,7 +200,7 @@ void validation() {
           "source provenance");
     for (const auto* body :
          {"<screenRef>1</screenRef>",
-          "<zoneExclusion><zone minAzimuth='-45'/></zoneExclusion>", "<channelLock>1</channelLock>",
+          "<zoneExclusion><zone minAzimuth='-45'/></zoneExclusion>",
           "<objectDivergence>0.4</objectDivergence>", "<headLocked>1</headLocked>", "<future/>"})
         rejects(Kind::unsupported, [&] { compile_timeline(source(block(body)), limits); });
     auto neutral =
@@ -469,6 +469,36 @@ void distance() {
     check(ramp.first.distance == 1 && std::abs(ramp.last.distance - .1) < 1e-6, "authored distances in the ramp");
 
 }
+void channel_lock() {
+    // +15 degrees is equally near the 5.1 centre and left loudspeakers; the
+    // lock takes the centre, the one with the lower absolute azimuth.
+    auto locked = compile_timeline(source(block("<channelLock>1</channelLock>", {}, 15)), limits);
+    auto pcm = render(locked, 0, {1});
+    expect(pcm[2], {1});
+    expect(pcm[0], {0});
+    auto plan = locked.plan_frame(0, 1);
+    const auto& state = std::get<AdmPolarRamp>(std::get<MonoObject>(plan.elements.at(0).content).initial).last;
+    check(state.channel_lock && !state.channel_lock->max_distance, "lock without maxDistance");
+    // No loudspeaker lies within 0.1, so the source stays between the two.
+    auto near = compile_timeline(source(block("<channelLock maxDistance='0.1'>1</channelLock>", {}, 15)), limits);
+    pcm = render(near, 0, {1});
+    check(std::abs(pcm[0][0] - pcm[2][0]) < 1e-6 && pcm[0][0] > .7f, "maxDistance leaves the source unlocked");
+    plan = near.plan_frame(0, 1);
+    const auto& bounded = std::get<AdmPolarRamp>(std::get<MonoObject>(plan.elements.at(0).content).initial).last;
+    check(bounded.channel_lock && std::abs(*bounded.channel_lock->max_distance - .1) < 1e-6, "authored maxDistance");
+    // A lock released mid-programme crossfades from the loudspeaker to the panned position.
+    auto release = compile_timeline(source(block("<channelLock>1</channelLock>", times(0, 0), 15) +
+                                           block("<channelLock>0</channelLock>", times(0, 4), 15)),
+                                    limits);
+    pcm = render(release, 0, {4});
+    check(pcm[2][0] == 1 && pcm[0][0] == 0 && pcm[0][3] > pcm[0][1] && render(release, 0, {1, 3}) == pcm,
+          "lock release ramp");
+    auto e = rejects(Kind::unsupported, [&] {
+        compile_timeline(source(cblock(xyz("1", "1", "0"), "<channelLock>1</channelLock>")), limits);
+    });
+    check(e.path.ends_with("/channelLock"), "Cartesian channel lock " + e.path);
+    compile_timeline(source(cblock(xyz("1", "1", "0"), "<channelLock maxDistance='0.5'>0</channelLock>")), limits);
+}
 void frame_label_budget() {
     const std::string label = "private:monitor-alternate-for-main";
     const std::string ch = "AC_00011001", ap = "AP_00011001";
@@ -585,12 +615,13 @@ int main() {
         cartesian();
         extent();
         distance();
+        channel_lock();
         frame_label_budget();
         gain_domain();
         frame_lifetime();
         wide_and_capacity();
         std::cout
-            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, extent, distance, 16000 blocks passed\n";
+            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, extent, distance, channel lock, 16000 blocks passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

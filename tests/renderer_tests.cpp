@@ -522,6 +522,61 @@ void distance_ear_reference() {
     }
 }
 
+void channel_lock_ear_reference() {
+    // Python EAR 5bb17b4 GainCalc with channelLock, with and without maxDistance,
+    // in each target's channel order. (60, 0) lies equally near the front left
+    // and side left loudspeakers; the lower absolute azimuth wins.
+    const std::vector<std::pair<AdmPolarState, std::vector<double>>> seven{
+        {AdmPolarState{20, 0, 1, 1, {0, 0, 0}, AdmChannelLock{}}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{40, 0, 1, 1, {0, 0, 0}, AdmChannelLock{}}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{0, 0, 1, 1, {0, 0, 0}, AdmChannelLock{0.1}}, {0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{15, 0, 1, 1, {0, 0, 0}, AdmChannelLock{0.1}}, {0.707106781187, 0, 0.707106781187, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{15, 0, 1, 1, {0, 0, 0}, AdmChannelLock{0.3}}, {0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{100, 25, 1, 1, {0, 0, 0}, AdmChannelLock{}}, {0, 0, 0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{-170, 10, 0.5, 1, {0, 0, 0}, AdmChannelLock{}}, {0, 0, 0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0}},
+        {AdmPolarState{60, 0, 1, 1, {0, 0, 0}, AdmChannelLock{0.2}}, {0.707106781187, 0, 0, 0, 0.707106781187, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{60, 0, 1, 1, {0, 0, 0}, AdmChannelLock{1}}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{-30, 60, 1, 1, {0, 0, 0}, AdmChannelLock{}}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 1.0, 0, 0}},
+        {AdmPolarState{0, -40, 1, 1, {0, 0, 0}, AdmChannelLock{0.5}}, {0.0774818946835, 0.0774818946835, 0.98182449347, 0, 0.0774818946835, 0.0774818946835, 0.0774818946835, 0.0774818946835, 0, 0, 0, 0}},
+        {AdmPolarState{110, 0, 1, 1, {0, 0, 0}, AdmChannelLock{}}, {0, 0, 0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{20, 0, 1, 1, {40, 20, 0}, AdmChannelLock{}}, {0.914961141211, 0, 0.307603227817, 0, 0.16586897908, 0, 0, 0, 0.201774989341, 0.000836520597638, 0, 0}},
+        {AdmPolarState{-120, 10, 0.6, 1, {0, 0, 0.2}, AdmChannelLock{0.8}}, {0, 0, 0, 0, 0, 0.0305674304839, 0.0185549334592, 0.998418807444, 0, 0, 0.00127843905399, 0.0433543212772}}};
+    const std::vector<std::pair<AdmPolarState, std::vector<double>>> five{
+        {AdmPolarState{20, 0, 1, 1, {0, 0, 0}, AdmChannelLock{}}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{40, 0, 1, 1, {0, 0, 0}, AdmChannelLock{}}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{0, 0, 1, 1, {0, 0, 0}, AdmChannelLock{0.1}}, {0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{15, 0, 1, 1, {0, 0, 0}, AdmChannelLock{0.1}}, {0.707106781187, 0, 0.707106781187, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{15, 0, 1, 1, {0, 0, 0}, AdmChannelLock{0.3}}, {0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{100, 25, 1, 1, {0, 0, 0}, AdmChannelLock{}}, {0, 0, 0, 0, 1.0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{-170, 10, 0.5, 1, {0, 0, 0}, AdmChannelLock{}}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 1.0}},
+        {AdmPolarState{60, 0, 1, 1, {0, 0, 0}, AdmChannelLock{0.2}}, {0.837407564963, 0, 0, 0, 0.546578969722, 0, 0, 0, 0, 0}},
+        {AdmPolarState{60, 0, 1, 1, {0, 0, 0}, AdmChannelLock{1}}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{-30, 60, 1, 1, {0, 0, 0}, AdmChannelLock{}}, {0, 0, 0, 0, 0, 0, 0, 1.0, 0, 0}},
+        {AdmPolarState{0, -40, 1, 1, {0, 0, 0}, AdmChannelLock{0.5}}, {0.0905230470086, 0.0905230470086, 0.983474611691, 0, 0.0905230470086, 0.0905230470086, 0, 0, 0, 0}},
+        {AdmPolarState{110, 0, 1, 1, {0, 0, 0}, AdmChannelLock{}}, {0, 0, 0, 0, 1.0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{20, 0, 1, 1, {40, 20, 0}, AdmChannelLock{}}, {0.929420388325, 0, 0.302118286048, 0, 0.11689461708, 0, 0.176177848162, 0.000821604412268, 0.0140933417419, 0}},
+        {AdmPolarState{-120, 10, 0.6, 1, {0, 0, 0.2}, AdmChannelLock{0.8}}, {0, 0.0268421538227, 0, 0, 0.0202256255639, 0.998693041213, 0, 0.00333477494469, 0.000463624230471, 0.0383574844107}}};
+    for (const auto& [layout, table] : {std::pair{seven_one_four_target(), &seven},
+                                        std::pair{five_one_four_target(), &five}}) {
+        auto session = renderer(layout);
+        for (const auto& [state, gains] : *table) {
+            session->reset(7);
+            const auto out = render(*session, point(0, 1, AdmPolarRamp{0, 0, state, state}));
+            for (std::size_t c = 0; c < gains.size(); ++c)
+                close(out.planes[c][0], gains[c], 1e-6, "Python EAR channel lock gains");
+        }
+    }
+    // Locking changes the PCM: a point between two loudspeakers moves onto one.
+    auto session = renderer(seven_one_four_target());
+    const AdmPolarState free{15, 0, 1, 1}, locked{15, 0, 1, 1, {}, AdmChannelLock{}};
+    const auto panned = render(*session, point(0, 1, AdmPolarRamp{0, 0, free, free}));
+    session->reset(7);
+    const auto snapped = render(*session, point(0, 1, AdmPolarRamp{0, 0, locked, locked}));
+    check(panned.planes[0][0] > .5f && panned.planes[2][0] > .5f && snapped.planes[2][0] == 1.0f &&
+              snapped.planes[0][0] == 0.0f,
+          "channel lock moves the source onto the centre loudspeaker");
+}
+
 void adm_direct_routing() {
     static constexpr const char* lfe_urn = "urn:itu:bs:2051:0:speaker:LFE";
     auto stereo = renderer(make_layout(LayoutPreset::stereo));
@@ -1061,6 +1116,7 @@ int main() {
         cartesian_ear_reference();
         extent_ear_reference();
         distance_ear_reference();
+        channel_lock_ear_reference();
         adm_direct_routing();
         adm_direct_mixing_and_lifecycle();
         adm_direct_failures();

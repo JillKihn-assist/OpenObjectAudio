@@ -1923,6 +1923,19 @@ class AdmFileTests(unittest.TestCase):
         for n in range(4):
             self.assertLessEqual(sum(p[n] ** 2 for p in planes), 0.0625 + 1e-6)
 
+    def test_channel_lock_is_reported_and_moves_the_source(self):
+        frame, = [r for r in self.rows("inspect", self.work / "channel-lock.wav") if r["type"] == "frame"]
+        update, = frame["updates"]
+        self.assertEqual(update["first"]["channel_lock"], {"max_distance": None})
+        self.assertAlmostEqual(update["last"]["channel_lock"]["max_distance"], 0.1, places=6)
+        self.require_renderer()
+        output = self.work / "lock-51.wav"
+        self.run_cli("render", self.work / "channel-lock.wav", "--target", "5.1", "-o", output)
+        planes = wave_planes(output)
+        # Locked, the source starts on the centre alone; released, it pans towards the left.
+        self.assertEqual([p[0] for p in planes], [0, 0, 0.25, 0, 0, 0])
+        self.assertGreater(planes[0][3], 0.1)
+
     def test_failures_report_the_adm_diagnostic_and_leave_no_output(self):
         output = self.work / "refused.wav"
         missing = self.run_cli("inspect", self.work / "programmes.wav", "--programme", "APR_10AA", "-o", output, code=1)

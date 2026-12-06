@@ -426,6 +426,21 @@ class AdmReaderTests(unittest.TestCase):
                          ("adm_polar", (30, 0, 1), (30, 0, 1)))
         self.assertEqual((update.first.extent, update.last.extent), ((0, 0, 0), (60, 20, 0.25)))
 
+    def test_channel_lock_is_kept_as_authored(self):
+        with self.reader("channel-lock.wav", epoch=3) as reader:
+            frame, = list(reader)
+        update, = frame.updates
+        self.assertIsNone(update.first.channel_lock.max_distance)
+        self.assertAlmostEqual(update.last.channel_lock.max_distance, 0.1, places=6)
+        if not self.library.capabilities()["scene_render"]:
+            return
+        # The copy is rebuilt with its lock and renders as the native frame does.
+        with self.reader("channel-lock.wav", epoch=3) as natives,                 self.library.renderer("5.1", sample_rate=48000, epoch=3) as from_copy,                 self.library.renderer("5.1", sample_rate=48000, epoch=3) as from_native:
+            with natives.read_native() as native:
+                a, b = from_copy.process(frame), from_native.process(native)
+        self.assertEqual([p.tobytes() for p in a.planes], [p.tobytes() for p in b.planes])
+        self.assertEqual((a.planes[2][0], a.planes[0][0]), (0.25, 0.0))
+
     def test_seek_position_and_lifetime(self):
         reader = self.reader("common-stereo.wav", epoch=3)
         whole, = list(reader)
