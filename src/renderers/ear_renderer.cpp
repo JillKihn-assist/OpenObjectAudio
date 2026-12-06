@@ -235,10 +235,12 @@ struct EarRenderer::ObjectPanner {
             loudspeakers.push_back({c, p.azimuth, p.elevation, unit_vector(p.azimuth, p.elevation)});
         }
         // Equally near loudspeakers resolve to the lowest absolute elevation,
-        // then elevation, absolute azimuth and azimuth (BS.2127 channel lock).
-        std::stable_sort(loudspeakers.begin(), loudspeakers.end(), [](const auto& a, const auto& b) {
-            return std::tuple(std::abs(a.elevation), a.elevation, std::abs(a.azimuth), a.azimuth) <
-                   std::tuple(std::abs(b.elevation), b.elevation, std::abs(b.azimuth), b.azimuth);
+        // then elevation, absolute azimuth, azimuth and channel order (BS.2127
+        // channel lock). The channel makes the order total, so no stable sort
+        // and no temporary buffer is needed.
+        std::sort(loudspeakers.begin(), loudspeakers.end(), [](const auto& a, const auto& b) {
+            return std::tuple(std::abs(a.elevation), a.elevation, std::abs(a.azimuth), a.azimuth, a.channel) <
+                   std::tuple(std::abs(b.elevation), b.elevation, std::abs(b.azimuth), b.azimuth, b.channel);
         });
     }
 
