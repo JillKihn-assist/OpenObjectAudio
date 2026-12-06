@@ -33,7 +33,7 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 | OAMD | 原生解析与行为验证 | 节目、槽位、属性来源、时间及原始元素；语法歧义具有显式诊断 |
 | 原生房间 renderer | 默认 S420/S448 v2 与显式 OOA room v1、OOA ISF reference v1 | 共享空间端点和增益过渡。room v1 提供床、动态点的 warp、balance、封顶 trim 与 ISF 整环恒定 trim。ISF reference v1 以固定 5.1.4 参考矩阵实现 ISF 角向控制的工程近似。标准兼容、商业参考和自定义扬声器阵列各有独立验收范围。见[支持矩阵](SUPPORT.md#原生渲染算法) |
 | semantic binding | 原生适配器已实现并验证 | 载体关联、slot/信号、时间和覆盖区间；时间前驱下的有效端点已实现；通用场景转换继续推进 |
-| ADM/BW64 | 可选 C ABI 1.4 与实验性 C++ SDK | polar 与 Cartesian 点对象、块内固定 ADM DirectSpeakers、programme、CHNA/pack 关联、精确时间及 seek。C 读取器从宿主 `read_at` 回调取数据，可持有帧与来源元数据。点对象与 DirectSpeakers 可渲染到 2 至 16 路目标，7.1.4 与 9.1.6 的增益与 Python EAR 一致 |
+| ADM/BW64 | 可选 C ABI 1.4 与实验性 C++ SDK | polar 与 Cartesian 点对象、块内固定或按 jumpPosition 渐变增益的 ADM DirectSpeakers、programme、CHNA/pack 关联、精确时间及 seek。C 读取器从宿主 `read_at` 回调取数据，可持有帧与来源元数据。点对象与 DirectSpeakers 可渲染到 2 至 16 路目标，7.1.4 与 9.1.6 的增益与 Python EAR 一致 |
 | IAMF/OAR | 可选 C ABI 1.3/1.5、实验性 C++ SDK 与完整配置 CLI | C 接口接收原始描述符与时间单元，ABI 1.5 另提供描述符目录与普通和分片 MP4 中 IAMF 轨的样本表，C++ SDK 与 CLI 同样读取 MP4。支持 48 kHz LPCM 与 Opus、mix presentation 选择、渲染前元素 PCM、子块位置和增益。OAR 提供六种扬声器布局（含 9.1.6）与双耳输出。场景元素可经 OAR 渲染，通用 HOA 场景绑定待实现 |
 | C ABI / `ooa` CLI | 0.2.0 / ABI 1.5 开发预览 | 函数表、会话、原生视图及 CLI 的文件解复用与导出已实现。ABI 1.3 追加 IAMF/OAR，ABI 1.4 追加 ADM，ABI 1.5 追加 IAMF 描述符目录与 MP4，保留 ABI 1.1 至 1.4 的函数表前缀 |
 

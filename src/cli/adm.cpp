@@ -247,6 +247,11 @@ object frame_row(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_
         require(api.adm_direct_speaker(frame, i, &d), "adm_direct_speaker");
         array labels;
         for (uint64_t j = 0; j < d.speaker_label_count; ++j) labels.emplace_back(d.speaker_labels[j]);
+        value ramp;
+        if (d.gain_ramp)
+            ramp = object{{"begin_sample", d.ramp_begin_sample}, {"end_sample", d.ramp_end_sample},
+                          {"begin_fraction", fraction(d.ramp_begin_fraction)},
+                          {"end_fraction", fraction(d.ramp_end_fraction)}, {"first_gain", d.ramp_first_gain}};
         value cartesian;
         if (d.cartesian)
             cartesian = array{d.cartesian_position.x, d.cartesian_position.y, d.cartesian_position.z};
@@ -266,7 +271,8 @@ object frame_row(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_
                                 {"high_pass", optional_double(d.high_pass)},
                                 {"common_pack_id", text(d.common_pack_id)},
                                 {"speaker_labels", std::move(labels)},
-                                {"cartesian", std::move(cartesian)}});
+                                {"cartesian", std::move(cartesian)},
+                                {"gain_ramp", std::move(ramp)}});
     }
     for (uint32_t i = 0; i < f.update_count; ++i) {
         auto u = sized<ooa_update_view>();

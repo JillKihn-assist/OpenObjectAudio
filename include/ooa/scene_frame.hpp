@@ -119,6 +119,8 @@ struct AdmRamp {
 
 using AdmPolarRamp = AdmRamp<AdmPolarState>;
 using AdmCartesianRamp = AdmRamp<AdmCartesianState>;
+// A linear amplitude gain moving from first to last over the ramp.
+using AdmGainRamp = AdmRamp<double>;
 
 using ObjectMotion = std::variant<PhysicalRamp, AdmPolarRamp, AdmCartesianRamp>;
 
@@ -154,6 +156,10 @@ struct AdmDirectSpeaker {
     std::optional<double> distance_min, distance_max;
     std::optional<double> low_pass, high_pass; // ADM channel frequency metadata in Hz.
     double gain{1.0}; // Effective linear amplitude gain.
+    // BS.2076-3 jumpPosition gain automation from the preceding block, whose
+    // routing is the same: the gain moves from first to last (equal to gain)
+    // over the ramp and holds after it.
+    std::optional<AdmGainRamp> gain_ramp;
 };
 
 struct SceneElement {
@@ -216,5 +222,6 @@ private:
 // Interpolate the two endpoint loudspeaker gain vectors of a valid ramp.
 [[nodiscard]] OOA_CPP_PUBLIC double gain_ramp_fraction(const AdmPolarRamp& ramp, std::int64_t sample) noexcept;
 [[nodiscard]] OOA_CPP_PUBLIC double gain_ramp_fraction(const AdmCartesianRamp& ramp, std::int64_t sample) noexcept;
+[[nodiscard]] OOA_CPP_PUBLIC double gain_ramp_fraction(const AdmGainRamp& ramp, std::int64_t sample) noexcept;
 
 } // namespace ooa

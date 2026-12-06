@@ -102,7 +102,9 @@ class AdmDirectSpeakerView(C.Structure):
         ("elevation_max", OptionalDouble), ("distance_min", OptionalDouble), ("distance_max", OptionalDouble),
         ("low_pass", OptionalDouble), ("high_pass", OptionalDouble), ("common_pack_id", C.c_char_p),
         ("speaker_labels", C.POINTER(C.c_char_p)), ("speaker_label_count", U64),
-        ("cartesian", U32), ("cartesian_reserved", U32), ("cartesian_position", Vec3)]
+        ("cartesian", U32), ("cartesian_reserved", U32), ("cartesian_position", Vec3),
+        ("gain_ramp", U32), ("gain_ramp_reserved", U32), ("ramp_begin_sample", I64), ("ramp_end_sample", I64),
+        ("ramp_begin_fraction", FractionStruct), ("ramp_end_fraction", FractionStruct), ("ramp_first_gain", F64)]
 
 
 def _text(value: Optional[bytes]) -> Optional[str]:
@@ -111,6 +113,17 @@ def _text(value: Optional[bytes]) -> Optional[str]:
 
 def _optional(value: OptionalDouble) -> Optional[float]:
     return value.value if value.present else None
+
+
+@dataclass(frozen=True)
+class GainRamp:
+    """BS.2076-3 jumpPosition gain automation: the gain moves from first_gain to the speaker's
+    gain between the exact times and holds after; the integer samples are their ceilings."""
+    begin_sample: int
+    end_sample: int
+    begin_time: Fraction
+    end_time: Fraction
+    first_gain: float
 
 
 @dataclass(frozen=True)
@@ -130,6 +143,7 @@ class AdmDirectSpeaker:
     common_pack_id: Optional[str]
     labels: Tuple[str, ...]  # Authored order.
     cartesian: Optional[Tuple[float, float, float]] = None  # X right, Y front, Z up.
+    gain_ramp: Optional[GainRamp] = None
 
 
 @dataclass(frozen=True)
@@ -272,7 +286,11 @@ def _direct_speaker(library, frame, index: int) -> AdmDirectSpeaker:
                             (_optional(v.distance_min), _optional(v.distance_max)),
                             _optional(v.low_pass), _optional(v.high_pass), _text(v.common_pack_id), labels,
                             (v.cartesian_position.x, v.cartesian_position.y, v.cartesian_position.z)
-                            if v.cartesian else None)
+                            if v.cartesian else None,
+                            GainRamp(v.ramp_begin_sample, v.ramp_end_sample,
+                                     v.ramp_begin_sample - _fraction(v.ramp_begin_fraction),
+                                     v.ramp_end_sample - _fraction(v.ramp_end_fraction), v.ramp_first_gain)
+                            if v.gain_ramp else None)
 
 
 def _fraction(f: FractionStruct) -> Fraction:

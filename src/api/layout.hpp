@@ -157,7 +157,9 @@ OOA_LAYOUT(ooa_adm_direct_speaker_desc,
     OOA_FIELD_END(elevation_min), OOA_FIELD_END(elevation_max), OOA_FIELD_END(distance_min),
     OOA_FIELD_END(distance_max), OOA_FIELD_END(low_pass), OOA_FIELD_END(high_pass),
     OOA_FIELD_END(common_pack_id), OOA_FIELD_END(speaker_labels), OOA_FIELD_END(speaker_label_count),
-    OOA_FIELD_END(cartesian), OOA_FIELD_END(cartesian_reserved), OOA_FIELD_END(cartesian_position))
+    OOA_FIELD_END(cartesian), OOA_FIELD_END(cartesian_reserved), OOA_FIELD_END(cartesian_position), OOA_FIELD_END(gain_ramp),
+    OOA_FIELD_END(gain_ramp_reserved), OOA_FIELD_END(ramp_begin_sample), OOA_FIELD_END(ramp_end_sample),
+    OOA_FIELD_END(ramp_begin_fraction), OOA_FIELD_END(ramp_end_fraction), OOA_FIELD_END(ramp_first_gain))
 OOA_LAYOUT(ooa_frame_desc,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(epoch), OOA_FIELD_END(sample_rate),
     OOA_FIELD_END(sample_count), OOA_FIELD_END(start_sample), OOA_FIELD_END(codec_valid), OOA_FIELD_END(planes),
@@ -306,7 +308,9 @@ OOA_LAYOUT(ooa_adm_direct_speaker_view,
     OOA_FIELD_END(elevation_min), OOA_FIELD_END(elevation_max), OOA_FIELD_END(distance_min),
     OOA_FIELD_END(distance_max), OOA_FIELD_END(low_pass), OOA_FIELD_END(high_pass),
     OOA_FIELD_END(common_pack_id), OOA_FIELD_END(speaker_labels), OOA_FIELD_END(speaker_label_count),
-    OOA_FIELD_END(cartesian), OOA_FIELD_END(cartesian_reserved), OOA_FIELD_END(cartesian_position))
+    OOA_FIELD_END(cartesian), OOA_FIELD_END(cartesian_reserved), OOA_FIELD_END(cartesian_position), OOA_FIELD_END(gain_ramp),
+    OOA_FIELD_END(gain_ramp_reserved), OOA_FIELD_END(ramp_begin_sample), OOA_FIELD_END(ramp_end_sample),
+    OOA_FIELD_END(ramp_begin_fraction), OOA_FIELD_END(ramp_end_fraction), OOA_FIELD_END(ramp_first_gain))
 OOA_LAYOUT(ooa_iamf_catalogue_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(primary_profile), OOA_FIELD_END(additional_profile), OOA_FIELD_END(codec_count),

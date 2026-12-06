@@ -773,6 +773,41 @@ static void parents_file(const char* directory) {
     api.frame_release(frame);
 }
 
+/* The gain ramp as authored: from 1 at sample 1 to 0.25 at sample 4. */
+static void ds_gain_file(const char* directory) {
+    source data = load(directory, "ds-gain.wav");
+    const ooa_adm_input input = input_for(&data);
+    ooa_adm_reader* reader = NULL;
+    ooa_frame* frame = NULL;
+    STATUS(api.adm_reader_open(&input, NULL, &reader, NULL), OOA_OK);
+    STATUS(api.adm_reader_read(reader, 4, &frame, NULL), OOA_OK);
+    CHECK(info(frame, 0, 0, 1).element_count == 1); /* The first block alone. */
+    api.frame_release(frame);
+    STATUS(api.adm_reader_read(reader, 3, &frame, NULL), OOA_OK);
+    api.adm_reader_destroy(reader);
+    free(data.bytes);
+    ooa_adm_direct_speaker_view direct = INIT(ooa_adm_direct_speaker_view);
+    STATUS(api.adm_direct_speaker(frame, 0, &direct), OOA_OK);
+    CHECK(direct.gain == .25 && direct.gain_ramp == 1 && direct.ramp_begin_sample == 1 && direct.ramp_end_sample == 4 &&
+          direct.ramp_first_gain == 1 && direct.ramp_begin_fraction.numerator == 0 &&
+          direct.ramp_end_fraction.numerator == 0);
+    ooa_adm_direct_speaker_view old = {.struct_size = (uint32_t)offsetof(ooa_adm_direct_speaker_view, gain_ramp)};
+    STATUS(api.adm_direct_speaker(frame, 0, &old), OOA_ABI_MISMATCH);
+    if (has_feature(OOA_CAP_SCENE_RENDER)) {
+        ooa_renderer* render = renderer(OOA_5_1, 0);
+        float pcm[6][3];
+        float* planes[6];
+        for (uint32_t ch = 0; ch < 6; ++ch) planes[ch] = pcm[ch];
+        const ooa_audio_buffer output = {sizeof(output), 6, 3, planes, NULL};
+        ooa_render_result result = INIT(ooa_render_result);
+        STATUS(api.renderer_process(render, frame, &output, &result), OOA_OK);
+        CHECK(result.start_sample == 1 && fabsf(pcm[2][0] - .25f) <= 1e-6f && fabsf(pcm[2][1] - .1875f) <= 1e-6f &&
+              fabsf(pcm[2][2] - .125f) <= 1e-6f && pcm[0][1] == 0);
+        api.renderer_destroy(render);
+    }
+    api.frame_release(frame);
+}
+
 static void pcm_formats(const char* directory) {
     const float l32[4] = {.5f, 1.5f, 1e-30f, -2}, r32[4] = {-.25f, -1, .125f, 0};
     read_format(directory, "float32.wav", OOA_PCM_FLOAT, 32, 32, l32, r32);
@@ -844,5 +879,6 @@ int main(int argc, char** argv) {
     zones_file(argv[1]);
     pcm_formats(argv[1]);
     parents_file(argv[1]);
+    ds_gain_file(argv[1]);
     return 0;
 }

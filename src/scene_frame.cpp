@@ -149,6 +149,10 @@ bool valid(const AdmDirectSpeaker& speaker) noexcept {
     const PolarPosition max{speaker.azimuth_max.value_or(p.azimuth),
                             speaker.elevation_max.value_or(p.elevation),
                             speaker.distance_max.value_or(p.distance)};
+    if (speaker.gain_ramp &&
+        (!ordered_endpoints(*speaker.gain_ramp) || !finite_nonnegative(speaker.gain_ramp->first) ||
+         speaker.gain_ramp->last != speaker.gain))
+        return false;
     const bool bounded = speaker.azimuth_min || speaker.azimuth_max || speaker.elevation_min ||
                          speaker.elevation_max || speaker.distance_min || speaker.distance_max;
     // Polar bounds do not apply to a Cartesian position.
@@ -267,6 +271,10 @@ double gain_ramp_fraction(const AdmPolarRamp& ramp, std::int64_t sample) noexcep
 }
 
 double gain_ramp_fraction(const AdmCartesianRamp& ramp, std::int64_t sample) noexcept {
+    return adm_gain_fraction(ramp, sample);
+}
+
+double gain_ramp_fraction(const AdmGainRamp& ramp, std::int64_t sample) noexcept {
     return adm_gain_fraction(ramp, sample);
 }
 

@@ -489,6 +489,23 @@ class AdmReaderTests(unittest.TestCase):
         gains = {paths[u.element_id]: u.last.gain for u in frame.updates}
         self.assertEqual(gains, {"AO_1001": 0.5, "AO_1002": 0.0})
 
+    def test_direct_speaker_gain_ramp(self):
+        with self.reader("ds-gain.wav", epoch=4) as reader:
+            frames = list(reader)
+        ramp = frames[1].elements[0].adm_direct_speaker.gain_ramp
+        self.assertEqual(ramp, ooa.scene.GainRamp(1, 4, 1, 4, 1.0))
+        if not self.library.capabilities()["scene_render"]:
+            return
+        # The copy is rebuilt with its ramp and renders as the native frame does.
+        with self.reader("ds-gain.wav", epoch=4) as natives, \
+                self.library.renderer("5.1", sample_rate=48000, epoch=4) as from_copy, \
+                self.library.renderer("5.1", sample_rate=48000, epoch=4) as from_native:
+            for frame in frames:
+                with natives.read_native() as native:
+                    a, b = from_copy.process(frame), from_native.process(native)
+                self.assertEqual([p.tobytes() for p in a.planes], [p.tobytes() for p in b.planes])
+            self.assertEqual(list(a.planes[2]), [0.25, 0.1875, 0.125])
+
     def test_seek_position_and_lifetime(self):
         reader = self.reader("common-stereo.wav", epoch=3)
         whole, = list(reader)

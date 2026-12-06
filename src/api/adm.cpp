@@ -374,6 +374,8 @@ ooa_status OOA_CALL adm_direct_speaker(const ooa_frame* frame, uint32_t index, o
     const auto& labels = frame->elements[index].adm_labels;
     if (direct.cartesian && out && out->struct_size < OOA_END_FIELD(ooa_adm_direct_speaker_view, cartesian_position))
         return OOA_ABI_MISMATCH;
+    if (direct.gain_ramp && out && out->struct_size < OOA_END_FIELD(ooa_adm_direct_speaker_view, ramp_first_gain))
+        return OOA_ABI_MISMATCH;
     ooa_adm_direct_speaker_view v{};
     v.signal_id = static_cast<uint64_t>(direct.signal);
     v.azimuth = direct.position.azimuth;
@@ -394,6 +396,14 @@ ooa_status OOA_CALL adm_direct_speaker(const ooa_frame* frame, uint32_t index, o
     if (direct.cartesian) {
         v.cartesian = 1;
         v.cartesian_position = {direct.cartesian->x, direct.cartesian->y, direct.cartesian->z};
+    }
+    if (const auto& ramp = direct.gain_ramp) {
+        v.gain_ramp = 1;
+        v.ramp_begin_sample = ramp->begin_sample;
+        v.ramp_end_sample = ramp->end_sample;
+        v.ramp_begin_fraction = {ramp->begin_fraction.numerator, ramp->begin_fraction.denominator};
+        v.ramp_end_fraction = {ramp->end_fraction.numerator, ramp->end_fraction.denominator};
+        v.ramp_first_gain = ramp->first;
     }
     return output(out, v);
 }

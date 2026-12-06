@@ -560,6 +560,49 @@ static void test_zones(void) {
     CHECK(!frame);
 }
 
+/* A DirectSpeakers gain ramp passes through frame_create and the view;
+   inconsistent ramps are refused. */
+static void test_direct_gain_ramp(void) {
+    const char* labels[2] = {"private:unmapped", "M+030"};
+    scene s;
+    build(&s, labels);
+    s.right.gain_ramp = 1;
+    s.right.ramp_begin_sample = 1;
+    s.right.ramp_end_sample = 5;
+    s.right.ramp_first_gain = 0;
+    s.right.ramp_begin_fraction = (ooa_sample_fraction){1, 2};
+    s.frame.elements.count = 2;
+    ooa_frame* frame = NULL;
+    CHECK(create(&s, &frame) == OOA_OK);
+    ooa_adm_direct_speaker_view direct = INIT(ooa_adm_direct_speaker_view);
+    CHECK(api.adm_direct_speaker(frame, 1, &direct) == OOA_OK);
+    CHECK(direct.gain_ramp == 1 && direct.ramp_begin_sample == 1 && direct.ramp_end_sample == 5 &&
+          direct.ramp_first_gain == 0 && direct.ramp_begin_fraction.numerator == 1 &&
+          direct.ramp_begin_fraction.denominator == 2 && direct.gain == 1);
+    api.frame_release(frame);
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        /* From 0 at 0.5 to 1 at 5: frame samples 2 to 5 take 1.5/4.5 to 4.5/4.5. */
+        float out[2][samples];
+        CHECK(render_stereo(&s, out) == OOA_OK);
+        for (int n = 0; n < samples; ++n) {
+            const float gain = n + 2 >= 5 ? 1.0f : (float)(n + 1.5) / 4.5f;
+            CHECK(fabsf(out[1][n] - gain * pcm[1][n]) <= 1e-6f);
+        }
+    }
+    s.right.gain_ramp = 2;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    s.right.gain_ramp = 1;
+    s.right.gain_ramp_reserved = 1;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    s.right.gain_ramp_reserved = 0;
+    s.right.ramp_end_sample = 0; /* Ends before it begins. */
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    s.right.ramp_end_sample = 5;
+    s.right.ramp_first_gain = -1;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    CHECK(!frame);
+}
+
 typedef struct {
     uint8_t* data;
     uint64_t size;
@@ -607,7 +650,8 @@ static ooa_frame* rebuild(const ooa_frame* source) {
             direct[i] = (ooa_adm_direct_speaker_desc){sizeof(ooa_adm_direct_speaker_desc), 0, v.azimuth, v.elevation,
                 v.distance, v.gain, v.azimuth_min, v.azimuth_max, v.elevation_min, v.elevation_max, v.distance_min,
                 v.distance_max, v.low_pass, v.high_pass, v.common_pack_id, v.speaker_labels, v.speaker_label_count,
-                v.cartesian, 0, v.cartesian_position};
+                v.cartesian, 0, v.cartesian_position, v.gain_ramp, 0, v.ramp_begin_sample, v.ramp_end_sample,
+                v.ramp_begin_fraction, v.ramp_end_fraction, v.ramp_first_gain};
             elements[i].adm_direct_speaker = &direct[i];
             continue;
         }
@@ -716,6 +760,7 @@ int main(int argc, char** argv) {
     test_channel_lock();
     test_divergence();
     test_zones();
+    test_direct_gain_ramp();
     if (argc == 2 && supported(OOA_CAP_ADM_READ) && supported(OOA_CAP_SCENE_RENDER)) {
         test_rebuilt_adm(argv[1], "programmes.wav", OOA_STEREO, 2);
         test_rebuilt_adm(argv[1], "height-bed.wav", OOA_7_1_2_TOP_SIDE, 10);
@@ -725,6 +770,7 @@ int main(int argc, char** argv) {
         test_rebuilt_adm(argv[1], "divergence.wav", OOA_7_1_4, 12);
         test_rebuilt_adm(argv[1], "zones.wav", OOA_5_1, 6);
         test_rebuilt_adm(argv[1], "parents.wav", OOA_STEREO, 2);
+        test_rebuilt_adm(argv[1], "ds-gain.wav", OOA_5_1, 6);
     }
     return 0;
 }

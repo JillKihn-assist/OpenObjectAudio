@@ -290,16 +290,6 @@ void direct() {
     auto pcm = render(s, 0, {8});
     expect(pcm[0], {1, 1, 0, 0, 0, 0, 0, 0});
     expect(pcm[1], {0, 0, .5f, .5f, .5f, .5f, 0, 0});
-    rejects(Kind::unsupported, [&] {
-        compile_timeline(
-            bind_source(defs(ds, ap,
-                             block(gain(2), times(0, 1)) +
-                                 block("<jumpPosition interpolationLength='1S48000'>1</jumpPosition>",
-                                       times(1, 3))) +
-                            object("AO_1001", track_refs(ap, uid)),
-                        {{1, uid, ds + "_00", ap, 0}}),
-            limits);
-    });
     std::vector<ChnaEntry> common;
     for (int i = 1; i <= 6; ++i)
         common.push_back({unsigned(i), "ATU_0000000" + std::to_string(i),
@@ -592,6 +582,46 @@ void parent_gain() {
     expect(render(nested("<gain>0.25</gain><mute>1</mute>"), 0, {2})[2], {0, 0});
     expect(render(nested({}), 0, {2})[2], {3, 3});
 }
+void direct_gain_ramp() {
+    const std::string ds = "AC_00011001", ap = "AP_00011001";
+    auto speakers = [&](std::string blocks) {
+        return compile_timeline(bind_source(defs(ds, ap, blocks) + object("AO_1001", track_refs(ap, uid)),
+                                            {{1, uid, ds + "_00", ap, 0}}),
+                                limits);
+    };
+    // jumpPosition 0: the gain moves over the whole block from its predecessor's.
+    auto whole = speakers(block(gain(1), times(0, 2)) + block(gain(0) + "<jumpPosition>0</jumpPosition>", times(2, 4)));
+    auto pcm = render(whole, 0, {6});
+    expect(pcm[2], {1, 1, 1, .75f, .5f, .25f});
+    check(render(whole, 0, {1, 2, 3}) == pcm, "ramp segmentation");
+    expect(render(whole, 3, {3})[2], {.75f, .5f, .25f}); // Reading from inside the ramp.
+    auto plan = whole.plan_frame(3, 3);
+    const auto& ramp = std::get<AdmDirectSpeaker>(plan.elements.at(0).content).gain_ramp;
+    check(ramp && ramp->begin_sample == 2 && ramp->end_sample == 6 && ramp->first == 1 && ramp->last == 0,
+          "ramp keeps its original endpoints");
+    // jumpPosition 1 with interpolationLength: over that length, then held.
+    auto short_ramp = speakers(block(gain(2), times(0, 1)) +
+                               block("<jumpPosition interpolationLength='2S48000'>1</jumpPosition>", times(1, 4)));
+    expect(render(short_ramp, 0, {5})[2], {2, 2, 1.5f, 1, 1});
+    // Endpoints between samples: the ramp runs from 1.5 to 4 samples.
+    auto between = speakers(block(gain(1), times(0, 6, 192000)) +
+                            block(gain(0) + "<jumpPosition>0</jumpPosition>", times(6, 10, 192000)));
+    expect(render(between, 0, {4})[2], {1, 1, .8f, .4f});
+    // Without jumpPosition, or with a bare jump, the gain switches at the block start.
+    expect(render(speakers(block(gain(1), times(0, 2)) + block(gain(0), times(2, 2))), 0, {4})[2], {1, 1, 0, 0});
+    expect(render(speakers(block(gain(1), times(0, 2)) + block(gain(0) + "<jumpPosition>1</jumpPosition>", times(2, 2))),
+                  0, {4})[2],
+           {1, 1, 0, 0});
+    // A ramp may not change the loudspeaker routing.
+    auto e = rejects(Kind::unsupported, [&] {
+        speakers(block(gain(1), times(0, 2)) + block("<jumpPosition>0</jumpPosition>", times(2, 2), 30));
+    });
+    check(e.path.ends_with("/jumpPosition"), "routing change in a gain ramp " + e.path);
+    rejects(Kind::invalid, [&] {
+        speakers(block(gain(1), times(0, 2)) +
+                 block("<jumpPosition interpolationLength='3S48000'>1</jumpPosition>", times(2, 2)));
+    });
+}
 void frame_label_budget() {
     const std::string label = "private:monitor-alternate-for-main";
     const std::string ch = "AC_00011001", ap = "AP_00011001";
@@ -712,12 +742,13 @@ int main() {
         divergence();
         zone_exclusion();
         parent_gain();
+        direct_gain_ramp();
         frame_label_budget();
         gain_domain();
         frame_lifetime();
         wide_and_capacity();
         std::cout
-            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, extent, distance, channel lock, divergence, zone exclusion, parent gain, 16000 blocks passed\n";
+            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, extent, distance, channel lock, divergence, zone exclusion, parent gain, DirectSpeakers gain ramps, 16000 blocks passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;
