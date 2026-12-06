@@ -464,6 +464,23 @@ class AdmReaderTests(unittest.TestCase):
             block = renderer.process(frame)
         self.assertEqual([p[0] for p in block.planes], [0, 0, 0.25, 0, 0, 0])
 
+    def test_float_and_narrow_integer_pcm(self):
+        with self.reader("float32.wav") as reader:
+            meta = reader.metadata
+            frame, = list(reader)
+        self.assertEqual((meta.sample_format, meta.bits_per_sample, meta.valid_bits_per_sample), ("float", 32, 32))
+        self.assertEqual(list(frame.plane(1)), [0.5, 1.5, array.array("f", [1e-30])[0], -2.0])
+        with self.reader("pcm20in24.wav") as reader:
+            meta = reader.metadata
+            frame, = list(reader)
+        self.assertEqual((meta.sample_format, meta.bits_per_sample, meta.valid_bits_per_sample), ("integer", 24, 20))
+        self.assertEqual(list(frame.plane(2)), [-1.0, -0.5, -16 / 2 ** 23, -16 / 2 ** 23])
+        with self.reader("float-nan.wav") as reader:
+            reader.read(2)
+            with self.assertRaises(ooa.Error) as failure:
+                reader.read(2)
+            self.assertEqual((failure.exception.status_name, reader.position), ("corrupt", 2))
+
     def test_seek_position_and_lifetime(self):
         reader = self.reader("common-stereo.wav", epoch=3)
         whole, = list(reader)

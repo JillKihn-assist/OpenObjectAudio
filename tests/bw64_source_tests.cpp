@@ -322,9 +322,12 @@ void malformed_format_chna_and_budgets() {
     const auto check_format = [&](std::string payload, Bw64ErrorKind kind) {
         expect_error(kind, [&] { open(with_format(payload)); }, 12);
     };
-    check_format(format(16, 2, 3), Bw64ErrorKind::unsupported);
+    check_format(format(16, 2, 3), Bw64ErrorKind::unsupported); // IEEE float words are 32 or 64 bits.
     check_format(format(20), Bw64ErrorKind::unsupported);
-    check_format(extensible(24, 20), Bw64ErrorKind::unsupported);
+    check_format(format(64), Bw64ErrorKind::unsupported); // Integer words end at 32 bits.
+    auto narrow_float = extensible(32, 24);
+    narrow_float[24] = 3; // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+    check_format(narrow_float, Bw64ErrorKind::unsupported);
     check_format(extensible(24, 0), Bw64ErrorKind::corrupt);
     check_format(extensible(24, 25), Bw64ErrorKind::corrupt);
     auto bad_guid = extensible(24, 24);

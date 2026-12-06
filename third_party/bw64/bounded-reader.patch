@@ -959,3 +959,190 @@ diff --git a/include/bw64/utils.hpp b/include/bw64/utils.hpp
  
        constexpr T scale_inv = T{1} / scaleFactor<T, bits>();
  
+diff --git a/include/bw64/chunks.hpp b/include/bw64/chunks.hpp
+--- a/include/bw64/chunks.hpp
++++ b/include/bw64/chunks.hpp
+@@ -135,8 +135,9 @@
+       if (sampleRate_ < 1) {
+         throw std::runtime_error("sampleRate < 1");
+       }
+-      if (bitsPerSample_ != 16u && bitsPerSample_ != 24u &&
+-          bitsPerSample_ != 32u) {
++      // 8-bit words are unsigned PCM; 64-bit words are IEEE float.
++      if (bitsPerSample_ != 8u && bitsPerSample_ != 16u && bitsPerSample_ != 24u &&
++          bitsPerSample_ != 32u && bitsPerSample_ != 64u) {
+         std::stringstream errorString;
+         errorString << "bitDepth not supported: " << bitsPerSample_;
+         throw std::runtime_error(errorString.str());
+diff --git a/include/bw64/parser.hpp b/include/bw64/parser.hpp
+--- a/include/bw64/parser.hpp
++++ b/include/bw64/parser.hpp
+@@ -82,11 +82,18 @@
+       }
+     }
+ 
++    bool floatSamples = false;
+     if (formatTag == 1) {
+       if (cbSize != 0) {
+         throw std::runtime_error(
+             "WAVE_FORMAT_PCM fmt chunk should not have extra data");
+       }
++    } else if (formatTag == 3 && strictPcm) {
++      if (cbSize != 0) {
++        throw std::runtime_error(
++            "WAVE_FORMAT_IEEE_FLOAT fmt chunk should not have extra data");
++      }
++      floatSamples = true;
+     } else if (formatTag == 0xfffe) {
+       constexpr uint16_t extensibleSize = 22;
+       if (cbSize < extensibleSize || (!strictPcm && cbSize > extensibleSize)) {
+@@ -101,18 +108,22 @@
+ 
+       const std::string pcmGuidTail("\x00\x00\x00\x00\x10\x00\x80"
+                                    "\x00\x00\xaa\x00\x38\x9b\x71", 14);
+-      if (extraData->subFormat() != 1 ||
++      // KSDATAFORMAT_SUBTYPE_PCM and _IEEE_FLOAT share the GUID tail.
++      floatSamples = strictPcm && extraData->subFormat() == 3;
++      if ((extraData->subFormat() != 1 && !floatSamples) ||
+           (strictPcm && extraData->subFormatString() != pcmGuidTail)) {
+-        throw ReadError(ReadErrorKind::unsupported, "WAVE extensible subtype is not PCM");
++        throw ReadError(ReadErrorKind::unsupported,
++                        "WAVE extensible subtype is not PCM or IEEE float");
+       }
+       if (strictPcm) {
+         if (extraData->validBitsPerSample() == 0 ||
+             extraData->validBitsPerSample() > bitsPerSample) {
+           throw std::runtime_error("invalid WAVE extensible valid bit depth");
+         }
+-        if (extraData->validBitsPerSample() != bitsPerSample) {
++        // Integer samples may leave low padding bits; float samples fill the word.
++        if (floatSamples && extraData->validBitsPerSample() != bitsPerSample) {
+           throw ReadError(ReadErrorKind::unsupported,
+-                          "WAVE extensible valid bits must fill the PCM word");
++                          "IEEE float valid bits must fill the sample word");
+         }
+       }
+       if (cbSize > extensibleSize) {
+@@ -126,7 +137,9 @@
+       throw ReadError(ReadErrorKind::unsupported, errorString.str());
+     }
+ 
+-    if (bitsPerSample != 16 && bitsPerSample != 24 && bitsPerSample != 32) {
++    if (floatSamples ? (bitsPerSample != 32 && bitsPerSample != 64)
++                     : (bitsPerSample != 8 && bitsPerSample != 16 &&
++                        bitsPerSample != 24 && bitsPerSample != 32)) {
+       throw ReadError(ReadErrorKind::unsupported, "unsupported PCM word depth");
+     }
+ 
+diff --git a/include/bw64/reader.hpp b/include/bw64/reader.hpp
+--- a/include/bw64/reader.hpp
++++ b/include/bw64/reader.hpp
+@@ -88,6 +88,10 @@
+     uint32_t sampleRate() const { return sampleRate_; };
+     /// @brief Get bit depth
+     uint16_t bitDepth() const { return bitsPerSample_; };
++    /// Bits carrying signal; integer words may pad below them.
++    uint16_t validBits() const { return validBitsPerSample_; }
++    /// Whether samples are IEEE float rather than integer PCM.
++    bool floatSamples() const { return floatSamples_; }
+     /// @brief Get number of complete frames
+     uint64_t numberOfFrames() const { return frameCount_; }
+     /// @brief Get block alignment in bytes
+@@ -250,8 +254,8 @@
+         at(position, [&] {
+           utils::readChunk(stream_, rawDataBuffer_.get(), bytes);
+         });
+-        utils::decodePcmSamples(rawDataBuffer_.get(), outBuffer,
+-                                frames * channels(), bitDepth());
++        utils::decodeSamples(rawDataBuffer_.get(), outBuffer, frames * channels(),
++                             bitDepth(), validBits(), floatSamples());
+         cursor_ += frames;
+       }
+       return frames;
+@@ -369,6 +373,9 @@
+       sampleRate_ = fmtChunk->sampleRate();
+       bitsPerSample_ = fmtChunk->bitsPerSample();
+       blockAlignment_ = fmtChunk->blockAlignment();
++      const auto extra = fmtChunk->extraData();
++      floatSamples_ = formatTag_ == 3 || (formatTag_ == 0xfffe && extra && extra->subFormat() == 3);
++      validBitsPerSample_ = formatTag_ == 0xfffe && extra ? extra->validBitsPerSample() : bitsPerSample_;
+       const auto dataHeader = getChunkHeader(utils::fourCC("data"));
+       dataStart_ = dataHeader.position + 8u;
+       frameCount_ = pcmChunk->size() / blockAlignment();
+@@ -514,6 +521,8 @@
+     uint32_t sampleRate_;
+     uint16_t formatTag_;
+     uint16_t bitsPerSample_;
++    uint16_t validBitsPerSample_ = 0;
++    bool floatSamples_ = false;
+ 
+     std::unique_ptr<char[]> rawDataBuffer_;
+     size_t rawDataCapacity_ = 0;
+diff --git a/include/bw64/utils.hpp b/include/bw64/utils.hpp
+--- a/include/bw64/utils.hpp
++++ b/include/bw64/utils.hpp
+@@ -5,6 +5,7 @@
+  */
+ #pragma once
+ #include <cmath>
++#include <cstring>
+ #include <sstream>
+ #include <stdexcept>
+ #include <limits>
+@@ -149,6 +150,56 @@
+       return clipSample(scale_inv * value);
+     }
+ 
++    /// @brief Decode integer PCM whose low padding bits carry no signal, or
++    /// IEEE float samples, as float. 8-bit words are offset binary. Float
++    /// samples keep their value; 64-bit ones round to T.
++    template <typename T, typename std::enable_if<
++                              std::is_floating_point<T>::value, int>::type = 0>
++    void decodeSamples(const char* inBuffer, T* outBuffer,
++                       uint64_t numberOfSamples, uint16_t bitsPerSample,
++                       uint16_t validBits, bool floatSamples) {
++      const auto byte = [&](uint64_t offset) {
++        return static_cast<uint64_t>(static_cast<unsigned char>(inBuffer[offset]));
++      };
++      const unsigned bytes = bitsPerSample / 8u;
++      if (floatSamples) {
++        for (uint64_t i = 0; i < numberOfSamples; ++i) {
++          uint64_t word = 0;
++          for (unsigned b = 0; b < bytes; ++b) word |= byte(i * bytes + b) << (8u * b);
++          if (bytes == 4) {
++            const auto narrow = static_cast<uint32_t>(word);
++            float value;
++            std::memcpy(&value, &narrow, sizeof(value));
++            outBuffer[i] = static_cast<T>(value);
++          } else {
++            double value;
++            std::memcpy(&value, &word, sizeof(value));
++            outBuffer[i] = static_cast<T>(value);
++          }
++        }
++        return;
++      }
++      if (bitsPerSample == 8) {
++        for (uint64_t i = 0; i < numberOfSamples; ++i) {
++          const auto mask = 0xffu & ~((1u << (8u - validBits)) - 1u);
++          const auto value = static_cast<int>(byte(i) & mask) - 128;
++          outBuffer[i] = static_cast<T>(value) / T{128};
++        }
++        return;
++      }
++      const uint64_t mask =
++          ((uint64_t{1} << bitsPerSample) - 1u) & ~((uint64_t{1} << (bitsPerSample - validBits)) - 1u);
++      const int64_t range = int64_t{1} << bitsPerSample;
++      const T scale = std::ldexp(T{1}, -(bitsPerSample - 1));
++      for (uint64_t i = 0; i < numberOfSamples; ++i) {
++        uint64_t word = 0;
++        for (unsigned b = 0; b < bytes; ++b) word |= byte(i * bytes + b) << (8u * b);
++        word &= mask;
++        const auto value = static_cast<int64_t>(word) - (word >= static_cast<uint64_t>(range / 2) ? range : 0);
++        outBuffer[i] = static_cast<T>(value) * scale;
++      }
++    }
++
+     /// @brief Decode (integer) PCM samples as float from char array
+     template <typename T, typename std::enable_if<
+                               std::is_floating_point<T>::value, int>::type = 0>

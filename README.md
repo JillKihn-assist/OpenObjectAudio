@@ -57,7 +57,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | 原生房间 renderer | ROOM/SCREEN、三轴尺寸、divergence、zone、snap、源床、真实增益历史与多声道 PCM；默认 [S420/S448 v2](docs/rendering-oamd.md)，可选 [OOA room v1](docs/rendering-ooa-room.md) 提供床/动态 balance 与 ISF 整环恒定增益；C/C++ 可显式选择 [ISF reference v1](docs/rendering-isf-reference.md) 的角向控制工程近似 |
 | 原生 JOC 场景 | 已定界载荷关联、逻辑信号/元素身份、拥有型原生属性及精确事件时间 |
 | 可选场景 renderer | 已绑定物理点对象、ADM polar 与 Cartesian 增益 ramp、具名床身份与播放参考；7.1.4 和 9.1.6 可输出按身份直送的具名床，ADM 点对象使用其独立的目标集合 |
-| 可选 ADM/BW64 | 整数 PCM 与 AXML/CHNA、节目选择、唯一 pack 分配、分数采样时间线、分块和 seek。提供 C11 入口与独立实验性 C++ SDK |
+| 可选 ADM/BW64 | 整数与浮点 PCM、AXML/CHNA、节目选择、唯一 pack 分配、分数采样时间线、分块和 seek。提供 C11 入口与独立实验性 C++ SDK |
 | 可选 IAMF/OAR | 独立实验性 C++ SDK；符合[绑定条件](docs/formats/iamf-oar.md#适配器)的极坐标对象与 mono/stereo 声道元素可进入通用场景帧。IAMF 场景元素的系数 PCM 可直接交由 OAR 渲染，通用 HOA 场景绑定尚待实现 |
 | 扬声器几何 | 物理坐标换算和具名通道排列；原生 JOC 扬声器目标覆盖 2、6、8、10、12、16 路。9.1.6 支持床、动态对象和 LFE，ISF 在该目标返回 `missing_isf_matrix` |
 | 可选 FFmpeg 后端 | 固定源码构建、所选节目至多八个 dependent 与 16 个具名基础 PCM 声道、skip/aux 语法边界导出和元数据事务 |

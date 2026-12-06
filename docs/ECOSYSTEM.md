@@ -56,7 +56,7 @@ ADM/BW64 读取提供可选的 [C ABI 1.4 接口](HOST_API.md#admbw64-的-c-接�
 
 ### ADM/BW64
 
-固定 EBU libadm 负责定义与引用图，libbw64 负责容器和整数 PCM。支持命名空间的 XML 前端与精确源时间投影补足读取需求。OOA 按选中对象的路径与 pack 实例绑定信号，交付含点对象或块内固定 `AdmDirectSpeaker` 的 `SceneFrame`。7.1.4 和 9.1.6 均超出这两类元素的渲染目标范围。具名通用 `DirectSpeakers` 床可按身份直送至这两个布局，例如由宿主构造的床。见 [ADM/BW64 合同](formats/adm-bw64.md)和[通用渲染合同](rendering.md)。
+固定 EBU libadm 负责定义与引用图，libbw64 负责容器和整数与浮点 PCM。支持命名空间的 XML 前端与精确源时间投影补足读取需求。OOA 按选中对象的路径与 pack 实例绑定信号，交付含点对象或块内固定 `AdmDirectSpeaker` 的 `SceneFrame`。7.1.4 和 9.1.6 均超出这两类元素的渲染目标范围。具名通用 `DirectSpeakers` 床可按身份直送至这两个布局，例如由宿主构造的床。见 [ADM/BW64 合同](formats/adm-bw64.md)和[通用渲染合同](rendering.md)。
 
 验收同时观察原始 PCM、TrackUID/CHNA 身份、对象活动区间和逐扬声器输出。相同 channel 定义可以由不同轨道实例使用，源时间也可能落在两个采样之间。单独解析出字段只能证明模型读取，实际播放需要把这些关系接通。[libadm](https://github.com/ebu/libadm/tree/1f3e87dc37736ed42104969f00b6c4cbd43221e6) · [libbw64 候选快照](https://github.com/ebu/libbw64/tree/d3dae5c74deada286994c8a4c2a03edd82d65589) · [ADM renderer 规范](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I/en)
 

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <charconv>
+#include <cmath>
 #include <fstream>
 #include <set>
 #include <utility>
@@ -124,7 +125,7 @@ Bw64Source::Bw64Source(std::unique_ptr<std::istream> stream, const Bw64Limits& l
             limits.max_ds64_entries, limits.max_chunks, limits.max_pcm_bytes};
         reader_ = std::make_unique<bw64::Bw64Reader>(*stream_, bounds);
         format_ = {reader_->sampleRate(), reader_->channels(), reader_->bitDepth(),
-                   reader_->numberOfFrames()};
+                   reader_->numberOfFrames(), reader_->floatSamples(), reader_->validBits()};
         if (const auto axml = reader_->axmlChunk()) axml_.emplace(axml->takeData());
         has_bxml_ = reader_->hasChunk(bw64::utils::fourCC("bxml"));
         has_sxml_ = reader_->hasChunk(bw64::utils::fourCC("sxml"));
@@ -166,9 +167,24 @@ std::size_t Bw64Source::read(std::span<float> interleaved) {
         throw Bw64Error(Bw64ErrorKind::invalid_argument, std::nullopt,
                         "PCM destination cannot hold one frame");
     }
-    return with_bw64([&] {
+    const auto before = reader_->tell();
+    const auto frames = with_bw64([&] {
         return static_cast<std::size_t>(reader_->read(interleaved.data(), frame_capacity));
     });
+    // Integer PCM is always finite; IEEE float words may hold infinities or NaN.
+    if (format_.floating_point) {
+        const auto samples = interleaved.first(frames * format_.channels);
+        const auto bad = std::find_if(samples.begin(), samples.end(), [](float v) { return !std::isfinite(v); });
+        if (bad != samples.end()) {
+            const auto index = static_cast<std::uint64_t>(bad - samples.begin());
+            with_bw64([&] { reader_->seekFrame(before); }); // A failed read keeps the position.
+            throw Bw64Error(Bw64ErrorKind::corrupt, std::nullopt,
+                            "non-finite IEEE float sample in frame " +
+                                std::to_string(before + index / format_.channels) + ", channel " +
+                                std::to_string(index % format_.channels));
+        }
+    }
+    return frames;
 }
 
 } // namespace ooa::adm_detail
