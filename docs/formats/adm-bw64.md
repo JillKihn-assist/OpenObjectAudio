@@ -74,4 +74,4 @@ DirectSpeakers 采用 BS.2127 的块内固定增益合同，相邻块在边界�
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-Cartesian、活动 extent/diffuse/divergence、屏幕/zone/channelLock、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10 路目标，7.1.4 和 9.1.6 超出本 profile 的目标范围。具体几何见[渲染合同](../rendering.md)。
+Cartesian、活动 extent/diffuse/divergence、屏幕/zone/channelLock、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。

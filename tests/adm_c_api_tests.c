@@ -152,23 +152,29 @@ static void render_direct(const ooa_frame* frame) {
         api.renderer_destroy(render);
     }
 
-    const struct { uint32_t layout, channels; } excluded[] = {{OOA_7_1_4, 12}, {OOA_9_1_6, 16}};
-    for (size_t i = 0; i < sizeof(excluded) / sizeof(excluded[0]); ++i) {
+    // 7.1.4 and 9.1.6 route the common stereo pack to their front pair alone.
+    const struct { uint32_t layout, channels; } wide[] = {{OOA_7_1_4, 12}, {OOA_9_1_6, 16}};
+    for (size_t i = 0; i < sizeof(wide) / sizeof(wide[0]); ++i) {
         const ooa_render_config config = {.struct_size = sizeof(config), .profile = OOA_SCENE_PROFILE,
-            .sample_rate = 48000, .epoch = 11, .layout = excluded[i].layout};
+            .sample_rate = 48000, .epoch = 11, .layout = wide[i].layout};
         ooa_renderer* render = NULL;
         const ooa_status status = api.renderer_create(&config, &render);
-        if (status == OOA_UNSUPPORTED) continue;
+        if (status == OOA_UNSUPPORTED) continue; // The named layout needs the native renderer's geometry.
         CHECK(status == OOA_OK && render);
-
-        // These layouts may exist for other profiles and ordinary beds.
         float pcm[16][4];
         float* planes[16];
-        for (uint32_t ch = 0; ch < excluded[i].channels; ++ch) planes[ch] = pcm[ch];
-        const ooa_audio_buffer output = {sizeof(output), excluded[i].channels, 4, planes, NULL};
+        for (uint32_t ch = 0; ch < wide[i].channels; ++ch) planes[ch] = pcm[ch];
+        const ooa_audio_buffer output = {sizeof(output), wide[i].channels, 4, planes, NULL};
         ooa_render_result result = INIT(ooa_render_result);
-        STATUS(api.renderer_process(render, frame, &output, &result), OOA_UNSUPPORTED);
-        CHECK(result.committed_frames == 0);
+        STATUS(api.renderer_process(render, frame, &output, &result), OOA_OK);
+        CHECK(result.output_frames == 4);
+        for (uint32_t ch = 0; ch < wide[i].channels; ++ch) {
+            ooa_speaker_view speaker = INIT(ooa_speaker_view);
+            STATUS(api.renderer_speaker(render, ch, &speaker), OOA_OK);
+            const uint32_t role = speaker.speaker.role;
+            for (unsigned n = 0; n < 4; ++n)
+                CHECK(pcm[ch][n] == (role == OOA_FRONT_LEFT ? stereo[0][n] : role == OOA_FRONT_RIGHT ? stereo[1][n] : 0));
+        }
         api.renderer_destroy(render);
     }
 }

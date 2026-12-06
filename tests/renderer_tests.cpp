@@ -7,6 +7,8 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace {
@@ -126,6 +128,130 @@ void adm_direct_ear_reference() {
     surround.common_pack_id = "AP_00010003";
     check_direct_pcm(*sides, surround, {0,0,0,0,0,0,1,0,0,0},
                      "common pack rule takes precedence over geometric fallback");
+}
+
+// The 7.1.4 and 9.1.6 targets in their channel order and geometry: 7.1 with top
+// front (+-30, 30) and top rear (+-135, 30) pairs; 9.1.6 adds front wides at
+// +-60 and top sides at (+-90, 30). The 5.1.4 target has its top rears at +-135.
+SpeakerLayout seven_one_four_target() {
+    using enum SpeakerRole;
+    auto layout = make_layout(LayoutPreset::surround_7_1_2_top_side);
+    layout.resize(8);
+    for (auto [role, az] : {std::pair{top_front_left, 30.0}, {top_front_right, -30.0}, {top_rear_left, 135.0},
+                            {top_rear_right, -135.0}})
+        layout.push_back({role, PolarPosition{az, 30, 1}, 0});
+    return layout;
+}
+SpeakerLayout nine_one_six_target() {
+    using enum SpeakerRole;
+    auto layout = make_layout(LayoutPreset::surround_7_1_2_top_side);
+    layout.resize(8);
+    for (auto [role, az, el] : {std::tuple{wide_left, 60.0, 0.0}, {wide_right, -60.0, 0.0}, {top_front_left, 30.0, 30.0},
+                                {top_front_right, -30.0, 30.0}, {top_side_left, 90.0, 30.0},
+                                {top_side_right, -90.0, 30.0}, {top_rear_left, 135.0, 30.0},
+                                {top_rear_right, -135.0, 30.0}})
+        layout.push_back({role, PolarPosition{az, el, 1}, 0});
+    return layout;
+}
+SpeakerLayout five_one_four_target() {
+    auto layout = make_layout(LayoutPreset::itu_2_5_0);
+    layout.push_back({SpeakerRole::top_rear_left, PolarPosition{135, 30, 1}, 0});
+    layout.push_back({SpeakerRole::top_rear_right, PolarPosition{-135, 30, 1}, 0});
+    return layout;
+}
+
+void wide_and_height_targets_ear_reference() {
+    // 7.1.4: Python EAR 5bb17b4 object gains, in the target's channel order.
+    const std::vector<std::pair<PolarPosition, std::vector<double>>> seven_one_four_objects{
+        {{45, 0, 1}, {0.939070801588, 0, 0, 0, 0.343723769333, 0, 0, 0, 0, 0, 0, 0}},
+        {{75, 0, 1}, {0.343723769333, 0, 0, 0, 0.939070801588, 0, 0, 0, 0, 0, 0, 0}},
+        {{160, 0, 1}, {0, 0, 0, 0, 0, 0, 0.906307787037, 0.422618261741, 0, 0, 0, 0}},
+        {{-120, 0, 1}, {0, 0, 0, 0, 0, 0.459700843381, 0, 0.888073833977, 0, 0, 0, 0}},
+        {{20, 15, 1}, {0.325638634837, 0, 0.51420293783, 0, 0, 0, 0, 0, 0.793444905604, 0, 0, 0}},
+        {{110, 20, 1}, {0, 0, 0, 0, 0.611826210476, 0, 0, 0, 0.091794624504, 0, 0.785647780552, 0}},
+        {{-160, 45, 1}, {0, 0, 0, 0, 0, 0, 0, 0, 0.088103763649, 0.088103763649, 0.457560202473, 0.880405653534}},
+        {{90, 60, 1}, {0, 0, 0, 0, 0, 0, 0, 0, 0.628320279771, 0.200406209611, 0.724491772436, 0.200406209611}},
+        {{30, -20, 1}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    };
+    // 9.1.6: Python EAR 5bb17b4 object gains, in the target's channel order.
+    const std::vector<std::pair<PolarPosition, std::vector<double>>> nine_one_six_objects{
+        {{45, 0, 1}, {0.707106781187, 0, 0, 0, 0, 0, 0, 0, 0.707106781187, 0, 0, 0, 0, 0, 0, 0}},
+        {{75, 0, 1}, {0, 0, 0, 0, 0.707106781187, 0, 0, 0, 0.707106781187, 0, 0, 0, 0, 0, 0, 0}},
+        {{160, 0, 1}, {0, 0, 0, 0, 0, 0, 0.906307787037, 0.422618261741, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {{-120, 0, 1}, {0, 0, 0, 0, 0, 0.459700843381, 0, 0.888073833977, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {{20, 15, 1}, {0.325638634837, 0, 0.51420293783, 0, 0, 0, 0, 0, 0, 0, 0.793444905604, 0, 0, 0, 0, 0}},
+        {{110, 20, 1}, {0, 0, 0, 0, 0.409361668648, 0, 0.3312917336, 0, 0, 0, 0, 0, 0.660811319755, 0, 0.534787070874, 0}},
+        {{-160, 45, 1}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.073326870022, 0.073326870022, 0.073326870022, 0.073326870022, 0.449924476571, 0.880943043513}},
+        {{90, 60, 1}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.243259472485, 0.243259472485, 0.839121055171, 0.243259472485, 0.243259472485, 0.243259472485}},
+        {{30, -20, 1}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    };
+    // 9.1.6 bed channels on 7.1.4: Python EAR 5bb17b4 DirectSpeakersPanner.
+    const std::vector<std::pair<const char*, std::vector<double>>> to_seven_one_four{
+        {"M+060", {0.707106781187, 0, 0, 0, 0.707106781187, 0, 0, 0, 0, 0, 0, 0}},
+        {"U+090", {0, 0, 0, 0, 0.425613141159, 0, 0, 0, 0.572312311268, 0, 0.70093656806, 0}},
+        {"U-135", {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1.0}},
+        {"LFE1", {0, 0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    };
+    // 9.1.6 bed channels on 5.1.4: Python EAR 5bb17b4 DirectSpeakersPanner.
+    const std::vector<std::pair<const char*, std::vector<double>>> to_five_one_four{
+        {"M+060", {0.837407564963, 0, 0, 0, 0.546578969722, 0, 0, 0, 0, 0}},
+        {"U+090", {0.220527497638, 0, 0, 0, 0.325691984327, 0, 0.515478232834, 0, 0.761297934849, 0}},
+        {"M+135", {0, 0, 0, 0, 0.906307787037, 0.422618261741, 0, 0, 0, 0}},
+        {"M-090", {0, 0.367322643855, 0, 0, 0, 0.930093584169, 0, 0, 0, 0}},
+        {"LFE1", {0, 0, 0, 1.0, 0, 0, 0, 0, 0, 0}},
+    };
+    const std::pair<SpeakerLayout, const std::vector<std::pair<PolarPosition, std::vector<double>>>*> objects[]{
+        {seven_one_four_target(), &seven_one_four_objects}, {nine_one_six_target(), &nine_one_six_objects}};
+    for (const auto& [layout, table] : objects) {
+        auto target = layout;
+        std::reverse(target.begin(), target.end()); // Any channel order of the same speakers.
+        auto session = renderer(target);
+        check(session->supports_objects() && session->supports_adm_direct_speakers(), "7.1.4 and 9.1.6 panners");
+        // Each speaker direction plays on its own channel alone.
+        for (std::size_t s = 0; s < target.size(); ++s) {
+            if (!target[s].position) continue;
+            const auto p = *target[s].position;
+            session->reset(7);
+            const auto out = render(*session, point(0, 1, AdmPolarRamp{0, 0, {}, {p.azimuth, p.elevation, 1, 1}}));
+            for (std::size_t c = 0; c < target.size(); ++c)
+                close(out.planes[c][0], c == s ? 1 : 0, 1e-6, "point object at a speaker plays there alone");
+        }
+        for (const auto& [position, gains] : *table) {
+            session->reset(7);
+            const auto out = render(*session, point(0, 1, AdmPolarRamp{0, 0, {},
+                                                                       {position.azimuth, position.elevation, 1, 1}}));
+            for (std::size_t c = 0; c < target.size(); ++c)
+                close(out.planes[c][0], gains[target.size() - 1 - c], 1e-6, "Python EAR point object gains");
+        }
+    }
+    // A 9.1.6 bed: on 9.1.6 every labelled channel keeps its speaker; on 7.1.4
+    // and 5.1.4 the channels those targets lack are panned as Python EAR pans them.
+    const std::tuple<const char*, double, double> bed[]{
+        {"M+030", 30, 0}, {"M-030", -30, 0}, {"M+000", 0, 0}, {"LFE1", 0, -30}, {"M+090", 90, 0},
+        {"M-090", -90, 0}, {"M+135", 135, 0}, {"M-135", -135, 0}, {"M+060", 60, 0}, {"M-060", -60, 0},
+        {"U+045", 30, 30}, {"U-045", -30, 30}, {"U+090", 90, 30}, {"U-090", -90, 30}, {"U+135", 135, 30},
+        {"U-135", -135, 30}};
+    const auto bed_speaker = [&](const char* label) {
+        const auto& entry = *std::find_if(std::begin(bed), std::end(bed),
+                                          [&](const auto& b) { return std::string_view(std::get<0>(b)) == label; });
+        AdmDirectSpeaker speaker;
+        speaker.position = {std::get<1>(entry), std::get<2>(entry), 1};
+        speaker.speaker_labels = {label};
+        if (std::string_view(label) == "LFE1") speaker.low_pass = 120;
+        return speaker;
+    };
+    auto nine = renderer(nine_one_six_target());
+    for (std::size_t s = 0; s < std::size(bed); ++s) {
+        std::vector<double> expected(16);
+        expected[s] = 1;
+        check_direct_pcm(*nine, bed_speaker(std::get<0>(bed[s])), expected, "9.1.6 bed keeps its speakers");
+    }
+    for (const auto& [layout, table] : {std::pair{seven_one_four_target(), &to_seven_one_four},
+                                        std::pair{five_one_four_target(), &to_five_one_four}}) {
+        auto session = renderer(layout);
+        for (const auto& [label, gains] : *table)
+            check_direct_pcm(*session, bed_speaker(label), gains, "Python EAR DirectSpeakers downmix");
+    }
 }
 
 void adm_direct_routing() {
@@ -660,6 +786,7 @@ int main() {
         identities();
         bed_surround_reference();
         adm_direct_ear_reference();
+        wide_and_height_targets_ear_reference();
         adm_direct_routing();
         adm_direct_mixing_and_lifecycle();
         adm_direct_failures();
