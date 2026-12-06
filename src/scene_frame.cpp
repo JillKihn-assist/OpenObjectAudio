@@ -37,7 +37,9 @@ bool valid(const AdmPolarState& state) noexcept {
     return is_valid(PolarPosition{state.azimuth, state.elevation, state.distance}) &&
            finite_nonnegative(state.gain) && valid(state.extent) && state.extent.width <= 360.0 &&
            state.extent.height <= 360.0 &&
-           (!state.channel_lock || finite_nonnegative(state.channel_lock->max_distance.value_or(0.0)));
+           (!state.channel_lock || finite_nonnegative(state.channel_lock->max_distance.value_or(0.0))) &&
+           finite_nonnegative(state.divergence.value) && state.divergence.value <= 1.0 &&
+           finite_nonnegative(state.divergence.azimuth_range) && state.divergence.azimuth_range <= 180.0;
 }
 
 bool valid(const AdmCartesianState& state) noexcept {

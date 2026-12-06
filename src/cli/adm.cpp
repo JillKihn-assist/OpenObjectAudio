@@ -208,6 +208,7 @@ object endpoint_row(const ooa_endpoint &e, const ooa_extent &size, const ooa_adm
     if (params && params->channel_lock)
         lock = object{{"max_distance", params->max_distance_known ? value(params->max_distance) : value(nullptr)}};
     row["channel_lock"] = std::move(lock);
+    row["divergence"] = params ? array{params->divergence, params->azimuth_range} : array{0.0, 0.0};
     return row;
 }
 // A frame's scene: PCM signals, elements with their speakers, ADM polar and

@@ -114,7 +114,7 @@ AdmExtent read_extent(const adm::AudioBlockFormatObjects& block, bool polar, con
 
 // The coordinates decide the system; document parsing rejects a contrary flag.
 Target read_target(const adm::AudioBlockFormatObjects& block, const adm::AudioChannelFormat&,
-                   const SourceBlock*, const Context& ctx) {
+                   const SourceBlock*, const Context& ctx, unsigned version) {
     const double gain = block.get<adm::Gain>().asLinear();
     if (block.has<adm::CartesianPosition>()) {
         const auto p = cartesian(block.get<adm::CartesianPosition>());
@@ -129,12 +129,18 @@ Target read_target(const adm::AudioBlockFormatObjects& block, const adm::AudioCh
     const auto lock = block.get<adm::ChannelLock>();
     if (lock.get<adm::ChannelLockFlag>().get())
         state.channel_lock = AdmChannelLock{parameter<adm::MaxDistance>(lock)};
+    const auto divergence = block.get<adm::ObjectDivergence>();
+    state.divergence.value = divergence.get<adm::Divergence>().get();
+    // BS.2076-2 changed the default azimuthRange from 45 to 0 degrees.
+    state.divergence.azimuth_range = divergence.isDefault<adm::AzimuthRange>()
+                                         ? (version >= 2 ? 0.0 : 45.0)
+                                         : double(divergence.get<adm::AzimuthRange>().get());
     return state;
 }
 
 AdmDirectSpeaker read_target(const adm::AudioBlockFormatDirectSpeakers& block,
                              const adm::AudioChannelFormat& channel, const SourceBlock* source,
-                             const Context& ctx) {
+                             const Context& ctx, unsigned) {
     AdmDirectSpeaker result;
     if (block.has<adm::CartesianSpeakerPosition>()) {
         const auto p = block.get<adm::CartesianSpeakerPosition>();
@@ -182,7 +188,7 @@ bool consumed(const SourceProperty& p, const adm::AudioBlockFormatObjects& b, co
         if (p.path == "audioBlockFormat/channelLock" && p.local_name == "maxDistance")
             return polar_block(b) || !b.get<adm::ChannelLock>().get<adm::ChannelLockFlag>().get();
         if (p.path == "audioBlockFormat/objectDivergence" && p.local_name == "azimuthRange")
-            return b.get<adm::ObjectDivergence>().get<adm::Divergence>().get() == 0;
+            return polar_block(b) || b.get<adm::ObjectDivergence>().get<adm::Divergence>().get() == 0;
     }
     if (p.attribute || p.parent_property || p.path != "audioBlockFormat")
         return false;
@@ -197,7 +203,7 @@ bool consumed(const SourceProperty& p, const adm::AudioBlockFormatObjects& b, co
     if (p.local_name == "channelLock")
         return polar_block(b) || !b.get<adm::ChannelLock>().get<adm::ChannelLockFlag>().get();
     if (p.local_name == "objectDivergence")
-        return b.get<adm::ObjectDivergence>().get<adm::Divergence>().get() == 0;
+        return polar_block(b) || b.get<adm::ObjectDivergence>().get<adm::Divergence>().get() == 0;
     return false;
 }
 
@@ -292,7 +298,8 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
             raw->id != adm::formatId(value.template get<adm::AudioBlockFormatId>()))
             block_ctx.fail(Kind::invalid, "audioBlockFormatID", "source and typed block IDs disagree");
         Block block;
-        block.target = read_target(value, *channel.definition, raw, block_ctx);
+        block.target = read_target(value, *channel.definition, raw, block_ctx,
+                                   bound.document->explicit_version.value_or(0));
         if constexpr (std::is_same_v<B, adm::AudioBlockFormatDirectSpeakers>)
             block.label_bytes =
                 label_bytes(std::get<AdmDirectSpeaker>(block.target).speaker_labels, frame_metadata_limit);

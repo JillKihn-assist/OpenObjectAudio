@@ -444,6 +444,62 @@ static void test_channel_lock(void) {
     CHECK(!frame);
 }
 
+/* Divergence passes through frame_create and the view; parameter structures
+   from before it carry none; out-of-range values and Cartesian motions are refused. */
+static void test_divergence(void) {
+    const char* labels[2] = {"private:unmapped", "M+030"};
+    scene s;
+    build(&s, labels);
+    ooa_adm_object_params split = {sizeof(split)};
+    split.divergence = 0.5;
+    split.azimuth_range = 20;
+    s.motion.first_params = &split;
+    ooa_frame* frame = NULL;
+    CHECK(create(&s, &frame) == OOA_OK);
+    ooa_update_view update = INIT(ooa_update_view);
+    CHECK(api.frame_update(frame, 0, &update) == OOA_OK);
+    CHECK(update.first_params && update.first_params->divergence == 0.5 &&
+          update.first_params->azimuth_range == 20 && !update.first_params->channel_lock && !update.last_params);
+    api.frame_release(frame);
+
+    split.struct_size = (uint32_t)offsetof(ooa_adm_object_params, divergence);
+    CHECK(create(&s, &frame) == OOA_OK);
+    CHECK(api.frame_update(frame, 0, &update) == OOA_OK && !update.first_params);
+    api.frame_release(frame);
+    split.struct_size = sizeof(split);
+
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        /* At +15 degrees fully diverged over 15, the two halves sit on the left
+           loudspeaker and at 0 degrees: left sqrt(3/4) and right 1/2 of the object. */
+        scene spread;
+        build(&spread, labels);
+        ooa_adm_object_params full = {sizeof(full)};
+        full.divergence = 1;
+        full.azimuth_range = 15;
+        spread.motion.first.position.x = spread.motion.last.position.x = 15;
+        spread.motion.first_params = spread.motion.last_params = &full;
+        float b[2][samples];
+        CHECK(render_stereo(&spread, b) == OOA_OK);
+        const float left = b[0][2] - .5f * pcm[0][2], right = b[1][2] - pcm[1][2];
+        CHECK(fabsf(left - sqrtf(.75f) * pcm[2][2]) <= 1e-6f && fabsf(right - .5f * pcm[2][2]) <= 1e-6f);
+    }
+
+    const double refused[][2] = {{1.5, 30}, {-0.1, 30}, {0.5, 181}, {0.5, -1}};
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i) {
+        build(&s, labels);
+        split.divergence = refused[i][0];
+        split.azimuth_range = refused[i][1];
+        s.motion.first_params = &split;
+        CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    }
+    split.divergence = 0.5;
+    split.azimuth_range = 30;
+    build_cartesian(&s, labels);
+    s.motion.first_params = &split;
+    CHECK(create(&s, &frame) == OOA_UNSUPPORTED);
+    CHECK(!frame);
+}
+
 typedef struct {
     uint8_t* data;
     uint64_t size;
@@ -598,12 +654,14 @@ int main(int argc, char** argv) {
     test_cartesian();
     test_extent();
     test_channel_lock();
+    test_divergence();
     if (argc == 2 && supported(OOA_CAP_ADM_READ) && supported(OOA_CAP_SCENE_RENDER)) {
         test_rebuilt_adm(argv[1], "programmes.wav", OOA_STEREO, 2);
         test_rebuilt_adm(argv[1], "height-bed.wav", OOA_7_1_2_TOP_SIDE, 10);
         test_rebuilt_adm(argv[1], "cartesian.wav", OOA_5_1, 6);
         test_rebuilt_adm(argv[1], "extent.wav", OOA_7_1_4, 12);
         test_rebuilt_adm(argv[1], "channel-lock.wav", OOA_5_1, 6);
+        test_rebuilt_adm(argv[1], "divergence.wav", OOA_7_1_4, 12);
     }
     return 0;
 }

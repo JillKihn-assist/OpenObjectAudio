@@ -441,6 +441,17 @@ class AdmReaderTests(unittest.TestCase):
         self.assertEqual([p.tobytes() for p in a.planes], [p.tobytes() for p in b.planes])
         self.assertEqual((a.planes[2][0], a.planes[0][0]), (0.25, 0.0))
 
+    def test_divergence_is_kept_as_authored(self):
+        with self.reader("divergence.wav") as reader:
+            frame, = list(reader)
+        update, = frame.updates
+        self.assertEqual((update.first.divergence, update.last.divergence), ((1, 30), (1, 30)))
+        if not self.library.capabilities()["scene_render"]:
+            return
+        with self.library.renderer("5.1", sample_rate=48000) as renderer:
+            block = renderer.process(frame)
+        self.assertEqual([round(p[0], 6) for p in block.planes], [0.176777, 0.176777, 0, 0, 0, 0])
+
     def test_seek_position_and_lifetime(self):
         reader = self.reader("common-stereo.wav", epoch=3)
         whole, = list(reader)

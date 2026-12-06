@@ -234,13 +234,15 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
 def _object_params(endpoint) -> Optional[ObjectParamsStruct]:
     """The C processing parameters of an ADM polar endpoint, or None when it has none."""
     lock = endpoint.channel_lock
-    if lock is None:
+    if lock is None and endpoint.divergence == (0.0, 0.0):
         return None
     params = ObjectParamsStruct()
     params.struct_size = C.sizeof(ObjectParamsStruct)
-    params.channel_lock = 1
-    if lock.max_distance is not None:
-        params.max_distance_known, params.max_distance = 1, lock.max_distance
+    if lock is not None:
+        params.channel_lock = 1
+        if lock.max_distance is not None:
+            params.max_distance_known, params.max_distance = 1, lock.max_distance
+    params.divergence, params.azimuth_range = endpoint.divergence
     return params
 
 
