@@ -724,6 +724,7 @@ int main(int argc, char** argv) {
         test_rebuilt_adm(argv[1], "channel-lock.wav", OOA_5_1, 6);
         test_rebuilt_adm(argv[1], "divergence.wav", OOA_7_1_4, 12);
         test_rebuilt_adm(argv[1], "zones.wav", OOA_5_1, 6);
+        test_rebuilt_adm(argv[1], "parents.wav", OOA_STEREO, 2);
     }
     return 0;
 }

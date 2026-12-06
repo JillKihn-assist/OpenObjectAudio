@@ -481,6 +481,14 @@ class AdmReaderTests(unittest.TestCase):
                 reader.read(2)
             self.assertEqual((failure.exception.status_name, reader.position), ("corrupt", 2))
 
+    def test_parent_gain_and_mute_reach_the_child_once(self):
+        with self.reader("parents.wav") as reader:
+            meta = reader.metadata
+            frame, = list(reader)
+        paths = {b.element_id: b.object_path[0][0] for b in meta.bindings}
+        gains = {paths[u.element_id]: u.last.gain for u in frame.updates}
+        self.assertEqual(gains, {"AO_1001": 0.5, "AO_1002": 0.0})
+
     def test_seek_position_and_lifetime(self):
         reader = self.reader("common-stereo.wav", epoch=3)
         whole, = list(reader)

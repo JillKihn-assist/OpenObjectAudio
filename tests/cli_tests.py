@@ -1969,6 +1969,12 @@ class AdmFileTests(unittest.TestCase):
         left, right = wave_planes(output)
         self.assertEqual(right[1:], [-0.75, 3.0, 1.0])  # Beyond full scale is kept.
 
+    def test_parent_gain_and_mute_reach_the_child_once(self):
+        self.require_renderer()
+        output = self.work / "parents-20.wav"
+        self.run_cli("render", self.work / "parents.wav", "--target", "2.0", "-o", output)
+        self.assertEqual(wave_planes(output), [[0.125] * 4, [0.0] * 4])
+
     def test_failures_report_the_adm_diagnostic_and_leave_no_output(self):
         output = self.work / "refused.wav"
         missing = self.run_cli("inspect", self.work / "programmes.wav", "--programme", "APR_10AA", "-o", output, code=1)

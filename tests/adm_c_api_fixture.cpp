@@ -285,6 +285,29 @@ constexpr std::string_view channel_lock = R"(<audioFormatExtended version="ITU-R
 </audioChannelFormat>
 </audioFormatExtended>)";
 
+// One leaf object below two parents: through the first its gain 2 meets the
+// parent's 0.25; the second parent is muted.
+constexpr std::string_view parents = R"(<audioFormatExtended version="ITU-R_BS.2076-2">
+<audioObject audioObjectID="AO_1001" audioObjectName="Quiet bus">
+  <audioObjectIDRef>AO_1003</audioObjectIDRef><gain>0.25</gain>
+</audioObject>
+<audioObject audioObjectID="AO_1002" audioObjectName="Muted bus">
+  <audioObjectIDRef>AO_1003</audioObjectIDRef><mute>1</mute>
+</audioObject>
+<audioObject audioObjectID="AO_1003" audioObjectName="Voice">
+  <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef>
+  <gain>2</gain>
+</audioObject>
+<audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Voice">
+  <audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef>
+</audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="Voice">
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000001" rtime="00:00:00.00000" duration="00:00:00.00004S48000">
+    <position coordinate="azimuth">30</position><position coordinate="elevation">0</position>
+  </audioBlockFormat>
+</audioChannelFormat>
+</audioFormatExtended>)";
+
 // A source at the front left loudspeaker, which a polar zone excludes, and a
 // Cartesian zone over the rear that excludes nothing near it.
 constexpr std::string_view zones = R"(<audioFormatExtended version="ITU-R_BS.2076-2">
@@ -346,6 +369,7 @@ int main(int argc, char** argv) {
                    mono);
         write_bw64(dir / "divergence.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), divergence, 1, mono);
         write_pcm_formats(dir);
+        write_bw64(dir / "parents.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), parents, 1, mono);
         write_bw64(dir / "zones.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), zones, 1, mono);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -580,6 +580,18 @@ void zone_exclusion() {
     });
     check(e.path.find("zoneExclusion") != std::string::npos, "Cartesian block zones " + e.path);
 }
+void parent_gain() {
+    // A parent's gain and mute apply to the PCM of the child below it, once.
+    auto nested = [&](std::string parent_controls) {
+        return compile_timeline(bind_source(defs(ac, pack, block(gain(2))) +
+                                            object("AO_1001", ref("audioObjectIDRef", "AO_1002") + parent_controls) +
+                                            object("AO_1002", track_refs() + "<gain>1.5</gain>")),
+                                limits);
+    };
+    expect(render(nested("<gain>0.25</gain>"), 0, {2})[2], {.75f, .75f});
+    expect(render(nested("<gain>0.25</gain><mute>1</mute>"), 0, {2})[2], {0, 0});
+    expect(render(nested({}), 0, {2})[2], {3, 3});
+}
 void frame_label_budget() {
     const std::string label = "private:monitor-alternate-for-main";
     const std::string ch = "AC_00011001", ap = "AP_00011001";
@@ -699,12 +711,13 @@ int main() {
         channel_lock();
         divergence();
         zone_exclusion();
+        parent_gain();
         frame_label_budget();
         gain_domain();
         frame_lifetime();
         wide_and_capacity();
         std::cout
-            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, extent, distance, channel lock, divergence, zone exclusion, 16000 blocks passed\n";
+            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, extent, distance, channel lock, divergence, zone exclusion, parent gain, 16000 blocks passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;
