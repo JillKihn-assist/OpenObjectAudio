@@ -425,8 +425,8 @@ void extent() {
     check(e.path.ends_with("/width"), "Cartesian size above 1");
     auto cartesian = compile_timeline(source(cblock(xyz("-1", "1", "0"), "<width>0.5</width><depth>1</depth>")),
                                       limits);
-    const auto& state =
-        std::get<AdmCartesianRamp>(std::get<MonoObject>(cartesian.plan_frame(0, 1).elements.at(0).content).initial);
+    const auto planned = cartesian.plan_frame(0, 1);
+    const auto& state = std::get<AdmCartesianRamp>(std::get<MonoObject>(planned.elements.at(0).content).initial);
     check(state.last.extent.width == .5f && state.last.extent.depth == 1 && state.last.extent.height == 0,
           "Cartesian sizes as authored");
 }
