@@ -12,10 +12,10 @@
 | XML | 明确的 EBUCore、ituADM 与裸 audioFormatExtended 入口；命名空间与有效字段按所在路径解释，原始 AXML 字节完整保留 |
 | 轨道关联 | UID → AC，以及 UID → AT → AS → AC；实际 PCM 轨号来自 CHNA；允许跨 UID 复用物理轨 |
 | 呈现 | 显式 programme 或默认最小数值 ID；无 programme 时选择根对象；complementary 组默认选择组根 |
-| 点对象 | polar、单位距离、零 extent/diffuse/divergence；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
-| DirectSpeakers | polar 位置与 bounds、原序标签、最近 common pack、LFE 频率信息；块内固定路由和增益 |
+| 点对象 | polar 单位距离，或位于扬声器立方体表面的 Cartesian 位置；零 extent/diffuse/divergence；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
+| DirectSpeakers | polar 位置与 bounds，或不带 bounds 的 Cartesian 位置；原序标签、最近 common pack、LFE 频率信息；块内固定路由和增益 |
 
-AXML 按声明的 BS.2076 版本解释已实现字段，省略版本按第 0 版读取。第 0、1 版支持经典 PCM 轨道关联及 Objects 块的线性增益。第 2 版增加对象 gain、mute、positionOffset、AVS、headLocked、块级 headphoneVirtualise、DirectSpeakers 块的 gain 与 importance，以及增益单位和长格式分数时间。直接 UID → AC 关联从第 2 版开始。第 3 版支持分数形式的短 interpolationLength，以及 DirectSpeakers 的显式 cartesian 标志和 jumpPosition。早期版本也允许以 X/Y/Z 描述扬声器位置，本 profile 的渲染范围为 polar。[BS.2076 各版本](https://www.itu.int/rec/R-REC-BS.2076/en)
+AXML 按声明的 BS.2076 版本解释已实现字段，省略版本按第 0 版读取。第 0、1 版支持经典 PCM 轨道关联及 Objects 块的线性增益。第 2 版增加对象 gain、mute、positionOffset、AVS、headLocked、块级 headphoneVirtualise、DirectSpeakers 块的 gain 与 importance，以及增益单位和长格式分数时间。直接 UID → AC 关联从第 2 版开始。第 3 版支持分数形式的短 interpolationLength，以及 DirectSpeakers 的显式 cartesian 标志和 jumpPosition。Objects 与 DirectSpeakers 的位置可用 X/Y/Z 描述，坐标本身决定坐标系，显式 cartesian 标志须与之一致。[BS.2076 各版本](https://www.itu.int/rec/R-REC-BS.2076/en)
 
 打开文件时按字段的所有者、所在位置和声明版本检查 AXML。出现在较早版本的上述字段，即使取中性值，也会产生带来源位置的 XML 错误。对版本合法的处理字段，按所选节目判断能否渲染。CHNA 补入的直接 AC 关联在选中轨道时检查 AXML 版本；只有 CHNA 的输入按容器规则分配。[BS.2088-2](https://www.itu.int/rec/R-REC-BS.2088-2-202511-I/en)
 
@@ -45,11 +45,19 @@ PCM 转换采用二次幂归一化。16/24 位整数可以精确表示为 float�
 
 DirectSpeakers 采用 BS.2127 的块内固定增益合同，相邻块在边界切换。显式非零有效插值长度返回 `unsupported`。BS.2076-3 §9.3 描述的通用 DirectSpeakers 连续增益自动化属于后续功能。
 
+## Cartesian 坐标
+
+X 向右、Y 向前、Z 向上，扬声器立方体在三轴上各占 −1…1。场景帧按原样保留 X/Y/Z：对象运动为 `AdmCartesianRamp`（C 接口 `OOA_ADM_CARTESIAN`，端点的 `position` 即 X/Y/Z），DirectSpeakers 元素带 `cartesian` 位置，此时不使用其 polar 字段。profile 标识保持 `adm_direct_polar_v1`。
+
+渲染按 [BS.2127 §10](https://www.itu.int/rec/R-REC-BS.2127/en) 的点转换求方向，再交给与 polar 相同的点源面板器或 DirectSpeakers 面板器；运动仍在两个端点的扬声器增益之间插值。该转换把立方体表面（max(|X|, |Y|, |Z|) = 1）映射为单位距离，因此对象位置须在表面上：内部或外部的点对应非单位距离，与 polar 非单位距离一样返回 `unsupported`。同一通道里首尾相接、需要插值的两个块须使用同一坐标系，不相接的块不受限制。DirectSpeakers 仍先按标签与 common pack 路由，标签对应不到目标扬声器时才使用转换后的位置；Cartesian bounds 返回 `unsupported`。
+
+BS.2127 为 Cartesian 元数据规定的是 allocentric 面板器。本实现采用转换路径，与 Python EAR 先 `to_polar` 再渲染的结果一致；转换后正好落在扬声器方向上的位置两者相同，其他位置可能明显不同。参考对照与差异见[渲染合同](../rendering.md#adm-cartesian-坐标)。
+
 ## C11 消费
 
 宿主通过 `find_package(OpenObjectAudio CONFIG REQUIRED)` 链接 `OOA::ooa`。读取器从宿主提供的固定长度 `read_at` 数据源同步读取，打开时选择节目并验证绑定和时间线。每次读取交付拥有型 `ooa_frame`；独立元数据句柄提供节目清单、原始 AXML、TrackUID、物理轨号、CHNA 行及对象和 pack 路径。读取器销毁后，已持有的帧和元数据仍可独立访问。
 
-帧内的 `OOA_ADM_POLAR` 更新保留分数采样端点，`OOA_ADM_DIRECT_SPEAKER` 元素保留原生 polar 位置、范围、扬声器标签、common pack ID、增益和频率字段。具备 `OOA_CAP_SCENE_RENDER` 的构建可用通用 `OOA_SCENE_PROFILE` 生成目标 PCM。调用步骤和错误语义见[宿主接口](../HOST_API.md#admbw64-的-c-接口)，独立 C 工程见[安装消费](../../tests/installed_adm_c/README.md)。
+帧内的 `OOA_ADM_POLAR` 与 `OOA_ADM_CARTESIAN` 更新保留分数采样端点，`OOA_ADM_DIRECT_SPEAKER` 元素保留原生 polar 或 Cartesian 位置、范围、扬声器标签、common pack ID、增益和频率字段。具备 `OOA_CAP_SCENE_RENDER` 的构建可用通用 `OOA_SCENE_PROFILE` 生成目标 PCM。调用步骤和错误语义见[宿主接口](../HOST_API.md#admbw64-的-c-接口)，独立 C 工程见[安装消费](../../tests/installed_adm_c/README.md)。
 
 ## 命令行
 
@@ -74,4 +82,4 @@ DirectSpeakers 采用 BS.2127 的块内固定增益合同，相邻块在边界�
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-Cartesian、活动 extent/diffuse/divergence、屏幕/zone/channelLock、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。
+allocentric 面板器、活动 extent/diffuse/divergence、屏幕/zone/channelLock、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。

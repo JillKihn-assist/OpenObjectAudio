@@ -314,6 +314,76 @@ void direct() {
     for (std::size_t i = 0; i < 6; ++i)
         expect(mixed[i], {float(i + 1)});
 }
+std::string xyz(std::string x, std::string y, std::string z = {}, bool flag = true) {
+    auto out = std::string(flag ? "<cartesian>1</cartesian>" : "") + "<position coordinate='X'>" + x +
+               "</position><position coordinate='Y'>" + y + "</position>";
+    return z.empty() ? out : out + "<position coordinate='Z'>" + z + "</position>";
+}
+std::string cblock(std::string position, std::string body = {}, std::string attrs = {}) {
+    return "<audioBlockFormat" + attrs + ">" + position + body + "</audioBlockFormat>";
+}
+void cartesian() {
+    // The cube corners convert to the 5.1 speaker directions, so this is the
+    // Cartesian form of motion_and_gain ending on the left surround.
+    auto motion = cblock(xyz("-1", "1", "0"), gain(2), times(0, 0)) +
+                  cblock(xyz("1", "1", "0"), gain(6), times(0, 4)) +
+                  cblock(xyz("-1", "-1", "0"), gain(3) + "<jumpPosition>1</jumpPosition>", times(4, 2));
+    auto scene = compile_timeline(source(motion, {}, "<gain>0.5</gain>"), limits);
+    auto pcm = render(scene, 0, {8});
+    expect(pcm[0], {1, .75f, .5f, .25f, 0, 0, 0, 0});
+    expect(pcm[1], {0, .75f, 1.5f, 2.25f, 0, 0, 0, 0});
+    expect(pcm[4], {0, 0, 0, 0, 1.5f, 1.5f, 0, 0});
+    for (int i : {2, 3, 5})
+        expect(pcm[i], std::vector<float>(8, 0));
+    check(render(scene, 0, {3, 5}) == pcm, "Cartesian ramp segmentation");
+    auto p = scene.plan_frame(1, 8);
+    const auto& ramp = std::get<AdmCartesianRamp>(std::get<MonoObject>(p.elements.at(0).content).initial);
+    check(ramp.begin_sample == 0 && ramp.end_sample == 4 && ramp.first.x == -1 && ramp.first.y == 1 &&
+              ramp.first.z == 0 && ramp.last.x == 1 && ramp.last.y == 1 && ramp.first.gain == 1 &&
+              ramp.last.gain == 3,
+          "Cartesian coordinates as authored");
+    auto unflagged = compile_timeline(source(cblock(xyz("1", "1", {}, false))), limits);
+    expect(render(unflagged, 0, {1})[1], {1});
+
+    // Points off the cube surface have no unit-distance counterpart.
+    for (const auto& point : {xyz("0.5", "0.5", "0"), xyz("1.5", "1", "0"), xyz("0", "0", "0")}) {
+        auto e = rejects(Kind::unsupported, [&] { compile_timeline(source(cblock(point)), limits); });
+        check(e.path.ends_with("/position"), "Cartesian position diagnostic " + e.path);
+    }
+    // A ramp keeps one coordinate system; blocks apart need none.
+    auto e = rejects(Kind::unsupported, [&] {
+        compile_timeline(source(block({}, times(0, 2), 30) + cblock(xyz("1", "1", "0"), {}, times(2, 2))),
+                         limits);
+    });
+    check(e.path.ends_with("[1]/cartesian"), "mixed ramp diagnostic " + e.path);
+    auto apart = compile_timeline(
+        source(block({}, times(0, 2), 30) + cblock(xyz("1", "1", "0"), {}, times(3, 2))), limits);
+    auto split = render(apart, 0, {5});
+    expect(split[0], {1, 1, 0, 0, 0});
+    expect(split[1], {0, 0, 0, 1, 1});
+
+    // Labels route first; an unmatched label falls back to the converted position.
+    const std::string ds = "AC_00011001", ap = "AP_00011001";
+    auto speakers = [&](std::string blocks) {
+        return compile_timeline(bind_source(defs(ds, ap, blocks) + object("AO_1001", track_refs(ap, uid)),
+                                            {{1, uid, ds + "_00", ap, 0}}),
+                                limits);
+    };
+    auto bed = speakers(cblock(xyz("1", "1", "0"), "<speakerLabel>M+030</speakerLabel>", times(0, 2)) +
+                        cblock(xyz("1", "1", "0"), "<speakerLabel>private:unmapped</speakerLabel>", times(2, 2)));
+    auto first = std::get<AdmDirectSpeaker>(bed.plan_frame(0, 4).elements.at(0).content);
+    check(first.cartesian && first.cartesian->x == 1 && first.cartesian->y == 1 && first.cartesian->z == 0 &&
+              !first.azimuth_min && first.speaker_labels == std::vector<std::string>{"M+030"},
+          "Cartesian speaker position as authored");
+    auto routed = render(bed, 0, {4});
+    expect(routed[0], {1, 1, 0, 0});
+    expect(routed[1], {0, 0, 1, 1});
+    e = rejects(Kind::unsupported, [&] {
+        speakers(cblock(xyz("1", "1", "0") + "<position coordinate='X' bound='min'>0.5</position>",
+                        "<speakerLabel>M-030</speakerLabel>"));
+    });
+    check(e.path.ends_with("/position/bound"), "Cartesian bound diagnostic " + e.path);
+}
 void frame_label_budget() {
     const std::string label = "private:monitor-alternate-for-main";
     const std::string ch = "AC_00011001", ap = "AP_00011001";
@@ -427,12 +497,13 @@ int main() {
         containment();
         shared_channel();
         direct();
+        cartesian();
         frame_label_budget();
         gain_domain();
         frame_lifetime();
         wide_and_capacity();
         std::cout
-            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, 16000 blocks passed\n";
+            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, 16000 blocks passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

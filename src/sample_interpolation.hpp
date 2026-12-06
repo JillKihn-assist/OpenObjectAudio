@@ -76,7 +76,8 @@ inline std::uint64_t sample_distance(std::int64_t first, std::int64_t last) noex
     return static_cast<std::uint64_t>(last) - static_cast<std::uint64_t>(first);
 }
 
-inline bool has_fractional_endpoints(const AdmPolarRamp& ramp) noexcept {
+template <class State>
+bool has_fractional_endpoints(const AdmRamp<State>& ramp) noexcept {
     return ramp.begin_fraction.numerator != 0 || ramp.end_fraction.numerator != 0;
 }
 
@@ -86,7 +87,8 @@ struct AdmRampDistances {
 };
 
 // The sample is inside [begin_sample, end_sample).
-inline AdmRampDistances adm_ramp_distances(const AdmPolarRamp& ramp, std::int64_t sample) noexcept {
+template <class State>
+AdmRampDistances adm_ramp_distances(const AdmRamp<State>& ramp, std::int64_t sample) noexcept {
     const auto [begin_num, begin_den] = ramp.begin_fraction;
     const auto [end_num, end_den] = ramp.end_fraction;
     // Take the complement before converting so a fraction near one cannot

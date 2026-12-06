@@ -16,10 +16,10 @@ from . import (F64, I32, I64, OUT_HEADER, P, U32, U64, Array, Error, FrameInfoSt
                SpeakerStruct, sized, speaker)
 
 ELEMENT_KINDS = ["direct_speakers", "object", "oamd_bed", "oamd_isf", "oamd_dynamic", "adm_direct_speaker"]
-UPDATE_KINDS = ["physical_linear", "adm_polar", "oamd_native"]
+UPDATE_KINDS = ["physical_linear", "adm_polar", "oamd_native", "adm_cartesian"]
 ACTIVATIONS = ["previous", "initial", "update", "unbound_update"]
 OBJECT, ADM_DIRECT_SPEAKER = 1, 5
-ADM_POLAR, OAMD_NATIVE = 1, 2
+ADM_POLAR, OAMD_NATIVE, ADM_CARTESIAN = 1, 2, 3
 
 
 class Vec3(C.Structure):
@@ -85,7 +85,8 @@ class AdmDirectSpeakerView(C.Structure):
         ("azimuth_min", OptionalDouble), ("azimuth_max", OptionalDouble), ("elevation_min", OptionalDouble),
         ("elevation_max", OptionalDouble), ("distance_min", OptionalDouble), ("distance_max", OptionalDouble),
         ("low_pass", OptionalDouble), ("high_pass", OptionalDouble), ("common_pack_id", C.c_char_p),
-        ("speaker_labels", C.POINTER(C.c_char_p)), ("speaker_label_count", U64)]
+        ("speaker_labels", C.POINTER(C.c_char_p)), ("speaker_label_count", U64),
+        ("cartesian", U32), ("cartesian_reserved", U32), ("cartesian_position", Vec3)]
 
 
 def _text(value: Optional[bytes]) -> Optional[str]:
@@ -98,7 +99,8 @@ def _optional(value: OptionalDouble) -> Optional[float]:
 
 @dataclass(frozen=True)
 class AdmDirectSpeaker:
-    """The native fields of an ADM DirectSpeakers channel."""
+    """The native fields of an ADM DirectSpeakers channel. A Cartesian block gives its
+    X/Y/Z as authored in cartesian; it has no ranges and the polar fields are unused."""
     signal_id: int
     azimuth: float  # Degrees, left positive.
     elevation: float  # Degrees, up positive.
@@ -111,6 +113,7 @@ class AdmDirectSpeaker:
     high_pass: Optional[float]
     common_pack_id: Optional[str]
     labels: Tuple[str, ...]  # Authored order.
+    cartesian: Optional[Tuple[float, float, float]] = None  # X right, Y front, Z up.
 
 
 @dataclass(frozen=True)
@@ -220,7 +223,9 @@ def _direct_speaker(library, frame, index: int) -> AdmDirectSpeaker:
                             (_optional(v.azimuth_min), _optional(v.azimuth_max)),
                             (_optional(v.elevation_min), _optional(v.elevation_max)),
                             (_optional(v.distance_min), _optional(v.distance_max)),
-                            _optional(v.low_pass), _optional(v.high_pass), _text(v.common_pack_id), labels)
+                            _optional(v.low_pass), _optional(v.high_pass), _text(v.common_pack_id), labels,
+                            (v.cartesian_position.x, v.cartesian_position.y, v.cartesian_position.z)
+                            if v.cartesian else None)
 
 
 def _fraction(f: FractionStruct) -> Fraction:
@@ -265,7 +270,7 @@ def copy_frame(library, frame) -> SceneFrame:
         begin_time = end_time = None
         if known:
             begin_time, end_time = Fraction(begin), Fraction(end)
-            if u.kind == ADM_POLAR:
+            if u.kind in (ADM_POLAR, ADM_CARTESIAN):
                 begin_time -= _fraction(u.begin_fraction)
                 end_time -= _fraction(u.end_fraction)
         native = u.kind == OAMD_NATIVE

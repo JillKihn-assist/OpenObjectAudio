@@ -15,7 +15,7 @@ using Kind = BindingErrorKind;
 using Integer = boost::multiprecision::cpp_int;
 // Times below are exact samples relative to the owning channel's object origin.
 using Samples = ExactSeconds;
-using Target = std::variant<AdmPolarState, AdmDirectSpeaker>;
+using Target = std::variant<AdmPolarState, AdmCartesianState, AdmDirectSpeaker>;
 
 struct Block {
     Samples begin, ramp_end;
@@ -89,35 +89,56 @@ template <class Position> PolarPosition polar(const Position& pos) {
             pos.template get<adm::Distance>().get()};
 }
 
-AdmPolarState read_target(const adm::AudioBlockFormatObjects& block, const adm::AudioChannelFormat&,
-                          const SourceBlock*, const Context& ctx) {
-    if (!block.has<adm::SphericalPosition>())
-        ctx.fail(Kind::unsupported, "position", "Cartesian object position");
+template <class Position> CartesianPosition cartesian(const Position& pos) {
+    return {pos.template get<adm::X>().get(), pos.template get<adm::Y>().get(),
+            pos.template has<adm::Z>() ? pos.template get<adm::Z>().get() : 0.0};
+}
+
+// The coordinates decide the system; document parsing rejects a contrary flag.
+Target read_target(const adm::AudioBlockFormatObjects& block, const adm::AudioChannelFormat&,
+                   const SourceBlock*, const Context& ctx) {
+    const double gain = block.get<adm::Gain>().asLinear();
+    if (block.has<adm::CartesianPosition>()) {
+        const auto p = cartesian(block.get<adm::CartesianPosition>());
+        // BS.2127 section 10 converts a point to the distance max(|X|, |Y|, |Z|),
+        // so the cube surface is the Cartesian counterpart of unit distance.
+        if (std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)}) != 1.0)
+            ctx.fail(Kind::unsupported, "position",
+                     "object panner requires a Cartesian position on the loudspeaker cube surface");
+        return AdmCartesianState{p.x, p.y, p.z, gain};
+    }
     const auto p = polar(block.get<adm::SphericalPosition>());
     if (p.distance != 1.0)
         ctx.fail(Kind::unsupported, "position/distance", "object panner requires unit distance");
-    return {p.azimuth, p.elevation, p.distance, block.get<adm::Gain>().asLinear()};
+    return AdmPolarState{p.azimuth, p.elevation, p.distance, gain};
 }
 
 AdmDirectSpeaker read_target(const adm::AudioBlockFormatDirectSpeakers& block,
                              const adm::AudioChannelFormat& channel, const SourceBlock* source,
                              const Context& ctx) {
-    if (!block.has<adm::SphericalSpeakerPosition>())
-        ctx.fail(Kind::unsupported, "position", "Cartesian DirectSpeakers position");
-    const auto p = block.get<adm::SphericalSpeakerPosition>();
     AdmDirectSpeaker result;
-    result.position = polar(p);
-    result.azimuth_min = parameter<adm::AzimuthMin>(p);
-    result.azimuth_max = parameter<adm::AzimuthMax>(p);
-    result.elevation_min = parameter<adm::ElevationMin>(p);
-    result.elevation_max = parameter<adm::ElevationMax>(p);
-    result.distance_min = parameter<adm::DistanceMin>(p);
-    result.distance_max = parameter<adm::DistanceMax>(p);
-    if (result.elevation_min.value_or(result.position.elevation) >
-            result.elevation_max.value_or(result.position.elevation) ||
-        result.distance_min.value_or(result.position.distance) >
-            result.distance_max.value_or(result.position.distance))
-        ctx.fail(Kind::invalid, "position/bound", "reversed speaker bounds");
+    if (block.has<adm::CartesianSpeakerPosition>()) {
+        const auto p = block.get<adm::CartesianSpeakerPosition>();
+        if (p.has<adm::XMin>() || p.has<adm::XMax>() || p.has<adm::YMin>() || p.has<adm::YMax>() ||
+            p.has<adm::ZMin>() || p.has<adm::ZMax>())
+            ctx.fail(Kind::unsupported, "position/bound", "Cartesian DirectSpeakers bounds");
+        result.cartesian = cartesian(p);
+        result.position = {};
+    } else {
+        const auto p = block.get<adm::SphericalSpeakerPosition>();
+        result.position = polar(p);
+        result.azimuth_min = parameter<adm::AzimuthMin>(p);
+        result.azimuth_max = parameter<adm::AzimuthMax>(p);
+        result.elevation_min = parameter<adm::ElevationMin>(p);
+        result.elevation_max = parameter<adm::ElevationMax>(p);
+        result.distance_min = parameter<adm::DistanceMin>(p);
+        result.distance_max = parameter<adm::DistanceMax>(p);
+        if (result.elevation_min.value_or(result.position.elevation) >
+                result.elevation_max.value_or(result.position.elevation) ||
+            result.distance_min.value_or(result.position.distance) >
+                result.distance_max.value_or(result.position.distance))
+            ctx.fail(Kind::invalid, "position/bound", "reversed speaker bounds");
+    }
     if (source) {
         result.speaker_labels = source->speaker_labels;
     } else {
@@ -143,7 +164,7 @@ bool consumed(const SourceProperty& p, const adm::AudioBlockFormatObjects& b, co
     if (p.attribute || p.parent_property || p.path != "audioBlockFormat")
         return false;
     if (p.local_name == "cartesian")
-        return !b.get<adm::Cartesian>().get();
+        return true; // read_target follows the coordinates the flag agrees with.
     if (p.local_name == "width")
         return b.get<adm::Width>().get() == 0;
     if (p.local_name == "height")
@@ -166,7 +187,7 @@ bool consumed(const SourceProperty& p, const adm::AudioBlockFormatDirectSpeakers
     if (p.attribute || p.parent_property || p.path != "audioBlockFormat")
         return false;
     if (p.local_name == "cartesian")
-        return p.value == "0";
+        return true;
     if (p.local_name == "jumpPosition")
         return p.value == "0" || !source.interpolation_length ||
                source.interpolation_length->seconds == Samples{};
@@ -284,6 +305,10 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
             if (!block.end)
                 result.untimed_jump_length = length;
             if (index && block.begin == *result.blocks.back().end) {
+                // Each ramp endpoint pair shares one coordinate system.
+                if (block.target.index() != result.blocks.back().target.index())
+                    block_ctx.fail(Kind::unsupported, "cartesian",
+                                   "object ramp between polar and Cartesian positions");
                 block.from_previous = true;
                 block.ramp_end = jump ? block.begin + length : *block.end;
             }
@@ -408,7 +433,7 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
                 .fail(Kind::unsupported, "gain", "effective amplitude exceeds double");
         auto end = item.duration ? clipped_ceiling(origin + *item.duration * rate, eof) : eof;
         data->times.push_back({origin, end});
-        if (std::holds_alternative<AdmPolarState>(blocks.front().target)) {
+        if (!std::holds_alternative<AdmDirectSpeaker>(blocks.front().target)) {
             auto [it, inserted] = windows[index].try_emplace(origin, Window{end, &item});
             if (!inserted && it->second.end < end)
                 it->second = {end, &item};
@@ -497,20 +522,24 @@ PlannedFrame CompiledTimeline::plan_frame(std::int64_t start, std::uint32_t max_
     for (const auto& [i, current] : active) {
         const auto& item = bound.items[i];
         const auto& time = data_->times[i];
-        if (auto* last = std::get_if<AdmPolarState>(&current->target)) {
-            // The original predecessor may have occupied no integer samples.
-            auto first =
-                current->from_previous ? std::get<AdmPolarState>(std::prev(current)->target) : *last;
-            auto target = *last;
-            first.gain *= item.gain;
-            target.gain *= item.gain;
+        if (!std::holds_alternative<AdmDirectSpeaker>(current->target)) {
             const auto begin = endpoint(time.origin + current->begin, {});
             const auto finish = endpoint(time.origin + current->ramp_end, {});
-            plan.elements.push_back(
-                {item.element, MonoObject{item.signal,
-                                          AdmPolarRamp{begin.sample, finish.sample, first, target,
-                                                       begin.fraction, finish.fraction},
-                                          {}}});
+            std::visit([&](const auto& last) {
+                using State = std::decay_t<decltype(last)>;
+                if constexpr (!std::is_same_v<State, AdmDirectSpeaker>) {
+                    // The original predecessor may have occupied no integer samples.
+                    auto first = current->from_previous ? std::get<State>(std::prev(current)->target) : last;
+                    auto target = last;
+                    first.gain *= item.gain;
+                    target.gain *= item.gain;
+                    plan.elements.push_back(
+                        {item.element, MonoObject{item.signal,
+                                                  AdmRamp<State>{begin.sample, finish.sample, first, target,
+                                                                 begin.fraction, finish.fraction},
+                                                  {}}});
+                }
+            }, current->target);
         } else {
             auto speaker = std::get<AdmDirectSpeaker>(current->target);
             speaker.signal = item.signal;

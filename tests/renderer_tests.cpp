@@ -254,6 +254,123 @@ void wide_and_height_targets_ear_reference() {
     }
 }
 
+void cartesian_ear_reference() {
+    // ADM Cartesian points on the loudspeaker cube surface take the BS.2127
+    // section 10 conversion to polar, then the point source panner.
+    // 7.1.4: Python EAR 5bb17b4 to_polar, then GainCalc, in the target's channel order.
+    const std::vector<std::pair<AdmCartesianState, std::vector<double>>> seven_one_four{
+        {{0, 1, 0, 1}, {0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {{-1, 1, 0, 1}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {{1, 0.5, 0, 1}, {0, 0.871333610869, 0, 0, 0, 0.490691082628, 0, 0, 0, 0, 0, 0}},
+        {{0.3, 1, 0.4, 1}, {0, 0, 0.789042178393, 0, 0, 0, 0, 0, 0.077153135339, 0.609475048237, 0, 0}},
+        {{-1, -0.2, 0.7, 1}, {0, 0, 0, 0, 0.654529961605, 0, 0, 0, 0.653822434527, 0, 0.37961395321, 0}},
+        {{0.6, -1, -0.3, 1}, {0, 0, 0, 0, 0, 0.27210861468, 0, 0.96226654406, 0, 0, 0, 0}},
+        {{0.4, 0.2, 1, 1}, {0, 0, 0, 0, 0, 0, 0, 0, 0.242549498039, 0.824242450832, 0.242549498039, 0.450515109901}},
+        {{-0.7, -0.6, 1, 1}, {0, 0, 0, 0, 0, 0, 0, 0, 0.48261715555, 0.0223347313622, 0.875261675569, 0.0223347313622}},
+        {{1, -1, 1, 1}, {0, 0, 0, 0, 0, 0.289954565922, 0, 0, 0, 0.276862645947, 0, 0.91611867407}},
+        {{0, 0, 1, 1}, {0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0.5, 0.5, 0.5}},
+        {{0, 1, -1, 1}, {0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {{0.2, -0.5, -1, 1}, {0.183242363678, 0.183242363678, 0.183242363678, 0, 0.183242363678, 0.183242363678, 0.222995389213, 0.884524865201, 0, 0, 0, 0}},
+        {{-1, -1, 0, 1}, {0, 0, 0, 0, 0.777334275634, 0, 0.629087771241, 0, 0, 0, 0, 0}},
+        {{1, 0.25, -0.5, 1}, {0, 0.695812505367, 0, 0, 0, 0.718223473144, 0, 0, 0, 0, 0, 0}},
+    };
+    // 5.1.4: Python EAR 5bb17b4 to_polar, then GainCalc, in the target's channel order.
+    const std::vector<std::pair<AdmCartesianState, std::vector<double>>> five_one_four{
+        {{0, 1, 0, 1}, {0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0}},
+        {{-1, 1, 0, 1}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {{1, 0.5, 0, 1}, {0, 0.923879532511, 0, 0, 0, 0.382683432365, 0, 0, 0, 0}},
+        {{0.3, 1, 0.4, 1}, {0, 0, 0.789042178393, 0, 0, 0, 0.077153135339, 0.609475048237, 0, 0}},
+        {{-1, -0.2, 0.7, 1}, {0.438372972189, 0, 0, 0, 0.467359932034, 0, 0.525221869029, 0, 0.559951622443, 0}},
+        {{0.6, -1, -0.3, 1}, {0, 0, 0, 0, 0.309016994375, 0.951056516295, 0, 0, 0, 0}},
+        {{0.4, 0.2, 1, 1}, {0, 0, 0, 0, 0, 0, 0.242549498039, 0.824242450832, 0.242549498039, 0.450515109901}},
+        {{-0.7, -0.6, 1, 1}, {0, 0, 0, 0, 0, 0, 0.48261715555, 0.0223347313622, 0.875261675569, 0.0223347313622}},
+        {{1, -1, 1, 1}, {0, 0.0860668853007, 0, 0, 0, 0.268654266678, 0, 0.292697736742, 0, 0.913644028688}},
+        {{0, 0, 1, 1}, {0, 0, 0, 0, 0, 0, 0.5, 0.5, 0.5, 0.5}},
+        {{0, 1, -1, 1}, {0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0}},
+        {{0.2, -0.5, -1, 1}, {0.0334243935219, 0.0334243935219, 0.0334243935219, 0, 0.466195482389, 0.882785479011, 0, 0, 0, 0}},
+        {{-1, -1, 0, 1}, {0, 0, 0, 0, 1.0, 0, 0, 0, 0, 0}},
+        {{1, 0.25, -0.5, 1}, {0, 0.831469612303, 0, 0, 0, 0.55557023302, 0, 0, 0, 0}},
+    };
+    for (const auto& [layout, table] : {std::pair{seven_one_four_target(), &seven_one_four},
+                                        std::pair{five_one_four_target(), &five_one_four}}) {
+        auto session = renderer(layout);
+        for (const auto& [state, gains] : *table) {
+            session->reset(7);
+            const auto out = render(*session, point(0, 1, AdmCartesianRamp{0, 0, {}, state}));
+            for (std::size_t c = 0; c < gains.size(); ++c)
+                close(out.planes[c][0], gains[c], 1e-6, "Python EAR Cartesian object gains");
+        }
+    }
+    // Corner to corner, a Cartesian ramp crossfades the gains of the converted
+    // directions as the polar ramp does, fractional endpoints included.
+    auto session = renderer(seven_one_four_target());
+    const auto cartesian = render(*session, point(0, 8, AdmCartesianRamp{0, 6, {-1, 1, 0, 1}, {1, -1, 1, .5},
+                                                                          {1, 3}, {2, 3}}));
+    session->reset(7);
+    const auto polar = render(*session, point(0, 8, AdmPolarRamp{0, 6, {30, 0, 1, 1}, {-110, 30, 1, .5}, {1, 3}, {2, 3}}));
+    for (std::size_t c = 0; c < polar.planes.size(); ++c)
+        for (std::size_t n = 0; n < 8; ++n)
+            close(cartesian.planes[c][n], polar.planes[c][n], 1e-6, "Cartesian ramp follows the converted ramp");
+    // Inside or outside the cube the converted distance is not 1.
+    for (const AdmCartesianState off : {AdmCartesianState{.5, .5, 0, 1}, AdmCartesianState{1.5, 1, 0, 1},
+                                        AdmCartesianState{0, 0, 0, 1}}) {
+        session->reset(7);
+        rejects(*session, point(0, 1, AdmCartesianRamp{0, 0, {}, off}), RenderError::unsupported_adm_distance);
+    }
+
+    // A Cartesian 7.1.4 bed keeps every speaker by label; on 5.1.4 the labels
+    // the target lacks fall back to the converted position.
+    const std::pair<const char*, CartesianPosition> bed[]{
+        {"M+030", {-1, 1, 0}},
+        {"M-030", {1, 1, 0}},
+        {"M+000", {0, 1, 0}},
+        {"LFE1", {-1, 1, -1}},
+        {"M+090", {-1, 0, 0}},
+        {"M-090", {1, 0, 0}},
+        {"M+135", {-1, -1, 0}},
+        {"M-135", {1, -1, 0}},
+        {"U+045", {-1, 1, 1}},
+        {"U-045", {1, 1, 1}},
+        {"U+135", {-1, -1, 1}},
+        {"U-135", {1, -1, 1}}};
+    const auto bed_speaker = [&](const char* label) {
+        AdmDirectSpeaker speaker;
+        speaker.cartesian = std::find_if(std::begin(bed), std::end(bed), [&](const auto& b) {
+                                return std::string_view(b.first) == label;
+                            })->second;
+        speaker.speaker_labels = {label};
+        if (std::string_view(label) == "LFE1") speaker.low_pass = 120;
+        return speaker;
+    };
+    for (std::size_t s = 0; s < std::size(bed); ++s) {
+        std::vector<double> expected(12);
+        expected[s] = 1;
+        check_direct_pcm(*session, bed_speaker(bed[s].first), expected, "Cartesian 7.1.4 bed keeps its speakers");
+    }
+    // Python EAR 5bb17b4 DirectSpeakersPanner given each label and the converted position.
+    const std::vector<std::pair<const char*, std::vector<double>>> to_five_one_four{
+        {"M+090", {0.707106781187, 0, 0, 0, 0.707106781187, 0, 0, 0, 0, 0}},
+        {"M-090", {0, 0.707106781187, 0, 0, 0, 0.707106781187, 0, 0, 0, 0}},
+        {"M+135", {0, 0, 0, 0, 1.0, 0, 0, 0, 0, 0}},
+        {"U+045", {0, 0, 0, 0, 0, 0, 1.0, 0, 0, 0}},
+        {"U-135", {0, 0, 0, 0, 0, 0, 0, 0, 0, 1.0}},
+        {"LFE1", {0, 0, 0, 1.0, 0, 0, 0, 0, 0, 0}}};
+    auto five = renderer(five_one_four_target());
+    for (const auto& [label, gains] : to_five_one_four)
+        check_direct_pcm(*five, bed_speaker(label), gains, "Cartesian bed on 5.1.4");
+    // Unlabelled channels: the same panner at the converted position.
+    const std::vector<std::pair<CartesianPosition, std::vector<double>>> unlabelled{
+        {{0.5, 1, 0}, {0, 0.707106781187, 0.707106781187, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {{-1, 0.3, 0.2}, {0.518957522586, 0, 0, 0, 0.770991804162, 0, 0, 0, 0.36912698041, 0, 0, 0}},
+        {{0.3, -1, 1}, {0, 0, 0, 0, 0, 0, 0.0310349173183, 0.151314773971, 0, 0, 0.198507858073, 0.967850868351}},
+        {{0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0.5, 0.5, 0.5}}};
+    for (const auto& [position, gains] : unlabelled) {
+        AdmDirectSpeaker speaker;
+        speaker.cartesian = position;
+        check_direct_pcm(*session, speaker, gains, "unlabelled Cartesian speaker on 7.1.4");
+    }
+}
+
 void adm_direct_routing() {
     static constexpr const char* lfe_urn = "urn:itu:bs:2051:0:speaker:LFE";
     auto stereo = renderer(make_layout(LayoutPreset::stereo));
@@ -787,6 +904,7 @@ int main() {
         bed_surround_reference();
         adm_direct_ear_reference();
         wide_and_height_targets_ear_reference();
+        cartesian_ear_reference();
         adm_direct_routing();
         adm_direct_mixing_and_lifecycle();
         adm_direct_failures();

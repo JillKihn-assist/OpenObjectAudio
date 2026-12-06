@@ -3,6 +3,7 @@
 #include "../sample_interpolation.hpp"
 
 #include <ear/bs2051.hpp>
+#include <ear/conversion.hpp>
 #include <ear/dsp/gain_interpolator.hpp>
 #include <ear/exceptions.hpp>
 #include <ear/gain_calculators.hpp>
@@ -150,7 +151,8 @@ struct ObjectBuffer {
         }
     }
 
-    void apply_fractional(const float* input, const AdmPolarRamp& ramp,
+    template <class State>
+    void apply_fractional(const float* input, const AdmRamp<State>& ramp,
                           std::int64_t origin, std::int64_t sample, std::int64_t stop,
                           const Gains& first, const Gains& last) {
         for (; sample < stop; ++sample) {
@@ -246,6 +248,15 @@ struct EarRenderer::ObjectPanner {
         gains(state.azimuth, state.elevation, state.gain, out);
     }
 
+    // BS.2127 section 10 maps the cube surface, max(|x|, |y|, |z|) = 1, to unit
+    // distance. Only the direction reaches the point source panner.
+    void gains(const AdmCartesianState& state, Gains& out) {
+        if (std::max({std::abs(state.x), std::abs(state.y), std::abs(state.z)}) != 1.0)
+            throw RenderError::unsupported_adm_distance;
+        const auto p = ear::conversion::pointCartToPolar({state.x, state.y, state.z});
+        gains(p.azimuth, p.elevation, state.gain, out);
+    }
+
     void gains(const ObjectState& state, Gains& out) {
         const auto p = state.position;
         const auto scale = std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)});
@@ -254,7 +265,8 @@ struct EarRenderer::ObjectPanner {
         gains(direction.azimuth, direction.elevation, state.gain, out);
     }
 
-    void render(const AdmPolarRamp& ramp, const float* input, ObjectBuffer& out,
+    template <class State>
+    void render(const AdmRamp<State>& ramp, const float* input, ObjectBuffer& out,
                 std::int64_t origin, std::int64_t sample, std::int64_t stop) {
         Gains last(targets.size());
         gains(ramp.last, last);
@@ -336,7 +348,13 @@ struct EarRenderer::AdmDirectPanner {
     std::vector<double> gains;
 
     void render(const AdmDirectSpeaker& speaker, const SceneFrame& frame, RenderedAudio& out) {
-        const auto& p = speaker.position;
+        // A Cartesian nominal position takes the BS.2127 section 10 conversion;
+        // labels and pack rules still route first.
+        const auto p = speaker.cartesian
+                           ? ear::conversion::pointCartToPolar(
+                                 {speaker.cartesian->x, speaker.cartesian->y, speaker.cartesian->z})
+                           : ear::PolarPosition{speaker.position.azimuth, speaker.position.elevation,
+                                                speaker.position.distance};
         ear::PolarSpeakerPosition position{p.azimuth, p.elevation, p.distance};
         if (speaker.azimuth_min) position.azimuthMin = *speaker.azimuth_min;
         if (speaker.azimuth_max) position.azimuthMax = *speaker.azimuth_max;

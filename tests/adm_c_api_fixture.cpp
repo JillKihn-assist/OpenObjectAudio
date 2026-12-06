@@ -151,6 +151,51 @@ void write_height_bed(const std::filesystem::path& path) {
     write_bw64(path, assignments, xml, labels.size(), words);
 }
 
+// The Cartesian object moves from the front-left to the front-right corner of
+// the loudspeaker cube over samples 0 to 4. The labelled DirectSpeakers channel
+// routes by label; the unlabelled one sits at the rear-left corner.
+constexpr std::string_view cartesian = R"(<audioFormatExtended version="ITU-R_BS.2076-3">
+<audioObject audioObjectID="AO_1001" audioObjectName="Corner to corner">
+  <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef>
+</audioObject>
+<audioObject audioObjectID="AO_1002" audioObjectName="Bed">
+  <audioPackFormatIDRef>AP_00011001</audioPackFormatIDRef>
+  <audioTrackUIDRef>ATU_00000002</audioTrackUIDRef><audioTrackUIDRef>ATU_00000003</audioTrackUIDRef>
+</audioObject>
+<audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Corner to corner">
+  <audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef>
+</audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="Corner to corner">
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000001" rtime="00:00:00.00000" duration="00:00:00.00000">
+    <cartesian>1</cartesian><position coordinate="X">-1</position><position coordinate="Y">1</position>
+    <position coordinate="Z">0</position>
+  </audioBlockFormat>
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000002" rtime="00:00:00.00000" duration="00:00:00.00004S48000">
+    <cartesian>1</cartesian><position coordinate="X">1</position><position coordinate="Y">1</position>
+    <position coordinate="Z">0</position>
+  </audioBlockFormat>
+</audioChannelFormat>
+<audioPackFormat audioPackFormatID="AP_00011001" audioPackFormatName="Bed">
+  <audioChannelFormatIDRef>AC_00011001</audioChannelFormatIDRef>
+  <audioChannelFormatIDRef>AC_00011002</audioChannelFormatIDRef>
+</audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00011001" audioChannelFormatName="Left">
+  <audioBlockFormat audioBlockFormatID="AB_00011001_00000001">
+    <speakerLabel>M+030</speakerLabel><cartesian>1</cartesian>
+    <position coordinate="X">-1</position><position coordinate="Y">1</position><position coordinate="Z">0</position>
+  </audioBlockFormat>
+</audioChannelFormat>
+<audioChannelFormat audioChannelFormatID="AC_00011002" audioChannelFormatName="Rear corner">
+  <audioBlockFormat audioBlockFormatID="AB_00011002_00000001">
+    <cartesian>1</cartesian>
+    <position coordinate="X">-1</position><position coordinate="Y">-1</position><position coordinate="Z">0</position>
+  </audioBlockFormat>
+</audioChannelFormat>
+</audioFormatExtended>)";
+
+constexpr std::array<std::int16_t, 12> three{8192, 4096, -4096, 8192, 4096, -4096,
+                                               8192, 4096, -4096, 8192, 4096, -4096};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -167,6 +212,10 @@ int main(int argc, char** argv) {
                                                    std::string(40, '\0') +
                                                    row(1, "ATU_00000001", "AC_00011001", "AP_00011001"), programmes);
         write_height_bed(dir / "height-bed.wav");
+        write_bw64(dir / "cartesian.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001") +
+                                              row(2, "ATU_00000002", "AC_00011001", "AP_00011001") +
+                                              row(3, "ATU_00000003", "AC_00011002", "AP_00011001"),
+                   cartesian, 3, three);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

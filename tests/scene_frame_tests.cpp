@@ -233,8 +233,8 @@ void timing() {
     }
     const auto lo = std::numeric_limits<std::int64_t>::min();
     const auto hi = std::numeric_limits<std::int64_t>::max();
-    check(gain_ramp_fraction({lo,hi,{},{}}, 0) == 0.5, "ramp across full signed domain");
-    check(gain_ramp_fraction({hi-4,hi,{},{}}, hi-3) == 0.25, "single sample at extreme PTS");
+    check(gain_ramp_fraction(AdmPolarRamp{lo,hi,{},{}}, 0) == 0.5, "ramp across full signed domain");
+    check(gain_ramp_fraction(AdmPolarRamp{hi-4,hi,{},{}}, hi-3) == 0.25, "single sample at extreme PTS");
     check(sample_physical({1,1,{{},0},{{},3}}, 1).gain == 3, "instantaneous gain update");
     PhysicalRamp crossing{0,48000,{{1e-220,1,0},1},{{1e-220,-2,0},1}};
     const auto miss = sample_physical(crossing, 16000);
