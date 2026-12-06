@@ -199,7 +199,7 @@ void validation() {
               e.path.ends_with("/diffuse"),
           "source provenance");
     for (const auto* body :
-         {"<position coordinate='distance'>0.5</position>", "<screenRef>1</screenRef>",
+         {"<screenRef>1</screenRef>",
           "<zoneExclusion><zone minAzimuth='-45'/></zoneExclusion>", "<channelLock>1</channelLock>",
           "<objectDivergence>0.4</objectDivergence>", "<headLocked>1</headLocked>", "<future/>"})
         rejects(Kind::unsupported, [&] { compile_timeline(source(block(body)), limits); });
@@ -345,11 +345,6 @@ void cartesian() {
     auto unflagged = compile_timeline(source(cblock(xyz("1", "1", {}, false))), limits);
     expect(render(unflagged, 0, {1})[1], {1});
 
-    // Points off the cube surface have no unit-distance counterpart.
-    for (const auto& point : {xyz("0.5", "0.5", "0"), xyz("1.5", "1", "0"), xyz("0", "0", "0")}) {
-        auto e = rejects(Kind::unsupported, [&] { compile_timeline(source(cblock(point)), limits); });
-        check(e.path.ends_with("/position"), "Cartesian position diagnostic " + e.path);
-    }
     // A ramp keeps one coordinate system; blocks apart need none.
     auto e = rejects(Kind::unsupported, [&] {
         compile_timeline(source(block({}, times(0, 2), 30) + cblock(xyz("1", "1", "0"), {}, times(2, 2))),
@@ -429,6 +424,50 @@ void extent() {
     const auto& state = std::get<AdmCartesianRamp>(std::get<MonoObject>(planned.elements.at(0).content).initial);
     check(state.last.extent.width == .5f && state.last.extent.depth == 1 && state.last.extent.height == 0,
           "Cartesian sizes as authored");
+}
+// Sounding output channels and their total power at sample n.
+std::pair<int, double> spread(const std::vector<std::vector<float>>& pcm, std::size_t n) {
+    int sounding = 0;
+    double power = 0;
+    for (const auto& plane : pcm) {
+        sounding += std::abs(plane[n]) > 1e-3f;
+        power += double(plane[n]) * plane[n];
+    }
+    return {sounding, power};
+}
+void distance() {
+    // Distance changes no gain. Below 1 the source widens; beyond 1 a point
+    // stays a point; at the origin it fills every direction.
+    auto at = [&](std::string position) {
+        return render(compile_timeline(source("<audioBlockFormat>" + position + "</audioBlockFormat>"), limits),
+                      0, {1});
+    };
+    const auto polar = [](std::string az, std::string distance) {
+        return "<position coordinate='azimuth'>" + az + "</position><position coordinate='elevation'>0</position>"
+               "<position coordinate='distance'>" + distance + "</position>";
+    };
+    auto far = at(polar("30", "2"));
+    expect(far[0], {1});
+    check(spread(far, 0).first == 1, "a point beyond unit distance");
+    for (const auto& pcm : {at(polar("30", "0.5")), at(polar("30", "0")), at(xyz("0.5", "0.5", "0")),
+                            at(xyz("0", "0", "0"))}) {
+        const auto [sounding, power] = spread(pcm, 0);
+        check(sounding >= 3 && std::abs(power - 1) < 1e-6, "a nearer point spreads at unit power");
+    }
+    check(spread(at(polar("30", "0")), 0).first == 5, "the origin plays on every speaker but the LFE");
+
+    // Approaching the listener over four samples, under any segmentation.
+    auto approach = compile_timeline(
+        source(block({}, times(0, 0), 30) + "<audioBlockFormat" + times(0, 4) + ">" + polar("30", "0.1") +
+               "</audioBlockFormat>"),
+        limits);
+    auto pcm = render(approach, 0, {6});
+    check(render(approach, 0, {1, 3, 2}) == pcm, "approach segmentation");
+    check(spread(pcm, 0).first == 1 && spread(pcm, 3).first >= 3, "the point widens as it approaches");
+    auto plan = approach.plan_frame(0, 6);
+    const auto& ramp = std::get<AdmPolarRamp>(std::get<MonoObject>(plan.elements.at(0).content).initial);
+    check(ramp.first.distance == 1 && std::abs(ramp.last.distance - .1) < 1e-6, "authored distances in the ramp");
+
 }
 void frame_label_budget() {
     const std::string label = "private:monitor-alternate-for-main";
@@ -545,12 +584,13 @@ int main() {
         direct();
         cartesian();
         extent();
+        distance();
         frame_label_budget();
         gain_domain();
         frame_lifetime();
         wide_and_capacity();
         std::cout
-            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, extent, 16000 blocks passed\n";
+            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, extent, distance, 16000 blocks passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

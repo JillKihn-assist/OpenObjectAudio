@@ -281,9 +281,12 @@ static void test_cartesian(void) {
         CHECK(render_stereo(&polar, a) == OOA_OK && render_stereo(&s, b) == OOA_OK);
         for (int ch = 0; ch < 2; ++ch)
             for (int n = 0; n < samples; ++n) CHECK(fabsf(a[ch][n] - b[ch][n]) <= 1e-6f);
-        /* Inside the cube there is no unit-distance direction to pan. */
+        /* Inside the cube the converted distance is below 1 and the point widens. */
         s.motion.last.position = (ooa_vec3){0.5, 0.5, 0};
-        CHECK(render_stereo(&s, b) == OOA_UNSUPPORTED);
+        float c[2][samples];
+        CHECK(render_stereo(&s, c) == OOA_OK);
+        /* Frame sample 2 is past the motion, where the input is -0.5. */
+        CHECK(fabsf(c[0][2] - b[0][2]) > 1e-3f || fabsf(c[1][2] - b[1][2]) > 1e-3f);
     }
 
     build_cartesian(&s, labels);
