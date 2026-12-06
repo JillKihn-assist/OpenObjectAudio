@@ -12,7 +12,7 @@
 | XML | 明确的 EBUCore、ituADM 与裸 audioFormatExtended 入口；命名空间与有效字段按所在路径解释，原始 AXML 字节完整保留 |
 | 轨道关联 | UID → AC，以及 UID → AT → AS → AC；实际 PCM 轨号来自 CHNA；允许跨 UID 复用物理轨 |
 | 呈现 | 显式 programme 或默认最小数值 ID；无 programme 时选择根对象；complementary 组默认选择组根 |
-| 点对象 | polar 单位距离，或位于扬声器立方体表面的 Cartesian 位置；零 extent/diffuse/divergence；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
+| 点对象 | polar 单位距离，或位于扬声器立方体表面的 Cartesian 位置；width/height/depth 尺寸；零 diffuse/divergence；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
 | DirectSpeakers | polar 位置与 bounds，或不带 bounds 的 Cartesian 位置；原序标签、最近 common pack、LFE 频率信息；块内固定路由和增益 |
 
 AXML 按声明的 BS.2076 版本解释已实现字段，省略版本按第 0 版读取。第 0、1 版支持经典 PCM 轨道关联及 Objects 块的线性增益。第 2 版增加对象 gain、mute、positionOffset、AVS、headLocked、块级 headphoneVirtualise、DirectSpeakers 块的 gain 与 importance，以及增益单位和长格式分数时间。直接 UID → AC 关联从第 2 版开始。第 3 版支持分数形式的短 interpolationLength，以及 DirectSpeakers 的显式 cartesian 标志和 jumpPosition。Objects 与 DirectSpeakers 的位置可用 X/Y/Z 描述，坐标本身决定坐标系，显式 cartesian 标志须与之一致。[BS.2076 各版本](https://www.itu.int/rec/R-REC-BS.2076/en)
@@ -53,11 +53,17 @@ X 向右、Y 向前、Z 向上，扬声器立方体在三轴上各占 −1…1�
 
 BS.2127 为 Cartesian 元数据规定的是 allocentric 面板器。本实现采用转换路径，与 Python EAR 先 `to_polar` 再渲染的结果一致；转换后正好落在扬声器方向上的位置两者相同，其他位置可能明显不同。参考对照与差异见[渲染合同](../rendering.md#adm-cartesian-坐标)。
 
+## 对象尺寸
+
+Objects 块的 width、height、depth 按原值进入场景帧（`AdmExtent`，C 接口为 `ooa_motion` 与 `ooa_update_view` 的 `first_extent`／`last_extent`）。polar 块的 width、height 以度计，范围 0…360，depth 以距离计；Cartesian 块的 width、depth、height 分别沿 X、Y、Z，取 0…1。超出这些范围或为负的值返回 `invalid`；Cartesian 尺寸大于 1 时 BS.2127 的转换没有定义，返回 `unsupported`。全为零即点源。
+
+渲染按 [BS.2127](https://www.itu.int/rec/R-REC-BS.2127/en) 的 polar extent 面板器（libear `PolarExtentPanner`）把增益分布到尺寸覆盖的方向上，功率归一；depth 在距离 1 ± depth/2 两处计算后合成。Cartesian 块的尺寸随位置一起按 §10 转换为 polar 尺寸。块之间的尺寸变化与位置一样，在两个端点的扬声器增益之间插值。参考对照见[渲染合同](../rendering.md#adm-对象尺寸)。
+
 ## C11 消费
 
 宿主通过 `find_package(OpenObjectAudio CONFIG REQUIRED)` 链接 `OOA::ooa`。读取器从宿主提供的固定长度 `read_at` 数据源同步读取，打开时选择节目并验证绑定和时间线。每次读取交付拥有型 `ooa_frame`；独立元数据句柄提供节目清单、原始 AXML、TrackUID、物理轨号、CHNA 行及对象和 pack 路径。读取器销毁后，已持有的帧和元数据仍可独立访问。
 
-帧内的 `OOA_ADM_POLAR` 与 `OOA_ADM_CARTESIAN` 更新保留分数采样端点，`OOA_ADM_DIRECT_SPEAKER` 元素保留原生 polar 或 Cartesian 位置、范围、扬声器标签、common pack ID、增益和频率字段。具备 `OOA_CAP_SCENE_RENDER` 的构建可用通用 `OOA_SCENE_PROFILE` 生成目标 PCM。调用步骤和错误语义见[宿主接口](../HOST_API.md#admbw64-的-c-接口)，独立 C 工程见[安装消费](../../tests/installed_adm_c/README.md)。
+帧内的 `OOA_ADM_POLAR` 与 `OOA_ADM_CARTESIAN` 更新保留分数采样端点与端点尺寸，`OOA_ADM_DIRECT_SPEAKER` 元素保留原生 polar 或 Cartesian 位置、范围、扬声器标签、common pack ID、增益和频率字段。具备 `OOA_CAP_SCENE_RENDER` 的构建可用通用 `OOA_SCENE_PROFILE` 生成目标 PCM。调用步骤和错误语义见[宿主接口](../HOST_API.md#admbw64-的-c-接口)，独立 C 工程见[安装消费](../../tests/installed_adm_c/README.md)。
 
 ## 命令行
 
@@ -82,4 +88,4 @@ BS.2127 为 Cartesian 元数据规定的是 allocentric 面板器。本实现采
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-allocentric 面板器、活动 extent/diffuse/divergence、屏幕/zone/channelLock、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。
+allocentric 面板器、活动 diffuse/divergence、屏幕/zone/channelLock、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。

@@ -367,15 +367,21 @@ typedef struct {
     double gain;
 } ooa_endpoint;
 typedef struct { uint64_t numerator, denominator; } ooa_sample_fraction;
+/* ADM object size of an endpoint. ADM_POLAR: width and height in degrees
+   (0 to 360), depth in distance units. ADM_CARTESIAN: width along x, depth
+   along y and height along z, each 0 to 1. All zero is a point source. */
+typedef struct { double width, height, depth; } ooa_extent;
 /* ABI 1.5 appends the fractions: an ADM_POLAR or ADM_CARTESIAN endpoint lies
    its fraction (numerator below denominator) before begin_sample or
    end_sample, as in ooa_update_view. Zero fractions and shorter structures
-   mean integer endpoints; other kinds take none. */
+   mean integer endpoints; other kinds take none. The sizes follow, also ABI
+   1.5: shorter structures mean point sources, and other kinds take none. */
 typedef struct {
     uint32_t struct_size, kind;
     int64_t begin_sample, end_sample;
     ooa_endpoint first, last;
     ooa_sample_fraction begin_fraction, end_fraction;
+    ooa_extent first_extent, last_extent;
 } ooa_motion;
 /* Native values preserve missing values, origins, coarse and differential coded
    operands, refinement in fifth-steps and the alternative temporal divergence. */
@@ -419,6 +425,9 @@ typedef struct {
     /* ADM_POLAR and ADM_CARTESIAN times are begin_sample/end_sample less
        these fractions. */
     ooa_sample_fraction begin_fraction, end_fraction;
+    /* ABI 1.5: ADM endpoint sizes, as in ooa_motion. An extended endpoint
+       reports ABI_MISMATCH to a view that ends before them. */
+    ooa_extent first_extent, last_extent;
 } ooa_update_view;
 typedef struct {
     OOA_OUT_HEADER;

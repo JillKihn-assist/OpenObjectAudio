@@ -196,6 +196,28 @@ constexpr std::string_view cartesian = R"(<audioFormatExtended version="ITU-R_BS
 constexpr std::array<std::int16_t, 12> three{8192, 4096, -4096, 8192, 4096, -4096,
                                                8192, 4096, -4096, 8192, 4096, -4096};
 
+// A point at +30 degrees grows into a 60 by 20 degree source with depth 0.25
+// over samples 0 to 4.
+constexpr std::string_view extent = R"(<audioFormatExtended version="ITU-R_BS.2076-2">
+<audioObject audioObjectID="AO_1001" audioObjectName="Growing">
+  <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef>
+</audioObject>
+<audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Growing">
+  <audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef>
+</audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="Growing">
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000001" rtime="00:00:00.00000" duration="00:00:00.00000">
+    <position coordinate="azimuth">30</position><position coordinate="elevation">0</position>
+  </audioBlockFormat>
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000002" rtime="00:00:00.00000" duration="00:00:00.00004S48000">
+    <position coordinate="azimuth">30</position><position coordinate="elevation">0</position>
+    <width>60</width><height>20</height><depth>0.25</depth>
+  </audioBlockFormat>
+</audioChannelFormat>
+</audioFormatExtended>)";
+
+constexpr std::array<std::int16_t, 4> mono{8192, 8192, 8192, 8192};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -216,6 +238,7 @@ int main(int argc, char** argv) {
                                               row(2, "ATU_00000002", "AC_00011001", "AP_00011001") +
                                               row(3, "ATU_00000003", "AC_00011002", "AP_00011001"),
                    cartesian, 3, three);
+        write_bw64(dir / "extent.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), extent, 1, mono);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

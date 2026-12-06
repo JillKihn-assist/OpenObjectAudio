@@ -213,10 +213,15 @@ struct EarRenderer::ObjectPanner {
     std::vector<std::size_t> targets;
     std::vector<double> direct, diffuse;
 
-    void calculate(double azimuth, double elevation, double gain) {
+    // libear spreads an extended source over its polar extent; depth renders it
+    // at the distances 1 -/+ depth / 2 and combines the two.
+    void calculate(double azimuth, double elevation, double gain, const AdmExtent& extent = {}) {
         ear::ObjectsTypeMetadata metadata;
         metadata.position = ear::PolarPosition{azimuth, elevation, 1.0};
         metadata.gain = gain;
+        metadata.width = extent.width;
+        metadata.height = extent.height;
+        metadata.depth = extent.depth;
         calculator.calculate(metadata, direct, diffuse);
     }
 
@@ -234,8 +239,8 @@ struct EarRenderer::ObjectPanner {
         return true;
     }
 
-    void gains(double azimuth, double elevation, double gain, Gains& out) {
-        calculate(azimuth, elevation, gain);
+    void gains(double azimuth, double elevation, double gain, Gains& out, const AdmExtent& extent = {}) {
+        calculate(azimuth, elevation, gain, extent);
         for (std::size_t c = 0; c < direct.size(); ++c) {
             if (!(std::abs(direct[c]) <= std::numeric_limits<float>::max()))
                 throw RenderError::numeric_overflow;
@@ -245,16 +250,19 @@ struct EarRenderer::ObjectPanner {
 
     void gains(const AdmPolarState& state, Gains& out) {
         if (state.distance != 1.0) throw RenderError::unsupported_adm_distance;
-        gains(state.azimuth, state.elevation, state.gain, out);
+        gains(state.azimuth, state.elevation, state.gain, out, state.extent);
     }
 
     // BS.2127 section 10 maps the cube surface, max(|x|, |y|, |z|) = 1, to unit
-    // distance. Only the direction reaches the point source panner.
+    // distance and converts the size with the position. Only the direction and
+    // the polar extent reach the panner.
     void gains(const AdmCartesianState& state, Gains& out) {
         if (std::max({std::abs(state.x), std::abs(state.y), std::abs(state.z)}) != 1.0)
             throw RenderError::unsupported_adm_distance;
-        const auto p = ear::conversion::pointCartToPolar({state.x, state.y, state.z});
-        gains(p.azimuth, p.elevation, state.gain, out);
+        const auto& e = state.extent;
+        const auto [p, size] = ear::conversion::extentCartToPolar({state.x, state.y, state.z},
+                                                                  {e.width, e.height, e.depth});
+        gains(p.azimuth, p.elevation, state.gain, out, {size.width, size.height, size.depth});
     }
 
     void gains(const ObjectState& state, Gains& out) {

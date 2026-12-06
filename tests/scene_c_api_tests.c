@@ -307,6 +307,69 @@ static void test_cartesian(void) {
     CHECK(!frame);
 }
 
+/* ADM sizes pass through frame_create and the update view; a view that ends
+   before them cannot describe an extended source. */
+static void test_extent(void) {
+    const char* labels[2] = {"private:unmapped", "M+030"};
+    scene s;
+    build(&s, labels);
+    s.motion.last_extent = (ooa_extent){60, 20, 0.25};
+    ooa_frame* frame = NULL;
+    CHECK(create(&s, &frame) == OOA_OK);
+    ooa_update_view update = INIT(ooa_update_view);
+    CHECK(api.frame_update(frame, 0, &update) == OOA_OK);
+    CHECK(update.first_extent.width == 0 && update.first_extent.depth == 0 && update.last_extent.width == 60 &&
+          update.last_extent.height == 20 && update.last_extent.depth == 0.25);
+    ooa_update_view old = {.struct_size = (uint32_t)offsetof(ooa_update_view, first_extent)};
+    CHECK(api.frame_update(frame, 0, &old) == OOA_ABI_MISMATCH);
+    api.frame_release(frame);
+    build(&s, labels);
+    CHECK(create(&s, &frame) == OOA_OK);
+    CHECK(api.frame_update(frame, 0, &old) == OOA_OK && old.last.position.x == -30);
+    api.frame_release(frame);
+
+    /* A motion structure from before the sizes describes a point source. */
+    build(&s, labels);
+    s.motion.last_extent = (ooa_extent){60, 20, 0};
+    const uint32_t shorter = (uint32_t)offsetof(ooa_motion, first_extent);
+    unsigned char storage[sizeof(ooa_motion)];
+    memcpy(storage, &s.motion, sizeof(storage));
+    memcpy(storage, &shorter, sizeof(shorter));
+    s.elements[2].motions = (ooa_array){storage, 1, shorter};
+    CHECK(create(&s, &frame) == OOA_OK);
+    CHECK(api.frame_update(frame, 0, &update) == OOA_OK && update.last_extent.width == 0);
+    api.frame_release(frame);
+
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        scene point;
+        build(&point, labels);
+        build(&s, labels);
+        s.motion.first_extent = s.motion.last_extent = (ooa_extent){90, 30, 0};
+        float a[2][samples], b[2][samples];
+        CHECK(render_stereo(&point, a) == OOA_OK && render_stereo(&s, b) == OOA_OK);
+        int differs = 0;
+        for (int n = 0; n < samples; ++n) differs |= fabsf(a[0][n] - b[0][n]) > 1e-3f || fabsf(a[1][n] - b[1][n]) > 1e-3f;
+        CHECK(differs);
+    }
+
+    build(&s, labels);
+    s.motion.last_extent.width = 361;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build(&s, labels);
+    s.motion.first_extent.height = -1;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_cartesian(&s, labels);
+    s.motion.last_extent.depth = 1.5; /* Cartesian sizes end at 1. */
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build(&s, labels);
+    s.motion.kind = OOA_PHYSICAL_LINEAR; /* Physical motions have no ADM size. */
+    s.motion.first = s.motion.last = (ooa_endpoint){{0, 1, 0}, 1};
+    s.motion.begin_fraction = s.motion.end_fraction = (ooa_sample_fraction){0, 0};
+    s.motion.last_extent.width = 10;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    CHECK(!frame);
+}
+
 typedef struct {
     uint8_t* data;
     uint64_t size;
@@ -372,6 +435,8 @@ static ooa_frame* rebuild(const ooa_frame* source) {
             motions[used].last = update.last;
             motions[used].begin_fraction = update.begin_fraction;
             motions[used].end_fraction = update.end_fraction;
+            motions[used].first_extent = update.first_extent;
+            motions[used].last_extent = update.last_extent;
             ++used;
         }
         elements[i].motions = (ooa_array){&motions[first], used - first, sizeof(ooa_motion)};
@@ -455,10 +520,12 @@ int main(int argc, char** argv) {
     test_create_and_query();
     test_prefixes_and_refusals();
     test_cartesian();
+    test_extent();
     if (argc == 2 && supported(OOA_CAP_ADM_READ) && supported(OOA_CAP_SCENE_RENDER)) {
         test_rebuilt_adm(argv[1], "programmes.wav", OOA_STEREO, 2);
         test_rebuilt_adm(argv[1], "height-bed.wav", OOA_7_1_2_TOP_SIDE, 10);
         test_rebuilt_adm(argv[1], "cartesian.wav", OOA_5_1, 6);
+        test_rebuilt_adm(argv[1], "extent.wav", OOA_7_1_4, 12);
     }
     return 0;
 }

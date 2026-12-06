@@ -31,11 +31,21 @@ struct SignalPlane {
     std::vector<float> samples;
 };
 
+// ADM object size. Polar: width and height in degrees (0 to 360), depth in
+// distance units. Cartesian: width along x, depth along y, height along z,
+// each 0 to 1. All zero is a point source.
+struct AdmExtent {
+    double width{};
+    double height{};
+    double depth{};
+};
+
 struct AdmPolarState {
     double azimuth{};   // ADM degrees, left positive.
     double elevation{}; // ADM degrees, up positive.
     double distance{1.0};
     double gain{1.0};   // Linear amplitude.
+    AdmExtent extent{};
 };
 
 // ADM Cartesian coordinates as authored: x right, y front, z up, with the
@@ -45,6 +55,7 @@ struct AdmCartesianState {
     double y{1.0};
     double z{};
     double gain{1.0};   // Linear amplitude.
+    AdmExtent extent{};
 };
 
 template <class State>

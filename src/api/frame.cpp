@@ -71,6 +71,8 @@ ooa_status make_adm_direct_speaker(const ooa_element_desc& input, AdmDirectSpeak
 SampleFraction sample_fraction(ooa_sample_fraction f) {
     return {f.numerator, f.denominator ? f.denominator : 1};
 }
+AdmExtent extent(ooa_extent e) { return {e.width, e.height, e.depth}; }
+bool sized(ooa_extent e) { return e.width != 0 || e.height != 0 || e.depth != 0; }
 ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
     if (!input.signal_count || !input.signal_ids)
         return OOA_INVALID_ARGUMENT;
@@ -95,11 +97,12 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
         auto status = each<ooa_motion>(input.motions, OOA_END_FIELD(ooa_motion, last), [&](const auto& m) -> ooa_status {
             const bool fractional = m.begin_fraction.numerator || m.begin_fraction.denominator ||
                                     m.end_fraction.numerator || m.end_fraction.denominator;
+            const bool extended = sized(m.first_extent) || sized(m.last_extent);
             const auto& a = m.first;
             const auto& b = m.last;
             ObjectMotion motion;
             if (m.kind == OOA_PHYSICAL_LINEAR) {
-                if (fractional)
+                if (fractional || extended)
                     return OOA_INVALID_ARGUMENT;
                 motion = PhysicalRamp{m.begin_sample,
                                       m.end_sample,
@@ -108,15 +111,15 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
             } else if (m.kind == OOA_ADM_POLAR) {
                 motion = AdmPolarRamp{m.begin_sample,
                                       m.end_sample,
-                                      {a.position.x, a.position.y, a.position.z, a.gain},
-                                      {b.position.x, b.position.y, b.position.z, b.gain},
+                                      {a.position.x, a.position.y, a.position.z, a.gain, extent(m.first_extent)},
+                                      {b.position.x, b.position.y, b.position.z, b.gain, extent(m.last_extent)},
                                       sample_fraction(m.begin_fraction),
                                       sample_fraction(m.end_fraction)};
             } else if (m.kind == OOA_ADM_CARTESIAN) {
                 motion = AdmCartesianRamp{m.begin_sample,
                                           m.end_sample,
-                                          {a.position.x, a.position.y, a.position.z, a.gain},
-                                          {b.position.x, b.position.y, b.position.z, b.gain},
+                                          {a.position.x, a.position.y, a.position.z, a.gain, extent(m.first_extent)},
+                                          {b.position.x, b.position.y, b.position.z, b.gain, extent(m.last_extent)},
                                           sample_fraction(m.begin_fraction),
                                           sample_fraction(m.end_fraction)};
             } else
@@ -189,6 +192,10 @@ void scene_views(ooa_frame& f) {
                         if constexpr (!std::is_same_v<std::decay_t<decltype(ramp)>, PhysicalRamp>) {
                             update.begin_fraction = {ramp.begin_fraction.numerator, ramp.begin_fraction.denominator};
                             update.end_fraction = {ramp.end_fraction.numerator, ramp.end_fraction.denominator};
+                            const auto& a = ramp.first.extent;
+                            const auto& b = ramp.last.extent;
+                            update.first_extent = {a.width, a.height, a.depth};
+                            update.last_extent = {b.width, b.height, b.depth};
                         }
                         update.begin_sample = ramp.begin_sample;
                         update.end_sample = ramp.end_sample;
@@ -323,7 +330,14 @@ ooa_status OOA_CALL frame_element(const ooa_frame* f, uint32_t i, ooa_element_vi
     return f && i < f->elements.size() ? output(out, f->elements[i].view) : OOA_INVALID_ARGUMENT;
 }
 ooa_status OOA_CALL frame_update(const ooa_frame* f, uint32_t i, ooa_update_view* out) noexcept {
-    return f && i < f->updates.size() ? output(out, f->updates[i].view) : OOA_INVALID_ARGUMENT;
+    if (!f || i >= f->updates.size())
+        return OOA_INVALID_ARGUMENT;
+    const auto& view = f->updates[i].view;
+    // A view that cannot carry the sizes would describe an extended source as a point.
+    if (out && (sized(view.first_extent) || sized(view.last_extent)) &&
+        out->struct_size < OOA_END_FIELD(ooa_update_view, last_extent))
+        return OOA_ABI_MISMATCH;
+    return output(out, view);
 }
 ooa_status OOA_CALL frame_blob(const ooa_frame* f, uint32_t i, ooa_blob_view* out) noexcept {
     return f && i < f->blobs.size() ? output(out, f->blobs[i]) : OOA_INVALID_ARGUMENT;
