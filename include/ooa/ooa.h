@@ -371,17 +371,29 @@ typedef struct { uint64_t numerator, denominator; } ooa_sample_fraction;
    (0 to 360), depth in distance units. ADM_CARTESIAN: width along x, depth
    along y and height along z, each 0 to 1. All zero is a point source. */
 typedef struct { double width, height, depth; } ooa_extent;
+/* ABI 1.5. One ADM zoneExclusion zone. OOA_ADM_POLAR_ZONE bounds elevation
+   and azimuth in degrees, the azimuth range running anticlockwise from
+   min_azimuth to max_azimuth; OOA_ADM_CARTESIAN_ZONE bounds x, y and z of the
+   nominal loudspeaker direction. The other kind's fields are zero. */
+enum { OOA_ADM_POLAR_ZONE, OOA_ADM_CARTESIAN_ZONE };
+typedef struct {
+    uint32_t struct_size, kind;
+    double min_elevation, max_elevation, min_azimuth, max_azimuth;
+    double min_x, max_x, min_y, max_y, min_z, max_z;
+} ooa_adm_zone;
 /* ABI 1.5. ADM object processing of an ADM_POLAR endpoint beyond position,
    gain and size. channel_lock 1 moves the object to the nearest loudspeaker,
    or to the nearest within max_distance when max_distance_known (Cartesian
    distance, loudspeakers at unit distance). divergence (0 to 1) splits it
    into a centre source and two azimuth_range degrees (0 to 180) to either
-   side. All zero means none; a shorter structure lacks the later fields. */
+   side. zones lists the ooa_adm_zone entries of zoneExclusion in authored
+   order. All zero means none; a shorter structure lacks the later fields. */
 typedef struct {
     uint32_t struct_size, channel_lock;
     uint32_t max_distance_known, reserved;
     double max_distance;
     double divergence, azimuth_range;
+    ooa_array zones;
 } ooa_adm_object_params;
 /* ABI 1.5 appends the fractions: an ADM_POLAR or ADM_CARTESIAN endpoint lies
    its fraction (numerator below denominator) before begin_sample or

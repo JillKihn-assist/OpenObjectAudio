@@ -16,7 +16,7 @@ from typing import Optional, Tuple, Union
 from . import (END, F64, I32, I64, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64, Array, ClosedError,
                DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, sized, speaker, unsigned)
 from .scene import (ADM_DIRECT_SPEAKER, ELEMENT_KINDS, UPDATE_KINDS, EndpointStruct, ExtentStruct, FractionStruct,
-                    NativeFrame, ObjectParamsStruct, OptionalDouble, SceneFrame, Vec3)
+                    NativeFrame, ObjectParamsStruct, OptionalDouble, PolarZone, SceneFrame, Vec3, ZoneStruct)
 
 BUFFER_TOO_SMALL = -1
 # Named layouts by the names the CLI uses: (ooa_layout value, channels).
@@ -190,7 +190,7 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                 m.last = EndpointStruct(Vec3(*u.last.position), u.last.gain)
                 m.first_extent, m.last_extent = ExtentStruct(*u.first.extent), ExtentStruct(*u.last.extent)
                 for name, endpoint in (("first_params", u.first), ("last_params", u.last)):
-                    params = _object_params(endpoint)
+                    params = _object_params(endpoint, keep)
                     if params is not None:
                         keep.append(params)
                         setattr(m, name, C.pointer(params))
@@ -231,10 +231,10 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
     return NativeFrame(library, out)
 
 
-def _object_params(endpoint) -> Optional[ObjectParamsStruct]:
+def _object_params(endpoint, keep: list) -> Optional[ObjectParamsStruct]:
     """The C processing parameters of an ADM polar endpoint, or None when it has none."""
     lock = endpoint.channel_lock
-    if lock is None and endpoint.divergence == (0.0, 0.0):
+    if lock is None and endpoint.divergence == (0.0, 0.0) and not endpoint.zone_exclusion:
         return None
     params = ObjectParamsStruct()
     params.struct_size = C.sizeof(ObjectParamsStruct)
@@ -243,6 +243,19 @@ def _object_params(endpoint) -> Optional[ObjectParamsStruct]:
         if lock.max_distance is not None:
             params.max_distance_known, params.max_distance = 1, lock.max_distance
     params.divergence, params.azimuth_range = endpoint.divergence
+    if endpoint.zone_exclusion:
+        zones = (ZoneStruct * len(endpoint.zone_exclusion))()
+        for z, zone in zip(zones, endpoint.zone_exclusion):
+            z.struct_size = C.sizeof(ZoneStruct)
+            if isinstance(zone, PolarZone):
+                z.min_elevation, z.max_elevation, z.min_azimuth, z.max_azimuth = (
+                    zone.min_elevation, zone.max_elevation, zone.min_azimuth, zone.max_azimuth)
+            else:
+                z.kind = 1
+                z.min_x, z.max_x, z.min_y, z.max_y, z.min_z, z.max_z = (
+                    zone.min_x, zone.max_x, zone.min_y, zone.max_y, zone.min_z, zone.max_z)
+        keep.append(zones)
+        params.zones = Array(C.cast(zones, P), len(endpoint.zone_exclusion), C.sizeof(ZoneStruct))
     return params
 
 

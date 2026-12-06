@@ -93,7 +93,11 @@ OOA_LAYOUT(ooa_motion,
 OOA_LAYOUT(ooa_adm_object_params,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(channel_lock), OOA_FIELD_END(max_distance_known),
     OOA_FIELD_END(reserved), OOA_FIELD_END(max_distance), OOA_FIELD_END(divergence),
-    OOA_FIELD_END(azimuth_range))
+    OOA_FIELD_END(azimuth_range), OOA_FIELD_END(zones))
+OOA_LAYOUT(ooa_adm_zone,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(kind), OOA_FIELD_END(min_elevation), OOA_FIELD_END(max_elevation),
+    OOA_FIELD_END(min_azimuth), OOA_FIELD_END(max_azimuth), OOA_FIELD_END(min_x), OOA_FIELD_END(max_x),
+    OOA_FIELD_END(min_y), OOA_FIELD_END(max_y), OOA_FIELD_END(min_z), OOA_FIELD_END(max_z))
 OOA_LAYOUT(ooa_update_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(element_id), OOA_FIELD_END(kind), OOA_FIELD_END(activation), OOA_FIELD_END(begin_sample),

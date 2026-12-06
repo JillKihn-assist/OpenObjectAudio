@@ -1945,6 +1945,17 @@ class AdmFileTests(unittest.TestCase):
         self.run_cli("render", self.work / "divergence.wav", "--target", "5.1", "-o", output)
         self.assertEqual([round(p[0], 6) for p in wave_planes(output)], [0.176777, 0.176777, 0, 0, 0, 0])
 
+    def test_zones_are_reported_and_exclude_loudspeakers(self):
+        frame, = [r for r in self.rows("inspect", self.work / "zones.wav") if r["type"] == "frame"]
+        update, = frame["updates"]
+        self.assertEqual(update["last"]["zone_exclusion"], [
+            {"min_elevation": -10, "max_elevation": 10, "min_azimuth": 20, "max_azimuth": 40},
+            {"min_x": -1, "max_x": 1, "min_y": -1, "max_y": -0.5, "min_z": -1, "max_z": 1}])
+        self.require_renderer()
+        output = self.work / "zones-51.wav"
+        self.run_cli("render", self.work / "zones.wav", "--target", "5.1", "-o", output)
+        self.assertEqual([p[0] for p in wave_planes(output)], [0, 0, 0.25, 0, 0, 0])
+
     def test_failures_report_the_adm_diagnostic_and_leave_no_output(self):
         output = self.work / "refused.wav"
         missing = self.run_cli("inspect", self.work / "programmes.wav", "--programme", "APR_10AA", "-o", output, code=1)

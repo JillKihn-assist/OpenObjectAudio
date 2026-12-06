@@ -452,6 +452,18 @@ class AdmReaderTests(unittest.TestCase):
             block = renderer.process(frame)
         self.assertEqual([round(p[0], 6) for p in block.planes], [0.176777, 0.176777, 0, 0, 0, 0])
 
+    def test_zones_are_kept_as_authored(self):
+        with self.reader("zones.wav") as reader:
+            frame, = list(reader)
+        update, = frame.updates
+        self.assertEqual(update.last.zone_exclusion,
+                         (ooa.scene.PolarZone(-10, 10, 20, 40), ooa.scene.CartesianZone(-1, 1, -1, -0.5, -1, 1)))
+        if not self.library.capabilities()["scene_render"]:
+            return
+        with self.library.renderer("5.1", sample_rate=48000) as renderer:
+            block = renderer.process(frame)
+        self.assertEqual([p[0] for p in block.planes], [0, 0, 0.25, 0, 0, 0])
+
     def test_seek_position_and_lifetime(self):
         reader = self.reader("common-stereo.wav", epoch=3)
         whole, = list(reader)

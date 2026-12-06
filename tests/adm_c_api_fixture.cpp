@@ -239,6 +239,26 @@ constexpr std::string_view channel_lock = R"(<audioFormatExtended version="ITU-R
 </audioChannelFormat>
 </audioFormatExtended>)";
 
+// A source at the front left loudspeaker, which a polar zone excludes, and a
+// Cartesian zone over the rear that excludes nothing near it.
+constexpr std::string_view zones = R"(<audioFormatExtended version="ITU-R_BS.2076-2">
+<audioObject audioObjectID="AO_1001" audioObjectName="Excluded">
+  <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef>
+</audioObject>
+<audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Excluded">
+  <audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef>
+</audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="Excluded">
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000001" rtime="00:00:00.00000" duration="00:00:00.00004S48000">
+    <position coordinate="azimuth">30</position><position coordinate="elevation">0</position>
+    <zoneExclusion>
+      <zone minElevation="-10" maxElevation="10" minAzimuth="20" maxAzimuth="40">Front left</zone>
+      <zone minX="-1" maxX="1" minY="-1" maxY="-0.5" minZ="-1" maxZ="1">Rear</zone>
+    </zoneExclusion>
+  </audioBlockFormat>
+</audioChannelFormat>
+</audioFormatExtended>)";
+
 // A centre source fully diverged over 30 degrees: the 5.1 front pair alone.
 constexpr std::string_view divergence = R"(<audioFormatExtended version="ITU-R_BS.2076-2">
 <audioObject audioObjectID="AO_1001" audioObjectName="Diverged">
@@ -279,6 +299,7 @@ int main(int argc, char** argv) {
         write_bw64(dir / "channel-lock.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), channel_lock, 1,
                    mono);
         write_bw64(dir / "divergence.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), divergence, 1, mono);
+        write_bw64(dir / "zones.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), zones, 1, mono);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

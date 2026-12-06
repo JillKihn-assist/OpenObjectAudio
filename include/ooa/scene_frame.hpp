@@ -53,6 +53,18 @@ struct AdmDivergence {
     double azimuth_range{};
 };
 
+// ADM zoneExclusion zones: loudspeakers whose nominal position lies inside
+// are excluded. A polar zone bounds elevation and azimuth in degrees, the
+// azimuth range running anticlockwise (leftwards) from min to max; a
+// Cartesian zone bounds x, y and z of the nominal direction at unit distance.
+struct AdmPolarZone {
+    double min_elevation{}, max_elevation{}, min_azimuth{}, max_azimuth{};
+};
+struct AdmCartesianZone {
+    double min_x{}, max_x{}, min_y{}, max_y{}, min_z{}, max_z{};
+};
+using AdmZone = std::variant<AdmPolarZone, AdmCartesianZone>;
+
 struct AdmPolarState {
     double azimuth{};   // ADM degrees, left positive.
     double elevation{}; // ADM degrees, up positive.
@@ -61,6 +73,7 @@ struct AdmPolarState {
     AdmExtent extent{};
     std::optional<AdmChannelLock> channel_lock; // Absent when the block does not lock.
     AdmDivergence divergence{};
+    std::vector<AdmZone> zone_exclusion; // Authored order.
 };
 
 // ADM Cartesian coordinates as authored: x right, y front, z up, with the

@@ -683,6 +683,40 @@ static void divergence_file(const char* directory) {
     api.frame_release(frame);
 }
 
+/* Zones as authored; the excluded front left hands its power to the centre. */
+static void zones_file(const char* directory) {
+    source data = load(directory, "zones.wav");
+    const ooa_adm_input input = input_for(&data);
+    ooa_adm_reader* reader = NULL;
+    ooa_frame* frame = NULL;
+    STATUS(api.adm_reader_open(&input, NULL, &reader, NULL), OOA_OK);
+    STATUS(api.adm_reader_read(reader, 4, &frame, NULL), OOA_OK);
+    api.adm_reader_destroy(reader);
+    free(data.bytes);
+    ooa_update_view update = INIT(ooa_update_view);
+    STATUS(api.frame_update(frame, 0, &update), OOA_OK);
+    CHECK(update.last_params && update.last_params->zones.count == 2);
+    const ooa_adm_zone* polar = (const ooa_adm_zone*)update.last_params->zones.data;
+    const ooa_adm_zone* box = (const ooa_adm_zone*)((const unsigned char*)update.last_params->zones.data +
+                                                    update.last_params->zones.stride);
+    CHECK(polar->kind == OOA_ADM_POLAR_ZONE && polar->min_elevation == -10 && polar->max_elevation == 10 &&
+          polar->min_azimuth == 20 && polar->max_azimuth == 40 && polar->max_x == 0);
+    CHECK(box->kind == OOA_ADM_CARTESIAN_ZONE && box->min_x == -1 && box->max_y == -.5 && box->max_z == 1);
+    if (has_feature(OOA_CAP_SCENE_RENDER)) {
+        ooa_renderer* render = renderer(OOA_5_1, 0);
+        float pcm[6][4];
+        float* planes[6];
+        for (uint32_t ch = 0; ch < 6; ++ch) planes[ch] = pcm[ch];
+        const ooa_audio_buffer output = {sizeof(output), 6, 4, planes, NULL};
+        ooa_render_result result = INIT(ooa_render_result);
+        STATUS(api.renderer_process(render, frame, &output, &result), OOA_OK);
+        for (unsigned n = 0; n < 4; ++n)
+            CHECK(fabsf(pcm[2][n] - .25f) <= 1e-6f && pcm[0][n] == 0 && pcm[1][n] == 0);
+        api.renderer_destroy(render);
+    }
+    api.frame_release(frame);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 || (argc == 3 && strcmp(argv[2], "--disabled") == 0));
     STATUS(ooa_get_api(OOA_ABI_MAJOR, 4, sizeof(api), &api), OOA_OK);
@@ -717,5 +751,6 @@ int main(int argc, char** argv) {
     extent_file(argv[1]);
     channel_lock_file(argv[1]);
     divergence_file(argv[1]);
+    zones_file(argv[1]);
     return 0;
 }

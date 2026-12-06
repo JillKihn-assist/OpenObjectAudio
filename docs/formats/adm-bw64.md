@@ -12,7 +12,7 @@
 | XML | 明确的 EBUCore、ituADM 与裸 audioFormatExtended 入口；命名空间与有效字段按所在路径解释，原始 AXML 字节完整保留 |
 | 轨道关联 | UID → AC，以及 UID → AT → AS → AC；实际 PCM 轨号来自 CHNA；允许跨 UID 复用物理轨 |
 | 呈现 | 显式 programme 或默认最小数值 ID；无 programme 时选择根对象；complementary 组默认选择组根 |
-| 点对象 | polar 或 Cartesian 位置，距离不限于 1；width/height/depth 尺寸；polar 块的 channelLock 与 objectDivergence；零 diffuse；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
+| 点对象 | polar 或 Cartesian 位置，距离不限于 1；width/height/depth 尺寸；polar 块的 channelLock、objectDivergence 与 zoneExclusion；零 diffuse；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
 | DirectSpeakers | polar 位置与 bounds，或不带 bounds 的 Cartesian 位置；原序标签、最近 common pack、LFE 频率信息；块内固定路由和增益 |
 
 AXML 按声明的 BS.2076 版本解释已实现字段，省略版本按第 0 版读取。第 0、1 版支持经典 PCM 轨道关联及 Objects 块的线性增益。第 2 版增加对象 gain、mute、positionOffset、AVS、headLocked、块级 headphoneVirtualise、DirectSpeakers 块的 gain 与 importance，以及增益单位和长格式分数时间。直接 UID → AC 关联从第 2 版开始。第 3 版支持分数形式的短 interpolationLength，以及 DirectSpeakers 的显式 cartesian 标志和 jumpPosition。Objects 与 DirectSpeakers 的位置可用 X/Y/Z 描述，坐标本身决定坐标系，显式 cartesian 标志须与之一致。[BS.2076 各版本](https://www.itu.int/rec/R-REC-BS.2076/en)
@@ -71,6 +71,10 @@ polar 块的 `channelLock` 及其 `maxDistance` 进入场景帧（`AdmChannelLoc
 
 polar 块的 `objectDivergence` 值（0…1）与 `azimuthRange`（0…180°）进入场景帧（`AdmDivergence`，C 接口为 `ooa_adm_object_params` 的 `divergence`、`azimuth_range`）。省略 `azimuthRange` 时按声明的 BS.2076 版本取缺省值：第 2 版起为 0°，之前为 45°（BS.2076-2 改变了这一缺省值）。渲染按 [BS.2127](https://www.itu.int/rec/R-REC-BS.2127/en) 在 channelLock 之后、扩展之前把对象分成三个源：原位置的中心源权重 (1 − v)/(v + 1)，两侧源各 v/(v + 1)，在对象自身的坐标系中（正前方指向对象、右方水平）向左右各转 azimuthRange，距离与尺寸不变；三者分别扩展后按权重求功率和。v = 1 时中心源消失，两侧各占一半功率。BS.2127 在 allocentric 面板器中按 positionRange 处理 Cartesian 块的发散，带发散的 Cartesian 块以及 `positionRange` 返回 `unsupported`。
 
+## zoneExclusion
+
+libadm 不解析 `zoneExclusion`，读取器从记录的 XML 属性中按原序取出 polar 块的每个 `zone`：四个 polar 界（minElevation、maxElevation、minAzimuth、maxAzimuth，度）或六个 Cartesian 界（minX…maxZ），二者必居其一，界须为有限数值，否则返回 `invalid`；zone 的文字标签不影响处理，zone 内的其他元素返回 `unsupported`。场景帧中为 `AdmZone`（`AdmPolarZone` 或 `AdmCartesianZone`），C 接口为 `ooa_adm_object_params` 的 `zones`（`ooa_adm_zone` 数组）。渲染按 [BS.2127](https://www.itu.int/rec/R-REC-BS.2127/en) 在发散之后排除扬声器：方向性扬声器的标称位置落在任一区域内（容差 1e−6；polar 的方位范围自 min 逆时针到 max，位于两极的扬声器匹配任何方位；Cartesian 区域比较标称方向在单位距离上的 x、y、z）即被排除，其功率按优先级分给同一组中未被排除的扬声器：先同层（换层时先向上），再不跨越前后，再距离近，再前后距离近，键相同的扬声器平分。没有或全部扬声器被排除时增益不变。BS.2127 在 allocentric 面板器中处理 Cartesian 块的区域，带区域的 Cartesian 块返回 `unsupported`。
+
 ## C11 消费
 
 宿主通过 `find_package(OpenObjectAudio CONFIG REQUIRED)` 链接 `OOA::ooa`。读取器从宿主提供的固定长度 `read_at` 数据源同步读取，打开时选择节目并验证绑定和时间线。每次读取交付拥有型 `ooa_frame`；独立元数据句柄提供节目清单、原始 AXML、TrackUID、物理轨号、CHNA 行及对象和 pack 路径。读取器销毁后，已持有的帧和元数据仍可独立访问。
@@ -100,4 +104,4 @@ polar 块的 `objectDivergence` 值（0…1）与 `azimuthRange`（0…180°）�
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-allocentric 面板器、活动 diffuse、屏幕/zone、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。
+allocentric 面板器、活动 diffuse、屏幕、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。

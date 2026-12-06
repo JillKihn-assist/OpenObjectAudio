@@ -10,7 +10,7 @@ import array
 import ctypes as C
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 from . import (F64, I32, I64, OUT_HEADER, P, U32, U64, Array, Error, FrameInfoStruct, Range, SignalView, Speaker,
                SpeakerStruct, sized, speaker)
@@ -43,9 +43,15 @@ class ExtentStruct(C.Structure):
     _fields_ = [("width", F64), ("height", F64), ("depth", F64)]
 
 
+class ZoneStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("kind", U32)] + [(name, F64) for name in (
+        "min_elevation", "max_elevation", "min_azimuth", "max_azimuth", "min_x", "max_x", "min_y", "max_y", "min_z",
+        "max_z")]
+
+
 class ObjectParamsStruct(C.Structure):
     _fields_ = [("struct_size", U32), ("channel_lock", U32), ("max_distance_known", U32), ("reserved", U32),
-                ("max_distance", F64), ("divergence", F64), ("azimuth_range", F64)]
+                ("max_distance", F64), ("divergence", F64), ("azimuth_range", F64), ("zones", Array)]
 
 
 class ElementView(C.Structure):
@@ -158,6 +164,26 @@ class ChannelLock:
 
 
 @dataclass(frozen=True)
+class PolarZone:
+    """ADM zoneExclusion zone in degrees; the azimuth range runs anticlockwise from min to max."""
+    min_elevation: float
+    max_elevation: float
+    min_azimuth: float
+    max_azimuth: float
+
+
+@dataclass(frozen=True)
+class CartesianZone:
+    """ADM zoneExclusion zone bounding x, y and z of the nominal loudspeaker direction."""
+    min_x: float
+    max_x: float
+    min_y: float
+    max_y: float
+    min_z: float
+    max_z: float
+
+
+@dataclass(frozen=True)
 class Endpoint:
     position: Tuple[float, float, float]  # Physical x, y, z, ADM azimuth, elevation, distance, or ADM X, Y, Z.
     gain: float
@@ -165,6 +191,7 @@ class Endpoint:
     extent: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     channel_lock: Optional[ChannelLock] = None  # ADM polar endpoints only.
     divergence: Tuple[float, float] = (0.0, 0.0)  # ADM polar objectDivergence value and azimuth range.
+    zone_exclusion: Tuple[Union[PolarZone, CartesianZone], ...] = ()  # ADM polar endpoints only.
 
 
 @dataclass(frozen=True)
@@ -254,13 +281,17 @@ def _fraction(f: FractionStruct) -> Fraction:
 
 def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None, params=None) -> Endpoint:
     size = (extent.width, extent.height, extent.depth) if extent is not None else (0.0, 0.0, 0.0)
-    lock, divergence = None, (0.0, 0.0)
+    lock, divergence, zones = None, (0.0, 0.0), []
     if params:
         p = params.contents
         if p.channel_lock:
             lock = ChannelLock(p.max_distance if p.max_distance_known else None)
         divergence = (p.divergence, p.azimuth_range)
-    return Endpoint((e.position.x, e.position.y, e.position.z), e.gain, size, lock, divergence)
+        for i in range(p.zones.count):
+            z = ZoneStruct.from_address(p.zones.data + i * p.zones.stride)
+            zones.append(PolarZone(z.min_elevation, z.max_elevation, z.min_azimuth, z.max_azimuth) if z.kind == 0
+                         else CartesianZone(z.min_x, z.max_x, z.min_y, z.max_y, z.min_z, z.max_z))
+    return Endpoint((e.position.x, e.position.y, e.position.z), e.gain, size, lock, divergence, tuple(zones))
 
 
 def copy_frame(library, frame) -> SceneFrame:

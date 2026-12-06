@@ -10,6 +10,9 @@ class AudioChannelFormat;
 
 namespace ooa::adm_detail {
 
+// A finite xs:double-like value with optional surrounding whitespace, or nothing.
+std::optional<double> xml_number(std::string_view value);
+
 enum class BindingErrorKind {
     missing_programme,
     invalid,
