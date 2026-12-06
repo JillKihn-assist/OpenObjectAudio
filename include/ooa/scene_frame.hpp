@@ -103,7 +103,7 @@ struct DirectSpeakers {
 // One ADM DirectSpeakers channel with constant metadata over the frame.
 struct AdmDirectSpeaker {
     SignalId signal{};
-    // Authored polar position, or the BS.2127 conversion of cartesian.
+    // Authored polar position; not used when cartesian is present.
     PolarPosition position{};
     // Present when the block is Cartesian: its X/Y/Z as authored.
     std::optional<CartesianPosition> cartesian;
