@@ -73,6 +73,36 @@ class IamfTests(unittest.TestCase):
         self.assertEqual([e.element_id for e in bed[0].native().elements], [20])
         self.assertNotEqual(bed[0].copy().signal_ids, frames[0].copy().signal_ids)
 
+    def test_scene_copies_carry_paths_and_gains(self):
+        frames = self.decode(full.read_bytes())
+        scenes = [f.scene() for f in frames]
+        self.assertEqual([len(s.elements[0].iamf_gains) for s in scenes], [0, 1, 1, 2])
+        # Unit 1: the element gain falls linearly from 0 to -6 dB over the unit.
+        (subblock,), = scenes[1].elements[0].iamf_gains
+        self.assertEqual((subblock.begin_sample, subblock.end_sample, subblock.gain_db.shape, subblock.gain_db.start,
+                          subblock.gain_db.end), (block, 2 * block, "linear", 0, -6))
+        # Unit 2: the position steps to +30 degrees, then moves along the great circle to -30.
+        held, moving = [u for u in scenes[2].updates if u.element_id == scenes[2].elements[0].id]
+        self.assertEqual((held.kind, held.iamf_position.coordinates, held.iamf_position.values[0].shape),
+                         ("iamf_motion", "polar", "step"))
+        self.assertEqual((moving.begin_sample, moving.end_sample, moving.iamf_position.values[0].shape,
+                          moving.first.position, moving.last.position), (2 * block + 1, 3 * block, "linear",
+                                                                         (30, 0, 1), (-30, 0, 1)))
+        # Unit 3: the output mix gain enters as a track of its own.
+        self.assertEqual([t[0].gain_db.start for t in scenes[3].elements[0].iamf_gains], [-6, -6])
+        if not self.library.capabilities()["scene_render"]:
+            return
+        # The copies, recreated through frame_create, render with their gains: at +30 degrees in unit 1
+        # the left speaker carries the signal falling linearly in dB, at -30 degrees in unit 3 the right
+        # speaker carries it 12 dB down.
+        with self.library.renderer("5.1", sample_rate=48000) as renderer:
+            out = [renderer.process(scene) for scene in scenes]
+        for n in range(0, block, 37):
+            x1, x3 = scenes[1].planes[0][n], scenes[3].planes[0][n]
+            self.assertAlmostEqual(out[1].planes[0][n], x1 * 10 ** (-6 * n / block / 20), delta=1e-6)
+            self.assertAlmostEqual(out[3].planes[1][n], x3 * 10 ** (-12 / 20), delta=1e-6)
+            self.assertEqual((out[1].planes[1][n], out[3].planes[0][n]), (0, 0))
+
     def test_rendering_matches_the_c_consumer(self):
         for presentation, target in ((0, "5.1"), (0, "binaural"), (200, "5.1")):
             with self.subTest(presentation=presentation, target=target):

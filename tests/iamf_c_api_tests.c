@@ -247,10 +247,8 @@ static void check_selected_frames(frame_list list, fixture input, uint64_t epoch
         if (selected == 0) {
             CHECK(element.element_id == 0 && element.type == OOA_IAMF_OBJECT && element.signal_count == 1);
             CHECK(element.position_known && !element.loudspeaker_layout_known);
-            if (source_unit + u == 0)
-                CHECK(info.scene_bound && native.binding_status == OOA_OK);
-            else
-                CHECK(!info.scene_bound && native.binding_status == OOA_UNSUPPORTED);
+            /* Animated gains, the move along the great circle and the output gain all bind. */
+            CHECK(info.scene_bound && native.binding_status == OOA_OK);
         } else {
             CHECK(element.element_id == 20 && element.type == OOA_IAMF_CHANNEL && element.signal_count == 2);
             CHECK(!element.position_known && element.loudspeaker_layout_known && element.loudspeaker_layout == 1);

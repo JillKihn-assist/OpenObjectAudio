@@ -273,6 +273,7 @@ struct EarRenderer::ObjectPanner {
     }
     std::vector<Loudspeaker> loudspeakers; // In channel lock priority order.
     std::vector<double> power, moved;
+    std::vector<float> scaled; // An object's signal with its IAMF gains.
     // Directional loudspeakers at their nominal positions, in channel order, and
     // for each the groups of others to take its power when it is excluded.
     struct Nominal {
@@ -588,9 +589,39 @@ struct EarRenderer::ObjectPanner {
         }
     }
 
+    // IAMF positions take the panning of their polar or Cartesian position at
+    // the sample, as ADM point sources without other processing.
+    void gains(const IamfPositionRamp& ramp, std::int64_t sample, Gains& out) {
+        const auto p = iamf_position_at(ramp, sample);
+        if (ramp.coordinates == IamfCoordinates::polar)
+            gains(AdmPolarState{p[0], p[1], p[2]}, out);
+        else
+            gains(AdmCartesianState{p[0], p[1], p[2]}, out);
+    }
+
+    // A moving position pans at every sample until its subblock ends; a held
+    // one, or the end it reaches, pans once.
+    void render(const IamfPositionRamp& ramp, const float* input, ObjectBuffer& out,
+                std::int64_t origin, std::int64_t sample, std::int64_t stop) {
+        Gains values(targets.size());
+        if (ramp.values[0].shape != IamfCurveShape::step) {
+            for (; sample < std::min(stop, ramp.end_sample); ++sample) {
+                gains(ramp, sample, values);
+                const auto offset = static_cast<std::size_t>(sample - origin);
+                for (std::size_t c = 0; c < values.size(); ++c)
+                    out.planes[c][offset] = input[offset] * values[c];
+            }
+        }
+        if (sample < stop) {
+            gains(ramp, std::max(sample, ramp.end_sample), values);
+            out.apply(input, sample - origin, stop - sample, values, values);
+        }
+    }
+
     static bool diffuse_motion(const ObjectMotion& motion) {
         return std::visit([](const auto& ramp) {
-            if constexpr (std::is_same_v<std::decay_t<decltype(ramp)>, PhysicalRamp>)
+            using Ramp = std::decay_t<decltype(ramp)>;
+            if constexpr (std::is_same_v<Ramp, PhysicalRamp> || std::is_same_v<Ramp, IamfPositionRamp>)
                 return false;
             else
                 return ramp.first.diffuse > 0.0 || ramp.last.diffuse > 0.0;
@@ -599,25 +630,37 @@ struct EarRenderer::ObjectPanner {
 
     // The direct part mixes into out, the diffuse part into the diffuse bus,
     // which only a decorrelating renderer has.
+    // The object's signal scaled by its IAMF gains, or the plane itself.
+    const float* input_of(const MonoObject& object, const SceneFrame& frame, const FrameInfo& info) {
+        const auto* samples = frame.plane(object.signal)->samples.data();
+        if (object.iamf_gains.empty()) return samples;
+        scaled.resize(info.sample_count);
+        for (std::uint32_t n = 0; n < info.sample_count; ++n) {
+            double db = 0.0;
+            for (const auto& track : object.iamf_gains) db += iamf_gain_db_at(track, info.start_sample + n);
+            scaled[n] = static_cast<float>(double(samples[n]) * std::pow(10.0, db / 20.0));
+        }
+        return scaled.data();
+    }
+
     void render(const MonoObject& object, const SceneFrame& frame, ObjectBuffer& buffer, RenderedAudio& out,
                 Planes* diffuse_bus) {
         part = Part::direct;
-        render_part(object, frame, buffer, out);
+        const auto* input = input_of(object, frame, out.info);
+        render_part(object, input, buffer, out);
         for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], out.planes[targets[c]]);
         if (!diffuse_motion(object.initial) &&
             std::none_of(object.updates.begin(), object.updates.end(), diffuse_motion))
             return;
         if (!diffuse_bus) throw RenderError::diffuse_without_decorrelation;
         part = Part::diffuse;
-        render_part(object, frame, buffer, out);
+        render_part(object, input, buffer, out);
         part = Part::direct;
         for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], (*diffuse_bus)[targets[c]]);
     }
 
-    void render_part(const MonoObject& object, const SceneFrame& frame, ObjectBuffer& buffer,
-                     const RenderedAudio& out) {
+    void render_part(const MonoObject& object, const float* input, ObjectBuffer& buffer, const RenderedAudio& out) {
         const auto origin = out.info.start_sample;
-        const auto* input = frame.plane(object.signal)->samples.data();
         const ObjectMotion* active = &object.initial;
         auto begin = origin;
         auto render_until = [&](std::int64_t stop) {

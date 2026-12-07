@@ -13,6 +13,9 @@ struct HostElement {
     std::vector<uint64_t> signals;
     std::vector<ooa_speaker> speakers;
     std::vector<const char*> adm_labels;
+    // IAMF gain tracks; each points at its own subblocks.
+    std::vector<ooa_iamf_gain_track> gain_tracks;
+    std::vector<std::vector<ooa_iamf_gain_subblock>> gain_subblocks;
 };
 struct HostUpdate {
     ooa_update_view view{};
@@ -22,6 +25,7 @@ struct HostUpdate {
     std::vector<ooa_adm_zone> first_zones, last_zones;
     // Reference screens of screen-related endpoints, at stable addresses.
     std::shared_ptr<const ooa_adm_screen> first_screen, last_screen;
+    std::optional<ooa_iamf_position> iamf_position; // IAMF_MOTION; frame_update points the view at it.
 };
 struct HostControl {
     ooa_control_view view{};

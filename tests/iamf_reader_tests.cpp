@@ -206,7 +206,7 @@ void test_zero_element_and_parameter_ids() {
         CHECK(ids.size() == 3 && !ids.contains(0));
         const auto& object = std::get<MonoObject>(data.elements[0].content);
         CHECK(data.elements[0].id == iamf_element_id(0, 0) && object.signal == iamf_signal_id(0, 0) &&
-              std::get<AdmPolarRamp>(object.initial).first.azimuth == 30 + 10.0 * double(f.unit));
+              std::get<IamfPositionRamp>(object.initial).values[0].start == 30 + 10.0 * double(f.unit));
     }
     CHECK(signals.size() == 4 && !signals.contains(0));
 }
@@ -229,10 +229,25 @@ void test_parameter_times_and_scene_binding() {
         CHECK(move.values[0][0].start == 30 + 10.0 * u && move.values[0][0].end == -60.0 - u &&
               move.values[0][1].end == 15 && std::abs(move.values[0][2].end - 100 / 127.0) < 1e-6);
         CHECK(e.mix_gain.defaulted && e.mix_gain.id == object_gain_id);
-        // A moving position follows the great circle; the scene model cannot
-        // carry that, so the frame keeps its parameters and states why.
-        CHECK(!result[u].scene && result[u].binding_error && result[u].binding_error->element_id == object_element_id &&
-              result[u].binding_error->message.find("great circle") != std::string::npos);
+        // Each object takes one IAMF position ramp per subblock, with the
+        // subblock's own times: the step, then the move along the great circle.
+        const auto& scene = result[u].scene;
+        CHECK(scene && !result[u].binding_error);
+        const auto& object = std::get<MonoObject>(scene->data().elements[1].content);
+        CHECK(object.signal == iamf_signal_id(object_element_id, 1) && object.updates.size() == 1 &&
+              object.iamf_gains.empty());
+        const auto& held = std::get<IamfPositionRamp>(object.initial);
+        const auto& moving = std::get<IamfPositionRamp>(object.updates[0]);
+        CHECK(held.coordinates == IamfCoordinates::polar && held.begin_sample == start &&
+              held.end_sample == start + frame / 2 && held.values[0].shape == IamfCurveShape::step &&
+              held.values[0].start == -(30 + 10.0 * u));
+        CHECK(moving.begin_sample == start + frame / 2 && moving.end_sample == start + frame &&
+              moving.values[0].shape == IamfCurveShape::linear && moving.values[0].start == -(30 + 10.0 * u) &&
+              moving.values[0].end == 60.0 + u && moving.values[1].end == 15 &&
+              std::abs(moving.values[2].end - 100 / 127.0) < 1e-6);
+        // Halfway along, the direction lies on the great circle, not between the azimuths.
+        const auto halfway = iamf_position_at(moving, start + 3 * frame / 4);
+        CHECK(std::abs(halfway[2] - (1 + 100 / 127.0) / 2) < 1e-6 && halfway[1] > 7.5);
     }
     // Held positions bind: each object starts at the step position, then steps to the target.
     const auto held = decode(stream({.second_animation = 0}));
@@ -244,13 +259,13 @@ void test_parameter_times_and_scene_binding() {
         const auto& object = std::get<MonoObject>(data.elements[0].content);
         CHECK(data.elements[0].id == iamf_element_id(object_element_id, 0) &&
               object.signal == iamf_signal_id(object_element_id, 0));
-        const auto& initial = std::get<AdmPolarRamp>(object.initial);
-        CHECK(initial.begin_sample == std::int64_t(u) * frame && initial.end_sample == initial.begin_sample &&
-              initial.first.azimuth == 30 + 10.0 * u && initial.first.gain == 1);
+        const auto& initial = std::get<IamfPositionRamp>(object.initial);
+        CHECK(initial.begin_sample == std::int64_t(u) * frame && initial.values[0].start == 30 + 10.0 * u &&
+              initial.values[0].shape == IamfCurveShape::step);
         CHECK(object.updates.size() == 1);
-        const auto& update = std::get<AdmPolarRamp>(object.updates[0]);
-        CHECK(update.begin_sample == std::int64_t(u) * frame + frame / 2 && update.end_sample == update.begin_sample &&
-              update.last.azimuth == -60.0 - u && update.last.elevation == 15);
+        const auto& update = std::get<IamfPositionRamp>(object.updates[0]);
+        CHECK(update.begin_sample == std::int64_t(u) * frame + frame / 2 && update.values[0].start == -60.0 - u &&
+              update.values[1].start == 15 && update.values[0].shape == IamfCurveShape::step);
         const auto& bed = std::get<DirectSpeakers>(data.elements[2].content);
         CHECK(bed.layout.size() == 2 && bed.layout[0].role == SpeakerRole::front_left &&
               bed.signals[1] == iamf_signal_id(bed_element_id, 1));
@@ -258,18 +273,23 @@ void test_parameter_times_and_scene_binding() {
     // Moving the boundary between the subblocks moves the update.
     const auto shifted = decode(stream({.first_subblock = frame / 4, .second_animation = 0}));
     const auto& object = std::get<MonoObject>(shifted[1].scene->data().elements[0].content);
-    CHECK(std::get<AdmPolarRamp>(object.updates[0]).begin_sample == frame + frame / 4);
-    // A constant element gain enters each object's gain once.
+    CHECK(std::get<IamfPositionRamp>(object.updates[0]).begin_sample == frame + frame / 4);
+    // A constant element gain enters each object once, as a track in dB.
     const auto quieter = decode(stream({.object_gain_q78 = -6 * 256, .second_animation = 0}));
     const auto& gained = std::get<MonoObject>(quieter[0].scene->data().elements[0].content);
-    CHECK(std::abs(std::get<AdmPolarRamp>(gained.initial).first.gain - std::pow(10.0, -6.0 / 20)) < 1e-12);
-    // An animated element gain is delivered but not bound.
+    CHECK(gained.iamf_gains.size() == 1 && gained.iamf_gains[0].size() == 1 &&
+          gained.iamf_gains[0][0].gain_db.shape == IamfCurveShape::step && gained.iamf_gains[0][0].gain_db.start == -6);
+    CHECK(iamf_gain_db_at(gained.iamf_gains[0], frame - 1) == -6);
+    // An animated element gain binds as its subblock: 0 dB to -12 dB over the unit.
     const auto animated = decode(stream({.object_gain_block = GainSubblock{frame, 1, 0, -12 * 256}, .second_animation = 0}));
-    CHECK(!animated[0].scene && animated[0].binding_error &&
-          animated[0].binding_error->element_id == object_element_id);
+    CHECK(animated[0].scene && !animated[0].binding_error);
     const auto& gain = element(animated[0], object_element_id).mix_gain;
     CHECK(!gain.defaulted && gain.subblocks.size() == 1 && gain.subblocks[0].animation == IamfAnimation::linear &&
           gain.subblocks[0].values[0][0].end == -12);
+    const auto& ramped = std::get<MonoObject>(animated[0].scene->data().elements[0].content);
+    CHECK(ramped.iamf_gains.size() == 1 && ramped.iamf_gains[0][0].gain_db.shape == IamfCurveShape::linear &&
+          ramped.iamf_gains[0][0].begin_sample == 0 && ramped.iamf_gains[0][0].end_sample == frame);
+    CHECK(iamf_gain_db_at(ramped.iamf_gains[0], frame / 2) == -6);
     CHECK(element(animated[0], object_element_id).planes[0].samples == element(result[0], object_element_id).planes[0].samples);
 }
 
@@ -304,8 +324,8 @@ void test_parameter_clock_conversion() {
     for (unsigned u = 0; u < frames; ++u) {
         const auto& object = std::get<MonoObject>(held[u].scene->data().elements[0].content);
         CHECK(object.updates.size() == 1);
-        const auto& update = std::get<AdmPolarRamp>(object.updates[0]);
-        CHECK(update.begin_sample == std::int64_t(u) * frame + 1 && update.last.azimuth == -30);
+        const auto& update = std::get<IamfPositionRamp>(object.updates[0]);
+        CHECK(update.begin_sample == std::int64_t(u) * frame + 1 && update.values[0].start == -30);
     }
 }
 

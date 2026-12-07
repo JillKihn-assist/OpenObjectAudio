@@ -102,6 +102,41 @@ ooa_status make_adm_direct_speaker(const ooa_element_desc& input, AdmDirectSpeak
     }
     return OOA_OK;
 }
+// IAMF curves as a host describes them; SceneFrame::create checks shapes, ranges and times.
+ooa_status iamf_curve(const ooa_iamf_curve& c, IamfCurve& out) {
+    if (c.shape > OOA_IAMF_BEZIER || c.reserved)
+        return OOA_INVALID_ARGUMENT;
+    out = {IamfCurveShape(c.shape), c.start, c.end, c.control, c.control_sample};
+    return OOA_OK;
+}
+ooa_status iamf_position(const ooa_iamf_position* input, int64_t begin, int64_t end, IamfPositionRamp& out) {
+    ooa_iamf_position p{};
+    if (auto status = host::input(input, p, OOA_END_FIELD(ooa_iamf_position, values)); status != OOA_OK)
+        return status;
+    if (p.coordinates != OOA_IAMF_POLAR && p.coordinates != OOA_IAMF_CARTESIAN)
+        return OOA_INVALID_ARGUMENT;
+    out = {begin, end, p.coordinates == OOA_IAMF_POLAR ? IamfCoordinates::polar : IamfCoordinates::cartesian, {}};
+    for (int c = 0; c < 3; ++c)
+        if (auto status = iamf_curve(p.values[c], out.values[c]); status != OOA_OK)
+            return status;
+    return OOA_OK;
+}
+ooa_status iamf_gains(ooa_array input, std::vector<IamfGainTrack>& out) {
+    return each<ooa_iamf_gain_track>(input, OOA_END_FIELD(ooa_iamf_gain_track, subblocks), [&](const auto& t) -> ooa_status {
+        if (t.reserved)
+            return OOA_INVALID_ARGUMENT;
+        auto& track = out.emplace_back();
+        return each<ooa_iamf_gain_subblock>(
+            t.subblocks, OOA_END_FIELD(ooa_iamf_gain_subblock, gain_db), [&](const auto& s) -> ooa_status {
+                if (s.reserved)
+                    return OOA_INVALID_ARGUMENT;
+                auto& subblock = track.emplace_back();
+                subblock.begin_sample = s.begin_sample;
+                subblock.end_sample = s.end_sample;
+                return iamf_curve(s.gain_db, subblock.gain_db);
+            });
+    });
+}
 AdmExtent extent(ooa_extent e) { return {e.width, e.height, e.depth}; }
 bool sized(ooa_extent e) { return e.width != 0 || e.height != 0 || e.depth != 0; }
 // Reads an endpoint's optional ADM processing parameters into the state.
@@ -220,6 +255,8 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
     if (!input.signal_count || !input.signal_ids)
         return OOA_INVALID_ARGUMENT;
     SceneElement el{ElementId(input.element_id)};
+    if (input.kind != OOA_OBJECT && input.iamf_gains.count)
+        return OOA_INVALID_ARGUMENT;
     if (input.kind == OOA_DIRECT_SPEAKERS) {
         if (input.signal_count != input.speakers.count || input.motions.count || input.surround_side_pair > 1)
             return OOA_INVALID_ARGUMENT;
@@ -266,6 +303,15 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
                 ramp.first.diffuse = m.first_diffuse;
                 ramp.last.diffuse = m.last_diffuse;
                 motion = std::move(ramp);
+            } else if (m.kind == OOA_IAMF_MOTION) {
+                if (fractional || extended || parameterised || diffuse)
+                    return OOA_INVALID_ARGUMENT;
+                if (m.struct_size < OOA_END_FIELD(ooa_motion, iamf_position))
+                    return OOA_ABI_MISMATCH;
+                IamfPositionRamp ramp;
+                if (auto st = iamf_position(m.iamf_position, m.begin_sample, m.end_sample, ramp); st != OOA_OK)
+                    return st;
+                motion = ramp;
             } else if (m.kind == OOA_ADM_CARTESIAN) {
                 // BS.2127 processes these parameters for Cartesian blocks in the
                 // allocentric panner, which this renderer does not have.
@@ -290,6 +336,8 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
         });
         if (status != OOA_OK)
             return status;
+        if (auto st = iamf_gains(input.iamf_gains, object.iamf_gains); st != OOA_OK)
+            return st;
         el.content = std::move(object);
     } else if (input.kind == OOA_ADM_DIRECT_SPEAKER) {
         AdmDirectSpeaker speaker;
@@ -309,6 +357,10 @@ ooa_endpoint endpoint(const AdmCartesianState& s) { return {{s.x, s.y, s.z}, s.g
 uint32_t motion_kind(const PhysicalRamp&) { return OOA_PHYSICAL_LINEAR; }
 uint32_t motion_kind(const AdmPolarRamp&) { return OOA_ADM_POLAR; }
 uint32_t motion_kind(const AdmCartesianRamp&) { return OOA_ADM_CARTESIAN; }
+uint32_t motion_kind(const IamfPositionRamp&) { return OOA_IAMF_MOTION; }
+ooa_iamf_curve curve_view(const IamfCurve& c) {
+    return {uint32_t(c.shape), 0, c.start, c.end, c.control, c.control_sample};
+}
 
 void scene_views(ooa_frame& f) {
     for (const auto& p : f.scene->data().planes) {
@@ -338,6 +390,12 @@ void scene_views(ooa_frame& f) {
             const auto& obj = std::get<MonoObject>(el.content);
             out.view.kind = OOA_OBJECT;
             out.signals.push_back(uint64_t(obj.signal));
+            for (const auto& track : obj.iamf_gains) {
+                auto& subblocks = out.gain_subblocks.emplace_back();
+                for (const auto& s : track)
+                    subblocks.push_back({sizeof(ooa_iamf_gain_subblock), 0, s.begin_sample, s.end_sample,
+                                         curve_view(s.gain_db)});
+            }
             const auto add = [&](const ObjectMotion& m, uint32_t activation) {
                 auto& host_update = f.updates.emplace_back();
                 auto& update = host_update.view;
@@ -346,31 +404,46 @@ void scene_views(ooa_frame& f) {
                 update.absolute_time_known = 1;
                 std::visit(
                     [&](const auto& ramp) {
+                        using Ramp = std::decay_t<decltype(ramp)>;
                         update.kind = motion_kind(ramp);
-                        if constexpr (!std::is_same_v<std::decay_t<decltype(ramp)>, PhysicalRamp>) {
-                            update.begin_fraction = {ramp.begin_fraction.numerator, ramp.begin_fraction.denominator};
-                            update.end_fraction = {ramp.end_fraction.numerator, ramp.end_fraction.denominator};
-                            const auto& a = ramp.first.extent;
-                            const auto& b = ramp.last.extent;
-                            update.first_extent = {a.width, a.height, a.depth};
-                            update.last_extent = {b.width, b.height, b.depth};
-                            update.first_diffuse = ramp.first.diffuse;
-                            update.last_diffuse = ramp.last.diffuse;
-                        }
-                        if constexpr (std::is_same_v<std::decay_t<decltype(ramp)>, AdmPolarRamp>) {
-                            host_update.first_zones = zone_views(ramp.first);
-                            host_update.last_zones = zone_views(ramp.last);
-                            host_update.first_screen = screen_view(ramp.first);
-                            host_update.last_screen = screen_view(ramp.last);
-                            host_update.first_params = object_params(ramp.first, host_update.first_zones,
-                                                                     host_update.first_screen.get());
-                            host_update.last_params = object_params(ramp.last, host_update.last_zones,
-                                                                    host_update.last_screen.get());
-                        }
                         update.begin_sample = ramp.begin_sample;
                         update.end_sample = ramp.end_sample;
-                        update.first = endpoint(ramp.first);
-                        update.last = endpoint(ramp.last);
+                        if constexpr (std::is_same_v<Ramp, IamfPositionRamp>) {
+                            ooa_iamf_position p{sizeof(ooa_iamf_position),
+                                                ramp.coordinates == IamfCoordinates::polar ? uint32_t(OOA_IAMF_POLAR)
+                                                                                           : uint32_t(OOA_IAMF_CARTESIAN),
+                                                {}};
+                            for (int c = 0; c < 3; ++c)
+                                p.values[c] = curve_view(ramp.values[c]);
+                            host_update.iamf_position = p;
+                            const auto& v = ramp.values;
+                            update.first = {{v[0].start, v[1].start, v[2].start}, 1.0};
+                            update.last = {{v[0].end, v[1].end, v[2].end}, 1.0};
+                        } else {
+                            if constexpr (!std::is_same_v<Ramp, PhysicalRamp>) {
+                                update.begin_fraction = {ramp.begin_fraction.numerator,
+                                                         ramp.begin_fraction.denominator};
+                                update.end_fraction = {ramp.end_fraction.numerator, ramp.end_fraction.denominator};
+                                const auto& a = ramp.first.extent;
+                                const auto& b = ramp.last.extent;
+                                update.first_extent = {a.width, a.height, a.depth};
+                                update.last_extent = {b.width, b.height, b.depth};
+                                update.first_diffuse = ramp.first.diffuse;
+                                update.last_diffuse = ramp.last.diffuse;
+                            }
+                            if constexpr (std::is_same_v<Ramp, AdmPolarRamp>) {
+                                host_update.first_zones = zone_views(ramp.first);
+                                host_update.last_zones = zone_views(ramp.last);
+                                host_update.first_screen = screen_view(ramp.first);
+                                host_update.last_screen = screen_view(ramp.last);
+                                host_update.first_params = object_params(ramp.first, host_update.first_zones,
+                                                                         host_update.first_screen.get());
+                                host_update.last_params = object_params(ramp.last, host_update.last_zones,
+                                                                        host_update.last_screen.get());
+                            }
+                            update.first = endpoint(ramp.first);
+                            update.last = endpoint(ramp.last);
+                        }
                     },
                     m);
             };
@@ -408,6 +481,10 @@ void build_views(ooa_frame& frame) {
         e.view.signal_ids = e.signals.data();
         e.view.signal_count = e.signals.size();
         e.view.speakers = array(e.speakers);
+        e.gain_tracks.clear();
+        for (const auto& subblocks : e.gain_subblocks)
+            e.gain_tracks.push_back({sizeof(ooa_iamf_gain_track), 0, array(subblocks)});
+        e.view.iamf_gains = array(e.gain_tracks);
     }
     if (!frame.bound)
         std::stable_sort(frame.updates.begin(), frame.updates.end(), [](const auto& lhs, const auto& rhs) {
@@ -497,7 +574,13 @@ ooa_status OOA_CALL frame_signal(const ooa_frame* f, uint32_t i, ooa_signal_view
     return f && i < f->signals.size() ? output(out, f->signals[i]) : OOA_INVALID_ARGUMENT;
 }
 ooa_status OOA_CALL frame_element(const ooa_frame* f, uint32_t i, ooa_element_view* out) noexcept {
-    return f && i < f->elements.size() ? output(out, f->elements[i].view) : OOA_INVALID_ARGUMENT;
+    if (!f || i >= f->elements.size())
+        return OOA_INVALID_ARGUMENT;
+    // A view without the gains would describe a gained object as unity.
+    const auto& view = f->elements[i].view;
+    if (out && view.iamf_gains.count && out->struct_size < OOA_END_FIELD(ooa_element_view, iamf_gains))
+        return OOA_ABI_MISMATCH;
+    return output(out, view);
 }
 ooa_status OOA_CALL frame_update(const ooa_frame* f, uint32_t i, ooa_update_view* out) noexcept {
     if (!f || i >= f->updates.size())
@@ -515,8 +598,11 @@ ooa_status OOA_CALL frame_update(const ooa_frame* f, uint32_t i, ooa_update_view
     if (out && (view.first_diffuse != 0 || view.last_diffuse != 0) &&
         out->struct_size < OOA_END_FIELD(ooa_update_view, last_diffuse))
         return OOA_ABI_MISMATCH;
+    if (out && update.iamf_position && out->struct_size < OOA_END_FIELD(ooa_update_view, iamf_position))
+        return OOA_ABI_MISMATCH;
     view.first_params = update.first_params ? &*update.first_params : nullptr;
     view.last_params = update.last_params ? &*update.last_params : nullptr;
+    view.iamf_position = update.iamf_position ? &*update.iamf_position : nullptr;
     return output(out, view);
 }
 ooa_status OOA_CALL frame_blob(const ooa_frame* f, uint32_t i, ooa_blob_view* out) noexcept {

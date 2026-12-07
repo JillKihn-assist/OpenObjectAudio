@@ -84,12 +84,20 @@ OOA_LAYOUT(ooa_element_view,
     OOA_FIELD_END(element_id), OOA_FIELD_END(kind), OOA_FIELD_END(surround_side_pair), OOA_FIELD_END(signal_ids),
     OOA_FIELD_END(signal_count), OOA_FIELD_END(speakers), OOA_FIELD_END(bed_instance), OOA_FIELD_END(bed_role),
     OOA_FIELD_END(isf_format), OOA_FIELD_END(isf_ring), OOA_FIELD_END(isf_number), OOA_FIELD_END(dynamic_ordinal),
-    OOA_FIELD_END(lfe_bypass), OOA_FIELD_END(joc_row))
+    OOA_FIELD_END(lfe_bypass), OOA_FIELD_END(joc_row), OOA_FIELD_END(iamf_gains))
 OOA_LAYOUT(ooa_motion,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(kind), OOA_FIELD_END(begin_sample), OOA_FIELD_END(end_sample),
     OOA_FIELD_END(first), OOA_FIELD_END(last), OOA_FIELD_END(begin_fraction), OOA_FIELD_END(end_fraction),
     OOA_FIELD_END(first_extent), OOA_FIELD_END(last_extent), OOA_FIELD_END(first_params),
-    OOA_FIELD_END(last_params), OOA_FIELD_END(first_diffuse), OOA_FIELD_END(last_diffuse))
+    OOA_FIELD_END(last_params), OOA_FIELD_END(first_diffuse), OOA_FIELD_END(last_diffuse),
+    OOA_FIELD_END(iamf_position))
+OOA_LAYOUT(ooa_iamf_position,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(coordinates), OOA_FIELD_END(values))
+OOA_LAYOUT(ooa_iamf_gain_subblock,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(reserved), OOA_FIELD_END(begin_sample), OOA_FIELD_END(end_sample),
+    OOA_FIELD_END(gain_db))
+OOA_LAYOUT(ooa_iamf_gain_track,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(reserved), OOA_FIELD_END(subblocks))
 OOA_LAYOUT(ooa_adm_object_params,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(channel_lock), OOA_FIELD_END(max_distance_known),
     OOA_FIELD_END(reserved), OOA_FIELD_END(max_distance), OOA_FIELD_END(divergence),
@@ -114,7 +122,8 @@ OOA_LAYOUT(ooa_update_view,
     OOA_FIELD_END(slot_known), OOA_FIELD_END(slot),
     OOA_FIELD_END(begin_fraction), OOA_FIELD_END(end_fraction),
     OOA_FIELD_END(first_extent), OOA_FIELD_END(last_extent), OOA_FIELD_END(first_params),
-    OOA_FIELD_END(last_params), OOA_FIELD_END(first_diffuse), OOA_FIELD_END(last_diffuse))
+    OOA_FIELD_END(last_params), OOA_FIELD_END(first_diffuse), OOA_FIELD_END(last_diffuse),
+    OOA_FIELD_END(iamf_position))
 OOA_LAYOUT(ooa_blob_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(format_namespace), OOA_FIELD_END(version), OOA_FIELD_END(payload_id), OOA_FIELD_END(access_unit),
@@ -156,7 +165,7 @@ OOA_LAYOUT(ooa_plane_desc,
 OOA_LAYOUT(ooa_element_desc,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(kind), OOA_FIELD_END(element_id), OOA_FIELD_END(signal_ids),
     OOA_FIELD_END(signal_count), OOA_FIELD_END(speakers), OOA_FIELD_END(motions), OOA_FIELD_END(surround_side_pair),
-    OOA_FIELD_END(adm_direct_speaker))
+    OOA_FIELD_END(adm_direct_speaker), OOA_FIELD_END(iamf_gains))
 OOA_LAYOUT(ooa_adm_direct_speaker_desc,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(reserved), OOA_FIELD_END(azimuth), OOA_FIELD_END(elevation),
     OOA_FIELD_END(distance), OOA_FIELD_END(gain), OOA_FIELD_END(azimuth_min), OOA_FIELD_END(azimuth_max),

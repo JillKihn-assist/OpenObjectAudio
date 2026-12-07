@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/scene_frame.hpp"
 #include "adm_screen.hpp"
+#include "iamf_curve.hpp"
 #include "sample_interpolation.hpp"
 
 #include <algorithm>
@@ -106,15 +107,59 @@ bool ordered_endpoints(const AdmRamp<State>& ramp) noexcept {
              !fraction_less(ramp.begin_fraction, ramp.end_fraction)));
 }
 
+bool valid(const IamfCurve& curve, std::int64_t begin, std::int64_t end) noexcept {
+    using enum IamfCurveShape;
+    return (curve.shape == step || curve.shape == linear || curve.shape == bezier) && std::isfinite(curve.start) &&
+           std::isfinite(curve.end) && std::isfinite(curve.control) &&
+           (curve.shape != bezier || (begin <= curve.control_sample && curve.control_sample <= end));
+}
+
+// IAMF ranges (sections 3.7.2 and 3.7.3): a Bezier stays within the hull of
+// its start, control and end values. One animation type covers a subblock:
+// all three values step or none does, and polar positions are never Bezier.
+bool valid(const IamfPositionRamp& ramp) noexcept {
+    if (ramp.begin_sample > ramp.end_sample) return false;
+    const bool steps = ramp.values[0].shape == IamfCurveShape::step;
+    for (const auto& v : ramp.values)
+        if (!valid(v, ramp.begin_sample, ramp.end_sample) || (v.shape == IamfCurveShape::step) != steps) return false;
+    const auto within = [](const IamfCurve& v, double low, double high) {
+        return v.start >= low && v.start <= high && v.end >= low && v.end <= high &&
+               (v.shape != IamfCurveShape::bezier || (v.control >= low && v.control <= high));
+    };
+    if (ramp.coordinates == IamfCoordinates::cartesian)
+        return std::all_of(ramp.values.begin(), ramp.values.end(), [&](const IamfCurve& v) { return within(v, -1, 1); });
+    return ramp.coordinates == IamfCoordinates::polar &&
+           std::none_of(ramp.values.begin(), ramp.values.end(),
+                        [](const IamfCurve& v) { return v.shape == IamfCurveShape::bezier; }) &&
+           ramp.values[1].shape == ramp.values[0].shape && ramp.values[2].shape == ramp.values[0].shape &&
+           within(ramp.values[0], -180, 180) && within(ramp.values[1], -90, 90) && within(ramp.values[2], 0, 1);
+}
+
+bool valid(const IamfGainTrack& track, std::int64_t start, std::int64_t end) noexcept {
+    if (track.empty() || track.front().begin_sample > start || track.back().end_sample < end) return false;
+    for (std::size_t i = 0; i < track.size(); ++i) {
+        const auto& s = track[i];
+        if (s.begin_sample >= s.end_sample || !valid(s.gain_db, s.begin_sample, s.end_sample) ||
+            (i && s.begin_sample != track[i - 1].end_sample))
+            return false;
+    }
+    return true;
+}
+
 bool valid_motion(const ObjectMotion& motion) noexcept {
     return std::visit([](const auto& ramp) {
-        return ordered_endpoints(ramp) && valid(ramp.first) && valid(ramp.last);
+        if constexpr (std::is_same_v<std::decay_t<decltype(ramp)>, IamfPositionRamp>)
+            return valid(ramp);
+        else
+            return ordered_endpoints(ramp) && valid(ramp.first) && valid(ramp.last);
     }, motion);
 }
 
 FrameError validate_object(const MonoObject& object, std::int64_t start, std::int64_t end) {
     if (!valid_motion(object.initial) || begin_sample(object.initial) > start)
         return FrameError::invalid_motion;
+    for (const auto& track : object.iamf_gains)
+        if (!valid(track, start, end)) return FrameError::invalid_motion;
     auto active_end = end_sample(object.initial);
     auto previous_start = start;
     for (const auto& update : object.updates) {
@@ -290,6 +335,39 @@ double gain_ramp_fraction(const AdmCartesianRamp& ramp, std::int64_t sample) noe
 
 double gain_ramp_fraction(const AdmGainRamp& ramp, std::int64_t sample) noexcept {
     return adm_gain_fraction(ramp, sample);
+}
+
+double iamf_curve_value(const IamfCurve& curve, std::int64_t begin_sample, std::int64_t end_sample,
+                        std::int64_t sample) noexcept {
+    switch (curve.shape) {
+    case IamfCurveShape::step:
+        return curve.start;
+    case IamfCurveShape::linear:
+        return curve.start + (curve.end - curve.start) * detail::iamf_linear_fraction(begin_sample, end_sample, sample);
+    case IamfCurveShape::bezier:
+        return detail::iamf_bezier_value(
+            curve.start, curve.control, curve.end,
+            detail::iamf_bezier_fraction(begin_sample, curve.control_sample, end_sample, sample));
+    }
+    return curve.start;
+}
+
+std::array<double, 3> iamf_position_at(const IamfPositionRamp& ramp, std::int64_t sample) noexcept {
+    const auto& v = ramp.values;
+    const auto value = [&](const IamfCurve& c) { return iamf_curve_value(c, ramp.begin_sample, ramp.end_sample, sample); };
+    if (ramp.coordinates == IamfCoordinates::cartesian || v[0].shape == IamfCurveShape::step)
+        return {value(v[0]), value(v[1]), value(v[2])};
+    const auto a = detail::iamf_linear_fraction(ramp.begin_sample, ramp.end_sample, sample);
+    const auto [azimuth, elevation] = detail::iamf_great_circle(v[0].start, v[1].start, v[0].end, v[1].end, a);
+    return {azimuth, elevation, value(v[2])};
+}
+
+double iamf_gain_db_at(const IamfGainTrack& track, std::int64_t sample) noexcept {
+    if (track.empty()) return 0.0;
+    auto s = std::upper_bound(track.begin(), track.end(), sample,
+                              [](std::int64_t t, const IamfGainSubblock& b) { return t < b.begin_sample; });
+    const auto& b = s == track.begin() ? *s : *std::prev(s);
+    return iamf_curve_value(b.gain_db, b.begin_sample, b.end_sample, sample);
 }
 
 } // namespace ooa

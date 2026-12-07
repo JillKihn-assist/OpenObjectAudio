@@ -9,6 +9,7 @@
 #include "ooa/renderer.hpp"
 #endif
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <iomanip>
@@ -157,20 +158,24 @@ double bezier_at(double n0, double nc, double n2, double start, double control, 
 // clock and an element mix gain on the presentation's 32 kHz clock, over
 // four units of 480 samples. Each parameter is one block of four units sent
 // with the first, so its subblocks run across unit boundaries.
-Bytes curve_stream(const std::vector<GainSubblock>& gains, const std::vector<CartesianSubblock>& path) {
+// A polar path instead replaces the Cartesian position definition.
+Bytes curve_stream(const std::vector<GainSubblock>& gains, const std::vector<CartesianSubblock>& path,
+                   const std::vector<PolarSubblock>& polar = {}) {
     Bytes out;
     append(out, ia_sequence_header());
     append(out, lpcm_codec_config(1, frame));
     append(out, object_element(10, 1, {0}));
-    MixElement object{10, 30, 0, 40, {}};
+    MixElement object{10, 30, 0, 40, {{0, 0, 127}}};
     object.position_rate = 48000;
-    object.cartesian_width = 16;
-    object.default_cartesians = {{0, 32767, 0}};
+    if (polar.empty()) {
+        object.cartesian_width = 16;
+        object.default_cartesians = {{0, 32767, 0}};
+    }
     append(out, mix_presentation_obu(100, 32000, {object}, 32));
     for (unsigned u = 0; u < 4; ++u) {
         if (u == 0) {
             if (!gains.empty()) append(out, gain_block(30, gains));
-            append(out, cartesian_block(40, 16, path));
+            append(out, polar.empty() ? cartesian_block(40, 16, path) : polar_block(40, polar));
         }
         std::vector<std::int16_t> pcm(frame);
         for (unsigned n = 0; n < frame; ++n) pcm[n] = tone(0, std::int64_t(u) * frame + n);
@@ -372,6 +377,98 @@ void test_oar_against_libear() {
 }
 #endif
 
+#ifdef OOA_TEST_EAR_RENDERER
+// The great circle from (az0, el0) to (az1, el1) at fraction a, written out
+// here: rotate the start direction about the normal of the plane through both.
+std::array<double, 2> arc(double az0, double el0, double az1, double el1, double a) {
+    const double r = 3.141592653589793 / 180;
+    auto v = [&](double az, double el) {
+        return std::array{-std::sin(az * r) * std::cos(el * r), std::cos(az * r) * std::cos(el * r), std::sin(el * r)};
+    };
+    const auto p = v(az0, el0), q = v(az1, el1);
+    std::array<double, 3> n{p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]};
+    const double length = std::hypot(n[0], n[1], n[2]);
+    for (auto& c : n) c /= length;
+    const double angle = a * std::atan2(length, p[0] * q[0] + p[1] * q[1] + p[2] * q[2]);
+    const std::array<double, 3> cross{n[1] * p[2] - n[2] * p[1], n[2] * p[0] - n[0] * p[2], n[0] * p[1] - n[1] * p[0]};
+    std::array<double, 3> w{};
+    for (int c = 0; c < 3; ++c) w[c] = p[c] * std::cos(angle) + cross[c] * std::sin(angle);
+    return {std::atan2(-w[0], w[1]) / r, std::asin(w[2]) / r};
+}
+
+// The bound scene of each unit rendered by libear against the same unit with
+// the object stepping, at every sample, to an ADM position and linear gain
+// computed here from the authored subblocks: a polar move from +110 to -110
+// degrees and up to 20 degrees, which passes behind the listener, and a
+// Cartesian Bezier path, each under a Bezier mix gain on a 32 kHz clock.
+// Every subblock runs across unit boundaries.
+void test_scene_paths_render_like_stepped_positions() {
+    const std::vector<GainSubblock> gains{
+        {150, 0, 0}, {700, 2, -18 * 256, 0, 6 * 256, 64}, {430, 4, 0, -6 * 256, -30 * 256, 0}};
+    auto gain_db = [](double n) {
+        if (n < 225) return 0.0;
+        if (n < 1275) return bezier_at(225, 487, 1275, -18, 6, 0, n);
+        return -6.0 * (n - 1275) / (1920 - 1275);
+    };
+    const std::vector<PolarSubblock> polar{{100, 0, {{110, 0, 127}}}, {1500, 3, {{-110, 20, 64}}}, {320, 0, {{-110, 20, 64}}}};
+    const std::vector<CartesianSubblock> cartesian{
+        {300, 0, {{0, 32767, 0}}},
+        {1200, 4, {{32767, 0, 16000}}, {{32767, 32767, 0}}, {{128, 200, 1}}},
+        {420, 3, {{-20000, 20000, 0}}}};
+    for (const bool is_polar : {true, false}) {
+        std::vector<IamfElementInfo> elements;
+        const auto frames = decode(is_polar ? curve_stream(gains, {}, polar) : curve_stream(gains, cartesian), elements);
+        CHECK(frames.size() == 4);
+        auto ear = EarRenderer::create(make_layout(LayoutPreset::itu_2_5_0), 48000, 0);
+        auto reference = EarRenderer::create(make_layout(LayoutPreset::itu_2_5_0), 48000, 0);
+        CHECK(ear.renderer && reference.renderer);
+        double largest = 0, energy = 0;
+        for (const auto& f : frames) {
+            CHECK(f.scene && !f.binding_error);
+            const auto& object = std::get<MonoObject>(f.scene->data().elements[0].content);
+            CHECK(std::holds_alternative<IamfPositionRamp>(object.initial) && object.iamf_gains.size() == 1);
+            SceneFrameData data = f.scene->data();
+            MonoObject stepped{object.signal, {}, {}};
+            for (std::int64_t n = f.info.start_sample; n < f.info.start_sample + frame; ++n) {
+                const double t = double(n), gain = std::pow(10.0, gain_db(t) / 20);
+                ObjectMotion step;
+                if (is_polar) {
+                    const double a = std::clamp((t - 100) / 1500, 0.0, 1.0);
+                    const auto [azimuth, elevation] = arc(110, 0, -110, 20, a);
+                    const double distance = 1 + (64 / 127.0 - 1) * a;
+                    step = AdmPolarRamp{n, n, {azimuth, elevation, distance, gain}, {azimuth, elevation, distance, gain}};
+                } else {
+                    const double controls[]{900, 1238, 305}, ends[]{1, 0, 16000 / 32767.0}, handles[]{1, 1, 0},
+                                 starts[]{0, 1, 0}, last[]{-20000 / 32767.0, 20000 / 32767.0, 0};
+                    std::array<double, 3> xyz{};
+                    for (int c = 0; c < 3; ++c)
+                        xyz[c] = t < 300    ? starts[c]
+                                 : t < 1500 ? bezier_at(300, controls[c], 1500, starts[c], handles[c], ends[c], t)
+                                            : ends[c] + (last[c] - ends[c]) * (t - 1500) / 420;
+                    const AdmCartesianState state{xyz[0], xyz[1], xyz[2], gain};
+                    step = AdmCartesianRamp{n, n, state, state};
+                }
+                if (n == f.info.start_sample)
+                    stepped.initial = step;
+                else
+                    stepped.updates.push_back(step);
+            }
+            data.elements[0].content = stepped;
+            const auto expected = SceneFrame::create(data);
+            CHECK(expected);
+            const auto a = ear.renderer->process(*f.scene), b = reference.renderer->process(*expected.frame);
+            CHECK(a.error == RenderError::none && b.error == RenderError::none);
+            for (std::size_t c = 0; c < a.audio->planes.size(); ++c)
+                for (std::size_t n = 0; n < frame; ++n) {
+                    largest = std::max(largest, double(std::abs(a.audio->planes[c][n] - b.audio->planes[c][n])));
+                    energy += double(a.audio->planes[c][n]) * a.audio->planes[c][n];
+                }
+        }
+        CHECK(largest < 1e-6 && energy > 1);
+    }
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -382,6 +479,7 @@ int main() {
         test_bezier_gain_and_cartesian_path();
 #ifdef OOA_TEST_EAR_RENDERER
         test_oar_against_libear();
+        test_scene_paths_render_like_stepped_positions();
 #endif
     } catch (const std::exception& error) {
         std::cerr << "iamf/oar pipeline test failed: " << error.what() << '\n';

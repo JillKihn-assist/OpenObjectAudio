@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // frame_create for what readers deliver (ABI 1.5): ADM DirectSpeakers elements and
-// ADM polar and Cartesian motions with fractional endpoints, queried back, older
-// structure prefixes, and frames rebuilt from an ADM reader's views that render alike.
+// ADM polar and Cartesian motions with fractional endpoints, IAMF positions and
+// gains, queried back, older structure prefixes, and frames rebuilt from views
+// that render alike.
 #include <ooa/ooa.h>
 
 #include <math.h>
@@ -787,6 +788,203 @@ typedef struct {
     uint64_t size;
 } bytes;
 
+typedef struct {
+    ooa_plane_desc plane;
+    ooa_iamf_position polar, cartesian;
+    ooa_motion motions[2];
+    ooa_iamf_gain_subblock subblocks[2];
+    ooa_iamf_gain_track track;
+    ooa_element_desc element;
+    ooa_frame_desc frame;
+} iamf_scene;
+
+/* An object moving along the great circle from +110 to -110 degrees over
+   samples 0 to 4, then on a Cartesian path whose x follows a Bezier, under
+   a gain falling linearly to -6 dB and returning on a Bezier, in a frame of
+   samples 2 to 5. */
+static void build_iamf(iamf_scene* s) {
+    memset(s, 0, sizeof(*s));
+    s->plane = (ooa_plane_desc){sizeof(ooa_plane_desc), ids[0], pcm[0], 1};
+    s->polar = (ooa_iamf_position){sizeof(ooa_iamf_position), OOA_IAMF_POLAR,
+                                   {{OOA_IAMF_LINEAR, 0, 110, -110, 0, 0}, {OOA_IAMF_LINEAR, 0, 0, 20, 0, 0},
+                                    {OOA_IAMF_LINEAR, 0, 1, 0.5, 0, 0}}};
+    s->cartesian = (ooa_iamf_position){sizeof(ooa_iamf_position), OOA_IAMF_CARTESIAN,
+                                       {{OOA_IAMF_BEZIER, 0, -1, 1, 1, 5}, {OOA_IAMF_LINEAR, 0, 1, 0.5, 0, 0},
+                                        {OOA_IAMF_LINEAR, 0, 0, 0.25, 0, 0}}};
+    const ooa_iamf_position* positions[2] = {&s->polar, &s->cartesian};
+    const int64_t bounds[3] = {0, 4, 9};
+    for (int i = 0; i < 2; ++i) {
+        s->motions[i] = (ooa_motion)INIT(ooa_motion);
+        s->motions[i].kind = OOA_IAMF_MOTION;
+        s->motions[i].begin_sample = bounds[i];
+        s->motions[i].end_sample = bounds[i + 1];
+        s->motions[i].iamf_position = positions[i];
+    }
+    s->subblocks[0] = (ooa_iamf_gain_subblock){sizeof(ooa_iamf_gain_subblock), 0, 0, 3, {OOA_IAMF_LINEAR, 0, 0, -6, 0, 0}};
+    s->subblocks[1] = (ooa_iamf_gain_subblock){sizeof(ooa_iamf_gain_subblock), 0, 3, 10, {OOA_IAMF_BEZIER, 0, -6, 0, -1, 4}};
+    s->track = (ooa_iamf_gain_track){sizeof(ooa_iamf_gain_track), 0, ARRAY(s->subblocks)};
+    s->element = (ooa_element_desc)INIT(ooa_element_desc);
+    s->element.kind = OOA_OBJECT;
+    s->element.element_id = 100;
+    s->element.signal_ids = &ids[0];
+    s->element.signal_count = 1;
+    s->element.motions = (ooa_array)ARRAY(s->motions);
+    s->element.iamf_gains = (ooa_array){&s->track, 1, sizeof(ooa_iamf_gain_track)};
+    s->frame = (ooa_frame_desc)INIT(ooa_frame_desc);
+    s->frame.epoch = 3;
+    s->frame.sample_rate = 48000;
+    s->frame.sample_count = samples;
+    s->frame.start_sample = 2;
+    s->frame.planes = (ooa_array){&s->plane, 1, sizeof(ooa_plane_desc)};
+    s->frame.elements = (ooa_array){&s->element, 1, sizeof(ooa_element_desc)};
+}
+
+static ooa_status create_iamf(const iamf_scene* s, ooa_frame** out) {
+    *out = NULL;
+    return api.frame_create(&s->frame, out);
+}
+
+/* A copy of an IAMF object frame made from its views alone. */
+static ooa_frame* rebuild_iamf(const ooa_frame* source) {
+    ooa_element_view element = INIT(ooa_element_view);
+    CHECK(api.frame_element(source, 0, &element) == OOA_OK && element.kind == OOA_OBJECT);
+    iamf_scene s;
+    build_iamf(&s);
+    ooa_update_view updates[2];
+    for (uint32_t u = 0; u < 2; ++u) {
+        updates[u] = (ooa_update_view)INIT(ooa_update_view);
+        CHECK(api.frame_update(source, u, &updates[u]) == OOA_OK && updates[u].iamf_position);
+        s.motions[u].begin_sample = updates[u].begin_sample;
+        s.motions[u].end_sample = updates[u].end_sample;
+        s.motions[u].iamf_position = updates[u].iamf_position; /* Borrowed from the source frame. */
+    }
+    s.element.iamf_gains = element.iamf_gains;
+    ooa_frame* out = NULL;
+    CHECK(create_iamf(&s, &out) == OOA_OK);
+    return out;
+}
+
+static void render_iamf(const ooa_frame* frame, float out[2][samples]) {
+    ooa_render_config config = INIT(ooa_render_config);
+    config.profile = OOA_SCENE_PROFILE;
+    config.sample_rate = 48000;
+    config.epoch = 3;
+    config.layout = OOA_STEREO;
+    ooa_renderer* renderer = NULL;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+    float* planes[2] = {out[0], out[1]};
+    const ooa_audio_buffer buffer = {sizeof(buffer), 2, samples, planes, NULL};
+    ooa_render_result result = INIT(ooa_render_result);
+    CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK && result.output_frames == samples);
+    api.renderer_destroy(renderer);
+}
+
+/* IAMF positions and gains pass through frame_create and the views; views
+   that end before them, and malformed curves, tracks and positions, are
+   refused; a frame rebuilt from the views renders alike. */
+static void test_iamf_motion(void) {
+    iamf_scene s;
+    build_iamf(&s);
+    ooa_frame* frame = NULL;
+    CHECK(create_iamf(&s, &frame) == OOA_OK);
+    ooa_update_view update = INIT(ooa_update_view);
+    CHECK(api.frame_update(frame, 0, &update) == OOA_OK);
+    CHECK(update.kind == OOA_IAMF_MOTION && update.activation == OOA_INITIAL && update.begin_sample == 0 &&
+          update.end_sample == 4 && update.iamf_position && update.iamf_position->coordinates == OOA_IAMF_POLAR);
+    CHECK(update.first.position.x == 110 && update.last.position.x == -110 && update.last.position.y == 20 &&
+          update.last.position.z == 0.5 && update.first.gain == 1 && update.iamf_position->values[1].shape == OOA_IAMF_LINEAR);
+    CHECK(api.frame_update(frame, 1, &update) == OOA_OK);
+    CHECK(update.activation == OOA_UPDATE && update.begin_sample == 4 && update.end_sample == 9 &&
+          update.iamf_position->coordinates == OOA_IAMF_CARTESIAN);
+    CHECK(update.iamf_position->values[0].shape == OOA_IAMF_BEZIER && update.iamf_position->values[0].control == 1 &&
+          update.iamf_position->values[0].control_sample == 5);
+    ooa_element_view element = INIT(ooa_element_view);
+    CHECK(api.frame_element(frame, 0, &element) == OOA_OK && element.iamf_gains.count == 1);
+    const ooa_iamf_gain_track* track = element.iamf_gains.data;
+    CHECK(track->subblocks.count == 2);
+    const ooa_iamf_gain_subblock* subblocks = track->subblocks.data;
+    CHECK(subblocks[1].begin_sample == 3 && subblocks[1].end_sample == 10 && subblocks[1].gain_db.shape == OOA_IAMF_BEZIER &&
+          subblocks[1].gain_db.start == -6 && subblocks[1].gain_db.control == -1 && subblocks[1].gain_db.control_sample == 4);
+    /* Views that cannot carry the position or the gains are refused. */
+    ooa_update_view old_update = {.struct_size = (uint32_t)offsetof(ooa_update_view, iamf_position)};
+    CHECK(api.frame_update(frame, 0, &old_update) == OOA_ABI_MISMATCH);
+    ooa_element_view old_element = {.struct_size = (uint32_t)offsetof(ooa_element_view, iamf_gains)};
+    CHECK(api.frame_element(frame, 0, &old_element) == OOA_ABI_MISMATCH);
+
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        ooa_frame* copy = rebuild_iamf(frame);
+        float a[2][samples], b[2][samples], c[2][samples];
+        render_iamf(frame, a);
+        render_iamf(copy, b);
+        CHECK(memcmp(a, b, sizeof(a)) == 0);
+        api.frame_release(copy);
+        /* The gain stays below 0 dB after the frame start: without it every later sample is louder. */
+        s.element.iamf_gains = (ooa_array){NULL, 0, 0};
+        CHECK(create_iamf(&s, &copy) == OOA_OK);
+        render_iamf(copy, c);
+        for (int n = 1; n < samples; ++n)
+            if (pcm[0][n] != 0) CHECK(fabsf(c[0][n]) + fabsf(c[1][n]) > fabsf(a[0][n]) + fabsf(a[1][n]) + 1e-4f);
+        api.frame_release(copy);
+    }
+    api.frame_release(frame);
+
+    /* Malformed descriptions. */
+    build_iamf(&s);
+    s.polar.values[0].shape = s.polar.values[1].shape = s.polar.values[2].shape = OOA_IAMF_BEZIER;
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT); /* Polar positions are never Bezier. */
+    build_iamf(&s);
+    s.polar.values[2].shape = OOA_IAMF_STEP;
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT); /* One animation type per subblock. */
+    build_iamf(&s);
+    s.polar.values[1].end = 91;
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_iamf(&s);
+    s.cartesian.values[0].control = 1.5;
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_iamf(&s);
+    s.cartesian.values[0].control_sample = 10;
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_iamf(&s);
+    s.cartesian.values[2].shape = 3;
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_iamf(&s);
+    s.cartesian.values[2].reserved = 1;
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_iamf(&s);
+    s.cartesian.coordinates = OOA_IAMF_MIX_GAIN;
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_iamf(&s);
+    s.motions[1].iamf_position = NULL;
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_iamf(&s);
+    s.motions[0].begin_fraction = (ooa_sample_fraction){1, 2};
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_iamf(&s);
+    s.motions[0].struct_size = (uint32_t)offsetof(ooa_motion, iamf_position);
+    CHECK(create_iamf(&s, &frame) == OOA_ABI_MISMATCH);
+    build_iamf(&s);
+    s.subblocks[1].begin_sample = 4; /* A gap in the gain. */
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_iamf(&s);
+    s.subblocks[0].begin_sample = 3;
+    s.subblocks[0].end_sample = 3; /* An empty subblock, and none at the frame start. */
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_iamf(&s);
+    s.subblocks[1].end_sample = 5; /* Ends before the frame does. */
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_iamf(&s);
+    s.subblocks[1].gain_db.start = NAN;
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_iamf(&s);
+    s.track.reserved = 1;
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_iamf(&s);
+    s.element.kind = OOA_DIRECT_SPEAKERS; /* Only objects take IAMF gains here. */
+    s.element.motions = (ooa_array){NULL, 0, 0};
+    CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
+    CHECK(!frame);
+}
+
 static ooa_status OOA_CALL read_at(void* context, uint64_t offset, uint8_t* dst, uint64_t size) {
     const bytes* b = context;
     if (offset > b->size || size > b->size - offset) return OOA_IO_ERROR;
@@ -943,6 +1141,7 @@ int main(int argc, char** argv) {
     test_direct_gain_ramp();
     test_screens();
     test_diffuse();
+    test_iamf_motion();
     if (argc == 2 && supported(OOA_CAP_ADM_READ) && supported(OOA_CAP_SCENE_RENDER)) {
         test_rebuilt_adm(argv[1], "programmes.wav", OOA_STEREO, 2);
         test_rebuilt_adm(argv[1], "height-bed.wav", OOA_7_1_2_TOP_SIDE, 10);

@@ -16,7 +16,6 @@ extern "C" {
 #include <limits>
 #include <map>
 #include <mutex>
-#include <numbers>
 #include <set>
 #include <string>
 
@@ -100,8 +99,6 @@ animation_type_t animation(IamfAnimation value) {
 constexpr std::uint32_t binaural_rate = 48000, binaural_min_block = 32, binaural_max_block = 16384;
 std::uint32_t filter_length(std::uint32_t profile) { return profile == 1 ? 256 : 8192; }
 
-constexpr double degrees = 180.0 / std::numbers::pi;
-
 // liboar's binaural renderer logs every element it adds through Abseil at
 // INFO level; the host's stderr is not the place for that. Warnings and errors
 // still reach it.
@@ -110,23 +107,13 @@ void quiet_backend_logs() {
     std::call_once(once, [] { absl::SetMinLogLevel(absl::LogSeverityAtLeast::kWarning); });
 }
 
-std::array<double, 3> unit_vector(double azimuth, double elevation) {
-    const double t = azimuth / degrees, p = elevation / degrees;
-    return {std::cos(p) * std::sin(-t), std::cos(p) * std::cos(-t), std::sin(p)};
-}
-
 // A polar position at interpolation factor a: azimuth and elevation along the
 // shortest great circle, distance linearly (IAMF section 7.5.2).
 std::array<double, 3> polar_at(const std::array<IamfAnimatedValue, 3>& v, double a) {
     if (a <= 0) return {v[0].start, v[1].start, v[2].start};
     if (a >= 1) return {v[0].end, v[1].end, v[2].end};
-    const auto p = unit_vector(v[0].start, v[1].start), q = unit_vector(v[0].end, v[1].end);
-    const double distance = (1 - a) * v[2].start + a * v[2].end;
-    const double omega = std::acos(std::clamp(p[0] * q[0] + p[1] * q[1] + p[2] * q[2], -1.0, 1.0));
-    if (omega < 1e-12) return {v[0].start, v[1].start, distance};
-    const double wa = std::sin((1 - a) * omega) / std::sin(omega), wb = std::sin(a * omega) / std::sin(omega);
-    const double x = wa * p[0] + wb * q[0], y = wa * p[1] + wb * q[1], z = wa * p[2] + wb * q[2];
-    return {-std::atan2(x, y) * degrees, std::asin(std::clamp(z, -1.0, 1.0)) * degrees, distance};
+    const auto [azimuth, elevation] = detail::iamf_great_circle(v[0].start, v[1].start, v[0].end, v[1].end, a);
+    return {azimuth, elevation, (1 - a) * v[2].start + a * v[2].end};
 }
 
 // A value of a subblock at sample n (IAMF section 7.5), each value with its

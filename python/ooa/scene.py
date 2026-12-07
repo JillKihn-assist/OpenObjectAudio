@@ -16,10 +16,13 @@ from . import (F64, I32, I64, OUT_HEADER, P, U32, U64, Array, Error, FrameInfoSt
                SpeakerStruct, sized, speaker)
 
 ELEMENT_KINDS = ["direct_speakers", "object", "oamd_bed", "oamd_isf", "oamd_dynamic", "adm_direct_speaker"]
-UPDATE_KINDS = ["physical_linear", "adm_polar", "oamd_native", "adm_cartesian"]
+UPDATE_KINDS = ["physical_linear", "adm_polar", "oamd_native", "adm_cartesian", "iamf_motion"]
 ACTIVATIONS = ["previous", "initial", "update", "unbound_update"]
 OBJECT, ADM_DIRECT_SPEAKER = 1, 5
-ADM_POLAR, OAMD_NATIVE, ADM_CARTESIAN = 1, 2, 3
+ADM_POLAR, OAMD_NATIVE, ADM_CARTESIAN, IAMF_MOTION = 1, 2, 3, 4
+# IAMF curve shapes (OOA_IAMF_STEP...) and position coordinates by their OOA_IAMF parameter type value.
+IAMF_SHAPES = ("step", "linear", "bezier")
+IAMF_COORDINATES = {1: "polar", 2: "cartesian"}
 
 
 class Vec3(C.Structure):
@@ -66,11 +69,30 @@ SCREEN_KINDS = ("polar", "cartesian")
 EDGES = (None, "left", "right", "top", "bottom")
 
 
+class IamfCurveStruct(C.Structure):
+    _fields_ = [("shape", U32), ("reserved", U32), ("start", F64), ("end", F64), ("control", F64),
+                ("control_sample", I64)]
+
+
+class IamfPositionStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("coordinates", U32), ("values", IamfCurveStruct * 3)]
+
+
+class IamfGainSubblockStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("reserved", U32), ("begin_sample", I64), ("end_sample", I64),
+                ("gain_db", IamfCurveStruct)]
+
+
+class IamfGainTrackStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("reserved", U32), ("subblocks", Array)]
+
+
 class ElementView(C.Structure):
     _fields_ = OUT_HEADER + [
         ("element_id", U64), ("kind", U32), ("surround_side_pair", U32), ("signal_ids", C.POINTER(U64)),
         ("signal_count", U32), ("speakers", Array), ("bed_instance", U32), ("bed_role", U32), ("isf_format", U32),
-        ("isf_ring", U32), ("isf_number", U32), ("dynamic_ordinal", U32), ("lfe_bypass", U32), ("joc_row", U32)]
+        ("isf_ring", U32), ("isf_number", U32), ("dynamic_ordinal", U32), ("lfe_bypass", U32), ("joc_row", U32),
+        ("iamf_gains", Array)]
 
 
 class UpdateView(C.Structure):
@@ -82,7 +104,7 @@ class UpdateView(C.Structure):
         ("absolute_time_known", U32), ("slot_known", U32), ("slot", SlotStruct), ("begin_fraction", FractionStruct),
         ("end_fraction", FractionStruct), ("first_extent", ExtentStruct), ("last_extent", ExtentStruct),
         ("first_params", C.POINTER(ObjectParamsStruct)), ("last_params", C.POINTER(ObjectParamsStruct)),
-        ("first_diffuse", F64), ("last_diffuse", F64)]
+        ("first_diffuse", F64), ("last_diffuse", F64), ("iamf_position", C.POINTER(IamfPositionStruct))]
 
 
 class SourceView(C.Structure):
@@ -177,6 +199,33 @@ class NativeSlot:
 
 
 @dataclass(frozen=True)
+class IamfCurve:
+    """One animated value of an IAMF subblock (IAMF section 7.5) over its owner's begin and end samples:
+    step holds start, linear moves to end, bezier follows the quadratic Bezier through the control
+    point at control_sample."""
+    shape: str  # One of IAMF_SHAPES.
+    start: float
+    end: float
+    control: float = 0.0
+    control_sample: int = 0
+
+
+@dataclass(frozen=True)
+class IamfPosition:
+    """An iamf_motion update's position: polar azimuth, elevation (degrees) and normalized distance,
+    moving linearly along the great circle, or Cartesian x, y, z each on its own curve."""
+    coordinates: str  # "polar" or "cartesian".
+    values: Tuple[IamfCurve, IamfCurve, IamfCurve]
+
+
+@dataclass(frozen=True)
+class IamfGainSubblock:
+    begin_sample: int
+    end_sample: int
+    gain_db: IamfCurve
+
+
+@dataclass(frozen=True)
 class Element:
     id: int
     kind: str  # One of ELEMENT_KINDS.
@@ -185,6 +234,8 @@ class Element:
     adm_direct_speaker: Optional[AdmDirectSpeaker] = None
     surround_side_pair: bool = False  # A bed whose surround pair plays on the side speakers.
     native_slot: Optional[NativeSlot] = None  # OAMD beds, ISF and dynamic objects.
+    # IAMF gains in dB, one tuple of contiguous subblocks per gain; their sum scales the signal.
+    iamf_gains: Tuple[Tuple[IamfGainSubblock, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -290,6 +341,7 @@ class Update:
     end_time: Optional[Fraction] = None
     source_index: Optional[int] = None  # OAMD updates: the source carrying them and their ramp.
     ramp_samples: Optional[int] = None
+    iamf_position: Optional[IamfPosition] = None  # iamf_motion updates; first and last hold its ends.
 
 
 @dataclass(frozen=True)
@@ -383,6 +435,23 @@ def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None, params=N
                     reference, edges, diffuse)
 
 
+def _iamf_curve(c: IamfCurveStruct) -> IamfCurve:
+    return IamfCurve(IAMF_SHAPES[c.shape] if c.shape < len(IAMF_SHAPES) else str(c.shape), c.start, c.end, c.control,
+                     c.control_sample)
+
+
+def _iamf_gains(gains: Array) -> Tuple[Tuple[IamfGainSubblock, ...], ...]:
+    tracks = []
+    for t in range(gains.count):
+        track = IamfGainTrackStruct.from_address(gains.data + t * gains.stride)
+        subblocks = track.subblocks
+        tracks.append(tuple(
+            IamfGainSubblock(b.begin_sample, b.end_sample, _iamf_curve(b.gain_db))
+            for b in (IamfGainSubblockStruct.from_address(subblocks.data + n * subblocks.stride)
+                      for n in range(subblocks.count))))
+    return tuple(tracks)
+
+
 def copy_frame(library, frame) -> SceneFrame:
     """Copies a borrowed native frame; the caller keeps and releases its reference."""
     info = sized(FrameInfoStruct)
@@ -406,7 +475,7 @@ def copy_frame(library, frame) -> SceneFrame:
             slot = NativeSlot(e.bed_instance, e.bed_role, e.isf_format, e.isf_ring, e.isf_number, e.dynamic_ordinal,
                               bool(e.lfe_bypass), e.joc_row)
         elements.append(Element(e.element_id, kind, tuple(e.signal_ids[n] for n in range(e.signal_count)),
-                                speakers, direct, bool(e.surround_side_pair), slot))
+                                speakers, direct, bool(e.surround_side_pair), slot, _iamf_gains(e.iamf_gains)))
     updates = []
     for i in range(info.update_count):
         u = sized(UpdateView)
@@ -421,12 +490,17 @@ def copy_frame(library, frame) -> SceneFrame:
                 begin_time -= _fraction(u.begin_fraction)
                 end_time -= _fraction(u.end_fraction)
         native = u.kind == OAMD_NATIVE
+        position = None
+        if u.iamf_position:
+            p = u.iamf_position.contents
+            position = IamfPosition(IAMF_COORDINATES.get(p.coordinates, str(p.coordinates)),
+                                    tuple(_iamf_curve(v) for v in p.values))
         updates.append(Update(u.element_id, UPDATE_KINDS[u.kind] if u.kind < len(UPDATE_KINDS) else str(u.kind),
                               ACTIVATIONS[u.activation] if u.activation < len(ACTIVATIONS) else str(u.activation),
                               begin, end, _endpoint(u.first, u.first_extent, u.first_params, u.first_diffuse),
                               _endpoint(u.last, u.last_extent, u.last_params, u.last_diffuse),
                               begin_time, end_time,
-                              u.source_index if native else None, u.ramp_samples if native else None))
+                              u.source_index if native else None, u.ramp_samples if native else None, position))
     sources = []
     for i in range(info.source_count):
         s = sized(SourceView)

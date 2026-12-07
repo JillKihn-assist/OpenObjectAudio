@@ -15,9 +15,10 @@ from typing import Optional, Tuple, Union
 
 from . import (END, F64, I32, I64, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64, Array, ClosedError,
                DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, sized, speaker, unsigned)
-from .scene import (ADM_DIRECT_SPEAKER, EDGES, ELEMENT_KINDS, UPDATE_KINDS, CartesianScreen, EndpointStruct,
-                    ExtentStruct, FractionStruct, NativeFrame, ObjectParamsStruct, OptionalDouble, PolarScreen,
-                    PolarZone, SceneFrame, ScreenStruct, Vec3, ZoneStruct, screen_struct)
+from .scene import (ADM_DIRECT_SPEAKER, EDGES, ELEMENT_KINDS, IAMF_SHAPES, UPDATE_KINDS, CartesianScreen,
+                    EndpointStruct, ExtentStruct, FractionStruct, IamfCurve, IamfCurveStruct, IamfGainSubblockStruct,
+                    IamfGainTrackStruct, IamfPositionStruct, NativeFrame, ObjectParamsStruct, OptionalDouble,
+                    PolarScreen, PolarZone, SceneFrame, ScreenStruct, Vec3, ZoneStruct, screen_struct)
 
 BUFFER_TOO_SMALL = -1
 # Named layouts by the names the CLI uses: (ooa_layout value, channels).
@@ -60,7 +61,7 @@ class Motion(C.Structure):
                 ("first", EndpointStruct), ("last", EndpointStruct), ("begin_fraction", FractionStruct),
                 ("end_fraction", FractionStruct), ("first_extent", ExtentStruct), ("last_extent", ExtentStruct),
                 ("first_params", C.POINTER(ObjectParamsStruct)), ("last_params", C.POINTER(ObjectParamsStruct)),
-                ("first_diffuse", F64), ("last_diffuse", F64)]
+                ("first_diffuse", F64), ("last_diffuse", F64), ("iamf_position", C.POINTER(IamfPositionStruct))]
 
 
 class DirectSpeakerDesc(C.Structure):
@@ -79,7 +80,7 @@ class DirectSpeakerDesc(C.Structure):
 class ElementDesc(C.Structure):
     _fields_ = [("struct_size", U32), ("kind", U32), ("element_id", U64), ("signal_ids", C.POINTER(U64)),
                 ("signal_count", U32), ("speakers", Array), ("motions", Array), ("surround_side_pair", U32),
-                ("adm_direct_speaker", C.POINTER(DirectSpeakerDesc))]
+                ("adm_direct_speaker", C.POINTER(DirectSpeakerDesc)), ("iamf_gains", Array)]
 
 
 class FrameDesc(C.Structure):
@@ -206,8 +207,28 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                                                  ("end_fraction", u.end_sample, u.end_time)):
                         part = integer - exact
                         setattr(m, name, FractionStruct(part.numerator, part.denominator if part else 1))
+                if u.iamf_position is not None:
+                    position = IamfPositionStruct(C.sizeof(IamfPositionStruct),
+                                                  1 if u.iamf_position.coordinates == "polar" else 2)
+                    for c, v in enumerate(u.iamf_position.values):
+                        position.values[c] = _iamf_curve_struct(v)
+                    keep.append(position)
+                    m.iamf_position = C.pointer(position)
             keep.append(motions)
             desc.motions = Array(C.cast(motions, P), len(updates), C.sizeof(Motion))
+            if element.iamf_gains:
+                tracks = (IamfGainTrackStruct * len(element.iamf_gains))()
+                for t, gain in enumerate(element.iamf_gains):
+                    subblocks = (IamfGainSubblockStruct * len(gain))()
+                    for n, b in enumerate(gain):
+                        subblocks[n] = IamfGainSubblockStruct(C.sizeof(IamfGainSubblockStruct), 0, b.begin_sample,
+                                                              b.end_sample, _iamf_curve_struct(b.gain_db))
+                    keep.append(subblocks)
+                    tracks[t] = IamfGainTrackStruct(C.sizeof(IamfGainTrackStruct), 0,
+                                                    Array(C.cast(subblocks, P), len(gain),
+                                                          C.sizeof(IamfGainSubblockStruct)))
+                keep.append(tracks)
+                desc.iamf_gains = Array(C.cast(tracks, P), len(element.iamf_gains), C.sizeof(IamfGainTrackStruct))
         else:
             d = element.adm_direct_speaker
             labels = (C.c_char_p * max(len(d.labels), 1))(*[label.encode() for label in d.labels])
@@ -245,6 +266,11 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
     if status != OK:
         raise Error("frame_create", status)
     return NativeFrame(library, out)
+
+
+def _iamf_curve_struct(curve: IamfCurve) -> IamfCurveStruct:
+    return IamfCurveStruct(IAMF_SHAPES.index(curve.shape), 0, curve.start, curve.end, curve.control,
+                           curve.control_sample)
 
 
 def _object_params(endpoint, keep: list) -> Optional[ObjectParamsStruct]:
