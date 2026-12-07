@@ -364,6 +364,57 @@ constexpr std::string_view divergence = R"(<audioFormatExtended version="ITU-R_B
 </audioChannelFormat>
 </audioFormatExtended>)";
 
+// The programme's reference screen is 40 degrees wide: the source on its left
+// edge (+20 degrees) is screen-related. Another source locks to the right
+// screen edge, and a loudspeaker with an unknown label to the left one.
+constexpr std::string_view screen = R"(<audioFormatExtended version="ITU-R_BS.2076-2">
+<audioProgramme audioProgrammeID="APR_1001" audioProgrammeName="Screen">
+  <audioContentIDRef>ACO_1001</audioContentIDRef>
+  <audioProgrammeReferenceScreen aspectRatio="1.33">
+    <screenCentrePosition azimuth="0.0" elevation="0.0" distance="1.0"/><screenWidth azimuth="40.0"/>
+  </audioProgrammeReferenceScreen>
+</audioProgramme>
+<audioContent audioContentID="ACO_1001" audioContentName="Screen">
+  <audioObjectIDRef>AO_1001</audioObjectIDRef><audioObjectIDRef>AO_1002</audioObjectIDRef>
+  <audioObjectIDRef>AO_1003</audioObjectIDRef>
+</audioContent>
+<audioObject audioObjectID="AO_1001" audioObjectName="On screen">
+  <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef>
+</audioObject>
+<audioObject audioObjectID="AO_1002" audioObjectName="Right edge">
+  <audioPackFormatIDRef>AP_00031002</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000002</audioTrackUIDRef>
+</audioObject>
+<audioObject audioObjectID="AO_1003" audioObjectName="Left edge loudspeaker">
+  <audioPackFormatIDRef>AP_00011001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000003</audioTrackUIDRef>
+</audioObject>
+<audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="On screen">
+  <audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef>
+</audioPackFormat>
+<audioPackFormat audioPackFormatID="AP_00031002" audioPackFormatName="Right edge">
+  <audioChannelFormatIDRef>AC_00031002</audioChannelFormatIDRef>
+</audioPackFormat>
+<audioPackFormat audioPackFormatID="AP_00011001" audioPackFormatName="Left edge loudspeaker">
+  <audioChannelFormatIDRef>AC_00011001</audioChannelFormatIDRef>
+</audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="On screen">
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000001" rtime="00:00:00.00000" duration="00:00:00.00004S48000">
+    <position coordinate="azimuth">20</position><position coordinate="elevation">0</position>
+    <screenRef>1</screenRef>
+  </audioBlockFormat>
+</audioChannelFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031002" audioChannelFormatName="Right edge">
+  <audioBlockFormat audioBlockFormatID="AB_00031002_00000001" rtime="00:00:00.00000" duration="00:00:00.00004S48000">
+    <position coordinate="azimuth" screenEdgeLock="right">10</position><position coordinate="elevation">0</position>
+  </audioBlockFormat>
+</audioChannelFormat>
+<audioChannelFormat audioChannelFormatID="AC_00011001" audioChannelFormatName="Left edge loudspeaker">
+  <audioBlockFormat audioBlockFormatID="AB_00011001_00000001" rtime="00:00:00.00000" duration="00:00:00.00004S48000">
+    <speakerLabel>private:screen</speakerLabel>
+    <position coordinate="azimuth" screenEdgeLock="left">0</position><position coordinate="elevation">0</position>
+  </audioBlockFormat>
+</audioChannelFormat>
+</audioFormatExtended>)";
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -392,6 +443,10 @@ int main(int argc, char** argv) {
         write_bw64(dir / "ds-gain.wav", row(1, "ATU_00000001", "AC_00011001", "AP_00011001"), ds_gain, 1, mono);
         write_bw64(dir / "parents.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), parents, 1, mono);
         write_bw64(dir / "zones.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), zones, 1, mono);
+        write_bw64(dir / "screen.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001") +
+                                           row(2, "ATU_00000002", "AC_00031002", "AP_00031002") +
+                                           row(3, "ATU_00000003", "AC_00011001", "AP_00011001"),
+                   screen, 3, three);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

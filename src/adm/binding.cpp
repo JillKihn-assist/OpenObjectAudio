@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "binding.hpp"
+#include "../adm_screen.hpp"
 #include "pack_allocation.hpp"
 
 #include <adm/document.hpp>
@@ -265,6 +266,85 @@ class Compiler {
             throw BindingError(Kind::unsupported, path + ".gain", origin(id),
                                "negative effective gain outside the scene profile");
         return obj->get<adm::Mute>().get() ? 0. : gain;
+    }
+
+    // libadm keeps no screen values, so the reference screen comes from the
+    // programme's recorded source properties: aspectRatio, then one
+    // screenCentrePosition and one screenWidth, both polar (azimuth and
+    // elevation, distance defaulting to 1; width azimuth) or both Cartesian
+    // (X, Y and Z; width X).
+    std::optional<AdmScreen> reference_screen(const std::string& programme) {
+        const auto found = properties.find(programme);
+        if (found == properties.end())
+            return std::nullopt;
+        const auto path = programme + ".audioProgrammeReferenceScreen";
+        // Document parsing admits at most one.
+        const auto at = std::find_if(found->second.begin(), found->second.end(), [](const SourceProperty* p) {
+            return p->path == "audioProgramme" && !p->attribute && !p->parent_property &&
+                   p->local_name == "audioProgrammeReferenceScreen";
+        });
+        if (at == found->second.end())
+            return std::nullopt;
+        const auto* root = *at;
+        const auto index = static_cast<std::size_t>(root - doc.properties.data());
+        const auto child_of = [&](const SourceProperty& p, std::size_t parent) {
+            return p.parent_property && *p.parent_property == parent;
+        };
+        std::optional<double> aspect;
+        std::map<std::string, std::map<std::string, double>> parts;
+        for (const auto* p : found->second) {
+            if (!child_of(*p, index))
+                continue;
+            const auto value = xml_number(p->value);
+            if (p->attribute && p->local_name == "aspectRatio" && value) {
+                aspect = value;
+                continue;
+            }
+            if (p->attribute || (p->local_name != "screenCentrePosition" && p->local_name != "screenWidth"))
+                throw BindingError(Kind::invalid, path + "." + p->local_name, p->where,
+                                   "unexpected or non-numeric reference screen field");
+            if (!parts.try_emplace(p->local_name).second)
+                throw BindingError(Kind::invalid, path + "." + p->local_name, p->where,
+                                   "duplicate reference screen element");
+            const auto part = static_cast<std::size_t>(p - doc.properties.data());
+            for (const auto* a : found->second) {
+                if (!child_of(*a, part))
+                    continue;
+                const auto number = xml_number(a->value);
+                if (!a->attribute || !number)
+                    throw BindingError(Kind::invalid, path + "." + p->local_name, a->where,
+                                       "reference screen coordinates are numeric attributes");
+                parts[p->local_name][a->local_name] = *number;
+            }
+        }
+        const auto& centre = parts["screenCentrePosition"];
+        const auto& width = parts["screenWidth"];
+        // Exactly the required attributes and any of the optional ones.
+        const auto keys = [](const std::map<std::string, double>& m, std::initializer_list<const char*> required,
+                             std::initializer_list<const char*> optional) {
+            std::size_t known = 0;
+            for (const auto* k : required) {
+                if (!m.contains(k))
+                    return false;
+                ++known;
+            }
+            for (const auto* k : optional)
+                known += m.contains(k);
+            return known == m.size();
+        };
+        std::optional<AdmScreen> screen;
+        if (aspect && keys(centre, {"azimuth", "elevation"}, {"distance"}) && keys(width, {"azimuth"}, {}))
+            screen = AdmPolarScreen{*aspect, centre.at("azimuth"), centre.at("elevation"),
+                                    centre.contains("distance") ? centre.at("distance") : 1.0, width.at("azimuth")};
+        else if (aspect && keys(centre, {"X", "Y", "Z"}, {}) && keys(width, {"X"}, {}))
+            screen = AdmCartesianScreen{*aspect, centre.at("X"), centre.at("Y"), centre.at("Z"), width.at("X")};
+        else
+            throw BindingError(Kind::invalid, path, root->where,
+                               "a reference screen needs aspectRatio and a polar or a Cartesian centre and width");
+        if (!detail::adm_screen_valid(*screen))
+            throw BindingError(Kind::invalid, path, root->where,
+                               "reference screen outside the BS.2076 ranges or without edges");
+        return screen;
     }
 
     allocation::Input resolve(const PathOccurrence& ref, const std::string& context) {
@@ -658,6 +738,7 @@ class Compiler {
                     frames_ceil(*result.declared_duration, result.source.sample_rate, id, p.end->where);
                 result.readable_frames = std::min(*result.declared_frames, result.source.frame_count);
             }
+            result.reference_screen = reference_screen(id);
             const auto& contents = edges(id, "audioContentIDRef");
             select_alternatives(id, contents);
             for (const auto& content : contents) {

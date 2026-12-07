@@ -200,6 +200,19 @@ value fraction(ooa_sample_fraction f) {
     return f.numerator ? value(array{f.numerator, f.denominator}) : value(nullptr);
 }
 value optional_double(ooa_adm_optional_double v) { return v.present ? value(v.value) : value(nullptr); }
+// screenEdgeLock as [horizontal, vertical], each an edge name or null.
+value edge_lock(uint32_t horizontal, uint32_t vertical) {
+    static const char* const names[] = {nullptr, "left", "right", "top", "bottom"};
+    const auto name = [](uint32_t edge) { return edge && edge < 5 ? value(names[edge]) : value(nullptr); };
+    return array{name(horizontal), name(vertical)};
+}
+value screen(const ooa_adm_screen &s) {
+    if (s.kind == OOA_ADM_POLAR_SCREEN)
+        return object{{"aspect_ratio", s.aspect_ratio}, {"azimuth", s.azimuth}, {"elevation", s.elevation},
+                      {"distance", s.distance}, {"width_azimuth", s.width_azimuth}};
+    return object{{"aspect_ratio", s.aspect_ratio}, {"centre", array{s.centre.x, s.centre.y, s.centre.z}},
+                  {"width_x", s.width_x}};
+}
 object endpoint_row(const ooa_endpoint &e) {
     return {{"position", array{e.position.x, e.position.y, e.position.z}}, {"gain", e.gain}};
 }
@@ -223,6 +236,10 @@ object endpoint_row(const ooa_endpoint &e, const ooa_extent &size, const ooa_adm
                                    {"max_y", z.max_y}, {"min_z", z.min_z}, {"max_z", z.max_z}});
     }
     row["zone_exclusion"] = std::move(zones);
+    row["screen_ref"] = params && params->screen_ref && params->reference_screen ? screen(*params->reference_screen)
+                                                                                 : value(nullptr);
+    row["screen_edge_lock"] = params ? edge_lock(params->screen_edge_horizontal, params->screen_edge_vertical)
+                                     : edge_lock(0, 0);
     return row;
 }
 // A frame's scene: PCM signals, elements with their speakers, ADM polar and
@@ -272,7 +289,8 @@ object frame_row(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_
                                 {"common_pack_id", text(d.common_pack_id)},
                                 {"speaker_labels", std::move(labels)},
                                 {"cartesian", std::move(cartesian)},
-                                {"gain_ramp", std::move(ramp)}});
+                                {"gain_ramp", std::move(ramp)},
+                                {"screen_edge_lock", edge_lock(d.screen_edge_horizontal, d.screen_edge_vertical)}});
     }
     for (uint32_t i = 0; i < f.update_count; ++i) {
         auto u = sized<ooa_update_view>();

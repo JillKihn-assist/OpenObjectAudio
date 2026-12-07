@@ -603,6 +603,118 @@ static void test_direct_gain_ramp(void) {
     CHECK(!frame);
 }
 
+static ooa_status render_stereo_screen(const scene* s, float out[2][samples], uint32_t mode,
+                                       const ooa_adm_screen* screen) {
+    ooa_render_config config = INIT(ooa_render_config);
+    config.profile = OOA_SCENE_PROFILE;
+    config.sample_rate = 48000;
+    config.epoch = 3;
+    config.layout = OOA_STEREO;
+    config.adm_screen_mode = mode;
+    config.adm_screen = screen;
+    ooa_renderer* renderer = NULL;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+    ooa_frame* frame = NULL;
+    CHECK(create(s, &frame) == OOA_OK);
+    float* planes[2] = {out[0], out[1]};
+    const ooa_audio_buffer buffer = {sizeof(buffer), 2, samples, planes, NULL};
+    ooa_render_result result = INIT(ooa_render_result);
+    const ooa_status status = api.renderer_process(renderer, frame, &buffer, &result);
+    api.frame_release(frame);
+    api.renderer_destroy(renderer);
+    return status;
+}
+
+/* screenRef with its reference screen and screenEdgeLock pass through
+   frame_create and the views; the reproduction screen moves the source. */
+static void test_screens(void) {
+    const char* labels[2] = {"private:unmapped", "M+030"};
+    ooa_adm_screen narrow = {sizeof(narrow), OOA_ADM_POLAR_SCREEN, 1.33, 0, 0, 1, 40};
+    ooa_adm_object_params params = {sizeof(params)};
+    params.screen_ref = 1;
+    params.reference_screen = &narrow;
+    params.screen_edge_vertical = OOA_ADM_EDGE_TOP;
+    scene s;
+    build(&s, labels);
+    s.motion.first_params = s.motion.last_params = &params;
+    s.left.screen_edge_horizontal = OOA_ADM_EDGE_RIGHT;
+    ooa_frame* frame = NULL;
+    CHECK(create(&s, &frame) == OOA_OK);
+    narrow.width_azimuth = 50; /* The frame keeps its own copy. */
+    ooa_update_view update = INIT(ooa_update_view);
+    CHECK(api.frame_update(frame, 0, &update) == OOA_OK && update.last_params);
+    const ooa_adm_object_params* p = update.last_params;
+    CHECK(p->screen_ref == 1 && p->reference_screen && p->reference_screen->kind == OOA_ADM_POLAR_SCREEN &&
+          p->reference_screen->width_azimuth == 40 && p->reference_screen->aspect_ratio == 1.33 &&
+          p->screen_edge_horizontal == OOA_ADM_EDGE_NONE && p->screen_edge_vertical == OOA_ADM_EDGE_TOP);
+    ooa_adm_direct_speaker_view direct = INIT(ooa_adm_direct_speaker_view);
+    CHECK(api.adm_direct_speaker(frame, 0, &direct) == OOA_OK &&
+          direct.screen_edge_horizontal == OOA_ADM_EDGE_RIGHT && direct.screen_edge_vertical == OOA_ADM_EDGE_NONE);
+    /* A view ending before the edges cannot describe a locked loudspeaker. */
+    direct.struct_size = (uint32_t)offsetof(ooa_adm_direct_speaker_view, screen_edge_horizontal);
+    CHECK(api.adm_direct_speaker(frame, 0, &direct) == OOA_ABI_MISMATCH);
+    api.frame_release(frame);
+    narrow.width_azimuth = 40;
+    params.reference_screen = NULL; /* The default screen. */
+    CHECK(create(&s, &frame) == OOA_OK);
+    CHECK(api.frame_update(frame, 0, &update) == OOA_OK && update.last_params->reference_screen &&
+          update.last_params->reference_screen->width_azimuth == 58 &&
+          update.last_params->reference_screen->aspect_ratio == 1.78);
+    api.frame_release(frame);
+
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        /* A static source on the narrow screen's left edge (+20 degrees) maps to
+           the reproduction screen's: +29 by default and +45 for a 90 degree
+           screen, past the left loudspeaker. Without a screen it stays. */
+        scene still;
+        build(&still, labels);
+        still.motion.first = still.motion.last = (ooa_endpoint){{20, 0, 1}, 1};
+        params.reference_screen = &narrow;
+        params.screen_edge_vertical = OOA_ADM_EDGE_NONE;
+        still.motion.first_params = still.motion.last_params = &params;
+        still.frame.elements = (ooa_array){&still.elements[2], 1, sizeof(ooa_element_desc)};
+        const ooa_adm_screen wide = {sizeof(wide), OOA_ADM_POLAR_SCREEN, 1.78, 0, 0, 1, 90};
+        float none[2][samples], plain[2][samples], wider[2][samples];
+        CHECK(render_stereo_screen(&still, none, OOA_ADM_SCREEN_NONE, NULL) == OOA_OK);
+        CHECK(render_stereo_screen(&still, plain, OOA_ADM_SCREEN_DEFAULT, NULL) == OOA_OK);
+        CHECK(render_stereo_screen(&still, wider, OOA_ADM_SCREEN_GIVEN, &wide) == OOA_OK);
+        for (int n = 0; n < samples; ++n) {
+            if (pcm[2][n] == 0) continue;
+            CHECK(fabsf(none[1][n]) > fabsf(plain[1][n]) + 1e-3f && fabsf(plain[1][n]) > 1e-4f);
+            CHECK(fabsf(wider[1][n]) <= 1e-6f);
+        }
+    }
+
+    build(&s, labels);
+    s.motion.last_params = &params;
+    params.screen_ref = 2;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    params.screen_ref = 0; /* A reference screen without screenRef. */
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    params.screen_ref = 1;
+    params.screen_reserved = 1;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    params.screen_reserved = 0;
+    narrow.kind = 2;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    narrow.kind = OOA_ADM_POLAR_SCREEN;
+    narrow.azimuth = 180; /* Behind the listener. */
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    narrow.azimuth = 0;
+    params.screen_edge_horizontal = OOA_ADM_EDGE_TOP;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    params.screen_edge_horizontal = OOA_ADM_EDGE_BOTTOM + 1;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    params.screen_edge_horizontal = OOA_ADM_EDGE_NONE;
+    s.left.screen_edge_vertical = OOA_ADM_EDGE_LEFT;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    s.left.screen_edge_vertical = OOA_ADM_EDGE_NONE;
+    build_cartesian(&s, labels);
+    s.motion.last_params = &params;
+    CHECK(create(&s, &frame) == OOA_UNSUPPORTED);
+    CHECK(!frame);
+}
+
 typedef struct {
     uint8_t* data;
     uint64_t size;
@@ -651,7 +763,8 @@ static ooa_frame* rebuild(const ooa_frame* source) {
                 v.distance, v.gain, v.azimuth_min, v.azimuth_max, v.elevation_min, v.elevation_max, v.distance_min,
                 v.distance_max, v.low_pass, v.high_pass, v.common_pack_id, v.speaker_labels, v.speaker_label_count,
                 v.cartesian, 0, v.cartesian_position, v.gain_ramp, 0, v.ramp_begin_sample, v.ramp_end_sample,
-                v.ramp_begin_fraction, v.ramp_end_fraction, v.ramp_first_gain};
+                v.ramp_begin_fraction, v.ramp_end_fraction, v.ramp_first_gain, v.screen_edge_horizontal,
+                v.screen_edge_vertical};
             elements[i].adm_direct_speaker = &direct[i];
             continue;
         }
@@ -761,6 +874,7 @@ int main(int argc, char** argv) {
     test_divergence();
     test_zones();
     test_direct_gain_ramp();
+    test_screens();
     if (argc == 2 && supported(OOA_CAP_ADM_READ) && supported(OOA_CAP_SCENE_RENDER)) {
         test_rebuilt_adm(argv[1], "programmes.wav", OOA_STEREO, 2);
         test_rebuilt_adm(argv[1], "height-bed.wav", OOA_7_1_2_TOP_SIDE, 10);
@@ -771,6 +885,7 @@ int main(int argc, char** argv) {
         test_rebuilt_adm(argv[1], "zones.wav", OOA_5_1, 6);
         test_rebuilt_adm(argv[1], "parents.wav", OOA_STEREO, 2);
         test_rebuilt_adm(argv[1], "ds-gain.wav", OOA_5_1, 6);
+        test_rebuilt_adm(argv[1], "screen.wav", OOA_5_1, 6);
     }
     return 0;
 }

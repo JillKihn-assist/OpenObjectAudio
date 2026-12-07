@@ -198,9 +198,7 @@ void validation() {
               e.path.find("AO_1001/AP_00031001/AC_00031001/AB_00031001_00000001[0]") != e.path.npos &&
               e.path.ends_with("/diffuse"),
           "source provenance");
-    for (const auto* body :
-         {"<screenRef>1</screenRef>",
-          "<headLocked>1</headLocked>", "<future/>"})
+    for (const auto* body : {"<headLocked>1</headLocked>", "<future/>"})
         rejects(Kind::unsupported, [&] { compile_timeline(source(block(body)), limits); });
     auto neutral =
         block("<cartesian>0</cartesian><width>0</width><height>0</height><depth>0</depth>"
@@ -570,6 +568,108 @@ void zone_exclusion() {
     });
     check(e.path.find("zoneExclusion") != std::string::npos, "Cartesian block zones " + e.path);
 }
+void screen() {
+    // screenRef keeps the selected programme's reference screen, or the
+    // default one; screenEdgeLock comes from the azimuth and elevation
+    // positions of polar Objects and DirectSpeakers blocks.
+    const auto in_programme = [](std::string blocks, std::string reference) {
+        return bind_source(defs(ac, pack, blocks) + object("AO_1001", track_refs()) +
+                           "<audioProgramme audioProgrammeID='APR_1001' audioProgrammeName='Programme'>" +
+                           ref("audioContentIDRef", "ACO_1001") + reference + "</audioProgramme>" +
+                           "<audioContent audioContentID='ACO_1001' audioContentName='Content'>" +
+                           ref("audioObjectIDRef", "AO_1001") + "</audioContent>");
+    };
+    const auto state = [](const CompiledTimeline& scene) {
+        const auto plan = scene.plan_frame(0, 1);
+        return std::get<AdmPolarRamp>(std::get<MonoObject>(plan.elements.at(0).content).initial).last;
+    };
+    const auto screen_of = [](std::string centre, std::string width, std::string aspect = "1.33") {
+        return "<audioProgrammeReferenceScreen aspectRatio='" + aspect + "'><screenCentrePosition " + centre +
+               "/><screenWidth " + width + "/></audioProgrammeReferenceScreen>";
+    };
+    const auto narrow = screen_of("azimuth='0' elevation='0'", "azimuth='40'");
+    auto scene = compile_timeline(in_programme(block("<screenRef>1</screenRef>", {}, 20), narrow), limits);
+    auto s = state(scene);
+    const auto* polar = s.screen_ref ? std::get_if<AdmPolarScreen>(&*s.screen_ref) : nullptr;
+    check(polar && polar->aspect_ratio == 1.33 && polar->azimuth == 0 && polar->distance == 1 &&
+              polar->width_azimuth == 40,
+          "programme reference screen");
+    // The narrow screen's left edge (20 degrees) maps to the default
+    // reproduction screen's (29 degrees), nearer the front left loudspeaker.
+    const auto scaled = render(scene, 0, {1});
+    const auto plain = render(compile_timeline(in_programme(block({}, {}, 20), narrow), limits), 0, {1});
+    check(scaled[0][0] > plain[0][0] + .1f && scaled[2][0] < plain[2][0], "screen scaling moves the source");
+    s = state(compile_timeline(
+        in_programme(block("<screenRef>1</screenRef>"),
+                     screen_of("X='-0.3' Y='0.9' Z='0.1'", "X='1.2'", "1.5")),
+        limits));
+    const auto* box = s.screen_ref ? std::get_if<AdmCartesianScreen>(&*s.screen_ref) : nullptr;
+    check(box && box->x == -0.3 && box->y == 0.9 && box->z == 0.1 && box->width_x == 1.2 && box->aspect_ratio == 1.5,
+          "Cartesian reference screen");
+    for (auto without : {compile_timeline(in_programme(block("<screenRef>1</screenRef>"), {}), limits),
+                         compile_timeline(source(block("<screenRef>1</screenRef>")), limits)}) {
+        s = state(without);
+        polar = s.screen_ref ? std::get_if<AdmPolarScreen>(&*s.screen_ref) : nullptr;
+        check(polar && polar->aspect_ratio == 1.78 && polar->width_azimuth == 58, "default reference screen");
+    }
+    check(!state(compile_timeline(in_programme(block("<screenRef>0</screenRef>"), narrow), limits)).screen_ref,
+          "screenRef 0");
+
+    const auto locked = cblock("<position coordinate='azimuth' screenEdgeLock='right'>10</position>"
+                               "<position coordinate='elevation' screenEdgeLock='top'>0</position>");
+    scene = compile_timeline(source(locked), limits);
+    s = state(scene);
+    check(s.screen_edge_lock.horizontal == AdmScreenEdge::right && s.screen_edge_lock.vertical == AdmScreenEdge::top,
+          "object screen edge lock");
+    const auto pcm = render(scene, 0, {1});
+    check(pcm[1][0] > pcm[0][0], "locked to the right screen edge");
+    rejects(Kind::invalid, [&] {
+        compile_timeline(source(block("<position coordinate='distance' screenEdgeLock='left'>1</position>")), limits);
+    });
+    rejects(Kind::unsupported,
+            [&] { compile_timeline(source(cblock(xyz("0", "1", "0"), "<screenRef>1</screenRef>")), limits); });
+    rejects(Kind::unsupported, [&] {
+        compile_timeline(source(cblock("<cartesian>1</cartesian><position coordinate='X' screenEdgeLock='left'>0"
+                                       "</position><position coordinate='Y'>1</position>")),
+                         limits);
+    });
+
+    const std::string ds = "AC_00011001", ap = "AP_00011001";
+    const auto direct = [&](std::string positions) {
+        return compile_timeline(bind_source(defs(ds, ap, cblock(positions)) + object("AO_1001", track_refs(ap, uid)),
+                                            {{1, uid, ds + "_00", ap, 0}}),
+                                limits);
+    };
+    auto speaker_scene = direct("<position coordinate='azimuth' screenEdgeLock='left'>20</position>"
+                                "<position coordinate='elevation'>0</position>");
+    const auto plan = speaker_scene.plan_frame(0, 1);
+    const auto& speaker = std::get<AdmDirectSpeaker>(plan.elements.at(0).content);
+    check(speaker.screen_edge_lock.horizontal == AdmScreenEdge::left &&
+              speaker.screen_edge_lock.vertical == AdmScreenEdge::none,
+          "DirectSpeakers screen edge lock");
+    rejects(Kind::invalid, [&] {
+        direct("<position coordinate='azimuth'>20</position><position coordinate='azimuth' bound='min' "
+               "screenEdgeLock='left'>0</position><position coordinate='elevation'>0</position>");
+    });
+
+    auto invalid = [&](std::string reference) {
+        return rejects(Kind::invalid, [&] { in_programme(block({}), reference); });
+    };
+    invalid("<audioProgrammeReferenceScreen aspectRatio='1.78'><screenCentrePosition azimuth='0' elevation='0'/>"
+            "</audioProgrammeReferenceScreen>");
+    invalid(screen_of("azimuth='0' elevation='0'", "X='0.5'"));
+    invalid(screen_of("azimuth='180' elevation='0'", "azimuth='58'"));
+    invalid(screen_of("azimuth='0' elevation='0'", "azimuth='58'", "wide"));
+    invalid(screen_of("azimuth='0' elevation='0' X='1'", "azimuth='58'"));
+    invalid(screen_of("X='0' Y='1'", "X='0.5'"));
+    bool duplicate = false;
+    try {
+        in_programme(block({}), narrow + narrow);
+    } catch (const std::exception&) {
+        duplicate = true;
+    }
+    check(duplicate, "document parsing rejects a second reference screen");
+}
 void parent_gain() {
     // A parent's gain and mute apply to the PCM of the child below it, once.
     auto nested = [&](std::string parent_controls) {
@@ -741,6 +841,7 @@ int main() {
         channel_lock();
         divergence();
         zone_exclusion();
+        screen();
         parent_gain();
         direct_gain_ramp();
         frame_label_budget();

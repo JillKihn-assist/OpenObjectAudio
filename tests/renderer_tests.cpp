@@ -27,6 +27,11 @@ std::unique_ptr<EarRenderer> renderer(const SpeakerLayout& layout) {
     check(setup.error == RenderError::none && setup.renderer != nullptr, "renderer setup");
     return std::move(setup.renderer);
 }
+std::unique_ptr<EarRenderer> renderer(const SpeakerLayout& layout, std::optional<AdmScreen> screen) {
+    auto setup = EarRenderer::create(layout, 48000, 7, {screen});
+    check(setup.error == RenderError::none && setup.renderer != nullptr, "renderer setup with a screen");
+    return std::move(setup.renderer);
+}
 auto frame(const SceneFrameData& data) {
     auto result = SceneFrame::create(data);
     check(static_cast<bool>(result), "validated test scene");
@@ -678,6 +683,150 @@ void zone_exclusion_ear_reference() {
     close(out.planes[2][0], 1, 1e-6, "power moved to the centre");
 }
 
+void screen_ear_reference() {
+    // Python EAR 5bb17b4 GainCalc and DirectSpeakersPanner with a reproduction
+    // screen in the layout, in each target's channel order: screenRef scaling
+    // between polar and Cartesian reference and reproduction screens (including
+    // positions off screen and behind), screenEdgeLock, both with channel lock,
+    // and no reproduction screen, which changes nothing.
+    struct ScreenCase {
+        AdmPolarState state;
+        std::optional<AdmScreen> screen;
+        std::vector<double> gains;
+    };
+    const auto on_screen = [](double azimuth, double elevation, double distance, AdmExtent extent,
+                              std::optional<AdmScreen> reference, AdmScreenEdgeLock lock = {},
+                              std::optional<AdmChannelLock> channel = std::nullopt) {
+        AdmPolarState state{azimuth, elevation, distance, 1, extent, channel};
+        state.screen_ref = std::move(reference);
+        state.screen_edge_lock = lock;
+        return state;
+    };
+    const auto edge_speaker = [](double azimuth, double elevation, std::optional<double> min,
+                                 std::optional<double> max, AdmScreenEdgeLock lock) {
+        AdmDirectSpeaker speaker;
+        speaker.position = {azimuth, elevation, 1};
+        speaker.azimuth_min = min;
+        speaker.azimuth_max = max;
+        speaker.screen_edge_lock = lock;
+        return speaker;
+    };
+    const std::vector<ScreenCase> seven{
+        {on_screen(20, 5, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{}}), AdmScreen{AdmPolarScreen{}}, {0.807574048457, 0, 0.526694158378, 0, 0, 0, 0, 0, 0.265362807848, 0, 0, 0}},
+        {on_screen(20, 5, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{}}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0.925689679152, 0, 0, 0, 0.026390313097, 0, 0, 0, 0.37736211957, 0, 0, 0}},
+        {on_screen(-10, -8, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{}}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0, 0.730516285861, 0.682895274615, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {on_screen(60, 20, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{}}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0, 0, 0, 0, 0.354548586915, 0, 0, 0, 0.80346568773, 0, 0.478265813285, 0}},
+        {on_screen(150, 0, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{}}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0, 0, 0, 0, 0, 0, 0.950087510202, 0.311983529948, 0, 0, 0, 0}},
+        {on_screen(-120, 40, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{1.33, 10, 5, 1, 40}}), AdmScreen{AdmPolarScreen{}}, {0, 0, 0, 0, 0, 0, 0, 0, 0.038479122666, 0.176008156784, 0.038479122666, 0.98288343306}},
+        {on_screen(5, 2, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{1.33, 10, 5, 1, 40}}), AdmScreen{AdmPolarScreen{2.0, -15, 10, 1, 70}}, {0, 0.896316869363, 0.311599801818, 0, 0, 0, 0, 0, 0, 0.315470494978, 0, 0}},
+        {on_screen(-25, -15, 0.7, {0, 0, 0}, AdmScreen{AdmCartesianScreen{1.78, 0, 1, 0, 0.6}}), AdmScreen{AdmPolarScreen{2.0, -15, 10, 1, 70}}, {1.353599e-05, 0.765138856901, 1.353599e-05, 0, 1.353599e-05, 0.643864380187, 1.353599e-05, 1.353599e-05, 0, 0.001090261268, 0, 0}},
+        {on_screen(30, 10, 1, {20, 10, 0}, AdmScreen{AdmPolarScreen{2.0, -15, 10, 1, 70}}), AdmScreen{AdmPolarScreen{1.6, 0, -5, 0.6, 100}}, {0.738189179949, 0, 0, 0, 0.674030547799, 0, 0, 0, 0.02756002976, 0, 0, 0}},
+        {on_screen(0, 0, 1, {0, 0, 0}, AdmScreen{AdmCartesianScreen{1.5, -0.3, 0.9, 0.1, 1.2}}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0, 0.857890789333, 0.513832067487, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {on_screen(10, 3, 1, {0, 0, 0}, std::nullopt), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0.347574304419, 0, 0.92683478118, 0, 0, 0, 0, 0, 0.142018982191, 0, 0, 0}},
+        {on_screen(10, 3, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{1.33, 10, 5, 1, 40}}), std::nullopt, {0.347574304419, 0, 0.92683478118, 0, 0, 0, 0, 0, 0.142018982191, 0, 0, 0}},
+        {on_screen(80, 70, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{1.6, 0, -5, 0.6, 100}}), AdmScreen{AdmCartesianScreen{1.5, -0.3, 0.9, 0.1, 1.2}}, {0, 0, 0, 0, 0, 0, 0, 0, 0.671216426639, 0.296248402044, 0.611508198786, 0.296248402044}},
+        {on_screen(-170, -30, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{2.0, -15, 10, 1, 70}}), AdmScreen{AdmPolarScreen{1.33, 10, 5, 1, 40}}, {0, 0, 0, 0, 0, 0, 0.528242838308, 0.849093342204, 0, 0, 0, 0}},
+        {on_screen(10, 0, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::left, AdmScreenEdge::none}), AdmScreen{AdmPolarScreen{}}, {0.99935268401, 0, 0.035975171464, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {on_screen(10, 0, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::right, AdmScreenEdge::none}), AdmScreen{AdmPolarScreen{}}, {0, 0.99935268401, 0.035975171464, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {on_screen(10, 0, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::none, AdmScreenEdge::top}), AdmScreen{AdmPolarScreen{}}, {0, 0, 0.702951777182, 0, 0, 0, 0, 0, 0.69511402934, 0.150583150358, 0, 0}},
+        {on_screen(-40, 20, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::none, AdmScreenEdge::bottom}), AdmScreen{AdmPolarScreen{}}, {0, 0.975257290038, 0, 0, 0, 0.2210728799, 0, 0, 0, 0, 0, 0}},
+        {on_screen(100, 10, 0.5, {0, 0, 0}, std::nullopt, {AdmScreenEdge::left, AdmScreenEdge::top}), AdmScreen{AdmPolarScreen{}}, {0.496029113099, 0, 0.274569203103, 0, 0.165018055185, 0, 0, 0, 0.798608988883, 0.108293891533, 0.040636497515, 0.013442623643}},
+        {on_screen(0, 0, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::right, AdmScreenEdge::bottom}), AdmScreen{AdmPolarScreen{2.0, -15, 10, 1, 70}}, {0, 0.877201048897, 0, 0, 0, 0.480123233987, 0, 0, 0, 0, 0, 0}},
+        {on_screen(0, 0, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::left, AdmScreenEdge::top}), AdmScreen{AdmCartesianScreen{1.5, -0.3, 0.9, 0.1, 1.2}}, {0, 0, 0, 0, 0.234251588324, 0, 0, 0, 0.970330485424, 0, 0.059874388728, 0}},
+        {on_screen(20, 0, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::left, AdmScreenEdge::none}), std::nullopt, {0.891659211467, 0, 0.452707246028, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {on_screen(-30, 10, 1, {30, 0, 0}, std::nullopt, {AdmScreenEdge::right, AdmScreenEdge::none}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0, 0.720143409431, 0.018167167851, 0, 0, 0.450303815045, 0, 0, 0, 0.527531561976, 0, 0.000590880852}},
+        {on_screen(40, 0, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::none, AdmScreenEdge::top}), AdmScreen{AdmPolarScreen{1.6, 0, -5, 0.6, 100}}, {0, 0, 0, 0, 0.077496027738, 0, 0, 0, 0.991550620879, 0, 0.104027553656, 0}},
+        {on_screen(15, 5, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{1.33, 10, 5, 1, 40}}, {AdmScreenEdge::left, AdmScreenEdge::none}, AdmChannelLock{}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {on_screen(-5, -3, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{}}, {AdmScreenEdge::none, AdmScreenEdge::top}, AdmChannelLock{0.6}), AdmScreen{AdmPolarScreen{2.0, -15, 10, 1, 70}}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 1.0, 0, 0}},
+        {on_screen(50, 0, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {AdmScreenEdge::none, AdmScreenEdge::none}, AdmChannelLock{}), AdmScreen{AdmPolarScreen{}}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}};
+    const std::vector<ScreenCase> five{
+        {on_screen(20, 5, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{}}), AdmScreen{AdmPolarScreen{}}, {0.807574048457, 0, 0.526694158378, 0, 0, 0, 0.265362807848, 0, 0, 0}},
+        {on_screen(20, 5, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{}}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0.930613604837, 0, 0, 0, 0.017167059816, 0, 0.365538152905, 0, 0.006743094345, 0}},
+        {on_screen(-10, -8, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{}}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0, 0.730516285861, 0.682895274615, 0, 0, 0, 0, 0, 0, 0}},
+        {on_screen(60, 20, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{}}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0.266379424088, 0, 0, 0, 0.22553177858, 0, 0.715200666989, 0, 0.605529045721, 0}},
+        {on_screen(150, 0, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{}}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0, 0, 0, 0, 0.823405019742, 0.567454115734, 0, 0, 0, 0}},
+        {on_screen(-120, 40, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{1.33, 10, 5, 1, 40}}), AdmScreen{AdmPolarScreen{}}, {0, 0, 0, 0, 0, 0, 0.038479122666, 0.176008156784, 0.038479122666, 0.98288343306}},
+        {on_screen(5, 2, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{1.33, 10, 5, 1, 40}}), AdmScreen{AdmPolarScreen{2.0, -15, 10, 1, 70}}, {0, 0.896316869363, 0.311599801818, 0, 0, 0, 0, 0.315470494978, 0, 0}},
+        {on_screen(-25, -15, 0.7, {0, 0, 0}, AdmScreen{AdmCartesianScreen{1.78, 0, 1, 0, 0.6}}), AdmScreen{AdmPolarScreen{2.0, -15, 10, 1, 70}}, {0, 0.868057421555, 0, 0, 0, 0.496463346494, 0, 0.000590666871, 0, 0.000331035943}},
+        {on_screen(30, 10, 1, {20, 10, 0}, AdmScreen{AdmPolarScreen{2.0, -15, 10, 1, 70}}), AdmScreen{AdmPolarScreen{1.6, 0, -5, 0.6, 100}}, {0.85939486826, 0, 0, 0, 0.511017445325, 0, 0.01509341712, 0, 0.008591841578, 0}},
+        {on_screen(0, 0, 1, {0, 0, 0}, AdmScreen{AdmCartesianScreen{1.5, -0.3, 0.9, 0.1, 1.2}}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0, 0.857890789333, 0.513832067487, 0, 0, 0, 0, 0, 0, 0}},
+        {on_screen(10, 3, 1, {0, 0, 0}, std::nullopt), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0.347574304419, 0, 0.92683478118, 0, 0, 0, 0.142018982191, 0, 0, 0}},
+        {on_screen(10, 3, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{1.33, 10, 5, 1, 40}}), std::nullopt, {0.347574304419, 0, 0.92683478118, 0, 0, 0, 0.142018982191, 0, 0, 0}},
+        {on_screen(80, 70, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{1.6, 0, -5, 0.6, 100}}), AdmScreen{AdmCartesianScreen{1.5, -0.3, 0.9, 0.1, 1.2}}, {0, 0, 0, 0, 0, 0, 0.671216426639, 0.296248402044, 0.611508198786, 0.296248402044}},
+        {on_screen(-170, -30, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{2.0, -15, 10, 1, 70}}), AdmScreen{AdmPolarScreen{1.33, 10, 5, 1, 40}}, {0, 0, 0, 0, 0.64483973969, 0.764317807013, 0, 0, 0, 0}},
+        {on_screen(10, 0, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::left, AdmScreenEdge::none}), AdmScreen{AdmPolarScreen{}}, {0.99935268401, 0, 0.035975171464, 0, 0, 0, 0, 0, 0, 0}},
+        {on_screen(10, 0, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::right, AdmScreenEdge::none}), AdmScreen{AdmPolarScreen{}}, {0, 0.99935268401, 0.035975171464, 0, 0, 0, 0, 0, 0, 0}},
+        {on_screen(10, 0, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::none, AdmScreenEdge::top}), AdmScreen{AdmPolarScreen{}}, {0, 0, 0.702951777182, 0, 0, 0, 0.69511402934, 0.150583150358, 0, 0}},
+        {on_screen(-40, 20, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::none, AdmScreenEdge::bottom}), AdmScreen{AdmPolarScreen{}}, {0, 0.983351066473, 0, 0, 0, 0.181715932341, 0, 0, 0, 0}},
+        {on_screen(100, 10, 0.5, {0, 0, 0}, std::nullopt, {AdmScreenEdge::left, AdmScreenEdge::top}), AdmScreen{AdmPolarScreen{}}, {0.589739681688, 0, 0.270094093164, 0, 0.09463887317, 0, 0.741627589387, 0.106528846274, 0.093621761758, 0.013223526898}},
+        {on_screen(0, 0, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::right, AdmScreenEdge::bottom}), AdmScreen{AdmPolarScreen{2.0, -15, 10, 1, 70}}, {0, 0.927050648597, 0, 0, 0, 0.374936121141, 0, 0, 0, 0}},
+        {on_screen(0, 0, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::left, AdmScreenEdge::top}), AdmScreen{AdmCartesianScreen{1.5, -0.3, 0.9, 0.1, 1.2}}, {0.309368889066, 0, 0, 0, 0.082232929904, 0, 0.91558682659, 0, 0.243370907654, 0}},
+        {on_screen(20, 0, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::left, AdmScreenEdge::none}), std::nullopt, {0.891659211467, 0, 0.452707246028, 0, 0, 0, 0, 0, 0, 0}},
+        {on_screen(-30, 10, 1, {30, 0, 0}, std::nullopt, {AdmScreenEdge::right, AdmScreenEdge::none}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0, 0.882828105485, 0.017010194611, 0, 0, 0.262399087153, 0, 0.376815734385, 0, 0.097374590248}},
+        {on_screen(40, 0, 1, {0, 0, 0}, std::nullopt, {AdmScreenEdge::none, AdmScreenEdge::top}), AdmScreen{AdmPolarScreen{1.6, 0, -5, 0.6, 100}}, {0.105610807978, 0, 0, 0, 0.018525533121, 0, 0.979282938429, 0, 0.171779184896, 0}},
+        {on_screen(15, 5, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{1.33, 10, 5, 1, 40}}, {AdmScreenEdge::left, AdmScreenEdge::none}, AdmChannelLock{}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {on_screen(-5, -3, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{}}, {AdmScreenEdge::none, AdmScreenEdge::top}, AdmChannelLock{0.6}), AdmScreen{AdmPolarScreen{2.0, -15, 10, 1, 70}}, {0, 0, 0, 0, 0, 0, 0, 1.0, 0, 0}},
+        {on_screen(50, 0, 1, {0, 0, 0}, AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {AdmScreenEdge::none, AdmScreenEdge::none}, AdmChannelLock{}), AdmScreen{AdmPolarScreen{}}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}};
+    const std::vector<std::tuple<AdmDirectSpeaker, std::optional<AdmScreen>, std::vector<double>>> seven_ds{
+        {edge_speaker(20, 0, std::nullopt, std::nullopt, {AdmScreenEdge::left, AdmScreenEdge::none}), AdmScreen{AdmPolarScreen{}}, {0.99935268401, 0, 0.035975171464, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {edge_speaker(20, 0, std::nullopt, std::nullopt, {AdmScreenEdge::right, AdmScreenEdge::none}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0, 0.939070801588, 0, 0, 0, 0.343723769333, 0, 0, 0, 0, 0, 0}},
+        {edge_speaker(-20, 10, std::nullopt, std::nullopt, {AdmScreenEdge::none, AdmScreenEdge::top}), AdmScreen{AdmPolarScreen{}}, {0, 0.198813973364, 0.477297812658, 0, 0, 0, 0, 0, 0, 0.855955490681, 0, 0}},
+        {edge_speaker(0, 0, -40, 40, {AdmScreenEdge::left, AdmScreenEdge::none}), AdmScreen{AdmPolarScreen{}}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {edge_speaker(25, 0, std::nullopt, std::nullopt, {AdmScreenEdge::left, AdmScreenEdge::none}), std::nullopt, {0.97939011661, 0, 0.201977720275, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {edge_speaker(110, 0, std::nullopt, std::nullopt, {AdmScreenEdge::right, AdmScreenEdge::bottom}), AdmScreen{AdmPolarScreen{2.0, -15, 10, 1, 70}}, {0, 0.877201048897, 0, 0, 0, 0.480123233987, 0, 0, 0, 0, 0, 0}},
+        {edge_speaker(0, 0, std::nullopt, std::nullopt, {AdmScreenEdge::left, AdmScreenEdge::none}), AdmScreen{AdmPolarScreen{1.33, 10, 5, 1, 40}}, {0.999998994689, 0, 0, 0, 0.001417963686, 0, 0, 0, 0, 0, 0, 0}}};
+    const std::vector<std::tuple<AdmDirectSpeaker, std::optional<AdmScreen>, std::vector<double>>> five_ds{
+        {edge_speaker(20, 0, std::nullopt, std::nullopt, {AdmScreenEdge::left, AdmScreenEdge::none}), AdmScreen{AdmPolarScreen{}}, {0.99935268401, 0, 0.035975171464, 0, 0, 0, 0, 0, 0, 0}},
+        {edge_speaker(20, 0, std::nullopt, std::nullopt, {AdmScreenEdge::right, AdmScreenEdge::none}), AdmScreen{AdmPolarScreen{1.78, 0, 0, 1, 90}}, {0, 0.961559262097, 0, 0, 0, 0.274597497214, 0, 0, 0, 0}},
+        {edge_speaker(-20, 10, std::nullopt, std::nullopt, {AdmScreenEdge::none, AdmScreenEdge::top}), AdmScreen{AdmPolarScreen{}}, {0, 0.198813973364, 0.477297812658, 0, 0, 0, 0, 0.855955490681, 0, 0}},
+        {edge_speaker(0, 0, -40, 40, {AdmScreenEdge::left, AdmScreenEdge::none}), AdmScreen{AdmPolarScreen{}}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {edge_speaker(25, 0, std::nullopt, std::nullopt, {AdmScreenEdge::left, AdmScreenEdge::none}), std::nullopt, {0.97939011661, 0, 0.201977720275, 0, 0, 0, 0, 0, 0, 0}},
+        {edge_speaker(110, 0, std::nullopt, std::nullopt, {AdmScreenEdge::right, AdmScreenEdge::bottom}), AdmScreen{AdmPolarScreen{2.0, -15, 10, 1, 70}}, {0, 0.927050648597, 0, 0, 0, 0.374936121141, 0, 0, 0, 0}},
+        {edge_speaker(0, 0, std::nullopt, std::nullopt, {AdmScreenEdge::left, AdmScreenEdge::none}), AdmScreen{AdmPolarScreen{1.33, 10, 5, 1, 40}}, {0.999999223339, 0, 0, 0, 0.001246322867, 0, 0, 0, 0, 0}}};
+    for (const auto& [layout, table] : {std::pair{seven_one_four_target(), &seven},
+                                        std::pair{five_one_four_target(), &five}}) {
+        for (const auto& [state, screen, gains] : *table) {
+            auto session = renderer(layout, screen);
+            const auto out = render(*session, point(0, 1, AdmPolarRamp{0, 0, state, state}));
+            for (std::size_t c = 0; c < gains.size(); ++c)
+                close(out.planes[c][0], gains[c], 1e-6, "Python EAR screen gains");
+        }
+    }
+    for (const auto& [layout, table] : {std::pair{seven_one_four_target(), &seven_ds},
+                                        std::pair{five_one_four_target(), &five_ds}}) {
+        for (const auto& [speaker, screen, gains] : *table) {
+            auto session = renderer(layout, screen);
+            check_direct_pcm(*session, speaker, gains, "Python EAR DirectSpeakers screen edge lock");
+        }
+    }
+    // A wider reproduction screen moves a source on the reference screen's
+    // left edge (29 degrees) to its own (45 degrees): from the front left
+    // loudspeaker towards the side.
+    const AdmPolarState edge = on_screen(29, 0, 1, {}, AdmPolarScreen{});
+    auto plain = renderer(seven_one_four_target(), AdmPolarScreen{});
+    auto wide = renderer(seven_one_four_target(), AdmPolarScreen{1.78, 0, 0, 1, 90});
+    const auto near_front = render(*plain, point(0, 1, AdmPolarRamp{0, 0, edge, edge}));
+    const auto widened = render(*wide, point(0, 1, AdmPolarRamp{0, 0, edge, edge}));
+    check(near_front.planes[4][0] < 1e-6f && widened.planes[4][0] > .3f && widened.planes[0][0] < near_front.planes[0][0],
+          "screen scaling moves the source with the screen edge");
+    // Screens whose edges are undefined: behind the listener, over a pole.
+    check(EarRenderer::create(seven_one_four_target(), 48000, 7, {AdmPolarScreen{1.78, 180, 0, 1, 58}}).error ==
+              RenderError::invalid_screen,
+          "screen behind the listener");
+    check(EarRenderer::create(seven_one_four_target(), 48000, 7, {AdmPolarScreen{0.2, 10, 80, 1, 60}}).error ==
+              RenderError::invalid_screen,
+          "screen over the zenith");
+    check(!is_valid(AdmPolarScreen{1.78, 0, 0, 0, 58}) && !is_valid(AdmCartesianScreen{1.78, 0, 1, 0, 0}) &&
+              !is_valid(AdmPolarScreen{0, 0, 0, 1, 58}) && is_valid(AdmCartesianScreen{1.78, 0, 0, 0, 1}),
+          "screen ranges");
+    auto bad = edge;
+    bad.screen_ref = AdmPolarScreen{1.78, 180, 0, 1, 58};
+    check(!SceneFrame::create(point(0, 1, AdmPolarRamp{0, 0, bad, bad})), "reference screen behind the listener");
+    bad = edge;
+    bad.screen_edge_lock.horizontal = AdmScreenEdge::top;
+    check(!SceneFrame::create(point(0, 1, AdmPolarRamp{0, 0, bad, bad})), "vertical edge as a horizontal lock");
+}
+
 void adm_direct_routing() {
     static constexpr const char* lfe_urn = "urn:itu:bs:2051:0:speaker:LFE";
     auto stereo = renderer(make_layout(LayoutPreset::stereo));
@@ -1220,6 +1369,7 @@ int main() {
         channel_lock_ear_reference();
         divergence_ear_reference();
         zone_exclusion_ear_reference();
+        screen_ear_reference();
         adm_direct_routing();
         adm_direct_mixing_and_lifecycle();
         adm_direct_failures();

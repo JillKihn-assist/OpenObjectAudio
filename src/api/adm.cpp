@@ -376,6 +376,10 @@ ooa_status OOA_CALL adm_direct_speaker(const ooa_frame* frame, uint32_t index, o
         return OOA_ABI_MISMATCH;
     if (direct.gain_ramp && out && out->struct_size < OOA_END_FIELD(ooa_adm_direct_speaker_view, ramp_first_gain))
         return OOA_ABI_MISMATCH;
+    const auto& lock = direct.screen_edge_lock;
+    const bool locked = lock.horizontal != ooa::AdmScreenEdge::none || lock.vertical != ooa::AdmScreenEdge::none;
+    if (locked && out && out->struct_size < OOA_END_FIELD(ooa_adm_direct_speaker_view, screen_edge_vertical))
+        return OOA_ABI_MISMATCH;
     ooa_adm_direct_speaker_view v{};
     v.signal_id = static_cast<uint64_t>(direct.signal);
     v.azimuth = direct.position.azimuth;
@@ -405,6 +409,8 @@ ooa_status OOA_CALL adm_direct_speaker(const ooa_frame* frame, uint32_t index, o
         v.ramp_end_fraction = {ramp->end_fraction.numerator, ramp->end_fraction.denominator};
         v.ramp_first_gain = ramp->first;
     }
+    v.screen_edge_horizontal = uint32_t(lock.horizontal);
+    v.screen_edge_vertical = uint32_t(lock.vertical);
     return output(out, v);
 }
 } // namespace host

@@ -183,7 +183,42 @@ AdmDirectSpeaker read_target(const adm::AudioBlockFormatDirectSpeakers& block,
 
 bool polar_block(const adm::AudioBlockFormatObjects& b) { return !b.has<adm::CartesianPosition>(); }
 
+bool edge_lock_attribute(const SourceProperty& p) {
+    return p.attribute && !p.parent_property && p.path == "audioBlockFormat/position" &&
+           p.local_name == "screenEdgeLock";
+}
+
+template <class Position> AdmScreenEdgeLock edge_lock(const Position& position) {
+    AdmScreenEdgeLock lock;
+    if (!position.template has<adm::ScreenEdgeLock>())
+        return lock;
+    const auto edges = position.template get<adm::ScreenEdgeLock>();
+    if (edges.template has<adm::HorizontalEdge>())
+        lock.horizontal = edges.template get<adm::HorizontalEdge>().get() == "left" ? AdmScreenEdge::left
+                                                                                 : AdmScreenEdge::right;
+    if (edges.template has<adm::VerticalEdge>())
+        lock.vertical = edges.template get<adm::VerticalEdge>().get() == "top" ? AdmScreenEdge::top
+                                                                             : AdmScreenEdge::bottom;
+    return lock;
+}
+
+// libadm reads screenEdgeLock only from the unbounded azimuth and elevation
+// positions and drops it elsewhere, so each authored attribute must appear.
+void check_edge_locks(const std::vector<const SourceProperty*>& properties, std::size_t block,
+                      const AdmScreenEdgeLock& lock, const Context& ctx) {
+    const auto authored = std::count_if(properties.begin(), properties.end(), [&](const SourceProperty* p) {
+        return p->block_index == block && edge_lock_attribute(*p);
+    });
+    const auto read = int(lock.horizontal != AdmScreenEdge::none) + int(lock.vertical != AdmScreenEdge::none);
+    if (authored != read)
+        ctx.fail(Kind::invalid, "position/screenEdgeLock",
+                 "screenEdgeLock belongs on the azimuth or elevation position itself");
+}
+
 bool consumed(const SourceProperty& p, const adm::AudioBlockFormatObjects& b, const SourceBlock&) {
+    // BS.2127 handles screens for Cartesian blocks with allocentric compensation.
+    if (edge_lock_attribute(p))
+        return polar_block(b);
     if (p.attribute && !p.parent_property) {
         // BS.2127 locks polar blocks to the real loudspeakers; Cartesian blocks
         // lock in the allocentric panner, which this renderer does not have.
@@ -201,7 +236,7 @@ bool consumed(const SourceProperty& p, const adm::AudioBlockFormatObjects& b, co
     if (p.local_name == "diffuse")
         return b.get<adm::Diffuse>().get() == 0;
     if (p.local_name == "screenRef")
-        return !b.get<adm::ScreenRef>().get();
+        return polar_block(b) || !b.get<adm::ScreenRef>().get();
     if (p.local_name == "channelLock")
         return polar_block(b) || !b.get<adm::ChannelLock>().get<adm::ChannelLockFlag>().get();
     if (p.local_name == "objectDivergence")
@@ -209,8 +244,10 @@ bool consumed(const SourceProperty& p, const adm::AudioBlockFormatObjects& b, co
     return false;
 }
 
-bool consumed(const SourceProperty& p, const adm::AudioBlockFormatDirectSpeakers&,
+bool consumed(const SourceProperty& p, const adm::AudioBlockFormatDirectSpeakers& b,
               const SourceBlock& source) {
+    if (edge_lock_attribute(p))
+        return !b.has<adm::CartesianSpeakerPosition>();
     if (p.attribute || p.parent_property || p.path != "audioBlockFormat")
         return false;
     if (p.local_name == "cartesian")
@@ -319,7 +356,9 @@ bool same_routing(const AdmDirectSpeaker& a, const AdmDirectSpeaker& b) {
            xyz(a.cartesian) == xyz(b.cartesian) && a.speaker_labels == b.speaker_labels &&
            a.azimuth_min == b.azimuth_min && a.azimuth_max == b.azimuth_max && a.elevation_min == b.elevation_min &&
            a.elevation_max == b.elevation_max && a.distance_min == b.distance_min &&
-           a.distance_max == b.distance_max && a.low_pass == b.low_pass && a.high_pass == b.high_pass;
+           a.distance_max == b.distance_max && a.low_pass == b.low_pass && a.high_pass == b.high_pass &&
+           a.screen_edge_lock.horizontal == b.screen_edge_lock.horizontal &&
+           a.screen_edge_lock.vertical == b.screen_edge_lock.vertical;
 }
 
 bool charge(std::size_t& remaining, std::size_t bytes) {
@@ -378,8 +417,23 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
         Block block;
         block.target = read_target(value, *channel.definition, raw, block_ctx,
                                    bound.document->explicit_version.value_or(0));
-        if (auto* state = std::get_if<AdmPolarState>(&block.target))
+        if (auto* state = std::get_if<AdmPolarState>(&block.target)) {
             state->zone_exclusion = read_zones(*bound.document, properties, index, block_ctx);
+            if constexpr (std::is_same_v<B, adm::AudioBlockFormatObjects>) {
+                // Without a reference screen the programme uses the default one.
+                if (value.template get<adm::ScreenRef>().get())
+                    state->screen_ref = bound.reference_screen.value_or(AdmScreen{AdmPolarScreen{}});
+                state->screen_edge_lock = edge_lock(value.template get<adm::SphericalPosition>());
+                check_edge_locks(properties, index, state->screen_edge_lock, block_ctx);
+            }
+        }
+        if constexpr (std::is_same_v<B, adm::AudioBlockFormatDirectSpeakers>) {
+            auto& speaker = std::get<AdmDirectSpeaker>(block.target);
+            if (!speaker.cartesian) {
+                speaker.screen_edge_lock = edge_lock(value.template get<adm::SphericalSpeakerPosition>());
+                check_edge_locks(properties, index, speaker.screen_edge_lock, block_ctx);
+            }
+        }
         if constexpr (std::is_same_v<B, adm::AudioBlockFormatDirectSpeakers>)
             block.label_bytes =
                 label_bytes(std::get<AdmDirectSpeaker>(block.target).speaker_labels, frame_metadata_limit);

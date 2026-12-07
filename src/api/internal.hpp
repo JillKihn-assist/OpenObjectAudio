@@ -20,6 +20,8 @@ struct HostUpdate {
     // ADM_POLAR processing parameters; frame_update points the view at them.
     std::optional<ooa_adm_object_params> first_params, last_params;
     std::vector<ooa_adm_zone> first_zones, last_zones;
+    // Reference screens of screen-related endpoints, at stable addresses.
+    std::shared_ptr<const ooa_adm_screen> first_screen, last_screen;
 };
 struct HostControl {
     ooa_control_view view{};
@@ -155,4 +157,5 @@ ooa_status OOA_CALL iamf_mp4_track(const ooa_iamf_mp4*, uint32_t, ooa_iamf_mp4_t
 ooa_status OOA_CALL iamf_mp4_sample(const ooa_iamf_mp4*, uint32_t, uint64_t, ooa_iamf_mp4_sample_view*) noexcept;
 ooa_status OOA_CALL iamf_mp4_edit(const ooa_iamf_mp4*, uint32_t, uint32_t, ooa_iamf_mp4_edit_view*) noexcept;
 ooa_status OOA_CALL iamf_mp4_locate(const ooa_iamf_mp4*, uint32_t, uint64_t, ooa_iamf_mp4_locate_view*) noexcept;
+ooa_status adm_screen(const ooa_adm_screen* input, ooa::AdmScreen& out);
 } // namespace host

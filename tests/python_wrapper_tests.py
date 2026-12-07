@@ -464,6 +464,30 @@ class AdmReaderTests(unittest.TestCase):
             block = renderer.process(frame)
         self.assertEqual([p[0] for p in block.planes], [0, 0, 0.25, 0, 0, 0])
 
+    def test_screen_reference_and_edge_locks_are_kept(self):
+        with self.reader("screen.wav") as reader:
+            frame, = list(reader)
+        on_screen, right = frame.updates[:2]
+        self.assertEqual(on_screen.last.screen_ref, ooa.scene.PolarScreen(1.33, 0, 0, 1, 40))
+        self.assertEqual((on_screen.last.screen_edge_lock, right.last.screen_ref, right.last.screen_edge_lock),
+                         ((None, None), None, ("right", None)))
+        self.assertEqual(frame.elements[2].adm_direct_speaker.screen_edge_lock, ("left", None))
+        if not self.library.capabilities()["scene_render"]:
+            return
+        # The default screen puts both left-edge sources at +29 and the locked one at -29 degrees.
+        with self.library.renderer("5.1", sample_rate=48000) as renderer:
+            block = renderer.process(frame)
+        self.assertGreater(block.planes[1][0], 0.1)
+        self.assertAlmostEqual(block.planes[0][0], block.planes[1][0], places=6)
+        with self.library.renderer("5.1", sample_rate=48000, screen=None) as renderer:
+            self.assertEqual(renderer.process(frame).planes[1][0], 0)
+        wide = ooa.scene.PolarScreen(width_azimuth=90)
+        with self.library.renderer("5.1", sample_rate=48000, screen=wide) as renderer:
+            widened = renderer.process(frame)
+        self.assertNotEqual(widened.planes, block.planes)
+        with self.assertRaises(ooa.Error):
+            self.library.renderer("5.1", sample_rate=48000, screen=ooa.scene.PolarScreen(azimuth=180))
+
     def test_float_and_narrow_integer_pcm(self):
         with self.reader("float32.wav") as reader:
             meta = reader.metadata

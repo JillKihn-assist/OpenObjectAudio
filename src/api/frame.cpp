@@ -28,12 +28,36 @@ ooa_status speakers(ooa_array a, SpeakerLayout& result) {
     });
 }
 
+// A host ADM screen as the scene model holds it; SceneFrame::create and the
+// renderer check its ranges and edges.
+ooa_status adm_screen(const ooa_adm_screen* input, AdmScreen& out) {
+    ooa_adm_screen s{};
+    auto status = host::input(input, s, OOA_END_FIELD(ooa_adm_screen, width_x));
+    if (status != OOA_OK)
+        return status;
+    if (s.kind == OOA_ADM_POLAR_SCREEN)
+        out = AdmPolarScreen{s.aspect_ratio, s.azimuth, s.elevation, s.distance, s.width_azimuth};
+    else if (s.kind == OOA_ADM_CARTESIAN_SCREEN)
+        out = AdmCartesianScreen{s.aspect_ratio, s.centre.x, s.centre.y, s.centre.z, s.width_x};
+    else
+        return OOA_INVALID_ARGUMENT;
+    return OOA_OK;
+}
+
 namespace {
 std::optional<double> bound(ooa_adm_optional_double v) {
     return v.present ? std::optional<double>(v.value) : std::nullopt;
 }
 SampleFraction sample_fraction(ooa_sample_fraction f) {
     return {f.numerator, f.denominator ? f.denominator : 1};
+}
+// OOA_ADM_EDGE values share the order of AdmScreenEdge; SceneFrame::create
+// checks that each lock names an edge of its own direction.
+ooa_status edge_lock(uint32_t horizontal, uint32_t vertical, AdmScreenEdgeLock& out) {
+    if (horizontal > OOA_ADM_EDGE_BOTTOM || vertical > OOA_ADM_EDGE_BOTTOM)
+        return OOA_INVALID_ARGUMENT;
+    out = {AdmScreenEdge(horizontal), AdmScreenEdge(vertical)};
+    return OOA_OK;
 }
 // ADM DirectSpeakers fields as a host describes them; SceneFrame::create checks their ranges.
 ooa_status make_adm_direct_speaker(const ooa_element_desc& input, AdmDirectSpeaker& out) {
@@ -55,6 +79,8 @@ ooa_status make_adm_direct_speaker(const ooa_element_desc& input, AdmDirectSpeak
                                           d.cartesian_position.z};
     if (d.gain_ramp > 1 || d.gain_ramp_reserved)
         return OOA_INVALID_ARGUMENT;
+    if (auto st = edge_lock(d.screen_edge_horizontal, d.screen_edge_vertical, out.screen_edge_lock); st != OOA_OK)
+        return st;
     if (d.gain_ramp)
         out.gain_ramp = AdmGainRamp{d.ramp_begin_sample, d.ramp_end_sample, d.ramp_first_gain, d.gain,
                                     sample_fraction(d.ramp_begin_fraction), sample_fraction(d.ramp_end_fraction)};
@@ -91,6 +117,17 @@ ooa_status object_params(const ooa_adm_object_params* input, AdmPolarState& stat
     if (p.channel_lock)
         state.channel_lock = AdmChannelLock{p.max_distance_known ? std::optional(p.max_distance) : std::nullopt};
     state.divergence = {p.divergence, p.azimuth_range}; // SceneFrame::create checks the ranges.
+    if (p.screen_ref > 1 || p.screen_reserved || (p.reference_screen && !p.screen_ref))
+        return OOA_INVALID_ARGUMENT;
+    if (p.screen_ref) {
+        AdmScreen reference = AdmPolarScreen{};
+        if (p.reference_screen)
+            if (auto st = adm_screen(p.reference_screen, reference); st != OOA_OK)
+                return st;
+        state.screen_ref = reference;
+    }
+    if (auto st = edge_lock(p.screen_edge_horizontal, p.screen_edge_vertical, state.screen_edge_lock); st != OOA_OK)
+        return st;
     return host::each<ooa_adm_zone>(p.zones, OOA_END_FIELD(ooa_adm_zone, max_z), [&](const ooa_adm_zone& z) {
         if (z.kind == OOA_ADM_POLAR_ZONE)
             state.zone_exclusion.push_back(AdmPolarZone{z.min_elevation, z.max_elevation, z.min_azimuth, z.max_azimuth});
@@ -106,7 +143,29 @@ bool processed(const ooa_adm_object_params* input) {
         return false;
     ooa_adm_object_params p{};
     return host::input(input, p, sizeof(uint32_t)) != OOA_OK || p.channel_lock || p.max_distance_known ||
-           p.divergence != 0 || p.azimuth_range != 0 || p.zones.count;
+           p.divergence != 0 || p.azimuth_range != 0 || p.zones.count || p.screen_ref ||
+           p.screen_edge_horizontal || p.screen_edge_vertical;
+}
+std::shared_ptr<const ooa_adm_screen> screen_view(const AdmPolarState& state) {
+    if (!state.screen_ref)
+        return nullptr;
+    auto view = std::make_shared<ooa_adm_screen>();
+    view->struct_size = sizeof(ooa_adm_screen);
+    if (const auto* polar = std::get_if<AdmPolarScreen>(&*state.screen_ref)) {
+        view->kind = OOA_ADM_POLAR_SCREEN;
+        view->aspect_ratio = polar->aspect_ratio;
+        view->azimuth = polar->azimuth;
+        view->elevation = polar->elevation;
+        view->distance = polar->distance;
+        view->width_azimuth = polar->width_azimuth;
+    } else {
+        const auto& box = std::get<AdmCartesianScreen>(*state.screen_ref);
+        view->kind = OOA_ADM_CARTESIAN_SCREEN;
+        view->aspect_ratio = box.aspect_ratio;
+        view->centre = {box.x, box.y, box.z};
+        view->width_x = box.width_x;
+    }
+    return view;
 }
 std::vector<ooa_adm_zone> zone_views(const AdmPolarState& state) {
     std::vector<ooa_adm_zone> zones;
@@ -132,11 +191,15 @@ std::vector<ooa_adm_zone> zone_views(const AdmPolarState& state) {
     }
     return zones;
 }
-// The view's parameters, pointing at zones the caller keeps alive with the frame.
+// The view's parameters, pointing at zones and a reference screen the caller
+// keeps alive with the frame.
 std::optional<ooa_adm_object_params> object_params(const AdmPolarState& state,
-                                                   const std::vector<ooa_adm_zone>& zones) {
+                                                   const std::vector<ooa_adm_zone>& zones,
+                                                   const ooa_adm_screen* reference) {
     const auto& divergence = state.divergence;
-    if (!state.channel_lock && divergence.value == 0 && divergence.azimuth_range == 0 && zones.empty())
+    const auto& lock = state.screen_edge_lock;
+    if (!state.channel_lock && divergence.value == 0 && divergence.azimuth_range == 0 && zones.empty() &&
+        !state.screen_ref && lock.horizontal == AdmScreenEdge::none && lock.vertical == AdmScreenEdge::none)
         return std::nullopt;
     ooa_adm_object_params p{sizeof(ooa_adm_object_params)};
     if (state.channel_lock) {
@@ -147,6 +210,10 @@ std::optional<ooa_adm_object_params> object_params(const AdmPolarState& state,
     p.divergence = divergence.value;
     p.azimuth_range = divergence.azimuth_range;
     p.zones = host::array(zones);
+    p.screen_ref = state.screen_ref.has_value();
+    p.reference_screen = reference;
+    p.screen_edge_horizontal = uint32_t(lock.horizontal);
+    p.screen_edge_vertical = uint32_t(lock.vertical);
     return p;
 }
 ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
@@ -286,8 +353,12 @@ void scene_views(ooa_frame& f) {
                         if constexpr (std::is_same_v<std::decay_t<decltype(ramp)>, AdmPolarRamp>) {
                             host_update.first_zones = zone_views(ramp.first);
                             host_update.last_zones = zone_views(ramp.last);
-                            host_update.first_params = object_params(ramp.first, host_update.first_zones);
-                            host_update.last_params = object_params(ramp.last, host_update.last_zones);
+                            host_update.first_screen = screen_view(ramp.first);
+                            host_update.last_screen = screen_view(ramp.last);
+                            host_update.first_params = object_params(ramp.first, host_update.first_zones,
+                                                                     host_update.first_screen.get());
+                            host_update.last_params = object_params(ramp.last, host_update.last_zones,
+                                                                    host_update.last_screen.get());
                         }
                         update.begin_sample = ramp.begin_sample;
                         update.end_sample = ramp.end_sample;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/scene_frame.hpp"
+#include "adm_screen.hpp"
 #include "sample_interpolation.hpp"
 
 #include <algorithm>
@@ -10,6 +11,9 @@
 #include <utility>
 
 namespace ooa {
+
+bool is_valid(const AdmScreen& screen) noexcept { return detail::adm_screen_valid(screen); }
+
 namespace {
 
 auto begin_sample(const ObjectMotion& motion) noexcept {
@@ -33,8 +37,15 @@ bool valid(const AdmExtent& extent) noexcept {
            finite_nonnegative(extent.depth);
 }
 
+bool valid(const AdmScreenEdgeLock& lock) noexcept {
+    using enum AdmScreenEdge;
+    return (lock.horizontal == none || lock.horizontal == left || lock.horizontal == right) &&
+           (lock.vertical == none || lock.vertical == top || lock.vertical == bottom);
+}
+
 bool valid(const AdmPolarState& state) noexcept {
-    return is_valid(PolarPosition{state.azimuth, state.elevation, state.distance}) &&
+    return (!state.screen_ref || is_valid(*state.screen_ref)) && valid(state.screen_edge_lock) &&
+           is_valid(PolarPosition{state.azimuth, state.elevation, state.distance}) &&
            finite_nonnegative(state.gain) && valid(state.extent) && state.extent.width <= 360.0 &&
            state.extent.height <= 360.0 &&
            (!state.channel_lock || finite_nonnegative(state.channel_lock->max_distance.value_or(0.0))) &&
@@ -149,6 +160,7 @@ bool valid(const AdmDirectSpeaker& speaker) noexcept {
     const PolarPosition max{speaker.azimuth_max.value_or(p.azimuth),
                             speaker.elevation_max.value_or(p.elevation),
                             speaker.distance_max.value_or(p.distance)};
+    if (!valid(speaker.screen_edge_lock)) return false;
     if (speaker.gain_ramp &&
         (!ordered_endpoints(*speaker.gain_ramp) || !finite_nonnegative(speaker.gain_ramp->first) ||
          speaker.gain_ramp->last != speaker.gain))

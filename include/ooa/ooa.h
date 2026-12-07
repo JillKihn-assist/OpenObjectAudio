@@ -381,19 +381,43 @@ typedef struct {
     double min_elevation, max_elevation, min_azimuth, max_azimuth;
     double min_x, max_x, min_y, max_y, min_z, max_z;
 } ooa_adm_zone;
+/* ABI 1.5. An ADM screen: a programme's audioProgrammeReferenceScreen, or the
+   screen a scene renderer reproduces to. aspect_ratio is width over height.
+   OOA_ADM_POLAR_SCREEN gives the centre's azimuth and elevation (degrees,
+   left and up positive) and distance (0 to 1) and the azimuth opening angle
+   of the width (0 to 180); OOA_ADM_CARTESIAN_SCREEN the centre's X/Y/Z (each
+   within [-1, 1]) and the width along X (0 to 2). The other kind's fields
+   are zero. A screen reaching behind the listener or over a pole has no
+   edges and is invalid. */
+enum { OOA_ADM_POLAR_SCREEN, OOA_ADM_CARTESIAN_SCREEN };
+typedef struct {
+    uint32_t struct_size, kind;
+    double aspect_ratio;
+    double azimuth, elevation, distance, width_azimuth;
+    ooa_vec3 centre;
+    double width_x;
+} ooa_adm_screen;
+/* ABI 1.5. ADM screenEdgeLock edges: horizontal NONE, LEFT or RIGHT; vertical
+   NONE, TOP or BOTTOM. */
+enum { OOA_ADM_EDGE_NONE, OOA_ADM_EDGE_LEFT, OOA_ADM_EDGE_RIGHT, OOA_ADM_EDGE_TOP, OOA_ADM_EDGE_BOTTOM };
 /* ABI 1.5. ADM object processing of an ADM_POLAR endpoint beyond position,
    gain and size. channel_lock 1 moves the object to the nearest loudspeaker,
    or to the nearest within max_distance when max_distance_known (Cartesian
    distance, loudspeakers at unit distance). divergence (0 to 1) splits it
    into a centre source and two azimuth_range degrees (0 to 180) to either
    side. zones lists the ooa_adm_zone entries of zoneExclusion in authored
-   order. All zero means none; a shorter structure lacks the later fields. */
+   order. screen_ref 1 makes the position relative to reference_screen, the
+   programme's reference screen (NULL: the BS.2076 default screen);
+   screen_edge_horizontal and screen_edge_vertical give screenEdgeLock. All
+   zero means none; a shorter structure lacks the later fields. */
 typedef struct {
     uint32_t struct_size, channel_lock;
     uint32_t max_distance_known, reserved;
     double max_distance;
     double divergence, azimuth_range;
     ooa_array zones;
+    uint32_t screen_ref, screen_edge_horizontal, screen_edge_vertical, screen_reserved;
+    const ooa_adm_screen* reference_screen;
 } ooa_adm_object_params;
 /* ABI 1.5 appends the fractions: an ADM_POLAR or ADM_CARTESIAN endpoint lies
    its fraction (numerator below denominator) before begin_sample or
@@ -567,7 +591,15 @@ typedef struct {
        the full native_profile field to select an algorithm. An unavailable
        selection or a selection on OOA_SCENE_PROFILE returns OOA_UNSUPPORTED. */
     uint32_t native_profile_known, native_profile;
+    /* ABI 1.5, OOA_SCENE_PROFILE: the reproduction screen for ADM screenRef
+       and screenEdgeLock. OOA_ADM_SCREEN_DEFAULT is the BS.2076 default
+       screen, OOA_ADM_SCREEN_GIVEN the one in adm_screen, and with
+       OOA_ADM_SCREEN_NONE neither changes a position. An invalid screen
+       returns OOA_INVALID_ARGUMENT. */
+    uint32_t adm_screen_mode, adm_screen_reserved;
+    const ooa_adm_screen* adm_screen;
 } ooa_render_config;
+enum { OOA_ADM_SCREEN_DEFAULT, OOA_ADM_SCREEN_GIVEN, OOA_ADM_SCREEN_NONE };
 /* Each channel needs (frame_capacity-1)*sample_stride+1 writable floats when
    capacity is positive. Samples may be interleaved via disjoint stride
    sequences. Destination samples must be distinct from each other and from
@@ -778,6 +810,8 @@ struct ooa_adm_direct_speaker_desc {
     int64_t ramp_begin_sample, ramp_end_sample;
     ooa_sample_fraction ramp_begin_fraction, ramp_end_fraction;
     double ramp_first_gain;
+    /* ABI 1.5: screenEdgeLock of a polar position, as OOA_ADM_EDGE values. */
+    uint32_t screen_edge_horizontal, screen_edge_vertical;
 };
 typedef struct {
     OOA_OUT_HEADER;
@@ -788,15 +822,16 @@ typedef struct {
     const char* common_pack_id;
     const char* const* speaker_labels;
     uint64_t speaker_label_count;
-    /* ABI 1.5 appends the Cartesian and gain ramp fields described for the
-       desc. A Cartesian or ramped block reports ABI_MISMATCH to a view that
-       ends before its fields. */
+    /* ABI 1.5 appends the Cartesian, gain ramp and screen edge fields
+       described for the desc. A Cartesian, ramped or edge-locked block
+       reports ABI_MISMATCH to a view that ends before its fields. */
     uint32_t cartesian, cartesian_reserved;
     ooa_vec3 cartesian_position;
     uint32_t gain_ramp, gain_ramp_reserved;
     int64_t ramp_begin_sample, ramp_end_sample;
     ooa_sample_fraction ramp_begin_fraction, ramp_end_fraction;
     double ramp_first_gain;
+    uint32_t screen_edge_horizontal, screen_edge_vertical;
 } ooa_adm_direct_speaker_view;
 
 /* ABI 1.5. The descriptor OBUs at the start of an IA sequence, whatever their
