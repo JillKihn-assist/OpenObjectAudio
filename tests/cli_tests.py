@@ -1822,7 +1822,8 @@ class AdmFileTests(unittest.TestCase):
         # Two occurrences of one object share physical track 2 and its CHNA row 0.
         self.assertEqual([(b["programme"], b["track_uid"], b["chna_row"], b["object_path"])
                           for b in second["bindings"]],
-                         [("APR_1001", "ATU_00000002", 0, [{"id": "AO_1001", "occurrence": i}]) for i in range(2)])
+                         [("APR_1001", "ATU_00000002", 0,
+                           [{"id": "AO_1001", "occurrence": i, "alternative_value_set": None}]) for i in range(2)])
 
     def test_inspect_reports_lengths_paths_and_exact_motion_times(self):
         rows = self.rows("inspect", self.work / "programmes.wav")
