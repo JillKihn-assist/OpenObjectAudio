@@ -687,6 +687,7 @@ static void test_screens(void) {
 
     build(&s, labels);
     s.motion.last_params = &params;
+    params.reference_screen = &narrow;
     params.screen_ref = 2;
     CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
     params.screen_ref = 0; /* A reference screen without screenRef. */
