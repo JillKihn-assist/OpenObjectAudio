@@ -273,7 +273,7 @@ OOA_LAYOUT(ooa_iamf_subblock_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(begin_sample), OOA_FIELD_END(end_sample), OOA_FIELD_END(block_start_sample),
     OOA_FIELD_END(begin_tick), OOA_FIELD_END(duration_ticks), OOA_FIELD_END(animation),
-    OOA_FIELD_END(count), OOA_FIELD_END(values))
+    OOA_FIELD_END(count), OOA_FIELD_END(values), OOA_FIELD_END(control_samples))
 OOA_LAYOUT(ooa_oar_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(target),
     OOA_FIELD_END(position_unit_samples))
