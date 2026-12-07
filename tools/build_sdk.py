@@ -141,6 +141,7 @@ def material_pins() -> dict[str, dict]:
         "pffft": oar["dependencies"]["pffft"],
         "libiamf": iamf,
         "opus": iamf["dependencies"]["opus"],
+        "flac": iamf["dependencies"]["flac"],
     }
     return {name: material_row(name, pin) for name, pin in pins.items()}
 
@@ -231,11 +232,11 @@ def components() -> list[Component]:
                                "-DEIGEN_ARCHIVE={eigen}"),
                   cmake="OOA_OAR_PREFIX"),
         # libiamf compiled against the OAR prefix above.
-        Component("iamf", ["libiamf", "opus"],
+        Component("iamf", ["libiamf", "opus", "flac"],
                   ["third_party/iamf/CMakeLists.txt", "third_party/iamf/pinned.json", "third_party/iamf/observer.patch",
                    "third_party/iamf/receipt.cmake.in"],
                   cmake_recipe("third_party/iamf", "-DIAMF_ARCHIVE={libiamf}", "-DOPUS_ARCHIVE={opus}",
-                               "-DOAR_PREFIX={oar_prefix}"),
+                               "-DFLAC_ARCHIVE={flac}", "-DOAR_PREFIX={oar_prefix}"),
                   cmake="OOA_IAMF_PREFIX", depends=["oar"]),
         Component("etsi-isf-tables", ["etsi-isf"],
                   ["tools/extract_etsi_isf_tables.py", "third_party/etsi/isf-pinned.json"],

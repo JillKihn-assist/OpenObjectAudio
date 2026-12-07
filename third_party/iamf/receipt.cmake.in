@@ -2,14 +2,15 @@ set(prefix "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
 file(READ "@CMAKE_CURRENT_SOURCE_DIR@/pinned.json" receipt)
 set(library "lib/@CMAKE_STATIC_LIBRARY_PREFIX@iamf@CMAKE_STATIC_LIBRARY_SUFFIX@")
 set(opus "lib/@CMAKE_STATIC_LIBRARY_PREFIX@opus@CMAKE_STATIC_LIBRARY_SUFFIX@")
+set(flac "lib/@CMAKE_STATIC_LIBRARY_PREFIX@FLAC@CMAKE_STATIC_LIBRARY_SUFFIX@")
 set(artifacts "{}")
-foreach(path IN ITEMS "${library}" "${opus}" include/iamf/IAMF_decoder.h include/iamf/IAMF_defines.h
-        include/iamf/IAMF_observer.h include/opus/opus.h)
+foreach(path IN ITEMS "${library}" "${opus}" "${flac}" include/iamf/IAMF_decoder.h include/iamf/IAMF_defines.h
+        include/iamf/IAMF_observer.h include/opus/opus.h include/FLAC/stream_decoder.h include/FLAC/stream_encoder.h)
     file(SHA256 "${prefix}/${path}" sha)
     string(JSON artifacts SET "${artifacts}" "${path}" "\"${sha}\"")
 endforeach()
-# libiamf first, then the libopus it calls.
-string(JSON receipt SET "${receipt}" link "[\"${library}\", \"${opus}\"]")
+# libiamf first, then the libopus and libFLAC it calls.
+string(JSON receipt SET "${receipt}" link "[\"${library}\", \"${opus}\", \"${flac}\"]")
 # libiamf links against liboar's common containers and limiter: record which prefix.
 string(JSON receipt SET "${receipt}" oar_receipt_sha256 "\"@oar_receipt_sha@\"")
 string(JSON receipt SET "${receipt}" artifacts_sha256 "${artifacts}")
