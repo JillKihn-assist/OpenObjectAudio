@@ -31,7 +31,7 @@ C ABI 1.4 通过 `OOA_CAP_ADM_READ` 提供可选读取器。C11 宿主使用同�
 
 C++ 宿主也可链接实验性 `OpenObjectAudioAdm::adm`，使用匹配的编译器/标准库 ABI 并随套件重新编译。[C++ 安装与独立消费](../tests/installed_adm/README.md)包含迁移后的读取、seek、渲染和与原版 libadm、旧 C SDK 同进程使用的验证。
 
-Cartesian 的 allocentric 面板器、活动 diffuse、屏幕、Matrix、HOA、活动 AVS、双耳及 S-ADM 等仍需独立实现。源字段保留、选中处理和最终 PCM 各自构成验收范围。
+Cartesian 的 allocentric 面板器、活动 diffuse、Matrix、HOA、活动 AVS、双耳及 S-ADM 等仍需独立实现。源字段保留、选中处理和最终 PCM 各自构成验收范围。
 
 ## 原生渲染算法
 
