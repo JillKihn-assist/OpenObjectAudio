@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/oar_renderer.hpp"
 
+#include "../iamf_curve.hpp"
+
 extern "C" {
 #include <oar.h>
 }
@@ -10,6 +12,7 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -126,6 +129,19 @@ std::array<double, 3> polar_at(const std::array<IamfAnimatedValue, 3>& v, double
     return {-std::atan2(x, y) * degrees, std::asin(std::clamp(z, -1.0, 1.0)) * degrees, distance};
 }
 
+// A value of a subblock at sample n (IAMF section 7.5), each value with its
+// own control point. A Bezier control point at relative time 0 makes the curve
+// linear and its value is ignored (section 3.9.1). Polar directions move on
+// the great circle instead (polar_at()).
+double value_at(const IamfSubblock& s, const IamfAnimatedValue& v, std::int64_t n) {
+    if (s.animation == IamfAnimation::step) return v.start;
+    if (s.animation == IamfAnimation::bezier && v.control_relative_time != 0)
+        return detail::iamf_bezier_value(v.start, v.control, v.end,
+                                         detail::iamf_bezier_fraction(s.begin_sample, v.control_sample, s.end_sample, n));
+    const double a = detail::iamf_linear_fraction(s.begin_sample, s.end_sample, n);
+    return v.start + (v.end - v.start) * a;
+}
+
 } // namespace
 
 struct OarRenderer::State {
@@ -225,22 +241,55 @@ struct OarRenderer::State {
 
     // The parts of a parameter's subblocks inside [first, first + count),
     // with linear values evaluated at the cut points: polar directions on the
-    // great circle and every other value linearly (IAMF section 7.5).
+    // great circle and every other value linearly (IAMF section 7.5). liboar
+    // takes a Bezier only from the start of a subblock and with its own
+    // rounding of the control point, so Bezier values are evaluated here: a
+    // gain for every sample, a Cartesian position at the start of every
+    // position update of liboar (unit samples from the frame start), where
+    // liboar reads it. Polar positions are never Bezier (section 3.9.5).
     struct Segment {
         std::uint32_t samples{};
         IamfAnimation animation{};
         std::array<std::array<IamfAnimatedValue, 3>, 2> values{};
         std::uint32_t count{};
+        std::vector<float> gains_db; // A Bezier gain, one value per sample.
     };
-    static std::optional<std::vector<Segment>> segments(const IamfParameter& p, std::int64_t first, std::uint32_t count) {
+    static std::optional<std::vector<Segment>> segments(const IamfParameter& p, std::int64_t first, std::uint32_t count,
+                                                        std::uint32_t unit = 1) {
         std::vector<Segment> out;
         std::int64_t cursor = first;
         for (const auto& s : p.subblocks) {
-            if (s.animation == IamfAnimation::bezier) return std::nullopt;
             const auto begin = std::max(s.begin_sample, first);
             const auto end = std::min(s.end_sample, first + count);
             if (end <= begin) continue;
             if (begin != cursor) return std::nullopt; // Gap: the parameter does not cover the frame.
+            if (s.animation == IamfAnimation::bezier) {
+                if (p.type == IamfParameterType::polar) return std::nullopt;
+                if (p.type == IamfParameterType::mix_gain) {
+                    Segment seg;
+                    seg.samples = static_cast<std::uint32_t>(end - begin);
+                    seg.animation = IamfAnimation::step;
+                    seg.count = 1;
+                    seg.gains_db.resize(seg.samples);
+                    for (std::uint32_t n = 0; n < seg.samples; ++n)
+                        seg.gains_db[n] = static_cast<float>(value_at(s, s.values[0][0], begin + n));
+                    out.push_back(std::move(seg));
+                } else {
+                    for (auto at = begin; at < end;) {
+                        const auto next = std::min<std::int64_t>(end, first + ((at - first) / unit + 1) * unit);
+                        Segment seg;
+                        seg.samples = static_cast<std::uint32_t>(next - at);
+                        seg.animation = IamfAnimation::step;
+                        seg.count = s.count;
+                        for (std::uint32_t k = 0; k < s.count; ++k)
+                            for (int c = 0; c < 3; ++c) seg.values[k][c].start = value_at(s, s.values[k][c], at);
+                        out.push_back(std::move(seg));
+                        at = next;
+                    }
+                }
+                cursor = end;
+                continue;
+            }
             Segment seg;
             seg.samples = static_cast<std::uint32_t>(end - begin);
             seg.animation = s.animation;
@@ -271,18 +320,25 @@ struct OarRenderer::State {
         return out;
     }
 
+    // Per-sample gains point into parts, which outlive the liboar calls; liboar copies them.
     static std::vector<oar_metadata_t> gain_metadata(std::uint32_t id, const std::vector<Segment>& parts) {
         std::vector<oar_metadata_t> out;
         for (const auto& s : parts) {
             oar_metadata_t m{};
             m.type = ck_metadata_gain;
             m.gain.id = id;
+            m.duration = static_cast<int>(s.samples);
+            if (!s.gains_db.empty()) {
+                m.gain.param_type = ck_param_multiple;
+                m.gain.gain_array = const_cast<float*>(s.gains_db.data());
+                out.push_back(m);
+                continue;
+            }
             m.gain.param_type = ck_param_animated;
             m.gain.animated_gains.animation_type = animation(s.animation);
             m.gain.animated_gains.data.start = static_cast<float>(s.values[0][0].start);
             m.gain.animated_gains.data.end =
                 static_cast<float>(s.animation == IamfAnimation::linear ? s.values[0][0].end : s.values[0][0].start);
-            m.duration = static_cast<int>(s.samples);
             out.push_back(m);
         }
         return out;
@@ -418,6 +474,7 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
         std::vector<oar_metadata_t> metadata;
     };
     std::vector<Prepared> prepared;
+    std::deque<std::vector<State::Segment>> parts_in_use; // Per-sample gains stay put until liboar copies them.
     for (const auto& info : s.elements) {
         const auto it = std::ranges::find(frame.elements, info.id, &IamfElementFrame::element_id);
         if (it == frame.elements.end() || it->planes.size() != info.channels)
@@ -425,9 +482,9 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
         for (const auto& plane : it->planes)
             if (plane.samples.size() != n) return s.fail(OarStatus::invalid_argument, "plane length", 0, info.id);
         Prepared p{&info, &*it, {}};
-        const auto gain = State::segments(it->mix_gain, first, n);
+        auto gain = State::segments(it->mix_gain, first, n);
         if (!gain) return s.fail(OarStatus::unsupported, "gain parameter outside the rendered subset", 0, info.id);
-        p.metadata = State::gain_metadata(info.mix_gain_parameter_id, *gain);
+        p.metadata = State::gain_metadata(info.mix_gain_parameter_id, parts_in_use.emplace_back(std::move(*gain)));
         if (info.gain_offset_db) {
             oar_metadata_t m{};
             m.type = ck_metadata_gain;
@@ -440,7 +497,7 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
         }
         if (info.type == IamfElementType::object_based) {
             if (!it->position) return s.fail(OarStatus::invalid_argument, "object frame without positions", 0, info.id);
-            const auto parts = State::segments(*it->position, first, n);
+            const auto parts = State::segments(*it->position, first, n, s.position_unit);
             if (!parts) return s.fail(OarStatus::unsupported, "position parameter outside the rendered subset", 0, info.id);
             for (const auto& part : *parts)
                 if (part.count < info.channels)
@@ -456,9 +513,9 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
         const auto group = s.groups.find(sub_mix);
         if (group == s.groups.end())
             return s.fail(OarStatus::invalid_argument, "output mix gain for a sub-mix without elements");
-        const auto parts = State::segments(g, first, n);
+        auto parts = State::segments(g, first, n);
         if (!parts) return s.fail(OarStatus::unsupported, "output mix gain outside the rendered subset");
-        group_gains.emplace_back(group->second, State::gain_metadata(g.id, *parts));
+        group_gains.emplace_back(group->second, State::gain_metadata(g.id, parts_in_use.emplace_back(std::move(*parts))));
     }
 
     for (const auto& p : prepared) {

@@ -55,7 +55,7 @@ class AnimatedValue(C.Structure):
 class SubblockView(C.Structure):
     _fields_ = OUT_HEADER + [("begin_sample", I64), ("end_sample", I64), ("block_start_sample", I64),
                              ("begin_tick", U64), ("duration_ticks", U64), ("animation", U32), ("count", U32),
-                             ("values", (AnimatedValue * 3) * 2)]
+                             ("values", (AnimatedValue * 3) * 2), ("control_samples", (I64 * 3) * 2)]
 
 
 class OarConfig(C.Structure):
@@ -174,6 +174,7 @@ class AnimatedValueData:
     end: float
     control: float
     control_relative_time: float
+    control_sample: int  # A Bezier control point's epoch sample; otherwise the subblock's begin_sample.
 
 
 @dataclass(frozen=True)
@@ -244,8 +245,9 @@ class IamfFrame(NativeFrame):
         for n in range(p.subblock_count):
             s = sized(SubblockView)
             _check(lib, "iamf_subblock", _call(lib, "iamf_subblock", frame, scope, owner, n, C.addressof(s)))
-            values = tuple(tuple(AnimatedValueData(v.start, v.end, v.control, v.control_relative_time)
-                                 for v in s.values[o]) for o in range(min(s.count, 2)))
+            values = tuple(tuple(AnimatedValueData(v.start, v.end, v.control, v.control_relative_time,
+                                                   s.control_samples[o][c]) for c, v in enumerate(s.values[o]))
+                           for o in range(min(s.count, 2)))
             subblocks.append(IamfSubblock(s.begin_sample, s.end_sample, s.block_start_sample, s.begin_tick,
                                           s.duration_ticks, _name(ANIMATIONS, s.animation), values))
         return IamfParameter(p.id, p.rate, _name(PARAMETER_TYPES, p.type), bool(p.defaulted), tuple(subblocks))

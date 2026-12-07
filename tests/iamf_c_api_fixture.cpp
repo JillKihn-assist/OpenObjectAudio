@@ -14,7 +14,7 @@ constexpr unsigned gain_id = 30;
 constexpr unsigned output_gain_id = 31;
 constexpr std::int16_t quiet = -6 * 256;
 
-enum class UnitVariant { regular, masked_padding, bezier_gain };
+enum class UnitVariant { regular, masked_padding, partial_gain };
 
 // Each source channel uses its own exact, integer LPCM sequence.
 std::int16_t sample(unsigned channel, unsigned time) {
@@ -33,16 +33,14 @@ Bytes descriptors() {
     return out;
 }
 
-Bytes bezier_gain_block() {
+// A mix gain block that ends halfway through its unit: no gain covers the rest.
+Bytes partial_gain_block() {
     Bytes payload;
     leb128(payload, gain_id);
-    leb128(payload, frame);
-    leb128(payload, frame); // Constant subblock duration, one implicit subblock.
-    leb128(payload, 2);     // BEZIER mix gain.
-    be16(payload, 0);
+    leb128(payload, frame / 2);
+    leb128(payload, frame / 2); // Constant subblock duration, one implicit subblock.
+    leb128(payload, 0);         // STEP mix gain.
     be16(payload, static_cast<std::uint16_t>(quiet));
-    be16(payload, static_cast<std::uint16_t>(-2 * 256));
-    payload.push_back(128); // Control point at 0.5 of the duration, in Q0.8.
     return obu(parameter_block, payload);
 }
 
@@ -54,8 +52,8 @@ Bytes temporal_unit(unsigned unit, UnitVariant variant = UnitVariant::regular) {
     } else {
         append(out, polar_block(position_id, {{frame, 0, {unit == 3 ? right : left}}}));
     }
-    if (variant == UnitVariant::bezier_gain) {
-        append(out, bezier_gain_block());
+    if (variant == UnitVariant::partial_gain) {
+        append(out, partial_gain_block());
     } else if (unit == 1) {
         append(out, gain_block(gain_id, {{frame, 1, 0, quiet}}));
     } else {
@@ -104,7 +102,7 @@ int main(int argc, char** argv) {
         append(masked, temporal_unit(u, UnitVariant::masked_padding));
     }
     append(seek, delimiter);
-    append(seek, temporal_unit(units - 2, UnitVariant::bezier_gain));
+    append(seek, temporal_unit(units - 2, UnitVariant::partial_gain));
     append(seek, delimiter);
     append(seek, temporal_unit(units - 1));
     if (!write(argv[1], complete) || !write(argv[2], seek) || !write(argv[3], masked)) {

@@ -704,13 +704,17 @@ typedef struct {
 } ooa_iamf_animated_value;
 /* Half-open epoch sample interval and original parameter-clock ticks.
    values[object][component]: gain in dB, polar degrees (left/up positive)
-   and normalized distance, or normalized Cartesian x/y/z. */
+   and normalized distance, or normalized Cartesian x/y/z. ABI 1.5 appends
+   control_samples: for a BEZIER subblock the epoch sample of each value's
+   control point (IAMF section 7.5.3), otherwise begin_sample. A control point
+   at relative time 0 makes that value's curve linear. */
 typedef struct {
     OOA_OUT_HEADER;
     int64_t begin_sample, end_sample, block_start_sample;
     uint64_t begin_tick, duration_ticks;
     uint32_t animation, count;
     ooa_iamf_animated_value values[2][3];
+    int64_t control_samples[2][3];
 } ooa_iamf_subblock_view;
 /* target uses OOA_STEREO, OOA_5_1, OOA_7_1, OOA_5_1_4, OOA_7_1_4,
    OOA_9_1_6 or OOA_BINAURAL. Sample rate and block size come from the frame. */

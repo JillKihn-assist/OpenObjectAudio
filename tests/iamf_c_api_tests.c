@@ -425,7 +425,7 @@ static void check_reader_recovered(const ooa_iamf_reader* reader) {
     CHECK(diagnostic.status == OOA_OK && !diagnostic.byte_known && !diagnostic.message);
 }
 
-static void reject_bezier(ooa_renderer* renderer, const ooa_frame* frame, const ooa_audio_buffer* output) {
+static void reject_partial_gain(ooa_renderer* renderer, const ooa_frame* frame, const ooa_audio_buffer* output) {
     ooa_render_result result = INIT(ooa_render_result);
     CHECK(api.renderer_process(renderer, frame, output, &result) == OOA_UNSUPPORTED);
     CHECK(!result.committed_frames);
@@ -448,8 +448,8 @@ static void test_seek(frame_list seek) {
     const ooa_frame* start = seek.frames[1];
     ooa_iamf_subblock_view gain = INIT(ooa_iamf_subblock_view);
     CHECK(api.iamf_subblock(refused, OOA_IAMF_ELEMENT_GAIN, 0, 0, &gain) == OOA_OK);
-    CHECK(gain.animation == OOA_IAMF_BEZIER && gain.values[0][0].control == -2);
-    CHECK(gain.values[0][0].control_relative_time == 0.5);
+    CHECK(gain.animation == OOA_IAMF_STEP && gain.values[0][0].start == -6);
+    CHECK(gain.end_sample - gain.begin_sample == block / 2 && gain.control_samples[0][0] == gain.begin_sample);
 
     ooa_oar_info info = INIT(ooa_oar_info);
     ooa_renderer* renderer = create_renderer(OOA_5_1, start, &info);
@@ -458,13 +458,13 @@ static void test_seek(frame_list seek) {
         planes[c] = pcm[c];
     const ooa_audio_buffer output = {sizeof(output), speakers, block, planes, NULL};
     const uint64_t epoch = frame_info(start).epoch;
-    reject_bezier(renderer, refused, &output);
+    reject_partial_gain(renderer, refused, &output);
     render_block(renderer, start, &output);
     check_renderer_recovered(renderer);
     check_speaker_pcm(pcm, units - 1, 0);
 
     CHECK(api.renderer_reset(renderer, epoch) == OOA_OK);
-    reject_bezier(renderer, refused, &output);
+    reject_partial_gain(renderer, refused, &output);
     CHECK(api.renderer_reset(renderer, epoch) == OOA_OK);
     check_renderer_recovered(renderer);
     render_block(renderer, start, &output);

@@ -61,6 +61,10 @@ enum class IamfAnimation : std::uint8_t { step, linear, bezier };
 
 struct IamfAnimatedValue {
     double start{}, end{}, control{}, control_relative_time{};
+    // Bezier: N_ctrl, the sample of the control point on the element's clock
+    // (IAMF section 7.5.3); begin_sample of the subblock otherwise. A control
+    // point at relative time 0 makes the curve linear (section 3.9.1).
+    std::int64_t control_sample{};
 };
 
 // One subblock. Values are the decoded IAMF quantities: gains in dB; polar

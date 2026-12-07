@@ -109,8 +109,9 @@ class IamfTests(unittest.TestCase):
         frames = self.decode(seek.read_bytes(), start_sample=-block - 12, epoch=4)
         self.assertEqual([f.info().start_sample for f in frames], [-block - 12, -12])
         gain = frames[0].native().element_gains[0].subblocks[0]
-        self.assertEqual((gain.animation, gain.values[0][0].control, gain.values[0][0].control_relative_time),
-                         ("bezier", -2, 0.5))
+        self.assertEqual((gain.animation, gain.values[0][0].start, gain.end_sample - gain.begin_sample),
+                         ("step", -6, block // 2))
+        self.assertEqual(gain.values[0][0].control_sample, gain.begin_sample)
         with ooa.iamf.OarRenderer(self.library, frames[1], "5.1") as renderer:
             with self.assertRaises(ooa.Error) as raised:
                 renderer.process(frames[0])

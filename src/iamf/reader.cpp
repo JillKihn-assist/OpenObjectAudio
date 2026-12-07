@@ -2,6 +2,7 @@
 #include "ooa/iamf_reader.hpp"
 
 #include "obu.hpp"
+#include "../iamf_curve.hpp"
 
 extern "C" {
 #include <IAMF_decoder.h>
@@ -190,12 +191,24 @@ struct IamfReader::State {
                 }
             return out;
         };
+        // Bezier control points on the sample clock; every other value's at the subblock's start.
+        auto place_controls = [&](IamfSubblock& s) {
+            for (std::uint32_t k = 0; k < s.count; ++k)
+                for (auto& v : s.values[k])
+                    v.control_sample = s.animation != IamfAnimation::bezier
+                                           ? s.begin_sample
+                                           : detail::iamf_control_sample(
+                                                 s.block_start_sample, s.begin_tick, s.duration_ticks,
+                                                 static_cast<std::uint32_t>(std::lround(v.control_relative_time * 256)),
+                                                 result.rate, sample_rate);
+        };
         if (result.defaulted) {
             if (observed.subblock_count) {
                 auto held = convert(observed.subblocks[0]);
                 held.begin_sample = held.block_start_sample = first;
                 held.end_sample = end;
                 held.duration_ticks = scale(count, result.rate, sample_rate).first;
+                place_controls(held);
                 result.subblocks.push_back(held);
             }
             timelines.erase(result.id);
@@ -226,6 +239,7 @@ struct IamfReader::State {
                     return result;
                 }
                 timeline.end_sample = s.end_sample = block + offset;
+                place_controls(s);
                 timeline.subblocks.push_back(s);
             }
         }
