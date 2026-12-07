@@ -81,7 +81,8 @@ class UpdateView(C.Structure):
         ("payload_sample_offset", U32), ("ramp_samples", U32), ("native_state", P), ("effective_state", P),
         ("absolute_time_known", U32), ("slot_known", U32), ("slot", SlotStruct), ("begin_fraction", FractionStruct),
         ("end_fraction", FractionStruct), ("first_extent", ExtentStruct), ("last_extent", ExtentStruct),
-        ("first_params", C.POINTER(ObjectParamsStruct)), ("last_params", C.POINTER(ObjectParamsStruct))]
+        ("first_params", C.POINTER(ObjectParamsStruct)), ("last_params", C.POINTER(ObjectParamsStruct)),
+        ("first_diffuse", F64), ("last_diffuse", F64)]
 
 
 class SourceView(C.Structure):
@@ -271,6 +272,7 @@ class Endpoint:
     # screenEdgeLock as (None, "left" or "right"), (None, "top" or "bottom").
     screen_ref: Optional[Union[PolarScreen, CartesianScreen]] = None
     screen_edge_lock: Tuple[Optional[str], Optional[str]] = (None, None)
+    diffuse: float = 0.0  # ADM endpoints: the share of the power a renderer decorrelates.
 
 
 @dataclass(frozen=True)
@@ -362,7 +364,7 @@ def _fraction(f: FractionStruct) -> Fraction:
     return Fraction(f.numerator, f.denominator) if f.numerator else Fraction(0)
 
 
-def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None, params=None) -> Endpoint:
+def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None, params=None, diffuse: float = 0.0) -> Endpoint:
     size = (extent.width, extent.height, extent.depth) if extent is not None else (0.0, 0.0, 0.0)
     lock, divergence, zones, reference, edges = None, (0.0, 0.0), [], None, (None, None)
     if params:
@@ -378,7 +380,7 @@ def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None, params=N
             reference = _screen(p.reference_screen.contents)
         edges = _edges(p.screen_edge_horizontal, p.screen_edge_vertical)
     return Endpoint((e.position.x, e.position.y, e.position.z), e.gain, size, lock, divergence, tuple(zones),
-                    reference, edges)
+                    reference, edges, diffuse)
 
 
 def copy_frame(library, frame) -> SceneFrame:
@@ -421,8 +423,8 @@ def copy_frame(library, frame) -> SceneFrame:
         native = u.kind == OAMD_NATIVE
         updates.append(Update(u.element_id, UPDATE_KINDS[u.kind] if u.kind < len(UPDATE_KINDS) else str(u.kind),
                               ACTIVATIONS[u.activation] if u.activation < len(ACTIVATIONS) else str(u.activation),
-                              begin, end, _endpoint(u.first, u.first_extent, u.first_params),
-                              _endpoint(u.last, u.last_extent, u.last_params),
+                              begin, end, _endpoint(u.first, u.first_extent, u.first_params, u.first_diffuse),
+                              _endpoint(u.last, u.last_extent, u.last_params, u.last_diffuse),
                               begin_time, end_time,
                               u.source_index if native else None, u.ramp_samples if native else None))
     sources = []

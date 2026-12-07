@@ -99,6 +99,8 @@ struct AdmMetadata {
     std::uint32_t sample_rate{}, channels{}, bits_per_sample{}; // bits_per_sample: container word.
     bool floating_point{};                // IEEE float rather than integer PCM.
     std::uint32_t valid_bits_per_sample{}; // Bits carrying signal.
+    // A selected Objects block has a nonzero diffuse: render with decorrelation.
+    bool diffuse{};
     std::uint64_t source_frames{}, readable_frames{};
     std::optional<std::uint64_t> declared_programme_frames;
     std::optional<std::string> selected_programme;

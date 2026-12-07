@@ -107,6 +107,8 @@ struct AdmPolarState {
     // or the default screen when the programme states none.
     std::optional<AdmScreen> screen_ref;
     AdmScreenEdgeLock screen_edge_lock{};
+    // ADM diffuse (0 to 1): the share of the power a renderer decorrelates.
+    double diffuse{};
 };
 
 // ADM Cartesian coordinates as authored: x right, y front, z up, with the
@@ -117,6 +119,7 @@ struct AdmCartesianState {
     double z{};
     double gain{1.0};   // Linear amplitude.
     AdmExtent extent{};
+    double diffuse{}; // As for AdmPolarState.
 };
 
 template <class State>

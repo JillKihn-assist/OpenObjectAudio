@@ -433,6 +433,10 @@ typedef struct {
     ooa_sample_fraction begin_fraction, end_fraction;
     ooa_extent first_extent, last_extent;
     const ooa_adm_object_params *first_params, *last_params;
+    /* ABI 1.5: ADM diffuse (0 to 1) of ADM_POLAR and ADM_CARTESIAN endpoints,
+       the share of the power a renderer decorrelates. Shorter structures mean
+       none; physical motions take none. */
+    double first_diffuse, last_diffuse;
 } ooa_motion;
 /* Native values preserve missing values, origins, coarse and differential coded
    operands, refinement in fifth-steps and the alternative temporal divergence. */
@@ -483,6 +487,9 @@ typedef struct {
        none; valid while the frame lives. An endpoint with parameters reports
        ABI_MISMATCH to a view that ends before these pointers. */
     const ooa_adm_object_params *first_params, *last_params;
+    /* ABI 1.5: ADM diffuse as in ooa_motion. A diffuse endpoint reports
+       ABI_MISMATCH to a view that ends before these fields. */
+    double first_diffuse, last_diffuse;
 } ooa_update_view;
 typedef struct {
     OOA_OUT_HEADER;
@@ -598,6 +605,13 @@ typedef struct {
        returns OOA_INVALID_ARGUMENT. */
     uint32_t adm_screen_mode, adm_screen_reserved;
     const ooa_adm_screen* adm_screen;
+    /* ABI 1.5, OOA_SCENE_PROFILE: 1 decorrelates the diffuse part of ADM
+       objects (BS.2127). All output is then delayed by delay_samples (255) of
+       ooa_render_result, and renderer_drain reports NEED_OUTPUT for the
+       511-sample tail that renderer_drain_audio delivers. Without it a
+       diffuse object returns OOA_UNSUPPORTED. Targets other than the named
+       layouts return OOA_UNSUPPORTED. */
+    uint32_t decorrelation, decorrelation_reserved;
 } ooa_render_config;
 enum { OOA_ADM_SCREEN_DEFAULT, OOA_ADM_SCREEN_GIVEN, OOA_ADM_SCREEN_NONE };
 /* Each channel needs (frame_capacity-1)*sample_stride+1 writable floats when
@@ -766,6 +780,9 @@ typedef struct {
     const uint8_t* axml;
     uint64_t axml_bytes;
     uint32_t sample_format, valid_bits_per_sample;
+    /* ABI 1.5: 1 when a selected Objects block has a nonzero diffuse, which a
+       scene renderer renders only with decorrelation. */
+    uint32_t diffuse, diffuse_reserved;
 } ooa_adm_metadata_view;
 typedef struct {
     OOA_OUT_HEADER;
@@ -962,7 +979,9 @@ typedef struct {
    pending_config views survive repeated reads and finish until their pending
    event is accepted, reset, destroyed or fails. Renderer process commits a
    whole frame. BUFFER_TOO_SMALL reports required_frames for a retry. Drain
-   closes the zero-tail renderer and returns END. All processing is worker-side. */
+   closes a renderer without a pending tail and returns END; one with a tail
+   (OAR, or a decorrelating scene renderer after a frame) reports NEED_OUTPUT
+   and renderer_drain_audio delivers it. All processing is worker-side. */
 typedef struct {
     OOA_OUT_HEADER;
     uint32_t abi_major, abi_minor, reserved;

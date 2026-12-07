@@ -716,6 +716,72 @@ static void test_screens(void) {
     CHECK(!frame);
 }
 
+/* Diffuse passes through frame_create and the view. A decorrelating renderer
+   delays its output, reports the tail through renderer_drain and delivers it
+   through renderer_drain_audio; a plain one refuses a diffuse object. */
+static void test_diffuse(void) {
+    const char* labels[2] = {"private:unmapped", "M+030"};
+    scene s;
+    build(&s, labels);
+    s.motion.first_diffuse = 0.5;
+    s.motion.last_diffuse = 1;
+    ooa_frame* frame = NULL;
+    CHECK(create(&s, &frame) == OOA_OK);
+    ooa_update_view update = INIT(ooa_update_view);
+    CHECK(api.frame_update(frame, 0, &update) == OOA_OK && update.first_diffuse == 0.5 && update.last_diffuse == 1);
+    update.struct_size = (uint32_t)offsetof(ooa_update_view, first_diffuse);
+    CHECK(api.frame_update(frame, 0, &update) == OOA_ABI_MISMATCH);
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        ooa_render_config config = INIT(ooa_render_config);
+        config.profile = OOA_SCENE_PROFILE;
+        config.sample_rate = 48000;
+        config.epoch = 3;
+        config.layout = OOA_STEREO;
+        float pcm_out[2][samples];
+        float* planes[2] = {pcm_out[0], pcm_out[1]};
+        const ooa_audio_buffer buffer = {sizeof(buffer), 2, samples, planes, NULL};
+        ooa_render_result result = INIT(ooa_render_result);
+        ooa_renderer* renderer = NULL;
+        CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+        CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_UNSUPPORTED);
+        api.renderer_destroy(renderer);
+        config.decorrelation = 2;
+        CHECK(api.renderer_create(&config, &renderer) == OOA_INVALID_ARGUMENT && !renderer);
+        config.decorrelation = 1;
+        CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+        ooa_render_result drained = INIT(ooa_render_result);
+        CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK && result.delay_samples == 255 &&
+              result.start_sample == 2 && result.output_frames == samples);
+        CHECK(api.renderer_drain(renderer, &drained) == OOA_NEED_OUTPUT && drained.required_frames == 511 &&
+              drained.delay_samples == 255);
+        float* tail = malloc(sizeof(float) * 2 * 511);
+        CHECK(tail);
+        float* tail_planes[2] = {tail, tail + 511};
+        const ooa_audio_buffer small = {sizeof(small), 2, 510, tail_planes, NULL};
+        CHECK(api.renderer_drain_audio(renderer, &small, &drained) == OOA_BUFFER_TOO_SMALL &&
+              drained.required_frames == 511);
+        const ooa_audio_buffer whole = {sizeof(whole), 2, 511, tail_planes, NULL};
+        CHECK(api.renderer_drain_audio(renderer, &whole, &drained) == OOA_OK && drained.output_frames == 511 &&
+              drained.filter_tail == 1 && drained.start_sample == 6 && drained.delay_samples == 255);
+        /* The direct sound of samples 2 to 5 leaves 255 samples later, inside the tail. */
+        double direct = 0;
+        for (int n = 251; n < 255; ++n) direct += (double)tail[n] * tail[n];
+        CHECK(direct > 1e-3);
+        CHECK(api.renderer_drain(renderer, &drained) == OOA_END);
+        CHECK(api.renderer_drain_audio(renderer, &whole, &drained) == OOA_END);
+        free(tail);
+        api.renderer_destroy(renderer);
+    }
+    api.frame_release(frame);
+    s.motion.first_diffuse = 1.5;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    s.motion.first_diffuse = 0.5;
+    s.motion.kind = OOA_PHYSICAL_LINEAR;
+    s.motion.begin_fraction = s.motion.end_fraction = (ooa_sample_fraction){0, 0};
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    CHECK(!frame);
+}
+
 typedef struct {
     uint8_t* data;
     uint64_t size;
@@ -876,6 +942,7 @@ int main(int argc, char** argv) {
     test_zones();
     test_direct_gain_ramp();
     test_screens();
+    test_diffuse();
     if (argc == 2 && supported(OOA_CAP_ADM_READ) && supported(OOA_CAP_SCENE_RENDER)) {
         test_rebuilt_adm(argv[1], "programmes.wav", OOA_STEREO, 2);
         test_rebuilt_adm(argv[1], "height-bed.wav", OOA_7_1_2_TOP_SIDE, 10);

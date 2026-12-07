@@ -161,9 +161,11 @@ std::optional<std::string> time_text(const std::optional<SourceTime>& time) {
     return time ? std::optional(time->text) : std::nullopt;
 }
 
-std::shared_ptr<const AdmMetadata> make_metadata(const BoundPresentation& bound) {
+std::shared_ptr<const AdmMetadata> make_metadata(const CompiledTimeline& timeline) {
+    const auto& bound = timeline.presentation();
     const auto& document = *bound.document;
     auto metadata = std::make_shared<AdmMetadata>();
+    metadata->diffuse = timeline.diffuse();
     metadata->sample_rate = bound.source.sample_rate;
     metadata->channels = bound.source.channels;
     metadata->bits_per_sample = bound.source.bits_per_sample;
@@ -226,7 +228,7 @@ struct AdmReader::Impl {
                                 container_limits(options.limits, source_name));
           })), max_frames(frame_capacity(input.format(), options.limits, source_name)),
           timeline(prepare_timeline(input, options, source_name)),
-          metadata(make_metadata(timeline.presentation())), epoch(options.epoch) {
+          metadata(make_metadata(timeline)), epoch(options.epoch) {
         for (const auto& element : metadata->elements) {
             tracks.try_emplace(element.signal, element.physical_track);
         }

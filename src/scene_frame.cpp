@@ -45,6 +45,7 @@ bool valid(const AdmScreenEdgeLock& lock) noexcept {
 
 bool valid(const AdmPolarState& state) noexcept {
     return (!state.screen_ref || is_valid(*state.screen_ref)) && valid(state.screen_edge_lock) &&
+           finite_nonnegative(state.diffuse) && state.diffuse <= 1.0 &&
            is_valid(PolarPosition{state.azimuth, state.elevation, state.distance}) &&
            finite_nonnegative(state.gain) && valid(state.extent) && state.extent.width <= 360.0 &&
            state.extent.height <= 360.0 &&
@@ -65,6 +66,7 @@ bool valid(const AdmPolarState& state) noexcept {
 
 bool valid(const AdmCartesianState& state) noexcept {
     return std::isfinite(state.x) && std::isfinite(state.y) && std::isfinite(state.z) &&
+           finite_nonnegative(state.diffuse) && state.diffuse <= 1.0 &&
            finite_nonnegative(state.gain) && valid(state.extent) && state.extent.width <= 1.0 &&
            state.extent.height <= 1.0 && state.extent.depth <= 1.0;
 }

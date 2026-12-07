@@ -89,7 +89,7 @@ OOA_LAYOUT(ooa_motion,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(kind), OOA_FIELD_END(begin_sample), OOA_FIELD_END(end_sample),
     OOA_FIELD_END(first), OOA_FIELD_END(last), OOA_FIELD_END(begin_fraction), OOA_FIELD_END(end_fraction),
     OOA_FIELD_END(first_extent), OOA_FIELD_END(last_extent), OOA_FIELD_END(first_params),
-    OOA_FIELD_END(last_params))
+    OOA_FIELD_END(last_params), OOA_FIELD_END(first_diffuse), OOA_FIELD_END(last_diffuse))
 OOA_LAYOUT(ooa_adm_object_params,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(channel_lock), OOA_FIELD_END(max_distance_known),
     OOA_FIELD_END(reserved), OOA_FIELD_END(max_distance), OOA_FIELD_END(divergence),
@@ -114,7 +114,7 @@ OOA_LAYOUT(ooa_update_view,
     OOA_FIELD_END(slot_known), OOA_FIELD_END(slot),
     OOA_FIELD_END(begin_fraction), OOA_FIELD_END(end_fraction),
     OOA_FIELD_END(first_extent), OOA_FIELD_END(last_extent), OOA_FIELD_END(first_params),
-    OOA_FIELD_END(last_params))
+    OOA_FIELD_END(last_params), OOA_FIELD_END(first_diffuse), OOA_FIELD_END(last_diffuse))
 OOA_LAYOUT(ooa_blob_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(format_namespace), OOA_FIELD_END(version), OOA_FIELD_END(payload_id), OOA_FIELD_END(access_unit),
@@ -176,7 +176,8 @@ OOA_LAYOUT(ooa_render_config,
     OOA_FIELD_END(epoch), OOA_FIELD_END(layout), OOA_FIELD_END(speakers), OOA_FIELD_END(screen_known),
     OOA_FIELD_END(screen_bottom_left), OOA_FIELD_END(screen_width), OOA_FIELD_END(screen_height),
     OOA_FIELD_END(cold_start_first_target), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),
-    OOA_FIELD_END(adm_screen_mode), OOA_FIELD_END(adm_screen_reserved), OOA_FIELD_END(adm_screen))
+    OOA_FIELD_END(adm_screen_mode), OOA_FIELD_END(adm_screen_reserved), OOA_FIELD_END(adm_screen),
+    OOA_FIELD_END(decorrelation), OOA_FIELD_END(decorrelation_reserved))
 OOA_LAYOUT(ooa_audio_buffer,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(channel_count), OOA_FIELD_END(frame_capacity), OOA_FIELD_END(planes),
     OOA_FIELD_END(sample_strides))
@@ -295,7 +296,7 @@ OOA_LAYOUT(ooa_adm_metadata_view,
     OOA_FIELD_END(declared_programme_frames), OOA_FIELD_END(programme_count),
     OOA_FIELD_END(element_count), OOA_FIELD_END(profile), OOA_FIELD_END(selected_programme),
     OOA_FIELD_END(axml), OOA_FIELD_END(axml_bytes), OOA_FIELD_END(sample_format),
-    OOA_FIELD_END(valid_bits_per_sample))
+    OOA_FIELD_END(valid_bits_per_sample), OOA_FIELD_END(diffuse), OOA_FIELD_END(diffuse_reserved))
 OOA_LAYOUT(ooa_adm_programme_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(id), OOA_FIELD_END(name), OOA_FIELD_END(start), OOA_FIELD_END(end))

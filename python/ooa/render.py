@@ -44,7 +44,7 @@ class RenderConfig(C.Structure):
                 ("screen_bottom_left", Vec3), ("screen_width", F64), ("screen_height", F64),
                 ("cold_start_first_target", U32), ("reserved_v1_padding", U32), ("native_profile_known", U32),
                 ("native_profile", U32), ("adm_screen_mode", U32), ("adm_screen_reserved", U32),
-                ("adm_screen", C.POINTER(ScreenStruct))]
+                ("adm_screen", C.POINTER(ScreenStruct)), ("decorrelation", U32), ("decorrelation_reserved", U32)]
 
 
 class SpeakerView(C.Structure):
@@ -59,7 +59,8 @@ class Motion(C.Structure):
     _fields_ = [("struct_size", U32), ("kind", U32), ("begin_sample", I64), ("end_sample", I64),
                 ("first", EndpointStruct), ("last", EndpointStruct), ("begin_fraction", FractionStruct),
                 ("end_fraction", FractionStruct), ("first_extent", ExtentStruct), ("last_extent", ExtentStruct),
-                ("first_params", C.POINTER(ObjectParamsStruct)), ("last_params", C.POINTER(ObjectParamsStruct))]
+                ("first_params", C.POINTER(ObjectParamsStruct)), ("last_params", C.POINTER(ObjectParamsStruct)),
+                ("first_diffuse", F64), ("last_diffuse", F64)]
 
 
 class DirectSpeakerDesc(C.Structure):
@@ -194,6 +195,7 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                 m.first = EndpointStruct(Vec3(*u.first.position), u.first.gain)
                 m.last = EndpointStruct(Vec3(*u.last.position), u.last.gain)
                 m.first_extent, m.last_extent = ExtentStruct(*u.first.extent), ExtentStruct(*u.last.extent)
+                m.first_diffuse, m.last_diffuse = u.first.diffuse, u.last.diffuse
                 for name, endpoint in (("first_params", u.first), ("last_params", u.last)):
                     params = _object_params(endpoint, keep)
                     if params is not None:
@@ -287,12 +289,15 @@ class Renderer:
     speakers gives the output order. Use as a context manager or call close().
     The scene profile's screen is the reproduction screen for ADM screenRef and
     screenEdgeLock: "default" (the BS.2076 default screen), a PolarScreen or
-    CartesianScreen, or None, with which neither changes a position.
+    CartesianScreen, or None, with which neither changes a position. With
+    decorrelate the scene profile renders ADM diffuse (BS.2127): its output is
+    delayed by delay_samples and drain() returns the tail_samples after the
+    last frame; without it a diffuse object raises ooa.Error.
     """
 
     def __init__(self, library, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: Optional[str] = None, cold_start_first_target: bool = False,
-                 screen: Union[str, PolarScreen, CartesianScreen, None] = "default"):
+                 screen: Union[str, PolarScreen, CartesianScreen, None] = "default", decorrelate: bool = False):
         if layout not in LAYOUTS:
             raise ValueError(f"layout must be one of {', '.join(LAYOUTS)}")
         if profile not in PROFILES:
@@ -301,8 +306,8 @@ class Renderer:
             raise ValueError(f"native_profile needs profile oamd and one of {', '.join(NATIVE_PROFILES)}")
         if not (screen == "default" or screen is None or isinstance(screen, (PolarScreen, CartesianScreen))):
             raise ValueError('screen must be "default", None, a PolarScreen or a CartesianScreen')
-        if screen != "default" and profile != "scene":
-            raise ValueError("screen needs profile scene")
+        if (screen != "default" or decorrelate) and profile != "scene":
+            raise ValueError("screen and decorrelate need profile scene")
         library.require("scene_render" if profile == "scene" else "oamd_render")
         self.library = library
         self.layout = layout
@@ -320,6 +325,9 @@ class Renderer:
         elif screen != "default":
             reproduction = screen_struct(screen)
             config.adm_screen_mode, config.adm_screen = 1, C.pointer(reproduction)
+        config.decorrelation = int(bool(decorrelate))
+        # The BS.2127 decorrelators: 512-tap filters, the rest delayed by half their length.
+        self.delay_samples, self.tail_samples = (255, 511) if decorrelate else (0, 0)
         status = _call(library, "renderer_create", C.addressof(config), C.byref(self._handle))
         if status != OK:
             raise Error("renderer_create", status)
@@ -374,12 +382,18 @@ class Renderer:
                            lambda status: self._fail("renderer_process", status))
 
     def drain(self) -> Optional[RenderedBlock]:
-        """Ends the input; these renderers keep no tail, so this closes them and returns None."""
-        result = sized(RenderResult)
-        status = _call(self.library, "renderer_drain", self._live(), C.addressof(result))
-        if status not in (OK, END):
-            self._fail("renderer_drain", status)
-        return None
+        """Ends the input. A decorrelating scene renderer returns its tail after the last
+        frame; otherwise there is none and this returns None."""
+        if not self.tail_samples:
+            result = sized(RenderResult)
+            status = _call(self.library, "renderer_drain", self._live(), C.addressof(result))
+            if status not in (OK, END):
+                self._fail("renderer_drain", status)
+            return None
+        return render_call(self.library, len(self.speakers), self.tail_samples,
+                           lambda buffer, result: _call(self.library, "renderer_drain_audio", self._live(), buffer,
+                                                        result),
+                           lambda status: self._fail("renderer_drain_audio", status))
 
     def reset(self, epoch: int) -> None:
         """Clears the history and accepts frames of the given epoch."""

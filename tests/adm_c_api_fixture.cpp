@@ -415,6 +415,22 @@ constexpr std::string_view screen = R"(<audioFormatExtended version="ITU-R_BS.20
 </audioChannelFormat>
 </audioFormatExtended>)";
 
+// A half-diffuse source at the front left loudspeaker.
+constexpr std::string_view diffuse = R"(<audioFormatExtended version="ITU-R_BS.2076-2">
+<audioObject audioObjectID="AO_1001" audioObjectName="Diffuse">
+  <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef>
+</audioObject>
+<audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Diffuse">
+  <audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef>
+</audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="Diffuse">
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000001" rtime="00:00:00.00000" duration="00:00:00.00004S48000">
+    <position coordinate="azimuth">30</position><position coordinate="elevation">0</position>
+    <diffuse>0.5</diffuse>
+  </audioBlockFormat>
+</audioChannelFormat>
+</audioFormatExtended>)";
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -443,6 +459,7 @@ int main(int argc, char** argv) {
         write_bw64(dir / "ds-gain.wav", row(1, "ATU_00000001", "AC_00011001", "AP_00011001"), ds_gain, 1, mono);
         write_bw64(dir / "parents.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), parents, 1, mono);
         write_bw64(dir / "zones.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), zones, 1, mono);
+        write_bw64(dir / "diffuse.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), diffuse, 1, mono);
         write_bw64(dir / "screen.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001") +
                                            row(2, "ATU_00000002", "AC_00031002", "AP_00031002") +
                                            row(3, "ATU_00000003", "AC_00011001", "AP_00011001"),
