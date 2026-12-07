@@ -293,6 +293,84 @@ void test_parameter_times_and_scene_binding() {
     CHECK(element(animated[0], object_element_id).planes[0].samples == element(result[0], object_element_id).planes[0].samples);
 }
 
+// One channel element of each IAMF loudspeaker layout 0 to 8 (IAMF section
+// 3.6.1), coded as IAMF orders substreams (section 3.6.2.3): the coupled
+// pairs, then centre and LFE. Channel k, in the order of the layout's
+// loudspeaker list as liboar takes it, carries tone k. Each bed binds with
+// every plane on its own loudspeaker and the element's -6 dB mix gain as a
+// track; a binaural element (layout 9) does not bind.
+void test_named_beds() {
+    using enum SpeakerRole;
+    struct Layout {
+        unsigned code;
+        std::vector<unsigned> coded; // Output position of each coded channel.
+        unsigned coupled;
+        std::vector<SpeakerRole> roles;
+    };
+    const std::vector<SpeakerRole> five{front_left, front_right, centre, lfe, surround_left, surround_right};
+    const std::vector<SpeakerRole> seven{front_left, front_right, centre, lfe, side_left, side_right, rear_left, rear_right};
+    auto with = [](std::vector<SpeakerRole> base, std::initializer_list<SpeakerRole> more) {
+        base.insert(base.end(), more);
+        return base;
+    };
+    const std::vector<Layout> layouts{
+        {0, {0}, 0, {centre}},
+        {1, {0, 1}, 1, {front_left, front_right}},
+        {2, {0, 1, 4, 5, 2, 3}, 2, five},
+        {3, {0, 1, 4, 5, 6, 7, 2, 3}, 3, with(five, {top_front_left, top_front_right})},
+        {4, {0, 1, 4, 5, 6, 7, 8, 9, 2, 3}, 4, with(five, {top_front_left, top_front_right, top_rear_left, top_rear_right})},
+        {5, {0, 1, 4, 5, 6, 7, 2, 3}, 3, seven},
+        {6, {0, 1, 4, 5, 6, 7, 8, 9, 2, 3}, 4, with(seven, {top_front_left, top_front_right})},
+        {7, {0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 2, 3}, 5,
+         with(seven, {top_front_left, top_front_right, top_rear_left, top_rear_right})},
+        {8, {0, 1, 4, 5, 2, 3}, 2, {front_left, front_right, centre, lfe, top_front_left, top_front_right}},
+        {9, {0, 1}, 1, {}}, // Binaural.
+    };
+    for (const auto& layout : layouts) {
+        const unsigned substreams = unsigned(layout.coded.size()) - layout.coupled;
+        std::vector<unsigned> ids(substreams);
+        for (unsigned i = 0; i < substreams; ++i) ids[i] = i;
+        Bytes bytes;
+        append(bytes, ia_sequence_header());
+        append(bytes, lpcm_codec_config(1, frame));
+        append(bytes, channel_element(20, 1, ids, layout.code, layout.coupled));
+        append(bytes, mix_presentation_obu(100, 48000, {{20, 31, -6 * 256, {}, {}}}, 32));
+        for (unsigned u = 0; u < 2; ++u) {
+            append(bytes, obu(temporal_delimiter, {}));
+            std::size_t channel = 0;
+            for (unsigned i = 0; i < substreams; ++i) {
+                const unsigned width = i < layout.coupled ? 2 : 1;
+                std::vector<std::int16_t> pcm(width * frame);
+                for (unsigned n = 0; n < frame; ++n)
+                    for (unsigned w = 0; w < width; ++w)
+                        pcm[width * n + w] = tone(layout.coded[channel + w], std::int64_t(u) * frame + n);
+                append(bytes, lpcm_frame(i, pcm));
+                channel += width;
+            }
+        }
+        const auto result = decode(bytes);
+        CHECK(result.size() == 2);
+        for (const auto& f : result) {
+            const auto& planes = element(f, 20).planes;
+            CHECK(planes.size() == layout.coded.size());
+            if (layout.roles.empty()) {
+                CHECK(!f.scene && f.binding_error && f.binding_error->message.find("channel layout 9") != std::string::npos);
+                continue;
+            }
+            for (std::size_t k = 0; k < planes.size(); ++k)
+                for (unsigned n = 0; n < frame; n += 7)
+                    CHECK(planes[k].samples[n] == tone(unsigned(k), std::int64_t(f.unit) * frame + n) / 32768.0f);
+            CHECK(f.scene && !f.binding_error);
+            const auto& bed = std::get<DirectSpeakers>(f.scene->data().elements[0].content);
+            CHECK(bed.layout.size() == layout.roles.size());
+            for (std::size_t k = 0; k < layout.roles.size(); ++k)
+                CHECK(bed.layout[k].role == layout.roles[k] && bed.signals[k] == iamf_signal_id(20, unsigned(k)));
+            CHECK(bed.iamf_gains.size() == 1 && bed.iamf_gains[0].size() == 1 &&
+                  bed.iamf_gains[0][0].gain_db.shape == IamfCurveShape::step && bed.iamf_gains[0][0].gain_db.start == -6);
+        }
+    }
+}
+
 // Positions on a 32 kHz clock against 48 kHz audio: a subblock boundary at
 // tick t applies from sample floor(t * 48000 / 32000) of its parameter block.
 void test_parameter_clock_conversion() {
@@ -882,6 +960,7 @@ int main() {
         test_zero_element_and_parameter_ids();
         test_parameter_times_and_scene_binding();
         test_parameter_clock_conversion();
+        test_named_beds();
         test_chunking_reset_and_replay();
         test_negative_media_origin();
         test_sample_clock_failure_offset();

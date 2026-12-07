@@ -228,6 +228,8 @@ struct DirectSpeakers {
     SpeakerLayout layout;
     std::vector<SignalId> signals; // One signal per speaker in layout order.
     SurroundReference surround_reference{SurroundReference::as_labelled};
+    // IAMF gains, as for MonoObject: their sum in dB scales every channel.
+    std::vector<IamfGainTrack> iamf_gains;
 
     [[nodiscard]] OOA_CPP_PUBLIC SpeakerRole playback_role(std::size_t channel) const noexcept;
 };

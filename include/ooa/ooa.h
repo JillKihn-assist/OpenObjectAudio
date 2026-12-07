@@ -357,10 +357,11 @@ typedef struct {
     ooa_array speakers;
     uint32_t bed_instance, bed_role, isf_format, isf_ring, isf_number, dynamic_ordinal;
     uint32_t lfe_bypass, joc_row;
-    /* ABI 1.5: an OBJECT's IAMF gains, ooa_iamf_gain_track entries whose
-       values in dB sum to the gain of its signal at each sample; empty is
-       unity. Valid while the frame lives. An element with gains reports
-       ABI_MISMATCH to a view that ends before this array. */
+    /* ABI 1.5: the IAMF gains of an OBJECT or a DIRECT_SPEAKERS bed,
+       ooa_iamf_gain_track entries whose values in dB sum to the gain of its
+       signals at each sample; empty is unity. Valid while the frame lives.
+       An element with gains reports ABI_MISMATCH to a view that ends before
+       this array. */
     ooa_array iamf_gains;
 } ooa_element_view;
 /* PHYSICAL_LINEAR uses Cartesian x right, y front, z up; ADM_POLAR uses
@@ -621,8 +622,8 @@ typedef struct {
     ooa_array speakers, motions;
     uint32_t surround_side_pair;
     const ooa_adm_direct_speaker_desc* adm_direct_speaker;
-    /* ABI 1.5: an OBJECT's IAMF gains as in ooa_element_view, borrowed
-       during frame_create. */
+    /* ABI 1.5: the IAMF gains of an OBJECT or a DIRECT_SPEAKERS bed as in
+       ooa_element_view, borrowed during frame_create. */
     ooa_array iamf_gains;
 } ooa_element_desc;
 typedef struct {

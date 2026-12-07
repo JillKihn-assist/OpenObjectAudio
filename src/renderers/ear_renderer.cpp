@@ -181,14 +181,30 @@ void mix(const std::vector<float>& signal, std::vector<float>& out, float gain =
     for (std::size_t i = 0; i < signal.size(); ++i) out[i] += signal[i] * gain;
 }
 
+// Channels route by role. IAMF gains, summed in dB, scale every channel.
 void render_bed(const DirectSpeakers& bed, const SceneFrame& frame, RenderedAudio& out) {
+    std::vector<float> gain;
+    if (!bed.iamf_gains.empty()) {
+        gain.resize(out.info.sample_count);
+        for (std::uint32_t n = 0; n < out.info.sample_count; ++n) {
+            double db = 0.0;
+            for (const auto& track : bed.iamf_gains) db += iamf_gain_db_at(track, out.info.start_sample + n);
+            gain[n] = static_cast<float>(std::pow(10.0, db / 20.0));
+        }
+    }
     for (std::size_t i = 0; i < bed.layout.size(); ++i) {
         const auto role = bed.playback_role(i);
         auto target = std::find_if(out.layout.begin(), out.layout.end(), [&](const Speaker& speaker) {
             return role == speaker.role && bed.layout[i].custom_id == speaker.custom_id;
         });
         if (target == out.layout.end()) throw RenderError::missing_speaker;
-        mix(frame.plane(bed.signals[i])->samples, out.planes[target - out.layout.begin()]);
+        const auto& signal = frame.plane(bed.signals[i])->samples;
+        auto& plane = out.planes[target - out.layout.begin()];
+        if (gain.empty()) {
+            mix(signal, plane);
+        } else {
+            for (std::size_t n = 0; n < signal.size(); ++n) plane[n] += signal[n] * gain[n];
+        }
     }
 }
 

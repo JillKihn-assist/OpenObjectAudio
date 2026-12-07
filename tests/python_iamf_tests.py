@@ -8,6 +8,7 @@ drained tail must equal the C consumer's, byte for byte.
 """
 import argparse
 import array
+import dataclasses
 import gc
 from pathlib import Path
 import subprocess
@@ -102,6 +103,15 @@ class IamfTests(unittest.TestCase):
             self.assertAlmostEqual(out[1].planes[0][n], x1 * 10 ** (-6 * n / block / 20), delta=1e-6)
             self.assertAlmostEqual(out[3].planes[1][n], x3 * 10 ** (-12 / 20), delta=1e-6)
             self.assertEqual((out[1].planes[1][n], out[3].planes[0][n]), (0, 0))
+        # A bed copied with a gain track of its own renders each channel through that gain.
+        bed = self.decode(full.read_bytes(), presentation=200)[0].scene()
+        track = (ooa.scene.IamfGainSubblock(0, block, ooa.scene.IamfCurve("linear", 0, -12)),)
+        gained = dataclasses.replace(bed, elements=(dataclasses.replace(bed.elements[0], iamf_gains=(track,)),))
+        with self.library.renderer("2.0", sample_rate=48000) as renderer:
+            stereo = renderer.process(gained)
+        for n in range(0, block, 37):
+            for c in range(2):
+                self.assertAlmostEqual(stereo.planes[c][n], bed.planes[c][n] * 10 ** (-12 * n / block / 20), delta=1e-6)
 
     def test_rendering_matches_the_c_consumer(self):
         for presentation, target in ((0, "5.1"), (0, "binaural"), (200, "5.1")):

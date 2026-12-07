@@ -467,6 +467,64 @@ void test_scene_paths_render_like_stepped_positions() {
         CHECK(largest < 1e-6 && energy > 1);
     }
 }
+
+// Bound named beds rendered by libear: each channel reaches the loudspeaker
+// of its role, scaled by the element's -6 dB mix gain and an output mix gain
+// falling linearly from 0 to -12 dB over each unit (IAMF section 7.5.2).
+void test_named_beds_route_with_gains() {
+    struct Case {
+        unsigned code;
+        std::vector<unsigned> coded; // Output position of each coded channel.
+        unsigned coupled;
+        LayoutPreset target;
+    };
+    for (const auto& c : {Case{2, {0, 1, 4, 5, 2, 3}, 2, LayoutPreset::surround_5_1},
+                          Case{3, {0, 1, 4, 5, 6, 7, 2, 3}, 3, LayoutPreset::itu_2_5_0}}) {
+        const unsigned substreams = unsigned(c.coded.size()) - c.coupled;
+        std::vector<unsigned> ids(substreams);
+        for (unsigned i = 0; i < substreams; ++i) ids[i] = i;
+        Bytes bytes;
+        append(bytes, ia_sequence_header());
+        append(bytes, lpcm_codec_config(1, frame));
+        append(bytes, channel_element(20, 1, ids, c.code, c.coupled));
+        append(bytes, mix_presentation_obu(100, 48000, {{20, 31, -6 * 256, {}, {}}}, 32));
+        for (unsigned u = 0; u < 2; ++u) {
+            append(bytes, obu(temporal_delimiter, {}));
+            append(bytes, gain_block(32, {{frame, 1, 0, -12 * 256}}));
+            std::size_t channel = 0;
+            for (unsigned i = 0; i < substreams; ++i) {
+                const unsigned width = i < c.coupled ? 2 : 1;
+                std::vector<std::int16_t> pcm(width * frame);
+                for (unsigned n = 0; n < frame; ++n)
+                    for (unsigned w = 0; w < width; ++w)
+                        pcm[width * n + w] = tone(c.coded[channel + w], std::int64_t(u) * frame + n);
+                append(bytes, lpcm_frame(i, pcm));
+                channel += width;
+            }
+        }
+        std::vector<IamfElementInfo> elements;
+        const auto frames = decode(bytes, elements);
+        auto ear = EarRenderer::create(make_layout(c.target), 48000, 0);
+        CHECK(frames.size() == 2 && ear.renderer);
+        for (const auto& f : frames) {
+            CHECK(f.scene);
+            const auto& bed = std::get<DirectSpeakers>(f.scene->data().elements[0].content);
+            CHECK(bed.iamf_gains.size() == 2);
+            const auto rendered = ear.renderer->process(*f.scene);
+            CHECK(rendered.error == RenderError::none);
+            const auto& layout = rendered.audio->layout;
+            for (std::size_t k = 0; k < bed.layout.size(); ++k) {
+                const auto at = std::find_if(layout.begin(), layout.end(),
+                                             [&](const Speaker& s) { return s.role == bed.layout[k].role; });
+                CHECK(at != layout.end());
+                const auto& out = rendered.audio->planes[std::size_t(at - layout.begin())];
+                const auto& in = f.scene->plane(bed.signals[k])->samples;
+                for (unsigned n = 0; n < frame; ++n)
+                    CHECK(std::abs(out[n] - in[n] * std::pow(10.0, (-6.0 - 12.0 * n / frame) / 20)) < 1e-6);
+            }
+        }
+    }
+}
 #endif
 
 } // namespace
@@ -480,6 +538,7 @@ int main() {
 #ifdef OOA_TEST_EAR_RENDERER
         test_oar_against_libear();
         test_scene_paths_render_like_stepped_positions();
+        test_named_beds_route_with_gains();
 #endif
     } catch (const std::exception& error) {
         std::cerr << "iamf/oar pipeline test failed: " << error.what() << '\n';

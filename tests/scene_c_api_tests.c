@@ -979,7 +979,7 @@ static void test_iamf_motion(void) {
     s.track.reserved = 1;
     CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
     build_iamf(&s);
-    s.element.kind = OOA_DIRECT_SPEAKERS; /* Only objects take IAMF gains here. */
+    s.element.kind = OOA_ADM_DIRECT_SPEAKER; /* Only objects and beds take IAMF gains. */
     s.element.motions = (ooa_array){NULL, 0, 0};
     CHECK(create_iamf(&s, &frame) == OOA_INVALID_ARGUMENT);
     CHECK(!frame);
