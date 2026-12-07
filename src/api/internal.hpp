@@ -157,5 +157,6 @@ ooa_status OOA_CALL iamf_mp4_track(const ooa_iamf_mp4*, uint32_t, ooa_iamf_mp4_t
 ooa_status OOA_CALL iamf_mp4_sample(const ooa_iamf_mp4*, uint32_t, uint64_t, ooa_iamf_mp4_sample_view*) noexcept;
 ooa_status OOA_CALL iamf_mp4_edit(const ooa_iamf_mp4*, uint32_t, uint32_t, ooa_iamf_mp4_edit_view*) noexcept;
 ooa_status OOA_CALL iamf_mp4_locate(const ooa_iamf_mp4*, uint32_t, uint64_t, ooa_iamf_mp4_locate_view*) noexcept;
+ooa_status OOA_CALL adm_complementary_group(const ooa_adm_metadata*, uint64_t, ooa_adm_complementary_group_view*) noexcept;
 ooa_status adm_screen(const ooa_adm_screen* input, ooa::AdmScreen& out);
 } // namespace host

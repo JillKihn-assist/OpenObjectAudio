@@ -50,6 +50,7 @@ AdmErrorKind public_kind(BindingErrorKind kind) {
     case BindingErrorKind::ambiguous: return AdmErrorKind::ambiguous_binding;
     case BindingErrorKind::unsupported: return AdmErrorKind::unsupported;
     case BindingErrorKind::resource_limit: return AdmErrorKind::resource_limit;
+    case BindingErrorKind::invalid_request: return AdmErrorKind::invalid_argument;
     }
     std::terminate();
 }
@@ -148,7 +149,8 @@ CompiledTimeline prepare_timeline(Bw64Source& input, AdmReaderOptions& options,
     }
     auto presentation = with_binding(AdmStage::binding, source, [&] {
         return compile_presentation(std::move(document), input.format(),
-                                    std::move(options.programme_id), {limits.max_binding_work});
+                                    std::move(options.programme_id), {limits.max_binding_work},
+                                    options.complementary_objects);
     });
     return with_binding(AdmStage::timeline, source, [&] {
         return compile_timeline(std::move(presentation),
@@ -166,6 +168,8 @@ std::shared_ptr<const AdmMetadata> make_metadata(const CompiledTimeline& timelin
     const auto& document = *bound.document;
     auto metadata = std::make_shared<AdmMetadata>();
     metadata->diffuse = timeline.diffuse();
+    for (const auto& group : bound.complementary_groups)
+        metadata->complementary_groups.push_back({group.members, group.chosen});
     metadata->sample_rate = bound.source.sample_rate;
     metadata->channels = bound.source.channels;
     metadata->bits_per_sample = bound.source.bits_per_sample;
@@ -195,7 +199,9 @@ std::shared_ptr<const AdmMetadata> make_metadata(const CompiledTimeline& timelin
         }
         element.object_path.reserve(item.objects.size());
         for (const auto& node : item.objects) {
-            element.object_path.push_back({node.id, node.occurrence});
+            element.object_path.push_back(
+                {node.id, node.occurrence,
+                 node.alternative.empty() ? std::nullopt : std::optional<std::string>(node.alternative)});
         }
         element.pack_path = item.pack_path;
         element.pack_instance = item.pack_instance;

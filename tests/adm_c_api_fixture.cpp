@@ -431,6 +431,37 @@ constexpr std::string_view diffuse = R"(<audioFormatExtended version="ITU-R_BS.2
 </audioChannelFormat>
 </audioFormatExtended>)";
 
+// Dialogue in English by default or French on request, and music that the
+// content plays through its alternativeValueSet at half gain; all centred.
+constexpr std::string_view selection = R"(<audioFormatExtended version="ITU-R_BS.2076-2">
+<audioProgramme audioProgrammeID="APR_1001" audioProgrammeName="Film">
+  <audioContentIDRef>ACO_1001</audioContentIDRef>
+</audioProgramme>
+<audioContent audioContentID="ACO_1001" audioContentName="Mix">
+  <audioObjectIDRef>AO_1001</audioObjectIDRef><audioObjectIDRef>AO_1002</audioObjectIDRef>
+  <audioObjectIDRef>AO_1003</audioObjectIDRef><alternativeValueSetIDRef>AVS_1003_0001</alternativeValueSetIDRef>
+</audioContent>
+<audioObject audioObjectID="AO_1001" audioObjectName="Dialogue EN">
+  <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef>
+  <audioComplementaryObjectIDRef>AO_1002</audioComplementaryObjectIDRef>
+</audioObject>
+<audioObject audioObjectID="AO_1002" audioObjectName="Dialogue FR">
+  <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000002</audioTrackUIDRef>
+</audioObject>
+<audioObject audioObjectID="AO_1003" audioObjectName="Music">
+  <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000003</audioTrackUIDRef>
+  <alternativeValueSet alternativeValueSetID="AVS_1003_0001"><gain>0.5</gain></alternativeValueSet>
+</audioObject>
+<audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Centre">
+  <audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef>
+</audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="Centre">
+  <audioBlockFormat audioBlockFormatID="AB_00031001_00000001" rtime="00:00:00.00000" duration="00:00:00.00004S48000">
+    <position coordinate="azimuth">0</position><position coordinate="elevation">0</position>
+  </audioBlockFormat>
+</audioChannelFormat>
+</audioFormatExtended>)";
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -460,6 +491,10 @@ int main(int argc, char** argv) {
         write_bw64(dir / "parents.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), parents, 1, mono);
         write_bw64(dir / "zones.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), zones, 1, mono);
         write_bw64(dir / "diffuse.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), diffuse, 1, mono);
+        write_bw64(dir / "selection.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001") +
+                                              row(2, "ATU_00000002", "AC_00031001", "AP_00031001") +
+                                              row(3, "ATU_00000003", "AC_00031001", "AP_00031001"),
+                   selection, 3, three);
         write_bw64(dir / "screen.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001") +
                                            row(2, "ATU_00000002", "AC_00031002", "AP_00031002") +
                                            row(3, "ATU_00000003", "AC_00011001", "AP_00011001"),

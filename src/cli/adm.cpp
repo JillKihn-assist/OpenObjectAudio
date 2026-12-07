@@ -69,7 +69,8 @@ ooa_status OOA_CALL read_at(void *context, uint64_t offset, uint8_t *dst, uint64
 // One opened programme: its reader, metadata handle and the file it reads.
 class Reader {
   public:
-    Reader(const ooa_api_v1 &api, const fs::path &path, const std::optional<std::string> &programme, uint64_t epoch)
+    Reader(const ooa_api_v1 &api, const fs::path &path, const std::optional<std::string> &programme, uint64_t epoch,
+           const std::vector<std::string> &complementary = {})
         : api_(api), file_(path, std::ios::binary) {
         if (!file_) throw std::runtime_error("cannot open " + path.string());
         std::error_code ec;
@@ -82,6 +83,10 @@ class Reader {
         auto config = sized<ooa_adm_config>();
         config.programme_id = programme ? programme->c_str() : nullptr;
         config.epoch = epoch;
+        std::vector<const char *> chosen;
+        for (const auto &id : complementary) chosen.push_back(id.c_str());
+        config.complementary_objects = chosen.data();
+        config.complementary_object_count = static_cast<uint32_t>(chosen.size());
         diagnostic_ = sized<ooa_adm_diagnostic>();
         status_ = api_.adm_reader_open(&input, &config, &reader_, &diagnostic_);
         if (status_ != OOA_OK) return;
@@ -144,6 +149,19 @@ object programme_row(const ooa_adm_programme_view &p) {
     return {{"type", "programme"}, {"format", "adm"}, {"id", p.id}, {"name", p.name},
             {"start", text(p.start)},  {"end", text(p.end)}};
 }
+// The complementary groups the presentation reaches, each with its members
+// (the default first) and the one presented.
+array complementary_groups(const ooa_api_v1 &api, const ooa_adm_metadata *m, uint64_t count) {
+    array groups;
+    for (uint64_t i = 0; i < count; ++i) {
+        auto g = sized<ooa_adm_complementary_group_view>();
+        require(api.adm_complementary_group(m, i, &g), "adm_complementary_group");
+        array members;
+        for (uint64_t j = 0; j < g.member_count; ++j) members.emplace_back(g.members[j]);
+        groups.push_back(object{{"members", std::move(members)}, {"selected", g.selected}});
+    }
+    return groups;
+}
 object input_row(const ooa_adm_metadata_view &v, const AdmRequest &request, const char *intent) {
     return {{"type", "input"},
             {"format", "adm"},
@@ -176,7 +194,9 @@ object binding_row(const ooa_api_v1 &api, const ooa_adm_metadata *m, uint64_t i)
     for (uint64_t j = 0; j < b.object_path_count; ++j) {
         auto p = sized<ooa_adm_path_view>();
         require(api.adm_binding_path(m, i, OOA_ADM_OBJECT_PATH, j, &p), "adm_binding_path");
-        objects.push_back(object{{"id", p.id}, {"occurrence", p.occurrence}});
+        objects.push_back(object{{"id", p.id},
+                                 {"occurrence", p.occurrence},
+                                 {"alternative_value_set", text(p.alternative_value_set)}});
     }
     for (uint64_t j = 0; j < b.pack_path_count; ++j) {
         auto p = sized<ooa_adm_path_view>();
@@ -607,11 +627,13 @@ void adm_consume(const ooa_api_v1 &api, const AdmRequest &request) {
     const bool inspect = request.command == "inspect";
     const char *operation = inspect ? "inspect" : "render";
     if (!inspect && !targets.contains(request.target)) throw std::runtime_error("unknown target layout");
-    Reader file(api, request.input, request.programme, 1);
+    Reader file(api, request.input, request.programme, 1, request.complementary);
     file.require_open();
     Report report(request, inspect);
     const auto &info = file.info();
-    emit(report.out(), input_row(info, request, operation));
+    auto input = input_row(info, request, operation);
+    input["complementary_groups"] = complementary_groups(api, file.metadata(), info.complementary_group_count);
+    emit(report.out(), std::move(input));
     for (uint64_t i = 0; i < info.programme_count; ++i) {
         auto p = sized<ooa_adm_programme_view>();
         require(api.adm_programme(file.metadata(), i, &p), "adm_programme");

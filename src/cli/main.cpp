@@ -33,6 +33,7 @@ struct Options {
     std::optional<uint32_t> presentation; // IAMF mix presentation.
     std::optional<uint32_t> native_profile;
     bool scene{}, base{}, overwrite{};
+    std::vector<std::string> complementary; // ADM audioObjectIDs chosen in complementary groups.
 };
 const std::map<std::string, std::pair<uint32_t, unsigned>> targets{
     {"2.0", {OOA_STEREO, 2}},           {"5.1", {OOA_5_1, 6}},
@@ -53,8 +54,9 @@ void usage() {
                  "ooa programmes INPUT [--stream N]\n"
                  "ooa inspect INPUT [--stream N] [--programme N | --presentation ID] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa decode INPUT [--stream N] [--programme N] (--base | --scene) --output FILE.wav [--overwrite]\n"
-                 "ooa inspect ADM.wav [--programme APR_ID] [--output REPORT.jsonl] [--overwrite]\n"
-                 "ooa render ADM.wav [--programme APR_ID] --target LAYOUT --output FILE.wav [--overwrite]\n"
+                 "ooa inspect ADM.wav [--programme APR_ID] [--complementary AO_ID]... [--output REPORT.jsonl] [--overwrite]\n"
+                 "ooa render ADM.wav [--programme APR_ID] [--complementary AO_ID]... --target LAYOUT --output FILE.wav "
+                 "[--overwrite]\n"
                  "ooa render INPUT [--stream N] [--programme N | --presentation ID] "
                  "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2,7.1.4,9.1.6,binaural} "
                  "[--base | --native-profile {s420-s448-v2,ooa-room-v1,ooa-isf-reference-v1}] "
@@ -69,7 +71,8 @@ void usage() {
                  "9.1.6 or binaural; decode, --base and --native-profile apply to E-AC-3 input.\n"
                  "A WAVE, RF64 or BW64 file with ADM metadata (an axml, bxml, sxml or chna chunk) is read by the\n"
                  "ADM reader: programmes lists its audioProgrammes, tracks its PCM tracks with their CHNA rows and\n"
-                 "TrackUIDs, and --programme APR_ID selects an audioProgramme (default: the lowest numeric ID).\n";
+                 "TrackUIDs, and --programme APR_ID selects an audioProgramme (default: the lowest numeric ID).\n"
+                 "--complementary AO_ID presents that audioObject instead of its complementary group's default.\n";
 }
 Options parse(int argc, char **argv) {
     Options o;
@@ -92,6 +95,9 @@ Options parse(int argc, char **argv) {
             "output,o", po::value(&o.output), "output path")(
             "overwrite", po::bool_switch(&o.overwrite), "replace existing output");
     }
+    if (inspect || render)
+        flags.add_options()("complementary", po::value(&o.complementary)->composing(),
+                            "ADM audioObjectID to present instead of its complementary group's default");
     if (decode || render) flags.add_options()("base", po::bool_switch(&o.base), "decode base channels");
     if (decode) flags.add_options()("scene", po::bool_switch(&o.scene), "reconstruct complete scene");
     if (render)
@@ -701,7 +707,7 @@ int run_adm(const Options &options) {
     if (options.command == "render" && !supports(api, OOA_CAP_SCENE_RENDER))
         throw std::runtime_error("this libooa has no scene renderer for ADM content (configure with OOA_LIBEAR_PREFIX)");
     const AdmRequest request{options.command, options.input, options.output, options.target, options.programme_text,
-                             options.overwrite};
+                             options.overwrite, options.complementary};
     if (options.command == "tracks")
         adm_tracks(api, request);
     else if (options.command == "programmes")
@@ -722,6 +728,7 @@ int main(int argc, char **argv) {
         auto options = parse(argc, argv);
         if (!options.input.empty() && (is_iamf(options.input) || is_iamf_mp4(options.input))) return run_iamf(options);
         if (!options.input.empty() && adm_wave(options.input)) return run_adm(options);
+        if (!options.complementary.empty()) throw po::error("--complementary applies to ADM input");
         eac3_programme(options);
         if (options.presentation) throw po::error("--presentation selects a mix presentation of an IAMF file");
         if (options.target == "binaural") throw po::error("binaural rendering applies to IAMF input");

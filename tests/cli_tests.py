@@ -1986,6 +1986,19 @@ class AdmFileTests(unittest.TestCase):
         self.assertTrue(all(v == 0 for plane in planes[1:] for v in plane))
         self.assertGreater(sum(v * v for v in planes[0]), 0.125)
 
+    def test_complementary_choice_and_alternative_values(self):
+        rows = self.rows("inspect", self.work / "selection.wav", "--complementary", "AO_1002")
+        self.assertEqual(rows[0]["complementary_groups"], [{"members": ["AO_1001", "AO_1002"], "selected": "AO_1002"}])
+        bindings = [r for r in rows if r["type"] == "binding"]
+        self.assertEqual([(b["object_path"][0]["id"], b["object_path"][0]["alternative_value_set"]) for b in bindings],
+                         [("AO_1002", None), ("AO_1003", "AVS_1003_0001")])
+        call = self.run_cli("inspect", self.work / "selection.wav", "--complementary", "AO_1003", code=1)
+        self.assertIn("complementary group", self.diagnostic(call)["message"])
+        self.require_renderer()
+        output = self.work / "selection-51.wav"
+        self.run_cli("render", self.work / "selection.wav", "--target", "5.1", "-o", output)
+        self.assertEqual(wave_planes(output)[2], [0.1875] * 4)
+
     def test_float_pcm_is_reported_and_read(self):
         source = self.rows("inspect", self.work / "float64.wav")[0]
         self.assertEqual((source["sample_format"], source["bits_per_sample"], source["valid_bits_per_sample"]),

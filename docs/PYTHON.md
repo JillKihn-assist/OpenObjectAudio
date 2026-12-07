@@ -56,7 +56,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## ADM/BW64 读取
 
-`library.adm_reader(source, programme=None, epoch=0)` 经 libooa 的 ADM C 读取器（ABI 1.4，需要 `adm_read` 能力，缺少时抛出 `CapabilityError`）打开一个 ADM/BW64 来源，返回 `ooa.adm.AdmReader`。`source` 可以是路径、bytes 类对象或带 `seek()`／`read()` 的二进制文件；路径由读取器打开并在 `close()` 时关闭，传入的文件对象归调用方所有，读取器关闭后仍保持打开。`programme` 为 `audioProgrammeID` 字符串，缺省时由读取器选择数值最小的节目，没有节目时读取根对象。
+`library.adm_reader(source, programme=None, epoch=0, complementary_objects=())` 经 libooa 的 ADM C 读取器（ABI 1.4，需要 `adm_read` 能力，缺少时抛出 `CapabilityError`）打开一个 ADM/BW64 来源，返回 `ooa.adm.AdmReader`。`source` 可以是路径、bytes 类对象或带 `seek()`／`read()` 的二进制文件；路径由读取器打开并在 `close()` 时关闭，传入的文件对象归调用方所有，读取器关闭后仍保持打开。`programme` 为 `audioProgrammeID` 字符串，缺省时由读取器选择数值最小的节目，没有节目时读取根对象。`complementary_objects` 为各互补对象组至多选择一个 `audioObjectID`，代替组的默认成员；无法满足的选择抛出 `ooa.Error`（`invalid_argument`）。
 
 ```python
 with library.adm_reader("input.wav", programme="APR_1001") as reader:
@@ -67,7 +67,7 @@ with library.adm_reader("input.wav", programme="APR_1001") as reader:
     reader.seek(48000, epoch=2)                  # 新 epoch 下从该样本继续读取
 ```
 
-`metadata` 在打开时复制：profile、采样率、声道数、位深（容器字宽）、`sample_format`（`integer` 或 `float`）与 `valid_bits_per_sample`、AXML 声明的版本、源帧数、节目声明的帧数、实际可读帧数、全部 `AdmProgramme`（ID、名称、原始起止时间）、所选节目、原始 AXML 字节，以及所选节目每个元素的 `AdmBinding`：元素与信号 ID、content、channel、TrackUID、对象路径（ID 与同一引用的出现序号）、pack 路径、pack 实例与槽、物理轨号（与 CHNA 相同，从 1 开始）和 CHNA 行（从 0 开始），静音槽的 TrackUID、轨号与 CHNA 行为 `None`。
+`metadata` 在打开时复制：profile、采样率、声道数、位深（容器字宽）、`sample_format`（`integer` 或 `float`）与 `valid_bits_per_sample`、AXML 声明的版本、源帧数、节目声明的帧数、实际可读帧数、全部 `AdmProgramme`（ID、名称、原始起止时间）、所选节目、原始 AXML 字节，以及所选节目每个元素的 `AdmBinding`：元素与信号 ID、content、channel、TrackUID、对象路径（ID 与同一引用的出现序号）及各对象在该路径生效的 alternativeValueSet（`alternative_value_sets`，没有时为 None）、pack 路径、pack 实例与槽、物理轨号（与 CHNA 相同，从 1 开始）和 CHNA 行（从 0 开始），静音槽的 TrackUID、轨号与 CHNA 行为 `None`；`complementary_groups` 列出呈现到达的互补对象组（`AdmComplementaryGroup`：成员，默认在前，与实际呈现的成员）。
 
 `read(max_frames=4096)` 返回下一个 `SceneFrame`，读到可读长度后返回 `None`；读取器也可直接迭代。帧在 Python 中拥有全部数据：`planes`（每个信号一个 `array('f')`，`plane(signal_id)` 按 ID 取用）、`signal_ids`、`start_sample`、`sample_count`（对象之间的间隙帧没有信号平面，仍有样本数）、`epoch` 与 `codec_valid`；`elements` 给出元素 ID、类型（`object`、`adm_direct_speaker` 等）、信号与扬声器，ADM DirectSpeakers 另有 `adm_direct_speaker`：位置、线性增益、位置范围、频率、common pack ID 与原序标签，Cartesian 块的 `cartesian` 为 (X, Y, Z)，增益渐变的 `gain_ramp` 为 `GainRamp`（起止样本、精确时刻与起始增益），`screen_edge_lock` 为（None、`"left"` 或 `"right"`，None、`"top"` 或 `"bottom"`）；`updates` 给出运动的类型（`adm_polar`、`adm_cartesian` 等，后者端点为 X/Y/Z）、激活方式、整数样本端点、首末端点（ADM 端点另有 `extent`：width、height、depth，polar 端点的 `channel_lock`：`ChannelLock(max_distance)` 或 None，`divergence`：值与 azimuth range，`zone_exclusion`：`PolarZone`／`CartesianZone` 元组，`screen_ref`：屏幕相关位置的参考屏幕 `PolarScreen`／`CartesianScreen` 或 None，与 DirectSpeakers 相同形式的 `screen_edge_lock`，以及 ADM 端点的 `diffuse`），以及 `begin_time`／`end_time`：整数端点减去 ADM 运动的分数后的精确时刻（`fractions.Fraction`）。`seek(sample, epoch=None)` 移到节目内的样本（可到可读终点），缺省 epoch 为当前加一；失败时位置与 epoch 不变。`position` 为下一个待交付的样本。
 

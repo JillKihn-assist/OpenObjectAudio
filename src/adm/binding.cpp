@@ -82,6 +82,16 @@ class Compiler {
         SourceRef reference;
     };
     std::map<std::string, std::vector<ActiveAvs>> alternatives;
+    struct Group {
+        std::vector<std::string> members; // The default first.
+        std::string chosen;
+        bool requested{};
+    };
+    std::vector<Group> groups;
+    std::map<std::string, std::size_t> group_of;
+    std::set<std::size_t> reached_groups;
+    std::set<std::string> visited_objects;
+    std::vector<std::string> requested_objects;
 
     XmlLocation origin(const std::string& id) const {
         auto it = doc.elements.find(id);
@@ -234,12 +244,141 @@ class Compiler {
         }
     }
 
-    // An object's own linear gain after its initial interaction clamp; 0 when muted.
-    double object_gain(const std::string& id, const std::string& path) {
+    // The values an active alternativeValueSet gives its object (BS.2076
+    // section 5.6.5): each one it states replaces the object's own. libadm
+    // keeps none of them, so they come from the recorded source properties.
+    struct Alternative {
+        std::optional<double> gain; // Linear.
+        std::optional<bool> mute;
+        // audioObjectInteraction: gainInteract, and the min and max gain bounds;
+        // positionInteract and whether a bounded axis excludes a zero offset.
+        bool interaction{}, gain_interact{}, position_interact{}, offset_moved{};
+        std::optional<double> gain_min, gain_max;
+    };
+    static std::optional<double> linear_gain(const std::string& value, const std::string& unit) {
+        const auto number = xml_number(value);
+        if (!number || (unit != "linear" && unit != "dB"))
+            return std::nullopt;
+        return unit == "dB" ? std::pow(10.0, *number / 20.0) : *number;
+    }
+    Alternative alternative_values(const std::string& object, const std::string& avs, const std::string& path) {
+        std::vector<const SourceProperty*> props;
+        for (const auto& p : doc.properties)
+            if (p.owner_id == object && p.alternative_id == avs)
+                props.push_back(&p);
+        charge(path, origin(object), props.size());
+        const auto index = [&](const SourceProperty* p) { return static_cast<std::size_t>(p - doc.properties.data()); };
+        const auto children = [&](const SourceProperty* parent) {
+            std::vector<const SourceProperty*> out;
+            for (const auto* p : props)
+                if (p->parent_property && *p->parent_property == index(parent))
+                    out.push_back(p);
+            return out;
+        };
+        const auto at = path + "." + avs;
+        const auto fail = [&](Kind kind, const SourceProperty& p, const std::string& detail) {
+            throw BindingError(kind, at + "." + p.local_name, p.where, detail);
+        };
+        const auto attribute = [&](const SourceProperty* parent, const char* name) -> std::optional<std::string> {
+            for (const auto* a : children(parent))
+                if (a->attribute && a->local_name == name)
+                    return a->value;
+            return std::nullopt;
+        };
+        Alternative out;
+        const auto root = std::find_if(props.begin(), props.end(), [](const SourceProperty* p) {
+            return !p->parent_property && !p->attribute && p->local_name == "alternativeValueSet";
+        });
+        if (root == props.end())
+            return out;
+        std::set<std::string> seen;
+        for (const auto* p : children(*root)) {
+            const auto& name = p->local_name;
+            if (p->attribute) {
+                if (name != "alternativeValueSetID")
+                    fail(Kind::unsupported, *p, "unsupported alternativeValueSet attribute");
+                continue;
+            }
+            if (name != "positionOffset" && name != "audioObjectLabel" && !seen.insert(name).second)
+                fail(Kind::invalid, *p, "duplicate alternativeValueSet element");
+            if (name == "gain") {
+                for (const auto* a : children(p))
+                    if (!a->attribute || a->local_name != "gainUnit")
+                        fail(Kind::unsupported, *a, "unsupported gain attribute");
+                out.gain = linear_gain(p->value, attribute(p, "gainUnit").value_or("linear"));
+                if (!out.gain || *out.gain < 0)
+                    fail(Kind::invalid, *p, "gain is not a nonnegative finite number");
+            } else if (name == "mute") {
+                const auto value = xml_number(p->value);
+                if (value != 0 && value != 1)
+                    fail(Kind::invalid, *p, "mute requires 0 or 1");
+                out.mute = value == 1;
+            } else if (name == "positionOffset" || name == "headLocked") {
+                // As on the object itself: only the neutral value is rendered.
+                if (xml_number(p->value) != 0)
+                    fail(Kind::unsupported, *p, "nonneutral " + name + " in an alternativeValueSet");
+            } else if (name == "audioObjectInteraction") {
+                out.interaction = true;
+                out.gain_interact = attribute(p, "gainInteract") == "1";
+                out.position_interact = attribute(p, "positionInteract") == "1";
+                std::map<std::string, std::pair<std::optional<double>, std::optional<double>>> axes;
+                for (const auto* range : children(p)) {
+                    if (!range->attribute && range->local_name == "positionInteractionRange") {
+                        const auto bound = attribute(range, "bound");
+                        const auto value = xml_number(range->value);
+                        if (!value || (bound != "min" && bound != "max"))
+                            fail(Kind::invalid, *range, "invalid position interaction bound");
+                        auto& axis = axes[attribute(range, "coordinate").value_or("")];
+                        (bound == "min" ? axis.first : axis.second) = *value;
+                        continue;
+                    }
+                    if (range->attribute || range->local_name != "gainInteractionRange")
+                        continue;
+                    const auto bound = attribute(range, "bound");
+                    const auto value = linear_gain(range->value, attribute(range, "gainUnit").value_or("linear"));
+                    if (!value || (bound != "min" && bound != "max"))
+                        fail(Kind::invalid, *range, "invalid gain interaction bound");
+                    (bound == "min" ? out.gain_min : out.gain_max) = *value;
+                }
+                // BS.2076 section 13 bounds an axis only with both limits; the
+                // initial offset, zero here, must lie within them.
+                for (const auto& [axis, range] : axes)
+                    if (range.first && range.second && (*range.first > 0 || *range.second < 0))
+                        out.offset_moved = true;
+            } else if (name != "audioObjectLabel") {
+                fail(Kind::unsupported, *p, "unsupported alternativeValueSet element");
+            }
+        }
+        return out;
+    }
+
+    // An object's linear gain after its initial interaction clamp, from its
+    // own values or those of its active alternativeValueSet; 0 when muted.
+    double object_gain(const std::string& id, const std::string& path, const std::string& avs = {}) {
         const auto obj = doc.definitions->lookup(adm::parseAudioObjectId(id));
         double gain = obj->get<adm::Gain>().asLinear();
-        if (obj->has<adm::AudioObjectInteraction>()) {
-            const bool enabled = obj->has<adm::Interact>() && obj->get<adm::Interact>().get();
+        bool mute = obj->get<adm::Mute>().get();
+        const bool enabled = obj->has<adm::Interact>() && obj->get<adm::Interact>().get();
+        const auto alternative = avs.empty() ? Alternative{} : alternative_values(id, avs, path);
+        if (alternative.gain)
+            gain = *alternative.gain;
+        if (alternative.mute)
+            mute = *alternative.mute;
+        double lo = 0, hi = std::numeric_limits<double>::infinity();
+        bool clamp = false, bounded_above = false;
+        if (alternative.interaction) {
+            // BS.2076-3 forbids it without interact=1; earlier versions ignore it then.
+            if (!enabled && doc.explicit_version.value_or(0) >= 3)
+                throw BindingError(Kind::invalid, path + "." + avs + ".audioObjectInteraction", origin(id),
+                                   "interaction requires interact=1");
+            if (enabled && alternative.position_interact && alternative.offset_moved)
+                throw BindingError(Kind::unsupported, path + "." + avs + ".positionInteractionRange", origin(id),
+                                   "initial position offset changes");
+            clamp = enabled && alternative.gain_interact && (alternative.gain_min || alternative.gain_max);
+            lo = alternative.gain_min.value_or(0);
+            hi = alternative.gain_max.value_or(hi);
+            bounded_above = alternative.gain_max.has_value();
+        } else if (obj->has<adm::AudioObjectInteraction>()) {
             if (!enabled && doc.explicit_version.value_or(0) >= 3)
                 throw BindingError(Kind::invalid, path + ".audioObjectInteraction", origin(id),
                                    "interaction requires interact=1");
@@ -247,17 +386,19 @@ class Compiler {
             if (enabled && interaction.has<adm::GainInteract>() &&
                 interaction.get<adm::GainInteract>().get() && interaction.has<adm::GainInteractionRange>()) {
                 auto range = interaction.get<adm::GainInteractionRange>();
-                double lo = 0, hi = std::numeric_limits<double>::infinity();
+                clamp = true;
                 if (range.has<adm::GainInteractionMin>())
                     lo = range.get<adm::GainInteractionMin>().get().asLinear();
                 if (range.has<adm::GainInteractionMax>())
                     hi = range.get<adm::GainInteractionMax>().get().asLinear();
-                if (lo < 0 || !std::isfinite(lo) || hi < lo ||
-                    (range.has<adm::GainInteractionMax>() && !std::isfinite(hi)))
-                    throw BindingError(Kind::invalid, path + ".gainInteractionRange", origin(id),
-                                       "invalid gain bounds");
-                gain = std::clamp(gain, lo, hi);
+                bounded_above = range.has<adm::GainInteractionMax>();
             }
+        }
+        if (clamp) {
+            if (lo < 0 || !std::isfinite(lo) || hi < lo || (bounded_above && !std::isfinite(hi)))
+                throw BindingError(Kind::invalid, path + ".gainInteractionRange", origin(id),
+                                   "invalid gain bounds");
+            gain = std::clamp(gain, lo, hi);
         }
         if (!std::isfinite(gain))
             throw BindingError(Kind::invalid, path + ".gain", origin(id),
@@ -265,7 +406,7 @@ class Compiler {
         if (gain < 0)
             throw BindingError(Kind::unsupported, path + ".gain", origin(id),
                                "negative effective gain outside the scene profile");
-        return obj->get<adm::Mute>().get() ? 0. : gain;
+        return mute ? 0. : gain;
     }
 
     // libadm keeps no screen values, so the reference screen comes from the
@@ -546,21 +687,48 @@ class Compiler {
         }
     }
 
+    // Each object listing audioComplementaryObjectIDRefs is the default of a
+    // group of mutually exclusive objects. A request chooses another member;
+    // every member but the chosen one is pruned.
     void complementary() {
-        std::set<std::string> roots;
         for (const auto& [id, element] : doc.elements) {
-            for (const auto& ref : element.references) {
-                if (ref.field == "audioComplementaryObjectIDRef") {
-                    roots.insert(id);
-                    ignored.insert(ref.id);
-                }
+            Group group{{id}, id};
+            for (const auto& ref : element.references)
+                if (ref.field == "audioComplementaryObjectIDRef" &&
+                    std::find(group.members.begin(), group.members.end(), ref.id) == group.members.end())
+                    group.members.push_back(ref.id);
+            if (group.members.size() > 1)
+                groups.push_back(std::move(group));
+        }
+        for (std::size_t g = 0; g < groups.size(); ++g)
+            for (const auto& member : groups[g].members)
+                if (!group_of.emplace(member, g).second)
+                    throw BindingError(Kind::invalid, member, origin(member),
+                                       "object in more than one complementary group");
+        for (const auto& requested : requested_objects) {
+            std::string id;
+            try {
+                id = adm::formatId(adm::parseAudioObjectId(requested));
+            } catch (const std::bad_alloc&) {
+                throw;
+            } catch (const std::exception&) {
+                throw BindingError(Kind::invalid_request, requested, {}, "not an audioObject ID");
             }
+            const auto found = group_of.find(id);
+            if (found == group_of.end())
+                throw BindingError(Kind::invalid_request, id, origin(id), "not in a complementary group");
+            auto& group = groups[found->second];
+            if (group.requested)
+                throw BindingError(Kind::invalid_request, id, origin(id),
+                                   "second choice in the complementary group of " + group.members.front() +
+                                       " besides " + group.chosen);
+            group.chosen = id;
+            group.requested = true;
         }
-        for (const auto& root : roots) {
-            if (ignored.contains(root))
-                throw BindingError(Kind::invalid, root, origin(root),
-                                   "multiple default choices in a complementary group");
-        }
+        for (const auto& group : groups)
+            for (const auto& member : group.members)
+                if (member != group.chosen)
+                    ignored.insert(member);
     }
 
     // Constituent membership includes ordinary descendants behind a pruned
@@ -630,8 +798,11 @@ class Compiler {
 
     void visit(const Selection& parent, const PathOccurrence& edge) {
         charge(edge.id, edge.where);
+        if (const auto group = group_of.find(edge.id); group != group_of.end())
+            reached_groups.insert(group->second);
         if (ignored.contains(edge.id))
             return;
+        visited_objects.insert(edge.id);
         Selection selected = parent;
         selected.objects.push_back(edge);
         selected.path = parent.path.empty() ? edge.id : parent.path + "/" + edge.id;
@@ -642,8 +813,7 @@ class Compiler {
         if (const auto active = alternatives.find(edge.id); active != alternatives.end()) {
             const auto& a = active->second.front();
             if (a.referrer == result.programme || (selected.content && a.referrer == selected.content->id))
-                throw BindingError(Kind::unsupported, path + "/" + a.reference.id, a.reference.where,
-                                   "active alternative value set");
+                selected.objects.back().alternative = a.reference.id;
         }
         selected.origin = e.start ? e.start->seconds : ExactSeconds{};
         selected.duration = e.duration ? std::optional(e.duration->seconds) : std::nullopt;
@@ -676,7 +846,7 @@ class Compiler {
         // Gains multiply along the actual path, so an object shared by two
         // parents takes each parent's gain once on its own path; a mute anywhere
         // on the path silences it.
-        selected.gain = parent.gain * object_gain(edge.id, path);
+        selected.gain = parent.gain * object_gain(edge.id, path, selected.objects.back().alternative);
         if (!std::isfinite(selected.gain))
             throw BindingError(Kind::unsupported, path + ".gain", origin(edge.id),
                                "effective gain along the object path exceeds double");
@@ -689,8 +859,10 @@ class Compiler {
     }
 
   public:
-    Compiler(std::shared_ptr<const ParsedDocument> source, PcmFormat pcm, BindingLimits limits)
-        : result{std::move(source), pcm}, doc(*result.document), budget{limits.max_work} {
+    Compiler(std::shared_ptr<const ParsedDocument> source, PcmFormat pcm, BindingLimits limits,
+             std::vector<std::string> complementary_objects)
+        : result{std::move(source), pcm}, doc(*result.document), budget{limits.max_work},
+          requested_objects(std::move(complementary_objects)) {
         for (const auto& [id, e] : doc.elements) {
             if (!id.starts_with("AT_") && !id.starts_with("AS_"))
                 continue;
@@ -777,6 +949,12 @@ class Compiler {
         }
         if (result.readable_frames > std::numeric_limits<std::int64_t>::max())
             throw BindingError(Kind::invalid, "PCM", {}, "readable frames outside the scene timeline");
+        for (const auto& group : groups)
+            if (group.requested && !visited_objects.contains(group.chosen))
+                throw BindingError(Kind::invalid_request, group.chosen, origin(group.chosen),
+                                   "chosen complementary object outside the presentation");
+        for (const auto g : reached_groups)
+            result.complementary_groups.push_back({groups[g].members, groups[g].chosen});
         result.work = budget.used;
         return std::move(result);
     }
@@ -784,7 +962,8 @@ class Compiler {
 } // namespace
 
 BoundPresentation compile_presentation(std::shared_ptr<const ParsedDocument> document, const PcmFormat& pcm,
-                                       std::optional<std::string> programme, const BindingLimits& limits) {
-    return Compiler(std::move(document), pcm, limits).run(std::move(programme));
+                                       std::optional<std::string> programme, const BindingLimits& limits,
+                                       const std::vector<std::string>& complementary_objects) {
+    return Compiler(std::move(document), pcm, limits, complementary_objects).run(std::move(programme));
 }
 } // namespace ooa::adm_detail

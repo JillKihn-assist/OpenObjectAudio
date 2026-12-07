@@ -954,6 +954,7 @@ int main(int argc, char** argv) {
         test_rebuilt_adm(argv[1], "parents.wav", OOA_STEREO, 2);
         test_rebuilt_adm(argv[1], "ds-gain.wav", OOA_5_1, 6);
         test_rebuilt_adm(argv[1], "screen.wav", OOA_5_1, 6);
+        test_rebuilt_adm(argv[1], "selection.wav", OOA_5_1, 6);
     }
     return 0;
 }

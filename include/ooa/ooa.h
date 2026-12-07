@@ -749,11 +749,18 @@ typedef struct {
     uint32_t max_chna_slots, max_ds64_entries;
     uint64_t max_pcm_bytes_per_read;
 } ooa_adm_limits;
+/* ABI 1.5 appends complementary_objects: at most one audioObject ID per
+   complementary group (audioComplementaryObjectIDRef), the member presented
+   instead of the group's default; borrowed during open. An ID outside the
+   groups, a second choice in one group or a choice that the presentation does
+   not reach returns OOA_INVALID_ARGUMENT. */
 typedef struct {
     uint32_t struct_size, required_flags;
     const char* programme_id;
     uint64_t epoch;
     const ooa_adm_limits* limits;
+    const char* const* complementary_objects;
+    uint32_t complementary_object_count, complementary_reserved;
 } ooa_adm_config;
 enum { OOA_ADM_STAGE_CONTAINER, OOA_ADM_STAGE_XML, OOA_ADM_STAGE_BINDING, OOA_ADM_STAGE_TIMELINE, OOA_ADM_STAGE_READER };
 /* Byte offsets use the container or AXML origin. XML lines are one-based,
@@ -783,6 +790,9 @@ typedef struct {
     /* ABI 1.5: 1 when a selected Objects block has a nonzero diffuse, which a
        scene renderer renders only with decorrelation. */
     uint32_t diffuse, diffuse_reserved;
+    /* ABI 1.5: complementary groups the presentation reaches; see
+       adm_complementary_group. */
+    uint64_t complementary_group_count;
 } ooa_adm_metadata_view;
 typedef struct {
     OOA_OUT_HEADER;
@@ -796,11 +806,24 @@ typedef struct {
     uint32_t physical_track_known, physical_track, chna_row_known, chna_row;
 } ooa_adm_binding_view;
 enum { OOA_ADM_OBJECT_PATH, OOA_ADM_PACK_PATH };
+/* ABI 1.5 appends alternative_value_set: on an object path, the object's
+   alternativeValueSet that the programme or content activates on this path,
+   whose values replace the object's own; NULL when none. */
 typedef struct {
     OOA_OUT_HEADER;
     const char *id;
     uint64_t occurrence;  /* object references only, zero for pack path */
+    const char* alternative_value_set;
 } ooa_adm_path_view;
+/* ABI 1.5. A set of mutually exclusive objects that the presentation reaches:
+   members lists the default first and the others in authored order;
+   selected is the default or the member ooa_adm_config chose. */
+typedef struct {
+    OOA_OUT_HEADER;
+    const char* const* members;
+    uint64_t member_count;
+    const char* selected;
+} ooa_adm_complementary_group_view;
 typedef struct { uint32_t present; double value; } ooa_adm_optional_double;
 /* ABI 1.5. The fields of ooa_adm_direct_speaker_view, as a host creates an
    ADM DirectSpeakers element: polar position (degrees, left and up positive),
@@ -1088,6 +1111,9 @@ typedef struct {
     /* NOT_FOUND when decode_time lies at or after the end of the last sample. */
     ooa_status(OOA_CALL* iamf_mp4_locate)(const ooa_iamf_mp4*, uint32_t track, uint64_t decode_time,
                                           ooa_iamf_mp4_locate_view*);
+    /* View pointers remain valid until adm_metadata_release. */
+    ooa_status(OOA_CALL* adm_complementary_group)(const ooa_adm_metadata*, uint64_t index,
+                                                  ooa_adm_complementary_group_view*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

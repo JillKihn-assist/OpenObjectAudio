@@ -63,13 +63,13 @@ const std::string defs =
 const auto rows = std::vector{row(u1, left, mono, 1, 6), row(u2, left, mono, 2, 3)};
 BoundPresentation compile_xml(std::string body, std::vector<ChnaEntry> tracks = {},
                               std::optional<std::string> requested = {}, PcmFormat format = pcm,
-                              std::size_t limit = 1000000) {
+                              std::size_t limit = 1000000, std::vector<std::string> complementary = {}) {
     std::string xml =
         body.empty() ? ""
                      : "<audioFormatExtended version='ITU-R_BS.2076-3'>" + body + "</audioFormatExtended>";
     auto document =
         std::make_shared<const ParsedDocument>(parse_document(std::move(xml), tracks, xml_limits));
-    auto out = compile_presentation(std::move(document), format, std::move(requested), {limit});
+    auto out = compile_presentation(std::move(document), format, std::move(requested), {limit}, complementary);
     largest = std::max(largest, out.work);
     return out;
 }
@@ -258,7 +258,11 @@ void processing() {
         return graph + content("ACO_1001", child + cref) + program("APR_1001", contentref + pref);
     };
     check(compile_xml(avsdoc("", ""), rows).items.front().gain == 1, "unreferenced AVS");
-    rejects(K::unsupported, [&] { compile_xml(avsdoc(ar, ""), rows); });
+    for (const auto& [cref, pref] : {std::pair{ar, std::string{}}, std::pair{std::string{}, ar}}) {
+        const auto active = compile_xml(avsdoc(cref, pref), rows).items.front();
+        check(active.gain == .5 && active.objects.back().alternative == "AVS_1002_0001",
+              "content or programme AVS replaces the object gain");
+    }
     rejects(K::invalid, [&] { compile_xml(avsdoc(ar, ar), rows); });
     rejects(K::invalid, [&] { compile_xml(avsdoc(ar + ar, ""), rows); });
     rejects(K::invalid, [&] {
@@ -271,6 +275,95 @@ void processing() {
                    content("ACO_1001", ref("audioObjectIDRef", "AO_1001") + child + ar) +
                    program("APR_1001", contentref);
     check(compile_xml(skipped, rows).items.size() == 1, "AVS on pruned complementary branch");
+}
+void alternative_values() {
+    // An active alternativeValueSet replaces the values it states and inherits
+    // the others; only the path whose programme or content activates it uses it.
+    using K = BindingErrorKind;
+    const auto child = ref("audioObjectIDRef", "AO_1002");
+    const auto ar = ref("alternativeValueSetIDRef", "AVS_1002_0001");
+    const auto doc = [&](std::string object_body, std::string set, std::string attrs = {}) {
+        return defs + object("AO_1001", child + "<gain>0.5</gain>") +
+               object("AO_1002", allocation({mono}, {u1}) + object_body +
+                                     "<alternativeValueSet alternativeValueSetID='AVS_1002_0001'>" + set +
+                                     "</alternativeValueSet>",
+                      attrs) +
+               content("ACO_1001", ref("audioObjectIDRef", "AO_1001") + ar) +
+               content("ACO_1002", ref("audioObjectIDRef", "AO_1001")) +
+               program("APR_1001", ref("audioContentIDRef", "ACO_1001") + ref("audioContentIDRef", "ACO_1002"));
+    };
+    auto p = compile_xml(doc("<gain>2</gain>", "<gain gainUnit='dB'>-6</gain>"), rows);
+    check(p.items.size() == 2 && std::abs(p.items[0].gain - .5 * std::pow(10.0, -6.0 / 20)) < 1e-12 &&
+              p.items[0].objects.back().alternative == "AVS_1002_0001" && p.items[1].gain == 1 &&
+              p.items[1].objects.back().alternative.empty(),
+          "AVS gain in dB on its content's path, the object's own elsewhere");
+    p = compile_xml(doc("<gain>2</gain>", "<mute>1</mute><audioObjectLabel>Muted</audioObjectLabel>"), rows);
+    check(p.items[0].gain == 0 && p.items[1].gain == 1, "AVS mute keeps the inherited gain elsewhere");
+    p = compile_xml(doc("<mute>1</mute>", "<mute>0</mute>"), rows);
+    check(p.items[0].gain == .5 && p.items[1].gain == 0, "AVS unmutes");
+    p = compile_xml(doc("", "<positionOffset coordinate='azimuth'>0</positionOffset><headLocked>0</headLocked>"),
+                    rows);
+    check(p.items[0].gain == .5, "neutral AVS position offset and head lock");
+    const std::string interaction = "<audioObjectInteraction onOffInteract='0' gainInteract='1'>"
+                                    "<gainInteractionRange bound='max'>0.25</gainInteractionRange>"
+                                    "</audioObjectInteraction>";
+    p = compile_xml(doc("", "<gain>0.5</gain>" + interaction, " interact='1'"), rows);
+    check(p.items[0].gain == .5 * .25, "AVS interaction clamps the AVS gain");
+    rejects(K::invalid, [&] { compile_xml(doc("", interaction), rows); });
+    rejects(K::unsupported,
+            [&] { compile_xml(doc("", "<positionOffset coordinate='azimuth'>5</positionOffset>"), rows); });
+    rejects(K::unsupported, [&] { compile_xml(doc("", "<headLocked>1</headLocked>"), rows); });
+    rejects(K::unsupported, [&] { compile_xml(doc("", "<future/>"), rows); });
+    rejects(K::invalid, [&] { compile_xml(doc("", "<gain>0.5</gain><gain>1</gain>"), rows); });
+    rejects(K::invalid, [&] { compile_xml(doc("", "<mute>2</mute>"), rows); });
+    rejects(K::invalid, [&] { compile_xml(doc("", "<gain gainUnit='bel'>1</gain>"), rows); });
+}
+void complementary_choice() {
+    // Dialogue in three languages: AO_1001 by default, AO_1002 or AO_1003 on request.
+    using K = BindingErrorKind;
+    const auto dialogue = ref("audioObjectIDRef", "AO_1001") + ref("audioObjectIDRef", "AO_1002") +
+                          ref("audioObjectIDRef", "AO_1003");
+    const auto doc = defs +
+                     object("AO_1001", allocation({mono}, {u1}) + ref("audioComplementaryObjectIDRef", "AO_1002") +
+                                           ref("audioComplementaryObjectIDRef", "AO_1003")) +
+                     object("AO_1002", allocation({mono}, {u2})) + object("AO_1003", allocation({mono}, {u3})) +
+                     object("AO_1004", allocation({mono}, {u4})) + content("ACO_1001", dialogue) +
+                     content("ACO_1002", ref("audioObjectIDRef", "AO_1004")) +
+                     program("APR_1001", ref("audioContentIDRef", "ACO_1001")) +
+                     program("APR_1002", ref("audioContentIDRef", "ACO_1002"));
+    auto tracks = rows;
+    tracks.push_back(row(u3, left, mono, 3, 7));
+    tracks.push_back(row(u4, left, mono, 4, 8));
+    const auto group = std::vector<std::string>{"AO_1001", "AO_1002", "AO_1003"};
+    auto p = compile_xml(doc, tracks);
+    check(p.items.size() == 1 && p.items[0].objects[0].id == "AO_1001" && p.complementary_groups.size() == 1 &&
+              p.complementary_groups[0].members == group && p.complementary_groups[0].chosen == "AO_1001",
+          "default member without a request");
+    p = compile_xml(doc, tracks, {}, pcm, 1000000, {"AO_1003"});
+    check(p.items.size() == 1 && p.items[0].objects[0].id == "AO_1003" && p.items[0].uid == u3 &&
+              p.complementary_groups[0].chosen == "AO_1003",
+          "requested member replaces the default");
+    p = compile_xml(doc, tracks, {}, pcm, 1000000, {"AO_1001"});
+    check(p.items[0].objects[0].id == "AO_1001", "requesting the default");
+    check(compile_xml(doc, tracks, "APR_1002").complementary_groups.empty(), "groups the presentation reaches");
+    auto e = rejects(K::invalid_request, [&] { compile_xml(doc, tracks, {}, pcm, 1000000, {"AO_1002", "AO_1003"}); });
+    check(e.path == "AO_1003", "conflicting choices name the second " + e.path);
+    rejects(K::invalid_request, [&] { compile_xml(doc, tracks, {}, pcm, 1000000, {"AO_1004"}); });
+    rejects(K::invalid_request, [&] { compile_xml(doc, tracks, {}, pcm, 1000000, {"dialogue"}); });
+    rejects(K::invalid_request, [&] { compile_xml(doc, tracks, "APR_1002", pcm, 1000000, {"AO_1002"}); });
+    // An AVS on the chosen member is active; one on a pruned member is inert.
+    const auto with_avs =
+        defs +
+        object("AO_1001", allocation({mono}, {u1}) + ref("audioComplementaryObjectIDRef", "AO_1003")) +
+        object("AO_1003", allocation({mono}, {u3}) +
+                              "<alternativeValueSet alternativeValueSetID='AVS_1003_0001'><gain>0.25</gain>"
+                              "</alternativeValueSet>") +
+        content("ACO_1001", ref("audioObjectIDRef", "AO_1001") + ref("audioObjectIDRef", "AO_1003") +
+                                ref("alternativeValueSetIDRef", "AVS_1003_0001")) +
+        program("APR_1001", ref("audioContentIDRef", "ACO_1001"));
+    check(compile_xml(with_avs, tracks).items[0].gain == 1, "AVS of a pruned member");
+    p = compile_xml(with_avs, tracks, {}, pcm, 1000000, {"AO_1003"});
+    check(p.items[0].gain == .25 && p.items[0].objects[0].alternative == "AVS_1003_0001", "AVS of the chosen member");
 }
 void routing_and_work() {
     using K = BindingErrorKind;
@@ -510,6 +603,8 @@ int main() {
         allocation_vectors();
         selection();
         processing();
+        alternative_values();
+        complementary_choice();
         routing_and_work();
         pruned_selection_work();
         carrier_version();

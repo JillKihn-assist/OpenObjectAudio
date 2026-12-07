@@ -173,7 +173,7 @@ TABLE = [
     ("iamf_sub_mix", None, 5), ("iamf_mix_element", None, 5), ("iamf_mix_layout", None, 5),
     ("iamf_mp4_open", None, 5), ("iamf_mp4_release", None, 5), ("iamf_mp4_info", None, 5),
     ("iamf_mp4_track", None, 5), ("iamf_mp4_sample", None, 5), ("iamf_mp4_edit", None, 5),
-    ("iamf_mp4_locate", None, 5)]
+    ("iamf_mp4_locate", None, 5), ("adm_complementary_group", (I32, P, U64, P), 5)]
 
 
 class Table(C.Structure):
@@ -403,11 +403,11 @@ class Library:
         from .iamf import IamfReader
         return IamfReader(self, presentation=presentation, epoch=epoch, start_sample=start_sample)
 
-    def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0):
+    def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0, complementary_objects=()):
         """Opens an ADM/BW64 source (a path, a bytes-like object or a seekable binary
         file) with the library's ADM reader. See ooa.adm.AdmReader."""
         from .adm import AdmReader
-        return AdmReader(self, source, programme=programme, epoch=epoch)
+        return AdmReader(self, source, programme=programme, epoch=epoch, complementary_objects=complementary_objects)
 
 
 class Decoder:

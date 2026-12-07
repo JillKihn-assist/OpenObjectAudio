@@ -68,6 +68,11 @@ struct AdmReaderLimits {
 
 struct AdmReaderOptions {
     std::optional<std::string> programme_id;
+    // At most one audioObject ID per complementary group: the member to
+    // present instead of the group's default. An ID outside the groups,
+    // a second choice in one group and a choice the presentation does not
+    // reach are invalid arguments.
+    std::vector<std::string> complementary_objects;
     std::uint64_t epoch{};
     AdmReaderLimits limits;
 };
@@ -80,6 +85,16 @@ struct AdmProgrammeInfo {
 struct AdmPathOccurrence {
     std::string id;
     std::size_t occurrence{}; // Zero-based among references to this ID from the same parent.
+    // On an object path: the object's alternativeValueSet that the programme or
+    // content activates on this path, whose values replace the object's own.
+    std::optional<std::string> alternative_value_set{};
+};
+
+// Mutually exclusive objects (audioComplementaryObjectIDRef) that the
+// presentation reaches: the default first, the others in authored order.
+struct AdmComplementaryGroup {
+    std::vector<std::string> members;
+    std::string selected; // The default unless the options chose another.
 };
 
 struct AdmElementSource {
@@ -101,6 +116,7 @@ struct AdmMetadata {
     std::uint32_t valid_bits_per_sample{}; // Bits carrying signal.
     // A selected Objects block has a nonzero diffuse: render with decorrelation.
     bool diffuse{};
+    std::vector<AdmComplementaryGroup> complementary_groups;
     std::uint64_t source_frames{}, readable_frames{};
     std::optional<std::uint64_t> declared_programme_frames;
     std::optional<std::string> selected_programme;
