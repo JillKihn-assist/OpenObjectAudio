@@ -413,7 +413,7 @@ python3 tools/verify_audio.py tests/corpus/iamf-conformance-verify.json --cli SD
 
 ### IAMF 中的 FLAC
 
-`ooa.iamf_flac` 用固定的 libFLAC 1.5.0 自写码流（每个子流单独编码，耦合对为立体声 FLAC），FLAC 无损，以源信号为参考：mono 16 位 960 样本帧、立体声 16 位 480 样本帧（开头裁 100、末尾裁 77 个样本）、5.1 24 位 1024 样本帧、7.1.4 24 位 480 样本帧，每个样本都等于源样本除以 2^(位深 − 1)，各声道在 liboar 顺序的平面上；逐字节与随机分块、`reset()` 后重放、从第三个时间单元开始解码与整块解码逐样本相同；描述符目录读出 48 kHz 与位深。
+`ooa.iamf_flac` 用固定的 libFLAC 1.5.0 自写码流（每个子流单独编码，耦合对为立体声 FLAC），FLAC 无损，以源信号为参考：mono 16 位 960 样本帧、立体声 16 位 480 样本帧（开头裁 100、末尾裁 77 个样本）、5.1 24 位 1024 样本帧、7.1.4 24 位 480 样本帧，每个样本都等于源样本除以 2^(位深 − 1)，各声道在 liboar 顺序的平面上；逐字节与随机分块、`reset()` 后重放、从第三个时间单元开始解码与整块解码逐样本相同；描述符目录读出 48 kHz 与位深。24 位立体声白噪声的 4096 样本帧（每帧约 24 KB，超过 libFLAC 每次读取的 8 KB）逐样本无损；未打 `flac-bounds.patch` 时，本机 MSVC 构建运行这一用例以堆损坏终止，Linux ASan 对 9239 字节的 FLAC 帧报告 `flac_stream_read` 中的堆缓冲区溢出。960 样本的帧配 480 样本的编码配置、立体声 STREAMINFO 下的单声道帧在完成首个单元的那次输入时报告未解码的单元及其起点偏移，耦合子流声明 8 声道的 STREAMINFO 使 libiamf 不配置该 presentation。
 
 ### IAMF 中的 Opus
 

@@ -34,12 +34,20 @@ if(NOT oar_prefix_commit STREQUAL oar_commit)
     message(FATAL_ERROR "libiamf 2.0.1 builds against OAR ${oar_commit}, the prefix has ${oar_prefix_commit}")
 endif()
 file(SHA256 "${OAR_PREFIX}/ooa-oar.json" oar_receipt_sha)
-set(patch "${CMAKE_CURRENT_SOURCE_DIR}/observer.patch")
-file(SHA256 "${patch}" patch_sha)
-string(JSON expected GET "${pin}" patches_sha256 observer.patch)
-if(NOT patch_sha STREQUAL expected)
-    message(FATAL_ERROR "observer.patch differs from pinned.json")
-endif()
+# observer.patch exposes the selected presentation's elements before
+# rendering; flac-bounds.patch keeps libiamf's FLAC wrapper within its buffers.
+set(patches "${CMAKE_CURRENT_SOURCE_DIR}/observer.patch" "${CMAKE_CURRENT_SOURCE_DIR}/flac-bounds.patch")
+set(patch_shas "")
+foreach(patch IN LISTS patches)
+    get_filename_component(patch_name "${patch}" NAME)
+    file(SHA256 "${patch}" sha)
+    string(JSON expected GET "${pin}" patches_sha256 "${patch_name}")
+    if(NOT sha STREQUAL expected)
+        message(FATAL_ERROR "${patch_name} differs from pinned.json")
+    endif()
+    string(APPEND patch_shas "${sha}")
+endforeach()
+string(SHA256 patch_sha "${patch_shas}")
 find_package(Git REQUIRED)
 
 # Static libopus without programs, tests or package files. Intrinsics are off,
@@ -64,11 +72,10 @@ FetchContent_Declare(flac URL "${FLAC_ARCHIVE}" URL_HASH SHA256=${flac_sha})
 FetchContent_MakeAvailable(flac)
 
 # libiamf's own CMake would fetch codecs and build its OAR submodule.
-# The observer patch exposes the selected presentation's elements before rendering.
 string(SUBSTRING "${patch_sha}" 0 16 patch_id)
 FetchContent_Declare(libiamf URL "${IAMF_ARCHIVE}" URL_HASH SHA256=${iamf_sha} SOURCE_SUBDIR ooa-no-upstream-cmake
     SOURCE_DIR "${CMAKE_BINARY_DIR}/libiamf-${patch_id}"
-    PATCH_COMMAND "${GIT_EXECUTABLE}" apply --whitespace=nowarn "${patch}")
+    PATCH_COMMAND "${GIT_EXECUTABLE}" apply --whitespace=nowarn ${patches})
 FetchContent_MakeAvailable(libiamf)
 set(code "${libiamf_SOURCE_DIR}/code")
 file(GLOB_RECURSE sources LIST_DIRECTORIES FALSE "${code}/src/*.c" "${code}/dep_external/src/wav/*.c")
@@ -96,6 +103,6 @@ install(FILES "${opus_SOURCE_DIR}/COPYING" DESTINATION share/licenses/opus)
 install(FILES "${flac_SOURCE_DIR}/COPYING.Xiph" DESTINATION share/licenses/flac)
 install(FILES "${code}/src/iamf_dec/resample.license" DESTINATION share/licenses/libiamf RENAME speex-resampler.license)
 install(FILES "${code}/dep_external/src/wav/dep_wavwriter.license" DESTINATION share/licenses/libiamf)
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/pinned.json" "${patch}" DESTINATION share/ooa-iamf)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/pinned.json" ${patches} DESTINATION share/ooa-iamf)
 configure_file(receipt.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/receipt.cmake" @ONLY)
 install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/receipt.cmake")

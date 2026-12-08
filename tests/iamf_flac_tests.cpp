@@ -43,10 +43,11 @@ struct Case {
     unsigned coupled;
     unsigned bits, frame, units;
     unsigned trim_start, trim_end; // Of the first and the last unit.
+    bool noise = false;           // Full-scale white noise, which FLAC cannot compress.
 };
 
 // Channel k, sample n: a tone, a noise burst and both full-scale extremes, all
-// different per channel.
+// different per channel; or white noise throughout.
 std::vector<std::vector<std::int32_t>> source(const Case& c) {
     const auto channels = c.coded.size();
     const std::int64_t top = (std::int64_t{1} << (c.bits - 1)) - 1, bottom = -top - 1;
@@ -54,6 +55,10 @@ std::vector<std::vector<std::int32_t>> source(const Case& c) {
     std::mt19937 random(11);
     for (std::size_t k = 0; k < channels; ++k)
         for (std::size_t n = 0; n < out[k].size(); ++n) {
+            if (c.noise) {
+                out[k][n] = static_cast<std::int32_t>(bottom + std::int64_t(random() % std::uint64_t(top - bottom + 1)));
+                continue;
+            }
             double v = 0.6 * std::sin(2 * 3.141592653589793 * (200.0 + 150.0 * double(k)) * double(n) / rate);
             if ((n / 300 + k) % 4 == 1) v += 0.3 * (double(random() % 20001) / 10000.0 - 1.0);
             auto x = static_cast<std::int64_t>(std::llround(v * double(top)));
@@ -164,6 +169,7 @@ bool same_planes(const IamfFrame& a, const IamfFrame& b) {
 void lossless(const Case& c) {
     const auto planes = source(c);
     const auto encoded = encode(c, planes);
+    if (c.noise) CHECK(encoded.frames[0][0].size() > 3 * 8192);
     const auto head = descriptors(c, encoded);
     Bytes bytes = head;
     for (unsigned u = 0; u < c.units; ++u) append(bytes, unit(c, encoded, u));
@@ -224,6 +230,51 @@ void lossless(const Case& c) {
               << c.bits << " bits decode losslessly\n";
 }
 
+// What would overrun libiamf's FLAC buffers is refused with a diagnostic
+// (flac-bounds.patch): frames longer than the codec config's frame and frames
+// of another channel count than their STREAMINFO leave the first unit
+// undecoded, and a coupled substream whose STREAMINFO is not stereo leaves
+// the presentation unconfigured.
+void refused_streams() {
+    const Case c{"stereo", 1, {0, 1}, 1, 16, 960, 2, 0, 0};
+    const auto planes = source(c);
+    // Undecoded units fail the push that completes them, before the stream ends.
+    auto failure = [](const Bytes& bytes) {
+        IamfReader reader;
+        const auto status = reader.push(bytes);
+        CHECK(status != IamfStatus::ok && status != IamfStatus::need_input);
+        CHECK(!reader.pop());
+        return reader.diagnostic();
+    };
+    auto stream = [&](const Case& declared, const Encoded& e) {
+        Bytes bytes = descriptors(declared, e);
+        for (unsigned u = 0; u < c.units; ++u) append(bytes, unit(c, e, u));
+        return bytes;
+    };
+    const auto encoded = encode(c, planes);
+    // 960-sample frames under a codec config of 480.
+    auto shorter = c;
+    shorter.frame = 480;
+    const auto longer = failure(stream(shorter, encoded));
+    CHECK(longer.stage == IamfStage::element && longer.status == IamfStatus::invalid_data &&
+          longer.message == "libiamf decoded no frame from temporal unit 0" &&
+          longer.byte_offset == descriptors(shorter, encoded).size());
+    // Mono frames in the coupled substream of a stereo STREAMINFO.
+    const Case mono{"mono", 0, {0}, 0, 16, 960, 2, 0, 0};
+    const Encoded mixed{encoded.config, encode(mono, planes).frames};
+    const auto channels = failure(stream(c, mixed));
+    CHECK(channels.stage == IamfStage::element && channels.status == IamfStatus::invalid_data &&
+          channels.message == longer.message);
+    // A STREAMINFO of eight channels for the coupled substream: bits 1 to 3 of
+    // its byte 12 hold channels - 1 (RFC 9639 section 8.2), after the 4-byte
+    // block header. libiamf does not configure the presentation.
+    auto eight = encoded;
+    eight.config[16] = static_cast<std::uint8_t>((eight.config[16] & ~0x0e) | 7 << 1);
+    const auto configured = failure(stream(c, eight));
+    CHECK(configured.status == IamfStatus::unsupported &&
+          configured.message.find("does not configure") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -234,6 +285,9 @@ int main() {
         lossless({"stereo", 1, {0, 1}, 1, 16, 480, 4, 100, 77});
         lossless({"5.1", 2, {0, 1, 4, 5, 2, 3}, 2, 24, 1024, 3, 31, 500});
         lossless({"7.1.4", 7, {0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 2, 3}, 5, 24, 480, 2, 0, 0});
+        // Frames of about 24 KB, beyond the 8 KB libFLAC asks its read callback for at once.
+        lossless({"stereo noise", 1, {0, 1}, 1, 24, 4096, 2, 0, 0, true});
+        refused_streams();
     } catch (const std::exception& error) {
         std::cerr << "iamf flac test failed: " << error.what() << '\n';
         return 1;
