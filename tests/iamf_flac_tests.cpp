@@ -34,8 +34,6 @@ using namespace iamf_fixture;
 
 namespace {
 
-constexpr unsigned rate = 48000;
-
 struct Case {
     const char* name;
     unsigned layout;              // IAMF loudspeaker_layout.
@@ -43,6 +41,7 @@ struct Case {
     unsigned coupled;
     unsigned bits, frame, units;
     unsigned trim_start, trim_end; // Of the first and the last unit.
+    unsigned rate = 48000;
     bool noise = false;           // Full-scale white noise, which FLAC cannot compress.
 };
 
@@ -59,7 +58,7 @@ std::vector<std::vector<std::int32_t>> source(const Case& c) {
                 out[k][n] = static_cast<std::int32_t>(bottom + std::int64_t(random() % std::uint64_t(top - bottom + 1)));
                 continue;
             }
-            double v = 0.6 * std::sin(2 * 3.141592653589793 * (200.0 + 150.0 * double(k)) * double(n) / rate);
+            double v = 0.6 * std::sin(2 * 3.141592653589793 * (200.0 + 150.0 * double(k)) * double(n) / c.rate);
             if ((n / 300 + k) % 4 == 1) v += 0.3 * (double(random() % 20001) / 10000.0 - 1.0);
             auto x = static_cast<std::int64_t>(std::llround(v * double(top)));
             if (n % 997 == 13 * k) x = top;
@@ -99,7 +98,7 @@ Encoded encode(const Case& c, const std::vector<std::vector<std::int32_t>>& plan
         Sink sink;
         auto* e = FLAC__stream_encoder_new();
         CHECK(e && FLAC__stream_encoder_set_channels(e, width) && FLAC__stream_encoder_set_bits_per_sample(e, c.bits) &&
-              FLAC__stream_encoder_set_sample_rate(e, rate) && FLAC__stream_encoder_set_blocksize(e, c.frame) &&
+              FLAC__stream_encoder_set_sample_rate(e, c.rate) && FLAC__stream_encoder_set_blocksize(e, c.frame) &&
               FLAC__stream_encoder_set_compression_level(e, 5) && FLAC__stream_encoder_set_streamable_subset(e, true));
         CHECK(FLAC__stream_encoder_init_stream(e, write, nullptr, nullptr, nullptr, &sink) ==
               FLAC__STREAM_ENCODER_INIT_STATUS_OK);
@@ -130,7 +129,7 @@ Bytes descriptors(const Case& c, const Encoded& e) {
     std::vector<unsigned> ids(e.frames.size());
     for (unsigned i = 0; i < ids.size(); ++i) ids[i] = i;
     append(out, channel_element(10, 1, ids, c.layout, c.coupled));
-    append(out, mix_presentation_obu(100, rate, {{10, 31, 0, {}, {}}}, 32));
+    append(out, mix_presentation_obu(100, c.rate, {{10, 31, 0, {}, {}}}, 32));
     return out;
 }
 
@@ -178,7 +177,7 @@ void lossless(const Case& c) {
     IamfDescriptors described;
     IamfDiagnostic d;
     CHECK(describe_iamf(bytes, true, described, d) == IamfStatus::ok && described.codecs.size() == 1);
-    CHECK(described.codecs[0].codec == "fLaC" && described.codecs[0].sample_rate == rate &&
+    CHECK(described.codecs[0].codec == "fLaC" && described.codecs[0].sample_rate == c.rate &&
           described.codecs[0].sample_size == c.bits && described.codecs[0].samples_per_frame == c.frame);
     CHECK(!iamf_presentation_support(bytes));
 
@@ -187,7 +186,7 @@ void lossless(const Case& c) {
     const float scale = float(1u << (c.bits - 1));
     for (unsigned u = 0; u < c.units; ++u) {
         const auto& f = frames[u];
-        CHECK(f.info.sample_rate == rate && f.info.sample_count == c.frame && f.info.start_sample == std::int64_t(u) * c.frame);
+        CHECK(f.info.sample_rate == c.rate && f.info.sample_count == c.frame && f.info.start_sample == std::int64_t(u) * c.frame);
         CHECK(f.info.codec_valid.begin.value_or(0) == (u == 0 ? c.trim_start : 0));
         CHECK(f.info.codec_valid.end.value_or(c.frame) == c.frame - (u + 1 == c.units ? c.trim_end : 0));
         const auto& e = f.elements.at(0);
@@ -227,7 +226,19 @@ void lossless(const Case& c) {
         for (std::size_t i = 0; i < tail.size(); ++i) CHECK(same_planes(tail[i], frames[i + 2]));
     }
     std::cout << c.name << ": " << c.units << " units of " << c.frame << " samples, " << planes.size() << " channels at "
-              << c.bits << " bits decode losslessly\n";
+              << c.bits << " bits and " << c.rate << " Hz decode losslessly\n";
+}
+
+// STREAMINFO at 12 kHz, a rate outside RFC 9639's common rates, is refused
+// before decoding.
+void refused_rate() {
+    const Case c{"mono 12 kHz", 0, {0}, 0, 16, 240, 1, 0, 0, 12000};
+    const auto encoded = encode(c, source(c));
+    Bytes bytes = descriptors(c, encoded);
+    append(bytes, unit(c, encoded, 0));
+    const auto reason = iamf_presentation_support(bytes);
+    CHECK(reason && reason->stage == IamfStage::codec && reason->status == IamfStatus::unsupported &&
+          reason->message == "sample rate 12000 Hz is not one IAMF allows for fLaC");
 }
 
 // What would overrun libiamf's FLAC buffers is refused with a diagnostic
@@ -286,8 +297,14 @@ int main() {
         lossless({"5.1", 2, {0, 1, 4, 5, 2, 3}, 2, 24, 1024, 3, 31, 500});
         lossless({"7.1.4", 7, {0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 2, 3}, 5, 24, 480, 2, 0, 0});
         // Frames of about 24 KB, beyond the 8 KB libFLAC asks its read callback for at once.
-        lossless({"stereo noise", 1, {0, 1}, 1, 24, 4096, 2, 0, 0, true});
+        lossless({"stereo noise", 1, {0, 1}, 1, 24, 4096, 2, 0, 0, 48000, true});
         refused_streams();
+        // Other rates IAMF allows FLAC, the common rates of RFC 9639.
+        lossless({"mono 8 kHz", 0, {0}, 0, 16, 160, 3, 0, 0, 8000});
+        lossless({"stereo 44.1 kHz", 1, {0, 1}, 1, 16, 441, 3, 41, 100, 44100});
+        lossless({"5.1 96 kHz", 2, {0, 1, 4, 5, 2, 3}, 2, 24, 960, 3, 0, 0, 96000});
+        lossless({"stereo 192 kHz", 1, {0, 1}, 1, 24, 1920, 2, 0, 0, 192000});
+        refused_rate();
     } catch (const std::exception& error) {
         std::cerr << "iamf flac test failed: " << error.what() << '\n';
         return 1;

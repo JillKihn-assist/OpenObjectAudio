@@ -432,6 +432,65 @@ bool same(const std::vector<IamfFrame>& a, const std::vector<IamfFrame>& b) {
     return true;
 }
 
+// LPCM at the rates IAMF allows besides 48 kHz, 16- to 32-bit: element PCM,
+// unit times and the parameter subblocks of a 1 kHz clock, which land at
+// floor(ticks * rate / 1000) (IAMF section 7.5), bound to the scene model.
+// A rate IAMF does not allow LPCM is refused before decoding.
+void test_sample_rates() {
+    for (const auto& [rate, size] : {std::pair{16000u, 16u}, {32000u, 24u}, {44100u, 16u}, {96000u, 32u}}) {
+        const auto r = rate_stream(rate, 3, size);
+        IamfDescriptors described;
+        IamfDiagnostic diagnostic;
+        CHECK(describe_iamf(r.bytes, true, described, diagnostic) == IamfStatus::ok &&
+              described.codecs[0].sample_rate == rate && described.codecs[0].sample_size == size);
+        CHECK(!iamf_presentation_support(r.bytes));
+        IamfReader reader;
+        const auto decoded = decode(reader, r.bytes);
+        CHECK(decoded.size() == 3 && reader.elements().size() == 2);
+        for (const auto& e : reader.elements()) CHECK(e.sample_rate == rate && e.samples_per_frame == r.frame);
+        // floor(3 * rate / 1000): 48, 96, 132 (of 132.3) and 288 samples.
+        const auto step = std::int64_t(RateStream::step_ticks) * rate / RateStream::parameter_rate;
+        for (unsigned u = 0; u < 3; ++u) {
+            const auto& f = decoded[u];
+            const std::int64_t first = std::int64_t(u) * r.frame, last = first + r.frame;
+            CHECK(f.info.sample_rate == rate && f.info.sample_count == r.frame && f.info.start_sample == first);
+            const auto& object = f.elements.at(0);
+            const auto& bed = f.elements.at(1);
+            CHECK(object.planes.size() == 1 && bed.planes.size() == 2);
+            for (unsigned n = 0; n < r.frame; ++n) {
+                CHECK(object.planes[0].samples[n] == float(tone(0, first + n)) / 32768.0f);
+                CHECK(bed.planes[0].samples[n] == float(tone(1, first + n)) / 32768.0f);
+                CHECK(bed.planes[1].samples[n] == float(tone(2, first + n)) / 32768.0f);
+            }
+            for (const auto* p : {&*object.position, &f.output_mix_gains.at(0)}) {
+                CHECK(p->rate == RateStream::parameter_rate && p->subblocks.size() == 2);
+                CHECK(p->subblocks[0].begin_sample == first && p->subblocks[0].end_sample == first + step &&
+                      p->subblocks[1].begin_sample == first + step && p->subblocks[1].end_sample == last);
+            }
+            CHECK(f.scene);
+            const auto& elements = f.scene->data().elements;
+            const auto& mono = std::get<MonoObject>(elements.at(0).content);
+            const auto& initial = std::get<IamfPositionRamp>(mono.initial);
+            CHECK(initial.begin_sample == first && initial.end_sample == first + step &&
+                  initial.values[0].shape == IamfCurveShape::step && initial.values[0].start == 30);
+            const auto& move = std::get<IamfPositionRamp>(mono.updates.at(0));
+            CHECK(move.begin_sample == first + step && move.end_sample == last &&
+                  move.values[0].shape == IamfCurveShape::linear && move.values[0].start == 30 &&
+                  move.values[0].end == -60 - int(u));
+            // The output mix gain on both elements, the bed's -6 dB mix gain held.
+            CHECK(mono.iamf_gains.size() == 1 && mono.iamf_gains[0].size() == 2 &&
+                  mono.iamf_gains[0][1].begin_sample == first + step && mono.iamf_gains[0][1].gain_db.end == -12);
+            const auto& beds = std::get<DirectSpeakers>(elements.at(1).content);
+            CHECK(beds.iamf_gains.size() == 2 && beds.iamf_gains[0][0].gain_db.start == -6 &&
+                  beds.iamf_gains[1].size() == 2 && beds.iamf_gains[1][1].begin_sample == first + step &&
+                  beds.iamf_gains[1][1].gain_db.end == -12);
+        }
+    }
+    const auto refused = iamf_presentation_support(rate_stream(22050, 1).bytes);
+    CHECK(refused && refused->stage == IamfStage::codec && refused->status == IamfStatus::unsupported &&
+          refused->element_id == 10u && refused->message == "sample rate 22050 Hz is not one IAMF allows for ipcm");
+}
+
 void test_chunking_reset_and_replay() {
     const auto bytes = stream();
     const auto whole = decode(bytes);
@@ -634,7 +693,7 @@ void test_descriptors_and_selection() {
     CHECK(status == IamfStatus::not_found && missing.diagnostic().message.find("7") != std::string::npos);
     // Codecs, rates and layers the reader refuses are still described, with the reason.
     for (const auto& [options, stage, text] : {std::tuple{Options{.codec = "mp4a"}, IamfStage::codec, "mp4a"},
-                                               std::tuple{Options{.sample_rate = 44100}, IamfStage::codec, "48 kHz"},
+                                               std::tuple{Options{.sample_rate = 22050}, IamfStage::codec, "22050 Hz"},
                                                std::tuple{Options{.layered_bed = true}, IamfStage::element, "2 scalable"}}) {
         IamfDescriptors other;
         const auto other_bytes = stream(options);
@@ -687,8 +746,9 @@ void test_rejected_input() {
     // Undecoded codec, sample rate and profile.
     CHECK(rejection(stream({.codec = "mp4a"})).stage == IamfStage::codec);
     CHECK(rejection(stream({.codec = "mp4a"})).status == IamfStatus::unsupported);
-    const auto rate = rejection(stream({.sample_rate = 44100}));
-    CHECK(rate.stage == IamfStage::codec && rate.status == IamfStatus::unsupported);
+    const auto rate = rejection(stream({.sample_rate = 22050}));
+    CHECK(rate.stage == IamfStage::codec && rate.status == IamfStatus::unsupported &&
+          rate.message == "sample rate 22050 Hz is not one IAMF allows for ipcm");
     const auto profile = rejection(stream({.primary_profile = 7}));
     CHECK(profile.stage == IamfStage::obu && profile.status == IamfStatus::unsupported);
     // Reference to a codec configuration that does not exist.
@@ -713,8 +773,9 @@ void test_rejected_input() {
 }
 
 // The stream of mixed_presentations(): presentation 1 plain LPCM, 2 to 5 an
-// AAC element, a 44.1 kHz element, a layered element and a codec config the
-// profile's limits rule out (libiamf drops it). The catalogue (iamf_presentation_support) and
+// AAC element, a layered element and two codec configs the profile's limits
+// rule out beside the first, one at 44.1 kHz and one with 960-sample frames
+// (libiamf drops them). The catalogue (iamf_presentation_support) and
 // the reader give the same answer for each: presentation 1 decodes, also when
 // chosen by default, and the others are refused with the catalogue's stage,
 // message and element; an absent ID is not_found.
@@ -729,7 +790,7 @@ void test_presentations_are_judged_alone() {
           described.descriptor_bytes == descriptors_end);
     CHECK(!iamf_presentation_support(s) && !iamf_presentation_support(s, {.mix_presentation_id = 1}));
     const std::tuple<unsigned, IamfStage, const char*> refused[]{
-        {2, IamfStage::codec, "codec mp4a"}, {3, IamfStage::codec, "48 kHz"}, {4, IamfStage::element, "2 scalable"},
+        {2, IamfStage::codec, "codec mp4a"}, {3, IamfStage::codec, "codec config 3 breaks the profile's limits"}, {4, IamfStage::element, "2 scalable"},
         {5, IamfStage::codec, "codec config 5 breaks the profile's limits"}};
     for (const auto& [id, stage, text] : refused) {
         const auto reason = iamf_presentation_support(s, {.mix_presentation_id = id});
@@ -961,6 +1022,7 @@ int main() {
         test_parameter_times_and_scene_binding();
         test_parameter_clock_conversion();
         test_named_beds();
+        test_sample_rates();
         test_chunking_reset_and_replay();
         test_negative_media_origin();
         test_sample_clock_failure_offset();

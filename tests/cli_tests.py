@@ -1435,7 +1435,9 @@ class IamfFileTests(unittest.TestCase):
 
     def test_capabilities_report_iamf_rendering(self):
         self.assertEqual(self.capabilities["codecs"], ["ipcm", "Opus", "fLaC"])
-        self.assertEqual(self.capabilities["sample_rates"], [48000])
+        self.assertEqual(self.capabilities["sample_rates"],
+                         {"ipcm": [16000, 32000, 44100, 48000, 96000], "Opus": [48000],
+                          "fLaC": [8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000]})
         self.assertEqual(sorted(self.capabilities["targets"]),
                          ["2.0", "5.1", "5.1.4", "7.1", "7.1.4", "9.1.6", "binaural"])
 
@@ -1536,17 +1538,43 @@ class IamfFileTests(unittest.TestCase):
         units = [r for r in rows if r["type"] == "unit"]
         self.assertEqual([u["render"]["last"] for u in units], [False, False, False, True])
 
+    def test_renders_lpcm_at_its_own_sample_rate(self):
+        """44.1 kHz LPCM in 441-sample units renders at 44.1 kHz: the catalogue, the WAVE header and the
+        sidecar give the rate, and the bed alone reaches the 2.0 loudspeakers under its -6 dB mix gain
+        while the output mix gain holds 0 dB (the first 132 samples of each unit)."""
+        source = self.work / "rate.iamf"
+        subprocess.run([fixture, "iamf-rate", source, "44100"], check=True)
+        track, = self.lines(self.run_cli("tracks", source))
+        self.assertEqual(track["sample_rate"], 44100)
+        output = self.work / "rate.wav"
+        self.run_cli("render", source, "--target", "2.0", "-o", output)
+        content = output.read_bytes()
+        self.assertEqual(struct.unpack_from("<HI", content, content.index(b"fmt ") + 10), (2, 44100))
+        rows = self.rows(output)
+        segment, = [r for r in rows if r["type"] == "segment"]
+        self.assertEqual(segment["rate"], 44100)
+        units = [r for r in rows if r["type"] == "unit"]
+        self.assertEqual([u["start_sample"] for u in units], [0, 441, 882])
+        left, right = self.planes(output, 2)
+        self.assertEqual(len(left), 3 * 441)
+        gain = 10 ** (-6 / 20)
+        for u in range(3):
+            for n in range(441 * u + 1, 441 * u + 132):
+                self.assertAlmostEqual(left[n], iamf_tone(1, n) * gain, delta=2e-6)
+                self.assertAlmostEqual(right[n], iamf_tone(2, n) * gain, delta=2e-6)
+
     def test_catalogue_and_reading_agree_presentation_by_presentation(self):
-        """In one file, presentation 1 is 48 kHz LPCM; 2 to 5 use AAC, 44.1 kHz, two layers and a codec
-        config beyond the profile's limits. The catalogue lists 1 as renderable and each other one with
-        the reason rendering gives; rendering 1 (also by default) works, the others fail with that reason."""
+        """In one file, presentation 1 is 48 kHz LPCM; 2 to 5 use AAC, a 44.1 kHz codec config beside the
+        48 kHz one, two layers and a codec config with another frame size, both beyond the profile's limits.
+        The catalogue lists 1 as renderable and each other one with the reason rendering gives; rendering 1
+        (also by default) works, the others fail with that reason."""
         mixed = self.work / "mixed.iamf"
         subprocess.run([fixture, "iamf-mixed", mixed], check=True)
         rows = {row["presentation"]: row for row in self.lines(self.run_cli("programmes", mixed))}
         self.assertEqual(sorted(rows), [1, 2, 3, 4, 5])
         self.assertEqual([rows[p]["renderable"] for p in sorted(rows)], [True, False, False, False, False])
         self.assertIsNone(rows[1]["reason"])
-        for text, p in (("codec mp4a", 2), ("48 kHz", 3), ("2 scalable layers", 4), ("codec config 5", 5)):
+        for text, p in (("codec mp4a", 2), ("codec config 3", 3), ("2 scalable layers", 4), ("codec config 5", 5)):
             self.assertIn(text, rows[p]["reason"])
         for args in ((), ("--presentation", 1)):
             output = self.work / f"mixed{len(args)}.wav"

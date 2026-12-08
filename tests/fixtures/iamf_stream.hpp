@@ -433,8 +433,9 @@ inline std::int16_t tone(unsigned signal, std::int64_t sample) {
 // presentation 1 holds stereo 48 kHz LPCM element 10 (substream 0, tones 0
 // and 1); presentations 2 to 5 hold element 20 in AAC-LC, element 30 in 44.1 kHz
 // LPCM, element 40 with a stereo base layer and a 5.1 layer, and element 50 in
-// 48 kHz LPCM whose codec config has 960-sample frames, which the profile's
-// codec config limits rule out. Only substream 0 carries audio frames.
+// 48 kHz LPCM whose codec config has 960-sample frames. The profile's codec
+// config limits rule out the 44.1 kHz and the 960-sample configs beside the
+// first. Only substream 0 carries audio frames.
 struct MixedPresentations {
     Bytes bytes;
     std::size_t descriptor_bytes{};
@@ -473,6 +474,56 @@ inline MixedPresentations mixed_presentations() {
         append(s, lpcm_frame(0, stereo));
     }
     return m;
+}
+
+// An IA sequence at one sample rate in units of 10 ms (rate / 100 samples):
+// mono LPCM object element 10 (substream 0, tone 0) and stereo LPCM bed
+// element 20 (substream 1, tones 1 and 2) with a -6 dB default mix gain. The
+// position (parameter 40) and the output mix gain (parameter 32) run on a
+// 1 kHz clock, ten ticks per unit: for three ticks the object stands at
+// azimuth 30 and the gain at 0 dB, then the object moves linearly to azimuth
+// -60 - u and the gain falls linearly to -12 dB. Without the object the bed
+// stands alone.
+struct RateStream {
+    Bytes bytes;
+    unsigned frame{};
+    static constexpr unsigned parameter_rate = 1000, ticks = 10, step_ticks = 3;
+};
+inline RateStream rate_stream(std::uint32_t rate, unsigned units, unsigned sample_size = 16, bool object = true) {
+    RateStream r;
+    r.frame = rate / 100;
+    auto& s = r.bytes;
+    append(s, ia_sequence_header());
+    append(s, lpcm_codec_config(1, r.frame, sample_size, rate));
+    if (object) append(s, object_element(10, 1, {0}));
+    append(s, channel_element(20, 1, {1}, 1, 1));
+    std::vector<MixElement> elements{{20, 31, -6 * 256, {}, {}}};
+    if (object) elements.insert(elements.begin(), {10, 30, 0, 40, {{30, 0, 127}}});
+    append(s, mix_presentation_obu(100, RateStream::parameter_rate, elements, 32));
+    for (unsigned u = 0; u < units; ++u) {
+        append(s, obu(temporal_delimiter, {}));
+        if (object)
+            append(s, polar_block(40, {{RateStream::step_ticks, 0, {{30, 0, 127}}},
+                                       {RateStream::ticks - RateStream::step_ticks, 3, {{-60 - int(u), 0, 127}}}}));
+        append(s, gain_block(32, {{RateStream::step_ticks, 0, 0},
+                                  {RateStream::ticks - RateStream::step_ticks, 1, 0, -12 * 256}}));
+        auto sample = [&](unsigned signal, unsigned n) {
+            const std::int32_t v = tone(signal, std::int64_t(u) * r.frame + n);
+            return sample_size == 16 ? v : v * (std::int32_t{1} << (sample_size - 16));
+        };
+        auto frame = [&](std::initializer_list<unsigned> signals) {
+            Bytes p;
+            for (unsigned n = 0; n < r.frame; ++n)
+                for (const auto signal : signals) {
+                    const auto v = static_cast<std::uint32_t>(sample(signal, n));
+                    for (unsigned b = 0; b < sample_size / 8; ++b) p.push_back(static_cast<std::uint8_t>(v >> (8 * b)));
+                }
+            return p;
+        };
+        if (object) append(s, audio_frame_obu(0, frame({0})));
+        append(s, audio_frame_obu(1, frame({1, 2})));
+    }
+    return r;
 }
 
 } // namespace iamf_fixture

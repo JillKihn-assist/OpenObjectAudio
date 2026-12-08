@@ -744,9 +744,15 @@ json::object iamf_capabilities() {
     array names;
     for (const auto &[target, _] : targets) names.push_back(value(target));
     array codecs;
-    for (const auto &codec : iamf_decoded_codecs()) codecs.push_back(value(codec));
+    object rates;
+    for (const auto &codec : iamf_decoded_codecs()) {
+        codecs.push_back(value(codec));
+        array list;
+        for (const auto rate : iamf_decoded_sample_rates(codec)) list.push_back(rate);
+        rates[codec] = std::move(list);
+    }
     return {{"codecs", std::move(codecs)},
-            {"sample_rates", array{48000}},
+            {"sample_rates", std::move(rates)},
             {"targets", std::move(names)},
             {"max_sub_mixes", 2},
             {"renderer", "liboar"},
