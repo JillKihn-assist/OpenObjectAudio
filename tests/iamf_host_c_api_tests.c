@@ -287,6 +287,54 @@ static void test_mp4(const char* name, uint32_t track, uint32_t tracks, const by
     api.iamf_mp4_release(file);
 }
 
+/* A track of two IA sequences, the presentations of presentations.iamf and the same elements with the
+   bed at -6 dB, each in its own sample entry: every sample view names its entry and gives that entry's
+   descriptors as they lie in the file; the second run, read after its own descriptors from its decode
+   time, gives the first run's element PCM there; a pre-roll stays within its run. */
+static void test_sample_entries(const decoded* whole) {
+    bytes source = load("entries.mp4");
+    ooa_iamf_mp4* file = open_mp4(&source);
+    ooa_iamf_mp4_track_view view = INIT(ooa_iamf_mp4_track_view);
+    CHECK(api.iamf_mp4_track(file, 0, &view) == OOA_OK && view.readable && view.sample_entry_count == 2);
+    CHECK(view.sample_count == 2 * units && view.roll_known && view.roll_distance == -2);
+    const uint64_t second_start = units * frame - trimmed;
+    ooa_iamf_mp4_sample_view first = INIT(ooa_iamf_mp4_sample_view), sample = INIT(ooa_iamf_mp4_sample_view);
+    CHECK(api.iamf_mp4_sample(file, 0, 0, &first) == OOA_OK && first.entry == 0);
+    CHECK(first.descriptor_bytes == view.descriptor_bytes && first.descriptors_offset == view.descriptors_offset &&
+          memcmp(first.descriptors, view.descriptors, (size_t)view.descriptor_bytes) == 0);
+    for (uint64_t i = 0; i < 2 * units; ++i) {
+        CHECK(api.iamf_mp4_sample(file, 0, i, &sample) == OOA_OK && sample.entry == (i >= units));
+        CHECK(memcmp(source.data + sample.descriptors_offset, sample.descriptors, (size_t)sample.descriptor_bytes) == 0);
+    }
+    /* The second entry's descriptors differ from the first's in the bed's default mix gain. */
+    CHECK(sample.descriptors_offset != first.descriptors_offset && sample.descriptor_bytes == first.descriptor_bytes &&
+          memcmp(sample.descriptors, first.descriptors, (size_t)first.descriptor_bytes) != 0);
+    decoded second = {0};
+    ooa_iamf_reader* reader = reader_at((int64_t)second_start);
+    push(reader, sample.descriptors, sample.descriptor_bytes, &second);
+    for (uint64_t i = units; i < 2 * units; ++i) {
+        ooa_iamf_mp4_sample_view s = INIT(ooa_iamf_mp4_sample_view);
+        CHECK(api.iamf_mp4_sample(file, 0, i, &s) == OOA_OK && (i != units || s.decode_time == second_start));
+        push(reader, source.data + s.offset, s.size, &second);
+    }
+    finish(reader, &second);
+    api.iamf_reader_destroy(reader);
+    CHECK(second.count == units && second.signals == whole->signals);
+    for (uint32_t u = 0; u < units; ++u) {
+        CHECK(second.start[u] == whole->start[u] + (int64_t)second_start && second.valid[u] == whole->valid[u]);
+        CHECK(memcmp(second.pcm[u], whole->pcm[u], sizeof(float) * whole->signals * whole->valid[u]) == 0);
+    }
+    free_decoded(&second);
+    /* Two samples of pre-roll, but not before the second run's first sample. */
+    ooa_iamf_mp4_locate_view locate = INIT(ooa_iamf_mp4_locate_view);
+    CHECK(api.iamf_mp4_locate(file, 0, second_start + frame, &locate) == OOA_OK);
+    CHECK(locate.sample == units + 1 && locate.preroll_sample == units && locate.preroll_decode_time == second_start);
+    CHECK(api.iamf_mp4_locate(file, 0, second_start + 3 * frame, &locate) == OOA_OK);
+    CHECK(locate.sample == units + 3 && locate.preroll_sample == units + 1);
+    free(source.data);
+    api.iamf_mp4_release(file);
+}
+
 static void test_plain_tracks(void) {
     bytes source = load("plain.mp4");
     ooa_iamf_mp4* file = open_mp4(&source);
@@ -348,6 +396,7 @@ int main(int argc, char** argv) {
 
     test_mp4("plain.mp4", 1, 3, &raw, &whole);
     test_mp4("fragmented.mp4", 0, 1, &raw, &whole);
+    test_sample_entries(&whole);
     test_plain_tracks();
     test_not_mp4(&raw);
     free_decoded(&whole);

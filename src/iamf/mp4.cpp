@@ -247,6 +247,7 @@ struct Parser {
     std::map<std::uint32_t, std::uint64_t> next_time; // track_ID -> end of its samples so far
     std::map<std::uint32_t, TrackRoll> rolls;         // track_ID -> 'roll' groups of its samples
     std::set<std::uint32_t> dropped;                  // track_ID of IAMF tracks a fragment made unreadable
+    std::map<std::uint32_t, std::uint32_t> entry_counts; // track_ID -> sample entries of an IAMF track
 
     // An IAMF track whose fragment breaks a limit or a rule of its own is
     // dropped with the reason in its summary; the other tracks stay readable.
@@ -335,10 +336,11 @@ struct Parser {
         if (!summary.iamf) return;
         file.iamf_entry_seen = true;
         try {
-            if (entry_count != 1 || entries.size() != 1)
-                fail(IamfMp4Status::unsupported, stsd->offset, "an IAMF track with several sample entries");
+            if (entry_count != entries.size()) invalid(stsd->offset, "stsd entry count differs from its entries");
+            if (!std::ranges::all_of(entries, [](const Box& b) { return b.type == code("iamf"); }))
+                fail(IamfMp4Status::unsupported, stsd->offset, "an IAMF track with sample entries of another type");
             if (!tkhd) invalid(trak.offset, "no tkhd box");
-            iamf_track(summary.track_id, index, media, *mdia, *stbl, table, entries.front(), boxes);
+            iamf_track(summary.track_id, index, media, *mdia, *stbl, table, entries, boxes);
         } catch (const Failure& failure) {
             // The other tracks stay readable.
             summary.status = failure.status;
@@ -348,7 +350,8 @@ struct Parser {
     }
 
     void iamf_track(std::uint32_t id, std::uint32_t index, const std::vector<Box>& media, const Box& mdia,
-                    const Box& stbl, const std::vector<Box>& table, const Box& entry, const std::vector<Box>& trak) {
+                    const Box& stbl, const std::vector<Box>& table, const std::vector<Box>& entries,
+                    const std::vector<Box>& trak) {
         IamfMp4Track out;
         out.index = index;
         out.track_id = id;
@@ -359,7 +362,10 @@ struct Parser {
         out.timescale = m.u32();
         if (!out.timescale) invalid(mdhd->offset, "zero media timescale");
 
-        sample_entry(entry, out);
+        for (const auto& entry : entries) out.entries.push_back(sample_entry(entry));
+        out.descriptors = out.entries.front().descriptors;
+        out.descriptors_offset = out.entries.front().descriptors_offset;
+        entry_counts[out.track_id] = static_cast<std::uint32_t>(out.entries.size());
         edits(trak, out);
         sample_table(table, out);
         auto& roll = rolls[out.track_id];
@@ -374,7 +380,8 @@ struct Parser {
     }
 
     // AudioSampleEntry('iamf') with its IAConfigurationBox (section 6.2.3, 6.2.4).
-    static void sample_entry(const Box& entry, IamfMp4Track& track) {
+    static IamfMp4SampleEntry sample_entry(const Box& entry) {
+        IamfMp4SampleEntry out;
         auto c = entry.cursor();
         c.skip(6); // SampleEntry reserved
         c.skip(2); // data_reference_index
@@ -392,9 +399,10 @@ struct Parser {
                  "iacb configurationVersion " + std::to_string(version_byte) + " is not 1");
         const auto size = b.leb128();
         if (size > b.remaining()) invalid(b.offset(), "configOBUs past the end of the iacb box");
-        track.descriptors_offset = b.offset();
+        out.descriptors_offset = b.offset();
         const auto obus = b.take(static_cast<std::size_t>(size));
-        track.descriptors.assign(obus.begin(), obus.end());
+        out.descriptors.assign(obus.begin(), obus.end());
+        return out;
     }
 
     static void edits(const std::vector<Box>& trak, IamfMp4Track& track) {
@@ -425,7 +433,6 @@ struct Parser {
     }
 
     void sample_table(const std::vector<Box>& table, IamfMp4Track& track) {
-        if (find(table, code("stz2"))) fail(IamfMp4Status::unsupported, 0, "compact sample sizes (stz2)");
         if (const auto* ctts = find(table, code("ctts"))) {
             // Section 6.2.2: CTS equals DTS; ctts is not used.
             auto c = ctts->cursor();
@@ -437,19 +444,43 @@ struct Parser {
                 if (c.u32()) invalid(ctts->offset, "composition offsets in an IAMF track");
             }
         }
+        // Sample sizes in 'stsz', or in 'stz2' with 4-, 8- or 16-bit fields (ISO/IEC 14496-12 8.7.3).
+        const auto* stz2 = find(table, code("stz2"));
         const auto* stsz = find(table, code("stsz"));
         const auto* stts = find(table, code("stts"));
         const auto* stsc = find(table, code("stsc"));
         const auto* stco = find(table, code("stco"));
         const auto* co64 = find(table, code("co64"));
+        if (stsz && stz2) invalid(stz2->offset, "both stsz and stz2");
+        if (!stsz) stsz = stz2;
         if (!stsz || !stts || !stsc || (!stco && !co64)) invalid(0, "IAMF track without a complete sample table");
 
         auto sizes = stsz->cursor();
         full_box(sizes);
-        const auto uniform = sizes.u32();
+        std::uint32_t uniform = 0, field = 32;
+        if (stz2) {
+            sizes.skip(3); // reserved
+            field = static_cast<std::uint32_t>(sizes.uint(1));
+            if (field != 4 && field != 8 && field != 16)
+                invalid(stz2->offset, "stz2 field size " + std::to_string(field) + " is not 4, 8 or 16");
+        } else {
+            uniform = sizes.u32();
+        }
         const auto count = sizes.u32();
         if (count > limits.max_samples) fail(IamfMp4Status::unsupported, stsz->offset, "too many samples");
-        if (!uniform && count > sizes.remaining() / 4) invalid(stsz->offset, "stsz entry count");
+        if (!uniform && count > sizes.remaining() * 8 / field)
+            invalid(stsz->offset, stz2 ? "stz2 entry count" : "stsz entry count");
+        std::uint32_t packed = 0; // The byte of two 4-bit sizes, the second still to come.
+        std::uint64_t sized = 0;
+        auto next_size = [&]() -> std::uint32_t {
+            const auto i = sized++;
+            if (uniform) return uniform;
+            if (field == 4) {
+                if (i % 2 == 0) packed = static_cast<std::uint32_t>(sizes.uint(1));
+                return i % 2 == 0 ? packed >> 4 : packed & 0xf;
+            }
+            return static_cast<std::uint32_t>(sizes.uint(field / 8));
+        };
 
         auto times = stts->cursor();
         full_box(times);
@@ -469,16 +500,17 @@ struct Parser {
         const auto chunk_runs = chunks_box.u32();
         if (chunk_runs > chunks_box.remaining() / 12) invalid(stsc->offset, "stsc entry count");
         struct Run {
-            std::uint32_t first, samples;
+            std::uint32_t first, samples, description;
         };
         std::vector<Run> layout;
         for (std::uint32_t i = 0; i < chunk_runs; ++i) {
             const auto first = chunks_box.u32(), samples = chunks_box.u32(), description = chunks_box.u32();
-            if (description != 1) invalid(stsc->offset, "sample description index other than 1");
+            if (!description || description > track.entries.size())
+                invalid(stsc->offset, "sample description index " + std::to_string(description) + " without a sample entry");
             if (!samples || !first || (!layout.empty() && first <= layout.back().first) ||
                 (layout.empty() && first != 1))
                 invalid(stsc->offset, "stsc runs out of order");
-            layout.push_back({first, samples});
+            layout.push_back({first, samples, description});
         }
         auto offsets_box = (co64 ? co64 : stco)->cursor();
         full_box(offsets_box);
@@ -494,14 +526,14 @@ struct Parser {
             if (layout.empty()) invalid(stsc->offset, "chunks without stsc runs");
             for (std::uint32_t i = 0; i < layout[run].samples; ++i, ++sample) {
                 if (sample >= count) invalid(stsc->offset, "chunks hold more samples than stsz");
-                const std::uint32_t size = uniform ? uniform : sizes.u32();
+                const std::uint32_t size = next_size();
                 while (in_duration_run == durations[duration_run].first) {
                     ++duration_run;
                     in_duration_run = 0;
                 }
                 const auto duration = durations[duration_run].second;
                 ++in_duration_run;
-                add_sample(track, {offset, size, duration, decode_time}, stsz->offset);
+                add_sample(track, {offset, size, duration, decode_time, layout[run].description - 1}, stsz->offset);
                 if (size > std::numeric_limits<std::uint64_t>::max() - offset) invalid(stsz->offset, "sample offset");
                 offset += size;
                 decode_time += duration;
@@ -542,7 +574,9 @@ struct Parser {
                 }
             };
             own([&] {
-                if (d.description != 1) invalid(tfhd->offset, "sample description index other than 1");
+                if (!d.description || d.description > entry_counts[id])
+                    invalid(tfhd->offset,
+                            "sample description index " + std::to_string(d.description) + " without a sample entry");
             });
             std::uint64_t decode_time = next_time[id];
             if (const auto* tfdt = find(boxes, code("tfdt"))) {
@@ -575,7 +609,7 @@ struct Parser {
                     own([&] {
                         if (composition) invalid(box.offset, "composition offsets in an IAMF track");
                         track->fragmented = true;
-                        add_sample(*track, {position, size, duration, decode_time}, box.offset);
+                        add_sample(*track, {position, size, duration, decode_time, d.description - 1}, box.offset);
                     });
                     if (size > std::numeric_limits<std::uint64_t>::max() - position) invalid(box.offset, "data offset");
                     position += size;
@@ -685,6 +719,17 @@ IamfMp4File read_iamf_mp4(std::uint64_t file_size, const IamfMp4ReadAt& read, co
 std::size_t iamf_mp4_preroll_start(std::size_t target, std::int16_t roll_distance) noexcept {
     const std::size_t frames = roll_distance < 0 ? std::size_t(-std::int32_t(roll_distance)) : 0;
     return target > frames ? target - frames : 0;
+}
+
+std::size_t iamf_mp4_run_start(const IamfMp4Track& track, std::size_t sample) noexcept {
+    const auto& samples = track.samples;
+    if (sample >= samples.size()) return sample;
+    while (sample > 0 && samples[sample - 1].entry == samples[sample].entry) --sample;
+    return sample;
+}
+
+std::size_t iamf_mp4_preroll_start(const IamfMp4Track& track, std::size_t target) noexcept {
+    return std::max(iamf_mp4_preroll_start(target, track.roll_distance.value_or(0)), iamf_mp4_run_start(track, target));
 }
 
 } // namespace ooa

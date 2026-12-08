@@ -1033,14 +1033,20 @@ typedef struct {
     uint32_t roll_implied;
     uint64_t roll_samples;
     const uint8_t* descriptors;
-    uint64_t descriptor_bytes, descriptors_offset;
+    uint64_t descriptor_bytes, descriptors_offset; /* Of the first sample entry. */
 } ooa_iamf_mp4_track_view;
 /* Offset in the file; duration and decode time in the track timescale, the
-   duration without samples trimmed at the end (IAMF section 6.2.2). */
+   duration without samples trimmed at the end (IAMF section 6.2.2). entry is
+   the sample's 'stsd' entry (from 0) and descriptors its configOBUs, owned by
+   the handle: where consecutive samples change entry, a new IA sequence
+   begins with that entry's descriptors (IAMF section 6.2.3). */
 typedef struct {
     OOA_OUT_HEADER;
     uint32_t size, duration;
     uint64_t offset, decode_time;
+    uint32_t entry, reserved;
+    const uint8_t* descriptors;
+    uint64_t descriptor_bytes, descriptors_offset;
 } ooa_iamf_mp4_sample_view;
 typedef struct {
     OOA_OUT_HEADER;
@@ -1048,8 +1054,9 @@ typedef struct {
     int64_t media_time;        /* Track timescale; -1 marks an empty edit. */
 } ooa_iamf_mp4_edit_view;
 /* sample holds decode_time (the last one starting at or before it); decoding
-   from preroll_sample, |roll_distance| samples earlier (IAMF section 3.5),
-   makes the frames from sample on exact. */
+   from preroll_sample, |roll_distance| samples earlier (IAMF section 3.5) but
+   not before the first sample of its run of one sample entry, makes the frames
+   from sample on exact. */
 typedef struct {
     OOA_OUT_HEADER;
     uint64_t sample, preroll_sample, preroll_decode_time;

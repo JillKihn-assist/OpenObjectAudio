@@ -398,7 +398,7 @@ python3 tools/verify_audio.py tests/corpus/iamf-conformance-verify.json --cli SD
 
 ### MP4 中的 IAMF
 
-`read_iamf_mp4()` 由 `ooa.iamf_mp4` 以自写文件验证，内容见[格式说明](formats/iamf-oar.md#mp4-中的-iamf)；CLI 的 MP4 路径由 `ooa.cli` 验证。外部素材另取同一批一致性素材中 `test_000409` 的普通与分片 MP4（`_s.mp4`、`_f.mp4`）和 `test_000818` 的普通 MP4，与原始 `.iamf` 出自同一次 iamf-tools 编码，见[语料清单](../tests/corpus/iamf-conformance.json)。2026-12-02 的完整 SDK 工作流（Linux 三个任务与 Windows）以安装目录中的 CLI 处理它们：
+`read_iamf_mp4()` 由 `ooa.iamf_mp4` 以自写文件验证，内容见[格式说明](formats/iamf-oar.md#mp4-中的-iamf)，其中 `stz2` 的 4、8、16 位字段读出的样本与 `stsz` 相同，三个样本项四段的轨每段在其描述符之后解码等于该段单独解码，预滚动不越过段首。`ooa.iamf_host_c_api` 读取两个样本项的轨：每个样本视图给出样本项与其描述符（与文件中的字节相同），第二段在自己的描述符之后从其解码时间起读出与第一段相同的元素 PCM，定位到第二段第二个样本时预滚动起点为该段首个样本。CLI 测试以 `stz2` 的 MP4 渲染出与原始文件相同的 WAVE；第二个样本项只把床改为 −6 dB 时 `inspect` 给出两行 `configuration` 与各单元的样本项、一条时钟上的单元起点，`render` 写出一个文件，第二段的床低 6 dB；第二个样本项只有床时 `render` 以元素改变退出、不发布文件，`inspect` 读完 7 个单元。CLI 的 MP4 路径由 `ooa.cli` 验证。外部素材另取同一批一致性素材中 `test_000409` 的普通与分片 MP4（`_s.mp4`、`_f.mp4`）和 `test_000818` 的普通 MP4，与原始 `.iamf` 出自同一次 iamf-tools 编码，见[语料清单](../tests/corpus/iamf-conformance.json)。2026-12-02 的完整 SDK 工作流（Linux 三个任务与 Windows）以安装目录中的 CLI 处理它们：
 
 - 五个 MP4 用例按上表规则与 iamf-tools 参考比较，最大绝对误差 3.05×10⁻⁵、RMS 误差 1.76×10⁻⁵，与原始文件相同，`input` 行的格式为 `iamf-mp4`。
 - [`tests/iamf_mp4_equivalence.py`](../tests/iamf_mp4_equivalence.py) 分别渲染原始文件与 MP4，两者的 WAVE 逐字节相同，各单元的时间、裁剪与写出区间相同；MP4 样本的解码时间与时长和解码出的单元全部一致（235 个 1024 样本的单元，最后一个裁去 640 个样本）。

@@ -362,10 +362,12 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (mode == "iamf-presentations") {
-        // iamf-presentations OUT [mp4 | fragmented | leading | tracks]: the raw IA sequence, or the
-        // same descriptors and units as an IAMF track; leading puts a non-IAMF track first; tracks
-        // holds a non-IAMF audio track, a video track with composition offsets, two IAMF tracks
-        // and one whose iacb version 2 is unsupported.
+        // iamf-presentations OUT [mp4 | fragmented | leading | tracks | stz2 | entries | entries-bed]:
+        // the raw IA sequence, or the same descriptors and units as an IAMF track; leading puts a
+        // non-IAMF track first; tracks holds a non-IAMF audio track, a video track with composition
+        // offsets, two IAMF tracks and one whose iacb version 2 is unsupported; stz2 gives the sample
+        // sizes in 16-bit 'stz2' fields; entries continues the track in a second sample entry with the
+        // bed at -6 dB, entries-bed with the bed alone.
         const auto sequence = iamf_mp4_fixture::presentations();
         const std::string_view layout = argc > 3 ? argv[3] : "";
         iamf_fixture::Bytes bytes;
@@ -374,6 +376,12 @@ int main(int argc, char **argv) {
         else if (layout == "mp4" || layout == "fragmented" || layout == "leading")
             bytes = iamf_mp4_fixture::write(sequence, {.fragmented = layout == "fragmented",
                                                        .leading_track = layout == "leading"});
+        else if (layout == "stz2")
+            bytes = iamf_mp4_fixture::write(sequence, {.stz2 = 16});
+        else if (layout == "entries")
+            bytes = iamf_mp4_fixture::write(sequence, {.then = {iamf_mp4_fixture::presentations(-6 * 256)}});
+        else if (layout == "entries-bed")
+            bytes = iamf_mp4_fixture::write(sequence, {.then = {iamf_mp4_fixture::bed_alone()}});
         else if (layout == "tracks")
             bytes = iamf_mp4_fixture::write(sequence, {.leading_track = true,
                                                        .video = iamf_mp4_fixture::Video{true, 3000},

@@ -415,6 +415,11 @@ ooa_status OOA_CALL iamf_mp4_sample(const ooa_iamf_mp4* m, uint32_t index, uint6
     v.duration = s.duration;
     v.offset = s.offset;
     v.decode_time = s.decode_time;
+    const auto& entry = t->entries[s.entry];
+    v.entry = s.entry;
+    v.descriptors = entry.descriptors.data();
+    v.descriptor_bytes = entry.descriptors.size();
+    v.descriptors_offset = entry.descriptors_offset;
     return output(out, v);
 #else
     (void)m, (void)index, (void)sample, (void)out;
@@ -450,7 +455,7 @@ ooa_status OOA_CALL iamf_mp4_locate(const ooa_iamf_mp4* m, uint32_t index, uint6
     const auto after = std::upper_bound(samples.begin(), samples.end(), decode_time,
                                         [](uint64_t time, const auto& s) { return time < s.decode_time; });
     const auto at = static_cast<size_t>(after == samples.begin() ? 0 : after - samples.begin() - 1);
-    const auto start = ooa::iamf_mp4_preroll_start(at, t->roll_distance.value_or(0));
+    const auto start = ooa::iamf_mp4_preroll_start(*t, at);
     ooa_iamf_mp4_locate_view v{};
     v.sample = at;
     v.preroll_sample = start;

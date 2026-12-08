@@ -2,12 +2,14 @@
 // IAMF tracks in ISO base media files: the 'iacb' descriptors and samples of
 // plain and fragmented files, also beside a video track with composition
 // offsets, decoding equal to the raw IA sequence, decoding from a later sample,
-// 'roll' groups of equivalent files, every track's summary, and refusals of
-// malformed or unsupported files.
+// 'roll' groups of equivalent files, compact sample sizes, tracks of several
+// sample entries, every track's summary, and refusals of malformed or
+// unsupported files.
 #include "fixtures/iamf_mp4.hpp"
 #include "ooa/iamf_mp4.hpp"
 #include "ooa/iamf_reader.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -48,6 +50,18 @@ Bytes sequence(const Bytes& file, const IamfMp4Track& track, std::size_t first, 
     Bytes out = track.descriptors;
     for (std::size_t i = first; i < end; ++i) {
         const auto& s = track.samples[i];
+        out.insert(out.end(), file.begin() + static_cast<std::ptrdiff_t>(s.offset),
+                   file.begin() + static_cast<std::ptrdiff_t>(s.offset + s.size));
+    }
+    return out;
+}
+
+// The IA sequence of samples [first, end) of one sample entry: that entry's descriptors, then the samples' bytes.
+Bytes run_sequence(const Bytes& file, const IamfMp4Track& track, std::size_t first, std::size_t end) {
+    Bytes out = track.entries.at(track.samples.at(first).entry).descriptors;
+    for (std::size_t i = first; i < end; ++i) {
+        const auto& s = track.samples[i];
+        CHECK(s.entry == track.samples[first].entry);
         out.insert(out.end(), file.begin() + static_cast<std::ptrdiff_t>(s.offset),
                    file.begin() + static_cast<std::ptrdiff_t>(s.offset + s.size));
     }
@@ -234,6 +248,83 @@ void roll_groups_of_equivalent_files() {
     }
 }
 
+// Sample sizes in 'stz2' with 4-, 8- and 16-bit fields (ISO/IEC 14496-12
+// 8.7.3.3): five 6-byte samples, whose 4-bit table ends in a padding nibble,
+// five 66-byte samples and the samples of presentations() read as 'stsz'
+// gives them and decode as the raw sequence.
+void compact_sample_sizes() {
+    const std::pair<unsigned, mp4::Sequence> cases[]{
+        {4, mp4::mono_tones(5, 2)}, {8, mp4::mono_tones(5, 32)}, {16, mp4::presentations()}};
+    for (const auto& [field, s] : cases) {
+        const auto plain = mp4::write(s);
+        const auto file = mp4::write(s, {.stz2 = field});
+        CHECK(file.size() < plain.size());
+        const auto parsed = parse(file), reference = parse(plain);
+        CHECK(parsed.status == IamfMp4Status::ok && parsed.tracks.size() == 1);
+        const auto& track = parsed.tracks.front();
+        const auto n = s.units.size();
+        CHECK(track.samples.size() == n);
+        for (std::size_t i = 0; i < n; ++i)
+            CHECK(track.samples[i].size == s.units[i].size() &&
+                  track.samples[i].decode_time == reference.tracks[0].samples[i].decode_time);
+        CHECK(track.samples[0].size == (field == 4 ? 6u : field == 8 ? 66u : track.samples[0].size));
+        CHECK(sequence(file, track, 0, n) == sequence(plain, reference.tracks[0], 0, n));
+        const auto frames = decode(sequence(file, track, 0, n), {.mix_presentation_id = 1});
+        const auto raw = decode(s.raw(), {.mix_presentation_id = 1});
+        CHECK(frames.size() == n && raw.size() == n);
+        for (std::size_t i = 0; i < n; ++i) same_frame(frames[i], raw[i]);
+    }
+}
+
+// A track of four IA sequences in three sample entries (IAMF section 6.2.3):
+// presentations(), the same elements with the bed at -6 dB, the bed alone,
+// and the first entry again, plain and as one movie fragment per sequence.
+// Each sample names its entry; each run of one entry reads, after that
+// entry's descriptors, as its IA sequence alone started at the run's decode
+// time; a pre-roll of two samples never reaches into the previous run.
+void sample_entries_start_sequences() {
+    const auto a = mp4::presentations(), b = mp4::presentations(-6 * 256), c = mp4::bed_alone();
+    for (const bool fragmented : {false, true}) {
+        const auto file = mp4::write(a, {.fragmented = fragmented, .then = {b, c, a}, .then_entry = {0, 0, 1}, .roll = -2});
+        const auto parsed = parse(file);
+        CHECK(parsed.status == IamfMp4Status::ok && parsed.tracks.size() == 1);
+        const auto& track = parsed.tracks.front();
+        CHECK(track.entries.size() == 3 && track.entries[0].descriptors == a.descriptors &&
+              track.entries[1].descriptors == b.descriptors && track.entries[2].descriptors == c.descriptors);
+        CHECK(track.descriptors == a.descriptors && track.descriptors_offset == track.entries[0].descriptors_offset);
+        for (const auto& e : track.entries)
+            CHECK(Bytes(file.begin() + static_cast<std::ptrdiff_t>(e.descriptors_offset),
+                        file.begin() + static_cast<std::ptrdiff_t>(e.descriptors_offset + e.descriptors.size())) ==
+                  e.descriptors);
+        CHECK(track.samples.size() == 15 && track.fragmented == fragmented && track.roll_distance == -2);
+        const mp4::Sequence* runs[]{&a, &b, &c, &a};
+        const std::uint32_t entries[]{0, 1, 2, 0};
+        std::size_t first = 0;
+        std::uint64_t time = 0;
+        for (std::size_t r = 0; r < 4; ++r) {
+            const auto& s = *runs[r];
+            const auto end = first + s.units.size();
+            for (auto i = first; i < end; ++i) {
+                CHECK(track.samples[i].entry == entries[r] && track.samples[i].decode_time == time);
+                CHECK(iamf_mp4_run_start(track, i) == first);
+                time += track.samples[i].duration;
+            }
+            const auto start = static_cast<std::int64_t>(track.samples[first].decode_time);
+            const auto frames = decode(run_sequence(file, track, first, end), {.mix_presentation_id = 1, .start_sample = start});
+            const auto alone = decode(s.raw(), {.mix_presentation_id = 1, .start_sample = start});
+            CHECK(frames.size() == s.units.size() && alone.size() == frames.size());
+            for (std::size_t k = 0; k < frames.size(); ++k) {
+                same_frame(frames[k], alone[k]);
+                CHECK(frames[k].info.start_sample == static_cast<std::int64_t>(track.samples[first + k].decode_time));
+            }
+            first = end;
+        }
+        // Runs start at samples 0, 4, 8 and 11.
+        const std::pair<std::size_t, std::size_t> prerolls[]{{3, 1}, {4, 4}, {5, 4}, {7, 5}, {8, 8}, {10, 8}, {11, 11}, {14, 12}};
+        for (const auto& [target, start] : prerolls) CHECK(iamf_mp4_preroll_start(track, target) == start);
+    }
+}
+
 // Every track is summarised in 'moov' order, and an IAMF track that cannot be
 // read leaves the others readable; with none readable, the file reports the
 // first one's reason.
@@ -323,7 +414,16 @@ void refusals() {
     auto version = parse(mp4::write(s, {.iacb_versions = {2}}));
     expect(version, IamfMp4Status::unsupported, "configurationVersion 2");
     CHECK(version.iamf_entry_seen);
-    expect(parse(mp4::write(s, {.second_entry = true})), IamfMp4Status::unsupported, "several sample entries");
+    // A second sample entry no sample uses is listed; entries of another type and indices past the last are refused.
+    const auto unused = parse(mp4::write(s, {.second_entry = true}));
+    CHECK(unused.status == IamfMp4Status::ok && unused.tracks[0].entries.size() == 2 &&
+          std::ranges::all_of(unused.tracks[0].samples, [](const IamfMp4Sample& x) { return x.entry == 0; }));
+    expect(parse(mp4::write(s, {.foreign_entry = true})), IamfMp4Status::unsupported, "sample entries of another type");
+    for (const bool fragmented : {false, true})
+        expect(parse(mp4::write(s, {.fragmented = fragmented, .description_index = 2})), IamfMp4Status::invalid_data,
+               "sample description index 2 without a sample entry");
+    expect(parse(mp4::write(s, {.stz2 = 12})), IamfMp4Status::invalid_data, "stz2 field size 12 is not 4, 8 or 16");
+    expect(parse(mp4::write(s, {.stz2 = 16, .both_sizes = true})), IamfMp4Status::invalid_data, "both stsz and stz2");
     expect(parse(file, {.max_samples = 3}), IamfMp4Status::unsupported, "too many samples");
     expect(parse(file, {.max_box_bytes = 64}), IamfMp4Status::unsupported, "larger than the limit");
     expect(parse(mp4::write(s, {.fragmented = true}), {.max_samples = 3}), IamfMp4Status::unsupported,
@@ -345,6 +445,8 @@ int main() {
         decoding_from_a_later_sample();
         edits_and_roll_are_reported();
         roll_groups_of_equivalent_files();
+        compact_sample_sizes();
+        sample_entries_start_sequences();
         every_track_is_summarised();
         a_track_beyond_a_limit_leaves_the_others();
         refusals();

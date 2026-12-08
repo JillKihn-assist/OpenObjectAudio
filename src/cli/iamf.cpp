@@ -96,9 +96,10 @@ DescriptorPlacement placement_of(const IamfMp4Track &track) {
             track.samples.empty() ? end : track.samples.front().offset};
 }
 
-// The IA sequence of an input: a raw IAMF file as it is, or an IAMF track of
-// an ISO base media file (IAMF section 6), its 'iacb' descriptors followed by
-// its samples. Offsets in the sequence map back to file offsets.
+// The IA sequences of an input: a raw IAMF file as it is, or an IAMF track of
+// an ISO base media file (IAMF section 6), one sequence for each run of
+// consecutive samples of one sample entry, its 'iacb' descriptors followed by
+// those samples (section 6.2.3). Offsets in a sequence map back to file offsets.
 class Input {
   public:
     Input(const fs::path &path, std::optional<unsigned> stream) : file_(path, std::ios::binary) {
@@ -130,14 +131,29 @@ class Input {
                                                 available);
         }
         track_ = std::move(*it);
-        std::uint64_t at = track_->descriptors.size();
-        for (const auto &s : track_->samples) {
-            starts_.push_back(at);
-            at += s.size;
-        }
     }
 
-    // The next bytes of the IA sequence; false at its end.
+    // Starts the next IA sequence; false after the last.
+    bool next_sequence() {
+        if (sequences_++ && (!track_ || run_end_ >= track_->samples.size())) return false;
+        if (!track_) return true;
+        const auto &samples = track_->samples;
+        run_first_ = next_ = run_end_;
+        entry_ = samples.empty() ? 0 : samples[run_first_].entry;
+        while (run_end_ < samples.size() && samples[run_end_].entry == entry_) ++run_end_;
+        descriptors_sent_ = false;
+        starts_.clear();
+        std::uint64_t at = descriptors().size();
+        for (auto i = run_first_; i < run_end_; ++i) {
+            starts_.push_back(at);
+            at += samples[i].size;
+        }
+        return true;
+    }
+    // The sample entry of the current sequence.
+    std::uint32_t entry() const { return entry_; }
+
+    // The next bytes of the current IA sequence; false at its end.
     bool read(std::vector<std::uint8_t> &chunk) {
         if (!track_) {
             chunk.resize(chunk_bytes);
@@ -148,10 +164,10 @@ class Input {
         }
         chunk.clear();
         if (!descriptors_sent_) {
-            chunk = track_->descriptors;
+            chunk = descriptors();
             descriptors_sent_ = true;
         }
-        while (next_ < track_->samples.size() && (chunk.empty() || chunk.size() < chunk_bytes)) {
+        while (next_ < run_end_ && (chunk.empty() || chunk.size() < chunk_bytes)) {
             const auto &s = track_->samples[next_++];
             const auto at = chunk.size();
             chunk.resize(at + s.size);
@@ -168,27 +184,41 @@ class Input {
     unsigned stream() const { return track_ ? track_->index : 0; }
     std::uint32_t movie_timescale() const { return movie_timescale_; }
 
-    // The file offset of a byte of the IA sequence.
+    // The file offset of a byte of the current IA sequence.
     std::uint64_t file_offset(std::uint64_t at) const {
         if (!track_) return at;
-        if (at < track_->descriptors.size()) return track_->descriptors_offset + at;
+        if (at < descriptors().size() || starts_.empty()) return track_->entries[entry_].descriptors_offset + at;
         const auto i = sample_at(at);
-        return track_->samples[i].offset + (at - starts_[i]);
+        return track_->samples[i].offset + (at - starts_[i - run_first_]);
     }
-    // The container sample holding a byte of the IA sequence.
+    // The container sample holding a byte of the current IA sequence.
     std::size_t sample_at(std::uint64_t at) const {
         const auto it = std::ranges::upper_bound(starts_, at);
-        return it == starts_.begin() ? 0 : static_cast<std::size_t>(it - starts_.begin() - 1);
+        return run_first_ + (it == starts_.begin() ? 0 : static_cast<std::size_t>(it - starts_.begin() - 1));
     }
 
   private:
+    const std::vector<std::uint8_t> &descriptors() const { return track_->entries[entry_].descriptors; }
+
     std::ifstream file_;
     std::optional<IamfMp4Track> track_;
-    std::vector<std::uint64_t> starts_; // Sequence offset of each sample.
+    std::vector<std::uint64_t> starts_; // Sequence offset of each sample of the run.
     std::uint32_t movie_timescale_{};
     bool descriptors_sent_{};
-    std::size_t next_{};
+    std::size_t sequences_{}, run_first_{}, run_end_{}, next_{};
+    std::uint32_t entry_{};
 };
+
+bool same_elements(const std::vector<IamfElementInfo> &a, const std::vector<IamfElementInfo> &b) {
+    return std::ranges::equal(a, b, [](const IamfElementInfo &x, const IamfElementInfo &y) {
+        return x.id == y.id && x.type == y.type && x.channels == y.channels && x.sample_rate == y.sample_rate &&
+               x.samples_per_frame == y.samples_per_frame && x.loudspeaker_layout == y.loudspeaker_layout &&
+               x.sub_mix == y.sub_mix && x.headphones_rendering_mode == y.headphones_rendering_mode &&
+               x.binaural_filter_profile == y.binaural_filter_profile &&
+               x.mix_gain_parameter_id == y.mix_gain_parameter_id &&
+               x.position_parameter_id == y.position_parameter_id && x.gain_offset_db == y.gain_offset_db;
+    });
+}
 
 // The descriptors and, for each mix presentation, why IamfReader would not
 // decode it: iamf_presentation_support(), a reader configured for that
@@ -637,6 +667,7 @@ void iamf_consume(const IamfRequest &request) {
                        {"roll_distance", optional(track->roll_distance)},
                        {"roll_samples", track->roll_samples},
                        {"roll_implied", track->roll_implied},
+                       {"sample_entries", track->entries.size()},
                        {"descriptor_offset", track->descriptors_offset}});
     }
     emit(*report, {{"type", "sequence"}, {"primary_profile", d.primary_profile}, {"additional_profile", d.additional_profile},
@@ -645,14 +676,18 @@ void iamf_consume(const IamfRequest &request) {
     for (const auto &e : d.elements) emit(*report, element_row(e, d));
     for (const auto &p : d.presentations) emit(*report, presentation_row(p, catalogue));
 
-    IamfReader reader({.mix_presentation_id = id, .epoch = 1});
+    // Each IA sequence of the input has its own reader, on one sample clock. A render goes on
+    // through a change of sample entry while the presentation keeps its elements.
+    std::optional<IamfReader> reader;
+    std::optional<std::vector<IamfElementInfo>> rendered_elements;
+    std::int64_t next_sample = 0;
     std::optional<Render> render;
     if (!inspect) render.emplace(request, *outputs, *report);
     bool configured = false;
     std::uint64_t units = 0, timeline_mismatches = 0, leading_trim = 0, valid_samples = 0;
     std::uint32_t sample_rate = 0;
     auto take = [&] {
-        while (auto f = reader.pop()) {
+        while (auto f = reader->pop()) {
             const auto sequence_offset = f->source_byte_offset;
             f->source_byte_offset = source.file_offset(sequence_offset);
             const auto begin = f->info.codec_valid.begin.value_or(0);
@@ -660,9 +695,16 @@ void iamf_consume(const IamfRequest &request) {
             if (valid_samples == 0) leading_trim += begin;
             valid_samples += end - begin;
             sample_rate = f->info.sample_rate;
+            next_sample = f->info.start_sample + f->info.sample_count;
             if (!configured) {
+                if (render && rendered_elements && !same_elements(*rendered_elements, reader->elements()))
+                    fail({IamfStage::element, IamfStatus::unsupported, f->source_byte_offset, {}, 0,
+                          "sample entry " + std::to_string(source.entry()) + " changes the elements of mix presentation " +
+                              std::to_string(id) + "; the render cannot go on"},
+                         operation);
+                rendered_elements = reader->elements();
                 array elements;
-                for (const auto &e : reader.elements())
+                for (const auto &e : reader->elements())
                     elements.push_back(object{{"element_id", e.id},
                                               {"element_type", name(e.type)},
                                               {"channels", e.channels},
@@ -675,8 +717,11 @@ void iamf_consume(const IamfRequest &request) {
                                               {"mix_gain_parameter_id", e.mix_gain_parameter_id},
                                               {"position_parameter_id", optional(e.position_parameter_id)},
                                               {"gain_offset_db", optional(e.gain_offset_db)}});
-                emit(*report, {{"type", "configuration"}, {"presentation", *reader.mix_presentation_id()},
-                               {"elements", std::move(elements)}});
+                object row{{"type", "configuration"},
+                           {"presentation", *reader->mix_presentation_id()},
+                           {"elements", std::move(elements)}};
+                if (track) row["sample_entry"] = source.entry();
+                emit(*report, std::move(row));
                 configured = true;
             }
             ++units;
@@ -690,11 +735,11 @@ void iamf_consume(const IamfRequest &request) {
                                        s.decode_time * f->info.sample_rate &&
                                    std::uint64_t(end) * track->timescale == std::uint64_t(s.duration) * f->info.sample_rate;
                 timeline_mismatches += !timed;
-                container = object{{"sample", i}, {"decode_time", s.decode_time}, {"duration", s.duration},
-                                   {"consistent", timed}};
+                container = object{{"sample", i}, {"sample_entry", s.entry}, {"decode_time", s.decode_time},
+                                   {"duration", s.duration}, {"consistent", timed}};
             }
             if (render) {
-                render->frame(*f, reader.elements(), std::move(container));
+                render->frame(*f, reader->elements(), std::move(container));
             } else {
                 auto row = unit_row(*f);
                 if (track) row["container"] = std::move(container);
@@ -703,22 +748,26 @@ void iamf_consume(const IamfRequest &request) {
         }
     };
     std::vector<std::uint8_t> chunk;
-    while (source.read(chunk)) {
-        const auto status = reader.push(chunk);
-        if (status != IamfStatus::ok && status != IamfStatus::need_input) {
-            auto d = reader.diagnostic();
+    while (source.next_sequence()) {
+        reader.emplace(IamfReaderConfig{.mix_presentation_id = id, .epoch = 1, .start_sample = next_sample});
+        configured = false;
+        while (source.read(chunk)) {
+            const auto status = reader->push(chunk);
+            if (status != IamfStatus::ok && status != IamfStatus::need_input) {
+                auto d = reader->diagnostic();
+                d.byte_offset = source.file_offset(d.byte_offset);
+                fail(d, operation);
+            }
+            take();
+        }
+        const auto status = reader->finish();
+        if (status != IamfStatus::ok && status != IamfStatus::end_of_stream) {
+            auto d = reader->diagnostic();
             d.byte_offset = source.file_offset(d.byte_offset);
             fail(d, operation);
         }
         take();
     }
-    const auto status = reader.finish();
-    if (status != IamfStatus::ok && status != IamfStatus::end_of_stream) {
-        auto d = reader.diagnostic();
-        d.byte_offset = source.file_offset(d.byte_offset);
-        fail(d, operation);
-    }
-    take();
     if (!units) throw std::runtime_error("input produced no frames");
     if (render) render->finish();
     object end_row{{"type", "end"}, {"units", units}, {"exported_samples", render ? render->exported() : 0}};

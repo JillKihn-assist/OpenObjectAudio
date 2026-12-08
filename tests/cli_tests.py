@@ -1646,7 +1646,7 @@ class IamfFileTests(unittest.TestCase):
     def test_mp4_tracks_render_like_the_raw_file(self):
         raw, raw_rows = self.render(1, "5.1.4")
         raw_units = [r for r in raw_rows if r["type"] == "unit"]
-        for layout, stream in (("mp4", 0), ("fragmented", 0), ("leading", 1)):
+        for layout, stream in (("mp4", 0), ("fragmented", 0), ("leading", 1), ("stz2", 0)):
             with self.subTest(layout=layout):
                 source = self.work / f"two-{layout}.mp4"
                 subprocess.run([fixture, "iamf-presentations", source, layout], check=True)
@@ -1671,13 +1671,52 @@ class IamfFileTests(unittest.TestCase):
                     for key in ("start_sample", "sample_count", "codec_valid", "elements", "written"):
                         self.assertEqual(unit[key], reference[key], key)
                     duration = 400 if i == 3 else 480
-                    self.assertEqual(unit["container"], {"sample": i, "decode_time": time, "duration": duration,
-                                                         "consistent": True})
+                    self.assertEqual(unit["container"], {"sample": i, "sample_entry": 0, "decode_time": time,
+                                                         "duration": duration, "consistent": True})
                     time += duration
                     # Offsets are file coordinates: each unit starts with its parameter block OBU.
                     self.assertEqual(data[unit["source_byte_offset"]] >> 3, 3)
                 end = rows[-1]
                 self.assertEqual(end["container"], {"units": 4, "timeline_mismatches": 0, "edit_consistent": None})
+
+    def test_sample_entries_continue_the_render(self):
+        """A track whose samples change to a second sample entry, the same elements with the bed at -6 dB,
+        reads as two IA sequences on one clock: inspect reports a configuration for each entry and each
+        unit's entry and decode time, and the render goes on into one file, where the bed of the second
+        run is 6 dB lower. A second entry with other elements stops the render with the reason; inspect
+        reads through it."""
+        track = self.work / "entries.mp4"
+        subprocess.run([fixture, "iamf-presentations", track, "entries"], check=True)
+        rows = self.lines(self.run_cli("inspect", track, "--presentation", 1))
+        container = next(r for r in rows if r["type"] == "container")
+        self.assertEqual((container["samples"], container["sample_entries"]), (8, 2))
+        self.assertEqual([r["sample_entry"] for r in rows if r["type"] == "configuration"], [0, 1])
+        units = [r for r in rows if r["type"] == "unit"]
+        self.assertEqual([u["container"]["sample_entry"] for u in units], [0] * 4 + [1] * 4)
+        self.assertEqual([u["start_sample"] for u in units], [0, 480, 960, 1440, 1840, 2320, 2800, 3280])
+        self.assertTrue(all(u["container"]["consistent"] for u in units))
+        self.assertEqual(rows[-1]["container"]["timeline_mismatches"], 0)
+        output = self.work / "entries.wav"
+        self.run_cli("render", track, "--presentation", 1, "--target", "5.1", "-o", output)
+        left, right = self.planes(output, 6)[:2]
+        self.assertEqual(len(right), 2 * 1840)
+        gain = 10 ** (-6 / 20)
+        for n in range(1, 1840):
+            self.assertAlmostEqual(right[n], iamf_tone(2, n), delta=2e-5)
+            self.assertAlmostEqual(right[1840 + n], iamf_tone(2, n) * gain, delta=2e-5)
+
+        other = self.work / "entries-bed.mp4"
+        subprocess.run([fixture, "iamf-presentations", other, "entries-bed"], check=True)
+        rows = self.lines(self.run_cli("inspect", other, "--presentation", 1))
+        self.assertEqual([len(r["elements"]) for r in rows if r["type"] == "configuration"], [2, 1])
+        self.assertEqual(sum(r["type"] == "unit" for r in rows), 7)
+        output = self.work / "entries-bed.wav"
+        call = self.run_cli("render", other, "--presentation", 1, "--target", "5.1", "-o", output, code=1)
+        diagnostic = [json.loads(l) for l in call.stderr.splitlines() if l.startswith(b"{")][-1]
+        self.assertEqual((diagnostic["status"], diagnostic["message"]),
+                         ("unsupported", "sample entry 1 changes the elements of mix presentation 1; "
+                                         "the render cannot go on"))
+        self.assertFalse(output.exists())
 
     def test_mp4_stream_selection(self):
         source = self.work / "leading.mp4"
