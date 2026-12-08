@@ -102,6 +102,7 @@ struct IamfReader::State {
     IamfDescriptors descriptors; // Recorded before libiamf sees them.
     bool header_seen{}, descriptors_done{}, selected{};
     std::uint32_t selected_id{}, rate{}; // The selected presentation and its sample rate.
+    std::uint32_t output_channels{2};    // Of libiamf's own output, which the reader discards.
     std::uint64_t recorded_until{}; // Stream offset after the last recorded OBU.
     std::map<std::uint64_t, std::vector<std::uint64_t>> substreams; // Audio element -> substream IDs.
     // Data OBUs libiamf took since it last completed a temporal unit.
@@ -181,6 +182,19 @@ struct IamfReader::State {
         else if (channels > config.max_channels)
             observer_fail(IamfStage::element, IamfStatus::resource_limit, "too many element channels");
         for (const auto& e : elements) {
+            // The layer a scalable element gives (select()): its highest without a playback layout.
+            const auto d = std::ranges::find(descriptors.elements, e.id, &IamfElementDescriptor::id);
+            if (d != descriptors.elements.end() && d->layers > 1 && e.loudspeaker_layout) {
+                const auto& layouts = d->layer_layouts;
+                if (!config.playback_sound_system && *e.loudspeaker_layout != layouts.back())
+                    observer_fail(IamfStage::element, IamfStatus::unsupported,
+                                  "libiamf reconstructs layout " + std::to_string(*e.loudspeaker_layout) +
+                                      ", not the highest layer's layout " + std::to_string(layouts.back()),
+                                  e.id);
+                else if (std::ranges::find(layouts, *e.loudspeaker_layout) == layouts.end())
+                    observer_fail(IamfStage::element, IamfStatus::invalid_data,
+                                  "libiamf reconstructs a layout the element has no layer of", e.id);
+            }
             if (e.sample_rate != rate)
                 observer_fail(IamfStage::codec, IamfStatus::unsupported,
                               "elements of the presentation differ in sample rate", e.id);
@@ -495,6 +509,26 @@ struct IamfReader::State {
         if (IAMF_decoder_set_sampling_rate(decoder, rate) != IAMF_OK)
             return fail(IamfStage::codec, IamfStatus::unsupported, consumed,
                         "libiamf does not output " + std::to_string(rate) + " Hz", 0, e.id);
+        // libiamf reconstructs the layer of a scalable channel element that
+        // its output layout picks (IAMF section 7.2): the playback layout, or
+        // else 9.1.6, which no layer has and none exceeds, so the highest.
+        const bool scalable = std::ranges::any_of(p.sub_mixes, [&](const IamfSubMixDescriptor& sub) {
+            return std::ranges::any_of(sub.elements, [&](const IamfMixElement& m) {
+                const auto d = std::ranges::find(descriptors.elements, m.element_id, &IamfElementDescriptor::id);
+                return d->layers > 1;
+            });
+        });
+        if (scalable) {
+            const auto system = config.playback_sound_system.value_or(SOUND_SYSTEM_EXT_916);
+            if (system >= SOUND_SYSTEM_END)
+                return fail(IamfStage::obu, IamfStatus::unsupported, consumed,
+                            "playback sound_system " + std::to_string(system) + " is not an IAMF sound system");
+            const auto ss = static_cast<IAMF_SoundSystem>(system);
+            if (IAMF_decoder_output_layout_set_sound_system(decoder, ss) != IAMF_OK)
+                return fail(IamfStage::obu, IamfStatus::unsupported, consumed,
+                            "libiamf does not output sound_system " + std::to_string(system));
+            output_channels = static_cast<std::uint32_t>(std::max(IAMF_layout_sound_system_channels_count(ss), 2));
+        }
         for (const auto& e : descriptors.elements) {
             substreams[e.id] = std::vector<std::uint64_t>(e.substreams.begin(), e.substreams.end());
             stream_count += e.substreams.size();
@@ -647,7 +681,7 @@ struct IamfReader::State {
                 IAMF_StreamInfo* stream = IAMF_decoder_get_stream_info(decoder);
                 const std::size_t samples = stream ? std::max<std::uint32_t>(stream->max_frame_size, 1) : 48000;
                 if (stream) IAMF_decoder_free_stream_info(stream);
-                scratch.assign(samples * 2 * 2, 0.0f);
+                scratch.assign(samples * output_channels * 2, 0.0f);
             }
         }
         while (configured && used < length) {

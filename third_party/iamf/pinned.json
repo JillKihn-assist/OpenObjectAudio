@@ -22,7 +22,8 @@
   ],
   "patches_sha256": {
     "observer.patch": "f12b2d416f38ff30f244f3cbdcd43a134af0b2176cce8ca6e3f1d8e00e124840",
-    "flac-bounds.patch": "e7d73c537a852003f63ab51a68d6b75c3e42bf7ca6c9322f845d4f3f7cbf97dd"
+    "flac-bounds.patch": "e7d73c537a852003f63ab51a68d6b75c3e42bf7ca6c9322f845d4f3f7cbf97dd",
+    "scalable-layers.patch": "1374d271882bcc736d982b64dbe01c0e069fe3cb186ba0a56db1eab9755cd79f"
   },
   "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
   "license_files": [

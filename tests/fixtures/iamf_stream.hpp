@@ -110,30 +110,93 @@ inline Bytes lpcm_codec_config(unsigned id, unsigned samples_per_frame, unsigned
     return obu(codec_config, p);
 }
 
-// One layer of a scalable channel layout: loudspeaker_layout code, the
-// substreams this layer adds and how many of them are coupled pairs.
+// One layer of a scalable channel layout (IAMF section 3.6.1):
+// loudspeaker_layout code, the substreams this layer adds and how many of
+// them are coupled pairs; output_gain_flags (b5 L, b4 R, b3 Ls, b2 Rs, b1 Ltf,
+// b0 Rtf) with output_gain in Q7.8 dB when any flag is set; and
+// recon_gain_is_present_flag.
 struct ChannelLayer {
     unsigned layout{};
     unsigned substreams{};
     unsigned coupled{};
+    unsigned output_gain_flags{};
+    std::int16_t output_gain_q78{};
+    bool recon_gain{};
 };
 
+// The DEMIXING parameter definition of a scalable channel element, and the
+// RECON_GAIN one when recon_gain_id is set (IAMF section 3.6): parameter
+// rate, and one subblock of `duration` ticks per block (param_definition_mode 0).
+struct ScalableParameters {
+    unsigned demixing_id{};
+    unsigned rate{}, duration{};
+    unsigned default_mode{}, default_w{};
+    std::optional<unsigned> recon_gain_id;
+};
+
+// A ParamDefinition with param_definition_mode 0: the blocks carry no durations.
+inline void fixed_parameter_definition(Bytes& p, unsigned id, unsigned rate, unsigned duration) {
+    leb128(p, id);
+    leb128(p, rate);
+    p.push_back(0); // param_definition_mode 0, reserved
+    leb128(p, duration);
+    leb128(p, duration); // constant_subblock_duration
+}
+
 inline Bytes layered_channel_element(unsigned id, unsigned codec, const std::vector<unsigned>& substreams,
-                                     const std::vector<ChannelLayer>& layers) {
+                                     const std::vector<ChannelLayer>& layers,
+                                     const std::optional<ScalableParameters>& parameters = {}) {
     Bytes p;
     leb128(p, id);
     p.push_back(0 << 5); // audio_element_type CHANNEL_BASED
     leb128(p, codec);
     leb128(p, substreams.size());
     for (auto s : substreams) leb128(p, s);
-    leb128(p, 0); // num_parameters
+    leb128(p, parameters ? (parameters->recon_gain_id ? 2 : 1) : 0); // num_parameters
+    if (parameters) {
+        leb128(p, 1); // DEMIXING: ParamDefinition, then dmixp_mode and default_w
+        fixed_parameter_definition(p, parameters->demixing_id, parameters->rate, parameters->duration);
+        p.push_back(static_cast<std::uint8_t>(parameters->default_mode << 5));
+        p.push_back(static_cast<std::uint8_t>(parameters->default_w << 4));
+        if (parameters->recon_gain_id) {
+            leb128(p, 2); // RECON_GAIN
+            fixed_parameter_definition(p, *parameters->recon_gain_id, parameters->rate, parameters->duration);
+        }
+    }
     p.push_back(static_cast<std::uint8_t>(layers.size() << 5));
     for (const auto& layer : layers) {
-        p.push_back(static_cast<std::uint8_t>(layer.layout << 4)); // no output gain, no recon gain
+        p.push_back(static_cast<std::uint8_t>(layer.layout << 4 | (layer.output_gain_flags ? 0x08 : 0) |
+                                              (layer.recon_gain ? 0x04 : 0)));
         p.push_back(static_cast<std::uint8_t>(layer.substreams));
         p.push_back(static_cast<std::uint8_t>(layer.coupled));
+        if (layer.output_gain_flags) {
+            p.push_back(static_cast<std::uint8_t>(layer.output_gain_flags << 2));
+            be16(p, static_cast<std::uint16_t>(layer.output_gain_q78));
+        }
     }
     return obu(audio_element, p);
+}
+
+// A demixing_info parameter block of one subblock (section 3.9.3): dmixp_mode.
+inline Bytes demixing_block(unsigned id, unsigned mode) {
+    Bytes p;
+    leb128(p, id);
+    p.push_back(static_cast<std::uint8_t>(mode << 5));
+    return obu(parameter_block, p);
+}
+
+// A recon_gain_info parameter block of one subblock (section 3.9.4): for each
+// layer with recon_gain_is_present_flag, recon_gain_flags (b0 L, b1 C, b2 R,
+// b3 Ls, b4 Rs, b5 Ltf, b6 Rtf, b7 Lrs, b8 Rrs, b9 Ltb, b10 Rtb, b11 LFE) and
+// one recon_gain byte per flag, in bit order.
+inline Bytes recon_gain_block(unsigned id, const std::vector<std::pair<unsigned, std::vector<std::uint8_t>>>& layers) {
+    Bytes p;
+    leb128(p, id);
+    for (const auto& [flags, gains] : layers) {
+        leb128(p, flags);
+        append(p, gains);
+    }
+    return obu(parameter_block, p);
 }
 
 // One single-layer channel element. Layout codes: 0 mono, 1 stereo, 2 5.1, ...
@@ -435,7 +498,9 @@ inline std::int16_t tone(unsigned signal, std::int64_t sample) {
 // LPCM, element 40 with a stereo base layer and a 5.1 layer, and element 50 in
 // 48 kHz LPCM whose codec config has 960-sample frames. The profile's codec
 // config limits rule out the 44.1 kHz and the 960-sample configs beside the
-// first. Only substream 0 carries audio frames.
+// first. Substream 0 and the substreams of element 40 carry audio frames: its
+// stereo layer (substream 3, tones 2 and 3) and the L5/R5 pair, centre and
+// LFE its 5.1 layer adds (substreams 4 to 6, tones 4 to 7).
 struct MixedPresentations {
     Bytes bytes;
     std::size_t descriptor_bytes{};
@@ -472,6 +537,20 @@ inline MixedPresentations mixed_presentations() {
             stereo[2 * n + 1] = tone(1, std::int64_t(u) * frame + n);
         }
         append(s, lpcm_frame(0, stereo));
+        std::vector<std::int16_t> base(2 * frame), pair(2 * frame), centre(frame), lfe(frame);
+        for (unsigned n = 0; n < frame; ++n) {
+            const auto at = std::int64_t(u) * frame + n;
+            base[2 * n] = tone(2, at);
+            base[2 * n + 1] = tone(3, at);
+            pair[2 * n] = tone(4, at);
+            pair[2 * n + 1] = tone(5, at);
+            centre[n] = tone(6, at);
+            lfe[n] = tone(7, at);
+        }
+        append(s, lpcm_frame(3, base));
+        append(s, lpcm_frame(4, pair));
+        append(s, lpcm_frame(5, centre));
+        append(s, lpcm_frame(6, lfe));
     }
     return m;
 }

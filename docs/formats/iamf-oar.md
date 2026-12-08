@@ -81,8 +81,8 @@ libiamf 解 LPCM、Opus 与 FLAC，不获取 fdk-aac。fdk-aac 的许可另附�
 | Profile | IA 序列头的 primary/additional profile 在 libiamf 2.0.1 支持范围内（启用 Opus 后其能力串为 `iamf.005.005.ipcm;iamf.005.005.Opus`，即至 Advanced-2） | 更高或保留的 profile 值 |
 | 载体 | 原始 IAMF OBU 序列，任意分块输入；ISO 基础媒体文件中的 IAMF 轨（普通与分片，多个样本项，`stsz` 或 `stz2` 样本大小，见 [MP4 中的 IAMF](#mp4-中的-iamf)） | 一条轨中 `iamf` 以外的样本项、速率不为 1 的 edit、其他容器（Matroska 等） |
 | 编码 | LPCM（`ipcm`）、Opus（见 [Opus](#opus)）与 FLAC（见 [FLAC](#flac)），各取 IAMF 允许的采样率（见[采样率](#采样率)） | AAC-LC；IAMF 不允许该编码的采样率 |
-| 元素 | 对象元素（1 或 2 个对象）与单层声道元素；场景元素按 ACN 身份交付 PCM | 可伸缩多层声道元素（声明多层即拒绝）、场景元素到场景模型的绑定 |
-| 参数 | 对象位置（极坐标、笛卡尔）、mix gain、element gain offset，子块边界与贝塞尔控制点按 IAMF 7.5 节换算到样本；OAR 渲染 STEP、线性与贝塞尔动画 | demixing 与 recon gain 参数的应用 |
+| 元素 | 对象元素（1 或 2 个对象）；单层与可伸缩多层声道元素（按回放布局选层，见[可伸缩声道元素](#可伸缩声道元素)）；场景元素按 ACN 身份交付 PCM | 场景元素到场景模型的绑定 |
+| 参数 | 对象位置（极坐标、笛卡尔）、mix gain、element gain offset，子块边界与贝塞尔控制点按 IAMF 7.5 节换算到样本；OAR 渲染 STEP、线性与贝塞尔动画；可伸缩声道元素的 demixing、output gain 与 recon gain 由 libiamf 在重建中应用 | demixing 与 recon gain 参数不随帧导出 |
 | 呈现 | 按 ID 选择 mix presentation；缺省时取第一个；OAR 渲染至多两个 sub-mix，各用自己的输出 mix gain | 交互选择以外的偏好规则、两个以上的 sub-mix |
 
 适配器分别报告四个阶段：容器与 OBU 解析、基础解码、元素信号提取、参数与对象绑定。截断 OBU、非法大小与引用、超过上限的元素或声道数、缺失或冲突的 mix presentation、不支持的编码或 profile 都有确定的错误码与诊断，不越界、不静默降级。
@@ -91,7 +91,7 @@ libiamf 解 LPCM、Opus 与 FLAC，不获取 fdk-aac。fdk-aac 的许可另附�
 
 实验性 C++ 组件 `ooa_iamf_adapter`（[`iamf_reader.hpp`](../../include/ooa/iamf_reader.hpp)）在配置 `OOA_IAMF_PREFIX` 与 `OOA_OAR_PREFIX` 时构建。CMake 核对两个前缀的固定记录、产物散列，以及 libiamf 前缀所用的 liboar 收据。同一配置启用 `libooa` 的 [IAMF/OAR C ABI 1.3 接口](../HOST_API.md#iamfoar-的-c-接口)，接收原始描述符和时间单元；ABI 1.5 加入描述符目录与 MP4 中 IAMF 轨的样本表（[说明](../HOST_API.md#描述符目录与-mp4-中的-iamf-轨abi-15)）。默认核心可独立构建，旧 ABI 1.1 与 1.2 的函数表前缀和既有 E-AC-3/JOC、ADM/BW64 行为保持兼容。
 
-`describe_iamf()` 不解码，只读开头的描述符 OBU：IA 序列头的 profile、编码配置（四字符编码、帧长、LPCM 的采样率与位深、Opus 的 48 kHz、FLAC STREAMINFO 的采样率与位深）、音频元素（类型、编码配置、子流、声道数、可伸缩层数与最高层布局代码）与 mix presentation（按语言的标注、各 sub-mix 的元素及其标注、渲染配置、mix gain 定义与布局）。本库不解码的编码与布局同样列出。`iamf_presentation_support(bytes, config)` 给出按 `config` 构造的 `IamfReader` 对码流描述符 OBU 的结果：能配置所选 presentation 时为空，否则为该读取器报告的诊断（阶段、状态、消息与元素相同）；它只读描述符 OBU，之后的数据 OBU 仍可能无效。读取器先按描述符判断所选 presentation 能否解码与渲染（未知 ID 为 `not_found`；本构建不解码的编码（解码 LPCM、Opus 与 FLAC）、IAMF 不允许该编码的采样率、多层声道元素、超过两个 sub-mix、引用缺失，以及 libiamf 按 IA profile（IAMF 6.2 节，Base-Advanced 及以上）舍弃的编码配置与 presentation：至多两个编码配置，第二个须与 LPCM 配置并存，帧长与采样率相同；有两个编码配置时只有一个 sub-mix 的 presentation，以及首个 sub-mix 用到两个编码配置的 presentation），只判断所选 presentation：其他 presentation 使用的编码、采样率或多层元素不妨碍所选 presentation 解码。随后由 libiamf 配置所选 presentation，它因其他检查仍不配置时（例如 Base-Advanced 中排在其他 presentation 之后的对象 presentation），按不支持报告，不改用其他 presentation；元素数与声道数上限同样按 `config` 判断。冗余副本按 `obu_redundant_copy` 跳过，同一 ID 的非冗余重复报无效数据。
+`describe_iamf()` 不解码，只读开头的描述符 OBU：IA 序列头的 profile、编码配置（四字符编码、帧长、LPCM 的采样率与位深、Opus 的 48 kHz、FLAC STREAMINFO 的采样率与位深）、音频元素（类型、编码配置、子流、声道数、可伸缩层数与最高层布局代码）与 mix presentation（按语言的标注、各 sub-mix 的元素及其标注、渲染配置、mix gain 定义与布局）。本库不解码的编码与布局同样列出。`iamf_presentation_support(bytes, config)` 给出按 `config` 构造的 `IamfReader` 对码流描述符 OBU 的结果：能配置所选 presentation 时为空，否则为该读取器报告的诊断（阶段、状态、消息与元素相同）；它只读描述符 OBU，之后的数据 OBU 仍可能无效。读取器先按描述符判断所选 presentation 能否解码与渲染（未知 ID 为 `not_found`；本构建不解码的编码（解码 LPCM、Opus 与 FLAC）、IAMF 不允许该编码的采样率、超过两个 sub-mix、引用缺失，以及 libiamf 按 IA profile（IAMF 6.2 节，Base-Advanced 及以上）舍弃的编码配置与 presentation：至多两个编码配置，第二个须与 LPCM 配置并存，帧长与采样率相同；有两个编码配置时只有一个 sub-mix 的 presentation，以及首个 sub-mix 用到两个编码配置的 presentation），只判断所选 presentation：其他 presentation 使用的编码或采样率不妨碍所选 presentation 解码。随后由 libiamf 配置所选 presentation，它因其他检查仍不配置时（例如 Base-Advanced 中排在其他 presentation 之后的对象 presentation），按不支持报告，不改用其他 presentation；元素数与声道数上限同样按 `config` 判断。冗余副本按 `obu_redundant_copy` 跳过，同一 ID 的非冗余重复报无效数据。
 
 `IamfReader` 按 `mix_presentation_id` 选择 presentation，未指定时为码流中第一个 mix presentation；两种情况都把所选 ID 交给 libiamf（libiamf 自行选择时优先立体声 presentation）。码流中没有该 ID 时返回 `not_found`，不改选其他 presentation。`IamfReader` 在工作线程串行使用：`push()` 缓存字节并解码每个完整时间单元，`pop()` 依次交付 `IamfFrame`，`finish()` 结束输入，`reset()` 丢弃全部状态（之后须从描述符 OBU 重新开始）。每帧包含：
 
@@ -103,13 +103,24 @@ libiamf 解 LPCM、Opus 与 FLAC，不获取 fdk-aac。fdk-aac 的许可另附�
 
 绑定规则：对象元素的位置参数每个子块成为 `MonoObject` 的一段 `IamfPositionRamp`，保留子块自身的起止样本（可以在本帧之外，分帧不改变轨迹），在其起始样本生效：极坐标的 STEP 保持，线性子块沿最短大圆弧匀速移动、距离线性（7.5.2 节）；笛卡尔的 x、y、z 各按自己的曲线（STEP、线性或 7.5.3 节的贝塞尔），控制点相对时间为 0 的贝塞尔按 3.9.1 节记为线性。元素 mix gain、element gain offset 与元素所在 sub-mix 的输出 mix gain 各成为对象的一条 `IamfGainTrack`（dB，子块原样保留，同样可为贝塞尔），各应用一次，按 IAMF 7.4 节与 A6.1 节，输出 mix gain 作用于混合后的信号，渲染是线性的，因此等于作用于每个元素；全程 0 dB 的增益省略。参数窗口短于帧时（裁剪的帧），窗口之外保持最近的值。布局代码 0–8 的单层声道元素成为具名 `DirectSpeakers`，增益轨与对象相同；声道按 libiamf 交付的顺序（即 liboar 的输入声道顺序：L、R、C、LFE、环绕，再是顶层）取 IAMF 3.6.1 节扬声器的角色：5.1 的 Ls/Rs 为 `surround_left`／`surround_right`（BS.2051 系统 B 的 ±110°），7.1 的 Lss/Rss 与 Lrs/Rrs 为侧对与后对，Ltf/Rtf 为 `top_front_left`／`top_front_right`，5.1.4 的 Ltr/Rtr 与 7.1.4 的 Ltb/Rtb 为 `top_rear_left`／`top_rear_right`。床按角色路由，同一角色在不同布局中的标称方位（例如 5.1.2 的 U±030 与 7.1.2 的 U±045）不区分，与其他格式的具名床相同。场景模型只表达这些量，摇移由渲染器决定：通用场景渲染器按 BS.2127 摇移每个样本的位置（极坐标距离与 ADM 距离同义，笛卡尔位置经 BS.2127 第 10 节换算，与 OAR 的换算相同），见[渲染](../rendering.md#iamf-位置与增益)。以下情况交付完整的元素 PCM 与参数，但不生成场景帧，并给出原因：双耳（代码 9）与扩展布局（代码 15）的声道元素、场景元素。
 
-OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`extension_header_size` 及其字节）都在 `obu_size` 之内，描述符检查从其后的载荷开始，交给 libiamf 的 OBU 保持原样；扩展头或裁剪计数越过 `obu_size` 时报告无效数据。声道元素在描述符阶段即核对 `num_layers`：libiamf 只解码与其输出布局匹配的那一层，可伸缩多层元素会被当成该层的完整元素交付，因此声明多层时返回 `unsupported`。
+OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`extension_header_size` 及其字节）都在 `obu_size` 之内，描述符检查从其后的载荷开始，交给 libiamf 的 OBU 保持原样；扩展头或裁剪计数越过 `obu_size` 时报告无效数据。可伸缩声道元素交付 libiamf 重建的那一层，见[可伸缩声道元素](#可伸缩声道元素)。
 
 流结束时，若 libiamf 已收到当前时间单元中所选 presentation 的部分音频帧而单元未完成（例如缺少最后一个必需子流），`finish()` 报告截断并列出缺少的子流；libiamf 自身会静默丢弃这样的单元。此前已完整解码的单元仍可 `pop()`。
 
-诊断按阶段区分：`obu`（OBU 帧结构、超过 8 字节的 leb128 长度、越过 `obu_size` 的扩展头或裁剪计数、超过 2 MB 的 OBU、IA 序列头、元素引用未知编码配置、mix presentation 引用未知元素、截断的末尾 OBU 或时间单元）、`codec`（所选 presentation 中本构建不解码的编码、IAMF 不允许该编码的采样率、超出 profile 限制的编码配置）、`element`（元素数或声道总数超过上限，默认 28/28；单个元素超过 255 路；所选 presentation 的可伸缩多层声道元素；libiamf 拒绝的单元数据）、`binding`（见上）。失败后读取器保持失败状态，直至 `reset()`。
+诊断按阶段区分：`obu`（OBU 帧结构、超过 8 字节的 leb128 长度、越过 `obu_size` 的扩展头或裁剪计数、超过 2 MB 的 OBU、IA 序列头、元素引用未知编码配置、mix presentation 引用未知元素、截断的末尾 OBU 或时间单元）、`codec`（所选 presentation 中本构建不解码的编码、IAMF 不允许该编码的采样率、超出 profile 限制的编码配置）、`element`（元素数或声道总数超过上限，默认 28/28；单个元素超过 255 路；libiamf 重建的层不是所求的层；libiamf 拒绝的单元数据）、`binding`（见上）。失败后读取器保持失败状态，直至 `reset()`。
 
 `ooa.iamf_reader` 使用 [自写 LPCM 码流](../../tests/fixtures/iamf_stream.hpp)：两个对象（不同频率与极性的音调）与一个立体声床，对象位置每帧先 STEP 再 INTER_LINEAR。测试验证四路信号逐样本等于写入值、元素与信号身份、交换子流顺序即交换对象身份；元素 ID 0 与位置参数 ID 0 的 PCM、位置、绑定，以及与元素 1 同场时身份互不重合；子块的样本区间与块内刻度；运动位置绑定为保留原子块时刻的大圆弧路径（半程的仰角高于两端仰角的线性插值，距离线性），STEP 位置绑定到换算后的样本（移动子块边界随之移动）；32 kHz 位置时钟上刻度 1 的边界落在样本 1，刻度 3 落在样本 4，1、7 字节及随机分块结果相同；恒定增益与线性动画增益各成为一条 dB 增益轨；布局代码 0–8 的声道元素按 IAMF 的子流顺序（耦合对在前，再是 C 与 LFE）写入、每个声道一个音调，各平面等于对应扬声器的音调并绑定到该角色，元素 mix gain 成为增益轨，双耳元素不绑定；整块与分块输入、`reset()` 后重放一致；序列头与 LPCM 编码配置带零长度或非零长度扩展头时与无扩展的解码结果相同，越界的扩展头被拒绝；完整结束、末尾 OBU 截断、最后一个必需子流缺失三种结尾，后两种报告截断且前三个单元仍可取出；立体声基础层加 5.1 增强层的元素被拒绝；截断 OBU、超长 leb128、超限 OBU、Opus、44.1 kHz、未知 profile、未知编码配置与元素引用、缺少 mix presentation、元素数与声道数超限各返回确定的阶段与状态。
+
+## 可伸缩声道元素
+
+可伸缩声道元素（IAMF 3.6.2 节）由 1 至 6 层组成：第一层是下混后的基础声道组，之后每层加一组声道，解码器用其余各组与 demixing 参数把下层的混合声道还原（7.2 节）。描述符目录给出层数、每层的布局代码（`layer_layouts`）与最高层布局。规范要求解码器优先输出与回放布局相同的层，没有时输出声道更多的最近一层再上下混，libiamf 按其输出布局照此选层：与输出布局的 sound system 相同的层，否则声道数多于输出布局的第一层，否则最高层。`IamfReaderConfig::playback_sound_system` 取 IAMF 的 sound_system 编号（3.7.6 节：0–9 为 BS.2051 系统 A–J，10 为 7.1.2，11 为 3.1.2，12 为 mono，13 为 9.1.6，14 为 7.1.5.4）；设置时读取器把它作为 libiamf 的输出布局，不设时取 9.1.6（没有一层是它，也没有一层的声道比它多），每个可伸缩元素都交付最高层，读取器另核对 libiamf 重建的确是最高层。不在上述编号内的值以 `unsupported` 拒绝。所选 presentation 没有可伸缩元素时这一设置不起作用。交付的元素是所选层的完整声道组，`IamfElementInfo::loudspeaker_layout` 为该层的布局代码，声道顺序与同布局的单层元素相同，因而绑定为该布局的具名声道床，与单层元素的规则相同。CLI 的 `render` 取目标对应的 sound_system（2.0 为 A、5.1 为 B、5.1.4 为 D、7.1 为 I、7.1.4 为 J、9.1.6 为 13），双耳目标与 `inspect` 取最高层；C 接口在 `ooa_iamf_config` 中设置 `playback_sound_system_known` 与 `playback_sound_system`（ABI 1.5）。
+
+libiamf 2.0.1 的重建与规范有两处出入，固定补丁 [`scalable-layers.patch`](../../third_party/iamf/scalable-layers.patch) 予以修正：
+
+- output gain：7.2 节规定输出第 i 层时只对第 j 层（j < i）的混合声道乘以该层的 output gain，单独输出基础层时不加；libiamf 对每一层的 output gain 都加，与输出哪一层无关，单独输出基础层时也会放大。补丁只取所输出层之下各层的 output gain。
+- recon gain：只有 `recon_gain_is_present_flag` 为 1 的层带 recon gain（3.6.1 节）。libiamf 对没有 recon gain 的层也以单位增益走平滑：7.2.3 节的交叉淡化把前后两帧的增益分别乘以 2·olen 点 Hanning 窗的后半与前半，而该窗的分母为 2·olen − 1，两半之和不为 1，每帧开头 olen 个样本的去混声道因此被缩小（frame/16 = 30 个样本内最多约 2.7%），无损编码的重建不再无损。补丁使没有 recon gain 的层不做这一平滑；带 recon gain 的层照 7.2.3 节计算。
+
+`ooa.iamf_scalable` 以 7.1.4 源按附录 A2 的下混规则逐单元写出立体声、3.1.2、5.1.2、7.1.4 四层（24 位 LPCM，七个子流，各声道组内耦合对在前、环绕在顶层之前），六个单元的 dmixp_mode 依次为 4、5、6、4、0、1（w_idx 1、2、3、4、3、2），L2/R2 带 +3 dB、Ltf3/Rtf3 带 +2 dB 的 output gain（编码端相应衰减）。立体声、3.1.2、5.1.2、7.1.4 的回放布局各得到本层，5.1 得到 5.1.2，不设回放布局得到 7.1.4；每层与本地按 7.2.2 节由所传声道计算的去混结果相差小于 10⁻⁵，绑定为该布局的具名床，7.1.4 还原源信号（差小于 10⁻⁵）。7.1.4 层带 recon gain 时，Lrs、Rrs、Ltb、Rtb 逐样本等于去混结果乘以按 7.2.3 节平滑的增益（N = 7，olen = frame/16），其他声道不变，5.1.2 层的输出不受影响。mono 基础层加立体声层时，mono 回放得到 mono（中置床），其余得到 L2 与 R2 = 2·Mono − L2。只修正 output gain、未修正 recon gain 时，3.1.2 层的 L3/R3 在每帧开头与去混结果相差 0.0103。规范把 recon gain 留给有损编码，而 libiamf 无论编码都会应用，这里用 LPCM 隔离其计算。
 
 ## 采样率
 

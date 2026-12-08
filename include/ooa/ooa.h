@@ -720,12 +720,16 @@ typedef struct {
 
 /* ABI 1.3. Raw descriptor OBUs followed by temporal units. Zero config selects
    the first presentation. start_sample is the media sample of the first input
-   unit, including any preroll. reset starts a new descriptor generation. */
+   unit, including any preroll. reset starts a new descriptor generation.
+   ABI 1.5 appends the playback layout as an IAMF sound_system (IAMF 3.7.6),
+   which picks the layer of a scalable channel element (IAMF 7.2); without it
+   every scalable element gives its highest layer. */
 typedef struct ooa_iamf_reader ooa_iamf_reader;
 typedef struct {
     uint32_t struct_size, required_flags, presentation_id_known, presentation_id;
     uint64_t epoch;
     int64_t start_sample;
+    uint32_t playback_sound_system_known, playback_sound_system;
 } ooa_iamf_config;
 enum { OOA_IAMF_CHANNEL, OOA_IAMF_SCENE, OOA_IAMF_OBJECT };
 enum { OOA_IAMF_ELEMENT_GAIN, OOA_IAMF_POSITION, OOA_IAMF_OUTPUT_GAIN };

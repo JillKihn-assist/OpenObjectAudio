@@ -691,10 +691,9 @@ void test_descriptors_and_selection() {
     auto status = missing.push(bytes);
     if (status == IamfStatus::ok || status == IamfStatus::need_input) status = missing.finish();
     CHECK(status == IamfStatus::not_found && missing.diagnostic().message.find("7") != std::string::npos);
-    // Codecs, rates and layers the reader refuses are still described, with the reason.
+    // Codecs and rates the reader refuses are still described, with the reason.
     for (const auto& [options, stage, text] : {std::tuple{Options{.codec = "mp4a"}, IamfStage::codec, "mp4a"},
-                                               std::tuple{Options{.sample_rate = 22050}, IamfStage::codec, "22050 Hz"},
-                                               std::tuple{Options{.layered_bed = true}, IamfStage::element, "2 scalable"}}) {
+                                               std::tuple{Options{.sample_rate = 22050}, IamfStage::codec, "22050 Hz"}}) {
         IamfDescriptors other;
         const auto other_bytes = stream(options);
         CHECK(describe_iamf(other_bytes, false, other, diagnostic) == IamfStatus::ok && other.presentations.size() == 1);
@@ -704,7 +703,8 @@ void test_descriptors_and_selection() {
     }
     IamfDescriptors layered;
     CHECK(describe_iamf(stream({.layered_bed = true}), false, layered, diagnostic) == IamfStatus::ok);
-    CHECK(layered.elements[1].layers == 2 && layered.elements[1].channels == 6 && layered.elements[1].loudspeaker_layout == 2u);
+    CHECK(layered.elements[1].layers == 2 && layered.elements[1].channels == 6 && layered.elements[1].loudspeaker_layout == 2u &&
+          layered.elements[1].layer_layouts == (std::vector<std::uint32_t>{1, 2}));
 }
 
 IamfDiagnostic rejection(const Bytes& bytes, IamfReaderConfig config = {}) {
@@ -765,20 +765,19 @@ void test_rejected_input() {
     CHECK(elements.stage == IamfStage::element && elements.status == IamfStatus::resource_limit);
     const auto channels = rejection(good, {.max_channels = 3});
     CHECK(channels.stage == IamfStage::element && channels.status == IamfStatus::resource_limit);
-    // A stereo base layer with a 5.1 enhancement layer: libiamf would decode the
-    // base layer alone for a stereo output, so the element is refused.
-    const auto layered = rejection(stream({.layered_bed = true}));
-    CHECK(layered.stage == IamfStage::element && layered.status == IamfStatus::unsupported &&
-          layered.element_id == bed_element_id && layered.message.find("2 scalable layers") != std::string::npos);
+    // A playback layout that is no IAMF sound system, for a stream with a scalable element.
+    const auto playback = rejection(stream({.layered_bed = true}), {.playback_sound_system = 15});
+    CHECK(playback.stage == IamfStage::obu && playback.status == IamfStatus::unsupported);
 }
 
 // The stream of mixed_presentations(): presentation 1 plain LPCM, 2 to 5 an
 // AAC element, a layered element and two codec configs the profile's limits
 // rule out beside the first, one at 44.1 kHz and one with 960-sample frames
 // (libiamf drops them). The catalogue (iamf_presentation_support) and
-// the reader give the same answer for each: presentation 1 decodes, also when
-// chosen by default, and the others are refused with the catalogue's stage,
-// message and element; an absent ID is not_found.
+// the reader give the same answer for each: presentations 1 and 4 decode, 1
+// also when chosen by default, 4 to its highest layer, and the others are
+// refused with the catalogue's stage, message and element; an absent ID is
+// not_found.
 void test_presentations_are_judged_alone() {
     const auto mixed = mixed_presentations();
     const auto& s = mixed.bytes;
@@ -790,7 +789,7 @@ void test_presentations_are_judged_alone() {
           described.descriptor_bytes == descriptors_end);
     CHECK(!iamf_presentation_support(s) && !iamf_presentation_support(s, {.mix_presentation_id = 1}));
     const std::tuple<unsigned, IamfStage, const char*> refused[]{
-        {2, IamfStage::codec, "codec mp4a"}, {3, IamfStage::codec, "codec config 3 breaks the profile's limits"}, {4, IamfStage::element, "2 scalable"},
+        {2, IamfStage::codec, "codec mp4a"}, {3, IamfStage::codec, "codec config 3 breaks the profile's limits"},
         {5, IamfStage::codec, "codec config 5 breaks the profile's limits"}};
     for (const auto& [id, stage, text] : refused) {
         const auto reason = iamf_presentation_support(s, {.mix_presentation_id = id});
@@ -829,6 +828,23 @@ void test_presentations_are_judged_alone() {
         }
         CHECK(delivered == units);
     }
+    // Presentation 4: element 40 at its 5.1 layer, the transmitted L5/R5,
+    // centre and LFE as sent; the stereo layer alone for a stereo playback.
+    CHECK(!iamf_presentation_support(s, {.mix_presentation_id = 4}));
+    const auto layered = decode(s, 0, {.mix_presentation_id = 4});
+    CHECK(layered.size() == units);
+    for (unsigned u = 0; u < units; ++u) {
+        const auto& e = layered[u].elements.at(0);
+        CHECK(e.element_id == 40 && e.planes.size() == 6);
+        for (unsigned n = 0; n < frame; ++n) {
+            const auto at = std::int64_t(u) * frame + n;
+            CHECK(e.planes[0].samples[n] == tone(4, at) / 32768.0f && e.planes[1].samples[n] == tone(5, at) / 32768.0f);
+            CHECK(e.planes[2].samples[n] == tone(6, at) / 32768.0f && e.planes[3].samples[n] == tone(7, at) / 32768.0f);
+        }
+    }
+    const auto stereo = decode(s, 0, {.mix_presentation_id = 4, .playback_sound_system = 0});
+    CHECK(stereo.size() == units && stereo[0].elements.at(0).planes.size() == 2 &&
+          stereo[1].elements[0].planes[1].samples[7] == tone(3, frame + 7) / 32768.0f);
 }
 
 // The profile's limits on presentations, which libiamf enforces by dropping

@@ -49,9 +49,15 @@ ooa_status new_reader(const ooa_iamf_config* config, std::unique_ptr<ooa_iamf_re
         return OOA_INVALID_ARGUMENT;
     if (in.presentation_id_known && in.struct_size < OOA_END_FIELD(ooa_iamf_config, presentation_id))
         return OOA_ABI_MISMATCH;
+    if (in.playback_sound_system_known > 1)
+        return OOA_INVALID_ARGUMENT;
+    if (in.playback_sound_system_known && in.struct_size < OOA_END_FIELD(ooa_iamf_config, playback_sound_system))
+        return OOA_ABI_MISMATCH;
     ooa::IamfReaderConfig native;
     if (in.presentation_id_known)
         native.mix_presentation_id = in.presentation_id;
+    if (in.playback_sound_system_known)
+        native.playback_sound_system = in.playback_sound_system;
     native.epoch = in.epoch;
     native.start_sample = in.start_sample;
     out = std::make_unique<ooa_iamf_reader>(native);

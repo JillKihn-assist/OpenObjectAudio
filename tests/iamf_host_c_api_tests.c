@@ -194,12 +194,12 @@ static void test_catalogue(const bytes* raw, const bytes* mixed) {
     CHECK(api.iamf_codec(second, 2, &codec) == OOA_OK && codec.sample_rate == 44100);
     CHECK(api.iamf_audio_element(second, 3, &element) == OOA_OK);
     CHECK(element.id == 40 && element.layers == 2 && element.substream_count == 4);
-    /* Only presentation 1 decodes: AAC, two layers, and a 44.1 kHz rate or a second frame size beside the
-       first LPCM config are refused. */
+    /* Presentations 1 and 4 (a stereo layer under a 5.1 layer) decode: AAC, and a 44.1 kHz rate or a
+       second frame size beside the first LPCM config are refused. */
     for (uint32_t p = 0; p < 5; ++p) {
         ooa_iamf_presentation_view presentation = INIT(ooa_iamf_presentation_view);
         CHECK(api.iamf_presentation(second, p, &presentation) == OOA_OK && presentation.id == p + 1);
-        if (p == 0) {
+        if (p == 0 || p == 3) {
             CHECK(presentation.support == OOA_OK);
         } else {
             CHECK(presentation.support < 0 && presentation.support_message && presentation.support_message[0]);
@@ -335,6 +335,52 @@ static void test_sample_entries(const decoded* whole) {
     api.iamf_mp4_release(file);
 }
 
+/* The first frame's element view of a stream read with a config. */
+static void first_element(const bytes* source, const ooa_iamf_config* config, ooa_iamf_element_view* view) {
+    ooa_iamf_reader* reader = NULL;
+    CHECK(api.iamf_reader_create(config, &reader) == OOA_OK && reader);
+    const uint8_t* data = source->data;
+    uint64_t size = source->size;
+    ooa_frame* frame = NULL;
+    while (!frame) {
+        CHECK(size > 0);
+        uint32_t consumed = 0;
+        const uint32_t piece = size > 4096 ? 4096 : (uint32_t)size;
+        const ooa_status s = api.iamf_reader_push(reader, data, piece, &consumed);
+        CHECK(s == OOA_OK || s == OOA_NEED_INPUT || s == OOA_NEED_OUTPUT);
+        data += consumed;
+        size -= consumed;
+        if (api.iamf_reader_receive(reader, &frame) != OOA_OK) frame = NULL;
+    }
+    CHECK(api.iamf_element(frame, 0, view) == OOA_OK);
+    api.frame_release(frame);
+    api.iamf_reader_destroy(reader);
+}
+
+/* A channel element of stereo, 3.1.2, 5.1.2 and 7.1.4 layers: the playback layout of the config, an IAMF
+   sound_system, picks the layer (5.1, which no layer has, the first of more channels), and without one
+   the element gives its highest layer. */
+static void test_scalable_layers(void) {
+    bytes source = load("scalable.iamf");
+    const struct {
+        uint32_t known, system, layout, signals;
+    } cases[] = {{0, 0, 7, 12}, {1, 0, 1, 2}, {1, 11, 8, 6}, {1, 1, 3, 8}, {1, 9, 7, 12}};
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        ooa_iamf_config config = INIT(ooa_iamf_config);
+        config.playback_sound_system_known = cases[i].known;
+        config.playback_sound_system = cases[i].system;
+        ooa_iamf_element_view view = INIT(ooa_iamf_element_view);
+        first_element(&source, &config, &view);
+        CHECK(view.loudspeaker_layout_known && view.loudspeaker_layout == cases[i].layout);
+        CHECK(view.signal_count == cases[i].signals);
+    }
+    ooa_iamf_config bad = INIT(ooa_iamf_config);
+    bad.playback_sound_system_known = 2;
+    ooa_iamf_reader* reader = NULL;
+    CHECK(api.iamf_reader_create(&bad, &reader) == OOA_INVALID_ARGUMENT && !reader);
+    free(source.data);
+}
+
 static void test_plain_tracks(void) {
     bytes source = load("plain.mp4");
     ooa_iamf_mp4* file = open_mp4(&source);
@@ -397,6 +443,7 @@ int main(int argc, char** argv) {
     test_mp4("plain.mp4", 1, 3, &raw, &whole);
     test_mp4("fragmented.mp4", 0, 1, &raw, &whole);
     test_sample_entries(&whole);
+    test_scalable_layers();
     test_plain_tracks();
     test_not_mp4(&raw);
     free_decoded(&whole);

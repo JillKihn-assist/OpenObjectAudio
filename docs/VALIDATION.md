@@ -415,6 +415,10 @@ python3 tools/verify_audio.py tests/corpus/iamf-conformance-verify.json --cli SD
 
 `ooa.iamf_flac` 用固定的 libFLAC 1.5.0 自写码流（每个子流单独编码，耦合对为立体声 FLAC），FLAC 无损，以源信号为参考：mono 16 位 960 样本帧、立体声 16 位 480 样本帧（开头裁 100、末尾裁 77 个样本）、5.1 24 位 1024 样本帧、7.1.4 24 位 480 样本帧，每个样本都等于源样本除以 2^(位深 − 1)，各声道在 liboar 顺序的平面上；逐字节与随机分块、`reset()` 后重放、从第三个时间单元开始解码与整块解码逐样本相同；描述符目录读出采样率与位深。另以 mono 8 kHz、立体声 44.1 kHz（开头裁 41、末尾裁 100 个样本）、5.1 96 kHz 与立体声 192 kHz 的码流逐样本无损解码；STREAMINFO 为 12 kHz（不属 RFC 9639 的常用采样率）时被拒绝。24 位立体声白噪声的 4096 样本帧（每帧约 24 KB，超过 libFLAC 每次读取的 8 KB）逐样本无损；未打 `flac-bounds.patch` 时，本机 MSVC 构建运行这一用例以堆损坏终止，Linux ASan 对 9239 字节的 FLAC 帧报告 `flac_stream_read` 中的堆缓冲区溢出。960 样本的帧配 480 样本的编码配置、立体声 STREAMINFO 下的单声道帧在完成首个单元的那次输入时报告未解码的单元及其起点偏移，耦合子流声明 8 声道的 STREAMINFO 使 libiamf 不配置该 presentation。
 
+### IAMF 可伸缩声道元素
+
+`ooa.iamf_scalable` 以 7.1.4 源按 IAMF 附录 A2 的下混规则逐单元写出立体声、3.1.2、5.1.2、7.1.4 四层的 24 位 LPCM 流，六个单元依次用 dmixp_mode 4、5、6、4、0、1，L2/R2 与 Ltf3/Rtf3 分别带 +3 dB 与 +2 dB 的 output gain。回放布局立体声、3.1.2、5.1.2、7.1.4 各得本层，5.1 得 5.1.2，不设得 7.1.4；每层与按 7.2.2 节本地计算的去混结果相差小于 10⁻⁵，绑定为该布局的具名床，7.1.4 还原源信号（差小于 10⁻⁵）。7.1.4 层的 recon gain 使 Lrs、Rrs、Ltb、Rtb 等于去混结果乘以按 7.2.3 节平滑的增益（差小于 10⁻⁵），5.1.2 层不受影响；mono 基础层下的立体声层由 R2 = 2·Mono − L2 还原。libiamf 2.0.1 的源码对每层都加 output gain、对没有 recon gain 的层也做单位增益平滑，`scalable-layers.patch` 修正这两处；只修正前者时，3.1.2 层的 L3/R3 在每帧开头与去混结果相差 0.0103。`ooa.iamf_host_c_api` 经 `ooa_iamf_config` 的回放布局读出 2、6、8、12 路的层（立体声、3.1.2、5.1 取 5.1.2、7.1.4，不设为 7.1.4），越界的设置值被拒绝。混合 presentation 的素材中，立体声层下加 5.1 层的元素在 `programmes` 中可渲染，CLI 渲染到 2.0 时取立体声层、到 5.1 时取 5.1 层，各声道等于所传声道。
+
 ### IAMF 采样率
 
 `ooa.iamf_reader` 以 16 kHz（16 位）、32 kHz（24 位）、44.1 kHz（16 位）与 96 kHz（32 位）的 LPCM 流验证，每个单元 10 ms：对象与立体声床的 PCM 逐样本等于源信号，帧的起始样本与样本数以该采样率计；位置与输出 mix gain 在 1 kHz 参数时钟上第 3 个刻度处由 STEP 转为线性，边界落在 `floor(3 × 采样率 ÷ 1000)`（48、96、132、288 个样本），位置与增益据此绑定为场景帧；22.05 kHz 的 LPCM 以 `codec` 阶段的 `unsupported` 拒绝。`ooa.iamf_oar_pipeline` 在 16、44.1 与 96 kHz 下把立体声床经 liboar 渲染到立体声，每个样本等于输入乘以 −6 dB 的 mix gain 与该时钟上的输出 mix gain，差值小于 2×10⁻⁶，双耳目标拒绝这些采样率；对象与床的绑定场景经 libear 以同一采样率渲染，与本地逐样本计算的 ADM 位置与增益渲染结果相差小于 10⁻⁶。CLI 测试渲染 44.1 kHz 的立体声床：`tracks` 与 sidecar 报告 44100，WAVE 头为 44.1 kHz，单元起点为 0、441、882。

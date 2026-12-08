@@ -234,7 +234,8 @@ def components() -> list[Component]:
         # libiamf compiled against the OAR prefix above.
         Component("iamf", ["libiamf", "opus", "flac"],
                   ["third_party/iamf/CMakeLists.txt", "third_party/iamf/pinned.json", "third_party/iamf/observer.patch",
-                   "third_party/iamf/flac-bounds.patch", "third_party/iamf/receipt.cmake.in"],
+                   "third_party/iamf/flac-bounds.patch", "third_party/iamf/scalable-layers.patch",
+                   "third_party/iamf/receipt.cmake.in"],
                   cmake_recipe("third_party/iamf", "-DIAMF_ARCHIVE={libiamf}", "-DOPUS_ARCHIVE={opus}",
                                "-DFLAC_ARCHIVE={flac}", "-DOAR_PREFIX={oar_prefix}"),
                   cmake="OOA_IAMF_PREFIX", depends=["oar"]),

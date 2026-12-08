@@ -35,8 +35,11 @@ if(NOT oar_prefix_commit STREQUAL oar_commit)
 endif()
 file(SHA256 "${OAR_PREFIX}/ooa-oar.json" oar_receipt_sha)
 # observer.patch exposes the selected presentation's elements before
-# rendering; flac-bounds.patch keeps libiamf's FLAC wrapper within its buffers.
-set(patches "${CMAKE_CURRENT_SOURCE_DIR}/observer.patch" "${CMAKE_CURRENT_SOURCE_DIR}/flac-bounds.patch")
+# rendering; flac-bounds.patch keeps libiamf's FLAC wrapper within its buffers;
+# scalable-layers.patch applies a scalable layer's output gain only when a
+# higher layer is output and recon gain only to a layer that carries it.
+set(patches "${CMAKE_CURRENT_SOURCE_DIR}/observer.patch" "${CMAKE_CURRENT_SOURCE_DIR}/flac-bounds.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/scalable-layers.patch")
 set(patch_shas "")
 foreach(patch IN LISTS patches)
     get_filename_component(patch_name "${patch}" NAME)

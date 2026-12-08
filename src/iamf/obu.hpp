@@ -123,7 +123,7 @@ DescriptorStep record_descriptor(IamfDescriptors& out, bool& header, const Obu& 
 
 // What the descriptors alone show about decoding a mix presentation: why this
 // library cannot (an unknown ID, a codec it does not decode, a sample rate
-// IAMF does not allow the codec, a multi-layer channel element, more than two sub-mixes, a missing
+// IAMF does not allow the codec, more than two sub-mixes, a missing
 // reference, or a codec config or presentation the IA profile rules drop),
 // or nothing. IamfReader asks it before libiamf configures, which can still
 // drop the presentation; iamf_presentation_support() gives both answers.
