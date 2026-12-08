@@ -695,7 +695,9 @@ void iamf_consume(const IamfRequest &request) {
             if (valid_samples == 0) leading_trim += begin;
             valid_samples += end - begin;
             sample_rate = f->info.sample_rate;
-            next_sample = f->info.start_sample + f->info.sample_count;
+            // A sequence after this one starts where its valid samples end: samples trimmed at the
+            // end take no time on the track (IAMF section 6.2.2).
+            next_sample = f->info.start_sample + end;
             if (!configured) {
                 if (render && rendered_elements && !same_elements(*rendered_elements, reader->elements()))
                     fail({IamfStage::element, IamfStatus::unsupported, f->source_byte_offset, {}, 0,
