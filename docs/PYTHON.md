@@ -1,6 +1,6 @@
 # Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线基础声道解码，只依赖 Python 3.9+ 标准库的 `ctypes`。SDK 安装时把它放在 `share/OpenObjectAudio/python/ooa`，CMake 包以 `OpenObjectAudio_PYTHON_DIR` 给出该目录。范围是基础音频解码会话、ADM/BW64 读取与 IAMF 解码及 OAR 渲染；通用场景渲染、播放设备与异步服务不在此封装中。
+`python/ooa` 通过版本化 C 函数表提供离线基础声道解码，只依赖 Python 3.9+ 标准库的 `ctypes`。SDK 安装时把它放在 `share/OpenObjectAudio/python/ooa`，CMake 包以 `OpenObjectAudio_PYTHON_DIR` 给出该目录。范围是 E-AC-3 基础与完整场景解码、ADM/BW64 读取、IAMF 解码、场景检查，以及通用场景、原生 OAMD 与 OAR 渲染；播放设备与异步服务不在此封装中。
 
 ```python
 import sys
@@ -94,10 +94,24 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 
 `ooa.iamf.catalogue(library, data, at_end=True)`（ABI 1.5）在解码前列出描述符：两个 profile、描述符字节数、编码配置（`codec_id`、本库能否解码、LPCM 采样率与位深）、音频元素与各 mix presentation（标签、sub-mix 的元素与布局，以及该 presentation 的读取器能否配置：`supported` 与不能时的 `support` 诊断）。字节停在描述符内部且 `at_end` 为假时返回 `None`。
 
+## 场景与渲染
+
+`library.decoder(intent=…, native=False)` 的 `intent` 选择解码目标：`"base"`（缺省）交付基础声道的 `Frame`，`"scene"` 解码完整场景（JOC 对象及其 OAMD 元数据），`"inspect"` 只解析元数据；后两者交付 `ooa.scene.SceneFrame`。`StreamConfig.profile` 给出这些帧需要的渲染 profile（0 为通用场景，1 为原生 OAMD）。
+
+`SceneFrame` 可直接检查：`elements` 列出床（每路扬声器身份、侧环绕对）、对象、ADM DirectSpeakers 与原生 OAMD 床／ISF／动态对象，后者带 `native_slot`（床实例与角色、ISF 格式、环与序号、动态序号、LFE 旁路与 JOC 行）；`updates` 列出运动：类型、激活方式、整数与精确端点、首末位置与增益，OAMD 更新另有来源序号与斜坡长度；`sources` 列出 OAMD 来源：所在访问单元、字节与位偏移、生效样本与覆盖终点、对象与动态对象数、LFE、ISF 格式、原始负载与按位置记录的问题。
+
+`library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False)` 创建 `ooa.render.Renderer`：`profile="scene"` 为通用场景渲染器（需要 `scene_render`），`"oamd"` 为原生 OAMD 渲染器（需要 `oamd_render`，`native_profile` 可选 `s420-s448-v2`、`ooa-room-v1`、`ooa-isf-reference-v1`）。`layout` 取 `2.0`、`5.1`、`5.1.2`、`5.1.2-top-front`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`9.1.6`，`speakers` 给出输出顺序。`process(frame)` 返回 Python 自有的 `RenderedBlock`（另记实际执行的原生算法）；`reset(epoch)` 清空历史并接受该 epoch 的帧；`drain()` 结束输入，这两种渲染器没有尾部，返回 `None`。
+
+**复制与持有**：
+- 复制（缺省）：解码会话、`AdmReader.read()` 与 `IamfFrame.copy()` 交付的 `Frame`、`SceneFrame`、`IamfNative` 以及渲染得到的 `RenderedBlock` 都是 Python 对象，与库、会话、读取器和渲染器的寿命无关。`Renderer.process()` 接受 `SceneFrame` 时先经 `frame_create` 在库内重建原生帧（床、物理与 ADM polar 对象、ADM DirectSpeakers；原生 OAMD 元素不能重建，需要原生帧），渲染后即释放。
+- 持有：`native=True` 的解码会话、`AdmReader.read_native()` 与 `IamfReader` 交付 `ooa.scene.NativeFrame`，各持有一个库内帧引用，直到 `release()`、离开 `with` 或被回收；渲染器直接消费它们，不再复制 PCM。释放之后再用会抛出 `ClosedError`，此前得到的副本不受影响。
+
+重建 `SceneFrame` 时，每个 `signal_ids` 条目对应同一索引的一个 float32 `array('f')`，帧取每个平面的前 `sample_count` 个样本。无活动信号的帧可用两组空序列表示，帧时长仍由 `sample_count` 给出。存储类型错误会抛出 `TypeError`，平面数量不符或样本不足会抛出 `ValueError`。
+
 ## sanitizer 构建
 
 加载 ASan 构建的 libooa 时，Python 进程需要在启动时载入 sanitizer 运行时。Linux 上用 `LD_PRELOAD` 依次载入 libooa 依赖的 `libasan` 与 `libstdc++`；后者让 ASan 能解析 C++ 异常拦截，libooa 在部分路径内部抛出并捕获异常。宿主解释器自身的分配不计入泄漏检测。安装测试中的 `preload_sanitizer` 演示了这一步。
 
 ## 测试
 
-[安装消费工程](../tests/installed/README.md)中的 `ooa.installed_python` 使用安装后的库、包和 CLI 运行 `tests/python_wrapper_tests.py`：函数表与能力（核心 SDK 中验证 `CapabilityError`）；`from ooa import *` 导出文档中使用的名称；`c_api_mono.ac3`、`coupled_core.ac3` 的 PCM 与 CLI 逐位一致，1、7、4096 字节分块与整块相同；节目 0、1、7 的选择与 CLI 一致且互不相同；16 个具名信号的身份与顺序；缺席节目与超范围节目的错误；超出 C 类型的整数被拒绝；配置变化的 epoch 与各段 PCM，以及从 `2⁶⁴−1` 回绕到 `0`；200 次 decode/reset 后不残留旧配置；手动 push/receive、END 重复、reset 重放；重复 close、关闭后使用、异常退出、截断输入，以及示例程序的输出。完整 SDK 通过 `OOA_TEST_FIXTURE` 使用构建树的 `ooa_cli_fixture` 生成多节目输入。给出 `OOA_ADM_FIXTURE_DIR`（`ooa_adm_c_api_fixture` 写入的目录）时另测 ADM 读取：节目、长度、TrackUID、CHNA 行与对象路径；PCM 与 DirectSpeakers 字段；运动的精确分数时刻；seek、position、关闭后的帧与元数据；路径、bytes、memoryview 与文件对象读出相同的帧，文件对象不被关闭；节目缺席、XML 损坏与文件读取异常的诊断。
+[安装消费工程](../tests/installed/README.md)中的 `ooa.installed_python` 使用安装后的库、包和 CLI 运行 `tests/python_wrapper_tests.py`：函数表与能力（核心 SDK 中验证 `CapabilityError`）；`from ooa import *` 导出文档中使用的名称；`c_api_mono.ac3`、`coupled_core.ac3` 的 PCM 与 CLI 逐位一致，1、7、4096 字节分块与整块相同；节目 0、1、7 的选择与 CLI 一致且互不相同；16 个具名信号的身份与顺序；缺席节目与超范围节目的错误；超出 C 类型的整数被拒绝；配置变化的 epoch 与各段 PCM，以及从 `2⁶⁴−1` 回绕到 `0`；200 次 decode/reset 后不残留旧配置；手动 push/receive、END 重复、reset 重放；重复 close、关闭后使用、异常退出、截断输入，以及示例程序的输出。完整 SDK 通过 `OOA_TEST_FIXTURE` 使用构建树的 `ooa_cli_fixture` 生成多节目输入。完整场景用 `c_api_room.ec3` 检验：`inspect` 意图的元素、更新与来源和 CLI `inspect` 逐帧相同，原生 OAMD 渲染（缺省与 `ooa-room-v1`）的 5.1.4 输出与 CLI `render` 写出的 WAVE 逐位相同。给出 `OOA_ADM_FIXTURE_DIR`（`ooa_adm_c_api_fixture` 写入的目录）时另测 ADM 读取：节目、长度、TrackUID、CHNA 行与对象路径；PCM 与 DirectSpeakers 字段；运动的精确分数时刻；seek、position、关闭后的帧与元数据；路径、bytes、memoryview 与文件对象读出相同的帧，文件对象不被关闭；节目缺席、XML 损坏与文件读取异常的诊断；同一 ADM 帧的 Python 副本（经 `frame_create` 重建）与原生帧渲染结果逐位相同，高度床各扬声器只在自己的输出声道出现，渲染器 epoch 不符时拒绝、reset 后恢复。

@@ -7,6 +7,7 @@ inputs. PCM references come from the installed `ooa` CLI when the SDK has one.
 """
 import argparse
 import array
+from dataclasses import replace
 from fractions import Fraction
 import gc
 import io
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import weakref
 
 TESTS = Path(__file__).resolve().parent
@@ -474,6 +476,165 @@ class AdmReaderTests(unittest.TestCase):
             self.library.adm_reader(adm_fixtures / "programmes.wav", programme=1001)
 
 
+class SceneTests(unittest.TestCase):
+    """Complete-scene decoding, scene inspection and rendering through ooa.render."""
+
+    def setUp(self):
+        self.library = ooa.Library(library_path)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        self.room = TESTS / "c_api_room.ec3"
+
+    def require(self, *features):
+        available = self.library.capabilities()
+        missing = [f for f in features if not available[f]]
+        if missing:
+            self.skipTest(f"this SDK lacks {', '.join(missing)}")
+
+    def test_python_pcm_rejects_invalid_planes_before_frame_create(self):
+        frame = ooa.scene.SceneFrame(5, 48000, 0, 4, (None, None), (11, 12),
+                                     (array.array("f", [0.5] * 4), array.array("f", [-0.25] * 4)))
+        # A copied SceneFrame is frozen, but callers can still resize its PCM.
+        short = replace(frame, planes=(frame.plane(11), frame.plane(12)[:]))
+        short.plane(12).pop()
+        cases = (
+            ("short plane", short, ValueError),
+            ("missing signal ID", replace(frame, signal_ids=(11,)), ValueError),
+            ("missing plane", replace(frame, planes=(frame.plane(11),)), ValueError),
+            ("integer PCM", replace(frame, planes=(array.array("I", [0] * 4), frame.plane(12))), TypeError),
+            ("double PCM", replace(frame, planes=(array.array("d", [0] * 4), frame.plane(12))), TypeError),
+            ("sample count overflow", replace(frame, sample_count=2 ** 32 + 4), ValueError),
+            ("signal ID overflow", replace(frame, signal_ids=(2 ** 64 + 11, 12)), ValueError),
+        )
+        for label, bad_frame, error in cases:
+            with self.subTest(label=label):
+                with patch.object(self.library, "call_typed", side_effect=AssertionError("called into libooa")) as call:
+                    with self.assertRaises(error):
+                        ooa.render.create_native(self.library, bad_frame)
+                    call.assert_not_called()
+
+    def test_python_pcm_round_trips_and_renders(self):
+        left = array.array("f", [0.5, -0.25, 0.125, 0.0])
+        right = array.array("f", [0.0, 0.25, -0.5, 0.125])
+        bed = ooa.scene.Element(19, "direct_speakers", (11, 12),
+                                (ooa.Speaker(0, "front_left", 0, None),
+                                 ooa.Speaker(1, "front_right", 0, None)))
+        frame = ooa.scene.SceneFrame(5, 48000, 12, 4, (1, 3), (11, 12), (left, right), (bed,))
+        gap = replace(frame, start_sample=16, codec_valid=(None, None), signal_ids=(), planes=(), elements=())
+        expected = tuple(plane.tobytes() for plane in frame.planes)
+        with ooa.render.create_native(self.library, frame) as native:
+            left[0] = 1.0
+            copy = native.copy()
+        left[0] = 0.5
+        self.assertEqual((copy.epoch, copy.sample_rate, copy.start_sample, copy.sample_count, copy.codec_valid),
+                         (5, 48000, 12, 4, (1, 3)))
+        self.assertEqual(copy.signal_ids, frame.signal_ids)
+        self.assertEqual(tuple(plane.tobytes() for plane in copy.planes), expected)
+        with ooa.render.create_native(self.library, gap) as native:
+            self.assertEqual(native.copy(), gap)
+        if self.library.capabilities()["scene_render"]:
+            left.append(-0.75)  # The frame declares only the first four samples.
+            with self.library.renderer("2.0", sample_rate=48000, epoch=5) as renderer:
+                block = renderer.process(frame)
+                silent = renderer.process(gap)
+            self.assertEqual((block.start_sample, block.codec_valid), (12, (1, 3)))
+            self.assertEqual(tuple(plane.tobytes() for plane in block.planes), expected)
+            self.assertEqual((silent.start_sample, silent.sample_count), (16, 4))
+            self.assertEqual(silent.planes, (array.array("f", [0] * 4),) * 2)
+
+    def test_inspect_lists_objects_beds_motions_and_sources_as_the_cli_does(self):
+        self.require("decode", "joc")
+        if cli is None:
+            self.skipTest("the SDK has no ooa CLI")
+        with self.library.decoder(intent="inspect") as decoder:
+            frames = [e for e in decoder.decode(ooa.read_chunks(self.room)) if isinstance(e, ooa.scene.SceneFrame)]
+        rows = [json.loads(line) for line in subprocess.check_output([cli, "inspect", self.room]).splitlines()]
+        rows = [r for r in rows if r["type"] == "frame"]
+        self.assertEqual(len(frames), len(rows))
+        for frame, row in zip(frames, rows):
+            self.assertEqual(frame.start_sample, row["start_sample"])
+            self.assertEqual([(e.id, ooa.scene.ELEMENT_KINDS.index(e.kind), list(e.signal_ids)) for e in frame.elements],
+                             [(e["id"], e["kind"], e["signals"]) for e in row["elements"]])
+            self.assertEqual([(u.element_id, ooa.scene.UPDATE_KINDS.index(u.kind), u.begin_sample) for u in frame.updates],
+                             [(u["element_id"], u["kind"], u["begin_sample"]) for u in row["updates"]])
+            self.assertEqual([(s.access_unit, s.source_byte_offset, s.object_count) for s in frame.sources],
+                             [(s["au"], s["source_byte"], s["object_count"]) for s in row["sources"]])
+        # Native slots belong to the OAMD element kinds alone, ramps to OAMD updates.
+        self.assertTrue(all((e.native_slot is not None) == e.kind.startswith("oamd_")
+                            for f in frames for e in f.elements))
+        self.assertTrue(all((u.ramp_samples is not None) == (u.kind == "oamd_native")
+                            for f in frames for u in f.updates))
+
+    def test_native_rendering_matches_the_cli(self):
+        self.require("decode", "joc", "oamd_render")
+        if cli is None:
+            self.skipTest("the SDK has no ooa CLI")
+        for native_profile in (None, "ooa-room-v1"):
+            with self.subTest(native_profile=native_profile):
+                planes, renderer = None, None
+                with self.library.decoder(intent="scene", native=True) as decoder:
+                    for event in decoder.decode(ooa.read_chunks(self.room)):
+                        if isinstance(event, ooa.StreamConfig):
+                            self.assertEqual(event.profile, 1)
+                            self.assertIsNone(renderer)  # One configuration in this stream.
+                            renderer = self.library.renderer("5.1.4", sample_rate=event.sample_rate,
+                                                             epoch=event.epoch, profile="oamd",
+                                                             native_profile=native_profile)
+                            continue
+                        with event:
+                            block = renderer.process(event)
+                        planes = planes or [array.array("f") for _ in block.planes]
+                        for target, plane in zip(planes, block.planes):
+                            target.extend(plane)
+                        self.assertEqual(block.native_profile, 2 if native_profile else 1)
+                self.assertIsNone(renderer.drain())
+                speakers = [s.name for s in renderer.speakers]
+                renderer.close()
+                out = self.work / f"room-{native_profile}.wav"
+                args = ["--native-profile", native_profile] if native_profile else []
+                subprocess.run([cli, "render", self.room, "--target", "5.1.4", *args, "-o", out], check=True,
+                               capture_output=True)
+                rows = [json.loads(line) for line in Path(str(out) + ".jsonl").read_text().splitlines()]
+                segment, = [r for r in rows if r["type"] == "segment"]
+                self.assertEqual(speakers, [s["name"] for s in segment["speakers"]])
+                self.assertEqual([p.tobytes() for p in planes], [p.tobytes() for p in wav_planes(out)])
+
+    def test_scene_rendering_of_copies_and_native_frames(self):
+        self.require("scene_render", "adm_read")
+        if adm_fixtures is None:
+            self.skipTest("ADM files need --adm-fixtures")
+        # A Python-owned copy is recreated through frame_create; it renders as the native frame does.
+        with self.library.adm_reader(adm_fixtures / "programmes.wav", epoch=5) as copies, \
+                self.library.adm_reader(adm_fixtures / "programmes.wav", epoch=5) as natives, \
+                self.library.renderer("2.0", sample_rate=48000, epoch=5) as from_copy, \
+                self.library.renderer("2.0", sample_rate=48000, epoch=5) as from_native:
+            count = 0
+            for frame in copies:
+                with natives.read_native() as native:
+                    a, b = from_copy.process(frame), from_native.process(native)
+                self.assertEqual((a.start_sample, [p.tobytes() for p in a.planes]),
+                                 (b.start_sample, [p.tobytes() for p in b.planes]))
+                count += 1
+            self.assertIsNone(natives.read_native())
+            self.assertGreater(count, 1)
+            self.assertEqual([s.name for s in from_copy.speakers], ["front_left", "front_right"])
+        # Each labelled loudspeaker of the height bed plays on its own output channel.
+        with self.library.adm_reader(adm_fixtures / "height-bed.wav", epoch=2) as reader:
+            frame, = list(reader)
+        with self.library.renderer("7.1.2", sample_rate=48000, epoch=2) as renderer:
+            block = renderer.process(frame)
+            self.assertEqual([list(p) for p in block.planes], [[(c + 1) / 32, -(c + 1) / 32] for c in range(10)])
+            with self.assertRaises(ooa.Error):  # The renderer's epoch differs from the frame's.
+                renderer.reset(3)
+                renderer.process(frame)
+            renderer.reset(2)
+            self.assertEqual(renderer.process(frame).planes, block.planes)
+        self.assertEqual([list(p) for p in frame.planes][0], [1024 / 32768, -1024 / 32768])  # The copy is intact.
+        with self.assertRaises(ValueError):
+            self.library.renderer("3.0", sample_rate=48000)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", type=Path, required=True, help="installed libooa")
@@ -489,6 +650,8 @@ if __name__ == "__main__":
         expected_features = set() if args.expect_features == "none" else set(args.expect_features.split(","))
     sys.path.insert(0, str(python_dir))
     import ooa  # noqa: E402  (the installed copy)
+    import ooa.render  # noqa: E402
+    import ooa.scene  # noqa: E402
     installed_cli = python_dir.parents[2] / "bin" / ("ooa.exe" if os.name == "nt" else "ooa")
     cli = installed_cli if installed_cli.is_file() else None
     unittest.main(argv=[sys.argv[0], *rest])
