@@ -16,11 +16,11 @@ cmake --build build/oar-deps --parallel
 cmake --install build/oar-deps
 ```
 
-PFFFT 没有发布归档。其材料由固定提交生成：
+从 GitHub 镜像获取 PFFFT 的固定提交并生成构建归档，按 `pinned.json` 中的 `archive_sha256` 校验。[Bitbucket 上游](https://bitbucket.org/jpommier/pffft) · [GitHub 镜像](https://github.com/bungee-audio-stretch/pffft)
 
 ```sh
 git init pffft && cd pffft
-git fetch --depth 1 https://bitbucket.org/jpommier/pffft.git 0aec0327a6912e1a0ec5326eef737c2ce19bc836
+git fetch --depth 1 https://github.com/bungee-audio-stretch/pffft.git 0aec0327a6912e1a0ec5326eef737c2ce19bc836
 git -c core.autocrlf=false -c core.eol=lf archive --format=tar \
   --prefix=pffft-0aec0327a6912e1a0ec5326eef737c2ce19bc836/ \
   0aec0327a6912e1a0ec5326eef737c2ce19bc836 > pffft-0aec032.tar
