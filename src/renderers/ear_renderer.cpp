@@ -8,6 +8,7 @@
 #include <ear/gain_calculators.hpp>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -43,6 +44,8 @@ std::string_view ear_label(SpeakerRole role) noexcept {
     case top_side_right: return "U-090";
     case top_rear_left: return "U+110";
     case top_rear_right: return "U-110";
+    case wide_left: return "M+060";
+    case wide_right: return "M-060";
     default: return {};
     }
 }
@@ -54,24 +57,57 @@ struct PannerLayout {
     std::vector<std::size_t> target_indices;
 };
 
+// A target is matched to a BS.2051 layout, or to a base layout extended with
+// channels of 9+10+3, by speaker identity. The labels of top front and top
+// rear speakers depend on the layout: System D names them U±030 and U±110,
+// System J (4+7+0, the 7.1.4 geometry) U±045 and U±135, whose ranges include
+// the ±30 and ±135 degree positions of the 7.1.4 and 9.1.6 targets.
+struct PannerProfile {
+    const char* name;
+    const char* base;
+    std::array<const char*, 4> upper; // Channels taken from 9+10+3; null entries end the list.
+    bool system_j_tops;
+};
+
+std::string_view profile_label(const PannerProfile& profile, SpeakerRole role) noexcept {
+    if (profile.system_j_tops) {
+        switch (role) {
+        case SpeakerRole::top_front_left: return "U+045";
+        case SpeakerRole::top_front_right: return "U-045";
+        case SpeakerRole::top_rear_left: return "U+135";
+        case SpeakerRole::top_rear_right: return "U-135";
+        default: break;
+        }
+    }
+    return ear_label(role);
+}
+
 std::optional<PannerLayout> panner_layout(const SpeakerLayout& target) {
-    struct Profile { const char* base; const char* with_top_sides; };
-    constexpr Profile profiles[] = {{"0+2+0", nullptr}, {"0+5+0", nullptr}, {"2+5+0", nullptr},
-                                    {"0+7+0", nullptr}, {"4+5+0", nullptr},
-                                    {"0+5+0", "ooa-512-side"}, {"0+7+0", "ooa-712-side"}};
+    static const PannerProfile profiles[] = {
+        {"0+2+0", "0+2+0", {}, false},
+        {"0+5+0", "0+5+0", {}, false},
+        {"2+5+0", "2+5+0", {}, false},
+        {"0+7+0", "0+7+0", {}, false},
+        {"4+5+0", "4+5+0", {}, false},
+        {"ooa-512-side", "0+5+0", {"U+090", "U-090"}, false},
+        {"ooa-712-side", "0+7+0", {"U+090", "U-090"}, false},
+        {"4+7+0", "4+7+0", {}, true},
+        // 9.1.6: 7.1.4 with front wide and top side pairs at M±060 and U±090.
+        {"ooa-916", "4+7+0", {"M+060", "M-060", "U+090", "U-090"}, true},
+    };
     for (const auto& profile : profiles) {
         auto layout = ear::getLayout(profile.base);
-        if (profile.with_top_sides) {
+        if (profile.upper[0]) {
             auto upper = ear::getLayout("9+10+3");
-            layout.name(profile.with_top_sides);
-            layout.channels().push_back(upper.channelWithName("U+090"));
-            layout.channels().push_back(upper.channelWithName("U-090"));
+            layout.name(profile.name);
+            for (const auto* name : profile.upper)
+                if (name) layout.channels().push_back(upper.channelWithName(name));
         }
         if (layout.channels().size() != target.size()) continue;
         std::vector<std::size_t> indices;
         for (auto& channel : layout.channels()) {
             auto found = std::find_if(target.begin(), target.end(), [&](const Speaker& speaker) {
-                return ear_label(speaker.role) == channel.name();
+                return profile_label(profile, speaker.role) == channel.name();
             });
             if (found == target.end()) break;
             indices.push_back(static_cast<std::size_t>(found - target.begin()));

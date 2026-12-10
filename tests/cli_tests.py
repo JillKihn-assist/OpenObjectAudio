@@ -1910,6 +1910,19 @@ class AdmFileTests(unittest.TestCase):
         # Each labelled source channel plays on its own speaker, and only there.
         self.assertEqual(wave_planes(output), [[(c + 1) / 32, -(c + 1) / 32] for c in range(10)])
         self.assertEqual(rows[-1]["exported_samples"], 2)
+        # On 9.1.6 the same bed keeps every speaker: U+090/U-090 are its top sides.
+        wide = self.work / "bed-916.wav"
+        self.run_cli("render", self.work / "height-bed.wav", "--target", "9.1.6", "-o", wide)
+        segment, = [json.loads(line) for line in Path(str(wide) + ".jsonl").read_text().splitlines()
+                    if json.loads(line)["type"] == "segment"]
+        names = [s["name"] for s in segment["speakers"]]
+        self.assertEqual(len(names), 16)
+        order = ["front_left", "front_right", "centre", "lfe", "side_left", "side_right", "rear_left", "rear_right",
+                 "top_side_left", "top_side_right"]
+        planes = wave_planes(wide)
+        for c, name in enumerate(names):
+            k = order.index(name) if name in order else None
+            self.assertEqual(planes[c], [(k + 1) / 32, -(k + 1) / 32] if k is not None else [0, 0], name)
         # A programme shorter than its PCM exports its declared length.
         stereo = self.work / "point.wav"
         self.run_cli("render", self.work / "programmes.wav", "--programme", "APR_1002", "--target", "2.0", "-o", stereo)
@@ -1938,10 +1951,7 @@ class AdmFileTests(unittest.TestCase):
             catalogue_error = self.diagnostic(self.run_cli(command, broken, code=1))
             self.assertEqual({k: v for k, v in catalogue_error.items() if k != "operation"},
                              {k: v for k, v in diagnostic.items() if k != "operation"})
-        if self.renders:
-            # 7.1.4 is beyond the scene renderer's DirectSpeakers targets.
-            self.run_cli("render", self.work / "height-bed.wav", "--target", "7.1.4", "-o", output, code=1)
-        else:
+        if not self.renders:
             self.assertIn(b"scene renderer", self.run_cli("render", self.work / "height-bed.wav", "--target", "2.0",
                                                           "-o", output, code=1).stderr)
         self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())

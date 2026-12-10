@@ -795,7 +795,11 @@ static void test_motion(void) {
                 outputs[i] = storage[i];
             b.channel_count = 12;
             b.planes = outputs;
-            CHECK(api.renderer_process(r, f, &b, &result) == OOA_UNSUPPORTED && !result.output_frames);
+            /* Endpoints at +-30 degrees play on the front pair alone, as in stereo. */
+            CHECK(api.renderer_process(r, f, &b, &result) == OOA_OK && result.output_frames == 4);
+            for (uint32_t i = 0; i < 12; ++i)
+                for (uint32_t n = 0; n < 4; ++n)
+                    CHECK(fabsf(storage[i][n] - (i == 0 ? l[n] : i == 1 ? rr[n] : 0)) <= 1e-6f);
             api.renderer_destroy(r);
         }
     }

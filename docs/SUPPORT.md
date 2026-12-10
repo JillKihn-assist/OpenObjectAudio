@@ -45,7 +45,7 @@ ADM DirectSpeakers 连续增益自动化、Cartesian、活动 extent/diffuse/div
 
 原生 C/C++ 目标布局为 stereo、5.1、7.1、5.1.2 顶侧、5.1.4、7.1.2 顶侧、7.1.4、9.1.6，分别产生 2、6、8、8、10、10、12、16 个独立 PCM 平面，支持同一布局的通道顺序置换。7.1.4 使用侧环绕、后环绕、顶前和顶后各一对，具体顺序与几何见[原生渲染合同](rendering-oamd.md#714-目标)。9.1.6 在 7.1.4 之外增加前宽与顶侧两对，扬声器与声像器坐标取自 S448 的 22.2 配置（表 A.9），床、动态点与 LFE 可渲染，ISF 因没有对应矩阵返回 `missing_isf_matrix`，见 [9.1.6 目标](rendering-oamd.md#916-目标)。CLI 提供同样的 8 个目标，见[文件工具](HOST_API.md#cli)。
 
-自定义扬声器阵列需要独立的几何和分配规则。通用场景 renderer 的具名床可按身份直送到上述 12 路与 16 路目标。ADM 点对象与 ADM DirectSpeakers 的 7.1.4、9.1.6 输入分别诊断为 `unsupported_object_layout` 与 `unsupported_adm_direct_speaker`。详见[通用渲染合同](rendering.md)。
+自定义扬声器阵列需要独立的几何和分配规则。通用场景 renderer 的具名床可按身份直送到上述 12 路与 16 路目标。点对象与 ADM DirectSpeakers 在 7.1.4 上按 BS.2051 System J（4+7+0）渲染，顶前、顶后取 U±045、U±135 并用实际的 ±30°、±135° 位置；9.1.6 在此之上加入 22.2（9+10+3）的 M±060 与 U±090。两者的点对象增益与 DirectSpeakers 降混同 Python EAR 一致，见[通用渲染合同](rendering.md#714-与-916-目标)。
 
 ## 构建与宿主
 
