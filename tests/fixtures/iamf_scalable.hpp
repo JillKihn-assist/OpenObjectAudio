@@ -157,6 +157,73 @@ inline Stream chain(const Options& o) {
     return s;
 }
 
+using SourcePlanes = std::array<std::vector<double>, channel_count>;
+
+struct SelectionStream {
+    Bytes bytes;
+    std::vector<SourcePlanes> source;
+};
+
+enum class SelectionSignal { side_rear, height };
+
+// Each source is silent in both lower layers. With dmixp_mode 0, the side
+// and rear pairs cancel in 5.1.4. The 7.1 layer discards the four top channels.
+inline SelectionStream selection_stream(SelectionSignal signal, bool include_highest = true) {
+    using namespace iamf_fixture;
+    const bool side_rear = signal == SelectionSignal::side_rear;
+    SelectionStream s;
+    append(s.bytes, ia_sequence_header());
+    append(s.bytes, lpcm_codec_config(1, frame, 24));
+    std::vector<ChannelLayer> layers{{1, 1, 1}, side_rear ? ChannelLayer{4, 5, 3} : ChannelLayer{5, 4, 2}};
+    std::vector<unsigned> substreams{0, 1, 2, 3, 4};
+    if (side_rear) substreams.push_back(5);
+    if (include_highest) {
+        layers.push_back(side_rear ? ChannelLayer{7, 1, 1} : ChannelLayer{7, 2, 2});
+        if (!side_rear) substreams.push_back(5);
+        substreams.push_back(6);
+    }
+    append(s.bytes, layered_channel_element(element_id, 1, substreams, layers,
+                                          ScalableParameters{demixing_id, 48000, frame, 0, 0, {}}));
+    append(s.bytes, mix_presentation_obu(100, 48000, {{element_id, 30, 0, {}, {}}}, 31));
+    const std::vector<double> zero(frame);
+    for (unsigned k = 0; k < 3; ++k) {
+        auto& source = s.source.emplace_back();
+        for (auto& plane : source) plane.resize(frame);
+        if (include_highest) {
+            for (unsigned n = 0; n < frame; ++n) {
+                const auto t = std::int64_t(k) * frame + n;
+                if (side_rear) {
+                    source[Lss][n] = carried(source_sample(Lss, t));
+                    source[Rss][n] = carried(source_sample(Rss, t));
+                    source[Lrs][n] = -source[Lss][n];
+                    source[Rrs][n] = -source[Rss][n];
+                } else {
+                    for (const auto c : {Ltf, Rtf, Ltb, Rtb}) source[c][n] = carried(source_sample(c, t));
+                }
+            }
+        }
+        append(s.bytes, obu(temporal_delimiter, {}));
+        append(s.bytes, demixing_block(demixing_id, 0));
+        append(s.bytes, pcm24(0, {&zero, &zero}));
+        append(s.bytes, pcm24(1, {&zero, &zero}));
+        append(s.bytes, pcm24(2, {&zero, &zero}));
+        if (side_rear) {
+            append(s.bytes, pcm24(3, {&zero, &zero}));
+            append(s.bytes, pcm24(4, {&zero}));
+            append(s.bytes, pcm24(5, {&zero}));
+            if (include_highest) append(s.bytes, pcm24(6, {&source[Lss], &source[Rss]}));
+        } else {
+            append(s.bytes, pcm24(3, {&zero}));
+            append(s.bytes, pcm24(4, {&zero}));
+            if (include_highest) {
+                append(s.bytes, pcm24(5, {&source[Ltf], &source[Rtf]}));
+                append(s.bytes, pcm24(6, {&source[Ltb], &source[Rtb]}));
+            }
+        }
+    }
+    return s;
+}
+
 // A mono base layer (Mono = (L2 + R2) / 2, section A2.2) under a stereo layer
 // that adds L2 (section 3.6.2): substream 0 the mono, substream 1 L2. In each
 // unit `l2` and `mono` hold what the decoder receives.

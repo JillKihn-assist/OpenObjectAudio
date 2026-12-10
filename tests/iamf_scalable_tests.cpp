@@ -92,9 +92,14 @@ std::vector<std::vector<double>> demix(const sc::Unit& u, unsigned layer, double
 double largest_difference(const IamfElementFrame& e, const std::vector<std::vector<double>>& expected) {
     CHECK(e.planes.size() == expected.size());
     double largest = 0;
-    for (std::size_t c = 0; c < expected.size(); ++c)
-        for (unsigned n = 0; n < sc::frame; ++n)
-            largest = std::max(largest, std::abs(double(e.planes[c].samples[n]) - expected[c][n]));
+    for (std::size_t c = 0; c < expected.size(); ++c) {
+        CHECK(e.planes[c].samples.size() == sc::frame);
+        for (unsigned n = 0; n < sc::frame; ++n) {
+            const double difference = std::abs(double(e.planes[c].samples[n]) - expected[c][n]);
+            CHECK(std::isfinite(difference));
+            largest = std::max(largest, difference);
+        }
+    }
     return largest;
 }
 
@@ -108,7 +113,7 @@ std::vector<SpeakerRole> roles(const IamfFrame& f) {
 // Units with dmixp_mode 4, 5, 6, 4, 0 and 1 (w_idx 1, 2, 3, 4, 3, 2), +3 dB
 // of output gain on L2/R2 and +2 dB on Ltf3/Rtf3. The playback layout picks
 // the layer (section 7.2): stereo, 3.1.2, 5.1.2 and 7.1.4 give their own
-// layer; 5.1, which no layer has, the first layer of more channels, 5.1.2;
+// layer; 5.1, which no layer has, the first covering layer, 5.1.2;
 // without a playback layout the highest. Each layer equals the de-mixer
 // computed here, binds as the named bed of its layout, and the highest
 // layer gives back the source.
@@ -153,6 +158,67 @@ void each_layer_for_its_playback_layout() {
     if (status == IamfStatus::ok || status == IamfStatus::need_input) status = reader.finish();
     CHECK(status == IamfStatus::unsupported &&
           reader.diagnostic().message == "playback sound_system 15 is not an IAMF sound system");
+}
+
+void layer_selection_uses_layout_components() {
+    const auto side_rear = sc::selection_stream(sc::SelectionSignal::side_rear);
+    const auto height = sc::selection_stream(sc::SelectionSignal::height);
+    const auto without_714 = sc::selection_stream(sc::SelectionSignal::side_rear, false);
+    for (const auto* s : {&side_rear, &height, &without_714}) CHECK(!iamf_presentation_support(s->bytes));
+
+    using enum SpeakerRole;
+    const std::vector<SpeakerRole> stereo{front_left, front_right};
+    const std::vector<SpeakerRole> l514{front_left, front_right, centre, lfe, surround_left, surround_right,
+                                        top_front_left, top_front_right, top_rear_left, top_rear_right};
+    const std::vector<SpeakerRole> l714{front_left, front_right, centre, lfe, side_left, side_right, rear_left,
+                                        rear_right, top_front_left, top_front_right, top_rear_left, top_rear_right};
+    struct Case {
+        const sc::SelectionStream* stream;
+        std::uint32_t playback, layout;
+        const std::vector<SpeakerRole>* roles;
+    };
+    const Case cases[]{
+        {&side_rear, 8, 7, &l714},    // 5.1.4 lacks the two additional horizontal channels of 7.1.
+        {&height, 11, 7, &l714},     // 7.1 lacks the height channels of 3.1.2.
+        {&side_rear, 4, 7, &l714},   // System E requires a bottom channel, so use highest.
+        {&side_rear, 5, 7, &l714},   // System F requires two LFE channels, so use highest.
+        {&side_rear, 0, 1, &stereo}, // Exact matches select the silent lower layers.
+        {&side_rear, 3, 4, &l514},
+        {&side_rear, 9, 7, &l714},
+        {&without_714, 8, 4, &l514}, // No layer covers 7.1, so use the silent 5.1.4.
+    };
+    bool pcm_matches = true;
+    for (const auto& c : cases) {
+        std::vector<IamfElementInfo> elements;
+        const auto frames = decode(c.stream->bytes, {.playback_sound_system = c.playback}, elements);
+        CHECK(frames.size() == c.stream->source.size() && elements.size() == 1);
+        CHECK(elements[0].id == sc::element_id);
+        for (std::size_t k = 0; k < frames.size(); ++k) {
+            const auto& f = frames[k];
+            CHECK(f.elements.size() == 1);
+            CHECK(f.info.sample_rate == 48000 && f.info.sample_count == sc::frame);
+            CHECK(f.info.start_sample == static_cast<std::int64_t>(k) * sc::frame);
+            const auto& e = f.elements[0];
+            auto expected = std::vector(c.roles->size(), std::vector<double>(sc::frame));
+            if (c.layout == 7) expected.assign(c.stream->source[k].begin(), c.stream->source[k].end());
+            if (e.planes.size() != expected.size() || largest_difference(e, expected) >= 1e-6) {
+                std::cerr << "sound_system " << c.playback << ", unit " << k << ": expected "
+                          << expected.size() << " PCM planes with source samples, got " << e.planes.size()
+                          << " planes for layout " << elements[0].loudspeaker_layout.value_or(255) << '\n';
+                pcm_matches = false;
+                continue;
+            }
+            CHECK(elements[0].loudspeaker_layout == c.layout && elements[0].channels == expected.size());
+            CHECK(e.element_id == sc::element_id && roles(f) == *c.roles);
+            const auto& bed = std::get<DirectSpeakers>(f.scene->data().elements.at(0).content);
+            CHECK(bed.signals.size() == e.planes.size());
+            for (std::size_t ch = 0; ch < e.planes.size(); ++ch) {
+                CHECK(e.planes[ch].id == iamf_signal_id(sc::element_id, static_cast<std::uint32_t>(ch)));
+                CHECK(bed.signals[ch] == e.planes[ch].id);
+            }
+        }
+    }
+    CHECK(pcm_matches);
 }
 
 // Recon gains of the 7.1.4 layer on its de-mixed Lrs, Rrs, Ltb and Rtb
@@ -229,12 +295,13 @@ void mono_base_layer() {
 int main() {
     try {
         each_layer_for_its_playback_layout();
+        layer_selection_uses_layout_components();
         recon_gain_smooths_the_demixed_channels();
         mono_base_layer();
     } catch (const std::exception& error) {
         std::cerr << "iamf scalable test failed: " << error.what() << '\n';
         return 1;
     }
-    std::cout << "iamf scalable: layers, output gains, recon gains and a mono base layer match the de-mixer\n";
+    std::cout << "iamf scalable: layout coverage, output gains, recon gains and a mono base layer match PCM references\n";
     return 0;
 }

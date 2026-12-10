@@ -721,9 +721,11 @@ typedef struct {
 /* ABI 1.3. Raw descriptor OBUs followed by temporal units. Zero config selects
    the first presentation. start_sample is the media sample of the first input
    unit, including any preroll. reset starts a new descriptor generation.
-   ABI 1.5 appends the playback layout as an IAMF sound_system (IAMF 3.7.6),
-   which picks the layer of a scalable channel element (IAMF 7.2); without it
-   every scalable element gives its highest layer. */
+   ABI 1.5 appends the playback layout as an IAMF sound_system (IAMF 3.7.5).
+   A scalable channel element uses the matching layer or the first layer
+   covering the playback layout's horizontal, LFE and height channels
+   (IAMF 7.2), plus bottom channel coverage in OOA. It uses the highest layer
+   when no layer covers the layout or when playback_sound_system_known is 0. */
 typedef struct ooa_iamf_reader ooa_iamf_reader;
 typedef struct {
     uint32_t struct_size, required_flags, presentation_id_known, presentation_id;

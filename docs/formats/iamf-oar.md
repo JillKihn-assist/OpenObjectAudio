@@ -113,10 +113,11 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 
 ## 可伸缩声道元素
 
-可伸缩声道元素（IAMF 3.6.2 节）由 1 至 6 层组成：第一层是下混后的基础声道组，之后每层加一组声道，解码器用其余各组与 demixing 参数把下层的混合声道还原（7.2 节）。描述符目录给出层数、每层的布局代码（`layer_layouts`）与最高层布局。规范要求解码器优先输出与回放布局相同的层，没有时输出声道更多的最近一层再上下混，libiamf 按其输出布局照此选层：与输出布局的 sound system 相同的层，否则声道数多于输出布局的第一层，否则最高层。`IamfReaderConfig::playback_sound_system` 取 IAMF 的 sound_system 编号（3.7.6 节：0–9 为 BS.2051 系统 A–J，10 为 7.1.2，11 为 3.1.2，12 为 mono，13 为 9.1.6，14 为 7.1.5.4）；设置时读取器把它作为 libiamf 的输出布局，不设时取 9.1.6（没有一层是它，也没有一层的声道比它多），每个可伸缩元素都交付最高层，读取器另核对 libiamf 重建的确是最高层。不在上述编号内的值以 `unsupported` 拒绝。所选 presentation 没有可伸缩元素时这一设置不起作用。交付的元素是所选层的完整声道组，`IamfElementInfo::loudspeaker_layout` 为该层的布局代码，声道顺序与同布局的单层元素相同，因而绑定为该布局的具名声道床，与单层元素的规则相同。CLI 的 `render` 取目标对应的 sound_system（2.0 为 A、5.1 为 B、5.1.4 为 D、7.1 为 I、7.1.4 为 J、9.1.6 为 13），双耳目标与 `inspect` 取最高层；C 接口在 `ooa_iamf_config` 中设置 `playback_sound_system_known` 与 `playback_sound_system`（ABI 1.5）。
+可伸缩声道元素（IAMF 3.6.2 节）由 1 至 6 层组成：第一层是下混后的基础声道组，之后每层加一组声道，解码器用其余各组与 demixing 参数把下层的混合声道还原（7.2 节）。描述符目录给出层数、每层的布局代码（`layer_layouts`）与最高层布局。IAMF 7.2 节优先选择与回放布局匹配的层，其次选择首个覆盖回放布局的层，即水平、LFE、高度三个声道数分别至少达到目标。可伸缩层序列的这三个分量按 3.6.2.1 节单调递增或保持。OOA 将这一覆盖规则扩展到底层声道。若整条层序列都未覆盖目标，库回退到最高有效层。`IamfReaderConfig::playback_sound_system` 取 IAMF 的 sound_system 编号（3.7.5 节：0–9 为 BS.2051 系统 A–J，10 为 7.1.2，11 为 3.1.2，12 为 mono，13 为 9.1.6，14 为 7.1.5.4）；设置时读取器把它作为 libiamf 的输出布局，不设时取 9.1.6（超出每个可伸缩层的覆盖范围），每个可伸缩元素都交付最高层，读取器另核对 libiamf 重建的确是最高层。不在上述编号内的值以 `unsupported` 拒绝。所选 presentation 没有可伸缩元素时这一设置不起作用。交付的元素是所选层的完整声道组，`IamfElementInfo::loudspeaker_layout` 为该层的布局代码，声道顺序与同布局的单层元素相同，因而绑定为该布局的具名声道床，与单层元素的规则相同。CLI 的 `render` 取目标对应的 sound_system（2.0 为 A、5.1 为 B、5.1.4 为 D、7.1 为 I、7.1.4 为 J、9.1.6 为 13），双耳目标与 `inspect` 取最高层；C 接口在 `ooa_iamf_config` 中设置 `playback_sound_system_known` 与 `playback_sound_system`（ABI 1.5）。
 
-libiamf 2.0.1 的重建与规范有两处出入，固定补丁 [`scalable-layers.patch`](../../third_party/iamf/scalable-layers.patch) 予以修正：
+固定补丁 [`scalable-layers.patch`](../../third_party/iamf/scalable-layers.patch) 修正 libiamf 2.0.1 的选层与重建：
 
+- 选层：未精确匹配时，按水平、LFE、高度、底层的声道数逐项比较。
 - output gain：7.2 节规定输出第 i 层时只对第 j 层（j < i）的混合声道乘以该层的 output gain，单独输出基础层时不加；libiamf 对每一层的 output gain 都加，与输出哪一层无关，单独输出基础层时也会放大。补丁只取所输出层之下各层的 output gain。
 - recon gain：只有 `recon_gain_is_present_flag` 为 1 的层带 recon gain（3.6.1 节）。libiamf 对没有 recon gain 的层也以单位增益走平滑：7.2.3 节的交叉淡化把前后两帧的增益分别乘以 2·olen 点 Hanning 窗的后半与前半，而该窗的分母为 2·olen − 1，两半之和不为 1，每帧开头 olen 个样本的去混声道因此被缩小（frame/16 = 30 个样本内最多约 2.7%），无损编码的重建不再无损。补丁使没有 recon gain 的层不做这一平滑；带 recon gain 的层照 7.2.3 节计算。
 

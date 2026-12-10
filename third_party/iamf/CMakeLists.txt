@@ -36,8 +36,8 @@ endif()
 file(SHA256 "${OAR_PREFIX}/ooa-oar.json" oar_receipt_sha)
 # observer.patch exposes the selected presentation's elements before
 # rendering; flac-bounds.patch keeps libiamf's FLAC wrapper within its buffers;
-# scalable-layers.patch applies a scalable layer's output gain only when a
-# higher layer is output and recon gain only to a layer that carries it.
+# scalable-layers.patch selects a layer by layout component coverage and
+# applies output gain and recon gain according to the selected layer.
 set(patches "${CMAKE_CURRENT_SOURCE_DIR}/observer.patch" "${CMAKE_CURRENT_SOURCE_DIR}/flac-bounds.patch"
     "${CMAKE_CURRENT_SOURCE_DIR}/scalable-layers.patch")
 set(patch_shas "")

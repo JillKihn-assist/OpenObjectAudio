@@ -128,12 +128,13 @@ struct IamfReaderConfig {
     // Media time of the first pushed temporal unit, in samples: the decode
     // time of a container sample when decoding starts after a seek.
     std::int64_t start_sample{};
-    // The playback layout, as an IAMF sound_system (section 3.7.6: 0 to 9 for
+    // The playback layout, as an IAMF sound_system (section 3.7.5: 0 to 9 for
     // BS.2051 systems A to J, 10 7.1.2, 11 3.1.2, 12 mono, 13 9.1.6, 14
     // 7.1.5.4), that picks the layer of a scalable channel element (section
-    // 7.2): the layer of that layout, else the first layer of more channels,
-    // else the highest. Without it every scalable element gives its highest
-    // layer.
+    // 7.2): the matching layer, else the first layer covering the playback
+    // layout's horizontal, LFE and height channels. OOA also requires bottom
+    // channel coverage. The highest layer is used if none covers the layout
+    // or if this setting is omitted.
     std::optional<std::uint32_t> playback_sound_system;
     std::uint32_t max_elements{28};  // IAMF Advanced-2 limits.
     std::uint32_t max_channels{28};

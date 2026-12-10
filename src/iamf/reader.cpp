@@ -509,9 +509,9 @@ struct IamfReader::State {
         if (IAMF_decoder_set_sampling_rate(decoder, rate) != IAMF_OK)
             return fail(IamfStage::codec, IamfStatus::unsupported, consumed,
                         "libiamf does not output " + std::to_string(rate) + " Hz", 0, e.id);
-        // libiamf reconstructs the layer of a scalable channel element that
-        // its output layout picks (IAMF section 7.2): the playback layout, or
-        // else 9.1.6, which no layer has and none exceeds, so the highest.
+        // libiamf chooses the scalable layer against the playback layout.
+        // The default 9.1.6 exceeds the channel coverage of every scalable
+        // layer, so selection falls back to the highest layer.
         const bool scalable = std::ranges::any_of(p.sub_mixes, [&](const IamfSubMixDescriptor& sub) {
             return std::ranges::any_of(sub.elements, [&](const IamfMixElement& m) {
                 const auto d = std::ranges::find(descriptors.elements, m.element_id, &IamfElementDescriptor::id);
