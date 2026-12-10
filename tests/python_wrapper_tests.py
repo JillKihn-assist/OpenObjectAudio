@@ -409,6 +409,17 @@ class AdmReaderTests(unittest.TestCase):
                              ("adm_polar", Fraction(5, 4), Fraction(15, 4)))
             self.assertEqual((update.first.position, update.last.position), ((30, 0, 1), (-30, 0, 1)))
 
+    def test_cartesian_coordinates_are_kept_as_authored(self):
+        with self.reader("cartesian.wav") as reader:
+            frame, = list(reader)
+        update, = frame.updates
+        self.assertEqual((update.kind, update.begin_time, update.end_time), ("adm_cartesian", 0, 4))
+        self.assertEqual((update.first.position, update.last.position), ((-1, 1, 0), (1, 1, 0)))
+        speakers = sorted((e.adm_direct_speaker for e in frame.elements if e.kind == "adm_direct_speaker"),
+                          key=lambda d: d.labels)
+        self.assertEqual([(d.labels, d.cartesian, d.azimuth_range) for d in speakers],
+                         [((), (-1, -1, 0), (None, None)), (("M+030",), (-1, 1, 0), (None, None))])
+
     def test_seek_position_and_lifetime(self):
         reader = self.reader("common-stereo.wav", epoch=3)
         whole, = list(reader)
@@ -619,6 +630,18 @@ class SceneTests(unittest.TestCase):
             self.assertIsNone(natives.read_native())
             self.assertGreater(count, 1)
             self.assertEqual([s.name for s in from_copy.speakers], ["front_left", "front_right"])
+        # Cartesian coordinates survive the copy. Corner to corner, the object pans from the
+        # left to the right speaker; the labelled channel is left, the rear corner left surround.
+        with self.library.adm_reader(adm_fixtures / "cartesian.wav", epoch=4) as copies,                 self.library.adm_reader(adm_fixtures / "cartesian.wav", epoch=4) as natives,                 self.library.renderer("5.1", sample_rate=48000, epoch=4) as from_copy,                 self.library.renderer("5.1", sample_rate=48000, epoch=4) as from_native:
+            frame, = list(copies)
+            with natives.read_native() as native:
+                a, b = from_copy.process(frame), from_native.process(native)
+            self.assertEqual([p.tobytes() for p in a.planes], [p.tobytes() for p in b.planes])
+            expected = {"front_left": [.25 * (1 - n / 4) + .125 for n in range(4)],
+                        "front_right": [.25 * n / 4 for n in range(4)], "surround_left": [-.125] * 4}
+            for speaker, plane in zip(from_copy.speakers, a.planes):
+                for got, want in zip(plane, expected.get(speaker.name, [0] * 4)):
+                    self.assertAlmostEqual(got, want, delta=1e-6)
         # Each labelled loudspeaker of the height bed plays on its own output channel.
         with self.library.adm_reader(adm_fixtures / "height-bed.wav", epoch=2) as reader:
             frame, = list(reader)

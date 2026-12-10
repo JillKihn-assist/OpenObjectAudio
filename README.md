@@ -6,7 +6,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 
 项目处于 0.2.0 开发预览阶段。当前代码提供 AC-3/E-AC-3 分帧、EMDF/JOC/OAMD 原生解析、拥有型场景帧和扬声器几何。可选后端提供基础 PCM 解码、流式 JOC 信号重构、原生信号绑定及场景渲染。版本化 C 函数表和文件 CLI 已接入同一处理链。完整格式工具、空间属性组合与稳定宿主接口依照分阶段验证继续开发。
 
-可选 ADM/BW64 组件通过 C ABI 1.4 和实验性 C++ SDK 读取极坐标点对象与块内固定的 ADM DirectSpeakers。C11 宿主提供可定位的字节流，可选择节目、读取逐源 PCM 与轨道身份、精确 seek，并由通用 renderer 生成 2、6、8 或 10 路目标 PCM。具体输入和读取约定见 [ADM/BW64](docs/formats/adm-bw64.md)。
+可选 ADM/BW64 组件通过 C ABI 1.4 和实验性 C++ SDK 读取极坐标与 Cartesian 点对象及块内固定的 ADM DirectSpeakers。C11 宿主提供可定位的字节流，可选择节目、读取逐源 PCM 与轨道身份、精确 seek，并由通用 renderer 生成 2、6、8 或 10 路目标 PCM。具体输入和读取约定见 [ADM/BW64](docs/formats/adm-bw64.md)。
 
 从 ABI 1.3 起，启用 IAMF/OAR 的 `libooa` 可接收原始 IAMF v2 描述符和时间单元，解码 48 kHz LPCM 与 Opus。宿主可选择 mix presentation，读取渲染前元素 PCM、信号身份及子块位置和增益，并经 OAR 生成立体声、5.1、7.1、5.1.4、7.1.4、9.1.6 或双耳 PCM。ABI 1.5 另提供解码前的描述符目录与普通或分片 MP4 中 IAMF 轨的样本表；C++ SDK 与完整配置的 `ooa` CLI 同样读取 MP4。输入边界和依赖见 [IAMF 与 OAR](docs/formats/iamf-oar.md)。
 
@@ -56,7 +56,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | ISF | 来源/目标身份明确的有符号矩阵、拥有型 setup 和混合场景；[数据与验证](docs/formats/isf.md) |
 | 原生房间 renderer | ROOM/SCREEN、三轴尺寸、divergence、zone、snap、源床、真实增益历史与多声道 PCM；默认 [S420/S448 v2](docs/rendering-oamd.md)，可选 [OOA room v1](docs/rendering-ooa-room.md) 提供床/动态 balance 与 ISF 整环恒定增益；C/C++ 可显式选择 [ISF reference v1](docs/rendering-isf-reference.md) 的角向控制工程近似 |
 | 原生 JOC 场景 | 已定界载荷关联、逻辑信号/元素身份、拥有型原生属性及精确事件时间 |
-| 可选场景 renderer | 已绑定物理点对象、ADM polar 增益 ramp、具名床身份与播放参考；7.1.4 和 9.1.6 可输出按身份直送的具名床，ADM 点对象使用其独立的目标集合 |
+| 可选场景 renderer | 已绑定物理点对象、ADM polar 与 Cartesian 增益 ramp、具名床身份与播放参考；7.1.4 和 9.1.6 可输出按身份直送的具名床，ADM 点对象使用其独立的目标集合 |
 | 可选 ADM/BW64 | 整数 PCM 与 AXML/CHNA、节目选择、唯一 pack 分配、分数采样时间线、分块和 seek。提供 C11 入口与独立实验性 C++ SDK |
 | 可选 IAMF/OAR | 独立实验性 C++ SDK；符合[绑定条件](docs/formats/iamf-oar.md#适配器)的极坐标对象与 mono/stereo 声道元素可进入通用场景帧。IAMF 场景元素的系数 PCM 可直接交由 OAR 渲染，通用 HOA 场景绑定尚待实现 |
 | 扬声器几何 | 物理坐标换算和具名通道排列；原生 JOC 扬声器目标覆盖 2、6、8、10、12、16 路。9.1.6 支持床、动态对象和 LFE，ISF 在该目标返回 `missing_isf_matrix` |

@@ -182,7 +182,8 @@ enum {
     OOA_LFE2
 };
 enum { OOA_DIRECT_SPEAKERS, OOA_OBJECT, OOA_OAMD_BED, OOA_OAMD_ISF, OOA_OAMD_DYNAMIC, OOA_ADM_DIRECT_SPEAKER };
-enum { OOA_PHYSICAL_LINEAR, OOA_ADM_POLAR, OOA_OAMD_NATIVE };
+/* ABI 1.5 adds OOA_ADM_CARTESIAN. */
+enum { OOA_PHYSICAL_LINEAR, OOA_ADM_POLAR, OOA_OAMD_NATIVE, OOA_ADM_CARTESIAN };
 enum { OOA_PREVIOUS, OOA_INITIAL, OOA_UPDATE, OOA_UNBOUND_UPDATE };
 enum {
     OOA_SIGNALLED,
@@ -358,16 +359,18 @@ typedef struct {
     uint32_t lfe_bypass, joc_row;
 } ooa_element_view;
 /* PHYSICAL_LINEAR uses Cartesian x right, y front, z up; ADM_POLAR uses
-   azimuth in degrees (left positive), elevation in degrees, and distance. */
+   azimuth in degrees (left positive), elevation in degrees, and distance;
+   ADM_CARTESIAN uses the ADM X right, Y front, Z up as authored, the
+   loudspeaker cube spanning -1 to 1 on each axis. */
 typedef struct {
     ooa_vec3 position;
     double gain;
 } ooa_endpoint;
 typedef struct { uint64_t numerator, denominator; } ooa_sample_fraction;
-/* ABI 1.5 appends the fractions: an ADM_POLAR endpoint lies its fraction
-   (numerator below denominator) before begin_sample or end_sample, as in
-   ooa_update_view. Zero fractions and shorter structures mean integer
-   endpoints; other kinds take none. */
+/* ABI 1.5 appends the fractions: an ADM_POLAR or ADM_CARTESIAN endpoint lies
+   its fraction (numerator below denominator) before begin_sample or
+   end_sample, as in ooa_update_view. Zero fractions and shorter structures
+   mean integer endpoints; other kinds take none. */
 typedef struct {
     uint32_t struct_size, kind;
     int64_t begin_sample, end_sample;
@@ -413,7 +416,8 @@ typedef struct {
     const ooa_oamd_state *native_state, *effective_state;
     uint32_t absolute_time_known, slot_known;
     ooa_slot slot;
-    /* ADM_POLAR times are begin_sample/end_sample less these fractions. */
+    /* ADM_POLAR and ADM_CARTESIAN times are begin_sample/end_sample less
+       these fractions. */
     ooa_sample_fraction begin_fraction, end_fraction;
 } ooa_update_view;
 typedef struct {
@@ -708,7 +712,9 @@ typedef struct { uint32_t present; double value; } ooa_adm_optional_double;
    ADM DirectSpeakers element: polar position (degrees, left and up positive),
    linear amplitude gain, optional bounds and frequencies (Hz), an optional
    common pack ID and the speaker labels in authored order. Strings are copied
-   during frame_create. */
+   during frame_create. A Cartesian block sets cartesian to 1 and gives the ADM
+   X/Y/Z as authored in cartesian_position; it has no bounds, and the polar
+   position is not used (a reader leaves it at 0, 0, 1). */
 struct ooa_adm_direct_speaker_desc {
     uint32_t struct_size, reserved;
     double azimuth, elevation, distance, gain;
@@ -717,6 +723,8 @@ struct ooa_adm_direct_speaker_desc {
     const char* common_pack_id;
     const char* const* speaker_labels;
     uint64_t speaker_label_count;
+    uint32_t cartesian, cartesian_reserved;
+    ooa_vec3 cartesian_position;
 };
 typedef struct {
     OOA_OUT_HEADER;
@@ -727,6 +735,10 @@ typedef struct {
     const char* common_pack_id;
     const char* const* speaker_labels;
     uint64_t speaker_label_count;
+    /* ABI 1.5 appends the Cartesian fields described for the desc. A
+       Cartesian block reports ABI_MISMATCH to a view that ends before them. */
+    uint32_t cartesian, cartesian_reserved;
+    ooa_vec3 cartesian_position;
 } ooa_adm_direct_speaker_view;
 
 /* ABI 1.5. The descriptor OBUs at the start of an IA sequence, whatever their

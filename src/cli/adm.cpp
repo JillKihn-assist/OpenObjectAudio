@@ -214,8 +214,9 @@ value optional_double(ooa_adm_optional_double v) { return v.present ? value(v.va
 object endpoint_row(const ooa_endpoint &e) {
     return {{"position", array{e.position.x, e.position.y, e.position.z}}, {"gain", e.gain}};
 }
-// A frame's scene: PCM signals, elements with their speakers, ADM polar updates
-// with their exact fractional times, and the native DirectSpeakers fields.
+// A frame's scene: PCM signals, elements with their speakers, ADM polar and
+// Cartesian updates with their exact fractional times, and the native
+// DirectSpeakers fields.
 object frame_row(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_info &f) {
     array signals, elements, updates, direct;
     for (uint32_t i = 0; i < f.signal_count; ++i) {
@@ -235,6 +236,9 @@ object frame_row(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_
         require(api.adm_direct_speaker(frame, i, &d), "adm_direct_speaker");
         array labels;
         for (uint64_t j = 0; j < d.speaker_label_count; ++j) labels.emplace_back(d.speaker_labels[j]);
+        value cartesian;
+        if (d.cartesian)
+            cartesian = array{d.cartesian_position.x, d.cartesian_position.y, d.cartesian_position.z};
         direct.push_back(object{{"element_id", e.element_id},
                                 {"signal_id", d.signal_id},
                                 {"azimuth", d.azimuth},
@@ -250,7 +254,8 @@ object frame_row(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_
                                 {"low_pass", optional_double(d.low_pass)},
                                 {"high_pass", optional_double(d.high_pass)},
                                 {"common_pack_id", text(d.common_pack_id)},
-                                {"speaker_labels", std::move(labels)}});
+                                {"speaker_labels", std::move(labels)},
+                                {"cartesian", std::move(cartesian)}});
     }
     for (uint32_t i = 0; i < f.update_count; ++i) {
         auto u = sized<ooa_update_view>();
@@ -262,7 +267,7 @@ object frame_row(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_
                    {"end_sample", known(u.absolute_time_known, u.end_sample)},
                    {"first", endpoint_row(u.first)},
                    {"last", endpoint_row(u.last)}};
-        if (u.kind == OOA_ADM_POLAR) {
+        if (u.kind == OOA_ADM_POLAR || u.kind == OOA_ADM_CARTESIAN) {
             row["begin_fraction"] = fraction(u.begin_fraction);
             row["end_fraction"] = fraction(u.end_fraction);
         }

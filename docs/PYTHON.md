@@ -69,7 +69,7 @@ with library.adm_reader("input.wav", programme="APR_1001") as reader:
 
 `metadata` 在打开时复制：profile、采样率、声道数、位深、AXML 声明的版本、源帧数、节目声明的帧数、实际可读帧数、全部 `AdmProgramme`（ID、名称、原始起止时间）、所选节目、原始 AXML 字节，以及所选节目每个元素的 `AdmBinding`：元素与信号 ID、content、channel、TrackUID、对象路径（ID 与同一引用的出现序号）、pack 路径、pack 实例与槽、物理轨号（与 CHNA 相同，从 1 开始）和 CHNA 行（从 0 开始），静音槽的 TrackUID、轨号与 CHNA 行为 `None`。
 
-`read(max_frames=4096)` 返回下一个 `SceneFrame`，读到可读长度后返回 `None`；读取器也可直接迭代。帧在 Python 中拥有全部数据：`planes`（每个信号一个 `array('f')`，`plane(signal_id)` 按 ID 取用）、`signal_ids`、`start_sample`、`sample_count`（对象之间的间隙帧没有信号平面，仍有样本数）、`epoch` 与 `codec_valid`；`elements` 给出元素 ID、类型（`object`、`adm_direct_speaker` 等）、信号与扬声器，ADM DirectSpeakers 另有 `adm_direct_speaker`：位置、线性增益、位置范围、频率、common pack ID 与原序标签；`updates` 给出运动的类型、激活方式、整数样本端点、首末端点，以及 `begin_time`／`end_time`：整数端点减去 ADM polar 的分数后的精确时刻（`fractions.Fraction`）。`seek(sample, epoch=None)` 移到节目内的样本（可到可读终点），缺省 epoch 为当前加一；失败时位置与 epoch 不变。`position` 为下一个待交付的样本。
+`read(max_frames=4096)` 返回下一个 `SceneFrame`，读到可读长度后返回 `None`；读取器也可直接迭代。帧在 Python 中拥有全部数据：`planes`（每个信号一个 `array('f')`，`plane(signal_id)` 按 ID 取用）、`signal_ids`、`start_sample`、`sample_count`（对象之间的间隙帧没有信号平面，仍有样本数）、`epoch` 与 `codec_valid`；`elements` 给出元素 ID、类型（`object`、`adm_direct_speaker` 等）、信号与扬声器，ADM DirectSpeakers 另有 `adm_direct_speaker`：位置、线性增益、位置范围、频率、common pack ID 与原序标签，Cartesian 块的 `cartesian` 为 (X, Y, Z)；`updates` 给出运动的类型（`adm_polar`、`adm_cartesian` 等，后者端点为 X/Y/Z）、激活方式、整数样本端点、首末端点，以及 `begin_time`／`end_time`：整数端点减去 ADM 运动的分数后的精确时刻（`fractions.Fraction`）。`seek(sample, epoch=None)` 移到节目内的样本（可到可读终点），缺省 epoch 为当前加一；失败时位置与 epoch 不变。`position` 为下一个待交付的样本。
 
 打开、读取与跳转失败抛出 `ooa.Error`，其 `diagnostic` 给出 `stage`（`container`、`xml`、`binding`、`timeline`、`reader`）、状态名、字节偏移、XML 行列、CHNA 行与消息；文件对象读取时抛出的异常作为 `__cause__` 保留，读取器报告 `io_error`。帧与元数据在读取器关闭、被回收或库对象释放后仍然有效；关闭后再读取抛出 `ClosedError`。
 
@@ -103,7 +103,7 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 `library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False)` 创建 `ooa.render.Renderer`：`profile="scene"` 为通用场景渲染器（需要 `scene_render`），`"oamd"` 为原生 OAMD 渲染器（需要 `oamd_render`，`native_profile` 可选 `s420-s448-v2`、`ooa-room-v1`、`ooa-isf-reference-v1`）。`layout` 取 `2.0`、`5.1`、`5.1.2`、`5.1.2-top-front`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`9.1.6`，`speakers` 给出输出顺序。`process(frame)` 返回 Python 自有的 `RenderedBlock`（另记实际执行的原生算法）；`reset(epoch)` 清空历史并接受该 epoch 的帧；`drain()` 结束输入，这两种渲染器没有尾部，返回 `None`。
 
 **复制与持有**：
-- 复制（缺省）：解码会话、`AdmReader.read()` 与 `IamfFrame.copy()` 交付的 `Frame`、`SceneFrame`、`IamfNative` 以及渲染得到的 `RenderedBlock` 都是 Python 对象，与库、会话、读取器和渲染器的寿命无关。`Renderer.process()` 接受 `SceneFrame` 时先经 `frame_create` 在库内重建原生帧（床、物理与 ADM polar 对象、ADM DirectSpeakers；原生 OAMD 元素不能重建，需要原生帧），渲染后即释放。
+- 复制（缺省）：解码会话、`AdmReader.read()` 与 `IamfFrame.copy()` 交付的 `Frame`、`SceneFrame`、`IamfNative` 以及渲染得到的 `RenderedBlock` 都是 Python 对象，与库、会话、读取器和渲染器的寿命无关。`Renderer.process()` 接受 `SceneFrame` 时先经 `frame_create` 在库内重建原生帧（床、物理与 ADM polar／Cartesian 对象、ADM DirectSpeakers；原生 OAMD 元素不能重建，需要原生帧），渲染后即释放。
 - 持有：`native=True` 的解码会话、`AdmReader.read_native()` 与 `IamfReader` 交付 `ooa.scene.NativeFrame`，各持有一个库内帧引用，直到 `release()`、离开 `with` 或被回收；渲染器直接消费它们，不再复制 PCM。释放之后再用会抛出 `ClosedError`，此前得到的副本不受影响。
 
 重建 `SceneFrame` 时，每个 `signal_ids` 条目对应同一索引的一个 float32 `array('f')`，帧取每个平面的前 `sample_count` 个样本。无活动信号的帧可用两组空序列表示，帧时长仍由 `sample_count` 给出。存储类型错误会抛出 `TypeError`，平面数量不符或样本不足会抛出 `ValueError`。

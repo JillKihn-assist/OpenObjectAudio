@@ -65,7 +65,8 @@ class DirectSpeakerDesc(C.Structure):
                 ("elevation_min", OptionalDouble), ("elevation_max", OptionalDouble),
                 ("distance_min", OptionalDouble), ("distance_max", OptionalDouble), ("low_pass", OptionalDouble),
                 ("high_pass", OptionalDouble), ("common_pack_id", C.c_char_p),
-                ("speaker_labels", C.POINTER(C.c_char_p)), ("speaker_label_count", U64)]
+                ("speaker_labels", C.POINTER(C.c_char_p)), ("speaker_label_count", U64),
+                ("cartesian", U32), ("cartesian_reserved", U32), ("cartesian_position", Vec3)]
 
 
 class ElementDesc(C.Structure):
@@ -195,7 +196,7 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                 m.begin_sample, m.end_sample = u.begin_sample, u.end_sample
                 m.first = EndpointStruct(Vec3(*u.first.position), u.first.gain)
                 m.last = EndpointStruct(Vec3(*u.last.position), u.last.gain)
-                if u.kind == "adm_polar":
+                if u.kind in ("adm_polar", "adm_cartesian"):
                     for name, integer, exact in (("begin_fraction", u.begin_sample, u.begin_time),
                                                  ("end_fraction", u.end_sample, u.end_time)):
                         part = integer - exact
@@ -213,6 +214,8 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                                      optional(d.distance_range[0]), optional(d.distance_range[1]),
                                      optional(d.low_pass), optional(d.high_pass), pack,
                                      C.cast(labels, C.POINTER(C.c_char_p)), len(d.labels))
+            if d.cartesian is not None:
+                spec.cartesian, spec.cartesian_position = 1, Vec3(*d.cartesian)
             keep.extend((labels, spec))
             desc.adm_direct_speaker = C.pointer(spec)
         elements[i] = desc

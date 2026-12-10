@@ -505,6 +505,72 @@ static void height_bed(const char* directory) {
     api.frame_release(frame);
 }
 
+/* Cartesian X/Y/Z as authored; the cube corners render as the matching speakers. */
+static void cartesian(const char* directory) {
+    source data = load(directory, "cartesian.wav");
+    const ooa_adm_input input = input_for(&data);
+    ooa_adm_reader* reader = NULL;
+    ooa_frame* frame = NULL;
+    STATUS(api.adm_reader_open(&input, NULL, &reader, NULL), OOA_OK);
+    STATUS(api.adm_reader_read(reader, 4, &frame, NULL), OOA_OK);
+    api.adm_reader_destroy(reader);
+    free(data.bytes);
+    const ooa_frame_info view = info(frame, 0, 0, 4);
+    CHECK(view.signal_count == 3 && view.element_count == 3 && view.update_count == 1);
+
+    ooa_update_view update = INIT(ooa_update_view);
+    STATUS(api.frame_update(frame, 0, &update), OOA_OK);
+    CHECK(update.kind == OOA_ADM_CARTESIAN && update.activation == OOA_INITIAL && update.begin_sample == 0 &&
+          update.end_sample == 4 && update.first.position.x == -1 && update.first.position.y == 1 &&
+          update.first.position.z == 0 && update.last.position.x == 1 && update.last.position.y == 1 &&
+          update.last.position.z == 0 && update.first.gain == 1 && update.last.gain == 1 &&
+          update.begin_fraction.numerator == 0 && update.end_fraction.numerator == 0);
+    unsigned speakers = 0;
+    for (uint32_t i = 0; i < view.element_count; ++i) {
+        ooa_element_view element = INIT(ooa_element_view);
+        STATUS(api.frame_element(frame, i, &element), OOA_OK);
+        if (element.kind != OOA_ADM_DIRECT_SPEAKER) continue;
+        ooa_adm_direct_speaker_view direct = INIT(ooa_adm_direct_speaker_view);
+        STATUS(api.adm_direct_speaker(frame, i, &direct), OOA_OK);
+        const int labelled = direct.speaker_label_count == 1;
+        CHECK(direct.cartesian == 1 && direct.cartesian_position.x == -1 &&
+              direct.cartesian_position.y == (labelled ? 1 : -1) && direct.cartesian_position.z == 0 &&
+              !direct.azimuth_min.present && !direct.distance_max.present);
+        if (labelled) expect_text(direct.speaker_labels[0], "M+030");
+        speakers |= 1u << labelled;
+        ooa_adm_direct_speaker_view old = {.struct_size = (uint32_t)offsetof(ooa_adm_direct_speaker_view, cartesian)};
+        STATUS(api.adm_direct_speaker(frame, i, &old), OOA_ABI_MISMATCH);
+    }
+    CHECK(speakers == 3);
+
+    if (has_feature(OOA_CAP_SCENE_RENDER)) {
+        /* The object pans from left to right over the frame; the labelled channel
+           joins the left speaker and the rear-left corner is the left surround. */
+        ooa_renderer* render = renderer(OOA_5_1, 0);
+        float pcm[6][4];
+        float* planes[6];
+        for (uint32_t ch = 0; ch < 6; ++ch) planes[ch] = pcm[ch];
+        const ooa_audio_buffer output = {sizeof(output), 6, 4, planes, NULL};
+        ooa_render_result result = INIT(ooa_render_result);
+        STATUS(api.renderer_process(render, frame, &output, &result), OOA_OK);
+        CHECK(result.output_frames == 4);
+        for (uint32_t ch = 0; ch < 6; ++ch) {
+            ooa_speaker_view speaker = INIT(ooa_speaker_view);
+            STATUS(api.renderer_speaker(render, ch, &speaker), OOA_OK);
+            for (unsigned n = 0; n < 4; ++n) {
+                const float phase = (float)n / 4;
+                const uint32_t role = speaker.speaker.role;
+                const float expected = role == OOA_FRONT_LEFT ? .25f * (1 - phase) + .125f :
+                                       role == OOA_FRONT_RIGHT ? .25f * phase :
+                                       role == OOA_SURROUND_LEFT ? -.125f : 0;
+                CHECK(fabsf(pcm[ch][n] - expected) <= 1e-6f);
+            }
+        }
+        api.renderer_destroy(render);
+    }
+    api.frame_release(frame);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 || (argc == 3 && strcmp(argv[2], "--disabled") == 0));
     STATUS(ooa_get_api(OOA_ABI_MAJOR, 4, sizeof(api), &api), OOA_OK);
@@ -535,5 +601,6 @@ int main(int argc, char** argv) {
     common_and_callbacks(argv[1]);
     programmes(argv[1]);
     height_bed(argv[1]);
+    cartesian(argv[1]);
     return 0;
 }

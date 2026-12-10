@@ -38,6 +38,15 @@ struct AdmPolarState {
     double gain{1.0};   // Linear amplitude.
 };
 
+// ADM Cartesian coordinates as authored: x right, y front, z up, with the
+// loudspeaker cube spanning [-1, 1] on each axis.
+struct AdmCartesianState {
+    double x{};
+    double y{1.0};
+    double z{};
+    double gain{1.0};   // Linear amplitude.
+};
+
 template <class State>
 struct FrameRamp {
     // Original absolute sample positions, including endpoints outside this frame.
@@ -55,18 +64,24 @@ struct SampleFraction {
     std::uint64_t denominator{1};
 };
 
-struct AdmPolarRamp {
+// Renderers interpolate the loudspeaker gains of the two endpoints, not the
+// coordinates.
+template <class State>
+struct AdmRamp {
     // Each integer is the ceiling of the original absolute sample position.
     std::int64_t begin_sample{};
     std::int64_t end_sample{};
-    AdmPolarState first;
-    AdmPolarState last;
+    State first;
+    State last;
     // Subtract each fraction in [0, 1) from its integer to get the true endpoint.
     SampleFraction begin_fraction{};
     SampleFraction end_fraction{};
 };
 
-using ObjectMotion = std::variant<PhysicalRamp, AdmPolarRamp>;
+using AdmPolarRamp = AdmRamp<AdmPolarState>;
+using AdmCartesianRamp = AdmRamp<AdmCartesianState>;
+
+using ObjectMotion = std::variant<PhysicalRamp, AdmPolarRamp, AdmCartesianRamp>;
 
 struct MonoObject {
     SignalId signal{};
@@ -88,7 +103,10 @@ struct DirectSpeakers {
 // One ADM DirectSpeakers channel with constant metadata over the frame.
 struct AdmDirectSpeaker {
     SignalId signal{};
+    // Authored polar position; not used when cartesian is present.
     PolarPosition position{};
+    // Present when the block is Cartesian: its X/Y/Z as authored.
+    std::optional<CartesianPosition> cartesian;
     std::vector<std::string> speaker_labels; // Authored order.
     std::optional<std::string> common_pack_id; // Common pack directly referencing the channel.
     // Absent bounds use the nominal coordinate. An azimuth range may wrap at 180 degrees.
@@ -158,5 +176,6 @@ private:
 [[nodiscard]] OOA_CPP_PUBLIC ObjectState sample_physical(const PhysicalRamp& ramp, std::int64_t sample) noexcept;
 // Interpolate the two endpoint loudspeaker gain vectors of a valid ramp.
 [[nodiscard]] OOA_CPP_PUBLIC double gain_ramp_fraction(const AdmPolarRamp& ramp, std::int64_t sample) noexcept;
+[[nodiscard]] OOA_CPP_PUBLIC double gain_ramp_fraction(const AdmCartesianRamp& ramp, std::int64_t sample) noexcept;
 
 } // namespace ooa

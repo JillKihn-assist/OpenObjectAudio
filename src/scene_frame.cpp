@@ -33,6 +33,11 @@ bool valid(const AdmPolarState& state) noexcept {
            finite_nonnegative(state.gain);
 }
 
+bool valid(const AdmCartesianState& state) noexcept {
+    return std::isfinite(state.x) && std::isfinite(state.y) && std::isfinite(state.z) &&
+           finite_nonnegative(state.gain);
+}
+
 bool valid(SampleFraction value) noexcept {
     return value.numerator < value.denominator;
 }
@@ -60,7 +65,8 @@ bool ordered_endpoints(const PhysicalRamp& ramp) noexcept {
     return ramp.begin_sample <= ramp.end_sample;
 }
 
-bool ordered_endpoints(const AdmPolarRamp& ramp) noexcept {
+template <class State>
+bool ordered_endpoints(const AdmRamp<State>& ramp) noexcept {
     return valid(ramp.begin_fraction) && valid(ramp.end_fraction) &&
            (ramp.begin_sample < ramp.end_sample ||
             (ramp.begin_sample == ramp.end_sample &&
@@ -123,6 +129,10 @@ bool valid(const AdmDirectSpeaker& speaker) noexcept {
     const PolarPosition max{speaker.azimuth_max.value_or(p.azimuth),
                             speaker.elevation_max.value_or(p.elevation),
                             speaker.distance_max.value_or(p.distance)};
+    const bool bounded = speaker.azimuth_min || speaker.azimuth_max || speaker.elevation_min ||
+                         speaker.elevation_max || speaker.distance_min || speaker.distance_max;
+    // Polar bounds do not apply to a Cartesian position.
+    if (speaker.cartesian && (!is_valid(*speaker.cartesian) || bounded)) return false;
     // Only elevation and distance have linearly ordered bounds.
     return is_valid(p) && is_valid(min) && is_valid(max) &&
            min.elevation <= max.elevation && min.distance <= max.distance &&
@@ -220,13 +230,24 @@ ObjectState sample_physical(const PhysicalRamp& ramp, std::int64_t sample) noexc
                                         detail::sample_distance(ramp.begin_sample, sample));
 }
 
-double gain_ramp_fraction(const AdmPolarRamp& ramp, std::int64_t sample) noexcept {
+namespace {
+template <class State>
+double adm_gain_fraction(const AdmRamp<State>& ramp, std::int64_t sample) noexcept {
     if (!detail::has_fractional_endpoints(ramp))
         return fraction(ramp.begin_sample, ramp.end_sample, sample);
     if (sample >= ramp.end_sample) return 1.0;
     if (sample < ramp.begin_sample) return 0.0;
     const auto [from_begin, to_end] = detail::adm_ramp_distances(ramp, sample);
     return from_begin / (from_begin + to_end);
+}
+} // namespace
+
+double gain_ramp_fraction(const AdmPolarRamp& ramp, std::int64_t sample) noexcept {
+    return adm_gain_fraction(ramp, sample);
+}
+
+double gain_ramp_fraction(const AdmCartesianRamp& ramp, std::int64_t sample) noexcept {
+    return adm_gain_fraction(ramp, sample);
 }
 
 } // namespace ooa

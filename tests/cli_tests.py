@@ -1931,6 +1931,29 @@ class AdmFileTests(unittest.TestCase):
         self.run_cli("render", self.work / "common-stereo.wav", "--target", "2.0", "-o", left)
         self.assertEqual(wave_planes(left), [[0.25, 0.125, -0.25, -0.125], [-0.5, -0.25, 0.5, 0.25]])
 
+    def test_cartesian_positions_are_reported_as_authored_and_rendered(self):
+        rows = self.rows("inspect", self.work / "cartesian.wav")
+        frame, = [r for r in rows if r["type"] == "frame"]
+        update, = frame["updates"]
+        self.assertEqual((update["kind"], update["begin_sample"], update["end_sample"]), (3, 0, 4))  # ADM_CARTESIAN
+        self.assertEqual((update["first"]["position"], update["last"]["position"]), ([-1, 1, 0], [1, 1, 0]))
+        self.assertEqual((update["begin_fraction"], update["end_fraction"]), (None, None))
+        direct = sorted(frame["direct_speakers"], key=lambda d: d["speaker_labels"])
+        self.assertEqual([(d["speaker_labels"], d["cartesian"], d["azimuth_min"]) for d in direct],
+                         [([], [-1, -1, 0], None), (["M+030"], [-1, 1, 0], None)])
+        self.require_renderer()
+        output = self.work / "cartesian-51.wav"
+        self.run_cli("render", self.work / "cartesian.wav", "--target", "5.1", "-o", output)
+        segment, = [json.loads(line) for line in Path(str(output) + ".jsonl").read_text().splitlines()
+                    if json.loads(line)["type"] == "segment"]
+        # Corner to corner the object pans from left to right; the labelled channel
+        # joins the left speaker and the rear-left corner is the left surround.
+        expected = {"front_left": [.25 * (1 - n / 4) + .125 for n in range(4)],
+                    "front_right": [.25 * n / 4 for n in range(4)], "surround_left": [-.125] * 4}
+        for speaker, plane in zip(segment["speakers"], wave_planes(output)):
+            for got, want in zip(plane, expected.get(speaker["name"], [0] * 4)):
+                self.assertAlmostEqual(got, want, delta=1e-6, msg=speaker["name"])
+
     def test_failures_report_the_adm_diagnostic_and_leave_no_output(self):
         output = self.work / "refused.wav"
         missing = self.run_cli("inspect", self.work / "programmes.wav", "--programme", "APR_10AA", "-o", output, code=1)

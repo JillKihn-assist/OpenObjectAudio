@@ -20,6 +20,12 @@ z =  distance × sin(elevation)
 
 `to_cartesian` 和 `to_polar` 实现该物理转换。ADM 的 Cartesian 对象元数据使用专门的感知空间转换；适配 ADM 时应采用 [BS.2127 §10 对应的 libear conversion API](https://github.com/ebu/libear/blob/2db69f8fcea0bc5db8a78e14a9c2ae6ed4283c15/include/ear/conversion.hpp)，同时处理位置及 extent。
 
+### ADM Cartesian 坐标
+
+ADM Cartesian 位置为 X 向右、Y 向前、Z 向上，扬声器立方体在三轴上各占 −1…1，场景帧按原样保留。通用场景渲染器用 [BS.2127 §10](https://www.itu.int/rec/R-REC-BS.2127/en) 的点转换（libear `pointCartToPolar`，对应 Python EAR `point_cart_to_polar`）求出方位、仰角和距离，只把方向交给 polar 点源面板器或 DirectSpeakers 面板器。转换后的距离等于 max(|X|, |Y|, |Z|)，立方体表面即单位距离：对象位置须在表面上，表面以内或以外的点与 polar 非单位距离一样返回 `unsupported_adm_distance`。运动在两个端点的扬声器增益之间插值，分数端点的处理与 polar 相同。DirectSpeakers 先按标签与 common pack 路由，标签对应不到目标扬声器时才使用转换后的位置；不接受 Cartesian bounds。
+
+BS.2127 为 Cartesian 元数据规定 allocentric 面板器，libear 未实现。这里的转换路径与 Python EAR 先 `to_polar` 再渲染的结果相同。对照参考为 Python EAR 5bb17b4：对象经 `to_polar` 后由 GainCalc 计算，7.1.4 与 5.1.4 各 14 个表面点（四个侧面、顶面、底面、棱与角）的增益与渲染器相差不超过 6e−8；7.1.4 床的 12 个标签带 Cartesian 位置时各自保留扬声器，与 Python EAR 的 Cartesian DirectSpeakers 结果相同；5.1.4 缺少的标签及无标签通道按转换后的位置分配，与 Python EAR 在该位置的结果一致。同一批点经 allocentric 面板器（BS.2051 标准布局）的增益仅作比较：转换后正好落在扬声器方向上的位置两者相同，其他位置差异可达 0.78，例如 7.1.4 的后左角 (−1, −1, 0)：转换路径分配到侧环绕与后环绕，allocentric 只给后环绕。测试见 [`renderer_tests.cpp`](../tests/renderer_tests.cpp)。
+
 命名角色与 custom ID 决定扬声器身份，位置决定实际几何。`top_front`、`top_side`、`top_middle` 是独立角色；宿主适配器依据真实端点语义建立映射。custom 角色使用正整数 ID，允许任意有效方向和正距离。LFE 的位置可省略，LFE 的信号路由由独立身份表达。
 
 `validate_layout` 检查身份唯一、坐标有限、角度范围和位置完整性。其职责是验证几何描述；具体 renderer 的三角剖分、层数、共面位置及标准安装范围由 renderer 准入规则检查。
@@ -61,7 +67,7 @@ BS.2051 表 5 的 2+5+0 使用 U±030；表 10 的 U±090 表示侧上方。`5.1
 
 `sample_object` 在经过验证且保持只读的轨道上执行 O(log N) 查找，使用物理 Cartesian 位置线性插值与线性幅度增益。增益 0 为静音、1 为单位增益；距离仅描述位置。时间差通过整数计算保留大时间戳下的单帧精度。该函数无分配、无锁、无 I/O；构造、修改和验证场景在工作线程进行。
 
-`EarRenderer` 对物理轨迹逐采样求 Cartesian 位置，再计算相应点源增益。ADM polar ramp 在两个端点的扬声器增益向量间插值，距离限定为 1。两条路径保留各自的时间语义。跨帧沿用原始 ramp 起止时间，不规则切分保持相同 PCM。相同 epoch 内的处理连续推进，reset 建立新的时间基准。
+`EarRenderer` 对物理轨迹逐采样求 Cartesian 位置，再计算相应点源增益。ADM polar 与 Cartesian ramp 在两个端点的扬声器增益向量间插值；polar 距离限定为 1，Cartesian 位置限定在立方体表面并先转换为方向（见上）。两条路径保留各自的时间语义。跨帧沿用原始 ramp 起止时间，不规则切分保持相同 PCM。相同 epoch 内的处理连续推进，reset 建立新的时间基准。
 
 ## 原生床与播放参考
 
@@ -89,7 +95,7 @@ E-AC-3 的 Ls/Rs 统一存为 `surround_left/right`，后环绕及 surround-dire
 | 极坐标对象位置、gain | `GainCalculatorObjects` 根据元数据计算增益 | 动态元数据逐段计算并按照格式时序形成增益轨迹 |
 | width / height / depth | `PolarExtentPanner` 参与对象增益计算 | 保留 ADM 单位与范围，验证点源、扩展源、距离变化 |
 | diffuse | 返回 direct / diffuse 两组增益 | 组合延迟补偿、decorrelator 与 DSP 后验收 |
-| ADM Cartesian | `conversion` 可转换位置和 extent；对象增益器对原生 Cartesian 返回 `not_implemented` | 显式转换并验证转换后的效果，原生 Cartesian renderer 另行评估 |
+| ADM Cartesian | `conversion` 可转换位置和 extent；对象与 DirectSpeakers 增益器对原生 Cartesian 返回 `not_implemented` | 点位置经 `pointCartToPolar` 转换后交给 polar 增益器，对照见[上文](#adm-cartesian-坐标)；allocentric 面板器另行评估 |
 | divergence / zoneExclusion / channelLock / screenRef / screenEdgeLock | 官方支持表与实现标明未实现 | 准入阶段返回属性级能力错误，扩展实现须经 Python EAR 对照 |
 | 标准扬声器与 custom geometry | 支持 BS.2051 及受限的相似分层布局 | 记录 nominal 与 actual position；OOA top-side 组合与任意 custom 布局需要独立资格测试 |
 | PCM 时序 | 提供 GainInterpolator、DelayBuffer、BlockConvolver 等组件 | 宿主组装完整 DSP 路径，明确延迟、尾部、分段与 reset |

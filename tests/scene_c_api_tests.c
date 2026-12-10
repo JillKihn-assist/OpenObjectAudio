@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // frame_create for what readers deliver (ABI 1.5): ADM DirectSpeakers elements and
-// ADM polar motions with fractional endpoints, queried back, older structure
-// prefixes, and frames rebuilt from an ADM reader's views that render alike.
+// ADM polar and Cartesian motions with fractional endpoints, queried back, older
+// structure prefixes, and frames rebuilt from an ADM reader's views that render alike.
 #include <ooa/ooa.h>
 
+#include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -219,6 +220,93 @@ static void test_prefixes_and_refusals(void) {
     CHECK(!frame);
 }
 
+/* The same scene in ADM Cartesian coordinates: the cube corners (-1, 1, 0) and
+   (1, 1, 0) convert to +30 and -30 degrees. */
+static void build_cartesian(scene* s, const char* const* labels) {
+    build(s, labels);
+    s->right.cartesian = 1;
+    s->right.cartesian_position = (ooa_vec3){1, 1, 0};
+    s->right.azimuth = 0; /* Not used for a Cartesian block. */
+    s->motion.kind = OOA_ADM_CARTESIAN;
+    s->motion.first = (ooa_endpoint){{-1, 1, 0}, 1};
+    s->motion.last = (ooa_endpoint){{1, 1, 0}, 1};
+}
+
+static ooa_status render_stereo(const scene* s, float out[2][samples]) {
+    ooa_render_config config = INIT(ooa_render_config);
+    config.profile = OOA_SCENE_PROFILE;
+    config.sample_rate = 48000;
+    config.epoch = 3;
+    config.layout = OOA_STEREO;
+    ooa_renderer* renderer = NULL;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+    ooa_frame* frame = NULL;
+    CHECK(create(s, &frame) == OOA_OK);
+    float* planes[2] = {out[0], out[1]};
+    const ooa_audio_buffer buffer = {sizeof(buffer), 2, samples, planes, NULL};
+    ooa_render_result result = INIT(ooa_render_result);
+    const ooa_status status = api.renderer_process(renderer, frame, &buffer, &result);
+    api.frame_release(frame);
+    api.renderer_destroy(renderer);
+    return status;
+}
+
+static void test_cartesian(void) {
+    const char* labels[2] = {"private:unmapped", "M+030"};
+    scene s;
+    build_cartesian(&s, labels);
+    ooa_frame* frame = NULL;
+    CHECK(create(&s, &frame) == OOA_OK);
+    ooa_adm_direct_speaker_view direct = INIT(ooa_adm_direct_speaker_view);
+    CHECK(api.adm_direct_speaker(frame, 1, &direct) == OOA_OK);
+    CHECK(direct.cartesian == 1 && direct.cartesian_position.x == 1 && direct.cartesian_position.y == 1 &&
+          direct.cartesian_position.z == 0 && !direct.azimuth_min.present);
+    CHECK(api.adm_direct_speaker(frame, 0, &direct) == OOA_OK && direct.cartesian == 0);
+    /* A view ending before the Cartesian fields cannot describe a Cartesian block. */
+    ooa_adm_direct_speaker_view old = {.struct_size = (uint32_t)offsetof(ooa_adm_direct_speaker_view, cartesian)};
+    CHECK(api.adm_direct_speaker(frame, 1, &old) == OOA_ABI_MISMATCH);
+    CHECK(api.adm_direct_speaker(frame, 0, &old) == OOA_OK && old.azimuth == 30);
+    ooa_update_view update = INIT(ooa_update_view);
+    CHECK(api.frame_update(frame, 0, &update) == OOA_OK);
+    CHECK(update.kind == OOA_ADM_CARTESIAN && update.first.position.x == -1 && update.first.position.y == 1 &&
+          update.first.position.z == 0 && update.last.position.x == 1 && update.last.position.y == 1);
+    CHECK(update.begin_fraction.numerator == 3 && update.begin_fraction.denominator == 4 &&
+          update.end_fraction.numerator == 1 && update.end_fraction.denominator == 4);
+    api.frame_release(frame);
+
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        scene polar;
+        build(&polar, labels);
+        float a[2][samples], b[2][samples];
+        CHECK(render_stereo(&polar, a) == OOA_OK && render_stereo(&s, b) == OOA_OK);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int n = 0; n < samples; ++n) CHECK(fabsf(a[ch][n] - b[ch][n]) <= 1e-6f);
+        /* Inside the cube there is no unit-distance direction to pan. */
+        s.motion.last.position = (ooa_vec3){0.5, 0.5, 0};
+        CHECK(render_stereo(&s, b) == OOA_UNSUPPORTED);
+    }
+
+    build_cartesian(&s, labels);
+    s.right.cartesian = 2;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_cartesian(&s, labels);
+    s.right.cartesian_reserved = 1;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_cartesian(&s, labels);
+    s.right.azimuth_min = (ooa_adm_optional_double){1, -45}; /* Polar bounds do not apply. */
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_cartesian(&s, labels);
+    s.right.cartesian_position.z = NAN;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_cartesian(&s, labels);
+    s.motion.first.position.y = INFINITY;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    build_cartesian(&s, labels);
+    s.motion.last.gain = -1;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    CHECK(!frame);
+}
+
 typedef struct {
     uint8_t* data;
     uint64_t size;
@@ -265,7 +353,8 @@ static ooa_frame* rebuild(const ooa_frame* source) {
             CHECK(api.adm_direct_speaker(source, i, &v) == OOA_OK);
             direct[i] = (ooa_adm_direct_speaker_desc){sizeof(ooa_adm_direct_speaker_desc), 0, v.azimuth, v.elevation,
                 v.distance, v.gain, v.azimuth_min, v.azimuth_max, v.elevation_min, v.elevation_max, v.distance_min,
-                v.distance_max, v.low_pass, v.high_pass, v.common_pack_id, v.speaker_labels, v.speaker_label_count};
+                v.distance_max, v.low_pass, v.high_pass, v.common_pack_id, v.speaker_labels, v.speaker_label_count,
+                v.cartesian, 0, v.cartesian_position};
             elements[i].adm_direct_speaker = &direct[i];
             continue;
         }
@@ -365,9 +454,11 @@ int main(int argc, char** argv) {
     CHECK(ooa_get_api(OOA_ABI_MAJOR, 5, sizeof(api), &api) == OOA_OK);
     test_create_and_query();
     test_prefixes_and_refusals();
+    test_cartesian();
     if (argc == 2 && supported(OOA_CAP_ADM_READ) && supported(OOA_CAP_SCENE_RENDER)) {
         test_rebuilt_adm(argv[1], "programmes.wav", OOA_STEREO, 2);
         test_rebuilt_adm(argv[1], "height-bed.wav", OOA_7_1_2_TOP_SIDE, 10);
+        test_rebuilt_adm(argv[1], "cartesian.wav", OOA_5_1, 6);
     }
     return 0;
 }

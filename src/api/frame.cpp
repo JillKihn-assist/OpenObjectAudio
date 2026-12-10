@@ -42,10 +42,14 @@ ooa_status make_adm_direct_speaker(const ooa_element_desc& input, AdmDirectSpeak
     auto status = host::input(input.adm_direct_speaker, d, OOA_END_FIELD(ooa_adm_direct_speaker_desc, gain));
     if (status != OOA_OK)
         return status;
-    if (d.reserved || (d.speaker_label_count && !d.speaker_labels) || d.speaker_label_count > 1024)
+    if (d.reserved || d.cartesian > 1 || d.cartesian_reserved ||
+        (d.speaker_label_count && !d.speaker_labels) || d.speaker_label_count > 1024)
         return OOA_INVALID_ARGUMENT;
     out.signal = SignalId(*input.signal_ids);
     out.position = {d.azimuth, d.elevation, d.distance};
+    if (d.cartesian)
+        out.cartesian = CartesianPosition{d.cartesian_position.x, d.cartesian_position.y,
+                                          d.cartesian_position.z};
     out.gain = d.gain;
     out.azimuth_min = bound(d.azimuth_min);
     out.azimuth_max = bound(d.azimuth_max);
@@ -108,6 +112,13 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
                                       {b.position.x, b.position.y, b.position.z, b.gain},
                                       sample_fraction(m.begin_fraction),
                                       sample_fraction(m.end_fraction)};
+            } else if (m.kind == OOA_ADM_CARTESIAN) {
+                motion = AdmCartesianRamp{m.begin_sample,
+                                          m.end_sample,
+                                          {a.position.x, a.position.y, a.position.z, a.gain},
+                                          {b.position.x, b.position.y, b.position.z, b.gain},
+                                          sample_fraction(m.begin_fraction),
+                                          sample_fraction(m.end_fraction)};
             } else
                 return OOA_UNSUPPORTED;
             if (initial)
@@ -134,6 +145,10 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
 
 ooa_endpoint endpoint(const ObjectState& s) { return {{s.position.x, s.position.y, s.position.z}, s.gain}; }
 ooa_endpoint endpoint(const AdmPolarState& s) { return {{s.azimuth, s.elevation, s.distance}, s.gain}; }
+ooa_endpoint endpoint(const AdmCartesianState& s) { return {{s.x, s.y, s.z}, s.gain}; }
+uint32_t motion_kind(const PhysicalRamp&) { return OOA_PHYSICAL_LINEAR; }
+uint32_t motion_kind(const AdmPolarRamp&) { return OOA_ADM_POLAR; }
+uint32_t motion_kind(const AdmCartesianRamp&) { return OOA_ADM_CARTESIAN; }
 
 void scene_views(ooa_frame& f) {
     for (const auto& p : f.scene->data().planes) {
@@ -166,15 +181,15 @@ void scene_views(ooa_frame& f) {
             const auto add = [&](const ObjectMotion& m, uint32_t activation) {
                 auto& update = f.updates.emplace_back().view;
                 update.element_id = out.view.element_id;
-                update.kind = std::holds_alternative<PhysicalRamp>(m) ? OOA_PHYSICAL_LINEAR : OOA_ADM_POLAR;
-                if (const auto* polar = std::get_if<AdmPolarRamp>(&m)) {
-                    update.begin_fraction = {polar->begin_fraction.numerator, polar->begin_fraction.denominator};
-                    update.end_fraction = {polar->end_fraction.numerator, polar->end_fraction.denominator};
-                }
                 update.activation = activation;
                 update.absolute_time_known = 1;
                 std::visit(
                     [&](const auto& ramp) {
+                        update.kind = motion_kind(ramp);
+                        if constexpr (!std::is_same_v<std::decay_t<decltype(ramp)>, PhysicalRamp>) {
+                            update.begin_fraction = {ramp.begin_fraction.numerator, ramp.begin_fraction.denominator};
+                            update.end_fraction = {ramp.end_fraction.numerator, ramp.end_fraction.denominator};
+                        }
                         update.begin_sample = ramp.begin_sample;
                         update.end_sample = ramp.end_sample;
                         update.first = endpoint(ramp.first);
