@@ -279,14 +279,20 @@ def _fraction(f: FractionStruct) -> Fraction:
     return Fraction(f.numerator, f.denominator) if f.numerator else Fraction(0)
 
 
+def _has_field(value: C.Structure, name: str) -> bool:
+    field = getattr(type(value), name)
+    return field.offset + field.size <= value.struct_size
+
+
 def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None, params=None) -> Endpoint:
     size = (extent.width, extent.height, extent.depth) if extent is not None else (0.0, 0.0, 0.0)
     lock, divergence, zones = None, (0.0, 0.0), []
     if params:
         p = params.contents
-        if p.channel_lock:
-            lock = ChannelLock(p.max_distance if p.max_distance_known else None)
-        divergence = (p.divergence, p.azimuth_range)
+        if _has_field(p, "channel_lock") and p.channel_lock:
+            lock = ChannelLock(p.max_distance if _has_field(p, "max_distance") and p.max_distance_known else None)
+        divergence = (p.divergence if _has_field(p, "divergence") else 0.0,
+                      p.azimuth_range if _has_field(p, "azimuth_range") else 0.0)
         for i in range(p.zones.count):
             z = ZoneStruct.from_address(p.zones.data + i * p.zones.stride)
             zones.append(PolarZone(z.min_elevation, z.max_elevation, z.min_azimuth, z.max_azimuth) if z.kind == 0
