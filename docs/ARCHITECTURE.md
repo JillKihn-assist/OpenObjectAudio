@@ -274,7 +274,7 @@ decoder数据路径失败统一进入需reset的Error状态；已移交帧按引
 
 ADM/BW64 的 `adm_direct_polar_v1` 已实现原始 PCM 与来源绑定、分数采样时间线和通用场景读取。[C ABI 1.4](HOST_API.md#admbw64-的-c-接口)提供可选读取、seek、绑定元数据和 ADM 原生场景视图。渲染使用通用场景能力。[独立 C++ 套件](../tests/installed_adm/README.md)公开 Reader、SceneFrame、扬声器几何及 EarRenderer 的明确子集，要求匹配的 C++ 工具链并随版本重新编译。其余 C++ 接口继续作为内部原型演进。具体输入和处理范围见 [ADM/BW64 合同](formats/adm-bw64.md)，测试数量和平台范围以对应构建记录为准。
 
-IAMF v2.0.0 与 OAR v1.0.0 由固定的 libiamf 与 liboar 适配：[C ABI 1.3](HOST_API.md#iamfoar-的-c-接口)接收原始描述符与时间单元，选择 mix presentation，导出渲染前元素 PCM、参数与 OAR 渲染结果；C++ 套件与 CLI 另读取 MP4 中的 IAMF 轨。范围见 [IAMF/OAR 合同](formats/iamf-oar.md)。
+IAMF v2.0.0 与 OAR v1.0.0 由固定的 libiamf 与 liboar 适配：[C ABI 1.3](HOST_API.md#iamfoar-的-c-接口)接收原始描述符与时间单元，选择 mix presentation，导出渲染前元素 PCM、参数与 OAR 渲染结果；C ABI 1.5 另提供解码前的描述符目录与 MP4 中 IAMF 轨的样本表，C++ 套件与 CLI 同样读取 MP4。范围见 [IAMF/OAR 合同](formats/iamf-oar.md)。
 
 | 决策 | 当前方向 | 稳定前所需证据 |
 | --- | --- | --- |
