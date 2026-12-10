@@ -1,0 +1,72 @@
+diff --git a/code/src/iamf_dec/codec/flac/flac_multistream_decoder.c b/code/src/iamf_dec/codec/flac/flac_multistream_decoder.c
+index 4bb87d2..bc2923b 100644
+--- a/code/src/iamf_dec/codec/flac/flac_multistream_decoder.c
++++ b/code/src/iamf_dec/codec/flac/flac_multistream_decoder.c
+@@ -63,10 +63,15 @@ static FLAC__StreamDecoderReadStatus flac_stream_read(
+     void *client_data) {
+   flac_decoder_handle_t *handle = (flac_decoder_handle_t *)client_data;
+   if (handle->packet) {
+-    trace("read stream %d data", handle->packet_size);
+-    memcpy(buffer, handle->packet, handle->packet_size);
+-    *bytes = handle->packet_size;
+-    handle->packet = 0;
++    /* OpenObjectAudio: at most the *bytes libFLAC's buffer holds; the rest
++       of the packet follows in the next reads. */
++    size_t n = handle->packet_size < *bytes ? handle->packet_size : *bytes;
++    trace("read stream %d of %d bytes", (int)n, handle->packet_size);
++    memcpy(buffer, handle->packet, n);
++    *bytes = n;
++    handle->packet += n;
++    handle->packet_size -= (uint32_t)n;
++    if (!handle->packet_size) handle->packet = 0;
+     return FLAC__STREAM_DECODER_READ_STATUS_CONTINUE;
+   } else {
+     error("The data is incomplete.");
+@@ -82,6 +87,16 @@ static FLAC__StreamDecoderWriteStatus flac_stream_write(
+   char *out = (char *)handle->buffer;
+   int fss = 0;
+ 
++  /* OpenObjectAudio: a frame keeps the channels of the stream's STREAMINFO
++     and fits the per-channel buffer. */
++  if (frame->header.channels != handle->stream_info.channels ||
++      frame->header.blocksize > def_max_flac_frame_size) {
++    error("frame of %u channels and %u samples in a stream of %u channels",
++          frame->header.channels, frame->header.blocksize,
++          handle->stream_info.channels);
++    return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
++  }
++
+   handle->fs = frame->header.blocksize;
+   fss = handle->fs * sizeof(FLAC__int32);
+ 
+@@ -171,6 +186,14 @@ static int flac_multistream_decode_native(flac_ms_decoder_t *st,
+       return IAMF_ERR_INTERNAL;
+     }
+ 
++    /* OpenObjectAudio: the samples of every substream fill the same span of
++       the planar output, at most the frame. */
++    if (handle->fs > (uint32_t)frame_size ||
++        (i && handle->fs != st->handles[0].fs)) {
++      error("stream %d decodes %d samples in a frame of %d", i, handle->fs,
++            frame_size);
++      return IAMF_ERR_INVALID_PACKET;
++    }
+     if (handle->fs != frame_size)
+       warn("Different frame size %d vs %d", frame_size, handle->fs);
+ 
+@@ -259,6 +282,15 @@ flac_ms_decoder_t *flac_multistream_decoder_open(uint8_t *config, uint32_t size,
+       ret = IAMF_ERR_INTERNAL;
+       break;
+     }
++
++    /* OpenObjectAudio: a coupled substream decodes to two channels, the
++       others to one, as the output buffers are sized. */
++    if (handle->stream_info.channels != (i < coupled_streams ? 2u : 1u)) {
++      error("stream %d has %u channels in its STREAMINFO", i,
++            handle->stream_info.channels);
++      ret = IAMF_ERR_INVALID_PACKET;
++      break;
++    }
+   }
+ 
+   if (ret < 0) {

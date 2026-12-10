@@ -30,13 +30,18 @@ constexpr std::uint32_t profile_advanced_2 = 5; // IAMF section 4: Simple 0 ... 
 
 inline bool audio_frame(unsigned type) { return type >= obu_audio_frame && type <= obu_audio_frame_id17; }
 
-// The codecs this build's libiamf decodes: LPCM always, Opus with the pinned libopus.
+// The codecs this build's libiamf decodes: LPCM always, Opus and FLAC with
+// the pinned libopus and libFLAC.
 inline const std::vector<std::string>& decoded_codecs() {
+    static const std::vector<std::string> codecs{
+        "ipcm",
 #ifdef OOA_IAMF_OPUS
-    static const std::vector<std::string> codecs{"ipcm", "Opus"};
-#else
-    static const std::vector<std::string> codecs{"ipcm"};
+        "Opus",
 #endif
+#ifdef OOA_IAMF_FLAC
+        "fLaC",
+#endif
+    };
     return codecs;
 }
 // Why a codec configuration is not decoded, or nothing when it is: a decoded

@@ -107,6 +107,7 @@ struct IamfReader::State {
     // Data OBUs libiamf took since it last completed a temporal unit.
     std::set<std::uint64_t> unit_substreams;
     bool unit_open{};
+    std::optional<std::uint64_t> undecoded; // Start of a complete unit libiamf gave no frame for.
 
     explicit State(IamfReaderConfig c) : config(c), next_sample(c.start_sample) { open(); }
     ~State() { close(); }
@@ -528,6 +529,22 @@ struct IamfReader::State {
         });
     }
 
+    // libiamf took every substream of the selected elements in the open unit.
+    bool unit_complete() {
+        return std::ranges::all_of(elements, [&](const IamfElementInfo& e) {
+            return std::ranges::all_of(substreams[e.id], [&](std::uint64_t s) { return unit_substreams.contains(s); });
+        });
+    }
+
+    // libiamf decodes a unit as soon as its last required substream arrives;
+    // when decoding fails it drops the unit with a log line alone and parses
+    // on, which would shift every later unit. A complete unit without a frame
+    // is that failure, reported at the unit's start.
+    IamfStatus undecoded_unit() {
+        return fail(IamfStage::element, IamfStatus::invalid_data, undecoded.value_or(unit_offset),
+                    "libiamf decoded no frame from temporal unit " + std::to_string(units));
+    }
+
     // Records the audio frames libiamf took in [begin, end) of the buffer that
     // belong to the selected presentation: a temporal unit not yet completed.
     void note_taken(std::size_t begin, std::size_t end) {
@@ -541,6 +558,10 @@ struct IamfReader::State {
             // frame, including audio for presentations the decoder skipped.
             // Redundant descriptors can appear between units (section 5.1).
             if (obu.type == obu_temporal_delimiter || (!remaining_streams && !(obu.flags & 4) && !descriptor(obu.type))) {
+                if (unit_open && !unit_delivered && unit_complete()) {
+                    undecoded = unit_offset;
+                    return;
+                }
                 unit_offset = consumed + (begin - first);
                 remaining_streams = stream_count;
             }
@@ -567,6 +588,7 @@ struct IamfReader::State {
     // drops it without an error.
     IamfStatus check_last_unit() {
         if (!unit_open) return IamfStatus::ok;
+        if (unit_complete()) return undecoded_unit();
         std::string missing;
         for (const auto& e : elements)
             for (auto s : substreams[e.id])
@@ -625,6 +647,7 @@ struct IamfReader::State {
             // ending at their unit's audio OBU. Resolve its start for errors and frames alike.
             note_taken(used, used + taken);
             if (const auto status = after_call(result, consumed); status != IamfStatus::ok) return status;
+            if (undecoded) return undecoded_unit();
             if (!taken) break;
             if (unit_delivered) {
                 auto& frame = ready.back();
@@ -638,6 +661,8 @@ struct IamfReader::State {
                 unit_delivered = false;
                 unit_open = false;
                 unit_substreams.clear();
+            } else if (unit_open && unit_complete()) {
+                return undecoded_unit();
             }
         }
         buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(used));

@@ -62,7 +62,7 @@ python3 tools/build_sdk.py materials --check /path/to/materials
 | libbw64 0.10.0 | [bw64/pinned.json](../third_party/bw64/pinned.json) |
 | ETSI TS 103 420 V1.2.1 与 TS 103 190-2 V1.2.1 电子附件 | [third_party/etsi](../third_party/etsi/README.md)；使用与分发条件见该说明 |
 | liboar（a7a5cc8）、Abseil 20250512.1、GoogleTest 1.17.0、PFFFT（0aec032） | [oar/pinned.json](../third_party/oar/pinned.json)；Eigen 沿用 libear 的固定归档 |
-| libiamf 2.0.1 的 `code/` 目录、libopus 1.5.2 | [iamf/pinned.json](../third_party/iamf/pinned.json) |
+| libiamf 2.0.1 的 `code/` 目录、libopus 1.5.2、libFLAC 1.5.0 | [iamf/pinned.json](../third_party/iamf/pinned.json) |
 
 PFFFT 与 libiamf 的构建材料为固定提交的 `git archive` 普通 tar，按 LF 换行写出。`materials` 输出的 `git` 字段给出仓库、提交、目录前缀和路径。macOS 工作流用部分克隆和稀疏检出生成 libiamf 的 `code/` 归档，再核对固定摘要。libiamf 完整标签树约含 5 GB 一致性测试素材。
 

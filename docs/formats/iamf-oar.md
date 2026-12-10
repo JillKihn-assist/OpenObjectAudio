@@ -69,9 +69,10 @@ OAR 的双耳渲染器（OBR）把通道和对象元素编码为三阶 Ambisonic
 | GoogleTest | 1.17.0 | 同上，仅满足 OBR 构建声明，不进入产物 | BSD-3-Clause |
 | libiamf | 2.0.1 | [third_party/iamf](../../third_party/iamf/README.md)（`code/` 目录的 `git archive`） | BSD-3-Clause-Clear、AOM 专利许可 1.0；Speex 重采样器与 wav 写出器的随附许可 |
 | libopus | 1.5.2 | 同上（官方发布包，关闭 SIMD 内建函数） | BSD-3-Clause |
+| libFLAC | 1.5.0 | 同上（官方发布包，C 静态库，不带 Ogg，不用汇编例程） | BSD-3-Clause |
 | FFmpeg 的 Opus 解码器 | 9.0.2 | [third_party/ffmpeg](../../third_party/ffmpeg/README.md#opus-参考解码器)，只作测试的独立参考，不进入产物 | LGPL-2.1-or-later |
 
-libiamf 解 LPCM 与 Opus，不获取 FLAC 与 fdk-aac。fdk-aac 的许可另附专利与使用条件，接入 AAC 前需要单独的许可审查；FLAC 可按同样方式固定后加入。
+libiamf 解 LPCM、Opus 与 FLAC，不获取 fdk-aac。fdk-aac 的许可另附专利与使用条件，接入 AAC 前需要单独的许可审查。
 
 ## 首个交付子集
 
@@ -79,7 +80,7 @@ libiamf 解 LPCM 与 Opus，不获取 FLAC 与 fdk-aac。fdk-aac 的许可另附
 | --- | --- | --- |
 | Profile | IA 序列头的 primary/additional profile 在 libiamf 2.0.1 支持范围内（启用 Opus 后其能力串为 `iamf.005.005.ipcm;iamf.005.005.Opus`，即至 Advanced-2） | 更高或保留的 profile 值 |
 | 载体 | 原始 IAMF OBU 序列，任意分块输入；ISO 基础媒体文件中的 IAMF 轨（普通与分片，见 [MP4 中的 IAMF](#mp4-中的-iamf)） | 一条轨中的多个样本项、`stz2` 样本大小、速率不为 1 的 edit、其他容器（Matroska 等） |
-| 编码 | LPCM（`ipcm`）与 Opus（见 [Opus](#opus)），48 kHz | AAC-LC、FLAC 及其他采样率 |
+| 编码 | LPCM（`ipcm`）、Opus（见 [Opus](#opus)）与 FLAC（见 [FLAC](#flac)），48 kHz | AAC-LC 及其他采样率 |
 | 元素 | 对象元素（1 或 2 个对象）与单层声道元素；场景元素按 ACN 身份交付 PCM | 可伸缩多层声道元素（声明多层即拒绝）、场景元素到场景模型的绑定 |
 | 参数 | 对象位置（极坐标、笛卡尔）、mix gain、element gain offset，子块边界与贝塞尔控制点按 IAMF 7.5 节换算到样本；OAR 渲染 STEP、线性与贝塞尔动画 | demixing 与 recon gain 参数的应用 |
 | 呈现 | 按 ID 选择 mix presentation；缺省时取第一个；OAR 渲染至多两个 sub-mix，各用自己的输出 mix gain | 交互选择以外的偏好规则、两个以上的 sub-mix |
@@ -163,6 +164,14 @@ libiamf 以固定的 libopus 解码 Opus 子流（IAMF 3.13.1 节）：每个子
 - MP4：同一码流写成普通与分片 MP4，`roll` 组写在 `stbl`、各 `traf` 或版本 2 默认项中，或像 libiamf 的一致性素材那样只写组描述（推定归属），读出的距离都等于编码配置的 `audio_roll_distance`、全部样本归属；解码结果与原始序列相同，按读出的距离预滚动后在开头附近、中间与最后一个样本处 seek，起始帧与原始序列的 seek 相同，输出逐样本相同。
 
 `ooa.iamf_opus_reference` 以 FFmpeg 自己的 Opus 解码器（固定的 FFmpeg 9.0.2，不经 libopus）作为独立参考，解码同一批包：从头解码与上述 seek（同样的预滚动起点、裁剪与丢弃）各段都要通过 `opus_compare` 判据，即 RFC 6716 第 6 节判断解码器输出与参考解码器输出一致的规则（[移植](../../tests/fixtures/opus_compare.hpp)自 libopus 1.5.2 的 `opus_compare.c`，以 FFmpeg 的输出为参考），并且对齐：在 ±48 个样本内找出参考与输出最吻合的偏移，CELT 必须是 0 且该处信噪比不低于 80 dB；SILK 与 hybrid 的输出经过 RFC 6716 留给实现的重采样器（libopus 自带，FFmpeg 用 libswresample），两个解码器相差几个样本与一段滤波响应，因此最佳偏移在 ±3 个样本内、该处信噪比不低于 20 dB 即可。
+
+## FLAC
+
+libiamf 以固定的 libFLAC 解码 FLAC 子流（IAMF 3.11.4 节）：编码配置的 `decoder_config` 是 FLAC 的 METADATA_BLOCK（首个为 STREAMINFO），每个子流是一路单声道或耦合立体声 FLAC 流，音频帧 OBU 携带一个 FLAC 帧。libiamf 为每个子流建一个 libFLAC 解码器，耦合子流使用 STREAMINFO 原样、单声道子流把其中的声道数改为 1；样本按 STREAMINFO 的位深除以 2^(位深 − 1) 换成浮点。FLAC 帧各自独立、没有预滚动，因此从任一时间单元开始解码与从头解码的样本相同。裁剪与其他编码一样由音频帧 OBU 的裁剪字段表达。
+
+libiamf 2.0.1 的 FLAC 封装把整个音频帧复制进 libFLAC 每次请求的读取缓冲（8192 字节），不顾其大小，也不核对帧的声道数与样本数，超过 8 KB 的帧（例如 24 位立体声噪声）即写出堆缓冲区。固定补丁 [`flac-bounds.patch`](../../third_party/iamf/flac-bounds.patch) 让读取回调每次至多复制 libFLAC 请求的字节数，其余在后续读取中交付；声道数与所属子流的 STREAMINFO 不同或块长超过其缓冲的帧被拒绝，样本数多于编码配置帧长或与同一单元其他子流不同的帧被拒绝，耦合子流的 STREAMINFO 须为立体声、其余为单声道。libiamf 解码一个单元失败时只记日志并丢弃该单元、继续解析，后续单元会因此提前；读取器在一个单元的所需子流全部交给 libiamf 而未得到帧时，以 `element` 阶段的无效数据报告，字节偏移为该单元的起点。
+
+`ooa.iamf_flac` 用固定的 libFLAC 自写码流验证：每个子流单独编码，耦合对编为立体声 FLAC、其余编为单声道，共用首个子流的 STREAMINFO。FLAC 无损，独立的参考就是源信号本身：mono（16 位，960 样本帧）、立体声（16 位，480 样本帧，开头裁 100、末尾裁 77 个样本）、5.1（24 位，1024 样本帧）与 7.1.4（24 位，480 样本帧）的每个样本都等于源样本除以 2^(位深 − 1)，每个声道在 liboar 顺序中的平面上，源信号含音调、噪声段与正负满幅值；逐字节与随机分块输入、`reset()` 后重放、从第三个时间单元开始解码的结果与整块解码逐样本相同；描述符目录从 STREAMINFO 读出 48 kHz 与位深，presentation 可解码，绑定为具名声道床。24 位立体声白噪声的 4096 样本帧（每帧约 24 KB）同样逐样本无损；960 样本的帧配 480 样本的编码配置、立体声 STREAMINFO 下的单声道帧都在完成首个单元的那次输入时以“libiamf 未从时间单元 0 解码出帧”报告，偏移为该单元起点；耦合子流的 STREAMINFO 声明 8 声道时 libiamf 不配置该 presentation。
 
 ## 命令行
 

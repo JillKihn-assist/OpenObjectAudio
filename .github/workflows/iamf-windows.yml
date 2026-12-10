@@ -69,7 +69,7 @@ jobs:
                   data = fetch(row["url"])
               if hashlib.sha256(data).hexdigest() != row["sha256"]:
                   sys.exit(f"{row['name']}: SHA-256 mismatch")
-              suffix = ".tar.gz" if data[:2] == b"\x1f\x8b" else ".tar"
+              suffix = ".tar.gz" if data[:2] == b"\x1f\x8b" else ".tar.xz" if data[:6] == b"\xfd7zXZ\x00" else ".tar"
               (out / f"{row['name']}{suffix}").write_bytes(data)
               print(row["name"], row["sha256"])
           EOF
@@ -84,7 +84,8 @@ jobs:
           cmake --build "$RUNNER_TEMP/oar-build" --config Release --parallel 4
           cmake --install "$RUNNER_TEMP/oar-build" --config Release
           cmake -S third_party/iamf -B "$RUNNER_TEMP/iamf-build" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/iamf" \
-            -DIAMF_ARCHIVE="$m/libiamf.tar" -DOPUS_ARCHIVE="$m/opus.tar.gz" -DOAR_PREFIX="$RUNNER_TEMP/oar"
+            -DIAMF_ARCHIVE="$m/libiamf.tar" -DOPUS_ARCHIVE="$m/opus.tar.gz" -DFLAC_ARCHIVE="$m/flac.tar.xz" \
+            -DOAR_PREFIX="$RUNNER_TEMP/oar"
           cmake --build "$RUNNER_TEMP/iamf-build" --config Release --parallel 4
           cmake --install "$RUNNER_TEMP/iamf-build" --config Release
 

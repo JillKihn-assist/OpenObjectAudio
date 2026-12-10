@@ -17,10 +17,12 @@
   "oar_commit": "a7a5cc890ee088e71ff6dc13628e6e7fe74a1481",
   "codecs": [
     "ipcm",
-    "Opus"
+    "Opus",
+    "fLaC"
   ],
   "patches_sha256": {
-    "observer.patch": "f12b2d416f38ff30f244f3cbdcd43a134af0b2176cce8ca6e3f1d8e00e124840"
+    "observer.patch": "f12b2d416f38ff30f244f3cbdcd43a134af0b2176cce8ca6e3f1d8e00e124840",
+    "flac-bounds.patch": "e7d73c537a852003f63ab51a68d6b75c3e42bf7ca6c9322f845d4f3f7cbf97dd"
   },
   "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
   "license_files": [
@@ -40,6 +42,18 @@
       "license": "BSD-3-Clause",
       "license_files": [
         "COPYING"
+      ]
+    },
+    "flac": {
+      "project": "libFLAC",
+      "version": "1.5.0",
+      "archive_url": "https://github.com/xiph/flac/releases/download/1.5.0/flac-1.5.0.tar.xz",
+      "archive_sha256": "f2c1c76592a82ffff8413ba3c4a1299b6c7ab06c734dee03fd88630485c2b920",
+      "archive_note": "Also listed in https://downloads.xiph.org/releases/flac/SHA256SUMS.txt",
+      "archive_root": "flac-1.5.0",
+      "license": "BSD-3-Clause",
+      "license_files": [
+        "COPYING.Xiph"
       ]
     }
   }

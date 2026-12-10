@@ -186,7 +186,7 @@ static void test_catalogue(const bytes* raw, const bytes* mixed) {
     ooa_iamf_catalogue* second = catalogue(mixed, mixed->size, 1, OOA_OK);
     CHECK(api.iamf_catalogue_info(second, &info) == OOA_OK);
     CHECK(info.codec_count == 4 && info.presentation_count == 5);
-    const char* codecs[4] = {"ipcm", "fLaC", "ipcm", "ipcm"};
+    const char* codecs[4] = {"ipcm", "mp4a", "ipcm", "ipcm"};
     for (uint32_t i = 0; i < 4; ++i) {
         CHECK(api.iamf_codec(second, i, &codec) == OOA_OK);
         CHECK(same(codec.codec, codecs[i]) && codec.decoded == (i != 1));
@@ -194,7 +194,7 @@ static void test_catalogue(const bytes* raw, const bytes* mixed) {
     CHECK(api.iamf_codec(second, 2, &codec) == OOA_OK && codec.sample_rate == 44100);
     CHECK(api.iamf_audio_element(second, 3, &element) == OOA_OK);
     CHECK(element.id == 40 && element.layers == 2 && element.substream_count == 4);
-    /* Only presentation 1 decodes: FLAC, 44.1 kHz, two layers and a second LPCM frame size are refused. */
+    /* Only presentation 1 decodes: AAC, 44.1 kHz, two layers and a second LPCM frame size are refused. */
     for (uint32_t p = 0; p < 5; ++p) {
         ooa_iamf_presentation_view presentation = INIT(ooa_iamf_presentation_view);
         CHECK(api.iamf_presentation(second, p, &presentation) == OOA_OK && presentation.id == p + 1);
