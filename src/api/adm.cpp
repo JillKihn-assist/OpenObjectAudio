@@ -2,7 +2,7 @@
 #include "internal.hpp"
 
 #ifdef OOA_HAVE_ADM
-#include <ooa/adm_reader.hpp>
+#include "adm_diagnostic.hpp"
 #include <istream>
 
 namespace {
@@ -59,58 +59,14 @@ struct ooa_adm_metadata {
 namespace host {
 namespace {
 #ifdef OOA_HAVE_ADM
-void message(ooa_adm_diagnostic& d, std::string_view text) noexcept {
-    d.message_bytes = text.size();
-    const auto bytes = std::min(text.size(), sizeof(d.message) - 1);
-    if (bytes) std::memcpy(d.message, text.data(), bytes);
-    d.message[bytes] = 0;
-}
-
-ooa_status error_status(ooa::AdmErrorKind kind) noexcept {
-    using enum ooa::AdmErrorKind;
-    switch (kind) {
-    case invalid_argument: return OOA_INVALID_ARGUMENT;
-    case io: return OOA_IO_ERROR;
-    case invalid_data: return OOA_CORRUPT;
-    case unsupported: return OOA_UNSUPPORTED;
-    case resource_limit: return OOA_LIMIT_EXCEEDED;
-    case missing_programme: return OOA_NOT_FOUND;
-    case ambiguous_binding: return OOA_BINDING_UNRESOLVED;
-    }
-    return OOA_DEPENDENCY_ERROR;
-}
-
-uint32_t error_stage(ooa::AdmStage stage) noexcept {
-    using enum ooa::AdmStage;
-    switch (stage) {
-    case container: return OOA_ADM_STAGE_CONTAINER;
-    case xml: return OOA_ADM_STAGE_XML;
-    case binding: return OOA_ADM_STAGE_BINDING;
-    case timeline: return OOA_ADM_STAGE_TIMELINE;
-    case reader: return OOA_ADM_STAGE_READER;
-    }
-    return OOA_ADM_STAGE_READER;
-}
-
 template<class Operation>
 ooa_status reader_call(ReadAtBuffer& buffer, ooa_adm_diagnostic& d, Operation operation) {
     buffer.failed_offset.reset();
     try {
         return operation();
     } catch (const ooa::AdmReaderError& error) {
-        const auto& detail = error.diagnostic();
-        const auto offset = buffer.failed_offset ? buffer.failed_offset : detail.byte_offset;
-        d.stage = error_stage(detail.stage);
-        d.byte_known = offset.has_value();
-        d.byte_offset = offset.value_or(0);
-        d.xml_line_known = detail.xml_line.has_value();
-        d.xml_line = detail.xml_line.value_or(0);
-        d.xml_column_known = detail.xml_column.has_value();
-        d.xml_column = detail.xml_column.value_or(0);
-        d.chna_row_known = detail.chna_row.has_value();
-        d.chna_row = detail.chna_row.value_or(0);
-        message(d, detail.message);
-        return buffer.failed_offset ? OOA_IO_ERROR : error_status(detail.kind);
+        ooa::adm_detail::copy_diagnostic(d, error.diagnostic(), buffer.failed_offset);
+        return d.status;
     }
 }
 

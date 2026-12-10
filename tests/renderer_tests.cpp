@@ -678,6 +678,30 @@ void zone_exclusion_ear_reference() {
     close(out.planes[2][0], 1, 1e-6, "power moved to the centre");
 }
 
+void periodic_zone_bounds() {
+    auto session = renderer(seven_one_four_target());
+    const auto pcm = [&](double source, double start, double end) {
+        session->reset(7);
+        const AdmPolarState state{source, 0, 1, 1, {}, std::nullopt, {}, {AdmPolarZone{-10, 10, start, end}}};
+        return render(*session, point(0, 1, AdmPolarRamp{0, 0, state, state})).planes;
+    };
+    // The represented offset is just outside the 1e-6 degree tolerance.
+    const double shifted = -4290.0 + 1e-6;
+    check(pcm(30, shifted, shifted) == pcm(30, shifted + 4320, shifted + 4320),
+          "point-zone tolerance is independent of the number of turns");
+
+    const double max = std::numeric_limits<double>::max();
+    // 10^20 mod 360 is 280; the largest binary64 value mod 360 is 128.
+    for (const auto& [start, end, first, last] : std::array<std::array<double, 4>, 8>{{
+             {0, 1e20, 0, -80}, {-1e20, 1e20, 80, -80}, {max, -max, 128, -128},
+             {-max, max, -128, 128}, {160, 560, 160, -160}, {-180, 900, -180, 180},
+             {900, -180, -180, -180}, {1e20, 1e20, -80, -80}}}) {
+        for (const double source : {-135., -30., 0., 30., 135.})
+            check(pcm(source, start, end) == pcm(source, first, last), "periodic polar zone PCM");
+    }
+    check(pcm(30, -180, 180) != pcm(30, -180, -180), "full middle ring and point have distinct PCM");
+}
+
 void adm_direct_routing() {
     static constexpr const char* lfe_urn = "urn:itu:bs:2051:0:speaker:LFE";
     auto stereo = renderer(make_layout(LayoutPreset::stereo));
@@ -1220,6 +1244,7 @@ int main() {
         channel_lock_ear_reference();
         divergence_ear_reference();
         zone_exclusion_ear_reference();
+        periodic_zone_bounds();
         adm_direct_routing();
         adm_direct_mixing_and_lifecycle();
         adm_direct_failures();
