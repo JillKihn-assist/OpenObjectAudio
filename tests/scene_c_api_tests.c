@@ -373,6 +373,77 @@ static void test_extent(void) {
     CHECK(!frame);
 }
 
+/* Channel lock passes through frame_create and the update view; a view that
+   ends before the parameter pointers cannot describe a locked source. */
+static void test_channel_lock(void) {
+    const char* labels[2] = {"private:unmapped", "M+030"};
+    scene s;
+    build(&s, labels);
+    ooa_adm_object_params lock = {sizeof(lock), 1, 1, 0, 0.5};
+    s.motion.last_params = &lock;
+    ooa_frame* frame = NULL;
+    CHECK(create(&s, &frame) == OOA_OK);
+    lock.max_distance = 2; /* The frame keeps its own copy. */
+    ooa_update_view update = INIT(ooa_update_view);
+    CHECK(api.frame_update(frame, 0, &update) == OOA_OK);
+    CHECK(!update.first_params && update.last_params && update.last_params->channel_lock == 1 &&
+          update.last_params->max_distance_known == 1 && update.last_params->max_distance == 0.5 &&
+          update.last_params->struct_size >= sizeof(ooa_adm_object_params));
+    ooa_update_view old = {.struct_size = (uint32_t)offsetof(ooa_update_view, first_params)};
+    CHECK(api.frame_update(frame, 0, &old) == OOA_ABI_MISMATCH);
+    api.frame_release(frame);
+
+    /* A motion from before the parameters, or a NULL pointer, describes no lock. */
+    build(&s, labels);
+    lock.max_distance = 0.5;
+    s.motion.last_params = &lock;
+    const uint32_t shorter = (uint32_t)offsetof(ooa_motion, first_params);
+    unsigned char storage[sizeof(ooa_motion)];
+    memcpy(storage, &s.motion, sizeof(storage));
+    memcpy(storage, &shorter, sizeof(shorter));
+    s.elements[2].motions = (ooa_array){storage, 1, shorter};
+    CHECK(create(&s, &frame) == OOA_OK);
+    CHECK(api.frame_update(frame, 0, &update) == OOA_OK && !update.last_params);
+    CHECK(api.frame_update(frame, 0, &old) == OOA_OK);
+    api.frame_release(frame);
+
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        /* At +15 degrees in stereo the lock moves the source onto the left loudspeaker. */
+        scene free_source, locked;
+        build(&free_source, labels);
+        build(&locked, labels);
+        ooa_adm_object_params on = {sizeof(on), 1};
+        free_source.motion.first.position.x = free_source.motion.last.position.x = 15;
+        locked.motion.first.position.x = locked.motion.last.position.x = 15;
+        locked.motion.first_params = locked.motion.last_params = &on;
+        float a[2][samples], b[2][samples];
+        CHECK(render_stereo(&free_source, a) == OOA_OK && render_stereo(&locked, b) == OOA_OK);
+        /* Frame sample 2 is past the motion, where the input is -0.5. */
+        /* Left: the half-gain loudspeaker plus the whole object; right: its loudspeaker alone. */
+        CHECK(fabsf(a[1][2] - pcm[1][2]) > .1f && fabsf(b[1][2] - pcm[1][2]) <= 1e-6f &&
+              fabsf(b[0][2] - (.5f * pcm[0][2] + pcm[2][2])) <= 1e-6f);
+    }
+
+    const ooa_adm_object_params refused[] = {{sizeof(lock), 2}, {sizeof(lock), 0, 1, 0, 0.5},
+                                             {sizeof(lock), 1, 0, 1}, {sizeof(lock), 1, 2}, {sizeof(lock), 1, 1, 0, -1}};
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i) {
+        build(&s, labels);
+        s.motion.first_params = &refused[i];
+        CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    }
+    ooa_adm_object_params on = {sizeof(on), 1};
+    build_cartesian(&s, labels);
+    s.motion.last_params = &on; /* Cartesian blocks lock in the allocentric panner. */
+    CHECK(create(&s, &frame) == OOA_UNSUPPORTED);
+    build(&s, labels);
+    s.motion.kind = OOA_PHYSICAL_LINEAR;
+    s.motion.first = s.motion.last = (ooa_endpoint){{0, 1, 0}, 1};
+    s.motion.begin_fraction = s.motion.end_fraction = (ooa_sample_fraction){0, 0};
+    s.motion.last_params = &on;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    CHECK(!frame);
+}
+
 typedef struct {
     uint8_t* data;
     uint64_t size;
@@ -440,6 +511,8 @@ static ooa_frame* rebuild(const ooa_frame* source) {
             motions[used].end_fraction = update.end_fraction;
             motions[used].first_extent = update.first_extent;
             motions[used].last_extent = update.last_extent;
+            motions[used].first_params = update.first_params; /* Borrowed from the source frame. */
+            motions[used].last_params = update.last_params;
             ++used;
         }
         elements[i].motions = (ooa_array){&motions[first], used - first, sizeof(ooa_motion)};
@@ -524,11 +597,13 @@ int main(int argc, char** argv) {
     test_prefixes_and_refusals();
     test_cartesian();
     test_extent();
+    test_channel_lock();
     if (argc == 2 && supported(OOA_CAP_ADM_READ) && supported(OOA_CAP_SCENE_RENDER)) {
         test_rebuilt_adm(argv[1], "programmes.wav", OOA_STEREO, 2);
         test_rebuilt_adm(argv[1], "height-bed.wav", OOA_7_1_2_TOP_SIDE, 10);
         test_rebuilt_adm(argv[1], "cartesian.wav", OOA_5_1, 6);
         test_rebuilt_adm(argv[1], "extent.wav", OOA_7_1_4, 12);
+        test_rebuilt_adm(argv[1], "channel-lock.wav", OOA_5_1, 6);
     }
     return 0;
 }

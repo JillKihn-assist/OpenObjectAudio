@@ -125,7 +125,11 @@ Target read_target(const adm::AudioBlockFormatObjects& block, const adm::AudioCh
     const auto p = polar(block.get<adm::SphericalPosition>());
     if (!std::isfinite(p.distance) || p.distance < 0)
         ctx.fail(Kind::invalid, "position/distance", "negative or non-finite distance");
-    return AdmPolarState{p.azimuth, p.elevation, p.distance, gain, read_extent(block, true, ctx)};
+    AdmPolarState state{p.azimuth, p.elevation, p.distance, gain, read_extent(block, true, ctx)};
+    const auto lock = block.get<adm::ChannelLock>();
+    if (lock.get<adm::ChannelLockFlag>().get())
+        state.channel_lock = AdmChannelLock{parameter<adm::MaxDistance>(lock)};
+    return state;
 }
 
 AdmDirectSpeaker read_target(const adm::AudioBlockFormatDirectSpeakers& block,
@@ -169,10 +173,14 @@ AdmDirectSpeaker read_target(const adm::AudioBlockFormatDirectSpeakers& block,
     return result;
 }
 
+bool polar_block(const adm::AudioBlockFormatObjects& b) { return !b.has<adm::CartesianPosition>(); }
+
 bool consumed(const SourceProperty& p, const adm::AudioBlockFormatObjects& b, const SourceBlock&) {
     if (p.attribute && !p.parent_property) {
+        // BS.2127 locks polar blocks to the real loudspeakers; Cartesian blocks
+        // lock in the allocentric panner, which this renderer does not have.
         if (p.path == "audioBlockFormat/channelLock" && p.local_name == "maxDistance")
-            return !b.get<adm::ChannelLock>().get<adm::ChannelLockFlag>().get();
+            return polar_block(b) || !b.get<adm::ChannelLock>().get<adm::ChannelLockFlag>().get();
         if (p.path == "audioBlockFormat/objectDivergence" && p.local_name == "azimuthRange")
             return b.get<adm::ObjectDivergence>().get<adm::Divergence>().get() == 0;
     }
@@ -187,7 +195,7 @@ bool consumed(const SourceProperty& p, const adm::AudioBlockFormatObjects& b, co
     if (p.local_name == "screenRef")
         return !b.get<adm::ScreenRef>().get();
     if (p.local_name == "channelLock")
-        return !b.get<adm::ChannelLock>().get<adm::ChannelLockFlag>().get();
+        return polar_block(b) || !b.get<adm::ChannelLock>().get<adm::ChannelLockFlag>().get();
     if (p.local_name == "objectDivergence")
         return b.get<adm::ObjectDivergence>().get<adm::Divergence>().get() == 0;
     return false;

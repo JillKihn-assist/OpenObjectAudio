@@ -13,6 +13,8 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <numbers>
+#include <tuple>
 #include <string_view>
 
 namespace ooa {
@@ -204,14 +206,70 @@ void gains_at(const Gains& first, const Gains& last, std::uint64_t phase,
 
 } // namespace
 
+// Unit vector in the BS.2127 convention: azimuth left, elevation up, y front.
+static std::array<double, 3> unit_vector(double azimuth, double elevation, double distance = 1.0) {
+    const double a = azimuth * std::numbers::pi / 180.0, e = elevation * std::numbers::pi / 180.0;
+    return {-std::sin(a) * std::cos(e) * distance, std::cos(a) * std::cos(e) * distance,
+            std::sin(e) * distance};
+}
+
+static double separation(const std::array<double, 3>& a, const std::array<double, 3>& b) {
+    return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+}
+
 struct EarRenderer::ObjectPanner {
+    // A directional loudspeaker of the panner layout, by index into its gains.
+    struct Loudspeaker {
+        std::size_t channel;
+        double azimuth, elevation; // Real position.
+        std::array<double, 3> position;
+    };
+
     ObjectPanner(const ear::Layout& layout, std::vector<std::size_t> target_indices)
         : calculator(layout), targets(std::move(target_indices)),
-          direct(targets.size()), diffuse(targets.size()) {}
+          direct(targets.size()), diffuse(targets.size()) {
+        for (std::size_t c = 0; c < layout.channels().size(); ++c) {
+            const auto& channel = layout.channels()[c];
+            if (channel.isLfe()) continue;
+            const auto p = channel.polarPosition();
+            loudspeakers.push_back({c, p.azimuth, p.elevation, unit_vector(p.azimuth, p.elevation)});
+        }
+        // Equally near loudspeakers resolve to the lowest absolute elevation,
+        // then elevation, absolute azimuth, azimuth and channel order (BS.2127
+        // channel lock). The channel makes the order total, so no stable sort
+        // and no temporary buffer is needed.
+        std::sort(loudspeakers.begin(), loudspeakers.end(), [](const auto& a, const auto& b) {
+            return std::tuple(std::abs(a.elevation), a.elevation, std::abs(a.azimuth), a.azimuth, a.channel) <
+                   std::tuple(std::abs(b.elevation), b.elevation, std::abs(b.azimuth), b.azimuth, b.channel);
+        });
+    }
 
     ear::GainCalculatorObjects calculator;
     std::vector<std::size_t> targets;
     std::vector<double> direct, diffuse;
+    std::vector<Loudspeaker> loudspeakers; // In channel lock priority order.
+
+    // The loudspeaker a channel-locked position moves to, if any lies within
+    // max_distance. Distances within 1e-5 of the nearest count as equal.
+    const Loudspeaker* lock(const std::array<double, 3>& position, const AdmChannelLock& lock) const {
+        constexpr double tolerance = 1e-5;
+        const Loudspeaker* nearest = nullptr;
+        double nearest_distance = std::numeric_limits<double>::infinity();
+        for (const auto& speaker : loudspeakers) {
+            const auto d = separation(position, speaker.position);
+            if (lock.max_distance && !(d < *lock.max_distance + tolerance)) continue;
+            nearest_distance = std::min(nearest_distance, d);
+        }
+        for (const auto& speaker : loudspeakers) {
+            const auto d = separation(position, speaker.position);
+            if (lock.max_distance && !(d < *lock.max_distance + tolerance)) continue;
+            if (d < nearest_distance + tolerance) {
+                nearest = &speaker; // The first in priority order.
+                break;
+            }
+        }
+        return nearest;
+    }
 
     // libear spreads an extended source over its polar extent; depth renders it
     // at the distances d -/+ depth / 2 and combines the two. Distance changes no
@@ -253,6 +311,14 @@ struct EarRenderer::ObjectPanner {
     }
 
     void gains(const AdmPolarState& state, Gains& out) {
+        if (state.channel_lock) {
+            if (const auto* speaker =
+                    lock(unit_vector(state.azimuth, state.elevation, state.distance), *state.channel_lock)) {
+                // The locked source takes the loudspeaker's position at unit distance.
+                gains(speaker->azimuth, speaker->elevation, state.gain, out, state.extent, 1.0);
+                return;
+            }
+        }
         gains(state.azimuth, state.elevation, state.gain, out, state.extent, state.distance);
     }
 

@@ -73,6 +73,34 @@ SampleFraction sample_fraction(ooa_sample_fraction f) {
 }
 AdmExtent extent(ooa_extent e) { return {e.width, e.height, e.depth}; }
 bool sized(ooa_extent e) { return e.width != 0 || e.height != 0 || e.depth != 0; }
+// Reads an endpoint's optional ADM processing parameters into the state.
+ooa_status object_params(const ooa_adm_object_params* input, AdmPolarState& state) {
+    if (!input)
+        return OOA_OK;
+    ooa_adm_object_params p{};
+    auto status = host::input(input, p, OOA_END_FIELD(ooa_adm_object_params, max_distance));
+    if (status != OOA_OK)
+        return status;
+    if (p.channel_lock > 1 || p.max_distance_known > 1 || p.reserved || (p.max_distance_known && !p.channel_lock))
+        return OOA_INVALID_ARGUMENT;
+    if (p.channel_lock)
+        state.channel_lock = AdmChannelLock{p.max_distance_known ? std::optional(p.max_distance) : std::nullopt};
+    return OOA_OK;
+}
+bool processed(const ooa_adm_object_params* input) {
+    if (!input)
+        return false;
+    ooa_adm_object_params p{};
+    return host::input(input, p, sizeof(uint32_t)) != OOA_OK || p.channel_lock || p.max_distance_known;
+}
+std::optional<ooa_adm_object_params> object_params(const AdmPolarState& state) {
+    if (!state.channel_lock)
+        return std::nullopt;
+    ooa_adm_object_params p{sizeof(ooa_adm_object_params), 1};
+    p.max_distance_known = state.channel_lock->max_distance.has_value();
+    p.max_distance = state.channel_lock->max_distance.value_or(0.0);
+    return p;
+}
 ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
     if (!input.signal_count || !input.signal_ids)
         return OOA_INVALID_ARGUMENT;
@@ -98,24 +126,33 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
             const bool fractional = m.begin_fraction.numerator || m.begin_fraction.denominator ||
                                     m.end_fraction.numerator || m.end_fraction.denominator;
             const bool extended = sized(m.first_extent) || sized(m.last_extent);
+            const bool parameterised = processed(m.first_params) || processed(m.last_params);
             const auto& a = m.first;
             const auto& b = m.last;
             ObjectMotion motion;
             if (m.kind == OOA_PHYSICAL_LINEAR) {
-                if (fractional || extended)
+                if (fractional || extended || parameterised)
                     return OOA_INVALID_ARGUMENT;
                 motion = PhysicalRamp{m.begin_sample,
                                       m.end_sample,
                                       {{a.position.x, a.position.y, a.position.z}, a.gain},
                                       {{b.position.x, b.position.y, b.position.z}, b.gain}};
             } else if (m.kind == OOA_ADM_POLAR) {
-                motion = AdmPolarRamp{m.begin_sample,
-                                      m.end_sample,
-                                      {a.position.x, a.position.y, a.position.z, a.gain, extent(m.first_extent)},
-                                      {b.position.x, b.position.y, b.position.z, b.gain, extent(m.last_extent)},
-                                      sample_fraction(m.begin_fraction),
-                                      sample_fraction(m.end_fraction)};
+                AdmPolarRamp ramp{m.begin_sample,
+                                  m.end_sample,
+                                  {a.position.x, a.position.y, a.position.z, a.gain, extent(m.first_extent)},
+                                  {b.position.x, b.position.y, b.position.z, b.gain, extent(m.last_extent)},
+                                  sample_fraction(m.begin_fraction),
+                                  sample_fraction(m.end_fraction)};
+                for (auto [params, state] : {std::pair{m.first_params, &ramp.first}, {m.last_params, &ramp.last}})
+                    if (auto st = object_params(params, *state); st != OOA_OK)
+                        return st;
+                motion = std::move(ramp);
             } else if (m.kind == OOA_ADM_CARTESIAN) {
+                // BS.2127 processes these parameters for Cartesian blocks in the
+                // allocentric panner, which this renderer does not have.
+                if (parameterised)
+                    return OOA_UNSUPPORTED;
                 motion = AdmCartesianRamp{m.begin_sample,
                                           m.end_sample,
                                           {a.position.x, a.position.y, a.position.z, a.gain, extent(m.first_extent)},
@@ -182,7 +219,8 @@ void scene_views(ooa_frame& f) {
             out.view.kind = OOA_OBJECT;
             out.signals.push_back(uint64_t(obj.signal));
             const auto add = [&](const ObjectMotion& m, uint32_t activation) {
-                auto& update = f.updates.emplace_back().view;
+                auto& host_update = f.updates.emplace_back();
+                auto& update = host_update.view;
                 update.element_id = out.view.element_id;
                 update.activation = activation;
                 update.absolute_time_known = 1;
@@ -196,6 +234,10 @@ void scene_views(ooa_frame& f) {
                             const auto& b = ramp.last.extent;
                             update.first_extent = {a.width, a.height, a.depth};
                             update.last_extent = {b.width, b.height, b.depth};
+                        }
+                        if constexpr (std::is_same_v<std::decay_t<decltype(ramp)>, AdmPolarRamp>) {
+                            host_update.first_params = object_params(ramp.first);
+                            host_update.last_params = object_params(ramp.last);
                         }
                         update.begin_sample = ramp.begin_sample;
                         update.end_sample = ramp.end_sample;
@@ -332,11 +374,18 @@ ooa_status OOA_CALL frame_element(const ooa_frame* f, uint32_t i, ooa_element_vi
 ooa_status OOA_CALL frame_update(const ooa_frame* f, uint32_t i, ooa_update_view* out) noexcept {
     if (!f || i >= f->updates.size())
         return OOA_INVALID_ARGUMENT;
-    const auto& view = f->updates[i].view;
-    // A view that cannot carry the sizes would describe an extended source as a point.
+    const auto& update = f->updates[i];
+    auto view = update.view;
+    // A view that cannot carry the sizes would describe an extended source as a
+    // point, and one without the parameter pointers a processed source as plain.
     if (out && (sized(view.first_extent) || sized(view.last_extent)) &&
         out->struct_size < OOA_END_FIELD(ooa_update_view, last_extent))
         return OOA_ABI_MISMATCH;
+    if (out && (update.first_params || update.last_params) &&
+        out->struct_size < OOA_END_FIELD(ooa_update_view, last_params))
+        return OOA_ABI_MISMATCH;
+    view.first_params = update.first_params ? &*update.first_params : nullptr;
+    view.last_params = update.last_params ? &*update.last_params : nullptr;
     return output(out, view);
 }
 ooa_status OOA_CALL frame_blob(const ooa_frame* f, uint32_t i, ooa_blob_view* out) noexcept {

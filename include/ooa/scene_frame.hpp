@@ -40,12 +40,19 @@ struct AdmExtent {
     double depth{};
 };
 
+// ADM channelLock: the object moves to the nearest loudspeaker, or to the
+// nearest within max_distance (Cartesian distance, loudspeakers at unit distance).
+struct AdmChannelLock {
+    std::optional<double> max_distance;
+};
+
 struct AdmPolarState {
     double azimuth{};   // ADM degrees, left positive.
     double elevation{}; // ADM degrees, up positive.
     double distance{1.0};
     double gain{1.0};   // Linear amplitude.
     AdmExtent extent{};
+    std::optional<AdmChannelLock> channel_lock; // Absent when the block does not lock.
 };
 
 // ADM Cartesian coordinates as authored: x right, y front, z up, with the

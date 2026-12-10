@@ -38,6 +38,10 @@ ADM 对象的距离交给 libear 的 polar extent 面板器，与 Python EAR 的
 
 对照参考为 Python EAR 5bb17b4 的 GainCalc：7.1.4 与 5.1.4 各 12 组 polar 距离（0、0.05…0.9、1.5…3，含尺寸与 depth）和 6 组 Cartesian 位置（立方体内部、中心与外部，经 `to_polar`），渲染器与之相差不超过 1e−6，每组增益平方和为 1。测试另核对：距离 4 的点源与距离 1 相同；原点与立方体中心都等于 360°×360° 的源；距离沿运动变化时任意分块输出逐样本相同，见 [`renderer_tests.cpp`](../tests/renderer_tests.cpp)。
 
+### ADM channelLock
+
+polar 对象的 channelLock 在扩展之前把位置移到最近的扬声器，与 Python EAR 的 `EgoChannelLockHandler` 一致：比较对象位置与各方向性扬声器实际位置（单位距离）之间的笛卡尔距离，`maxDistance` 之外的扬声器不参与，等距（相差 1e−5 以内）时依次取 |仰角|、仰角、|方位|、方位最小者，移到扬声器后距离为 1。对照参考为 Python EAR 5bb17b4 的 GainCalc：7.1.4 与 5.1.4 各 14 组（有无 maxDistance、两扬声器正中的平局、近距离、带尺寸与 depth、maxDistance 内没有扬声器而不锁定），渲染器与之相差不超过 1e−6，见 [`renderer_tests.cpp`](../tests/renderer_tests.cpp)。
+
 命名角色与 custom ID 决定扬声器身份，位置决定实际几何。`top_front`、`top_side`、`top_middle` 是独立角色；宿主适配器依据真实端点语义建立映射。custom 角色使用正整数 ID，允许任意有效方向和正距离。LFE 的位置可省略，LFE 的信号路由由独立身份表达。
 
 `validate_layout` 检查身份唯一、坐标有限、角度范围和位置完整性。其职责是验证几何描述；具体 renderer 的三角剖分、层数、共面位置及标准安装范围由 renderer 准入规则检查。
@@ -108,7 +112,8 @@ E-AC-3 的 Ls/Rs 统一存为 `surround_left/right`，后环绕及 surround-dire
 | width / height / depth | `PolarExtentPanner` 参与对象增益计算 | 已接入：ADM 单位与范围原样保留，点源、扩展源与尺寸变化的对照见[上文](#adm-对象尺寸)，距离修正见[上文](#adm-距离) |
 | diffuse | 返回 direct / diffuse 两组增益 | 组合延迟补偿、decorrelator 与 DSP 后验收 |
 | ADM Cartesian | `conversion` 可转换位置和 extent；对象与 DirectSpeakers 增益器对原生 Cartesian 返回 `not_implemented` | 点位置经 `pointCartToPolar` 转换后交给 polar 增益器，对照见[上文](#adm-cartesian-坐标)；allocentric 面板器另行评估 |
-| divergence / zoneExclusion / channelLock / screenRef / screenEdgeLock | 官方支持表与实现标明未实现 | 准入阶段返回属性级能力错误，扩展实现须经 Python EAR 对照 |
+| divergence / zoneExclusion / screenRef / screenEdgeLock | 官方支持表与实现标明未实现 | 准入阶段返回属性级能力错误，扩展实现须经 Python EAR 对照 |
+| channelLock | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 块的锁定，对照见[上文](#adm-channellock) |
 | 标准扬声器与 custom geometry | 支持 BS.2051 及受限的相似分层布局 | 记录 nominal 与 actual position；OOA top-side 组合与任意 custom 布局需要独立资格测试 |
 | PCM 时序 | 提供 GainInterpolator、DelayBuffer、BlockConvolver 等组件 | 宿主组装完整 DSP 路径，明确延迟、尾部、分段与 reset |
 

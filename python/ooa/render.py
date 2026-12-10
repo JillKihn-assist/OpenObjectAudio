@@ -16,7 +16,7 @@ from typing import Optional, Tuple, Union
 from . import (END, F64, I32, I64, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64, Array, ClosedError,
                DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, sized, speaker, unsigned)
 from .scene import (ADM_DIRECT_SPEAKER, ELEMENT_KINDS, UPDATE_KINDS, EndpointStruct, ExtentStruct, FractionStruct,
-                    NativeFrame, OptionalDouble, SceneFrame, Vec3)
+                    NativeFrame, ObjectParamsStruct, OptionalDouble, SceneFrame, Vec3)
 
 BUFFER_TOO_SMALL = -1
 # Named layouts by the names the CLI uses: (ooa_layout value, channels).
@@ -56,7 +56,8 @@ class PlaneDesc(C.Structure):
 class Motion(C.Structure):
     _fields_ = [("struct_size", U32), ("kind", U32), ("begin_sample", I64), ("end_sample", I64),
                 ("first", EndpointStruct), ("last", EndpointStruct), ("begin_fraction", FractionStruct),
-                ("end_fraction", FractionStruct), ("first_extent", ExtentStruct), ("last_extent", ExtentStruct)]
+                ("end_fraction", FractionStruct), ("first_extent", ExtentStruct), ("last_extent", ExtentStruct),
+                ("first_params", C.POINTER(ObjectParamsStruct)), ("last_params", C.POINTER(ObjectParamsStruct))]
 
 
 class DirectSpeakerDesc(C.Structure):
@@ -197,6 +198,11 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                 m.first = EndpointStruct(Vec3(*u.first.position), u.first.gain)
                 m.last = EndpointStruct(Vec3(*u.last.position), u.last.gain)
                 m.first_extent, m.last_extent = ExtentStruct(*u.first.extent), ExtentStruct(*u.last.extent)
+                for name, endpoint in (("first_params", u.first), ("last_params", u.last)):
+                    params = _object_params(endpoint)
+                    if params is not None:
+                        keep.append(params)
+                        setattr(m, name, C.pointer(params))
                 if u.kind in ("adm_polar", "adm_cartesian"):
                     for name, integer, exact in (("begin_fraction", u.begin_sample, u.begin_time),
                                                  ("end_fraction", u.end_sample, u.end_time)):
@@ -232,6 +238,19 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
     if status != OK:
         raise Error("frame_create", status)
     return NativeFrame(library, out)
+
+
+def _object_params(endpoint) -> Optional[ObjectParamsStruct]:
+    """The C processing parameters of an ADM polar endpoint, or None when it has none."""
+    lock = endpoint.channel_lock
+    if lock is None:
+        return None
+    params = ObjectParamsStruct()
+    params.struct_size = C.sizeof(ObjectParamsStruct)
+    params.channel_lock = 1
+    if lock.max_distance is not None:
+        params.max_distance_known, params.max_distance = 1, lock.max_distance
+    return params
 
 
 class Renderer:
