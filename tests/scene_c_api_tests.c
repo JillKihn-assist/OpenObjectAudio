@@ -5,6 +5,7 @@
 // that render alike.
 #include <ooa/ooa.h>
 
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -703,6 +704,18 @@ static void test_screens(void) {
     narrow.azimuth = 180; /* Behind the listener. */
     CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
     narrow.azimuth = 0;
+    ooa_adm_screen polar = {sizeof(polar), OOA_ADM_POLAR_SCREEN, 1.78, 0, 0, 1, 58};
+    params.reference_screen = &polar;
+    for (int side = 1; side >= -1; side -= 2) {
+        polar.elevation = side * 85;
+        polar.width_azimuth = 58;
+        CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT && !frame);
+        polar.width_azimuth = 16;
+        CHECK(create(&s, &frame) == OOA_OK);
+        api.frame_release(frame);
+        frame = NULL;
+    }
+    params.reference_screen = &narrow;
     params.screen_edge_horizontal = OOA_ADM_EDGE_TOP;
     CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
     params.screen_edge_horizontal = OOA_ADM_EDGE_BOTTOM + 1;
@@ -765,6 +778,7 @@ static void test_diffuse(void) {
         CHECK(api.renderer_drain_audio(renderer, &whole, &drained) == OOA_OK && drained.output_frames == 511 &&
               drained.filter_tail == 1 && drained.start_sample == 6 && drained.delay_samples == 255);
         /* The direct sound of samples 2 to 5 leaves 255 samples later, inside the tail. */
+        for (int n = 0; n < 2 * 511; ++n) CHECK(isfinite(tail[n]));
         double direct = 0;
         for (int n = 251; n < 255; ++n) direct += (double)tail[n] * tail[n];
         CHECK(direct > 1e-3);
@@ -781,6 +795,50 @@ static void test_diffuse(void) {
     s.motion.begin_fraction = s.motion.end_fraction = (ooa_sample_fraction){0, 0};
     CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
     CHECK(!frame);
+}
+
+static void test_decorrelation_overflow(void) {
+    if (!supported(OOA_CAP_SCENE_RENDER)) return;
+    const char* labels[2] = {"private:unmapped", "M+030"};
+    scene s;
+    build(&s, labels);
+    const float huge = FLT_MAX, valid = -.25f;
+    s.left.gain = 2;
+    s.planes[0].samples = &huge;
+    s.frame.sample_count = s.frame.planes.count = s.frame.elements.count = 1;
+    ooa_frame* frame = NULL;
+    CHECK(create(&s, &frame) == OOA_OK && frame);
+    ooa_render_config config = INIT(ooa_render_config);
+    config.profile = OOA_SCENE_PROFILE;
+    config.sample_rate = 48000;
+    config.epoch = 3;
+    config.layout = OOA_STEREO;
+    config.decorrelation = 1;
+    ooa_renderer* renderer = NULL;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+    float pcm_out[2][511] = {{1}, {1}};
+    float* planes[2] = {pcm_out[0], pcm_out[1]};
+    const ooa_audio_buffer buffer = {sizeof(buffer), 2, 511, planes, NULL};
+    ooa_render_result result = INIT(ooa_render_result);
+    CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_DEPENDENCY_ERROR);
+    CHECK(result.committed_frames == 0 && result.output_frames == 0);
+    CHECK(pcm_out[0][0] == 1 && pcm_out[1][0] == 1);
+    api.frame_release(frame);
+    s.planes[0].samples = &valid;
+    CHECK(create(&s, &frame) == OOA_OK && frame);
+    CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_INVALID_STATE);
+    CHECK(api.renderer_reset(renderer, 3) == OOA_OK);
+    CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK && result.output_frames == 1 &&
+          result.delay_samples == 255 && pcm_out[0][0] == 0 && pcm_out[1][0] == 0);
+    CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_OK && result.output_frames == 511 &&
+          result.start_sample == 3 && result.filter_tail == 1);
+    for (int n = 0; n < 511; ++n) {
+        CHECK(pcm_out[0][n] == (n == 254 ? -.5f : 0));
+        CHECK(pcm_out[1][n] == 0);
+    }
+    CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_END);
+    api.frame_release(frame);
+    api.renderer_destroy(renderer);
 }
 
 typedef struct {
@@ -877,6 +935,88 @@ static void render_iamf(const ooa_frame* frame, float out[2][samples]) {
     ooa_render_result result = INIT(ooa_render_result);
     CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK && result.output_frames == samples);
     api.renderer_destroy(renderer);
+}
+
+static void test_iamf_motion_on_sample_clock_limits(void) {
+    if (!supported(OOA_CAP_SCENE_RENDER)) return;
+    const struct {
+        int64_t begin, control, end, first;
+        double phase, phase_step;
+    } intervals[] = {
+        {INT64_MIN, 0, INT64_MAX, 0, 0.5, 0},
+        {INT64_MIN, INT64_MIN + 4, INT64_MIN + 8, INT64_MIN + 2, 0.25, 0.125},
+        {-4, 0, 4, -2, 0.25, 0.125},
+        {INT64_MAX - 8, INT64_MAX - 4, INT64_MAX, INT64_MAX - 6, 0.25, 0.125},
+    };
+    const uint32_t shapes[] = {OOA_IAMF_LINEAR, OOA_IAMF_BEZIER};
+    const float input[samples] = {0.5f, 0.5f, 0.5f, 0.5f};
+
+    for (size_t i = 0; i < sizeof(intervals) / sizeof(intervals[0]); ++i) {
+        for (size_t j = 0; j < sizeof(shapes) / sizeof(shapes[0]); ++j) {
+            const uint32_t shape = shapes[j];
+            const int64_t begin = intervals[i].begin, end = intervals[i].end;
+            const int64_t first = intervals[i].first, control = intervals[i].control;
+            iamf_scene s;
+            build_iamf(&s);
+            s.plane.samples = input;
+            s.frame.start_sample = first;
+            s.element.motions.count = 1;
+            s.motions[0].begin_sample = begin;
+            s.motions[0].end_sample = end;
+            s.motions[0].iamf_position = &s.cartesian;
+            s.cartesian.values[0] = (ooa_iamf_curve){shape, 0, -0.75, 0.75, 0.5, control};
+            s.cartesian.values[1] = (ooa_iamf_curve){OOA_IAMF_LINEAR, 0, 1, 1, 1, 0};
+            s.cartesian.values[2] = (ooa_iamf_curve){OOA_IAMF_LINEAR, 0, 0, 0, 0, 0};
+            s.track.subblocks.count = 1;
+            s.subblocks[0].begin_sample = begin;
+            s.subblocks[0].end_sample = end;
+            s.subblocks[0].gain_db = (ooa_iamf_curve){shape, 0, -12, 0, -4, control};
+            ooa_frame* frame = NULL;
+            CHECK(create_iamf(&s, &frame) == OOA_OK);
+            float actual[2][samples], expected[2][samples];
+            render_iamf(frame, actual);
+            api.frame_release(frame);
+
+            // The midpoint time control gives a uniform Bezier phase. Render
+            // explicit positions and scale input PCM using the analytic gain.
+            ooa_iamf_position positions[samples];
+            ooa_motion steps[samples];
+            float scaled[samples];
+            for (int n = 0; n < samples; ++n) {
+                const double a = intervals[i].phase + n * intervals[i].phase_step;
+                const double b = 1 - a;
+                const double x = shape == OOA_IAMF_LINEAR ? -0.75 * b + 0.75 * a
+                                                           : -0.75 * b * b + a * b + 0.75 * a * a;
+                const double db = shape == OOA_IAMF_LINEAR ? -12 * b : -12 * b * b - 8 * a * b;
+                scaled[n] = (float)(input[n] * pow(10, db / 20));
+                positions[n] = (ooa_iamf_position){sizeof(ooa_iamf_position), OOA_IAMF_CARTESIAN,
+                                                   {{OOA_IAMF_STEP, 0, x, x, 0, 0},
+                                                    {OOA_IAMF_STEP, 0, 1, 1, 0, 0},
+                                                    {OOA_IAMF_STEP, 0, 0, 0, 0, 0}}};
+                steps[n] = s.motions[0];
+                steps[n].begin_sample = first + n;
+                steps[n].end_sample = first + n + 1;
+                steps[n].iamf_position = &positions[n];
+            }
+            s.plane.samples = scaled;
+            s.element.motions = (ooa_array)ARRAY(steps);
+            s.element.iamf_gains = (ooa_array){NULL, 0, 0};
+            CHECK(create_iamf(&s, &frame) == OOA_OK);
+            render_iamf(frame, expected);
+            api.frame_release(frame);
+
+            for (int n = 0; n < samples; ++n) {
+                CHECK(fabsf(expected[0][n]) + fabsf(expected[1][n]) > 0.05f);
+                for (int c = 0; c < 2; ++c)
+                    CHECK(isfinite(actual[c][n]) && fabsf(actual[c][n] - expected[c][n]) < 2e-6f);
+            }
+            if (intervals[i].phase_step != 0) {
+                const float balance_start = expected[0][0] - expected[1][0];
+                const float balance_end = expected[0][samples - 1] - expected[1][samples - 1];
+                CHECK(balance_start * balance_end < -1e-4f);
+            }
+        }
+    }
 }
 
 /* IAMF positions and gains pass through frame_create and the views; views
@@ -1142,6 +1282,8 @@ int main(int argc, char** argv) {
     test_screens();
     test_diffuse();
     test_iamf_motion();
+    test_iamf_motion_on_sample_clock_limits();
+    test_decorrelation_overflow();
     if (argc == 2 && supported(OOA_CAP_ADM_READ) && supported(OOA_CAP_SCENE_RENDER)) {
         test_rebuilt_adm(argv[1], "programmes.wav", OOA_STEREO, 2);
         test_rebuilt_adm(argv[1], "height-bed.wav", OOA_7_1_2_TOP_SIDE, 10);

@@ -85,7 +85,8 @@ decltype(auto) with_binding(AdmStage stage, const SourceName& source, Operation&
     }
 }
 
-Bw64Limits container_limits(const AdmReaderLimits& limits, const SourceName& source) {
+Bw64Limits container_limits(const AdmReaderLimits& limits, const SourceName& source,
+                            std::size_t max_pcm_bytes = Bw64Limits{}.max_pcm_bytes) {
     const std::array<std::size_t, 16> all_limits{
         limits.max_axml_bytes, limits.max_xml_expanded_name_bytes, limits.max_xml_nodes,
         limits.max_xml_depth, limits.max_graph_depth, limits.max_expanded_paths,
@@ -97,11 +98,15 @@ Bw64Limits container_limits(const AdmReaderLimits& limits, const SourceName& sou
         fail(AdmErrorKind::invalid_argument, AdmStage::reader, source,
              "ADM reader limits must be positive");
     }
+    return {limits.max_axml_bytes, limits.max_chna_slots, limits.max_ds64_entries,
+            limits.max_container_chunks, max_pcm_bytes};
+}
+
+Bw64Limits reader_container_limits(const AdmReaderLimits& limits, const SourceName& source) {
     // Encoded PCM is at most one quarter of the combined read payload:
     // one interleaved float per channel and two planar copies per channel.
-    return {limits.max_axml_bytes, limits.max_chna_slots, limits.max_ds64_entries,
-            limits.max_container_chunks,
-            std::min(Bw64Limits{}.max_pcm_bytes, limits.max_pcm_bytes_per_read / 4)};
+    return container_limits(limits, source,
+                            std::min(Bw64Limits{}.max_pcm_bytes, limits.max_pcm_bytes_per_read / 4));
 }
 
 std::uint32_t frame_capacity(const PcmFormat& format, const AdmReaderLimits& limits,
@@ -119,8 +124,8 @@ std::uint32_t frame_capacity(const PcmFormat& format, const AdmReaderLimits& lim
         std::min<std::size_t>(capacity, std::numeric_limits<std::uint32_t>::max()));
 }
 
-CompiledTimeline prepare_timeline(Bw64Source& input, AdmReaderOptions& options,
-                                  const SourceName& source) {
+ParsedDocument read_document(Bw64Source& input, const AdmReaderLimits& limits,
+                            const SourceName& source) {
     auto axml = input.take_axml();
     if (!axml && (input.has_bxml() || input.has_sxml())) {
         fail(AdmErrorKind::unsupported, AdmStage::container, source,
@@ -136,17 +141,20 @@ CompiledTimeline prepare_timeline(Bw64Source& input, AdmReaderOptions& options,
         fail(AdmErrorKind::unsupported, AdmStage::container, source,
              "ADM input has neither AXML nor CHNA track assignments");
     }
-    const auto& limits = options.limits;
     const XmlLimits xml_limits{limits.max_axml_bytes, limits.max_xml_depth, limits.max_xml_nodes,
         limits.max_graph_depth, limits.max_expanded_paths, limits.max_time_digits,
         limits.max_xml_expanded_name_bytes};
-    std::shared_ptr<const ParsedDocument> document;
     try {
-        document = std::make_shared<const ParsedDocument>(
-            parse_document(std::move(axml).value_or(std::string{}), input.chna(), xml_limits));
+        return parse_document(std::move(axml).value_or(std::string{}), input.chna(), xml_limits);
     } catch (const XmlError& error) {
         fail(public_kind(error.kind), AdmStage::xml, source, error.what(), error.where);
     }
+}
+
+CompiledTimeline prepare_timeline(Bw64Source& input, AdmReaderOptions& options,
+                                  const SourceName& source) {
+    const auto& limits = options.limits;
+    auto document = std::make_shared<const ParsedDocument>(read_document(input, limits, source));
     auto presentation = with_binding(AdmStage::binding, source, [&] {
         return compile_presentation(std::move(document), input.format(),
                                     std::move(options.programme_id), {limits.max_binding_work},
@@ -161,6 +169,17 @@ CompiledTimeline prepare_timeline(Bw64Source& input, AdmReaderOptions& options,
 
 std::optional<std::string> time_text(const std::optional<SourceTime>& time) {
     return time ? std::optional(time->text) : std::nullopt;
+}
+
+std::vector<AdmProgrammeInfo> programme_infos(const ParsedDocument& document) {
+    std::vector<AdmProgrammeInfo> programmes;
+    for (const auto& programme : document.definitions->getElements<adm::AudioProgramme>()) {
+        auto id = adm::formatId(programme->get<adm::AudioProgrammeId>());
+        const auto& source = document.elements.at(id);
+        programmes.push_back({std::move(id), programme->get<adm::AudioProgrammeName>().get(),
+                              time_text(source.start), time_text(source.end)});
+    }
+    return programmes;
 }
 
 std::shared_ptr<const AdmMetadata> make_metadata(const CompiledTimeline& timeline) {
@@ -183,12 +202,7 @@ std::shared_ptr<const AdmMetadata> make_metadata(const CompiledTimeline& timelin
     if (!document.axml.empty()) {
         metadata->axml = std::shared_ptr<const std::string>(bound.document, &document.axml);
     }
-    for (const auto& programme : document.definitions->getElements<adm::AudioProgramme>()) {
-        auto id = adm::formatId(programme->get<adm::AudioProgrammeId>());
-        const auto& source = document.elements.at(id);
-        metadata->programmes.push_back({std::move(id), programme->get<adm::AudioProgrammeName>().get(),
-                                        time_text(source.start), time_text(source.end)});
-    }
+    metadata->programmes = programme_infos(document);
     metadata->elements.reserve(bound.items.size());
     for (const auto& item : bound.items) {
         AdmElementSource element;
@@ -231,7 +245,7 @@ struct AdmReader::Impl {
     Impl(Source&& source, SourceName name, AdmReaderOptions options)
         : source_name(std::move(name)), input(with_container(source_name, [&] {
               return Bw64Source(std::forward<Source>(source),
-                                container_limits(options.limits, source_name));
+                                reader_container_limits(options.limits, source_name));
           })), max_frames(frame_capacity(input.format(), options.limits, source_name)),
           timeline(prepare_timeline(input, options, source_name)),
           metadata(make_metadata(timeline)), epoch(options.epoch) {
@@ -267,6 +281,16 @@ AdmReaderError::~AdmReaderError() noexcept = default;
 
 AdmReader::AdmReader(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 AdmReader::~AdmReader() noexcept = default;
+
+AdmCatalogue AdmReader::read_catalogue(const std::filesystem::path& path,
+                                       const AdmReaderLimits& limits) {
+    const SourceName source(path.string());
+    auto input = with_container(source, [&] { return Bw64Source(path, container_limits(limits, source)); });
+    const auto document = read_document(input, limits, source);
+    const auto& format = input.format();
+    return {format.sample_rate, format.channels, format.bits_per_sample, format.frame_count,
+            programme_infos(document), default_programme_id(document)};
+}
 
 std::unique_ptr<AdmReader> AdmReader::open(const std::filesystem::path& path,
                                           AdmReaderOptions options) {

@@ -33,7 +33,7 @@ PCM 转换采用二次幂归一化。8/16/24 位整数可以精确表示为 floa
 
 列出 `audioComplementaryObjectIDRef` 的对象是一组互斥对象的默认成员（BS.2076-3 §5.6.3），组内其他成员按原序排在其后。不作选择时呈现默认成员；打开时可为每组选择另一个成员（C 接口为 `ooa_adm_config.complementary_objects`，C++ 为 `AdmReaderOptions::complementary_objects`），组内其余成员连同其下的对象与音轨都不进入呈现。选择不在任何组内的对象、在同一组内选择两次、选中的成员不在所选呈现之内，以及一个对象属于两个组，打开时分别返回参数错误或 `invalid`。元数据列出呈现到达的每个组：成员（默认在前）与实际呈现的成员（C 接口为 `adm_complementary_group`）。
 
-programme 或 content 以 `alternativeValueSetIDRef` 激活对象的 `alternativeValueSet`（BS.2076-3 §5.6.5，第 2 版起）。激活只作用于该 programme，或该 content 之下的路径；同一对象在一个呈现中被激活多于一组、引用不在所列对象之内的组，返回 `invalid`；被互补选择剪去的对象上的组保持未激活。激活的组中写明的值取代对象自身的值，未写的沿用对象的值：`gain`（含 `gainUnit` 的线性或 dB）、`mute`、`audioObjectInteraction`（初始增益按其 `gainInteractionRange` 限定；对象没有 `interact=1` 时，第 3 版文档返回 `invalid`、更早的版本忽略它），`audioObjectLabel` 只作描述；`positionOffset` 与 `headLocked` 与对象自身一样只接受中性值，其他取值和其他元素返回 `unsupported`。元素的对象路径上记录各对象在该路径生效的组（C 接口为 `ooa_adm_path_view.alternative_value_set`）。
+programme 或 content 以 `alternativeValueSetIDRef` 激活对象的 `alternativeValueSet`（BS.2076-3 §5.6.5，第 2 版起）。激活只作用于该 programme，或该 content 之下的路径；同一对象在一个呈现中被激活多于一组、引用不在所列对象之内的组，返回 `invalid`；被互补选择剪去的对象上的组保持未激活。每条路径先用激活组中写明的值替换对象值，再检查该路径是否可渲染。省略的参数沿用对象值。支持 `gain`（线性或 dB）、`mute` 和 `audioObjectInteraction`。初始增益按生效的 `gainInteractionRange` 限定。对象缺少 `interact=1` 时，第 3 版将显式交互元素判为 `invalid`，早期版本忽略该元素。`audioObjectLabel` 只作描述。生效的 `headLocked` 与各坐标的 `positionOffset` 须为零，启用的位置交互范围须允许初始偏移为零。例如，AVS 中的 `headLocked=0` 可以覆盖对象的 `headLocked=1`；同一对象在其他 content 路径上仍可继承原值并返回 `unsupported`。元素的对象路径上记录各对象在该路径生效的组（C 接口为 `ooa_adm_path_view.alternative_value_set`）。
 
 同一物理轨可供多个元素使用，单帧只交付一份相应 PCM 平面。静音槽可以共用零平面，但各自保留元素身份。`ElementId`、`SignalId` 和来源谱系在分块读取与 seek 中保持稳定。元数据采用规范化十六进制 ID；原始大小写仍可从 AXML 字节查阅。
 
@@ -53,7 +53,7 @@ DirectSpeakers 块默认采用 BS.2127 的块内固定增益合同，相邻块�
 
 X 向右、Y 向前、Z 向上，扬声器立方体在三轴上各占 −1…1。场景帧按原样保留 X/Y/Z：对象运动为 `AdmCartesianRamp`（C 接口 `OOA_ADM_CARTESIAN`，端点的 `position` 即 X/Y/Z），DirectSpeakers 元素带 `cartesian` 位置，此时不使用其 polar 字段。profile 标识保持 `adm_direct_polar_v1`。
 
-渲染按 [BS.2127 §10](https://www.itu.int/rec/R-REC-BS.2127/en) 的点转换求方向和距离，再交给与 polar 相同的点源面板器或 DirectSpeakers 面板器；运动仍在两个端点的扬声器增益之间插值。转换后的距离等于 max(|X|, |Y|, |Z|)：立方体表面为 1，内部小于 1，外部大于 1，按下文的距离规则处理。同一通道里首尾相接、需要插值的两个块须使用同一坐标系，不相接的块不受限制。DirectSpeakers 仍先按标签与 common pack 路由，标签对应不到目标扬声器时才使用转换后的位置；Cartesian bounds 返回 `unsupported`。
+渲染按 [BS.2127 §10](https://www.itu.int/rec/R-REC-BS.2127/en) 的点转换求方向和距离，再交给与 polar 相同的点源面板器或 DirectSpeakers 面板器；运动仍在两个端点的扬声器增益之间插值。转换后的距离等于 max(|X|, |Y|, |Z|)：立方体表面为 1，内部小于 1，外部大于 1，按下文的距离规则处理。连续 Objects 块存在正时长插值时，前后块须使用同一坐标系。零时长 jump 在边界直接采用新块的坐标和增益。DirectSpeakers 仍先按标签与 common pack 路由，标签对应不到目标扬声器时才使用转换后的位置；Cartesian bounds 返回 `unsupported`。
 
 BS.2127 为 Cartesian 元数据规定的是 allocentric 面板器。本实现采用转换路径，与 Python EAR 先 `to_polar` 再渲染的结果一致；转换后正好落在扬声器方向上的位置两者相同，其他位置可能明显不同。参考对照与差异见[渲染合同](../rendering.md#adm-cartesian-坐标)。
 
@@ -79,6 +79,8 @@ polar 块的 `objectDivergence` 值（0…1）与 `azimuthRange`（0…180°）�
 
 libadm 不解析 `zoneExclusion`，读取器从记录的 XML 属性中按原序取出 polar 块的每个 `zone`：四个 polar 界（minElevation、maxElevation、minAzimuth、maxAzimuth，度）或六个 Cartesian 界（minX…maxZ），二者必居其一，界须为有限数值，否则返回 `invalid`；zone 的文字标签不影响处理，zone 内的其他元素返回 `unsupported`。场景帧中为 `AdmZone`（`AdmPolarZone` 或 `AdmCartesianZone`），C 接口为 `ooa_adm_object_params` 的 `zones`（`ooa_adm_zone` 数组）。渲染按 [BS.2127](https://www.itu.int/rec/R-REC-BS.2127/en) 在发散之后排除扬声器：方向性扬声器的标称位置落在任一区域内（容差 1e−6；polar 的方位范围自 min 逆时针到 max，位于两极的扬声器匹配任何方位；Cartesian 区域比较标称方向在单位距离上的 x、y、z）即被排除，其功率按优先级分给同一组中未被排除的扬声器：先同层（换层时先向上），再不跨越前后，再距离近，再前后距离近，键相同的扬声器平分。没有或全部扬声器被排除时增益不变。BS.2127 在 allocentric 面板器中处理 Cartesian 块的区域，带区域的 Cartesian 块返回 `unsupported`。
 
+polar 区域的方位边界按 360° 周期归一化。若两端归一化后同向，原始 `maxAzimuth` 大于 `minAzimuth` 表示整圈，其余情况表示单一方位。
+
 ## 屏幕
 
 节目的 `audioProgrammeReferenceScreen` 给出参考屏幕：`aspectRatio`（宽比高），以及一个 `screenCentrePosition` 和一个 `screenWidth`，二者同为 polar（中心的 azimuth、elevation，distance 缺省为 1；宽度为 azimuth 张角）或同为 Cartesian（中心的 X、Y、Z；宽度沿 X）。libadm 不解析这些值，读取器从记录的 XML 属性中取出。缺少字段、坐标系混用、多余字段、超出 BS.2076 表 A1-43 至 A1-45 的取值（宽高比为正；polar 0 < distance ≤ 1、0 < 张角 ≤ 180°；Cartesian |X|、|Y|、|Z| ≤ 1、0 < 宽度 ≤ 2），以及屏幕跨到听者身后或越过天顶、天底而没有确定边界时，打开节目返回 `invalid`。
@@ -99,11 +101,13 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 ## 命令行
 
-`ooa` CLI 通过同一 C 接口读取带 ADM 元数据的 WAVE、RF64 与 BW64 文件：`programmes` 列出节目并逐个检查能否打开，`tracks` 按物理轨列出各节目的 TrackUID、CHNA 行与对象路径，`inspect` 报告源长度、声明长度、实际可读长度、绑定与逐块场景，`render` 经场景渲染器写出恰为可读长度的 WAVE，sidecar 记录扬声器身份与渲染 profile。没有 ADM 区块的普通 WAVE 不进入 ADM 路径。见[文件工具](../HOST_API.md#admbw64-文件)。
+`ooa` CLI 从带 ADM 元数据的 WAVE、RF64 与 BW64 文件读取目录，并通过 C 接口打开具体呈现。`programmes` 列出节目及各自的可读状态，`tracks` 列出物理轨和已绑定的 TrackUID、CHNA 行与对象路径。默认呈现不可读时，目录仍包含其他节目的状态和绑定。`inspect` 报告所选呈现的源长度、声明长度、实际可读长度、绑定与逐块场景，`render` 经场景渲染器写出恰为可读长度的 WAVE，sidecar 记录扬声器身份与渲染 profile。见[文件工具](../HOST_API.md#admbw64-文件)。
 
 ## C++ 消费与所有权
 
-使用[独立安装说明](../../tests/installed_adm/README.md)配置 `OpenObjectAudioAdm::adm`。一个 worker 串行使用一个 reader：
+使用[独立安装说明](../../tests/installed_adm/README.md)配置 `OpenObjectAudioAdm::adm`。`AdmReader::read_catalogue(path)` 返回源 PCM 格式、总帧数、按文档顺序排列的节目定义和默认节目 ID。容器与文档解析成功即可取得目录。节目的实际可读性、元素绑定及时间线由 `open` 确定。
+
+一个 worker 串行使用一个 reader：
 
 1. `AdmReader::open(path, options)` 或传入独占的 `std::istream`；打开阶段完成元数据、选择、绑定与时序验证。
 2. 保存 `metadata()`，按其采样率和相同 epoch 创建 `EarRenderer`。

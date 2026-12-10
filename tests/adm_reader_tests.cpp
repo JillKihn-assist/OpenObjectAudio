@@ -562,6 +562,7 @@ void write_fixtures(const std::filesystem::path& directory) {
     const auto invalid = valid + chunk("axml", invalid_axml);
     write_file(directory / "common-stereo.wav", stereo_bw64_header(frames.size(), valid.size()) + frames + valid);
     write_file(directory / "invalid-axml.wav", stereo_bw64_header(frames.size(), invalid.size()) + frames + invalid);
+    write_file(directory / "programmes.wav", stereo_file(authored_chna() + chunk("axml", authored_axml)));
 }
 
 class TestDirectory {
