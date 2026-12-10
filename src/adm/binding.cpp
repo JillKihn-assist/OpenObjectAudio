@@ -233,7 +233,8 @@ class Compiler {
         }
     }
 
-    double object_gain(const std::string& id, const std::string& path, bool parent) {
+    // An object's own linear gain after its initial interaction clamp; 0 when muted.
+    double object_gain(const std::string& id, const std::string& path) {
         const auto obj = doc.definitions->lookup(adm::parseAudioObjectId(id));
         double gain = obj->get<adm::Gain>().asLinear();
         if (obj->has<adm::AudioObjectInteraction>()) {
@@ -263,11 +264,7 @@ class Compiler {
         if (gain < 0)
             throw BindingError(Kind::unsupported, path + ".gain", origin(id),
                                "negative effective gain outside the scene profile");
-        const bool mute = obj->get<adm::Mute>().get();
-        if (parent && (gain != 1. || mute))
-            throw BindingError(Kind::unsupported, path + (mute ? ".mute" : ".gain"), origin(id),
-                               "processing on an object with children");
-        return mute ? 0. : gain;
+        return obj->get<adm::Mute>().get() ? 0. : gain;
     }
 
     allocation::Input resolve(const PathOccurrence& ref, const std::string& context) {
@@ -596,7 +593,13 @@ class Compiler {
             }
         }
         const auto& children = edges(edge.id, "audioObjectIDRef");
-        selected.gain = object_gain(edge.id, path, !children.empty());
+        // Gains multiply along the actual path, so an object shared by two
+        // parents takes each parent's gain once on its own path; a mute anywhere
+        // on the path silences it.
+        selected.gain = parent.gain * object_gain(edge.id, path);
+        if (!std::isfinite(selected.gain))
+            throw BindingError(Kind::unsupported, path + ".gain", origin(edge.id),
+                               "effective gain along the object path exceeds double");
         const auto& packs = edges(edge.id, "audioPackFormatIDRef");
         const auto& uids = edges(edge.id, "audioTrackUIDRef");
         if (!packs.empty() || !uids.empty())

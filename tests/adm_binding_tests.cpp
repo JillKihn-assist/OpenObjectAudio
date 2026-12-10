@@ -188,14 +188,35 @@ void processing() {
     auto parent = [&](std::string control, bool has_source) {
         return compile_xml(defs + object("AO_1001", child + control + (has_source ? own : "")) + leaf, rows);
     };
+    // A parent's gain and mute reach every item below it, its own sources included, once.
+    const auto gains = [](const BoundPresentation& b) {
+        std::vector<double> out;
+        for (const auto& item : b.items) out.push_back(item.gain);
+        return out;
+    };
     for (bool own_source : {false, true}) {
-        for (auto field : {"<gain>0.5</gain>", "<mute>1</mute>"}) {
-            auto e = rejects(K::unsupported, [&] { parent(field, own_source); });
-            check(e.where.line == 1 && e.path.starts_with("AO_1001."), "parent gain/mute preflight location");
-        }
-        auto p = parent("<gain gainUnit='dB'>0</gain><mute>0</mute>", own_source);
-        check(p.items.size() == 1 + own_source, "neutral parent");
+        const std::vector<double> half(1 + own_source, .5), silent(1 + own_source, 0.), unity(1 + own_source, 1.);
+        check(gains(parent("<gain>0.5</gain>", own_source)) == half, "parent gain");
+        check(gains(parent("<mute>1</mute>", own_source)) == silent, "parent mute");
+        check(gains(parent("<gain gainUnit='dB'>0</gain><mute>0</mute>", own_source)) == unity, "neutral parent");
     }
+    // Gains multiply along each actual path: AO_1004 below AO_1002 below AO_1001,
+    // and again directly below AO_1003, takes each path's gains once.
+    auto nested = compile_xml(defs + object("AO_1001", ref("audioObjectIDRef", "AO_1002") + "<gain>0.5</gain>") +
+                                  object("AO_1002", ref("audioObjectIDRef", "AO_1004") + "<gain>0.25</gain>") +
+                                  object("AO_1003", ref("audioObjectIDRef", "AO_1004") + "<gain>4</gain>") +
+                                  object("AO_1004", own + "<gain>2</gain>"),
+                              rows);
+    std::vector<std::pair<std::string, double>> paths;
+    for (const auto& item : nested.items) paths.emplace_back(item.objects.front().id, item.gain);
+    std::sort(paths.begin(), paths.end());
+    check(paths == std::vector<std::pair<std::string, double>>{{"AO_1001", .25}, {"AO_1003", 8.}},
+          "nested and shared object gains");
+    auto huge = rejects(K::unsupported, [&] {
+        compile_xml(defs + object("AO_1001", child + "<gain>1e300</gain>") + object("AO_1002", own + "<gain>1e300</gain>"),
+                    rows);
+    });
+    check(huge.path.ends_with("AO_1002.gain"), "effective gain overflow");
     auto render = [&](std::string body, std::string attrs = {}) {
         return compile_xml(defs + object("AO_1001", own + body, attrs), rows);
     };

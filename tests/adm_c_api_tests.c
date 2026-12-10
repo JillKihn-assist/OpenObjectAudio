@@ -741,6 +741,38 @@ static void read_format(const char* directory, const char* name, uint32_t format
     free(data.bytes);
 }
 
+/* The leaf below a quiet parent plays at 0.25 x 2; below the muted parent, not at all. */
+static void parents_file(const char* directory) {
+    source data = load(directory, "parents.wav");
+    const ooa_adm_input input = input_for(&data);
+    ooa_adm_reader* reader = NULL;
+    ooa_frame* frame = NULL;
+    STATUS(api.adm_reader_open(&input, NULL, &reader, NULL), OOA_OK);
+    STATUS(api.adm_reader_read(reader, 4, &frame, NULL), OOA_OK);
+    api.adm_reader_destroy(reader);
+    free(data.bytes);
+    const ooa_frame_info view = info(frame, 0, 0, 4);
+    CHECK(view.element_count == 2 && view.update_count == 2);
+    double gains[2];
+    for (uint32_t i = 0; i < 2; ++i) {
+        ooa_update_view update = INIT(ooa_update_view);
+        STATUS(api.frame_update(frame, i, &update), OOA_OK);
+        gains[i] = update.last.gain;
+    }
+    CHECK((gains[0] == .5 && gains[1] == 0) || (gains[0] == 0 && gains[1] == .5));
+    if (has_feature(OOA_CAP_SCENE_RENDER)) {
+        ooa_renderer* render = renderer(OOA_STEREO, 0);
+        float pcm[2][4];
+        float* planes[2] = {pcm[0], pcm[1]};
+        const ooa_audio_buffer output = {sizeof(output), 2, 4, planes, NULL};
+        ooa_render_result result = INIT(ooa_render_result);
+        STATUS(api.renderer_process(render, frame, &output, &result), OOA_OK);
+        for (unsigned n = 0; n < 4; ++n) CHECK(fabsf(pcm[0][n] - .125f) <= 1e-6f && pcm[1][n] == 0);
+        api.renderer_destroy(render);
+    }
+    api.frame_release(frame);
+}
+
 static void pcm_formats(const char* directory) {
     const float l32[4] = {.5f, 1.5f, 1e-30f, -2}, r32[4] = {-.25f, -1, .125f, 0};
     read_format(directory, "float32.wav", OOA_PCM_FLOAT, 32, 32, l32, r32);
@@ -811,5 +843,6 @@ int main(int argc, char** argv) {
     divergence_file(argv[1]);
     zones_file(argv[1]);
     pcm_formats(argv[1]);
+    parents_file(argv[1]);
     return 0;
 }
