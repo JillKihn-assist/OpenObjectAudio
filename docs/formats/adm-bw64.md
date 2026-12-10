@@ -12,7 +12,7 @@
 | XML | 明确的 EBUCore、ituADM 与裸 audioFormatExtended 入口；命名空间与有效字段按所在路径解释，原始 AXML 字节完整保留 |
 | 轨道关联 | UID → AC，以及 UID → AT → AS → AC；实际 PCM 轨号来自 CHNA；允许跨 UID 复用物理轨 |
 | 呈现 | 显式 programme 或默认最小数值 ID；无 programme 时选择根对象；complementary 组默认选择组根 |
-| 点对象 | polar 单位距离，或位于扬声器立方体表面的 Cartesian 位置；width/height/depth 尺寸；零 diffuse/divergence；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
+| 点对象 | polar 或 Cartesian 位置，距离不限于 1；width/height/depth 尺寸；零 diffuse/divergence；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
 | DirectSpeakers | polar 位置与 bounds，或不带 bounds 的 Cartesian 位置；原序标签、最近 common pack、LFE 频率信息；块内固定路由和增益 |
 
 AXML 按声明的 BS.2076 版本解释已实现字段，省略版本按第 0 版读取。第 0、1 版支持经典 PCM 轨道关联及 Objects 块的线性增益。第 2 版增加对象 gain、mute、positionOffset、AVS、headLocked、块级 headphoneVirtualise、DirectSpeakers 块的 gain 与 importance，以及增益单位和长格式分数时间。直接 UID → AC 关联从第 2 版开始。第 3 版支持分数形式的短 interpolationLength，以及 DirectSpeakers 的显式 cartesian 标志和 jumpPosition。Objects 与 DirectSpeakers 的位置可用 X/Y/Z 描述，坐标本身决定坐标系，显式 cartesian 标志须与之一致。[BS.2076 各版本](https://www.itu.int/rec/R-REC-BS.2076/en)
@@ -49,7 +49,7 @@ DirectSpeakers 采用 BS.2127 的块内固定增益合同，相邻块在边界�
 
 X 向右、Y 向前、Z 向上，扬声器立方体在三轴上各占 −1…1。场景帧按原样保留 X/Y/Z：对象运动为 `AdmCartesianRamp`（C 接口 `OOA_ADM_CARTESIAN`，端点的 `position` 即 X/Y/Z），DirectSpeakers 元素带 `cartesian` 位置，此时不使用其 polar 字段。profile 标识保持 `adm_direct_polar_v1`。
 
-渲染按 [BS.2127 §10](https://www.itu.int/rec/R-REC-BS.2127/en) 的点转换求方向，再交给与 polar 相同的点源面板器或 DirectSpeakers 面板器；运动仍在两个端点的扬声器增益之间插值。该转换把立方体表面（max(|X|, |Y|, |Z|) = 1）映射为单位距离，因此对象位置须在表面上：内部或外部的点对应非单位距离，与 polar 非单位距离一样返回 `unsupported`。连续 Objects 块存在正时长插值时，前后块须使用同一坐标系。零时长 jump 在边界直接采用新块的坐标和增益。DirectSpeakers 仍先按标签与 common pack 路由，标签对应不到目标扬声器时才使用转换后的位置；Cartesian bounds 返回 `unsupported`。
+渲染按 [BS.2127 §10](https://www.itu.int/rec/R-REC-BS.2127/en) 的点转换求方向和距离，再交给与 polar 相同的点源面板器或 DirectSpeakers 面板器；运动仍在两个端点的扬声器增益之间插值。转换后的距离等于 max(|X|, |Y|, |Z|)：立方体表面为 1，内部小于 1，外部大于 1，按下文的距离规则处理。连续 Objects 块存在正时长插值时，前后块须使用同一坐标系。零时长 jump 在边界直接采用新块的坐标和增益。DirectSpeakers 仍先按标签与 common pack 路由，标签对应不到目标扬声器时才使用转换后的位置；Cartesian bounds 返回 `unsupported`。
 
 BS.2127 为 Cartesian 元数据规定的是 allocentric 面板器。本实现采用转换路径，与 Python EAR 先 `to_polar` 再渲染的结果一致；转换后正好落在扬声器方向上的位置两者相同，其他位置可能明显不同。参考对照与差异见[渲染合同](../rendering.md#adm-cartesian-坐标)。
 
@@ -58,6 +58,10 @@ BS.2127 为 Cartesian 元数据规定的是 allocentric 面板器。本实现采
 Objects 块的 width、height、depth 按原值进入场景帧（`AdmExtent`，C 接口为 `ooa_motion` 与 `ooa_update_view` 的 `first_extent`／`last_extent`）。polar 块的 width、height 以度计，范围 0…360，depth 以距离计；Cartesian 块的 width、depth、height 分别沿 X、Y、Z，取 0…1。超出这些范围或为负的值返回 `invalid`；Cartesian 尺寸大于 1 时 BS.2127 的转换没有定义，返回 `unsupported`。全为零即点源。
 
 渲染按 [BS.2127](https://www.itu.int/rec/R-REC-BS.2127/en) 的 polar extent 面板器（libear `PolarExtentPanner`）把增益分布到尺寸覆盖的方向上，功率归一；depth 在距离 1 ± depth/2 两处计算后合成。Cartesian 块的尺寸随位置一起按 §10 转换为 polar 尺寸。块之间的尺寸变化与位置一样，在两个端点的扬声器增益之间插值。参考对照见[渲染合同](../rendering.md#adm-对象尺寸)。
+
+## 距离
+
+Objects 块的距离是相对于参考距离 1 的归一化值，polar 直接给出，Cartesian 由转换得到。距离不改变增益：BS.2127 的渲染器没有距离衰减，增益平方和始终为 1。距离只改变扩展：按 [BS.2127](https://www.itu.int/rec/R-REC-BS.2127/en) 的 extent 修正，尺寸 s 由 width/height 在 0…360° 间映射到 0.2…1，比较 4·atan2(s, 1) 与 4·atan2(s, d)，把 width、height 放大（d < 1）或缩小（d > 1）。因此距离小于 1 的点源也会展开，距离 0 时填满所有方向，与 360°×360° 的源相同；距离大于 1 的点源仍是点源，扩展源变窄。depth 在 d ± depth/2 两处（下限 0）各自按这一规则计算后合成。负的或非有限的距离返回 `invalid`（libadm 解析时已拒绝负值）；`audioPackFormat` 的 `absoluteDistance` 仍返回 `unsupported`。
 
 ## C11 消费
 

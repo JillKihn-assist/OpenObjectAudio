@@ -118,16 +118,13 @@ Target read_target(const adm::AudioBlockFormatObjects& block, const adm::AudioCh
     const double gain = block.get<adm::Gain>().asLinear();
     if (block.has<adm::CartesianPosition>()) {
         const auto p = cartesian(block.get<adm::CartesianPosition>());
-        // BS.2127 section 10 converts a point to the distance max(|X|, |Y|, |Z|),
-        // so the cube surface is the Cartesian counterpart of unit distance.
-        if (std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)}) != 1.0)
-            ctx.fail(Kind::unsupported, "position",
-                     "object panner requires a Cartesian position on the loudspeaker cube surface");
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+            ctx.fail(Kind::invalid, "position", "non-finite Cartesian position");
         return AdmCartesianState{p.x, p.y, p.z, gain, read_extent(block, false, ctx)};
     }
     const auto p = polar(block.get<adm::SphericalPosition>());
-    if (p.distance != 1.0)
-        ctx.fail(Kind::unsupported, "position/distance", "object panner requires unit distance");
+    if (!std::isfinite(p.distance) || p.distance < 0)
+        ctx.fail(Kind::invalid, "position/distance", "negative or non-finite distance");
     return AdmPolarState{p.azimuth, p.elevation, p.distance, gain, read_extent(block, true, ctx)};
 }
 

@@ -87,7 +87,7 @@ JOC 原生 C/C++ 和 CLI 支持 7.1.4 的 12 路及 9.1.6 的 16 路具名输出
 
 **产物**：不可变 SceneFrame、已验证信号绑定、起点状态及帧内更新、typed coordinates、显式 SpeakerLayout、工作线程 renderer、合成场景创建入口。
 
-固定 libear 与通用 renderer 已验证单位距离、零 diffuse 的 polar 对象，经 BS.2127 §10 转换的立方体表面 Cartesian 对象，二者的 width/height/depth 尺寸，以及 ADM 扬声器增益渐变。分数采样端点保留源相位，`AdmDirectSpeaker` 消费标签、common pack、极坐标范围和频率元数据。通用 `DirectSpeakers` 床按身份直送，可用于 7.1.4 和 9.1.6。标准目标与自定义顶侧目标采用各自明确的参考路径，见[渲染合同](rendering.md)。ADM/BW64 读取链进一步验证真实文件、源身份、分块与 seek；更多属性和实时执行资格按独立范围推进。
+固定 libear 与通用 renderer 已验证零 diffuse 的 polar 对象，经 BS.2127 §10 转换的 Cartesian 对象，二者的 width/height/depth 尺寸与非单位距离，以及 ADM 扬声器增益渐变。分数采样端点保留源相位，`AdmDirectSpeaker` 消费标签、common pack、极坐标范围和频率元数据。通用 `DirectSpeakers` 床按身份直送，可用于 7.1.4 和 9.1.6。标准目标与自定义顶侧目标采用各自明确的参考路径，见[渲染合同](rendering.md)。ADM/BW64 读取链进一步验证真实文件、源身份、分块与 seek；更多属性和实时执行资格按独立范围推进。
 
 **验收**：
 
