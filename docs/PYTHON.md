@@ -73,6 +73,8 @@ with library.adm_reader("input.wav", programme="APR_1001") as reader:
 
 打开、读取与跳转失败抛出 `ooa.Error`，其 `diagnostic` 给出 `stage`（`container`、`xml`、`binding`、`timeline`、`reader`）、状态名、字节偏移、XML 行列、CHNA 行与消息；文件对象读取时抛出的异常作为 `__cause__` 保留，读取器报告 `io_error`。帧与元数据在读取器关闭、被回收或库对象释放后仍然有效；关闭后再读取抛出 `ClosedError`。
 
+复制 ADM polar 端点参数时，以库交付的参数结构长度为准。较早的 ABI 1.5 库可交付仅带 `channel_lock` 的参数，保留其锁定及距离设置，`divergence` 默认为 `(0.0, 0.0)`。
+
 ## IAMF 与 OAR
 
 `library.iamf_reader(presentation=None, epoch=0, start_sample=0)` 创建 `ooa.iamf.IamfReader`（ABI 1.3，需要 `iamf_decode` 能力）。`presentation` 为 `mix_presentation_id`，缺省选码流中的第一个；`start_sample` 是首个推入时间单元的媒体样本，含预滚动。`push(data)` 返回接受的字节数，少于输入长度表示已有一帧待取：先 `receive()`，再推入其余字节；`receive()` 返回 `IamfFrame`、需要更多输入时返回 `None`、`finish()` 之后取尽时返回 `ooa.END`；`decode(chunks)` 按这一规则推入全部分块并逐帧产出。`reset(presentation=…, epoch=…, start_sample=…)` 开始新一代描述符，缺省 epoch 为当前加一，之后须重新推入描述符 OBU。失败抛出 `ooa.Error`，`diagnostic` 给出阶段（`iamf_obu` 等）、字节偏移、元素与消息。
@@ -105,6 +107,8 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 **复制与持有**：
 - 复制（缺省）：解码会话、`AdmReader.read()` 与 `IamfFrame.copy()` 交付的 `Frame`、`SceneFrame`、`IamfNative` 以及渲染得到的 `RenderedBlock` 都是 Python 对象，与库、会话、读取器和渲染器的寿命无关。`Renderer.process()` 接受 `SceneFrame` 时先经 `frame_create` 在库内重建原生帧（床、物理与 ADM polar／Cartesian 对象、ADM DirectSpeakers；原生 OAMD 元素不能重建，需要原生帧），渲染后即释放。
 - 持有：`native=True` 的解码会话、`AdmReader.read_native()` 与 `IamfReader` 交付 `ooa.scene.NativeFrame`，各持有一个库内帧引用，直到 `release()`、离开 `with` 或被回收；渲染器直接消费它们，不再复制 PCM。释放之后再用会抛出 `ClosedError`，此前得到的副本不受影响。
+
+重建 `SceneFrame` 时，每个 `signal_ids` 条目对应同一索引的一个 float32 `array('f')`，帧取每个平面的前 `sample_count` 个样本。无活动信号的帧可用两组空序列表示，帧时长仍由 `sample_count` 给出。存储类型错误会抛出 `TypeError`，平面数量不符或样本不足会抛出 `ValueError`。
 
 ## sanitizer 构建
 
