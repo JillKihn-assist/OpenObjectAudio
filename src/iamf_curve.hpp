@@ -4,8 +4,10 @@
 #include "sample_interpolation.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <numbers>
 
 namespace ooa::detail {
 
@@ -48,6 +50,24 @@ inline std::int64_t iamf_control_sample(std::int64_t block_sample, std::uint64_t
     const std::uint64_t tick = begin_tick + (duration * k + 128) / 256;
     const std::uint64_t whole = tick / rate, part = (tick % rate) * sample_rate / rate;
     return block_sample + std::int64_t(whole * sample_rate + part);
+}
+
+// A direction a of the way along the shortest great circle from (az0, el0)
+// to (az1, el1), in degrees, left and up positive (IAMF section 7.5.2).
+inline std::array<double, 2> iamf_great_circle(double az0, double el0, double az1, double el1, double a) noexcept {
+    if (a <= 0) return {az0, el0};
+    if (a >= 1) return {az1, el1};
+    constexpr double degrees = 180.0 / std::numbers::pi;
+    const auto unit = [](double azimuth, double elevation) {
+        const double t = azimuth / degrees, p = elevation / degrees;
+        return std::array{std::cos(p) * std::sin(-t), std::cos(p) * std::cos(-t), std::sin(p)};
+    };
+    const auto p = unit(az0, el0), q = unit(az1, el1);
+    const double omega = std::acos(std::clamp(p[0] * q[0] + p[1] * q[1] + p[2] * q[2], -1.0, 1.0));
+    if (omega < 1e-12) return {az0, el0};
+    const double wa = std::sin((1 - a) * omega) / std::sin(omega), wb = std::sin(a * omega) / std::sin(omega);
+    const double x = wa * p[0] + wb * q[0], y = wa * p[1] + wb * q[1], z = wa * p[2] + wb * q[2];
+    return {-std::atan2(x, y) * degrees, std::asin(std::clamp(z, -1.0, 1.0)) * degrees};
 }
 
 } // namespace ooa::detail

@@ -182,8 +182,8 @@ enum {
     OOA_LFE2
 };
 enum { OOA_DIRECT_SPEAKERS, OOA_OBJECT, OOA_OAMD_BED, OOA_OAMD_ISF, OOA_OAMD_DYNAMIC, OOA_ADM_DIRECT_SPEAKER };
-/* ABI 1.5 adds OOA_ADM_CARTESIAN. */
-enum { OOA_PHYSICAL_LINEAR, OOA_ADM_POLAR, OOA_OAMD_NATIVE, OOA_ADM_CARTESIAN };
+/* ABI 1.5 adds OOA_ADM_CARTESIAN and OOA_IAMF_MOTION. */
+enum { OOA_PHYSICAL_LINEAR, OOA_ADM_POLAR, OOA_OAMD_NATIVE, OOA_ADM_CARTESIAN, OOA_IAMF_MOTION };
 enum { OOA_PREVIOUS, OOA_INITIAL, OOA_UPDATE, OOA_UNBOUND_UPDATE };
 enum {
     OOA_SIGNALLED,
@@ -357,6 +357,11 @@ typedef struct {
     ooa_array speakers;
     uint32_t bed_instance, bed_role, isf_format, isf_ring, isf_number, dynamic_ordinal;
     uint32_t lfe_bypass, joc_row;
+    /* ABI 1.5: an OBJECT's IAMF gains, ooa_iamf_gain_track entries whose
+       values in dB sum to the gain of its signal at each sample; empty is
+       unity. Valid while the frame lives. An element with gains reports
+       ABI_MISMATCH to a view that ends before this array. */
+    ooa_array iamf_gains;
 } ooa_element_view;
 /* PHYSICAL_LINEAR uses Cartesian x right, y front, z up; ADM_POLAR uses
    azimuth in degrees (left positive), elevation in degrees, and distance;
@@ -419,6 +424,43 @@ typedef struct {
     uint32_t screen_ref, screen_edge_horizontal, screen_edge_vertical, screen_reserved;
     const ooa_adm_screen* reference_screen;
 } ooa_adm_object_params;
+/* ABI 1.5. One animated value of an IAMF parameter subblock (IAMF section
+   7.5) over the begin and end samples of its owner. shape OOA_IAMF_STEP holds
+   start; OOA_IAMF_LINEAR moves to end in proportion to the sample;
+   OOA_IAMF_BEZIER follows the quadratic Bezier through (begin, start),
+   (control_sample, control) and (end, end), whose sample time is itself that
+   Bezier, solved for each sample. After the end the value is end (STEP:
+   start). A control point at relative time 0 arrives as LINEAR. */
+typedef struct {
+    uint32_t shape, reserved;
+    double start, end, control;
+    int64_t control_sample;
+} ooa_iamf_curve;
+/* ABI 1.5. The position of an OOA_IAMF_MOTION over its begin and end
+   samples, held after the end. coordinates OOA_IAMF_POLAR: azimuth and
+   elevation in degrees (left and up positive) and the normalized distance
+   (0 to 1); LINEAR moves the direction along the shortest great circle and
+   the distance linearly (IAMF section 7.5.2), and the three values share
+   one shape other than BEZIER. OOA_IAMF_CARTESIAN: x right, y front and z
+   up within -1 to 1, each following its own curve; all three STEP or none. */
+typedef struct {
+    uint32_t struct_size, coordinates;
+    ooa_iamf_curve values[3];
+} ooa_iamf_position;
+/* ABI 1.5. One subblock of an IAMF gain in dB. */
+typedef struct {
+    uint32_t struct_size, reserved;
+    int64_t begin_sample, end_sample;
+    ooa_iamf_curve gain_db;
+} ooa_iamf_gain_subblock;
+/* ABI 1.5. One IAMF gain over a frame (an element mix gain, element gain
+   offset or output mix gain): subblocks of ooa_iamf_gain_subblock in time
+   order, each beginning where the previous ends, the first at or before the
+   frame start and the last ending at or after its end. */
+typedef struct {
+    uint32_t struct_size, reserved;
+    ooa_array subblocks;
+} ooa_iamf_gain_track;
 /* ABI 1.5 appends the fractions: an ADM_POLAR or ADM_CARTESIAN endpoint lies
    its fraction (numerator below denominator) before begin_sample or
    end_sample, as in ooa_update_view. Zero fractions and shorter structures
@@ -437,6 +479,9 @@ typedef struct {
        the share of the power a renderer decorrelates. Shorter structures mean
        none; physical motions take none. */
     double first_diffuse, last_diffuse;
+    /* ABI 1.5: the position of an OOA_IAMF_MOTION, borrowed during
+       frame_create; first and last are not read for that kind. */
+    const ooa_iamf_position* iamf_position;
 } ooa_motion;
 /* Native values preserve missing values, origins, coarse and differential coded
    operands, refinement in fifth-steps and the alternative temporal divergence. */
@@ -490,6 +535,11 @@ typedef struct {
     /* ABI 1.5: ADM diffuse as in ooa_motion. A diffuse endpoint reports
        ABI_MISMATCH to a view that ends before these fields. */
     double first_diffuse, last_diffuse;
+    /* ABI 1.5: an OOA_IAMF_MOTION's position, valid while the frame lives;
+       NULL for other kinds. first and last then hold its start and end values
+       with gain 1. The motion reports ABI_MISMATCH to a view that ends before
+       this pointer. */
+    const ooa_iamf_position* iamf_position;
 } ooa_update_view;
 typedef struct {
     OOA_OUT_HEADER;
@@ -571,6 +621,9 @@ typedef struct {
     ooa_array speakers, motions;
     uint32_t surround_side_pair;
     const ooa_adm_direct_speaker_desc* adm_direct_speaker;
+    /* ABI 1.5: an OBJECT's IAMF gains as in ooa_element_view, borrowed
+       during frame_create. */
+    ooa_array iamf_gains;
 } ooa_element_desc;
 typedef struct {
     uint32_t struct_size, required_flags;

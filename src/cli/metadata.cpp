@@ -290,7 +290,8 @@ object frame_metadata(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_f
             update["ramp_samples"] = u.ramp_samples;
             update["native"] = state(u.native_state);
             update["effective"] = state(u.effective_state);
-        } else if (u.kind == OOA_PHYSICAL_LINEAR || u.kind == OOA_ADM_POLAR || u.kind == OOA_ADM_CARTESIAN) {
+        } else if (u.kind == OOA_PHYSICAL_LINEAR || u.kind == OOA_ADM_POLAR || u.kind == OOA_ADM_CARTESIAN ||
+                   u.kind == OOA_IAMF_MOTION) {
             update["first"] = endpoint(u.first);
             update["last"] = endpoint(u.last);
         }

@@ -307,35 +307,69 @@ struct IamfReader::State {
     }
 
     // Binding to the scene model. Every element must be representable exactly,
-    // or the frame carries the reason and no scene.
+    // or the frame carries the reason and no scene. Object positions become
+    // IamfPositionRamps, one per subblock, and gains IamfGainTracks in dB:
+    // the element mix gain, the element gain offset and the output mix gain
+    // of the element's sub-mix (IAMF sections 3.7 and 7.4), each applied once.
+    // A gain that is 0 dB throughout is left out.
     void bind(IamfFrame& frame) {
         auto refuse = [&](std::string message, std::optional<std::uint32_t> id = {}) {
             frame.binding_error = IamfDiagnostic{IamfStage::binding, IamfStatus::unsupported,
                                                  frame.source_byte_offset, id, 0, std::move(message)};
         };
-        auto constant_gain = [&](const IamfParameter& p, double& db) {
-            if (p.subblocks.empty()) return p.defaulted;
-            db = p.subblocks.front().values[0][0].start;
-            return std::ranges::all_of(p.subblocks, [&](const IamfSubblock& s) {
-                return s.animation == IamfAnimation::step && s.values[0][0].start == db;
+        const auto first = frame.info.start_sample;
+        const auto last = first + frame.info.sample_count;
+        // A Bezier control point at relative time 0 is linear (section 3.9.1).
+        auto curve = [](const IamfSubblock& s, const IamfAnimatedValue& v) {
+            if (s.animation == IamfAnimation::step) return IamfCurve{IamfCurveShape::step, v.start, v.start, 0, 0};
+            if (s.animation == IamfAnimation::bezier && v.control_relative_time != 0)
+                return IamfCurve{IamfCurveShape::bezier, v.start, v.end, v.control, v.control_sample};
+            return IamfCurve{IamfCurveShape::linear, v.start, v.end, 0, 0};
+        };
+        auto held = [](double value) { return IamfCurve{IamfCurveShape::step, value, value, 0, 0}; };
+        // The subblocks covering the frame, in time order; outside a trimmed
+        // frame's parameter window the nearest value holds.
+        auto track = [&](const IamfParameter& p) -> std::optional<IamfGainTrack> {
+            IamfGainTrack out;
+            for (const auto& s : p.subblocks) {
+                if (!out.empty() && s.begin_sample != out.back().end_sample) return std::nullopt;
+                out.push_back({s.begin_sample, s.end_sample, curve(s, s.values[0][0])});
+            }
+            if (out.empty()) return std::nullopt;
+            if (out.front().begin_sample > first)
+                out.insert(out.begin(), {first, out.front().begin_sample, held(out.front().gain_db.start)});
+            if (out.back().end_sample < last) {
+                const auto& b = out.back();
+                out.push_back({b.end_sample, last,
+                               held(iamf_curve_value(b.gain_db, b.begin_sample, b.end_sample, b.end_sample))});
+            }
+            return out;
+        };
+        auto silent = [](const IamfGainTrack& t) {
+            return std::ranges::all_of(t, [](const IamfGainSubblock& s) {
+                return s.gain_db.shape == IamfCurveShape::step && s.gain_db.start == 0;
             });
         };
-        for (const auto& g : frame.output_mix_gains) {
-            double db = 0;
-            if (!constant_gain(g, db) || db != 0) return refuse("output mix gain other than a constant 0 dB");
-        }
         SceneFrameData data;
         data.info = frame.info;
         for (const auto& e : frame.elements) {
             const auto& info = *element(e.element_id);
-            double db = 0;
-            if (!constant_gain(e.mix_gain, db)) return refuse("animated element mix gain", info.id);
-            db += info.gain_offset_db.value_or(0);
+            std::vector<IamfGainTrack> gains;
+            const IamfParameter* output = info.sub_mix < frame.output_mix_gains.size()
+                                              ? &frame.output_mix_gains[info.sub_mix] : nullptr;
+            for (const auto* p : {&e.mix_gain, output}) {
+                if (!p) continue;
+                auto t = track(*p);
+                if (!t) return refuse("gain parameter does not cover the frame", info.id);
+                if (!silent(*t)) gains.push_back(std::move(*t));
+            }
+            if (info.gain_offset_db && *info.gain_offset_db != 0)
+                gains.push_back({{first, last, held(*info.gain_offset_db)}});
             for (const auto& plane : e.planes) data.planes.push_back(plane);
             if (info.type == IamfElementType::scene_based)
                 return refuse("scene-based elements have no scene-model type", info.id);
             if (info.type == IamfElementType::channel_based) {
-                if (db != 0) return refuse("gain on a channel element", info.id);
+                if (!gains.empty()) return refuse("gain on a channel element", info.id);
                 DirectSpeakers bed;
                 if (info.loudspeaker_layout == 0 && e.planes.size() == 1)
                     bed.layout = {Speaker{SpeakerRole::centre}};
@@ -347,26 +381,23 @@ struct IamfReader::State {
                 data.elements.push_back({iamf_element_id(info.id, 0), std::move(bed)});
                 continue;
             }
-            if (!e.position || e.position->type != IamfParameterType::polar)
-                return refuse("object element without a polar position", info.id);
-            const double gain = std::pow(10.0, db / 20);
+            if (!e.position) return refuse("object element without a position", info.id);
+            const auto coordinates = e.position->type == IamfParameterType::polar ? IamfCoordinates::polar
+                                                                                    : IamfCoordinates::cartesian;
             for (std::uint32_t k = 0; k < e.planes.size(); ++k) {
-                MonoObject object{e.planes[k].id, {}, {}};
+                MonoObject object{e.planes[k].id, {}, {}, gains};
                 bool initial = false;
                 for (const auto& s : e.position->subblocks) {
-                    if (s.animation == IamfAnimation::bezier || k >= s.count)
-                        return refuse("bezier or missing object position", info.id);
-                    const auto& v = s.values[k];
-                    // A held position is a step to it. A moving one follows the great
-                    // circle (IAMF section 7.5.2); ADM ramps interpolate gains instead.
-                    if (s.animation == IamfAnimation::linear &&
-                        (v[0].start != v[0].end || v[1].start != v[1].end || v[2].start != v[2].end))
-                        return refuse("moving polar position: IAMF moves along the great circle, "
-                                      "the scene model's ramps interpolate loudspeaker gains",
-                                      info.id);
-                    AdmPolarRamp ramp;
-                    ramp.first = ramp.last = {v[0].start, v[1].start, v[2].start, gain};
-                    ramp.begin_sample = ramp.end_sample = s.begin_sample;
+                    if (k >= s.count) return refuse("missing object position", info.id);
+                    IamfPositionRamp ramp{s.begin_sample, s.end_sample, coordinates, {}};
+                    for (int c = 0; c < 3; ++c) ramp.values[c] = curve(s, s.values[k][c]);
+                    if (!initial && ramp.begin_sample > first) {
+                        // Before a trimmed frame's parameter window the first position holds.
+                        IamfPositionRamp hold{first, ramp.begin_sample, coordinates, {}};
+                        for (int c = 0; c < 3; ++c) hold.values[c] = held(ramp.values[c].start);
+                        object.initial = hold;
+                        initial = true;
+                    }
                     if (!initial) {
                         object.initial = ramp;
                         initial = true;

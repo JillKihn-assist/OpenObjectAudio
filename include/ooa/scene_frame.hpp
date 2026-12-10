@@ -3,6 +3,7 @@
 
 #include "ooa/scene.hpp"
 
+#include <array>
 #include <memory>
 #include <string>
 #include <variant>
@@ -158,12 +159,66 @@ using AdmCartesianRamp = AdmRamp<AdmCartesianState>;
 // A linear amplitude gain moving from first to last over the ramp.
 using AdmGainRamp = AdmRamp<double>;
 
-using ObjectMotion = std::variant<PhysicalRamp, AdmPolarRamp, AdmCartesianRamp>;
+// One animated value of an IAMF parameter subblock (IAMF section 7.5) that
+// runs from a begin to an end sample: step holds start; linear moves from
+// start to end in proportion to the sample; bezier follows the quadratic
+// Bezier through (begin, start), (control_sample, control) and (end, end),
+// whose sample time is itself that Bezier, solved for each sample (section
+// 7.5.3). A Bezier control point at relative time 0 is linear (section 3.9.1)
+// and arrives here as linear. After the end sample the value is end (step:
+// start).
+enum class IamfCurveShape : std::uint8_t { step, linear, bezier };
+struct IamfCurve {
+    IamfCurveShape shape{};
+    double start{};
+    double end{};
+    double control{};             // Bezier only.
+    std::int64_t control_sample{}; // Bezier only: within [begin, end].
+};
+[[nodiscard]] OOA_CPP_PUBLIC double iamf_curve_value(const IamfCurve& curve, std::int64_t begin_sample,
+                                                     std::int64_t end_sample, std::int64_t sample) noexcept;
+
+// An IAMF object position over one subblock of its position parameter (IAMF
+// sections 3.7.2, 3.7.3 and 7.5), from begin_sample to end_sample and held
+// after it until the next motion. Polar values are azimuth and elevation in
+// degrees (left and up positive) and the normalized distance (0 to 1); a
+// linear subblock moves the direction along the shortest great circle and the
+// distance linearly (section 7.5.2), and polar positions are never Bezier.
+// Cartesian values are x right, y front and z up within the cube [-1, 1],
+// each following its own curve.
+enum class IamfCoordinates : std::uint8_t { polar, cartesian };
+struct IamfPositionRamp {
+    std::int64_t begin_sample{};
+    std::int64_t end_sample{};
+    IamfCoordinates coordinates{};
+    std::array<IamfCurve, 3> values{};
+};
+// The position at a sample: azimuth, elevation and distance, or x, y and z.
+[[nodiscard]] OOA_CPP_PUBLIC std::array<double, 3> iamf_position_at(const IamfPositionRamp& ramp,
+                                                                    std::int64_t sample) noexcept;
+
+// One subblock of an IAMF gain in dB (element mix gain, element gain offset
+// or output mix gain), from begin_sample to end_sample.
+struct IamfGainSubblock {
+    std::int64_t begin_sample{};
+    std::int64_t end_sample{};
+    IamfCurve gain_db{};
+};
+// One IAMF gain over the frame: contiguous subblocks in time order, the first
+// beginning at or before the frame start and the last ending at or after its end.
+using IamfGainTrack = std::vector<IamfGainSubblock>;
+// The track's gain in dB at a sample of the frame.
+[[nodiscard]] OOA_CPP_PUBLIC double iamf_gain_db_at(const IamfGainTrack& track, std::int64_t sample) noexcept;
+
+using ObjectMotion = std::variant<PhysicalRamp, AdmPolarRamp, AdmCartesianRamp, IamfPositionRamp>;
 
 struct MonoObject {
     SignalId signal{};
     ObjectMotion initial;               // Already in effect at frame start.
     std::vector<ObjectMotion> updates;  // Subsequent activations in this frame.
+    // IAMF gains: at each sample the signal is scaled by the sum of the
+    // tracks' values in dB. Empty is unity.
+    std::vector<IamfGainTrack> iamf_gains;
 };
 
 // Reference playback positions for the bed's native surround_left/right pair.
