@@ -6,6 +6,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
@@ -813,9 +814,32 @@ void screen_ear_reference() {
     check(EarRenderer::create(seven_one_four_target(), 48000, 7, {AdmPolarScreen{1.78, 180, 0, 1, 58}}).error ==
               RenderError::invalid_screen,
           "screen behind the listener");
-    check(EarRenderer::create(seven_one_four_target(), 48000, 7, {AdmPolarScreen{0.2, 10, 80, 1, 60}}).error ==
-              RenderError::invalid_screen,
-          "screen over the zenith");
+    for (double side : {1.0, -1.0}) {
+        const auto layout = seven_one_four_target();
+        const AdmPolarScreen crossing{1.78, 0, side * 85, 1, 58};
+        check(!is_valid(crossing), "screen crossing a pole has undefined edges");
+        check(EarRenderer::create(layout, 48000, 7, {crossing}).error == RenderError::invalid_screen,
+              "reproduction screen crossing a pole");
+        auto invalid = on_screen(0, 0, 1, {}, crossing);
+        check(!SceneFrame::create(point(0, 1, AdmPolarRamp{0, 0, invalid, invalid})),
+              "reference screen crossing a pole");
+
+        // Narrow enough to stay short of the pole. Its outer vertical edge maps to
+        // the corresponding vertical edge of the default screen.
+        const AdmPolarScreen near_pole{1.78, 0, side * 85, 1, 16};
+        const auto half_height_angle = [](const AdmPolarScreen& screen) {
+            constexpr double rad = std::numbers::pi / 180.0;
+            return std::atan(std::tan(screen.width_azimuth * rad / 2) / screen.aspect_ratio) / rad;
+        };
+        const auto input = on_screen(0, near_pole.elevation + side * half_height_angle(near_pole), 1, {}, near_pole);
+        const auto expected = on_screen(0, side * half_height_angle(AdmPolarScreen{}), 1, {}, std::nullopt);
+        auto session = renderer(layout);
+        const auto mapped = render(*session, point(0, 1, AdmPolarRamp{0, 0, input, input}));
+        session->reset(7);
+        const auto direct = render(*session, point(0, 1, AdmPolarRamp{0, 0, expected, expected}));
+        for (std::size_t c = 0; c < direct.planes.size(); ++c)
+            close(mapped.planes[c][0], direct.planes[c][0], 1e-6, "near-pole screen maps its vertical edge");
+    }
     check(!is_valid(AdmPolarScreen{1.78, 0, 0, 0, 58}) && !is_valid(AdmCartesianScreen{1.78, 0, 1, 0, 0}) &&
               !is_valid(AdmPolarScreen{0, 0, 0, 1, 58}) && is_valid(AdmCartesianScreen{1.78, 0, 0, 0, 1}),
           "screen ranges");
@@ -1076,6 +1100,121 @@ void diffuse_lifecycle() {
     SpeakerLayout custom{{SpeakerRole::custom, PolarPosition{20, 0, 1}, 1}, {SpeakerRole::custom, PolarPosition{-20, 0, 1}, 2}};
     check(EarRenderer::create(custom, 48000, 7, options).error == RenderError::unsupported_object_layout,
           "decorrelation needs a named target");
+}
+
+void decorrelation_input_overflow() {
+    auto session = decorrelating(make_layout(LayoutPreset::stereo));
+    AdmDirectSpeaker left;
+    left.position = {30, 0, 1};
+    left.gain = 2;
+    auto direct = direct_source(left);
+    direct.info = {7, 48000, 0, 1, {}};
+    direct.planes[0].samples = {.25f};
+    check(render(*session, direct).planes[0][0] == 0, "direct input is delayed");
+    direct.info.start_sample = 1;
+    constexpr auto max_pcm = std::numeric_limits<float>::max();
+    direct.planes[0].samples[0] = max_pcm;
+    rejects(*session, direct, RenderError::numeric_overflow);
+    direct.planes[0].samples[0] = -.5f;
+    check(render(*session, direct).planes[0][0] == 0, "failed frame can be retried at the same sample");
+    auto tail = session->flush();
+    check(tail.error == RenderError::none && tail.audio && tail.audio->info.start_sample == 2 &&
+              tail.audio->info.sample_count == 511,
+          "retry preserves the tail clock");
+    std::vector<float> expected(511);
+    expected[253] = .5f;
+    expected[254] = -1;
+    check(tail.audio->planes[0] == expected && tail.audio->planes[1] == std::vector<float>(511),
+          "failed frame leaves previous delay history intact");
+}
+
+void decorrelation_diffuse_input_overflow() {
+    auto session = decorrelating(make_layout(LayoutPreset::stereo));
+    AdmPolarState left{30, 0, 1, 1};
+    left.diffuse = 1;
+    const AdmPolarRamp motion{0, 0, left, left};
+    const auto first = point(0, 1, motion);
+    auto retry = point(1, 1, motion);
+    retry.planes[0].samples[0] = -.25f;
+    auto overflow = retry;
+    // Each object contributes a finite PCM sample to the same diffuse bus.
+    overflow.planes[0].samples[0] = std::numeric_limits<float>::max();
+    overflow.elements.push_back({kit, MonoObject{voice, motion, {}}});
+    const auto suffix = [&] {
+        auto head = render(*session, retry);
+        auto tail = session->flush();
+        check(tail.error == RenderError::none && tail.audio && tail.audio->info.start_sample == 2 &&
+                  tail.audio->info.sample_count == 511,
+              "diffuse retry preserves the tail clock");
+        return std::pair{std::move(head.planes), std::move(tail.audio->planes)};
+    };
+    render(*session, first);
+    const auto expected = suffix();
+    session->reset(7);
+    render(*session, first);
+    const auto failed = session->process(*frame(overflow));
+    check(failed.error == RenderError::numeric_overflow && !failed.audio && !failed.element,
+          "diffuse bus overflow is rejected before history commit");
+    check(suffix() == expected, "diffuse retry preserves previous FIR history");
+}
+
+void decorrelation_tail_overflow() {
+    auto session = decorrelating(make_layout(LayoutPreset::stereo));
+    // Separate finite buses can still exceed float range when the delayed
+    // direct impulse meets the same-sign diffuse response in the tail.
+    AdmPolarState full{30, 0, 1, 1};
+    full.diffuse = 1;
+    auto impulse = point(0, 1, AdmPolarRamp{0, 0, full, full});
+    render(*session, impulse);
+    auto tail = session->flush();
+    check(tail.error == RenderError::none && tail.audio, "finite diffuse impulse tail");
+    for (const auto& plane : tail.audio->planes)
+        for (const auto sample : plane)
+            check(std::isfinite(sample), "diffuse tail contains finite PCM");
+    const float tap = tail.audio->planes[0][254];
+    check(std::abs(tap) > std::numeric_limits<float>::epsilon(), "diffuse response at direct delay");
+    constexpr auto max_pcm = std::numeric_limits<float>::max();
+    AdmDirectSpeaker left;
+    left.position = {30, 0, 1};
+    left.signal = drum;
+    impulse.planes[0].samples[0] = max_pcm;
+    impulse.planes.push_back({drum, {std::copysign(max_pcm, tap)}});
+    impulse.elements.push_back({kit, left});
+    session->reset(7);
+    render(*session, impulse);
+    tail = session->flush();
+    check(tail.error == RenderError::numeric_overflow && !tail.audio &&
+              session->pending_tail_samples() == 511,
+          "overflowing tail leaves history pending");
+    tail = session->flush();
+    check(tail.error == RenderError::numeric_overflow && !tail.audio, "failed flush preserves filter history");
+    session->reset(7);
+    tail = session->flush();
+    check(tail.error == RenderError::none && !tail.audio, "reset clears failed tail");
+}
+
+void periodic_zone_bounds() {
+    auto session = renderer(seven_one_four_target());
+    const auto pcm = [&](double source, double start, double end) {
+        session->reset(7);
+        const AdmPolarState state{source, 0, 1, 1, {}, std::nullopt, {}, {AdmPolarZone{-10, 10, start, end}}};
+        return render(*session, point(0, 1, AdmPolarRamp{0, 0, state, state})).planes;
+    };
+    // The represented offset is just outside the 1e-6 degree tolerance.
+    const double shifted = -4290.0 + 1e-6;
+    check(pcm(30, shifted, shifted) == pcm(30, shifted + 4320, shifted + 4320),
+          "point-zone tolerance is independent of the number of turns");
+
+    const double max = std::numeric_limits<double>::max();
+    // 10^20 mod 360 is 280; the largest binary64 value mod 360 is 128.
+    for (const auto& [start, end, first, last] : std::array<std::array<double, 4>, 8>{{
+             {0, 1e20, 0, -80}, {-1e20, 1e20, 80, -80}, {max, -max, 128, -128},
+             {-max, max, -128, 128}, {160, 560, 160, -160}, {-180, 900, -180, 180},
+             {900, -180, -180, -180}, {1e20, 1e20, -80, -80}}}) {
+        for (const double source : {-135., -30., 0., 30., 135.})
+            check(pcm(source, start, end) == pcm(source, first, last), "periodic polar zone PCM");
+    }
+    check(pcm(30, -180, 180) != pcm(30, -180, -180), "full middle ring and point have distinct PCM");
 }
 
 void adm_direct_routing() {
@@ -1623,6 +1762,10 @@ int main() {
         screen_ear_reference();
         diffuse_ear_reference();
         diffuse_lifecycle();
+        decorrelation_tail_overflow();
+        decorrelation_input_overflow();
+        decorrelation_diffuse_input_overflow();
+        periodic_zone_bounds();
         adm_direct_routing();
         adm_direct_mixing_and_lifecycle();
         adm_direct_failures();

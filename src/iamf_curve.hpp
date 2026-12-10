@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "sample_interpolation.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -15,18 +17,22 @@ namespace ooa::detail {
 // through begin, control and end, solved for a; written as
 // x / (c + sqrt(c^2 + (d - 2c) x)), with x, c and d counted from begin, it is
 // the root of section 7.5.3 without cancellation, also when its alpha is zero.
-// The radicand is at least (d - c)^2 >= 0 while begin <= control <= end.
+// The radicand is a weighted average of c^2 and (d - c)^2. Forming each
+// distance in samples preserves short spans and the remaining time near end.
 inline double iamf_linear_fraction(std::int64_t begin, std::int64_t end, std::int64_t n) noexcept {
     if (n <= begin || end <= begin) return n <= begin ? 0.0 : 1.0;
     if (n >= end) return 1.0;
-    return double(n - begin) / double(end - begin);
+    return double(sample_distance(begin, n)) / double(sample_distance(begin, end));
 }
 
 inline double iamf_bezier_fraction(std::int64_t begin, std::int64_t control, std::int64_t end, std::int64_t n) noexcept {
     if (n <= begin || end <= begin) return n <= begin ? 0.0 : 1.0;
     if (n >= end) return 1.0;
-    const double x = double(n - begin), c = double(std::clamp(control, begin, end) - begin), d = double(end - begin);
-    const double root = std::sqrt(std::max(0.0, c * c + (d - 2.0 * c) * x));
+    control = std::clamp(control, begin, end);
+    const double x = double(sample_distance(begin, n)), d = double(sample_distance(begin, end));
+    const double c = double(sample_distance(begin, control)), c_remaining = double(sample_distance(control, end));
+    const double remaining = double(sample_distance(n, end));
+    const double root = std::sqrt((remaining * c * c + x * c_remaining * c_remaining) / d);
     return std::clamp(x / (c + root), 0.0, 1.0);
 }
 
