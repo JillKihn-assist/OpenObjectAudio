@@ -5,6 +5,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -624,6 +625,9 @@ void adm_consume(const ooa_api_v1 &api, const AdmRequest &request) {
     const bool inspect = request.command == "inspect";
     const char *operation = inspect ? "inspect" : "render";
     if (!inspect && !targets.contains(request.target)) throw std::runtime_error("unknown target layout");
+    constexpr auto group_end = offsetof(ooa_api_v1, adm_complementary_group) + sizeof(api.adm_complementary_group);
+    if (!request.complementary.empty() && (api.written_size < group_end || !api.adm_complementary_group))
+        throw std::runtime_error("--complementary requires a libooa with adm_complementary_group");
     Reader file(api, request.input, request.programme, 1, request.complementary);
     file.require_open();
     Report report(request, inspect);

@@ -751,7 +751,9 @@ typedef struct {
 } ooa_adm_limits;
 /* ABI 1.5 appends complementary_objects: at most one audioObject ID per
    complementary group (audioComplementaryObjectIDRef), the member presented
-   instead of the group's default; borrowed during open. An ID outside the
+   instead of the group's default; borrowed during open. Before sending a
+   nonempty choice, verify that the negotiated ooa_api_v1 written_size covers
+   adm_complementary_group and that its pointer is non-NULL. An ID outside the
    groups, a second choice in one group or a choice that the presentation does
    not reach returns OOA_INVALID_ARGUMENT. */
 typedef struct {

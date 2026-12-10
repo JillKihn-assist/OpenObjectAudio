@@ -542,6 +542,17 @@ class AdmReaderTests(unittest.TestCase):
         with self.library.renderer("5.1", sample_rate=48000) as renderer:
             self.assertAlmostEqual(renderer.process(frame).planes[2][0], 0.0625, places=6)
 
+    def test_complementary_selection_requires_negotiated_entry(self):
+        self.library._calls.pop("adm_complementary_group")
+        with self.reader("common-stereo.wav") as reader:
+            self.assertEqual(reader.read().sample_count, 4)
+        source = io.BytesIO((adm_fixtures / "selection.wav").read_bytes())
+        with patch.object(source, "read", wraps=source.read) as read, self.assertRaises(ooa.Error) as failure:
+            self.library.adm_reader(source, complementary_objects=("AO_1002",))
+        read.assert_not_called()
+        self.assertEqual((failure.exception.operation, failure.exception.status_name),
+                         ("adm_complementary_group", "abi_mismatch"))
+
     def test_float_and_narrow_integer_pcm(self):
         with self.reader("float32.wav") as reader:
             meta = reader.metadata

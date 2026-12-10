@@ -450,7 +450,10 @@ constexpr std::string_view selection = R"(<audioFormatExtended version="ITU-R_BS
 </audioObject>
 <audioObject audioObjectID="AO_1003" audioObjectName="Music">
   <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000003</audioTrackUIDRef>
-  <alternativeValueSet alternativeValueSetID="AVS_1003_0001"><gain>0.5</gain></alternativeValueSet>
+  <headLocked>1</headLocked><positionOffset coordinate="azimuth">15</positionOffset><mute>1</mute>
+  <alternativeValueSet alternativeValueSetID="AVS_1003_0001">
+    <headLocked>0</headLocked><positionOffset coordinate="azimuth">0</positionOffset><mute>0</mute><gain>0.5</gain>
+  </alternativeValueSet>
 </audioObject>
 <audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Centre">
   <audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef>

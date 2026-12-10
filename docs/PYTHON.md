@@ -56,7 +56,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## ADM/BW64 读取
 
-`library.adm_reader(source, programme=None, epoch=0, complementary_objects=())` 经 libooa 的 ADM C 读取器（ABI 1.4，需要 `adm_read` 能力，缺少时抛出 `CapabilityError`）打开一个 ADM/BW64 来源，返回 `ooa.adm.AdmReader`。`source` 可以是路径、bytes 类对象或带 `seek()`／`read()` 的二进制文件；路径由读取器打开并在 `close()` 时关闭，传入的文件对象归调用方所有，读取器关闭后仍保持打开。`programme` 为 `audioProgrammeID` 字符串，缺省时由读取器选择数值最小的节目，没有节目时读取根对象。`complementary_objects` 为各互补对象组至多选择一个 `audioObjectID`，代替组的默认成员；无法满足的选择抛出 `ooa.Error`（`invalid_argument`）。
+`library.adm_reader(source, programme=None, epoch=0, complementary_objects=())` 经 libooa 的 ADM C 读取器（ABI 1.4，需要 `adm_read` 能力，缺少时抛出 `CapabilityError`）打开一个 ADM/BW64 来源，返回 `ooa.adm.AdmReader`。`source` 可以是路径、bytes 类对象或带 `seek()`／`read()` 的二进制文件；路径由读取器打开并在 `close()` 时关闭，传入的文件对象归调用方所有，读取器关闭后仍保持打开。`programme` 为 `audioProgrammeID` 字符串，缺省时由读取器选择数值最小的节目，没有节目时读取根对象。`complementary_objects` 为各互补对象组至多选择一个 `audioObjectID`，代替组的默认成员；成员选择需要 SDK 的函数表包含 `adm_complementary_group`。缺少此入口时，显式选择抛出 `ooa.Error`（`abi_mismatch`），默认选择仍可使用。成员不属于所选呈现的互补组时抛出 `ooa.Error`（`invalid_argument`）。
 
 ```python
 with library.adm_reader("input.wav", programme="APR_1001") as reader:

@@ -33,7 +33,7 @@ PCM 转换采用二次幂归一化。8/16/24 位整数可以精确表示为 floa
 
 列出 `audioComplementaryObjectIDRef` 的对象是一组互斥对象的默认成员（BS.2076-3 §5.6.3），组内其他成员按原序排在其后。不作选择时呈现默认成员；打开时可为每组选择另一个成员（C 接口为 `ooa_adm_config.complementary_objects`，C++ 为 `AdmReaderOptions::complementary_objects`），组内其余成员连同其下的对象与音轨都不进入呈现。选择不在任何组内的对象、在同一组内选择两次、选中的成员不在所选呈现之内，以及一个对象属于两个组，打开时分别返回参数错误或 `invalid`。元数据列出呈现到达的每个组：成员（默认在前）与实际呈现的成员（C 接口为 `adm_complementary_group`）。
 
-programme 或 content 以 `alternativeValueSetIDRef` 激活对象的 `alternativeValueSet`（BS.2076-3 §5.6.5，第 2 版起）。激活只作用于该 programme，或该 content 之下的路径；同一对象在一个呈现中被激活多于一组、引用不在所列对象之内的组，返回 `invalid`；被互补选择剪去的对象上的组保持未激活。激活的组中写明的值取代对象自身的值，未写的沿用对象的值：`gain`（含 `gainUnit` 的线性或 dB）、`mute`、`audioObjectInteraction`（初始增益按其 `gainInteractionRange` 限定；对象没有 `interact=1` 时，第 3 版文档返回 `invalid`、更早的版本忽略它），`audioObjectLabel` 只作描述；`positionOffset` 与 `headLocked` 与对象自身一样只接受中性值，其他取值和其他元素返回 `unsupported`。元素的对象路径上记录各对象在该路径生效的组（C 接口为 `ooa_adm_path_view.alternative_value_set`）。
+programme 或 content 以 `alternativeValueSetIDRef` 激活对象的 `alternativeValueSet`（BS.2076-3 §5.6.5，第 2 版起）。激活只作用于该 programme，或该 content 之下的路径；同一对象在一个呈现中被激活多于一组、引用不在所列对象之内的组，返回 `invalid`；被互补选择剪去的对象上的组保持未激活。每条路径先用激活组中写明的值替换对象值，再检查该路径是否可渲染。省略的参数沿用对象值。支持 `gain`（线性或 dB）、`mute` 和 `audioObjectInteraction`。初始增益按生效的 `gainInteractionRange` 限定。对象缺少 `interact=1` 时，第 3 版将显式交互元素判为 `invalid`，早期版本忽略该元素。`audioObjectLabel` 只作描述。生效的 `headLocked` 与各坐标的 `positionOffset` 须为零，启用的位置交互范围须允许初始偏移为零。例如，AVS 中的 `headLocked=0` 可以覆盖对象的 `headLocked=1`；同一对象在其他 content 路径上仍可继承原值并返回 `unsupported`。元素的对象路径上记录各对象在该路径生效的组（C 接口为 `ooa_adm_path_view.alternative_value_set`）。
 
 同一物理轨可供多个元素使用，单帧只交付一份相应 PCM 平面。静音槽可以共用零平面，但各自保留元素身份。`ElementId`、`SignalId` 和来源谱系在分块读取与 seek 中保持稳定。元数据采用规范化十六进制 ID；原始大小写仍可从 AXML 字节查阅。
 
