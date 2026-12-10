@@ -340,6 +340,11 @@ std::vector<std::uint32_t> kept_codec_configs(const IamfDescriptors& descriptors
 } // namespace
 
 std::vector<std::string> iamf_decoded_codecs() { return decoded_codecs(); }
+std::vector<std::uint32_t> iamf_decoded_sample_rates(std::string_view codec) {
+    if (std::ranges::find(decoded_codecs(), codec) == decoded_codecs().end()) return {};
+    const auto rates = codec_sample_rates(codec);
+    return {rates.begin(), rates.end()};
+}
 
 std::optional<IamfDiagnostic> iamf_detail::presentation_precheck(const IamfDescriptors& descriptors, std::uint32_t id) {
     auto refuse = [&](IamfStage stage, IamfStatus status, std::string message, std::optional<std::uint32_t> element = {}) {

@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ooa {
@@ -202,6 +203,10 @@ struct IamfDescriptors {
 
 // The codecs IamfReader decodes, as IAMF codec_id four-character codes.
 [[nodiscard]] OOA_CPP_PUBLIC std::vector<std::string> iamf_decoded_codecs();
+// The sample rates IamfReader decodes a codec at, the ones IAMF allows it:
+// 48 kHz for Opus, 16, 32, 44.1, 48 and 96 kHz for LPCM, and the common FLAC
+// rates from 8 to 192 kHz. Empty for a codec it does not decode.
+[[nodiscard]] OOA_CPP_PUBLIC std::vector<std::uint32_t> iamf_decoded_sample_rates(std::string_view codec);
 
 // What IamfReader(config) makes of a stream's descriptor OBUs: nothing when
 // it configures the selected mix presentation (config.mix_presentation_id, or

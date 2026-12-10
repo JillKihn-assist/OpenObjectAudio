@@ -353,6 +353,14 @@ int main(int argc, char **argv) {
         write_frame(out, iamf_fixture::mixed_presentations().bytes);
         return out ? 0 : 1;
     }
+    if (mode == "iamf-rate") {
+        // iamf-rate OUT RATE: the stereo LPCM bed of rate_stream() alone, three units at RATE.
+        if (argc != 4) return 2;
+        const auto bytes = iamf_fixture::rate_stream(static_cast<std::uint32_t>(std::stoul(argv[3])), 3, 16, false).bytes;
+        std::ofstream(argv[2], std::ios::binary).write(reinterpret_cast<const char *>(bytes.data()),
+                                                        static_cast<std::streamsize>(bytes.size()));
+        return 0;
+    }
     if (mode == "iamf-presentations") {
         // iamf-presentations OUT [mp4 | fragmented | leading | tracks]: the raw IA sequence, or the
         // same descriptors and units as an IAMF track; leading puts a non-IAMF track first; tracks

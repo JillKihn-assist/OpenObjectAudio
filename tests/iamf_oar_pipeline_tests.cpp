@@ -289,6 +289,39 @@ void test_bezier_gain_and_cartesian_path() {
     }
 }
 
+// The bed alone at rates other than 48 kHz, rendered by liboar at the
+// stream's rate to stereo: each channel stays on its loudspeaker, scaled by
+// the -6 dB mix gain and the output mix gain of the 1 kHz clock, which holds
+// 0 dB up to floor(3 * rate / 1000) and then falls linearly to -12 dB at the
+// end of each 10 ms unit.
+void test_rates_render() {
+    for (const std::uint32_t rate : {16000u, 44100u, 96000u}) {
+        const auto r = rate_stream(rate, 3, 16, false);
+        std::vector<IamfElementInfo> elements;
+        const auto frames = decode(r.bytes, elements);
+        CHECK(frames.size() == 3 && elements.size() == 1);
+        OarDiagnostic d;
+        auto oar = OarRenderer::create({OarTarget::stereo, rate, r.frame}, elements, d);
+        CHECK(oar);
+        const auto out = render_all(*oar, frames);
+        const std::int64_t step = std::int64_t(RateStream::step_ticks) * rate / RateStream::parameter_rate;
+        double largest = 0;
+        for (std::size_t c = 0; c < 2; ++c) {
+            CHECK(out[c].size() == 3 * r.frame);
+            for (std::int64_t n = 0; n < std::int64_t(out[c].size()); ++n) {
+                const auto k = n % r.frame;
+                const double db = -6.0 - (k < step ? 0.0 : 12.0 * double(k - step) / double(r.frame - step));
+                const double expected = tone(unsigned(1 + c), n) / 32768.0 * std::pow(10.0, db / 20);
+                largest = std::max(largest, std::abs(out[c][std::size_t(n)] - expected));
+            }
+        }
+        CHECK(largest < 2e-6);
+        // Binaural filters are 48 kHz only.
+        CHECK(!OarRenderer::create({OarTarget::binaural, rate, r.frame}, elements, d) &&
+              d.status == OarStatus::unsupported);
+    }
+}
+
 void test_stream_to_loudspeakers_and_ears() {
     std::vector<IamfElementInfo> elements;
     const auto frames = decode(stream({30, 30, -110, -110}), elements);
@@ -468,6 +501,56 @@ void test_scene_paths_render_like_stepped_positions() {
     }
 }
 
+// The object and bed of rate_stream() at rates other than 48 kHz, bound and
+// rendered by libear at the stream's rate, against the same units with the
+// object stepping at every sample to the ADM position and linear gain
+// computed here on that clock: azimuth 30 up to floor(3 * rate / 1000), then
+// linearly to -60 - u along the horizon at the end of the unit, under the
+// output mix gain of test_rates_render().
+void test_scene_rates_render_like_stepped_positions() {
+    for (const std::uint32_t rate : {16000u, 44100u, 96000u}) {
+        const auto r = rate_stream(rate, 3);
+        std::vector<IamfElementInfo> elements;
+        const auto frames = decode(r.bytes, elements);
+        CHECK(frames.size() == 3);
+        auto ear = EarRenderer::create(make_layout(LayoutPreset::surround_5_1), rate, 0);
+        auto reference = EarRenderer::create(make_layout(LayoutPreset::surround_5_1), rate, 0);
+        CHECK(ear.renderer && reference.renderer);
+        const std::int64_t step = std::int64_t(RateStream::step_ticks) * rate / RateStream::parameter_rate;
+        double largest = 0, energy = 0;
+        for (std::size_t u = 0; u < frames.size(); ++u) {
+            const auto& f = frames[u];
+            CHECK(f.scene && f.info.sample_rate == rate);
+            SceneFrameData data = f.scene->data();
+            const auto& object = std::get<MonoObject>(data.elements[0].content);
+            MonoObject stepped{object.signal, {}, {}};
+            for (std::int64_t k = 0; k < r.frame; ++k) {
+                const auto n = f.info.start_sample + k;
+                const double a = k < step ? 0.0 : double(k - step) / double(r.frame - step);
+                const double azimuth = 30 + (-60.0 - double(u) - 30) * a;
+                const double gain = std::pow(10.0, -12.0 * a / 20);
+                const AdmPolarState state{azimuth, 0, 1, gain};
+                const ObjectMotion motion = AdmPolarRamp{n, n, state, state};
+                if (k == 0)
+                    stepped.initial = motion;
+                else
+                    stepped.updates.push_back(motion);
+            }
+            data.elements[0].content = stepped;
+            const auto expected = SceneFrame::create(data);
+            CHECK(expected);
+            const auto a = ear.renderer->process(*f.scene), b = reference.renderer->process(*expected.frame);
+            CHECK(a.error == RenderError::none && b.error == RenderError::none);
+            for (std::size_t c = 0; c < a.audio->planes.size(); ++c)
+                for (std::size_t n = 0; n < r.frame; ++n) {
+                    largest = std::max(largest, double(std::abs(a.audio->planes[c][n] - b.audio->planes[c][n])));
+                    energy += double(a.audio->planes[c][n]) * a.audio->planes[c][n];
+                }
+        }
+        CHECK(largest < 1e-6 && energy > 1);
+    }
+}
+
 // Bound named beds rendered by libear: each channel reaches the loudspeaker
 // of its role, scaled by the element's -6 dB mix gain and an output mix gain
 // falling linearly from 0 to -12 dB over each unit (IAMF section 7.5.2).
@@ -535,10 +618,12 @@ int main() {
         test_zero_ids_render();
         test_position_clock_steps_at_the_converted_sample();
         test_bezier_gain_and_cartesian_path();
+        test_rates_render();
 #ifdef OOA_TEST_EAR_RENDERER
         test_oar_against_libear();
         test_scene_paths_render_like_stepped_positions();
         test_named_beds_route_with_gains();
+        test_scene_rates_render_like_stepped_positions();
 #endif
     } catch (const std::exception& error) {
         std::cerr << "iamf/oar pipeline test failed: " << error.what() << '\n';

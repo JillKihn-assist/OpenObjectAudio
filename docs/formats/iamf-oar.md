@@ -80,7 +80,7 @@ libiamf 解 LPCM、Opus 与 FLAC，不获取 fdk-aac。fdk-aac 的许可另附�
 | --- | --- | --- |
 | Profile | IA 序列头的 primary/additional profile 在 libiamf 2.0.1 支持范围内（启用 Opus 后其能力串为 `iamf.005.005.ipcm;iamf.005.005.Opus`，即至 Advanced-2） | 更高或保留的 profile 值 |
 | 载体 | 原始 IAMF OBU 序列，任意分块输入；ISO 基础媒体文件中的 IAMF 轨（普通与分片，见 [MP4 中的 IAMF](#mp4-中的-iamf)） | 一条轨中的多个样本项、`stz2` 样本大小、速率不为 1 的 edit、其他容器（Matroska 等） |
-| 编码 | LPCM（`ipcm`）、Opus（见 [Opus](#opus)）与 FLAC（见 [FLAC](#flac)），48 kHz | AAC-LC 及其他采样率 |
+| 编码 | LPCM（`ipcm`）、Opus（见 [Opus](#opus)）与 FLAC（见 [FLAC](#flac)），各取 IAMF 允许的采样率（见[采样率](#采样率)） | AAC-LC；IAMF 不允许该编码的采样率 |
 | 元素 | 对象元素（1 或 2 个对象）与单层声道元素；场景元素按 ACN 身份交付 PCM | 可伸缩多层声道元素（声明多层即拒绝）、场景元素到场景模型的绑定 |
 | 参数 | 对象位置（极坐标、笛卡尔）、mix gain、element gain offset，子块边界与贝塞尔控制点按 IAMF 7.5 节换算到样本；OAR 渲染 STEP、线性与贝塞尔动画 | demixing 与 recon gain 参数的应用 |
 | 呈现 | 按 ID 选择 mix presentation；缺省时取第一个；OAR 渲染至多两个 sub-mix，各用自己的输出 mix gain | 交互选择以外的偏好规则、两个以上的 sub-mix |
@@ -91,7 +91,7 @@ libiamf 解 LPCM、Opus 与 FLAC，不获取 fdk-aac。fdk-aac 的许可另附�
 
 实验性 C++ 组件 `ooa_iamf_adapter`（[`iamf_reader.hpp`](../../include/ooa/iamf_reader.hpp)）在配置 `OOA_IAMF_PREFIX` 与 `OOA_OAR_PREFIX` 时构建。CMake 核对两个前缀的固定记录、产物散列，以及 libiamf 前缀所用的 liboar 收据。同一配置启用 `libooa` 的 [IAMF/OAR C ABI 1.3 接口](../HOST_API.md#iamfoar-的-c-接口)，接收原始描述符和时间单元；ABI 1.5 加入描述符目录与 MP4 中 IAMF 轨的样本表（[说明](../HOST_API.md#描述符目录与-mp4-中的-iamf-轨abi-15)）。默认核心可独立构建，旧 ABI 1.1 与 1.2 的函数表前缀和既有 E-AC-3/JOC、ADM/BW64 行为保持兼容。
 
-`describe_iamf()` 不解码，只读开头的描述符 OBU：IA 序列头的 profile、编码配置（四字符编码、帧长、LPCM 的采样率与位深、Opus 的 48 kHz、FLAC STREAMINFO 的采样率与位深）、音频元素（类型、编码配置、子流、声道数、可伸缩层数与最高层布局代码）与 mix presentation（按语言的标注、各 sub-mix 的元素及其标注、渲染配置、mix gain 定义与布局）。本库不解码的编码与布局同样列出。`iamf_presentation_support(bytes, config)` 给出按 `config` 构造的 `IamfReader` 对码流描述符 OBU 的结果：能配置所选 presentation 时为空，否则为该读取器报告的诊断（阶段、状态、消息与元素相同）；它只读描述符 OBU，之后的数据 OBU 仍可能无效。读取器先按描述符判断所选 presentation 能否解码与渲染（未知 ID 为 `not_found`；本构建不解码的编码（解码 LPCM 与 Opus）、非 48 kHz、多层声道元素、超过两个 sub-mix、引用缺失，以及 libiamf 按 IA profile（IAMF 6.2 节，Base-Advanced 及以上）舍弃的编码配置与 presentation：至多两个编码配置，第二个须与 LPCM 配置并存，帧长与采样率相同；有两个编码配置时只有一个 sub-mix 的 presentation，以及首个 sub-mix 用到两个编码配置的 presentation），只判断所选 presentation：其他 presentation 使用的编码、采样率或多层元素不妨碍所选 presentation 解码。随后由 libiamf 配置所选 presentation，它因其他检查仍不配置时（例如 Base-Advanced 中排在其他 presentation 之后的对象 presentation），按不支持报告，不改用其他 presentation；元素数与声道数上限同样按 `config` 判断。冗余副本按 `obu_redundant_copy` 跳过，同一 ID 的非冗余重复报无效数据。
+`describe_iamf()` 不解码，只读开头的描述符 OBU：IA 序列头的 profile、编码配置（四字符编码、帧长、LPCM 的采样率与位深、Opus 的 48 kHz、FLAC STREAMINFO 的采样率与位深）、音频元素（类型、编码配置、子流、声道数、可伸缩层数与最高层布局代码）与 mix presentation（按语言的标注、各 sub-mix 的元素及其标注、渲染配置、mix gain 定义与布局）。本库不解码的编码与布局同样列出。`iamf_presentation_support(bytes, config)` 给出按 `config` 构造的 `IamfReader` 对码流描述符 OBU 的结果：能配置所选 presentation 时为空，否则为该读取器报告的诊断（阶段、状态、消息与元素相同）；它只读描述符 OBU，之后的数据 OBU 仍可能无效。读取器先按描述符判断所选 presentation 能否解码与渲染（未知 ID 为 `not_found`；本构建不解码的编码（解码 LPCM、Opus 与 FLAC）、IAMF 不允许该编码的采样率、多层声道元素、超过两个 sub-mix、引用缺失，以及 libiamf 按 IA profile（IAMF 6.2 节，Base-Advanced 及以上）舍弃的编码配置与 presentation：至多两个编码配置，第二个须与 LPCM 配置并存，帧长与采样率相同；有两个编码配置时只有一个 sub-mix 的 presentation，以及首个 sub-mix 用到两个编码配置的 presentation），只判断所选 presentation：其他 presentation 使用的编码、采样率或多层元素不妨碍所选 presentation 解码。随后由 libiamf 配置所选 presentation，它因其他检查仍不配置时（例如 Base-Advanced 中排在其他 presentation 之后的对象 presentation），按不支持报告，不改用其他 presentation；元素数与声道数上限同样按 `config` 判断。冗余副本按 `obu_redundant_copy` 跳过，同一 ID 的非冗余重复报无效数据。
 
 `IamfReader` 按 `mix_presentation_id` 选择 presentation，未指定时为码流中第一个 mix presentation；两种情况都把所选 ID 交给 libiamf（libiamf 自行选择时优先立体声 presentation）。码流中没有该 ID 时返回 `not_found`，不改选其他 presentation。`IamfReader` 在工作线程串行使用：`push()` 缓存字节并解码每个完整时间单元，`pop()` 依次交付 `IamfFrame`，`finish()` 结束输入，`reset()` 丢弃全部状态（之后须从描述符 OBU 重新开始）。每帧包含：
 
@@ -107,9 +107,17 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 
 流结束时，若 libiamf 已收到当前时间单元中所选 presentation 的部分音频帧而单元未完成（例如缺少最后一个必需子流），`finish()` 报告截断并列出缺少的子流；libiamf 自身会静默丢弃这样的单元。此前已完整解码的单元仍可 `pop()`。
 
-诊断按阶段区分：`obu`（OBU 帧结构、超过 8 字节的 leb128 长度、越过 `obu_size` 的扩展头或裁剪计数、超过 2 MB 的 OBU、IA 序列头、元素引用未知编码配置、mix presentation 引用未知元素、截断的末尾 OBU 或时间单元）、`codec`（所选 presentation 中本构建不解码的编码、48 kHz 以外的采样率、超出 profile 限制的编码配置）、`element`（元素数或声道总数超过上限，默认 28/28；单个元素超过 255 路；所选 presentation 的可伸缩多层声道元素；libiamf 拒绝的单元数据）、`binding`（见上）。失败后读取器保持失败状态，直至 `reset()`。
+诊断按阶段区分：`obu`（OBU 帧结构、超过 8 字节的 leb128 长度、越过 `obu_size` 的扩展头或裁剪计数、超过 2 MB 的 OBU、IA 序列头、元素引用未知编码配置、mix presentation 引用未知元素、截断的末尾 OBU 或时间单元）、`codec`（所选 presentation 中本构建不解码的编码、IAMF 不允许该编码的采样率、超出 profile 限制的编码配置）、`element`（元素数或声道总数超过上限，默认 28/28；单个元素超过 255 路；所选 presentation 的可伸缩多层声道元素；libiamf 拒绝的单元数据）、`binding`（见上）。失败后读取器保持失败状态，直至 `reset()`。
 
 `ooa.iamf_reader` 使用 [自写 LPCM 码流](../../tests/fixtures/iamf_stream.hpp)：两个对象（不同频率与极性的音调）与一个立体声床，对象位置每帧先 STEP 再 INTER_LINEAR。测试验证四路信号逐样本等于写入值、元素与信号身份、交换子流顺序即交换对象身份；元素 ID 0 与位置参数 ID 0 的 PCM、位置、绑定，以及与元素 1 同场时身份互不重合；子块的样本区间与块内刻度；运动位置绑定为保留原子块时刻的大圆弧路径（半程的仰角高于两端仰角的线性插值，距离线性），STEP 位置绑定到换算后的样本（移动子块边界随之移动）；32 kHz 位置时钟上刻度 1 的边界落在样本 1，刻度 3 落在样本 4，1、7 字节及随机分块结果相同；恒定增益与线性动画增益各成为一条 dB 增益轨；布局代码 0–8 的声道元素按 IAMF 的子流顺序（耦合对在前，再是 C 与 LFE）写入、每个声道一个音调，各平面等于对应扬声器的音调并绑定到该角色，元素 mix gain 成为增益轨，双耳元素不绑定；整块与分块输入、`reset()` 后重放一致；序列头与 LPCM 编码配置带零长度或非零长度扩展头时与无扩展的解码结果相同，越界的扩展头被拒绝；完整结束、末尾 OBU 截断、最后一个必需子流缺失三种结尾，后两种报告截断且前三个单元仍可取出；立体声基础层加 5.1 增强层的元素被拒绝；截断 OBU、超长 leb128、超限 OBU、Opus、44.1 kHz、未知 profile、未知编码配置与元素引用、缺少 mix presentation、元素数与声道数超限各返回确定的阶段与状态。
+
+## 采样率
+
+IAMF 按编码规定采样率（3.13 节）：LPCM 为 16、32、44.1、48、96 kHz；FLAC 的 STREAMINFO 取 RFC 9639 第 9.1.2 节的常用采样率（8、16、22.05、24、32、44.1、48、88.2、96、176.4、192 kHz）；Opus 以 48 kHz 计时。读取器解码这些采样率，其他采样率在描述符阶段以 `codec` 阶段的 `unsupported` 拒绝，消息写明采样率与编码；`iamf_decoded_sample_rates(codec)` 列出各编码可解码的采样率。按 IA profile 的限制，同一 presentation 的元素共用一个采样率（两个编码配置须帧长与采样率相同）。
+
+时间全部以元素采样率计：帧的起始样本与样本数、裁剪、参数子块的样本区间（参数块起点加 `floor(tick × 采样率 ÷ parameter_rate)`，参数时钟可与采样率不同）与贝塞尔控制点。libiamf 自身的渲染输出设为同一采样率，因此不经其重采样器；读取器交付的是重采样之前的元素 PCM。OAR 扬声器目标与通用场景渲染器按帧的采样率创建，双耳目标仍只接受 48 kHz。MP4 中 IAMF 轨的样本时长以 `mdhd` 时间刻度计，CLI 按帧的采样率换算后核对。
+
+`ooa.iamf_reader` 以 16 kHz（16 位）、32 kHz（24 位）、44.1 kHz（16 位）与 96 kHz（32 位）的 LPCM 流验证：10 ms 单元，对象与立体声床的 PCM 逐样本等于源信号，1 kHz 参数时钟上第 3 个刻度的边界落在 `floor(3 × 采样率 ÷ 1000)`（44.1 kHz 时为 132.3 取 132），位置与增益据此绑定为场景帧；22.05 kHz 的 LPCM 被拒绝。`ooa.iamf_flac` 另以 8、44.1、96 与 192 kHz 的 FLAC 流验证无损解码，12 kHz 的 STREAMINFO 被拒绝。`ooa.iamf_oar_pipeline` 在 16、44.1 与 96 kHz 下把立体声床经 liboar 渲染到立体声，每个样本等于输入乘以 −6 dB 的 mix gain 与该时钟上的输出 mix gain（差值小于 2×10⁻⁶），双耳目标拒绝这些采样率；构建了 libear 渲染器时，对象的绑定场景与本地按同一时钟逐样本计算的 ADM 位置与增益渲染结果相差小于 10⁻⁶。
 
 ## OAR 渲染器
 
@@ -171,7 +179,7 @@ libiamf 以固定的 libFLAC 解码 FLAC 子流（IAMF 3.11.4 节）：编码配
 
 libiamf 2.0.1 的 FLAC 封装把整个音频帧复制进 libFLAC 每次请求的读取缓冲（8192 字节），不顾其大小，也不核对帧的声道数与样本数，超过 8 KB 的帧（例如 24 位立体声噪声）即写出堆缓冲区。固定补丁 [`flac-bounds.patch`](../../third_party/iamf/flac-bounds.patch) 让读取回调每次至多复制 libFLAC 请求的字节数，其余在后续读取中交付；声道数与所属子流的 STREAMINFO 不同或块长超过其缓冲的帧被拒绝，样本数多于编码配置帧长或与同一单元其他子流不同的帧被拒绝，耦合子流的 STREAMINFO 须为立体声、其余为单声道。libiamf 解码一个单元失败时只记日志并丢弃该单元、继续解析，后续单元会因此提前；读取器在一个单元的所需子流全部交给 libiamf 而未得到帧时，以 `element` 阶段的无效数据报告，字节偏移为该单元的起点。
 
-`ooa.iamf_flac` 用固定的 libFLAC 自写码流验证：每个子流单独编码，耦合对编为立体声 FLAC、其余编为单声道，共用首个子流的 STREAMINFO。FLAC 无损，独立的参考就是源信号本身：mono（16 位，960 样本帧）、立体声（16 位，480 样本帧，开头裁 100、末尾裁 77 个样本）、5.1（24 位，1024 样本帧）与 7.1.4（24 位，480 样本帧）的每个样本都等于源样本除以 2^(位深 − 1)，每个声道在 liboar 顺序中的平面上，源信号含音调、噪声段与正负满幅值；逐字节与随机分块输入、`reset()` 后重放、从第三个时间单元开始解码的结果与整块解码逐样本相同；描述符目录从 STREAMINFO 读出 48 kHz 与位深，presentation 可解码，绑定为具名声道床。24 位立体声白噪声的 4096 样本帧（每帧约 24 KB）同样逐样本无损；960 样本的帧配 480 样本的编码配置、立体声 STREAMINFO 下的单声道帧都在完成首个单元的那次输入时以“libiamf 未从时间单元 0 解码出帧”报告，偏移为该单元起点；耦合子流的 STREAMINFO 声明 8 声道时 libiamf 不配置该 presentation。
+`ooa.iamf_flac` 用固定的 libFLAC 自写码流验证：每个子流单独编码，耦合对编为立体声 FLAC、其余编为单声道，共用首个子流的 STREAMINFO。FLAC 无损，独立的参考就是源信号本身：mono（16 位，960 样本帧）、立体声（16 位，480 样本帧，开头裁 100、末尾裁 77 个样本）、5.1（24 位，1024 样本帧）与 7.1.4（24 位，480 样本帧）的每个样本都等于源样本除以 2^(位深 − 1)，每个声道在 liboar 顺序中的平面上，源信号含音调、噪声段与正负满幅值；逐字节与随机分块输入、`reset()` 后重放、从第三个时间单元开始解码的结果与整块解码逐样本相同；描述符目录从 STREAMINFO 读出采样率与位深，presentation 可解码，绑定为具名声道床，其他采样率见[采样率](#采样率)。24 位立体声白噪声的 4096 样本帧（每帧约 24 KB）同样逐样本无损；960 样本的帧配 480 样本的编码配置、立体声 STREAMINFO 下的单声道帧都在完成首个单元的那次输入时以“libiamf 未从时间单元 0 解码出帧”报告，偏移为该单元起点；耦合子流的 STREAMINFO 声明 8 声道时 libiamf 不配置该 presentation。
 
 ## 命令行
 

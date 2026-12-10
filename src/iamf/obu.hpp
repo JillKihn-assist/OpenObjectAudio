@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ooa::iamf_detail {
@@ -44,12 +45,26 @@ inline const std::vector<std::string>& decoded_codecs() {
     };
     return codecs;
 }
+// The sample rates IAMF allows a codec (sections 3.13.1 to 3.13.4): Opus is
+// timed at 48 kHz, LPCM takes five rates, FLAC the common rates of RFC 9639
+// section 9.1.2 (STREAMINFO sample rate codes 1 to 11, 8 to 192 kHz).
+inline std::span<const std::uint32_t> codec_sample_rates(std::string_view codec) {
+    static constexpr std::uint32_t opus[]{48000};
+    static constexpr std::uint32_t lpcm[]{16000, 32000, 44100, 48000, 96000};
+    static constexpr std::uint32_t flac[]{8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000};
+    if (codec == "Opus") return opus;
+    if (codec == "ipcm") return lpcm;
+    if (codec == "fLaC") return flac;
+    return {};
+}
 // Why a codec configuration is not decoded, or nothing when it is: a decoded
-// codec at 48 kHz, the rate of the renderers.
+// codec at a rate IAMF allows it.
 inline std::optional<std::string> codec_refusal(const std::string& codec, std::optional<std::uint32_t> rate) {
     const auto& codecs = decoded_codecs();
     if (std::ranges::find(codecs, codec) == codecs.end()) return "codec " + codec + " is not decoded by this build";
-    if (rate != 48000u) return "only 48 kHz streams are decoded";
+    if (!rate || std::ranges::find(codec_sample_rates(codec), *rate) == codec_sample_rates(codec).end())
+        return "sample rate " + (rate ? std::to_string(*rate) + " Hz" : std::string("unknown")) +
+               " is not one IAMF allows for " + codec;
     return {};
 }
 inline bool descriptor(unsigned type) {
@@ -107,8 +122,8 @@ DescriptorStep record_descriptor(IamfDescriptors& out, bool& header, const Obu& 
                                  std::span<const std::uint8_t> payload);
 
 // What the descriptors alone show about decoding a mix presentation: why this
-// library cannot (an unknown ID, a codec other than LPCM, a rate other than
-// 48 kHz, a multi-layer channel element, more than two sub-mixes, a missing
+// library cannot (an unknown ID, a codec it does not decode, a sample rate
+// IAMF does not allow the codec, a multi-layer channel element, more than two sub-mixes, a missing
 // reference, or a codec config or presentation the IA profile rules drop),
 // or nothing. IamfReader asks it before libiamf configures, which can still
 // drop the presentation; iamf_presentation_support() gives both answers.

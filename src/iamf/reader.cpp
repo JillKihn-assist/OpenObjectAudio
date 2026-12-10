@@ -101,7 +101,7 @@ struct IamfReader::State {
     std::vector<float> scratch;
     IamfDescriptors descriptors; // Recorded before libiamf sees them.
     bool header_seen{}, descriptors_done{}, selected{};
-    std::uint32_t selected_id{};
+    std::uint32_t selected_id{}, rate{}; // The selected presentation and its sample rate.
     std::uint64_t recorded_until{}; // Stream offset after the last recorded OBU.
     std::map<std::uint64_t, std::vector<std::uint64_t>> substreams; // Audio element -> substream IDs.
     // Data OBUs libiamf took since it last completed a temporal unit.
@@ -181,8 +181,9 @@ struct IamfReader::State {
         else if (channels > config.max_channels)
             observer_fail(IamfStage::element, IamfStatus::resource_limit, "too many element channels");
         for (const auto& e : elements) {
-            if (e.sample_rate != 48000)
-                observer_fail(IamfStage::codec, IamfStatus::unsupported, "only 48 kHz streams are decoded", e.id);
+            if (e.sample_rate != rate)
+                observer_fail(IamfStage::codec, IamfStatus::unsupported,
+                              "elements of the presentation differ in sample rate", e.id);
             if (e.channels == 0)
                 observer_fail(IamfStage::element, IamfStatus::invalid_data, "element without channels", e.id);
             if (e.channels > 255)
@@ -484,6 +485,16 @@ struct IamfReader::State {
         if (const auto refusal = presentation_precheck(descriptors, id))
             return fail(refusal->stage, refusal->status, consumed, refusal->message, 0, refusal->element_id);
         IAMF_decoder_set_mix_presentation_id(decoder, id);
+        // The elements' rate (one per presentation under the profile rules,
+        // and one per unit for the reader): libiamf's own output, which the
+        // reader discards, then needs no resampling.
+        const auto& p = *std::ranges::find(descriptors.presentations, id, &IamfPresentationDescriptor::id);
+        const auto& m = p.sub_mixes.front().elements.front();
+        const auto& e = *std::ranges::find(descriptors.elements, m.element_id, &IamfElementDescriptor::id);
+        rate = *std::ranges::find(descriptors.codecs, e.codec_config_id, &IamfCodecDescriptor::id)->sample_rate;
+        if (IAMF_decoder_set_sampling_rate(decoder, rate) != IAMF_OK)
+            return fail(IamfStage::codec, IamfStatus::unsupported, consumed,
+                        "libiamf does not output " + std::to_string(rate) + " Hz", 0, e.id);
         for (const auto& e : descriptors.elements) {
             substreams[e.id] = std::vector<std::uint64_t>(e.substreams.begin(), e.substreams.end());
             stream_count += e.substreams.size();
