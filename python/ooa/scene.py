@@ -293,10 +293,11 @@ def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None, params=N
             lock = ChannelLock(p.max_distance if _has_field(p, "max_distance") and p.max_distance_known else None)
         divergence = (p.divergence if _has_field(p, "divergence") else 0.0,
                       p.azimuth_range if _has_field(p, "azimuth_range") else 0.0)
-        for i in range(p.zones.count):
-            z = ZoneStruct.from_address(p.zones.data + i * p.zones.stride)
-            zones.append(PolarZone(z.min_elevation, z.max_elevation, z.min_azimuth, z.max_azimuth) if z.kind == 0
-                         else CartesianZone(z.min_x, z.max_x, z.min_y, z.max_y, z.min_z, z.max_z))
+        if _has_field(p, "zones"):
+            for i in range(p.zones.count):
+                z = ZoneStruct.from_address(p.zones.data + i * p.zones.stride)
+                zones.append(PolarZone(z.min_elevation, z.max_elevation, z.min_azimuth, z.max_azimuth) if z.kind == 0
+                             else CartesianZone(z.min_x, z.max_x, z.min_y, z.max_y, z.min_z, z.max_z))
     return Endpoint((e.position.x, e.position.y, e.position.z), e.gain, size, lock, divergence, tuple(zones))
 
 

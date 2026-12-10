@@ -75,6 +75,8 @@ polar 块的 `objectDivergence` 值（0…1）与 `azimuthRange`（0…180°）�
 
 libadm 不解析 `zoneExclusion`，读取器从记录的 XML 属性中按原序取出 polar 块的每个 `zone`：四个 polar 界（minElevation、maxElevation、minAzimuth、maxAzimuth，度）或六个 Cartesian 界（minX…maxZ），二者必居其一，界须为有限数值，否则返回 `invalid`；zone 的文字标签不影响处理，zone 内的其他元素返回 `unsupported`。场景帧中为 `AdmZone`（`AdmPolarZone` 或 `AdmCartesianZone`），C 接口为 `ooa_adm_object_params` 的 `zones`（`ooa_adm_zone` 数组）。渲染按 [BS.2127](https://www.itu.int/rec/R-REC-BS.2127/en) 在发散之后排除扬声器：方向性扬声器的标称位置落在任一区域内（容差 1e−6；polar 的方位范围自 min 逆时针到 max，位于两极的扬声器匹配任何方位；Cartesian 区域比较标称方向在单位距离上的 x、y、z）即被排除，其功率按优先级分给同一组中未被排除的扬声器：先同层（换层时先向上），再不跨越前后，再距离近，再前后距离近，键相同的扬声器平分。没有或全部扬声器被排除时增益不变。BS.2127 在 allocentric 面板器中处理 Cartesian 块的区域，带区域的 Cartesian 块返回 `unsupported`。
 
+polar 区域的方位边界按 360° 周期归一化。若两端归一化后同向，原始 `maxAzimuth` 大于 `minAzimuth` 表示整圈，其余情况表示单一方位。
+
 ## C11 消费
 
 宿主通过 `find_package(OpenObjectAudio CONFIG REQUIRED)` 链接 `OOA::ooa`。读取器从宿主提供的固定长度 `read_at` 数据源同步读取，打开时选择节目并验证绑定和时间线。每次读取交付拥有型 `ooa_frame`；独立元数据句柄提供节目清单、原始 AXML、TrackUID、物理轨号、CHNA 行及对象和 pack 路径。读取器销毁后，已持有的帧和元数据仍可独立访问。
