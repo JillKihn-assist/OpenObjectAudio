@@ -263,7 +263,8 @@ OOA_LAYOUT(ooa_access_unit_info,
     OOA_FIELD_END(programmes), OOA_FIELD_END(error_byte_offset))
 OOA_LAYOUT(ooa_iamf_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(presentation_id_known),
-    OOA_FIELD_END(presentation_id), OOA_FIELD_END(epoch), OOA_FIELD_END(start_sample))
+    OOA_FIELD_END(presentation_id), OOA_FIELD_END(epoch), OOA_FIELD_END(start_sample),
+    OOA_FIELD_END(playback_sound_system_known), OOA_FIELD_END(playback_sound_system))
 OOA_LAYOUT(ooa_iamf_frame_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(element_count), OOA_FIELD_END(sub_mix_count), OOA_FIELD_END(binding_status),

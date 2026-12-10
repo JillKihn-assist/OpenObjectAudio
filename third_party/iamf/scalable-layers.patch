@@ -1,0 +1,79 @@
+diff --git a/code/src/iamf_dec/iamf_element_reconstructor.c b/code/src/iamf_dec/iamf_element_reconstructor.c
+index c801569..7b0daaa 100644
+--- a/code/src/iamf_dec/iamf_element_reconstructor.c
++++ b/code/src/iamf_dec/iamf_element_reconstructor.c
+@@ -398,7 +398,9 @@ static int _get_all_channels_output_gains(channel_based_reconstructor_t* cbr,
+   const channel_based_audio_element_obu_t* cbo =
+       (const channel_based_audio_element_obu_t*)cbr->base.audio_element_obu;
+   int count = 0;
+-  for (int l = 0; l < cbr->num_groups; ++l) {
++  /* OpenObjectAudio: output_gain(j) applies to the mixed channels of Channel
++     Group j when a higher layer is output (IAMF 7.2), j below the target. */
++  for (int l = 0; l < cbr->target_layout_index; ++l) {
+     obu_channel_layer_config_t* config =
+         def_value_wrap_ptr(array_at(cbo->channel_audio_layer_configs, l));
+     if (config->output_gain_is_present_flag) {
+@@ -543,6 +545,17 @@ static int _get_recon_channels_order(iamf_loudspeaker_layout_t layout,
+ }
+ 
+ static int _set_default_recon_gain(channel_based_reconstructor_t* cbr) {
++  const channel_based_audio_element_obu_t* cbo =
++      (const channel_based_audio_element_obu_t*)cbr->base.audio_element_obu;
++  const obu_channel_layer_config_t* target_config = def_value_wrap_ptr(
++      array_at(cbo->channel_audio_layer_configs, cbr->target_layout_index));
++  /* OpenObjectAudio: a layer without recon_gain_is_present_flag has no recon
++     gain (IAMF 3.6.1, 7.2.3); smoothing its de-mixed channels with a unity
++     gain would scale them by the Hanning cross-fade at every frame start. */
++  if (!target_config->recon_gain_is_present_flag) {
++    demixer_set_recon_gain(cbr->demixer, 0, 0, 0, 0);
++    return IAMF_OK;
++  }
+   if (cbr->target_layout_index > 0) {
+     iamf_loudspeaker_layout_t layout = cbr->group_infos[0].layout;
+     iamf_loudspeaker_layout_t target_layout =
+@@ -580,6 +593,16 @@ static int _set_channel_based_target_layout(channel_based_reconstructor_t* cbr,
+                                                  def_max_audio_channels);
+     demixer_set_channels_order(cbr->demixer, channels_map, channels);
+ 
++    /* OpenObjectAudio: the output gains of the layers below the new target. */
++    {
++      int gain_channels[def_max_audio_channels];
++      float gains[def_max_audio_channels];
++      int count = _get_all_channels_output_gains(cbr, gain_channels, gains,
++                                                 def_max_audio_channels);
++      demixer_set_output_gain(cbr->demixer, (iamf_channel_t*)gain_channels,
++                              gains, count);
++    }
++
+     _set_default_recon_gain(cbr);
+   }
+ 
+diff --git a/code/src/iamf_dec/iamf_presentation.c b/code/src/iamf_dec/iamf_presentation.c
+--- a/code/src/iamf_dec/iamf_presentation.c
++++ b/code/src/iamf_dec/iamf_presentation.c
+@@ -287,15 +287,20 @@
+     }
+   }
+ 
+-  // select next highest available layout
+-  int playback_channels = iamf_layout_get_info(*layout)->channels;
++  // IAMF 7.2: the next highest available layout covers each component.
++  // OpenObjectAudio also includes bottom channels for layouts that have them.
++  const iamf_layout_info_t* playback = iamf_layout_get_info(*layout);
++  const int playback_lfe =
++      (playback->lfe1 != def_lfe_none) + (playback->lfe2 != def_lfe_none);
+   for (int i = 0; i < cbo->max_valid_layers; ++i) {
+     obu_channel_layer_config_t* config =
+         def_value_wrap_type_ptr(obu_channel_layer_config_t,
+                                 array_at(cbo->channel_audio_layer_configs, i));
+-    int channels =
+-        iamf_loudspeaker_layout_get_info(config->loudspeaker_layout)->channels;
+-    if (channels > playback_channels) {
++    const iamf_layout_info_t* info =
++        iamf_loudspeaker_layout_get_info(config->loudspeaker_layout);
++    const int lfe = (info->lfe1 != def_lfe_none) + (info->lfe2 != def_lfe_none);
++    if (info->surround >= playback->surround && lfe >= playback_lfe &&
++        info->height >= playback->height && info->bottom >= playback->bottom) {
+       info("scalabel channels layer is %d", config->loudspeaker_layout);
+       return config->loudspeaker_layout;
+     }

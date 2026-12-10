@@ -116,8 +116,7 @@ struct IamfFrame {
     // Object and channel elements bound to the scene model when every element
     // of the presentation is representable; otherwise null with binding_error
     // set, and the parameters above stay as delivered. Moving polar positions
-    // are not bound: IAMF moves them along the great circle (section 7.5.2),
-    // while the scene model's ADM ramps interpolate loudspeaker gains.
+    // use IamfPositionRamp, following the great-circle path of IAMF section 7.5.2.
     std::shared_ptr<const SceneFrame> scene;
     std::optional<IamfDiagnostic> binding_error;
 };
@@ -128,6 +127,14 @@ struct IamfReaderConfig {
     // Media time of the first pushed temporal unit, in samples: the decode
     // time of a container sample when decoding starts after a seek.
     std::int64_t start_sample{};
+    // The playback layout, as an IAMF sound_system (section 3.7.5: 0 to 9 for
+    // BS.2051 systems A to J, 10 7.1.2, 11 3.1.2, 12 mono, 13 9.1.6, 14
+    // 7.1.5.4), that picks the layer of a scalable channel element (section
+    // 7.2): the matching layer, else the first layer covering the playback
+    // layout's horizontal, LFE and height channels. OOA also requires bottom
+    // channel coverage. The highest layer is used if none covers the layout
+    // or if this setting is omitted.
+    std::optional<std::uint32_t> playback_sound_system;
     std::uint32_t max_elements{28};  // IAMF Advanced-2 limits.
     std::uint32_t max_channels{28};
     std::uint32_t max_buffered_bytes{2u << 20}; // One maximal OBU.
@@ -152,6 +159,7 @@ struct IamfElementDescriptor {
     std::uint32_t channels{};                        // Of the highest layer, the objects, or the ambisonics output.
     std::uint32_t layers{};                          // Channel elements: scalable layers.
     std::optional<std::uint32_t> loudspeaker_layout; // Channel elements: the highest layer's IAMF code.
+    std::vector<std::uint32_t> layer_layouts;        // Channel elements: each layer's IAMF code, the first first.
 };
 
 struct IamfLabel {

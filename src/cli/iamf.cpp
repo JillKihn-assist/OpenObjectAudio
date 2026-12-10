@@ -301,8 +301,9 @@ object codec_row(const IamfCodecDescriptor &c) {
 }
 object element_row(const IamfElementDescriptor &e, const IamfDescriptors &all) {
     const auto codec = std::ranges::find(all.codecs, e.codec_config_id, &IamfCodecDescriptor::id);
-    array substreams;
+    array substreams, layer_layouts;
     for (auto s : e.substreams) substreams.push_back(s);
+    for (auto l : e.layer_layouts) layer_layouts.push_back(l);
     return {{"type", "audio_element"},
             {"element_id", e.id},
             {"element_type", name(e.type)},
@@ -311,6 +312,7 @@ object element_row(const IamfElementDescriptor &e, const IamfDescriptors &all) {
             {"substreams", std::move(substreams)},
             {"channels", e.channels},
             {"layers", e.type == IamfElementType::channel_based ? value(e.layers) : value(nullptr)},
+            {"layer_layouts", e.type == IamfElementType::channel_based ? value(std::move(layer_layouts)) : value(nullptr)},
             {"loudspeaker_layout", optional(e.loudspeaker_layout)}};
 }
 object presentation_row(const IamfPresentationDescriptor &p, const Catalogue &catalogue) {
@@ -630,6 +632,15 @@ void iamf_presentations(const IamfRequest &request) {
     for (const auto &p : catalogue.descriptors.presentations) emit(std::cout, presentation_row(p, catalogue));
 }
 
+// The IAMF sound_system of a render target (IAMF section 3.7.6), which picks
+// the layer of a scalable channel element; binaural takes the highest layer.
+std::optional<std::uint32_t> playback(const std::string &target) {
+    static const std::map<std::string, std::uint32_t> systems{{"2.0", 0}, {"5.1", 1}, {"5.1.4", 3}, {"7.1", 8},
+                                                              {"7.1.4", 9}, {"9.1.6", 13}};
+    const auto it = systems.find(target);
+    return it == systems.end() ? std::nullopt : std::optional<std::uint32_t>(it->second);
+}
+
 void iamf_consume(const IamfRequest &request) {
     const bool inspect = request.command == "inspect";
     const char *operation = inspect ? "inspect" : "render";
@@ -758,7 +769,8 @@ void iamf_consume(const IamfRequest &request) {
     };
     std::vector<std::uint8_t> chunk;
     while (source.next_sequence()) {
-        reader.emplace(IamfReaderConfig{.mix_presentation_id = id, .epoch = 1, .start_sample = next_sample});
+        reader.emplace(IamfReaderConfig{.mix_presentation_id = id, .epoch = 1, .start_sample = next_sample,
+                                        .playback_sound_system = inspect ? std::nullopt : playback(request.target)});
         configured = false;
         while (source.read(chunk)) {
             const auto status = reader->push(chunk);

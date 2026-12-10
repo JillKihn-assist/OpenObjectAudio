@@ -720,12 +720,18 @@ typedef struct {
 
 /* ABI 1.3. Raw descriptor OBUs followed by temporal units. Zero config selects
    the first presentation. start_sample is the media sample of the first input
-   unit, including any preroll. reset starts a new descriptor generation. */
+   unit, including any preroll. reset starts a new descriptor generation.
+   ABI 1.5 appends the playback layout as an IAMF sound_system (IAMF 3.7.5).
+   A scalable channel element uses the matching layer or the first layer
+   covering the playback layout's horizontal, LFE and height channels
+   (IAMF 7.2), plus bottom channel coverage in OOA. It uses the highest layer
+   when no layer covers the layout or when playback_sound_system_known is 0. */
 typedef struct ooa_iamf_reader ooa_iamf_reader;
 typedef struct {
     uint32_t struct_size, required_flags, presentation_id_known, presentation_id;
     uint64_t epoch;
     int64_t start_sample;
+    uint32_t playback_sound_system_known, playback_sound_system;
 } ooa_iamf_config;
 enum { OOA_IAMF_CHANNEL, OOA_IAMF_SCENE, OOA_IAMF_OBJECT };
 enum { OOA_IAMF_ELEMENT_GAIN, OOA_IAMF_POSITION, OOA_IAMF_OUTPUT_GAIN };
@@ -998,11 +1004,12 @@ typedef struct {
 } ooa_iamf_layout_view;
 
 /* ABI 1.5. IAMF tracks of an ISO base media file (IAMF section 6), read through
-   the read_at contract of ooa_adm_input. Zero limits select the defaults. Box
-   structure and sample tables are read, payloads are not: a host feeds a
-   track's descriptors, then the bytes of consecutive samples, to an
-   ooa_iamf_reader. A successful open returns a handle listing every track,
-   including when iamf_track_count (the readable IAMF track count) is zero.
+   the read_at contract of ooa_adm_input. Zero limits select the defaults.
+   Opening reads only box structure and sample tables. For each run of
+   consecutive samples sharing a sample entry, the host feeds that entry's
+   descriptors followed by the sample bytes to an ooa_iamf_reader. A successful
+   open returns a handle listing every track, including when iamf_track_count
+   (the readable IAMF track count) is zero.
    Each unreadable IAMF track has its own diagnostic in its view. The handle
    keeps copies and needs no callback after open. */
 typedef struct ooa_iamf_mp4 ooa_iamf_mp4;

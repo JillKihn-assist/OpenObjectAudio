@@ -841,6 +841,87 @@ static void test_decorrelation_overflow(void) {
     api.renderer_destroy(renderer);
 }
 
+static void test_decorrelation_tail_diagnostic(void) {
+    if (!supported(OOA_CAP_SCENE_RENDER)) return;
+    const char* labels[2] = {"private:unmapped", "M+030"};
+    scene s;
+    build(&s, labels);
+    const float silence = 0, impulse = 1;
+    s.left.gain = 1;
+    s.motion.begin_sample = s.motion.end_sample = s.frame.start_sample = 47;
+    s.motion.begin_fraction = s.motion.end_fraction = (ooa_sample_fraction){0, 0};
+    s.motion.last = s.motion.first;
+    s.motion.first_diffuse = s.motion.last_diffuse = 1;
+    s.elements[1] = s.elements[2];
+    s.planes[1] = s.planes[2];
+    s.planes[0].samples = &silence;
+    s.planes[1].samples = &impulse;
+    s.frame.sample_count = 1;
+    s.frame.planes.count = s.frame.elements.count = 2;
+    ooa_frame* reference = NULL;
+    CHECK(create(&s, &reference) == OOA_OK && reference);
+
+    ooa_render_config config = INIT(ooa_render_config);
+    config.profile = OOA_SCENE_PROFILE;
+    config.sample_rate = s.frame.sample_rate;
+    config.epoch = s.frame.epoch;
+    config.layout = OOA_STEREO;
+    config.decorrelation = 1;
+    ooa_renderer* renderer = NULL;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+    enum { tail_size = 511 };
+    float pcm_out[2][tail_size];
+    float* planes[2] = {pcm_out[0], pcm_out[1]};
+    const ooa_audio_buffer buffer = {sizeof(buffer), 2, tail_size, planes, NULL};
+    ooa_render_result result = INIT(ooa_render_result);
+    CHECK(api.renderer_process(renderer, reference, &buffer, &result) == OOA_OK);
+    CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_OK && result.start_sample == 48 &&
+          result.output_frames == tail_size && result.delay_samples == 255 && result.filter_tail == 1);
+    ooa_diagnostic diagnostic = INIT(ooa_diagnostic);
+    const float tap = pcm_out[0][result.delay_samples - 1];
+    CHECK(fabsf(tap) > FLT_EPSILON);
+
+    // Two finite impulses overflow only when the delayed direct impulse and the
+    // same-sign diffuse response coincide during the tail.
+    const float diffuse = FLT_MAX, direct = copysignf(FLT_MAX, tap);
+    s.planes[0].samples = &direct;
+    s.planes[1].samples = &diffuse;
+    ooa_frame* overflowing = NULL;
+    CHECK(create(&s, &overflowing) == OOA_OK && overflowing);
+    CHECK(api.renderer_reset(renderer, config.epoch) == OOA_OK);
+    CHECK(api.renderer_process(renderer, overflowing, &buffer, &result) == OOA_OK && result.start_sample == 47 &&
+          result.committed_frames == 1 && result.output_frames == 1);
+    CHECK(api.renderer_drain(renderer, &result) == OOA_NEED_OUTPUT && result.required_frames == tail_size);
+    const ooa_audio_buffer small = {sizeof(small), 2, tail_size - 1, planes, NULL};
+    CHECK(api.renderer_drain_audio(renderer, &small, &result) == OOA_BUFFER_TOO_SMALL &&
+          result.required_frames == tail_size);
+    CHECK(api.renderer_diagnostic(renderer, &diagnostic) == OOA_OK && diagnostic.status == OOA_OK &&
+          diagnostic.sample_known && diagnostic.sample == 47);
+    for (int c = 0; c < 2; ++c)
+        for (int n = 0; n < tail_size; ++n) pcm_out[c][n] = 0.25f;
+    const ooa_status status = api.renderer_drain_audio(renderer, &buffer, &result);
+    CHECK(status == OOA_DEPENDENCY_ERROR && !result.committed_frames && !result.output_frames);
+    for (int c = 0; c < 2; ++c)
+        for (int n = 0; n < tail_size; ++n) CHECK(pcm_out[c][n] == 0.25f);
+    CHECK(api.renderer_diagnostic(renderer, &diagnostic) == OOA_OK && diagnostic.status == status);
+    CHECK(diagnostic.stage == OOA_STAGE_SCENE_RENDER && diagnostic.epoch == config.epoch &&
+          diagnostic.detail != 0 && !diagnostic.sample_known);
+    CHECK(diagnostic.message && strstr(diagnostic.message, "overflow"));
+    CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_INVALID_STATE);
+    CHECK(api.renderer_process(renderer, reference, &buffer, &result) == OOA_INVALID_STATE);
+
+    CHECK(api.renderer_reset(renderer, config.epoch) == OOA_OK);
+    CHECK(api.renderer_process(renderer, reference, &buffer, &result) == OOA_OK);
+    CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_OK && result.start_sample == 48 &&
+          result.output_frames == tail_size && result.filter_tail == 1);
+    CHECK(api.renderer_diagnostic(renderer, &diagnostic) == OOA_OK && diagnostic.status == OOA_OK &&
+          diagnostic.stage == OOA_STAGE_SCENE_RENDER && diagnostic.epoch == config.epoch &&
+          diagnostic.detail == 0 && diagnostic.sample_known && diagnostic.sample == 48);
+    api.frame_release(overflowing);
+    api.frame_release(reference);
+    api.renderer_destroy(renderer);
+}
+
 typedef struct {
     uint8_t* data;
     uint64_t size;
@@ -1284,6 +1365,7 @@ int main(int argc, char** argv) {
     test_iamf_motion();
     test_iamf_motion_on_sample_clock_limits();
     test_decorrelation_overflow();
+    test_decorrelation_tail_diagnostic();
     if (argc == 2 && supported(OOA_CAP_ADM_READ) && supported(OOA_CAP_SCENE_RENDER)) {
         test_rebuilt_adm(argv[1], "programmes.wav", OOA_STEREO, 2);
         test_rebuilt_adm(argv[1], "height-bed.wav", OOA_7_1_2_TOP_SIDE, 10);

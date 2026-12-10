@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Writes the inputs of the IAMF catalogue and MP4 C API tests: the two-presentation
 // IA sequence raw and as IAMF tracks of a plain and a fragmented MP4 file, a
-// track of two sample entries, and a sequence whose presentations use codecs,
-// rates and layers the reader refuses.
+// track of two sample entries, a scalable channel element, and a sequence
+// whose presentations use codecs, rates and layers the reader refuses.
 #include "fixtures/iamf_mp4.hpp"
+#include "fixtures/iamf_scalable.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -54,6 +55,8 @@ int main(int argc, char** argv) {
         write(dir / "fragmented.mp4", mp4::write(sequence, fragmented));
         // The sequence, then the same elements with the bed at -6 dB in a second sample entry.
         write(dir / "entries.mp4", mp4::write(sequence, {.then = {mp4::presentations(-6 * 256)}, .roll = -2}));
+        // Stereo, 3.1.2, 5.1.2 and 7.1.4 layers of one element.
+        write(dir / "scalable.iamf", iamf_scalable::chain({}).bytes);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

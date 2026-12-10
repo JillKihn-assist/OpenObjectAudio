@@ -155,6 +155,7 @@ std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::ui
             std::uint32_t head{}, substreams{}, coupled{}, ignored{};
             if (!c.u8(head) || !c.u8(substreams) || !c.u8(coupled)) return std::nullopt;
             e.loudspeaker_layout = head >> 4;
+            e.layer_layouts.push_back(head >> 4);
             e.channels += substreams + coupled;
             if (head & 0x08 && (!c.u8(ignored) || !c.skip(2))) return std::nullopt; // output_gain_flags, output_gain
             if (head >> 4 == 15 && !c.u8(ignored)) return std::nullopt;            // expanded_loudspeaker_layout
@@ -379,11 +380,6 @@ std::optional<IamfDiagnostic> iamf_detail::presentation_precheck(const IamfDescr
                               e->id);
             if (e->type == IamfElementType::channel_based && e->layers == 0)
                 return refuse(IamfStage::obu, IamfStatus::invalid_data, "channel element without layers", e->id);
-            if (e->type == IamfElementType::channel_based && e->layers != 1)
-                return refuse(IamfStage::element, IamfStatus::unsupported,
-                              "channel element with " + std::to_string(e->layers) +
-                                  " scalable layers; only single-layer channel elements are implemented",
-                              e->id);
         }
     }
     // The profile's rules for the presentation itself: with two codec configs

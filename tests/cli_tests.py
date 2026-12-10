@@ -1565,16 +1565,18 @@ class IamfFileTests(unittest.TestCase):
 
     def test_catalogue_and_reading_agree_presentation_by_presentation(self):
         """In one file, presentation 1 is 48 kHz LPCM; 2 to 5 use AAC, a 44.1 kHz codec config beside the
-        48 kHz one, two layers and a codec config with another frame size, both beyond the profile's limits.
-        The catalogue lists 1 as renderable and each other one with the reason rendering gives; rendering 1
-        (also by default) works, the others fail with that reason."""
+        48 kHz one, a stereo layer under a 5.1 layer and a codec config with another frame size, both
+        beyond the profile's limits. The catalogue lists 1 and 4 as renderable and each other one with the
+        reason rendering gives; rendering 1 (also by default) works, the refused ones fail with that
+        reason. Presentation 4 renders the layer of the target: its stereo layer to 2.0, its 5.1 layer,
+        whose L5/R5, centre and LFE arrive as sent, to 5.1."""
         mixed = self.work / "mixed.iamf"
         subprocess.run([fixture, "iamf-mixed", mixed], check=True)
         rows = {row["presentation"]: row for row in self.lines(self.run_cli("programmes", mixed))}
         self.assertEqual(sorted(rows), [1, 2, 3, 4, 5])
-        self.assertEqual([rows[p]["renderable"] for p in sorted(rows)], [True, False, False, False, False])
+        self.assertEqual([rows[p]["renderable"] for p in sorted(rows)], [True, False, False, True, False])
         self.assertIsNone(rows[1]["reason"])
-        for text, p in (("codec mp4a", 2), ("codec config 3", 3), ("2 scalable layers", 4), ("codec config 5", 5)):
+        for text, p in (("codec mp4a", 2), ("codec config 3", 3), ("codec config 5", 5)):
             self.assertIn(text, rows[p]["reason"])
         for args in ((), ("--presentation", 1)):
             output = self.work / f"mixed{len(args)}.wav"
@@ -1583,7 +1585,7 @@ class IamfFileTests(unittest.TestCase):
             self.assertEqual(first["presentation"], 1)
             left, right = self.planes(output, 2)
             self.assertEqual(len(left), 3 * 480)
-        for p in (2, 3, 4, 5):
+        for p in (2, 3, 5):
             with self.subTest(presentation=p):
                 output = self.work / f"refused{p}.wav"
                 call = self.run_cli("render", mixed, "--presentation", p, "--target", "2.0", "-o", output, code=1)
@@ -1591,6 +1593,16 @@ class IamfFileTests(unittest.TestCase):
                 self.assertEqual(diagnostic["status"], "unsupported")
                 self.assertEqual(diagnostic["message"], rows[p]["reason"])
                 self.assertFalse(output.exists())
+        for target, layout, expected in (("2.0", 1, (2, 3)), ("5.1", 2, (4, 5, 6, 7))):
+            with self.subTest(target=target):
+                output = self.work / f"layered-{target}.wav"
+                self.run_cli("render", mixed, "--presentation", 4, "--target", target, "-o", output)
+                configuration, = [r for r in self.rows(output) if r["type"] == "configuration"]
+                self.assertEqual(configuration["elements"][0]["loudspeaker_layout"], layout)
+                planes = self.planes(output, 2 if target == "2.0" else 6)
+                for channel, tone in enumerate(expected):
+                    for n in range(1, 3 * 480):
+                        self.assertAlmostEqual(planes[channel][n], iamf_tone(tone, n), delta=2e-5)
 
     @staticmethod
     def leb128(value):
