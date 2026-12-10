@@ -87,7 +87,8 @@ OOA_LAYOUT(ooa_element_view,
     OOA_FIELD_END(lfe_bypass), OOA_FIELD_END(joc_row))
 OOA_LAYOUT(ooa_motion,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(kind), OOA_FIELD_END(begin_sample), OOA_FIELD_END(end_sample),
-    OOA_FIELD_END(first), OOA_FIELD_END(last), OOA_FIELD_END(begin_fraction), OOA_FIELD_END(end_fraction))
+    OOA_FIELD_END(first), OOA_FIELD_END(last), OOA_FIELD_END(begin_fraction), OOA_FIELD_END(end_fraction),
+    OOA_FIELD_END(first_extent), OOA_FIELD_END(last_extent))
 OOA_LAYOUT(ooa_update_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(element_id), OOA_FIELD_END(kind), OOA_FIELD_END(activation), OOA_FIELD_END(begin_sample),
@@ -96,7 +97,8 @@ OOA_LAYOUT(ooa_update_view,
     OOA_FIELD_END(block_offset_factor), OOA_FIELD_END(payload_sample_offset), OOA_FIELD_END(ramp_samples),
     OOA_FIELD_END(native_state), OOA_FIELD_END(effective_state), OOA_FIELD_END(absolute_time_known),
     OOA_FIELD_END(slot_known), OOA_FIELD_END(slot),
-    OOA_FIELD_END(begin_fraction), OOA_FIELD_END(end_fraction))
+    OOA_FIELD_END(begin_fraction), OOA_FIELD_END(end_fraction),
+    OOA_FIELD_END(first_extent), OOA_FIELD_END(last_extent))
 OOA_LAYOUT(ooa_blob_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(format_namespace), OOA_FIELD_END(version), OOA_FIELD_END(payload_id), OOA_FIELD_END(access_unit),

@@ -28,14 +28,21 @@ bool valid(const ObjectState& state) noexcept {
     return is_valid(state.position) && finite_nonnegative(state.gain);
 }
 
+bool valid(const AdmExtent& extent) noexcept {
+    return finite_nonnegative(extent.width) && finite_nonnegative(extent.height) &&
+           finite_nonnegative(extent.depth);
+}
+
 bool valid(const AdmPolarState& state) noexcept {
     return is_valid(PolarPosition{state.azimuth, state.elevation, state.distance}) &&
-           finite_nonnegative(state.gain);
+           finite_nonnegative(state.gain) && valid(state.extent) && state.extent.width <= 360.0 &&
+           state.extent.height <= 360.0;
 }
 
 bool valid(const AdmCartesianState& state) noexcept {
     return std::isfinite(state.x) && std::isfinite(state.y) && std::isfinite(state.z) &&
-           finite_nonnegative(state.gain);
+           finite_nonnegative(state.gain) && valid(state.extent) && state.extent.width <= 1.0 &&
+           state.extent.height <= 1.0 && state.extent.depth <= 1.0;
 }
 
 bool valid(SampleFraction value) noexcept {

@@ -571,6 +571,55 @@ static void cartesian(const char* directory) {
     api.frame_release(frame);
 }
 
+/* Sizes as authored; the point at +30 degrees spreads as it grows. */
+static void extent_file(const char* directory) {
+    source data = load(directory, "extent.wav");
+    const ooa_adm_input input = input_for(&data);
+    ooa_adm_reader* reader = NULL;
+    ooa_frame* frame = NULL;
+    STATUS(api.adm_reader_open(&input, NULL, &reader, NULL), OOA_OK);
+    STATUS(api.adm_reader_read(reader, 4, &frame, NULL), OOA_OK);
+    api.adm_reader_destroy(reader);
+    free(data.bytes);
+    const ooa_frame_info view = info(frame, 0, 0, 4);
+    CHECK(view.signal_count == 1 && view.element_count == 1 && view.update_count == 1);
+    ooa_update_view update = INIT(ooa_update_view);
+    STATUS(api.frame_update(frame, 0, &update), OOA_OK);
+    CHECK(update.kind == OOA_ADM_POLAR && update.begin_sample == 0 && update.end_sample == 4 &&
+          update.first.position.x == 30 && update.last.position.x == 30 && update.first_extent.width == 0 &&
+          update.first_extent.height == 0 && update.first_extent.depth == 0 && update.last_extent.width == 60 &&
+          update.last_extent.height == 20 && update.last_extent.depth == .25);
+    ooa_update_view old = {.struct_size = (uint32_t)offsetof(ooa_update_view, first_extent)};
+    STATUS(api.frame_update(frame, 0, &old), OOA_ABI_MISMATCH);
+
+    if (has_feature(OOA_CAP_SCENE_RENDER)) {
+        ooa_renderer* render = renderer(OOA_5_1, 0);
+        float pcm[6][4];
+        float* planes[6];
+        for (uint32_t ch = 0; ch < 6; ++ch) planes[ch] = pcm[ch];
+        const ooa_audio_buffer output = {sizeof(output), 6, 4, planes, NULL};
+        ooa_render_result result = INIT(ooa_render_result);
+        STATUS(api.renderer_process(render, frame, &output, &result), OOA_OK);
+        CHECK(result.output_frames == 4);
+        for (unsigned n = 0; n < 4; ++n) {
+            double power = 0;
+            unsigned sounding = 0;
+            for (uint32_t ch = 0; ch < 6; ++ch) {
+                power += (double)pcm[ch][n] * pcm[ch][n];
+                sounding += fabsf(pcm[ch][n]) > 1e-3f;
+            }
+            /* A crossfade of power-normalised gains never exceeds the source power. */
+            CHECK(power <= .0625 + 1e-6 && power > .03);
+            CHECK(n == 0 ? sounding == 1 : sounding >= 3);
+        }
+        ooa_speaker_view left = INIT(ooa_speaker_view);
+        STATUS(api.renderer_speaker(render, 0, &left), OOA_OK);
+        CHECK(left.speaker.role == OOA_FRONT_LEFT && fabsf(pcm[0][0] - .25f) <= 1e-6f && pcm[0][3] < pcm[0][0]);
+        api.renderer_destroy(render);
+    }
+    api.frame_release(frame);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 || (argc == 3 && strcmp(argv[2], "--disabled") == 0));
     STATUS(ooa_get_api(OOA_ABI_MAJOR, 4, sizeof(api), &api), OOA_OK);
@@ -602,5 +651,6 @@ int main(int argc, char** argv) {
     programmes(argv[1]);
     height_bed(argv[1]);
     cartesian(argv[1]);
+    extent_file(argv[1]);
     return 0;
 }

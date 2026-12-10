@@ -420,6 +420,14 @@ class AdmReaderTests(unittest.TestCase):
         self.assertEqual([(d.labels, d.cartesian, d.azimuth_range) for d in speakers],
                          [((), (-1, -1, 0), (None, None)), (("M+030",), (-1, 1, 0), (None, None))])
 
+    def test_object_sizes_are_kept_as_authored(self):
+        with self.reader("extent.wav") as reader:
+            frame, = list(reader)
+        update, = frame.updates
+        self.assertEqual((update.kind, update.first.position, update.last.position),
+                         ("adm_polar", (30, 0, 1), (30, 0, 1)))
+        self.assertEqual((update.first.extent, update.last.extent), ((0, 0, 0), (60, 20, 0.25)))
+
     def test_seek_position_and_lifetime(self):
         reader = self.reader("common-stereo.wav", epoch=3)
         whole, = list(reader)
@@ -642,6 +650,13 @@ class SceneTests(unittest.TestCase):
             for speaker, plane in zip(from_copy.speakers, a.planes):
                 for got, want in zip(plane, expected.get(speaker.name, [0] * 4)):
                     self.assertAlmostEqual(got, want, delta=1e-6)
+        # Sizes survive the copy: the growing source renders alike from both frames.
+        with self.library.adm_reader(adm_fixtures / "extent.wav", epoch=6) as copies,                 self.library.adm_reader(adm_fixtures / "extent.wav", epoch=6) as natives,                 self.library.renderer("7.1.4", sample_rate=48000, epoch=6) as from_copy,                 self.library.renderer("7.1.4", sample_rate=48000, epoch=6) as from_native:
+            frame, = list(copies)
+            with natives.read_native() as native:
+                a, b = from_copy.process(frame), from_native.process(native)
+            self.assertEqual([p.tobytes() for p in a.planes], [p.tobytes() for p in b.planes])
+            self.assertGreater(sum(1 for p in a.planes if abs(p[3]) > 1e-3), 3)
         # Each labelled loudspeaker of the height bed plays on its own output channel.
         with self.library.adm_reader(adm_fixtures / "height-bed.wav", epoch=2) as reader:
             frame, = list(reader)

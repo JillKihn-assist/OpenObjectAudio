@@ -1954,6 +1954,20 @@ class AdmFileTests(unittest.TestCase):
             for got, want in zip(plane, expected.get(speaker["name"], [0] * 4)):
                 self.assertAlmostEqual(got, want, delta=1e-6, msg=speaker["name"])
 
+    def test_object_sizes_are_reported_and_spread_the_source(self):
+        frame, = [r for r in self.rows("inspect", self.work / "extent.wav") if r["type"] == "frame"]
+        update, = frame["updates"]
+        self.assertEqual((update["first"]["extent"], update["last"]["extent"]), ([0, 0, 0], [60, 20, 0.25]))
+        self.require_renderer()
+        output = self.work / "extent-714.wav"
+        self.run_cli("render", self.work / "extent.wav", "--target", "7.1.4", "-o", output)
+        planes = wave_planes(output)
+        # The point plays on one speaker; the grown source on several, at no more power.
+        self.assertEqual(sum(1 for p in planes if abs(p[0]) > 1e-3), 1)
+        self.assertGreater(sum(1 for p in planes if abs(p[3]) > 1e-3), 3)
+        for n in range(4):
+            self.assertLessEqual(sum(p[n] ** 2 for p in planes), 0.0625 + 1e-6)
+
     def test_failures_report_the_adm_diagnostic_and_leave_no_output(self):
         output = self.work / "refused.wav"
         missing = self.run_cli("inspect", self.work / "programmes.wav", "--programme", "APR_10AA", "-o", output, code=1)

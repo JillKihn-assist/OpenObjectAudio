@@ -214,6 +214,11 @@ value optional_double(ooa_adm_optional_double v) { return v.present ? value(v.va
 object endpoint_row(const ooa_endpoint &e) {
     return {{"position", array{e.position.x, e.position.y, e.position.z}}, {"gain", e.gain}};
 }
+object endpoint_row(const ooa_endpoint &e, const ooa_extent &size) {
+    auto row = endpoint_row(e);
+    row["extent"] = array{size.width, size.height, size.depth};
+    return row;
+}
 // A frame's scene: PCM signals, elements with their speakers, ADM polar and
 // Cartesian updates with their exact fractional times, and the native
 // DirectSpeakers fields.
@@ -268,6 +273,8 @@ object frame_row(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_
                    {"first", endpoint_row(u.first)},
                    {"last", endpoint_row(u.last)}};
         if (u.kind == OOA_ADM_POLAR || u.kind == OOA_ADM_CARTESIAN) {
+            row["first"] = endpoint_row(u.first, u.first_extent);
+            row["last"] = endpoint_row(u.last, u.last_extent);
             row["begin_fraction"] = fraction(u.begin_fraction);
             row["end_fraction"] = fraction(u.end_fraction);
         }

@@ -15,8 +15,8 @@ from typing import Optional, Tuple, Union
 
 from . import (END, F64, I32, I64, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64, Array, ClosedError,
                DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, sized, speaker, unsigned)
-from .scene import (ADM_DIRECT_SPEAKER, ELEMENT_KINDS, UPDATE_KINDS, EndpointStruct, FractionStruct, NativeFrame,
-                    OptionalDouble, SceneFrame, Vec3)
+from .scene import (ADM_DIRECT_SPEAKER, ELEMENT_KINDS, UPDATE_KINDS, EndpointStruct, ExtentStruct, FractionStruct,
+                    NativeFrame, OptionalDouble, SceneFrame, Vec3)
 
 BUFFER_TOO_SMALL = -1
 # Named layouts by the names the CLI uses: (ooa_layout value, channels).
@@ -56,7 +56,7 @@ class PlaneDesc(C.Structure):
 class Motion(C.Structure):
     _fields_ = [("struct_size", U32), ("kind", U32), ("begin_sample", I64), ("end_sample", I64),
                 ("first", EndpointStruct), ("last", EndpointStruct), ("begin_fraction", FractionStruct),
-                ("end_fraction", FractionStruct)]
+                ("end_fraction", FractionStruct), ("first_extent", ExtentStruct), ("last_extent", ExtentStruct)]
 
 
 class DirectSpeakerDesc(C.Structure):
@@ -196,6 +196,7 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                 m.begin_sample, m.end_sample = u.begin_sample, u.end_sample
                 m.first = EndpointStruct(Vec3(*u.first.position), u.first.gain)
                 m.last = EndpointStruct(Vec3(*u.last.position), u.last.gain)
+                m.first_extent, m.last_extent = ExtentStruct(*u.first.extent), ExtentStruct(*u.last.extent)
                 if u.kind in ("adm_polar", "adm_cartesian"):
                     for name, integer, exact in (("begin_fraction", u.begin_sample, u.begin_time),
                                                  ("end_fraction", u.end_sample, u.end_time)):

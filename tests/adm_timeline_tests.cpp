@@ -192,11 +192,11 @@ void validation() {
     invalid(block({}, times(9, 3)), attr("duration", timecode(11, 48000)));
     auto e = rejects(Kind::unsupported, [&] {
         compile_timeline(
-            source(block("<width>2</width>", attr("audioBlockFormatID", "AB_00031001_00000001"))), limits);
+            source(block("<diffuse>0.5</diffuse>", attr("audioBlockFormatID", "AB_00031001_00000001"))), limits);
     });
     check(e.where.line == 1 &&
               e.path.find("AO_1001/AP_00031001/AC_00031001/AB_00031001_00000001[0]") != e.path.npos &&
-              e.path.ends_with("/width"),
+              e.path.ends_with("/diffuse"),
           "source provenance");
     for (const auto* body :
          {"<position coordinate='distance'>0.5</position>", "<screenRef>1</screenRef>",
@@ -417,6 +417,52 @@ void cartesian() {
     });
     check(e.path.ends_with("/position/bound"), "Cartesian bound diagnostic " + e.path);
 }
+void extent() {
+    // A point at +30 degrees grows into a 60 by 20 degree source with depth over
+    // four samples; the renderer crossfades the two endpoint gain vectors.
+    auto blocks = block(gain(1), times(0, 0), 30) +
+                  block("<width>60</width><height>20</height><depth>0.25</depth>", times(0, 4), 30) +
+                  block("<width>360</width><height>360</height><jumpPosition>1</jumpPosition>", times(4, 2), 30);
+    auto scene = compile_timeline(source(blocks), limits);
+    auto p = scene.plan_frame(1, 8);
+    const auto& ramp = std::get<AdmPolarRamp>(std::get<MonoObject>(p.elements.at(0).content).initial);
+    check(ramp.first.extent.width == 0 && ramp.last.extent.width == 60 && ramp.last.extent.height == 20 &&
+              ramp.last.extent.depth == 0.25,
+          "authored sizes in the ramp");
+    auto pcm = render(scene, 0, {8});
+    check(render(scene, 0, {1, 2, 3, 2}) == pcm, "extended source segmentation");
+    expect(pcm[0], {1, pcm[0][1], pcm[0][2], pcm[0][3], pcm[0][4], pcm[0][5], 0, 0});
+    for (int n = 1; n < 6; ++n) {
+        // Extended gains are power normalised; a crossfade between two such
+        // vectors keeps the sum of squares at or below one.
+        double power = 0;
+        int sounding = 0;
+        for (std::size_t c = 0; c < pcm.size(); ++c) {
+            power += double(pcm[c][n]) * pcm[c][n];
+            sounding += c != 3 && pcm[c][n] != 0;
+        }
+        check(power <= 1 + 1e-6 && power > .5 && sounding >= 2, "extended source spreads its energy");
+    }
+    for (int n : {4, 5}) // 360 by 360 degrees plays on every 5.1 speaker but the LFE.
+        for (int c : {0, 1, 2, 4, 5})
+            check(pcm[c][n] > .1f, "full sphere source");
+
+    auto invalid = [&](std::string body) {
+        return rejects(Kind::invalid, [&] { compile_timeline(source(block(body)), limits); });
+    };
+    check(invalid("<width>400</width>").path.ends_with("/width"), "polar width above 360");
+    check(invalid("<height>-1</height>").path.ends_with("/height"), "negative height");
+    auto e = rejects(Kind::unsupported, [&] {
+        compile_timeline(source(cblock(xyz("1", "1", "0"), "<width>1.5</width>")), limits);
+    });
+    check(e.path.ends_with("/width"), "Cartesian size above 1");
+    auto cartesian = compile_timeline(source(cblock(xyz("-1", "1", "0"), "<width>0.5</width><depth>1</depth>")),
+                                      limits);
+    const auto planned = cartesian.plan_frame(0, 1);
+    const auto& state = std::get<AdmCartesianRamp>(std::get<MonoObject>(planned.elements.at(0).content).initial);
+    check(state.last.extent.width == .5f && state.last.extent.depth == 1 && state.last.extent.height == 0,
+          "Cartesian sizes as authored");
+}
 void frame_label_budget() {
     const std::string label = "private:monitor-alternate-for-main";
     const std::string ch = "AC_00011001", ap = "AP_00011001";
@@ -531,13 +577,14 @@ int main() {
         shared_channel();
         direct();
         cartesian();
+        extent();
         coordinate_jumps();
         frame_label_budget();
         gain_domain();
         frame_lifetime();
         wide_and_capacity();
         std::cout
-            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, 16000 blocks passed\n";
+            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, extent, 16000 blocks passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

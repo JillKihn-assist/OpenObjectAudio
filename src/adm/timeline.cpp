@@ -94,6 +94,24 @@ template <class Position> CartesianPosition cartesian(const Position& pos) {
             pos.template has<adm::Z>() ? pos.template get<adm::Z>().get() : 0.0};
 }
 
+// BS.2076 bounds polar width and height to 360 degrees; sizes are nonnegative.
+// The BS.2127 section 10 conversion of a Cartesian size is defined up to 1,
+// which already spans every direction.
+AdmExtent read_extent(const adm::AudioBlockFormatObjects& block, bool polar, const Context& ctx) {
+    const AdmExtent extent{block.get<adm::Width>().get(), block.get<adm::Height>().get(),
+                           block.get<adm::Depth>().get()};
+    const auto check = [&](double value, const char* field, bool angle) {
+        if (!std::isfinite(value) || value < 0 || (angle && value > 360.0))
+            ctx.fail(Kind::invalid, field, angle ? "size outside 0 to 360 degrees" : "negative or non-finite size");
+        if (!polar && value > 1.0)
+            ctx.fail(Kind::unsupported, field, "Cartesian size above 1 has no BS.2127 conversion");
+    };
+    check(extent.width, "width", polar);
+    check(extent.height, "height", polar);
+    check(extent.depth, "depth", false);
+    return extent;
+}
+
 // The coordinates decide the system; document parsing rejects a contrary flag.
 Target read_target(const adm::AudioBlockFormatObjects& block, const adm::AudioChannelFormat&,
                    const SourceBlock*, const Context& ctx) {
@@ -105,12 +123,12 @@ Target read_target(const adm::AudioBlockFormatObjects& block, const adm::AudioCh
         if (std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)}) != 1.0)
             ctx.fail(Kind::unsupported, "position",
                      "object panner requires a Cartesian position on the loudspeaker cube surface");
-        return AdmCartesianState{p.x, p.y, p.z, gain};
+        return AdmCartesianState{p.x, p.y, p.z, gain, read_extent(block, false, ctx)};
     }
     const auto p = polar(block.get<adm::SphericalPosition>());
     if (p.distance != 1.0)
         ctx.fail(Kind::unsupported, "position/distance", "object panner requires unit distance");
-    return AdmPolarState{p.azimuth, p.elevation, p.distance, gain};
+    return AdmPolarState{p.azimuth, p.elevation, p.distance, gain, read_extent(block, true, ctx)};
 }
 
 AdmDirectSpeaker read_target(const adm::AudioBlockFormatDirectSpeakers& block,
@@ -165,12 +183,8 @@ bool consumed(const SourceProperty& p, const adm::AudioBlockFormatObjects& b, co
         return false;
     if (p.local_name == "cartesian")
         return true; // read_target follows the coordinates the flag agrees with.
-    if (p.local_name == "width")
-        return b.get<adm::Width>().get() == 0;
-    if (p.local_name == "height")
-        return b.get<adm::Height>().get() == 0;
-    if (p.local_name == "depth")
-        return b.get<adm::Depth>().get() == 0;
+    if (p.local_name == "width" || p.local_name == "height" || p.local_name == "depth")
+        return true; // read_extent
     if (p.local_name == "diffuse")
         return b.get<adm::Diffuse>().get() == 0;
     if (p.local_name == "screenRef")
