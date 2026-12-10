@@ -15,8 +15,9 @@ from typing import Optional, Tuple, Union
 
 from . import (END, F64, I32, I64, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64, Array, ClosedError,
                DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, sized, speaker, unsigned)
-from .scene import (ADM_DIRECT_SPEAKER, ELEMENT_KINDS, UPDATE_KINDS, EndpointStruct, ExtentStruct, FractionStruct,
-                    NativeFrame, ObjectParamsStruct, OptionalDouble, PolarZone, SceneFrame, Vec3, ZoneStruct)
+from .scene import (ADM_DIRECT_SPEAKER, EDGES, ELEMENT_KINDS, UPDATE_KINDS, CartesianScreen, EndpointStruct,
+                    ExtentStruct, FractionStruct, NativeFrame, ObjectParamsStruct, OptionalDouble, PolarScreen,
+                    PolarZone, SceneFrame, ScreenStruct, Vec3, ZoneStruct, screen_struct)
 
 BUFFER_TOO_SMALL = -1
 # Named layouts by the names the CLI uses: (ooa_layout value, channels).
@@ -42,7 +43,8 @@ class RenderConfig(C.Structure):
                 ("epoch", U64), ("layout", U32), ("speakers", Array), ("screen_known", U32),
                 ("screen_bottom_left", Vec3), ("screen_width", F64), ("screen_height", F64),
                 ("cold_start_first_target", U32), ("reserved_v1_padding", U32), ("native_profile_known", U32),
-                ("native_profile", U32)]
+                ("native_profile", U32), ("adm_screen_mode", U32), ("adm_screen_reserved", U32),
+                ("adm_screen", C.POINTER(ScreenStruct))]
 
 
 class SpeakerView(C.Structure):
@@ -70,7 +72,7 @@ class DirectSpeakerDesc(C.Structure):
                 ("cartesian", U32), ("cartesian_reserved", U32), ("cartesian_position", Vec3),
                 ("gain_ramp", U32), ("gain_ramp_reserved", U32), ("ramp_begin_sample", I64),
                 ("ramp_end_sample", I64), ("ramp_begin_fraction", FractionStruct), ("ramp_end_fraction", FractionStruct),
-                ("ramp_first_gain", F64)]
+                ("ramp_first_gain", F64), ("screen_edge_horizontal", U32), ("screen_edge_vertical", U32)]
 
 
 class ElementDesc(C.Structure):
@@ -234,6 +236,7 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                                              ("ramp_end_fraction", r.end_sample, r.end_time)):
                     part = integer - exact
                     setattr(spec, name, FractionStruct(part.numerator, part.denominator if part else 1))
+            spec.screen_edge_horizontal, spec.screen_edge_vertical = (EDGES.index(e) for e in d.screen_edge_lock)
             keep.extend((labels, spec))
             desc.adm_direct_speaker = C.pointer(spec)
         elements[i] = desc
@@ -254,7 +257,8 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
 def _object_params(endpoint, keep: list) -> Optional[ObjectParamsStruct]:
     """The C processing parameters of an ADM polar endpoint, or None when it has none."""
     lock = endpoint.channel_lock
-    if lock is None and endpoint.divergence == (0.0, 0.0) and not endpoint.zone_exclusion:
+    if (lock is None and endpoint.divergence == (0.0, 0.0) and not endpoint.zone_exclusion and
+            endpoint.screen_ref is None and endpoint.screen_edge_lock == (None, None)):
         return None
     params = ObjectParamsStruct()
     params.struct_size = C.sizeof(ObjectParamsStruct)
@@ -276,6 +280,11 @@ def _object_params(endpoint, keep: list) -> Optional[ObjectParamsStruct]:
                     zone.min_x, zone.max_x, zone.min_y, zone.max_y, zone.min_z, zone.max_z)
         keep.append(zones)
         params.zones = Array(C.cast(zones, P), len(endpoint.zone_exclusion), C.sizeof(ZoneStruct))
+    if endpoint.screen_ref is not None:
+        reference = screen_struct(endpoint.screen_ref)
+        keep.append(reference)
+        params.screen_ref, params.reference_screen = 1, C.pointer(reference)
+    params.screen_edge_horizontal, params.screen_edge_vertical = (EDGES.index(e) for e in endpoint.screen_edge_lock)
     return params
 
 
@@ -285,16 +294,24 @@ class Renderer:
 
     The renderer's epoch must match the frames'; reset(epoch) starts a new one.
     speakers gives the output order. Use as a context manager or call close().
+    The scene profile's screen is the reproduction screen for ADM screenRef and
+    screenEdgeLock: "default" (the BS.2076 default screen), a PolarScreen or
+    CartesianScreen, or None, with which neither changes a position.
     """
 
     def __init__(self, library, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
-                 native_profile: Optional[str] = None, cold_start_first_target: bool = False):
+                 native_profile: Optional[str] = None, cold_start_first_target: bool = False,
+                 screen: Union[str, PolarScreen, CartesianScreen, None] = "default"):
         if layout not in LAYOUTS:
             raise ValueError(f"layout must be one of {', '.join(LAYOUTS)}")
         if profile not in PROFILES:
             raise ValueError("profile must be scene or oamd")
         if native_profile is not None and (profile != "oamd" or native_profile not in NATIVE_PROFILES):
             raise ValueError(f"native_profile needs profile oamd and one of {', '.join(NATIVE_PROFILES)}")
+        if not (screen == "default" or screen is None or isinstance(screen, (PolarScreen, CartesianScreen))):
+            raise ValueError('screen must be "default", None, a PolarScreen or a CartesianScreen')
+        if screen != "default" and profile != "scene":
+            raise ValueError("screen needs profile scene")
         library.require("scene_render" if profile == "scene" else "oamd_render")
         self.library = library
         self.layout = layout
@@ -307,6 +324,11 @@ class Renderer:
         config.cold_start_first_target = int(bool(cold_start_first_target))
         if native_profile is not None:
             config.native_profile_known, config.native_profile = 1, NATIVE_PROFILES[native_profile]
+        if screen is None:
+            config.adm_screen_mode = 2
+        elif screen != "default":
+            reproduction = screen_struct(screen)
+            config.adm_screen_mode, config.adm_screen = 1, C.pointer(reproduction)
         status = _call(library, "renderer_create", C.addressof(config), C.byref(self._handle))
         if status != OK:
             raise Error("renderer_create", status)

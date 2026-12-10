@@ -2001,6 +2001,22 @@ class AdmFileTests(unittest.TestCase):
         self.run_cli("render", self.work / "zones.wav", "--target", "5.1", "-o", output)
         self.assertEqual([p[0] for p in wave_planes(output)], [0, 0, 0.25, 0, 0, 0])
 
+    def test_screen_reference_and_edge_locks_are_reported(self):
+        frame, = [r for r in self.rows("inspect", self.work / "screen.wav") if r["type"] == "frame"]
+        on_screen, right = frame["updates"][:2]
+        self.assertEqual(on_screen["last"]["screen_ref"], {"aspect_ratio": 1.33, "azimuth": 0, "elevation": 0,
+                                                           "distance": 1, "width_azimuth": 40})
+        self.assertEqual((on_screen["last"]["screen_edge_lock"], right["last"]["screen_ref"],
+                          right["last"]["screen_edge_lock"]), ([None, None], None, ["right", None]))
+        self.assertEqual(frame["direct_speakers"][0]["screen_edge_lock"], ["left", None])
+        self.require_renderer()
+        # The default reproduction screen puts the left-edge sources at +29 and the locked one at -29 degrees.
+        output = self.work / "screen-51.wav"
+        self.run_cli("render", self.work / "screen.wav", "--target", "5.1", "-o", output)
+        left, right_channel = wave_planes(output)[:2]
+        self.assertGreater(right_channel[0], 0.1)
+        self.assertAlmostEqual(left[0], right_channel[0], places=6)
+
     def test_float_pcm_is_reported_and_read(self):
         source = self.rows("inspect", self.work / "float64.wav")[0]
         self.assertEqual((source["sample_format"], source["bits_per_sample"], source["valid_bits_per_sample"]),

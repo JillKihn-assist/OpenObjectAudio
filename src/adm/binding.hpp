@@ -74,6 +74,8 @@ struct BoundPresentation {
     std::shared_ptr<const ParsedDocument> document;
     PcmFormat source;
     std::optional<std::string> programme;
+    // The selected programme's audioProgrammeReferenceScreen.
+    std::optional<AdmScreen> reference_screen;
     std::optional<ExactSeconds> declared_duration;
     std::optional<std::uint64_t> declared_frames;
     std::uint64_t readable_frames{};

@@ -437,6 +437,8 @@ class AdmReaderTests(unittest.TestCase):
         self.assertAlmostEqual(update.last.channel_lock.max_distance, 0.1, places=6)
         self.assertEqual((update.first.divergence, update.last.divergence), ((0.0, 0.0), (0.0, 0.0)))
         self.assertEqual((update.first.zone_exclusion, update.last.zone_exclusion), ((), ()))
+        for endpoint in (update.first, update.last):
+            self.assertEqual((endpoint.screen_ref, endpoint.screen_edge_lock), (None, (None, None)))
         if not self.library.capabilities()["scene_render"]:
             return
         # The copy is rebuilt with its lock and renders as the native frame does.
@@ -468,6 +470,30 @@ class AdmReaderTests(unittest.TestCase):
         with self.library.renderer("5.1", sample_rate=48000) as renderer:
             block = renderer.process(frame)
         self.assertEqual([p[0] for p in block.planes], [0, 0, 0.25, 0, 0, 0])
+
+    def test_screen_reference_and_edge_locks_are_kept(self):
+        with self.reader("screen.wav") as reader:
+            frame, = list(reader)
+        on_screen, right = frame.updates[:2]
+        self.assertEqual(on_screen.last.screen_ref, ooa.scene.PolarScreen(1.33, 0, 0, 1, 40))
+        self.assertEqual((on_screen.last.screen_edge_lock, right.last.screen_ref, right.last.screen_edge_lock),
+                         ((None, None), None, ("right", None)))
+        self.assertEqual(frame.elements[2].adm_direct_speaker.screen_edge_lock, ("left", None))
+        if not self.library.capabilities()["scene_render"]:
+            return
+        # The default screen puts both left-edge sources at +29 and the locked one at -29 degrees.
+        with self.library.renderer("5.1", sample_rate=48000) as renderer:
+            block = renderer.process(frame)
+        self.assertGreater(block.planes[1][0], 0.1)
+        self.assertAlmostEqual(block.planes[0][0], block.planes[1][0], places=6)
+        with self.library.renderer("5.1", sample_rate=48000, screen=None) as renderer:
+            self.assertEqual(renderer.process(frame).planes[1][0], 0)
+        wide = ooa.scene.PolarScreen(width_azimuth=90)
+        with self.library.renderer("5.1", sample_rate=48000, screen=wide) as renderer:
+            widened = renderer.process(frame)
+        self.assertNotEqual(widened.planes, block.planes)
+        with self.assertRaises(ooa.Error):
+            self.library.renderer("5.1", sample_rate=48000, screen=ooa.scene.PolarScreen(azimuth=180))
 
     def test_float_and_narrow_integer_pcm(self):
         with self.reader("float32.wav") as reader:
@@ -621,6 +647,38 @@ class SceneTests(unittest.TestCase):
                 copied = scene._endpoint(endpoint, params=borrowed)
                 self.assertEqual((copied.channel_lock, copied.divergence), (lock, divergence))
                 self.assertEqual(copied.zone_exclusion, (scene.PolarZone(-10, 10, 20, 40),) if size == zones_end else ())
+
+    def test_borrowed_screen_fields_use_only_complete_fields(self):
+        scene = ooa.scene
+        endpoint = scene.EndpointStruct(scene.Vec3(15, 0, 1), 0.5)
+        screen = scene.PolarScreen(width_azimuth=40)
+        storage = scene.screen_struct(screen)
+        # A complete allocation with a valid pointer lets shorter declared sizes exercise field boundaries.
+        params = scene.ObjectParamsStruct(screen_ref=1, reference_screen=ctypes.pointer(storage),
+                                          screen_edge_horizontal=1, screen_edge_vertical=3)
+        borrowed = ctypes.pointer(params)
+        default = scene.PolarScreen()
+        for field, complete, reference, edges in (
+            ("screen_ref", False, None, (None, None)),
+            ("screen_ref", True, default, (None, None)),
+            ("screen_edge_horizontal", False, default, (None, None)),
+            ("screen_edge_horizontal", True, default, ("left", None)),
+            ("screen_edge_vertical", False, default, ("left", None)),
+            ("screen_edge_vertical", True, default, ("left", "top")),
+            ("reference_screen", False, default, ("left", "top")),
+            ("reference_screen", True, screen, ("left", "top")),
+        ):
+            member = getattr(scene.ObjectParamsStruct, field)
+            end = member.offset + member.size
+            params.struct_size = end if complete else end - 1
+            with self.subTest(field=field, complete=complete):
+                copied = scene._endpoint(endpoint, params=borrowed)
+                self.assertEqual((copied.screen_ref, copied.screen_edge_lock), (reference, edges))
+
+        params.reference_screen = None
+        self.assertEqual(scene._endpoint(endpoint, params=borrowed).screen_ref, default)
+        params.screen_ref = 0
+        self.assertIsNone(scene._endpoint(endpoint, params=borrowed).screen_ref)
 
     def test_python_pcm_rejects_invalid_planes_before_frame_create(self):
         frame = ooa.scene.SceneFrame(5, 48000, 0, 4, (None, None), (11, 12),

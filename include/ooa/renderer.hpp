@@ -9,7 +9,7 @@ enum class RenderError {
     none, invalid_layout, invalid_sample_rate, epoch_mismatch, sample_rate_mismatch,
     discontinuity, drained, missing_speaker, unsupported_object_layout,
     unsupported_adm_distance, undefined_physical_direction, numeric_overflow, backend_failure,
-    unsupported_adm_direct_speaker
+    unsupported_adm_direct_speaker, invalid_screen
 };
 
 struct RenderedAudio {
@@ -26,6 +26,12 @@ struct RenderResult {
 
 class EarRenderer;
 
+struct EarRendererOptions {
+    // The reproduction screen for ADM screenRef and screenEdgeLock: by default
+    // the BS.2076 default screen. Without a screen both change nothing.
+    std::optional<AdmScreen> screen = AdmPolarScreen{};
+};
+
 struct RendererSetup {
     RenderError error{};
     std::unique_ptr<EarRenderer> renderer;
@@ -35,8 +41,9 @@ struct RendererSetup {
 // consists of the frame's bound elements. Native sidecar blobs remain opaque.
 class EarRenderer final {
 public:
+    // An options screen whose edges are undefined returns invalid_screen.
     [[nodiscard]] static OOA_CPP_PUBLIC RendererSetup create(SpeakerLayout target, std::uint32_t sample_rate,
-        std::uint64_t epoch);
+        std::uint64_t epoch, EarRendererOptions options = {});
     OOA_CPP_PUBLIC ~EarRenderer();
 
     // Any valid target admits identity-matched DirectSpeakers. Polar point
@@ -58,7 +65,8 @@ public:
 private:
     struct ObjectPanner;
     struct AdmDirectPanner;
-    EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch);
+    EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch,
+                const EarRendererOptions& options);
     SpeakerLayout target_;
     std::uint32_t sample_rate_;
     std::uint64_t epoch_;

@@ -49,9 +49,21 @@ class ZoneStruct(C.Structure):
         "max_z")]
 
 
+class ScreenStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("kind", U32), ("aspect_ratio", F64), ("azimuth", F64), ("elevation", F64),
+                ("distance", F64), ("width_azimuth", F64), ("centre", Vec3), ("width_x", F64)]
+
+
 class ObjectParamsStruct(C.Structure):
     _fields_ = [("struct_size", U32), ("channel_lock", U32), ("max_distance_known", U32), ("reserved", U32),
-                ("max_distance", F64), ("divergence", F64), ("azimuth_range", F64), ("zones", Array)]
+                ("max_distance", F64), ("divergence", F64), ("azimuth_range", F64), ("zones", Array),
+                ("screen_ref", U32), ("screen_edge_horizontal", U32), ("screen_edge_vertical", U32),
+                ("screen_reserved", U32), ("reference_screen", C.POINTER(ScreenStruct))]
+
+
+# ooa_adm_screen kinds and OOA_ADM_EDGE values, in order.
+SCREEN_KINDS = ("polar", "cartesian")
+EDGES = (None, "left", "right", "top", "bottom")
 
 
 class ElementView(C.Structure):
@@ -104,7 +116,8 @@ class AdmDirectSpeakerView(C.Structure):
         ("speaker_labels", C.POINTER(C.c_char_p)), ("speaker_label_count", U64),
         ("cartesian", U32), ("cartesian_reserved", U32), ("cartesian_position", Vec3),
         ("gain_ramp", U32), ("gain_ramp_reserved", U32), ("ramp_begin_sample", I64), ("ramp_end_sample", I64),
-        ("ramp_begin_fraction", FractionStruct), ("ramp_end_fraction", FractionStruct), ("ramp_first_gain", F64)]
+        ("ramp_begin_fraction", FractionStruct), ("ramp_end_fraction", FractionStruct), ("ramp_first_gain", F64),
+        ("screen_edge_horizontal", U32), ("screen_edge_vertical", U32)]
 
 
 def _text(value: Optional[bytes]) -> Optional[str]:
@@ -144,6 +157,8 @@ class AdmDirectSpeaker:
     labels: Tuple[str, ...]  # Authored order.
     cartesian: Optional[Tuple[float, float, float]] = None  # X right, Y front, Z up.
     gain_ramp: Optional[GainRamp] = None
+    # screenEdgeLock: (None, "left" or "right"), (None, "top" or "bottom").
+    screen_edge_lock: Tuple[Optional[str], Optional[str]] = (None, None)
 
 
 @dataclass(frozen=True)
@@ -198,6 +213,52 @@ class CartesianZone:
 
 
 @dataclass(frozen=True)
+class PolarScreen:
+    """An ADM screen by its centre (degrees, distance 0 to 1) and azimuth opening angle of
+    the width (0 to 180); aspect_ratio is width over height. The defaults give the BS.2076
+    default screen."""
+    aspect_ratio: float = 1.78
+    azimuth: float = 0.0
+    elevation: float = 0.0
+    distance: float = 1.0
+    width_azimuth: float = 58.0
+
+
+@dataclass(frozen=True)
+class CartesianScreen:
+    """An ADM screen by its centre X, Y, Z (each within [-1, 1]) and width along X (0 to 2)."""
+    aspect_ratio: float
+    x: float
+    y: float
+    z: float
+    width_x: float
+
+
+def screen_struct(screen: Union[PolarScreen, CartesianScreen]) -> ScreenStruct:
+    s = ScreenStruct()
+    s.struct_size = C.sizeof(ScreenStruct)
+    s.aspect_ratio = screen.aspect_ratio
+    if isinstance(screen, PolarScreen):
+        s.azimuth, s.elevation, s.distance, s.width_azimuth = (screen.azimuth, screen.elevation, screen.distance,
+                                                               screen.width_azimuth)
+    else:
+        s.kind = 1
+        s.centre, s.width_x = Vec3(screen.x, screen.y, screen.z), screen.width_x
+    return s
+
+
+def _screen(s: ScreenStruct) -> Union[PolarScreen, CartesianScreen]:
+    if s.kind == 0:
+        return PolarScreen(s.aspect_ratio, s.azimuth, s.elevation, s.distance, s.width_azimuth)
+    return CartesianScreen(s.aspect_ratio, s.centre.x, s.centre.y, s.centre.z, s.width_x)
+
+
+def _edges(horizontal: int, vertical: int) -> Tuple[Optional[str], Optional[str]]:
+    name = lambda v: EDGES[v] if v < len(EDGES) else str(v)  # noqa: E731
+    return name(horizontal), name(vertical)
+
+
+@dataclass(frozen=True)
 class Endpoint:
     position: Tuple[float, float, float]  # Physical x, y, z, ADM azimuth, elevation, distance, or ADM X, Y, Z.
     gain: float
@@ -206,6 +267,10 @@ class Endpoint:
     channel_lock: Optional[ChannelLock] = None  # ADM polar endpoints only.
     divergence: Tuple[float, float] = (0.0, 0.0)  # ADM polar objectDivergence value and azimuth range.
     zone_exclusion: Tuple[Union[PolarZone, CartesianZone], ...] = ()  # ADM polar endpoints only.
+    # ADM polar endpoints only: the reference screen of a screen-related position, and
+    # screenEdgeLock as (None, "left" or "right"), (None, "top" or "bottom").
+    screen_ref: Optional[Union[PolarScreen, CartesianScreen]] = None
+    screen_edge_lock: Tuple[Optional[str], Optional[str]] = (None, None)
 
 
 @dataclass(frozen=True)
@@ -290,7 +355,7 @@ def _direct_speaker(library, frame, index: int) -> AdmDirectSpeaker:
                             GainRamp(v.ramp_begin_sample, v.ramp_end_sample,
                                      v.ramp_begin_sample - _fraction(v.ramp_begin_fraction),
                                      v.ramp_end_sample - _fraction(v.ramp_end_fraction), v.ramp_first_gain)
-                            if v.gain_ramp else None)
+                            if v.gain_ramp else None, _edges(v.screen_edge_horizontal, v.screen_edge_vertical))
 
 
 def _fraction(f: FractionStruct) -> Fraction:
@@ -304,7 +369,7 @@ def _has_field(value: C.Structure, name: str) -> bool:
 
 def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None, params=None) -> Endpoint:
     size = (extent.width, extent.height, extent.depth) if extent is not None else (0.0, 0.0, 0.0)
-    lock, divergence, zones = None, (0.0, 0.0), []
+    lock, divergence, zones, reference, edges = None, (0.0, 0.0), [], None, (None, None)
     if params:
         p = params.contents
         if _has_field(p, "channel_lock") and p.channel_lock:
@@ -316,7 +381,14 @@ def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None, params=N
                 z = ZoneStruct.from_address(p.zones.data + i * p.zones.stride)
                 zones.append(PolarZone(z.min_elevation, z.max_elevation, z.min_azimuth, z.max_azimuth) if z.kind == 0
                              else CartesianZone(z.min_x, z.max_x, z.min_y, z.max_y, z.min_z, z.max_z))
-    return Endpoint((e.position.x, e.position.y, e.position.z), e.gain, size, lock, divergence, tuple(zones))
+        if _has_field(p, "screen_ref") and p.screen_ref:
+            screen = p.reference_screen if _has_field(p, "reference_screen") else None
+            reference = _screen(screen.contents) if screen else PolarScreen()
+        horizontal = p.screen_edge_horizontal if _has_field(p, "screen_edge_horizontal") else 0
+        vertical = p.screen_edge_vertical if _has_field(p, "screen_edge_vertical") else 0
+        edges = _edges(horizontal, vertical)
+    return Endpoint((e.position.x, e.position.y, e.position.z), e.gain, size, lock, divergence, tuple(zones),
+                    reference, edges)
 
 
 def copy_frame(library, frame) -> SceneFrame:

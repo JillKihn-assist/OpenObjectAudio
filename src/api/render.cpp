@@ -72,6 +72,7 @@ ooa_status map(RenderError e) {
     case RenderError::none:
         return OOA_OK;
     case RenderError::invalid_layout:
+    case RenderError::invalid_screen:
     case RenderError::invalid_sample_rate:
     case RenderError::sample_rate_mismatch:
     case RenderError::epoch_mismatch:
@@ -366,7 +367,19 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
 #ifdef OOA_HAVE_RENDERER
             if (c.screen_known || c.cold_start_first_target)
                 return OOA_UNSUPPORTED;
-            auto setup = EarRenderer::create(r->layout, c.sample_rate, c.epoch);
+            EarRendererOptions options;
+            if (c.adm_screen_mode > OOA_ADM_SCREEN_NONE || c.adm_screen_reserved ||
+                (c.adm_screen != nullptr) != (c.adm_screen_mode == OOA_ADM_SCREEN_GIVEN))
+                return OOA_INVALID_ARGUMENT;
+            if (c.adm_screen_mode == OOA_ADM_SCREEN_NONE)
+                options.screen.reset();
+            if (c.adm_screen_mode == OOA_ADM_SCREEN_GIVEN) {
+                AdmScreen screen;
+                if (auto st = adm_screen(c.adm_screen, screen); st != OOA_OK)
+                    return st;
+                options.screen = screen;
+            }
+            auto setup = EarRenderer::create(r->layout, c.sample_rate, c.epoch, options);
             if (!setup.renderer)
                 return map(setup.error);
             r->scene = std::move(setup.renderer);

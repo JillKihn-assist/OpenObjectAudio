@@ -93,7 +93,13 @@ OOA_LAYOUT(ooa_motion,
 OOA_LAYOUT(ooa_adm_object_params,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(channel_lock), OOA_FIELD_END(max_distance_known),
     OOA_FIELD_END(reserved), OOA_FIELD_END(max_distance), OOA_FIELD_END(divergence),
-    OOA_FIELD_END(azimuth_range), OOA_FIELD_END(zones))
+    OOA_FIELD_END(azimuth_range), OOA_FIELD_END(zones), OOA_FIELD_END(screen_ref),
+    OOA_FIELD_END(screen_edge_horizontal), OOA_FIELD_END(screen_edge_vertical), OOA_FIELD_END(screen_reserved),
+    OOA_FIELD_END(reference_screen))
+OOA_LAYOUT(ooa_adm_screen,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(kind), OOA_FIELD_END(aspect_ratio), OOA_FIELD_END(azimuth),
+    OOA_FIELD_END(elevation), OOA_FIELD_END(distance), OOA_FIELD_END(width_azimuth), OOA_FIELD_END(centre),
+    OOA_FIELD_END(width_x))
 OOA_LAYOUT(ooa_adm_zone,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(kind), OOA_FIELD_END(min_elevation), OOA_FIELD_END(max_elevation),
     OOA_FIELD_END(min_azimuth), OOA_FIELD_END(max_azimuth), OOA_FIELD_END(min_x), OOA_FIELD_END(max_x),
@@ -159,7 +165,8 @@ OOA_LAYOUT(ooa_adm_direct_speaker_desc,
     OOA_FIELD_END(common_pack_id), OOA_FIELD_END(speaker_labels), OOA_FIELD_END(speaker_label_count),
     OOA_FIELD_END(cartesian), OOA_FIELD_END(cartesian_reserved), OOA_FIELD_END(cartesian_position), OOA_FIELD_END(gain_ramp),
     OOA_FIELD_END(gain_ramp_reserved), OOA_FIELD_END(ramp_begin_sample), OOA_FIELD_END(ramp_end_sample),
-    OOA_FIELD_END(ramp_begin_fraction), OOA_FIELD_END(ramp_end_fraction), OOA_FIELD_END(ramp_first_gain))
+    OOA_FIELD_END(ramp_begin_fraction), OOA_FIELD_END(ramp_end_fraction), OOA_FIELD_END(ramp_first_gain),
+    OOA_FIELD_END(screen_edge_horizontal), OOA_FIELD_END(screen_edge_vertical))
 OOA_LAYOUT(ooa_frame_desc,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(epoch), OOA_FIELD_END(sample_rate),
     OOA_FIELD_END(sample_count), OOA_FIELD_END(start_sample), OOA_FIELD_END(codec_valid), OOA_FIELD_END(planes),
@@ -168,7 +175,8 @@ OOA_LAYOUT(ooa_render_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(profile), OOA_FIELD_END(sample_rate),
     OOA_FIELD_END(epoch), OOA_FIELD_END(layout), OOA_FIELD_END(speakers), OOA_FIELD_END(screen_known),
     OOA_FIELD_END(screen_bottom_left), OOA_FIELD_END(screen_width), OOA_FIELD_END(screen_height),
-    OOA_FIELD_END(cold_start_first_target), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile))
+    OOA_FIELD_END(cold_start_first_target), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),
+    OOA_FIELD_END(adm_screen_mode), OOA_FIELD_END(adm_screen_reserved), OOA_FIELD_END(adm_screen))
 OOA_LAYOUT(ooa_audio_buffer,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(channel_count), OOA_FIELD_END(frame_capacity), OOA_FIELD_END(planes),
     OOA_FIELD_END(sample_strides))
@@ -310,7 +318,8 @@ OOA_LAYOUT(ooa_adm_direct_speaker_view,
     OOA_FIELD_END(common_pack_id), OOA_FIELD_END(speaker_labels), OOA_FIELD_END(speaker_label_count),
     OOA_FIELD_END(cartesian), OOA_FIELD_END(cartesian_reserved), OOA_FIELD_END(cartesian_position), OOA_FIELD_END(gain_ramp),
     OOA_FIELD_END(gain_ramp_reserved), OOA_FIELD_END(ramp_begin_sample), OOA_FIELD_END(ramp_end_sample),
-    OOA_FIELD_END(ramp_begin_fraction), OOA_FIELD_END(ramp_end_fraction), OOA_FIELD_END(ramp_first_gain))
+    OOA_FIELD_END(ramp_begin_fraction), OOA_FIELD_END(ramp_end_fraction), OOA_FIELD_END(ramp_first_gain),
+    OOA_FIELD_END(screen_edge_horizontal), OOA_FIELD_END(screen_edge_vertical))
 OOA_LAYOUT(ooa_iamf_catalogue_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(primary_profile), OOA_FIELD_END(additional_profile), OOA_FIELD_END(codec_count),

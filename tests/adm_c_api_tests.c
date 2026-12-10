@@ -717,6 +717,75 @@ static void zones_file(const char* directory) {
     api.frame_release(frame);
 }
 
+static ooa_renderer* screen_renderer(uint32_t mode, const ooa_adm_screen* screen) {
+    const ooa_render_config config = {.struct_size = sizeof(config), .profile = OOA_SCENE_PROFILE,
+        .sample_rate = 48000, .layout = OOA_5_1, .adm_screen_mode = mode, .adm_screen = screen};
+    ooa_renderer* result = NULL;
+    STATUS(api.renderer_create(&config, &result), OOA_OK);
+    return result;
+}
+
+/* The programme's reference screen reaches the screen-related source; the
+   edge locks of an object and a loudspeaker follow the reproduction screen. */
+static void screen_file(const char* directory) {
+    source data = load(directory, "screen.wav");
+    const ooa_adm_input input = input_for(&data);
+    ooa_adm_reader* reader = NULL;
+    ooa_frame* frame = NULL;
+    STATUS(api.adm_reader_open(&input, NULL, &reader, NULL), OOA_OK);
+    STATUS(api.adm_reader_read(reader, 4, &frame, NULL), OOA_OK);
+    api.adm_reader_destroy(reader);
+    free(data.bytes);
+    ooa_update_view on_screen = INIT(ooa_update_view), right = INIT(ooa_update_view);
+    STATUS(api.frame_update(frame, 0, &on_screen), OOA_OK);
+    STATUS(api.frame_update(frame, 1, &right), OOA_OK);
+    const ooa_adm_object_params* p = on_screen.last_params;
+    CHECK(p && p->screen_ref == 1 && p->reference_screen && p->reference_screen->kind == OOA_ADM_POLAR_SCREEN &&
+          p->reference_screen->aspect_ratio == 1.33 && p->reference_screen->width_azimuth == 40 &&
+          p->reference_screen->distance == 1 && p->screen_edge_horizontal == OOA_ADM_EDGE_NONE);
+    CHECK(right.last_params && !right.last_params->screen_ref && !right.last_params->reference_screen &&
+          right.last_params->screen_edge_horizontal == OOA_ADM_EDGE_RIGHT &&
+          right.last_params->screen_edge_vertical == OOA_ADM_EDGE_NONE);
+    ooa_adm_direct_speaker_view direct = INIT(ooa_adm_direct_speaker_view);
+    STATUS(api.adm_direct_speaker(frame, 2, &direct), OOA_OK);
+    CHECK(direct.screen_edge_horizontal == OOA_ADM_EDGE_LEFT && direct.screen_edge_vertical == OOA_ADM_EDGE_NONE);
+    if (has_feature(OOA_CAP_SCENE_RENDER)) {
+        /* With the default screen the screen-related source (+20 on the 40
+           degree reference screen) and the loudspeaker sit on its left edge,
+           +29 degrees, and the edge-locked source on its right edge: left
+           and right then mirror each other. Without a screen nothing
+           reaches the right loudspeaker. */
+        float with[6][4], without[6][4];
+        float* a[6];
+        float* b[6];
+        for (uint32_t ch = 0; ch < 6; ++ch) {
+            a[ch] = with[ch];
+            b[ch] = without[ch];
+        }
+        const ooa_audio_buffer out_a = {sizeof(out_a), 6, 4, a, NULL}, out_b = {sizeof(out_b), 6, 4, b, NULL};
+        ooa_renderer* screen = screen_renderer(OOA_ADM_SCREEN_DEFAULT, NULL);
+        ooa_renderer* none = screen_renderer(OOA_ADM_SCREEN_NONE, NULL);
+        ooa_render_result result = INIT(ooa_render_result);
+        STATUS(api.renderer_process(screen, frame, &out_a, &result), OOA_OK);
+        STATUS(api.renderer_process(none, frame, &out_b, &result), OOA_OK);
+        for (unsigned n = 0; n < 4; ++n)
+            CHECK(with[1][n] > .1f && fabsf(with[0][n] - with[1][n]) <= 1e-6f && fabsf(without[1][n]) <= 1e-6f);
+        api.renderer_destroy(screen);
+        api.renderer_destroy(none);
+        const ooa_adm_screen behind = {sizeof(behind), OOA_ADM_POLAR_SCREEN, 1.78, 180, 0, 1, 58};
+        ooa_render_config bad = {.struct_size = sizeof(bad), .profile = OOA_SCENE_PROFILE, .sample_rate = 48000,
+            .layout = OOA_5_1, .adm_screen_mode = OOA_ADM_SCREEN_GIVEN, .adm_screen = &behind};
+        ooa_renderer* refused = NULL;
+        STATUS(api.renderer_create(&bad, &refused), OOA_INVALID_ARGUMENT);
+        bad.adm_screen = NULL;
+        STATUS(api.renderer_create(&bad, &refused), OOA_INVALID_ARGUMENT);
+        bad.adm_screen_mode = OOA_ADM_SCREEN_NONE + 1;
+        STATUS(api.renderer_create(&bad, &refused), OOA_INVALID_ARGUMENT);
+        CHECK(!refused);
+    }
+    api.frame_release(frame);
+}
+
 /* Integer PCM with padding bits, offset-binary 8-bit words and IEEE float,
    each read to the exact value its format defines. */
 static void read_format(const char* directory, const char* name, uint32_t format, uint32_t bits, uint32_t valid,
@@ -877,6 +946,7 @@ int main(int argc, char** argv) {
     channel_lock_file(argv[1]);
     divergence_file(argv[1]);
     zones_file(argv[1]);
+    screen_file(argv[1]);
     pcm_formats(argv[1]);
     parents_file(argv[1]);
     ds_gain_file(argv[1]);

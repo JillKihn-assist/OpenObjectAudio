@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/renderer.hpp"
+#include "../adm_screen.hpp"
 #include "../sample_interpolation.hpp"
 
 #include <ear/bs2051.hpp>
@@ -240,9 +241,10 @@ struct EarRenderer::ObjectPanner {
         std::array<double, 3> position;
     };
 
-    ObjectPanner(const ear::Layout& layout, std::vector<std::size_t> target_indices)
+    ObjectPanner(const ear::Layout& layout, std::vector<std::size_t> target_indices,
+                 std::optional<detail::AdmScreenEdges> screen_edges)
         : calculator(layout), targets(std::move(target_indices)),
-          direct(targets.size()), diffuse(targets.size()) {
+          direct(targets.size()), diffuse(targets.size()), screen(screen_edges) {
         for (std::size_t c = 0; c < layout.channels().size(); ++c) {
             const auto& channel = layout.channels()[c];
             if (channel.isLfe()) continue;
@@ -265,6 +267,7 @@ struct EarRenderer::ObjectPanner {
     ear::GainCalculatorObjects calculator;
     std::vector<std::size_t> targets;
     std::vector<double> direct, diffuse;
+    std::optional<detail::AdmScreenEdges> screen; // Of the reproduction screen.
     std::vector<Loudspeaker> loudspeakers; // In channel lock priority order.
     std::vector<double> power, moved;
     // Directional loudspeakers at their nominal positions, in channel order, and
@@ -375,8 +378,44 @@ struct EarRenderer::ObjectPanner {
         }
     }
 
+    // BS.2127 screen scaling and screen edge lock act on the position vector
+    // before channel lock: a screen-related position maps its azimuth and
+    // elevation piecewise linearly from the reference screen's edges (and
+    // +-180, +-90) to the reproduction screen's; a locked coordinate then takes
+    // the reproduction screen's edge. The distance is kept.
+    void place_on_screen(const AdmPolarState& state, double& azimuth, double& elevation, double& distance) const {
+        using enum AdmScreenEdge;
+        const auto& lock = state.screen_edge_lock;
+        if (!screen || (!state.screen_ref && lock.horizontal == none && lock.vertical == none)) return;
+        const auto v = detail::adm_vector(azimuth, elevation, distance);
+        azimuth = detail::adm_azimuth(v);
+        elevation = detail::adm_elevation(v);
+        distance = std::hypot(v[0], v[1], v[2]);
+        const auto& to = *screen;
+        if (state.screen_ref) {
+            const auto from = detail::adm_screen_edges(*state.screen_ref);
+            if (!from) throw RenderError::invalid_screen;
+            azimuth = detail::adm_interpolate(azimuth, {-180.0, from->right_azimuth, from->left_azimuth, 180.0},
+                                              {-180.0, to.right_azimuth, to.left_azimuth, 180.0});
+            elevation = detail::adm_interpolate(elevation, {-90.0, from->bottom_elevation, from->top_elevation, 90.0},
+                                                {-90.0, to.bottom_elevation, to.top_elevation, 90.0});
+            if (lock.horizontal != none || lock.vertical != none) {
+                // Edge lock reads the scaled position back from its vector.
+                const auto scaled = detail::adm_vector(azimuth, elevation, distance);
+                azimuth = detail::adm_azimuth(scaled);
+                elevation = detail::adm_elevation(scaled);
+                distance = std::hypot(scaled[0], scaled[1], scaled[2]);
+            }
+        }
+        if (lock.horizontal == left) azimuth = to.left_azimuth;
+        if (lock.horizontal == right) azimuth = to.right_azimuth;
+        if (lock.vertical == top) elevation = to.top_elevation;
+        if (lock.vertical == bottom) elevation = to.bottom_elevation;
+    }
+
     void gains(const AdmPolarState& state, Gains& out) {
         double azimuth = state.azimuth, elevation = state.elevation, distance = state.distance;
+        place_on_screen(state, azimuth, elevation, distance);
         if (state.channel_lock) {
             if (const auto* speaker = lock(unit_vector(azimuth, elevation, distance), *state.channel_lock)) {
                 // The locked source takes the loudspeaker's position at unit distance.
@@ -561,12 +600,14 @@ struct EarRenderer::ObjectPanner {
 };
 
 struct EarRenderer::AdmDirectPanner {
-    AdmDirectPanner(const ear::Layout& layout, std::vector<std::size_t> target_indices)
-        : calculator(layout), targets(std::move(target_indices)), gains(targets.size()) {}
+    AdmDirectPanner(const ear::Layout& layout, std::vector<std::size_t> target_indices,
+                    std::optional<detail::AdmScreenEdges> screen_edges)
+        : calculator(layout), targets(std::move(target_indices)), gains(targets.size()), screen(screen_edges) {}
 
     ear::GainCalculatorDirectSpeakers calculator;
     std::vector<std::size_t> targets;
     std::vector<double> gains;
+    std::optional<detail::AdmScreenEdges> screen; // Of the reproduction screen.
 
     void render(const AdmDirectSpeaker& speaker, const SceneFrame& frame, RenderedAudio& out) {
         // A Cartesian nominal position takes the BS.2127 section 10 conversion;
@@ -577,6 +618,17 @@ struct EarRenderer::AdmDirectPanner {
                            : ear::PolarPosition{speaker.position.azimuth, speaker.position.elevation,
                                                 speaker.position.distance};
         ear::PolarSpeakerPosition position{p.azimuth, p.elevation, p.distance};
+        // BS.2127 moves the nominal position, not its bounds, to the screen
+        // edges once label routing has not applied; the calculator routes
+        // labels first and uses the position only after them.
+        if (screen && !speaker.cartesian) {
+            using enum AdmScreenEdge;
+            const auto& lock = speaker.screen_edge_lock;
+            if (lock.horizontal == left) position.azimuth = screen->left_azimuth;
+            if (lock.horizontal == right) position.azimuth = screen->right_azimuth;
+            if (lock.vertical == top) position.elevation = screen->top_elevation;
+            if (lock.vertical == bottom) position.elevation = screen->bottom_elevation;
+        }
         if (speaker.azimuth_min) position.azimuthMin = *speaker.azimuth_min;
         if (speaker.azimuth_max) position.azimuthMax = *speaker.azimuth_max;
         if (speaker.elevation_min) position.elevationMin = *speaker.elevation_min;
@@ -628,27 +680,32 @@ struct EarRenderer::AdmDirectPanner {
     }
 };
 
-EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch)
+EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch,
+                         const EarRendererOptions& options)
     : target_(std::move(target)), sample_rate_(sample_rate), epoch_(epoch) {
+    const auto screen = options.screen ? detail::adm_screen_edges(*options.screen) : std::nullopt;
     if (auto layout = panner_layout(target_)) {
         try {
-            auto panner = std::make_unique<ObjectPanner>(layout->layout, layout->target_indices);
+            auto panner = std::make_unique<ObjectPanner>(layout->layout, layout->target_indices, screen);
             if (panner->reproduces_speaker_directions(layout->layout)) objects_ = std::move(panner);
         } catch (const ear::invalid_argument&) {
             // The backend found an uncovered direction during setup. Native
             // bed routing remains available on this validated target.
         }
-        adm_direct_ = std::make_unique<AdmDirectPanner>(layout->layout, std::move(layout->target_indices));
+        adm_direct_ = std::make_unique<AdmDirectPanner>(layout->layout, std::move(layout->target_indices), screen);
     }
 }
 
 EarRenderer::~EarRenderer() = default;
 
-RendererSetup EarRenderer::create(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch) {
+RendererSetup EarRenderer::create(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch,
+                                  EarRendererOptions options) {
     if (!validate_layout(target)) return {RenderError::invalid_layout, {}};
     if (sample_rate == 0) return {RenderError::invalid_sample_rate, {}};
+    if (options.screen && !is_valid(*options.screen)) return {RenderError::invalid_screen, {}};
     try {
-        auto renderer = std::unique_ptr<EarRenderer>(new EarRenderer(std::move(target), sample_rate, epoch));
+        auto renderer =
+            std::unique_ptr<EarRenderer>(new EarRenderer(std::move(target), sample_rate, epoch, options));
         return {RenderError::none, std::move(renderer)};
     } catch (const std::bad_alloc&) {
         throw;

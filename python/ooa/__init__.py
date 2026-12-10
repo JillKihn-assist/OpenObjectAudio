@@ -390,11 +390,12 @@ class Library:
         return Decoder(self, programme=programme, input_mode=input_mode, epoch=epoch, intent=intent, native=native)
 
     def renderer(self, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
-                 native_profile: str | None = None, cold_start_first_target: bool = False):
+                 native_profile: str | None = None, cold_start_first_target: bool = False, screen="default"):
         """A scene or native OAMD renderer for a named layout. See ooa.render.Renderer."""
         from .render import Renderer
         return Renderer(self, layout, sample_rate=sample_rate, epoch=epoch, profile=profile,
-                        native_profile=native_profile, cold_start_first_target=cold_start_first_target)
+                        native_profile=native_profile, cold_start_first_target=cold_start_first_target,
+                        screen=screen)
 
     def iamf_reader(self, *, presentation: int | None = None, epoch: int = 0, start_sample: int = 0):
         """A reader of raw IAMF bytes (ABI 1.3). See ooa.iamf.IamfReader."""

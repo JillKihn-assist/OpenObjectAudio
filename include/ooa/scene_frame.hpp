@@ -65,6 +65,35 @@ struct AdmCartesianZone {
 };
 using AdmZone = std::variant<AdmPolarZone, AdmCartesianZone>;
 
+// An ADM screen: a programme's audioProgrammeReferenceScreen, or the screen a
+// renderer reproduces to. Polar: centre azimuth and elevation in degrees, its
+// distance (0 to 1) and the azimuth opening angle of the width (0 to 180).
+// Cartesian: centre X/Y/Z (each within [-1, 1]) and the width along X (0 to
+// 2). The aspect ratio is width over height. The defaults give the BS.2076
+// default screen.
+struct AdmPolarScreen {
+    double aspect_ratio{1.78};
+    double azimuth{}, elevation{}, distance{1.0};
+    double width_azimuth{58.0};
+};
+struct AdmCartesianScreen {
+    double aspect_ratio{1.78};
+    double x{}, y{1.0}, z{};
+    double width_x{};
+};
+using AdmScreen = std::variant<AdmPolarScreen, AdmCartesianScreen>;
+// Within those ranges, with a positive polar distance, and not reaching
+// behind the listener or over a pole, where its edges are undefined.
+[[nodiscard]] OOA_CPP_PUBLIC bool is_valid(const AdmScreen& screen) noexcept;
+
+// ADM screenEdgeLock: horizontal is none, left or right; vertical is none,
+// top or bottom.
+enum class AdmScreenEdge { none, left, right, top, bottom };
+struct AdmScreenEdgeLock {
+    AdmScreenEdge horizontal{AdmScreenEdge::none};
+    AdmScreenEdge vertical{AdmScreenEdge::none};
+};
+
 struct AdmPolarState {
     double azimuth{};   // ADM degrees, left positive.
     double elevation{}; // ADM degrees, up positive.
@@ -74,6 +103,10 @@ struct AdmPolarState {
     std::optional<AdmChannelLock> channel_lock; // Absent when the block does not lock.
     AdmDivergence divergence{};
     std::vector<AdmZone> zone_exclusion; // Authored order.
+    // Present when the block sets screenRef: the programme's reference screen,
+    // or the default screen when the programme states none.
+    std::optional<AdmScreen> screen_ref;
+    AdmScreenEdgeLock screen_edge_lock{};
 };
 
 // ADM Cartesian coordinates as authored: x right, y front, z up, with the
@@ -160,6 +193,9 @@ struct AdmDirectSpeaker {
     // routing is the same: the gain moves from first to last (equal to gain)
     // over the ramp and holds after it.
     std::optional<AdmGainRamp> gain_ramp;
+    // Moves the polar position to the reproduction screen's edges when the
+    // channel is not routed by label.
+    AdmScreenEdgeLock screen_edge_lock{};
 };
 
 struct SceneElement {

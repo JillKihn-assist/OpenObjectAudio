@@ -50,6 +50,12 @@ polar 对象的 objectDivergence 在 channelLock 之后、扩展之前把对象�
 
 polar 对象的 zoneExclusion 在发散之后作用于增益，与 Python EAR 的 `ZoneExclusionHandler` 和 `ZoneExclusionDownmix` 一致：按标称位置判断哪些方向性扬声器落在区域内，被排除者的功率按各自的优先级组（同层优先、换层时先向上，不跨越前后，距离，前后距离）平分给组内未被排除的扬声器。对照参考为 Python EAR 5bb17b4 的 GainCalc：7.1.4 与 5.1.4 各 10 组区域（polar 与 Cartesian、跨越 180° 的方位范围、整层、两个区域、全部排除）及 2 组 channelLock、发散与区域同时出现的情形，渲染器与之相差不超过 1e−6，见 [`renderer_tests.cpp`](../tests/renderer_tests.cpp)。
 
+### ADM 屏幕
+
+渲染器创建时接收实际屏幕（`EarRendererOptions::screen`，C 接口为 `ooa_render_config` 的 `adm_screen_mode` 与 `adm_screen`），默认为 BS.2076 默认屏幕，与 Python EAR 的布局默认值相同；也可以给定 polar 或 Cartesian 屏幕，或不使用屏幕。边界无法确定的屏幕在创建时返回 `invalid_screen`。polar 对象的位置在 channelLock 之前先经屏幕缩放、再经屏幕边缘锁定，与 Python EAR 的 `ScreenScaleHandler` 和 `ScreenEdgeLockHandler` 一致：屏幕边界由中心与两个半宽向量求出；`screenRef` 的方位与仰角从参考屏幕的边界分段线性地映射到实际屏幕的边界，距离不变；`screenEdgeLock` 把方位或仰角设为实际屏幕相应边的值。ADM DirectSpeakers 在标签未决定路由时，把标称位置锁到屏幕边，bounds 不变。
+
+对照参考为 Python EAR 5bb17b4 的 GainCalc 与 DirectSpeakersPanner，布局带有实际屏幕：7.1.4 与 5.1.4 各 14 组屏幕缩放（polar 与 Cartesian 的参考屏幕和实际屏幕、偏离中心与倾斜的屏幕、屏幕之外与身后的位置、`screenRef` 为 0、没有实际屏幕）、10 组边缘锁定、3 组缩放与锁定和 channelLock 同时出现，以及 7 组 DirectSpeakers 边缘锁定（含 bounds）；渲染器与之相差不超过 1e−6，见 [`renderer_tests.cpp`](../tests/renderer_tests.cpp)。
+
 命名角色与 custom ID 决定扬声器身份，位置决定实际几何。`top_front`、`top_side`、`top_middle` 是独立角色；宿主适配器依据真实端点语义建立映射。custom 角色使用正整数 ID，允许任意有效方向和正距离。LFE 的位置可省略，LFE 的信号路由由独立身份表达。
 
 `validate_layout` 检查身份唯一、坐标有限、角度范围和位置完整性。其职责是验证几何描述；具体 renderer 的三角剖分、层数、共面位置及标准安装范围由 renderer 准入规则检查。
@@ -120,7 +126,7 @@ E-AC-3 的 Ls/Rs 统一存为 `surround_left/right`，后环绕及 surround-dire
 | width / height / depth | `PolarExtentPanner` 参与对象增益计算 | 已接入：ADM 单位与范围原样保留，点源、扩展源与尺寸变化的对照见[上文](#adm-对象尺寸)，距离修正见[上文](#adm-距离) |
 | diffuse | 返回 direct / diffuse 两组增益 | 组合延迟补偿、decorrelator 与 DSP 后验收 |
 | ADM Cartesian | `conversion` 可转换位置和 extent；对象与 DirectSpeakers 增益器对原生 Cartesian 返回 `not_implemented` | 点位置经 `pointCartToPolar` 转换后交给 polar 增益器，对照见[上文](#adm-cartesian-坐标)；allocentric 面板器另行评估 |
-| screenRef / screenEdgeLock | 官方支持表与实现标明未实现 | 准入阶段返回属性级能力错误，扩展实现须经 Python EAR 对照 |
+| screenRef / screenEdgeLock | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 对象的屏幕缩放与边缘锁定及 DirectSpeakers 的边缘锁定，对照见[上文](#adm-屏幕) |
 | zoneExclusion | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 块的区域排除，对照见[上文](#adm-zoneexclusion) |
 | objectDivergence | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 块的发散，对照见[上文](#adm-objectdivergence) |
 | channelLock | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 块的锁定，对照见[上文](#adm-channellock) |
