@@ -30,7 +30,8 @@ class Input(C.Structure):
 
 class Config(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("programme_id", C.c_char_p), ("epoch", U64),
-                ("limits", P)]
+                ("limits", P), ("complementary_objects", C.POINTER(C.c_char_p)),
+                ("complementary_object_count", U32), ("complementary_reserved", U32)]
 
 
 class DiagnosticStruct(C.Structure):
@@ -47,7 +48,7 @@ class MetadataView(C.Structure):
         ("readable_frames", U64), ("declared_programme_frames", U64), ("programme_count", U64),
         ("element_count", U64), ("profile", C.c_char_p), ("selected_programme", C.c_char_p), ("axml", P),
         ("axml_bytes", U64), ("sample_format", U32), ("valid_bits_per_sample", U32), ("diffuse", U32),
-        ("diffuse_reserved", U32)]
+        ("diffuse_reserved", U32), ("complementary_group_count", U64)]
 
 
 class ProgrammeView(C.Structure):
@@ -63,7 +64,11 @@ class BindingView(C.Structure):
 
 
 class PathView(C.Structure):
-    _fields_ = OUT_HEADER + [("id", C.c_char_p), ("occurrence", U64)]
+    _fields_ = OUT_HEADER + [("id", C.c_char_p), ("occurrence", U64), ("alternative_value_set", C.c_char_p)]
+
+
+class GroupView(C.Structure):
+    _fields_ = OUT_HEADER + [("members", C.POINTER(C.c_char_p)), ("member_count", U64), ("selected", C.c_char_p)]
 
 
 OBJECT_PATH, PACK_PATH = 0, 1
@@ -96,6 +101,15 @@ class AdmBinding:
     slot: int
     physical_track: Optional[int]  # One-based, as CHNA numbers tracks.
     chna_row: Optional[int]  # Zero-based.
+    # Per object_path entry: the alternativeValueSet active on this path, or None.
+    alternative_value_sets: Tuple[Optional[str], ...] = ()
+
+
+@dataclass(frozen=True)
+class AdmComplementaryGroup:
+    """Mutually exclusive objects the presentation reaches: the default first."""
+    members: Tuple[str, ...]
+    selected: str
 
 
 @dataclass(frozen=True)
@@ -115,6 +129,7 @@ class AdmMetadata:
     sample_format: str = "integer"  # "integer" PCM or IEEE "float"; bits_per_sample is the container word.
     valid_bits_per_sample: int = 0  # Bits carrying signal.
     diffuse: bool = False  # A selected Objects block is diffuse: render with decorrelate=True.
+    complementary_groups: Tuple[AdmComplementaryGroup, ...] = ()
 
 
 def _diagnostic(d: DiagnosticStruct) -> dict:
@@ -181,12 +196,17 @@ class AdmReader:
     the programmes, lengths, TrackUIDs, CHNA rows and object paths.
     """
 
-    def __init__(self, library, source, *, programme: Optional[str] = None, epoch: int = 0):
+    def __init__(self, library, source, *, programme: Optional[str] = None, epoch: int = 0,
+                 complementary_objects: Tuple[str, ...] = ()):
         library.require("adm_read")
         self.library = library
         self.epoch = unsigned("epoch", epoch, 64)
         if programme is not None and not isinstance(programme, str):
             raise TypeError("programme must be an audioProgrammeID string")
+        if isinstance(complementary_objects, str) or not all(isinstance(o, str) for o in complementary_objects):
+            raise TypeError("complementary_objects must be audioObjectID strings")
+        if complementary_objects:
+            library._entry("adm_complementary_group")
         self._handle = P()
         self._source = _Source(source)
         self._callback = READ_AT(self._source.read_at)  # Kept alive for the reader's lifetime.
@@ -196,6 +216,9 @@ class AdmReader:
         config = sized(Config)
         config.programme_id = programme.encode("utf-8") if programme is not None else None
         config.epoch = self.epoch
+        chosen = (C.c_char_p * max(len(complementary_objects), 1))(*[o.encode("utf-8") for o in complementary_objects])
+        config.complementary_objects = C.cast(chosen, C.POINTER(C.c_char_p))
+        config.complementary_object_count = len(complementary_objects)
         diagnostic = sized(DiagnosticStruct)
         status = library.call("adm_reader_open", C.addressof(given), C.addressof(config), C.byref(self._handle),
                               C.addressof(diagnostic))
@@ -320,11 +343,12 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
     for i in range(v.element_count):
         b = sized(BindingView)
         check("adm_binding", lib.call("adm_binding", handle, i, C.addressof(b)))
-        objects, packs = [], []
+        objects, packs, alternatives = [], [], []
         for j in range(b.object_path_count):
             path = sized(PathView)
             check("adm_binding_path", lib.call("adm_binding_path", handle, i, OBJECT_PATH, j, C.addressof(path)))
             objects.append((_text(path.id), path.occurrence))
+            alternatives.append(_text(path.alternative_value_set))
         for j in range(b.pack_path_count):
             path = sized(PathView)
             check("adm_binding_path", lib.call("adm_binding_path", handle, i, PACK_PATH, j, C.addressof(path)))
@@ -332,11 +356,17 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
         bindings.append(AdmBinding(b.element_id, b.signal_id, _text(b.content_id), b.content_occurrence,
                                    _text(b.channel_id), _text(b.uid), tuple(objects), tuple(packs), b.pack_instance,
                                    b.slot, b.physical_track if b.physical_track_known else None,
-                                   b.chna_row if b.chna_row_known else None))
+                                   b.chna_row if b.chna_row_known else None, tuple(alternatives)))
+    groups = []
+    for i in range(v.complementary_group_count):
+        g = sized(GroupView)
+        check("adm_complementary_group", lib.call("adm_complementary_group", handle, i, C.addressof(g)))
+        groups.append(AdmComplementaryGroup(tuple(_text(g.members[n]) for n in range(g.member_count)),
+                                            _text(g.selected)))
     axml = C.string_at(v.axml, v.axml_bytes) if v.axml and v.axml_bytes else b""
     return AdmMetadata(_text(v.profile), v.sample_rate, v.channels, v.bits_per_sample,
                        v.explicit_version if v.explicit_version_known else None, v.source_frames,
                        v.declared_programme_frames if v.declared_programme_frames_known else None,
                        v.readable_frames, tuple(programmes), _text(v.selected_programme), tuple(bindings), axml,
                        "float" if v.sample_format == 1 else "integer", v.valid_bits_per_sample or v.bits_per_sample,
-                       bool(v.diffuse))
+                       bool(v.diffuse), tuple(groups))

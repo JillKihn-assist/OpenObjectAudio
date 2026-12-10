@@ -11,7 +11,7 @@
 | 元数据 | AXML 与 CHNA；无 AXML 时可由 CHNA 和固定 common definitions 唯一建立的场景 |
 | XML | 明确的 EBUCore、ituADM 与裸 audioFormatExtended 入口；命名空间与有效字段按所在路径解释，原始 AXML 字节完整保留 |
 | 轨道关联 | UID → AC，以及 UID → AT → AS → AC；实际 PCM 轨号来自 CHNA；允许跨 UID 复用物理轨 |
-| 呈现 | 显式 programme 或默认最小数值 ID；无 programme 时选择根对象；complementary 组默认选择组根 |
+| 呈现 | 显式 programme 或默认最小数值 ID；无 programme 时选择根对象；complementary 组默认选择组根，宿主可选择其他成员；programme／content 激活的 alternativeValueSet |
 | 点对象 | polar 或 Cartesian 位置，距离不限于 1；width/height/depth 尺寸；polar 块的 channelLock、objectDivergence、zoneExclusion、screenRef 与 screenEdgeLock；diffuse（渲染器去相关）；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
 | DirectSpeakers | polar 位置与 bounds（含 screenEdgeLock），或不带 bounds 的 Cartesian 位置；原序标签、最近 common pack、LFE 频率信息；块内固定路由，增益块内固定或按 BS.2076-3 的 jumpPosition 渐变 |
 
@@ -31,6 +31,10 @@ PCM 转换采用二次幂归一化。8/16/24 位整数可以精确表示为 floa
 
 `AT_00000000_00` 标记尚未分配的物理轨。其原始 CHNA 行、UID 与轨号保留，自动分配跳过这条记录；节目显式选择该 UID 时返回带行号的绑定错误。只有未分配记录的 CHNA 产生按源时长读取的空场景。对象中的 `ATU_00000000` 则占用一个明确的静音槽。全零 CHNA 存储槽属于预留容量。[BS.2076-3 §6](https://www.itu.int/rec/R-REC-BS.2076-3-202502-I/en)
 
+列出 `audioComplementaryObjectIDRef` 的对象是一组互斥对象的默认成员（BS.2076-3 §5.6.3），组内其他成员按原序排在其后。不作选择时呈现默认成员；打开时可为每组选择另一个成员（C 接口为 `ooa_adm_config.complementary_objects`，C++ 为 `AdmReaderOptions::complementary_objects`），组内其余成员连同其下的对象与音轨都不进入呈现。选择不在任何组内的对象、在同一组内选择两次、选中的成员不在所选呈现之内，以及一个对象属于两个组，打开时分别返回参数错误或 `invalid`。元数据列出呈现到达的每个组：成员（默认在前）与实际呈现的成员（C 接口为 `adm_complementary_group`）。
+
+programme 或 content 以 `alternativeValueSetIDRef` 激活对象的 `alternativeValueSet`（BS.2076-3 §5.6.5，第 2 版起）。激活只作用于该 programme，或该 content 之下的路径；同一对象在一个呈现中被激活多于一组、引用不在所列对象之内的组，返回 `invalid`；被互补选择剪去的对象上的组保持未激活。每条路径先用激活组中写明的值替换对象值，再检查该路径是否可渲染。省略的参数沿用对象值。支持 `gain`（线性或 dB）、`mute` 和 `audioObjectInteraction`。初始增益按生效的 `gainInteractionRange` 限定。对象缺少 `interact=1` 时，第 3 版将显式交互元素判为 `invalid`，早期版本忽略该元素。`audioObjectLabel` 只作描述。生效的 `headLocked` 与各坐标的 `positionOffset` 须为零，启用的位置交互范围须允许初始偏移为零。例如，AVS 中的 `headLocked=0` 可以覆盖对象的 `headLocked=1`；同一对象在其他 content 路径上仍可继承原值并返回 `unsupported`。元素的对象路径上记录各对象在该路径生效的组（C 接口为 `ooa_adm_path_view.alternative_value_set`）。
+
 同一物理轨可供多个元素使用，单帧只交付一份相应 PCM 平面。静音槽可以共用零平面，但各自保留元素身份。`ElementId`、`SignalId` 和来源谱系在分块读取与 seek 中保持稳定。元数据采用规范化十六进制 ID；原始大小写仍可从 AXML 字节查阅。
 
 ## 时间与增益
@@ -41,7 +45,7 @@ PCM 转换采用二次幂归一化。8/16/24 位整数可以精确表示为 floa
 
 源时间使用精确有理数。活动区间在采样时刻取 `[ceil(start), ceil(end))`，运动仍使用原来的分数端点。首块或间隙后的块立即采用其目标；连续 Objects 块在前后扬声器增益向量之间线性插值，jump 可设置较短插值时长。零时长和没有覆盖整数采样的块仍参与下一段的前态计算。[BS.2127-1 §§6–7](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I/en)
 
-块增益和所属对象的有效增益各应用一次，原始 PCM 平面保持源幅度。对象的有效增益是选中路径上各级对象增益的乘积（每级先按已启用的初始增益范围限定），路径上任一对象静音即为 0；同一子对象经不同父对象出现时，各路径分别计算，每级增益只应用一次。Python EAR 拒绝有子对象的对象带增益或静音，因此这一处理没有现成的参考渲染，测试以闭式结果核对。活动 AVS、实际超出 profile 的空间或交互处理会在选中呈现中给出诊断。
+块增益和所属对象的有效增益各应用一次，原始 PCM 平面保持源幅度。对象的有效增益是选中路径上各级对象增益的乘积（每级先按已启用的初始增益范围限定），路径上任一对象静音即为 0；同一子对象经不同父对象出现时，各路径分别计算，每级增益只应用一次。Python EAR 拒绝有子对象的对象带增益或静音，因此这一处理没有现成的参考渲染，测试以闭式结果核对。激活的 alternativeValueSet 先按上节取代对象的增益与静音，再参与路径上的乘积。实际超出 profile 的空间或交互处理会在选中呈现中给出诊断。
 
 DirectSpeakers 块默认采用 BS.2127 的块内固定增益合同，相邻块在边界切换，与 Python EAR 一致。块中写明 `jumpPosition`（BS.2076-3 起 DirectSpeakers 才有这一元素）时按 [BS.2076-3](https://www.itu.int/rec/R-REC-BS.2076-3-202502-I/en) 表 A1-11 与 §9.3 处理：与前一块首尾相接时，取值 0 使增益在整个块内从前一块的增益线性变到本块的增益，取值 1 带 `interpolationLength` 时在该时长内变化后保持，取值 1 不带时长（或时长为 0）时在块首切换；没有相接的前一块时，块的增益覆盖整个块。只有增益渐变，路由（位置、范围、标签、频率）在渐变的两块之间须相同，否则返回 `unsupported`；时长超出块返回 `invalid`。渐变保留原始的分数端点，场景帧中为 `AdmDirectSpeaker::gain_ramp`，C 接口为 `ooa_adm_direct_speaker_view` 的 `gain_ramp` 等字段；渲染逐样本计算增益，任意分块与跳转后的输出相同。BS.2076-3 表 A1-11 把省略的 jumpPosition 视为 0，这里省略时仍按 BS.2127 切换，以保持与现有渲染的一致。
 
@@ -120,4 +124,4 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-allocentric 面板器、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。
+allocentric 面板器、Matrix、HOA、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。

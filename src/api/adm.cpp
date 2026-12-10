@@ -53,6 +53,8 @@ struct ooa_adm_reader {
 };
 struct ooa_adm_metadata {
     std::shared_ptr<const ooa::AdmMetadata> data;
+    // Each complementary group's member IDs for its view.
+    std::vector<std::vector<const char*>> group_members;
 };
 #endif
 
@@ -78,6 +80,12 @@ ooa_status options_for(const ooa_adm_config* config, ooa::AdmReaderOptions& opti
     if (c.required_flags) return OOA_UNSUPPORTED;
     if (c.programme_id) options.programme_id = c.programme_id;
     options.epoch = c.epoch;
+    if (c.complementary_reserved || (c.complementary_object_count && !c.complementary_objects))
+        return OOA_INVALID_ARGUMENT;
+    for (uint32_t i = 0; i < c.complementary_object_count; ++i) {
+        if (!c.complementary_objects[i]) return OOA_INVALID_ARGUMENT;
+        options.complementary_objects.emplace_back(c.complementary_objects[i]);
+    }
     if (!c.limits) return OOA_OK;
     ooa_adm_limits limits{};
     status = input(c.limits, limits, sizeof(uint32_t));
@@ -218,7 +226,12 @@ ooa_status OOA_CALL adm_reader_metadata(const ooa_adm_reader* reader, ooa_adm_me
 #ifdef OOA_HAVE_ADM
     if (!reader || !out) return OOA_INVALID_ARGUMENT;
     return guarded([&] {
-        *out = new ooa_adm_metadata{reader->reader->metadata()};
+        auto metadata = std::make_unique<ooa_adm_metadata>(ooa_adm_metadata{reader->reader->metadata(), {}});
+        for (const auto& group : metadata->data->complementary_groups) {
+            auto& members = metadata->group_members.emplace_back();
+            for (const auto& id : group.members) members.push_back(id.c_str());
+        }
+        *out = metadata.release();
         return OOA_OK;
     });
 #else
@@ -250,6 +263,7 @@ ooa_status OOA_CALL adm_metadata_info(const ooa_adm_metadata* metadata, ooa_adm_
     v.readable_frames = m.readable_frames;
     v.declared_programme_frames = m.declared_programme_frames.value_or(0);
     v.programme_count = m.programmes.size();
+    v.complementary_group_count = m.complementary_groups.size();
     v.element_count = m.elements.size();
     v.profile = m.profile.data();
     v.selected_programme = text(m.selected_programme);
@@ -310,9 +324,26 @@ ooa_status OOA_CALL adm_binding_path(const ooa_adm_metadata* metadata, uint64_t 
         const auto& object = e.object_path[static_cast<size_t>(index)];
         v.id = object.id.c_str();
         v.occurrence = object.occurrence;
+        if (object.alternative_value_set) v.alternative_value_set = object.alternative_value_set->c_str();
     } else if (kind == OOA_ADM_PACK_PATH && index < e.pack_path.size()) {
         v.id = e.pack_path[static_cast<size_t>(index)].c_str();
     } else return OOA_INVALID_ARGUMENT;
+    return output(out, v);
+#else
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL adm_complementary_group(const ooa_adm_metadata* metadata, uint64_t index,
+                                            ooa_adm_complementary_group_view* out) noexcept {
+#ifdef OOA_HAVE_ADM
+    if (!metadata || index >= metadata->data->complementary_groups.size()) return OOA_INVALID_ARGUMENT;
+    const auto i = static_cast<size_t>(index);
+    const auto& members = metadata->group_members[i];
+    ooa_adm_complementary_group_view v{};
+    v.members = members.data();
+    v.member_count = members.size();
+    v.selected = metadata->data->complementary_groups[i].selected.c_str();
     return output(out, v);
 #else
     return OOA_UNSUPPORTED;

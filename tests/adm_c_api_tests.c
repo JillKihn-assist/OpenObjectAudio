@@ -845,6 +845,74 @@ static void diffuse_file(const char* directory) {
     api.frame_release(frame);
 }
 
+static ooa_status open_selection(const char* directory, const char* const* chosen, uint32_t count,
+                                 ooa_adm_reader** reader) {
+    source data = load(directory, "selection.wav");
+    const ooa_adm_input input = input_for(&data);
+    ooa_adm_config config = INIT(ooa_adm_config);
+    config.complementary_objects = chosen;
+    config.complementary_object_count = count;
+    *reader = NULL;
+    const ooa_status status = api.adm_reader_open(&input, &config, reader, NULL);
+    free(data.bytes); /* The reader keeps reading through the callback, so only check openings here. */
+    return status;
+}
+
+/* The complementary group and the active alternativeValueSet as metadata,
+   and their effect on the centre loudspeaker: English dialogue (0.25) by
+   default or French (0.125) on request, plus the music (-0.125) at half gain. */
+static void selection_file(const char* directory) {
+    const char* french[1] = {"AO_1002"};
+    const char* both[2] = {"AO_1001", "AO_1002"};
+    const char* music[1] = {"AO_1003"};
+    ooa_adm_reader* reader = NULL;
+    STATUS(open_selection(directory, both, 2, &reader), OOA_INVALID_ARGUMENT);
+    STATUS(open_selection(directory, music, 1, &reader), OOA_INVALID_ARGUMENT);
+    STATUS(open_selection(directory, NULL, 1, &reader), OOA_INVALID_ARGUMENT);
+    CHECK(!reader);
+    for (int chosen = 0; chosen < 2; ++chosen) {
+        source data = load(directory, "selection.wav");
+        const ooa_adm_input input = input_for(&data);
+        ooa_adm_config config = INIT(ooa_adm_config);
+        config.complementary_objects = french;
+        config.complementary_object_count = (uint32_t)chosen;
+        STATUS(api.adm_reader_open(&input, &config, &reader, NULL), OOA_OK);
+        ooa_adm_metadata* metadata = NULL;
+        STATUS(api.adm_reader_metadata(reader, &metadata), OOA_OK);
+        ooa_adm_metadata_view view = INIT(ooa_adm_metadata_view);
+        STATUS(api.adm_metadata_info(metadata, &view), OOA_OK);
+        CHECK(view.complementary_group_count == 1 && view.element_count == 2);
+        ooa_adm_complementary_group_view group = INIT(ooa_adm_complementary_group_view);
+        STATUS(api.adm_complementary_group(metadata, 0, &group), OOA_OK);
+        CHECK(group.member_count == 2 && strcmp(group.members[0], "AO_1001") == 0 &&
+              strcmp(group.members[1], "AO_1002") == 0 &&
+              strcmp(group.selected, chosen ? "AO_1002" : "AO_1001") == 0);
+        STATUS(api.adm_complementary_group(metadata, 1, &group), OOA_INVALID_ARGUMENT);
+        ooa_adm_path_view dialogue = INIT(ooa_adm_path_view), score = INIT(ooa_adm_path_view);
+        STATUS(api.adm_binding_path(metadata, 0, OOA_ADM_OBJECT_PATH, 0, &dialogue), OOA_OK);
+        STATUS(api.adm_binding_path(metadata, 1, OOA_ADM_OBJECT_PATH, 0, &score), OOA_OK);
+        CHECK(strcmp(dialogue.id, chosen ? "AO_1002" : "AO_1001") == 0 && !dialogue.alternative_value_set &&
+              strcmp(score.id, "AO_1003") == 0 && strcmp(score.alternative_value_set, "AVS_1003_0001") == 0);
+        api.adm_metadata_release(metadata);
+        if (has_feature(OOA_CAP_SCENE_RENDER)) {
+            ooa_frame* frame = NULL;
+            STATUS(api.adm_reader_read(reader, 4, &frame, NULL), OOA_OK);
+            ooa_renderer* render = renderer(OOA_5_1, 0);
+            float pcm[6][4];
+            float* planes[6];
+            for (uint32_t ch = 0; ch < 6; ++ch) planes[ch] = pcm[ch];
+            const ooa_audio_buffer output = {sizeof(output), 6, 4, planes, NULL};
+            ooa_render_result result = INIT(ooa_render_result);
+            STATUS(api.renderer_process(render, frame, &output, &result), OOA_OK);
+            for (unsigned n = 0; n < 4; ++n) CHECK(fabsf(pcm[2][n] - (chosen ? .0625f : .1875f)) <= 1e-6f);
+            api.renderer_destroy(render);
+            api.frame_release(frame);
+        }
+        api.adm_reader_destroy(reader);
+        free(data.bytes);
+    }
+}
+
 /* Integer PCM with padding bits, offset-binary 8-bit words and IEEE float,
    each read to the exact value its format defines. */
 static void read_format(const char* directory, const char* name, uint32_t format, uint32_t bits, uint32_t valid,
@@ -1007,6 +1075,7 @@ int main(int argc, char** argv) {
     zones_file(argv[1]);
     screen_file(argv[1]);
     diffuse_file(argv[1]);
+    selection_file(argv[1]);
     pcm_formats(argv[1]);
     parents_file(argv[1]);
     ds_gain_file(argv[1]);

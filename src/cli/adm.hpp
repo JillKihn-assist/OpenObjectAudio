@@ -11,6 +11,8 @@ struct AdmRequest {
     std::string command, input, output, target;
     std::optional<std::string> programme; // audioProgrammeID; none selects the reader's default.
     bool overwrite{};
+    // audioObjectIDs presented instead of their complementary groups' defaults.
+    std::vector<std::string> complementary;
 };
 // Whether a RIFF, RF64 or BW64 WAVE file carries ADM metadata: an axml, bxml,
 // sxml or chna chunk. A plain WAVE file has none and stays with the container path.

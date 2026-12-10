@@ -19,7 +19,8 @@ enum class BindingErrorKind {
     contradictory,
     ambiguous,
     unsupported,
-    resource_limit
+    resource_limit,
+    invalid_request // A host selection that the document cannot satisfy.
 };
 
 struct BindingError : std::runtime_error {
@@ -39,6 +40,15 @@ struct PathOccurrence {
     std::string id;
     std::size_t occurrence{}; // Zero-based among references to the same ID from this parent.
     XmlLocation where;        // Origin of this reference (definition for a selected root).
+    std::string alternative;  // An object's alternativeValueSet active on this path, if any.
+};
+
+// A set of mutually exclusive objects (audioComplementaryObjectIDRef) that the
+// presentation reaches: the default object first, then the others in
+// authored order, and the one in effect.
+struct BoundComplementaryGroup {
+    std::vector<std::string> members;
+    std::string chosen;
 };
 
 struct ObjectBound {
@@ -76,6 +86,7 @@ struct BoundPresentation {
     std::optional<std::string> programme;
     // The selected programme's audioProgrammeReferenceScreen.
     std::optional<AdmScreen> reference_screen;
+    std::vector<BoundComplementaryGroup> complementary_groups;
     std::optional<ExactSeconds> declared_duration;
     std::optional<std::uint64_t> declared_frames;
     std::uint64_t readable_frames{};
@@ -87,7 +98,10 @@ struct BoundPresentation {
     std::size_t work{};
 };
 
+// complementary_objects selects one object in each of their complementary
+// groups; the others keep their default.
 BoundPresentation compile_presentation(std::shared_ptr<const ParsedDocument> document, const PcmFormat& pcm,
-                                       std::optional<std::string> programme, const BindingLimits& limits);
+                                       std::optional<std::string> programme, const BindingLimits& limits,
+                                       const std::vector<std::string>& complementary_objects = {});
 
 } // namespace ooa::adm_detail

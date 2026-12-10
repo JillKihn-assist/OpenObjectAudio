@@ -226,7 +226,24 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(adm_programme),
     OOA_FIELD_END(adm_binding),
     OOA_FIELD_END(adm_binding_path),
-    OOA_FIELD_END(adm_direct_speaker))
+    OOA_FIELD_END(adm_direct_speaker),
+    OOA_FIELD_END(iamf_catalogue_create),
+    OOA_FIELD_END(iamf_catalogue_release),
+    OOA_FIELD_END(iamf_catalogue_info),
+    OOA_FIELD_END(iamf_codec),
+    OOA_FIELD_END(iamf_audio_element),
+    OOA_FIELD_END(iamf_presentation),
+    OOA_FIELD_END(iamf_sub_mix),
+    OOA_FIELD_END(iamf_mix_element),
+    OOA_FIELD_END(iamf_mix_layout),
+    OOA_FIELD_END(iamf_mp4_open),
+    OOA_FIELD_END(iamf_mp4_release),
+    OOA_FIELD_END(iamf_mp4_info),
+    OOA_FIELD_END(iamf_mp4_track),
+    OOA_FIELD_END(iamf_mp4_sample),
+    OOA_FIELD_END(iamf_mp4_edit),
+    OOA_FIELD_END(iamf_mp4_locate),
+    OOA_FIELD_END(adm_complementary_group))
 OOA_LAYOUT(ooa_probe_input,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(bytes), OOA_FIELD_END(byte_count),
     OOA_FIELD_END(at_end), OOA_FIELD_END(reserved))
@@ -281,7 +298,11 @@ OOA_LAYOUT(ooa_adm_limits,
     OOA_FIELD_END(max_pcm_bytes_per_read))
 OOA_LAYOUT(ooa_adm_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(programme_id),
-    OOA_FIELD_END(epoch), OOA_FIELD_END(limits))
+    OOA_FIELD_END(epoch), OOA_FIELD_END(limits), OOA_FIELD_END(complementary_objects),
+    OOA_FIELD_END(complementary_object_count), OOA_FIELD_END(complementary_reserved))
+OOA_LAYOUT(ooa_adm_complementary_group_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(members), OOA_FIELD_END(member_count), OOA_FIELD_END(selected))
 OOA_LAYOUT(ooa_adm_diagnostic,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(status), OOA_FIELD_END(stage), OOA_FIELD_END(byte_known),
@@ -296,7 +317,8 @@ OOA_LAYOUT(ooa_adm_metadata_view,
     OOA_FIELD_END(declared_programme_frames), OOA_FIELD_END(programme_count),
     OOA_FIELD_END(element_count), OOA_FIELD_END(profile), OOA_FIELD_END(selected_programme),
     OOA_FIELD_END(axml), OOA_FIELD_END(axml_bytes), OOA_FIELD_END(sample_format),
-    OOA_FIELD_END(valid_bits_per_sample), OOA_FIELD_END(diffuse), OOA_FIELD_END(diffuse_reserved))
+    OOA_FIELD_END(valid_bits_per_sample), OOA_FIELD_END(diffuse), OOA_FIELD_END(diffuse_reserved),
+    OOA_FIELD_END(complementary_group_count))
 OOA_LAYOUT(ooa_adm_programme_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(id), OOA_FIELD_END(name), OOA_FIELD_END(start), OOA_FIELD_END(end))
@@ -309,7 +331,7 @@ OOA_LAYOUT(ooa_adm_binding_view,
     OOA_FIELD_END(chna_row_known), OOA_FIELD_END(chna_row))
 OOA_LAYOUT(ooa_adm_path_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
-    OOA_FIELD_END(id), OOA_FIELD_END(occurrence))
+    OOA_FIELD_END(id), OOA_FIELD_END(occurrence), OOA_FIELD_END(alternative_value_set))
 OOA_LAYOUT(ooa_adm_direct_speaker_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(signal_id), OOA_FIELD_END(azimuth), OOA_FIELD_END(elevation), OOA_FIELD_END(distance),

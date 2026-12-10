@@ -520,6 +520,39 @@ class AdmReaderTests(unittest.TestCase):
         energy = sum(v * v for v in head.planes[0]) + sum(v * v for v in tail.planes[0])
         self.assertGreater(energy, 0.125)
 
+    def test_complementary_choice_and_alternative_values(self):
+        with self.reader("selection.wav") as reader:
+            meta = reader.metadata
+        self.assertEqual(meta.complementary_groups,
+                         (ooa.adm.AdmComplementaryGroup(("AO_1001", "AO_1002"), "AO_1001"),))
+        self.assertEqual([(b.object_path[0][0], b.alternative_value_sets) for b in meta.bindings],
+                         [("AO_1001", (None,)), ("AO_1003", ("AVS_1003_0001",))])
+        with self.reader("selection.wav", complementary_objects=("AO_1002",)) as reader:
+            chosen = reader.metadata
+            frame, = list(reader)
+        self.assertEqual((chosen.complementary_groups[0].selected, chosen.bindings[0].object_path[0][0]),
+                         ("AO_1002", "AO_1002"))
+        for refused in (("AO_1003",), ("AO_1001", "AO_1002")):
+            with self.assertRaises(ooa.Error) as failure:
+                self.reader("selection.wav", complementary_objects=refused)
+            self.assertEqual(failure.exception.status_name, "invalid_argument")
+        if not self.library.capabilities()["scene_render"]:
+            return
+        # French dialogue (0.125) and the music (-0.125) at its alternative half gain on the centre.
+        with self.library.renderer("5.1", sample_rate=48000) as renderer:
+            self.assertAlmostEqual(renderer.process(frame).planes[2][0], 0.0625, places=6)
+
+    def test_complementary_selection_requires_negotiated_entry(self):
+        self.library._calls.pop("adm_complementary_group")
+        with self.reader("common-stereo.wav") as reader:
+            self.assertEqual(reader.read().sample_count, 4)
+        source = io.BytesIO((adm_fixtures / "selection.wav").read_bytes())
+        with patch.object(source, "read", wraps=source.read) as read, self.assertRaises(ooa.Error) as failure:
+            self.library.adm_reader(source, complementary_objects=("AO_1002",))
+        read.assert_not_called()
+        self.assertEqual((failure.exception.operation, failure.exception.status_name),
+                         ("adm_complementary_group", "abi_mismatch"))
+
     def test_float_and_narrow_integer_pcm(self):
         with self.reader("float32.wav") as reader:
             meta = reader.metadata
