@@ -31,6 +31,35 @@ IamfAnimation animation(std::uint32_t value) {
                                             : IamfAnimation::step;
 }
 
+// The loudspeakers of IAMF loudspeaker_layout codes 0 to 8 (IAMF section
+// 3.6.1) in the order libiamf delivers them, which is liboar's input channel
+// order (L, R, C, LFE, surrounds, then the top layer). 5.1's Ls/Rs are the
+// surround pair of BS.2051 system B; 7.1's Lss/Rss and Lrs/Rrs the side and
+// rear pairs of system I; Ltr/Rtr (5.1.4) and Ltb/Rtb (7.1.4) the top rear
+// pairs of systems D and J. Binaural (9) and the expanded layouts (15) are
+// not named beds here.
+std::optional<std::vector<SpeakerRole>> bed_roles(std::uint32_t code) {
+    using enum SpeakerRole;
+    const std::vector<SpeakerRole> five{front_left, front_right, centre, lfe, surround_left, surround_right};
+    const std::vector<SpeakerRole> seven{front_left, front_right, centre, lfe, side_left, side_right, rear_left, rear_right};
+    const auto with = [](std::vector<SpeakerRole> base, std::initializer_list<SpeakerRole> more) {
+        base.insert(base.end(), more);
+        return base;
+    };
+    switch (code) {
+    case 0: return std::vector{centre};
+    case 1: return std::vector{front_left, front_right};
+    case 2: return five;
+    case 3: return with(five, {top_front_left, top_front_right});
+    case 4: return with(five, {top_front_left, top_front_right, top_rear_left, top_rear_right});
+    case 5: return seven;
+    case 6: return with(seven, {top_front_left, top_front_right});
+    case 7: return with(seven, {top_front_left, top_front_right, top_rear_left, top_rear_right});
+    case 8: return std::vector{front_left, front_right, centre, lfe, top_front_left, top_front_right};
+    default: return std::nullopt;
+    }
+}
+
 IamfParameterType parameter_type(std::uint32_t type) {
     if (type == 0) return IamfParameterType::mix_gain;
     if (type == 3 || type == 6) return IamfParameterType::polar;
@@ -369,15 +398,17 @@ struct IamfReader::State {
             if (info.type == IamfElementType::scene_based)
                 return refuse("scene-based elements have no scene-model type", info.id);
             if (info.type == IamfElementType::channel_based) {
-                if (!gains.empty()) return refuse("gain on a channel element", info.id);
+                const auto roles = info.loudspeaker_layout ? bed_roles(*info.loudspeaker_layout) : std::nullopt;
+                if (!roles)
+                    return refuse("channel layout " +
+                                      (info.loudspeaker_layout ? std::to_string(*info.loudspeaker_layout) : "unknown") +
+                                      " has no named loudspeakers in the scene model",
+                                  info.id);
+                if (roles->size() != e.planes.size()) return refuse("channel count differs from the layout", info.id);
                 DirectSpeakers bed;
-                if (info.loudspeaker_layout == 0 && e.planes.size() == 1)
-                    bed.layout = {Speaker{SpeakerRole::centre}};
-                else if (info.loudspeaker_layout == 1 && e.planes.size() == 2)
-                    bed.layout = {Speaker{SpeakerRole::front_left}, Speaker{SpeakerRole::front_right}};
-                else
-                    return refuse("channel layouts other than mono and stereo", info.id);
+                for (const auto role : *roles) bed.layout.push_back(Speaker{role});
                 for (const auto& plane : e.planes) bed.signals.push_back(plane.id);
+                bed.iamf_gains = std::move(gains);
                 data.elements.push_back({iamf_element_id(info.id, 0), std::move(bed)});
                 continue;
             }

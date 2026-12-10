@@ -255,7 +255,7 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
     if (!input.signal_count || !input.signal_ids)
         return OOA_INVALID_ARGUMENT;
     SceneElement el{ElementId(input.element_id)};
-    if (input.kind != OOA_OBJECT && input.iamf_gains.count)
+    if (input.kind != OOA_OBJECT && input.kind != OOA_DIRECT_SPEAKERS && input.iamf_gains.count)
         return OOA_INVALID_ARGUMENT;
     if (input.kind == OOA_DIRECT_SPEAKERS) {
         if (input.signal_count != input.speakers.count || input.motions.count || input.surround_side_pair > 1)
@@ -267,6 +267,8 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
         for (uint32_t i = 0; i < input.signal_count; ++i)
             bed.signals.push_back(SignalId(input.signal_ids[i]));
         bed.surround_reference = SurroundReference(input.surround_side_pair);
+        if (auto st = iamf_gains(input.iamf_gains, bed.iamf_gains); st != OOA_OK)
+            return st;
         el.content = std::move(bed);
     } else if (input.kind == OOA_OBJECT) {
         if (input.signal_count != 1 || !input.motions.count || input.speakers.count || input.surround_side_pair)
@@ -374,8 +376,17 @@ void scene_views(ooa_frame& f) {
     for (const auto& el : f.scene->data().elements) {
         auto& out = f.elements.emplace_back();
         out.view.element_id = uint64_t(el.id);
+        const auto gains = [&](const std::vector<IamfGainTrack>& tracks) {
+            for (const auto& track : tracks) {
+                auto& subblocks = out.gain_subblocks.emplace_back();
+                for (const auto& s : track)
+                    subblocks.push_back({sizeof(ooa_iamf_gain_subblock), 0, s.begin_sample, s.end_sample,
+                                         curve_view(s.gain_db)});
+            }
+        };
         if (auto* bed = std::get_if<DirectSpeakers>(&el.content)) {
             out.view.kind = OOA_DIRECT_SPEAKERS;
+            gains(bed->iamf_gains);
             out.view.surround_side_pair = bed->surround_reference == SurroundReference::side_pair;
             for (auto id : bed->signals)
                 out.signals.push_back(uint64_t(id));
@@ -390,12 +401,7 @@ void scene_views(ooa_frame& f) {
             const auto& obj = std::get<MonoObject>(el.content);
             out.view.kind = OOA_OBJECT;
             out.signals.push_back(uint64_t(obj.signal));
-            for (const auto& track : obj.iamf_gains) {
-                auto& subblocks = out.gain_subblocks.emplace_back();
-                for (const auto& s : track)
-                    subblocks.push_back({sizeof(ooa_iamf_gain_subblock), 0, s.begin_sample, s.end_sample,
-                                         curve_view(s.gain_db)});
-            }
+            gains(obj.iamf_gains);
             const auto add = [&](const ObjectMotion& m, uint32_t activation) {
                 auto& host_update = f.updates.emplace_back();
                 auto& update = host_update.view;

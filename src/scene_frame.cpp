@@ -255,6 +255,9 @@ FrameError validate_frame(const SceneFrameData& data) {
         } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
             if (bed->signals.size() != bed->layout.size() || !valid_bed_layout(*bed))
                 return FrameError::invalid_bed;
+            for (const auto& track : bed->iamf_gains)
+                if (!valid(track, info.start_sample, info.start_sample + info.sample_count))
+                    return FrameError::invalid_bed;
             for (auto id : bed->signals)
                 if (!signals.contains(id)) return FrameError::unknown_signal;
         } else {

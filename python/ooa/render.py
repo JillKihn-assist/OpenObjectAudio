@@ -225,19 +225,6 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                     m.iamf_position = C.pointer(position)
             keep.append(motions)
             desc.motions = Array(C.cast(motions, P), len(updates), C.sizeof(Motion))
-            if element.iamf_gains:
-                tracks = (IamfGainTrackStruct * len(element.iamf_gains))()
-                for t, gain in enumerate(element.iamf_gains):
-                    subblocks = (IamfGainSubblockStruct * len(gain))()
-                    for n, b in enumerate(gain):
-                        subblocks[n] = IamfGainSubblockStruct(C.sizeof(IamfGainSubblockStruct), 0, b.begin_sample,
-                                                              b.end_sample, _iamf_curve_struct(b.gain_db))
-                    keep.append(subblocks)
-                    tracks[t] = IamfGainTrackStruct(C.sizeof(IamfGainTrackStruct), 0,
-                                                    Array(C.cast(subblocks, P), len(gain),
-                                                          C.sizeof(IamfGainSubblockStruct)))
-                keep.append(tracks)
-                desc.iamf_gains = Array(C.cast(tracks, P), len(element.iamf_gains), C.sizeof(IamfGainTrackStruct))
         else:
             d = element.adm_direct_speaker
             labels = (C.c_char_p * max(len(d.labels), 1))(*[label.encode() for label in d.labels])
@@ -262,6 +249,18 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
             spec.screen_edge_horizontal, spec.screen_edge_vertical = (EDGES.index(e) for e in d.screen_edge_lock)
             keep.extend((labels, spec))
             desc.adm_direct_speaker = C.pointer(spec)
+        if element.iamf_gains:  # Objects and beds.
+            tracks = (IamfGainTrackStruct * len(element.iamf_gains))()
+            for t, gain in enumerate(element.iamf_gains):
+                subblocks = (IamfGainSubblockStruct * len(gain))()
+                for n, b in enumerate(gain):
+                    subblocks[n] = IamfGainSubblockStruct(C.sizeof(IamfGainSubblockStruct), 0, b.begin_sample,
+                                                          b.end_sample, _iamf_curve_struct(b.gain_db))
+                keep.append(subblocks)
+                tracks[t] = IamfGainTrackStruct(C.sizeof(IamfGainTrackStruct), 0,
+                                                Array(C.cast(subblocks, P), len(gain), C.sizeof(IamfGainSubblockStruct)))
+            keep.append(tracks)
+            desc.iamf_gains = Array(C.cast(tracks, P), len(element.iamf_gains), C.sizeof(IamfGainTrackStruct))
         elements[i] = desc
     desc = sized(FrameDesc)
     desc.epoch, desc.sample_rate, desc.sample_count, desc.start_sample = (frame.epoch, frame.sample_rate,
