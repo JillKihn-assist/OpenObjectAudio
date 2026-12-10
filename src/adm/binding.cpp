@@ -283,7 +283,8 @@ class Compiler {
             throw BindingError(Kind::invalid, path, where, "physical track outside PCM channels");
         auto uid = doc.definitions->lookup(adm::parseAudioTrackUidId(ref.id));
         if ((uid->has<adm::SampleRate>() && uid->get<adm::SampleRate>().get() != result.source.sample_rate) ||
-            (uid->has<adm::BitDepth>() && uid->get<adm::BitDepth>().get() != result.source.bits_per_sample))
+            (uid->has<adm::BitDepth>() && uid->get<adm::BitDepth>().get() != result.source.bits_per_sample &&
+             uid->get<adm::BitDepth>().get() != result.source.signal_bits()))
             throw BindingError(Kind::invalid, path, where, "UID sample rate or bit depth differs from PCM");
         preflight(ref.id, path);
         const auto pack = uid->getReference<adm::AudioPackFormat>();

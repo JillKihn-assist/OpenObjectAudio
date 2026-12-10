@@ -284,7 +284,8 @@ OOA_LAYOUT(ooa_adm_metadata_view,
     OOA_FIELD_END(explicit_version), OOA_FIELD_END(source_frames), OOA_FIELD_END(readable_frames),
     OOA_FIELD_END(declared_programme_frames), OOA_FIELD_END(programme_count),
     OOA_FIELD_END(element_count), OOA_FIELD_END(profile), OOA_FIELD_END(selected_programme),
-    OOA_FIELD_END(axml), OOA_FIELD_END(axml_bytes))
+    OOA_FIELD_END(axml), OOA_FIELD_END(axml_bytes), OOA_FIELD_END(sample_format),
+    OOA_FIELD_END(valid_bits_per_sample))
 OOA_LAYOUT(ooa_adm_programme_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(id), OOA_FIELD_END(name), OOA_FIELD_END(start), OOA_FIELD_END(end))

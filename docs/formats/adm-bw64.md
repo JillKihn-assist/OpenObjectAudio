@@ -7,7 +7,7 @@
 | 内容 | 已实现范围 |
 | --- | --- |
 | 容器 | BW64、RF64、RIFF/WAVE；声明范围、ds64 替代尺寸、奇数补齐、尾置元数据及 64 位定位 |
-| PCM | 小端有符号 16、24、32 位整数；WAVEFORMATEXTENSIBLE 的完整 PCM GUID、与字宽相等的有效位，以及合法扩展尾 |
+| PCM | 小端有符号 16、24、32 位整数与无符号 8 位整数，WAVEFORMATEXTENSIBLE 中有效位可少于字宽；IEEE float 32、64 位（WAVE_FORMAT_IEEE_FLOAT 或 EXTENSIBLE 浮点子格式，有效位等于字宽）；完整 KSDATAFORMAT GUID 与合法扩展尾 |
 | 元数据 | AXML 与 CHNA；无 AXML 时可由 CHNA 和固定 common definitions 唯一建立的场景 |
 | XML | 明确的 EBUCore、ituADM 与裸 audioFormatExtended 入口；命名空间与有效字段按所在路径解释，原始 AXML 字节完整保留 |
 | 轨道关联 | UID → AC，以及 UID → AT → AS → AC；实际 PCM 轨号来自 CHNA；允许跨 UID 复用物理轨 |
@@ -19,7 +19,7 @@ AXML 按声明的 BS.2076 版本解释已实现字段，省略版本按第 0 版
 
 打开文件时按字段的所有者、所在位置和声明版本检查 AXML。出现在较早版本的上述字段，即使取中性值，也会产生带来源位置的 XML 错误。对版本合法的处理字段，按所选节目判断能否渲染。CHNA 补入的直接 AC 关联在选中轨道时检查 AXML 版本；只有 CHNA 的输入按容器规则分配。[BS.2088-2](https://www.itu.int/rec/R-REC-BS.2088-2-202511-I/en)
 
-PCM 转换采用二次幂归一化。16/24 位整数可以精确表示为 float，32 位整数的低位按 float 精度舍入。20 位、不同有效位宽、IEEE float 和压缩 PCM 载体留待独立适配。
+PCM 转换采用二次幂归一化。8/16/24 位整数可以精确表示为 float，32 位整数的低位按 float 精度舍入。8 位字为以 128 为零点的偏移二进制。有效位少于字宽时，样本在字内高位对齐，低位填充位不携带信号，读取时清零后按字宽换算，因此 20 位样本以 2^−19 为步长。IEEE float 样本保持原值，可以超出满幅；64 位样本舍入为 float。含无穷大或 NaN 的样本在读取时返回 `corrupt`，逻辑位置不变。元数据给出容器字宽、`sample_format`（整数或浮点）与有效位；`audioTrackUID` 的 `bitDepth` 可以等于字宽或有效位。字宽 20 位、压缩 PCM 载体及浮点的非满字有效位仍返回 `unsupported`。
 
 输入需要可定位的流。普通合法 WAV 缺少所需 ADM 关联时返回 `unsupported`；显式空 AXML 返回 XML `invalid_data`。无 AXML 且存在尚未解释的 bxml/sxml 时，返回未支持的元数据载体。有效 AXML 可与独立的其他 XML 区块共存。
 

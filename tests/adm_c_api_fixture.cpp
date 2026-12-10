@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -31,20 +32,29 @@ std::string row(unsigned track, std::string_view uid, std::string_view channel, 
 
 constexpr std::array<std::int16_t, 8> stereo{8192, -16384, 4096, -8192, -8192, 16384, -4096, 8192};
 
-void write_bw64(const std::filesystem::path& path, std::string_view rows, std::string_view xml = {},
-                unsigned channels = 2, std::span<const std::int16_t> words = stereo) {
+// A fmt chunk payload; an extensible one carries valid bits and the
+// PCM (1) or IEEE float (3) subformat with the shared KSDATAFORMAT GUID tail.
+std::string format(unsigned tag, unsigned channels, unsigned bits, unsigned valid = 0, unsigned subformat = 1) {
     constexpr unsigned sample_rate = 48000;
-    constexpr unsigned sample_bytes = 2;
-
-    std::string pcm;
-    for (const auto word : words) put(pcm, static_cast<std::uint16_t>(word), sample_bytes);
     std::string fmt;
-    put(fmt, 1, 2);
+    put(fmt, tag, 2);
     put(fmt, channels, 2);
     put(fmt, sample_rate, 4);
-    put(fmt, sample_rate * channels * sample_bytes, 4);
-    put(fmt, channels * sample_bytes, 2);
-    put(fmt, 8 * sample_bytes, 2);
+    put(fmt, sample_rate * channels * bits / 8, 4);
+    put(fmt, channels * bits / 8, 2);
+    put(fmt, bits, 2);
+    if (tag == 0xfffe) {
+        put(fmt, 22, 2);
+        put(fmt, valid, 2);
+        put(fmt, 0, 4); // No channel mask.
+        put(fmt, subformat, 2);
+        fmt.append("\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71", 14);
+    }
+    return fmt;
+}
+
+void write_container(const std::filesystem::path& path, std::string_view rows, std::string_view xml,
+                     unsigned channels, const std::string& fmt, const std::string& pcm, std::uint64_t frames) {
     std::string chna;
     put(chna, channels, 2);
     put(chna, channels, 2);
@@ -60,7 +70,7 @@ void write_bw64(const std::filesystem::path& path, std::string_view rows, std::s
     std::string ds64;
     put(ds64, 4 + 36 + contents.size(), 8); // WAVE signature, ds64 chunk and remaining chunks.
     put(ds64, pcm.size(), 8);
-    put(ds64, words.size() / channels, 8);
+    put(ds64, frames, 8);
     put(ds64, 0, 4);
 
     std::string file("BW64");
@@ -70,6 +80,42 @@ void write_bw64(const std::filesystem::path& path, std::string_view rows, std::s
     output.exceptions(std::ios::failbit | std::ios::badbit);
     output.write(file.data(), static_cast<std::streamsize>(file.size()));
     output.close();
+}
+
+void write_bw64(const std::filesystem::path& path, std::string_view rows, std::string_view xml = {},
+                unsigned channels = 2, std::span<const std::int16_t> words = stereo) {
+    std::string pcm;
+    for (const auto word : words) put(pcm, static_cast<std::uint16_t>(word), 2);
+    write_container(path, rows, xml, channels, format(1, channels, 16), pcm, words.size() / channels);
+}
+
+// The common stereo pack in other sample formats, four frames each.
+void write_pcm_formats(const std::filesystem::path& dir) {
+    const auto rows = row(1, "ATU_00000001", "AC_00010001", "AP_00010002") +
+                      row(2, "ATU_00000002", "AC_00010002", "AP_00010002");
+    const auto words = [](std::initializer_list<std::uint64_t> values, unsigned bytes) {
+        std::string pcm;
+        for (const auto v : values) put(pcm, v, bytes);
+        return pcm;
+    };
+    const auto f32 = [](float v) { return std::bit_cast<std::uint32_t>(v); };
+    const auto f64 = [](double v) { return std::bit_cast<std::uint64_t>(v); };
+    // IEEE float keeps values beyond full scale.
+    write_container(dir / "float32.wav", rows, {}, 2, format(3, 2, 32),
+                    words({f32(.5f), f32(-.25f), f32(1.5f), f32(-1.0f), f32(1e-30f), f32(.125f), f32(-2.0f), f32(0)}, 4),
+                    4);
+    write_container(dir / "float64.wav", rows, {}, 2, format(0xfffe, 2, 64, 64, 3),
+                    words({f64(.1), f64(-.1), f64(.75), f64(-.75), f64(1e-3), f64(3), f64(-1), f64(1)}, 8), 4);
+    // 20 signal bits in 24-bit words: the low four padding bits are set here and must be ignored.
+    write_container(dir / "pcm20in24.wav", rows, {}, 2, format(0xfffe, 2, 24, 20),
+                    words({0x7fffff, 0x80000f, 0x400008, 0xc00001, 0x00000f, 0xfffff0, 0x000010, 0xffffff}, 3), 4);
+    // 8-bit words are offset binary around 128.
+    write_container(dir / "pcm8.wav", rows, {}, 2, format(1, 2, 8),
+                    words({0x80, 0xff, 0x00, 0xc0, 0x40, 0x81, 0x7f, 0x80}, 1), 4);
+    write_container(dir / "float-nan.wav", rows, {}, 2, format(3, 2, 32),
+                    words({f32(.5f), f32(.5f), f32(.5f), f32(.5f), f32(.5f), 0x7fc00000, f32(.5f), f32(.5f)}, 4), 4);
+    write_container(dir / "float-narrow.wav", rows, {}, 2, format(0xfffe, 2, 32, 24, 3),
+                    words({0, 0, 0, 0, 0, 0, 0, 0}, 4), 4);
 }
 
 // XML order differs from programme ID order. Two object-path occurrences
@@ -313,6 +359,7 @@ int main(int argc, char** argv) {
         write_bw64(dir / "channel-lock.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), channel_lock, 1,
                    mono);
         write_bw64(dir / "divergence.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), divergence, 1, mono);
+        write_pcm_formats(dir);
         write_bw64(dir / "zones.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), zones, 1, mono);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

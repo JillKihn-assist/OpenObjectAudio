@@ -46,7 +46,7 @@ class MetadataView(C.Structure):
         ("explicit_version_known", U32), ("explicit_version", U32), ("source_frames", U64),
         ("readable_frames", U64), ("declared_programme_frames", U64), ("programme_count", U64),
         ("element_count", U64), ("profile", C.c_char_p), ("selected_programme", C.c_char_p), ("axml", P),
-        ("axml_bytes", U64)]
+        ("axml_bytes", U64), ("sample_format", U32), ("valid_bits_per_sample", U32)]
 
 
 class ProgrammeView(C.Structure):
@@ -111,6 +111,8 @@ class AdmMetadata:
     selected_programme: Optional[str]  # None when the reader presents the root objects.
     bindings: Tuple[AdmBinding, ...]
     axml: bytes = field(repr=False)
+    sample_format: str = "integer"  # "integer" PCM or IEEE "float"; bits_per_sample is the container word.
+    valid_bits_per_sample: int = 0  # Bits carrying signal.
 
 
 def _diagnostic(d: DiagnosticStruct) -> dict:
@@ -333,4 +335,5 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
     return AdmMetadata(_text(v.profile), v.sample_rate, v.channels, v.bits_per_sample,
                        v.explicit_version if v.explicit_version_known else None, v.source_frames,
                        v.declared_programme_frames if v.declared_programme_frames_known else None,
-                       v.readable_frames, tuple(programmes), _text(v.selected_programme), tuple(bindings), axml)
+                       v.readable_frames, tuple(programmes), _text(v.selected_programme), tuple(bindings), axml,
+                       "float" if v.sample_format == 1 else "integer", v.valid_bits_per_sample or v.bits_per_sample)

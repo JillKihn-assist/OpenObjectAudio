@@ -2001,6 +2001,19 @@ class AdmFileTests(unittest.TestCase):
         self.run_cli("render", self.work / "zones.wav", "--target", "5.1", "-o", output)
         self.assertEqual([p[0] for p in wave_planes(output)], [0, 0, 0.25, 0, 0, 0])
 
+    def test_float_pcm_is_reported_and_read(self):
+        source = self.rows("inspect", self.work / "float64.wav")[0]
+        self.assertEqual((source["sample_format"], source["bits_per_sample"], source["valid_bits_per_sample"]),
+                         ("float", 64, 64))
+        narrow = self.rows("inspect", self.work / "pcm20in24.wav")[0]
+        self.assertEqual((narrow["sample_format"], narrow["bits_per_sample"], narrow["valid_bits_per_sample"]),
+                         ("integer", 24, 20))
+        self.require_renderer()
+        output = self.work / "float64-20.wav"
+        self.run_cli("render", self.work / "float64.wav", "--target", "2.0", "-o", output)
+        left, right = wave_planes(output)
+        self.assertEqual(right[1:], [-0.75, 3.0, 1.0])  # Beyond full scale is kept.
+
     def test_failures_report_the_adm_diagnostic_and_leave_no_output(self):
         output = self.work / "refused.wav"
         missing = self.run_cli("inspect", self.work / "programmes.wav", "--programme", "APR_10AA", "-o", output, code=1)

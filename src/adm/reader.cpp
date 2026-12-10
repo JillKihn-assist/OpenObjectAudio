@@ -186,6 +186,8 @@ std::shared_ptr<const AdmMetadata> make_metadata(const BoundPresentation& bound)
     metadata->sample_rate = bound.source.sample_rate;
     metadata->channels = bound.source.channels;
     metadata->bits_per_sample = bound.source.bits_per_sample;
+    metadata->floating_point = bound.source.floating_point;
+    metadata->valid_bits_per_sample = bound.source.signal_bits();
     metadata->source_frames = bound.source.frame_count;
     metadata->readable_frames = bound.readable_frames;
     metadata->declared_programme_frames = bound.declared_frames;

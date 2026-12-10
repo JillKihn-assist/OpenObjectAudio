@@ -240,6 +240,8 @@ ooa_status OOA_CALL adm_metadata_info(const ooa_adm_metadata* metadata, ooa_adm_
     v.sample_rate = m.sample_rate;
     v.channels = m.channels;
     v.bits_per_sample = m.bits_per_sample;
+    v.sample_format = m.floating_point ? OOA_PCM_FLOAT : OOA_PCM_INTEGER;
+    v.valid_bits_per_sample = m.valid_bits_per_sample;
     v.declared_programme_frames_known = m.declared_programme_frames.has_value();
     v.explicit_version_known = m.explicit_version.has_value();
     v.explicit_version = m.explicit_version.value_or(0);

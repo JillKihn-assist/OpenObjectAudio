@@ -167,6 +167,8 @@ object input_row(const ooa_adm_metadata_view &v, const AdmRequest &request, cons
             {"sample_rate", v.sample_rate},
             {"channels", v.channels},
             {"bits_per_sample", v.bits_per_sample},
+            {"sample_format", v.sample_format == OOA_PCM_FLOAT ? "float" : "integer"},
+            {"valid_bits_per_sample", v.valid_bits_per_sample},
             {"adm_version", known(v.explicit_version_known, v.explicit_version)},
             {"source_frames", v.source_frames},
             {"declared_programme_frames", known(v.declared_programme_frames_known, v.declared_programme_frames)},

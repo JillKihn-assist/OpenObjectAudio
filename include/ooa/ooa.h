@@ -722,6 +722,10 @@ typedef struct {
     uint64_t message_bytes;  /* Full UTF-8 message length excluding NUL. */
     char message[256];       /* Always NUL terminated when written. */
 } ooa_adm_diagnostic;
+enum { OOA_PCM_INTEGER, OOA_PCM_FLOAT };
+/* bits_per_sample is the container word. ABI 1.5 appends sample_format
+   (OOA_PCM_INTEGER or OOA_PCM_FLOAT) and the bits carrying signal, which an
+   integer word may pad below. */
 typedef struct {
     OOA_OUT_HEADER;
     uint32_t sample_rate, channels, bits_per_sample, declared_programme_frames_known, explicit_version_known, explicit_version;
@@ -729,6 +733,7 @@ typedef struct {
     const char *profile, *selected_programme;
     const uint8_t* axml;
     uint64_t axml_bytes;
+    uint32_t sample_format, valid_bits_per_sample;
 } ooa_adm_metadata_view;
 typedef struct {
     OOA_OUT_HEADER;

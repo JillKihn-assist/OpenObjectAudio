@@ -6,9 +6,9 @@
   "archive_url": "https://codeload.github.com/ebu/libbw64/tar.gz/d3dae5c74deada286994c8a4c2a03edd82d65589",
   "archive_sha256": "ecd233219c3ade2f55b1ccb7eb28f08c21bd896476b0208b8e4ed7d8fb6a7e89",
   "archive_root": "libbw64-d3dae5c74deada286994c8a4c2a03edd82d65589",
-  "build_variant": "ooa-bounded-reader-v1",
+  "build_variant": "ooa-bounded-reader-v2",
   "patches_sha256": {
-    "bounded-reader.patch": "0c6432121552902000595ba267fe2bf27ce6686616971c23f9384fe72737cff8"
+    "bounded-reader.patch": "edc40a49e9c6fdf30765a7ffaa32d83069e4ee43a59250b50a5b9aca2078a0f8"
   },
   "license": "Apache-2.0",
   "license_files": [

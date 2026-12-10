@@ -717,6 +717,64 @@ static void zones_file(const char* directory) {
     api.frame_release(frame);
 }
 
+/* Integer PCM with padding bits, offset-binary 8-bit words and IEEE float,
+   each read to the exact value its format defines. */
+static void read_format(const char* directory, const char* name, uint32_t format, uint32_t bits, uint32_t valid,
+                        const float left[4], const float right[4]) {
+    source data = load(directory, name);
+    const ooa_adm_input input = input_for(&data);
+    ooa_adm_reader* reader = NULL;
+    STATUS(api.adm_reader_open(&input, NULL, &reader, NULL), OOA_OK);
+    ooa_adm_metadata* metadata = NULL;
+    STATUS(api.adm_reader_metadata(reader, &metadata), OOA_OK);
+    ooa_adm_metadata_view view = INIT(ooa_adm_metadata_view);
+    STATUS(api.adm_metadata_info(metadata, &view), OOA_OK);
+    CHECK(view.sample_format == format && view.bits_per_sample == bits && view.valid_bits_per_sample == valid &&
+          view.readable_frames == 4);
+    api.adm_metadata_release(metadata);
+    ooa_frame* frame = NULL;
+    STATUS(api.adm_reader_read(reader, 4, &frame, NULL), OOA_OK);
+    check_signal(frame, 0, 1, left, 4);
+    check_signal(frame, 1, 2, right, 4);
+    api.frame_release(frame);
+    api.adm_reader_destroy(reader);
+    free(data.bytes);
+}
+
+static void pcm_formats(const char* directory) {
+    const float l32[4] = {.5f, 1.5f, 1e-30f, -2}, r32[4] = {-.25f, -1, .125f, 0};
+    read_format(directory, "float32.wav", OOA_PCM_FLOAT, 32, 32, l32, r32);
+    const float l64[4] = {(float).1, .75f, (float)1e-3, -1}, r64[4] = {(float)-.1, -.75f, 3, 1};
+    read_format(directory, "float64.wav", OOA_PCM_FLOAT, 64, 64, l64, r64);
+    const float step = 1.0f / 8388608; /* One 24-bit step; 20-bit signal moves in 16 of them. */
+    const float l20[4] = {8388592 * step, .5f, 0, 16 * step}, r20[4] = {-1, -.5f, -16 * step, -16 * step};
+    read_format(directory, "pcm20in24.wav", OOA_PCM_INTEGER, 24, 20, l20, r20);
+    const float l8[4] = {0, -1, -.5f, -1.0f / 128}, r8[4] = {127.0f / 128, .5f, 1.0f / 128, 0};
+    read_format(directory, "pcm8.wav", OOA_PCM_INTEGER, 8, 8, l8, r8);
+
+    /* A NaN in frame 2 fails that read and keeps the position; earlier frames read. */
+    source data = load(directory, "float-nan.wav");
+    const ooa_adm_input input = input_for(&data);
+    ooa_adm_reader* reader = NULL;
+    ooa_frame* frame = NULL;
+    ooa_adm_diagnostic diagnostic = INIT(ooa_adm_diagnostic);
+    STATUS(api.adm_reader_open(&input, NULL, &reader, NULL), OOA_OK);
+    STATUS(api.adm_reader_read(reader, 2, &frame, NULL), OOA_OK);
+    api.frame_release(frame);
+    frame = NULL;
+    STATUS(api.adm_reader_read(reader, 2, &frame, &diagnostic), OOA_CORRUPT);
+    CHECK(!frame && position(reader) == 2 && strstr(diagnostic.message, "non-finite"));
+    api.adm_reader_destroy(reader);
+    free(data.bytes);
+
+    /* IEEE float whose valid bits do not fill the word has no defined decoding. */
+    data = load(directory, "float-narrow.wav");
+    const ooa_adm_input narrow = input_for(&data);
+    STATUS(api.adm_reader_open(&narrow, NULL, &reader, &diagnostic), OOA_UNSUPPORTED);
+    CHECK(!reader && diagnostic.stage == OOA_ADM_STAGE_CONTAINER);
+    free(data.bytes);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 || (argc == 3 && strcmp(argv[2], "--disabled") == 0));
     STATUS(ooa_get_api(OOA_ABI_MAJOR, 4, sizeof(api), &api), OOA_OK);
@@ -752,5 +810,6 @@ int main(int argc, char** argv) {
     channel_lock_file(argv[1]);
     divergence_file(argv[1]);
     zones_file(argv[1]);
+    pcm_formats(argv[1]);
     return 0;
 }
