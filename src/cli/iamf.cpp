@@ -79,9 +79,8 @@ const char *name(IamfMp4Status status) {
     return names[static_cast<int>(status)];
 }
 
-// Where the descriptor bytes of an IA sequence lie in its file: the 'iacb'
-// configOBUs of an MP4 track, which the track's first sample follows in the
-// sequence, or the start of a raw file.
+// Map the initial IA sequence to the file: its 'iacb' configOBUs followed
+// by the track's first sample in MP4, or the start of a raw file.
 struct DescriptorPlacement {
     bool mp4{};
     std::uint64_t offset{}, size{}, first_sample{};
@@ -90,9 +89,12 @@ struct DescriptorPlacement {
         return at < size ? offset + at : first_sample + (at - size);
     }
 };
-DescriptorPlacement placement_of(const IamfMp4Track &track) {
-    const auto end = track.descriptors_offset + track.descriptors.size();
-    return {true, track.descriptors_offset, track.descriptors.size(),
+std::uint32_t initial_entry_index(const IamfMp4Track &track) {
+    return track.samples.empty() ? 0 : track.samples.front().entry;
+}
+DescriptorPlacement placement_of(const IamfMp4Track &track, const IamfMp4SampleEntry &entry) {
+    const auto end = entry.descriptors_offset + entry.descriptors.size();
+    return {true, entry.descriptors_offset, entry.descriptors.size(),
             track.samples.empty() ? end : track.samples.front().offset};
 }
 
@@ -131,6 +133,7 @@ class Input {
                                                 available);
         }
         track_ = std::move(*it);
+        entry_ = initial_entry_index(*track_);
     }
 
     // Starts the next IA sequence; false after the last.
@@ -139,7 +142,7 @@ class Input {
         if (!track_) return true;
         const auto &samples = track_->samples;
         run_first_ = next_ = run_end_;
-        entry_ = samples.empty() ? 0 : samples[run_first_].entry;
+        if (!samples.empty()) entry_ = samples[run_first_].entry;
         while (run_end_ < samples.size() && samples[run_end_].entry == entry_) ++run_end_;
         descriptors_sent_ = false;
         starts_.clear();
@@ -180,7 +183,9 @@ class Input {
     }
 
     const IamfMp4Track *track() const { return track_ ? &*track_ : nullptr; }
-    DescriptorPlacement descriptor_placement() const { return track_ ? placement_of(*track_) : DescriptorPlacement{}; }
+    DescriptorPlacement initial_descriptor_placement() const {
+        return track_ ? placement_of(*track_, track_->entries[initial_entry_index(*track_)]) : DescriptorPlacement{};
+    }
     unsigned stream() const { return track_ ? track_->index : 0; }
     std::uint32_t movie_timescale() const { return movie_timescale_; }
 
@@ -240,6 +245,10 @@ struct Catalogue {
         if (reason) reason->byte_offset = placement.file_offset(reason->byte_offset);
         return reason;
     }
+    IamfDiagnostic missing_presentation() const {
+        return {IamfStage::obu, IamfStatus::invalid_data, placement.file_offset(descriptors.descriptor_bytes),
+                {}, 0, "no mix presentation"};
+    }
 };
 
 // The catalogue of an IA sequence's leading bytes; the descriptor diagnostic
@@ -270,7 +279,7 @@ Catalogue describe(const fs::path &path, std::optional<unsigned> stream, const c
         bytes.insert(bytes.end(), chunk.begin(), chunk.end());
         const auto status = describe_iamf(bytes, !more, descriptors, d);
         if (status == IamfStatus::need_input) continue;
-        auto result = catalogue_of(std::move(bytes), !more, source.descriptor_placement());
+        auto result = catalogue_of(std::move(bytes), !more, source.initial_descriptor_placement());
         if (auto *refused = std::get_if<IamfDiagnostic>(&result)) fail(*refused, operation);
         return std::get<Catalogue>(std::move(result));
     }
@@ -508,8 +517,7 @@ class Render {
 
 std::uint32_t select(const IamfRequest &request, const Catalogue &catalogue, const char *operation) {
     const auto &d = catalogue.descriptors;
-    if (d.presentations.empty())
-        fail({IamfStage::obu, IamfStatus::invalid_data, d.descriptor_bytes, {}, 0, "no mix presentation"}, operation);
+    if (d.presentations.empty()) fail(catalogue.missing_presentation(), operation);
     // Without a choice, the first mix presentation in the stream.
     const auto id = request.presentation.value_or(d.presentations.front().id);
     if (auto reason = catalogue.refusal(id)) {
@@ -550,10 +558,7 @@ object iamf_track_row(unsigned stream, const std::variant<Catalogue, IamfDiagnos
         if (!supported && !d.presentations.empty())
             diagnostic = diagnostic_row(*catalogue.refusal(d.presentations.front().id), "tracks");
         else if (!supported)
-            diagnostic = diagnostic_row({IamfStage::obu, IamfStatus::invalid_data,
-                                         catalogue.placement.file_offset(d.descriptor_bytes), {}, 0,
-                                         "no mix presentation"},
-                                        "tracks");
+            diagnostic = diagnostic_row(catalogue.missing_presentation(), "tracks");
     }
     return {{"type", "track"},          {"stream", stream},       {"media_type", "audio"},
             {"codec", "iamf"},          {"codec_supported", supported}, {"sample_rate", sample_rate},
@@ -588,7 +593,9 @@ void iamf_tracks(const fs::path &input) {
         const bool selected = !mp4.tracks.empty() && mp4.tracks.front().index == summary.index;
         object row;
         if (track != mp4.tracks.end()) {
-            row = iamf_track_row(summary.index, catalogue_of(track->descriptors, true, placement_of(*track)), selected);
+            const auto &entry = track->entries[initial_entry_index(*track)];
+            row = iamf_track_row(summary.index, catalogue_of(entry.descriptors, true, placement_of(*track, entry)),
+                                 selected);
         } else {
             value diagnostic = nullptr;
             if (summary.iamf)

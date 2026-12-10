@@ -1718,6 +1718,101 @@ class IamfFileTests(unittest.TestCase):
                                          "the render cannot go on"))
         self.assertFalse(output.exists())
 
+    def initial_entry_fixture(self, layout, scenario):
+        source = self.work / f"{layout}-{scenario}.mp4"
+        subprocess.run([fixture, "iamf-initial-entry", source, layout, scenario], check=True)
+        return source
+
+    def test_mp4_initial_catalogues_follow_the_first_sample(self):
+        raw, _ = self.render(1, "5.1.4")
+        for layout in ("mp4", "fragmented"):
+            source = self.initial_entry_fixture(layout, "samples")
+            with self.subTest(layout=layout, command="programmes"):
+                rows = self.lines(self.run_cli("programmes", source))
+                self.assertEqual([(r["presentation"], r["renderable"]) for r in rows], [(1, True), (2, True)])
+            with self.subTest(layout=layout, command="tracks"):
+                row, = self.lines(self.run_cli("tracks", source))
+                self.assertEqual((row["sample_rate"], row["codec_supported"], row["diagnostic"]), (48000, True, None))
+            for selection in ((), ("--presentation", 1)):
+                with self.subTest(layout=layout, command="inspect", selection=selection):
+                    rows = self.lines(self.run_cli("inspect", source, *selection))
+                    self.assertEqual((rows[0]["presentation"], rows[0]["presentation_selected"]), (1, bool(selection)))
+                    container = next(r for r in rows if r["type"] == "container")
+                    data = source.read_bytes()
+                    self.assertEqual((container["sample_entries"], container["descriptor_offset"]),
+                                     (2, data.index(b"\xf8\x06iamf")))
+                    self.assertEqual([r["sample_entry"] for r in rows if r["type"] == "configuration"], [1])
+                    units = [r for r in rows if r["type"] == "unit"]
+                    self.assertEqual([(r["container"]["sample"], r["container"]["sample_entry"]) for r in units],
+                                     [(i, 1) for i in range(4)])
+                    self.assertTrue(all(data[r["source_byte_offset"]] >> 3 == 3 for r in units))
+                with self.subTest(layout=layout, command="render", selection=selection):
+                    output = self.work / f"{layout}-{bool(selection)}.wav"
+                    self.run_cli("render", source, *selection, "--target", "5.1.4", "-o", output)
+                    self.assertEqual(wav_payload(output), wav_payload(raw))
+
+    def test_mp4_switches_entries_after_an_unused_first_entry(self):
+        for layout in ("mp4", "fragmented"):
+            with self.subTest(layout=layout):
+                source = self.initial_entry_fixture(layout, "switch")
+                output = self.work / f"{layout}-switch.wav"
+                self.run_cli("render", source, "--target", "5.1", "-o", output)
+                rows = self.rows(output)
+                self.assertEqual([r["sample_entry"] for r in rows if r["type"] == "configuration"], [1, 2, 1])
+                units = [r for r in rows if r["type"] == "unit"]
+                self.assertEqual([(r["container"]["sample"], r["container"]["sample_entry"], r["start_sample"])
+                                  for r in units],
+                                 [(4 * run + i, entry, 1840 * run + 480 * i)
+                                  for run, entry in enumerate((1, 2, 1)) for i in range(4)])
+                self.assertTrue(all(r["container"]["consistent"] for r in units))
+                right = self.planes(output, 6)[1]
+                self.assertEqual(len(right), 3 * 1840)
+                for run, gain in enumerate((1, 10 ** (-6 / 20), 1)):
+                    for n in range(1840):
+                        self.assertAlmostEqual(right[1840 * run + n], iamf_tone(2, n) * gain, delta=2e-5)
+
+    def test_mp4_initial_diagnostics_use_file_coordinates(self):
+        for layout in ("mp4", "fragmented"):
+            for scenario, status in (("refused", "unsupported"), ("invalid", "invalid_data"),
+                                     ("no-presentation", "invalid_data")):
+                with self.subTest(layout=layout, scenario=scenario):
+                    source = self.initial_entry_fixture(layout, scenario)
+                    data = source.read_bytes()
+                    header = b"\xf8\x06iamf"
+                    if scenario == "invalid":
+                        offset = data.index(b"\xf8\x06!amf")
+                        catalogue = self.run_cli("programmes", source, code=1)
+                        refusal = json.loads(catalogue.stderr.splitlines()[0])
+                        self.assertEqual((refusal["status"], refusal["byte_offset"]), (status, offset))
+                    elif scenario == "no-presentation":
+                        offset = data.rindex(b"mdat") + 4
+                        self.assertEqual(self.lines(self.run_cli("programmes", source)), [])
+                    else:
+                        offset = data.index(header, data.index(header) + len(header))
+                        row, = self.lines(self.run_cli("programmes", source))
+                        self.assertEqual((row["presentation"], row["renderable"]), (1, False))
+                    track, = self.lines(self.run_cli("tracks", source))
+                    self.assertFalse(track["codec_supported"])
+                    diagnostic = track["diagnostic"]
+                    self.assertEqual((diagnostic["status"], diagnostic["byte_offset"]), (status, offset))
+                    call = self.run_cli("inspect", source, code=1)
+                    refusal = json.loads(call.stderr.splitlines()[0])
+                    self.assertEqual((refusal["status"], refusal["byte_offset"]), (status, offset))
+
+    def test_mp4_empty_track_uses_first_table_entry(self):
+        for layout in ("mp4", "fragmented"):
+            with self.subTest(layout=layout):
+                source = self.initial_entry_fixture(layout, "empty")
+                programme, = self.lines(self.run_cli("programmes", source))
+                self.assertEqual((programme["presentation"], programme["renderable"]), (9, True))
+                track, = self.lines(self.run_cli("tracks", source))
+                self.assertEqual((track["sample_rate"], track["codec_supported"]), (44100, True))
+                report = self.work / f"{layout}-empty.jsonl"
+                self.run_cli("inspect", source, "-o", report, code=1)
+                output = self.work / f"{layout}-empty.wav"
+                self.run_cli("render", source, "--target", "2.0", "-o", output, code=1)
+                self.assertFalse(report.exists() or output.exists() or Path(f"{output}.jsonl").exists())
+
     def test_mp4_stream_selection(self):
         source = self.work / "leading.mp4"
         subprocess.run([fixture, "iamf-presentations", source, "leading"], check=True)
