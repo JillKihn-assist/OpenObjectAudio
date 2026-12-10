@@ -1004,11 +1004,12 @@ typedef struct {
 } ooa_iamf_layout_view;
 
 /* ABI 1.5. IAMF tracks of an ISO base media file (IAMF section 6), read through
-   the read_at contract of ooa_adm_input. Zero limits select the defaults. Box
-   structure and sample tables are read, payloads are not: a host feeds a
-   track's descriptors, then the bytes of consecutive samples, to an
-   ooa_iamf_reader. A successful open returns a handle listing every track,
-   including when iamf_track_count (the readable IAMF track count) is zero.
+   the read_at contract of ooa_adm_input. Zero limits select the defaults.
+   Opening reads only box structure and sample tables. For each run of
+   consecutive samples sharing a sample entry, the host feeds that entry's
+   descriptors followed by the sample bytes to an ooa_iamf_reader. A successful
+   open returns a handle listing every track, including when iamf_track_count
+   (the readable IAMF track count) is zero.
    Each unreadable IAMF track has its own diagnostic in its view. The handle
    keeps copies and needs no callback after open. */
 typedef struct ooa_iamf_mp4 ooa_iamf_mp4;
