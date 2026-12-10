@@ -436,6 +436,7 @@ class AdmReaderTests(unittest.TestCase):
         self.assertIsNone(update.first.channel_lock.max_distance)
         self.assertAlmostEqual(update.last.channel_lock.max_distance, 0.1, places=6)
         self.assertEqual((update.first.divergence, update.last.divergence), ((0.0, 0.0), (0.0, 0.0)))
+        self.assertEqual((update.first.zone_exclusion, update.last.zone_exclusion), ((), ()))
         if not self.library.capabilities()["scene_render"]:
             return
         # The copy is rebuilt with its lock and renders as the native frame does.
@@ -455,6 +456,18 @@ class AdmReaderTests(unittest.TestCase):
         with self.library.renderer("5.1", sample_rate=48000) as renderer:
             block = renderer.process(frame)
         self.assertEqual([round(p[0], 6) for p in block.planes], [0.176777, 0.176777, 0, 0, 0, 0])
+
+    def test_zones_are_kept_as_authored(self):
+        with self.reader("zones.wav") as reader:
+            frame, = list(reader)
+        update, = frame.updates
+        self.assertEqual(update.last.zone_exclusion,
+                         (ooa.scene.PolarZone(-10, 10, 20, 40), ooa.scene.CartesianZone(-1, 1, -1, -0.5, -1, 1)))
+        if not self.library.capabilities()["scene_render"]:
+            return
+        with self.library.renderer("5.1", sample_rate=48000) as renderer:
+            block = renderer.process(frame)
+        self.assertEqual([p[0] for p in block.planes], [0, 0, 0.25, 0, 0, 0])
 
     def test_seek_position_and_lifetime(self):
         reader = self.reader("common-stereo.wav", epoch=3)
@@ -543,8 +556,11 @@ class SceneTests(unittest.TestCase):
         scene = ooa.scene
         endpoint = scene.EndpointStruct(scene.Vec3(15, 0, 1), 0.5)
         # Back every case with the full current struct, including non-neutral values past shorter sizes.
+        zone = scene.ZoneStruct(ctypes.sizeof(scene.ZoneStruct), 0, -10., 10., 20., 40.)
+        zones = scene.Array(ctypes.addressof(zone), 1, ctypes.sizeof(zone))
         params = scene.ObjectParamsStruct(channel_lock=1, max_distance_known=1, max_distance=0.25,
-                                          divergence=0.75, azimuth_range=30.0)
+                                          divergence=0.75, azimuth_range=30.0, zones=zones)
+        zones_end = scene.ObjectParamsStruct.zones.offset + ctypes.sizeof(zones)
         borrowed = ctypes.pointer(params)
         for size, lock, divergence in (
             (7, None, (0.0, 0.0)),
@@ -555,11 +571,14 @@ class SceneTests(unittest.TestCase):
             (32, scene.ChannelLock(0.25), (0.75, 0.0)),
             (39, scene.ChannelLock(0.25), (0.75, 0.0)),
             (40, scene.ChannelLock(0.25), (0.75, 30.0)),
+            (zones_end - 1, scene.ChannelLock(0.25), (0.75, 30.0)),
+            (zones_end, scene.ChannelLock(0.25), (0.75, 30.0)),
         ):
             with self.subTest(struct_size=size):
                 params.struct_size = size
                 copied = scene._endpoint(endpoint, params=borrowed)
                 self.assertEqual((copied.channel_lock, copied.divergence), (lock, divergence))
+                self.assertEqual(copied.zone_exclusion, (scene.PolarZone(-10, 10, 20, 40),) if size == zones_end else ())
 
     def test_python_pcm_rejects_invalid_planes_before_frame_create(self):
         frame = ooa.scene.SceneFrame(5, 48000, 0, 4, (None, None), (11, 12),

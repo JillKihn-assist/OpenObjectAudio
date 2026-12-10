@@ -629,6 +629,79 @@ void divergence_ear_reference() {
     close(pair.planes[1][0], std::sqrt(.5), 1e-6, "fully diverged right");
 }
 
+void zone_exclusion_ear_reference() {
+    // Python EAR 5bb17b4 GainCalc with zoneExclusion (polar and Cartesian zones,
+    // one wrapping past 180 degrees, one excluding everything), and with channel
+    // lock, divergence and zones together, in each target's channel order.
+    const std::vector<std::pair<AdmPolarState, std::vector<double>>> seven{
+        {AdmPolarState{30, 0, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{-10, 10, 10, 50}}}}, {0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{110, 0, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{-10, 10, 90, 180}}}}, {0, 0, 0, 0, 0, 0.777334275634, 0, 0.629087771241, 0, 0, 0, 0}},
+        {AdmPolarState{-135, 0, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{-10, 10, -180, -90}}}}, {0, 0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{0, 30, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{20, 90, -180, 180}}}}, {0.697775786568, 0.697775786568, 0.161919434775, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{60, 20, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{20, 90, -180, 180}}, AdmZone{AdmPolarZone{-10, 10, 20, 100}}}}, {0, 0, 0.786119424047, 0, 0, 0.616893164469, 0.0381978371962, 0, 0, 0, 0, 0}},
+        {AdmPolarState{-30, 0, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmCartesianZone{0, 1, 0, 1, -1, 1}}}}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{10, 0, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{-90, 90, -180, 180}}}}, {0.452707246028, 0, 0.891659211467, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{120, 40, 0.5, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{20, 90, 90, 180}}}}, {0, 0, 0, 0, 0.146728643685, 0, 0.0668715624488, 0.00401077618279, 0.285597597717, 0.0785573067103, 0, 0.94140616881}},
+        {AdmPolarState{0, 0, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmCartesianZone{-1, -0.1, -1, 1, -1, 1}}}}, {0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{170, 0, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{-10, 10, 160, -160}}}}, {0, 0, 0, 0, 0, 0, 0.819152044289, 0.573576436351, 0, 0, 0, 0}},
+        {AdmPolarState{20, 0, 1, 1, {}, AdmChannelLock{0.5}, AdmDivergence{0.5, 30}, {AdmZone{AdmPolarZone{-10, 10, 20, 40}}}}, {0, 0, 0.912870929175, 0, 0.408248290464, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{-110, 15, 0.8, 1, {}, AdmChannelLock{}, AdmDivergence{0.4, 60}, {AdmZone{AdmPolarZone{20, 90, -180, 0}}}}, {0, 0.534522483825, 0, 0, 0, 0.654653670708, 0.138344598849, 0.516309071859, 0, 0, 0, 0}}};
+    const std::vector<std::pair<AdmPolarState, std::vector<double>>> five{
+        {AdmPolarState{30, 0, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{-10, 10, 10, 50}}}}, {0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{110, 0, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{-10, 10, 90, 180}}}}, {0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0}},
+        {AdmPolarState{-135, 0, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{-10, 10, -180, -90}}}}, {0, 0, 0, 0, 1.0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{0, 30, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{20, 90, -180, 180}}}}, {0.697775786568, 0.697775786568, 0.161919434775, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{60, 20, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{20, 90, -180, 180}}, AdmZone{AdmPolarZone{-10, 10, 20, 100}}}}, {0, 0, 0.863669453408, 0, 0.504058602991, 0, 0, 0, 0, 0}},
+        {AdmPolarState{-30, 0, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmCartesianZone{0, 1, 0, 1, -1, 1}}}}, {1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{10, 0, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{-90, 90, -180, 180}}}}, {0.452707246028, 0, 0.891659211467, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{120, 40, 0.5, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{20, 90, 90, 180}}}}, {0.0383657203147, 0, 0, 0, 0.218518363027, 0.0223511358539, 0.292781905358, 0.0791976808239, 0, 0.926436563666}},
+        {AdmPolarState{0, 0, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmCartesianZone{-1, -0.1, -1, 1, -1, 1}}}}, {0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{170, 0, 1, 1, {}, std::nullopt, {}, {AdmZone{AdmPolarZone{-10, 10, 160, -160}}}}, {0, 0, 0, 0, 0.750942422697, 0.66036768379, 0, 0, 0, 0}},
+        {AdmPolarState{20, 0, 1, 1, {}, AdmChannelLock{0.5}, AdmDivergence{0.5, 30}, {AdmZone{AdmPolarZone{-10, 10, 20, 40}}}}, {0, 0, 0.948903126397, 0, 0.315567515303, 0, 0, 0, 0, 0}},
+        {AdmPolarState{-110, 15, 0.8, 1, {}, AdmChannelLock{}, AdmDivergence{0.4, 60}, {AdmZone{AdmPolarZone{20, 90, -180, 0}}}}, {0, 0.497155932799, 0, 0, 0.352981374577, 0.792616002667, 0, 0, 0, 0}}};
+    for (const auto& [layout, table] : {std::pair{seven_one_four_target(), &seven},
+                                        std::pair{five_one_four_target(), &five}}) {
+        auto session = renderer(layout);
+        for (const auto& [state, gains] : *table) {
+            session->reset(7);
+            const auto out = render(*session, point(0, 1, AdmPolarRamp{0, 0, state, state}));
+            for (std::size_t c = 0; c < gains.size(); ++c)
+                close(out.planes[c][0], gains[c], 1e-6, "Python EAR zone exclusion gains");
+        }
+    }
+    // Excluding the front left loudspeaker moves a source there onto the
+    // centre, the nearest on the same layer and side.
+    auto session = renderer(seven_one_four_target());
+    const AdmPolarState left{30, 0, 1, 1, {}, std::nullopt, {}, {AdmPolarZone{-10, 10, 20, 40}}};
+    const auto out = render(*session, point(0, 1, AdmPolarRamp{0, 0, left, left}));
+    close(out.planes[0][0], 0, 1e-6, "excluded front left");
+    close(out.planes[2][0], 1, 1e-6, "power moved to the centre");
+}
+
+void periodic_zone_bounds() {
+    auto session = renderer(seven_one_four_target());
+    const auto pcm = [&](double source, double start, double end) {
+        session->reset(7);
+        const AdmPolarState state{source, 0, 1, 1, {}, std::nullopt, {}, {AdmPolarZone{-10, 10, start, end}}};
+        return render(*session, point(0, 1, AdmPolarRamp{0, 0, state, state})).planes;
+    };
+    // The represented offset is just outside the 1e-6 degree tolerance.
+    const double shifted = -4290.0 + 1e-6;
+    check(pcm(30, shifted, shifted) == pcm(30, shifted + 4320, shifted + 4320),
+          "point-zone tolerance is independent of the number of turns");
+
+    const double max = std::numeric_limits<double>::max();
+    // 10^20 mod 360 is 280; the largest binary64 value mod 360 is 128.
+    for (const auto& [start, end, first, last] : std::array<std::array<double, 4>, 8>{{
+             {0, 1e20, 0, -80}, {-1e20, 1e20, 80, -80}, {max, -max, 128, -128},
+             {-max, max, -128, 128}, {160, 560, 160, -160}, {-180, 900, -180, 180},
+             {900, -180, -180, -180}, {1e20, 1e20, -80, -80}}}) {
+        for (const double source : {-135., -30., 0., 30., 135.})
+            check(pcm(source, start, end) == pcm(source, first, last), "periodic polar zone PCM");
+    }
+    check(pcm(30, -180, 180) != pcm(30, -180, -180), "full middle ring and point have distinct PCM");
+}
+
 void adm_direct_routing() {
     static constexpr const char* lfe_urn = "urn:itu:bs:2051:0:speaker:LFE";
     auto stereo = renderer(make_layout(LayoutPreset::stereo));
@@ -1170,6 +1243,8 @@ int main() {
         distance_ear_reference();
         channel_lock_ear_reference();
         divergence_ear_reference();
+        zone_exclusion_ear_reference();
+        periodic_zone_bounds();
         adm_direct_routing();
         adm_direct_mixing_and_lifecycle();
         adm_direct_failures();

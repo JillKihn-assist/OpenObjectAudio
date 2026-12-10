@@ -39,7 +39,17 @@ bool valid(const AdmPolarState& state) noexcept {
            state.extent.height <= 360.0 &&
            (!state.channel_lock || finite_nonnegative(state.channel_lock->max_distance.value_or(0.0))) &&
            finite_nonnegative(state.divergence.value) && state.divergence.value <= 1.0 &&
-           finite_nonnegative(state.divergence.azimuth_range) && state.divergence.azimuth_range <= 180.0;
+           finite_nonnegative(state.divergence.azimuth_range) && state.divergence.azimuth_range <= 180.0 &&
+           std::all_of(state.zone_exclusion.begin(), state.zone_exclusion.end(), [](const AdmZone& zone) {
+               return std::visit([](const auto& z) {
+                   if constexpr (std::is_same_v<std::decay_t<decltype(z)>, AdmPolarZone>)
+                       return std::isfinite(z.min_elevation) && std::isfinite(z.max_elevation) &&
+                              std::isfinite(z.min_azimuth) && std::isfinite(z.max_azimuth);
+                   else
+                       return std::isfinite(z.min_x) && std::isfinite(z.max_x) && std::isfinite(z.min_y) &&
+                              std::isfinite(z.max_y) && std::isfinite(z.min_z) && std::isfinite(z.max_z);
+               }, zone);
+           });
 }
 
 bool valid(const AdmCartesianState& state) noexcept {

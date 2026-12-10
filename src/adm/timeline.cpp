@@ -219,9 +219,72 @@ bool consumed(const SourceProperty& p, const adm::AudioBlockFormatDirectSpeakers
     return false;
 }
 
+// The zoneExclusion element of a block that p is, or lies within.
+const SourceProperty* zone_root(const ParsedDocument& doc, const SourceProperty& p) {
+    const auto* root = &p;
+    while (root->parent_property)
+        root = &doc.properties[*root->parent_property];
+    return !root->attribute && root->path == "audioBlockFormat" && root->local_name == "zoneExclusion" ? root
+                                                                                                         : nullptr;
+}
+
+// libadm keeps no zones, so they come from the recorded source properties:
+// each zone element directly inside zoneExclusion, with either the four polar
+// or the six Cartesian bounds as attributes.
+std::vector<AdmZone> read_zones(const ParsedDocument& doc, const std::vector<const SourceProperty*>& properties,
+                                std::size_t block, const Context& ctx) {
+    std::vector<AdmZone> zones;
+    for (const auto* zone : properties) {
+        if (zone->block_index != block || zone->attribute || !zone->parent_property ||
+            zone->local_name != "zone" || doc.properties[*zone->parent_property].parent_property ||
+            !zone_root(doc, *zone))
+            continue;
+        const auto index = static_cast<std::size_t>(zone - doc.properties.data());
+        std::map<std::string, double> bounds;
+        for (const auto* a : properties) {
+            if (!a->attribute || a->parent_property != index)
+                continue;
+            const auto value = xml_number(a->value);
+            if (!value)
+                Context{ctx.path, a->where}.fail(Kind::invalid, "zoneExclusion/zone/" + a->local_name,
+                                                 "zone bound is not a finite number");
+            bounds[a->local_name] = *value;
+        }
+        const auto has = [&](std::initializer_list<const char*> keys) {
+            return bounds.size() == keys.size() &&
+                   std::all_of(keys.begin(), keys.end(), [&](const char* k) { return bounds.contains(k); });
+        };
+        if (has({"minElevation", "maxElevation", "minAzimuth", "maxAzimuth"}))
+            zones.push_back(AdmPolarZone{bounds["minElevation"], bounds["maxElevation"], bounds["minAzimuth"],
+                                         bounds["maxAzimuth"]});
+        else if (has({"minX", "maxX", "minY", "maxY", "minZ", "maxZ"}))
+            zones.push_back(AdmCartesianZone{bounds["minX"], bounds["maxX"], bounds["minY"], bounds["maxY"],
+                                             bounds["minZ"], bounds["maxZ"]});
+        else
+            Context{ctx.path, zone->where}.fail(Kind::invalid, "zoneExclusion/zone",
+                                                "a zone needs the four polar or the six Cartesian bounds");
+    }
+    return zones;
+}
+
 template <class B>
 bool supported_property(const ParsedDocument& doc, const SourceProperty& p, const B& b,
                         const SourceBlock& source) {
+    // Zones of polar Objects blocks: zone elements directly inside
+    // zoneExclusion and their attributes, which read_zones checks.
+    if constexpr (std::is_same_v<B, adm::AudioBlockFormatObjects>) {
+        if (zone_root(doc, p)) {
+            if (!polar_block(b))
+                return false;
+            if (!p.parent_property)
+                return !p.attribute;
+            const auto& parent = doc.properties[*p.parent_property];
+            if (!p.attribute)
+                return p.local_name == "zone" && !parent.parent_property;
+            return !parent.attribute && parent.local_name == "zone" && parent.parent_property &&
+                   !doc.properties[*parent.parent_property].parent_property;
+        }
+    }
     if (!p.parent_property && p.path == "audioBlockFormat" && !p.attribute) {
         if (p.local_name == "headLocked")
             return !b.template get<adm::HeadLocked>().get();
@@ -300,6 +363,8 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
         Block block;
         block.target = read_target(value, *channel.definition, raw, block_ctx,
                                    bound.document->explicit_version.value_or(0));
+        if (auto* state = std::get_if<AdmPolarState>(&block.target))
+            state->zone_exclusion = read_zones(*bound.document, properties, index, block_ctx);
         if constexpr (std::is_same_v<B, adm::AudioBlockFormatDirectSpeakers>)
             block.label_bytes =
                 label_bytes(std::get<AdmDirectSpeaker>(block.target).speaker_labels, frame_metadata_limit);

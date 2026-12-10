@@ -200,7 +200,6 @@ void validation() {
           "source provenance");
     for (const auto* body :
          {"<screenRef>1</screenRef>",
-          "<zoneExclusion><zone minAzimuth='-45'/></zoneExclusion>",
           "<headLocked>1</headLocked>", "<future/>"})
         rejects(Kind::unsupported, [&] { compile_timeline(source(block(body)), limits); });
     auto neutral =
@@ -569,6 +568,51 @@ void divergence() {
     });
     check(e.path.ends_with("/objectDivergence"), "Cartesian divergence " + e.path);
 }
+void zone_exclusion() {
+    // Excluding the 5.1 front left loudspeaker moves a source there onto the
+    // centre; a Cartesian zone over the left half moves it right instead.
+    const std::string polar_zone = "<zone minElevation='-10' maxElevation='10' minAzimuth='20' maxAzimuth='40'>"
+                                   "Front left</zone>";
+    auto scene = compile_timeline(source(block("<zoneExclusion>" + polar_zone + "</zoneExclusion>", {}, 30)), limits);
+    auto pcm = render(scene, 0, {1});
+    expect(pcm[0], {0});
+    expect(pcm[2], {1});
+    auto plan = scene.plan_frame(0, 1);
+    const auto zones = std::get<AdmPolarRamp>(std::get<MonoObject>(plan.elements.at(0).content).initial).last.zone_exclusion;
+    check(zones.size() == 1 && std::get<AdmPolarZone>(zones[0]).min_azimuth == 20 &&
+              std::get<AdmPolarZone>(zones[0]).max_elevation == 10,
+          "authored polar zone");
+    const std::string left_half = "<zone minX='-1' maxX='-0.1' minY='-1' maxY='1' minZ='-1' maxZ='1'/>";
+    scene = compile_timeline(source(block("<zoneExclusion>" + left_half + polar_zone + "</zoneExclusion>", {}, 30)),
+                             limits);
+    plan = scene.plan_frame(0, 1);
+    const auto both = std::get<AdmPolarRamp>(std::get<MonoObject>(plan.elements.at(0).content).initial).last.zone_exclusion;
+    check(both.size() == 2 && std::get<AdmCartesianZone>(both[0]).max_x == -0.1 &&
+              std::holds_alternative<AdmPolarZone>(both[1]),
+          "zones in authored order");
+    pcm = render(scene, 0, {1});
+    check(pcm[0][0] == 0 && pcm[4][0] == 0 && (pcm[1][0] > .1f || pcm[2][0] > .1f), "left half excluded");
+
+    auto invalid = [&](std::string zone) {
+        return rejects(Kind::invalid, [&] {
+            compile_timeline(source(block("<zoneExclusion>" + zone + "</zoneExclusion>")), limits);
+        });
+    };
+    check(invalid("<zone minAzimuth='-45'/>").path.ends_with("/zoneExclusion/zone"), "incomplete zone");
+    check(invalid("<zone minElevation='0' maxElevation='x' minAzimuth='0' maxAzimuth='1'/>")
+              .path.ends_with("/zoneExclusion/zone/maxElevation"),
+          "zone bound that is not a number");
+    rejects(Kind::unsupported, [&] {
+        compile_timeline(source(block("<zoneExclusion><zone minElevation='0' maxElevation='1' minAzimuth='0' "
+                                      "maxAzimuth='1'><nested/></zone></zoneExclusion>")),
+                         limits);
+    });
+    auto e = rejects(Kind::unsupported, [&] {
+        compile_timeline(source(cblock(xyz("1", "1", "0"), "<zoneExclusion>" + left_half + "</zoneExclusion>")),
+                         limits);
+    });
+    check(e.path.find("zoneExclusion") != std::string::npos, "Cartesian block zones " + e.path);
+}
 void frame_label_budget() {
     const std::string label = "private:monitor-alternate-for-main";
     const std::string ch = "AC_00011001", ap = "AP_00011001";
@@ -687,13 +731,14 @@ int main() {
         distance();
         channel_lock();
         divergence();
+        zone_exclusion();
         coordinate_jumps();
         frame_label_budget();
         gain_domain();
         frame_lifetime();
         wide_and_capacity();
         std::cout
-            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, extent, distance, channel lock, divergence, 16000 blocks passed\n";
+            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, extent, distance, channel lock, divergence, zone exclusion, 16000 blocks passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

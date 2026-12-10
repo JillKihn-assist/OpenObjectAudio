@@ -86,18 +86,52 @@ ooa_status object_params(const ooa_adm_object_params* input, AdmPolarState& stat
     if (p.channel_lock)
         state.channel_lock = AdmChannelLock{p.max_distance_known ? std::optional(p.max_distance) : std::nullopt};
     state.divergence = {p.divergence, p.azimuth_range}; // SceneFrame::create checks the ranges.
-    return OOA_OK;
+    return host::each<ooa_adm_zone>(p.zones, OOA_END_FIELD(ooa_adm_zone, max_z), [&](const ooa_adm_zone& z) {
+        if (z.kind == OOA_ADM_POLAR_ZONE)
+            state.zone_exclusion.push_back(AdmPolarZone{z.min_elevation, z.max_elevation, z.min_azimuth, z.max_azimuth});
+        else if (z.kind == OOA_ADM_CARTESIAN_ZONE)
+            state.zone_exclusion.push_back(AdmCartesianZone{z.min_x, z.max_x, z.min_y, z.max_y, z.min_z, z.max_z});
+        else
+            return OOA_INVALID_ARGUMENT;
+        return OOA_OK;
+    });
 }
 bool processed(const ooa_adm_object_params* input) {
     if (!input)
         return false;
     ooa_adm_object_params p{};
     return host::input(input, p, sizeof(uint32_t)) != OOA_OK || p.channel_lock || p.max_distance_known ||
-           p.divergence != 0 || p.azimuth_range != 0;
+           p.divergence != 0 || p.azimuth_range != 0 || p.zones.count;
 }
-std::optional<ooa_adm_object_params> object_params(const AdmPolarState& state) {
+std::vector<ooa_adm_zone> zone_views(const AdmPolarState& state) {
+    std::vector<ooa_adm_zone> zones;
+    for (const auto& zone : state.zone_exclusion) {
+        ooa_adm_zone z{sizeof(ooa_adm_zone)};
+        if (const auto* polar = std::get_if<AdmPolarZone>(&zone)) {
+            z.kind = OOA_ADM_POLAR_ZONE;
+            z.min_elevation = polar->min_elevation;
+            z.max_elevation = polar->max_elevation;
+            z.min_azimuth = polar->min_azimuth;
+            z.max_azimuth = polar->max_azimuth;
+        } else {
+            const auto& box = std::get<AdmCartesianZone>(zone);
+            z.kind = OOA_ADM_CARTESIAN_ZONE;
+            z.min_x = box.min_x;
+            z.max_x = box.max_x;
+            z.min_y = box.min_y;
+            z.max_y = box.max_y;
+            z.min_z = box.min_z;
+            z.max_z = box.max_z;
+        }
+        zones.push_back(z);
+    }
+    return zones;
+}
+// The view's parameters, pointing at zones the caller keeps alive with the frame.
+std::optional<ooa_adm_object_params> object_params(const AdmPolarState& state,
+                                                   const std::vector<ooa_adm_zone>& zones) {
     const auto& divergence = state.divergence;
-    if (!state.channel_lock && divergence.value == 0 && divergence.azimuth_range == 0)
+    if (!state.channel_lock && divergence.value == 0 && divergence.azimuth_range == 0 && zones.empty())
         return std::nullopt;
     ooa_adm_object_params p{sizeof(ooa_adm_object_params)};
     if (state.channel_lock) {
@@ -107,6 +141,7 @@ std::optional<ooa_adm_object_params> object_params(const AdmPolarState& state) {
     }
     p.divergence = divergence.value;
     p.azimuth_range = divergence.azimuth_range;
+    p.zones = host::array(zones);
     return p;
 }
 ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
@@ -244,8 +279,10 @@ void scene_views(ooa_frame& f) {
                             update.last_extent = {b.width, b.height, b.depth};
                         }
                         if constexpr (std::is_same_v<std::decay_t<decltype(ramp)>, AdmPolarRamp>) {
-                            host_update.first_params = object_params(ramp.first);
-                            host_update.last_params = object_params(ramp.last);
+                            host_update.first_zones = zone_views(ramp.first);
+                            host_update.last_zones = zone_views(ramp.last);
+                            host_update.first_params = object_params(ramp.first, host_update.first_zones);
+                            host_update.last_params = object_params(ramp.last, host_update.last_zones);
                         }
                         update.begin_sample = ramp.begin_sample;
                         update.end_sample = ramp.end_sample;

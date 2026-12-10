@@ -15,16 +15,7 @@ namespace ooa::adm_detail {
 BindingError::BindingError(BindingErrorKind cause, std::string path, XmlLocation where, std::string detail)
     : std::runtime_error(path + ": " + detail), kind(cause), path(std::move(path)), where(where) {}
 
-namespace {
-using Kind = BindingErrorKind;
-using Bounds = std::vector<ObjectBound>;
-constexpr auto silence_uid = "ATU_00000000";
-
-template <class E> std::string id_of(const std::shared_ptr<E>& element) {
-    return adm::formatId(element->template get<typename E::id_type>());
-}
-
-std::optional<double> number(std::string_view value) {
+std::optional<double> xml_number(std::string_view value) {
     constexpr std::string_view whitespace = " \t\r\n";
     auto begin = value.find_first_not_of(whitespace);
     if (begin == value.npos)
@@ -40,6 +31,15 @@ std::optional<double> number(std::string_view value) {
     if (error != std::errc{} || end != value.data() + value.size() || !std::isfinite(result))
         return {};
     return result;
+}
+
+namespace {
+using Kind = BindingErrorKind;
+using Bounds = std::vector<ObjectBound>;
+constexpr auto silence_uid = "ATU_00000000";
+
+template <class E> std::string id_of(const std::shared_ptr<E>& element) {
+    return adm::formatId(element->template get<typename E::id_type>());
 }
 
 std::uint64_t frames_ceil(const ExactSeconds& time, std::uint32_t rate, const std::string& path,
@@ -135,30 +135,30 @@ class Compiler {
             if (p.attribute && !parent) {
                 if (object && p.path == "audioObject") {
                     if (name == "interact" || name == "dialogue" ||
-                        (name == "importance" && number(p.value) == 10) ||
-                        (name == "disableDucking" && number(p.value) == 0))
+                        (name == "importance" && xml_number(p.value) == 10) ||
+                        (name == "disableDucking" && xml_number(p.value) == 0))
                         continue;
                 }
                 if (id.starts_with("AP_") && p.path == "audioPackFormat" && name == "importance" &&
-                    number(p.value) == 10)
+                    xml_number(p.value) == 10)
                     continue;
                 if (id.starts_with("APR_") && p.path == "audioProgramme" && name == "maxDuckingDepth" &&
-                    number(p.value) == 0)
+                    xml_number(p.value) == 0)
                     continue;
             }
             if (id.starts_with("AP_") && p.path == "audioPackFormat" && !parent &&
-                name == "absoluteDistance" && number(p.value).value_or(0) < 0)
+                name == "absoluteDistance" && xml_number(p.value).value_or(0) < 0)
                 continue;
             if (object && p.path == "audioObject" && !root->attribute) {
                 if (root->local_name == "positionOffset") {
-                    if (field == root && number(p.value) == 0)
+                    if (field == root && xml_number(p.value) == 0)
                         continue;
                     if (parent == root && p.attribute && name == "coordinate" &&
                         (p.value == "X" || p.value == "Y" || p.value == "Z" || p.value == "azimuth" ||
                          p.value == "elevation" || p.value == "distance"))
                         continue;
                 }
-                if (field == root && name == "headLocked" && number(p.value) == 0)
+                if (field == root && name == "headLocked" && xml_number(p.value) == 0)
                     continue;
                 if (root->local_name == "audioObjectInteraction") {
                     if (field == root ||
@@ -211,7 +211,7 @@ class Compiler {
             for (const auto& [p, coordinate] : position_limits) {
                 auto& range = ranges[coordinate.axis];
                 auto& bound = coordinate.bound == "min" ? range.lo : range.hi;
-                auto value = number(p->value);
+                auto value = xml_number(p->value);
                 if (bound || !value)
                     throw BindingError(Kind::invalid, path + ".positionInteractionRange", p->where,
                                        "duplicate or invalid coordinate bound");

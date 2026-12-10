@@ -222,6 +222,18 @@ object endpoint_row(const ooa_endpoint &e, const ooa_extent &size, const ooa_adm
         lock = object{{"max_distance", params->max_distance_known ? value(params->max_distance) : value(nullptr)}};
     row["channel_lock"] = std::move(lock);
     row["divergence"] = params ? array{params->divergence, params->azimuth_range} : array{0.0, 0.0};
+    array zones;
+    for (uint32_t i = 0; params && i < params->zones.count; ++i) {
+        const auto* bytes = static_cast<const unsigned char*>(params->zones.data) + std::size_t(i) * params->zones.stride;
+        const auto& z = *reinterpret_cast<const ooa_adm_zone*>(bytes);
+        if (z.kind == OOA_ADM_POLAR_ZONE)
+            zones.push_back(object{{"min_elevation", z.min_elevation}, {"max_elevation", z.max_elevation},
+                                   {"min_azimuth", z.min_azimuth}, {"max_azimuth", z.max_azimuth}});
+        else
+            zones.push_back(object{{"min_x", z.min_x}, {"max_x", z.max_x}, {"min_y", z.min_y},
+                                   {"max_y", z.max_y}, {"min_z", z.min_z}, {"max_z", z.max_z}});
+    }
+    row["zone_exclusion"] = std::move(zones);
     return row;
 }
 // A frame's scene: PCM signals, elements with their speakers, ADM polar and

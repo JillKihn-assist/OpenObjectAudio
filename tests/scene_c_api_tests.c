@@ -500,6 +500,66 @@ static void test_divergence(void) {
     CHECK(!frame);
 }
 
+/* Zones pass through frame_create and the view in order; malformed zones and
+   zones on Cartesian motions are refused. */
+static void test_zones(void) {
+    const char* labels[2] = {"private:unmapped", "M+030"};
+    ooa_adm_zone zones[2] = {{sizeof(ooa_adm_zone), OOA_ADM_POLAR_ZONE, -10, 10, 20, 40},
+                             {sizeof(ooa_adm_zone), OOA_ADM_CARTESIAN_ZONE}};
+    zones[1].min_x = -1;
+    zones[1].max_x = 1;
+    zones[1].min_y = -1;
+    zones[1].max_y = -0.5;
+    zones[1].min_z = -1;
+    zones[1].max_z = 1;
+    ooa_adm_object_params params = {sizeof(params)};
+    params.zones = (ooa_array){zones, 2, sizeof(ooa_adm_zone)};
+    scene s;
+    build(&s, labels);
+    s.motion.last_params = &params;
+    ooa_frame* frame = NULL;
+    CHECK(create(&s, &frame) == OOA_OK);
+    zones[0].min_azimuth = 0; /* The frame keeps its own copy. */
+    ooa_update_view update = INIT(ooa_update_view);
+    CHECK(api.frame_update(frame, 0, &update) == OOA_OK && update.last_params &&
+          update.last_params->zones.count == 2 && update.last_params->zones.stride >= sizeof(ooa_adm_zone));
+    const ooa_adm_zone* first = (const ooa_adm_zone*)update.last_params->zones.data;
+    const ooa_adm_zone* second = (const ooa_adm_zone*)((const unsigned char*)first + update.last_params->zones.stride);
+    CHECK(first->kind == OOA_ADM_POLAR_ZONE && first->min_azimuth == 20 && first->max_azimuth == 40);
+    CHECK(second->kind == OOA_ADM_CARTESIAN_ZONE && second->max_y == -0.5 && second->min_elevation == 0);
+    api.frame_release(frame);
+    zones[0].min_azimuth = 20;
+
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        /* Excluding the stereo left loudspeaker sends the whole object right. */
+        scene excluded;
+        build(&excluded, labels);
+        ooa_adm_zone left = {sizeof(left), OOA_ADM_POLAR_ZONE, -10, 10, 20, 40};
+        ooa_adm_object_params only_left = {sizeof(only_left)};
+        only_left.zones = (ooa_array){&left, 1, sizeof(left)};
+        excluded.motion.first_params = excluded.motion.last_params = &only_left;
+        float b[2][samples];
+        CHECK(render_stereo(&excluded, b) == OOA_OK);
+        CHECK(fabsf(b[0][2] - .5f * pcm[0][2]) <= 1e-6f && fabsf(b[1][2] - pcm[1][2] - pcm[2][2]) <= 1e-6f);
+    }
+
+    build(&s, labels);
+    s.motion.last_params = &params;
+    zones[1].kind = 2;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    zones[1].kind = OOA_ADM_CARTESIAN_ZONE;
+    zones[1].struct_size = (uint32_t)offsetof(ooa_adm_zone, max_z);
+    CHECK(create(&s, &frame) == OOA_ABI_MISMATCH); /* A zone must carry every bound. */
+    zones[1].struct_size = sizeof(ooa_adm_zone);
+    zones[1].max_z = INFINITY;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
+    zones[1].max_z = 1;
+    build_cartesian(&s, labels);
+    s.motion.last_params = &params;
+    CHECK(create(&s, &frame) == OOA_UNSUPPORTED);
+    CHECK(!frame);
+}
+
 typedef struct {
     uint8_t* data;
     uint64_t size;
@@ -655,6 +715,7 @@ int main(int argc, char** argv) {
     test_extent();
     test_channel_lock();
     test_divergence();
+    test_zones();
     if (argc == 2 && supported(OOA_CAP_ADM_READ) && supported(OOA_CAP_SCENE_RENDER)) {
         test_rebuilt_adm(argv[1], "programmes.wav", OOA_STEREO, 2);
         test_rebuilt_adm(argv[1], "height-bed.wav", OOA_7_1_2_TOP_SIDE, 10);
@@ -662,6 +723,7 @@ int main(int argc, char** argv) {
         test_rebuilt_adm(argv[1], "extent.wav", OOA_7_1_4, 12);
         test_rebuilt_adm(argv[1], "channel-lock.wav", OOA_5_1, 6);
         test_rebuilt_adm(argv[1], "divergence.wav", OOA_7_1_4, 12);
+        test_rebuilt_adm(argv[1], "zones.wav", OOA_5_1, 6);
     }
     return 0;
 }

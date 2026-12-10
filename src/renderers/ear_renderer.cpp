@@ -206,6 +206,21 @@ void gains_at(const Gains& first, const Gains& last, std::uint64_t phase,
 
 } // namespace
 
+// Whether angle x lies in the range running anticlockwise from start to end,
+// within tol degrees (BS.2127; a range of a full turn holds every angle).
+static bool inside_angle_range(double x, double start, double end, double tol) {
+    const auto azimuth = [](double degrees) {
+        const double wrapped = std::remainder(degrees, 360.0);
+        return wrapped == 180.0 ? -180.0 : wrapped;
+    };
+    // Reduce the endpoints separately: even finite endpoints can overflow on subtraction.
+    const double first = azimuth(start), last = azimuth(end);
+    if (first == last && end > start) return true; // A positive whole number of turns.
+    const double width = last < first ? (last + 360.0) - first : last - first;
+    const double offset = std::remainder(x - first, 360.0);
+    return (offset < -tol ? offset + 360.0 : offset) <= width + tol;
+}
+
 // Unit vector in the BS.2127 convention: azimuth left, elevation up, y front.
 static std::array<double, 3> unit_vector(double azimuth, double elevation, double distance = 1.0) {
     const double a = azimuth * std::numbers::pi / 180.0, e = elevation * std::numbers::pi / 180.0;
@@ -233,7 +248,10 @@ struct EarRenderer::ObjectPanner {
             if (channel.isLfe()) continue;
             const auto p = channel.polarPosition();
             loudspeakers.push_back({c, p.azimuth, p.elevation, unit_vector(p.azimuth, p.elevation)});
+            const auto n = channel.polarPositionNominal();
+            nominal.push_back({c, n.azimuth, n.elevation, unit_vector(n.azimuth, n.elevation)});
         }
+        groups = exclusion_groups(nominal);
         // Equally near loudspeakers resolve to the lowest absolute elevation,
         // then elevation, absolute azimuth, azimuth and channel order (BS.2127
         // channel lock). The channel makes the order total, so no stable sort
@@ -248,7 +266,53 @@ struct EarRenderer::ObjectPanner {
     std::vector<std::size_t> targets;
     std::vector<double> direct, diffuse;
     std::vector<Loudspeaker> loudspeakers; // In channel lock priority order.
-    std::vector<double> power;
+    std::vector<double> power, moved;
+    // Directional loudspeakers at their nominal positions, in channel order, and
+    // for each the groups of others to take its power when it is excluded.
+    struct Nominal {
+        std::size_t channel;
+        double azimuth, elevation;
+        std::array<double, 3> position;
+    };
+    std::vector<Nominal> nominal;
+    std::vector<std::vector<std::vector<std::size_t>>> groups;
+
+    // For each loudspeaker, the others in BS.2127 zone exclusion priority:
+    // by layer change (up before down), crossing between front and back,
+    // distance and front-back distance; keys equal within 1e-6 share a group.
+    static std::vector<std::vector<std::vector<std::size_t>>> exclusion_groups(const std::vector<Nominal>& speakers) {
+        constexpr double eps = 1e-6;
+        constexpr int layer_priority[4][4] = {{0, 1, 2, 3}, {3, 0, 1, 2}, {3, 2, 0, 1}, {3, 2, 1, 0}};
+        const auto layer = [](double elevation) {
+            return elevation < -10.0 ? 0 : elevation < 10.0 ? 1 : elevation < 75.0 ? 2 : 3;
+        };
+        const auto sign = [](double x) { return x > eps ? 1 : x < -eps ? -1 : 0; };
+        using Key = std::array<double, 4>;
+        std::vector<std::vector<std::vector<std::size_t>>> result;
+        for (const auto& from : speakers) {
+            std::vector<std::pair<Key, std::vector<std::size_t>>> unique;
+            for (std::size_t j = 0; j < speakers.size(); ++j) {
+                const auto& to = speakers[j];
+                const Key key{double(layer_priority[layer(from.elevation)][layer(to.elevation)]),
+                              double(std::abs(sign(from.position[1]) - sign(to.position[1]))),
+                              separation(from.position, to.position), std::abs(from.position[1] - to.position[1])};
+                const auto same = std::find_if(unique.begin(), unique.end(), [&](const auto& group) {
+                    for (std::size_t k = 0; k < key.size(); ++k)
+                        if (!(std::abs(key[k] - group.first[k]) < eps)) return false;
+                    return true;
+                });
+                if (same == unique.end())
+                    unique.push_back({key, {j}});
+                else
+                    same->second.push_back(j);
+            }
+            // Distinct groups have distinct keys, so the order is total.
+            std::sort(unique.begin(), unique.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            auto& ordered = result.emplace_back();
+            for (auto& group : unique) ordered.push_back(std::move(group.second));
+        }
+        return result;
+    }
 
     // The loudspeaker a channel-locked position moves to, if any lies within
     // max_distance. Distances within 1e-5 of the nearest count as equal.
@@ -321,10 +385,61 @@ struct EarRenderer::ObjectPanner {
                 distance = 1.0;
             }
         }
-        if (state.divergence.value == 0.0)
+        if (state.divergence.value == 0.0 && state.zone_exclusion.empty()) {
             gains(azimuth, elevation, state.gain, out, state.extent, distance);
-        else
-            diverge(azimuth, elevation, distance, state, out);
+            return;
+        }
+        if (state.divergence.value == 0.0) {
+            calculate(azimuth, elevation, 1.0, state.extent, distance);
+            power.resize(direct.size());
+            for (std::size_t c = 0; c < direct.size(); ++c) power[c] = direct[c] * direct[c];
+        } else {
+            diverge(azimuth, elevation, distance, state);
+        }
+        if (!state.zone_exclusion.empty()) exclude(state.zone_exclusion);
+        for (std::size_t c = 0; c < power.size(); ++c) {
+            const double gain = std::sqrt(power[c]) * state.gain;
+            if (!(std::abs(gain) <= std::numeric_limits<float>::max())) throw RenderError::numeric_overflow;
+            out[c] = static_cast<float>(gain);
+        }
+    }
+
+    // BS.2127 zone exclusion. A directional loudspeaker is excluded when its
+    // nominal position lies in a zone (1e-6 tolerance; loudspeakers at the poles
+    // match any azimuth range). Each loudspeaker's power then moves to the first
+    // of its priority groups with a loudspeaker left, shared equally. When no
+    // loudspeaker or all are excluded, nothing changes.
+    void exclude(const std::vector<AdmZone>& zones) {
+        constexpr double eps = 1e-6;
+        std::vector<char> excluded(nominal.size());
+        for (std::size_t i = 0; i < nominal.size(); ++i) {
+            const auto& n = nominal[i];
+            for (const auto& zone : zones) {
+                excluded[i] |= std::visit([&](const auto& z) {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(z)>, AdmPolarZone>)
+                        return n.elevation - eps < z.max_elevation && n.elevation + eps > z.min_elevation &&
+                               (std::abs(n.elevation) > 90.0 - eps ||
+                                inside_angle_range(n.azimuth, z.min_azimuth, z.max_azimuth, eps));
+                    else
+                        return n.position[0] - eps < z.max_x && n.position[1] - eps < z.max_y &&
+                               n.position[2] - eps < z.max_z && n.position[0] + eps > z.min_x &&
+                               n.position[1] + eps > z.min_y && n.position[2] + eps > z.min_z;
+                }, zone);
+            }
+        }
+        const auto count = std::count(excluded.begin(), excluded.end(), 1);
+        if (count == 0 || count == static_cast<std::ptrdiff_t>(excluded.size())) return;
+        moved.assign(power.size(), 0.0);
+        for (std::size_t i = 0; i < nominal.size(); ++i) {
+            for (const auto& group : groups[i]) {
+                const auto kept = std::count_if(group.begin(), group.end(), [&](auto j) { return !excluded[j]; });
+                if (!kept) continue;
+                for (const auto j : group)
+                    if (!excluded[j]) moved[nominal[j].channel] += power[nominal[i].channel] / double(kept);
+                break;
+            }
+        }
+        power.swap(moved);
     }
 
     // BS.2127 object divergence: a centre source with weight (1 - v) / (v + 1)
@@ -332,7 +447,7 @@ struct EarRenderer::ObjectPanner {
     // side within the object's own coordinate system (front towards the
     // object, right horizontal), at the same distance and size. Each is panned
     // and the weighted gain powers summed.
-    void diverge(double azimuth, double elevation, double distance, const AdmPolarState& state, Gains& out) {
+    void diverge(double azimuth, double elevation, double distance, const AdmPolarState& state) {
         const double value = state.divergence.value;
         const double side = value / (value + 1.0), centre = (1.0 - value) / (value + 1.0);
         const auto right = unit_vector(azimuth - 90.0, 0.0), front = unit_vector(azimuth, elevation);
@@ -349,11 +464,6 @@ struct EarRenderer::ObjectPanner {
                                           x * right[2] + y * front[2]};
             add(side, std::atan2(-p[0], p[1]) * 180.0 / std::numbers::pi,
                 std::atan2(p[2], std::hypot(p[0], p[1])) * 180.0 / std::numbers::pi);
-        }
-        for (std::size_t c = 0; c < power.size(); ++c) {
-            const double gain = std::sqrt(power[c]) * state.gain;
-            if (!(std::abs(gain) <= std::numeric_limits<float>::max())) throw RenderError::numeric_overflow;
-            out[c] = static_cast<float>(gain);
         }
     }
 
