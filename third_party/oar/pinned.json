@@ -35,8 +35,8 @@
     "pffft": {
       "project": "PFFFT",
       "commit": "0aec0327a6912e1a0ec5326eef737c2ce19bc836",
-      "git_url": "https://bitbucket.org/jpommier/pffft.git",
-      "archive_url": "git+https://bitbucket.org/jpommier/pffft.git#0aec0327a6912e1a0ec5326eef737c2ce19bc836",
+      "git_url": "https://github.com/bungee-audio-stretch/pffft.git",
+      "archive_url": "git+https://github.com/bungee-audio-stretch/pffft.git#0aec0327a6912e1a0ec5326eef737c2ce19bc836",
       "archive_command": "git -c core.autocrlf=false -c core.eol=lf archive --format=tar --prefix=pffft-0aec0327a6912e1a0ec5326eef737c2ce19bc836/ 0aec0327a6912e1a0ec5326eef737c2ce19bc836",
       "archive_prefix": "pffft-0aec0327a6912e1a0ec5326eef737c2ce19bc836/",
       "archive_paths": [],
