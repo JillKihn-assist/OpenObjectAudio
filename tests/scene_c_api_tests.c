@@ -702,6 +702,18 @@ static void test_screens(void) {
     narrow.azimuth = 180; /* Behind the listener. */
     CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
     narrow.azimuth = 0;
+    ooa_adm_screen polar = {sizeof(polar), OOA_ADM_POLAR_SCREEN, 1.78, 0, 0, 1, 58};
+    params.reference_screen = &polar;
+    for (int side = 1; side >= -1; side -= 2) {
+        polar.elevation = side * 85;
+        polar.width_azimuth = 58;
+        CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT && !frame);
+        polar.width_azimuth = 16;
+        CHECK(create(&s, &frame) == OOA_OK);
+        api.frame_release(frame);
+        frame = NULL;
+    }
+    params.reference_screen = &narrow;
     params.screen_edge_horizontal = OOA_ADM_EDGE_TOP;
     CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
     params.screen_edge_horizontal = OOA_ADM_EDGE_BOTTOM + 1;

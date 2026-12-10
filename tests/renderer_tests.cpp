@@ -6,6 +6,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
@@ -813,9 +814,32 @@ void screen_ear_reference() {
     check(EarRenderer::create(seven_one_four_target(), 48000, 7, {AdmPolarScreen{1.78, 180, 0, 1, 58}}).error ==
               RenderError::invalid_screen,
           "screen behind the listener");
-    check(EarRenderer::create(seven_one_four_target(), 48000, 7, {AdmPolarScreen{0.2, 10, 80, 1, 60}}).error ==
-              RenderError::invalid_screen,
-          "screen over the zenith");
+    for (double side : {1.0, -1.0}) {
+        const auto layout = seven_one_four_target();
+        const AdmPolarScreen crossing{1.78, 0, side * 85, 1, 58};
+        check(!is_valid(crossing), "screen crossing a pole has undefined edges");
+        check(EarRenderer::create(layout, 48000, 7, {crossing}).error == RenderError::invalid_screen,
+              "reproduction screen crossing a pole");
+        auto invalid = on_screen(0, 0, 1, {}, crossing);
+        check(!SceneFrame::create(point(0, 1, AdmPolarRamp{0, 0, invalid, invalid})),
+              "reference screen crossing a pole");
+
+        // Narrow enough to stay short of the pole. Its outer vertical edge maps to
+        // the corresponding vertical edge of the default screen.
+        const AdmPolarScreen near_pole{1.78, 0, side * 85, 1, 16};
+        const auto half_height_angle = [](const AdmPolarScreen& screen) {
+            constexpr double rad = std::numbers::pi / 180.0;
+            return std::atan(std::tan(screen.width_azimuth * rad / 2) / screen.aspect_ratio) / rad;
+        };
+        const auto input = on_screen(0, near_pole.elevation + side * half_height_angle(near_pole), 1, {}, near_pole);
+        const auto expected = on_screen(0, side * half_height_angle(AdmPolarScreen{}), 1, {}, std::nullopt);
+        auto session = renderer(layout);
+        const auto mapped = render(*session, point(0, 1, AdmPolarRamp{0, 0, input, input}));
+        session->reset(7);
+        const auto direct = render(*session, point(0, 1, AdmPolarRamp{0, 0, expected, expected}));
+        for (std::size_t c = 0; c < direct.planes.size(); ++c)
+            close(mapped.planes[c][0], direct.planes[c][0], 1e-6, "near-pole screen maps its vertical edge");
+    }
     check(!is_valid(AdmPolarScreen{1.78, 0, 0, 0, 58}) && !is_valid(AdmCartesianScreen{1.78, 0, 1, 0, 0}) &&
               !is_valid(AdmPolarScreen{0, 0, 0, 1, 58}) && is_valid(AdmCartesianScreen{1.78, 0, 0, 0, 1}),
           "screen ranges");

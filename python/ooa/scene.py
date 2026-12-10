@@ -381,9 +381,12 @@ def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None, params=N
                 z = ZoneStruct.from_address(p.zones.data + i * p.zones.stride)
                 zones.append(PolarZone(z.min_elevation, z.max_elevation, z.min_azimuth, z.max_azimuth) if z.kind == 0
                              else CartesianZone(z.min_x, z.max_x, z.min_y, z.max_y, z.min_z, z.max_z))
-        if p.screen_ref and p.reference_screen:
-            reference = _screen(p.reference_screen.contents)
-        edges = _edges(p.screen_edge_horizontal, p.screen_edge_vertical)
+        if _has_field(p, "screen_ref") and p.screen_ref:
+            screen = p.reference_screen if _has_field(p, "reference_screen") else None
+            reference = _screen(screen.contents) if screen else PolarScreen()
+        horizontal = p.screen_edge_horizontal if _has_field(p, "screen_edge_horizontal") else 0
+        vertical = p.screen_edge_vertical if _has_field(p, "screen_edge_vertical") else 0
+        edges = _edges(horizontal, vertical)
     return Endpoint((e.position.x, e.position.y, e.position.z), e.gain, size, lock, divergence, tuple(zones),
                     reference, edges)
 
