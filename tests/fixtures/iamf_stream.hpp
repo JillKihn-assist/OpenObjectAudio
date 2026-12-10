@@ -275,10 +275,12 @@ inline void string(Bytes& out, std::string_view text) {
 // Optional labels: (language, presentation annotation) pairs; each element is
 // annotated "element <id>" in every language.
 // One mix presentation with one sub-mix per entry of sub_mixes, each with its
-// elements, its own output mix gain parameter and a stereo layout.
+// elements, its own output mix gain parameter and the given sound systems.
+// Loudness and peak are fixture values.
 inline Bytes mix_presentation_obu(unsigned id, unsigned rate, const std::vector<std::vector<MixElement>>& sub_mixes,
                                   const std::vector<unsigned>& output_gain_ids,
-                                  const std::vector<std::pair<std::string_view, std::string_view>>& labels = {}) {
+                                  const std::vector<std::pair<std::string_view, std::string_view>>& labels = {},
+                                  const std::vector<unsigned>& sound_systems = {0}) {
     Bytes p;
     leb128(p, id);
     leb128(p, labels.size()); // count_label
@@ -323,19 +325,23 @@ inline Bytes mix_presentation_obu(unsigned id, unsigned rate, const std::vector<
         }
         parameter_definition(p, output_gain_ids.at(s), rate);
         be16(p, 0);
-        leb128(p, 1);         // num_layouts
-        p.push_back(0x80);    // loudspeaker convention, sound system A (stereo)
-        p.push_back(0);       // info_type
-        be16(p, 0xe800);      // integrated loudness -24 LKFS (Q7.8)
-        be16(p, 0xff00);      // digital peak -1 dBFS
+        leb128(p, sound_systems.size()); // num_layouts
+        for (const auto system : sound_systems) {
+            p.push_back(static_cast<std::uint8_t>(0x80 | (system << 2))); // loudspeaker convention
+            p.push_back(0);  // info_type
+            be16(p, 0xe800); // integrated loudness -24 LKFS (Q7.8)
+            be16(p, 0xff00); // digital peak -1 dBFS
+        }
     }
     return obu(mix_presentation, p);
 }
 
 inline Bytes mix_presentation_obu(unsigned id, unsigned rate, const std::vector<MixElement>& elements,
                                   unsigned output_gain_id,
-                                  const std::vector<std::pair<std::string_view, std::string_view>>& labels = {}) {
-    return mix_presentation_obu(id, rate, std::vector<std::vector<MixElement>>{elements}, {output_gain_id}, labels);
+                                  const std::vector<std::pair<std::string_view, std::string_view>>& labels = {},
+                                  const std::vector<unsigned>& sound_systems = {0}) {
+    return mix_presentation_obu(id, rate, std::vector<std::vector<MixElement>>{elements}, {output_gain_id}, labels,
+                                sound_systems);
 }
 
 struct PolarSubblock {

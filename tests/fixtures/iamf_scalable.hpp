@@ -184,7 +184,10 @@ inline SelectionStream selection_stream(SelectionSignal signal, bool include_hig
     }
     append(s.bytes, layered_channel_element(element_id, 1, substreams, layers,
                                           ScalableParameters{demixing_id, 48000, frame, 0, 0, {}}));
-    append(s.bytes, mix_presentation_obu(100, 48000, {{element_id, 30, 0, {}, {}}}, 31));
+    // Each layer contributes its loudness layout (IAMF 3.7).
+    std::vector<unsigned> sound_systems{0, side_rear ? 3u : 8u};
+    if (include_highest) sound_systems.push_back(9);
+    append(s.bytes, mix_presentation_obu(100, 48000, {{element_id, 30, 0, {}, {}}}, 31, {}, sound_systems));
     const std::vector<double> zero(frame);
     for (unsigned k = 0; k < 3; ++k) {
         auto& source = s.source.emplace_back();
