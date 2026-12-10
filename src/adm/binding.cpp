@@ -630,7 +630,6 @@ class Compiler {
         if (!result.source.sample_rate)
             throw BindingError(Kind::invalid, "PCM", {}, "zero sample rate");
         result.readable_frames = result.source.frame_count;
-        auto first = doc.elements.lower_bound("APR_");
         if (requested) {
             try {
                 result.programme = adm::formatId(adm::parseAudioProgrammeId(*requested));
@@ -641,8 +640,9 @@ class Compiler {
             }
             if (!doc.elements.contains(*result.programme))
                 throw BindingError(Kind::missing_programme, *requested, {}, "unknown requested programme");
-        } else if (first != doc.elements.end() && first->first.starts_with("APR_"))
-            result.programme = first->first;
+        } else {
+            result.programme = default_programme_id(doc);
+        }
         complementary();
         if (result.programme) {
             const auto& id = *result.programme;

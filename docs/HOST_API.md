@@ -34,7 +34,7 @@ ABI 1.4 将 `adm_direct_polar_v1` 读取器接入 `libooa`。构建时提供 `OO
 用 `ooa_get_api(OOA_ABI_MAJOR, 4, sizeof(api), &api)` 获取包含 ADM 入口的函数表，检查返回状态、`written_size` 和对应函数指针。以下视图均由宿主清零并设置结构体容量。
 
 1. **打开输入**。清零 `ooa_adm_input` 并设置 `struct_size`，填写固定的 `byte_count`、`context` 和带 `OOA_CALL` 的 `read_at` 回调。长度至多为 `INT64_MAX`。回调同步读取库请求的非空、界内字节范围，填满 `dst` 后返回 `OOA_OK`。短读或读取错误应返回错误，库以 `OOA_IO_ERROR` 报告失败范围的起始偏移。回调目标缓冲区的借用限于当次回调。输入描述符和配置只在 `adm_reader_open` 期间借用。打开成功后，宿主保持数据源、上下文及回调有效，直至 `adm_reader_destroy` 返回。打开失败即结束借用。
-2. **选择节目**。向 `adm_reader_open` 传入 NULL 配置可采用默认节目选择、epoch 0 和默认资源预算。使用 `ooa_adm_config` 时，`programme_id` 为可选的 NUL 结尾字符串，借用期为打开调用；`epoch` 标识首段时间轴。可用 `ooa_adm_limits` 逐项覆盖预算，NULL、零值与超出结构体长度的字段都采用原默认值。要先列出节目，可打开默认呈现并取得元数据，再按所选 ID 打开新的读取器。
+2. **选择节目**。向 `adm_reader_open` 传入 NULL 配置可采用默认节目选择、epoch 0 和默认资源预算。使用 `ooa_adm_config` 时，`programme_id` 为可选的 NUL 结尾字符串，借用期为打开调用；`epoch` 标识首段时间轴。可用 `ooa_adm_limits` 逐项覆盖预算，NULL、零值与超出结构体长度的字段都采用原默认值。C 接口在成功打开呈现后提供节目清单。CLI 与实验性 C++ SDK 提供独立的文件目录读取，即使默认呈现超出读取 profile 也可以列出节目。
 3. **获取元数据**。`adm_reader_metadata` 每次交付一个独立持有的句柄，使用 `adm_metadata_release` 释放。`adm_metadata_info` 提供源 PCM 格式、源长度、实际可读长度、可选的节目声明长度、profile、所选节目和原始 AXML 字节。`adm_programme` 按索引返回 programme 的 ID、名称和原始时间字符串。`adm_binding` 交付元素与信号 ID，以及 content、channel、TrackUID、物理轨号与 CHNA 行；使用 `adm_binding_path` 查询对象路径及 pack 路径。物理轨号从 1 开始，查询索引、CHNA 行、pack 实例和槽及路径出现序号从 0 开始。可选字段以标志或 NULL 表示，缺少 AXML 时为 NULL 和零长度。
 4. **读取帧**。`adm_reader_read(reader, max_frames, &frame, diagnostic)` 要求正帧数。返回 `OOA_OK` 时交付一个 `ooa_frame` 引用，可在场景或资源边界处少于请求帧数。读到实际可读长度后返回 `OOA_END`，帧指针为 NULL。失败时帧指针为 NULL，逻辑位置和 epoch 保持原值。`adm_reader_position` 给出下一未交付样本的位置。`frame_info` 报告 `OOA_SCENE_PROFILE`。`frame_signal` 提供渲染前 PCM，`frame_element` 提供与绑定视图一致的元素和信号身份。
 5. **读取原生场景视图**。`frame_update` 的 `OOA_ADM_POLAR` 更新以整数采样时刻减去相应的 `begin_fraction` 或 `end_fraction` 表达每个绝对端点，分数为 `numerator / denominator`，分母至少为 1。其他更新类型的这两个字段为零。ADM 扬声器的 `kind` 为 `OOA_ADM_DIRECT_SPEAKER`，关联一个信号，输出路由由其原生元数据决定。`adm_direct_speaker` 按帧内元素索引提供位置、线性幅度增益、可选位置范围、频率字段、common pack ID 和原序扬声器标签。
@@ -193,7 +193,7 @@ ooa render input.iamf --presentation 43 --target binaural --output ears.wav
 
 ### ADM/BW64 文件
 
-带 ADM 元数据的 WAVE、RF64 与 BW64 文件（含 `axml`、`bxml`、`sxml` 或 `chna` 区块，识别只沿区块头走一遍，按 `ds64` 取 64 位长度）经 `libooa` 的 [ADM C 接口](#admbw64-的-c-接口)读取，不经 FFmpeg；没有这些区块的普通 WAVE 仍走容器路径（`tracks` 列出其 PCM 流，`programmes` 等按 E-AC-3 处理并报告没有可解码的音频）。库没有 `OOA_CAP_ADM_READ` 时，ADM 输入报错退出；`render` 另需 `OOA_CAP_SCENE_RENDER`。
+带 ADM 元数据的 WAVE、RF64 与 BW64 文件（含 `axml`、`bxml`、`sxml` 或 `chna` 区块，识别只沿区块头走一遍，按 `ds64` 取 64 位长度）由 ADM 模块读取目录，再通过 [ADM C 接口](#admbw64-的-c-接口)打开具体呈现。普通 WAVE 仍走 FFmpeg 容器路径（`tracks` 列出其 PCM 流，`programmes` 等按 E-AC-3 处理并报告没有可解码的音频）。ADM 输入需要 `OOA_CAP_ADM_READ`，`render` 另需 `OOA_CAP_SCENE_RENDER`。
 
 ```sh
 ooa programmes input.wav
@@ -203,6 +203,8 @@ ooa render input.wav --programme APR_1001 --target 5.1 --output rendered.wav
 ```
 
 `--programme` 对 ADM 输入是 `audioProgrammeID`，缺省时读取器选择数值最小的节目，没有节目时读取根对象。`--stream`、`--presentation`、`decode`、`--base`、`--native-profile` 与 `binaural` 只适用于其他格式，对 ADM 输入报参数错误。
+
+容器与 ADM 文档解析成功后即可列出目录。所有呈现均不可读时，`programmes` 仍报告各呈现的诊断，`tracks` 仍列出物理 PCM 轨，绑定数组为空。容器或文档解析失败时，目录命令报错退出。
 
 - `programmes` 每个 `audioProgramme` 一行：`id`、`name`、原始 `start`／`end`、`default`（不指定 `--programme` 时选中），以及按 `render` 与 `inspect` 的方式打开该节目的结果：`readable`、元素数、可读帧数、声明帧数，不可读时 `diagnostic` 给出阶段、状态与位置。没有节目的文件输出一行 `id` 为 `null` 的根对象呈现。
 - `tracks` 每条物理 PCM 轨一行（`track` 与 CHNA 相同，从 1 开始；位深、采样率、源帧数），`bindings` 列出各可读节目绑定到该轨的元素：节目、元素与信号 ID、TrackUID、channel、content、CHNA 行（从 0 开始）、pack 实例与槽、对象路径（含同一引用的出现序号）与 pack 路径。打不开的节目各有一行 `programme_unreadable`。静音槽不占物理轨，不出现在轨的绑定中。

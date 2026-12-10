@@ -53,11 +53,13 @@ DirectSpeakers 采用 BS.2127 的块内固定增益合同，相邻块在边界�
 
 ## 命令行
 
-`ooa` CLI 通过同一 C 接口读取带 ADM 元数据的 WAVE、RF64 与 BW64 文件：`programmes` 列出节目并逐个检查能否打开，`tracks` 按物理轨列出各节目的 TrackUID、CHNA 行与对象路径，`inspect` 报告源长度、声明长度、实际可读长度、绑定与逐块场景，`render` 经场景渲染器写出恰为可读长度的 WAVE，sidecar 记录扬声器身份与渲染 profile。没有 ADM 区块的普通 WAVE 不进入 ADM 路径。见[文件工具](../HOST_API.md#admbw64-文件)。
+`ooa` CLI 从带 ADM 元数据的 WAVE、RF64 与 BW64 文件读取目录，并通过 C 接口打开具体呈现。`programmes` 列出节目及各自的可读状态，`tracks` 列出物理轨和已绑定的 TrackUID、CHNA 行与对象路径。默认呈现不可读时，目录仍包含其他节目的状态和绑定。`inspect` 报告所选呈现的源长度、声明长度、实际可读长度、绑定与逐块场景，`render` 经场景渲染器写出恰为可读长度的 WAVE，sidecar 记录扬声器身份与渲染 profile。见[文件工具](../HOST_API.md#admbw64-文件)。
 
 ## C++ 消费与所有权
 
-使用[独立安装说明](../../tests/installed_adm/README.md)配置 `OpenObjectAudioAdm::adm`。一个 worker 串行使用一个 reader：
+使用[独立安装说明](../../tests/installed_adm/README.md)配置 `OpenObjectAudioAdm::adm`。`AdmReader::read_catalogue(path)` 返回源 PCM 格式、总帧数、按文档顺序排列的节目定义和默认节目 ID。容器与文档解析成功即可取得目录。节目的实际可读性、元素绑定及时间线由 `open` 确定。
+
+一个 worker 串行使用一个 reader：
 
 1. `AdmReader::open(path, options)` 或传入独占的 `std::istream`；打开阶段完成元数据、选择、绑定与时序验证。
 2. 保存 `metadata()`，按其采样率和相同 epoch 创建 `EarRenderer`。
