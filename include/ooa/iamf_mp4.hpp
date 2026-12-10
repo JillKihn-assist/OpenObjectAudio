@@ -89,7 +89,9 @@ struct IamfMp4File {
     IamfMp4Status status{};
     std::uint32_t movie_timescale{};  // 'mvhd'
     std::uint32_t track_count{};      // All tracks, whatever their sample entries.
-    std::vector<IamfMp4TrackSummary> all_tracks; // Every track, also when no IAMF track is readable.
+    // Complete directory, including when every IAMF track is unreadable.
+    // Empty on file-level failure, including files without an IAMF track.
+    std::vector<IamfMp4TrackSummary> all_tracks;
     std::vector<IamfMp4Track> tracks; // Readable IAMF tracks only.
     bool iamf_entry_seen{};           // An 'iamf' sample entry exists, usable or not.
     std::uint64_t error_offset{}; // The file's, or its first IAMF track's when none is readable.

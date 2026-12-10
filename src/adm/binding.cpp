@@ -63,6 +63,25 @@ struct Selection {
     double gain{1.};
 };
 
+// The values an active alternativeValueSet gives its object (BS.2076
+// section 5.6.5): each one it states replaces the object's own. libadm
+// keeps none of them, so they come from the recorded source properties.
+struct Alternative {
+    std::optional<double> gain; // Linear.
+    std::optional<bool> mute;
+    bool head_locked_replaced{};
+    std::set<std::string> offset_axes;
+    // audioObjectInteraction: gainInteract, and the min and max gain bounds;
+    // positionInteract and whether a bounded axis excludes a zero offset.
+    bool interaction{}, gain_interact{}, position_interact{}, offset_moved{};
+    std::optional<double> gain_min, gain_max;
+};
+
+bool is_position_axis(std::string_view value) {
+    return value == "X" || value == "Y" || value == "Z" || value == "azimuth" ||
+           value == "elevation" || value == "distance";
+}
+
 class Compiler {
     BoundPresentation result;
     const ParsedDocument& doc;
@@ -119,12 +138,13 @@ class Compiler {
         return entry->second[field];
     }
 
-    void preflight(const std::string& id, const std::string& path) {
+    void preflight(const std::string& id, const std::string& path, const Alternative& alternative = {}) {
         const auto it = properties.find(id);
         if (it == properties.end())
             return;
         bool object = id.starts_with("AO_");
         std::set<std::string> gain_bounds;
+        std::map<const SourceProperty*, std::string> offsets;
         struct PositionLimit {
             std::string axis, bound;
         };
@@ -162,15 +182,20 @@ class Compiler {
                 continue;
             if (object && p.path == "audioObject" && !root->attribute) {
                 if (root->local_name == "positionOffset") {
-                    if (field == root && xml_number(p.value) == 0)
+                    if (field == root) {
+                        offsets.try_emplace(root);
                         continue;
-                    if (parent == root && p.attribute && name == "coordinate" &&
-                        (p.value == "X" || p.value == "Y" || p.value == "Z" || p.value == "azimuth" ||
-                         p.value == "elevation" || p.value == "distance"))
+                    }
+                    if (parent == root && p.attribute && name == "coordinate" && is_position_axis(p.value)) {
+                        offsets.at(root) = p.value;
+                        continue;
+                    }
+                }
+                if (field == root && name == "headLocked") {
+                    const auto value = xml_number(p.value);
+                    if (value == 0 || (alternative.head_locked_replaced && value == 1))
                         continue;
                 }
-                if (field == root && name == "headLocked" && xml_number(p.value) == 0)
-                    continue;
                 if (root->local_name == "audioObjectInteraction") {
                     if (field == root ||
                         (parent == root && p.attribute &&
@@ -208,6 +233,15 @@ class Compiler {
             throw BindingError(Kind::unsupported, path + "." + name, p.where,
                                "unsupported selected ADM property");
         }
+        for (const auto& [offset, axis] : offsets) {
+            const auto value = xml_number(offset->value);
+            if (axis.empty() || !value)
+                throw BindingError(Kind::invalid, path + ".positionOffset", offset->where,
+                                   "positionOffset requires a coordinate and numeric value");
+            if (*value != 0 && !alternative.offset_axes.contains(axis))
+                throw BindingError(Kind::unsupported, path + ".positionOffset", offset->where,
+                                   "nonneutral positionOffset on " + axis);
+        }
         if (!position_limits.empty()) {
             auto ao = doc.definitions->lookup(adm::parseAudioObjectId(id));
             const auto interaction = ao->get<adm::AudioObjectInteraction>();
@@ -237,24 +271,13 @@ class Compiler {
                 if (*range.lo > *range.hi)
                     throw BindingError(Kind::invalid, path + ".positionInteractionRange", range.where,
                                        "reversed bounds on " + axis);
-                if (enabled && (*range.lo > 0 || *range.hi < 0))
+                if (!alternative.interaction && enabled && (*range.lo > 0 || *range.hi < 0))
                     throw BindingError(Kind::unsupported, path + ".positionInteractionRange", range.where,
                                        "initial position offset changes on " + axis);
             }
         }
     }
 
-    // The values an active alternativeValueSet gives its object (BS.2076
-    // section 5.6.5): each one it states replaces the object's own. libadm
-    // keeps none of them, so they come from the recorded source properties.
-    struct Alternative {
-        std::optional<double> gain; // Linear.
-        std::optional<bool> mute;
-        // audioObjectInteraction: gainInteract, and the min and max gain bounds;
-        // positionInteract and whether a bounded axis excludes a zero offset.
-        bool interaction{}, gain_interact{}, position_interact{}, offset_moved{};
-        std::optional<double> gain_min, gain_max;
-    };
     static std::optional<double> linear_gain(const std::string& value, const std::string& unit) {
         const auto number = xml_number(value);
         if (!number || (unit != "linear" && unit != "dB"))
@@ -314,7 +337,13 @@ class Compiler {
                     fail(Kind::invalid, *p, "mute requires 0 or 1");
                 out.mute = value == 1;
             } else if (name == "positionOffset" || name == "headLocked") {
-                // As on the object itself: only the neutral value is rendered.
+                if (name == "positionOffset") {
+                    const auto axis = attribute(p, "coordinate");
+                    if (!axis || !is_position_axis(*axis) || !out.offset_axes.insert(*axis).second)
+                        fail(Kind::invalid, *p, "missing, unknown or duplicate positionOffset coordinate");
+                } else {
+                    out.head_locked_replaced = true;
+                }
                 if (xml_number(p->value) != 0)
                     fail(Kind::unsupported, *p, "nonneutral " + name + " in an alternativeValueSet");
             } else if (name == "audioObjectInteraction") {
@@ -354,12 +383,13 @@ class Compiler {
 
     // An object's linear gain after its initial interaction clamp, from its
     // own values or those of its active alternativeValueSet; 0 when muted.
-    double object_gain(const std::string& id, const std::string& path, const std::string& avs = {}) {
+    double object_gain(const PathOccurrence& object, const std::string& path, const Alternative& alternative) {
+        const auto& id = object.id;
+        const auto& avs = object.alternative;
         const auto obj = doc.definitions->lookup(adm::parseAudioObjectId(id));
         double gain = obj->get<adm::Gain>().asLinear();
         bool mute = obj->get<adm::Mute>().get();
         const bool enabled = obj->has<adm::Interact>() && obj->get<adm::Interact>().get();
-        const auto alternative = avs.empty() ? Alternative{} : alternative_values(id, avs, path);
         if (alternative.gain)
             gain = *alternative.gain;
         if (alternative.mute)
@@ -809,12 +839,16 @@ class Compiler {
         const auto& path = selected.path;
         charge(path, edge.where, selected.objects.size());
         const auto& e = doc.elements.at(edge.id);
-        preflight(edge.id, path);
         if (const auto active = alternatives.find(edge.id); active != alternatives.end()) {
             const auto& a = active->second.front();
             if (a.referrer == result.programme || (selected.content && a.referrer == selected.content->id))
                 selected.objects.back().alternative = a.reference.id;
         }
+        const auto& object = selected.objects.back();
+        const auto alternative = object.alternative.empty()
+                                     ? Alternative{}
+                                     : alternative_values(object.id, object.alternative, path);
+        preflight(edge.id, path, alternative);
         selected.origin = e.start ? e.start->seconds : ExactSeconds{};
         selected.duration = e.duration ? std::optional(e.duration->seconds) : std::nullopt;
         frames_ceil(selected.origin, result.source.sample_rate, path, e.where);
@@ -846,7 +880,7 @@ class Compiler {
         // Gains multiply along the actual path, so an object shared by two
         // parents takes each parent's gain once on its own path; a mute anywhere
         // on the path silences it.
-        selected.gain = parent.gain * object_gain(edge.id, path, selected.objects.back().alternative);
+        selected.gain = parent.gain * object_gain(object, path, alternative);
         if (!std::isfinite(selected.gain))
             throw BindingError(Kind::unsupported, path + ".gain", origin(edge.id),
                                "effective gain along the object path exceeds double");
@@ -886,7 +920,6 @@ class Compiler {
         if (!result.source.sample_rate)
             throw BindingError(Kind::invalid, "PCM", {}, "zero sample rate");
         result.readable_frames = result.source.frame_count;
-        auto first = doc.elements.lower_bound("APR_");
         if (requested) {
             try {
                 result.programme = adm::formatId(adm::parseAudioProgrammeId(*requested));
@@ -897,8 +930,9 @@ class Compiler {
             }
             if (!doc.elements.contains(*result.programme))
                 throw BindingError(Kind::missing_programme, *requested, {}, "unknown requested programme");
-        } else if (first != doc.elements.end() && first->first.starts_with("APR_"))
-            result.programme = first->first;
+        } else {
+            result.programme = default_programme_id(doc);
+        }
         complementary();
         if (result.programme) {
             const auto& id = *result.programme;

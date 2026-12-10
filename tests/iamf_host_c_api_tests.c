@@ -355,6 +355,46 @@ static void test_plain_tracks(void) {
     api.iamf_mp4_release(file);
 }
 
+static void test_unreadable_tracks(void) {
+    bytes source = load("unsupported.mp4");
+    ooa_iamf_mp4* file = open_mp4(&source);
+    ooa_iamf_mp4_view info = INIT(ooa_iamf_mp4_view);
+    CHECK(api.iamf_mp4_info(file, &info) == OOA_OK && info.track_count == 3 && info.iamf_track_count == 0);
+
+    ooa_iamf_mp4_track_view view = INIT(ooa_iamf_mp4_track_view);
+    CHECK(api.iamf_mp4_track(file, 0, &view) == OOA_OK);
+    CHECK(view.index == 0 && view.track_id == 1 && !view.iamf && !view.readable && view.status == OOA_OK);
+    CHECK(same(view.handler, "vide") && view.sample_entry_count == 1 && same(view.sample_entries[0], "avc1"));
+    uint64_t previous_offset = 0;
+    for (uint32_t i = 1; i < info.track_count; ++i) {
+        CHECK(api.iamf_mp4_track(file, i, &view) == OOA_OK);
+        CHECK(view.index == i && view.track_id == i + 1 && view.iamf && !view.readable);
+        CHECK(same(view.handler, "soun") && view.sample_entry_count == 1 && same(view.sample_entries[0], "iamf"));
+        CHECK(view.status == OOA_UNSUPPORTED && view.message && strstr(view.message, "configurationVersion 2"));
+        CHECK(view.error_offset > previous_offset && view.error_offset <= source.size - 8);
+        CHECK(memcmp(source.data + view.error_offset + 4, "iacb", 4) == 0);
+        previous_offset = view.error_offset;
+        ooa_iamf_mp4_sample_view sample = INIT(ooa_iamf_mp4_sample_view);
+        CHECK(api.iamf_mp4_sample(file, i, 0, &sample) == OOA_INVALID_ARGUMENT);
+    }
+    api.iamf_mp4_release(file);
+    free(source.data);
+}
+
+static void test_corrupt_mp4(void) {
+    bytes source = load("corrupt.mp4");
+    ooa_iamf_mp4_input input = INIT(ooa_iamf_mp4_input);
+    input.context = &source;
+    input.read_at = read_at;
+    input.byte_count = source.size;
+    ooa_iamf_mp4* file = (ooa_iamf_mp4*)1;
+    ooa_diagnostic diagnostic = INIT(ooa_diagnostic);
+    CHECK(api.iamf_mp4_open(&input, &file, &diagnostic) == OOA_CORRUPT && !file);
+    CHECK(diagnostic.status == OOA_CORRUPT && diagnostic.stage == OOA_STAGE_INPUT && diagnostic.byte_known);
+    CHECK(diagnostic.source_byte_offset == source.size - 8 && same(diagnostic.message, "traf without tfhd"));
+    free(source.data);
+}
+
 static void test_not_mp4(const bytes* raw) {
     ooa_iamf_mp4_input input = INIT(ooa_iamf_mp4_input);
     input.context = (void*)raw;
@@ -398,6 +438,8 @@ int main(int argc, char** argv) {
     test_mp4("fragmented.mp4", 0, 1, &raw, &whole);
     test_sample_entries(&whole);
     test_plain_tracks();
+    test_corrupt_mp4();
+    test_unreadable_tracks();
     test_not_mp4(&raw);
     free_decoded(&whole);
     free(raw.data);
