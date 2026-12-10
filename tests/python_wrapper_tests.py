@@ -7,6 +7,8 @@ inputs. PCM references come from the installed `ooa` CLI when the SDK has one.
 """
 import argparse
 import array
+import ctypes
+from dataclasses import replace
 from fractions import Fraction
 import gc
 import io
@@ -20,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import weakref
 
 TESTS = Path(__file__).resolve().parent
@@ -432,6 +435,8 @@ class AdmReaderTests(unittest.TestCase):
         update, = frame.updates
         self.assertIsNone(update.first.channel_lock.max_distance)
         self.assertAlmostEqual(update.last.channel_lock.max_distance, 0.1, places=6)
+        self.assertEqual((update.first.divergence, update.last.divergence), ((0.0, 0.0), (0.0, 0.0)))
+        self.assertEqual((update.first.zone_exclusion, update.last.zone_exclusion), ((), ()))
         if not self.library.capabilities()["scene_render"]:
             return
         # The copy is rebuilt with its lock and renders as the native frame does.
@@ -564,6 +569,85 @@ class SceneTests(unittest.TestCase):
         if missing:
             self.skipTest(f"this SDK lacks {', '.join(missing)}")
 
+    def test_borrowed_object_params_use_only_complete_fields(self):
+        scene = ooa.scene
+        endpoint = scene.EndpointStruct(scene.Vec3(15, 0, 1), 0.5)
+        # Back every case with the full current struct, including non-neutral values past shorter sizes.
+        zone = scene.ZoneStruct(ctypes.sizeof(scene.ZoneStruct), 0, -10., 10., 20., 40.)
+        zones = scene.Array(ctypes.addressof(zone), 1, ctypes.sizeof(zone))
+        params = scene.ObjectParamsStruct(channel_lock=1, max_distance_known=1, max_distance=0.25,
+                                          divergence=0.75, azimuth_range=30.0, zones=zones)
+        zones_end = scene.ObjectParamsStruct.zones.offset + ctypes.sizeof(zones)
+        borrowed = ctypes.pointer(params)
+        for size, lock, divergence in (
+            (7, None, (0.0, 0.0)),
+            (8, scene.ChannelLock(), (0.0, 0.0)),
+            (23, scene.ChannelLock(), (0.0, 0.0)),
+            (24, scene.ChannelLock(0.25), (0.0, 0.0)),  # ABI 1.5 with channel lock only.
+            (31, scene.ChannelLock(0.25), (0.0, 0.0)),
+            (32, scene.ChannelLock(0.25), (0.75, 0.0)),
+            (39, scene.ChannelLock(0.25), (0.75, 0.0)),
+            (40, scene.ChannelLock(0.25), (0.75, 30.0)),
+            (zones_end - 1, scene.ChannelLock(0.25), (0.75, 30.0)),
+            (zones_end, scene.ChannelLock(0.25), (0.75, 30.0)),
+        ):
+            with self.subTest(struct_size=size):
+                params.struct_size = size
+                copied = scene._endpoint(endpoint, params=borrowed)
+                self.assertEqual((copied.channel_lock, copied.divergence), (lock, divergence))
+                self.assertEqual(copied.zone_exclusion, (scene.PolarZone(-10, 10, 20, 40),) if size == zones_end else ())
+
+    def test_python_pcm_rejects_invalid_planes_before_frame_create(self):
+        frame = ooa.scene.SceneFrame(5, 48000, 0, 4, (None, None), (11, 12),
+                                     (array.array("f", [0.5] * 4), array.array("f", [-0.25] * 4)))
+        # A copied SceneFrame is frozen, but callers can still resize its PCM.
+        short = replace(frame, planes=(frame.plane(11), frame.plane(12)[:]))
+        short.plane(12).pop()
+        cases = (
+            ("short plane", short, ValueError),
+            ("missing signal ID", replace(frame, signal_ids=(11,)), ValueError),
+            ("missing plane", replace(frame, planes=(frame.plane(11),)), ValueError),
+            ("integer PCM", replace(frame, planes=(array.array("I", [0] * 4), frame.plane(12))), TypeError),
+            ("double PCM", replace(frame, planes=(array.array("d", [0] * 4), frame.plane(12))), TypeError),
+            ("sample count overflow", replace(frame, sample_count=2 ** 32 + 4), ValueError),
+            ("signal ID overflow", replace(frame, signal_ids=(2 ** 64 + 11, 12)), ValueError),
+        )
+        for label, bad_frame, error in cases:
+            with self.subTest(label=label):
+                with patch.object(self.library, "call_typed", side_effect=AssertionError("called into libooa")) as call:
+                    with self.assertRaises(error):
+                        ooa.render.create_native(self.library, bad_frame)
+                    call.assert_not_called()
+
+    def test_python_pcm_round_trips_and_renders(self):
+        left = array.array("f", [0.5, -0.25, 0.125, 0.0])
+        right = array.array("f", [0.0, 0.25, -0.5, 0.125])
+        bed = ooa.scene.Element(19, "direct_speakers", (11, 12),
+                                (ooa.Speaker(0, "front_left", 0, None),
+                                 ooa.Speaker(1, "front_right", 0, None)))
+        frame = ooa.scene.SceneFrame(5, 48000, 12, 4, (1, 3), (11, 12), (left, right), (bed,))
+        gap = replace(frame, start_sample=16, codec_valid=(None, None), signal_ids=(), planes=(), elements=())
+        expected = tuple(plane.tobytes() for plane in frame.planes)
+        with ooa.render.create_native(self.library, frame) as native:
+            left[0] = 1.0
+            copy = native.copy()
+        left[0] = 0.5
+        self.assertEqual((copy.epoch, copy.sample_rate, copy.start_sample, copy.sample_count, copy.codec_valid),
+                         (5, 48000, 12, 4, (1, 3)))
+        self.assertEqual(copy.signal_ids, frame.signal_ids)
+        self.assertEqual(tuple(plane.tobytes() for plane in copy.planes), expected)
+        with ooa.render.create_native(self.library, gap) as native:
+            self.assertEqual(native.copy(), gap)
+        if self.library.capabilities()["scene_render"]:
+            left.append(-0.75)  # The frame declares only the first four samples.
+            with self.library.renderer("2.0", sample_rate=48000, epoch=5) as renderer:
+                block = renderer.process(frame)
+                silent = renderer.process(gap)
+            self.assertEqual((block.start_sample, block.codec_valid), (12, (1, 3)))
+            self.assertEqual(tuple(plane.tobytes() for plane in block.planes), expected)
+            self.assertEqual((silent.start_sample, silent.sample_count), (16, 4))
+            self.assertEqual(silent.planes, (array.array("f", [0] * 4),) * 2)
+
     def test_inspect_lists_objects_beds_motions_and_sources_as_the_cli_does(self):
         self.require("decode", "joc")
         if cli is None:
@@ -690,6 +774,7 @@ if __name__ == "__main__":
         expected_features = set() if args.expect_features == "none" else set(args.expect_features.split(","))
     sys.path.insert(0, str(python_dir))
     import ooa  # noqa: E402  (the installed copy)
+    import ooa.render  # noqa: E402
     import ooa.scene  # noqa: E402
     installed_cli = python_dir.parents[2] / "bin" / ("ooa.exe" if os.name == "nt" else "ooa")
     cli = installed_cli if installed_cli.is_file() else None

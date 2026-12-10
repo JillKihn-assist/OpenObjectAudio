@@ -681,6 +681,7 @@ int run_iamf(const Options &options) {
     throw std::runtime_error("this ooa build has no IAMF support (configure with OOA_OAR_PREFIX and OOA_IAMF_PREFIX)");
 #endif
 }
+#ifdef OOA_CLI_ADM
 bool supports(const ooa_api_v1 &api, uint32_t feature) {
     auto query = sized<ooa_capability_query>();
     query.feature = feature;
@@ -688,12 +689,14 @@ bool supports(const ooa_api_v1 &api, uint32_t feature) {
     require(api.query_capability(&query, &info), "query_capability");
     return info.supported;
 }
+#endif
 int run_adm(const Options &options) {
     if (options.presentation) throw po::error("--presentation selects an IAMF mix presentation; use --programme for ADM");
     if (options.stream) throw po::error("an ADM file has no container streams to select; use --programme for ADM");
     if (options.command == "decode") throw po::error("decode applies to E-AC-3; render or inspect an ADM file");
     if (options.base || options.native_profile) throw po::error("--base and --native-profile apply to E-AC-3 input");
     if (options.target == "binaural") throw po::error("binaural rendering applies to IAMF input");
+#ifdef OOA_CLI_ADM
     ooa_api_v1 api{};
     require(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
     if (!supports(api, OOA_CAP_ADM_READ))
@@ -709,6 +712,9 @@ int run_adm(const Options &options) {
     else
         adm_consume(api, request);
     return 0;
+#else
+    throw std::runtime_error("this libooa has no ADM reader (configure with OOA_ADM_PREFIX and OOA_BW64_PREFIX)");
+#endif
 }
 } // namespace cli
 int main(int argc, char **argv) {
