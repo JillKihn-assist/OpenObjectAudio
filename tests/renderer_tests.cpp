@@ -1102,6 +1102,67 @@ void diffuse_lifecycle() {
           "decorrelation needs a named target");
 }
 
+void decorrelation_input_overflow() {
+    auto session = decorrelating(make_layout(LayoutPreset::stereo));
+    AdmDirectSpeaker left;
+    left.position = {30, 0, 1};
+    left.gain = 2;
+    auto direct = direct_source(left);
+    direct.info = {7, 48000, 0, 1, {}};
+    direct.planes[0].samples = {.25f};
+    check(render(*session, direct).planes[0][0] == 0, "direct input is delayed");
+    direct.info.start_sample = 1;
+    constexpr auto max_pcm = std::numeric_limits<float>::max();
+    direct.planes[0].samples[0] = max_pcm;
+    rejects(*session, direct, RenderError::numeric_overflow);
+    direct.planes[0].samples[0] = -.5f;
+    check(render(*session, direct).planes[0][0] == 0, "failed frame can be retried at the same sample");
+    auto tail = session->flush();
+    check(tail.error == RenderError::none && tail.audio && tail.audio->info.start_sample == 2 &&
+              tail.audio->info.sample_count == 511,
+          "retry preserves the tail clock");
+    std::vector<float> expected(511);
+    expected[253] = .5f;
+    expected[254] = -1;
+    check(tail.audio->planes[0] == expected && tail.audio->planes[1] == std::vector<float>(511),
+          "failed frame leaves previous delay history intact");
+}
+
+void decorrelation_tail_overflow() {
+    auto session = decorrelating(make_layout(LayoutPreset::stereo));
+    // Separate finite buses can still exceed float range when the delayed
+    // direct impulse meets the same-sign diffuse response in the tail.
+    AdmPolarState full{30, 0, 1, 1};
+    full.diffuse = 1;
+    auto impulse = point(0, 1, AdmPolarRamp{0, 0, full, full});
+    render(*session, impulse);
+    auto tail = session->flush();
+    check(tail.error == RenderError::none && tail.audio, "finite diffuse impulse tail");
+    for (const auto& plane : tail.audio->planes)
+        for (const auto sample : plane)
+            check(std::isfinite(sample), "diffuse tail contains finite PCM");
+    const float tap = tail.audio->planes[0][254];
+    check(std::abs(tap) > std::numeric_limits<float>::epsilon(), "diffuse response at direct delay");
+    constexpr auto max_pcm = std::numeric_limits<float>::max();
+    AdmDirectSpeaker left;
+    left.position = {30, 0, 1};
+    left.signal = drum;
+    impulse.planes[0].samples[0] = max_pcm;
+    impulse.planes.push_back({drum, {std::copysign(max_pcm, tap)}});
+    impulse.elements.push_back({kit, left});
+    session->reset(7);
+    render(*session, impulse);
+    tail = session->flush();
+    check(tail.error == RenderError::numeric_overflow && !tail.audio &&
+              session->pending_tail_samples() == 511,
+          "overflowing tail leaves history pending");
+    tail = session->flush();
+    check(tail.error == RenderError::numeric_overflow && !tail.audio, "failed flush preserves filter history");
+    session->reset(7);
+    tail = session->flush();
+    check(tail.error == RenderError::none && !tail.audio, "reset clears failed tail");
+}
+
 void periodic_zone_bounds() {
     auto session = renderer(seven_one_four_target());
     const auto pcm = [&](double source, double start, double end) {
@@ -1671,6 +1732,8 @@ int main() {
         screen_ear_reference();
         diffuse_ear_reference();
         diffuse_lifecycle();
+        decorrelation_tail_overflow();
+        decorrelation_input_overflow();
         periodic_zone_bounds();
         adm_direct_routing();
         adm_direct_mixing_and_lifecycle();
