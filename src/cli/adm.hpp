@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// ADM/BW64 files in the CLI through libooa's C reader: the programme catalogue,
-// the physical tracks with their CHNA rows and TrackUIDs, inspect, and render
-// through the scene renderer.
+// ADM/BW64 file and programme catalogues, per-programme inspection and rendering.
 #pragma once
 #include "metadata.hpp"
 #include <filesystem>

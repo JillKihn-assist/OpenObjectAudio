@@ -154,10 +154,19 @@ def render_call(library, channels: int, capacity: int, call, fail) -> Optional[R
 
 def create_native(library, frame: SceneFrame) -> NativeFrame:
     """Recreates a Python-owned SceneFrame in libooa (frame_create copies everything)."""
+    sample_count = unsigned("sample_count", frame.sample_count, 32)
+    plane_count = unsigned("plane_count", len(frame.planes), 32)
+    if len(frame.signal_ids) != plane_count:
+        raise ValueError("signal_ids and planes must have the same length")
     keep = []  # ctypes storage alive until frame_create returns.
-    planes = (PlaneDesc * len(frame.planes))()
+    planes = (PlaneDesc * plane_count)()
     for i, (signal_id, values) in enumerate(zip(frame.signal_ids, frame.planes)):
-        storage = (C.c_float * len(values)).from_buffer_copy(values) if len(values) else (C.c_float * 1)()
+        signal_id = unsigned("signal_id", signal_id, 64)
+        if not isinstance(values, array.array) or values.typecode != "f" or values.itemsize != C.sizeof(C.c_float):
+            raise TypeError(f"PCM plane {i} must be a float32 array('f')")
+        if len(values) < sample_count:
+            raise ValueError(f"PCM plane {i} must contain at least {sample_count} samples")
+        storage = (C.c_float * sample_count).from_buffer_copy(values) if sample_count else (C.c_float * 1)()
         keep.append(storage)
         planes[i] = PlaneDesc(C.sizeof(PlaneDesc), signal_id, C.cast(storage, C.POINTER(C.c_float)), 1)
     elements = (ElementDesc * len(frame.elements))()
@@ -219,10 +228,10 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
         elements[i] = desc
     desc = sized(FrameDesc)
     desc.epoch, desc.sample_rate, desc.sample_count, desc.start_sample = (frame.epoch, frame.sample_rate,
-                                                                          frame.sample_count, frame.start_sample)
+                                                                          sample_count, frame.start_sample)
     begin, end = frame.codec_valid
     desc.codec_valid = Range(begin is not None, end is not None, begin or 0, end or 0)
-    desc.planes = Array(C.cast(planes, P), len(frame.planes), C.sizeof(PlaneDesc))
+    desc.planes = Array(C.cast(planes, P), plane_count, C.sizeof(PlaneDesc))
     desc.elements = Array(C.cast(elements, P), len(frame.elements), C.sizeof(ElementDesc))
     out = P()
     status = _call(library, "frame_create", C.addressof(desc), C.byref(out))

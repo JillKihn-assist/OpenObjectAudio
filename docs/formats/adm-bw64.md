@@ -49,7 +49,7 @@ DirectSpeakers 采用 BS.2127 的块内固定增益合同，相邻块在边界�
 
 X 向右、Y 向前、Z 向上，扬声器立方体在三轴上各占 −1…1。场景帧按原样保留 X/Y/Z：对象运动为 `AdmCartesianRamp`（C 接口 `OOA_ADM_CARTESIAN`，端点的 `position` 即 X/Y/Z），DirectSpeakers 元素带 `cartesian` 位置，此时不使用其 polar 字段。profile 标识保持 `adm_direct_polar_v1`。
 
-渲染按 [BS.2127 §10](https://www.itu.int/rec/R-REC-BS.2127/en) 的点转换求方向和距离，再交给与 polar 相同的点源面板器或 DirectSpeakers 面板器；运动仍在两个端点的扬声器增益之间插值。转换后的距离等于 max(|X|, |Y|, |Z|)：立方体表面为 1，内部小于 1，外部大于 1，按下文的距离规则处理。同一通道里首尾相接、需要插值的两个块须使用同一坐标系，不相接的块不受限制。DirectSpeakers 仍先按标签与 common pack 路由，标签对应不到目标扬声器时才使用转换后的位置；Cartesian bounds 返回 `unsupported`。
+渲染按 [BS.2127 §10](https://www.itu.int/rec/R-REC-BS.2127/en) 的点转换求方向和距离，再交给与 polar 相同的点源面板器或 DirectSpeakers 面板器；运动仍在两个端点的扬声器增益之间插值。转换后的距离等于 max(|X|, |Y|, |Z|)：立方体表面为 1，内部小于 1，外部大于 1，按下文的距离规则处理。连续 Objects 块存在正时长插值时，前后块须使用同一坐标系。零时长 jump 在边界直接采用新块的坐标和增益。DirectSpeakers 仍先按标签与 common pack 路由，标签对应不到目标扬声器时才使用转换后的位置；Cartesian bounds 返回 `unsupported`。
 
 BS.2127 为 Cartesian 元数据规定的是 allocentric 面板器。本实现采用转换路径，与 Python EAR 先 `to_polar` 再渲染的结果一致；转换后正好落在扬声器方向上的位置两者相同，其他位置可能明显不同。参考对照与差异见[渲染合同](../rendering.md#adm-cartesian-坐标)。
 
@@ -75,11 +75,13 @@ polar 块的 `channelLock` 及其 `maxDistance` 进入场景帧（`AdmChannelLoc
 
 ## 命令行
 
-`ooa` CLI 通过同一 C 接口读取带 ADM 元数据的 WAVE、RF64 与 BW64 文件：`programmes` 列出节目并逐个检查能否打开，`tracks` 按物理轨列出各节目的 TrackUID、CHNA 行与对象路径，`inspect` 报告源长度、声明长度、实际可读长度、绑定与逐块场景，`render` 经场景渲染器写出恰为可读长度的 WAVE，sidecar 记录扬声器身份与渲染 profile。没有 ADM 区块的普通 WAVE 不进入 ADM 路径。见[文件工具](../HOST_API.md#admbw64-文件)。
+`ooa` CLI 从带 ADM 元数据的 WAVE、RF64 与 BW64 文件读取目录，并通过 C 接口打开具体呈现。`programmes` 列出节目及各自的可读状态，`tracks` 列出物理轨和已绑定的 TrackUID、CHNA 行与对象路径。默认呈现不可读时，目录仍包含其他节目的状态和绑定。`inspect` 报告所选呈现的源长度、声明长度、实际可读长度、绑定与逐块场景，`render` 经场景渲染器写出恰为可读长度的 WAVE，sidecar 记录扬声器身份与渲染 profile。见[文件工具](../HOST_API.md#admbw64-文件)。
 
 ## C++ 消费与所有权
 
-使用[独立安装说明](../../tests/installed_adm/README.md)配置 `OpenObjectAudioAdm::adm`。一个 worker 串行使用一个 reader：
+使用[独立安装说明](../../tests/installed_adm/README.md)配置 `OpenObjectAudioAdm::adm`。`AdmReader::read_catalogue(path)` 返回源 PCM 格式、总帧数、按文档顺序排列的节目定义和默认节目 ID。容器与文档解析成功即可取得目录。节目的实际可读性、元素绑定及时间线由 `open` 确定。
+
+一个 worker 串行使用一个 reader：
 
 1. `AdmReader::open(path, options)` 或传入独占的 `std::istream`；打开阶段完成元数据、选择、绑定与时序验证。
 2. 保存 `metadata()`，按其采样率和相同 epoch 创建 `EarRenderer`。
