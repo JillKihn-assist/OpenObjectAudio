@@ -211,12 +211,16 @@ void gains_at(const Gains& first, const Gains& last, std::uint64_t phase,
 // Whether angle x lies in the range running anticlockwise from start to end,
 // within tol degrees (BS.2127; a range of a full turn holds every angle).
 static bool inside_angle_range(double x, double start, double end, double tol) {
-    while (end - 360.0 > start) end -= 360.0;
-    while (end < start) end += 360.0;
-    const double start_tol = start - tol;
-    while (x - 360.0 >= start_tol) x -= 360.0;
-    while (x < start_tol) x += 360.0;
-    return x <= end + tol;
+    const auto azimuth = [](double degrees) {
+        const double wrapped = std::remainder(degrees, 360.0);
+        return wrapped == 180.0 ? -180.0 : wrapped;
+    };
+    // Reduce the endpoints separately: even finite endpoints can overflow on subtraction.
+    const double first = azimuth(start), last = azimuth(end);
+    if (first == last && end > start) return true; // A positive whole number of turns.
+    const double width = last < first ? (last + 360.0) - first : last - first;
+    const double offset = std::remainder(x - first, 360.0);
+    return (offset < -tol ? offset + 360.0 : offset) <= width + tol;
 }
 
 // Unit vector in the BS.2127 convention: azimuth left, elevation up, y front.
