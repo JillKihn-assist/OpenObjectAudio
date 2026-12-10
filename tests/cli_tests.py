@@ -1751,7 +1751,7 @@ def wave_planes(path):
 
 
 class AdmFileTests(unittest.TestCase):
-    """ADM/BW64 files through libooa's ADM reader: catalogue, tracks, inspect and render."""
+    """ADM/BW64 directory, track bindings, programme inspection and rendering."""
 
     @classmethod
     def setUpClass(cls):
@@ -1824,6 +1824,51 @@ class AdmFileTests(unittest.TestCase):
                           for b in second["bindings"]],
                          [("APR_1001", "ATU_00000002", 0,
                            [{"id": "AO_1001", "occurrence": i, "alternative_value_set": None}]) for i in range(2)])
+
+    def test_unreadable_default_keeps_other_programmes_and_tracks(self):
+        path = self.work / "unreadable-default.wav"
+        bed, point = self.rows("programmes", path)
+        self.assertEqual([(r["id"], r["default"], r["readable"], r["readable_frames"]) for r in (bed, point)],
+                         [("APR_1002", False, True, 2), ("APR_1001", True, False, None)])
+        self.assertEqual((point["diagnostic"]["stage"], point["diagnostic"]["status_name"]),
+                         ("timeline", "unsupported"))
+        self.assertIsNotNone(point["diagnostic"]["xml_line"])
+        first, second, unreadable = self.rows("tracks", path)
+        binding, = first["bindings"]
+        self.assertEqual((first["track"], binding["programme"], binding["track_uid"], binding["chna_row"]),
+                         (1, "APR_1002", "ATU_00000001", 2))
+        self.assertEqual((second["track"], second["bindings"]), (2, []))
+        self.assertEqual((unreadable["type"], unreadable["programme"], unreadable["diagnostic"]),
+                         ("programme_unreadable", "APR_1001", point["diagnostic"]))
+        inspected = self.rows("inspect", path, "--programme", "APR_1002")
+        self.assertEqual((inspected[0]["programme"], inspected[-1]["samples"]), ("APR_1002", 2))
+
+    def test_catalogue_keeps_tracks_when_every_presentation_is_unreadable(self):
+        for fixture_name, ids in (("unreadable-programmes.wav", ["APR_1002", "APR_1001"]),
+                                  ("unreadable-root.wav", [None])):
+            with self.subTest(fixture=fixture_name):
+                path = self.work / fixture_name
+                programmes = self.rows("programmes", path)
+                self.assertEqual([(r["id"], r["default"], r["readable"]) for r in programmes],
+                                 [(identifier, i == len(ids) - 1, False) for i, identifier in enumerate(ids)])
+                self.assertTrue(all(r["diagnostic"]["status_name"] == "unsupported" for r in programmes))
+                first, second, *unreadable = self.rows("tracks", path)
+                self.assertEqual([(r["track"], r["sample_rate"], r["frames"], r["bindings"]) for r in (first, second)],
+                                 [(1, 48000, 4, []), (2, 48000, 4, [])])
+                self.assertEqual([(r["type"], r["programme"], r["diagnostic"]) for r in unreadable],
+                                 [("programme_unreadable", r["id"], r["diagnostic"]) for r in programmes])
+
+    def test_unreadable_default_render_leaves_no_output(self):
+        self.require_renderer()
+        path = self.work / "unreadable-default.wav"
+        output = self.work / "unreadable-render.wav"
+        refused = self.run_cli("render", path, "--target", "2.0", "-o", output, code=1)
+        diagnostic = self.diagnostic(refused)
+        self.assertEqual((diagnostic["operation"], diagnostic["stage"], diagnostic["status_name"]),
+                         ("adm_reader_open", "timeline", "unsupported"))
+        self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+        self.run_cli("render", path, "--programme", "APR_1002", "--target", "2.0", "-o", output)
+        self.assertEqual(wave_planes(output), [[0.25, 0.125], [0.0, 0.0]])
 
     def test_inspect_reports_lengths_paths_and_exact_motion_times(self):
         rows = self.rows("inspect", self.work / "programmes.wav")
@@ -2046,7 +2091,10 @@ class AdmFileTests(unittest.TestCase):
         self.assertGreater(diagnostic["xml_line"], 1)
         self.assertIsNotNone(diagnostic["xml_column"])
         self.assertFalse(diagnostic["message"] == "")
-        self.run_cli("programmes", broken, code=1)
+        for command in ("programmes", "tracks"):
+            catalogue_error = self.diagnostic(self.run_cli(command, broken, code=1))
+            self.assertEqual({k: v for k, v in catalogue_error.items() if k != "operation"},
+                             {k: v for k, v in diagnostic.items() if k != "operation"})
         if not self.renders:
             self.assertIn(b"scene renderer", self.run_cli("render", self.work / "height-bed.wav", "--target", "2.0",
                                                           "-o", output, code=1).stderr)

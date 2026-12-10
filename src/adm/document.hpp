@@ -90,5 +90,6 @@ struct ParsedDocument {
 // All time and ordered reference occurrences belong to the source projection.
 // The typed graph supplies element lookup and non-timing typed values.
 ParsedDocument parse_document(std::string axml, std::span<const ChnaEntry> chna, const XmlLimits& limits);
+std::optional<std::string> default_programme_id(const ParsedDocument& document);
 
 } // namespace ooa::adm_detail

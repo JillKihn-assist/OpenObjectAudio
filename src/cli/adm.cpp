@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "adm.hpp"
+#ifdef OOA_CLI_ADM
+#include "../api/adm_diagnostic.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <fstream>
@@ -7,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -18,6 +22,12 @@ using json::object;
 using json::value;
 
 namespace {
+uint32_t le32(const unsigned char *p) {
+    return p[0] | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+}
+uint64_t le64(const unsigned char *p) { return le32(p) | uint64_t(le32(p + 4)) << 32; }
+
+#ifdef OOA_CLI_ADM
 // The CLI's render targets that the scene renderer may accept for ADM content;
 // the renderer decides which layouts each kind of element supports.
 const std::map<std::string, std::pair<uint32_t, unsigned>> targets{
@@ -30,10 +40,7 @@ constexpr uint32_t block_frames = 4096;
 
 template <class T> value known(uint32_t present, T v) { return present ? value(v) : value(nullptr); }
 value text(const char *s) { return s ? value(s) : value(nullptr); }
-uint32_t le32(const unsigned char *p) {
-    return p[0] | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
-}
-uint64_t le64(const unsigned char *p) { return le32(p) | uint64_t(le32(p + 4)) << 32; }
+value text(const std::optional<std::string> &s) { return s ? value(*s) : value(nullptr); }
 
 const char *status_name(ooa_status s) {
     static constexpr std::array<const char *, 14> errors{
@@ -54,6 +61,30 @@ object adm_diagnostic(const ooa_adm_diagnostic &d) {
             {"xml_column", known(d.xml_column_known, d.xml_column)},
             {"chna_row", known(d.chna_row_known, d.chna_row)},
             {"message", std::string(d.message)}};
+}
+
+[[noreturn]] void fail_adm(const ooa_adm_diagnostic &diagnostic, const char *operation) {
+    auto row = adm_diagnostic(diagnostic);
+    row["type"] = "diagnostic";
+    row["operation"] = operation;
+    row["format"] = "adm";
+    emit(std::cerr, std::move(row));
+    throw std::runtime_error(std::string(operation) + ": " + diagnostic.message);
+}
+
+ooa::AdmCatalogue read_catalogue(const fs::path &path) {
+    try {
+        return ooa::AdmReader::read_catalogue(path);
+    } catch (const ooa::AdmReaderError &error) {
+        ooa_adm_diagnostic diagnostic{};
+        ooa::adm_detail::copy_diagnostic(diagnostic, error.diagnostic());
+        fail_adm(diagnostic, "adm_read_catalogue");
+    } catch (const std::bad_alloc &) {
+        ooa_adm_diagnostic diagnostic{};
+        diagnostic.status = OOA_OUT_OF_MEMORY;
+        diagnostic.stage = OOA_ADM_STAGE_READER;
+        fail_adm(diagnostic, "adm_read_catalogue");
+    }
 }
 
 ooa_status OOA_CALL read_at(void *context, uint64_t offset, uint8_t *dst, uint64_t size) {
@@ -102,17 +133,8 @@ class Reader {
     Reader &operator=(const Reader &) = delete;
 
     bool opened() const { return status_ == OOA_OK; }
-    // Reports the failure of open or of a later call and stops the command.
-    [[noreturn]] void fail(const char *operation) const {
-        auto row = adm_diagnostic(diagnostic_);
-        row["type"] = "diagnostic";
-        row["operation"] = operation;
-        row["format"] = "adm";
-        emit(std::cerr, std::move(row));
-        throw std::runtime_error(std::string(operation) + ": " + diagnostic_.message);
-    }
     void require_open() const {
-        if (!opened()) fail("adm_reader_open");
+        if (!opened()) fail_adm(diagnostic_, "adm_reader_open");
     }
     const ooa_adm_diagnostic &diagnostic() const { return diagnostic_; }
     const ooa_adm_metadata_view &info() const { return info_; }
@@ -122,7 +144,7 @@ class Reader {
         ooa_frame *frame = nullptr;
         const auto status = api_.adm_reader_read(reader_, block_frames, &frame, &diagnostic_);
         if (status == OOA_END) return {nullptr, api_.frame_release};
-        if (status != OOA_OK) fail("adm_reader_read");
+        if (status != OOA_OK) fail_adm(diagnostic_, "adm_reader_read");
         return {frame, api_.frame_release};
     }
 
@@ -136,18 +158,9 @@ class Reader {
     ooa_status status_{};
 };
 
-array programme_list(const ooa_api_v1 &api, const ooa_adm_metadata *m, uint64_t count) {
-    array ids;
-    for (uint64_t i = 0; i < count; ++i) {
-        auto p = sized<ooa_adm_programme_view>();
-        require(api.adm_programme(m, i, &p), "adm_programme");
-        ids.emplace_back(p.id);
-    }
-    return ids;
-}
-object programme_row(const ooa_adm_programme_view &p) {
-    return {{"type", "programme"}, {"format", "adm"}, {"id", p.id}, {"name", p.name},
-            {"start", text(p.start)},  {"end", text(p.end)}};
+object programme_row(value id, value name, value start, value end) {
+    return {{"type", "programme"}, {"format", "adm"}, {"id", std::move(id)}, {"name", std::move(name)},
+            {"start", std::move(start)}, {"end", std::move(end)}};
 }
 // The complementary groups the presentation reaches, each with its members
 // (the default first) and the one presented.
@@ -497,6 +510,7 @@ class Render {
     fs::path segment_;
     uint32_t tail_ = 0; // Samples after the readable frames' output.
 };
+#endif // OOA_CLI_ADM
 } // namespace
 
 bool adm_wave(const fs::path &path) {
@@ -543,57 +557,43 @@ bool adm_wave(const fs::path &path) {
     return false;
 }
 
+#ifdef OOA_CLI_ADM
 void adm_programmes(const ooa_api_v1 &api, const AdmRequest &request) {
-    Reader file(api, request.input, std::nullopt, 1);
-    file.require_open();
-    const auto &info = file.info();
-    if (!info.programme_count) {
-        // Without an audioProgramme the reader presents the root objects.
-        emit(std::cout, {{"type", "programme"}, {"format", "adm"}, {"id", nullptr}, {"name", nullptr},
-                         {"start", nullptr}, {"end", nullptr}, {"default", true}, {"readable", true},
-                         {"elements", info.element_count}, {"readable_frames", info.readable_frames},
-                         {"diagnostic", nullptr}});
-        return;
-    }
-    const std::string fallback = info.selected_programme ? info.selected_programme : "";
-    for (uint64_t i = 0; i < info.programme_count; ++i) {
-        auto p = sized<ooa_adm_programme_view>();
-        require(api.adm_programme(file.metadata(), i, &p), "adm_programme");
-        auto row = programme_row(p);
-        row["default"] = fallback == p.id;
+    const auto catalogue = read_catalogue(request.input);
+    const auto describe = [&](const std::optional<std::string> &id, object row) {
+        row["default"] = id == catalogue.default_programme;
         // Each programme is opened as render or inspect would open it.
-        Reader selected(api, request.input, std::string(p.id), 1);
-        row["readable"] = selected.opened();
-        row["elements"] = selected.opened() ? value(selected.info().element_count) : value(nullptr);
-        row["readable_frames"] = selected.opened() ? value(selected.info().readable_frames) : value(nullptr);
-        row["declared_programme_frames"] =
-            selected.opened() ? known(selected.info().declared_programme_frames_known,
-                                      selected.info().declared_programme_frames)
-                              : value(nullptr);
-        row["diagnostic"] = selected.opened() ? value(nullptr) : value(adm_diagnostic(selected.diagnostic()));
+        Reader selected(api, request.input, id, 1);
+        const bool readable = selected.opened();
+        const auto &info = selected.info();
+        row["readable"] = readable;
+        row["elements"] = readable ? value(info.element_count) : value(nullptr);
+        row["readable_frames"] = readable ? value(info.readable_frames) : value(nullptr);
+        if (id) {
+            row["declared_programme_frames"] =
+                readable ? known(info.declared_programme_frames_known, info.declared_programme_frames) : value(nullptr);
+        }
+        row["diagnostic"] = readable ? value(nullptr) : value(adm_diagnostic(selected.diagnostic()));
         emit(std::cout, std::move(row));
-    }
+    };
+    if (catalogue.programmes.empty())
+        describe(std::nullopt, programme_row(nullptr, nullptr, nullptr, nullptr));
+    for (const auto &p : catalogue.programmes)
+        describe(p.id, programme_row(value(p.id), value(p.name), text(p.start), text(p.end)));
 }
 
 void adm_tracks(const ooa_api_v1 &api, const AdmRequest &request) {
-    Reader file(api, request.input, std::nullopt, 1);
-    file.require_open();
-    const auto &info = file.info();
+    const auto catalogue = read_catalogue(request.input);
     // Each physical track with the bindings that every readable programme makes to it.
-    std::vector<array> bindings(info.channels);
-    std::vector<std::optional<std::string>> programmes;
-    if (!info.programme_count)
-        programmes.emplace_back();
-    for (const auto &id : programme_list(api, file.metadata(), info.programme_count))
-        programmes.emplace_back(std::string(id.as_string()));
+    std::vector<array> bindings(catalogue.channels);
     array unreadable;
-    for (const auto &programme : programmes) {
+    const auto collect = [&](const std::optional<std::string> &programme) {
         Reader selected(api, request.input, programme, 1);
         if (!selected.opened()) {
-            auto d = adm_diagnostic(selected.diagnostic());
-            unreadable.push_back(object{{"programme", programme ? value(*programme) : value(nullptr)},
-                                        {"diagnostic", std::move(d)}});
-            continue;
+            unreadable.push_back(object{{"type", "programme_unreadable"}, {"format", "adm"},
+                                        {"programme", text(programme)},
+                                        {"diagnostic", adm_diagnostic(selected.diagnostic())}});
+            return;
         }
         for (uint64_t i = 0; i < selected.info().element_count; ++i) {
             auto row = binding_row(api, selected.metadata(), i);
@@ -602,25 +602,22 @@ void adm_tracks(const ooa_api_v1 &api, const AdmRequest &request) {
             const auto index = track.to_number<uint64_t>();
             if (index < 1 || index > bindings.size()) throw std::runtime_error("binding names a track beyond the file");
             row.erase("type");
-            row["programme"] = programme ? value(*programme) : value(nullptr);
+            row["programme"] = text(programme);
             bindings[index - 1].push_back(std::move(row));
         }
-    }
-    for (uint32_t i = 0; i < info.channels; ++i)
+    };
+    if (catalogue.programmes.empty()) collect(std::nullopt);
+    for (const auto &p : catalogue.programmes) collect(p.id);
+    for (uint32_t i = 0; i < catalogue.channels; ++i)
         emit(std::cout, {{"type", "track"},
                          {"format", "adm"},
                          {"track", i + 1},
                          {"codec", "pcm"},
-                         {"bits_per_sample", info.bits_per_sample},
-                         {"sample_rate", info.sample_rate},
-                         {"frames", info.source_frames},
+                         {"bits_per_sample", catalogue.bits_per_sample},
+                         {"sample_rate", catalogue.sample_rate},
+                         {"frames", catalogue.source_frames},
                          {"bindings", std::move(bindings[i])}});
-    for (auto &row : unreadable) {
-        auto r = std::move(row.as_object());
-        r["type"] = "programme_unreadable";
-        r["format"] = "adm";
-        emit(std::cout, std::move(r));
-    }
+    for (auto &row : unreadable) emit(std::cout, std::move(row.as_object()));
 }
 
 void adm_consume(const ooa_api_v1 &api, const AdmRequest &request) {
@@ -637,7 +634,7 @@ void adm_consume(const ooa_api_v1 &api, const AdmRequest &request) {
     for (uint64_t i = 0; i < info.programme_count; ++i) {
         auto p = sized<ooa_adm_programme_view>();
         require(api.adm_programme(file.metadata(), i, &p), "adm_programme");
-        auto row = programme_row(p);
+        auto row = programme_row(p.id, p.name, text(p.start), text(p.end));
         row["selected"] = info.selected_programme && std::string_view(info.selected_programme) == p.id;
         emit(report.out(), std::move(row));
     }
@@ -662,4 +659,5 @@ void adm_consume(const ooa_api_v1 &api, const AdmRequest &request) {
     emit(report.out(), {{"type", "end"}, {"frames", frames}, {"samples", samples}, {"exported_samples", exported}});
     report.publish();
 }
+#endif // OOA_CLI_ADM
 } // namespace cli

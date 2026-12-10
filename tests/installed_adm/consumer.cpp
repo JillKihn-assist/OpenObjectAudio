@@ -103,6 +103,18 @@ void check_xml_error(const std::filesystem::path& path) {
     throw std::runtime_error("accepted invalid AXML");
 }
 
+void check_catalogue(const std::filesystem::path& path) {
+    ooa::AdmReaderLimits limits;
+    limits.max_pcm_bytes_per_read = 1;
+    limits.max_binding_work = 1;
+    const auto catalogue = ooa::AdmReader::read_catalogue(path, limits);
+    check(catalogue.sample_rate == 48'000 && catalogue.channels == 2 &&
+          catalogue.bits_per_sample == 16 && catalogue.source_frames == 4, "incorrect catalogue source format");
+    check(catalogue.programmes.size() == 2 && catalogue.programmes[0].id == "APR_1002" &&
+          catalogue.programmes[1].id == "APR_1001" && catalogue.default_programme == "APR_1001" &&
+          catalogue.programmes[1].end == "01:00:00.00008S48000", "incorrect programme catalogue");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -114,10 +126,11 @@ int main(int argc, char** argv) {
 #endif
         check_reader(fixtures / "common-stereo.wav");
         check_xml_error(fixtures / "invalid-axml.wav");
+        check_catalogue(fixtures / "programmes.wav");
 #ifdef OOA_TEST_COEXISTENCE
         check_coexistence();
 #endif
-        std::cout << "ADM SDK read, seek, retained frames and stereo rendering verified\n";
+        std::cout << "ADM SDK catalogue, read, seek, retained frames and stereo rendering verified\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
