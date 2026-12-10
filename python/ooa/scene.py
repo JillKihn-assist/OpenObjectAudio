@@ -45,7 +45,7 @@ class ExtentStruct(C.Structure):
 
 class ObjectParamsStruct(C.Structure):
     _fields_ = [("struct_size", U32), ("channel_lock", U32), ("max_distance_known", U32), ("reserved", U32),
-                ("max_distance", F64)]
+                ("max_distance", F64), ("divergence", F64), ("azimuth_range", F64)]
 
 
 class ElementView(C.Structure):
@@ -164,6 +164,7 @@ class Endpoint:
     # ADM width, height, depth: degrees and distance for polar, 0 to 1 for Cartesian.
     extent: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     channel_lock: Optional[ChannelLock] = None  # ADM polar endpoints only.
+    divergence: Tuple[float, float] = (0.0, 0.0)  # ADM polar objectDivergence value and azimuth range.
 
 
 @dataclass(frozen=True)
@@ -251,14 +252,21 @@ def _fraction(f: FractionStruct) -> Fraction:
     return Fraction(f.numerator, f.denominator) if f.numerator else Fraction(0)
 
 
+def _has_field(value: C.Structure, name: str) -> bool:
+    field = getattr(type(value), name)
+    return field.offset + field.size <= value.struct_size
+
+
 def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None, params=None) -> Endpoint:
     size = (extent.width, extent.height, extent.depth) if extent is not None else (0.0, 0.0, 0.0)
-    lock = None
+    lock, divergence = None, (0.0, 0.0)
     if params:
         p = params.contents
-        if p.channel_lock:
-            lock = ChannelLock(p.max_distance if p.max_distance_known else None)
-    return Endpoint((e.position.x, e.position.y, e.position.z), e.gain, size, lock)
+        if _has_field(p, "channel_lock") and p.channel_lock:
+            lock = ChannelLock(p.max_distance if _has_field(p, "max_distance") and p.max_distance_known else None)
+        divergence = (p.divergence if _has_field(p, "divergence") else 0.0,
+                      p.azimuth_range if _has_field(p, "azimuth_range") else 0.0)
+    return Endpoint((e.position.x, e.position.y, e.position.z), e.gain, size, lock, divergence)
 
 
 def copy_frame(library, frame) -> SceneFrame:

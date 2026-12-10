@@ -85,20 +85,28 @@ ooa_status object_params(const ooa_adm_object_params* input, AdmPolarState& stat
         return OOA_INVALID_ARGUMENT;
     if (p.channel_lock)
         state.channel_lock = AdmChannelLock{p.max_distance_known ? std::optional(p.max_distance) : std::nullopt};
+    state.divergence = {p.divergence, p.azimuth_range}; // SceneFrame::create checks the ranges.
     return OOA_OK;
 }
 bool processed(const ooa_adm_object_params* input) {
     if (!input)
         return false;
     ooa_adm_object_params p{};
-    return host::input(input, p, sizeof(uint32_t)) != OOA_OK || p.channel_lock || p.max_distance_known;
+    return host::input(input, p, sizeof(uint32_t)) != OOA_OK || p.channel_lock || p.max_distance_known ||
+           p.divergence != 0 || p.azimuth_range != 0;
 }
 std::optional<ooa_adm_object_params> object_params(const AdmPolarState& state) {
-    if (!state.channel_lock)
+    const auto& divergence = state.divergence;
+    if (!state.channel_lock && divergence.value == 0 && divergence.azimuth_range == 0)
         return std::nullopt;
-    ooa_adm_object_params p{sizeof(ooa_adm_object_params), 1};
-    p.max_distance_known = state.channel_lock->max_distance.has_value();
-    p.max_distance = state.channel_lock->max_distance.value_or(0.0);
+    ooa_adm_object_params p{sizeof(ooa_adm_object_params)};
+    if (state.channel_lock) {
+        p.channel_lock = 1;
+        p.max_distance_known = state.channel_lock->max_distance.has_value();
+        p.max_distance = state.channel_lock->max_distance.value_or(0.0);
+    }
+    p.divergence = divergence.value;
+    p.azimuth_range = divergence.azimuth_range;
     return p;
 }
 ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {

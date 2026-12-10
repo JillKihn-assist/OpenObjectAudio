@@ -46,6 +46,13 @@ struct AdmChannelLock {
     std::optional<double> max_distance;
 };
 
+// ADM objectDivergence: value 0 (none) to 1 splits the object into a centre
+// source and two sources azimuth_range degrees (0 to 180) to either side.
+struct AdmDivergence {
+    double value{};
+    double azimuth_range{};
+};
+
 struct AdmPolarState {
     double azimuth{};   // ADM degrees, left positive.
     double elevation{}; // ADM degrees, up positive.
@@ -53,6 +60,7 @@ struct AdmPolarState {
     double gain{1.0};   // Linear amplitude.
     AdmExtent extent{};
     std::optional<AdmChannelLock> channel_lock; // Absent when the block does not lock.
+    AdmDivergence divergence{};
 };
 
 // ADM Cartesian coordinates as authored: x right, y front, z up, with the

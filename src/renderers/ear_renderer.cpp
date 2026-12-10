@@ -248,6 +248,7 @@ struct EarRenderer::ObjectPanner {
     std::vector<std::size_t> targets;
     std::vector<double> direct, diffuse;
     std::vector<Loudspeaker> loudspeakers; // In channel lock priority order.
+    std::vector<double> power;
 
     // The loudspeaker a channel-locked position moves to, if any lies within
     // max_distance. Distances within 1e-5 of the nearest count as equal.
@@ -311,15 +312,49 @@ struct EarRenderer::ObjectPanner {
     }
 
     void gains(const AdmPolarState& state, Gains& out) {
+        double azimuth = state.azimuth, elevation = state.elevation, distance = state.distance;
         if (state.channel_lock) {
-            if (const auto* speaker =
-                    lock(unit_vector(state.azimuth, state.elevation, state.distance), *state.channel_lock)) {
+            if (const auto* speaker = lock(unit_vector(azimuth, elevation, distance), *state.channel_lock)) {
                 // The locked source takes the loudspeaker's position at unit distance.
-                gains(speaker->azimuth, speaker->elevation, state.gain, out, state.extent, 1.0);
-                return;
+                azimuth = speaker->azimuth;
+                elevation = speaker->elevation;
+                distance = 1.0;
             }
         }
-        gains(state.azimuth, state.elevation, state.gain, out, state.extent, state.distance);
+        if (state.divergence.value == 0.0)
+            gains(azimuth, elevation, state.gain, out, state.extent, distance);
+        else
+            diverge(azimuth, elevation, distance, state, out);
+    }
+
+    // BS.2127 object divergence: a centre source with weight (1 - v) / (v + 1)
+    // and two with weight v / (v + 1), turned azimuth_range degrees to either
+    // side within the object's own coordinate system (front towards the
+    // object, right horizontal), at the same distance and size. Each is panned
+    // and the weighted gain powers summed.
+    void diverge(double azimuth, double elevation, double distance, const AdmPolarState& state, Gains& out) {
+        const double value = state.divergence.value;
+        const double side = value / (value + 1.0), centre = (1.0 - value) / (value + 1.0);
+        const auto right = unit_vector(azimuth - 90.0, 0.0), front = unit_vector(azimuth, elevation);
+        const double range = state.divergence.azimuth_range * std::numbers::pi / 180.0;
+        power.assign(direct.size(), 0.0);
+        const auto add = [&](double weight, double source_azimuth, double source_elevation) {
+            calculate(source_azimuth, source_elevation, 1.0, state.extent, distance);
+            for (std::size_t c = 0; c < direct.size(); ++c) power[c] += weight * direct[c] * direct[c];
+        };
+        add(centre, azimuth, elevation);
+        for (const double turn : {range, -range}) {
+            const double x = -std::sin(turn) * distance, y = std::cos(turn) * distance;
+            const std::array<double, 3> p{x * right[0] + y * front[0], x * right[1] + y * front[1],
+                                          x * right[2] + y * front[2]};
+            add(side, std::atan2(-p[0], p[1]) * 180.0 / std::numbers::pi,
+                std::atan2(p[2], std::hypot(p[0], p[1])) * 180.0 / std::numbers::pi);
+        }
+        for (std::size_t c = 0; c < power.size(); ++c) {
+            const double gain = std::sqrt(power[c]) * state.gain;
+            if (!(std::abs(gain) <= std::numeric_limits<float>::max())) throw RenderError::numeric_overflow;
+            out[c] = static_cast<float>(gain);
+        }
     }
 
     // BS.2127 section 10 converts the position and the size with it. The

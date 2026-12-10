@@ -65,10 +65,10 @@ std::string block(std::string body, std::string attrs = {}, int az = 0) {
 }
 std::string gain(int value) { return ref("gain", std::to_string(value)); }
 BoundPresentation bind_source(std::string body, const std::vector<ChnaEntry>& tracks = mono,
-                              PcmFormat fmt = {48000, 2, 24, 8}) {
+                              PcmFormat fmt = {48000, 2, 24, 8}, std::string version = "ITU-R_BS.2076-3") {
     auto xml = body.empty()
                    ? std::string{}
-                   : "<audioFormatExtended version='ITU-R_BS.2076-3'>" + body + "</audioFormatExtended>";
+                   : "<audioFormatExtended version='" + version + "'>" + body + "</audioFormatExtended>";
     auto doc = std::make_shared<ParsedDocument>(parse_document(std::move(xml), tracks, xml_limits));
     return compile_presentation(std::move(doc), fmt, {}, {1000000});
 }
@@ -201,7 +201,7 @@ void validation() {
     for (const auto* body :
          {"<screenRef>1</screenRef>",
           "<zoneExclusion><zone minAzimuth='-45'/></zoneExclusion>",
-          "<objectDivergence>0.4</objectDivergence>", "<headLocked>1</headLocked>", "<future/>"})
+          "<headLocked>1</headLocked>", "<future/>"})
         rejects(Kind::unsupported, [&] { compile_timeline(source(block(body)), limits); });
     auto neutral =
         block("<cartesian>0</cartesian><width>0</width><height>0</height><depth>0</depth>"
@@ -532,6 +532,43 @@ void channel_lock() {
     check(e.path.ends_with("/channelLock"), "Cartesian channel lock " + e.path);
     compile_timeline(source(cblock(xyz("1", "1", "0"), "<channelLock maxDistance='0.5'>0</channelLock>")), limits);
 }
+void divergence() {
+    // Full divergence over 30 degrees moves a centre source onto the 5.1 front pair.
+    auto split = compile_timeline(source(block("<objectDivergence azimuthRange='30'>1</objectDivergence>")), limits);
+    auto pcm = render(split, 0, {1});
+    expect(pcm[2], {0});
+    expect(pcm[0], {std::sqrt(.5f)});
+    expect(pcm[1], {std::sqrt(.5f)});
+    auto plan = split.plan_frame(0, 1);
+    auto state = std::get<AdmPolarRamp>(std::get<MonoObject>(plan.elements.at(0).content).initial).last;
+    check(state.divergence.value == 1 && state.divergence.azimuth_range == 30, "authored divergence");
+    // Without azimuthRange, BS.2076-2 and later default to 0 degrees and earlier
+    // versions to 45: no spread at all, or one onto the 5.1 front pair and beyond.
+    auto later = compile_timeline(source(block("<objectDivergence>0.5</objectDivergence>")), limits);
+    plan = later.plan_frame(0, 1);
+    state = std::get<AdmPolarRamp>(std::get<MonoObject>(plan.elements.at(0).content).initial).last;
+    check(state.divergence.value == .5 && state.divergence.azimuth_range == 0, "BS.2076-2 default range");
+    expect(render(later, 0, {1})[2], {1});
+    // BS.2076-1 binds PCM through the classic track and stream formats.
+    const std::string at = "AT_00031001_01", as = "AS_00031001";
+    auto classic = defs(ac, pack, block("<objectDivergence>0.5</objectDivergence>")) +
+                   object("AO_1001", track_refs()) + "<audioTrackFormat audioTrackFormatID='" + at +
+                   "' audioTrackFormatName='T' formatLabel='0001'>" + ref("audioStreamFormatIDRef", as) +
+                   "</audioTrackFormat><audioStreamFormat audioStreamFormatID='" + as +
+                   "' audioStreamFormatName='S' formatLabel='0001'>" + ref("audioChannelFormatIDRef", ac) +
+                   ref("audioTrackFormatIDRef", at) + "</audioStreamFormat>";
+    auto earlier = compile_timeline(
+        bind_source(classic, {{1, uid, at, pack, 0}}, {48000, 1, 24, 8}, "ITU-R_BS.2076-1"), limits);
+    plan = earlier.plan_frame(0, 1);
+    state = std::get<AdmPolarRamp>(std::get<MonoObject>(plan.elements.at(0).content).initial).last;
+    check(state.divergence.azimuth_range == 45, "BS.2076-1 default range");
+    pcm = render(earlier, 0, {1});
+    check(pcm[2][0] < 1 && pcm[0][0] > .1f && pcm[1][0] > .1f, "default range spreads earlier documents");
+    auto e = rejects(Kind::unsupported, [&] {
+        compile_timeline(source(cblock(xyz("1", "1", "0"), "<objectDivergence>0.5</objectDivergence>")), limits);
+    });
+    check(e.path.ends_with("/objectDivergence"), "Cartesian divergence " + e.path);
+}
 void frame_label_budget() {
     const std::string label = "private:monitor-alternate-for-main";
     const std::string ch = "AC_00011001", ap = "AP_00011001";
@@ -649,13 +686,14 @@ int main() {
         extent();
         distance();
         channel_lock();
+        divergence();
         coordinate_jumps();
         frame_label_budget();
         gain_domain();
         frame_lifetime();
         wide_and_capacity();
         std::cout
-            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, extent, distance, channel lock, 16000 blocks passed\n";
+            << "ADM timeline: exact PCM, seek, bounds, controls, DirectSpeakers, Cartesian, extent, distance, channel lock, divergence, 16000 blocks passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

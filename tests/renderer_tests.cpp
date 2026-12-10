@@ -577,6 +577,58 @@ void channel_lock_ear_reference() {
           "channel lock moves the source onto the centre loudspeaker");
 }
 
+void divergence_ear_reference() {
+    // Python EAR 5bb17b4 GainCalc with objectDivergence, in each target's
+    // channel order: elevated, near and extended sources, ranges up to 180.
+    const std::vector<std::pair<AdmPolarState, std::vector<double>>> seven{
+        {AdmPolarState{0, 0, 1, 1, {0, 0, 0}, std::nullopt, AdmDivergence{0.5, 30}}, {0.57735026919, 0.57735026919, 0.57735026919, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{0, 0, 1, 1, {0, 0, 0}, std::nullopt, AdmDivergence{1, 30}}, {0.707106781187, 0.707106781187, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{0, 0, 1, 1, {0, 0, 0}, std::nullopt, AdmDivergence{0.3, 90}}, {0, 0, 0.733799385705, 0, 0.480384461415, 0.480384461415, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{30, 20, 1, 1, {0, 0, 0}, std::nullopt, AdmDivergence{0.5, 45}}, {0.261370650358, 0.121573338546, 0.381566965307, 0, 0.505897221449, 0, 0, 0, 0.580595342795, 0.415884488379, 0.0730006784398, 0}},
+        {AdmPolarState{-100, 0, 1, 1, {0, 0, 0}, std::nullopt, AdmDivergence{0.8, 60}}, {0, 0.650171526692, 0, 0, 0, 0.351430868297, 0.281745507827, 0.611876457715, 0, 0, 0, 0}},
+        {AdmPolarState{0, 70, 1, 1, {0, 0, 0}, std::nullopt, AdmDivergence{0.5, 45}}, {0, 0, 0, 0, 0.0195578138934, 0.0195578138934, 0, 0, 0.584663470621, 0.584663470621, 0.397223007941, 0.397223007941}},
+        {AdmPolarState{150, -20, 0.5, 1, {0, 0, 0}, std::nullopt, AdmDivergence{0.6, 20}}, {0.00990936522283, 0.00990936522283, 0.00990936522283, 0, 0.212543660392, 0.00990936522283, 0.893692145, 0.39406707282, 0, 0, 0.0204408588425, 0.00633038108716}},
+        {AdmPolarState{45, 0, 1, 1, {0, 0, 0}, std::nullopt, AdmDivergence{0.2, 180}}, {0.766748098746, 0, 0, 0, 0.280649282444, 0, 0, 0.57735026919, 0, 0, 0, 0}},
+        {AdmPolarState{0, 0, 1, 1, {30, 10, 0}, std::nullopt, AdmDivergence{0.5, 45}}, {0.537594827812, 0.537594827812, 0.551483351086, 0, 0.229547739284, 0.229547739284, 0, 0, 0.0789474080431, 0.0789474080431, 0, 0}},
+        {AdmPolarState{-60, 30, 0.7, 1, {20, 20, 0.3}, std::nullopt, AdmDivergence{0.7, 30}}, {0.000779753208895, 0.191236648256, 0.142444095202, 0, 0, 0.420281037919, 3.37750175081e-05, 0.0503381631891, 0.136395891415, 0.739633493415, 0.0346298938119, 0.443967070988}}};
+    const std::vector<std::pair<AdmPolarState, std::vector<double>>> five{
+        {AdmPolarState{0, 0, 1, 1, {0, 0, 0}, std::nullopt, AdmDivergence{0.5, 30}}, {0.57735026919, 0.57735026919, 0.57735026919, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{0, 0, 1, 1, {0, 0, 0}, std::nullopt, AdmDivergence{1, 30}}, {0.707106781187, 0.707106781187, 0, 0, 0, 0, 0, 0, 0, 0}},
+        {AdmPolarState{0, 0, 1, 1, {0, 0, 0}, std::nullopt, AdmDivergence{0.3, 90}}, {0.176456090434, 0.176456090434, 0.733799385705, 0, 0.446802505497, 0.446802505497, 0, 0, 0, 0}},
+        {AdmPolarState{30, 20, 1, 1, {0, 0, 0}, std::nullopt, AdmDivergence{0.5, 45}}, {0.428058761691, 0.121573338546, 0.381566965307, 0, 0.385346788342, 0, 0.54362085687, 0.415884488379, 0.198536092175, 0}},
+        {AdmPolarState{-100, 0, 1, 1, {0, 0, 0}, std::nullopt, AdmDivergence{0.8, 60}}, {0, 0.658359742913, 0, 0, 0.405413601608, 0.634194182047, 0, 0, 0, 0}},
+        {AdmPolarState{0, 70, 1, 1, {0, 0, 0}, std::nullopt, AdmDivergence{0.5, 45}}, {0.0153608238474, 0.0153608238474, 0, 0, 0.0113764333236, 0.0113764333236, 0.580129952806, 0.580129952806, 0.403836426927, 0.403836426927}},
+        {AdmPolarState{150, -20, 0.5, 1, {0, 0, 0}, std::nullopt, AdmDivergence{0.6, 20}}, {0.0107625661082, 0.00188190548083, 0.00188190548083, 0, 0.852759912529, 0.522066735804, 5.80006264481e-05, 0, 0.0102622448169, 0.00431531594697}},
+        {AdmPolarState{45, 0, 1, 1, {0, 0, 0}, std::nullopt, AdmDivergence{0.2, 180}}, {0.785109849861, 0, 0, 0, 0.331367754471, 0.523257044814, 0, 0, 0, 0}},
+        {AdmPolarState{0, 0, 1, 1, {30, 10, 0}, std::nullopt, AdmDivergence{0.5, 45}}, {0.563677091442, 0.563677091442, 0.551477930218, 0, 0.162359228855, 0.162359228855, 0.060690256262, 0.060690256262, 0.0126631917376, 0.0126631917376}},
+        {AdmPolarState{-60, 30, 0.7, 1, {20, 20, 0.3}, std::nullopt, AdmDivergence{0.7, 30}}, {0.000775579053631, 0.330002230207, 0.142197674889, 0, 0.00600604774134, 0.359468287923, 0.135897433718, 0.697762426382, 0.0351953643434, 0.484814392657}}};
+    for (const auto& [layout, table] : {std::pair{seven_one_four_target(), &seven},
+                                        std::pair{five_one_four_target(), &five}}) {
+        auto session = renderer(layout);
+        for (const auto& [state, gains] : *table) {
+            session->reset(7);
+            const auto out = render(*session, point(0, 1, AdmPolarRamp{0, 0, state, state}));
+            double power = 0;
+            for (std::size_t c = 0; c < gains.size(); ++c) {
+                close(out.planes[c][0], gains[c], 1e-6, "Python EAR divergence gains");
+                power += double(out.planes[c][0]) * out.planes[c][0];
+            }
+            close(power, 1, 1e-6, "divergence keeps unit power");
+        }
+    }
+    // Full divergence of a centre source over 30 degrees moves it onto the
+    // front pair; none leaves it on the centre.
+    auto session = renderer(seven_one_four_target());
+    const AdmPolarState centre{0, 0, 1, 1}, split{0, 0, 1, 1, {}, std::nullopt, {1, 30}};
+    const auto alone = render(*session, point(0, 1, AdmPolarRamp{0, 0, centre, centre}));
+    session->reset(7);
+    const auto pair = render(*session, point(0, 1, AdmPolarRamp{0, 0, split, split}));
+    close(alone.planes[2][0], 1, 1e-6, "undiverged centre");
+    close(pair.planes[2][0], 0, 1e-6, "fully diverged centre");
+    close(pair.planes[0][0], std::sqrt(.5), 1e-6, "fully diverged left");
+    close(pair.planes[1][0], std::sqrt(.5), 1e-6, "fully diverged right");
+}
+
 void adm_direct_routing() {
     static constexpr const char* lfe_urn = "urn:itu:bs:2051:0:speaker:LFE";
     auto stereo = renderer(make_layout(LayoutPreset::stereo));
@@ -1117,6 +1169,7 @@ int main() {
         extent_ear_reference();
         distance_ear_reference();
         channel_lock_ear_reference();
+        divergence_ear_reference();
         adm_direct_routing();
         adm_direct_mixing_and_lifecycle();
         adm_direct_failures();

@@ -7,6 +7,7 @@ inputs. PCM references come from the installed `ooa` CLI when the SDK has one.
 """
 import argparse
 import array
+import ctypes
 from dataclasses import replace
 from fractions import Fraction
 import gc
@@ -434,6 +435,7 @@ class AdmReaderTests(unittest.TestCase):
         update, = frame.updates
         self.assertIsNone(update.first.channel_lock.max_distance)
         self.assertAlmostEqual(update.last.channel_lock.max_distance, 0.1, places=6)
+        self.assertEqual((update.first.divergence, update.last.divergence), ((0.0, 0.0), (0.0, 0.0)))
         if not self.library.capabilities()["scene_render"]:
             return
         # The copy is rebuilt with its lock and renders as the native frame does.
@@ -442,6 +444,17 @@ class AdmReaderTests(unittest.TestCase):
                 a, b = from_copy.process(frame), from_native.process(native)
         self.assertEqual([p.tobytes() for p in a.planes], [p.tobytes() for p in b.planes])
         self.assertEqual((a.planes[2][0], a.planes[0][0]), (0.25, 0.0))
+
+    def test_divergence_is_kept_as_authored(self):
+        with self.reader("divergence.wav") as reader:
+            frame, = list(reader)
+        update, = frame.updates
+        self.assertEqual((update.first.divergence, update.last.divergence), ((1, 30), (1, 30)))
+        if not self.library.capabilities()["scene_render"]:
+            return
+        with self.library.renderer("5.1", sample_rate=48000) as renderer:
+            block = renderer.process(frame)
+        self.assertEqual([round(p[0], 6) for p in block.planes], [0.176777, 0.176777, 0, 0, 0, 0])
 
     def test_seek_position_and_lifetime(self):
         reader = self.reader("common-stereo.wav", epoch=3)
@@ -525,6 +538,28 @@ class SceneTests(unittest.TestCase):
         missing = [f for f in features if not available[f]]
         if missing:
             self.skipTest(f"this SDK lacks {', '.join(missing)}")
+
+    def test_borrowed_object_params_use_only_complete_fields(self):
+        scene = ooa.scene
+        endpoint = scene.EndpointStruct(scene.Vec3(15, 0, 1), 0.5)
+        # Back every case with the full current struct, including non-neutral values past shorter sizes.
+        params = scene.ObjectParamsStruct(channel_lock=1, max_distance_known=1, max_distance=0.25,
+                                          divergence=0.75, azimuth_range=30.0)
+        borrowed = ctypes.pointer(params)
+        for size, lock, divergence in (
+            (7, None, (0.0, 0.0)),
+            (8, scene.ChannelLock(), (0.0, 0.0)),
+            (23, scene.ChannelLock(), (0.0, 0.0)),
+            (24, scene.ChannelLock(0.25), (0.0, 0.0)),  # ABI 1.5 with channel lock only.
+            (31, scene.ChannelLock(0.25), (0.0, 0.0)),
+            (32, scene.ChannelLock(0.25), (0.75, 0.0)),
+            (39, scene.ChannelLock(0.25), (0.75, 0.0)),
+            (40, scene.ChannelLock(0.25), (0.75, 30.0)),
+        ):
+            with self.subTest(struct_size=size):
+                params.struct_size = size
+                copied = scene._endpoint(endpoint, params=borrowed)
+                self.assertEqual((copied.channel_lock, copied.divergence), (lock, divergence))
 
     def test_python_pcm_rejects_invalid_planes_before_frame_create(self):
         frame = ooa.scene.SceneFrame(5, 48000, 0, 4, (None, None), (11, 12),
