@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Decode and render a raw IAMF sequence on one worker, without an audio device.
+// An optional output file receives every rendered block, then the drained
+// tail, as interleaved native-endian float32.
 #include <ooa/ooa.h>
 
 #include <errno.h>
@@ -20,6 +22,7 @@ typedef struct {
     float peaks[6];
     ooa_audio_buffer output;
     ooa_oar_info oar;
+    FILE* pcm;
     uint32_t sample_rate;
     uint64_t presentation, raw_frames, valid_frames, drained_frames;
 } player;
@@ -53,6 +56,13 @@ static ooa_status start_output(player* p, const ooa_frame* frame, const ooa_fram
     return OOA_OK;
 }
 
+static ooa_status write_pcm(player* p, uint32_t frames) {
+    for (uint32_t n = 0; p->pcm && n < frames; ++n)
+        for (uint32_t c = 0; c < p->output.channel_count; ++c)
+            if (fwrite(&p->planes[c][n], sizeof(float), 1, p->pcm) != 1) return OOA_IO_ERROR;
+    return OOA_OK;
+}
+
 static ooa_status render_frame(player* p, const ooa_frame* frame) {
     if (!p->renderer) {
         ooa_frame_info info = INIT(ooa_frame_info);
@@ -67,6 +77,7 @@ static ooa_status render_frame(player* p, const ooa_frame* frame) {
     const uint32_t end = result.codec_valid.end_known ? result.codec_valid.end : result.output_frames;
     p->raw_frames += result.output_frames;
     p->valid_frames += end - start;
+    if (write_pcm(p, result.output_frames) != OOA_OK) return OOA_IO_ERROR;
     for (uint32_t c = 0; c < p->output.channel_count; ++c)
         for (uint32_t n = start; n < end; ++n) {
             const float sample = p->planes[c][n];
@@ -116,6 +127,7 @@ static ooa_status play(FILE* input, ooa_iamf_reader* reader, player* p) {
         if (status == OOA_END) return OOA_OK;
         if (status != OOA_OK) return status;
         p->drained_frames += result.output_frames;
+        if (write_pcm(p, result.output_frames) != OOA_OK) return OOA_IO_ERROR;
     }
 }
 
@@ -130,12 +142,12 @@ static int presentation_id(const char* text, uint32_t* id) {
 
 int main(int argc, char** argv) {
     ooa_iamf_config config = INIT(ooa_iamf_config);
-    if (argc < 3 || argc > 4 || (strcmp(argv[2], "5.1") && strcmp(argv[2], "binaural")) ||
-        (argc == 4 && !presentation_id(argv[3], &config.presentation_id))) {
-        fprintf(stderr, "usage: ooa_c_iamf_player <input.iamf> <5.1|binaural> [presentation-id]\n");
+    if (argc < 3 || argc > 5 || (strcmp(argv[2], "5.1") && strcmp(argv[2], "binaural")) ||
+        (argc >= 4 && !presentation_id(argv[3], &config.presentation_id))) {
+        fprintf(stderr, "usage: ooa_c_iamf_player <input.iamf> <5.1|binaural> [presentation-id [output.f32]]\n");
         return 2;
     }
-    config.presentation_id_known = argc == 4;
+    config.presentation_id_known = argc >= 4;
     const ooa_status negotiation = ooa_get_api(OOA_ABI_MAJOR, 3, sizeof(api), &api);
     if (negotiation != OOA_OK) {
         fprintf(stderr, "IAMF playback needs OpenObjectAudio ABI 1.3 (OOA status %d).\n", (int)negotiation);
@@ -153,6 +165,11 @@ int main(int argc, char** argv) {
 
     player p = {.target = strcmp(argv[2], "5.1") == 0 ? OOA_5_1 : OOA_BINAURAL,
                 .oar = INIT(ooa_oar_info)};
+    if (argc == 5 && !(p.pcm = fopen(argv[4], "wb"))) {
+        perror(argv[4]);
+        fclose(input);
+        return 1;
+    }
     ooa_iamf_reader* reader = NULL;
     ooa_status status = api.iamf_reader_create(&config, &reader);
     if (status == OOA_OK) status = play(input, reader, &p);
@@ -175,6 +192,10 @@ int main(int argc, char** argv) {
             fprintf(stderr, "IAMF stage %" PRIu32 " at byte %" PRIu64 ": %s\n", diagnostic.stage,
                     diagnostic.source_byte_offset, diagnostic.message);
         fprintf(stderr, "IAMF playback failed with OOA status %d\n", (int)status);
+    }
+    if (p.pcm && fclose(p.pcm) != 0 && status == OOA_OK) {
+        perror(argv[4]);
+        status = OOA_IO_ERROR;
     }
     api.renderer_destroy(p.renderer);
     api.iamf_reader_destroy(reader);

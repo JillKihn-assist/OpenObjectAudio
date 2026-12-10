@@ -30,6 +30,16 @@ add_test(NAME ooa.installed_iamf_c
 add_test(NAME ooa.installed_c_iamf_player
     COMMAND ooa_installed_c_iamf_player "${OOA_IAMF_FIXTURE}" binaural 0)
 set(ooa_iamf_c_tests ooa.installed_iamf_c ooa.installed_c_iamf_player)
+# The installed Python wrapper renders as this C player does, byte for byte.
+find_package(Python3 3.9 COMPONENTS Interpreter)
+if(Python3_FOUND)
+    add_test(NAME ooa.installed_iamf_python
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../python_iamf_tests.py"
+            --library "$<TARGET_FILE:OOA::ooa>" --python-dir "${OpenObjectAudio_PYTHON_DIR}"
+            --c-player "$<TARGET_FILE:ooa_installed_c_iamf_player>"
+            --full "${OOA_IAMF_FIXTURE}" --seek "${OOA_IAMF_SEEK_FIXTURE}")
+    list(APPEND ooa_iamf_c_tests ooa.installed_iamf_python)
+endif()
 # The descriptor catalogue and the IAMF tracks of MP4 files (ABI 1.5).
 if(OOA_IAMF_HOST_FIXTURE_DIR)
     add_executable(ooa_installed_iamf_host_c ../iamf_host_c_api_tests.c)

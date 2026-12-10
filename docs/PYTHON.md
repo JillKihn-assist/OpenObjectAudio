@@ -1,6 +1,6 @@
 # Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线基础声道解码，只依赖 Python 3.9+ 标准库的 `ctypes`。SDK 安装时把它放在 `share/OpenObjectAudio/python/ooa`，CMake 包以 `OpenObjectAudio_PYTHON_DIR` 给出该目录。范围是基础音频解码会话与 ADM/BW64 读取；场景渲染、播放设备与异步服务不在此封装中。
+`python/ooa` 通过版本化 C 函数表提供离线基础声道解码，只依赖 Python 3.9+ 标准库的 `ctypes`。SDK 安装时把它放在 `share/OpenObjectAudio/python/ooa`，CMake 包以 `OpenObjectAudio_PYTHON_DIR` 给出该目录。范围是基础音频解码会话、ADM/BW64 读取与 IAMF 解码及 OAR 渲染；通用场景渲染、播放设备与异步服务不在此封装中。
 
 ```python
 import sys
@@ -72,6 +72,27 @@ with library.adm_reader("input.wav", programme="APR_1001") as reader:
 `read(max_frames=4096)` 返回下一个 `SceneFrame`，读到可读长度后返回 `None`；读取器也可直接迭代。帧在 Python 中拥有全部数据：`planes`（每个信号一个 `array('f')`，`plane(signal_id)` 按 ID 取用）、`signal_ids`、`start_sample`、`sample_count`（对象之间的间隙帧没有信号平面，仍有样本数）、`epoch` 与 `codec_valid`；`elements` 给出元素 ID、类型（`object`、`adm_direct_speaker` 等）、信号与扬声器，ADM DirectSpeakers 另有 `adm_direct_speaker`：位置、线性增益、位置范围、频率、common pack ID 与原序标签；`updates` 给出运动的类型、激活方式、整数样本端点、首末端点，以及 `begin_time`／`end_time`：整数端点减去 ADM polar 的分数后的精确时刻（`fractions.Fraction`）。`seek(sample, epoch=None)` 移到节目内的样本（可到可读终点），缺省 epoch 为当前加一；失败时位置与 epoch 不变。`position` 为下一个待交付的样本。
 
 打开、读取与跳转失败抛出 `ooa.Error`，其 `diagnostic` 给出 `stage`（`container`、`xml`、`binding`、`timeline`、`reader`）、状态名、字节偏移、XML 行列、CHNA 行与消息；文件对象读取时抛出的异常作为 `__cause__` 保留，读取器报告 `io_error`。帧与元数据在读取器关闭、被回收或库对象释放后仍然有效；关闭后再读取抛出 `ClosedError`。
+
+## IAMF 与 OAR
+
+`library.iamf_reader(presentation=None, epoch=0, start_sample=0)` 创建 `ooa.iamf.IamfReader`（ABI 1.3，需要 `iamf_decode` 能力）。`presentation` 为 `mix_presentation_id`，缺省选码流中的第一个；`start_sample` 是首个推入时间单元的媒体样本，含预滚动。`push(data)` 返回接受的字节数，少于输入长度表示已有一帧待取：先 `receive()`，再推入其余字节；`receive()` 返回 `IamfFrame`、需要更多输入时返回 `None`、`finish()` 之后取尽时返回 `ooa.END`；`decode(chunks)` 按这一规则推入全部分块并逐帧产出。`reset(presentation=…, epoch=…, start_sample=…)` 开始新一代描述符，缺省 epoch 为当前加一，之后须重新推入描述符 OBU。失败抛出 `ooa.Error`，`diagnostic` 给出阶段（`iamf_obu` 等）、字节偏移、元素与消息。
+
+```python
+with library.iamf_reader(presentation=43) as reader:
+    frames = list(reader.decode(ooa.read_chunks("input.iamf")))
+with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1、7.1、5.1.4、7.1.4、9.1.6、binaural
+    for frame in frames:
+        block = renderer.process(frame)      # RenderedBlock：整块输出与 codec_valid
+        pcm = block.valid()                  # 截到有效区间
+        frame.release()
+    tail = renderer.drain()                  # 待排的滤波尾部，只交付一次，之后为 None
+```
+
+**所有权**：`IamfFrame`（`ooa.scene.NativeFrame`）持有一个原生帧引用，直到 `release()`、离开 `with` 或被回收；OAR 渲染器只接受这种原生帧。`copy()`／`scene()` 返回 Python 自有的 `SceneFrame`（渲染前 PCM 与通用场景绑定），`native()` 返回 Python 自有的 `IamfNative`：所选 presentation、通用绑定结果、各元素（IAMF ID、类型、sub-mix、信号范围、扬声器布局、耳机渲染方式、增益偏移）、每个元素的 mix gain 与位置参数、每个 sub-mix 的输出增益，参数含 ID、时钟、类型、是否取默认值及子块（epoch 样本区间、参数时钟刻度、动画类型与各分量的起点、终点、控制点）。这些副本在帧释放、读取器关闭或渲染器销毁后仍然有效；释放后的原生帧再用会抛出 `ClosedError`。读取器关闭后，已交付的帧保有各自的引用。
+
+`OarRenderer(library, frame, target, position_unit_samples=0)` 从首帧取采样率、块长与 presentation，`channels` 给出输出顺序（名称与扬声器身份，双耳为 `left_ear`／`right_ear`），另有 `delay_samples`、`tail_samples` 与 `position_update_samples`。`process(frame)` 返回 Python 自有的 `RenderedBlock`（起始样本、帧内 `codec_valid` 与每声道一个 `array('f')`），`drain()` 交付一次待排尾部后返回 `None`，`reset(epoch)` 以同一 epoch 清空滤波历史供同一代帧重放。OAR 不接受的块（例如贝塞尔增益）抛出 `ooa.Error`，渲染器状态不变。
+
+`ooa.iamf.catalogue(library, data, at_end=True)`（ABI 1.5）在解码前列出描述符：两个 profile、描述符字节数、编码配置（`codec_id`、本库能否解码、LPCM 采样率与位深）、音频元素与各 mix presentation（标签、sub-mix 的元素与布局，以及该 presentation 的读取器能否配置：`supported` 与不能时的 `support` 诊断）。字节停在描述符内部且 `at_end` 为假时返回 `None`。
 
 ## sanitizer 构建
 
