@@ -49,7 +49,7 @@ DirectSpeakers 采用 BS.2127 的块内固定增益合同，相邻块在边界�
 
 X 向右、Y 向前、Z 向上，扬声器立方体在三轴上各占 −1…1。场景帧按原样保留 X/Y/Z：对象运动为 `AdmCartesianRamp`（C 接口 `OOA_ADM_CARTESIAN`，端点的 `position` 即 X/Y/Z），DirectSpeakers 元素带 `cartesian` 位置，此时不使用其 polar 字段。profile 标识保持 `adm_direct_polar_v1`。
 
-渲染按 [BS.2127 §10](https://www.itu.int/rec/R-REC-BS.2127/en) 的点转换求方向，再交给与 polar 相同的点源面板器或 DirectSpeakers 面板器；运动仍在两个端点的扬声器增益之间插值。该转换把立方体表面（max(|X|, |Y|, |Z|) = 1）映射为单位距离，因此对象位置须在表面上：内部或外部的点对应非单位距离，与 polar 非单位距离一样返回 `unsupported`。同一通道里首尾相接、需要插值的两个块须使用同一坐标系，不相接的块不受限制。DirectSpeakers 仍先按标签与 common pack 路由，标签对应不到目标扬声器时才使用转换后的位置；Cartesian bounds 返回 `unsupported`。
+渲染按 [BS.2127 §10](https://www.itu.int/rec/R-REC-BS.2127/en) 的点转换求方向，再交给与 polar 相同的点源面板器或 DirectSpeakers 面板器；运动仍在两个端点的扬声器增益之间插值。该转换把立方体表面（max(|X|, |Y|, |Z|) = 1）映射为单位距离，因此对象位置须在表面上：内部或外部的点对应非单位距离，与 polar 非单位距离一样返回 `unsupported`。连续 Objects 块存在正时长插值时，前后块须使用同一坐标系。零时长 jump 在边界直接采用新块的坐标和增益。DirectSpeakers 仍先按标签与 common pack 路由，标签对应不到目标扬声器时才使用转换后的位置；Cartesian bounds 返回 `unsupported`。
 
 BS.2127 为 Cartesian 元数据规定的是 allocentric 面板器。本实现采用转换路径，与 Python EAR 先 `to_polar` 再渲染的结果一致；转换后正好落在扬声器方向上的位置两者相同，其他位置可能明显不同。参考对照与差异见[渲染合同](../rendering.md#adm-cartesian-坐标)。
 

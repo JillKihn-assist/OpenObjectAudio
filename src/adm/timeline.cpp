@@ -305,12 +305,13 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
             if (!block.end)
                 result.untimed_jump_length = length;
             if (index && block.begin == *result.blocks.back().end) {
-                // Each ramp endpoint pair shares one coordinate system.
-                if (block.target.index() != result.blocks.back().target.index())
-                    block_ctx.fail(Kind::unsupported, "cartesian",
-                                   "object ramp between polar and Cartesian positions");
-                block.from_previous = true;
                 block.ramp_end = jump ? block.begin + length : *block.end;
+                if (block.ramp_end > block.begin) {
+                    if (block.target.index() != result.blocks.back().target.index())
+                        block_ctx.fail(Kind::unsupported, "cartesian",
+                                       "object ramp between polar and Cartesian positions");
+                    block.from_previous = true;
+                }
             }
         }
         if (index && gain > block_gain(result.blocks[result.loudest].target))
@@ -528,7 +529,7 @@ PlannedFrame CompiledTimeline::plan_frame(std::int64_t start, std::uint32_t max_
             std::visit([&](const auto& last) {
                 using State = std::decay_t<decltype(last)>;
                 if constexpr (!std::is_same_v<State, AdmDirectSpeaker>) {
-                    // The original predecessor may have occupied no integer samples.
+                    // A positive ramp may start from a predecessor with no integer samples.
                     auto first = current->from_previous ? std::get<State>(std::prev(current)->target) : last;
                     auto target = last;
                     first.gain *= item.gain;
