@@ -1128,6 +1128,36 @@ void decorrelation_input_overflow() {
           "failed frame leaves previous delay history intact");
 }
 
+void decorrelation_diffuse_input_overflow() {
+    auto session = decorrelating(make_layout(LayoutPreset::stereo));
+    AdmPolarState left{30, 0, 1, 1};
+    left.diffuse = 1;
+    const AdmPolarRamp motion{0, 0, left, left};
+    const auto first = point(0, 1, motion);
+    auto retry = point(1, 1, motion);
+    retry.planes[0].samples[0] = -.25f;
+    auto overflow = retry;
+    // Each object contributes a finite PCM sample to the same diffuse bus.
+    overflow.planes[0].samples[0] = std::numeric_limits<float>::max();
+    overflow.elements.push_back({kit, MonoObject{voice, motion, {}}});
+    const auto suffix = [&] {
+        auto head = render(*session, retry);
+        auto tail = session->flush();
+        check(tail.error == RenderError::none && tail.audio && tail.audio->info.start_sample == 2 &&
+                  tail.audio->info.sample_count == 511,
+              "diffuse retry preserves the tail clock");
+        return std::pair{std::move(head.planes), std::move(tail.audio->planes)};
+    };
+    render(*session, first);
+    const auto expected = suffix();
+    session->reset(7);
+    render(*session, first);
+    const auto failed = session->process(*frame(overflow));
+    check(failed.error == RenderError::numeric_overflow && !failed.audio && !failed.element,
+          "diffuse bus overflow is rejected before history commit");
+    check(suffix() == expected, "diffuse retry preserves previous FIR history");
+}
+
 void decorrelation_tail_overflow() {
     auto session = decorrelating(make_layout(LayoutPreset::stereo));
     // Separate finite buses can still exceed float range when the delayed
@@ -1734,6 +1764,7 @@ int main() {
         diffuse_lifecycle();
         decorrelation_tail_overflow();
         decorrelation_input_overflow();
+        decorrelation_diffuse_input_overflow();
         periodic_zone_bounds();
         adm_direct_routing();
         adm_direct_mixing_and_lifecycle();

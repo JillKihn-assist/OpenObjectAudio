@@ -675,8 +675,8 @@ struct EarRenderer::Decorrelator {
         std::fill(history.quiet.begin(), history.quiet.end(), length - 1);
     }
 
-    // Mixes finite input buses with finite history. Only the filtered sum can
-    // overflow here. Return history for commit once all output is finite.
+    // The direct bus is checked before the delay. The first tap consumes each
+    // diffuse input immediately, so the output check also guards its history.
     std::optional<History> apply(Planes& planes, const Planes& diffuse) const {
         History next = history;
         for (std::size_t ch = 0; ch < planes.size(); ++ch) {
@@ -864,8 +864,7 @@ RenderResult EarRenderer::process(const SceneFrame& frame) {
             return {RenderError::backend_failure, {}, element.id};
         }
     }
-    if (!finite_pcm(out.planes) || (diffuse && !finite_pcm(*diffuse)))
-        return {RenderError::numeric_overflow, {}};
+    if (!finite_pcm(out.planes)) return {RenderError::numeric_overflow, {}};
     if (decorrelator_) {
         auto history = decorrelator_->apply(out.planes, *diffuse);
         if (!history) return {RenderError::numeric_overflow, {}};
