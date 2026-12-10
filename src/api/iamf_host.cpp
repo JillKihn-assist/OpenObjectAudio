@@ -327,7 +327,7 @@ ooa_status OOA_CALL iamf_mp4_open(const ooa_iamf_mp4_input* source, ooa_iamf_mp4
         auto m = std::make_unique<ooa_iamf_mp4>();
         m->file = ooa::read_iamf_mp4(in.byte_count, read, limits);
         const auto& file = m->file;
-        if (file.status != ooa::IamfMp4Status::ok)
+        if (file.all_tracks.empty())
             return fail(diagnostic, status(file.status), OOA_STAGE_INPUT, file.message, file.error_offset);
         if (file.all_tracks.size() > UINT32_MAX) return OOA_LIMIT_EXCEEDED;
         for (const auto& summary : file.all_tracks) {

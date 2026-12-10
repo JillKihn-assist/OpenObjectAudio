@@ -263,7 +263,8 @@ struct OarRenderer::State {
                     out.push_back(std::move(seg));
                 } else {
                     for (auto at = begin; at < end;) {
-                        const auto next = std::min<std::int64_t>(end, first + ((at - first) / unit + 1) * unit);
+                        const auto to_update = unit - (at - first) % unit;
+                        const auto next = at + std::min(end - at, to_update);
                         Segment seg;
                         seg.samples = static_cast<std::uint32_t>(next - at);
                         seg.animation = IamfAnimation::step;
@@ -283,19 +284,18 @@ struct OarRenderer::State {
             seg.count = s.count;
             seg.values = s.values;
             if (s.animation == IamfAnimation::linear) {
-                const auto at = [&](std::int64_t n) {
-                    return double(n - s.begin_sample) / double(s.end_sample - s.begin_sample);
-                };
+                const auto start = detail::iamf_linear_fraction(s.begin_sample, s.end_sample, begin);
+                const auto finish = detail::iamf_linear_fraction(s.begin_sample, s.end_sample, end);
                 for (std::uint32_t k = 0; k < 2; ++k) {
                     auto& v = seg.values[k];
                     if (p.type == IamfParameterType::polar) {
-                        const auto a = polar_at(s.values[k], at(begin)), b = polar_at(s.values[k], at(end));
+                        const auto a = polar_at(s.values[k], start), b = polar_at(s.values[k], finish);
                         for (int c = 0; c < 3; ++c) v[c].start = a[c], v[c].end = b[c];
                     } else {
                         for (auto& x : v) {
                             const double from = x.start, to = x.end;
-                            x.start = from + (to - from) * at(begin);
-                            x.end = from + (to - from) * at(end);
+                            x.start = from + (to - from) * start;
+                            x.end = from + (to - from) * finish;
                         }
                     }
                 }

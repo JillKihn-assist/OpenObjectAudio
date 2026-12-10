@@ -290,7 +290,8 @@ void alternative_values() {
                       attrs) +
                content("ACO_1001", ref("audioObjectIDRef", "AO_1001") + ar) +
                content("ACO_1002", ref("audioObjectIDRef", "AO_1001")) +
-               program("APR_1001", ref("audioContentIDRef", "ACO_1001") + ref("audioContentIDRef", "ACO_1002"));
+               program("APR_1001", ref("audioContentIDRef", "ACO_1001") + ref("audioContentIDRef", "ACO_1002")) +
+               program("APR_1002", ref("audioContentIDRef", "ACO_1001"));
     };
     auto p = compile_xml(doc("<gain>2</gain>", "<gain gainUnit='dB'>-6</gain>"), rows);
     check(p.items.size() == 2 && std::abs(p.items[0].gain - .5 * std::pow(10.0, -6.0 / 20)) < 1e-12 &&
@@ -309,6 +310,32 @@ void alternative_values() {
                                     "</audioObjectInteraction>";
     p = compile_xml(doc("", "<gain>0.5</gain>" + interaction, " interact='1'"), rows);
     check(p.items[0].gain == .5 * .25, "AVS interaction clamps the AVS gain");
+    const std::string spatial_defaults =
+        "<headLocked>1</headLocked><positionOffset coordinate='azimuth'>15</positionOffset>"
+        "<audioObjectInteraction onOffInteract='0' positionInteract='1'>"
+        "<positionInteractionRange coordinate='azimuth' bound='min'>5</positionInteractionRange>"
+        "<positionInteractionRange coordinate='azimuth' bound='max'>15</positionInteractionRange>"
+        "</audioObjectInteraction>";
+    const std::string neutral =
+        "<headLocked>0</headLocked><positionOffset coordinate='azimuth'>0</positionOffset>";
+    const auto shared = doc(spatial_defaults + "<mute>1</mute>", neutral + interaction +
+                            "<gain>0.5</gain><mute>0</mute>", "interact='1'");
+    p = compile_xml(shared, rows, "APR_1002");
+    check(p.items.size() == 1 && p.items.front().gain == .5 * .25 &&
+              p.items.front().objects.back().alternative == "AVS_1002_0001",
+          "selected path replaces nonneutral object defaults before binding and applies parent gain once");
+    const auto inherited = rejects(K::unsupported, [&] { compile_xml(shared, rows, "APR_1001"); });
+    check(inherited.path.starts_with("APR_1001/ACO_1002/"), "shared object inherits its defaults on the other path");
+    rejects(K::unsupported, [&] { compile_xml(doc(spatial_defaults, neutral, "interact='1'"), rows, "APR_1002"); });
+    rejects(K::unsupported, [&] {
+        compile_xml(doc("<positionOffset coordinate='elevation'>10</positionOffset>", neutral), rows, "APR_1002");
+    });
+    const auto reversed = doc(
+        "<audioObjectInteraction onOffInteract='0' positionInteract='1'>"
+        "<positionInteractionRange coordinate='azimuth' bound='min'>15</positionInteractionRange>"
+        "<positionInteractionRange coordinate='azimuth' bound='max'>5</positionInteractionRange>"
+        "</audioObjectInteraction>", interaction, "interact='1'");
+    rejects(K::invalid, [&] { compile_xml(reversed, rows, "APR_1002"); });
     rejects(K::invalid, [&] { compile_xml(doc("", interaction), rows); });
     rejects(K::unsupported,
             [&] { compile_xml(doc("", "<positionOffset coordinate='azimuth'>5</positionOffset>"), rows); });
