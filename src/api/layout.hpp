@@ -402,7 +402,9 @@ OOA_LAYOUT(ooa_iamf_mp4_track_view,
     OOA_FIELD_END(descriptors), OOA_FIELD_END(descriptor_bytes), OOA_FIELD_END(descriptors_offset))
 OOA_LAYOUT(ooa_iamf_mp4_sample_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
-    OOA_FIELD_END(size), OOA_FIELD_END(duration), OOA_FIELD_END(offset), OOA_FIELD_END(decode_time))
+    OOA_FIELD_END(size), OOA_FIELD_END(duration), OOA_FIELD_END(offset), OOA_FIELD_END(decode_time),
+    OOA_FIELD_END(entry), OOA_FIELD_END(reserved), OOA_FIELD_END(descriptors), OOA_FIELD_END(descriptor_bytes),
+    OOA_FIELD_END(descriptors_offset))
 OOA_LAYOUT(ooa_iamf_mp4_edit_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(segment_duration), OOA_FIELD_END(media_time))

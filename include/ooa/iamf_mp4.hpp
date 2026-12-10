@@ -14,11 +14,13 @@
 namespace ooa {
 
 // IAMF tracks of an ISO base media file (IAMF v2.0.0 section 6): the
-// descriptors of each track's IAConfigurationBox ('iacb') and its samples,
-// each one temporal unit without a temporal delimiter. Descriptors followed by
-// the bytes of consecutive samples form an IA sequence for IamfReader. Trimming
-// stays in the Audio Frame OBUs, which IamfReader applies; the edit list and
-// the samples' 'roll' sample group are reported as written.
+// descriptors of each sample entry's IAConfigurationBox ('iacb') and the
+// track's samples, each one temporal unit without a temporal delimiter. A
+// sample entry's descriptors followed by the bytes of consecutive samples of
+// that entry form an IA sequence for IamfReader; where the samples change to
+// another entry, another IA sequence begins (section 6.2.3). Trimming stays in
+// the Audio Frame OBUs, which IamfReader applies; the edit list and the
+// samples' 'roll' sample group are reported as written.
 enum class IamfMp4Status : std::uint8_t { ok, not_mp4, no_iamf_track, invalid_data, unsupported, read_error };
 
 struct IamfMp4Sample {
@@ -26,6 +28,13 @@ struct IamfMp4Sample {
     std::uint32_t size{};
     std::uint32_t duration{};    // Track timescale; trimmed-at-end samples excluded (section 6.2.2).
     std::uint64_t decode_time{}; // Track timescale. IAMF tracks have no composition offsets.
+    std::uint32_t entry{};       // Its sample entry: an index in IamfMp4Track::entries.
+};
+
+// One 'iamf' sample entry: the configOBUs of its 'iacb' box.
+struct IamfMp4SampleEntry {
+    std::vector<std::uint8_t> descriptors;
+    std::uint64_t descriptors_offset{}; // In the file.
 };
 
 struct IamfMp4Edit {
@@ -37,8 +46,9 @@ struct IamfMp4Track {
     std::uint32_t index{};           // Position among all tracks of the file, in 'moov' order.
     std::uint32_t track_id{};
     std::uint32_t timescale{};       // 'mdhd'
-    std::vector<std::uint8_t> descriptors; // configOBUs
-    std::uint64_t descriptors_offset{};    // Of configOBUs in the file.
+    std::vector<IamfMp4SampleEntry> entries; // Every sample entry, in 'stsd' order; all are 'iamf'.
+    std::vector<std::uint8_t> descriptors;   // configOBUs of entries[0].
+    std::uint64_t descriptors_offset{};      // Of those configOBUs in the file.
     std::vector<IamfMp4Sample> samples;
     std::vector<IamfMp4Edit> edits;
     // The 'roll' sample group the samples belong to, in samples (one sample is one
@@ -104,5 +114,13 @@ using IamfMp4ReadAt = std::function<bool(std::uint64_t offset, std::span<std::ui
 // before `target`.
 [[nodiscard]] OOA_CPP_PUBLIC std::size_t iamf_mp4_preroll_start(std::size_t target,
                                                                std::int16_t roll_distance) noexcept;
+// The first sample of the run of consecutive samples that share the sample
+// entry of `sample`: the run is an IA sequence of its own, read after that
+// entry's descriptors.
+[[nodiscard]] OOA_CPP_PUBLIC std::size_t iamf_mp4_run_start(const IamfMp4Track& track, std::size_t sample) noexcept;
+// The pre-roll start of a track's sample by the track's roll distance, within
+// the sample's run: the samples of another sample entry belong to another IA
+// sequence and never pre-roll this one.
+[[nodiscard]] OOA_CPP_PUBLIC std::size_t iamf_mp4_preroll_start(const IamfMp4Track& track, std::size_t target) noexcept;
 
 } // namespace ooa

@@ -38,11 +38,11 @@ struct Sequence {
 // Two mix presentations over the same two elements: object element 10 (one
 // object, substream 0, tone 0) and stereo element 20 (substream 1, tones 1
 // and 2). Mix presentation 1, "object and bed", places the object at +30
-// degrees for units 0 and 1 and at +110 degrees from unit 2, with the bed. Mix
-// presentation 2, "object alone", keeps the object at the default of its
-// position definition, -30 degrees. Units of 480 samples; the audio frames of
-// the last unit trim 80 samples at the end.
-inline Sequence presentations() {
+// degrees for units 0 and 1 and at +110 degrees from unit 2, with the bed at
+// bed_gain_q78 (Q7.8 dB). Mix presentation 2, "object alone", keeps the
+// object at the default of its position definition, -30 degrees. Units of 480
+// samples; the audio frames of the last unit trim 80 samples at the end.
+inline Sequence presentations(std::int16_t bed_gain_q78 = 0) {
     using namespace iamf_fixture;
     constexpr unsigned frame = 480, count = 4, trim = 80;
     Sequence s;
@@ -50,8 +50,8 @@ inline Sequence presentations() {
     append(s.descriptors, lpcm_codec_config(1, frame));
     append(s.descriptors, object_element(10, 1, {0}));
     append(s.descriptors, channel_element(20, 1, {1}, 1, 1));
-    append(s.descriptors, mix_presentation_obu(1, 48000, {{10, 30, 0, 40, {{30, 0, 127}}}, {20, 31, 0, {}, {}}}, 32,
-                                               {{"en-us", "object and bed"}}));
+    append(s.descriptors, mix_presentation_obu(1, 48000, {{10, 30, 0, 40, {{30, 0, 127}}}, {20, 31, bed_gain_q78, {}, {}}},
+                                               32, {{"en-us", "object and bed"}}));
     append(s.descriptors,
            mix_presentation_obu(2, 48000, {{10, 33, 0, 41, {{-30, 0, 127}}}}, 34, {{"en-us", "object alone"}}));
     for (unsigned u = 0; u < count; ++u) {
@@ -69,6 +69,45 @@ inline Sequence presentations() {
         append(unit, lpcm_frame(1, bed, cut));
         s.units.push_back(std::move(unit));
         s.durations.push_back(frame - cut);
+    }
+    return s;
+}
+
+// Mix presentation 1 over stereo element 20 alone (substream 1, tones 3 and
+// 4), `count` units of `frame` samples.
+inline Sequence bed_alone(unsigned count = 3, unsigned frame = 480) {
+    using namespace iamf_fixture;
+    Sequence s;
+    append(s.descriptors, ia_sequence_header());
+    append(s.descriptors, lpcm_codec_config(1, frame));
+    append(s.descriptors, channel_element(20, 1, {1}, 1, 1));
+    append(s.descriptors, mix_presentation_obu(1, 48000, {{20, 31, 0, {}, {}}}, 32));
+    for (unsigned u = 0; u < count; ++u) {
+        std::vector<std::int16_t> bed(2 * frame);
+        for (unsigned n = 0; n < frame; ++n) {
+            bed[2 * n] = tone(3, std::int64_t(u) * frame + n);
+            bed[2 * n + 1] = tone(4, std::int64_t(u) * frame + n);
+        }
+        s.units.push_back(lpcm_frame(1, bed));
+        s.durations.push_back(frame);
+    }
+    return s;
+}
+
+// Mix presentation 1 over mono element 30 (substream 0, tone 5), `count`
+// units of `frame` samples: samples small enough for 4- and 8-bit sizes.
+inline Sequence mono_tones(unsigned count, unsigned frame) {
+    using namespace iamf_fixture;
+    Sequence s;
+    append(s.descriptors, ia_sequence_header());
+    append(s.descriptors, lpcm_codec_config(1, frame));
+    append(s.descriptors, channel_element(30, 1, {0}, 0, 0));
+    append(s.descriptors, mix_presentation_obu(1, 48000, {{30, 31, 0, {}, {}}}, 32));
+    for (unsigned u = 0; u < count; ++u) {
+        std::vector<std::int16_t> mono(frame);
+        for (unsigned n = 0; n < frame; ++n) mono[n] = tone(5, std::int64_t(u) * frame + n);
+        s.units.push_back(lpcm_frame(0, mono));
+        s.durations.push_back(frame);
     }
     return s;
 }
@@ -103,7 +142,17 @@ struct Options {
     std::optional<Video> video;
     std::vector<unsigned> iacb_versions{1}; // One IAMF track per entry, each with its iacb version.
     std::vector<Sequence> more_iamf;        // Further IAMF tracks, each with its own sequence.
-    bool second_entry = false;       // A second sample entry in the IAMF tracks.
+    bool second_entry = false;       // A second sample entry in the IAMF tracks, which no sample uses.
+    // Further IA sequences in the IAMF tracks after the first, each with the
+    // sample entry then_entry names (from 1), or by default a new one of its own.
+    std::vector<Sequence> then;
+    std::vector<unsigned> then_entry;
+    bool foreign_entry = false;      // An 'mp4a' sample entry after the IAMF ones.
+    std::optional<std::uint32_t> description_index; // Of every IAMF sample, instead of its own.
+    // 4, 8 or 16: the IAMF tracks' sample sizes in 'stz2' with that field size
+    // (any other value is written as given, with 16-bit entries); both_sizes adds 'stsz'.
+    unsigned stz2 = 0;
+    bool both_sizes = false;
     bool composition_offsets = false; // In the IAMF tracks.
     bool large_mdat = false;         // 64-bit mdat size.
     std::uint32_t extra_timed_samples = 0; // stts claims samples that stsz lacks.
@@ -242,10 +291,12 @@ struct TrackData {
     std::uint32_t id{};
     bool iamf{};
     unsigned iacb_version{1};
-    Bytes descriptors;
+    std::vector<Bytes> entries; // Descriptors of each sample entry.
     std::vector<Bytes> samples;
     std::vector<std::uint32_t> durations;
-    std::vector<std::int32_t> offsets; // Composition offsets.
+    std::vector<std::int32_t> offsets;      // Composition offsets.
+    std::vector<std::uint32_t> description; // Sample entry of each sample, from 1.
+    std::vector<std::size_t> runs;          // First sample of each sequence.
 };
 
 inline std::vector<TrackData> tracks_of(const Sequence& s, const Options& o) {
@@ -261,16 +312,26 @@ inline std::vector<TrackData> tracks_of(const Sequence& s, const Options& o) {
         out.push_back(std::move(v));
     };
     if (o.video && o.video->before) video();
-    for (const auto version : o.iacb_versions) {
-        TrackData a{id++, true, version, s.descriptors, s.units, s.durations};
-        a.offsets.assign(s.units.size(), o.composition_offsets ? 1 : 0);
+    auto iamf = [&](unsigned version, const Sequence& first, bool then) {
+        TrackData a{id++, true, version, {first.descriptors}, first.units, first.durations};
+        a.description.assign(first.units.size(), 1);
+        a.runs.push_back(0);
+        for (std::size_t k = 0; then && k < o.then.size(); ++k) {
+            const auto& more = o.then[k];
+            const unsigned entry = k < o.then_entry.size() && o.then_entry[k] ? o.then_entry[k] : 0;
+            if (!entry) a.entries.push_back(more.descriptors);
+            a.runs.push_back(a.samples.size());
+            a.samples.insert(a.samples.end(), more.units.begin(), more.units.end());
+            a.durations.insert(a.durations.end(), more.durations.begin(), more.durations.end());
+            a.description.insert(a.description.end(), more.units.size(),
+                                 entry ? entry : static_cast<std::uint32_t>(a.entries.size()));
+        }
+        if (o.description_index) a.description.assign(a.samples.size(), *o.description_index);
+        a.offsets.assign(a.samples.size(), o.composition_offsets ? 1 : 0);
         out.push_back(std::move(a));
-    }
-    for (const auto& more : o.more_iamf) {
-        TrackData a{id++, true, 1, more.descriptors, more.units, more.durations};
-        a.offsets.assign(more.units.size(), 0);
-        out.push_back(std::move(a));
-    }
+    };
+    for (const auto version : o.iacb_versions) iamf(version, s, true);
+    for (const auto& more : o.more_iamf) iamf(1, more, false);
     if (o.video && !o.video->before) video();
     return out;
 }
@@ -297,9 +358,14 @@ inline Bytes write(const Sequence& s, const Options& o = {}) {
     be32(mvhd, next_id);
     auto entries_of = [&](const TrackData& track) {
         if (!track.iamf) return video_entry();
-        Bytes entries = audio_entry("iamf", iacb(track.descriptors, track.iacb_version));
-        if (o.second_entry) append(entries, audio_entry("iamf", iacb(track.descriptors, track.iacb_version)));
+        Bytes entries;
+        for (const auto& descriptors : track.entries) append(entries, audio_entry("iamf", iacb(descriptors, track.iacb_version)));
+        if (o.second_entry) append(entries, audio_entry("iamf", iacb(track.entries[0], track.iacb_version)));
+        if (o.foreign_entry) append(entries, audio_entry("mp4a", {}));
         return entries;
+    };
+    auto entry_count = [&](const TrackData& track) {
+        return static_cast<std::uint32_t>(track.entries.size() + o.second_entry + o.foreign_entry);
     };
     Bytes edts;
     if (!o.edits.empty()) {
@@ -333,7 +399,7 @@ inline Bytes write(const Sequence& s, const Options& o = {}) {
         for (std::size_t i = 0; i < tracks.size(); ++i) {
             const auto& track = tracks[i];
             if (track.iamf)
-                append(moov, track_box(track.id, o.timescale, entries_of(track), o.second_entry ? 2 : 1, tables[i], edts));
+                append(moov, track_box(track.id, o.timescale, entries_of(track), entry_count(track), tables[i], edts));
             else
                 append(moov, track_box(track.id, video_timescale, entries_of(track), 1, tables[i], {}, "vide"));
         }
@@ -407,24 +473,62 @@ inline Bytes write(const Sequence& s, const Options& o = {}) {
             be32(stsz, 0);
             be32(stsz, count);
             for (const auto& sample : track.samples) be32(stsz, static_cast<std::uint32_t>(sample.size()));
-            const unsigned per_chunk = track.iamf ? std::max(1u, o.samples_per_chunk) : count;
-            Bytes stsc, offsets;
-            be32(stsc, 1);
-            be32(stsc, 1);
-            be32(stsc, per_chunk);
-            be32(stsc, 1);
-            std::vector<std::uint64_t> chunks;
+            // 'stz2': reserved, field_size, sample_count, then entries, two 4-bit ones to a byte.
+            Bytes stz2{0, 0, 0, static_cast<std::uint8_t>(o.stz2)};
+            be32(stz2, count);
             for (std::uint32_t i = 0; i < count; ++i) {
-                if (i % per_chunk == 0) chunks.push_back(at + (track.iamf ? o.chunk_offset_shift : 0));
+                const auto size = static_cast<std::uint32_t>(track.samples[i].size());
+                if (o.stz2 == 4 || o.stz2 == 8 ? size >> o.stz2 : size >> 16)
+                    throw std::runtime_error("a sample size does not fit the stz2 field");
+                if (o.stz2 == 8)
+                    stz2.push_back(static_cast<std::uint8_t>(size));
+                else if (o.stz2 == 4 && i % 2 == 0)
+                    stz2.push_back(static_cast<std::uint8_t>(size << 4));
+                else if (o.stz2 == 4)
+                    stz2.back() |= static_cast<std::uint8_t>(size);
+                else
+                    be16(stz2, size);
+            }
+            const unsigned per_chunk = track.iamf ? std::max(1u, o.samples_per_chunk) : count;
+            Bytes offsets;
+            std::vector<std::uint64_t> chunks;
+            std::vector<std::uint32_t> chunk_description;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                if (i % per_chunk == 0) {
+                    chunks.push_back(at + (track.iamf ? o.chunk_offset_shift : 0));
+                    chunk_description.push_back(track.iamf ? track.description[i] : 1);
+                } else if (track.iamf && track.description[i] != chunk_description.back()) {
+                    throw std::runtime_error("a chunk would hold samples of two sample entries");
+                }
                 at += track.samples[i].size();
             }
+            // One stsc run from each chunk whose sample entry differs from the previous chunk's.
+            Bytes runs;
+            std::uint32_t run_count = 0;
+            for (std::size_t c = 0; c < chunks.size(); ++c)
+                if (c == 0 || chunk_description[c] != chunk_description[c - 1]) {
+                    be32(runs, static_cast<std::uint32_t>(c + 1));
+                    be32(runs, per_chunk);
+                    be32(runs, chunk_description[c]);
+                    ++run_count;
+                }
+            if (chunks.empty()) {
+                be32(runs, 1);
+                be32(runs, per_chunk);
+                be32(runs, 1);
+                run_count = 1;
+            }
+            Bytes stsc;
+            be32(stsc, run_count);
+            append(stsc, runs);
             if (count % per_chunk) throw std::runtime_error("the last chunk would be short");
             const bool wide = track.iamf && o.co64;
             be32(offsets, static_cast<std::uint32_t>(chunks.size()));
             for (const auto chunk : chunks) wide ? be64(offsets, chunk) : be32(offsets, static_cast<std::uint32_t>(chunk));
             Bytes tables = full("stts", 0, 0, stts);
             append(tables, full("stsc", 0, 0, stsc));
-            append(tables, full("stsz", 0, 0, stsz));
+            if (!track.iamf || !o.stz2 || o.both_sizes) append(tables, full("stsz", 0, 0, stsz));
+            if (track.iamf && o.stz2) append(tables, full("stz2", 0, 0, stz2));
             append(tables, full(wide ? "co64" : "stco", 0, 0, offsets));
             if (std::ranges::any_of(track.offsets, [](std::int32_t v) { return v != 0; })) {
                 Bytes ctts;
@@ -452,12 +556,20 @@ inline Bytes write(const Sequence& s, const Options& o = {}) {
     }
     Bytes out = file_type;
     append(out, movie(all_tables, true));
-    const unsigned parts = std::max(1u, o.fragments);
+    // With several sequences in a track, each one is a fragment of its own.
+    std::size_t most_runs = 0;
+    for (const auto& track : tracks) most_runs = std::max(most_runs, track.runs.size());
+    const unsigned parts = most_runs > 1 ? static_cast<unsigned>(most_runs) : std::max(1u, o.fragments);
     std::vector<std::uint64_t> decode(tracks.size(), 0);
     for (unsigned f = 0; f < parts; ++f) {
         // Each track's share of samples in this fragment, its data following the previous track's.
         auto range = [&](const TrackData& track) {
             const auto count = static_cast<std::uint32_t>(track.samples.size());
+            if (track.runs.size() > 1) {
+                if (f >= track.runs.size()) return std::pair{count, count};
+                const auto end = f + 1 < track.runs.size() ? track.runs[f + 1] : track.samples.size();
+                return std::pair{static_cast<std::uint32_t>(track.runs[f]), static_cast<std::uint32_t>(end)};
+            }
             return std::pair{count * f / parts, count * (f + 1) / parts};
         };
         Bytes payload;
@@ -476,6 +588,9 @@ inline Bytes write(const Sequence& s, const Options& o = {}) {
                 const auto [first, end] = range(track);
                 Bytes tfhd;
                 be32(tfhd, track.id);
+                // sample_description_index when the fragment's samples use another entry than the first.
+                const std::uint32_t description = track.iamf && first < end ? track.description[first] : 1;
+                if (description != 1) be32(tfhd, description);
                 Bytes tfdt;
                 be64(tfdt, decode[t]);
                 const bool offsets = std::ranges::any_of(track.offsets, [](std::int32_t v) { return v != 0; });
@@ -491,7 +606,7 @@ inline Bytes write(const Sequence& s, const Options& o = {}) {
                     data += track.samples[i].size();
                 }
                 const std::uint32_t flags = (data_offset ? 0x1 : 0) | 0x300 | (offsets ? 0x800 : 0);
-                Bytes traf = full("tfhd", 0, o.base_is_moof ? 0x20000 : 0, tfhd);
+                Bytes traf = full("tfhd", 0, (o.base_is_moof ? 0x20000 : 0) | (description != 1 ? 0x2 : 0), tfhd);
                 append(traf, full("tfdt", 1, 0, tfdt));
                 append(traf, full("trun", track.iamf || !negative ? 0 : 1, flags, trun));
                 if (track.iamf) append(traf, roll_fragment(end - first));
