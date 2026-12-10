@@ -142,25 +142,45 @@ class SignalView(C.Structure):
 
 
 P = C.c_void_p
-# Function table entries in ooa_api_v1 order. Only the signatures used here are typed.
+# Function table entries in ooa_api_v1 order with the ABI minor that added each.
+# Only the signatures used here are typed; the ABI 1.1 ones are required, later
+# ones are available when the loaded library implements their ABI.
 TABLE = [
-    ("query_capability", (I32, P, P)), ("decoder_create", (I32, P, P)), ("decoder_destroy", (None, P)),
-    ("decoder_push", (I32, P, P, P)), ("decoder_receive", (I32, P, P)), ("decoder_finish", (I32, P)),
-    ("decoder_reset", (I32, P, U64)), ("decoder_pending_config", (I32, P, P)),
-    ("decoder_accept_config", (I32, P, U64, U64)), ("decoder_diagnostic", (I32, P, P)),
-    ("frame_create", None), ("frame_retain", None), ("frame_release", (None, P)), ("frame_info", (I32, P, P)),
-    ("frame_signal", (I32, P, U32, P)), ("frame_element", None), ("frame_update", None), ("frame_blob", None),
-    ("renderer_create", None), ("renderer_destroy", None), ("renderer_process", None), ("renderer_drain", None),
-    ("renderer_reset", None), ("renderer_diagnostic", None), ("frame_source", None), ("frame_issue", None),
-    ("frame_control", None), ("frame_gain", None), ("renderer_speaker", None)]
+    ("query_capability", (I32, P, P), 1), ("decoder_create", (I32, P, P), 1), ("decoder_destroy", (None, P), 1),
+    ("decoder_push", (I32, P, P, P), 1), ("decoder_receive", (I32, P, P), 1), ("decoder_finish", (I32, P), 1),
+    ("decoder_reset", (I32, P, U64), 1), ("decoder_pending_config", (I32, P, P), 1),
+    ("decoder_accept_config", (I32, P, U64, U64), 1), ("decoder_diagnostic", (I32, P, P), 1),
+    ("frame_create", None, 1), ("frame_retain", None, 1), ("frame_release", (None, P), 1),
+    ("frame_info", (I32, P, P), 1), ("frame_signal", (I32, P, U32, P), 1), ("frame_element", (I32, P, U32, P), 1),
+    ("frame_update", (I32, P, U32, P), 1), ("frame_blob", None, 1), ("renderer_create", None, 1),
+    ("renderer_destroy", None, 1), ("renderer_process", None, 1), ("renderer_drain", None, 1),
+    ("renderer_reset", None, 1), ("renderer_diagnostic", None, 1), ("frame_source", None, 1),
+    ("frame_issue", None, 1), ("frame_control", None, 1), ("frame_gain", None, 1), ("renderer_speaker", None, 1),
+    ("access_unit_probe", None, 2), ("iamf_presentations", None, 3), ("iamf_reader_create", None, 3),
+    ("iamf_reader_destroy", None, 3), ("iamf_reader_push", None, 3), ("iamf_reader_receive", None, 3),
+    ("iamf_reader_finish", None, 3), ("iamf_reader_reset", None, 3), ("iamf_reader_diagnostic", None, 3),
+    ("iamf_frame", None, 3), ("iamf_element", None, 3), ("iamf_parameter", None, 3), ("iamf_subblock", None, 3),
+    ("oar_create", None, 3), ("oar_info", None, 3), ("oar_channel", None, 3), ("renderer_drain_audio", None, 3),
+    ("adm_reader_open", (I32, P, P, P, P), 4), ("adm_reader_destroy", (None, P), 4),
+    ("adm_reader_read", (I32, P, U32, P, P), 4), ("adm_reader_seek", (I32, P, U64, U64, P), 4),
+    ("adm_reader_position", (I32, P, P), 4), ("adm_reader_metadata", (I32, P, P), 4),
+    ("adm_metadata_release", (None, P), 4), ("adm_metadata_info", (I32, P, P), 4),
+    ("adm_programme", (I32, P, U64, P), 4), ("adm_binding", (I32, P, U64, P), 4),
+    ("adm_binding_path", (I32, P, U64, U32, U64, P), 4), ("adm_direct_speaker", (I32, P, U32, P), 4),
+    ("iamf_catalogue_create", None, 5), ("iamf_catalogue_release", None, 5), ("iamf_catalogue_info", None, 5),
+    ("iamf_codec", None, 5), ("iamf_audio_element", None, 5), ("iamf_presentation", None, 5),
+    ("iamf_sub_mix", None, 5), ("iamf_mix_element", None, 5), ("iamf_mix_layout", None, 5),
+    ("iamf_mp4_open", None, 5), ("iamf_mp4_release", None, 5), ("iamf_mp4_info", None, 5),
+    ("iamf_mp4_track", None, 5), ("iamf_mp4_sample", None, 5), ("iamf_mp4_edit", None, 5),
+    ("iamf_mp4_locate", None, 5)]
 
 
 class Table(C.Structure):
     _fields_ = OUT_HEADER + [("abi_major", U32), ("abi_minor", U32), ("reserved", U32)] + [
-        (name, P) for name, _ in TABLE]
+        (name, P) for name, _, _ in TABLE]
 
 
-REQUIRED = [name for name, signature in TABLE if signature]
+REQUIRED = [name for name, signature, minor in TABLE if signature and minor <= ABI_MINOR]
 
 
 def unsigned(name: str, value, bits: int) -> int:
@@ -283,8 +303,9 @@ class Library:
         self.abi = (table.abi_major, table.abi_minor)
         self._table = table
         self._calls = {}
-        for name, signature in TABLE:
-            if signature is None:
+        for name, signature, minor in TABLE:
+            field = getattr(Table, name)
+            if signature is None or table.abi_minor < minor or table.written_size < field.offset + field.size:
                 continue
             pointer = getattr(table, name)
             if not pointer:
@@ -305,7 +326,10 @@ class Library:
         raise FileNotFoundError(f"no libooa under {prefix}")
 
     def call(self, name: str, *args):
-        return self._calls[name](*args)
+        entry = self._calls.get(name)
+        if entry is None:  # The loaded library predates the entry's ABI.
+            raise Error(name, -10)
+        return entry(*args)
 
     def _query(self, feature: int, profile: int | None = None) -> CapabilityInfo:
         query, info = sized(CapabilityQuery), sized(CapabilityInfo)
@@ -347,6 +371,12 @@ class Library:
 
     def decoder(self, *, programme: int = 0, input_mode: str = "byte_stream", epoch: int = 1) -> "Decoder":
         return Decoder(self, programme=programme, input_mode=input_mode, epoch=epoch)
+
+    def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0):
+        """Opens an ADM/BW64 source (a path, a bytes-like object or a seekable binary
+        file) with the library's ADM reader. See ooa.adm.AdmReader."""
+        from .adm import AdmReader
+        return AdmReader(self, source, programme=programme, epoch=epoch)
 
 
 class Decoder:

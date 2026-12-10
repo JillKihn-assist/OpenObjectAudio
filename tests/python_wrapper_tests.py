@@ -7,7 +7,9 @@ inputs. PCM references come from the installed `ooa` CLI when the SDK has one.
 """
 import argparse
 import array
+from fractions import Fraction
 import gc
+import io
 import json
 import os
 from pathlib import Path
@@ -154,6 +156,10 @@ class WrapperTests(unittest.TestCase):
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
             self.assertEqual({key: reported[key] for key in report}, report)
             self.assertEqual(reported["iamf"] is not None, features["iamf_decode"])
+        if not features["adm_read"]:
+            with self.assertRaises(ooa.CapabilityError) as raised:
+                self.library.adm_reader(b"RIFF")
+            self.assertEqual(raised.exception.feature, "adm_read")
         if not features["decode"]:
             with self.assertRaises(ooa.CapabilityError) as raised:
                 self.library.decoder()
@@ -341,15 +347,143 @@ class WrapperTests(unittest.TestCase):
         self.assertIn("centre", call.stdout)
 
 
+class AdmReaderTests(unittest.TestCase):
+    """ADM/BW64 through ooa.adm.AdmReader, on the files ooa_adm_c_api_fixture writes."""
+
+    @classmethod
+    def setUpClass(cls):
+        if adm_fixtures is None:
+            raise unittest.SkipTest("ADM files need --adm-fixtures")
+        if not ooa.Library(library_path).capabilities()["adm_read"]:
+            raise unittest.SkipTest("this SDK has no ADM reader")
+
+    def setUp(self):
+        self.library = ooa.Library(library_path)
+
+    def reader(self, name, **options):
+        return self.library.adm_reader(adm_fixtures / name, **options)
+
+    def test_metadata_lists_programmes_lengths_and_track_identities(self):
+        with self.reader("programmes.wav") as reader:
+            m = reader.metadata
+        self.assertEqual((m.profile, m.sample_rate, m.channels, m.bits_per_sample, m.adm_version),
+                         ("adm_direct_polar_v1", 48000, 2, 16, 2))
+        self.assertEqual([(p.id, p.name) for p in m.programmes], [("APR_1002", "Bed"), ("APR_1001", "Point")])
+        self.assertEqual(m.selected_programme, "APR_1001")
+        self.assertEqual((m.source_frames, m.declared_programme_frames, m.readable_frames), (4, 8, 4))
+        # Two occurrences of one object share physical track 2 and CHNA row 0.
+        self.assertEqual([(b.track_uid, b.physical_track, b.chna_row, b.object_path, b.pack_path, b.content_id)
+                          for b in m.bindings],
+                         [("ATU_00000002", 2, 0, (("AO_1001", i),), ("AP_00031001",), "ACO_1001") for i in range(2)])
+        self.assertTrue(m.axml.lstrip().startswith(b"<audioFormatExtended"))
+        with self.reader("programmes.wav", programme="APR_1002") as bed:
+            m = bed.metadata
+        self.assertEqual((m.selected_programme, m.declared_programme_frames, m.readable_frames), ("APR_1002", 2, 2))
+        self.assertEqual([(b.slot, b.track_uid, b.physical_track, b.chna_row) for b in m.bindings],
+                         [(0, "ATU_00000001", 1, 2), (1, None, None, None)])
+
+    def test_frames_carry_pcm_identities_and_exact_motion_times(self):
+        with self.reader("common-stereo.wav") as reader:
+            frame, = list(reader)
+        self.assertEqual((frame.start_sample, frame.sample_count, frame.sample_rate), (0, 4, 48000))
+        self.assertEqual(list(frame.plane(1)), [0.25, 0.125, -0.25, -0.125])
+        self.assertEqual(list(frame.plane(2)), [-0.5, -0.25, 0.5, 0.25])
+        self.assertEqual([e.kind for e in frame.elements], ["adm_direct_speaker"] * 2)
+        self.assertEqual([e.adm_direct_speaker.common_pack_id for e in frame.elements], ["AP_00010002"] * 2)
+        with self.reader("programmes.wav", programme="APR_1002") as bed:
+            frames = list(bed)
+        left = next(e for f in frames for e in f.elements if e.adm_direct_speaker.labels[1:2] == ("M+030",))
+        direct = left.adm_direct_speaker
+        self.assertEqual(direct.labels, ("private:unmapped", "M+030", "private:unmapped"))
+        self.assertEqual((direct.azimuth, direct.azimuth_range, direct.high_pass, direct.low_pass), (30, (15, 45), 160, None))
+        # The point moves from +30 to -30 degrees between source samples 1.25 and 3.75.
+        with self.reader("programmes.wav") as point:
+            frames = list(point)
+        self.assertEqual(sum(f.sample_count for f in frames), 4)
+        moving = [u for f in frames for u in f.updates if u.begin_sample == 2 and u.end_sample == 4]
+        self.assertEqual(len(moving), 2)
+        for update in moving:
+            self.assertEqual((update.kind, update.begin_time, update.end_time),
+                             ("adm_polar", Fraction(5, 4), Fraction(15, 4)))
+            self.assertEqual((update.first.position, update.last.position), ((30, 0, 1), (-30, 0, 1)))
+
+    def test_seek_position_and_lifetime(self):
+        reader = self.reader("common-stereo.wav", epoch=3)
+        whole, = list(reader)
+        self.assertEqual((whole.epoch, reader.position), (3, 4))
+        reader.seek(2, epoch=9)
+        self.assertEqual(reader.position, 2)
+        tail, = list(reader)
+        self.assertEqual((tail.epoch, tail.start_sample), (9, 2))
+        self.assertEqual([list(p) for p in tail.planes], [list(p)[2:] for p in whole.planes])
+        with self.assertRaises(ooa.Error) as raised:
+            reader.seek(5)
+        self.assertEqual((raised.exception.status_name, reader.epoch, reader.position), ("invalid_argument", 9, 4))
+        metadata = reader.metadata
+        reader.close()
+        reader.close()
+        self.assertTrue(reader.closed)
+        with self.assertRaises(ooa.ClosedError):
+            reader.read()
+        # Python owns what the reader delivered.
+        del reader
+        gc.collect()
+        self.assertEqual(list(whole.plane(1)), [0.25, 0.125, -0.25, -0.125])
+        self.assertEqual(metadata.readable_frames, 4)
+
+    def test_paths_bytes_and_files_read_alike(self):
+        path = adm_fixtures / "programmes.wav"
+        data = path.read_bytes()
+
+        def frames(source):
+            with self.library.adm_reader(source) as reader:
+                return [(f.start_sample, f.signal_ids, [p.tobytes() for p in f.planes], f.updates) for f in reader]
+
+        expected = frames(path)
+        self.assertEqual(frames(str(path)), expected)
+        self.assertEqual(frames(data), expected)
+        self.assertEqual(frames(memoryview(data)), expected)
+        stream = io.BytesIO(data)
+        self.assertEqual(frames(stream), expected)
+        self.assertFalse(stream.closed)  # The caller keeps its file.
+
+    def test_failures_carry_the_reader_diagnostic(self):
+        with self.assertRaises(ooa.Error) as raised:
+            self.reader("programmes.wav", programme="APR_10AA")
+        self.assertEqual((raised.exception.status_name, raised.exception.diagnostic["stage"]), ("not_found", "binding"))
+        content = bytearray((adm_fixtures / "programmes.wav").read_bytes())
+        at = content.index(b'azimuth">30') + len(b'azimuth">')
+        content[at:at + 2] = b"xx"
+        with self.assertRaises(ooa.Error) as raised:
+            self.library.adm_reader(bytes(content))
+        diagnostic = raised.exception.diagnostic
+        self.assertEqual((raised.exception.status_name, diagnostic["stage"]), ("corrupt", "xml"))
+        self.assertGreater(diagnostic["xml_line"], 1)
+
+        class Failing(io.BytesIO):
+            def read(self, size=-1):
+                raise OSError("disk gone")
+
+        with self.assertRaises(ooa.Error) as raised:
+            self.library.adm_reader(Failing(bytes(content)))
+        self.assertEqual(raised.exception.status_name, "io_error")
+        self.assertIsInstance(raised.exception.__cause__, OSError)
+        with self.assertRaises(TypeError):
+            self.library.adm_reader(42)
+        with self.assertRaises(TypeError):
+            self.library.adm_reader(adm_fixtures / "programmes.wav", programme=1001)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", type=Path, required=True, help="installed libooa")
     parser.add_argument("--python-dir", type=Path, required=True, help="installed Python package directory")
     parser.add_argument("--fixture", type=Path, help="build-tree ooa_cli_fixture for generated inputs")
     parser.add_argument("--expect-features", help="comma-separated capabilities the library must report, or none")
+    parser.add_argument("--adm-fixtures", type=Path, help="directory written by ooa_adm_c_api_fixture")
     args, rest = parser.parse_known_args()
     preload_sanitizer(str(args.library))
-    library_path, python_dir, fixture = args.library, args.python_dir, args.fixture
+    library_path, python_dir, fixture, adm_fixtures = args.library, args.python_dir, args.fixture, args.adm_fixtures
     expected_features = None
     if args.expect_features is not None:
         expected_features = set() if args.expect_features == "none" else set(args.expect_features.split(","))

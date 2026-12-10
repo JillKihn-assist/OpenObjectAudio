@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Scene frames copied out of libooa into Python objects.
+
+A SceneFrame owns its PCM and metadata. It stays valid after the frame,
+the reader that delivered it, or the library itself is released.
+"""
+from __future__ import annotations
+
+import array
+import ctypes as C
+from dataclasses import dataclass, field
+from fractions import Fraction
+from typing import Optional, Tuple
+
+from . import (F64, I64, OUT_HEADER, P, U32, U64, Array, Error, FrameInfoStruct, Range, SignalView, Speaker,
+               SpeakerStruct, sized, speaker)
+
+ELEMENT_KINDS = ["direct_speakers", "object", "oamd_bed", "oamd_isf", "oamd_dynamic", "adm_direct_speaker"]
+UPDATE_KINDS = ["physical_linear", "adm_polar", "oamd_native"]
+ACTIVATIONS = ["previous", "initial", "update", "unbound_update"]
+OBJECT, ADM_DIRECT_SPEAKER = 1, 5
+ADM_POLAR = 1
+
+
+class Vec3(C.Structure):
+    _fields_ = [("x", F64), ("y", F64), ("z", F64)]
+
+
+class EndpointStruct(C.Structure):
+    _fields_ = [("position", Vec3), ("gain", F64)]
+
+
+class SlotStruct(C.Structure):
+    _fields_ = [(name, U32) for name in ("kind", "bed_instance", "bed_role", "isf_format", "isf_ring", "isf_number",
+                                         "dynamic_ordinal")]
+
+
+class FractionStruct(C.Structure):
+    _fields_ = [("numerator", U64), ("denominator", U64)]
+
+
+class ElementView(C.Structure):
+    _fields_ = OUT_HEADER + [
+        ("element_id", U64), ("kind", U32), ("surround_side_pair", U32), ("signal_ids", C.POINTER(U64)),
+        ("signal_count", U32), ("speakers", Array), ("bed_instance", U32), ("bed_role", U32), ("isf_format", U32),
+        ("isf_ring", U32), ("isf_number", U32), ("dynamic_ordinal", U32), ("lfe_bypass", U32), ("joc_row", U32)]
+
+
+class UpdateView(C.Structure):
+    _fields_ = OUT_HEADER + [
+        ("element_id", U64), ("kind", U32), ("activation", U32), ("begin_sample", I64), ("end_sample", I64),
+        ("first", EndpointStruct), ("last", EndpointStruct), ("source_index", U32), ("native_element_index", U32),
+        ("native_update_index", U32), ("slot_index", U32), ("block_offset_factor", U32),
+        ("payload_sample_offset", U32), ("ramp_samples", U32), ("native_state", P), ("effective_state", P),
+        ("absolute_time_known", U32), ("slot_known", U32), ("slot", SlotStruct), ("begin_fraction", FractionStruct),
+        ("end_fraction", FractionStruct)]
+
+
+class OptionalDouble(C.Structure):
+    _fields_ = [("present", U32), ("value", F64)]
+
+
+class AdmDirectSpeakerView(C.Structure):
+    _fields_ = OUT_HEADER + [
+        ("signal_id", U64), ("azimuth", F64), ("elevation", F64), ("distance", F64), ("gain", F64),
+        ("azimuth_min", OptionalDouble), ("azimuth_max", OptionalDouble), ("elevation_min", OptionalDouble),
+        ("elevation_max", OptionalDouble), ("distance_min", OptionalDouble), ("distance_max", OptionalDouble),
+        ("low_pass", OptionalDouble), ("high_pass", OptionalDouble), ("common_pack_id", C.c_char_p),
+        ("speaker_labels", C.POINTER(C.c_char_p)), ("speaker_label_count", U64)]
+
+
+def _text(value: Optional[bytes]) -> Optional[str]:
+    return value.decode("utf-8", errors="replace") if value is not None else None
+
+
+def _optional(value: OptionalDouble) -> Optional[float]:
+    return value.value if value.present else None
+
+
+@dataclass(frozen=True)
+class AdmDirectSpeaker:
+    """The native fields of an ADM DirectSpeakers channel."""
+    signal_id: int
+    azimuth: float  # Degrees, left positive.
+    elevation: float  # Degrees, up positive.
+    distance: float
+    gain: float  # Linear amplitude.
+    azimuth_range: Tuple[Optional[float], Optional[float]]  # (min, max); None keeps the nominal coordinate.
+    elevation_range: Tuple[Optional[float], Optional[float]]
+    distance_range: Tuple[Optional[float], Optional[float]]
+    low_pass: Optional[float]  # Hz.
+    high_pass: Optional[float]
+    common_pack_id: Optional[str]
+    labels: Tuple[str, ...]  # Authored order.
+
+
+@dataclass(frozen=True)
+class Element:
+    id: int
+    kind: str  # One of ELEMENT_KINDS.
+    signal_ids: Tuple[int, ...]
+    speakers: Tuple[Speaker, ...]  # Beds: one per signal.
+    adm_direct_speaker: Optional[AdmDirectSpeaker] = None
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    position: Tuple[float, float, float]  # Physical x, y, z, or ADM azimuth, elevation, distance.
+    gain: float
+
+
+@dataclass(frozen=True)
+class Update:
+    """A timed motion of an element: a ramp from first to last."""
+    element_id: int
+    kind: str  # One of UPDATE_KINDS.
+    activation: str  # One of ACTIVATIONS.
+    begin_sample: Optional[int]  # Integer sample positions; None when not representable.
+    end_sample: Optional[int]
+    first: Endpoint
+    last: Endpoint
+    # Exact endpoints: begin_sample and end_sample less the ADM polar fractions.
+    begin_time: Optional[Fraction] = None
+    end_time: Optional[Fraction] = None
+
+
+@dataclass(frozen=True)
+class SceneFrame:
+    """A scene frame owned by Python: PCM planes in signal order, elements and updates."""
+    epoch: int
+    sample_rate: int
+    start_sample: int
+    sample_count: int  # Also when no signal is active, as in a gap between objects.
+    codec_valid: Tuple[Optional[int], Optional[int]]  # Frame-relative valid range; None is an open edge.
+    signal_ids: Tuple[int, ...]
+    planes: Tuple[array.array, ...] = field(repr=False)
+    elements: Tuple[Element, ...] = ()
+    updates: Tuple[Update, ...] = ()
+
+    def plane(self, signal_id: int) -> array.array:
+        return self.planes[self.signal_ids.index(signal_id)]
+
+
+def _check(operation: str, status: int) -> None:
+    if status != 0:
+        raise Error(operation, status)
+
+
+def copy_plane(view: SignalView, count: int) -> array.array:
+    values = array.array("f")
+    stride = view.sample_stride or 1
+    if stride == 1:
+        if count:
+            values.frombytes(C.string_at(view.samples, count * C.sizeof(C.c_float)))
+    else:
+        values.extend(view.samples[i * stride] for i in range(count))
+    return values
+
+
+def _direct_speaker(library, frame, index: int) -> AdmDirectSpeaker:
+    v = sized(AdmDirectSpeakerView)
+    _check("adm_direct_speaker", library.call("adm_direct_speaker", frame, index, C.addressof(v)))
+    labels = tuple(_text(v.speaker_labels[i]) for i in range(v.speaker_label_count))
+    return AdmDirectSpeaker(v.signal_id, v.azimuth, v.elevation, v.distance, v.gain,
+                            (_optional(v.azimuth_min), _optional(v.azimuth_max)),
+                            (_optional(v.elevation_min), _optional(v.elevation_max)),
+                            (_optional(v.distance_min), _optional(v.distance_max)),
+                            _optional(v.low_pass), _optional(v.high_pass), _text(v.common_pack_id), labels)
+
+
+def _fraction(f: FractionStruct) -> Fraction:
+    return Fraction(f.numerator, f.denominator) if f.numerator else Fraction(0)
+
+
+def _endpoint(e: EndpointStruct) -> Endpoint:
+    return Endpoint((e.position.x, e.position.y, e.position.z), e.gain)
+
+
+def copy_frame(library, frame) -> SceneFrame:
+    """Copies a borrowed native frame; the caller keeps and releases its reference."""
+    info = sized(FrameInfoStruct)
+    _check("frame_info", library.call("frame_info", frame, C.addressof(info)))
+    planes, ids = [], []
+    for i in range(info.signal_count):
+        view = sized(SignalView)
+        _check("frame_signal", library.call("frame_signal", frame, i, C.addressof(view)))
+        planes.append(copy_plane(view, view.sample_count))
+        ids.append(view.signal_id)
+    elements = []
+    for i in range(info.element_count):
+        e = sized(ElementView)
+        _check("frame_element", library.call("frame_element", frame, i, C.addressof(e)))
+        speakers = tuple(speaker(SpeakerStruct.from_address(e.speakers.data + n * e.speakers.stride))
+                         for n in range(e.speakers.count))
+        kind = ELEMENT_KINDS[e.kind] if e.kind < len(ELEMENT_KINDS) else str(e.kind)
+        direct = _direct_speaker(library, frame, i) if e.kind == ADM_DIRECT_SPEAKER else None
+        elements.append(Element(e.element_id, kind, tuple(e.signal_ids[n] for n in range(e.signal_count)),
+                                speakers, direct))
+    updates = []
+    for i in range(info.update_count):
+        u = sized(UpdateView)
+        _check("frame_update", library.call("frame_update", frame, i, C.addressof(u)))
+        known = bool(u.absolute_time_known)
+        begin = u.begin_sample if known else None
+        end = u.end_sample if known else None
+        begin_time = end_time = None
+        if known:
+            begin_time, end_time = Fraction(begin), Fraction(end)
+            if u.kind == ADM_POLAR:
+                begin_time -= _fraction(u.begin_fraction)
+                end_time -= _fraction(u.end_fraction)
+        updates.append(Update(u.element_id, UPDATE_KINDS[u.kind] if u.kind < len(UPDATE_KINDS) else str(u.kind),
+                              ACTIVATIONS[u.activation] if u.activation < len(ACTIVATIONS) else str(u.activation),
+                              begin, end, _endpoint(u.first), _endpoint(u.last), begin_time, end_time))
+    valid = info.codec_valid
+    return SceneFrame(info.epoch, info.sample_rate, info.start_sample, info.sample_count,
+                      (valid.begin if valid.begin_known else None, valid.end if valid.end_known else None),
+                      tuple(ids), tuple(planes), tuple(elements), tuple(updates))
