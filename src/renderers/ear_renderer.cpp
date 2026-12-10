@@ -5,6 +5,7 @@
 
 #include <ear/bs2051.hpp>
 #include <ear/conversion.hpp>
+#include <ear/decorrelate.hpp>
 #include <ear/dsp/gain_interpolator.hpp>
 #include <ear/exceptions.hpp>
 #include <ear/gain_calculators.hpp>
@@ -180,6 +181,12 @@ void mix(const std::vector<float>& signal, std::vector<float>& out, float gain =
     for (std::size_t i = 0; i < signal.size(); ++i) out[i] += signal[i] * gain;
 }
 
+bool finite_pcm(const Planes& planes) {
+    return std::all_of(planes.begin(), planes.end(), [](const auto& plane) {
+        return std::all_of(plane.begin(), plane.end(), [](float x) { return std::isfinite(x); });
+    });
+}
+
 void render_bed(const DirectSpeakers& bed, const SceneFrame& frame, RenderedAudio& out) {
     for (std::size_t i = 0; i < bed.layout.size(); ++i) {
         const auto role = bed.playback_role(i);
@@ -268,6 +275,12 @@ struct EarRenderer::ObjectPanner {
     std::vector<std::size_t> targets;
     std::vector<double> direct, diffuse;
     std::optional<detail::AdmScreenEdges> screen; // Of the reproduction screen.
+    // BS.2127 splits an object's gains into a direct part, scaled by
+    // sqrt(1 - diffuse), and a diffuse part, scaled by sqrt(diffuse).
+    enum class Part { direct, diffuse } part = Part::direct;
+    double share(double diffuse_value) const {
+        return part == Part::direct ? std::sqrt(1.0 - diffuse_value) : std::sqrt(diffuse_value);
+    }
     std::vector<Loudspeaker> loudspeakers; // In channel lock priority order.
     std::vector<double> power, moved;
     // Directional loudspeakers at their nominal positions, in channel order, and
@@ -415,6 +428,7 @@ struct EarRenderer::ObjectPanner {
 
     void gains(const AdmPolarState& state, Gains& out) {
         double azimuth = state.azimuth, elevation = state.elevation, distance = state.distance;
+        const double gain = state.gain * share(state.diffuse);
         place_on_screen(state, azimuth, elevation, distance);
         if (state.channel_lock) {
             if (const auto* speaker = lock(unit_vector(azimuth, elevation, distance), *state.channel_lock)) {
@@ -425,7 +439,7 @@ struct EarRenderer::ObjectPanner {
             }
         }
         if (state.divergence.value == 0.0 && state.zone_exclusion.empty()) {
-            gains(azimuth, elevation, state.gain, out, state.extent, distance);
+            gains(azimuth, elevation, gain, out, state.extent, distance);
             return;
         }
         if (state.divergence.value == 0.0) {
@@ -437,9 +451,9 @@ struct EarRenderer::ObjectPanner {
         }
         if (!state.zone_exclusion.empty()) exclude(state.zone_exclusion);
         for (std::size_t c = 0; c < power.size(); ++c) {
-            const double gain = std::sqrt(power[c]) * state.gain;
-            if (!(std::abs(gain) <= std::numeric_limits<float>::max())) throw RenderError::numeric_overflow;
-            out[c] = static_cast<float>(gain);
+            const double value = std::sqrt(power[c]) * gain;
+            if (!(std::abs(value) <= std::numeric_limits<float>::max())) throw RenderError::numeric_overflow;
+            out[c] = static_cast<float>(value);
         }
     }
 
@@ -514,10 +528,15 @@ struct EarRenderer::ObjectPanner {
         const auto [p, size] = ear::conversion::extentCartToPolar({state.x, state.y, state.z},
                                                                   {e.width, e.height, e.depth});
         const auto distance = std::max({std::abs(state.x), std::abs(state.y), std::abs(state.z)});
-        gains(p.azimuth, p.elevation, state.gain, out, {size.width, size.height, size.depth}, distance);
+        gains(p.azimuth, p.elevation, state.gain * share(state.diffuse), out, {size.width, size.height, size.depth},
+              distance);
     }
 
     void gains(const ObjectState& state, Gains& out) {
+        if (part == Part::diffuse) { // Physical objects have no diffuse part.
+            std::fill(out.begin(), out.end(), 0.0f);
+            return;
+        }
         const auto p = state.position;
         const auto scale = std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)});
         if (scale == 0.0) throw RenderError::undefined_physical_direction;
@@ -579,8 +598,34 @@ struct EarRenderer::ObjectPanner {
         }
     }
 
-    void render(const MonoObject& object, const SceneFrame& frame, ObjectBuffer& buffer,
-                RenderedAudio& out) {
+    static bool diffuse_motion(const ObjectMotion& motion) {
+        return std::visit([](const auto& ramp) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(ramp)>, PhysicalRamp>)
+                return false;
+            else
+                return ramp.first.diffuse > 0.0 || ramp.last.diffuse > 0.0;
+        }, motion);
+    }
+
+    // The direct part mixes into out, the diffuse part into the diffuse bus,
+    // which only a decorrelating renderer has.
+    void render(const MonoObject& object, const SceneFrame& frame, ObjectBuffer& buffer, RenderedAudio& out,
+                Planes* diffuse_bus) {
+        part = Part::direct;
+        render_part(object, frame, buffer, out);
+        for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], out.planes[targets[c]]);
+        if (!diffuse_motion(object.initial) &&
+            std::none_of(object.updates.begin(), object.updates.end(), diffuse_motion))
+            return;
+        if (!diffuse_bus) throw RenderError::diffuse_without_decorrelation;
+        part = Part::diffuse;
+        render_part(object, frame, buffer, out);
+        part = Part::direct;
+        for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], (*diffuse_bus)[targets[c]]);
+    }
+
+    void render_part(const MonoObject& object, const SceneFrame& frame, ObjectBuffer& buffer,
+                     const RenderedAudio& out) {
         const auto origin = out.info.start_sample;
         const auto* input = frame.plane(object.signal)->samples.data();
         const ObjectMotion* active = &object.initial;
@@ -595,7 +640,72 @@ struct EarRenderer::ObjectPanner {
             active = &update;
         }
         render_until(origin + out.info.sample_count);
-        for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], out.planes[targets[c]]);
+    }
+};
+
+// BS.2127 decorrelation: each output channel's diffuse sum passes through
+// its own random-phase all-pass FIR filter (libear's design, 512 taps), and
+// all other sound through a delay of (512 - 1) / 2 samples to stay aligned.
+// The history carries both across frames; a frame commits it only once its
+// output is accepted.
+struct EarRenderer::Decorrelator {
+    struct History {
+        std::vector<std::vector<float>> direct, diffuse; // Last delay and length - 1 inputs.
+        std::vector<std::size_t> quiet; // Trailing zero diffuse inputs, at most length - 1 counted.
+    };
+
+    Decorrelator(const ear::Layout& layout, const std::vector<std::size_t>& targets, std::size_t channels)
+        : filters(channels), delay(static_cast<std::size_t>(ear::decorrelatorCompensationDelay())) {
+        // Every target channel is a panner channel, so each gets a filter.
+        auto designed = ear::designDecorrelators<float>(layout);
+        for (std::size_t c = 0; c < targets.size(); ++c) filters[targets[c]] = std::move(designed[c]);
+        length = filters.empty() ? 0 : filters.front().size();
+        history.direct.assign(channels, std::vector<float>(delay));
+        history.diffuse.assign(channels, std::vector<float>(length - 1));
+        history.quiet.assign(channels, length - 1);
+    }
+
+    std::vector<std::vector<float>> filters; // In target channel order.
+    std::size_t delay{}, length{};
+    History history;
+
+    void clear() noexcept {
+        for (auto& line : history.direct) std::fill(line.begin(), line.end(), 0.0f);
+        for (auto& line : history.diffuse) std::fill(line.begin(), line.end(), 0.0f);
+        std::fill(history.quiet.begin(), history.quiet.end(), length - 1);
+    }
+
+    // The direct bus is checked before the delay. The first tap consumes each
+    // diffuse input immediately, so the output check also guards its history.
+    std::optional<History> apply(Planes& planes, const Planes& diffuse) const {
+        History next = history;
+        for (std::size_t ch = 0; ch < planes.size(); ++ch) {
+            auto& plane = planes[ch];
+            const auto n = plane.size();
+            std::vector<float> line = history.direct[ch];
+            line.insert(line.end(), plane.begin(), plane.end());
+            std::copy(line.begin(), line.begin() + static_cast<std::ptrdiff_t>(n), plane.begin());
+            next.direct[ch].assign(line.end() - static_cast<std::ptrdiff_t>(delay), line.end());
+
+            const auto& input = diffuse[ch];
+            const auto last = std::find_if(input.rbegin(), input.rend(), [](float x) { return x != 0.0f; });
+            const auto trailing = static_cast<std::size_t>(last - input.rbegin());
+            next.quiet[ch] = std::min(length - 1, trailing == n ? history.quiet[ch] + n : trailing);
+            if (trailing == n && history.quiet[ch] >= length - 1)
+                continue; // Nothing within reach of the filter: its output and history stay zero.
+            std::vector<float> x = history.diffuse[ch];
+            x.insert(x.end(), input.begin(), input.end());
+            const auto& h = filters[ch];
+            for (std::size_t i = 0; i < n; ++i) {
+                double sum = 0.0;
+                const float* newest = x.data() + (length - 1) + i;
+                for (std::size_t k = 0; k < length; ++k) sum += double(h[k]) * double(newest[-std::ptrdiff_t(k)]);
+                plane[i] += static_cast<float>(sum);
+                if (!std::isfinite(plane[i])) return std::nullopt;
+            }
+            next.diffuse[ch].assign(x.end() - static_cast<std::ptrdiff_t>(length - 1), x.end());
+        }
+        return next;
     }
 };
 
@@ -692,6 +802,8 @@ EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::u
             // The backend found an uncovered direction during setup. Native
             // bed routing remains available on this validated target.
         }
+        if (options.decorrelate)
+            decorrelator_ = std::make_unique<Decorrelator>(layout->layout, layout->target_indices, target_.size());
         adm_direct_ = std::make_unique<AdmDirectPanner>(layout->layout, std::move(layout->target_indices), screen);
     }
 }
@@ -703,6 +815,8 @@ RendererSetup EarRenderer::create(SpeakerLayout target, std::uint32_t sample_rat
     if (!validate_layout(target)) return {RenderError::invalid_layout, {}};
     if (sample_rate == 0) return {RenderError::invalid_sample_rate, {}};
     if (options.screen && !is_valid(*options.screen)) return {RenderError::invalid_screen, {}};
+    // Decorrelation filters are designed for BS.2051 loudspeaker names.
+    if (options.decorrelate && !panner_layout(target)) return {RenderError::unsupported_object_layout, {}};
     try {
         auto renderer =
             std::unique_ptr<EarRenderer>(new EarRenderer(std::move(target), sample_rate, epoch, options));
@@ -725,13 +839,15 @@ RenderResult EarRenderer::process(const SceneFrame& frame) {
     if (sample_rate_ != info.sample_rate) return {RenderError::sample_rate_mismatch, {}};
     if (next_sample_ && *next_sample_ != info.start_sample) return {RenderError::discontinuity, {}};
     RenderedAudio out{info, target_, Planes(target_.size(), std::vector<float>(info.sample_count))};
+    std::optional<Planes> diffuse;
+    if (decorrelator_) diffuse.emplace(target_.size(), std::vector<float>(info.sample_count));
     std::optional<ObjectBuffer> buffer;
     for (const auto& element : data.elements) {
         try {
             if (const auto* object = std::get_if<MonoObject>(&element.content)) {
                 if (!objects_) return {RenderError::unsupported_object_layout, {}, element.id};
                 if (!buffer) buffer.emplace(target_.size(), info.sample_count);
-                objects_->render(*object, frame, *buffer, out);
+                objects_->render(*object, frame, *buffer, out, diffuse ? &*diffuse : nullptr);
             } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
                 render_bed(*bed, frame, out);
             } else {
@@ -748,10 +864,41 @@ RenderResult EarRenderer::process(const SceneFrame& frame) {
             return {RenderError::backend_failure, {}, element.id};
         }
     }
-    for (const auto& plane : out.planes)
-        if (!std::all_of(plane.begin(), plane.end(), [](float x) { return std::isfinite(x); }))
-            return {RenderError::numeric_overflow, {}};
+    if (!finite_pcm(out.planes)) return {RenderError::numeric_overflow, {}};
+    if (decorrelator_) {
+        auto history = decorrelator_->apply(out.planes, *diffuse);
+        if (!history) return {RenderError::numeric_overflow, {}};
+        decorrelator_->history = std::move(*history);
+    }
     next_sample_ = info.start_sample + info.sample_count;
+    return {RenderError::none, std::move(out)};
+}
+
+std::uint32_t EarRenderer::delay_samples() const noexcept {
+    return decorrelator_ ? static_cast<std::uint32_t>(decorrelator_->delay) : 0;
+}
+
+std::uint32_t EarRenderer::tail_samples() const noexcept {
+    return decorrelator_ ? static_cast<std::uint32_t>(decorrelator_->length - 1) : 0;
+}
+
+std::uint32_t EarRenderer::pending_tail_samples() const noexcept {
+    return next_sample_ && !drained_ ? tail_samples() : 0;
+}
+
+RenderResult EarRenderer::flush() {
+    if (drained_) return {RenderError::drained, {}};
+    if (!decorrelator_ || !next_sample_) {
+        drained_ = true;
+        return {RenderError::none, {}};
+    }
+    const auto tail = tail_samples();
+    FrameInfo info{epoch_, sample_rate_, *next_sample_, tail, {}};
+    RenderedAudio out{info, target_, Planes(target_.size(), std::vector<float>(tail))};
+    auto history = decorrelator_->apply(out.planes, Planes(target_.size(), std::vector<float>(tail)));
+    if (!history) return {RenderError::numeric_overflow, {}};
+    decorrelator_->history = std::move(*history);
+    drained_ = true;
     return {RenderError::none, std::move(out)};
 }
 
@@ -759,6 +906,7 @@ void EarRenderer::reset(std::uint64_t epoch) noexcept {
     epoch_ = epoch;
     next_sample_.reset();
     drained_ = false;
+    if (decorrelator_) decorrelator_->clear();
 }
 
 } // namespace ooa

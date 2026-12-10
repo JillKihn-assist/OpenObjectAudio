@@ -4,7 +4,7 @@
 
 `speaker_layout.hpp` 提供扬声器身份、物理坐标、布局验证与声道重排。`scene_frame.hpp` 提供拥有型 PCM、元素/信号身份及原始 ramp。`renderer.hpp` 的可选 `EarRenderer` 在工作线程将已绑定场景渲染为目标布局的真实 PCM。接口属于内部 C++20 原型。
 
-直接声路径支持物理点对象、ADM polar 与 Cartesian 对象（含 width/height/depth 尺寸）的扬声器增益 ramp，以及 DirectSpeakers 的身份路由。输出拥有独立存储，保留目标顺序、媒体区间和 codec-valid 信息。算法延迟与尾部为零。该通用路径的 diffuse 和完整 HOA 渲染分别进入后续准入。OAMD 的原生位置、size、zone、snap 等工具由[原生房间 renderer](rendering-oamd.md)执行。
+直接声路径支持物理点对象、ADM polar 与 Cartesian 对象（含 width/height/depth 尺寸）的扬声器增益 ramp，以及 DirectSpeakers 的身份路由。输出拥有独立存储，保留目标顺序、媒体区间和 codec-valid 信息。算法延迟与尾部为零；开启去相关以渲染 ADM diffuse 时，延迟为 255、尾部为 511 个样本，见[下文](#adm-diffuse)。完整 HOA 渲染另行准入。OAMD 的原生位置、size、zone、snap 等工具由[原生房间 renderer](rendering-oamd.md)执行。
 
 ## 坐标与身份
 
@@ -55,6 +55,14 @@ polar 对象的 zoneExclusion 在发散之后作用于增益，与 Python EAR �
 渲染器创建时接收实际屏幕（`EarRendererOptions::screen`，C 接口为 `ooa_render_config` 的 `adm_screen_mode` 与 `adm_screen`），默认为 BS.2076 默认屏幕，与 Python EAR 的布局默认值相同；也可以给定 polar 或 Cartesian 屏幕，或不使用屏幕。边界无法确定的屏幕在创建时返回 `invalid_screen`。polar 对象的位置在 channelLock 之前先经屏幕缩放、再经屏幕边缘锁定，与 Python EAR 的 `ScreenScaleHandler` 和 `ScreenEdgeLockHandler` 一致：屏幕边界由中心与两个半宽向量求出；`screenRef` 的方位与仰角从参考屏幕的边界分段线性地映射到实际屏幕的边界，距离不变；`screenEdgeLock` 把方位或仰角设为实际屏幕相应边的值。ADM DirectSpeakers 在标签未决定路由时，把标称位置锁到屏幕边，bounds 不变。
 
 对照参考为 Python EAR 5bb17b4 的 GainCalc 与 DirectSpeakersPanner，布局带有实际屏幕：7.1.4 与 5.1.4 各 14 组屏幕缩放（polar 与 Cartesian 的参考屏幕和实际屏幕、偏离中心与倾斜的屏幕、屏幕之外与身后的位置、`screenRef` 为 0、没有实际屏幕）、10 组边缘锁定、3 组缩放与锁定和 channelLock 同时出现，以及 7 组 DirectSpeakers 边缘锁定（含 bounds）；渲染器与之相差不超过 1e−6，见 [`renderer_tests.cpp`](../tests/renderer_tests.cpp)。
+
+### ADM diffuse
+
+ADM 对象的增益按 diffuse 拆成直达部分 √(1 − d) 与扩散部分 √d，两组增益在块之间分别线性插值，与 Python EAR 的 `direct_diffuse_split` 和 `InterpGains` 一致。扩散部分按输出声道求和，经 libear `designDecorrelators` 设计的 512 抽头随机相位全通滤波器（与 Python EAR 的 `design_decorrelators` 相同）；直达部分及 DirectSpeakers 和声道床延迟 `decorrelatorCompensationDelay()` = 255 个样本。滤波与延迟的历史跨帧保留，因此任意分帧的输出逐样本相同；`reset` 清空历史，`flush` 交付最后一帧之后的 511 个样本（C 接口为 `renderer_drain` 报告 `OOA_NEED_OUTPUT`、`renderer_drain_audio` 交付）。只有通过的帧才更新历史。去相关在创建时开启（`EarRendererOptions::decorrelate`，C 接口为 `ooa_render_config.decorrelation`），需要具名目标布局；未开启时带 diffuse 的对象返回 `diffuse_without_decorrelation`，其他输出不受影响。
+
+对照参考为 Python EAR 5bb17b4 的完整 `Renderer`，输入为可在两边逐样本复现的伪随机信号：5.1 上半扩散的点源、7.1.4 上全扩散的扩展源、5.1 上由直达经块插值变为扩散再变回的三块对象，以及 7.1.4 上的纯直达源。EAR 把输出对齐到输入并在输入末端截断，本渲染器整体延迟 255 个样本，因此其第 i + 255 个样本对应 EAR 的第 i 个样本；24 个采样点与各声道能量相差不超过 1e−5。测试另核对：按不同帧长渲染与 reset 后重渲染的输出相同；不带 diffuse 的输出恰为不去相关的输出延迟 255 个样本；扩散脉冲的响应正好 512 个样本、能量为 1，见 [`renderer_tests.cpp`](../tests/renderer_tests.cpp)。
+
+直达混音进入延迟线前检查样本的有限性。扩散混音由 FIR 的首抽头立即读取，处理帧与排出尾部均校验滤波叠加后的 PCM。溢出返回 `numeric_overflow`，保留 C++ 渲染器原有历史、样本位置和排空状态。C 接口返回 `OOA_DEPENDENCY_ERROR`，宿主可调用 `renderer_reset` 清空状态后重放。
 
 命名角色与 custom ID 决定扬声器身份，位置决定实际几何。`top_front`、`top_side`、`top_middle` 是独立角色；宿主适配器依据真实端点语义建立映射。custom 角色使用正整数 ID，允许任意有效方向和正距离。LFE 的位置可省略，LFE 的信号路由由独立身份表达。
 
@@ -124,7 +132,7 @@ E-AC-3 的 Ls/Rs 统一存为 `surround_left/right`，后环绕及 surround-dire
 | --- | --- | --- |
 | 极坐标对象位置、gain | `GainCalculatorObjects` 根据元数据计算增益 | 动态元数据逐段计算并按照格式时序形成增益轨迹 |
 | width / height / depth | `PolarExtentPanner` 参与对象增益计算 | 已接入：ADM 单位与范围原样保留，点源、扩展源与尺寸变化的对照见[上文](#adm-对象尺寸)，距离修正见[上文](#adm-距离) |
-| diffuse | 返回 direct / diffuse 两组增益 | 组合延迟补偿、decorrelator 与 DSP 后验收 |
+| diffuse | 返回 direct / diffuse 两组增益；提供 decorrelator 设计与补偿延迟 | 已接入：可选的去相关路径带 255 样本延迟与 511 样本尾部，对照见[上文](#adm-diffuse) |
 | ADM Cartesian | `conversion` 可转换位置和 extent；对象与 DirectSpeakers 增益器对原生 Cartesian 返回 `not_implemented` | 点位置经 `pointCartToPolar` 转换后交给 polar 增益器，对照见[上文](#adm-cartesian-坐标)；allocentric 面板器另行评估 |
 | screenRef / screenEdgeLock | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 对象的屏幕缩放与边缘锁定及 DirectSpeakers 的边缘锁定，对照见[上文](#adm-屏幕) |
 | zoneExclusion | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 块的区域排除，对照见[上文](#adm-zoneexclusion) |

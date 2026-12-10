@@ -242,11 +242,12 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
                                     m.end_fraction.numerator || m.end_fraction.denominator;
             const bool extended = sized(m.first_extent) || sized(m.last_extent);
             const bool parameterised = processed(m.first_params) || processed(m.last_params);
+            const bool diffuse = m.first_diffuse != 0 || m.last_diffuse != 0; // SceneFrame::create checks the range.
             const auto& a = m.first;
             const auto& b = m.last;
             ObjectMotion motion;
             if (m.kind == OOA_PHYSICAL_LINEAR) {
-                if (fractional || extended || parameterised)
+                if (fractional || extended || parameterised || diffuse)
                     return OOA_INVALID_ARGUMENT;
                 motion = PhysicalRamp{m.begin_sample,
                                       m.end_sample,
@@ -262,6 +263,8 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
                 for (auto [params, state] : {std::pair{m.first_params, &ramp.first}, {m.last_params, &ramp.last}})
                     if (auto st = object_params(params, *state); st != OOA_OK)
                         return st;
+                ramp.first.diffuse = m.first_diffuse;
+                ramp.last.diffuse = m.last_diffuse;
                 motion = std::move(ramp);
             } else if (m.kind == OOA_ADM_CARTESIAN) {
                 // BS.2127 processes these parameters for Cartesian blocks in the
@@ -270,8 +273,10 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
                     return OOA_UNSUPPORTED;
                 motion = AdmCartesianRamp{m.begin_sample,
                                           m.end_sample,
-                                          {a.position.x, a.position.y, a.position.z, a.gain, extent(m.first_extent)},
-                                          {b.position.x, b.position.y, b.position.z, b.gain, extent(m.last_extent)},
+                                          {a.position.x, a.position.y, a.position.z, a.gain, extent(m.first_extent),
+                                           m.first_diffuse},
+                                          {b.position.x, b.position.y, b.position.z, b.gain, extent(m.last_extent),
+                                           m.last_diffuse},
                                           sample_fraction(m.begin_fraction),
                                           sample_fraction(m.end_fraction)};
             } else
@@ -349,6 +354,8 @@ void scene_views(ooa_frame& f) {
                             const auto& b = ramp.last.extent;
                             update.first_extent = {a.width, a.height, a.depth};
                             update.last_extent = {b.width, b.height, b.depth};
+                            update.first_diffuse = ramp.first.diffuse;
+                            update.last_diffuse = ramp.last.diffuse;
                         }
                         if constexpr (std::is_same_v<std::decay_t<decltype(ramp)>, AdmPolarRamp>) {
                             host_update.first_zones = zone_views(ramp.first);
@@ -504,6 +511,9 @@ ooa_status OOA_CALL frame_update(const ooa_frame* f, uint32_t i, ooa_update_view
         return OOA_ABI_MISMATCH;
     if (out && (update.first_params || update.last_params) &&
         out->struct_size < OOA_END_FIELD(ooa_update_view, last_params))
+        return OOA_ABI_MISMATCH;
+    if (out && (view.first_diffuse != 0 || view.last_diffuse != 0) &&
+        out->struct_size < OOA_END_FIELD(ooa_update_view, last_diffuse))
         return OOA_ABI_MISMATCH;
     view.first_params = update.first_params ? &*update.first_params : nullptr;
     view.last_params = update.last_params ? &*update.last_params : nullptr;

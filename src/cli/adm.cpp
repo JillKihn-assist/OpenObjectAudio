@@ -176,8 +176,9 @@ object input_row(const ooa_adm_metadata_view &v, const AdmRequest &request, cons
             {"programmes", v.programme_count},
             {"elements", v.element_count},
             {"axml_bytes", v.axml_bytes},
+            {"diffuse", bool(v.diffuse)},
             {"byte_coordinates", "file"},
-            {"export_extent", "readable_frames"}};
+            {"export_extent", v.diffuse ? "readable_frames_then_renderer_tail" : "readable_frames"}};
 }
 // The source identity of element binding i: TrackUID, CHNA row and physical
 // track (one-based, as CHNA numbers them), and the object and pack paths.
@@ -229,7 +230,8 @@ value screen(const ooa_adm_screen &s) {
 object endpoint_row(const ooa_endpoint &e) {
     return {{"position", array{e.position.x, e.position.y, e.position.z}}, {"gain", e.gain}};
 }
-object endpoint_row(const ooa_endpoint &e, const ooa_extent &size, const ooa_adm_object_params *params) {
+object endpoint_row(const ooa_endpoint &e, const ooa_extent &size, const ooa_adm_object_params *params,
+                    double diffuse) {
     auto row = endpoint_row(e);
     row["extent"] = array{size.width, size.height, size.depth};
     value lock;
@@ -253,6 +255,7 @@ object endpoint_row(const ooa_endpoint &e, const ooa_extent &size, const ooa_adm
                                                                                  : value(nullptr);
     row["screen_edge_lock"] = params ? edge_lock(params->screen_edge_horizontal, params->screen_edge_vertical)
                                      : edge_lock(0, 0);
+    row["diffuse"] = diffuse;
     return row;
 }
 // A frame's scene: PCM signals, elements with their speakers, ADM polar and
@@ -316,8 +319,8 @@ object frame_row(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_
                    {"first", endpoint_row(u.first)},
                    {"last", endpoint_row(u.last)}};
         if (u.kind == OOA_ADM_POLAR || u.kind == OOA_ADM_CARTESIAN) {
-            row["first"] = endpoint_row(u.first, u.first_extent, u.first_params);
-            row["last"] = endpoint_row(u.last, u.last_extent, u.last_params);
+            row["first"] = endpoint_row(u.first, u.first_extent, u.first_params, u.first_diffuse);
+            row["last"] = endpoint_row(u.last, u.last_extent, u.last_params, u.last_diffuse);
             row["begin_fraction"] = fraction(u.begin_fraction);
             row["end_fraction"] = fraction(u.end_fraction);
         }
@@ -364,7 +367,9 @@ class Report {
 };
 
 // Renders the selected programme through the scene renderer into one WAVE
-// file of exactly the readable frames, in the renderer's speaker order.
+// file in the renderer's speaker order: exactly the readable frames, or for a
+// diffuse programme, which needs decorrelation, the readable frames' output
+// (delayed by the renderer) and then the renderer's tail.
 class Render {
   public:
     Render(const ooa_api_v1 &api, const AdmRequest &request, const ooa_adm_metadata_view &info, Report &report)
@@ -375,6 +380,7 @@ class Render {
         config.sample_rate = info.sample_rate;
         config.epoch = 1;
         config.layout = layout;
+        config.decorrelation = info.diffuse;
         ooa_renderer *renderer = nullptr;
         check(api_.renderer_create(&config, &renderer), "renderer_create");
         renderer_.reset(renderer);
@@ -401,6 +407,7 @@ class Render {
                              {"signal_ids", nullptr},
                              {"target", request.target},
                              {"render_profile", "scene"},
+                             {"decorrelation", bool(info.diffuse)},
                              {"input_profile", info.profile},
                              {"programme", text(info.selected_programme)}});
     }
@@ -413,8 +420,6 @@ class Render {
         buffer.frame_capacity = block_frames;
         auto result = sized<ooa_render_result>();
         check(api_.renderer_process(renderer_.get(), frame, &buffer, &result), "renderer_process");
-        // The scene renderer has no delay or tail: a frame's output is its own valid range.
-        if (result.delay_samples || result.filter_tail) throw std::runtime_error("unexpected renderer delay or tail");
         const auto begin = result.codec_valid.begin_known ? result.codec_valid.begin : 0;
         const auto end = result.codec_valid.end_known ? result.codec_valid.end : result.output_frames;
         array slices;
@@ -436,11 +441,34 @@ class Render {
     int64_t finish() {
         auto result = sized<ooa_render_result>();
         const auto status = api_.renderer_drain(renderer_.get(), &result);
-        if (status != OOA_END) check(status, "renderer_drain");
+        if (status == OOA_NEED_OUTPUT) {
+            // The tail of a decorrelating renderer follows the last frame.
+            for (auto &p : planes_) p.resize(std::max<std::size_t>(p.size(), result.required_frames));
+            std::vector<float *> outputs;
+            for (auto &p : planes_) outputs.push_back(p.data());
+            auto buffer = sized<ooa_audio_buffer>();
+            buffer.channel_count = static_cast<uint32_t>(outputs.size());
+            buffer.planes = outputs.data();
+            buffer.frame_capacity = result.required_frames;
+            auto tail = sized<ooa_render_result>();
+            check(api_.renderer_drain_audio(renderer_.get(), &buffer, &tail), "renderer_drain_audio");
+            std::vector<Plane> view;
+            for (auto *p : outputs) view.push_back({p, 1});
+            emit(report_.out(), {{"type", "tail"},
+                                 {"start_sample", tail.start_sample},
+                                 {"output_sample", wave_->samples()},
+                                 {"samples", tail.output_frames},
+                                 {"delay_samples", tail.delay_samples}});
+            wave_->append(view, 0, tail.output_frames);
+            tail_ = tail.output_frames;
+            if (api_.renderer_drain(renderer_.get(), &result) != OOA_END) throw std::runtime_error("renderer_drain");
+        } else if (status != OOA_END)
+            check(status, "renderer_drain");
         wave_->close();
         emit(report_.out(), {{"type", "segment_end"}, {"file", segment_.filename().string()}, {"samples", wave_->samples()}});
         return wave_->samples();
     }
+    uint32_t tail_samples() const { return tail_; }
 
   private:
     void check(ooa_status status, const char *operation) {
@@ -460,6 +488,7 @@ class Render {
     std::vector<std::vector<float>> planes_;
     std::unique_ptr<WaveFile> wave_;
     fs::path segment_;
+    uint32_t tail_ = 0; // Samples after the readable frames' output.
 };
 #endif // OOA_CLI_ADM
 } // namespace
@@ -603,8 +632,8 @@ void adm_consume(const ooa_api_v1 &api, const AdmRequest &request) {
             emit(report.out(), std::move(row));
     }
     const auto exported = render ? render->finish() : 0;
-    if (render && uint64_t(exported) != info.readable_frames)
-        throw std::runtime_error("rendered sample count differs from the readable frames");
+    if (render && uint64_t(exported) != info.readable_frames + render->tail_samples())
+        throw std::runtime_error("rendered sample count differs from the readable frames and tail");
     emit(report.out(), {{"type", "end"}, {"frames", frames}, {"samples", samples}, {"exported_samples", exported}});
     report.publish();
 }

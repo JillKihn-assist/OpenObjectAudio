@@ -2017,6 +2017,20 @@ class AdmFileTests(unittest.TestCase):
         self.assertGreater(right_channel[0], 0.1)
         self.assertAlmostEqual(left[0], right_channel[0], places=6)
 
+    def test_diffuse_programmes_render_with_decorrelation(self):
+        rows = self.rows("inspect", self.work / "diffuse.wav")
+        self.assertEqual((rows[0]["diffuse"], rows[0]["export_extent"]), (True, "readable_frames_then_renderer_tail"))
+        update, = [r for r in rows if r["type"] == "frame"][0]["updates"]
+        self.assertEqual((update["first"]["diffuse"], update["last"]["diffuse"]), (0.5, 0.5))
+        self.require_renderer()
+        output = self.work / "diffuse-51.wav"
+        self.run_cli("render", self.work / "diffuse.wav", "--target", "5.1", "-o", output)
+        planes = wave_planes(output)
+        # The four readable frames' output, delayed by 255 samples, then the 511-sample tail.
+        self.assertEqual(len(planes[0]), 4 + 511)
+        self.assertTrue(all(v == 0 for plane in planes[1:] for v in plane))
+        self.assertGreater(sum(v * v for v in planes[0]), 0.125)
+
     def test_float_pcm_is_reported_and_read(self):
         source = self.rows("inspect", self.work / "float64.wav")[0]
         self.assertEqual((source["sample_format"], source["bits_per_sample"], source["valid_bits_per_sample"]),

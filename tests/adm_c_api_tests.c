@@ -786,6 +786,65 @@ static void screen_file(const char* directory) {
     api.frame_release(frame);
 }
 
+/* A diffuse programme says so in its metadata. A decorrelating renderer puts
+   the source's direct and diffuse parts on the front left loudspeaker alone:
+   the direct part 255 samples later, the decorrelated part until the tail
+   ends. */
+static void diffuse_file(const char* directory) {
+    source data = load(directory, "diffuse.wav");
+    const ooa_adm_input input = input_for(&data);
+    ooa_adm_reader* reader = NULL;
+    ooa_frame* frame = NULL;
+    STATUS(api.adm_reader_open(&input, NULL, &reader, NULL), OOA_OK);
+    ooa_adm_metadata* metadata = NULL;
+    STATUS(api.adm_reader_metadata(reader, &metadata), OOA_OK);
+    ooa_adm_metadata_view view = INIT(ooa_adm_metadata_view);
+    STATUS(api.adm_metadata_info(metadata, &view), OOA_OK);
+    CHECK(view.diffuse == 1);
+    api.adm_metadata_release(metadata);
+    STATUS(api.adm_reader_read(reader, 4, &frame, NULL), OOA_OK);
+    api.adm_reader_destroy(reader);
+    free(data.bytes);
+    ooa_update_view update = INIT(ooa_update_view);
+    STATUS(api.frame_update(frame, 0, &update), OOA_OK);
+    CHECK(update.first_diffuse == .5 && update.last_diffuse == .5);
+    if (has_feature(OOA_CAP_SCENE_RENDER)) {
+        ooa_renderer* plain = renderer(OOA_5_1, 0);
+        float pcm[6][4];
+        float* planes[6];
+        for (uint32_t ch = 0; ch < 6; ++ch) planes[ch] = pcm[ch];
+        const ooa_audio_buffer output = {sizeof(output), 6, 4, planes, NULL};
+        ooa_render_result result = INIT(ooa_render_result);
+        STATUS(api.renderer_process(plain, frame, &output, &result), OOA_UNSUPPORTED);
+        api.renderer_destroy(plain);
+        const ooa_render_config config = {.struct_size = sizeof(config), .profile = OOA_SCENE_PROFILE,
+            .sample_rate = 48000, .layout = OOA_5_1, .decorrelation = 1};
+        ooa_renderer* decorrelating = NULL;
+        STATUS(api.renderer_create(&config, &decorrelating), OOA_OK);
+        STATUS(api.renderer_process(decorrelating, frame, &output, &result), OOA_OK);
+        CHECK(result.delay_samples == 255);
+        float* tail = malloc(sizeof(float) * 6 * 511);
+        CHECK(tail);
+        float* tails[6];
+        for (uint32_t ch = 0; ch < 6; ++ch) tails[ch] = tail + 511 * ch;
+        const ooa_audio_buffer rest = {sizeof(rest), 6, 511, tails, NULL};
+        STATUS(api.renderer_drain(decorrelating, &result), OOA_NEED_OUTPUT);
+        STATUS(api.renderer_drain_audio(decorrelating, &rest, &result), OOA_OK);
+        CHECK(result.start_sample == 4 && result.output_frames == 511 && result.filter_tail == 1);
+        double left = 0;
+        for (unsigned n = 0; n < 4; ++n) left += (double)pcm[0][n] * pcm[0][n];
+        for (unsigned n = 0; n < 511; ++n) {
+            left += (double)tail[n] * tail[n];
+            for (uint32_t ch = 1; ch < 6; ++ch) CHECK(tail[511 * ch + n] == 0);
+        }
+        /* The direct part alone carries half of 4 * 0.25^2. */
+        CHECK(left > .125 && pcm[0][0] != 0);
+        free(tail);
+        api.renderer_destroy(decorrelating);
+    }
+    api.frame_release(frame);
+}
+
 /* Integer PCM with padding bits, offset-binary 8-bit words and IEEE float,
    each read to the exact value its format defines. */
 static void read_format(const char* directory, const char* name, uint32_t format, uint32_t bits, uint32_t valid,
@@ -947,6 +1006,7 @@ int main(int argc, char** argv) {
     divergence_file(argv[1]);
     zones_file(argv[1]);
     screen_file(argv[1]);
+    diffuse_file(argv[1]);
     pcm_formats(argv[1]);
     parents_file(argv[1]);
     ds_gain_file(argv[1]);

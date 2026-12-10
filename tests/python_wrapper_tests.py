@@ -495,6 +495,31 @@ class AdmReaderTests(unittest.TestCase):
         with self.assertRaises(ooa.Error):
             self.library.renderer("5.1", sample_rate=48000, screen=ooa.scene.PolarScreen(azimuth=180))
 
+    def test_diffuse_needs_and_gets_decorrelation(self):
+        with self.reader("diffuse.wav") as reader:
+            meta = reader.metadata
+            frame, = list(reader)
+        update, = frame.updates
+        self.assertEqual((meta.diffuse, update.first.diffuse, update.last.diffuse), (True, 0.5, 0.5))
+        with self.reader("zones.wav") as reader:
+            self.assertFalse(reader.metadata.diffuse)
+        if not self.library.capabilities()["scene_render"]:
+            return
+        with self.library.renderer("5.1", sample_rate=48000) as renderer:
+            with self.assertRaises(ooa.Error) as refused:
+                renderer.process(frame)
+        self.assertEqual(refused.exception.status_name, "unsupported")
+        with self.library.renderer("5.1", sample_rate=48000, decorrelate=True) as renderer:
+            self.assertEqual((renderer.delay_samples, renderer.tail_samples), (255, 511))
+            head = renderer.process(frame)
+            tail = renderer.drain()
+            self.assertIsNone(renderer.drain())
+        self.assertEqual((tail.start_sample, len(tail.planes[0])), (4, 511))
+        self.assertTrue(all(v == 0 for plane in tail.planes[1:] for v in plane))
+        # The direct part, 0.25 * sqrt(0.5) on the front left loudspeaker, alone carries 0.125 of energy.
+        energy = sum(v * v for v in head.planes[0]) + sum(v * v for v in tail.planes[0])
+        self.assertGreater(energy, 0.125)
+
     def test_float_and_narrow_integer_pcm(self):
         with self.reader("float32.wav") as reader:
             meta = reader.metadata

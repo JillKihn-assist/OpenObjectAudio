@@ -12,7 +12,7 @@
 | XML | 明确的 EBUCore、ituADM 与裸 audioFormatExtended 入口；命名空间与有效字段按所在路径解释，原始 AXML 字节完整保留 |
 | 轨道关联 | UID → AC，以及 UID → AT → AS → AC；实际 PCM 轨号来自 CHNA；允许跨 UID 复用物理轨 |
 | 呈现 | 显式 programme 或默认最小数值 ID；无 programme 时选择根对象；complementary 组默认选择组根 |
-| 点对象 | polar 或 Cartesian 位置，距离不限于 1；width/height/depth 尺寸；polar 块的 channelLock、objectDivergence、zoneExclusion、screenRef 与 screenEdgeLock；零 diffuse；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
+| 点对象 | polar 或 Cartesian 位置，距离不限于 1；width/height/depth 尺寸；polar 块的 channelLock、objectDivergence、zoneExclusion、screenRef 与 screenEdgeLock；diffuse（渲染器去相关）；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
 | DirectSpeakers | polar 位置与 bounds（含 screenEdgeLock），或不带 bounds 的 Cartesian 位置；原序标签、最近 common pack、LFE 频率信息；块内固定路由，增益块内固定或按 BS.2076-3 的 jumpPosition 渐变 |
 
 AXML 按声明的 BS.2076 版本解释已实现字段，省略版本按第 0 版读取。第 0、1 版支持经典 PCM 轨道关联及 Objects 块的线性增益。第 2 版增加对象 gain、mute、positionOffset、AVS、headLocked、块级 headphoneVirtualise、DirectSpeakers 块的 gain 与 importance，以及增益单位和长格式分数时间。直接 UID → AC 关联从第 2 版开始。第 3 版支持分数形式的短 interpolationLength，以及 DirectSpeakers 的显式 cartesian 标志和 jumpPosition。Objects 与 DirectSpeakers 的位置可用 X/Y/Z 描述，坐标本身决定坐标系，显式 cartesian 标志须与之一致。[BS.2076 各版本](https://www.itu.int/rec/R-REC-BS.2076/en)
@@ -85,6 +85,10 @@ polar Objects 块的 `screenRef` 为 1 时，块的端点保存所选节目的�
 
 渲染器的实际屏幕在创建时给出：默认为同一默认屏幕，也可以给定其他屏幕，或不使用屏幕。渲染按 [BS.2127](https://www.itu.int/rec/R-REC-BS.2127/en) 在 channelLock 之前处理位置。先求屏幕四边的方位与仰角：屏幕面为中心加上水平、竖直两个半宽向量，polar 屏幕的两轴随中心方向转动，Cartesian 屏幕沿 X 与 Z 轴。屏幕相关的位置把方位在 −180°、右边、左边、180° 之间，仰角在 −90°、下边、上边、90° 之间，由参考屏幕分段线性地映射到实际屏幕，距离不变；随后锁定的坐标取实际屏幕相应边的值。DirectSpeakers 在标签没有决定路由时才使用位置，锁定的是标称位置，bounds 不变。没有实际屏幕时两者都不改变位置。BS.2127 对 Cartesian 块的屏幕处理另含 allocentric 位置补偿，带 `screenRef` 或 `screenEdgeLock` 的 Cartesian 块返回 `unsupported`。参考对照见[渲染合同](../rendering.md#adm-屏幕)。
 
+## diffuse
+
+Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景状态（`AdmPolarState::diffuse`、`AdmCartesianState::diffuse`，C 接口为 `ooa_motion`／`ooa_update_view` 的 `first_diffuse`／`last_diffuse`）。所选节目有非零 diffuse 时，元数据的 `diffuse` 为真（C 接口为 `ooa_adm_metadata_view.diffuse`）。渲染按 [BS.2127](https://www.itu.int/rec/R-REC-BS.2127/en) 把对象增益拆成直达部分（乘 √(1 − diffuse)）与扩散部分（乘 √diffuse），二者在块之间分别插值；各输出声道的扩散部分之和经该声道自己的 512 抽头随机相位全通滤波器（libear 设计，与 Python EAR 相同），其余声音延迟 (512 − 1)/2 = 255 个样本以保持对齐。这需要渲染器在创建时开启去相关：所有输出随之延迟 255 个样本，最后一帧之后另有 511 个样本的尾部；未开启时带 diffuse 的对象返回 `unsupported`，没有 diffuse 的节目照常以零延迟渲染。参考对照见[渲染合同](../rendering.md#adm-diffuse)。
+
 ## C11 消费
 
 宿主通过 `find_package(OpenObjectAudio CONFIG REQUIRED)` 链接 `OOA::ooa`。读取器从宿主提供的固定长度 `read_at` 数据源同步读取，打开时选择节目并验证绑定和时间线。每次读取交付拥有型 `ooa_frame`；独立元数据句柄提供节目清单、原始 AXML、TrackUID、物理轨号、CHNA 行及对象和 pack 路径。读取器销毁后，已持有的帧和元数据仍可独立访问。
@@ -116,4 +120,4 @@ polar Objects 块的 `screenRef` 为 1 时，块的端点保存所选节目的�
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-allocentric 面板器、活动 diffuse、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。
+allocentric 面板器、Matrix、HOA、活动 AVS、双耳输出、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。

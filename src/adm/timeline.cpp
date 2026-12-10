@@ -122,12 +122,14 @@ Target read_target(const adm::AudioBlockFormatObjects& block, const adm::AudioCh
         const auto p = cartesian(block.get<adm::CartesianPosition>());
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
             ctx.fail(Kind::invalid, "position", "non-finite Cartesian position");
-        return AdmCartesianState{p.x, p.y, p.z, gain, read_extent(block, false, ctx)};
+        return AdmCartesianState{p.x, p.y, p.z, gain, read_extent(block, false, ctx),
+                                 double(block.get<adm::Diffuse>().get())};
     }
     const auto p = polar(block.get<adm::SphericalPosition>());
     if (!std::isfinite(p.distance) || p.distance < 0)
         ctx.fail(Kind::invalid, "position/distance", "negative or non-finite distance");
     AdmPolarState state{p.azimuth, p.elevation, p.distance, gain, read_extent(block, true, ctx)};
+    state.diffuse = block.get<adm::Diffuse>().get();
     const auto lock = block.get<adm::ChannelLock>();
     if (lock.get<adm::ChannelLockFlag>().get())
         state.channel_lock = AdmChannelLock{parameter<adm::MaxDistance>(lock)};
@@ -234,7 +236,7 @@ bool consumed(const SourceProperty& p, const adm::AudioBlockFormatObjects& b, co
     if (p.local_name == "width" || p.local_name == "height" || p.local_name == "depth")
         return true; // read_extent
     if (p.local_name == "diffuse")
-        return b.get<adm::Diffuse>().get() == 0;
+        return true; // read_target
     if (p.local_name == "screenRef")
         return polar_block(b) || !b.get<adm::ScreenRef>().get();
     if (p.local_name == "channelLock")
@@ -543,6 +545,19 @@ struct CompiledTimeline::Data {
 };
 
 const BoundPresentation& CompiledTimeline::presentation() const noexcept { return data_->bound; }
+
+bool CompiledTimeline::diffuse() const noexcept {
+    for (const auto& channel : data_->channels)
+        for (const auto& block : channel.blocks)
+            if (std::visit([](const auto& t) {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(t)>, AdmDirectSpeaker>)
+                        return false;
+                    else
+                        return t.diffuse > 0.0;
+                }, block.target))
+                return true;
+    return false;
+}
 
 CompiledTimeline compile_timeline(BoundPresentation&& presentation, const TimelineLimits& limits) {
     auto data = std::make_shared<CompiledTimeline::Data>();

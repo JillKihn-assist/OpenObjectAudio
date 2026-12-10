@@ -334,6 +334,38 @@ ooa_status OOA_CALL renderer_drain_audio(ooa_renderer* r, const ooa_audio_buffer
         return oar_audio(*r, nullptr, buffer, out);
     }
 #endif
+#ifdef OOA_HAVE_RENDERER
+    // The decorrelating scene renderer's tail follows its last frame.
+    if (r && r->scene && !r->failed && !r->drained && r->scene->pending_tail_samples()) {
+        auto result = render_result(r);
+        auto s = output(out, result);
+        if (s != OOA_OK) return s;
+        result.required_frames = r->scene->pending_tail_samples();
+        result.delay_samples = r->scene->delay_samples();
+        result.epoch = r->epoch;
+        ooa_audio_buffer b{};
+        s = audio_destination(buffer, r->layout.size(), result.required_frames, b);
+        if (s != OOA_OK) {
+            if (s == OOA_BUFFER_TOO_SMALL) output(out, result);
+            return s;
+        }
+        s = guarded([&]() -> ooa_status {
+            auto v = r->scene->flush();
+            if (!v.audio)
+                return map(v.error);
+            copy_audio(v.audio->planes, b);
+            result.start_sample = v.audio->info.start_sample;
+            result.committed_frames = result.output_frames = result.required_frames;
+            result.filter_tail = 1;
+            result.codec_valid = {1, 1, 0, result.required_frames};
+            return OOA_OK;
+        });
+        r->failed = s == OOA_DEPENDENCY_ERROR || s == OOA_OUT_OF_MEMORY;
+        if (s != OOA_OK) return s;
+        r->drained = true;
+        return output(out, result);
+    }
+#endif
     return renderer_drain(r, out);
 }
 
@@ -373,6 +405,9 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
                 return OOA_INVALID_ARGUMENT;
             if (c.adm_screen_mode == OOA_ADM_SCREEN_NONE)
                 options.screen.reset();
+            if (c.decorrelation > 1 || c.decorrelation_reserved)
+                return OOA_INVALID_ARGUMENT;
+            options.decorrelate = c.decorrelation == 1;
             if (c.adm_screen_mode == OOA_ADM_SCREEN_GIVEN) {
                 AdmScreen screen;
                 if (auto st = adm_screen(c.adm_screen, screen); st != OOA_OK)
@@ -463,6 +498,7 @@ ooa_status OOA_CALL renderer_process(ooa_renderer* r, const ooa_frame* f, const 
             if (!v.audio)
                 return map(v.error);
             audio = std::move(v.audio);
+            result.delay_samples = r->scene->delay_samples();
         }
 #endif
 #ifdef OOA_HAVE_OAMD_RENDERER
@@ -510,6 +546,13 @@ ooa_status OOA_CALL renderer_drain(ooa_renderer* r, ooa_render_result* out) noex
     }
 #endif
 #ifdef OOA_HAVE_RENDERER
+    if (r->scene && !r->drained && r->scene->pending_tail_samples()) {
+        result.required_frames = r->scene->pending_tail_samples();
+        result.delay_samples = r->scene->delay_samples();
+        result.epoch = r->epoch;
+        output(out, result);
+        return OOA_NEED_OUTPUT;
+    }
     if (r->scene)
         r->scene->drain();
 #endif

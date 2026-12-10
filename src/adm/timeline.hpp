@@ -25,6 +25,8 @@ public:
     // Exact EOF yields {0,{}}. A negative start, start past EOF or zero
     // capacity throws std::invalid_argument. Returned metadata owns its values.
     PlannedFrame plan_frame(std::int64_t start, std::uint32_t max_frames) const;
+    // Whether a bound Objects block has a nonzero diffuse.
+    bool diffuse() const noexcept;
 
 private:
     struct Data;

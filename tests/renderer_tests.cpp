@@ -851,6 +851,348 @@ void screen_ear_reference() {
     check(!SceneFrame::create(point(0, 1, AdmPolarRamp{0, 0, bad, bad})), "vertical edge as a horizontal lock");
 }
 
+std::unique_ptr<EarRenderer> decorrelating(const SpeakerLayout& layout) {
+    EarRendererOptions options;
+    options.decorrelate = true;
+    auto setup = EarRenderer::create(layout, 48000, 7, options);
+    check(setup.error == RenderError::none && setup.renderer != nullptr, "decorrelating renderer setup");
+    return std::move(setup.renderer);
+}
+
+// A pseudo-random source that Python computes alike.
+float diffuse_source(std::int64_t n) { return float(((n * 7919 + 13) % 1009) / 1009.0 - 0.5); }
+
+struct DiffuseBlock {
+    std::int64_t begin, end;
+    AdmPolarState state;
+};
+
+// The frame [start, start + count) of a mono object made of ADM blocks: a block
+// starting where its predecessor ends interpolates from it over its length.
+SceneFrameData diffuse_frame(const std::vector<DiffuseBlock>& blocks, std::int64_t start, std::uint32_t count) {
+    std::vector<float> samples(count);
+    for (std::uint32_t i = 0; i < count; ++i)
+        samples[i] = start + i < blocks.back().end ? diffuse_source(start + i) : 0.0f;
+    std::vector<ObjectMotion> motions;
+    for (std::size_t b = 0; b < blocks.size(); ++b) {
+        const bool joined = b && blocks[b].begin == blocks[b - 1].end;
+        motions.push_back(AdmPolarRamp{blocks[b].begin, joined ? blocks[b].end : blocks[b].begin,
+                                       joined ? blocks[b - 1].state : blocks[b].state, blocks[b].state});
+    }
+    std::size_t active = 0;
+    while (active + 1 < blocks.size() && blocks[active + 1].begin <= start) ++active;
+    MonoObject object{voice, motions[active], {}};
+    for (std::size_t b = active + 1; b < blocks.size(); ++b)
+        if (blocks[b].begin < start + count) object.updates.push_back(motions[b]);
+    return {{7, 48000, start, count, {}}, {{voice, std::move(samples)}}, {{singer, std::move(object)}}, {}};
+}
+
+// Renders the blocks in frames of the given sizes (cycled) until their end,
+// then the tail; returns the output planes.
+std::vector<std::vector<float>> render_diffuse(EarRenderer& session, const std::vector<DiffuseBlock>& blocks,
+                                               std::vector<std::uint32_t> sizes) {
+    std::vector<std::vector<float>> planes;
+    std::int64_t at = 0;
+    for (std::size_t k = 0; at < blocks.back().end; ++k) {
+        const auto count = std::min<std::int64_t>(sizes[k % sizes.size()], blocks.back().end - at);
+        const auto out = render(session, diffuse_frame(blocks, at, std::uint32_t(count)));
+        planes.resize(out.planes.size());
+        for (std::size_t c = 0; c < out.planes.size(); ++c)
+            planes[c].insert(planes[c].end(), out.planes[c].begin(), out.planes[c].end());
+        at += count;
+    }
+    auto tail = session.flush();
+    check(tail.error == RenderError::none && tail.audio && tail.audio->info.start_sample == at &&
+              tail.audio->info.sample_count == session.tail_samples(),
+          "tail after the last frame");
+    for (std::size_t c = 0; c < planes.size(); ++c)
+        planes[c].insert(planes[c].end(), tail.audio->planes[c].begin(), tail.audio->planes[c].end());
+    return planes;
+}
+
+void diffuse_ear_reference() {
+    // Python EAR 5bb17b4 Renderer output for diffuse_source through ADM
+    // objects on 5.1 and 7.1.4: a half-diffuse point, a fully diffuse extended
+    // source, blocks interpolating from direct to diffuse and back, and a
+    // direct source. EAR aligns its output with the input, cut at the input's
+    // end; this renderer delays everything by 255 samples and ends with the
+    // 511-sample tail, so its sample i + 255 is EAR's sample i.
+    const auto diffuse_state = [](double azimuth, double elevation, AdmExtent extent, double diffuse) {
+        AdmPolarState state{azimuth, elevation, 1, 1, extent};
+        state.diffuse = diffuse;
+        return state;
+    };
+    struct Case {
+        SpeakerLayout layout;
+        std::vector<DiffuseBlock> blocks;
+        std::vector<double> energy; // Over EAR's whole output.
+        std::vector<std::pair<std::int64_t, std::vector<double>>> samples;
+    };
+    const std::vector<Case> cases{
+        {make_layout(LayoutPreset::surround_5_1),
+         {{0, 4096, diffuse_state(30, 0, {0, 0, 0}, 0.5)}},
+         {336.3850614752, 0, 0, 0, 0, 0},
+         {{0, {-0.6639570842, 0, 0, 0, 0, 0}},
+          {1, {0.1176210428, 0, 0, 0, 0, 0}},
+          {100, {0.2048583011, 0, 0, 0, 0, 0}},
+          {254, {0.1821505788, 0, 0, 0, 0, 0}},
+          {255, {-0.3591012969, 0, 0, 0, 0, 0}},
+          {256, {-0.2989793448, 0, 0, 0, 0, 0}},
+          {300, {0.1236260131, 0, 0, 0, 0, 0}},
+          {511, {0.102948978, 0, 0, 0, 0, 0}},
+          {512, {-0.0840042593, 0, 0, 0, 0, 0}},
+          {1023, {0.304928494, 0, 0, 0, 0, 0}},
+          {1024, {0.2000426462, 0, 0, 0, 0, 0}},
+          {1279, {-0.3795554075, 0, 0, 0, 0, 0}},
+          {1280, {0.336602966, 0, 0, 0, 0, 0}},
+          {2000, {0.1798094475, 0, 0, 0, 0, 0}},
+          {3071, {-0.3476982657, 0, 0, 0, 0, 0}},
+          {3072, {-0.2534622973, 0, 0, 0, 0, 0}},
+          {3327, {0.1236260131, 0, 0, 0, 0, 0}},
+          {3328, {-0.0583067478, 0, 0, 0, 0, 0}},
+          {3840, {0.2162229492, 0, 0, 0, 0, 0}},
+          {4095, {-0.2250380855, 0, 0, 0, 0, 0}},
+          {4096, {0.1156122069, 0, 0, 0, 0, 0}},
+          {4200, {0.0286338334, 0, 0, 0, 0, 0}},
+          {4350, {-0.0078706477, 0, 0, 0, 0, 0}},
+          {4351, {0.0141237445, 0, 0, 0, 0, 0}}}},
+        {seven_one_four_target(),
+         {{0, 4096, diffuse_state(-110, 30, {20, 0, 0}, 1.0)}},
+         {0, 0, 0, 0, 0, 26.5322930986, 0, 0.0044460383, 0.0002549348, 43.0048644598, 0.0002908863, 118.2288919379},
+         {{0, {0, 0, 0, 0, 0, -0.0164707815, 0, -0.0004333431, -0.000355884, 0.0448910909, -0.0001659706, -0.1043486031}},
+          {1, {0, 0, 0, 0, 0, 0.068229824, 0, 0.000870567, -9.8869e-06, 0.0284328614, -0.0001495253, -0.0386724828}},
+          {100, {0, 0, 0, 0, 0, 0.0112370155, 0, 0.0005582365, 0.0001550572, 0.0446181422, 6.50028e-05, 0.0005714965}},
+          {254, {0, 0, 0, 0, 0, -0.1796458468, 0, -0.0013509658, -0.0002136821, -0.1079791251, -0.0001232831, 0.124744531}},
+          {255, {0, 0, 0, 0, 0, -0.026079031, 0, -0.0013679017, -0.0001620686, 0.0245286202, 0.000178545, -0.0846611988}},
+          {256, {0, 0, 0, 0, 0, 0.0138494732, 0, -0.0007286594, -0.0003462321, 0.0557415937, -0.000516151, -0.0654080927}},
+          {300, {0, 0, 0, 0, 0, -0.1306867875, 0, -0.0003399796, -0.0002260808, -0.0590071366, 6.79405e-05, 0.1607699457}},
+          {511, {0, 0, 0, 0, 0, -0.1295750561, 0, -0.0002177514, -0.0002305308, -0.0312343274, 5.01145e-05, 0.142526348}},
+          {512, {0, 0, 0, 0, 0, -0.0316739028, 0, -0.0013536951, 4.53976e-05, -0.0738723065, 7.6221e-05, -0.2534774082}},
+          {1023, {0, 0, 0, 0, 0, 0.1325358124, 0, 0.0005692946, -3.54477e-05, 0.0610218486, -0.0001324532, -0.0521424115}},
+          {1024, {0, 0, 0, 0, 0, -0.0141026678, 0, 0.0005822588, 0.0004206975, -0.1013097667, 0.0003830503, -0.0476203475}},
+          {1279, {0, 0, 0, 0, 0, 0.0996391451, 0, -0.0008266548, 7.03754e-05, 0.1311463563, -0.0002120007, 0.4264370245}},
+          {1280, {0, 0, 0, 0, 0, 0.1605394495, 0, 0.0007185089, -0.0002967276, 0.0859941579, -0.0001645624, -0.0836470435}},
+          {2000, {0, 0, 0, 0, 0, -0.034531356, 0, 0.0007755435, 0.0003495761, -0.0940412831, 0.0003780485, -0.0610559525}},
+          {3071, {0, 0, 0, 0, 0, -0.036755661, 0, -0.0011211472, -0.0001756441, 0.0475856959, 0.0001606595, -0.1702706901}},
+          {3072, {0, 0, 0, 0, 0, -0.0054277373, 0, -0.0005777739, -0.0003729533, 0.0489426585, -0.0004795687, -0.1067449573}},
+          {3327, {0, 0, 0, 0, 0, -0.1306867875, 0, -0.0003399796, -0.0002260808, -0.0590071366, 6.79405e-05, 0.1607699457}},
+          {3328, {0, 0, 0, 0, 0, -0.0675341254, 0, -0.0015131712, 2.97995e-05, -0.0352287884, 0.0001185247, -0.2049992153}},
+          {3840, {0, 0, 0, 0, 0, -0.0153998858, 0, 0.001122478, 0.0004086555, -0.1281130222, 0.0005627152, 0.0241706867}},
+          {4095, {0, 0, 0, 0, 0, 0.073848861, 0, -0.0001751291, 0.0001505484, 0.0857154812, 3.08815e-05, 0.3101739375}},
+          {4096, {0, 0, 0, 0, 0, 0.0921848273, 0, 0.000187349, 2.16203e-05, 0.0727661295, 9.40172e-05, 0.0019101469}},
+          {4200, {0, 0, 0, 0, 0, 0.0486252348, 0, -4.46898e-05, -0.0001764885, 0.0168560009, -5.68557e-05, 0.1310425221}},
+          {4350, {0, 0, 0, 0, 0, 0.0056804904, 0, -0.0001118545, -2.92578e-05, -0.0029054833, -1.12039e-05, -0.0144713947}},
+          {4351, {0, 0, 0, 0, 0, 0.0089196225, 0, 1.8119e-05, -8.1783e-06, -0.0063564903, 1.249e-07, -0.0266753017}}}},
+        {make_layout(LayoutPreset::surround_5_1),
+         {{0, 1024, diffuse_state(0, 0, {0, 0, 0}, 0)}, {1024, 3072, diffuse_state(0, 0, {0, 0, 0}, 1.0)}, {3072, 4096, diffuse_state(-30, 0, {0, 0, 0}, 0.25)}},
+         {0, 29.3528289785, 184.2059655395, 0, 0, 0},
+         {{0, {0, 0, -0.4871159564, 0, 0, 0}},
+          {1, {0, 0, 0.3612487611, 0, 0, 0}},
+          {100, {0, 0, 0.3493557978, 0, 0, 0}},
+          {254, {0, 0, -0.0024777007, 0, 0, 0}},
+          {255, {0, 0, -0.1541129832, 0, 0, 0}},
+          {256, {0, 0, -0.3057482656, 0, 0, 0}},
+          {300, {0, 0, 0.0222993062, 0, 0, 0}},
+          {511, {0, 0, 0.0272547076, 0, 0, 0}},
+          {512, {0, 0, -0.1243805748, 0, 0, 0}},
+          {1023, {0, 0, 0.3595666429, 0, 0, 0}},
+          {1024, {0, 0, 0.232535224, 0, 0, 0}},
+          {1279, {0, 0, -0.404773512, 0, 0, 0}},
+          {1280, {0, 0, 0.3102069917, 0, 0, 0}},
+          {2000, {0, 0, 0.0184038326, 0, 0, 0}},
+          {3071, {0, 0.0091938353, -0.4230253102, 0, 0, 0}},
+          {3072, {0, -0.0116102598, 0.0505431929, 0, 0, 0}},
+          {3327, {0, 0.0119366896, 0.0675553327, 0, 0, 0}},
+          {3328, {0, -0.0227439782, -0.2451768765, 0, 0, 0}},
+          {3840, {0, 0.2541674764, -0.0335561297, 0, 0, 0}},
+          {4095, {0, -0.3544469822, 0.0307143399, 0, 0, 0}},
+          {4096, {0, -0.0521023648, -0.0178148166, 0, 0, 0}},
+          {4200, {0, 0.0637977624, 0.0123086583, 0, 0, 0}},
+          {4350, {0, -0.0148193516, -1.42877e-05, 0, 0, 0}},
+          {4351, {0, 0.003190883, 1.1374e-05, 0, 0, 0}}}},
+        {seven_one_four_target(),
+         {{0, 4096, diffuse_state(45, 10, {0, 0, 0}, 0)}},
+         {187.797588279, 0, 0, 0, 64.2136926657, 0, 0, 0, 89.4116235197, 0, 0, 0},
+         {{0, {-0.3612692812, 0, 0, 0, -0.2112515247, 0, 0, 0, -0.2492774653, 0, 0, 0}},
+          {1, {0.2679199451, 0, 0, 0, 0.1566656781, 0, 0, 0, 0.1848659941, 0, 0, 0}},
+          {100, {0.2590995354, 0, 0, 0, 0.1515079603, 0, 0, 0, 0.1787798709, 0, 0, 0}},
+          {254, {-0.0018375854, 0, 0, 0, -0.0010745245, 0, 0, 0, -0.0012679423, 0, 0, 0}},
+          {255, {-0.1142978092, 0, 0, 0, -0.0668354264, 0, 0, 0, -0.078866014, 0, 0, 0}},
+          {256, {-0.2267580331, 0, 0, 0, -0.1325963283, 0, 0, 0, -0.1564640856, 0, 0, 0}},
+          {300, {0.0165382682, 0, 0, 0, 0.0096707209, 0, 0, 0, 0.0114114811, 0, 0, 0}},
+          {511, {0.0202134389, 0, 0, 0, 0.0118197699, 0, 0, 0, 0.0139473658, 0, 0, 0}},
+          {512, {-0.0922467849, 0, 0, 0, -0.053941132, 0, 0, 0, -0.0636507058, 0, 0, 0}},
+          {1023, {0.2892359352, 0, 0, 0, 0.1691301627, 0, 0, 0, 0.1995741253, 0, 0, 0}},
+          {1024, {0.1767757114, 0, 0, 0, 0.1033692608, 0, 0, 0, 0.1219760537, 0, 0, 0}},
+          {1279, {-0.3179022668, 0, 0, 0, -0.1858927456, 0, 0, 0, -0.2193540259, 0, 0, 0}},
+          {1280, {0.3112869595, 0, 0, 0, 0.1820244572, 0, 0, 0, 0.2147894335, 0, 0, 0}},
+          {2000, {0.1797158479, 0, 0, 0, 0.1050885001, 0, 0, 0, 0.1240047615, 0, 0, 0}},
+          {3071, {-0.1179729799, 0, 0, 0, -0.0689844755, 0, 0, 0, -0.0814018986, 0, 0, 0}},
+          {3072, {-0.2304332038, 0, 0, 0, -0.1347453774, 0, 0, 0, -0.1589999702, 0, 0, 0}},
+          {3327, {0.0165382682, 0, 0, 0, 0.0096707209, 0, 0, 0, 0.0114114811, 0, 0, 0}},
+          {3328, {-0.0959219556, 0, 0, 0, -0.056090181, 0, 0, 0, -0.0661865905, 0, 0, 0}},
+          {3840, {0.1731005406, 0, 0, 0, 0.1012202118, 0, 0, 0, 0.119440169, 0, 0, 0}},
+          {4095, {-0.3215774375, 0, 0, 0, -0.1880417947, 0, 0, 0, -0.2218899106, 0, 0, 0}},
+          {4096, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+          {4200, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+          {4350, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+          {4351, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}}}
+    };
+    for (const auto& c : cases) {
+        auto session = decorrelating(c.layout);
+        check(session->delay_samples() == 255 && session->tail_samples() == 511, "BS.2127 decorrelator delay and tail");
+        const auto planes = render_diffuse(*session, c.blocks, {1000, 1, 511, 2048});
+        for (const auto& [index, values] : c.samples)
+            for (std::size_t ch = 0; ch < values.size(); ++ch)
+                close(planes[ch][std::size_t(index + 255)], values[ch], 1e-5, "Python EAR diffuse samples");
+        for (std::size_t ch = 0; ch < planes.size(); ++ch) {
+            double energy = 0;
+            for (std::size_t i = 255; i < planes[ch].size(); ++i) energy += double(planes[ch][i]) * planes[ch][i];
+            close(energy, c.energy[ch], 1e-5 * std::max(1.0, c.energy[ch]), "Python EAR diffuse energy");
+        }
+        // Any frame split renders alike, and reset restarts the history.
+        session->reset(7);
+        check(render_diffuse(*session, c.blocks, {4096}) == planes, "diffuse output independent of framing");
+    }
+}
+
+void diffuse_lifecycle() {
+    const auto five = make_layout(LayoutPreset::surround_5_1);
+    AdmPolarState centre{0, 0, 1, 1};
+    auto spread = centre;
+    spread.diffuse = 0.5;
+    // Without decorrelation a diffuse object is refused; with it, sound without
+    // diffuse is exactly the plain output delayed by 255 samples.
+    auto plain = renderer(five);
+    rejects(*plain, point(0, 4, AdmPolarRamp{0, 0, spread, spread}), RenderError::diffuse_without_decorrelation);
+    const std::vector<DiffuseBlock> direct{{0, 600, centre}};
+    const auto reference = render(*plain, diffuse_frame(direct, 0, 600));
+    auto session = decorrelating(five);
+    const auto delayed = render_diffuse(*session, direct, {600});
+    for (std::size_t ch = 0; ch < delayed.size(); ++ch)
+        for (std::size_t i = 0; i < delayed[ch].size(); ++i)
+            check(delayed[ch][i] == (i >= 255 && i < 855 ? reference.planes[ch][i - 255] : 0.0f),
+                  "direct sound delayed by 255 samples");
+    // The tail belongs to the last input: none before a frame, one after.
+    check(session->flush().error == RenderError::drained, "flush after flush");
+    session->reset(7);
+    auto none = session->flush();
+    check(none.error == RenderError::none && !none.audio, "no tail without input");
+    // A fully diffuse impulse spreads over the filter's 512 samples at unit energy.
+    session->reset(7);
+    auto full = centre;
+    full.diffuse = 1;
+    const auto diffuse_impulse = point(0, 1, AdmPolarRamp{0, 0, full, full});
+    auto head = render(*session, diffuse_impulse);
+    auto rest = session->flush();
+    check(rest.audio.has_value(), "impulse tail");
+    double energy = double(head.planes[2][0]) * head.planes[2][0];
+    std::size_t last = 0;
+    for (std::size_t i = 0; i < rest.audio->planes[2].size(); ++i) {
+        energy += double(rest.audio->planes[2][i]) * rest.audio->planes[2][i];
+        if (rest.audio->planes[2][i] != 0.0f) last = i + 1;
+    }
+    close(energy, 1, 1e-5, "all-pass filter keeps the energy");
+    check(last == 511, "impulse response ends with the tail");
+    // Targets without BS.2051 loudspeaker names have no decorrelation filters.
+    EarRendererOptions options;
+    options.decorrelate = true;
+    SpeakerLayout custom{{SpeakerRole::custom, PolarPosition{20, 0, 1}, 1}, {SpeakerRole::custom, PolarPosition{-20, 0, 1}, 2}};
+    check(EarRenderer::create(custom, 48000, 7, options).error == RenderError::unsupported_object_layout,
+          "decorrelation needs a named target");
+}
+
+void decorrelation_input_overflow() {
+    auto session = decorrelating(make_layout(LayoutPreset::stereo));
+    AdmDirectSpeaker left;
+    left.position = {30, 0, 1};
+    left.gain = 2;
+    auto direct = direct_source(left);
+    direct.info = {7, 48000, 0, 1, {}};
+    direct.planes[0].samples = {.25f};
+    check(render(*session, direct).planes[0][0] == 0, "direct input is delayed");
+    direct.info.start_sample = 1;
+    constexpr auto max_pcm = std::numeric_limits<float>::max();
+    direct.planes[0].samples[0] = max_pcm;
+    rejects(*session, direct, RenderError::numeric_overflow);
+    direct.planes[0].samples[0] = -.5f;
+    check(render(*session, direct).planes[0][0] == 0, "failed frame can be retried at the same sample");
+    auto tail = session->flush();
+    check(tail.error == RenderError::none && tail.audio && tail.audio->info.start_sample == 2 &&
+              tail.audio->info.sample_count == 511,
+          "retry preserves the tail clock");
+    std::vector<float> expected(511);
+    expected[253] = .5f;
+    expected[254] = -1;
+    check(tail.audio->planes[0] == expected && tail.audio->planes[1] == std::vector<float>(511),
+          "failed frame leaves previous delay history intact");
+}
+
+void decorrelation_diffuse_input_overflow() {
+    auto session = decorrelating(make_layout(LayoutPreset::stereo));
+    AdmPolarState left{30, 0, 1, 1};
+    left.diffuse = 1;
+    const AdmPolarRamp motion{0, 0, left, left};
+    const auto first = point(0, 1, motion);
+    auto retry = point(1, 1, motion);
+    retry.planes[0].samples[0] = -.25f;
+    auto overflow = retry;
+    // Each object contributes a finite PCM sample to the same diffuse bus.
+    overflow.planes[0].samples[0] = std::numeric_limits<float>::max();
+    overflow.elements.push_back({kit, MonoObject{voice, motion, {}}});
+    const auto suffix = [&] {
+        auto head = render(*session, retry);
+        auto tail = session->flush();
+        check(tail.error == RenderError::none && tail.audio && tail.audio->info.start_sample == 2 &&
+                  tail.audio->info.sample_count == 511,
+              "diffuse retry preserves the tail clock");
+        return std::pair{std::move(head.planes), std::move(tail.audio->planes)};
+    };
+    render(*session, first);
+    const auto expected = suffix();
+    session->reset(7);
+    render(*session, first);
+    const auto failed = session->process(*frame(overflow));
+    check(failed.error == RenderError::numeric_overflow && !failed.audio && !failed.element,
+          "diffuse bus overflow is rejected before history commit");
+    check(suffix() == expected, "diffuse retry preserves previous FIR history");
+}
+
+void decorrelation_tail_overflow() {
+    auto session = decorrelating(make_layout(LayoutPreset::stereo));
+    // Separate finite buses can still exceed float range when the delayed
+    // direct impulse meets the same-sign diffuse response in the tail.
+    AdmPolarState full{30, 0, 1, 1};
+    full.diffuse = 1;
+    auto impulse = point(0, 1, AdmPolarRamp{0, 0, full, full});
+    render(*session, impulse);
+    auto tail = session->flush();
+    check(tail.error == RenderError::none && tail.audio, "finite diffuse impulse tail");
+    for (const auto& plane : tail.audio->planes)
+        for (const auto sample : plane)
+            check(std::isfinite(sample), "diffuse tail contains finite PCM");
+    const float tap = tail.audio->planes[0][254];
+    check(std::abs(tap) > std::numeric_limits<float>::epsilon(), "diffuse response at direct delay");
+    constexpr auto max_pcm = std::numeric_limits<float>::max();
+    AdmDirectSpeaker left;
+    left.position = {30, 0, 1};
+    left.signal = drum;
+    impulse.planes[0].samples[0] = max_pcm;
+    impulse.planes.push_back({drum, {std::copysign(max_pcm, tap)}});
+    impulse.elements.push_back({kit, left});
+    session->reset(7);
+    render(*session, impulse);
+    tail = session->flush();
+    check(tail.error == RenderError::numeric_overflow && !tail.audio &&
+              session->pending_tail_samples() == 511,
+          "overflowing tail leaves history pending");
+    tail = session->flush();
+    check(tail.error == RenderError::numeric_overflow && !tail.audio, "failed flush preserves filter history");
+    session->reset(7);
+    tail = session->flush();
+    check(tail.error == RenderError::none && !tail.audio, "reset clears failed tail");
+}
+
 void periodic_zone_bounds() {
     auto session = renderer(seven_one_four_target());
     const auto pcm = [&](double source, double start, double end) {
@@ -969,7 +1311,7 @@ void adm_direct_mixing_and_lifecycle() {
     }
     check(owned.info.start_sample == start && owned.info.sample_count == 5 &&
           owned.info.codec_valid.begin == 1 && owned.info.codec_valid.end == 4 &&
-          EarRenderer::latency_samples == 0, "direct path preserves media time and codec trim");
+          stereo->delay_samples() == 0, "direct path preserves media time and codec trim");
 
     const auto snapshot = owned.planes;
     stereo->drain();
@@ -1238,7 +1580,7 @@ void lifecycle() {
     auto replay = render(*session, introduced);
     close(replay.planes[0][0], 0, 1e-6, "reintroduced element has fresh left gain");
     close(replay.planes[1][0], 1, 1e-6, "reintroduced element points right");
-    check(EarRenderer::latency_samples == 0 && replay.info.start_sample == 4,
+    check(session->delay_samples() == 0 && session->tail_samples() == 0 && replay.info.start_sample == 4,
           "zero-delay output time");
     session->drain();
     session->drain();
@@ -1418,6 +1760,11 @@ int main() {
         divergence_ear_reference();
         zone_exclusion_ear_reference();
         screen_ear_reference();
+        diffuse_ear_reference();
+        diffuse_lifecycle();
+        decorrelation_tail_overflow();
+        decorrelation_input_overflow();
+        decorrelation_diffuse_input_overflow();
         periodic_zone_bounds();
         adm_direct_routing();
         adm_direct_mixing_and_lifecycle();

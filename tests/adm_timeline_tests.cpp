@@ -192,11 +192,11 @@ void validation() {
     invalid(block({}, times(9, 3)), attr("duration", timecode(11, 48000)));
     auto e = rejects(Kind::unsupported, [&] {
         compile_timeline(
-            source(block("<diffuse>0.5</diffuse>", attr("audioBlockFormatID", "AB_00031001_00000001"))), limits);
+            source(block("<headLocked>1</headLocked>", attr("audioBlockFormatID", "AB_00031001_00000001"))), limits);
     });
     check(e.where.line == 1 &&
               e.path.find("AO_1001/AP_00031001/AC_00031001/AB_00031001_00000001[0]") != e.path.npos &&
-              e.path.ends_with("/diffuse"),
+              e.path.ends_with("/headLocked"),
           "source provenance");
     for (const auto* body : {"<headLocked>1</headLocked>", "<future/>"})
         rejects(Kind::unsupported, [&] { compile_timeline(source(block(body)), limits); });
@@ -703,6 +703,23 @@ void screen() {
     }
     check(duplicate, "document parsing rejects a second reference screen");
 }
+void diffuse() {
+    // diffuse reaches both endpoints of a ramp, polar and Cartesian, and marks
+    // the presentation.
+    auto scene = compile_timeline(source(block("<diffuse>0</diffuse>", times(0, 2)) +
+                                         block("<diffuse>0.75</diffuse>", times(2, 4))),
+                                  limits);
+    auto plan = scene.plan_frame(2, 1);
+    const auto ramp = std::get<AdmPolarRamp>(std::get<MonoObject>(plan.elements.at(0).content).initial);
+    check(ramp.first.diffuse == 0 && ramp.last.diffuse == 0.75 && ramp.begin_sample == 2 && ramp.end_sample == 6 &&
+              scene.diffuse(),
+          "diffuse ramp");
+    scene = compile_timeline(source(cblock(xyz("0.5", "1"), "<diffuse>0.25</diffuse>")), limits);
+    plan = scene.plan_frame(0, 1);
+    check(std::get<AdmCartesianRamp>(std::get<MonoObject>(plan.elements.at(0).content).initial).last.diffuse == .25,
+          "Cartesian diffuse");
+    check(!compile_timeline(source(block("<diffuse>0</diffuse>")), limits).diffuse(), "zero diffuse");
+}
 void parent_gain() {
     // A parent's gain and mute apply to the PCM of the child below it, once.
     auto nested = [&](std::string parent_controls) {
@@ -875,6 +892,7 @@ int main() {
         divergence();
         zone_exclusion();
         screen();
+        diffuse();
         parent_gain();
         direct_gain_ramp();
         coordinate_jumps();

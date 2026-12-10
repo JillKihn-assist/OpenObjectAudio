@@ -9,7 +9,7 @@ enum class RenderError {
     none, invalid_layout, invalid_sample_rate, epoch_mismatch, sample_rate_mismatch,
     discontinuity, drained, missing_speaker, unsupported_object_layout,
     unsupported_adm_distance, undefined_physical_direction, numeric_overflow, backend_failure,
-    unsupported_adm_direct_speaker, invalid_screen
+    unsupported_adm_direct_speaker, invalid_screen, diffuse_without_decorrelation
 };
 
 struct RenderedAudio {
@@ -30,6 +30,11 @@ struct EarRendererOptions {
     // The reproduction screen for ADM screenRef and screenEdgeLock: by default
     // the BS.2076 default screen. Without a screen both change nothing.
     std::optional<AdmScreen> screen = AdmPolarScreen{};
+    // BS.2127 decorrelation of the diffuse part of ADM objects. It delays all
+    // output by delay_samples() and leaves tail_samples() after the input.
+    // Without it, an object with nonzero diffuse returns
+    // diffuse_without_decorrelation.
+    bool decorrelate = false;
 };
 
 struct RendererSetup {
@@ -56,15 +61,27 @@ public:
     [[nodiscard]] OOA_CPP_PUBLIC bool supports_adm_direct_speakers() const noexcept;
     // Renders the entire media interval, including codec preroll and padding.
     // An error returns no audio and preserves the next accepted sample position.
+    // With decorrelation, output sample t holds the direct sound of input
+    // sample t - delay_samples() and the decorrelated diffuse sound up to t.
     [[nodiscard]] OOA_CPP_PUBLIC RenderResult process(const SceneFrame& frame);
-    static constexpr std::uint32_t latency_samples = 0;
-    // The direct path has no tail. drain() immediately marks end of output.
+    // Zero without decorrelation; then 255 and 511 samples (BS.2127 filters).
+    [[nodiscard]] OOA_CPP_PUBLIC std::uint32_t delay_samples() const noexcept;
+    [[nodiscard]] OOA_CPP_PUBLIC std::uint32_t tail_samples() const noexcept;
+    // Ends the input. drain() discards any tail; flush() returns it, as
+    // tail_samples() samples after the last processed frame, when a frame was
+    // processed and the renderer has a tail, and otherwise no audio.
     void drain() noexcept { drained_ = true; }
+    [[nodiscard]] OOA_CPP_PUBLIC RenderResult flush();
+    // The samples flush() would return now: tail_samples() once a frame was
+    // processed, until flush, drain or reset; otherwise 0.
+    [[nodiscard]] OOA_CPP_PUBLIC std::uint32_t pending_tail_samples() const noexcept;
+    // Also clears the delay and filter history.
     OOA_CPP_PUBLIC void reset(std::uint64_t new_epoch) noexcept;
 
 private:
     struct ObjectPanner;
     struct AdmDirectPanner;
+    struct Decorrelator;
     EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch,
                 const EarRendererOptions& options);
     SpeakerLayout target_;
@@ -74,6 +91,7 @@ private:
     bool drained_{};
     std::unique_ptr<ObjectPanner> objects_;
     std::unique_ptr<AdmDirectPanner> adm_direct_;
+    std::unique_ptr<Decorrelator> decorrelator_;
 };
 
 } // namespace ooa
