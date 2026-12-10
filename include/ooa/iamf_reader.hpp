@@ -116,8 +116,7 @@ struct IamfFrame {
     // Object and channel elements bound to the scene model when every element
     // of the presentation is representable; otherwise null with binding_error
     // set, and the parameters above stay as delivered. Moving polar positions
-    // are not bound: IAMF moves them along the great circle (section 7.5.2),
-    // while the scene model's ADM ramps interpolate loudspeaker gains.
+    // use IamfPositionRamp, following the great-circle path of IAMF section 7.5.2.
     std::shared_ptr<const SceneFrame> scene;
     std::optional<IamfDiagnostic> binding_error;
 };

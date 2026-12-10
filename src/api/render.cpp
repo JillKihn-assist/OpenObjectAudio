@@ -349,17 +349,32 @@ ooa_status OOA_CALL renderer_drain_audio(ooa_renderer* r, const ooa_audio_buffer
             if (s == OOA_BUFFER_TOO_SMALL) output(out, result);
             return s;
         }
+        ooa_diagnostic diagnostic{};
+        diagnostic.stage = OOA_STAGE_SCENE_RENDER;
+        diagnostic.epoch = r->epoch;
+        diagnostic.message = "Renderer could not flush the scene tail";
         s = guarded([&]() -> ooa_status {
             auto v = r->scene->flush();
-            if (!v.audio)
+            diagnostic.detail = int32_t(v.error);
+            if (!v.audio) {
+                if (v.error == RenderError::numeric_overflow)
+                    diagnostic.message = "Scene renderer tail sample overflow";
                 return map(v.error);
+            }
             copy_audio(v.audio->planes, b);
             result.start_sample = v.audio->info.start_sample;
             result.committed_frames = result.output_frames = result.required_frames;
             result.filter_tail = 1;
             result.codec_valid = {1, 1, 0, result.required_frames};
+            diagnostic.sample_known = 1;
+            diagnostic.sample = result.start_sample;
+            diagnostic.message = "OK";
             return OOA_OK;
         });
+        diagnostic.status = s;
+        if (s == OOA_OUT_OF_MEMORY)
+            diagnostic.message = "Scene renderer tail allocation failed";
+        r->diagnostic = diagnostic;
         r->failed = s == OOA_DEPENDENCY_ERROR || s == OOA_OUT_OF_MEMORY;
         if (s != OOA_OK) return s;
         r->drained = true;
