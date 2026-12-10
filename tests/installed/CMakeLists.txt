@@ -46,6 +46,11 @@ endif()
 add_test(NAME ooa.installed_player
     COMMAND ooa_installed_player_host --seek-exact 1 --switch-exact 0 --repeat 48 "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_room.ec3")
 set_tests_properties(ooa.installed_player PROPERTIES SKIP_RETURN_CODE 77)
+# Frames that a host creates: ADM DirectSpeakers and fractional polar endpoints (ABI 1.5).
+add_executable(ooa_installed_scene_c_api ../scene_c_api_tests.c)
+set_target_properties(ooa_installed_scene_c_api PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+target_link_libraries(ooa_installed_scene_c_api PRIVATE OOA::ooa)
+add_test(NAME ooa.installed_scene_c_api COMMAND ooa_installed_scene_c_api)
 add_test(NAME ooa.installed_c_api_ffi
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_ffi.py" "$<TARGET_FILE:OOA::ooa>"
 )
@@ -74,7 +79,7 @@ if(WIN32)
         message(FATAL_ERROR "the Windows consumer tests need CMake 3.22 or newer")
     endif()
     set_tests_properties(ooa.installed_c_api ooa.installed_c_api_abi_1_1 ooa.installed_c_api_abi_1_3
-        ooa.installed_c_api_abi_1_4
+        ooa.installed_c_api_abi_1_4 ooa.installed_scene_c_api
         ooa.installed_c_api_ffi ooa.installed_python ooa.installed_player PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<SHELL_PATH:$<TARGET_FILE_DIR:OOA::ooa>>")
 endif()

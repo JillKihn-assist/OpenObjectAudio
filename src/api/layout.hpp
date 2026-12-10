@@ -87,7 +87,7 @@ OOA_LAYOUT(ooa_element_view,
     OOA_FIELD_END(lfe_bypass), OOA_FIELD_END(joc_row))
 OOA_LAYOUT(ooa_motion,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(kind), OOA_FIELD_END(begin_sample), OOA_FIELD_END(end_sample),
-    OOA_FIELD_END(first), OOA_FIELD_END(last))
+    OOA_FIELD_END(first), OOA_FIELD_END(last), OOA_FIELD_END(begin_fraction), OOA_FIELD_END(end_fraction))
 OOA_LAYOUT(ooa_update_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(element_id), OOA_FIELD_END(kind), OOA_FIELD_END(activation), OOA_FIELD_END(begin_sample),
@@ -137,7 +137,14 @@ OOA_LAYOUT(ooa_plane_desc,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(signal_id), OOA_FIELD_END(samples), OOA_FIELD_END(sample_stride))
 OOA_LAYOUT(ooa_element_desc,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(kind), OOA_FIELD_END(element_id), OOA_FIELD_END(signal_ids),
-    OOA_FIELD_END(signal_count), OOA_FIELD_END(speakers), OOA_FIELD_END(motions), OOA_FIELD_END(surround_side_pair))
+    OOA_FIELD_END(signal_count), OOA_FIELD_END(speakers), OOA_FIELD_END(motions), OOA_FIELD_END(surround_side_pair),
+    OOA_FIELD_END(adm_direct_speaker))
+OOA_LAYOUT(ooa_adm_direct_speaker_desc,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(reserved), OOA_FIELD_END(azimuth), OOA_FIELD_END(elevation),
+    OOA_FIELD_END(distance), OOA_FIELD_END(gain), OOA_FIELD_END(azimuth_min), OOA_FIELD_END(azimuth_max),
+    OOA_FIELD_END(elevation_min), OOA_FIELD_END(elevation_max), OOA_FIELD_END(distance_min),
+    OOA_FIELD_END(distance_max), OOA_FIELD_END(low_pass), OOA_FIELD_END(high_pass),
+    OOA_FIELD_END(common_pack_id), OOA_FIELD_END(speaker_labels), OOA_FIELD_END(speaker_label_count))
 OOA_LAYOUT(ooa_frame_desc,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(epoch), OOA_FIELD_END(sample_rate),
     OOA_FIELD_END(sample_count), OOA_FIELD_END(start_sample), OOA_FIELD_END(codec_valid), OOA_FIELD_END(planes),

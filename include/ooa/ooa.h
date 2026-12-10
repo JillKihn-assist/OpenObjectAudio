@@ -363,10 +363,16 @@ typedef struct {
     ooa_vec3 position;
     double gain;
 } ooa_endpoint;
+typedef struct { uint64_t numerator, denominator; } ooa_sample_fraction;
+/* ABI 1.5 appends the fractions: an ADM_POLAR endpoint lies its fraction
+   (numerator below denominator) before begin_sample or end_sample, as in
+   ooa_update_view. Zero fractions and shorter structures mean integer
+   endpoints; other kinds take none. */
 typedef struct {
     uint32_t struct_size, kind;
     int64_t begin_sample, end_sample;
     ooa_endpoint first, last;
+    ooa_sample_fraction begin_fraction, end_fraction;
 } ooa_motion;
 /* Native values preserve missing values, origins, coarse and differential coded
    operands, refinement in fifth-steps and the alternative temporal divergence. */
@@ -393,7 +399,6 @@ typedef struct {
     double screen_factor, depth_factor;
     uint64_t additional_bit_offset, additional_bit_count;
 } ooa_oamd_state;
-typedef struct { uint64_t numerator, denominator; } ooa_sample_fraction;
 /* An unbound inspect update has element_id zero and a null effective_state.
    OAMD states are indexed by native slot. The current and previous snapshots
    retain their original activation times, including those before this frame. */
@@ -480,6 +485,9 @@ typedef struct {
     const float* samples;
     uint32_t sample_stride;
 } ooa_plane_desc;
+typedef struct ooa_adm_direct_speaker_desc ooa_adm_direct_speaker_desc;
+/* ABI 1.5 appends adm_direct_speaker: an OOA_ADM_DIRECT_SPEAKER element names
+   one signal and its native fields, without speakers or motions. */
 typedef struct {
     uint32_t struct_size, kind;
     uint64_t element_id;
@@ -487,6 +495,7 @@ typedef struct {
     uint32_t signal_count;
     ooa_array speakers, motions;
     uint32_t surround_side_pair;
+    const ooa_adm_direct_speaker_desc* adm_direct_speaker;
 } ooa_element_desc;
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -695,6 +704,20 @@ typedef struct {
     uint64_t occurrence;  /* object references only, zero for pack path */
 } ooa_adm_path_view;
 typedef struct { uint32_t present; double value; } ooa_adm_optional_double;
+/* ABI 1.5. The fields of ooa_adm_direct_speaker_view, as a host creates an
+   ADM DirectSpeakers element: polar position (degrees, left and up positive),
+   linear amplitude gain, optional bounds and frequencies (Hz), an optional
+   common pack ID and the speaker labels in authored order. Strings are copied
+   during frame_create. */
+struct ooa_adm_direct_speaker_desc {
+    uint32_t struct_size, reserved;
+    double azimuth, elevation, distance, gain;
+    ooa_adm_optional_double azimuth_min, azimuth_max, elevation_min, elevation_max,
+        distance_min, distance_max, low_pass, high_pass;
+    const char* common_pack_id;
+    const char* const* speaker_labels;
+    uint64_t speaker_label_count;
+};
 typedef struct {
     OOA_OUT_HEADER;
     uint64_t signal_id;
