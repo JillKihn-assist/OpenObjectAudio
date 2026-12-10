@@ -1724,10 +1724,240 @@ class IamfFileTests(unittest.TestCase):
         self.run_cli("render", eac3, "--target", "binaural", "-o", output, code=2)
 
 
+def pcm_wave(channels, frames, chunks=b"", form=b"RIFF"):
+    """16-bit PCM WAVE whose sample k of channel c is 256 * (c + 1) * (k + 1), then further chunks."""
+    data = b"".join(struct.pack("<h", 256 * (c + 1) * (k + 1)) for k in range(frames) for c in range(channels))
+    fmt = struct.pack("<HHIIHH", 1, channels, 48000, 48000 * 2 * channels, 2 * channels, 16)
+    body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", len(data)) + data
+    body += chunks
+    return form + struct.pack("<I", len(body)) + body
+
+
+def chna_chunk(rows):
+    """A CHNA chunk of (one-based track, TrackUID, channel format, pack format) rows."""
+    payload = struct.pack("<HH", len(rows), len(rows))
+    for track, uid, channel, pack in rows:
+        payload += struct.pack("<H", track) + uid.encode() + channel.encode() + b"_00" + pack.encode() + b"\0"
+    return b"chna" + struct.pack("<I", len(payload)) + payload
+
+
+def wave_planes(path):
+    """The float32 planes of a WAVE file the CLI wrote."""
+    content = path.read_bytes()
+    channels = struct.unpack_from("<H", content, content.index(b"fmt ") + 10)[0]
+    data = wav_payload(path)
+    values = struct.unpack("<%df" % (len(data) // 4), data)
+    return [list(values[c::channels]) for c in range(channels)]
+
+
+class AdmFileTests(unittest.TestCase):
+    """ADM/BW64 directory, track bindings, programme inspection and rendering."""
+
+    @classmethod
+    def setUpClass(cls):
+        if adm_fixture is None:
+            raise unittest.SkipTest("the build has no ADM fixture writer")
+        caps = json.loads(subprocess.run([cli, "capabilities"], capture_output=True, check=True).stdout)
+        if not caps["features"]["adm_read"]:
+            raise unittest.SkipTest("this libooa has no ADM reader")
+        cls.renders = caps["features"]["scene_render"]
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        subprocess.run([adm_fixture, self.work], check=True)
+
+    def run_cli(self, *args, code=0):
+        call = subprocess.run([cli, *map(str, args)], capture_output=True)
+        self.assertEqual(call.returncode, code, call.stderr.decode(errors="replace"))
+        return call
+
+    def rows(self, *args):
+        return [json.loads(line) for line in self.run_cli(*args).stdout.splitlines()]
+
+    def diagnostic(self, call):
+        return [json.loads(line) for line in call.stderr.splitlines() if line.startswith(b"{")][-1]
+
+    def require_renderer(self):
+        if not self.renders:
+            self.skipTest("this libooa has no scene renderer")
+
+    def test_plain_wave_stays_with_the_container_path(self):
+        plain = self.work / "plain.wav"
+        plain.write_bytes(pcm_wave(2, 4))
+        track, = self.rows("tracks", plain)
+        self.assertEqual((track["codec"], track["codec_supported"], track["channels"]), ("pcm_s16le", False, 2))
+        self.assertNotIn("format", track)
+        refused = subprocess.run([cli, "programmes", plain], capture_output=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertNotIn(b"adm", refused.stderr.lower())
+        # The same PCM with a CHNA chunk of common definitions is ADM, in RIFF form too.
+        tagged = self.work / "chna.wav"
+        tagged.write_bytes(pcm_wave(2, 4, chna_chunk([(1, "ATU_00000001", "AC_00010001", "AP_00010002"),
+                                                      (2, "ATU_00000002", "AC_00010002", "AP_00010002")])))
+        programme, = self.rows("programmes", tagged)
+        self.assertEqual((programme["format"], programme["id"], programme["default"], programme["readable"]),
+                         ("adm", None, True, True))
+        self.assertEqual((programme["elements"], programme["readable_frames"]), (2, 4))
+        left, right = self.rows("tracks", tagged)
+        self.assertEqual([b["track_uid"] for b in left["bindings"] + right["bindings"]],
+                         ["ATU_00000001", "ATU_00000002"])
+
+    def test_programmes_are_listed_and_each_is_checked(self):
+        rows = self.rows("programmes", self.work / "programmes.wav")
+        self.assertEqual([(r["id"], r["name"], r["default"]) for r in rows],
+                         [("APR_1002", "Bed", False), ("APR_1001", "Point", True)])
+        self.assertEqual([(r["readable"], r["readable_frames"], r["declared_programme_frames"]) for r in rows],
+                         [(True, 2, 2), (True, 4, 8)])
+        self.assertTrue(all(isinstance(r["start"], str) and isinstance(r["end"], str) for r in rows))
+        self.assertTrue(all(r["diagnostic"] is None for r in rows))
+
+    def test_tracks_list_trackuids_and_chna_rows_of_every_programme(self):
+        first, second = self.rows("tracks", self.work / "programmes.wav")
+        self.assertEqual((first["track"], first["frames"], first["bits_per_sample"]), (1, 4, 16))
+        bed, = first["bindings"]
+        self.assertEqual((bed["programme"], bed["track_uid"], bed["chna_row"], bed["channel_id"]),
+                         ("APR_1002", "ATU_00000001", 2, "AC_00011001"))
+        # Two occurrences of one object share physical track 2 and its CHNA row 0.
+        self.assertEqual([(b["programme"], b["track_uid"], b["chna_row"], b["object_path"])
+                          for b in second["bindings"]],
+                         [("APR_1001", "ATU_00000002", 0, [{"id": "AO_1001", "occurrence": i}]) for i in range(2)])
+
+    def test_unreadable_default_keeps_other_programmes_and_tracks(self):
+        path = self.work / "unreadable-default.wav"
+        bed, point = self.rows("programmes", path)
+        self.assertEqual([(r["id"], r["default"], r["readable"], r["readable_frames"]) for r in (bed, point)],
+                         [("APR_1002", False, True, 2), ("APR_1001", True, False, None)])
+        self.assertEqual((point["diagnostic"]["stage"], point["diagnostic"]["status_name"]),
+                         ("timeline", "unsupported"))
+        self.assertIsNotNone(point["diagnostic"]["xml_line"])
+        first, second, unreadable = self.rows("tracks", path)
+        binding, = first["bindings"]
+        self.assertEqual((first["track"], binding["programme"], binding["track_uid"], binding["chna_row"]),
+                         (1, "APR_1002", "ATU_00000001", 2))
+        self.assertEqual((second["track"], second["bindings"]), (2, []))
+        self.assertEqual((unreadable["type"], unreadable["programme"], unreadable["diagnostic"]),
+                         ("programme_unreadable", "APR_1001", point["diagnostic"]))
+        inspected = self.rows("inspect", path, "--programme", "APR_1002")
+        self.assertEqual((inspected[0]["programme"], inspected[-1]["samples"]), ("APR_1002", 2))
+
+    def test_catalogue_keeps_tracks_when_every_presentation_is_unreadable(self):
+        for fixture_name, ids in (("unreadable-programmes.wav", ["APR_1002", "APR_1001"]),
+                                  ("unreadable-root.wav", [None])):
+            with self.subTest(fixture=fixture_name):
+                path = self.work / fixture_name
+                programmes = self.rows("programmes", path)
+                self.assertEqual([(r["id"], r["default"], r["readable"]) for r in programmes],
+                                 [(identifier, i == len(ids) - 1, False) for i, identifier in enumerate(ids)])
+                self.assertTrue(all(r["diagnostic"]["status_name"] == "unsupported" for r in programmes))
+                first, second, *unreadable = self.rows("tracks", path)
+                self.assertEqual([(r["track"], r["sample_rate"], r["frames"], r["bindings"]) for r in (first, second)],
+                                 [(1, 48000, 4, []), (2, 48000, 4, [])])
+                self.assertEqual([(r["type"], r["programme"], r["diagnostic"]) for r in unreadable],
+                                 [("programme_unreadable", r["id"], r["diagnostic"]) for r in programmes])
+
+    def test_unreadable_default_render_leaves_no_output(self):
+        self.require_renderer()
+        path = self.work / "unreadable-default.wav"
+        output = self.work / "unreadable-render.wav"
+        refused = self.run_cli("render", path, "--target", "2.0", "-o", output, code=1)
+        diagnostic = self.diagnostic(refused)
+        self.assertEqual((diagnostic["operation"], diagnostic["stage"], diagnostic["status_name"]),
+                         ("adm_reader_open", "timeline", "unsupported"))
+        self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+        self.run_cli("render", path, "--programme", "APR_1002", "--target", "2.0", "-o", output)
+        self.assertEqual(wave_planes(output), [[0.25, 0.125], [0.0, 0.0]])
+
+    def test_inspect_reports_lengths_paths_and_exact_motion_times(self):
+        rows = self.rows("inspect", self.work / "programmes.wav")
+        source = rows[0]
+        self.assertEqual((source["format"], source["profile"], source["programme"], source["programme_selected"]),
+                         ("adm", "adm_direct_polar_v1", "APR_1001", False))
+        self.assertEqual((source["source_frames"], source["declared_programme_frames"], source["readable_frames"]),
+                         (4, 8, 4))
+        self.assertEqual([r["id"] for r in rows if r["type"] == "programme" and r["selected"]], ["APR_1001"])
+        bindings = [r for r in rows if r["type"] == "binding"]
+        self.assertEqual([(b["physical_track"], b["pack_path"], b["content_id"]) for b in bindings],
+                         [(2, ["AP_00031001"], "ACO_1001")] * 2)
+        frames = [r for r in rows if r["type"] == "frame"]
+        self.assertEqual(sum(f["sample_count"] for f in frames), 4)
+        # The point moves between source samples 1.25 and 3.75: active over [2, 4), fractions kept.
+        moving = [u for f in frames for u in f["updates"] if (u["begin_sample"], u["end_sample"]) == (2, 4)]
+        self.assertEqual(len(moving), 2)
+        self.assertTrue(all(u["begin_fraction"] and u["end_fraction"] for u in moving))
+        self.assertEqual(rows[-1], {"type": "end", "frames": len(frames), "samples": 4, "exported_samples": 0})
+        bed = self.rows("inspect", self.work / "programmes.wav", "--programme", "APR_1002")
+        self.assertEqual((bed[0]["programme"], bed[0]["programme_selected"], bed[0]["readable_frames"]),
+                         ("APR_1002", True, 2))
+        silent = [r for r in bed if r["type"] == "binding" and r["slot"] == 1]
+        self.assertEqual([(s["track_uid"], s["physical_track"], s["chna_row"]) for s in silent], [(None, None, None)])
+        direct = [d for f in bed if f["type"] == "frame" for d in f["direct_speakers"]]
+        self.assertEqual(direct[0]["speaker_labels"], ["private:unmapped", "M+030", "private:unmapped"])
+        self.assertEqual((direct[0]["azimuth_min"], direct[0]["azimuth_max"], direct[0]["high_pass"]), (15, 45, 160))
+
+    def test_render_keeps_speaker_identity_valid_length_and_profile(self):
+        self.require_renderer()
+        output = self.work / "bed.wav"
+        self.run_cli("render", self.work / "height-bed.wav", "--target", "7.1.2", "-o", output)
+        rows = [json.loads(line) for line in Path(str(output) + ".jsonl").read_text().splitlines()]
+        segment, = [r for r in rows if r["type"] == "segment"]
+        self.assertEqual([s["name"] for s in segment["speakers"]],
+                         ["front_left", "front_right", "centre", "lfe", "side_left", "side_right", "rear_left",
+                          "rear_right", "top_side_left", "top_side_right"])
+        self.assertEqual((segment["render_profile"], segment["input_profile"], segment["channels"]),
+                         ("scene", "adm_direct_polar_v1", 10))
+        # Each labelled source channel plays on its own speaker, and only there.
+        self.assertEqual(wave_planes(output), [[(c + 1) / 32, -(c + 1) / 32] for c in range(10)])
+        self.assertEqual(rows[-1]["exported_samples"], 2)
+        # A programme shorter than its PCM exports its declared length.
+        stereo = self.work / "point.wav"
+        self.run_cli("render", self.work / "programmes.wav", "--programme", "APR_1002", "--target", "2.0", "-o", stereo)
+        self.assertEqual([len(p) for p in wave_planes(stereo)], [2, 2])
+        left = self.work / "left.wav"
+        self.run_cli("render", self.work / "common-stereo.wav", "--target", "2.0", "-o", left)
+        self.assertEqual(wave_planes(left), [[0.25, 0.125, -0.25, -0.125], [-0.5, -0.25, 0.5, 0.25]])
+
+    def test_failures_report_the_adm_diagnostic_and_leave_no_output(self):
+        output = self.work / "refused.wav"
+        missing = self.run_cli("inspect", self.work / "programmes.wav", "--programme", "APR_10AA", "-o", output, code=1)
+        diagnostic = self.diagnostic(missing)
+        self.assertEqual((diagnostic["format"], diagnostic["stage"], diagnostic["status_name"]),
+                         ("adm", "binding", "not_found"))
+        broken = self.work / "broken.wav"
+        content = bytearray((self.work / "programmes.wav").read_bytes())
+        at = content.index(b'azimuth">30') + len(b'azimuth">')
+        content[at:at + 2] = b"xx"
+        broken.write_bytes(bytes(content))
+        diagnostic = self.diagnostic(self.run_cli("inspect", broken, code=1))
+        self.assertEqual((diagnostic["stage"], diagnostic["status_name"]), ("xml", "corrupt"))
+        self.assertGreater(diagnostic["xml_line"], 1)
+        self.assertIsNotNone(diagnostic["xml_column"])
+        self.assertFalse(diagnostic["message"] == "")
+        for command in ("programmes", "tracks"):
+            catalogue_error = self.diagnostic(self.run_cli(command, broken, code=1))
+            self.assertEqual({k: v for k, v in catalogue_error.items() if k != "operation"},
+                             {k: v for k, v in diagnostic.items() if k != "operation"})
+        if self.renders:
+            # 7.1.4 is beyond the scene renderer's DirectSpeakers targets.
+            self.run_cli("render", self.work / "height-bed.wav", "--target", "7.1.4", "-o", output, code=1)
+        else:
+            self.assertIn(b"scene renderer", self.run_cli("render", self.work / "height-bed.wav", "--target", "2.0",
+                                                          "-o", output, code=1).stderr)
+        self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+        for args in (("--stream", 0), ("--presentation", 1), ("--base",), ("--native-profile", "ooa-room-v1"),
+                     ("--target", "binaural")):
+            with self.subTest(args=args):
+                target = () if "--target" in args else ("--target", "2.0")
+                self.run_cli("render", self.work / "common-stereo.wav", *args, *target, "-o", output, code=2)
+        self.run_cli("decode", self.work / "common-stereo.wav", "--base", "-o", output, code=2)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, required=True)
+    parser.add_argument("--adm-fixture", type=Path, help="ooa_adm_c_api_fixture, which writes the ADM test files")
     args = parser.parse_args()
-    cli, fixture = args.cli, args.fixture
+    cli, fixture, adm_fixture = args.cli, args.fixture, args.adm_fixture
     unittest.main(argv=[__file__])

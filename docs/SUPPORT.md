@@ -27,7 +27,7 @@ IAMF v2.0.0 与 OAR v1.0.0 已完成[格式范围与依赖评估](formats/iamf-o
 
 `adm_direct_polar_v1` 提供 BW64/RF64/RIFF 的 16/24/32 位整数 PCM、AXML/CHNA、programme 选择、实际轨道关联、唯一 pack 分配、分数时间线及随机 seek。输出为带来源谱系的拥有型场景帧，支持单位距离 polar 点对象与块内固定的 ADM DirectSpeakers。完整字段、版本、增益和错误边界见 [ADM/BW64 合同](formats/adm-bw64.md)。
 
-C ABI 1.4 通过 `OOA_CAP_ADM_READ` 提供可选读取器。C11 宿主使用同步 `read_at` 输入，取得独立持有的帧与元数据，检查原始 AXML、节目、源身份和分数时序。渲染使用单独查询的 `OOA_CAP_SCENE_RENDER` 能力。见[宿主调用约定](HOST_API.md#admbw64-的-c-接口)和[独立 C 工程](../tests/installed_adm_c/README.md)。
+C ABI 1.4 通过 `OOA_CAP_ADM_READ` 提供可选读取器。C11 宿主使用同步 `read_at` 输入，取得独立持有的帧与元数据，检查原始 AXML、节目、源身份和分数时序。渲染使用单独查询的 `OOA_CAP_SCENE_RENDER` 能力。见[宿主调用约定](HOST_API.md#admbw64-的-c-接口)和[独立 C 工程](../tests/installed_adm_c/README.md)。CLI 经同一接口列出 ADM 文件的节目与物理轨（TrackUID、CHNA 行、对象路径），检查源长度、绑定与场景，并把所选节目渲染为 WAVE；普通 WAVE 不进入该路径。见[文件工具](HOST_API.md#admbw64-文件)。
 
 C++ 宿主也可链接实验性 `OpenObjectAudioAdm::adm`，使用匹配的编译器/标准库 ABI 并随套件重新编译。[C++ 安装与独立消费](../tests/installed_adm/README.md)包含迁移后的读取、seek、渲染和与原版 libadm、旧 C SDK 同进程使用的验证。
 
