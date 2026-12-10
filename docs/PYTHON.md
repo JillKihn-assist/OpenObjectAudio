@@ -106,6 +106,8 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 - 复制（缺省）：解码会话、`AdmReader.read()` 与 `IamfFrame.copy()` 交付的 `Frame`、`SceneFrame`、`IamfNative` 以及渲染得到的 `RenderedBlock` 都是 Python 对象，与库、会话、读取器和渲染器的寿命无关。`Renderer.process()` 接受 `SceneFrame` 时先经 `frame_create` 在库内重建原生帧（床、物理与 ADM polar 对象、ADM DirectSpeakers；原生 OAMD 元素不能重建，需要原生帧），渲染后即释放。
 - 持有：`native=True` 的解码会话、`AdmReader.read_native()` 与 `IamfReader` 交付 `ooa.scene.NativeFrame`，各持有一个库内帧引用，直到 `release()`、离开 `with` 或被回收；渲染器直接消费它们，不再复制 PCM。释放之后再用会抛出 `ClosedError`，此前得到的副本不受影响。
 
+重建 `SceneFrame` 时，每个 `signal_ids` 条目对应同一索引的一个 float32 `array('f')`，帧取每个平面的前 `sample_count` 个样本。无活动信号的帧可用两组空序列表示，帧时长仍由 `sample_count` 给出。存储类型错误会抛出 `TypeError`，平面数量不符或样本不足会抛出 `ValueError`。
+
 ## sanitizer 构建
 
 加载 ASan 构建的 libooa 时，Python 进程需要在启动时载入 sanitizer 运行时。Linux 上用 `LD_PRELOAD` 依次载入 libooa 依赖的 `libasan` 与 `libstdc++`；后者让 ASan 能解析 C++ 异常拦截，libooa 在部分路径内部抛出并捕获异常。宿主解释器自身的分配不计入泄漏检测。安装测试中的 `preload_sanitizer` 演示了这一步。
