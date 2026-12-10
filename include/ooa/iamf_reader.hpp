@@ -113,10 +113,12 @@ struct IamfFrame {
     FrameInfo info;                // start_sample counts all decoded samples.
     std::vector<IamfElementFrame> elements;
     std::vector<IamfParameter> output_mix_gains;
-    // Object and channel elements bound to the scene model when every element
-    // of the presentation is representable; otherwise null with binding_error
-    // set, and the parameters above stay as delivered. Moving polar positions
-    // use IamfPositionRamp, following the great-circle path of IAMF section 7.5.2.
+    // Object, channel and scene-based elements bound to the scene model when
+    // every element of the presentation is representable; otherwise null with
+    // binding_error set, and the parameters above stay as delivered. Moving
+    // polar positions use IamfPositionRamp, following the great-circle path of
+    // IAMF section 7.5.2; scene-based elements become an HoaScene of ACN/SN3D
+    // components.
     std::shared_ptr<const SceneFrame> scene;
     std::optional<IamfDiagnostic> binding_error;
 };

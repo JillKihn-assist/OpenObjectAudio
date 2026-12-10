@@ -412,8 +412,16 @@ struct IamfReader::State {
             if (info.gain_offset_db && *info.gain_offset_db != 0)
                 gains.push_back({{first, last, held(*info.gain_offset_db)}});
             for (const auto& plane : e.planes) data.planes.push_back(plane);
-            if (info.type == IamfElementType::scene_based)
-                return refuse("scene-based elements have no scene-model type", info.id);
+            if (info.type == IamfElementType::scene_based) {
+                // Ambisonics in ACN order with SN3D normalisation (IAMF
+                // section 3.6.3): plane k is ACN k, full order up to 14.
+                HoaScene hoa;
+                for (std::uint32_t k = 0; k < e.planes.size(); ++k)
+                    hoa.components.push_back(hoa_acn_component(e.planes[k].id, k));
+                hoa.iamf_gains = std::move(gains);
+                data.elements.push_back({iamf_element_id(info.id, 0), std::move(hoa)});
+                continue;
+            }
             if (info.type == IamfElementType::channel_based) {
                 const auto roles = info.loudspeaker_layout ? bed_roles(*info.loudspeaker_layout) : std::nullopt;
                 if (!roles)

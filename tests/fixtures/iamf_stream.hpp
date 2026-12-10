@@ -206,6 +206,25 @@ inline Bytes channel_element(unsigned id, unsigned codec, const std::vector<unsi
                                    {{layout, static_cast<unsigned>(substreams.size()), coupled}});
 }
 
+// Scene-based element in mono mode (IAMF section 3.6.3): mono substreams and
+// output_channel_count ACN channels, channel_mapping[k] the substream of
+// ACN k or 255 for a silent channel.
+inline Bytes ambisonics_element(unsigned id, unsigned codec, const std::vector<unsigned>& substreams,
+                                const std::vector<std::uint8_t>& channel_mapping) {
+    Bytes p;
+    leb128(p, id);
+    p.push_back(1 << 5); // audio_element_type SCENE_BASED
+    leb128(p, codec);
+    leb128(p, substreams.size());
+    for (auto s : substreams) leb128(p, s);
+    leb128(p, 0); // num_parameters
+    leb128(p, 0); // ambisonics_mode MONO
+    p.push_back(static_cast<std::uint8_t>(channel_mapping.size())); // output_channel_count
+    p.push_back(static_cast<std::uint8_t>(substreams.size()));      // substream_count
+    append(p, channel_mapping);
+    return obu(audio_element, p);
+}
+
 // Object element with one mono substream per object.
 inline Bytes object_element(unsigned id, unsigned codec, const std::vector<unsigned>& substreams) {
     Bytes p;

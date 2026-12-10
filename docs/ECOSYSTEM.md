@@ -70,7 +70,7 @@ libiamf 与 OOA 渲染模块共用按 libiamf 子模块提交固定的 liboar。
 
 OAR 双耳目标使用 liboar 内置的 48 kHz 滤波器，接收 32–16384 样本的块，每块更新一次位置，并按元素滤波配置声明尾部。内置响应的测量来源数据集尚未公开。BEAR 是 ADM 双耳路径的候选，需按具体资产核对 HRTF/BRIR 数据、使用条件与渲染行为。[OAR 双耳数据](formats/iamf-oar.md#双耳数据) · [BEAR](https://github.com/ebu/bear/tree/6127e897b941211051c2ad135ee09b00be2e6ae0) · [EBU Tech 3396](https://tech.ebu.ch/publications/tech3396)
 
-IAMF 场景元素的系数 PCM 带有 ACN 身份，可直接交由 OAR 渲染。通用 `SceneFrame` 的 HOA 绑定待实现，需要保留各路阶、度、顺序、归一化与源 PCM。验收从逐路激励四个一阶系数开始，验证已知方向和旋转。OOA 的 libear 构建裁去了 HOA 组件，后续通用声场路径需单独审查其依赖与数据。[IAMF 场景模型](formats/iamf-oar.md#场景模型的缺口与消费者)
+IAMF 场景元素的系数 PCM 带有 ACN 身份，可直接交由 OAR 渲染，也绑定为通用 `SceneFrame` 的 HOA 元素：每路保留阶、度与源 PCM，记下归一化（IAMF 为 SN3D），C 与 Python 接口按同样的字段读出与创建。通用场景渲染器的 HOA 路径另行验证。OOA 的 libear 构建裁去了 HOA 组件，通用声场路径需单独审查其依赖与数据。[IAMF 场景模型](formats/iamf-oar.md#场景模型的缺口与消费者)
 
 ### 其他载体
 
