@@ -651,4 +651,12 @@ ParsedDocument parse_document(std::string axml, std::span<const ChnaEntry> chna,
     out.definitions = std::move(definitions);
     return out;
 }
+
+std::optional<std::string> default_programme_id(const ParsedDocument& document) {
+    // Canonical programme IDs have a fixed-width hexadecimal suffix.
+    const auto first = document.elements.lower_bound("APR_");
+    if (first != document.elements.end() && first->first.starts_with("APR_"))
+        return first->first;
+    return std::nullopt;
+}
 } // namespace ooa::adm_detail
