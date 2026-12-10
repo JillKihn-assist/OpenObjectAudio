@@ -770,6 +770,14 @@ struct ooa_adm_direct_speaker_desc {
     uint64_t speaker_label_count;
     uint32_t cartesian, cartesian_reserved;
     ooa_vec3 cartesian_position;
+    /* ABI 1.5: BS.2076-3 jumpPosition gain automation. When gain_ramp is 1 the
+       gain moves linearly from ramp_first_gain at ramp_begin_sample to gain at
+       ramp_end_sample, each less its fraction as in ooa_update_view, and holds
+       after; the routing is the same throughout. */
+    uint32_t gain_ramp, gain_ramp_reserved;
+    int64_t ramp_begin_sample, ramp_end_sample;
+    ooa_sample_fraction ramp_begin_fraction, ramp_end_fraction;
+    double ramp_first_gain;
 };
 typedef struct {
     OOA_OUT_HEADER;
@@ -780,10 +788,15 @@ typedef struct {
     const char* common_pack_id;
     const char* const* speaker_labels;
     uint64_t speaker_label_count;
-    /* ABI 1.5 appends the Cartesian fields described for the desc. A
-       Cartesian block reports ABI_MISMATCH to a view that ends before them. */
+    /* ABI 1.5 appends the Cartesian and gain ramp fields described for the
+       desc. A Cartesian or ramped block reports ABI_MISMATCH to a view that
+       ends before its fields. */
     uint32_t cartesian, cartesian_reserved;
     ooa_vec3 cartesian_position;
+    uint32_t gain_ramp, gain_ramp_reserved;
+    int64_t ramp_begin_sample, ramp_end_sample;
+    ooa_sample_fraction ramp_begin_fraction, ramp_end_fraction;
+    double ramp_first_gain;
 } ooa_adm_direct_speaker_view;
 
 /* ABI 1.5. The descriptor OBUs at the start of an IA sequence, whatever their

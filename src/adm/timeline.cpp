@@ -5,6 +5,7 @@
 #include <adm/utilities/id_assignment.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -29,6 +30,7 @@ struct Block {
 struct Channel {
     std::vector<Block> blocks;
     std::size_t loudest{};
+    bool ramps{}; // A DirectSpeakers block automates its gain from its predecessor.
     Samples untimed_jump_length; // Compared with each owning object's explicit duration.
 };
 
@@ -214,8 +216,7 @@ bool consumed(const SourceProperty& p, const adm::AudioBlockFormatDirectSpeakers
     if (p.local_name == "cartesian")
         return true;
     if (p.local_name == "jumpPosition")
-        return p.value == "0" || !source.interpolation_length ||
-               source.interpolation_length->seconds == Samples{};
+        return true; // read_channel follows BS.2076-3 for a stated jumpPosition.
     return false;
 }
 
@@ -305,6 +306,20 @@ bool supported_property(const ParsedDocument& doc, const SourceProperty& p, cons
         }
     }
     return consumed(p, b, source);
+}
+
+// Everything but the gain, which a DirectSpeakers ramp may change.
+bool same_routing(const AdmDirectSpeaker& a, const AdmDirectSpeaker& b) {
+    const auto& p = a.position;
+    const auto& q = b.position;
+    const auto xyz = [](const std::optional<CartesianPosition>& c) {
+        return c ? std::optional(std::array{c->x, c->y, c->z}) : std::nullopt;
+    };
+    return p.azimuth == q.azimuth && p.elevation == q.elevation && p.distance == q.distance &&
+           xyz(a.cartesian) == xyz(b.cartesian) && a.speaker_labels == b.speaker_labels &&
+           a.azimuth_min == b.azimuth_min && a.azimuth_max == b.azimuth_max && a.elevation_min == b.elevation_min &&
+           a.elevation_max == b.elevation_max && a.distance_min == b.distance_min &&
+           a.distance_max == b.distance_max && a.low_pass == b.low_pass && a.high_pass == b.high_pass;
 }
 
 bool charge(std::size_t& remaining, std::size_t bytes) {
@@ -402,6 +417,35 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
                         block_ctx.fail(Kind::unsupported, "cartesian",
                                        "object ramp between polar and Cartesian positions");
                     block.from_previous = true;
+                }
+            }
+        }
+        if constexpr (std::is_same_v<B, adm::AudioBlockFormatDirectSpeakers>) {
+            // BS.2127 renders DirectSpeakers blocks with fixed gains, switching at
+            // each start. A block stating jumpPosition (BS.2076-3) takes its
+            // meaning: 0 interpolates over the whole block from a contiguous
+            // predecessor, 1 over interpolationLength, if any.
+            const auto stated = std::find_if(properties.begin(), properties.end(), [&](const SourceProperty* p) {
+                return p->block_index == index && !p->attribute && !p->parent_property &&
+                       p->path == "audioBlockFormat" && p->local_name == "jumpPosition";
+            });
+            if (stated != properties.end()) {
+                const bool jump = (*stated)->value == "1";
+                const Samples length = jump && raw && raw->interpolation_length
+                                           ? raw->interpolation_length->seconds * rate
+                                           : Samples{};
+                if (length < Samples{} || (block.end && block.begin + length > *block.end))
+                    block_ctx.fail(Kind::invalid, "jumpPosition/interpolationLength",
+                                   "interpolation length outside block interval");
+                const auto ramp_end = jump ? block.begin + length : block.end.value_or(block.begin);
+                if (index && block.begin == *result.blocks.back().end && ramp_end > block.begin) {
+                    if (!same_routing(std::get<AdmDirectSpeaker>(result.blocks.back().target),
+                                      std::get<AdmDirectSpeaker>(block.target)))
+                        block_ctx.fail(Kind::unsupported, "jumpPosition",
+                                       "gain interpolation between different loudspeaker routings");
+                    block.from_previous = true;
+                    block.ramp_end = ramp_end;
+                    result.ramps = true;
                 }
             }
         }
@@ -525,7 +569,7 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
                 .fail(Kind::unsupported, "gain", "effective amplitude exceeds double");
         auto end = item.duration ? clipped_ceiling(origin + *item.duration * rate, eof) : eof;
         data->times.push_back({origin, end});
-        if (!std::holds_alternative<AdmDirectSpeaker>(blocks.front().target)) {
+        if (!std::holds_alternative<AdmDirectSpeaker>(blocks.front().target) || channel.ramps) {
             auto [it, inserted] = windows[index].try_emplace(origin, Window{end, &item});
             if (!inserted && it->second.end < end)
                 it->second = {end, &item};
@@ -637,6 +681,14 @@ PlannedFrame CompiledTimeline::plan_frame(std::int64_t start, std::uint32_t max_
             speaker.signal = item.signal;
             speaker.common_pack_id = item.common_pack_id;
             speaker.gain *= item.gain;
+            if (current->from_previous) {
+                // The original predecessor may have occupied no integer samples.
+                const auto begin = endpoint(time.origin + current->begin, {});
+                const auto finish = endpoint(time.origin + current->ramp_end, {});
+                const double first = std::get<AdmDirectSpeaker>(std::prev(current)->target).gain * item.gain;
+                speaker.gain_ramp =
+                    AdmGainRamp{begin.sample, finish.sample, first, speaker.gain, begin.fraction, finish.fraction};
+            }
             plan.elements.push_back({item.element, std::move(speaker)});
         }
     }

@@ -603,12 +603,27 @@ struct EarRenderer::AdmDirectPanner {
         }
 
         const auto& input = frame.plane(speaker.signal)->samples;
+        const double peak = speaker.gain_ramp ? std::max(speaker.gain_ramp->first, speaker.gain) : speaker.gain;
         for (std::size_t c = 0; c < targets.size(); ++c) {
-            const double effective_gain = gains[c] * speaker.gain;
-            if (!(std::abs(effective_gain) <= std::numeric_limits<float>::max()))
+            if (!(std::abs(gains[c] * peak) <= std::numeric_limits<float>::max()))
                 throw RenderError::numeric_overflow;
-            const auto gain = static_cast<float>(effective_gain);
-            if (gain != 0.0f) mix(input, out.planes[targets[c]], gain);
+        }
+        if (!speaker.gain_ramp) {
+            for (std::size_t c = 0; c < targets.size(); ++c) {
+                const auto gain = static_cast<float>(gains[c] * speaker.gain);
+                if (gain != 0.0f) mix(input, out.planes[targets[c]], gain);
+            }
+            return;
+        }
+        // The routing holds; the block gain follows the ramp sample by sample,
+        // measured from its original endpoints so any frame split renders alike.
+        const auto& ramp = *speaker.gain_ramp;
+        const auto start = frame.data().info.start_sample;
+        for (std::size_t n = 0; n < input.size(); ++n) {
+            const double gain =
+                std::lerp(ramp.first, ramp.last, gain_ramp_fraction(ramp, start + static_cast<std::int64_t>(n)));
+            for (std::size_t c = 0; c < targets.size(); ++c)
+                out.planes[targets[c]][n] += input[n] * static_cast<float>(gains[c] * gain);
         }
     }
 };

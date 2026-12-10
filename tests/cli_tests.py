@@ -2020,6 +2020,17 @@ class AdmFileTests(unittest.TestCase):
         self.run_cli("render", self.work / "parents.wav", "--target", "2.0", "-o", output)
         self.assertEqual(wave_planes(output), [[0.125] * 4, [0.0] * 4])
 
+    def test_direct_speaker_gain_ramp(self):
+        rows = self.rows("inspect", self.work / "ds-gain.wav")
+        direct = [d for r in rows if r["type"] == "frame" for d in r["direct_speakers"]]
+        self.assertIsNone(direct[0]["gain_ramp"])
+        self.assertEqual(direct[-1]["gain_ramp"], {"begin_sample": 1, "end_sample": 4, "begin_fraction": None,
+                                                   "end_fraction": None, "first_gain": 1})
+        self.require_renderer()
+        output = self.work / "ds-gain-51.wav"
+        self.run_cli("render", self.work / "ds-gain.wav", "--target", "5.1", "-o", output)
+        self.assertEqual(wave_planes(output)[2], [0.25, 0.25, 0.1875, 0.125])
+
     def test_failures_report_the_adm_diagnostic_and_leave_no_output(self):
         output = self.work / "refused.wav"
         missing = self.run_cli("inspect", self.work / "programmes.wav", "--programme", "APR_10AA", "-o", output, code=1)

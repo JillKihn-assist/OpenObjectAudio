@@ -285,6 +285,26 @@ constexpr std::string_view channel_lock = R"(<audioFormatExtended version="ITU-R
 </audioChannelFormat>
 </audioFormatExtended>)";
 
+// A centre loudspeaker whose gain falls from 1 to 0.25 over samples 1 to 4
+// (BS.2076-3 jumpPosition 0 interpolates over the whole block).
+constexpr std::string_view ds_gain = R"(<audioFormatExtended version="ITU-R_BS.2076-3">
+<audioObject audioObjectID="AO_1001" audioObjectName="Fading centre">
+  <audioPackFormatIDRef>AP_00011001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef>
+</audioObject>
+<audioPackFormat audioPackFormatID="AP_00011001" audioPackFormatName="Fading centre">
+  <audioChannelFormatIDRef>AC_00011001</audioChannelFormatIDRef>
+</audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00011001" audioChannelFormatName="Centre">
+  <audioBlockFormat audioBlockFormatID="AB_00011001_00000001" rtime="00:00:00.00000" duration="00:00:00.00001S48000">
+    <speakerLabel>M+000</speakerLabel><position coordinate="azimuth">0</position><position coordinate="elevation">0</position>
+  </audioBlockFormat>
+  <audioBlockFormat audioBlockFormatID="AB_00011001_00000002" rtime="00:00:00.00001S48000" duration="00:00:00.00003S48000">
+    <speakerLabel>M+000</speakerLabel><position coordinate="azimuth">0</position><position coordinate="elevation">0</position>
+    <gain>0.25</gain><jumpPosition>0</jumpPosition>
+  </audioBlockFormat>
+</audioChannelFormat>
+</audioFormatExtended>)";
+
 // One leaf object below two parents: through the first its gain 2 meets the
 // parent's 0.25; the second parent is muted.
 constexpr std::string_view parents = R"(<audioFormatExtended version="ITU-R_BS.2076-2">
@@ -383,6 +403,7 @@ int main(int argc, char** argv) {
                    mono);
         write_bw64(dir / "divergence.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), divergence, 1, mono);
         write_pcm_formats(dir);
+        write_bw64(dir / "ds-gain.wav", row(1, "ATU_00000001", "AC_00011001", "AP_00011001"), ds_gain, 1, mono);
         write_bw64(dir / "parents.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), parents, 1, mono);
         write_bw64(dir / "zones.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001"), zones, 1, mono);
     } catch (const std::exception& error) {

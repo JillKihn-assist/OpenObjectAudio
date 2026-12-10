@@ -32,6 +32,9 @@ namespace {
 std::optional<double> bound(ooa_adm_optional_double v) {
     return v.present ? std::optional<double>(v.value) : std::nullopt;
 }
+SampleFraction sample_fraction(ooa_sample_fraction f) {
+    return {f.numerator, f.denominator ? f.denominator : 1};
+}
 // ADM DirectSpeakers fields as a host describes them; SceneFrame::create checks their ranges.
 ooa_status make_adm_direct_speaker(const ooa_element_desc& input, AdmDirectSpeaker& out) {
     if (input.signal_count != 1 || input.speakers.count || input.motions.count || input.surround_side_pair)
@@ -50,6 +53,11 @@ ooa_status make_adm_direct_speaker(const ooa_element_desc& input, AdmDirectSpeak
     if (d.cartesian)
         out.cartesian = CartesianPosition{d.cartesian_position.x, d.cartesian_position.y,
                                           d.cartesian_position.z};
+    if (d.gain_ramp > 1 || d.gain_ramp_reserved)
+        return OOA_INVALID_ARGUMENT;
+    if (d.gain_ramp)
+        out.gain_ramp = AdmGainRamp{d.ramp_begin_sample, d.ramp_end_sample, d.ramp_first_gain, d.gain,
+                                    sample_fraction(d.ramp_begin_fraction), sample_fraction(d.ramp_end_fraction)};
     out.gain = d.gain;
     out.azimuth_min = bound(d.azimuth_min);
     out.azimuth_max = bound(d.azimuth_max);
@@ -67,9 +75,6 @@ ooa_status make_adm_direct_speaker(const ooa_element_desc& input, AdmDirectSpeak
         out.speaker_labels.emplace_back(d.speaker_labels[i]);
     }
     return OOA_OK;
-}
-SampleFraction sample_fraction(ooa_sample_fraction f) {
-    return {f.numerator, f.denominator ? f.denominator : 1};
 }
 AdmExtent extent(ooa_extent e) { return {e.width, e.height, e.depth}; }
 bool sized(ooa_extent e) { return e.width != 0 || e.height != 0 || e.depth != 0; }

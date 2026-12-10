@@ -67,7 +67,10 @@ class DirectSpeakerDesc(C.Structure):
                 ("distance_min", OptionalDouble), ("distance_max", OptionalDouble), ("low_pass", OptionalDouble),
                 ("high_pass", OptionalDouble), ("common_pack_id", C.c_char_p),
                 ("speaker_labels", C.POINTER(C.c_char_p)), ("speaker_label_count", U64),
-                ("cartesian", U32), ("cartesian_reserved", U32), ("cartesian_position", Vec3)]
+                ("cartesian", U32), ("cartesian_reserved", U32), ("cartesian_position", Vec3),
+                ("gain_ramp", U32), ("gain_ramp_reserved", U32), ("ramp_begin_sample", I64),
+                ("ramp_end_sample", I64), ("ramp_begin_fraction", FractionStruct), ("ramp_end_fraction", FractionStruct),
+                ("ramp_first_gain", F64)]
 
 
 class ElementDesc(C.Structure):
@@ -223,6 +226,14 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                                      C.cast(labels, C.POINTER(C.c_char_p)), len(d.labels))
             if d.cartesian is not None:
                 spec.cartesian, spec.cartesian_position = 1, Vec3(*d.cartesian)
+            if d.gain_ramp is not None:
+                r = d.gain_ramp
+                spec.gain_ramp, spec.ramp_first_gain = 1, r.first_gain
+                spec.ramp_begin_sample, spec.ramp_end_sample = r.begin_sample, r.end_sample
+                for name, integer, exact in (("ramp_begin_fraction", r.begin_sample, r.begin_time),
+                                             ("ramp_end_fraction", r.end_sample, r.end_time)):
+                    part = integer - exact
+                    setattr(spec, name, FractionStruct(part.numerator, part.denominator if part else 1))
             keep.extend((labels, spec))
             desc.adm_direct_speaker = C.pointer(spec)
         elements[i] = desc

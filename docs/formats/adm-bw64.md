@@ -13,7 +13,7 @@
 | 轨道关联 | UID → AC，以及 UID → AT → AS → AC；实际 PCM 轨号来自 CHNA；允许跨 UID 复用物理轨 |
 | 呈现 | 显式 programme 或默认最小数值 ID；无 programme 时选择根对象；complementary 组默认选择组根 |
 | 点对象 | polar 或 Cartesian 位置，距离不限于 1；width/height/depth 尺寸；polar 块的 channelLock、objectDivergence 与 zoneExclusion；零 diffuse；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
-| DirectSpeakers | polar 位置与 bounds，或不带 bounds 的 Cartesian 位置；原序标签、最近 common pack、LFE 频率信息；块内固定路由和增益 |
+| DirectSpeakers | polar 位置与 bounds，或不带 bounds 的 Cartesian 位置；原序标签、最近 common pack、LFE 频率信息；块内固定路由，增益块内固定或按 BS.2076-3 的 jumpPosition 渐变 |
 
 AXML 按声明的 BS.2076 版本解释已实现字段，省略版本按第 0 版读取。第 0、1 版支持经典 PCM 轨道关联及 Objects 块的线性增益。第 2 版增加对象 gain、mute、positionOffset、AVS、headLocked、块级 headphoneVirtualise、DirectSpeakers 块的 gain 与 importance，以及增益单位和长格式分数时间。直接 UID → AC 关联从第 2 版开始。第 3 版支持分数形式的短 interpolationLength，以及 DirectSpeakers 的显式 cartesian 标志和 jumpPosition。Objects 与 DirectSpeakers 的位置可用 X/Y/Z 描述，坐标本身决定坐标系，显式 cartesian 标志须与之一致。[BS.2076 各版本](https://www.itu.int/rec/R-REC-BS.2076/en)
 
@@ -43,7 +43,7 @@ PCM 转换采用二次幂归一化。8/16/24 位整数可以精确表示为 floa
 
 块增益和所属对象的有效增益各应用一次，原始 PCM 平面保持源幅度。对象的有效增益是选中路径上各级对象增益的乘积（每级先按已启用的初始增益范围限定），路径上任一对象静音即为 0；同一子对象经不同父对象出现时，各路径分别计算，每级增益只应用一次。Python EAR 拒绝有子对象的对象带增益或静音，因此这一处理没有现成的参考渲染，测试以闭式结果核对。活动 AVS、实际超出 profile 的空间或交互处理会在选中呈现中给出诊断。
 
-DirectSpeakers 采用 BS.2127 的块内固定增益合同，相邻块在边界切换。显式非零有效插值长度返回 `unsupported`。BS.2076-3 §9.3 描述的通用 DirectSpeakers 连续增益自动化属于后续功能。
+DirectSpeakers 块默认采用 BS.2127 的块内固定增益合同，相邻块在边界切换，与 Python EAR 一致。块中写明 `jumpPosition`（BS.2076-3 起 DirectSpeakers 才有这一元素）时按 [BS.2076-3](https://www.itu.int/rec/R-REC-BS.2076-3-202502-I/en) 表 A1-11 与 §9.3 处理：与前一块首尾相接时，取值 0 使增益在整个块内从前一块的增益线性变到本块的增益，取值 1 带 `interpolationLength` 时在该时长内变化后保持，取值 1 不带时长（或时长为 0）时在块首切换；没有相接的前一块时，块的增益覆盖整个块。只有增益渐变，路由（位置、范围、标签、频率）在渐变的两块之间须相同，否则返回 `unsupported`；时长超出块返回 `invalid`。渐变保留原始的分数端点，场景帧中为 `AdmDirectSpeaker::gain_ramp`，C 接口为 `ooa_adm_direct_speaker_view` 的 `gain_ramp` 等字段；渲染逐样本计算增益，任意分块与跳转后的输出相同。BS.2076-3 表 A1-11 把省略的 jumpPosition 视为 0，这里省略时仍按 BS.2127 切换，以保持与现有渲染的一致。
 
 ## Cartesian 坐标
 
