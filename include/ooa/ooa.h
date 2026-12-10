@@ -755,7 +755,9 @@ typedef struct {
 } ooa_adm_limits;
 /* ABI 1.5 appends complementary_objects: at most one audioObject ID per
    complementary group (audioComplementaryObjectIDRef), the member presented
-   instead of the group's default; borrowed during open. An ID outside the
+   instead of the group's default; borrowed during open. Before sending a
+   nonempty choice, verify that the negotiated ooa_api_v1 written_size covers
+   adm_complementary_group and that its pointer is non-NULL. An ID outside the
    groups, a second choice in one group or a choice that the presentation does
    not reach returns OOA_INVALID_ARGUMENT. */
 typedef struct {
@@ -945,8 +947,10 @@ typedef struct {
    the read_at contract of ooa_adm_input. Zero limits select the defaults. Box
    structure and sample tables are read, payloads are not: a host feeds a
    track's descriptors, then the bytes of consecutive samples, to an
-   ooa_iamf_reader. The handle lists every track; an IAMF track that cannot be
-   read says why in its view. It keeps copies and needs no callback after open. */
+   ooa_iamf_reader. A successful open returns a handle listing every track,
+   including when iamf_track_count (the readable IAMF track count) is zero.
+   Each unreadable IAMF track has its own diagnostic in its view. The handle
+   keeps copies and needs no callback after open. */
 typedef struct ooa_iamf_mp4 ooa_iamf_mp4;
 typedef struct {
     uint32_t struct_size, required_flags;

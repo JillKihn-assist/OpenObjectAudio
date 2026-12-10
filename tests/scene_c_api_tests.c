@@ -4,6 +4,7 @@
 // structure prefixes, and frames rebuilt from an ADM reader's views that render alike.
 #include <ooa/ooa.h>
 
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -702,6 +703,18 @@ static void test_screens(void) {
     narrow.azimuth = 180; /* Behind the listener. */
     CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
     narrow.azimuth = 0;
+    ooa_adm_screen polar = {sizeof(polar), OOA_ADM_POLAR_SCREEN, 1.78, 0, 0, 1, 58};
+    params.reference_screen = &polar;
+    for (int side = 1; side >= -1; side -= 2) {
+        polar.elevation = side * 85;
+        polar.width_azimuth = 58;
+        CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT && !frame);
+        polar.width_azimuth = 16;
+        CHECK(create(&s, &frame) == OOA_OK);
+        api.frame_release(frame);
+        frame = NULL;
+    }
+    params.reference_screen = &narrow;
     params.screen_edge_horizontal = OOA_ADM_EDGE_TOP;
     CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
     params.screen_edge_horizontal = OOA_ADM_EDGE_BOTTOM + 1;
@@ -764,6 +777,7 @@ static void test_diffuse(void) {
         CHECK(api.renderer_drain_audio(renderer, &whole, &drained) == OOA_OK && drained.output_frames == 511 &&
               drained.filter_tail == 1 && drained.start_sample == 6 && drained.delay_samples == 255);
         /* The direct sound of samples 2 to 5 leaves 255 samples later, inside the tail. */
+        for (int n = 0; n < 2 * 511; ++n) CHECK(isfinite(tail[n]));
         double direct = 0;
         for (int n = 251; n < 255; ++n) direct += (double)tail[n] * tail[n];
         CHECK(direct > 1e-3);
@@ -780,6 +794,50 @@ static void test_diffuse(void) {
     s.motion.begin_fraction = s.motion.end_fraction = (ooa_sample_fraction){0, 0};
     CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
     CHECK(!frame);
+}
+
+static void test_decorrelation_overflow(void) {
+    if (!supported(OOA_CAP_SCENE_RENDER)) return;
+    const char* labels[2] = {"private:unmapped", "M+030"};
+    scene s;
+    build(&s, labels);
+    const float huge = FLT_MAX, valid = -.25f;
+    s.left.gain = 2;
+    s.planes[0].samples = &huge;
+    s.frame.sample_count = s.frame.planes.count = s.frame.elements.count = 1;
+    ooa_frame* frame = NULL;
+    CHECK(create(&s, &frame) == OOA_OK && frame);
+    ooa_render_config config = INIT(ooa_render_config);
+    config.profile = OOA_SCENE_PROFILE;
+    config.sample_rate = 48000;
+    config.epoch = 3;
+    config.layout = OOA_STEREO;
+    config.decorrelation = 1;
+    ooa_renderer* renderer = NULL;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+    float pcm_out[2][511] = {{1}, {1}};
+    float* planes[2] = {pcm_out[0], pcm_out[1]};
+    const ooa_audio_buffer buffer = {sizeof(buffer), 2, 511, planes, NULL};
+    ooa_render_result result = INIT(ooa_render_result);
+    CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_DEPENDENCY_ERROR);
+    CHECK(result.committed_frames == 0 && result.output_frames == 0);
+    CHECK(pcm_out[0][0] == 1 && pcm_out[1][0] == 1);
+    api.frame_release(frame);
+    s.planes[0].samples = &valid;
+    CHECK(create(&s, &frame) == OOA_OK && frame);
+    CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_INVALID_STATE);
+    CHECK(api.renderer_reset(renderer, 3) == OOA_OK);
+    CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK && result.output_frames == 1 &&
+          result.delay_samples == 255 && pcm_out[0][0] == 0 && pcm_out[1][0] == 0);
+    CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_OK && result.output_frames == 511 &&
+          result.start_sample == 3 && result.filter_tail == 1);
+    for (int n = 0; n < 511; ++n) {
+        CHECK(pcm_out[0][n] == (n == 254 ? -.5f : 0));
+        CHECK(pcm_out[1][n] == 0);
+    }
+    CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_END);
+    api.frame_release(frame);
+    api.renderer_destroy(renderer);
 }
 
 typedef struct {
@@ -943,6 +1001,7 @@ int main(int argc, char** argv) {
     test_direct_gain_ramp();
     test_screens();
     test_diffuse();
+    test_decorrelation_overflow();
     if (argc == 2 && supported(OOA_CAP_ADM_READ) && supported(OOA_CAP_SCENE_RENDER)) {
         test_rebuilt_adm(argv[1], "programmes.wav", OOA_STEREO, 2);
         test_rebuilt_adm(argv[1], "height-bed.wav", OOA_7_1_2_TOP_SIDE, 10);

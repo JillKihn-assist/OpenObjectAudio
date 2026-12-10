@@ -82,6 +82,14 @@ struct AdmProgrammeInfo {
     std::optional<std::string> start, end; // Original ADM time strings.
 };
 
+struct AdmCatalogue {
+    std::uint32_t sample_rate{}, channels{}, bits_per_sample{};
+    std::uint64_t source_frames{};
+    std::vector<AdmProgrammeInfo> programmes; // In document order.
+    // The smallest programme ID. Absent when the file presents root objects or CHNA alone.
+    std::optional<std::string> default_programme;
+};
+
 struct AdmPathOccurrence {
     std::string id;
     std::size_t occurrence{}; // Zero-based among references to this ID from the same parent.
@@ -133,6 +141,9 @@ struct AdmMetadata {
 // Input and request failures use AdmReaderError. Allocation failures propagate.
 class AdmReader final {
 public:
+    // Returns source format, programme definitions and the default programme. Binding happens in open().
+    [[nodiscard]] static OOA_CPP_PUBLIC AdmCatalogue read_catalogue(
+        const std::filesystem::path& path, const AdmReaderLimits& limits = {});
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmReader> open(
         const std::filesystem::path& path, AdmReaderOptions options = {});
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmReader> open(

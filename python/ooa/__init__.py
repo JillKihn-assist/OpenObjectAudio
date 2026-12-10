@@ -328,11 +328,14 @@ class Library:
                 return cls(prefix / pattern)
         raise FileNotFoundError(f"no libooa under {prefix}")
 
-    def call(self, name: str, *args):
+    def _entry(self, name: str):
         entry = self._calls.get(name)
         if entry is None:  # The loaded library predates the entry's ABI.
             raise Error(name, -10)
-        return entry(*args)
+        return entry
+
+    def call(self, name: str, *args):
+        return self._entry(name)(*args)
 
     def call_typed(self, name: str, signature, *args):
         """Calls a table entry with the given (restype, *argtypes); abi_mismatch when

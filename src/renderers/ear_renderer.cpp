@@ -181,6 +181,12 @@ void mix(const std::vector<float>& signal, std::vector<float>& out, float gain =
     for (std::size_t i = 0; i < signal.size(); ++i) out[i] += signal[i] * gain;
 }
 
+bool finite_pcm(const Planes& planes) {
+    return std::all_of(planes.begin(), planes.end(), [](const auto& plane) {
+        return std::all_of(plane.begin(), plane.end(), [](float x) { return std::isfinite(x); });
+    });
+}
+
 void render_bed(const DirectSpeakers& bed, const SceneFrame& frame, RenderedAudio& out) {
     for (std::size_t i = 0; i < bed.layout.size(); ++i) {
         const auto role = bed.playback_role(i);
@@ -211,12 +217,16 @@ void gains_at(const Gains& first, const Gains& last, std::uint64_t phase,
 // Whether angle x lies in the range running anticlockwise from start to end,
 // within tol degrees (BS.2127; a range of a full turn holds every angle).
 static bool inside_angle_range(double x, double start, double end, double tol) {
-    while (end - 360.0 > start) end -= 360.0;
-    while (end < start) end += 360.0;
-    const double start_tol = start - tol;
-    while (x - 360.0 >= start_tol) x -= 360.0;
-    while (x < start_tol) x += 360.0;
-    return x <= end + tol;
+    const auto azimuth = [](double degrees) {
+        const double wrapped = std::remainder(degrees, 360.0);
+        return wrapped == 180.0 ? -180.0 : wrapped;
+    };
+    // Reduce the endpoints separately: even finite endpoints can overflow on subtraction.
+    const double first = azimuth(start), last = azimuth(end);
+    if (first == last && end > start) return true; // A positive whole number of turns.
+    const double width = last < first ? (last + 360.0) - first : last - first;
+    const double offset = std::remainder(x - first, 360.0);
+    return (offset < -tol ? offset + 360.0 : offset) <= width + tol;
 }
 
 // Unit vector in the BS.2127 convention: azimuth left, elevation up, y front.
@@ -665,9 +675,9 @@ struct EarRenderer::Decorrelator {
         std::fill(history.quiet.begin(), history.quiet.end(), length - 1);
     }
 
-    // Replaces planes with the delayed direct sound plus the filtered diffuse
-    // sound, and returns the history after this input.
-    History apply(Planes& planes, const Planes& diffuse) const {
+    // The direct bus is checked before the delay. The first tap consumes each
+    // diffuse input immediately, so the output check also guards its history.
+    std::optional<History> apply(Planes& planes, const Planes& diffuse) const {
         History next = history;
         for (std::size_t ch = 0; ch < planes.size(); ++ch) {
             auto& plane = planes[ch];
@@ -691,6 +701,7 @@ struct EarRenderer::Decorrelator {
                 const float* newest = x.data() + (length - 1) + i;
                 for (std::size_t k = 0; k < length; ++k) sum += double(h[k]) * double(newest[-std::ptrdiff_t(k)]);
                 plane[i] += static_cast<float>(sum);
+                if (!std::isfinite(plane[i])) return std::nullopt;
             }
             next.diffuse[ch].assign(x.end() - static_cast<std::ptrdiff_t>(length - 1), x.end());
         }
@@ -853,12 +864,12 @@ RenderResult EarRenderer::process(const SceneFrame& frame) {
             return {RenderError::backend_failure, {}, element.id};
         }
     }
-    std::optional<Decorrelator::History> history;
-    if (decorrelator_) history = decorrelator_->apply(out.planes, *diffuse);
-    for (const auto& plane : out.planes)
-        if (!std::all_of(plane.begin(), plane.end(), [](float x) { return std::isfinite(x); }))
-            return {RenderError::numeric_overflow, {}};
-    if (history) decorrelator_->history = std::move(*history);
+    if (!finite_pcm(out.planes)) return {RenderError::numeric_overflow, {}};
+    if (decorrelator_) {
+        auto history = decorrelator_->apply(out.planes, *diffuse);
+        if (!history) return {RenderError::numeric_overflow, {}};
+        decorrelator_->history = std::move(*history);
+    }
     next_sample_ = info.start_sample + info.sample_count;
     return {RenderError::none, std::move(out)};
 }
@@ -884,7 +895,9 @@ RenderResult EarRenderer::flush() {
     const auto tail = tail_samples();
     FrameInfo info{epoch_, sample_rate_, *next_sample_, tail, {}};
     RenderedAudio out{info, target_, Planes(target_.size(), std::vector<float>(tail))};
-    decorrelator_->history = decorrelator_->apply(out.planes, Planes(target_.size(), std::vector<float>(tail)));
+    auto history = decorrelator_->apply(out.planes, Planes(target_.size(), std::vector<float>(tail)));
+    if (!history) return {RenderError::numeric_overflow, {}};
+    decorrelator_->history = std::move(*history);
     drained_ = true;
     return {RenderError::none, std::move(out)};
 }
