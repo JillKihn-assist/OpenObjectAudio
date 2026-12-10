@@ -416,21 +416,31 @@ def _fraction(f: FractionStruct) -> Fraction:
     return Fraction(f.numerator, f.denominator) if f.numerator else Fraction(0)
 
 
+def _has_field(value: C.Structure, name: str) -> bool:
+    field = getattr(type(value), name)
+    return field.offset + field.size <= value.struct_size
+
+
 def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None, params=None, diffuse: float = 0.0) -> Endpoint:
     size = (extent.width, extent.height, extent.depth) if extent is not None else (0.0, 0.0, 0.0)
     lock, divergence, zones, reference, edges = None, (0.0, 0.0), [], None, (None, None)
     if params:
         p = params.contents
-        if p.channel_lock:
-            lock = ChannelLock(p.max_distance if p.max_distance_known else None)
-        divergence = (p.divergence, p.azimuth_range)
-        for i in range(p.zones.count):
-            z = ZoneStruct.from_address(p.zones.data + i * p.zones.stride)
-            zones.append(PolarZone(z.min_elevation, z.max_elevation, z.min_azimuth, z.max_azimuth) if z.kind == 0
-                         else CartesianZone(z.min_x, z.max_x, z.min_y, z.max_y, z.min_z, z.max_z))
-        if p.screen_ref and p.reference_screen:
-            reference = _screen(p.reference_screen.contents)
-        edges = _edges(p.screen_edge_horizontal, p.screen_edge_vertical)
+        if _has_field(p, "channel_lock") and p.channel_lock:
+            lock = ChannelLock(p.max_distance if _has_field(p, "max_distance") and p.max_distance_known else None)
+        divergence = (p.divergence if _has_field(p, "divergence") else 0.0,
+                      p.azimuth_range if _has_field(p, "azimuth_range") else 0.0)
+        if _has_field(p, "zones"):
+            for i in range(p.zones.count):
+                z = ZoneStruct.from_address(p.zones.data + i * p.zones.stride)
+                zones.append(PolarZone(z.min_elevation, z.max_elevation, z.min_azimuth, z.max_azimuth) if z.kind == 0
+                             else CartesianZone(z.min_x, z.max_x, z.min_y, z.max_y, z.min_z, z.max_z))
+        if _has_field(p, "screen_ref") and p.screen_ref:
+            screen = p.reference_screen if _has_field(p, "reference_screen") else None
+            reference = _screen(screen.contents) if screen else PolarScreen()
+        horizontal = p.screen_edge_horizontal if _has_field(p, "screen_edge_horizontal") else 0
+        vertical = p.screen_edge_vertical if _has_field(p, "screen_edge_vertical") else 0
+        edges = _edges(horizontal, vertical)
     return Endpoint((e.position.x, e.position.y, e.position.z), e.gain, size, lock, divergence, tuple(zones),
                     reference, edges, diffuse)
 

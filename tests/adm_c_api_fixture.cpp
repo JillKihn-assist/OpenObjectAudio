@@ -450,7 +450,10 @@ constexpr std::string_view selection = R"(<audioFormatExtended version="ITU-R_BS
 </audioObject>
 <audioObject audioObjectID="AO_1003" audioObjectName="Music">
   <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000003</audioTrackUIDRef>
-  <alternativeValueSet alternativeValueSetID="AVS_1003_0001"><gain>0.5</gain></alternativeValueSet>
+  <headLocked>1</headLocked><positionOffset coordinate="azimuth">15</positionOffset><mute>1</mute>
+  <alternativeValueSet alternativeValueSetID="AVS_1003_0001">
+    <headLocked>0</headLocked><positionOffset coordinate="azimuth">0</positionOffset><mute>0</mute><gain>0.5</gain>
+  </alternativeValueSet>
 </audioObject>
 <audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Centre">
   <audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef>
@@ -474,9 +477,23 @@ int main(int argc, char** argv) {
         std::filesystem::create_directories(dir);
         write_bw64(dir / "common-stereo.wav", row(2, "ATU_00000009", "AC_00010002", "AP_00010002") +
                                                        row(1, "ATU_0000000A", "AC_00010001", "AP_00010002"));
-        write_bw64(dir / "programmes.wav", row(2, "ATU_00000002", "AC_00031001", "AP_00031001") +
-                                                   std::string(40, '\0') +
-                                                   row(1, "ATU_00000001", "AC_00011001", "AP_00011001"), programmes);
+        const auto assignments = row(2, "ATU_00000002", "AC_00031001", "AP_00031001") +
+                                 std::string(40, '\0') +
+                                 row(1, "ATU_00000001", "AC_00011001", "AP_00011001");
+        write_bw64(dir / "programmes.wav", assignments, programmes);
+        std::string unreadable_point(programmes);
+        unreadable_point.insert(unreadable_point.find("  <audioBlockFormat audioBlockFormatID=\"AB_00031001"),
+                                "  <frequency typeDefinition=\"highPass\">160</frequency>\n");
+        write_bw64(dir / "unreadable-default.wav", assignments, unreadable_point);
+        auto unreadable_both = unreadable_point;
+        // Make the Bed block head-locked while retaining its DirectSpeakers binding.
+        const auto bed_block = unreadable_both.find("  <audioBlockFormat audioBlockFormatID=\"AB_00011001");
+        unreadable_both.insert(unreadable_both.find('>', bed_block) + 1,
+                               "\n    <headLocked>1</headLocked>");
+        write_bw64(dir / "unreadable-programmes.wav", assignments, unreadable_both);
+        const auto begin = unreadable_point.find("<audioProgramme");
+        unreadable_point.erase(begin, unreadable_point.find("<audioContent ", begin) - begin);
+        write_bw64(dir / "unreadable-root.wav", assignments, unreadable_point);
         write_height_bed(dir / "height-bed.wav");
         write_bw64(dir / "cartesian.wav", row(1, "ATU_00000001", "AC_00031001", "AP_00031001") +
                                               row(2, "ATU_00000002", "AC_00011001", "AP_00011001") +

@@ -205,6 +205,8 @@ class AdmReader:
             raise TypeError("programme must be an audioProgrammeID string")
         if isinstance(complementary_objects, str) or not all(isinstance(o, str) for o in complementary_objects):
             raise TypeError("complementary_objects must be audioObjectID strings")
+        if complementary_objects:
+            library._entry("adm_complementary_group")
         self._handle = P()
         self._source = _Source(source)
         self._callback = READ_AT(self._source.read_at)  # Kept alive for the reader's lifetime.

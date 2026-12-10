@@ -59,9 +59,10 @@ inline std::optional<AdmScreenEdges> adm_screen_edges(const AdmScreen& screen) n
     };
     const AdmScreenEdges edges{adm_azimuth(minus(x_vec)), adm_azimuth(plus(x_vec)), adm_elevation(minus(z_vec)),
                                adm_elevation(plus(z_vec))};
-    if (!(edges.right_azimuth <= edges.left_azimuth) ||
-        !(adm_azimuth(minus(z_vec)) - adm_azimuth(plus(z_vec)) <= 1e-3) || !std::isfinite(edges.bottom_elevation) ||
-        !std::isfinite(edges.top_elevation))
+    // Crossing either pole reverses the horizontal direction of one vertical edge.
+    const double vertical_azimuth_span = std::abs(adm_azimuth(minus(z_vec)) - adm_azimuth(plus(z_vec)));
+    if (!(edges.right_azimuth <= edges.left_azimuth) || !(vertical_azimuth_span <= 1e-3) ||
+        !std::isfinite(edges.bottom_elevation) || !std::isfinite(edges.top_elevation))
         return std::nullopt;
     return edges;
 }
