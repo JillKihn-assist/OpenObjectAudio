@@ -322,6 +322,39 @@ std::string xyz(std::string x, std::string y, std::string z = {}, bool flag = tr
 std::string cblock(std::string position, std::string body = {}, std::string attrs = {}) {
     return "<audioBlockFormat" + attrs + ">" + position + body + "</audioBlockFormat>";
 }
+void coordinate_jumps() {
+    const auto polar = block(gain(2), times(0, 5, 96000), 30);
+    const auto right = xyz("1", "1", "0");
+    const auto positive =
+        cblock(right, "<jumpPosition interpolationLength='1S96000'>1</jumpPosition>", times(5, 3, 96000));
+    auto e = rejects(Kind::unsupported, [&] { compile_timeline(source(polar + positive), limits); });
+    check(e.path.ends_with("[1]/cartesian"), "mixed fractional ramp diagnostic " + e.path);
+
+    for (const auto* jump : {"<jumpPosition>1</jumpPosition>",
+                             "<jumpPosition interpolationLength='0S48000'>1</jumpPosition>"}) {
+        auto scene = compile_timeline(
+            source(polar + cblock(right, gain(3) + jump, times(5, 3, 96000)) +
+                   block(gain(4) + jump, times(4, 2), 30)),
+            limits);
+        const auto full = render(scene, 0, {8});
+        expect(full[0], {2, 2, 2, 0, 4, 4, 0, 0});
+        expect(full[1], {0, 0, 0, 3, 0, 0, 0, 0});
+        check(render(scene, 0, {1, 3, 4}) == full, "coordinate jump segmentation");
+        const auto sought = render(scene, 3, {3});
+        expect(sought[0], {0, 4, 4});
+        expect(sought[1], {3, 0, 0});
+
+        const auto plan = scene.plan_frame(3, 8);
+        const auto& ramp =
+            std::get<AdmCartesianRamp>(std::get<MonoObject>(plan.elements.at(0).content).initial);
+        check(plan.sample_count == 1 && ramp.begin_sample == 3 && ramp.end_sample == 3 &&
+                  ramp.begin_fraction.numerator == 1 && ramp.begin_fraction.denominator == 2 &&
+                  ramp.end_fraction.numerator == 1 && ramp.end_fraction.denominator == 2 &&
+                  ramp.first.x == 1 && ramp.first.y == 1 && ramp.first.z == 0 && ramp.first.gain == 3 &&
+                  ramp.last.x == 1 && ramp.last.y == 1 && ramp.last.z == 0 && ramp.last.gain == 3,
+              "fractional coordinate jump uses the new state at both endpoints");
+    }
+}
 void cartesian() {
     // The cube corners convert to the 5.1 speaker directions, so this is the
     // Cartesian form of motion_and_gain ending on the left surround.
@@ -585,6 +618,7 @@ int main() {
         cartesian();
         extent();
         distance();
+        coordinate_jumps();
         frame_label_budget();
         gain_domain();
         frame_lifetime();
