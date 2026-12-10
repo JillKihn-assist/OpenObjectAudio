@@ -6,10 +6,12 @@
 // rate limits and per-block positions.
 #include "fixtures/iamf_stream.hpp"
 #include "ooa/oar_renderer.hpp"
+#include "../src/iamf_curve.hpp"
 
 #include <cmath>
 #include <complex>
 #include <iostream>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 #include <span>
@@ -310,6 +312,70 @@ void test_gains_apply_once() {
         }
 }
 
+void test_curve_sample_distances() {
+    using detail::iamf_bezier_fraction;
+    using detail::iamf_linear_fraction;
+    constexpr auto first = std::numeric_limits<std::int64_t>::min();
+    constexpr auto last = std::numeric_limits<std::int64_t>::max();
+    CHECK(iamf_linear_fraction(first, last, 0) == 0.5);
+    CHECK(iamf_bezier_fraction(first, 0, last, 0) == 0.5);
+    // The final sample still has a measurable phase difference when the time
+    // curve flattens at its end: a = 1 - sqrt((end - n) / (end - begin)).
+    CHECK(iamf_bezier_fraction(first, last, last, last - 1) == 1.0 - 0x1p-32);
+
+    for (const auto begin : {first, std::int64_t{-4}, last - 8}) {
+        const auto end = begin + 8;
+        CHECK(iamf_linear_fraction(begin, end, begin + 2) == 0.25);
+        // At parameter 1/2, the quadratic time curve travels exactly 3 samples.
+        CHECK(iamf_bezier_fraction(begin, begin + 2, end, begin + 3) == 0.5);
+        CHECK(iamf_linear_fraction(begin, end, begin) == 0.0);
+        CHECK(iamf_bezier_fraction(begin, begin + 2, end, end) == 1.0);
+    }
+}
+
+void test_gain_interpolation_on_full_sample_clock() {
+    constexpr auto first = std::numeric_limits<std::int64_t>::min();
+    constexpr auto last = std::numeric_limits<std::int64_t>::max();
+    auto frames = still(30, 0, std::vector<float>(block, 0.5f), 1, -6);
+    const auto reference = render(*renderer(OarTarget::surround_5_1), frames);
+    auto& gain = frames.front().elements.front().mix_gain.subblocks.front();
+    gain.begin_sample = gain.block_start_sample = first;
+    gain.end_sample = last;
+    gain.duration_ticks = std::numeric_limits<std::uint64_t>::max();
+    for (const auto animation : {IamfAnimation::step, IamfAnimation::linear, IamfAnimation::bezier}) {
+        gain.animation = animation;
+        gain.values[0][0] = {animation == IamfAnimation::step ? -6.0 : -12.0, 0, -6, 0.5, 0};
+        const auto actual = render(*renderer(OarTarget::surround_5_1), frames);
+        for (std::size_t c = 0; c < reference.size(); ++c)
+            for (std::size_t n = 0; n < block; ++n)
+                CHECK(std::abs(actual[c][n] - reference[c][n]) < 1e-6);
+    }
+}
+
+void test_bezier_position_clips_the_final_update_unit() {
+    const auto render_at = [](std::int64_t first) {
+        auto frames = still(30, 0, std::vector<float>(block, 0.5f));
+        auto& f = frames.front();
+        f.info.start_sample = first;
+        auto& element = f.elements.front();
+        element.mix_gain.subblocks.front() = subblock(first, block, IamfAnimation::step, {0, 0, 0});
+        element.position->type = IamfParameterType::cartesian;
+        auto position = subblock(first, block, IamfAnimation::bezier, {0, 1, 0});
+        position.values[0][0] = {0, 0.5, 0.125, 0.5, first + block / 2};
+        element.position->subblocks.front() = position;
+        OarDiagnostic d;
+        auto info = object_info();
+        auto r = OarRenderer::create({OarTarget::stereo, rate, block, 7}, std::span(&info, 1), d);
+        CHECK(r && d.status == OarStatus::ok);
+        return render(*r, frames);
+    };
+
+    // 480 samples leave a partial position update when the unit is 7 samples.
+    const auto reference = render_at(0);
+    CHECK(energy(reference.front()) + energy(reference.back()) > 0.1);
+    CHECK(render_at(std::numeric_limits<std::int64_t>::max() - block) == reference);
+}
+
 // An element's gain offset gets a gain ID of its own, also when the element's
 // mix gain uses the ID an offset would otherwise take.
 void test_gain_offset_takes_a_free_parameter_id() {
@@ -594,6 +660,9 @@ int main() {
         test_moving_source_takes_the_great_circle();
         test_9_1_6_identity_symmetry_and_height();
         test_gains_apply_once();
+        test_curve_sample_distances();
+        test_gain_interpolation_on_full_sample_clock();
+        test_bezier_position_clips_the_final_update_unit();
         test_gain_offset_takes_a_free_parameter_id();
         test_output_gains_follow_their_sub_mix();
         test_refused_frame_leaves_no_trace();

@@ -40,6 +40,13 @@ int main(int argc, char** argv) {
         plain.edits = {{1840, 0}};
         plain.roll = -1;
         write(dir / "plain.mp4", mp4::write(sequence, plain));
+        plain.iacb_versions = {2, 2};
+        auto unsupported = mp4::write(sequence, plain);
+        write(dir / "unsupported.mp4", unsupported);
+        // A fragment without a track fragment header fails after parsing the movie.
+        mp4::append(unsupported, mp4::box("moof", mp4::box("traf", {})));
+        write(dir / "corrupt.mp4", unsupported);
+
         mp4::Options fragmented;
         fragmented.fragmented = true;
         fragmented.fragments = 2;

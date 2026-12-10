@@ -392,6 +392,52 @@ int main(int argc, char **argv) {
                                                         static_cast<std::streamsize>(bytes.size()));
         return 0;
     }
+    if (mode == "iamf-initial-entry") {
+        if (argc != 5) return 2;
+        const std::string_view container = argv[3], scenario = argv[4];
+        if (container != "mp4" && container != "fragmented") return 2;
+        using namespace iamf_fixture;
+        iamf_mp4_fixture::Sequence unused;
+        append(unused.descriptors, ia_sequence_header());
+        append(unused.descriptors, lpcm_codec_config(1, 441, 16, 44100));
+        append(unused.descriptors, channel_element(20, 1, {1}, 1, 1));
+        append(unused.descriptors, mix_presentation_obu(9, 44100, {{20, 31, 0, {}, {}}}, 32));
+
+        iamf_mp4_fixture::Options options{.fragmented = container == "fragmented"};
+        if (scenario == "samples" || scenario == "switch" || scenario == "empty") {
+            auto active = iamf_mp4_fixture::presentations();
+            if (scenario == "switch") {
+                options.then = {active, iamf_mp4_fixture::presentations(-6 * 256), active};
+                options.then_entry = {0, 0, 2};
+            } else {
+                if (scenario == "empty") {
+                    active.units.clear();
+                    active.durations.clear();
+                }
+                options.then.push_back(std::move(active));
+            }
+        } else if (scenario == "refused" || scenario == "invalid" || scenario == "no-presentation") {
+            auto active = iamf_mp4_fixture::bed_alone(1);
+            if (scenario == "invalid") {
+                // Preserve the OBU framing but corrupt the sequence's four-byte code.
+                active.descriptors[2] = '!';
+            } else {
+                active.descriptors = ia_sequence_header();
+                append(active.descriptors, lpcm_codec_config(1, 480));
+                append(active.descriptors, channel_element(20, 1, {1}, 1, 1));
+                if (scenario == "refused")
+                    append(active.descriptors, mix_presentation_obu(
+                        1, 48000, {{{20, 31, 0, {}, {}}}, {{20, 32, 0, {}, {}}}, {{20, 33, 0, {}, {}}}},
+                        {34, 35, 36}));
+            }
+            options.then.push_back(std::move(active));
+        } else {
+            return 2;
+        }
+        std::ofstream out(argv[2], std::ios::binary);
+        write_frame(out, iamf_mp4_fixture::write(unused, options));
+        return out ? 0 : 1;
+    }
     if (mode == "programme-scene") {
         if (argc != 4) return 2;
         std::ifstream source(argv[3], std::ios::binary);

@@ -1730,6 +1730,101 @@ class IamfFileTests(unittest.TestCase):
                                          "the render cannot go on"))
         self.assertFalse(output.exists())
 
+    def initial_entry_fixture(self, layout, scenario):
+        source = self.work / f"{layout}-{scenario}.mp4"
+        subprocess.run([fixture, "iamf-initial-entry", source, layout, scenario], check=True)
+        return source
+
+    def test_mp4_initial_catalogues_follow_the_first_sample(self):
+        raw, _ = self.render(1, "5.1.4")
+        for layout in ("mp4", "fragmented"):
+            source = self.initial_entry_fixture(layout, "samples")
+            with self.subTest(layout=layout, command="programmes"):
+                rows = self.lines(self.run_cli("programmes", source))
+                self.assertEqual([(r["presentation"], r["renderable"]) for r in rows], [(1, True), (2, True)])
+            with self.subTest(layout=layout, command="tracks"):
+                row, = self.lines(self.run_cli("tracks", source))
+                self.assertEqual((row["sample_rate"], row["codec_supported"], row["diagnostic"]), (48000, True, None))
+            for selection in ((), ("--presentation", 1)):
+                with self.subTest(layout=layout, command="inspect", selection=selection):
+                    rows = self.lines(self.run_cli("inspect", source, *selection))
+                    self.assertEqual((rows[0]["presentation"], rows[0]["presentation_selected"]), (1, bool(selection)))
+                    container = next(r for r in rows if r["type"] == "container")
+                    data = source.read_bytes()
+                    self.assertEqual((container["sample_entries"], container["descriptor_offset"]),
+                                     (2, data.index(b"\xf8\x06iamf")))
+                    self.assertEqual([r["sample_entry"] for r in rows if r["type"] == "configuration"], [1])
+                    units = [r for r in rows if r["type"] == "unit"]
+                    self.assertEqual([(r["container"]["sample"], r["container"]["sample_entry"]) for r in units],
+                                     [(i, 1) for i in range(4)])
+                    self.assertTrue(all(data[r["source_byte_offset"]] >> 3 == 3 for r in units))
+                with self.subTest(layout=layout, command="render", selection=selection):
+                    output = self.work / f"{layout}-{bool(selection)}.wav"
+                    self.run_cli("render", source, *selection, "--target", "5.1.4", "-o", output)
+                    self.assertEqual(wav_payload(output), wav_payload(raw))
+
+    def test_mp4_switches_entries_after_an_unused_first_entry(self):
+        for layout in ("mp4", "fragmented"):
+            with self.subTest(layout=layout):
+                source = self.initial_entry_fixture(layout, "switch")
+                output = self.work / f"{layout}-switch.wav"
+                self.run_cli("render", source, "--target", "5.1", "-o", output)
+                rows = self.rows(output)
+                self.assertEqual([r["sample_entry"] for r in rows if r["type"] == "configuration"], [1, 2, 1])
+                units = [r for r in rows if r["type"] == "unit"]
+                self.assertEqual([(r["container"]["sample"], r["container"]["sample_entry"], r["start_sample"])
+                                  for r in units],
+                                 [(4 * run + i, entry, 1840 * run + 480 * i)
+                                  for run, entry in enumerate((1, 2, 1)) for i in range(4)])
+                self.assertTrue(all(r["container"]["consistent"] for r in units))
+                right = self.planes(output, 6)[1]
+                self.assertEqual(len(right), 3 * 1840)
+                for run, gain in enumerate((1, 10 ** (-6 / 20), 1)):
+                    for n in range(1840):
+                        self.assertAlmostEqual(right[1840 * run + n], iamf_tone(2, n) * gain, delta=2e-5)
+
+    def test_mp4_initial_diagnostics_use_file_coordinates(self):
+        for layout in ("mp4", "fragmented"):
+            for scenario, status in (("refused", "unsupported"), ("invalid", "invalid_data"),
+                                     ("no-presentation", "invalid_data")):
+                with self.subTest(layout=layout, scenario=scenario):
+                    source = self.initial_entry_fixture(layout, scenario)
+                    data = source.read_bytes()
+                    header = b"\xf8\x06iamf"
+                    if scenario == "invalid":
+                        offset = data.index(b"\xf8\x06!amf")
+                        catalogue = self.run_cli("programmes", source, code=1)
+                        refusal = json.loads(catalogue.stderr.splitlines()[0])
+                        self.assertEqual((refusal["status"], refusal["byte_offset"]), (status, offset))
+                    elif scenario == "no-presentation":
+                        offset = data.rindex(b"mdat") + 4
+                        self.assertEqual(self.lines(self.run_cli("programmes", source)), [])
+                    else:
+                        offset = data.index(header, data.index(header) + len(header))
+                        row, = self.lines(self.run_cli("programmes", source))
+                        self.assertEqual((row["presentation"], row["renderable"]), (1, False))
+                    track, = self.lines(self.run_cli("tracks", source))
+                    self.assertFalse(track["codec_supported"])
+                    diagnostic = track["diagnostic"]
+                    self.assertEqual((diagnostic["status"], diagnostic["byte_offset"]), (status, offset))
+                    call = self.run_cli("inspect", source, code=1)
+                    refusal = json.loads(call.stderr.splitlines()[0])
+                    self.assertEqual((refusal["status"], refusal["byte_offset"]), (status, offset))
+
+    def test_mp4_empty_track_uses_first_table_entry(self):
+        for layout in ("mp4", "fragmented"):
+            with self.subTest(layout=layout):
+                source = self.initial_entry_fixture(layout, "empty")
+                programme, = self.lines(self.run_cli("programmes", source))
+                self.assertEqual((programme["presentation"], programme["renderable"]), (9, True))
+                track, = self.lines(self.run_cli("tracks", source))
+                self.assertEqual((track["sample_rate"], track["codec_supported"]), (44100, True))
+                report = self.work / f"{layout}-empty.jsonl"
+                self.run_cli("inspect", source, "-o", report, code=1)
+                output = self.work / f"{layout}-empty.wav"
+                self.run_cli("render", source, "--target", "2.0", "-o", output, code=1)
+                self.assertFalse(report.exists() or output.exists() or Path(f"{output}.jsonl").exists())
+
     def test_mp4_stream_selection(self):
         source = self.work / "leading.mp4"
         subprocess.run([fixture, "iamf-presentations", source, "leading"], check=True)
@@ -1830,7 +1925,7 @@ def wave_planes(path):
 
 
 class AdmFileTests(unittest.TestCase):
-    """ADM/BW64 files through libooa's ADM reader: catalogue, tracks, inspect and render."""
+    """ADM/BW64 directory, track bindings, programme inspection and rendering."""
 
     @classmethod
     def setUpClass(cls):
@@ -1903,6 +1998,51 @@ class AdmFileTests(unittest.TestCase):
                           for b in second["bindings"]],
                          [("APR_1001", "ATU_00000002", 0,
                            [{"id": "AO_1001", "occurrence": i, "alternative_value_set": None}]) for i in range(2)])
+
+    def test_unreadable_default_keeps_other_programmes_and_tracks(self):
+        path = self.work / "unreadable-default.wav"
+        bed, point = self.rows("programmes", path)
+        self.assertEqual([(r["id"], r["default"], r["readable"], r["readable_frames"]) for r in (bed, point)],
+                         [("APR_1002", False, True, 2), ("APR_1001", True, False, None)])
+        self.assertEqual((point["diagnostic"]["stage"], point["diagnostic"]["status_name"]),
+                         ("timeline", "unsupported"))
+        self.assertIsNotNone(point["diagnostic"]["xml_line"])
+        first, second, unreadable = self.rows("tracks", path)
+        binding, = first["bindings"]
+        self.assertEqual((first["track"], binding["programme"], binding["track_uid"], binding["chna_row"]),
+                         (1, "APR_1002", "ATU_00000001", 2))
+        self.assertEqual((second["track"], second["bindings"]), (2, []))
+        self.assertEqual((unreadable["type"], unreadable["programme"], unreadable["diagnostic"]),
+                         ("programme_unreadable", "APR_1001", point["diagnostic"]))
+        inspected = self.rows("inspect", path, "--programme", "APR_1002")
+        self.assertEqual((inspected[0]["programme"], inspected[-1]["samples"]), ("APR_1002", 2))
+
+    def test_catalogue_keeps_tracks_when_every_presentation_is_unreadable(self):
+        for fixture_name, ids in (("unreadable-programmes.wav", ["APR_1002", "APR_1001"]),
+                                  ("unreadable-root.wav", [None])):
+            with self.subTest(fixture=fixture_name):
+                path = self.work / fixture_name
+                programmes = self.rows("programmes", path)
+                self.assertEqual([(r["id"], r["default"], r["readable"]) for r in programmes],
+                                 [(identifier, i == len(ids) - 1, False) for i, identifier in enumerate(ids)])
+                self.assertTrue(all(r["diagnostic"]["status_name"] == "unsupported" for r in programmes))
+                first, second, *unreadable = self.rows("tracks", path)
+                self.assertEqual([(r["track"], r["sample_rate"], r["frames"], r["bindings"]) for r in (first, second)],
+                                 [(1, 48000, 4, []), (2, 48000, 4, [])])
+                self.assertEqual([(r["type"], r["programme"], r["diagnostic"]) for r in unreadable],
+                                 [("programme_unreadable", r["id"], r["diagnostic"]) for r in programmes])
+
+    def test_unreadable_default_render_leaves_no_output(self):
+        self.require_renderer()
+        path = self.work / "unreadable-default.wav"
+        output = self.work / "unreadable-render.wav"
+        refused = self.run_cli("render", path, "--target", "2.0", "-o", output, code=1)
+        diagnostic = self.diagnostic(refused)
+        self.assertEqual((diagnostic["operation"], diagnostic["stage"], diagnostic["status_name"]),
+                         ("adm_reader_open", "timeline", "unsupported"))
+        self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+        self.run_cli("render", path, "--programme", "APR_1002", "--target", "2.0", "-o", output)
+        self.assertEqual(wave_planes(output), [[0.25, 0.125], [0.0, 0.0]])
 
     def test_inspect_reports_lengths_paths_and_exact_motion_times(self):
         rows = self.rows("inspect", self.work / "programmes.wav")
@@ -2125,7 +2265,10 @@ class AdmFileTests(unittest.TestCase):
         self.assertGreater(diagnostic["xml_line"], 1)
         self.assertIsNotNone(diagnostic["xml_column"])
         self.assertFalse(diagnostic["message"] == "")
-        self.run_cli("programmes", broken, code=1)
+        for command in ("programmes", "tracks"):
+            catalogue_error = self.diagnostic(self.run_cli(command, broken, code=1))
+            self.assertEqual({k: v for k, v in catalogue_error.items() if k != "operation"},
+                             {k: v for k, v in diagnostic.items() if k != "operation"})
         if not self.renders:
             self.assertIn(b"scene renderer", self.run_cli("render", self.work / "height-bed.wav", "--target", "2.0",
                                                           "-o", output, code=1).stderr)
