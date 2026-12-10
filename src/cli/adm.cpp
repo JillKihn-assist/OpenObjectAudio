@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -77,6 +78,11 @@ ooa::AdmCatalogue read_catalogue(const fs::path &path) {
     } catch (const ooa::AdmReaderError &error) {
         ooa_adm_diagnostic diagnostic{};
         ooa::adm_detail::copy_diagnostic(diagnostic, error.diagnostic());
+        fail_adm(diagnostic, "adm_read_catalogue");
+    } catch (const std::bad_alloc &) {
+        ooa_adm_diagnostic diagnostic{};
+        diagnostic.status = OOA_OUT_OF_MEMORY;
+        diagnostic.stage = OOA_ADM_STAGE_READER;
         fail_adm(diagnostic, "adm_read_catalogue");
     }
 }
