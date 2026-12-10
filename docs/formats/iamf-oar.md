@@ -81,7 +81,7 @@ libiamf 解 LPCM 与 Opus，不获取 FLAC 与 fdk-aac。fdk-aac 的许可另附
 | 载体 | 原始 IAMF OBU 序列，任意分块输入；ISO 基础媒体文件中的 IAMF 轨（普通与分片，见 [MP4 中的 IAMF](#mp4-中的-iamf)） | 一条轨中的多个样本项、`stz2` 样本大小、速率不为 1 的 edit、其他容器（Matroska 等） |
 | 编码 | LPCM（`ipcm`）与 Opus（见 [Opus](#opus)），48 kHz | AAC-LC、FLAC 及其他采样率 |
 | 元素 | 对象元素（1 或 2 个对象）与单层声道元素；场景元素按 ACN 身份交付 PCM | 可伸缩多层声道元素（声明多层即拒绝）、场景元素到场景模型的绑定 |
-| 参数 | 对象位置（极坐标、笛卡尔）、mix gain、element gain offset，子块边界按 IAMF 7.5 节换算到样本 | demixing 与 recon gain 参数的应用、贝塞尔动画的渲染 |
+| 参数 | 对象位置（极坐标、笛卡尔）、mix gain、element gain offset，子块边界与贝塞尔控制点按 IAMF 7.5 节换算到样本；OAR 渲染 STEP、线性与贝塞尔动画 | demixing 与 recon gain 参数的应用 |
 | 呈现 | 按 ID 选择 mix presentation；缺省时取第一个；OAR 渲染至多两个 sub-mix，各用自己的输出 mix gain | 交互选择以外的偏好规则、两个以上的 sub-mix |
 
 适配器分别报告四个阶段：容器与 OBU 解析、基础解码、元素信号提取、参数与对象绑定。截断 OBU、非法大小与引用、超过上限的元素或声道数、缺失或冲突的 mix presentation、不支持的编码或 profile 都有确定的错误码与诊断，不越界、不静默降级。
@@ -126,7 +126,7 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 
 顺序与 liboar 的 `doc/loudspeaker_layout_channel_order.md` 一致，名义方位取 BS.2051 对应系统的标称值，LFE 不带位置。9.1.6 取 liboar 的 `ck_oar_layout_916`（BS.2051 系统 H 的子集），方向与 liboar 对象渲染器 `layout.c` 中这些声道的位置相同，上层仰角 30°。liboar 与 BS.2051 把 ±60° 一对称为前左／前右、±30° 一对称为前中左／前中右；本库按方向给角色：±60° 为 `wide_left`／`wide_right`，±30° 为 `front_left`／`front_right`，与 E-AC-3 的 Lw/Rw 和 L/R 含义一致。输出名称保留 liboar 的通道标签（`M+060` 等），WAVE 声道掩码不能表达这一顺序，身份记在 sidecar。
 
-- 对象元素按 OAR 对象输入（每元素 1 或 2 个对象）渲染。位置子块按适配器换算的样本区间裁到本帧，参数时钟可以与采样率不同；STEP 保持起值，线性动画在裁切点按原子块求值：极坐标方向沿最短大圆弧（与 liboar 在一段内的球面插值一致），距离与其他量线性。贝塞尔动画或子块未覆盖整帧时返回 `unsupported`。
+- 对象元素按 OAR 对象输入（每元素 1 或 2 个对象）渲染。位置子块按适配器换算的样本区间裁到本帧，参数时钟可以与采样率不同；STEP 保持起值，线性动画在裁切点按原子块求值：极坐标方向沿最短大圆弧（与 liboar 在一段内的球面插值一致），距离与其他量线性。贝塞尔动画（增益与笛卡尔位置；极坐标位置按 3.9.5 节只有 STEP 与线性）按 7.5.3 节由本库求值：采样时刻本身是经过起点、控制点与终点的二次贝塞尔，按样本求出参数后取值，控制点相对时间为 0 时按 3.9.1 节为线性、忽略控制值。liboar 只能从子块起点接受贝塞尔，且以自己的取整放置控制点，被帧边界截断的子块无法原样交给它，因此增益逐样本以 dB 数组交给 liboar，笛卡尔位置在 liboar 每个位置更新单元的起点（即它取位置的样本）求值，作为该单元的 STEP。子块未覆盖整帧时返回 `unsupported`。
 - 单层声道元素按 IAMF 布局代码 0–8 映射到 OAR 输入布局；场景元素按声道数映射到 0–4 阶。
 - 元素 mix gain（按子块，dB）与 element gain offset 各作为一项元素增益交给 liboar，各应用一次；gain offset 使用 presentation 中未被任何 mix gain 或位置参数占用的最高 ID。第 i 个 sub-mix 的输出 mix gain（`output_mix_gains[i]`）作用于该 sub-mix 的组；没有元素的 sub-mix 的增益被拒绝。liboar 至多接受两个 sub-mix。
 - 一帧先完成全部校验（元素、平面长度、增益与位置子块覆盖、对象数），再交给 liboar；被拒绝的帧不改变渲染器状态。liboar 在接收部分数据后出错时，渲染器拒绝后续调用直至 `reset()`。
@@ -134,6 +134,8 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 - 双耳渲染器只接受 32–16384 样本的块（超出时 liboar 会终止进程，因此在创建时拒绝），滤波器为 48 kHz，因此双耳目标只接受 48 kHz；扬声器目标不受这两项限制。
 - 扬声器输出无延迟、无尾部。双耳输出的 `delay_samples` 为 0（响应从输入样本处开始，HRIR 主峰约在其后 102 个样本），`tail_samples` 为滤波器长度减一：Direct 255，Ambient 与 Reverberant 8191；实测超过 10⁻⁴ 的响应分别在第 252、8173、8174 个样本内结束。`drain()` 送入静音块，交付最后一帧之后的 `tail_samples` 个样本。
 - 双耳配置取元素的 `binaural_filter_profile`。`headphones_rendering_mode` 为 0 的声道元素按 IAMF 规定渲染为立体声，不经双耳滤波器，也不计入尾部。
+
+宿主构造的 `IamfFrame` 使用有符号 64 位样本时钟。位置与增益的线性和贝塞尔求值先计算整数样本间距，短区间的时间分辨率与其绝对时刻无关。位置更新单元在帧末按剩余样本截断。
 
 `ooa.oar_renderer` 直接构造帧来验证渲染器，含 9.1.6 的 16 路名称、角色与顺序，各扬声器方向的脉冲以单位增益、正极性只落在对应输出，镜像方向逐路镜像，水平声源只在中层、仰角 30° 以上的声源只在上层，声像保持功率，+170°→−170° 经正后方、+30°→−30° 经中置、带仰角路径与独立计算的大圆弧参考逐样本对照，两个 sub-mix 只衰减第二组，被拒绝的帧之后与干净实例逐样本相同，与 mix gain 同 ID 的 gain offset 各应用一次，双耳块长与采样率限制，块内左→右→左与整块保持左侧的双耳输出相同；`ooa.iamf_oar_pipeline` 把自写 IAMF 流经适配器交给渲染器，并在构建了 libear 渲染器时与之对照；`ooa.installed_iamf` 在迁移后的安装目录中运行。结果见[验证记录](../VALIDATION.md#iamf-适配器与-oar-渲染)。
 

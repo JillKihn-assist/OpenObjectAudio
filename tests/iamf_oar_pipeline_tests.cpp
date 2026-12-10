@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Authored IAMF stream -> IamfReader -> OarRenderer, and the same scenes
 // rendered by OAR and, when built, by the library's libear renderer. Also
-// element and parameter ID 0, and a position step on a 32 kHz parameter clock.
+// element and parameter ID 0, a position step on a 32 kHz parameter clock,
+// and Bezier gains and Cartesian paths across units.
 #include "fixtures/iamf_stream.hpp"
 #include "ooa/oar_renderer.hpp"
 #ifdef OOA_TEST_EAR_RENDERER
 #include "ooa/renderer.hpp"
 #endif
 
+#include <array>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -138,6 +140,150 @@ void test_position_clock_steps_at_the_converted_sample() {
     }
 }
 
+// IAMF section 7.5.3 evaluated independently of the library: the sample time
+// of the curve is a quadratic Bezier through n0, nc and n2, inverted here by
+// bisection, and the value follows the same parameter.
+double bezier_at(double n0, double nc, double n2, double start, double control, double end, double n) {
+    double lo = 0, hi = 1;
+    for (int i = 0; i < 200; ++i) {
+        const double a = (lo + hi) / 2;
+        ((1 - a) * (1 - a) * n0 + 2 * a * (1 - a) * nc + a * a * n2 < n ? lo : hi) = a;
+    }
+    const double a = (lo + hi) / 2;
+    return (1 - a) * (1 - a) * start + 2 * a * (1 - a) * control + a * a * end;
+}
+
+// One mono object with a 16-bit Cartesian position on a 48 kHz parameter
+// clock and an element mix gain on the presentation's 32 kHz clock, over
+// four units of 480 samples. Each parameter is one block of four units sent
+// with the first, so its subblocks run across unit boundaries.
+Bytes curve_stream(const std::vector<GainSubblock>& gains, const std::vector<CartesianSubblock>& path) {
+    Bytes out;
+    append(out, ia_sequence_header());
+    append(out, lpcm_codec_config(1, frame));
+    append(out, object_element(10, 1, {0}));
+    MixElement object{10, 30, 0, 40, {}};
+    object.position_rate = 48000;
+    object.cartesian_width = 16;
+    object.default_cartesians = {{0, 32767, 0}};
+    append(out, mix_presentation_obu(100, 32000, {object}, 32));
+    for (unsigned u = 0; u < 4; ++u) {
+        if (u == 0) {
+            if (!gains.empty()) append(out, gain_block(30, gains));
+            append(out, cartesian_block(40, 16, path));
+        }
+        std::vector<std::int16_t> pcm(frame);
+        for (unsigned n = 0; n < frame; ++n) pcm[n] = tone(0, std::int64_t(u) * frame + n);
+        append(out, lpcm_frame(0, pcm));
+    }
+    return out;
+}
+
+// A Bezier mix gain and a Bezier Cartesian path cut by every unit boundary.
+// The reader places each control point at floor((t_start + round(t_duration
+// * k / 256)) * 48000 / rate) (IAMF section 7.5.3); the renderer applies the
+// gain of the curve at every sample and moves the object to the curve's
+// position at every position update, as a per-sample step path computed here
+// would. A control point at relative time 0 makes the curve linear.
+void test_bezier_gain_and_cartesian_path() {
+    const std::vector<CartesianSubblock> still{{1920, 0, {{0, 32767, 0}}}};
+    // Gain ticks [0, 150), [150, 850), [850, 1280) at 32 kHz: samples [0, 225), [225, 1275), [1275, 1920).
+    const std::vector<GainSubblock> gains{
+        {150, 0, 0}, {700, 2, -18 * 256, 0, 6 * 256, 64}, {430, 4, 0, -6 * 256, -30 * 256, 0}};
+    std::vector<IamfElementInfo> elements;
+    const auto frames = decode(curve_stream(gains, still), elements);
+    const auto flat = decode(curve_stream({}, still), elements);
+    CHECK(frames.size() == 4 && flat.size() == 4 && !frames[0].elements[0].position->subblocks.empty());
+    // Each frame carries the subblocks overlapping it.
+    const std::size_t overlapping[]{2, 1, 2, 1};
+    for (std::size_t u = 0; u < 4; ++u) CHECK(frames[u].elements[0].mix_gain.subblocks.size() == overlapping[u]);
+    const auto& bezier = frames[1].elements[0].mix_gain.subblocks[0];
+    CHECK(bezier.animation == IamfAnimation::bezier && bezier.begin_sample == 225 && bezier.end_sample == 1275 &&
+          bezier.values[0][0].control_sample == 487 && bezier.values[0][0].control == 6);
+    // INTER_BEZIER starts where the Bezier ended; relative time 0 ignores the control point.
+    const auto& last = frames[3].elements[0].mix_gain.subblocks[0];
+    CHECK(last.animation == IamfAnimation::bezier && last.begin_sample == 1275 && last.end_sample == 1920 &&
+          last.values[0][0].start == 0 && last.values[0][0].end == -6 && last.values[0][0].control_relative_time == 0 &&
+          last.values[0][0].control_sample == 1275);
+    auto gain_db = [](double n) {
+        if (n < 225) return 0.0;
+        if (n < 1275) return bezier_at(225, 487, 1275, -18, 6, 0, n);
+        return -6.0 * (n - 1275) / (1920 - 1275);
+    };
+    OarDiagnostic d;
+    auto r = OarRenderer::create({OarTarget::stereo, 48000, frame}, elements, d);
+    auto reference = OarRenderer::create({OarTarget::stereo, 48000, frame}, elements, d);
+    CHECK(r && reference);
+    const auto out = render_all(*r, frames), base = render_all(*reference, flat);
+    double largest = 0;
+    for (std::size_t c = 0; c < 2; ++c)
+        for (std::size_t n = 0; n < out[c].size(); ++n) {
+            const double expected = base[c][n] * std::pow(10.0, gain_db(double(n)) / 20);
+            largest = std::max(largest, std::abs(out[c][n] - expected));
+        }
+    CHECK(largest < 2e-6);
+
+    // Position ticks at 48 kHz: STEP to 300, INTER_BEZIER to 1500 with a
+    // control point and relative time per coordinate, INTER_LINEAR to 1920.
+    const std::vector<CartesianSubblock> path{
+        {300, 0, {{0, 32767, 0}}},
+        {1200, 4, {{32767, 0, 16000}}, {{32767, 32767, 0}}, {{128, 200, 1}}},
+        {420, 3, {{-20000, 20000, 0}}}};
+    const auto moving = decode(curve_stream({}, path), elements);
+    std::vector<IamfSubblock> p;
+    for (const auto& f : moving)
+        for (const auto& b : f.elements[0].position->subblocks)
+            if (p.empty() || b.begin_sample != p.back().begin_sample) p.push_back(b);
+    CHECK(moving[0].elements[0].position->type == IamfParameterType::cartesian && p.size() == 3);
+    CHECK(p[1].animation == IamfAnimation::bezier && p[1].begin_sample == 300 && p[1].end_sample == 1500);
+    // round(1200 * 128 / 256) = 600, round(1200 * 200 / 256) = 938, round(1200 / 256) = 5.
+    CHECK(p[1].values[0][0].control_sample == 900 && p[1].values[0][1].control_sample == 1238 &&
+          p[1].values[0][2].control_sample == 305);
+    CHECK(p[1].values[0][0].start == 0 && p[1].values[0][1].start == 1 && p[1].values[0][0].end == 1 &&
+          std::abs(p[1].values[0][2].end - 16000 / 32767.0) < 1e-7 && p[1].values[0][1].control == 1);
+    auto position = [&](double n) {
+        std::array<double, 3> xyz{};
+        for (int c = 0; c < 3; ++c) {
+            const auto& v = p[1].values[0][c];
+            const auto& w = p[2].values[0][c];
+            const double nc[]{900, 1238, 305};
+            xyz[c] = n < 300    ? p[0].values[0][c].start
+                     : n < 1500 ? bezier_at(300, nc[c], 1500, v.start, v.control, v.end, n)
+                                : w.start + (w.end - w.start) * (n - 1500) / 420;
+        }
+        return xyz;
+    };
+    for (std::uint32_t unit : {1u, 32u, 480u}) {
+        // The same frames with the path replaced by steps at each update's first sample.
+        auto stepped = moving;
+        for (auto& f : stepped) {
+            auto& subblocks = f.elements[0].position->subblocks;
+            subblocks.clear();
+            for (std::int64_t n = f.info.start_sample; n < f.info.start_sample + frame; n += unit) {
+                IamfSubblock s;
+                s.begin_sample = s.block_start_sample = n;
+                s.end_sample = n + unit;
+                s.duration_ticks = unit;
+                s.count = 1;
+                const auto xyz = position(double(n));
+                for (int c = 0; c < 3; ++c) s.values[0][c] = {xyz[c], xyz[c], 0, 0, n};
+                subblocks.push_back(s);
+            }
+        }
+        auto curved = OarRenderer::create({OarTarget::surround_5_1_4, 48000, frame, unit}, elements, d);
+        auto steps = OarRenderer::create({OarTarget::surround_5_1_4, 48000, frame, unit}, elements, d);
+        CHECK(curved && steps);
+        const auto a = render_all(*curved, moving), b = render_all(*steps, stepped);
+        double difference = 0, energy = 0;
+        for (std::size_t c = 0; c < a.size(); ++c)
+            for (std::size_t n = 0; n < a[c].size(); ++n) {
+                difference = std::max(difference, double(std::abs(a[c][n] - b[c][n])));
+                energy += double(a[c][n]) * a[c][n];
+            }
+        CHECK(difference < 1e-6 && energy > 1);
+    }
+}
+
 void test_stream_to_loudspeakers_and_ears() {
     std::vector<IamfElementInfo> elements;
     const auto frames = decode(stream({30, 30, -110, -110}), elements);
@@ -233,6 +379,7 @@ int main() {
         test_stream_to_loudspeakers_and_ears();
         test_zero_ids_render();
         test_position_clock_steps_at_the_converted_sample();
+        test_bezier_gain_and_cartesian_path();
 #ifdef OOA_TEST_EAR_RENDERER
         test_oar_against_libear();
 #endif

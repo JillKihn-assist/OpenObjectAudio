@@ -92,7 +92,7 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 
 **所有权**：`IamfFrame`（`ooa.scene.NativeFrame`）持有一个原生帧引用，直到 `release()`、离开 `with` 或被回收；OAR 渲染器只接受这种原生帧。`copy()`／`scene()` 返回 Python 自有的 `SceneFrame`（渲染前 PCM 与通用场景绑定），`native()` 返回 Python 自有的 `IamfNative`：所选 presentation、通用绑定结果、各元素（IAMF ID、类型、sub-mix、信号范围、扬声器布局、耳机渲染方式、增益偏移）、每个元素的 mix gain 与位置参数、每个 sub-mix 的输出增益，参数含 ID、时钟、类型、是否取默认值及子块（epoch 样本区间、参数时钟刻度、动画类型与各分量的起点、终点、控制点）。这些副本在帧释放、读取器关闭或渲染器销毁后仍然有效；释放后的原生帧再用会抛出 `ClosedError`。读取器关闭后，已交付的帧保有各自的引用。
 
-`OarRenderer(library, frame, target, position_unit_samples=0)` 从首帧取采样率、块长与 presentation，`channels` 给出输出顺序（名称与扬声器身份，双耳为 `left_ear`／`right_ear`），另有 `delay_samples`、`tail_samples` 与 `position_update_samples`。`process(frame)` 返回 Python 自有的 `RenderedBlock`（起始样本、帧内 `codec_valid` 与每声道一个 `array('f')`），`drain()` 交付一次待排尾部后返回 `None`，`reset(epoch)` 以同一 epoch 清空滤波历史供同一代帧重放。OAR 不接受的块（例如贝塞尔增益）抛出 `ooa.Error`，渲染器状态不变。
+`OarRenderer(library, frame, target, position_unit_samples=0)` 从首帧取采样率、块长与 presentation，`channels` 给出输出顺序（名称与扬声器身份，双耳为 `left_ear`／`right_ear`），另有 `delay_samples`、`tail_samples` 与 `position_update_samples`。`process(frame)` 返回 Python 自有的 `RenderedBlock`（起始样本、帧内 `codec_valid` 与每声道一个 `array('f')`），`drain()` 交付一次待排尾部后返回 `None`，`reset(epoch)` 以同一 epoch 清空滤波历史供同一代帧重放。OAR 不接受的块（例如增益子块未覆盖整帧）抛出 `ooa.Error`，渲染器状态不变。
 
 `ooa.iamf.catalogue(library, data, at_end=True)`（ABI 1.5）在解码前列出描述符：两个 profile、描述符字节数、编码配置（`codec_id`、本库能否解码、LPCM 采样率与位深）、音频元素与各 mix presentation（标签、sub-mix 的元素与布局，以及该 presentation 的读取器能否配置：`supported` 与不能时的 `support` 诊断）。字节停在描述符内部且 `at_end` 为假时返回 `None`。
 

@@ -4,6 +4,7 @@
 // with an explicit obu_size, and with an extension header where asked.
 #pragma once
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -175,6 +176,19 @@ inline void polar_bits(Bits& bits, const Polar& value) {
     bits.put(7, value.distance);
 }
 
+// Cartesian coordinates as coded: x right, y front, z up, normalized by 127
+// (8 bits) or 32767 (16 bits) (IAMF sections 3.7.3 and 3.9.6).
+struct Cartesian {
+    int x{}, y{}, z{};
+};
+
+inline void cartesian_bits(Bits& bits, unsigned width, const Cartesian& value) {
+    const auto mask = (1u << width) - 1;
+    bits.put(width, static_cast<std::uint32_t>(value.x) & mask);
+    bits.put(width, static_cast<std::uint32_t>(value.y) & mask);
+    bits.put(width, static_cast<std::uint32_t>(value.z) & mask);
+}
+
 struct MixElement {
     unsigned element_id{};
     unsigned mix_gain_id{};
@@ -184,6 +198,10 @@ struct MixElement {
     std::vector<Polar> default_positions;
     unsigned position_rate{}; // 0: the presentation's parameter rate
     std::optional<std::int16_t> gain_offset_q78;
+    // 8 or 16: a Cartesian position definition of that width with these
+    // defaults instead of the polar one.
+    unsigned cartesian_width{};
+    std::vector<Cartesian> default_cartesians;
 };
 
 inline void string(Bytes& out, std::string_view text) {
@@ -215,7 +233,15 @@ inline Bytes mix_presentation_obu(unsigned id, unsigned rate, const std::vector<
             Bytes extension;
             if (e.position_id || e.gain_offset_q78) {
                 leb128(extension, e.position_id ? 1 : 0); // num_parameters
-                if (e.position_id) {
+                if (e.position_id && e.cartesian_width) {
+                    // CART8 4, CART16 5, DUAL_CART8 7, DUAL_CART16 8.
+                    const unsigned single = e.cartesian_width == 8 ? 4 : 5;
+                    leb128(extension, e.default_cartesians.size() == 1 ? single : single + 3);
+                    parameter_definition(extension, *e.position_id, e.position_rate ? e.position_rate : rate);
+                    Bits bits;
+                    for (const auto& value : e.default_cartesians) cartesian_bits(bits, e.cartesian_width, value);
+                    append(extension, bits.bytes);
+                } else if (e.position_id) {
                     leb128(extension, e.default_positions.size() == 1 ? 3 : 6); // POLAR or DUAL_POLAR
                     parameter_definition(extension, *e.position_id, e.position_rate ? e.position_rate : rate);
                     Bits bits;
@@ -273,11 +299,26 @@ inline Bytes polar_block(unsigned id, const std::vector<PolarSubblock>& subblock
     return obu(parameter_block, p);
 }
 
+// Animation types (IAMF section 3.9.1): 0 STEP, 1 LINEAR, 2 BEZIER,
+// 3 INTER_LINEAR, 4 INTER_BEZIER. The INTER types start where the previous
+// subblock ended. control_time is control_point_relative_time in 1/256.
 struct GainSubblock {
     unsigned duration{};
-    unsigned animation{}; // 0 STEP, 1 LINEAR
-    std::int16_t start_q78{}, end_q78{};
+    unsigned animation{};
+    std::int16_t start_q78{}, end_q78{}, control_q78{};
+    unsigned control_time{};
 };
+
+// AnimatedParameterData of one value of the given width (section 3.9.1).
+inline void animated_bits(Bits& bits, unsigned animation, unsigned width, std::uint32_t start, std::uint32_t end,
+                          std::uint32_t control, unsigned control_time) {
+    if (animation <= 2) bits.put(width, start);
+    if (animation != 0) bits.put(width, end);
+    if (animation == 2 || animation == 4) {
+        bits.put(width, control);
+        bits.put(8, control_time);
+    }
+}
 
 inline Bytes gain_block(unsigned id, const std::vector<GainSubblock>& subblocks) {
     Bytes p;
@@ -291,8 +332,48 @@ inline Bytes gain_block(unsigned id, const std::vector<GainSubblock>& subblocks)
         leb128(p, s.duration);
         leb128(p, s.animation);
         Bits bits;
-        bits.put(16, static_cast<std::uint16_t>(s.start_q78));
-        if (s.animation == 1) bits.put(16, static_cast<std::uint16_t>(s.end_q78));
+        animated_bits(bits, s.animation, 16, static_cast<std::uint16_t>(s.start_q78), static_cast<std::uint16_t>(s.end_q78),
+                      static_cast<std::uint16_t>(s.control_q78), s.control_time);
+        append(p, bits.bytes);
+    }
+    return obu(parameter_block, p);
+}
+
+// One subblock of a Cartesian position parameter: STEP (values are the
+// starts), INTER_LINEAR or INTER_BEZIER (values are the ends; Bezier adds
+// a control point and relative time per coordinate).
+struct CartesianSubblock {
+    unsigned duration{};
+    unsigned animation{};
+    std::vector<Cartesian> values;
+    std::vector<Cartesian> controls;
+    std::vector<std::array<unsigned, 3>> control_times;
+};
+
+inline Bytes cartesian_block(unsigned id, unsigned width, const std::vector<CartesianSubblock>& subblocks) {
+    Bytes p;
+    leb128(p, id);
+    unsigned duration = 0;
+    for (const auto& s : subblocks) duration += s.duration;
+    leb128(p, duration);
+    leb128(p, 0);
+    leb128(p, subblocks.size());
+    const auto mask = (1u << width) - 1;
+    for (const auto& s : subblocks) {
+        leb128(p, s.duration);
+        leb128(p, s.animation);
+        Bits bits;
+        for (std::size_t k = 0; k < s.values.size(); ++k) {
+            const auto& v = s.values[k];
+            const Cartesian c = s.animation == 4 ? s.controls.at(k) : Cartesian{};
+            const std::array<unsigned, 3> t = s.animation == 4 ? s.control_times.at(k) : std::array<unsigned, 3>{};
+            const int values[3]{v.x, v.y, v.z}, controls[3]{c.x, c.y, c.z};
+            for (int axis = 0; axis < 3; ++axis) {
+                const auto value = static_cast<std::uint32_t>(values[axis]) & mask;
+                animated_bits(bits, s.animation, width, value, value, static_cast<std::uint32_t>(controls[axis]) & mask,
+                              t[axis]);
+            }
+        }
         append(p, bits.bytes);
     }
     return obu(parameter_block, p);

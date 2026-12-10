@@ -343,6 +343,7 @@ ooa_status OOA_CALL iamf_subblock(const ooa_frame* f, uint32_t scope, uint32_t o
         for (size_t c = 0; c < 3; ++c) {
             const auto& v = b.values[k][c];
             result.values[k][c] = {v.start, v.end, v.control, v.control_relative_time};
+            result.control_samples[k][c] = v.control_sample;
         }
     return output(out, result);
 #else
