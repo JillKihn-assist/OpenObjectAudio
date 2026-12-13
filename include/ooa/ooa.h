@@ -219,7 +219,9 @@ enum {
     OOA_STAGE_OAR_RENDER
 };
 enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, OOA_CAP_ISF, OOA_CAP_REALTIME,
-       OOA_CAP_IAMF_DECODE, OOA_CAP_OAR_RENDER, OOA_CAP_ADM_READ };
+       OOA_CAP_IAMF_DECODE, OOA_CAP_OAR_RENDER, OOA_CAP_ADM_READ, OOA_CAP_SCENE_BINAURAL };
+/* ABI 1.5 adds OOA_CAP_SCENE_BINAURAL: OOA_SCENE_PROFILE renders to
+   OOA_BINAURAL through liboar's binaural renderer. */
 /* For OOA_CAP_OAMD_RENDER, a known profile selects one algorithm. The query
    returns OOA_OK and supported=0 for unavailable IDs. Omitting the selection
    queries the default. Other features reject an explicit selection. */
@@ -686,6 +688,16 @@ typedef struct {
        diffuse object returns OOA_UNSUPPORTED. Targets other than the named
        layouts return OOA_UNSUPPORTED. */
     uint32_t decorrelation, decorrelation_reserved;
+    /* ABI 1.5, OOA_SCENE_PROFILE with layout OOA_BINAURAL: two outputs, the
+       left and the right ear, at 48 kHz (other rates return OOA_UNSUPPORTED).
+       The scene renders to the 9.1.6 virtual loudspeakers of liboar's
+       binaural renderer, which filters blocks of binaural_block_samples, 32
+       to 16384, or 256 for 0. Frames may have any length; collecting blocks
+       delays the output by the block length less one, part of delay_samples
+       in ooa_render_result. renderer_drain reports NEED_OUTPUT for the tail
+       that renderer_drain_audio delivers. renderer_speaker returns
+       OOA_UNSUPPORTED for an ear. Other layouts take 0. */
+    uint32_t binaural_block_samples, binaural_reserved;
 } ooa_render_config;
 enum { OOA_ADM_SCREEN_DEFAULT, OOA_ADM_SCREEN_GIVEN, OOA_ADM_SCREEN_NONE };
 /* Each channel needs (frame_capacity-1)*sample_stride+1 writable floats when

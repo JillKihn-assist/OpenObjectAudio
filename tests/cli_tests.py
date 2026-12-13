@@ -1937,6 +1937,7 @@ class AdmFileTests(unittest.TestCase):
         if not caps["features"]["adm_read"]:
             raise unittest.SkipTest("this libooa has no ADM reader")
         cls.renders = caps["features"]["scene_render"]
+        cls.binaural = caps["features"]["scene_binaural"]
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -2208,6 +2209,32 @@ class AdmFileTests(unittest.TestCase):
         self.assertTrue(all(v == 0 for plane in planes[1:] for v in plane))
         self.assertGreater(sum(v * v for v in planes[0]), 0.125)
 
+    def test_binaural_output_is_two_ears_with_the_renderer_tail(self):
+        output = self.work / "binaural.wav"
+        if not self.binaural:
+            refused = self.run_cli("render", self.work / "parents.wav", "--target", "binaural", "-o", output, code=1)
+            self.assertIn(b"configure with", refused.stderr)
+            self.assertFalse(output.exists())
+            return
+        # One object at +30 degrees; the diffuse programme adds the decorrelators' delay and tail.
+        for name, delay, tail in (("parents.wav", 255, 8191 + 255), ("diffuse.wav", 510, 8191 + 511 + 255)):
+            with self.subTest(name=name):
+                self.run_cli("render", self.work / name, "--target", "binaural", "-o", output, "--overwrite")
+                planes = wave_planes(output)
+                self.assertEqual([len(p) for p in planes], [4 + tail] * 2)
+                left, right = (sum(v * v for v in p) for p in planes)
+                self.assertGreater(right, 0)
+                self.assertGreater(left, 2 * right)
+                self.assertTrue(all(abs(v) < 1e-5 for p in planes for v in p[:255]))
+                rows = [json.loads(line) for line in Path(str(output) + ".jsonl").read_text().splitlines()]
+                segment, = [r for r in rows if r["type"] == "segment"]
+                self.assertEqual([s["name"] for s in segment["speakers"]], ["left_ear", "right_ear"])
+                self.assertEqual((segment["channels"], segment["wave_mask"], segment["target"]), (2, 0, "binaural"))
+                self.assertEqual(rows[0]["export_extent"], "readable_frames_then_renderer_tail")
+                self.assertEqual({r["render"]["delay_samples"] for r in rows if r["type"] == "frame"}, {delay})
+                end, = [r for r in rows if r["type"] == "tail"]
+                self.assertEqual((end["start_sample"], end["samples"], end["delay_samples"]), (4, tail, delay))
+
     def test_complementary_choice_and_alternative_values(self):
         rows = self.rows("inspect", self.work / "selection.wav", "--complementary", "AO_1002")
         self.assertEqual(rows[0]["complementary_groups"], [{"members": ["AO_1001", "AO_1002"], "selected": "AO_1002"}])
@@ -2275,11 +2302,9 @@ class AdmFileTests(unittest.TestCase):
             self.assertIn(b"scene renderer", self.run_cli("render", self.work / "height-bed.wav", "--target", "2.0",
                                                           "-o", output, code=1).stderr)
         self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
-        for args in (("--stream", 0), ("--presentation", 1), ("--base",), ("--native-profile", "ooa-room-v1"),
-                     ("--target", "binaural")):
+        for args in (("--stream", 0), ("--presentation", 1), ("--base",), ("--native-profile", "ooa-room-v1")):
             with self.subTest(args=args):
-                target = () if "--target" in args else ("--target", "2.0")
-                self.run_cli("render", self.work / "common-stereo.wav", *args, *target, "-o", output, code=2)
+                self.run_cli("render", self.work / "common-stereo.wav", *args, "--target", "2.0", "-o", output, code=2)
         self.run_cli("decode", self.work / "common-stereo.wav", "--base", "-o", output, code=2)
 
 

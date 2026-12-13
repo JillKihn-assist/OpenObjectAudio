@@ -759,6 +759,56 @@ class SceneTests(unittest.TestCase):
         with self.assertRaises(ooa.Error):
             ooa.render.create_native(self.library, replace(frame, elements=(bad,)))
 
+    def test_binaural_scene_rendering(self):
+        if not self.library.capabilities()["scene_binaural"]:
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.renderer("binaural", sample_rate=48000)
+            self.assertEqual(missing.exception.feature, "scene_binaural")
+            return
+        for arguments in ({"profile": "oamd"}, {"binaural_block_samples": 31}, {"binaural_block_samples": 16385}):
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                self.library.renderer("binaural", sample_rate=48000, **arguments)
+        with self.assertRaises(ValueError):
+            self.library.renderer("5.1", sample_rate=48000, binaural_block_samples=256)
+        with self.assertRaises(ooa.Error) as rate:
+            self.library.renderer("binaural", sample_rate=44100)
+        self.assertEqual(rate.exception.status_name, "unsupported")
+
+        # A first-order plane wave from the left: W and Y of one signal.
+        S = ooa.scene
+        signal = array.array("f", [((n * 7919 + 13) % 1009) / 1009 - 0.5 for n in range(1000)])
+        element = S.Element(7, "hoa", (11, 12), (), hoa_normalization="sn3d",
+                            hoa_components=(S.HoaComponent(0, 0), S.HoaComponent(1, -1)))
+
+        def render(cuts, **options):
+            planes = [array.array("f"), array.array("f")]
+            with self.library.renderer("binaural", sample_rate=48000, epoch=5, **options) as renderer:
+                self.assertEqual(renderer.speakers, ())
+                for begin, end in zip((0,) + cuts, cuts + (1000,)):
+                    part = signal[begin:end]
+                    block = renderer.process(S.SceneFrame(5, 48000, begin, end - begin, (None, None), (11, 12),
+                                                          (part, part), (element,)))
+                    self.assertEqual((block.start_sample, block.sample_count), (begin, end - begin))
+                    for plane, samples in zip(planes, block.planes):
+                        plane.extend(samples)
+                tail = renderer.drain()
+                self.assertEqual((tail.start_sample, tail.sample_count), (1000, renderer.tail_samples))
+                self.assertIsNone(renderer.drain())
+                for plane, samples in zip(planes, tail.planes):
+                    plane.extend(samples)
+                return (renderer.delay_samples, renderer.tail_samples), planes
+
+        sizes, planes = render(())
+        self.assertEqual(sizes, (255, 8191 + 255))
+        self.assertEqual(render((1, 700)), (sizes, planes))  # The division into frames changes nothing.
+        left, right = (sum(v * v for v in plane) for plane in planes)
+        self.assertGreater(left, 4 * right)
+        sizes, aligned = render((), binaural_block_samples=32)
+        self.assertEqual(sizes, (31, 8191 + 31))
+        for plane, other in zip(planes, aligned):
+            self.assertLess(max(abs(a - b) for a, b in zip(plane[255:], other[31:])), 1e-5)
+        self.assertEqual(render((), decorrelate=True)[0], (510, 8191 + 511 + 255))
+
     def test_python_pcm_rejects_invalid_planes_before_frame_create(self):
         frame = ooa.scene.SceneFrame(5, 48000, 0, 4, (None, None), (11, 12),
                                      (array.array("f", [0.5] * 4), array.array("f", [-0.25] * 4)))

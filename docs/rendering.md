@@ -4,7 +4,7 @@
 
 `speaker_layout.hpp` 提供扬声器身份、物理坐标、布局验证与声道重排。`scene_frame.hpp` 提供拥有型 PCM、元素/信号身份及原始 ramp。`renderer.hpp` 的可选 `EarRenderer` 在工作线程将已绑定场景渲染为目标布局的真实 PCM。接口属于内部 C++20 原型。
 
-直接声路径支持物理点对象、ADM polar 与 Cartesian 对象（含 width/height/depth 尺寸）的扬声器增益 ramp，以及 DirectSpeakers 的身份路由。输出拥有独立存储，保留目标顺序、媒体区间和 codec-valid 信息。算法延迟与尾部为零；开启去相关以渲染 ADM diffuse 时，延迟为 255、尾部为 511 个样本，见[下文](#adm-diffuse)。场景帧中的 HOA 元素（`HoaScene`）按 BS.2127 的 AllRAD 设计解码到扬声器，见[下文](#hoa)。OAMD 的原生位置、size、zone、snap 等工具由[原生房间 renderer](rendering-oamd.md)执行。
+直接声路径支持物理点对象、ADM polar 与 Cartesian 对象（含 width/height/depth 尺寸）的扬声器增益 ramp，以及 DirectSpeakers 的身份路由。输出拥有独立存储，保留目标顺序、媒体区间和 codec-valid 信息。算法延迟与尾部为零；开启去相关以渲染 ADM diffuse 时，延迟为 255、尾部为 511 个样本，见[下文](#adm-diffuse)。场景帧中的 HOA 元素（`HoaScene`）按 BS.2127 的 AllRAD 设计解码到扬声器，见[下文](#hoa)。同时构建 libear 与 liboar 时，同样的场景帧可渲染为双耳输出，见[下文](#双耳输出)。OAMD 的原生位置、size、zone、snap 等工具由[原生房间 renderer](rendering-oamd.md)执行。
 
 ## 坐标与身份
 
@@ -79,6 +79,18 @@ IAMF 对象的位置（`IamfPositionRamp`）与增益（`IamfGainTrack`）保留
 HOA 元素按 BS.2127（Python EAR 的 HOA 解码器设计）解码：球面上一组求积点 p 处的点源增益 G(p)（与对象使用同一点源摇移器，取 libear 对 p 处点对象给出的增益）乘以各分量 N3D 实球谐函数 Y(p)（BS.2076-2 第 9.1 节，不含 Condon–Shortley 相位）并按求积权重求和，得到解码矩阵 D = Σ w_p G(p) Y(p)ᵀ（F. Zotter 与 M. Frank 的 AllRAD）；再整体缩放，使球面上的平均输出功率 Σ w_p |D Y(p)|² 为 1；最后每列从 N3D 换算到元素的归一化（SN3D 乘 √(2n+1)，FuMa 按 BS.2076-2 第 9.2 节，只到 3 阶）。各分量信号先乘以元素的 IAMF 增益轨（与对象相同），再按矩阵混入扬声器，LFE 不接收 HOA。矩阵按元素的分量集合与归一化缓存，点源增益在首次遇到 HOA 元素时计算一次。只有能摇移对象的目标（`supports_objects()`）解码 HOA，其余返回 `unsupported_hoa`；`nfcRefDist` 与 screenRef 不在 HoaScene 中，不影响解码。
 
 求积点与 EAR 不同。EAR 用 Gräf 与 Potts 计算的 5200 点近似球面 100-设计（libear 与 Python EAR 都附带该数据文件，只注明取自作者主页，原页面没有写明使用条款，本库的 libear 构建因此不含它与 libear 的 HOA 组件）。这里的求积点由代码算出：sin(仰角) 上 51 个 Gauss–Legendre 节点乘以 102 个等间隔方位，共 5202 点、各带权重，对 101 次以内的球谐函数精确，与 100-设计的精度相当；不引入数据文件。对照参考为 Python EAR 5bb17b4：用 EAR 自己的点源摇移器、球谐函数与 AllRAD 公式在同一组求积点上计算 2.0、5.1、5.1.4、7.1.4、9.1.6 的三阶 SN3D 解码矩阵，渲染器与之相差不超过 2.5×10⁻⁸；与 EAR 用 5200 点设计得到的矩阵相差不超过 3.5×10⁻⁴（2.0 为 1.2×10⁻⁴，5.1 为 3.5×10⁻⁴，其余约 2.5×10⁻⁴–2.9×10⁻⁴），即两种求积点之差。
+
+### 双耳输出
+
+内部的 `SceneBinauralRenderer`（`src/renderers/scene_binaural.hpp`，C 接口为场景 profile 的 `OOA_BINAURAL` 布局）把任意场景帧渲染为左、右耳两路 PCM：场景先由 `EarRenderer` 渲染到一组虚拟扬声器，再由固定的 liboar 双耳渲染器（OBR）编码为三阶 Ambisonics 并与双耳滤波器卷积。上文对 ADM 尺寸、发散、区域排除、屏幕、diffuse 以及 HOA 与 IAMF 增益的处理因此全部适用，与扬声器目标相同。IAMF 帧仍可经 [OAR 渲染器](formats/iamf-oar.md#oar-渲染器)直接得到双耳输出。
+
+- 虚拟扬声器：OBR 9.1.6 布局的 15 个方向，即中层 0°、±30°、±60°、±90°、±135° 与仰角 45° 的上层 ±45°、±90°、±135°。位于这些方向的声源与 OBR 直接渲染同方向对象的结果相同，其间的声源是相邻虚拟扬声器之间的幻像。
+- LFE：OBR 的 9.1.6 布局把 LFE1 放在方位 45°、仰角 −30°，会偏向左耳；这里改为 OBR 其他布局使用的方位 0°、仰角 −30°，两耳相同。LFE2 并入 LFE。不施加 LFE 重放增益。
+- 声道床：角色在虚拟布局中的声道送到对应的虚拟扬声器。其余声道作为点声源渲染在自带的位置，没有位置时取角色的 BS.2051 名义方向：环绕 ±110°、后中 180°、顶前中（0°，45°）、顶中 ±90°（仰角 45°）、正顶 90°。两者都没有的声道返回 `missing_speaker`。ADM DirectSpeakers 按 BS.2127 的规则匹配标签或回退到点声源。
+- 滤波器：OBR 的 ambient 配置，48 kHz、8192 个样本，来源与许可见[双耳数据](formats/iamf-oar.md#双耳数据)。其他采样率在创建时被拒绝。限幅器保持关闭，输出是线性渲染结果。
+- 块、延迟与尾部：OBR 按固定长度的块（32–16384，默认 256）卷积，而场景帧可以是任意长度（ADM 读取器在场景边界交付较短的帧）。渲染器攒满一块再卷积，输出因此固定晚 `block_samples − 1` 个样本，任意分帧的输出逐样本相同。`delay_samples()` 报告这一延迟（开启去相关时另加 255）；`tail_samples()` 为 8191 加上该延迟（去相关时另加 511），由 `flush()` 交付。滤波器自身的主峰约在输入样本之后 104 个样本（2.2 ms），不计入报告的延迟。块越短，计算量越大：本机（Windows 11 虚拟机，Release）渲染一个对象的用时为 32 样本块 0.49、64 为 0.23、128 为 0.12、256 为 0.07、512 及以上约 0.05 倍实时。
+- codec-valid 区间之外的样本先置零，避免滤波器把编码填充扩散到有效样本。
+- 被拒绝的帧不改变渲染器。liboar 失败或滤波输出溢出之后，帧返回 `backend_failure`，直到 `reset()`；`reset()` 之后与新实例相同。
 
 ## 布局预设
 

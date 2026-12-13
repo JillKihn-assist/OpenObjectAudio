@@ -1480,6 +1480,117 @@ static void test_hoa(void) {
     CHECK(api.frame_create(&object.frame, &refused) == OOA_INVALID_ARGUMENT && !refused);
 }
 
+/* The scene profile renders to two ears where liboar is built in: an object to
+   the left is louder in the left ear, frames of any length pass, and the delay
+   and the tail are reported and delivered like the decorrelating renderer's. */
+static void test_binaural(void) {
+    enum { total = 1000, first = 700, tail = 8191 + 255 };
+    ooa_render_config config = INIT(ooa_render_config);
+    config.profile = OOA_SCENE_PROFILE;
+    config.sample_rate = 48000;
+    config.epoch = 3;
+    config.layout = OOA_BINAURAL;
+    ooa_renderer* renderer = NULL;
+    if (!supported(OOA_CAP_SCENE_BINAURAL)) {
+        CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
+        return;
+    }
+    /* Refused configurations. */
+    config.sample_rate = 44100;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
+    config.sample_rate = 48000;
+    config.binaural_block_samples = 31;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_INVALID_ARGUMENT && !renderer);
+    config.binaural_block_samples = 16385;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_INVALID_ARGUMENT && !renderer);
+    config.binaural_block_samples = 0;
+    config.binaural_reserved = 1;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_INVALID_ARGUMENT && !renderer);
+    config.binaural_reserved = 0;
+    config.binaural_block_samples = 256;
+    config.layout = OOA_STEREO;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_INVALID_ARGUMENT && !renderer);
+    config.layout = OOA_BINAURAL;
+    config.profile = OOA_OAMD_PROFILE;
+    CHECK(api.renderer_create(&config, &renderer) != OOA_OK && !renderer);
+    config.profile = OOA_SCENE_PROFILE;
+    config.binaural_block_samples = 32;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+    api.renderer_destroy(renderer);
+    /* A configuration that ends before the block length takes 256. */
+    config.struct_size = (uint32_t)offsetof(ooa_render_config, binaural_block_samples);
+    CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+
+    ooa_speaker_view ear = INIT(ooa_speaker_view);
+    CHECK(api.renderer_speaker(renderer, 0, &ear) == OOA_UNSUPPORTED &&
+          api.renderer_speaker(renderer, 1, &ear) == OOA_UNSUPPORTED &&
+          api.renderer_speaker(renderer, 2, &ear) == OOA_INVALID_ARGUMENT);
+
+    float* signal = malloc(sizeof(float) * total);
+    float* out = malloc(sizeof(float) * 2 * (total + tail));
+    CHECK(signal && out);
+    uint32_t seed = 1;
+    for (int n = 0; n < total; ++n) {
+        seed = seed * 1664525u + 1013904223u;
+        signal[n] = (float)(seed >> 8) / (float)(1u << 24) - 0.5f;
+    }
+    ooa_motion motion = INIT(ooa_motion);
+    motion.kind = OOA_ADM_POLAR;
+    motion.first = motion.last = (ooa_endpoint){{90, 0, 1}, 1};
+    ooa_element_desc element = INIT(ooa_element_desc);
+    element.kind = OOA_OBJECT;
+    element.element_id = 1;
+    element.signal_ids = ids;
+    element.signal_count = 1;
+    element.motions = (ooa_array){&motion, 1, sizeof(motion)};
+    for (int pass = 0; pass < 2; ++pass) { /* The second after a reset. */
+        ooa_render_result result = INIT(ooa_render_result);
+        uint32_t at = 0;
+        while (at < total) {
+            const uint32_t count = at ? total - first : first;
+            ooa_plane_desc plane = {sizeof(plane), ids[0], signal + at, 1};
+            ooa_frame_desc desc = INIT(ooa_frame_desc);
+            desc.epoch = 3 + (uint64_t)pass;
+            desc.sample_rate = 48000;
+            desc.sample_count = count;
+            desc.start_sample = at;
+            desc.planes = (ooa_array){&plane, 1, sizeof(plane)};
+            desc.elements = (ooa_array){&element, 1, sizeof(element)};
+            ooa_frame* frame = NULL;
+            CHECK(api.frame_create(&desc, &frame) == OOA_OK);
+            float* planes[2] = {out + at, out + total + tail + at};
+            const ooa_audio_buffer one = {sizeof(one), 1, count, planes, NULL};
+            CHECK(api.renderer_process(renderer, frame, &one, &result) == OOA_INVALID_ARGUMENT);
+            const ooa_audio_buffer buffer = {sizeof(buffer), 2, count, planes, NULL};
+            CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK && result.output_frames == count &&
+                  result.start_sample == at && result.delay_samples == 255);
+            api.frame_release(frame);
+            at += count;
+        }
+        CHECK(api.renderer_drain(renderer, &result) == OOA_NEED_OUTPUT && result.required_frames == tail &&
+              result.delay_samples == 255);
+        float* planes[2] = {out + total, out + total + tail + total};
+        const ooa_audio_buffer buffer = {sizeof(buffer), 2, tail, planes, NULL};
+        CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_OK && result.output_frames == tail &&
+              result.filter_tail == 1 && result.start_sample == total);
+        CHECK(api.renderer_drain(renderer, &result) == OOA_END);
+        double energy[2] = {0, 0};
+        for (int c = 0; c < 2; ++c) {
+            const float* samples_out = out + (size_t)c * (total + tail);
+            for (int n = 0; n < 255; ++n) CHECK(fabs(samples_out[n]) < 1e-5);
+            for (int n = 0; n < total + tail; ++n) {
+                CHECK(isfinite(samples_out[n]));
+                energy[c] += (double)samples_out[n] * samples_out[n];
+            }
+        }
+        CHECK(energy[1] > 0 && energy[0] > 4 * energy[1]);
+        CHECK(api.renderer_reset(renderer, 4) == OOA_OK);
+    }
+    free(out);
+    free(signal);
+    api.renderer_destroy(renderer);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc <= 2);
     CHECK(ooa_get_api(OOA_ABI_MAJOR, 5, sizeof(api), &api) == OOA_OK);
@@ -1496,6 +1607,7 @@ int main(int argc, char** argv) {
     test_iamf_motion();
     test_iamf_motion_on_sample_clock_limits();
     test_hoa();
+    test_binaural();
     test_decorrelation_overflow();
     test_decorrelation_tail_diagnostic();
     if (argc == 2 && supported(OOA_CAP_ADM_READ) && supported(OOA_CAP_SCENE_RENDER)) {

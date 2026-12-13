@@ -72,7 +72,8 @@ void usage() {
                  "A WAVE, RF64 or BW64 file with ADM metadata (an axml, bxml, sxml or chna chunk) is read by the\n"
                  "ADM reader: programmes lists its audioProgrammes, tracks its PCM tracks with their CHNA rows and\n"
                  "TrackUIDs, and --programme APR_ID selects an audioProgramme (default: the lowest numeric ID).\n"
-                 "--complementary AO_ID presents that audioObject instead of its complementary group's default.\n";
+                 "--complementary AO_ID presents that audioObject instead of its complementary group's default.\n"
+                 "An ADM file renders to every LAYOUT of the list above, binaural at 48 kHz.\n";
 }
 Options parse(int argc, char **argv) {
     Options o;
@@ -264,8 +265,8 @@ void programmes(const Options &options) {
 void capabilities(const ooa_api_v1 &api) {
     // ooa_capability_query features in enum order.
     static const char *names[] = {"decode", "joc",         "scene_render", "oamd_render", "isf",
-                                  "realtime", "iamf_decode", "oar_render",  "adm_read"};
-    static_assert(std::size(names) == OOA_CAP_ADM_READ + 1);
+                                  "realtime", "iamf_decode", "oar_render",  "adm_read",    "scene_binaural"};
+    static_assert(std::size(names) == OOA_CAP_SCENE_BINAURAL + 1);
     object features;
     value native_profile;
     std::string version;
@@ -701,7 +702,6 @@ int run_adm(const Options &options) {
     if (options.stream) throw po::error("an ADM file has no container streams to select; use --programme for ADM");
     if (options.command == "decode") throw po::error("decode applies to E-AC-3; render or inspect an ADM file");
     if (options.base || options.native_profile) throw po::error("--base and --native-profile apply to E-AC-3 input");
-    if (options.target == "binaural") throw po::error("binaural rendering applies to IAMF input");
 #ifdef OOA_CLI_ADM
     ooa_api_v1 api{};
     require(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
@@ -709,6 +709,9 @@ int run_adm(const Options &options) {
         throw std::runtime_error("this libooa has no ADM reader (configure with OOA_ADM_PREFIX and OOA_BW64_PREFIX)");
     if (options.command == "render" && !supports(api, OOA_CAP_SCENE_RENDER))
         throw std::runtime_error("this libooa has no scene renderer for ADM content (configure with OOA_LIBEAR_PREFIX)");
+    if (options.target == "binaural" && !supports(api, OOA_CAP_SCENE_BINAURAL))
+        throw std::runtime_error("this libooa renders no ADM content binaurally (configure with OOA_OAR_PREFIX and "
+                                 "OOA_IAMF_PREFIX)");
     const AdmRequest request{options.command, options.input, options.output, options.target, options.programme_text,
                              options.overwrite, options.complementary};
     if (options.command == "tracks")
@@ -737,7 +740,7 @@ int main(int argc, char **argv) {
         if (!options.complementary.empty()) throw po::error("--complementary applies to ADM input");
         eac3_programme(options);
         if (options.presentation) throw po::error("--presentation selects a mix presentation of an IAMF file");
-        if (options.target == "binaural") throw po::error("binaural rendering applies to IAMF input");
+        if (options.target == "binaural") throw po::error("binaural rendering applies to IAMF and ADM input");
         if (options.command == "tracks") {
             tracks(options.input);
             return 0;

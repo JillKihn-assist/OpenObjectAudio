@@ -32,8 +32,8 @@ STAGES = ["input", "framing", "base", "carrier", "joc", "oamd", "reconstruction"
           "iamf_binding", "oar_render"]
 # ooa_capability_query features in enum order, with the ABI minor that added each.
 FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "iamf_decode", "oar_render",
-            "adm_read"]
-FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4}
+            "adm_read", "scene_binaural"]
+FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5}
 OAMD_RENDER = FEATURES.index("oamd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
 NATIVE_RENDER_PROFILES = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3}
@@ -394,12 +394,12 @@ class Library:
 
     def renderer(self, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: str | None = None, cold_start_first_target: bool = False, screen="default",
-                 decorrelate: bool = False):
+                 decorrelate: bool = False, binaural_block_samples: int | None = None):
         """A scene or native OAMD renderer for a named layout. See ooa.render.Renderer."""
         from .render import Renderer
         return Renderer(self, layout, sample_rate=sample_rate, epoch=epoch, profile=profile,
                         native_profile=native_profile, cold_start_first_target=cold_start_first_target,
-                        screen=screen, decorrelate=decorrelate)
+                        screen=screen, decorrelate=decorrelate, binaural_block_samples=binaural_block_samples)
 
     def iamf_reader(self, *, presentation: int | None = None, epoch: int = 0, start_sample: int = 0):
         """A reader of raw IAMF bytes (ABI 1.3). See ooa.iamf.IamfReader."""

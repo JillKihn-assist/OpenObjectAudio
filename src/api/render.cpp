@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.hpp"
 #include <ooa/oamd_renderer.hpp>
+#ifdef OOA_HAVE_SCENE_BINAURAL
+#include "../renderers/scene_binaural.hpp"
+#endif
 #ifdef OOA_ISF_HEADER
 #include OOA_ISF_HEADER
 #endif
@@ -18,6 +21,9 @@ struct ooa_renderer {
 #endif
 #ifdef OOA_HAVE_RENDERER
     std::unique_ptr<ooa::EarRenderer> scene;
+#endif
+#ifdef OOA_HAVE_SCENE_BINAURAL
+    std::unique_ptr<ooa::SceneBinauralRenderer> binaural;
 #endif
 #ifdef OOA_HAVE_OAMD_RENDERER
     std::unique_ptr<ooa::OamdRenderer> native;
@@ -72,6 +78,7 @@ ooa_status map(RenderError e) {
     case RenderError::none:
         return OOA_OK;
     case RenderError::invalid_layout:
+    case RenderError::invalid_block_length:
     case RenderError::invalid_screen:
     case RenderError::invalid_sample_rate:
     case RenderError::sample_rate_mismatch:
@@ -163,6 +170,32 @@ void copy_audio(const std::vector<std::vector<float>>& planes, const ooa_audio_b
             for (size_t i = 0; i < pcm.size(); ++i)
                 b.planes[ch][i * stride] = pcm[i];
     }
+}
+// Calls f with the scene profile's renderer, for loudspeakers or the ears;
+// false when the renderer has neither.
+template <class F> bool visit_scene(ooa_renderer& r, F&& f) {
+#ifdef OOA_HAVE_RENDERER
+    if (r.scene) {
+        f(*r.scene);
+        return true;
+    }
+#endif
+#ifdef OOA_HAVE_SCENE_BINAURAL
+    if (r.binaural) {
+        f(*r.binaural);
+        return true;
+    }
+#endif
+    (void)r;
+    (void)f;
+    return false;
+}
+// Output channels: the target's speakers, or the two ears.
+size_t output_channels(const ooa_renderer& r) {
+#ifdef OOA_HAVE_SCENE_BINAURAL
+    if (r.binaural) return 2;
+#endif
+    return r.layout.size();
 }
 } // namespace
 
@@ -334,27 +367,33 @@ ooa_status OOA_CALL renderer_drain_audio(ooa_renderer* r, const ooa_audio_buffer
         return oar_audio(*r, nullptr, buffer, out);
     }
 #endif
-#ifdef OOA_HAVE_RENDERER
-    // The decorrelating scene renderer's tail follows its last frame.
-    if (r && r->scene && !r->failed && !r->drained && r->scene->pending_tail_samples()) {
+    // The scene renderer's tail follows its last frame: the decorrelators' of
+    // the loudspeaker renderer, or the binaural filters'.
+    std::optional<ooa_status> tail;
+    if (r && !r->failed && !r->drained) visit_scene(*r, [&](auto& scene) {
+        if (!scene.pending_tail_samples()) return;
         auto result = render_result(r);
         auto s = output(out, result);
-        if (s != OOA_OK) return s;
-        result.required_frames = r->scene->pending_tail_samples();
-        result.delay_samples = r->scene->delay_samples();
+        if (s != OOA_OK) {
+            tail = s;
+            return;
+        }
+        result.required_frames = scene.pending_tail_samples();
+        result.delay_samples = scene.delay_samples();
         result.epoch = r->epoch;
         ooa_audio_buffer b{};
-        s = audio_destination(buffer, r->layout.size(), result.required_frames, b);
+        s = audio_destination(buffer, output_channels(*r), result.required_frames, b);
         if (s != OOA_OK) {
             if (s == OOA_BUFFER_TOO_SMALL) output(out, result);
-            return s;
+            tail = s;
+            return;
         }
         ooa_diagnostic diagnostic{};
         diagnostic.stage = OOA_STAGE_SCENE_RENDER;
         diagnostic.epoch = r->epoch;
         diagnostic.message = "Renderer could not flush the scene tail";
         s = guarded([&]() -> ooa_status {
-            auto v = r->scene->flush();
+            auto v = scene.flush();
             diagnostic.detail = int32_t(v.error);
             if (!v.audio) {
                 if (v.error == RenderError::numeric_overflow)
@@ -376,14 +415,39 @@ ooa_status OOA_CALL renderer_drain_audio(ooa_renderer* r, const ooa_audio_buffer
             diagnostic.message = "Scene renderer tail allocation failed";
         r->diagnostic = diagnostic;
         r->failed = s == OOA_DEPENDENCY_ERROR || s == OOA_OUT_OF_MEMORY;
-        if (s != OOA_OK) return s;
+        if (s != OOA_OK) {
+            tail = s;
+            return;
+        }
         r->drained = true;
-        return output(out, result);
-    }
-#endif
+        tail = output(out, result);
+    });
+    if (tail) return *tail;
     return renderer_drain(r, out);
 }
 
+#ifdef OOA_HAVE_RENDERER
+namespace {
+// The scene profile's reproduction screen and decorrelation.
+ooa_status scene_options(const ooa_render_config& c, EarRendererOptions& options) {
+    if (c.adm_screen_mode > OOA_ADM_SCREEN_NONE || c.adm_screen_reserved ||
+        (c.adm_screen != nullptr) != (c.adm_screen_mode == OOA_ADM_SCREEN_GIVEN))
+        return OOA_INVALID_ARGUMENT;
+    if (c.adm_screen_mode == OOA_ADM_SCREEN_NONE)
+        options.screen.reset();
+    if (c.decorrelation > 1 || c.decorrelation_reserved)
+        return OOA_INVALID_ARGUMENT;
+    options.decorrelate = c.decorrelation == 1;
+    if (c.adm_screen_mode == OOA_ADM_SCREEN_GIVEN) {
+        AdmScreen screen;
+        if (auto st = adm_screen(c.adm_screen, screen); st != OOA_OK)
+            return st;
+        options.screen = screen;
+    }
+    return OOA_OK;
+}
+} // namespace
+#endif
 ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer** out) noexcept {
     if (!out)
         return OOA_INVALID_ARGUMENT;
@@ -405,6 +469,34 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
         auto r = std::make_unique<ooa_renderer>();
         r->epoch = c.epoch;
         r->profile = c.profile;
+        const bool binaural = c.profile == OOA_SCENE_PROFILE && c.layout == OOA_BINAURAL;
+        if (c.binaural_reserved || (c.binaural_block_samples && !binaural))
+            return OOA_INVALID_ARGUMENT;
+        if (binaural) {
+#ifdef OOA_HAVE_SCENE_BINAURAL
+            if (c.speakers.count)
+                return OOA_INVALID_ARGUMENT;
+            if (c.screen_known || c.cold_start_first_target || c.sample_rate != 48000)
+                return OOA_UNSUPPORTED;
+            EarRendererOptions options;
+            if (auto st = scene_options(c, options); st != OOA_OK)
+                return st;
+            SceneBinauralConfig config;
+            config.sample_rate = c.sample_rate;
+            if (c.binaural_block_samples)
+                config.block_samples = c.binaural_block_samples;
+            config.epoch = c.epoch;
+            config.options = options;
+            auto setup = SceneBinauralRenderer::create(config);
+            if (!setup.renderer)
+                return map(setup.error);
+            r->binaural = std::move(setup.renderer);
+            *out = r.release();
+            return OOA_OK;
+#else
+            return OOA_UNSUPPORTED;
+#endif
+        }
         s = target(c, r->layout);
         if (s != OOA_OK)
             return s;
@@ -415,20 +507,8 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
             if (c.screen_known || c.cold_start_first_target)
                 return OOA_UNSUPPORTED;
             EarRendererOptions options;
-            if (c.adm_screen_mode > OOA_ADM_SCREEN_NONE || c.adm_screen_reserved ||
-                (c.adm_screen != nullptr) != (c.adm_screen_mode == OOA_ADM_SCREEN_GIVEN))
-                return OOA_INVALID_ARGUMENT;
-            if (c.adm_screen_mode == OOA_ADM_SCREEN_NONE)
-                options.screen.reset();
-            if (c.decorrelation > 1 || c.decorrelation_reserved)
-                return OOA_INVALID_ARGUMENT;
-            options.decorrelate = c.decorrelation == 1;
-            if (c.adm_screen_mode == OOA_ADM_SCREEN_GIVEN) {
-                AdmScreen screen;
-                if (auto st = adm_screen(c.adm_screen, screen); st != OOA_OK)
-                    return st;
-                options.screen = screen;
-            }
+            if (auto st = scene_options(c, options); st != OOA_OK)
+                return st;
             auto setup = EarRenderer::create(r->layout, c.sample_rate, c.epoch, options);
             if (!setup.renderer)
                 return map(setup.error);
@@ -474,7 +554,8 @@ ooa_status OOA_CALL renderer_speaker(const ooa_renderer* r, uint32_t i, ooa_spea
         return output(out, ooa_speaker_view{0, 0, 0, speaker(*channels[i].speaker)});
     }
 #endif
-    if (i >= r->layout.size()) return OOA_INVALID_ARGUMENT;
+    if (i >= output_channels(*r)) return OOA_INVALID_ARGUMENT;
+    if (i >= r->layout.size()) return OOA_UNSUPPORTED; // An ear.
     return output(out, ooa_speaker_view{0, 0, 0, speaker(r->layout[i])});
 }
 ooa_status OOA_CALL renderer_process(ooa_renderer* r, const ooa_frame* f, const ooa_audio_buffer* buffer,
@@ -494,7 +575,7 @@ ooa_status OOA_CALL renderer_process(ooa_renderer* r, const ooa_frame* f, const 
 #endif
     ooa_audio_buffer b{};
     result.required_frames = f->info.sample_count;
-    s = audio_destination(buffer, r->layout.size(), result.required_frames, b);
+    s = audio_destination(buffer, output_channels(*r), result.required_frames, b);
     if (s != OOA_OK) {
         if (s == OOA_BUFFER_TOO_SMALL) output(out, result);
         return s;
@@ -506,16 +587,19 @@ ooa_status OOA_CALL renderer_process(ooa_renderer* r, const ooa_frame* f, const 
     diagnostic.sample = f->info.start_sample;
     s = guarded([&]() -> ooa_status {
         std::optional<RenderedAudio> audio;
-#ifdef OOA_HAVE_RENDERER
-        if (r->scene) {
-            auto v = r->scene->process(*f->scene);
+        ooa_status scene_status = OOA_OK;
+        visit_scene(*r, [&](auto& scene) {
+            auto v = scene.process(*f->scene);
             diagnostic.detail = int32_t(v.error);
-            if (!v.audio)
-                return map(v.error);
+            if (!v.audio) {
+                scene_status = map(v.error);
+                return;
+            }
             audio = std::move(v.audio);
-            result.delay_samples = r->scene->delay_samples();
-        }
-#endif
+            result.delay_samples = scene.delay_samples();
+        });
+        if (scene_status != OOA_OK)
+            return scene_status;
 #ifdef OOA_HAVE_OAMD_RENDERER
         if (r->native) {
             auto v = r->native->process(*f->bound);
@@ -560,17 +644,21 @@ ooa_status OOA_CALL renderer_drain(ooa_renderer* r, ooa_render_result* out) noex
         return OOA_NEED_OUTPUT;
     }
 #endif
-#ifdef OOA_HAVE_RENDERER
-    if (r->scene && !r->drained && r->scene->pending_tail_samples()) {
-        result.required_frames = r->scene->pending_tail_samples();
-        result.delay_samples = r->scene->delay_samples();
+    bool tail = false;
+    visit_scene(*r, [&](auto& scene) {
+        if (!r->drained && scene.pending_tail_samples()) {
+            result.required_frames = scene.pending_tail_samples();
+            result.delay_samples = scene.delay_samples();
+            tail = true;
+        } else {
+            scene.drain();
+        }
+    });
+    if (tail) {
         result.epoch = r->epoch;
         output(out, result);
         return OOA_NEED_OUTPUT;
     }
-    if (r->scene)
-        r->scene->drain();
-#endif
 #ifdef OOA_HAVE_OAMD_RENDERER
     if (r->native)
         r->native->drain();
@@ -597,10 +685,7 @@ ooa_status OOA_CALL renderer_reset(ooa_renderer* r, uint64_t epoch) noexcept {
         r->next_sample.reset();
     }
 #endif
-#ifdef OOA_HAVE_RENDERER
-    if (r->scene)
-        r->scene->reset(epoch);
-#endif
+    visit_scene(*r, [&](auto& scene) { scene.reset(epoch); });
 #ifdef OOA_HAVE_OAMD_RENDERER
     if (r->native)
         r->native->reset(epoch);

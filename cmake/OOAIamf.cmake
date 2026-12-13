@@ -183,6 +183,20 @@ if(BUILD_TESTING)
     add_test(NAME ooa.oar_renderer COMMAND ooa_oar_renderer_tests)
 endif()
 
+# Headphone rendering of scene frames: the libear scene renderer feeds
+# liboar's binaural renderer through its virtual loudspeakers.
+if(TARGET ooa_renderer)
+    add_library(ooa_scene_binaural STATIC src/renderers/scene_binaural.cpp)
+    target_link_libraries(ooa_scene_binaural PUBLIC ooa_renderer PRIVATE ooa_iamf_dependencies)
+    set_target_properties(ooa_scene_binaural PROPERTIES CXX_EXTENSIONS OFF)
+    if(BUILD_TESTING)
+        add_executable(ooa_scene_binaural_tests tests/scene_binaural_tests.cpp)
+        target_link_libraries(ooa_scene_binaural_tests PRIVATE ooa_scene_binaural ooa_oar_renderer)
+        set_target_properties(ooa_scene_binaural_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.scene_binaural COMMAND ooa_scene_binaural_tests)
+    endif()
+endif()
+
 if(BUILD_TESTING)
     add_executable(ooa_iamf_oar_pipeline_tests tests/iamf_oar_pipeline_tests.cpp)
     target_link_libraries(ooa_iamf_oar_pipeline_tests PRIVATE ooa_iamf_adapter ooa_oar_renderer)

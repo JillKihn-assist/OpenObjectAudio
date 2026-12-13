@@ -44,7 +44,7 @@ ADM/S-ADM 的范围由 [BS.2076](https://www.itu.int/rec/R-REC-BS.2076/en) 和 [
 | P0 | ADM/BW64 点对象与 DirectSpeakers 子集 | programme 选择、TrackUID 到实际 PCM 的绑定、精确 block 时间、分块与 seek 一致、独立渲染对照、可迁移 C11 与 C++ SDK |
 | P0 | 既有 JOC 与公共接口稳定性 | 新格式构建保留旧 C ABI、旧算法与布局行为；独立宿主和安装消费通过 |
 | P1.1 | IAMF v2 与 OAR 的宿主消费 | C ABI 1.3 可读取原始码流、选择 mix presentation 并渲染，Linux、macOS 与 Windows 已验证独立安装消费。ABI 1.5 加入描述符目录与 MP4 轨道的样本表，C++ SDK 与 CLI 同样支持 MP4 |
-| P1.2 | 耳机输出 profile | 已有 OAR 双耳输出；后续 profile 分别验证两耳脉冲响应、坐标、运动、延迟与尾部 |
+| P1.2 | 耳机输出 profile | IAMF 经 OAR、通用场景经 libear 虚拟扬声器接到同一双耳渲染器；后续分别验证可选的 HRTF/BRIR 数据与头部姿态 |
 | P1.3 | 通用 HOA 场景绑定 | 从一阶 ACN/SN3D 开始，验证系数身份、极性、归一化、旋转及扬声器和耳机输出 |
 | P2 | S-ADM 帧序列 | 元数据帧和 PCM 同步、状态保持、重同步；运输方式逐个验收 |
 | P2 | TrueHD 对象适配 | 第四 presentation 的源信号、对象绑定、OAMD/ISF、时钟与随机访问 |
@@ -68,7 +68,7 @@ libiamf 与 OOA 渲染模块共用按 libiamf 子模块提交固定的 liboar。
 
 ### 耳机与声场
 
-OAR 双耳目标使用 liboar 内置的 48 kHz 滤波器，接收 32–16384 样本的块，每块更新一次位置，并按元素滤波配置声明尾部。内置响应的测量来源数据集尚未公开。BEAR 是 ADM 双耳路径的候选，需按具体资产核对 HRTF/BRIR 数据、使用条件与渲染行为。[OAR 双耳数据](formats/iamf-oar.md#双耳数据) · [BEAR](https://github.com/ebu/bear/tree/6127e897b941211051c2ad135ee09b00be2e6ae0) · [EBU Tech 3396](https://tech.ebu.ch/publications/tech3396)
+OAR 双耳目标使用 liboar 内置的 48 kHz 滤波器，接收 32–16384 样本的块，每块更新一次位置，并按元素滤波配置声明尾部。内置响应的测量来源数据集尚未公开。通用场景（含 ADM）先由 libear 渲染到 liboar 双耳渲染器的 9.1.6 虚拟扬声器，再经同一滤波器得到双耳输出，见[渲染说明](rendering.md#双耳输出)。BEAR 是 ADM 双耳路径的候选，需按具体资产核对 HRTF/BRIR 数据、使用条件与渲染行为。[OAR 双耳数据](formats/iamf-oar.md#双耳数据) · [BEAR](https://github.com/ebu/bear/tree/6127e897b941211051c2ad135ee09b00be2e6ae0) · [EBU Tech 3396](https://tech.ebu.ch/publications/tech3396)
 
 IAMF 场景元素的系数 PCM 带有 ACN 身份，可直接交由 OAR 渲染，也绑定为通用 `SceneFrame` 的 HOA 元素：每路保留阶、度与源 PCM，记下归一化（IAMF 为 SN3D），C 与 Python 接口按同样的字段读出与创建。通用场景渲染器按 BS.2127 的 AllRAD 设计解码 HOA；OOA 的 libear 构建裁去了 libear 的 HOA 组件及其来源条款未写明的球面设计数据，解码所需的求积点由代码计算。[IAMF 场景模型](formats/iamf-oar.md#场景模型的缺口与消费者)
 
