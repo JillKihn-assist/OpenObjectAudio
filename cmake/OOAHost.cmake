@@ -288,6 +288,10 @@ install(TARGETS ooa_shared EXPORT OpenObjectAudioTargets
 install(FILES include/ooa/ooa.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa")
 install(DIRECTORY python/ooa DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/python"
     FILES_MATCHING PATTERN "*.py")
+# The C host examples and their CMake project, built against the installed SDK.
+install(FILES examples/CMakeLists.txt examples/README.md examples/c_capabilities.c examples/c_decode.c
+    examples/c_render.c examples/c_iamf_player.c examples/python_decode.py
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/examples")
 install(EXPORT OpenObjectAudioTargets NAMESPACE OOA:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OpenObjectAudio")
 include(CMakePackageConfigHelpers)
 configure_package_config_file("${PROJECT_SOURCE_DIR}/cmake/OpenObjectAudioConfig.cmake.in"

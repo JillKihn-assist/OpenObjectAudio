@@ -1,0 +1,61 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Prints the ABI of the ooa.h it was compiled with, the ABI and version of the
+   library it loaded, and which modules that library was built with, as one
+   line of JSON. */
+#include <ooa/ooa.h>
+
+#include <stdio.h>
+
+/* ooa_capability_query features in enum order (OOA_CAP_DECODE first). */
+static const char* const feature_names[] = {"decode",     "joc",         "scene_render", "oamd_render",
+                                            "isf",        "realtime",    "iamf_decode",  "oar_render",
+                                            "adm_read",   "scene_binaural"};
+enum { FEATURE_COUNT = sizeof(feature_names) / sizeof(feature_names[0]) };
+
+static void print_string(const char* text) {
+    putchar('"');
+    for (const unsigned char* c = (const unsigned char*)(text ? text : ""); *c; ++c) {
+        if (*c == '"' || *c == '\\') {
+            printf("\\%c", *c);
+        } else if (*c < 0x20) {
+            printf("\\u%04x", *c);
+        } else {
+            putchar(*c);
+        }
+    }
+    putchar('"');
+}
+
+int main(void) {
+    ooa_api_v1 api;
+    ooa_status status = ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api);
+    if (status != OOA_OK || api.written_size < sizeof(api)) {
+        fprintf(stderr, "libooa does not provide C ABI %u.%u (status %d)\n", OOA_ABI_MAJOR, OOA_ABI_MINOR,
+                (int)status);
+        return 1;
+    }
+    _Bool supported[FEATURE_COUNT];
+    const char* version = NULL;
+    for (uint32_t feature = 0; feature < FEATURE_COUNT; ++feature) {
+        const ooa_capability_query query = {.struct_size = sizeof(query), .feature = feature};
+        ooa_capability_info info = {.struct_size = sizeof(info)};
+        status = api.query_capability(&query, &info);
+        if (status != OOA_OK) {
+            fprintf(stderr, "query_capability(%s) returned %d\n", feature_names[feature], (int)status);
+            return 1;
+        }
+        supported[feature] = info.supported != 0;
+        if (feature == 0) {
+            version = info.library_version;
+        }
+    }
+    printf("{\"header_abi\":[%u,%u],\"library_abi\":[%u,%u],\"library_version\":", OOA_ABI_MAJOR, OOA_ABI_MINOR,
+           api.abi_major, api.abi_minor);
+    print_string(version);
+    fputs(",\"features\":{", stdout);
+    for (int feature = 0; feature < FEATURE_COUNT; ++feature) {
+        printf("%s\"%s\":%s", feature ? "," : "", feature_names[feature], supported[feature] ? "true" : "false");
+    }
+    puts("}}");
+    return 0;
+}

@@ -122,8 +122,40 @@ CMake 只在首次配置时从环境读取编译器与编译参数。入口因�
 
 ## 报告
 
-`ooa-sdk-build.json` 记录配置、变体、实际使用的材料路径与摘要、每个组件的身份键、前缀路径和是否复用、构建树状态（`fresh`、`reused` 或 `reconfigured`）、CMake 配置参数、测试结论、已运行的消费工程与安装位置。缺少材料时记录 `missing_materials` 与 `blocked_components`。
+`ooa-sdk-build.json` 记录配置、变体、源码提交及工作树是否有未提交改动、缓存/构建/安装/材料目录、实际使用的材料路径与摘要、目标平台与 CMake 选中的编译器（不含路径）、每个组件的身份键、前缀路径和是否复用、构建树状态（`fresh`、`reused` 或 `reconfigured`）、CMake 配置参数、测试结论、已运行的消费工程、安装位置，以及发布后 SDK 中每个文件的 SHA-256 与每个符号链接的目标。缺少材料时记录 `missing_materials` 与 `blocked_components`。
+
+## 候选包
+
+`package` 把 `build` 发布的 Release SDK 打成一个归档，`verify-package` 在新目录中解开并消费它。两步都不构建、不下载，也不上传任何内容：
+
+```sh
+python3 tools/build_sdk.py package --config core \
+  --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install --output /tmp/ooa-sdk/packages
+python3 tools/build_sdk.py verify-package \
+  /tmp/ooa-sdk/packages/openobjectaudio-0.2.0-g<提交>-core-linux-x86_64.tar.gz --work /tmp/ooa-sdk/package-check \
+  --forbid "$PWD" --forbid /tmp/ooa-sdk/cache --forbid /tmp/ooa-sdk/build --forbid /tmp/ooa-sdk/install
+```
+
+`package` 只接受报告状态为 `ok`、构建树测试已运行（未用 `--skip-tests`）且安装位置与参数一致的 Release 构建，并把 SDK 当前内容与报告中发布时的文件摘要逐一比较：构建后被改动、增删的 SDK 会被拒绝，需要重新构建。源码树有未提交改动或不在 Git 中时同样拒绝，`--allow-dirty` 可以放行，此时包名和记录都带 `dirty`。输出目录不能位于源码树、缓存、构建树、安装目录或材料目录之内。
+
+包名为 `openobjectaudio-<版本>-g<提交前 12 位>-<配置>-<系统>-<架构>`，Linux 与 macOS 默认 `.tar.gz`，Windows 默认 `.zip`（`--format` 可改）。归档内是一个同名顶层目录，内容为发布的 SDK 原样，加上 `share/OpenObjectAudio/package/`：
+
+- `package.json`：版本、C ABI（取自所装 `ooa/ooa.h`）、源码提交与时间、是否有未提交改动、配置与可用模块、平台与编译器、链接进库的依赖版本/许可/归档摘要（即 `licenses/manifest.json`）、全部许可与来源文件列表、所用材料的 SHA-256、符号链接，以及二进制中出现的构建机目录（见下）；
+- `SHA256SUMS`：除自身外每个普通文件的 SHA-256；
+- `README.md`：校验、在 CMake 工程和 Python 中使用、构建示例工程的说明。
+
+SDK 本身另外安装 `share/OpenObjectAudio/examples`：C 示例工程与 Python 示例，其中 `ooa_c_capabilities` 打印头文件与所装库的 ABI、库版本和各模块是否可用。
+
+归档的字节只取决于 SDK 内容与记录：条目按路径排序，时间统一为源码提交时间，属主为 0，权限归一为 0755/0644（符号链接保留），gzip 头不含文件名和时间。同一 SDK 打包两次得到相同的 SHA-256。归档旁写出 `<包名>.<扩展名>.sha256` 与 `<包名>.json`（`package.json` 加归档名、大小与摘要）。
+
+打包前检查 SDK 中是否出现报告记录的源码、缓存、构建、安装与材料目录（原样、正斜杠和 JSON 转义三种写法）。文本文件中出现时打包失败，因为 CMake 配置或脚本会按它查找文件；二进制文件中出现时（编译器或依赖自身构建写入的字符串，不用于查找文件）只按文件与目录类别记录在 `build_paths_in_binaries`，不写出具体路径。
+
+`verify-package` 先核对归档与 `.sha256` 一致，再解到工作目录下带空格的新路径：只接受同名顶层目录下的普通文件、目录和指向包内的相对符号链接，拒绝绝对路径、`..`、设备文件等。随后核对 `SHA256SUMS`（不多不少、摘要一致）、符号链接与头文件 ABI 和 `package.json` 一致，并按 `--forbid` 给出的目录做同样的路径检查。消费在清理后的环境中进行：去掉 `LD_*`、`DYLD_*`、`CMAKE_PREFIX_PATH` 等 CMake 查找变量、`PKG_CONFIG_PATH`、`PYTHONPATH`、`OOA_*`，并从 `PATH` 删除 `--forbid` 目录中的条目；CMake 只以解出的目录为前缀并关闭包注册表。它构建包内的示例工程，确认找到的 `OpenObjectAudio_DIR` 在解出的目录内，运行 `ooa_c_capabilities`，以 `python -I` 通过 `Library.from_prefix` 读取能力，带 CLI 时运行 `ooa capabilities`；三者的 ABI、库版本与可用模块都须与 `package.json` 一致。结论写入工作目录的 `ooa-package-verify.json`。
+
+这里的“干净环境”是同一台机器上的新目录与精简后的环境变量，不是新的容器或虚拟机：编译器、CMake 和 Python 仍来自构建机。
+
+候选包只在本地和 CI 中生成并验证，仓库不发布、不上传。包中含有按固定版本构建的第三方组件与由 ETSI 附件生成的表；这些内容能否再分发尚未核对，对外发布前需要先确认。
 
 ## 验证
 
-`tests/build_sdk_tests.py` 用脚本化组件验证：二次运行复用、归档改名后按内容复用、仓库输入/编译参数/工具链/变体变化后重建、部署目标/SDK/生成器/预处理参数变化后重建、依赖前缀传递及依赖身份变化后重建、不随变体变化的数据共享、失败构建不被复用及重跑、被改动或缺少完成记录的前缀重建、材料按摘要识别。`build` 命令另以模拟的 CMake 端到端运行：分开的构建与安装目录可重复构建安装；构建与安装目录相同、等价、互相包含或缓存位于构建树内时，在写入前报错且原文件保留；原地修改工具链文件后依赖重建、构建树重新配置且新参数生效，下一次无改动运行复用；`prune` 以真实构建报告删除旧前缀与失败构建，保留其他工具的目录、组件目录中的普通文件、无完成记录的目录和无标记的构建目录，以核心配置的空组件报告删除全部前缀而其他文件仍在，非构建报告被拒绝且不删除任何内容；构建树在编译参数或编译器变化后重新配置，未记录身份的已配置目录不被沿用；程序在单配置与多配置布局中都能找到。真实组件表另经检查：每个组件的材料均已固定、仓库输入存在、`{名称_prefix}` 占位符只引用已声明的依赖，git 材料给出提交、目录前缀和路径，普通 tar 材料按内容获得 `.tar` 扩展名。CTest 名称为 `ooa.build_sdk`。实际平台记录见[验证方案](VALIDATION.md#sdk-构建入口)。
+`tests/build_sdk_tests.py` 用脚本化组件验证：二次运行复用、归档改名后按内容复用、仓库输入/编译参数/工具链/变体变化后重建、部署目标/SDK/生成器/预处理参数变化后重建、依赖前缀传递及依赖身份变化后重建、不随变体变化的数据共享、失败构建不被复用及重跑、被改动或缺少完成记录的前缀重建、材料按摘要识别。`build` 命令另以模拟的 CMake 端到端运行：分开的构建与安装目录可重复构建安装；构建与安装目录相同、等价、互相包含或缓存位于构建树内时，在写入前报错且原文件保留；原地修改工具链文件后依赖重建、构建树重新配置且新参数生效，下一次无改动运行复用；`prune` 以真实构建报告删除旧前缀与失败构建，保留其他工具的目录、组件目录中的普通文件、无完成记录的目录和无标记的构建目录，以核心配置的空组件报告删除全部前缀而其他文件仍在，非构建报告被拒绝且不删除任何内容；构建树在编译参数或编译器变化后重新配置，未记录身份的已配置目录不被沿用；程序在单配置与多配置布局中都能找到。真实组件表另经检查：每个组件的材料均已固定、仓库输入存在、`{名称_prefix}` 占位符只引用已声明的依赖，git 材料给出提交、目录前缀和路径，普通 tar 材料按内容获得 `.tar` 扩展名。打包另以脚本化的 SDK 与报告验证：同一 SDK 两次打包字节相同，包名、时间、属主、符号链接与 `package.json`、`SHA256SUMS` 内容正确且记录中不含本机路径；测试未运行、报告未完成、缺少发布记录或 SDK 在构建后被改动时拒绝；未提交改动需要 `--allow-dirty` 且包名带 `dirty`；输出目录位于安装、缓存或源码目录内时拒绝；构建目录出现在文本文件中时失败、出现在二进制中时只记录；`verify-package` 发现归档摘要不符或重新打包后内容与 `SHA256SUMS` 不符；解包拒绝越出包目录的成员、绝对或越界的符号链接与设备文件；清理后的环境去掉查找变量与禁用目录中的 `PATH` 条目。CTest 名称为 `ooa.build_sdk`。实际平台记录见[验证方案](VALIDATION.md#sdk-构建入口)。
