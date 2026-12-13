@@ -10,7 +10,7 @@
 | 基础音频解码 | 独立节目 ID 0…7，所选节目可含 dependent ID 0…7，最多 16 个具名基础 PCM 声道；AC-3 core 配对、声道 add/replace 和 channel map | 所选节目缺席、dependent 之间位置相争、多 dependent 的双单声道、最终超过 16 个位置或 converted-from-AC-3 类型时返回不支持；历史低采样率的识别与后端解码能力分别报告 |
 | JOC 重构 | 配置 0/1/2 未移相路径；配置 3/4 的具名 48 kHz 相位模型；每组 1536 样本、最多 16 条重构行 | 移相路径的其他采样率、缺少矩阵行或基础声道身份不匹配各有诊断 |
 | 对象属性 | OAMD v0；床、ISF 与动态对象槽位，位置、增益、尺寸、区域、屏幕、snap、divergence、trim 及来源 | 未知必需属性、保留语义与前驱歧义按实际消费阶段诊断 |
-| 原生绑定 | 同一来源与容器内的唯一 JOC/OAMD 配对；默认数据集、信号身份、精确样本时间、唯一 LFE 旁路 | LFE2、多 LFE 返回不支持的赋值诊断；缺失、多余或行数不匹配分别返回绑定诊断 |
+| 原生绑定 | 同一来源与容器内的唯一 JOC/OAMD 配对；默认数据集、信号身份、精确样本时间、唯一 LFE 旁路 | LFE2、多 LFE 在绑定阶段返回 `OOA_BINDING_UNRESOLVED`（不支持的 LFE 赋值）；缺失、多余或行数不匹配分别返回绑定诊断 |
 | 文件工具 | AC-3/E-AC-3 裸流及已启用的 MOV/MP4、Matroska、WAVE 解复用；`tracks` 列出容器流，`programmes` 列出所选音轨首个完整 AU 中的独立节目及其 dependent 数，`--stream` 选择实际索引，`--programme 0…7` 选择轨内节目 | 文件 CLI 依赖带文件 I/O 的构建；单候选自动选择，多候选需显式选择。Matroska 支持三种 lacing 的块级首尾裁剪及 CodecDelay 交集，见[验证记录](VALIDATION.md#matroska-block-级裁剪)。编码类型与完整对象渲染资格分别检查 |
 
 完整 AU 的帧边界与分组结构统一验证。未选节目跳过音频解码和元数据处理，其合法 dependent 数量与编码配置变化保持在所选解码状态之外。节目选择入口和时间语义见[宿主接口](HOST_API.md#状态推进)。多 dependent 的基础 PCM 支持适用于一般元素流；CMAF 对象 profile 保持其 I0 与可选 D0 的载体约束，JOC 及原生渲染仍按各自的输入条件验收。
@@ -62,12 +62,12 @@ Cartesian 的 allocentric 面板器、Matrix、ADM HOA 及 S-ADM 等仍需独立
 | Python 封装 | 安装在 `share/OpenObjectAudio/python` 的 ctypes 封装，提供 E-AC-3 基础与完整场景解码、ADM/BW64 读取（节目、TrackUID 与 CHNA 等元数据、场景帧、seek）、IAMF 解码（描述符目录、presentation 选择、原生参数）、场景检查（对象、床、运动与 OAMD 来源），以及通用场景（扬声器与双耳）、原生 OAMD 与 OAR 扬声器／双耳渲染、reset 与排空；数据缺省复制为 Python 对象，渲染所需的库内帧以显式持有的引用交付，并报告所加载库的 ABI、版本、全部能力（含 ADM、IAMF、OAR）与原生渲染算法；播放与设备输出不在范围内，见 [PYTHON.md](PYTHON.md) |
 | 构建与校验工具 | [`tools/build_sdk.py`](SDK_BUILD.md) 从本地固定材料构建默认核心、仅读取、仅 ADM 读取或完整 SDK 并验证安装；[`tools/verify_audio.py`](VERIFY_AUDIO.md) 按清单比较 CLI 输出与参考 |
 | 线程 | 解码会话、读取器与 renderer 在宿主工作线程串行调用；`OOA_CAP_REALTIME` 为 false。音频设备回调消费宿主准备的 PCM |
-| 平台证据 | ABI 1.4 的完整 SDK（E-AC-3/JOC、ADM/BW64、libear、IAMF/OAR 与 CLI 同时启用）已通过 Linux、macOS、Windows 的 Release 工作流，以及 Linux ASan/UBSan 工作流。各完整任务均通过迁移安装后的通用 C/Python、ADM C++、ADM C11、IAMF C++ 与 IAMF C11 消费测试；Windows 另通过只含 IAMF/OAR 的配置。默认核心另覆盖 Linux arm64 与 Python 3.9。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)；ABI 1.3 的记录见[三平台验证](VALIDATION.md#abi-13-三平台验证)。MSVC 的默认 Debug 调试迭代器（`_ITERATOR_DEBUG_LEVEL=2`）仍超出支持范围，见[历史验证](VALIDATION.md#windows-默认核心) |
+| 平台证据 | ABI 1.4 的完整 SDK（E-AC-3/JOC、ADM/BW64、libear、IAMF/OAR 与 CLI 同时启用）已通过 Linux、macOS、Windows 的 Release 工作流，以及 Linux ASan/UBSan 工作流。各完整任务均通过迁移安装后的通用 C/Python、ADM C++、ADM C11、IAMF C++ 与 IAMF C11 消费测试；Windows 另通过只含 IAMF/OAR 的配置。默认核心另覆盖 Linux arm64 与 Python 3.9。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)；ABI 1.3 的记录见[三平台验证](VALIDATION.md#abi-13-三平台验证)。MSVC 的默认 Debug 调试迭代器（`_ITERATOR_DEBUG_LEVEL=2`）仍超出支持范围，见[历史验证](VALIDATION.md#windows-默认核心)。首个稳定 profile 的平台清单见[支持平台](PROFILE.md#支持平台) |
 
 库独立于 JUCE、播放器界面和系统输出设备。Moonwake 是集成客户端，其设备协商、效果链和物理扬声器验收归宿主管理。C 接口的调用步骤与示例见[宿主接口](HOST_API.md)；只用 `ooa/ooa.h` 的[最小播放宿主](../tests/player_host.c)完成打开、选节目、读取、seek、切换目标与排空，见[验证记录](VALIDATION.md#播放宿主)。
 
 ## 稳定版验收与后续格式
 
-现有验证包括定向边界/状态测试、ASan/UBSan、独立公式与向量，以及五份真实 JOC 素材的完整解码和布局/分块对照。[持续流测试](../tests/STREAM_LIFETIME.md)另验证自写 cfg0 双床场景的序号回绕、完整排空后 reset、保留帧寿命及 2/6/8/10 路输出，并在 Linux、macOS 与 Windows 的 Release 工作流记录进程内存。首个稳定 profile 仍需完成覆盖引导解析测试、更多工具组合与状态序列的资源验证、稳定版支持平台清单和公开 ABI 冻结。有限次测试的成功范围随对应版本和配置记录。
+现有验证包括定向边界/状态测试、ASan/UBSan、独立公式与向量，以及五份真实 JOC 素材的完整解码和布局/分块对照。[持续流测试](../tests/STREAM_LIFETIME.md)另验证自写 cfg0 双床场景的序号回绕、完整排空后 reset、保留帧寿命及 2/6/8/10 路输出，并在 Linux、macOS 与 Windows 的 Release 工作流记录进程内存。覆盖引导的解析 fuzz 已对 E-AC-3、EMDF、OAMD、JOC、IAMF 与 ADM/BW64 的解析入口运行，见[解析 fuzz](VALIDATION.md#解析-fuzz)。首个稳定 profile 的范围、排除项的返回结果、支持平台与兼容政策见[首个稳定 profile](PROFILE.md)；它仍需更多工具组合与状态序列的资源验证和公开 ABI 冻结。有限次测试的成功范围随对应版本和配置记录。
 
 ISF 角向控制的兼容性研究仍需确定连续编码系数、控制施加位置，并取得同一信号的受控多声道参考。JOC 的 LFE2 来源绑定及更广的编码工具组合各有独立的准入条件。ADM/BW64 按上述 profile 交付；IAMF/OAR、耳机、HOA、S-ADM 及更多编码载体按[优先级](ECOSYSTEM.md)推进。规范向量、真实节目兼容、厂商参考输出和物理声场的证据要求见[验证规范](VALIDATION.md)。

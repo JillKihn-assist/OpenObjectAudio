@@ -170,7 +170,7 @@ CLI 子命令按实际实现逐项提供：
 
 **产物**：稳定 C ABI、冻结的 supported profile 清单、可复现源码/二进制包、依赖许可与 notices、完整验证报告、迁移与支持政策。
 
-候选的首个 profile 与按下列门槛逐项整理的证据和缺口见[首个稳定 profile](PROFILE.md)。
+候选的首个 profile 与按下列门槛逐项整理的证据和缺口见[首个稳定 profile](PROFILE.md)。其范围、排除项的返回结果与支持平台已先行冻结，规则见[兼容政策](PROFILE.md#兼容政策)。解析 fuzz、安装包、旧宿主与平台清单的门槛已有证据；尚未满足的是更多编码工具组合、更多状态序列下的资源上限、与商业参考的数值对照，以及稳定 C ABI 本身。
 
 **稳定发布门槛**：
 
@@ -224,6 +224,6 @@ P0 先闭合一个完整消费链路。后续方向以可验证的接口和素�
 3. 公共流式场景交换格式：CLI 实际导出消费者形成后，选择成熟容器与最小 metadata schema；保留有损转换报告。
 4. 完整 renderer 的共同语义范围：先核实 libear 实际能力，再决定补齐组件或引入其他实现。
 5. 实时准备与执行的最终接口：以真实 renderer 的状态、分配和性能测试决定，初期使用工作线程。OAMD 原生渲染器已拆分并通过零分配与逐位等价测试，C 入口与能力声明等待目标机器的回调测量，见[准备与执行测试](../tests/REALTIME.md)。
-6. 平台与 ABI 发布矩阵：macOS arm64 与 Ubuntu 24.04 arm64 的完整 Release SDK 已验证；ABI 1.4 的完整 SDK 在 Linux x64、macOS arm64 与 Windows x64 的 CI 中通过（Linux 另含 ASan/UBSan），默认核心另覆盖 Linux arm64 与 Python 3.9，见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。Linux CI 另构建只含读取器的配置与只含 ADM 读取的配置，两者都运行 ABI 1.4 宿主的源码与已编译二进制，见[验证记录](VALIDATION.md#abi-14-宿主与最小依赖组合)。稳定版的平台清单与其余最小依赖组合继续确定。
+6. 平台与 ABI 发布矩阵：macOS arm64 与 Ubuntu 24.04 arm64 的完整 Release SDK 已验证；ABI 1.4 的完整 SDK 在 Linux x64、macOS arm64 与 Windows x64 的 CI 中通过（Linux 另含 ASan/UBSan），默认核心另覆盖 Linux arm64 与 Python 3.9，见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。Linux CI 另构建只含读取器的配置与只含 ADM 读取的配置，两者都运行 ABI 1.4 宿主的源码与已编译二进制，见[验证记录](VALIDATION.md#abi-14-宿主与最小依赖组合)。首个稳定 profile 的平台清单见[支持平台](PROFILE.md#支持平台)；其余最小依赖组合继续确定。
 
 这些问题各自具有完成阶段和证据门槛。阶段推进以实际交付和测试结果更新，代码量与单个演示输出只作为进度信息。
