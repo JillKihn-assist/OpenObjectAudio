@@ -359,7 +359,16 @@ void render(const ooa_frame* frame, Outputs& outputs, const Block& block) {
         }
         const ooa_audio_buffer buffer{sizeof(ooa_audio_buffer), layouts[i].channels, max_read, planes.data(), nullptr};
         auto result = view<ooa_render_result>();
-        CHECK(api.renderer_process(output.renderer.get(), frame, &buffer, &result) == OOA_OK);
+        const auto status = api.renderer_process(output.renderer.get(), frame, &buffer, &result);
+        if (status != OOA_OK) {
+            auto diagnostic = view<ooa_diagnostic>();
+            api.renderer_diagnostic(output.renderer.get(), &diagnostic);
+            throw std::runtime_error("renderer_process " + std::to_string(status) + " on layout " +
+                                     std::to_string(layouts[i].channels) + " at sample " +
+                                     std::to_string(block.start) + "+" + std::to_string(block.count) + " epoch " +
+                                     std::to_string(block.epoch) + ": " +
+                                     (diagnostic.message ? diagnostic.message : "no message"));
+        }
         CHECK(result.required_frames == block.count && result.committed_frames == block.count &&
               result.output_frames == block.count && result.epoch == block.epoch && result.delay_samples == 0 &&
               result.start_sample == static_cast<std::int64_t>(block.start));
@@ -660,8 +669,9 @@ int main(int argc, char** argv) try {
     checkpoint(measure, "sessions_destroyed_frames_held", 5, frames);
     {
         Outputs fresh;
-        prepare(fresh, 1);
         for (auto& h : held) {
+            // The held frames are far apart: each starts a renderer generation.
+            prepare(fresh, 1);
             auto info = view<ooa_frame_info>();
             CHECK(api.frame_info(h.frame.get(), &info) == OOA_OK);
             Block block;
