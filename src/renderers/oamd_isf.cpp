@@ -89,21 +89,56 @@ OamdRenderError read_matrices(std::span<const OamdIsfMatrixView> tables, const I
     return Error::none;
 }
 
+// ooa_isf_916_approx_v1: TS 103 190-2 defines no matrix with wide outputs. The
+// 7.1.4 matrix drives eleven virtual speakers at their S448 Annex A coordinates,
+// and the S448 point panner places each on the full-band speakers of the target.
+OamdRenderError prepare_virtual_7_1_4(Target& target, std::span<const OamdIsfMatrixView> tables) {
+    IndexedLabels labels;
+    std::vector<Gains> pans;
+    const auto speakers = panner_speakers(target, {OamdHorizontalZone::all, true});
+    for (const auto& source : make_oamd_layout(OamdLayout::surround_7_1_4)) {
+        if (source.role == Role::lfe) continue;
+        labels.emplace_back(labels.size(), *output_label(source.role));
+        pans.push_back(point_gains(speakers.positions, coordinate(source.role)));
+    }
+    IsfMatrices sends;
+    if (const auto error = read_matrices(tables, labels, labels.size(), sends); error != OamdRenderError::none)
+        return error;
+    for (std::size_t format = 0; format < sends.size(); ++format) {
+        auto& matrix = target.isf[format];
+        for (const auto& row : sends[format]) {
+            auto& gains = matrix.emplace_back(target.layout.size());
+            for (std::size_t j = 0; j < speakers.channels.size(); ++j) {
+                double sum{};
+                for (std::size_t k = 0; k < row.size(); ++k) sum += double(row[k]) * pans[k][j];
+                gains[speakers.channels[j]] = static_cast<float>(sum);
+            }
+        }
+    }
+    return OamdRenderError::none;
+}
+
 } // namespace
 
 OamdRenderError prepare_isf(Target& target, std::span<const OamdIsfMatrixView> tables) {
     using Error = OamdRenderError;
     if (tables.empty()) return Error::none;
     IndexedLabels actual;
-    for (std::size_t i = 0; i < target.layout.size(); ++i) {
+    bool standard = true;
+    for (std::size_t i = 0; i < target.layout.size() && standard; ++i) {
         if (target.layout[i].role == Role::lfe) continue;
         const auto label = output_label(target.layout[i].role);
-        // A target without a matrix renders ISF slots as missing_isf_matrix.
-        if (!label) return Error::none;
-        actual.emplace_back(i, *label);
+        if (label) actual.emplace_back(i, *label);
+        standard = label.has_value();
     }
-    const auto error = read_matrices(tables, actual, target.layout.size(), target.isf);
-    if (error != Error::none || target.profile != OamdRenderProfile::ooa_isf_reference_v1) return error;
+    OamdRenderError error;
+    if (standard)
+        error = read_matrices(tables, actual, target.layout.size(), target.isf);
+    else if (target.profile == OamdRenderProfile::ooa_isf_916_approx_v1)
+        error = prepare_virtual_7_1_4(target, tables);
+    else
+        return Error::none; // Other profiles render such a target's ISF slots as missing_isf_matrix.
+    if (error != Error::none || !uses_isf_reference(target.profile)) return error;
 
     auto& reference = target.reference.emplace();
     IndexedLabels labels;

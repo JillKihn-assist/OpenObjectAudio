@@ -154,7 +154,8 @@ class WrapperTests(unittest.TestCase):
         native = features["oamd_render"]
         self.assertEqual(report["native_render_profile"], 1 if native else None)
         self.assertEqual(report["native_render_profiles"],
-                         {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3} if native else {})
+                         {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3,
+                          "ooa-isf-916-approx-v1": 4} if native else {})
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
             self.assertEqual({key: reported[key] for key in report}, report)

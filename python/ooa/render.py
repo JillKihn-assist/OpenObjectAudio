@@ -26,7 +26,8 @@ BUFFER_TOO_SMALL = -1
 LAYOUTS = {"2.0": (1, 2), "5.1": (2, 6), "5.1.2-top-front": (3, 8), "5.1.2": (4, 8), "7.1.2": (5, 10),
            "7.1": (6, 8), "5.1.4": (7, 10), "7.1.4": (8, 12), "9.1.6": (9, 16), "binaural": (10, 2)}
 PROFILES = {"scene": 0, "oamd": 1}
-NATIVE_PROFILES = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3}
+NATIVE_PROFILES = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3,
+                   "ooa-isf-916-approx-v1": 4}
 
 
 class AudioBuffer(C.Structure):

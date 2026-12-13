@@ -12,7 +12,7 @@
 | 节目 | 独立节目 ID 0…7，所选节目至多 8 个 dependent，最多 16 个具名基础声道 | dependent 争用同一位置、多 dependent 的双单声道、converted-from-AC-3 |
 | 重构 | JOC（ETSI TS 103 420）配置 0/1/2 的未移相路径，配置 3/4 的 48 kHz 具名相位模型，每组 1536 样本，至多 16 条重构行 | 缺少矩阵行、基础声道身份不符 |
 | 对象属性与绑定 | OAMD v0；床、ISF 与动态对象槽位；同一来源与容器内唯一的 JOC/OAMD 配对、唯一 LFE 旁路 | LFE2 与多 LFE 的来源绑定；未知必需属性与保留语义 |
-| 渲染 | `OOA_OAMD_PROFILE` 的 `native_room_s420_s448_v2`（缺省）到 2.0、5.1、5.1.2、7.1、7.1.2、5.1.4、7.1.4，以及不含 ISF 槽位的 9.1.6 | 9.1.6 目标上的 ISF 槽位（没有 9.1.6 的 ISF 矩阵，返回 `OOA_UNSUPPORTED`，`missing_isf_matrix`）；`ooa_room_v1` 与 `ooa_isf_reference_v1` 不在本 profile 中（工程近似，见下文 ISF）；自定义扬声器阵列 |
+| 渲染 | `OOA_OAMD_PROFILE` 的 `native_room_s420_s448_v2`（缺省）到 2.0、5.1、5.1.2、7.1、7.1.2、5.1.4、7.1.4，以及不含 ISF 槽位的 9.1.6 | 9.1.6 目标上的 ISF 槽位（没有 9.1.6 的 ISF 矩阵，返回 `OOA_UNSUPPORTED`，`missing_isf_matrix`）；`ooa_room_v1`、`ooa_isf_reference_v1` 与 `ooa_isf_916_approx_v1` 不在本 profile 中（工程近似，见下文 ISF）；自定义扬声器阵列 |
 | 宿主协议 | C ABI 1.2：`access_unit_probe` 列出节目并定位访问单元；`OOA_COMPLETE_SCENE` 解码、配置确认、渲染；seek 为 reset 加预滚动；目标切换为在帧边界新建渲染器、先送入保留的帧；所需长度由解码器历史、OAMD 增益斜坡与沿用属性的恢复点决定；后续配置以新 epoch 确认并重启渲染器；`finish` 与 `renderer_drain` 排空 | 音频回调中调用（`OOA_CAP_REALTIME` 为 false）；基础声道回退须显式选择 `OOA_BASE_AUDIO` |
 
 ## 宿主操作与实际消费者

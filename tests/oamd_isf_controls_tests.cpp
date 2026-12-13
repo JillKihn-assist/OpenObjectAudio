@@ -526,6 +526,52 @@ struct ReversedTable {
     std::vector<float> coefficients;
 };
 
+// ooa_isf_916_approx_v1 renders the bound ISF slots to 9.1.6 as ISF reference
+// v1 renders them to 7.1.4: each shared speaker carries the same samples, the
+// wides and top sides stay silent, and the default and reference profiles refuse.
+void approximate_9_1_6_pcm(const std::array<const char*, 5>& packets) {
+    constexpr auto approx = OamdRenderProfile::ooa_isf_916_approx_v1;
+    std::size_t planes{};
+    for (std::size_t fmt = 0; fmt < packets.size(); ++fmt) {
+        double energy{};
+        const auto native = decode(packets[fmt]);
+        auto layout = make_oamd_layout(Layout::surround_9_1_6);
+        std::ranges::reverse(layout);
+        auto processor = renderer(layout, isf_matrices, approx);
+        auto seven = renderer(make_oamd_layout(Layout::surround_7_1_4), isf_matrices, reference_v1);
+        Stream stream;
+        stream.submit(native);
+        for (unsigned count : {612u, 3u, 921u}) {
+            const auto bound = stream.take(count);
+            const auto result = processor->process(*bound);
+            const auto expected = seven->process(*bound);
+            CHECK(result.audio && expected.audio);
+            for (std::size_t out = 0; out < layout.size(); ++out) {
+                const auto& actual = result.audio->planes[out];
+                const auto& want_layout = expected.audio->layout;
+                const auto match = std::ranges::find(want_layout, layout[out].role, &Speaker::role);
+                if (match == want_layout.end()) {
+                    CHECK(std::ranges::all_of(actual, [](float x) { return x == 0; }));
+                } else {
+                    const auto& want = expected.audio->planes[match - want_layout.begin()];
+                    CHECK(same_pcm(actual, want));
+                    for (float x : want) energy += double(x) * x;
+                }
+                ++planes;
+            }
+        }
+        CHECK(energy > .1);
+        for (auto profile : {OamdRenderer::profile, OamdRenderProfile::ooa_room_v1, reference_v1}) {
+            auto refused = renderer(layout, isf_matrices, profile);
+            Stream again;
+            again.submit(native);
+            CHECK(refused->process(*again.take(612)).error == Error::missing_isf_matrix);
+        }
+    }
+    std::cout << "9.1.6 approximation: " << packets.size() << " bound formats, " << planes
+              << " planes equal to ISF reference v1 at 7.1.4 or silent\n";
+}
+
 void reference_matrix_oracle() {
     const auto trim = custom_trim(6, -16, -6, .5, -.5);
     double worst{}, peak{}, largest_row_energy{};
@@ -967,6 +1013,7 @@ int main() {
     try {
         controlled_pcm(pcm_packets);
         controlled_pcm(constant_pcm_packets);
+        approximate_9_1_6_pcm(pcm_packets);
         matrix_only_30_tracks();
         cancellation();
         overlapping_height_controls();

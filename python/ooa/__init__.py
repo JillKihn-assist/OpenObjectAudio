@@ -36,7 +36,8 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5}
 OAMD_RENDER = FEATURES.index("oamd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
-NATIVE_RENDER_PROFILES = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3}
+NATIVE_RENDER_PROFILES = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3,
+                          "ooa-isf-916-approx-v1": 4}
 ROLES = ["front_left", "front_right", "centre", "lfe", "surround_left", "surround_right", "side_left",
          "side_right", "rear_left", "rear_right", "top_front_left", "top_front_right", "top_side_left",
          "top_side_right", "top_middle_left", "top_middle_right", "top_rear_left", "top_rear_right",

@@ -16,6 +16,12 @@
         }                                                                                                      \
     } while (0)
 #define INIT(type) {.struct_size = sizeof(type)}
+/* ABI 1.5 names native algorithm 4; consumers of older headers pass its value. */
+#if OOA_ABI_MINOR >= 5
+#define ISF_916_APPROX OOA_NATIVE_RENDER_OOA_ISF_916_APPROX_V1
+#else
+#define ISF_916_APPROX 4u
+#endif
 #define ARRAY(data)                                                                                            \
     (ooa_array) { data, (uint32_t)(sizeof(data) / sizeof((data)[0])), sizeof((data)[0]) }
 static ooa_api_v1 api;
@@ -123,11 +129,12 @@ static void test_native_profiles(void) {
     q.struct_size = sizeof(q);
     cfg.struct_size = sizeof(cfg);
     const uint32_t ids[] = {OOA_NATIVE_RENDER_S420_S448_V2, OOA_NATIVE_RENDER_OOA_ROOM_V1,
-                            OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1, OOA_NATIVE_RENDER_S420_S448_V1, UINT32_MAX};
+                            OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1, ISF_916_APPROX,
+                            OOA_NATIVE_RENDER_S420_S448_V1, UINT32_MAX};
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
         q.native_profile = cfg.native_profile = ids[i];
         CHECK(api.query_capability(&q, &info) == OOA_OK && info.native_render_profile_known &&
-              info.native_render_profile == ids[i] && info.supported == (native && i < 3));
+              info.native_render_profile == ids[i] && info.supported == (native && i < 4));
         renderer = (void*)1;
         if (info.supported) {
             CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK && renderer);
@@ -199,7 +206,7 @@ static void test_native_7_1_4_pcm(const ooa_frame* frame, const ooa_frame_info* 
     config.profile = OOA_OAMD_PROFILE;
     const uint32_t profiles[] = {
         OOA_NATIVE_RENDER_S420_S448_V2, OOA_NATIVE_RENDER_S420_S448_V2, OOA_NATIVE_RENDER_OOA_ROOM_V1,
-        OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1,
+        OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1, ISF_916_APPROX,
     };
     float storage[channels][stride * frames], *planes[channels];
     uint32_t strides[channels];
@@ -267,6 +274,65 @@ static void test_native_7_1_4_pcm(const ooa_frame* frame, const ooa_frame_info* 
         api.renderer_destroy(renderer);
     }
     printf("7.1.4 C API: %d planes x %d frames, max PCM error %.9g, peak %.9g\n", channels, frames, worst, peak);
+}
+
+/* TS 103 190-2 has no 9.1.6 ISF matrix. ISF_916_APPROX
+   renders the SR3.1.0.0 704 row at the 9.1.6 speakers that 7.1.4 shares and
+   leaves the wides and top sides silent; the other profiles refuse the target. */
+static void test_native_9_1_6_pcm(const ooa_frame* frame, const ooa_frame_info* info,
+                                  const ooa_signal_view* signal) {
+    static const double gains[] = {
+        0.4477916727, -0.3872392437, -0.05642524758, 0, 0.5337829194, -0.1509235218, 0.6927342562, 0.2103460729,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    enum { channels = sizeof(gains) / sizeof(gains[0]), frames = 1536 };
+    ooa_render_config config = INIT(ooa_render_config);
+    config.epoch = info->epoch;
+    config.sample_rate = info->sample_rate;
+    config.layout = OOA_9_1_6;
+    config.profile = OOA_OAMD_PROFILE;
+    config.native_profile_known = 1;
+    static float storage[channels][frames];
+    float* planes[channels];
+    for (uint32_t ch = 0; ch < channels; ++ch)
+        planes[ch] = storage[ch];
+    ooa_audio_buffer buffer = {sizeof(buffer), channels, frames, planes, NULL};
+    const uint32_t refused[] = {OOA_NATIVE_RENDER_S420_S448_V2, OOA_NATIVE_RENDER_OOA_ROOM_V1,
+                                OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1};
+    for (size_t p = 0; p < sizeof(refused) / sizeof(refused[0]); ++p) {
+        config.native_profile = refused[p];
+        ooa_renderer* renderer = NULL;
+        CHECK(api.renderer_create(&config, &renderer) == OOA_OK && renderer);
+        ooa_render_result result = INIT(ooa_render_result);
+        CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_UNSUPPORTED && !result.output_frames);
+        api.renderer_destroy(renderer);
+    }
+    config.native_profile = ISF_916_APPROX;
+    ooa_renderer* renderer = NULL;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_OK && renderer);
+    ooa_render_result result = INIT(ooa_render_result);
+    CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK && result.native_profile_known &&
+          result.native_profile == ISF_916_APPROX && result.output_frames == frames &&
+          result.start_sample == info->start_sample);
+    double worst = 0, peak = 0;
+    for (uint32_t ch = 0; ch < channels; ++ch) {
+        for (uint64_t n = 0; n < frames; ++n) {
+            const double source = signal->samples[n * signal->sample_stride];
+            const int64_t time = info->start_sample + (int64_t)n;
+            const double ramp = time < 0 ? 0 : (time < 7 ? (time + 1) / 8.0 : 1);
+            const double sample = storage[ch][n];
+            if (gains[ch] == 0)
+                CHECK(sample == 0);
+            const double error = fabs(sample - source * gains[ch] * ramp);
+            CHECK(error < 2e-6);
+            worst = fmax(worst, error);
+            peak = fmax(peak, fabs(sample));
+        }
+    }
+    CHECK(peak > .01);
+    api.renderer_destroy(renderer);
+    printf("9.1.6 ISF approximation C API: %d planes x %d frames, max PCM error %.9g, peak %.9g\n", channels, frames,
+           worst, peak);
 }
 
 static void test_native_isf_pcm(const char* room) {
@@ -346,6 +412,7 @@ static void test_native_isf_pcm(const char* room) {
     ooa_render_result result = INIT(ooa_render_result);
     const uint32_t profiles[] = {
         OOA_NATIVE_RENDER_S420_S448_V2, OOA_NATIVE_RENDER_OOA_ROOM_V1, OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1,
+        ISF_916_APPROX,
     };
     /* Annex A.2.1 M2 stereo row. The residual centre term on each plane is
        -0.056425247341394424 * (10^(-6/20) - 1) / sqrt(2). */
@@ -364,7 +431,9 @@ static void test_native_isf_pcm(const char* room) {
         } else {
             CHECK(status == OOA_OK && result.output_frames == frames && result.committed_frames == frames &&
                   result.start_sample == info.start_sample && result.epoch == info.epoch);
-            const double* gains = coefficients[profiles[p] == OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1];
+            /* The 9.1.6 approximation renders other targets as ISF reference v1. */
+            const double* gains = coefficients[profiles[p] == OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1 ||
+                                               profiles[p] == ISF_916_APPROX];
             double peak = 0;
             for (uint64_t i = info.codec_valid.begin; i < info.codec_valid.end; ++i) {
                 if (info.start_sample + (int64_t)i < 7)
@@ -381,6 +450,7 @@ static void test_native_isf_pcm(const char* room) {
         api.renderer_destroy(renderer);
     }
     test_native_7_1_4_pcm(frame, &info, &signal);
+    test_native_9_1_6_pcm(frame, &info, &signal);
     api.frame_release(frame);
 }
 
@@ -699,7 +769,7 @@ static void test_native_9_1_6(void) {
     cfg.profile = OOA_OAMD_PROFILE;
     cfg.native_profile_known = 1;
     const uint32_t ids[] = {OOA_NATIVE_RENDER_S420_S448_V2, OOA_NATIVE_RENDER_OOA_ROOM_V1,
-                            OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1};
+                            OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1, ISF_916_APPROX};
     for (size_t p = 0; p < sizeof(ids) / sizeof(ids[0]); ++p) {
         cfg.native_profile = ids[p];
         ooa_renderer* renderer = (void*)1;
