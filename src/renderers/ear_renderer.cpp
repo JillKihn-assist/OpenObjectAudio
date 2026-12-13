@@ -756,8 +756,10 @@ struct EarRenderer::HoaDecoder {
     std::size_t channels;
     std::vector<Node> quadrature;
     std::vector<double> virtual_gains; // [node][channel], computed on first use.
-    using Key = std::pair<HoaNormalization, std::vector<std::pair<std::uint32_t, std::int32_t>>>;
-    std::map<Key, std::vector<double>> designs; // [channel][component] per component set.
+    // At most one unscaled N3D column per ACN, independent of the subset,
+    // signal order and input normalisation of the current element.
+    using Harmonic = std::pair<std::uint32_t, std::int32_t>;
+    std::map<Harmonic, std::vector<double>> columns;
     std::vector<float> gain;
 
     static double factorial_ratio(std::uint32_t n, std::uint32_t m) { // (n - m)! / (n + m)!
@@ -777,25 +779,32 @@ struct EarRenderer::HoaDecoder {
         return fuma[n][m] * sn3d;
     }
 
-    const std::vector<double>& design(const HoaScene& hoa) {
-        Key key{hoa.normalization, {}};
+    void prepare(const HoaScene& hoa) {
+        std::vector<HoaComponent> missing;
         std::uint32_t top = 0;
         for (const auto& c : hoa.components) {
-            key.second.push_back({c.order, c.degree});
+            if (columns.contains({c.order, c.degree})) continue;
+            missing.push_back(c);
             top = std::max(top, c.order);
         }
-        if (auto found = designs.find(key); found != designs.end()) return found->second;
+        if (missing.empty()) return;
         if (virtual_gains.empty()) {
-            virtual_gains.reserve(quadrature.size() * channels);
+            std::vector<double> gains;
+            gains.reserve(quadrature.size() * channels);
             std::vector<double> direct(channels), diffuse(channels);
             for (const auto& node : quadrature) {
                 ear::ObjectsTypeMetadata metadata;
                 metadata.position = ear::PolarPosition{node.azimuth, node.elevation, 1};
-                calculator.calculate(metadata, direct, diffuse);
-                virtual_gains.insert(virtual_gains.end(), direct.begin(), direct.end());
+                try {
+                    calculator.calculate(metadata, direct, diffuse);
+                } catch (const ear::invalid_argument&) {
+                    throw RenderError::unsupported_hoa;
+                }
+                gains.insert(gains.end(), direct.begin(), direct.end());
             }
+            virtual_gains.swap(gains);
         }
-        const std::size_t count = hoa.components.size();
+        const std::size_t count = missing.size();
         std::vector<double> d(channels * count), y(count), legendre((top + 1) * (top + 1));
         // The N3D harmonics of the components at node p, into y.
         const auto harmonics = [&](const Node& node) {
@@ -813,7 +822,7 @@ struct EarRenderer::HoaDecoder {
             }
             const double azimuth = node.azimuth * std::numbers::pi / 180;
             for (std::size_t k = 0; k < count; ++k) {
-                const auto& c = hoa.components[k];
+                const auto& c = missing[k];
                 const auto m = static_cast<std::uint32_t>(std::abs(c.degree));
                 const double angle = c.degree > 0   ? std::numbers::sqrt2 * std::cos(m * azimuth)
                                      : c.degree < 0 ? std::numbers::sqrt2 * std::sin(m * azimuth)
@@ -827,31 +836,28 @@ struct EarRenderer::HoaDecoder {
             for (std::size_t ch = 0; ch < channels; ++ch)
                 for (std::size_t k = 0; k < count; ++k) d[ch * count + k] += quadrature[p].weight * g[ch] * y[k];
         }
-        double power = 0;
-        for (const auto& node : quadrature) {
-            harmonics(node);
-            double sum = 0;
-            for (std::size_t ch = 0; ch < channels; ++ch) {
-                double out = 0;
-                for (std::size_t k = 0; k < count; ++k) out += d[ch * count + k] * y[k];
-                sum += out * out;
-            }
-            power += node.weight * sum;
-        }
-        const double scale = 1 / std::sqrt(power);
+        // Bound quadrature roundoff before normalisation. For example,
+        // a vertical dipole has zero projection on a horizontal ring.
+        const double tolerance = quadrature.size() * std::numeric_limits<double>::epsilon();
         for (std::size_t k = 0; k < count; ++k) {
-            const auto& c = hoa.components[k];
-            const auto m = static_cast<std::uint32_t>(std::abs(c.degree));
-            const double conversion = norm(HoaNormalization::n3d, c.order, m) / norm(hoa.normalization, c.order, m);
-            for (std::size_t ch = 0; ch < channels; ++ch) d[ch * count + k] *= scale * conversion;
+            std::vector<double> column(channels);
+            for (std::size_t ch = 0; ch < channels; ++ch) {
+                const double v = d[ch * count + k];
+                column[ch] = std::abs(v) <= tolerance ? 0 : v;
+            }
+            columns.emplace(Harmonic{missing[k].order, missing[k].degree}, std::move(column));
         }
-        return designs.emplace(std::move(key), std::move(d)).first->second;
     }
 
-    // Each component's signal, scaled by the element's IAMF gains, through its
-    // column of the decode matrix.
     void render(const HoaScene& hoa, const SceneFrame& frame, RenderedAudio& out) {
-        const auto& d = design(hoa);
+        prepare(hoa);
+        // N3D components are orthonormal under the sphere average. The
+        // quadrature integrates their products exactly (degree <= 62).
+        double power = 0;
+        for (const auto& c : hoa.components)
+            for (const auto v : columns.at({c.order, c.degree})) power += v * v;
+        if (power == 0) return;
+        const double scale = 1 / std::sqrt(power);
         const auto& info = out.info;
         gain.clear();
         if (!hoa.iamf_gains.empty()) {
@@ -862,11 +868,13 @@ struct EarRenderer::HoaDecoder {
                 gain[n] = static_cast<float>(std::pow(10.0, db / 20.0));
             }
         }
-        const std::size_t count = hoa.components.size();
-        for (std::size_t k = 0; k < count; ++k) {
-            const auto& signal = frame.plane(hoa.components[k].signal)->samples;
+        for (const auto& c : hoa.components) {
+            const auto& signal = frame.plane(c.signal)->samples;
+            const auto& column = columns.at({c.order, c.degree});
+            const auto m = static_cast<std::uint32_t>(std::abs(c.degree));
+            const double conversion = norm(HoaNormalization::n3d, c.order, m) / norm(hoa.normalization, c.order, m);
             for (std::size_t ch = 0; ch < channels; ++ch) {
-                const auto coefficient = static_cast<float>(d[ch * count + k]);
+                const auto coefficient = static_cast<float>(column[ch] * scale * conversion);
                 if (coefficient == 0) continue;
                 auto& plane = out.planes[targets[ch]];
                 if (gain.empty()) {

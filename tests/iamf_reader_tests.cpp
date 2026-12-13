@@ -377,6 +377,48 @@ void test_named_beds() {
 // with sixteen channels from nine substreams in another order, five of them
 // silent (channel_mapping 255).
 void test_ambisonics() {
+    // One coupled stream, two input columns. Q15 rows produce W = L/2,
+    // Y = -R/2, Z = (L+R)/4 and X = (R-L)/2.
+    auto projected = [](Bytes matrix) {
+        Bytes payload{30, 1 << 5, 1, 1, 40, 0, 1, 4, 1, 1};
+        append(payload, matrix);
+        return obu(audio_element, payload);
+    };
+    auto with_element = [](const Bytes& el) {
+        auto bytes = ia_sequence_header();
+        append(bytes, lpcm_codec_config(1, frame));
+        append(bytes, el);
+        append(bytes, mix_presentation_obu(100, 48000, {{30, 31, -6 * 256, {}, {}}}, 32));
+        append(bytes, obu(temporal_delimiter, {}));
+        return bytes;
+    };
+    Bytes matrix;
+    for (int q : {16384, 0, 8192, -16384, 0, -16384, 8192, 16384}) be16(matrix, std::uint16_t(q));
+    auto input = with_element(projected(matrix));
+    std::vector<std::int16_t> stereo;
+    for (unsigned i = 0; i < frame; ++i) {
+        stereo.push_back(tone(0, i));
+        stereo.push_back(tone(1, i));
+    }
+    append(input, lpcm_frame(40, stereo));
+    const auto projected_frames = decode(input);
+    CHECK(projected_frames.size() == 1 && projected_frames.front().scene);
+    const auto& projected_hoa = std::get<HoaScene>(projected_frames.front().scene->data().elements.at(0).content);
+    CHECK(projected_hoa.components.size() == 4 && projected_hoa.iamf_gains.at(0).at(0).gain_db.start == -6);
+    const auto& projected_pcm = element(projected_frames.front(), 30).planes;
+    for (unsigned i = 0; i < frame; ++i) {
+        const auto l = tone(0, i) / 32768.0f, r = tone(1, i) / 32768.0f;
+        unsigned k = 0;
+        for (const auto want : {l / 2, -r / 2, (l + r) / 4, (r - l) / 2})
+            CHECK(projected_pcm.at(k++).samples.at(i) == want);
+    }
+    matrix.pop_back();
+    for (const auto& invalid : {projected(matrix), ambisonics_element(30, 1, {40}, {0, 1, 255, 0})}) {
+        IamfDescriptors directory;
+        IamfDiagnostic diag;
+        CHECK(describe_iamf(with_element(invalid), true, directory, diag) == IamfStatus::invalid_data);
+    }
+
     struct Case {
         std::vector<std::uint8_t> mapping;
         unsigned substreams;
