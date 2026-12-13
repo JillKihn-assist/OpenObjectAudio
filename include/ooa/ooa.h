@@ -1274,7 +1274,8 @@ typedef struct {
        shortest way at constant speed, before the first it holds that one and
        after the last it stays. liboar takes the pose at the end of each block
        and turns there from the last block's in steps of 32 samples; it leaves
-       turns of less than one degree for later. renderer_reset discards the
+       turns below one degree for later (1.0001 degrees for scene filters).
+       renderer_reset discards the
        poses; without any the head looks along y. A quaternion whose length is
        not 1 (within 0.001), a sample before the last one's or a nonzero
        reserved field returns OOA_INVALID_ARGUMENT, and a renderer for

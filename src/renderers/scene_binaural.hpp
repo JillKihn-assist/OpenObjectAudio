@@ -76,7 +76,7 @@ public:
     // constant speed, before the first it holds that one and after the last it
     // stays. A pose for the last one's sample replaces it. liboar takes the
     // pose at the end of each block and turns there from the last block's in
-    // steps of 32 samples; it leaves turns of less than one degree for later.
+    // steps of 32 samples; turns below 1.0001 degrees accumulate.
     // reset() discards the poses; without any the head looks along y. A
     // quaternion that is not finite or not of length 1 (within 0.001), or a
     // sample before the last one's, returns invalid_head_pose.
