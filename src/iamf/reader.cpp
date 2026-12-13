@@ -108,7 +108,7 @@ struct IamfReader::State {
     // Data OBUs libiamf took since it last completed a temporal unit.
     std::set<std::uint64_t> unit_substreams;
     bool unit_open{};
-    std::optional<std::uint64_t> undecoded; // Start of a complete unit libiamf gave no frame for.
+    std::optional<std::uint64_t> undecoded; // Start of a unit libiamf skipped before the next one.
     std::uint64_t call_units{};             // Units delivered before the current decode call.
 
     explicit State(IamfReaderConfig c) : config(c), next_sample(c.start_sample) { open(); }
@@ -299,17 +299,22 @@ struct IamfReader::State {
     void on_element(const IAMF_ObservedElementFrame& f) {
         const auto* info = element(f.element->element_id);
         if (!info) return observer_fail(IamfStage::element, IamfStatus::invalid_data, "unknown element");
+        if (f.skip > f.frames || f.padding > f.frames - f.skip)
+            return observer_fail(IamfStage::element, IamfStatus::invalid_data, "codec trim exceeds frame", info->id);
         if (pending.elements.empty()) {
             pending.info.sample_rate = info->sample_rate;
             pending.info.sample_count = f.frames;
             if (f.skip || f.padding) {
                 pending.info.codec_valid.begin = f.skip;
-                pending.info.codec_valid.end = f.frames - std::min(f.padding, f.frames);
+                pending.info.codec_valid.end = f.frames - f.padding;
             }
         } else if (f.frames != pending.info.sample_count || info->sample_rate != pending.info.sample_rate) {
             return observer_fail(IamfStage::element, IamfStatus::unsupported,
                                  "elements of one unit differ in frame length or rate", info->id);
         }
+        if (pending.info.codec_valid.begin.value_or(0) != f.skip ||
+            pending.info.codec_valid.end.value_or(f.frames) != f.frames - f.padding)
+            return observer_fail(IamfStage::element, IamfStatus::invalid_data, "elements disagree on codec trim", info->id);
         if (f.channels != info->channels)
             return observer_fail(IamfStage::element, IamfStatus::invalid_data, "channel count changed", info->id);
         IamfElementFrame out;
@@ -607,7 +612,7 @@ struct IamfReader::State {
             // unit followed by another within one call's bytes was dropped,
             // also when libiamf went on to deliver the next one in that call.
             if (obu.type == obu_temporal_delimiter || (!remaining_streams && !(obu.flags & 4) && !descriptor(obu.type))) {
-                if (unit_open && unit_complete()) {
+                if (unit_open) {
                     undecoded = unit_offset;
                     return;
                 }
@@ -632,7 +637,7 @@ struct IamfReader::State {
         }
     }
 
-    // At the end of the stream, a temporal unit whose audio frames libiamf
+    // At a unit boundary or EOF, a temporal unit whose audio frames libiamf
     // started to receive but never completed is truncation; libiamf itself
     // drops it without an error.
     IamfStatus check_last_unit() {
@@ -643,7 +648,8 @@ struct IamfReader::State {
             for (auto s : substreams[e.id])
                 if (!unit_substreams.contains(s)) missing += (missing.empty() ? "" : ", ") + std::to_string(s);
         return fail(IamfStage::obu, IamfStatus::invalid_data, unit_offset,
-                    "stream ends inside temporal unit " + std::to_string(units) + "; missing substreams " + missing);
+                    std::string(undecoded ? "incomplete temporal unit " : "stream ends inside temporal unit ") +
+                        std::to_string(undecoded ? call_units : units) + "; missing substreams " + missing);
     }
 
     IamfStatus after_call(int result, std::uint64_t offset) {
@@ -700,7 +706,7 @@ struct IamfReader::State {
             if (undecoded) {
                 // The frame libiamf delivered in this call is of a later unit.
                 if (unit_delivered) ready.pop_back();
-                return undecoded_unit();
+                return check_last_unit();
             }
             if (!taken) break;
             if (unit_delivered) {

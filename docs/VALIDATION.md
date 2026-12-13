@@ -491,7 +491,7 @@ MP4：`test_000020_s.mp4`、`test_000023_f.mp4`（分片）与 `test_000212_s.mp
 
 ### IAMF 中的 AAC
 
-`ooa.iamf_aac` 用参考前缀中 FFmpeg 9.0.2 的 AAC 编码器自写码流（每个子流单独编码，耦合对为立体声，每声道 96 kbit/s，不用 PNS），规则见[格式说明](formats/iamf-oar.md#aac)。2026-12-12 完整 SDK 工作流的 Linux 三个任务与 Windows 都运行这一测试，下列数值取自 Linux Ninja Multi-Config 任务。
+`ooa.iamf_aac` 用参考前缀中 FFmpeg 9.0.2 的 AAC 编码器自写码流（每个子流单独编码，耦合对为立体声，每声道最高 96 kbit/s，不用 PNS，另以单声道遍历全部 13 档采样率），规则见[格式说明](formats/iamf-oar.md#aac)。2026-12-12 完整 SDK 工作流的 Linux 三个任务与 Windows 都运行这一测试，下列数值取自 Linux Ninja Multi-Config 任务。
 
 读取器的每个平面（含被裁剪的样本）与参考前缀的 AAC 解码器解码同一批包的结果之差为 0。每个声道是自己的线性扫频（声道 k 从 200 + 150k Hz 到 3000 + 400k Hz），裁剪后的输出在 ±1200 个样本内与源信号最吻合的偏移：
 
