@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/adm_reader.hpp>
+#include <ooa/adm_writer.hpp>
 #include <ooa/renderer.hpp>
 
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <stdexcept>
+#include <string>
 #include <utility>
+#include <vector>
 
 #ifdef OOA_TEST_COEXISTENCE
 void check_coexistence();
@@ -115,6 +119,39 @@ void check_catalogue(const std::filesystem::path& path) {
           catalogue.programmes[1].end == "01:00:00.00008S48000", "incorrect programme catalogue");
 }
 
+// Writes a stereo bed through the installed SDK and reads it back.
+void check_writer() {
+    std::random_device random;
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("ooa-installed-adm-" + std::to_string(random()) + ".wav");
+    ooa::AdmWriterDescription description;
+    description.sample_format = ooa::AdmWriterSampleFormat::int16;
+    description.items.emplace_back(ooa::AdmWriterBed{"Stereo", "0+2+0"});
+    description.programmes.push_back({"Main", {0}});
+    const float left[]{0.25f, -0.25f}, right[]{-0.5f, 0.5f};
+    const float* planes[]{left, right};
+    auto writer = ooa::AdmWriter::create(path, std::move(description));
+    writer->write(planes, 2);
+    const auto result = writer->finish();
+    writer.reset();
+    try {
+        auto reader = ooa::AdmReader::open(path);
+        const auto metadata = reader->metadata();
+        check(metadata->readable_frames == 2 && metadata->declared_programme_frames == 2 &&
+              metadata->selected_programme == result.programme_ids.at(0), "incorrect written programme");
+        const auto& l = track_source(*metadata, 1);
+        const auto& r = track_source(*metadata, 2);
+        check(l.uid == result.tracks.at(0).uid && r.uid == result.tracks.at(1).uid, "incorrect written tracks");
+        const auto frame = reader->read(2);
+        check(frame && frame->plane(l.signal)->samples == std::vector<float>{0.25f, -0.25f} &&
+              frame->plane(r.signal)->samples == std::vector<float>{-0.5f, 0.5f}, "incorrect written PCM");
+    } catch (...) {
+        std::filesystem::remove(path);
+        throw;
+    }
+    std::filesystem::remove(path);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -127,10 +164,11 @@ int main(int argc, char** argv) {
         check_reader(fixtures / "common-stereo.wav");
         check_xml_error(fixtures / "invalid-axml.wav");
         check_catalogue(fixtures / "programmes.wav");
+        check_writer();
 #ifdef OOA_TEST_COEXISTENCE
         check_coexistence();
 #endif
-        std::cout << "ADM SDK catalogue, read, seek, retained frames and stereo rendering verified\n";
+        std::cout << "ADM SDK catalogue, read, seek, retained frames, stereo rendering and writing verified\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
