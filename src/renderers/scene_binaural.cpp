@@ -12,6 +12,7 @@ extern "C" {
 #include <limits>
 #include <mutex>
 #include <numbers>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -243,6 +244,7 @@ struct SceneBinauralRenderer::Backend {
     std::int64_t origin{};     // First input frame's sample, before delay compensation.
     std::uint32_t delay{};
     HeadPose reached;          // The head's pose at the end of the last block.
+    std::optional<HeadPose> approach; // Last turn into the identity dead zone.
 
     Backend(const BinauralFilterSet& set, std::uint32_t block_samples) : block(block_samples), selected(&set) {
         ready.resize(2);
@@ -253,6 +255,7 @@ struct SceneBinauralRenderer::Backend {
         position = 0;
         filled = 0;
         reached = {};
+        approach.reset();
     }
     Instance* find(const BinauralFilterSet& set) noexcept {
         for (auto& instance : instances)
@@ -287,7 +290,14 @@ struct SceneBinauralRenderer::Backend {
     void advance_pose(std::uint64_t offset) {
         const auto pose = head.advance(media_sample(offset));
         const auto dot = pose.w * reached.w + pose.x * reached.x + pose.y * reached.y + pose.z * reached.z;
-        if (std::abs(dot) <= std::cos(std::numbers::pi / 360)) reached = pose;
+        const auto threshold = std::cos(std::numbers::pi / 360);
+        const bool near_identity = std::abs(pose.w) > threshold;
+        if (std::abs(dot) > threshold || (near_identity && std::abs(reached.w) > threshold)) return;
+        // A rotation near identity can be reached from a larger rotation,
+        // even though a fresh liboar instance would skip it from rest.
+        if (near_identity) approach = reached;
+        else approach.reset();
+        reached = pose;
     }
 
     // Renders the collected block through every set and queues the sum.
@@ -296,6 +306,7 @@ struct SceneBinauralRenderer::Backend {
             // At the start of the stream the head is already in its pose.
             if (position == block) advance_pose(0);
             const auto previous = reached;
+            const auto from = approach;
             advance_pose(position);
             for (auto& instance : instances) {
                 // A first block takes the pose at its end throughout: a silent
@@ -304,6 +315,7 @@ struct SceneBinauralRenderer::Backend {
                     auto bed = instance->bed, lfe = instance->lfe;
                     std::fill(instance->bed.begin(), instance->bed.end(), 0.0f);
                     std::fill(instance->lfe.begin(), instance->lfe.end(), 0.0f);
+                    if (from && (!instance->turn(*from) || !instance->render())) return RenderError::backend_failure;
                     if (!instance->turn(previous) || !instance->render()) return RenderError::backend_failure;
                     instance->bed = std::move(bed);
                     instance->lfe = std::move(lfe);
