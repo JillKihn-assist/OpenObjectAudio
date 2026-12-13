@@ -578,6 +578,23 @@ Linux sanitizer 构建采用 `-O1 -g1`，libadm、Expat 和 libear 同样启用 
 
 Linux 与 Windows 完整配置继续运行安装后的 IAMF 参考音频、MP4 等价、Opus 和 E-AC-3/JOC 9.1.6 声道身份检查。三平台 Release 任务均完成长流资源观测，完整 SDK 的再次构建确认全部依赖得到复用。格式、profile 与渲染目标的支持边界仍以[支持矩阵](SUPPORT.md)为准。
 
+## ABI 1.4 宿主与最小依赖组合
+
+2026-12-13 的 GitHub Actions 验证对应提交 `2398afe8f387eeebf512bffc226418c1d9f42930`，库版本 `0.2.0`，当前 ABI 1.5。[ABI 1.4 宿主](../tests/abi/1.4/clients/README.md)是 ABI 1.4 发布提交 `e8e099fc1ec2f41954a8ba3aa0047194edfc6534` 的全部 C 宿主与素材写入程序，用该提交的 `ooa.h` 编译。
+
+| 运行 | 结果 |
+| --- | --- |
+| [Linux 完整 SDK](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49061265058) | 完整配置 Release（Unix Makefiles、Ninja Multi-Config）与 ASan/UBSan：CTest 各 68/68，ABI 1.4 宿主 8/8；仅读取配置：CTest 41/41，ABI 1.4 宿主 4 项（ADM 播放示例因无渲染器跳过）；仅 ADM 读取配置：CTest 30/30，ABI 1.4 宿主 5 项（两个播放宿主按能力跳过） |
+| 同上，旧二进制 | 三个 Release 配置各从发布提交构建 ABI 1.4 核心 SDK，宿主链接它后删除该 SDK；`ldd` 确认每个宿主所需的 `libooa.so.0` 都解析到所测 SDK 的 `libooa.so.0.2.0`，随后完整配置 8/8、仅读取 4/4、仅 ADM 读取 5/5 通过（跳过项同上） |
+| [macOS 完整 SDK](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49061266810) | CTest 68/68，ABI 1.4 宿主 8/8 |
+| [Windows 完整 SDK](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49061268523) | CTest 66/66，ABI 1.4 宿主 8/8 |
+| [Windows IAMF/OAR 独立配置](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49061307076) | CTest 34/34，ABI 1.4 宿主 6 项：IAMF 宿主与示例通过，ADM 入口按能力返回 `OOA_UNSUPPORTED`，播放宿主因不解码 JOC 跳过 |
+| [默认核心](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49061245341) | Windows、macOS、Linux x64/arm64 与 Python 3.9 全部通过；ABI 1.4 宿主 3 项（通用 C API 通过、ADM 入口按能力返回、播放宿主跳过） |
+
+完整配置的 8 项依次为通用 C API、播放宿主（逐样本对照连续播放的 seek 与目标切换）、ADM 素材写入、ADM C API、ADM 播放示例、IAMF 素材写入、IAMF C API 与 IAMF 播放示例。宿主源码除五处断言外与发布提交逐字节相同：四处是 ABI 1.4 不支持而现在支持的功能（OAMD 与 ADM 场景渲染到 7.1.4/9.1.6、IAMF 动画对象逐单元绑定、贝塞尔元素增益），一处是 ABI 1.5 扩展了更新视图后 `required_size` 报告新的完整大小。首轮运行中这处断言在 Linux 与 macOS 失败，由此确认 ABI 1.4 宿主只依赖 `required_size` 不小于其结构大小。
+
+仅 ADM 读取配置（`--config adm-read`）只链接 libadm、Expat 与 libbw64，不含 FFmpeg、KISS FFT、渲染器与 CLI，能力查询只报告 `adm_read`；它复用完整配置 Release 任务的依赖缓存。
+
 ## 离线manifest工具
 
 `tools/corpus_manifest.py`仅读取本地文件，使用Python标准库逐块计算SHA-256。`record`生成单资产manifest，多个记录可合并到同一`assets`数组；`verify`核对必需追溯字段、实际长度与哈希。许可文本和授权判断由登记者提供；`matched`仅表示文件身份一致。
