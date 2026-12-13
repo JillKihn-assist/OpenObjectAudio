@@ -59,7 +59,8 @@ class SubblockView(C.Structure):
 
 
 class OarConfig(C.Structure):
-    _fields_ = [("struct_size", U32), ("required_flags", U32), ("target", U32), ("position_unit_samples", U32)]
+    _fields_ = [("struct_size", U32), ("required_flags", U32), ("target", U32), ("position_unit_samples", U32),
+                ("binaural_filters", C.c_char_p)]
 
 
 class OarInfo(C.Structure):
@@ -404,10 +405,13 @@ class OarRenderer:
     target is one of TARGETS. The renderer takes its sample rate, block size
     and presentation from the first frame. process() returns the whole block
     and its codec_valid range; drain() returns the pending filter tail once,
-    then None.
+    then None. With target binaural, binaural_filters names the filter set
+    (Library.binaural_filters()) for every element that passes the filters,
+    in place of each element's own.
     """
 
-    def __init__(self, library, frame: IamfFrame, target: str, *, position_unit_samples: int = 0):
+    def __init__(self, library, frame: IamfFrame, target: str, *, position_unit_samples: int = 0,
+                 binaural_filters: Optional[str] = None):
         library.require("oar_render")
         if target not in TARGETS:
             raise ValueError(f"target must be one of {', '.join(TARGETS)}")
@@ -417,6 +421,8 @@ class OarRenderer:
         config = sized(OarConfig)
         config.target = TARGETS[target]
         config.position_unit_samples = unsigned("position_unit_samples", position_unit_samples, 32)
+        if binaural_filters is not None:
+            config.binaural_filters = binaural_filters.encode()
         d = sized(DiagnosticStruct)
         status = _call(library, "oar_create", C.addressof(config), frame.handle(), C.byref(self._handle),
                        C.addressof(d))

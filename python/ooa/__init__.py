@@ -173,7 +173,8 @@ TABLE = [
     ("iamf_sub_mix", None, 5), ("iamf_mix_element", None, 5), ("iamf_mix_layout", None, 5),
     ("iamf_mp4_open", None, 5), ("iamf_mp4_release", None, 5), ("iamf_mp4_info", None, 5),
     ("iamf_mp4_track", None, 5), ("iamf_mp4_sample", None, 5), ("iamf_mp4_edit", None, 5),
-    ("iamf_mp4_locate", None, 5), ("adm_complementary_group", (I32, P, U64, P), 5)]
+    ("iamf_mp4_locate", None, 5), ("adm_complementary_group", (I32, P, U64, P), 5),
+    ("binaural_filters", None, 5), ("renderer_set_binaural_filters", None, 5)]
 
 
 class Table(C.Structure):
@@ -394,12 +395,20 @@ class Library:
 
     def renderer(self, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: str | None = None, cold_start_first_target: bool = False, screen="default",
-                 decorrelate: bool = False, binaural_block_samples: int | None = None):
+                 decorrelate: bool = False, binaural_block_samples: int | None = None,
+                 binaural_filters: str | None = None):
         """A scene or native OAMD renderer for a named layout. See ooa.render.Renderer."""
         from .render import Renderer
         return Renderer(self, layout, sample_rate=sample_rate, epoch=epoch, profile=profile,
                         native_profile=native_profile, cold_start_first_target=cold_start_first_target,
-                        screen=screen, decorrelate=decorrelate, binaural_block_samples=binaural_block_samples)
+                        screen=screen, decorrelate=decorrelate, binaural_block_samples=binaural_block_samples,
+                        binaural_filters=binaural_filters)
+
+    def binaural_filters(self):
+        """The named sets of binaural filters in the library (feature oar_render), as
+        ooa.render.BinauralFilterSet."""
+        from .render import binaural_filters
+        return binaural_filters(self)
 
     def iamf_reader(self, *, presentation: int | None = None, epoch: int = 0, start_sample: int = 0):
         """A reader of raw IAMF bytes (ABI 1.3). See ooa.iamf.IamfReader."""

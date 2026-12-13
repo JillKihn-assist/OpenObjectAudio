@@ -1539,6 +1539,18 @@ class IamfFileTests(unittest.TestCase):
         self.assertGreater(sum(v * v for v in left[1840:]) + sum(v * v for v in right[1840:]), 0)
         units = [r for r in rows if r["type"] == "unit"]
         self.assertEqual([u["render"]["last"] for u in units], [False, False, False, True])
+        # A filter set by name in place of the element's own.
+        self.assertIsNone(segment["binaural_filters"])
+        output = self.work / "direct.wav"
+        self.run_cli("render", self.iamf, "--presentation", 2, "--target", "binaural", "--binaural-filters", "oar-direct",
+                     "-o", output)
+        segment, = [r for r in self.rows(output) if r["type"] == "segment"]
+        self.assertEqual((segment["binaural_filters"], segment["tail_samples"]), ("oar-direct", 255))
+        self.assertEqual(len(self.planes(output, 2)[0]), 1840 + 255)
+        for args in (("--target", "binaural", "--binaural-filters", "direct"),
+                     ("--target", "2.0", "--binaural-filters", "oar-direct")):
+            with self.subTest(args=args):
+                self.run_cli("render", self.iamf, *args, "-o", output, "--overwrite", code=2)
 
     def test_renders_lpcm_at_its_own_sample_rate(self):
         """44.1 kHz LPCM in 441-sample units renders at 44.1 kHz: the catalogue, the WAVE header and the
@@ -2234,6 +2246,17 @@ class AdmFileTests(unittest.TestCase):
                 self.assertEqual({r["render"]["delay_samples"] for r in rows if r["type"] == "frame"}, {delay})
                 end, = [r for r in rows if r["type"] == "tail"]
                 self.assertEqual((end["start_sample"], end["samples"], end["delay_samples"]), (4, tail, delay))
+                self.assertEqual(segment["binaural_filters"], "oar-ambient")
+        # The anechoic set has shorter filters.
+        self.run_cli("render", self.work / "parents.wav", "--target", "binaural", "--binaural-filters", "oar-direct",
+                     "-o", output, "--overwrite")
+        self.assertEqual([len(p) for p in wave_planes(output)], [4 + 255 + 255] * 2)
+        rows = [json.loads(line) for line in Path(str(output) + ".jsonl").read_text().splitlines()]
+        self.assertEqual([r["binaural_filters"] for r in rows if r["type"] == "segment"], ["oar-direct"])
+        for args in (("--target", "binaural", "--binaural-filters", "direct"),
+                     ("--target", "5.1", "--binaural-filters", "oar-direct")):
+            with self.subTest(args=args):
+                self.run_cli("render", self.work / "parents.wav", *args, "-o", output, "--overwrite", code=2)
 
     def test_complementary_choice_and_alternative_values(self):
         rows = self.rows("inspect", self.work / "selection.wav", "--complementary", "AO_1002")

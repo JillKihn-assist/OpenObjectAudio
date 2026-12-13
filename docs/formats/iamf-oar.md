@@ -58,6 +58,20 @@ OAR 的 C 接口（[`oar.h`](https://github.com/AOMediaCodec/oar/blob/v1.0.0/inc
 
 OAR 的双耳渲染器（OBR）把通道和对象元素编码为三阶 Ambisonics，再与按球谐系数分解的 HRIR/BRIR 卷积。三种配置的滤波器以 WAV 字节数组形式嵌在 liboar 源码中（`binaural_filters_*.cc`，48 kHz），文件头声明 BSD-3-Clause-Clear 与 AOM 专利许可 1.0。OAR 规范 §4.2.5 只说明系数随 liboar 提供，规范与仓库都没有写明这些响应的测量来源数据集。因此本库按仓库许可使用与分发这些系数，并在文档和安装包中如实说明来源数据集未公开；耳机 profile 的验证以真实两耳响应的行为（时间差、声级差与频谱差异）为准。
 
+三种配置各有名称，供 C++、C、Python 接口与 CLI 选择：
+
+| 名称 | IAMF `binaural_filter_profile` | 内容 | 长度（48 kHz 样本） | SHA-256 |
+| --- | --- | --- | --- | --- |
+| `oar-ambient` | 0（缺省） | 带中等房间反射的响应 | 8192 | `19fb87fd…5316c` |
+| `oar-direct` | 1 | 消声的头部相关响应 | 256 | `6bf2271c…5e23d` |
+| `oar-reverberant` | 2 | 带较强房间反射的响应 | 8192 | `4251f100…1c679` |
+
+[清单](../../third_party/oar/binaural-filters.json)记录来源提交、许可、每个文件的阶、耳、声道数与摘要，随 SDK 安装。每套含 1–4 阶、左右耳共 8 份 16 位 WAV，摘要按此顺序覆盖全部 8 份。映射：第 k 个声道是该耳对 AmbiX（ACN 顺序、SN3D）第 k 个分量的响应，样本除以 32767 为滤波系数；声道和对象元素编码为三阶，场景元素使用自身的阶。声源的响应等于各声道按其方向的实球谐函数值加权求和。
+
+`binaural_filter_sets()`（`ooa/binaural_filters.hpp`）列出这些配置。`OarRendererConfig::binaural_filters` 为空时，每个元素使用自己的 `binaural_filter_profile`；给出名称时，所有经过双耳滤波器的元素都改用该配置，尾部随之改变。名称未知或用于扬声器目标时在创建时拒绝。通用场景的双耳渲染器另可在播放中切换，见[双耳输出](../rendering.md#双耳输出)。
+
+`ooa.binaural_filters` 直接读取链接进来的 liboar 数据：24 份文件的格式、摘要与清单一致，各套的摘要与接口报告的一致；经 `OarRenderer` 渲染 1–4 阶每个分量的脉冲，输出等于对应文件的声道，四个方向的对象脉冲等于三阶声道的球谐加权和，最大误差为 1.4×10⁻⁷。测试同时让元素自带另一个配置，以确认名称优先。
+
 ## 固定依赖
 
 | 组件 | 版本 | 来源与摘要 | 许可 |
@@ -155,7 +169,7 @@ IAMF 按编码规定采样率（3.13 节）：LPCM 为 16、32、44.1、48、96 
 - liboar 按“位置更新单元”取对象位置，并在单元内把增益从上一单元线性过渡到新值。扬声器目标默认单元为 1 个样本（`position_unit_samples` 为 0），位置变化晚 1 个样本生效；设为一整块时晚一块生效。双耳渲染器每块只取一次位置（块起点），块内运动不体现：`position_update_samples()` 报告一整块，要求更细粒度的配置在创建时以 `unsupported` 拒绝。
 - 双耳渲染器只接受 32–16384 样本的块（超出时 liboar 会终止进程，因此在创建时拒绝），滤波器为 48 kHz，因此双耳目标只接受 48 kHz；扬声器目标不受这两项限制。
 - 扬声器输出无延迟、无尾部。双耳输出的 `delay_samples` 为 0（响应从输入样本处开始，HRIR 主峰约在其后 102 个样本），`tail_samples` 为滤波器长度减一：Direct 255，Ambient 与 Reverberant 8191；实测超过 10⁻⁴ 的响应分别在第 252、8173、8174 个样本内结束。`drain()` 送入静音块，交付最后一帧之后的 `tail_samples` 个样本。
-- 绑定为场景帧的 IAMF 内容（`IamfFrame::scene`）也可经通用场景渲染器得到[双耳输出](../rendering.md#双耳输出)，固定使用 Ambient 滤波器，对象在 OBR 的虚拟扬声器之间摇移。
+- 绑定为场景帧的 IAMF 内容（`IamfFrame::scene`）也可经通用场景渲染器得到[双耳输出](../rendering.md#双耳输出)，缺省使用 `oar-ambient` 滤波器，对象在 OBR 的虚拟扬声器之间摇移。
 - 双耳配置取元素的 `binaural_filter_profile`。`headphones_rendering_mode` 为 0 的声道元素按 IAMF 规定渲染为立体声，不经双耳滤波器，也不计入尾部。
 
 宿主构造的 `IamfFrame` 使用有符号 64 位样本时钟。位置与增益的线性和贝塞尔求值先计算整数样本间距，短区间的时间分辨率与其绝对时刻无关。位置更新单元在帧末按剩余样本截断。

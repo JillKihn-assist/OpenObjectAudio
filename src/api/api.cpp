@@ -162,7 +162,9 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          iamf_mp4_sample,
                          iamf_mp4_edit,
                          iamf_mp4_locate,
-                         adm_complementary_group};
+                         adm_complementary_group,
+                         binaural_filters,
+                         renderer_set_binaural_filters};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

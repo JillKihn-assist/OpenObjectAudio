@@ -33,4 +33,4 @@ git -c core.autocrlf=false -c core.eol=lf archive --format=tar \
 - `ooa-oar.json`：固定记录（其中 Eigen 一项写全版本、提交、来源、归档 SHA-256 与许可，不再指向源码树中的 libear 记录）、按链接顺序列出的库、OBR 使用的 Abseil 组件，以及库（含 Abseil 静态库）与头文件的 SHA-256。OOA 配置时逐一核对这些摘要，并把这些文件列为重新配置的依赖：前缀中任一受核对的文件改变后，下一次增量构建会重新核对并报告两个摘要；
 - `share/licenses/`：liboar 的 LICENSE 与 PATENTS、Abseil 的 Apache-2.0、Eigen 的 MPL-2.0 与其许可说明 `COPYING.README`，以及含 FFTPACKv5 许可的 `pffft.h` 文件头；`share/ooa-oar/pinned.json`。
 
-liboar 与 libiamf 使用 BSD-3-Clause-Clear 与 AOM 专利许可 1.0。三种双耳配置的滤波器系数嵌在 liboar 源码中，随同一许可分发；OAR 规范与仓库均未说明其测量来源数据集。
+liboar 与 libiamf 使用 BSD-3-Clause-Clear 与 AOM 专利许可 1.0。三种双耳配置的滤波器系数嵌在 liboar 源码中，随同一许可分发；OAR 规范与仓库均未说明其测量来源数据集。[binaural-filters.json](binaural-filters.json) 列出各配置的文件、格式、声道映射与 SHA-256，由 `ooa.binaural_filters` 与实际链接的数据核对；更新固定提交时须一并更新。

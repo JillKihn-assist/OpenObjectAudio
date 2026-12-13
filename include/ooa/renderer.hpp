@@ -10,7 +10,7 @@ enum class RenderError {
     discontinuity, drained, missing_speaker, unsupported_object_layout,
     unsupported_adm_distance, undefined_physical_direction, numeric_overflow, backend_failure,
     unsupported_adm_direct_speaker, invalid_screen, diffuse_without_decorrelation, unsupported_hoa,
-    invalid_block_length
+    invalid_block_length, unknown_binaural_filters
 };
 
 struct RenderedAudio {

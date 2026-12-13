@@ -191,7 +191,7 @@ OOA_LAYOUT(ooa_render_config,
     OOA_FIELD_END(cold_start_first_target), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),
     OOA_FIELD_END(adm_screen_mode), OOA_FIELD_END(adm_screen_reserved), OOA_FIELD_END(adm_screen),
     OOA_FIELD_END(decorrelation), OOA_FIELD_END(decorrelation_reserved),
-    OOA_FIELD_END(binaural_block_samples), OOA_FIELD_END(binaural_reserved))
+    OOA_FIELD_END(binaural_block_samples), OOA_FIELD_END(binaural_reserved), OOA_FIELD_END(binaural_filters))
 OOA_LAYOUT(ooa_audio_buffer,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(channel_count), OOA_FIELD_END(frame_capacity), OOA_FIELD_END(planes),
     OOA_FIELD_END(sample_strides))
@@ -257,7 +257,9 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(iamf_mp4_sample),
     OOA_FIELD_END(iamf_mp4_edit),
     OOA_FIELD_END(iamf_mp4_locate),
-    OOA_FIELD_END(adm_complementary_group))
+    OOA_FIELD_END(adm_complementary_group),
+    OOA_FIELD_END(binaural_filters),
+    OOA_FIELD_END(renderer_set_binaural_filters))
 OOA_LAYOUT(ooa_probe_input,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(bytes), OOA_FIELD_END(byte_count),
     OOA_FIELD_END(at_end), OOA_FIELD_END(reserved))
@@ -291,7 +293,11 @@ OOA_LAYOUT(ooa_iamf_subblock_view,
     OOA_FIELD_END(count), OOA_FIELD_END(values), OOA_FIELD_END(control_samples))
 OOA_LAYOUT(ooa_oar_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(target),
-    OOA_FIELD_END(position_unit_samples))
+    OOA_FIELD_END(position_unit_samples), OOA_FIELD_END(binaural_filters))
+OOA_LAYOUT(ooa_binaural_filters_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(name),
+    OOA_FIELD_END(description), OOA_FIELD_END(source), OOA_FIELD_END(sha256), OOA_FIELD_END(sample_rate),
+    OOA_FIELD_END(length), OOA_FIELD_END(ambisonic_order), OOA_FIELD_END(iamf_profile), OOA_FIELD_END(count))
 OOA_LAYOUT(ooa_oar_info,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(channel_count), OOA_FIELD_END(delay_samples), OOA_FIELD_END(tail_samples),

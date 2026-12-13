@@ -372,6 +372,30 @@ static void test_binaural(frame_list list, frame_list masked) {
     CHECK(api.oar_create(&invalid, list.frames[0], &rejected, &diagnostic) == OOA_UNSUPPORTED && !rejected);
     CHECK(diagnostic.status == OOA_UNSUPPORTED && diagnostic.stage == OOA_STAGE_OAR_RENDER);
 
+    /* The library's filter sets, and a renderer for each by name. */
+    ooa_binaural_filters_view filters = INIT(ooa_binaural_filters_view);
+    CHECK(api.binaural_filters(0, &filters) == OOA_OK && filters.count == 3);
+    CHECK(api.binaural_filters(3, &filters) == OOA_INVALID_ARGUMENT);
+    ooa_oar_config named = {.struct_size = sizeof(named), .target = OOA_BINAURAL};
+    for (uint32_t i = 0; i < 3; ++i) {
+        static const char* const set_names[] = {"oar-ambient", "oar-direct", "oar-reverberant"};
+        CHECK(api.binaural_filters(i, &filters) == OOA_OK && strcmp(filters.name, set_names[i]) == 0);
+        CHECK(filters.sample_rate == 48000 && filters.length == (i == 1 ? 256 : 8192) && filters.ambisonic_order == 4);
+        CHECK(filters.iamf_profile == i && strlen(filters.sha256) == 64 && filters.source[0] && filters.description[0]);
+        named.binaural_filters = filters.name;
+        ooa_renderer* selected = NULL;
+        ooa_oar_info selected_info = INIT(ooa_oar_info);
+        CHECK(api.oar_create(&named, list.frames[0], &selected, NULL) == OOA_OK);
+        CHECK(api.oar_info(selected, &selected_info) == OOA_OK && selected_info.tail_samples == filters.length - 1);
+        CHECK(api.renderer_set_binaural_filters(selected, "oar-direct") == OOA_UNSUPPORTED);
+        api.renderer_destroy(selected);
+    }
+    named.binaural_filters = "unknown";
+    CHECK(api.oar_create(&named, list.frames[0], &rejected, NULL) == OOA_INVALID_ARGUMENT && !rejected);
+    named.binaural_filters = "oar-direct";
+    named.target = OOA_STEREO;
+    CHECK(api.oar_create(&named, list.frames[0], &rejected, NULL) == OOA_INVALID_ARGUMENT && !rejected);
+
     ooa_oar_info info = INIT(ooa_oar_info);
     ooa_renderer* renderer = create_renderer(OOA_BINAURAL, list.frames[0], &info);
     CHECK(diagnostic.message && diagnostic.message[0]);

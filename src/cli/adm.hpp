@@ -13,6 +13,7 @@ struct AdmRequest {
     bool overwrite{};
     // audioObjectIDs presented instead of their complementary groups' defaults.
     std::vector<std::string> complementary;
+    std::string binaural_filters; // Empty for the default.
 };
 // Whether a RIFF, RF64 or BW64 WAVE file carries ADM metadata: an axml, bxml,
 // sxml or chna chunk. A plain WAVE file has none and stays with the container path.

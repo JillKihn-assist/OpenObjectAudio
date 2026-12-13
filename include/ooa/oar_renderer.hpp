@@ -4,6 +4,7 @@
 // See docs/formats/iamf-oar.md.
 #pragma once
 
+#include "ooa/binaural_filters.hpp"
 #include "ooa/iamf_reader.hpp"
 
 #include <memory>
@@ -50,6 +51,10 @@ struct OarRendererConfig {
     // evaluates a position at the start of each unit and crossfades over it, so
     // one block delays a change by a block); binaural takes only block_samples.
     std::uint32_t position_unit_samples{};
+    // Binaural only: the name of the filter set (binaural_filter_sets()) for
+    // every element that passes the filters, in place of the one the element's
+    // binaural_filter_profile names. Empty keeps the elements' own.
+    std::string binaural_filters;
 };
 
 struct OarDiagnostic {

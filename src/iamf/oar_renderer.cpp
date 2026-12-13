@@ -94,10 +94,14 @@ animation_type_t animation(IamfAnimation value) {
     return value == IamfAnimation::linear ? ck_animation_type_linear : ck_animation_type_step;
 }
 
-// liboar's binaural renderer: filter lengths at 48 kHz per profile (direct
-// 256, ambient and reverberant 8192) and the block lengths it accepts.
+// liboar's binaural renderer: the rate of its filters, their length per
+// profile, and the block lengths it accepts.
 constexpr std::uint32_t binaural_rate = 48000, binaural_min_block = 32, binaural_max_block = 16384;
-std::uint32_t filter_length(std::uint32_t profile) { return profile == 1 ? 256 : 8192; }
+std::uint32_t filter_length(std::uint32_t profile) {
+    for (const auto& set : binaural_filter_sets())
+        if (set.iamf_profile == profile) return set.length;
+    return 8192;
+}
 
 // liboar's binaural renderer logs every element it adds through Abseil at
 // INFO level; the host's stderr is not the place for that. Warnings and errors
@@ -416,10 +420,17 @@ std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config
         return refuse(OarStatus::unsupported, "binaural rendering updates positions once per block");
     if (config.position_unit_samples > config.block_samples)
         return refuse(OarStatus::invalid_argument, "position updates longer than a block");
+    if (!config.binaural_filters.empty()) {
+        const auto* filters = find_binaural_filter_set(config.binaural_filters);
+        if (!binaural || !filters)
+            return refuse(OarStatus::invalid_argument, binaural ? "unknown binaural filter set"
+                                                                : "binaural filters for a loudspeaker target");
+        for (auto& e : state->elements) e.binaural_filter_profile = filters->iamf_profile;
+    }
     state->position_unit = config.position_unit_samples ? config.position_unit_samples
                            : binaural                   ? config.block_samples
                                                         : 1;
-    for (const auto& e : elements) {
+    for (const auto& e : state->elements) {
         if (e.sample_rate != config.sample_rate)
             return refuse(OarStatus::unsupported, "element sample rate differs from the renderer", e.id);
         if (e.type == IamfElementType::object_based && !e.position_parameter_id)

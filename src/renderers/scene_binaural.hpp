@@ -4,9 +4,11 @@
 // docs/rendering.md.
 #pragma once
 
+#include "ooa/binaural_filters.hpp"
 #include "ooa/renderer.hpp"
 
 #include <memory>
+#include <string>
 
 namespace ooa {
 
@@ -21,6 +23,9 @@ struct SceneBinauralConfig {
     std::uint64_t epoch{};
     // Scene renderer options (screen, decorrelation of ADM diffuse).
     EarRendererOptions options{};
+    // The name of a filter set (binaural_filter_sets()); any other returns
+    // unknown_binaural_filters.
+    std::string filters{default_binaural_filter_set};
 };
 
 class SceneBinauralRenderer;
@@ -56,12 +61,22 @@ public:
     // frame leaves the renderer as it was. After a failure inside liboar, an overflow of its
     // output or an exception, frames return backend_failure until reset().
     [[nodiscard]] RenderResult process(const SceneFrame& frame);
+    // Takes the filter set for the frames that follow: their sound passes it
+    // from the first sample on, while the sound before rings out through the
+    // sets it entered. The set stays in effect across reset(). Returns
+    // unknown_binaural_filters, or backend_failure when liboar fails to set it
+    // up; the set in effect then stays.
+    [[nodiscard]] RenderError select_filters(std::string_view name);
+    [[nodiscard]] const BinauralFilterSet& filters() const noexcept;
     // block_samples - 1, and 255 more with decorrelation.
     [[nodiscard]] std::uint32_t delay_samples() const noexcept;
-    // Samples after the last frame: the filter length less one (8191), the
-    // scene renderer's tail (511 with decorrelation) and block_samples - 1.
+    // Samples after the last frame: the length of the filters in effect less
+    // one, the scene renderer's tail (511 with decorrelation) and
+    // block_samples - 1.
     [[nodiscard]] std::uint32_t tail_samples() const noexcept;
-    // tail_samples() once a frame was rendered, until flush, drain or reset.
+    // The samples flush() would return now: tail_samples() once a frame was
+    // rendered, or more while a longer set selected before still rings; 0
+    // after flush or drain and before the first frame.
     [[nodiscard]] std::uint32_t pending_tail_samples() const noexcept;
     // Ends the input. drain() discards the tail; flush() returns it, or no
     // audio when no frame was rendered.

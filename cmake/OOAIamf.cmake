@@ -172,7 +172,7 @@ if(BUILD_TESTING)
 endif()
 
 # OAR rendering of IAMF frames to named loudspeakers or two ears.
-add_library(ooa_oar_renderer STATIC src/iamf/oar_renderer.cpp)
+add_library(ooa_oar_renderer STATIC src/iamf/oar_renderer.cpp src/iamf/binaural_filters.cpp)
 target_link_libraries(ooa_oar_renderer PUBLIC ooa PRIVATE ooa_iamf_dependencies)
 set_target_properties(ooa_oar_renderer PROPERTIES CXX_EXTENSIONS OFF)
 
@@ -183,15 +183,24 @@ if(BUILD_TESTING)
     add_test(NAME ooa.oar_renderer COMMAND ooa_oar_renderer_tests)
 endif()
 
+if(BUILD_TESTING)
+    # The named filter sets against the data in the linked liboar.
+    add_executable(ooa_binaural_filters_tests tests/binaural_filters_tests.cpp)
+    target_link_libraries(ooa_binaural_filters_tests PRIVATE ooa_oar_renderer ooa_iamf_dependencies)
+    set_target_properties(ooa_binaural_filters_tests PROPERTIES CXX_EXTENSIONS OFF)
+    add_test(NAME ooa.binaural_filters COMMAND ooa_binaural_filters_tests
+        "${PROJECT_SOURCE_DIR}/third_party/oar/binaural-filters.json")
+endif()
+
 # Headphone rendering of scene frames: the libear scene renderer feeds
 # liboar's binaural renderer through its virtual loudspeakers.
 if(TARGET ooa_renderer)
     add_library(ooa_scene_binaural STATIC src/renderers/scene_binaural.cpp)
-    target_link_libraries(ooa_scene_binaural PUBLIC ooa_renderer PRIVATE ooa_iamf_dependencies)
+    target_link_libraries(ooa_scene_binaural PUBLIC ooa_renderer ooa_oar_renderer PRIVATE ooa_iamf_dependencies)
     set_target_properties(ooa_scene_binaural PROPERTIES CXX_EXTENSIONS OFF)
     if(BUILD_TESTING)
         add_executable(ooa_scene_binaural_tests tests/scene_binaural_tests.cpp)
-        target_link_libraries(ooa_scene_binaural_tests PRIVATE ooa_scene_binaural ooa_oar_renderer)
+        target_link_libraries(ooa_scene_binaural_tests PRIVATE ooa_scene_binaural)
         set_target_properties(ooa_scene_binaural_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME ooa.scene_binaural COMMAND ooa_scene_binaural_tests)
     endif()

@@ -698,6 +698,10 @@ typedef struct {
        that renderer_drain_audio delivers. renderer_speaker returns
        OOA_UNSUPPORTED for an ear. Other layouts take 0. */
     uint32_t binaural_block_samples, binaural_reserved;
+    /* ABI 1.5, with OOA_BINAURAL: the name of a filter set that the function
+       binaural_filters lists, or NULL for oar-ambient. An unknown name, or any
+       with another layout, returns OOA_INVALID_ARGUMENT. */
+    const char* binaural_filters;
 } ooa_render_config;
 enum { OOA_ADM_SCREEN_DEFAULT, OOA_ADM_SCREEN_GIVEN, OOA_ADM_SCREEN_NONE };
 /* Each channel needs (frame_capacity-1)*sample_stride+1 writable floats when
@@ -810,8 +814,13 @@ typedef struct {
 } ooa_iamf_subblock_view;
 /* target uses OOA_STEREO, OOA_5_1, OOA_7_1, OOA_5_1_4, OOA_7_1_4,
    OOA_9_1_6 or OOA_BINAURAL. Sample rate and block size come from the frame. */
+/* ABI 1.5 appends binaural_filters, with OOA_BINAURAL: the name of the filter
+   set (see the function binaural_filters) for every element that passes the
+   filters, or NULL for the one each element's binaural_filter_profile names.
+   An unknown name, or any with another target, returns OOA_INVALID_ARGUMENT. */
 typedef struct {
     uint32_t struct_size, required_flags, target, position_unit_samples;
+    const char* binaural_filters;
 } ooa_oar_config;
 typedef struct {
     OOA_OUT_HEADER;
@@ -823,6 +832,17 @@ typedef struct {
     uint32_t speaker_known;
     ooa_speaker speaker;
 } ooa_oar_channel_view;
+/* ABI 1.5. One of the named sets of binaural impulse responses that liboar
+   holds, count in all: for each ear and each Ambisonic order from 1 to
+   ambisonic_order, length samples at sample_rate for every AmbiX component
+   (ACN order, SN3D). sha256 is over the set's WAVE files, orders 1 to 4, left
+   then right. source names the pinned project and revision. The strings are
+   static. */
+typedef struct {
+    OOA_OUT_HEADER;
+    const char *name, *description, *source, *sha256;
+    uint32_t sample_rate, length, ambisonic_order, iamf_profile, count;
+} ooa_binaural_filters_view;
 
 /* Read an entire nonempty byte range or return a non-OK status. The context and
    callback remain borrowed until reader destruction. Input/config descriptors
@@ -1223,6 +1243,17 @@ typedef struct {
     /* View pointers remain valid until adm_metadata_release. */
     ooa_status(OOA_CALL* adm_complementary_group)(const ooa_adm_metadata*, uint64_t index,
                                                   ooa_adm_complementary_group_view*);
+    /* ABI 1.5. The filter sets from index 0; an index past the last returns
+       OOA_INVALID_ARGUMENT and a library without liboar OOA_UNSUPPORTED. */
+    ooa_status(OOA_CALL* binaural_filters)(uint32_t index, ooa_binaural_filters_view*);
+    /* Takes the named filter set of an OOA_SCENE_PROFILE renderer for
+       OOA_BINAURAL from the next frame on: the sound of the frames that follow
+       passes it, and the sound before rings out through the sets it entered.
+       The tail that renderer_drain reports covers both. The set stays in
+       effect across renderer_reset. An unknown name returns
+       OOA_INVALID_ARGUMENT and changes nothing; other renderers return
+       OOA_UNSUPPORTED. */
+    ooa_status(OOA_CALL* renderer_set_binaural_filters)(ooa_renderer*, const char* name);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);
