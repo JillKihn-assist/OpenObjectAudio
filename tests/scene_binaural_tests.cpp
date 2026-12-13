@@ -706,14 +706,14 @@ void moving_head() {
             CHECK(largest_difference(std::span(a[e]).first(shared), std::span(b[e]).first(shared)) <= 1e-6 * peak(a[e]));
         }
     }
-    // A sub-degree turn is deferred by liboar. Starting a second set
-    // during that interval must carry the applied pose, not the request.
-    {
+    // Compare a deferred small turn and a large turn ending less than
+    // one degree from the initial orientation, including a new instance.
+    for (const auto [middle, last] : {std::pair{30.75, 31.5}, {0.75, 2.25}, {0.75, -0.75}}) {
         auto switched = binaural(256, {}, "oar-ambient"), fixed = binaural(256, {}, "oar-direct");
         for (auto* r : {switched.get(), fixed.get()}) {
             CHECK(r->add_head_pose(0, pose(30)) == RenderError::none);
-            CHECK(r->add_head_pose(256, pose(30.75)) == RenderError::none);
-            CHECK(r->add_head_pose(512, pose(31.5)) == RenderError::none);
+            CHECK(r->add_head_pose(256, pose(middle)) == RenderError::none);
+            CHECK(r->add_head_pose(512, pose(last)) == RenderError::none);
         }
         const auto later = masked(256, total);
         Ears got;
