@@ -351,7 +351,7 @@ RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
     if (info.sample_rate != binaural_rate) return {RenderError::sample_rate_mismatch, {}};
     if (rendered_ && info.start_sample != next_sample_) return {RenderError::discontinuity, {}};
     if (info.start_sample + info.sample_count > std::numeric_limits<std::int64_t>::max() - tail_samples())
-        return {RenderError::numeric_overflow, {}};
+        return {RenderError::invalid_block_length, {}};
     const auto adapted = adapt(frame, layout_);
     if (adapted.missing_speaker) return {RenderError::missing_speaker, {}, adapted.missing_speaker};
     if (!backend_->find(filters())) {
