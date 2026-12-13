@@ -94,7 +94,8 @@ struct Eac3AccessUnitInfo {
     std::uint16_t samples_per_substream{};
     std::uint8_t independent_substreams{};
     std::uint8_t dependent_substreams{}; // Total across all independent substreams.
-    std::uint8_t time_groups{};          // Primary syncframe groups: 1, 2, 3 or 6.
+    std::uint8_t time_groups{};          // Primary syncframe groups, 1 to 6; their
+                                         // block counts may differ but total six.
     // Indexed by independent substream ID; the first independent_substreams entries
     // are valid. Every time group repeats this configuration.
     std::array<Eac3ProgrammeInfo, 8> programmes{};
