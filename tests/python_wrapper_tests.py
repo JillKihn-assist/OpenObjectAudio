@@ -802,6 +802,22 @@ class SceneTests(unittest.TestCase):
                     plane.extend(samples)
                 return (renderer.delay_samples, renderer.tail_samples), planes
 
+        # A frame too long for the remaining signed clock is a retryable
+        # input error. The accepted impulse still reaches the ears.
+        with self.library.renderer("binaural", sample_rate=48000, epoch=5) as renderer:
+            end = 2**63 - 1 - renderer.tail_samples
+            def near_end(start, values):
+                part = array.array("f", values)
+                return S.SceneFrame(5, 48000, start, len(part), (None, None), (11, 12), (part, part), (element,))
+            renderer.process(near_end(end - 2, [1.0]))
+            with self.assertRaises(ooa.Error) as invalid:
+                renderer.process(near_end(end - 1, [0.0, 0.0]))
+            self.assertEqual(invalid.exception.status_name, "invalid_argument")
+            renderer.process(near_end(end - 1, [0.0]))
+            tail = renderer.drain()
+            self.assertEqual(tail.start_sample + tail.sample_count, 2**63 - 1)
+            self.assertGreater(max(map(abs, tail.planes[0])), 0)
+
         sizes, planes = render(())
         self.assertEqual(sizes, (255, 8191 + 255))
         self.assertEqual(render((1, 700)), (sizes, planes))  # The division into frames changes nothing.

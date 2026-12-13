@@ -412,7 +412,7 @@ void lifecycle() {
     auto edge = binaural();
     auto at_end = source(0, 1);
     at_end.info.start_sample = INT64_MAX - edge->tail_samples();
-    CHECK(edge->process(*frame(at_end)).error == RenderError::numeric_overflow);
+    CHECK(edge->process(*frame(at_end)).error == RenderError::invalid_block_length);
     CHECK(edge->pending_tail_samples() == 0);
     --at_end.info.start_sample;
     CHECK(edge->process(*frame(at_end)).audio);
