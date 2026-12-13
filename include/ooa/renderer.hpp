@@ -56,6 +56,10 @@ public:
     // installed speaker direction. An uncovered source direction can still
     // return unsupported_object_layout for that frame.
     [[nodiscard]] OOA_CPP_PUBLIC bool supports_objects() const noexcept;
+    // Higher-order Ambisonics elements decode on the targets that admit
+    // objects (BS.2127 AllRAD design over the same point source panner);
+    // other targets return unsupported_hoa.
+    [[nodiscard]] OOA_CPP_PUBLIC bool supports_hoa() const noexcept;
     // Qualified target for ADM DirectSpeakers. Source metadata and fallback
     // direction are checked when processing each element.
     [[nodiscard]] OOA_CPP_PUBLIC bool supports_adm_direct_speakers() const noexcept;
@@ -82,6 +86,7 @@ private:
     struct ObjectPanner;
     struct AdmDirectPanner;
     struct Decorrelator;
+    struct HoaDecoder;
     EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch,
                 const EarRendererOptions& options);
     SpeakerLayout target_;
@@ -92,6 +97,7 @@ private:
     std::unique_ptr<ObjectPanner> objects_;
     std::unique_ptr<AdmDirectPanner> adm_direct_;
     std::unique_ptr<Decorrelator> decorrelator_;
+    std::unique_ptr<HoaDecoder> hoa_;
 };
 
 } // namespace ooa

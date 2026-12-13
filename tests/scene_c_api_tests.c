@@ -1417,6 +1417,23 @@ static void test_hoa(void) {
     ooa_element_view copied = INIT(ooa_element_view);
     CHECK(api.frame_element(again, 0, &copied) == OOA_OK && copied.kind == OOA_HOA && copied.hoa_components.count == 3);
     api.frame_release(again);
+    /* Rendered to stereo, the Y component alone tells the loudspeakers apart:
+       left minus right is a positive multiple of its signal. */
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        float out[2][samples];
+        render_iamf(frame, out);
+        double ratio = 0;
+        for (int n = 0; n < samples; ++n) {
+            CHECK(isfinite(out[0][n]) && isfinite(out[1][n]));
+            if (pcm[1][n] == 0) {
+                CHECK(fabs(out[0][n] - out[1][n]) < 1e-6);
+                continue;
+            }
+            const double r = (out[0][n] - out[1][n]) / pcm[1][n];
+            CHECK(r > 0.1 && (ratio == 0 || fabs(r - ratio) < 1e-5));
+            ratio = r;
+        }
+    }
     /* A view that ends before the components cannot describe the element. */
     ooa_element_view old = INIT(ooa_element_view);
     old.struct_size = (uint32_t)offsetof(ooa_element_view, hoa_components);
