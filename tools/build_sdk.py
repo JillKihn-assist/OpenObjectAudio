@@ -72,14 +72,21 @@ class BuildError(RuntimeError):
     pass
 
 
-# Each configuration's components, and the capabilities its libooa must report.
-# The read configuration has the readers without any renderer: E-AC-3/JOC
-# decoding and ADM/BW64 reading. libear is built only for the Boost headers the
-# ADM recipe takes from its prefix; the SDK is configured without it.
-READ_COMPONENTS = ("kissfft", "ffmpeg-file-io", "cli-boost", "adm", "bw64", "etsi-joc-tables")
+# Each configuration's components (None: all), and the capabilities its libooa
+# must report. The read configuration has the readers without any renderer:
+# E-AC-3/JOC decoding and ADM/BW64 reading; adm-read has ADM/BW64 reading alone,
+# without FFmpeg. libear is built only for the Boost headers the ADM recipe takes
+# from its prefix; these SDKs are configured without it.
+CONFIG_COMPONENTS = {
+    "core": (),
+    "read": ("kissfft", "ffmpeg-file-io", "cli-boost", "adm", "bw64", "etsi-joc-tables"),
+    "adm-read": ("adm", "bw64"),
+    "full": None,
+}
 CONFIG_FEATURES = {
     "core": (),
     "read": ("decode", "joc", "adm_read"),
+    "adm-read": ("adm_read",),
     "full": ("decode", "joc", "scene_render", "oamd_render", "isf", "iamf_decode", "oar_render", "adm_read",
              "scene_binaural"),
 }
@@ -549,14 +556,13 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     install_root = final.parent
     build_type = "Debug" if args.variant == "sanitize" else "Release"
     every = components()
-    if args.config == "full":
+    passed = CONFIG_COMPONENTS[args.config]
+    if passed is None:
         selected = every
-    elif args.config == "read":
-        wanted = set(READ_COMPONENTS)
+    else:
+        wanted = set(passed)
         wanted |= {d for c in every if c.name in wanted for d in c.depends}
         selected = [c for c in every if c.name in wanted]
-    else:
-        selected = []
     needed = sorted({material for component in selected for material in component.materials})
     archives = scan_materials([d.resolve() for d in args.materials], pins) if needed else {}
     missing = [pins[material] for material in needed if material not in archives]
@@ -579,7 +585,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         result = cache.ensure(component, args.variant, archives, pins, args.jobs, built)
         built[component.name] = result
         report["components"].append(result)
-        if args.config != "read" or component.name in READ_COMPONENTS:
+        if passed is None or component.name in passed:
             prefixes[component.cmake] = result["prefix"]
     report["blocked_components"] = blocked
     if blocked:
@@ -786,10 +792,10 @@ def main(argv: list[str] | None = None) -> int:
     sdk = commands.add_parser("build", help="build dependencies, then build, test, install and consume the SDK")
     sdk.add_argument("--config", choices=tuple(CONFIG_FEATURES), default="core",
                      help="core: no backends; read: E-AC-3/JOC decoding and ADM reading without renderers; "
-                          "full: every backend")
+                          "adm-read: ADM reading alone; full: every backend")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],
-                     help="directory of local archives (repeatable); required for --config read and full")
+                     help="directory of local archives (repeatable); required for every --config but core")
     sdk.add_argument("--cache", type=Path, required=True, help="reusable dependency prefixes")
     sdk.add_argument("--build", type=Path, required=True, help="OOA build trees, one per configuration")
     sdk.add_argument("--install", type=Path, required=True, help="installed SDKs, one per configuration")

@@ -459,8 +459,8 @@ class BuildCommandTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.sdks.iterdir()), ["full-release"])
 
     def test_each_configuration_builds_its_components_and_declares_its_capabilities(self):
-        # The read configuration builds libear only as a dependency of adm and
-        # configures libooa without it; no renderer is passed on.
+        # The read configurations build libear only as a dependency of adm and
+        # configure libooa without it; no renderer is passed on.
         def component(name, cmake, depends=()):
             return build_sdk.Component(name, ["alpha"], ["step.py", "recipe.txt"],
                                        [["{python}", "step.py", "{prefix}", "{alpha}", str(self.base / "runs")]],
@@ -468,9 +468,11 @@ class BuildCommandTests(unittest.TestCase):
         every = [component("kissfft", "OOA_KISSFFT_PREFIX"), component("libear", "OOA_LIBEAR_PREFIX"),
                  component("adm", "OOA_ADM_PREFIX", ["libear"]), component("oar", "OOA_OAR_PREFIX")]
         expected = {"core": ([], "none"), "read": (["kissfft", "libear", "adm"], "decode;joc;adm_read"),
+                    "adm-read": (["libear", "adm"], "adm_read"),
                     "full": (["kissfft", "libear", "adm", "oar"],
                              "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read;scene_binaural")}
-        passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX"}, "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX", "OOA_OAR_PREFIX"}}
+        passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX"}, "adm-read": {"OOA_ADM_PREFIX"},
+                  "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX", "OOA_OAR_PREFIX"}}
         with mock.patch.object(build_sdk, "components", lambda: every):
             for config, (names, features) in expected.items():
                 with self.subTest(config=config):

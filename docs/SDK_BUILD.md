@@ -8,6 +8,7 @@
 | --- | --- |
 | `--config core` | 默认核心，无外部材料。可选读取、解码与渲染能力均报告不可用 |
 | `--config read` | 只含读取器：带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、TS 103 420 的 JOC Huffman 与 QMF 窗、CLI 用 Boost.Program_options/JSON、libadm 与 Expat、libbw64。libear 只为 libadm 配方提供 Boost 头文件，不配置进 libooa。安装产物为能解码 E-AC-3/JOC、读取 ADM/BW64 而不含任何渲染器的 `libooa` 与 `ooa` CLI |
+| `--config adm-read` | 只含 ADM/BW64 读取：libadm 与 Expat、libbw64。libear 同样只为 libadm 配方提供 Boost 头文件。安装产物为只能读取 ADM/BW64 的 `libooa`，不含 FFmpeg、KISS FFT 与 CLI，验证最小的读取组合 |
 | `--config full` | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm 与 Expat、libbw64、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵，以及 IAMF/OAR 工作线的 liboar（含双耳渲染器及其 Abseil、PFFFT、Eigen 依赖）与解码 LPCM、Opus、FLAC 和 AAC-LC 的 libiamf 2.0.1 前缀（含 libopus 1.5.2 与 libFLAC 1.5.0，AAC-LC 用同一 FFmpeg 前缀的 AAC 解码器），以及只供测试的 FFmpeg 参考编解码器前缀（Opus 解码器与 AAC 编解码器）。安装产物包括启用 ADM 和 IAMF/OAR C 接口的 `libooa`、`ooa` CLI 及实验性 ADM、IAMF/OAR C++ SDK |
 
 `--variant release` 生成 Release 产物。`--variant sanitize` 以 Debug 和 `OOA_ENABLE_SANITIZERS=ON` 构建 libooa；FFmpeg、KISS FFT、libear 与 libadm/Expat 通过 `CFLAGS`、`CXXFLAGS`、`LDFLAGS` 追加 `-fsanitize=address,undefined`，Boost 使用 `--sanitizers`。GCC 在 UBSan 下不能编译 Abseil 哈希容器中的常量表达式，因此 OAR 配方中的 C++ 部分（Abseil 与双耳渲染器）只用 ASan，liboar 的 C 源码与 libiamf 两者都用。两种变体的依赖、构建目录和安装目录各自独立。
@@ -86,7 +87,7 @@ python3 tools/build_sdk.py build --config full --materials /path/to/materials \
 - `BUILD/<配置>-<变体>`：libooa 构建树、构建树身份记录 `ooa-sdk-tree.json`，以及本次运行的报告 `ooa-sdk-build.json`。
 - `INSTALL/<配置>-<变体>`：安装好的 SDK。安装先写入同级私有目录，迁移到带空格的路径后运行消费测试，全部通过才替换同名旧 SDK；失败时删除未发布的副本与消费端构建树，原有 SDK 保持不变。
 
-每次安装运行[通用 C11、ctypes 与 Python 消费测试](../tests/installed/README.md)，含以冻结头文件编译的旧宿主；随后以所建配置的能力运行 [ABI 1.4 发布时的全部 C 宿主](../tests/abi/1.4/clients/README.md)（通用 C API、播放宿主，以及按能力启用的 ADM 与 IAMF 宿主和示例）；Python 消费测试按配置声明的能力核对所装库的报告：`core` 全部不可用，`read` 只有 `decode`、`joc`、`adm_read`，`full` 除 `realtime` 外全部可用，带 CLI 时还与 `ooa capabilities` 的输出逐字段比较。带 CLI 的构建可通过 `ooa_cli_fixture` 生成额外的多节目输入。启用相应模块时，安装流程还运行 [ADM C++](../tests/installed_adm/README.md)、[ADM C11](../tests/installed_adm_c/README.md)、[IAMF/OAR C++](../tests/installed_iamf/README.md)及 [IAMF/OAR C11](../tests/installed_iamf_c/README.md) 消费测试。素材生成使用构建树中的程序，独立 C11 工程链接迁移后的 `OOA::ooa`。`--skip-tests` 只跳过构建树中的 CTest，安装消费测试始终执行。
+每次安装运行[通用 C11、ctypes 与 Python 消费测试](../tests/installed/README.md)，含以冻结头文件编译的旧宿主；随后以所建配置的能力运行 [ABI 1.4 发布时的全部 C 宿主](../tests/abi/1.4/clients/README.md)（通用 C API、播放宿主，以及按能力启用的 ADM 与 IAMF 宿主和示例）；Python 消费测试按配置声明的能力核对所装库的报告：`core` 全部不可用，`read` 只有 `decode`、`joc`、`adm_read`，`adm-read` 只有 `adm_read`，`full` 除 `realtime` 外全部可用，带 CLI 时还与 `ooa capabilities` 的输出逐字段比较。带 CLI 的构建可通过 `ooa_cli_fixture` 生成额外的多节目输入。启用相应模块时，安装流程还运行 [ADM C++](../tests/installed_adm/README.md)、[ADM C11](../tests/installed_adm_c/README.md)、[IAMF/OAR C++](../tests/installed_iamf/README.md)及 [IAMF/OAR C11](../tests/installed_iamf_c/README.md) 消费测试。素材生成使用构建树中的程序，独立 C11 工程链接迁移后的 `OOA::ooa`。`--skip-tests` 只跳过构建树中的 CTest，安装消费测试始终执行。
 
 ## 缓存身份
 

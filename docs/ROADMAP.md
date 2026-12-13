@@ -224,6 +224,6 @@ P0 先闭合一个完整消费链路。后续方向以可验证的接口和素�
 3. 公共流式场景交换格式：CLI 实际导出消费者形成后，选择成熟容器与最小 metadata schema；保留有损转换报告。
 4. 完整 renderer 的共同语义范围：先核实 libear 实际能力，再决定补齐组件或引入其他实现。
 5. 实时准备与执行的最终接口：以真实 renderer 的状态、分配和性能测试决定，初期使用工作线程。
-6. 平台与 ABI 发布矩阵：macOS arm64 与 Ubuntu 24.04 arm64 的完整 Release SDK 已验证；ABI 1.4 的完整 SDK 在 Linux x64、macOS arm64 与 Windows x64 的 CI 中通过（Linux 另含 ASan/UBSan），默认核心另覆盖 Linux arm64 与 Python 3.9，见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。Linux CI 另构建只含读取器的配置。稳定版的平台清单与其余最小依赖组合继续确定。
+6. 平台与 ABI 发布矩阵：macOS arm64 与 Ubuntu 24.04 arm64 的完整 Release SDK 已验证；ABI 1.4 的完整 SDK 在 Linux x64、macOS arm64 与 Windows x64 的 CI 中通过（Linux 另含 ASan/UBSan），默认核心另覆盖 Linux arm64 与 Python 3.9，见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。Linux CI 另构建只含读取器的配置与只含 ADM 读取的配置，两者都运行 ABI 1.4 宿主的源码与已编译二进制。稳定版的平台清单与其余最小依赖组合继续确定。
 
 这些问题各自具有完成阶段和证据门槛。阶段推进以实际交付和测试结果更新，代码量与单个演示输出只作为进度信息。
