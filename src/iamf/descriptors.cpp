@@ -125,6 +125,11 @@ std::optional<std::uint32_t> aac_lc_sample_rate(std::span<const std::uint8_t> by
     const unsigned bits = unsigned(bytes[at]) << 8 | bytes[at + 1];
     const unsigned object = bits >> 11, index = bits >> 7 & 0xf, channels = bits >> 3 & 0xf, ga = bits & 0x7;
     if (object != 2 || index > 12 || channels != 2 || ga != 0) return std::nullopt;
+    // An AAC-LC header may signal SBR through a backward-compatible sync
+    // extension. Accept the encoder's explicit SBR-absent flag.
+    const auto ext = bytes.subspan(at + 2, *info_end - at - 2);
+    if (ext.size() >= 2 && ext[0] == 0x56 && ext[1] == 0xe5 &&
+        (ext.size() < 3 || (ext[2] & 0x80))) return std::nullopt;
     return rates[index];
 }
 
