@@ -65,14 +65,19 @@ Bytes descriptors() {
 }
 
 // Each unit starts at +30 degrees and 0 dB, moves to its own direction while
-// fading and returns, so no state carries from one unit into the next.
+// fading and returns. A ramp's last sample falls short of its end value, so
+// every unit closes with a held step: renderer state is then the same at each
+// unit boundary whether the renderer read the units before it or starts there.
 Bytes unit_bytes(unsigned unit, unsigned count) {
     Bytes out = obu(temporal_delimiter, {});
     const Polar home{30, 0, 127};
     const Polar away{static_cast<int>(unit * 53 % 220) - 110, static_cast<int>(unit % 3) * 15, 127};
-    append(out, polar_block(position_id, {{frame / 4, 0, {home}}, {frame / 4, 3, {away}}, {frame / 2, 3, {home}}}));
+    append(out, polar_block(position_id, {{frame / 4, 0, {home}},
+                                          {frame / 4, 3, {away}},
+                                          {frame / 4, 3, {home}},
+                                          {frame / 4, 0, {home}}}));
     const auto depth = static_cast<std::int16_t>(-512 * static_cast<int>(1 + unit % 4));
-    append(out, gain_block(gain_id, {{frame / 2, 1, 0, depth}, {frame / 2, 3, 0, 0}}));
+    append(out, gain_block(gain_id, {{frame / 2, 1, 0, depth}, {frame / 4, 3, 0, 0}, {frame / 4, 0, 0, 0}}));
     append(out, gain_block(output_gain_id, {{frame, 0, 0, 0}}));
     std::vector<std::int16_t> object(frame), bed(2 * frame);
     for (unsigned n = 0; n < frame; ++n) {

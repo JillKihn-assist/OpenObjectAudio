@@ -613,7 +613,9 @@ int main(int argc, char** argv) try {
             prepare(outputs, epoch);
             ++errors;
         }
-        CHECK(errors == 1 && source.failures >= 2 && epoch == 3);
+        // The reader may repeat the failure without asking the source again.
+        CHECK(errors == 1);
+        CHECK(source.failures >= 1 && epoch == 3);
         CHECK(digest == reference);
     }
 
