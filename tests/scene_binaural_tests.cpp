@@ -708,7 +708,8 @@ void moving_head() {
     }
     // Compare a deferred small turn and a large turn ending less than
     // one degree from the initial orientation, including a new instance.
-    for (const auto [middle, last] : {std::pair{30.75, 31.5}, {0.75, 2.25}, {0.75, -0.75}}) {
+    for (const auto [middle, last] : {std::pair{30.75, 31.5}, {0.75, 2.25}, {0.75, -0.75},
+                                      {31.0000005, 31.0000005}, {31.001, 31.001}}) {
         auto switched = binaural(256, {}, "oar-ambient"), fixed = binaural(256, {}, "oar-direct");
         for (auto* r : {switched.get(), fixed.get()}) {
             CHECK(r->add_head_pose(0, pose(30)) == RenderError::none);

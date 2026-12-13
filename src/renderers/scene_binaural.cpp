@@ -290,7 +290,10 @@ struct SceneBinauralRenderer::Backend {
     void advance_pose(std::uint64_t offset) {
         const auto pose = head.advance(media_sample(offset));
         const auto dot = pose.w * reached.w + pose.x * reached.x + pose.y * reached.y + pose.z * reached.z;
-        const auto threshold = std::cos(std::numbers::pi / 360);
+        // liboar evaluates its one-degree threshold on float quaternions.
+        // Keep borderline turns deferred on every instance so a double
+        // comparison cannot advance the stored pose ahead of the backend.
+        const auto threshold = std::cos(1.0001 * std::numbers::pi / 360);
         const bool near_identity = std::abs(pose.w) > threshold;
         if (std::abs(dot) > threshold || (near_identity && std::abs(reached.w) > threshold)) return;
         // A rotation near identity can be reached from a larger rotation,
