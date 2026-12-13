@@ -294,7 +294,10 @@ struct SceneBinauralRenderer::Backend {
         }
         for (auto& instance : instances) instance->input.clear();
         std::erase_if(instances, [&](const auto& instance) {
-            return instance->filters != selected && instance->input_end + instance->filters->length - 1 <= position;
+            // A partial block still holds unrendered input, even after
+            // more than a short filter's length of silence was collected.
+            return instance->filters != selected &&
+                   instance->input_end + instance->filters->length - 1 <= position - filled;
         });
         ears.resize(2);
         for (std::size_t ear = 0; ear < 2; ++ear) {

@@ -63,9 +63,9 @@ public:
     [[nodiscard]] RenderResult process(const SceneFrame& frame);
     // Takes the filter set for the frames that follow: their sound passes it
     // from the first sample on, while the sound before rings out through the
-    // sets it entered. The set stays in effect across reset(). Returns
-    // unknown_binaural_filters, or backend_failure when liboar fails to set it
-    // up; the set in effect then stays.
+    // sets it entered. The set stays in effect across reset(). An unknown
+    // name returns unknown_binaural_filters and leaves the selection intact.
+    // The next process() prepares a new instance if needed.
     [[nodiscard]] RenderError select_filters(std::string_view name);
     [[nodiscard]] const BinauralFilterSet& filters() const noexcept;
     // block_samples - 1, and 255 more with decorrelation.
