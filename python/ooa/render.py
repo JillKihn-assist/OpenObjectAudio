@@ -230,7 +230,12 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
         elif element.kind == "hoa":
             components = (HoaComponentStruct * len(element.hoa_components))()
             for n, c in enumerate(element.hoa_components):
-                components[n] = HoaComponentStruct(C.sizeof(HoaComponentStruct), c.order, c.degree, 0)
+                order = unsigned("HOA order", c.order, 32)
+                if not isinstance(c.degree, int) or isinstance(c.degree, bool):
+                    raise TypeError("HOA degree must be an integer")
+                if not -(1 << 31) <= c.degree < (1 << 31):
+                    raise ValueError("HOA degree must fit int32")
+                components[n] = HoaComponentStruct(C.sizeof(HoaComponentStruct), order, c.degree, 0)
             keep.append(components)
             desc.hoa_components = Array(C.cast(components, P), len(element.hoa_components),
                                         C.sizeof(HoaComponentStruct))

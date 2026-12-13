@@ -1434,12 +1434,13 @@ class IamfFileTests(unittest.TestCase):
         return output, self.rows(output)
 
     def test_capabilities_report_iamf_rendering(self):
-        self.assertEqual(self.capabilities["codecs"], ["ipcm", "Opus", "fLaC", "mp4a"])
-        self.assertEqual(self.capabilities["sample_rates"],
-                         {"ipcm": [16000, 32000, 44100, 48000, 96000], "Opus": [48000],
-                          "fLaC": [8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000],
-                          "mp4a": [7350, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200,
-                                   96000]})
+        rates = {"ipcm": [16000, 32000, 44100, 48000, 96000], "Opus": [48000],
+                 "fLaC": [8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000]}
+        if args.iamf_aac:
+            rates["mp4a"] = [7350, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
+                             64000, 88200, 96000]
+        self.assertEqual(self.capabilities["codecs"], list(rates))
+        self.assertEqual(self.capabilities["sample_rates"], rates)
         self.assertEqual(sorted(self.capabilities["targets"]),
                          ["2.0", "5.1", "5.1.4", "7.1", "7.1.4", "9.1.6", "binaural"])
 
@@ -2287,6 +2288,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, required=True)
+    parser.add_argument("--iamf-aac", action="store_true")
     parser.add_argument("--adm-fixture", type=Path, help="ooa_adm_c_api_fixture, which writes the ADM test files")
     args = parser.parse_args()
     cli, fixture, adm_fixture = args.cli, args.fixture, args.adm_fixture

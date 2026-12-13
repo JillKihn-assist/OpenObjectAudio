@@ -360,7 +360,7 @@ typedef struct {
     ooa_array speakers;
     uint32_t bed_instance, bed_role, isf_format, isf_ring, isf_number, dynamic_ordinal;
     uint32_t lfe_bypass, joc_row;
-    /* ABI 1.5: the IAMF gains of an OBJECT or a DIRECT_SPEAKERS bed,
+    /* ABI 1.5: the IAMF gains of an OBJECT, a DIRECT_SPEAKERS bed or an HOA element,
        ooa_iamf_gain_track entries whose values in dB sum to the gain of its
        signals at each sample; empty is unity. Valid while the frame lives.
        An element with gains reports ABI_MISMATCH to a view that ends before
