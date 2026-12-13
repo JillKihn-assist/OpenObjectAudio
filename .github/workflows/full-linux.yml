@@ -115,9 +115,11 @@ jobs:
 
       - name: Observe long-stream process memory
         if: matrix.config == 'full' && matrix.variant == 'release' && matrix.slug == 'make'
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: |
           "$RUNNER_TEMP/build/full-release/ooa_stream_lifetime_tests" tests/c_api_room.ec3 8192
+          "$RUNNER_TEMP/build/full-release/ooa_adm_lifetime_tests" 8192
+          "$RUNNER_TEMP/build/full-release/ooa_iamf_lifetime_tests" 8192
 
       # The comparison table of the IAMF/OAR pipeline test (OAR against the
       # library's libear renderer for the same IAMF scenes), for the record.
