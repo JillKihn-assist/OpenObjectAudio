@@ -74,8 +74,8 @@ public:
     // one, the scene renderer's tail (511 with decorrelation) and
     // block_samples - 1.
     [[nodiscard]] std::uint32_t tail_samples() const noexcept;
-    // The samples flush() would return now: tail_samples() once a frame was
-    // rendered, or more while a longer set selected before still rings; 0
+    // The samples flush() would return now, based on the sets which
+    // actually received input, including earlier responses still ringing; 0
     // after flush or drain and before the first frame.
     [[nodiscard]] std::uint32_t pending_tail_samples() const noexcept;
     // Ends the input. drain() discards the tail; flush() returns it, or no
@@ -88,9 +88,10 @@ public:
 
 private:
     struct Backend;
-    SceneBinauralRenderer(const SceneBinauralConfig& config, std::unique_ptr<EarRenderer> scene);
+    SceneBinauralRenderer(const SceneBinauralConfig& config, const EarRenderer& scene);
     SpeakerLayout layout_;
-    std::unique_ptr<EarRenderer> scene_;
+    EarRendererOptions options_;
+    std::uint32_t scene_delay_, scene_tail_;
     std::unique_ptr<Backend> backend_;
     std::uint64_t epoch_;
     std::int64_t next_sample_{}; // The sample after the last frame.

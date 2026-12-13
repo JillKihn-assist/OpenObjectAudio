@@ -398,6 +398,12 @@ OarRenderer::~OarRenderer() = default;
 
 std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config,
                                                  std::span<const IamfElementInfo> elements, OarDiagnostic& diagnostic) {
+    return create(config, elements, diagnostic, {});
+}
+
+std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config,
+                                                 std::span<const IamfElementInfo> elements, OarDiagnostic& diagnostic,
+                                                 std::string_view binaural_filters) {
     quiet_backend_logs();
     auto state = std::make_unique<State>();
     state->config = config;
@@ -420,8 +426,8 @@ std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config
         return refuse(OarStatus::unsupported, "binaural rendering updates positions once per block");
     if (config.position_unit_samples > config.block_samples)
         return refuse(OarStatus::invalid_argument, "position updates longer than a block");
-    if (!config.binaural_filters.empty()) {
-        const auto* filters = find_binaural_filter_set(config.binaural_filters);
+    if (!binaural_filters.empty()) {
+        const auto* filters = find_binaural_filter_set(binaural_filters);
         if (!binaural || !filters)
             return refuse(OarStatus::invalid_argument, binaural ? "unknown binaural filter set"
                                                                 : "binaural filters for a loudspeaker target");

@@ -390,6 +390,8 @@ static void test_binaural(frame_list list, frame_list masked) {
         CHECK(api.renderer_set_binaural_filters(selected, "oar-direct") == OOA_UNSUPPORTED);
         api.renderer_destroy(selected);
     }
+    named.binaural_filters = "";
+    CHECK(api.oar_create(&named, list.frames[0], &rejected, NULL) == OOA_INVALID_ARGUMENT && !rejected);
     named.binaural_filters = "unknown";
     CHECK(api.oar_create(&named, list.frames[0], &rejected, NULL) == OOA_INVALID_ARGUMENT && !rejected);
     named.binaural_filters = "oar-direct";

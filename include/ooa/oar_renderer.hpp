@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ooa {
@@ -51,10 +52,6 @@ struct OarRendererConfig {
     // evaluates a position at the start of each unit and crossfades over it, so
     // one block delays a change by a block); binaural takes only block_samples.
     std::uint32_t position_unit_samples{};
-    // Binaural only: the name of the filter set (binaural_filter_sets()) for
-    // every element that passes the filters, in place of the one the element's
-    // binaural_filter_profile names. Empty keeps the elements' own.
-    std::string binaural_filters;
 };
 
 struct OarDiagnostic {
@@ -70,6 +67,11 @@ class OarRenderer final {
 public:
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<OarRenderer> create(
         const OarRendererConfig& config, std::span<const IamfElementInfo> elements, OarDiagnostic& diagnostic);
+    // A nonempty name overrides the elements' own binaural filter profiles.
+    // Keep the original three-argument entry and configuration layout.
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<OarRenderer> create(
+        const OarRendererConfig& config, std::span<const IamfElementInfo> elements, OarDiagnostic& diagnostic,
+        std::string_view binaural_filters);
     OOA_CPP_PUBLIC ~OarRenderer();
     OarRenderer(const OarRenderer&) = delete;
     OarRenderer& operator=(const OarRenderer&) = delete;

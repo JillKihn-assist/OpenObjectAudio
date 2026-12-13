@@ -68,7 +68,7 @@ OAR 的双耳渲染器（OBR）把通道和对象元素编码为三阶 Ambisonic
 
 [清单](../../third_party/oar/binaural-filters.json)记录来源提交、许可、每个文件的阶、耳、声道数与摘要，随 SDK 安装。每套含 1–4 阶、左右耳共 8 份 16 位 WAV，摘要按此顺序覆盖全部 8 份。映射：第 k 个声道是该耳对 AmbiX（ACN 顺序、SN3D）第 k 个分量的响应，样本除以 32767 为滤波系数；声道和对象元素编码为三阶，场景元素使用自身的阶。声源的响应等于各声道按其方向的实球谐函数值加权求和。
 
-`binaural_filter_sets()`（`ooa/binaural_filters.hpp`）列出这些配置。`OarRendererConfig::binaural_filters` 为空时，每个元素使用自己的 `binaural_filter_profile`；给出名称时，所有经过双耳滤波器的元素都改用该配置，尾部随之改变。名称未知或用于扬声器目标时在创建时拒绝。通用场景的双耳渲染器另可在播放中切换，见[双耳输出](../rendering.md#双耳输出)。
+`binaural_filter_sets()`（`ooa/binaural_filters.hpp`）列出这些配置。`OarRenderer::create` 的第四个参数 `binaural_filters` 省略或为空时，每个元素使用自己的 `binaural_filter_profile`；给出名称时，所有经过双耳滤波器的元素都改用该配置，尾部随之改变。名称未知或用于扬声器目标时在创建时拒绝。通用场景的双耳渲染器另可在播放中切换，见[双耳输出](../rendering.md#双耳输出)。
 
 `ooa.binaural_filters` 直接读取链接进来的 liboar 数据：24 份文件的格式、摘要与清单一致，各套的摘要与接口报告的一致；经 `OarRenderer` 渲染 1–4 阶每个分量的脉冲，输出等于对应文件的声道，四个方向的对象脉冲等于三阶声道的球谐加权和，最大误差为 1.4×10⁻⁷。测试同时让元素自带另一个配置，以确认名称优先。
 

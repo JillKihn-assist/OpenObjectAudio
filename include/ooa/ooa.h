@@ -814,7 +814,9 @@ typedef struct {
 } ooa_iamf_subblock_view;
 /* target uses OOA_STEREO, OOA_5_1, OOA_7_1, OOA_5_1_4, OOA_7_1_4,
    OOA_9_1_6 or OOA_BINAURAL. Sample rate and block size come from the frame. */
-/* ABI 1.5 appends binaural_filters, with OOA_BINAURAL: the name of the filter
+/* For an explicit selection check that the negotiated table covers
+   binaural_filters. Earlier builds of ABI 1.5 only support the default.
+   ABI 1.5 appends binaural_filters, with OOA_BINAURAL: the name of the filter
    set (see the function binaural_filters) for every element that passes the
    filters, or NULL for the one each element's binaural_filter_profile names.
    An unknown name, or any with another target, returns OOA_INVALID_ARGUMENT. */

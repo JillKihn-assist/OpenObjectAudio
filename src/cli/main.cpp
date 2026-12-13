@@ -12,6 +12,7 @@ extern "C" {
 #include <algorithm>
 #include <charconv>
 #include <array>
+#include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -268,8 +269,13 @@ void programmes(const Options &options) {
                          {"syncframes", info.syncframe_count}});
     }
 }
+bool has_filter_catalogue(const ooa_api_v1 &api) {
+    return api.written_size >= offsetof(ooa_api_v1, binaural_filters) + sizeof(api.binaural_filters) &&
+           api.binaural_filters;
+}
 // The named filter sets of the library's binaural renderers; null without any.
 value binaural_filters(const ooa_api_v1 &api) {
+    if (!has_filter_catalogue(api)) return nullptr;
     json::array sets;
     for (uint32_t i = 0, count = 1; i < count; ++i) {
         auto v = sized<ooa_binaural_filters_view>();
@@ -289,6 +295,7 @@ value binaural_filters(const ooa_api_v1 &api) {
 }
 void require_binaural_filters(const ooa_api_v1 &api, const std::string &name) {
     if (name.empty()) return;
+    if (!has_filter_catalogue(api)) throw po::error("this libooa does not support named binaural filters");
     for (uint32_t i = 0, count = 1; i < count; ++i) {
         auto v = sized<ooa_binaural_filters_view>();
         require(api.binaural_filters(i, &v), "binaural_filters");

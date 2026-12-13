@@ -824,8 +824,9 @@ class SceneTests(unittest.TestCase):
         self.assertTrue(all(len(s.sha256) == 64 and s.source and s.description for s in sets))
         direct = render((), binaural_filters="oar-direct")
         self.assertEqual(direct[0], (255, 255 + 255))
-        with self.assertRaises(ValueError):
-            self.library.renderer("binaural", sample_rate=48000, binaural_filters="direct")
+        for invalid in ("", "direct"):
+            with self.assertRaises(ValueError):
+                self.library.renderer("binaural", sample_rate=48000, binaural_filters=invalid)
         with self.assertRaises(ValueError):
             self.library.renderer("5.1", sample_rate=48000, binaural_filters="oar-direct")
         with self.library.renderer("5.1", sample_rate=48000) as renderer, self.assertRaises(ValueError):
