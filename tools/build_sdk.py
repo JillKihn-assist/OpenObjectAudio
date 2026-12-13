@@ -80,7 +80,8 @@ READ_COMPONENTS = ("kissfft", "ffmpeg-file-io", "cli-boost", "adm", "bw64", "ets
 CONFIG_FEATURES = {
     "core": (),
     "read": ("decode", "joc", "adm_read"),
-    "full": ("decode", "joc", "scene_render", "oamd_render", "isf", "iamf_decode", "oar_render", "adm_read"),
+    "full": ("decode", "joc", "scene_render", "oamd_render", "isf", "iamf_decode", "oar_render", "adm_read",
+             "scene_binaural"),
 }
 
 

@@ -31,7 +31,9 @@ C ABI 1.4 通过 `OOA_CAP_ADM_READ` 提供可选读取器。C11 宿主使用同�
 
 C++ 宿主也可链接实验性 `OpenObjectAudioAdm::adm`，使用匹配的编译器/标准库 ABI 并随套件重新编译。[C++ 安装与独立消费](../tests/installed_adm/README.md)包含迁移后的读取、seek、渲染和与原版 libadm、旧 C SDK 同进程使用的验证。
 
-Cartesian 的 allocentric 面板器、Matrix、HOA、双耳及 S-ADM 等仍需独立实现。源字段保留、选中处理和最终 PCM 各自构成验收范围。
+通用场景（ADM、绑定为场景帧的 IAMF 与宿主创建的帧）可经 libear 与 liboar 渲染为 48 kHz 双耳输出，C 接口为场景 profile 的 `OOA_BINAURAL` 布局（`OOA_CAP_SCENE_BINAURAL`），CLI 对 ADM 文件接受 `--target binaural`，方法、延迟与尾部见[双耳输出](rendering.md#双耳输出)。E-AC-3 完整场景属于原生 OAMD profile，不经这条路径。
+
+Cartesian 的 allocentric 面板器、Matrix、ADM HOA 及 S-ADM 等仍需独立实现。源字段保留、选中处理和最终 PCM 各自构成验收范围。
 
 ## 原生渲染算法
 
@@ -57,7 +59,7 @@ Cartesian 的 allocentric 面板器、Matrix、HOA、双耳及 S-ADM 等仍需�
 | 仅读取构建 | `tools/build_sdk.py build --config read`：E-AC-3/JOC 解码与 ADM/BW64 读取，不含任何渲染器；场景与原生渲染、IAMF/OAR 入口返回 `OOA_UNSUPPORTED`，能力查询只报告 `decode`、`joc`、`adm_read` |
 | 完整构建 | 使用固定的解码、渲染、ADM、IAMF/OAR 和 CLI 依赖，具体组件见 [SDK 构建入口](SDK_BUILD.md) |
 | C ABI | C11 头文件、版本化函数表、旧结构前缀及不可变帧。ABI 1.2 新增 `access_unit_probe`，ABI 1.3 追加 IAMF/OAR，ABI 1.4 追加 ADM 读取及视图，ABI 1.5 追加 IAMF 描述符目录与 MP4 中 IAMF 轨的样本表。按 ABI 1.1 至 1.4 头文件编译的宿主沿用原表前缀；当前为预发布兼容验证阶段 |
-| Python 封装 | 安装在 `share/OpenObjectAudio/python` 的 ctypes 封装，提供 E-AC-3 基础与完整场景解码、ADM/BW64 读取（节目、TrackUID 与 CHNA 等元数据、场景帧、seek）、IAMF 解码（描述符目录、presentation 选择、原生参数）、场景检查（对象、床、运动与 OAMD 来源），以及通用场景、原生 OAMD 与 OAR 扬声器／双耳渲染、reset 与排空；数据缺省复制为 Python 对象，渲染所需的库内帧以显式持有的引用交付，并报告所加载库的 ABI、版本、全部能力（含 ADM、IAMF、OAR）与原生渲染算法；播放与设备输出不在范围内，见 [PYTHON.md](PYTHON.md) |
+| Python 封装 | 安装在 `share/OpenObjectAudio/python` 的 ctypes 封装，提供 E-AC-3 基础与完整场景解码、ADM/BW64 读取（节目、TrackUID 与 CHNA 等元数据、场景帧、seek）、IAMF 解码（描述符目录、presentation 选择、原生参数）、场景检查（对象、床、运动与 OAMD 来源），以及通用场景（扬声器与双耳）、原生 OAMD 与 OAR 扬声器／双耳渲染、reset 与排空；数据缺省复制为 Python 对象，渲染所需的库内帧以显式持有的引用交付，并报告所加载库的 ABI、版本、全部能力（含 ADM、IAMF、OAR）与原生渲染算法；播放与设备输出不在范围内，见 [PYTHON.md](PYTHON.md) |
 | 构建与校验工具 | [`tools/build_sdk.py`](SDK_BUILD.md) 从本地固定材料构建默认核心、仅读取或完整 SDK 并验证安装；[`tools/verify_audio.py`](VERIFY_AUDIO.md) 按清单比较 CLI 输出与参考 |
 | 线程 | 解码会话、读取器与 renderer 在宿主工作线程串行调用；`OOA_CAP_REALTIME` 为 false。音频设备回调消费宿主准备的 PCM |
 | 平台证据 | ABI 1.4 的完整 SDK（E-AC-3/JOC、ADM/BW64、libear、IAMF/OAR 与 CLI 同时启用）已通过 Linux、macOS、Windows 的 Release 工作流，以及 Linux ASan/UBSan 工作流。各完整任务均通过迁移安装后的通用 C/Python、ADM C++、ADM C11、IAMF C++ 与 IAMF C11 消费测试；Windows 另通过只含 IAMF/OAR 的配置。默认核心另覆盖 Linux arm64 与 Python 3.9。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)；ABI 1.3 的记录见[三平台验证](VALIDATION.md#abi-13-三平台验证)。MSVC 的默认 Debug 调试迭代器（`_ITERATOR_DEBUG_LEVEL=2`）仍超出支持范围，见[历史验证](VALIDATION.md#windows-默认核心) |

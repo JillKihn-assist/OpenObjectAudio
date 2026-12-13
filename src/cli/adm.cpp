@@ -30,13 +30,14 @@ uint64_t le64(const unsigned char *p) { return le32(p) | uint64_t(le32(p + 4)) <
 
 #ifdef OOA_CLI_ADM
 // The CLI's render targets that the scene renderer may accept for ADM content;
-// the renderer decides which layouts each kind of element supports.
+// the renderer decides which layouts each kind of element supports. Binaural
+// output is the left and the right ear.
 const std::map<std::string, std::pair<uint32_t, unsigned>> targets{
     {"2.0", {OOA_STEREO, 2}},           {"5.1", {OOA_5_1, 6}},
     {"5.1.2", {OOA_5_1_2_TOP_SIDE, 8}}, {"5.1.2-top-front", {OOA_5_1_2_TOP_FRONT, 8}},
     {"5.1.4", {OOA_5_1_4, 10}},         {"7.1", {OOA_7_1, 8}},
     {"7.1.2", {OOA_7_1_2_TOP_SIDE, 10}}, {"7.1.4", {OOA_7_1_4, 12}},
-    {"9.1.6", {OOA_9_1_6, 16}}};
+    {"9.1.6", {OOA_9_1_6, 16}},         {"binaural", {OOA_BINAURAL, 2}}};
 constexpr uint32_t block_frames = 4096;
 
 template <class T> value known(uint32_t present, T v) { return present ? value(v) : value(nullptr); }
@@ -197,7 +198,8 @@ object input_row(const ooa_adm_metadata_view &v, const AdmRequest &request, cons
             {"axml_bytes", v.axml_bytes},
             {"diffuse", bool(v.diffuse)},
             {"byte_coordinates", "file"},
-            {"export_extent", v.diffuse ? "readable_frames_then_renderer_tail" : "readable_frames"}};
+            {"export_extent", v.diffuse || request.target == "binaural" ? "readable_frames_then_renderer_tail"
+                                                                        : "readable_frames"}};
 }
 // The source identity of element binding i: TrackUID, CHNA row and physical
 // track (one-based, as CHNA numbers them), and the object and pack paths.
@@ -389,13 +391,18 @@ class Report {
 
 // Renders the selected programme through the scene renderer into one WAVE
 // file in the renderer's speaker order: exactly the readable frames, or for a
-// diffuse programme, which needs decorrelation, the readable frames' output
-// (delayed by the renderer) and then the renderer's tail.
+// diffuse programme, which needs decorrelation, and for binaural output, the
+// readable frames' output (delayed by the renderer) and then the renderer's
+// tail.
 class Render {
   public:
     Render(const ooa_api_v1 &api, const AdmRequest &request, const ooa_adm_metadata_view &info, Report &report)
         : api_(api), report_(report), renderer_(nullptr, api.renderer_destroy) {
         const auto [layout, channels] = targets.at(request.target);
+        const bool binaural = layout == OOA_BINAURAL;
+        if (binaural && info.sample_rate != 48000)
+            throw std::runtime_error("binaural rendering takes 48 kHz; this file has " +
+                                     std::to_string(info.sample_rate) + " Hz");
         auto config = sized<ooa_render_config>();
         config.profile = OOA_SCENE_PROFILE;
         config.sample_rate = info.sample_rate;
@@ -408,12 +415,17 @@ class Render {
         array speakers;
         std::vector<uint32_t> roles;
         for (uint32_t i = 0; i < channels; ++i) {
+            if (binaural) {
+                speakers.push_back(object{{"role", nullptr}, {"name", i ? "right_ear" : "left_ear"},
+                                          {"custom_id", 0}, {"polar", nullptr}});
+                continue;
+            }
             auto v = sized<ooa_speaker_view>();
             check(api_.renderer_speaker(renderer, i, &v), "renderer_speaker");
             speakers.push_back(speaker(v.speaker));
             roles.push_back(v.speaker.role);
         }
-        const auto mask = ordered_mask(roles);
+        const auto mask = binaural ? 0 : ordered_mask(roles);
         planes_.assign(channels, std::vector<float>(block_frames));
         segment_ = request.output;
         wave_ = std::make_unique<WaveFile>(report.outputs().stage(segment_), static_cast<int>(info.sample_rate),
@@ -463,7 +475,7 @@ class Render {
         auto result = sized<ooa_render_result>();
         const auto status = api_.renderer_drain(renderer_.get(), &result);
         if (status == OOA_NEED_OUTPUT) {
-            // The tail of a decorrelating renderer follows the last frame.
+            // The tail of a decorrelating or binaural renderer follows the last frame.
             for (auto &p : planes_) p.resize(std::max<std::size_t>(p.size(), result.required_frames));
             std::vector<float *> outputs;
             for (auto &p : planes_) outputs.push_back(p.data());

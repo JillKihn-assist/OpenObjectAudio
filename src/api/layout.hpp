@@ -190,7 +190,8 @@ OOA_LAYOUT(ooa_render_config,
     OOA_FIELD_END(screen_bottom_left), OOA_FIELD_END(screen_width), OOA_FIELD_END(screen_height),
     OOA_FIELD_END(cold_start_first_target), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),
     OOA_FIELD_END(adm_screen_mode), OOA_FIELD_END(adm_screen_reserved), OOA_FIELD_END(adm_screen),
-    OOA_FIELD_END(decorrelation), OOA_FIELD_END(decorrelation_reserved))
+    OOA_FIELD_END(decorrelation), OOA_FIELD_END(decorrelation_reserved),
+    OOA_FIELD_END(binaural_block_samples), OOA_FIELD_END(binaural_reserved))
 OOA_LAYOUT(ooa_audio_buffer,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(channel_count), OOA_FIELD_END(frame_capacity), OOA_FIELD_END(planes),
     OOA_FIELD_END(sample_strides))

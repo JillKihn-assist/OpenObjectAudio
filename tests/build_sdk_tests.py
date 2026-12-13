@@ -469,7 +469,7 @@ class BuildCommandTests(unittest.TestCase):
                  component("adm", "OOA_ADM_PREFIX", ["libear"]), component("oar", "OOA_OAR_PREFIX")]
         expected = {"core": ([], "none"), "read": (["kissfft", "libear", "adm"], "decode;joc;adm_read"),
                     "full": (["kissfft", "libear", "adm", "oar"],
-                             "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read")}
+                             "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read;scene_binaural")}
         passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX"},
                   "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX", "OOA_OAR_PREFIX"}}
         with mock.patch.object(build_sdk, "components", lambda: every):

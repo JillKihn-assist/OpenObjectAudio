@@ -46,6 +46,11 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         result.supported = 1;
 #endif
         break;
+    case OOA_CAP_SCENE_BINAURAL:
+#ifdef OOA_HAVE_SCENE_BINAURAL
+        result.supported = 1;
+#endif
+        break;
     case OOA_CAP_OAMD_RENDER:
         if (q.native_profile_known) {
             result.native_render_profile_known = 1;
@@ -61,7 +66,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_ADM_READ)
+        if (q.feature > OOA_CAP_SCENE_BINAURAL)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);

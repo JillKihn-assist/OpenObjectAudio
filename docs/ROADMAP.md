@@ -193,8 +193,8 @@ CLI 子命令按实际实现逐项提供：
 | P0 | ADM/BW64 | `adm_direct_polar_v1` 提供点对象和 ADM DirectSpeakers 的实际 TrackUID/PCM 绑定、programme、精确块时序、分块与 seek。通过 [C11 宿主接口](HOST_API.md#admbw64-的-c-接口)和实验性 C++ SDK 消费；以独立数值对照、安装迁移和各平台构建结果验收 |
 | P0 | 既有格式和接口 | 新依赖组合下保留 JOC 原生 profile、旧 C ABI 和独立宿主行为 |
 | P1.1 | IAMF 与 OAR | 已实现原始 IAMF 与 OAR 的 [C 宿主入口](HOST_API.md#iamfoar-的-c-接口)，Linux、macOS 与 Windows 的完整 SDK 均通过迁移后的[独立 C11 安装消费](../tests/installed_iamf_c/README.md)，见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。ABI 1.5 加入描述符目录与 MP4 中 IAMF 轨的样本表 |
-| P1.2 | 耳机渲染 | OAR 已提供 48 kHz 双耳输出，块长为 32–16384 样本，位置每块更新一次。嵌入滤波器的测量来源数据集尚未公开。其他双耳 profile 分别验收滤波数据、坐标、两耳响应、延迟和尾部 |
-| P1.3 | 通用 HOA 场景绑定 | IAMF 场景元素已有原生 OAR 路径，并绑定为通用场景的 HOA 元素（ACN/SN3D，C 与 Python 接口可读出与创建），通用场景渲染器按 BS.2127 的 AllRAD 设计解码到扬声器。剩余为耳机输出 |
+| P1.2 | 耳机渲染 | OAR 已提供 48 kHz 双耳输出，块长为 32–16384 样本，位置每块更新一次。通用场景（ADM、HOA、声道床等）经 libear 的虚拟扬声器接到同一双耳渲染器，帧长不限，C、Python 与 ADM 命令行可用，见[双耳输出](rendering.md#双耳输出)。嵌入滤波器的测量来源数据集尚未公开。可选的滤波数据与头部姿态输入分别验收 |
+| P1.3 | 通用 HOA 场景绑定 | IAMF 场景元素已有原生 OAR 路径，并绑定为通用场景的 HOA 元素（ACN/SN3D，C 与 Python 接口可读出与创建），通用场景渲染器按 BS.2127 的 AllRAD 设计解码到扬声器，双耳输出经虚拟扬声器得到 |
 | P2 | S-ADM | 元数据帧与独立 PCM 同步、状态保持和重同步，逐项增加运输范围 |
 | P2 | TrueHD 对象音频 | presentation 与真实对象信号、OAMD/ISF、随机访问、时钟和语义绑定 |
 | P2 | MPEG-H、DTS:X | 具体 transport/profile 的渲染前接口、可用参考、交互/重构工具和分发资格 |

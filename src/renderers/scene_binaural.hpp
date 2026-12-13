@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+// Headphone rendering of scene frames: the scene renderer feeds liboar's
+// binaural renderer through its 9.1.6 virtual loudspeakers. See
+// docs/rendering.md.
+#pragma once
+
+#include "ooa/renderer.hpp"
+
+#include <memory>
+
+namespace ooa {
+
+struct SceneBinauralConfig {
+    // liboar's binaural filters are sampled at 48 kHz; other rates return
+    // invalid_sample_rate.
+    std::uint32_t sample_rate{48000};
+    // liboar filters blocks of this many samples, 32 to 16384; other lengths
+    // return invalid_block_length. Frames may have any length: the renderer
+    // collects whole blocks, which delays the output by block_samples - 1.
+    std::uint32_t block_samples{256};
+    std::uint64_t epoch{};
+    // Scene renderer options (screen, decorrelation of ADM diffuse).
+    EarRendererOptions options{};
+};
+
+class SceneBinauralRenderer;
+
+struct SceneBinauralSetup {
+    RenderError error{};
+    std::unique_ptr<SceneBinauralRenderer> renderer;
+};
+
+// Serial worker renderer with two outputs, the left and the right ear.
+// Allocation failures propagate.
+class SceneBinauralRenderer final {
+public:
+    [[nodiscard]] static SceneBinauralSetup create(const SceneBinauralConfig& config);
+    ~SceneBinauralRenderer();
+    SceneBinauralRenderer(const SceneBinauralRenderer&) = delete;
+    SceneBinauralRenderer& operator=(const SceneBinauralRenderer&) = delete;
+
+    // The virtual loudspeakers in liboar's 9.1.6 order and at the directions
+    // of its binaural renderer (upper layer at 45 degrees). The scene renderer
+    // renders to them; the LFE feed enters liboar as a source at azimuth 0,
+    // elevation -30 degrees, liboar's LFE direction in its smaller layouts.
+    [[nodiscard]] static SpeakerLayout virtual_layout();
+
+    // Output planes 0 and 1 are the left and right ear; the audio's layout is
+    // empty. delay_samples() measures direct-path alignment. The diffuse
+    // FIR can respond 255 samples earlier with decorrelation. Samples
+    // outside the frame's codec-valid range are silenced before rendering. A
+    // bed channel without a virtual loudspeaker of its role is a point source
+    // at its own position, else at the role's nominal BS.2051 direction, and
+    // returns missing_speaker when it has neither; a second LFE joins the
+    // first. A frame the scene renderer refuses returns its error. A refused
+    // frame leaves the renderer as it was. After a failure inside liboar, an overflow of its
+    // output or an exception, frames return backend_failure until reset().
+    [[nodiscard]] RenderResult process(const SceneFrame& frame);
+    // block_samples - 1, and 255 more with decorrelation.
+    [[nodiscard]] std::uint32_t delay_samples() const noexcept;
+    // Samples after the last frame: the filter length less one (8191), the
+    // scene renderer's tail (511 with decorrelation) and block_samples - 1.
+    [[nodiscard]] std::uint32_t tail_samples() const noexcept;
+    // tail_samples() once a frame was rendered, until flush, drain or reset.
+    [[nodiscard]] std::uint32_t pending_tail_samples() const noexcept;
+    // Ends the input. drain() discards the tail; flush() returns it, or no
+    // audio when no frame was rendered.
+    void drain() noexcept;
+    [[nodiscard]] RenderResult flush();
+    // Discards the filter history; the next frame renders as in a new
+    // instance.
+    void reset(std::uint64_t new_epoch) noexcept;
+
+private:
+    struct Backend;
+    SceneBinauralRenderer(const SceneBinauralConfig& config, std::unique_ptr<EarRenderer> scene);
+    SpeakerLayout layout_;
+    std::unique_ptr<EarRenderer> scene_;
+    std::unique_ptr<Backend> backend_;
+    std::uint64_t epoch_;
+    std::int64_t next_sample_{}; // The sample after the last frame.
+    bool rendered_{}, drained_{}, broken_{};
+};
+
+} // namespace ooa

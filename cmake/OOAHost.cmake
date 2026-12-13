@@ -24,7 +24,8 @@ foreach(ooa_module_macro IN ITEMS
         "ooa_renderer|OOA_HAVE_RENDERER"
         "ooa_oamd_renderer|OOA_HAVE_OAMD_RENDERER"
         "ooa_iamf_adapter|OOA_HAVE_IAMF"
-        "ooa_adm_reader|OOA_HAVE_ADM")
+        "ooa_adm_reader|OOA_HAVE_ADM"
+        "ooa_scene_binaural|OOA_HAVE_SCENE_BINAURAL")
     string(REPLACE "|" ";" ooa_pair "${ooa_module_macro}")
     list(GET ooa_pair 0 ooa_module)
     list(GET ooa_pair 1 ooa_macro)

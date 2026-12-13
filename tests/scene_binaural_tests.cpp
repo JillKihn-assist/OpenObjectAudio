@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: Apache-2.0
+// Headphone rendering of scene frames: each virtual loudspeaker against the
+// same direction in the IAMF/OAR binaural path, interaural differences, delay,
+// tail, frame division, seek, refusals, and beds, LFE, HOA and diffuse objects.
+#include "../src/renderers/scene_binaural.hpp"
+#include "ooa/oar_renderer.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <numbers>
+#include <span>
+#include <stdexcept>
+#include <string>
+
+namespace {
+using namespace ooa;
+#define CHECK(expr) do { if (!(expr)) throw std::runtime_error(std::to_string(__LINE__) + ": " #expr); } while (false)
+
+constexpr std::uint64_t epoch = 7;
+constexpr std::uint32_t rate = 48000, filter_tail = 8191;
+constexpr SignalId voice{81};
+constexpr ElementId singer{19};
+
+using Ears = std::vector<std::vector<float>>;
+// The scene carrying samples [start, start + count) of a signal.
+using Scene = std::function<SceneFrameData(std::int64_t start, std::uint32_t count)>;
+
+std::unique_ptr<SceneBinauralRenderer> binaural(std::uint32_t block = 256, EarRendererOptions options = {}) {
+    auto setup = SceneBinauralRenderer::create({rate, block, epoch, options});
+    CHECK(setup.error == RenderError::none && setup.renderer);
+    return std::move(setup.renderer);
+}
+
+std::vector<float> noise(std::size_t count, std::uint32_t seed) {
+    std::vector<float> out(count);
+    for (auto& x : out) {
+        seed = seed * 1664525u + 1013904223u;
+        x = static_cast<float>(double(seed >> 8) / double(1u << 24) - 0.5);
+    }
+    return out;
+}
+
+std::vector<float> impulse(std::size_t count, std::size_t at) {
+    std::vector<float> out(count);
+    out[at] = 1.0f;
+    return out;
+}
+
+std::vector<float> slice(const std::vector<float>& signal, std::int64_t start, std::uint32_t count) {
+    return {signal.begin() + start, signal.begin() + start + count};
+}
+
+SceneFrameData scene(const std::vector<float>& signal, std::int64_t start, std::uint32_t count, SceneElement element) {
+    return {{epoch, rate, start, count, {}}, {{voice, slice(signal, start, count)}}, {std::move(element)}, {}};
+}
+
+// A still point object.
+Scene object(std::vector<float> signal, double azimuth, double elevation = 0, double diffuse = 0) {
+    AdmPolarState state{azimuth, elevation};
+    state.diffuse = diffuse;
+    return [=, signal = std::move(signal)](std::int64_t start, std::uint32_t count) {
+        return scene(signal, start, count, {singer, MonoObject{voice, AdmPolarRamp{0, 0, state, state}, {}, {}}});
+    };
+}
+
+// A bed of one channel.
+Scene bed(std::vector<float> signal, SpeakerRole role) {
+    return [=, signal = std::move(signal)](std::int64_t start, std::uint32_t count) {
+        return scene(signal, start, count, {singer, DirectSpeakers{{{role, {}, 0}}, {voice}}});
+    };
+}
+
+// A first-order SN3D plane wave in the horizontal plane.
+Scene plane_wave(std::vector<float> signal, double azimuth) {
+    return [=, signal = std::move(signal)](std::int64_t start, std::uint32_t count) {
+        const double a = azimuth * std::numbers::pi / 180;
+        const std::array<double, 4> harmonics{1, std::sin(a), 0, std::cos(a)};
+        SceneFrameData data{{epoch, rate, start, count, {}}, {}, {}, {}};
+        HoaScene hoa;
+        for (std::uint32_t k = 0; k < 4; ++k) {
+            auto samples = slice(signal, start, count);
+            for (auto& x : samples) x = static_cast<float>(x * harmonics[k]);
+            data.planes.push_back({SignalId{1001 + k}, std::move(samples)});
+            hoa.components.push_back(hoa_acn_component(SignalId{1001 + k}, k));
+        }
+        data.elements.push_back({ElementId{900}, std::move(hoa)});
+        return data;
+    };
+}
+
+std::shared_ptr<const SceneFrame> frame(const SceneFrameData& data) {
+    auto result = SceneFrame::create(data);
+    CHECK(result);
+    return result.frame;
+}
+
+void append(Ears& ears, const RenderResult& result) {
+    CHECK(result.error == RenderError::none && result.audio);
+    CHECK(result.audio->planes.size() == 2 && result.audio->layout.empty());
+    ears.resize(2);
+    for (std::size_t e = 0; e < 2; ++e) {
+        CHECK(result.audio->planes[e].size() == result.audio->info.sample_count);
+        ears[e].insert(ears[e].end(), result.audio->planes[e].begin(), result.audio->planes[e].end());
+    }
+}
+
+// The output of frames of the given lengths, taken in turn, over
+// [start, start + total), followed by the tail.
+Ears render(SceneBinauralRenderer& r, const Scene& source, std::uint32_t total,
+            const std::vector<std::uint32_t>& lengths = {1024}, std::int64_t start = 0) {
+    Ears ears;
+    std::size_t next = 0;
+    for (std::uint32_t at = 0; at < total;) {
+        const auto count = std::min(lengths[next++ % lengths.size()], total - at);
+        append(ears, r.process(*frame(source(start + at, count))));
+        at += count;
+    }
+    CHECK(r.pending_tail_samples() == r.tail_samples());
+    const auto end = r.flush();
+    append(ears, end);
+    CHECK(end.audio->info.start_sample == start + total && end.audio->info.sample_count == r.tail_samples());
+    CHECK(r.pending_tail_samples() == 0 && r.flush().error == RenderError::drained);
+    return ears;
+}
+
+// The same without the renderer's delay: sample t answers the input up to t.
+Ears response(SceneBinauralRenderer& r, const Scene& source, std::uint32_t total) {
+    auto ears = render(r, source, total);
+    for (auto& ear : ears) ear.erase(ear.begin(), ear.begin() + r.delay_samples());
+    return ears;
+}
+
+double energy(std::span<const float> x) {
+    double sum = 0;
+    for (const float v : x) sum += double(v) * v;
+    return sum;
+}
+
+double peak(std::span<const float> x) {
+    double largest = 0;
+    for (const float v : x) largest = std::max(largest, std::abs(double(v)));
+    return largest;
+}
+
+double largest_difference(std::span<const float> a, std::span<const float> b) {
+    CHECK(a.size() == b.size());
+    double largest = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) largest = std::max(largest, std::abs(double(a[i]) - b[i]));
+    return largest;
+}
+
+double level_difference(const Ears& ears) { return 10 * std::log10(energy(ears[0]) / energy(ears[1])); }
+
+// Second-order Butterworth low-pass at 48 kHz (bilinear transform).
+std::vector<float> low_pass(const std::vector<float>& x, double cutoff) {
+    const double k = std::tan(std::numbers::pi * cutoff / rate), q = std::sqrt(0.5);
+    const double norm = 1 / (1 + k / q + k * k);
+    const double b0 = k * k * norm, a1 = 2 * (k * k - 1) * norm, a2 = (1 - k / q + k * k) * norm;
+    std::vector<float> y(x.size());
+    double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        const double v = b0 * x[i] + 2 * b0 * x1 + b0 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1, x1 = x[i], y2 = y1, y1 = v;
+        y[i] = static_cast<float>(v);
+    }
+    return y;
+}
+
+// The lag of the right ear behind the left with the largest correlation below
+// 1 kHz, where time differences carry the direction, within one millisecond.
+int time_difference(const Ears& ears) {
+    const auto left = low_pass(ears[0], 1000), right = low_pass(ears[1], 1000);
+    int best = 0;
+    double largest = -1;
+    for (int lag = -48; lag <= 48; ++lag) {
+        double sum = 0;
+        for (std::size_t i = 48; i + 48 < left.size(); ++i) sum += double(left[i]) * right[i + std::size_t(lag + 48) - 48];
+        if (sum > largest) largest = sum, best = lag;
+    }
+    return best;
+}
+
+void setup() {
+    using Error = RenderError;
+    CHECK(SceneBinauralRenderer::create({44100, 256, epoch, {}}).error == Error::invalid_sample_rate);
+    for (const std::uint32_t block : {0u, 31u, 16385u})
+        CHECK(SceneBinauralRenderer::create({rate, block, epoch, {}}).error == Error::invalid_block_length);
+    for (const std::uint32_t block : {32u, 441u, 16384u}) {
+        const auto r = binaural(block);
+        CHECK(r->delay_samples() == block - 1 && r->tail_samples() == filter_tail + block - 1);
+        CHECK(r->pending_tail_samples() == 0);
+    }
+    const auto diffuse = binaural(256, {.decorrelate = true});
+    CHECK(diffuse->delay_samples() == 255 + 255 && diffuse->tail_samples() == filter_tail + 511 + 255);
+}
+
+// The IAMF/OAR binaural path's response to an object in the direction.
+Ears oar_object(const std::vector<float>& signal, double azimuth, double elevation) {
+    constexpr std::uint32_t block = 480;
+    IamfElementInfo info;
+    info.id = 10;
+    info.type = IamfElementType::object_based;
+    info.channels = 1;
+    info.sample_rate = rate;
+    info.samples_per_frame = block;
+    info.mix_gain_parameter_id = 30;
+    info.position_parameter_id = 40;
+    OarDiagnostic diagnostic;
+    auto renderer = OarRenderer::create({OarTarget::binaural, rate, block}, std::span(&info, 1), diagnostic);
+    CHECK(renderer);
+    Ears ears(2), out;
+    for (std::uint32_t at = 0; at < signal.size(); at += block) {
+        const auto parameter = [&](std::uint32_t id, IamfParameterType type, std::array<double, 3> value) {
+            IamfSubblock s;
+            s.begin_sample = s.block_start_sample = at;
+            s.end_sample = at + block;
+            s.duration_ticks = block;
+            s.count = 1;
+            for (std::size_t c = 0; c < 3; ++c) s.values[0][c] = {value[c], value[c], 0, 0};
+            IamfParameter p;
+            p.id = id;
+            p.rate = rate;
+            p.type = type;
+            p.subblocks.push_back(s);
+            return p;
+        };
+        IamfFrame f;
+        f.unit = at / block;
+        f.info = {0, rate, at, block, {}};
+        IamfElementFrame e;
+        e.element_id = 10;
+        e.planes.push_back({iamf_signal_id(10, 0), slice(signal, at, block)});
+        e.mix_gain = parameter(30, IamfParameterType::mix_gain, {0, 0, 0});
+        e.position = parameter(40, IamfParameterType::polar, {azimuth, elevation, 1});
+        f.elements.push_back(std::move(e));
+        CHECK(renderer->render(f, out) == OarStatus::ok);
+        for (std::size_t c = 0; c < 2; ++c) ears[c].insert(ears[c].end(), out[c].begin(), out[c].end());
+    }
+    CHECK(renderer->drain(out) == OarStatus::ok);
+    for (std::size_t c = 0; c < 2; ++c) ears[c].insert(ears[c].end(), out[c].begin(), out[c].end());
+    return ears;
+}
+
+// A bed channel of each virtual loudspeaker, and an object in its direction,
+// reach the ears as the same direction does in the IAMF/OAR path.
+void virtual_loudspeakers() {
+    const auto signal = noise(1920, 29);
+    const auto layout = SceneBinauralRenderer::virtual_layout();
+    CHECK(layout.size() == 16 && validate_layout(layout));
+    double worst_bed = 0, worst_object = 0;
+    for (const auto& speaker : layout) {
+        const bool lfe = speaker.role == SpeakerRole::lfe;
+        const double azimuth = lfe ? 0 : speaker.position->azimuth, elevation = lfe ? -30 : speaker.position->elevation;
+        const auto expected = oar_object(signal, azimuth, elevation);
+        const auto channel = response(*binaural(480), bed(signal, speaker.role), 1920);
+        const double loudest = std::max(peak(expected[0]), peak(expected[1]));
+        CHECK(loudest > 0.01);
+        for (std::size_t e = 0; e < 2; ++e)
+            worst_bed = std::max(worst_bed, largest_difference(channel[e], expected[e]) / loudest);
+        if (lfe) continue;
+        const auto point = response(*binaural(480), object(signal, azimuth, elevation), 1920);
+        for (std::size_t e = 0; e < 2; ++e)
+            worst_object = std::max(worst_object, largest_difference(point[e], expected[e]) / loudest);
+    }
+    std::cout << "virtual loudspeakers against the IAMF/OAR path, relative to the peak: beds " << worst_bed
+              << ", objects " << worst_object << '\n';
+    CHECK(worst_bed <= 1e-5 && worst_object <= 1e-5);
+}
+
+// Bed channels without a virtual loudspeaker of their role: objects at their
+// own or nominal direction, with the bed's gains and beside its other channels.
+void bed_channels_without_loudspeakers() {
+    using R = SpeakerRole;
+    const auto signal = noise(1920, 31);
+    const auto expect = [&](const Scene& source, const Scene& reference) {
+        CHECK(render(*binaural(), source, 1920) == render(*binaural(), reference, 1920));
+    };
+    expect(bed(signal, R::surround_left), object(signal, 110));
+    expect(bed(signal, R::surround_right), object(signal, -110));
+    expect(bed(signal, R::back_centre), object(signal, 180));
+    expect(bed(signal, R::top_front_centre), object(signal, 0, 45));
+    expect(bed(signal, R::top_centre), object(signal, 0, 90));
+    expect(bed(signal, R::top_middle_left), object(signal, 90, 45));
+    expect(bed(signal, R::top_middle_right), object(signal, -90, 45));
+    expect(bed(signal, R::lfe2), bed(signal, R::lfe));
+    const auto with_element = [&](SceneElement element) {
+        return Scene([=](std::int64_t start, std::uint32_t count) { return scene(signal, start, count, element); });
+    };
+    expect(with_element({singer, DirectSpeakers{{{R::custom, PolarPosition{-75, 20, 2}, 4}}, {voice}}}),
+           object(signal, -75, 20));
+    expect(with_element({singer, DirectSpeakers{{{R::surround_direct_left, PolarPosition{100, 0, 1}, 0}}, {voice}}}),
+           object(signal, 100));
+    // surround_left of a side pair is the side loudspeaker.
+    expect(with_element({singer, DirectSpeakers{{{R::surround_left, {}, 0}}, {voice}, SurroundReference::side_pair}}),
+           bed(signal, R::side_left));
+
+    // A 5.1 bed under a gain: the sum of its channels rendered alone.
+    const IamfGainTrack gain{{0, 100000, {IamfCurveShape::step, -6, -6, 0, 0}}};
+    const std::array<R, 6> roles{R::front_left, R::front_right, R::centre, R::lfe, R::surround_left, R::surround_right};
+    Ears sum;
+    for (std::size_t c = 0; c <= roles.size(); ++c) {
+        const Scene source = [&](std::int64_t start, std::uint32_t count) {
+            SceneFrameData data{{epoch, rate, start, count, {}}, {}, {}, {}};
+            DirectSpeakers channels;
+            for (std::size_t k = 0; k < roles.size(); ++k) {
+                if (c < roles.size() && k != c) continue;
+                data.planes.push_back({SignalId{k + 1}, slice(noise(1920, static_cast<std::uint32_t>(40 + k)), start, count)});
+                channels.layout.push_back({roles[k], {}, 0});
+                channels.signals.push_back(SignalId{k + 1});
+            }
+            channels.iamf_gains = {gain};
+            data.elements.push_back({ElementId{UINT64_MAX}, std::move(channels)});
+            return data;
+        };
+        const auto ears = render(*binaural(), source, 1920);
+        if (c == 0) {
+            sum = ears;
+        } else if (c < roles.size()) {
+            for (std::size_t e = 0; e < 2; ++e)
+                for (std::size_t n = 0; n < sum[e].size(); ++n) sum[e][n] += ears[e][n];
+        } else {
+            for (std::size_t e = 0; e < 2; ++e) CHECK(largest_difference(ears[e], sum[e]) <= 2e-6 * peak(sum[e]));
+        }
+    }
+
+    // A role without a nominal direction, and no position: refused by element.
+    auto r = binaural();
+    const auto missing = r->process(*frame(bed(signal, R::surround_direct_right)(0, 480)));
+    CHECK(missing.error == RenderError::missing_speaker && missing.element == singer && !missing.audio);
+    CHECK(render(*r, object(signal, 10), 1920) == render(*binaural(), object(signal, 10), 1920));
+}
+
+// Interaural level and low-frequency time differences of noise.
+void directions() {
+    const auto signal = noise(9600, 11);
+    std::cout << "azimuth | elevation | left over right (dB) | right ear lag (samples)\n";
+    struct Case {
+        double azimuth, elevation;
+    };
+    double previous_level = 0;
+    int previous_time = 0;
+    for (const Case c : {Case{90, 0}, Case{-90, 0}, Case{45, 0}, Case{-45, 0}, Case{20, 0}, Case{-20, 0}, Case{120, 20},
+                         Case{-120, 20}, Case{0, 0}, Case{180, 0}, Case{0, 45}}) {
+        const auto ears = response(*binaural(), object(signal, c.azimuth, c.elevation), 9600);
+        const double level = level_difference(ears);
+        const int time = time_difference(ears);
+        std::cout << c.azimuth << " | " << c.elevation << " | " << level << " | " << time << '\n';
+        if (c.azimuth == 0 || c.azimuth == 180) {
+            CHECK(std::abs(level) < 1 && std::abs(time) <= 1);
+            continue;
+        }
+        // Louder and earlier at the nearer ear; the mirrored source swaps the ears.
+        const int side = c.azimuth > 0 ? 1 : -1;
+        CHECK(side * level > 3 && side * time >= 6 && side * time <= 45);
+        if (side < 0) CHECK(std::abs(level + previous_level) < 0.5 && std::abs(time + previous_time) <= 1);
+        previous_level = level;
+        previous_time = time;
+    }
+}
+
+// Nothing precedes the input by more than the declared delay, whatever the
+// block length, and the response ends with the declared tail.
+void delay_and_tail() {
+    constexpr std::uint32_t total = 4096;
+    const auto first = response(*binaural(32), object(impulse(total, 1500), 45), total);
+    for (const std::uint32_t block : {32u, 441u, 2048u}) {
+        const auto ears = response(*binaural(block), object(impulse(total, 1500), 45), total);
+        const double loudest = std::max(peak(ears[0]), peak(ears[1]));
+        for (std::size_t e = 0; e < 2; ++e) {
+            CHECK(ears[e].size() == total + filter_tail);
+            CHECK(largest_difference(ears[e], first[e]) <= 1e-6 * loudest);
+            // Rounding of the FFT convolution only, 120 dB down.
+            CHECK(peak(std::span(ears[e]).first(1500)) <= 1e-6 * loudest);
+            CHECK(peak(std::span(ears[e]).subspan(1500, 480)) > 0.05 * loudest);
+        }
+    }
+    // An impulse in the last sample: the tail is the output for silence, and
+    // the silence after it stays silent.
+    const auto signal = impulse(1000 + 12000, 999);
+    auto ended = binaural(), continued = binaural();
+    const auto flushed = render(*ended, object(signal, 110), 1000);
+    const auto silent = render(*continued, object(signal, 110), 13000);
+    const std::size_t end = 1000 + ended->tail_samples();
+    for (std::size_t e = 0; e < 2; ++e) {
+        const auto all = std::span(silent[e]);
+        CHECK(flushed[e].size() == end && std::ranges::equal(flushed[e], all.first(end)));
+        std::cout << "ear " << e << ": peak " << peak(all) << ", last 256 samples of the tail " << peak(all.subspan(end - 256, 256))
+                  << ", after it " << peak(all.subspan(end)) << '\n';
+        CHECK(peak(all.subspan(end - 256, 256)) > 0 && peak(all.subspan(end)) <= 1e-6 * peak(all));
+    }
+}
+
+// The division into frames changes no sample.
+void frame_division() {
+    const auto signal = noise(5000, 5);
+    const auto source = object(signal, -60, 10, 0.5);
+    const EarRendererOptions options{.decorrelate = true};
+    const auto whole = render(*binaural(256, options), source, 5000, {5000});
+    for (const auto& lengths : {std::vector<std::uint32_t>{256}, {1024}, {1}, {1000, 37, 1, 255, 257, 700}})
+        CHECK(render(*binaural(256, options), source, 5000, lengths) == whole);
+}
+
+void lifecycle() {
+    const auto signal = noise(9600, 21);
+    const auto source = object(signal, -30);
+    // Keep the complete response on the signed sample clock. A rejection
+    // leaves the first sample and the filter state available for retry.
+    auto edge = binaural();
+    auto at_end = source(0, 1);
+    at_end.info.start_sample = INT64_MAX - edge->tail_samples();
+    CHECK(edge->process(*frame(at_end)).error == RenderError::invalid_block_length);
+    CHECK(edge->pending_tail_samples() == 0);
+    --at_end.info.start_sample;
+    CHECK(edge->process(*frame(at_end)).audio);
+    const auto tail = edge->flush();
+    CHECK(tail.audio && tail.audio->info.start_sample + tail.audio->info.sample_count == INT64_MAX);
+    // A reset in mid-block and a seek: as a new instance from there.
+    auto r = binaural();
+    CHECK(r->process(*frame(source(0, 1000))).audio);
+    r->reset(epoch);
+    CHECK(r->pending_tail_samples() == 0);
+    const auto expected = render(*binaural(), source, 3000, {700}, 5760);
+    CHECK(render(*r, source, 3000, {700}, 5760) == expected);
+    // Drained until reset.
+    CHECK(r->process(*frame(source(8760, 100))).error == RenderError::drained);
+    r->reset(epoch);
+    CHECK(render(*r, source, 3000, {700}, 5760) == expected);
+
+    // Refused frames leave the renderer as it was.
+    auto refused = binaural();
+    Ears ears;
+    append(ears, refused->process(*frame(source(0, 700))));
+    auto stale = source(700, 700);
+    stale.info.epoch = epoch + 1;
+    CHECK(refused->process(*frame(stale)).error == RenderError::epoch_mismatch);
+    auto slow = source(700, 700);
+    slow.info.sample_rate = 44100;
+    CHECK(refused->process(*frame(slow)).error == RenderError::sample_rate_mismatch);
+    CHECK(refused->process(*frame(source(1400, 700))).error == RenderError::discontinuity);
+    const auto diffuse = refused->process(*frame(object(signal, 0, 0, 1)(700, 700)));
+    CHECK(diffuse.error == RenderError::diffuse_without_decorrelation && diffuse.element == singer && !diffuse.audio);
+    append(ears, refused->process(*frame(source(700, 700))));
+    append(ears, refused->flush());
+    CHECK(ears == render(*binaural(), source, 1400, {700}));
+
+    // Without a frame there is no tail; drain discards it.
+    auto empty = binaural();
+    const auto none = empty->flush();
+    CHECK(none.error == RenderError::none && !none.audio && empty->flush().error == RenderError::drained);
+    auto discarded = binaural();
+    CHECK(discarded->process(*frame(source(0, 100))).audio);
+    discarded->drain();
+    CHECK(discarded->pending_tail_samples() == 0 && discarded->flush().error == RenderError::drained);
+
+    // An overflow inside the filters is an error until reset.
+    auto loud = binaural();
+    const auto huge = object(std::vector<float>(512, std::numeric_limits<float>::max()), 30);
+    const auto overflow = loud->process(*frame(huge(0, 512)));
+    CHECK(overflow.error == RenderError::numeric_overflow && !overflow.audio);
+    CHECK(loud->process(*frame(source(512, 512))).error == RenderError::backend_failure);
+    CHECK(loud->pending_tail_samples() == 0 && loud->flush().error == RenderError::backend_failure);
+    loud->reset(epoch);
+    CHECK(render(*loud, source, 3000, {700}, 5760) == expected);
+}
+
+// Codec-invalid samples are silent before the filters spread them.
+void codec_trim() {
+    const auto signal = noise(1024, 9);
+    auto trimmed = object(signal, 60)(0, 1024);
+    trimmed.info.codec_valid = {100, 900};
+    auto silenced = signal;
+    std::fill(silenced.begin(), silenced.begin() + 100, 0.0f);
+    std::fill(silenced.begin() + 900, silenced.end(), 0.0f);
+    auto r = binaural();
+    const auto first = r->process(*frame(trimmed));
+    CHECK(first.audio && first.audio->info.codec_valid.begin == 100u && first.audio->info.codec_valid.end == 900u);
+    Ears ears;
+    append(ears, first);
+    append(ears, r->flush());
+    CHECK(ears == render(*binaural(), object(silenced, 60), 1024));
+}
+
+// HOA elements and diffuse objects reach both ears through the scene renderer.
+void other_elements() {
+    const auto signal = noise(9600, 17);
+    for (const double azimuth : {90.0, -90.0, 0.0}) {
+        const double level = level_difference(response(*binaural(), plane_wave(signal, azimuth), 9600));
+        std::cout << "first-order plane wave from " << azimuth << ": " << level << " dB\n";
+        CHECK(azimuth == 0 ? std::abs(level) < 1 : level * azimuth > 3 * 90);
+    }
+    // Decorrelated over the loudspeakers, a fully diffuse side source loses
+    // most of its interaural coherence but keeps its side.
+    const auto coherence = [](const Ears& ears) {
+        double largest = 0;
+        for (int lag = -48; lag <= 48; ++lag) {
+            double sum = 0;
+            for (std::size_t i = 48; i + 48 < ears[0].size(); ++i)
+                sum += double(ears[0][i]) * ears[1][i + std::size_t(lag + 48) - 48];
+            largest = std::max(largest, std::abs(sum));
+        }
+        return largest / std::sqrt(energy(ears[0]) * energy(ears[1]));
+    };
+    const EarRendererOptions options{.decorrelate = true};
+    const double direct = coherence(response(*binaural(256, options), object(signal, 0), 9600));
+    const double diffuse = coherence(response(*binaural(256, options), object(signal, 15, 0, 1), 9600));
+    std::cout << "interaural coherence: direct centre " << direct << ", diffuse at 15 degrees " << diffuse << '\n';
+    CHECK(direct > 0.9 && diffuse < 0.8 * direct);
+}
+
+} // namespace
+
+int main() {
+    try {
+        setup();
+        virtual_loudspeakers();
+        bed_channels_without_loudspeakers();
+        directions();
+        delay_and_tail();
+        frame_division();
+        lifecycle();
+        codec_trim();
+        other_elements();
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+    return 0;
+}

@@ -24,7 +24,7 @@ from .scene import (ADM_DIRECT_SPEAKER, EDGES, ELEMENT_KINDS, HOA_NORMALIZATIONS
 BUFFER_TOO_SMALL = -1
 # Named layouts by the names the CLI uses: (ooa_layout value, channels).
 LAYOUTS = {"2.0": (1, 2), "5.1": (2, 6), "5.1.2-top-front": (3, 8), "5.1.2": (4, 8), "7.1.2": (5, 10),
-           "7.1": (6, 8), "5.1.4": (7, 10), "7.1.4": (8, 12), "9.1.6": (9, 16)}
+           "7.1": (6, 8), "5.1.4": (7, 10), "7.1.4": (8, 12), "9.1.6": (9, 16), "binaural": (10, 2)}
 PROFILES = {"scene": 0, "oamd": 1}
 NATIVE_PROFILES = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3}
 
@@ -46,7 +46,8 @@ class RenderConfig(C.Structure):
                 ("screen_bottom_left", Vec3), ("screen_width", F64), ("screen_height", F64),
                 ("cold_start_first_target", U32), ("reserved_v1_padding", U32), ("native_profile_known", U32),
                 ("native_profile", U32), ("adm_screen_mode", U32), ("adm_screen_reserved", U32),
-                ("adm_screen", C.POINTER(ScreenStruct)), ("decorrelation", U32), ("decorrelation_reserved", U32)]
+                ("adm_screen", C.POINTER(ScreenStruct)), ("decorrelation", U32), ("decorrelation_reserved", U32),
+                ("binaural_block_samples", U32), ("binaural_reserved", U32)]
 
 
 class SpeakerView(C.Structure):
@@ -342,11 +343,18 @@ class Renderer:
     decorrelate the scene profile renders ADM diffuse (BS.2127): its output is
     delayed by delay_samples and drain() returns the tail_samples after the
     last frame; without it a diffuse object raises ooa.Error.
+
+    The scene profile's layout "binaural" renders 48 kHz frames to the left and
+    the right ear through liboar's binaural renderer (feature scene_binaural);
+    speakers is empty. It filters blocks of binaural_block_samples (32 to
+    16384, default 256), which adds that less one to delay_samples, and
+    drain() returns the filters' tail.
     """
 
     def __init__(self, library, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: Optional[str] = None, cold_start_first_target: bool = False,
-                 screen: Union[str, PolarScreen, CartesianScreen, None] = "default", decorrelate: bool = False):
+                 screen: Union[str, PolarScreen, CartesianScreen, None] = "default", decorrelate: bool = False,
+                 binaural_block_samples: Optional[int] = None):
         if layout not in LAYOUTS:
             raise ValueError(f"layout must be one of {', '.join(LAYOUTS)}")
         if profile not in PROFILES:
@@ -357,7 +365,15 @@ class Renderer:
             raise ValueError('screen must be "default", None, a PolarScreen or a CartesianScreen')
         if (screen != "default" or decorrelate) and profile != "scene":
             raise ValueError("screen and decorrelate need profile scene")
-        library.require("scene_render" if profile == "scene" else "oamd_render")
+        binaural = layout == "binaural"
+        if binaural and profile != "scene":
+            raise ValueError("layout binaural needs profile scene")
+        if binaural_block_samples is not None and not binaural:
+            raise ValueError("binaural_block_samples needs layout binaural")
+        block = 256 if binaural_block_samples is None else unsigned("binaural_block_samples", binaural_block_samples, 32)
+        if binaural and not 32 <= block <= 16384:
+            raise ValueError("binaural_block_samples must be 32 to 16384")
+        library.require("scene_binaural" if binaural else "scene_render" if profile == "scene" else "oamd_render")
         self.library = library
         self.layout = layout
         self._handle = P()
@@ -377,11 +393,17 @@ class Renderer:
         config.decorrelation = int(bool(decorrelate))
         # The BS.2127 decorrelators: 512-tap filters, the rest delayed by half their length.
         self.delay_samples, self.tail_samples = (255, 511) if decorrelate else (0, 0)
+        if binaural:
+            # 8192-tap filters, behind the collection of whole blocks.
+            config.binaural_block_samples = block
+            self.delay_samples += block - 1
+            self.tail_samples += 8191 + block - 1
         status = _call(library, "renderer_create", C.addressof(config), C.byref(self._handle))
         if status != OK:
             raise Error("renderer_create", status)
+        self._channels = LAYOUTS[layout][1]
         speakers = []
-        for c in range(LAYOUTS[layout][1]):
+        for c in range(0 if binaural else self._channels):
             view = sized(SpeakerView)
             status = _call(library, "renderer_speaker", self._handle, c, C.addressof(view))
             if status != OK:
@@ -425,21 +447,21 @@ class Renderer:
                 return self.process(native)
         capacity = frame.info().sample_count
         handle = frame.handle()
-        return render_call(self.library, len(self.speakers), capacity,
+        return render_call(self.library, self._channels, capacity,
                            lambda buffer, result: _call(self.library, "renderer_process", self._live(), handle,
                                                         buffer, result),
                            lambda status: self._fail("renderer_process", status))
 
     def drain(self) -> Optional[RenderedBlock]:
-        """Ends the input. A decorrelating scene renderer returns its tail after the last
-        frame; otherwise there is none and this returns None."""
+        """Ends the input. A decorrelating or binaural scene renderer returns its tail
+        after the last frame; otherwise there is none and this returns None."""
         if not self.tail_samples:
             result = sized(RenderResult)
             status = _call(self.library, "renderer_drain", self._live(), C.addressof(result))
             if status not in (OK, END):
                 self._fail("renderer_drain", status)
             return None
-        return render_call(self.library, len(self.speakers), self.tail_samples,
+        return render_call(self.library, self._channels, self.tail_samples,
                            lambda buffer, result: _call(self.library, "renderer_drain_audio", self._live(), buffer,
                                                         result),
                            lambda status: self._fail("renderer_drain_audio", status))
