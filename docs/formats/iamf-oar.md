@@ -82,7 +82,7 @@ libiamf 解 LPCM、Opus、FLAC 与 AAC-LC。libiamf 上游以 fdk-aac 解 AAC，
 | Profile | IA 序列头的 primary/additional profile 在 libiamf 2.0.1 支持范围内（启用 Opus 后其能力串为 `iamf.005.005.ipcm;iamf.005.005.Opus`，即至 Advanced-2） | 更高或保留的 profile 值 |
 | 载体 | 原始 IAMF OBU 序列，任意分块输入；ISO 基础媒体文件中的 IAMF 轨（普通与分片，多个样本项，`stsz` 或 `stz2` 样本大小，见 [MP4 中的 IAMF](#mp4-中的-iamf)） | 一条轨中 `iamf` 以外的样本项、速率不为 1 的 edit、其他容器（Matroska 等） |
 | 编码 | LPCM（`ipcm`）、Opus（见 [Opus](#opus)）、FLAC（见 [FLAC](#flac)）与含 FFmpeg 的配置中的 AAC-LC（见 [AAC](#aac)），各取 IAMF 允许的采样率（见[采样率](#采样率)） | IAMF 未定义的编码；IAMF 不允许该编码的采样率或 AAC-LC 解码器配置；不含 FFmpeg 的配置中的 AAC-LC |
-| 元素 | 对象元素（1 或 2 个对象）；单层与可伸缩多层声道元素（按回放布局选层，见[可伸缩声道元素](#可伸缩声道元素)）；场景元素按 ACN 身份交付 PCM | 场景元素到场景模型的绑定 |
+| 元素 | 对象元素（1 或 2 个对象）；单层与可伸缩多层声道元素（按回放布局选层，见[可伸缩声道元素](#可伸缩声道元素)）；场景元素按 ACN 身份交付 PCM，并绑定为场景模型的 HOA 元素 | 双耳与扩展布局声道元素到场景模型的绑定 |
 | 参数 | 对象位置（极坐标、笛卡尔）、mix gain、element gain offset，子块边界与贝塞尔控制点按 IAMF 7.5 节换算到样本；OAR 渲染 STEP、线性与贝塞尔动画；可伸缩声道元素的 demixing、output gain 与 recon gain 由 libiamf 在重建中应用 | demixing 与 recon gain 参数不随帧导出 |
 | 呈现 | 按 ID 选择 mix presentation；缺省时取第一个；OAR 渲染至多两个 sub-mix，各用自己的输出 mix gain | 交互选择以外的偏好规则、两个以上的 sub-mix |
 
@@ -102,7 +102,7 @@ libiamf 解 LPCM、Opus、FLAC 与 AAC-LC。libiamf 上游以 fdk-aac 解 AAC，
 - presentation 的输出 mix gain；
 - 场景帧绑定，或说明不能绑定的原因。
 
-绑定规则：对象元素的位置参数每个子块成为 `MonoObject` 的一段 `IamfPositionRamp`，保留子块自身的起止样本（可以在本帧之外，分帧不改变轨迹），在其起始样本生效：极坐标的 STEP 保持，线性子块沿最短大圆弧匀速移动、距离线性（7.5.2 节）；笛卡尔的 x、y、z 各按自己的曲线（STEP、线性或 7.5.3 节的贝塞尔），控制点相对时间为 0 的贝塞尔按 3.9.1 节记为线性。元素 mix gain、element gain offset 与元素所在 sub-mix 的输出 mix gain 各成为对象的一条 `IamfGainTrack`（dB，子块原样保留，同样可为贝塞尔），各应用一次，按 IAMF 7.4 节与 A6.1 节，输出 mix gain 作用于混合后的信号，渲染是线性的，因此等于作用于每个元素；全程 0 dB 的增益省略。参数窗口短于帧时（裁剪的帧），窗口之外保持最近的值。布局代码 0–8 的单层声道元素成为具名 `DirectSpeakers`，增益轨与对象相同；声道按 libiamf 交付的顺序（即 liboar 的输入声道顺序：L、R、C、LFE、环绕，再是顶层）取 IAMF 3.6.1 节扬声器的角色：5.1 的 Ls/Rs 为 `surround_left`／`surround_right`（BS.2051 系统 B 的 ±110°），7.1 的 Lss/Rss 与 Lrs/Rrs 为侧对与后对，Ltf/Rtf 为 `top_front_left`／`top_front_right`，5.1.4 的 Ltr/Rtr 与 7.1.4 的 Ltb/Rtb 为 `top_rear_left`／`top_rear_right`。床按角色路由，同一角色在不同布局中的标称方位（例如 5.1.2 的 U±030 与 7.1.2 的 U±045）不区分，与其他格式的具名床相同。场景模型只表达这些量，摇移由渲染器决定：通用场景渲染器按 BS.2127 摇移每个样本的位置（极坐标距离与 ADM 距离同义，笛卡尔位置经 BS.2127 第 10 节换算，与 OAR 的换算相同），见[渲染](../rendering.md#iamf-位置与增益)。以下情况交付完整的元素 PCM 与参数，但不生成场景帧，并给出原因：双耳（代码 9）与扩展布局（代码 15）的声道元素、场景元素。
+绑定规则：对象元素的位置参数每个子块成为 `MonoObject` 的一段 `IamfPositionRamp`，保留子块自身的起止样本（可以在本帧之外，分帧不改变轨迹），在其起始样本生效：极坐标的 STEP 保持，线性子块沿最短大圆弧匀速移动、距离线性（7.5.2 节）；笛卡尔的 x、y、z 各按自己的曲线（STEP、线性或 7.5.3 节的贝塞尔），控制点相对时间为 0 的贝塞尔按 3.9.1 节记为线性。元素 mix gain、element gain offset 与元素所在 sub-mix 的输出 mix gain 各成为对象的一条 `IamfGainTrack`（dB，子块原样保留，同样可为贝塞尔），各应用一次，按 IAMF 7.4 节与 A6.1 节，输出 mix gain 作用于混合后的信号，渲染是线性的，因此等于作用于每个元素；全程 0 dB 的增益省略。参数窗口短于帧时（裁剪的帧），窗口之外保持最近的值。布局代码 0–8 的单层声道元素成为具名 `DirectSpeakers`，增益轨与对象相同；声道按 libiamf 交付的顺序（即 liboar 的输入声道顺序：L、R、C、LFE、环绕，再是顶层）取 IAMF 3.6.1 节扬声器的角色：5.1 的 Ls/Rs 为 `surround_left`／`surround_right`（BS.2051 系统 B 的 ±110°），7.1 的 Lss/Rss 与 Lrs/Rrs 为侧对与后对，Ltf/Rtf 为 `top_front_left`／`top_front_right`，5.1.4 的 Ltr/Rtr 与 7.1.4 的 Ltb/Rtb 为 `top_rear_left`／`top_rear_right`。床按角色路由，同一角色在不同布局中的标称方位（例如 5.1.2 的 U±030 与 7.1.2 的 U±045）不区分，与其他格式的具名床相同。场景模型只表达这些量，摇移由渲染器决定：通用场景渲染器按 BS.2127 摇移每个样本的位置（极坐标距离与 ADM 距离同义，笛卡尔位置经 BS.2127 第 10 节换算，与 OAR 的换算相同），见[渲染](../rendering.md#iamf-位置与增益)。场景元素（Ambisonics，3.6.3 节）成为一个 `HoaScene`：libiamf 按 `channel_mapping`（mono 模式）或 `demixing_matrix`（projection 模式）重建的第 k 路即 ACN k，记下其阶 n 与度 m（k = n² + n + m），归一化为 IAMF 规定的 SN3D，增益轨与对象相同；`channel_mapping` 为 255 的路是静音信号，照样作为该分量保留。以下情况交付完整的元素 PCM 与参数，但不生成场景帧，并给出原因：双耳（代码 9）与扩展布局（代码 15）的声道元素。
 
 OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`extension_header_size` 及其字节）都在 `obu_size` 之内，描述符检查从其后的载荷开始，交给 libiamf 的 OBU 保持原样；扩展头或裁剪计数越过 `obu_size` 时报告无效数据。可伸缩声道元素交付 libiamf 重建的那一层，见[可伸缩声道元素](#可伸缩声道元素)。
 
@@ -228,7 +228,7 @@ AAC-LC 素材由 iamf-tools 以 fdk-aac 编码（起始裁剪 2048 个样本）�
 
 ## 场景模型的缺口与消费者
 
-对象元素映射到拥有型帧中的对象，位置与增益保留子块时间；单层 mono/stereo 声道元素映射到具名扬声器床。本库的场景模型尚无 HOA 元素类型，场景元素的 PCM 由适配器交付并可经 OAR 渲染，但不进入场景帧的空间绑定。OAR 渲染器直接消费适配器的帧；场景帧绑定可交给本库既有的 libear 渲染器，两条路径的对照见验证记录。
+对象元素映射到拥有型帧中的对象，位置与增益保留子块时间；布局代码 0–8 的声道元素映射到具名扬声器床；场景元素映射到 HOA 元素（ACN 分量与 SN3D 归一化）。OAR 渲染器直接消费适配器的帧；场景帧绑定可交给本库既有的 libear 渲染器，两条路径的对照见验证记录。
 
 ## 语料与可观测真值
 
