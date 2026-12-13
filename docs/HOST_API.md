@@ -133,6 +133,8 @@ ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM �
 
 ABI 1.5 在 `ooa_render_config` 末尾为场景 profile 追加去相关与实际屏幕。`decorrelation` 为 1 时按 BS.2127 去相关 ADM diffuse：`ooa_render_result.delay_samples` 为 255，所有输出随之延迟；处理过帧之后 `renderer_drain` 返回 `OOA_NEED_OUTPUT` 并给出 511 的 `required_frames`，`renderer_drain_audio` 交付这段尾部（`filter_tail` 为 1，起点为最后一帧的结束样本），之后返回 `OOA_END`。未开启时带 diffuse 的对象返回 `OOA_UNSUPPORTED`；去相关需要具名目标布局。实际屏幕：`adm_screen_mode` 为 `OOA_ADM_SCREEN_DEFAULT`（BS.2076 默认屏幕，也是较短结构的含义）、`OOA_ADM_SCREEN_GIVEN`（使用 `adm_screen` 指向的 `ooa_adm_screen`）或 `OOA_ADM_SCREEN_NONE`（screenRef 与 screenEdgeLock 不改变位置），边界无法确定的屏幕返回 `OOA_INVALID_ARGUMENT`。处理规则见 [ADM/BW64 合同](formats/adm-bw64.md#屏幕)。
 
+双耳输出沿用源帧的 `codec_valid`。无效输入在进入滤波器前静音；输出端需拼接各完整块和尾音，再按延迟与目标时段裁剪。去相关时的 255 个样本是直达声补偿，扩散声可提前响应。
+
 场景 profile 的 `layout` 为 `OOA_BINAURAL` 时输出左、右耳两路（ABI 1.5，先查询 `OOA_CAP_SCENE_BINAURAL`；同时编入 libear 与 liboar 的库支持）。`sample_rate` 须为 48000，其他采样率返回 `OOA_UNSUPPORTED`。`binaural_block_samples` 是双耳滤波的块长，32–16384，0 与较短的结构取 256，其他值以及用于其他布局时返回 `OOA_INVALID_ARGUMENT`。帧长不受块长限制；输出固定晚块长减一个样本，计入 `delay_samples`。处理过帧之后 `renderer_drain` 返回 `OOA_NEED_OUTPUT` 与尾部长度（8191 加上块长减一，去相关时再加 511），由 `renderer_drain_audio` 交付。屏幕与去相关的设置同样有效。`renderer_speaker` 对两耳返回 `OOA_UNSUPPORTED`。渲染方法见[双耳输出](rendering.md#双耳输出)。IAMF profile 的帧使用 `oar_create`。
 
 `ooa_render_config` 尾部的 `native_profile_known` 和 `native_profile` 选择原生算法。known 为零或使用 1.0 的结构前缀时采用 S420/S448 v2（ID 1）；显式 ID 2 选择 OOA room v1，ID 3 选择 [OOA ISF reference v1](rendering-isf-reference.md)。`ooa_render_result` 的对应字段报告实际实例。scene renderer 接收通用场景参数，原生选择用于 OAMD renderer。

@@ -274,7 +274,12 @@ void capabilities(const ooa_api_v1 &api) {
         auto query = sized<ooa_capability_query>();
         query.feature = i;
         auto info = sized<ooa_capability_info>();
-        require(api.query_capability(&query, &info), "query_capability");
+        const auto status = api.query_capability(&query, &info);
+        if (status == OOA_UNSUPPORTED) {
+            features[names[i]] = false; // An earlier build of the same ABI minor.
+            continue;
+        }
+        require(status, "query_capability");
         features[names[i]] = bool(info.supported);
         version = info.library_version;
         if (info.native_render_profile_known) native_profile = info.native_render_profile;
@@ -693,7 +698,9 @@ bool supports(const ooa_api_v1 &api, uint32_t feature) {
     auto query = sized<ooa_capability_query>();
     query.feature = feature;
     auto info = sized<ooa_capability_info>();
-    require(api.query_capability(&query, &info), "query_capability");
+    const auto status = api.query_capability(&query, &info);
+    if (status == OOA_UNSUPPORTED) return false;
+    require(status, "query_capability");
     return info.supported;
 }
 #endif

@@ -9,6 +9,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <utility>
@@ -271,6 +272,9 @@ RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
     if (broken_) return {RenderError::backend_failure, {}};
     if (drained_) return {RenderError::drained, {}};
     if (!backend_->oar && !backend_->build()) return {RenderError::backend_failure, {}};
+    const auto& info = frame.data().info;
+    if (info.start_sample + info.sample_count > std::numeric_limits<std::int64_t>::max() - tail_samples())
+        return {RenderError::numeric_overflow, {}};
     const auto adapted = adapt(frame, layout_);
     if (adapted.missing_speaker) return {RenderError::missing_speaker, {}, adapted.missing_speaker};
     auto result = scene_->process(adapted.frame ? *adapted.frame : frame);

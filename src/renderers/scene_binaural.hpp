@@ -46,8 +46,8 @@ public:
     [[nodiscard]] static SpeakerLayout virtual_layout();
 
     // Output planes 0 and 1 are the left and right ear; the audio's layout is
-    // empty. Output sample t holds the response to input up to sample
-    // t - delay_samples(), however the input is divided into frames. Samples
+    // empty. delay_samples() measures direct-path alignment. The diffuse
+    // FIR can respond 255 samples earlier with decorrelation. Samples
     // outside the frame's codec-valid range are silenced before rendering. A
     // bed channel without a virtual loudspeaker of its role is a point source
     // at its own position, else at the role's nominal BS.2051 direction, and
