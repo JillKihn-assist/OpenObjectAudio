@@ -86,7 +86,7 @@ python3 tools/build_sdk.py build --config full --materials /path/to/materials \
 - `BUILD/<配置>-<变体>`：libooa 构建树、构建树身份记录 `ooa-sdk-tree.json`，以及本次运行的报告 `ooa-sdk-build.json`。
 - `INSTALL/<配置>-<变体>`：安装好的 SDK。安装先写入同级私有目录，迁移到带空格的路径后运行消费测试，全部通过才替换同名旧 SDK；失败时删除未发布的副本与消费端构建树，原有 SDK 保持不变。
 
-每次安装运行[通用 C11、ctypes 与 Python 消费测试](../tests/installed/README.md)，含以冻结头文件编译的旧宿主；Python 消费测试按配置声明的能力核对所装库的报告：`core` 全部不可用，`read` 只有 `decode`、`joc`、`adm_read`，`full` 除 `realtime` 外全部可用，带 CLI 时还与 `ooa capabilities` 的输出逐字段比较。带 CLI 的构建可通过 `ooa_cli_fixture` 生成额外的多节目输入。启用相应模块时，安装流程还运行 [ADM C++](../tests/installed_adm/README.md)、[ADM C11](../tests/installed_adm_c/README.md)、[IAMF/OAR C++](../tests/installed_iamf/README.md)及 [IAMF/OAR C11](../tests/installed_iamf_c/README.md) 消费测试。素材生成使用构建树中的程序，独立 C11 工程链接迁移后的 `OOA::ooa`。`--skip-tests` 只跳过构建树中的 CTest，安装消费测试始终执行。
+每次安装运行[通用 C11、ctypes 与 Python 消费测试](../tests/installed/README.md)，含以冻结头文件编译的旧宿主；随后以所建配置的能力运行 [ABI 1.4 发布时的全部 C 宿主](../tests/abi/1.4/clients/README.md)（通用 C API、播放宿主，以及按能力启用的 ADM 与 IAMF 宿主和示例）；Python 消费测试按配置声明的能力核对所装库的报告：`core` 全部不可用，`read` 只有 `decode`、`joc`、`adm_read`，`full` 除 `realtime` 外全部可用，带 CLI 时还与 `ooa capabilities` 的输出逐字段比较。带 CLI 的构建可通过 `ooa_cli_fixture` 生成额外的多节目输入。启用相应模块时，安装流程还运行 [ADM C++](../tests/installed_adm/README.md)、[ADM C11](../tests/installed_adm_c/README.md)、[IAMF/OAR C++](../tests/installed_iamf/README.md)及 [IAMF/OAR C11](../tests/installed_iamf_c/README.md) 消费测试。素材生成使用构建树中的程序，独立 C11 工程链接迁移后的 `OOA::ooa`。`--skip-tests` 只跳过构建树中的 CTest，安装消费测试始终执行。
 
 ## 缓存身份
 

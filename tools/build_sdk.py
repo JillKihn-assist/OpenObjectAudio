@@ -618,7 +618,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     iamf_c_scratch = build_dir / f"installed-iamf-c-consumer-{token}"
     scratch = [build_dir / f"installed-consumer-{token}", build_dir / f"installed-adm-consumer-{token}",
                build_dir / f"adm-fixtures-{token}", build_dir / f"installed-iamf-consumer-{token}",
-               adm_c_scratch, iamf_c_scratch]
+               adm_c_scratch, iamf_c_scratch, build_dir / f"abi-1.4-consumer-{token}"]
     consumers = []
 
     def consume(source: str, tree: Path, package: str, *definitions: str) -> None:
@@ -656,9 +656,11 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         if adm_c_writer:
             fixtures.mkdir(parents=True)
             run([str(adm_c_writer), str(fixtures)], log, env=env)
-        consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}",
-                f"-DOOA_EXPECTED_FEATURES={';'.join(CONFIG_FEATURES[args.config]) or 'none'}",
+        features = f"-DOOA_EXPECTED_FEATURES={';'.join(CONFIG_FEATURES[args.config]) or 'none'}"
+        consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}", features,
                 f"-DOOA_ADM_FIXTURE_DIR={fixtures if adm_c_writer else ''}")
+        # The C hosts shipped with ABI 1.4, with the inputs they were written for.
+        consume("tests/abi/1.4/clients", scratch[6], "OpenObjectAudio", features)
         adm_writer = built_program(build_dir, "ooa_adm_reader_tests", build_type)
         if adm_writer and "OpenObjectAudioAdm" in package_dirs:
             run([str(adm_writer), "--write-fixtures", str(scratch[2])], log, env=env)

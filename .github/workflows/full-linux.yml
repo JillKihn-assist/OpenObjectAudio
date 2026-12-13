@@ -113,6 +113,18 @@ jobs:
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
 
+      # Hosts compiled and linked against the ABI 1.4 SDK (its core build from
+      # the commit that shipped it), run unchanged on this SDK's library. The
+      # sanitizer library cannot load into programs built without ASan.
+      - name: ABI 1.4 binaries on this SDK
+        if: matrix.variant == 'release'
+        run: |
+          set -euo pipefail
+          features=$(python3 -c 'import sys; sys.path.insert(0, "tools"); import build_sdk
+          print(",".join(build_sdk.CONFIG_FEATURES[sys.argv[1]]) or "none")' ${{ matrix.config }})
+          python3 tests/abi/old_binaries.py --sdk "$RUNNER_TEMP/install/${{ matrix.config }}-release" \
+            --features "$features" --work "$RUNNER_TEMP/abi-1.4-binaries" --jobs 4
+
       - name: Observe long-stream process memory
         if: matrix.config == 'full' && matrix.variant == 'release' && matrix.slug == 'make'
         timeout-minutes: 10
