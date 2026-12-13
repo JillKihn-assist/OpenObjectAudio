@@ -754,6 +754,10 @@ class SceneTests(unittest.TestCase):
         self.assertEqual((got.kind, got.signal_ids, got.hoa_normalization), ("hoa", (11, 12, 13), "n3d"))
         self.assertEqual([(c.order, c.degree, c.acn) for c in got.hoa_components], [(0, 0, 0), (1, -1, 1), (1, 1, 3)])
         self.assertEqual(got.iamf_gains, (gain,))
+        for component in (S.HoaComponent(2**32, 0), S.HoaComponent(0, 2**32), S.HoaComponent(0, -(2**32))):
+            bad = replace(element, hoa_components=(component, *element.hoa_components[1:]))
+            with self.assertRaises(ValueError):
+                ooa.render.create_native(self.library, replace(frame, elements=(bad,)))
         # A degree beyond its order is refused by frame_create.
         bad = replace(element, hoa_components=(S.HoaComponent(0, 0), S.HoaComponent(1, -2), S.HoaComponent(1, 1)))
         with self.assertRaises(ooa.Error):

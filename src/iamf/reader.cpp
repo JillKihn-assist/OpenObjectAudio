@@ -419,7 +419,7 @@ struct IamfReader::State {
             for (const auto& plane : e.planes) data.planes.push_back(plane);
             if (info.type == IamfElementType::scene_based) {
                 // Ambisonics in ACN order with SN3D normalisation (IAMF
-                // section 3.6.3): plane k is ACN k, full order up to 14.
+                // section 3.6.3): plane k is ACN k after mono mapping or projection.
                 HoaScene hoa;
                 for (std::uint32_t k = 0; k < e.planes.size(); ++k)
                     hoa.components.push_back(hoa_acn_component(e.planes[k].id, k));

@@ -1459,6 +1459,13 @@ static void test_hoa(void) {
     refused = NULL;
     iamf_scene object;
     build_iamf(&object);
+    object.element.reserved_hoa = 1;
+    CHECK(api.frame_create(&object.frame, &refused) == OOA_INVALID_ARGUMENT && !refused);
+    build_iamf(&object);
+    object.element.struct_size = (uint32_t)offsetof(ooa_element_desc, hoa_normalization);
+    object.element.hoa_components = s.element.hoa_components;
+    CHECK(api.frame_create(&object.frame, &refused) == OOA_INVALID_ARGUMENT && !refused);
+    build_iamf(&object);
     object.element.hoa_normalization = OOA_HOA_SN3D;
     CHECK(api.frame_create(&object.frame, &refused) == OOA_INVALID_ARGUMENT && !refused);
 }
