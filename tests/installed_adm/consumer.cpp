@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/adm_reader.hpp>
+#include <ooa/adm_serial.hpp>
 #include <ooa/adm_writer.hpp>
 #include <ooa/renderer.hpp>
 
@@ -152,6 +153,67 @@ void check_writer() {
     std::filesystem::remove(path);
 }
 
+std::string serial_frame(unsigned counter, const char* start, const char* type, const char* afe) {
+    return std::string("<frame version=\"ITU-R_BS.2125-1\"><frameHeader><frameFormat frameFormatID=\"FF_0000000") +
+           std::to_string(counter) + "\" start=\"" + start + "\" duration=\"00:00:00.00002S48000\" type=\"" + type +
+           "\" flowID=\"5d3f2c1e-0b7a-4e6f-9c8d-1a2b3c4d5e6f\"></frameFormat>"
+           "<transportTrackFormat transportID=\"TP_0001\" numTracks=\"1\" numIDs=\"1\"><audioTrack trackID=\"2\">"
+           "<audioTrackUIDRef>ATU_00000001</audioTrackUIDRef></audioTrack></transportTrackFormat></frameHeader>"
+           "<audioFormatExtended version=\"ITU-R_BS.2076-2\">" + afe + "</audioFormatExtended></frame>";
+}
+
+// Presents one S-ADM frame of a left object on PCM track 2 and renders it.
+void check_serial() {
+    const std::string afe =
+        "<audioProgramme audioProgrammeID=\"APR_1001\" audioProgrammeName=\"p\" start=\"00:00:01.00000\">"
+        "<audioContentIDRef>ACO_1001</audioContentIDRef></audioProgramme>"
+        "<audioContent audioContentID=\"ACO_1001\" audioContentName=\"c\">"
+        "<audioObjectIDRef>AO_1001</audioObjectIDRef></audioContent>"
+        "<audioObject audioObjectID=\"AO_1001\" audioObjectName=\"o\"><audioPackFormatIDRef>AP_00031001"
+        "</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef></audioObject>"
+        "<audioPackFormat audioPackFormatID=\"AP_00031001\" audioPackFormatName=\"p\" typeLabel=\"0003\" "
+        "typeDefinition=\"Objects\"><audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef></audioPackFormat>"
+        "<audioChannelFormat audioChannelFormatID=\"AC_00031001\" audioChannelFormatName=\"c\" typeLabel=\"0003\" "
+        "typeDefinition=\"Objects\"><audioBlockFormat audioBlockFormatID=\"AB_00031001_00000001\" "
+        "rtime=\"00:00:00.00000S48000\" duration=\"00:00:00.00002S48000\"><position coordinate=\"azimuth\">30"
+        "</position><position coordinate=\"elevation\">0</position></audioBlockFormat></audioChannelFormat>"
+        "<audioTrackUID UID=\"ATU_00000001\"><audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef>"
+        "<audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef></audioTrackUID>";
+    ooa::AdmSerialOptions options;
+    options.sample_rate = 48'000;
+    options.channels = 2;
+    options.epoch = 3;
+    auto serial = ooa::AdmSerialReader::create(options);
+    const auto waiting = serial->push(serial_frame(1, "00:00:00.47998S48000", "intermediate", ""));
+    check(waiting.status == ooa::AdmSerialStatus::waiting && serial->remaining() == 2, "incorrect waiting frame");
+    const float silent[4]{};
+    const auto empty = serial->read(silent, 2);
+    check(empty && empty->data().elements.empty() && !serial->read(silent, 2), "incorrect waiting PCM");
+    const auto first = serial->push(serial_frame(2, "00:00:01.00000", "full", afe.c_str()));
+    check(first.status == ooa::AdmSerialStatus::resynchronised && first.header.start_sample == 0 &&
+          first.header.sample_count == 2 && first.epoch == 4, "incorrect S-ADM frame header");
+    const float interleaved[4]{-0.5f, 0.25f, 0.5f, -0.25f};
+    const auto frame = serial->read(interleaved, 2);
+    const auto metadata = serial->metadata();
+    check(frame && metadata && metadata->elements.size() == 1 && frame->data().info.start_sample == 0 &&
+          frame->data().info.epoch == 4 && frame->plane(metadata->elements[0].signal) &&
+          frame->plane(metadata->elements[0].signal)->samples == std::vector<float>{0.25f, -0.25f},
+          "incorrect S-ADM PCM");
+    auto renderer = ooa::EarRenderer::create(ooa::make_layout(ooa::LayoutPreset::stereo), 48'000, 4);
+    check(renderer.error == ooa::RenderError::none && renderer.renderer, "renderer setup failed");
+    const auto result = renderer.renderer->process(*frame);
+    check(result.error == ooa::RenderError::none && result.audio &&
+          std::abs(result.audio->planes[0][0] - 0.25f) < 1e-6f && std::abs(result.audio->planes[1][0]) < 1e-6f,
+          "incorrect S-ADM rendering");
+    try {
+        (void)serial->push("<frame");
+    } catch (const ooa::AdmReaderError& error) {
+        check(error.diagnostic().stage == ooa::AdmStage::xml, "incorrect S-ADM diagnostic");
+        return;
+    }
+    throw std::runtime_error("accepted malformed S-ADM frame");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -165,10 +227,11 @@ int main(int argc, char** argv) {
         check_xml_error(fixtures / "invalid-axml.wav");
         check_catalogue(fixtures / "programmes.wav");
         check_writer();
+        check_serial();
 #ifdef OOA_TEST_COEXISTENCE
         check_coexistence();
 #endif
-        std::cout << "ADM SDK catalogue, read, seek, retained frames, stereo rendering and writing verified\n";
+        std::cout << "ADM SDK catalogue, read, seek, retained frames, stereo rendering, writing and S-ADM frames verified\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

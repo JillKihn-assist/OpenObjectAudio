@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "ooa/adm_reader.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ooa {
+
+// ITU-R BS.2125 frame types. divided is recognised and rejected as unsupported.
+enum class AdmSerialFrameType { header, full, intermediate, divided, all };
+// changedIDs status; added is the Recommendation's "new".
+enum class AdmSerialChangeStatus { added, changed, extended, expired };
+
+struct AdmSerialChange {
+    std::string id; // As authored, trimmed.
+    AdmSerialChangeStatus status{};
+};
+
+struct AdmSerialFrameHeader {
+    std::string frame_format_id; // As authored, trimmed.
+    std::uint64_t counter{};     // The cumulative frame index, from one.
+    AdmSerialFrameType type{};
+    std::optional<std::string> flow_id;
+    std::optional<std::uint64_t> count_to_full;
+    std::string start, duration; // Original time strings.
+    // The frame's PCM on the programme sample clock: sample 0 is the selected
+    // audioProgramme's start (time 0 without one).
+    std::int64_t start_sample{};
+    std::uint32_t sample_count{};
+    std::vector<AdmSerialChange> changes; // Authored order.
+    bool transport_tracks{};              // The frame carried the selected transportTrackFormat.
+};
+
+enum class AdmSerialStatus {
+    // The metadata continues from the previous frame (the same flow, the next
+    // counter and a start at the previous end), or this is the first frame.
+    presented,
+    // A header, full or all frame that rebuilds the metadata after waiting, a
+    // gap, a discontinuity, a new flow, reset() or a failed push().
+    resynchronised,
+    // No complete metadata: an intermediate frame without the continuous
+    // state it updates. Its PCM yields scene frames without elements.
+    waiting,
+};
+
+struct AdmSerialFrame {
+    AdmSerialFrameHeader header;
+    AdmSerialStatus status{};
+    // Of the scene frames read for this frame. It advances whenever a frame
+    // does not continue the previous one, as for a renderer reset.
+    std::uint64_t epoch{};
+};
+
+struct AdmSerialOptions {
+    std::uint32_t sample_rate{};
+    // Interleaved PCM tracks; transport trackID n is track n (one-based).
+    std::uint32_t channels{};
+    std::optional<std::string> programme_id;
+    // The transportTrackFormat to bind, by transportID. May be omitted when
+    // frames carry only one.
+    std::optional<std::string> transport_id;
+    std::uint64_t epoch{};
+    // AXML limits apply to each frame and to the accumulated document.
+    AdmReaderLimits limits;
+};
+
+// Experimental serial ADM (ITU-R BS.2125) reader. Each S-ADM frame describes
+// the PCM of its own interval on the programme clock; the PCM arrives apart
+// from the metadata, as interleaved float tracks. push() takes one frame and
+// read() then takes exactly that frame's PCM, in one or more calls, before
+// the next push(). Frames must be contiguous and numbered by one; anything
+// else, and any failed push(), drops the continuous state until the next
+// header, full or all frame. Supports timeReference total, frame types
+// header, full, intermediate and all, and a single transport. Errors use
+// AdmReaderError; misuse of the call order is invalid_argument and keeps
+// the state. Serialize calls on one worker.
+class AdmSerialReader final {
+public:
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReader> create(AdmSerialOptions options);
+    OOA_CPP_PUBLIC ~AdmSerialReader() noexcept;
+    AdmSerialReader(const AdmSerialReader&) = delete;
+    AdmSerialReader& operator=(const AdmSerialReader&) = delete;
+
+    // Applies one frame document. The previous frame's PCM must be consumed.
+    OOA_CPP_PUBLIC AdmSerialFrame push(std::string_view frame);
+    // interleaved holds max_frames * channels samples continuing the current
+    // frame's PCM. Returns at most max_frames and fewer at a scene boundary
+    // or at the frame end; null once the frame's PCM is consumed.
+    [[nodiscard]] OOA_CPP_PUBLIC std::shared_ptr<const SceneFrame> read(const float* interleaved,
+                                                                       std::uint32_t max_frames);
+    // Samples of the current frame not yet read.
+    [[nodiscard]] OOA_CPP_PUBLIC std::uint32_t remaining() const noexcept;
+    // Drops the metadata state and any unread PCM: the next frame presented
+    // is a header, full or all frame.
+    OOA_CPP_PUBLIC void reset() noexcept;
+    // The accumulated AXML that the current frame presents, if any.
+    [[nodiscard]] OOA_CPP_PUBLIC std::shared_ptr<const AdmMetadata> metadata() const noexcept;
+
+private:
+    struct Impl;
+    explicit AdmSerialReader(std::unique_ptr<Impl> impl) noexcept;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace ooa

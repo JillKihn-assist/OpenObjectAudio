@@ -1,6 +1,6 @@
 # ADM/BW64 读取、写出与渲染
 
-`adm_direct_polar_v1` 将多轨 PCM、ADM 场景和 CHNA 轨道关联编译为拥有型场景帧。C11 宿主可通过 `libooa` 的 [C ABI 1.4](../HOST_API.md#admbw64-的-c-接口)读取，C++20 宿主可使用独立实验性 SDK 中的 [adm_reader.hpp](../../include/ooa/adm_reader.hpp)。两个接口使用同一读取器和场景时间线。同一 SDK 的 [adm_writer.hpp](../../include/ooa/adm_writer.hpp) 写出一个明确子集，见[写出](#写出)。
+`adm_direct_polar_v1` 将多轨 PCM、ADM 场景和 CHNA 轨道关联编译为拥有型场景帧。C11 宿主可通过 `libooa` 的 [C ABI 1.4](../HOST_API.md#admbw64-的-c-接口)读取，C++20 宿主可使用独立实验性 SDK 中的 [adm_reader.hpp](../../include/ooa/adm_reader.hpp)。两个接口使用同一读取器和场景时间线。同一 SDK 的 [adm_writer.hpp](../../include/ooa/adm_writer.hpp) 写出一个明确子集，见[写出](#写出)。[adm_serial.hpp](../../include/ooa/adm_serial.hpp) 逐帧读取 S-ADM 元数据，PCM 由宿主另行交付，见[S-ADM 帧序列](#s-adm-帧序列)。
 
 ## 输入 profile
 
@@ -135,10 +135,60 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 测试把写出的文件交给 `AdmReader` 读回，逐样本核对三种字宽的 PCM、每条轨的 UID、CHNA 行与对象路径、两个 programme 的选择、对象块的起止样本、jump、增益和距离，以及 seek 后的 PCM。安装消费测试经共享库写出并读回一个双声道床。多于 4 GB 的 ds64 输出、Cartesian 对象、对象之外的复杂结构和 IEEE float PCM 仍未写出。
 
+## S-ADM 帧序列
+
+`AdmSerialReader` 按 [BS.2125-1](https://www.itu.int/rec/R-REC-BS.2125/en) 逐帧读取串行 ADM。元数据帧与 PCM 分开到达：宿主每次 `push()` 一个帧文档，再以 `read()` 交付该帧时段的交错 float PCM，读取器返回与 `AdmReader` 相同格式的场景帧（profile `adm_direct_polar_v1`）。目前只有这一进程内接口，原型仅在实验性 C++ SDK 中提供，C ABI 暂不包含；ST 2110-41、BW64 内的 S-ADM 等运输方式在此之上逐个接入并各自验收。
+
+### 同步合同
+
+| 项目 | 规则 |
+| --- | --- |
+| 时钟 | 样本 0 为所选 `audioProgramme` 的 `start`（未选择时取 ID 最小的 programme，尚无 programme 时为时间 0）。帧 `start` 与 `audioProgramme.start` 使用同一时间基准，帧的首样本为 `(start − programme start) × fs`。`start` 与 `duration` 须落在整样本上，帧起点早于节目起点返回 `invalid` |
+| 覆盖范围 | 一帧描述 `[start, start + duration)` 的 PCM。`push()` 之后须以一次或多次 `read()` 读完该帧的 `sample_count` 个样本，才能推入下一帧；提前推入返回 `invalid_argument`，状态与未读 PCM 保持不变 |
+| PCM 轨 | `channels` 路交错 float；所选 `transportTrackFormat` 的 `trackID` n 对应第 n 路（从 1 起），超出 `channels` 返回 `invalid`。携带 transport 的帧更新这一对应 |
+| 连续 | 同一 `flowID`、`frameFormatID` 的计数加 1，且 `start` 等于上一帧的终点 |
+| 节目末尾 | 超出 programme `end` 的 PCM 仍须读完，得到不含元素的场景帧 |
+
+帧头字段按原样交付：ID、计数、类型、flowID、countToFull、时间字符串、changedIDs 以及该帧是否携带所选 transport。每帧的元数据（`metadata()`）是累积状态写回的 AXML 与 CHNA 行，经与文件读取相同的解析、绑定和时间线编译；元数据随帧更新，宿主以当前帧的 `metadata()` 对照场景元素的来源。
+
+### 状态保持与增量更新
+
+`header`、`full` 与 `all` 帧替换全部元数据，并须携带 `transportTrackFormat`；`intermediate` 帧按 ID 替换元素，`audioBlockFormat` 按块 ID 合并（块 ID 在同一 flow 中标识同一块，缺少块 ID 返回 `invalid`），未出现的元素和 transport 沿用上一帧。`changedIDs` 中 `expired` 的元素被删除，过期 UID 所在的轨不再进入 CHNA。完整帧与上一帧连续时，每个通道此前的块保留在状态中，使首块可从前一帧的末块渐变，输出与整文件读取一致。
+
+`initializeBlock="1"` 的块只在通道没有已知前驱（首帧或重同步后）时使用：它成为位于首块起点的零时长前驱，首块从这些值渐变；已有前驱时忽略。每帧按其起点剪除已不可达的旧块，只保留生效块及其前驱，状态大小不随流长增长；块在写回时按 `rtime` 排序并重新编号。连续且不含元数据、transport 和 changedIDs 的 `intermediate` 帧沿用已编译的文档。
+
+### 重同步与 epoch
+
+| `AdmSerialStatus` | 条件 | PCM |
+| --- | --- | --- |
+| `presented` | 帧延续上一帧，或是第一帧 | 按累积元数据呈现 |
+| `resynchronised` | 等待、间隙、计数跳跃、新 flow、`reset()` 或失败的 `push()` 之后，由 `header`、`full` 或 `all` 帧重建 | 按新元数据呈现 |
+| `waiting` | 没有可延续状态的 `intermediate` 帧，例如中途加入或丢帧之后 | 读完 PCM，场景帧不含元素 |
+
+帧不延续上一帧（含丢帧、新 flow、`reset()`、失败后）或节目起点改变时，`epoch` 加 1，宿主据此重置渲染器；连续帧的场景帧保持同一 epoch，可整段送入同一渲染器。任何失败的 `push()` 都丢弃连续状态和未读 PCM，之后的 `intermediate` 帧为 `waiting`，直到下一个完整帧。
+
+### 未支持
+
+`divided` 帧、`timeReference="local"`、非 PCM 的 `audioTrack`、同一帧中多个 `transportTrackFormat` 且未以 `transport_id` 选择、帧头元素上未定义的属性均返回 `unsupported`，带帧内行列位置。`profileList` 不参与处理。帧文档与累积 AXML 分别受 `AdmReaderLimits` 的 XML 预算约束，单帧或累积 AXML 超出字节预算时返回 `resource_limit`。
+
+### 验证与实测
+
+`ooa.adm_serial` 构造两个单声道对象、6 个 20 ms 帧的流，对象 PCM 在 transport 中交换轨号，块在帧间交替 jump 与渐变。完整帧流、完整帧加 `intermediate` 帧流、带命名空间并经 `coreMetadata` 承载的混合流，以 397 与 1000 样本的不规则分块读出，渲染为 5.1 后与同一内容的整文件 BW64 经 `AdmReader` 渲染的结果逐样本比较（差小于 10⁻⁵）。另外覆盖中途加入时的 `waiting` 与首个完整帧的重同步、丢帧、计数跳跃、新 flow 的 epoch、初始化块、`changedIDs` 的增删与过期、各类非法和未支持帧、调用顺序误用、单帧与累积 AXML 预算、两个 transport 的选择及 `reset()`。去掉跨帧保留块或初始化块的处理后，比较会失败。安装消费测试经共享库推入一个等待帧和一个完整帧并渲染立体声输出。
+
+本地原型的处理耗时（4 核 Intel Xeon 容器，Release，48 kHz、20 ms 帧，每帧耗时取多帧平均）：
+
+| 对象数 | `push()` | `read()` |
+| --- | --- | --- |
+| 1 | 约 2.1–2.2 ms | 约 26 µs |
+| 16 | 约 3.0–3.2 ms | 约 73 µs |
+| 64 | 约 6.0–6.4 ms | 约 235 µs |
+
+`intermediate` 与 `full` 帧的耗时相近，16 个对象连续 2000 帧时每帧耗时保持不变。每帧约 2 ms 的固定部分来自重新解析累积文档与 common definitions；这一数字只说明原型在实时帧周期内留有余量，正式时延需在目标硬件上测量。
+
 ## 资源与验证边界
 
 所有解析、编译、读取和当前 renderer 都在工作线程运行。限制按真实成本分别计量：XML 字节/节点/展开名称、图深度和路径、绑定搜索、共享块、端点预检、每帧可变元数据和 PCM 请求负载。默认 PCM 请求预算为 1 MiB，当前计划的可变元数据预算为 8 MiB；这些计数独立于分配器开销和进程 RSS。创建 `SceneFrame` 时，输入计划与返回帧可能同时持有一份元数据。
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-allocentric 面板器、Matrix、HOA、S-ADM、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。
+allocentric 面板器、Matrix、HOA、S-ADM 的分块帧与各运输方式、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。

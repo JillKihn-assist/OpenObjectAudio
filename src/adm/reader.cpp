@@ -2,7 +2,7 @@
 #include "ooa/adm_reader.hpp"
 
 #include "bw64_source.hpp"
-#include "timeline.hpp"
+#include "reader_detail.hpp"
 
 #include <adm/document.hpp>
 #include <adm/elements/audio_programme.hpp>
@@ -16,22 +16,7 @@
 #include <utility>
 
 namespace ooa {
-namespace {
-
-using namespace adm_detail;
-
-using SourceName = std::optional<std::string>;
-
-AdmErrorKind public_kind(Bw64ErrorKind kind) {
-    switch (kind) {
-    case Bw64ErrorKind::corrupt: return AdmErrorKind::invalid_data;
-    case Bw64ErrorKind::unsupported: return AdmErrorKind::unsupported;
-    case Bw64ErrorKind::resource_limit: return AdmErrorKind::resource_limit;
-    case Bw64ErrorKind::io: return AdmErrorKind::io;
-    case Bw64ErrorKind::invalid_argument: return AdmErrorKind::invalid_argument;
-    }
-    std::terminate();
-}
+namespace adm_detail {
 
 AdmErrorKind public_kind(XmlErrorKind kind) {
     switch (kind) {
@@ -51,6 +36,93 @@ AdmErrorKind public_kind(BindingErrorKind kind) {
     case BindingErrorKind::unsupported: return AdmErrorKind::unsupported;
     case BindingErrorKind::resource_limit: return AdmErrorKind::resource_limit;
     case BindingErrorKind::invalid_request: return AdmErrorKind::invalid_argument;
+    }
+    std::terminate();
+}
+
+namespace {
+
+std::optional<std::string> time_text(const std::optional<SourceTime>& time) {
+    return time ? std::optional(time->text) : std::nullopt;
+}
+
+} // namespace
+
+std::vector<AdmProgrammeInfo> programme_infos(const ParsedDocument& document) {
+    std::vector<AdmProgrammeInfo> programmes;
+    for (const auto& programme : document.definitions->getElements<adm::AudioProgramme>()) {
+        auto id = adm::formatId(programme->get<adm::AudioProgrammeId>());
+        const auto& source = document.elements.at(id);
+        programmes.push_back({std::move(id), programme->get<adm::AudioProgrammeName>().get(),
+                              time_text(source.start), time_text(source.end)});
+    }
+    return programmes;
+}
+
+std::shared_ptr<const AdmMetadata> make_metadata(const CompiledTimeline& timeline) {
+    const auto& bound = timeline.presentation();
+    const auto& document = *bound.document;
+    auto metadata = std::make_shared<AdmMetadata>();
+    metadata->diffuse = timeline.diffuse();
+    for (const auto& group : bound.complementary_groups)
+        metadata->complementary_groups.push_back({group.members, group.chosen});
+    metadata->sample_rate = bound.source.sample_rate;
+    metadata->channels = bound.source.channels;
+    metadata->bits_per_sample = bound.source.bits_per_sample;
+    metadata->floating_point = bound.source.floating_point;
+    metadata->valid_bits_per_sample = bound.source.signal_bits();
+    metadata->source_frames = bound.source.frame_count;
+    metadata->readable_frames = bound.readable_frames;
+    metadata->declared_programme_frames = bound.declared_frames;
+    metadata->selected_programme = bound.programme;
+    metadata->explicit_version = document.explicit_version;
+    if (!document.axml.empty()) {
+        metadata->axml = std::shared_ptr<const std::string>(bound.document, &document.axml);
+    }
+    metadata->programmes = programme_infos(document);
+    metadata->elements.reserve(bound.items.size());
+    for (const auto& item : bound.items) {
+        AdmElementSource element;
+        element.element = item.element;
+        element.signal = item.signal;
+        if (item.content) {
+            element.content = AdmPathOccurrence{item.content->id, item.content->occurrence};
+        }
+        element.object_path.reserve(item.objects.size());
+        for (const auto& node : item.objects) {
+            element.object_path.push_back(
+                {node.id, node.occurrence,
+                 node.alternative.empty() ? std::nullopt : std::optional<std::string>(node.alternative)});
+        }
+        element.pack_path = item.pack_path;
+        element.pack_instance = item.pack_instance;
+        element.slot = item.slot;
+        element.channel_id = bound.channels.at(item.channel_index).id;
+        element.uid = item.uid;
+        if (item.track) {
+            element.physical_track = item.track->track_index;
+            element.chna_row = item.track->row;
+        }
+        metadata->elements.push_back(std::move(element));
+    }
+    return metadata;
+}
+
+} // namespace adm_detail
+
+namespace {
+
+using namespace adm_detail;
+
+using SourceName = std::optional<std::string>;
+
+AdmErrorKind public_kind(Bw64ErrorKind kind) {
+    switch (kind) {
+    case Bw64ErrorKind::corrupt: return AdmErrorKind::invalid_data;
+    case Bw64ErrorKind::unsupported: return AdmErrorKind::unsupported;
+    case Bw64ErrorKind::resource_limit: return AdmErrorKind::resource_limit;
+    case Bw64ErrorKind::io: return AdmErrorKind::io;
+    case Bw64ErrorKind::invalid_argument: return AdmErrorKind::invalid_argument;
     }
     std::terminate();
 }
@@ -165,70 +237,6 @@ CompiledTimeline prepare_timeline(Bw64Source& input, AdmReaderOptions& options,
                                 {limits.max_compiled_blocks, limits.max_compiled_items,
                                  limits.max_endpoint_checks, limits.max_frame_metadata_bytes});
     });
-}
-
-std::optional<std::string> time_text(const std::optional<SourceTime>& time) {
-    return time ? std::optional(time->text) : std::nullopt;
-}
-
-std::vector<AdmProgrammeInfo> programme_infos(const ParsedDocument& document) {
-    std::vector<AdmProgrammeInfo> programmes;
-    for (const auto& programme : document.definitions->getElements<adm::AudioProgramme>()) {
-        auto id = adm::formatId(programme->get<adm::AudioProgrammeId>());
-        const auto& source = document.elements.at(id);
-        programmes.push_back({std::move(id), programme->get<adm::AudioProgrammeName>().get(),
-                              time_text(source.start), time_text(source.end)});
-    }
-    return programmes;
-}
-
-std::shared_ptr<const AdmMetadata> make_metadata(const CompiledTimeline& timeline) {
-    const auto& bound = timeline.presentation();
-    const auto& document = *bound.document;
-    auto metadata = std::make_shared<AdmMetadata>();
-    metadata->diffuse = timeline.diffuse();
-    for (const auto& group : bound.complementary_groups)
-        metadata->complementary_groups.push_back({group.members, group.chosen});
-    metadata->sample_rate = bound.source.sample_rate;
-    metadata->channels = bound.source.channels;
-    metadata->bits_per_sample = bound.source.bits_per_sample;
-    metadata->floating_point = bound.source.floating_point;
-    metadata->valid_bits_per_sample = bound.source.signal_bits();
-    metadata->source_frames = bound.source.frame_count;
-    metadata->readable_frames = bound.readable_frames;
-    metadata->declared_programme_frames = bound.declared_frames;
-    metadata->selected_programme = bound.programme;
-    metadata->explicit_version = document.explicit_version;
-    if (!document.axml.empty()) {
-        metadata->axml = std::shared_ptr<const std::string>(bound.document, &document.axml);
-    }
-    metadata->programmes = programme_infos(document);
-    metadata->elements.reserve(bound.items.size());
-    for (const auto& item : bound.items) {
-        AdmElementSource element;
-        element.element = item.element;
-        element.signal = item.signal;
-        if (item.content) {
-            element.content = AdmPathOccurrence{item.content->id, item.content->occurrence};
-        }
-        element.object_path.reserve(item.objects.size());
-        for (const auto& node : item.objects) {
-            element.object_path.push_back(
-                {node.id, node.occurrence,
-                 node.alternative.empty() ? std::nullopt : std::optional<std::string>(node.alternative)});
-        }
-        element.pack_path = item.pack_path;
-        element.pack_instance = item.pack_instance;
-        element.slot = item.slot;
-        element.channel_id = bound.channels.at(item.channel_index).id;
-        element.uid = item.uid;
-        if (item.track) {
-            element.physical_track = item.track->track_index;
-            element.chna_row = item.track->row;
-        }
-        metadata->elements.push_back(std::move(element));
-    }
-    return metadata;
 }
 
 SignalId adm_signal(const SceneElement& element) {
