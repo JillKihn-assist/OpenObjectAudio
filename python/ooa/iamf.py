@@ -422,7 +422,10 @@ class OarRenderer:
         config.target = TARGETS[target]
         config.position_unit_samples = unsigned("position_unit_samples", position_unit_samples, 32)
         if binaural_filters is not None:
-            config.binaural_filters = binaural_filters.encode()
+            from .render import filter_set
+            if target != "binaural":
+                raise ValueError("binaural_filters needs target binaural")
+            config.binaural_filters = filter_set(library.binaural_filters(), binaural_filters).name.encode()
         d = sized(DiagnosticStruct)
         status = _call(library, "oar_create", C.addressof(config), frame.handle(), C.byref(self._handle),
                        C.addressof(d))

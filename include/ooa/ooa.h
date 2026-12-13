@@ -362,7 +362,7 @@ typedef struct {
     ooa_array speakers;
     uint32_t bed_instance, bed_role, isf_format, isf_ring, isf_number, dynamic_ordinal;
     uint32_t lfe_bypass, joc_row;
-    /* ABI 1.5: the IAMF gains of an OBJECT or a DIRECT_SPEAKERS bed,
+    /* ABI 1.5: the IAMF gains of an OBJECT, a DIRECT_SPEAKERS bed or an HOA element,
        ooa_iamf_gain_track entries whose values in dB sum to the gain of its
        signals at each sample; empty is unity. Valid while the frame lives.
        An element with gains reports ABI_MISMATCH to a view that ends before
@@ -814,7 +814,9 @@ typedef struct {
 } ooa_iamf_subblock_view;
 /* target uses OOA_STEREO, OOA_5_1, OOA_7_1, OOA_5_1_4, OOA_7_1_4,
    OOA_9_1_6 or OOA_BINAURAL. Sample rate and block size come from the frame. */
-/* ABI 1.5 appends binaural_filters, with OOA_BINAURAL: the name of the filter
+/* For an explicit selection check that the negotiated table covers
+   binaural_filters. Earlier builds of ABI 1.5 only support the default.
+   ABI 1.5 appends binaural_filters, with OOA_BINAURAL: the name of the filter
    set (see the function binaural_filters) for every element that passes the
    filters, or NULL for the one each element's binaural_filter_profile names.
    An unknown name, or any with another target, returns OOA_INVALID_ARGUMENT. */

@@ -1842,6 +1842,23 @@ RenderedAudio render_again(EarRenderer& renderer, const SceneFrameData& data) {
     return render(renderer, data);
 }
 
+void hoa_vertical_projection() {
+    auto vertical = hoa_scene({{1.0f}});
+    auto& components = std::get<HoaScene>(vertical.elements.front().content).components;
+    components.front() = hoa_acn_component(components.front().signal, 2);
+    auto seven = make_layout(LayoutPreset::surround_7_1_2_top_side);
+    seven.resize(8);
+    for (const auto& layout : {make_layout(LayoutPreset::stereo), make_layout(LayoutPreset::surround_5_1), seven}) {
+        auto session = renderer(layout);
+        const auto flat = render(*session, vertical);
+        for (const auto& plane : flat.planes)
+            check(plane[0] == 0, "flat layout must not amplify a vertical null");
+    }
+    auto raised = renderer(five_one_four_target());
+    const auto pcm = render(*raised, vertical);
+    check(pcm.planes[0][0] < 0 && pcm.planes.back()[0] > 0, "height speakers resolve vertical HOA");
+}
+
 void hoa_directions_and_polarity() {
     for (const auto& target : hoa_targets()) {
         auto session = renderer(target.layout);
@@ -1922,6 +1939,7 @@ void hoa_directions_and_polarity() {
 int main() {
     try {
         hoa_ear_reference();
+        hoa_vertical_projection();
         hoa_directions_and_polarity();
         identities();
         bed_surround_reference();

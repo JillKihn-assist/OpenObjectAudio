@@ -413,6 +413,17 @@ void frame_division() {
 void lifecycle() {
     const auto signal = noise(9600, 21);
     const auto source = object(signal, -30);
+    // Keep the complete response on the signed sample clock. A rejection
+    // leaves the first sample and the filter state available for retry.
+    auto edge = binaural();
+    auto at_end = source(0, 1);
+    at_end.info.start_sample = INT64_MAX - edge->tail_samples();
+    CHECK(edge->process(*frame(at_end)).error == RenderError::numeric_overflow);
+    CHECK(edge->pending_tail_samples() == 0);
+    --at_end.info.start_sample;
+    CHECK(edge->process(*frame(at_end)).audio);
+    const auto tail = edge->flush();
+    CHECK(tail.audio && tail.audio->info.start_sample + tail.audio->info.sample_count == INT64_MAX);
     // A reset in mid-block and a seek: as a new instance from there.
     auto r = binaural();
     CHECK(r->process(*frame(source(0, 1000))).audio);
@@ -523,6 +534,29 @@ void filter_switching() {
             CHECK(std::abs(expected[e][n]) <= 1e-6 * peak(expected[e]));
         CHECK(largest_difference(ears[e], std::span(expected[e]).first(ears[e].size())) <= 1e-6 * peak(expected[e]));
     }
+    // The old direct delay and diffuse FIR keep feeding their own set
+    // across a mid-block change, including the complete tail.
+    const EarRendererOptions decorrelated{.decorrelate = true};
+    for (double diffuse : {0.0, 0.6}) {
+        const auto pulse = impulse(1024, 799);
+        const auto before = object(pulse, 50, 0, diffuse);
+        auto switched = binaural(256, decorrelated);
+        Ears got;
+        append(got, switched->process(*frame(before(0, 800))));
+        CHECK(switched->select_filters("oar-direct") == RenderError::none);
+        append(got, switched->process(*frame(before(800, 224))));
+        append(got, switched->flush());
+        const auto expected = render(*binaural(256, decorrelated), before, 800);
+        CHECK(got[0].size() == expected[0].size());
+        for (unsigned e = 0; e < 2; ++e)
+            CHECK(largest_difference(got[e], expected[e]) <= 1e-6 * peak(expected[e]));
+    }
+    // Selecting filters at EOF affects only the next accepted input.
+    auto at_end = binaural(256, {}, "oar-direct");
+    CHECK(at_end->process(*frame(object(signal, 50)(0, 500))).audio);
+    CHECK(at_end->select_filters("oar-ambient") == RenderError::none);
+    CHECK(at_end->pending_tail_samples() == 510);
+    CHECK(at_end->flush().audio->info.sample_count == 510);
     // The sets differ by far more than that.
     CHECK(largest_difference(part("oar-ambient", 0, 24000)[0], part("oar-reverberant", 0, 24000)[0]) > 1e-3);
 

@@ -125,6 +125,11 @@ std::optional<std::uint32_t> aac_lc_sample_rate(std::span<const std::uint8_t> by
     const unsigned bits = unsigned(bytes[at]) << 8 | bytes[at + 1];
     const unsigned object = bits >> 11, index = bits >> 7 & 0xf, channels = bits >> 3 & 0xf, ga = bits & 0x7;
     if (object != 2 || index > 12 || channels != 2 || ga != 0) return std::nullopt;
+    // An AAC-LC header may signal SBR through a backward-compatible sync
+    // extension. Accept the encoder's explicit SBR-absent flag.
+    const auto ext = bytes.subspan(at + 2, *info_end - at - 2);
+    if (ext.size() >= 2 && ext[0] == 0x56 && ext[1] == 0xe5 &&
+        (ext.size() < 3 || (ext[2] & 0x80))) return std::nullopt;
     return rates[index];
 }
 
@@ -203,7 +208,21 @@ std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::ui
     } else if (type == 1) { // ambisonics_config: mono or projection, output_channel_count first
         std::uint64_t mode{};
         std::uint32_t channels{};
-        if (!c.leb(mode) || !c.u8(channels)) return std::nullopt;
+        std::uint32_t streams{};
+        if (!c.leb(mode) || !c.u8(channels) || !c.u8(streams) || !streams || streams != count || streams > channels)
+            return std::nullopt;
+        if (mode == 0) {
+            for (std::uint32_t k = 0; k < channels; ++k) {
+                std::uint32_t source{};
+                if (!c.u8(source) || (source != 255 && source >= streams)) return std::nullopt;
+            }
+        } else if (mode == 1) {
+            std::uint32_t coupled{};
+            if (!c.u8(coupled) || coupled > streams || streams + coupled > channels ||
+                !c.skip(2 * channels * (streams + coupled))) return std::nullopt;
+        } else {
+            return std::nullopt;
+        }
         e.channels = channels;
     } else { // objects_config
         std::uint64_t size{};

@@ -323,9 +323,9 @@ ooa_status OOA_CALL oar_create(const ooa_oar_config* config, const ooa_frame* fr
         r->epoch = frame->info.epoch;
         r->iamf_elements = frame->iamf_elements;
         OarDiagnostic native;
-        r->oar = OarRenderer::create({*target, frame->info.sample_rate, frame->info.sample_count, c.position_unit_samples,
-                                      c.binaural_filters ? c.binaural_filters : ""},
-                                     *r->iamf_elements, native);
+        if (c.binaural_filters && !*c.binaural_filters) return OOA_INVALID_ARGUMENT;
+        r->oar = OarRenderer::create({*target, frame->info.sample_rate, frame->info.sample_count, c.position_unit_samples},
+                                     *r->iamf_elements, native, c.binaural_filters ? c.binaural_filters : "");
         if (!r->oar) {
             d = oar_diagnostic(native, r->epoch, "OAR rejected renderer setup");
             return d.status;
