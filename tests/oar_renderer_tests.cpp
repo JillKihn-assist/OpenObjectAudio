@@ -632,6 +632,62 @@ void test_binaural_positions_change_per_block() {
     CHECK(render(*renderer(OarTarget::binaural, info), right) != reference);
 }
 
+// With the head turned by a to the left, a world-locked source sounds a
+// further to the right and a head-locked one stays.
+void test_head_pose() {
+    const auto turn = [](double degrees) {
+        const double half = degrees * std::numbers::pi / 360;
+        return HeadPose{std::cos(half), 0, 0, std::sin(half)};
+    };
+    const auto near = [](const Planes& a, const Planes& b) {
+        CHECK(a.size() == b.size());
+        double largest = 0, peak = 0;
+        for (std::size_t c = 0; c < a.size(); ++c) {
+            CHECK(a[c].size() == b[c].size());
+            for (std::size_t n = 0; n < a[c].size(); ++n) {
+                largest = std::max(largest, double(std::abs(a[c][n] - b[c][n])));
+                peak = std::max(peak, double(std::abs(b[c][n])));
+            }
+        }
+        return peak > 0 && largest <= 2e-6 * peak;
+    };
+    auto info = object_info(1);
+    const auto straight = render(*renderer(OarTarget::binaural, info), still(-50, 10, impulse(), 4));
+    auto r = renderer(OarTarget::binaural, info);
+    CHECK(r->add_head_pose(0, turn(90)) == OarStatus::ok);
+    CHECK(near(render(*r, still(40, 10, impulse(), 4)), straight));
+    info.headphones_rendering_mode = 2; // Head-locked.
+    r = renderer(OarTarget::binaural, info);
+    CHECK(r->add_head_pose(0, turn(90)) == OarStatus::ok);
+    CHECK(near(render(*r, still(-50, 10, impulse(), 4)), straight));
+
+    // The pose at the end of a block holds from there: after a turn within the
+    // second, the third and later blocks render as with the head turned
+    // before, and poses before the frames or without them change nothing.
+    info = object_info(1);
+    std::vector<IamfFrame> frames;
+    for (unsigned u = 0; u < 6; ++u) {
+        std::vector<float> x(block);
+        for (unsigned n = 0; n < block; ++n) x[n] = u < 3 ? 0.0f : iamf_fixture::tone(4, u * block + n) / 32768.0f;
+        frames.push_back(frame(u, {x, {subblock(u * block, block, IamfAnimation::step, {40, 10, 1})}}));
+    }
+    auto turned = renderer(OarTarget::binaural, info), moved = renderer(OarTarget::binaural, info);
+    CHECK(turned->add_head_pose(-1000, turn(90)) == OarStatus::ok);
+    CHECK(moved->add_head_pose(block, turn(0)) == OarStatus::ok);
+    CHECK(moved->add_head_pose(2 * block, turn(90)) == OarStatus::ok);
+    const auto reference = render(*turned, frames);
+    CHECK(near(render(*moved, frames), reference));
+    CHECK(!near(render(*renderer(OarTarget::binaural, info), frames), reference));
+    // reset() looks ahead again.
+    CHECK(moved->reset() == OarStatus::ok);
+    CHECK(render(*moved, frames) == render(*renderer(OarTarget::binaural, info), frames));
+
+    CHECK(moved->reset() == OarStatus::ok && moved->add_head_pose(5, turn(10)) == OarStatus::ok);
+    CHECK(moved->add_head_pose(4, turn(10)) == OarStatus::invalid_argument);
+    CHECK(moved->add_head_pose(6, {0.5, 0, 0, 0}) == OarStatus::invalid_argument && !moved->diagnostic().message.empty());
+    CHECK(renderer(OarTarget::stereo)->add_head_pose(0, turn(10)) == OarStatus::unsupported);
+}
+
 void test_rejected_configurations() {
     OarDiagnostic d;
     auto info = object_info();
@@ -671,6 +727,7 @@ int main() {
         test_binaural_moving_source_is_continuous();
         test_binaural_limits();
         test_binaural_positions_change_per_block();
+        test_head_pose();
         test_rejected_configurations();
     } catch (const std::exception& error) {
         std::cerr << "oar renderer test failed: " << error.what() << '\n';

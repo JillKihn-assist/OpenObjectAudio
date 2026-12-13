@@ -139,6 +139,8 @@ struct Instance {
     oar_t* oar{};
     std::vector<float> bed, lfe, out; // One block, channel after channel.
     std::uint64_t input_end{};        // Feed samples up to the last that entered.
+    bool started{};                   // A block was rendered.
+    std::uint32_t group{};
 
     Instance(const BinauralFilterSet& set, std::uint32_t block_samples)
         : filters(&set), block(block_samples), bed(feeds * std::size_t{block}), lfe(block), out(2 * std::size_t{block}) {}
@@ -154,7 +156,8 @@ struct Instance {
         if (!oar) return false;
         oar_enable_limiter(oar, 0);
         oar_enable_loudness_processor(oar, 0);
-        const int group = oar_add_audio_group(oar);
+        const int id = oar_add_audio_group(oar);
+        group = static_cast<std::uint32_t>(id);
         oar_audio_element_config_t speakers{};
         speakers.type = ck_channel_based;
         speakers.cbc.layout = ck_oar_layout_916;
@@ -166,9 +169,8 @@ struct Instance {
         low.type = ck_object_based;
         low.obc.num_objects = 1;
         low.parameters = speakers.parameters;
-        return group >= 0 &&
-               oar_add_audio_element(oar, static_cast<std::uint32_t>(group), bed_id, &speakers) == ck_oar_ok &&
-               oar_add_audio_element(oar, static_cast<std::uint32_t>(group), lfe_id, &low) == ck_oar_ok &&
+        return id >= 0 && oar_add_audio_element(oar, group, bed_id, &speakers) == ck_oar_ok &&
+               oar_add_audio_element(oar, group, lfe_id, &low) == ck_oar_ok &&
                oar_get_number_of_output_channels(oar) == 2;
     }
 
@@ -184,8 +186,19 @@ struct Instance {
         }
     }
 
+    // The pose the head reaches at the end of the next block.
+    bool turn(const HeadPose& pose) {
+        oar_metadata_t rotation{};
+        rotation.type = ck_metadata_head_rotation;
+        rotation.head_rotation = quaternion_t{static_cast<float>(pose.w), static_cast<float>(pose.x),
+                                              static_cast<float>(pose.y), static_cast<float>(pose.z)};
+        rotation.duration = static_cast<int>(block);
+        return oar_enable_head_tracking(oar, 1) == ck_oar_ok && oar_update_metadata(oar, group, &rotation) == ck_oar_ok;
+    }
+
     // Filters the collected block into `out` and clears it.
     bool render() {
+        started = true;
         oar_metadata_t position{};
         position.type = ck_metadata_object_positions;
         position.object_positions.param_type = ck_param_constant;
@@ -220,6 +233,9 @@ struct SceneBinauralRenderer::Backend {
     std::uint64_t position{};  // Feed samples taken.
     std::uint32_t filled{};    // Of them, in the block being collected.
     Planes ready;              // Rendered samples not yet delivered, per ear.
+    detail::HeadTrajectory head;
+    std::int64_t origin{};     // The media sample of feed sample 0.
+    HeadPose reached;          // The head's pose at the end of the last block.
 
     Backend(const BinauralFilterSet& set, std::uint32_t block_samples) : block(block_samples), selected(&set) {
         ready.resize(2);
@@ -229,6 +245,7 @@ struct SceneBinauralRenderer::Backend {
         instances.clear();
         position = 0;
         filled = 0;
+        reached = {};
     }
     Instance* find(const BinauralFilterSet& set) noexcept {
         for (auto& instance : instances)
@@ -255,6 +272,25 @@ struct SceneBinauralRenderer::Backend {
 
     // Renders the collected block through every set and queues the sum.
     RenderError render_block() {
+        if (!head.empty()) {
+            // At the start of the stream the head is already in its pose.
+            if (position == block) reached = head.advance(origin);
+            const auto next = head.advance(detail::sample_after(origin, position));
+            for (auto& instance : instances) {
+                // A first block takes the pose at its end throughout: a silent
+                // block before it leaves the head where this block starts.
+                if (!instance->started) {
+                    auto bed = instance->bed, lfe = instance->lfe;
+                    std::fill(instance->bed.begin(), instance->bed.end(), 0.0f);
+                    std::fill(instance->lfe.begin(), instance->lfe.end(), 0.0f);
+                    if (!instance->turn(reached) || !instance->render()) return RenderError::backend_failure;
+                    instance->bed = std::move(bed);
+                    instance->lfe = std::move(lfe);
+                }
+                if (!instance->turn(next)) return RenderError::backend_failure;
+            }
+            reached = next;
+        }
         for (std::size_t i = 0; i < instances.size(); ++i) {
             if (!instances[i]->render()) return RenderError::backend_failure;
             for (std::size_t ear = 0; ear < 2; ++ear) {
@@ -347,6 +383,10 @@ RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
     if (!result.audio) return result;
     auto& audio = *result.audio;
     broken_ = true; // Until the frame has passed liboar.
+    // With decorrelation the feeds lag the frames.
+    if (!rendered_)
+        backend_->origin = std::max(audio.info.start_sample, INT64_MIN + std::int64_t{scene_->delay_samples()}) -
+                           scene_->delay_samples();
     Planes ears;
     if (const auto error = backend_->render(audio.planes, audio.info.sample_count, ears); error != RenderError::none)
         return {error, {}};
@@ -386,6 +426,10 @@ void SceneBinauralRenderer::drain() noexcept {
     scene_->drain();
 }
 
+RenderError SceneBinauralRenderer::add_head_pose(std::int64_t sample, const HeadPose& pose) {
+    return backend_->head.add(sample, pose) ? RenderError::none : RenderError::invalid_head_pose;
+}
+
 RenderResult SceneBinauralRenderer::flush() {
     if (drained_) return {RenderError::drained, {}};
     if (broken_) return {RenderError::backend_failure, {}};
@@ -410,6 +454,7 @@ void SceneBinauralRenderer::reset(std::uint64_t new_epoch) noexcept {
     epoch_ = new_epoch;
     scene_->reset(new_epoch);
     backend_->clear(); // The next frame builds a new instance.
+    backend_->head.clear();
     next_sample_ = 0;
     rendered_ = drained_ = broken_ = false;
 }

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ooa/binaural_filters.hpp"
+#include "ooa/head_pose.hpp"
 #include "ooa/iamf_reader.hpp"
 
 #include <memory>
@@ -92,6 +93,20 @@ public:
     [[nodiscard]] OOA_CPP_PUBLIC OarStatus render(const IamfFrame& frame, std::vector<std::vector<float>>& output);
     // After the last frame: the remaining tail_samples of every channel.
     [[nodiscard]] OOA_CPP_PUBLIC OarStatus drain(std::vector<std::vector<float>>& output);
+    // Binaural only: the head's pose at a sample of the frames' clock
+    // (IamfFrame::info.start_sample). World-locked elements keep their place in
+    // the scene while the head turns; head-locked ones and those rendered as
+    // stereo turn with it. Poses are given in order of time, in advance of the
+    // frames they apply to; between two the head turns by the shortest way at
+    // constant speed, before the first it holds that one and after the last it
+    // stays. A pose for the last one's sample replaces it. liboar takes the
+    // pose at the end of each block and turns there from the last block's in
+    // steps of 32 samples, the first block taking it throughout; it leaves
+    // turns of less than one degree for later. reset() discards the poses;
+    // without any the head looks along y. invalid_argument for a quaternion
+    // that is not finite or not of length 1 (within 0.001) and for a sample
+    // before the last one's, unsupported for a loudspeaker target.
+    [[nodiscard]] OOA_CPP_PUBLIC OarStatus add_head_pose(std::int64_t sample, const HeadPose& pose);
     // Discards filter history and pending metadata; the next frame renders as from a fresh instance.
     [[nodiscard]] OOA_CPP_PUBLIC OarStatus reset();
     [[nodiscard]] OOA_CPP_PUBLIC const OarDiagnostic& diagnostic() const noexcept;

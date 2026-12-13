@@ -843,6 +843,16 @@ typedef struct {
     const char *name, *description, *source, *sha256;
     uint32_t sample_rate, length, ambisonic_order, iamf_profile, count;
 } ooa_binaural_filters_view;
+/* ABI 1.5. The listener's head at a sample of the frames' clock
+   (ooa_frame_info.start_sample): a unit quaternion, the rotation from the
+   head's axes to the scene's, both x right, y front and z up. Turning the head
+   by a to the left is w = cos(a/2), z = sin(a/2); raising the gaze
+   x = sin(a/2); tilting the head towards the right shoulder y = sin(a/2). */
+typedef struct {
+    uint32_t struct_size, reserved;
+    int64_t sample;
+    double w, x, y, z;
+} ooa_head_pose;
 
 /* Read an entire nonempty byte range or return a non-OK status. The context and
    callback remain borrowed until reader destruction. Input/config descriptors
@@ -1254,6 +1264,20 @@ typedef struct {
        OOA_INVALID_ARGUMENT and changes nothing; other renderers return
        OOA_UNSUPPORTED. */
     ooa_status(OOA_CALL* renderer_set_binaural_filters)(ooa_renderer*, const char* name);
+    /* Adds a head pose to a renderer for OOA_BINAURAL, of OOA_SCENE_PROFILE or
+       oar_create: sources keep their place in the scene while the head turns,
+       except IAMF elements that are head-locked or rendered as stereo. Give
+       poses in order of time, in advance of the frames they apply to; one for
+       the last one's sample replaces it. Between two the head turns by the
+       shortest way at constant speed, before the first it holds that one and
+       after the last it stays. liboar takes the pose at the end of each block
+       and turns there from the last block's in steps of 32 samples; it leaves
+       turns of less than one degree for later. renderer_reset discards the
+       poses; without any the head looks along y. A quaternion whose length is
+       not 1 (within 0.001), a sample before the last one's or a nonzero
+       reserved field returns OOA_INVALID_ARGUMENT, and a renderer for
+       loudspeakers OOA_UNSUPPORTED. */
+    ooa_status(OOA_CALL* renderer_add_head_pose)(ooa_renderer*, const ooa_head_pose*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

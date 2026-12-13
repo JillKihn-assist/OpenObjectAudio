@@ -80,6 +80,7 @@ ooa_status map(RenderError e) {
     case RenderError::invalid_layout:
     case RenderError::invalid_block_length:
     case RenderError::unknown_binaural_filters:
+    case RenderError::invalid_head_pose:
     case RenderError::invalid_screen:
     case RenderError::invalid_sample_rate:
     case RenderError::sample_rate_mismatch:
@@ -726,6 +727,19 @@ ooa_status OOA_CALL renderer_set_binaural_filters(ooa_renderer* r, const char* n
     if (!r || !name) return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_SCENE_BINAURAL
     if (r->binaural) return guarded([&]() { return map(r->binaural->select_filters(name)); });
+#endif
+    return OOA_UNSUPPORTED;
+}
+ooa_status OOA_CALL renderer_add_head_pose(ooa_renderer* r, const ooa_head_pose* pose) noexcept {
+    ooa_head_pose p{};
+    const auto s = input(pose, p, OOA_END_FIELD(ooa_head_pose, z));
+    if (s != OOA_OK) return s;
+    if (!r || p.reserved) return OOA_INVALID_ARGUMENT;
+#ifdef OOA_HAVE_SCENE_BINAURAL
+    if (r->binaural) return guarded([&]() { return map(r->binaural->add_head_pose(p.sample, {p.w, p.x, p.y, p.z})); });
+#endif
+#ifdef OOA_HAVE_IAMF
+    if (r->oar) return guarded([&]() { return oar_status(r->oar->add_head_pose(p.sample, {p.w, p.x, p.y, p.z})); });
 #endif
     return OOA_UNSUPPORTED;
 }

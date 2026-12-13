@@ -31,7 +31,7 @@ C ABI 1.4 通过 `OOA_CAP_ADM_READ` 提供可选读取器。C11 宿主使用同�
 
 C++ 宿主也可链接实验性 `OpenObjectAudioAdm::adm`，使用匹配的编译器/标准库 ABI 并随套件重新编译。[C++ 安装与独立消费](../tests/installed_adm/README.md)包含迁移后的读取、seek、渲染和与原版 libadm、旧 C SDK 同进程使用的验证。
 
-通用场景（ADM、绑定为场景帧的 IAMF 与宿主创建的帧）可经 libear 与 liboar 渲染为 48 kHz 双耳输出，C 接口为场景 profile 的 `OOA_BINAURAL` 布局（`OOA_CAP_SCENE_BINAURAL`），CLI 对 ADM 文件接受 `--target binaural`，方法、延迟与尾部见[双耳输出](rendering.md#双耳输出)。双耳滤波器有三套命名数据可选，来源与摘要见[双耳数据](formats/iamf-oar.md#双耳数据)；外部 HRTF/BRIR 文件（如 SOFA）尚不支持。E-AC-3 完整场景属于原生 OAMD profile，不经这条路径。
+通用场景（ADM、绑定为场景帧的 IAMF 与宿主创建的帧）可经 libear 与 liboar 渲染为 48 kHz 双耳输出，C 接口为场景 profile 的 `OOA_BINAURAL` 布局（`OOA_CAP_SCENE_BINAURAL`），CLI 对 ADM 文件接受 `--target binaural`，方法、延迟与尾部见[双耳输出](rendering.md#双耳输出)。双耳滤波器有三套命名数据可选，来源与摘要见[双耳数据](formats/iamf-oar.md#双耳数据)；外部 HRTF/BRIR 文件（如 SOFA）尚不支持。场景与 IAMF 的双耳渲染器都接受宿主给出的带时间戳的[头部姿态](rendering.md#头部姿态)；读取传感器属于宿主。E-AC-3 完整场景属于原生 OAMD profile，不经这条路径。
 
 Cartesian 的 allocentric 面板器、Matrix、ADM HOA 及 S-ADM 等仍需独立实现。源字段保留、选中处理和最终 PCM 各自构成验收范围。
 

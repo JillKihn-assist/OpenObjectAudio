@@ -11,7 +11,7 @@ from __future__ import annotations
 import array
 import ctypes as C
 from dataclasses import dataclass
-from typing import Optional, Tuple, Union
+from typing import Optional, Sequence, Tuple, Union
 
 from . import (END, F64, I32, I64, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64, Array, ClosedError,
                DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, sized, speaker, unsigned)
@@ -54,6 +54,24 @@ class BinauralFiltersView(C.Structure):
     _fields_ = OUT_HEADER + [("name", C.c_char_p), ("description", C.c_char_p), ("source", C.c_char_p),
                              ("sha256", C.c_char_p), ("sample_rate", U32), ("length", U32), ("ambisonic_order", U32),
                              ("iamf_profile", U32), ("count", U32)]
+
+
+class HeadPoseStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("reserved", U32), ("sample", I64), ("w", F64), ("x", F64), ("y", F64),
+                ("z", F64)]
+
+
+def add_head_pose(library, handle, sample: int, pose: Sequence[float]) -> None:
+    if not isinstance(sample, int) or isinstance(sample, bool):
+        raise TypeError("sample must be an integer")
+    if not -(1 << 63) <= sample < (1 << 63):
+        raise ValueError("sample must fit in 64 bits")
+    value = sized(HeadPoseStruct)
+    value.sample = sample
+    value.w, value.x, value.y, value.z = pose
+    status = _call(library, "renderer_add_head_pose", handle, C.addressof(value))
+    if status != OK:
+        raise Error("renderer_add_head_pose", status)
 
 
 class SpeakerView(C.Structure):
@@ -102,7 +120,8 @@ SIGNATURES = {
     "frame_create": (I32, P, P), "renderer_create": (I32, P, P), "renderer_destroy": (None, P),
     "renderer_process": (I32, P, P, P, P), "renderer_drain_audio": (I32, P, P, P), "renderer_drain": (I32, P, P),
     "renderer_reset": (I32, P, U64), "renderer_diagnostic": (I32, P, P), "renderer_speaker": (I32, P, U32, P),
-    "binaural_filters": (I32, U32, P), "renderer_set_binaural_filters": (I32, P, C.c_char_p)}
+    "binaural_filters": (I32, U32, P), "renderer_set_binaural_filters": (I32, P, C.c_char_p),
+    "renderer_add_head_pose": (I32, P, P)}
 
 
 def _call(library, name: str, *args) -> int:
@@ -494,6 +513,14 @@ class Renderer:
             raise Error("renderer_set_binaural_filters", status)
         self.tail_samples += filters.length - self.filters.length
         self.filters = filters
+
+    def add_head_pose(self, sample: int, pose: Sequence[float]) -> None:
+        """Adds the listener's head pose at a sample of the frames' clock to a binaural
+        renderer: the unit quaternion (w, x, y, z) from the head's axes to the scene's,
+        both x right, y front, z up. Turning left by a is (cos(a/2), 0, 0, sin(a/2)).
+        Give poses in order of time, before the frames they apply to; the head turns
+        from each to the next and stays after the last. reset() discards them."""
+        add_head_pose(self.library, self._live(), sample, pose)
 
     def process(self, frame: Union[NativeFrame, SceneFrame]) -> RenderedBlock:
         """Renders one whole frame into Python-owned planes."""

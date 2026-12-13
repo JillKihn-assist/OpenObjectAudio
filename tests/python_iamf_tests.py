@@ -145,6 +145,25 @@ class IamfTests(unittest.TestCase):
                 if target == "binaural":
                     self.assertGreater(drained, 0)
 
+    def test_binaural_filters_and_head_pose(self):
+        frames = self.decode(full.read_bytes())
+        energies = {}
+        for label, options in (("own", {}), ("direct", {"binaural_filters": "oar-direct"}), ("turned", {})):
+            with ooa.iamf.OarRenderer(self.library, frames[0], "binaural", **options) as renderer:
+                if label == "turned":
+                    renderer.add_head_pose(frames[0].info().start_sample, (0, 0, 0, 1))  # Facing backwards.
+                energies[label] = [sum(v * v for v in p) for p in renderer.process(frames[0]).planes]
+                self.assertEqual(renderer.tail_samples, 255 if label == "direct" else 8191)
+        for label, swapped in (("own", False), ("direct", False), ("turned", True)):
+            left, right = energies[label]
+            self.assertEqual(left < right, swapped, label)
+        with self.assertRaises(ooa.Error) as unknown:
+            ooa.iamf.OarRenderer(self.library, frames[0], "binaural", binaural_filters="none")
+        self.assertEqual(unknown.exception.status_name, "invalid_argument")
+        with ooa.iamf.OarRenderer(self.library, frames[0], "5.1") as renderer, self.assertRaises(ooa.Error) as refused:
+            renderer.add_head_pose(0, (1, 0, 0, 0))
+        self.assertEqual(refused.exception.status_name, "unsupported")
+
     def test_refused_block_and_renderer_recovery(self):
         frames = self.decode(seek.read_bytes(), start_sample=-block - 12, epoch=4)
         self.assertEqual([f.info().start_sample for f in frames], [-block - 12, -12])

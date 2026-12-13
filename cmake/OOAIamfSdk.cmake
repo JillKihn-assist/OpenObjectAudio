@@ -58,7 +58,7 @@ install(TARGETS ooa_iamf_shared EXPORT OpenObjectAudioIamfTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT OpenObjectAudioIamf
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT OpenObjectAudioIamf)
 install(FILES include/ooa/iamf_reader.hpp include/ooa/iamf_mp4.hpp include/ooa/oar_renderer.hpp include/ooa/cpp_export.hpp
-    include/ooa/binaural_filters.hpp
+    include/ooa/binaural_filters.hpp include/ooa/head_pose.hpp
     include/ooa/scene.hpp include/ooa/scene_frame.hpp include/ooa/speaker_layout.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa" COMPONENT OpenObjectAudioIamf)
 install(EXPORT OpenObjectAudioIamfTargets NAMESPACE OpenObjectAudioIamf::
