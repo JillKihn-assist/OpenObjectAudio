@@ -12,6 +12,7 @@ extern "C" {
 #include <algorithm>
 #include <charconv>
 #include <array>
+#include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -268,8 +269,13 @@ void programmes(const Options &options) {
                          {"syncframes", info.syncframe_count}});
     }
 }
+bool has_filter_catalogue(const ooa_api_v1 &api) {
+    return api.written_size >= offsetof(ooa_api_v1, binaural_filters) + sizeof(api.binaural_filters) &&
+           api.binaural_filters;
+}
 // The named filter sets of the library's binaural renderers; null without any.
 value binaural_filters(const ooa_api_v1 &api) {
+    if (!has_filter_catalogue(api)) return nullptr;
     json::array sets;
     for (uint32_t i = 0, count = 1; i < count; ++i) {
         auto v = sized<ooa_binaural_filters_view>();
@@ -289,6 +295,7 @@ value binaural_filters(const ooa_api_v1 &api) {
 }
 void require_binaural_filters(const ooa_api_v1 &api, const std::string &name) {
     if (name.empty()) return;
+    if (!has_filter_catalogue(api)) throw po::error("this libooa does not support named binaural filters");
     for (uint32_t i = 0, count = 1; i < count; ++i) {
         auto v = sized<ooa_binaural_filters_view>();
         require(api.binaural_filters(i, &v), "binaural_filters");
@@ -309,7 +316,12 @@ void capabilities(const ooa_api_v1 &api) {
         auto query = sized<ooa_capability_query>();
         query.feature = i;
         auto info = sized<ooa_capability_info>();
-        require(api.query_capability(&query, &info), "query_capability");
+        const auto status = api.query_capability(&query, &info);
+        if (status == OOA_UNSUPPORTED) {
+            features[names[i]] = false; // An earlier build of the same ABI minor.
+            continue;
+        }
+        require(status, "query_capability");
         features[names[i]] = bool(info.supported);
         version = info.library_version;
         if (info.native_render_profile_known) native_profile = info.native_render_profile;
@@ -734,7 +746,9 @@ bool supports(const ooa_api_v1 &api, uint32_t feature) {
     auto query = sized<ooa_capability_query>();
     query.feature = feature;
     auto info = sized<ooa_capability_info>();
-    require(api.query_capability(&query, &info), "query_capability");
+    const auto status = api.query_capability(&query, &info);
+    if (status == OOA_UNSUPPORTED) return false;
+    require(status, "query_capability");
     return info.supported;
 }
 #endif

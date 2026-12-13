@@ -413,6 +413,17 @@ void frame_division() {
 void lifecycle() {
     const auto signal = noise(9600, 21);
     const auto source = object(signal, -30);
+    // Keep the complete response on the signed sample clock. A rejection
+    // leaves the first sample and the filter state available for retry.
+    auto edge = binaural();
+    auto at_end = source(0, 1);
+    at_end.info.start_sample = INT64_MAX - edge->tail_samples();
+    CHECK(edge->process(*frame(at_end)).error == RenderError::invalid_block_length);
+    CHECK(edge->pending_tail_samples() == 0);
+    --at_end.info.start_sample;
+    CHECK(edge->process(*frame(at_end)).audio);
+    const auto tail = edge->flush();
+    CHECK(tail.audio && tail.audio->info.start_sample + tail.audio->info.sample_count == INT64_MAX);
     // A reset in mid-block and a seek: as a new instance from there.
     auto r = binaural();
     CHECK(r->process(*frame(source(0, 1000))).audio);
@@ -523,6 +534,42 @@ void filter_switching() {
             CHECK(std::abs(expected[e][n]) <= 1e-6 * peak(expected[e]));
         CHECK(largest_difference(ears[e], std::span(expected[e]).first(ears[e].size())) <= 1e-6 * peak(expected[e]));
     }
+    // The old direct delay and diffuse FIR keep feeding their own set
+    // across a mid-block change, including the complete tail.
+    const EarRendererOptions decorrelated{.decorrelate = true};
+    for (double diffuse : {0.0, 0.6}) {
+        const auto pulse = impulse(1024, 799);
+        const auto before = object(pulse, 50, 0, diffuse);
+        auto switched = binaural(256, decorrelated);
+        Ears got;
+        append(got, switched->process(*frame(before(0, 800))));
+        CHECK(switched->select_filters("oar-direct") == RenderError::none);
+        append(got, switched->process(*frame(before(800, 224))));
+        append(got, switched->flush());
+        const auto expected = render(*binaural(256, decorrelated), before, 800);
+        CHECK(got[0].size() == expected[0].size());
+        for (unsigned e = 0; e < 2; ++e)
+            CHECK(largest_difference(got[e], expected[e]) <= 1e-6 * peak(expected[e]));
+    }
+    // A short filter may have received enough silence to ring out before
+    // even its first block has been rendered. Keep the partial block.
+    auto short_input = object(impulse(256, 0), 0);
+    auto partial = binaural(1024, {}, "oar-direct");
+    Ears first;
+    append(first, partial->process(*frame(short_input(0, 1))));
+    CHECK(partial->select_filters("oar-ambient") == RenderError::none);
+    append(first, partial->process(*frame(short_input(1, 255))));
+    append(first, partial->flush());
+    auto fixed = render(*binaural(1024, {}, "oar-direct"), short_input, 256);
+    for (unsigned ear = 0; ear < 2; ++ear)
+        CHECK(peak(fixed[ear]) > 0 && largest_difference(std::span(first[ear]).first(fixed[ear].size()),
+                                                        fixed[ear]) < 1e-6);
+    // Selecting filters at EOF affects only the next accepted input.
+    auto at_end = binaural(256, {}, "oar-direct");
+    CHECK(at_end->process(*frame(object(signal, 50)(0, 500))).audio);
+    CHECK(at_end->select_filters("oar-ambient") == RenderError::none);
+    CHECK(at_end->pending_tail_samples() == 510);
+    CHECK(at_end->flush().audio->info.sample_count == 510);
     // The sets differ by far more than that.
     CHECK(largest_difference(part("oar-ambient", 0, 24000)[0], part("oar-reverberant", 0, 24000)[0]) > 1e-3);
 
@@ -658,6 +705,38 @@ void moving_head() {
             const auto shared = std::min(a[e].size(), b[e].size());
             CHECK(largest_difference(std::span(a[e]).first(shared), std::span(b[e]).first(shared)) <= 1e-6 * peak(a[e]));
         }
+    }
+    // A sub-degree turn is deferred by liboar. Starting a second set
+    // during that interval must carry the applied pose, not the request.
+    {
+        auto switched = binaural(256, {}, "oar-ambient"), fixed = binaural(256, {}, "oar-direct");
+        for (auto* r : {switched.get(), fixed.get()}) {
+            CHECK(r->add_head_pose(0, pose(30)) == RenderError::none);
+            CHECK(r->add_head_pose(256, pose(30.75)) == RenderError::none);
+            CHECK(r->add_head_pose(512, pose(31.5)) == RenderError::none);
+        }
+        const auto later = masked(256, total);
+        Ears got;
+        append(got, switched->process(*frame(later(0, 256))));
+        CHECK(switched->select_filters("oar-direct") == RenderError::none);
+        append(got, switched->process(*frame(later(256, total - 256))));
+        append(got, switched->flush());
+        const auto expected = render(*fixed, later, total);
+        for (unsigned e = 0; e < 2; ++e)
+            CHECK(largest_difference(std::span(got[e]).first(expected[e].size()), expected[e]) < 1e-6);
+    }
+    {
+        auto early = binaural(256, {.decorrelate = true}, "oar-direct");
+        auto ordinary = binaural(256, {.decorrelate = true}, "oar-direct");
+        move(*early, INT64_MIN);
+        move(*ordinary);
+        const auto centre = bed(signal, SpeakerRole::centre);
+        const Scene shifted = [&](std::int64_t start, std::uint32_t count) {
+            auto data = centre(start - INT64_MIN, count);
+            data.info.start_sample = start;
+            return data;
+        };
+        CHECK(render(*early, shifted, total, {1024}, INT64_MIN) == render(*ordinary, centre, total));
     }
     // A filter set selected on the way starts in the pose of the moment.
     {

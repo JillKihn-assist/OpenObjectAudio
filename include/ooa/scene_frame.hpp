@@ -282,9 +282,9 @@ struct HoaScene {
 
 // The order and degree of an Ambisonics Channel Number.
 [[nodiscard]] constexpr HoaComponent hoa_acn_component(SignalId signal, std::uint32_t acn) noexcept {
-    std::uint32_t n = 0;
+    std::int64_t n = 0;
     while ((n + 1) * (n + 1) <= acn) ++n;
-    return {signal, n, static_cast<std::int32_t>(acn) - static_cast<std::int32_t>(n * n + n)};
+    return {signal, static_cast<std::uint32_t>(n), static_cast<std::int32_t>(acn - n * (n + 1))};
 }
 
 struct SceneElement {
