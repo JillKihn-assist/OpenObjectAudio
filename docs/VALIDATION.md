@@ -610,7 +610,7 @@ Linux 与 Windows 完整配置继续运行安装后的 IAMF 参考音频、MP4 �
 
 ## ABI 1.4 宿主与最小依赖组合
 
-2026-12-13 的 GitHub Actions 验证对应提交 `2398afe8f387eeebf512bffc226418c1d9f42930`，库版本 `0.2.0`，当前 ABI 1.5。[ABI 1.4 宿主](../tests/abi/1.4/clients/README.md)是 ABI 1.4 发布提交 `e8e099fc1ec2f41954a8ba3aa0047194edfc6534` 的全部 C 宿主与素材写入程序，用该提交的 `ooa.h` 编译。
+2026-12-13 的 GitHub Actions 验证对应提交 `2398afe8f387eeebf512bffc226418c1d9f42930`，库版本 `0.2.0`，当前 ABI 1.5。[ABI 1.4 宿主](../tests/abi/1.4/clients/README.md)是 ABI 1.4 发布提交 `e8e099fc1ec2f41954a8ba3aa0047194edfc6534` 的六个 C 宿主与两个素材写入程序，用该提交的 `ooa.h` 编译。
 
 | 运行 | 结果 |
 | --- | --- |
@@ -621,7 +621,9 @@ Linux 与 Windows 完整配置继续运行安装后的 IAMF 参考音频、MP4 �
 | [Windows IAMF/OAR 独立配置](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49061307076) | CTest 34/34，ABI 1.4 宿主 6 项：IAMF 宿主与示例通过，ADM 入口按能力返回 `OOA_UNSUPPORTED`，播放宿主因不解码 JOC 跳过 |
 | [默认核心](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49061245341) | Windows、macOS、Linux x64/arm64 与 Python 3.9 全部通过；ABI 1.4 宿主 3 项（通用 C API 通过、ADM 入口按能力返回、播放宿主跳过） |
 
-完整配置的 8 项依次为通用 C API、播放宿主（逐样本对照连续播放的 seek 与目标切换）、ADM 素材写入、ADM C API、ADM 播放示例、IAMF 素材写入、IAMF C API 与 IAMF 播放示例。宿主源码除五处断言外与发布提交逐字节相同：四处是 ABI 1.4 不支持而现在支持的功能（OAMD 与 ADM 场景渲染到 7.1.4/9.1.6、IAMF 动画对象逐单元绑定、贝塞尔元素增益），一处是 ABI 1.5 扩展了更新视图后 `required_size` 报告新的完整大小。首轮运行中这处断言在 Linux 与 macOS 失败，由此确认 ABI 1.4 宿主只依赖 `required_size` 不小于其结构大小。
+完整配置的 8 项依次为通用 C API、播放宿主（逐样本对照连续播放的 seek 与目标切换）、ADM 素材写入、ADM C API、ADM 播放示例、IAMF 素材写入、IAMF C API 与 IAMF 播放示例。宿主源码除五处断言外与发布提交逐字节相同：四处是 ABI 1.4 不支持而现在支持的功能（通用点对象与 ADM 场景渲染到 7.1.4/9.1.6、IAMF 动画对象逐单元绑定、贝塞尔元素增益），一处是 ABI 1.5 扩展了更新视图后 `required_size` 报告新的完整大小。首轮运行中这处断言在 Linux 与 macOS 失败，由此确认 ABI 1.4 宿主只依赖 `required_size` 不小于其结构大小。
+
+上述记录对应当时的八项测试。当前套件另按能力运行 ABI 1.4 的 `c_decode.c` 与 `c_render.c`，完整配置共八个 C 宿主与两个素材写入程序。Linux 的二进制测试先核对每个宿主从旧 SDK 加载库，再切换到待测 SDK 核对同一批可执行文件。
 
 仅 ADM 读取配置（`--config adm-read`）只链接 libadm、Expat 与 libbw64，不含 FFmpeg、KISS FFT、渲染器与 CLI，能力查询只报告 `adm_read`；它复用完整配置 Release 任务的依赖缓存。
 
