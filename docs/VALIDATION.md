@@ -315,6 +315,23 @@ C 接口测试核对 `OOA_9_1_6 == 9`、`OOA_7_1_4 == 8`，三个 profile 下 16
 
 完整 SDK 工作流在推送到 `main`、改动文档以外内容的 PR 以及手动触发时运行；同一 PR 或分支的新推送会取消尚未完成的旧运行，`main` 上的运行逐个保留。默认核心由[基础工作流](../.github/workflows/core.yml)在 Ubuntu x64、Ubuntu arm64 与 macOS 上构建，安装消费测试包括 `ooa.installed_python`，并在缺少解码后端时验证能力错误。不同 runner 之间恢复的依赖缓存按内容身份校验后复用。由 ETSI 附件生成的表不写入 Actions 缓存，每次运行重新提取。上述结果为同一实现在 Linux x64 上的构建与行为证据；跨实现误差预算与商业 renderer 等价性仍按独立参考验收。
 
+## SDK 候选包
+
+[`build_sdk.py package` 与 `verify-package`](SDK_BUILD.md#候选包) 在完整 SDK 工作流的每个 Release 任务中运行：`build` 发布 SDK 后打包两次并核对两个归档的 SHA-256 相同，再把包解到新目录，以去掉查找变量、`PATH` 中不含源码树/缓存/构建/安装/材料目录的环境构建包内示例，确认 CMake 只找到包内的 `OpenObjectAudio`，并由 C 示例、Python 封装与 CLI 核对 ABI 1.5、库版本 0.2.0 与配置的可用模块。消费在同一 runner 的新目录中进行，不是新的容器或虚拟机。归档不上传。
+
+2026-12-13 在 fork 上运行（源码提交 `3cef967`；Linux [49123597987](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49123597987)、macOS [49123600107](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49123600107)、Windows [49123602075](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49123602075)）：
+
+| 任务 | 包 | 大小 | 许可与来源文件 | 新目录消费 |
+| --- | --- | --- | --- | --- |
+| Linux 完整 Release，Unix Makefiles | `full-linux-x86_64.tar.gz` | 20.8 MB | 53 | 通过，10 个模块中除 `realtime` 外全部可用 |
+| Linux 完整 Release，Ninja Multi-Config | `full-linux-x86_64.tar.gz` | 20.8 MB | 53 | 通过 |
+| Linux 仅读取 | `read-linux-x86_64.tar.gz` | 8.0 MB | 17 | 通过，`decode`、`joc`、`adm_read` |
+| Linux 仅 ADM 读取 | `adm-read-linux-x86_64.tar.gz` | 1.1 MB | 12 | 通过，`adm_read` |
+| macOS arm64 完整 Release | `full-macos-arm64.tar.gz` | 13.0 MB | 53 | 通过 |
+| Windows x64 完整 Release（Visual Studio） | `full-windows-x86_64.zip` | 11.2 MB | 53 | 通过，示例工程把 `ooa.dll` 复制到程序旁 |
+
+每个任务两次打包的摘要相同。两个 Linux 完整任务的包同名但字节不同（生成器不同，二进制不同），`package.json` 记录各自的生成器。所有 CMake 配置、脚本与文本文件都不含构建机目录；二进制中仍有构建机路径字符串：各平台的 `libooa` 及 ADM、IAMF 库含依赖缓存目录，CLI 另含源码树目录，来自依赖与 CLI 编译时写入的源文件路径。它们不用于查找文件，迁移后的消费不受影响，记录在各包的 `build_paths_in_binaries` 中；若要去掉，需要在依赖配方与 CLI 构建中映射源文件路径。同次运行的构建树 CTest 全部通过：Linux 完整 68 项（两个 Release 任务与 ASan/UBSan 任务）、仅读取 41 项、仅 ADM 读取 30 项，macOS 68 项，Windows 66 项；安装消费、ABI 1.4 宿主与其余步骤也全部通过。
+
 ## Windows 默认核心
 
 内部静态核心以 `ooa_core` 为文件名，公开共享库独占 `ooa.dll` 及其导入库 `ooa.lib`，CMake 目标名与 `OOA::ooa` 保持不变。安装消费工程在 Windows 上把迁移后的 `bin` 加到各测试的 `PATH` 前端。补丁文件在各平台按原字节检出，其固定哈希不受换行转换影响。

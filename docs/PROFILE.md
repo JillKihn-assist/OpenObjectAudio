@@ -42,7 +42,7 @@
 | 长流内存 | ABI 1.4 联合 CI 的 Linux、macOS、Windows Release 任务各完成 8,192 AU × 4 周期、两次 reset 与 30 个进程内存检查点，运行内场景与 PCM 摘要一致。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)，ABI 1.3 的记录见[三平台验证](VALIDATION.md#abi-13-三平台验证) | 部分 | 更多输入和状态序列下的资源上限 |
 | 独立数值对照 | 五份真实素材的跨平台输出一致；DEE 床的声道身份由编码器输入次序独立给出 | 部分 | 与商业参考渲染（如 Dolby Reference Player）在同一信号上的逐声道对照及误差预算 |
 | 错误诊断 | 截断、损坏、不支持组合的阶段与原因测试；解析路径的 sanitizer 运行 | 部分 | 覆盖引导的解析 fuzz |
-| 可复现安装包 | `tools/build_sdk.py` 从固定材料在 Linux、macOS 与 Windows 的完整 SDK 工作流中构建、测试并验证迁移后的安装消费，重跑时复用全部依赖。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci) | 满足 | — |
+| 可复现安装包 | `tools/build_sdk.py` 从固定材料在 Linux、macOS 与 Windows 的完整 SDK 工作流中构建、测试并验证迁移后的安装消费，重跑时复用全部依赖；`package` 把发布的 SDK 打成带源码提交、ABI、依赖许可与逐文件摘要的归档，两次打包字节相同，`verify-package` 在新目录中消费通过。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci) 与[SDK 候选包](VALIDATION.md#sdk-候选包) | 满足 | 包未发布；第三方组件与 ETSI 表的再分发条款尚未核对；二进制中仍有构建机路径字符串 |
 
 ## 仍需的证据
 
