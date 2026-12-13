@@ -413,6 +413,17 @@ void frame_division() {
 void lifecycle() {
     const auto signal = noise(9600, 21);
     const auto source = object(signal, -30);
+    // Keep the complete response on the signed sample clock. A rejection
+    // leaves the first sample and the filter state available for retry.
+    auto edge = binaural();
+    auto at_end = source(0, 1);
+    at_end.info.start_sample = INT64_MAX - edge->tail_samples();
+    CHECK(edge->process(*frame(at_end)).error == RenderError::numeric_overflow);
+    CHECK(edge->pending_tail_samples() == 0);
+    --at_end.info.start_sample;
+    CHECK(edge->process(*frame(at_end)).audio);
+    const auto tail = edge->flush();
+    CHECK(tail.audio && tail.audio->info.start_sample + tail.audio->info.sample_count == INT64_MAX);
     // A reset in mid-block and a seek: as a new instance from there.
     auto r = binaural();
     CHECK(r->process(*frame(source(0, 1000))).audio);
