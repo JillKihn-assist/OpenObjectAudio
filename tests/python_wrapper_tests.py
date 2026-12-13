@@ -864,6 +864,22 @@ class SceneTests(unittest.TestCase):
             for plane, first, last in zip(direct[1], head.planes, end.planes):
                 self.assertEqual(plane, first + last)
 
+        # The head turned to the source: alike in both ears, until reset() discards the pose.
+        with self.library.renderer("binaural", sample_rate=48000, epoch=5) as renderer:
+            for sample, pose, error in ((0, (1, 1, 0, 0), ooa.Error), (0.5, (1, 0, 0, 0), TypeError),
+                                        (1 << 63, (1, 0, 0, 0), ValueError), (0, (1, 0, 0), ValueError)):
+                with self.subTest(sample=sample, pose=pose), self.assertRaises(error):
+                    renderer.add_head_pose(sample, pose)
+            renderer.add_head_pose(0, (0.5 ** 0.5, 0, 0, 0.5 ** 0.5))
+            left, right = (sum(v * v for v in p) for p in renderer.process(frame(0, 1000)).planes)
+            self.assertLess(abs(left / right - 1), 0.1)
+            renderer.reset(5)
+            left, right = (sum(v * v for v in p) for p in renderer.process(frame(0, 1000)).planes)
+            self.assertGreater(left, 4 * right)
+        with self.library.renderer("5.1", sample_rate=48000) as renderer, self.assertRaises(ooa.Error) as refused:
+            renderer.add_head_pose(0, (1, 0, 0, 0))
+        self.assertEqual(refused.exception.status_name, "unsupported")
+
     def test_python_pcm_rejects_invalid_planes_before_frame_create(self):
         frame = ooa.scene.SceneFrame(5, 48000, 0, 4, (None, None), (11, 12),
                                      (array.array("f", [0.5] * 4), array.array("f", [-0.25] * 4)))

@@ -4,6 +4,7 @@
 // docs/rendering.md.
 #pragma once
 
+#include "head_trajectory.hpp"
 #include "ooa/binaural_filters.hpp"
 #include "ooa/renderer.hpp"
 
@@ -68,6 +69,18 @@ public:
     // The next process() prepares a new instance if needed.
     [[nodiscard]] RenderError select_filters(std::string_view name);
     [[nodiscard]] const BinauralFilterSet& filters() const noexcept;
+    // The head's pose at a sample of the frames' clock, for the sound of the
+    // input at that sample: sources keep their place in the scene while the
+    // head turns. Poses are given in order of time, in advance of the frames
+    // they apply to; between two the head turns by the shortest way at
+    // constant speed, before the first it holds that one and after the last it
+    // stays. A pose for the last one's sample replaces it. liboar takes the
+    // pose at the end of each block and turns there from the last block's in
+    // steps of 32 samples; turns below 1.0001 degrees accumulate.
+    // reset() discards the poses; without any the head looks along y. A
+    // quaternion that is not finite or not of length 1 (within 0.001), or a
+    // sample before the last one's, returns invalid_head_pose.
+    [[nodiscard]] RenderError add_head_pose(std::int64_t sample, const HeadPose& pose);
     // block_samples - 1, and 255 more with decorrelation.
     [[nodiscard]] std::uint32_t delay_samples() const noexcept;
     // Samples after the last frame: the length of the filters in effect less

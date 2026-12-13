@@ -80,6 +80,7 @@ ooa_status map(RenderError e) {
     case RenderError::invalid_layout:
     case RenderError::invalid_block_length:
     case RenderError::unknown_binaural_filters:
+    case RenderError::invalid_head_pose:
     case RenderError::invalid_screen:
     case RenderError::invalid_sample_rate:
     case RenderError::sample_rate_mismatch:
@@ -726,6 +727,36 @@ ooa_status OOA_CALL renderer_set_binaural_filters(ooa_renderer* r, const char* n
     if (!r || !name) return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_SCENE_BINAURAL
     if (r->binaural) return guarded([&]() { return map(r->binaural->select_filters(name)); });
+#endif
+    return OOA_UNSUPPORTED;
+}
+ooa_status OOA_CALL renderer_add_head_pose(ooa_renderer* r, const ooa_head_pose* pose) noexcept {
+    ooa_head_pose p{};
+    const auto s = input(pose, p, OOA_END_FIELD(ooa_head_pose, z));
+    if (s != OOA_OK) return s;
+    if (!r || p.reserved) return OOA_INVALID_ARGUMENT;
+#ifdef OOA_HAVE_SCENE_BINAURAL
+    if (r->binaural) return guarded([&]() { return map(r->binaural->add_head_pose(p.sample, {p.w, p.x, p.y, p.z})); });
+#endif
+#ifdef OOA_HAVE_IAMF
+    if (r->oar) {
+        // add_head_pose may replace the string backing the previous diagnostic.
+        r->diagnostic = {};
+        const auto status = guarded([&]() -> ooa_status {
+            const auto result = r->oar->add_head_pose(p.sample, {p.w, p.x, p.y, p.z});
+            if (result != OarStatus::ok) {
+                const auto& d = r->oar->diagnostic();
+                r->diagnostic = oar_diagnostic(d, r->epoch, d.message.c_str());
+            }
+            return oar_status(result);
+        });
+        r->diagnostic.status = status;
+        r->diagnostic.stage = OOA_STAGE_OAR_RENDER;
+        r->diagnostic.epoch = r->epoch;
+        r->diagnostic.sample_known = 1;
+        r->diagnostic.sample = p.sample;
+        return status;
+    }
 #endif
     return OOA_UNSUPPORTED;
 }

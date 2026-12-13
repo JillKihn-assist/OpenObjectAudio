@@ -11,6 +11,8 @@ extern "C" {
 #include <cmath>
 #include <limits>
 #include <mutex>
+#include <numbers>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -139,6 +141,8 @@ struct Instance {
     std::uint32_t block;
     oar_t* oar{};
     std::vector<float> bed, lfe, out; // One block, channel after channel.
+    bool started{};                   // A block was rendered.
+    std::uint32_t group{};
     // Route before the direct delay and diffuse FIR, so both histories
     // stay with the filter set that received each source sample.
     std::unique_ptr<EarRenderer> scene;
@@ -159,7 +163,8 @@ struct Instance {
         if (!oar) return false;
         oar_enable_limiter(oar, 0);
         oar_enable_loudness_processor(oar, 0);
-        const int group = oar_add_audio_group(oar);
+        const int id = oar_add_audio_group(oar);
+        group = static_cast<std::uint32_t>(id);
         oar_audio_element_config_t speakers{};
         speakers.type = ck_channel_based;
         speakers.cbc.layout = ck_oar_layout_916;
@@ -171,9 +176,8 @@ struct Instance {
         low.type = ck_object_based;
         low.obc.num_objects = 1;
         low.parameters = speakers.parameters;
-        return group >= 0 &&
-               oar_add_audio_element(oar, static_cast<std::uint32_t>(group), bed_id, &speakers) == ck_oar_ok &&
-               oar_add_audio_element(oar, static_cast<std::uint32_t>(group), lfe_id, &low) == ck_oar_ok &&
+        return id >= 0 && oar_add_audio_element(oar, group, bed_id, &speakers) == ck_oar_ok &&
+               oar_add_audio_element(oar, group, lfe_id, &low) == ck_oar_ok &&
                oar_get_number_of_output_channels(oar) == 2;
     }
 
@@ -189,8 +193,19 @@ struct Instance {
         }
     }
 
+    // The pose the head reaches at the end of the next block.
+    bool turn(const HeadPose& pose) {
+        oar_metadata_t rotation{};
+        rotation.type = ck_metadata_head_rotation;
+        rotation.head_rotation = quaternion_t{static_cast<float>(pose.w), static_cast<float>(pose.x),
+                                              static_cast<float>(pose.y), static_cast<float>(pose.z)};
+        rotation.duration = static_cast<int>(block);
+        return oar_enable_head_tracking(oar, 1) == ck_oar_ok && oar_update_metadata(oar, group, &rotation) == ck_oar_ok;
+    }
+
     // Filters the collected block into `out` and clears it.
     bool render() {
+        started = true;
         oar_metadata_t position{};
         position.type = ck_metadata_object_positions;
         position.object_positions.param_type = ck_param_constant;
@@ -225,6 +240,11 @@ struct SceneBinauralRenderer::Backend {
     std::uint64_t position{};  // Feed samples taken.
     std::uint32_t filled{};    // Of them, in the block being collected.
     Planes ready;              // Rendered samples not yet delivered, per ear.
+    detail::HeadTrajectory head;
+    std::int64_t origin{};     // First input frame's sample, before delay compensation.
+    std::uint32_t delay{};
+    HeadPose reached;          // The head's pose at the end of the last block.
+    std::optional<HeadPose> approach; // Last turn into the identity dead zone.
 
     Backend(const BinauralFilterSet& set, std::uint32_t block_samples) : block(block_samples), selected(&set) {
         ready.resize(2);
@@ -234,6 +254,8 @@ struct SceneBinauralRenderer::Backend {
         instances.clear();
         position = 0;
         filled = 0;
+        reached = {};
+        approach.reset();
     }
     Instance* find(const BinauralFilterSet& set) noexcept {
         for (auto& instance : instances)
@@ -257,8 +279,53 @@ struct SceneBinauralRenderer::Backend {
         return static_cast<std::uint32_t>(end - position);
     }
 
+    std::int64_t media_sample(std::uint64_t offset) const noexcept {
+        if (offset >= delay) return detail::sample_after(origin, offset - delay);
+        const auto before = static_cast<std::int64_t>(delay - offset);
+        return std::max(origin, INT64_MIN + before) - before;
+    }
+
+    // liboar defers sub-degree turns. A newly activated filter must start
+    // at the same effective rotation as the running instances.
+    void advance_pose(std::uint64_t offset) {
+        const auto pose = head.advance(media_sample(offset));
+        const auto dot = pose.w * reached.w + pose.x * reached.x + pose.y * reached.y + pose.z * reached.z;
+        // liboar evaluates its one-degree threshold on float quaternions.
+        // Keep borderline turns deferred on every instance so a double
+        // comparison cannot advance the stored pose ahead of the backend.
+        const auto threshold = std::cos(1.0001 * std::numbers::pi / 360);
+        const bool near_identity = std::abs(pose.w) > threshold;
+        if (std::abs(dot) > threshold || (near_identity && std::abs(reached.w) > threshold)) return;
+        // A rotation near identity can be reached from a larger rotation,
+        // even though a fresh liboar instance would skip it from rest.
+        if (near_identity) approach = reached;
+        else approach.reset();
+        reached = pose;
+    }
+
     // Renders the collected block through every set and queues the sum.
     RenderError render_block() {
+        if (!head.empty()) {
+            // At the start of the stream the head is already in its pose.
+            if (position == block) advance_pose(0);
+            const auto previous = reached;
+            const auto from = approach;
+            advance_pose(position);
+            for (auto& instance : instances) {
+                // A first block takes the pose at its end throughout: a silent
+                // block before it leaves the head where this block starts.
+                if (!instance->started) {
+                    auto bed = instance->bed, lfe = instance->lfe;
+                    std::fill(instance->bed.begin(), instance->bed.end(), 0.0f);
+                    std::fill(instance->lfe.begin(), instance->lfe.end(), 0.0f);
+                    if (from && (!instance->turn(*from) || !instance->render())) return RenderError::backend_failure;
+                    if (!instance->turn(previous) || !instance->render()) return RenderError::backend_failure;
+                    instance->bed = std::move(bed);
+                    instance->lfe = std::move(lfe);
+                }
+                if (!instance->turn(reached)) return RenderError::backend_failure;
+            }
+        }
         for (std::size_t i = 0; i < instances.size(); ++i) {
             if (!instances[i]->render()) return RenderError::backend_failure;
             for (std::size_t ear = 0; ear < 2; ++ear) {
@@ -376,6 +443,10 @@ RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
         if (!ringing.audio) return {ringing.error, {}};
         instance->input = std::move(ringing.audio->planes);
     }
+    if (!rendered_) {
+        backend_->origin = info.start_sample;
+        backend_->delay = scene_delay_;
+    }
     Planes ears;
     if (const auto error = backend_->render(info.sample_count, ears); error != RenderError::none)
         return {error, {}};
@@ -413,6 +484,10 @@ void SceneBinauralRenderer::drain() noexcept {
     backend_->clear();
 }
 
+RenderError SceneBinauralRenderer::add_head_pose(std::int64_t sample, const HeadPose& pose) {
+    return backend_->head.add(sample, pose) ? RenderError::none : RenderError::invalid_head_pose;
+}
+
 RenderResult SceneBinauralRenderer::flush() {
     if (drained_) return {RenderError::drained, {}};
     if (broken_) return {RenderError::backend_failure, {}};
@@ -440,6 +515,7 @@ RenderResult SceneBinauralRenderer::flush() {
 void SceneBinauralRenderer::reset(std::uint64_t new_epoch) noexcept {
     epoch_ = new_epoch;
     backend_->clear(); // The next frame builds a new instance.
+    backend_->head.clear();
     next_sample_ = 0;
     rendered_ = drained_ = broken_ = false;
 }

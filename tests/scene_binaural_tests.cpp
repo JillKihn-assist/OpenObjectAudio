@@ -588,6 +588,223 @@ void filter_switching() {
     CHECK(render(*r, source, 3000) == render(*binaural(256, {}, "oar-reverberant"), source, 3000));
 }
 
+HeadPose times(const HeadPose& p, const HeadPose& q) {
+    return {p.w * q.w - p.x * q.x - p.y * q.y - p.z * q.z, p.w * q.x + p.x * q.w + p.y * q.z - p.z * q.y,
+            p.w * q.y - p.x * q.z + p.y * q.w + p.z * q.x, p.w * q.z + p.x * q.y - p.y * q.x + p.z * q.w};
+}
+// Degrees to the left, then up, then towards the right shoulder.
+HeadPose pose(double yaw, double pitch = 0, double roll = 0) {
+    const auto half = [](double degrees) { return degrees * std::numbers::pi / 360; };
+    return times(times({std::cos(half(yaw)), 0, 0, std::sin(half(yaw))}, {std::cos(half(pitch)), std::sin(half(pitch)), 0, 0}),
+                 {std::cos(half(roll)), 0, std::sin(half(roll)), 0});
+}
+
+// With the head turned, a loudspeaker sounds as the one in its direction from
+// the head does with the head straight.
+void still_head() {
+    using R = SpeakerRole;
+    const auto signal = noise(1920, 37);
+    const auto turned = [&](R role, const HeadPose& p, std::string_view filters = default_binaural_filter_set) {
+        auto r = binaural(256, {}, filters);
+        CHECK(r->add_head_pose(0, p) == RenderError::none);
+        return render(*r, bed(signal, role), 1920, {700, 37, 1000});
+    };
+    const auto expect = [&](const Ears& ears, R role, std::string_view filters = default_binaural_filter_set) {
+        const auto straight = render(*binaural(256, {}, filters), bed(signal, role), 1920);
+        for (std::size_t e = 0; e < 2; ++e) CHECK(largest_difference(ears[e], straight[e]) <= 2e-6 * peak(straight[0]));
+    };
+    // A turn to the left moves the front to the right.
+    expect(turned(R::centre, pose(90)), R::side_right);
+    expect(turned(R::centre, pose(-30)), R::front_left);
+    expect(turned(R::front_left, pose(30)), R::centre);
+    expect(turned(R::rear_right, pose(-135), "oar-direct"), R::centre, "oar-direct");
+    // Looking up at a top loudspeaker; a tilt to the right points the left ear
+    // at the upper left.
+    expect(turned(R::top_front_left, pose(45, 45)), R::centre);
+    expect(turned(R::top_side_left, pose(0, 0, 45)), R::side_left);
+    expect(turned(R::top_side_right, pose(0, 0, -45)), R::side_right);
+    // The LFE is world-locked too: at its side it is louder there.
+    CHECK(level_difference(turned(R::lfe, pose(90))) < -1);
+
+    auto r = binaural();
+    const double infinite = std::numeric_limits<double>::infinity(), undefined = std::numeric_limits<double>::quiet_NaN();
+    for (const auto& bad : {HeadPose{0, 0, 0, 0}, {1, 0.1, 0, 0}, {infinite, 0, 0, 0}, {undefined, 0, 0, 0}, {1e200, 1e200, 0, 0}})
+        CHECK(r->add_head_pose(0, bad) == RenderError::invalid_head_pose);
+    CHECK(r->add_head_pose(10, pose(20)) == RenderError::none);
+    CHECK(r->add_head_pose(9, pose(20)) == RenderError::invalid_head_pose);
+    CHECK(r->add_head_pose(10, pose(90)) == RenderError::none); // In place of the first.
+    CHECK(render(*r, bed(signal, R::centre), 1920, {700, 37, 1000}) == turned(R::centre, pose(90)));
+    r->reset(epoch); // Discards the poses.
+    CHECK(render(*r, bed(signal, R::centre), 1920) == render(*binaural(), bed(signal, R::centre), 1920));
+}
+
+// A moving head: each 32 samples as with a still head in the pose the path
+// has at their end.
+void moving_head() {
+    constexpr std::uint32_t total = 3072, step = 32;
+    const auto signal = noise(total, 41);
+    const auto last = times(pose(110), pose(0, 40));
+    const auto move = [&](SceneBinauralRenderer& r, std::int64_t offset = 0) {
+        CHECK(r.add_head_pose(offset, pose(20)) == RenderError::none);
+        CHECK(r.add_head_pose(offset + 1024, pose(110)) == RenderError::none);
+        CHECK(r.add_head_pose(offset + 2048, last) == RenderError::none);
+    };
+    const auto path = [&](double sample) {
+        if (sample <= 1024) return pose(20 + 90 * sample / 1024);
+        return times(pose(110), pose(0, 40 * std::min(1.0, (sample - 1024) / 1024)));
+    };
+    const auto masked = [&](std::uint32_t begin, std::uint32_t end) {
+        std::vector<float> out(total);
+        std::copy(signal.begin() + begin, signal.begin() + end, out.begin() + begin);
+        return object(std::move(out), -35, 15);
+    };
+    auto r = binaural(256, {}, "oar-direct");
+    move(*r);
+    const auto source = object(signal, -35, 15);
+    const auto ears = render(*r, source, total, {700, 37, 1000});
+    Ears expected(2, std::vector<float>(ears[0].size()));
+    for (std::uint32_t at = 0; at < total; at += step) {
+        auto still = binaural(256, {}, "oar-direct");
+        CHECK(still->add_head_pose(0, path(at + step)) == RenderError::none);
+        const auto part = render(*still, masked(at, at + step), total);
+        for (std::size_t e = 0; e < 2; ++e)
+            for (std::size_t n = 0; n < part[e].size(); ++n) expected[e][n] += part[e][n];
+    }
+    double worst = 0;
+    for (std::size_t e = 0; e < 2; ++e) worst = std::max(worst, largest_difference(ears[e], expected[e]) / peak(expected[e]));
+    std::cout << "moving head against still heads for every 32 samples: " << worst << " of the peak\n";
+    CHECK(worst <= 1e-5);
+    CHECK(largest_difference(ears[0], render(*binaural(256, {}, "oar-direct"), source, total)[0]) > 0.1 * peak(ears[0]));
+
+    // Poses follow the frames' clock: the same from another start, under any
+    // division into frames, and with the decorrelators' delay.
+    for (const auto& lengths : {std::vector<std::uint32_t>{3072}, {1}, {255, 1, 600}}) {
+        auto again = binaural(256, {}, "oar-direct");
+        move(*again);
+        CHECK(render(*again, source, total, lengths) == ears);
+    }
+    {
+        const Scene later = [&](std::int64_t start, std::uint32_t count) {
+            auto data = source(start - 100000, count);
+            data.info.start_sample = start;
+            return data;
+        };
+        auto again = binaural(256, {}, "oar-direct");
+        move(*again, 100000);
+        CHECK(render(*again, later, total, {1024}, 100000) == ears);
+    }
+    {
+        auto delayed = std::vector<float>(255);
+        delayed.insert(delayed.end(), signal.begin(), signal.end());
+        auto plain = binaural(256, {}, "oar-direct"), decorrelating = binaural(256, {.decorrelate = true}, "oar-direct");
+        move(*plain, 255);
+        move(*decorrelating);
+        const auto a = render(*plain, object(delayed, -35, 15), total + 255);
+        const auto b = render(*decorrelating, source, total);
+        for (std::size_t e = 0; e < 2; ++e) {
+            const auto shared = std::min(a[e].size(), b[e].size());
+            CHECK(largest_difference(std::span(a[e]).first(shared), std::span(b[e]).first(shared)) <= 1e-6 * peak(a[e]));
+        }
+    }
+    // Compare a deferred small turn and a large turn ending less than
+    // one degree from the initial orientation, including a new instance.
+    for (const auto [middle, last] : {std::pair{30.75, 31.5}, {0.75, 2.25}, {0.75, -0.75},
+                                      {31.0000005, 31.0000005}, {31.001, 31.001}}) {
+        auto switched = binaural(256, {}, "oar-ambient"), fixed = binaural(256, {}, "oar-direct");
+        for (auto* r : {switched.get(), fixed.get()}) {
+            CHECK(r->add_head_pose(0, pose(30)) == RenderError::none);
+            CHECK(r->add_head_pose(256, pose(middle)) == RenderError::none);
+            CHECK(r->add_head_pose(512, pose(last)) == RenderError::none);
+        }
+        const auto later = masked(256, total);
+        Ears got;
+        append(got, switched->process(*frame(later(0, 256))));
+        CHECK(switched->select_filters("oar-direct") == RenderError::none);
+        append(got, switched->process(*frame(later(256, total - 256))));
+        append(got, switched->flush());
+        const auto expected = render(*fixed, later, total);
+        for (unsigned e = 0; e < 2; ++e)
+            CHECK(largest_difference(std::span(got[e]).first(expected[e].size()), expected[e]) < 1e-6);
+    }
+    {
+        auto early = binaural(256, {.decorrelate = true}, "oar-direct");
+        auto ordinary = binaural(256, {.decorrelate = true}, "oar-direct");
+        move(*early, INT64_MIN);
+        move(*ordinary);
+        const auto centre = bed(signal, SpeakerRole::centre);
+        const Scene shifted = [&](std::int64_t start, std::uint32_t count) {
+            auto data = centre(start - INT64_MIN, count);
+            data.info.start_sample = start;
+            return data;
+        };
+        CHECK(render(*early, shifted, total, {1024}, INT64_MIN) == render(*ordinary, centre, total));
+    }
+    // A filter set selected on the way starts in the pose of the moment.
+    {
+        auto switched = binaural(256, {}, "oar-direct"), before = binaural(256, {}, "oar-direct"),
+             after = binaural(256, {}, "oar-reverberant");
+        for (auto* each : {&switched, &before, &after}) move(**each);
+        Ears all;
+        append(all, switched->process(*frame(source(0, 1300))));
+        CHECK(switched->select_filters("oar-reverberant") == RenderError::none);
+        append(all, switched->process(*frame(source(1300, total - 1300))));
+        append(all, switched->flush());
+        const auto a = render(*before, masked(0, 1300), total), b = render(*after, masked(1300, total), total);
+        for (std::size_t e = 0; e < 2; ++e) {
+            CHECK(all[e].size() == b[e].size());
+            auto sum = b[e];
+            for (std::size_t n = 0; n < a[e].size(); ++n) sum[n] += a[e][n];
+            CHECK(largest_difference(all[e], sum) <= 1e-5 * peak(sum));
+        }
+    }
+}
+
+// The strongest component above 3 kHz of 4096 samples, Hann-windowed, in dB
+// below a full tone of the given amplitude.
+double spurious(std::span<const float> x, double amplitude) {
+    constexpr std::size_t n = 4096;
+    CHECK(x.size() >= n);
+    std::vector<double> windowed(n);
+    for (std::size_t i = 0; i < n; ++i) windowed[i] = x[i] * (0.5 - 0.5 * std::cos(2 * std::numbers::pi * double(i) / n));
+    double largest = 0;
+    for (std::size_t bin = 3000 * n / rate; bin < n / 2; ++bin) {
+        const double step = 2 * std::numbers::pi * double(bin) / n, turn = 2 * std::cos(step);
+        double s1 = 0, s2 = 0; // Goertzel.
+        for (const double v : windowed) {
+            const double s0 = v + turn * s1 - s2;
+            s2 = s1, s1 = s0;
+        }
+        largest = std::max(largest, std::sqrt(std::max(0.0, s1 * s1 + s2 * s2 - turn * s1 * s2)));
+    }
+    return 20 * std::log10(largest / (amplitude * n / 4));
+}
+
+// A 500 Hz tone stays a tone while the head turns: steady, at 180 degrees in a
+// second, and when a late pose moves the image by 60 degrees within a block.
+void turning_is_smooth() {
+    std::vector<float> tone(48000);
+    for (std::size_t n = 0; n < tone.size(); ++n)
+        tone[n] = static_cast<float>(0.5 * std::sin(2 * std::numbers::pi * 500 * double(n) / rate));
+    enum Motion { still, turning, late };
+    std::array<double, 3> worst{-300, -300, -300};
+    for (const auto motion : {still, turning, late}) {
+        auto r = binaural();
+        if (motion == turning)
+            for (const int quarter : {-1, 0, 1}) CHECK(r->add_head_pose(24000 * (quarter + 1), pose(90 * quarter)) == RenderError::none);
+        Ears out;
+        for (std::uint32_t at = 0; at < tone.size(); at += 480) {
+            if (motion == late && at == 24000) CHECK(r->add_head_pose(at, pose(60)) == RenderError::none);
+            append(out, r->process(*frame(object(tone, 0)(at, 480))));
+        }
+        for (const auto& ear : out)
+            for (std::size_t at = 12000; at + 4096 <= ear.size(); at += 2048)
+                worst[motion] = std::max(worst[motion], spurious(std::span(ear).subspan(at), peak(std::span(ear).subspan(at, 4096))));
+    }
+    std::cout << "strongest component above 3 kHz of a 500 Hz tone (dB): head still " << worst[still] << ", turning "
+              << worst[turning] << ", late pose " << worst[late] << '\n';
+    CHECK(worst[still] < -100 && worst[turning] < -55 && worst[late] < -45);
+}
+
 // Codec-invalid samples are silent before the filters spread them.
 void codec_trim() {
     const auto signal = noise(1024, 9);
@@ -644,6 +861,9 @@ int main() {
         frame_division();
         lifecycle();
         filter_switching();
+        still_head();
+        moving_head();
+        turning_is_smooth();
         codec_trim();
         other_elements();
     } catch (const std::exception& e) {

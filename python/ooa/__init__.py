@@ -174,7 +174,7 @@ TABLE = [
     ("iamf_mp4_open", None, 5), ("iamf_mp4_release", None, 5), ("iamf_mp4_info", None, 5),
     ("iamf_mp4_track", None, 5), ("iamf_mp4_sample", None, 5), ("iamf_mp4_edit", None, 5),
     ("iamf_mp4_locate", None, 5), ("adm_complementary_group", (I32, P, U64, P), 5),
-    ("binaural_filters", None, 5), ("renderer_set_binaural_filters", None, 5)]
+    ("binaural_filters", None, 5), ("renderer_set_binaural_filters", None, 5), ("renderer_add_head_pose", None, 5)]
 
 
 class Table(C.Structure):

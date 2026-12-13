@@ -429,6 +429,22 @@ static void test_binaural(frame_list list, frame_list masked) {
     ooa_renderer* masked_renderer = create_renderer(OOA_BINAURAL, masked.frames[0], &masked_info);
     CHECK(masked_info.tail_samples == info.tail_samples);
     read_binaural(masked_renderer, masked, info.tail_samples, padded, 0);
+    /* Looking at the first two units, 90 degrees to the left of them, puts
+       them on the right; a reset looks ahead again. */
+    CHECK(api.renderer_reset(renderer, frame_info(list.frames[0]).epoch) == OOA_OK);
+    const ooa_head_pose turned = {sizeof(turned), 0, frame_info(list.frames[0]).start_sample, 0, 0, 0, 1};
+    CHECK(api.renderer_add_head_pose(renderer, &turned) == OOA_OK);
+    read_binaural(renderer, list, info.tail_samples, retried, 0);
+    CHECK(energy(retried + trim_start, 2 * block - trim_start) <
+          energy(retried + size + trim_start, 2 * block - trim_start));
+    CHECK(api.renderer_reset(renderer, frame_info(list.frames[0]).epoch) == OOA_OK);
+    read_binaural(renderer, list, info.tail_samples, retried, 0);
+    for (unsigned i = 0; i < 2 * size; ++i) CHECK(retried[i] == uninterrupted[i]);
+    ooa_oar_info stereo_info = INIT(ooa_oar_info);
+    ooa_renderer* stereo = create_renderer(OOA_STEREO, list.frames[0], &stereo_info);
+    CHECK(api.renderer_add_head_pose(stereo, &turned) == OOA_UNSUPPORTED);
+    api.renderer_destroy(stereo);
+
     const unsigned valid_end_with_tail = list.count * block - trim_end + info.tail_samples;
     for (unsigned c = 0; c < 2; ++c) {
         const unsigned base = c * size;
@@ -483,6 +499,13 @@ static void test_seek(frame_list seek) {
     const ooa_audio_buffer output = {sizeof(output), speakers, block, planes, NULL};
     const uint64_t epoch = frame_info(start).epoch;
     reject_partial_gain(renderer, refused, &output);
+    const ooa_head_pose pose = {sizeof(pose), 0, 123, 1, 0, 0, 0};
+    CHECK(api.renderer_add_head_pose(renderer, &pose) == OOA_UNSUPPORTED);
+    ooa_diagnostic pose_error = INIT(ooa_diagnostic);
+    CHECK(api.renderer_diagnostic(renderer, &pose_error) == OOA_OK);
+    CHECK(pose_error.status == OOA_UNSUPPORTED && pose_error.stage == OOA_STAGE_OAR_RENDER &&
+          !pose_error.element_known && pose_error.sample_known && pose_error.sample == pose.sample &&
+          pose_error.message && strstr(pose_error.message, "binaural"));
     render_block(renderer, start, &output);
     check_renderer_recovered(renderer);
     check_speaker_pcm(pcm, units - 1, 0);

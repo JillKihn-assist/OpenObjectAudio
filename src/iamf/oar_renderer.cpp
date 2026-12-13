@@ -2,6 +2,7 @@
 #include "ooa/oar_renderer.hpp"
 
 #include "../iamf_curve.hpp"
+#include "../renderers/head_trajectory.hpp"
 
 extern "C" {
 #include <oar.h>
@@ -146,6 +147,8 @@ struct OarRenderer::State {
     bool drained{}, broken{};
     OarDiagnostic diagnostic;
     std::vector<float> input, output;
+    detail::HeadTrajectory head;
+    std::int64_t next_sample{}; // After the last block, on the frames' clock.
 
     ~State() { destroy(); }
     void destroy() {
@@ -369,6 +372,19 @@ struct OarRenderer::State {
 
     OarStatus render_block(std::vector<std::vector<float>>& planes) {
         const auto n = config.block_samples;
+        next_sample = detail::sample_after(next_sample, n);
+        if (!head.empty()) {
+            const auto pose = head.advance(next_sample);
+            oar_metadata_t m{};
+            m.type = ck_metadata_head_rotation;
+            m.head_rotation = quaternion_t{static_cast<float>(pose.w), static_cast<float>(pose.x),
+                                           static_cast<float>(pose.y), static_cast<float>(pose.z)};
+            m.duration = static_cast<int>(n);
+            int r = oar_enable_head_tracking(oar, 1);
+            for (const auto& [sub_mix, group] : groups)
+                if (r == ck_oar_ok) r = oar_update_metadata(oar, static_cast<std::uint32_t>(group), &m);
+            if (r != ck_oar_ok) return fail_backend("head rotation", r);
+        }
         output.assign(std::size_t(n) * channels.size(), 0.0f);
         oar_audio_block_t out{output.data(), static_cast<std::uint32_t>(channels.size()), n};
         const int r = oar_render(oar, &out);
@@ -544,6 +560,7 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
             const int r = oar_update_metadata(s.oar, static_cast<std::uint32_t>(group), &m);
             if (r != ck_oar_ok) return s.fail_backend("output mix gain", r);
         }
+    s.next_sample = first;
     return s.render_block(output);
 }
 
@@ -568,6 +585,18 @@ OarStatus OarRenderer::drain(std::vector<std::vector<float>>& output) {
     return OarStatus::ok;
 }
 
-OarStatus OarRenderer::reset() { return state_->build(); }
+OarStatus OarRenderer::add_head_pose(std::int64_t sample, const HeadPose& pose) {
+    if (const auto status = state_->usable(); status != OarStatus::ok) return status;
+    if (state_->config.target != OarTarget::binaural)
+        return state_->fail(OarStatus::unsupported, "head poses need a binaural target");
+    if (!state_->head.add(sample, pose))
+        return state_->fail(OarStatus::invalid_argument, "head pose is not a unit quaternion or precedes the last one");
+    return OarStatus::ok;
+}
+
+OarStatus OarRenderer::reset() {
+    state_->head.clear();
+    return state_->build();
+}
 
 } // namespace ooa

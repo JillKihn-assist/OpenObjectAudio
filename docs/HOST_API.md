@@ -139,6 +139,8 @@ ABI 1.5 在 `ooa_render_config` 末尾为场景 profile 追加去相关与实际
 
 双耳滤波器按名称选择（ABI 1.5）。`binaural_filters(index, &view)` 从 0 起列出库中的各套数据：名称、说明、来源提交、SHA-256、采样率、长度、最高阶与对应的 IAMF 代码，`count` 为总数；没有 liboar 的库返回 `OOA_UNSUPPORTED`。`ooa_render_config.binaural_filters` 为 NULL 时场景渲染器使用 `oar-ambient`，`ooa_oar_config.binaural_filters` 为 NULL 时每个 IAMF 元素使用码流给出的配置，给出名称时全部改用该套。未知名称或用于扬声器目标时返回 `OOA_INVALID_ARGUMENT`。场景双耳渲染器可在两帧之间调用 `renderer_set_binaural_filters` 换用另一套：之后的帧经过新的一套，之前的声音在原来的一套中衰减完，`renderer_drain` 报告的尾部包含两者；选择在 reset 之后保留。数据的来源与映射见[双耳数据](formats/iamf-oar.md#双耳数据)。
 
+头部姿态（ABI 1.5）：`renderer_add_head_pose(renderer, &pose)` 向双耳渲染器（场景 profile 或 `oar_create` 创建的）加入一个 `ooa_head_pose`：`sample` 为帧时钟上的样本，`w`、`x`、`y`、`z` 为头部坐标到场景坐标的单位四元数。宿主读取传感器，按时间顺序在送入相应的帧之前给出姿态：实时宿主可在每帧之前以该帧末尾的样本给出预测姿态，离线渲染可一次给出整条轨迹。相邻姿态之间匀速转动，最后一个之后保持。四元数长度不为 1、时间早于上一个姿态或保留字段非零时返回 `OOA_INVALID_ARGUMENT`，扬声器渲染器返回 `OOA_UNSUPPORTED`，`renderer_reset` 丢弃全部姿态。坐标、插值与更新粒度见[头部姿态](rendering.md#头部姿态)。
+
 `ooa_render_config` 尾部的 `native_profile_known` 和 `native_profile` 选择原生算法。known 为零或使用 1.0 的结构前缀时采用 S420/S448 v2（ID 1）；显式 ID 2 选择 OOA room v1，ID 3 选择 [OOA ISF reference v1](rendering-isf-reference.md)。`ooa_render_result` 的对应字段报告实际实例。scene renderer 接收通用场景参数，原生选择用于 OAMD renderer。
 
 能力查询以 `OOA_CAP_OAMD_RENDER` 和相同选择字段核对支持。known 为真时，返回的 supported 描述请求的 ID；历史 ID 0 及未知 ID 返回不支持。算法支持、输入语义准入和具体目标渲染分别检查。1.0 的函数表及输出结构前缀继续工作；需要显式选择的宿主请求 ABI 1.1。LP64 的旧配置尾部填充保留为兼容空间。

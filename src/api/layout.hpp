@@ -259,7 +259,8 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(iamf_mp4_locate),
     OOA_FIELD_END(adm_complementary_group),
     OOA_FIELD_END(binaural_filters),
-    OOA_FIELD_END(renderer_set_binaural_filters))
+    OOA_FIELD_END(renderer_set_binaural_filters),
+    OOA_FIELD_END(renderer_add_head_pose))
 OOA_LAYOUT(ooa_probe_input,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(bytes), OOA_FIELD_END(byte_count),
     OOA_FIELD_END(at_end), OOA_FIELD_END(reserved))
@@ -298,6 +299,9 @@ OOA_LAYOUT(ooa_binaural_filters_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(name),
     OOA_FIELD_END(description), OOA_FIELD_END(source), OOA_FIELD_END(sha256), OOA_FIELD_END(sample_rate),
     OOA_FIELD_END(length), OOA_FIELD_END(ambisonic_order), OOA_FIELD_END(iamf_profile), OOA_FIELD_END(count))
+OOA_LAYOUT(ooa_head_pose,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(reserved), OOA_FIELD_END(sample), OOA_FIELD_END(w), OOA_FIELD_END(x),
+    OOA_FIELD_END(y), OOA_FIELD_END(z))
 OOA_LAYOUT(ooa_oar_info,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(channel_count), OOA_FIELD_END(delay_samples), OOA_FIELD_END(tail_samples),

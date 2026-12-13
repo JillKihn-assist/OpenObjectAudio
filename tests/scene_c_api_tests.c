@@ -1631,6 +1631,44 @@ static void test_binaural(void) {
         CHECK(result.required_frames == (pass == 0 ? tail - 500 : 255 + 255));
         CHECK(api.renderer_reset(renderer, 4) == OOA_OK);
     }
+    /* The head turned to the object on the left: as loud in both ears. */
+    for (int pass = 0; pass < 2; ++pass) {
+        ooa_head_pose pose = {sizeof(pose), 0, 0, sqrt(0.5), 0, 0, sqrt(0.5)};
+        if (pass == 0) {
+            CHECK(api.renderer_add_head_pose(renderer, NULL) == OOA_INVALID_ARGUMENT);
+            CHECK(api.renderer_add_head_pose(NULL, &pose) == OOA_INVALID_ARGUMENT);
+            CHECK(api.renderer_add_head_pose(renderer, &pose) == OOA_OK);
+            pose.sample = -1;
+            CHECK(api.renderer_add_head_pose(renderer, &pose) == OOA_INVALID_ARGUMENT);
+            pose.sample = 1;
+            pose.reserved = 1;
+            CHECK(api.renderer_add_head_pose(renderer, &pose) == OOA_INVALID_ARGUMENT);
+            pose.reserved = 0;
+            pose.w = 2;
+            CHECK(api.renderer_add_head_pose(renderer, &pose) == OOA_INVALID_ARGUMENT);
+            pose.struct_size = (uint32_t)offsetof(ooa_head_pose, z);
+            CHECK(api.renderer_add_head_pose(renderer, &pose) == OOA_ABI_MISMATCH);
+        } /* renderer_reset discarded the pose in the second pass. */
+        ooa_plane_desc plane = {sizeof(plane), ids[0], signal, 1};
+        ooa_frame_desc desc = INIT(ooa_frame_desc);
+        desc.epoch = 4;
+        desc.sample_rate = 48000;
+        desc.sample_count = total;
+        desc.planes = (ooa_array){&plane, 1, sizeof(plane)};
+        desc.elements = (ooa_array){&element, 1, sizeof(element)};
+        ooa_frame* frame = NULL;
+        CHECK(api.frame_create(&desc, &frame) == OOA_OK);
+        float* planes[2] = {out, out + total};
+        const ooa_audio_buffer buffer = {sizeof(buffer), 2, total, planes, NULL};
+        ooa_render_result result = INIT(ooa_render_result);
+        CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK);
+        api.frame_release(frame);
+        double energy[2] = {0, 0};
+        for (int c = 0; c < 2; ++c)
+            for (int n = 0; n < total; ++n) energy[c] += (double)planes[c][n] * planes[c][n];
+        CHECK(pass == 0 ? fabs(energy[0] / energy[1] - 1) < 0.1 : energy[0] > 4 * energy[1]);
+        CHECK(api.renderer_reset(renderer, 4) == OOA_OK);
+    }
     free(out);
     free(signal);
     api.renderer_destroy(renderer);
@@ -1639,6 +1677,8 @@ static void test_binaural(void) {
     config.binaural_block_samples = 0;
     CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
     CHECK(api.renderer_set_binaural_filters(renderer, "oar-direct") == OOA_UNSUPPORTED);
+    const ooa_head_pose straight = {sizeof(straight), 0, 0, 1, 0, 0, 0};
+    CHECK(api.renderer_add_head_pose(renderer, &straight) == OOA_UNSUPPORTED);
     api.renderer_destroy(renderer);
 }
 

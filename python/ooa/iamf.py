@@ -16,7 +16,7 @@ from typing import Iterable, Iterator, Optional, Tuple
 
 from . import (END, F64, I32, I64, NEED_INPUT, NEED_OUTPUT, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64,
                ClosedError, DiagnosticStruct, Error, Range, SpeakerStruct, Speaker, sized, speaker, unsigned)
-from .render import RenderedBlock, render_call
+from .render import RenderedBlock, add_head_pose, render_call
 from .scene import NativeFrame, SceneFrame
 
 ELEMENT_TYPES = ["channel", "scene", "object"]
@@ -470,6 +470,12 @@ class OarRenderer:
         if _call(self.library, "renderer_diagnostic", self._handle, C.addressof(d)) == OK:
             diagnostic = diagnostic_dict(d)
         raise Error(operation, status, diagnostic)
+
+    def add_head_pose(self, sample: int, pose) -> None:
+        """Adds the listener's head pose at a sample of the frames' clock to a renderer for
+        binaural, as ooa.render.Renderer.add_head_pose. Head-locked elements and those
+        rendered as stereo turn with the head."""
+        add_head_pose(self, sample, pose)
 
     def process(self, frame: IamfFrame) -> RenderedBlock:
         capacity, handle = frame.info().sample_count, frame.handle()
