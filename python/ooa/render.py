@@ -47,7 +47,13 @@ class RenderConfig(C.Structure):
                 ("cold_start_first_target", U32), ("reserved_v1_padding", U32), ("native_profile_known", U32),
                 ("native_profile", U32), ("adm_screen_mode", U32), ("adm_screen_reserved", U32),
                 ("adm_screen", C.POINTER(ScreenStruct)), ("decorrelation", U32), ("decorrelation_reserved", U32),
-                ("binaural_block_samples", U32), ("binaural_reserved", U32)]
+                ("binaural_block_samples", U32), ("binaural_reserved", U32), ("binaural_filters", C.c_char_p)]
+
+
+class BinauralFiltersView(C.Structure):
+    _fields_ = OUT_HEADER + [("name", C.c_char_p), ("description", C.c_char_p), ("source", C.c_char_p),
+                             ("sha256", C.c_char_p), ("sample_rate", U32), ("length", U32), ("ambisonic_order", U32),
+                             ("iamf_profile", U32), ("count", U32)]
 
 
 class SpeakerView(C.Structure):
@@ -95,7 +101,8 @@ class FrameDesc(C.Structure):
 SIGNATURES = {
     "frame_create": (I32, P, P), "renderer_create": (I32, P, P), "renderer_destroy": (None, P),
     "renderer_process": (I32, P, P, P, P), "renderer_drain_audio": (I32, P, P, P), "renderer_drain": (I32, P, P),
-    "renderer_reset": (I32, P, U64), "renderer_diagnostic": (I32, P, P), "renderer_speaker": (I32, P, U32, P)}
+    "renderer_reset": (I32, P, U64), "renderer_diagnostic": (I32, P, P), "renderer_speaker": (I32, P, U32, P),
+    "binaural_filters": (I32, U32, P), "renderer_set_binaural_filters": (I32, P, C.c_char_p)}
 
 
 def _call(library, name: str, *args) -> int:
@@ -109,6 +116,41 @@ def _diagnostic(d: DiagnosticStruct) -> dict:
             "byte": known(d.byte_known, d.source_byte_offset), "sample": known(d.sample_known, d.sample),
             "element": known(d.element_known, d.element_index),
             "message": d.message.decode(errors="replace") if d.message else None}
+
+
+@dataclass(frozen=True)
+class BinauralFilterSet:
+    """A named set of binaural impulse responses: length samples at sample_rate for
+    each ear, Ambisonic order up to ambisonic_order and AmbiX component. sha256
+    is over the set's files, source the pinned project and revision."""
+    name: str
+    description: str
+    source: str
+    sha256: str
+    sample_rate: int
+    length: int
+    ambisonic_order: int
+    iamf_profile: int
+
+
+def binaural_filters(library) -> Tuple[BinauralFilterSet, ...]:
+    library.require("oar_render")
+    sets = []
+    while True:
+        view = sized(BinauralFiltersView)
+        try:
+            status = _call(library, "binaural_filters", len(sets), C.addressof(view))
+        except Error as error:
+            if error.status == -10:  # The initial binaural renderer predates the filter catalogue.
+                return ()
+            raise
+        if status != OK:
+            raise Error("binaural_filters", status)
+        sets.append(BinauralFilterSet(view.name.decode(), view.description.decode(), view.source.decode(),
+                                      view.sha256.decode(), view.sample_rate, view.length, view.ambisonic_order,
+                                      view.iamf_profile))
+        if len(sets) >= view.count:
+            return tuple(sets)
 
 
 @dataclass(frozen=True)
@@ -331,6 +373,15 @@ def _object_params(endpoint, keep: list) -> Optional[ObjectParamsStruct]:
     return params
 
 
+def filter_set(sets, name: str) -> BinauralFilterSet:
+    if not sets:
+        raise Error("binaural_filters", -10)
+    for entry in sets:
+        if name == entry.name:
+            return entry
+    raise ValueError(f"binaural filters must be one of {', '.join(s.name for s in sets)}")
+
+
 class Renderer:
     """A scene renderer (profile "scene", libear) or the native OAMD renderer
     (profile "oamd", optionally with a native_profile name) for one layout.
@@ -348,13 +399,15 @@ class Renderer:
     the right ear through liboar's binaural renderer (feature scene_binaural);
     speakers is empty. It filters blocks of binaural_block_samples (32 to
     16384, default 256), which adds that less one to delay_samples, and
-    drain() returns the filters' tail.
+    drain() returns the filters' tail. binaural_filters names the filter set
+    (Library.binaural_filters(), default "oar-ambient"); select_filters()
+    takes another for the frames that follow.
     """
 
     def __init__(self, library, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: Optional[str] = None, cold_start_first_target: bool = False,
                  screen: Union[str, PolarScreen, CartesianScreen, None] = "default", decorrelate: bool = False,
-                 binaural_block_samples: Optional[int] = None):
+                 binaural_block_samples: Optional[int] = None, binaural_filters: Optional[str] = None):
         if layout not in LAYOUTS:
             raise ValueError(f"layout must be one of {', '.join(LAYOUTS)}")
         if profile not in PROFILES:
@@ -368,8 +421,8 @@ class Renderer:
         binaural = layout == "binaural"
         if binaural and profile != "scene":
             raise ValueError("layout binaural needs profile scene")
-        if binaural_block_samples is not None and not binaural:
-            raise ValueError("binaural_block_samples needs layout binaural")
+        if (binaural_block_samples is not None or binaural_filters is not None) and not binaural:
+            raise ValueError("binaural_block_samples and binaural_filters need layout binaural")
         block = 256 if binaural_block_samples is None else unsigned("binaural_block_samples", binaural_block_samples, 32)
         if binaural and not 32 <= block <= 16384:
             raise ValueError("binaural_block_samples must be 32 to 16384")
@@ -393,11 +446,17 @@ class Renderer:
         config.decorrelation = int(bool(decorrelate))
         # The BS.2127 decorrelators: 512-tap filters, the rest delayed by half their length.
         self.delay_samples, self.tail_samples = (255, 511) if decorrelate else (0, 0)
+        self.filters: Optional[BinauralFilterSet] = None
         if binaural:
-            # 8192-tap filters, behind the collection of whole blocks.
+            # The filters follow the collection of whole blocks.
             config.binaural_block_samples = block
+            sets = library.binaural_filters()
+            if sets or binaural_filters is not None:
+                name = "oar-ambient" if binaural_filters is None else binaural_filters
+                self.filters = filter_set(sets, name)
+                config.binaural_filters = self.filters.name.encode()
             self.delay_samples += block - 1
-            self.tail_samples += 8191 + block - 1
+            self.tail_samples += (self.filters.length if self.filters else 8192) - 1 + block - 1
         status = _call(library, "renderer_create", C.addressof(config), C.byref(self._handle))
         if status != OK:
             raise Error("renderer_create", status)
@@ -439,6 +498,19 @@ class Renderer:
         if self._handle and _call(self.library, "renderer_diagnostic", self._handle, C.addressof(d)) == OK:
             diagnostic = _diagnostic(d)
         raise Error(operation, status, diagnostic)
+
+    def select_filters(self, name: str) -> None:
+        """Takes the named filter set of a binaural renderer for the frames that follow,
+        also after reset(); the sound before rings out through the sets it entered.
+        tail_samples follows the new set; drain() returns more while a longer one rings."""
+        if self.filters is None:
+            raise ValueError("select_filters needs layout binaural")
+        filters = filter_set(self.library.binaural_filters(), name)
+        status = _call(self.library, "renderer_set_binaural_filters", self._live(), filters.name.encode())
+        if status != OK:
+            raise Error("renderer_set_binaural_filters", status)
+        self.tail_samples += filters.length - self.filters.length
+        self.filters = filters
 
     def process(self, frame: Union[NativeFrame, SceneFrame]) -> RenderedBlock:
         """Renders one whole frame into Python-owned planes."""

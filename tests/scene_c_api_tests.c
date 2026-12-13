@@ -1500,6 +1500,10 @@ static void test_binaural(void) {
     ooa_renderer* renderer = NULL;
     if (!supported(OOA_CAP_SCENE_BINAURAL)) {
         CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
+        if (!supported(OOA_CAP_OAR_RENDER)) {
+            ooa_binaural_filters_view none = INIT(ooa_binaural_filters_view);
+            CHECK(api.binaural_filters(0, &none) == OOA_UNSUPPORTED);
+        }
         return;
     }
     /* Refused configurations. */
@@ -1517,7 +1521,14 @@ static void test_binaural(void) {
     config.binaural_block_samples = 256;
     config.layout = OOA_STEREO;
     CHECK(api.renderer_create(&config, &renderer) == OOA_INVALID_ARGUMENT && !renderer);
+    config.binaural_block_samples = 0;
+    config.binaural_filters = "oar-direct";
+    CHECK(api.renderer_create(&config, &renderer) == OOA_INVALID_ARGUMENT && !renderer);
     config.layout = OOA_BINAURAL;
+    config.binaural_filters = "direct";
+    CHECK(api.renderer_create(&config, &renderer) == OOA_INVALID_ARGUMENT && !renderer);
+    config.binaural_filters = NULL;
+    config.binaural_block_samples = 256;
     config.profile = OOA_OAMD_PROFILE;
     CHECK(api.renderer_create(&config, &renderer) != OOA_OK && !renderer);
     config.profile = OOA_SCENE_PROFILE;
@@ -1593,8 +1604,41 @@ static void test_binaural(void) {
         CHECK(energy[1] > 0 && energy[0] > 4 * energy[1]);
         CHECK(api.renderer_reset(renderer, 4) == OOA_OK);
     }
+    /* Another filter set between two frames: the tail covers the longer set
+       that still rings, and after a reset only the one in effect. */
+    CHECK(api.renderer_set_binaural_filters(renderer, NULL) == OOA_INVALID_ARGUMENT &&
+          api.renderer_set_binaural_filters(renderer, "unknown") == OOA_INVALID_ARGUMENT);
+    for (int pass = 0; pass < 2; ++pass) {
+        ooa_plane_desc plane = {sizeof(plane), ids[0], signal, 1};
+        ooa_frame_desc desc = INIT(ooa_frame_desc);
+        desc.epoch = 4;
+        desc.sample_rate = 48000;
+        desc.sample_count = 500;
+        desc.planes = (ooa_array){&plane, 1, sizeof(plane)};
+        desc.elements = (ooa_array){&element, 1, sizeof(element)};
+        float* planes[2] = {out, out + total + tail};
+        const ooa_audio_buffer buffer = {sizeof(buffer), 2, 500, planes, NULL};
+        ooa_render_result result = INIT(ooa_render_result);
+        for (int f = 0; f < 2; ++f) {
+            desc.start_sample = 500 * f;
+            ooa_frame* frame = NULL;
+            CHECK(api.frame_create(&desc, &frame) == OOA_OK);
+            CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK);
+            api.frame_release(frame);
+            if (f == 0) CHECK(api.renderer_set_binaural_filters(renderer, "oar-direct") == OOA_OK);
+        }
+        CHECK(api.renderer_drain(renderer, &result) == OOA_NEED_OUTPUT);
+        CHECK(result.required_frames == (pass == 0 ? tail - 500 : 255 + 255));
+        CHECK(api.renderer_reset(renderer, 4) == OOA_OK);
+    }
     free(out);
     free(signal);
+    api.renderer_destroy(renderer);
+    config.layout = OOA_STEREO;
+    config.struct_size = sizeof(config);
+    config.binaural_block_samples = 0;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+    CHECK(api.renderer_set_binaural_filters(renderer, "oar-direct") == OOA_UNSUPPORTED);
     api.renderer_destroy(renderer);
 }
 

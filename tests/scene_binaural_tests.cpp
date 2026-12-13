@@ -29,8 +29,9 @@ using Ears = std::vector<std::vector<float>>;
 // The scene carrying samples [start, start + count) of a signal.
 using Scene = std::function<SceneFrameData(std::int64_t start, std::uint32_t count)>;
 
-std::unique_ptr<SceneBinauralRenderer> binaural(std::uint32_t block = 256, EarRendererOptions options = {}) {
-    auto setup = SceneBinauralRenderer::create({rate, block, epoch, options});
+std::unique_ptr<SceneBinauralRenderer> binaural(std::uint32_t block = 256, EarRendererOptions options = {},
+                                                std::string_view filters = default_binaural_filter_set) {
+    auto setup = SceneBinauralRenderer::create({rate, block, epoch, options, std::string(filters)});
     CHECK(setup.error == RenderError::none && setup.renderer);
     return std::move(setup.renderer);
 }
@@ -194,6 +195,11 @@ void setup() {
         CHECK(r->delay_samples() == block - 1 && r->tail_samples() == filter_tail + block - 1);
         CHECK(r->pending_tail_samples() == 0);
     }
+    SceneBinauralConfig unknown;
+    unknown.filters = "oar-Ambient";
+    CHECK(SceneBinauralRenderer::create(unknown).error == Error::unknown_binaural_filters);
+    CHECK(binaural(256, {}, "oar-direct")->tail_samples() == 255 + 255);
+    CHECK(binaural(256, {}, "oar-reverberant")->tail_samples() == 8191 + 255);
     const auto diffuse = binaural(256, {.decorrelate = true});
     CHECK(diffuse->delay_samples() == 255 + 255 && diffuse->tail_samples() == filter_tail + 511 + 255);
 }
@@ -467,6 +473,121 @@ void lifecycle() {
     CHECK(render(*loud, source, 3000, {700}, 5760) == expected);
 }
 
+// After select_filters() the frames that follow pass the new set and the sound
+// before rings out through the old one: the sum of two renderers, each with
+// its part of the signal.
+void filter_switching() {
+    const auto signal = noise(24000, 23);
+    const std::vector<std::uint32_t> lengths{700, 37, 1000};
+    // Renders frames of those lengths, taking each listed set at its frame.
+    struct Selection {
+        std::uint32_t sample;
+        const char* filters;
+    };
+    const auto switched = [&](const char* first, const std::vector<Selection>& selections, EarRendererOptions options = {}) {
+        auto r = binaural(256, options, first);
+        Ears ears;
+        std::size_t next = 0, selection = 0;
+        for (std::uint32_t at = 0; at < signal.size();) {
+            if (selection < selections.size() && selections[selection].sample == at) {
+                CHECK(r->select_filters(selections[selection].filters) == RenderError::none);
+                CHECK(r->filters().name == selections[selection++].filters);
+            }
+            auto count = std::min<std::uint32_t>(lengths[next++ % lengths.size()], std::uint32_t(signal.size()) - at);
+            if (selection < selections.size()) count = std::min(count, selections[selection].sample - at);
+            append(ears, r->process(*frame(object(signal, 50)(at, count))));
+            at += count;
+        }
+        const auto pending = r->pending_tail_samples();
+        append(ears, r->flush());
+        CHECK(ears[0].size() == signal.size() + pending);
+        return ears;
+    };
+    const auto part = [&](const char* filters, std::uint32_t begin, std::uint32_t end) {
+        auto masked = signal;
+        std::fill(masked.begin(), masked.begin() + begin, 0.0f);
+        std::fill(masked.begin() + end, masked.end(), 0.0f);
+        return render(*binaural(256, {}, filters), object(masked, 50), std::uint32_t(masked.size()));
+    };
+    const auto add = [](Ears a, const Ears& b) {
+        for (std::size_t e = 0; e < 2; ++e) {
+            a[e].resize(std::max(a[e].size(), b[e].size()));
+            for (std::size_t n = 0; n < b[e].size(); ++n) a[e][n] += b[e][n];
+        }
+        return a;
+    };
+    // Room to anechoic and back while the room still rings, and long after.
+    for (const std::uint32_t back : {2000u, 20000u}) {
+        const auto ears = switched("oar-ambient", {{1000, "oar-direct"}, {back, "oar-ambient"}});
+        const auto room = add(part("oar-ambient", 0, 1000), part("oar-ambient", back, 24000));
+        const auto expected = add(room, part("oar-direct", 1000, back));
+        for (std::size_t e = 0; e < 2; ++e)
+            CHECK(largest_difference(ears[e], expected[e]) <= 1e-6 * peak(expected[e]));
+    }
+    // The longer set still rings after the last frame; all three at once.
+    auto ears = switched("oar-reverberant", {{20000, "oar-ambient"}, {23000, "oar-direct"}});
+    const auto expected = add(add(part("oar-reverberant", 0, 20000), part("oar-ambient", 20000, 23000)),
+                              part("oar-direct", 23000, 24000));
+    CHECK(ears[0].size() == 23000 + 8191 + 255);
+    for (std::size_t e = 0; e < 2; ++e) {
+        for (std::size_t n = ears[e].size(); n < expected[e].size(); ++n)
+            CHECK(std::abs(expected[e][n]) <= 1e-6 * peak(expected[e]));
+        CHECK(largest_difference(ears[e], std::span(expected[e]).first(ears[e].size())) <= 1e-6 * peak(expected[e]));
+    }
+    // The old direct delay and diffuse FIR keep feeding their own set
+    // across a mid-block change, including the complete tail.
+    const EarRendererOptions decorrelated{.decorrelate = true};
+    for (double diffuse : {0.0, 0.6}) {
+        const auto pulse = impulse(1024, 799);
+        const auto before = object(pulse, 50, 0, diffuse);
+        auto switched = binaural(256, decorrelated);
+        Ears got;
+        append(got, switched->process(*frame(before(0, 800))));
+        CHECK(switched->select_filters("oar-direct") == RenderError::none);
+        append(got, switched->process(*frame(before(800, 224))));
+        append(got, switched->flush());
+        const auto expected = render(*binaural(256, decorrelated), before, 800);
+        CHECK(got[0].size() == expected[0].size());
+        for (unsigned e = 0; e < 2; ++e)
+            CHECK(largest_difference(got[e], expected[e]) <= 1e-6 * peak(expected[e]));
+    }
+    // A short filter may have received enough silence to ring out before
+    // even its first block has been rendered. Keep the partial block.
+    auto short_input = object(impulse(256, 0), 0);
+    auto partial = binaural(1024, {}, "oar-direct");
+    Ears first;
+    append(first, partial->process(*frame(short_input(0, 1))));
+    CHECK(partial->select_filters("oar-ambient") == RenderError::none);
+    append(first, partial->process(*frame(short_input(1, 255))));
+    append(first, partial->flush());
+    auto fixed = render(*binaural(1024, {}, "oar-direct"), short_input, 256);
+    for (unsigned ear = 0; ear < 2; ++ear)
+        CHECK(peak(fixed[ear]) > 0 && largest_difference(std::span(first[ear]).first(fixed[ear].size()),
+                                                        fixed[ear]) < 1e-6);
+    // Selecting filters at EOF affects only the next accepted input.
+    auto at_end = binaural(256, {}, "oar-direct");
+    CHECK(at_end->process(*frame(object(signal, 50)(0, 500))).audio);
+    CHECK(at_end->select_filters("oar-ambient") == RenderError::none);
+    CHECK(at_end->pending_tail_samples() == 510);
+    CHECK(at_end->flush().audio->info.sample_count == 510);
+    // The sets differ by far more than that.
+    CHECK(largest_difference(part("oar-ambient", 0, 24000)[0], part("oar-reverberant", 0, 24000)[0]) > 1e-3);
+
+    // The selection holds across reset and before the first frame; an unknown
+    // name changes nothing.
+    const auto source = object(signal, 50);
+    const auto direct = render(*binaural(256, {}, "oar-direct"), source, 3000);
+    auto r = binaural();
+    CHECK(r->select_filters("oar-direct") == RenderError::none);
+    CHECK(render(*r, source, 3000) == direct);
+    r->reset(epoch);
+    CHECK(r->select_filters("none") == RenderError::unknown_binaural_filters && r->filters().name == "oar-direct");
+    CHECK(render(*r, source, 3000) == direct);
+    CHECK(r->select_filters("oar-reverberant") == RenderError::none);
+    r->reset(epoch);
+    CHECK(render(*r, source, 3000) == render(*binaural(256, {}, "oar-reverberant"), source, 3000));
+}
+
 // Codec-invalid samples are silent before the filters spread them.
 void codec_trim() {
     const auto signal = noise(1024, 9);
@@ -522,6 +643,7 @@ int main() {
         delay_and_tail();
         frame_division();
         lifecycle();
+        filter_switching();
         codec_trim();
         other_elements();
     } catch (const std::exception& e) {

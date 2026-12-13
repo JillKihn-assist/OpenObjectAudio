@@ -1,0 +1,204 @@
+{
+  "source": "liboar a7a5cc890ee088e71ff6dc13628e6e7fe74a1481 (pinned.json)",
+  "directory": "src/renderer/obr/obr_capi/obr/obr/ambisonic_binaural_decoder/binaural_filters",
+  "license": "BSD-3-Clause-Clear AND AOM-Patent-License-1.0",
+  "measurement": "The OAR specification and the repository do not state the data set the responses were measured from.",
+  "format": "Each file embeds one WAVE file: 48 kHz, 16-bit, one channel per Ambisonic component.",
+  "mapping": "Channel k is the response of one ear to the AmbiX component of ACN index k with SN3D normalisation; x/32767 is the coefficient, as liboar converts the samples. A source's response is the sum over k of its real spherical harmonics times the channels. Loudspeakers and objects use order 3, a scene-based element its own order.",
+  "sha256": "Of the embedded WAVE file; of a set, over its eight WAVE files in the order listed.",
+  "sample_rate": 48000,
+  "sets": [
+    {
+      "name": "oar-ambient",
+      "iamf_binaural_filter_profile": 0,
+      "length": 8192,
+      "sha256": "19fb87fdfc0ddb1bb0812e752c33485c689e648e3891ee6d5c6d41cd4705316c",
+      "files": [
+        {
+          "file": "binaural_filters_1_oa_ambient_l.cc",
+          "ambisonic_order": 1,
+          "ear": "left",
+          "channels": 4,
+          "sha256": "f152d0a0719161db48cade9d80057daaeb6344efd1dea13f047333aaf93fa61e"
+        },
+        {
+          "file": "binaural_filters_1_oa_ambient_r.cc",
+          "ambisonic_order": 1,
+          "ear": "right",
+          "channels": 4,
+          "sha256": "396e89007f620d3674697bc66c55046275be333ded85ebe53f6b04f372e7744b"
+        },
+        {
+          "file": "binaural_filters_2_oa_ambient_l.cc",
+          "ambisonic_order": 2,
+          "ear": "left",
+          "channels": 9,
+          "sha256": "229e83d04e7ccbd475bd7dd391850143b722418ec5e2b12fee4078d0083a0555"
+        },
+        {
+          "file": "binaural_filters_2_oa_ambient_r.cc",
+          "ambisonic_order": 2,
+          "ear": "right",
+          "channels": 9,
+          "sha256": "eb8a31010a94b2b248496ce7eee22fe5a955d73ace92f1b689061f02853fd633"
+        },
+        {
+          "file": "binaural_filters_3_oa_ambient_l.cc",
+          "ambisonic_order": 3,
+          "ear": "left",
+          "channels": 16,
+          "sha256": "f521cfbe9df46caa29b70bce434e29790e71a8af0281622d65726592febb9ad6"
+        },
+        {
+          "file": "binaural_filters_3_oa_ambient_r.cc",
+          "ambisonic_order": 3,
+          "ear": "right",
+          "channels": 16,
+          "sha256": "85f1bbb865891363a262ca1c2ebc2ebcf6b72cbbdeed2320833c41c3f71f59a1"
+        },
+        {
+          "file": "binaural_filters_4_oa_ambient_l.cc",
+          "ambisonic_order": 4,
+          "ear": "left",
+          "channels": 25,
+          "sha256": "0d9185a7ea4e7293b687c0858914958172f45fa8ec17b23b2a9d519aceb25302"
+        },
+        {
+          "file": "binaural_filters_4_oa_ambient_r.cc",
+          "ambisonic_order": 4,
+          "ear": "right",
+          "channels": 25,
+          "sha256": "c3a998fb17f1b2205c80e81cbe2794f74dd5152953666b5a0c060615fb7b1c9d"
+        }
+      ]
+    },
+    {
+      "name": "oar-direct",
+      "iamf_binaural_filter_profile": 1,
+      "length": 256,
+      "sha256": "6bf2271c4bba7468bcc59afd5c456b8a9294e488d8916fa3179c1ff6a645e23d",
+      "files": [
+        {
+          "file": "binaural_filters_1_oa_direct_l.cc",
+          "ambisonic_order": 1,
+          "ear": "left",
+          "channels": 4,
+          "sha256": "e29f2c5531f052cf23caeb41339d78619fd56fb8acb32dd80d1fd89c42694a8b"
+        },
+        {
+          "file": "binaural_filters_1_oa_direct_r.cc",
+          "ambisonic_order": 1,
+          "ear": "right",
+          "channels": 4,
+          "sha256": "41e68dd9c79835d6bd2e811d7385e1836e8c0094fa263d8c414950af240b0126"
+        },
+        {
+          "file": "binaural_filters_2_oa_direct_l.cc",
+          "ambisonic_order": 2,
+          "ear": "left",
+          "channels": 9,
+          "sha256": "f7ff69d18bc60951ae3e80af60d625e21d5adc1bb1668ff215d7677cfabcf956"
+        },
+        {
+          "file": "binaural_filters_2_oa_direct_r.cc",
+          "ambisonic_order": 2,
+          "ear": "right",
+          "channels": 9,
+          "sha256": "da7eef40af4b413e754353a9bca2d958b18a724ccc446163394f7161d5070181"
+        },
+        {
+          "file": "binaural_filters_3_oa_direct_l.cc",
+          "ambisonic_order": 3,
+          "ear": "left",
+          "channels": 16,
+          "sha256": "cc2cbd6c133ae3634b5faf02002dadf12ab89fd9f7ad8355e8e4bac3aa4b1ae8"
+        },
+        {
+          "file": "binaural_filters_3_oa_direct_r.cc",
+          "ambisonic_order": 3,
+          "ear": "right",
+          "channels": 16,
+          "sha256": "d39fcc22aaba28cfa9dbb467101d11d5a4f75af335d6636f72fa2ee42ed1942a"
+        },
+        {
+          "file": "binaural_filters_4_oa_direct_l.cc",
+          "ambisonic_order": 4,
+          "ear": "left",
+          "channels": 25,
+          "sha256": "895a27c852798570d3185df4607c7d5dc4beea10c6b41787cab51ba52423272e"
+        },
+        {
+          "file": "binaural_filters_4_oa_direct_r.cc",
+          "ambisonic_order": 4,
+          "ear": "right",
+          "channels": 25,
+          "sha256": "6470fdf7c29c9db1f19f3f90a41567f651c6827c41c9b8901b7f94ad845cf9f9"
+        }
+      ]
+    },
+    {
+      "name": "oar-reverberant",
+      "iamf_binaural_filter_profile": 2,
+      "length": 8192,
+      "sha256": "4251f100d88de8e75d5da63a919dc6c2fad371474ee8a80668911c2ebaa1c679",
+      "files": [
+        {
+          "file": "binaural_filters_1_oa_reverberant_l.cc",
+          "ambisonic_order": 1,
+          "ear": "left",
+          "channels": 4,
+          "sha256": "5926c309b3ecb264c7fe257ac8f7d55e825427284921a1c73c86a6fbfa7c4e72"
+        },
+        {
+          "file": "binaural_filters_1_oa_reverberant_r.cc",
+          "ambisonic_order": 1,
+          "ear": "right",
+          "channels": 4,
+          "sha256": "cb9d387ac02183ae77adbdc95bb201ec83de60372f3c69d3b04e442623c56913"
+        },
+        {
+          "file": "binaural_filters_2_oa_reverberant_l.cc",
+          "ambisonic_order": 2,
+          "ear": "left",
+          "channels": 9,
+          "sha256": "f810f411ccdb8cff8ccc57c57f60737770317ca9bc1113439f5e3dbbe7a6639f"
+        },
+        {
+          "file": "binaural_filters_2_oa_reverberant_r.cc",
+          "ambisonic_order": 2,
+          "ear": "right",
+          "channels": 9,
+          "sha256": "72df1e6b75475de1b9b20450a2ed982678a5c6f8e1a18ea0eec2d892f465d560"
+        },
+        {
+          "file": "binaural_filters_3_oa_reverberant_l.cc",
+          "ambisonic_order": 3,
+          "ear": "left",
+          "channels": 16,
+          "sha256": "d60b2bb6249c4a693269d052c689ecfce20a402f8477552a05d28419b66696fd"
+        },
+        {
+          "file": "binaural_filters_3_oa_reverberant_r.cc",
+          "ambisonic_order": 3,
+          "ear": "right",
+          "channels": 16,
+          "sha256": "783c96b1c3374309fbeabf01d7d0b0ef9739dbd4de084a44932c54ddae86f59f"
+        },
+        {
+          "file": "binaural_filters_4_oa_reverberant_l.cc",
+          "ambisonic_order": 4,
+          "ear": "left",
+          "channels": 25,
+          "sha256": "bfbb6d60720bac45b2c0fc1009e291260fabf4cb720e046a571149cd65b7fc8c"
+        },
+        {
+          "file": "binaural_filters_4_oa_reverberant_r.cc",
+          "ambisonic_order": 4,
+          "ear": "right",
+          "channels": 25,
+          "sha256": "c938c8192a48f2b743399e034f2e1b7253725a8f522fc795ac870f3ba3366408"
+        }
+      ]
+    }
+  ]
+}

@@ -7,6 +7,7 @@ add_library(ooa_iamf_shared SHARED
     src/iamf/obu.cpp
     src/iamf/mp4.cpp
     src/iamf/oar_renderer.cpp
+    src/iamf/binaural_filters.cpp
     src/scene.cpp
     src/scene_frame.cpp
     src/speaker_layout.cpp
@@ -57,6 +58,7 @@ install(TARGETS ooa_iamf_shared EXPORT OpenObjectAudioIamfTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT OpenObjectAudioIamf
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT OpenObjectAudioIamf)
 install(FILES include/ooa/iamf_reader.hpp include/ooa/iamf_mp4.hpp include/ooa/oar_renderer.hpp include/ooa/cpp_export.hpp
+    include/ooa/binaural_filters.hpp
     include/ooa/scene.hpp include/ooa/scene_frame.hpp include/ooa/speaker_layout.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa" COMPONENT OpenObjectAudioIamf)
 install(EXPORT OpenObjectAudioIamfTargets NAMESPACE OpenObjectAudioIamf::
@@ -76,6 +78,8 @@ foreach(component IN ITEMS oar iamf)
     install(FILES "${OOA_${upper}_PREFIX}/ooa-${component}.json"
         DESTINATION "${ooa_iamf_notice_dir}/${component}" COMPONENT OpenObjectAudioIamf)
 endforeach()
+install(FILES "${PROJECT_SOURCE_DIR}/third_party/oar/binaural-filters.json"
+    DESTINATION "${ooa_iamf_notice_dir}/oar" COMPONENT OpenObjectAudioIamf)
 # libiamf decodes AAC-LC with the SDK's FFmpeg, which this library links too.
 if("mp4a" IN_LIST ooa_iamf_codecs)
     set(entry "{}")

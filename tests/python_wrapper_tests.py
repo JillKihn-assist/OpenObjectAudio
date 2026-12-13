@@ -159,6 +159,10 @@ class WrapperTests(unittest.TestCase):
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
             self.assertEqual({key: reported[key] for key in report}, report)
             self.assertEqual(reported["iamf"] is not None, features["iamf_decode"])
+            self.assertEqual(reported["binaural_filters"], [
+                {key: getattr(s, key) for key in ("name", "description", "source", "sha256", "sample_rate", "length",
+                                                  "ambisonic_order")} for s in self.library.binaural_filters()]
+                             if features["oar_render"] else None)
         if not features["adm_read"]:
             with self.assertRaises(ooa.CapabilityError) as raised:
                 self.library.adm_reader(b"RIFF")
@@ -828,6 +832,37 @@ class SceneTests(unittest.TestCase):
         for plane, other in zip(planes, aligned):
             self.assertLess(max(abs(a - b) for a, b in zip(plane[255:], other[31:])), 1e-5)
         self.assertEqual(render((), decorrelate=True)[0], (510, 8191 + 511 + 255))
+
+        # The named filter sets, one of them taken between two frames.
+        sets = self.library.binaural_filters()
+        self.assertEqual([(s.name, s.sample_rate, s.length) for s in sets],
+                         [("oar-ambient", 48000, 8192), ("oar-direct", 48000, 256), ("oar-reverberant", 48000, 8192)])
+        self.assertTrue(all(len(s.sha256) == 64 and s.source and s.description for s in sets))
+        direct = render((), binaural_filters="oar-direct")
+        self.assertEqual(direct[0], (255, 255 + 255))
+        for invalid in ("", "direct"):
+            with self.assertRaises(ValueError):
+                self.library.renderer("binaural", sample_rate=48000, binaural_filters=invalid)
+        with self.assertRaises(ValueError):
+            self.library.renderer("5.1", sample_rate=48000, binaural_filters="oar-direct")
+        with self.library.renderer("5.1", sample_rate=48000) as renderer, self.assertRaises(ValueError):
+            renderer.select_filters("oar-direct")
+
+        def frame(begin, end):
+            part = signal[begin:end]
+            return S.SceneFrame(5, 48000, begin, end - begin, (None, None), (11, 12), (part, part), (element,))
+
+        with self.library.renderer("binaural", sample_rate=48000, epoch=5) as renderer:
+            renderer.process(frame(0, 400))
+            renderer.select_filters("oar-direct")
+            self.assertEqual((renderer.filters.name, renderer.tail_samples), ("oar-direct", 510))
+            renderer.process(frame(400, 1000))
+            self.assertEqual(renderer.drain().sample_count, 8191 + 255 - 600)  # The room still rings.
+            renderer.reset(5)
+            head = renderer.process(frame(0, 1000))
+            end = renderer.drain()
+            for plane, first, last in zip(direct[1], head.planes, end.planes):
+                self.assertEqual(plane, first + last)
 
     def test_python_pcm_rejects_invalid_planes_before_frame_create(self):
         frame = ooa.scene.SceneFrame(5, 48000, 0, 4, (None, None), (11, 12),

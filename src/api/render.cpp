@@ -79,6 +79,7 @@ ooa_status map(RenderError e) {
         return OOA_OK;
     case RenderError::invalid_layout:
     case RenderError::invalid_block_length:
+    case RenderError::unknown_binaural_filters:
     case RenderError::invalid_screen:
     case RenderError::invalid_sample_rate:
     case RenderError::sample_rate_mismatch:
@@ -321,8 +322,9 @@ ooa_status OOA_CALL oar_create(const ooa_oar_config* config, const ooa_frame* fr
         r->epoch = frame->info.epoch;
         r->iamf_elements = frame->iamf_elements;
         OarDiagnostic native;
+        if (c.binaural_filters && !*c.binaural_filters) return OOA_INVALID_ARGUMENT;
         r->oar = OarRenderer::create({*target, frame->info.sample_rate, frame->info.sample_count, c.position_unit_samples},
-                                     *r->iamf_elements, native);
+                                     *r->iamf_elements, native, c.binaural_filters ? c.binaural_filters : "");
         if (!r->oar) {
             d = oar_diagnostic(native, r->epoch, "OAR rejected renderer setup");
             return d.status;
@@ -470,7 +472,7 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
         r->epoch = c.epoch;
         r->profile = c.profile;
         const bool binaural = c.profile == OOA_SCENE_PROFILE && c.layout == OOA_BINAURAL;
-        if (c.binaural_reserved || (c.binaural_block_samples && !binaural))
+        if (c.binaural_reserved || ((c.binaural_block_samples || c.binaural_filters) && !binaural))
             return OOA_INVALID_ARGUMENT;
         if (binaural) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
@@ -487,6 +489,8 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
                 config.block_samples = c.binaural_block_samples;
             config.epoch = c.epoch;
             config.options = options;
+            if (c.binaural_filters)
+                config.filters = c.binaural_filters;
             auto setup = SceneBinauralRenderer::create(config);
             if (!setup.renderer)
                 return map(setup.error);
@@ -694,6 +698,36 @@ ooa_status OOA_CALL renderer_reset(ooa_renderer* r, uint64_t epoch) noexcept {
     r->failed = r->drained = false;
     r->diagnostic = {};
     return OOA_OK;
+}
+ooa_status OOA_CALL binaural_filters(uint32_t index, ooa_binaural_filters_view* out) noexcept {
+#ifdef OOA_HAVE_IAMF
+    const auto sets = binaural_filter_sets();
+    if (index >= sets.size()) return OOA_INVALID_ARGUMENT;
+    const auto& set = sets[index];
+    ooa_binaural_filters_view v{};
+    // The registry's strings are literals.
+    v.name = set.name.data();
+    v.description = set.description.data();
+    v.source = set.source.data();
+    v.sha256 = set.sha256.data();
+    v.sample_rate = set.sample_rate;
+    v.length = set.length;
+    v.ambisonic_order = set.ambisonic_order;
+    v.iamf_profile = set.iamf_profile;
+    v.count = static_cast<uint32_t>(sets.size());
+    return output(out, v);
+#else
+    (void)index;
+    (void)out;
+    return OOA_UNSUPPORTED;
+#endif
+}
+ooa_status OOA_CALL renderer_set_binaural_filters(ooa_renderer* r, const char* name) noexcept {
+    if (!r || !name) return OOA_INVALID_ARGUMENT;
+#ifdef OOA_HAVE_SCENE_BINAURAL
+    if (r->binaural) return guarded([&]() { return map(r->binaural->select_filters(name)); });
+#endif
+    return OOA_UNSUPPORTED;
 }
 ooa_status OOA_CALL renderer_diagnostic(const ooa_renderer* r, ooa_diagnostic* out) noexcept {
     return r ? output(out, r->diagnostic) : OOA_INVALID_ARGUMENT;

@@ -12,6 +12,7 @@ extern "C" {
 #include <algorithm>
 #include <charconv>
 #include <array>
+#include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -34,6 +35,7 @@ struct Options {
     std::optional<uint32_t> native_profile;
     bool scene{}, base{}, overwrite{};
     std::vector<std::string> complementary; // ADM audioObjectIDs chosen in complementary groups.
+    std::string binaural_filters;           // A named filter set; empty for the default.
 };
 const std::map<std::string, std::pair<uint32_t, unsigned>> targets{
     {"2.0", {OOA_STEREO, 2}},           {"5.1", {OOA_5_1, 6}},
@@ -73,7 +75,9 @@ void usage() {
                  "ADM reader: programmes lists its audioProgrammes, tracks its PCM tracks with their CHNA rows and\n"
                  "TrackUIDs, and --programme APR_ID selects an audioProgramme (default: the lowest numeric ID).\n"
                  "--complementary AO_ID presents that audioObject instead of its complementary group's default.\n"
-                 "An ADM file renders to every LAYOUT of the list above, binaural at 48 kHz.\n";
+                 "An ADM file renders to every LAYOUT of the list above, binaural at 48 kHz.\n"
+                 "--binaural-filters NAME selects the filter set of a binaural render; capabilities lists them\n"
+                 "(default: oar-ambient for ADM, each element's own for IAMF).\n";
 }
 Options parse(int argc, char **argv) {
     Options o;
@@ -103,7 +107,8 @@ Options parse(int argc, char **argv) {
     if (decode) flags.add_options()("scene", po::bool_switch(&o.scene), "reconstruct complete scene");
     if (render)
         flags.add_options()("target", po::value(&o.target)->required(), "target layout")(
-            "native-profile", po::value<std::string>(), "native OAMD rendering algorithm");
+            "native-profile", po::value<std::string>(), "native OAMD rendering algorithm")(
+            "binaural-filters", po::value(&o.binaural_filters), "named filter set of a binaural render");
     po::positional_options_description position;
     if (has_input) position.add("input", 1);
     po::variables_map vars;
@@ -129,6 +134,8 @@ Options parse(int argc, char **argv) {
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
     if (render && !targets.contains(o.target) && o.target != "binaural") throw po::error("unknown target layout");
+    if (vars.count("binaural-filters") && (o.target != "binaural" || o.binaural_filters.empty()))
+        throw po::error("--binaural-filters names a filter set for --target binaural");
     if (vars.count("native-profile")) {
         if (o.base) throw po::error("--native-profile requires native OAMD rendering");
         const auto it = native_profiles.find(vars["native-profile"].as<std::string>());
@@ -262,6 +269,41 @@ void programmes(const Options &options) {
                          {"syncframes", info.syncframe_count}});
     }
 }
+bool has_filter_catalogue(const ooa_api_v1 &api) {
+    return api.written_size >= offsetof(ooa_api_v1, binaural_filters) + sizeof(api.binaural_filters) &&
+           api.binaural_filters;
+}
+// The named filter sets of the library's binaural renderers; null without any.
+value binaural_filters(const ooa_api_v1 &api) {
+    if (!has_filter_catalogue(api)) return nullptr;
+    json::array sets;
+    for (uint32_t i = 0, count = 1; i < count; ++i) {
+        auto v = sized<ooa_binaural_filters_view>();
+        const auto status = api.binaural_filters(i, &v);
+        if (status == OOA_UNSUPPORTED) return nullptr;
+        require(status, "binaural_filters");
+        count = v.count;
+        sets.push_back(object{{"name", v.name},
+                              {"description", v.description},
+                              {"source", v.source},
+                              {"sha256", v.sha256},
+                              {"sample_rate", v.sample_rate},
+                              {"length", v.length},
+                              {"ambisonic_order", v.ambisonic_order}});
+    }
+    return sets;
+}
+void require_binaural_filters(const ooa_api_v1 &api, const std::string &name) {
+    if (name.empty()) return;
+    if (!has_filter_catalogue(api)) throw po::error("this libooa does not support named binaural filters");
+    for (uint32_t i = 0, count = 1; i < count; ++i) {
+        auto v = sized<ooa_binaural_filters_view>();
+        require(api.binaural_filters(i, &v), "binaural_filters");
+        count = v.count;
+        if (name == v.name) return;
+    }
+    throw po::error("unknown binaural filter set: " + name);
+}
 void capabilities(const ooa_api_v1 &api) {
     // ooa_capability_query features in enum order.
     static const char *names[] = {"decode", "joc",         "scene_render", "oamd_render", "isf",
@@ -301,6 +343,7 @@ void capabilities(const ooa_api_v1 &api) {
                      {"native_render_profile", std::move(native_profile)},
                      {"native_render_profiles", std::move(supported_profiles)},
                      {"features", features},
+                     {"binaural_filters", binaural_filters(api)},
 #ifdef OOA_CLI_IAMF
                      {"iamf", iamf_capabilities()}});
 #else
@@ -680,8 +723,13 @@ int run_iamf(const Options &options) {
 #ifdef OOA_CLI_IAMF
     if (options.command == "render" && !iamf_target(options.target))
         throw po::error("IAMF renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4, 9.1.6 or binaural");
+    if (!options.binaural_filters.empty()) {
+        ooa_api_v1 api{};
+        require(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
+        require_binaural_filters(api, options.binaural_filters);
+    }
     const IamfRequest request{options.command, options.input,         options.output, options.target,
-                              options.presentation, options.stream, options.overwrite};
+                              options.presentation, options.stream, options.overwrite, options.binaural_filters};
     if (options.command == "tracks")
         iamf_tracks(options.input);
     else if (options.command == "programmes")
@@ -719,8 +767,9 @@ int run_adm(const Options &options) {
     if (options.target == "binaural" && !supports(api, OOA_CAP_SCENE_BINAURAL))
         throw std::runtime_error("this libooa renders no ADM content binaurally (configure with OOA_OAR_PREFIX and "
                                  "OOA_IAMF_PREFIX)");
+    require_binaural_filters(api, options.binaural_filters);
     const AdmRequest request{options.command, options.input, options.output, options.target, options.programme_text,
-                             options.overwrite, options.complementary};
+                             options.overwrite, options.complementary, options.binaural_filters};
     if (options.command == "tracks")
         adm_tracks(api, request);
     else if (options.command == "programmes")

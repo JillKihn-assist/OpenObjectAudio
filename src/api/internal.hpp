@@ -109,6 +109,8 @@ ooa_status OOA_CALL renderer_process(ooa_renderer*, const ooa_frame*, const ooa_
                                      ooa_render_result*) noexcept;
 ooa_status OOA_CALL renderer_drain(ooa_renderer*, ooa_render_result*) noexcept;
 ooa_status OOA_CALL renderer_reset(ooa_renderer*, uint64_t) noexcept;
+ooa_status OOA_CALL binaural_filters(uint32_t, ooa_binaural_filters_view*) noexcept;
+ooa_status OOA_CALL renderer_set_binaural_filters(ooa_renderer*, const char*) noexcept;
 ooa_status OOA_CALL renderer_diagnostic(const ooa_renderer*, ooa_diagnostic*) noexcept;
 ooa_status OOA_CALL frame_source(const ooa_frame*, uint32_t, ooa_source_view*) noexcept;
 ooa_status OOA_CALL frame_issue(const ooa_frame*, uint32_t source, uint32_t index, ooa_issue_view*) noexcept;

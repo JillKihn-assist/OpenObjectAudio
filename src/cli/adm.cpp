@@ -409,6 +409,8 @@ class Render {
         config.epoch = 1;
         config.layout = layout;
         config.decorrelation = info.diffuse;
+        const std::string filters = request.binaural_filters.empty() ? "oar-ambient" : request.binaural_filters;
+        if (binaural) config.binaural_filters = filters.c_str();
         ooa_renderer *renderer = nullptr;
         check(api_.renderer_create(&config, &renderer), "renderer_create");
         renderer_.reset(renderer);
@@ -441,6 +443,7 @@ class Render {
                              {"target", request.target},
                              {"render_profile", "scene"},
                              {"decorrelation", bool(info.diffuse)},
+                             {"binaural_filters", binaural ? value(filters) : value(nullptr)},
                              {"input_profile", info.profile},
                              {"programme", text(info.selected_programme)}});
     }

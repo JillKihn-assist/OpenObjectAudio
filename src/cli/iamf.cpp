@@ -436,7 +436,8 @@ class Render {
   private:
     void open(const IamfFrame &f, const std::vector<IamfElementInfo> &elements) {
         OarDiagnostic d;
-        renderer_ = OarRenderer::create({targets.at(request_.target), f.info.sample_rate, f.info.sample_count}, elements, d);
+        renderer_ = OarRenderer::create({targets.at(request_.target), f.info.sample_rate, f.info.sample_count, 0},
+                                        elements, d, request_.binaural_filters);
         if (!renderer_) {
             emit(std::cerr, {{"type", "diagnostic"}, {"operation", "renderer_create"}, {"format", "iamf"},
                              {"element_id", optional(d.element_id)}, {"oar_error", d.oar_error}, {"message", d.message}});
@@ -463,7 +464,8 @@ class Render {
                        {"target", request_.target},
                        {"delay_samples", renderer_->delay_samples()},
                        {"tail_samples", renderer_->tail_samples()},
-                       {"position_update_samples", renderer_->position_update_samples()}});
+                       {"position_update_samples", renderer_->position_update_samples()},
+                       {"binaural_filters", request_.binaural_filters.empty() ? value(nullptr) : value(request_.binaural_filters)}});
     }
     void write(const std::vector<std::vector<float>> &planes, std::int64_t source, std::uint32_t offset,
                std::uint32_t count, array &slices) {

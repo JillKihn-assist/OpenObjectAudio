@@ -4,12 +4,14 @@
 // See docs/formats/iamf-oar.md.
 #pragma once
 
+#include "ooa/binaural_filters.hpp"
 #include "ooa/iamf_reader.hpp"
 
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ooa {
@@ -65,6 +67,11 @@ class OarRenderer final {
 public:
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<OarRenderer> create(
         const OarRendererConfig& config, std::span<const IamfElementInfo> elements, OarDiagnostic& diagnostic);
+    // A nonempty name overrides the elements' own binaural filter profiles.
+    // Keep the original three-argument entry and configuration layout.
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<OarRenderer> create(
+        const OarRendererConfig& config, std::span<const IamfElementInfo> elements, OarDiagnostic& diagnostic,
+        std::string_view binaural_filters);
     OOA_CPP_PUBLIC ~OarRenderer();
     OarRenderer(const OarRenderer&) = delete;
     OarRenderer& operator=(const OarRenderer&) = delete;

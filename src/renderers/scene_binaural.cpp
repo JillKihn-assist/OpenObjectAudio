@@ -19,9 +19,9 @@ namespace {
 
 using Planes = std::vector<std::vector<float>>;
 
-// liboar's binaural renderer: filters sampled at 48 kHz, the ambient profile
-// 8192 samples long, and the block lengths it accepts.
-constexpr std::uint32_t binaural_rate = 48000, min_block = 32, max_block = 16384, filter_length = 8192;
+// liboar's binaural renderer: the rate of its filters and the block lengths it
+// accepts.
+constexpr std::uint32_t binaural_rate = 48000, min_block = 32, max_block = 16384;
 constexpr std::size_t lfe_feed = 3, feeds = 16;
 constexpr std::uint32_t bed_id = 1, lfe_id = 2;
 
@@ -130,32 +130,30 @@ Adapted adapt(const SceneFrame& frame, const SpeakerLayout& layout) {
 
 } // namespace
 
-// liboar's binaural renderer behind a queue: the feeds of any number of
-// samples enter, whole blocks render, and as many samples leave, block - 1
-// samples late.
-struct SceneBinauralRenderer::Backend {
+namespace {
+
+// One instance of liboar's binaural renderer, with one filter set: the
+// virtual loudspeakers and the LFE in, two ears out.
+struct Instance {
+    const BinauralFilterSet* filters;
     std::uint32_t block;
     oar_t* oar{};
     std::vector<float> bed, lfe, out; // One block, channel after channel.
-    std::uint32_t filled{};           // Samples of the next block collected so far.
-    Planes ready;                     // Rendered samples not yet delivered, per ear.
+    // Route before the direct delay and diffuse FIR, so both histories
+    // stay with the filter set that received each source sample.
+    std::unique_ptr<EarRenderer> scene;
+    Planes input;
+    std::uint64_t input_end{}; // Last accepted frame end plus its scene tail.
 
-    explicit Backend(std::uint32_t block_samples) : block(block_samples) {}
-    ~Backend() { destroy(); }
-    Backend(const Backend&) = delete;
-    Backend& operator=(const Backend&) = delete;
-    void destroy() noexcept {
+    Instance(const BinauralFilterSet& set, std::uint32_t block_samples)
+        : filters(&set), block(block_samples), bed(feeds * std::size_t{block}), lfe(block), out(2 * std::size_t{block}) {}
+    ~Instance() {
         if (oar) oar_destroy(oar);
-        oar = nullptr;
     }
+    Instance(const Instance&) = delete;
+    Instance& operator=(const Instance&) = delete;
 
     bool build() {
-        destroy();
-        filled = 0;
-        ready.assign(2, std::vector<float>(block - 1));
-        bed.assign(feeds * block, 0.0f);
-        lfe.assign(block, 0.0f);
-        out.assign(2 * std::size_t{block}, 0.0f);
         oar_config_t config{ck_oar_layout_binaural, block, binaural_rate};
         oar = oar_create(&config);
         if (!oar) return false;
@@ -167,22 +165,32 @@ struct SceneBinauralRenderer::Backend {
         speakers.cbc.layout = ck_oar_layout_916;
         speakers.parameters.flags = def_parameter_set_flag_iamf_element_rendering_config;
         speakers.parameters.element_rendering_config.headphones_rendering_mode = ck_world_locked;
-        speakers.parameters.element_rendering_config.binaural_filter_profile = ck_ambient;
+        speakers.parameters.element_rendering_config.binaural_filter_profile =
+            static_cast<oar_binaural_filter_profile_t>(filters->iamf_profile);
         oar_audio_element_config_t low{};
         low.type = ck_object_based;
         low.obc.num_objects = 1;
         low.parameters = speakers.parameters;
-        if (group < 0 || oar_add_audio_element(oar, static_cast<std::uint32_t>(group), bed_id, &speakers) != ck_oar_ok ||
-            oar_add_audio_element(oar, static_cast<std::uint32_t>(group), lfe_id, &low) != ck_oar_ok ||
-            oar_get_number_of_output_channels(oar) != 2) {
-            destroy();
-            return false;
-        }
-        return true;
+        return group >= 0 &&
+               oar_add_audio_element(oar, static_cast<std::uint32_t>(group), bed_id, &speakers) == ck_oar_ok &&
+               oar_add_audio_element(oar, static_cast<std::uint32_t>(group), lfe_id, &low) == ck_oar_ok &&
+               oar_get_number_of_output_channels(oar) == 2;
     }
 
-    // Renders the collected block and queues its output.
-    RenderError render_block() {
+    // Copies count samples of the feeds from `at` on, silence beyond their
+    // length, to the block from `filled` on.
+    void collect(const Planes& input, std::size_t at, std::uint32_t filled, std::uint32_t count) {
+        for (std::size_t c = 0; c < feeds; ++c) {
+            // liboar's own LFE channel of this layout, to the front left
+            // below, stays silent.
+            auto* dst = (c == lfe_feed ? lfe.data() : bed.data() + c * block) + filled;
+            if (input[c].size() > at)
+                std::copy_n(input[c].data() + at, std::min<std::size_t>(count, input[c].size() - at), dst);
+        }
+    }
+
+    // Filters the collected block into `out` and clears it.
+    bool render() {
         oar_metadata_t position{};
         position.type = ck_metadata_object_positions;
         position.object_positions.param_type = ck_param_constant;
@@ -193,39 +201,104 @@ struct SceneBinauralRenderer::Backend {
         oar_audio_block_t bed_block{bed.data(), static_cast<std::uint32_t>(feeds), block};
         oar_audio_block_t lfe_block{lfe.data(), 1, block};
         oar_audio_block_t out_block{out.data(), 2, block};
-        if (oar_update_audio_element_data(oar, bed_id, &bed_block) != ck_oar_ok ||
-            oar_update_audio_element_metadata(oar, lfe_id, &position) != ck_oar_ok ||
-            oar_update_audio_element_data(oar, lfe_id, &lfe_block) != ck_oar_ok ||
-            oar_render(oar, &out_block) != ck_oar_ok)
-            return RenderError::backend_failure;
-        if (!std::all_of(out.begin(), out.end(), [](float x) { return std::isfinite(x); }))
-            return RenderError::numeric_overflow;
-        for (std::size_t ear = 0; ear < 2; ++ear) {
-            const auto* samples = out.data() + ear * block;
-            ready[ear].insert(ready[ear].end(), samples, samples + block);
+        const bool ok = oar_update_audio_element_data(oar, bed_id, &bed_block) == ck_oar_ok &&
+                        oar_update_audio_element_metadata(oar, lfe_id, &position) == ck_oar_ok &&
+                        oar_update_audio_element_data(oar, lfe_id, &lfe_block) == ck_oar_ok &&
+                        oar_render(oar, &out_block) == ck_oar_ok;
+        std::fill(bed.begin(), bed.end(), 0.0f);
+        std::fill(lfe.begin(), lfe.end(), 0.0f);
+        return ok;
+    }
+};
+
+} // namespace
+
+// The filter sets in use behind a queue: the feeds of any number of samples
+// enter the selected set, whole blocks render through every set, and as many
+// samples leave, block - 1 samples late. Filtering is linear and constant in
+// time, so the sum of the sets is each sound through the set it entered; a
+// set that is selected again while it rings continues.
+struct SceneBinauralRenderer::Backend {
+    std::uint32_t block;
+    const BinauralFilterSet* selected;
+    std::vector<std::unique_ptr<Instance>> instances; // At most one for a set.
+    std::uint64_t position{};  // Feed samples taken.
+    std::uint32_t filled{};    // Of them, in the block being collected.
+    Planes ready;              // Rendered samples not yet delivered, per ear.
+
+    Backend(const BinauralFilterSet& set, std::uint32_t block_samples) : block(block_samples), selected(&set) {
+        ready.resize(2);
+    }
+
+    void clear() noexcept {
+        instances.clear();
+        position = 0;
+        filled = 0;
+    }
+    Instance* find(const BinauralFilterSet& set) noexcept {
+        for (auto& instance : instances)
+            if (instance->filters == &set) return instance.get();
+        return nullptr;
+    }
+    // Whether the set has an instance, building one if needed.
+    bool prepare(const BinauralFilterSet& set, std::unique_ptr<EarRenderer> scene) {
+        auto instance = std::make_unique<Instance>(set, block);
+        instance->scene = std::move(scene);
+        if (!instance->build()) return false;
+        instances.push_back(std::move(instance));
+        return true;
+    }
+
+    // Selecting a set without sending input does not extend a response.
+    std::uint32_t remaining() const noexcept {
+        std::uint64_t end = position;
+        for (const auto& instance : instances)
+            if (instance->input_end) end = std::max(end, instance->input_end + instance->filters->length - 1);
+        return static_cast<std::uint32_t>(end - position);
+    }
+
+    // Renders the collected block through every set and queues the sum.
+    RenderError render_block() {
+        for (std::size_t i = 0; i < instances.size(); ++i) {
+            if (!instances[i]->render()) return RenderError::backend_failure;
+            for (std::size_t ear = 0; ear < 2; ++ear) {
+                const auto* samples = instances[i]->out.data() + ear * block;
+                if (i == 0)
+                    ready[ear].insert(ready[ear].end(), samples, samples + block);
+                else
+                    std::transform(samples, samples + block, ready[ear].end() - block, ready[ear].end() - block,
+                                   [](float x, float sum) { return sum + x; });
+            }
         }
+        for (const auto& ear : ready)
+            if (!std::all_of(ear.end() - block, ear.end(), [](float x) { return std::isfinite(x); }))
+                return RenderError::numeric_overflow;
         filled = 0;
         return RenderError::none;
     }
 
     // Takes count samples of the feeds, silence beyond their length, and
     // delivers as many output samples.
-    RenderError render(const Planes& input, std::uint32_t count, Planes& ears) {
+    RenderError render(std::uint32_t count, Planes& ears) {
+        if (position == 0)
+            for (auto& ear : ready) ear.assign(block - 1, 0.0f);
         for (std::uint32_t at = 0; at < count;) {
             const auto n = std::min(count - at, block - filled);
-            for (std::size_t c = 0; c < feeds; ++c) {
-                // liboar's own LFE channel of this layout, to the front left
-                // below, stays silent.
-                auto* dst = (c == lfe_feed ? lfe.data() : bed.data() + c * block) + filled;
-                const auto have = input[c].size() > at ? std::min<std::size_t>(n, input[c].size() - at) : 0;
-                std::copy_n(input[c].data() + (have ? at : 0), have, dst);
-                std::fill(dst + have, dst + n, 0.0f);
-            }
+            for (auto& instance : instances)
+                if (!instance->input.empty()) instance->collect(instance->input, at, filled, n);
             at += n;
             filled += n;
+            position += n;
             if (filled == block)
                 if (const auto error = render_block(); error != RenderError::none) return error;
         }
+        for (auto& instance : instances) instance->input.clear();
+        std::erase_if(instances, [&](const auto& instance) {
+            // A partial block still holds unrendered input, even after
+            // more than a short filter's length of silence was collected.
+            return instance->filters != selected &&
+                   instance->input_end + instance->filters->length - 1 <= position - filled;
+        });
         ears.resize(2);
         for (std::size_t ear = 0; ear < 2; ++ear) {
             const auto end = ready[ear].begin() + count;
@@ -236,8 +309,9 @@ struct SceneBinauralRenderer::Backend {
     }
 };
 
-SceneBinauralRenderer::SceneBinauralRenderer(const SceneBinauralConfig& config, std::unique_ptr<EarRenderer> scene)
-    : layout_(virtual_layout()), scene_(std::move(scene)), backend_(std::make_unique<Backend>(config.block_samples)),
+SceneBinauralRenderer::SceneBinauralRenderer(const SceneBinauralConfig& config, const EarRenderer& scene)
+    : layout_(virtual_layout()), options_(config.options), scene_delay_(scene.delay_samples()), scene_tail_(scene.tail_samples()),
+      backend_(std::make_unique<Backend>(*find_binaural_filter_set(config.filters), config.block_samples)),
       epoch_(config.epoch) {}
 
 SceneBinauralRenderer::~SceneBinauralRenderer() = default;
@@ -258,53 +332,85 @@ SceneBinauralSetup SceneBinauralRenderer::create(const SceneBinauralConfig& conf
     if (config.sample_rate != binaural_rate) return {RenderError::invalid_sample_rate, {}};
     if (config.block_samples < min_block || config.block_samples > max_block)
         return {RenderError::invalid_block_length, {}};
+    if (!find_binaural_filter_set(config.filters)) return {RenderError::unknown_binaural_filters, {}};
     auto setup = EarRenderer::create(virtual_layout(), binaural_rate, config.epoch, config.options);
     if (!setup.renderer) return {setup.error, {}};
     if (!setup.renderer->supports_objects()) return {RenderError::unsupported_object_layout, {}};
     quiet_backend_logs();
     auto renderer =
-        std::unique_ptr<SceneBinauralRenderer>(new SceneBinauralRenderer(config, std::move(setup.renderer)));
-    if (!renderer->backend_->build()) return {RenderError::backend_failure, {}};
+        std::unique_ptr<SceneBinauralRenderer>(new SceneBinauralRenderer(config, *setup.renderer));
+    if (!renderer->backend_->prepare(renderer->filters(), std::move(setup.renderer))) return {RenderError::backend_failure, {}};
     return {RenderError::none, std::move(renderer)};
 }
 
 RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
     if (broken_) return {RenderError::backend_failure, {}};
     if (drained_) return {RenderError::drained, {}};
-    if (!backend_->oar && !backend_->build()) return {RenderError::backend_failure, {}};
     const auto& info = frame.data().info;
+    if (info.epoch != epoch_) return {RenderError::epoch_mismatch, {}};
+    if (info.sample_rate != binaural_rate) return {RenderError::sample_rate_mismatch, {}};
+    if (rendered_ && info.start_sample != next_sample_) return {RenderError::discontinuity, {}};
     if (info.start_sample + info.sample_count > std::numeric_limits<std::int64_t>::max() - tail_samples())
         return {RenderError::invalid_block_length, {}};
     const auto adapted = adapt(frame, layout_);
     if (adapted.missing_speaker) return {RenderError::missing_speaker, {}, adapted.missing_speaker};
-    auto result = scene_->process(adapted.frame ? *adapted.frame : frame);
+    if (!backend_->find(filters())) {
+        auto setup = EarRenderer::create(layout_, binaural_rate, epoch_, options_);
+        if (!setup.renderer) return {setup.error, {}};
+        if (!backend_->prepare(filters(), std::move(setup.renderer))) return {RenderError::backend_failure, {}};
+    }
+    auto& current = *backend_->find(filters());
+    auto result = current.scene->process(adapted.frame ? *adapted.frame : frame);
     if (!result.audio) return result;
-    auto& audio = *result.audio;
-    broken_ = true; // Until the frame has passed liboar.
+    broken_ = true; // Once the selected path advances, a later failure requires reset.
+    current.input = std::move(result.audio->planes);
+    current.input_end = backend_->position + info.sample_count + scene_tail_;
+    for (auto& instance : backend_->instances) {
+        if (instance.get() == &current || !instance->input_end) continue;
+        if (instance->input_end <= backend_->position) {
+            instance->scene->reset(epoch_);
+            continue;
+        }
+        auto silent = SceneFrame::create({info, {}, {}, {}});
+        auto ringing = instance->scene->process(*silent.frame);
+        if (!ringing.audio) return {ringing.error, {}};
+        instance->input = std::move(ringing.audio->planes);
+    }
     Planes ears;
-    if (const auto error = backend_->render(audio.planes, audio.info.sample_count, ears); error != RenderError::none)
+    if (const auto error = backend_->render(info.sample_count, ears); error != RenderError::none)
         return {error, {}};
     broken_ = false;
     rendered_ = true;
-    next_sample_ = audio.info.start_sample + audio.info.sample_count;
-    return {RenderError::none, RenderedAudio{audio.info, {}, std::move(ears)}};
+    next_sample_ = info.start_sample + info.sample_count;
+    return {RenderError::none, RenderedAudio{info, {}, std::move(ears)}};
 }
 
 std::uint32_t SceneBinauralRenderer::delay_samples() const noexcept {
-    return scene_->delay_samples() + backend_->block - 1;
+    return scene_delay_ + backend_->block - 1;
 }
 
 std::uint32_t SceneBinauralRenderer::tail_samples() const noexcept {
-    return scene_->tail_samples() + filter_length - 1 + backend_->block - 1;
+    return scene_tail_ + filters().length - 1 + backend_->block - 1;
 }
 
 std::uint32_t SceneBinauralRenderer::pending_tail_samples() const noexcept {
-    return rendered_ && !drained_ && !broken_ ? tail_samples() : 0;
+    if (!rendered_ || drained_ || broken_) return 0;
+    return backend_->remaining() + backend_->block - 1;
+}
+
+const BinauralFilterSet& SceneBinauralRenderer::filters() const noexcept { return *backend_->selected; }
+
+RenderError SceneBinauralRenderer::select_filters(std::string_view name) {
+    const auto* set = find_binaural_filter_set(name);
+    if (!set) return RenderError::unknown_binaural_filters;
+    if (!rendered_ && set != backend_->selected) backend_->clear();
+    backend_->selected = set;
+    return RenderError::none;
 }
 
 void SceneBinauralRenderer::drain() noexcept {
     drained_ = true;
-    scene_->drain();
+    backend_->clear();
 }
 
 RenderResult SceneBinauralRenderer::flush() {
@@ -315,11 +421,15 @@ RenderResult SceneBinauralRenderer::flush() {
         return {RenderError::none, {}};
     }
     broken_ = true;
-    const auto scene_tail = scene_->flush();
-    if (scene_tail.error != RenderError::none) return {scene_tail.error, {}};
-    const auto tail = tail_samples();
+    const auto tail = backend_->remaining() + backend_->block - 1;
+    for (auto& instance : backend_->instances) {
+        if (instance->input_end <= backend_->position) continue;
+        auto scene_tail = instance->scene->flush();
+        if (scene_tail.error != RenderError::none) return {scene_tail.error, {}};
+        if (scene_tail.audio) instance->input = std::move(scene_tail.audio->planes);
+    }
     Planes ears;
-    if (const auto error = backend_->render(scene_tail.audio ? scene_tail.audio->planes : Planes(feeds), tail, ears);
+    if (const auto error = backend_->render(tail, ears);
         error != RenderError::none)
         return {error, {}};
     broken_ = false;
@@ -329,8 +439,7 @@ RenderResult SceneBinauralRenderer::flush() {
 
 void SceneBinauralRenderer::reset(std::uint64_t new_epoch) noexcept {
     epoch_ = new_epoch;
-    scene_->reset(new_epoch);
-    backend_->destroy(); // The next frame builds a new one.
+    backend_->clear(); // The next frame builds a new instance.
     next_sample_ = 0;
     rendered_ = drained_ = broken_ = false;
 }
