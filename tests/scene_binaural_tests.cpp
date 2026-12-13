@@ -418,7 +418,7 @@ void lifecycle() {
     auto edge = binaural();
     auto at_end = source(0, 1);
     at_end.info.start_sample = INT64_MAX - edge->tail_samples();
-    CHECK(edge->process(*frame(at_end)).error == RenderError::numeric_overflow);
+    CHECK(edge->process(*frame(at_end)).error == RenderError::invalid_block_length);
     CHECK(edge->pending_tail_samples() == 0);
     --at_end.info.start_sample;
     CHECK(edge->process(*frame(at_end)).audio);
@@ -551,6 +551,19 @@ void filter_switching() {
         for (unsigned e = 0; e < 2; ++e)
             CHECK(largest_difference(got[e], expected[e]) <= 1e-6 * peak(expected[e]));
     }
+    // A short filter may have received enough silence to ring out before
+    // even its first block has been rendered. Keep the partial block.
+    auto short_input = object(impulse(256, 0), 0);
+    auto partial = binaural(1024, {}, "oar-direct");
+    Ears first;
+    append(first, partial->process(*frame(short_input(0, 1))));
+    CHECK(partial->select_filters("oar-ambient") == RenderError::none);
+    append(first, partial->process(*frame(short_input(1, 255))));
+    append(first, partial->flush());
+    auto fixed = render(*binaural(1024, {}, "oar-direct"), short_input, 256);
+    for (unsigned ear = 0; ear < 2; ++ear)
+        CHECK(peak(fixed[ear]) > 0 && largest_difference(std::span(first[ear]).first(fixed[ear].size()),
+                                                        fixed[ear]) < 1e-6);
     // Selecting filters at EOF affects only the next accepted input.
     auto at_end = binaural(256, {}, "oar-direct");
     CHECK(at_end->process(*frame(object(signal, 50)(0, 500))).audio);
