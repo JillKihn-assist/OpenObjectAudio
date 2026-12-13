@@ -499,6 +499,13 @@ static void test_seek(frame_list seek) {
     const ooa_audio_buffer output = {sizeof(output), speakers, block, planes, NULL};
     const uint64_t epoch = frame_info(start).epoch;
     reject_partial_gain(renderer, refused, &output);
+    const ooa_head_pose pose = {sizeof(pose), 0, 123, 1, 0, 0, 0};
+    CHECK(api.renderer_add_head_pose(renderer, &pose) == OOA_UNSUPPORTED);
+    ooa_diagnostic pose_error = INIT(ooa_diagnostic);
+    CHECK(api.renderer_diagnostic(renderer, &pose_error) == OOA_OK);
+    CHECK(pose_error.status == OOA_UNSUPPORTED && pose_error.stage == OOA_STAGE_OAR_RENDER &&
+          !pose_error.element_known && pose_error.sample_known && pose_error.sample == pose.sample &&
+          pose_error.message && strstr(pose_error.message, "binaural"));
     render_block(renderer, start, &output);
     check_renderer_recovered(renderer);
     check_speaker_pcm(pcm, units - 1, 0);

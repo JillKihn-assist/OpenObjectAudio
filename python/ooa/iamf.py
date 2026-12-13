@@ -475,7 +475,7 @@ class OarRenderer:
         """Adds the listener's head pose at a sample of the frames' clock to a renderer for
         binaural, as ooa.render.Renderer.add_head_pose. Head-locked elements and those
         rendered as stereo turn with the head."""
-        add_head_pose(self.library, self._live(), sample, pose)
+        add_head_pose(self, sample, pose)
 
     def process(self, frame: IamfFrame) -> RenderedBlock:
         capacity, handle = frame.info().sample_count, frame.handle()

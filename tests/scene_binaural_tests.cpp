@@ -706,6 +706,38 @@ void moving_head() {
             CHECK(largest_difference(std::span(a[e]).first(shared), std::span(b[e]).first(shared)) <= 1e-6 * peak(a[e]));
         }
     }
+    // A sub-degree turn is deferred by liboar. Starting a second set
+    // during that interval must carry the applied pose, not the request.
+    {
+        auto switched = binaural(256, {}, "oar-ambient"), fixed = binaural(256, {}, "oar-direct");
+        for (auto* r : {switched.get(), fixed.get()}) {
+            CHECK(r->add_head_pose(0, pose(30)) == RenderError::none);
+            CHECK(r->add_head_pose(256, pose(30.75)) == RenderError::none);
+            CHECK(r->add_head_pose(512, pose(31.5)) == RenderError::none);
+        }
+        const auto later = masked(256, total);
+        Ears got;
+        append(got, switched->process(*frame(later(0, 256))));
+        CHECK(switched->select_filters("oar-direct") == RenderError::none);
+        append(got, switched->process(*frame(later(256, total - 256))));
+        append(got, switched->flush());
+        const auto expected = render(*fixed, later, total);
+        for (unsigned e = 0; e < 2; ++e)
+            CHECK(largest_difference(std::span(got[e]).first(expected[e].size()), expected[e]) < 1e-6);
+    }
+    {
+        auto early = binaural(256, {.decorrelate = true}, "oar-direct");
+        auto ordinary = binaural(256, {.decorrelate = true}, "oar-direct");
+        move(*early, INT64_MIN);
+        move(*ordinary);
+        const auto centre = bed(signal, SpeakerRole::centre);
+        const Scene shifted = [&](std::int64_t start, std::uint32_t count) {
+            auto data = centre(start - INT64_MIN, count);
+            data.info.start_sample = start;
+            return data;
+        };
+        CHECK(render(*early, shifted, total, {1024}, INT64_MIN) == render(*ordinary, centre, total));
+    }
     // A filter set selected on the way starts in the pose of the moment.
     {
         auto switched = binaural(256, {}, "oar-direct"), before = binaural(256, {}, "oar-direct"),

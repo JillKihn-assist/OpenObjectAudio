@@ -87,6 +87,8 @@ public:
 
     // One block per output channel, block_samples long. Codec-invalid input
     // samples are silenced before filtering; source planes remain intact.
+    // Submit frames in timeline order; reset before a seek and re-submit
+    // head poses, since the trajectory consumes past points.
     // Each sub-mix's output
     // mix gain (frame.output_mix_gains[i] for sub-mix i) applies to its own
     // elements. A frame refused by validation leaves the renderer as it was;

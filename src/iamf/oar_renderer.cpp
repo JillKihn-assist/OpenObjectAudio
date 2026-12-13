@@ -586,6 +586,7 @@ OarStatus OarRenderer::drain(std::vector<std::vector<float>>& output) {
 }
 
 OarStatus OarRenderer::add_head_pose(std::int64_t sample, const HeadPose& pose) {
+    if (const auto status = state_->usable(); status != OarStatus::ok) return status;
     if (state_->config.target != OarTarget::binaural)
         return state_->fail(OarStatus::unsupported, "head poses need a binaural target");
     if (!state_->head.add(sample, pose))

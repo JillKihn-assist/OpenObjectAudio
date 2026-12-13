@@ -61,7 +61,7 @@ class HeadPoseStruct(C.Structure):
                 ("z", F64)]
 
 
-def add_head_pose(library, handle, sample: int, pose: Sequence[float]) -> None:
+def add_head_pose(renderer, sample: int, pose: Sequence[float]) -> None:
     if not isinstance(sample, int) or isinstance(sample, bool):
         raise TypeError("sample must be an integer")
     if not -(1 << 63) <= sample < (1 << 63):
@@ -69,7 +69,7 @@ def add_head_pose(library, handle, sample: int, pose: Sequence[float]) -> None:
     value = sized(HeadPoseStruct)
     value.sample = sample
     value.w, value.x, value.y, value.z = pose
-    status = _call(library, "renderer_add_head_pose", handle, C.addressof(value))
+    status = _call(renderer.library, "renderer_add_head_pose", renderer._live(), C.addressof(value))
     if status != OK:
         raise Error("renderer_add_head_pose", status)
 
@@ -537,7 +537,7 @@ class Renderer:
         both x right, y front, z up. Turning left by a is (cos(a/2), 0, 0, sin(a/2)).
         Give poses in order of time, before the frames they apply to; the head turns
         from each to the next and stays after the last. reset() discards them."""
-        add_head_pose(self.library, self._live(), sample, pose)
+        add_head_pose(self, sample, pose)
 
     def process(self, frame: Union[NativeFrame, SceneFrame]) -> RenderedBlock:
         """Renders one whole frame into Python-owned planes."""

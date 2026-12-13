@@ -11,6 +11,7 @@ extern "C" {
 #include <cmath>
 #include <limits>
 #include <mutex>
+#include <numbers>
 #include <set>
 #include <utility>
 
@@ -239,7 +240,8 @@ struct SceneBinauralRenderer::Backend {
     std::uint32_t filled{};    // Of them, in the block being collected.
     Planes ready;              // Rendered samples not yet delivered, per ear.
     detail::HeadTrajectory head;
-    std::int64_t origin{};     // The media sample of feed sample 0.
+    std::int64_t origin{};     // First input frame's sample, before delay compensation.
+    std::uint32_t delay{};
     HeadPose reached;          // The head's pose at the end of the last block.
 
     Backend(const BinauralFilterSet& set, std::uint32_t block_samples) : block(block_samples), selected(&set) {
@@ -274,12 +276,27 @@ struct SceneBinauralRenderer::Backend {
         return static_cast<std::uint32_t>(end - position);
     }
 
+    std::int64_t media_sample(std::uint64_t offset) const noexcept {
+        if (offset >= delay) return detail::sample_after(origin, offset - delay);
+        const auto before = static_cast<std::int64_t>(delay - offset);
+        return std::max(origin, INT64_MIN + before) - before;
+    }
+
+    // liboar defers sub-degree turns. A newly activated filter must start
+    // at the same effective rotation as the running instances.
+    void advance_pose(std::uint64_t offset) {
+        const auto pose = head.advance(media_sample(offset));
+        const auto dot = pose.w * reached.w + pose.x * reached.x + pose.y * reached.y + pose.z * reached.z;
+        if (std::abs(dot) <= std::cos(std::numbers::pi / 360)) reached = pose;
+    }
+
     // Renders the collected block through every set and queues the sum.
     RenderError render_block() {
         if (!head.empty()) {
             // At the start of the stream the head is already in its pose.
-            if (position == block) reached = head.advance(origin);
-            const auto next = head.advance(detail::sample_after(origin, position));
+            if (position == block) advance_pose(0);
+            const auto previous = reached;
+            advance_pose(position);
             for (auto& instance : instances) {
                 // A first block takes the pose at its end throughout: a silent
                 // block before it leaves the head where this block starts.
@@ -287,13 +304,12 @@ struct SceneBinauralRenderer::Backend {
                     auto bed = instance->bed, lfe = instance->lfe;
                     std::fill(instance->bed.begin(), instance->bed.end(), 0.0f);
                     std::fill(instance->lfe.begin(), instance->lfe.end(), 0.0f);
-                    if (!instance->turn(reached) || !instance->render()) return RenderError::backend_failure;
+                    if (!instance->turn(previous) || !instance->render()) return RenderError::backend_failure;
                     instance->bed = std::move(bed);
                     instance->lfe = std::move(lfe);
                 }
-                if (!instance->turn(next)) return RenderError::backend_failure;
+                if (!instance->turn(reached)) return RenderError::backend_failure;
             }
-            reached = next;
         }
         for (std::size_t i = 0; i < instances.size(); ++i) {
             if (!instances[i]->render()) return RenderError::backend_failure;
@@ -412,8 +428,10 @@ RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
         if (!ringing.audio) return {ringing.error, {}};
         instance->input = std::move(ringing.audio->planes);
     }
-    if (!rendered_)
-        backend_->origin = std::max(info.start_sample, INT64_MIN + std::int64_t{scene_delay_}) - scene_delay_;
+    if (!rendered_) {
+        backend_->origin = info.start_sample;
+        backend_->delay = scene_delay_;
+    }
     Planes ears;
     if (const auto error = backend_->render(info.sample_count, ears); error != RenderError::none)
         return {error, {}};
