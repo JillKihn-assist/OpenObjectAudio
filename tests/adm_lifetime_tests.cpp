@@ -271,7 +271,8 @@ constexpr std::array layouts{Layout{OOA_STEREO, 2}, Layout{OOA_5_1, 6}, Layout{O
 struct Output {
     Renderer renderer{nullptr, api.renderer_destroy};
     std::array<std::uint32_t, max_channels> roles{};
-    std::array<std::array<float, max_read>, max_channels> pcm{};
+    // On the heap: a few sets of outputs would overflow a 1 MB default stack.
+    std::vector<std::array<float, max_read>> pcm = std::vector<std::array<float, max_read>>(max_channels);
 };
 using Outputs = std::array<Output, layouts.size()>;
 
@@ -320,7 +321,7 @@ struct Block {
     std::uint32_t count{};
     std::uint64_t epoch{};
     Programme programme{};
-    std::array<std::array<float, max_read>, tracks> signals{};
+    std::vector<std::array<float, max_read>> signals = std::vector<std::array<float, max_read>>(tracks);
     std::array<bool, tracks> present{};
     const Outputs* outputs{};
 };
