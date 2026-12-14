@@ -266,8 +266,9 @@ void rejected_bindings() {
     CHECK(stream.feed(true, {pair_metadata(32, {})}).error == "unsupported_dts_uhd_object_smoothing");
     CHECK(stream.feed(true, {pair_metadata()}, 0, epoch, 4).error == "missing_dts_uhd_object_waveform");
     // IDs 9 and 5 both point to the second waveform in chunk 3.
+    // Two references still leave the first waveform unassigned.
     CHECK(stream.feed(true, {{1, 0x0a, 0x4a, 5, 0xdd, 8, 0x80, 0x0c, 0x0b, 0xba, 0x11, 0, 0x18, 0}}).error ==
-          "unsupported_dts_uhd_shared_waveform");
+          "unbound_dts_uhd_waveform");
     // One source mapped to the second waveform leaves the first unassigned.
     CHECK(stream.feed(true, {{1, 2, 0x40, 0xbb, 0xa1, 0x10, 0x0b, 0x27, 0x6b, 0x8c, 0x60, 0}}).error ==
           "unbound_dts_uhd_waveform");

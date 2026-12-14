@@ -65,6 +65,7 @@ int main(int argc, char** argv) {
     write("movement.dtsuhd", movement({0, 0}), 1);
     write("smooth.dtsuhd", movement({22, 31}), 1);
     write("groups.dtsuhd", dts_uhd_fixture::groups(), 1);
+    write("shared.dtsuhd", dts_uhd_fixture::shared(), 1);
     write("scales.dtsuhd", scale_sweep(), 1);
     write("point-activity.dtsuhd", dts_uhd_fixture::point_activity(), 1);
     write("multipoint.dtsuhd", dts_uhd_fixture::multipoint(), 1);

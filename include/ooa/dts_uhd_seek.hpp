@@ -15,6 +15,23 @@
 
 namespace ooa {
 
+// One selectable UHD presentation. The configuration owns its ID list.
+// An older library rejects the selection flag instead of playing defaults.
+inline ooa_dts_config dts_uhd_config(std::span<const std::uint8_t> object_ids = {}) {
+    ooa_dts_config input{};
+    input.struct_size = sizeof(input);
+    input.presentation = OOA_DTS_UHD_OBJECTS;
+    input.input_mode = OOA_ACCESS_UNIT;
+    if (!object_ids.empty()) {
+        if (object_ids.size() > OOA_DTS_MAX_OBJECT_IDS)
+            throw std::invalid_argument("too many DTS-UHD object IDs");
+        input.required_flags = OOA_DTS_SELECT_OBJECTS;
+        input.object_count = static_cast<std::uint32_t>(object_ids.size());
+        std::copy(object_ids.begin(), object_ids.end(), input.object_ids);
+    }
+    return input;
+}
+
 // Worker-side adapter over ABI 1.10. Index complete, immutable access units
 // in decode order. Offsets are in the caller's byte source, so interleaved
 // MP4 tracks need neither a second file nor a copy of the elementary stream.
@@ -51,16 +68,13 @@ public:
     struct PacketInfo { std::uint32_t sample_count, signal_count; };
 
     explicit DtsUhdSeekIndex(ooa_render_config config, std::uint64_t interval = 24000,
-                             std::size_t max_checkpoints = 128)
+                             std::size_t max_checkpoints = 128, std::span<const std::uint8_t> object_ids = {})
         : interval_(interval), limit_(max_checkpoints), rate_(config.sample_rate) {
         if (!interval || !max_checkpoints || config.profile != OOA_SCENE_PROFILE)
             throw std::invalid_argument("expected a scene target and positive checkpoint settings");
         check(ooa_get_api(1, 10, sizeof(api_), &api_));
-        ooa_dts_config input{};
-        input.struct_size = sizeof(input);
+        auto input = dts_uhd_config(object_ids);
         input.epoch = config.epoch;
-        input.presentation = OOA_DTS_UHD_OBJECTS;
-        input.input_mode = OOA_ACCESS_UNIT;
         ooa_dts_reader* reader{};
         check(api_.dts_create(&input, &reader));
         live_.reader = Reader(reader, api_.dts_destroy);

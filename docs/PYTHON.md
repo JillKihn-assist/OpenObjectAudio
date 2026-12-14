@@ -74,7 +74,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## DTS 声道与 DTS-UHD 点对象
 
-`library.dts_reader(input_mode="byte_stream", presentation="auto", epoch=0, start_sample=0, source_byte_offset=0)` 创建 `ooa.dts.DtsReader`（ABI 1.8）。Python 默认按任意长度的非空分块读取裸流。使用 `input_mode="access_unit"` 时，每块须包含一个完整的访问单元（AU）。容器解封装、预卷与时间线裁剪由调用方负责。
+`library.dts_reader(input_mode="byte_stream", presentation="auto", object_ids=None, epoch=0, start_sample=0, source_byte_offset=0)` 创建 `ooa.dts.DtsReader`。基础读取需要 ABI 1.8，显式选择对象需要 ABI 1.11。Python 默认按任意长度的非空分块读取裸流。使用 `input_mode="access_unit"` 时，每块须包含一个完整的访问单元（AU）。容器解封装、预卷与时间线裁剪由调用方负责。
 
 | `presentation` | 所需能力 | 场景内容 |
 | --- | --- | --- |
@@ -102,15 +102,25 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `standard_heights` | 本帧已还原固定 7.1.4 的四路高度信号 |
 | `compatibility_fallback` | 检测到较低档位的解码结果或初始残差恢复。逐样本精度需单独验证 |
 | `access_unit_bytes` | 此 AU 的字节数。分块读取时 `push()` 还可能接受下一 AU 的部分帧头 |
+| `available_ids` | 本帧可选的码流对象和组 ID，包含默认关闭的成员 |
+| `active_ids` | 应用选择和组掩码后，本帧实际启用的对象和组 ID |
+
+ABI 1.11 起，`uhd_xll` 帧以升序整数元组返回两组 ID。空元组表示该集合为空。声道床和仅返回旧版信息的库在这两个字段上均给出 `None`。可以先按默认选择读取 `available_ids`，再将所需 ID 传给新读取器的 `object_ids`。
 
 DTS-UHD 的 `elements` 列出活跃点对象，每个元素按 `signal_ids` 绑定波形。`updates` 给出绝对样本位置、笛卡尔坐标与线性增益。目标位置和增益在每个更新区间内保持恒定。32、44.1、48 kHz 时每个区间为 512 样本，64、88.2、96 kHz 时为 1,024 样本。PCM 保留解码波形，渲染器应用一次对象增益，并按 `Element.gain_smoothing` 逐样本平滑各扬声器增益。预测帧省略平滑参数时，沿用同一对象的上一值。
 
-对象组通过默认掩码选择活动对象。切组时同一信号可以改由另一个元素使用。类型 7 在首次登记的索引范围内支持点的停用和恢复，每次传输的点数取 3 至 60 之间且非 2 的幂的整数。暂时停用的点保留元素，目标增益为零。同一对象的各点拥有独立的 `Element.id` 和运动轨迹，共享同一个信号 ID。通过 `scene.plane(element.signal_ids[0])` 可取得共用的 PCM 平面。
+`object_ids=None` 沿用码流默认选择。使用 `presentation="uhd_objects"` 时，可传入 1 至 32 个互异的码流 ID，例如 `library.dts_reader(presentation="uhd_objects", object_ids=[7, 11])`。ID 为 0 至 255 的整数，224 至 255 表示[对象组](formats/dts-uhd-objects.md#对象组)。类型错误（含 `bool`）抛出 `TypeError`，空列表、重复 ID、越界或呈现模式不匹配抛出 `ValueError`。在支持 DTS-UHD 的 ABI 1.8 至 1.10 库上显式选择对象时，封装抛出 `ooa.Error`（`unsupported`）。
+
+读取器在创建时复制选择，`reset()` 和 `clone()` 均保留它。每帧先仅启用所选 ID，再按码流规则展开活动组。组掩码的 0 位也会关闭直接选中的成员。当前帧缺席的 ID 对该帧没有贡献。多个活动对象可以共享同一 PCM 平面，各自使用独立的位置和增益。
+
+类型 7 在首次登记的索引范围内支持点的停用和恢复，每次传输的点数取 3 至 60 之间且非 2 的幂的整数。暂时停用的点保留元素，目标增益为零。同一对象的各点拥有独立的 `Element.id` 和运动轨迹，共享同一个信号 ID。通过 `scene.plane(element.signal_ids[0])` 可取得共用的 PCM 平面。
 
 ```python
 with library.dts_reader(presentation="uhd_objects") as reader:
     for frame in reader.decode(ooa.read_chunks("objects.dtsuhd")):
         with frame:
+            info = frame.dts_info()
+            print(info.available_ids, info.active_ids)
             scene = frame.copy()
         for element in scene.elements:
             print(element.id, element.signal_ids, element.gain_smoothing)

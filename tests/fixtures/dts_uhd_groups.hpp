@@ -22,9 +22,9 @@ inline Bits header(bool sync, std::initializer_list<unsigned> ids) {
     return md;
 }
 
-// Type 6 single point or type 7 triplet, one XLL channel per object.
+// Type 6 single point or type 7 triplet referencing one XLL channel.
 inline void source(Bits& md, unsigned waveform, std::initializer_list<unsigned> azimuths,
-                   unsigned gain = 60, bool fixed = true, bool active = true) {
+                   unsigned gain = 60, bool fixed = true, bool active = true, unsigned smoothing = 0) {
     const bool triplet = azimuths.size() == 3;
     md.put(1, 1); md.put(1, fixed); md.put(1, active);
     md.put(3, triplet ? 7 : 6); md.put(3, 7); md.put(1, 0);
@@ -39,7 +39,7 @@ inline void source(Bits& md, unsigned waveform, std::initializer_list<unsigned> 
         if (triplet) md.put(2, index++);
         md.put(2, 1); md.put(8, azimuth); md.put(1, 0);
     }
-    md.put(2, 3); md.put(5, 0); md.put(1, 0); // Immediate step, no extension.
+    md.put(2, 3); md.put(5, smoothing); md.put(1, 0); // Explicit lambda, no extension.
 }
 
 // Table 7-21. New groups and membership updates always carry a mask.
@@ -91,6 +91,32 @@ inline Bytes groups() {
         const auto next = access_unit(std::move(update.data), i);
         bytes.insert(bytes.end(), next.begin(), next.end());
     }
+    return bytes;
+}
+
+// Three 512-sample AUs at 48 kHz. Static group 224 enables both dynamic
+// objects on waveform 1. The independent centre stays on waveform 0.
+inline Bytes shared() {
+    using namespace group_data;
+    auto first = header(true, {7, 11, 15, 224});
+    source(first, 1, {100}, 60, false, false, 22); // FL, unity, lambda 0.9978.
+    source(first, 1, {140}, 54, false, false, 31); // FR, 23170/32768, lambda 0.9999.
+    source(first, 0, {120});
+    first.put(2, 3); members(first, {7, 11}, 3); first.put(1, 0);
+    auto bytes = access_unit(std::move(first.data), 0);
+
+    auto change = header(false, {11, 7});
+    change.put(4, 0b1111); change.put(6, 60); // 11: unity, move to FL.
+    change.put(1, 1); change.put(8, 100); change.put(2, 0);
+    change.put(4, 0b1111); change.put(6, 48); // 7: 16423/32768, hold FL.
+    change.put(3, 0); // Hold azimuth and lambda, no extension.
+    const auto next = access_unit(std::move(change.data), 1);
+    bytes.insert(bytes.end(), next.begin(), next.end());
+
+    auto hold = header(false, {7, 11});
+    hold.put(5, 0b11000); hold.put(5, 0b11000); // Keep both targets and lambdas.
+    const auto last = access_unit(std::move(hold.data), 2);
+    bytes.insert(bytes.end(), last.begin(), last.end());
     return bytes;
 }
 

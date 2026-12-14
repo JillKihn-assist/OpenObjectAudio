@@ -67,7 +67,7 @@ flowchart TD
 | `formats/eac3` | 同步帧、AU 分组、BSI、EMDF、OAMD/JOC payload 定界 | `core` | framing 缓冲、原生语法状态 |
 | `codecs/eac3` | 基础 E-AC-3 PCM、原始声道顺序、codec 延迟与增益状态 | `core`、选定 codec 后端 | codec 历史和输出队列 |
 | DTS 分帧和固定高度 | Core、ExSS、XLL、DTS-UHD 分帧，附加四路高度采样 | 核心位读取器和格式字段 | 帧边界、预测历史、声道组 |
-| DTS-UHD 对象解码 | 单呈现目录与元数据、独立 XLL 源、波形到点对象的绑定 | 位读取器、XLL 预测与残差、场景 | 逻辑音频块、对象状态、采样时钟 |
+| DTS-UHD 对象解码 | 单呈现目录与元数据、对象与组选择、独立 XLL 源、波形到点对象的绑定 | 位读取器、XLL 预测与残差、场景 | 逻辑音频块、对象状态、采样时钟 |
 | DTS 声道解码 | 解码兼容床，按声道身份和样本时钟还原固定 7.1.4 | DTS 分帧与高度、几何、与 E-AC-3 共用的编解码后端 | 解码历史、呈现选择、PCM |
 | IEC 61937 封装 | 完整 AU 到载波周期 | 帧解析器、TrueHD 时钟 | 载波格式和待排空 MAT 周期 |
 | `codecs/joc` | QMF、重构参数和对象信号合成 | `core`、基础 PCM 与定界后的 JOC 数据 | 滤波、插值和重构历史 |
@@ -81,6 +81,8 @@ flowchart TD
 表中的目录是目标职责映射，迁移可随功能实现分批完成。启用 ADM 的 `libooa` 与实验性 C++ 套件的 `libooa_adm` 共享读取器实现，各自链接固定依赖并独立安装。C 接口借用宿主的同步 `read_at` 数据源，向宿主交付独立持有的帧和元数据。C++ 套件接收独占流或打开文件，公共头使用第一方和标准库类型。
 
 `OOA_FFMPEG_PREFIX` 选择唯一的产品 FFmpeg 版本和构建。E-AC-3、DTS、IAMF 的 AAC 以及文件解封装按需链接相同的归档。IAMF 的 Opus/AAC 对照测试使用单独的测试配置。固定高度的解码与逆折叠由 OOA 实现，扬声器身份随 PCM 交付。原始 DTS 帧和 XLL 声道组可独立验证。DTS-UHD 点对象分支由 OOA 读取目录、解码 XLL 和匹配逻辑信号，独立于 FFmpeg。两个分支在 `SceneFrame` 层汇合，宿主沿用原有帧引用和渲染接口。
+
+DTS-UHD 读取器持有宿主的 ID 选择。元数据解码器保存码流原有的活动标志和组引用，逐帧先应用选择再展开组。绑定器为每条波形保留一个 PCM 平面，按活动对象与点索引生成独立元素。C 帧通过 `dts_frame_info` 交付本帧可选和生效的 ID。渲染器只消费场景元素与信号。
 
 IAMF 和 DTS-UHD 共用 [MP4 索引读取器](../src/container/mp4_index.hpp)，按轨道 ID 解析采样表、媒体时间与分片。IAMF 适配器负责 `iacb` 描述符与预卷组，DTS-UHD 适配器负责 `udts`、同步点和访问单元边界。CLI 通过现有 DTS C 接口逐包解码，DTS-UHD 和 TrueHD 共用编辑区间到 PCM 样本的换算。
 

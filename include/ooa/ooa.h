@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 10u
+#define OOA_ABI_MINOR 11u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -669,15 +669,18 @@ typedef struct {
        and OOA_FRAME_GAIN_SMOOTHING in ooa_frame_desc.required_flags. */
     double gain_smoothing;
 } ooa_element_desc;
-/* Query either flag or both for OOA_CAP_DTS_UHD_OBJECTS, OOA_CAP_SCENE_RENDER
-   or OOA_CAP_SCENE_BINAURAL. Older libraries reject unknown required flags. */
+/* OOA_CAP_DTS_UHD_OBJECTS accepts all three query flags in combination.
+   OOA_CAP_SCENE_RENDER and OOA_CAP_SCENE_BINAURAL accept the first two.
+   Older libraries reject unknown required flags. */
 enum {
     /* ABI 1.9. Required in ooa_frame_desc for nonzero gain_smoothing. */
     OOA_FRAME_GAIN_SMOOTHING = 1u,
     /* ABI 1.10. Set in ooa_render_config.required_flags to retain history for
        stationary scene binaural playback. Speaker scenes and native DTS-UHD
        object readers already retain the required state. */
-    OOA_SCENE_CLONEABLE = 2u
+    OOA_SCENE_CLONEABLE = 2u,
+    /* ABI 1.11. Required in ooa_dts_config for explicit UHD object IDs. */
+    OOA_DTS_SELECT_OBJECTS = 4u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1230,6 +1233,7 @@ typedef struct {
    OOA_DTS_UHD_OBJECTS. It does not require the Core/HD decode backend. */
 typedef struct ooa_dts_reader ooa_dts_reader;
 enum { OOA_DTS_AUTO, OOA_DTS_COMPATIBILITY_BED, OOA_DTS_UHD_OBJECTS };
+enum { OOA_DTS_MAX_OBJECT_IDS = 32 };
 enum {
     OOA_DTS_UNKNOWN, OOA_DTS_CORE, OOA_DTS_ES, OOA_DTS_96_24,
     OOA_DTS_HD_HRA, OOA_DTS_HD_MA, OOA_DTS_HD_MA_X, OOA_DTS_HD_MA_X_IMAX, OOA_DTS_EXPRESS,
@@ -1243,6 +1247,13 @@ typedef struct {
     uint64_t epoch;
     int64_t start_sample;
     uint64_t source_byte_offset;
+    /* ABI 1.11. For OOA_DTS_UHD_OBJECTS, set required_flags to
+       OOA_DTS_SELECT_OBJECTS and list 1..32 distinct object (0..223)
+       or group (224..255) IDs. This replaces defaults before group masks
+       are applied. Missing IDs contribute no elements. Selection stays
+       fixed across reset and clone. Zero count and flags use defaults. */
+    uint32_t object_count;
+    uint8_t object_ids[OOA_DTS_MAX_OBJECT_IDS];
 } ooa_dts_config;
 /* profile identifies the channel decoder label or native UHD XLL. standard_heights confirms four
    reconstructed height signals on this frame. compatibility_fallback reports
@@ -1250,6 +1261,10 @@ typedef struct {
 typedef struct {
     OOA_OUT_HEADER;
     uint32_t profile, compatibility_fallback, standard_heights, access_unit_bytes;
+    /* ABI 1.11. UHD object and group IDs including inherited definitions.
+       ID n is bit (n % 32) of word (n / 32). active_ids reports effective
+       activity after selection and group masks. Both are zero for Core/HD. */
+    uint32_t available_ids[8], active_ids[8];
 } ooa_dts_info;
 
 /* create/receive clear the output handle before validation. Frame getters,

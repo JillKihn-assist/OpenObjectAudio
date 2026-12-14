@@ -41,6 +41,18 @@ void check_pcm(EarRenderer& renderer, const SceneFrame& frame, unsigned start, a
 }
 #endif
 
+void check_waveforms(const SceneFrame& frame, unsigned start) {
+    const auto& data = frame.data();
+    CHECK(data.info.start_sample == start && data.info.sample_count == 512);
+    CHECK(data.info.sample_rate == 48000 && data.planes.size() == 2);
+    for (unsigned channel : {0u, 1u}) {
+        const auto* plane = frame.plane(SignalId{769 + channel});
+        CHECK(plane && plane->samples.size() == 512);
+        for (unsigned t = 0; t < 512; ++t)
+            CHECK(plane->samples[t] == fixture::sample(channel, start + t) / 32768.0);
+    }
+}
+
 void shared_alternatives() {
     const auto bytes = fixture::groups();
     std::span<const std::uint8_t> input{bytes};
@@ -61,14 +73,8 @@ void shared_alternatives() {
         const auto result = decoder.decode(au.frame, 1, start);
         if (!result) throw std::runtime_error(std::string(result.error));
         const auto& data = result.frame->data();
-        CHECK(data.info.start_sample == start && data.info.sample_count == 512);
-        CHECK(data.planes.size() == 2 && data.elements.size() == (i < 2 ? 2 : 1));
-        for (unsigned channel : {0u, 1u}) {
-            const auto* plane = result.frame->plane(SignalId{769 + channel});
-            CHECK(plane && plane->samples.size() == 512);
-            for (unsigned t = 0; t < 512; ++t)
-                CHECK(plane->samples[t] == fixture::sample(channel, start + t) / 32768.0);
-        }
+        check_waveforms(*result.frame, start);
+        CHECK(data.elements.size() == (i < 2 ? 2 : 1));
 
         // The child group's first reference occupies the least significant
         // bit. The last AU replaces both the ordering and number of references.
@@ -95,6 +101,68 @@ void shared_alternatives() {
             if (centre && role == SpeakerRole::centre) return fixture::sample(0, t);
             if (left && role == SpeakerRole::front_left) return fixture::sample(1, t);
             if (right && role == SpeakerRole::front_right) return right_gain * fixture::sample(1, t);
+            return 0;
+        });
+#endif
+    }
+    CHECK(input.empty());
+}
+
+void concurrent_objects() {
+    constexpr double lambda7 = 0.9978, lambda11 = 0.9999;
+    constexpr double reduced_gain = 16423.0 / 32768;
+    const auto bytes = fixture::shared();
+    std::span<const std::uint8_t> input{bytes};
+    DtsUhdDirectoryProbe probe;
+    DtsUhdObjects objects;
+    DtsUhdSceneDecoder decoder;
+#ifdef OOA_TEST_EAR_RENDERER
+    auto setup = EarRenderer::create(layout, 48000, 1);
+    CHECK(setup.renderer);
+#endif
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto au = probe.probe_frame(input, true);
+        CHECK(au.status == DtsProbeStatus::frame_ready && au.frame.sync_frame == (i == 0));
+        CHECK(au.frame.metadata.size() == 1);
+        input = input.subspan(au.consumed_bytes);
+        const auto md = objects.parse(au.frame.metadata.front().bytes, au.frame.sync_frame, au.frame.frame_duration);
+        CHECK(md && md.sources.size() == 3 && md.sources.front().object_id == (i == 1 ? 11u : 7u));
+        const unsigned start = i * 512;
+        const auto result = decoder.decode(au.frame, 1, start);
+        if (!result) throw std::runtime_error(std::string(result.error));
+        check_waveforms(*result.frame, start);
+        const auto& elements = result.frame->data().elements;
+        CHECK(elements.size() == 3);
+        const auto check = [&](unsigned id, unsigned channel, unsigned code, double lambda, double x, double gain) {
+            const auto s = std::ranges::find(md.sources, id, &DtsUhdSource::object_id);
+            CHECK(s != md.sources.end() && s->active && s->smoothing_code == code);
+            CHECK(s->source_index == 0 && s->audio_chunk_index == 3 && s->waveform_index == channel);
+            const ElementId element{1 + 256 * id};
+            const auto e = std::ranges::find(elements, element, &SceneElement::id);
+            CHECK(e != elements.end() && std::abs(result.frame->gain_smoothing(element) - lambda) < 1e-12);
+            const auto& object = std::get<MonoObject>(e->content);
+            CHECK(object.signal == SignalId{769 + channel});
+            const auto state = sample_physical(std::get<PhysicalRamp>(motion_at(object, start)), start);
+            CHECK(state.gain == gain && std::abs(state.position.x - x) < 1e-12);
+            CHECK(state.position.y > 0 && state.position.z == 0);
+        };
+        check(7, 1, 22, lambda7, -0.5, i == 0 ? 1.0 : reduced_gain);
+        check(11, 1, 31, lambda11, i == 0 ? 0.5 : -0.5, i == 0 ? right_gain : 1.0);
+        check(15, 0, 0, 0.0, 0.0, 1.0);
+#ifdef OOA_TEST_EAR_RENDERER
+        // TS 103 584 §5.2.4. Superpose the two step responses on FL.
+        // Object 11's old FR feed decays independently after the move.
+        check_pcm(*setup.renderer, *result.frame, start, [](SpeakerRole role, unsigned t) -> double {
+            const auto step = [t](double lambda, unsigned at) {
+                return t < at ? 0.0 : 1.0 - std::pow(lambda, t - at + 1);
+            };
+            if (role == SpeakerRole::front_left) {
+                const double left7 = step(lambda7, 0) + (reduced_gain - 1.0) * step(lambda7, 512);
+                return (left7 + step(lambda11, 512)) * fixture::sample(1, t);
+            }
+            if (role == SpeakerRole::front_right)
+                return right_gain * (step(lambda11, 0) - step(lambda11, 512)) * fixture::sample(1, t);
+            if (role == SpeakerRole::centre) return fixture::sample(0, t);
             return 0;
         });
 #endif
@@ -327,23 +395,12 @@ void rejected_bindings() {
     CHECK(unbound.status == DtsProbeStatus::frame_ready);
     const auto missing = decoder.decode(unbound.frame, 1, 0);
     CHECK(!missing && missing.stage == DtsUhdSceneStage::binding && missing.error == "missing_dts_uhd_object_waveform");
-
-    const auto bytes = fixture::groups();
-    const auto first = probe.probe_frame(bytes, true);
-    CHECK(first.status == DtsProbeStatus::frame_ready && decoder.decode(first.frame, 1, 0));
-    auto both = header(false, {224});
-    both.put(3, 0b001); both.put(2, 3); both.put(1, 0);
-    const auto collision = access_unit(std::move(both.data), 1);
-    const auto next = probe.probe_frame(collision, true);
-    CHECK(next.status == DtsProbeStatus::frame_ready);
-    const auto scene = decoder.decode(next.frame, 1, 512);
-    CHECK(!scene && scene.stage == DtsUhdSceneStage::binding && scene.error == "unsupported_dts_uhd_shared_waveform");
-    CHECK(decoder.decode(next.frame, 1, 512).stage == DtsUhdSceneStage::timeline);
 }
 } // namespace
 
 int main() try {
     shared_alternatives();
+    concurrent_objects();
     static_membership();
     overlap_and_mask_history();
     group_lifetime();

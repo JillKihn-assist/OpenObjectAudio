@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from cli_tests import wav_payload
+from cli_tests import wav_payload, wave_planes
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import mp4, pcm_track, track
 
@@ -16,7 +16,9 @@ from dts_mp4_fixture import mp4, pcm_track, track
 class DtsSeekTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.features = json.loads(subprocess.check_output([cli, "capabilities"]))["features"]
+        caps = json.loads(subprocess.check_output([cli, "capabilities"]))
+        cls.features = caps["features"]
+        cls.selection = caps["dts_uhd_object_selection"]
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -39,14 +41,17 @@ class DtsSeekTests(unittest.TestCase):
         size, = struct.unpack_from("<I", wave, offset - 4)
         return wave[offset:offset+size], wav_payload(self.wav), rows(self.report.read_text(encoding="utf-8"))
 
-    def compare(self, source, cuts, *options, target="5.1.2", rate=48000, seek=()):
+    def compare(self, source, cuts, *options, target="5.1.2", rate=48000, seek=(), object_ids=()):
+        options += tuple(f"--dts-object={value}" for value in object_ids)
         fmt, pcm, report = self.render(source, target, *options)
+        self.assertEqual(report[0].get("dts_object_ids"), list(object_ids) or None)
         channels = 2 if target in ("2.0", "binaural") else 8
         self.assertEqual(struct.unpack_from("<HI", fmt, 2), (channels, rate))
         self.assertEqual(len(pcm), report[-1]["exported_samples"] * channels * 4)
         lines = [f"{start}\t{count}" if i else f"{start} {count}" for i, (start, count) in enumerate(cuts)]
         self.ranges.write_text("\n".join(lines), encoding="ascii")
         actual_fmt, actual, report = self.render(source, target, *options, "--ranges", self.ranges, *seek)
+        self.assertEqual(report[0].get("dts_object_ids"), list(object_ids) or None)
         self.assertEqual(actual_fmt, fmt)
         requests = [row for row in report if row["type"] == "range"]
         self.assertEqual([(r["start"], r["count"]) for r in requests], cuts)
@@ -121,6 +126,29 @@ class DtsSeekTests(unittest.TestCase):
                                            target=target, seek=("--interval", "2048"))
                 self.assertEqual(requests[0]["checkpoint_frame"], 4096)
 
+    def test_selection_in_raw_and_edited_movie_checkpoints(self):
+        raw = self.work / "groups.dtsuhd"
+        if not self.selection:
+            self.ranges.write_text("0 512\n", encoding="ascii")
+            self.reject("render", raw, "--target", "5.1.2", "--dts-object", "7",
+                        "--ranges", self.ranges, "--output", self.wav)
+            return
+        # At 90 kHz these edits copy [384,896) and [1536,2048).
+        grouped = track(raw, edits=((384, 960), (1536, 960)))
+        settings = ("--interval", "512")
+        for ids in ((7, 11), (255,), (0,)):
+            with self.subTest(ids=ids):
+                self.compare(raw, [(384, 512), (1536, 512)], object_ids=ids, seek=settings)
+                edited = wav_payload(self.wav)
+                self.assertEqual(any(any(p) for p in wave_planes(self.wav)), ids != (0,))
+                for fragmented in (False, True):
+                    data, _ = mp4(pcm_track(), grouped, fragmented=fragmented)
+                    self.movie.write_bytes(data)
+                    requests, _ = self.compare(self.movie, [(512, 512), (511, 2), (0, 1024)],
+                                               "--stream", "1", object_ids=ids, seek=settings)
+                    self.assertEqual(requests[0]["checkpoint_frame"], 1536)
+                    self.assertEqual(clip(wav_payload(self.wav), 514, 1538), edited)
+
     def test_binaural_history_and_delayed_tail(self):
         if not self.features["scene_binaural"]:
             self.skipTest("scene binaural renderer unavailable")
@@ -132,6 +160,13 @@ class DtsSeekTests(unittest.TestCase):
             with self.subTest(filters=filters):
                 requests, _ = self.compare(self.movie, cuts, *filters, target="binaural", seek=("--interval", "1024"))
                 self.assertGreater(requests[0]["checkpoint_frame"], 0)
+                if not self.selection:
+                    continue
+                # Restore only object 7, including its accumulated filter history.
+                full_mix = wav_payload(self.wav)
+                self.compare(self.movie, cuts, *filters, target="binaural", seek=("--interval", "1024"),
+                             object_ids=(7,))
+                self.assertNotEqual(wav_payload(self.wav), full_mix)
 
     def test_default_options_and_stereo(self):
         self.compare(self.double, [(2047, 3), (4095, 1), (0, 4096)], target="2.0", rate=96000)

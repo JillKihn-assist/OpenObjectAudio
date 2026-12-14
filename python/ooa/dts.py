@@ -1,27 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Read DTS channel beds and DTS-UHD XLL point objects as native scene frames (ABI 1.8)."""
+"""Read DTS channel beds and DTS-UHD XLL point objects as native scene frames."""
 from __future__ import annotations
 
 import ctypes as C
 from dataclasses import dataclass
+from itertools import islice
 from typing import Iterable, Iterator
 
 from . import (ACCESS_UNIT, BYTE_STREAM, END, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
                ClosedError, Error, _decoder_diagnostic, signed, sized, unsigned)
-from .scene import NativeFrame
+from .scene import NativeFrame, _has_field
 
 PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x", "hd_ma_x_imax", "express", "uhd_xll")
 PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2}
+SELECT_OBJECTS = 4
+MAX_OBJECT_IDS = 32
 
 
 class Config(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("input_mode", U32), ("presentation", U32),
-                ("epoch", U64), ("start_sample", I64), ("source_byte_offset", U64)]
+                ("epoch", U64), ("start_sample", I64), ("source_byte_offset", U64),
+                ("object_count", U32), ("object_ids", C.c_uint8 * MAX_OBJECT_IDS)]
 
 
 class Info(C.Structure):
     _fields_ = OUT_HEADER + [("profile", U32), ("compatibility_fallback", U32),
-                             ("standard_heights", U32), ("access_unit_bytes", U32)]
+                             ("standard_heights", U32), ("access_unit_bytes", U32),
+                             ("available_ids", U32 * 8), ("active_ids", U32 * 8)]
 
 
 @dataclass(frozen=True)
@@ -31,6 +36,13 @@ class DtsInfo:
     compatibility_fallback: bool
     standard_heights: bool
     access_unit_bytes: int
+    available_ids: tuple[int, ...] | None = None
+    active_ids: tuple[int, ...] | None = None
+
+
+def _ids(words) -> tuple[int, ...]:
+    return tuple(32 * index + bit for index, word in enumerate(words)
+                 for bit in range(word.bit_length()) if word & (1 << bit))
 
 
 class DtsFrame(NativeFrame):
@@ -42,7 +54,11 @@ class DtsFrame(NativeFrame):
         if status != OK:
             raise Error("dts_frame_info", status)
         profile = PROFILES[info.profile] if info.profile < len(PROFILES) else str(info.profile)
-        return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes)
+        available = active = None
+        if profile == "uhd_xll" and _has_field(info, "active_ids"):
+            available, active = _ids(info.available_ids), _ids(info.active_ids)
+        return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
+                       available, active)
 
 
 def _timeline(epoch: int, start_sample: int, source_byte_offset: int):
@@ -57,17 +73,31 @@ def _buffer(data):
 
 
 class DtsReader:
-    """Serial worker for a raw DTS stream or one complete access unit per push."""
+    """Serial worker for a raw DTS stream or one complete access unit per push.
+
+    For uhd_objects, object_ids selects 1–32 distinct bitstream object or group IDs
+    before group masks apply. None uses stream defaults. Reset and clone keep the selection.
+    """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
-                 epoch: int = 0, start_sample: int = 0, source_byte_offset: int = 0):
+                 object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
+                 source_byte_offset: int = 0):
         self.library, self._handle = library, P()
         if input_mode not in ("byte_stream", "access_unit"):
             raise ValueError("input_mode must be byte_stream or access_unit")
         if presentation not in PRESENTATIONS:
             raise ValueError("presentation must be auto, compatibility_bed or uhd_objects")
-        library.require("dts_uhd_objects" if presentation == "uhd_objects" else "dts_decode")
         config = sized(Config)
+        if object_ids is not None:
+            if presentation != "uhd_objects":
+                raise ValueError("object_ids requires presentation='uhd_objects'")
+            ids = [unsigned("object ID", i, 8) for i in islice(object_ids, MAX_OBJECT_IDS + 1)]
+            if not 1 <= len(ids) <= MAX_OBJECT_IDS or len(ids) != len(set(ids)):
+                raise ValueError(f"object_ids must contain 1 to {MAX_OBJECT_IDS} distinct IDs")
+            config.required_flags = SELECT_OBJECTS
+            config.object_count = len(ids)
+            config.object_ids[:len(ids)] = ids
+        library.require("dts_uhd_objects" if presentation == "uhd_objects" else "dts_decode")
         config.input_mode = BYTE_STREAM if input_mode == "byte_stream" else ACCESS_UNIT
         config.presentation = PRESENTATIONS[presentation]
         config.epoch, config.start_sample, config.source_byte_offset = _timeline(epoch, start_sample, source_byte_offset)

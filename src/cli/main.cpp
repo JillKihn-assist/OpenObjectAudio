@@ -33,7 +33,7 @@ using json::value;
 struct Options {
     std::string command, input, output, target;
     std::optional<unsigned> stream, segment;
-    DtsRanges ranges;
+    DtsOptions dts;
     std::optional<uint32_t> programme;    // E-AC-3 independent programme.
     std::optional<std::string> programme_text; // --programme as given: E-AC-3 ID or ADM audioProgrammeID.
     std::optional<uint32_t> presentation; // IAMF mix presentation.
@@ -54,6 +54,8 @@ void usage() {
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render INPUT.dtsuhd [--dts-uhd] --target LAYOUT [--binaural-filters NAME] "
                  "--output FILE.wav [--overwrite]\n"
+                 "DTS-UHD inspect/render: repeat --dts-object ID for 1 to 32 distinct object or group IDs (0-255).\n"
+                 "This implies --dts-uhd and replaces the default selection before active group masks apply.\n"
                  "DTS-UHD render: --ranges FILE [--interval FRAMES] [--max-checkpoints N] exports ordered slices.\n"
                  "Each range line gives a zero-based start frame and positive count after movie edits.\n"
                  "Use --stream N for DTS-UHD in MP4. Raw XLL objects use .dtsuhd, a UHD sync word or --dts-uhd.\n"
@@ -100,7 +102,8 @@ Options parse(int argc, char **argv) {
         flags.add_options()("stream", po::value<int>(), "zero-based container stream index");
     if (inspect || render)
         flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id")(
-            "dts-uhd", po::bool_switch(&o.dts_uhd), "read DTS-UHD XLL point objects");
+            "dts-uhd", po::bool_switch(&o.dts_uhd), "read DTS-UHD XLL point objects")(
+            "dts-object", po::value<std::vector<std::string>>()->composing(), "select a DTS-UHD object or group");
     if (consume) {
         flags.add_options()("segment", po::value<int>(), "zero-based TrueHD clock segment in MKV");
         flags.add_options()("programme", po::value<std::string>(),
@@ -132,19 +135,33 @@ Options parse(int argc, char **argv) {
                   .run(),
               vars);
     po::notify(vars);
+    if (vars.count("dts-object")) {
+        o.dts_uhd = true;
+        const auto &ids = vars["dts-object"].as<std::vector<std::string>>();
+        if (ids.size() > OOA_DTS_MAX_OBJECT_IDS) throw po::error("--dts-object accepts up to 32 IDs");
+        for (const auto &text : ids) {
+            uint8_t id{};
+            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), id);
+            if (error != std::errc{} || end != text.data() + text.size())
+                throw po::error("--dts-object must be an integer from 0 to 255");
+            if (std::ranges::find(o.dts.object_ids, id) != o.dts.object_ids.end())
+                throw po::error("--dts-object IDs must be distinct");
+            o.dts.object_ids.push_back(id);
+        }
+    }
     if (vars.count("ranges")) {
-        o.ranges.file = vars["ranges"].as<std::string>();
-        if (!fs::is_regular_file(o.ranges.file)) throw po::error("--ranges requires a local file");
+        o.dts.ranges_file = vars["ranges"].as<std::string>();
+        if (!fs::is_regular_file(o.dts.ranges_file)) throw po::error("--ranges requires a local file");
         if (vars.count("interval")) {
             const auto interval = vars["interval"].as<int64_t>();
             if (interval <= 0) throw po::error("--interval must be positive");
-            o.ranges.interval = static_cast<uint64_t>(interval);
+            o.dts.interval = static_cast<uint64_t>(interval);
         }
         if (vars.count("max-checkpoints")) {
             const auto limit = vars["max-checkpoints"].as<int64_t>();
             if (limit <= 0 || static_cast<uint64_t>(limit) > SIZE_MAX)
                 throw po::error("expected a positive checkpoint budget");
-            o.ranges.max_checkpoints = static_cast<size_t>(limit);
+            o.dts.max_checkpoints = static_cast<size_t>(limit);
         }
     } else if (vars.count("interval") || vars.count("max-checkpoints")) {
         throw po::error("checkpoint options require --ranges");
@@ -361,6 +378,9 @@ object render_profiles(const ooa_api_v1 &api, uint32_t feature) {
     }
     return supported;
 }
+bool dts_selection_supported(const ooa_api_v1 &api) {
+    return api.abi_minor >= 11 && supports(api, OOA_CAP_DTS_UHD_OBJECTS, OOA_DTS_SELECT_OBJECTS);
+}
 bool dts_seek_supported(const ooa_api_v1 &api, bool binaural) {
 #ifdef OOA_CLI_DTS
     return api.abi_minor >= 10 && api.dts_clone && api.renderer_clone &&
@@ -407,6 +427,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
         if (truehd_rate_supported(api, rate)) rates.emplace_back(rate);
     object report = {{"type", "capabilities"},
                      {"truehd_compatibility_rates", std::move(rates)},
+                     {"dts_uhd_object_selection", dts_selection_supported(api)},
                      {"dts_uhd_seek", dts_seek_supported(api, false)},
                      {"dts_uhd_binaural_seek", dts_seek_supported(api, true)},
                      {"truehd_binaural_seek", supports(api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_CLONEABLE)},
@@ -509,9 +530,9 @@ class Consumer {
     }
 
     void run_dts_uhd(const DtsTrack *track, uint32_t movie_clock) {
-        if (!options_.ranges.file.empty()) {
+        if (!options_.dts.ranges_file.empty()) {
 #ifdef OOA_CLI_DTS
-            render_dts_ranges(options_.input, track, movie_clock, options_.ranges, options_.target,
+            render_dts_ranges(options_.input, track, movie_clock, options_.dts, options_.target,
                               options_.binaural_filters, stage(options_.output), *report_);
             publish();
             return;
@@ -523,19 +544,10 @@ class Consumer {
             cuts_.set(dts_windows(*track, movie_clock));
             packets_ = track->samples.size();
         }
-        read_dts_uhd(api_, options_.input, epoch_, track, [&](const ooa_frame *frame, const ooa_frame_info &info, object row) {
+        read_dts_uhd(api_, options_.input, epoch_, track, options_.dts.object_ids,
+                     [&](const ooa_frame *frame, const ooa_frame_info &info, object row) {
             if (!frames_) {
-                object header{{"type", "input"}, {"codec", "dts_uhd"}, {"stream", track ? track->index : 0},
-                              {"byte_coordinates", "file"}, {"sample_rate", info.sample_rate},
-                              {"time_base", json::array{1, track ? track->timescale : info.sample_rate}},
-                              {"export_extent", track && !track->edits.empty() ? "movie_edits" : "decoded_samples"}};
-                if (track) {
-                    header["format"] = "dts-uhd-mp4";
-                    header["track_id"] = track->track_id;
-                    header["decoder_profile"] = track->entries.front().profile;
-                    header["fragmented"] = track->fragmented;
-                }
-                emit(*report_, std::move(header));
+                emit(*report_, dts_input(track, options_.dts, info.sample_rate));
                 if (render_) configure_renderer(info.profile, info.sample_rate);
             }
             output(frame, info, std::move(row), {}, !track);
@@ -616,7 +628,7 @@ class Consumer {
 
     fs::path stage(const fs::path &path) {
         if (fs::exists(path) && (fs::equivalent(path, options_.input) ||
-                                 (!options_.ranges.file.empty() && fs::equivalent(path, options_.ranges.file))))
+                                 (!options_.dts.ranges_file.empty() && fs::equivalent(path, options_.dts.ranges_file))))
             throw std::runtime_error("output aliases input");
         return outputs_->stage(path);
     }
@@ -894,7 +906,7 @@ bool is_iamf_mp4(const fs::path &path) {
 #endif
 }
 int run_iamf(const Options &options) {
-    if (!options.ranges.file.empty()) throw po::error("--ranges requires a DTS-UHD object track");
+    if (!options.dts.ranges_file.empty()) throw po::error("--ranges requires a DTS-UHD object track");
     if (options.segment) throw po::error("--segment applies to Matroska TrueHD tracks");
     if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
     if (options.programme_text) throw po::error("--programme selects an E-AC-3 programme; use --presentation for IAMF");
@@ -942,6 +954,8 @@ int run_dts_uhd(const ooa_api_v1 &api, Options &options, const DtsMovie *movie =
         throw std::runtime_error("DTS-UHD requires libooa ABI 1.8");
     if (!supports(api, OOA_CAP_DTS_UHD_OBJECTS))
         throw std::runtime_error("this libooa has no DTS-UHD XLL point object decoder (OOA_BUILD_STREAMS=ON)");
+    if (!options.dts.object_ids.empty() && !dts_selection_supported(api))
+        throw std::runtime_error("--dts-object requires libooa ABI 1.11 with DTS-UHD object selection");
     if (options.command == "render" && !supports(api, OOA_CAP_SCENE_RENDER))
         throw std::runtime_error("DTS-UHD rendering requires the scene renderer (OOA_LIBEAR_PREFIX)");
     if (options.target == "binaural") {
@@ -950,7 +964,7 @@ int run_dts_uhd(const ooa_api_v1 &api, Options &options, const DtsMovie *movie =
         require_binaural_filters(api, options.binaural_filters);
         if (options.binaural_filters.empty()) options.binaural_filters = "oar-ambient";
     }
-    if (!options.ranges.file.empty() && !dts_seek_supported(api, options.target == "binaural"))
+    if (!options.dts.ranges_file.empty() && !dts_seek_supported(api, options.target == "binaural"))
         throw std::runtime_error("DTS-UHD ranges require libooa ABI 1.10 with cloneable scene rendering");
     options.dts_uhd = true;
     const auto *track = movie ? &dts_track(*movie, options.stream) : nullptr;
@@ -1060,7 +1074,7 @@ int main(int argc, char **argv) {
         const auto api = load_api();
         if (!options.input.empty()) {
             if (auto result = dispatch_native(api, options)) return *result;
-            if (!options.ranges.file.empty()) throw po::error("--ranges requires a DTS-UHD object track");
+            if (!options.dts.ranges_file.empty()) throw po::error("--ranges requires a DTS-UHD object track");
             const auto source = truehd_source(options.input, options.stream, options.command == "tracks",
                                               supports(api, OOA_CAP_TRUEHD_DECODE));
             if (options.segment && source != TruehdSource::container)

@@ -35,7 +35,7 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 | semantic binding | 原生适配器已实现并验证 | 载体关联、slot/信号、时间和覆盖区间；时间前驱下的有效端点已实现；通用场景转换继续推进 |
 | ADM/BW64 | 可选 C ABI 1.4 与实验性 C++ SDK | polar 与 Cartesian 点对象、块内固定或按 jumpPosition 渐变增益的 ADM DirectSpeakers、programme、互补对象选择、alternativeValueSet、CHNA/pack 关联、精确时间及 seek。C 读取器从宿主 `read_at` 回调取数据，可持有帧与来源元数据。点对象与 DirectSpeakers 可渲染到 2 至 16 路目标，7.1.4 与 9.1.6 的增益与 Python EAR 一致 |
 | IAMF/OAR | 可选 C ABI 1.3/1.5、实验性 C++ SDK 与完整配置 CLI | C 接口接收原始描述符与时间单元，ABI 1.5 另提供描述符目录与普通和分片 MP4 中 IAMF 轨的样本表，C++ SDK 与 CLI 同样读取 MP4。支持 IAMF 允许采样率下的 LPCM、Opus、FLAC 与 AAC-LC（FFmpeg 的 AAC 解码器）、mix presentation 选择、渲染前元素 PCM、子块位置和增益（OAR 渲染 STEP、线性与贝塞尔动画）。OAR 提供六种扬声器布局（含 9.1.6）与双耳输出。对象元素的位置（极坐标大圆弧、笛卡尔与贝塞尔路径）与 dB 增益曲线按 IAMF 原语义绑定到通用场景，布局代码 0–8 的声道元素绑定为具名声道床，可伸缩声道元素按回放布局选层。场景元素可经 OAR 渲染，并绑定为通用场景的 HOA 元素（ACN/SN3D 分量） |
-| C ABI / `ooa` CLI | 0.2.0 / ABI 1.10 开发预览 | 函数表、会话、原生视图及 CLI 的文件解复用与导出已实现。ABI 1.3 追加 IAMF/OAR，ABI 1.4 追加 ADM，ABI 1.5 追加 IAMF 描述符目录与 MP4，ABI 1.6 追加原生双耳与扬声器计划，ABI 1.7 追加 TrueHD 读取器，ABI 1.8 追加 DTS 读取器，ABI 1.9 增加物理点对象增益平滑，ABI 1.10 增加 DTS-UHD 读取器和场景渲染器的状态复制，保留 ABI 1.1 至 1.9 的函数表前缀 |
+| C ABI / `ooa` CLI | 0.2.0 / ABI 1.11 开发预览 | 函数表、会话、原生视图及 CLI 的文件解复用与导出已实现。ABI 1.3 追加 IAMF/OAR，ABI 1.4 追加 ADM，ABI 1.5 追加 IAMF 描述符目录与 MP4，ABI 1.6 追加原生双耳与扬声器计划，ABI 1.7 追加 TrueHD 读取器，ABI 1.8 追加 DTS 读取器，ABI 1.9 增加物理点对象增益平滑，ABI 1.10 增加 DTS-UHD 读取器和场景渲染器的状态复制，ABI 1.11 增加对象与组选择，保留 ABI 1.1 至 1.10 的函数表前缀 |
 
 当前载体、节目、算法与布局边界集中记录在[支持矩阵](SUPPORT.md)。所有构建/测试结果以对应版本的命令输出为准；稳定发布按 M6 的各项门槛验收。
 
@@ -190,7 +190,7 @@ CLI 子命令按实际实现逐项提供：
 
 | 优先级 | 方向 | 首个交付与验收重点 |
 | --- | --- | --- |
-| P0 | [DTS](formats/dts.md) | 验证 Core、MA、固定四路高度的输出与降级。扩展 ES、96/24、HRA 和 Express 的连续节目、独立参考与随机读取。[UHD XLL 点对象](formats/dts-uhd-objects.md)已有自写信号、逻辑索引、位置和渲染输出对照。已验证逐对象平滑、嵌套对象组、类型 7 已登记点的停用与恢复、普通及分片 MP4 的选轨、编辑与输出。已核对带检查点的扬声器与固定头位双耳随机访问。后续补独立编码器样本、类型 7 索引位宽边界与新点登记、呈现增益换算和多对象同时使用同一波形的验证。DTS-HD 私有扩展单独核验。 |
+| P0 | [DTS](formats/dts.md) | 验证 Core、MA、固定四路高度的输出与降级。扩展 ES、96/24、HRA 和 Express 的连续节目、独立参考与随机读取。[UHD XLL 点对象](formats/dts-uhd-objects.md)已有自写信号、逻辑索引、位置和渲染输出对照。已验证逐对象平滑、嵌套对象组、显式对象选择、多对象共用波形的叠加、类型 7 已登记点的停用与恢复、普通及分片 MP4 的选轨、编辑与输出。已核对带检查点的扬声器与固定头位双耳随机访问。后续补独立编码器样本、类型 7 索引位宽边界与新点登记、呈现增益换算和跨呈现选取。DTS-HD 私有扩展单独核验。 |
 | P0 | [IEC 61937 与设备适配](TRANSPORT_API.md) | 已有压缩流的离线封装、独立 C 接口和 macOS 物理格式查询。独立验收宿主协商、时钟、接收端解码与切换恢复 |
 | P0 | ADM/BW64 | `adm_direct_polar_v1` 提供点对象和 ADM DirectSpeakers 的实际 TrackUID/PCM 绑定、programme、精确块时序、分块与 seek。通过 [C11 宿主接口](HOST_API.md#admbw64-的-c-接口)和实验性 C++ SDK 消费；以独立数值对照、安装迁移和各平台构建结果验收 |
 | P0 | 既有格式和接口 | 新依赖组合下保留 JOC 原生 profile、旧 C ABI 和独立宿主行为 |

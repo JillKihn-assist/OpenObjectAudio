@@ -219,6 +219,19 @@ class WrapperTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.library.dts_reader(**options)
 
+    def test_dts_object_selection_arguments(self):
+        for presentation in ("auto", "compatibility_bed"):
+            with self.subTest(presentation=presentation), self.assertRaises(ValueError):
+                self.library.dts_reader(presentation=presentation, object_ids=[7])
+        for ids, error in (([], ValueError), ([7, 7], ValueError), (range(33), ValueError),
+                           ([-1], ValueError), ([256], ValueError), ([True], TypeError), ([7.0], TypeError)):
+            with self.subTest(ids=ids), self.assertRaises(error):
+                self.library.dts_reader(presentation="uhd_objects", object_ids=ids)
+        if self.library.abi < (1, 11) and self.library.capabilities()["dts_uhd_objects"]:
+            with self.assertRaises(ooa.Error) as failure:
+                self.library.dts_reader(presentation="uhd_objects", object_ids=[7])
+            self.assertEqual(failure.exception.status_name, "unsupported")
+
     def test_clone_capability_requires_negotiated_entry(self):
         features = self.library.capabilities()
         for feature in ("dts_uhd_objects", "scene_render", "scene_binaural"):
@@ -464,9 +477,9 @@ class DtsReaderTests(unittest.TestCase):
                 cls.groups = (Path(directory) / "groups.dtsuhd").read_bytes()
                 cls.point_activity = (Path(directory) / "point-activity.dtsuhd").read_bytes()
 
-    def require(self, feature):
-        if not self.features[feature]:
-            self.skipTest(f"this SDK lacks {feature}")
+    def require(self, feature, *, minor=8):
+        if not self.features[feature] or self.library.abi[1] < minor:
+            self.skipTest(f"requires {feature} and ABI 1.{minor} or later")
 
     def test_stream_and_packets_preserve_frame_identity_and_pcm(self):
         self.require("dts_fixed_heights")
@@ -585,7 +598,8 @@ class DtsReaderTests(unittest.TestCase):
             with frame, packet:
                 scene = frame.copy()
                 self.assertEqual(packet.copy(), scene)
-                self.assertEqual(frame.dts_info(), ooa.dts.DtsInfo("uhd_xll", False, False, size))
+                ids = (7, 11) if self.library.abi >= (1, 11) else None
+                self.assertEqual(frame.dts_info(), ooa.dts.DtsInfo("uhd_xll", False, False, size, ids, ids))
                 self.assertEqual(frame.info().source_byte_offset, 83 + n * size)
                 start = n * 1024 - 512
                 self.assertEqual((scene.epoch, scene.start_sample, scene.sample_count, scene.sample_rate),
@@ -694,7 +708,11 @@ class DtsReaderTests(unittest.TestCase):
             frames = reader.decode(iter(lambda: stream.read(37), b""))
             with next(frames) as left, next(frames) as right:
                 cut = stream.tell()
-                self.assertGreater(cut, sum(f.dts_info().access_unit_bytes for f in (left, right)))
+                a, b = left.dts_info(), right.dts_info()
+                self.assertGreater(cut, a.access_unit_bytes + b.access_unit_bytes)
+                if self.library.abi >= (1, 11):
+                    self.assertEqual(a.available_ids, (7, 11, 15, 224, 255))
+                    self.assertEqual((a.active_ids, b.active_ids), ((7, 15, 224, 255), (11, 15, 224, 255)))
                 scenes = [left.copy(), right.copy()]
                 branch = reader.clone(42)
             with next(frames) as muted, next(frames) as last:
@@ -711,6 +729,54 @@ class DtsReaderTests(unittest.TestCase):
             self.assertEqual(scene.signal_ids, (769, 770))
             with ooa.render.create_native(self.library, scene) as rebuilt:
                 self.assertEqual(rebuilt.copy(), scene)
+
+    def test_uhd_object_selection_precedes_group_masks(self):
+        self.require("dts_uhd_objects", minor=11)
+        # Parent 255 enables group 224. Its zero bits can also disable an explicitly selected member.
+        masked = [(7, 224, 255), (11, 224, 255), (224, 255), (11, 224, 255)]
+        for ids, expected in (([7], [(7,)] * 4), ([15], [(15,)] * 4), ([255], masked),
+                              ([7, 255], masked), ([0, *range(32, 63)], [()] * 4)):
+            with self.subTest(ids=ids), self.library.dts_reader(
+                    presentation="uhd_objects", object_ids=iter(ids)) as reader:
+                active = []
+                for frame in reader.decode([self.groups]):
+                    with frame:
+                        scene, info = frame.copy(), frame.dts_info()
+                    self.assertEqual((scene.start_sample, scene.sample_count), (512 * len(active), 512))
+                    self.assertEqual(info.available_ids, (7, 11, 15, 224, 255))
+                    self.assertEqual(tuple(e.id for e in scene.elements),
+                                     tuple(1 + 256 * i for i in info.active_ids if i < 224))
+                    active.append(info.active_ids)
+                self.assertEqual(active, expected)
+
+    def test_uhd_shared_waveform_selection_survives_reset_and_clone(self):
+        self.require("dts_uhd_objects", minor=11)
+        ids = [7, 11]
+        with self.library.dts_reader(presentation="uhd_objects", object_ids=ids) as reader:
+            ids.clear()
+            frames = reader.decode([self.groups])
+            with next(frames) as first:
+                initial = first.copy()
+            with reader.clone(42) as branch:
+                reader.reset(epoch=42)
+                replay = reader.decode([self.groups])
+                with next(replay) as reset:
+                    self.assertEqual(reset.copy(), replace(initial, epoch=42))
+                with next(branch.decode([])) as restored, next(replay) as second:
+                    scene = restored.copy()
+                    self.assertEqual(scene, second.copy())
+                    self.assertEqual(restored.dts_info().active_ids, (7, 11))
+        self.assertEqual(scene.signal_ids, (769, 770))
+        self.assertEqual({e.id: e.signal_ids for e in scene.elements}, {1793: (770,), 2817: (770,)})
+        self.assertEqual({u.element_id: u.first.gain for u in scene.updates}, {1793: 1, 2817: 23170 / 32768})
+        wave = array.array("f", ((-1 if i & 2 else 1) * (9000 + i) / 32768 for i in range(512, 1024)))
+        self.assertEqual(scene.plane(770), wave)
+        if self.features["scene_render"]:
+            with self.library.renderer("5.1", sample_rate=48000, epoch=42) as renderer:
+                output = renderer.process(scene)
+            self.assertEqual([len(p) for p in output.planes], [512] * 6)
+            for plane, gain in zip(output.planes, (1, 23170 / 32768, 0, 0, 0, 0)):
+                self.assertLess(max(abs(a - gain * b) for a, b in zip(plane, wave)), 1e-6)
 
     def test_uhd_dormant_points_keep_smoothing_on_copy(self):
         self.require("dts_uhd_objects")

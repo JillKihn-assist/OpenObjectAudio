@@ -468,10 +468,11 @@ class Library:
         return IamfReader(self, presentation=presentation, epoch=epoch, start_sample=start_sample)
 
     def dts_reader(self, *, input_mode: str = "byte_stream", presentation: str = "auto",
-                   epoch: int = 0, start_sample: int = 0, source_byte_offset: int = 0):
-        """A reader of DTS bytes or complete access units (ABI 1.8). See ooa.dts.DtsReader."""
+                   object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
+                   source_byte_offset: int = 0):
+        """Read DTS (ABI 1.8), optionally selecting UHD objects or groups by ID (ABI 1.11)."""
         from .dts import DtsReader
-        return DtsReader(self, input_mode=input_mode, presentation=presentation, epoch=epoch,
+        return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
                          start_sample=start_sample, source_byte_offset=source_byte_offset)
 
     def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0, complementary_objects=()):

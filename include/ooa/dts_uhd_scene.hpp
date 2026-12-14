@@ -13,14 +13,15 @@ struct DtsUhdSceneResult {
     std::string_view error{};
     std::shared_ptr<const SceneFrame> frame{};
     DtsUhdSceneStage stage{DtsUhdSceneStage::binding}; // Failing step on error.
+    DtsUhdObjectFrame metadata{}; // Includes inactive sources and groups.
     explicit operator bool() const noexcept { return frame != nullptr; }
 };
 
 // Serial worker. Supply directories from DtsUhdDirectoryProbe in decode
 // order. The caller sets the PCM timeline in samples within epoch. Start
-// with a sync frame after reset, failure or discontinuity. Each XLL waveform
-// has at most one active object. Type 7 points share its SignalId and have distinct
-// ElementIds. Active sources use unit radius and
+// with a sync frame after reset, failure or discontinuity. Objects and
+// type 7 points sharing an XLL waveform have the same SignalId and
+// distinct ElementIds. Active sources use unit radius and
 // an explicit smoothing code. A 512-tick step spans 512 or 1024 PCM samples
 // at the original or doubled FTOC clock rate, respectively.
 //
@@ -32,18 +33,20 @@ struct DtsUhdSceneResult {
 // retain their ElementId with zero target gain for the smoothing filter.
 class DtsUhdSceneDecoder {
 public:
+    DtsUhdSceneDecoder() = default;
+    explicit DtsUhdSceneDecoder(std::bitset<256> selected) : objects_(selected) {}
     [[nodiscard]] DtsUhdSceneResult decode(const DtsUhdDirectory& frame, std::uint64_t epoch,
                                            std::int64_t start_sample);
     // Diagnostics only. Exposes the source scene before presentation
     // scaling, including tables whose dB interpretation is unresolved.
     [[nodiscard]] DtsUhdSceneResult inspect_unscaled(const DtsUhdDirectory& frame, std::uint64_t epoch,
-                                                      std::int64_t start_sample, DtsUhdObjectFrame& metadata);
+                                                      std::int64_t start_sample);
     // Fork the current prediction history at the same next PCM sample.
     [[nodiscard]] DtsUhdSceneDecoder clone(std::uint64_t epoch) const;
     void reset() noexcept;
 
 private:
-    DtsUhdSceneResult read(const DtsUhdDirectory&, std::uint64_t, std::int64_t, DtsUhdObjectFrame*);
+    DtsUhdSceneResult read(const DtsUhdDirectory&, std::uint64_t, std::int64_t, bool inspect_unscaled);
     DtsUhdObjects objects_;
     std::uint64_t epoch_{};
     std::optional<std::int64_t> next_sample_;

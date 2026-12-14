@@ -218,9 +218,9 @@ void inspect_uhd_objects(Input& input) {
     while (input.next()) {
         const auto parsed = input.parse([&](Bytes b, bool end) { return probe.probe_frame(b, end); });
         const auto& frame = parsed.frame;
-        DtsUhdObjectFrame metadata;
-        const auto scene = decoder.inspect_unscaled(frame, 0, sample, metadata);
+        const auto scene = decoder.inspect_unscaled(frame, 0, sample);
         if (!scene) fail(input.offset, scene.error);
+        const auto& metadata = scene.metadata;
         std::cout << R"({"offset":)" << input.offset << R"(,"bytes":)" << frame.frame_bytes
                   << R"(,"sync":)" << frame.sync_frame << R"(,"sample_rate":)" << frame.sample_rate
                   << R"(,"start_sample":)" << sample << R"(,"samples":)" << frame.samples;

@@ -2,8 +2,10 @@
 #include <ooa/ooa.h>
 
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 
@@ -316,10 +318,90 @@ static void checkpoints(const char* dir, uint8_t* data) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 11
+static void selection(const char* dir, uint8_t* data) {
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_DTS_UHD_OBJECTS,
+        .required_flags = OOA_DTS_SELECT_OBJECTS | OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE};
+    ooa_capability_info cap = {.struct_size = sizeof(cap)};
+    CHECK(api.query_capability(&query, &cap) == OOA_OK && cap.supported);
+    query.feature = OOA_CAP_SCENE_RENDER;
+    CHECK(api.query_capability(&query, &cap) == OOA_UNSUPPORTED);
+
+    ooa_dts_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM,
+                        .presentation = OOA_DTS_UHD_OBJECTS, .object_count = 1, .object_ids = {255}};
+    ooa_dts_reader* reader = NULL;
+    CHECK(api.dts_create(&c, &reader) == OOA_INVALID_ARGUMENT && !reader); // Missing opt-in.
+    c.required_flags = OOA_DTS_SELECT_OBJECTS;
+    c.struct_size = offsetof(ooa_dts_config, object_ids) + sizeof(c.object_ids) - 1;
+    CHECK(api.dts_create(&c, &reader) == OOA_ABI_MISMATCH && !reader);
+    c.struct_size = sizeof(c);
+    c.object_count = 0;
+    CHECK(api.dts_create(&c, &reader) == OOA_INVALID_ARGUMENT && !reader);
+    c.object_count = OOA_DTS_MAX_OBJECT_IDS + 1;
+    CHECK(api.dts_create(&c, &reader) == OOA_INVALID_ARGUMENT && !reader);
+    c.object_count = 2;
+    c.object_ids[1] = 255;
+    CHECK(api.dts_create(&c, &reader) == OOA_INVALID_ARGUMENT && !reader);
+    c.object_count = 1;
+    c.presentation = OOA_DTS_AUTO;
+    CHECK(api.dts_create(&c, &reader) == OOA_UNSUPPORTED && !reader);
+    c.presentation = OOA_DTS_UHD_OBJECTS;
+    CHECK(api.dts_create(&c, &reader) == OOA_OK && reader);
+    c.object_ids[0] = 15; // The reader owns its selection, including across reset.
+    CHECK(api.dts_reset(reader, epoch, start, origin) == OOA_OK);
+
+    const uint32_t size = load(dir, "groups.dtsuhd", data);
+    const uint32_t members = (1u << 7) | (1u << 11) | (1u << 15);
+    const uint32_t parents = UINT32_C(0x80000001); // Group IDs 224 and 255.
+    const uint32_t selected[] = {1u << 7, 1u << 11, 0, 1u << 11};
+    uint32_t offset = 0;
+    ooa_frame* first = NULL;
+    for (unsigned au = 0; au < 4; ++au) {
+        uint32_t consumed = 0;
+        ooa_frame* frame = NULL;
+        CHECK(api.dts_push(reader, data + offset, size - offset, &consumed, &frame) == OOA_OK);
+        CHECK(frame && consumed && consumed <= size - offset);
+        offset += consumed;
+        ooa_dts_info info = {.struct_size = sizeof(info)};
+        CHECK(api.dts_frame_info(frame, &info) == OOA_OK && info.written_size == sizeof(info));
+        for (unsigned i = 0; i < 8; ++i) {
+            CHECK(info.available_ids[i] == (i == 7 ? parents : i == 0 ? members : 0));
+            CHECK(info.active_ids[i] == (i == 7 ? parents : i == 0 ? selected[au] : 0));
+        }
+        if (!au) first = frame;
+        else api.frame_release(frame);
+    }
+    CHECK(offset == size);
+    api.dts_destroy(reader);
+
+    // A retained frame owns its ID sets. Older hosts and partial arrays
+    // receive only complete fields, with the original access-unit size.
+    const size_t old = offsetof(ooa_dts_info, available_ids);
+    const size_t active = offsetof(ooa_dts_info, active_ids);
+    for (size_t n = old; n < sizeof(ooa_dts_info); ++n) {
+        ooa_dts_info view;
+        memset(&view, 0xcc, sizeof(view));
+        view.struct_size = (uint32_t)n;
+        CHECK(api.dts_frame_info(first, &view) == OOA_OK);
+        CHECK(view.written_size == (n < active ? old : active) && view.required_size == sizeof(view));
+        CHECK(view.profile == OOA_DTS_UHD_XLL && view.access_unit_bytes > 0);
+        if (n >= active) CHECK(view.available_ids[7] == parents);
+        for (size_t i = view.written_size; i < sizeof(view); ++i)
+            CHECK(((const unsigned char*)&view)[i] == 0xcc);
+    }
+    ooa_dts_info info = {.struct_size = sizeof(info)};
+    CHECK(api.dts_frame_info(first, &info) == OOA_OK && info.active_ids[0] == selected[0]);
+    api.frame_release(first);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     CHECK(supported(OOA_CAP_DTS_UHD_OBJECTS));
     uint8_t data[capacity];
+#if OOA_ABI_MINOR >= 11
+    if (api.abi_minor >= 11) selection(argv[1], data);
+#endif
 #if OOA_ABI_MINOR >= 10
     if (api.abi_minor >= 10) {
         CHECK(api.dts_clone);

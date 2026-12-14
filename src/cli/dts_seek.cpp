@@ -23,7 +23,7 @@ uint64_t number(std::string_view text) {
     return n;
 }
 
-Index build(std::ifstream &file, const DtsTrack *track, const DtsRanges &ranges,
+Index build(std::ifstream &file, const DtsTrack *track, const DtsOptions &options,
             const std::string &target, const std::string &filters) {
     auto config = sized<ooa_render_config>();
     config.profile = OOA_SCENE_PROFILE;
@@ -32,7 +32,7 @@ Index build(std::ifstream &file, const DtsTrack *track, const DtsRanges &ranges,
     std::optional<Index> index;
     const auto create = [&](uint32_t rate) {
         config.sample_rate = rate;
-        index.emplace(config, ranges.interval, ranges.max_checkpoints);
+        index.emplace(config, options.interval, options.max_checkpoints, options.object_ids);
     };
     if (track) {
         const auto &entry = track->entries.front();
@@ -78,14 +78,14 @@ struct Edit {
 } // namespace
 
 void render_dts_ranges(const std::filesystem::path &input, const DtsTrack *track, uint32_t movie_clock,
-                       const DtsRanges &ranges, const std::string &target, const std::string &filters,
+                       const DtsOptions &options, const std::string &target, const std::string &filters,
                        const std::filesystem::path &wave, std::ostream &report) {
-    std::ifstream schedule(ranges.file);
+    std::ifstream schedule(options.ranges_file);
     std::ifstream source(input, std::ios::binary);
     if (!source || !schedule) throw std::runtime_error("cannot open DTS-UHD input or range file");
     std::vector<Window> windows;
     if (track) windows = dts_windows(*track, movie_clock);
-    const auto index = build(source, track, ranges, target, filters);
+    const auto index = build(source, track, options, target, filters);
     source.clear();
     if (!track) windows.push_back({0, static_cast<int64_t>(index.frames())});
     std::vector<Edit> edits;
@@ -105,9 +105,10 @@ void render_dts_ranges(const std::filesystem::path &input, const DtsTrack *track
     if (target == "binaural") speakers = {ear(0), ear(1)};
     const auto mask = ordered_mask(roles);
     WaveFile output(wave, index.sample_rate(), index.channels(), mask);
-    emit(report, {{"type", "input"}, {"codec", "dts_uhd"}, {"stream", track ? track->index : 0},
-                  {"export_extent", "ranges"}, {"decoded_samples", index.decoded_frames()},
-                  {"edited_samples", length}, {"sample_rate", index.sample_rate()}});
+    auto header = dts_input(track, options, index.sample_rate());
+    header["decoded_samples"] = index.decoded_frames();
+    header["edited_samples"] = length;
+    emit(report, std::move(header));
     json::object segment{{"type", "segment"}, {"rate", index.sample_rate()}, {"channels", index.channels()},
                          {"wave_mask", index.channels() > 2 || index.sample_rate() > 48000 ? mask : 0},
                          {"target", target}, {"render_profile", "scene"}, {"speakers", std::move(speakers)},

@@ -30,17 +30,16 @@ void DtsUhdSceneDecoder::reset() noexcept {
 
 DtsUhdSceneResult DtsUhdSceneDecoder::decode(const DtsUhdDirectory& frame, std::uint64_t epoch,
                                               std::int64_t start_sample) {
-    return read(frame, epoch, start_sample, nullptr);
+    return read(frame, epoch, start_sample, false);
 }
 
 DtsUhdSceneResult DtsUhdSceneDecoder::inspect_unscaled(const DtsUhdDirectory& frame, std::uint64_t epoch,
-                                                        std::int64_t start_sample, DtsUhdObjectFrame& metadata) {
-    metadata = {};
-    return read(frame, epoch, start_sample, &metadata);
+                                                        std::int64_t start_sample) {
+    return read(frame, epoch, start_sample, true);
 }
 
 DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::uint64_t epoch,
-                                            std::int64_t start_sample, DtsUhdObjectFrame* inspection) {
+                                            std::int64_t start_sample, bool inspect_unscaled) {
     // Only a completely bound frame can supply predictive state.
     const auto expected = std::exchange(next_sample_, std::nullopt);
     if (!frame.sync_frame && (epoch != epoch_ || expected != start_sample))
@@ -60,7 +59,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     if (!frame.metadata.empty()) metadata = frame.metadata.front().bytes;
     auto objects = objects_.parse(metadata, frame.sync_frame, frame.frame_duration);
     if (!objects) return {objects.error, {}, DtsUhdSceneStage::metadata};
-    if (objects.presentation_scale && !inspection)
+    if (objects.presentation_scale && !inspect_unscaled)
         return {"unsupported_dts_uhd_presentation_scale", {}, DtsUhdSceneStage::metadata};
     auto audio = decode_dts_uhd_xll(frame);
     if (!audio) return {audio.error, {}, DtsUhdSceneStage::audio};
@@ -73,12 +72,11 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     struct Waveform {
         SignalId signal;
         bool referenced{};
-        std::optional<unsigned> active_object;
     };
     std::map<std::pair<unsigned, unsigned>, Waveform> signals;
     for (auto& signal : audio.signals) {
         const SignalId id{1u + 256u * signal.chunk_index + signal.channel_index};
-        signals[{signal.chunk_index, signal.channel_index}] = {id, false, {}};
+        signals[{signal.chunk_index, signal.channel_index}] = {id};
         data.planes.push_back({id, std::move(signal.pcm)});
     }
 
@@ -88,17 +86,14 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     for (const auto& source : objects.sources) {
         auto signal = signals.find({source.audio_chunk_index, source.waveform_index});
         if (signal == signals.end()) return {"missing_dts_uhd_object_waveform"};
-        // A group can switch between alternative metadata for one XLL
-        // waveform. Account for every binding, but route only active ones.
+        // TS 103 491 §7.8.7 and TS 103 584 §6.5.1: count each waveform
+        // once and mix each active object's gain and trajectory separately.
         auto& waveform = signal->second;
         if (!waveform.referenced) {
             waveform.referenced = true;
             --unbound;
         }
         if (!source.active) continue;
-        if (waveform.active_object && *waveform.active_object != source.object_id)
-            return {"unsupported_dts_uhd_shared_waveform"};
-        waveform.active_object = source.object_id;
         if (!source.smoothing_code) return {"unsupported_dts_uhd_object_smoothing"};
 
         MonoObject object;
@@ -129,8 +124,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     if (!scene) return {"invalid_dts_uhd_scene"};
     epoch_ = epoch;
     next_sample_ = start_sample + frame.samples;
-    if (inspection) *inspection = std::move(objects);
-    return {{}, std::move(scene.frame)};
+    return {.frame = std::move(scene.frame), .metadata = std::move(objects)};
 }
 
 } // namespace ooa

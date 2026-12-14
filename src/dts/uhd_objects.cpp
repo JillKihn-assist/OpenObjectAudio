@@ -202,7 +202,7 @@ struct DtsUhdObjects::State {
     }
 
     void resolve(std::vector<unsigned> packed, const std::bitset<256>& listed,
-                 bool has_chunk, DtsUhdObjectFrame& result) {
+                 bool has_chunk, const std::bitset<256>& selected, DtsUhdObjectFrame& result) {
         // Static groups are omitted from the predictive directory. Insert
         // them after their surviving predecessors, not at stale numeric
         // offsets: new groups can precede a parent's existing children.
@@ -219,7 +219,7 @@ struct DtsUhdObjects::State {
             }
         }
         group_order = std::move(packed);
-        if (group_order.empty()) return;
+        if (group_order.empty() && selected.none()) return;
 
         // §7.8.11.1: an object named by any group ignores its standalone
         // default. Resolve into a per-frame copy so that a later membership
@@ -239,6 +239,11 @@ struct DtsUhdObjects::State {
             available.set(id);
         }
 
+        // Tables 6-7, 7-2: an explicit list replaces all defaults before
+        // expansion. ID lookup also covers inherited static entries when
+        // a predictive frame omits or reorders them.
+        if (selected.any()) active = selected;
+
         // Table 7-3: evaluate parents before children. The first encoded
         // reference takes the low bit. Both true and false overwrite.
         for (auto it = group_order.rbegin(); it != group_order.rend(); ++it) {
@@ -255,7 +260,7 @@ struct DtsUhdObjects::State {
         }
     }
 
-    DtsUhdObjectFrame decode(Fields f, bool sync) {
+    DtsUhdObjectFrame decode(Fields f, bool sync, const std::bitset<256>& selected) {
         DtsUhdObjectFrame result{.duration_ticks = duration_ticks};
         std::bitset<256> seen;
         std::vector<unsigned> packed;
@@ -302,15 +307,16 @@ struct DtsUhdObjects::State {
             else if (has_chunk) object = {}; // Table 7-16: deregister missing dynamic IDs.
             else throw "missing_dts_uhd_object_metadata"sv;
         }
-        resolve(std::move(packed), seen, has_chunk, result);
+        resolve(std::move(packed), seen, has_chunk, selected, result);
         result.presentation_scale = presentation_scale;
         return result;
     }
 };
 
 DtsUhdObjects::DtsUhdObjects() = default;
+DtsUhdObjects::DtsUhdObjects(std::bitset<256> selected) : selected_(selected) {}
 DtsUhdObjects::DtsUhdObjects(const DtsUhdObjects& other)
-    : state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr) {}
+    : selected_(other.selected_), state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr) {}
 DtsUhdObjects::~DtsUhdObjects() = default;
 DtsUhdObjects::DtsUhdObjects(DtsUhdObjects&&) noexcept = default;
 DtsUhdObjects& DtsUhdObjects::operator=(DtsUhdObjects&&) noexcept = default;
@@ -330,7 +336,7 @@ DtsUhdObjectFrame DtsUhdObjects::parse(std::span<const std::uint8_t> metadata,
     } else if (duration_ticks != next->duration_ticks) {
         return {.error = "invalid_dts_uhd_object_timing"};
     }
-    auto result = next->decode(Fields{BitReader(metadata)}, sync_frame);
+    auto result = next->decode(Fields{BitReader(metadata)}, sync_frame, selected_);
     state_ = std::move(next);
     return result;
 } catch (std::string_view error) {

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -54,10 +55,12 @@ struct DtsUhdObjectFrame {
 // Serial worker for a single selectable XLL presentation. Times are in
 // FTOC clock ticks. Supply the 0x01 chunk with ID and without its verified CRC.
 // A predictive frame may omit the entire chunk (an empty span) when
-// every object is static.
+// every object and group is static. An empty selection uses the stream
+// defaults. Otherwise the selected IDs seed activity before group expansion.
 class DtsUhdObjects {
 public:
     DtsUhdObjects();
+    explicit DtsUhdObjects(std::bitset<256> selected);
     DtsUhdObjects(const DtsUhdObjects&);
     ~DtsUhdObjects();
     DtsUhdObjects(DtsUhdObjects&&) noexcept;
@@ -70,6 +73,7 @@ public:
 
 private:
     struct State;
+    std::bitset<256> selected_;
     std::unique_ptr<State> state_;
 };
 

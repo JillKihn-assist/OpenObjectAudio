@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "dts.hpp"
+#include <ooa/dts_uhd_seek.hpp>
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cstddef>
 #include <fstream>
 #include <iostream>
 
@@ -66,7 +68,7 @@ void dts_tracks(const ooa_api_v1 &api, const fs::path &path, const DtsMovie &mov
                 if (supports(api, OOA_CAP_DTS_UHD_OBJECTS) && !it->samples.empty()) {
                     try {
                         dts_windows(*it, movie.movie_timescale);
-                        read_dts_uhd(api, path, 1, &*it, {});
+                        read_dts_uhd(api, path, 1, &*it, {}, {});
                         row["codec_supported"] = true;
                         row["probe"] = "first_access_unit";
                     } catch (const std::runtime_error &error) {
@@ -122,7 +124,30 @@ std::vector<Window> dts_windows(const DtsTrack &track, uint32_t movie_clock) {
     return windows;
 }
 
+json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_t sample_rate) {
+    json::object row{{"type", "input"}, {"codec", "dts_uhd"}, {"stream", track ? track->index : 0},
+                     {"byte_coordinates", "file"}, {"sample_rate", sample_rate},
+                     {"time_base", json::array{1, track ? track->timescale : sample_rate}},
+                     {"export_extent", track && !track->edits.empty() ? "movie_edits" : "decoded_samples"}};
+    if (!options.ranges_file.empty()) row["export_extent"] = "ranges";
+    if (!options.object_ids.empty()) row["dts_object_ids"] = json::value_from(options.object_ids);
+    if (track) {
+        row["format"] = "dts-uhd-mp4";
+        row["track_id"] = track->track_id;
+        row["decoder_profile"] = track->entries.front().profile;
+        row["fragmented"] = track->fragmented;
+    }
+    return row;
+}
+
 namespace {
+json::array object_ids(std::span<const uint32_t> words) {
+    json::array ids;
+    for (size_t id = 0; id < words.size() * 32; ++id)
+        if (words[id / 32] & (uint32_t{1} << (id % 32))) ids.emplace_back(id);
+    return ids;
+}
+
 json::object object_frame(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_info &info) {
     auto dts = sized<ooa_dts_info>();
     require(api.dts_frame_info(frame, &dts), "dts_frame_info");
@@ -137,20 +162,25 @@ json::object object_frame(const ooa_api_v1 &api, const ooa_frame *frame, const o
         if (const auto *lambda = e.if_contains("gain_smoothing")) point["gain_smoothing"] = *lambda;
         objects.push_back(std::move(point));
     }
-    return {{"type", "frame"},
-            {"epoch", info.epoch},
-            {"au", info.access_unit},
-            {"source_byte", info.source_byte_offset},
-            {"access_unit_bytes", dts.access_unit_bytes},
-            {"dts_profile", dts.profile},
-            {"profile", info.profile},
-            {"start_sample", info.start_sample},
-            {"sample_count", info.sample_count},
-            {"sample_rate", info.sample_rate},
-            {"scene_bound", bool(info.scene_bound)},
-            {"signal_ids", std::move(scene.at("signal_ids"))},
-            {"elements", std::move(objects)},
-            {"updates", std::move(scene.at("updates"))}};
+    json::object row{{"type", "frame"},
+                     {"epoch", info.epoch},
+                     {"au", info.access_unit},
+                     {"source_byte", info.source_byte_offset},
+                     {"access_unit_bytes", dts.access_unit_bytes},
+                     {"dts_profile", dts.profile},
+                     {"profile", info.profile},
+                     {"start_sample", info.start_sample},
+                     {"sample_count", info.sample_count},
+                     {"sample_rate", info.sample_rate},
+                     {"scene_bound", bool(info.scene_bound)},
+                     {"signal_ids", std::move(scene.at("signal_ids"))},
+                     {"elements", std::move(objects)},
+                     {"updates", std::move(scene.at("updates"))}};
+    if (dts.written_size >= offsetof(ooa_dts_info, active_ids) + sizeof(dts.active_ids)) {
+        row["dts_available_ids"] = object_ids(dts.available_ids);
+        row["dts_active_ids"] = object_ids(dts.active_ids);
+    }
+    return row;
 }
 } // namespace
 
@@ -176,13 +206,13 @@ void check_dts_sample(const DtsTrack &track, size_t packet, uint32_t rate, uint3
 }
 
 void read_dts_uhd(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, const DtsTrack *track,
+                  std::span<const uint8_t> object_ids,
                   const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume) {
     std::ifstream file(path, std::ios::binary);
     if (!file) throw std::runtime_error("cannot open DTS-UHD input: " + path.string());
-    auto config = sized<ooa_dts_config>();
+    auto config = ooa::dts_uhd_config(object_ids);
     config.epoch = epoch;
-    config.input_mode = track ? OOA_ACCESS_UNIT : OOA_BYTE_STREAM;
-    config.presentation = OOA_DTS_UHD_OBJECTS;
+    if (!track) config.input_mode = OOA_BYTE_STREAM;
     ooa_dts_reader *handle{};
     require(api.dts_create(&config, &handle), "dts_create");
     std::unique_ptr<ooa_dts_reader, decltype(api.dts_destroy)> reader(handle, api.dts_destroy);

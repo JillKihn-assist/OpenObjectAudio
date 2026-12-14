@@ -4,6 +4,7 @@
 #ifdef OOA_HAVE_DTS_UHD
 #include "../dts/framer.hpp"
 #include <ooa/dts_uhd_scene.hpp>
+#include <bitset>
 #ifdef OOA_HAVE_DTS
 #include <ooa/dts_scene.hpp>
 #endif
@@ -14,14 +15,15 @@ struct ObjectStream {
 };
 
 struct ooa_dts_reader {
-    explicit ooa_dts_reader(const ooa_dts_config& c)
+    ooa_dts_reader(const ooa_dts_config& c, std::bitset<256> selected)
         : packets(c.input_mode == OOA_ACCESS_UNIT),
 #ifdef OOA_HAVE_DTS
           decoder(c.presentation == OOA_DTS_COMPATIBILITY_BED
                       ? ooa::DtsPresentation::compatibility_bed : ooa::DtsPresentation::automatic),
 #endif
           epoch(c.epoch), origin(c.source_byte_offset), sample(c.start_sample) {
-        if (c.presentation == OOA_DTS_UHD_OBJECTS) objects.emplace();
+        if (c.presentation == OOA_DTS_UHD_OBJECTS)
+            objects.emplace(ObjectStream{{}, ooa::DtsUhdSceneDecoder(selected)});
     }
 
     ooa_dts_reader(const ooa_dts_reader& source, uint64_t new_epoch)
@@ -112,6 +114,13 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
             return fail(r, code, stage, scene.error.data(), r.bytes);
         }
         metadata.profile = OOA_DTS_UHD_XLL;
+        const auto record = [&](unsigned id, bool active) {
+            const auto bit = UINT32_C(1) << (id % 32);
+            metadata.available_ids[id / 32] |= bit;
+            if (active) metadata.active_ids[id / 32] |= bit;
+        };
+        for (const auto& source : scene.metadata.sources) record(source.object_id, source.active);
+        for (const auto& group : scene.metadata.groups) record(group.id, group.active);
         return deliver(r, std::move(scene.frame), metadata, out);
     }
 #ifdef OOA_HAVE_DTS
@@ -196,14 +205,27 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 #ifdef OOA_HAVE_DTS_UHD
     ooa_dts_config c{};
     if (auto status = input(config, c, sizeof(uint32_t)); status != OOA_OK) return status;
-    if (c.required_flags) return OOA_UNSUPPORTED;
+    if (c.required_flags & ~uint32_t(OOA_DTS_SELECT_OBJECTS)) return OOA_UNSUPPORTED;
     if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_UHD_OBJECTS)
         return OOA_INVALID_ARGUMENT;
 #ifndef OOA_HAVE_DTS
     if (c.presentation != OOA_DTS_UHD_OBJECTS) return OOA_UNSUPPORTED;
 #endif
+    std::bitset<256> selected;
+    if (c.required_flags & OOA_DTS_SELECT_OBJECTS) {
+        if (c.presentation != OOA_DTS_UHD_OBJECTS) return OOA_UNSUPPORTED;
+        if (c.struct_size < OOA_END_FIELD(ooa_dts_config, object_ids)) return OOA_ABI_MISMATCH;
+        if (!c.object_count || c.object_count > OOA_DTS_MAX_OBJECT_IDS) return OOA_INVALID_ARGUMENT;
+        for (uint32_t i = 0; i < c.object_count; ++i) {
+            const auto id = c.object_ids[i];
+            if (selected[id]) return OOA_INVALID_ARGUMENT;
+            selected.set(id);
+        }
+    } else if (c.object_count) {
+        return OOA_INVALID_ARGUMENT;
+    }
     return guarded([&]() -> ooa_status {
-        *out = new ooa_dts_reader(c);
+        *out = new ooa_dts_reader(c, selected);
         return OOA_OK;
     });
 #else

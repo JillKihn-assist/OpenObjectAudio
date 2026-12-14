@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 from cli_tests import chna_chunk, wave_planes, wave_with_fact
+from dts_mp4_fixture import mp4, pcm_track, track
 
 
 GAIN = 23170 / 32768  # Q15 gain code 54 on waveform 0; waveform 1 is at unity.
@@ -42,6 +43,10 @@ def smooth_surround(i):
 
 def rows(text):
     return [json.loads(line) for line in text.splitlines()]
+
+
+def object_options(ids):
+    return [arg for value in ids for arg in ("--dts-object", str(value))]
 
 
 class DtsCliTests(unittest.TestCase):
@@ -109,6 +114,101 @@ class DtsCliTests(unittest.TestCase):
                     self.assertEqual(step["first"]["gain"], gain)
                     for actual, expected in zip(step["first"]["position"], (direction, math.sqrt(3) / 2, 0)):
                         self.assertAlmostEqual(actual, expected)
+
+    def test_object_selection_and_group_masks(self):
+        path = self.work / "groups.dtsuhd"
+        supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 11
+        self.assertIs(self.caps["dts_uhd_object_selection"], supported)
+        if not supported:
+            refused = self.invoke("inspect", path, "--dts-object", "7", code=1)
+            self.assertFalse(refused.stdout)
+            return
+        # Group 255 enables group 224, whose final membership update
+        # adds object 15 and clears its bit. Direct selection bypasses both.
+        masks = [(7,), (11,), (), (11,)]
+        cases = [
+            ((), [(7, 15), (11, 15), (15,), (11,)]),
+            ((7,), [(7,)] * 4),
+            ((11, 7), [(7, 11)] * 4),
+            ((15,), [(15,)] * 4),
+            ((255,), masks),
+            ((7, 255), masks),
+            ((0,), [()] * 4),
+            ((*range(32, 63), 7), [(7,)] * 4),
+        ]
+        for ids, active in cases:
+            with self.subTest(ids=ids):
+                options = object_options(ids)
+                report = rows(self.invoke("inspect", path, *options).stdout)
+                self.assertEqual(report[0].get("dts_object_ids"), list(ids) or None)
+                frames = [r for r in report if r["type"] == "frame"]
+                self.assertEqual([r["start_sample"] for r in frames], [0, 512, 1024, 1536])
+                groups = [224, 255] if not ids or 255 in ids else []
+                for row, enabled in zip(frames, active):
+                    self.assertEqual(row["dts_available_ids"], [7, 11, 15, 224, 255])
+                    self.assertEqual(row["dts_active_ids"], [*enabled, *groups])
+                    self.assertEqual(row["signal_ids"], [769, 770])
+                    self.assertEqual({e["id"]: e["signals"] for e in row["elements"]},
+                                     {1 + 256 * n: [769 if n == 15 else 770] for n in enabled})
+                    self.assertEqual({u["element_id"]: u["first"]["gain"] for u in row["updates"]},
+                                     {1 + 256 * n: GAIN if n == 11 else 1 for n in enabled})
+                if not self.features["scene_render"]:
+                    continue
+                rendered, _, pcm = self.render(path, "5.1", *options)
+                self.assertEqual(rendered[0], report[0])
+                self.assertEqual((len(pcm), len(pcm[0])), (6, 2048))
+                for i, samples in enumerate(zip(*pcm)):
+                    enabled = active[i // 512]
+                    shared = (9000 + i) * (-1 if i & 2 else 1) / 32768
+                    centre = (3000 + i) * (-1 if i & 1 else 1) / 32768
+                    expected = (shared if 7 in enabled else 0, GAIN * shared if 11 in enabled else 0,
+                                centre if 15 in enabled else 0, 0, 0, 0)
+                    self.assertLess(max(abs(v - e) for v, e in zip(samples, expected)), 1e-7, f"sample {i}")
+
+        movie = self.work / "grouped.mp4"
+        movie.write_bytes(mp4(pcm_track(), track(path))[0])
+        selected = rows(self.invoke("inspect", movie, "--stream", "1", "--dts-uhd", "--dts-object", "7").stdout)
+        self.assertEqual((selected[0]["stream"], selected[0]["dts_object_ids"]), (1, [7]))
+        self.assertEqual([[e["id"] for e in f["elements"]] for f in selected if f["type"] == "frame"],
+                         [[1793]] * 4)
+        self.invoke("inspect", movie, "--stream", "0", "--dts-object", "7", code=1)
+
+    def test_shared_object_mix_matches_solos(self):
+        if not (self.caps["dts_uhd_object_selection"] and self.features["scene_render"]):
+            self.skipTest("requires UHD selection and scene rendering")
+        path = self.work / "shared.dtsuhd"
+        targets = ["7.1.2"]
+        if self.features["scene_binaural"]:
+            targets.append("binaural")
+        for target in targets:
+            with self.subTest(target=target):
+                # 7 and 11 share one waveform and converge on the same
+                # speaker with different smoothing. Include both filter tails.
+                solos = [self.render(path, target, "--dts-object", str(i))[2] for i in (7, 11)]
+                mixed = self.render(path, target, "--dts-object", "224")[2]
+                for a, b, out in zip(*solos, mixed):
+                    self.assertEqual((len(a), len(b)), (len(out), len(out)))
+                    error = max(abs(x + y - z) for x, y, z in zip(a, b, out))
+                    self.assertLess(error, 1e-5)
+
+    def test_object_selection_option_scope(self):
+        for ids in [(-1,), (256,), ("9" * 40,), ("7.0",), ("7x",), (7, "007"), tuple(range(33))]:
+            with self.subTest(ids=ids):
+                self.invoke("inspect", self.objects, *object_options(ids), code=2)
+        self.invoke("inspect", self.objects, "--dts-object", code=2)
+        for command in (("tracks", self.objects), ("programmes", self.objects), ("capabilities",),
+                        ("decode", self.objects, "--scene", "-o", self.wav)):
+            self.invoke(*command, "--dts-object", "7", code=2)
+        for conflict in (("--programme", "0"), ("--presentation", "0"), ("--segment", "0"),
+                         ("--complementary", "AO_1001"), ("--base",), ("--assume-au-offset",),
+                         ("--native-profile", "ooa-room-v1")):
+            with self.subTest(conflict=conflict):
+                self.invoke("render", self.objects, "--target", "2.0", "-o", self.wav,
+                            "--dts-object", "7", *conflict, code=2)
+        # An explicit selection forces the DTS-UHD reader even for an input
+        # that would otherwise be accepted by the E-AC-3 reader.
+        wrong = self.invoke("inspect", Path(__file__).with_name("c_api_room.ec3"), "--dts-object", "7", code=1)
+        self.assertFalse(wrong.stdout or self.wav.exists() or self.sidecar.exists())
 
     def test_explicit_presentation_scale_requires_a_mapping(self):
         if not self.features["dts_uhd_objects"]:
