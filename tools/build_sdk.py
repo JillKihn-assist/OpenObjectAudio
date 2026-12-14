@@ -243,6 +243,7 @@ def components() -> list[Component]:
         # decoder of the FFmpeg prefix the SDK links.
         Component("iamf", ["libiamf", "opus", "flac"],
                   ["third_party/iamf/CMakeLists.txt", "third_party/iamf/pinned.json", "third_party/iamf/observer.patch",
+                   "third_party/iamf/pending-frames.patch",
                    "third_party/iamf/flac-bounds.patch", "third_party/iamf/scalable-layers.patch",
                    "third_party/iamf/aac-ffmpeg.patch", "third_party/iamf/receipt.cmake.in"],
                   cmake_recipe("third_party/iamf", "-DIAMF_ARCHIVE={libiamf}", "-DOPUS_ARCHIVE={opus}",
