@@ -13,7 +13,8 @@ foreach(path IN ITEMS
         "lib/${CMAKE_STATIC_LIBRARY_PREFIX}adm${CMAKE_STATIC_LIBRARY_SUFFIX}"
         "lib/${CMAKE_STATIC_LIBRARY_PREFIX}expat${CMAKE_STATIC_LIBRARY_SUFFIX}"
         include/expat.h include/rapidxml/rapidxml.hpp include/adm/private/xml_parser.hpp
-        include/adm/private/rapidxml_utils.hpp include/boost/version.hpp
+        include/adm/private/rapidxml_utils.hpp include/adm/private/rapidxml_formatter.hpp
+        include/boost/version.hpp include/boost/locale/utf.hpp
         include/boost/rational.hpp include/boost/multiprecision/cpp_int.hpp)
     file(SHA256 "${OOA_ADM_PREFIX}/${path}" digest)
     string(JSON recorded GET "${ooa_adm_hashes}" "${path}")

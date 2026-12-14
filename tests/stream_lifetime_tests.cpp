@@ -2,6 +2,7 @@
 #include <ooa/ooa.h>
 
 #include "fixtures/ffmpeg/mono_frame.hpp"
+#include "lifetime_support.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,20 +23,9 @@
 #include <string_view>
 #include <vector>
 
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#elif defined(__linux__)
-#include <unistd.h>
-#elif defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <psapi.h>
-#endif
-
 namespace {
-#define CHECK(expr) do { if (!(expr)) throw std::runtime_error(std::to_string(__LINE__) + " " #expr); } while (false)
+using lifetime::Digest;
+using lifetime::view;
 
 constexpr std::uint32_t rate = 48000, au_samples = 1536;
 constexpr std::int64_t pts_origin = 7093;
@@ -48,13 +38,6 @@ using Bytes = std::vector<std::uint8_t>;
 using Decoder = std::unique_ptr<ooa_decoder, decltype(api.decoder_destroy)>;
 using Frame = std::unique_ptr<const ooa_frame, decltype(api.frame_release)>;
 using Renderer = std::unique_ptr<ooa_renderer, decltype(api.renderer_destroy)>;
-
-template<class T>
-T view() {
-    T result{};
-    result.struct_size = sizeof(T);
-    return result;
-}
 
 Decoder make_decoder(std::uint64_t epoch, std::uint32_t intent = OOA_COMPLETE_SCENE) {
     auto config = view<ooa_decoder_config>();
@@ -108,18 +91,6 @@ int joc_sequence_bit(const Bytes& bytes) {
     CHECK(joc.source_bit_offset - blob.source_bit_offset + joc.bit_count <= blob.bit_count);
     return static_cast<int>(joc.source_bit_offset) + header_bits;
 }
-
-struct Digest {
-    std::uint64_t value{14695981039346656037ull};
-
-    void add(std::uint64_t word) { value = (value ^ word) * 1099511628211ull; }
-    void add_sample(float sample) { add(std::bit_cast<std::uint32_t>(sample)); }
-    void add_bytes(std::span<const std::uint8_t> bytes) {
-        add(bytes.size());
-        for (auto byte : bytes) add(byte);
-    }
-    bool operator==(const Digest&) const = default;
-};
 
 using Signals = std::array<std::span<const float>, 2>;
 
@@ -292,29 +263,7 @@ struct Output {
 };
 
 void checkpoint(std::string_view phase, std::uint32_t cycle, std::uint32_t au) {
-    std::cout << phase << " cycle=" << cycle << " au=" << au;
-#if defined(__APPLE__)
-    task_vm_info_data_t info{};
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    CHECK(task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS &&
-          count >= TASK_VM_INFO_REV1_COUNT);
-    std::cout << " rss_bytes=" << info.resident_size << " footprint_bytes=" << info.phys_footprint;
-#elif defined(__linux__)
-    std::ifstream statm{"/proc/self/statm"};
-    std::uint64_t virtual_pages{}, resident_pages{};
-    CHECK(statm >> virtual_pages >> resident_pages);
-    const auto page_size = sysconf(_SC_PAGESIZE);
-    CHECK(page_size > 0);
-    std::cout << " rss_bytes=" << resident_pages * static_cast<std::uint64_t>(page_size);
-#elif defined(_WIN32)
-    PROCESS_MEMORY_COUNTERS_EX info{};
-    info.cb = static_cast<DWORD>(sizeof(info));
-    CHECK(K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&info), info.cb));
-    std::cout << " working_set_bytes=" << info.WorkingSetSize << " private_commit_bytes=" << info.PrivateUsage;
-#else
-    std::cout << " memory=unavailable";
-#endif
-    std::cout << std::endl;
+    lifetime::checkpoint(phase, cycle, "au", au);
 }
 
 struct RunResult {
@@ -427,10 +376,7 @@ int main(int argc, char** argv) try {
     std::uint32_t count = 32;
     const bool measure = argc == 3;
     if (measure) {
-        const std::string_view number{argv[2]};
-        const auto parsed = std::from_chars(number.data(), number.data() + number.size(), count);
-        if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size() || count <= first_wrapped_au)
-            throw std::runtime_error("invalid AUs_PER_CYCLE");
+        count = lifetime::parse_count(argv[2], first_wrapped_au + 1);
     }
     CHECK(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api) == OOA_OK);
     std::ifstream file{argv[1], std::ios::binary};

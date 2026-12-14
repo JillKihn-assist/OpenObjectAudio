@@ -526,6 +526,52 @@ struct ReversedTable {
     std::vector<float> coefficients;
 };
 
+// ooa_isf_916_approx_v1 renders the bound ISF slots to 9.1.6 as ISF reference
+// v1 renders them to 7.1.4: each shared speaker carries the same samples, the
+// wides and top sides stay silent, and the default and reference profiles refuse.
+void approximate_9_1_6_pcm(const std::array<const char*, 5>& packets) {
+    constexpr auto approx = OamdRenderProfile::ooa_isf_916_approx_v1;
+    std::size_t planes{};
+    for (std::size_t fmt = 0; fmt < packets.size(); ++fmt) {
+        double energy{};
+        const auto native = decode(packets[fmt]);
+        auto layout = make_oamd_layout(Layout::surround_9_1_6);
+        std::ranges::reverse(layout);
+        auto processor = renderer(layout, isf_matrices, approx);
+        auto seven = renderer(make_oamd_layout(Layout::surround_7_1_4), isf_matrices, reference_v1);
+        Stream stream;
+        stream.submit(native);
+        for (unsigned count : {612u, 3u, 921u}) {
+            const auto bound = stream.take(count);
+            const auto result = processor->process(*bound);
+            const auto expected = seven->process(*bound);
+            CHECK(result.audio && expected.audio);
+            for (std::size_t out = 0; out < layout.size(); ++out) {
+                const auto& actual = result.audio->planes[out];
+                const auto& want_layout = expected.audio->layout;
+                const auto match = std::ranges::find(want_layout, layout[out].role, &Speaker::role);
+                if (match == want_layout.end()) {
+                    CHECK(std::ranges::all_of(actual, [](float x) { return x == 0; }));
+                } else {
+                    const auto& want = expected.audio->planes[match - want_layout.begin()];
+                    CHECK(same_pcm(actual, want));
+                    for (float x : want) energy += double(x) * x;
+                }
+                ++planes;
+            }
+        }
+        CHECK(energy > .1);
+        for (auto profile : {OamdRenderer::profile, OamdRenderProfile::ooa_room_v1, reference_v1}) {
+            auto refused = renderer(layout, isf_matrices, profile);
+            Stream again;
+            again.submit(native);
+            CHECK(refused->process(*again.take(612)).error == Error::missing_isf_matrix);
+        }
+    }
+    std::cout << "9.1.6 approximation: " << packets.size() << " bound formats, " << planes
+              << " planes equal to ISF reference v1 at 7.1.4 or silent\n";
+}
+
 void reference_matrix_oracle() {
     const auto trim = custom_trim(6, -16, -6, .5, -.5);
     double worst{}, peak{}, largest_row_energy{};
@@ -581,6 +627,64 @@ void isolate_slot(OamdFrame& frame, std::size_t slot, double db) {
     auto& update = std::get<OamdObjects>(frame.elements.at(0).data).updates.at(0);
     for (std::size_t i = 0; i < update.objects.size(); ++i) update.objects[i].active = i == slot;
     update.objects[slot].gain_db.value = db;
+}
+
+// SR3.1.0.0, M2 and U1 separately. The 704 row and the unshifted 504
+// reference sends both vanish on the four extra speakers of 9.1.6.
+void balanced_9_1_6_pcm() {
+    const auto layout = make_oamd_layout(Layout::surround_9_1_6);
+    constexpr auto approx = OamdRenderProfile::ooa_isf_916_approx_v1;
+    constexpr std::array channels{8u, 9u, 12u, 13u}; // Lw, Rw, Tsl, Tsr
+    std::array<double, 4> peaks{};
+    double worst{};
+    for (const auto slot : {1u, 3u}) {
+        auto native = with_controls(decode(default_packet), {OamdTrimMode::custom});
+        std::get<OamdTrim>(native.elements.at(1).data).configs[8] = custom_trim(0, 0, 0, -.5, .5);
+        isolate_slot(native, slot, -6.);
+
+        // M2 moves Ls/Rs from Y=.5 to .25, between front and wide.
+        // U1 moves Tfl/Tfr to .625, halfway from top side to rear; the
+        // rear sends move beyond the last row and stay on the rear pair.
+        const auto sends = isf_matrices[5].coefficients.subspan(slot * 9, 9); // 504
+        const double wide = std::sin(std::numbers::pi / 2 * .25 / .2929);
+        const double side = std::numbers::sqrt2 / 2;
+        const std::array gains{wide * sends[3], wide * sends[4], side * sends[5], side * sends[6]};
+
+        Stream whole, split;
+        whole.submit(native);
+        split.submit(native);
+        const auto full = renderer(layout, isf_matrices, approx)->process(*whole.take(1536));
+        CHECK(full.audio && full.audio->info.start_sample == -577);
+        auto processor = renderer(layout, isf_matrices, approx);
+        unsigned offset{};
+        for (const unsigned count : {612u, 3u, 921u}) {
+            const auto frame = split.take(count);
+            const auto part = processor->process(*frame);
+            CHECK(part.audio && part.audio->info.start_sample == full.audio->info.start_sample + offset);
+            for (std::size_t ch = 0; ch < layout.size(); ++ch)
+                CHECK(same_pcm(part.audio->planes[ch], std::span(full.audio->planes[ch]).subspan(offset, count)));
+            for (unsigned n = 0; n < count; ++n) {
+                CHECK(part.audio->planes[3][n] == 0); // ISF never feeds the LFE.
+                // U1 has symmetric front/rear sends. Both balance signs give the
+                // same top-side gains, but only +.5 clears both top fronts.
+                if (slot == 3) CHECK(part.audio->planes[10][n] == 0 && part.audio->planes[11][n] == 0);
+                const double phase = std::clamp((frame->audio.info().start_sample + n - 31) / 8., 0., 1.);
+                const double source = frame->audio.row(slot)[n] * linear_db(-6.) * phase;
+                for (std::size_t i = 0; i < channels.size(); ++i) {
+                    const double sample = part.audio->planes[channels[i]][n];
+                    const double error = std::abs(sample - source * gains[i]);
+                    CHECK(error < 2e-6);
+                    worst = std::max(worst, error);
+                    peaks[i] = std::max(peaks[i], std::abs(sample));
+                }
+            }
+            offset += count;
+        }
+    }
+    CHECK(std::ranges::all_of(peaks, [](double peak) { return peak > .001; }));
+    std::cout << "9.1.6 M2/U1 balance: 1536 vs 612/3/921, max PCM error " << worst
+              << ", Lw/Rw/Tsl/Tsr peaks " << peaks[0] << "/" << peaks[1] << "/" << peaks[2] << "/" << peaks[3]
+              << ", LFE zero\n";
 }
 
 void reference_pcm_grid() {
@@ -967,6 +1071,8 @@ int main() {
     try {
         controlled_pcm(pcm_packets);
         controlled_pcm(constant_pcm_packets);
+        approximate_9_1_6_pcm(pcm_packets);
+        balanced_9_1_6_pcm();
         matrix_only_30_tracks();
         cancellation();
         overlapping_height_controls();

@@ -426,14 +426,15 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
                 if (value.template get<adm::ScreenRef>().get())
                     state->screen_ref = bound.reference_screen.value_or(AdmScreen{AdmPolarScreen{}});
                 state->screen_edge_lock = edge_lock(value.template get<adm::SphericalPosition>());
-                check_edge_locks(properties, index, state->screen_edge_lock, block_ctx);
+                if (raw) check_edge_locks(properties, index, state->screen_edge_lock, block_ctx);
             }
         }
         if constexpr (std::is_same_v<B, adm::AudioBlockFormatDirectSpeakers>) {
             auto& speaker = std::get<AdmDirectSpeaker>(block.target);
             if (!speaker.cartesian) {
                 speaker.screen_edge_lock = edge_lock(value.template get<adm::SphericalSpeakerPosition>());
-                check_edge_locks(properties, index, speaker.screen_edge_lock, block_ctx);
+                // Common definitions supply typed locks without authored AXML attributes.
+                if (raw) check_edge_locks(properties, index, speaker.screen_edge_lock, block_ctx);
             }
         }
         if constexpr (std::is_same_v<B, adm::AudioBlockFormatDirectSpeakers>)

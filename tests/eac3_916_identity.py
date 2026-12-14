@@ -84,7 +84,7 @@ def main(argv=None):
     parser.add_argument("--min-margin-db", type=float, default=10.0)
     args = parser.parse_args(argv)
     failures = []
-    for profile in ("s420-s448-v2", "ooa-room-v1", "ooa-isf-reference-v1"):
+    for profile in ("s420-s448-v2", "ooa-room-v1", "ooa-isf-reference-v1", "ooa-isf-916-approx-v1"):
         onset, results = identify(render(args.cli, args.input, args.work, profile))
         print(f"{profile}: first slice at sample {onset}")
         print("slice | source | expected | loudest | margin dB | share")

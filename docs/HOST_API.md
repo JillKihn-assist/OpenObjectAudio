@@ -93,9 +93,9 @@ ABI 1.5 让 C 宿主在解码前检查 IAMF 码流，并自行读取 MP4 中的 
 
 `renderer_process` 每次消费一个完整不可变帧，把平面 float32 写入调用方的声道指针与 stride。容量不足时返回所需帧数并保持 renderer 状态。输出顺序通过 `renderer_speaker` 查询，与创建配置一致。输出布局按扬声器身份和几何匹配；8 路与 10 路分别可能代表不同空间布局。
 
-C ABI 的 `OOA_9_1_6`（值 9）提供 16 路目标，顺序为 L、R、C、LFE、侧左、侧右、后左、后右、前宽左、前宽右、顶前左、顶前右、顶侧左、顶侧右、顶后左、顶后右，几何与各类元素的规则见 [9.1.6 目标](rendering-oamd.md#916-目标)；ISF 槽位返回 `OOA_UNSUPPORTED`（`missing_isf_matrix`）。已有布局的值不变。
+C ABI 的 `OOA_9_1_6`（值 9）提供 16 路目标，顺序为 L、R、C、LFE、侧左、侧右、后左、后右、前宽左、前宽右、顶前左、顶前右、顶侧左、顶侧右、顶后左、顶后右，几何与各类元素的规则见 [9.1.6 目标](rendering-oamd.md#916-目标)；ID 1 至 3 对活动 ISF 槽位返回 `OOA_UNSUPPORTED`。通过控制检查后诊断为 `missing_isf_matrix`，ID 1、2 可先因 balance 报告 `unsupported_balance`。宿主通过 `OOA_CAP_ISF` 查询表可用性，再以 `OOA_CAP_OAMD_RENDER` 查询算法 ID 4。显式选择 ID 4 后，渲染器以 `704` 和 `504` 做[近似渲染](rendering-isf-reference.md#916-近似算法-id-4)。已有布局的值不变。
 
-C ABI 的 `OOA_7_1_4`（值 8）提供 12 路目标，适用于三个原生 profile。PCM 顺序为 L、R、C、LFE、侧左、侧右、后左、后右、顶前左、顶前右、顶后左、顶后右。调用方为 `ooa_audio_buffer` 提供 12 路存储；`OOA_LAYOUT_CUSTOM` 可表达同一几何的其他顺序。C++ 对应 `OamdLayout::surround_7_1_4`。此布局追加值沿用 ABI 1.1 的结构和函数表；实际可用性通过创建实例检查，几何及控制合同见[7.1.4 目标](rendering-oamd.md#714-目标)。
+C ABI 的 `OOA_7_1_4`（值 8）提供 12 路目标，适用于四个原生 profile。PCM 顺序为 L、R、C、LFE、侧左、侧右、后左、后右、顶前左、顶前右、顶后左、顶后右。调用方为 `ooa_audio_buffer` 提供 12 路存储；`OOA_LAYOUT_CUSTOM` 可表达同一几何的其他顺序。C++ 对应 `OamdLayout::surround_7_1_4`。此布局追加值沿用 ABI 1.1 的结构和函数表；实际可用性通过创建实例检查，几何及控制合同见[7.1.4 目标](rendering-oamd.md#714-目标)。
 
 JOC 尾部由 decoder_receive 交付并经过 renderer；当前直接声 renderer 的 drain 结束处理并返回 END。布局变更创建新 renderer，增益历史由宿主送入保留的帧重建，见[访问单元、seek 与目标切换](#访问单元seek-与目标切换)。基础音频回退必须通过显式意图选择。
 
@@ -141,7 +141,7 @@ ABI 1.5 在 `ooa_render_config` 末尾为场景 profile 追加去相关与实际
 
 头部姿态（ABI 1.5）：`renderer_add_head_pose(renderer, &pose)` 向双耳渲染器（场景 profile 或 `oar_create` 创建的）加入一个 `ooa_head_pose`：`sample` 为帧时钟上的样本，`w`、`x`、`y`、`z` 为头部坐标到场景坐标的单位四元数。宿主读取传感器，按时间顺序在送入相应的帧之前给出姿态：实时宿主可在每帧之前以该帧末尾的样本给出预测姿态，离线渲染可一次给出整条轨迹。相邻姿态之间匀速转动，最后一个之后保持。四元数长度不为 1、时间早于上一个姿态或保留字段非零时返回 `OOA_INVALID_ARGUMENT`，扬声器渲染器返回 `OOA_UNSUPPORTED`，`renderer_reset` 丢弃全部姿态。坐标、插值与更新粒度见[头部姿态](rendering.md#头部姿态)。
 
-`ooa_render_config` 尾部的 `native_profile_known` 和 `native_profile` 选择原生算法。known 为零或使用 1.0 的结构前缀时采用 S420/S448 v2（ID 1）；显式 ID 2 选择 OOA room v1，ID 3 选择 [OOA ISF reference v1](rendering-isf-reference.md)。`ooa_render_result` 的对应字段报告实际实例。scene renderer 接收通用场景参数，原生选择用于 OAMD renderer。
+`ooa_render_config` 尾部的 `native_profile_known` 和 `native_profile` 选择原生算法。known 为零或使用 1.0 的结构前缀时采用 S420/S448 v2（ID 1）；显式 ID 2 选择 OOA room v1，ID 3 选择 [OOA ISF reference v1](rendering-isf-reference.md)，ID 4（ABI 1.5）选择其 [9.1.6 近似](rendering-isf-reference.md#916-近似算法-id-4)：9.1.6 的 ISF 矩阵由 7.1.4 矩阵近似得到，其他目标与 ID 3 相同。`ooa_render_result` 的对应字段报告实际实例。scene renderer 接收通用场景参数，原生选择用于 OAMD renderer。
 
 能力查询以 `OOA_CAP_OAMD_RENDER` 和相同选择字段核对支持。known 为真时，返回的 supported 描述请求的 ID；历史 ID 0 及未知 ID 返回不支持。算法支持、输入语义准入和具体目标渲染分别检查。1.0 的函数表及输出结构前缀继续工作；需要显式选择的宿主请求 ABI 1.1。LP64 的旧配置尾部填充保留为兼容空间。
 
@@ -161,7 +161,7 @@ ooa render input.ec3 --target 7.1.4 --native-profile ooa-isf-reference-v1 --outp
 
 `ooa capabilities --library-path` 额外输出 `library_path`，记录能力查询函数所在动态库的加载路径。默认报告保持原字段。
 
-CLI 的原生渲染目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`9.1.6`（16 路，顺序同 `OOA_9_1_6`，`wave_mask` 为 0），其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器；`7.1.4` 输出 12 路，顺序为 L、R、C、LFE、侧环绕对、后环绕对、顶前对、顶后对，侧对排在后对之前，WAVE 声道掩码无法表达这一顺序，故 `wave_mask` 为 0，实际顺序以 sidecar 的 `speakers` 为准。`--native-profile` 接受 `s420-s448-v2`（ID 1，默认）、`ooa-room-v1`（ID 2）和 `ooa-isf-reference-v1`（ID 3）；`capabilities` 的 `native_render_profiles` 逐个查询这三个 ID，只列出 C 接口报告支持的项。`capabilities` 输出一行 JSON：所加载库的 `abi_major`、`abi_minor` 与 `library_version`，`features` 按 `ooa_capability_query` 的顺序给出 `decode`、`joc`、`scene_render`、`oamd_render`、`isf`、`realtime`、`iamf_decode`、`oar_render`、`adm_read`、`scene_binaural` 是否可用，`native_render_profile` 为缺省原生算法，`iamf` 说明 CLI 读取 IAMF 文件的编码、采样率与目标（CLI 未编入 IAMF 时为 `null`），`binaural_filters` 列出各套命名双耳滤波器的来源、摘要、采样率、长度与阶（库中没有 liboar 时为 `null`）。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围。
+CLI 的原生渲染目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`9.1.6`（16 路，顺序同 `OOA_9_1_6`，`wave_mask` 为 0），其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器；`7.1.4` 输出 12 路，顺序为 L、R、C、LFE、侧环绕对、后环绕对、顶前对、顶后对，侧对排在后对之前，WAVE 声道掩码无法表达这一顺序，故 `wave_mask` 为 0，实际顺序以 sidecar 的 `speakers` 为准。`--native-profile` 接受 `s420-s448-v2`（ID 1，默认）、`ooa-room-v1`（ID 2）、`ooa-isf-reference-v1`（ID 3）和 `ooa-isf-916-approx-v1`（ID 4）；`capabilities` 的 `native_render_profiles` 逐个查询这四个 ID，只列出 C 接口报告支持的项。`capabilities` 输出一行 JSON：所加载库的 `abi_major`、`abi_minor` 与 `library_version`，`features` 按 `ooa_capability_query` 的顺序给出 `decode`、`joc`、`scene_render`、`oamd_render`、`isf`、`realtime`、`iamf_decode`、`oar_render`、`adm_read`、`scene_binaural` 是否可用，`native_render_profile` 为缺省原生算法，`iamf` 说明 CLI 读取 IAMF 文件的编码、采样率与目标（CLI 未编入 IAMF 时为 `null`），`binaural_filters` 列出各套命名双耳滤波器的来源、摘要、采样率、长度与阶（库中没有 liboar 时为 `null`）。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围。
 
 `ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。目录仅描述文件头信息，`codec_supported` 表示 AC-3/E-AC-3 编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。
 
