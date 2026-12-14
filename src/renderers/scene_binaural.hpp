@@ -52,8 +52,8 @@ public:
     [[nodiscard]] static SpeakerLayout virtual_layout();
 
     // Output planes 0 and 1 are the left and right ear; the audio's layout is
-    // empty. Output sample t holds the response to input up to sample
-    // t - delay_samples(), however the input is divided into frames. Samples
+    // empty. delay_samples() measures direct-path alignment. The diffuse
+    // FIR can respond 255 samples earlier with decorrelation. Samples
     // outside the frame's codec-valid range are silenced before rendering. A
     // bed channel without a virtual loudspeaker of its role is a point source
     // at its own position, else at the role's nominal BS.2051 direction, and
@@ -64,9 +64,9 @@ public:
     [[nodiscard]] RenderResult process(const SceneFrame& frame);
     // Takes the filter set for the frames that follow: their sound passes it
     // from the first sample on, while the sound before rings out through the
-    // sets it entered. The set stays in effect across reset(). Returns
-    // unknown_binaural_filters, or backend_failure when liboar fails to set it
-    // up; the set in effect then stays.
+    // sets it entered. The set stays in effect across reset(). An unknown
+    // name returns unknown_binaural_filters and leaves the selection intact.
+    // The next process() prepares a new instance if needed.
     [[nodiscard]] RenderError select_filters(std::string_view name);
     [[nodiscard]] const BinauralFilterSet& filters() const noexcept;
     // The head's pose at a sample of the frames' clock, for the sound of the
@@ -76,7 +76,7 @@ public:
     // constant speed, before the first it holds that one and after the last it
     // stays. A pose for the last one's sample replaces it. liboar takes the
     // pose at the end of each block and turns there from the last block's in
-    // steps of 32 samples; it leaves turns of less than one degree for later.
+    // steps of 32 samples; turns below 1.0001 degrees accumulate.
     // reset() discards the poses; without any the head looks along y. A
     // quaternion that is not finite or not of length 1 (within 0.001), or a
     // sample before the last one's, returns invalid_head_pose.
@@ -87,8 +87,8 @@ public:
     // one, the scene renderer's tail (511 with decorrelation) and
     // block_samples - 1.
     [[nodiscard]] std::uint32_t tail_samples() const noexcept;
-    // The samples flush() would return now: tail_samples() once a frame was
-    // rendered, or more while a longer set selected before still rings; 0
+    // The samples flush() would return now, based on the sets which
+    // actually received input, including earlier responses still ringing; 0
     // after flush or drain and before the first frame.
     [[nodiscard]] std::uint32_t pending_tail_samples() const noexcept;
     // Ends the input. drain() discards the tail; flush() returns it, or no
@@ -101,9 +101,10 @@ public:
 
 private:
     struct Backend;
-    SceneBinauralRenderer(const SceneBinauralConfig& config, std::unique_ptr<EarRenderer> scene);
+    SceneBinauralRenderer(const SceneBinauralConfig& config, const EarRenderer& scene);
     SpeakerLayout layout_;
-    std::unique_ptr<EarRenderer> scene_;
+    EarRendererOptions options_;
+    std::uint32_t scene_delay_, scene_tail_;
     std::unique_ptr<Backend> backend_;
     std::uint64_t epoch_;
     std::int64_t next_sample_{}; // The sample after the last frame.

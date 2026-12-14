@@ -23,6 +23,7 @@ function(abi_1_4_host target source)
     set_target_properties(${target} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     target_include_directories(${target} BEFORE PRIVATE "${frozen_header}")
     target_link_libraries(${target} PRIVATE OOA::ooa)
+    set_property(GLOBAL APPEND PROPERTY abi_client_paths "$<TARGET_FILE:${target}>")
     if(UNIX)
         target_link_libraries(${target} PRIVATE m)
     endif()
@@ -37,10 +38,20 @@ abi_1_4_host(ooa_abi_1_4_c_api c_api_tests.c)
 add_test(NAME ooa.abi_1_4_c_api COMMAND ooa_abi_1_4_c_api "${data}/c_api_mono.ac3" "${data}/c_api_room.ec3")
 set(hosts ooa.abi_1_4_c_api)
 
+if("decode" IN_LIST OOA_EXPECTED_FEATURES)
+    abi_1_4_host(ooa_abi_1_4_c_decode c_decode.c)
+    add_test(NAME ooa.abi_1_4_c_decode COMMAND ooa_abi_1_4_c_decode --chunk-size 37 "${data}/c_api_mono.ac3")
+    list(APPEND hosts ooa.abi_1_4_c_decode)
+endif()
+if("scene_render" IN_LIST OOA_EXPECTED_FEATURES)
+    abi_1_4_host(ooa_abi_1_4_c_render c_render.c)
+    add_test(NAME ooa.abi_1_4_c_render COMMAND ooa_abi_1_4_c_render)
+    list(APPEND hosts ooa.abi_1_4_c_render)
+endif()
+
 abi_1_4_host(ooa_abi_1_4_player_host player_host.c)
-# Every ABI 1.4 build that decoded JOC also rendered OAMD, so the player host
-# checks only JOC before creating its renderer. A library that decodes JOC
-# without rendering it (the read configuration) is outside what it was written for.
+# This host checks only JOC before creating the OAMD renderer. Run it
+# when the renderer is present or it can report JOC as unavailable.
 if(NOT "joc" IN_LIST OOA_EXPECTED_FEATURES OR "oamd_render" IN_LIST OOA_EXPECTED_FEATURES)
     add_test(NAME ooa.abi_1_4_player_host
         COMMAND ooa_abi_1_4_player_host --seek-exact 1 --switch-exact 0 --repeat 48 "${data}/c_api_room.ec3")
@@ -81,6 +92,11 @@ if("iamf_decode" IN_LIST OOA_EXPECTED_FEATURES)
     set_tests_properties(ooa.abi_1_4_iamf_c_api ooa.abi_1_4_c_iamf_player PROPERTIES FIXTURES_REQUIRED abi_1_4_iamf)
     list(APPEND hosts ooa.abi_1_4_iamf_c_api ooa.abi_1_4_c_iamf_player)
 endif()
+
+# Only hosts link libooa. Keep the binary provenance checks independent
+# of executable names, generator directories and optional fixture writers.
+get_property(paths GLOBAL PROPERTY abi_client_paths)
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/hosts-$<CONFIG>.txt" CONTENT "$<JOIN:${paths},\n>\n")
 
 if(WIN32)
     if(CMAKE_VERSION VERSION_LESS 3.22)
