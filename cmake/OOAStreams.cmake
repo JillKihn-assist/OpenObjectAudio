@@ -7,7 +7,8 @@ function(ooa_stream_module name)
 endfunction()
 
 ooa_stream_module(dts src/dts/probe.cpp src/dts/hd.cpp src/dts/access_unit.cpp
-    src/dts/framer.cpp src/dts/uhd_directory.cpp src/dts/uhd.cpp src/dts/xll.cpp src/dts/height.cpp)
+    src/dts/framer.cpp src/dts/uhd_directory.cpp src/dts/uhd.cpp
+    src/dts/uhd_config.cpp src/dts/uhd_mp4.cpp src/dts/xll.cpp src/dts/height.cpp)
 ooa_stream_module(dts_uhd_scene src/dts/uhd_objects.cpp
     src/dts/uhd_xll.cpp src/dts/uhd_scene.cpp)
 target_link_libraries(ooa_dts_uhd_scene PUBLIC ooa_dts)
@@ -103,7 +104,7 @@ if(BUILD_TESTING)
         set_target_properties(ooa_${name}_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME ooa.${name} COMMAND ooa_${name}_tests)
     endfunction()
-    foreach(suite IN ITEMS dts_probe dts_hd dts_uhd dts_access_unit dts_height dts_framer)
+    foreach(suite IN ITEMS dts_probe dts_hd dts_uhd dts_uhd_config dts_access_unit dts_height dts_framer)
         ooa_stream_test(${suite} ooa_dts)
     endforeach()
     foreach(suite IN ITEMS dts_uhd_directory dts_uhd_objects dts_uhd_xll dts_uhd_scene dts_uhd_integration)

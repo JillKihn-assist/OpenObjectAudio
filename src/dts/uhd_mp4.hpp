@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "uhd_config.hpp"
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace ooa::dts {
+
+struct Mp4Sample {
+    std::uint64_t offset;
+    std::uint32_t size, duration;
+    std::uint64_t decode_time;
+    std::uint32_t entry;
+    bool sync{true};
+};
+
+struct Mp4Edit {
+    std::uint64_t segment_duration;
+    std::int64_t media_time;
+};
+
+struct Mp4Track {
+    std::uint32_t index{}, track_id{}, timescale{};
+    std::vector<UhdConfig> entries;
+    std::vector<Mp4Sample> samples;
+    std::vector<Mp4Edit> edits;
+    bool fragmented{};
+};
+
+struct Mp4Result {
+    enum class Status { ok, not_mp4, invalid_data, unsupported, read_error };
+    Status status{};
+    std::uint64_t error_offset{};
+    std::string message;
+};
+
+struct Mp4Summary : Mp4Result {
+    std::uint32_t index{}, track_id{};
+    std::string handler;
+    std::vector<std::string> sample_entries;
+    bool uhd{};
+    unsigned profile{}, sample_rate{}, waveforms{}; // Signalling, including unsupported presentations.
+};
+
+struct Mp4File : Mp4Result {
+    std::uint32_t movie_timescale{}, track_count{};
+    std::vector<Mp4Summary> all_tracks;
+    std::vector<Mp4Track> tracks;
+    bool uhd_entry_seen{};
+};
+
+// Index only. The elementary reader validates each access unit on consumption.
+Mp4File read_uhd_mp4(std::uint64_t size,
+                     const std::function<bool(std::uint64_t, std::span<std::uint8_t>)>& read);
+
+} // namespace ooa::dts
