@@ -404,6 +404,15 @@ if(OOA_IAMF_PREFIX)
     include(cmake/OOAIamf.cmake)
     include(cmake/OOAIamfSdk.cmake)
 endif()
+if(TARGET ooa_scene_binaural AND TARGET ooa_truehd_render)
+    target_link_libraries(ooa_truehd_render PRIVATE ooa_scene_binaural)
+    target_compile_definitions(ooa_truehd_render PRIVATE OOA_HAVE_SCENE_BINAURAL)
+    if(BUILD_TESTING)
+        add_test(NAME ooa.truehd_render_binaural
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_render_binaural.py"
+                    $<TARGET_FILE:ooa_truehd_render> --library $<TARGET_FILE:ooa_shared>)
+    endif()
+endif()
 
 set(OOA_ADM_PREFIX "" CACHE PATH "Private ADM/Expat prefix built by third_party/adm")
 set(OOA_BW64_PREFIX "" CACHE PATH "Private libbw64 prefix built by third_party/bw64")

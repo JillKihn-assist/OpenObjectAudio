@@ -19,7 +19,7 @@ build/ooa_truehd_probe --oamd program.bin --anchor-au 1 --sample-offset 7 object
 
 ## 第四呈现渲染
 
-按[构建说明](../../README.md)准备 libear 和可选的 [ISF 矩阵](isf.md)。渲染目标独立于 FFmpeg、KISS FFT 和 JOC。输入为从字节 0 开始的连续 48 kHz FBA 裸流。示例导出整段 7.1.4 和从第 2 秒起的一秒 5.1。
+按[构建说明](../../README.md)准备 libear 和可选的 [ISF 矩阵](isf.md)。扬声器渲染独立于 FFmpeg、KISS FFT 和 JOC。输入为从字节 0 开始的连续 48 kHz FBA 裸流。示例导出整段 7.1.4 和从第 2 秒起的一秒 5.1。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
@@ -43,6 +43,19 @@ build/ooa_truehd_render --target 5.1 --start-sample 96000 --frames 48000 objects
 | `9.1.6` | L R C LFE Ls Rs Lb Rb Lw Rw Tfl Tfr Tsl Tsr Tbl Tbr |
 
 `--profile` 默认采用 [`native-room-s420-s448-v2`](../rendering-oamd.md)。可选 [`ooa-room-v1`](../rendering-ooa-room.md) 和 [`ooa-isf-reference-v1`](../rendering-isf-reference.md)。活动的 ISF 槽位需要相应矩阵。9.1.6 上只有显式选择 `ooa-isf-916-approx-v1` 才会从 7.1.4 近似计算 ISF，其余模式遇到该组合返回 `missing_isf_matrix`。床和动态对象可直接渲染至 9.1.6。TrueHD 明确提供 LFE 和 LFE2 两列时，各自按对象增益送入同一 LFE，立体声目标丢弃两者。JOC 的低频绑定条件单独定义。
+
+### 耳机输出
+
+在上述扬声器构建中配置 [liboar](../../third_party/oar/README.md) 和 [libiamf](../../third_party/iamf/README.md) 的固定前缀后，`ooa_truehd_render` 可输出 L、R 两列双耳 PCM。先按上述 profile 渲染至 7.1.4，再把各列按扬声器身份送入 liboar 的虚拟扬声器。此路径使用声道床的空间信息，未应用每个对象独立的耳机混音指令。启用 AAC 的 libiamf 要求匹配其构建收据的 FFmpeg 前缀。
+
+```sh
+cmake -S . -B build -DOOA_OAR_PREFIX="$OAR" -DOOA_IAMF_PREFIX="$IAMF" \
+  -DOOA_FFMPEG_PREFIX="$FFMPEG"
+cmake --build build --target ooa_truehd_render --config Release
+build/ooa_truehd_render --target binaural --filters oar-direct objects.thd headphones.f32le
+```
+
+`--filters` 可选 `oar-ambient`（默认）、`oar-direct` 或 `oar-reverberant`。文件工具保留滤波历史，补偿 256 帧处理块产生的 255 采样延迟，末尾排空滤波器并裁至源音频的有效长度。截取范围使用补偿后的时钟。C++ 的 `TruehdRenderer` 交付扬声器 PCM，双耳处理由文件工具调用现有场景后端完成。
 
 ### 事件与状态
 
@@ -131,6 +144,8 @@ build/ooa_truehd_render --target 5.1 --start-sample 96000 --frames 48000 objects
 [对象渲染](../../tests/truehd_render.py)逐个激励八种布局的扬声器，核对重排、跨载荷 divergence、渐变中断、流尾和截取范围。[时钟测试](../../tests/truehd_render_clock.py)的 5,184 个 AU 跨过四次回绕和 168 处 major sync，按独立公式核对 207,360 帧 5.1 PCM。[工作线程测试](../../tests/truehd_renderer_tests.cpp)从不完整 AU、待激活和渐变中点恢复，并在重置或销毁原实例后核对时间和全部输出样本。
 
 [ISF 测试](../../tests/truehd_render_isf.py)按独立列序读取固定系数，验证三种环格式与七个标准目标、显式 9.1.6 近似、16 路床、双低频和混合节目。可选 `--ffmpeg` 对照使用 FFmpeg 编码部分信号块，自写第四呈现和 OAMD，按编码前整数与目标角色验证 7.1.4 和 9.1.6 的输出。这些向量检验 OOA 公开的增益与时序规则，商业编码器与渲染器的对照仍需配对素材。
+
+[双耳测试](../../tests/truehd_render_binaural.py)对 7.1.4 的 12 路分别激励，再同时送入带符号信号。三组滤波器逐样本对照场景 C 接口的一次性声道床输入，并核对左右侧冲激的能量分布、短于处理块的音频与跨重启截取。两条路径共用 liboar，对照范围为路由、分块和时间对齐。
 
 [第四呈现向量](../../tests/truehd_fourth.py)覆盖 3、12、14、16 列，验证四种子流组合、非自逆重排、两块插值、显式增量变化、旁路位、列 15 的负样本校验、内嵌 OAMD 和错误隔离。可选 `--ffmpeg` 在临时目录生成 9 路和 10 路组合码流。两组各 1,920 帧，共 36,480 个声道样本。10 路向量的第三子流在 7.1 矩阵处理前后具有不同数值，可检出将低阶混音当作第四呈现输入的错误。
 
