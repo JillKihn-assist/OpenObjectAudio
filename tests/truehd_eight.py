@@ -12,30 +12,32 @@ from truehd_matrix import predictor, segment
 from truehd_probe import DYNAMIC, major, polynomial_mod, restart, unit, word
 
 
-def header(mask=7, assignment=0x4f, top_side=False, fourth=False):
+def header(mask=7, assignment=0x4f, top_side=False, fourth=False, rate=0):
     six = 2 if mask == 6 else 3
     info = mask << 4 | six << 2 | (0x80 if fourth else 0)
-    base = bytearray(major(DYNAMIC if fourth else '', info, 3 if fourth else 0, 4 if fourth else 3)[:-2])
+    base = bytearray(major(DYNAMIC if fourth else '', info, 3 if fourth else 0, 4 if fourth else 3, rate)[:-2])
     base[6:8] = word(0x8000 | assignment)
     base[10:12] = word(0x800 if top_side else 0)
     return base + word(polynomial_mod(int.from_bytes(base, 'big'), 0x1002d))
 
 
-def surround(mask=7, *, time=0, check=0, assignment=0x4f, top_side=False, fourth=False, **options):
+def surround(mask=7, *, time=0, check=0, assignment=0x4f, top_side=False, fourth=False, rate=0, **options):
     # Unselected substreams deliberately contain different audio.
     values = (10, 20, 30, 40, 50, 60, 70, 80)
-    lower = segment(0, values[:2] if mask & 1 else (-1, -2), time=time)
+    size = 40 << (rate & 7)
+    lower = segment(0, values[:2] if mask & 1 else (-1, -2), time=time, lengths=(size,))
     if mask == 6:
-        middle = segment(0, values[:6], sync=0x31eb, time=time)
+        middle = segment(0, values[:6], sync=0x31eb, time=time, lengths=(size,))
     else:
-        middle = segment(2, values[2:6] if mask & 2 else (-3, -4, -5, -6), time=time)
+        middle = segment(2, values[2:6] if mask & 2 else (-3, -4, -5, -6), time=time, lengths=(size,))
     start = {4: 0, 5: 2, 6: 6, 7: 6}[mask]
+    options.setdefault('lengths', (size,))
     high = segment(start, values[start:], sync=0x31eb, time=time, check=check, **options)
     parts = [lower, middle, high]
     if fourth:
         # Deliberately opaque fourth segment. Only its envelope is inspected.
         parts.append(restart(3, time, 12))
-    return unit(header(mask, assignment, top_side, fourth), parts, input_timing=(time - 40) % 65536)
+    return unit(header(mask, assignment, top_side, fourth, rate), parts, input_timing=(time - size) % 65536)
 
 
 def pcm(rows):
@@ -180,9 +182,10 @@ class EightChannelTests(unittest.TestCase):
 
     def test_dependencies_and_two_blocks(self):
         for mask in (4, 5, 6, 7):
-            with self.subTest(mask=mask):
-                data = surround(mask, lengths=(8, 32))
-                self.compare(data, pcm([(10, 20, 30, 40, 70, 80, 50, 60)] * 40))
+            for rate, size in [(0, 40), (9, 80), (2, 160)]:
+                with self.subTest(mask=mask, rate_code=rate):
+                    data = surround(mask, rate=rate, lengths=(8, size - 8))
+                    self.compare(data, pcm([(10, 20, 30, 40, 70, 80, 50, 60)] * size))
 
     def test_predictor_history_in_three_substreams(self):
         # A dormant IIR carries the preceding error. An explicit zero-width

@@ -1151,7 +1151,7 @@ typedef struct {
     uint64_t sample, preroll_sample, preroll_decode_time;
 } ooa_iamf_mp4_locate_view;
 
-/* ABI 1.7. Serial worker, aligned 48 kHz FBA starting with a major sync.
+/* ABI 1.7. Serial worker, aligned FBA starting with a major sync.
    Explicitly select presentation 0..3 on four-substream inputs. Layout
    OOA_TRUEHD_SIGNALS returns the selected presentation's PCM. Only the
    fourth presentation accepts a named native speaker layout or OOA_BINAURAL.
@@ -1159,6 +1159,14 @@ typedef struct {
 typedef struct ooa_truehd_reader ooa_truehd_reader;
 enum { OOA_TRUEHD_TWO, OOA_TRUEHD_SIX, OOA_TRUEHD_EIGHT, OOA_TRUEHD_FOURTH, OOA_TRUEHD_AUTO };
 enum { OOA_TRUEHD_SIGNALS = 0 };
+/* Set required_flags on OOA_CAP_TRUEHD_DECODE and truehd_create to
+   opt in to 44.1/48 kHz and their 2x/4x rates for presentations 0..2.
+   The default remains 48 kHz with a maximum of 40 frames per AU.
+   Set OOA_TRUEHD_CLONEABLE on OOA_CAP_TRUEHD_BINAURAL and truehd_create
+   to retain filter history for state recovery. Older libraries return
+   OOA_UNSUPPORTED for these flags. */
+enum { OOA_TRUEHD_NATIVE_RATES = 1u, OOA_TRUEHD_CLONEABLE = 2u };
+enum { OOA_TRUEHD_MAX_AU_FRAMES = 160 };
 typedef struct {
     uint32_t struct_size, required_flags, presentation, layout;
     uint64_t epoch;
@@ -1177,7 +1185,7 @@ typedef struct {
    and oamd holds any new payload on this AU. Ears are left then right,
    with neither speaker_roles nor slots. output_sample uses the unwrapped
    restart clock. output_sample - delay_samples may be negative during preroll.
-   A filter tail has no source AU. */
+   A filter tail has no source AU and can exceed OOA_TRUEHD_MAX_AU_FRAMES. */
 typedef struct {
     OOA_OUT_HEADER;
     uint64_t epoch, source_byte_offset;
@@ -1355,7 +1363,8 @@ typedef struct {
        another chunk. Call finish until OOA_END, including after the last
        PCM block. Only binaural finish can deliver a filter tail. Stream
        failures persist until reset. clone resumes at the next unconsumed
-       byte under a new epoch and is unavailable for binaural filters. */
+       byte under a new epoch. For binaural output, enable
+       OOA_TRUEHD_CLONEABLE at creation to retain the pending response. */
     ooa_status(OOA_CALL* truehd_create)(const ooa_truehd_config*, ooa_truehd_reader**);
     void(OOA_CALL* truehd_destroy)(ooa_truehd_reader*);
     ooa_status(OOA_CALL* truehd_push)(ooa_truehd_reader*, const uint8_t*, uint32_t byte_count,

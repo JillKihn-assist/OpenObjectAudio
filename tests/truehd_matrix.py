@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Self-authored 48 kHz FBA vectors for the two-substream 5.1 presentation."""
+"""Self-authored FBA vectors for the two-substream 5.1 presentation."""
 import subprocess
 import sys
 import tempfile
@@ -80,6 +80,22 @@ def segment(first, residuals, *, steps=(), shifts=(), assignment=(), matrices=()
     return int(bits, 2).to_bytes(len(bits) // 8, 'big')
 
 
+def rate_vector(code, size):
+    """One full AU and one trimmed AU, with expected interleaved 5.1 samples."""
+    # Eight seeds of +3, then a unit predictor across the AU boundary.
+    stereo = segment(0, (3, -4), lengths=(8, size - 8), filters={(1, 0): (predictor([256]), '0')})
+    matrix = [(4, 1, 0, {0: -1, 4: 2})]
+    surround = segment(2, (-5, 6, 7, -8), matrices=matrix, lengths=(size,))
+    data = unit(major('', 0x3c, 0, 2, code), [stereo, surround], input_timing=65536 - size)
+    # Only the first frame of the minor AU survives the shared terminator.
+    trim = word(0xd234) + word(0xe000 + size - 1)
+    data += unit(b'', [segment(0, (3, -4), time=None, lengths=(size,)) + trim,
+                       segment(2, (-5, 6, 7, -8), time=None, lengths=(size,)) + trim],
+                 input_timing=0)
+    left = [3 * max(1, i - 6) for i in range(size + 1)]
+    return data, [(x, -4, -5, 6, (14 - x) // 2, -8) for x in left]
+
+
 class TruehdMatrixTests(unittest.TestCase):
     def reject(self, data, reason):
         with tempfile.TemporaryDirectory() as tmp:
@@ -106,7 +122,13 @@ class TruehdMatrixTests(unittest.TestCase):
         bad = segment(2, (0, 0, 0, 0), matrices=[(6, 0, 0, {0: 1})])
         self.reject(unit(header, [stereo, bad]), 'invalid_matrix')
         self.reject(four(), 'unsupported_presentation')
-        self.reject(unit(major('', 0x3c, 0, 2, 1), [stereo, surround]), 'requires_48khz')
+
+    def test_block_total_per_substream(self):
+        header = major('', 0x3c, 0, 2, rate=1)  # 96 kHz, 80 frames per AU
+        stereo = segment(0, (3, 4), lengths=(80,))
+        for lengths, reason in [((40,), 'incomplete_frame'), ((8, 73), 'bad_block_size')]:
+            surround = segment(2, (0, 0, 0, 0), lengths=lengths)
+            self.reject(unit(header, [stereo, surround]), reason)
 
     def test_invalid_tail_and_output_lifecycle(self):
         stereo = segment(0, (3, 4))
@@ -129,17 +151,25 @@ class TruehdMatrixTests(unittest.TestCase):
 
     def compare(self, stereo, surround, expected):
         data = unit(major('', 0x3c, 0, 2), [stereo, surround], input_timing=65536 - 40)
+        self.check_pcm(data, expected)
+
+    def check_pcm(self, data, expected):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / 'matrix.thd'
             source.write_bytes(data)
             output = source.with_suffix('.s24le')
             subprocess.run([EXE, source, output], check=True)
             pcm = output.read_bytes()
-        self.assertEqual(len(pcm), 40 * 6 * 3)
+        self.assertEqual(len(pcm), len(expected) * 6 * 3)
         for i, want in enumerate(expected):
             row = pcm[i * 18:(i + 1) * 18]
             actual = tuple(int.from_bytes(row[j:j+3], 'little', signed=True) for j in range(0, 18, 3))
             self.assertEqual(actual, want, f'frame {i}')
+
+    def test_rates_and_tail(self):
+        for code, size in [(8, 40), (0, 40), (9, 80), (1, 80), (10, 160), (2, 160)]:
+            with self.subTest(rate_code=code):
+                self.check_pcm(*rate_vector(code, size))
 
     def test_lower_presentation_and_output_assignment(self):
         # The upper substream consumes the quantized pair (4, 88) before

@@ -12,9 +12,9 @@
 namespace {
 constexpr auto usage = "ooa_truehd_decode [--presentation 0|1|2|3] [--start-sample N] [--frames N] input output.s24le\n"
 #ifdef OOA_TRUEHD_CONTAINERS
-    "MKV/MP4: --stream N selects a zero-based TrueHD stream index.\n"
+    "MKV/MP4: --stream N selects a zero-based stream. MKV: --segment N selects a clock segment.\n"
 #endif
-    "Decode aligned 48 kHz TrueHD audio to interleaved signed 24-bit PCM.\n"
+    "Decode aligned TrueHD audio to interleaved signed 24-bit PCM at its source rate.\n"
     "0/1/2 select compatibility audio. 3 exports fourth-presentation signals in declared slot order.\n"
     "Four-substream inputs require an explicit selection. 7.1 files use rear before side.\n";
 
@@ -41,12 +41,12 @@ const char* name(ooa::SpeakerRole role) {
 
 bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation presentation) {
     ooa::TruehdDecoder decoder(presentation);
-    std::array<std::uint8_t, 40 * ooa::TruehdPcmResult::max_channels * 3> packed;
+    std::array<std::uint8_t, ooa::TruehdPcmResult::max_frames * ooa::TruehdPcmResult::max_channels * 3> packed;
     std::array<unsigned, ooa::TruehdPcmResult::max_channels> order{};
     std::iota(order.begin(), order.end(), 0U);
     std::span<const ooa::SpeakerRole> speakers;
     std::vector<ooa::OamdSlot> slots;
-    unsigned index = 0;
+    unsigned index = 0, rate = 0;
     const auto failed = [](const ooa::TruehdPcmResult& result) {
         std::cerr << "TrueHD AU at byte " << result.byte_offset << ": " << result.error << '\n';
         return false;
@@ -56,6 +56,7 @@ bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation prese
             slots = result.fourth_slots;
             speakers = result.speakers;
             index = result.presentation;
+            rate = result.sample_rate;
             // Raw 7.1 consumers conventionally read BL/BR before SL/SR.
             if (speakers.size() == 8 && speakers[6] == ooa::SpeakerRole::rear_left)
                 order = {0, 1, 2, 3, 6, 7, 4, 5};
@@ -78,7 +79,7 @@ bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation prese
     };
     if (!truehd_blocks(input, decoder, consume, failed)) return false;
     const auto frames = input.written();
-    std::cout << "48000 Hz, " << (slots.empty() ? speakers.size() : slots.size()) << " channels, " << frames
+    std::cout << rate << " Hz, " << (slots.empty() ? speakers.size() : slots.size()) << " channels, " << frames
               << " frames, presentation " << index << ',';
     for (unsigned j = 0; j < speakers.size(); ++j) std::cout << ' ' << name(speakers[order[j]]);
     for (const auto& slot : slots) {

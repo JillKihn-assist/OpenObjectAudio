@@ -16,12 +16,13 @@ enum class TruehdPresentation { two_channel, six_channel, eight_channel, fourth,
 
 struct TruehdPcmResult {
     static constexpr unsigned max_channels = 16;
+    static constexpr unsigned max_frames = 160;
     TruehdStatus status{};
     std::size_t consumed_bytes{};
     std::uint64_t byte_offset{};
     std::string_view error{};
     std::uint64_t output_sample{};
-    unsigned frames{}, channels{};
+    unsigned sample_rate{}, frames{}, channels{};
     unsigned presentation{}, substream_mask{};
     // Static storage, valid after reset and destruction. OOA places sides before rears.
     std::span<const SpeakerRole> speakers{};
@@ -29,13 +30,14 @@ struct TruehdPcmResult {
     std::vector<OamdSlot> fourth_slots{};
     // New metadata on this AU only. An absent offset has no inferred timestamp.
     std::optional<TruehdOamd> oamd{};
-    // Signed 24-bit interleaved PCM at 48000 Hz. Read frames * channels on unit_ready.
-    std::array<std::int32_t, 40 * max_channels> pcm{};
+    // Signed 24-bit interleaved PCM at sample_rate Hz. Read frames * channels on unit_ready.
+    std::array<std::int32_t, max_frames * max_channels> pcm{};
     // Non-padding EXTRA_DATA without an Evolution declaration in the current major sync.
     bool uninterpreted_extra{};
 };
 
-// Serial worker for aligned 48 kHz FBA. Begin at a major sync.
+// Serial worker for aligned FBA at a single sample rate. Begin at a major sync.
+// Compatibility presentations use 44.1 or 48 kHz and their 2x/4x rates. Fourth requires 48 kHz.
 // Four-substream carriers require an explicit presentation.
 // Resubmit the unconsumed suffix after each AU. A failure is sticky until reset.
 class TruehdDecoder {

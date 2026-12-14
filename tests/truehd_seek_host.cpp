@@ -70,6 +70,45 @@ int main() try {
     } catch (const std::ios_base::failure&) {}
     read(352, 1);
     read(0, 353);
+
+    ooa_api_v1 api{};
+    require(ooa_get_api(1, 7, sizeof(api), &api) == OOA_OK);
+    ooa_capability_query query{};
+    query.struct_size = sizeof(query);
+    query.feature = OOA_CAP_TRUEHD_BINAURAL;
+    query.required_flags = OOA_TRUEHD_CLONEABLE;
+    ooa_capability_info info{};
+    info.struct_size = sizeof(info);
+    require(api.query_capability(&query, &info) == OOA_OK);
+    if (!info.supported) return 0;
+
+    config.layout = OOA_BINAURAL;
+    ooa::TruehdSeekIndex ears(config, 40, 12);
+    std::vector<float> continuous;
+    const auto collect = [&](const ooa_truehd_block& b) {
+        require(b.delay_samples == 255 && b.channels == 2);
+        for (unsigned i = 0; i < b.frames; ++i) continuous.push_back(b.planes[0][i]);
+    };
+    ears.append(data, collect);
+    require(ears.decoded_frames() == 353 && ears.frames() == 98 && continuous.size() == 353);
+    const auto replay = [&](unsigned first, unsigned count) {
+        unsigned at = first;
+        ears.read(first, count, 83, load, [&](const ooa_truehd_block& b, unsigned skip, unsigned n) {
+            require(b.epoch == 83 && b.output_sample - b.delay_samples + skip == 65520 + at);
+            for (unsigned i = 0; i < n; ++i, ++at)
+                require(b.planes[0][skip + i] == continuous.at(255 + at));
+        });
+        require(at == first + count);
+    };
+    replay(40, 58);
+    try {
+        replay(98, 1);
+        return 1;
+    } catch (const std::out_of_range&) {}
+    ears.finish(collect);
+    require(ears.frames() == 353);
+    replay(97, 256);
+    replay(352, 1);
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

@@ -120,6 +120,28 @@ void eight_channels() {
     const auto six = selected.push(seven);
     CHECK(six.channels == 6 && six.presentation == 1 && six.substream_mask == 3);
     CHECK(six.pcm[5] == 6 && six.pcm[6] == 1);
+
+    // Same columns at 176.4 kHz. The minor AU inherits a 160-frame block
+    // in each substream and its output clock crosses the 16-bit boundary.
+    constexpr auto high = hex("7044ff50f8726fbaa007804fb752000000008c7f307c00000000000000007b7f"
+                              "200e20212031f1eafff0011000000008420000000003fea80480010120008040d785"
+                              "f1eafff025500000000842000000000210620ab8a80480030120010048005012001804005963"
+                              "f1ebfff067700000000842000000000210620a30eb8a804800701200200444c1");
+    decoder.reset();
+    const auto first = decoder.push(high);
+    CHECK(first.status == TruehdStatus::unit_ready && first.sample_rate == 176400);
+    CHECK(first.output_sample == 65520 && first.frames == 160 && first.channels == 8);
+    for (unsigned i = 0; i < first.frames * first.channels; ++i)
+        CHECK(first.pcm[i] == static_cast<int>(i % 8) + 1);
+    CHECK(decoder.push(Bytes(minor_unit).first(7)).status == TruehdStatus::need_input);
+    TruehdDecoder resumed(decoder);
+    decoder.reset();
+    CHECK(decoder.push(seven).sample_rate == 48000);
+    const auto continuation = resumed.push(Bytes(minor_unit).subspan(7));
+    CHECK(continuation.status == TruehdStatus::unit_ready && continuation.sample_rate == 176400);
+    CHECK(continuation.output_sample == 65680 && continuation.frames == 160 && continuation.channels == 8);
+    CHECK(std::equal(first.pcm.begin(), first.pcm.begin() + first.frames * first.channels,
+                     continuation.pcm.begin()));
 }
 
 void fourth_signal_lifetime() {
@@ -151,6 +173,18 @@ void fourth_signal_lifetime() {
     CHECK(held.oamd->frame.payload == std::vector<std::uint8_t>({0x17, 0x80}));
     for (unsigned i = 0; i < held.channels * held.frames; ++i)
         CHECK(held.pcm[i] == static_cast<int>(i % 12) + 1);
+
+    // 44.1 kHz retains the same 40-frame blocks. Only the compatibility
+    // presentations can use this rate on a four-substream carrier.
+    constexpr auto header = hex("f8726fba8007804fb752100000008c7f43fc00000000000000011f9ebc008833");
+    auto alternate = first;
+    std::copy(header.begin(), header.end(), alternate.begin() + 4);
+    const auto compat = TruehdDecoder(TruehdPresentation::eight_channel).push(alternate);
+    CHECK(compat.sample_rate == 44100 && compat.frames == 40 && compat.channels == 8);
+    for (unsigned i = 0; i < compat.frames * compat.channels; ++i)
+        CHECK(compat.pcm[i] == static_cast<int>(i % 8) + 1);
+    const auto rejected = TruehdDecoder(TruehdPresentation::fourth).push(alternate);
+    CHECK(rejected.status == TruehdStatus::error && rejected.error == "requires_48khz");
 }
 
 void failures() {

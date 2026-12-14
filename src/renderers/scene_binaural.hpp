@@ -30,6 +30,9 @@ struct SceneBinauralConfig {
     // The upstream renderer supplies a speaker bed via process_bed().
     // This bypasses the scene renderer and its screen and diffuse options.
     bool rendered_bed{};
+    // Keep the finite input history needed to clone a rendered bed with
+    // a stationary listener. The TrueHD worker uses this for seek points.
+    bool retain_bed_history{};
 };
 
 class SceneBinauralRenderer;
@@ -47,6 +50,11 @@ public:
     ~SceneBinauralRenderer();
     SceneBinauralRenderer(const SceneBinauralRenderer&) = delete;
     SceneBinauralRenderer& operator=(const SceneBinauralRenderer&) = delete;
+
+    // A live rendered bed with retained history and no head poses can be
+    // resumed in a new epoch. Other states return null. The copy rebuilds
+    // liboar on its first complete block, including a block during flush().
+    [[nodiscard]] std::unique_ptr<SceneBinauralRenderer> clone(std::uint64_t new_epoch) const;
 
     // The virtual loudspeakers in liboar's 9.1.6 order and at the directions
     // of its binaural renderer (upper layer at 45 degrees). The scene renderer

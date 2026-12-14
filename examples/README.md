@@ -22,15 +22,16 @@ SDK 安装时把本目录的工程与源码一并装到 `share/OpenObjectAudio/e
 
 打印一行 JSON：编译时头文件的 ABI、实际加载库的路径、ABI 与版本，以及各模块是否可用。取接口表或查询失败时以非零状态退出。SDK 验包用它核对包内库与记录是否一致。
 
-## TrueHD 第四呈现
+## TrueHD 兼容呈现与第四呈现
 
 ```sh
+/tmp/ooa-examples/ooa_c_truehd music.thd base
 /tmp/ooa-examples/ooa_c_truehd input.thd signals
 /tmp/ooa-examples/ooa_c_truehd input.thd 7.1.4
 /tmp/ooa-examples/ooa_c_truehd input.thd binaural
 ```
 
-[`c_truehd.c`](c_truehd.c) 通过 ABI 1.7 按 4 KiB 读取连续 48 kHz FBA 裸流，统计访问单元、有效帧、通道数和最大绝对值。`signals` 从核心构建读取原始信号。渲染选项需要对应的扬声器或双耳后端。双耳统计补偿滤波延迟并截去节目结束后的余响。对于已确认将零外层偏移省略的编码器，可在渲染选项后传入 `--assume-au-offset`。MKV、MP4 选轨示例见 [TrueHD 文件工具](../docs/formats/truehd.md#文件工具与容器)。
+[`c_truehd.c`](c_truehd.c) 通过 ABI 1.7 按 4 KiB 读取连续 FBA 裸流，统计访问单元、有效帧、通道数和最大绝对值。`base` 查询扩展采样率并读取兼容呈现 2，允许复制低阶音频。`signals` 读取 48 kHz 第四呈现的原始信号。渲染选项需要对应的扬声器或双耳后端。双耳统计补偿滤波延迟并截去节目结束后的余响。对于已确认将零外层偏移省略的编码器，可在渲染选项后传入 `--assume-au-offset`。MKV、MP4 选轨示例见 [TrueHD 文件工具](../docs/formats/truehd.md#文件工具与容器)。
 
 ## 裸流解码
 

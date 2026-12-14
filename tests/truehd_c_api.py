@@ -9,7 +9,9 @@ import tempfile
 
 from truehd_fourth import THREE, evolution, fourth
 from truehd_probe import MIXED
+from truehd_matrix import rate_vector
 from truehd_render import points, timeline
+from truehd_render_clock import stream as clock_stream
 from truehd_render_isf import oamd
 
 
@@ -20,6 +22,8 @@ def fixtures():
     yield 'mixed.oamd', payload
     yield 'mixed.thd', fourth(MIXED, 3, assignment=[*range(1, 14), 0], extra=evolution(payload))
     yield 'timeline.thd', timeline()
+    yield 'high.thd', rate_vector(2, 160)[0]
+    yield 'history.thd', clock_stream(8840)
     for name, aligned in [('untimed', None), ('aligned', True), ('unaligned', False)]:
         extra = evolution(points('L', snap=True), None, frame_aligned=aligned)
         yield f'{name}.thd', fourth(THREE, 0, values=(64, -96, 32), steps=(14,) * 3, extra=extra)

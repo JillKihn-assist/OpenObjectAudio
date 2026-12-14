@@ -140,7 +140,12 @@ struct Instance {
     const BinauralFilterSet* filters;
     std::uint32_t block;
     oar_t* oar{};
-    std::vector<float> bed, lfe, out; // One block, channel after channel.
+    // One slot for the block being collected, preceded by any retained
+    // complete blocks in ring order. The separate LFE follows the bed.
+    const std::size_t stride;
+    std::vector<float> blocks;
+    std::size_t current{}; // Offset in floats.
+    std::vector<float> out;
     bool started{};                   // A block was rendered.
     std::uint32_t group{};
     // Route before the direct delay and diffuse FIR, so both histories
@@ -150,7 +155,7 @@ struct Instance {
     std::uint64_t input_end{}; // Last accepted frame end plus its scene tail.
 
     Instance(const BinauralFilterSet& set, std::uint32_t block_samples)
-        : filters(&set), block(block_samples), bed(feeds * std::size_t{block}), lfe(block), out(2 * std::size_t{block}) {}
+        : filters(&set), block(block_samples), stride((feeds + 1) * block), blocks(stride), out(2 * std::size_t{block}) {}
     ~Instance() {
         if (oar) oar_destroy(oar);
     }
@@ -187,7 +192,7 @@ struct Instance {
         for (std::size_t c = 0; c < feeds; ++c) {
             // liboar's own LFE channel of this layout, to the front left
             // below, stays silent.
-            auto* dst = (c == lfe_feed ? lfe.data() : bed.data() + c * block) + filled;
+            auto* dst = blocks.data() + current + (c == lfe_feed ? feeds : c) * block + filled;
             if (input[c].size() > at)
                 std::copy_n(input[c].data() + at, std::min<std::size_t>(count, input[c].size() - at), dst);
         }
@@ -203,9 +208,7 @@ struct Instance {
         return oar_enable_head_tracking(oar, 1) == ck_oar_ok && oar_update_metadata(oar, group, &rotation) == ck_oar_ok;
     }
 
-    // Filters the collected block into `out` and clears it.
-    bool render() {
-        started = true;
+    bool filter(float* samples) {
         oar_metadata_t position{};
         position.type = ck_metadata_object_positions;
         position.object_positions.param_type = ck_param_constant;
@@ -213,16 +216,41 @@ struct Instance {
         position.object_positions.num_objects = 1;
         position.object_positions.polar_positions[0] = polar_t{0.0f, -30.0f, 1.0f};
         position.duration = static_cast<int>(block);
-        oar_audio_block_t bed_block{bed.data(), static_cast<std::uint32_t>(feeds), block};
-        oar_audio_block_t lfe_block{lfe.data(), 1, block};
+        oar_audio_block_t bed_block{samples, static_cast<std::uint32_t>(feeds), block};
+        oar_audio_block_t lfe_block{samples + feeds * block, 1, block};
         oar_audio_block_t out_block{out.data(), 2, block};
-        const bool ok = oar_update_audio_element_data(oar, bed_id, &bed_block) == ck_oar_ok &&
-                        oar_update_audio_element_metadata(oar, lfe_id, &position) == ck_oar_ok &&
-                        oar_update_audio_element_data(oar, lfe_id, &lfe_block) == ck_oar_ok &&
-                        oar_render(oar, &out_block) == ck_oar_ok;
-        std::fill(bed.begin(), bed.end(), 0.0f);
-        std::fill(lfe.begin(), lfe.end(), 0.0f);
-        return ok;
+        return oar_update_audio_element_data(oar, bed_id, &bed_block) == ck_oar_ok &&
+               oar_update_audio_element_metadata(oar, lfe_id, &position) == ck_oar_ok &&
+               oar_update_audio_element_data(oar, lfe_id, &lfe_block) == ck_oar_ok &&
+               oar_render(oar, &out_block) == ck_oar_ok;
+    }
+
+    // One input block per FIR partition reconstructs liboar's last inverse
+    // FFT, including the overlap starting at sample `block`.
+    // The already mixed samples waiting for delivery live in Backend::ready.
+    bool render(bool retain = false) {
+        if (!filter(blocks.data() + current)) return false;
+        started = true;
+        if (retain) {
+            const auto partitions = (filters->length + block - 1) / block;
+            const auto capacity = (partitions + 1) * stride;
+            current = (current + stride) % capacity;
+            if (current == blocks.size()) {
+                blocks.reserve(capacity);
+                blocks.resize(current + stride);
+                return true;
+            }
+        }
+        std::fill_n(blocks.data() + current, stride, 0.0f);
+        return true;
+    }
+
+    bool restore() {
+        if (!build()) return false;
+        // The slot after the current one holds the oldest complete block.
+        for (auto offset = stride; offset < blocks.size(); offset += stride)
+            if (!filter(blocks.data() + (current + offset) % blocks.size())) return false;
+        return true;
     }
 };
 
@@ -236,6 +264,7 @@ struct Instance {
 struct SceneBinauralRenderer::Backend {
     std::uint32_t block;
     const BinauralFilterSet* selected;
+    bool retain_bed_history{};
     std::vector<std::unique_ptr<Instance>> instances; // At most one for a set.
     std::uint64_t position{};  // Feed samples taken.
     std::uint32_t filled{};    // Of them, in the block being collected.
@@ -305,6 +334,8 @@ struct SceneBinauralRenderer::Backend {
 
     // Renders the collected block through every set and queues the sum.
     RenderError render_block() {
+        for (auto& instance : instances)
+            if (!instance->oar && !instance->restore()) return RenderError::backend_failure;
         if (!head.empty()) {
             // At the start of the stream the head is already in its pose.
             if (position == block) advance_pose(0);
@@ -315,19 +346,17 @@ struct SceneBinauralRenderer::Backend {
                 // A first block takes the pose at its end throughout: a silent
                 // block before it leaves the head where this block starts.
                 if (!instance->started) {
-                    auto bed = instance->bed, lfe = instance->lfe;
-                    std::fill(instance->bed.begin(), instance->bed.end(), 0.0f);
-                    std::fill(instance->lfe.begin(), instance->lfe.end(), 0.0f);
+                    auto saved = instance->blocks;
+                    std::fill(instance->blocks.begin(), instance->blocks.end(), 0.0f);
                     if (from && (!instance->turn(*from) || !instance->render())) return RenderError::backend_failure;
                     if (!instance->turn(previous) || !instance->render()) return RenderError::backend_failure;
-                    instance->bed = std::move(bed);
-                    instance->lfe = std::move(lfe);
+                    instance->blocks = std::move(saved);
                 }
                 if (!instance->turn(reached)) return RenderError::backend_failure;
             }
         }
         for (std::size_t i = 0; i < instances.size(); ++i) {
-            if (!instances[i]->render()) return RenderError::backend_failure;
+            if (!instances[i]->render(retain_bed_history && head.empty())) return RenderError::backend_failure;
             for (std::size_t ear = 0; ear < 2; ++ear) {
                 const auto* samples = instances[i]->out.data() + ear * block;
                 if (i == 0)
@@ -379,9 +408,35 @@ struct SceneBinauralRenderer::Backend {
 SceneBinauralRenderer::SceneBinauralRenderer(const SceneBinauralConfig& config)
     : layout_(virtual_layout()), options_(config.rendered_bed ? std::nullopt : std::optional{config.options}),
       backend_(std::make_unique<Backend>(*find_binaural_filter_set(config.filters), config.block_samples)),
-      epoch_(config.epoch) {}
+      epoch_(config.epoch) {
+    backend_->retain_bed_history = config.rendered_bed && config.retain_bed_history;
+}
 
 SceneBinauralRenderer::~SceneBinauralRenderer() = default;
+
+std::unique_ptr<SceneBinauralRenderer> SceneBinauralRenderer::clone(std::uint64_t new_epoch) const {
+    const auto& source = *backend_;
+    if (!source.retain_bed_history || !source.head.empty() || drained_ || broken_) return {};
+    SceneBinauralConfig config{.block_samples = source.block, .epoch = new_epoch, .filters = std::string(filters().name),
+                               .rendered_bed = true, .retain_bed_history = true};
+    auto copy = std::unique_ptr<SceneBinauralRenderer>(new SceneBinauralRenderer(config));
+    copy->next_sample_ = next_sample_;
+    copy->rendered_ = rendered_;
+    auto& target = *copy->backend_;
+    target.position = source.position;
+    target.filled = source.filled;
+    target.ready = source.ready;
+    target.origin = source.origin;
+    for (const auto& active : source.instances) {
+        auto instance = std::make_unique<Instance>(*active->filters, source.block);
+        instance->blocks = active->blocks;
+        instance->current = active->current;
+        instance->started = active->started;
+        instance->input_end = active->input_end;
+        target.instances.push_back(std::move(instance));
+    }
+    return copy;
+}
 
 SpeakerLayout SceneBinauralRenderer::virtual_layout() {
     using R = SpeakerRole;

@@ -14,11 +14,11 @@
 
 struct ooa_truehd_reader {
     uint64_t epoch{};
-    uint32_t layout{};
+    uint32_t layout{}, flags{};
     bool ended{};
     ooa_diagnostic diagnostic{};
     std::unique_ptr<ooa::TruehdDecoder> decoder;
-    std::array<std::array<float, 40>, 16> signals{};
+    std::array<std::array<float, ooa::TruehdPcmResult::max_frames>, 16> signals{};
     std::vector<uint8_t> payload;
     std::array<ooa_slot, 16> slots{};
     std::array<uint32_t, 16> roles{};
@@ -89,6 +89,7 @@ ooa_status setup_renderer(ooa_truehd_reader& r, const ooa_truehd_config& c) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
         SceneBinauralConfig ears;
         ears.rendered_bed = true;
+        ears.retain_bed_history = (c.required_flags & OOA_TRUEHD_CLONEABLE) != 0;
         ears.epoch = c.epoch;
         if (c.binaural_filters) ears.filters = c.binaural_filters;
         auto setup = SceneBinauralRenderer::create(ears);
@@ -168,6 +169,9 @@ ooa_status decode_block(ooa_truehd_reader& r, std::span<const uint8_t> bytes, ui
     if (au.status == TruehdStatus::error) return stream_error(r, au.error, au.byte_offset);
     if (au.status == TruehdStatus::need_input) return OOA_NEED_INPUT;
     if (au.status == TruehdStatus::end) return OOA_END;
+    if (!(r.flags & OOA_TRUEHD_NATIVE_RATES) && au.sample_rate != 48000)
+        return stream_error(r, "requires_48khz", au.byte_offset);
+    block.sample_rate = au.sample_rate;
     block.source_byte_offset = au.byte_offset;
     block.output_sample = static_cast<int64_t>(au.output_sample);
     block.frames = au.frames;
@@ -223,7 +227,10 @@ ooa_status OOA_CALL truehd_create(const ooa_truehd_config* config, ooa_truehd_re
     *out = nullptr;
     ooa_truehd_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_truehd_config, layout)); s != OOA_OK) return s;
-    if (c.required_flags) return OOA_UNSUPPORTED;
+    if (c.required_flags & ~(OOA_TRUEHD_NATIVE_RATES | OOA_TRUEHD_CLONEABLE)) return OOA_UNSUPPORTED;
+    if ((c.required_flags & OOA_TRUEHD_CLONEABLE) && c.layout != OOA_BINAURAL) return OOA_INVALID_ARGUMENT;
+    if ((c.required_flags & OOA_TRUEHD_NATIVE_RATES) && (c.layout || c.presentation == OOA_TRUEHD_FOURTH))
+        return OOA_INVALID_ARGUMENT;
     if (c.presentation > OOA_TRUEHD_AUTO || c.screen_known > 1 || c.cold_start_first_target > 1 ||
         c.assume_au_offset > 1 || (c.layout && c.presentation != OOA_TRUEHD_FOURTH) ||
         (c.layout != OOA_BINAURAL && c.binaural_filters)) return OOA_INVALID_ARGUMENT;
@@ -234,6 +241,7 @@ ooa_status OOA_CALL truehd_create(const ooa_truehd_config* config, ooa_truehd_re
     return guarded([&]() -> ooa_status {
         auto r = std::make_unique<ooa_truehd_reader>();
         r->layout = c.layout;
+        r->flags = c.required_flags;
         r->epoch = c.epoch;
         if (!c.layout) {
             r->decoder = std::make_unique<TruehdDecoder>(static_cast<TruehdPresentation>(c.presentation));
@@ -279,16 +287,24 @@ ooa_status OOA_CALL truehd_clone(const ooa_truehd_reader* source, uint64_t epoch
     if (!out) return OOA_INVALID_ARGUMENT;
     *out = nullptr;
     if (!source) return OOA_INVALID_ARGUMENT;
-    if (source->layout == OOA_BINAURAL) return OOA_UNSUPPORTED;
+    if (source->layout == OOA_BINAURAL && !(source->flags & OOA_TRUEHD_CLONEABLE)) return OOA_UNSUPPORTED;
     if (source->ended || source->diagnostic.status != OOA_OK) return OOA_INVALID_STATE;
     return guarded([&]() -> ooa_status {
         auto r = std::make_unique<ooa_truehd_reader>();
         r->epoch = epoch;
         r->layout = source->layout;
+        r->flags = source->flags;
         r->roles = source->roles;
         if (source->decoder) r->decoder = std::make_unique<TruehdDecoder>(*source->decoder);
 #ifdef OOA_HAVE_TRUEHD_RENDERER
         if (source->renderer) r->renderer = source->renderer->clone(epoch);
+#ifdef OOA_HAVE_SCENE_BINAURAL
+        if (source->ears) {
+            r->ears = source->ears->clone(epoch);
+            if (!r->ears) return OOA_UNSUPPORTED;
+            r->bed = source->bed;
+        }
+#endif
 #endif
         *out = r.release();
         return OOA_OK;

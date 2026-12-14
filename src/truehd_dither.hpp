@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <ooa/truehd_decoder.hpp>
+
 #include <array>
+#include <bit>
 #include <cstdint>
 
 namespace ooa::detail {
 
 class TruehdDither {
 public:
-    void reset(std::uint32_t seed) { seed_ = seed; }
+    void reset(std::uint32_t seed, unsigned frames_per_unit) {
+        seed_ = seed;
+        pool_size_ = std::bit_ceil(frames_per_unit);
+    }
 
     // 0x31EA takes two signed bytes per frame, shared by all its rows.
     std::array<std::int32_t, 2> columns(unsigned shift) {
@@ -18,10 +24,10 @@ public:
                 static_cast<std::int8_t>(pair & 255) * scale};
     }
 
-    // At 48 kHz, 0x31EB and 0x31EC consume 32 pairs per AU even when
-    // the current matrix has no active dither.
+    // 0x31EB and 0x31EC advance a full pool per AU even with dither disabled.
+    // 40, 80 and 160 frames consume 32, 64 and 128 pairs respectively.
     void fill_pool() {
-        for (unsigned i = 0; i < pool_.size(); i += 2) {
+        for (unsigned i = 0; i < pool_size_; i += 2) {
             const auto pair = next_pair();
             pool_[i] = levels[pair >> 8];
             pool_[i + 1] = levels[pair & 255];
@@ -32,7 +38,7 @@ public:
     // enters the same Q15 sum as the fractional dot product and interpolation.
     std::int32_t q15(unsigned reverse_row, unsigned frame, unsigned scale) const {
         if (!scale) return 0;
-        const auto index = (reverse_row + (2 * reverse_row + 1) * frame) % pool_.size();
+        const auto index = (reverse_row + (2 * reverse_row + 1) * frame) & (pool_size_ - 1);
         return pool_[index] * (1 << (scale + 8));
     }
 
@@ -45,7 +51,8 @@ private:
     }
 
     std::uint32_t seed_{};
-    std::array<std::int8_t, 64> pool_{};
+    unsigned pool_size_{};
+    std::array<std::int8_t, std::bit_ceil(TruehdPcmResult::max_frames)> pool_{};
 
     // Measured first PCM samples of silent single-row streams with scale 7
     // and seeds i * 128. Reproduce with tests/truehd_dither.py --measure.

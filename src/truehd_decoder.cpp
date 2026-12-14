@@ -15,7 +15,6 @@ namespace {
 using Sample = std::int32_t;
 constexpr auto max_channels = TruehdPcmResult::max_channels;
 using Row = std::array<Sample, max_channels + 2>; // Two extra source columns for 31EA dither.
-using Samples = std::array<Row, 40>;
 
 struct Failure { std::string_view reason; };
 struct Syntax {
@@ -271,7 +270,7 @@ struct Substream {
 
     // Parse terminators only at a verified block boundary. Their bit patterns
     // can also occur inside residual data (§4.6).
-    std::optional<unsigned> decode(std::span<const std::uint8_t> data, bool major, bool final, Samples& samples) {
+    std::optional<unsigned> decode(std::span<const std::uint8_t> data, bool major, bool final, std::span<Row> samples) {
         Syntax s{BitReader(data)};
         if (major && !s.bits.skip(restart.block_header_bit)) throw Failure{"short_restart"};
         if (final && restart.sync_word != 0x31ea) dither.fill_pool();
@@ -328,8 +327,8 @@ Selection select(const TruehdPresentations& map, TruehdPresentation requested) {
                                                  surround_left, surround_right, top_front_left, top_front_right};
     static constexpr SpeakerRole side_height[]{front_left, front_right, centre, lfe,
                                                 surround_left, surround_right, top_side_left, top_side_right};
-    if (map.sample_rate != 48000) throw Failure{"requires_48khz"};
     if (requested == TruehdPresentation::fourth) {
+        if (map.sample_rate != 48000) throw Failure{"requires_48khz"};
         if (!map.masks[3]) throw Failure{"missing_fourth_presentation"};
         return {3, map.masks[3], {}};
     }
@@ -427,7 +426,7 @@ struct TruehdDecoder::State {
             }
             streams[i] = {};
             streams[i].restart = r;
-            streams[i].dither.reset(r.dither_seed);
+            streams[i].dither.reset(r.dither_seed, map.samples_per_unit);
             covered = end;
         }
         if (covered != channels) throw Failure{"incomplete_presentation"};
@@ -437,7 +436,9 @@ struct TruehdDecoder::State {
 
     void decode(const TruehdUnit& unit, TruehdPcmResult& result, TruehdPresentation requested) {
         if (unit.major) initialize(unit, requested);
-        Samples samples{};
+        const auto& map = probe.presentations();
+        std::array<Row, TruehdPcmResult::max_frames> storage{};
+        const auto samples = std::span(storage).first(map.samples_per_unit);
         std::optional<unsigned> tail;
         const auto first = static_cast<unsigned>(std::countr_zero(selected.mask));
         const auto last = selected.last();
@@ -447,7 +448,6 @@ struct TruehdDecoder::State {
             if (i != first && trim != tail) throw Failure{"inconsistent_tail"};
             tail = trim;
         }
-        const auto& map = probe.presentations();
         result.uninterpreted_extra = !map.evolution && !unit.extra_data.empty();
         if (selected.index == 3) {
             auto parsed = read_truehd_metadata(map, unit, metadata);
@@ -455,7 +455,8 @@ struct TruehdDecoder::State {
             result.oamd = std::move(parsed.oamd);
         }
         terminated = tail.has_value();
-        result.frames = 40 - tail.value_or(0);
+        result.sample_rate = map.sample_rate;
+        result.frames = map.samples_per_unit - tail.value_or(0);
         result.speakers = selected.speakers;
         result.fourth_slots = slots;
         result.channels = static_cast<unsigned>(slots.empty() ? selected.speakers.size() : slots.size());

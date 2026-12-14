@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Silent probes and fractional matrix vectors for 48 kHz TrueHD dither."""
+"""Silent probes and fractional matrix vectors for TrueHD dither."""
 import argparse
 from fractions import Fraction
 from functools import reduce
@@ -16,19 +16,30 @@ from truehd_matrix import segment
 from truehd_probe import major, polynomial_mod, unit
 
 
-# A scale-7, silent, 16-row identity matrix exposes every pool slot.
-# These are measured PCM levels for seed 0x123456, in pool order.
+# PCM levels for seed 0x123456 in pool order. A 160-frame 7.1 AU with
+# eight scale-7 identity rows exposes all 256 slots (FFmpeg 9.1).
 POOL = (72, 59, 16, 30, 26, 28, 33, 52, 15, 3, 51, 79, 15, 31, 49, 66,
         4, 17, 12, 29, 49, 38, 60, 1, 47, 30, 6, 11, 62, 45, -6, 75,
         72, 76, 18, 34, 38, 4, 30, 26, 76, 34, 55, 47, 54, 54, 26, -23,
-        18, 10, 21, 8, 55, 46, 40, 89, 13, 47, 29, -10, 33, 40, -8, 82)
-# The following AU's single-row PCM in playback order.
-FOLLOWING = (11, 52, 80, 38, -16, 71, -8, -15, 9, 34, 59, 42, 74, 9, 39, 8, 37, -5, -20, 61,
-             29, 13, 45, 26, 54, 39, 22, 23, 53, -11, 18, 87, 19, 16, 2, 66, 13, 22, 54, 47)
+        18, 10, 21, 8, 55, 46, 40, 89, 13, 47, 29, -10, 33, 40, -8, 82,
+        13, 11, 35, 45, 52, 2, 26, 80, 52, 54, 38, 28, 39, -16, 35, 22,
+        71, 51, 23, -8, 27, 53, -15, 43, -11, 9, 34, 18, 34, 45, 87, 59,
+        61, 19, 42, 83, 16, 74, 53, 2, 9, 29, 66, 39, 49, 13, 8, -19,
+        22, 37, 32, 54, -5, -3, 47, -20, 43, 41, 61, 53, 18, 29, 84, 70,
+        55, -10, 26, 14, 58, 60, 12, 61, 21, 66, 65, 42, 22, -5, 49, 44,
+        37, -23, 24, 43, 4, -1, 35, 92, 34, 12, 4, 52, 27, 92, -3, -17,
+        61, 53, 48, 31, 13, 37, 61, 4, 17, 87, 39, 11, -10, 7, 36, 41,
+        39, 16, 45, 28, 44, 70, 8, -6, 31, 17, 46, 49, 38, -10, 57, 42,
+        81, 9, 74, 71, 23, 32, 27, 27, 18, 73, 2, 11, 14, 20, -25, 14,
+        -17, -1, 67, 70, -25, 42, 32, 34, 60, 21, 31, 48, 19, 19, 77, 34,
+        13, 54, 56, 62, 74, 9, 78, 3, 34, -12, 10, 63, 23, 48, 3, 13,
+        -5, 40, 31, 0, -20, 48, 45, 40, 70, -5, 31, 38, -8, 43, 6, 16)
+# The following 48 kHz AU's single-row PCM in playback order.
+FOLLOWING = tuple(POOL[64 + (1 + 3*t) % 64] for t in range(40))
 
 
-def level(row, frame):
-    return POOL[(row + frame * (2 * row + 1)) % 64]
+def level(row, frame, width=64):
+    return POOL[(row + frame * (2 * row + 1)) % width]
 
 
 class DitherTests(unittest.TestCase):
@@ -90,9 +101,25 @@ class DitherTests(unittest.TestCase):
 
     def test_compatibility(self):
         matrices = [(i, 0, 0, {i: 1}) for i in range(8)]
-        data = surround(4, matrices=matrices, seed=0x123456, noise=7, lengths=(13, 27))
-        self.compare(data, pcm([10*(i+1) + level(8-i, t) for i in (0, 1, 2, 3, 6, 7, 4, 5)]
-                               for t in range(40)), 2)
+        values = (10, 20, 30, 40, 50, 60, 70, 80)
+        order = (0, 1, 2, 3, 6, 7, 4, 5)
+        for code, size, width in [(0, 40, 64), (8, 40, 64), (1, 80, 128),
+                                  (9, 80, 128), (2, 160, 256), (10, 160, 256)]:
+            with self.subTest(rate_code=code):
+                # Run the register backwards by one AU. The first AU has no
+                # matrix, but its pool must advance the seed to 0x123456.
+                seed = 0x123456
+                for _ in range(8 * width):
+                    seed = (seed ^ (0x800021 if seed & 1 else 0)) >> 1
+                data = surround(4, rate=code, seed=seed)
+                low = segment(0, (-1, -2), time=None, lengths=(size,))
+                middle = segment(2, (-3, -4, -5, -6), time=None, lengths=(size,))
+                high = segment(0, values, sync=0x31eb, time=None, matrices=matrices, noise=7,
+                               lengths=(13, size - 13))
+                data += unit(b'', [low, middle, high], input_timing=0)
+                expected = [[values[i] for i in order]] * size
+                expected += [[values[i] + level(8-i, t, width) for i in order] for t in range(size)]
+                self.compare(data, pcm(expected), 2)
 
     def test_interpolation_rounding_and_bypass(self):
         rows = [(2, 3, 0, 2, {0: 3}), (1, 2, 0, 0, {2: -3})]
@@ -166,14 +193,13 @@ class DitherTests(unittest.TestCase):
             base = self.compare(compat, presentation=2)
             self.assertEqual([base[t:t+3] for t in range(0, len(base), 24)],
                              [samples[t:t+3] for t in range(0, len(samples), 9)])
-        # Recover both offline vectors directly from the 256 measured levels.
+        # Recover the offline pool directly from the 256 measured levels.
         # Integer long division performs the entire register advance at once.
         values = []
-        for i in range(64):
+        for i in range(len(POOL) // 2):
             seed = polynomial_mod(0x123456 << (16*i), 0x800021)
             values.extend((levels[seed >> 15], levels[(seed >> 7) & 255]))
-        self.assertEqual(tuple(values[:64]), POOL)
-        self.assertEqual(tuple(values[64 + (1 + 3*t) % 64] for t in range(40)), FOLLOWING)
+        self.assertEqual(tuple(values), POOL)
         for i in range(0, 256, 16):
             print(', '.join(f'{n:3d}' for n in levels[i:i+16]))
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Read aligned 48 kHz FBA from a worker and measure the valid PCM interval.
+// Read aligned FBA from a worker and measure the valid PCM interval.
 #include <ooa/ooa.h>
 
 #include <inttypes.h>
@@ -8,7 +8,7 @@
 
 static int measure(FILE* input, const ooa_api_v1* api, ooa_truehd_reader* reader) {
     uint8_t bytes[4096];
-    uint32_t position = 0, size = 0, skip = 0, channels = 0;
+    uint32_t position = 0, size = 0, skip = 0, channels = 0, rate = 0;
     uint64_t units = 0, frames = 0;
     float peak = 0;
     for (;;) {
@@ -42,6 +42,7 @@ static int measure(FILE* input, const ooa_api_v1* api, ooa_truehd_reader* reader
 
         // Borrowed planes are valid until the next mutable reader call.
         if (!units) {
+            rate = block.sample_rate;
             channels = block.channels;
             skip = block.delay_samples;
         }
@@ -59,19 +60,20 @@ static int measure(FILE* input, const ooa_api_v1* api, ooa_truehd_reader* reader
         }
         frames += end - start;
     }
-    printf("48 kHz, %" PRIu64 " access units, %" PRIu64 " frames, %" PRIu32 " channels, peak %.9g\n",
-           units, frames, channels, (double)peak);
+    printf("%" PRIu32 " Hz, %" PRIu64 " access units, %" PRIu64 " frames, %" PRIu32 " channels, peak %.9g\n",
+           rate, units, frames, channels, (double)peak);
     return 0;
 }
 
 int main(int argc, char** argv) {
     ooa_truehd_config config = {.struct_size = sizeof(config), .presentation = OOA_TRUEHD_FOURTH};
     if (argc < 2 || argc > 4 || (argc == 4 && strcmp(argv[3], "--assume-au-offset") != 0)) {
-        fprintf(stderr, "usage: ooa_c_truehd input.thd [signals|7.1.4|binaural] [--assume-au-offset]\n");
+        fprintf(stderr, "usage: ooa_c_truehd input.thd [base|signals|7.1.4|binaural] [--assume-au-offset]\n");
         return 2;
     }
     if (argc >= 3) {
-        if (!strcmp(argv[2], "7.1.4")) config.layout = OOA_7_1_4;
+        if (!strcmp(argv[2], "base") && argc == 3) config.presentation = OOA_TRUEHD_EIGHT;
+        else if (!strcmp(argv[2], "7.1.4")) config.layout = OOA_7_1_4;
         else if (!strcmp(argv[2], "binaural")) config.layout = OOA_BINAURAL;
         else if (strcmp(argv[2], "signals") || argc == 4) return 2;
     }
@@ -80,6 +82,13 @@ int main(int argc, char** argv) {
     if (ooa_get_api(1, 7, sizeof(api), &api) != OOA_OK) {
         fprintf(stderr, "This example requires libooa ABI 1.7\n");
         return 1;
+    }
+    if (config.presentation == OOA_TRUEHD_EIGHT) {
+        ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_TRUEHD_DECODE,
+                                      .required_flags = OOA_TRUEHD_NATIVE_RATES};
+        ooa_capability_info info = {.struct_size = sizeof(info)};
+        if (api.query_capability(&query, &info) == OOA_OK && info.supported)
+            config.required_flags = query.required_flags;
     }
     FILE* input = fopen(argv[1], "rb");
     if (!input) {

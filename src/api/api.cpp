@@ -11,7 +11,9 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     auto status = input(query, q, OOA_END_FIELD(ooa_capability_query, feature));
     if (status != OOA_OK)
         return status;
-    if (q.required_flags)
+    if (q.required_flags &&
+        !(q.feature == OOA_CAP_TRUEHD_DECODE && q.required_flags == OOA_TRUEHD_NATIVE_RATES) &&
+        !(q.feature == OOA_CAP_TRUEHD_BINAURAL && q.required_flags == OOA_TRUEHD_CLONEABLE))
         return OOA_UNSUPPORTED;
     status = validate_native_selection(q, q.feature == OOA_CAP_OAMD_RENDER || q.feature == OOA_CAP_TRUEHD_RENDER);
     if (status != OOA_OK)
