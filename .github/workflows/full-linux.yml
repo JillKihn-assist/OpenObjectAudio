@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   full:
-    name: ${{ matrix.config == 'read' && 'read-only ' || '' }}${{ matrix.variant }} (${{ matrix.generator }})
+    name: ${{ matrix.config == 'read' && 'read-only ' || matrix.config == 'adm-read' && 'ADM read-only ' || '' }}${{ matrix.variant }} (${{ matrix.generator }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -33,8 +33,10 @@ jobs:
           - {config: full, variant: sanitize, generator: Unix Makefiles, slug: make}
           - {config: full, variant: release, generator: Ninja Multi-Config, slug: ninja-multi}
           # The readers without any renderer: E-AC-3/JOC decoding and ADM
-          # reading. Its prefixes are those of the release Makefiles job.
+          # reading, then ADM reading alone without FFmpeg. Their prefixes are
+          # those of the release Makefiles job.
           - {config: read, variant: release, generator: Unix Makefiles, slug: read}
+          - {config: adm-read, variant: release, generator: Unix Makefiles, slug: adm-read}
     env:
       CMAKE_GENERATOR: ${{ matrix.generator }}
     steps:
@@ -90,9 +92,9 @@ jobs:
           key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.variant }}-${{ matrix.slug }}-${{ steps.cache-image.outputs.identity }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
           restore-keys: ooa-deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.variant }}-${{ matrix.slug }}-
 
-      # The read-only job reuses the release Makefiles job's prefixes and saves none.
+      # The read-only jobs reuse the release Makefiles job's prefixes and save none.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.config == 'read'
+        if: matrix.config != 'full'
         with:
           path: ~/ooa-cache
           key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-make-${{ steps.cache-image.outputs.identity }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
@@ -112,6 +114,18 @@ jobs:
           python3 tools/build_sdk.py build --config ${{ matrix.config }} --variant ${{ matrix.variant }} \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
+
+      # Hosts compiled and linked against the ABI 1.4 SDK (its core build from
+      # the commit that shipped it), run unchanged on this SDK's library. The
+      # sanitizer library cannot load into programs built without ASan.
+      - name: ABI 1.4 binaries on this SDK
+        if: matrix.variant == 'release'
+        run: |
+          set -euo pipefail
+          features=$(python3 -c 'import sys; sys.path.insert(0, "tools"); import build_sdk
+          print(",".join(build_sdk.CONFIG_FEATURES[sys.argv[1]]) or "none")' ${{ matrix.config }})
+          python3 tests/abi/old_binaries.py --sdk "$RUNNER_TEMP/install/${{ matrix.config }}-release" \
+            --features "$features" --work "$RUNNER_TEMP/abi-1.4-binaries" --jobs 4
 
       - name: Observe long-stream process memory
         if: matrix.config == 'full' && matrix.variant == 'release' && matrix.slug == 'make'

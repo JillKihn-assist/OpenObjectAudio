@@ -107,3 +107,7 @@ jobs:
             cmake --build "$RUNNER_TEMP/$consumer" --config Release --parallel 4
             ctest --test-dir "$RUNNER_TEMP/$consumer" -C Release --output-on-failure
           done
+          cmake -S tests/abi/1.4/clients -B "$RUNNER_TEMP/abi-1.4" -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/ooa SDK" \
+            -DOOA_EXPECTED_FEATURES="iamf_decode;oar_render"
+          cmake --build "$RUNNER_TEMP/abi-1.4" --config Release --parallel 4
+          ctest --test-dir "$RUNNER_TEMP/abi-1.4" -C Release --output-on-failure

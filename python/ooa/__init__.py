@@ -365,7 +365,12 @@ class Library:
         minor = FEATURE_MINOR.get(FEATURES[feature], 0)
         if self.abi[1] < minor:
             return False, self.version  # A library older than the feature cannot have it.
-        info = self._query(feature)
+        try:
+            info = self._query(feature)
+        except Error as error:
+            if error.status == -4:  # Unknown feature in an earlier build of this ABI minor.
+                return False, self.version
+            raise
         return bool(info.supported), (info.library_version or b"").decode()
 
     def capabilities(self) -> dict[str, bool]:
