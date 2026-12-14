@@ -1,0 +1,110 @@
+name: TrueHD (Linux x64)
+
+# The optional TrueHD adapter (OOA_TRUEHD) over the pinned truehd crate, built
+# by Cargo from third_party/truehd/shim/Cargo.lock, and its tests on the truehd
+# repository's encoder fixtures. Runs when the adapter, the core sources it
+# builds on or its pins change, and on demand; the core workflow keeps the
+# option off.
+'on':
+  push:
+    paths:
+      - '.github/workflows/truehd-linux.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/OOATrueHd.cmake'
+      - 'include/**'
+      - 'src/**'
+      - 'third_party/truehd/**'
+      - 'tests/truehd_decoder_tests.cpp'
+      - 'tests/corpus/truehd-fixtures.json'
+  pull_request:
+    paths:
+      - '.github/workflows/truehd-linux.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/OOATrueHd.cmake'
+      - 'include/**'
+      - 'src/**'
+      - 'third_party/truehd/**'
+      - 'tests/truehd_decoder_tests.cpp'
+      - 'tests/corpus/truehd-fixtures.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  truehd:
+    name: ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [release, sanitize]
+    env:
+      # The shim's declared minimum (truehd 0.9.0 and oamd 0.1.3 need 1.88).
+      RUSTUP_TOOLCHAIN: 1.88.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo --version; rustc --version
+          gcc --version | head -n 1; cmake --version | head -n 1
+
+      # The fixtures come from the truehd repository at the pinned commit and
+      # are checked against tests/corpus/truehd-fixtures.json; never committed.
+      - name: Fetch the TrueHD fixtures
+        run: |
+          set -euo pipefail
+          corpus="$RUNNER_TEMP/truehd-corpus"
+          mkdir -p "$corpus"
+          python3 - "$corpus" <<'EOF'
+          import hashlib, json, sys, time, urllib.request
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          for asset in json.loads(Path("tests/corpus/truehd-fixtures.json").read_text())["assets"]:
+              for attempt in range(5):
+                  try:
+                      data = urllib.request.urlopen(asset["source"]).read()
+                      break
+                  except OSError:
+                      if attempt == 4:
+                          raise
+                      time.sleep(5)
+              if hashlib.sha256(data).hexdigest() != asset["sha256"]:
+                  sys.exit(f"{asset['id']}: SHA-256 mismatch")
+              (out / asset["path"]).write_bytes(data)
+          EOF
+          python3 tools/corpus_manifest.py verify tests/corpus/truehd-fixtures.json --root "$corpus" > /dev/null
+
+      # Cargo fetches the crates of Cargo.lock from crates.io and checks each
+      # against the lock's SHA-256; CMake checks the lock against pinned.json.
+      # The sanitize variant builds as tools/build_sdk.py does (Debug, ASan and
+      # UBSan flags for every C and C++ target); the Rust shim stays a release
+      # build without sanitizers.
+      - name: Build and test
+        run: |
+          set -euo pipefail
+          sanitize=OFF build_type=Release
+          if [ "${{ matrix.variant }}" = sanitize ]; then
+            sanitize=ON build_type=Debug
+            export CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" CXXFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+            export LDFLAGS="-fsanitize=address,undefined" UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+          fi
+          cmake -S . -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=$build_type -DOOA_TRUEHD=ON \
+            -DOOA_ENABLE_SANITIZERS=$sanitize -DOOA_TRUEHD_CORPUS_DIR="$RUNNER_TEMP/truehd-corpus"
+          cmake --build "$RUNNER_TEMP/build" --parallel 4
+          ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure
+
+      # The adapter's tables, for the record; a skipped run (exit 77) fails here.
+      - name: Object signal and metadata tables
+        run: |
+          if [ "${{ matrix.variant }}" = sanitize ]; then export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1; fi
+          "$RUNNER_TEMP/build/ooa_truehd_decoder_tests" "$RUNNER_TEMP/truehd-corpus"
