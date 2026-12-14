@@ -24,7 +24,8 @@ struct DtsUhdXllResult {
 
 // Worker operation. Supply one parsed directory with a complete XLL frame:
 // one 0x40 header followed by 0x41/0x42 chunks. The object-waveform profile
-// uses independent, single-band, 16- or 24-bit signals without speaker maps.
+// uses independent single-band signals with 16–24 significant bits in
+// 16- or 24-bit storage, without speaker maps.
 // Metadata supplies the association between signals and objects.
 [[nodiscard]] DtsUhdXllResult decode_dts_uhd_xll(const DtsUhdDirectory& frame);
 

@@ -11,8 +11,7 @@ HeightResult decode_height(const DtsHdAsset& asset, xll::Bytes exss) noexcept tr
     const auto& frame = asset.xll;
     if (frame.aligned_tail_word != 0x02000850) return {};
     if (frame.channel_sets != 2 || frame.samples_per_segment < 2 || frame.samples_per_segment > 256 ||
-        std::uint64_t{frame.samples_per_segment} * frame.segments != 512 ||
-        frame.band_crc || frame.fixed_lsb_width)
+        std::uint64_t{frame.samples_per_segment} * frame.segments != 512)
         return {false, "unsupported_dts_height_frame"};
     if (frame.aligned_tail_offset > exss.size() ||
         frame.aligned_tail_bytes > exss.size() - frame.aligned_tail_offset)
@@ -30,13 +29,18 @@ HeightResult decode_height(const DtsHdAsset& asset, xll::Bytes exss) noexcept tr
     auto data = tail.subspan(22);
     auto set = xll::read_set(data, frame, 48000, xll::Carrier::height);
     HeightResult result;
-    if (set.channels != result.pcm.size() || set.bits != 24)
+    if (set.channels != result.pcm.size() || set.storage_bits != 24)
         return {false, "unsupported_dts_height_set"};
     for (unsigned ch = 0; ch < set.channels; ++ch) set.pcm[ch] = result.pcm[ch];
     const auto trailer = xll::decode_segments(data, frame, {&set, 1}, xll::Carrier::height);
     if (trailer.size() < 2 || trailer.size() > 5 ||
         !std::all_of(trailer.begin(), trailer.end(), [](auto byte) { return byte == 0; }))
         return {false, "invalid_dts_height_trailer"};
+    // The inverse fold uses signed 24-bit words, including when the
+    // lossless set has fewer significant bits than the bed.
+    if (set.bits < 24)
+        for (auto& plane : result.pcm)
+            for (auto& value : plane) value *= 1 << (24 - set.bits);
     result.present = true;
     return result;
 } catch (std::string_view error) {

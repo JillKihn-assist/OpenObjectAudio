@@ -29,7 +29,7 @@ DtsXllFrame read_frame(const DtsUhdDirectory& directory) {
     DtsXllFrame frame;
     xll::Fields header{BitReader(bytes.subspan(4, bytes.size() - 6))};
     xll::read_common(header, frame);
-    if (frame.version != 1 || frame.band_crc || frame.fixed_lsb_width)
+    if (frame.version != 1)
         throw std::string_view("unsupported_dts_uhd_xll_frame");
     // §6.4.6 and TS 102 114 §8.3.1. Single-band audio at up to 96 kHz
     // spans at most eight 512-cycle periods with a 2x rate multiplier.

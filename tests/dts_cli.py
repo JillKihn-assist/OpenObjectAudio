@@ -191,6 +191,28 @@ class DtsCliTests(unittest.TestCase):
                     error = max(abs(x + y - z) for x, y, z in zip(a, b, out))
                     self.assertLess(error, 1e-5)
 
+    def test_split_precision_and_corrupt_second_au(self):
+        if not (self.features["dts_uhd_objects"] and self.features["scene_render"]):
+            self.skipTest("requires DTS-UHD rendering")
+        source = self.work / "split.dtsuhd"
+        _, _, planes = self.render(source, "5.1")
+        self.assertEqual([len(p) for p in planes], [1024] * 6)
+        # Five exact boundary values, offset by 73 samples on waveform 1.
+        # The object metadata sends waveform 1 left and waveform 0 right.
+        for i, value in enumerate((-1.0, 1 - 2**-19, -2**-19, 0.0, 2**-19)):
+            self.assertEqual(planes[0][512 - 73 + i], value)
+            self.assertAlmostEqual(planes[1][512 + i], value * GAIN, delta=2**-24)
+        self.assertEqual(planes[0][:512], planes[0][512:])
+        before = self.wav.read_bytes(), self.sidecar.read_bytes()
+        bad = bytearray(source.read_bytes())
+        bad[-8] ^= 1  # Second AU's last low word, before CRC and NAVI.
+        source.write_bytes(bad)
+        result = self.invoke("render", source, "--target", "5.1", "--overwrite", "-o", self.wav, code=1)
+        error = json.loads(result.stderr.splitlines()[0])
+        self.assertEqual((error["message"], error["byte"], error["sample"]),
+                         ("dts_xll_lsb_crc", len(bad) // 2, 512))
+        self.assertEqual((self.wav.read_bytes(), self.sidecar.read_bytes()), before)
+
     def test_object_selection_option_scope(self):
         for ids in [(-1,), (256,), ("9" * 40,), ("7.0",), ("7x",), (7, "007"), tuple(range(33))]:
             with self.subTest(ids=ids):

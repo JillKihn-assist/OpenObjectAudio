@@ -49,12 +49,18 @@ struct Predictor {
     std::array<std::int32_t, 15> coefficients{};
 };
 
+struct Split {
+    unsigned width{}, discarded{}, shift{};
+};
+
 struct ChannelSet {
-    unsigned channels{}, bits{}, allocation_bits{}, max_order{};
+    unsigned channels{}, bits{}, storage_bits{}, allocation_bits{}, max_order{};
+    unsigned lsb_bytes{}; // Per segment, excluding any CRC.
+    std::array<Split, 16> split{}; // Original channel order after pairwise reconstruction.
     std::array<unsigned, 16> order{};
     std::array<std::int32_t, 8> pair_gain{};
     std::array<Predictor, 16> predictors{};
-    std::array<std::span<std::int32_t>, 16> pcm{}; // Caller supplies one frame per original channel.
+    std::array<std::span<std::int32_t>, 16> pcm{}; // Signed source precision, one frame per original channel.
 };
 
 // Independent single-band sets without a speaker mapping matrix.

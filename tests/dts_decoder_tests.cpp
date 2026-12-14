@@ -110,11 +110,47 @@ void reject(Bytes input) {
     verify_core(decoder.decode(core()), false);
 }
 
-Bytes fixed_presentation(Heights mode, bool static_fields = true) {
+Bytes fixed_presentation(Heights mode, bool static_fields = true, HeightCoding coding = {}) {
     auto result = core(192, true);
-    const auto extension = exss(8, 24, true, true, 512, static_fields, mode);
+    const auto extension = exss(8, 24, true, true, 512, static_fields, mode, coding);
     result.insert(result.end(), extension.begin(), extension.end());
     return result;
+}
+
+void verify_heights(const DtsPcmResult& full, const DtsPcmResult& folded, unsigned precision) {
+    CHECK(full && full.standard_heights && full.profile == Profile::hd_ma_x && !full.compatibility_fallback);
+    CHECK(folded && !folded.standard_heights && folded.profile == Profile::hd_ma_x && !folded.compatibility_fallback);
+    CHECK(full.sample_rate == 48000 && full.frames == 512 && full.channels == 12);
+    CHECK(folded.sample_rate == 48000 && folded.frames == 512 && folded.channels == 8);
+    CHECK(full.speakers == seven_one_four && full.pcm.size() == 512 * 12);
+    CHECK(folded.speakers == seven_one && folded.pcm.size() == 512 * 8);
+    constexpr unsigned coded[]{1, 2, 0, 3, 4, 5, 6, 7};
+    constexpr unsigned paired[]{0, 1, 6, 7};
+    for (unsigned i = 0; i < 512; ++i) {
+        double expected[8];
+        for (unsigned ch = 0; ch < 8; ++ch) {
+            expected[ch] = sample(coded[ch], i);
+            CHECK(folded.pcm[8 * i + ch] * 0x1p23 == expected[ch]);
+        }
+        for (unsigned plane = 0; plane < 4; ++plane) {
+            const auto height = double(sample(8 + plane, i)) / (1U << (precision - 1));
+            CHECK(full.pcm[12 * i + 8 + plane] == height);
+            // Round the fold in 24-bit bed units. At 20 bits, TFL[67] and
+            // TBR[260] hit exact negative and positive half-unit ties.
+            expected[paired[plane]] -= std::floor(height * 0x1p23 * (23170.0 / 32768) + 0.5);
+        }
+        for (unsigned ch = 0; ch < 8; ++ch)
+            CHECK(full.pcm[12 * i + ch] * 0x1p23 == expected[ch]);
+    }
+}
+
+void height_precision() {
+    constexpr HeightCoding variants[]{{16}, {18}, {20}, {20, 4}};
+    for (const auto coding : variants) {
+        const auto input = fixed_presentation(Heights::original, true, coding);
+        DtsDecoder automatic, bed(DtsPresentation::compatibility_bed);
+        verify_heights(automatic.decode(input), bed.decode(input), coding.precision);
+    }
 }
 
 void heights() {
@@ -123,24 +159,7 @@ void heights() {
     DtsDecoder automatic, bed(DtsPresentation::compatibility_bed);
     const auto full = automatic.decode(first);
     const auto folded = bed.decode(first);
-    CHECK(full && full.standard_heights && full.profile == Profile::hd_ma_x);
-    CHECK(folded && !folded.standard_heights && folded.profile == Profile::hd_ma_x);
-    CHECK(full.speakers == seven_one_four && full.pcm.size() == 512 * 12);
-    CHECK(folded.speakers == seven_one && folded.pcm.size() == 512 * 8);
-    constexpr unsigned coded[]{1, 2, 0, 3, 4, 5, 6, 7};
-    // Height signals are folded at -3 dB into L/R and the rear pair.
-    constexpr int height[]{8, 9, -1, -1, -1, -1, 10, 11};
-    for (unsigned i = 0; i < 512; ++i) {
-        for (unsigned ch = 0; ch < 8; ++ch) {
-            int expected = sample(coded[ch], i);
-            CHECK(folded.pcm[8 * i + ch] * 0x1p23 == expected);
-            if (height[ch] >= 0)
-                expected -= (sample(static_cast<unsigned>(height[ch]), i) * 23170 + 16384) >> 15;
-            CHECK(full.pcm[12 * i + ch] * 0x1p23 == expected);
-        }
-        for (unsigned ch = 8; ch < 12; ++ch)
-            CHECK(full.pcm[12 * i + ch] * 0x1p23 == sample(ch, i));
-    }
+    verify_heights(full, folded, 24);
     const auto continued = fixed_presentation(Heights::original, false);
     CHECK(automatic.decode(continued).pcm == full.pcm);
     reject(continued);
@@ -195,5 +214,6 @@ int main() {
     history();
     channel_presentations();
     heights();
+    height_precision();
     failures();
 }

@@ -4,6 +4,7 @@
 #include "fixtures/dts_uhd_multipoint.hpp"
 #include "fixtures/dts_uhd_groups.hpp"
 #include "fixtures/dts_uhd_point_activity.hpp"
+#include "fixtures/dts_uhd_split.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -68,6 +69,7 @@ int main(int argc, char** argv) {
     write("shared.dtsuhd", dts_uhd_fixture::shared(), 1);
     write("scales.dtsuhd", scale_sweep(), 1);
     write("point-activity.dtsuhd", dts_uhd_fixture::point_activity(), 1);
+    write("split.dtsuhd", dts_uhd_fixture::split_frame({.band_crc = 2}), 2);
     write("multipoint.dtsuhd", dts_uhd_fixture::multipoint(), 1);
     Bytes sweep;
     for (unsigned code = 0; code < 32; ++code) {

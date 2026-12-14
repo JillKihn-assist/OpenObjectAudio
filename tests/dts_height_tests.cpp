@@ -114,6 +114,55 @@ void reordered_channels() {
     reject(a, data);
 }
 
+void split_precision() {
+    // TS 102 114 §§8.5.2.5, 8.6.1. Each high part starts with one
+    // signed impulse. Only the high part passes through the integrator.
+    auto a = asset();
+    auto data = extension();
+    data.resize(26);
+    auto append = [&](const dts_fixture::Bits& b) {
+        data.insert(data.end(), b.data.begin(), b.data.end());
+    };
+    dts_fixture::Bits header, navi;
+    header.put(10, 14); header.put(4, 3); header.put(4, 15);
+    header.put(5, 15); header.put(5, 23); header.put(4, 12); // 16 in 24, 48 kHz.
+    header.put(6, 0); header.put(16, 0); header.put(8, 0x55); // Fixed order 1.
+    header.put(9, 192); header.put(16, 0x0123); header.put(16, 0);
+    header.crc();
+    append(header);
+    navi.put(9, 449); navi.put(9, 448); // 256 high + 192 low bytes, plus parameters.
+    navi.crc();
+    append(navi);
+    for (unsigned block = 0; block < 2; ++block) {
+        dts_fixture::Bits high, low;
+        if (block) high.put(1, 1); // Reuse common two-bit linear codes.
+        else {
+            high.put(2, 2); high.put(5, 0); high.put(5, 1);
+        }
+        for (unsigned ch = 0; ch < 4; ++ch) {
+            const unsigned impulse = ch % 2 ? 1 : 2; // -1 or +1.
+            for (unsigned i = 0; i < 256; ++i) {
+                high.put(2, block || i ? 0 : impulse);
+                low.put(ch, i + block);
+            }
+        }
+        append(high);
+        append(low);
+    }
+    data.resize(data.size() + 3);
+    a.xll.aligned_tail_bytes = data.size() - a.xll.aligned_tail_offset;
+    const auto result = dts::decode_height(a, data);
+    CHECK(result.present);
+    for (unsigned ch = 0; ch < 4; ++ch) {
+        const int scale = 1 << ch;
+        const int base = ch % 2 ? -scale : scale;
+        for (unsigned i = 0; i < 512; ++i) {
+            const int low = static_cast<int>(i + i / 256) % scale;
+            CHECK(result.pcm[ch][i] == (base + low) * 256);
+        }
+    }
+}
+
 void adaptive_prediction() {
     auto a = asset();
     a.xll.scalable_lsb = false;
@@ -199,6 +248,7 @@ int main() try {
     boundaries();
     damaged_fields_with_valid_crc();
     reordered_channels();
+    split_precision();
     adaptive_prediction();
     hybrid_rice_and_fixed_prediction();
     return 0;

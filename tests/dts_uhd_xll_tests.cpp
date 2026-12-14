@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/dts_uhd_xll.hpp>
+#ifdef OOA_TEST_DCA
+#include <ooa/dts_decoder.hpp>
+#endif
 
-#include "fixtures/dts_uhd_object_stream.hpp"
+#include "fixtures/dts_uhd_split.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -19,12 +22,15 @@ void check(bool ok, const char* expression, int line) {
 }
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
-DtsUhdXllResult decode(const std::vector<Audio>& audio, unsigned samples = 512) {
-    const auto bytes = uhd_fixture::frame(true, {}, audio, false, samples);
+DtsUhdXllResult decode_frame(const Bytes& bytes) {
     const auto parsed = DtsUhdDirectoryProbe{}.probe_frame(bytes, true);
     CHECK(parsed.status == DtsProbeStatus::frame_ready);
     CHECK(parsed.consumed_bytes == bytes.size());
     return decode_dts_uhd_xll(parsed.frame);
+}
+
+DtsUhdXllResult decode(const std::vector<Audio>& audio, unsigned samples = 512) {
+    return decode_frame(uhd_fixture::frame(true, {}, audio, false, samples));
 }
 
 void reject(const std::vector<Audio>& audio, unsigned samples = 512) {
@@ -45,6 +51,64 @@ void independent_planes() {
             for (unsigned i = 0; i < samples; ++i)
                 CHECK(signal.pcm[i] == static_cast<float>(dts_uhd_fixture::sample(ch, i)) / 32768);
         }
+    }
+}
+
+void split_planes() {
+    using dts_uhd_fixture::Split;
+    using dts_uhd_fixture::split_frame;
+    for (const auto cfg : {Split{}, Split{16, {1, 1}, true, 16}, Split{16, {3, 7}},
+                           Split{18, {0, 5}}, Split{20, {0, 0}}, Split{24, {8, 8}, true},
+                           Split{24, {15, 4}}, Split{.band_crc = 1},
+                           Split{.band_crc = 2}, Split{.band_crc = 3},
+                           Split{.band_crc = 2, .discarded = {2, 3}},
+                           Split{.low = {6, 6}, .fixed = true, .discarded = {2, 2}}}) {
+        const auto result = decode_frame(split_frame(cfg));
+        CHECK(result && result.sample_rate == 48000 && result.frames == 512);
+        CHECK(result.signals.size() == 2);
+        const float full_scale = static_cast<float>(1 << (cfg.precision - 1));
+#ifdef OOA_TEST_DCA
+        // The same predictions and residuals under a conventional stereo
+        // ExSS header go through the separately implemented DCA backend.
+        const auto reference = DtsDecoder{}.decode(split_frame(cfg, true));
+        CHECK(reference && reference.profile == DtsPcmProfile::hd_ma);
+        CHECK(reference.channels == 2 && reference.frames == 512 && !reference.compatibility_fallback);
+#endif
+        for (unsigned ch = 0; ch < 2; ++ch) {
+            const auto& signal = result.signals[ch];
+            CHECK(signal.chunk_index == 3 && signal.channel_index == ch);
+            CHECK(signal.pcm.size() == 512);
+            for (unsigned i = 0; i < 512; ++i) {
+                const int source = dts_uhd_fixture::split_sample(ch, i, cfg.precision);
+                const int quantum = 1 << cfg.discarded[ch];
+                CHECK(signal.pcm[i] == static_cast<float>(source & -quantum) / full_scale);
+#ifdef OOA_TEST_DCA
+                CHECK(signal.pcm[i] == reference.pcm[2 * i + ch]);
+#endif
+            }
+        }
+    }
+
+    const auto reject_split = [](Split cfg) {
+        const auto result = decode_frame(split_frame(cfg));
+        CHECK(!result && !result.error.empty() && result.signals.empty());
+    };
+    reject_split({.precision = 18, .storage = 16});
+    reject_split({.fixed = true}); // Fixed split disagrees with channel 1.
+    // The actual LSB section is 320 bytes per segment. Keep NAVI, total
+    // length and checksums valid while moving only the MSB/LSB boundary.
+    for (unsigned size : {0U, 319U, 321U, 4095U})
+        reject_split({.declared_low_bytes = size});
+
+    // The second segment ends immediately before the five-byte NAVI.
+    // Flip its data or checksum after successfully decoding the first one.
+    auto bytes = split_frame({.band_crc = 2});
+    for (unsigned from_end : {6u, 8u, 328u, 330u}) {
+        bytes[bytes.size() - from_end] ^= 1;
+        const auto broken = decode_frame(bytes);
+        CHECK(!broken && broken.signals.empty());
+        CHECK(broken.error == (from_end < 328 ? "dts_xll_lsb_crc" : "dts_xll_msb_crc"));
+        bytes[bytes.size() - from_end] ^= 1;
     }
 }
 
@@ -225,6 +289,7 @@ void boundaries() {
 
 int main() try {
     independent_planes();
+    split_planes();
     multi_set_navigation();
     long_segments();
     boundaries();

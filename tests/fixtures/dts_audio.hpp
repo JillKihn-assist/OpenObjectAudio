@@ -79,14 +79,23 @@ struct Set {
     bool residual{};
 };
 
-inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned bits) {
+struct HeightCoding {
+    unsigned precision{}; // Zero inherits the bed's precision.
+    unsigned low_bits{};
+};
+
+inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned storage,
+                        bool scalable = false, HeightCoding coding = {}) {
+    const auto bits = coding.precision ? coding.precision : storage;
+    const auto high_bits = bits - coding.low_bits;
     const auto append = [&](const Bits& b) { frame.insert(frame.end(), b.data.begin(), b.data.end()); };
     for (const auto& s : sets) {
         Bits h;
-        const unsigned bytes = !s.mask ? 10 : s.channels > 2 ? 16 : 12;
+        const unsigned bytes = (!s.mask ? 10 : s.channels > 2 ? 16 : 12)
+                             + (scalable ? 2 + s.channels : 0);
         h.put(10, bytes - 1); h.put(4, s.channels - 1);
         h.put(s.channels, (1U << s.channels) - 1 - s.residual);
-        h.put(5, bits - 1); h.put(5, bits - 1); h.put(4, 12);
+        h.put(5, bits - 1); h.put(5, storage - 1); h.put(4, 12);
         h.put(4, 0);
         if (s.mask) {
             h.put(4, s.first_channel ? 3 : 0xb);
@@ -96,6 +105,11 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
         }
         h.put(1, 0);
         for (unsigned c = 0; c < s.channels; ++c) h.put(6, 0);
+        if (scalable) {
+            h.put(16, s.channels * 256 * coding.low_bits / 8);
+            for (unsigned c = 0; c < s.channels; ++c) h.put(4, coding.low_bits);
+            h.put(4 * s.channels, 0); // No bit-width reduction.
+        }
         h.data.resize(bytes - 2);
         h.crc();
         append(h);
@@ -105,34 +119,39 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
         for (const auto& s : sets) navi.put(16, (block ? 0 : 1) + s.channels * 256 * bits / 8);
     navi.crc();
     append(navi);
-    const unsigned width = bits > 16 ? 5 : 4;
+    const unsigned width = storage > 16 ? 5 : 4;
     for (unsigned block = 0; block < 2; ++block) {
         for (const auto& s : sets) {
-            Bits segment;
+            Bits segment, low;
             if (block) segment.put(1, 0);
             segment.put(2, 2); // Common parameters, linear coding.
             if (!block) segment.put(width, 0);
-            segment.put(width, bits - 1);
+            segment.put(width, high_bits - 1);
             for (unsigned c = 0; c < s.channels; ++c)
                 for (unsigned i = 0; i < 256; ++i) {
                     const auto v = sample(s.first_channel + c, i + block * 256);
-                    segment.put(bits, static_cast<unsigned>(v < 0 ? -2 * v - 1 : 2 * v));
+                    const auto high = v >> coding.low_bits;
+                    segment.put(high_bits, static_cast<unsigned>(high < 0 ? -2 * high - 1 : 2 * high));
+                    low.put(coding.low_bits, static_cast<unsigned>(v));
                 }
             append(segment);
+            append(low);
         }
     }
 }
 
 enum class Heights { none, original, residual_bed };
 
-inline Bytes xll(unsigned channels, unsigned bits, Heights heights) {
+inline Bytes xll(unsigned channels, unsigned bits, Heights heights, HeightCoding coding = {}) {
     Bytes body;
+    const bool scalable = heights != Heights::none && coding.low_bits != 0;
     if (heights == Heights::none) {
         // 7.1 coded order: C L R LFE Lsr Rsr Lss Rss.
         append_sets(body, {{channels, 0, channels == 8 ? 0x7a7U : 6U}}, bits);
     } else {
         // Two bed sets: C L R LFE Lss Rss, then Lsr Rsr.
-        append_sets(body, {{6, 0, 0x627, heights == Heights::residual_bed}, {2, 6, 0x180}}, bits);
+        append_sets(body, {{6, 0, 0x627, heights == Heights::residual_bed}, {2, 6, 0x180}},
+                    bits, scalable);
         while ((14 + body.size()) % 4) body.push_back(0);
         // Fixed DTS:X standard binding. The 19-byte envelope has its own CRC.
         Bits envelope;
@@ -141,7 +160,7 @@ inline Bytes xll(unsigned channels, unsigned bits, Heights heights) {
         envelope.crc();
         body.insert(body.end(), envelope.data.begin(), envelope.data.end());
         body.push_back(2);
-        append_sets(body, {{4, 8, 0}}, bits);
+        append_sets(body, {{4, 8, 0}}, bits, scalable, coding);
         body.insert(body.end(), {0, 0});
         while ((14 + body.size()) % 4) body.push_back(0);
     }
@@ -149,17 +168,16 @@ inline Bytes xll(unsigned channels, unsigned bits, Heights heights) {
     common.put(32, 0x41a29547); common.put(4, 0);
     common.put(8, 13); common.put(5, 15); common.put(16, 13 + static_cast<unsigned>(body.size()));
     common.put(4, heights == Heights::none ? 0 : 1); common.put(4, 1); common.put(4, 8);
-    common.put(5, 15); common.put(3, 0); common.put(5, 10);
+    common.put(5, 15); common.put(3, scalable); common.put(5, 10);
+    if (scalable) common.put(4, 0); // Variable split point.
     common.crc(4);
     common.data.insert(common.data.end(), body.begin(), body.end());
     return common.data;
 }
 
 // TS 102 114 §7. One presentation with a single XLL asset in ExSS 0.
-inline Bytes exss(unsigned channels = 2, unsigned bits = 16, bool with_core = false,
-                  bool sync = true, unsigned duration = 512, bool static_fields = true,
-                  Heights heights = Heights::none) {
-    const auto payload = sync ? xll(channels, bits, heights) : Bytes(16, 0x55);
+inline Bytes wrap_xll(const Bytes& payload, unsigned channels, unsigned bits, bool with_core = false,
+                      bool sync = true, unsigned duration = 512, bool static_fields = true) {
     const auto size = static_cast<unsigned>(payload.size());
     Bits h;
     h.put(32, 0x64582025); h.put(11, 0); h.put(8, 35); h.put(16, size + 35);
@@ -188,6 +206,13 @@ inline Bytes exss(unsigned channels = 2, unsigned bits = 16, bool with_core = fa
     h.crc(5);
     h.data.insert(h.data.end(), payload.begin(), payload.end());
     return h.data;
+}
+
+inline Bytes exss(unsigned channels = 2, unsigned bits = 16, bool with_core = false,
+                  bool sync = true, unsigned duration = 512, bool static_fields = true,
+                  Heights heights = Heights::none, HeightCoding coding = {}) {
+    const auto payload = sync ? xll(channels, bits, heights, coding) : Bytes(16, 0x55);
+    return wrap_xll(payload, channels, bits, with_core, sync, duration, static_fields);
 }
 
 } // namespace dts_fixture
