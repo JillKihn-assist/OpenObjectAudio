@@ -1242,8 +1242,12 @@ class FileConsumerTests(unittest.TestCase):
         subprocess.run([fixture, "native", self.raw], check=True)
         rows = [json.loads(line) for line in self.run_cli("inspect", self.raw).stdout.splitlines()]
         frame, joc, oamd, standalone = (r for r in rows if r["type"] == "frame")
+        has_joc = json.loads(self.run_cli("capabilities").stdout)["features"]["joc"]
         for decoded in (frame, standalone):
-            self.assertTrue(decoded["joc_decoded"])
+            self.assertEqual(decoded["joc_decoded"], has_joc)
+            if not has_joc:
+                self.assertFalse(any(g["kind"] == 0 for g in decoded["gains"]))
+                continue
             clip, = (g for g in decoded["gains"] if g["kind"] == 0)
             self.assertEqual((clip["raw_x"], clip["raw_y"], clip["policy"]), (5, 17, 0))
             self.assertFalse(clip["applied"])
@@ -1256,8 +1260,9 @@ class FileConsumerTests(unittest.TestCase):
         self.assertEqual(frame["inspect_joc_source"], joc_location)
         self.assertEqual(frame["inspect_oamd_source"], oamd_location)
         self.assertEqual(joc["inspect_joc_source"],
-                         {**joc_location, "source_byte_offset": 768, "word_swapped": True, "error_bit": 6013})
-        self.assertIsNotNone(joc["joc_error"])
+                         {**joc_location, "source_byte_offset": 768, "word_swapped": True,
+                          "error_bit": 6013 if has_joc else None})
+        self.assertEqual(joc["joc_error"] is not None, has_joc)
         self.assertIsNone(joc["inspect_oamd_source"])
         self.assertEqual(oamd["inspect_oamd_source"],
                          {**oamd_location, "source_byte_offset": 1536, "error_bit": 5853})
