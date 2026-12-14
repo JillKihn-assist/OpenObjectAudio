@@ -82,6 +82,8 @@ flowchart TD
 
 `OOA_FFMPEG_PREFIX` 选择唯一的产品 FFmpeg 版本和构建。E-AC-3、DTS、IAMF 的 AAC 以及文件解封装按需链接相同的归档。IAMF 的 Opus/AAC 对照测试使用单独的测试配置。固定高度的解码与逆折叠由 OOA 实现，扬声器身份随 PCM 交付。原始 DTS 帧和 XLL 声道组可独立验证。DTS-UHD 点对象分支由 OOA 读取目录、解码 XLL 和匹配逻辑信号，独立于 FFmpeg。两个分支在 `SceneFrame` 层汇合，宿主沿用原有帧引用和渲染接口。
 
+IAMF 和 DTS-UHD 共用 [MP4 索引读取器](../src/container/mp4_index.hpp)，按轨道 ID 解析采样表、媒体时间与分片。IAMF 适配器负责 `iacb` 描述符与预卷组，DTS-UHD 适配器负责 `udts`、同步点和访问单元边界。CLI 通过现有 DTS C 接口逐包解码，DTS-UHD 和 TrueHD 共用编辑区间到 PCM 样本的换算。
+
 `ooa_transport_host` 通过独立的[传输 ABI](TRANSPORT_API.md)交付压缩载波，输入为已划分的访问单元。它与 `libooa` 各自持有句柄，调用方选择解码或原码封装。macOS 的 `ooa_hdmi` 进程只读设备属性，设备框架留在该可执行目标。
 
 ### 3.1 JOC 的首条处理路径

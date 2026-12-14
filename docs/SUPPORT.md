@@ -34,6 +34,7 @@
 | [DTS Core 与 DTS-HD](formats/dts.md) | 分帧、ExSS、XLL 导航。固定 FFmpeg 9.0.2 前缀启用 DCA 后，验证 Core、ES、96/24、HRA、MA、Express 的声道 PCM。文件配置可选取 MKV、MP4、MOV 编码流 | 有损分支与独立 WAV 的 LFE 和环绕差异见格式说明。IMAX 待独立验证。编码流模式保留所有编码样本 |
 | [DTS:X 固定高度](formats/dts.md#固定-714-的数值规则) | 特定 48 kHz、24 位、每 AU 512 样本的 7.1.4 呈现。独立解码四路高度、移除兼容床中的折叠信号。可显式选择 7.1 | 合成母带逐样本对照。冷启动残差需要预卷。通用对象定位、动态轨迹与商业发行覆盖待验 |
 | [DTS-UHD XLL 点对象](formats/dts-uhd-objects.md) | 独立于 FFmpeg。32、44.1、48、64、88.2、96 kHz，单呈现，16/24 位单频带 XLL，类型 6 点声源和[固定点集合的类型 7](formats/dts-uhd-objects.md#单声道多点对象)。逻辑块与波形绑定、跨帧继承、位置与增益更新、扬声器输出或 48 kHz 双耳输出 | 单位球、32 个显式平滑码，按 OOA 场景处理，限自写码流验证。商业编码器互通、完整 Profile 3、DTS-HD 私有动态对象仍待验证 |
+| [DTS-UHD MP4](formats/dts-uhd-objects.md#mp4-和分片-mp4) | 完整 CLI 读取普通或分片 MP4 的单呈现 `dtsy` 点对象，支持 44.1、48、88.2、96 kHz、交织选轨和多段编辑 | 自包含文件、连续媒体时钟、单一配置。`dtsx` 仅报告配置。C 读取器接收解封装后的访问单元 |
 | [DTS-UHD 声道混合](formats/dts-uhd.md)、[AC-4](formats/ac4.md)、[MPEG-H](formats/mpegh.md) | 分别检查带 ACE 的单呈现帧目录、公共 TOC 前缀、MHAS 包头与载荷边界 | 未提供这三条路径的音频解码与对象重构 |
 | [IEC 61937](TRANSPORT_API.md) | C ABI 1.0，AC-3、E-AC-3/JOC、DTS Core、DTS-HD、TrueHD MAT 离线封装与排空 | 原始编码内容随载波保留。实时 MAT 2.0 编码与 HDMI 硬件直通待验 |
 | macOS HDMI / DisplayPort | [`ooa_hdmi --check`](formats/hdmi.md) 核对载波、物理和虚拟格式，区分当前及可用路线 | 候选描述符用于诊断，无法证明接收端已经解码 |

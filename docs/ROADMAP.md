@@ -190,7 +190,7 @@ CLI 子命令按实际实现逐项提供：
 
 | 优先级 | 方向 | 首个交付与验收重点 |
 | --- | --- | --- |
-| P0 | [DTS](formats/dts.md) | 验证 Core、MA、固定四路高度的输出与降级。扩展 ES、96/24、HRA 和 Express 的连续节目、独立参考与随机读取。[UHD XLL 点对象](formats/dts-uhd-objects.md)已有自写信号、逻辑索引、位置和渲染输出对照。已验证逐对象平滑和类型 7 固定多点绑定，后续补独立编码器样本、点数变化、呈现增益与对象组。DTS-HD 私有扩展单独核验。 |
+| P0 | [DTS](formats/dts.md) | 验证 Core、MA、固定四路高度的输出与降级。扩展 ES、96/24、HRA 和 Express 的连续节目、独立参考与随机读取。[UHD XLL 点对象](formats/dts-uhd-objects.md)已有自写信号、逻辑索引、位置和渲染输出对照。已验证逐对象平滑、类型 7 固定多点绑定和普通及分片 MP4 的选轨、编辑与输出。后续补独立编码器样本、分片随机访问、点数变化、呈现增益与对象组。DTS-HD 私有扩展单独核验。 |
 | P0 | [IEC 61937 与设备适配](TRANSPORT_API.md) | 已有压缩流的离线封装、独立 C 接口和 macOS 物理格式查询。独立验收宿主协商、时钟、接收端解码与切换恢复 |
 | P0 | ADM/BW64 | `adm_direct_polar_v1` 提供点对象和 ADM DirectSpeakers 的实际 TrackUID/PCM 绑定、programme、精确块时序、分块与 seek。通过 [C11 宿主接口](HOST_API.md#admbw64-的-c-接口)和实验性 C++ SDK 消费；以独立数值对照、安装迁移和各平台构建结果验收 |
 | P0 | 既有格式和接口 | 新依赖组合下保留 JOC 原生 profile、旧 C ABI 和独立宿主行为 |

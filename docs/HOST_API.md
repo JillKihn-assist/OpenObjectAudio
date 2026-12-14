@@ -48,7 +48,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 5. UHD 对象模式用 `OOA_OBJECT` 和 `OOA_PHYSICAL_LINEAR` 表达阶跃。每 512 个基准时钟周期对应 512 个同频样本或 1,024 个双倍采样率样本。返回的时间均以 PCM 样本计。源信号保留原始幅度，增益存于对象状态，渲染时应用一次。用 `frame_signal`、`frame_element` 和 `frame_update` 查询，身份按逻辑索引保持，允许传输次序改变。类型 7 的多个元素可指向同一个信号，须按元素 ID 跟踪位置和平滑状态。激活源与波形的对应关系详见[对象绑定规则](formats/dts-uhd-objects.md#从码流到场景)。
 6. 渲染时选用 `OOA_SCENE_PROFILE` 并核对 `OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。声道床使用具名扬声器，目标缺少对应角色时返回诊断。对象则按目标布局定位。双耳输出限 48 kHz，需处理滤波延迟与尾音。
 
-文件 CLI 使用 `ooa inspect input.dtsuhd` 或 `ooa render input.dtsuhd --target 7.1.4 --output room.wav`，也可用 `--dts-uhd` 显式选择裸流。Core/HD 的压缩轨检查和未裁剪 PCM 导出见 [码流工具](formats/dts.md)。[独立传输库](TRANSPORT_API.md)另行提供压缩码流封装。
+文件 CLI 使用 `ooa inspect input.dtsuhd` 或 `ooa render input.dtsuhd --target 7.1.4 --output room.wav`，也可用 `--dts-uhd` 显式选择读取器。[普通和分片 MP4](formats/dts-uhd-objects.md#mp4-和分片-mp4) 通过 `ooa tracks film.mp4` 列目录，再用 `--stream N` 选轨。CLI 按 `OOA_ACCESS_UNIT` 送入解封装后的样本并将帧与诊断映射回文件偏移。C 读取器沿用连续的基本流字节位置。Core/HD 的压缩轨检查和未裁剪 PCM 导出见 [码流工具](formats/dts.md)。[独立传输库](TRANSPORT_API.md)另行提供压缩码流封装。
 
 ### 物理点对象增益平滑
 
@@ -271,7 +271,7 @@ CLI 的原生扬声器目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1
 
 双耳渲染按 256 样本分块。CLI 补偿 255 个样本的渲染延迟（`segment.delay_samples` 和 `delay_compensated=true`），WAVE 与同一输入的原生扬声器输出等长。裸流保留解码器的前导和尾部时长，容器取 `codec_valid` 与包裁剪区间的交集。`frame.render` 保留 C 接口返回的帧时钟与有效区间。每块 PCM 的首样本对应源时钟上的 `start_sample - delay_samples`，所以 `written` 可包含上一帧的样本。每次配置结束时，`tail.samples` 记录渲染器实际排空的长度，`tail.written` 只列出补齐导出范围所需的切片。
 
-`ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。目录仅描述文件头信息，`codec_supported` 表示 AC-3/E-AC-3 编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。
+`ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。AC-3/E-AC-3 的 `codec_supported` 表示编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。DTS-UHD 轨会试解首个访问单元，`probe=first_access_unit` 标明结果的范围。
 
 `inspect`、`decode`、`render` 使用 `--stream N` 选择上述索引。只有一条受支持音频流时可省略，多条候选时需明确指定。显式选择不存在的流、非音频流或不支持的编码会报错。语言、标题和 default 标记供选择参考，未指定时沿用唯一候选规则。
 

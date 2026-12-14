@@ -2054,6 +2054,47 @@ class IamfFileTests(unittest.TestCase):
         self.assertEqual((rows[0]["format"], rows[0]["stream"]), ("iamf-mp4", 1))
         self.assertEqual(sum(r["type"] == "unit" for r in rows), 4)
 
+    def test_mp4_iamf_and_dts_uhd_selection(self):
+        if not args.dts_fixture:
+            self.skipTest("DTS-UHD fixture unavailable")
+        from dts_mp4_fixture import mp4 as dts_mp4, track
+
+        def boxes(data):
+            # Both plain fixtures use 32-bit box sizes.
+            while data:
+                size, = struct.unpack_from(">I", data)
+                yield data[:size]
+                data = data[size:]
+
+        source = self.work / "mixed.mp4"
+        subprocess.run([fixture, "iamf-presentations", source, "tracks"], check=True)
+        subprocess.run([args.dts_fixture, self.work], check=True)
+        ftyp, media, movie = boxes(source.read_bytes())
+        header, _, _, *iamf = boxes(movie[8:])
+        # Replace the two leading tracks with DTS-UHD, preserving the IAMF
+        # offsets. Give the second DTS-UHD track a higher decoder profile.
+        dts = track(self.work / "double-rate.dtsuhd")
+        data, offsets = dts_mp4(dts, dts, movie_clock=48000)
+        prefix, extra, movie = boxes(data)
+        _, first, second = boxes(movie[8:])
+        shift = len(ftyp) + len(media) - len(prefix)
+        for entry, positions in zip((first, second), offsets):
+            struct.pack_into(f">{len(positions)}I", entry, entry.index(b"stco") + 12, *(p + shift for p in positions))
+        second[second.index(b"udts") + 4] += 1 << 2  # Six-bit DecoderProfileCode precedes FrameDurationCode.
+        source.write_bytes(ftyp + media + extra + box("moov", header + first + second + b"".join(iamf)))
+
+        rows = self.lines(self.run_cli("tracks", source))
+        self.assertEqual([(r["stream"], r["codec"], r["codec_supported"], r["default"]) for r in rows],
+                         [(0, "dts_uhd", True, False), (1, "dts_uhd", False, False),
+                          (2, "iamf", True, True), (3, "iamf", True, False), (4, "iamf", False, False)])
+        self.assertEqual([r["diagnostic"] and r["diagnostic"]["status"] for r in rows],
+                         [None, "unsupported", None, None, "unsupported"])
+        default = self.lines(self.run_cli("inspect", source))
+        self.assertEqual((default[0]["format"], default[0]["stream"]), ("iamf-mp4", 2))
+        selected = self.lines(self.run_cli("inspect", source, "--stream", 0))
+        self.assertEqual((selected[0]["codec"], selected[0]["stream"], selected[-1]["frames"]), ("dts_uhd", 0, 2))
+        self.run_cli("inspect", source, "--stream", 1, code=1)
+
     def test_mp4_tracks_lists_every_track(self):
         """tracks lists every track by its index in 'moov': the non-IAMF audio and the video track
         (with composition offsets) are not read on the IAMF path, the two IAMF tracks are, the first
@@ -2537,6 +2578,7 @@ if __name__ == "__main__":
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--dts", action="store_true", help="expect DTS decoding and fixed heights in ABI 1.8+")
     parser.add_argument("--dts-uhd", action="store_true", help="expect DTS-UHD XLL objects in ABI 1.8+")
+    parser.add_argument("--dts-fixture", type=Path, help="ooa_dts_host_fixture for mixed IAMF and DTS-UHD tracks")
     parser.add_argument("--iamf-aac", action="store_true")
     parser.add_argument("--adm-fixture", type=Path, help="ooa_adm_c_api_fixture, which writes the ADM test files")
     args = parser.parse_args()

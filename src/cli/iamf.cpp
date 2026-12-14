@@ -578,10 +578,9 @@ const char *media_type(const std::string &handler) {
 }
 } // namespace
 
-void iamf_tracks(const fs::path &input) {
+std::vector<object> iamf_tracks(const fs::path &input) {
     if (is_iamf(input)) {
-        emit(std::cout, iamf_track_row(0, describe(input, 0, "tracks"), true));
-        return;
+        return {iamf_track_row(0, describe(input, 0, "tracks"), true)};
     }
     // Every track of an MP4 file, by its index in 'moov'; --stream selects the IAMF ones.
     std::ifstream file(input, std::ios::binary);
@@ -592,6 +591,7 @@ void iamf_tracks(const fs::path &input) {
                          {"status", name(mp4.status)}, {"byte_offset", mp4.error_offset}, {"message", mp4.message}});
         throw std::runtime_error("IAMF in MP4: " + mp4.message);
     }
+    std::vector<object> rows;
     for (const auto &summary : mp4.all_tracks) {
         const auto track = std::ranges::find(mp4.tracks, summary.index, &IamfMp4Track::index);
         const bool selected = !mp4.tracks.empty() && mp4.tracks.front().index == summary.index;
@@ -625,8 +625,9 @@ void iamf_tracks(const fs::path &input) {
                    {"diagnostic", std::move(diagnostic)}};
         }
         row["track_id"] = summary.track_id;
-        emit(std::cout, row);
+        rows.push_back(std::move(row));
     }
+    return rows;
 }
 
 void iamf_presentations(const IamfRequest &request) {

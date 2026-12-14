@@ -53,7 +53,7 @@ void usage() {
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render INPUT.dtsuhd [--dts-uhd] --target LAYOUT [--binaural-filters NAME] "
                  "--output FILE.wav [--overwrite]\n"
-                 "Use --dts-uhd for raw DTS-UHD XLL point objects. A .dtsuhd suffix or UHD sync word also selects this reader.\n"
+                 "Use --stream N for DTS-UHD in MP4. Raw XLL objects use .dtsuhd, a UHD sync word or --dts-uhd.\n"
                  "ooa decode INPUT [--stream N] [--programme N] (--base | --scene) --output FILE.wav [--overwrite]\n"
                  "ooa inspect ADM.wav [--programme APR_ID] [--complementary AO_ID]... [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render ADM.wav [--programme APR_ID] [--complementary AO_ID]... --target LAYOUT --output FILE.wav "
@@ -97,7 +97,7 @@ Options parse(int argc, char **argv) {
         flags.add_options()("stream", po::value<int>(), "zero-based container stream index");
     if (inspect || render)
         flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id")(
-            "dts-uhd", po::bool_switch(&o.dts_uhd), "read raw DTS-UHD XLL point objects");
+            "dts-uhd", po::bool_switch(&o.dts_uhd), "read DTS-UHD XLL point objects");
     if (consume) {
         flags.add_options()("segment", po::value<int>(), "zero-based TrueHD clock segment in MKV");
         flags.add_options()("programme", po::value<std::string>(),
@@ -165,7 +165,8 @@ void eac3_programme(Options &o) {
         throw po::error("--programme must be an integer from 0 to 7");
     o.programme = static_cast<uint32_t>(id);
 }
-void tracks(const fs::path &path, const ooa_api_v1& api) {
+std::vector<object> tracks(const fs::path &path, const ooa_api_v1& api) {
+    std::vector<object> rows;
     const auto input = open_input(path);
     for (unsigned i = 0; i < input->nb_streams; ++i) {
         const auto &stream = *input->streams[i];
@@ -185,7 +186,7 @@ void tracks(const fs::path &path, const ooa_api_v1& api) {
             }
             return value(text);
         };
-        emit(std::cout, {{"type", "track"},
+        rows.push_back({{"type", "track"},
                          {"stream", stream.index},
                          {"media_type", media_type ? value(media_type) : value(nullptr)},
                          {"codec", codec.codec_id == AV_CODEC_ID_NONE
@@ -199,6 +200,7 @@ void tracks(const fs::path &path, const ooa_api_v1& api) {
                          {"language", metadata("language")},
                          {"default", bool(stream.disposition & AV_DISPOSITION_DEFAULT)}});
     }
+    return rows;
 }
 const char *framing_error_name(ooa::Eac3Error error) {
     static constexpr const char *names[] = {"none",
@@ -397,12 +399,10 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
 ooa_time media_time(int64_t ticks, AVRational tb) {
     return {ticks, {tb.num, tb.den}, ticks != AV_NOPTS_VALUE, 0};
 }
-struct Interval {
-    int64_t begin, end;
-};
 // Cuts stay on the source clock through decoder delay and output frame splitting.
 class ContainerCuts {
   public:
+    void set(std::vector<Window> spans) { spans_ = std::move(spans); }
     int64_t add(const InputFile &input, const AVPacket &packet, const PacketSamples &samples,
                 uint64_t &leading, uint64_t &trailing) {
         const auto sample_count = samples.count;
@@ -452,7 +452,7 @@ class ContainerCuts {
     }
 
   private:
-    std::vector<Interval> spans_;
+    std::vector<Window> spans_;
     int64_t next_{};
     uint64_t remaining_skip_{};
 };
@@ -473,15 +473,27 @@ class Consumer {
         }
     }
 
-    void run_dts_uhd() {
-        read_dts_uhd(api_, options_.input, epoch_, [&](const ooa_frame *frame, const ooa_frame_info &info, object row) {
+    void run_dts_uhd(const DtsTrack *track, uint32_t movie_clock) {
+        if (track) {
+            cuts_.set(dts_windows(*track, movie_clock));
+            packets_ = track->samples.size();
+        }
+        read_dts_uhd(api_, options_.input, epoch_, track, [&](const ooa_frame *frame, const ooa_frame_info &info, object row) {
             if (!frames_) {
-                emit(*report_, {{"type", "input"}, {"codec", "dts_uhd"}, {"stream", 0},
-                                {"byte_coordinates", "file"}, {"sample_rate", info.sample_rate},
-                                {"time_base", json::array{1, info.sample_rate}}, {"export_extent", "decoded_samples"}});
+                object header{{"type", "input"}, {"codec", "dts_uhd"}, {"stream", track ? track->index : 0},
+                              {"byte_coordinates", "file"}, {"sample_rate", info.sample_rate},
+                              {"time_base", json::array{1, track ? track->timescale : info.sample_rate}},
+                              {"export_extent", track && !track->edits.empty() ? "movie_edits" : "decoded_samples"}};
+                if (track) {
+                    header["format"] = "dts-uhd-mp4";
+                    header["track_id"] = track->track_id;
+                    header["decoder_profile"] = track->entries.front().profile;
+                    header["fragmented"] = track->fragmented;
+                }
+                emit(*report_, std::move(header));
                 if (render_) configure_renderer(info.profile, info.sample_rate);
             }
-            output(frame, info, std::move(row), {}, true);
+            output(frame, info, std::move(row), {}, !track);
         });
         finish();
     }
@@ -530,7 +542,7 @@ class Consumer {
         if (frames_ == 0) throw std::runtime_error("input produced no frames");
         emit(*report_, {{"type", "end"},
                         {"frames", frames_},
-                        {"packets", options_.dts_uhd ? value(nullptr) : value(packets_)},
+                        {"packets", options_.dts_uhd && !packets_ ? value(nullptr) : value(packets_)},
                         {"segments", segments_},
                         {"exported_samples", exported_}});
         if (outputs_) {
@@ -554,7 +566,7 @@ class Consumer {
     json::array speakers_;
     std::vector<uint32_t> roles_;
     std::vector<std::vector<float>> rendered_;
-    std::deque<Interval> pending_;
+    std::deque<Window> pending_;
 
     fs::path stage(const fs::path &path) {
         if (fs::exists(path) && fs::equivalent(path, options_.input))
@@ -835,6 +847,8 @@ bool is_iamf_mp4(const fs::path &path) {
 #endif
 }
 int run_iamf(const Options &options) {
+    if (options.segment) throw po::error("--segment applies to Matroska TrueHD tracks");
+    if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
     if (options.programme_text) throw po::error("--programme selects an E-AC-3 programme; use --presentation for IAMF");
     if (options.command == "decode") throw po::error("decode applies to E-AC-3; render or inspect an IAMF file");
     if (options.base || options.native_profile) throw po::error("--base and --native-profile apply to E-AC-3 input");
@@ -847,7 +861,7 @@ int run_iamf(const Options &options) {
     const IamfRequest request{options.command, options.input,         options.output, options.target,
                               options.presentation, options.stream, options.overwrite, options.binaural_filters};
     if (options.command == "tracks")
-        iamf_tracks(options.input);
+        for (auto &row : iamf_tracks(options.input)) emit(std::cout, std::move(row));
     else if (options.command == "programmes")
         iamf_presentations(request);
     else
@@ -867,12 +881,13 @@ bool supports(const ooa_api_v1 &api, uint32_t feature, uint32_t required_flags) 
     require(status, "query_capability");
     return info.supported;
 }
-int run_dts_uhd(const ooa_api_v1 &api, Options &options) {
+int run_dts_uhd(const ooa_api_v1 &api, Options &options, const DtsMovie *movie = nullptr) {
+    if (movie && !movie->message.empty()) throw std::runtime_error(movie->message);
     if (options.command != "inspect" && options.command != "render")
-        throw po::error("use inspect or render for raw DTS-UHD point objects");
-    if (options.stream.value_or(0) || options.programme_text || options.presentation || options.segment ||
+        throw po::error("use inspect or render for DTS-UHD point objects");
+    if ((!movie && options.stream.value_or(0)) || options.programme_text || options.presentation || options.segment ||
         !options.complementary.empty())
-        throw po::error("raw DTS-UHD uses stream 0 with a single presentation");
+        throw po::error("DTS-UHD selects a single presentation by --stream (0 for raw input)");
     if (options.base || options.native_profile || options.assume_au_offset)
         throw po::error("DTS-UHD point objects use the scene renderer without native OAMD options");
     if (api.written_size < offsetof(ooa_api_v1, dts_frame_info) + sizeof(api.dts_frame_info))
@@ -888,9 +903,54 @@ int run_dts_uhd(const ooa_api_v1 &api, Options &options) {
         if (options.binaural_filters.empty()) options.binaural_filters = "oar-ambient";
     }
     options.dts_uhd = true;
-    Consumer(api, options).run_dts_uhd();
+    const auto *track = movie ? &dts_track(*movie, options.stream) : nullptr;
+    Consumer(api, options).run_dts_uhd(track, movie ? movie->movie_timescale : 0);
     return 0;
 }
+// Both native readers use the order of tracks in moov. Reuse the entry
+// directory for dispatch before asking any decoder to open the selected track.
+std::optional<int> dispatch_native(const ooa_api_v1 &api, Options &options) {
+    if (is_dts_uhd(options.input)) return run_dts_uhd(api, options);
+    if (!options.dts_uhd && is_iamf(options.input)) return run_iamf(options);
+    const auto movie = dts_movie(options.input);
+    if (options.dts_uhd) return run_dts_uhd(api, options, movie.uhd_entry_seen ? &movie : nullptr);
+    if (movie.all_tracks.empty()) {
+        if (movie.uhd_entry_seen) throw std::runtime_error(movie.message);
+        if (is_iamf_mp4(options.input)) return run_iamf(options);
+        return {};
+    }
+    const auto contains = [&](std::string_view entry) {
+        return std::ranges::any_of(movie.all_tracks, [&](const auto &t) {
+            return std::ranges::find(t.sample_entries, entry) != t.sample_entries.end();
+        });
+    };
+    if (options.stream && *options.stream < movie.all_tracks.size() && movie.all_tracks[*options.stream].uhd)
+        return run_dts_uhd(api, options, &movie);
+#ifdef OOA_CLI_IAMF
+    if (contains("iamf")) {
+        if (movie.uhd_entry_seen && options.command == "tracks") {
+            dts_tracks(api, options.input, movie, iamf_tracks(options.input));
+            return 0;
+        }
+        return run_iamf(options);
+    }
+#endif
+    if (!movie.uhd_entry_seen || options.stream) return {};
+    if (options.command == "tracks") {
+        std::vector<object> other;
+        // Some sample entries cannot be opened by libavformat. In that case
+        // the native index still identifies each track in moov order.
+        try {
+            other = tracks(options.input, api);
+        } catch (const std::runtime_error &) {
+        }
+        dts_tracks(api, options.input, movie, other);
+        return 0;
+    }
+    if (contains("ac-3") || contains("ec-3") || contains("mlpa")) return {};
+    return run_dts_uhd(api, options, &movie);
+}
+
 int run_truehd(const ooa_api_v1& api, const Options& options, TruehdSource source) {
     if (options.programme_text || options.presentation || !options.complementary.empty())
         throw po::error("TrueHD selects a track with --stream");
@@ -948,15 +1008,8 @@ int main(int argc, char **argv) {
     try {
         auto options = parse(argc, argv);
         const auto api = load_api();
-        if (options.dts_uhd || (!options.input.empty() && is_dts_uhd(options.input))) return run_dts_uhd(api, options);
         if (!options.input.empty()) {
-            // IAMF has its own MP4 reader, including sample entries that
-            // libavformat cannot parse. Dispatch it before opening the demuxer.
-            if (is_iamf(options.input) || is_iamf_mp4(options.input)) {
-                if (options.segment) throw po::error("--segment applies to Matroska TrueHD tracks");
-                if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
-                return run_iamf(options);
-            }
+            if (auto result = dispatch_native(api, options)) return *result;
             const auto source = truehd_source(options.input, options.stream, options.command == "tracks",
                                               supports(api, OOA_CAP_TRUEHD_DECODE));
             if (options.segment && source != TruehdSource::container)
@@ -971,7 +1024,7 @@ int main(int argc, char **argv) {
         if (options.target == "binaural" && options.base)
             throw po::error("E-AC-3 binaural rendering requires a JOC scene; omit --base");
         if (options.command == "tracks") {
-            tracks(options.input, api);
+            for (auto &row : tracks(options.input, api)) emit(std::cout, std::move(row));
             return 0;
         }
         if (options.command == "programmes") {

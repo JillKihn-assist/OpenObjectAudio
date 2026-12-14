@@ -26,6 +26,8 @@ int main(int argc, char** argv) {
         file.close();
     };
     write("objects.dtsuhd", dts_uhd_fixture::frame(1024), 2);
+    write("objects-44100.dtsuhd", dts_uhd_fixture::frame(1024, true, {1, 0, 6}), 2);
+    write("objects-88200.dtsuhd", dts_uhd_fixture::frame(1024, true, {1, 1, 7}), 2);
     write("double-rate.dtsuhd", dts_uhd_fixture::frame(1024, true, {2, 1, 13}), 2);
     write("heights.dtsuhd", dts_uhd_fixture::frame(1024, true), 1);
     const auto update = dts_uhd_fixture::surround_update();

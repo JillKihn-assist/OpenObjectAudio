@@ -15,6 +15,23 @@ ooa render input.dtsuhd --target binaural --output headphones.wav
 
 `ooa_streams` 输出的 `signals` 是各源的身份与原始峰值，`objects` 给出对应信号及各次更新的绝对样本、物理坐标和线性增益。坐标为右、前、上三个正轴。编码时间码另列为 `time_code`。完整 CLI 通过 [C ABI 1.8](../HOST_API.md#dts-的-c-接口)读取场景，扬声器渲染要求 libear，双耳限 48 kHz，另须相应的 OAR 组件。用 `ooa capabilities` 检查实际构建。
 
+## MP4 和分片 MP4
+
+```sh
+ooa tracks film.mp4
+ooa inspect film.mp4 --stream 1
+ooa render film.mp4 --stream 1 --target 7.1.4 --output room.wav
+```
+
+`stream` 从 0 开始，取所有 `trak` 在 `moov` 中的顺序。上例选择第二轨。存在多条可读的 DTS-UHD 轨时要指定索引。与 IAMF 混合时默认沿用 IAMF 的选择规则，与 AC-3、E-AC-3 或 TrueHD 混合时可用 `--stream` 选中 DTS-UHD 轨。
+
+[ETSI TS 103 491 附录 B](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=251) 定义了样本条目和同步规则。当前文件读取器支持自包含的 `dtsy` 音轨，含一个 `udts` 配置、一个主流和一个呈现，`RepresentationType=6`。单个文件须包含初始化段和所需的媒体数据。配置中的 `decoder_profile=3` 表示容器声明，帧的 `dts_profile=9` 表示 C API 的 `OOA_DTS_UHD_XLL`。
+
+- `tracks` 分开列出声明的采样率、波形数和 MP4 样本数。候选轨经首个访问单元的解码和对象绑定后，报告 `codec_supported=true` 和 `probe=first_access_unit`。完整性检查需执行 `inspect`。Profile 2 的 `dtsx` 可显示配置，ACE 音频解码仍待实现。
+- 每个 MP4 样本对应一个完整访问单元。读取器检查样本在 `mdat` 内的范围、时长、同步标记和实际帧数据。每个轨道分片在各个 `mdat` 中使用的首帧都须同步。分片之间保留对象平滑历史。`source_byte` 和错误诊断中的 `byte` 使用文件字节位置。
+- `decode_time` 采用 `time_base` 的媒体刻度，`start_sample` 与对象更新采用 PCM 样本。媒体时钟须为 44.1 或 48 kHz 基准时钟的整数倍。PCM 采样率可以是基准值或两倍。例如，48 kHz 基准上 1,024 个周期的 96 kHz 音频产生 2,048 帧 PCM。
+- 当前媒体时间轴从零开始且连续。支持按时间顺序排列、互不重叠的等速媒体编辑。渲染保留预测和平滑所需的前序帧，补偿双耳延迟后按半开区间导出。空白插入、倒序、重复片段、外部媒体引用、分离的网络分片和多流组合留待后续支持。
+
 ## 从码流到场景
 
 1. [`DtsUhdDirectoryProbe`](../../include/ooa/dts_uhd_directory.hpp) 逐帧确定各块边界，验证 FTOC 和显式携带的元数据 CRC。目录中的字节区间借用输入缓冲。取得 `frame_ready` 后，向 [`DtsUhdSceneDecoder::decode`](../../include/ooa/dts_uhd_scene.hpp) 传入该目录、时间轴编号和帧起始样本。
@@ -66,6 +83,7 @@ ooa render input.dtsuhd --target binaural --output headphones.wav
 
 ## 验证范围
 
+- [MP4 文件测试](../../tests/dts_mp4_cli.py) 对比普通与分片文件和对应裸流的渲染结果，覆盖 44.1、48、88.2、96 kHz、交织选轨、分片同步、跨时钟编辑、双耳尾音与中途失败时的文件保留。样本来自自写码流，商业编码器互通需要独立验证。
 - [元数据测试](../../tests/dts_uhd_objects_tests.cpp) 覆盖同一对象的多个源、逆序更新、静态继承、动态再登记、增益与角度量化、扩展字段跳过及残缺输入。
 - [合成码流](../../tests/fixtures/dts_uhd_object_stream.hpp) 将两条不同的双极性信号编码进逻辑块 3。对象 7 指向声道 1，对象 11 指向声道 0。[集成测试](../../tests/dts_uhd_integration_tests.cpp) 对照六种采样率的逐样本 PCM、对象身份、增益、帧内换位和跨帧移动，另核对 96 kHz、8,192 样本帧的最后一次更新。[文件工具测试](../../tests/dts_cli.py) 在完整构建中检查九种扬声器布局的前方声像，在 5.1 检查移向环绕，在 5.1.2 和 7.1.2 检查移向顶侧。双耳测试把同一组参考波形写入 ADM，使用相同的虚拟扬声器与两种 OAR 滤波器，补偿 255 样本延迟后比较 PCM。
 - 类型 6 的波形数量按表 7-22 读取，编码值加一，表 7-32 按该数量提取逐源位置。[§7.8.11.17](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=104) 的字段出现条件与表 7-22 有出入。单波形和多波形均按两张语法表制样验证。

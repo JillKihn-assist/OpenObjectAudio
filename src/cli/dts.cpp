@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "dts.hpp"
+#include <algorithm>
 #include <array>
+#include <climits>
 #include <fstream>
 #include <iostream>
 
@@ -14,6 +16,110 @@ bool is_dts_uhd(const fs::path &path) {
     std::array<uint8_t, 4> head;
     return file.read(reinterpret_cast<char *>(head.data()), head.size()) &&
            head == std::array<uint8_t, 4>{0x40, 0x41, 0x1b, 0xf2};
+}
+
+DtsMovie dts_movie(const fs::path &path) {
+#ifdef OOA_CLI_DTS
+    if (!fs::is_regular_file(path)) return {};
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const auto size = file.tellg();
+    if (size < 8) return {};
+    return ooa::dts::read_uhd_mp4(size, [&](uint64_t offset, std::span<uint8_t> bytes) {
+        file.seekg(static_cast<std::streamoff>(offset));
+        return bool(file.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size())));
+    });
+#else
+    (void)path;
+    return {};
+#endif
+}
+
+void dts_tracks(const ooa_api_v1 &api, const fs::path &path, const DtsMovie &movie,
+                const std::vector<json::object> &other_tracks) {
+    const bool has_metadata = other_tracks.size() == movie.all_tracks.size();
+    for (const auto &summary : movie.all_tracks) {
+        if (!summary.uhd && has_metadata) {
+            emit(std::cout, other_tracks[summary.index]);
+            continue;
+        }
+        json::object row{{"type", "track"}, {"stream", summary.index}, {"track_id", summary.track_id},
+                         {"media_type", summary.handler == "soun" ? "audio" : summary.handler},
+                         {"codec", summary.uhd ? "dts_uhd" : summary.sample_entries.empty() ? "" : summary.sample_entries[0]},
+                         {"sample_rate", nullptr}, {"channels", nullptr}, {"codec_supported", false},
+                         {"title", nullptr}, {"language", nullptr}, {"default", false}, {"diagnostic", nullptr}};
+        if (summary.uhd) {
+            row["sample_entry"] = summary.sample_entries.front();
+            if (summary.profile) {
+                row["sample_rate"] = summary.sample_rate;
+                row["waveforms"] = summary.waveforms;
+                row["decoder_profile"] = summary.profile;
+            }
+            if (has_metadata) {
+                const auto &metadata = other_tracks[summary.index];
+                for (const auto *field : {"title", "language", "default"}) row[field] = metadata.at(field);
+            }
+            const auto it = std::ranges::find(movie.tracks, summary.index, &DtsTrack::index);
+            if (it != movie.tracks.end()) {
+                row["time_base"] = json::array{1, it->timescale};
+                row["samples"] = it->samples.size();
+                row["fragmented"] = it->fragmented;
+                if (supports(api, OOA_CAP_DTS_UHD_OBJECTS) && !it->samples.empty()) {
+                    try {
+                        dts_windows(*it, movie.movie_timescale);
+                        read_dts_uhd(api, path, 1, &*it, {});
+                        row["codec_supported"] = true;
+                        row["probe"] = "first_access_unit";
+                    } catch (const std::runtime_error &error) {
+                        row["diagnostic"] = json::object{{"byte", it->samples.front().offset}, {"message", error.what()}};
+                    }
+                }
+            } else {
+                row["diagnostic"] = json::object{
+                    {"status", summary.status == ooa::dts::Mp4Result::Status::unsupported ? "unsupported" : "invalid_data"},
+                    {"byte", summary.error_offset}, {"message", summary.message}};
+            }
+        }
+        emit(std::cout, std::move(row));
+    }
+}
+
+const DtsTrack &dts_track(const DtsMovie &movie, std::optional<unsigned> stream) {
+    if (!stream && movie.tracks.size() == 1) return movie.tracks.front();
+    if (!stream && movie.tracks.size() > 1) throw std::runtime_error("select a DTS-UHD track with --stream");
+    if (stream) {
+        const auto it = std::ranges::find(movie.tracks, *stream, &DtsTrack::index);
+        if (it != movie.tracks.end()) return *it;
+    }
+    for (const auto &t : movie.all_tracks)
+        if (t.uhd && (!stream || *stream == t.index))
+            throw std::runtime_error(t.message + " at byte " + std::to_string(t.error_offset));
+    throw std::runtime_error("no DTS-UHD track at the requested stream index");
+}
+
+std::vector<Window> dts_windows(const DtsTrack &track, uint32_t movie_clock) {
+    const auto &config = track.entries.front();
+    const auto ticks = config.frame_ticks * (track.timescale / config.clock_rate);
+    const auto total_ticks = uint64_t{ticks} * track.samples.size();
+    const auto sample_count = uint64_t{config.frame_ticks} * (config.sample_rate / config.clock_rate);
+    if (track.edits.empty()) return {{0, static_cast<int64_t>(track.samples.size() * sample_count)}};
+    if (track.timescale > INT_MAX) throw std::runtime_error("DTS-UHD media clock exceeds edit precision");
+    std::vector<Window> windows;
+    uint64_t earliest = 0;
+    for (const auto &edit : track.edits) {
+        if (edit.media_time < 0 || !edit.segment_duration || edit.segment_duration > INT64_MAX)
+            throw std::runtime_error("expected a positive-duration DTS-UHD media edit");
+        const auto start = static_cast<uint64_t>(edit.media_time);
+        const auto length = av_rescale_rnd(static_cast<int64_t>(edit.segment_duration), track.timescale,
+                                            movie_clock, AV_ROUND_UP);
+        if (length < 0 || start < earliest || start > total_ticks || uint64_t(length) > total_ticks - start)
+            throw std::runtime_error("DTS-UHD edits must be ordered, disjoint and within the track");
+        earliest = start + length;
+        const auto cut = edit_window(start, edit.segment_duration, {1, static_cast<int>(track.timescale)},
+                                     movie_clock, {1, static_cast<int>(config.sample_rate)});
+        if (cut.begin < cut.end) windows.push_back(cut);
+    }
+    if (windows.empty()) throw std::runtime_error("DTS-UHD edits select no PCM samples");
+    return windows;
 }
 
 namespace {
@@ -48,21 +154,33 @@ json::object object_frame(const ooa_api_v1 &api, const ooa_frame *frame, const o
 }
 } // namespace
 
-void read_dts_uhd(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch,
+void read_dts_uhd(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, const DtsTrack *track,
                   const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume) {
     std::ifstream file(path, std::ios::binary);
     if (!file) throw std::runtime_error("cannot open DTS-UHD input: " + path.string());
     auto config = sized<ooa_dts_config>();
     config.epoch = epoch;
-    config.input_mode = OOA_BYTE_STREAM;
+    config.input_mode = track ? OOA_ACCESS_UNIT : OOA_BYTE_STREAM;
     config.presentation = OOA_DTS_UHD_OBJECTS;
     ooa_dts_reader *handle{};
     require(api.dts_create(&config, &handle), "dts_create");
     std::unique_ptr<ooa_dts_reader, decltype(api.dts_destroy)> reader(handle, api.dts_destroy);
-    std::array<uint8_t, 32768> buffer;
+    std::vector<uint8_t> buffer(track ? track->entries.front().max_payload : 32768);
+    size_t packet = 0;
+    uint64_t elementary = 0;
     std::span<const uint8_t> remaining;
     for (;;) {
-        if (remaining.empty() && !file.eof()) {
+        const auto *sample = track && packet < track->samples.size() ? &track->samples[packet] : nullptr;
+        if (sample) {
+            if (!packet || sample->offset != track->samples[packet - 1].offset + track->samples[packet - 1].size)
+                file.seekg(static_cast<std::streamoff>(sample->offset));
+            if (!file.read(reinterpret_cast<char *>(buffer.data()), sample->size))
+                throw std::runtime_error("short DTS-UHD MP4 sample");
+            remaining = std::span(buffer).first(sample->size);
+            const bool sync = remaining[0] == 0x40 && remaining[1] == 0x41 && remaining[2] == 0x1b && remaining[3] == 0xf2;
+            if (sample->sync != sync)
+                throw std::runtime_error("DTS-UHD sync flag mismatch at byte " + std::to_string(sample->offset));
+        } else if (!track && remaining.empty() && !file.eof()) {
             file.read(reinterpret_cast<char *>(buffer.data()), buffer.size());
             if (file.bad() || (file.fail() && !file.eof())) throw std::runtime_error("DTS-UHD input read failed");
             remaining = std::span(buffer).first(static_cast<size_t>(file.gcount()));
@@ -77,6 +195,9 @@ void read_dts_uhd(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch,
         if (status != OOA_OK && status != OOA_NEED_INPUT) {
             auto d = sized<ooa_diagnostic>();
             if (api.dts_diagnostic(handle, &d) == OOA_OK) {
+                if (sample && d.byte_known)
+                    d.source_byte_offset = sample->offset + (d.source_byte_offset - elementary);
+                if (!consume && d.message) throw std::runtime_error(d.message);
                 auto row = diagnostic(d);
                 row["operation"] = finish ? "dts_finish" : "dts_push";
                 emit(std::cerr, std::move(row));
@@ -88,7 +209,22 @@ void read_dts_uhd(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch,
         std::unique_ptr<ooa_frame, decltype(api.frame_release)> frame(raw, api.frame_release);
         auto info = sized<ooa_frame_info>();
         require(api.frame_info(frame.get(), &info), "frame_info");
-        consume(frame.get(), info, object_frame(api, frame.get(), info));
+        if (sample) {
+            const auto &entry = track->entries.front();
+            if (info.sample_rate != entry.sample_rate || info.signal_count != entry.waveforms ||
+                info.sample_count != entry.frame_ticks * (entry.sample_rate / entry.clock_rate))
+                throw std::runtime_error("DTS-UHD access unit disagrees with udts at byte " + std::to_string(sample->offset));
+            info.source_byte_offset = sample->offset;
+            elementary += used;
+            ++packet;
+        }
+        if (!consume) return;
+        auto row = object_frame(api, frame.get(), info);
+        if (sample) {
+            row["decode_time"] = sample->decode_time;
+            row["sync"] = sample->sync;
+        }
+        consume(frame.get(), info, std::move(row));
     }
 }
 } // namespace cli
