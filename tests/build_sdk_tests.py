@@ -454,13 +454,13 @@ class BuildCommandTests(unittest.TestCase):
                 report = self.report()
                 self.assertEqual((report["status"], report["components"][0]["reused"]), ("ok", run == 1))
                 self.assertEqual(report["build_tree"], "fresh" if run == 0 else "reused")
-                self.assertEqual(report["installed_consumers"], ["tests/installed"])
+                self.assertEqual(report["installed_consumers"], ["tests/installed", "tests/abi/1.4/clients"])
                 self.assertEqual((self.sdks / "full-release" / "lib" / "ooa.txt").read_text(), "sdk")
         self.assertEqual(sorted(p.name for p in self.sdks.iterdir()), ["full-release"])
 
     def test_each_configuration_builds_its_components_and_declares_its_capabilities(self):
-        # The read configuration builds libear only as a dependency of adm and
-        # configures libooa without it; no renderer is passed on.
+        # The read configurations build libear only as a dependency of adm and
+        # configure libooa without it; no renderer is passed on.
         def component(name, cmake, depends=()):
             return build_sdk.Component(name, ["alpha"], ["step.py", "recipe.txt"],
                                        [["{python}", "step.py", "{prefix}", "{alpha}", str(self.base / "runs")]],
@@ -468,9 +468,10 @@ class BuildCommandTests(unittest.TestCase):
         every = [component("kissfft", "OOA_KISSFFT_PREFIX"), component("libear", "OOA_LIBEAR_PREFIX"),
                  component("adm", "OOA_ADM_PREFIX", ["libear"]), component("oar", "OOA_OAR_PREFIX")]
         expected = {"core": ([], "none"), "read": (["kissfft", "libear", "adm"], "decode;joc;adm_read"),
+                    "adm-read": (["libear", "adm"], "adm_read"),
                     "full": (["kissfft", "libear", "adm", "oar"],
                              "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read;scene_binaural")}
-        passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX"},
+        passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX"}, "adm-read": {"OOA_ADM_PREFIX"},
                   "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX", "OOA_OAR_PREFIX"}}
         with mock.patch.object(build_sdk, "components", lambda: every):
             for config, (names, features) in expected.items():
@@ -482,9 +483,9 @@ class BuildCommandTests(unittest.TestCase):
                     values = dict(arg[2:].split("=", 1) for arg in configure if arg.startswith("-DOOA_"))
                     self.assertEqual({k for k in ("OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX",
                                                   "OOA_OAR_PREFIX") if values[k]}, passed[config])
-                    consumer = next(c for c in self.commands
-                                    if c[:3] == ["cmake", "-S", str(self.repo / "tests/installed")])
-                    self.assertIn(f"-DOOA_EXPECTED_FEATURES={features}", consumer)
+                    for source in ("tests/installed", "tests/abi/1.4/clients"):
+                        consumer = next(c for c in self.commands if c[:3] == ["cmake", "-S", str(self.repo / source)])
+                        self.assertIn(f"-DOOA_EXPECTED_FEATURES={features}", consumer)
 
     def assert_c_scratch_cleaned(self):
         self.assertEqual(self.c_ctest_runs, 1)
@@ -495,7 +496,7 @@ class BuildCommandTests(unittest.TestCase):
     def check_installed_c_consumer_runs_when_build_tests_are_skipped(self, fixture_format):
         self.c_fixture_format = fixture_format
         self.assertEqual(self.build(skip_tests=True), 0)
-        self.assertEqual(self.report()["installed_consumers"], ["tests/installed", f"tests/installed_{fixture_format}_c"])
+        self.assertEqual(self.report()["installed_consumers"], ["tests/installed", "tests/abi/1.4/clients", f"tests/installed_{fixture_format}_c"])
         self.assertEqual(self.report()["tests"], "skipped")
         self.assert_c_scratch_cleaned()
 
@@ -538,10 +539,11 @@ target_compile_definitions(other PRIVATE SDK_ID=42)
 install(TARGETS ooa EXPORT sdk LIBRARY DESTINATION lib/custom)
 install(EXPORT sdk FILE OpenObjectAudioConfig.cmake DESTINATION lib/custom/cmake/OpenObjectAudio)
 """)
-        consumer = self.repo / "tests/installed"
-        consumer.mkdir(parents=True)
-        (consumer / "main.c").write_text("int sdk_id(void);\nint main(void) { return sdk_id(); }\n")
-        (consumer / "CMakeLists.txt").write_text("""
+        # Both consumers of the core SDK: the current one and the frozen ABI 1.4 hosts.
+        for consumer in (self.repo / "tests/installed", self.repo / "tests/abi/1.4/clients"):
+            consumer.mkdir(parents=True)
+            (consumer / "main.c").write_text("int sdk_id(void);\nint main(void) { return sdk_id(); }\n")
+            (consumer / "CMakeLists.txt").write_text("""
 cmake_minimum_required(VERSION 3.20)
 project(consumer C)
 find_package(OpenObjectAudio CONFIG REQUIRED)
@@ -567,7 +569,7 @@ add_test(NAME loaded_sdk COMMAND consumer)
 
         with mock.patch.dict(os.environ, {variable: str(shadow)}), mock.patch.object(build_sdk, "run", run):
             self.assertEqual(self.build("core", skip_tests=True), 0)
-        self.assertEqual(controls, [42])
+        self.assertEqual(controls, [42, 42])
 
     def test_relocated_sdk_wins_over_same_version_package_root(self):
         self.c_fixture_format = "iamf"
@@ -779,7 +781,7 @@ add_test(NAME loaded_sdk COMMAND consumer)
         # A core build reports no components, so pruning against it keeps no prefix.
         self.assertEqual(self.build("core"), 0)
         self.assertEqual(self.report("core")["components"], [])
-        self.assertEqual(self.report("core")["installed_consumers"], ["tests/installed"])
+        self.assertEqual(self.report("core")["installed_consumers"], ["tests/installed", "tests/abi/1.4/clients"])
         self.assertEqual(self.prune(self.trees / "core-release" / "ooa-sdk-build.json"), 0)
         self.assertFalse(current.exists())
         self.assertTrue(all(path.is_file() for path in foreign))

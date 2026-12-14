@@ -25,6 +25,8 @@ CASES = [
     ("test_000818.iamf", "test_000818_s.mp4", 42, "5.1.4"),
     ("test_000020.iamf", "test_000020_s.mp4", 42, "2.0"),
     ("test_000023.iamf", "test_000023_f.mp4", 42, "2.0"),
+    ("test_000076.iamf", "test_000076_s.mp4", 42, "2.0"),
+    ("test_000076.iamf", "test_000076_f.mp4", 42, "2.0"),
     ("test_000212.iamf", "test_000212_s.mp4", 42, "2.0"),
 ]
 TIMELINE = ("unit", "start_sample", "sample_count", "codec_valid", "written")

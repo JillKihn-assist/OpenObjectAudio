@@ -62,7 +62,7 @@ class HeadPoseStruct(C.Structure):
                 ("z", F64)]
 
 
-def add_head_pose(library, handle, sample: int, pose: Sequence[float]) -> None:
+def add_head_pose(renderer, sample: int, pose: Sequence[float]) -> None:
     if not isinstance(sample, int) or isinstance(sample, bool):
         raise TypeError("sample must be an integer")
     if not -(1 << 63) <= sample < (1 << 63):
@@ -70,7 +70,7 @@ def add_head_pose(library, handle, sample: int, pose: Sequence[float]) -> None:
     value = sized(HeadPoseStruct)
     value.sample = sample
     value.w, value.x, value.y, value.z = pose
-    status = _call(library, "renderer_add_head_pose", handle, C.addressof(value))
+    status = _call(renderer.library, "renderer_add_head_pose", renderer._live(), C.addressof(value))
     if status != OK:
         raise Error("renderer_add_head_pose", status)
 
@@ -158,7 +158,12 @@ def binaural_filters(library) -> Tuple[BinauralFilterSet, ...]:
     sets = []
     while True:
         view = sized(BinauralFiltersView)
-        status = _call(library, "binaural_filters", len(sets), C.addressof(view))
+        try:
+            status = _call(library, "binaural_filters", len(sets), C.addressof(view))
+        except Error as error:
+            if error.status == -10:  # The initial binaural renderer predates the filter catalogue.
+                return ()
+            raise
         if status != OK:
             raise Error("binaural_filters", status)
         sets.append(BinauralFilterSet(view.name.decode(), view.description.decode(), view.source.decode(),
@@ -288,7 +293,12 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
         elif element.kind == "hoa":
             components = (HoaComponentStruct * len(element.hoa_components))()
             for n, c in enumerate(element.hoa_components):
-                components[n] = HoaComponentStruct(C.sizeof(HoaComponentStruct), c.order, c.degree, 0)
+                order = unsigned("HOA order", c.order, 32)
+                if not isinstance(c.degree, int) or isinstance(c.degree, bool):
+                    raise TypeError("HOA degree must be an integer")
+                if not -(1 << 31) <= c.degree < (1 << 31):
+                    raise ValueError("HOA degree must fit int32")
+                components[n] = HoaComponentStruct(C.sizeof(HoaComponentStruct), order, c.degree, 0)
             keep.append(components)
             desc.hoa_components = Array(C.cast(components, P), len(element.hoa_components),
                                         C.sizeof(HoaComponentStruct))
@@ -383,6 +393,15 @@ def _object_params(endpoint, keep: list) -> Optional[ObjectParamsStruct]:
     return params
 
 
+def filter_set(sets, name: str) -> BinauralFilterSet:
+    if not sets:
+        raise Error("binaural_filters", -10)
+    for entry in sets:
+        if name == entry.name:
+            return entry
+    raise ValueError(f"binaural filters must be one of {', '.join(s.name for s in sets)}")
+
+
 class Renderer:
     """A scene renderer (profile "scene", libear) or the native OAMD renderer
     (profile "oamd", optionally with a native_profile name) for one layout.
@@ -450,10 +469,14 @@ class Renderer:
         self.filters: Optional[BinauralFilterSet] = None
         if binaural:
             # The filters follow the collection of whole blocks.
-            self.filters = self._filter_set(binaural_filters or "oar-ambient")
-            config.binaural_block_samples, config.binaural_filters = block, self.filters.name.encode()
+            config.binaural_block_samples = block
+            sets = library.binaural_filters()
+            if sets or binaural_filters is not None:
+                name = "oar-ambient" if binaural_filters is None else binaural_filters
+                self.filters = filter_set(sets, name)
+                config.binaural_filters = self.filters.name.encode()
             self.delay_samples += block - 1
-            self.tail_samples += self.filters.length - 1 + block - 1
+            self.tail_samples += (self.filters.length if self.filters else 8192) - 1 + block - 1
         status = _call(library, "renderer_create", C.addressof(config), C.byref(self._handle))
         if status != OK:
             raise Error("renderer_create", status)
@@ -496,19 +519,13 @@ class Renderer:
             diagnostic = _diagnostic(d)
         raise Error(operation, status, diagnostic)
 
-    def _filter_set(self, name: str) -> BinauralFilterSet:
-        sets = {s.name: s for s in self.library.binaural_filters()}
-        if name not in sets:
-            raise ValueError(f"binaural filters must be one of {', '.join(sets)}")
-        return sets[name]
-
     def select_filters(self, name: str) -> None:
         """Takes the named filter set of a binaural renderer for the frames that follow,
         also after reset(); the sound before rings out through the sets it entered.
         tail_samples follows the new set; drain() returns more while a longer one rings."""
         if self.filters is None:
             raise ValueError("select_filters needs layout binaural")
-        filters = self._filter_set(name)
+        filters = filter_set(self.library.binaural_filters(), name)
         status = _call(self.library, "renderer_set_binaural_filters", self._live(), filters.name.encode())
         if status != OK:
             raise Error("renderer_set_binaural_filters", status)
@@ -521,7 +538,7 @@ class Renderer:
         both x right, y front, z up. Turning left by a is (cos(a/2), 0, 0, sin(a/2)).
         Give poses in order of time, before the frames they apply to; the head turns
         from each to the next and stays after the last. reset() discards them."""
-        add_head_pose(self.library, self._live(), sample, pose)
+        add_head_pose(self, sample, pose)
 
     def process(self, frame: Union[NativeFrame, SceneFrame]) -> RenderedBlock:
         """Renders one whole frame into Python-owned planes."""

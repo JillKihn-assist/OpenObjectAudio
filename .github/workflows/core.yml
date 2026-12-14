@@ -55,3 +55,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/ooa SDK" -DOOA_EXPECTED_FEATURES=none
           cmake --build "$RUNNER_TEMP/ooa-consumer" --config Release --parallel 2
           ctest --test-dir "$RUNNER_TEMP/ooa-consumer" -C Release --output-on-failure
+          cmake -S tests/abi/1.4/clients -B "$RUNNER_TEMP/ooa-abi-1.4" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/ooa SDK" -DOOA_EXPECTED_FEATURES=none
+          cmake --build "$RUNNER_TEMP/ooa-abi-1.4" --config Release --parallel 2
+          ctest --test-dir "$RUNNER_TEMP/ooa-abi-1.4" -C Release --output-on-failure
