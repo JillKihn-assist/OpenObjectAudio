@@ -569,7 +569,7 @@ Windows 的结果相同，只有 5.1 的第 6 声道为 31.0 dB，读取器与�
 | 分块 | 1、7、4096 字节分块与整体送入的 PCM 和元数据相同 |
 | 错误 | `fba_atmos_dimtrim` 去掉最后 1 字节在 `finish()` 返回 `truncated`，之前的 399 个完整 AU 照常交付；每隔 97 字节翻转一位的 572 个变体全部返回 `corrupt`（严格模式），没有崩溃；错误持续到 `reset()`，`reset()` 后完整解码，`finish()` 后 `push()` 返回 `finished`；4096 字节伪随机噪声不产生输出 |
 
-2026-12-14 本机（Ubuntu 24.04 x64，GCC 13.3，CMake 3.28.3，Rust 1.97 离线构建）：`-DOOA_TRUEHD=ON` 的 Release 构建 23 项 CTest 通过；按 `tools/build_sdk.py` 的 sanitize 方式（Debug，全部 C/C++ 目标加 ASan 与 UBSan）同样 23 项通过；不启用该选项的核心构建 22 项通过。测试打印的对象表（最后一个 payload 的槽位、活动状态、增益、坐标与每路 RMS、峰值）显示 `fba_atmos_obj` 的 16 路全部数字静音，`fba_atmos_dimtrim` 的 12 路约 −120 dBFS、峰值 16 LSB；素材没有说明编码器输入，这些电平只作记录，不作断言。[TrueHD 工作流](../.github/workflows/truehd-linux.yml)在 Linux x64 上以 Rust 1.88.0 运行 Release 与 sanitize 两个任务。
+2026-12-14 本机（Ubuntu 24.04 x64，GCC 13.3，CMake 3.28.3，Rust 1.97 离线构建）：`-DOOA_TRUEHD=ON` 的 Release 构建 23 项 CTest 通过；按 `tools/build_sdk.py` 的 sanitize 方式（Debug，全部 C/C++ 目标加 ASan 与 UBSan）同样 23 项通过；不启用该选项的核心构建 22 项通过。测试打印的对象表（最后一个 payload 的槽位、活动状态、增益、坐标与每路 RMS、峰值）显示 `fba_atmos_obj` 的 16 路全部数字静音，`fba_atmos_dimtrim` 的 12 路约 −120 dBFS、峰值 16 LSB；素材没有说明编码器输入，这些电平只作记录，不作断言。2026-12-14 的 [TrueHD 工作流](../.github/workflows/truehd-linux.yml)（GitHub Actions `ubuntu-24.04`，GCC 13.3.0，Rust 1.88.0，Cargo 从 crates.io 按锁文件取得依赖）在 Release 与 sanitize 两个任务中各通过 23 项 CTest，直接运行的 `ooa_truehd_decoder_tests` 未跳过、结果与本机相同（572 个翻转位变体全部 `corrupt`）；同一提交的核心工作流（选项关闭）在五个任务中通过。
 
 ## ABI 1.3 三平台验证
 
