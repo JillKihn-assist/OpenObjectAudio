@@ -11,10 +11,12 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <locale>
 #include <map>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -253,7 +255,7 @@ void gaps_and_tail() {
     const auto signal = back.metadata->elements.at(0).signal;
     const auto& first = ramp_at(back, 1000, signal);
     CHECK(first.begin_sample == 1000 && first.end_sample == 1000);
-        // Positions pass through libadm as floats with six decimals; a small
+    // Positions pass through libadm as floats with six decimals; a small
     // gain is written in dB so that it keeps its relative precision.
     CHECK(first.last.azimuth == static_cast<double>(12.345679f) && first.last.elevation == -45.25);
     CHECK(std::abs(first.last.gain / 1e-7 - 1) < 1e-6);
@@ -277,6 +279,160 @@ void clipping() {
     CHECK(back.tracks.at(1) == std::vector<float>{top, -1.f, top, -1.f, .5f, top});
 }
 
+void common_beds() {
+    TestDirectory directory;
+    struct Layout {
+        const char* name;
+        std::size_t channels;
+    };
+    constexpr Layout layouts[]{{"0+1+0", 1}, {"0+2+0", 2}, {"0+5+0", 6}, {"2+5+0", 8},
+                               {"4+5+0", 10}, {"4+5+1", 11}, {"3+7+0", 12}, {"4+9+0", 14},
+                               {"9+10+3", 24}, {"0+7+0", 8}, {"4+7+0", 12}};
+    for (auto [layout, channels] : layouts) {
+        const auto path = directory.path / (std::string(layout) + ".wav");
+        auto writer = AdmWriter::create(path, {.items = {AdmWriterBed{"Bed", layout}}, .programmes = {{"P", {0}}}});
+        CHECK(writer->channels() == channels);
+        write_tracks(*writer, 0, 3, 24);
+        const auto result = writer->finish();
+        const auto back = read_back(path);
+        CHECK(back.metadata->elements.size() == channels && back.frames.size() == 1);
+        const auto& speakers = back.frames.front()->data().elements;
+        CHECK(speakers.size() == channels);
+        for (const auto& element : back.metadata->elements) {
+            const auto track = element.physical_track.value();
+            const auto& written = result.tracks.at(track - 1);
+            CHECK(track == element.slot + 1 && element.chna_row == track - 1);
+            CHECK(written.physical_track == track && written.uid == element.uid);
+            CHECK(written.channel_format_id == element.channel_id && written.pack_format_id == element.pack_path.back());
+            CHECK(back.tracks.at(track) == source(track - 1, 0, 3, 24));
+            const auto speaker = std::find_if(speakers.begin(), speakers.end(),
+                                              [&](const SceneElement& s) { return s.id == element.element; });
+            CHECK(speaker != speakers.end());
+            const auto& content = std::get<AdmDirectSpeaker>(speaker->content);
+            CHECK(content.signal == element.signal);
+            auto edge = AdmScreenEdge::none;
+            if (std::string_view(layout) == "4+9+0" && track >= 13) {
+                const bool left = track == 13;
+                CHECK(written.speaker_label == (left ? "M+SC" : "M-SC"));
+                CHECK(element.channel_id == (left ? "AC_00010024" : "AC_00010025"));
+                edge = left ? AdmScreenEdge::left : AdmScreenEdge::right;
+            }
+            CHECK(content.screen_edge_lock.horizontal == edge && content.screen_edge_lock.vertical == AdmScreenEdge::none);
+        }
+    }
+}
+
+// Make both decimal points and grouped integers visibly different from ADM
+// syntax even on machines without installed language packs.
+struct CommaNumbers final : std::numpunct<char> {
+    char do_decimal_point() const override { return ','; }
+    char do_thousands_sep() const override { return '.'; }
+    std::string do_grouping() const override { return "\2"; }
+};
+
+void localized_round_trip() {
+    TestDirectory directory;
+    const auto path = directory.path / "localized.wav";
+    // 256.01 s needs more than single-precision seconds for five decimals.
+    constexpr std::uint32_t jump = 25'601;
+    AdmWriterObject point{"Point", {{.duration = 1, .azimuth = 12.375},
+                                    {.start = 1, .duration = jump, .azimuth = 20.5, .gain = .5,
+                                     .jump_interpolation = jump}}};
+    AdmWriterDescription description{.sample_rate = 100, .items = {point}, .programmes = {{"", {0}}, {"", {0}}}};
+    description.programmes[0].name = "00:00:00.5S48000";
+    description.programmes[1].name = "\xe5\xa3\xb0\t\"&\r\n\xf0\x9f\x8e\xb5";
+    {
+        const std::locale host(std::locale::classic(), new CommaNumbers);
+        struct Restore {
+            std::locale original;
+            ~Restore() { std::locale::global(original); }
+        } restore{std::locale::global(host)};
+        auto writer = AdmWriter::create(path, description);
+        write_tracks(*writer, 0, jump + 1, 24);
+        (void)writer->finish();
+        CHECK(std::locale() == host);
+    }
+    const auto back = read_back(path);
+    CHECK(back.metadata->programmes.at(0).name == description.programmes[0].name);
+    CHECK(back.metadata->programmes.at(1).name == description.programmes[1].name);
+    CHECK(back.metadata->declared_programme_frames == jump + 1);
+    const auto signal = back.metadata->elements.at(0).signal;
+    const auto& ramp = ramp_at(back, 1, signal);
+    CHECK(ramp.begin_sample == 1 && ramp.end_sample == 1 + jump && ramp.end_fraction.numerator == 0);
+    CHECK(ramp.first.azimuth == 12.375 && ramp.last.gain == .5);
+}
+
+std::string file_bytes(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input), {});
+}
+
+void replaced_temporary() {
+    namespace fs = std::filesystem;
+    for (bool finish : {false, true}) {
+        TestDirectory directory;
+        const auto path = directory.path / "mix.wav";
+        auto writer = AdmWriter::create(path, scene(AdmWriterSampleFormat::int24));
+        write_tracks(*writer, 0, 3 * block, 24);
+        const auto temporary = fs::directory_iterator(directory.path)->path();
+        std::ofstream(path) << "destination";
+        std::error_code error;
+        fs::rename(temporary, directory.path / "moved", error);
+#ifdef _WIN32
+        // The CRT's active output stream can deny rename until close.
+        if (error.value() == 32 || error == std::errc::permission_denied) {
+            writer.reset();
+            CHECK(directory.entries() == 1 && file_bytes(path) == "destination");
+            continue;
+        }
+#endif
+        CHECK(!error);
+        std::ofstream(temporary) << "replacement";
+        if (finish) {
+            CHECK(rejects([&] { (void)writer->finish(); }) == AdmWriterErrorKind::io);
+            CHECK(rejects([&] { (void)writer->finish(); }) == AdmWriterErrorKind::invalid_state);
+        }
+        writer.reset();
+        CHECK(file_bytes(temporary) == "replacement" && file_bytes(path) == "destination");
+    }
+}
+
+void file_lifetime() {
+    namespace fs = std::filesystem;
+    TestDirectory first, other;
+    const fs::path name(u8"mix-\u58f0-\U0001f3b5.wav");
+    const auto path = first.path / name;
+    const std::string original("sentinel\0pcm", 12);
+    std::ofstream(path, std::ios::binary) << original;
+    const auto description = scene(AdmWriterSampleFormat::int24);
+    auto bad = path.native();
+    bad.push_back(fs::path::value_type{});
+    bad += fs::path("extra").native();
+    CHECK(rejects([&] { (void)AdmWriter::create(fs::path(bad), description); }) == AdmWriterErrorKind::invalid_argument);
+    CHECK(file_bytes(path) == original && first.entries() == 1);
+
+    struct Restore {
+        fs::path previous{fs::current_path()};
+        ~Restore() { fs::current_path(previous); }
+    } restore;
+    fs::current_path(first.path);
+    {
+        auto writer = AdmWriter::create(name, description);
+        write_tracks(*writer, 0, 10, 24);
+        CHECK(rejects([&] { (void)writer->finish(); }) == AdmWriterErrorKind::invalid_state);
+        CHECK(file_bytes(path) == original);
+        fs::current_path(other.path);
+    }
+    CHECK(file_bytes(path) == original && first.entries() == 1 && other.entries() == 0);
+    fs::current_path(first.path);
+    auto writer = AdmWriter::create(name, description);
+    fs::current_path(other.path);
+    write_tracks(*writer, 0, 3 * block, 24);
+    (void)writer->finish();
+    CHECK(first.entries() == 1 && other.entries() == 0);
+    CHECK(AdmReader::read_catalogue(path).source_frames == 3 * block);
+}
+
 void rejected_descriptions() {
     TestDirectory directory;
     const auto path = directory.path / "x.wav";
@@ -293,6 +449,12 @@ void rejected_descriptions() {
     invalid([](auto& d) { d.programmes[1].items = {2}; });
     invalid([](auto& d) { d.programmes[1].items = {1, 1}; });
     invalid([](auto& d) { d.programmes[1].name.clear(); });
+    invalid([](auto& d) { d.programmes[1].name = std::string("A\0B", 3); });
+    invalid([](auto& d) { d.programmes[0].name = "\x01"; });
+    invalid([](auto& d) { d.programmes[0].name = "\xef\xbf\xbe"; }); // U+FFFE.
+    invalid([](auto& d) { std::get<AdmWriterBed>(d.items[1]).name = "\xc0\x80"; }); // Overlong.
+    invalid([&](auto& d) { point(d).name = "\xf0\x9f"; }); // Truncated UTF-8.
+    invalid([&](auto& d) { point(d).name = "\xed\xa0\x80"; }); // Surrogate.
     invalid([](auto& d) { d.programmes = {{.name = "Bed", .items = {1}}}; }); // The object is never presented.
     invalid([](auto& d) { std::get<AdmWriterBed>(d.items[1]).layout = "0+3+0"; });
     invalid([](auto& d) { std::get<AdmWriterBed>(d.items[1]).name.clear(); });
@@ -385,6 +547,10 @@ int main() {
         round_trip(AdmWriterSampleFormat::int32, 32);
         gaps_and_tail();
         clipping();
+        common_beds();
+        localized_round_trip();
+        file_lifetime();
+        replaced_temporary();
         rejected_descriptions();
         time_limit();
         writer_states();
