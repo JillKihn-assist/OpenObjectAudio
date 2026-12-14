@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple, Union
 
 from . import (END, F64, I32, I64, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64, Array, ClosedError,
-               DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, sized, speaker, unsigned)
+               DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, signed, sized, speaker, unsigned)
 from .scene import (EDGES, ELEMENT_KINDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDATE_KINDS,
                     CartesianScreen, EndpointStruct, ExtentStruct, FractionStruct, HoaComponentStruct, IamfCurve,
                     IamfCurveStruct, IamfGainSubblockStruct, IamfGainTrackStruct, IamfPositionStruct, NativeFrame,
@@ -64,12 +64,8 @@ class HeadPoseStruct(C.Structure):
 
 
 def add_head_pose(renderer, sample: int, pose: Sequence[float]) -> None:
-    if not isinstance(sample, int) or isinstance(sample, bool):
-        raise TypeError("sample must be an integer")
-    if not -(1 << 63) <= sample < (1 << 63):
-        raise ValueError("sample must fit in 64 bits")
     value = sized(HeadPoseStruct)
-    value.sample = sample
+    value.sample = signed("sample", sample, 64)
     value.w, value.x, value.y, value.z = pose
     status = _call(renderer.library, "renderer_add_head_pose", renderer._live(), C.addressof(value))
     if status != OK:
@@ -230,6 +226,11 @@ def render_call(library, channels: int, capacity: int, call, fail) -> Optional[R
     fail(BUFFER_TOO_SMALL)
 
 
+def _fraction(part) -> FractionStruct:
+    return FractionStruct(unsigned("fraction numerator", part.numerator, 64),
+                          unsigned("fraction denominator", part.denominator, 64))
+
+
 def create_native(library, frame: SceneFrame) -> NativeFrame:
     """Recreates a Python-owned SceneFrame in libooa (frame_create copies everything)."""
     sample_count = unsigned("sample_count", frame.sample_count, 32)
@@ -252,8 +253,9 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
     for i, element in enumerate(frame.elements):
         if element.kind not in ("direct_speakers", "object", "adm_direct_speaker", "hoa"):
             raise ValueError(f"frame_create cannot describe {element.kind} elements; render the native frame")
-        ids = (U64 * len(element.signal_ids))(*element.signal_ids)
-        desc = ElementDesc(C.sizeof(ElementDesc), ELEMENT_KINDS.index(element.kind), element.id,
+        ids = (U64 * len(element.signal_ids))(*(unsigned("signal_id", s, 64) for s in element.signal_ids))
+        desc = ElementDesc(C.sizeof(ElementDesc), ELEMENT_KINDS.index(element.kind),
+                           unsigned("element_id", element.id, 64),
                            C.cast(ids, C.POINTER(U64)), len(element.signal_ids))
         desc.surround_side_pair = int(element.surround_side_pair)
         desc.gain_smoothing = element.gain_smoothing
@@ -264,7 +266,8 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
             speakers = (SpeakerStruct * len(element.speakers))()
             for n, s in enumerate(element.speakers):
                 speakers[n].struct_size = C.sizeof(SpeakerStruct)
-                speakers[n].role, speakers[n].custom_id = s.role, s.custom_id
+                speakers[n].role = unsigned("speaker role", s.role, 32)
+                speakers[n].custom_id = unsigned("speaker custom_id", s.custom_id, 32)
                 if s.position is not None:
                     speakers[n].position_known = 1
                     speakers[n].azimuth, speakers[n].elevation, speakers[n].distance = s.position
@@ -276,7 +279,8 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
             for n, u in enumerate(updates):
                 m = motions[n]
                 m.struct_size, m.kind = C.sizeof(Motion), UPDATE_KINDS.index(u.kind)
-                m.begin_sample, m.end_sample = u.begin_sample, u.end_sample
+                m.begin_sample = signed("begin_sample", u.begin_sample, 64)
+                m.end_sample = signed("end_sample", u.end_sample, 64)
                 m.first = EndpointStruct(Vec3(*u.first.position), u.first.gain)
                 m.last = EndpointStruct(Vec3(*u.last.position), u.last.gain)
                 m.first_extent, m.last_extent = ExtentStruct(*u.first.extent), ExtentStruct(*u.last.extent)
@@ -287,10 +291,8 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                         keep.append(params)
                         setattr(m, name, C.pointer(params))
                 if u.kind in ("adm_polar", "adm_cartesian"):
-                    for name, integer, exact in (("begin_fraction", u.begin_sample, u.begin_time),
-                                                 ("end_fraction", u.end_sample, u.end_time)):
-                        part = integer - exact
-                        setattr(m, name, FractionStruct(part.numerator, part.denominator if part else 1))
+                    m.begin_fraction = _fraction(u.begin_sample - u.begin_time)
+                    m.end_fraction = _fraction(u.end_sample - u.end_time)
                 if u.iamf_position is not None:
                     position = IamfPositionStruct(C.sizeof(IamfPositionStruct),
                                                   1 if u.iamf_position.coordinates == "polar" else 2)
@@ -304,11 +306,8 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
             components = (HoaComponentStruct * len(element.hoa_components))()
             for n, c in enumerate(element.hoa_components):
                 order = unsigned("HOA order", c.order, 32)
-                if not isinstance(c.degree, int) or isinstance(c.degree, bool):
-                    raise TypeError("HOA degree must be an integer")
-                if not -(1 << 31) <= c.degree < (1 << 31):
-                    raise ValueError("HOA degree must fit int32")
-                components[n] = HoaComponentStruct(C.sizeof(HoaComponentStruct), order, c.degree, 0)
+                components[n] = HoaComponentStruct(C.sizeof(HoaComponentStruct), order,
+                                                   signed("HOA degree", c.degree, 32), 0)
             keep.append(components)
             desc.hoa_components = Array(C.cast(components, P), len(element.hoa_components),
                                         C.sizeof(HoaComponentStruct))
@@ -329,11 +328,10 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
             if d.gain_ramp is not None:
                 r = d.gain_ramp
                 spec.gain_ramp, spec.ramp_first_gain = 1, r.first_gain
-                spec.ramp_begin_sample, spec.ramp_end_sample = r.begin_sample, r.end_sample
-                for name, integer, exact in (("ramp_begin_fraction", r.begin_sample, r.begin_time),
-                                             ("ramp_end_fraction", r.end_sample, r.end_time)):
-                    part = integer - exact
-                    setattr(spec, name, FractionStruct(part.numerator, part.denominator if part else 1))
+                spec.ramp_begin_sample = signed("ramp_begin_sample", r.begin_sample, 64)
+                spec.ramp_end_sample = signed("ramp_end_sample", r.end_sample, 64)
+                spec.ramp_begin_fraction = _fraction(r.begin_sample - r.begin_time)
+                spec.ramp_end_fraction = _fraction(r.end_sample - r.end_time)
             spec.screen_edge_horizontal, spec.screen_edge_vertical = (EDGES.index(e) for e in d.screen_edge_lock)
             keep.extend((labels, spec))
             desc.adm_direct_speaker = C.pointer(spec)
@@ -342,8 +340,10 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
             for t, gain in enumerate(element.iamf_gains):
                 subblocks = (IamfGainSubblockStruct * len(gain))()
                 for n, b in enumerate(gain):
-                    subblocks[n] = IamfGainSubblockStruct(C.sizeof(IamfGainSubblockStruct), 0, b.begin_sample,
-                                                          b.end_sample, _iamf_curve_struct(b.gain_db))
+                    subblocks[n] = IamfGainSubblockStruct(C.sizeof(IamfGainSubblockStruct), 0,
+                                                          signed("begin_sample", b.begin_sample, 64),
+                                                          signed("end_sample", b.end_sample, 64),
+                                                          _iamf_curve_struct(b.gain_db))
                 keep.append(subblocks)
                 tracks[t] = IamfGainTrackStruct(C.sizeof(IamfGainTrackStruct), 0,
                                                 Array(C.cast(subblocks, P), len(gain), C.sizeof(IamfGainSubblockStruct)))
@@ -352,10 +352,14 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
         elements[i] = desc
     desc = sized(FrameDesc)
     desc.required_flags = required_flags
-    desc.epoch, desc.sample_rate, desc.sample_count, desc.start_sample = (frame.epoch, frame.sample_rate,
-                                                                          sample_count, frame.start_sample)
+    desc.epoch = unsigned("epoch", frame.epoch, 64)
+    desc.sample_rate = unsigned("sample_rate", frame.sample_rate, 32)
+    desc.sample_count = sample_count
+    desc.start_sample = signed("start_sample", frame.start_sample, 64)
     begin, end = frame.codec_valid
-    desc.codec_valid = Range(begin is not None, end is not None, begin or 0, end or 0)
+    desc.codec_valid = Range(begin is not None, end is not None,
+                             0 if begin is None else unsigned("codec_valid begin", begin, 32),
+                             0 if end is None else unsigned("codec_valid end", end, 32))
     desc.planes = Array(C.cast(planes, P), plane_count, C.sizeof(PlaneDesc))
     desc.elements = Array(C.cast(elements, P), len(frame.elements), C.sizeof(ElementDesc))
     out = P()
@@ -367,7 +371,7 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
 
 def _iamf_curve_struct(curve: IamfCurve) -> IamfCurveStruct:
     return IamfCurveStruct(IAMF_SHAPES.index(curve.shape), 0, curve.start, curve.end, curve.control,
-                           curve.control_sample)
+                           signed("control_sample", curve.control_sample, 64))
 
 
 def _object_params(endpoint, keep: list) -> Optional[ObjectParamsStruct]:
@@ -555,8 +559,8 @@ class Renderer:
         if isinstance(frame, SceneFrame):
             with create_native(self.library, frame) as native:
                 return self.process(native)
+        handle = frame.handle(self.library)
         capacity = frame.info().sample_count
-        handle = frame.handle()
         return render_call(self.library, self._channels, capacity,
                            lambda buffer, result: _call(self.library, "renderer_process", self._live(), handle,
                                                         buffer, result),

@@ -9,13 +9,12 @@ stream's descriptors offer before anything is decoded.
 """
 from __future__ import annotations
 
-import array
 import ctypes as C
 from dataclasses import dataclass
 from typing import Iterable, Iterator, Optional, Tuple
 
 from . import (END, F64, I32, I64, NEED_INPUT, NEED_OUTPUT, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64,
-               ClosedError, DiagnosticStruct, Error, Range, SpeakerStruct, Speaker, sized, speaker, unsigned)
+               ClosedError, DiagnosticStruct, Error, SpeakerStruct, Speaker, signed, sized, speaker, unsigned)
 from .render import RenderedBlock, add_head_pose, render_call
 from .scene import NativeFrame, SceneFrame
 
@@ -284,11 +283,7 @@ class IamfReader:
             config.presentation_id_known = 1
             config.presentation_id = unsigned("presentation", presentation, 32)
         config.epoch = unsigned("epoch", epoch, 64)
-        if not isinstance(start_sample, int) or isinstance(start_sample, bool):
-            raise TypeError("start_sample must be an integer")
-        if not -(1 << 63) <= start_sample < (1 << 63):
-            raise ValueError("start_sample must fit int64")
-        config.start_sample = start_sample
+        config.start_sample = signed("start_sample", start_sample, 64)
         return config
 
     def __enter__(self):
@@ -412,6 +407,7 @@ class OarRenderer:
 
     def __init__(self, library, frame: IamfFrame, target: str, *, position_unit_samples: int = 0,
                  binaural_filters: Optional[str] = None):
+        handle = frame.handle(library)
         library.require("oar_render")
         if target not in TARGETS:
             raise ValueError(f"target must be one of {', '.join(TARGETS)}")
@@ -427,7 +423,7 @@ class OarRenderer:
                 raise ValueError("binaural_filters needs target binaural")
             config.binaural_filters = filter_set(library.binaural_filters(), binaural_filters).name.encode()
         d = sized(DiagnosticStruct)
-        status = _call(library, "oar_create", C.addressof(config), frame.handle(), C.byref(self._handle),
+        status = _call(library, "oar_create", C.addressof(config), handle, C.byref(self._handle),
                        C.addressof(d))
         if status != OK:
             raise Error("oar_create", status, diagnostic_dict(d))
@@ -478,7 +474,8 @@ class OarRenderer:
         add_head_pose(self, sample, pose)
 
     def process(self, frame: IamfFrame) -> RenderedBlock:
-        capacity, handle = frame.info().sample_count, frame.handle()
+        handle = frame.handle(self.library)
+        capacity = frame.info().sample_count
         return render_call(self.library, len(self.channels), capacity, lambda buffer, result: _call(
             self.library, "renderer_process", self._live(), handle, buffer, result),
                            lambda status: self._fail("renderer_process", status))

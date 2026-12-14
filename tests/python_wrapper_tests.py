@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -432,6 +433,7 @@ class DtsReaderTests(unittest.TestCase):
             if cls.features["dts_uhd_objects"]:
                 cls.objects = (Path(directory) / "objects.dtsuhd").read_bytes()
                 cls.smooth = (Path(directory) / "smooth.dtsuhd").read_bytes()
+                cls.multipoint = (Path(directory) / "multipoint.dtsuhd").read_bytes()
 
     def require(self, feature):
         if not self.features[feature]:
@@ -583,6 +585,20 @@ class DtsReaderTests(unittest.TestCase):
                     for actual, expected in zip(audio.planes[:2], front):
                         self.assertLess(max(abs(a - b) for a, b in zip(actual, expected)), 1e-6)
                     self.assertLess(max(abs(v) for plane in audio.planes[2:] for v in plane), 1e-6)
+
+    def test_uhd_multipoint_copy_preserves_shared_signal(self):
+        self.require("dts_uhd_objects")
+        with self.library.dts_reader(presentation="uhd_objects") as reader:
+            first, second = reader.decode([self.multipoint])
+        with first, second:
+            for frame in (first, second):
+                scene = frame.copy()
+                self.assertEqual(scene.signal_ids, (769, 770))
+                shared = 1 + 7 * 256
+                self.assertEqual({e.id: e.signal_ids for e in scene.elements},
+                                 {shared: (770,), shared + 1: (770,), shared + 2: (770,), 1 + 11 * 256: (769,)})
+                with ooa.render.create_native(self.library, scene) as rebuilt:
+                    self.assertEqual(rebuilt.copy(), scene)
 
     def test_uhd_smoothing_follows_objects_across_reordered_frames(self):
         self.require("dts_uhd_objects")
@@ -1143,6 +1159,58 @@ class SceneTests(unittest.TestCase):
             renderer.add_head_pose(0, (1, 0, 0, 0))
         self.assertEqual(refused.exception.status_name, "unsupported")
 
+    def test_native_frames_belong_to_the_loaded_library(self):
+        self.require("scene_render")
+        if peer_library is None:
+            # Load a second image even when only one SDK is available. On Windows
+            # the process must exit before the temporary DLL can be removed.
+            peer = self.work / ("peer-" + library_path.name)
+            shutil.copyfile(library_path, peer)
+            result = subprocess.run([sys.executable, "-B", __file__, "--library", library_path, "--python-dir",
+                                     python_dir, "--peer-library", peer, "SceneTests." + self._testMethodName],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return
+        same = ooa.Library(library_path)
+        other = ooa.Library(peer_library)
+        left = ooa.Speaker(0, "front_left", 0, None)
+        bed = ooa.scene.Element(3, "direct_speakers", (11,), (left,))
+        frame = ooa.scene.SceneFrame(0, 48000, 0, 2, (None, None), (11,), (array.array("f", [0.5, -0.25]),), (bed,))
+        with ooa.render.create_native(self.library, frame) as native, \
+                same.renderer("2.0", sample_rate=48000) as shared, other.renderer("2.0", sample_rate=48000) as foreign:
+            self.assertEqual(shared.process(native).planes[0], frame.planes[0])
+            with self.assertRaises(ValueError):
+                foreign.process(native)
+            self.assertEqual(foreign.process(native.copy()).planes[0], frame.planes[0])
+
+    def test_object_identity_and_timing_cannot_alias_by_integer_wrap(self):
+        scene = ooa.scene
+        point = scene.Endpoint((0.5, 0.75 ** 0.5, 0), 1.0)
+        step = scene.Update(1, "physical_linear", "initial", 1, 1, point, point)
+        element = scene.Element(1, "object", (3,), (), gain_smoothing=0.5)
+        frame = scene.SceneFrame(0, 48000, 1, 1, (0, 1), (3,), (array.array("f", [1]),), (element,), (step,))
+        wrap = 1 << 64
+        cases = {
+            "element": replace(frame, elements=(replace(element, id=wrap + 1),),
+                               updates=(replace(step, element_id=wrap + 1),)),
+            "signal": replace(frame, elements=(replace(element, signal_ids=(wrap + 3,)),)),
+            "epoch": replace(frame, epoch=wrap),
+            "start": replace(frame, start_sample=1 - wrap),
+            "motion": replace(frame, updates=(replace(step, begin_sample=wrap + 1, end_sample=wrap + 1),)),
+            "validity": replace(frame, codec_valid=(0, (1 << 32) + 1)),
+            "sample clock": replace(frame, sample_rate=(1 << 32) + 48000),
+        }
+        for name, invalid in cases.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                ooa.render.create_native(self.library, invalid)
+        for role, custom in ((1 << 32, 0), (0, 1 << 32)):
+            speaker = ooa.Speaker(role, "front_left", custom, None)
+            bed = scene.Element(1, "direct_speakers", (3,), (speaker,))
+            with self.subTest(role=role, custom_id=custom), self.assertRaises(ValueError):
+                ooa.render.create_native(self.library, replace(frame, elements=(bed,), updates=()))
+        with ooa.render.create_native(self.library, frame) as native:
+            self.assertEqual(native.copy().elements, frame.elements)
+
     def test_python_pcm_rejects_invalid_planes_before_frame_create(self):
         frame = ooa.scene.SceneFrame(5, 48000, 0, 4, (None, None), (11, 12),
                                      (array.array("f", [0.5] * 4), array.array("f", [-0.25] * 4)))
@@ -1370,6 +1438,7 @@ class SceneTests(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", type=Path, required=True, help="installed libooa")
+    parser.add_argument("--peer-library", type=Path, help="second libooa image for native frame ownership tests")
     parser.add_argument("--python-dir", type=Path, required=True, help="installed Python package directory")
     parser.add_argument("--fixture", type=Path, help="build-tree ooa_cli_fixture for generated inputs")
     parser.add_argument("--dts-fixture", type=Path, help="build-tree ooa_dts_host_fixture for DTS inputs")
@@ -1378,6 +1447,7 @@ if __name__ == "__main__":
     args, rest = parser.parse_known_args()
     preload_sanitizer(str(args.library))
     library_path, python_dir, fixture, adm_fixtures = args.library, args.python_dir, args.fixture, args.adm_fixtures
+    peer_library = args.peer_library
     dts_fixture = args.dts_fixture
     expected_features = None
     if args.expect_features is not None:

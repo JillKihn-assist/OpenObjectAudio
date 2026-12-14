@@ -78,7 +78,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | --- | --- | --- |
 | `"auto"` | `dts_decode` | 具名 DirectSpeakers 声道床。具备 `dts_fixed_heights` 的构建可对符合条件的 DTS:X 输入展开[固定 7.1.4](formats/dts.md#固定-714-的数值规则) |
 | `"compatibility_bed"` | `dts_decode` | 编码中的兼容声道床，保留原有折叠 |
-| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 的单频带 XLL 波形与类型 6 点对象。以同步帧开始，活动源半径为 1，需显式给出平滑系数。该路径独立于 FFmpeg |
+| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 的单频带 XLL 波形、类型 6 点对象与类型 7 多点对象。以同步帧开始，活动源半径为 1，需显式给出平滑系数。该路径独立于 FFmpeg |
 
 以下示例将 48 kHz 的连续码流渲染为 7.1.4。通用渲染需要 `scene_render`。声道床的输入扬声器顺序见 `frame.copy().elements[0].speakers`。
 
@@ -102,6 +102,8 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `access_unit_bytes` | 此 AU 的字节数。分块读取时 `push()` 还可能接受下一 AU 的部分帧头 |
 
 DTS-UHD 的 `elements` 列出活跃点对象，每个元素按 `signal_ids` 绑定波形。`updates` 给出绝对样本位置、笛卡尔坐标与线性增益。目标位置和增益在每个更新区间内保持恒定。32、44.1、48 kHz 时每个区间为 512 样本，64、88.2、96 kHz 时为 1,024 样本。PCM 保留解码波形，渲染器应用一次对象增益，并按 `Element.gain_smoothing` 逐样本平滑各扬声器增益。预测帧省略平滑参数时，沿用同一对象的上一值。
+
+类型 7 支持固定点数，取 3 至 60 之间且非 2 的幂的整数。同一对象的各点拥有独立的 `Element.id` 和运动轨迹，共享同一个信号 ID。通过 `scene.plane(element.signal_ids[0])` 可取得共用的 PCM 平面。
 
 ```python
 with library.dts_reader(presentation="uhd_objects") as reader:
@@ -206,9 +208,13 @@ with library.decoder(intent="scene", native=True) as decoder:
 ### 复制与持有
 
 - 复制（缺省）：解码会话、`AdmReader.read()` 与 `IamfFrame.copy()` 交付的 `Frame`、`SceneFrame`、`IamfNative` 以及渲染得到的 `RenderedBlock` 都是 Python 对象，与库、会话、读取器和渲染器的寿命无关。`Renderer.process()` 接受 `SceneFrame` 时先经 `frame_create` 在库内重建原生帧（床、物理与 ADM polar／Cartesian 对象、ADM DirectSpeakers；原生 OAMD 元素不能重建，需要原生帧），渲染后即释放。
-- 持有：`native=True` 的解码会话、`AdmReader.read_native()` 与 `IamfReader` 交付 `ooa.scene.NativeFrame`，各持有一个库内帧引用，直到 `release()`、离开 `with` 或被回收；渲染器直接消费它们，不再复制 PCM。释放之后再用会抛出 `ClosedError`，此前得到的副本不受影响。
+- 持有：`native=True` 的解码会话、`AdmReader.read_native()`、`DtsReader` 与 `IamfReader` 交付 `ooa.scene.NativeFrame`，各持有一个库内帧引用，直到 `release()`、离开 `with` 或被回收。释放后再用会抛出 `ClosedError`，此前得到的副本仍然有效。
+
+原生帧和渲染器须使用进程中同一份已加载的 libooa。多个 `Library` 实例可以共用同一份动态库。即使 ABI 版本相同，向另一份动态库的 `Renderer.process()`、`OarRenderer` 构造函数或 `OarRenderer.process()` 传入原生帧也会抛出 `ValueError`。要在另一份库中渲染可重建的通用场景，使用 `renderer.process(frame.copy())`。原生 OAMD 和 OAR 渲染需使用帧所属的库。
 
 重建 `SceneFrame` 时，每个 `signal_ids` 条目对应同一索引的一个 float32 `array('f')`，帧取每个平面的前 `sample_count` 个样本。无活动信号的帧可用两组空序列表示，帧时长仍由 `sample_count` 给出。存储类型错误会抛出 `TypeError`，平面数量不符或样本不足会抛出 `ValueError`。
+
+元素 ID、信号 ID 和 epoch 使用 uint64，扬声器角色、自定义 ID、采样率和帧内有效区间端点使用 uint32。起始样本、运动与增益的样本时刻使用 int64。Python 在写入 C 结构前检查整数范围，超出范围会抛出 `ValueError`。
 
 ## sanitizer 构建
 

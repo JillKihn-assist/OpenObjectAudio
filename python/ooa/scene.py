@@ -589,11 +589,14 @@ class NativeFrame:
     def released(self) -> bool:
         return not self._handle
 
-    def handle(self):
-        """The borrowed ooa_frame pointer, for calls into libooa."""
+    def handle(self, library=None):
+        """Borrow the frame pointer for its owner or another wrapper of the same loaded library."""
         if not self._handle:
             from . import ClosedError
             raise ClosedError("frame is released")
+        if library is not None and library._dll._handle != self.library._dll._handle:
+            raise ValueError("native frame belongs to a different loaded libooa. Use its original library, "
+                             "or pass frame.copy() to a compatible scene renderer.")
         return self._handle
 
     def release(self) -> None:

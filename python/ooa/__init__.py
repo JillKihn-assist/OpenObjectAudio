@@ -210,6 +210,15 @@ def unsigned(name: str, value, bits: int) -> int:
     return value
 
 
+def signed(name: str, value, bits: int) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"{name} must be an integer")
+    limit = 1 << (bits - 1)
+    if not -limit <= value < limit:
+        raise ValueError(f"{name} must fit int{bits}")
+    return value
+
+
 def sized(kind):
     value = kind()
     value.struct_size = C.sizeof(kind)

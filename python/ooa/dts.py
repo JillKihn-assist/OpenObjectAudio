@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Iterable, Iterator
 
 from . import (ACCESS_UNIT, BYTE_STREAM, END, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
-               ClosedError, Error, _decoder_diagnostic, sized, unsigned)
+               ClosedError, Error, _decoder_diagnostic, signed, sized, unsigned)
 from .scene import NativeFrame
 
 PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x", "hd_ma_x_imax", "express", "uhd_xll")
@@ -46,11 +46,8 @@ class DtsFrame(NativeFrame):
 
 
 def _timeline(epoch: int, start_sample: int, source_byte_offset: int):
-    if not isinstance(start_sample, int) or isinstance(start_sample, bool):
-        raise TypeError("start_sample must be an integer")
-    if not -(1 << 63) <= start_sample < (1 << 63):
-        raise ValueError("start_sample must fit int64")
-    return unsigned("epoch", epoch, 64), start_sample, unsigned("source_byte_offset", source_byte_offset, 64)
+    return (unsigned("epoch", epoch, 64), signed("start_sample", start_sample, 64),
+            unsigned("source_byte_offset", source_byte_offset, 64))
 
 
 def _buffer(data):

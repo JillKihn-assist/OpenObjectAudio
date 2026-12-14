@@ -6,6 +6,8 @@
 
 `ooa_shared` 构建共享库 `libooa`，唯一公开入口为 `ooa_get_api`。C11 宿主使用 `ooa/ooa.h`，通过函数表管理读取器、解码会话、帧和 renderer。核心的静态 C++ 模块仍用于库内开发。
 
+原生句柄属于创建它的库实例。读取、渲染、保留和释放同一帧时使用该实例的函数表。进程加载多份动态库时，跨库传递通用场景需复制信号、元素和运动数据，在目标库通过 `frame_create` 重建，并协商所需的处理参数。切换共享库版本前先释放原实例持有的全部句柄。
+
 默认构建可创建、持有和检查合成场景帧，也支持 TrueHD 和 DTS-UHD XLL 点对象的原生解码。E-AC-3 解码会话需要固定 FFmpeg 与 KISS FFT；完整 JOC 场景需要经校验的 ETSI 码表与 QMF 窗。renderer 需要固定 libear，ISF 另外需要标准矩阵。各项来源与构建步骤见 [README](../README.md) 的依赖链接。
 
 文件 CLI 复用同一 C 函数表。其 FFmpeg 前缀通过 `tools/build_ffmpeg_backend.py --with-file-io` 构建，仅启用本地文件协议；Boost.Program_options 与 Boost.JSON 通过 `tools/build_cli_boost.py` 从固定 1.92.0 本地源码包构建。
