@@ -14,13 +14,14 @@ namespace ooa {
 struct TruehdPresentations {
     unsigned sample_rate{}, samples_per_unit{};
     unsigned six_channel_assignment{}, eight_channel_assignment{};
-    bool standard_layout{}, mono{};
+    bool standard_layout{}, top_side_assignment{}, mono{};
     unsigned substreams{};
     std::array<unsigned, 4> masks{}; // Physical substream bits. Zero means absent.
     std::vector<OamdSlot> fourth;
 };
 
 struct TruehdRestart {
+    unsigned sync_word{};
     unsigned first_channel{}, last_channel{}, last_matrix_channel{};
     bool error_protect{};
     unsigned previous_check{};

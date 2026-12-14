@@ -11,7 +11,7 @@
 | JOC 重构 | 配置 0/1/2 未移相路径；配置 3/4 的具名 48 kHz 相位模型；每组 1536 样本、最多 16 条重构行 | 移相路径的其他采样率、缺少矩阵行或基础声道身份不匹配各有诊断 |
 | 对象属性 | OAMD v0；床、ISF 与动态对象槽位，位置、增益、尺寸、区域、屏幕、snap、divergence、trim 及来源 | 未知必需属性、保留语义与前驱歧义按实际消费阶段诊断 |
 | 原生绑定 | 同一来源与容器内的唯一 JOC/OAMD 配对；默认数据集、信号身份、精确样本时间、唯一 LFE 旁路 | 基础声道含 LFE2 时，重构输入检查返回 `OOA_UNSUPPORTED`。基础布局合格且槽位顺序明确时，OAMD 声明 LFE2 或多个 LFE 在绑定阶段返回 `OOA_BINDING_UNRESOLVED`。详见[排除项与诊断](PROFILE.md#排除项与诊断) |
-| [TrueHD 兼容呈现](formats/truehd.md) | 构建目录的 `ooa_truehd_decode` 从 major sync 读取 48 kHz 连续 FBA。单子流支持单声道、立体声，双子流支持 5.1(side)。支持 0x31EA 的定长与三套 Huffman 残差、FIR 预测、矩阵、重排和流尾裁剪，输出交织 s24le | 仅覆盖文档列出的块工具。IIR、噪声矩阵、第三或第四子流、容器及宿主解码接口待实现 |
+| [TrueHD 兼容呈现](formats/truehd.md) | 构建目录的 `ooa_truehd_decode` 从 major sync 读取 48 kHz 连续 FBA。0x31EA 和 0x31EB 支持单声道、立体声、5.1(side)、7.1、顶前或顶侧 5.1.2 的限定组合。按呈现掩码选择参与解码的物理子流，输出交织 s24le | 已验证自写三子流与组合编码样本。四子流文件须显式选择兼容呈现。所选矩阵的非零噪声、IIR、0x31EC、容器和宿主解码接口待实现 |
 | [TrueHD 声明与时间](formats/truehd.md) | `ooa_truehd_probe` 列出 FBA 的呈现依赖与第四呈现的床、ISF、动态对象。可核对外部 OAMD 槽位，在 48 kHz 下按指定 AU 和外层偏移计算更新、渐变及活动列 | 时间锚点与载荷由调用方提供。内嵌提取、第四呈现 PCM 与场景绑定仍待验证 |
 | 文件工具 | AC-3/E-AC-3 裸流及已启用的 MOV/MP4、Matroska、WAVE 解复用；`tracks` 列出容器流，`programmes` 列出所选音轨首个完整 AU 中的独立节目及其 dependent 数，`--stream` 选择实际索引，`--programme 0…7` 选择轨内节目 | 文件 CLI 依赖带文件 I/O 的构建；单候选自动选择，多候选需显式选择。Matroska 支持三种 lacing 的块级首尾裁剪及 CodecDelay 交集，见[验证记录](VALIDATION.md#matroska-block-级裁剪)。编码类型与完整对象渲染资格分别检查 |
 

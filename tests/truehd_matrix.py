@@ -9,35 +9,42 @@ from pathlib import Path
 from truehd_probe import four, major, polynomial_mod, unit, word
 
 
-def segment(first, residuals, *, steps=(), shifts=(), assignment=(), matrices=(), bypass=('',)):
+def segment(first, residuals, *, steps=(), shifts=(), assignment=(), matrices=(), bypass=('',),
+            sync=0x31ea, time=0, check=0, noise=0, lengths=(40,)):
     channels = first + len(residuals)
     steps = steps or (0,) * channels
     shifts = shifts or (0,) * channels
     assignment = assignment or range(channels)
 
-    # One 40-sample restart block. Both substreams use 0x31ea.
-    fields = f'{0x31ea:014b}{0:016b}{first:04b}' + f'{channels-1:04b}' * 2
+    fields = f'{sync:014b}{time:016b}{first:04b}' + f'{channels-1:04b}' * 2
     fields += '0' * 27 + f'{max(shifts):04b}{8+max(steps[first:]):05b}' + '11000' * 2
-    fields += '0' * 25 + ''.join(f'{dest:06b}' for dest in assignment)
+    fields += f'0{check:08b}' + '0' * 16 + ''.join(f'{dest:06b}' for dest in assignment)
     crc = polynomial_mod(int(fields, 2), 0x11d)
-    bits = '11' + fields + f'{crc:08b}' + '01' + f'{40:09b}'
+    bits = '11' + fields + f'{crc:08b}' + '01' + f'{lengths[0]:09b}'
     bits += '1' + f'{len(matrices):04b}' if matrices else '0'
     for target, fraction, has_bypass, numerators in matrices:
         bits += f'{target:04b}{fraction:04b}{has_bypass:01b}'
         width = fraction + 2
-        for source in range(channels + 2):
+        for source in range(channels + (2 if sync == 0x31ea else 0)):
             if source in numerators:
                 value = numerators[source] % (1 << width)
                 bits += '1' + f'{value:0{width}b}'
             else:
                 bits += '0'
+        if sync == 0x31eb:
+            bits += f'{noise:04b}'
     bits += '1' + ''.join(f'{n:04b}' for n in shifts)
     bits += '1' + ''.join(f'{n:04b}' for n in steps)
 
     # Book 0, no filter or offset. Eight raw bits per coded channel.
     bits += ''.join('100000' + f'{8+step:05b}' for step in steps[first:])
     samples = ''.join(f'{x+128:08b}' for x in residuals)
-    bits += ''.join(bypass[i % len(bypass)] + samples for i in range(40)) + '1'
+    for block, length in enumerate(lengths):
+        if block:
+            # Non-restart header, update only the block size.
+            bits += '01001' + f'{length:09b}' + '000' + '0' * len(residuals)
+        bits += ''.join(bypass[i % len(bypass)] + samples for i in range(length))
+    bits += '1'
     bits += '0' * (-len(bits) % 16)
     return int(bits, 2).to_bytes(len(bits) // 8, 'big')
 

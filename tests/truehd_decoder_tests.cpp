@@ -83,6 +83,45 @@ void selective_updates() {
     }
 }
 
+void eight_channels() {
+    // Constant offsets 1..8 in three substreams (2+4+2). Only the main
+    // header changes for the two height layouts. The minor AU omits all parameters.
+    constexpr auto seven = hex("6044ffc8f8726fba0007804fb752000000008c7f307c00000000000000001f12"
+                               "200e20212031f1eafff0011000000008420000000003fe8a0480010120008040f54f"
+                               "f1eafff025500000000842000000000210620ab88a0480030120010048005012001804007bc3"
+                               "f1ebfff067700000000842000000000210620a30eb88a04800701200200466b9");
+    constexpr auto minor_unit = hex("d00bfff06002600460064000e91d4000e91d4000e91d");
+    constexpr auto top_front = hex("f8726fba0007801fb752000000008c7f307c0000000000000000a69f");
+    constexpr auto top_side = hex("f8726fba0007801fb752080000008c7f307c00000000000000006566");
+    TruehdDecoder decoder;
+    TruehdPcmResult held;
+    for (auto byte : seven) held = decoder.push(Bytes(&byte, 1));
+    CHECK(held.status == TruehdStatus::unit_ready && held.frames == 40 && held.channels == 8);
+    CHECK(held.presentation == 2 && held.substream_mask == 7);
+    CHECK(held.speakers.size() == 8 && held.speakers[4] == SpeakerRole::side_left);
+    CHECK(held.speakers[6] == SpeakerRole::rear_left);
+    for (unsigned i = 0; i < held.pcm.size(); ++i)
+        CHECK(held.pcm[i] == static_cast<int>(i % 8) + 1);
+    const auto more = decoder.push(minor_unit);
+    CHECK(more.output_sample == 65560 && more.pcm == held.pcm && more.byte_offset == seven.size());
+    for (const auto& header : {top_front, top_side}) {
+        auto stream = seven;
+        std::copy(header.begin(), header.end(), stream.begin() + 4);
+        decoder.reset();
+        const auto result = decoder.push(stream);
+        CHECK(result.channels == 8 && result.speakers.size() == 8 && result.pcm == held.pcm);
+        CHECK(result.speakers[4] == SpeakerRole::surround_left);
+        CHECK(result.speakers[6] == (header == top_front ? SpeakerRole::top_front_left : SpeakerRole::top_side_left));
+        CHECK(held.speakers[6] == SpeakerRole::rear_left);
+    }
+    TruehdDecoder selected(TruehdPresentation::six_channel);
+    CHECK(selected.push(seven).frames == 40);
+    selected.reset();
+    const auto six = selected.push(seven);
+    CHECK(six.channels == 6 && six.presentation == 1 && six.substream_mask == 3);
+    CHECK(six.pcm[5] == 6 && six.pcm[6] == 1);
+}
+
 void failures() {
     // Independent header and segment CRCs are valid. The second restart
     // declares 1 for the preceding PCM check instead of the expected zero.
@@ -128,6 +167,7 @@ void failures() {
 int main() try {
     chunked();
     selective_updates();
+    eight_channels();
     failures();
     return 0;
 } catch (const std::exception& error) {

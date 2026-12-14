@@ -118,7 +118,8 @@ std::size_t read_major(Bytes au, TruehdPresentations& map) {
     map.samples_per_unit = 40U << shift;
     map.six_channel_assignment = (word(au, 9) >> 7) & 31;
     map.eight_channel_assignment = word(au, 10) & 0x1fff;
-    map.standard_layout = !(au[8] & 0x0c) && !(word(au, 14) & 0x0800);
+    map.standard_layout = !(au[8] & 0x0c);
+    map.top_side_assignment = (word(au, 14) & 0x0800) != 0;
     map.mono = (au[9] >> 6) == 3;
     map.substreams = au[20] >> 4;
     if (!map.substreams || map.substreams > 4) throw Failure{"unsupported_substreams"};
@@ -132,6 +133,7 @@ unsigned read_restart(Bytes segment, unsigned index, TruehdRestart& restart) {
     constexpr unsigned expected[]{0xf1ea, 0xf1ea, 0xf1eb, 0xf1ec};
     if (marker != expected[index] && !(index == 1 && marker == 0xf1eb))
         throw Failure{"bad_restart_sync"};
+    restart.sync_word = marker & 0x3fff;
     if (segment.size() < 6) throw Failure{"short_restart"};
     // The two block flags precede the restart. ch_assign has max_matrix_chan+1 entries.
     restart.first_channel = segment[4] >> 4;

@@ -4,13 +4,15 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <optional>
 
 namespace ooa {
 namespace {
 using Sample = std::int32_t;
-using Row = std::array<Sample, 6>;
+constexpr auto max_channels = TruehdPcmResult::max_channels;
+using Row = std::array<Sample, max_channels>;
 using Samples = std::array<Row, 40>;
 
 struct Failure { std::string_view reason; };
@@ -72,12 +74,12 @@ struct Matrix {
 struct Substream {
     TruehdRestart restart;
     unsigned flags{255}, length{8};
-    std::array<unsigned, 6> quant{}, shift{};
-    std::array<Channel, 6> channel{};
-    std::array<Matrix, 6> matrices{};
+    std::array<unsigned, max_channels> quant{}, shift{};
+    std::array<Channel, max_channels> channel{};
+    std::array<Matrix, max_channels> matrices{};
     unsigned matrix_count{};
 
-    void read_matrices(Syntax& s) {
+    void read_matrices(Syntax& s, bool final) {
         matrix_count = s.read(4);
         if (matrix_count > matrices.size()) throw Failure{"unsupported_matrix_count"};
         for (unsigned i = 0; i < matrix_count; ++i) {
@@ -89,18 +91,26 @@ struct Substream {
                 throw Failure{"invalid_matrix"};
             for (unsigned j = 0; j <= restart.last_matrix_channel; ++j)
                 m.coefficients[j] = s.read(1) ? s.signed_field(m.precision + 2) : 0;
-            // The last two optional columns address generated noise signals.
-            if (s.read(1) || s.read(1)) throw Failure{"unsupported_noise_matrix"};
+            // Lower presentations still consume coefficients and bypass bits,
+            // but their noise never enters the selected output matrix.
+            bool noise = false;
+            if (restart.sync_word == 0x31ea) {
+                for (unsigned k = 0; k < 2; ++k)
+                    if (s.read(1) && s.read(m.precision + 2)) noise = true;
+            } else {
+                noise = s.read(4) != 0;
+            }
+            if (final && noise) throw Failure{"unsupported_noise_matrix"};
         }
     }
 
-    void parameters(Syntax& s) {
+    void parameters(Syntax& s, bool final) {
         // Bit zero gates the next presence mask itself. The other seven bits
         // run from block size (MSB) down to the per-channel entropy offset.
         const auto update = [&](unsigned bit) { return (flags & bit) && s.read(1); };
         if (update(0x01)) flags = s.read(8);
         if (update(0x80)) length = s.read(9);
-        if (update(0x40)) read_matrices(s);
+        if (update(0x40)) read_matrices(s, final);
         if (update(0x20)) {
             for (unsigned i = 0; i <= restart.last_matrix_channel; ++i) {
                 shift[i] = s.read(4);
@@ -122,7 +132,7 @@ struct Substream {
     }
 
     void read_row(Syntax& s, Row& row, bool final) {
-        std::array<unsigned, 6> bypass{};
+        std::array<unsigned, max_channels> bypass{};
         for (unsigned i = 0; i < matrix_count; ++i)
             if (matrices[i].bypass) bypass[i] = s.read(1);
         for (unsigned i = restart.first_channel; i <= restart.last_channel; ++i)
@@ -141,13 +151,11 @@ struct Substream {
             if (value < -8388608 || value > 8388607) throw Failure{"matrix_out_of_range"};
             row[m.target] = static_cast<Sample>(value);
         }
-        Row output{};
         for (unsigned i = 0; i <= restart.last_matrix_channel; ++i) {
             const auto value = std::int64_t{row[i]} * (1 << shift[i]);
             if (value < -8388608 || value > 8388607) throw Failure{"output_out_of_range"};
-            output[restart.assignment[i]] = static_cast<Sample>(value);
+            row[i] = static_cast<Sample>(value);
         }
-        row = output;
     }
 
     // Parse terminators only at a verified block boundary. Their bit patterns
@@ -156,13 +164,13 @@ struct Substream {
         Syntax s{BitReader(data)};
         if (major && !s.bits.skip(restart.block_header_bit)) throw Failure{"short_restart"};
         unsigned frames = 0;
+        const unsigned limit = restart.sync_word == 0x31ea ? 4 : 2; // §4.6.1
         for (unsigned block = 0;; ++block) {
-            // §4.6.1 limits 0x31EA to four blocks even when five would fit.
-            if (block >= 4) throw Failure{"too_many_blocks"};
-            if (major && !block) parameters(s);
+            if (block >= limit) throw Failure{"too_many_blocks"};
+            if (major && !block) parameters(s, final);
             else if (s.read(1)) {
                 if (s.read(1)) throw Failure{"unexpected_restart"};
-                parameters(s);
+                parameters(s, final);
             }
             if (length < 8 || length > samples.size() - frames) throw Failure{"bad_block_size"};
             for (unsigned i = 0; i < length; ++i) read_row(s, samples[frames++], final);
@@ -180,48 +188,100 @@ struct Substream {
     }
 };
 
-unsigned channel_count(const TruehdPresentations& map) {
+struct Selection {
+    unsigned index{}, mask{};
+    std::span<const SpeakerRole> speakers{};
+    unsigned last() const { return static_cast<unsigned>(std::bit_width(mask)) - 1; }
+};
+
+// The 8-channel presentation can be a copy, an independent substream, or
+// a combination. Select by dependency bits, not by physical substream count.
+Selection select(const TruehdPresentations& map, TruehdPresentation requested) {
+    using enum SpeakerRole;
+    static constexpr SpeakerRole mono[]{centre};
+    static constexpr SpeakerRole stereo[]{front_left, front_right};
+    static constexpr SpeakerRole surround[]{front_left, front_right, centre, lfe,
+                                             surround_left, surround_right};
+    static constexpr SpeakerRole seven[]{front_left, front_right, centre, lfe,
+                                          side_left, side_right, rear_left, rear_right};
+    static constexpr SpeakerRole front_height[]{front_left, front_right, centre, lfe,
+                                                 surround_left, surround_right, top_front_left, top_front_right};
+    static constexpr SpeakerRole side_height[]{front_left, front_right, centre, lfe,
+                                                surround_left, surround_right, top_side_left, top_side_right};
     if (map.sample_rate != 48000) throw Failure{"requires_48khz"};
-    if (map.substreams > 2) throw Failure{"unsupported_presentation"};
-    // For this profile the 8-channel presentation copies the 6-channel one.
-    if (!map.standard_layout || map.six_channel_assignment != map.eight_channel_assignment)
+    const auto index = requested == TruehdPresentation::automatic
+                           ? map.substreams - 1
+                           : static_cast<unsigned>(requested);
+    if (index > 2) throw Failure{"unsupported_presentation"};
+    const auto mask = map.masks[index];
+    if (requested == TruehdPresentation::automatic && !(mask & (1U << index)))
+        throw Failure{"unsupported_presentation"};
+
+    if (!map.standard_layout) throw Failure{"unsupported_layout"};
+    // Tables 7, 10 and 11. Copied presentations must describe the same speakers.
+    if (map.masks[1] == 1 && map.six_channel_assignment != (map.mono ? 2U : 1U))
         throw Failure{"inconsistent_layout"};
-    if (map.substreams == 1 && map.mono && map.six_channel_assignment == 2) return 1;
-    if (map.substreams == 1 && !map.mono && map.six_channel_assignment == 1) return 2;
-    if (map.substreams == 2 && map.masks[1] == 3 && map.masks[2] == 3 &&
-        map.six_channel_assignment == 15) return 6;
-    throw Failure{"unsupported_presentation"};
+    if (map.masks[2] < 4) {
+        const auto source = map.masks[2] == 1 ? (map.mono ? 2U : 1U) : map.six_channel_assignment;
+        if (map.top_side_assignment || map.eight_channel_assignment != source)
+            throw Failure{"inconsistent_layout"};
+    }
+    if (mask == 1) {
+        if (map.mono) return {index, mask, mono};
+        return {index, mask, stereo};
+    }
+    if (mask < 4 && map.six_channel_assignment == 0x0f) return {index, mask, surround};
+    if (mask >= 4) {
+        if (map.eight_channel_assignment == 0x4f && !map.top_side_assignment)
+            return {index, mask, seven};
+        if (map.eight_channel_assignment == 0x1f) {
+            if (map.top_side_assignment) return {index, mask, side_height};
+            return {index, mask, front_height};
+        }
+    }
+    throw Failure{"unsupported_layout"};
 }
 } // namespace
 
 struct TruehdDecoder::State {
     TruehdProbe probe;
-    std::array<Substream, 2> streams{};
-    unsigned channels{};
+    std::array<Substream, 3> streams{};
+    Selection selected;
     bool terminated{};
     std::string_view error;
     std::uint64_t error_offset{};
     std::uint32_t check{};
 
-    void initialize(const TruehdUnit& unit, const TruehdPresentations& map) {
-        const auto count = channel_count(map);
-        if (channels && count != channels) throw Failure{"layout_changed"};
-        // The first restart can follow an arbitrary seek. Later restarts
-        // carry the byte-folded PCM check of the preceding interval.
-        if (channels) {
+    void initialize(const TruehdUnit& unit, TruehdPresentation requested) {
+        const auto& map = probe.presentations();
+        const auto next = select(map, requested);
+        const auto last = next.last();
+        if (selected.mask) {
+            if (selected.index != next.index || !std::ranges::equal(selected.speakers, next.speakers))
+                throw Failure{"layout_changed"};
+            // Only a continuous interval has a predecessor to check.
             const auto folded = check ^ (check >> 16);
-            if (((folded ^ (folded >> 8)) & 255) != unit.restart[map.substreams - 1].previous_check)
+            if (((folded ^ (folded >> 8)) & 255) != unit.restart[last].previous_check)
                 throw Failure{"lossless_check"};
         }
         check = 0;
-        channels = count;
-        for (unsigned i = 0; i < map.substreams; ++i) {
+        unsigned covered = 0;
+        for (unsigned i = 0; i <= last; ++i) {
+            if (!(next.mask & (1U << i))) continue;
             const auto& r = unit.restart[i];
-            const auto end = i == 0 ? std::min(2U, channels) : channels;
-            if (unit.segments[i][1] != 0xea || r.error_protect || r.first_channel != i * 2 ||
-                r.last_channel + 1 != end || r.last_matrix_channel != r.last_channel)
+            const auto end = r.last_channel + 1;
+            if (r.error_protect || r.first_channel != covered || end <= covered ||
+                end > next.speakers.size() || r.last_matrix_channel != r.last_channel)
                 throw Failure{"unsupported_restart"};
-            std::array<bool, 6> assigned{};
+            if (i == 0 && end != (map.mono ? 1U : 2U)) throw Failure{"inconsistent_layout"};
+            if (i == 1 && (next.mask & 3) == map.masks[1]) {
+                // The same physical prefix also supplies the 6-channel presentation.
+                // Its L/R, Ls/Rs and Tfl/Tfr bits each contribute a pair (Table 7).
+                const auto groups = map.six_channel_assignment;
+                const auto width = std::popcount(groups) + std::popcount(groups & 0x19U);
+                if (end != static_cast<unsigned>(width)) throw Failure{"inconsistent_layout"};
+            }
+            std::array<bool, max_channels> assigned{};
             for (unsigned j = 0; j < end; ++j) {
                 const auto index = r.assignment[j];
                 if (index >= end || assigned[index]) throw Failure{"channel_assignment"};
@@ -229,34 +289,46 @@ struct TruehdDecoder::State {
             }
             streams[i] = {};
             streams[i].restart = r;
+            covered = end;
         }
+        if (covered != next.speakers.size()) throw Failure{"incomplete_presentation"};
+        selected = next;
     }
 
-    void decode(const TruehdUnit& unit, TruehdPcmResult& result) {
-        const auto& map = probe.presentations();
-        if (unit.major) initialize(unit, map);
+    void decode(const TruehdUnit& unit, TruehdPcmResult& result, TruehdPresentation requested) {
+        if (unit.major) initialize(unit, requested);
         Samples samples{};
         std::optional<unsigned> tail;
-        for (unsigned i = 0; i < map.substreams; ++i) {
-            const auto trim = streams[i].decode(unit.segments[i], unit.major, i + 1 == map.substreams, samples);
-            if (i && trim != tail) throw Failure{"inconsistent_tail"};
+        const auto first = static_cast<unsigned>(std::countr_zero(selected.mask));
+        const auto last = selected.last();
+        for (unsigned i = first; i <= last; ++i) {
+            if (!(selected.mask & (1U << i))) continue;
+            const auto trim = streams[i].decode(unit.segments[i], unit.major, i == last, samples);
+            if (i != first && trim != tail) throw Failure{"inconsistent_tail"};
             tail = trim;
         }
         terminated = tail.has_value();
         result.frames = 40 - tail.value_or(0);
-        result.channels = channels;
+        result.speakers = selected.speakers;
+        result.channels = static_cast<unsigned>(selected.speakers.size());
+        result.presentation = selected.index;
+        result.substream_mask = selected.mask;
         result.output_sample = unit.output_sample;
+        const auto& assignment = streams[last].restart.assignment;
         for (unsigned i = 0; i < result.frames; ++i) {
-            for (unsigned j = 0; j < channels; ++j) {
+            for (unsigned j = 0; j < result.channels; ++j) {
+                // lossless_check uses shifted matrix columns before ch_assign.
                 const auto sample = samples[i][j];
                 check ^= (static_cast<std::uint32_t>(sample) & 0xffffffU) << j;
-                result.pcm[i * channels + j] = sample;
+                result.pcm[i * result.channels + assignment[j]] = sample;
             }
         }
     }
 };
 
-TruehdDecoder::TruehdDecoder() : state_(std::make_unique<State>()) {}
+TruehdDecoder::TruehdDecoder() : TruehdDecoder(TruehdPresentation::automatic) {}
+TruehdDecoder::TruehdDecoder(TruehdPresentation presentation)
+    : state_(std::make_unique<State>()), presentation_(presentation) {}
 TruehdDecoder::~TruehdDecoder() = default;
 
 TruehdPcmResult TruehdDecoder::push(std::span<const std::uint8_t> bytes) {
@@ -267,7 +339,7 @@ TruehdPcmResult TruehdDecoder::push(std::span<const std::uint8_t> bytes) {
     TruehdPcmResult result{input.status, input.consumed_bytes, input.byte_offset, input.error};
     if (input.status == TruehdStatus::unit_ready) {
         try {
-            state.decode(input.unit, result);
+            state.decode(input.unit, result, presentation_);
             if (state.terminated) state.error_offset = input.byte_offset + input.unit.byte_count;
         } catch (const Failure& failure) {
             state.error_offset = input.byte_offset;
