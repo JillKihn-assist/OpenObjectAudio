@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ooa/dts_uhd_scene.hpp>
+#include <ooa/dts_uhd_xll.hpp>
+
+#include <limits>
+#include <map>
+#include <utility>
+
+namespace ooa {
+
+void DtsUhdSceneDecoder::reset() noexcept {
+    objects_.reset();
+    next_sample_.reset();
+}
+
+DtsUhdSceneResult DtsUhdSceneDecoder::decode(const DtsUhdDirectory& frame, std::uint64_t epoch,
+                                              std::int64_t start_sample) {
+    // Only a completely bound frame can supply predictive state.
+    const auto expected = std::exchange(next_sample_, std::nullopt);
+    if (!frame.sync_frame && (epoch != epoch_ || expected != start_sample))
+        return {"dts_uhd_scene_sync_required", {}, DtsUhdSceneStage::timeline};
+    if (frame.clock_rate != 48000 || frame.sample_rate != frame.clock_rate)
+        return {"unsupported_dts_uhd_object_clock", {}, DtsUhdSceneStage::timeline};
+    if (start_sample > std::numeric_limits<std::int64_t>::max() - frame.samples)
+        return {"invalid_dts_uhd_scene_interval", {}, DtsUhdSceneStage::timeline};
+    if (frame.interactive_limits) return {"unsupported_dts_uhd_interactive_limits", {}, DtsUhdSceneStage::metadata};
+    if (frame.metadata.size() > 1) return {"unsupported_dts_uhd_multiple_metadata_chunks", {}, DtsUhdSceneStage::metadata};
+
+    std::span<const std::uint8_t> metadata;
+    if (!frame.metadata.empty()) metadata = frame.metadata.front().bytes;
+    const auto objects = objects_.parse(metadata, frame.sync_frame, frame.samples);
+    if (!objects) return {objects.error, {}, DtsUhdSceneStage::metadata};
+    auto audio = decode_dts_uhd_xll(frame);
+    if (!audio) return {audio.error, {}, DtsUhdSceneStage::audio};
+
+    // TS 103 491 Table 4-2: a navigation index identifies an XLL channel
+    // within the logical audio chunk, independently of chunk packing order.
+    SceneFrameData data;
+    data.info = {epoch, audio.sample_rate, start_sample, audio.frames, {}};
+    data.planes.reserve(audio.signals.size());
+    std::map<std::pair<unsigned, unsigned>, SignalId> signals;
+    for (auto& signal : audio.signals) {
+        const SignalId id{1u + 256u * signal.chunk_index + signal.channel_index};
+        signals[{signal.chunk_index, signal.channel_index}] = id;
+        data.planes.push_back({id, std::move(signal.pcm)});
+    }
+
+    data.elements.reserve(objects.sources.size());
+    for (const auto& source : objects.sources) {
+        auto signal = signals.find({source.audio_chunk_index, source.waveform_index});
+        if (signal == signals.end()) return {"missing_dts_uhd_object_waveform"};
+        const auto id = std::exchange(signal->second, SignalId{});
+        if (id == SignalId{}) return {"unsupported_dts_uhd_shared_waveform"};
+        if (!source.active) continue;
+        if (source.smoothing_code != 0u) return {"unsupported_dts_uhd_object_smoothing"};
+
+        MonoObject object;
+        object.signal = id;
+        for (const auto& point : source.points) {
+            // TS 103 584 §§5.2.1, 5.2.4: azimuth increases to the right.
+            // With lambda=0 the new gains apply at the first sample of the
+            // period. No trajectory is implied between the sampled points.
+            if (point.radius != 1.0) return {"unsupported_dts_uhd_object_radius"};
+            const auto position = to_cartesian({-point.azimuth_degrees, point.elevation_degrees, point.radius});
+            const ObjectState state{*position, point.gain};
+            const auto at = start_sample + point.sample_offset;
+            const PhysicalRamp step{at, at, state, state};
+            if (point.sample_offset == 0) object.initial = step;
+            else object.updates.emplace_back(step);
+        }
+        const ElementId element{1u + 256u * source.object_id + source.source_index};
+        data.elements.push_back({element, std::move(object)});
+    }
+    if (data.planes.size() != objects.sources.size()) return {"unbound_dts_uhd_waveform"};
+
+    auto scene = SceneFrame::create(data);
+    if (!scene) return {"invalid_dts_uhd_scene"};
+    epoch_ = epoch;
+    next_sample_ = start_sample + frame.samples;
+    return {{}, std::move(scene.frame)};
+}
+
+} // namespace ooa

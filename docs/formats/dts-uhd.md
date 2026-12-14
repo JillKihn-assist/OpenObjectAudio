@@ -1,5 +1,7 @@
 # DTS-UHD 声道混合帧检查
 
+本页限定完整声道混合的 ACE 目录。通用混合中的独立信号与运动轨迹见 [XLL 点对象](dts-uhd-objects.md)。
+
 `ooa_streams inspect dts-uhd INPUT` 逐帧读取从同步帧开始的 DTS-UHD 裸流，输出字节偏移、帧长、同步标志、采样率、标称样本数以及帧目录（FTOC）、元数据和音频三段的长度。TS、MP4 等容器需先解封装。
 
 检查范围是 [ETSI TS 103 491 V1.2.1 附录 F.2.2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=269) 中可由帧目录确认的 Profile 2 特征。声道混合标志为 1，只有一个呈现，每帧包含一个类型为 `0x01` 的 ACE 音频块。元数据与音频块按声明长度跳过。完整 Profile 2 合规验证还需检查声道掩码、最多 9 个全频声道与 1 个 LFE、ACE 语法以及相应容器的声明。DTS-HD 扩展子流中的 DTS:X 标识属于另一种载体。此检查器未提供 ACE 解码、Profile 3 对象绑定或空间渲染。

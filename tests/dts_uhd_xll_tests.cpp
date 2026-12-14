@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ooa/dts_uhd_xll.hpp>
+
+#include "fixtures/dts_uhd_object_stream.hpp"
+
+#include <algorithm>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+namespace {
+using namespace ooa;
+using uhd_fixture::Audio;
+using uhd_fixture::Bits;
+using uhd_fixture::Bytes;
+
+void check(bool ok, const char* expression, int line) {
+    if (!ok) throw std::runtime_error(std::to_string(line) + ": " + expression);
+}
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+DtsUhdXllResult decode(const std::vector<Audio>& audio, unsigned samples = 512) {
+    const auto bytes = uhd_fixture::frame(true, {}, audio, false, samples);
+    const auto parsed = DtsUhdDirectoryProbe{}.probe_frame(bytes, true);
+    CHECK(parsed.status == DtsProbeStatus::frame_ready);
+    CHECK(parsed.consumed_bytes == bytes.size());
+    return decode_dts_uhd_xll(parsed.frame);
+}
+
+void reject(const std::vector<Audio>& audio, unsigned samples = 512) {
+    const auto result = decode(audio, samples);
+    CHECK(!result && !result.error.empty() && result.signals.empty());
+}
+
+void independent_planes() {
+    for (unsigned samples : {512U, 1024U}) {
+        const auto [header, payload] = dts_uhd_fixture::xll(samples);
+        const auto result = decode({{9, 0x40, header}, {201, 0x41, payload}}, samples);
+        CHECK(result && result.sample_rate == 48000 && result.frames == samples);
+        CHECK(result.signals.size() == 2);
+        for (unsigned ch = 0; ch < 2; ++ch) {
+            const auto& signal = result.signals[ch];
+            CHECK(signal.chunk_index == 201 && signal.channel_index == ch);
+            CHECK(signal.pcm.size() == samples);
+            for (unsigned i = 0; i < samples; ++i)
+                CHECK(signal.pcm[i] == static_cast<float>(dts_uhd_fixture::sample(ch, i)) / 32768);
+        }
+    }
+}
+
+// A mono 24-bit Rice signal, optionally preceded by sixteen 16-bit
+// first differences in reversed channel order. Each set reuses its
+// own coding parameters at the boundary between the two segments.
+Bytes channel_sets(bool pair) {
+    Bytes data;
+    const auto append = [&](const Bits& bits) {
+        data.insert(data.end(), bits.data.begin(), bits.data.end());
+    };
+    if (pair) {
+        Bits a;
+        a.put(10, 29); a.put(4, 15); a.put(16, 0xffff);
+        a.put(5, 15); a.put(5, 15); a.put(4, 12);
+        a.put(5, 0); a.put(1, 1);
+        for (unsigned ch = 0; ch < 16; ++ch) a.put(4, 15 - ch);
+        a.put(8, 0); // All pair gains zero.
+        for (unsigned ch = 0; ch < 16; ++ch) a.put(4, 0);
+        for (unsigned ch = 0; ch < 16; ++ch) a.put(2, 1);
+        a.crc();
+        append(a);
+    }
+    Bits b;
+    b.put(10, 7); b.put(4, 0); b.put(1, 1);
+    b.put(5, 23); b.put(5, 23); b.put(4, 12);
+    b.put(12, 0); // Independent mono with no prediction.
+    b.crc();
+    append(b);
+    Bits navi;
+    const auto segment = [&](const Bits& bits) {
+        navi.put(12, static_cast<unsigned>(bits.data.size() - 1));
+        append(bits);
+    };
+    for (unsigned index = 0; index < 2; ++index) {
+        if (pair) {
+            Bits linear;
+            if (index) linear.put(1, 1);
+            else {
+                linear.put(2, 2);
+                linear.put(5, 0); linear.put(5, 5); // 6-bit signed residuals.
+            }
+            for (unsigned ch = 0; ch < 16; ++ch)
+                for (unsigned i = 0; i < 256; ++i) linear.put(6, 2 * (16 - ch));
+            segment(linear);
+        }
+        Bits rice;
+        if (index) rice.put(1, 1);
+        else {
+            rice.put(2, 3);
+            rice.put(5, 0); rice.put(5, 18);
+        }
+        for (unsigned i = 0; i < 256; ++i) {
+            rice.put(1, 1);
+            rice.put(18, (i % 2 == pair) ? 262143 : 131072);
+        }
+        segment(rice);
+    }
+    navi.crc();
+    append(navi);
+    return data;
+}
+
+Bytes common_header(unsigned sets, unsigned segment_exponent, unsigned bytes) {
+    const unsigned size = 16 + (4 - bytes % 4) % 4;
+    Bits header;
+    header.put(32, 0x41a29547); header.put(4, 0); header.put(8, size - 1);
+    header.put(5, 15); header.put(16, bytes + size - 1);
+    header.put(4, sets - 1); header.put(4, 1); header.put(4, segment_exponent);
+    header.put(5, 11); header.put(8, 0);
+    header.data.resize(size - 2);
+    header.crc(4);
+    return header.data;
+}
+
+void multi_set_navigation() {
+    const auto one = channel_sets(false);
+    auto two = channel_sets(true);
+    const auto header = common_header(3, 8, static_cast<unsigned>(one.size() + two.size()));
+    const auto result = decode({{0, 0x40, header}, {90, 0x41, one}, {7, 0x42, two}});
+    CHECK(result && result.frames == 512 && result.signals.size() == 18);
+    for (unsigned index = 0; index < 18; ++index) {
+        const auto& signal = result.signals[index];
+        CHECK(signal.chunk_index == (index == 0 ? 90 : 7));
+        CHECK(signal.channel_index == (index == 0 ? 0 : index - 1));
+        CHECK(signal.pcm.size() == 512);
+        for (unsigned i = 0; i < 512; ++i) {
+            if (index == 0 || index == 17) {
+                const bool negative = (i % 2 == (index == 17));
+                CHECK(signal.pcm[i] == (negative ? -1.0f / 64 : 1.0f / 128));
+            } else {
+                CHECK(signal.pcm[i] == static_cast<float>(index * (i + 1)) / 32768);
+            }
+        }
+    }
+
+    // A failure in the final channel set also invalidates earlier signals.
+    two[31] ^= 1; // Second sub-header.
+    reject({{0, 0x40, header}, {90, 0x41, one}, {7, 0x42, two}});
+    two[31] ^= 1;
+    two.back() ^= 1; // Shared NAVI.
+    reject({{0, 0x40, header}, {90, 0x41, one}, {7, 0x42, two}});
+}
+
+// Only rates above 48 kHz allow 512 samples per segment. In both
+// segments the last position carries a full-scale hybrid Rice outlier.
+void long_segments() {
+    Bits set, navi;
+    set.put(10, 7); set.put(4, 0); set.put(1, 1);
+    set.put(5, 23); set.put(5, 23); set.put(4, 13); set.put(12, 0);
+    set.crc();
+    for (unsigned index = 0; index < 2; ++index) {
+        Bits segment;
+        if (index) segment.put(1, 1);
+        else {
+            segment.put(3, 0b011); segment.put(5, 23); segment.put(10, 0);
+        }
+        segment.put(9, 1); segment.put(9, 511);
+        for (unsigned i = 0; i < 511; ++i) segment.put(1, 1);
+        segment.put(24, index ? 0xfffffe : 0xffffff);
+        navi.put(12, static_cast<unsigned>(segment.data.size() - 1));
+        set.data.insert(set.data.end(), segment.data.begin(), segment.data.end());
+    }
+    navi.crc();
+    set.data.insert(set.data.end(), navi.data.begin(), navi.data.end());
+    const auto header = common_header(1, 9, static_cast<unsigned>(set.data.size()));
+    DtsUhdDirectory frame;
+    frame.clock_rate = 48000;
+    frame.frame_duration = 512;
+    frame.sample_rate = 96000;
+    frame.samples = 1024;
+    frame.audio = {{0, 0x40, header}, {1, 0x41, set.data}};
+    const auto result = decode_dts_uhd_xll(frame);
+    CHECK(result && result.sample_rate == 96000 && result.signals.size() == 1);
+    const auto& plane = result.signals[0].pcm;
+    CHECK(plane.size() == 1024);
+    for (unsigned i = 0; i < plane.size(); ++i)
+        CHECK(plane[i] == (i == 511 ? -1.0f : i == 1023 ? 8388607.0f / 8388608 : 0.0f));
+}
+
+void boundaries() {
+    auto [header, payload] = dts_uhd_fixture::xll();
+    DtsUhdDirectory frame;
+    frame.audio = {{1, 0x41, payload}};
+    CHECK(decode_dts_uhd_xll(frame).error == "missing_dts_uhd_xll_header");
+    frame.audio[0].id = 1; // ACE is a different audio codec.
+    CHECK(decode_dts_uhd_xll(frame).error == "unsupported_dts_uhd_audio_codec");
+    reject({{0, 0x40, header}, {1, 0x42, payload}}); // Set count.
+    reject({{0, 0x40, header}, {1, 0x41, payload}}, 1024);
+    header.back() ^= 1;
+    reject({{0, 0x40, header}, {1, 0x41, payload}});
+    header.back() ^= 1;
+    auto shorter = payload;
+    shorter.pop_back();
+    reject({{0, 0x40, header}, {1, 0x41, shorter}});
+
+    // Recompute sub-header CRCs to exercise the actual signal contract.
+    const auto invalid_set = [&](unsigned byte, std::uint8_t mask) {
+        auto data = payload;
+        Bits sub{{data.begin(), data.begin() + 6}};
+        sub.data[byte] ^= mask;
+        sub.crc();
+        std::copy(sub.data.begin(), sub.data.end(), data.begin());
+        reject({{0, 0x40, header}, {1, 0x41, data}});
+    };
+    invalid_set(1, 1);    // One signal requires a lossy core.
+    invalid_set(3, 0x28); // 44.1 kHz set under a 48 kHz directory.
+    invalid_set(4, 0x20); // Speaker mapping coefficients.
+
+    // Preserve the combined data size while shifting a segment boundary.
+    // A truncated segment must never borrow bytes from the following one.
+    Bits navi;
+    navi.put(12, 1024); navi.put(12, 1025); navi.crc();
+    std::copy(navi.data.begin(), navi.data.end(), payload.end() - 5);
+    reject({{0, 0x40, header}, {1, 0x41, payload}});
+}
+} // namespace
+
+int main() try {
+    independent_planes();
+    multi_set_navigation();
+    long_segments();
+    boundaries();
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

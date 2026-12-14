@@ -3,6 +3,7 @@
 #include <ooa/dts_hd.hpp>
 #include <ooa/dts_probe.hpp>
 #include "crc.hpp"
+#include "xll.hpp"
 
 #include <bit>
 
@@ -11,9 +12,7 @@ namespace {
 using Bytes = std::span<const std::uint8_t>;
 using Kind = DtsHdComponentKind;
 struct Failure { std::string_view reason; };
-// Tables 7-9 and 8-5.
-constexpr unsigned rates[]{8000, 16000, 32000, 64000, 128000, 22050, 44100, 88200,
-                           176400, 352800, 12000, 24000, 48000, 96000, 192000, 384000};
+using dts::xll::rates;
 
 unsigned bit_count(unsigned mask) {
     return static_cast<unsigned>(std::popcount(mask));
@@ -73,20 +72,10 @@ void check_channel_sets(Fields& fields, Kind kind, std::size_t data_bytes) {
 // Tables 8-1, 8-4 and Figure 8-4. Only the first indicated sync is inspected.
 // The ExSS size bounds our view even when a later frame completes this XLL frame.
 void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXllFrame& xll) {
-    xll.version = header.read(4) + 1;
+    dts::xll::read_common(header, xll);
     if (xll.version != 1) return;
-    header.skip(8);
-    xll.byte_count = std::uint64_t{header.read(header.read(5) + 1)} + 1;
     if (xll.byte_count <= component.header_bytes) throw Failure{"exss_xll_frame_size"};
-    xll.channel_sets = header.read(4) + 1;
-    xll.segments = 1U << header.read(4);
-    xll.samples_per_segment = 1U << header.read(4);
     if (xll.samples_per_segment > 512) throw Failure{"xll_segment_samples"};
-    xll.segment_size_bits = header.read(5) + 1;
-    xll.band_crc = header.read(2);
-    xll.scalable_lsb = header.read(1);
-    header.skip(5);
-    if (xll.scalable_lsb) xll.fixed_lsb_width = header.read(4);
     if (xll.byte_count > data.size()) return;
 
     data = data.first(static_cast<std::size_t>(xll.byte_count));

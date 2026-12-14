@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ooa/dts_uhd_objects.hpp>
+
+#include "fixtures/dts_uhd_object_stream.hpp"
+
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+using dts_fixture::Bits;
+using dts_fixture::Bytes;
+using ooa::DtsUhdObjects;
+using uhd_fixture::variable;
+
+void check(bool ok, const char* expression, int line) {
+    if (!ok) throw std::runtime_error(std::to_string(line) + ": " + expression);
+}
+#define CHECK(expression) check(static_cast<bool>(expression), #expression, __LINE__)
+
+Bits header(bool sync, std::initializer_list<unsigned> ids) {
+    Bits b;
+    b.put(8, 1);
+    b.put(1, 0);
+    variable(b, static_cast<unsigned>(ids.size() - 1), {3, 4, 6, 8});
+    for (const auto id : ids) {
+        b.put(1, id > 15);
+        b.put(id > 15 ? 8 : 4, id);
+    }
+    if (sync) b.put(6, 0);
+    return b;
+}
+
+void source(Bits& b, unsigned chunk, unsigned wave, bool fixed = false, unsigned type = 6) {
+    b.put(1, 1); b.put(1, fixed); b.put(1, 1);
+    b.put(3, type); b.put(3, 7); b.put(1, 0);
+    variable(b, chunk, {1, 4, 4, 8});
+    variable(b, wave, {3, 3, 4, 8});
+    b.put(6, 0); // No loudness or interaction, single waveform, basic renderer.
+}
+
+void navigation_and_motion() {
+    DtsUhdObjects decoder;
+    const auto first = decoder.parse(dts_uhd_fixture::metadata(1024), true, 1024);
+    CHECK(first && first.samples == 1024 && first.sources.size() == 2);
+    const auto& a = first.sources[0];
+    const auto& b = first.sources[1];
+    CHECK(a.object_id == 7 && a.source_index == 0 && a.audio_chunk_index == 3 && a.waveform_index == 1);
+    CHECK(b.object_id == 11 && b.source_index == 0 && b.audio_chunk_index == 3 && b.waveform_index == 0);
+    CHECK(a.active && b.active && a.smoothing_code == 0 && b.smoothing_code == 0);
+    CHECK(a.points.size() == 2 && b.points.size() == 2);
+    CHECK(a.points[0].sample_offset == 0 && a.points[0].azimuth_degrees == -30);
+    CHECK(a.points[1].sample_offset == 512 && a.points[1].azimuth_degrees == 30);
+    CHECK(b.points[0].azimuth_degrees == 30 && b.points[1].azimuth_degrees == -30);
+    CHECK(a.points[1].gain == 1 && b.points[1].gain == 23170.0 / 32768);
+
+    // Reverse the metadata order. Inactive 11 holds then moves. 7 holds
+    // its final point and gets a new per-object smoothing coefficient.
+    auto next = header(false, {11, 7});
+    next.put(6, 0b100101); next.put(8, 47); next.put(2, 0);
+    next.put(5, 0b11001); next.put(5, 31); next.put(1, 0);
+    const auto second = decoder.parse(next.data, false, 1024);
+    CHECK(second && second.sources.size() == 2);
+    const auto& x = second.sources[0];
+    const auto& y = second.sources[1];
+    CHECK(!x.active && x.object_id == 11 && x.waveform_index == 0 && x.smoothing_code == 0);
+    CHECK(x.points[0].azimuth_degrees == -30 && x.points[1].azimuth_degrees == -110);
+    CHECK(y.active && y.object_id == 7 && y.waveform_index == 1 && y.smoothing_code == 31);
+    CHECK(y.points[0].azimuth_degrees == 30 && y.points[1].azimuth_degrees == 30);
+    CHECK(a.smoothing_code == 0 && a.points[0].azimuth_degrees == -30); // Owned first frame.
+}
+
+void multiple_sources() {
+    // Independently packed type 6, ID 9, two sources. Only the first
+    // source changes its azimuth at tick 512. Radius/elevation are held.
+    const Bytes md{1, 2, 0x40, 0xbb, 0xa1, 1, 0x1a, 0x16, 0x4e, 0xd0, 0xb1, 0x8c, 0};
+    DtsUhdObjects decoder;
+    const auto result = decoder.parse(md, true, 1024);
+    CHECK(result && result.sources.size() == 2);
+    const auto& a = result.sources[0];
+    const auto& b = result.sources[1];
+    CHECK(a.object_id == 9 && b.object_id == 9 && a.source_index == 0 && b.source_index == 1);
+    CHECK(a.waveform_index == 0 && b.waveform_index == 1);
+    CHECK(a.points[0].azimuth_degrees == -30 && a.points[1].azimuth_degrees == 30);
+    CHECK(a.points[1].elevation_degrees == 45 && a.points[1].radius == 0.5);
+    CHECK(b.points[1].radius == 1 && b.points[1].azimuth_degrees == 0 && b.points[1].elevation_degrees == 0);
+}
+
+void quantization() {
+    auto md = header(true, {0});
+    source(md, 255, 31);
+    md.put(2, 2); md.put(2, 2); // Gain and radius present, start at preset values.
+    md.put(1, 1); md.put(8, 193); md.put(2, 2); // Immediate azimuth, preset elevation.
+    for (unsigned code : {0u, 15u, 25u, 48u, 60u}) {
+        md.put(2, 3); md.put(6, code); // Update gain.
+        md.put(1, 1); md.put(6, 40);   // Outside the reference sphere.
+        md.put(1, 1); md.put(8, 255);
+        md.put(1, 1); md.put(7, 127);
+    }
+    md.put(4, 0); // Hold last two points, preset smoothing, no extension.
+    DtsUhdObjects decoder;
+    const auto result = decoder.parse(md.data, true, 4096);
+    CHECK(result && result.sources.size() == 1);
+    const auto& s = result.sources.front();
+    CHECK(s.audio_chunk_index == 255 && s.waveform_index == 31 && !s.smoothing_code);
+    CHECK(s.points.size() == 8 && s.points[0].azimuth_degrees == 110 && s.points[0].radius == 1);
+    CHECK(s.points[1].radius == 2 && s.points[1].azimuth_degrees == 178.5 && s.points[1].elevation_degrees == 90);
+    constexpr unsigned gain_q15[]{32768, 0, 1036, 3277, 16423, 32768, 32768, 32768};
+    for (unsigned i = 0; i < 8; ++i) {
+        CHECK(s.points[i].sample_offset == i * 512);
+        CHECK(s.points[i].gain == gain_q15[i] / 32768.0);
+    }
+}
+
+void lifetime() {
+    auto md = header(true, {223, 2});
+    source(md, 18, 7, true);
+    md.put(6, 1); // Default point and smoothing, followed by an extension.
+    md.put(8, 4); md.put(5, 21); // Five uninterpreted bits.
+    source(md, 18, 8);
+    md.put(6, 0);
+    DtsUhdObjects decoder;
+    const auto first = decoder.parse(md.data, true, 512);
+    CHECK(first && first.sources.size() == 2 && first.sources[1].waveform_index == 8);
+    auto replacement = header(false, {1});
+    source(replacement, 18, 9);
+    replacement.put(6, 0);
+    const auto held = decoder.parse(replacement.data, false, 512);
+    CHECK(held && held.sources.size() == 2 && held.sources[1].object_id == 223);
+    CHECK(held.sources[1].audio_chunk_index == 18 && held.sources[1].waveform_index == 7);
+    auto rejoined = header(false, {2});
+    source(rejoined, 1, 0);
+    rejoined.put(6, 0);
+    const auto rebound = decoder.parse(rejoined.data, false, 512);
+    CHECK(rebound && rebound.sources.size() == 2 && rebound.sources[0].audio_chunk_index == 1);
+    auto redundant = header(false, {223});
+    redundant.put(4, 0b1100);
+    CHECK(!decoder.parse(redundant.data, false, 512));
+    CHECK(!decoder.parse({}, false, 512)); // Error dropped history.
+    auto fixed = header(true, {8});
+    source(fixed, 3, 0, true);
+    fixed.put(6, 0);
+    CHECK(decoder.parse(fixed.data, true, 512));
+    const auto inherited = decoder.parse({}, false, 512);
+    CHECK(inherited && inherited.sources.size() == 1 && inherited.sources[0].object_id == 8);
+    CHECK(decoder.parse(dts_uhd_fixture::metadata(512), true, 512).sources.size() == 2);
+    CHECK(!decoder.parse({}, false, 512)); // Only all-static frames can omit the chunk.
+    CHECK(decoder.parse(fixed.data, true, 512));
+    decoder.reset();
+    CHECK(!decoder.parse({}, false, 512));
+}
+
+void malformed() {
+    DtsUhdObjects decoder;
+    // ID 9, azimuth -30°, elevation +45°, with no reserved tail bytes.
+    const Bytes valid{1, 2, 0x40, 0xbb, 0xa1, 0x10, 0x0b, 0x27, 0x6b, 0};
+    for (std::size_t n = 0; n < valid.size(); ++n) {
+        const auto result = decoder.parse(std::span(valid).first(n), true, 512);
+        CHECK(!result && !result.error.empty() && result.sources.empty());
+    }
+    CHECK(!decoder.parse(valid, false, 512));
+    CHECK(!decoder.parse(valid, true, 480));
+    CHECK(decoder.parse(valid, true, 512));
+    CHECK(!decoder.parse({}, false, 1024));
+    CHECK(!decoder.parse({}, false, 512));
+    auto duplicate = header(true, {7, 7});
+    source(duplicate, 0, 0); duplicate.put(6, 0);
+    source(duplicate, 0, 1); duplicate.put(6, 0);
+    CHECK(!decoder.parse(duplicate.data, true, 512));
+    const auto single = [&](unsigned id, unsigned chunk, unsigned wave, unsigned type, unsigned gain) {
+        auto md = header(true, {id});
+        source(md, chunk, wave, false, type);
+        md.put(2, 3); md.put(6, gain);
+        md.put(5, 0);
+        return decoder.parse(md.data, true, 512);
+    };
+    CHECK(single(7, 3, 0, 6, 60));
+    CHECK(!single(224, 3, 0, 6, 60)); // Object group
+    CHECK(!single(7, 256, 0, 6, 60));
+    CHECK(!single(7, 3, 32, 6, 60));
+    CHECK(!single(7, 3, 0, 7, 60)); // Mono with multiple sources
+    CHECK(!single(7, 3, 0, 6, 61));
+    auto extended = header(true, {7});
+    source(extended, 3, 0);
+    extended.put(6, 1);
+    variable(extended, 1023, {7, 9, 11, 13});
+    CHECK(!decoder.parse(extended.data, true, 512));
+}
+
+} // namespace
+
+int main() try {
+    navigation_and_motion();
+    multiple_sources();
+    quantization();
+    lifetime();
+    malformed();
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

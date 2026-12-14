@@ -20,6 +20,9 @@ enum class DtsPcmProfile {
 // compatibility_bed selects the encoded bed before the DTS:X height unfold.
 enum class DtsPresentation { automatic, compatibility_bed };
 
+enum class DtsDecodeFailure { none, framing, unsupported, corrupt, heights, unsupported_heights,
+                              backend, allocation };
+
 struct DtsPcmResult {
     std::string_view error{};
     DtsPcmProfile profile{};
@@ -30,6 +33,8 @@ struct DtsPcmResult {
     unsigned sample_rate{}, frames{}, channels{};
     std::vector<SpeakerRole> speakers{}; // Output order, sides before rears.
     std::vector<float> pcm{}; // Interleaved in speaker order, unity full scale, no clipping.
+    DtsDecodeFailure failure{};
+    std::size_t error_offset{}; // Relative to this AU.
     explicit operator bool() const noexcept { return profile != DtsPcmProfile::unknown; }
 };
 

@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace ooa {
+
+struct DtsUhdPoint {
+    unsigned sample_offset{}; // Frame-relative, in steps of 512 samples.
+    double azimuth_degrees{}, elevation_degrees{}; // Right and up are positive.
+    double radius{1.0}; // Normalized to the reference sphere.
+    double gain{1.0};   // Linear object gain, before rendering.
+};
+
+// One type-6 source per XLL waveform. Both indices are zero-based. The
+// waveform index includes the source offset within the object's channel run.
+struct DtsUhdSource {
+    unsigned object_id{}, source_index{};
+    unsigned audio_chunk_index{}, waveform_index{};
+    bool active{};
+    std::vector<DtsUhdPoint> points{}; // Complete state at each sampling point.
+    std::optional<unsigned> smoothing_code{}; // nullopt: preset. 0: no smoothing.
+};
+
+struct DtsUhdObjectFrame {
+    std::string_view error{};
+    unsigned samples{};
+    std::vector<DtsUhdSource> sources{};
+    explicit operator bool() const noexcept { return error.empty() && samples != 0; }
+};
+
+// Serial worker for a single selectable presentation, XLL, one sample per
+// clock tick. Supply the 0x01 chunk including ID, with its checked CRC removed.
+// A predictive frame may omit the entire chunk (an empty span) when
+// every object is static.
+class DtsUhdObjects {
+public:
+    DtsUhdObjects();
+    ~DtsUhdObjects();
+    DtsUhdObjects(DtsUhdObjects&&) noexcept;
+    DtsUhdObjects& operator=(DtsUhdObjects&&) noexcept;
+
+    [[nodiscard]] DtsUhdObjectFrame parse(std::span<const std::uint8_t> metadata,
+                                          bool sync_frame, unsigned samples);
+    // An error or discontinuity requires a fresh sync frame.
+    void reset() noexcept;
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+} // namespace ooa

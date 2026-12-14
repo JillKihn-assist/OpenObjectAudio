@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <ooa/dts_uhd_directory.hpp>
+
+#include <string_view>
+#include <vector>
+
+namespace ooa {
+
+// TS 103 491 Table 4-2. Channel indices are zero-based and continue
+// across both sets of a 0x42 chunk, in the original (uncoded) order.
+struct DtsUhdXllSignal {
+    unsigned chunk_index{}, channel_index{};
+    std::vector<float> pcm{}; // Owned mono samples, unity full scale.
+};
+
+struct DtsUhdXllResult {
+    std::string_view error{};
+    unsigned sample_rate{}, frames{};
+    std::vector<DtsUhdXllSignal> signals{};
+    explicit operator bool() const noexcept { return !signals.empty(); }
+};
+
+// Worker operation. Supply one parsed directory with a complete XLL frame:
+// one 0x40 header followed by 0x41/0x42 chunks. The object-waveform profile
+// uses independent, single-band, 16- or 24-bit signals without speaker maps.
+// Metadata supplies the association between signals and objects.
+[[nodiscard]] DtsUhdXllResult decode_dts_uhd_xll(const DtsUhdDirectory& frame);
+
+} // namespace ooa

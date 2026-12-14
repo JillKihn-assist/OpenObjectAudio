@@ -2,6 +2,7 @@
 #include <ooa/ac4_probe.hpp>
 #include <ooa/dts_access_unit.hpp>
 #include <ooa/dts_uhd_probe.hpp>
+#include <ooa/dts_uhd_scene.hpp>
 #include <ooa/eac3_access_unit.hpp>
 #include <ooa/mhas_probe.hpp>
 #include <ooa/transport.h>
@@ -16,7 +17,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdio>
+#include <iomanip>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -167,7 +170,60 @@ void print_dts(const DtsAccessUnitResult& au) {
     std::cout << ']';
 }
 
+void inspect_uhd_objects(Input& input) {
+    DtsUhdDirectoryProbe probe;
+    DtsUhdSceneDecoder decoder;
+    std::int64_t sample{};
+    std::cout << std::setprecision(17);
+    while (input.next()) {
+        const auto parsed = input.parse([&](Bytes b, bool end) { return probe.probe_frame(b, end); });
+        const auto& frame = parsed.frame;
+        const auto scene = decoder.decode(frame, 0, sample);
+        if (!scene) fail(input.offset, scene.error);
+        std::cout << R"({"offset":)" << input.offset << R"(,"bytes":)" << frame.frame_bytes
+                  << R"(,"sync":)" << frame.sync_frame << R"(,"sample_rate":)" << frame.sample_rate
+                  << R"(,"start_sample":)" << sample << R"(,"samples":)" << frame.samples;
+        if (frame.time_code) std::cout << R"(,"time_code":)" << *frame.time_code;
+        std::cout << R"(,"signals":[)";
+        bool first = true;
+        for (const auto& plane : scene.frame->data().planes) {
+            if (!first) std::cout << ',';
+            first = false;
+            float peak{};
+            for (const auto value : plane.samples) peak = std::max(peak, std::abs(value));
+            std::cout << R"({"signal_id":)" << static_cast<std::uint64_t>(plane.id)
+                      << R"(,"peak":)" << peak << '}';
+        }
+        std::cout << R"(],"objects":[)";
+        first = true;
+        for (const auto& element : scene.frame->data().elements) {
+            if (!first) std::cout << ',';
+            first = false;
+            const auto& object = std::get<MonoObject>(element.content);
+            std::cout << R"({"element_id":)" << static_cast<std::uint64_t>(element.id)
+                      << R"(,"signal_id":)" << static_cast<std::uint64_t>(object.signal)
+                      << R"(,"points":[)";
+            const auto point = [](const ObjectMotion& motion) {
+                const auto& step = std::get<PhysicalRamp>(motion);
+                const auto& p = step.last.position;
+                std::cout << R"({"sample":)" << step.begin_sample << R"(,"xyz":[)" << p.x
+                          << ',' << p.y << ',' << p.z << R"(],"gain":)" << step.last.gain << '}';
+            };
+            point(object.initial);
+            for (const auto& update : object.updates) {
+                std::cout << ',';
+                point(update);
+            }
+            std::cout << "]}";
+        }
+        std::cout << "]}\n";
+        sample += frame.samples;
+        input.advance(parsed.consumed_bytes);
+    }
+}
+
 void inspect(Input& input, std::string_view format) {
+    if (format == "dts-uhd-objects") return inspect_uhd_objects(input);
     DtsUhdProbe uhd;
     while (input.next()) {
         std::size_t bytes{};
@@ -348,7 +404,7 @@ void decode(Input& input, std::FILE* output, bool bed, std::ostream& summary) {
 #endif
 
 constexpr const char* usage =
-    "ooa_streams inspect dts|dts-uhd|ac4|mhas INPUT\n"
+    "ooa_streams inspect dts|dts-uhd|dts-uhd-objects|ac4|mhas INPUT\n"
     "ooa_streams pack ac3|eac3|dts|dts-hd|truehd INPUT NEW.iec\n"
 #ifdef OOA_HAVE_DCA
     "ooa_streams decode dts|dts-bed INPUT NEW.f32le\n"

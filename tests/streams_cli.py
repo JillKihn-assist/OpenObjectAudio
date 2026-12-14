@@ -55,6 +55,23 @@ class StreamFiles(unittest.TestCase):
             self.invoke(fmt, data[:-1], reject=True)
             self.invoke(fmt, b'', reject=True)
 
+    def test_uhd_object_identity(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        coded = (self.src.parent / 'movement.dtsuhd').read_bytes()
+        a, b = self.invoke('dts-uhd-objects', coded)
+        self.assertEqual((a['start_sample'], b['start_sample'], b['offset']), (0, 512, a['bytes']))
+        self.assertEqual([x['signal_id'] for x in a['objects']], [770, 769])
+        self.assertTrue(all(s['peak'] > 0 for s in a['signals']))
+        first = {x['element_id']: x for x in a['objects']}
+        for obj in b['objects']:
+            old = first[obj['element_id']]
+            self.assertEqual((old['signal_id'], old['points'][0]['gain']),
+                             (obj['signal_id'], obj['points'][0]['gain']))
+            self.assertGreater(old['points'][0]['xyz'][1], 0)
+            self.assertLess(obj['points'][0]['xyz'][1], 0)
+        self.invoke('dts-uhd-objects', coded[b['offset']:], reject=True)
+        self.invoke('dts-uhd-objects', coded[:-1], reject=True)
+
     def test_dts_reader_lookahead(self):
         core = bytes.fromhex('7ffe8001fc3c3ff0b5e00138') + bytes(1012)
         for count in (32, 33):  # 32 KiB exact EOF and a further full AU.
@@ -112,4 +129,5 @@ class StreamFiles(unittest.TestCase):
 
 if __name__ == '__main__':
     TOOL = sys.argv.pop(1)
+    GENERATOR = sys.argv.pop(1)
     unittest.main()

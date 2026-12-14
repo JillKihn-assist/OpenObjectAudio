@@ -7,7 +7,10 @@ function(ooa_stream_module name)
 endfunction()
 
 ooa_stream_module(dts src/dts/probe.cpp src/dts/hd.cpp src/dts/access_unit.cpp
-    src/dts/uhd.cpp src/dts/height.cpp)
+    src/dts/framer.cpp src/dts/uhd_directory.cpp src/dts/uhd.cpp src/dts/xll.cpp src/dts/height.cpp)
+ooa_stream_module(dts_uhd_scene src/dts/uhd_objects.cpp
+    src/dts/uhd_xll.cpp src/dts/uhd_scene.cpp)
+target_link_libraries(ooa_dts_uhd_scene PUBLIC ooa_dts)
 ooa_stream_module(ac4 src/ac4/probe.cpp)
 ooa_stream_module(mhas src/mpegh/mhas.cpp)
 ooa_stream_module(transport src/transport/iec61937.cpp src/transport/truehd_mat.cpp
@@ -15,7 +18,7 @@ ooa_stream_module(transport src/transport/iec61937.cpp src/transport/truehd_mat.
 target_link_libraries(ooa_transport PRIVATE ooa_dts)
 
 add_executable(ooa_streams tools/ooa_streams.cpp)
-target_link_libraries(ooa_streams PRIVATE ooa_transport_host ooa_ac4 ooa_mhas)
+target_link_libraries(ooa_streams PRIVATE ooa_transport_host ooa_ac4 ooa_mhas ooa_dts_uhd_scene)
 set_target_properties(ooa_streams PROPERTIES CXX_EXTENSIONS OFF)
 # Static linkers resolve libavformat against libavcodec and libavutil
 # from left to right. Introduce the file stack before the codec-only path.
@@ -29,15 +32,13 @@ endif()
 if(TARGET ooa_ffmpeg_dependencies)
     string(JSON ooa_codecs GET "${ooa_backend_manifest}" configure)
     if(ooa_codecs MATCHES "\"--enable-decoder=dca\"")
-        ooa_stream_module(dts_decoder src/dts/decoder.cpp)
+        ooa_stream_module(dts_decoder src/dts/decoder.cpp src/dts/scene.cpp)
         target_link_libraries(ooa_dts_decoder PRIVATE ooa_dts ooa_ffmpeg_dependencies)
     endif()
 endif()
 if(TARGET ooa_dts_decoder)
     target_link_libraries(ooa_streams PRIVATE ooa_dts_decoder)
     target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_DCA)
-else()
-    target_link_libraries(ooa_streams PRIVATE ooa_dts)
 endif()
 
 if(APPLE)
@@ -85,7 +86,8 @@ install(TARGETS ${ooa_stream_tools} COMPONENT stream-tools EXCLUDE_FROM_ALL)
 set(ooa_stream_docs "${CMAKE_INSTALL_DATADIR}/OOAStreams")
 install(FILES LICENSE docs/TRANSPORT_API.md DESTINATION "${ooa_stream_docs}"
     COMPONENT stream-tools EXCLUDE_FROM_ALL)
-install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/ac4.md docs/formats/mpegh.md docs/formats/hdmi.md
+install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/dts-uhd-objects.md
+    docs/formats/ac4.md docs/formats/mpegh.md docs/formats/hdmi.md
     DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
 if(TARGET ooa_container_io OR TARGET ooa_dts_decoder)
     file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json"
@@ -101,9 +103,18 @@ if(BUILD_TESTING)
         set_target_properties(ooa_${name}_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME ooa.${name} COMMAND ooa_${name}_tests)
     endfunction()
-    foreach(suite IN ITEMS dts_probe dts_hd dts_uhd dts_access_unit dts_height)
+    foreach(suite IN ITEMS dts_probe dts_hd dts_uhd dts_access_unit dts_height dts_framer)
         ooa_stream_test(${suite} ooa_dts)
     endforeach()
+    foreach(suite IN ITEMS dts_uhd_directory dts_uhd_objects dts_uhd_xll dts_uhd_scene dts_uhd_integration)
+        ooa_stream_test(${suite} ooa_dts_uhd_scene)
+    endforeach()
+    if(TARGET ooa_renderer)
+        foreach(suite IN ITEMS dts_uhd_scene dts_uhd_integration)
+            target_link_libraries(ooa_${suite}_tests PRIVATE ooa_renderer)
+            target_compile_definitions(ooa_${suite}_tests PRIVATE OOA_TEST_EAR_RENDERER)
+        endforeach()
+    endif()
     ooa_stream_test(ac4_probe ooa_ac4)
     ooa_stream_test(mhas_probe ooa_mhas)
     foreach(suite IN ITEMS iec61937 truehd_mat dts_hd_burst)
@@ -112,6 +123,15 @@ if(BUILD_TESTING)
     ooa_stream_test(hdmi_formats ooa_transport)
     if(TARGET ooa_dts_decoder)
         ooa_stream_test(dts_decoder ooa_dts_decoder)
+        ooa_stream_test(dts_scene ooa_dts_decoder)
+        if(TARGET ooa_renderer)
+            target_link_libraries(ooa_dts_scene_tests PRIVATE ooa_renderer ooa_oamd_dsp)
+            target_compile_definitions(ooa_dts_scene_tests PRIVATE OOA_TEST_EAR_RENDERER)
+        endif()
+        if(TARGET ooa_scene_binaural)
+            target_link_libraries(ooa_dts_scene_tests PRIVATE ooa_scene_binaural)
+            target_compile_definitions(ooa_dts_scene_tests PRIVATE OOA_HAVE_SCENE_BINAURAL)
+        endif()
         add_test(NAME ooa.dts_express COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/dts_express.py" $<TARGET_FILE:ooa_streams>)
         ooa_stream_test(codec_workers ooa_dts_decoder)
@@ -128,5 +148,6 @@ if(BUILD_TESTING)
     add_test(NAME ooa.transport_host COMMAND ooa_transport_host_tests
         "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3" "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
     add_test(NAME ooa.streams_cli COMMAND "${Python3_EXECUTABLE}" -B
-        "${PROJECT_SOURCE_DIR}/tests/streams_cli.py" $<TARGET_FILE:ooa_streams>)
+        "${PROJECT_SOURCE_DIR}/tests/streams_cli.py" $<TARGET_FILE:ooa_streams>
+        $<TARGET_FILE:ooa_dts_host_fixture>)
 endif()

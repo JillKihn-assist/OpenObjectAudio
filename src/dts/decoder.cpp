@@ -16,6 +16,7 @@ namespace ooa {
 namespace {
 
 using Profile = DtsPcmProfile;
+using Failure = DtsDecodeFailure;
 
 Profile profile_of(int profile) noexcept {
     switch (profile) {
@@ -128,9 +129,9 @@ bool separate_pair(const std::uint8_t* data, const dts::HeightResult& heights,
 DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUnitResult& unit,
                         HdLayout hd, const dts::HeightResult& heights) {
     if (frame.decode_error_flags || (frame.flags & AV_FRAME_FLAG_CORRUPT))
-        return {.error = "corrupt DTS output"};
+        return {.error = "corrupt DTS output", .failure = Failure::corrupt};
     if (profile == Profile::unknown || frame.ch_layout.order != AV_CHANNEL_ORDER_NATIVE)
-        return {.error = "unsupported DTS decoder output"};
+        return {.error = "unsupported DTS decoder output", .failure = Failure::unsupported};
     DtsPcmResult output;
     output.profile = profile;
     output.compatibility_fallback = fell_back(profile, unit.core, unit.hd.assets[0].component_mask);
@@ -143,14 +144,14 @@ DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUn
     };
     if ((unit.has_core() && !matches_duration(unit.core.samples, unit.core.sample_rate)) ||
         (hd.clock && !matches_duration(hd.duration, hd.clock)))
-        return {.error = "DTS access unit duration mismatch"};
+        return {.error = "DTS access unit duration mismatch", .failure = Failure::corrupt};
     if (output.compatibility_fallback) hd = {}; // The extension's speaker map no longer applies.
     if (hd.channels && output.channels != hd.channels)
-        return {.error = "DTS-HD decoded channel count mismatch"};
+        return {.error = "DTS-HD decoded channel count mismatch", .failure = Failure::corrupt};
     if (heights.present) {
         if (profile != Profile::hd_ma_x || frame.ch_layout.u.mask != AV_CH_LAYOUT_7POINT1 ||
             frame.sample_rate != 48000 || frame.format != AV_SAMPLE_FMT_S32P)
-            return {.error = "DTS:X standard presentation requires a 48 kHz 7.1 bed"};
+            return {.error = "DTS:X standard presentation requires a 48 kHz 7.1 bed", .failure = Failure::unsupported};
         output.channels += 4;
     }
 
@@ -173,13 +174,13 @@ DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUn
         const auto dest = output.speakers.size();
         if (heights.present && channel.height >= 0) {
             if (!separate_pair(data, heights, output, dest, static_cast<unsigned>(channel.height)))
-                return {.error = "DTS:X unfolded bed exceeds signed 24-bit PCM"};
+                return {.error = "DTS:X unfolded bed exceeds signed 24-bit PCM", .failure = Failure::heights};
         } else {
             switch (frame.format) {
             case AV_SAMPLE_FMT_FLTP: interleave<float>(data, 1.f, output, dest); break;
             case AV_SAMPLE_FMT_S16P: interleave<std::int16_t>(data, 0x1p-15f, output, dest); break;
             case AV_SAMPLE_FMT_S32P: interleave<std::int32_t>(data, 0x1p-31f, output, dest); break;
-            default: return {.error = "unsupported DTS PCM format"};
+            default: return {.error = "unsupported DTS PCM format", .failure = Failure::unsupported};
             }
         }
         output.speakers.push_back(channel.role);
@@ -188,10 +189,10 @@ DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUn
         output.speakers.insert(output.speakers.end(), {SpeakerRole::top_front_left,
             SpeakerRole::top_front_right, SpeakerRole::top_rear_left, SpeakerRole::top_rear_right});
     if (output.speakers.size() != output.channels || (hd.groups && groups != hd.groups))
-        return {.error = "unsupported or inconsistent DTS speaker assignment"};
+        return {.error = "unsupported or inconsistent DTS speaker assignment", .failure = Failure::unsupported};
     if (frame.format == AV_SAMPLE_FMT_FLTP &&
         !std::all_of(output.pcm.begin(), output.pcm.end(), [](float x) { return std::isfinite(x); }))
-        return {.error = "non-finite DTS sample"};
+        return {.error = "non-finite DTS sample", .failure = Failure::corrupt};
     return output;
 }
 
@@ -247,38 +248,43 @@ struct DtsDecoder::State {
     DtsPcmResult decode(std::span<const std::uint8_t> bytes, DtsPresentation presentation) {
         const auto unit = inspect_dts_access_unit(bytes, true);
         if (unit.status != DtsProbeStatus::frame_ready)
-            return {.error = unit.error.empty() ? "empty DTS access unit" : unit.error};
+            return {.error = unit.error.empty() ? "empty DTS access unit" : unit.error,
+                    .failure = Failure::framing, .error_offset = unit.byte_offset};
         if (unit.consumed_bytes != bytes.size())
-            return {.error = "trailing bytes after DTS access unit"};
+            return {.error = "trailing bytes after DTS access unit", .failure = Failure::framing, .error_offset = unit.consumed_bytes};
         if (const auto error = configure(unit, hd); !error.empty())
-            return {.error = error};
+            return {.error = error, .failure = Failure::unsupported};
         const auto height = presentation == DtsPresentation::automatic
             ? dts::decode_height(unit.hd.assets[0], bytes.subspan(unit.exss_offset))
             : dts::HeightResult{};
-        if (const auto error = check_heights(unit, height); !error.empty()) return {.error = error};
+        if (const auto error = check_heights(unit, height); !error.empty())
+            return {.error = error,
+                    .failure = !height.error.empty() && !error.starts_with("unsupported_")
+                        ? Failure::heights : Failure::unsupported_heights,
+                    .error_offset = unit.exss_offset + unit.hd.assets[0].xll.aligned_tail_offset};
         // FFmpeg 9.0.2 uses the lossy Core during initial multi-set residual
         // recovery. Its public profile and frame flags still describe XLL.
         const auto& xll = unit.hd.assets[0].xll;
         const bool recovering = !context && unit.has_core() && xll.channel_sets > 1 && xll.has_core_residual;
         if (recovering && heights)
-            return {.error = "DTS:X height recovery requires preroll, select compatibility_bed"};
-        if (!context && !open()) return {.error = "could not open the FFmpeg dca decoder"};
+            return {.error = "DTS:X height recovery requires preroll, select compatibility_bed", .failure = Failure::unsupported_heights};
+        if (!context && !open()) return {.error = "could not open the FFmpeg dca decoder", .failure = Failure::backend};
         // The validated single Core + ExSS sizes fit an AVPacket. av_new_packet
         // supplies the zero padding libavcodec requires after compressed data.
         if (av_new_packet(packet, static_cast<int>(bytes.size())) < 0)
-            return {.error = "could not allocate DTS packet"};
+            return {.error = "could not allocate DTS packet", .failure = Failure::allocation};
         std::memcpy(packet->data, bytes.data(), bytes.size());
         const auto sent = avcodec_send_packet(context, packet);
         av_packet_unref(packet);
         if (sent < 0 || avcodec_receive_frame(context, frame) < 0)
-            return {.error = "FFmpeg dca failed to decode the access unit"};
+            return {.error = "FFmpeg dca failed to decode the access unit", .failure = Failure::corrupt};
         const auto profile = profile_of(context->profile);
         if (presentation == DtsPresentation::automatic && profile == Profile::hd_ma_x && !heights)
-            return {.error = "unverified DTS:X height payload, select compatibility_bed"};
+            return {.error = "unverified DTS:X height payload, select compatibility_bed", .failure = Failure::unsupported_heights};
         auto result = copy_frame(*frame, profile, unit, hd, height);
         if (result && recovering) result.compatibility_fallback = true;
         if (avcodec_receive_frame(context, frame) != AVERROR(EAGAIN))
-            return {.error = "expected one DTS PCM frame per access unit"};
+            return {.error = "expected one DTS PCM frame per access unit", .failure = Failure::backend};
         return result;
     }
 };
@@ -289,7 +295,7 @@ void DtsDecoder::reset() noexcept { state_.reset(); }
 
 DtsPcmResult DtsDecoder::decode(std::span<const std::uint8_t> bytes) {
     if (!state_) state_ = std::make_unique<State>();
-    if (state_->failed) return {.error = "DTS decoder requires reset"};
+    if (state_->failed) return {.error = "DTS decoder requires reset", .failure = Failure::backend};
     state_->failed = true;
     auto result = state_->decode(bytes, presentation_);
     state_->failed = !result;

@@ -1,40 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-#include <ooa/bit_reader.hpp>
 #include <ooa/dts_uhd_probe.hpp>
 
-#include "crc.hpp"
-
-#include <array>
-#include <optional>
+#include "uhd_fields.hpp"
 
 namespace ooa {
 namespace {
 
 using Bytes = std::span<const std::uint8_t>;
 using Status = DtsProbeStatus;
-
-// ETSI TS 103 491 V1.2.1 §5.2.3.1. Prefixes 0, 10, 110, 111 select
-// consecutive ranges. Each preceding range contributes its full capacity.
-std::optional<unsigned> variable(BitReader& bits, std::array<unsigned, 4> widths) noexcept {
-    unsigned offset = 0;
-    unsigned tier = 0;
-    std::uint64_t value;
-    while (tier < 3) {
-        if (!bits.read(1, value)) return {};
-        if (!value) break;
-        offset += 1U << widths[tier];
-        ++tier;
-    }
-    if (!bits.read(widths[tier], value)) return {};
-    return offset + static_cast<unsigned>(value);
-}
+using dts::variable;
 
 // Tables 6-12 and 6-20. A full channel-based mix has one presentation,
 // no dependencies, one metadata chunk on sync, and one audio chunk per frame.
 std::string_view sync_fields(BitReader& bits, DtsUhdFrame& frame) noexcept {
-    std::uint64_t full_mix, base, periods, clock, time_code, rate_shift;
-    if (!bits.read(1, full_mix)) return "short_dts_uhd_ftoc";
-    if (!full_mix) return "unsupported_dts_uhd_mix";
+    std::uint64_t base, periods, clock, time_code, rate_shift;
     if (!bits.read(2, base) || !bits.read(3, periods) || !bits.read(2, clock) ||
         !bits.read(1, time_code) || (time_code && !bits.skip(36)) || !bits.read(2, rate_shift))
         return "short_dts_uhd_ftoc";
@@ -66,25 +45,13 @@ DtsUhdProbeResult inspect(Bytes bytes, bool at_end, unsigned sample_rate) noexce
     if (at_end && bytes.empty()) return {Status::end};
 
     BitReader bits(bytes);
-    std::uint64_t word;
-    if (!bits.read(32, word)) return incomplete(4);
+    const auto ftoc = dts::read_ftoc(bytes, bits, dts::UhdMix::full_channel, sample_rate != 0);
+    if (ftoc.required) return incomplete(ftoc.required);
+    if (!ftoc.error.empty()) return invalid(ftoc.error);
     DtsUhdFrame frame;
-    if (word == 0x40411bf2) frame.sync_frame = true;
-    else if (word != 0x71c442e8) return invalid("invalid_dts_uhd_sync");
-    if (!frame.sync_frame && !sample_rate) return invalid("dts_uhd_sync_required");
-
-    const auto length = variable(bits, {5, 8, 10, 12});
-    if (!length) return incomplete(6); // The complete length code fits in 15 bits.
-    frame.ftoc_bytes = *length + 1;
-    if (bytes.size() < frame.ftoc_bytes) return incomplete(frame.ftoc_bytes);
-
-    // Confine navigation to the declared FTOC, excluding its trailing CRC.
-    const auto ftoc_bits = frame.ftoc_bytes * 8;
-    const auto overhead = bits.position() + (frame.sync_frame ? 16 : 0);
-    if (ftoc_bits < overhead || !bits.limit(ftoc_bits - overhead))
-        return invalid("short_dts_uhd_ftoc");
+    frame.sync_frame = ftoc.sync;
+    frame.ftoc_bytes = ftoc.size;
     if (frame.sync_frame) {
-        if (!dts::valid_crc(bytes.first(frame.ftoc_bytes))) return invalid("dts_uhd_ftoc_crc");
         if (auto error = sync_fields(bits, frame); !error.empty()) return invalid(error);
         if (sample_rate && sample_rate != frame.sample_rate)
             return invalid("dts_uhd_sample_rate_change");
