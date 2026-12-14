@@ -639,6 +639,8 @@ Linux 与 Windows 完整配置继续运行安装后的 IAMF 参考音频、MP4 �
 
 2026-12-14 本地结果（Ubuntu 24.04 x64，GCC 13.3.0，CMake Release，`--parallel 2`）：mpeghdec 配方构建约 68 秒，不访问网络；带 MPEG-H 的 CTest 25 项通过，素材检查约 44 秒；不给前缀的默认核心构建 22 项通过，不注册 MPEG-H 测试。sanitize 构建（Debug；OOA 用 ASan 与 UBSan，mpeghdec 只用 ASan）同样通过全部测试与素材检查。mpeghdec 同时启用 UBSan 时，`mpeghdecoder_init` 的定点运算（`fixmadd.h` 对负数左移）即被报告，因此依赖不启用 UBSan（[依赖说明](../third_party/mpeghdec/README.md)）。
 
+2026-12-14 的 [MPEG-H 工作流](../.github/workflows/mpegh-linux.yml)（GitHub Actions `ubuntu-24.04`，Linux 7.0 x64，GCC 13.3.0，CMake 3.31.6）在 [49229271636](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49229271636) 中下载并核对依赖归档与素材：Release 与 sanitize 各 24 项 CTest（不含单独运行的素材检查）通过，“Admission tables” 步骤的输出在两个变体之间、与本地 Release 逐行相同（含 7 个 PCM 摘要）。Release 任务约 3 分钟，sanitize 任务约 8 分钟。
+
 TRI 解码到各目标的 PCM 摘要、静音输出、方位扫描、交互、随机访问、损坏输入与配置改变的表格见[格式范围](formats/mpegh.md#证据)，CI 的 “Admission tables” 步骤输出同样的表格。
 
 ## 离线manifest工具
