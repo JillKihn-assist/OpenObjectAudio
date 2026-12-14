@@ -508,6 +508,64 @@ class Cache:
                 "seconds": record["seconds"]}
 
 
+def source_revision() -> dict:
+    """The commit the source tree is checked out at, whether it has changes or untracked
+    files beside that commit, and the commit's time. Unknown without Git."""
+    def git(*arguments: str) -> str | None:
+        try:
+            call = subprocess.run(["git", "-C", str(ROOT), *arguments], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return call.stdout.strip() if call.returncode == 0 else None
+
+    commit = git("rev-parse", "--verify", "HEAD")
+    if not commit:
+        return {"commit": None, "dirty": None, "commit_time": None}
+    status = git("status", "--porcelain", "--untracked-files=normal")
+    seconds = git("show", "-s", "--format=%ct", "HEAD")
+    return {"commit": commit, "dirty": None if status is None else bool(status),
+            "commit_time": int(seconds) if seconds and seconds.isdigit() else None}
+
+
+def installed_mode(path: Path) -> int:
+    """Map an installed file to its archive mode without granting missing execute bits."""
+    bits = path.stat().st_mode & 0o111
+    if bits not in (0, 0o111):
+        raise BuildError(f"inconsistent execute bits on {path}: {bits:03o}")
+    return 0o755 if bits else 0o644
+
+
+def tree_listing(root: Path) -> dict:
+    """Seal file contents, the executable bits used by packaging, and link targets."""
+    files, links, executables = {}, {}, []
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            links[relative] = os.readlink(path)
+        elif path.is_file():
+            files[relative] = digest_file(path)
+            if installed_mode(path) == 0o755:
+                executables.append(relative)
+    return {"files": files, "symlinks": links, "executables": sorted(executables)}
+
+
+def platform_summary(machine: dict) -> dict:
+    """The target platform and the compilers CMake selected, without local paths."""
+    selected = machine.get("cmake") or {}
+    host = machine.get("platform") or {"system": platform.system(), "machine": platform.machine(),
+                                       "libc": list(platform.libc_ver())}
+    summary = {"system": host["system"], "machine": host["machine"]}
+    if host["libc"][0]:
+        summary["libc"] = "-".join(host["libc"])
+    if selected.get("CMAKE_OSX_DEPLOYMENT_TARGET"):
+        summary["macos_deployment_target"] = selected["CMAKE_OSX_DEPLOYMENT_TARGET"]
+    summary["generator"] = selected.get("CMAKE_GENERATOR")
+    summary["compilers"] = {language: f"{selected.get(f'CMAKE_{language}_COMPILER_ID', '')} "
+                                      f"{selected.get(f'CMAKE_{language}_COMPILER_VERSION', '')}".strip() or None
+                            for language in ("C", "CXX")}
+    return summary
+
+
 def prepare_tree(build_dir: Path, identity: dict, log) -> str:
     """CMake reads compilers and flags only when a tree is first configured, so a
     tree configured for a different identity is removed before reuse."""
@@ -546,7 +604,9 @@ def run(command: list[str], log, **kwargs) -> None:
 def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     pins = material_pins()
     report: dict = {"tool": "build_sdk", "schema": SCHEMA, "config": args.config, "variant": args.variant,
-                    "source": str(ROOT)}
+                    "source": str(ROOT), "revision": source_revision(),
+                    "paths": {"cache": str(cache_root), "build": str(build_dir), "install": str(final),
+                              "materials": [str(d.resolve()) for d in args.materials]}}
     logs: list[str] = []
 
     def log(message: str) -> None:
@@ -571,6 +631,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
                            for material in needed if material in archives}
     report["missing_materials"] = missing
     machine = toolchain()
+    report["platform"] = platform_summary(machine)
     cache = Cache(cache_root, log, machine)
     prefixes: dict[str, str] = {}
     built: dict[str, dict] = {}
@@ -612,7 +673,8 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     (build_dir / TREE_RECORD).write_text(json.dumps(tree_identity, indent=2) + "\n")
     run(["cmake", "--build", str(build_dir), "--config", build_type, "--parallel", str(args.jobs)], log, env=env)
     if not args.skip_tests:
-        run(["ctest", "--test-dir", str(build_dir), "-C", build_type, "--output-on-failure", "-j", str(args.jobs)],
+        run(["ctest", "--test-dir", str(build_dir), "-C", build_type, "--no-tests=error",
+             "--output-on-failure", "-j", str(args.jobs)],
             log, env=env)
     report["tests"] = "skipped" if args.skip_tests else "passed"
 
@@ -648,7 +710,8 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
             libdir = str(directory.parent.parent)
             inherited = env.get(variable)
             test_env[variable] = libdir + os.pathsep + inherited if inherited else libdir
-        run(["ctest", "--test-dir", str(tree), "-C", build_type, "--output-on-failure"], log, env=test_env)
+        run(["ctest", "--test-dir", str(tree), "-C", build_type, "--no-tests=error", "--output-on-failure"],
+            log, env=test_env)
         consumers.append(source)
 
     try:
@@ -702,6 +765,8 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
             if leftover.exists():
                 shutil.rmtree(leftover)
     report["install"] = str(final)
+    # What the tests ran against, so a package can tell whether the SDK changed since.
+    report["installed"] = tree_listing(final)
     report["installed_consumers"] = consumers
     report["status"] = "ok"
     write_report(build_dir, report, log)
@@ -805,9 +870,15 @@ def main(argv: list[str] | None = None) -> int:
     cleanup = commands.add_parser("prune", help="delete cached prefixes that the given build reports do not use")
     cleanup.add_argument("--cache", type=Path, required=True)
     cleanup.add_argument("--keep", type=Path, action="append", required=True, help="ooa-sdk-build.json to keep")
+    # Run as a script this file is __main__, and sdk_package imports it again as build_sdk;
+    # nothing depends on the two being one module.
+    import sdk_package
+    sdk_package.add_commands(commands)
     args = parser.parse_args(argv)
     if args.command == "materials":
         return materials(args)
+    if args.command in ("package", "verify-package"):
+        return sdk_package.main(args)
     if args.command == "prune":
         try:
             return prune(args)

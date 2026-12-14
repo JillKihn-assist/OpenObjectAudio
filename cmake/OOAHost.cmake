@@ -235,7 +235,8 @@ if(OOA_CLI_BOOST_PREFIX)
     include("${PROJECT_SOURCE_DIR}/cmake/OOACliBoost.cmake")
     add_executable(ooa_cli src/cli/main.cpp src/cli/adm.cpp src/cli/media.cpp src/cli/metadata.cpp)
     target_compile_features(ooa_cli PRIVATE cxx_std_20)
-    target_link_libraries(ooa_cli PRIVATE ooa_shared ooa_ffmpeg_file_io ooa_cli_boost ooa ooa_iamf_obu)
+    target_link_libraries(ooa_cli PRIVATE ooa_shared ooa_ffmpeg_file_io ooa_cli_boost ooa ooa_iamf_obu ${CMAKE_DL_LIBS})
+    target_include_directories(ooa_cli PRIVATE "${PROJECT_SOURCE_DIR}/examples")
     target_include_directories(ooa_cli BEFORE PRIVATE "${OOA_CLI_BOOST_PREFIX}/include")
     # programmes reuses the session's header-only byte-stream AU assembly.
     target_include_directories(ooa_cli PRIVATE "$<TARGET_PROPERTY:ooa_eac3_backend,INTERFACE_INCLUDE_DIRECTORIES>")
@@ -306,6 +307,10 @@ install(TARGETS ooa_shared EXPORT OpenObjectAudioTargets
 install(FILES include/ooa/ooa.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa")
 install(DIRECTORY python/ooa DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/python"
     FILES_MATCHING PATTERN "*.py")
+# The C host examples and their CMake project, built against the installed SDK.
+install(FILES examples/CMakeLists.txt examples/README.md examples/c_capabilities.c examples/loaded_library.h examples/c_decode.c
+    examples/c_render.c examples/c_iamf_player.c examples/python_decode.py
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/examples")
 install(EXPORT OpenObjectAudioTargets NAMESPACE OOA:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OpenObjectAudio")
 include(CMakePackageConfigHelpers)
 configure_package_config_file("${PROJECT_SOURCE_DIR}/cmake/OpenObjectAudioConfig.cmake.in"

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cache identity and reuse tests for tools/build_sdk.py with scripted components."""
+"""Cache identity and reuse tests for tools/build_sdk.py with scripted components, and
+packaging tests for tools/sdk_package.py with a scripted SDK."""
+import argparse
 import io
 import json
 import os
@@ -12,10 +14,12 @@ import tarfile
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import build_ffmpeg_backend  # noqa: E402
 import build_sdk  # noqa: E402
+import sdk_package  # noqa: E402
 
 SOURCE_ROOT = build_sdk.ROOT
 
@@ -427,6 +431,19 @@ class BuildCommandTests(unittest.TestCase):
 
     def report(self, config="full"):
         return json.loads((self.trees / f"{config}-release" / "ooa-sdk-build.json").read_text())
+
+    def test_empty_build_tree_suite_cannot_publish_a_tested_sdk(self):
+        # Let CTest inspect the empty build tree produced by the scripted compiler.
+        def run(command, log, **kwargs):
+            if command[0] == "ctest" and Path(command[2]) == self.trees / "core-release":
+                if subprocess.run(command, capture_output=True, **kwargs).returncode:
+                    raise build_sdk.BuildError("empty suite")
+            else:
+                self.emulate(command, log, **kwargs)
+
+        with mock.patch.object(build_sdk, "run", run):
+            self.assertEqual(self.build("core"), 1)
+        self.assertFalse((self.sdks / "core-release").exists())
 
     def prune(self, *reports):
         arguments = ["prune", "--cache", str(self.cache)]
@@ -862,6 +879,349 @@ class PinTests(unittest.TestCase):
                 self.assertEqual(git["paths"], paths)
         # OBR's Eigen is the archive libear already pins.
         self.assertIn("eigen", next(c for c in build_sdk.components() if c.name == "oar").materials)
+
+
+class PackageTests(unittest.TestCase):
+    """An SDK as build_sdk publishes it, with its build report, packed and checked
+    without building anything."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+        self.source = self.base / "source"
+        self.source.mkdir()
+        patcher = mock.patch.object(build_sdk, "ROOT", self.source)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.build_dir, self.install, self.cache = (self.base / name for name in ("build", "install", "cache"))
+        self.sdk = self.install / "core-release"
+        files = {
+            "include/ooa/ooa.h": "#define OOA_ABI_MAJOR 1u\n#define OOA_ABI_MINOR 5u\n",
+            "lib/libooa.so.0.2.0": "\x7fELF library\0bytes",
+            "lib/cmake/OpenObjectAudio/OpenObjectAudioConfig.cmake": "include(${CMAKE_CURRENT_LIST_DIR}/t.cmake)\n",
+            "share/OpenObjectAudio/licenses/OpenObjectAudio/LICENSE": "Apache License\n",
+            "share/OpenObjectAudio/licenses/manifest.json":
+                json.dumps({"OpenObjectAudio": {"version": "0.2.0", "license": "Apache-2.0"}}),
+            "share/OpenObjectAudio/examples/CMakeLists.txt": "project(x C)\n",
+        }
+        for relative, text in files.items():
+            (self.sdk / relative).parent.mkdir(parents=True, exist_ok=True)
+            (self.sdk / relative).write_bytes(text.encode())
+        if os.name != "nt":
+            os.symlink("libooa.so.0.2.0", self.sdk / "lib/libooa.so.0")
+        self.revision = {"commit": "a" * 40, "dirty": False, "commit_time": 1797134216}
+        self.write_report()
+
+    def write_report(self, **changes):
+        report = {"tool": "build_sdk", "schema": build_sdk.SCHEMA, "config": "core", "variant": "release",
+                  "source": str(self.source), "revision": self.revision, "status": "ok", "tests": "passed",
+                  "paths": {"cache": str(self.cache), "build": str(self.build_dir / "core-release"),
+                            "install": str(self.sdk), "materials": []},
+                  "platform": {"system": "Linux", "machine": "x86_64", "generator": "Ninja",
+                               "compilers": {"C": "GNU 13", "CXX": "GNU 13"}},
+                  "materials": {}, "install": str(self.sdk.resolve()), "installed": build_sdk.tree_listing(self.sdk)}
+        report.update(changes)
+        (self.build_dir / "core-release").mkdir(parents=True, exist_ok=True)
+        (self.build_dir / "core-release" / "ooa-sdk-build.json").write_text(json.dumps(report))
+
+    def package(self, output: str, allow_dirty=False, form="tar.gz") -> Path:
+        args = argparse.Namespace(command="package", config="core", build=self.build_dir, install=self.install,
+                                  output=self.base / output, format=form, allow_dirty=allow_dirty)
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(sdk_package.package(args), 0)
+        archives = list((self.base / output).glob(f"*.{form}"))
+        self.assertEqual(len(archives), 1)
+        return archives[0]
+
+    def verify(self, archive: Path, work: str) -> None:
+        args = argparse.Namespace(command="verify-package", archive=archive, work=self.base / work, forbid=[])
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            sdk_package.verify(args)
+
+    def test_package_is_reproducible_and_describes_the_sdk(self):
+        extras = ["share/OpenObjectAudio/cli-licenses/ffmpeg.json",
+                  "share/OpenObjectAudioAdm/licenses/libear/ooa-adm-libear.json",
+                  "share/OpenObjectAudioIamf/licenses/ffmpeg/ffmpeg.json"]
+        for name in extras:
+            (self.sdk / name).parent.mkdir(parents=True)
+            (self.sdk / name).write_text("{}")
+        self.write_report()
+        first, second = self.package("one"), self.package("two")
+        self.assertEqual(first.name, "openobjectaudio-0.2.0-gaaaaaaaaaaaa-core-linux-x86_64.tar.gz")
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        digest = build_sdk.digest_file(first)
+        self.assertEqual(Path(f"{first}.sha256").read_text(), f"{digest}  {first.name}\n")
+        stem = first.name.removesuffix(".tar.gz")
+        with tarfile.open(first) as archive:
+            members = {member.name: member for member in archive.getmembers()}
+            self.assertTrue(all(m.uid == 0 and m.mtime == 1797134216 for m in members.values()))
+            metadata = json.loads(archive.extractfile(f"{stem}/{sdk_package.METADATA}").read())
+            sums = archive.extractfile(f"{stem}/{sdk_package.CHECKSUMS}").read().decode()
+        self.assertEqual(metadata["abi"], {"major": 1, "minor": 5})
+        self.assertEqual(metadata["version"], "0.2.0")
+        self.assertEqual(metadata["source"], self.revision)
+        self.assertEqual(metadata["licenses"], sorted(extras + ["share/OpenObjectAudio/licenses/OpenObjectAudio/LICENSE",
+                                                                "share/OpenObjectAudio/licenses/manifest.json"]))
+        listed = dict(reversed(line.split("  ")) for line in sums.splitlines())
+        self.assertEqual(listed["include/ooa/ooa.h"], build_sdk.digest_file(self.sdk / "include/ooa/ooa.h"))
+        self.assertIn(sdk_package.METADATA, listed)
+        self.assertNotIn(sdk_package.CHECKSUMS, listed)
+        if os.name != "nt":
+            self.assertEqual(members[f"{stem}/lib/libooa.so.0"].linkname, "libooa.so.0.2.0")
+            self.assertEqual(metadata["symlinks"], {"lib/libooa.so.0": "libooa.so.0.2.0"})
+        self.assertNotIn(str(self.base), json.dumps(metadata))
+
+    def test_zip_package_is_reproducible_and_unpacks_to_its_checksums(self):
+        (self.sdk / "lib/libooa.so.0").unlink(missing_ok=True)
+        self.write_report()
+        first, second = self.package("one", form="zip"), self.package("two", form="zip")
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        stem = first.name.removesuffix(".zip")
+        sdk_package.extract(first, stem, self.base / "unpacked")
+        root = self.base / "unpacked" / stem
+        listed = dict(reversed(line.split("  ")) for line in (root / sdk_package.CHECKSUMS).read_text().splitlines())
+        present = build_sdk.tree_listing(root)["files"]
+        self.assertEqual(listed, {path: digest for path, digest in present.items() if path != sdk_package.CHECKSUMS})
+        for path, digest in build_sdk.tree_listing(self.sdk)["files"].items():
+            self.assertEqual(present[path], digest)
+        if os.name != "nt":
+            (self.sdk / "lib/libooa.so.0").symlink_to("libooa.so.0.2.0")
+            self.write_report()
+            with self.assertRaisesRegex(build_sdk.BuildError, "ZIP packages cannot hold"):
+                self.package("three", form="zip")
+
+    def test_changed_sdk_or_report_is_refused(self):
+        (self.sdk / "lib/libooa.so.0.2.0").write_bytes(b"replaced after the tests ran")
+        with self.assertRaisesRegex(build_sdk.BuildError, "changed after it was built"):
+            self.package("out")
+        self.write_report(status="failed")
+        with self.assertRaisesRegex(build_sdk.BuildError, "completed build"):
+            self.package("out")
+        self.write_report(tests="skipped")
+        with self.assertRaisesRegex(build_sdk.BuildError, "tests did not run"):
+            self.package("out")
+        # A report from before this tool recorded the installed tree.
+        self.write_report()
+        report = self.build_dir / "core-release/ooa-sdk-build.json"
+        report.write_text(json.dumps({k: v for k, v in json.loads(report.read_text()).items() if k != "installed"}))
+        with self.assertRaisesRegex(build_sdk.BuildError, "predates packaging"):
+            self.package("out")
+
+    def test_uncommitted_source_needs_allow_dirty_and_is_named(self):
+        self.revision = {**self.revision, "dirty": True}
+        self.write_report()
+        with self.assertRaisesRegex(build_sdk.BuildError, "uncommitted"):
+            self.package("out")
+        self.assertIn("-dirty-core-", self.package("out", allow_dirty=True).name)
+
+    def test_output_inside_build_inputs_is_refused(self):
+        with mock.patch.object(build_sdk, "ROOT", self.base / "packager"):
+            for output in ("install/packages", "cache/packages", "source/packages", "packager/packages"):
+                with self.subTest(output=output), self.assertRaisesRegex(build_sdk.BuildError, "lies in the"):
+                    self.package(output)
+            (self.sdk / "include/ooa/ooa.h").write_text(f'#include "{self.source.as_posix()}/ooa.h"\n'
+                                                      + (self.sdk / "include/ooa/ooa.h").read_text())
+            self.write_report()
+            with self.assertRaisesRegex(build_sdk.BuildError, r"ooa.h \(source\)"):
+                self.package("out")
+
+    @unittest.skipIf(os.name == "nt", "Windows selects executables by extension")
+    def test_execute_bit_is_checked_on_disk_and_in_the_archive(self):
+        cli = self.sdk / "bin/ooa"
+        cli.parent.mkdir()
+        cli.write_bytes(b"cli")
+        cli.chmod(0o755)
+        self.write_report()
+        archive = self.package("out")
+        cli.chmod(0o644)
+        with self.assertRaisesRegex(build_sdk.BuildError, "changed after it was built"):
+            self.package("again")
+        cli.chmod(0o655)
+        with self.assertRaisesRegex(build_sdk.BuildError, "execute bits"):
+            self.package("partial")
+        original = archive.read_bytes()
+        with tarfile.open(fileobj=io.BytesIO(original)) as source, tarfile.open(archive, "w:gz") as target:
+            for member in source:
+                if member.name.endswith("/bin/ooa"):
+                    member.mode = 0o644
+                target.addfile(member, source.extractfile(member) if member.isfile() else None)
+        Path(f"{archive}.sha256").write_text(f"{build_sdk.digest_file(archive)}  {archive.name}\n")
+        with self.assertRaisesRegex(build_sdk.BuildError, "executable permissions"):
+            self.verify(archive, "work")
+
+    def test_incomplete_permissions_are_refused_before_extraction(self):
+        for name, mode, kind in (("pkg/bin/ooa.exe", 0o100655, tarfile.REGTYPE),
+                                 ("pkg/bin/", 0o040644, tarfile.DIRTYPE)):
+            tar_path = self.base / "pkg.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as archive:
+                member = tarfile.TarInfo(name)
+                member.type, member.mode = kind, mode & 0o777
+                archive.addfile(member)
+            zip_path = self.base / "pkg.zip"
+            with zipfile.ZipFile(zip_path, "w") as archive:
+                info = zipfile.ZipInfo(name)
+                info.external_attr = mode << 16
+                archive.writestr(info, b"")
+            for archive in (tar_path, zip_path):
+                with self.subTest(archive=archive, name=name), self.assertRaisesRegex(build_sdk.BuildError, "permissions"):
+                    sdk_package.extract(archive, "pkg", self.base / (f"unpacked-{mode}" + archive.suffix))
+
+    def test_repeated_checksum_path_is_ambiguous_even_when_last_digest_matches(self):
+        archive = self.package("out")
+        original = archive.read_bytes()
+        with tarfile.open(fileobj=io.BytesIO(original)) as source, tarfile.open(archive, "w:gz") as target:
+            for member in source:
+                if member.name.endswith("/" + sdk_package.CHECKSUMS):
+                    data = b"0" * 64 + b"  include/ooa/ooa.h\n" + source.extractfile(member).read()
+                    member.size = len(data)
+                    target.addfile(member, io.BytesIO(data))
+                else:
+                    target.addfile(member, source.extractfile(member) if member.isfile() else None)
+        Path(f"{archive}.sha256").write_text(f"{build_sdk.digest_file(archive)}  {archive.name}\n")
+        with self.assertRaisesRegex(build_sdk.BuildError, "duplicate entry"):
+            self.verify(archive, "work")
+
+    def test_build_paths_fail_in_text_and_are_recorded_in_binaries(self):
+        (self.sdk / "lib/libooa.so.0.2.0").write_bytes(b"\0compiled from " + str(self.cache).encode() + b"/x.c")
+        self.write_report()
+        archive = self.package("out")
+        record = json.loads(archive.with_name(archive.name.removesuffix(".tar.gz") + ".json").read_text())
+        self.assertEqual(record["build_paths_in_binaries"], [{"file": "lib/libooa.so.0.2.0", "roots": ["cache"]}])
+        config = self.sdk / "lib/cmake/OpenObjectAudio/OpenObjectAudioConfig.cmake"
+        config.write_text(f'include("{(self.build_dir / "core-release").as_posix()}/t.cmake")\n')
+        self.write_report()
+        with self.assertRaisesRegex(build_sdk.BuildError, "OpenObjectAudioConfig.cmake \\(build\\)"):
+            self.package("out2")
+
+    def test_verify_rejects_a_changed_archive_or_contents(self):
+        archive = self.package("out")
+        original = archive.read_bytes()
+        archive.write_bytes(original + b"\0")
+        with self.assertRaisesRegex(build_sdk.BuildError, "records"):
+            self.verify(archive, "work-1")
+        # Repacked with one file changed and a matching sidecar: SHA256SUMS catches it.
+        stem = archive.name.removesuffix(".tar.gz")
+        with tarfile.open(fileobj=io.BytesIO(original)) as source, tarfile.open(archive, "w:gz") as target:
+            for member in source.getmembers():
+                data = source.extractfile(member).read() if member.isfile() else None
+                if member.name == f"{stem}/include/ooa/ooa.h":
+                    data += b"/* edited */\n"
+                    member.size = len(data)
+                target.addfile(member, io.BytesIO(data) if data is not None else None)
+        Path(f"{archive}.sha256").write_text(f"{build_sdk.digest_file(archive)}  {archive.name}\n")
+        with self.assertRaisesRegex(build_sdk.BuildError, "changed \\['include/ooa/ooa.h'\\]"):
+            self.verify(archive, "work-2")
+
+    def test_extraction_refuses_members_that_leave_the_package(self):
+        cases = {"escape": ("pkg/../outside", tarfile.REGTYPE, ""), "absolute": ("/pkg/x", tarfile.REGTYPE, ""),
+                 "other top": ("other/x", tarfile.REGTYPE, ""),
+                 "drive": ("pkg/C:/outside", tarfile.REGTYPE, ""),
+                 "drive link": ("pkg/lib/link", tarfile.SYMTYPE, "D:/outside"),
+                 "backslash link": ("pkg/lib/link", tarfile.SYMTYPE, r"..\..\outside"),
+                 "absolute link": ("pkg/lib/link", tarfile.SYMTYPE, "/etc/passwd"),
+                 "escaping link": ("pkg/lib/link", tarfile.SYMTYPE, "../../outside"),
+                 "device": ("pkg/dev", tarfile.CHRTYPE, "")}
+        for label, (name, kind, link) in cases.items():
+            with self.subTest(label):
+                path = self.base / f"{label}.tar.gz"
+                with tarfile.open(path, "w:gz") as archive:
+                    member = tarfile.TarInfo(name)
+                    member.type, member.linkname = kind, link
+                    archive.addfile(member, io.BytesIO(b""))
+                with self.assertRaises(build_sdk.BuildError):
+                    sdk_package.extract(path, "pkg", self.base / f"x-{label}")
+                self.assertFalse((self.base / "outside").exists())
+        path = self.base / "pkg.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("pkg/C:/outside", b"")
+        with self.assertRaises(build_sdk.BuildError):
+            sdk_package.extract(path, "pkg", self.base / "zip")
+
+    @unittest.skipIf(os.name == "nt", "Windows SDKs contain no symbolic links")
+    def test_library_link_chain_must_end_at_an_installed_file(self):
+        for final in ("libooa.so.0.2.0", "missing", "libooa.so"):
+            path = self.base / f"{final}.tar.gz"
+            with tarfile.open(path, "w:gz") as archive:
+                for alias, link in (("libooa.so", "libooa.so.0"), ("libooa.so.0", final)):
+                    member = tarfile.TarInfo(f"pkg/lib/{alias}")
+                    member.type, member.linkname = tarfile.SYMTYPE, link
+                    archive.addfile(member)
+                archive.addfile(tarfile.TarInfo("pkg/lib/libooa.so.0.2.0"))
+            destination = self.base / final
+            if final == "libooa.so.0.2.0":
+                sdk_package.extract(path, "pkg", destination)
+                self.assertTrue((destination / "pkg/lib/libooa.so").samefile(destination / "pkg/lib" / final))
+            else:
+                with self.assertRaises(build_sdk.BuildError):
+                    sdk_package.extract(path, "pkg", destination)
+
+    def test_same_library_loaded_from_another_prefix_is_refused(self):
+        # Use the actual C host twice with byte-identical libraries. Only the
+        # loader's search directory changes between the two executions.
+        (self.source / "probe.c").write_text("""
+#define OOA_BUILD_SHARED
+#include <ooa/ooa.h>
+static ooa_status OOA_CALL query(const ooa_capability_query* q, ooa_capability_info* out) {
+    out->library_version = "0.2.0";
+    return OOA_OK;
+}
+OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t minor, uint32_t capacity, void* out) {
+    ooa_api_v1 api = {.written_size = sizeof(api), .abi_major = major, .abi_minor = minor, .query_capability = query};
+    if (capacity != sizeof(api)) return OOA_ABI_MISMATCH;
+    *(ooa_api_v1*)out = api;
+    return OOA_OK;
+}
+""")
+        (self.source / "CMakeLists.txt").write_text("""
+cmake_minimum_required(VERSION 3.20)
+project(loader_probe C)
+set(CMAKE_C_STANDARD 11)
+add_library(ooa SHARED probe.c)
+target_include_directories(ooa PUBLIC "${OOA_SOURCE}/include")
+add_executable(host "${OOA_SOURCE}/examples/c_capabilities.c")
+target_link_libraries(host PRIVATE ooa ${CMAKE_DL_LIBS})
+target_compile_definitions(host PRIVATE _GNU_SOURCE)
+set_target_properties(host PROPERTIES SKIP_BUILD_RPATH ON)
+set_target_properties(ooa PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/sdk"
+                                  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/sdk")
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET_FILE:host>\n$<TARGET_FILE:ooa>")
+""")
+        build = self.base / "probe build"
+        env = sdk_package.clean_environment([])
+        for command in (["cmake", "-S", self.source, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
+                         f"-DOOA_SOURCE={SOURCE_ROOT.as_posix()}"], ["cmake", "--build", build, "--config", "Release"]):
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        host, library = map(Path, (build / "paths-Release.txt").read_text().splitlines())
+        outside = self.base / "old"
+        outside.mkdir()
+        shutil.copy2(library, outside / library.name)
+        variable = {"darwin": "DYLD_LIBRARY_PATH", "win32": "PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
+        def load(directory):
+            search = os.pathsep.join([str(directory), env[variable]]) if variable in env else str(directory)
+            return sdk_package.run_json([str(host)], {**env, variable: search}, "C example", self.base)
+
+        sdk = library.resolve().parent
+        local, other = load(sdk), load(outside)
+        self.assertEqual(local["features"], other["features"])
+        self.assertEqual(local["library_abi"], other["library_abi"])
+        self.assertEqual(local["library_version"], other["library_version"])
+        self.assertTrue(Path(other["library_path"]).samefile(outside / library.name))
+        files = build_sdk.tree_listing(sdk)["files"]
+        sdk_package.check_library(local, "C example", sdk, files, files[library.name])
+        with self.assertRaisesRegex(build_sdk.BuildError, "expected a library under"):
+            sdk_package.check_library(other, "C example", sdk, files, files[library.name])
+
+    def test_clean_environment_drops_search_variables_and_forbidden_path_entries(self):
+        forbidden = self.base / "install"
+        variables = {"LD_LIBRARY_PATH": "/x", "CMAKE_PREFIX_PATH": "/y", "PYTHONPATH": "/z", "OOA_LIBRARY": "/w",
+                     "LDFLAGS": f"-Wl,-rpath,{forbidden}", "CFLAGS": "-I/old", "CMAKE_TOOLCHAIN_FILE": "/old.cmake",
+                     "PATH": os.pathsep.join([str(forbidden / "core-release/bin"), str(self.base / "tools")]),
+                     "HOME": str(self.base)}
+        with mock.patch.dict(os.environ, variables, clear=True):
+            env = sdk_package.clean_environment([forbidden.resolve()])
+        self.assertEqual(env, {"PATH": str(self.base / "tools"), "HOME": str(self.base)})
 
 
 if __name__ == "__main__":

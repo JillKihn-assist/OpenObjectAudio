@@ -115,6 +115,35 @@ jobs:
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
 
+      # The SDK the step above built, tested, consumed and published, packed
+      # twice (the archives must be byte for byte the same), then unpacked into
+      # a new directory and consumed there: the installed C example, the Python
+      # wrapper and, where present, the CLI must report the package's ABI,
+      # version and modules, with none of this run's directories on PATH or in
+      # the package. The archives stay on the runner; nothing is uploaded.
+      - name: Package the SDK and consume the package
+        if: matrix.variant == 'release'
+        run: |
+          set -euo pipefail
+          for output in packages packages-again; do
+            python3 tools/build_sdk.py package --config ${{ matrix.config }} \
+              --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --output "$RUNNER_TEMP/$output"
+          done
+          archive=$(find "$RUNNER_TEMP/packages" -name 'openobjectaudio-*.tar.gz' -type f)
+          again="$RUNNER_TEMP/packages-again/$(basename "$archive")"
+          cat "$archive.sha256"
+          [ "$(cat "$archive.sha256")" = "$(cat "$again.sha256")" ]
+          python3 tools/build_sdk.py verify-package "$archive" --work "$RUNNER_TEMP/package-check" \
+            --forbid "$GITHUB_WORKSPACE" --forbid ~/ooa-cache --forbid "$RUNNER_TEMP/build" \
+            --forbid "$RUNNER_TEMP/install" --forbid "$RUNNER_TEMP/materials"
+          python3 - "${archive%.tar.gz}.json" <<'EOF'
+          import json, sys
+          record = json.load(open(sys.argv[1]))
+          print(record["archive"]["name"], record["archive"]["size"], "bytes;", len(record["licenses"]), "license files")
+          for leak in record["build_paths_in_binaries"]:
+              print("build path in a binary:", leak["file"], "(" + ", ".join(leak["roots"]) + ")")
+          EOF
+
       # Hosts compiled and linked against the ABI 1.4 SDK (its core build from
       # the commit that shipped it), run unchanged on this SDK's library. The
       # sanitizer library cannot load into programs built without ASan.
