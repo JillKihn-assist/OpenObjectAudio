@@ -8,7 +8,7 @@ namespace ooa::oamd_render {
 OamdRenderError isf_control_row(const Target& target, OamdIsfSlot slot, const OamdTrimConfig& trim,
                                 bool warp, std::vector<double>& row) {
     using Error = OamdRenderError;
-    const bool reference_profile = target.profile == OamdRenderProfile::ooa_isf_reference_v1;
+    const bool reference_profile = uses_isf_reference(target.profile);
     if (warp && !reference_profile) return Error::unsupported_warp;
 
     const bool middle = slot.ring == OamdRing::middle;

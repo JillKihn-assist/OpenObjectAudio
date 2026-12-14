@@ -83,6 +83,29 @@ SR3.1.0.0 输入到 stereo 的独立 double 算术向量如下，源 gain 为 0 
 
 矩阵验证覆盖六种标准格式和七种实际目标，共 567 个独立系数行。五种当前 JOC 可绑定格式通过真实 QMF/JOC、原生绑定和 renderer 检查 35 组 PCM；30 轨格式保持矩阵层范围。7.1.4 的实际目标使用 `704`，控制参考继续使用 `504`。独立系数、符号相消、非恒定控制、正 centre gain、参考表排列、目标排列、旧 profile 对照及 C API 消费分别提供证据。
 
+## 9.1.6 近似（算法 ID 4）
+
+TS 103 190-2 Annex A.2.1 中 `902` 和 `904` 的额外主层输出为屏幕对 Lscr/Rscr，9.1.6 所需的前宽和六顶部组合缺少标准矩阵。ID 1 至 3 对通过控制检查的活动 ISF 槽位返回 `missing_isf_matrix`。ID 1、2 可先因 balance 返回 `unsupported_balance`。
+
+`ooa_isf_916_approx_v1`（算法 ID 4）使用 OOA 自定义近似，数值合同由下式定义。C++ 使用 `OamdRenderProfile::ooa_isf_916_approx_v1`，C ABI 1.5 使用 `OOA_NATIVE_RENDER_OOA_ISF_916_APPROX_V1`，CLI 使用 `--native-profile ooa-isf-916-approx-v1`，sidecar 的 `render.native_profile` 为 4。
+
+近似规则：把 7.1.4 矩阵（模式 `704`）的 11 个全频输出当作虚拟扬声器，放在 S448 Annex A 的 7.1.4 ROOM 坐标上，再用现有 S448 点声像规则投到实际 9.1.6 布局：
+
+```text
+d_916,i[j] = Σ_k d_704,i[k] × p_916(q_704,k)[j]
+```
+
+累加用 double，结果存为 float。7.1.4 的 11 个位置在 ROOM 坐标和 BS.2051 极坐标上都与 9.1.6 的同名扬声器重合，因此每个虚拟扬声器只落在自己的 9.1.6 扬声器上：中性控制下，L、R、C、Ls、Rs、Lb、Rb、Tfl、Tfr、Tbl、Tbr 的系数与 `704` 完全相同，Lw、Rw、Tsl、Tsr 为零，LFE 沿既有旁路。由此带来的已知局限：
+
+- 7.1.4 矩阵在 L 与 Ls 之间做出的幻象声像不会改投到宽声道；顶层同理，Tfl 与 Tbl 之间的幻象不会改投到顶侧声道。
+- 中性渲染不比 7.1.4 多出任何空间细节，只是把 7.1.4 的结果放进 16 声道输出。
+
+非中性控制沿用上文的参考残差公式，`d_t,i` 换成 `d_916,i`，参考发送仍取 `504`，`p_t` 为 9.1.6 的 S448 点声像，trim 配置与 7.1.4 同为索引 8。balance 把参考发送沿 Y 移动后会经过 9.1.6 的宽声道和顶侧声道，所以受控输出可以在这四个扬声器上出现信号。
+
+其他目标有标准矩阵，ID 4 在这些目标上与 ID 3 逐值相同，主机因此可以只选一个 profile。ID 4 属于 ABI 1.5 开发中的追加常量，不在稳定 profile 之内。
+
+[验证结果](VALIDATION.md#916-isf-近似算法-id-4)涵盖六种格式的中性与受控矩阵、七个标准目标与 ID 3 的比较、五种可绑定格式的分块 PCM，以及 SR3.1.0.0 在分层 balance 下的前宽、顶侧和 LFE 输出。
+
 ## 兼容性参考
 
 TS 103 190-2 §5.10.3 给出中性 ISF 矩阵接口。[WO2015054033A2](https://patents.google.com/patent/WO2015054033A2/en) 描述环槽角度与有限 Fourier 形式；[EP3314916B1](https://data.epo.org/publication-server/rest/v1.2/publication-dates/20200729/patents/EP3314916NWB1/document.pdf) 描述 ROOM 与 ISF 的几何映射。这些材料补充了表示和几何依据。连续编码系数、控制消费位置以及同一 essence 的受控多声道参考仍需补齐，方可建立相应兼容性合同。
