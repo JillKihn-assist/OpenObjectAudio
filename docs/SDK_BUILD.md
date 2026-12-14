@@ -150,7 +150,13 @@ SDK 本身另外安装 `share/OpenObjectAudio/examples`：C 示例工程与 Pyth
 
 包清单使用 schema 2。旧构建报告缺少执行权限记录，需要重新构建。普通文件的执行位应为全开或全关，打包时核对安装树与报告中的可执行文件列表。条目按路径排序，时间统一为源码提交时间，属主为 0，权限归一为 0755/0644（符号链接保留），gzip 头不含文件名和时间。同一 SDK 打包两次得到相同的 SHA-256。归档旁写出 `<包名>.<扩展名>.sha256` 与 `<包名>.json`（`package.json` 加归档名、大小与摘要）。
 
-打包前检查 SDK 中是否出现打包工具所在的源码目录，以及报告记录的源码、缓存、构建、安装与材料目录（原样、正斜杠和 JSON 转义三种写法）。文本文件中出现时打包失败，因为 CMake 配置或脚本会按它查找文件；二进制文件中出现时（编译器或依赖自身构建写入的字符串，不用于查找文件）只按文件与目录类别记录在 `build_paths_in_binaries`，不写出具体路径。
+### 构建路径
+
+Release 构建在编译阶段映射源码、构建目录和依赖前缀，诊断信息保留文件名和相对目录。OpenObjectAudio、ADM、OAR 和 IAMF 的 CMake 工程共用 [OOAReleasePaths.cmake](../third_party/OOAReleasePaths.cmake)，分别探测 C 和 C++ 编译器的选项。macOS 的 Release 链接还会去掉调试映射中的对象文件和静态库路径。FFmpeg 在 `build/` 下以 `./src/configure` 配置，使用相对安装前缀 `..`，关闭默认调试符号。共享 CMake 文件和 FFmpeg 构建脚本分别计入相关组件的缓存身份。
+
+`package` 检查打包工具所在的源码目录，以及报告记录的源码、缓存、构建、安装与材料目录，覆盖原样、正斜杠和 JSON 转义三种写法。文本文件命中时打包失败。二进制命中时，`package` 和 `verify-package --forbid` 在各自的 `build_paths_in_binaries` 里记录文件名和目录类别。Release 工作流通过 [sdk_release_paths.py](../tests/sdk_release_paths.py) 要求两份记录均为空，并检查 FFmpeg 静态库中的缓存路径。静态库检查也覆盖链接器按需省略的配置查询函数。
+
+### 验包
 
 验包分为三步。
 

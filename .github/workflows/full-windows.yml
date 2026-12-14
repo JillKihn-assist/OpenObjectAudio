@@ -124,13 +124,9 @@ jobs:
           python tools/build_sdk.py verify-package "$archive" --work "$RUNNER_TEMP/package-check" \
             --forbid "$GITHUB_WORKSPACE" --forbid ~/ooa-cache --forbid "$RUNNER_TEMP/build" \
             --forbid "$RUNNER_TEMP/install" --forbid "$RUNNER_TEMP/materials"
-          python - "${archive%.zip}.json" <<'EOF'
-          import json, sys
-          record = json.load(open(sys.argv[1]))
-          print(record["archive"]["name"], record["archive"]["size"], "bytes;", len(record["licenses"]), "license files")
-          for leak in record["build_paths_in_binaries"]:
-              print("build path in a binary:", leak["file"], "(" + ", ".join(leak["roots"]) + ")")
-          EOF
+          python tests/sdk_release_paths.py \
+              "$RUNNER_TEMP/build/full-release/ooa-sdk-build.json" \
+              "${archive%.zip}.json" "$RUNNER_TEMP/package-check/ooa-package-verify.json"
 
       - name: Observe long-stream process memory
         timeout-minutes: 20

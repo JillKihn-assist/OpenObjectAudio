@@ -856,6 +856,37 @@ class TreeTests(unittest.TestCase):
 
 
 class PinTests(unittest.TestCase):
+    def test_release_mapping_changes_invalidate_cached_native_dependencies(self):
+        # Simulate an update in place, with the same materials, toolchain and cache.
+        pins = build_sdk.material_pins()
+        cache = build_sdk.Cache(Path("cache"), lambda message: None, {})
+        components = build_sdk.components()
+
+        def keys():
+            built = {}
+            for component in components:
+                identity = cache.identity(component, "release", pins, {}, built)
+                built[component.name] = {"key": cache.key(identity)}
+            return built
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            for component in components:
+                for name in component.inputs:
+                    (repo / name).parent.mkdir(exist_ok=True, parents=True)
+                    shutil.copyfile(SOURCE_ROOT / name, repo / name)
+            with mock.patch.object(build_sdk, "ROOT", repo):
+                before = keys()
+                (repo / "third_party/OOAReleasePaths.cmake").write_text("# revised mapping\n")
+                after = keys()
+                for name in ("adm", "oar", "iamf"):
+                    self.assertNotEqual(before[name], after[name], name)
+                self.assertEqual(before["ffmpeg-file-io"], after["ffmpeg-file-io"])
+                (repo / "tools/build_ffmpeg_backend.py").write_text("# revised configuration\n")
+                updated = keys()
+                for name in ("ffmpeg-file-io", "opus-reference", "iamf"):
+                    self.assertNotEqual(after[name], updated[name], name)
+
     def test_every_full_component_material_is_pinned(self):
         pins = build_sdk.material_pins()
         for component in build_sdk.components():

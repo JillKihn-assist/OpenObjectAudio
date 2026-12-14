@@ -22,6 +22,8 @@ set(ABSEIL_ARCHIVE "" CACHE FILEPATH "Local pinned Abseil archive")
 set(GOOGLETEST_ARCHIVE "" CACHE FILEPATH "Local pinned GoogleTest archive")
 set(PFFFT_ARCHIVE "" CACHE FILEPATH "Local pinned PFFFT tar")
 set(EIGEN_ARCHIVE "" CACHE FILEPATH "Local pinned Eigen archive (the libear pin)")
+include("${CMAKE_CURRENT_LIST_DIR}/../OOAReleasePaths.cmake")
+ooa_release_paths()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/pinned.json")
 
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/pinned.json" pin)

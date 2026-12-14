@@ -74,10 +74,6 @@ def posix_tools():
     return tools, dict(os.environ, PATH=os.pathsep.join([str(Path(tools["sh"]).parent), path]))
 
 
-def unix_path(path):
-    return str(path).replace("\\", "/")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
@@ -106,7 +102,10 @@ def main():
     with tarfile.open(args.archive, "r:xz") as archive:
         # The exact release archive was authenticated above.
         archive.extractall(output, filter="data")
-    source = output / RELEASE
+    # configure recognises ./src as a relative source tree, even without symlink
+    # support. It stays valid when the cache publishes the finished prefix.
+    source = build / "src"
+    (output / RELEASE).rename(source)
     inputs = Path(__file__).resolve().parents[1] / "third_party" / "ffmpeg"
     # Keep the exact modifications alongside their corresponding source.
     materials = output / "ooa-inputs"
@@ -127,7 +126,10 @@ def main():
         options = [*OPTIONS, *(FILE_IO_OPTIONS if args.with_file_io else ["--disable-avformat"])]
     # MSVC builds use the DLL C runtime (-MD), as CMake's default for the libraries linked with them.
     platform_options = ["--toolchain=msvc", "--extra-cflags=-MD"] if windows else []
-    configure = [unix_path(source / "configure"), f"--prefix={unix_path(output)}", *options, *platform_options]
+    # FFmpeg compiles the configure arguments into its libraries. Install one
+    # level above build/ and omit the default debug maps of the static objects.
+    configure = ["./src/configure", "--prefix=..", "--disable-debug", *options, *platform_options]
+    env.pop("DESTDIR", None)
     with (output / "configure.log").open("w") as log:
         subprocess.run([tools["sh"], *configure] if windows else configure, cwd=build, env=env, stdout=log,
                        stderr=subprocess.STDOUT, check=True)

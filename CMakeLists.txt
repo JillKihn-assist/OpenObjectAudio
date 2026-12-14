@@ -21,6 +21,18 @@ set(OOA_IAMF_PREFIX "" CACHE PATH "Private libiamf prefix built by third_party/i
 set(OOA_OPUS_REFERENCE_PREFIX "" CACHE PATH
     "FFmpeg Opus decoder built by tools/build_ffmpeg_backend.py --opus-reference, for the Opus tests")
 
+set(OOA_ADM_PREFIX "" CACHE PATH "Private ADM/Expat prefix built by third_party/adm")
+set(OOA_BW64_PREFIX "" CACHE PATH "Private libbw64 prefix built by third_party/bw64")
+
+include(third_party/OOAReleasePaths.cmake)
+ooa_release_paths(${OOA_FFMPEG_PREFIX} ${OOA_KISSFFT_PREFIX} ${OOA_LIBEAR_PREFIX}
+    ${OOA_ETSI_TABLES_DIR} ${OOA_ETSI_ISF_TABLES_DIR} ${OOA_CLI_BOOST_PREFIX}
+    ${OOA_OAR_PREFIX} ${OOA_IAMF_PREFIX} ${OOA_ADM_PREFIX} ${OOA_BW64_PREFIX})
+if(APPLE)
+    # Mach-O debug maps record the linker's absolute object and archive paths.
+    add_link_options("$<$<CONFIG:Release>:LINKER:-S>")
+endif()
+
 add_library(ooa STATIC
     src/bit_reader.cpp
     src/eac3_access_unit.cpp
@@ -431,8 +443,6 @@ if(TARGET ooa_scene_binaural AND TARGET ooa_truehd_render)
     endif()
 endif()
 
-set(OOA_ADM_PREFIX "" CACHE PATH "Private ADM/Expat prefix built by third_party/adm")
-set(OOA_BW64_PREFIX "" CACHE PATH "Private libbw64 prefix built by third_party/bw64")
 if(OOA_ADM_PREFIX)
     include(cmake/OOAAdm.cmake)
 endif()

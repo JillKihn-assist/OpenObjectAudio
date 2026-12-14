@@ -366,7 +366,9 @@ C 接口测试核对 `OOA_9_1_6 == 9`、`OOA_7_1_4 == 8`，四个 profile 下 16
 
 上表中的 53 份仅覆盖主库和 CLI。当前包清单还索引 `OpenObjectAudioAdm/licenses` 与 `OpenObjectAudioIamf/licenses`。对 macOS 完整 SDK 安装树按路径逐项清点，主库 51 份、CLI 2 份、ADM 30 份、IAMF/OAR 25 份，合计 108 份。不同组件各自附带的同名文件分别计数。历史工作流核对了配置和能力，当前验包还核验动态库加载路径及安装摘要。
 
-每个任务两次打包的摘要相同。两个 Linux 完整任务的包同名但字节不同（生成器不同，二进制不同），`package.json` 记录各自的生成器。所有 CMake 配置、脚本与文本文件都不含构建机目录；二进制中仍有构建机路径字符串：各平台的 `libooa` 及 ADM、IAMF 库含依赖缓存目录，CLI 另含源码树目录，来自依赖与 CLI 编译时写入的源文件路径。它们不用于查找文件，迁移后的消费不受影响，记录在各包的 `build_paths_in_binaries` 中；若要去掉，需要在依赖配方与 CLI 构建中映射源文件路径。同次运行的构建树 CTest 全部通过：Linux 完整 68 项（两个 Release 任务与 ASan/UBSan 任务）、仅读取 41 项、仅 ADM 读取 30 项，macOS 68 项，Windows 66 项；安装消费、ABI 1.4 宿主与其余步骤也全部通过。
+每个任务两次打包的摘要相同。两个 Linux 完整任务的包同名但字节不同（生成器不同，二进制不同），`package.json` 记录各自的生成器。该次运行的 CMake 配置、脚本与文本文件均通过路径检查。各平台的 `libooa`、ADM 和 IAMF 库中检出了依赖缓存目录，CLI 还含有源码树目录。当时的流程将命中项记入 `build_paths_in_binaries`，迁移后的消费测试通过。当前 [Release 验收](SDK_BUILD.md#构建路径) 要求打包与验包两次检查的命中数均为零。
+
+同次运行的构建树 CTest 全部通过：Linux 完整 68 项（两个 Release 任务与 ASan/UBSan 任务）、仅读取 41 项、仅 ADM 读取 30 项，macOS 68 项，Windows 66 项；安装消费、ABI 1.4 宿主与其余步骤也全部通过。
 
 ## Windows 默认核心
 

@@ -17,6 +17,8 @@ set(OAR_PREFIX "" CACHE PATH "Prefix built by third_party/oar")
 set(OPUS_ARCHIVE "" CACHE FILEPATH "Local pinned libopus release archive")
 set(FLAC_ARCHIVE "" CACHE FILEPATH "Local pinned libFLAC release archive")
 set(FFMPEG_PREFIX "" CACHE PATH "Optional prefix built by tools/build_ffmpeg_backend.py: decode AAC-LC with its AAC decoder")
+include("${CMAKE_CURRENT_LIST_DIR}/../OOAReleasePaths.cmake")
+ooa_release_paths(${OAR_PREFIX} ${FFMPEG_PREFIX})
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/pinned.json")
 
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/pinned.json" pin)

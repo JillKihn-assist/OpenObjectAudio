@@ -136,13 +136,9 @@ jobs:
           python3 tools/build_sdk.py verify-package "$archive" --work "$RUNNER_TEMP/package-check" \
             --forbid "$GITHUB_WORKSPACE" --forbid ~/ooa-cache --forbid "$RUNNER_TEMP/build" \
             --forbid "$RUNNER_TEMP/install" --forbid "$RUNNER_TEMP/materials"
-          python3 - "${archive%.tar.gz}.json" <<'EOF'
-          import json, sys
-          record = json.load(open(sys.argv[1]))
-          print(record["archive"]["name"], record["archive"]["size"], "bytes;", len(record["licenses"]), "license files")
-          for leak in record["build_paths_in_binaries"]:
-              print("build path in a binary:", leak["file"], "(" + ", ".join(leak["roots"]) + ")")
-          EOF
+          python3 tests/sdk_release_paths.py \
+              "$RUNNER_TEMP/build/${{ matrix.config }}-release/ooa-sdk-build.json" \
+              "${archive%.tar.gz}.json" "$RUNNER_TEMP/package-check/ooa-package-verify.json"
 
       # Hosts compiled and linked against the ABI 1.4 SDK (its core build from
       # the commit that shipped it), run unchanged on this SDK's library. The

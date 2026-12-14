@@ -191,6 +191,7 @@ def cmake_recipe(source: str, *definitions: str) -> list[list[str]]:
 
 def components() -> list[Component]:
     py = "{python}"
+    release_paths = "third_party/OOAReleasePaths.cmake"
     ear_patches = sorted(load_json("third_party/libear/pinned.json")["patches_sha256"])
     return [
         Component("kissfft", ["kissfft"], ["tools/build_kissfft.py", "third_party/kissfft/pinned.json"],
@@ -217,7 +218,7 @@ def components() -> list[Component]:
                     "--jobs", "{jobs}"]], cmake="OOA_LIBEAR_PREFIX"),
         # Boost headers and license come from the libear prefix, as the recipe requires.
         Component("adm", ["libadm", "expat"],
-                  ["third_party/adm/CMakeLists.txt", "third_party/adm/pinned.json",
+                  [release_paths, "third_party/adm/CMakeLists.txt", "third_party/adm/pinned.json",
                    "third_party/adm/libadm-dom-bridge.patch", "third_party/adm/receipt.cmake.in"],
                   cmake_recipe("third_party/adm", "-DADM_ARCHIVE={libadm}", "-DEXPAT_ARCHIVE={expat}",
                                "-DBOOST_PREFIX={libear_prefix}"),
@@ -235,8 +236,8 @@ def components() -> list[Component]:
                   variant_sensitive=False, cmake="OOA_ETSI_TABLES_DIR"),
         # OAR with its binaural renderer; Eigen is the same archive as libear's.
         Component("oar", ["oar", "abseil", "googletest", "pffft", "eigen"],
-                  ["third_party/oar/CMakeLists.txt", "third_party/oar/pinned.json", "third_party/oar/null-vector-reset.patch",
-                   "third_party/oar/receipt.cmake.in", "third_party/libear/pinned.json"],
+                  [release_paths, "third_party/oar/CMakeLists.txt", "third_party/oar/pinned.json",
+                   "third_party/oar/null-vector-reset.patch", "third_party/oar/receipt.cmake.in", "third_party/libear/pinned.json"],
                   cmake_recipe("third_party/oar", "-DOAR_ARCHIVE={oar}", "-DABSEIL_ARCHIVE={abseil}",
                                "-DGOOGLETEST_ARCHIVE={googletest}", "-DPFFFT_ARCHIVE={pffft}",
                                "-DEIGEN_ARCHIVE={eigen}"),
@@ -244,8 +245,8 @@ def components() -> list[Component]:
         # libiamf compiled against the OAR prefix above, decoding AAC-LC with the AAC
         # decoder of the FFmpeg prefix the SDK links.
         Component("iamf", ["libiamf", "opus", "flac"],
-                  ["third_party/iamf/CMakeLists.txt", "third_party/iamf/pinned.json", "third_party/iamf/observer.patch",
-                   "third_party/iamf/pending-frames.patch",
+                  [release_paths, "third_party/iamf/CMakeLists.txt", "third_party/iamf/pinned.json",
+                   "third_party/iamf/observer.patch", "third_party/iamf/pending-frames.patch",
                    "third_party/iamf/flac-bounds.patch", "third_party/iamf/scalable-layers.patch",
                    "third_party/iamf/aac-ffmpeg.patch", "third_party/iamf/receipt.cmake.in"],
                   cmake_recipe("third_party/iamf", "-DIAMF_ARCHIVE={libiamf}", "-DOPUS_ARCHIVE={opus}",

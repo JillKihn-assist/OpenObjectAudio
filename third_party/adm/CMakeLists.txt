@@ -12,6 +12,8 @@ set(CMAKE_INSTALL_LIBDIR lib CACHE PATH "" FORCE)
 set(ADM_ARCHIVE "" CACHE FILEPATH "Local pinned libadm archive")
 set(EXPAT_ARCHIVE "" CACHE FILEPATH "Local pinned Expat archive")
 set(BOOST_PREFIX "" CACHE PATH "OOA fixed Boost 1.92.0 headers and license")
+include("${CMAKE_CURRENT_LIST_DIR}/../OOAReleasePaths.cmake")
+ooa_release_paths(${BOOST_PREFIX})
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/pinned.json" "${CMAKE_CURRENT_SOURCE_DIR}/libadm-dom-bridge.patch")
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/pinned.json" pins)

@@ -52,6 +52,8 @@ jobs:
           python3 tools/build_sdk.py verify-package "$RUNNER_TEMP"/packages/openobjectaudio-*.tar.gz \
             --work "$RUNNER_TEMP/package-check" --forbid "$GITHUB_WORKSPACE" --forbid "$RUNNER_TEMP/cache" \
             --forbid "$RUNNER_TEMP/build" --forbid "$RUNNER_TEMP/install"
+          python3 tests/sdk_release_paths.py "$RUNNER_TEMP/build/core-release/ooa-sdk-build.json" \
+            "$RUNNER_TEMP"/packages/openobjectaudio-*.json "$RUNNER_TEMP/package-check/ooa-package-verify.json"
 
       # Windows uses a multi-configuration Visual Studio generator, so every
       # build, install and test names the configuration.
