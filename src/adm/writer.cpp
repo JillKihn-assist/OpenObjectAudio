@@ -3,20 +3,37 @@
 
 #include <adm/adm.hpp>
 #include <adm/common_definitions.hpp>
+#include <adm/private/rapidxml_formatter.hpp>
 #include <adm/utilities/object_creation.hpp>
 #include <adm/write.hpp>
 #include <bw64/bw64.hpp>
+// utf_traits is header-only. Suppress Boost.Locale auto-linking on MSVC.
+#define BOOST_LOCALE_NO_LIB
+#include <boost/locale/utf.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <locale>
 #include <random>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace ooa {
 
@@ -50,45 +67,31 @@ bool direct_speakers_layout(const std::string& layout) {
     return layouts.contains(layout);
 }
 
-// libadm writes a fractional time's sample count without leading zeros
-// ("00:00:00.480S48000"); BS.2076-2 gives it as many digits as the rate
-// ("00:00:00.00480S48000"), and AdmReader requires that.
-std::string pad_fractional_times(const std::string& xml) {
-    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
-    std::string out;
-    out.reserve(xml.size() + xml.size() / 8);
-    std::size_t at = 0;
-    while (true) {
-        const auto quote = xml.find("=\"", at);
-        if (quote == std::string::npos) break;
-        const auto begin = quote + 2;
-        out.append(xml, at, begin - at);
-        at = begin;
-        const auto close = xml.find('"', begin);
-        if (close == std::string::npos) break;
-        const std::string_view value(xml.data() + begin, close - begin);
-        const auto s = value.find('S');
-        const bool clock = value.size() > 9 && value[2] == ':' && value[5] == ':' && value[8] == '.';
-        if (!clock || s == std::string_view::npos || s <= 9) continue;
-        const auto numerator = value.substr(9, s - 9), rate = value.substr(s + 1);
-        if (!std::all_of(numerator.begin(), numerator.end(), digit) || rate.empty() ||
-            !std::all_of(rate.begin(), rate.end(), digit) || numerator.size() > rate.size())
-            continue;
-        out.append(value.substr(0, 9)).append(rate.size() - numerator.size(), '0').append(value.substr(9));
-        at = close;
+// XML 1.0 Char production. The UTF-8 decoder also excludes surrogates.
+void validate_name(std::string_view name, const std::string& where) {
+    if (name.empty()) invalid(where + " has no name");
+    auto it = name.begin();
+    while (it != name.end()) {
+        const auto c = boost::locale::utf::utf_traits<char>::decode(it, name.end());
+        if ((c < 0x20 && c != 9 && c != 10 && c != 13) || c == 0xfffe || c == 0xffff || c > 0x10ffff)
+            invalid(where + ": name must be UTF-8 text allowed in XML 1.0");
     }
-    out.append(xml, at, std::string::npos);
-    return out;
 }
 
-// libadm writes a gain with std::to_string, six decimals. Of the linear and
-// the dB spelling, take the one that reads back nearer: linear keeps values
-// such as 0.5 exact, dB keeps small gains such as 1e-7 from becoming 0.
+// Compare the two spellings using the same six-place formatter as the XML writer.
+double rounded_gain(double value) {
+    std::istringstream text(adm::xml::detail::toString(value));
+    text.imbue(std::locale::classic());
+    double rounded{};
+    text >> rounded;
+    return rounded;
+}
+
 adm::Gain written_gain(double gain) {
     if (gain == 0) return adm::Gain::fromLinear(0);
     const auto db = 20 * std::log10(gain);
-    const auto linear_error = std::abs(std::stod(std::to_string(gain)) - gain);
-    const auto db_error = std::abs(std::pow(10.0, std::stod(std::to_string(db)) / 20) - gain);
+    const auto linear_error = std::abs(rounded_gain(gain) - gain);
+    const auto db_error = std::abs(std::pow(10.0, rounded_gain(db) / 20) - gain);
     return linear_error <= db_error ? adm::Gain::fromLinear(gain) : adm::Gain::fromDb(db);
 }
 
@@ -103,22 +106,11 @@ adm::Time sample_time(std::uint64_t sample, std::uint32_t rate) {
 // The interpolationLength libadm writes for this many samples, when it
 // states exactly that length: seconds with five decimals.
 std::optional<std::chrono::nanoseconds> exact_interpolation(std::uint64_t samples, std::uint32_t rate) {
-    // A whole number of 10-microsecond steps is a whole number of nanoseconds.
-    const auto steps = samples * 100'000;
-    if (samples > std::numeric_limits<std::uint64_t>::max() / 100'000 || steps % rate) return std::nullopt;
-    const auto length = std::chrono::nanoseconds(static_cast<std::int64_t>(steps / rate * 10'000));
-    const auto text = adm::formatInterpolationLength(adm::InterpolationLength(length));
-    // Compare the written decimal with the length in 10-microsecond steps.
-    const auto point = text.find('.');
-    if (point == std::string::npos || text.size() - point - 1 != 5) return std::nullopt;
-    std::uint64_t written{};
-    for (const char c : text) {
-        if (c == '.') continue;
-        if (c < '0' || c > '9' || written > std::numeric_limits<std::uint64_t>::max() / 10) return std::nullopt;
-        written = written * 10 + static_cast<unsigned>(c - '0');
-    }
-    if (written != steps / rate) return std::nullopt;
-    return length;
+    // Split off whole seconds before scaling the remainder. The ADM clock
+    // bound keeps the total within 100 hours, including at high sample rates.
+    const auto fraction = (samples % rate) * 100'000;
+    if (fraction % rate) return std::nullopt;
+    return std::chrono::seconds(samples / rate) + std::chrono::microseconds(fraction / rate * 10);
 }
 
 bool finite(double value) { return std::isfinite(value); }
@@ -131,7 +123,7 @@ void validate(const AdmWriterDescription& description) {
     std::vector<bool> presented(description.items.size());
     for (std::size_t p = 0; p < description.programmes.size(); ++p) {
         const auto& programme = description.programmes[p];
-        if (programme.name.empty()) invalid("programme " + std::to_string(p) + " has no name");
+        validate_name(programme.name, "programme " + std::to_string(p));
         if (programme.items.empty()) invalid("programme " + std::to_string(p) + " presents no item");
         std::set<std::size_t> seen;
         for (const auto item : programme.items) {
@@ -147,13 +139,13 @@ void validate(const AdmWriterDescription& description) {
         const auto where = "item " + std::to_string(i);
         if (!presented[i]) invalid(where + " is in no programme");
         if (const auto* bed = std::get_if<AdmWriterBed>(&description.items[i])) {
-            if (bed->name.empty()) invalid(where + " has no name");
+            validate_name(bed->name, where);
             if (!direct_speakers_layout(bed->layout))
                 invalid(where + ": no DirectSpeakers common definitions for layout '" + bed->layout + "'");
             continue;
         }
         const auto& object = std::get<AdmWriterObject>(description.items[i]);
-        if (object.name.empty()) invalid(where + " has no name");
+        validate_name(object.name, where);
         if (object.blocks.empty()) invalid(where + " has no block");
         std::uint64_t previous_end{};
         for (std::size_t b = 0; b < object.blocks.size(); ++b) {
@@ -186,11 +178,80 @@ void validate(const AdmWriterDescription& description) {
 std::filesystem::path temporary_beside(const std::filesystem::path& path) {
     std::random_device random;
     std::ostringstream suffix;
+    suffix.imbue(std::locale::classic());
     suffix << ".ooa-partial-" << std::hex << random() << random();
     auto temporary = path;
     temporary += suffix.str();
     return temporary;
 }
+
+// Keep a reservation on the exact file throughout the write. If the host
+// moves it away, a replacement at that name belongs to somebody else.
+class TemporaryFile {
+public:
+    explicit TemporaryFile(const std::filesystem::path& target) : path(temporary_beside(target)) {
+#ifdef _WIN32
+        handle = CreateFileW(path.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, sharing, nullptr,
+                             CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE)
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "create BW64 temporary file");
+#else
+        descriptor = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        if (descriptor < 0)
+            throw std::system_error(errno, std::generic_category(), "create BW64 temporary file");
+#endif
+    }
+
+    TemporaryFile(const TemporaryFile&) = delete;
+    TemporaryFile& operator=(const TemporaryFile&) = delete;
+
+    ~TemporaryFile() noexcept {
+        if (!published && owns_path()) {
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+#ifdef _WIN32
+        CloseHandle(handle);
+#else
+        ::close(descriptor);
+#endif
+    }
+
+    void publish(const std::filesystem::path& target) {
+        if (!owns_path()) throw std::runtime_error("BW64 temporary file was moved or replaced");
+        std::filesystem::rename(path, target);
+        published = true;
+    }
+
+    const std::filesystem::path path;
+
+private:
+    bool owns_path() const noexcept {
+#ifdef _WIN32
+        HANDLE current = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, sharing, nullptr, OPEN_EXISTING,
+                                     FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (current == INVALID_HANDLE_VALUE) return false;
+        BY_HANDLE_FILE_INFORMATION original{}, found{};
+        const bool match = GetFileInformationByHandle(handle, &original) && GetFileInformationByHandle(current, &found) &&
+                           original.dwVolumeSerialNumber == found.dwVolumeSerialNumber &&
+                           original.nFileIndexHigh == found.nFileIndexHigh && original.nFileIndexLow == found.nFileIndexLow;
+        CloseHandle(current);
+        return match;
+#else
+        struct stat original{}, found{};
+        return ::fstat(descriptor, &original) == 0 && ::lstat(path.c_str(), &found) == 0 &&
+               original.st_dev == found.st_dev && original.st_ino == found.st_ino;
+#endif
+    }
+
+    bool published{};
+#ifdef _WIN32
+    static constexpr DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE handle;
+#else
+    int descriptor;
+#endif
+};
 
 struct Track {
     std::size_t item{};
@@ -203,7 +264,8 @@ struct Track {
 struct AdmWriter::Impl {
     enum class State { open, finished, failed };
 
-    std::filesystem::path path, temporary;
+    std::filesystem::path path;
+    std::optional<TemporaryFile> temporary;
     AdmWriterDescription description;
     std::shared_ptr<adm::Document> document;
     std::vector<std::shared_ptr<adm::AudioProgramme>> programmes;
@@ -217,6 +279,7 @@ struct AdmWriter::Impl {
     void build_document();
     std::shared_ptr<bw64::ChnaChunk> chna() const;
     std::string axml() const;
+    ~Impl() noexcept { discard(); }
     void discard() noexcept;
     void require_open() const {
         if (state != State::open) fail(AdmWriterErrorKind::invalid_state, "the writer is no longer open");
@@ -287,7 +350,7 @@ std::shared_ptr<bw64::ChnaChunk> AdmWriter::Impl::chna() const {
 std::string AdmWriter::Impl::axml() const {
     std::ostringstream stream;
     adm::writeXml(stream, document);
-    auto xml = pad_fractional_times(stream.str());
+    auto xml = std::move(stream).str();
     // libadm states no BS.2076 version; fractional times need version 2.
     constexpr std::string_view element = "<audioFormatExtended>";
     const auto at = xml.find(element);
@@ -305,20 +368,22 @@ void AdmWriter::Impl::discard() noexcept {
         }
         bw64.reset();
     }
-    std::error_code ignored;
-    std::filesystem::remove(temporary, ignored);
+    temporary.reset();
 }
 
 AdmWriter::AdmWriter(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
-AdmWriter::~AdmWriter() noexcept {
-    if (impl_ && impl_->state != Impl::State::finished) impl_->discard();
-}
+AdmWriter::~AdmWriter() noexcept = default;
 
 std::unique_ptr<AdmWriter> AdmWriter::create(const std::filesystem::path& path, AdmWriterDescription description) {
+    using Path = std::filesystem::path;
+    if (path.empty() || path.native().find(Path::value_type{}) != Path::string_type::npos)
+        invalid("output path must be nonempty and contain no NUL");
     validate(description);
     auto impl = std::make_unique<Impl>();
-    impl->path = path;
+    std::error_code path_error;
+    impl->path = std::filesystem::absolute(path, path_error);
+    if (path_error) fail(AdmWriterErrorKind::io, path_error.message());
     impl->description = std::move(description);
     impl->build_document();
     // The format chunk's 16-bit block alignment and 32-bit byte rate.
@@ -326,14 +391,13 @@ std::unique_ptr<AdmWriter> AdmWriter::create(const std::filesystem::path& path, 
     if (block_align > std::numeric_limits<std::uint16_t>::max() ||
         std::uint64_t{impl->description.sample_rate} * block_align > std::numeric_limits<std::uint32_t>::max())
         invalid("too many physical tracks for the sample rate and format");
-    impl->temporary = temporary_beside(path);
     try {
-        impl->bw64 = std::make_unique<bw64::Bw64Writer>(impl->temporary.string().c_str(),
+        impl->temporary.emplace(impl->path);
+        impl->bw64 = std::make_unique<bw64::Bw64Writer>(impl->temporary->path,
             static_cast<std::uint16_t>(impl->tracks.size()), impl->description.sample_rate,
             bits(impl->description.sample_format), std::vector<std::shared_ptr<bw64::Chunk>>{impl->chna()});
     } catch (const std::runtime_error& error) {
-        impl->discard();
-        fail(AdmWriterErrorKind::io, impl->temporary.string() + ": " + error.what());
+        fail(AdmWriterErrorKind::io, error.what());
     }
     return std::unique_ptr<AdmWriter>(new AdmWriter(std::move(impl)));
 }
@@ -408,20 +472,17 @@ AdmWriteResult AdmWriter::finish() {
         programme->set(adm::End(sample_time(impl.frames, impl.description.sample_rate)));
     }
     result.axml = impl.axml();
-    // From here a failure leaves no file at the path and the writer closed.
+    // Publish only after the container is complete and closed.
     try {
         impl.bw64->setAxmlChunk(std::make_shared<bw64::AxmlChunk>(result.axml));
         impl.bw64->close();
         impl.bw64.reset();
-        std::filesystem::rename(impl.temporary, impl.path);
-    } catch (const std::filesystem::filesystem_error& error) {
-        impl.state = Impl::State::failed;
-        impl.discard();
-        fail(AdmWriterErrorKind::io, error.what());
+        impl.temporary->publish(impl.path);
+        impl.temporary.reset();
     } catch (const std::runtime_error& error) {
         impl.state = Impl::State::failed;
         impl.discard();
-        fail(AdmWriterErrorKind::io, impl.temporary.string() + ": " + error.what());
+        fail(AdmWriterErrorKind::io, error.what());
     }
     impl.state = Impl::State::finished;
     return result;

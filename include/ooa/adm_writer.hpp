@@ -19,7 +19,8 @@ namespace ooa {
 // polar point objects and DirectSpeakers beds from the ITU-R BS.2094 common
 // definitions, presented by one or more programmes, as integer PCM. The
 // result is read back by AdmReader with the same track identities, PCM,
-// programmes and timeline.
+// programmes and timeline. All names are nonempty UTF-8 strings containing
+// only XML 1.0 characters.
 
 enum class AdmWriterErrorKind { invalid_argument, invalid_state, io };
 
@@ -113,11 +114,14 @@ struct AdmWriteResult {
 
 // Experimental matching-compiler/stdlib interface. Serialize calls on one
 // worker. The file appears at its path only when finish() succeeds: until
-// then the writer fills a temporary file beside it, which destroying an
-// unfinished writer removes.
+// then the writer fills a temporary file in the host-controlled output
+// directory. An unfinished writer removes its own temporary file. A different
+// file placed at that path is left untouched and finish() reports io.
 class AdmWriter final {
 public:
-    // Validates the description and opens the temporary file.
+    // Validates the description and opens the temporary file. The output
+    // path must be nonempty and free of embedded NULs. Relative paths are
+    // resolved against the current directory at creation.
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmWriter> create(
         const std::filesystem::path& path, AdmWriterDescription description);
     OOA_CPP_PUBLIC ~AdmWriter() noexcept;
@@ -134,8 +138,8 @@ public:
     // Writes the AXML after the PCM, closes the file and moves it to its
     // path, replacing any file there. A block ending after the frames written
     // is an invalid_state error that leaves the writer open for more frames.
-    // An I/O failure, which may come from an earlier write, leaves no file at
-    // the path; the writer can then only be destroyed.
+    // An I/O failure, which may come from an earlier write, leaves the
+    // destination unchanged. The writer can then only be destroyed.
     OOA_CPP_PUBLIC AdmWriteResult finish();
 
 private:

@@ -105,9 +105,11 @@ jobs:
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
 
       - name: Observe long-stream process memory
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: |
           "$RUNNER_TEMP/build/full-release/Release/ooa_stream_lifetime_tests.exe" tests/c_api_room.ec3 8192
+          "$RUNNER_TEMP/build/full-release/Release/ooa_adm_lifetime_tests.exe" 8192
+          "$RUNNER_TEMP/build/full-release/Release/ooa_iamf_lifetime_tests.exe" 8192
 
       # The minimal player host's tables, as in the Linux workflow.
       - name: Player host tables

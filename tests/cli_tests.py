@@ -751,12 +751,13 @@ class FileConsumerTests(unittest.TestCase):
             return
         self.assertEqual(caps["native_render_profile"], 1)
         self.assertEqual(caps["native_render_profiles"],
-                         {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3})
+                         {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3, "ooa-isf-916-approx-v1": 4})
         if not caps["features"]["joc"]:
             return
         source = Path(__file__).with_name("c_api_room.ec3")
         waves = []
-        for name, profile in ((None, 1), ("s420-s448-v2", 1), ("ooa-room-v1", 2), ("ooa-isf-reference-v1", 3)):
+        for name, profile in ((None, 1), ("s420-s448-v2", 1), ("ooa-room-v1", 2), ("ooa-isf-reference-v1", 3),
+                              ("ooa-isf-916-approx-v1", 4)):
             wav = self.work / f"{name}.wav"
             args = ("--native-profile", name) if name else ()
             self.run_cli("render", source, "--target", "5.1", *args, "-o", wav)
@@ -764,10 +765,11 @@ class FileConsumerTests(unittest.TestCase):
             frames = [r for r in self.rows(wav) if r["type"] == "frame"]
             self.assertEqual([r["render"]["native_profile"] for r in frames], [profile, profile])
             waves.append(memoryview(wav_payload(wav)).cast("f"))
-        default, explicit_v2, room, isf_reference = waves
+        default, explicit_v2, room, isf_reference, isf_916 = waves
         self.assertEqual(default, explicit_v2)
-        # ISF reference v1 renders beds by the room-v1 rules.
+        # ISF reference v1 renders beds by the room-v1 rules, and so does its 9.1.6 variant.
         self.assertEqual(isf_reference, room)
+        self.assertEqual(isf_916, room)
         for ch in (4, 5):
             self.assertLess(min(room[ch::6]), -0.01)
             self.assertGreater(max(room[ch::6]), 0.01)
@@ -879,7 +881,7 @@ class FileConsumerTests(unittest.TestCase):
 
         # 5.1.4: L, R, C, LFE, Ls, Rs, Tfl, Tfr, Tbl, Tbr. Neutral controls reuse the
         # target's ISF matrix in every profile.
-        profiles = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3}
+        profiles = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3, "ooa-isf-916-approx-v1": 4}
         outputs = []
         for name, profile in profiles.items():
             wav = self.work / f"neutral-{name}.wav"
@@ -890,6 +892,7 @@ class FileConsumerTests(unittest.TestCase):
             outputs.append(wav_payload(wav))
         self.assertEqual(outputs[0], outputs[1])
         self.assertEqual(outputs[0], outputs[2])
+        self.assertEqual(outputs[0], outputs[3])
         neutral_pcm = memoryview(outputs[2]).cast("f")
 
         # A listener balance on the M ring is refused by v2 and room v1 ...
@@ -913,6 +916,43 @@ class FileConsumerTests(unittest.TestCase):
             self.assertGreater(max(map(abs, neutral_pcm[ch::10])), 0.01)
             self.assertLess(max(map(abs, pcm[ch::10])), 1e-6)
         self.assertGreater(energy(pcm, 4) + energy(pcm, 5), energy(neutral_pcm, 4) + energy(neutral_pcm, 5))
+
+        # TS 103 190-2 defines no 9.1.6 ISF matrix. The approximate profile renders
+        # the 7.1.4 matrix's speakers where 9.1.6 has them and leaves the wides and
+        # top sides silent; the other profiles refuse.
+        seven = self.work / "isf-7.1.4.wav"
+        self.run_cli("render", neutral, "--target", "7.1.4", "--native-profile", "ooa-isf-reference-v1", "-o", seven)
+        wide = self.work / "isf-9.1.6.wav"
+        self.run_cli("render", neutral, "--target", "9.1.6", "--native-profile", "ooa-isf-916-approx-v1", "-o", wide)
+        self.assert_wave(wide, 16, 2688)
+        planes = {}
+        for wav in (seven, wide):
+            rows = self.rows(wav)
+            self.assertEqual([r["render"]["native_profile"] for r in rows if r["type"] == "frame"],
+                             [4, 4] if wav == wide else [3, 3])
+            names = [s["name"] for s in next(r for r in rows if r["type"] == "segment")["speakers"]]
+            pcm = memoryview(wav_payload(wav)).cast("f")
+            planes[wav] = {name: list(pcm[ch::len(names)]) for ch, name in enumerate(names)}
+        self.assertEqual(len(planes[wide]), 16)
+        for name, samples in planes[wide].items():
+            with self.subTest(speaker=name):
+                if name in planes[seven]:
+                    self.assertEqual(samples, planes[seven][name])
+                else:
+                    self.assertIn(name, ("wide_left", "wide_right", "top_side_left", "top_side_right"))
+                    self.assertFalse(any(samples))
+        self.assertGreater(max(max(map(abs, s)) for n, s in planes[seven].items() if n != "lfe"), 0.01)
+        # v2 and room v1 reject the listener balance before looking up the matrix.
+        missing_matrix, unsupported_balance = 15, 16
+        for name in ("s420-s448-v2", "ooa-room-v1", "ooa-isf-reference-v1"):
+            for source in (neutral, back):
+                with self.subTest(profile=name, source=source.name):
+                    error = self.run_cli("render", source, "--target", "9.1.6", "--native-profile", name,
+                                         "-o", refused, ok=False)
+                    diagnostic = [json.loads(l) for l in error.stderr.splitlines() if l.startswith(b"{")][-1]
+                    balance_first = source == back and name != "ooa-isf-reference-v1"
+                    self.assertEqual(diagnostic["detail"], unsupported_balance if balance_first else missing_matrix)
+                    self.assertFalse(refused.exists())
 
     def test_ac3_core_and_dependent_keep_both_signals(self):
         pcm = {}
