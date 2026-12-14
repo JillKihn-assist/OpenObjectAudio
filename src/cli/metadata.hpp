@@ -13,6 +13,7 @@ template <class T> T sized() {
     return result;
 }
 void require(ooa_status status, const char *operation);
+bool supports(const ooa_api_v1& api, uint32_t feature, uint32_t required_flags = 0);
 json::value timestamp(ooa_time);
 json::value valid_range(ooa_range);
 json::value slot(const ooa_slot &);

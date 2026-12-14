@@ -31,7 +31,7 @@ using json::value;
 
 struct Options {
     std::string command, input, output, target;
-    std::optional<unsigned> stream;
+    std::optional<unsigned> stream, segment;
     std::optional<uint32_t> programme;    // E-AC-3 independent programme.
     std::optional<std::string> programme_text; // --programme as given: E-AC-3 ID or ADM audioProgrammeID.
     std::optional<uint32_t> presentation; // IAMF mix presentation.
@@ -58,6 +58,7 @@ void usage() {
                  "[--base | --native-profile {s420-s448-v2,ooa-room-v1,ooa-isf-reference-v1,ooa-isf-916-approx-v1}] "
                  "[--binaural-filters NAME] --output FILE.wav [--overwrite]\n"
                  "--stream N selects the container stream by index.\n"
+                 "--segment N selects an independent TrueHD clock segment in MKV, starting at zero.\n"
                  "--programme N selects an independent E-AC-3 programme within that stream (0-7, default 0).\n"
                  "--presentation ID selects an IAMF mix presentation by its mix_presentation_id "
                  "(default: the first in the stream).\n"
@@ -92,6 +93,7 @@ Options parse(int argc, char **argv) {
     if (o.command == "inspect" || o.command == "render")
         flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id");
     if (consume) {
+        flags.add_options()("segment", po::value<int>(), "zero-based TrueHD clock segment in MKV");
         flags.add_options()("programme", po::value<std::string>(),
                             "independent E-AC-3 programme ID (0-7, default 0) or ADM audioProgrammeID")(
             "output,o", po::value(&o.output), "output path")(
@@ -121,6 +123,11 @@ Options parse(int argc, char **argv) {
         const int index = vars["stream"].as<int>();
         if (index < 0) throw po::error("--stream must be a non-negative stream index");
         o.stream = static_cast<unsigned>(index);
+    }
+    if (vars.count("segment")) {
+        const int index = vars["segment"].as<int>();
+        if (index < 0) throw po::error("--segment must be a non-negative index");
+        o.segment = static_cast<unsigned>(index);
     }
     if (vars.count("programme")) o.programme_text = vars["programme"].as<std::string>();
     if (vars.count("presentation")) {
@@ -152,7 +159,7 @@ void eac3_programme(Options &o) {
         throw po::error("--programme must be an integer from 0 to 7");
     o.programme = static_cast<uint32_t>(id);
 }
-void tracks(const fs::path &path, bool truehd) {
+void tracks(const fs::path &path, const ooa_api_v1& api) {
     const auto input = open_input(path);
     for (unsigned i = 0; i < input->nb_streams; ++i) {
         const auto &stream = *input->streams[i];
@@ -178,7 +185,7 @@ void tracks(const fs::path &path, bool truehd) {
                          {"codec", codec.codec_id == AV_CODEC_ID_NONE
                                        ? value(nullptr) : value(avcodec_get_name(codec.codec_id))},
                          {"codec_supported", supported_audio(codec) ||
-                             (truehd && codec.codec_id == AV_CODEC_ID_TRUEHD && codec.sample_rate == 48000)},
+                             (codec.codec_id == AV_CODEC_ID_TRUEHD && truehd_rate_supported(api, codec.sample_rate))},
                          {"sample_rate", audio && codec.sample_rate > 0 ? value(codec.sample_rate) : value(nullptr)},
                          {"channels", audio && codec.ch_layout.nb_channels > 0
                                           ? value(codec.ch_layout.nb_channels) : value(nullptr)},
@@ -353,7 +360,12 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
             supported_truehd = render_profiles(api, i);
         }
     }
+    json::array rates;
+    for (const int rate : truehd_rates)
+        if (truehd_rate_supported(api, rate)) rates.emplace_back(rate);
     object report = {{"type", "capabilities"},
+                     {"truehd_compatibility_rates", std::move(rates)},
+                     {"truehd_binaural_seek", supports(api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_CLONEABLE)},
                      {"abi_major", api.abi_major},
                      {"abi_minor", api.abi_minor},
                      {"library_version", version},
@@ -816,9 +828,10 @@ int run_iamf(const Options &options) {
     throw std::runtime_error("this ooa build has no IAMF support (configure with OOA_OAR_PREFIX and OOA_IAMF_PREFIX)");
 #endif
 }
-bool supports(const ooa_api_v1 &api, uint32_t feature) {
+bool supports(const ooa_api_v1 &api, uint32_t feature, uint32_t required_flags) {
     auto query = sized<ooa_capability_query>();
     query.feature = feature;
+    query.required_flags = required_flags;
     auto info = sized<ooa_capability_info>();
     const auto status = api.query_capability(&query, &info);
     if (status == OOA_UNSUPPORTED) return false;
@@ -840,7 +853,7 @@ int run_truehd(const ooa_api_v1& api, const Options& options, TruehdSource sourc
         config.assume_au_offset = options.assume_au_offset;
     }
     truehd_consume(api, {options.command, options.input, options.output, options.target,
-                                options.stream, options.overwrite, config}, source);
+                                options.stream, options.segment, options.overwrite, config}, source);
     return 0;
 }
 int run_adm(const Options &options) {
@@ -886,11 +899,14 @@ int main(int argc, char **argv) {
             // IAMF has its own MP4 reader, including sample entries that
             // libavformat cannot parse. Dispatch it before opening the demuxer.
             if (is_iamf(options.input) || is_iamf_mp4(options.input)) {
+                if (options.segment) throw po::error("--segment applies to Matroska TrueHD tracks");
                 if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
                 return run_iamf(options);
             }
             const auto source = truehd_source(options.input, options.stream, options.command == "tracks",
                                               supports(api, OOA_CAP_TRUEHD_DECODE));
+            if (options.segment && source != TruehdSource::container)
+                throw po::error("--segment applies to Matroska TrueHD tracks");
             if (source != TruehdSource::other) return run_truehd(api, options, source);
             if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
         }
@@ -901,7 +917,7 @@ int main(int argc, char **argv) {
         if (options.target == "binaural" && options.base)
             throw po::error("E-AC-3 binaural rendering requires a JOC scene; omit --base");
         if (options.command == "tracks") {
-            tracks(options.input, supports(api, OOA_CAP_TRUEHD_DECODE));
+            tracks(options.input, api);
             return 0;
         }
         if (options.command == "programmes") {

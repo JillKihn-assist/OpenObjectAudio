@@ -9,7 +9,8 @@ import tempfile
 import unittest
 
 from cli_tests import matroska_tracks, mkv_audio, wav_payload
-from truehd_containers import access_units, matroska, mp4
+from truehd_containers import access_units, matroska, mp4, segmented_track, edit_list
+from truehd_matrix import rate_vector
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth
 from truehd_render import FRAME_BYTES_51, RenderCase, points, timeline
@@ -46,14 +47,14 @@ class TruehdCliTests(RenderCase):
         text = self.sidecar.read_text(encoding='utf-8') if export else call.stdout
         return [json.loads(line) for line in text.splitlines()]
 
-    def check_wave(self, rows, channels, expected):
+    def check_wave(self, rows, channels, expected, expected_rate=48000):
         data = self.wav.read_bytes()
         fmt = data.index(b'fmt ') + 8
         tag, count, rate, _, stride, bits = struct.unpack_from('<HHIIHH', data, fmt)
         mask = 0
         if tag == 0xfffe:
             mask, tag = struct.unpack_from('<II', data, fmt + 20)
-        self.assertEqual((tag, count, rate, stride, bits), (3, channels, 48000, 4 * channels, 32))
+        self.assertEqual((tag, count, rate, stride, bits), (3, channels, expected_rate, 4 * channels, 32))
         if channels in (3, 8):
             # Source slots and OOA's side-before-rear 7.1 order have no WAVE mask.
             self.assertEqual(mask, 0)
@@ -61,6 +62,40 @@ class TruehdCliTests(RenderCase):
         self.assertEqual((segment['channels'], segment['rate'], segment['wave_mask']), (count, rate, mask))
         self.assertEqual(wav_payload(self.wav), expected)
         self.assertEqual((rows[-1]['type'], rows[-1]['exported_samples']), ('end', len(expected) // stride))
+
+    def test_native_rate_wave(self):
+        for code, rate in ((0, 48000), (8, 44100), (1, 96000), (9, 88200), (2, 192000), (10, 176400)):
+            size = 40 << (code & 7)
+            data, samples = rate_vector(code, size)
+            src = self.source('music.thd', data)
+            with self.subTest(rate=rate):
+                track, = self.invoke('tracks', src)
+                self.assertTrue(track['codec_supported'])
+                self.assertEqual(track['sample_rate'], rate)
+                rows = self.invoke('inspect', src)
+                self.assertEqual([(r['frames'], r['output_sample']) for r in rows if r['type'] == 'frame'],
+                                 [(size, 0), (1, size)])
+                pcm = b''.join(struct.pack('<6f', *(v / 2**23 for v in row)) for row in samples)
+                rows = self.invoke('decode', src, '--base', '--overwrite')
+                self.check_wave(rows, 6, pcm, rate)
+
+    def test_edit_list_and_explicit_segment(self):
+        movie = self.source('cuts.mp4', mp4((self.units, 48000, None, 84),
+                                             elst=edit_list((0, 13), (92, 63), (345, 8))))
+        pcm = self.render(self.raw)
+        rows = self.invoke('render', movie, '--target', '5.1')
+        stride = FRAME_BYTES_51
+        self.check_wave(rows, 6, pcm[:13*stride] + pcm[92*stride:155*stride] + pcm[345*stride:])
+        data, second = segmented_track(self.units)
+        mkv = self.source('two.mkv', data)
+        rows = self.invoke('inspect', mkv, '--segment', '1')
+        self.assertEqual((rows[0]['segment'], rows[0]['segment_pts'], rows[0]['time_base']),
+                         (1, 171, [1, 1000]))
+        self.assertEqual((rows[2]['output_sample'], rows[2]['source_byte_offset']), (0, 0))
+        pcm = self.render(second)
+        rows = self.invoke('render', mkv, '--target', '5.1', '--segment', '1', '--overwrite')
+        self.check_wave(rows, 6, pcm[48*stride:304*stride] + pcm[400*stride:])
+        self.invoke('decode', mkv, '--segment', '2', '--scene', '--overwrite', error=True)
 
     def test_inspect_timeline(self):
         eac3 = Path(__file__).with_name('c_api_room.ec3').read_bytes()

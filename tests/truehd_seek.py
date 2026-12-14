@@ -10,6 +10,7 @@ import unittest
 
 from truehd_fourth import THREE, evolution, fourth, matrix, minor
 from truehd_render import LAYOUTS, RAMP_64, RenderCase, points, timeline
+from truehd_matrix import rate_vector
 from truehd_render_clock import FRAMES, WRAP, stream
 
 
@@ -77,6 +78,16 @@ class SeekTests(SeekCase):
             else:
                 self.assertLess(stats['bytes_read'], len(data))
             print(json.dumps({'budget': budget, 'source_bytes': len(data), **stats}))
+
+    def test_native_rate_short_tail(self):
+        for code, rate in ((0, 48000), (8, 44100), (1, 96000), (9, 88200), (2, 192000), (10, 176400)):
+            with self.subTest(rate=rate):
+                size = 40 << (code & 7)
+                data, rows = rate_vector(code, size)
+                pcm = b''.join(struct.pack('<6f', *(x / 2**23 for x in row)) for row in rows)
+                stats = self.check_ranges(data, pcm, 6, [(size, 1), (0, size+1), (size-3, 4)],
+                                          '--presentation', '1', '--interval', '27')
+                self.assertEqual(stats['sample_rate'], rate)
 
     def test_presentations(self):
         data = fourth(assignment=[*range(1, 12), 0])

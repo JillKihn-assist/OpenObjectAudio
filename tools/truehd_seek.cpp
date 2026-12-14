@@ -24,8 +24,9 @@ using Index = ooa::TruehdSeekIndex;
 constexpr auto usage =
     "ooa_truehd_seek (--presentation 0|1|2|3 | --target LAYOUT) --ranges FILE\n"
     "  [--profile NAME] [--interval FRAMES] [--max-checkpoints N] [--assume-au-offset]\n"
+    "  --target binaural accepts --filters oar-ambient|oar-direct|oar-reverberant\n"
 #ifdef OOA_TRUEHD_CONTAINERS
-    "  [--stream N]  (zero-based global stream index in MKV or MP4)\n"
+    "  [--stream N] [--segment N]  (zero-based stream, independent MKV clock segment)\n"
 #endif
     "  input output.f32le\n"
     "Each line contains a zero-based start frame and a positive frame count.\n"
@@ -44,7 +45,7 @@ struct Options {
     ooa_truehd_config config{};
     u64 interval{24000};
     std::size_t limit{128};
-    std::optional<unsigned> stream;
+    std::optional<unsigned> stream, segment;
     const char* ranges{};
 };
 
@@ -67,12 +68,13 @@ Options parse(int argc, char** argv) {
             selected = true;
         } else if (key == "--target" && !selected) {
             const auto it = cli::targets.find(argv[i]);
-            if (it == cli::targets.end() || it->second.first == OOA_BINAURAL ||
-                it->second.first == OOA_5_1_2_TOP_FRONT)
-                throw std::invalid_argument("expected a TrueHD speaker layout");
+            if (it == cli::targets.end() || it->second.first == OOA_5_1_2_TOP_FRONT)
+                throw std::invalid_argument("expected a TrueHD speaker layout or binaural");
             config.layout = it->second.first;
             config.presentation = OOA_TRUEHD_FOURTH;
             selected = true;
+        } else if (key == "--filters" && !config.binaural_filters) {
+            config.binaural_filters = argv[i];
         } else if (key == "--profile" && !config.native_profile_known) {
             const auto it = cli::native_profiles.find(value == "native-room-s420-s448-v2" ? "s420-s448-v2" : argv[i]);
             if (it == cli::native_profiles.end()) throw std::invalid_argument("unknown render profile");
@@ -82,11 +84,13 @@ Options parse(int argc, char** argv) {
         else if (key == "--max-checkpoints") opt.limit = number<std::size_t>(value);
         else if (key == "--ranges" && !opt.ranges) opt.ranges = argv[i];
 #ifdef OOA_TRUEHD_CONTAINERS
+        else if (key == "--segment" && !opt.segment) opt.segment = number<unsigned>(value);
         else if (key == "--stream" && !opt.stream) opt.stream = number<unsigned>(value);
 #endif
         else throw std::invalid_argument(usage);
     }
     if (!selected || !opt.ranges) throw std::invalid_argument(usage);
+    if (config.presentation < OOA_TRUEHD_FOURTH) config.required_flags = OOA_TRUEHD_NATIVE_RATES;
     return opt;
 }
 
@@ -95,7 +99,11 @@ class Track {
     Index index_;
     struct Run { u64 first, coded; };
     std::vector<Run> runs_;
+    std::vector<std::uint8_t> bytes_;
     u64 frames_{};
+    unsigned au_frames_{}, delay_{};
+    std::optional<std::int64_t> pts_;
+    std::pair<int, int> time_base_{};
 #ifdef OOA_TRUEHD_CONTAINERS
     std::optional<TruehdSeekSource> packets_;
 
@@ -105,12 +113,15 @@ class Track {
             const auto packet = demux.next();
             if (packet.empty()) break;
             packets_->add(demux.packet_position(), packet);
-            auto coded = index_.frames();
-            index_.append(packet);
+            auto coded = index_.decoded_frames();
+            index_.append(packet, [this](const ooa_truehd_block& block) {
+                delay_ = block.delay_samples;
+                au_frames_ = std::max(au_frames_, block.frames);
+            });
             // Container cuts change the audible clock only. The decoder
             // and any pending motion continue through the discarded AUs.
-            while (coded < index_.frames()) {
-                const auto n = std::min<u64>(UINT32_MAX, index_.frames() - coded);
+            while (coded < index_.decoded_frames()) {
+                const auto n = std::min<u64>(UINT32_MAX, index_.decoded_frames() - coded);
                 const auto run = demux.take(static_cast<unsigned>(n));
                 if (run.keep) {
                     if (runs_.empty() || coded - frames_ != runs_.back().coded - runs_.back().first)
@@ -137,9 +148,11 @@ public:
         : input_(path, std::ios::binary), index_(options.config, options.interval, options.limit) {
         if (!input_) throw std::runtime_error("cannot open input");
 #ifdef OOA_TRUEHD_CONTAINERS
-        if (options.stream || TruehdContainer::recognizes(input_)) {
-            TruehdContainer demux(path, options.stream);
+        if (options.stream || options.segment || TruehdContainer::recognizes(input_)) {
+            TruehdContainer demux(path, options.stream, options.segment);
             map_packets(demux);
+            pts_ = demux.segment_pts();
+            time_base_ = demux.time_base();
         } else
 #endif
         {
@@ -150,10 +163,15 @@ public:
             }
             if (input_.bad() || !input_.eof()) throw std::runtime_error("FBA read failed");
             input_.clear();
-            frames_ = index_.frames();
+            frames_ = index_.decoded_frames();
             runs_.push_back({0, 0});
         }
         index_.finish();
+    }
+
+    void report_segment(unsigned segment) const {
+        std::cout << R"(,"segment":)" << segment << R"(,"segment_pts":)" << pts_.value()
+                  << R"(,"time_base":[)" << time_base_.first << ',' << time_base_.second << ']';
     }
 
     u64 frames() const { return frames_; }
@@ -173,11 +191,11 @@ public:
             auto position = run->coded + (start - run->first);
             auto last = run;
             // The AU containing the last audible sample is already decoded.
-            // Restore only if the new checkpoint skips at least one whole AU.
+            // Include the headphone lookahead before skipping a complete AU.
             while (last != final) {
                 const auto next = std::next(last);
                 const auto past = last->coded + (next->first - last->first);
-                if (index_.checkpoint_frame(next->coded) >= past + 40) break;
+                if (index_.checkpoint_frame(next->coded) >= past + delay_ + au_frames_) break;
                 last = next;
             }
             const auto until = last == final ? start + count : std::next(last)->first;
@@ -185,8 +203,8 @@ public:
             const auto cost = index_.read(position, end - position, epoch,
                 [this](u64 offset, auto bytes) { load(offset, bytes); },
                 [&](const ooa_truehd_block& block, unsigned first, unsigned n) {
-                    std::array<std::uint8_t, 40 * 16 * 4> bytes;
-                    auto dst = bytes.begin();
+                    bytes_.resize(n * block.channels * 4);
+                    auto dst = bytes_.begin();
                     const auto limit = position + n;
                     while (run <= last && run->coded < limit) {
                         const auto run_end = run == last ? end : run->coded + (std::next(run)->first - run->first);
@@ -202,8 +220,8 @@ public:
                         ++run;
                     }
                     position = limit;
-                    const auto size = static_cast<std::size_t>(dst - bytes.begin());
-                    if (std::fwrite(bytes.data(), 1, size, out) != size) throw std::runtime_error("PCM write failed");
+                    const auto size = static_cast<std::size_t>(dst - bytes_.begin());
+                    if (std::fwrite(bytes_.data(), 1, size, out) != size) throw std::runtime_error("PCM write failed");
                 });
             total.bytes_read += cost.bytes_read;
             total.preroll_frames += cost.preroll_frames;
@@ -249,7 +267,9 @@ int main(int argc, char** argv) {
         out = nullptr;
         using Millis = std::chrono::duration<double, std::milli>;
         std::cout << "{\"frames\":" << track.frames() << ",\"channels\":" << track.index().channels()
-                  << ",\"ranges\":" << ranges << ",\"checkpoints\":" << track.index().checkpoints()
+                  << ",\"sample_rate\":" << track.index().sample_rate();
+        if (options.segment) track.report_segment(*options.segment);
+        std::cout << ",\"ranges\":" << ranges << ",\"checkpoints\":" << track.index().checkpoints()
                   << ",\"preroll_frames\":" << total.preroll_frames << ",\"bytes_read\":" << total.bytes_read
                   << ",\"indexing_ms\":" << Millis(ready - begin).count()
                   << ",\"ranges_ms\":" << Millis(Clock::now() - ready).count() << "}\n";

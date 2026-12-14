@@ -39,7 +39,7 @@ struct PacketSamples {
 struct PacketCodec {
     const char *name;
     bool (*supports)(const AVCodecParameters &);
-    int64_t (*sample_count)(const AVPacket &);
+    int64_t (*sample_count)(const AVPacket &, int sample_rate);
     bool ignore_editlist{};
 };
 
@@ -48,7 +48,10 @@ class InputFile {
     InputFile(const std::filesystem::path &path, std::optional<unsigned> stream_index,
               PacketCodec codec = {"AC-3/E-AC-3", supported_audio, nullptr});
     void discard_other_streams();
-    bool read(AVPacket *packet, PacketSamples &samples);
+    // For Matroska with complete AUs, inspect the next Block's first lace
+    // before reading the group. Null between laces and at EOF.
+    const AVPacket *peek_block_start();
+    bool read(AVPacket *packet, PacketSamples &samples, bool apply_padding = true);
     const AVStream &stream() const { return *context_->streams[index_]; }
     const char *format() const { return context_->iformat->name; }
     bool raw() const;
@@ -68,7 +71,7 @@ class InputFile {
     void apply_block_padding(size_t laces);
 
     InputContext context_;
-    int64_t (*count_packet_samples_)(const AVPacket &);
+    decltype(PacketCodec::sample_count) count_packet_samples_;
     int index_{};
     ooa::Eac3StreamFramer framer_;
     std::deque<PendingPacket> pending_;

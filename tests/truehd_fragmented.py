@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Local mlpa fragments over self-authored TrueHD signals. Add --ffmpeg for muxer interop."""
+from itertools import product
 from pathlib import Path
 import struct
 import subprocess
@@ -8,9 +9,9 @@ import tempfile
 import unittest
 
 from cli_tests import box, full, words
-from truehd_containers import access_units, mp4
+from truehd_containers import access_units, edit_list, mp4
 from truehd_eight import pcm, surround
-from truehd_pcm import FFMPEG, encode
+from truehd_pcm import AU_FRAMES, FFMPEG, encode
 from truehd_render import FRAME_BYTES_51, timeline
 
 
@@ -27,7 +28,7 @@ def initialization(data, tracks=1):
             if kind == b'moov':
                 body += box('mvex', b''.join(full('trex', words(i + 1, 1, 0, 0, 0)) for i in range(tracks)))
         elif kind == b'mdhd':
-            body = words(0, 0, 0, 48000, 0, 0)
+            body = body[:16] + words(0) + body[20:]  # Keep the track clock, clear the duration.
         elif kind in (b'stts', b'stsc', b'stco'):
             body = words(0, 0)
         elif kind == b'stsz':
@@ -131,6 +132,28 @@ class FragmentedTruehd(unittest.TestCase):
         fast = full('elst', words(1, 120, 0, 2 << 16))
         invalid = initialization(mp4((self.units, 48000, None, 120), elst=fast))
         self.run_tool(self.decode, invalid + b''.join(self.parts), valid=False)
+
+    def test_multiple_edits_across_fragments(self):
+        # The first gap hides the event at 87. The next two spans both
+        # fall in AU 3 and the fourth straddles the last moof boundary.
+        edits = [(0, 76), (120, 7), (128, 26), (233, 36), (344, 8), (351, 16)]
+        spans = [(0, 41), (120, 124), (128, 142), (233, 253), (344, 349), (351, 353)]
+        extent = sum(duration for _, duration in edits)
+        payload = sidx(self.parts) + b''.join(self.parts)
+        for version in (0, 1):
+            data = initialization(mp4((self.units, 48000, None, extent), movie_clock=90000,
+                                      elst=edit_list(*edits, version=version))) + payload
+            for command, stride in ((self.decode, 9), (self.render, FRAME_BYTES_51)):
+                with self.subTest(version=version, tool=command[0]):
+                    raw = self.slots if command == self.decode else self.run_tool(command, self.raw)
+                    audible = b''.join(raw[a*stride:b*stride] for a, b in spans)
+                    self.assertEqual(self.run_tool(command, data), audible)
+                    excerpt = self.run_tool(command, data, '--start-sample', '40', '--frames', '8')
+                    self.assertEqual(excerpt, audible[40*stride:48*stride])
+        # A 0/0 delay_moov placeholder is meaningful only as a single row.
+        for bad in (edit_list((0, 0), (120, 40)), edit_list((115, 20), (134, 20), version=1)):
+            invalid = initialization(mp4((self.units, 48000, None, 40), elst=bad))
+            self.run_tool(self.decode, invalid + payload, '--frames', '1', valid=False)
 
     def test_variable_index_numbers(self):
         for widths in [(2, 4, 3), (3, 1, 2), (4, 3, 1)]:
@@ -247,6 +270,42 @@ class FragmentedTruehd(unittest.TestCase):
         for name, data in cases.items():
             with self.subTest(name=name):
                 self.run_tool(self.decode, data, '--frames', '1', valid=False)
+
+    @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional FFmpeg compatibility tracks')
+    def test_ffmpeg_track_rates(self):
+        # In the 5.1 encode, presentation 2 copies presentation 1.
+        # Every input has seven padding frames in its final AU.
+        variants = [('mkv', ()), ('plain.mp4', ()),
+                    ('fragments.mp4', ('-movflags', 'delay_moov+dash', '-frag_duration', '3000'))]
+        for rate, channels in product(AU_FRAMES, (2, 6)):
+            with self.subTest(rate=rate, channels=channels), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / 'audio.thd'
+                expected = encode(source, channels, 'tones', 22 * AU_FRAMES[rate] - 7, 8, rate)
+                presentations = (0,) if channels == 2 else (1, 2)
+                for name, flags in variants:
+                    with self.subTest(container=name):
+                        path = Path(tmp) / f'audio.{name}'
+                        subprocess.run([*FFMPEG, '-f', 'truehd', '-i', source, '-c', 'copy',
+                                        '-strict', '-2', *flags, path], check=True)
+                        data = path.read_bytes()
+                        for index in presentations:
+                            with self.subTest(presentation=index):
+                                command = [self.decoder, '--presentation', str(index)]
+                                self.assertEqual(self.run_tool(command, data), expected)
+
+    @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional FFmpeg prediction history')
+    def test_44100_fractional_edits(self):
+        # The second and third edits start inside restart intervals. Exact
+        # endpoints on the 44.1 kHz clock include [532.63, 612.8675).
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'stereo.thd'
+            expected = encode(source, 2, 'tones', 873, 8, 44100)
+            edits = edit_list((7, 55), (413, 127), (1087, 131), (1750, 40), version=1)
+            movie = mp4((access_units(source.read_bytes()), 90000, None, 353),
+                        rate=44100, channels=2, movie_clock=72000, elst=edits)
+            spans = [(4, 38), (203, 281), (533, 613), (858, 873)]
+            audible = b''.join(expected[a*6:b*6] for a, b in spans)
+            self.assertEqual(self.run_tool([self.decoder], movie), audible)
 
     @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional FFmpeg fragmented MP4 interop')
     def test_ffmpeg_remux(self):

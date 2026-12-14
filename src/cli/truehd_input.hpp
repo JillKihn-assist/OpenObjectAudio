@@ -14,7 +14,7 @@
 #include <stdexcept>
 
 struct TruehdRange {
-    std::optional<unsigned> stream;
+    std::optional<unsigned> stream, segment;
     std::optional<std::uint64_t> start, frames;
 
     bool parse(std::string_view key, std::string_view value) {
@@ -27,6 +27,8 @@ struct TruehdRange {
 #ifdef OOA_TRUEHD_CONTAINERS
         else if (key == "--stream" && !stream && n <= std::numeric_limits<unsigned>::max())
             stream = static_cast<unsigned>(n);
+        else if (key == "--segment" && !segment && n <= std::numeric_limits<unsigned>::max())
+            segment = static_cast<unsigned>(n);
 #endif
         else return false;
         return true;
@@ -40,12 +42,16 @@ public:
     TruehdInput(std::ifstream& input, const char* path, const TruehdRange& range)
         : input_(input), skip_(range.start.value_or(0)), limit_(range.frames) {
 #ifdef OOA_TRUEHD_CONTAINERS
-        if (range.stream || TruehdContainer::recognizes(input))
-            container_.emplace(path, range.stream);
+        if (range.stream || range.segment || TruehdContainer::recognizes(input))
+            container_.emplace(path, range.stream, range.segment);
 #else
         (void)path;
 #endif
     }
+
+#ifdef OOA_TRUEHD_CONTAINERS
+    const TruehdContainer& container() const { return container_.value(); }
+#endif
 
     std::optional<unsigned> stream_index() const {
 #ifdef OOA_TRUEHD_CONTAINERS

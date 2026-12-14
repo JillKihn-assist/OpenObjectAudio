@@ -194,15 +194,13 @@ bool InputFile::queue_packet() {
     const auto begin = packet_end_;
     packet_end_ += static_cast<unsigned>(next->size);
     pending_.push_back({std::move(next), begin, packet_end_, {}});
-    auto &entry = pending_.back();
-    if (count_packet_samples_) {
-        entry.samples = {count_packet_samples_(*entry.packet), 0};
-        entry.rate = stream().codecpar->sample_rate;
-        framed_end_ = packet_end_;
-    } else {
-        map_samples(*entry.packet);
-    }
+    if (!count_packet_samples_) map_samples(*pending_.back().packet);
     return true;
+}
+
+const AVPacket *InputFile::peek_block_start() {
+    if (ready_ || (pending_.empty() && !queue_packet())) return nullptr;
+    return pending_.front().packet.get();
 }
 
 void InputFile::apply_block_padding(size_t laces) {
@@ -233,12 +231,15 @@ void InputFile::apply_block_padding(size_t laces) {
     }
 }
 
-bool InputFile::read(AVPacket *packet, PacketSamples &samples) {
+bool InputFile::read(AVPacket *packet, PacketSamples &samples, bool apply_padding) {
     if (raw() || mov()) {
         if (!read_demuxed(packet)) return false;
         // The AC-3 family BMFF decoder validates the six-block AU contract.
-        samples = mov() ? PacketSamples{count_packet_samples_ ? count_packet_samples_(*packet) : 6 * 256, 0}
-                        : PacketSamples{};
+        samples = {};
+        if (mov()) {
+            const auto rate = stream().codecpar->sample_rate;
+            samples = {count_packet_samples_ ? count_packet_samples_(*packet, rate) : 6 * 256, 0};
+        }
         return true;
     }
     if (!ready_) {
@@ -251,9 +252,19 @@ bool InputFile::read(AVPacket *packet, PacketSamples &samples) {
                 ++count;
             }
         }
-        // A split syncframe may need bytes beyond the last packet in this group.
-        while (pending_[count - 1].end > framed_end_) queue_packet();
-        if (matroska()) apply_block_padding(count);
+        if (count_packet_samples_) {
+            // The lookahead packet can start a different programme. Count
+            // complete AUs only for the Block being consumed.
+            for (size_t i = 0; i < count; ++i) {
+                auto &entry = pending_[i];
+                entry.rate = stream().codecpar->sample_rate;
+                entry.samples = {count_packet_samples_(*entry.packet, entry.rate), 0};
+            }
+        } else {
+            // A split syncframe may need bytes beyond the last packet in this group.
+            while (pending_[count - 1].end > framed_end_) queue_packet();
+        }
+        if (matroska() && apply_padding) apply_block_padding(count);
         ready_ = count;
     }
     auto &first = pending_.front();

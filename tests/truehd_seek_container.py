@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Indexed container reads on the audible clock, including cuts inside laced Blocks."""
+"""Indexed container reads. Add --binaural for filter history and --ffmpeg for 192 kHz 5.1."""
+from pathlib import Path
 import struct
 import sys
+import tempfile
 import unittest
 
 from cli_tests import ebml, matroska_tracks, mkv_audio
-from truehd_containers import access_units, matroska, mp4
+from truehd_containers import access_units, edit_list, matroska, mp4, segmented_track
 from truehd_eight import surround
 from truehd_fourth import evolution
 from truehd_fragmented import fragment, initialization
+from truehd_pcm import encode
 from truehd_render import RAMP_64, points, timeline
 from truehd_render_clock import stream
 from truehd_seek import SeekCase
@@ -20,10 +23,12 @@ class ContainerSeekTests(SeekCase):
         self.units = access_units(raw)
         slots = b''.join(struct.pack('<3f', 64/512, -96/512, (32 + i//40)/512) for i in range(353))
         self.references = [(slots, 3, '--presentation', '3'), (self.render(raw), 6, '--target', '5.1')]
+        if self.binaural:
+            self.references.append((self.render(raw, 'binaural'), 2, '--target', 'binaural'))
 
     def check(self, data, spans, ranges, *selection):
         for pcm, channels, mode, value in self.references:
-            with self.subTest(mode=mode):
+            with self.subTest(mode=mode, value=value):
                 stride = 4 * channels
                 audible = b''.join(pcm[a*stride:b*stride] for a, b in spans)
                 self.check_ranges(data, audible, channels, ranges, mode, value, *selection,
@@ -40,17 +45,44 @@ class ContainerSeekTests(SeekCase):
         lead = matroska((0, u[:6], -1_000_000, 'ebml', 5), (5, b''.join(u[6:]), 0), delay=2_000_000)
         self.check(lead, [(96, 353)], [(140, 10), (240, 17), (0, 57), (144, 1), (140, 10)])
 
+    def test_matroska_segments(self):
+        data, second = segmented_track(self.units)
+        self.check(data, [(96, 353)], [(256, 1), (0, 257), (100, 97)], '--segment', '0')
+        # Segment-local frame 256 resumes at source frame 400. The first
+        # four AUs share one packet, then six laces share a Block position.
+        for _, channels, mode, target in self.references:
+            with self.subTest(mode=mode, target=target):
+                if mode == '--target':
+                    raw = self.render(second, target)
+                else:
+                    raw = b''.join(struct.pack('<3f', 32/512, (64 + i//40)/512, 16/512) for i in range(560))
+                stride = 4 * channels
+                audible = raw[48*stride:304*stride] + raw[400*stride:]
+                result = self.check_ranges(data, audible, channels, [(415, 1), (253, 6), (0, 416), (253, 6)],
+                                           mode, target, '--stream', '0', '--segment', '1', '--interval', '80')
+                self.assertEqual((result['segment'], result['segment_pts'], result['time_base']),
+                                 (1, 171, [1, 1000]))
+        self.invoke(data, '0 1\n415 2', '--target', '5.1', '--segment', '1', reject=True)
+        self.invoke(data, '0 1', '--target', '5.1', '--segment', '2', reject=True)
+
     def test_mapped_runs(self):
         # Discard one millisecond per two-AU Block. A single continuous
         # read must only restore one decoder and walk across all cuts.
         u = self.units
         data = matroska((0, u[0]+u[1], 1_000_000), (2, u[2]+u[3], 1_000_000),
                         (3, u[4]+u[5], 1_000_000), (5, b''.join(u[6:]), 0))
+        spans = [(0, 32), (80, 112), (160, 192), (240, 353)]
         pcm = self.references[1][0]
-        result = self.check_ranges(data, b''.join(pcm[a*24:b*24] for a, b in
-                                   [(0, 32), (80, 112), (160, 192), (240, 353)]),
+        result = self.check_ranges(data, b''.join(pcm[a*24:b*24] for a, b in spans),
                                    6, [(0, 209)], '--target', '5.1')
         self.assertEqual(result['preroll_frames'], 0)
+        if self.binaural:
+            # The 255-frame filter delay already covers each 48-frame
+            # gap. Restoring every 80 frames would reread those same AUs.
+            ears = self.references[2][0]
+            audible = b''.join(ears[a*8:b*8] for a, b in spans)
+            result = self.check_ranges(data, audible, 2, [(0, 209)], '--target', 'binaural', '--interval', '80')
+            self.assertEqual(result['bytes_read'], sum(map(len, u)))
 
         # Each cut here discards the final sample of an already decoded
         # AU. Even with one snapshot per AU, the read stays sequential.
@@ -67,10 +99,16 @@ class ContainerSeekTests(SeekCase):
         u = access_units(raw)
         data = matroska(*[(5*i, b''.join(u[6*i:6*i+6]), 5_000_000 if 0 < i < 23 else 0)
                            for i in range(24)])
-        pcm = self.render(raw)
-        audible = pcm[:240*24] + pcm[-240*24:]
-        result = self.check_ranges(data, audible, 6, [(239, 2)], '--target', '5.1', '--interval', '2400')
-        self.assertLess(result['bytes_read'], len(raw) // 2)
+        for _, channels, mode, target in self.references:
+            if mode != '--target':
+                continue
+            with self.subTest(target=target):
+                pcm = self.render(raw, target)
+                length = 240 * channels * 4
+                audible = pcm[:length] + pcm[-length:]
+                result = self.check_ranges(data, audible, channels, [(239, 2)], '--target', target,
+                                           '--interval', '2400')
+                self.assertLess(result['bytes_read'], len(raw) // 2)
 
     def test_header_stripping_requires_demux(self):
         # The demuxer can restore a common prefix that has no byte range
@@ -99,8 +137,45 @@ class ContainerSeekTests(SeekCase):
                 self.invoke(data, '0 1', '--presentation', '0', reject=True)
                 self.invoke(data, '0 1\n263 2', '--stream', '1', '--target', '5.1', reject=True)
 
+    def test_multiple_mp4_edits(self):
+        # The two slices in AU 3 follow a hidden OAMD update. Only six of
+        # the final edit's thirteen samples precede the encoder padding.
+        edits = edit_list((0, 41), (121, 4), (130, 13), (219, 29), (347, 13), version=1)
+        movie = mp4((self.units, 48000, None, 100), elst=edits)
+        parts = [fragment(i + 1, (1, 120 * i, self.units[3*i:3*i+3])) for i in range(3)]
+        spans = [(0, 41), (121, 125), (130, 143), (219, 248), (347, 353)]
+        for fragmented, data in ((False, movie), (True, initialization(movie) + b''.join(parts))):
+            with self.subTest(fragmented=fragmented):
+                self.check(data, spans, [(92, 1), (40, 7), (45, 15), (0, 93), (40, 7), (86, 7)])
+                self.invoke(data, '0 1\n92 2', '--target', '5.1', reject=True)
+
+    @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional FFmpeg 192 kHz compatibility track')
+    def test_192khz_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'surround.thd'
+            raw = encode(source, 6, 'tones', 3513, 8, 192000)
+            units = access_units(source.read_bytes())
+        # Six channels at 160 frames per AU, with a jump across a restart.
+        edits = edit_list((11, 617), (1035, 709), (3301, 219))
+        movie = mp4((units, 192000, None, 1545), movie_clock=192000, rate=192000, channels=6, elst=edits)
+        parts = [fragment(i + 1, (1, 160 * a, units[a:b]), durations=[160] * (b - a))
+                 for i, (a, b) in enumerate(((0, 6), (6, 16), (16, 22)))]
+        pcm = b''.join(struct.pack('<f', int.from_bytes(raw[i:i+3], 'little', signed=True) / 2**23)
+                       for i in range(0, len(raw), 3))
+        audible = pcm[11*24:628*24] + pcm[1035*24:1744*24] + pcm[3301*24:]
+        ranges = [(1537, 1), (605, 221), (0, 1538), (1325, 2), (605, 221)]
+        for fragmented, data in ((False, movie), (True, initialization(movie) + b''.join(parts))):
+            with self.subTest(fragmented=fragmented):
+                stats = self.check_ranges(data, audible, 6, ranges, '--presentation', '1', '--interval', '320')
+                self.assertEqual(stats['sample_rate'], 192000)
+
 
 if __name__ == '__main__':
     ContainerSeekTests.seek = sys.argv.pop(1)
     ContainerSeekTests.exe = sys.argv.pop(1)
+    ContainerSeekTests.binaural = '--binaural' in sys.argv
+    if ContainerSeekTests.binaural:
+        sys.argv.remove('--binaural')
+    if '--ffmpeg' in sys.argv:
+        sys.argv.remove('--ffmpeg')
     unittest.main()

@@ -8,6 +8,11 @@
 namespace cli {
 namespace fs = std::filesystem;
 
+bool truehd_rate_supported(const ooa_api_v1& api, int rate) {
+    return std::ranges::find(truehd_rates, rate) != std::end(truehd_rates) &&
+           supports(api, OOA_CAP_TRUEHD_DECODE, rate == 48000 ? 0 : OOA_TRUEHD_NATIVE_RATES);
+}
+
 TruehdSource truehd_source(const fs::path& path, std::optional<unsigned> stream, bool listing, bool available) {
     if (!fs::is_regular_file(path)) return TruehdSource::other;
     std::ifstream input(path, std::ios::binary);
@@ -55,6 +60,7 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
         throw std::runtime_error("TrueHD requires libooa ABI 1.7");
     std::ifstream file(request.input, std::ios::binary);
     TruehdRange range;
+    range.segment = request.segment;
     if (source == TruehdSource::container) range.stream = request.stream;
     else if (request.stream.value_or(0)) throw std::runtime_error("raw TrueHD has only stream 0");
     TruehdInput input(file, request.input.c_str(), range);
@@ -66,7 +72,7 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     const auto& map = probe.presentations();
     if (request.command == "tracks") {
         emit(std::cout, {{"type","track"},{"stream",0},{"media_type","audio"},{"codec","truehd"},
-                         {"codec_supported",map.sample_rate == 48000},{"sample_rate",map.sample_rate}});
+                         {"codec_supported",truehd_rate_supported(api, map.sample_rate)},{"sample_rate",map.sample_rate}});
         return;
     }
     if (request.command == "programmes") {
@@ -78,7 +84,10 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     }
     const bool inspect = request.command == "inspect";
     auto config = request.config;
-    if (inspect) config.presentation = map.masks[3] ? OOA_TRUEHD_FOURTH : OOA_TRUEHD_EIGHT;
+    if (inspect) config.presentation = map.masks[3] && map.sample_rate == 48000
+                                          ? OOA_TRUEHD_FOURTH : OOA_TRUEHD_EIGHT;
+    if (map.sample_rate != 48000 && config.presentation < OOA_TRUEHD_FOURTH)
+        config.required_flags = OOA_TRUEHD_NATIVE_RATES;
     ooa_truehd_reader* handle{};
     require(api.truehd_create(&config, &handle), "truehd_create");
     std::unique_ptr<ooa_truehd_reader, decltype(api.truehd_destroy)> reader(handle, api.truehd_destroy);
@@ -99,6 +108,13 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     json::object origin{{"type", "input"}, {"codec", "truehd"}, {"sample_rate", map.sample_rate},
                         {"stream", input.stream_index().value_or(0)}, {"byte_coordinates", "elementary"},
                         {"presentation", config.presentation}, {"assume_au_offset", bool(config.assume_au_offset)}};
+    if (request.segment) {
+        const auto& container = input.container();
+        const auto [num, den] = container.time_base();
+        origin["segment"] = *request.segment;
+        origin["segment_pts"] = container.segment_pts().value();
+        origin["time_base"] = json::array{num, den};
+    }
     if (config.layout) {
         auto q = sized<ooa_capability_query>();
         q.feature = OOA_CAP_TRUEHD_RENDER;
@@ -136,9 +152,10 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
             auto order = channels(block, roles);
             const auto mask = ordered_mask(roles);
             skip_delay = block.delay_samples;
-            if (!inspect) wave = std::make_unique<WaveFile>(stage(request.output), 48000, block.channels, mask);
+            if (!inspect) wave = std::make_unique<WaveFile>(stage(request.output), block.sample_rate, block.channels, mask);
             emit(*report, {{"type","segment"},{"channels",block.channels},{"channel_order",std::move(order)},
-                           {"wave_mask",block.channels > 2 ? mask : 0},{"rate",48000},{"target",request.target},
+                           {"wave_mask",block.channels > 2 || block.sample_rate > 48000 ? mask : 0},
+                           {"rate",block.sample_rate},{"target",request.target},
                            {"delay_samples",block.delay_samples}});
         }
         if (!block.filter_tail) {

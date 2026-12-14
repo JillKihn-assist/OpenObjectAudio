@@ -3,12 +3,14 @@
 #include "metadata.hpp"
 
 namespace cli {
+inline constexpr int truehd_rates[]{44100, 48000, 88200, 96000, 176400, 192000};
+bool truehd_rate_supported(const ooa_api_v1& api, int rate);
 enum class TruehdSource { other, raw, container };
 TruehdSource truehd_source(const std::filesystem::path& input, std::optional<unsigned> stream,
                            bool listing, bool available);
 struct TruehdRequest {
     std::string command, input, output, target;
-    std::optional<unsigned> stream;
+    std::optional<unsigned> stream, segment;
     bool overwrite;
     ooa_truehd_config config;
 };
