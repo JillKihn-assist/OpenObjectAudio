@@ -48,7 +48,8 @@ const std::map<std::string, std::pair<uint32_t, unsigned>> targets{
 const std::map<std::string, uint32_t> native_profiles{
     {"s420-s448-v2", OOA_NATIVE_RENDER_S420_S448_V2},
     {"ooa-room-v1", OOA_NATIVE_RENDER_OOA_ROOM_V1},
-    {"ooa-isf-reference-v1", OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1}};
+    {"ooa-isf-reference-v1", OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1},
+    {"ooa-isf-916-approx-v1", OOA_NATIVE_RENDER_OOA_ISF_916_APPROX_V1}};
 
 void usage() {
     std::cout << "ooa capabilities\n"
@@ -61,7 +62,7 @@ void usage() {
                  "[--overwrite]\n"
                  "ooa render INPUT [--stream N] [--programme N | --presentation ID] "
                  "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2,7.1.4,9.1.6,binaural} "
-                 "[--base | --native-profile {s420-s448-v2,ooa-room-v1,ooa-isf-reference-v1}] "
+                 "[--base | --native-profile {s420-s448-v2,ooa-room-v1,ooa-isf-reference-v1,ooa-isf-916-approx-v1}] "
                  "--output FILE.wav [--overwrite]\n"
                  "--stream N selects the container stream by index.\n"
                  "--programme N selects an independent E-AC-3 programme within that stream (0-7, default 0).\n"

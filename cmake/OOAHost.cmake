@@ -210,6 +210,21 @@ if(BUILD_TESTING)
             --restart-at 25 --repeat 48 "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
         set_tests_properties(ooa.player_host_pending_configuration PROPERTIES SKIP_RETURN_CODE 77)
     endif()
+    # Generated ADM and IAMF streams read again and again through ooa.h; a count runs the long version.
+    if(TARGET ooa_adm_reader AND TARGET ooa_renderer)
+        add_executable(ooa_adm_lifetime_tests tests/adm_lifetime_tests.cpp)
+        target_compile_features(ooa_adm_lifetime_tests PRIVATE cxx_std_20)
+        target_link_libraries(ooa_adm_lifetime_tests PRIVATE ooa_shared)
+        set_target_properties(ooa_adm_lifetime_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.adm_lifetime COMMAND ooa_adm_lifetime_tests)
+    endif()
+    if(TARGET ooa_iamf_adapter AND TARGET ooa_oar_renderer)
+        add_executable(ooa_iamf_lifetime_tests tests/iamf_lifetime_tests.cpp)
+        target_compile_features(ooa_iamf_lifetime_tests PRIVATE cxx_std_20)
+        target_link_libraries(ooa_iamf_lifetime_tests PRIVATE ooa_shared)
+        set_target_properties(ooa_iamf_lifetime_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.iamf_lifetime COMMAND ooa_iamf_lifetime_tests)
+    endif()
 endif()
 
 
@@ -277,7 +292,7 @@ if(OOA_ENABLE_SANITIZERS)
             ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
-            ooa_stream_lifetime_tests ooa_cli ooa_cli_fixture)
+            ooa_stream_lifetime_tests ooa_adm_lifetime_tests ooa_iamf_lifetime_tests ooa_cli ooa_cli_fixture)
         if(TARGET ${ooa_consumer})
             target_compile_options(${ooa_consumer} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
             target_link_options(${ooa_consumer} PRIVATE -fsanitize=address,undefined)

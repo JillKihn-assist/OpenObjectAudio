@@ -59,7 +59,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 | 可选场景 renderer | 已绑定物理点对象、ADM polar 与 Cartesian 增益 ramp、具名床身份与播放参考；7.1.4 和 9.1.6 可输出按身份直送的具名床，ADM 点对象使用其独立的目标集合 |
 | 可选 ADM/BW64 | 整数与浮点 PCM、AXML/CHNA、节目选择、唯一 pack 分配、分数采样时间线、分块和 seek。提供 C11 入口与独立实验性 C++ SDK |
 | 可选 IAMF/OAR | 独立实验性 C++ SDK；符合[绑定条件](docs/formats/iamf-oar.md#适配器)的对象、声道床与 HOA 元素可进入通用场景帧。场景元素使用 ACN 顺序与 SN3D 归一化 |
-| 扬声器几何 | 物理坐标换算和具名通道排列；原生 JOC 扬声器目标覆盖 2、6、8、10、12、16 路。9.1.6 支持床、动态对象和 LFE，ISF 在该目标返回 `missing_isf_matrix` |
+| 扬声器几何 | 物理坐标换算和具名通道排列；原生 JOC 扬声器目标覆盖 2、6、8、10、12、16 路。9.1.6 支持床、动态对象和 LFE。ISF 仅在显式选择 [ID 4](docs/rendering-isf-reference.md#916-近似算法-id-4) 时使用 7.1.4 矩阵近似渲染，中性控制下前宽和顶侧的 ISF 分量为零 |
 | 可选 FFmpeg 后端 | 固定源码构建、所选节目至多八个 dependent 与 16 个具名基础 PCM 声道、skip/aux 语法边界导出和元数据事务 |
 | 解码会话与 C API | E-AC-3 独立节目 ID 0…7 选择、配置确认、输入背压、EOF 与 reset、独立持有帧、原生及有效属性视图。ABI 1.3 加入 IAMF/OAR，ABI 1.4 加入 ADM 读取和原生场景视图，ABI 1.5 加入 IAMF 描述符目录与 MP4，实际模块能力可查询 |
 | 文件 CLI | 本地文件检查、容器选轨、节目选择、PCM 导出及 JSONL 时间/语义报告；E-AC-3/JOC 提供八种原生目标和通用场景的顶前 5.1.2 渲染，IAMF 提供 OAR 扬声器与双耳渲染，ADM 提供通用场景的扬声器与双耳渲染 |

@@ -86,8 +86,7 @@ std::optional<Target> qualify(SpeakerLayout layout) {
 
 namespace {
 bool uses_ooa_room_controls(const Target& target) {
-    return target.profile == OamdRenderProfile::ooa_room_v1 ||
-           target.profile == OamdRenderProfile::ooa_isf_reference_v1;
+    return target.profile == OamdRenderProfile::ooa_room_v1 || uses_isf_reference(target.profile);
 }
 
 constexpr double half_pi = std::numbers::pi / 2;

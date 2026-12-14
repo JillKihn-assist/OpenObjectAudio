@@ -42,10 +42,11 @@ Cartesian 的 allocentric 面板器、Matrix、ADM HOA 及 S-ADM 等仍需独立
 | `native_room_s420_s448_v2`，ID 1，默认 | ROOM/SCREEN、三轴尺寸、divergence、zone/snap、动态点 trim 与适用的 5.1.X warp；床固定路由、ISF 中性有符号矩阵 | 适用 balance 与非动态 warp 组合按准入诊断；床和 ISF 的源 trim 保留，发送系数遵循该算法的中性规则 |
 | `ooa_room_v1`，ID 2，显式选择 | 床和动态点的 warp、两层 balance、封顶 trim；ISF 整环恒定增益 | 活动 ISF 槽位遇到生效的角向 warp、balance、非恒定 trim 或立体声中环非零 centre trim 时返回对应诊断 |
 | `ooa_isf_reference_v1`，ID 3，C/C++ 与 CLI 显式选择 | 以实际目标矩阵和固定 5.1.4 参考矩阵实现 ISF warp、分层 balance、非恒定 trim 与立体声 centre trim。床和动态点沿用 room v1 | Warp 适用于 5.1.X。工程近似允许系数极性翻转和能量随衰减量非单调变化 |
+| `ooa_isf_916_approx_v1`，ID 4，显式选择 | 在 9.1.6 上以 `704` 投影和 `504` 参考发送近似渲染 ISF，其他目标与 ID 3 相同 | 中性时前宽和顶侧的 ISF 分量为零，分层 balance 可驱动这四路。需同时具备两张矩阵 |
 
-各算法均保留源字段、来源与实际执行的 profile。公式和数值合同见 [v2](rendering-oamd.md)、[room v1](rendering-ooa-room.md) 与 [ISF reference v1](rendering-isf-reference.md)。商业 renderer 的数值等价需要另外的参考验证。
+各算法均保留源字段、来源与实际执行的 profile。公式和数值合同见 [v2](rendering-oamd.md)、[room v1](rendering-ooa-room.md) 与 [ISF reference v1](rendering-isf-reference.md)（含 ID 4 的 9.1.6 近似）。商业 renderer 的数值等价需要另外的参考验证。
 
-原生 C/C++ 目标布局为 stereo、5.1、7.1、5.1.2 顶侧、5.1.4、7.1.2 顶侧、7.1.4、9.1.6，分别产生 2、6、8、8、10、10、12、16 个独立 PCM 平面，支持同一布局的通道顺序置换。7.1.4 使用侧环绕、后环绕、顶前和顶后各一对，具体顺序与几何见[原生渲染合同](rendering-oamd.md#714-目标)。9.1.6 在 7.1.4 之外增加前宽与顶侧两对，扬声器与声像器坐标取自 S448 的 22.2 配置（表 A.9），床、动态点与 LFE 可渲染，ISF 因没有对应矩阵返回 `missing_isf_matrix`，见 [9.1.6 目标](rendering-oamd.md#916-目标)。CLI 提供同样的 8 个目标，见[文件工具](HOST_API.md#cli)。
+原生 C/C++ 目标布局为 stereo、5.1、7.1、5.1.2 顶侧、5.1.4、7.1.2 顶侧、7.1.4、9.1.6，分别产生 2、6、8、8、10、10、12、16 个独立 PCM 平面，支持同一布局的通道顺序置换。7.1.4 使用侧环绕、后环绕、顶前和顶后各一对，具体顺序与几何见[原生渲染合同](rendering-oamd.md#714-目标)。9.1.6 在 7.1.4 之外增加前宽与顶侧两对，扬声器与声像器坐标取自 S448 的 22.2 配置（表 A.9），床、动态点与 LFE 可渲染，标准没有 9.1.6 的 ISF 矩阵。ID 1 至 3 对通过控制检查的活动 ISF 槽位返回 `missing_isf_matrix`。ID 1、2 可先因 balance 返回 `unsupported_balance`。ID 4 的几何与算法见 [9.1.6 目标](rendering-oamd.md#916-目标)与 [9.1.6 近似](rendering-isf-reference.md#916-近似算法-id-4)。CLI 提供同样的 8 个目标，见[文件工具](HOST_API.md#cli)。
 
 自定义扬声器阵列需要独立的几何和分配规则。通用场景 renderer 的具名床可按身份直送到上述 12 路与 16 路目标。点对象与 ADM DirectSpeakers 在 7.1.4 上按 BS.2051 System J（4+7+0）渲染，顶前、顶后取 U±045、U±135 并用实际的 ±30°、±135° 位置；9.1.6 在此之上加入 22.2（9+10+3）的 M±060 与 U±090。两者的点对象增益与 DirectSpeakers 降混同 Python EAR 一致，见[通用渲染合同](rendering.md#714-与-916-目标)。
 
