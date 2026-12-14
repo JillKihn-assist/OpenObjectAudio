@@ -143,9 +143,10 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 | 项目 | 规则 |
 | --- | --- |
-| 时钟 | 样本 0 为所选 `audioProgramme` 的 `start`（未选择时取 ID 最小的 programme，尚无 programme 时为时间 0）。帧 `start` 与 `audioProgramme.start` 使用同一时间基准，帧的首样本为 `(start − programme start) × fs`。`start` 与 `duration` 须落在整样本上，帧起点早于节目起点返回 `invalid` |
+| 时钟 | 样本 0 为所选 `audioProgramme` 的 `start`（未选择时取 ID 最小的 programme，尚无 programme 时为时间 0）。帧 `start` 与 `audioProgramme.start` 使用同一时间基准，帧的首样本为 `(start − programme start) × fs`。帧起点相对节目起点的偏移与 `duration` 须落在整样本上，帧起点早于节目起点返回 `invalid` |
 | 覆盖范围 | 一帧描述 `[start, start + duration)` 的 PCM。`push()` 之后须以一次或多次 `read()` 读完该帧的 `sample_count` 个样本，才能推入下一帧；提前推入返回 `invalid_argument`，状态与未读 PCM 保持不变 |
-| PCM 轨 | `channels` 路交错 float；所选 `transportTrackFormat` 的 `trackID` n 对应第 n 路（从 1 起），超出 `channels` 返回 `invalid`。携带 transport 的帧更新这一对应 |
+| PCM 轨 | 宿主交付 `channels` 路交错 float32。选中 UID 声明的 `sampleRate` 和 `bitDepth` 须分别匹配采样率和 32 位字宽。所选 `transportTrackFormat` 的 `trackID` n 对应第 n 路（从 1 起），超出 `channels` 返回 `invalid` |
+| 选轨 | 同一帧的 `transportID` 须唯一。携带 transport 的帧按 `transport_id` 选择后，按所选映射检查 PCM 格式和轨号。等待帧执行相同的选择规则。所选映射以外的轨数可超过宿主输入宽度 |
 | 连续 | 同一 `flowID`、`frameFormatID` 的计数加 1，且 `start` 等于上一帧的终点 |
 | 节目末尾 | 超出 programme `end` 的 PCM 仍须读完，得到不含元素的场景帧 |
 
@@ -153,9 +154,11 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 ### 状态保持与增量更新
 
-`header`、`full` 与 `all` 帧替换全部元数据，并须携带 `transportTrackFormat`；`intermediate` 帧按 ID 替换元素，`audioBlockFormat` 按块 ID 合并（块 ID 在同一 flow 中标识同一块，缺少块 ID 返回 `invalid`），未出现的元素和 transport 沿用上一帧。`changedIDs` 中 `expired` 的元素被删除，过期 UID 所在的轨不再进入 CHNA。完整帧与上一帧连续时，每个通道此前的块保留在状态中，使首块可从前一帧的末块渐变，输出与整文件读取一致。
+`header`、`full` 与 `all` 帧提供完整快照，须携带 `transportTrackFormat`。新快照接管全部元数据，包括提前声明的未来块。`intermediate` 帧按 ID 替换元素，按块 ID 合并 `audioBlockFormat`，其余元素与轨道映射沿用上一帧。同帧内元素 ID 和块 ID 各自唯一，块 ID 必须与所属通道匹配，`changedIDs` 的引用类型须匹配目标 ID。缺失或错误的 ID 返回 `invalid`。标记为 `expired` 的元素从状态移除，过期 UID 对应的轨道跳过 CHNA 绑定，直至 UID 重新定义或映射撤回。
 
-`initializeBlock="1"` 的块只在通道没有已知前驱（首帧或重同步后）时使用：它成为位于首块起点的零时长前驱，首块从这些值渐变；已有前驱时忽略。每帧按其起点剪除已不可达的旧块，只保留生效块及其前驱，状态大小不随流长增长；块在写回时按 `rtime` 排序并重新编号。连续且不含元数据、transport 和 changedIDs 的 `intermediate` 帧沿用已编译的文档。
+连续完整帧的节目起点与通道使用者的对象起点一致时，首块可以继承上一块的终点值。该终点在新快照中占零个样本，多个对象共用通道时也只播放快照中声明的区间。已开始的跨帧渐变保持原始起点。缺少连续前驱时，首块采用新快照的 `initializeBlock="1"` 作为零时长前驱，适用于中途加入和只提前声明过的块。
+
+读取器依据所选节目实际绑定到每个通道的对象起点分别裁剪历史，保留仍可使用的块、渐变前驱及未来块。块按 `rtime` 排序并在写回时重新编号。连续且省略元数据、transport 和 changedIDs 的 `intermediate` 帧复用已解析的文档。
 
 ### 重同步与 epoch
 
@@ -165,25 +168,17 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 | `resynchronised` | 等待、间隙、计数跳跃、新 flow、`reset()` 或失败的 `push()` 之后，由 `header`、`full` 或 `all` 帧重建 | 按新元数据呈现 |
 | `waiting` | 没有可延续状态的 `intermediate` 帧，例如中途加入或丢帧之后 | 读完 PCM，场景帧不含元素 |
 
-帧不延续上一帧（含丢帧、新 flow、`reset()`、失败后）或节目起点改变时，`epoch` 加 1，宿主据此重置渲染器；连续帧的场景帧保持同一 epoch，可整段送入同一渲染器。任何失败的 `push()` 都丢弃连续状态和未读 PCM，之后的 `intermediate` 帧为 `waiting`，直到下一个完整帧。
+同一 flow 丢帧后，等待帧沿用已知节目起点。首次加入、新 flow、`reset()` 或帧处理失败后，等待帧从时间 0 计时。帧间中断或节目起点改变时，`epoch` 加 1，宿主据此重置渲染器。帧处理失败会丢弃连续状态，随后收到的 `intermediate` 帧进入 `waiting`，直到下一个完整帧。提前调用 `push()` 属于调用顺序错误，原帧继续可读。
 
 ### 未支持
 
 `divided` 帧、`timeReference="local"`、非 PCM 的 `audioTrack`、同一帧中多个 `transportTrackFormat` 且未以 `transport_id` 选择、帧头元素上未定义的属性均返回 `unsupported`，带帧内行列位置。`profileList` 不参与处理。帧文档与累积 AXML 分别受 `AdmReaderLimits` 的 XML 预算约束，单帧或累积 AXML 超出字节预算时返回 `resource_limit`。
 
-### 验证与实测
+### 验证范围
 
-`ooa.adm_serial` 构造两个单声道对象、6 个 20 ms 帧的流，对象 PCM 在 transport 中交换轨号，块在帧间交替 jump 与渐变。完整帧流、完整帧加 `intermediate` 帧流、带命名空间并经 `coreMetadata` 承载的混合流，以 397 与 1000 样本的不规则分块读出，渲染为 5.1 后与同一内容的整文件 BW64 经 `AdmReader` 渲染的结果逐样本比较（差小于 10⁻⁵）。另外覆盖中途加入时的 `waiting` 与首个完整帧的重同步、丢帧、计数跳跃、新 flow 的 epoch、初始化块、`changedIDs` 的增删与过期、各类非法和未支持帧、调用顺序误用、单帧与累积 AXML 预算、两个 transport 的选择及 `reset()`。去掉跨帧保留块或初始化块的处理后，比较会失败。安装消费测试经共享库推入一个等待帧和一个完整帧并渲染立体声输出。
+`ooa.adm_serial` 构造两个单声道对象、6 个 20 ms 帧的流，对象 PCM 在 transport 中交换轨号，块在帧间交替 jump 与渐变。完整帧流、完整帧加 `intermediate` 帧流、带命名空间并经 `coreMetadata` 承载的混合流，以 397 与 1000 样本的不规则分块读出，渲染为 5.1 后与同一内容的整文件 BW64 经 `AdmReader` 渲染的结果逐样本比较（差小于 10⁻⁵）。另外覆盖中途加入时的 `waiting` 与首个完整帧的重同步、丢帧、计数跳跃、新 flow 的 epoch、初始化块、`changedIDs` 的增删与过期、各类非法和未支持帧、调用顺序误用、单帧与累积 AXML 预算、两个 transport 的选择及 `reset()`。测试还核对完整帧撤回预告、40 ms 渐变跨帧、错时共享通道的有效 PCM 平面、四块预算下的历史裁剪与异宽 transport 的选轨。安装消费测试经共享库推入一个等待帧和一个完整帧并渲染立体声输出。
 
-本地原型的处理耗时（4 核 Intel Xeon 容器，Release，48 kHz、20 ms 帧，每帧耗时取多帧平均）：
-
-| 对象数 | `push()` | `read()` |
-| --- | --- | --- |
-| 1 | 约 2.1–2.2 ms | 约 26 µs |
-| 16 | 约 3.0–3.2 ms | 约 73 µs |
-| 64 | 约 6.0–6.4 ms | 约 235 µs |
-
-`intermediate` 与 `full` 帧的耗时相近，16 个对象连续 2000 帧时每帧耗时保持不变。每帧约 2 ms 的固定部分来自重新解析累积文档与 common definitions；这一数字只说明原型在实时帧周期内留有余量，正式时延需在目标硬件上测量。
+读取器在工作线程解析并绑定元数据。继承前驱或裁剪历史改变文档时，读取器会再次解析并绑定最终快照。每帧耗时取决于对象数量、共享通道和更新方式，宿主应在目标硬件上测量。
 
 ## 资源与验证边界
 

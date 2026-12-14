@@ -103,23 +103,23 @@ const std::string& required(const XmlTreeNode& node, std::string_view name) {
     return *value;
 }
 
-struct Transport {
-    std::string id; // Key form.
-    std::vector<std::pair<std::uint32_t, std::string>> tracks; // trackID, UID key.
+struct Track {
+    std::uint32_t index;
+    std::string uid;
+    bool expired{};
 };
 
 struct Frame {
     AdmSerialFrameHeader header;
     ExactSeconds start, duration;
-    std::vector<Transport> transports;
+    std::optional<std::vector<Track>> transport;
     const XmlTreeNode* afe{};
 };
 
-Transport read_transport(const XmlTreeNode& node, const std::string& uri, std::uint32_t channels) {
+std::vector<Track> read_transport(const XmlTreeNode& node, const std::string& uri, std::uint32_t channels) {
     check_attributes(node, {"transportID", "transportName", "numTracks", "numIDs"});
-    Transport transport{key(required(node, "transportID")), {}};
-    if (transport.id.empty())
-        invalid(node, "empty transportID");
+    std::vector<Track> transport;
+    std::set<std::string> uids;
     std::set<std::uint32_t> ids;
     std::size_t tracks = 0;
     for (const auto& track : node.children) {
@@ -145,14 +145,18 @@ Transport read_transport(const XmlTreeNode& node, const std::string& uri, std::u
                 continue;
             if (ref.local != "audioTrackUIDRef")
                 unsupported(ref, "unsupported " + ref.local + " in audioTrack");
+            check_attributes(ref, {});
             if (!ref.children.empty())
                 invalid(ref, "audioTrackUIDRef contains child elements");
-            transport.tracks.emplace_back(static_cast<std::uint32_t>(*id), key(ref.text));
+            auto uid = key(canonical_adm_id(ref.local, ref.text, ref.where));
+            if (!uids.insert(uid).second)
+                invalid(ref, "duplicate audioTrackUID " + uid + " in transport");
+            transport.push_back({static_cast<std::uint32_t>(*id), std::move(uid)});
         }
     }
     if (const auto* count = node.attribute("numTracks"); count && integer(*count) != tracks)
         invalid(node, "numTracks disagrees with audioTrack elements");
-    if (const auto* count = node.attribute("numIDs"); count && integer(*count) != transport.tracks.size())
+    if (const auto* count = node.attribute("numIDs"); count && integer(*count) != transport.size())
         invalid(node, "numIDs disagrees with audioTrackUIDRef elements");
     return transport;
 }
@@ -173,7 +177,7 @@ std::uint64_t frame_counter(const XmlTreeNode& node, std::string_view id) {
     return counter;
 }
 
-Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, std::uint32_t channels) {
+Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, const AdmSerialOptions& options) {
     if (root.local != "frame" || (!root.uri.empty() && root.uri != adm_uri))
         unsupported(root, "document is not an S-ADM frame");
     check_attributes(root, {"version"});
@@ -229,7 +233,9 @@ Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, std::uint32_t
         !frame.afe->uri.starts_with("urn:ebu:metadata-schema:ebuCore"))
         unsupported(*frame.afe, "audioFormatExtended in an unknown namespace");
 
+    check_attributes(*header, {});
     const XmlTreeNode* format{};
+    std::map<std::string, const XmlTreeNode*> transports;
     for (const auto& child : header->children) {
         if (child.uri != uri || child.local == "profileList")
             continue;
@@ -238,10 +244,21 @@ Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, std::uint32_t
                 invalid(child, "multiple frameFormat elements");
             format = &child;
         } else if (child.local == "transportTrackFormat") {
-            frame.transports.push_back(read_transport(child, uri, channels));
+            const auto id = key(required(child, "transportID"));
+            if (id.empty() || !transports.emplace(id, &child).second)
+                invalid(child, "empty or duplicate transportID");
         } else {
             unsupported(child, "unsupported " + child.local + " in frameHeader");
         }
+    }
+    if (!transports.empty()) {
+        if (!options.transport_id && transports.size() != 1)
+            unsupported(*header, "several transportTrackFormat elements need a selected transportID");
+        const auto chosen = options.transport_id ? transports.find(key(*options.transport_id)) : transports.begin();
+        if (chosen == transports.end())
+            invalid(*header, "frame lacks the selected transportTrackFormat");
+        frame.transport = read_transport(*chosen->second, uri, options.channels);
+        frame.header.transport_tracks = true;
     }
     if (!format)
         invalid(*header, "frameHeader lacks frameFormat");
@@ -292,19 +309,17 @@ Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, std::uint32_t
     if (frame.duration <= ExactSeconds{})
         invalid(*format, "frame duration must be positive");
 
+    std::set<std::string> changed;
     for (const auto& child : format->children) {
         if (child.uri != uri)
             continue;
         if (child.local != "changedIDs")
             unsupported(child, "unsupported " + child.local + " in frameFormat");
+        check_attributes(child, {});
         for (const auto& ref : child.children) {
             if (ref.uri != uri)
                 continue;
-            static constexpr std::string_view refs[] = {
-                "audioChannelFormatIDRef", "audioPackFormatIDRef",   "audioTrackUIDRef",
-                "audioTrackFormatIDRef",   "audioStreamFormatIDRef", "audioObjectIDRef",
-                "audioContentIDRef",       "audioProgrammeIDRef"};
-            if (std::find(std::begin(refs), std::end(refs), ref.local) == std::end(refs))
+            if (!ref.local.ends_with("Ref"))
                 unsupported(ref, "unsupported " + ref.local + " in changedIDs");
             check_attributes(ref, {"status"});
             const auto status = trim(required(ref, "status"));
@@ -319,8 +334,9 @@ Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, std::uint32_t
                 change.status = AdmSerialChangeStatus::expired;
             else
                 invalid(ref, "invalid changedIDs status");
-            if (change.id.empty() || !ref.children.empty())
-                invalid(ref, "invalid changedIDs reference");
+            const auto id = canonical_adm_id(ref.local, change.id, ref.where);
+            if (!ref.children.empty() || !changed.insert(id).second)
+                invalid(ref, "invalid or duplicate changedIDs reference");
             h.changes.push_back(std::move(change));
         }
     }
@@ -345,7 +361,7 @@ struct Channel {
     XmlTreeNode shell; // The channel without its blocks.
     std::vector<Block> blocks;
     std::optional<XmlTreeNode> initial; // initializeBlock="1"
-    bool pruned{};                     // Earlier blocks were dropped.
+    bool started{}; // At least one owner has reached the first block.
 };
 
 struct State {
@@ -353,8 +369,7 @@ struct State {
     std::map<std::string, XmlTreeNode> elements; // Keyed, except channels.
     std::map<std::string, Channel> channels;
     std::vector<XmlTreeNode> others; // Unkeyed children of audioFormatExtended.
-    std::optional<Transport> transport;
-    std::set<std::string> expired_uids;
+    std::vector<Track> transport;
 
     unsigned version() const {
         // Other spellings are reported when the accumulated document is parsed.
@@ -373,74 +388,75 @@ std::optional<ExactSeconds> node_time(const XmlTreeNode& node, std::string_view 
     return parse_source_time(trim(*text), false, version, limits, node.where).seconds;
 }
 
-void add_block(Channel& channel, XmlTreeNode node, const State& state, const XmlLimits& limits) {
-    const auto flag = std::find_if(node.attributes.begin(), node.attributes.end(),
-                                   [](const auto& a) { return a.first == "initializeBlock"; });
-    if (flag != node.attributes.end()) {
-        const auto value = trim(flag->second);
-        if (value != "0" && value != "1")
-            invalid(node, "initializeBlock requires 0 or 1");
-        const bool initial = value == "1";
-        node.attributes.erase(flag);
-        if (initial) {
-            channel.initial = std::move(node);
-            return;
-        }
-    }
-    // Blocks merge by ID, so the ID must name the same block across frames.
-    const auto* id = node.attribute("audioBlockFormatID");
-    if (!id || key(*id).empty())
-        invalid(node, "audioBlockFormat lacks audioBlockFormatID");
-    Block block;
-    block.key = key(*id);
-    block.rtime = node_time(node, "rtime", state.version(), limits);
-    block.node = std::move(node);
-    const auto same = std::find_if(channel.blocks.begin(), channel.blocks.end(),
-                                   [&](const Block& b) { return b.key == block.key; });
-    if (same != channel.blocks.end())
-        *same = std::move(block);
-    else
-        channel.blocks.push_back(std::move(block));
-}
-
-Channel split_channel(XmlTreeNode node, const State& state, const XmlLimits& limits) {
+Channel split_channel(XmlTreeNode node, const std::string& owner, const State& state, const XmlLimits& limits) {
     Channel channel;
-    std::vector<XmlTreeNode> blocks;
-    for (auto& child : node.children) {
-        if (child.uri == adm_uri && child.local == "audioBlockFormat")
-            blocks.push_back(std::move(child));
-        else
-            channel.shell.children.push_back(std::move(child));
-    }
+    std::set<std::string> ids;
+    auto children = std::move(node.children);
     node.children.clear();
-    channel.shell.uri = std::move(node.uri);
-    channel.shell.local = std::move(node.local);
-    channel.shell.attributes = std::move(node.attributes);
-    channel.shell.text = std::move(node.text);
-    channel.shell.where = node.where;
-    for (auto& block : blocks)
-        add_block(channel, std::move(block), state, limits);
+    for (auto& child : children) {
+        if (child.uri != adm_uri || child.local != "audioBlockFormat") {
+            node.children.push_back(std::move(child));
+            continue;
+        }
+        const auto& raw = required(child, "audioBlockFormatID");
+        auto id = key(canonical_adm_id(child.local, raw, child.where));
+        if (id.substr(3, 8) != owner.substr(3) || !ids.insert(id).second)
+            invalid(child, "duplicate or mismatched audioBlockFormatID " + id);
+        const auto flag = std::find_if(child.attributes.begin(), child.attributes.end(),
+                                       [](const auto& a) { return a.first == "initializeBlock"; });
+        if (flag != child.attributes.end()) {
+            const auto value = trim(flag->second);
+            if (value != "0" && value != "1")
+                invalid(child, "initializeBlock requires 0 or 1");
+            const bool initial = value == "1";
+            child.attributes.erase(flag);
+            if (initial) {
+                if (channel.initial)
+                    invalid(child, "duplicate initialization block");
+                channel.initial = std::move(child);
+                continue;
+            }
+        }
+        if (id.ends_with("_00000000"))
+            invalid(child, "zero block counter outside an initialization block");
+        auto start = node_time(child, "rtime", state.version(), limits);
+        channel.blocks.push_back({std::move(id), std::move(start), std::move(child)});
+    }
+    channel.shell = std::move(node);
     return channel;
 }
 
-// Applies a frame's audioFormatExtended. Replace starts from no elements;
-// otherwise elements replace those with the same ID and channel blocks merge
-// by block ID. carry keeps the blocks of continuing channels on replacement.
-void apply(State& state, const Frame& frame, bool replace, bool carry, const XmlLimits& limits) {
-    State old;
-    if (replace) {
-        old = std::move(state);
-        state = State{};
+// A partial update replaces individual authored blocks. An initialization
+// value belongs to the first block received, even when that block spans frames.
+void extend(Channel& channel, Channel incoming) {
+    if (!incoming.shell.children.empty())
+        channel.shell = std::move(incoming.shell);
+    else
+        channel.shell.attributes = std::move(incoming.shell.attributes);
+    if (incoming.initial && !channel.started)
+        channel.initial = std::move(incoming.initial);
+    std::map<std::string, std::size_t> indices;
+    for (std::size_t i = 0; i < channel.blocks.size(); ++i)
+        indices.emplace(channel.blocks[i].key, i);
+    for (auto& block : incoming.blocks) {
+        if (const auto same = indices.find(block.key); same != indices.end())
+            channel.blocks[same->second] = std::move(block);
+        else
+            channel.blocks.push_back(std::move(block));
     }
+}
+
+void apply(State& state, Frame& frame, const XmlLimits& limits) {
     if (frame.afe) {
         XmlTreeNode afe = *frame.afe;
         if (!trim(afe.text).empty())
             invalid(afe, "unexpected text in audioFormatExtended");
         canonical_namespace(afe, frame.afe->uri);
-        if (replace || !afe.attributes.empty())
+        if (!afe.attributes.empty())
             state.afe_attributes = std::move(afe.attributes);
         // Unkeyed children, such as tagList, replace those of the same name.
         std::set<std::pair<std::string, std::string>> fresh;
+        std::set<std::string> defined;
         for (auto& child : afe.children) {
             const auto* attribute = child.uri == adm_uri ? id_attribute(child.local) : nullptr;
             if (!attribute) {
@@ -451,50 +467,28 @@ void apply(State& state, const Frame& frame, bool replace, bool carry, const Xml
                 state.others.push_back(std::move(child));
                 continue;
             }
-            const auto* id = child.attribute(attribute);
-            if (!id || key(*id).empty())
-                invalid(child, child.local + " lacks " + attribute);
-            auto element_key = key(*id);
+            auto id = key(canonical_adm_id(child.local, required(child, attribute), child.where));
+            if (!defined.insert(id).second)
+                invalid(child, "duplicate ADM ID " + id);
             if (child.local == "audioChannelFormat") {
-                if (element_key.size() != 11 || !element_key.starts_with("AC_") ||
-                    !hex_digits(std::string_view(element_key).substr(3)))
-                    invalid(child, "invalid audioChannelFormatID");
-                auto incoming = split_channel(std::move(child), state, limits);
-                auto [it, inserted] = state.channels.try_emplace(element_key);
-                auto& channel = it->second;
-                const Channel* previous = &channel;
-                if (inserted && carry) {
-                    const auto found = old.channels.find(element_key);
-                    previous = found == old.channels.end() ? nullptr : &found->second;
-                    if (previous)
-                        channel = *previous;
-                } else if (inserted) {
-                    previous = nullptr;
-                }
-                // A channel resent without its other children keeps them.
-                if (!previous || !incoming.shell.children.empty())
-                    channel.shell = std::move(incoming.shell);
-                else
-                    channel.shell.attributes = std::move(incoming.shell.attributes);
-                if (incoming.initial)
-                    channel.initial = std::move(incoming.initial);
-                for (auto& block : incoming.blocks) {
-                    const auto same = std::find_if(channel.blocks.begin(), channel.blocks.end(),
-                                                   [&](const Block& b) { return b.key == block.key; });
-                    if (same != channel.blocks.end())
-                        *same = std::move(block);
-                    else
-                        channel.blocks.push_back(std::move(block));
-                }
+                auto incoming = split_channel(std::move(child), id, state, limits);
+                auto [it, inserted] = state.channels.try_emplace(id, std::move(incoming));
+                if (!inserted)
+                    extend(it->second, std::move(incoming));
+                auto& blocks = it->second.blocks;
+                std::stable_sort(blocks.begin(), blocks.end(),
+                                 [](const Block& a, const Block& b) { return a.rtime < b.rtime; });
             } else {
-                if (child.local == "audioTrackUID")
-                    state.expired_uids.erase(element_key);
-                state.elements.insert_or_assign(std::move(element_key), std::move(child));
+                state.elements.insert_or_assign(std::move(id), std::move(child));
             }
         }
-    } else if (replace) {
-        state.afe_attributes.clear();
     }
+    std::set<std::string> expired;
+    for (const auto& track : state.transport)
+        if (track.expired)
+            expired.insert(track.uid);
+    if (frame.transport)
+        state.transport = std::move(*frame.transport);
     for (const auto& change : frame.header.changes) {
         if (change.status != AdmSerialChangeStatus::expired)
             continue;
@@ -502,33 +496,12 @@ void apply(State& state, const Frame& frame, bool replace, bool carry, const Xml
         state.elements.erase(id);
         state.channels.erase(id);
         if (id.starts_with("ATU_"))
-            state.expired_uids.insert(id);
+            expired.insert(id);
     }
-}
-
-void select_transport(State& state, const Frame& frame, const std::optional<std::string>& wanted,
-                      const XmlTreeNode& root) {
-    if (frame.transports.empty())
-        return;
-    const Transport* chosen{};
-    if (wanted) {
-        const auto id = key(*wanted);
-        for (const auto& t : frame.transports)
-            if (t.id == id)
-                chosen = &t;
-        if (!chosen)
-            throw XmlError(XmlErrorKind::invalid, root.where, "frame lacks the selected transportTrackFormat");
-    } else if (frame.transports.size() == 1) {
-        chosen = &frame.transports.front();
-    } else {
-        throw XmlError(XmlErrorKind::unsupported, root.where,
-                       "several transportTrackFormat elements need a selected transportID");
-    }
-    std::set<std::string> uids;
-    for (const auto& [track, uid] : chosen->tracks)
-        if (!uids.insert(uid).second)
-            throw XmlError(XmlErrorKind::invalid, root.where, "audioTrackUID " + uid + " on several tracks");
-    state.transport = *chosen;
+    // Keep expiration only for UIDs still referenced by the selected
+    // transport, until their definitions are reintroduced.
+    for (auto& track : state.transport)
+        track.expired = expired.contains(track.uid) && !state.elements.contains(track.uid);
 }
 
 std::string escape(std::string_view text, bool attribute) {
@@ -643,7 +616,7 @@ std::string serialize(const State& state, std::size_t limit) {
     for (const auto& [id, channel] : state.channels) {
         XmlTreeNode node = channel.shell;
         std::vector<XmlTreeNode> blocks;
-        if (channel.initial && !channel.pruned && !channel.blocks.empty() && channel.blocks.front().rtime) {
+        if (channel.initial && !channel.blocks.empty() && channel.blocks.front().rtime) {
             auto first = *channel.initial;
             set_attribute(first, "rtime", *channel.blocks.front().node.attribute("rtime"));
             set_attribute(first, "duration", "00:00:00.00000");
@@ -670,10 +643,8 @@ std::string child_text(const XmlTreeNode& node, std::string_view local) {
 
 std::vector<ChnaEntry> chna(const State& state, const XmlTreeNode& root) {
     std::vector<ChnaEntry> rows;
-    if (!state.transport)
-        throw XmlError(XmlErrorKind::invalid, root.where, "no transportTrackFormat binds the PCM tracks");
-    for (const auto& [track, uid] : state.transport->tracks) {
-        if (state.expired_uids.contains(uid))
+    for (const auto& [track, uid, expired] : state.transport) {
+        if (expired)
             continue;
         const auto found = state.elements.find(uid);
         if (found == state.elements.end())
@@ -711,28 +682,98 @@ ExactSeconds programme_origin(const State& state, const std::optional<std::strin
     return node_time(*node, "start", state.version(), limits).value_or(ExactSeconds{});
 }
 
-// Drops blocks wholly before the frame for every object that may use them,
-// keeping the block in effect and its predecessor.
-void prune(State& state, const ExactSeconds& relative_start, const XmlLimits& limits) {
-    ExactSeconds latest{};
-    for (const auto& [id, node] : state.elements)
-        if (id.starts_with("AO_"))
-            latest = std::max(latest, node_time(node, "start", state.version(), limits).value_or(ExactSeconds{}));
-    const auto threshold = relative_start - latest;
+// The same channel can be used on several object clocks. A later start on
+// an unrelated object cannot extend this channel's history window.
+using Clocks = std::map<std::string, std::set<ExactSeconds>>;
+
+Clocks channel_clocks(const BoundPresentation& presentation) {
+    Clocks result;
+    for (const auto& item : presentation.items)
+        result[key(presentation.channels[item.channel_index].id)].insert(item.start);
+    return result;
+}
+
+// Drop finished blocks, keeping the last one as a possible ramp predecessor.
+// At an exact end the block to its left can no longer affect the next frame.
+bool prune(State& state, const Clocks& clocks, const ExactSeconds& position, const XmlLimits& limits) {
+    bool changed = false;
     for (auto& [id, channel] : state.channels) {
         auto& blocks = channel.blocks;
-        if (std::any_of(blocks.begin(), blocks.end(), [](const Block& b) { return !b.rtime; }))
+        if (blocks.empty() || !blocks.front().rtime)
             continue;
-        std::stable_sort(blocks.begin(), blocks.end(),
-                         [](const Block& a, const Block& b) { return *a.rtime < *b.rtime; });
-        const auto current = std::upper_bound(blocks.begin(), blocks.end(), threshold,
-                                              [](const ExactSeconds& t, const Block& b) { return t < *b.rtime; });
-        const auto kept = std::distance(blocks.begin(), current);
-        if (kept > 2) {
-            blocks.erase(blocks.begin(), current - 2);
-            channel.pruned = true;
+        const auto usage = clocks.find(id);
+        channel.started = usage != clocks.end() && *blocks.front().rtime + *usage->second.begin() < position;
+        auto threshold = position;
+        if (usage != clocks.end())
+            threshold -= *usage->second.rbegin();
+        const auto next = std::upper_bound(blocks.begin(), blocks.end(), threshold,
+                                           [](const ExactSeconds& t, const Block& b) { return t < *b.rtime; });
+        if (next == blocks.begin())
+            continue;
+        auto first = std::prev(next);
+        if (first == blocks.begin() && !channel.initial)
+            continue;
+        const auto duration = node_time(first->node, "duration", state.version(), limits);
+        if (!duration || *first->rtime + *duration > threshold) {
+            if (first == blocks.begin())
+                continue;
+            --first;
+        }
+        if (first != blocks.begin() || channel.initial) {
+            blocks.erase(blocks.begin(), first);
+            channel.initial.reset();
+            changed = true;
         }
     }
+    return changed;
+}
+
+// A full snapshot owns its interval and all lookahead. Carry only the
+// immediate predecessor of its first block, on the same object clocks.
+bool carry_predecessors(State& state, const State& previous, const Clocks& clocks, const Clocks& old_clocks,
+                        const ExactSeconds& position, const XmlLimits& limits) {
+    bool changed = false;
+    for (auto& [id, channel] : state.channels) {
+        const auto usage = clocks.find(id);
+        const auto prior = old_clocks.find(id);
+        const auto known = previous.channels.find(id);
+        if (usage == clocks.end() || prior == old_clocks.end() || usage->second != prior->second ||
+            known == previous.channels.end() || channel.blocks.empty())
+            continue;
+        const auto& old = known->second;
+        const auto& first = channel.blocks.front();
+        if (!first.rtime || old.blocks.empty() || !old.blocks.front().rtime ||
+            *first.rtime + *usage->second.begin() > position)
+            continue;
+        if (first.key == old.blocks.front().key && first.rtime == old.blocks.front().rtime) {
+            if (old.started && (channel.initial || old.initial)) {
+                channel.initial = old.initial;
+                changed = true;
+            }
+            continue;
+        }
+        auto before = std::lower_bound(old.blocks.begin(), old.blocks.end(), *first.rtime,
+                                       [](const Block& b, const ExactSeconds& t) { return *b.rtime < t; });
+        if (before == old.blocks.begin())
+            continue;
+        --before;
+        const auto duration = node_time(before->node, "duration", previous.version(), limits);
+        if (!duration || *before->rtime + *duration < *first.rtime ||
+            std::any_of(channel.blocks.begin(), channel.blocks.end(),
+                        [&](const Block& b) { return b.key == before->key; }))
+            continue;
+        if (*before->rtime + *duration > *first.rtime)
+            fail(AdmErrorKind::invalid_data, AdmStage::timeline, "authored block overlaps its predecessor",
+                 first.node.where);
+        // Carry the endpoint alone. Replaying the old interval would make
+        // it audible on a second object using the same channel at a delay.
+        channel.initial = before->node;
+        std::erase_if(channel.initial->children, [](const XmlTreeNode& child) {
+            return child.uri == adm_uri && child.local == "jumpPosition";
+        });
+        changed = true;
+    }
+    return changed;
 }
 
 std::int64_t whole_samples(const ExactSeconds& seconds, std::uint32_t rate, const XmlTreeNode& node,
@@ -778,7 +819,7 @@ struct AdmSerialReader::Impl {
     std::optional<std::string> flow;
     ExactSeconds end;
     ExactSeconds origin; // The previous frame's programme start.
-    bool pushed{}; // Any frame was accepted.
+    bool pushed{}; // A frame has been attempted, or the host requested a reset.
     std::uint64_t epoch;
 
     // The current frame's PCM.
@@ -801,35 +842,50 @@ struct AdmSerialReader::Impl {
         tracks.clear();
     }
 
-    void compile(bool rebuild, std::uint64_t frame_end, const XmlTreeNode& root) {
+    void compile(bool rebuild, const State* previous, std::uint64_t start, std::uint32_t count,
+                 const XmlTreeNode& root) {
         const auto& limits = options.limits;
-        if (rebuild || !document) {
-            auto axml = serialize(*state, limits.max_axml_bytes);
-            auto rows = chna(*state, root);
-            try {
-                document = std::make_shared<const ParsedDocument>(
-                    parse_document(std::move(axml), rows, xml_limits));
-            } catch (const XmlError& error) {
-                fail(public_kind(error.kind), AdmStage::xml,
-                     std::string("accumulated S-ADM metadata: ") + error.what());
+        const PcmFormat pcm{options.sample_rate, options.channels, 32, start + count, true, 0};
+        const auto bind = [&](bool parse) {
+            if (parse) {
+                auto axml = serialize(*state, limits.max_axml_bytes);
+                auto rows = chna(*state, root);
+                try {
+                    document = std::make_shared<const ParsedDocument>(
+                        parse_document(std::move(axml), rows, xml_limits));
+                } catch (const XmlError& error) {
+                    fail(public_kind(error.kind), AdmStage::xml,
+                         std::string("accumulated S-ADM metadata: ") + error.what());
+                }
             }
-        }
-        const PcmFormat pcm{options.sample_rate, options.channels, 32, frame_end, true, 0};
-        const auto staged = [&](AdmStage stage, auto&& operation) {
             try {
-                return operation();
+                return compile_presentation(document, pcm, options.programme_id, {limits.max_binding_work});
             } catch (const BindingError& error) {
-                fail(public_kind(error.kind), stage, error.what());
+                fail(public_kind(error.kind), AdmStage::binding, error.what());
             }
         };
-        auto presentation = staged(AdmStage::binding, [&] {
-            return compile_presentation(document, pcm, options.programme_id, {limits.max_binding_work});
-        });
-        timeline = staged(AdmStage::timeline, [&] {
-            return compile_timeline(std::move(presentation),
-                                    {limits.max_compiled_blocks, limits.max_compiled_items,
-                                     limits.max_endpoint_checks, limits.max_frame_metadata_bytes});
-        });
+        auto presentation = bind(rebuild);
+        const auto clocks = channel_clocks(presentation);
+        if (rebuild) {
+            const ExactSeconds position(start, options.sample_rate);
+            // Resolve actual channel users with the same binding as file ADM.
+            // If history changes the document, bind the retained snapshot.
+            const bool changed = previous &&
+                carry_predecessors(*state, *previous, clocks, channel_clocks(timeline->presentation()),
+                                    position, xml_limits);
+            if (prune(*state, clocks, position, xml_limits) || changed)
+                presentation = bind(true);
+        }
+        try {
+            timeline = compile_timeline(std::move(presentation),
+                                        {limits.max_compiled_blocks, limits.max_compiled_items,
+                                         limits.max_endpoint_checks, limits.max_frame_metadata_bytes});
+        } catch (const BindingError& error) {
+            fail(public_kind(error.kind), AdmStage::timeline, error.what());
+        }
+        // The timeline and its metadata now own this interval. Keep only
+        // what a following update can still reach before merging its blocks.
+        prune(*state, clocks, ExactSeconds(start + count, options.sample_rate), xml_limits);
         metadata = make_metadata(*timeline);
         tracks.clear();
         for (const auto& element : metadata->elements)
@@ -846,29 +902,34 @@ struct AdmSerialReader::Impl {
 
     AdmSerialFrame apply_frame(std::string_view text) {
         const auto root = read_xml_tree(text, xml_limits);
-        const auto frame = read_frame(root, xml_limits, options.channels);
+        auto frame = read_frame(root, xml_limits, options);
         const auto& header = frame.header;
-        const bool contiguous = counter && *counter + 1 == header.counter && flow == header.flow_id &&
-                                end == frame.start;
+        const bool same_flow = counter && flow == header.flow_id;
+        const bool contiguous = same_flow && *counter + 1 == header.counter && end == frame.start;
         const bool continuous = state && contiguous;
         const bool complete = header.type != AdmSerialFrameType::intermediate;
-        // A continuous frame that changes nothing keeps the compiled document.
-        const bool rebuild = !continuous || complete || frame.afe || !frame.transports.empty() ||
-                             !header.changes.empty();
-
-        std::optional<State> next;
-        if (continuous || complete) {
-            if (rebuild) {
-                next = continuous ? *state : State{};
-                apply(*next, frame, complete, continuous, xml_limits);
-                select_transport(*next, frame, options.transport_id, root);
-                if (complete && frame.transports.empty())
-                    invalid(root, "a complete frame lacks a transportTrackFormat");
-            } else {
-                next = std::move(state);
-            }
+        if (complete && !frame.transport)
+            invalid(root, "a complete frame lacks a transportTrackFormat");
+        const bool rebuild = complete || frame.afe || frame.transport || !header.changes.empty();
+        std::optional<State> previous;
+        if (complete) {
+            if (continuous)
+                previous = std::move(state);
+            state.emplace();
+        } else if (!continuous) {
+            unlock();
         }
-        const auto programme_start = next ? programme_origin(*next, options.programme_id, xml_limits) : origin;
+        if (rebuild) {
+            // Validate the identifiers in an isolated update while waiting.
+            // References to absent definitions can only be bound after sync.
+            State isolated;
+            apply(state ? *state : isolated, frame, xml_limits);
+        }
+
+        // A gap in the same flow retains its clock while waiting. A reset,
+        // failed push or flow change leaves no programme start to subtract.
+        const auto programme_start = state ? programme_origin(*state, options.programme_id, xml_limits)
+                                           : (same_flow ? origin : ExactSeconds{});
         const auto start = whole_samples(frame.start - programme_start, options.sample_rate, root, "start");
         const auto samples = whole_samples(frame.duration, options.sample_rate, root, "duration");
         if (samples > std::numeric_limits<std::uint32_t>::max() ||
@@ -879,16 +940,12 @@ struct AdmSerialReader::Impl {
         AdmSerialFrame result{header, {}, {}};
         result.header.start_sample = start;
         result.header.sample_count = count;
-        result.header.transport_tracks = !frame.transports.empty();
-        if (next) {
-            if (rebuild)
-                prune(*next, frame.start - programme_start, xml_limits);
-            state = std::move(next);
-            compile(rebuild, static_cast<std::uint64_t>(start) + count, root);
+        if (state) {
+            const auto* history = previous && programme_start == origin ? &*previous : nullptr;
+            compile(rebuild, history, static_cast<std::uint64_t>(start), count, root);
             result.status = continuous || !pushed ? AdmSerialStatus::presented : AdmSerialStatus::resynchronised;
             waiting = false;
         } else {
-            unlock();
             result.status = AdmSerialStatus::waiting;
             waiting = true;
         }
@@ -979,10 +1036,7 @@ AdmSerialFrame AdmSerialReader::push(std::string_view frame) {
     try {
         return state.push(frame);
     } catch (...) {
-        // The flow is no longer known to be continuous.
-        state.unlock();
-        state.counter.reset();
-        state.sample_count = state.consumed = 0;
+        reset();
         throw;
     }
 }
@@ -997,6 +1051,7 @@ void AdmSerialReader::reset() noexcept {
     auto& state = *impl_;
     state.unlock();
     state.counter.reset();
+    state.pushed = true;
     state.sample_count = state.consumed = 0;
 }
 
