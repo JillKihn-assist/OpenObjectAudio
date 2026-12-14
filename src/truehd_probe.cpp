@@ -142,7 +142,10 @@ unsigned read_restart(Bytes segment, unsigned index, TruehdRestart& restart) {
     restart.last_matrix_channel = segment[5] >> 4;
     BitReader bits(segment);
     std::uint64_t value;
-    if (!bits.skip(90) || !bits.read(1, value)) throw Failure{"short_restart"};
+    restart.dither_shift = segment[5] & 15;
+    if (!bits.skip(48) || !bits.read(23, value)) throw Failure{"short_restart"};
+    restart.dither_seed = static_cast<unsigned>(value);
+    if (!bits.skip(19) || !bits.read(1, value)) throw Failure{"short_restart"};
     restart.error_protect = value != 0;
     if (!bits.read(8, value) || !bits.skip(16)) throw Failure{"short_restart"};
     restart.previous_check = static_cast<unsigned>(value);

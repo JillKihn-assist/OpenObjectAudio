@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/truehd_decoder.hpp>
+#include "truehd_dither.hpp"
 #include "truehd_residual.hpp"
 
 #include <algorithm>
@@ -13,7 +14,7 @@ namespace ooa {
 namespace {
 using Sample = std::int32_t;
 constexpr auto max_channels = TruehdPcmResult::max_channels;
-using Row = std::array<Sample, max_channels>;
+using Row = std::array<Sample, max_channels + 2>; // Two extra source columns for 31EA dither.
 using Samples = std::array<Row, 40>;
 
 struct Failure { std::string_view reason; };
@@ -30,44 +31,69 @@ struct Syntax {
     }
 };
 
-struct Channel {
-    unsigned order{}, shift{};
-    std::array<int, 8> coefficients{};
-    std::array<Sample, 8> history{};
-    int offset{};
-    unsigned book{}, lsbs{24};
+enum class FilterKind { fir, iir };
 
-    void filter(Syntax& s) {
+template <FilterKind Kind> struct Filter {
+    static constexpr bool feedback = Kind == FilterKind::iir;
+    static constexpr unsigned capacity = feedback ? 4 : 8;
+    unsigned order{}, shift{};
+    std::array<int, capacity> coefficients{};
+    std::array<Sample, capacity> history{};
+
+    void read(Syntax& s) {
         order = s.read(4);
         if (!order) return;
-        if (order > history.size()) throw Failure{"unsupported_fir_order"};
+        if (order > capacity) throw Failure{feedback ? "unsupported_iir_order" : "unsupported_fir_order"};
         shift = s.read(4);
         const auto width = s.read(5);
         const auto scale_bits = s.read(3);
         if (!width || width + scale_bits > 16) throw Failure{"unsupported_coefficient_width"};
         const auto scale = 1 << scale_bits;
         for (unsigned i = 0; i < order; ++i) coefficients[i] = s.signed_field(width) * scale;
-        if (s.read(1)) throw Failure{"unsupported_filter_state"};
+        if (!s.read(1)) return;
+        if (!feedback) throw Failure{"unsupported_filter_state"};
+        const auto state_width = s.read(4);
+        const auto state_scale = 1 << s.read(4);
+        for (unsigned i = 0; i < order; ++i)
+            history[i] = state_width ? s.signed_field(state_width) * state_scale : 0;
     }
+
+    std::int64_t dot() const {
+        std::int64_t sum = 0;
+        for (unsigned i = 0; i < order; ++i)
+            sum += std::int64_t{history[i]} * coefficients[i];
+        return sum;
+    }
+
+    void push(Sample value) {
+        std::copy_backward(history.begin(), history.end() - 1, history.end());
+        history[0] = value;
+    }
+};
+
+struct Channel {
+    Filter<FilterKind::fir> fir;
+    Filter<FilterKind::iir> iir;
+    int offset{};
+    unsigned book{}, lsbs{24};
 
     Sample sample(Syntax& s, unsigned quant) {
         Sample residual;
         if (!detail::read_truehd_residual(s.bits, book, lsbs, quant, offset, residual))
             throw Failure{"invalid_residual"};
-        std::int64_t sum = 0;
-        for (unsigned i = 0; i < order; ++i)
-            sum += std::int64_t{history[i]} * coefficients[i];
-        const auto predicted = (sum >> shift) & -(std::int64_t{1} << quant);
-        const auto value = predicted + residual;
+        const auto prediction = (fir.dot() + iir.dot()) >> (fir.order ? fir.shift : iir.shift);
+        const auto value = (prediction & -(std::int64_t{1} << quant)) + residual;
         if (value < -8388608 || value > 8388607) throw Failure{"prediction_out_of_range"};
-        // Initial unfiltered block samples also seed the next block's FIR.
-        std::copy_backward(history.begin(), history.end() - 1, history.end());
-        return history[0] = static_cast<Sample>(value);
+        // Even unfiltered blocks seed later taps. Feedback includes the
+        // quantization error, so it can differ from the coded residual.
+        fir.push(static_cast<Sample>(value));
+        iir.push(static_cast<Sample>(value - prediction));
+        return static_cast<Sample>(value);
     }
 };
 
 struct Matrix {
-    unsigned target{}, precision{}, bypass{};
+    unsigned target{}, precision{}, bypass{}, dither_scale{};
     Row coefficients{};
     unsigned mask{}, width{}, delta_bits{}, delta_precision{};
     Row delta{};
@@ -75,6 +101,7 @@ struct Matrix {
 
 struct Substream {
     TruehdRestart restart;
+    detail::TruehdDither dither;
     unsigned flags{255}, length{8};
     std::array<unsigned, max_channels> quant{}, shift{};
     std::array<Channel, max_channels> channel{};
@@ -99,7 +126,7 @@ struct Substream {
                     // (-1 through +6) and all four delta precisions.
                     m.precision = 7 + fraction - shift_code;
                     m.bypass = s.read(2);
-                    if (s.read(4)) throw Failure{"unsupported_noise_matrix"};
+                    m.dither_scale = s.read(4);
                     if (m.target > restart.last_matrix_channel) throw Failure{"invalid_matrix"};
                     m.mask = s.read(restart.last_matrix_channel + 1);
                 }
@@ -122,7 +149,9 @@ struct Substream {
                 auto& m = matrices[i];
                 m.delta_bits = s.read(4);
                 m.delta_precision = s.read(2);
-                if (m.delta_bits && m.precision + m.delta_precision > 21)
+                // Six internal guard bits plus up to 18 fractional bits
+                // verified for the signalled coefficient increment.
+                if (m.delta_bits && m.precision + m.delta_precision > 6 + 18)
                     throw Failure{"unsupported_interpolation_precision"};
             }
         }
@@ -136,7 +165,11 @@ struct Substream {
         }
     }
 
-    void read_matrices(Syntax& s, bool final) {
+    unsigned matrix_inputs() const {
+        return restart.last_matrix_channel + 1 + (restart.sync_word == 0x31ea ? 2 : 0);
+    }
+
+    void read_matrices(Syntax& s) {
         matrix_count = s.read(4);
         if (matrix_count > 8) throw Failure{"unsupported_matrix_count"};
         for (unsigned i = 0; i < matrix_count; ++i) {
@@ -146,29 +179,20 @@ struct Substream {
             m.bypass = s.read(1);
             if (m.target > restart.last_matrix_channel || m.precision > 14)
                 throw Failure{"invalid_matrix"};
-            for (unsigned j = 0; j <= restart.last_matrix_channel; ++j)
+            for (unsigned j = 0; j < matrix_inputs(); ++j)
                 m.coefficients[j] = s.read(1) ? s.signed_field(m.precision + 2) : 0;
-            // Lower presentations still consume coefficients and bypass bits,
-            // but their noise never enters the selected output matrix.
-            bool noise = false;
-            if (restart.sync_word == 0x31ea) {
-                for (unsigned k = 0; k < 2; ++k)
-                    if (s.read(1) && s.read(m.precision + 2)) noise = true;
-            } else {
-                noise = s.read(4) != 0;
-            }
-            if (final && noise) throw Failure{"unsupported_noise_matrix"};
+            if (restart.sync_word == 0x31eb) m.dither_scale = s.read(4);
         }
     }
 
-    void parameters(Syntax& s, bool final, unsigned frame) {
+    void parameters(Syntax& s, unsigned frame) {
         // Bit zero gates the next presence mask itself. The other seven bits
         // run from block size (MSB) down to the per-channel entropy offset.
         const auto update = [&](unsigned bit) { return (flags & bit) && s.read(1); };
         if (update(0x01)) flags = s.read(8);
         if (update(0x80)) length = s.read(9);
         if (update(0x40)) {
-            if (restart.sync_word != 0x31ec) read_matrices(s, final);
+            if (restart.sync_word != 0x31ec) read_matrices(s);
             else if (!frame) fourth_matrix(s);
             else throw Failure{"unsupported_mid_unit_matrix"};
         }
@@ -184,8 +208,11 @@ struct Substream {
         for (unsigned i = restart.first_channel; i <= restart.last_channel; ++i) {
             if (!s.read(1)) continue;
             auto& ch = channel[i];
-            if (update(0x08)) ch.filter(s);
-            if (update(0x04) && s.read(4)) throw Failure{"unsupported_iir"};
+            if (update(0x08)) ch.fir.read(s);
+            if (update(0x04)) ch.iir.read(s);
+            if (ch.fir.order + ch.iir.order > 8) throw Failure{"invalid_filter_order"};
+            if (ch.fir.order && ch.iir.order && ch.fir.shift != ch.iir.shift)
+                throw Failure{"inconsistent_filter_precision"};
             if (update(0x02)) ch.offset = s.signed_field(15);
             ch.book = s.read(2);
             ch.lsbs = s.read(5);
@@ -202,22 +229,28 @@ struct Substream {
         // Lower presentations contribute unmatrixed samples. Only the selected
         // presentation applies its ordered, in-place matrix operations.
         if (!final) return;
+        if (restart.sync_word == 0x31ea) {
+            const auto pair = dither.columns(restart.dither_shift);
+            std::copy(pair.begin(), pair.end(), row.begin() + restart.last_matrix_channel + 1);
+        }
         for (unsigned i = 0; i < matrix_count; ++i) {
             const auto& m = matrices[i];
             std::int64_t acc = 0;
             std::int64_t delta = 0;
-            for (unsigned j = 0; j <= restart.last_matrix_channel; ++j) {
+            for (unsigned j = 0; j < matrix_inputs(); ++j) {
                 acc += std::int64_t{row[j]} * m.coefficients[j];
                 if (interpolating) delta += std::int64_t{row[j]} * m.delta[j];
             }
             auto mixed = acc >> m.precision;
-            if (interpolating) {
+            if (interpolating || m.dither_scale) {
                 // Round the delta dot product down before the Q15 time step.
-                // Split off the integer part before aligning the fraction to Q15.
+                // All additions have Q15 precision. The remaining low bits
+                // of the positive fraction cannot carry into the final floor.
                 // |delta| <= 16 * 2^23 * 2^21; tick <= 39 * 819 < 2^15.
                 const auto fraction = acc & ((std::int64_t{1} << m.precision) - 1);
                 const auto tick = 819 * frame;
-                mixed += (((fraction << 15) >> m.precision) + (delta >> m.precision) * tick) >> 15;
+                const auto noise = dither.q15(matrix_count - i, frame, m.dither_scale);
+                mixed += (((fraction << 15) >> m.precision) + noise + (delta >> m.precision) * tick) >> 15;
             }
             const auto step = std::int64_t{1} << quant[m.target];
             const auto value = (mixed & -step) + bypass[i];
@@ -236,14 +269,15 @@ struct Substream {
     std::optional<unsigned> decode(std::span<const std::uint8_t> data, bool major, bool final, Samples& samples) {
         Syntax s{BitReader(data)};
         if (major && !s.bits.skip(restart.block_header_bit)) throw Failure{"short_restart"};
+        if (final && restart.sync_word != 0x31ea) dither.fill_pool();
         unsigned frames = 0;
         const unsigned limit = restart.sync_word == 0x31ea ? 4 : 2; // §4.6.1
         for (unsigned block = 0;; ++block) {
             if (block >= limit) throw Failure{"too_many_blocks"};
-            if (major && !block) parameters(s, final, frames);
+            if (major && !block) parameters(s, frames);
             else if (s.read(1)) {
                 if (s.read(1)) throw Failure{"unexpected_restart"};
-                parameters(s, final, frames);
+                parameters(s, frames);
             }
             if (length < 8 || length > samples.size() - frames) throw Failure{"bad_block_size"};
             for (unsigned i = 0; i < length; ++i, ++frames) read_row(s, samples[frames], final, frames);
@@ -393,6 +427,7 @@ struct TruehdDecoder::State {
             }
             streams[i] = {};
             streams[i].restart = r;
+            streams[i].dither.reset(r.dither_seed);
             covered = end;
         }
         if (covered != channels) throw Failure{"incomplete_presentation"};

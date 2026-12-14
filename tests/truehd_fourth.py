@@ -14,7 +14,7 @@ import tempfile
 import unittest
 
 from truehd_eight import bits, encoded_parts, pack, pcm, surround
-from truehd_matrix import segment
+from truehd_matrix import predictor, segment
 from truehd_probe import BED, DYNAMIC, MIXED, checked, major, object_payload, polynomial_mod, unit, word
 
 
@@ -29,10 +29,19 @@ def header(meaning, extension, evolution=True):
     return data + word(polynomial_mod(int.from_bytes(data, 'big'), 0x1002d))
 
 
-def evolution(payload, offset=7, *, repeat=1, size=None, primary=True, padding=b'', duration=None):
+def evolution(payload, offset=7, *, repeat=1, size=None, primary=True, padding=b'', duration=None,
+              frame_aligned=None):
     config = '0' if offset is None else f'1{offset:011b}0'
     config += '0' if duration is None else f'1{duration:011b}0'
-    element = '01011' + config + '001' + f'{len(payload):08b}0' + bits(payload)
+    config += '00'  # No group ID or codec data.
+    if frame_aligned is None:
+        config += '1'  # discard_unknown
+    else:
+        if offset is not None:
+            raise ValueError('frame_aligned requires an omitted offset')
+        # With alignment, two duplicate flags, priority and processing permissions follow.
+        config += '01' + '0' * 9 if frame_aligned else '00'
+    element = '01011' + config + f'{len(payload):08b}0' + bits(payload)
     body = '00000' + element * repeat + '00000' + ('0100' + '0' * 8 if primary else '0000')
     encoded = pack(body)[:(len(body) + 7) // 8]
     data = word(len(encoded) if size is None else size) + encoded[:size] + padding
@@ -41,18 +50,19 @@ def evolution(payload, offset=7, *, repeat=1, size=None, primary=True, padding=b
     return checked(word((len(data) + 1) // 2)) + data + bytes([reduce(xor, data, 0xa9)])
 
 
-def matrix(rows, delta=None, precision=0):
-    # Three-column rows. The mask uses bit 0 for the first input.
+def matrix(rows, delta=None, precision=0, *, scales=(), channels=3, delta_bits=3):
+    # The mask uses bit 0 for the first input.
     config = '11' + f'{len(rows)-1:04b}'
     values = ''
-    for target, frac, shift, bypass, coeff in rows:
+    for i, (target, frac, shift, bypass, coeff) in enumerate(rows):
         mask = sum(1 << j for j in coeff)
-        config += f'{target:04b}{frac:04b}{shift+1:03b}{bypass:02b}0000{mask:03b}'
+        scale = scales[i] if scales else 0
+        config += f'{target:04b}{frac:04b}{shift+1:03b}{bypass:02b}{scale:04b}{mask:0{channels}b}'
         values += ''.join(f'{coeff[j] % (4 << frac):0{frac+2}b}' for j in sorted(coeff))
     if delta is None:
         return config + values + '0'
-    changes = ''.join(f'{d % 16:04b}' for d in delta)
-    return config + values + '111' + ('0011' + f'{precision:02b}') * len(rows) + changes
+    changes = ''.join(f'{d % (2 << delta_bits):0{delta_bits+1}b}' for d in delta)
+    return config + values + '111' + f'{delta_bits:04b}{precision:02b}' * len(rows) + changes
 
 
 def fourth(meaning=DYNAMIC, extension=3, *, time=0, check=0, values=None, controls=None,
@@ -248,6 +258,47 @@ class FourthTests(unittest.TestCase):
                       bypass=[f'{n:03b}' for n in range(8)])
         self.decode(data, pcm([(-11, 22, -12 + n % 8) for n in range(40)]))
 
+    def test_joint_prediction(self):
+        # Six FIR taps and two IIR taps share a denominator of eight. The
+        # explicit seeds (-28, 32) give prediction 38 at sample 8. Quantizing
+        # down to 36 then adding 12 feeds back error 10.
+        fir = predictor([4, -1, 3, -3, 1, 2], scale=5)
+        iir = predictor([-5, 3], scale=5, state=[-7, 8], state_scale=2)
+        values = (3, 22, 33)
+        controls = matrix([(0, 0, 0, 0, {0: 1, 1: -1})])
+        data = fourth(THREE, 0, values=values, controls=controls, steps=(2, 0, 0),
+                      lengths=(8, 32), filters={(1, 0): (fir, iir)})
+        data += minor(1, values, resize=True)
+        # The matrix reads reconstructed samples but does not feed either history.
+        samples = [12] * 8 + [48, 20, 16, 32, 16, 20, 36, 24, 24, 32, 24, 24] + [32, 28, 28] * 20
+        self.decode(data, pcm(((x - 22) // 4 * 4, 22, 33) for x in samples))
+
+    def test_dependent_predictor_updates(self):
+        # Both columns start with first-order prediction. In the next AU
+        # column 8 keeps only its FIR, and column 9 gets a new IIR seed.
+        data = fourth(lengths=(8, 32), filters={
+            (1, 8): (predictor([256]), predictor([-128])),
+            (1, 9): ('0', predictor([128])),
+        })
+        lower = [plain_block(range(a, b)) for a, b in ((1, 3), (3, 7), (7, 9))]
+        upper = segment(8, (9, 10, 11, 12), sync=0x31ec, time=None, filters={
+            (0, 8): ('0', predictor([])),
+            (0, 9): ('0', predictor([-256], state=[-50])),
+        })
+        data += unit(b'', lower + [upper], input_timing=0)
+        a = [9] * 8 + [9 + 4*i for i in range(1, 33)] + [137 + 9*i for i in range(1, 41)]
+        b = [10] * 8 + [15] * 32 + [60] + [0] * 39
+        self.decode(data, pcm((*range(1, 9), x, y, 11, 12) for x, y in zip(a, b)))
+
+    def test_invalid_predictors(self):
+        for fir, iir, error in [
+                ('0', predictor([1] * 5), 'unsupported_iir_order'),
+                (predictor([1] * 6), predictor([2] * 3), 'invalid_filter_order'),
+                (predictor([1]), predictor([2], precision=9), 'inconsistent_filter_precision'),
+                (predictor([1], state=[1]), '0', 'unsupported_filter_state')]:
+            with self.subTest(error=error):
+                self.decode(fourth(THREE, 0, filters={(0, 2): (fir, iir)}), error=error)
+
     def test_interpolation_history(self):
         controls = matrix([(2, 2, 0, 0, {0: 0})], [1])
         values = (64, 22, 33)
@@ -333,7 +384,7 @@ class FourthTests(unittest.TestCase):
     def test_unsupported_matrix(self):
         self.decode(fourth(THREE, 0, controls='10'), error='missing_matrix_config')
         self.decode(fourth(THREE, 0, controls=matrix([(3, 2, 0, 0, {0: 1})])), error='invalid_matrix')
-        self.decode(fourth(THREE, 0, controls=matrix([(2, 15, -1, 0, {0: 1})], [1])),
+        self.decode(fourth(THREE, 0, controls=matrix([(2, 15, -1, 0, {0: 1})], [1], precision=3)),
                     error='unsupported_interpolation_precision')
 
     def test_misdeclared_prefix(self):

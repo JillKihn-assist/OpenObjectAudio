@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from truehd_matrix import segment
+from truehd_matrix import predictor, segment
 from truehd_probe import DYNAMIC, major, polynomial_mod, restart, unit, word
 
 
@@ -184,6 +184,22 @@ class EightChannelTests(unittest.TestCase):
                 data = surround(mask, lengths=(8, 32))
                 self.compare(data, pcm([(10, 20, 30, 40, 70, 80, 50, 60)] * 40))
 
+    def test_predictor_history_in_three_substreams(self):
+        # A dormant IIR carries the preceding error. An explicit zero-width
+        # state clears it, and signed seeds replace it newest first.
+        low = segment(0, (10, 20), lengths=(8, 8, 8, 16),
+                      filters={(1, 0): (predictor([256]), predictor([-128]))})
+        middle = segment(2, (30, 40, 50, 60), sync=0x31eb, lengths=(8, 32),
+                         filters={(1, 2): ('0', predictor([256], state=[0], state_bits=0))})
+        high = segment(6, (70, 80), sync=0x31eb, lengths=(8, 32),
+                       filters={(1, 6): ('0', predictor([1, -2, 3, -4], scale=5,
+                                                        state=[12, -7, 4, 6], state_scale=1))})
+        data = unit(header(), [low, middle, high], input_timing=65496)
+        # 70 + floor((e1 - 2*e2 + 3*e3 - 4*e4) / 8), with each new error 70.
+        rear = [70] * 8 + [73, 63, 77, 75] + [52] * 28
+        self.compare(data, pcm((10 + 5 * max(i-7, 0), 20, 30 if i < 9 else 60, 40,
+                                rear[i], 80, 50, 60) for i in range(40)))
+
     def test_matrix_order_and_bypass(self):
         data = surround(matrices=[(6, 1, 1, {0: -1, 6: 2}), (1, 0, 1, {2: -1, 6: 1})],
                         bypass=('01', '10'))
@@ -192,13 +208,22 @@ class EightChannelTests(unittest.TestCase):
                                 (10, 36, 30, 40, 66, 80, 50, 60)] * 20))
 
     def test_noise_belongs_to_selected_matrix(self):
-        low = segment(0, (10, 20), matrices=[(0, 1, 1, {0: 2, 2: 1})], bypass=('1', '0'))
+        low = segment(0, (10, 20), matrices=[(0, 1, 1, {0: 2, 2: 1})], bypass=('1', '0'),
+                      seed=0x123456, dither_shift=1)
         middle = segment(2, (30, 40, 50, 60), sync=0x31eb, matrices=[(4, 0, 0, {4: 1})], noise=8)
         high = segment(6, (70, 80), sync=0x31eb)
         data = unit(header(), [low, middle, high], input_timing=65496)
         self.compare(data, pcm([(10, 20, 30, 40, 70, 80, 50, 60)] * 40))
-        self.compare(data, None, 0, error='unsupported_noise_matrix')
-        self.compare(data, None, 1, error='unsupported_noise_matrix')
+        expected = []
+        for t in range(40):
+            state = polynomial_mod(0x123456 << (16*t), 0x800021)
+            noise = int.from_bytes(bytes([state >> 15]), 'big', signed=True)
+            expected.append((10 + noise + (1 - t % 2), 20))
+        self.compare(data, pcm(expected), 0)
+        # Seed zero selects level 30 on every frame. Scale 8 adds 60.
+        self.compare(data, pcm([(10, 20, 30, 40, 110, 60)] * 40), 1)
+        self.compare(surround(matrices=[(6, 0, 0, {6: 1})], noise=8),
+                     pcm([(10, 20, 30, 40, 130, 80, 50, 60)] * 40))
 
     def test_height_is_not_rear(self):
         for top_side in (False, True):
@@ -239,8 +264,6 @@ class EightChannelTests(unittest.TestCase):
 
     def test_bad_ranges_and_unsupported_tools(self):
         self.compare(surround(lengths=(8, 8, 24)), None, error='too_many_blocks')
-        self.compare(surround(matrices=[(6, 0, 0, {6: 1})], noise=8), None,
-                     error='unsupported_noise_matrix')
         # Eight columns in total, but only five backing a declared six-channel prefix.
         data = unit(header(), [segment(0, (1, 2)), segment(2, (3, 4, 5)),
                                segment(5, (6, 7, 8), sync=0x31eb)])

@@ -9,18 +9,35 @@ from pathlib import Path
 from truehd_probe import four, major, polynomial_mod, unit, word
 
 
+def predictor(coefficients, *, precision=8, scale=0, state=None, state_bits=9, state_scale=0):
+    """One filter update with ten-bit signed coefficients."""
+    bits = '1' + f'{len(coefficients):04b}'
+    if not coefficients:
+        return bits
+    bits += f'{precision:04b}01010{scale:03b}' + ''.join(f'{v % 1024:010b}' for v in coefficients)
+    if state is None:
+        return bits + '0'
+    bits += f'1{state_bits:04b}{state_scale:04b}'
+    if state_bits:
+        bits += ''.join(f'{v % (1 << state_bits):0{state_bits}b}' for v in state)
+    return bits
+
+
 def segment(first, residuals, *, steps=(), shifts=(), assignment=(), matrices=(), bypass=('',),
-            sync=0x31ea, time=0, check=0, noise=0, lengths=(40,)):
+            sync=0x31ea, time=0, check=0, noise=0, lengths=(40,), filters=None, seed=0, dither_shift=0):
     channels = first + len(residuals)
     steps = steps or (0,) * channels
     shifts = shifts or (0,) * channels
     assignment = assignment or range(channels)
 
-    fields = f'{sync:014b}{time:016b}{first:04b}' + f'{channels-1:04b}' * 2
-    fields += '0' * 27 + f'{max(shifts):04b}{8+max(steps[first:]):05b}' + '11000' * 2
-    fields += f'0{check:08b}' + '0' * 16 + ''.join(f'{dest:06b}' for dest in assignment)
-    crc = polynomial_mod(int(fields, 2), 0x11d)
-    bits = '11' + fields + f'{crc:08b}' + '01' + f'{lengths[0]:09b}'
+    bits = '10'  # Parameter update without a restart header.
+    if time is not None:
+        fields = f'{sync:014b}{time:016b}{first:04b}' + f'{channels-1:04b}' * 2
+        fields += f'{dither_shift:04b}{seed:023b}{max(shifts):04b}{8+max(steps[first:]):05b}' + '11000' * 2
+        fields += f'0{check:08b}' + '0' * 16 + ''.join(f'{dest:06b}' for dest in assignment)
+        crc = polynomial_mod(int(fields, 2), 0x11d)
+        bits = '11' + fields + f'{crc:08b}'
+    bits += '01' + f'{lengths[0]:09b}'
     bits += '1' + f'{len(matrices):04b}' if matrices else '0'
     for target, fraction, has_bypass, numerators in matrices:
         bits += f'{target:04b}{fraction:04b}{has_bypass:01b}'
@@ -36,13 +53,18 @@ def segment(first, residuals, *, steps=(), shifts=(), assignment=(), matrices=()
     bits += '1' + ''.join(f'{n:04b}' for n in shifts)
     bits += '1' + ''.join(f'{n:04b}' for n in steps)
 
-    # Book 0, no filter or offset. Eight raw bits per coded channel.
-    bits += ''.join('100000' + f'{8+step:05b}' for step in steps[first:])
+    # Book 0, no offset. Eight raw bits per coded channel.
+    filters = filters or {}
     samples = ''.join(f'{x+128:08b}' for x in residuals)
     for block, length in enumerate(lengths):
         if block:
-            # Non-restart header, update only the block size.
-            bits += '01001' + f'{length:09b}' + '000' + '0' * len(residuals)
+            bits += '01001' + f'{length:09b}' + '000'
+        for column in range(first, channels):
+            if block and (block, column) not in filters:
+                bits += '0'
+                continue
+            fir, iir = filters.get((block, column), ('0', '0'))
+            bits += '1' + fir + iir + '000' + f'{8+steps[column]:05b}'
         bits += ''.join(bypass[i % len(bypass)] + samples for i in range(length))
     bits += '1'
     bits += '0' * (-len(bits) % 16)
@@ -71,10 +93,9 @@ class TruehdMatrixTests(unittest.TestCase):
         self.reject(unit(conflict, [stereo, surround]), 'inconsistent_layout')
         duplicate = segment(2, (0, 0, 0, 0), assignment=(0, 1, 2, 3, 5, 5))
         self.reject(unit(header, [stereo, duplicate]), 'channel_assignment')
-        for row, reason in [((6, 0, 0, {0: 1}), 'invalid_matrix'),
-                            ((1, 0, 0, {6: 1}), 'unsupported_noise_matrix')]:
-            bad = segment(2, (0, 0, 0, 0), matrices=[row])
-            self.reject(unit(header, [stereo, bad]), reason)
+        # Noise columns are valid inputs but cannot be a matrix target.
+        bad = segment(2, (0, 0, 0, 0), matrices=[(6, 0, 0, {0: 1})])
+        self.reject(unit(header, [stereo, bad]), 'invalid_matrix')
         self.reject(four(), 'unsupported_presentation')
         self.reject(unit(major('', 0x3c, 0, 2, 1), [stereo, surround]), 'requires_48khz')
 

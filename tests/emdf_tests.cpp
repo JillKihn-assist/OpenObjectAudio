@@ -299,6 +299,75 @@ void check_failure(const BitWriter& stream, std::size_t start, std::size_t count
     CHECK(parsed.consumed_bits == 0 && parsed.next_bit == start && parsed.container.payloads.empty());
 }
 
+void evolution_offset_tests() {
+    BitWriter body;
+    body.put(0, 5); // Version and key.
+    body.put(11, 5);
+    body.put(1, 1);
+    body.put(2047, 11);
+    body.put(0, 1); // End of the Evolution offset.
+    body.put(1, 4); // No duration, group or codec data. Discard unknown.
+    body.variable(0, 8);
+    finish_body(body, 1, 0);
+    const auto last = ooa::parse_truehd_evolution(body.bytes);
+    CHECK(last.error == EmdfError::none && last.container.payloads.size() == 1);
+    CHECK(last.container.payloads.front().config.sample_offset == 2047);
+
+    // The same bit is reserved in EMDF and a continuation in Evolution.
+    body.bytes[2] |= 0x02;
+    const auto continued = ooa::parse_truehd_evolution(body.bytes);
+    CHECK(continued.error == EmdfError::field_overflow && continued.error_bit == 23);
+    const auto stream = make_container(body);
+    const auto emdf = ooa::parse_emdf(stream.bytes, 0, stream.size);
+    CHECK(emdf.error == EmdfError::none && emdf.container.payloads.size() == 1);
+    CHECK(emdf.container.payloads.front().config.reserved_after_sample_offset);
+}
+
+void evolution_padding_tests() {
+    for (bool grouped : {false, true}) {
+        BitWriter body;
+        body.put(0, 5); // Version and key.
+        body.put(11, 5);
+        body.put(0, 2); // No offset or duration.
+        body.put(grouped, 1);
+        if (grouped)
+            body.variable(4, 2);
+        body.put(0, 1); // No codec data.
+        body.put(!grouped, 1); // Discard unknown.
+        if (grouped)
+            body.put(0, 1); // Not frame aligned.
+        body.variable(2, 8);
+        body.put(0x1780, 16);
+        finish_body(body, 1, 0);
+
+        // The 57- and 64-bit bodies both need eight bytes, or nine when
+        // the declared length extends to the byte before EXTRA_DATA parity.
+        const auto compact = ooa::parse_truehd_evolution(body.bytes);
+        CHECK(compact.error == EmdfError::none);
+        CHECK(compact.container.padding_bits == (grouped ? 0 : 7));
+        body.put(0, static_cast<unsigned>(72 - body.size));
+        const auto aligned = ooa::parse_truehd_evolution(body.bytes);
+        CHECK(aligned.error == EmdfError::none && aligned.consumed_bits == 72);
+        CHECK(aligned.container.padding_bits == (grouped ? 8 : 15));
+        CHECK(aligned.container.payloads.size() == 1);
+        CHECK(aligned.container.payloads[0].data.bit_count == 16);
+        check_protection(aligned.container.protection.primary, 1);
+        const auto emdf = make_container(body);
+        check_failure(emdf, 0, emdf.size, EmdfError::invalid_padding);
+
+        for (auto bit = body.size - aligned.container.padding_bits; bit < body.size; ++bit) {
+            auto bad = body.bytes;
+            bad[bit / 8] |= static_cast<std::uint8_t>(0x80U >> (bit % 8));
+            CHECK(ooa::parse_truehd_evolution(bad).error == EmdfError::invalid_padding);
+        }
+        body.put(0, 16);
+        CHECK(ooa::parse_truehd_evolution(body.bytes).error == EmdfError::invalid_padding);
+    }
+    auto odd = minimal_body();
+    odd.bytes.push_back(0); // An extra byte after a body already ending just before parity.
+    CHECK(ooa::parse_truehd_evolution(odd.bytes).error == EmdfError::invalid_padding);
+}
+
 void boundary_tests() {
     const auto body = detailed_body();
     BitWriter stream;
@@ -419,6 +488,8 @@ int main() {
         bit_range_tests();
         container_tests();
         protection_tests();
+        evolution_offset_tests();
+        evolution_padding_tests();
         boundary_tests();
         variable_bits_tests();
         std::cout << "EMDF tests passed\n";

@@ -24,6 +24,7 @@ struct TruehdPresentations {
 struct TruehdRestart {
     unsigned sync_word{};
     unsigned first_channel{}, last_channel{}, last_matrix_channel{};
+    unsigned dither_shift{}, dither_seed{};
     bool error_protect{};
     unsigned previous_check{};
     std::array<unsigned, 16> assignment{};

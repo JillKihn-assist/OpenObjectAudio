@@ -32,11 +32,12 @@ public:
                 return false;
             if (payload.id == 0)
                 break;
-            if (!read_config(payload.config) || !read_payload(payload.data))
+            if (!read_config(payload.config, evolution) || !read_payload(payload.data))
                 return false;
             container.payloads.push_back(payload);
         }
-        return read_protection(container.protection, evolution) && read_padding(container.padding_bits);
+        return read_protection(container.protection, evolution) &&
+               read_padding(container.padding_bits, evolution);
     }
 
     EmdfError error() const noexcept { return error_; }
@@ -119,11 +120,15 @@ private:
         return true;
     }
 
-    bool read_config(EmdfPayloadConfig& config) noexcept {
+    bool read_config(EmdfPayloadConfig& config, bool evolution) noexcept {
         if (!read_optional(11, config.sample_offset))
             return false;
         if (config.sample_offset && !read(1, config.reserved_after_sample_offset))
             return false;
+        // Evolution uses this bit to continue beyond the supported 11-bit
+        // offset. EMDF reserves it and retains its value for inspection.
+        if (evolution && config.reserved_after_sample_offset)
+            return fail(EmdfError::field_overflow);
         if (!read_optional_variable(11, config.duration, 2) ||
             !read_optional_variable(2, config.group_id) ||
             !read_optional(8, config.codec_data) ||
@@ -177,12 +182,16 @@ private:
                read_range(protection_bits[protection.secondary_code], protection.secondary);
     }
 
-    bool read_padding(std::uint8_t& count) noexcept {
+    bool read_padding(std::uint8_t& count, bool evolution) noexcept {
+        // TrueHD may count the pad up to EXTRA_DATA parity in the body.
+        // The 16-bit Evolution header + body + 8-bit parity fill whole words
+        // only when the declared body has an odd number of bytes.
+        const bool word_aligned = evolution && bytes_.size() % 2 == 1;
         const auto remaining = bits_.remaining_bits();
-        if (remaining >= 8)
+        if (remaining >= (word_aligned ? 16U : 8U))
             return fail(EmdfError::invalid_padding);
 
-        std::uint8_t value{};
+        std::uint16_t value{};
         if (!read(static_cast<unsigned>(remaining), value))
             return false;
         if (value != 0)
