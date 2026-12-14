@@ -123,6 +123,8 @@ reset后同一流须与新建session结果一致，同时验证全部解码选�
 
 每个测试构建都以重放入口编译这些目标，CTest 用 `ooa.fuzz.seeds` 从仓库自带样本和测试夹具生成种子，再把种子与 `tests/fuzz/regressions/` 中保存的最小复现各运行一次，因而现有各平台工作流和 sanitizer 构建都会重放它们。覆盖引导的运行使用 Clang、libFuzzer 与 ASan/UBSan，由[手动触发的工作流](../.github/workflows/fuzz.yml)在 GitHub 托管的一次性 runner 上按每个目标的限定时间执行；语料保存在 Actions 缓存中，崩溃输入经最小化后以 base64 写入日志，修复时连同修复一起加入回归目录。
 
+2026-12-13 在 fork 上运行（[49125592246](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49125592246)，Ubuntu 24.04 x64，目标代码与 `tests/fuzz` 当前内容相同），8 个目标各 300 秒，没有失败，CTest 重放 10/10。各目标的执行次数：`access_unit` 3,064,862，`emdf` 7,259,734，`oamd` 1,555,970，`joc` 750,227，`iamf_obu` 6,802,750，`iamf_mp4` 101,264，`adm_bw64` 1,830,119，`adm_axml` 1,682,596。此前的第一次运行在 `access_unit` 目标中找到一个由块数不同的同步帧组构成的访问单元：解析器按设计接受它，是目标的检查写错，检查改为各组块数之和为 6，输入保存为 `tests/fuzz/regressions/access_unit/mixed-block-groups.bin`。这次运行没有发现解析器缺陷。运行是手动触发的限时运行，没有持续调度。
+
 ## 持续流与安装平台记录
 
 [`ooa.stream_lifetime`](../tests/STREAM_LIFETIME.md)以自写 48 kHz、cfg0、双顶后床素材验证连续 JOC 序号回绕、四种真实输出布局、完整排空后的 decoder/renderer reset，以及会话销毁后仍由宿主持有的帧。默认 CTest 每周期 32 个 AU；显式参数可扩展同一流程。[`ooa.adm_lifetime`](../tests/STREAM_LIFETIME.md#admbw64)以内存中生成的 BW64 验证 ADM 读取器与场景渲染器的反复 seek、读取失败后的恢复、节目切换和持有帧；[`ooa.iamf_lifetime`](../tests/STREAM_LIFETIME.md#iamf)以生成的 LPCM 码流验证 IAMF 读取器与 OAR 渲染器的 reset、损坏 OBU 后的恢复、呈现切换和持有帧。两项均逐样本对照重读结果，显式参数可扩展为长测。
