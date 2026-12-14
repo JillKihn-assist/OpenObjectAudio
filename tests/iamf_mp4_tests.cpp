@@ -14,6 +14,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 using namespace ooa;
 using iamf_fixture::Bytes;
@@ -398,6 +399,23 @@ void refusals() {
     auto none = parse(mp4::write(s, {.leading_track = true, .iacb_versions = {}}));
     expect(none, IamfMp4Status::no_iamf_track, "no IAMF track");
     CHECK(!none.iamf_entry_seen && none.track_count == 1);
+
+    // A fragment's track ID must identify a single track, including when
+    // a leading mp4a track shares the movie with IAMF (§8.3.2).
+    auto duplicate = mp4::write(s, {.fragmented = true, .leading_track = true});
+    const auto tkhd = std::ranges::search(duplicate, std::string_view("tkhd"));
+    CHECK(!tkhd.empty());
+    tkhd.end()[15] = 2; // Version 0: version/flags, two dates, then the 32-bit track ID.
+    const auto ambiguous = parse(duplicate);
+    CHECK(ambiguous.status == IamfMp4Status::invalid_data && ambiguous.tracks.empty());
+
+    // The duration-is-empty flag excludes runs in this fragment (§8.8.8.1).
+    auto empty = mp4::write(s, {.fragmented = true});
+    const auto tfhd = std::ranges::search(empty, std::string_view("tfhd"));
+    CHECK(!tfhd.empty());
+    tfhd.end()[1] |= 1; // Set 0x010000 while preserving default-base-is-moof.
+    const auto conflicting = parse(empty);
+    CHECK(conflicting.status == IamfMp4Status::invalid_data && conflicting.tracks.empty());
 
     const auto file = mp4::write(s);
     auto cut = Bytes(file.begin(), file.end() - 40);
