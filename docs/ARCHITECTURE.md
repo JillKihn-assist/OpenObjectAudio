@@ -219,7 +219,7 @@ decoder session 是宿主工作线程上的同步状态机。单 session 串行�
 
 SceneFrame 完成后不可变，可跨线程只读分享。公共 retain/release 允许延后释放；最后一个引用的销毁可能回收内存，交由工作线程处理。render 回调期间由宿主预先持有帧引用。
 
-首版renderer同样在工作线程串行执行create/process/drain/reset/destroy。后续实时设计按真实后端需要拆分准备与执行：工作线程完成布局、容量和增益计划，实时DSP使用预分配状态。独立prepare/render-plan入口随实际消费者加入。实时能力针对具体实现、配置和最大容量发布，要求分配/锁/I/O/回调审计及时间测量证据。
+首版renderer同样在工作线程串行执行create/process/drain/reset/destroy。实时设计按真实后端需要拆分准备与执行：工作线程完成布局、容量和增益计划，实时DSP使用预分配状态。OAMD 原生渲染器已拆分为工作线程的 `prepare` 与可在回调中运行的 `OamdRenderPlan::execute`，见[准备与执行](rendering-oamd.md#准备与执行)；其他渲染器的审计见[实时路径审计](rendering.md#实时路径审计)。实时能力针对具体实现、配置和最大容量发布，要求分配/锁/I/O/回调审计及目标机器上的时间测量证据。
 
 在实时证明完成前，渲染同样运行在工作线程，输出有界 PCM 队列。平均快于实时的离线吞吐只能支持该工作线程路线。宿主音频回调负责消费已经准备好的 PCM，并执行明确的 underrun 策略。
 
