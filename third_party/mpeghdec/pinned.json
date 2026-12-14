@@ -1,0 +1,69 @@
+{
+  "project": "mpeghdec",
+  "repository": "https://github.com/Fraunhofer-IIS/mpeghdec",
+  "specification": "ISO/IEC 23008-3 (MPEG-H 3D Audio), Baseline profile level 4 as declared by the project README",
+  "version": "r4.0.1",
+  "tag": "r4.0.1",
+  "commit": "4448b69738da2fa5f2f2f2b0ce29eea32509e046",
+  "git_url": "https://github.com/Fraunhofer-IIS/mpeghdec.git",
+  "archive_url": "git+https://github.com/Fraunhofer-IIS/mpeghdec.git#4448b69738da2fa5f2f2f2b0ce29eea32509e046",
+  "archive_command": "git -c core.autocrlf=false -c core.eol=lf archive --format=tar --prefix=mpeghdec-r4.0.1/ 4448b69738da2fa5f2f2f2b0ce29eea32509e046",
+  "archive_prefix": "mpeghdec-r4.0.1/",
+  "archive_paths": [],
+  "archive_sha256": "f87bbcc6c72e45b7c8428826affc20018edb26a21f6fdebc0cf9f62e5ca1c36b",
+  "archive_root": "mpeghdec-r4.0.1",
+  "modified": false,
+  "license": "LicenseRef-Fraunhofer-FDK-MPEG-H",
+  "license_name": "Software License for The Fraunhofer FDK MPEG-H Software",
+  "license_note": "Copyright licence only: redistribution in source or binary form must keep the complete licence text, binary recipients must be offered the complete source free of charge, no copyright licence fees may be charged, Fraunhofer's name may not endorse derived products, and modified versions must carry dated change notices and be called Third-Party Modified Version of the Fraunhofer FDK MPEG-H Software. No patent licence is granted, and section 3 allows use only for purposes authorised by appropriate patent licences (from the patent owners or Via LA).",
+  "license_files": [
+    "LICENSE.txt"
+  ],
+  "dependencies": {
+    "ilo": {
+      "project": "ilo",
+      "version": "r2.0.2",
+      "tag": "r2.0.2",
+      "commit": "b8cb3ebf73789fc67278ccb15dde20632f1c2e05",
+      "git_url": "https://github.com/Fraunhofer-IIS/ilo.git",
+      "archive_url": "git+https://github.com/Fraunhofer-IIS/ilo.git#b8cb3ebf73789fc67278ccb15dde20632f1c2e05",
+      "archive_command": "git -c core.autocrlf=false -c core.eol=lf archive --format=tar --prefix=ilo-r2.0.2/ b8cb3ebf73789fc67278ccb15dde20632f1c2e05",
+      "archive_prefix": "ilo-r2.0.2/",
+      "archive_paths": [],
+      "archive_sha256": "277a80a76ac5460e20756b898e81cd6680d91ec4b658bcf6e403be2a0bb01a29",
+      "archive_root": "ilo-r2.0.2",
+      "use": "utility library of mmtisobmff; mpeghdec's own CMake declares it at the same tag for its demo programs",
+      "license": "LicenseRef-Fraunhofer-FDK-MPEG-H",
+      "license_files": [
+        "LICENSE.txt"
+      ],
+      "license_sha256": {
+        "LICENSE.txt": "1855648f9ae592beb768f8951efae306a162d72d25ee88375c685932cbb4294d"
+      }
+    },
+    "mmtisobmff": {
+      "project": "mmtisobmff",
+      "version": "r1.0.4",
+      "tag": "r1.0.4",
+      "commit": "e2969132bef16ac68d0fd974ee2324d8e209a5bd",
+      "git_url": "https://github.com/Fraunhofer-IIS/mmtisobmff.git",
+      "archive_url": "git+https://github.com/Fraunhofer-IIS/mmtisobmff.git#e2969132bef16ac68d0fd974ee2324d8e209a5bd",
+      "archive_command": "git -c core.autocrlf=false -c core.eol=lf archive --format=tar --prefix=mmtisobmff-r1.0.4/ e2969132bef16ac68d0fd974ee2324d8e209a5bd",
+      "archive_prefix": "mmtisobmff-r1.0.4/",
+      "archive_paths": [],
+      "archive_sha256": "afd66d5eef9bf1a3930fea7d9c659c3d82c60064b41e61c700ab3149a39da5fa",
+      "archive_root": "mmtisobmff-r1.0.4",
+      "use": "ISOBMFF/MP4 reader for mhm1/mha1 tracks; mpeghdec's own CMake declares it at the same tag for its demo programs",
+      "license": "LicenseRef-Fraunhofer-FDK-MPEG-H",
+      "license_files": [
+        "LICENSE.txt"
+      ],
+      "license_sha256": {
+        "LICENSE.txt": "0d89fc0077e68c46021934a1714b10b45e82603bb3de1f1aaedc7ac24cfd85c5"
+      }
+    }
+  },
+  "license_sha256": {
+    "LICENSE.txt": "e1453531ecba4e64a36693eaee51d76378b4ced5a2e1feb0dc427692d0cd9d47"
+  }
+}

@@ -19,6 +19,8 @@ set(OOA_OAR_PREFIX "" CACHE PATH "Private liboar prefix built by third_party/oar
 set(OOA_IAMF_PREFIX "" CACHE PATH "Private libiamf prefix built by third_party/iamf")
 set(OOA_OPUS_REFERENCE_PREFIX "" CACHE PATH
     "FFmpeg Opus decoder built by tools/build_ffmpeg_backend.py --opus-reference, for the Opus tests")
+set(OOA_MPEGHDEC_PREFIX "" CACHE PATH
+    "Private mpeghdec prefix built by third_party/mpeghdec; enables the MPEG-H admission adapter and its tests")
 
 add_library(ooa STATIC
     src/bit_reader.cpp
@@ -343,6 +345,10 @@ if(TARGET ooa_adm_document)
 endif()
 if(TARGET ooa_adm_reader AND TARGET ooa_libear)
     include(cmake/OOAAdmSdk.cmake)
+endif()
+
+if(OOA_MPEGHDEC_PREFIX)
+    include(cmake/OOAMpegh.cmake)
 endif()
 
 include(cmake/OOAHost.cmake)

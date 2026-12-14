@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "assets": [
+    {
+      "id": "tri_fileset_17",
+      "path": "TRI_Fileset_17_514H_D1_D2_D3_O1_24bit2160p50.audio.mp4",
+      "source": "https://media.githubusercontent.com/media/Fraunhofer-IIS/mpegh-test-content/405e2ef0366e837ca8ebf5a20b4b9863861d9a96/TRI_Fileset_17_514H_D1_D2_D3_O1_24bit2160p50.audio.mp4",
+      "license": "CC-BY-NC-ND-4.0",
+      "terms": "Fraunhofer IIS mpegh-test-content at 405e2ef0366e837ca8ebf5a20b4b9863861d9a96, LICENSE.txt: Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International (attribution to Fraunhofer-Gesellschaft zur Foerderung der angewandten Forschung e.V.; non-commercial use; no modified copies). The repository does not carry the file and stores no audio decoded from it; CI fetches it at test time",
+      "redistribution": "permitted",
+      "size_bytes": 6733386,
+      "sha256": "7aa464235b1015d3fa77eb5d34b70da6d6b68c07a1cd475a7d3859ed1f46f2af",
+      "purposes": [
+        "mpegh-mhm1-input",
+        "target-layouts",
+        "interactivity",
+        "object-position-identity",
+        "random-access",
+        "damaged-input"
+      ],
+      "derivation": "MPEG-H Audio (mhm1) of a music mix: 5.1+4H bed, three mono commentaries D1-D3 in a switch group, one dynamic object O1, presets Default, Dialog+ and Venue; audio-only MP4 of the 2160p50 item, 60 s at 48 kHz"
+    },
+    {
+      "id": "cicp_02",
+      "path": "mpegh_cicp_02_baseline_32kbps.mp4",
+      "source": "https://media.githubusercontent.com/media/Fraunhofer-IIS/mpegh-test-content/405e2ef0366e837ca8ebf5a20b4b9863861d9a96/transport_layer_test_content/CICP_02/mp4/baseline/32kbps/mpegh_cicp_02_baseline_32kbps.mp4",
+      "license": "CC-BY-NC-ND-4.0",
+      "terms": "Fraunhofer IIS mpegh-test-content at 405e2ef0366e837ca8ebf5a20b4b9863861d9a96, LICENSE.txt: Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International (attribution to Fraunhofer-Gesellschaft zur Foerderung der angewandten Forschung e.V.; non-commercial use; no modified copies). The repository does not carry the file and stores no audio decoded from it; CI fetches it at test time",
+      "redistribution": "permitted",
+      "size_bytes": 6116,
+      "sha256": "fe4d214cc5b2f54c752c480d176794a84fbeec232ab0ad6846344c3a0d2c1887",
+      "purposes": [
+        "mpegh-mhm1-input",
+        "passthrough-identity"
+      ],
+      "derivation": "Baseline profile, 32 kbps per signal, CICP 2 reference layout, 29 access units (0.6 s at 48 kHz); plain MP4"
+    },
+    {
+      "id": "cicp_06",
+      "path": "mpegh_cicp_06_baseline_32kbps.mp4",
+      "source": "https://media.githubusercontent.com/media/Fraunhofer-IIS/mpegh-test-content/405e2ef0366e837ca8ebf5a20b4b9863861d9a96/transport_layer_test_content/CICP_06/mp4/baseline/32kbps/mpegh_cicp_06_baseline_32kbps.mp4",
+      "license": "CC-BY-NC-ND-4.0",
+      "terms": "Fraunhofer IIS mpegh-test-content at 405e2ef0366e837ca8ebf5a20b4b9863861d9a96, LICENSE.txt: Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International (attribution to Fraunhofer-Gesellschaft zur Foerderung der angewandten Forschung e.V.; non-commercial use; no modified copies). The repository does not carry the file and stores no audio decoded from it; CI fetches it at test time",
+      "redistribution": "permitted",
+      "size_bytes": 15656,
+      "sha256": "3000471e45f7f87add522db48667441d0d89aa3164e692c7d14e2a3594274172",
+      "purposes": [
+        "mpegh-mhm1-input",
+        "passthrough-identity"
+      ],
+      "derivation": "Baseline profile, 32 kbps per signal, CICP 6 reference layout, 29 access units (0.6 s at 48 kHz); plain MP4"
+    },
+    {
+      "id": "cicp_16",
+      "path": "mpegh_cicp_16_baseline_32kbps.mp4",
+      "source": "https://media.githubusercontent.com/media/Fraunhofer-IIS/mpegh-test-content/405e2ef0366e837ca8ebf5a20b4b9863861d9a96/transport_layer_test_content/CICP_16/mp4/baseline/32kbps/mpegh_cicp_16_baseline_32kbps.mp4",
+      "license": "CC-BY-NC-ND-4.0",
+      "terms": "Fraunhofer IIS mpegh-test-content at 405e2ef0366e837ca8ebf5a20b4b9863861d9a96, LICENSE.txt: Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International (attribution to Fraunhofer-Gesellschaft zur Foerderung der angewandten Forschung e.V.; non-commercial use; no modified copies). The repository does not carry the file and stores no audio decoded from it; CI fetches it at test time",
+      "redistribution": "permitted",
+      "size_bytes": 27775,
+      "sha256": "fc09054347c18c449509ff8debc47a9bb070ae525466af7fa74e600441d58f01",
+      "purposes": [
+        "mpegh-mhm1-input",
+        "passthrough-identity"
+      ],
+      "derivation": "Baseline profile, 32 kbps per signal, CICP 16 reference layout, 29 access units (0.6 s at 48 kHz); plain MP4"
+    },
+    {
+      "id": "cicp_19",
+      "path": "mpegh_cicp_19_baseline_32kbps.mp4",
+      "source": "https://media.githubusercontent.com/media/Fraunhofer-IIS/mpegh-test-content/405e2ef0366e837ca8ebf5a20b4b9863861d9a96/transport_layer_test_content/CICP_19/mp4/baseline/32kbps/mpegh_cicp_19_baseline_32kbps.mp4",
+      "license": "CC-BY-NC-ND-4.0",
+      "terms": "Fraunhofer IIS mpegh-test-content at 405e2ef0366e837ca8ebf5a20b4b9863861d9a96, LICENSE.txt: Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International (attribution to Fraunhofer-Gesellschaft zur Foerderung der angewandten Forschung e.V.; non-commercial use; no modified copies). The repository does not carry the file and stores no audio decoded from it; CI fetches it at test time",
+      "redistribution": "permitted",
+      "size_bytes": 32389,
+      "sha256": "de62649b5b279fcddf96fce1d384b93851035052f9309104817791fc9dc476b8",
+      "purposes": [
+        "mpegh-mhm1-input",
+        "passthrough-identity"
+      ],
+      "derivation": "Baseline profile, 32 kbps per signal, CICP 19 reference layout, 29 access units (0.6 s at 48 kHz); plain MP4"
+    },
+    {
+      "id": "cicp_06_fragmented",
+      "path": "mpegh_cicp_06_baseline_32kbps_fragmented.mp4",
+      "source": "https://media.githubusercontent.com/media/Fraunhofer-IIS/mpegh-test-content/405e2ef0366e837ca8ebf5a20b4b9863861d9a96/transport_layer_test_content/CICP_06/mp4/baseline/32kbps/mpegh_cicp_06_baseline_32kbps_fragmented.mp4",
+      "license": "CC-BY-NC-ND-4.0",
+      "terms": "Fraunhofer IIS mpegh-test-content at 405e2ef0366e837ca8ebf5a20b4b9863861d9a96, LICENSE.txt: Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International (attribution to Fraunhofer-Gesellschaft zur Foerderung der angewandten Forschung e.V.; non-commercial use; no modified copies). The repository does not carry the file and stores no audio decoded from it; CI fetches it at test time",
+      "redistribution": "permitted",
+      "size_bytes": 15876,
+      "sha256": "2af363a636edaca76ac3389c6e65b25f78abf6fc68e5b165965ef1d81b4c6077",
+      "purposes": [
+        "mpegh-mhm1-input",
+        "passthrough-identity",
+        "fragmented-mp4"
+      ],
+      "derivation": "Baseline profile, 32 kbps per signal, CICP 6 reference layout, 29 access units (0.6 s at 48 kHz); fragmented MP4"
+    },
+    {
+      "id": "config_change",
+      "path": "mpegh_config_change_cicp_2_14_6_baseline_32kbps.mp4",
+      "source": "https://media.githubusercontent.com/media/Fraunhofer-IIS/mpegh-test-content/405e2ef0366e837ca8ebf5a20b4b9863861d9a96/transport_layer_test_content/ConfigChange/mp4/baseline/32kbps/mpegh_config_change_cicp_2_14_6_baseline_32kbps.mp4",
+      "license": "CC-BY-NC-ND-4.0",
+      "terms": "Fraunhofer IIS mpegh-test-content at 405e2ef0366e837ca8ebf5a20b4b9863861d9a96, LICENSE.txt: Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International (attribution to Fraunhofer-Gesellschaft zur Foerderung der angewandten Forschung e.V.; non-commercial use; no modified copies). The repository does not carry the file and stores no audio decoded from it; CI fetches it at test time",
+      "redistribution": "permitted",
+      "size_bytes": 39832,
+      "sha256": "2ba7360c4506627d0bdf9a419e845407e00e6701f9a4d423a789938181de6493",
+      "purposes": [
+        "mpegh-mhm1-input",
+        "configuration-change"
+      ],
+      "derivation": "Baseline profile, 32 kbps per signal; in-band configuration changes between CICP 2, 14 and 6 every 29 access units; plain MP4"
+    },
+    {
+      "id": "config_change_fragmented",
+      "path": "mpegh_config_change_cicp_2_14_6_baseline_32kbps_fragmented.mp4",
+      "source": "https://media.githubusercontent.com/media/Fraunhofer-IIS/mpegh-test-content/405e2ef0366e837ca8ebf5a20b4b9863861d9a96/transport_layer_test_content/ConfigChange/mp4/baseline/32kbps/mpegh_config_change_cicp_2_14_6_baseline_32kbps_fragmented.mp4",
+      "license": "CC-BY-NC-ND-4.0",
+      "terms": "Fraunhofer IIS mpegh-test-content at 405e2ef0366e837ca8ebf5a20b4b9863861d9a96, LICENSE.txt: Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International (attribution to Fraunhofer-Gesellschaft zur Foerderung der angewandten Forschung e.V.; non-commercial use; no modified copies). The repository does not carry the file and stores no audio decoded from it; CI fetches it at test time",
+      "redistribution": "permitted",
+      "size_bytes": 40620,
+      "sha256": "c3cd162faf9c08a7274cd49f71125896b39be2b9944baf4446fa6fa8f65cbebe",
+      "purposes": [
+        "mpegh-mhm1-input",
+        "configuration-change",
+        "fragmented-mp4"
+      ],
+      "derivation": "Baseline profile, 32 kbps per signal; in-band configuration changes between CICP 2, 14 and 6 every 29 access units; fragmented MP4"
+    }
+  ]
+}

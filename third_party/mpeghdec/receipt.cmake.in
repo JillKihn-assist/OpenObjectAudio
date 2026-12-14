@@ -1,0 +1,23 @@
+set(prefix "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+file(READ "@CMAKE_CURRENT_SOURCE_DIR@/pinned.json" receipt)
+# Static libraries in link order: the decoder and UI manager, then the MP4
+# reader and its utility library.
+set(libraries mpeghdec mmtisobmff ilo)
+set(link "[]")
+set(artifacts "{}")
+foreach(name IN LISTS libraries)
+    set(path "lib/@CMAKE_STATIC_LIBRARY_PREFIX@${name}@CMAKE_STATIC_LIBRARY_SUFFIX@")
+    string(JSON link SET "${link}" 999999 "\"${path}\"")
+    file(SHA256 "${prefix}/${path}" sha)
+    string(JSON artifacts SET "${artifacts}" "${path}" "\"${sha}\"")
+endforeach()
+file(GLOB_RECURSE headers RELATIVE "${prefix}" "${prefix}/include/mpeghdec/*.h" "${prefix}/include/ilo/*.h"
+    "${prefix}/include/mmtisobmff/*.h")
+list(SORT headers)
+foreach(path IN LISTS headers)
+    file(SHA256 "${prefix}/${path}" sha)
+    string(JSON artifacts SET "${artifacts}" "${path}" "\"${sha}\"")
+endforeach()
+string(JSON receipt SET "${receipt}" link "${link}")
+string(JSON receipt SET "${receipt}" artifacts_sha256 "${artifacts}")
+file(WRITE "${prefix}/ooa-mpeghdec.json" "${receipt}\n")
