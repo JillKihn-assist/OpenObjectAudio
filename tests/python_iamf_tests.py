@@ -157,9 +157,16 @@ class IamfTests(unittest.TestCase):
         for label, swapped in (("own", False), ("direct", False), ("turned", True)):
             left, right = energies[label]
             self.assertEqual(left < right, swapped, label)
-        with self.assertRaises(ooa.Error) as unknown:
-            ooa.iamf.OarRenderer(self.library, frames[0], "binaural", binaural_filters="none")
-        self.assertEqual(unknown.exception.status_name, "invalid_argument")
+        for name in ("none", ""):
+            with self.assertRaises(ValueError):
+                ooa.iamf.OarRenderer(self.library, frames[0], "binaural", binaural_filters=name)
+        with ooa.iamf.OarRenderer(self.library, frames[0], "binaural") as renderer:
+            def closing_pose():
+                renderer.close()
+                yield from (1, 0, 0, 0)
+
+            with self.assertRaises(ooa.ClosedError):
+                renderer.add_head_pose(0, closing_pose())
         with ooa.iamf.OarRenderer(self.library, frames[0], "5.1") as renderer, self.assertRaises(ooa.Error) as refused:
             renderer.add_head_pose(0, (1, 0, 0, 0))
         self.assertEqual(refused.exception.status_name, "unsupported")

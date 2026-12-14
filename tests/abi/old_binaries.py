@@ -11,6 +11,8 @@ Linux only: the loader is asked with ldd, and LD_LIBRARY_PATH takes the place
 of the deleted SDK.
 """
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import io
@@ -23,6 +25,9 @@ import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from build_libear import cmake_cache
+
 CLIENTS = ROOT / "tests" / "abi" / "1.4" / "clients"
 FROZEN_HEADER = ROOT / "tests" / "abi" / "1.4" / "ooa" / "ooa.h"
 # OpenObjectAudio main when ABI 1.4 shipped; tests/abi/1.4/ooa/ooa.h is its header.
@@ -67,8 +72,19 @@ def linked_libooa(program: Path, environment: dict) -> tuple[str, str] | None:
     for line in listing.splitlines():
         name, _, target = line.strip().partition(" => ")
         if name.startswith("libooa.so"):
-            return name, target.split(" (")[0].strip()
+            return name, target.rsplit(" (0x", 1)[0].strip()
     return None
+
+
+def verify_link(program: Path, env: dict, libdir: Path) -> tuple[str, str]:
+    link = linked_libooa(program, env)
+    if not link:
+        sys.exit(f"{program.name}: missing shared libooa dependency")
+    soname, resolved = link
+    library = Path(resolved).resolve()
+    if not library.is_file() or library.parent != libdir.resolve():
+        sys.exit(f"{program.name}: {soname} resolves to {resolved!r}, expected a library in {libdir}")
+    return soname, str(library)
 
 
 def main() -> int:
@@ -101,10 +117,22 @@ def main() -> int:
     if digest(shipped) != digest(FROZEN_HEADER):
         sys.exit(f"{args.commit} does not install the frozen ABI 1.4 header")
 
-    run(["cmake", "-S", CLIENTS, "-B", clients, "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_PREFIX_PATH={old_sdk}",
-         f"-DOOA_EXPECTED_FEATURES={features}"])
-    run(["cmake", "--build", clients, "--config", "Release", "--parallel", args.jobs])
     linked_against = package_libdir(old_sdk)
+    package = linked_against / "cmake" / "OpenObjectAudio"
+    run(["cmake", "-S", CLIENTS, "-B", clients, "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_PREFIX_PATH={old_sdk}",
+         f"-DOpenObjectAudio_DIR:PATH={package}", f"-DOOA_EXPECTED_FEATURES={features}"])
+    resolved = cmake_cache(clients).get("OpenObjectAudio_DIR")
+    if not resolved or Path(resolved).resolve() != package.resolve():
+        sys.exit(f"OpenObjectAudio_DIR resolved to {resolved!r}, expected {package}")
+    run(["cmake", "--build", clients, "--config", "Release", "--parallel", args.jobs])
+    programs = [Path(p) for p in (clients / "hosts-Release.txt").read_text().splitlines()]
+    if not programs:
+        sys.exit("no ABI 1.4 hosts built")
+    # Verify the build RPATH without an inherited SDK override, before
+    # removing the release used at link time.
+    clean = os.environ.copy()
+    clean.pop("LD_LIBRARY_PATH", None)
+    original = {p: verify_link(p, clean, linked_against) for p in programs}
     shutil.rmtree(old_sdk)
     shutil.rmtree(old_build)
 
@@ -112,16 +140,12 @@ def main() -> int:
     inherited = environment.get("LD_LIBRARY_PATH")
     environment["LD_LIBRARY_PATH"] = str(libdir) + (os.pathsep + inherited if inherited else "")
     hosts = {}
-    for program in sorted(p for p in clients.rglob("ooa_abi_1_4_*") if p.is_file() and os.access(p, os.X_OK)):
-        link = linked_libooa(program, environment)
-        if link is None:
-            continue  # a fixture writer
-        soname, resolved = link
-        if not resolved or Path(resolved).resolve().parent != libdir.resolve():
-            sys.exit(f"{program.name}: {soname} resolves to {resolved!r}, not to the SDK under test in {libdir}")
-        hosts[program.name] = {"needs": soname, "loads": str(Path(resolved).resolve())}
-    if not hosts:
-        sys.exit("no host linked against libooa")
+    for program in programs:
+        soname, resolved = verify_link(program, environment, libdir)
+        old_soname, old_path = original[program]
+        if soname != old_soname:
+            sys.exit(f"{program.name}: dependency changed from {old_soname} to {soname}")
+        hosts[program.name] = {"needs": soname, "original": old_path, "loads": resolved}
     print(json.dumps({"abi_1_4_commit": args.commit, "linked_against": str(linked_against),
                       "frozen_header_sha256": digest(FROZEN_HEADER), "hosts": hosts}, indent=2), flush=True)
     run(["ctest", "--test-dir", clients, "-C", "Release", "--output-on-failure"], env=environment)

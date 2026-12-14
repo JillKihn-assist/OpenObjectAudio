@@ -323,9 +323,9 @@ ooa_status OOA_CALL oar_create(const ooa_oar_config* config, const ooa_frame* fr
         r->epoch = frame->info.epoch;
         r->iamf_elements = frame->iamf_elements;
         OarDiagnostic native;
-        r->oar = OarRenderer::create({*target, frame->info.sample_rate, frame->info.sample_count, c.position_unit_samples,
-                                      c.binaural_filters ? c.binaural_filters : ""},
-                                     *r->iamf_elements, native);
+        if (c.binaural_filters && !*c.binaural_filters) return OOA_INVALID_ARGUMENT;
+        r->oar = OarRenderer::create({*target, frame->info.sample_rate, frame->info.sample_count, c.position_unit_samples},
+                                     *r->iamf_elements, native, c.binaural_filters ? c.binaural_filters : "");
         if (!r->oar) {
             d = oar_diagnostic(native, r->epoch, "OAR rejected renderer setup");
             return d.status;
@@ -739,7 +739,24 @@ ooa_status OOA_CALL renderer_add_head_pose(ooa_renderer* r, const ooa_head_pose*
     if (r->binaural) return guarded([&]() { return map(r->binaural->add_head_pose(p.sample, {p.w, p.x, p.y, p.z})); });
 #endif
 #ifdef OOA_HAVE_IAMF
-    if (r->oar) return guarded([&]() { return oar_status(r->oar->add_head_pose(p.sample, {p.w, p.x, p.y, p.z})); });
+    if (r->oar) {
+        // add_head_pose may replace the string backing the previous diagnostic.
+        r->diagnostic = {};
+        const auto status = guarded([&]() -> ooa_status {
+            const auto result = r->oar->add_head_pose(p.sample, {p.w, p.x, p.y, p.z});
+            if (result != OarStatus::ok) {
+                const auto& d = r->oar->diagnostic();
+                r->diagnostic = oar_diagnostic(d, r->epoch, d.message.c_str());
+            }
+            return oar_status(result);
+        });
+        r->diagnostic.status = status;
+        r->diagnostic.stage = OOA_STAGE_OAR_RENDER;
+        r->diagnostic.epoch = r->epoch;
+        r->diagnostic.sample_known = 1;
+        r->diagnostic.sample = p.sample;
+        return status;
+    }
 #endif
     return OOA_UNSUPPORTED;
 }

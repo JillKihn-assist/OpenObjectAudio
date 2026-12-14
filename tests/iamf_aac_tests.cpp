@@ -86,7 +86,7 @@ struct Stream {
     std::vector<Bytes> packets;          // One raw_data_block per 1024 samples.
 };
 
-// One AAC-LC stream of the given source channels, at 96 kbit/s per channel.
+// One AAC-LC stream of the given source channels, at up to 96 kbit/s per channel.
 Stream encode(const std::vector<const std::vector<float>*>& channels, unsigned rate) {
     const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_AAC);
     CHECK(codec && std::string(codec->name) == "aac");
@@ -95,7 +95,7 @@ Stream encode(const std::vector<const std::vector<float>*>& channels, unsigned r
     e->sample_rate = int(rate);
     e->sample_fmt = AV_SAMPLE_FMT_FLTP;
     av_channel_layout_default(&e->ch_layout, int(channels.size()));
-    e->bit_rate = 96000 * std::int64_t(channels.size());
+    e->bit_rate = std::min(96000u, rate * 4) * std::int64_t(channels.size());
     e->profile = AV_PROFILE_AAC_LOW;
     e->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     e->thread_count = 1;
@@ -372,6 +372,39 @@ void decodes(const Case& c) {
         }
     }
 
+    if (c.coupled && c.coded.size() == 2) {
+        // A trim may remove the whole packet, but cannot invert the valid interval.
+        for (const auto [end, start] : {std::pair{1u, frame_size}, {frame_size + 1, 0u}, {0u, frame_size + 1}}) {
+            Bytes bad = head;
+            append(bad, obu(temporal_delimiter, {}));
+            append(bad, audio_frame_obu(0, encoded.streams[0].packets[0], end, start));
+            IamfReader invalid;
+            auto result = invalid.push(bad);
+            if (result == IamfStatus::ok || result == IamfStatus::need_input) result = invalid.finish();
+            CHECK(result == IamfStatus::invalid_data && !invalid.pop());
+        }
+    }
+    if (encoded.streams.size() > 1) {
+        Bytes broken = head;
+        append(broken, unit(encoded, 0));
+        const auto offset = broken.size();
+        append(broken, obu(temporal_delimiter, {}));
+        for (unsigned i = 1; i < encoded.streams.size(); ++i)
+            append(broken, audio_frame_obu(i, encoded.streams[i].packets[1]));
+        const auto boundary = broken.size();
+        append(broken, unit(encoded, 2));
+        for (const auto split : {boundary, broken.size()}) {
+            IamfReader reader;
+            const std::span<const std::uint8_t> data(broken);
+            auto result = reader.push(data.first(split));
+            if (result == IamfStatus::ok || result == IamfStatus::need_input)
+                result = reader.push(data.subspan(split));
+            CHECK(result == IamfStatus::invalid_data && reader.diagnostic().byte_offset == offset);
+            CHECK(reader.diagnostic().message.find("missing substreams 0") != std::string::npos);
+            CHECK(reader.pop() && !reader.pop());
+        }
+    }
+
     // A packet cut short leaves its unit undecoded: the push that completes the
     // unit fails with the reader's diagnostic.
     Bytes cut = head;
@@ -443,6 +476,8 @@ void refused_configs() {
         const auto [rate, message] = refusal(config);
         CHECK(!rate && message.find(config_text) == 0);
     }
+    // Backward-compatible signalling of HE-AAC via syncExtensionType 0x2b7.
+    CHECK(!refusal(decoder_config({0x13, 0x10, 0x56, 0xe5, 0x98})).first);
     // 960-sample frames in the codec config, and audio_roll_distance 0.
     CHECK(refusal(good, 960).second == "mp4a frames are 1024 samples, the codec config gives 960");
     CHECK(refusal(good, frame_size, 0).second == "mp4a needs audio_roll_distance -1, the codec config gives 0");
@@ -461,6 +496,8 @@ int main() {
         decodes({"stereo", 1, {0, 1}, 1, 48000, 20 * frame_size + 300});
         decodes({"5.1", 2, {0, 1, 4, 5, 2, 3}, 2, 48000, 12 * frame_size + 777});
         decodes({"mono", 0, {0}, 0, 44100, 16 * frame_size});
+        for (const auto rate : rates)
+            decodes({"mono", 0, {0}, 0, rate, 6 * frame_size + 113});
         refused_configs();
     } catch (const std::exception& error) {
         std::cerr << "iamf aac test failed: " << error.what() << '\n';

@@ -93,12 +93,18 @@ inline bool descriptor(unsigned type) {
 
 std::optional<std::uint64_t> read_leb128(std::span<const std::uint8_t> bytes, std::size_t& i);
 
+struct AudioTrim {
+    std::uint64_t start{}, end{};
+    bool operator==(const AudioTrim&) const = default;
+};
+
 struct Obu {
     unsigned type{};
     std::uint8_t flags{};  // obu_redundant_copy, the trimming / optional-fields flag, obu_extension_flag.
     std::size_t header{};  // Header byte and obu_size.
     std::size_t payload{}; // obu_size: optional header fields and the payload.
     std::size_t body{};    // Offset of the payload proper from the start of the OBU.
+    AudioTrim trim;        // Original LEB128 counts, before the codec backend narrows them.
     std::size_t size() const { return header + payload; }
 };
 
@@ -149,7 +155,8 @@ DescriptorStep record_descriptor(IamfDescriptors& out, bool& header, const Obu& 
 std::optional<IamfDiagnostic> presentation_precheck(const IamfDescriptors& descriptors, std::uint32_t id);
 
 std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8_t> payload);
-std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload);
+std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload,
+                                                        DescriptorStep* detail = nullptr);
 std::optional<IamfPresentationDescriptor> parse_mix_presentation(std::span<const std::uint8_t> payload);
 
 } // namespace ooa::iamf_detail
