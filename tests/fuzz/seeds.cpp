@@ -191,9 +191,9 @@ void iamf_seeds(const fs::path& out) {
     unsigned n = 0;
     for (const auto& sequence : sequences) {
         const auto raw = sequence.raw();
-        // A cut inside the descriptors and the whole stream.
-        save(out / "iamf_obu", "seed-" + std::to_string(n++), prefixed(37, raw));
-        save(out / "iamf_obu", "seed-" + std::to_string(n++), prefixed(0, raw));
+        // Empty, partial and full prefix reads.
+        for (const auto cut : {0, 37, 255})
+            save(out / "iamf_obu", "seed-" + std::to_string(n++), prefixed(static_cast<std::uint8_t>(cut), raw));
     }
 
     std::vector<Options> options(6);

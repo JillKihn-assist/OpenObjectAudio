@@ -2,6 +2,8 @@
 # library compile their existing copies with those annotations disabled.
 add_library(ooa_adm_shared SHARED
     src/adm/reader.cpp
+    src/adm/serial.cpp
+    src/adm/writer.cpp
     src/renderers/ear_renderer.cpp
     src/scene.cpp
     src/scene_frame.cpp
@@ -13,6 +15,7 @@ target_include_directories(ooa_adm_shared PUBLIC
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 target_link_libraries(ooa_adm_shared PRIVATE ooa_adm_timeline ooa_bw64_source ooa_libear)
+target_include_directories(ooa_adm_shared SYSTEM PRIVATE "${ooa_bw64_include}")
 set_target_properties(ooa_adm_shared PROPERTIES
     OUTPUT_NAME ooa_adm
     EXPORT_NAME adm
@@ -51,7 +54,7 @@ install(TARGETS ooa_adm_shared EXPORT OpenObjectAudioAdmTargets
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT OpenObjectAudioAdm
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT OpenObjectAudioAdm
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT OpenObjectAudioAdm)
-install(FILES include/ooa/adm_reader.hpp include/ooa/cpp_export.hpp include/ooa/renderer.hpp
+install(FILES include/ooa/adm_reader.hpp include/ooa/adm_serial.hpp include/ooa/adm_writer.hpp include/ooa/cpp_export.hpp include/ooa/renderer.hpp
     include/ooa/scene.hpp include/ooa/scene_frame.hpp include/ooa/speaker_layout.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa" COMPONENT OpenObjectAudioAdm)
 install(EXPORT OpenObjectAudioAdmTargets NAMESPACE OpenObjectAudioAdm::

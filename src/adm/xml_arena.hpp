@@ -26,6 +26,8 @@ struct XmlArena {
     void attribute(Node& node, std::string_view name, std::string_view value, XmlLocation where);
 };
 
+// Resolve a typed ADM element or IDRef before merging serial updates.
+std::string canonical_adm_id(std::string_view kind, std::string_view value, XmlLocation where);
 void read_xml(XmlArena& arena, std::string_view input, const XmlLimits& limits);
 SourceTime parse_source_time(std::string_view text, bool short_form, unsigned version,
                              const XmlLimits& limits, XmlLocation where);

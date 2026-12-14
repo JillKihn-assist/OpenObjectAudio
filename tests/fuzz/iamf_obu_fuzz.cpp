@@ -45,7 +45,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     if (size == 0)
         return 0;
     const std::span<const std::uint8_t> stream(data + 1, size - 1);
-    const std::size_t cut = stream.empty() ? 0 : data[0] % (stream.size() + 1);
+    // Scale across the entire stream, including both endpoints, without overflowing size_t.
+    const auto cut = (stream.size() / 255) * data[0] + (stream.size() % 255) * data[0] / 255;
 
     IamfDescriptors whole;
     IamfDiagnostic whole_diagnostic;

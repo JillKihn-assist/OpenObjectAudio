@@ -3,3 +3,6 @@ __ZNK3ooa*
 __ZTIN3ooa14AdmReaderErrorE
 __ZTSN3ooa14AdmReaderErrorE
 __ZTVN3ooa14AdmReaderErrorE
+__ZTIN3ooa14AdmWriterErrorE
+__ZTSN3ooa14AdmWriterErrorE
+__ZTVN3ooa14AdmWriterErrorE

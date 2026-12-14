@@ -1,6 +1,6 @@
 # ADM C++ SDK 安装验证
 
-实验性 ADM/BW64 套件通过 `OpenObjectAudioAdm::adm` 提供 Reader、SceneFrame、布局与 EarRenderer。宿主使用与共享库匹配的目标架构、C++ 编译器、标准库以及 ABI 选项，每次更换套件时重新构建。
+实验性 ADM/BW64 套件通过 `OpenObjectAudioAdm::adm` 提供 Reader、Writer、S-ADM 帧读取器、SceneFrame、布局与 EarRenderer。宿主使用与共享库匹配的目标架构、C++ 编译器、标准库以及 ABI 选项，每次更换套件时重新构建。
 
 动态卸载前销毁 Reader 和 renderer，释放帧、元数据、AXML 别名及其派生的 `std::weak_ptr`，并清除异常对象及其 `std::exception_ptr`。持有借用视图或指针时保留其所有者，并在释放所有者或卸载共享库前结束使用。
 
@@ -9,7 +9,7 @@
 | 默认 | `OpenObjectAudio` C SDK |
 | `OOA_BW64_PREFIX` | 私有 BW64 PCM source |
 | `OOA_ADM_PREFIX` | 私有 XML、绑定与时序模块 |
-| `OOA_ADM_PREFIX`、`OOA_BW64_PREFIX` | 私有 Reader，可在无 renderer 的构建中测试 |
+| `OOA_ADM_PREFIX`、`OOA_BW64_PREFIX` | 私有 Reader 与 Writer，可在无 renderer 的构建中测试 |
 | `OOA_ADM_PREFIX`、`OOA_BW64_PREFIX`、`OOA_LIBEAR_PREFIX` | 完整实验性 ADM C++ SDK |
 
 三个前缀使用仓库的固定配方构建，分别见 [ADM/Expat](../../third_party/adm/README.md)、[BW64](../../third_party/bw64/README.md) 和 [libear](../../third_party/libear/README.md)。使用相对安装目录时可整体迁移安装前缀。安装包的 `OpenObjectAudioAdm_NOTICES_DIR` 指向依赖来源、补丁与许可。

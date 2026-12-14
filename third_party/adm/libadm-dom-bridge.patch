@@ -314,3 +314,100 @@
        } else {
          std::stringstream errorString;
          errorString << "element does not have a value";
+--- a/include/adm/private/rapidxml_formatter.hpp
++++ b/include/adm/private/rapidxml_formatter.hpp
+@@ -1,5 +1,8 @@
+ #pragma once
+ #include "adm/elements.hpp"
++#include <iomanip>
++#include <locale>
++#include <sstream>
+ #include <string>
+ 
+ namespace adm {
+@@ -104,7 +107,10 @@
+                 typename std::enable_if<std::is_floating_point<T>::value>::type
+                     * = nullptr>
+       std::string toString(T value) {
+-        return std::to_string(value);
++        std::ostringstream output;
++        output.imbue(std::locale::classic());
++        output << std::fixed << std::setprecision(6) << value;
++        return output.str();
+       }
+ 
+       template <typename T, typename Tag>
+--- a/src/elements/time.cpp
++++ b/src/elements/time.cpp
+@@ -2,6 +2,7 @@
+ #include <boost/integer/common_factor.hpp>
+ #include <boost/format.hpp>
+ #include <iomanip>
++#include <locale>
+ #include <regex>
+ #include <sstream>
+ 
+@@ -85,6 +86,7 @@
+   struct FormatTimeVisitor : public boost::static_visitor<std::string> {
+     std::string operator()(const std::chrono::nanoseconds& time) const {
+       std::stringstream ss;
++      ss.imbue(std::locale::classic());
+       ss << std::setw(2) << std::setfill('0')
+          << std::chrono::duration_cast<std::chrono::hours>(time).count();
+       ss << ":";
+@@ -104,13 +106,15 @@
+           time.numerator() - whole_seconds * time.denominator();
+ 
+       std::stringstream ss;
++      ss.imbue(std::locale::classic());
+       ss << std::setw(2) << std::setfill('0') << whole_seconds / 3600;
+       ss << ":";
+       ss << std::setw(2) << std::setfill('0') << (whole_seconds / 60) % 60;
+       ss << ":";
+       ss << std::setw(2) << std::setfill('0') << whole_seconds % 60;
+       ss << ".";
+-      ss << frac_numerator << "S" << time.denominator();
++      const auto rate = std::to_string(time.denominator());
++      ss << std::setw(static_cast<int>(rate.size())) << frac_numerator << "S" << rate;
+       return ss.str();
+     }
+   };
+--- a/src/elements/jump_position.cpp
++++ b/src/elements/jump_position.cpp
+@@ -1,6 +1,7 @@
+ #include "adm/elements/jump_position.hpp"
+ 
+ #include <iomanip>
++#include <locale>
+ 
+ namespace adm {
+ 
+@@ -75,8 +76,9 @@
+ 
+   std::string formatInterpolationLength(const InterpolationLength length) {
+     std::stringstream ss;
++    ss.imbue(std::locale::classic());
+     ss << std::setprecision(5) << std::fixed
+-       << std::chrono::duration_cast<std::chrono::duration<float>>(length.get())
++       << std::chrono::duration_cast<std::chrono::duration<double>>(length.get())
+               .count();
+     return ss.str();
+   }
+--- a/submodules/rapidxml/rapidxml_print.hpp
++++ b/submodules/rapidxml/rapidxml_print.hpp
+@@ -56,6 +56,15 @@
+                 {
+                     switch (*begin)
+                     {
++                    // Character references preserve whitespace across XML attribute normalization.
++                    case Ch('\t'):
++                        *out++ = Ch('&'); *out++ = Ch('#'); *out++ = Ch('9'); *out++ = Ch(';');
++                        break;
++                    case Ch('\n'):
++                    case Ch('\r'):
++                        *out++ = Ch('&'); *out++ = Ch('#'); *out++ = Ch('1');
++                        *out++ = *begin == Ch('\n') ? Ch('0') : Ch('3'); *out++ = Ch(';');
++                        break;
+                     case Ch('<'):
+                         *out++ = Ch('&'); *out++ = Ch('l'); *out++ = Ch('t'); *out++ = Ch(';');
+                         break;

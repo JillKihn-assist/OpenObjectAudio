@@ -3,5 +3,6 @@
         _ZN3ooa*;
         _ZNK3ooa*;
         _ZT[ISV]N3ooa14AdmReaderErrorE;
+        _ZT[ISV]N3ooa14AdmWriterErrorE;
     local: *;
 };

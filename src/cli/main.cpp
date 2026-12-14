@@ -2,6 +2,7 @@
 #include "adm.hpp"
 #include "iamf.hpp"
 #include "metadata.hpp"
+#include "loaded_library.h"
 #include "../decoder_session_input.hpp"
 #include <ooa/eac3_access_unit.hpp>
 #include <boost/program_options.hpp>
@@ -33,7 +34,7 @@ struct Options {
     std::optional<std::string> programme_text; // --programme as given: E-AC-3 ID or ADM audioProgrammeID.
     std::optional<uint32_t> presentation; // IAMF mix presentation.
     std::optional<uint32_t> native_profile;
-    bool scene{}, base{}, overwrite{};
+    bool scene{}, base{}, overwrite{}, library_path{};
     std::vector<std::string> complementary; // ADM audioObjectIDs chosen in complementary groups.
     std::string binaural_filters;           // A named filter set; empty for the default.
 };
@@ -48,10 +49,11 @@ const std::map<std::string, std::pair<uint32_t, unsigned>> targets{
 const std::map<std::string, uint32_t> native_profiles{
     {"s420-s448-v2", OOA_NATIVE_RENDER_S420_S448_V2},
     {"ooa-room-v1", OOA_NATIVE_RENDER_OOA_ROOM_V1},
-    {"ooa-isf-reference-v1", OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1}};
+    {"ooa-isf-reference-v1", OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1},
+    {"ooa-isf-916-approx-v1", OOA_NATIVE_RENDER_OOA_ISF_916_APPROX_V1}};
 
 void usage() {
-    std::cout << "ooa capabilities\n"
+    std::cout << "ooa capabilities [--library-path]\n"
                  "ooa tracks INPUT\n"
                  "ooa programmes INPUT [--stream N]\n"
                  "ooa inspect INPUT [--stream N] [--programme N | --presentation ID] [--output REPORT.jsonl] [--overwrite]\n"
@@ -61,7 +63,7 @@ void usage() {
                  "[--overwrite]\n"
                  "ooa render INPUT [--stream N] [--programme N | --presentation ID] "
                  "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2,7.1.4,9.1.6,binaural} "
-                 "[--base | --native-profile {s420-s448-v2,ooa-room-v1,ooa-isf-reference-v1}] "
+                 "[--base | --native-profile {s420-s448-v2,ooa-room-v1,ooa-isf-reference-v1,ooa-isf-916-approx-v1}] "
                  "--output FILE.wav [--overwrite]\n"
                  "--stream N selects the container stream by index.\n"
                  "--programme N selects an independent E-AC-3 programme within that stream (0-7, default 0).\n"
@@ -88,6 +90,8 @@ Options parse(int argc, char **argv) {
     const bool has_input = consume || catalogue || o.command == "tracks";
     if (!has_input && o.command != "capabilities") throw po::error("unknown command");
     po::options_description flags("Options");
+    if (o.command == "capabilities")
+        flags.add_options()("library-path", po::bool_switch(&o.library_path), "show the loaded libooa path");
     if (has_input)
         flags.add_options()("input", po::value(&o.input)->required(), "local input file");
     if (consume || catalogue)
@@ -304,7 +308,7 @@ void require_binaural_filters(const ooa_api_v1 &api, const std::string &name) {
     }
     throw po::error("unknown binaural filter set: " + name);
 }
-void capabilities(const ooa_api_v1 &api) {
+void capabilities(const ooa_api_v1 &api, bool library_path) {
     // ooa_capability_query features in enum order.
     static const char *names[] = {"decode", "joc",         "scene_render", "oamd_render", "isf",
                                   "realtime", "iamf_decode", "oar_render",  "adm_read",    "scene_binaural"};
@@ -336,7 +340,7 @@ void capabilities(const ooa_api_v1 &api) {
         require(api.query_capability(&query, &info), "query_capability");
         if (info.supported) supported_profiles[name] = info.native_render_profile;
     }
-    emit(std::cout, {{"type", "capabilities"},
+    object report = {{"type", "capabilities"},
                      {"abi_major", api.abi_major},
                      {"abi_minor", api.abi_minor},
                      {"library_version", version},
@@ -345,10 +349,16 @@ void capabilities(const ooa_api_v1 &api) {
                      {"features", features},
                      {"binaural_filters", binaural_filters(api)},
 #ifdef OOA_CLI_IAMF
-                     {"iamf", iamf_capabilities()}});
+                     {"iamf", iamf_capabilities()}};
 #else
-                     {"iamf", nullptr}});
+                     {"iamf", nullptr}};
 #endif
+    if (library_path) {
+        const auto *path = ooa_loaded_library(&api);
+        if (!path) throw std::runtime_error("could not locate the loaded libooa");
+        report["library_path"] = path;
+    }
+    emit(std::cout, std::move(report));
 }
 ooa_time media_time(int64_t ticks, AVRational tb) {
     return {ticks, {tb.num, tb.den}, ticks != AV_NOPTS_VALUE, 0};
@@ -808,7 +818,7 @@ int main(int argc, char **argv) {
         ooa_api_v1 api{};
         require(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
         if (options.command == "capabilities")
-            capabilities(api);
+            capabilities(api, options.library_path);
         else
             Consumer(api, options).run();
         return 0;
