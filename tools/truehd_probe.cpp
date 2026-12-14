@@ -3,8 +3,11 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -54,7 +57,7 @@ int fail(std::string_view reason, std::uint64_t offset) {
     return 1;
 }
 
-bool read_slots(const char* path, std::vector<OamdSlot>& slots) {
+bool read_oamd(const char* path, OamdFrame& frame) {
     // One standalone OAMD v0 payload, bounded separately from the input stream.
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     const std::streamoff size = input.tellg();
@@ -67,20 +70,84 @@ bool read_slots(const char* path, std::vector<OamdSlot>& slots) {
         if (diagnostic.issue == OamdIssue::unverified_nonstandard_order ||
             diagnostic.issue == OamdIssue::reserved_program_category) return false;
     }
-    slots = std::move(parsed.frame.program.slots);
+    frame = std::move(parsed.frame);
     return true;
 }
 
+const OamdObjects* object_element(const OamdFrame& frame) {
+    const OamdObjects* objects = nullptr;
+    for (const auto& element : frame.elements) {
+        if (element.id != 1) continue;
+        if (objects || element.alternate_id) return nullptr;
+        objects = std::get_if<OamdObjects>(&element.data);
+    }
+    return objects;
+}
+
+std::optional<std::uint64_t> number(std::string_view arg) {
+    std::uint64_t value;
+    const auto end = arg.data() + arg.size();
+    const auto [ptr, error] = std::from_chars(arg.data(), end, value);
+    if (error != std::errc{} || ptr != end) return std::nullopt;
+    return value;
+}
+
+struct Anchor {
+    std::uint64_t au, sample, offset;
+};
+
+std::string_view report_updates(const OamdObjects& objects, Anchor anchor,
+                                std::uint64_t units, unsigned samples_per_unit) {
+    // Validate the entire external timeline before emitting events. The coded
+    // ramp endpoint can extend beyond the last nominal sample of the file.
+    const auto available = std::numeric_limits<std::uint64_t>::max() - anchor.sample;
+    if (anchor.offset > available) return "oamd_time_overflow";
+    for (const auto& update : objects.updates) {
+        if (update.start_sample + update.ramp_samples > available - anchor.offset)
+            return "oamd_time_overflow";
+        if ((anchor.offset + update.start_sample) / samples_per_unit >= units - anchor.au)
+            return "oamd_update_out_of_range";
+    }
+    for (unsigned i = 0; i < objects.updates.size(); ++i) {
+        const auto& update = objects.updates[i];
+        const auto delay = anchor.offset + update.start_sample;
+        const auto begin = anchor.sample + delay;
+        std::cout << R"({"type":"external_oamd_update","anchor_au":)" << anchor.au
+                  << R"(,"anchor_sample":)" << anchor.sample
+                  << R"(,"sample_offset":)" << anchor.offset
+                  << R"(,"oamd_sample_offset":)" << objects.sample_offset
+                  << R"(,"block_offset_factor":)" << update.block_offset_factor
+                  << R"(,"update_index":)" << i
+                  << R"(,"begin_sample":)" << begin
+                  << R"(,"end_sample":)" << begin + update.ramp_samples
+                  << R"(,"ramp_samples":)" << update.ramp_samples
+                  << R"(,"target_au":)" << anchor.au + delay / samples_per_unit
+                  << R"(,"active_columns":[)";
+        bool first = true;
+        for (unsigned column = 0; column < update.objects.size(); ++column) {
+            if (!update.objects[column].active) continue;
+            std::cout << (first ? "" : ",") << column;
+            first = false;
+        }
+        std::cout << "]}\n";
+    }
+    return {};
+}
+
 constexpr auto usage =
-    "ooa_truehd_probe [--units] [--require-fourth | --require-dynamic] [--oamd payload.bin] input.thd\n"
+    "ooa_truehd_probe [--units] [--require-fourth | --require-dynamic]\n"
+    "                 [--oamd payload.bin [--anchor-au N --sample-offset S]] input.thd\n"
     "Inspect TrueHD FBA file headers as JSON Lines. No PCM decoding.\n"
-    "--units includes minor syncs. --oamd compares declared slots against one raw OAMD payload.\n";
+    "--units includes minor syncs. --oamd compares declared slots against one raw OAMD payload.\n"
+    "At 48 kHz, time external updates relative to AU N (zero-based, including minor syncs)\n"
+    "plus S samples (nonnegative). The caller supplies both the payload and its timing.\n";
 } // namespace
 
 int main(int argc, char** argv) {
     bool all_units = false, require_fourth = false, require_dynamic = false;
     const char* path = nullptr;
     const char* oamd = nullptr;
+    std::optional<std::uint64_t> anchor_au, sample_offset;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--help") {
@@ -91,13 +158,21 @@ int main(int argc, char** argv) {
         else if (arg == "--require-fourth") require_fourth = true;
         else if (arg == "--require-dynamic") require_dynamic = true;
         else if (arg == "--oamd" && !oamd && i + 1 < argc) oamd = argv[++i];
-        else if (!path && !arg.starts_with('-')) path = argv[i];
+        else if ((arg == "--anchor-au" || arg == "--sample-offset") && i + 1 < argc) {
+            auto& option = arg == "--anchor-au" ? anchor_au : sample_offset;
+            const auto value = number(argv[++i]);
+            if (option || !value) {
+                std::cerr << "Expected one nonnegative integer for " << arg << '\n';
+                return 2;
+            }
+            option = value;
+        } else if (!path && !arg.starts_with('-')) path = argv[i];
         else {
             std::cerr << usage;
             return 2;
         }
     }
-    if (!path) {
+    if (!path || anchor_au.has_value() != sample_offset.has_value() || (anchor_au && !oamd)) {
         std::cerr << usage;
         return 2;
     }
@@ -106,14 +181,20 @@ int main(int argc, char** argv) {
         std::cerr << "Cannot open FBA file\n";
         return 2;
     }
-    std::vector<OamdSlot> reference;
-    if (oamd && !read_slots(oamd, reference)) {
+    OamdFrame reference;
+    if (oamd && !read_oamd(oamd, reference)) {
         std::cerr << "Expected a raw OAMD v0 payload with verifiable slot order (1 byte to 1 MiB)\n";
+        return 2;
+    }
+    const auto* objects = anchor_au ? object_element(reference) : nullptr;
+    if (anchor_au && !objects) {
+        std::cerr << "Expected one default OAMD object element for external timing\n";
         return 2;
     }
 
     TruehdProbe probe;
     std::uint64_t units{}, majors{}, last_major{}, prefix{};
+    std::optional<Anchor> anchor;
     std::array<std::uint8_t, 16384> block;
     while (input.read(reinterpret_cast<char*>(block.data()), block.size()) || input.gcount()) {
         auto bytes = std::span(block).first(static_cast<std::size_t>(input.gcount()));
@@ -136,6 +217,7 @@ int main(int argc, char** argv) {
             if (result.status == TruehdStatus::error) return fail(result.error, result.byte_offset);
             bytes = bytes.subspan(result.consumed_bytes);
             if (result.status == TruehdStatus::need_input) break;
+            if (anchor_au == units) anchor = Anchor{units, result.unit.output_sample, *sample_offset};
             ++units;
             const auto& map = probe.presentations();
             if (result.unit.major) {
@@ -148,7 +230,9 @@ int main(int argc, char** argv) {
                 if ((oamd || require_fourth || require_dynamic) && !map.masks[3])
                     return fail("missing_fourth_presentation", result.byte_offset);
                 if (require_dynamic && !dynamic) return fail("no_dynamic_objects", result.byte_offset);
-                if (oamd && reference != map.fourth) return fail("oamd_slot_mismatch", result.byte_offset);
+                if (oamd && reference.program.slots != map.fourth)
+                    return fail("oamd_slot_mismatch", result.byte_offset);
+                if (objects && map.sample_rate != 48000) return fail("unsupported_oamd_rate", result.byte_offset);
                 report(result, map, static_cast<unsigned>(dynamic));
             } else if (units - last_major >= 128) {
                 return fail("missing_major_sync", result.byte_offset);
@@ -164,6 +248,11 @@ int main(int argc, char** argv) {
     const auto end = probe.finish();
     if (end.status == TruehdStatus::error) return fail(end.error, prefix + end.byte_offset);
     const auto& map = probe.presentations();
+    if (objects) {
+        if (!anchor) return fail("missing_anchor_au", prefix + end.byte_offset);
+        const auto error = report_updates(*objects, *anchor, units, map.samples_per_unit);
+        if (!error.empty()) return fail(error, prefix + end.byte_offset);
+    }
     std::cout << R"({"type":"summary","scope":"headers","sample_rate":)" << map.sample_rate
               << R"(,"bytes":)" << prefix + end.byte_offset
               << R"(,"access_units":)" << units << R"(,"major_syncs":)" << majors

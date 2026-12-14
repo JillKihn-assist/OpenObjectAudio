@@ -69,14 +69,39 @@ def unit(header, segments, extra=b'', drc=False, ends=None, input_timing=735):
     return prefix[:4] + header + prefix[4:] + payload + extra
 
 
-def four(meaning=MIXED, info=0xfc, ext=3, time=0, **kwargs):
+def four(meaning=MIXED, info=0xfc, ext=3, time=0, rate=0, **kwargs):
     channels = 1 + (int(meaning[4], 16) if len(meaning) > 4 else 0)
     parts = [restart(i, time, n) for i, n in enumerate([2, 6, 8, channels])]
-    return unit(major(meaning, info, ext), parts, **kwargs)
+    return unit(major(meaning, info, ext, rate=rate), parts, **kwargs)
 
 
 def stereo(time=0, rate=0):
     return unit(major('', 0x14, 0, 1, rate), [restart(0, time, 2)])
+
+
+def object_payload(updates, offset='0101', alternates=(0,)):
+    # OAMD v0, LFE and two dynamic objects. Offset index 1 selects 16 samples.
+    bits = '00' + '00010' + '11' + '1' + f'{len(alternates):04b}'
+    timing = offset + f'{len(updates)-1:03b}'
+    timing += ''.join(f'{factor:06b}' + ramp for factor, ramp, _ in updates) + '1'
+    states = ''
+    for column in range(3):
+        for block, (_, _, active) in enumerate(updates):
+            if column not in active:
+                states += '10'  # Inactive, no additional data.
+                continue
+            states += '0' + ('01' if block else '') + '001'  # Full, 0 dB, default priority.
+            if column:
+                states += ('010' if block else '') + '011111011111100000'  # Room centre.
+                states += '00010000'  # All zones, point, room, snap off.
+            states += '0'
+    for alternate in alternates:
+        body = f'{alternate:04b}0' + timing + states
+        body += '0' * (-len(body) % 8)
+        assert len(body) <= 16 * 8  # Single length group.
+        bits += '0001' + f'{len(body)//8-1:04b}0' + body
+    bits += '0' * (-len(bits) % 8)
+    return int(bits, 2).to_bytes(len(bits) // 8, 'big').hex()
 
 
 class TruehdTests(unittest.TestCase):
@@ -94,6 +119,7 @@ class TruehdTests(unittest.TestCase):
         rows = [json.loads(line) for line in result.stdout.splitlines()]
         if error is not None:
             self.assertNotIn('summary', [row['type'] for row in rows])
+            self.assertNotIn('external_oamd_update', [row['type'] for row in rows])
             if code == 1:
                 self.assertIn(f'byte {offset}: {error}', result.stderr)
         else:
@@ -131,6 +157,63 @@ class TruehdTests(unittest.TestCase):
         self.probe(four(), oamd='17', error=True, code=2)
         self.probe(four(DYNAMIC) + four('1f9eb800', time=40), oamd='1780',
                    error='oamd_slot_mismatch', offset=len(four(DYNAMIC)))
+        # The same three speakers in one L/R/C bed, two beds C then L/R,
+        # and an unverified nonstandard assignment respectively.
+        lrc = four('2f9e20880600')
+        self.probe(lrc, oamd='041100c0')
+        self.probe(lrc, oamd='041420120080', error='oamd_slot_mismatch')
+        self.probe(lrc, oamd='0410000380', error=True, code=2)
+
+    def test_external_oamd_updates(self):
+        # AU 1 is a minor sync at 3040. The updates land in AUs 2 and 3.
+        # Ramp index 1 selects 64 samples, followed by an instant change.
+        minor = unit(b'', [bytes(2)] * 4)
+        data = four('1f9e2c00', time=3000) + minor * 3
+        payload = object_payload([(1, '1110001', [0, 2]), (3, '00', [1])])
+        major_row, first, second, _ = self.probe(
+            data, '--anchor-au', '1', '--sample-offset', '7', oamd=payload)
+        self.assertEqual(major_row['fourth_slots'], ['LFE', 'Obj1', 'Obj2'])
+        self.assertEqual(first, dict(type='external_oamd_update', anchor_au=1, anchor_sample=3040,
+                                     sample_offset=7, oamd_sample_offset=16, block_offset_factor=1,
+                                     update_index=0, begin_sample=3095, end_sample=3159, ramp_samples=64,
+                                     target_au=2, active_columns=[0, 2]))
+        self.assertEqual(second, dict(first, block_offset_factor=3, update_index=1, begin_sample=3159,
+                                      end_sample=3159, ramp_samples=0, target_au=3, active_columns=[1]))
+
+    def test_external_oamd_clock_wrap_and_boundaries(self):
+        data = four('1f9e2c00', time=65520) + four('1f9e2c00', time=24)
+        payload = object_payload([(0, '10', [1])], offset='00')
+        for anchor, shift, target, sample in [(0, 0, 0, 65520), (0, 40, 1, 65560), (1, 39, 1, 65599)]:
+            *_, event, _ = self.probe(data, '--anchor-au', str(anchor), '--sample-offset', str(shift),
+                                      oamd=payload)
+            self.assertEqual((event['target_au'], event['begin_sample'], event['end_sample']),
+                             (target, sample, sample + 1536))
+        for anchor, shift, reason in [(2, 0, 'missing_anchor_au'), (0, 80, 'oamd_update_out_of_range'),
+                                      (1, 2**64-1, 'oamd_time_overflow'), (1, 2**64-65561, 'oamd_time_overflow')]:
+            self.probe(data, '--anchor-au', str(anchor), '--sample-offset', str(shift),
+                       oamd=payload, error=reason, offset=len(data))
+
+    def test_external_oamd_requires_identifiable_times_and_columns(self):
+        args = ['--anchor-au', '0', '--sample-offset', '0']
+        data = four('1f9e2c00')
+        update = (0, '00', [2])
+        payload = object_payload([update])
+        for bad_args in (args[:2], args[2:], args + args[:2], [*args[:3], '-1'],
+                         [*args[:3], str(2**64)], ['--anchor-au', '0x1', *args[2:]]):
+            self.probe(data, *bad_args, oamd=payload, error=True, code=2)
+        self.probe(data, *args, error=True, code=2)
+        for malformed in ('0580', object_payload([update], alternates=(1,)),
+                          object_payload([update], alternates=(0, 0)),
+                          object_payload([update], alternates=(0, 1)),
+                          object_payload([update], offset='11'), object_payload([update, update])):
+            self.probe(data, *args, oamd=malformed, error=True, code=2)
+        self.probe(stereo(), *args, oamd=payload, error='missing_fourth_presentation')
+        self.probe(four('1f9e2c00', rate=1), *args, oamd=payload, error='unsupported_oamd_rate')
+        self.probe(data + four('1f9e2800', time=40), *args, oamd=payload,
+                   error='oamd_slot_mismatch', offset=len(data))
+        # Only the second update falls outside the stream. Report neither one.
+        two = object_payload([update, (1, '00', [])])
+        self.probe(data, *args, oamd=two, error='oamd_update_out_of_range', offset=len(data))
 
     def test_rings_and_lfe(self):
         for meaning, names in [
