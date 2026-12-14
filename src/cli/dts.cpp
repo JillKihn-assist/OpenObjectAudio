@@ -11,6 +11,10 @@
 namespace cli {
 namespace fs = std::filesystem;
 
+bool dts_hd_expanded_sources(const ooa_api_v1 &api) {
+    return api.abi_minor >= 15 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_HD_EXPANDED_SOURCES);
+}
+
 bool is_dts_uhd(const fs::path &path) {
     if (path.extension() == ".dtsuhd") return true;
     if (!fs::is_regular_file(path)) return false;
@@ -184,8 +188,16 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
         row["standard_heights"] = bool(dts.standard_heights);
         row["compatibility_fallback"] = bool(dts.compatibility_fallback);
         if (dts.written_size >= offsetof(ooa_dts_info, hd_fold) + sizeof(dts.hd_fold)) {
-            if (dts.hd_fold == OOA_DTS_FOLD_EXPLICIT) row["hd_fold"] = "explicit";
-            if (dts.hd_fold == OOA_DTS_FOLD_POSITION) row["hd_fold"] = "position";
+            switch (dts.hd_fold) {
+            case OOA_DTS_FOLD_EXPLICIT: row["hd_fold"] = "explicit"; break;
+            case OOA_DTS_FOLD_POSITION: row["hd_fold"] = "position"; break;
+            case OOA_DTS_FOLD_COMPONENTS: row["hd_fold"] = "components"; break;
+            case OOA_DTS_FOLD_MIXED: row["hd_fold"] = "mixed"; break;
+            }
+        }
+        if (dts.written_size >= offsetof(ooa_dts_info, hd_position_mask) + sizeof(dts.hd_position_mask)) {
+            row["hd_declarations"] = dts.hd_declarations;
+            row["hd_position_ids"] = object_ids({&dts.hd_position_mask, 1});
         }
     }
     if (dts.written_size >= offsetof(ooa_dts_info, active_ids) + sizeof(dts.active_ids)) {
@@ -223,10 +235,13 @@ void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch,
     std::ifstream file(path, std::ios::binary);
     if (!file) throw std::runtime_error("cannot open DTS input: " + path.string());
     auto config = sized<ooa_dts_config>();
-    if (options.hd)
+    if (options.hd) {
         config.presentation = options.hd->presentation;
-    else
+        if (config.presentation == OOA_DTS_HD_OBJECTS_V1 && dts_hd_expanded_sources(api))
+            config.required_flags = OOA_DTS_HD_EXPANDED_SOURCES;
+    } else {
         config = ooa::dts_uhd_config(options.object_ids);
+    }
     config.epoch = epoch;
     if (!track) config.input_mode = OOA_BYTE_STREAM;
     ooa_dts_reader *handle{};

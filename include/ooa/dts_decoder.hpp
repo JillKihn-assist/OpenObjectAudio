@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <ooa/dts_hd.hpp>
 #include <ooa/speaker_layout.hpp>
 
 #include <cstdint>
@@ -20,8 +21,8 @@ enum class DtsPcmProfile {
 // compatibility_bed selects the encoded bed before the DTS:X height unfold.
 // hd_mode1_v1 selects the two-layer HD point-object profile explicitly.
 // hd_objects_v1 also supports the 5.1 object carrier and position-derived folds.
-enum class DtsPresentation { automatic, compatibility_bed, hd_mode1_v1, hd_objects_v1 };
-enum class DtsHdFold { none, explicit_rows, position };
+// hd_expanded_sources enables multi-component D0 and five-source D4.
+enum class DtsPresentation { automatic, compatibility_bed, hd_mode1_v1, hd_objects_v1, hd_expanded_sources };
 
 struct DtsPoint {
     unsigned index{};
@@ -43,6 +44,7 @@ struct DtsPcmResult {
     std::vector<SpeakerRole> speakers{}; // Output order, sides before rears.
     std::vector<float> pcm{}; // Interleaved in speaker order, unity full scale, no clipping.
     DtsHdFold hd_fold{};
+    unsigned hd_declarations{}, hd_position_mask{};
     std::vector<DtsPoint> objects{}; // Separate mono planes, one position per AU.
     DtsDecodeFailure failure{};
     std::size_t error_offset{}; // Relative to this AU.

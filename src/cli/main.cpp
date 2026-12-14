@@ -61,7 +61,9 @@ void usage() {
                  "--dts-hd-mode1 selects the experimental OOA Mode 1 v1 model for raw DTS-HD "
                  "(7.1.4 bed and point objects).\n"
                  "--dts-hd-objects selects experimental OOA HD Objects v1 for raw DTS-HD, adding 5.1 with one point\n"
-                 "and 7.1.4 with two Mode 0 points. hd_fold=position marks an approximate inverse fold.\n"
+                 "and 7.1.4 with two Mode 0 points. When dts_hd_expanded_sources is available, this option also\n"
+                 "reads LCR components and mixed fold modes. hd_position_ids lists points with approximate folds\n"
+                 "when hd_fold is position or mixed. hd_declarations counts sources before expansion.\n"
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render INPUT.dtsuhd [--dts-uhd] --target LAYOUT [--binaural-filters NAME] "
                  "--output FILE.wav [--overwrite]\n"
@@ -452,6 +454,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
         if (truehd_rate_supported(api, rate)) rates.emplace_back(rate);
     object report = {{"type", "capabilities"},
                      {"truehd_compatibility_rates", std::move(rates)},
+                     {"dts_hd_expanded_sources", dts_hd_expanded_sources(api)},
                      {"dts_uhd_object_selection", dts_selection_supported(api)},
                      {"dts_uhd_seek", dts_seek_supported(api, false)},
                      {"dts_uhd_binaural_seek", dts_seek_supported(api, true)},

@@ -92,6 +92,24 @@ ooa render pair.dts --dts-hd-objects --target binaural --binaural-filters oar-di
 
 `ooa capabilities` 的 `dts_hd_objects_v1` 表示读取器可用。C 宿主通过 [DTS-HD Objects v1](../HOST_API.md#dts-hd-objects-v1) 查询，Python 使用 `library.dts_reader(presentation="hd_objects_v1")`。原来的 `--dts-hd-mode1` 只接受表中最后一行。默认读取仍输出具名声道。
 
+### LCR 分量与五点混合场景
+
+ABI 1.15 的 [扩展对象源](../HOST_API.md#dts-hd-扩展对象源)沿用 `OOA_DTS_HD_OBJECTS_V1`。C 宿主单独查询并设置 `OOA_DTS_HD_EXPANDED_SOURCES`。CLI 的 `--dts-hd-objects` 和 Python 的 `hd_objects_v1` 在库报告 `dts_hd_expanded_sources` 时自动协商。未启用该标志的 C 宿主保持 ABI 1.14 的读取范围。
+
+**D0 前方三分量。** [公开测量](https://github.com/harletty/harletty-bridge/blob/649fde121078ac78c054ff304a318c6b16e40bc9/docs/private-metadata-probe.md#the-three-component-form-under-the-d0-marker)记录了一种 52 字节的受保护前缀。类型 241 声明一个对象，附加字段为 `0x04`，其后两段 20 位参数只接受观测到的固定组合。三个位置条目各自对应一条波形。每条波形在水平面 0°、−30°、+30° 中占一个方位，从对应的 C、L、R 参考声道按单位增益扣除。三者各出现一次。未知方向、重复方位、错误的续接标志或波形数不符时拒绝绑定。
+
+`hd_declarations=1` 和 `hd_fold=components` 表示这个对象按三条分量交付。宿主从位置读取实际方位。7.1.4 床加三个点共 15 条独立信号，按 7.1.4 渲染时各点回到自身的扬声器。
+
+**D4 五点。** [D4 载荷的公开记录](https://github.com/harletty/harletty-bridge/pull/55)给出五条对象波形和四条固定高度波形。五个声明的索引为 0 至 4。位置和辅助字段按声明顺序读取，各自绑定同索引的波形。两层均按本层公共头读取帧长、分段和 NAVI，支持首组帧长字段为 13 位的长帧。输出的 7.1.4 床加五个点共 17 条信号。
+
+- 显式行按 Q15 计算，缺席行和空掩码贡献为零。位置估算使用[位置折叠模型](#位置折叠模型)。同帧两种方式并存时 `hd_fold=mixed`，全部显式或全部估算分别为 `explicit`、`position`。C 接口的 `hd_position_mask` 和 CLI、Python 的 `hd_position_ids` 标出估算项。
+- 连续 D4 序列按索引保留上一次的位置增益目标。中间的显式行只作用于当前 AU。该索引回到位置模式时，从保留的目标插值至新目标。退出 D4 或重置即清空对应历史。跳转时，前置输入需要覆盖每个估算项最近的一次位置更新。D1 的成对切换规则保持不变。
+- 检查工具 `ooa_streams inspect dts` 报告声明数、位置位集及每个点的 `fold_codes`、`target_gains` 或 `component_gains`。后端 `dts_profile` 可能沿用前一帧的标签，判断场景组成时应读取这些对象字段。
+
+[三分量和五点测试](../../tests/dts_hd_sources_tests.cpp)覆盖前方分量的全部排列、带有效 CRC 的错误声明、D4 索引重排、按点切换折叠方式、残差预卷和重置。[载波测试](../../tests/streams_cli.py)从各自的 IEC 61937 突发帧逐字节还原了两组输入。另将这两条自写轨道复用到 MKV、MP4、MOV，`ooa_streams --coded-stream` 的两条轨道在三种容器中均与裸流的扩展检查、兼容床 PCM 和压缩突发帧一致。此项对照覆盖编码序列，按容器时间轴裁剪的对象渲染和硬件直通仍待验收。
+
+混合模式、空行与历史规则通过自写码流及固定参考实现核对，公开测量尚缺发行流的逐点模式真值。
+
 ### 参考床与波形
 
 主 XLL 使用 24 位 ExSS 声明。按照 [TS 102 114 表 8-4 与表 8-8](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=124) 读取直连声道集，按层级和降混类型跨过系数表，合并各组显式扬声器掩码。解码器核对 ExSS 声道组、XLL 位置和基础 PCM 输出身份。相同的后端侧环绕标签可能来自 Ls/Rs 或 Lss/Rss。缺少可核对的显式位置或身份冲突时，读取器停止交付扩展场景。
@@ -102,15 +120,15 @@ ooa render pair.dts --dts-hd-objects --target binaural --binaural-filters oar-di
 
 ### 位置折叠模型
 
-D1 的两种形式由源声明区分。短式每个点携带四位选项值 1 和单位半径位置，省略显式折叠行。以下为 OOA 对[公开测量](https://github.com/harletty/harletty-bridge/blob/649fde121078ac78c054ff304a318c6b16e40bc9/docs/private-metadata-probe.md#the-mode-0-law-the-encoders-object-renderer)的独立几何实现，适用于双点、整帧单位增益。推算误差会留在还原的声道床里。
+D1 的两种形式由源声明区分。短式每个点携带四位选项值 1 和单位半径位置，省略显式折叠行。以下为 OOA 对[公开测量](https://github.com/harletty/harletty-bridge/blob/649fde121078ac78c054ff304a318c6b16e40bc9/docs/private-metadata-probe.md#the-mode-0-law-the-encoders-object-renderer)的独立几何实现，适用于 D1 双点及 D4 中单位增益的位置点。推算误差会留在还原的声道床里。
 
 1. 在 0°、±30°、±90°、±150° 布置水平全频参考点，上下各加仰角 ±45° 的虚拟环。LFE 权重恒为零。
 2. 在相邻方位间分解水平投影，得到左右分量 `a, b`，垂直分量取绝对值 `z`。若 `z ≤ a + b`，两条对角线的三角剖分给出两个非负解。左侧虚拟点的水平分量取 `max(0, z − b)` 与 `min(a, z)` 的均值 `t`。真实点功率为 `a − t, b − z + t`，虚拟点功率为 `√2 t, √2 (z − t)`。
 3. 极区将方向投影到虚拟环平面，合并所有包含投影点的三角形重心坐标，内部边界取半权。此约定在部分三角形边界可能出现增益跳变。
 4. 位置选项 `0x20` 用同方位和左右各偏 45° 的三个水平探针，将虚拟点功率按 1、½、½ 加权分配。每行归一化。选项 `0x24` 将全部功率归给同方位真实点。合并功率并归一化，开方得到振幅增益。
-5. 连续位置帧在样本 `n = 0…511` 用 `previous + (target − previous) × n / 512` 扣除各点贡献。首次输入、重置后及显式行切回位置模式时直接使用当前目标值。预卷传递前一帧目标，包括建立 Core 残差历史的首帧。增益插值只作用于兼容混音的分离。交付的点位置在 AU 起点更新，整帧保持。
+5. D1 连续位置帧在样本 `n = 0…511` 用 `previous + (target − previous) × n / 512` 扣除各点贡献。首次输入、重置后及显式行切回位置模式时直接使用当前目标值。预卷传递前一帧目标，包括建立 Core 残差历史的首帧。增益插值只作用于兼容混音的分离。D4 按[各点历史](#lcr-分量与五点混合场景)选择起始目标。交付的点位置在 AU 起点更新，整帧保持。
 
-[自写码流](../../tests/fixtures/dts_mode1.hpp)覆盖表中五种组合，每种两帧。与独立 [dca 0.9.0](https://github.com/harletty/harletty-bridge/tree/649fde121078ac78c054ff304a318c6b16e40bc9/dca) 对照的 128 个源平面共 65,536 个 float32 样本逐位相同，20 个位置的笛卡尔分量差小于 10⁻¹²。38,912 个分离后参考床样本的最大绝对差小于 10⁻⁹，18 组角度与选项的目标增益差小于 3 × 10⁻⁸。该对照只验证这些合成输入及指定实现。商业发行素材、连续运动的真实编码规律与商业渲染器的等价性仍待验证。
+[自写码流](../../tests/fixtures/dts_mode1.hpp)覆盖基础五种组合、D0 三分量与 D4 混合模式，共七种，每种两帧。与独立 [dca 0.9.0](https://github.com/harletty/harletty-bridge/tree/649fde121078ac78c054ff304a318c6b16e40bc9/dca) 对照的 192 个源平面共 98,304 个 float32 样本逐位相同，36 个位置的笛卡尔分量差小于 10⁻¹²。55,296 个分离后参考床样本的最大绝对差小于 10⁻⁹，18 组角度与选项的目标增益差小于 3 × 10⁻⁸。该对照只验证这些合成输入及指定实现。商业发行素材、连续运动的真实编码规律与商业渲染器的等价性仍待验证。
 
 ## DTS-HD Mode 1 v1
 

@@ -7,6 +7,7 @@
 
 namespace cli {
 bool is_dts_uhd(const std::filesystem::path &path);
+bool dts_hd_expanded_sources(const ooa_api_v1 &api);
 
 using DtsMovie = ooa::dts::Mp4File;
 using DtsTrack = ooa::dts::Mp4Track;

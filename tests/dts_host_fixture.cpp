@@ -77,6 +77,8 @@ int main(int argc, char** argv) {
         sweep.insert(sweep.end(), unit.begin(), unit.end());
     }
     write("coefficients.dtsuhd", sweep, 1);
+    write("d0-lcr.dts", mode1::stream(3, mode1::Mapping::components), 1);
+    write("d4-mixed.dts", mode1::stream(5, mode1::Mapping::mixed), 1);
     write("d0-51.dts", mode1::stream(1, mode1::Mapping::five_one), 1);
     write("d1-position.dts", mode1::stream(2, mode1::Mapping::position), 1);
     write("d0.dts", mode1::stream(1), 1);

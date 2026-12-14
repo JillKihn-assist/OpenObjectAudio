@@ -15,13 +15,23 @@ struct UhdStream {
 };
 
 struct ooa_dts_reader {
+#ifdef OOA_HAVE_DTS
+    static ooa::DtsPresentation presentation(const ooa_dts_config& c) {
+        using enum ooa::DtsPresentation;
+        switch (c.presentation) {
+        case OOA_DTS_COMPATIBILITY_BED: return compatibility_bed;
+        case OOA_DTS_HD_MODE1_V1: return hd_mode1_v1;
+        case OOA_DTS_HD_OBJECTS_V1:
+            return c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES ? hd_expanded_sources : hd_objects_v1;
+        default: return automatic;
+        }
+    }
+#endif
+
     ooa_dts_reader(const ooa_dts_config& c, std::bitset<256> selected)
         : packets(c.input_mode == OOA_ACCESS_UNIT),
 #ifdef OOA_HAVE_DTS
-          decoder(c.presentation == OOA_DTS_COMPATIBILITY_BED ? ooa::DtsPresentation::compatibility_bed :
-                  c.presentation == OOA_DTS_HD_MODE1_V1 ? ooa::DtsPresentation::hd_mode1_v1 :
-                  c.presentation == OOA_DTS_HD_OBJECTS_V1 ? ooa::DtsPresentation::hd_objects_v1 :
-                  ooa::DtsPresentation::automatic),
+          decoder(presentation(c)),
 #endif
           epoch(c.epoch), origin(c.source_byte_offset), sample(c.start_sample) {
         if (c.presentation == OOA_DTS_UHD_OBJECTS)
@@ -165,6 +175,8 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
     metadata.standard_heights = pcm.standard_heights;
     metadata.compatibility_fallback = pcm.compatibility_fallback;
     metadata.hd_fold = static_cast<uint32_t>(pcm.hd_fold);
+    metadata.hd_declarations = pcm.hd_declarations;
+    metadata.hd_position_mask = pcm.hd_position_mask;
     for (const auto& object : pcm.objects) record(object.index, true);
     if (r.au == 0) {
         r.roles = std::move(pcm.speakers);
@@ -221,14 +233,16 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 #ifdef OOA_HAVE_DTS_UHD
     ooa_dts_config c{};
     if (auto status = input(config, c, sizeof(uint32_t)); status != OOA_OK) return status;
-    if (c.required_flags & ~uint32_t(OOA_DTS_SELECT_OBJECTS)) return OOA_UNSUPPORTED;
+    if (c.required_flags && c.required_flags != OOA_DTS_SELECT_OBJECTS &&
+        !(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES && c.presentation == OOA_DTS_HD_OBJECTS_V1))
+        return OOA_UNSUPPORTED;
     if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_HD_OBJECTS_V1)
         return OOA_INVALID_ARGUMENT;
 #ifndef OOA_HAVE_DTS
     if (c.presentation != OOA_DTS_UHD_OBJECTS) return OOA_UNSUPPORTED;
 #endif
     std::bitset<256> selected;
-    if (c.required_flags & OOA_DTS_SELECT_OBJECTS) {
+    if (c.required_flags == OOA_DTS_SELECT_OBJECTS) {
         if (c.presentation != OOA_DTS_UHD_OBJECTS) return OOA_UNSUPPORTED;
         if (c.struct_size < OOA_END_FIELD(ooa_dts_config, object_ids)) return OOA_ABI_MISMATCH;
         if (!c.object_count || c.object_count > OOA_DTS_MAX_OBJECT_IDS) return OOA_INVALID_ARGUMENT;

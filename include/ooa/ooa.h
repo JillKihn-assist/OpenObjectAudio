@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 14u
+#define OOA_ABI_MINOR 15u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -685,8 +685,12 @@ enum {
        This flag applies only to ooa_capability_query. */
     OOA_DTS_MODE1_SCENE = 8u,
     /* ABI 1.14. Query OOA_CAP_DTS_DECODE for OOA_DTS_HD_OBJECTS_V1.
-       Use one HD query flag at a time. Neither is a reader config flag. */
-    OOA_DTS_HD_OBJECT_SCENE = 16u
+       This flag applies only to ooa_capability_query. */
+    OOA_DTS_HD_OBJECT_SCENE = 16u,
+    /* ABI 1.15. Query OOA_CAP_DTS_DECODE with this flag alone. Set it
+       in ooa_dts_config for OOA_DTS_HD_OBJECTS_V1 to enable expanded
+       sources. Keep object_count zero. */
+    OOA_DTS_HD_EXPANDED_SOURCES = 32u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1247,14 +1251,19 @@ enum {
     OOA_DTS_HD_MODE1_V1,
     /* ABI 1.14. Experimental HD objects v1 extends the Mode 1 subset
        with a 5.1 bed and one D0 point, or a 7.1.4 bed and two Mode 0
-       D1 points. Same IDs and config rules. Read hd_fold on each AU. */
+       D1 points. Use the same point IDs and read hd_fold on each AU.
+       ABI 1.15 adds D0 front components and D4 points only when the
+       reader sets OOA_DTS_HD_EXPANDED_SOURCES. */
     OOA_DTS_HD_OBJECTS_V1 = 4
 };
 /* ABI 1.14. How HD point contributions were removed from the bed. */
 enum {
     OOA_DTS_FOLD_NONE = 0,     /* Channel or UHD presentation. */
     OOA_DTS_FOLD_EXPLICIT = 1, /* Fold rows carried in the AU. */
-    OOA_DTS_FOLD_POSITION = 2  /* Approximate VBAP gains from point positions. */
+    OOA_DTS_FOLD_POSITION = 2, /* Approximate VBAP gains from point positions. */
+    /* ABI 1.15, with OOA_DTS_HD_EXPANDED_SOURCES. */
+    OOA_DTS_FOLD_COMPONENTS = 3, /* One declaration with separate C, L, R planes. */
+    OOA_DTS_FOLD_MIXED = 4       /* Explicit rows and approximate position gains. */
 };
 enum { OOA_DTS_MAX_OBJECT_IDS = 32 };
 enum {
@@ -1274,7 +1283,9 @@ typedef struct {
        OOA_DTS_SELECT_OBJECTS and list 1..32 distinct object (0..223)
        or group (224..255) IDs. This replaces defaults before group masks
        are applied. Missing IDs contribute no elements. Selection stays
-       fixed across reset and clone. Zero count and flags use defaults. */
+       fixed across reset and clone. Zero count and flags use defaults.
+       ABI 1.15. OOA_DTS_HD_OBJECTS_V1 accepts either zero flags or
+       OOA_DTS_HD_EXPANDED_SOURCES, both with zero object_count. */
     uint32_t object_count;
     uint8_t object_ids[OOA_DTS_MAX_OBJECT_IDS];
 } ooa_dts_config;
@@ -1287,11 +1298,16 @@ typedef struct {
     /* ABI 1.11. UHD object and group IDs including inherited definitions.
        ID n is bit (n % 32) of word (n / 32). active_ids reports effective
        activity after selection and group masks. Both HD object presentations
-       mark the current point indices (0..3) in both sets. AUTO and
-       COMPATIBILITY_BED leave both sets empty. */
+       mark the delivered point indices in both sets, including each
+       component of an expanded source. AUTO and COMPATIBILITY_BED
+       leave both sets empty. */
     uint32_t available_ids[8], active_ids[8];
     /* ABI 1.14. OOA_DTS_FOLD_* for this AU, independent of standard_heights. */
     uint32_t hd_fold;
+    /* ABI 1.15. HD source declarations before expansion, and one bit per
+       delivered point index using position-derived inverse folding.
+       Both fields are zero for channel and UHD presentations. */
+    uint32_t hd_declarations, hd_position_mask;
 } ooa_dts_info;
 
 /* create/receive clear the output handle before validation. Frame getters,

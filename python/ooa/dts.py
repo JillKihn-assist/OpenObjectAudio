@@ -7,13 +7,13 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Iterable, Iterator
 
-from . import (ACCESS_UNIT, BYTE_STREAM, END, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
+from . import (ACCESS_UNIT, BYTE_STREAM, DTS_HD_EXPANDED_SOURCES, END, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
                CapabilityError, ClosedError, Error, _decoder_diagnostic, signed, sized, unsigned)
 from .scene import NativeFrame, _has_field
 
 PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x", "hd_ma_x_imax", "express", "uhd_xll")
 PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2, "hd_mode1_v1": 3, "hd_objects_v1": 4}
-HD_FOLDS = {1: "explicit", 2: "position"}
+HD_FOLDS = {1: "explicit", 2: "position", 3: "components", 4: "mixed"}
 SELECT_OBJECTS = 4
 MAX_OBJECT_IDS = 32
 
@@ -27,7 +27,8 @@ class Config(C.Structure):
 class Info(C.Structure):
     _fields_ = OUT_HEADER + [("profile", U32), ("compatibility_fallback", U32),
                              ("standard_heights", U32), ("access_unit_bytes", U32),
-                             ("available_ids", U32 * 8), ("active_ids", U32 * 8), ("hd_fold", U32)]
+                             ("available_ids", U32 * 8), ("active_ids", U32 * 8), ("hd_fold", U32),
+                             ("hd_declarations", U32), ("hd_position_mask", U32)]
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,8 @@ class DtsInfo:
     available_ids: tuple[int, ...] | None = None
     active_ids: tuple[int, ...] | None = None
     hd_fold: str | None = None
+    hd_declarations: int | None = None
+    hd_position_ids: tuple[int, ...] | None = None
 
 
 def _ids(words) -> tuple[int, ...]:
@@ -61,8 +64,13 @@ class DtsFrame(NativeFrame):
         if _has_field(info, "active_ids") and (profile == "uhd_xll" or any(info.available_ids)):
             available, active = _ids(info.available_ids), _ids(info.active_ids)
         fold = HD_FOLDS.get(info.hd_fold) if _has_field(info, "hd_fold") else None
+        declarations = position_ids = None
+        if _has_field(info, "hd_declarations") and info.hd_declarations:
+            declarations = info.hd_declarations
+            if _has_field(info, "hd_position_mask"):
+                position_ids = _ids((info.hd_position_mask,))
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
-                       available, active, fold)
+                       available, active, fold, declarations, position_ids)
 
 
 def _timeline(epoch: int, start_sample: int, source_byte_offset: int):
@@ -82,7 +90,8 @@ class DtsReader:
     For uhd_objects, object_ids selects 1–32 distinct bitstream object or group IDs
     before group masks apply. None uses stream defaults. Reset and clone keep the selection.
     hd_mode1_v1 requires a 7.1.4 bed with explicit fold rows. hd_objects_v1 also
-    accepts a 5.1 bed or position-based folds. Both support preroll and deliver all points.
+    accepts a 5.1 bed or position-based folds and enables expanded sources when
+    available (ABI 1.15). Both support preroll and deliver all points.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
@@ -103,11 +112,14 @@ class DtsReader:
             config.required_flags = SELECT_OBJECTS
             config.object_count = len(ids)
             config.object_ids[:len(ids)] = ids
-        if presentation in ("hd_mode1_v1", "hd_objects_v1"):
-            supported = (library.can_decode_dts_mode1() if presentation == "hd_mode1_v1"
-                         else library.can_decode_dts_hd_objects())
-            if not supported:
+        if presentation == "hd_mode1_v1":
+            if not library.can_decode_dts_mode1():
                 raise CapabilityError(presentation)
+        elif presentation == "hd_objects_v1":
+            if not library.can_decode_dts_hd_objects():
+                raise CapabilityError(presentation)
+            if library.can_decode_dts_hd_expanded_sources():
+                config.required_flags = DTS_HD_EXPANDED_SOURCES
         else:
             library.require("dts_uhd_objects" if presentation == "uhd_objects" else "dts_decode")
         config.input_mode = BYTE_STREAM if input_mode == "byte_stream" else ACCESS_UNIT

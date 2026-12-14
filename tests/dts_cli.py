@@ -21,20 +21,31 @@ BED_714 = [(0, "front_left"), (1, "front_right"), (2, "centre"), (3, "lfe"),
 BED_51 = BED_714[:4] + [(4, "surround_left"), (5, "surround_right")]
 
 
-def d1_wave(channel, i):
-    """Second AU of the D1 fixture, signed 20-bit waveforms in 24-bit units."""
+def hd_wave(channel, i, au, bits=24):
+    """Signed HD fixture waveforms in 24-bit units."""
     sign = -1 if (i >> channel) & 1 else 1
-    return sign * ((channel + 1) * 701 + 187 + i) * 16
+    return sign * ((channel + 1) * 701 + 187 * au + i) * (1 << (24 - bits))
 
 
-def d1_rendered_left(i):
+def hd_rendered_left(i, left, right, height, bits):
     # Inverse fold ramps from the two ±34.5° / 12° gains to [1, 0].
-    # Panning places the first point on L immediately at the AU boundary.
+    # Panning places the left point on L immediately at the AU boundary.
     mix = (-1 if i & 1 else 1) * (2 * 1301 + i)
-    top = math.floor(d1_wave(2, i) * GAIN + 0.5)
-    first, second = d1_wave(0, i), d1_wave(1, i)
+    top = math.floor(hd_wave(height, i, 1, bits) * GAIN + 0.5)
+    first, second = hd_wave(left, i, 1, bits), hd_wave(right, i, 1, bits)
     transition = (1 - i / 512) * ((1 - 0.915177954699) * first - 0.130516743632 * second)
     return (mix - top + transition) / 2**23
+
+
+def lcr_rendered_sample(index):
+    # Unity panning restores each separated C/L/R component to its own
+    # speaker. Only the four height signals move out of the input mix.
+    au, i = divmod(index, 512)
+    mix = [(-1 if i & 1 else 1) * (c * 1301 + i) for c in (2, 3, 1, 4, 5, 6, 7, 8)]
+    tops = [hd_wave(c, i, au) for c in range(3, 7)]
+    for dest, sample in zip((0, 1, 6, 7), tops):
+        mix[dest] -= math.floor(sample * GAIN + 0.5)
+    return [v / 2**23 for v in mix + tops]
 
 
 def source_pair(i):
@@ -99,7 +110,7 @@ class DtsCliTests(unittest.TestCase):
         self.assertTrue(all(math.isfinite(v) for plane in pcm for v in plane))
         return report, segment, pcm
 
-    def hd_frames(self, path, option, codec, speakers, count, fold):
+    def hd_frames(self, path, option, codec, speakers, count, fold, *, declarations=None, position_ids=()):
         data = path.read_bytes()
         offsets = [0, data.index(bytes.fromhex("7ffe8001"), 4), len(data)]
         report = rows(self.invoke("inspect", path, option, "--stream", "0").stdout)
@@ -118,6 +129,12 @@ class DtsCliTests(unittest.TestCase):
             self.assertIs(row["standard_heights"], speakers == BED_714)
             self.assertFalse(row["compatibility_fallback"])
             self.assertEqual(row.get("hd_fold"), fold if self.caps["abi_minor"] >= 14 else None)
+            if self.caps["abi_minor"] >= 15:
+                self.assertEqual(row["hd_declarations"], count if declarations is None else declarations)
+                self.assertEqual(row["hd_position_ids"], list(position_ids))
+            else:
+                self.assertNotIn("hd_declarations", row)
+                self.assertNotIn("hd_position_ids", row)
             self.assertEqual(row["dts_available_ids"], list(range(count)))
             self.assertEqual(row["dts_active_ids"], list(range(count)))
             self.assertEqual(row["signal_ids"], bed_signals + points)
@@ -179,7 +196,8 @@ class DtsCliTests(unittest.TestCase):
         frames = self.hd_frames(small, "--dts-hd-objects", "dts_hd_objects_v1", BED_51, 1, "explicit")
         self.check_point(frames[0]["updates"][0], 0, 25.5)
         self.check_point(frames[1]["updates"][0], -30, 0)
-        frames = self.hd_frames(pair, "--dts-hd-objects", "dts_hd_objects_v1", BED_714, 2, "position")
+        frames = self.hd_frames(pair, "--dts-hd-objects", "dts_hd_objects_v1", BED_714, 2, "position",
+                                position_ids=(0, 1))
         for index, sign in enumerate((-1, 1)):
             self.check_point(frames[0]["updates"][index], sign * 34.5, 12)
             self.check_point(frames[1]["updates"][index], sign * 30, 0)
@@ -217,12 +235,54 @@ class DtsCliTests(unittest.TestCase):
                     self.assertEqual(pcm[0][512:], left)
                     self.assertNotEqual(pcm[0][:512], left)
                 else:
-                    self.assertLess(max(abs(v - d1_rendered_left(i))
+                    self.assertLess(max(abs(v - hd_rendered_left(i, 0, 1, 2, 20))
                                         for i, v in enumerate(pcm[0][512:])), 3e-8)
                     # The points land on the two front speakers in AU 2.
                     # Only the four signed 20-bit height signals reach the tops.
                     for channel, plane in enumerate(pcm[8:], 2):
-                        self.assertEqual(plane[512:], [d1_wave(channel, i) / 2**23 for i in range(512)])
+                        self.assertEqual(plane[512:], [hd_wave(channel, i, 1, 20) / 2**23 for i in range(512)])
+
+    def test_hd_expanded_sources(self):
+        enabled = self.caps["abi_minor"] >= 15 and self.features["dts_decode"]
+        self.assertIs(self.caps["dts_hd_expanded_sources"], enabled)
+        lcr = self.work / "d0-lcr.dts"
+        mixed = self.work / "d4-mixed.dts"
+        for path in (lcr, mixed):
+            if self.caps["dts_hd_mode1_v1"]:
+                refused = self.invoke("inspect", path, "--dts-hd-mode1", code=1)
+                self.assertFalse(refused.stdout)
+                self.assertEqual(json.loads(refused.stderr.splitlines()[0])["status"], -4)
+            if not enabled:
+                self.assertFalse(self.invoke("inspect", path, "--dts-hd-objects", code=1).stdout)
+        if not enabled:
+            return
+        frames = self.hd_frames(lcr, "--dts-hd-objects", "dts_hd_objects_v1", BED_714, 3, "components",
+                                declarations=1)
+        for frame in frames:
+            for step, azimuth in zip(frame["updates"], (0, -30, 30)):
+                self.check_point(step, azimuth, 0)
+        frames = self.hd_frames(mixed, "--dts-hd-objects", "dts_hd_objects_v1", BED_714, 5, "mixed",
+                                position_ids=(1, 4))
+        angles = [[(0, 25.5), (-34.5, 12), (-30, 0), (-145.5, 28.5), (34.5, 12)],
+                  [(-110, 0), (-30, 0), (30, 0), (145.5, 27), (30, 0)]]
+        for frame, points in zip(frames, angles):
+            for step, point in zip(frame["updates"], points):
+                self.check_point(step, *point)
+        if not (self.features["scene_render"] and (self.features["oamd_render"] or self.features["truehd_render"])):
+            return
+        for path, fold, declarations, ids in ((lcr, "components", 1, []), (mixed, "mixed", 5, [1, 4])):
+            with self.subTest(source=path):
+                report, segment, pcm = self.render(path, "7.1.4", "--dts-hd-objects")
+                self.assertEqual([(s["role"], s["name"]) for s in segment["speakers"]], BED_714)
+                self.assertEqual([len(p) for p in pcm], [1024] * 12)
+                self.assertEqual([(r["hd_fold"], r["hd_declarations"], r["hd_position_ids"])
+                                  for r in report if r["type"] == "frame"], [(fold, declarations, ids)] * 2)
+                if path == lcr:
+                    for i, samples in enumerate(zip(*pcm)):
+                        self.assertEqual(list(samples), lcr_rendered_sample(i), f"sample {i}")
+                else:
+                    self.assertLess(max(abs(v - hd_rendered_left(i, 1, 4, 5, 24))
+                                        for i, v in enumerate(pcm[0][512:])), 3e-8)
 
     def test_mode1_speakers_and_binaural(self):
         if not self.caps["dts_hd_mode1_v1"]:
@@ -330,6 +390,8 @@ class DtsCliTests(unittest.TestCase):
             self.assertEqual((row["start_sample"], row["sample_count"], row["sample_rate"]), (n * 1024, 1024, 48000))
             self.assertEqual((row["dts_profile"], row["profile"], row["scene_bound"]), (9, 0, True))
             self.assertNotIn("hd_fold", row)
+            self.assertNotIn("hd_declarations", row)
+            self.assertNotIn("hd_position_ids", row)
             # Object 7 selects waveform 1 of chunk 3, object 11 selects waveform 0.
             self.assertEqual(row["signal_ids"], [769, 770])
             self.assertEqual({e["id"]: (e["kind"], e["signals"]) for e in row["elements"]},

@@ -208,6 +208,9 @@ class WrapperTests(unittest.TestCase):
                 self.assertEqual(missing.exception.feature, presentation)
         with patch.object(self.library, "abi", (1, 13)), self.assertRaises(ooa.CapabilityError):
             self.library.dts_reader(presentation="hd_objects_v1")
+        expanded = self.library.can_decode_dts_hd_expanded_sources()
+        self.assertEqual(report["dts_hd_expanded_sources"], expanded)
+        self.assertEqual(expanded, self.library.abi >= (1, 15) and features["dts_decode"])
         if not features["dts_decode"]:
             self.assertFalse(features["dts_fixed_heights"])
             with self.assertRaises(ooa.CapabilityError) as missing:
@@ -500,6 +503,9 @@ class DtsReaderTests(unittest.TestCase):
             if cls.library.can_decode_dts_hd_objects():
                 cls.hd_51 = (Path(directory) / "d0-51.dts").read_bytes()
                 cls.hd_position = (Path(directory) / "d1-position.dts").read_bytes()
+            if cls.library.can_decode_dts_hd_expanded_sources():
+                cls.hd_lcr = (Path(directory) / "d0-lcr.dts").read_bytes()
+                cls.hd_mixed = (Path(directory) / "d4-mixed.dts").read_bytes()
             if cls.features["dts_uhd_objects"]:
                 cls.objects = (Path(directory) / "objects.dtsuhd").read_bytes()
                 cls.smooth = (Path(directory) / "smooth.dtsuhd").read_bytes()
@@ -732,6 +738,8 @@ class DtsReaderTests(unittest.TestCase):
                     self.assertEqual(meta.profile, "hd_ma" if d == 3 else "hd_ma_x_imax")
                     self.assertEqual((meta.available_ids, meta.active_ids), (ids, ids))
                     self.assertEqual(meta.hd_fold, "explicit" if self.library.abi >= (1, 14) else None)
+                    self.assertEqual((meta.hd_declarations, meta.hd_position_ids),
+                                     (len(ids), ()) if self.library.abi >= (1, 15) else (None, None))
                     self.assertTrue(meta.standard_heights)
                     self.assertFalse(meta.compatibility_fallback)
                     offset += meta.access_unit_bytes
@@ -766,6 +774,9 @@ class DtsReaderTests(unittest.TestCase):
                     meta, scene = frame.dts_info(), frame.copy()
                     ids = tuple(range(len(positions[au])))
                     self.assertEqual((meta.available_ids, meta.active_ids, meta.hd_fold), (ids, ids, fold))
+                    if self.library.abi >= (1, 15):
+                        self.assertEqual(meta.hd_declarations, len(ids))
+                        self.assertEqual(meta.hd_position_ids, ids if fold == "position" else ())
                     self.assertEqual((scene.start_sample, scene.sample_count, scene.sample_rate),
                                      (512 * au, 512, 48000))
                     self.assertEqual(meta.standard_heights, channels == 12)
@@ -775,6 +786,37 @@ class DtsReaderTests(unittest.TestCase):
                         self.assertEqual([s.name for s in bed.speakers], [
                             "front_left", "front_right", "centre", "lfe", "surround_left", "surround_right"])
                     self.assert_hd_points(scene, au, ids, bits, positions[au])
+
+    def test_hd_expanded_sources(self):
+        if not self.library.can_decode_dts_hd_expanded_sources():
+            self.skipTest("requires DTS-HD expanded sources")
+        lcr = [(0, 0), (-30, 0), (30, 0)]
+        mixed = ([(0, 25.5), (-34.5, 12), (-30, 0), (-145.5, 28.5), (34.5, 12)],
+                 [(-110, 0), (-30, 0), (30, 0), (145.5, 27), (30, 0)])
+        for raw, fold, declarations, positional, angles in (
+                (self.hd_lcr, "components", 1, (), (lcr, lcr)),
+                (self.hd_mixed, "mixed", 5, (1, 4), mixed)):
+            with self.library.dts_reader(presentation="hd_objects_v1") as reader:
+                first, second = reader.decode([raw])
+            for au, frame in enumerate((first, second)):
+                with self.subTest(fold=fold, au=au), frame:
+                    meta, scene = frame.dts_info(), frame.copy()
+                    ids = tuple(range(len(angles[au])))
+                    self.assertEqual((meta.hd_fold, meta.hd_declarations, meta.hd_position_ids),
+                                     (fold, declarations, positional))
+                    self.assertEqual((meta.available_ids, meta.active_ids), (ids, ids))
+                    self.assertEqual((meta.standard_heights, len(scene.elements[0].speakers)), (True, 12))
+                    self.assert_hd_points(scene, au, ids, 24, angles[au])
+
+        with patch.object(self.library, "abi", (1, 14)), self.library.dts_reader(
+                presentation="hd_objects_v1") as old:
+            self.assertFalse(self.library.can_decode_dts_hd_expanded_sources())
+            with next(old.decode([self.hd_position])) as frame:
+                self.assertEqual(frame.dts_info().hd_fold, "position")
+            old.reset()
+            with self.assertRaises(ooa.Error) as failure:
+                next(old.decode([self.hd_lcr]))
+            self.assertEqual(failure.exception.status_name, "unsupported")
 
     def test_hd_mode1_preroll_and_presentation(self):
         if not self.library.can_decode_dts_mode1():
@@ -793,12 +835,14 @@ class DtsReaderTests(unittest.TestCase):
             self.assertEqual(failed.exception.status_name, "unsupported")
             first, second = reader.decode([raw[:split], raw[split:]])
             with first, second:
-                self.assertEqual(first.dts_info().profile, meta.profile)
-                # Limit the provider to the ABI 1.13 prefix, leaving a stale value beyond it.
-                prefix = ooa.dts.Info(struct_size=ooa.dts.Info.hd_fold.offset, hd_fold=2)
-                expected = replace(first.dts_info(), hd_fold=None)
-                with patch.object(ooa.dts, "sized", return_value=prefix):
-                    self.assertEqual(first.dts_info(), expected)
+                full = first.dts_info()
+                self.assertEqual(full.profile, meta.profile)
+                # Limit writes to the 1.13 and 1.14 prefixes, leaving stale values after each.
+                for field, fold in ((ooa.dts.Info.hd_fold, None), (ooa.dts.Info.hd_declarations, full.hd_fold)):
+                    prefix = ooa.dts.Info(struct_size=field.offset, hd_fold=2, hd_declarations=5, hd_position_mask=18)
+                    with patch.object(ooa.dts, "sized", return_value=prefix):
+                        self.assertEqual(first.dts_info(), replace(full, hd_fold=fold, hd_declarations=None,
+                                                                   hd_position_ids=None))
                 reader.reset(epoch=0, start_sample=512, source_byte_offset=split)
                 reader.preroll(raw[:split])
                 target, = reader.decode([raw[split:]])

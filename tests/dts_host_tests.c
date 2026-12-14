@@ -2,6 +2,7 @@
 #include <ooa/ooa.h>
 
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,12 +34,17 @@ static int supported(uint32_t feature) {
     return info.supported != 0;
 }
 
-static ooa_dts_reader* create(uint32_t mode, uint32_t presentation) {
-    const ooa_dts_config cfg = {.struct_size = sizeof(cfg), .input_mode = mode, .presentation = presentation,
-                                .epoch = epoch, .start_sample = -samples, .source_byte_offset = origin};
+static ooa_dts_reader* create_with_flags(uint32_t mode, uint32_t presentation, uint32_t flags) {
+    const ooa_dts_config cfg = {.struct_size = sizeof(cfg), .required_flags = flags, .input_mode = mode,
+                                .presentation = presentation, .epoch = epoch, .start_sample = -samples,
+                                .source_byte_offset = origin};
     ooa_dts_reader* r = NULL;
     CHECK(api.dts_create(&cfg, &r) == OOA_OK && r);
     return r;
+}
+
+static ooa_dts_reader* create(uint32_t mode, uint32_t presentation) {
+    return create_with_flags(mode, presentation, 0);
 }
 
 static ooa_signal_view signal_at(const ooa_frame* f, uint32_t channel) {
@@ -85,7 +91,13 @@ static void verify(const ooa_frame* f, uint32_t index, uint32_t bytes, uint32_t 
     CHECK(details.profile == (channels == 2 ? OOA_DTS_CORE : OOA_DTS_HD_MA_X));
     CHECK(details.standard_heights == (channels == 12) && !details.compatibility_fallback);
 #if OOA_ABI_MINOR >= 14
-    if (api.abi_minor >= 14) CHECK(details.written_size == sizeof(details) && details.hd_fold == OOA_DTS_FOLD_NONE);
+    if (api.abi_minor >= 14)
+        CHECK(details.written_size >= offsetof(ooa_dts_info, hd_fold) + sizeof(details.hd_fold) &&
+              details.hd_fold == OOA_DTS_FOLD_NONE);
+#endif
+#if OOA_ABI_MINOR >= 15
+    if (api.abi_minor >= 15)
+        CHECK(details.written_size == sizeof(details) && !details.hd_declarations && !details.hd_position_mask);
 #endif
     verify_bed(f, channels);
     /* First signed 24-bit samples from dts_audio.hpp in playback order,
@@ -308,6 +320,23 @@ static void hd_capability(int enabled, uint32_t minor, uint32_t presentation, ui
     ooa_dts_reader* reader = NULL;
     if (!enabled) CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
     cfg.required_flags = flag;
+#if OOA_ABI_MINOR >= 15
+    if (flag == OOA_DTS_HD_EXPANDED_SOURCES) {
+        q.required_flags = flag | OOA_DTS_HD_OBJECT_SCENE;
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        if (enabled) {
+            cfg.object_count = 1;
+            CHECK(api.dts_create(&cfg, &reader) == OOA_INVALID_ARGUMENT && !reader);
+            cfg.object_count = 0;
+        } else CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+        cfg.required_flags |= OOA_DTS_SELECT_OBJECTS;
+        CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+        cfg.required_flags = flag;
+        for (cfg.presentation = OOA_DTS_AUTO; cfg.presentation < OOA_DTS_HD_OBJECTS_V1; ++cfg.presentation)
+            CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+        return;
+    }
+#endif
     CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
     cfg.required_flags = OOA_DTS_SELECT_OBJECTS;
     cfg.object_count = 1;
@@ -317,8 +346,29 @@ static void hd_capability(int enabled, uint32_t minor, uint32_t presentation, ui
 struct hd_case {
     const char* file;
     unsigned count, channels;
-    int positional;
+    enum { rows, positional, components, mixed } fold;
 };
+
+static uint32_t position_mask(const struct hd_case* test) {
+    return test->fold == mixed ? 0x12u : test->fold == positional ? 3u : 0u;
+}
+
+#if OOA_ABI_MINOR >= 14
+static void verify_fold(const ooa_dts_info* info, const struct hd_case* test) {
+    if (api.abi_minor < 14) return;
+    CHECK(info->written_size >= offsetof(ooa_dts_info, hd_fold) + sizeof(info->hd_fold));
+    if (test->fold == rows) CHECK(info->hd_fold == OOA_DTS_FOLD_EXPLICIT);
+    if (test->fold == positional) CHECK(info->hd_fold == OOA_DTS_FOLD_POSITION);
+#if OOA_ABI_MINOR >= 15
+    if (api.abi_minor < 15) return;
+    CHECK(info->written_size == sizeof(*info));
+    if (test->fold == components) CHECK(info->hd_fold == OOA_DTS_FOLD_COMPONENTS);
+    if (test->fold == mixed) CHECK(info->hd_fold == OOA_DTS_FOLD_MIXED);
+    CHECK(info->hd_declarations == (test->fold == components ? 1 : test->count));
+    CHECK(info->hd_position_mask == position_mask(test));
+#endif
+}
+#endif
 
 static uint32_t verify_hd(const ooa_frame* f, const struct hd_case* test, unsigned au, uint32_t offset) {
     const unsigned count = test->count, channels = test->channels;
@@ -332,12 +382,9 @@ static uint32_t verify_hd(const ooa_frame* f, const struct hd_case* test, unsign
     ooa_dts_info details = {.struct_size = sizeof(details)};
     CHECK(api.dts_frame_info(f, &details) == OOA_OK && details.access_unit_bytes && !details.compatibility_fallback);
     CHECK(details.standard_heights == (channels == 12));
-    CHECK(details.profile == (count == 4 ? OOA_DTS_HD_MA : OOA_DTS_HD_MA_X_IMAX));
+    CHECK(details.profile == (count >= 4 ? OOA_DTS_HD_MA : OOA_DTS_HD_MA_X_IMAX));
 #if OOA_ABI_MINOR >= 14
-    if (api.abi_minor >= 14) {
-        CHECK(details.written_size == sizeof(details));
-        CHECK(details.hd_fold == (test->positional ? OOA_DTS_FOLD_POSITION : OOA_DTS_FOLD_EXPLICIT));
-    }
+    verify_fold(&details, test);
 #endif
     for (unsigned word = 0; word < 8; ++word) {
         const unsigned mask = word ? 0 : (1u << count) - 1;
@@ -362,11 +409,15 @@ static uint32_t verify_hd(const ooa_frame* f, const struct hd_case* test, unsign
         CHECK(u.first.gain == 1 && u.last.gain == 1);
         const ooa_vec3 p = u.first.position;
         CHECK(p.x == u.last.position.x && p.y == u.last.position.y && p.z == u.last.position.z);
-        if (i == 0 || test->positional) {
+        const int derived = (position_mask(test) >> i) & 1;
+        if (test->fold == components) {
+            const double x[] = {0, -0.5, 0.5};
+            CHECK(fabs(p.x - x[i]) < 1e-12 && fabs(p.y - (i ? sqrt(0.75) : 1)) < 1e-12 && p.z == 0);
+        } else if (i == 0 || derived) {
             const double degree = acos(-1.0) / 180.0;
             const double explicit_azimuth = au ? (channels == 6 ? -30 : -110) : 0;
-            const double azimuth = test->positional ? (i ? 1 : -1) * (au ? 30 : 34.5) : explicit_azimuth;
-            const double elevation = au ? 0 : test->positional ? 12 : 25.5;
+            const double azimuth = derived ? (i + 1 == count ? 1 : -1) * (au ? 30 : 34.5) : explicit_azimuth;
+            const double elevation = au ? 0 : derived ? 12 : 25.5;
             CHECK(fabs(p.x - sin(azimuth * degree) * cos(elevation * degree)) < 1e-12);
             CHECK(fabs(p.y - cos(azimuth * degree) * cos(elevation * degree)) < 1e-12);
             CHECK(fabs(p.z - sin(elevation * degree)) < 1e-12);
@@ -395,12 +446,14 @@ static void render_hd(ooa_frame* const frames[2], const struct hd_case* test) {
     for (unsigned au = 0; au < 2; ++au) {
         CHECK(api.renderer_process(renderer, frames[au], &buffer, &result) == OOA_OK);
         CHECK(result.output_frames == samples && result.start_sample == ((int64_t)au - 1) * samples);
-        if (test->channels == 6 || test->positional) {
-            /* AU 1 puts each point exactly on its front speaker. */
-            if (!au) continue;
+        if (test->channels == 6 || test->fold == positional || test->fold == components) {
+            /* Each component stays on C, L or R. The other two fixtures
+               put their points on front speakers in the second AU. */
+            if (!au && test->fold != components) continue;
             for (unsigned c = 0; c < test->channels; ++c) {
                 const float* bed = signal_at(frames[au], c).samples;
-                const float* point = c < test->count ? signal_at(frames[au], test->channels + c).samples : NULL;
+                const unsigned index = test->fold == components ? (c + 1) % 3 : c;
+                const float* point = c < test->count ? signal_at(frames[au], test->channels + index).samples : NULL;
                 for (unsigned t = 0; t < samples; ++t)
                     CHECK(fabs(pcm[c][t] - (bed[t] + (point ? point[t] : 0))) < 1e-8);
             }
@@ -425,8 +478,16 @@ static void render_hd(ooa_frame* const frames[2], const struct hd_case* test) {
     api.renderer_destroy(renderer);
 }
 
-static void hd_scenes(const char* dir, const uint8_t* fixed, uint32_t bytes, uint32_t presentation) {
-    ooa_dts_reader* packets = create(OOA_ACCESS_UNIT, presentation);
+static void reject_hd(uint32_t presentation, const uint8_t* data, uint32_t length) {
+    ooa_dts_reader* strict = create(OOA_ACCESS_UNIT, presentation);
+    ooa_frame* out = NULL;
+    uint32_t used;
+    CHECK(api.dts_push(strict, data, length, &used, &out) == OOA_UNSUPPORTED && !out);
+    api.dts_destroy(strict);
+}
+
+static void hd_scenes(const char* dir, const uint8_t* fixed, uint32_t bytes, uint32_t presentation, uint32_t flags) {
+    ooa_dts_reader* packets = create_with_flags(OOA_ACCESS_UNIT, presentation, flags);
     ooa_dts_reader* copy = packets;
     CHECK(api.dts_clone(packets, epoch + 1, &copy) == OOA_UNSUPPORTED && !copy);
     ooa_frame* out = NULL;
@@ -441,21 +502,24 @@ static void hd_scenes(const char* dir, const uint8_t* fixed, uint32_t bytes, uin
     /* Keep the packet reader running across changes of object count and
        fold. The bed change to 5.1 starts a separate timeline. */
     const struct hd_case files[] = {
-        {"d3.dts", 4, 12, 0}, {"d1.dts", 2, 12, 0}, {"d0.dts", 1, 12, 0},
-        {"d1-position.dts", 2, 12, 1}, {"d0-51.dts", 1, 6, 0}};
+        {"d3.dts", 4, 12, rows}, {"d1.dts", 2, 12, rows}, {"d0.dts", 1, 12, rows},
+        {"d1-position.dts", 2, 12, positional}, {"d0-lcr.dts", 3, 12, components},
+        {"d4-mixed.dts", 5, 12, mixed}, {"d0-51.dts", 1, 6, rows}};
     uint8_t data[capacity];
     uint32_t base = 0, index = 0;
     for (unsigned k = 0; k < sizeof(files) / sizeof(files[0]); ++k) {
         const struct hd_case* test = &files[k];
         const unsigned count = test->count;
-        const int extended = test->channels == 6 || test->positional;
+        const int extended = test->channels == 6 || test->fold != rows;
+        const int expanded = test->fold == components || test->fold == mixed;
         if (extended && presentation == OOA_DTS_HD_MODE1_V1) continue;
+        if (expanded && !flags) continue;
         if (test->channels == 6) {
             CHECK(api.dts_reset(packets, epoch, -samples, origin) == OOA_OK);
             base = index = 0;
         }
         const uint32_t size = load(dir, test->file, data);
-        ooa_dts_reader* stream = create(OOA_BYTE_STREAM, presentation);
+        ooa_dts_reader* stream = create_with_flags(OOA_BYTE_STREAM, presentation, flags);
         ooa_frame* frames[2];
         uint32_t received = 0, offset = 0;
         for (unsigned au = 0; au < 2; ++au) {
@@ -486,11 +550,8 @@ static void hd_scenes(const char* dir, const uint8_t* fixed, uint32_t bytes, uin
                 CHECK(!details.available_ids[0] && !details.active_ids[0]);
                 api.frame_release(out);
                 api.dts_destroy(automatic);
-                if (extended) {
-                    ooa_dts_reader* strict = create(OOA_ACCESS_UNIT, OOA_DTS_HD_MODE1_V1);
-                    CHECK(api.dts_push(strict, data, length, &used, &out) == OOA_UNSUPPORTED && !out);
-                    api.dts_destroy(strict);
-                }
+                if (extended) reject_hd(OOA_DTS_HD_MODE1_V1, data, length);
+                if (expanded) reject_hd(presentation, data, length);
                 if (!index) CHECK(api.dts_preroll(packets, data, length) == OOA_OK);
             }
             out = packet(packets, data + offset, length);
@@ -501,8 +562,7 @@ static void hd_scenes(const char* dir, const uint8_t* fixed, uint32_t bytes, uin
             ooa_dts_info dts = {.struct_size = sizeof(dts)};
             CHECK(api.dts_frame_info(out, &dts) == OOA_OK && dts.active_ids[0] == (1u << count) - 1);
 #if OOA_ABI_MINOR >= 14
-            if (api.abi_minor >= 14)
-                CHECK(dts.hd_fold == (test->positional ? OOA_DTS_FOLD_POSITION : OOA_DTS_FOLD_EXPLICIT));
+            verify_fold(&dts, test);
 #endif
             for (unsigned c = 0; c < info.signal_count; ++c)
                 CHECK(!memcmp(signal_at(out, c).samples, signal_at(frames[au], c).samples, samples * sizeof(float)));
@@ -512,7 +572,8 @@ static void hd_scenes(const char* dir, const uint8_t* fixed, uint32_t bytes, uin
         }
         CHECK(received == size && offset == size && api.dts_finish(stream, &out) == OOA_END && !out);
         api.dts_destroy(stream);
-        if ((count == 1 || test->positional) && supported(OOA_CAP_SCENE_RENDER)) render_hd(frames, test);
+        if ((count == 1 || test->fold == positional || test->fold == components) &&
+            supported(OOA_CAP_SCENE_RENDER)) render_hd(frames, test);
         for (unsigned au = 0; au < 2; ++au) api.frame_release(frames[au]);
         base += size;
     }
@@ -529,6 +590,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 14
     hd_capability(argc == 2, 14, OOA_DTS_HD_OBJECTS_V1, OOA_DTS_HD_OBJECT_SCENE);
+#endif
+#if OOA_ABI_MINOR >= 15
+    hd_capability(argc == 2, 15, OOA_DTS_HD_OBJECTS_V1, OOA_DTS_HD_EXPANDED_SOURCES);
 #endif
     if (argc == 1) {
         CHECK(!supported(OOA_CAP_DTS_DECODE) && !supported(OOA_CAP_DTS_FIXED_HEIGHTS));
@@ -551,10 +615,13 @@ int main(int argc, char** argv) {
     if (api.abi_minor >= 12) preroll(data, fixed / units, residual, size);
 #endif
 #if OOA_ABI_MINOR >= 13
-    if (api.abi_minor >= 13) hd_scenes(argv[1], data, fixed / units, OOA_DTS_HD_MODE1_V1);
+    if (api.abi_minor >= 13) hd_scenes(argv[1], data, fixed / units, OOA_DTS_HD_MODE1_V1, 0);
 #endif
 #if OOA_ABI_MINOR >= 14
-    if (api.abi_minor >= 14) hd_scenes(argv[1], data, fixed / units, OOA_DTS_HD_OBJECTS_V1);
+    if (api.abi_minor >= 14) hd_scenes(argv[1], data, fixed / units, OOA_DTS_HD_OBJECTS_V1, 0);
+#endif
+#if OOA_ABI_MINOR >= 15
+    if (api.abi_minor >= 15) hd_scenes(argv[1], data, fixed / units, OOA_DTS_HD_OBJECTS_V1, OOA_DTS_HD_EXPANDED_SOURCES);
 #endif
     return 0;
 }

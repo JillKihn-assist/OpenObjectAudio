@@ -9,6 +9,8 @@
 
 namespace ooa {
 
+enum class DtsHdFold { none, explicit_rows, position, components, mixed };
+
 // Values match the ExSS portion of ETSI TS 102 114, Table 7-15.
 enum class DtsHdComponentKind : unsigned {
     core = 0x010, xbr = 0x020, xxch = 0x040, x96 = 0x080, lbr = 0x100, xll = 0x200

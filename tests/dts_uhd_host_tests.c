@@ -370,7 +370,12 @@ static void selection(const char* dir, uint8_t* data) {
         if (api.abi_minor == OOA_ABI_MINOR) CHECK(info.required_size == sizeof(info));
         CHECK(info.written_size == (info.required_size < sizeof(info) ? info.required_size : sizeof(info)));
 #if OOA_ABI_MINOR >= 14
-        if (api.abi_minor >= 14) CHECK(info.written_size == sizeof(info) && info.hd_fold == OOA_DTS_FOLD_NONE);
+        if (api.abi_minor >= 14)
+            CHECK(info.written_size >= ids_end + sizeof(info.hd_fold) && info.hd_fold == OOA_DTS_FOLD_NONE);
+#endif
+#if OOA_ABI_MINOR >= 15
+        if (api.abi_minor >= 15)
+            CHECK(info.written_size == sizeof(info) && !info.hd_declarations && !info.hd_position_mask);
 #endif
         for (unsigned i = 0; i < 8; ++i) {
             CHECK(info.available_ids[i] == (i == 7 ? parents : i == 0 ? members : 0));
@@ -389,7 +394,9 @@ static void selection(const char* dir, uint8_t* data) {
         memset(&view, 0xcc, sizeof(view));
         view.struct_size = (uint32_t)n;
         CHECK(api.dts_frame_info(first, &view) == OOA_OK);
-        CHECK(view.written_size == (n < active ? old : n < ids_end ? active : ids_end));
+        // The fields after active_ids are individual uint32_t values.
+        const size_t room = n < info.written_size ? n : info.written_size;
+        CHECK(view.written_size == (n < active ? old : n < ids_end ? active : room - room % sizeof(uint32_t)));
         CHECK(view.required_size == info.required_size);
         CHECK(view.profile == OOA_DTS_UHD_XLL && view.access_unit_bytes > 0);
         if (n >= active) CHECK(view.available_ids[7] == parents);

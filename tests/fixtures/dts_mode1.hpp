@@ -12,58 +12,87 @@ inline void append(Bytes& data, const Bytes& suffix) {
     data.insert(data.end(), suffix.begin(), suffix.end());
 }
 
-enum class Mapping { rows, position, five_one };
+enum class Mapping { rows, position, five_one, components, mixed };
 
-// Two distinct frames. The first object moves from above centre to the
-// left surround. The fourth crosses from the rear left to the rear right.
+inline void overhead(Bits& b, unsigned gain) {
+    b.put(8, 3); b.put(9, 0); b.put(4, 1); b.put(4, 1); b.put(6, 0);
+    b.put(1, 1); b.put(6, 61); b.put(1, 0); b.put(3, 3); b.put(16, 0x886b);
+    b.put(5, 2); b.put(6, 0); b.put(2, 2); b.put(12, 0x3fa);
+    for (unsigned mask : {0x012u, 0x024u, 0x440u, 0x880u}) {
+        b.put(12, mask); b.put(6, gain); b.put(6, 61);
+    }
+    b.crc();
+}
+
+inline void coordinates(Bits& b, unsigned azimuth, unsigned elevation) {
+    b.put(2, 0); b.put(6, 61); b.put(6, 63); b.put(8, azimuth);
+    b.put(7, elevation); b.put(1, 0);
+}
+
+// One declaration followed by three waveform positions and a type-3 map.
+inline Bytes lcr(std::array<unsigned, 3> positions = {120, 100, 140}) {
+    Bits b;
+    b.put(32, 0xf14000d0); b.put(12, 0x302); b.put(12, 0x84b); b.put(8, 4);
+    b.put(3, 5); b.put(20, 0x81000); b.put(20, 0x00940);
+    b.put(4, 3); b.put(7, 32); b.put(2, 3);
+    for (unsigned i = 0; i < positions.size(); ++i) {
+        coordinates(b, positions[i], 60);
+        b.put(2, i == 2 ? 0 : 3);
+    }
+    overhead(b, 55);
+    return b.data;
+}
+
+// Per-point reference rows and moving objects are interleaved in D4.
 inline Bytes metadata(unsigned count, unsigned frame, unsigned centre = 58,
                       Mapping mapping = Mapping::rows, unsigned options = 32) {
+    if (mapping == Mapping::components) return lcr();
     const bool small = mapping == Mapping::five_one;
-    const bool derived = mapping == Mapping::position;
+    const auto derived = [&](unsigned i) {
+        return mapping == Mapping::position || (mapping == Mapping::mixed && (i == 1 || i == 4));
+    };
     Bits b;
     b.put(8, 241); b.put(8, 64); b.put(12, 13); b.put(4, count - 1);
     b.put(4, 3); b.put(5, 0); b.put(3, small ? 0 : 2);
     b.put(small ? 4 : 12, small ? 15 : 0x84b); b.put(8, 0);
     for (unsigned i = 0; i < count; ++i) {
-        b.put(3, small ? 5 : 7); b.put(3, i); b.put(2, !derived); b.put(10, 0);
+        b.put(3, small ? 5 : 7); b.put(3, i); b.put(2, !derived(i)); b.put(10, 0);
     }
-    const auto position = [&](unsigned azimuth, unsigned elevation, unsigned mask,
-                              std::initializer_list<unsigned> codes) {
-        b.put(derived ? 4 : 3, derived); b.put(7, options); b.put(2, 3); b.put(2, 0);
-        b.put(6, 61); b.put(6, 63); b.put(8, azimuth); b.put(7, elevation);
-        b.put(1, 0);
-        if (derived) return;
+    const auto position = [&](unsigned azimuth, unsigned elevation, unsigned mask = 0,
+                              std::initializer_list<unsigned> codes = {}) {
+        const bool implicit = !mask;
+        b.put(implicit ? 4 : 3, implicit); b.put(7, implicit ? options : 32); b.put(2, 3);
+        coordinates(b, azimuth, elevation);
+        if (implicit) return;
         b.put(2, 2); b.put(small ? 6 : 8, mask);
         for (auto gain : codes) b.put(6, gain);
     };
-    if (derived) {
-        position(frame ? 100 : 97, frame ? 60 : 68, 0, {});
-        position(frame ? 140 : 143, frame ? 60 : 68, 0, {});
-    } else if (small && frame) position(100, 60, 2, {61});
-    else if (!frame) position(120, 77, 7, {centre, 46, 46});
-    else position(47, 60, 16, {61});
-    if (!derived && count >= 2) {
-        if (!frame) position(193, 60, 32, {61});
-        else position(140, 60, 4, {61});
-    }
-    if (count == 4) {
-        position(100, 60, 2, {61});
-        if (!frame) position(23, 79, 48, {61, 21});
-        else position(217, 78, 48, {20, 61});
+    for (unsigned i = 0; i < count; ++i) {
+        if (derived(i)) {
+            const bool right = i == count - 1;
+            position(frame ? (right ? 140 : 100) : (right ? 143 : 97), frame ? 60 : 68);
+        } else if (i == 0) {
+            if (!frame) position(120, 77, 7, {centre, 46, 46});
+            else if (small) position(100, 60, 2, {61});
+            else position(47, 60, 16, {61});
+        } else if (i == 1) {
+            if (!frame) position(193, 60, 32, {61});
+            else position(140, 60, 4, {61});
+        } else if (i == 2) {
+            if (frame && count == 5) position(140, 60, 4, {61});
+            else position(100, 60, 2, {61});
+        } else if (i == 3) {
+            if (!frame) position(23, 79, 48, {61, 21});
+            else position(217, 78, 48, {20, 61});
+        } else position(140, 60, 4, {61});
     }
     b.put(1, count == 1 && !small);
     if (count == 1 && !small) {
         b.put(1, 1); b.put(2, 0); b.put(5, 8); b.put(8, 128); b.put(2, 3); b.put(6, 61);
     }
     b.put((8 - b.count % 8) % 8, 0);
-    if (small) { b.crc(); return b.data; }
-    b.put(8, 3); b.put(9, 0); b.put(4, 1); b.put(4, 1); b.put(6, 0);
-    b.put(1, 1); b.put(6, 61); b.put(1, 0); b.put(3, 3); b.put(16, 0x886b);
-    b.put(5, 2); b.put(6, 0); b.put(2, 2); b.put(12, 0x3fa);
-    for (unsigned mask : {0x012u, 0x024u, 0x440u, 0x880u}) {
-        b.put(12, mask); b.put(6, count == 1 ? 61 : 55); b.put(6, 61);
-    }
-    b.crc();
+    if (small) b.crc();
+    else overhead(b, count == 1 ? 61 : 55);
     return b.data;
 }
 
@@ -77,7 +106,7 @@ inline int sample(unsigned channel, unsigned index, unsigned frame) {
 inline Bytes layer(unsigned channels, unsigned first, unsigned frame, unsigned precision, bool single = false) {
     const bool second = first != 0;
     const unsigned segment = second ? 256 : 128;
-    const unsigned width = second ? 11 : 10;
+    const unsigned width = second || channels == 5 ? 11 : 10;
     const unsigned extra = second ? width + 8 * channels : 0;
     const unsigned header = (35 + channels * 7 + extra + 7) / 8 + 2;
     Bits set;
@@ -105,7 +134,7 @@ inline Bytes layer(unsigned channels, unsigned first, unsigned frame, unsigned p
     }
     navi.crc();
     const unsigned length = second ? 14 : 13;
-    const unsigned size_width = second ? 13 : 12;
+    const unsigned size_width = width + 2;
     const auto size = (length + set.data.size() + navi.data.size() + payload.size() + 3) & ~std::size_t{3};
     Bits common;
     common.put(8, single ? 1 : second ? 2 : 3); common.put(32, 0x34388c4f);
@@ -123,14 +152,18 @@ inline Bytes layer(unsigned channels, unsigned first, unsigned frame, unsigned p
     return common.data;
 }
 
-inline Bytes tail(unsigned count, unsigned frame, unsigned centre = 58,
-                  Mapping mapping = Mapping::rows, unsigned options = 32) {
-    auto data = metadata(count, frame, centre, mapping, options);
+inline Bytes waveforms(Bytes data, unsigned count, unsigned frame, bool single = false) {
     const unsigned bits = count == 2 ? 20 : 24;
-    append(data, layer(count, 0, frame, bits, mapping == Mapping::five_one));
-    if (mapping != Mapping::five_one) append(data, layer(4, count, frame, bits));
+    append(data, layer(count, 0, frame, bits, single));
+    if (!single) append(data, layer(4, count, frame, bits));
     while (data.size() % 4) data.push_back(0);
     return data;
+}
+
+inline Bytes tail(unsigned count, unsigned frame, unsigned centre = 58,
+                  Mapping mapping = Mapping::rows, unsigned options = 32) {
+    return waveforms(metadata(count, frame, centre, mapping, options), count, frame,
+                     mapping == Mapping::five_one);
 }
 
 template <class Signal = decltype(&dts_fixture::sample)>

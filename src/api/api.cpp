@@ -16,7 +16,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     if (q.required_flags &&
         !(scene && (q.required_flags & ~scene_flags) == 0) &&
         !(q.feature == OOA_CAP_DTS_DECODE &&
-          (q.required_flags == OOA_DTS_MODE1_SCENE || q.required_flags == OOA_DTS_HD_OBJECT_SCENE)) &&
+          (q.required_flags == OOA_DTS_MODE1_SCENE || q.required_flags == OOA_DTS_HD_OBJECT_SCENE ||
+           q.required_flags == OOA_DTS_HD_EXPANDED_SOURCES)) &&
         !(q.feature == OOA_CAP_DTS_UHD_OBJECTS &&
           (q.required_flags & ~(scene_flags | OOA_DTS_SELECT_OBJECTS)) == 0) &&
         !(q.feature == OOA_CAP_TRUEHD_DECODE && q.required_flags == OOA_TRUEHD_NATIVE_RATES) &&

@@ -114,12 +114,12 @@ void interleave(const std::uint8_t* data, float scale, DtsPcmResult& output, std
 }
 
 // Decode the point fold in reference order, independent of the native
-// DCA channel ordering. D1 Mode 0 interpolates the preceding AU's target
+// DCA channel ordering. Each Mode 0 point interpolates its preceding target
 // gains. Coded rows and the height map use per-waveform Q15 rounding.
-using PositionGains = std::array<std::array<double, 8>, 2>;
+using PositionGains = std::array<std::optional<std::array<double, 8>>, dts::HdObjects::max_points>;
 
 bool separate_channel(const std::uint8_t* data, const dts::HeightResult& fixed,
-                      const dts::HdObjects* mode, const PositionGains* previous,
+                      const dts::HdObjects* mode, const PositionGains& previous,
                       DtsPcmResult& output, std::size_t dest, int top) {
     const auto* bed = reinterpret_cast<const std::int32_t*>(data);
     const auto& overhead = mode ? mode->heights.pcm : fixed.pcm;
@@ -127,11 +127,11 @@ bool separate_channel(const std::uint8_t* data, const dts::HeightResult& fixed,
     constexpr unsigned five_one[]{1, 2, 0, 5, 3, 4};
     constexpr unsigned seven_one[]{1, 2, 0, 3, 6, 7, 4, 5};
     const auto column = output.standard_heights ? seven_one[dest] : five_one[dest];
-    std::array<double, 4> begin{}, step{};
+    std::array<double, dts::HdObjects::max_points> begin{}, step{};
     if (mode) {
         for (unsigned j = 0; j < mode->count; ++j) {
             const auto gain = mode->points[j].gains[column];
-            begin[j] = previous ? (*previous)[j][column] : gain;
+            begin[j] = mode->positional(j) && previous[j] ? (*previous[j])[column] : gain;
             step[j] = (gain - begin[j]) / output.frames;
         }
     }
@@ -144,7 +144,7 @@ bool separate_channel(const std::uint8_t* data, const dts::HeightResult& fixed,
         if (mode) {
             for (unsigned j = 0; j < mode->count; ++j) {
                 const auto value = mode->objects.pcm[j][i] * (begin[j] + i * step[j]);
-                separated -= mode->positional ? value : std::floor(value + 0.5);
+                separated -= mode->positional(j) ? value : std::floor(value + 0.5);
             }
         }
         if (top >= 0) {
@@ -160,7 +160,7 @@ bool separate_channel(const std::uint8_t* data, const dts::HeightResult& fixed,
 
 DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUnitResult& unit,
                         HdLayout hd, const dts::HeightResult& heights, const dts::HdObjects* mode,
-                        const PositionGains* previous) {
+                        const PositionGains& previous) {
     if (frame.decode_error_flags || (frame.flags & AV_FRAME_FLAG_CORRUPT))
         return {.error = "corrupt DTS output", .failure = Failure::corrupt};
     if (profile == Profile::unknown || frame.ch_layout.order != AV_CHANNEL_ORDER_NATIVE)
@@ -223,7 +223,9 @@ DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUn
         output.speakers.push_back(channel.role);
     }
     if (mode) {
-        output.hd_fold = mode->positional ? DtsHdFold::position : DtsHdFold::explicit_rows;
+        output.hd_fold = mode->fold;
+        output.hd_declarations = mode->declarations;
+        output.hd_position_mask = mode->position_mask;
         output.objects.reserve(mode->count);
         for (unsigned j = 0; j < mode->count; ++j) {
             const auto& point = mode->points[j];
@@ -255,7 +257,8 @@ struct DtsDecoder::State {
     AVFrame* frame{};
     HdLayout hd{};
     unsigned reference_channels{};
-    std::optional<PositionGains> previous_position;
+    bool independent_modes{};
+    PositionGains previous_position{};
     unsigned stream_id{};
     bool failed{};
 
@@ -315,12 +318,15 @@ struct DtsDecoder::State {
         std::optional<dts::HdObjects> mode;
         if (presentation == DtsPresentation::automatic)
             height = dts::decode_height(asset, exss);
-        else if (presentation == DtsPresentation::hd_mode1_v1 || presentation == DtsPresentation::hd_objects_v1)
+        else if (presentation != DtsPresentation::compatibility_bed)
             mode = dts::decode_hd_objects(asset.xll, exss);
         const auto offset = unit.exss_offset + asset.xll.aligned_tail_offset;
         if (const auto error = mode ? mode->error : height.error; !error.empty())
             return {.error = error, .failure = error.starts_with("unsupported_")
                         ? Failure::unsupported_heights : Failure::heights, .error_offset = offset};
+        if (mode && mode->expanded() && presentation != DtsPresentation::hd_expanded_sources)
+            return {.error = "DTS-HD extension requires expanded sources", .failure = Failure::unsupported_heights,
+                    .error_offset = offset};
         if (presentation == DtsPresentation::hd_mode1_v1 && !mode->mode1_v1())
             return {.error = "DTS-HD extension requires hd_objects_v1", .failure = Failure::unsupported_heights,
                     .error_offset = offset};
@@ -351,15 +357,21 @@ struct DtsDecoder::State {
         const auto profile = profile_of(context->profile);
         if (presentation == DtsPresentation::automatic && profile == Profile::hd_ma_x && !reference_channels)
             return {.error = "unverified DTS:X height payload, select compatibility_bed", .failure = Failure::unsupported_heights};
-        const bool positional = mode && mode->positional;
+        // A D4 waveform index and a D1 pair member have separate histories.
+        if (mode && mode->independent_modes() != independent_modes) {
+            previous_position = {};
+            independent_modes = mode->independent_modes();
+        }
         auto result = copy_frame(*frame, profile, unit, hd, height, mode && !recovering ? &*mode : nullptr,
-                                 positional && previous_position ? &*previous_position : nullptr);
-        // A cold recovery AU cannot be unfolded, but its verified target
-        // coefficients are needed for the next AU after preroll.
-        if (positional)
-            previous_position = PositionGains{mode->points[0].gains, mode->points[1].gains};
-        else
-            previous_position.reset();
+                                 previous_position);
+        // D4 updates the last positional target of each index independently,
+        // even during preroll. Intervening coded rows carry no new target.
+        // The paired D1 profile ends the interval on a change to coded rows.
+        if (mode) {
+            if (!independent_modes && !mode->position_mask) previous_position = {};
+            for (unsigned i = 0; i < mode->count; ++i)
+                if (mode->positional(i)) previous_position[i] = mode->points[i].gains;
+        }
         if (result && recovering) result.compatibility_fallback = true;
         if (avcodec_receive_frame(context, frame) != AVERROR(EAGAIN))
             return {.error = "expected one DTS PCM frame per access unit", .failure = Failure::backend};

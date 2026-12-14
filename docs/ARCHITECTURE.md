@@ -40,7 +40,7 @@ flowchart TD
     D --> P[载体 framing 与原生元数据解析]
     P --> B[基础 codec 适配]
     P --> U[DTS-UHD 目录与点对象元数据]
-    P --> T[DTS-HD 固定高度与显式或位置折叠]
+    P --> T[DTS-HD 固定高度与逐点折叠]
     U --> V[原生 XLL 波形解码]
     T --> V
     T --> W[DTS-HD 逆折叠]
@@ -86,7 +86,7 @@ flowchart TD
 
 表中的目录是目标职责映射，迁移可随功能实现分批完成。启用 ADM 的 `libooa` 与实验性 C++ 套件的 `libooa_adm` 共享读取器实现，各自链接固定依赖并独立安装。C 接口借用宿主的同步 `read_at` 数据源，向宿主交付独立持有的帧和元数据。C++ 套件接收独占流或打开文件，公共头使用第一方和标准库类型。
 
-`OOA_FFMPEG_PREFIX` 选择唯一的产品 FFmpeg 版本和构建。E-AC-3、DTS、IAMF 的 AAC 以及文件解封装按需链接相同的归档。IAMF 的 Opus/AAC 对照测试使用单独的测试配置。OOA 负责固定高度与 [HD 对象](formats/dts.md#dts-hd-objects-v1)的原生扩展解码和逆折叠。声道解码器对照 XLL 显式位置与 ExSS 布局，按波形身份扣除折叠分量。位置模式的目标增益历史归读取器管理，宿主可据 `hd_fold` 区分显式行和估计值。原始 DTS 帧和 XLL 声道组可独立验证。DTS-UHD 点对象分支由 OOA 读取目录、解码 XLL 和匹配逻辑信号，独立于 FFmpeg。两个分支在 `SceneFrame` 层汇合，宿主沿用原有帧引用和渲染接口。
+`OOA_FFMPEG_PREFIX` 选择唯一的产品 FFmpeg 版本和构建。E-AC-3、DTS、IAMF 的 AAC 以及文件解封装按需链接相同的归档。IAMF 的 Opus/AAC 对照测试使用单独的测试配置。OOA 负责固定高度与 [HD 对象](formats/dts.md#dts-hd-objects-v1)的原生扩展解码和逆折叠。声道解码器对照 XLL 显式位置与 ExSS 布局，按波形身份扣除折叠分量。读取器按波形索引管理目标增益历史。D0 一个声明可绑定多个前方分量，D4 可逐点混用显式系数和位置估算。宿主通过 `hd_declarations`、`hd_fold` 和 `hd_position_mask` 读取对应关系。原始 DTS 帧和 XLL 声道组可独立验证。DTS-UHD 点对象分支由 OOA 读取目录、解码 XLL 和匹配逻辑信号，独立于 FFmpeg。两个分支在 `SceneFrame` 层汇合，宿主沿用原有帧引用和渲染接口。
 
 DTS-UHD 读取器持有宿主的 ID 选择。元数据解码器保存码流原有的活动标志和组引用，逐帧先应用选择再展开组。绑定器为每条波形保留一个 PCM 平面，按活动对象与点索引生成独立元素。C 帧通过 `dts_frame_info` 交付本帧可选和生效的 ID。渲染器只消费场景元素与信号。
 

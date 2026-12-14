@@ -151,10 +151,13 @@ void print_hd_objects(const DtsXllFrame& xll, Bytes exss) {
         for (std::size_t i = 0; i < row.size(); ++i) std::cout << (i ? "," : "") << row[i];
         std::cout << ']';
     };
+    constexpr const char* models[]{"none", "explicit", "position", "components", "mixed"};
     std::cout << R"("object_bits":)" << decoded.objects.bits
               << R"(,"object_segments":)" << decoded.objects.segments
               << R"(,"reference_channels":)" << decoded.bed_channels
-              << R"(,"hd_fold":")" << (decoded.positional ? "position" : "explicit") << '"';
+              << R"(,"hd_declarations":)" << decoded.declarations
+              << R"(,"hd_position_mask":)" << decoded.position_mask
+              << R"(,"hd_fold":")" << models[static_cast<unsigned>(decoded.fold)] << '"';
     if (decoded.has_heights()) {
         std::cout << R"(,"height_bits":)" << decoded.heights.bits
                   << R"(,"height_segments":)" << decoded.heights.segments
@@ -167,7 +170,10 @@ void print_hd_objects(const DtsXllFrame& xll, Bytes exss) {
         if (i) std::cout << ',';
         std::cout << R"({"index":)" << i << R"(,"azimuth_code":)" << point.azimuth
                   << R"(,"elevation_code":)" << point.elevation << R"(,"auxiliary":)" << point.auxiliary;
-        if (decoded.positional) {
+        if (decoded.fold == DtsHdFold::components) {
+            std::cout << R"(,"component_gains":)";
+            codes(point.gains);
+        } else if (decoded.positional(i)) {
             std::cout << std::setprecision(17) << R"(,"direct":)" << point.direct << R"(,"target_gains":)";
             codes(point.gains);
         } else {

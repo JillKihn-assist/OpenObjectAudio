@@ -53,6 +53,7 @@ ACCESS_UNIT, BYTE_STREAM = 0, 1
 SCENE_CLONEABLE = 2
 DTS_MODE1_SCENE = 8
 DTS_HD_OBJECT_SCENE = 16
+DTS_HD_EXPANDED_SOURCES = 32
 BASE_AUDIO = 1
 INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
@@ -406,15 +407,21 @@ class Library:
         """Modules compiled into this binary, one entry per feature of its query."""
         return {name: bool(self._capability(index).supported) for index, name in enumerate(FEATURES)}
 
+    def _dts_capability(self, minor: int, flag: int) -> bool:
+        return self.abi >= (1, minor) and bool(self._capability(
+            FEATURES.index("dts_decode"), required_flags=flag).supported)
+
     def can_decode_dts_mode1(self) -> bool:
         """Whether this library supports the experimental hd_mode1_v1 presentation."""
-        return self.abi >= (1, 13) and bool(self._capability(
-            FEATURES.index("dts_decode"), required_flags=DTS_MODE1_SCENE).supported)
+        return self._dts_capability(13, DTS_MODE1_SCENE)
 
     def can_decode_dts_hd_objects(self) -> bool:
         """Whether this library supports the experimental hd_objects_v1 presentation."""
-        return self.abi >= (1, 14) and bool(self._capability(
-            FEATURES.index("dts_decode"), required_flags=DTS_HD_OBJECT_SCENE).supported)
+        return self._dts_capability(14, DTS_HD_OBJECT_SCENE)
+
+    def can_decode_dts_hd_expanded_sources(self) -> bool:
+        """Whether hd_objects_v1 can expand LCR sources and decode mixed D4 points."""
+        return self._dts_capability(15, DTS_HD_EXPANDED_SOURCES)
 
     def can_clone(self, feature: str) -> bool:
         """Whether this library supports snapshots of the given reader or scene renderer."""
@@ -447,6 +454,7 @@ class Library:
         return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
                 "dts_hd_mode1_v1": self.can_decode_dts_mode1(),
                 "dts_hd_objects_v1": self.can_decode_dts_hd_objects(),
+                "dts_hd_expanded_sources": self.can_decode_dts_hd_expanded_sources(),
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
                 "native_render_profile": native, "native_render_profiles": native_profiles,
@@ -485,7 +493,7 @@ class Library:
     def dts_reader(self, *, input_mode: str = "byte_stream", presentation: str = "auto",
                    object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                    source_byte_offset: int = 0):
-        """Read DTS (ABI 1.8), with UHD ID selection (1.11) or HD object scenes (1.13/1.14)."""
+        """Read DTS (ABI 1.8), with UHD ID selection (1.11) or HD object scenes (1.13–1.15)."""
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
                          start_sample=start_sample, source_byte_offset=source_byte_offset)

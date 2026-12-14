@@ -165,6 +165,25 @@ class StreamFiles(unittest.TestCase):
             self.assertEqual(bad['assets'][0]['hd_objects_v1'], {'error': 'invalid_dts_hd_object_padding'})
             self.assertEqual(following, good)
 
+    def test_hd_source_counts_and_gain_provenance(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+
+        def read(name):
+            stream = (self.src.parent / name).read_bytes()
+            return [au['assets'][0]['hd_objects_v1'] for au in self.invoke('dts', stream)]
+
+        for frame in read('d0-lcr.dts'):
+            self.assertEqual((frame['hd_declarations'], frame['hd_position_mask']), (1, 0))
+            self.assertEqual([point['component_gains'] for point in frame['points']],
+                             [[int(c == i) for c in range(8)] for i in range(3)])
+        first, last = read('d4-mixed.dts')
+        for frame in (first, last):
+            self.assertEqual((frame['hd_declarations'], frame['hd_position_mask']), (5, 18))
+            self.assertEqual([p['index'] for p in frame['points'] if 'target_gains' in p], [1, 4])
+            self.assertEqual([p['index'] for p in frame['points'] if 'fold_codes' in p], [0, 2, 3])
+        self.assertAlmostEqual(first['points'][4]['target_gains'][2], 0.915177954699, places=10)
+        self.assertEqual(last['points'][4]['target_gains'][2], 1)
+
     def test_uhd_object_identity(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)
         coded = (self.src.parent / 'movement.dtsuhd').read_bytes()
@@ -235,6 +254,24 @@ class StreamFiles(unittest.TestCase):
             self.dst.unlink()
         self.invoke('dts-hd', core, pack=True, reject=True)
         self.assertFalse(self.dst.exists())
+
+    def test_hd_object_carriers(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        for name in ('d0-lcr.dts', 'd4-mixed.dts'):
+            raw = (self.src.parent / name).read_bytes()
+            report, = self.invoke('dts-hd', raw, pack=True)
+            self.assertEqual((report['access_units'], report['bursts'], report['carrier_channels'],
+                              report['carrier_rate_hz']), (2, 2, 8, 192000))
+            data = self.dst.read_bytes()
+            self.dst.unlink()
+            self.assertEqual(len(data), 65536)
+            recovered = bytearray()
+            for offset in (0, 32768):
+                burst = data[offset:offset + 32768]
+                length, = struct.unpack_from('<H', burst, 18)
+                recovered.extend(swap(burst[20:20 + length]))
+                self.assertFalse(any(burst[20 + length:]))
+            self.assertEqual(recovered, raw)
 
     def test_preserve_payload_and_rollback(self):
         for fmt, fixture, pc, period in [('ac3', 'c_api_mono.ac3', 1, 6144),

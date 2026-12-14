@@ -81,7 +81,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | `"auto"` | `dts_decode` | 具名 DirectSpeakers 声道床。具备 `dts_fixed_heights` 的构建可对符合条件的 DTS:X 输入展开[固定 7.1.4](formats/dts.md#固定-714-的数值规则) |
 | `"compatibility_bed"` | `dts_decode` | 编码中的兼容声道床，保留原有折叠 |
 | `"hd_mode1_v1"` | `library.can_decode_dts_mode1()` | ABI 1.13。仅接收 7.1.4 床与 1、2 或 4 个带显式折叠系数的 Mode 1 点对象 |
-| `"hd_objects_v1"` | `library.can_decode_dts_hd_objects()` | ABI 1.14。覆盖上一行，另支持 5.1 床与 1 个显式折叠的 D0 点，或 7.1.4 床与 2 个按位置估算折叠系数的 Mode 0 D1 点 |
+| `"hd_objects_v1"` | `library.can_decode_dts_hd_objects()` | ABI 1.14。覆盖上一行，另支持 5.1 床与 1 个显式折叠的 D0 点，或 7.1.4 床与 2 个按位置估算折叠系数的 Mode 0 D1 点。ABI 1.15 可增加 [D0 前方三分量和 D4 混合折叠](#dts-hd-实验性对象场景) |
 | `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 的单频带 XLL 波形、类型 6 点对象与类型 7 多点对象。以同步帧开始，活动源半径为 1，需显式给出平滑系数。该路径独立于 FFmpeg |
 
 以下示例将 48 kHz 的连续码流渲染为 7.1.4。通用渲染需要 `scene_render`。声道床的输入扬声器顺序见 `frame.copy().elements[0].speakers`。
@@ -106,24 +106,31 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `access_unit_bytes` | 此 AU 的字节数。分块读取时 `push()` 还可能接受下一 AU 的部分帧头 |
 | `available_ids` | DTS-HD 的点对象索引，或 UHD 的可选对象和组 ID，包含默认关闭的成员 |
 | `active_ids` | DTS-HD 的点对象索引，或 UHD 应用选择和组掩码后的活动 ID |
-| `hd_fold` | 本 AU 分离 DTS-HD 点对象所用的折叠系数来源。码流显式给出时为 `"explicit"`，按位置估算时为 `"position"`。纯声道床、UHD 和 ABI 1.14 之前的库返回 `None` |
+| `hd_fold` | DTS-HD 对象折叠方式。显式系数为 `"explicit"`，按位置估算为 `"position"`，前方三分量为 `"components"`，显式与位置估算并存为 `"mixed"`。纯声道床、UHD 和 ABI 1.14 之前的库返回 `None` |
+| `hd_declarations` | 本 AU 的 DTS-HD 对象声明数，按码流头部计数。一个声明可以对应多个点 |
+| `hd_position_ids` | 按位置估算折叠系数的点索引，按升序排列。空元组 `()` 表示本帧所有点均使用其他折叠方式 |
 
-两组 ID 均为升序整数元组，空元组表示集合为空。纯声道床和仅返回旧版信息的库在这两个字段上均给出 `None`。
+`available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。纯声道床和 ABI 1.11 之前的库在这两个字段上均给出 `None`。`hd_declarations` 与 `hd_position_ids` 从 ABI 1.15 起用于两种 DTS-HD 对象呈现。旧库、纯声道床和 UHD 均返回 `None`。
 
 ### DTS-HD 实验性对象场景
 
 两种呈现均需显式选择。`"auto"` 仍只交付声道。能力查询分别检查 ABI 版本和 `dts_decode` 的 `OOA_DTS_MODE1_SCENE` 或 `OOA_DTS_HD_OBJECT_SCENE` 标志，结果对应 `library.capability_report()` 顶层的 `dts_hd_mode1_v1` 和 `dts_hd_objects_v1`。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`，`feature` 为所选呈现名。两种呈现均支持 `preroll()`。调用 `clone()` 抛出 `ooa.Error`（`unsupported`），传入 `object_ids` 抛出 `ValueError`。
 
-声道床的元素 ID 为 1。`available_ids` 与 `active_ids` 同时给出本帧实际绑定的点索引 `i`（0 至 3）。点的元素 ID 和信号 ID 均为 `256 + i`。每个点在 AU 起始样本更新位置，坐标轴依次向右、向前、向上。
+ABI 1.15 起，`library.can_decode_dts_hd_expanded_sources()` 以 `OOA_DTS_HD_EXPANDED_SOURCES` 单独查询 `dts_decode`。结果也见 `library.capability_report()["dts_hd_expanded_sources"]`。当库支持时，Python 仅在创建 `"hd_objects_v1"` 读取器时自动启用以下两类 7.1.4 场景。旧库沿用 ABI 1.14 的范围。
 
-`profile` 沿用声道解码后端标识。请逐帧读取 `hd_fold` 和 `standard_heights`。5.1 床的 D0 场景交付独立对象，`standard_heights` 为 `False`。当 `hd_fold == "position"` 时，解码器从码流读取对象波形和位置，使用 VBAP 估算对象在兼容混音中的贡献。分离后的声道床属于[实验性近似](formats/dts.md)。
+- D0 前方三分量使用一个声明，按波形顺序交付三个独立点。根据位置区分中、左、右，`active_ids == (0, 1, 2)`。各分量以单位增益从对应床声道分离，`hd_fold == "components"`，`hd_position_ids == ()`。
+- D4 混合折叠使用五个声明，交付索引 0 至 4 的五个独立点。`hd_fold == "mixed"` 时，`hd_position_ids` 标出使用位置估算的点，其余点使用显式系数。同一 D4 序列为每个点保留最近的位置增益，插入显式行不会清除这个点的历史。
+
+声道床的元素 ID 为 1。`available_ids` 与 `active_ids` 同时给出本帧实际绑定的点索引 `i`。遍历 `active_ids` 即可取得全部点。点的元素 ID 和信号 ID 均为 `256 + i`。每个点在 AU 起始样本更新位置，坐标轴依次向右、向前、向上。
+
+`profile` 沿用声道解码后端标识。请逐帧读取 `hd_fold` 和 `standard_heights`。5.1 床的 D0 场景交付独立对象，`standard_heights` 为 `False`。对 `"position"` 和 `"mixed"` 帧，解码器从码流读取对象波形和位置，使用 VBAP 估算部分或全部点在兼容混音中的贡献。分离后的声道床属于[实验性近似](formats/dts.md)。
 
 ```python
 with library.dts_reader(presentation="hd_objects_v1") as reader:
     for frame in reader.decode(ooa.read_chunks("objects.dts")):
         with frame:
             info, scene = frame.dts_info(), frame.copy()
-        print(info.hd_fold, [s.name for s in scene.elements[0].speakers])
+        print(info.hd_fold, info.hd_declarations, info.hd_position_ids)
         for i in info.active_ids:
             print(i, scene.start_sample, scene.plane(256 + i)[:4])
 ```
@@ -311,6 +318,6 @@ ABI 1.6 的原生双耳测试以同一份 `c_api_room.ec3` 为输入，将 `ooa-
 
 使用 `--dts-fixture /path/to/ooa_dts_host_fixture` 时，安装消费测试按能力分别读取自写 DTS Core、DTS:X 与 DTS-UHD 样本。声道床测试核对分块与逐 AU 读取、逐帧来源、四路高度与兼容床的已知 PCM、兼容降级、帧所有权、截断诊断和重置。预卷测试逐样本比较连续解码与预卷后的 Core、固定高度和兼容床 PCM，并核对首帧时钟与错误位置。
 
-Mode 1 测试使用自写的 D3、D1 和 D0 两帧码流，分别核对 4、2、1 个点对象的信号绑定、逐样本 PCM、首个对象的方向变化和场景重建。启用通用场景渲染时，另比较原生帧和 Python 副本的 7.1.4 输出。ABI 1.14 测试还核对 5.1 D0 和 7.1.4 Mode 0 D1 的声道床、逐帧折叠方式、对象波形和位置，并验证旧版信息结构的读取。
+Mode 1 测试使用自写的 D3、D1 和 D0 两帧码流，分别核对 4、2、1 个点对象的信号绑定、逐样本 PCM、首个对象的方向变化和场景重建。启用通用场景渲染时，另比较原生帧和 Python 副本的 7.1.4 输出。ABI 1.14 测试还核对 5.1 D0 和 7.1.4 Mode 0 D1 的声道床、逐帧折叠方式、对象波形和位置。ABI 1.15 测试核对 D0 三分量和 D4 五点的声明数、位置估算索引、逐点 PCM 与方向，并验证 ABI 1.13、1.14 的信息结构前缀和 1.14 的读取范围。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

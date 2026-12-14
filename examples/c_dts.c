@@ -11,7 +11,7 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
     uint8_t bytes[4096];
     uint32_t size = 0, pos = 0;
     uint64_t packets = 0, samples = 0, heights = 0, fallback = 0;
-    uint64_t explicit_folds = 0, position_folds = 0;
+    uint64_t explicit_folds = 0, position_folds = 0, component_folds = 0, mixed_folds = 0;
     for (;;) {
         if (pos == size) {
             size = (uint32_t)fread(bytes, 1, sizeof(bytes), input);
@@ -42,9 +42,14 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
             api->frame_release(frame);
             return 1;
         }
-        if (!packets)
+        if (!packets) {
             printf("%u Hz, %u signals, %u elements, %u position updates in first AU\n",
                    info.sample_rate, info.signal_count, info.element_count, info.update_count);
+            if (metadata.written_size >= offsetof(ooa_dts_info, hd_position_mask) + sizeof(metadata.hd_position_mask)
+                && metadata.hd_declarations)
+                printf("First AU has %u HD declarations, %u points, position mask 0x%x\n",
+                       metadata.hd_declarations, info.update_count, metadata.hd_position_mask);
+        }
         ++packets;
         samples += info.sample_count;
         heights += metadata.standard_heights;
@@ -52,15 +57,18 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
         if (metadata.written_size >= offsetof(ooa_dts_info, hd_fold) + sizeof(metadata.hd_fold)) {
             explicit_folds += metadata.hd_fold == OOA_DTS_FOLD_EXPLICIT;
             position_folds += metadata.hd_fold == OOA_DTS_FOLD_POSITION;
+            component_folds += metadata.hd_fold == OOA_DTS_FOLD_COMPONENTS;
+            mixed_folds += metadata.hd_fold == OOA_DTS_FOLD_MIXED;
         }
         api->frame_release(frame);
     }
     if (!packets) return 1;
     printf("%" PRIu64 " AUs, %" PRIu64 " samples, %" PRIu64 " overhead AUs, %" PRIu64 " fallback AUs\n",
            packets, samples, heights, fallback);
-    if (explicit_folds || position_folds)
-        printf("HD object folds: %" PRIu64 " explicit AUs, %" PRIu64 " approximate position AUs\n",
-               explicit_folds, position_folds);
+    if (explicit_folds || position_folds || component_folds || mixed_folds)
+        printf("HD object folds: %" PRIu64 " explicit AUs, %" PRIu64 " approximate position AUs, "
+               "%" PRIu64 " component AUs, %" PRIu64 " mixed AUs\n",
+               explicit_folds, position_folds, component_folds, mixed_folds);
     return 0;
 }
 
@@ -89,6 +97,11 @@ int main(int argc, char** argv) {
         if (api.abi_minor < minor || api.query_capability(&q, &cap) != OOA_OK || !cap.supported) {
             fprintf(stderr, "Requires libooa ABI 1.%u with DTS-HD %s v1\n", minor, mode1 ? "Mode 1" : "objects");
             return 1;
+        }
+        if (!mode1 && api.abi_minor >= 15) {
+            q.required_flags = OOA_DTS_HD_EXPANDED_SOURCES;
+            if (api.query_capability(&q, &cap) == OOA_OK && cap.supported)
+                cfg.required_flags = OOA_DTS_HD_EXPANDED_SOURCES;
         }
     }
     ooa_dts_reader* reader = NULL;

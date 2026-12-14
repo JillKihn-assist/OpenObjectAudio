@@ -46,7 +46,7 @@ void geometry() {
 void position_geometry() {
     constexpr auto position = mode1::Mapping::position;
     const auto indirect = parse(mode1::tail(2, 0, 58, position));
-    CHECK(indirect.error.empty() && indirect.positional && indirect.points[0].azimuth == 97);
+    CHECK(indirect.error.empty() && indirect.position_mask == 3 && indirect.points[0].azimuth == 97);
     const auto direct = parse(mode1::tail(2, 0, 58, position, 36));
     CHECK(direct.error.empty() && direct.points[0].direct);
     CHECK(std::abs(direct.points[0].gains[1] - 0.950391231611) < 1e-10);
@@ -55,7 +55,7 @@ void position_geometry() {
     CHECK(!parse(mode1::tail(1, 0, 58, mode1::Mapping::five_one)).error.empty()); // 7.1 carrier
     CHECK(!parse(mode1::tail(1, 0), true).error.empty()); // 5.1 carrier
     const auto small = parse(mode1::tail(1, 0, 58, mode1::Mapping::five_one), true);
-    CHECK(small.error.empty() && small.count == 1 && !small.has_heights() && !small.positional);
+    CHECK(small.error.empty() && small.count == 1 && !small.has_heights() && !small.position_mask);
     CHECK(small.heights.segments == 0 && small.points[0].gains[0] == 27571.0 / 32768);
     for (bool whole : {false, true}) {
         constexpr unsigned mirror[]{0, 2, 1, 3, 5, 4, 7, 6};

@@ -17,21 +17,29 @@ struct HdPoint {
     std::array<double, 8> gains{};
 };
 
+template <std::size_t N>
 struct HdLayer {
     unsigned bits{}, segments{};
-    std::array<std::array<std::int32_t, 512>, 4> pcm{}; // Aligned to signed 24-bit.
+    std::array<std::array<std::int32_t, 512>, N> pcm{}; // Aligned to signed 24-bit.
 };
 
 struct HdObjects {
+    static constexpr unsigned max_points = 5;
     std::string_view error{};
     unsigned count{}, bed_channels{};
-    bool positional{};
-    std::array<HdPoint, 4> points{};
+    unsigned declarations{}, position_mask{};
+    DtsHdFold fold{};
+    // Indexed by first-layer waveform, independently of declaration order.
+    std::array<HdPoint, max_points> points{};
     std::array<unsigned, 4> height_codes{}; // TFL, TFR, TBL, TBR into L, R, Lsr, Rsr.
-    HdLayer objects{}, heights{};
+    HdLayer<max_points> objects{};
+    HdLayer<4> heights{};
 
+    bool positional(unsigned i) const noexcept { return (position_mask & (1u << i)) != 0; }
     bool has_heights() const noexcept { return bed_channels == 8; }
-    bool mode1_v1() const noexcept { return has_heights() && !positional; }
+    bool independent_modes() const noexcept { return declarations == 5; }
+    bool expanded() const noexcept { return fold == DtsHdFold::components || independent_modes(); }
+    bool mode1_v1() const noexcept { return has_heights() && !expanded() && fold == DtsHdFold::explicit_rows; }
 };
 
 // Use the XLL descriptor and ExSS bytes from the same AU.
