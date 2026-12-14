@@ -305,6 +305,9 @@ static void test_native_9_1_6_pcm(const ooa_frame* frame, const ooa_frame_info* 
         CHECK(api.renderer_create(&config, &renderer) == OOA_OK && renderer);
         ooa_render_result result = INIT(ooa_render_result);
         CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_UNSUPPORTED && !result.output_frames);
+        ooa_diagnostic diagnostic = INIT(ooa_diagnostic);
+        CHECK(api.renderer_diagnostic(renderer, &diagnostic) == OOA_OK && diagnostic.status == OOA_UNSUPPORTED &&
+              diagnostic.stage == OOA_STAGE_OAMD_RENDER && diagnostic.slot_known && diagnostic.slot_index == 1);
         api.renderer_destroy(renderer);
     }
     config.native_profile = ISF_916_APPROX;

@@ -85,7 +85,9 @@ SR3.1.0.0 输入到 stereo 的独立 double 算术向量如下，源 gain 为 0 
 
 ## 9.1.6 近似（算法 ID 4）
 
-TS 103 190-2 Annex A.2.1 的 ISF 矩阵只到 7.1.4，没有 9.1.6 输出，所以 ID 1 至 3 渲染 ISF 到 9.1.6 时返回 `missing_isf_matrix`。`ooa_isf_916_approx_v1`（算法 ID 4）为此补一个 OOA 自定义矩阵，它**不是标准矩阵，也不声称与任何商业 renderer 等价**。C++ 使用 `OamdRenderProfile::ooa_isf_916_approx_v1`，C ABI 1.5 使用 `OOA_NATIVE_RENDER_OOA_ISF_916_APPROX_V1`，CLI 使用 `--native-profile ooa-isf-916-approx-v1`，sidecar 的 `render.native_profile` 为 4。
+TS 103 190-2 Annex A.2.1 中 `902` 和 `904` 的额外主层输出为屏幕对 Lscr/Rscr，9.1.6 所需的前宽和六顶部组合缺少标准矩阵。ID 1 至 3 对通过控制检查的活动 ISF 槽位返回 `missing_isf_matrix`。ID 1、2 可先因 balance 返回 `unsupported_balance`。
+
+`ooa_isf_916_approx_v1`（算法 ID 4）使用 OOA 自定义近似，数值合同由下式定义。C++ 使用 `OamdRenderProfile::ooa_isf_916_approx_v1`，C ABI 1.5 使用 `OOA_NATIVE_RENDER_OOA_ISF_916_APPROX_V1`，CLI 使用 `--native-profile ooa-isf-916-approx-v1`，sidecar 的 `render.native_profile` 为 4。
 
 近似规则：把 7.1.4 矩阵（模式 `704`）的 11 个全频输出当作虚拟扬声器，放在 S448 Annex A 的 7.1.4 ROOM 坐标上，再用现有 S448 点声像规则投到实际 9.1.6 布局：
 
@@ -98,11 +100,11 @@ d_916,i[j] = Σ_k d_704,i[k] × p_916(q_704,k)[j]
 - 7.1.4 矩阵在 L 与 Ls 之间做出的幻象声像不会改投到宽声道；顶层同理，Tfl 与 Tbl 之间的幻象不会改投到顶侧声道。
 - 中性渲染不比 7.1.4 多出任何空间细节，只是把 7.1.4 的结果放进 16 声道输出。
 
-非中性控制沿用上文的参考残差公式，`d_t,i` 换成 `d_916,i`，参考发送仍取 `504`，`p_t` 为 9.1.6 的 S448 点声像，trim 配置取 7.1.4 的那一组。balance 把参考发送沿 Y 移动后会经过 9.1.6 的宽声道和顶侧声道，所以受控输出可以在这四个扬声器上出现信号。
+非中性控制沿用上文的参考残差公式，`d_t,i` 换成 `d_916,i`，参考发送仍取 `504`，`p_t` 为 9.1.6 的 S448 点声像，trim 配置与 7.1.4 同为索引 8。balance 把参考发送沿 Y 移动后会经过 9.1.6 的宽声道和顶侧声道，所以受控输出可以在这四个扬声器上出现信号。
 
 其他目标有标准矩阵，ID 4 在这些目标上与 ID 3 逐值相同，主机因此可以只选一个 profile。ID 4 属于 ABI 1.5 开发中的追加常量，不在稳定 profile 之内。
 
-验证（`tests/oamd_isf_916_tests.cpp`、`tests/oamd_isf_controls_tests.cpp`、`tests/c_api_tests.c`、`tests/cli_tests.py`）：三种扬声器排列下六格式全部中性行与 `704` 逐值相同、其余四个扬声器为零；七个标准目标在三组 trim 与 warp 下与 ID 3 的控制行完全相同；9.1.6 受控行与独立的闭式投影和残差公式比对；五种可绑定格式的 PCM 在共享扬声器上与 ID 3 的 7.1.4 输出逐样本相同；ID 1 至 3 在 9.1.6 上仍返回 `missing_isf_matrix`。
+[验证结果](VALIDATION.md#916-isf-近似算法-id-4)涵盖六种格式的中性与受控矩阵、七个标准目标与 ID 3 的比较、五种可绑定格式的分块 PCM，以及 SR3.1.0.0 在分层 balance 下的前宽、顶侧和 LFE 输出。
 
 ## 兼容性参考
 

@@ -942,13 +942,17 @@ class FileConsumerTests(unittest.TestCase):
                     self.assertIn(name, ("wide_left", "wide_right", "top_side_left", "top_side_right"))
                     self.assertFalse(any(samples))
         self.assertGreater(max(max(map(abs, s)) for n, s in planes[seven].items() if n != "lfe"), 0.01)
+        # v2 and room v1 reject the listener balance before looking up the matrix.
+        missing_matrix, unsupported_balance = 15, 16
         for name in ("s420-s448-v2", "ooa-room-v1", "ooa-isf-reference-v1"):
-            with self.subTest(profile=name):
-                error = self.run_cli("render", neutral, "--target", "9.1.6", "--native-profile", name, "-o", refused,
-                                     ok=False)
-                diagnostic = [json.loads(l) for l in error.stderr.splitlines() if l.startswith(b"{")][-1]
-                self.assertEqual(diagnostic["detail"], 15)  # OamdRenderError::missing_isf_matrix
-                self.assertFalse(refused.exists())
+            for source in (neutral, back):
+                with self.subTest(profile=name, source=source.name):
+                    error = self.run_cli("render", source, "--target", "9.1.6", "--native-profile", name,
+                                         "-o", refused, ok=False)
+                    diagnostic = [json.loads(l) for l in error.stderr.splitlines() if l.startswith(b"{")][-1]
+                    balance_first = source == back and name != "ooa-isf-reference-v1"
+                    self.assertEqual(diagnostic["detail"], unsupported_balance if balance_first else missing_matrix)
+                    self.assertFalse(refused.exists())
 
     def test_ac3_core_and_dependent_keep_both_signals(self):
         pcm = {}

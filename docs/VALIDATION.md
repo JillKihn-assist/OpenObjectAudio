@@ -242,14 +242,16 @@ macOS arm64 Release、ASan/UBSan 与 Linux arm64 Release 均通过完整 30 项 
 
 ## 9.1.6 ISF 近似（算法 ID 4）
 
-算法 ID 4 的定义见 [9.1.6 近似](rendering-isf-reference.md#916-近似算法-id-4)。它不是标准矩阵，以下证据只说明实现符合这一 OOA 自定义规则，不说明与任何商业 renderer 一致。2026-12-13 在 fork 的 Linux、Windows、macOS 完整 SDK 工作流上用正式 ETSI 表运行，结果如下（数值取自 Linux Release）：
+[ID 4](rendering-isf-reference.md#916-近似算法-id-4) 的验收依据为 OOA 自定义投影和残差公式，商业 renderer 等价性需独立验证。以下合成信号和矩阵结果来自 2026-12-14 macOS arm64 Release，使用固定的 ETSI 表。
 
-- **中性行**：9.1.6 的标准顺序、反序与轮换顺序下，六格式共 243 行，与 `704` 共享扬声器上的系数逐值相同（2,916 个非零系数），Lw、Rw、Tsl、Tsr 与 LFE 为零；默认与禁用 trim 相同。
-- **其他目标**：七个有标准矩阵的目标在默认、两组自定义 trim 及适用的 warp 下，3,402 行控制系数与 ID 3 完全相同。
-- **受控行**：五组 trim（含 ±1 及中间值的分层 balance、surround −36 dB、height −12 dB）在三种排列下共 1,215 行，与独立写出的 9.1.6 S448 闭式投影加残差公式对照，最大绝对误差 `2.22045e−16`。balance 使宽声道系数最大达到 0.639343，顶侧声道最大 0.149625。
-- **拒绝**：ID 1 至 3 在 9.1.6 上仍返回 `missing_isf_matrix`；缺少 `704` 表时 ID 4 同样返回该错误。
-- **PCM**：五种 JOC 可绑定格式经 QMF/JOC 与绑定后，以 612/3/921 样本切片渲染，9.1.6 上 240 个平面与 ID 3 的 7.1.4 输出逐样本相同或为静音。C 接口用合成 E-AC-3/JOC ISF 帧（M2，centre −6 dB）渲染到 9.1.6，16 路对照 `704` 的 M2 行，最大误差 `5.92e−9`，宽声道与顶侧声道逐样本为零；ID 1 至 3 返回 `OOA_UNSUPPORTED`。CLI 把 ISF 场景渲染到 9.1.6，共享扬声器与 ID 3 的 7.1.4 输出逐字节相同。
-- **非 ISF 输入**：DEE 9.1.6 床在 ID 4 下的 15 个有声片段同样落在同身份输出，领先次响输出 74.4–122.5 dB，与其他三个 profile 相同。
+- **中性行**。六种格式共 81 个输入槽，在标准、反序和轮换三种输出顺序下分别使用默认与禁用 trim，共检查 486 行。与 `704` 共享的扬声器逐值相同，非零系数共核对 2,916 次，Lw、Rw、Tsl、Tsr 和 LFE 均为零。
+- **其他目标**。三组 trim 下，三个 5.1.X 目标各测 warp 开、关，其余四个目标各测一次，合计 `81 × 3 × (3 × 2 + 4) = 2,430` 个不同组合。控制行与 ID 3 完全相同。
+- **受控行**。六组 trim 覆盖分层 balance 的 −1、+1 和中间值、surround −36 dB 与 height −12 dB。三种排列共 1,458 行，与独立闭式投影及残差公式的最大绝对误差为 `2.22045e−16`。前宽和顶侧的最大绝对系数分别为 0.639343、0.149625。
+- **分层 balance 的 PCM**。`ooa.oamd_isf_controls` 分别激励 SR3.1.0.0 的 M2 和 U1，源增益 −6 dB，仅在 trim 配置 8 写入 listener −0.5、top +0.5。M2 的前宽系数为 `504` 的同侧环绕列乘 `sin(π/2 × 0.25/0.2929)`，U1 的顶侧系数为同侧顶前列乘 `√0.5`，两个顶前声道归零以确认位移方向。由 JOC 重构行、上述系数和样本 32 开始的 D=7 斜坡逐样本计算，最大绝对误差 `4.2214e−9`。Lw、Rw、Tsl、Tsr 峰值依次为 0.0821625、0.0134721、0.0253367、0.0253367，LFE 逐样本为零。整帧 1,536 样本与 612/3/921 切片的 16 路 PCM 逐位相同。
+- **恒定增益与中性控制**。五种可绑定格式经 QMF/JOC 和绑定后，以 612/3/921 样本切片渲染。共检查 240 个切片平面，11 个共享全频扬声器与 ID 3 的 7.1.4 输出逐位相同，其余为零。C 接口渲染合成 E-AC-3/JOC 的 M2（centre −6 dB）至 9.1.6，与 `704` 的最大样本误差 `5.92e−9`。CLI 的中性 ISF 在共享扬声器上与 ID 3 的 7.1.4 输出相同。
+- **诊断**。缺少 `704` 或 `504` 任一矩阵时，ID 4 返回 `missing_isf_matrix`。C 接口下 ID 1 至 3 拒绝上述 M2，报告 `OOA_UNSUPPORTED`、`OOA_STAGE_OAMD_RENDER` 和槽位 1。CLI 的中性输入均报告 `missing_isf_matrix`，listener +1 时 ID 1、2 先报告 `unsupported_balance`，ID 3 报告 `missing_isf_matrix`。
+
+2026-12-13 的 Linux、Windows、macOS 完整 SDK 工作流另验证了非 ISF 输入。DEE 9.1.6 床在 ID 4 下的 15 个有声片段同样落在同身份输出，领先次响输出 74.4–122.5 dB，与其他三个 profile 相同。
 
 ## 原生 7.1.4 十二通道目标
 
@@ -274,7 +276,7 @@ macOS arm64 Release、Debug ASan/UBSan 和 Linux arm64 Release 各通过完整 3
 
 `ooa render --target 7.1.4` 与 `--native-profile ooa-isf-reference-v1` 由 `ooa.cli` 验证。7.1.4 用例把自写 `c_api_room.ec3` 的 OAMD 标准床掩码依次改为侧环绕、后环绕、顶前和顶后各一对（重算 E-AC-3 CRC），先由 `decode --scene` 核对两路 JOC 信号绑定到对应床角色，再渲染为 12 路：sidecar 的扬声器顺序为 L、R、C、LFE、侧对、后对、顶前对、顶后对，未驱动的 10 路逐样本为零；被驱动的每路以单位增益拟合自身床信号，残余能量低于其能量的 10⁻⁶，另一路床信号则不能以单位增益拟合。`ooa.verify_audio_cli` 用解码出的床信号组装 12 路独立参考，按 `max_abs_error=1e−4`、`rms_error=1e−5` 判定通过（实测分别约为 1.0×10⁻⁵ 与 5.5×10⁻⁷，未驱动的 10 路误差为零），左右交换或移到侧对的参考均被检出。
 
-ISF 用例由测试夹具把同一素材改写为 SR3.1.0.0 ISF：两路原 JOC 行作为 M1、M2，另两行为零矩阵的 M3、U1，trim 为默认或九组配置均为 +1 的监听层 balance；夹具用库自带的 EMDF、OAMD 与 JOC 解析器复核改写结果。中性控制下三个 profile 渲染到 5.1.4 的 PCM 逐字节相同；+1 balance 时 v2 与 room v1 均以 `unsupported_balance` 拒绝且不发布输出，ISF reference v1 把 M 环参考发送全部移到后墙，L/R/C 的最大幅度低于 10⁻⁶，Ls/Rs 能量高于中性控制。`capabilities` 的 `native_render_profiles` 与测试夹具直接经 C 接口查询 ID 0…255 的结果一致。
+ISF 用例由测试夹具把同一素材改写为 SR3.1.0.0 ISF：两路原 JOC 行作为 M1、M2，另两行为零矩阵的 M3、U1，trim 为默认或九组配置均为 +1 的监听层 balance；夹具用库自带的 EMDF、OAMD 与 JOC 解析器复核改写结果。中性控制下四个 profile 渲染到 5.1.4 的 PCM 逐字节相同；+1 balance 时 v2 与 room v1 均以 `unsupported_balance` 拒绝且不发布输出，ISF reference v1 把 M 环参考发送全部移到后墙，L/R/C 的最大幅度低于 10⁻⁶，Ls/Rs 能量高于中性控制。`capabilities` 的 `native_render_profiles` 与测试夹具直接经 C 接口查询 ID 0…255 的结果一致。
 
 2026-11-30 Linux x64 完整 SDK 的 Release（Unix Makefiles、Ninja Multi-Config）与 ASan/UBSan 构建均通过上述用例及全部 41 项 CTest。
 
@@ -287,9 +289,9 @@ ISF 用例由测试夹具把同一素材改写为 SR3.1.0.0 ISF：两路原 JOC 
 - **动态点**：八个位置的声像增益与手算值（两目标中点各为 cos(π/4)，目标点为 1）比较，覆盖 L 与 Lw、Rw 与 Rss、Lss 与 Lb、顶前与顶侧、顶侧与顶后以及中层与上层之间。
 - **区域**：排除侧区域时 Lw/Rw 与侧对一起排除，排除后区域时保留，仅环绕、仅屏幕与中置加后方各自给出 S420 表 A.7 的扬声器；排除侧区域后 Lw 位置的点在 L 与 Lb 之间声像。
 - **Trim**：默认上限为 0 dB；自定义 trim 选配置 8（配置 7 写入不同值），左墙 Y=15/62 的点按 L、Lw 之间的声像与 −6 dB 环绕 trim 得到预期 PCM，warp 位开关结果相同。
-- **ISF**：三个 profile 下活动 ISF 槽位返回 `missing_isf_matrix`，诊断给出槽位 0。
+- **ISF**：ID 1 至 3 对该素材的活动 ISF 槽位返回 `missing_isf_matrix`，诊断给出槽位 0。ID 4 的证据见[近似渲染](#916-isf-近似算法-id-4)。
 
-C 接口测试核对 `OOA_9_1_6 == 9`、`OOA_7_1_4 == 8`，三个 profile 下 16 路角色与位置，越界序号返回 `OOA_INVALID_ARGUMENT`；通用场景 renderer 的 16 路具名床按身份直送。CLI 测试把 `c_api_room.ec3` 的标准床掩码依次改为侧、后、顶前、顶侧、顶后与前宽各一对，`--target 9.1.6` 的 16 路输出中只有对应两路分别以单位增益承载各自的 JOC 行。
+C 接口测试核对 `OOA_9_1_6 == 9`、`OOA_7_1_4 == 8`，四个 profile 下 16 路角色与位置，越界序号返回 `OOA_INVALID_ARGUMENT`；通用场景 renderer 的 16 路具名床按身份直送。CLI 测试把 `c_api_room.ec3` 的标准床掩码依次改为侧、后、顶前、顶侧、顶后与前宽各一对，`--target 9.1.6` 的 16 路输出中只有对应两路分别以单位增益承载各自的 JOC 行。
 
 本机 Windows 11、MSVC 19.52（libear、KISS FFT 以本机配方构建）通过包括上述测试在内的 24 项 CTest（`ooa.isf_tables` 的 C 编译步骤在 MSVC 上不可运行，未计入）。逐项变异后测试均失败：Lw/Rw 床折入前方、Lw 的声像 Y 改为 0.25、Lw/Rw 不属侧区域、顶侧床拆为顶前与顶后、trim 索引恢复为 `mid/2 + 3·(top/2)` 或把 `num_mid = 6` 归入第二行、默认上限去掉两个 `min`、交换 Lw/Rw 的输出顺序、ISF 准备遇到前宽时抛出。
 

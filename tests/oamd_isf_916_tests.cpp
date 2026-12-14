@@ -111,17 +111,16 @@ void neutral_rows() {
                         CHECK(row[out] == want);
                         driven += it != shared.end() && want != 0;
                     }
+                    ++rows;
                 }
-                ++rows;
             }
         }
     }
-    std::cout << "9.1.6 approximation: " << rows << " neutral rows in 3 speaker orders equal the 7.1.4 matrix, "
-              << driven << " non-zero coefficients, Lw/Rw/Tsl/Tsr/LFE zero\n";
+    std::cout << "9.1.6 approximation: " << rows << " neutral row checks (3 speaker orders, 2 trim modes), "
+              << driven << " non-zero coefficient checks, Lw/Rw/Tsl/Tsr/LFE zero\n";
 }
 
-// Without the approximation a 9.1.6 target has no ISF matrix, and the
-// approximation needs the 7.1.4 table.
+// Even neutral 9.1.6 rows require the 704 target and 504 reference tables.
 void refusals() {
     const auto layout = make_oamd_layout(Layout::surround_9_1_6);
     const auto slot = table(3, mode_704).inputs[0];
@@ -130,30 +129,34 @@ void refusals() {
         const auto target = prepared(layout, profile);
         CHECK(oamd_render::isf_control_row(target, slot, {}, false, row) == Error::missing_isf_matrix);
     }
-    std::vector<OamdIsfMatrixView> without_704;
-    for (std::size_t k = 0; k < std::size(isf_matrices); ++k)
-        if (k % 10 != mode_704) without_704.push_back(isf_matrices[k]);
-    const auto target = prepared(layout, approx, without_704);
-    CHECK(oamd_render::isf_control_row(target, slot, {}, false, row) == Error::missing_isf_matrix);
+    for (const auto omitted : {mode_704, mode_504}) {
+        std::vector<OamdIsfMatrixView> tables;
+        for (std::size_t k = 0; k < std::size(isf_matrices); ++k)
+            if (k % 10 != omitted) tables.push_back(isf_matrices[k]);
+        const auto target = prepared(layout, approx, tables);
+        CHECK(oamd_render::isf_control_row(target, slot, {}, false, row) == Error::missing_isf_matrix);
+    }
     CHECK(!OamdRenderer::supports_profile(static_cast<OamdRenderProfile>(5)));
     CHECK(OamdRenderer::supports_profile(approx));
-    std::cout << "9.1.6 without the approximation or the 7.1.4 table: missing_isf_matrix\n";
+    std::cout << "9.1.6 without the approximation or either required table: missing_isf_matrix\n";
 }
 
 // Every target that has a TS 103 190-2 matrix renders exactly as ISF reference v1.
 void reference_elsewhere() {
     const std::array trims{OamdTrimConfig{}, custom_trim(6, -16, -6, .5, -.5), custom_trim(-3, -6, 0, -1, 1)};
     std::size_t rows{};
-    for (std::size_t p = 0; p < presets.size(); ++p) {
-        auto layout = make_oamd_layout(presets[p]);
+    for (const auto preset : presets) {
+        auto layout = make_oamd_layout(preset);
         std::ranges::reverse(layout);
         const auto ours = prepared(layout, approx), theirs = prepared(layout, reference_v1);
         CHECK(ours.isf == theirs.isf);
-        const bool warp = p == 1 || p == 3 || p == 4;
+        const bool supports_warp = preset == Layout::surround_5_1 || preset == Layout::surround_5_1_2_top_side ||
+                                   preset == Layout::surround_5_1_4;
         for (unsigned fmt = 0; fmt < 6; ++fmt)
             for (const auto& slot : table(fmt, mode_704).inputs)
                 for (const auto& trim : trims)
-                    for (bool w : {false, warp}) {
+                    for (bool w : {false, true}) {
+                        if (w && !supports_warp) continue;
                         std::vector<double> a, b;
                         CHECK(oamd_render::isf_control_row(ours, slot, trim, w, a) == Error::none);
                         CHECK(oamd_render::isf_control_row(theirs, slot, trim, w, b) == Error::none);
@@ -268,7 +271,8 @@ std::map<Role, double> oracle_row(unsigned format, std::size_t input, const Oamd
 // across the 9.1.6 room, so the wides and top sides receive them.
 void controlled_rows() {
     const std::array trims{custom_trim(0, -16, -6, .5, -.5), custom_trim(0, 0, 0, 1, 1),
-                           custom_trim(0, -6, -12, -.25, .75), custom_trim(0, -36, 0), custom_trim(0, 0, -12)};
+                           custom_trim(0, 0, 0, -1, -1), custom_trim(0, -6, -12, -.25, .75),
+                           custom_trim(0, -36, 0), custom_trim(0, 0, -12)};
     double worst{}, wide{}, top_side{};
     std::size_t rows{};
     for (const auto& layout : orders_9_1_6()) {

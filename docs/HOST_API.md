@@ -93,9 +93,9 @@ ABI 1.5 让 C 宿主在解码前检查 IAMF 码流，并自行读取 MP4 中的 
 
 `renderer_process` 每次消费一个完整不可变帧，把平面 float32 写入调用方的声道指针与 stride。容量不足时返回所需帧数并保持 renderer 状态。输出顺序通过 `renderer_speaker` 查询，与创建配置一致。输出布局按扬声器身份和几何匹配；8 路与 10 路分别可能代表不同空间布局。
 
-C ABI 的 `OOA_9_1_6`（值 9）提供 16 路目标，顺序为 L、R、C、LFE、侧左、侧右、后左、后右、前宽左、前宽右、顶前左、顶前右、顶侧左、顶侧右、顶后左、顶后右，几何与各类元素的规则见 [9.1.6 目标](rendering-oamd.md#916-目标)；ISF 槽位在 ID 1 至 3 下返回 `OOA_UNSUPPORTED`（`missing_isf_matrix`），ID 4 用 7.1.4 矩阵做[近似渲染](rendering-isf-reference.md#916-近似算法-id-4)。已有布局的值不变。
+C ABI 的 `OOA_9_1_6`（值 9）提供 16 路目标，顺序为 L、R、C、LFE、侧左、侧右、后左、后右、前宽左、前宽右、顶前左、顶前右、顶侧左、顶侧右、顶后左、顶后右，几何与各类元素的规则见 [9.1.6 目标](rendering-oamd.md#916-目标)；ID 1 至 3 对活动 ISF 槽位返回 `OOA_UNSUPPORTED`。通过控制检查后诊断为 `missing_isf_matrix`，ID 1、2 可先因 balance 报告 `unsupported_balance`。宿主通过 `OOA_CAP_ISF` 查询表可用性，再以 `OOA_CAP_OAMD_RENDER` 查询算法 ID 4。显式选择 ID 4 后，渲染器以 `704` 和 `504` 做[近似渲染](rendering-isf-reference.md#916-近似算法-id-4)。已有布局的值不变。
 
-C ABI 的 `OOA_7_1_4`（值 8）提供 12 路目标，适用于三个原生 profile。PCM 顺序为 L、R、C、LFE、侧左、侧右、后左、后右、顶前左、顶前右、顶后左、顶后右。调用方为 `ooa_audio_buffer` 提供 12 路存储；`OOA_LAYOUT_CUSTOM` 可表达同一几何的其他顺序。C++ 对应 `OamdLayout::surround_7_1_4`。此布局追加值沿用 ABI 1.1 的结构和函数表；实际可用性通过创建实例检查，几何及控制合同见[7.1.4 目标](rendering-oamd.md#714-目标)。
+C ABI 的 `OOA_7_1_4`（值 8）提供 12 路目标，适用于四个原生 profile。PCM 顺序为 L、R、C、LFE、侧左、侧右、后左、后右、顶前左、顶前右、顶后左、顶后右。调用方为 `ooa_audio_buffer` 提供 12 路存储；`OOA_LAYOUT_CUSTOM` 可表达同一几何的其他顺序。C++ 对应 `OamdLayout::surround_7_1_4`。此布局追加值沿用 ABI 1.1 的结构和函数表；实际可用性通过创建实例检查，几何及控制合同见[7.1.4 目标](rendering-oamd.md#714-目标)。
 
 JOC 尾部由 decoder_receive 交付并经过 renderer；当前直接声 renderer 的 drain 结束处理并返回 END。布局变更创建新 renderer，增益历史由宿主送入保留的帧重建，见[访问单元、seek 与目标切换](#访问单元seek-与目标切换)。基础音频回退必须通过显式意图选择。
 
@@ -159,7 +159,7 @@ ooa render input.mkv --stream 2 --programme 1 --target 5.1.4 --native-profile oo
 ooa render input.ec3 --target 7.1.4 --native-profile ooa-isf-reference-v1 --output isf.wav
 ```
 
-CLI 的原生渲染目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`9.1.6`（16 路，顺序同 `OOA_9_1_6`，`wave_mask` 为 0），其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器；`7.1.4` 输出 12 路，顺序为 L、R、C、LFE、侧环绕对、后环绕对、顶前对、顶后对，侧对排在后对之前，WAVE 声道掩码无法表达这一顺序，故 `wave_mask` 为 0，实际顺序以 sidecar 的 `speakers` 为准。`--native-profile` 接受 `s420-s448-v2`（ID 1，默认）、`ooa-room-v1`（ID 2）和 `ooa-isf-reference-v1`（ID 3）和 `ooa-isf-916-approx-v1`（ID 4）；`capabilities` 的 `native_render_profiles` 逐个查询这四个 ID，只列出 C 接口报告支持的项。`capabilities` 输出一行 JSON：所加载库的 `abi_major`、`abi_minor` 与 `library_version`，`features` 按 `ooa_capability_query` 的顺序给出 `decode`、`joc`、`scene_render`、`oamd_render`、`isf`、`realtime`、`iamf_decode`、`oar_render`、`adm_read`、`scene_binaural` 是否可用，`native_render_profile` 为缺省原生算法，`iamf` 说明 CLI 读取 IAMF 文件的编码、采样率与目标（CLI 未编入 IAMF 时为 `null`），`binaural_filters` 列出各套命名双耳滤波器的来源、摘要、采样率、长度与阶（库中没有 liboar 时为 `null`）。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围。
+CLI 的原生渲染目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`9.1.6`（16 路，顺序同 `OOA_9_1_6`，`wave_mask` 为 0），其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器；`7.1.4` 输出 12 路，顺序为 L、R、C、LFE、侧环绕对、后环绕对、顶前对、顶后对，侧对排在后对之前，WAVE 声道掩码无法表达这一顺序，故 `wave_mask` 为 0，实际顺序以 sidecar 的 `speakers` 为准。`--native-profile` 接受 `s420-s448-v2`（ID 1，默认）、`ooa-room-v1`（ID 2）、`ooa-isf-reference-v1`（ID 3）和 `ooa-isf-916-approx-v1`（ID 4）；`capabilities` 的 `native_render_profiles` 逐个查询这四个 ID，只列出 C 接口报告支持的项。`capabilities` 输出一行 JSON：所加载库的 `abi_major`、`abi_minor` 与 `library_version`，`features` 按 `ooa_capability_query` 的顺序给出 `decode`、`joc`、`scene_render`、`oamd_render`、`isf`、`realtime`、`iamf_decode`、`oar_render`、`adm_read`、`scene_binaural` 是否可用，`native_render_profile` 为缺省原生算法，`iamf` 说明 CLI 读取 IAMF 文件的编码、采样率与目标（CLI 未编入 IAMF 时为 `null`），`binaural_filters` 列出各套命名双耳滤波器的来源、摘要、采样率、长度与阶（库中没有 liboar 时为 `null`）。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围。
 
 `ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。目录仅描述文件头信息，`codec_supported` 表示 AC-3/E-AC-3 编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。
 
