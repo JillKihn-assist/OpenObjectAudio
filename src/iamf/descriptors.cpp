@@ -125,6 +125,11 @@ std::optional<std::uint32_t> aac_lc_sample_rate(std::span<const std::uint8_t> by
     const unsigned bits = unsigned(bytes[at]) << 8 | bytes[at + 1];
     const unsigned object = bits >> 11, index = bits >> 7 & 0xf, channels = bits >> 3 & 0xf, ga = bits & 0x7;
     if (object != 2 || index > 12 || channels != 2 || ga != 0) return std::nullopt;
+    // An AAC-LC header may signal SBR through a backward-compatible sync
+    // extension. Accept the encoder's explicit SBR-absent flag.
+    const auto ext = bytes.subspan(at + 2, *info_end - at - 2);
+    if (ext.size() >= 2 && ext[0] == 0x56 && ext[1] == 0xe5 &&
+        (ext.size() < 3 || (ext[2] & 0x80))) return std::nullopt;
     return rates[index];
 }
 
@@ -158,11 +163,17 @@ std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8
     return codec;
 }
 
-std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload) {
+std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload, DescriptorStep* detail) {
     Cursor c(payload);
     IamfElementDescriptor e;
     std::uint32_t type{}, count{};
-    if (!c.leb32(e.id) || !c.u8(type) || !c.leb32(e.codec_config_id) || !c.leb32(count) || count > payload.size())
+    if (!c.leb32(e.id)) return std::nullopt;
+    if (detail) detail->element = e.id;
+    auto invalid = [&](std::string message) {
+        if (detail) detail->error = std::move(message);
+        return std::nullopt;
+    };
+    if (!c.u8(type) || !c.leb32(e.codec_config_id) || !c.leb32(count) || count > payload.size())
         return std::nullopt;
     type >>= 5;
     e.type = type == 0 ? IamfElementType::channel_based
@@ -203,7 +214,27 @@ std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::ui
     } else if (type == 1) { // ambisonics_config: mono or projection, output_channel_count first
         std::uint64_t mode{};
         std::uint32_t channels{};
-        if (!c.leb(mode) || !c.u8(channels)) return std::nullopt;
+        std::uint32_t streams{};
+        if (!c.leb(mode)) return std::nullopt;
+        if (mode > 1) return invalid("unknown ambisonics mode " + std::to_string(mode));
+        if (!c.u8(channels) || !c.u8(streams)) return std::nullopt;
+        if (!streams || streams != count || streams > channels)
+            return invalid("invalid ambisonics substream count " + std::to_string(streams));
+        if (mode == 0) {
+            for (std::uint32_t k = 0; k < channels; ++k) {
+                std::uint32_t source{};
+                if (!c.u8(source)) return invalid("truncated ambisonics channel mapping");
+                if (source != 255 && source >= streams)
+                    return invalid("ambisonics channel mapping for ACN " + std::to_string(k) +
+                                   " references out-of-range substream index " + std::to_string(source));
+            }
+        } else {
+            std::uint32_t coupled{};
+            if (!c.u8(coupled)) return std::nullopt;
+            if (coupled > streams || streams + coupled > channels)
+                return invalid("invalid ambisonics coupled substream count " + std::to_string(coupled));
+            if (!c.skip(2 * channels * (streams + coupled))) return invalid("truncated ambisonics projection matrix");
+        }
         e.channels = channels;
     } else { // objects_config
         std::uint64_t size{};
@@ -288,8 +319,9 @@ DescriptorStep record_descriptor(IamfDescriptors& out, bool& header, const Obu& 
         else if (!redundant)
             return invalid("codec config ID " + std::to_string(codec->id) + " repeated");
     } else if (obu.type == obu_audio_element) {
-        auto element = parse_audio_element(payload);
-        if (!element) return invalid("truncated audio element");
+        DescriptorStep detail;
+        auto element = parse_audio_element(payload, &detail);
+        if (!element) return detail.error ? detail : invalid("truncated audio element", detail.element);
         if (std::ranges::none_of(out.elements, [&](const auto& e) { return e.id == element->id; }))
             out.elements.push_back(std::move(*element));
         else if (!redundant)

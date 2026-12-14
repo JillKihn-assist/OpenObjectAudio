@@ -758,6 +758,10 @@ class SceneTests(unittest.TestCase):
         self.assertEqual((got.kind, got.signal_ids, got.hoa_normalization), ("hoa", (11, 12, 13), "n3d"))
         self.assertEqual([(c.order, c.degree, c.acn) for c in got.hoa_components], [(0, 0, 0), (1, -1, 1), (1, 1, 3)])
         self.assertEqual(got.iamf_gains, (gain,))
+        for component in (S.HoaComponent(2**32, 0), S.HoaComponent(0, 2**32), S.HoaComponent(0, -(2**32))):
+            bad = replace(element, hoa_components=(component, *element.hoa_components[1:]))
+            with self.assertRaises(ValueError):
+                ooa.render.create_native(self.library, replace(frame, elements=(bad,)))
         # A degree beyond its order is refused by frame_create.
         bad = replace(element, hoa_components=(S.HoaComponent(0, 0), S.HoaComponent(1, -2), S.HoaComponent(1, 1)))
         with self.assertRaises(ooa.Error):
@@ -802,6 +806,22 @@ class SceneTests(unittest.TestCase):
                     plane.extend(samples)
                 return (renderer.delay_samples, renderer.tail_samples), planes
 
+        # A frame too long for the remaining signed clock is a retryable
+        # input error. The accepted impulse still reaches the ears.
+        with self.library.renderer("binaural", sample_rate=48000, epoch=5) as renderer:
+            end = 2**63 - 1 - renderer.tail_samples
+            def near_end(start, values):
+                part = array.array("f", values)
+                return S.SceneFrame(5, 48000, start, len(part), (None, None), (11, 12), (part, part), (element,))
+            renderer.process(near_end(end - 2, [1.0]))
+            with self.assertRaises(ooa.Error) as invalid:
+                renderer.process(near_end(end - 1, [0.0, 0.0]))
+            self.assertEqual(invalid.exception.status_name, "invalid_argument")
+            renderer.process(near_end(end - 1, [0.0]))
+            tail = renderer.drain()
+            self.assertEqual(tail.start_sample + tail.sample_count, 2**63 - 1)
+            self.assertGreater(max(map(abs, tail.planes[0])), 0)
+
         sizes, planes = render(())
         self.assertEqual(sizes, (255, 8191 + 255))
         self.assertEqual(render((1, 700)), (sizes, planes))  # The division into frames changes nothing.
@@ -820,8 +840,9 @@ class SceneTests(unittest.TestCase):
         self.assertTrue(all(len(s.sha256) == 64 and s.source and s.description for s in sets))
         direct = render((), binaural_filters="oar-direct")
         self.assertEqual(direct[0], (255, 255 + 255))
-        with self.assertRaises(ValueError):
-            self.library.renderer("binaural", sample_rate=48000, binaural_filters="direct")
+        for invalid in ("", "direct"):
+            with self.assertRaises(ValueError):
+                self.library.renderer("binaural", sample_rate=48000, binaural_filters=invalid)
         with self.assertRaises(ValueError):
             self.library.renderer("5.1", sample_rate=48000, binaural_filters="oar-direct")
         with self.library.renderer("5.1", sample_rate=48000) as renderer, self.assertRaises(ValueError):

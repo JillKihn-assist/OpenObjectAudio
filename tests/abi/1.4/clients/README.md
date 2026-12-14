@@ -5,6 +5,8 @@
 | 文件 | 原路径 | 内容 |
 | --- | --- | --- |
 | `c_api_tests.c` | `tests/c_api_tests.c` | 版本协商、结构容量、场景帧、E-AC-3/JOC 解码与渲染 |
+| `c_decode.c` | `examples/c_decode.c` | 分块读取 AC-3 并解码 |
+| `c_render.c` | `examples/c_render.c` | 将左声道床渲染到立体声 |
 | `player_host.c` | `tests/player_host.c` | 访问单元索引、节目、播放、seek、目标切换与排空 |
 | `adm_c_api_tests.c` | `tests/adm_c_api_tests.c` | ADM/BW64 读取、视图与场景渲染 |
 | `c_adm_player.c` | `examples/c_adm_player.c` | ADM 文件播放示例 |
@@ -17,7 +19,7 @@
 
 | 文件 | ABI 1.4 的结果 | 当前要求 |
 | --- | --- | --- |
-| `c_api_tests.c` | OAMD 场景渲染到 7.1.4 返回 `OOA_UNSUPPORTED` | 返回 `OOA_OK`，输出 4 帧 |
+| `c_api_tests.c` | 通用点对象渲染到 7.1.4 返回 `OOA_UNSUPPORTED` | 返回 `OOA_OK`，输出 4 帧 |
 | `adm_c_api_tests.c` | ADM 场景渲染到 7.1.4、9.1.6 返回 `OOA_UNSUPPORTED` | 返回 `OOA_OK`，提交 4 帧 |
 | `adm_c_api_tests.c` | 更新视图的 `required_size` 等于 ABI 1.4 的 `sizeof` | 不小于它（ABI 1.5 扩展了该视图，库报告完整大小） |
 | `iamf_c_api_tests.c` | 带动画的对象只有首个单元绑定到场景 | 每个单元都绑定 |
@@ -25,7 +27,7 @@
 
 ## 运行
 
-本目录是独立 CMake 工程，链接安装包中的 `OOA::ooa`。`OOA_EXPECTED_FEATURES` 给出所测库的能力（`ooa_capability_query` 的名称，或 `none`），决定运行哪些宿主：有 `adm_read` 时运行 ADM 宿主，否则以 `--disabled` 核对 ADM 入口返回 `OOA_UNSUPPORTED`；有 `iamf_decode` 时运行 IAMF 宿主。不解码 JOC 或没有场景渲染器时，播放宿主以 77 标为跳过。ABI 1.4 的构建凡能解码 JOC 都能渲染 OAMD，播放宿主只检查 JOC 就创建渲染器，因此只解码不渲染的库（`read` 配置）不运行它。
+本目录是独立 CMake 工程，链接安装包中的 `OOA::ooa`。`OOA_EXPECTED_FEATURES` 给出所测库的能力（`ooa_capability_query` 的名称，或 `none`），决定运行哪些宿主：有 `adm_read` 时运行 ADM 宿主，否则以 `--disabled` 核对 ADM 入口返回 `OOA_UNSUPPORTED`；有 `iamf_decode` 时运行 IAMF 宿主。不解码 JOC 或没有场景渲染器时，播放宿主以 77 标为跳过。`player_host.c` 只检查 JOC 就创建 OAMD 渲染器，`read` 配置仅解码，因此略过这个宿主。`c_decode.c` 和 `c_render.c` 分别按 `decode` 和 `scene_render` 能力启用。
 
 ```sh
 cmake -S tests/abi/1.4/clients -B /tmp/ooa-abi-1.4 -DCMAKE_BUILD_TYPE=Release \
@@ -38,7 +40,7 @@ ctest --test-dir /tmp/ooa-abi-1.4 --output-on-failure
 
 ## 旧二进制
 
-[`old_binaries.py`](../../old_binaries.py) 在 Linux 上验证已经编译好的旧程序：从上述提交构建默认核心 SDK，让本工程的宿主链接这一 ABI 1.4 库，然后删除它，只经 `LD_LIBRARY_PATH` 提供所测 SDK 的库。运行前用 `ldd` 核对每个宿主所需的 `libooa.so.0` 解析到所测 SDK，再运行 CTest。
+[`old_binaries.py`](../../old_binaries.py) 在 Linux 上验证已经编译好的旧程序：从上述提交构建默认核心 SDK，将 CMake 包目录固定到旧 SDK，用 `ldd` 核对每个宿主从该目录加载 ABI 1.4 库，然后删除旧 SDK，只经 `LD_LIBRARY_PATH` 提供所测 SDK 的库。运行前用 `ldd` 核对每个宿主所需的 `libooa.so.0` 解析到所测 SDK，再运行 CTest。
 
 ```sh
 python3 tests/abi/old_binaries.py --sdk /path/to/sdk --features decode,joc,adm_read --work /tmp/ooa-old-binaries

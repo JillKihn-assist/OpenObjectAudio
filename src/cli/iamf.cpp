@@ -436,8 +436,8 @@ class Render {
   private:
     void open(const IamfFrame &f, const std::vector<IamfElementInfo> &elements) {
         OarDiagnostic d;
-        renderer_ = OarRenderer::create({targets.at(request_.target), f.info.sample_rate, f.info.sample_count, 0,
-                                         request_.binaural_filters}, elements, d);
+        renderer_ = OarRenderer::create({targets.at(request_.target), f.info.sample_rate, f.info.sample_count, 0},
+                                        elements, d, request_.binaural_filters);
         if (!renderer_) {
             emit(std::cerr, {{"type", "diagnostic"}, {"operation", "renderer_create"}, {"format", "iamf"},
                              {"element_id", optional(d.element_id)}, {"oar_error", d.oar_error}, {"message", d.message}});
