@@ -12,7 +12,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 
 ABI 1.6 增加 [JOC 双耳输出与扬声器渲染计划](docs/HOST_API.md#原生双耳输出)。完整构建可用 `ooa render input.ec3 --target binaural --output headphones.wav` 将 48 kHz JOC 节目导出为耳机立体声。扬声器宿主可在工作线程准备增益与输入，再在回调中执行计划。
 
-ABI 1.7 增加 [TrueHD 读取器](docs/HOST_API.md#truehd-的-c-接口)。核心构建可以解码 48 kHz FBA 的兼容呈现和第四呈现源列。完整构建可用 `ooa tracks input.mkv` 查看轨号，再用 `ooa render input.mkv --stream 1 --target 7.1.4 --output room.wav` 导出选中轨的对象混音。输入条件和测试范围见 [TrueHD](docs/formats/truehd.md)。
+ABI 1.7 增加 [TrueHD 读取器](docs/HOST_API.md#truehd-的-c-接口)。核心构建可以解码 48 kHz FBA 的兼容呈现和第四呈现源列。完整构建可用 `ooa tracks input.mkv` 查看轨号，再用 `ooa render input.mkv --stream 1 --target 7.1.4 --output room.wav` 导出选中轨的对象混音。C++20 宿主可在顺序解码时[建立索引并回读](docs/HOST_API.md#truehd-随机读取)。输入条件和测试范围见 [TrueHD](docs/formats/truehd.md)。
 
 ## 研发范围
 
@@ -49,7 +49,7 @@ ABI 1.7 增加 [TrueHD 读取器](docs/HOST_API.md#truehd-的-c-接口)。核心
 | --- | --- |
 | `BitReader` | 有界位读取、非字节对齐位范围、跳过和字节对齐 |
 | AC-3 / E-AC-3 检查 | 各自的帧长、采样率和声道前缀、连续与任意分块同步帧定界、完整访问单元的子流顺序与块数检查 |
-| [TrueHD 离线工具](docs/formats/truehd.md) | `ooa_truehd_decode` 原生解码 48 kHz FBA 的部分兼容呈现，支持单声道、立体声、5.1(side)、7.1 和顶前或顶侧 5.1.2。选项 `--presentation 3` 实验性导出第四呈现的床、ISF 和动态信号，最多 16 列。`ooa_truehd_probe` 检查内嵌或外部 OAMD 的槽位与时间。配置 libear 后，`ooa_truehd_render` 可将带显式时间的内嵌 OAMD 渲染到 2.0 至 9.1.6 的八种目标，输出 f32le。启用 OAR 和 IAMF 后可从 7.1.4 虚拟扬声器输出双耳 PCM。三者均在构建目录使用，带文件 I/O 的 FFmpeg 前缀可启用 MKV 和 MP4 解封装 |
+| [TrueHD 离线工具](docs/formats/truehd.md) | `ooa_truehd_decode` 原生解码 48 kHz FBA 的部分兼容呈现，支持单声道、立体声、5.1(side)、7.1 和顶前或顶侧 5.1.2。选项 `--presentation 3` 实验性导出第四呈现的床、ISF 和动态信号，最多 16 列。`ooa_truehd_probe` 检查内嵌或外部 OAMD 的槽位与时间。配置 libear 后，`ooa_truehd_render` 可将带显式时间的内嵌 OAMD 渲染到 2.0 至 9.1.6 的八种目标，输出 f32le。启用 OAR 和 IAMF 后可从 7.1.4 虚拟扬声器输出双耳 PCM。`ooa_truehd_seek` 按请求顺序读取多个区间。四个工具均在构建目录使用，带文件 I/O 的 FFmpeg 前缀可启用 MKV、普通 MP4 和本地分片 MP4 解封装 |
 | EMDF | 容器与 payload 配置、精确源位范围、保护字段及未验证状态 |
 | 场景帧 | 拥有型 PCM、独立元素/信号身份、具名声道床、原始 ramp 端点和原生 metadata |
 | JOC 数学内核 | 已解析量化矩阵的频带展开、逐时隙插值、跨帧历史及对象 QMF 输出 |

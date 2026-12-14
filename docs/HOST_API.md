@@ -44,6 +44,30 @@ ABI 1.7 在 `render_plan_execute` 后追加七个 `truehd_*` 入口。[C11 示�
 4. `source_byte_offset` 从裸流首字节计算。`output_sample` 是展开后的重启时钟。媒体起点为有符号的 `output_sample - delay_samples`。双耳首块可能从 −255 开始。EOF 后重复调用 `truehd_finish` 直至 `OOA_END`，以便发现截断、缺元数据或越尾事件。双耳会先交付一个 `filter_tail=1` 的块，其开头 255 帧补齐延迟，剩余帧是滤波器余响。等长导出取补偿后与源音频相交的部分。
 5. 码流错误由 `truehd_diagnostic` 给出阶段、原因及已知的 AU 字节位置。失败后可用 `truehd_reset` 清空时间线并给定新 epoch。源列和扬声器模式的活动读取器可用 `truehd_clone` 保存任意分块处的状态，恢复时从下一个未消费字节继续。双耳滤波器历史须从流首重放。每个句柄由创建它的库调用 `truehd_destroy` 释放。
 
+### TrueHD 随机读取
+
+SDK 安装的 [`ooa/truehd_seek.hpp`](../include/ooa/truehd_seek.hpp) 提供 C++20 的 `ooa::TruehdSeekIndex`。它在宿主侧调用 ABI 1.7 的函数表，适用于原始信号和扬声器输出。每条索引对应固定的呈现、渲染配置和一份保持不变的裸流。容器宿主提供选中轨解封装后的连续字节坐标，单独处理可听时间线与编码时间线的映射。
+
+```cpp
+ooa_truehd_config cfg{};
+cfg.struct_size = sizeof(cfg);
+cfg.presentation = OOA_TRUEHD_FOURTH;
+cfg.layout = OOA_7_1_4;
+cfg.epoch = 1;
+ooa::TruehdSeekIndex index(cfg, 24000, 128);
+for (auto chunk : chunks)
+    index.append(chunk, deliver_block);
+index.finish();
+
+// 读取第 48000 帧起的 512 帧，用新的 epoch 标记回读结果。
+auto cost = index.read(48000, 512, 2, read_at, deliver_slice);
+```
+
+- `append` 可接收任意分块，第二个参数可省略。`deliver_block(const ooa_truehd_block&)` 在顺序读取时收到完整 AU。每次 `append` 返回后，`frames()` 表示可回读的完整 PCM 前缀。在流尾调用 `finish()` 核验最终状态。此前交付的前缀只代表已经解出的区间。
+- `read_at(uint64_t offset, std::span<uint8_t> dst)` 负责填满缓冲区，读取失败时抛出异常。`deliver_slice(const ooa_truehd_block& block, uint32_t first, uint32_t count)` 消费每路 `[first, first+count)`。源字节、元数据和展开时钟均指向原 AU，切片首样本时钟为 `block.output_sample + first`。指针仅供回调内使用。
+- `read` 从前一个快照复制工作线程，保持顺序解码位置。`checkpoint_frame(frame)` 给出目标使用的恢复点，可用来跨越容器裁掉的长区间。两次调用之间索引可能因新的 `append` 而稀疏化。区间长度须为正，越界抛出 `std::out_of_range`。回读失败后可以重试。顺序输入或流尾校验失败时舍弃索引。
+- 同一实例在工作线程上串行使用。初始化、快照、回调和回读允许分配与 I/O。C 宿主可直接组合 `truehd_clone` 和自己的字节索引。[安装消费测试](../tests/truehd_seek_host.cpp)演示逐字节输入、跨回绕的读取和回调中止后的恢复。
+
 ## ADM/BW64 的 C 接口
 
 ABI 1.4 将 `adm_direct_polar_v1` 读取器接入 `libooa`。构建时提供 `OOA_ADM_PREFIX` 和 `OOA_BW64_PREFIX`，宿主通过 `query_capability` 查询 `OOA_CAP_ADM_READ`。默认核心返回 `supported=0`，读取器打开入口返回 `OOA_UNSUPPORTED`。渲染另外查询 `OOA_CAP_SCENE_RENDER`，该能力由配置的 libear 后端提供。两项能力各自可用，具体输入和目标布局按[格式 profile](formats/adm-bw64.md)准入。
