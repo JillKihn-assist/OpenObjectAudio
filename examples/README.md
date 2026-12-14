@@ -20,7 +20,7 @@ SDK 安装时把本目录的工程与源码一并装到 `share/OpenObjectAudio/e
 /tmp/ooa-examples/ooa_c_capabilities
 ```
 
-打印一行 JSON：编译时头文件的 ABI、所装库的 ABI 与版本，以及各模块是否可用。取接口表或查询失败时以非零状态退出。[SDK 候选包](../docs/SDK_BUILD.md#候选包)的验证用它核对包内库与记录是否一致。
+打印一行 JSON：编译时头文件的 ABI、实际加载库的路径、ABI 与版本，以及各模块是否可用。取接口表或查询失败时以非零状态退出。SDK 验包用它核对包内库与记录是否一致。
 
 ## 裸流解码
 

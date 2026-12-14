@@ -39,15 +39,31 @@ jobs:
         with:
           persist-credentials: false
 
+      # build_sdk includes core CTest, relocated installation and ABI 1.4
+      # consumers. Exercise the backend-free archive on one native runner.
+      - name: Build, test and verify the core package
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          set -euo pipefail
+          python3 tools/build_sdk.py build --config core --cache "$RUNNER_TEMP/cache" \
+            --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 2
+          python3 tools/build_sdk.py package --config core --build "$RUNNER_TEMP/build" \
+            --install "$RUNNER_TEMP/install" --output "$RUNNER_TEMP/packages"
+          python3 tools/build_sdk.py verify-package "$RUNNER_TEMP"/packages/openobjectaudio-*.tar.gz \
+            --work "$RUNNER_TEMP/package-check" --forbid "$GITHUB_WORKSPACE" --forbid "$RUNNER_TEMP/cache" \
+            --forbid "$RUNNER_TEMP/build" --forbid "$RUNNER_TEMP/install"
+
       # Windows uses a multi-configuration Visual Studio generator, so every
       # build, install and test names the configuration.
       - name: Build and test core
+        if: matrix.runner != 'ubuntu-24.04'
         run: |
           cmake -S . -B "$RUNNER_TEMP/ooa-build" -DCMAKE_BUILD_TYPE=Release
           cmake --build "$RUNNER_TEMP/ooa-build" --config Release --parallel 2
           ctest --test-dir "$RUNNER_TEMP/ooa-build" -C Release --output-on-failure
 
       - name: Verify relocated SDK
+        if: matrix.runner != 'ubuntu-24.04'
         run: |
           cmake --install "$RUNNER_TEMP/ooa-build" --config Release --prefix "$RUNNER_TEMP/ooa-sdk"
           mv "$RUNNER_TEMP/ooa-sdk" "$RUNNER_TEMP/ooa SDK"

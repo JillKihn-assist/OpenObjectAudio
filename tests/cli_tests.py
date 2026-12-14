@@ -251,6 +251,13 @@ class FileConsumerTests(unittest.TestCase):
     def catalog(self, path):
         return [json.loads(row) for row in self.run_cli("tracks", path).stdout.splitlines()]
 
+    def test_capabilities_can_report_the_loaded_library(self):
+        normal = json.loads(self.run_cli("capabilities").stdout)
+        report = json.loads(self.run_cli("capabilities", "--library-path").stdout)
+        loaded = Path(report.pop("library_path"))
+        self.assertTrue(loaded.is_absolute() and loaded.is_file(), loaded)
+        self.assertEqual(report, normal)
+
     def programmes(self):
         path = self.work / "programmes.ec3"
         subprocess.run([fixture, "programmes", path], check=True)
