@@ -8,7 +8,7 @@
 | `emdf` | `parse_emdf` | 记录序列；每条记录是一个位范围，按 EMDF 容器链解析 |
 | `oamd` | `OamdDecoder` | 记录序列，同一个解码器依次解码；记录首字节 bit 6 先 reset |
 | `joc` | `JocDecoder`、`JocReconstructor` | 同上；配置了 ETSI 表时使用 TS 103 420 Annex A 码本 |
-| `iamf_obu` | `frame_obu`、`describe_iamf`、`presentation_precheck` 与描述符 OBU 解析 | 首字节定截断点，其余为 IA 序列 |
+| `iamf_obu` | `frame_obu`、`describe_iamf`、`presentation_precheck` 与描述符 OBU 解析 | 首字节按 0 到 255 的比例选取从空前缀到完整 IA 序列的截断点 |
 | `iamf_mp4` | `read_iamf_mp4`、`iamf_mp4_run_start`、`iamf_mp4_preroll_start` | 首字节非零时让第几次读取失败，其余为文件 |
 | `adm_bw64` | `AdmReader::open` 之后的元数据、读取与 seek | 文件字节，最后一字节定每次读取的帧数 |
 | `adm_axml` | 同上，容器由目标包装 | 32 位小端 CHNA 长度、CHNA 内容、AXML 文本 |
@@ -25,7 +25,7 @@ cmake --build build
 ctest --test-dir build -R '^ooa\.fuzz\.'
 ```
 
-`ooa.fuzz.seeds` 把种子写到构建目录的 `fuzz-seeds/<目标>/`，其后每个 `ooa.fuzz.<目标>` 运行这些种子和 `regressions/<目标>/` 中的文件。单个输入可直接运行：`build/ooa_fuzz_oamd 文件或目录…`。
+`ooa.fuzz.seeds` 把种子写到构建目录的 `fuzz-seeds/<目标>/`，其后每个 `ooa.fuzz.<目标>` 运行这些种子和 `regressions/<目标>/` 中的文件。用 `build/ooa_fuzz_oamd 文件或目录…` 可单独重放样本。每个指定的目录都须含有可读的样本文件，目录扫描会跳过点文件和 Markdown 说明。无参数运行时只检查空输入。
 
 ## 覆盖引导运行
 
@@ -40,7 +40,7 @@ mkdir -p corpus/oamd
 build-fuzz/ooa_fuzz_oamd -max_total_time=300 corpus/oamd build-fuzz/fuzz-seeds/oamd
 ```
 
-ADM 目标可加 `-dict=tests/fuzz/adm.dict`。仓库的 [fuzz 工作流](../../.github/workflows/fuzz.yml)只能手动触发，按输入的秒数依次运行全部目标，语料保存在 Actions 缓存中。
+ADM 目标可加 `-dict=tests/fuzz/adm.dict`。仓库的 [fuzz 工作流](../../.github/workflows/fuzz.yml)只能手动触发，每个目标运行 60 至 900 秒。8 个目标串行运行最多占 120 分钟，另预留 60 分钟用于构建和语料处理。语料保存在 Actions 缓存中。
 
 ## 发现问题之后
 
