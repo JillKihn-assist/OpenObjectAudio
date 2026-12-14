@@ -614,14 +614,26 @@ void smoothed_objects_across_filters() {
     }
 
     for (const bool decorrelate : {false, true}) {
-        auto objects = binaural(256, {.decorrelate = decorrelate});
+        auto objects = SceneBinauralRenderer::create({.epoch = epoch, .options = {.decorrelate = decorrelate},
+                                                      .retain_bed_history = true}).renderer;
+        CHECK(objects);
         auto speakers = binaural(256, {.decorrelate = decorrelate});
+        std::unique_ptr<SceneBinauralRenderer> resumed;
         Ears actual, expected;
         std::uint32_t start = 0;
         for (const auto end : {change, back, total}) {
             const auto* filters = start == change ? "oar-direct" : "oar-ambient";
             CHECK(objects->select_filters(filters) == RenderError::none);
             CHECK(speakers->select_filters(filters) == RenderError::none);
+            if (start) {
+                // A partially filled block, with the previous frame panned
+                // by a different set. Drop the seek point before resuming.
+                auto checkpoint = objects->clone(epoch + 1);
+                CHECK(checkpoint);
+                resumed = checkpoint->clone(epoch + 2);
+                CHECK(resumed && resumed->pending_tail_samples() == objects->pending_tail_samples());
+                CHECK(resumed->delay_samples() == objects->delay_samples() && resumed->filters().name == filters);
+            }
             const FrameInfo info{epoch, rate, start, end - start, {}};
             SceneFrameData source{info, {}, {}, {}}, reference{info, {}, {{singer, stereo}}, {}};
             if (start == 0) source.info.codec_valid.begin = trim;
@@ -636,11 +648,31 @@ void smoothed_objects_across_filters() {
             }
             const auto input = SceneFrame::create(source, ObjectSmoothing{{ids[0], lambda[0]}, {ids[1], lambda[1]}});
             CHECK(input);
-            append(actual, objects->process(*input.frame));
+            const auto block = objects->process(*input.frame);
+            append(actual, block);
+            if (resumed) {
+                source.info.epoch = epoch + 2;
+                const auto replay = SceneFrame::create(source, input.frame->smoothing());
+                CHECK(replay);
+                const auto result = resumed->process(*replay.frame);
+                CHECK(result.audio && result.audio->planes == block.audio->planes);
+            }
             append(expected, speakers->process(*frame(reference)));
             start = end;
         }
-        append(actual, objects->flush());
+        const auto tail = objects->flush();
+        append(actual, tail);
+        // Resume a second time after advancing the restored filter ring.
+        auto from_replay = resumed->clone(epoch + 3);
+        CHECK(from_replay);
+        const auto rest = resumed->flush();
+        CHECK(rest.audio && rest.audio->info.epoch == epoch + 2 && rest.audio->planes == tail.audio->planes);
+        const auto second_tail = from_replay->flush();
+        CHECK(second_tail.audio && second_tail.audio->planes == tail.audio->planes);
+        CHECK(!resumed->clone(epoch));
+        resumed->reset(epoch);
+        CHECK(resumed->add_head_pose(0, {}) == RenderError::none && !resumed->clone(epoch + 1));
+        CHECK(!speakers->clone(epoch + 1));
         append(expected, speakers->flush());
         for (std::size_t e = 0; e < 2; ++e) {
             CHECK(expected[e].size() == total + speakers->tail_samples() && peak(expected[e]) > 0);

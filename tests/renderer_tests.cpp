@@ -1530,6 +1530,41 @@ void smoothing_lifecycle() {
     }
 }
 
+void clone_lifecycle() {
+    auto live = decorrelating(make_layout(LayoutPreset::surround_5_1));
+    const ObjectState left{*to_cartesian({30, 0, 1})}, right{*to_cartesian({-30, 0, 1})};
+    auto prefix = point(-3, 3, PhysicalRamp{-3, -3, left, left});
+    AdmPolarState spread{0, 0};
+    spread.diffuse = 1;
+    prefix.elements.push_back({kit, MonoObject{voice, AdmPolarRamp{-3, -3, spread, spread}, {}}});
+    render(*live, prefix);
+    auto copy = live->clone(11);
+    check(copy && copy->pending_tail_samples() == 511 && copy->delay_samples() == 255, "copy of a live FIR");
+
+    // The direct delay and diffuse decay both cross the checkpoint. The
+    // first right-hand gain step still starts at the old left-hand gains.
+    auto next = point(0, 307, PhysicalRamp{0, 0, right, right});
+    const auto turn = [&](EarRenderer& renderer) {
+        const auto input = SceneFrame::create(next, {{singer, .999}});
+        check(bool(input), "smoothed turn");
+        return renderer.process(*input.frame);
+    };
+    const auto expected = turn(*live);
+    const auto tail = live->flush();
+    check(expected.audio && tail.audio && !live->clone(11), "flushed renderer cannot resume");
+    live.reset();
+    rejects(*copy, next, RenderError::epoch_mismatch);
+    next.info.epoch = 11;
+    next.info.start_sample = 1;
+    rejects(*copy, next, RenderError::discontinuity);
+    next.info.start_sample = 0;
+    const auto resumed = turn(*copy);
+    const auto rest = copy->flush();
+    check(resumed.audio && resumed.audio->planes == expected.audio->planes, "resumed gains and delay");
+    check(rest.audio && rest.audio->info.epoch == 11 && rest.audio->info.start_sample == 307 &&
+              rest.audio->planes == tail.audio->planes, "resumed FIR tail");
+}
+
 void split_equivalence() {
     auto session = renderer(make_layout(LayoutPreset::surround_7_1_2_top_side));
     constexpr auto low = std::numeric_limits<std::int64_t>::min();
@@ -2010,6 +2045,7 @@ int main() {
         python_ear_reference();
         motion_and_updates();
         smoothing_lifecycle();
+        clone_lifecycle();
         split_equivalence();
         speaker_geometry();
         lifecycle();

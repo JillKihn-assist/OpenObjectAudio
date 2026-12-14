@@ -17,6 +17,12 @@ double smoothing_factor(unsigned index) {
 }
 } // namespace
 
+DtsUhdSceneDecoder DtsUhdSceneDecoder::clone(std::uint64_t epoch) const {
+    auto copy = *this;
+    copy.epoch_ = epoch;
+    return copy;
+}
+
 void DtsUhdSceneDecoder::reset() noexcept {
     objects_.reset();
     next_sample_.reset();

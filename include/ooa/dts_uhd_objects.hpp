@@ -41,6 +41,7 @@ struct DtsUhdObjectFrame {
 class DtsUhdObjects {
 public:
     DtsUhdObjects();
+    DtsUhdObjects(const DtsUhdObjects&);
     ~DtsUhdObjects();
     DtsUhdObjects(DtsUhdObjects&&) noexcept;
     DtsUhdObjects& operator=(DtsUhdObjects&&) noexcept;

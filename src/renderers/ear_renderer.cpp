@@ -62,6 +62,7 @@ std::string_view ear_label(SpeakerRole role) noexcept {
 struct PannerLayout {
     ear::Layout layout;
     std::vector<std::size_t> target_indices;
+    std::optional<detail::AdmScreenEdges> screen{};
 };
 
 // A target is matched to a BS.2051 layout, or to a base layout extended with
@@ -283,9 +284,10 @@ static double separation(const std::array<double, 3>& a, const std::array<double
     return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 }
 
-struct EarRenderer::ObjectPanner {
+namespace {
+
+struct ObjectCalculator {
     using History = std::map<ElementId, std::vector<double>>;
-    History history;
     // A directional loudspeaker of the panner layout, by index into its gains.
     struct Loudspeaker {
         std::size_t channel;
@@ -293,10 +295,10 @@ struct EarRenderer::ObjectPanner {
         std::array<double, 3> position;
     };
 
-    ObjectPanner(const ear::Layout& layout, std::vector<std::size_t> target_indices,
-                 std::optional<detail::AdmScreenEdges> screen_edges)
-        : calculator(layout), targets(std::move(target_indices)),
-          direct(targets.size()), diffuse(targets.size()), screen(screen_edges) {
+    explicit ObjectCalculator(const PannerLayout& profile)
+        : calculator(profile.layout), targets(profile.target_indices),
+          direct(targets.size()), diffuse(targets.size()), screen(profile.screen) {
+        const auto& layout = profile.layout;
         for (std::size_t c = 0; c < layout.channels().size(); ++c) {
             const auto& channel = layout.channels()[c];
             if (channel.isLfe()) continue;
@@ -756,13 +758,13 @@ struct EarRenderer::ObjectPanner {
 // terms of use; this one is computed: 51 Gauss-Legendre nodes in
 // sin(elevation) by 102 equally spaced azimuths, exact for spherical
 // harmonics up to degree 101. LFE outputs take nothing.
-struct EarRenderer::HoaDecoder {
+struct HoaCalculator {
     struct Node {
         double azimuth, elevation, weight; // Degrees; the weights sum to one.
     };
 
-    HoaDecoder(const ear::Layout& layout, std::vector<std::size_t> target_indices)
-        : calculator(layout), targets(std::move(target_indices)), channels(layout.channels().size()) {
+    explicit HoaCalculator(const PannerLayout& profile)
+        : calculator(profile.layout), targets(profile.target_indices), channels(targets.size()) {
         constexpr int nodes = 51, azimuths = 2 * nodes;
         for (int i = 1; i <= nodes; ++i) {
             // Newton's method on the Legendre polynomial P_51 from the usual estimate.
@@ -922,6 +924,8 @@ struct EarRenderer::HoaDecoder {
     }
 };
 
+} // namespace
+
 struct EarRenderer::Decorrelator {
     struct History {
         std::vector<std::vector<float>> direct, diffuse; // Last delay and length - 1 inputs.
@@ -983,10 +987,11 @@ struct EarRenderer::Decorrelator {
     }
 };
 
-struct EarRenderer::AdmDirectPanner {
-    AdmDirectPanner(const ear::Layout& layout, std::vector<std::size_t> target_indices,
-                    std::optional<detail::AdmScreenEdges> screen_edges)
-        : calculator(layout), targets(std::move(target_indices)), gains(targets.size()), screen(screen_edges) {}
+namespace {
+
+struct AdmDirectCalculator {
+    explicit AdmDirectCalculator(const PannerLayout& profile)
+        : calculator(profile.layout), targets(profile.target_indices), gains(targets.size()), screen(profile.screen) {}
 
     ear::GainCalculatorDirectSpeakers calculator;
     std::vector<std::size_t> targets;
@@ -1064,28 +1069,72 @@ struct EarRenderer::AdmDirectPanner {
     }
 };
 
+// A seek point shares the qualified geometry. Its mutable libear calculators
+// and HOA tables are private and built only when rendering resumes.
+template <class Calculator>
+struct Panner {
+    std::shared_ptr<const PannerLayout> layout;
+    std::unique_ptr<Calculator> calculator;
+
+    explicit Panner(std::shared_ptr<const PannerLayout> profile)
+        : layout(std::move(profile)), calculator(std::make_unique<Calculator>(*layout)) {}
+    Panner(const Panner& source) : layout(source.layout) {}
+
+    Calculator& get() {
+        if (!calculator) calculator = std::make_unique<Calculator>(*layout);
+        return *calculator;
+    }
+};
+
+} // namespace
+
+struct EarRenderer::ObjectPanner : Panner<ObjectCalculator> {
+    using Panner::Panner;
+    ObjectCalculator::History history;
+};
+struct EarRenderer::AdmDirectPanner : Panner<AdmDirectCalculator> {
+    using Panner::Panner;
+};
+struct EarRenderer::HoaDecoder : Panner<HoaCalculator> {
+    using Panner::Panner;
+};
+
 EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch,
                          const EarRendererOptions& options)
     : target_(std::move(target)), sample_rate_(sample_rate), epoch_(epoch) {
-    const auto screen = options.screen ? detail::adm_screen_edges(*options.screen) : std::nullopt;
     if (auto layout = panner_layout(target_)) {
+        if (options.screen) layout->screen = detail::adm_screen_edges(*options.screen);
+        auto profile = std::make_shared<const PannerLayout>(std::move(*layout));
         try {
-            auto panner = std::make_unique<ObjectPanner>(layout->layout, layout->target_indices, screen);
-            if (panner->reproduces_speaker_directions(layout->layout)) {
+            auto panner = std::make_unique<ObjectPanner>(profile);
+            if (panner->get().reproduces_speaker_directions(profile->layout)) {
                 objects_ = std::move(panner);
-                hoa_ = std::make_unique<HoaDecoder>(layout->layout, layout->target_indices);
+                hoa_ = std::make_unique<HoaDecoder>(profile);
             }
         } catch (const ear::invalid_argument&) {
             // The backend found an uncovered direction during setup. Native
             // bed routing remains available on this validated target.
         }
         if (options.decorrelate)
-            decorrelator_ = std::make_unique<Decorrelator>(layout->layout, layout->target_indices, target_.size());
-        adm_direct_ = std::make_unique<AdmDirectPanner>(layout->layout, std::move(layout->target_indices), screen);
+            decorrelator_ = std::make_unique<Decorrelator>(profile->layout, profile->target_indices, target_.size());
+        adm_direct_ = std::make_unique<AdmDirectPanner>(std::move(profile));
     }
 }
 
+EarRenderer::EarRenderer(const EarRenderer& source, std::uint64_t new_epoch)
+    : target_(source.target_), sample_rate_(source.sample_rate_), epoch_(new_epoch), next_sample_(source.next_sample_) {
+    if (source.objects_) objects_ = std::make_unique<ObjectPanner>(*source.objects_);
+    if (source.adm_direct_) adm_direct_ = std::make_unique<AdmDirectPanner>(*source.adm_direct_);
+    if (source.hoa_) hoa_ = std::make_unique<HoaDecoder>(*source.hoa_);
+    if (source.decorrelator_) decorrelator_ = std::make_unique<Decorrelator>(*source.decorrelator_);
+}
+
 EarRenderer::~EarRenderer() = default;
+
+std::unique_ptr<EarRenderer> EarRenderer::clone(std::uint64_t new_epoch) const {
+    if (drained_) return {};
+    return std::unique_ptr<EarRenderer>(new EarRenderer(*this, new_epoch));
+}
 
 RendererSetup EarRenderer::create(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch,
                                   EarRendererOptions options) {
@@ -1126,22 +1175,22 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
     std::optional<ObjectBuffer> buffer;
     // Commit only after all elements and the decorrelator have succeeded.
     // Objects absent from this frame release their history at the same point.
-    ObjectPanner::History next_gains;
+    ObjectCalculator::History next_gains;
     for (const auto& element : data.elements) {
         try {
             if (const auto* object = std::get_if<MonoObject>(&element.content)) {
                 if (!objects_) return {RenderError::unsupported_object_layout, {}, element.id};
                 if (!buffer) buffer.emplace(target_.size(), info.sample_count);
-                objects_->render(element.id, *object, frame, *buffer, out, diffuse ? &*diffuse : nullptr,
-                                 previous.objects_->history, next_gains);
+                objects_->get().render(element.id, *object, frame, *buffer, out, diffuse ? &*diffuse : nullptr,
+                                       previous.objects_->history, next_gains);
             } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
                 render_bed(*bed, frame, out);
             } else if (const auto* hoa = std::get_if<HoaScene>(&element.content)) {
                 if (!hoa_) return {RenderError::unsupported_hoa, {}, element.id};
-                hoa_->render(*hoa, frame, out);
+                hoa_->get().render(*hoa, frame, out);
             } else {
                 if (!adm_direct_) return {RenderError::unsupported_adm_direct_speaker, {}, element.id};
-                adm_direct_->render(std::get<AdmDirectSpeaker>(element.content), frame, out);
+                adm_direct_->get().render(std::get<AdmDirectSpeaker>(element.content), frame, out);
             }
         } catch (RenderError error) {
             return {error, {}, element.id};

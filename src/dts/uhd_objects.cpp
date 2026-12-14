@@ -207,6 +207,8 @@ struct DtsUhdObjects::State {
 };
 
 DtsUhdObjects::DtsUhdObjects() = default;
+DtsUhdObjects::DtsUhdObjects(const DtsUhdObjects& other)
+    : state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr) {}
 DtsUhdObjects::~DtsUhdObjects() = default;
 DtsUhdObjects::DtsUhdObjects(DtsUhdObjects&&) noexcept = default;
 DtsUhdObjects& DtsUhdObjects::operator=(DtsUhdObjects&&) noexcept = default;

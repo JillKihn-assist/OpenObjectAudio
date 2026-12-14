@@ -8,6 +8,7 @@ extern "C" {
 #include <absl/log/globals.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <mutex>
@@ -145,6 +146,14 @@ struct Instance {
     const std::size_t stride;
     std::vector<float> blocks;
     std::size_t current{}; // Offset in floats.
+    // Dormant checkpoints keep a writable partial block and share immutable
+    // history. Only non-silent speaker blocks require PCM storage.
+    struct History {
+        std::size_t size, current;
+        std::vector<std::size_t> offsets;
+        std::vector<float> samples;
+    };
+    std::shared_ptr<const History> saved;
     std::vector<float> out;
     bool started{};                   // A block was rendered.
     std::uint32_t group{};
@@ -245,8 +254,44 @@ struct Instance {
         return true;
     }
 
+    void capture(const Instance& source) {
+        // collect() may append to the partial block before restore().
+        // Give it a private slot until the next block reaches the filter.
+        std::copy_n(source.blocks.data() + source.current, stride, blocks.data());
+        if (source.blocks.size() == stride) {
+            saved = source.saved;
+            return;
+        }
+        auto history = std::make_shared<History>();
+        history->size = source.blocks.size();
+        history->current = source.current;
+        for (std::size_t offset = 0; offset < history->size; offset += block) {
+            if (offset >= source.current && offset < source.current + stride) continue;
+            const auto* samples = source.blocks.data() + offset;
+            if (std::any_of(samples, samples + block, [](float x) { return std::bit_cast<std::uint32_t>(x) != 0; }))
+                history->offsets.push_back(offset);
+        }
+        history->samples.reserve(history->offsets.size() * block);
+        for (const auto offset : history->offsets) {
+            const auto* samples = source.blocks.data() + offset;
+            history->samples.insert(history->samples.end(), samples, samples + block);
+        }
+        saved = std::move(history);
+    }
+
     bool restore() {
         if (!build()) return false;
+        if (saved) {
+            // Until the ring is full the current slot is always last.
+            // Preserving it lets a resumed worker keep growing its history.
+            current = saved->current;
+            std::vector<float> ring(saved->size);
+            std::copy_n(blocks.data(), stride, ring.data() + current);
+            blocks.swap(ring);
+            for (std::size_t i = 0; i < saved->offsets.size(); ++i)
+                std::copy_n(saved->samples.data() + i * block, block, blocks.data() + saved->offsets[i]);
+            saved.reset();
+        }
         // The slot after the current one holds the oldest complete block.
         for (auto offset = stride; offset < blocks.size(); offset += stride)
             if (!filter(blocks.data() + (current + offset) % blocks.size())) return false;
@@ -412,7 +457,7 @@ SceneBinauralRenderer::SceneBinauralRenderer(const SceneBinauralConfig& config)
     : layout_(virtual_layout()), options_(config.rendered_bed ? std::nullopt : std::optional{config.options}),
       backend_(std::make_unique<Backend>(*find_binaural_filter_set(config.filters), config.block_samples)),
       epoch_(config.epoch) {
-    backend_->retain_bed_history = config.rendered_bed && config.retain_bed_history;
+    backend_->retain_bed_history = config.retain_bed_history;
 }
 
 SceneBinauralRenderer::~SceneBinauralRenderer() = default;
@@ -420,9 +465,12 @@ SceneBinauralRenderer::~SceneBinauralRenderer() = default;
 std::unique_ptr<SceneBinauralRenderer> SceneBinauralRenderer::clone(std::uint64_t new_epoch) const {
     const auto& source = *backend_;
     if (!source.retain_bed_history || !source.head.empty() || drained_ || broken_) return {};
-    SceneBinauralConfig config{.block_samples = source.block, .epoch = new_epoch, .filters = std::string(filters().name),
-                               .rendered_bed = true, .retain_bed_history = true};
+    SceneBinauralConfig config{.block_samples = source.block, .epoch = new_epoch,
+                               .options = options_.value_or(EarRendererOptions{}), .filters = std::string(filters().name),
+                               .rendered_bed = !options_, .retain_bed_history = true};
     auto copy = std::unique_ptr<SceneBinauralRenderer>(new SceneBinauralRenderer(config));
+    copy->scene_delay_ = scene_delay_;
+    copy->scene_tail_ = scene_tail_;
     copy->next_sample_ = next_sample_;
     copy->rendered_ = rendered_;
     auto& target = *copy->backend_;
@@ -430,10 +478,14 @@ std::unique_ptr<SceneBinauralRenderer> SceneBinauralRenderer::clone(std::uint64_
     target.filled = source.filled;
     target.ready = source.ready;
     target.origin = source.origin;
+    target.delay = source.delay;
     for (const auto& active : source.instances) {
         auto instance = std::make_unique<Instance>(*active->filters, source.block);
-        instance->blocks = active->blocks;
-        instance->current = active->current;
+        if (active->scene) {
+            instance->scene = active->scene->clone(new_epoch);
+            if (active->scene.get() == source.previous_scene) target.previous_scene = instance->scene.get();
+        }
+        instance->capture(*active);
         instance->started = active->started;
         instance->input_end = active->input_end;
         target.instances.push_back(std::move(instance));

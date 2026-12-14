@@ -32,6 +32,8 @@ class DtsUhdSceneDecoder {
 public:
     [[nodiscard]] DtsUhdSceneResult decode(const DtsUhdDirectory& frame, std::uint64_t epoch,
                                            std::int64_t start_sample);
+    // Fork the current prediction history at the same next PCM sample.
+    [[nodiscard]] DtsUhdSceneDecoder clone(std::uint64_t epoch) const;
     void reset() noexcept;
 
 private:

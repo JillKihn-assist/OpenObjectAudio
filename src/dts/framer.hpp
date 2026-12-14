@@ -3,6 +3,7 @@
 
 #include <ooa/dts_uhd_directory.hpp>
 
+#include <cstddef>
 #include <vector>
 
 namespace ooa::dts {
@@ -26,6 +27,15 @@ public:
     // borrow this framer's buffer just like Result::unit. Empty input drains.
     [[nodiscard]] Result read_uhd(std::span<const std::uint8_t> bytes,
                                   DtsUhdDirectoryProbe& probe, DtsUhdDirectory& directory);
+    // A live checkpoint needs the pending prefix but not the AU kept
+    // alive for the last Result::unit.
+    [[nodiscard]] Framer checkpoint() const {
+        if (!delivered_) return *this;
+        Framer next;
+        next.offset_ = offset_ + delivered_;
+        next.buffer_.assign(buffer_.begin() + static_cast<std::ptrdiff_t>(delivered_), buffer_.end());
+        return next;
+    }
     void reset() noexcept;
 
 private:

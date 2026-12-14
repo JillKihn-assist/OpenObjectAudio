@@ -52,6 +52,11 @@ public:
         std::uint64_t epoch, EarRendererOptions options = {});
     OOA_CPP_PUBLIC ~EarRenderer();
 
+    // Resume a live stream independently in a new epoch, at the same next
+    // sample and with its object gains, delay and FIR history. Returns null
+    // after drain or a successful flush, until reset.
+    [[nodiscard]] OOA_CPP_PUBLIC std::unique_ptr<EarRenderer> clone(std::uint64_t new_epoch) const;
+
     // Any valid target admits identity-matched DirectSpeakers. Polar point
     // objects require a qualified role set and measured unit response at each
     // installed speaker direction. An uncovered source direction can still
@@ -93,6 +98,7 @@ private:
     struct HoaDecoder;
     EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch,
                 const EarRendererOptions& options);
+    EarRenderer(const EarRenderer& source, std::uint64_t new_epoch);
     SpeakerLayout target_;
     std::uint32_t sample_rate_;
     std::uint64_t epoch_;
