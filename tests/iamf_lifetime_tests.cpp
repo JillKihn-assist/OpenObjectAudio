@@ -198,7 +198,7 @@ void check_frame(const ooa_frame* raw, std::uint32_t presentation, std::uint64_t
     }
 }
 
-void render(const ooa_frame* raw, Outputs& outputs, const Unit& unit) {
+void render(const ooa_frame* raw, Outputs& outputs, const Unit& unit, bool retry = false) {
     auto info = view<ooa_frame_info>();
     CHECK(api.frame_info(raw, &info) == OOA_OK);
     for (std::size_t i = 0; i < targets.size(); ++i) {
@@ -209,6 +209,7 @@ void render(const ooa_frame* raw, Outputs& outputs, const Unit& unit) {
             std::fill_n(planes[ch], frame, std::numeric_limits<float>::quiet_NaN());
         }
         const ooa_audio_buffer buffer{sizeof(ooa_audio_buffer), targets[i].channels, frame, planes.data(), nullptr};
+        if (retry) lifetime::short_output(api, output.renderer.get(), raw, buffer, frame);
         auto result = view<ooa_render_result>();
         CHECK(api.renderer_process(output.renderer.get(), raw, &buffer, &result) == OOA_OK);
         CHECK(result.output_frames == frame && result.committed_frames == frame && result.required_frames == frame);
@@ -318,7 +319,7 @@ Fed feed(ooa_iamf_reader* reader, Outputs& outputs, const Segment& segment, unsi
         CHECK(consumed <= n && (status == OOA_NEED_OUTPUT || consumed == n));
         const auto before = fed.received;
         CHECK(receive() == OOA_NEED_INPUT);
-        CHECK(consumed > 0 || fed.received > before);
+        CHECK(consumed > 0 && fed.received - before == (status == OOA_NEED_INPUT ? 0u : 1u));
         at += consumed;
     }
     const auto finished = api.iamf_reader_finish(reader);
@@ -368,6 +369,48 @@ struct Captures {
             }
     }
 };
+
+// Reset with a bed frame queued, then destroy the same reader with an
+// object frame queued while the host still owns its predecessor.
+void cancel_queued(unsigned count, const Captures& captures) {
+    Bytes stream = descriptors();
+    append(stream, unit_bytes(0, count));
+    const auto first_end = stream.size();
+    append(stream, unit_bytes(1, count));
+    const auto second_end = stream.size();
+    append(stream, unit_bytes(2, count));
+    lifetime::cancellation_cycles(frame, [&] {
+        auto reader = create(bed_presentation, 1);
+        auto queue = [&](std::size_t at, std::size_t begin, std::size_t end) {
+            std::uint32_t consumed{};
+            CHECK(api.iamf_reader_push(reader.get(), stream.data() + at,
+                                       static_cast<std::uint32_t>(stream.size() - at), &consumed) == OOA_NEED_OUTPUT);
+            // The last selected substream can precede the physical TU end.
+            at += consumed;
+            CHECK(at > begin && at <= end);
+            CHECK(api.iamf_reader_push(reader.get(), stream.data() + at,
+                                       static_cast<std::uint32_t>(stream.size() - at), &consumed) == OOA_NEED_OUTPUT &&
+                  consumed == 0);
+            return at;
+        };
+        CHECK(queue(0, 0, first_end) == first_end); // The bed is the last substream.
+        const auto next = config(object_presentation, 2, 0);
+        CHECK(api.iamf_reader_reset(reader.get(), &next) == OOA_OK);
+        ooa_frame* raw{};
+        CHECK(api.iamf_reader_receive(reader.get(), &raw) == OOA_NEED_INPUT && !raw);
+        const auto at = queue(0, 0, first_end);
+        CHECK(api.iamf_reader_receive(reader.get(), &raw) == OOA_OK && raw);
+        const Frame held{raw, api.frame_release};
+        Outputs outputs;
+        create_renderers(outputs, raw);
+        queue(at, first_end, second_end);
+        reader.reset();
+        Unit unit{0, object_presentation, {}, held.get(), &outputs};
+        check_frame(held.get(), object_presentation, 2, 0, 0, count, unit.range);
+        render(held.get(), outputs, unit, true);
+        captures.compare(unit);
+    });
+}
 
 void reset(ooa_iamf_reader* reader, Outputs& outputs, std::uint32_t presentation, std::uint64_t epoch,
            unsigned first_unit) {
@@ -511,7 +554,7 @@ int main(int argc, char** argv) try {
         captures.compare(unit);
         close_renderers(outputs);
     }
-    for (auto& frame_ref : held) frame_ref.reset();
+    for (auto& frame_ref : held) lifetime::release_held(api, frame_ref);
     checkpoint(measure, "held_frames_released", 6, count);
 
     // Cycle 7: a fresh reader in 8192-byte chunks.
@@ -519,14 +562,18 @@ int main(int argc, char** argv) try {
         auto fresh = create(object_presentation, 30);
         StreamDigest digest;
         Progress progress{measure, 7, count};
+        lifetime::LiveAllocations live;
         feed(fresh.get(), outputs, {object_presentation, 30, 0, count, 8192}, count, [&](const Unit& unit) {
             digest.add(unit);
+            if (unit.index >= count / 2) live.observe();
             progress(unit.index + 1);
         });
+        live.check("streaming", targets.front().channels * frame);
         CHECK(digest == reference);
         close_renderers(outputs);
     }
     checkpoint(measure, "fresh_sessions_destroyed", 7, count);
+    cancel_queued(count, captures);
     if (measure) {
         std::cout << "units_per_cycle=" << count;
         for (std::size_t i = 0; i < targets.size(); ++i)

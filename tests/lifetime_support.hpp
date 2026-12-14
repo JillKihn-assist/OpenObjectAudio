@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// Shared parts of the long-stream lifetime tests: an order-sensitive digest,
-// process memory snapshots and the optional units-per-cycle argument.
+// Shared checks and measurements for the long-stream lifetime tests.
 #pragma once
+
+#include <ooa/ooa.h>
 
 #include <bit>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -13,6 +15,17 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+#if defined(__clang__)
+#if __has_feature(address_sanitizer)
+#include <sanitizer/allocator_interface.h>
+#define OOA_TEST_ASAN_ALLOCATOR
+#endif
+#elif defined(__GNUC__) && defined(__SANITIZE_ADDRESS__)
+// GCC's libasan exports this function but may omit allocator_interface.h.
+extern "C" std::size_t __sanitizer_get_current_allocated_bytes();
+#define OOA_TEST_ASAN_ALLOCATOR
+#endif
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -48,6 +61,67 @@ T view() {
     T result{};
     result.struct_size = sizeof(T);
     return result;
+}
+
+// The caller primes the entire output with NaNs and retries the same frame
+// with the full capacity for comparison against uninterrupted playback.
+inline void short_output(const ooa_api_v1& api, ooa_renderer* renderer, const ooa_frame* frame,
+                         ooa_audio_buffer buffer, std::uint32_t samples) {
+    buffer.frame_capacity = samples - 1;
+    auto result = view<ooa_render_result>();
+    CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_BUFFER_TOO_SMALL);
+    CHECK(result.required_frames == samples && !result.committed_frames && !result.output_frames);
+    for (std::uint32_t ch = 0; ch < buffer.channel_count; ++ch)
+        for (std::uint32_t i = 0; i < samples; ++i) CHECK(std::isnan(buffer.planes[ch][i]));
+}
+
+// Compare equivalent points in one process after warm-up. ASan reports
+// live allocations, excluding freed pages cached by the allocator.
+struct LiveAllocations {
+#ifdef OOA_TEST_ASAN_ALLOCATOR
+    std::size_t baseline{}, peak_growth{}, observations{};
+#endif
+    void observe() {
+#ifdef OOA_TEST_ASAN_ALLOCATOR
+        const auto live = __sanitizer_get_current_allocated_bytes();
+        if (observations++ == 0) baseline = live;
+        if (live > baseline && live - baseline > peak_growth) peak_growth = live - baseline;
+#endif
+    }
+
+    void check([[maybe_unused]] std::string_view phase, [[maybe_unused]] std::size_t limit_samples) const {
+#ifdef OOA_TEST_ASAN_ALLOCATOR
+        std::cout << phase << " observations=" << observations << " live_growth_bytes=" << peak_growth
+                  << " limit_bytes=" << limit_samples * sizeof(float) << '\n';
+        CHECK(observations >= 2 && peak_growth < limit_samples * sizeof(float));
+#endif
+    }
+};
+
+// All readers and renderers are gone. The only remaining reference to each
+// distinct decoded PCM block belongs to its held frame.
+template<class Frame>
+void release_held([[maybe_unused]] const ooa_api_v1& api, Frame& held) {
+#ifdef OOA_TEST_ASAN_ALLOCATOR
+    auto info = view<ooa_frame_info>();
+    CHECK(api.frame_info(held.get(), &info) == OOA_OK);
+    const auto pcm = std::size_t{info.sample_count} * info.signal_count * sizeof(float);
+    const auto before = __sanitizer_get_current_allocated_bytes();
+#endif
+    held.reset();
+#ifdef OOA_TEST_ASAN_ALLOCATOR
+    CHECK(__sanitizer_get_current_allocated_bytes() + pcm <= before);
+#endif
+}
+
+template<class Round>
+void cancellation_cycles(std::size_t plane_samples, Round&& cancel) {
+    LiveAllocations live;
+    for (unsigned i = 0; i <= 8; ++i) {
+        cancel();
+        live.observe(); // All handles destroyed, first round warms lazy initialization.
+    }
+    live.check("cancelled", plane_samples);
 }
 
 // One line of current process memory, in bytes, for the platforms the long

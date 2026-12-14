@@ -39,10 +39,11 @@ using Decoder = std::unique_ptr<ooa_decoder, decltype(api.decoder_destroy)>;
 using Frame = std::unique_ptr<const ooa_frame, decltype(api.frame_release)>;
 using Renderer = std::unique_ptr<ooa_renderer, decltype(api.renderer_destroy)>;
 
-Decoder make_decoder(std::uint64_t epoch, std::uint32_t intent = OOA_COMPLETE_SCENE) {
+Decoder make_decoder(std::uint64_t epoch, std::uint32_t intent = OOA_COMPLETE_SCENE,
+                     std::uint32_t mode = OOA_ACCESS_UNIT) {
     auto config = view<ooa_decoder_config>();
     config.intent = intent;
-    config.input_mode = OOA_ACCESS_UNIT;
+    config.input_mode = mode;
     config.epoch = epoch;
     ooa_decoder* decoder{};
     CHECK(api.decoder_create(&config, &decoder) == OOA_OK);
@@ -226,13 +227,14 @@ struct Output {
     }
 
     void render(const Layout& layout, const ooa_frame* frame, const ooa_frame_info& info,
-                const Signals& signals) {
+                const Signals& signals, bool retry = false) {
         std::array<float*, 10> planes{};
         for (std::uint32_t ch = 0; ch < layout.channels; ++ch) {
             planes[ch] = pcm[ch].data();
             std::fill_n(planes[ch], info.sample_count, std::numeric_limits<float>::quiet_NaN());
         }
         const ooa_audio_buffer buffer{sizeof(ooa_audio_buffer), layout.channels, au_samples, planes.data(), nullptr};
+        if (retry) lifetime::short_output(api, renderer.get(), frame, buffer, info.sample_count);
         auto result = view<ooa_render_result>();
         CHECK(api.renderer_process(renderer.get(), frame, &buffer, &result) == OOA_OK);
         CHECK(result.required_frames == info.sample_count && result.committed_frames == info.sample_count &&
@@ -262,6 +264,81 @@ struct Output {
     }
 };
 
+// Repeating a sequence number forces a configuration boundary after each
+// AU. At the boundary the old tail precedes the next configuration event.
+void cancel_stream(Bytes packet, int sequence_bit, Digest reference) {
+    eac3_fixture::write(packet, sequence_bit, 10, first_joc_sequence);
+    eac3_fixture::update_crc(packet);
+    Bytes stream;
+    for (unsigned i = 0; i < 3; ++i) stream.insert(stream.end(), packet.begin(), packet.end());
+    const auto size = packet.size();
+    lifetime::cancellation_cycles(au_samples, [&] {
+        auto decoder = make_decoder(1, OOA_COMPLETE_SCENE, OOA_BYTE_STREAM);
+        auto* d = decoder.get();
+        auto input = view<ooa_input>();
+        input.offset_known = 1;
+        auto offer = [&](std::size_t at, std::size_t n, ooa_status status, std::size_t expected) {
+            input.bytes = stream.data() + at;
+            input.byte_count = n;
+            input.source_byte_offset = byte_origin + at;
+            std::uint64_t consumed = n;
+            CHECK(api.decoder_push(d, &input, &consumed) == status && consumed == expected);
+        };
+        input.epoch = 1;
+        offer(0, size - 1, OOA_OK, size - 1);
+        CHECK(api.decoder_finish(d) == OOA_OK);
+        ooa_frame* raw{};
+        CHECK(api.decoder_receive(d, &raw) == OOA_TRUNCATED && !raw);
+        auto diagnostic = view<ooa_diagnostic>();
+        CHECK(api.decoder_diagnostic(d, &diagnostic) == OOA_OK && diagnostic.status == OOA_TRUNCATED &&
+              diagnostic.stage == OOA_STAGE_FRAMING && diagnostic.byte_known &&
+              diagnostic.source_byte_offset == byte_origin);
+
+        HeldFrame held;
+        std::uint64_t cancelled_id{};
+        for (const auto& target : {layouts.front(), layouts.back()}) {
+            CHECK(api.decoder_reset(d, ++input.epoch) == OOA_OK);
+            if (cancelled_id) held.verify();
+            // Split the sync word, then offer the rest in one call. One AU
+            // is ready, one is lookahead, and the third stays with the host.
+            offer(0, 1, OOA_OK, 1);
+            offer(1, stream.size() - 1, OOA_OK, 2 * size - 1);
+            offer(2 * size, size, OOA_NEED_OUTPUT, 0);
+            CHECK(api.decoder_receive(d, &raw) == OOA_CONFIG_CHANGED && !raw);
+            offer(2 * size, size, OOA_NEED_OUTPUT, 0);
+            if (cancelled_id) CHECK(api.decoder_accept_config(d, cancelled_id, input.epoch) == OOA_INVALID_ARGUMENT);
+            const auto active = accept(d, input.epoch);
+            CHECK(active.config_id > cancelled_id && active.start_sample == 0 && active.access_unit == 0);
+            Output output;
+            output.prepare(target, input.epoch);
+            for (bool tail : {false, true}) {
+                if (tail) offer(2 * size, size, OOA_OK, size);
+                CHECK(api.decoder_receive(d, &raw) == OOA_OK && raw);
+                const Frame frame{raw, api.frame_release};
+                auto info = view<ooa_frame_info>();
+                CHECK(api.frame_info(raw, &info) == OOA_OK && info.epoch == input.epoch &&
+                      info.config_id == active.config_id && info.access_unit == 0 && bool(info.filter_tail) == tail);
+                CHECK(info.start_sample == (tail ? std::int64_t{au_samples} : 0) - active.delay_samples &&
+                      info.sample_count == (tail ? active.tail_samples : au_samples));
+                Digest summary;
+                const auto signals = read_scene(raw, info, summary);
+                if (!tail) {
+                    CHECK(summary == reference);
+                    held.capture(raw, info, summary);
+                }
+                output.render(target, raw, info, signals, true);
+            }
+            CHECK(api.decoder_receive(d, &raw) == OOA_CONFIG_CHANGED && !raw);
+            auto pending = view<ooa_stream_config>();
+            CHECK(api.decoder_pending_config(d, &pending) == OOA_OK && pending.config_id > active.config_id &&
+                  pending.access_unit == 1 && pending.start_sample == au_samples);
+            cancelled_id = pending.config_id;
+        }
+        decoder.reset();
+        held.verify();
+    });
+}
+
 void checkpoint(std::string_view phase, std::uint32_t cycle, std::uint32_t au) {
     lifetime::checkpoint(phase, cycle, "au", au);
 }
@@ -280,6 +357,7 @@ RunResult run(ooa_decoder* decoder, Outputs& outputs, Bytes packet, int sequence
               bool measure, HeldFrames* keep = nullptr) {
     ooa_stream_config config{};
     RunResult result{};
+    lifetime::LiveAllocations live;
     std::uint64_t sequence{};
     std::int64_t next_sample{}, valid_samples{}, tail_samples{};
     const std::int64_t input_samples = std::int64_t(count) * au_samples;
@@ -339,12 +417,14 @@ RunResult run(ooa_decoder* decoder, Outputs& outputs, Bytes packet, int sequence
         }
         CHECK(api.decoder_receive(decoder, &raw) == OOA_NEED_INPUT && !raw);
         const auto done = au + 1;
+        if (cycle == 2 && done >= count / 2) live.observe();
         const auto quarter = count / 4;
         if (measure && (done == std::min(count, 1000u) || done == quarter || done == 2 * quarter ||
                         done == 3 * quarter || done == count))
             checkpoint("steady", cycle, done);
     }
 
+    if (cycle == 2) live.check("streaming", layouts.front().channels * au_samples);
     CHECK(api.decoder_finish(decoder) == OOA_OK);
     for (;;) {
         ooa_frame* raw{};
@@ -401,7 +481,7 @@ int main(int argc, char** argv) try {
     for (auto& output : outputs) output.renderer.reset();
     for (const auto& frame : held) frame.verify();
     if (measure) checkpoint("sessions_destroyed_frames_held", 3, count);
-    for (auto& frame : held) frame.frame.reset();
+    for (auto& frame : held) lifetime::release_held(api, frame.frame);
     if (measure) checkpoint("held_frames_released", 3, count);
 
     auto fresh = make_decoder(20);
@@ -410,6 +490,7 @@ int main(int argc, char** argv) try {
     fresh.reset();
     for (auto& output : outputs) output.renderer.reset();
     if (measure) checkpoint("fresh_sessions_destroyed", 4, count);
+    cancel_stream(fixture, sequence_bit, held[0].digest);
     std::cout << "cycles=4 resets=2 aus_per_cycle=" << count
               << " scene_digest=" << std::hex << initial.scene.value;
     for (std::size_t i = 0; i < layouts.size(); ++i)

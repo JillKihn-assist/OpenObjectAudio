@@ -134,6 +134,7 @@ struct Source {
     std::string header, trailer;
     std::uint64_t fail_at{std::numeric_limits<std::uint64_t>::max()};
     std::uint64_t failures{};
+    std::uint64_t requested_pcm{}, largest_pcm_request{};
 
     std::uint64_t pcm_bytes() const { return frames * tracks * 2; }
     std::uint64_t size() const { return header.size() + pcm_bytes() + trailer.size(); }
@@ -160,6 +161,12 @@ struct Source {
 ooa_status OOA_CALL read_at(void* context, uint64_t offset, uint8_t* dst, uint64_t size) {
     auto& source = *static_cast<Source*>(context);
     if (offset > source.size() || size > source.size() - offset) return OOA_IO_ERROR;
+    const auto begin = std::max(data_offset, offset);
+    const auto end = std::min(data_offset + source.pcm_bytes(), offset + size);
+    if (begin < end) {
+        source.requested_pcm += end - begin;
+        source.largest_pcm_request = std::max(source.largest_pcm_request, end - begin);
+    }
     if (source.fail_at >= offset && source.fail_at - offset < size) {
         ++source.failures;
         return OOA_IO_ERROR;
@@ -213,7 +220,7 @@ struct Opened {
     Programme programme{};
 };
 
-Opened open(Source& source, Programme programme, std::uint64_t epoch) {
+Opened open(Source& source, Programme programme, std::uint64_t epoch, const ooa_adm_limits* limits = nullptr) {
     auto input = view<ooa_adm_input>();
     input.context = &source;
     input.read_at = read_at;
@@ -222,6 +229,7 @@ Opened open(Source& source, Programme programme, std::uint64_t epoch) {
     const char* id = programme == Programme::bed ? "APR_1002" : "APR_1001";
     config.programme_id = id;
     config.epoch = epoch;
+    config.limits = limits;
     auto diagnostic = view<ooa_adm_diagnostic>();
     ooa_adm_reader* raw{};
     CHECK(api.adm_reader_open(&input, &config, &raw, &diagnostic) == OOA_OK && raw);
@@ -349,7 +357,7 @@ void read_signals(const ooa_frame* frame, const Opened& opened, Block& block) {
     }
 }
 
-void render(const ooa_frame* frame, Outputs& outputs, const Block& block) {
+void render(const ooa_frame* frame, Outputs& outputs, const Block& block, bool retry = false) {
     for (std::size_t i = 0; i < layouts.size(); ++i) {
         auto& output = outputs[i];
         std::array<float*, max_channels> planes{};
@@ -358,6 +366,7 @@ void render(const ooa_frame* frame, Outputs& outputs, const Block& block) {
             std::fill_n(planes[ch], block.count, std::numeric_limits<float>::quiet_NaN());
         }
         const ooa_audio_buffer buffer{sizeof(ooa_audio_buffer), layouts[i].channels, max_read, planes.data(), nullptr};
+        if (retry) lifetime::short_output(api, output.renderer.get(), frame, buffer, block.count);
         auto result = view<ooa_render_result>();
         const auto status = api.renderer_process(output.renderer.get(), frame, &buffer, &result);
         if (status != OOA_OK) {
@@ -490,6 +499,43 @@ struct Held {
     Capture rendered{0, 0};
 };
 
+// Cancel a reader mid-programme after recovering from an I/O failure at
+// the last byte of a budget-limited read. The window spans two ADM blocks.
+void cancel_reader(Source& source, const Capture& capture) {
+    constexpr std::uint32_t capacity = 64;
+    constexpr auto encoded = tracks * sizeof(std::int16_t);
+    // Encoded and interleaved PCM plus two copies of every plane, including
+    // the optional silent track reserved by the reader.
+    constexpr auto per_sample = encoded + (tracks + 2 * (tracks + 1)) * sizeof(float);
+    auto limits = view<ooa_adm_limits>();
+    limits.max_pcm_bytes_per_read = capacity * per_sample;
+    lifetime::cancellation_cycles(capacity, [&] {
+        source.requested_pcm = source.largest_pcm_request = 0;
+        auto opened = open(source, Programme::point_over_bed, 1, &limits);
+        seek(opened, capture.start, 2);
+        CHECK(source.requested_pcm == 0);
+        source.fail_at = data_offset + (capture.start + capacity) * encoded - 1;
+        auto diagnostic = view<ooa_adm_diagnostic>();
+        ooa_frame* raw{};
+        CHECK(api.adm_reader_read(opened.reader.get(), max_read, &raw, &diagnostic) == OOA_IO_ERROR && !raw);
+        CHECK(diagnostic.byte_known && diagnostic.byte_offset == data_offset + capture.start * encoded);
+        CHECK(position(opened) == capture.start && source.requested_pcm == capacity * encoded);
+        source.fail_at = std::numeric_limits<std::uint64_t>::max();
+        seek(opened, capture.start, 3);
+        Outputs outputs;
+        prepare(outputs, 3);
+        Block block;
+        std::uint32_t left = capture.length;
+        while (left) {
+            CHECK(step(opened, outputs, left, 3, block, [&](const Block& b) {
+                CHECK(b.count <= capacity && capture.compare(b) == b.count);
+                left -= b.count;
+            }));
+        }
+        CHECK(source.largest_pcm_request <= capacity * encoded);
+        CHECK(source.requested_pcm == (capacity + capture.length) * encoded);
+    });
+}
 
 // Reads [sample, sample + length) after a seek and compares it with a capture.
 void replay(const Opened& opened, Outputs& outputs, const Capture& capture, std::uint32_t read_size,
@@ -675,13 +721,13 @@ int main(int argc, char** argv) try {
             block.programme = Programme::point_over_bed;
             CHECK(block.start == h.rendered.start && block.count == h.rendered.length);
             read_signals(h.frame.get(), mapping, block);
-            render(h.frame.get(), fresh, block);
+            render(h.frame.get(), fresh, block, true);
             block.outputs = &fresh;
             CHECK(h.rendered.compare(block) == block.count);
         }
         release(fresh);
     }
-    for (auto& h : held) h.frame.reset();
+    for (auto& h : held) lifetime::release_held(api, h.frame);
     checkpoint(measure, "held_frames_released", 5, frames);
 
     // Cycle 6: a fresh reader and renderers in 4096-sample reads.
@@ -692,12 +738,17 @@ int main(int argc, char** argv) try {
         StreamDigest digest;
         Block block;
         Progress progress{measure, 6, frames};
-        while (step(fresh, renderers, max_read, 30, block, [&](const Block& b) { digest.add(b); }))
+        lifetime::LiveAllocations live;
+        while (step(fresh, renderers, max_read, 30, block, [&](const Block& b) { digest.add(b); })) {
             progress(position(fresh));
+            if (block.start >= frames / 2) live.observe();
+        }
+        live.check("streaming", layouts.front().channels * max_read);
         CHECK(digest == reference);
         release(renderers);
     }
     checkpoint(measure, "fresh_sessions_destroyed", 6, frames);
+    cancel_reader(source, captures[2]);
     if (measure) {
         std::cout << "samples_per_cycle=" << frames;
         for (std::size_t i = 0; i < layouts.size(); ++i)
