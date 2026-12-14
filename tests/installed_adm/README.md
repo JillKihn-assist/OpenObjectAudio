@@ -1,6 +1,6 @@
 # ADM C++ SDK 安装验证
 
-实验性 ADM/BW64 套件通过 `OpenObjectAudioAdm::adm` 提供 Reader、Writer、SceneFrame、布局与 EarRenderer。宿主使用与共享库匹配的目标架构、C++ 编译器、标准库以及 ABI 选项，每次更换套件时重新构建。
+实验性 ADM/BW64 套件通过 `OpenObjectAudioAdm::adm` 提供 Reader、Writer、S-ADM 帧读取器、SceneFrame、布局与 EarRenderer。宿主使用与共享库匹配的目标架构、C++ 编译器、标准库以及 ABI 选项，每次更换套件时重新构建。
 
 动态卸载前销毁 Reader 和 renderer，释放帧、元数据、AXML 别名及其派生的 `std::weak_ptr`，并清除异常对象及其 `std::exception_ptr`。持有借用视图或指针时保留其所有者，并在释放所有者或卸载共享库前结束使用。
 

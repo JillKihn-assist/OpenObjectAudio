@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "xml_arena.hpp"
+#include "xml_tree.hpp"
 
 #include <expat.h>
 #include <algorithm>
@@ -47,7 +48,7 @@ void XmlArena::attribute(Node& node, std::string_view name, std::string_view val
 }
 
 namespace {
-constexpr char separator = '\x1f';
+constexpr char separator = xml_name_separator;
 constexpr std::string_view adm_uri = "urn:metadata-schema:adm";
 
 struct QName {
@@ -176,6 +177,80 @@ struct Frontend {
         stack.pop_back();
     }
 };
+
+template <class Handler> void parse(XML_Parser parser, std::string_view input, Handler& f) {
+    do {
+        const auto n = std::min<std::size_t>(input.size(), 65536);
+        const auto status = XML_Parse(parser, input.data(), static_cast<int>(n), n == input.size());
+        if (f.error)
+            std::rethrow_exception(f.error);
+        if (status == XML_STATUS_ERROR) {
+            const auto code = XML_GetErrorCode(parser);
+            if (code == XML_ERROR_NO_MEMORY)
+                throw std::bad_alloc();
+            throw XmlError(XmlErrorKind::invalid, f.location(), XML_ErrorString(code));
+        }
+        input.remove_prefix(n);
+    } while (!input.empty());
+}
+
+struct TreeBuilder {
+    const XmlLimits& limits;
+    XML_Parser parser;
+    std::exception_ptr error;
+    XmlTreeNode root;
+    std::vector<XmlTreeNode*> stack;
+    bool started{};
+    std::size_t nodes{}, expanded_name_bytes{};
+
+    XmlLocation location() const {
+        return {static_cast<std::size_t>(XML_GetCurrentByteIndex64(parser)),
+                static_cast<std::size_t>(XML_GetCurrentLineNumber64(parser)),
+                static_cast<std::size_t>(XML_GetCurrentColumnNumber64(parser)),
+                {}};
+    }
+
+    template <class Fn> void callback(Fn fn) noexcept {
+        if (error)
+            return;
+        try {
+            fn();
+        } catch (...) {
+            error = std::current_exception();
+            XML_StopParser(parser, XML_FALSE);
+        }
+    }
+
+    void account_name(std::string_view name, XmlLocation where) {
+        if (name.size() > limits.max_expanded_name_bytes - expanded_name_bytes)
+            throw XmlError(XmlErrorKind::resource_limit, where, "XML expanded-name byte budget");
+        expanded_name_bytes += name.size();
+    }
+
+    void start(const char* expanded, const char** attrs) {
+        const auto where = location();
+        if (nodes == limits.max_nodes || stack.size() == limits.max_depth)
+            throw XmlError(XmlErrorKind::resource_limit, where, "XML node or depth budget");
+        ++nodes;
+        account_name(expanded, where);
+        const auto q = split_name(expanded);
+        XmlTreeNode* node;
+        if (stack.empty()) {
+            node = &root;
+            started = true;
+        } else {
+            node = &stack.back()->children.emplace_back();
+        }
+        node->uri = q.uri;
+        node->local = q.local;
+        node->where = where;
+        for (; *attrs; attrs += 2) {
+            account_name(attrs[0], where);
+            node->attributes.emplace_back(attrs[0], attrs[1]);
+        }
+        stack.push_back(node);
+    }
+};
 } // namespace
 
 void read_xml(XmlArena& arena, std::string_view input, const XmlLimits& limits) {
@@ -209,21 +284,53 @@ void read_xml(XmlArena& arena, std::string_view input, const XmlLimits& limits) 
         p.callback(
             [&] { throw XmlError(XmlErrorKind::unsupported, p.location(), "DTD outside ADM XML profile"); });
     });
-    do {
-        const auto n = std::min<std::size_t>(input.size(), 65536);
-        const auto status = XML_Parse(owner.get(), input.data(), static_cast<int>(n), n == input.size());
-        if (f.error)
-            std::rethrow_exception(f.error);
-        if (status == XML_STATUS_ERROR) {
-            const auto code = XML_GetErrorCode(owner.get());
-            if (code == XML_ERROR_NO_MEMORY)
-                throw std::bad_alloc();
-            throw XmlError(XmlErrorKind::invalid, f.location(), XML_ErrorString(code));
-        }
-        input.remove_prefix(n);
-    } while (!input.empty());
+    parse(owner.get(), input, f);
     if (!arena.root)
         throw XmlError(XmlErrorKind::unsupported, {}, "no audioFormatExtended at a supported wrapper path");
+}
+
+const std::string* XmlTreeNode::attribute(std::string_view name) const noexcept {
+    for (const auto& [key, value] : attributes)
+        if (key == name)
+            return &value;
+    return nullptr;
+}
+
+XmlTreeNode read_xml_tree(std::string_view input, const XmlLimits& limits) {
+    if (input.size() > limits.max_input_bytes)
+        throw XmlError(XmlErrorKind::resource_limit, {}, "AXML byte budget");
+    using ParserOwner = std::unique_ptr<XML_ParserStruct, decltype(&XML_ParserFree)>;
+    ParserOwner owner(XML_ParserCreateNS(nullptr, separator), XML_ParserFree);
+    if (!owner)
+        throw std::bad_alloc();
+    TreeBuilder f{limits, owner.get()};
+    XML_SetUserData(owner.get(), &f);
+    XML_SetElementHandler(
+        owner.get(),
+        [](void* ctx, const char* name, const char** attributes) {
+            auto& p = *static_cast<TreeBuilder*>(ctx);
+            p.callback([&] { p.start(name, attributes); });
+        },
+        [](void* ctx, const char*) {
+            auto& p = *static_cast<TreeBuilder*>(ctx);
+            p.callback([&] { p.stack.pop_back(); });
+        });
+    XML_SetCharacterDataHandler(owner.get(), [](void* ctx, const char* text, int size) {
+        auto& p = *static_cast<TreeBuilder*>(ctx);
+        p.callback([&] {
+            if (!p.stack.empty())
+                p.stack.back()->text.append(text, static_cast<std::size_t>(size));
+        });
+    });
+    XML_SetStartDoctypeDeclHandler(owner.get(), [](void* ctx, const char*, const char*, const char*, int) {
+        auto& p = *static_cast<TreeBuilder*>(ctx);
+        p.callback(
+            [&] { throw XmlError(XmlErrorKind::unsupported, p.location(), "DTD outside ADM XML profile"); });
+    });
+    parse(owner.get(), input, f);
+    if (!f.started)
+        throw XmlError(XmlErrorKind::invalid, {}, "empty XML document");
+    return std::move(f.root);
 }
 
 } // namespace ooa::adm_detail
