@@ -1,6 +1,6 @@
 # TrueHD 兼容呈现解码与对象音频接入
 
-OOA 的两个离线工具共用 FBA 访问单元（AU）解析器，均在构建目录使用，仅依赖 C++20 标准库与 OOA 核心。解码器输出兼容呈现的 PCM。检查器可列出第四呈现的列身份，并与外部 OAMD v0 载荷对照。安装包和 C ABI 的范围见[支持矩阵](../SUPPORT.md)。
+OOA 的两个离线工具共用 FBA 访问单元（AU）解析器，均在构建目录使用，仅依赖 C++20 标准库与 OOA 核心。解码器可输出兼容呈现的 PCM，或按第四呈现声明的顺序导出源信号。检查器支持内嵌与外部 OAMD v0。安装包和 C ABI 的范围见[支持矩阵](../SUPPORT.md)。
 
 ## 使用
 
@@ -9,6 +9,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target ooa_truehd_decode ooa_truehd_probe --config Release
 build/ooa_truehd_decode input.thd output.s24le
 build/ooa_truehd_decode --presentation 2 objects.thd compatibility.s24le
+build/ooa_truehd_decode --presentation 3 objects.thd signals.s24le
+build/ooa_truehd_probe --embedded-oamd objects.thd
 build/ooa_truehd_probe input.thd
 build/ooa_truehd_probe --units --require-dynamic objects.thd
 build/ooa_truehd_probe --oamd program.bin objects.thd
@@ -23,7 +25,7 @@ build/ooa_truehd_probe --oamd program.bin --anchor-au 1 --sample-offset 7 object
 
 `--presentation 0`、`1`、`2` 分别请求标称 2、6、8 路呈现。C++ 构造参数对应 `TruehdPresentation::two_channel`、`six_channel`、`eight_channel`。`reset` 保留选择。呈现可以复用低阶音频，例如标称 8 路呈现复制 5.1 时实际交付 6 路。返回结果中的 `presentation` 是请求或自动选中的索引，`substream_mask` 是实际使用的物理子流，`speakers` 按 PCM 列给出静态存储的扬声器身份。
 
-默认模式对一、二、三条物理子流分别选择索引 0、1、2，要求该呈现引用末条子流。**四子流文件需显式选择兼容呈现**，工具检查包括第四条在内的 AU 外层结构，只解码选中掩码对应的音频块。第 3 号呈现的对象信号待实现。
+默认模式对一、二、三条物理子流分别选择索引 0、1、2，要求该呈现引用末条子流。**四子流文件需显式选择呈现**。工具检查所有子流的外层结构，只解码所选掩码对应的音频块。请求索引 3 时，文件必须声明第四呈现。
 
 | 实际布局 | 物理子流掩码 | C++ 输出顺序 | s24le 文件顺序 |
 | --- | --- | --- | --- |
@@ -36,17 +38,34 @@ build/ooa_truehd_probe --oamd program.bin --anchor-au 1 --sample-offset 7 object
 
 掩码从低位起对应子流 0、1、2。掩码 4 只使用子流 2，掩码 5 使用 0 和 2，掩码 6 使用 1 和 2，掩码 7 使用全部三条。按表 10–11，8 路声道掩码 `0x4f` 配合标志位 11 为零表示 7.1，`0x1f` 按该位区分顶前和顶侧。**7.1 的 C++ 结果沿用 OOA 的侧环绕在前顺序，裸文件按常用的后环绕在前顺序交织**。文件工具打印实际列名。
 
-[`ooa_truehd_decode`](../../tools/truehd_decode.cpp) 只创建新文件，输出无文件头的 24 位小端交织 PCM。每个样本占三个字节，保持编码整数电平，跳过 DRC 和响度归一化。输入须在字节 0 对齐首个 AU，各重启点须保持选中呈现的扬声器身份。解码出错时移除本次创建的部分输出。
+[`ooa_truehd_decode`](../../tools/truehd_decode.cpp) 只创建新文件，输出无文件头的 24 位小端交织 PCM。每个样本占三个字节，保持编码整数电平，跳过 DRC 和响度归一化。输入须在字节 0 对齐首个 AU，各重启点须保持选中呈现的列身份。解码出错时移除本次创建的部分输出。
+
+### 第四呈现的源信号
+
+`--presentation 3` 和 `TruehdPresentation::fourth` 启用实验性 48 kHz 路径。掩码 8、12、14、15 分别引用子流 3、2+3、1+2+3 和 0+1+2+3。解码器按各段重启头的范围拼接连续源列，应用第四段的矩阵、输出移位与 `ch_assign`。使用低阶的原始预测结果，低阶呈现自身的矩阵仅影响显式选择该呈现的解码。
+
+`fourth_slots` 的每个元素对应一列输出整数，`speakers` 留空。文件工具按此顺序输出并打印列名。动态专用节目的可选 LFE 排在最前。混合节目先输出床，再输出按环与序号排列的 ISF，最后输出动态信号。列名代表编码后的信号身份，`Obj1` 表示本节目的第一个动态信号。上游空间聚类可能已合并制作工程中的对象。将这些列播放到实际设备仍需元数据时间线与空间渲染。
+
+`0x31EC` 首块可更新矩阵。所有行先给出目标列、精度、移位、旁路位数、噪声字段和源列掩码，然后按行读取系数。掩码最低位对应源列 0。每行最多 3 个旁路位，噪声字段须为零。插值使用同一 AU 的采样序号，跨块连续。设 `a` 为基准行与当前信号的点积，`d` 为增量行点积，均已应用系数精度及移位。第 `i` 帧在量化和加旁路位之前的值为 `floor(a + floor(d) × 819 × i / 32768)`。下一 AU 的基准系数按完整增量推进。增量非零位宽时，分数位数减去系数移位再加增量精度至多 15。AU 内第二块重设矩阵、超出已验证精度或系数范围会返回错误。
 
 ### 块解码与校验
 
-- [原生块解码器](../../src/truehd_decoder.cpp)按重启字区分语法。`0x31EA` 每个子流段 1–4 块，`0x31EB` 为 1–2 块，每块至少 8 帧，合计 40 帧。按存在掩码更新块长、矩阵、移位、量化和各路编码参数。重启点清空预测历史，普通块继承未更新的参数。
+- [原生块解码器](../../src/truehd_decoder.cpp)按重启字区分语法。`0x31EA` 每个子流段 1–4 块，`0x31EB` 与 `0x31EC` 为 1–2 块，每块至少 8 帧，合计 40 帧。按存在掩码更新块长、矩阵、移位、量化和各路编码参数。重启点清空预测历史，普通块继承未更新的参数。
 - [残差](../../src/truehd_residual.hpp)采用定长或三套 Huffman 前缀码。FIR 最多 8 阶，系数宽度加缩放位数最多 16 位。预测值按量化步长向下取整后加残差，历史保存矩阵处理前的样本。
-- 所需子流按源列连续拼接。低阶矩阵的系数和旁路位照常消耗，只有最高参与子流的矩阵作用于输出。每行先累加再量化，随后加旁路位，依次原位运算。每块最多 8 行，分数精度至多 14 位，输出左移 0–7 位。对选中矩阵，`0x31EA` 的两路噪声系数须为零或缺省，`0x31EB` 每行的 4 位噪声字段须为零。
+- 所需子流按源列连续拼接。低阶矩阵的系数和旁路位照常消耗，只有最高参与子流的矩阵作用于输出。每行先累加再量化，随后加旁路位，依次原位运算。兼容呈现每块最多 8 行，分数精度至多 14 位。第四呈现最多 16 行。输出左移 0–7 位。对选中矩阵，`0x31EA` 的两路噪声系数须为零或缺省，`0x31EB` 每行的 4 位噪声字段须为零。
 - `lossless_check` 按移位后的矩阵列累计，随后按 `ch_assign` 重排。进入下一个重启点时核对上个区间的 PCM 校验字节。单独起读时跳过首个前驱校验，末段没有后继重启头。仅在完整块结束并对齐后识别终止字段，所选各子流须声明相同的流尾裁剪量。需要整文件成功的调用方应等待 `finish`。
-- 当前要求预测还原、矩阵更新和最终移位的结果均落在有符号 24 位内。其他采样率、IIR、显式滤波器初态、额外块保护、所选矩阵的非零噪声和负输出移位返回错误。第四呈现的 `0x31EC` 信号、内嵌 Evolution 提取和对象轨迹绑定待独立验收。
+- 当前要求预测还原、矩阵更新和最终移位的结果均落在有符号 24 位内。其他采样率、IIR、显式滤波器初态、额外块保护、所选矩阵的非零噪声和负输出移位返回错误。跨 AU 的持续场景、对象轨迹求值及目标扬声器输出待独立验收。
 
 [Dolby 高层码流说明](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=18)给出块边界、重启头和终止字段。`block_header()` 与 `block_data()` 的内部规则依据自写码流、已知整数信号及外部编解码器的黑箱对照验证，证据范围限于已测编码工具组合。
+
+## 内嵌 OAMD
+
+`ooa_truehd_probe --embedded-oamd` 以单一稳定节目为单位检查全部 AU，要求至少一个匹配的 OAMD。第四呈现的 PCM 解码也使用同一[读取路径](../../src/truehd_probe.cpp)，允许仅含音频的段。需要保留元数据时读取 C++ 结果的 `oamd` 字段，包含本 AU 新增的原始载荷字节、解析后的元素、外层配置和保护码。没有新载荷时该字段为空。调用方可在下一次 `push`、`reset` 或销毁解码器后继续读取之前的结果。
+
+- 以 major sync 标志 `0x1000` 和已校验的 EXTRA_DATA 为入口。按扩展区内的 12 位字节数限定 Evolution v0，复用 EMDF 载荷语法，读取 ID 11。该标志在 2018 年高层说明中属于保留位，具体用法来自独立实现对照。普通 EMDF 的同步字和保护要求保持不变。
+- 每 AU 接受一个可唯一识别的 OAMD。检查床实例和扬声器、ISF 格式与环内序号、动态对象序号。重复 ID、截断、未知列顺序或槽位不符会失败。选择兼容呈现时对第四呈现的载荷内容保持独立。
+- `embedded_oamd` 记录 AU、样本位置、载荷大小、密钥编号及保护码。保护字段的存在与认证结果分别报告，当前 `protection_verified` 为假。分组、去重和密钥验证仍待实现。
+- 有显式外层偏移且默认对象元素唯一时输出 `embedded_oamd_update`，起点按本 AU 输出时钟、外层偏移、OAMD 偏移和块因子计算。偏移缺失时报告 `null` 并保留载荷。检查器按标称帧数在 EOF 核对更新范围，消费流式记录时须确认最终 `summary` 和退出状态。完整的渐变历史与实际流尾裁剪需在场景层处理。
 
 ## 头部与外部元数据检查
 
@@ -70,6 +89,10 @@ build/ooa_truehd_probe --oamd program.bin --anchor-au 1 --sample-offset 7 object
 
 ## 可重复验证
 
+[第四呈现向量](../../tests/truehd_fourth.py)覆盖 3、12、14、16 列，验证四种子流组合、非自逆重排、两块插值、显式增量变化、旁路位、列 15 的负样本校验、内嵌 OAMD 和错误隔离。可选 `--ffmpeg` 在临时目录生成 9 路和 10 路组合码流。两组各 1,920 帧，共 36,480 个声道样本。10 路向量的第三子流在 7.1 矩阵处理前后具有不同数值，可检出将低阶混音当作第四呈现输入的错误。
+
+`--sweep` 以有理数计算插值预期值，覆盖 110 组系数与增量、32 组移位与旁路、12 组列置换，共 50,160 个声道样本。`--reference PATH` 可再调用外部对照工具。该工具读取唯一的裸流路径参数，显式解码索引 3，在标准输出写入按槽位交织的 s24le。实测对照使用下文固定的 truehd 0.9.0，要求返回数组中存在第四项。对照程序独立构建，仅用于测试。自写向量与组合编码块的结果尚需商业发行音轨和独立制作参考补充。
+
 [预测与生命周期](../../tests/truehd_decoder_tests.cpp)使用自写的单声道递增序列检查跨块预测、分块、选择性参数、重启、校验和尾部裁剪。[残差向量](../../tests/truehd_residual_tests.cpp)覆盖三套前缀码的全部 49 个有效符号。[矩阵向量](../../tests/truehd_matrix.py)以两条自写 5.1 码流验证跨子流依赖、分数系数、旁路位与非自逆声道置换。常规测试均可离线运行。
 
 [八路测试](../../tests/truehd_eight.py)覆盖四种子流掩码、两块结构、跨列矩阵、非自逆置换、噪声依赖、检查字节、重启和等宽布局变化。手写四子流样本的第四段仅用于验证边界和显式选择。顶前与顶侧身份按格式标志及 C++ 角色核对。
@@ -88,6 +111,7 @@ build/ooa_truehd_probe --oamd program.bin --anchor-au 1 --sample-offset 7 object
 python3 -B tests/truehd_probe.py build/ooa_truehd_probe --ffmpeg
 python3 -B tests/truehd_pcm.py build/ooa_truehd_decode --channels 1 2 6
 python3 -B tests/truehd_eight.py build/ooa_truehd_decode --ffmpeg
+python3 -B tests/truehd_fourth.py build/ooa_truehd_decode build/ooa_truehd_probe --ffmpeg --sweep
 ```
 
 ## 载体和呈现
@@ -138,9 +162,9 @@ FBA 的 `substream_info` 最高位标记 16 声道呈现存在，实际路数为
 
 第三组只验证 OAMD v0 的节目字段。用 `ObjectAudioMetadataPayload::read` 读自写的零元素载荷 `17 80` 和 `12 24 00`，前者解析为 LFE 加 11 个动态对象，后者为 10 路 ISF。[oamd 0.1.3 的 `b_dyn_object_only_program()`](https://github.com/truehdd/oamd/blob/91cd1d47db430c189ac9fa8575147ca7a7ef5406/src/payload.rs#L139-L161) 分别返回假、真，和两组载荷内的标志恰好相反。应按原始载荷和 [OAMD 节目结构](oamd.md#2-位序与节目槽位)核对。另需注意，truehd 功能表中“跳过床对象元素”的描述与锁定依赖有差异，[oamd 已尝试解析该元素](https://github.com/truehdd/oamd/blob/91cd1d47db430c189ac9fa8575147ca7a7ef5406/src/payload.rs#L434-L445)，解析成功也只说明取得了字段。这些测试只覆盖字段与接口行为，未解码压缩音频。
 
-## 第四呈现解码与绑定的验收方案
+## 第四呈现的外部对照路径
 
-首个信号实验限定为 48 kHz、连续流、单一稳定节目，使用动态对象及可选首路 LFE。以下步骤描述候选后端的对照路径。
+以下步骤用于审查外部参考值的来源和时间语义，原生解码器独立构建。
 
 1. 用 `Extractor` 分帧，[Parser](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/parse.rs#L163-L225) 与 Decoder 使用相同的呈现请求。保留 major sync、restart header、AU 偏移、原始 Evolution 载荷及诊断，及时取走分支记录。直接使用 [StreamFrame](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/stream.rs#L198-L215) 会失去原始载荷和部分配置。
 2. 解码器已执行[矩阵插值、移位及 `ch_assign` 重排](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/decode.rs#L784-L861)。以[返回值](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/decode.rs#L916-L939)的 `sample_length × channel_count` 读取 `pcm_data[样本][输出列]`，按有符号 24 位整数留存参考，转平面 float 时除以 `2²³`。按连续配置、实际呈现、输出列标识信号，保留到 AU 的追溯关系。
@@ -151,7 +175,7 @@ FBA 的 `substream_info` 最高位标记 16 声道呈现存在，实际路数为
 
 48 kHz 的标称 AU 为 40 个采样。按 Dolby §§2.7、4.6、4.7，`input_timing` 用于 FIFO，restart 的 `output_timing` 是输出首样本编号模 65536。连续区间展开回绕，以输出位置推进 minor AU，按实际有效长度处理流尾。单独保留容器 PTS、裁剪与配置边界。上游的[累计样本计数](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/stream.rs#L488-L505)跳过重复 AU，亦未计入 [`gap_before`](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/decode.rs#L193-L216)。拼接处需利用外部时间依据另行判定。
 
-48 kHz 更新时刻的候选公式为 `AU 输出首样本 + Evo.smploffst + OAMD.sample_offset + 32 × block_offset_factor`。其中后两项依据 [TS 103 420 V1.2.1 §5.3](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf#page=24)，TrueHD 的外层锚点取自 [truehdd 的 DAMF 导出实现](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/src/damf.rs#L413-L441)。其[单块示例](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/src/damf.rs#L1056-L1071)把 3040、7、16、1 映射到 3095，事件落在下一 AU。缺省偏移、非零外层偏移、多更新和跨 AU 渐变仍需配对向量。按 40 样本递进 AU，按事件时间推进 OAMD。
+48 kHz 更新时刻的候选公式为 `AU 输出首样本 + Evo.smploffst + OAMD.sample_offset + 32 × block_offset_factor`。其中后两项依据 [TS 103 420 V1.2.1 §5.3](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf#page=24)，TrueHD 的外层锚点取自 [truehdd 的 DAMF 导出实现](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/src/damf.rs#L413-L441)。其[单块示例](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/src/damf.rs#L1056-L1071)把 3040、7、16、1 映射到 3095，事件落在下一 AU。自写载荷已覆盖非零外层偏移、多更新和跨 AU 的标称渐变终点。缺省偏移与实际轨迹仍需配对参考。按 40 样本递进 AU，按事件时间推进 OAMD。
 
 seek 索引应保存可重启的 major sync 字节位置、展开后的采样位置和配置。恢复对象状态还需要能独立起算的元数据，以及跨越目标位置的渐变起点、终点和待生效更新。先从能恢复两者的较早位置重置解析器、解码器及元数据历史，预解至目标样本再切片。缺少快照时可从流首重放作基准。对比连续解码和 seek 的首样本、全部后续事件及各路 PCM，覆盖无新载荷的 major sync 和渐变中点。
 

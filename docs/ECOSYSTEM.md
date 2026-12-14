@@ -47,7 +47,7 @@ ADM/S-ADM 的范围由 [BS.2076](https://www.itu.int/rec/R-REC-BS.2076/en) 和 [
 | P1.2 | 耳机输出 profile | IAMF 经 OAR、通用场景经 libear 虚拟扬声器接到同一双耳渲染器，滤波器按名称选择，头部姿态由宿主给出；后续验证外部 HRTF/BRIR 数据 |
 | P1.3 | 通用 HOA 场景绑定 | 从一阶 ACN/SN3D 开始，验证系数身份、极性、归一化、旋转及扬声器和耳机输出 |
 | P2 | S-ADM 帧序列 | 元数据帧和 PCM 同步、状态保持、重同步；运输方式逐个验收 |
-| P2 | TrueHD 对象适配 | 第四 presentation 的源信号、对象绑定、OAMD/ISF、时钟与随机访问 |
+| P2 | TrueHD 对象适配 | 第四呈现的连续场景、OAMD/ISF 渲染、随机访问与参考节目 |
 | P2 | MPEG-H 与 DTS:X 具体工具集 | 足够的渲染前接口、明确使用条件的素材、独立信号/元数据/目标 PCM 证据 |
 
 ADM/BW64 读取提供可选的 [C ABI 1.4 接口](HOST_API.md#admbw64-的-c-接口)和独立的实验性 C++ SDK。IAMF/OAR 同时提供 C++ SDK 与 `libooa` 的可选 [C ABI 1.3 接口](HOST_API.md#iamfoar-的-c-接口)，其输入为原始 IAMF 描述符和时间单元；ABI 1.5 加入描述符目录和 MP4 中 IAMF 轨的样本表。
@@ -74,7 +74,7 @@ IAMF 场景元素的系数 PCM 带有 ACN 身份，可直接交由 OAR 渲染，
 
 ### 其他载体
 
-[TrueHD 离线工具](formats/truehd.md)提供部分 48 kHz 兼容呈现的 PCM，按裸流声明区分纯床、ISF 与动态对象，并对照外部 OAMD 的槽位和时间。MPEG-H 的公开 `mpeghdec` 接口目前以目标 PCM 和交互信息为主。DTS:X 已有社区 `dca` 与 SpatialAudioBridge 的特定无损 presentation 路径。三者都需要分别核对来源身份、码流工具、时间和参考输出；源代码存在与可声明支持之间保留清晰的验收阶段。[mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec/tree/r4.0.1) · [dca](https://github.com/harletty/harletty-bridge/tree/a717bae441b116485f0254603dc20a6ede65d8c6/dca) · [SpatialAudioBridge 验证](https://github.com/kristofferR/SpatialAudioBridge/blob/2.0.1/docs/validation.md)
+[TrueHD 离线工具](formats/truehd.md)提供部分 48 kHz 兼容呈现与第四呈现的 PCM，按源列区分床、ISF 与动态对象，核对内嵌和外部 OAMD 的槽位与时间。MPEG-H 的公开 `mpeghdec` 接口目前以目标 PCM 和交互信息为主。DTS:X 已有社区 `dca` 与 SpatialAudioBridge 的特定无损 presentation 路径。三者都需要分别核对来源身份、码流工具、时间和参考输出；源代码存在与可声明支持之间保留清晰的验收阶段。[mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec/tree/r4.0.1) · [dca](https://github.com/harletty/harletty-bridge/tree/a717bae441b116485f0254603dc20a6ede65d8c6/dca) · [SpatialAudioBridge 验证](https://github.com/kristofferR/SpatialAudioBridge/blob/2.0.1/docs/validation.md)
 
 ## 统一验收方法
 

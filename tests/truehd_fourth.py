@@ -1,0 +1,333 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Self-authored FBA presentation 3, including in-band Evolution and OAMD."""
+import argparse
+from fractions import Fraction
+from functools import reduce
+import json
+import math
+from operator import xor
+from pathlib import Path
+import random
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from truehd_eight import bits, encoded_parts, pack, pcm, surround
+from truehd_matrix import segment
+from truehd_probe import BED, DYNAMIC, MIXED, checked, major, object_payload, polynomial_mod, unit, word
+
+
+THREE = '1f9e2c00'  # LFE and two dynamic signals.
+
+
+def header(meaning, extension, evolution=True):
+    info = (0xc8, 0xc8, 0xe8, 0xfc)[extension]
+    data = bytearray(major(meaning, info, extension)[:-2])
+    data[6:8] = word(0x804f)
+    data[10:12] = word(0x1000 if evolution else 0)
+    return data + word(polynomial_mod(int.from_bytes(data, 'big'), 0x1002d))
+
+
+def evolution(payload, offset=7, *, repeat=1, size=None, primary=True):
+    config = ('0' if offset is None else f'1{offset:011b}0') + '0001'
+    element = '01011' + config + f'{len(payload):08b}0' + bits(payload)
+    body = '00000' + element * repeat + '00000' + ('0100' + '0' * 8 if primary else '0000')
+    data = word((len(body) + 7) // 8 if size is None else size) + pack(body)[:(len(body)+7)//8]
+    if len(data) % 2 == 0:
+        data += bytes(1)
+    return checked(word((len(data) + 1) // 2)) + data + bytes([reduce(xor, data, 0xa9)])
+
+
+def matrix(rows, delta=None, precision=0):
+    # Three-column rows. The mask uses bit 0 for the first input.
+    config = '11' + f'{len(rows)-1:04b}'
+    values = ''
+    for target, frac, shift, bypass, coeff in rows:
+        mask = sum(1 << j for j in coeff)
+        config += f'{target:04b}{frac:04b}{shift+1:03b}{bypass:02b}0000{mask:03b}'
+        values += ''.join(f'{coeff[j] % (4 << frac):0{frac+2}b}' for j in sorted(coeff))
+    if delta is None:
+        return config + values + '0'
+    changes = ''.join(f'{d % 16:04b}' for d in delta)
+    return config + values + '111' + ('0011' + f'{precision:02b}') * len(rows) + changes
+
+
+def fourth(meaning=DYNAMIC, extension=3, *, time=0, check=0, values=None, controls=None,
+           extra=b'', flagged=True, **kwargs):
+    count = int(meaning[4], 16) + 1
+    values = values or list(range(1, count + 1))
+    parts = []
+    for first, end, sync in [(0, 2, 0x31ea), (2 if extension == 3 else 0, 6, 0x31ea),
+                             (6 if extension >= 2 else 0, 8, 0x31eb)]:
+        parts.append(segment(first, range(first + 1, end + 1), sync=sync, time=time))
+    first = 8 if extension else 0
+    last = segment(first, values[first:], sync=0x31ec, time=time, check=check, **kwargs)
+    if controls is not None:
+        # Replace the initial matrix-present flag just after the block size.
+        pos = 123 + 6 * count + 11
+        raw = bits(last)
+        last = pack(raw[:pos] + '1' + controls + raw[pos+1:].rstrip('0'))
+    return unit(header(meaning, extension, flagged), parts + [last], extra, input_timing=(time-40) % 65536)
+
+
+def plain_block(values, change=None, resize=False):
+    prefix = '0'
+    if change is not None or resize:
+        prefix = '100' + ('1' + f'{40:09b}' if resize else '0')
+        prefix += ('1' + change if change is not None else '0') + '00' + '0' * len(values)
+    return pack(prefix + ''.join(f'{x+128:08b}' for x in values) * 40 + '1')
+
+
+def minor(index, values, *, extra=b'', change=None, resize=False):
+    # Extension 0 decodes the final substream independently.
+    return unit(b'', [plain_block([0] * n) for n in (2, 6, 8)] + [plain_block(values, change, resize)],
+                extra, input_timing=40 * (index-1))
+
+
+def relocated_restart(part, channels, check):
+    # Carry the actual predictor and residual bits into the new columns. The
+    # reference encoder must use identity order and no initial matrix/shift.
+    source = bits(part)
+    width = channels - 8
+    body = source[123 + 6 * width:]
+    if not body.startswith('01000001000000') or source[115:115 + 6*width] != ''.join(
+            f'{i:06b}' for i in range(width)):
+        raise ValueError('expected unmatrixed seed block in identity order')
+    fields = (f'{0x31ec:014b}' + source[16:32] + '1000' + f'{channels-1:04b}' * 2 +
+              source[44:91] + f'{check:08b}' + source[99:115] + ''.join(f'{i:06b}' for i in range(channels)))
+    return pack('11' + fields + f'{polynomial_mod(int(fields, 2), 0x11d):08b}' + body.rstrip('0'))
+
+
+def combined(channels):
+    rng = random.Random(20261214)
+    if channels == 9:
+        rows = [list(range(1, 9)) + [round(3500000 * math.sin(i * 0.04367))] for i in range(1920)]
+        base = None
+    else:
+        # Matrix 2 transforms (-54,77) into (23,77) for the 7.1 presentation.
+        # The fourth presentation must still consume the original (-54,77).
+        rows = [[round(3500000 * math.sin((i+20*c) * (0.04567+0.01647*c))) for c in range(6)]
+                + [-54, 77] + [rng.randrange(-7900000, 7900000) for _ in range(2)] for i in range(1920)]
+        base = list(encoded_parts('5.1(side)', (r[:6] for r in rows)))
+    top = encoded_parts('mono' if channels == 9 else 'stereo', (r[8:] for r in rows))
+    out = bytearray()
+    check = [0, 0]
+    for i, (sync, time, parts) in enumerate(top):
+        if base:
+            if base[i][:2] != (sync, time):
+                raise ValueError('incompatible AU timing')
+            lower = base[i][2]
+        else:
+            lower = [segment(a, rows[0][a:b], time=i*40) if sync else plain_block(rows[0][a:b])
+                     for a, b in ((0, 2), (2, 6))]
+        head = b''
+        if sync:
+            head = header('1f9e8c00' if channels == 9 else '1f9e9800', 3, False)
+            matrices = [(6, 0, 0, {6: 1, 7: 1})] if base else []
+            third = segment(6, rows[0][6:8], sync=0x31eb, time=i*40, check=check[0],
+                            matrices=matrices)
+            last = relocated_restart(parts[0], channels, check[1])
+            check = [0, 0]
+        else:
+            third, last = plain_block(rows[0][6:8]), parts[0]
+        out += unit(head, lower + [third, last], input_timing=time)
+        for row in rows[40*i:40*(i+1)]:
+            for j, sample in enumerate(row):
+                value = (sample & 0xffffff) << j
+                while value:
+                    if j < 8:
+                        check[0] ^= value & 255
+                    check[1] ^= value & 255
+                    value >>= 8
+    return bytes(out), pcm(rows)
+
+
+class FourthTests(unittest.TestCase):
+    def decode(self, data, expected=None, *, error=None, presentation=3):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, output = Path(tmp) / 'input.thd', Path(tmp) / 'output.s24le'
+            path.write_bytes(data)
+            result = subprocess.run([DECODER, '--presentation', str(presentation), path, output],
+                                    capture_output=True, text=True)
+            if error:
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(error, result.stderr)
+                self.assertFalse(output.exists())
+                return
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output.read_bytes(), expected)
+            if REFERENCE and presentation == 3:
+                self.assertEqual(subprocess.check_output([REFERENCE, path]), expected)
+
+    def inspect(self, data, error=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'input.thd'
+            path.write_bytes(data)
+            result = subprocess.run([PROBE, '--embedded-oamd', path], capture_output=True, text=True)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        if error:
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(error, result.stderr)
+            self.assertFalse(any(row['type'] == 'summary' for row in rows))
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return rows
+
+    @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional encoded-block comparison')
+    def test_relocated_encoded_audio(self):
+        for channels in (9, 10):
+            data, expected = combined(channels)
+            self.decode(data, expected)
+
+    @unittest.skipUnless('--sweep' in sys.argv, 'optional matrix and assignment sweep')
+    def test_parameter_sweep(self):
+        rng = random.Random(314)
+        for case in range(110):
+            frac = rng.randrange(2, 13)
+            shift = rng.randrange(-1, 4)
+            dp = rng.randrange(min(4, 16 - frac + shift))
+            inputs = [rng.randrange(-100, 100) for _ in range(3)]
+            base = [rng.randrange(-7, 8) for _ in range(3)]
+            delta = [rng.randrange(-8, 8) for _ in range(3)]
+            with self.subTest(case=case, frac=frac, shift=shift, dp=dp):
+                controls = matrix([(2, frac, shift, 0, dict(enumerate(base)))], delta, dp)
+                data = fourth(THREE, 0, values=inputs, controls=controls)
+                data += minor(1, inputs) + minor(2, inputs)
+                # Rational dot products keep the oracle independent of the
+                # decoder's internal fixed-point coefficient representation.
+                scale = Fraction(2) ** (shift - frac)
+                initial = sum(x*c for x, c in zip(inputs, base)) * scale
+                step = sum(x*d for x, d in zip(inputs, delta)) * scale / (1 << dp)
+                expected = []
+                for au in range(3):
+                    for i in range(40):
+                        value = initial + au * step + math.floor(step) * Fraction(i * 819, 32768)
+                        expected.append([*inputs[:2], math.floor(value)])
+                self.decode(data, pcm(expected))
+
+        for shift in range(-1, 7):
+            for width in range(4):
+                with self.subTest(shift=shift, width=width):
+                    controls = matrix([(2, 4, shift, width, {0: 3, 2: -4})])
+                    bypass = [f'{i:0{width}b}' if width else '' for i in range(1 << width)]
+                    data = fourth(THREE, 0, values=(-101, 22, 37), controls=controls, bypass=bypass)
+                    value = math.floor((-101 * 3 - 37 * 4) * Fraction(2) ** (shift - 4))
+                    self.decode(data, pcm([(-101, 22, value + i % len(bypass)) for i in range(40)]))
+
+        for ext in range(4):
+            for meaning, n in [(DYNAMIC, 12), (BED, 16), (MIXED, 14)]:
+                order = list(range(n))
+                rng.shuffle(order)
+                row = [order.index(i) + 1 for i in range(n)]
+                self.decode(fourth(meaning, ext, assignment=order), pcm([row] * 40))
+
+    def test_all_dependencies_and_columns(self):
+        for meaning, n in [(DYNAMIC, 12), (MIXED, 14), (BED, 16)]:
+            for ext in range(4):
+                with self.subTest(meaning=meaning, mask=(8, 12, 14, 15)[ext]):
+                    order = list(range(1, n)) + [0]
+                    data = fourth(meaning, ext, assignment=order)
+                    self.decode(data, pcm([[n] + list(range(1, n))] * 40))
+        self.decode(surround(), error='missing_fourth_presentation')
+        self.decode(fourth() + fourth('1f9eb800', time=40), error='layout_changed')
+
+    def test_matrix_and_bypass(self):
+        # Two rows, both read their coefficients after the last row description.
+        # The second uses the already updated third column.
+        controls = matrix([(2, 2, 0, 0, {0: 2, 2: 4}), (1, 2, 0, 0, {0: -2, 2: 4})])
+        data = fourth(THREE, 0, values=[11, 22, 33], controls=controls)
+        self.decode(data, pcm([(11, 32, 38)] * 40))
+        controls = matrix([(2, 2, 0, 3, {0: 3})])
+        data = fourth(THREE, 0, values=[-11, 22, 33], controls=controls, steps=(0, 0, 2),
+                      bypass=[f'{n:03b}' for n in range(8)])
+        self.decode(data, pcm([(-11, 22, -12 + n % 8) for n in range(40)]))
+
+    def test_interpolation_history(self):
+        controls = matrix([(2, 2, 0, 0, {0: 0})], [1])
+        values = (64, 22, 33)
+        data = fourth(THREE, 0, values=values, controls=controls, steps=(14, 0, 0), lengths=(8, 32))
+        data += minor(1, values, resize=True) + minor(2, values, change='01101110') + minor(3, values, change='00')
+        # Two increasing AUs, delta changed to -2, then interpolation disabled.
+        # The next interval starts from the exact endpoint, not 40 * 6552.
+        expected = [(1 << 20, 22, start + i * step)
+                    for start, step in [(0, 6552), (262144, 6552), (524288, -13104), (0, 0)]
+                    for i in range(40)]
+        self.decode(data, pcm(expected))
+
+    def test_rounding_and_mask_order(self):
+        controls = matrix([(2, 3, 0, 0, {0: 2})], [3])
+        # 61*3/8 floors to 22 before applying the time factor.
+        data = fourth(THREE, 0, values=[61, 22, 33], controls=controls)
+        self.decode(data, pcm([(61, 22, (122 * 4096 + 22 * i * 819) // 32768) for i in range(40)]))
+
+    def test_upper_channel_check(self):
+        data = fourth(BED)
+        # A single -1 on column 15 has three 0xff bytes. Its folded check
+        # stays 0xff even though the column index exceeds eight.
+        high = pack('0' + '10000000' * 7 + '01111111' + '10000000' * (39*8) + '1')
+        lower = [plain_block([0] * n) for n in (2, 4, 2)]
+        data += b''.join(unit(b'', lower + [high], input_timing=40*i) for i in range(7))
+        base = [list(range(1, 17))] * 40
+        between = [[0]*15 + [-1]] + [[0]*16]*39
+        self.decode(data + fourth(BED, time=320, check=255), pcm(base + between * 7 + base))
+        self.decode(data + fourth(BED, time=320, check=0), error='lossless_check')
+
+    def test_embedded_oamd(self):
+        payload = bytes.fromhex(object_payload([(1, '1110001', [0, 2]), (3, '00', [1])]))
+        values = [1, 2, 3]
+        data = fourth(THREE, 0) + minor(1, values, extra=evolution(payload))
+        data += minor(2, values) + minor(3, values)
+        self.decode(data, pcm([values] * 160))
+        _, record, first, second, summary = self.inspect(data)
+        self.assertEqual(summary['embedded_oamd_payloads'], 1)
+        self.assertEqual(record['payload_bytes'], len(payload))
+        self.assertFalse(record['protection_verified'])
+        self.assertEqual((record['au'], record['sample_offset']), (1, 7))
+        self.assertEqual((first['begin_sample'], first['end_sample'], first['active_columns']), (95, 159, [0, 2]))
+        self.assertEqual((second['target_au'], second['begin_sample'], second['active_columns']), (3, 159, [1]))
+        self.inspect(data[:-len(minor(3, values))], 'oamd_update_out_of_range')
+        untimed = fourth(THREE, 0, extra=evolution(payload, offset=None, primary=False))
+        _, record, _ = self.inspect(untimed)
+        self.assertIsNone(record['sample_offset'])
+        self.assertEqual(record['protection_codes'], [0, 0])
+
+    def test_embedded_errors_and_isolation(self):
+        payload = bytes.fromhex('1780')
+        for extra, reason in [(evolution(payload, repeat=2), 'ambiguous_oamd'),
+                              (evolution(payload, size=4095), 'bad_evolution_length'),
+                              (evolution(payload, size=1), 'invalid_evolution'),
+                              (evolution(bytes.fromhex('17')), 'invalid_embedded_oamd'),
+                              (evolution(bytes.fromhex('1700')), 'oamd_slot_mismatch')]:
+            with self.subTest(reason=reason):
+                data = fourth(extra=extra)
+                self.inspect(data, reason)
+                self.decode(data, error=reason)
+                self.decode(data, pcm([(1, 2)] * 40), presentation=0)
+        self.inspect(fourth(flagged=False, extra=evolution(payload)), 'missing_embedded_oamd')
+        self.inspect(fourth(extra=evolution(payload)) + fourth('1f9eb800', time=40), 'layout_changed')
+
+    def test_unsupported_matrix(self):
+        self.decode(fourth(THREE, 0, controls='10'), error='missing_matrix_config')
+        self.decode(fourth(THREE, 0, controls=matrix([(3, 2, 0, 0, {0: 1})])), error='invalid_matrix')
+        self.decode(fourth(THREE, 0, controls=matrix([(2, 15, -1, 0, {0: 1})], [1])),
+                    error='unsupported_interpolation_precision')
+
+    def test_misdeclared_prefix(self):
+        # The combined count is correct, but only seven of the eight shared
+        # columns actually precede the 31EC segment.
+        parts = [segment(0, (1, 2)), segment(2, (3, 4, 5, 6)), segment(6, (7,), sync=0x31eb),
+                 segment(7, (8, 9, 10, 11, 12), sync=0x31ec)]
+        self.decode(unit(header(DYNAMIC, 3), parts), error='inconsistent_layout')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('decoder')
+    parser.add_argument('probe')
+    parser.add_argument('--ffmpeg', action='store_true')
+    parser.add_argument('--sweep', action='store_true')
+    parser.add_argument('--reference', help='external decoder accepting a file and emitting presentation 3 s24le')
+    options = parser.parse_args()
+    DECODER, PROBE, REFERENCE = options.decoder, options.probe, options.reference
+    unittest.main(argv=[__file__])

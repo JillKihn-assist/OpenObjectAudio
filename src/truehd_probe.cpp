@@ -120,6 +120,7 @@ std::size_t read_major(Bytes au, TruehdPresentations& map) {
     map.eight_channel_assignment = word(au, 10) & 0x1fff;
     map.standard_layout = !(au[8] & 0x0c);
     map.top_side_assignment = (word(au, 14) & 0x0800) != 0;
+    map.evolution = (word(au, 14) & 0x1000) != 0;
     map.mono = (au[9] >> 6) == 3;
     map.substreams = au[20] >> 4;
     if (!map.substreams || map.substreams > 4) throw Failure{"unsupported_substreams"};
@@ -215,6 +216,37 @@ TruehdUnit inspect(Bytes au, TruehdPresentations& current, std::uint64_t next_sa
     return unit;
 }
 } // namespace
+
+TruehdMetadataResult read_truehd_metadata(
+    const TruehdPresentations& map, const TruehdUnit& unit, OamdDecoder& decoder) {
+    const auto extra = unit.extra_data;
+    if (!map.evolution || extra.empty()) return {};
+    // EXTRA_DATA header, reserved nibble + byte count, body, padding, parity.
+    if (extra.size() < 5) return {"short_evolution"};
+    const auto length = word(extra, 2) & 0xfffU;
+    if (length > extra.size() - 5) return {"bad_evolution_length"};
+    if (!length) return {};
+    const auto parsed = parse_truehd_evolution(extra.subspan(4, length));
+    if (parsed.error != EmdfError::none) return {"invalid_evolution"};
+    const auto& container = parsed.container;
+    const EmdfPayload* selected = nullptr;
+    for (const auto& payload : container.payloads) {
+        if (payload.id != 11) continue;
+        if (selected) return {"ambiguous_oamd"};
+        selected = &payload;
+    }
+    if (!selected) return {};
+    if (!map.masks[3]) return {"missing_fourth_presentation"};
+    auto decoded = decoder.decode(selected->data);
+    if (decoded.error != OamdError::none) return {"invalid_embedded_oamd"};
+    for (const auto& diagnostic : decoded.frame.issues) {
+        if (diagnostic.issue == OamdIssue::unverified_nonstandard_order ||
+            diagnostic.issue == OamdIssue::reserved_program_category) return {"unverified_oamd_slots"};
+    }
+    if (decoded.frame.program.slots != map.fourth) return {"oamd_slot_mismatch"};
+    return {{}, TruehdOamd{std::move(decoded.frame), selected->config, container.key_id,
+                          container.protection.primary_code, container.protection.secondary_code}};
+}
 
 TruehdResult TruehdProbe::push(Bytes bytes) {
     if (!error_.empty()) return {TruehdStatus::error, 0, offset_, error_};

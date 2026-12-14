@@ -17,7 +17,7 @@ public:
     ContainerParser(std::span<const std::uint8_t> bytes, BitReader reader) noexcept
         : bytes_(bytes), bits_(reader) {}
 
-    bool parse(EmdfContainer& container) {
+    bool parse(EmdfContainer& container, bool evolution = false) {
         if (!read_extended(2, container.version))
             return false;
         if (container.version != 0)
@@ -36,7 +36,7 @@ public:
                 return false;
             container.payloads.push_back(payload);
         }
-        return read_protection(container.protection) && read_padding(container.padding_bits);
+        return read_protection(container.protection, evolution) && read_padding(container.padding_bits);
     }
 
     EmdfError error() const noexcept { return error_; }
@@ -168,10 +168,10 @@ private:
         return read_range(static_cast<std::size_t>(size_bytes) * 8, data);
     }
 
-    bool read_protection(EmdfProtection& protection) noexcept {
+    bool read_protection(EmdfProtection& protection, bool evolution) noexcept {
         if (!read(2, protection.primary_code) || !read(2, protection.secondary_code))
             return false;
-        if (protection.primary_code == 0)
+        if (!evolution && protection.primary_code == 0)
             return fail(EmdfError::invalid_protection_length);
         return read_range(protection_bits[protection.primary_code], protection.primary) &&
                read_range(protection_bits[protection.secondary_code], protection.secondary);
@@ -197,6 +197,16 @@ private:
 };
 
 } // namespace
+
+EmdfParseResult parse_truehd_evolution(std::span<const std::uint8_t> body) {
+    if (body.size() > 4095) return {.error = EmdfError::invalid_range};
+    EmdfContainer container{.body_bytes = static_cast<std::uint16_t>(body.size())};
+    ContainerParser parser(body, BitReader(body));
+    if (!parser.parse(container, true))
+        return {.error = parser.error(), .error_bit = parser.position()};
+    return {.consumed_bits = parser.position(), .next_bit = parser.position(),
+            .container = std::move(container)};
+}
 
 EmdfParseResult parse_emdf(
     std::span<const std::uint8_t> bytes, std::size_t start_bit, std::size_t bit_count) {

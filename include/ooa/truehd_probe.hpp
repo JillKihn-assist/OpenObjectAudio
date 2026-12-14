@@ -2,6 +2,7 @@
 #pragma once
 
 #include <ooa/oamd.hpp>
+#include <ooa/emdf.hpp>
 
 #include <array>
 #include <cstdint>
@@ -14,7 +15,7 @@ namespace ooa {
 struct TruehdPresentations {
     unsigned sample_rate{}, samples_per_unit{};
     unsigned six_channel_assignment{}, eight_channel_assignment{};
-    bool standard_layout{}, top_side_assignment{}, mono{};
+    bool standard_layout{}, top_side_assignment{}, mono{}, evolution{};
     unsigned substreams{};
     std::array<unsigned, 4> masks{}; // Physical substream bits. Zero means absent.
     std::vector<OamdSlot> fourth;
@@ -38,6 +39,25 @@ struct TruehdUnit {
     std::array<TruehdRestart, 4> restart{}; // Populated only on a major sync.
     std::span<const std::uint8_t> extra_data{}; // Non-padding extension, including its envelope.
 };
+
+// One explicitly signalled Evolution payload. The frame owns its original
+// payload bytes and all parsed elements. Protection fields are unverified.
+struct TruehdOamd {
+    OamdFrame frame;
+    EmdfPayloadConfig config;
+    std::uint64_t key_id{};
+    std::uint8_t primary_code{}, secondary_code{};
+};
+
+struct TruehdMetadataResult {
+    std::string_view error{};
+    std::optional<TruehdOamd> oamd{};
+};
+
+// Process in AU order with one decoder per stream. An absent payload carries
+// no new metadata. On error stop or reset the decoder before resuming.
+[[nodiscard]] TruehdMetadataResult read_truehd_metadata(
+    const TruehdPresentations& map, const TruehdUnit& unit, OamdDecoder& decoder);
 
 enum class TruehdStatus { need_input, unit_ready, end, error };
 

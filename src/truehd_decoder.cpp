@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 namespace ooa {
 namespace {
@@ -66,9 +67,10 @@ struct Channel {
 };
 
 struct Matrix {
-    unsigned target{}, precision{};
-    bool bypass{};
+    unsigned target{}, precision{}, bypass{};
     Row coefficients{};
+    unsigned mask{}, width{}, delta_bits{}, delta_precision{};
+    Row delta{};
 };
 
 struct Substream {
@@ -78,10 +80,65 @@ struct Substream {
     std::array<Channel, max_channels> channel{};
     std::array<Matrix, max_channels> matrices{};
     unsigned matrix_count{};
+    bool interpolating{};
+
+    // 31EC transmits row descriptions together, then coefficients in
+    // ascending order of the set bits in each row's column mask.
+    void fourth_matrix(Syntax& s) {
+        if (s.read(1)) {
+            if (s.read(1)) {
+                matrix_count = s.read(4) + 1;
+                for (unsigned i = 0; i < matrix_count; ++i) {
+                    auto& m = matrices[i];
+                    m = {};
+                    m.target = s.read(4);
+                    const auto fraction = s.read(4);
+                    const auto shift_code = s.read(3);
+                    m.width = fraction + 2;
+                    // Six extra fractional bits cover all coefficient shifts
+                    // (-1 through +6) and all four delta precisions.
+                    m.precision = 7 + fraction - shift_code;
+                    m.bypass = s.read(2);
+                    if (s.read(4)) throw Failure{"unsupported_noise_matrix"};
+                    if (m.target > restart.last_matrix_channel) throw Failure{"invalid_matrix"};
+                    m.mask = s.read(restart.last_matrix_channel + 1);
+                }
+            } else if (!matrix_count) {
+                throw Failure{"missing_matrix_config"};
+            }
+            for (unsigned i = 0; i < matrix_count; ++i) {
+                auto& m = matrices[i];
+                for (unsigned j = 0; j <= restart.last_matrix_channel; ++j)
+                    if (m.mask & (1U << j))
+                        m.coefficients[j] = s.signed_field(m.width) * 64;
+            }
+        }
+        interpolating = s.read(1) != 0;
+        if (!interpolating) return;
+        if (!matrix_count) throw Failure{"missing_matrix_config"};
+        if (!s.read(1)) return;
+        if (s.read(1)) {
+            for (unsigned i = 0; i < matrix_count; ++i) {
+                auto& m = matrices[i];
+                m.delta_bits = s.read(4);
+                m.delta_precision = s.read(2);
+                if (m.delta_bits && m.precision + m.delta_precision > 21)
+                    throw Failure{"unsupported_interpolation_precision"};
+            }
+        }
+        for (unsigned i = 0; i < matrix_count; ++i) {
+            auto& m = matrices[i];
+            m.delta = {};
+            if (!m.delta_bits) continue;
+            for (unsigned j = 0; j <= restart.last_matrix_channel; ++j)
+                if (m.mask & (1U << j))
+                    m.delta[j] = s.signed_field(m.delta_bits + 1) * (64 >> m.delta_precision);
+        }
+    }
 
     void read_matrices(Syntax& s, bool final) {
         matrix_count = s.read(4);
-        if (matrix_count > matrices.size()) throw Failure{"unsupported_matrix_count"};
+        if (matrix_count > 8) throw Failure{"unsupported_matrix_count"};
         for (unsigned i = 0; i < matrix_count; ++i) {
             auto& m = matrices[i];
             m.target = s.read(4);
@@ -104,13 +161,17 @@ struct Substream {
         }
     }
 
-    void parameters(Syntax& s, bool final) {
+    void parameters(Syntax& s, bool final, unsigned frame) {
         // Bit zero gates the next presence mask itself. The other seven bits
         // run from block size (MSB) down to the per-channel entropy offset.
         const auto update = [&](unsigned bit) { return (flags & bit) && s.read(1); };
         if (update(0x01)) flags = s.read(8);
         if (update(0x80)) length = s.read(9);
-        if (update(0x40)) read_matrices(s, final);
+        if (update(0x40)) {
+            if (restart.sync_word != 0x31ec) read_matrices(s, final);
+            else if (!frame) fourth_matrix(s);
+            else throw Failure{"unsupported_mid_unit_matrix"};
+        }
         if (update(0x20)) {
             for (unsigned i = 0; i <= restart.last_matrix_channel; ++i) {
                 shift[i] = s.read(4);
@@ -131,10 +192,10 @@ struct Substream {
         }
     }
 
-    void read_row(Syntax& s, Row& row, bool final) {
+    void read_row(Syntax& s, Row& row, bool final, unsigned frame) {
         std::array<unsigned, max_channels> bypass{};
         for (unsigned i = 0; i < matrix_count; ++i)
-            if (matrices[i].bypass) bypass[i] = s.read(1);
+            if (matrices[i].bypass) bypass[i] = s.read(matrices[i].bypass);
         for (unsigned i = restart.first_channel; i <= restart.last_channel; ++i)
             row[i] = channel[i].sample(s, quant[i]);
 
@@ -144,10 +205,22 @@ struct Substream {
         for (unsigned i = 0; i < matrix_count; ++i) {
             const auto& m = matrices[i];
             std::int64_t acc = 0;
-            for (unsigned j = 0; j <= restart.last_matrix_channel; ++j)
+            std::int64_t delta = 0;
+            for (unsigned j = 0; j <= restart.last_matrix_channel; ++j) {
                 acc += std::int64_t{row[j]} * m.coefficients[j];
+                if (interpolating) delta += std::int64_t{row[j]} * m.delta[j];
+            }
+            auto mixed = acc >> m.precision;
+            if (interpolating) {
+                // Round the delta dot product down before the Q15 time step.
+                // Split off the integer part before aligning the fraction to Q15.
+                // |delta| <= 16 * 2^23 * 2^21; tick <= 39 * 819 < 2^15.
+                const auto fraction = acc & ((std::int64_t{1} << m.precision) - 1);
+                const auto tick = 819 * frame;
+                mixed += (((fraction << 15) >> m.precision) + (delta >> m.precision) * tick) >> 15;
+            }
             const auto step = std::int64_t{1} << quant[m.target];
-            const auto value = ((acc >> m.precision) & -step) + bypass[i];
+            const auto value = (mixed & -step) + bypass[i];
             if (value < -8388608 || value > 8388607) throw Failure{"matrix_out_of_range"};
             row[m.target] = static_cast<Sample>(value);
         }
@@ -167,16 +240,29 @@ struct Substream {
         const unsigned limit = restart.sync_word == 0x31ea ? 4 : 2; // §4.6.1
         for (unsigned block = 0;; ++block) {
             if (block >= limit) throw Failure{"too_many_blocks"};
-            if (major && !block) parameters(s, final);
+            if (major && !block) parameters(s, final, frames);
             else if (s.read(1)) {
                 if (s.read(1)) throw Failure{"unexpected_restart"};
-                parameters(s, final);
+                parameters(s, final, frames);
             }
             if (length < 8 || length > samples.size() - frames) throw Failure{"bad_block_size"};
-            for (unsigned i = 0; i < length; ++i) read_row(s, samples[frames++], final);
+            for (unsigned i = 0; i < length; ++i, ++frames) read_row(s, samples[frames], final, frames);
             if (s.read(1)) break;
         }
         if (frames != samples.size()) throw Failure{"incomplete_frame"};
+        if (interpolating) {
+            // Advance to the exact AU endpoint, not 40 rounded time steps.
+            // Bound the accumulated coefficients before the next dot product.
+            constexpr auto bound = 1 << 28;
+            for (unsigned i = 0; i < matrix_count; ++i) {
+                auto& m = matrices[i];
+                for (unsigned j = 0; j <= restart.last_matrix_channel; ++j) {
+                    m.coefficients[j] += m.delta[j];
+                    if (m.coefficients[j] < -bound || m.coefficients[j] > bound)
+                        throw Failure{"matrix_coefficient_range"};
+                }
+            }
+        }
         const auto padding = static_cast<unsigned>((16 - s.bits.position() % 16) % 16);
         if (s.read(padding)) throw Failure{"block_padding"};
         if (s.bits.remaining_bits() == 0) return std::nullopt;
@@ -209,6 +295,10 @@ Selection select(const TruehdPresentations& map, TruehdPresentation requested) {
     static constexpr SpeakerRole side_height[]{front_left, front_right, centre, lfe,
                                                 surround_left, surround_right, top_side_left, top_side_right};
     if (map.sample_rate != 48000) throw Failure{"requires_48khz"};
+    if (requested == TruehdPresentation::fourth) {
+        if (!map.masks[3]) throw Failure{"missing_fourth_presentation"};
+        return {3, map.masks[3], {}};
+    }
     const auto index = requested == TruehdPresentation::automatic
                            ? map.substreams - 1
                            : static_cast<unsigned>(requested);
@@ -245,8 +335,10 @@ Selection select(const TruehdPresentations& map, TruehdPresentation requested) {
 
 struct TruehdDecoder::State {
     TruehdProbe probe;
-    std::array<Substream, 3> streams{};
+    OamdDecoder metadata;
+    std::array<Substream, 4> streams{};
     Selection selected;
+    std::vector<OamdSlot> slots;
     bool terminated{};
     std::string_view error;
     std::uint64_t error_offset{};
@@ -256,8 +348,11 @@ struct TruehdDecoder::State {
         const auto& map = probe.presentations();
         const auto next = select(map, requested);
         const auto last = next.last();
+        const bool fourth = next.index == 3;
+        const auto channels = fourth ? map.fourth.size() : next.speakers.size();
         if (selected.mask) {
-            if (selected.index != next.index || !std::ranges::equal(selected.speakers, next.speakers))
+            if (selected.index != next.index || !std::ranges::equal(selected.speakers, next.speakers) ||
+                (fourth && slots != map.fourth))
                 throw Failure{"layout_changed"};
             // Only a continuous interval has a predecessor to check.
             const auto folded = check ^ (check >> 16);
@@ -271,7 +366,7 @@ struct TruehdDecoder::State {
             const auto& r = unit.restart[i];
             const auto end = r.last_channel + 1;
             if (r.error_protect || r.first_channel != covered || end <= covered ||
-                end > next.speakers.size() || r.last_matrix_channel != r.last_channel)
+                end > channels || r.last_matrix_channel != r.last_channel)
                 throw Failure{"unsupported_restart"};
             if (i == 0 && end != (map.mono ? 1U : 2U)) throw Failure{"inconsistent_layout"};
             if (i == 1 && (next.mask & 3) == map.masks[1]) {
@@ -280,6 +375,15 @@ struct TruehdDecoder::State {
                 const auto groups = map.six_channel_assignment;
                 const auto width = std::popcount(groups) + std::popcount(groups & 0x19U);
                 if (end != static_cast<unsigned>(width)) throw Failure{"inconsistent_layout"};
+            }
+            if (i == 2 && fourth && (next.mask & 7) == map.masks[2]) {
+                // Check the shared prefix before appending 31EC columns. In
+                // Tables 10/11 bits 0, 3..6, 9 and 10 describe pairs.
+                const auto groups = map.eight_channel_assignment;
+                const auto width = std::popcount(groups) + std::popcount(groups & 0x679U);
+                if (width > 8 || end != static_cast<unsigned>(width) ||
+                    (map.top_side_assignment && (groups > 31 || width <= 6)))
+                    throw Failure{"inconsistent_layout"};
             }
             std::array<bool, max_channels> assigned{};
             for (unsigned j = 0; j < end; ++j) {
@@ -291,7 +395,8 @@ struct TruehdDecoder::State {
             streams[i].restart = r;
             covered = end;
         }
-        if (covered != next.speakers.size()) throw Failure{"incomplete_presentation"};
+        if (covered != channels) throw Failure{"incomplete_presentation"};
+        if (fourth) slots = map.fourth;
         selected = next;
     }
 
@@ -307,10 +412,16 @@ struct TruehdDecoder::State {
             if (i != first && trim != tail) throw Failure{"inconsistent_tail"};
             tail = trim;
         }
+        if (selected.index == 3) {
+            auto parsed = read_truehd_metadata(probe.presentations(), unit, metadata);
+            if (!parsed.error.empty()) throw Failure{parsed.error};
+            result.oamd = std::move(parsed.oamd);
+        }
         terminated = tail.has_value();
         result.frames = 40 - tail.value_or(0);
         result.speakers = selected.speakers;
-        result.channels = static_cast<unsigned>(selected.speakers.size());
+        result.fourth_slots = slots;
+        result.channels = static_cast<unsigned>(slots.empty() ? selected.speakers.size() : slots.size());
         result.presentation = selected.index;
         result.substream_mask = selected.mask;
         result.output_sample = unit.output_sample;
@@ -319,7 +430,9 @@ struct TruehdDecoder::State {
             for (unsigned j = 0; j < result.channels; ++j) {
                 // lossless_check uses shifted matrix columns before ch_assign.
                 const auto sample = samples[i][j];
-                check ^= (static_cast<std::uint32_t>(sample) & 0xffffffU) << j;
+                // Byte folding repeats every eight columns. Reduce the shift
+                // before the 32-bit XOR to preserve high bits of columns 9..15.
+                check ^= (static_cast<std::uint32_t>(sample) & 0xffffffU) << (j % 8);
                 result.pcm[i * result.channels + assignment[j]] = sample;
             }
         }

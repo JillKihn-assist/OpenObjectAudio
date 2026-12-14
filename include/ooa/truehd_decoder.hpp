@@ -6,14 +6,16 @@
 
 #include <array>
 #include <memory>
+#include <optional>
+#include <vector>
 
 namespace ooa {
 
 // Nominal presentation indices. A declared copy can have fewer speakers.
-enum class TruehdPresentation { two_channel, six_channel, eight_channel, automatic };
+enum class TruehdPresentation { two_channel, six_channel, eight_channel, fourth, automatic };
 
 struct TruehdPcmResult {
-    static constexpr unsigned max_channels = 8;
+    static constexpr unsigned max_channels = 16;
     TruehdStatus status{};
     std::size_t consumed_bytes{};
     std::uint64_t byte_offset{};
@@ -23,12 +25,16 @@ struct TruehdPcmResult {
     unsigned presentation{}, substream_mask{};
     // Static storage, valid after reset and destruction. OOA places sides before rears.
     std::span<const SpeakerRole> speakers{};
+    // Presentation 3 has signals in declared slot order instead of a speaker layout.
+    std::vector<OamdSlot> fourth_slots{};
+    // New metadata on this AU only. An absent offset has no inferred timestamp.
+    std::optional<TruehdOamd> oamd{};
     // Signed 24-bit interleaved PCM at 48000 Hz. Read frames * channels on unit_ready.
     std::array<std::int32_t, 40 * max_channels> pcm{};
 };
 
-// Serial worker for the 0x31EA/0x31EB compatibility profile. Begin at a major sync.
-// Four-substream carriers require an explicit compatibility presentation.
+// Serial worker for aligned 48 kHz FBA. Begin at a major sync.
+// Four-substream carriers require an explicit presentation.
 // Resubmit the unconsumed suffix after each AU. A failure is sticky until reset.
 class TruehdDecoder {
   public:

@@ -100,7 +100,7 @@ void eight_channels() {
     CHECK(held.presentation == 2 && held.substream_mask == 7);
     CHECK(held.speakers.size() == 8 && held.speakers[4] == SpeakerRole::side_left);
     CHECK(held.speakers[6] == SpeakerRole::rear_left);
-    for (unsigned i = 0; i < held.pcm.size(); ++i)
+    for (unsigned i = 0; i < held.frames * held.channels; ++i)
         CHECK(held.pcm[i] == static_cast<int>(i % 8) + 1);
     const auto more = decoder.push(minor_unit);
     CHECK(more.output_sample == 65560 && more.pcm == held.pcm && more.byte_offset == seven.size());
@@ -120,6 +120,37 @@ void eight_channels() {
     const auto six = selected.push(seven);
     CHECK(six.channels == 6 && six.presentation == 1 && six.substream_mask == 3);
     CHECK(six.pcm[5] == 6 && six.pcm[6] == 1);
+}
+
+void fourth_signal_lifetime() {
+    // All four substreams, an Evolution envelope with an unaligned
+    // OAMD payload, LFE and 11 dynamic signals. Constant values 1..12.
+    constexpr auto first = hex("3063ffc8f8726fba0007804fb752100000008c7f43fc00000000000000011f9ebc00b1bd200e202120312046"
+                               "f1eafff0011000000008420000000003fe8a0480010120008040f54f"
+                               "f1eafff025500000000842000000000210620ab88a0480030120010048005012001804007bc3"
+                               "f1ebfff067700000000842000000000210620a30eb88a04800701200200466b9"
+                               "f1ecfff08bb00000000842000000000210620a30e4125174e8a048009012002804800b01200300401494"
+                               "9006000902e01c20417800200067");
+    constexpr auto following = hex("600efff060026004600660084000e91d4000e91d4000e91d4000e91d");
+    TruehdPcmResult held;
+    {
+        TruehdDecoder decoder(TruehdPresentation::fourth);
+        for (auto byte : first) held = decoder.push(Bytes(&byte, 1));
+        CHECK(held.status == TruehdStatus::unit_ready && held.frames == 40 && held.channels == 12);
+        const auto next = decoder.push(following);
+        CHECK(next.output_sample == 65560 && next.pcm == held.pcm && !next.oamd);
+        CHECK(next.fourth_slots == held.fourth_slots && decoder.finish().status == TruehdStatus::end);
+        decoder.reset();
+        CHECK(decoder.push(first).presentation == 3);
+    }
+    CHECK(held.speakers.empty() && held.fourth_slots.size() == 12);
+    CHECK(std::get<OamdBedSlot>(held.fourth_slots[0]).speaker == OamdSpeaker::lfe);
+    CHECK(std::get<OamdDynamicSlot>(held.fourth_slots[11]).ordinal == 10);
+    CHECK(held.oamd && held.oamd->config.sample_offset == 7);
+    CHECK(held.oamd->frame.program.slots == held.fourth_slots);
+    CHECK(held.oamd->frame.payload == std::vector<std::uint8_t>({0x17, 0x80}));
+    for (unsigned i = 0; i < held.channels * held.frames; ++i)
+        CHECK(held.pcm[i] == static_cast<int>(i % 12) + 1);
 }
 
 void failures() {
@@ -168,6 +199,7 @@ int main() try {
     chunked();
     selective_updates();
     eight_channels();
+    fourth_signal_lifetime();
     failures();
     return 0;
 } catch (const std::exception& error) {

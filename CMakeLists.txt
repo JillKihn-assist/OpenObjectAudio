@@ -90,6 +90,9 @@ if(BUILD_TESTING)
     add_test(NAME ooa.truehd_eight
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_eight.py"
                 $<TARGET_FILE:ooa_truehd_decode>)
+    add_test(NAME ooa.truehd_fourth
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_fourth.py"
+                $<TARGET_FILE:ooa_truehd_decode> $<TARGET_FILE:ooa_truehd_probe>)
 
     add_executable(ooa_emdf_tests tests/emdf_tests.cpp)
     target_link_libraries(ooa_emdf_tests PRIVATE ooa)

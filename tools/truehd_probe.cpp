@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/truehd_probe.hpp>
+#include "truehd_slots.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,18 +14,6 @@
 
 namespace {
 using namespace ooa;
-
-void label(const OamdSlot& slot) {
-    if (const auto* bed = std::get_if<OamdBedSlot>(&slot)) {
-        constexpr const char* names[]{"L", "R", "C", "LFE", "Ls", "Rs", "Lb", "Rb", "Tfl",
-                                      "Tfr", "Tsl", "Tsr", "Tbl", "Tbr", "Lw", "Rw", "LFE2"};
-        std::cout << names[static_cast<unsigned>(bed->speaker)];
-    } else if (const auto* isf = std::get_if<OamdIsfSlot>(&slot)) {
-        std::cout << "MULZ"[static_cast<unsigned>(isf->ring)] << isf->number;
-    } else {
-        std::cout << "Obj" << std::get<OamdDynamicSlot>(slot).ordinal + 1;
-    }
-}
 
 void report(const TruehdResult& result, const TruehdPresentations& map, unsigned dynamic) {
     const auto& unit = result.unit;
@@ -44,7 +33,7 @@ void report(const TruehdResult& result, const TruehdPresentations& map, unsigned
         std::cout << R"(],"dynamic_count":)" << dynamic << R"(,"fourth_slots":[)";
         for (unsigned i = 0; i < map.fourth.size(); ++i) {
             std::cout << (i ? ",\"" : "\"");
-            label(map.fourth[i]);
+            write_truehd_slot(map.fourth[i]);
             std::cout << '"';
         }
         std::cout << ']';
@@ -96,23 +85,25 @@ struct Anchor {
     std::uint64_t au, sample, offset;
 };
 
-std::string_view report_updates(const OamdObjects& objects, Anchor anchor,
-                                std::uint64_t units, unsigned samples_per_unit) {
-    // Validate the entire external timeline before emitting events. The coded
-    // ramp endpoint can extend beyond the last nominal sample of the file.
+std::string_view report_updates(const OamdObjects& objects, Anchor anchor, unsigned samples_per_unit,
+                                std::optional<std::uint64_t> units, std::uint64_t& last_target) {
+    // An external anchor is checked after EOF. In-band updates stream in AU
+    // order; retain only the latest target for the same range check at EOF.
     const auto available = std::numeric_limits<std::uint64_t>::max() - anchor.sample;
     if (anchor.offset > available) return "oamd_time_overflow";
     for (const auto& update : objects.updates) {
         if (update.start_sample + update.ramp_samples > available - anchor.offset)
             return "oamd_time_overflow";
-        if ((anchor.offset + update.start_sample) / samples_per_unit >= units - anchor.au)
+        if (units && (anchor.offset + update.start_sample) / samples_per_unit >= *units - anchor.au)
             return "oamd_update_out_of_range";
     }
     for (unsigned i = 0; i < objects.updates.size(); ++i) {
         const auto& update = objects.updates[i];
         const auto delay = anchor.offset + update.start_sample;
         const auto begin = anchor.sample + delay;
-        std::cout << R"({"type":"external_oamd_update","anchor_au":)" << anchor.au
+        last_target = std::max(last_target, anchor.au + delay / samples_per_unit);
+        std::cout << R"({"type":")" << (units ? "external_oamd_update" : "embedded_oamd_update")
+                  << R"(","anchor_au":)" << anchor.au
                   << R"(,"anchor_sample":)" << anchor.sample
                   << R"(,"sample_offset":)" << anchor.offset
                   << R"(,"oamd_sample_offset":)" << objects.sample_offset
@@ -134,17 +125,31 @@ std::string_view report_updates(const OamdObjects& objects, Anchor anchor,
     return {};
 }
 
+void report_metadata(const TruehdOamd& data, std::uint64_t au, std::uint64_t sample) {
+    std::cout << R"({"type":"embedded_oamd","au":)" << au
+              << R"(,"output_sample":)" << sample
+              << R"(,"payload_bytes":)" << data.frame.payload.size()
+              << R"(,"slot_count":)" << data.frame.program.slots.size()
+              << R"(,"key_id":)" << data.key_id
+              << R"(,"protection_codes":[)" << unsigned(data.primary_code) << ',' << unsigned(data.secondary_code)
+              << R"(],"protection_verified":false,"sample_offset":)";
+    if (data.config.sample_offset) std::cout << *data.config.sample_offset;
+    else std::cout << "null";
+    std::cout << "}\n";
+}
+
 constexpr auto usage =
     "ooa_truehd_probe [--units] [--require-fourth | --require-dynamic]\n"
-    "                 [--oamd payload.bin [--anchor-au N --sample-offset S]] input.thd\n"
+    "                 [--embedded-oamd | --oamd payload.bin [--anchor-au N --sample-offset S]] input.thd\n"
     "Inspect TrueHD FBA file headers as JSON Lines. No PCM decoding.\n"
     "--units includes minor syncs. --oamd compares declared slots against one raw OAMD payload.\n"
+    "--embedded-oamd requires a matching in-band Evolution v0 payload and reports explicit offsets.\n"
     "At 48 kHz, time external updates relative to AU N (zero-based, including minor syncs)\n"
     "plus S samples (nonnegative). The caller supplies both the payload and its timing.\n";
 } // namespace
 
 int main(int argc, char** argv) {
-    bool all_units = false, require_fourth = false, require_dynamic = false;
+    bool all_units = false, require_fourth = false, require_dynamic = false, embedded = false;
     const char* path = nullptr;
     const char* oamd = nullptr;
     std::optional<std::uint64_t> anchor_au, sample_offset;
@@ -155,6 +160,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--units") all_units = true;
+        else if (arg == "--embedded-oamd") embedded = true;
         else if (arg == "--require-fourth") require_fourth = true;
         else if (arg == "--require-dynamic") require_dynamic = true;
         else if (arg == "--oamd" && !oamd && i + 1 < argc) oamd = argv[++i];
@@ -172,7 +178,8 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (!path || anchor_au.has_value() != sample_offset.has_value() || (anchor_au && !oamd)) {
+    if (!path || (oamd && embedded) || anchor_au.has_value() != sample_offset.has_value() ||
+        (anchor_au && !oamd)) {
         std::cerr << usage;
         return 2;
     }
@@ -193,6 +200,9 @@ int main(int argc, char** argv) {
     }
 
     TruehdProbe probe;
+    OamdDecoder embedded_decoder;
+    std::vector<OamdSlot> embedded_slots;
+    std::uint64_t payloads{}, last_target{};
     std::uint64_t units{}, majors{}, last_major{}, prefix{};
     std::optional<Anchor> anchor;
     std::array<std::uint8_t, 16384> block;
@@ -227,17 +237,36 @@ int main(int argc, char** argv) {
                 ++majors;
                 const auto dynamic = std::count_if(map.fourth.begin(), map.fourth.end(),
                     [](const auto& slot) { return std::holds_alternative<OamdDynamicSlot>(slot); });
-                if ((oamd || require_fourth || require_dynamic) && !map.masks[3])
+                if ((oamd || embedded || require_fourth || require_dynamic) && !map.masks[3])
                     return fail("missing_fourth_presentation", result.byte_offset);
                 if (require_dynamic && !dynamic) return fail("no_dynamic_objects", result.byte_offset);
                 if (oamd && reference.program.slots != map.fourth)
                     return fail("oamd_slot_mismatch", result.byte_offset);
-                if (objects && map.sample_rate != 48000) return fail("unsupported_oamd_rate", result.byte_offset);
+                if ((objects || embedded) && map.sample_rate != 48000)
+                    return fail("unsupported_oamd_rate", result.byte_offset);
+                if (embedded) {
+                    if (embedded_slots.empty()) embedded_slots = map.fourth;
+                    else if (embedded_slots != map.fourth) return fail("layout_changed", result.byte_offset);
+                }
                 report(result, map, static_cast<unsigned>(dynamic));
             } else if (units - last_major >= 128) {
                 return fail("missing_major_sync", result.byte_offset);
             } else if (all_units) {
                 report(result, map, 0);
+            }
+            if (embedded) {
+                const auto parsed = read_truehd_metadata(map, result.unit, embedded_decoder);
+                if (!parsed.error.empty()) return fail(parsed.error, result.byte_offset);
+                if (!parsed.oamd) continue;
+                const auto& data = *parsed.oamd;
+                ++payloads;
+                report_metadata(data, units - 1, result.unit.output_sample);
+                if (!data.config.sample_offset) continue;
+                const auto* element = object_element(data.frame);
+                if (!element) continue;
+                const Anchor at{units - 1, result.unit.output_sample, *data.config.sample_offset};
+                const auto error = report_updates(*element, at, map.samples_per_unit, std::nullopt, last_target);
+                if (!error.empty()) return fail(error, result.byte_offset);
             }
         }
     }
@@ -248,15 +277,18 @@ int main(int argc, char** argv) {
     const auto end = probe.finish();
     if (end.status == TruehdStatus::error) return fail(end.error, prefix + end.byte_offset);
     const auto& map = probe.presentations();
+    if (embedded && !payloads) return fail("missing_embedded_oamd", prefix + end.byte_offset);
+    if (embedded && last_target >= units) return fail("oamd_update_out_of_range", prefix + end.byte_offset);
     if (objects) {
         if (!anchor) return fail("missing_anchor_au", prefix + end.byte_offset);
-        const auto error = report_updates(*objects, *anchor, units, map.samples_per_unit);
+        const auto error = report_updates(*objects, *anchor, map.samples_per_unit, units, last_target);
         if (!error.empty()) return fail(error, prefix + end.byte_offset);
     }
     std::cout << R"({"type":"summary","scope":"headers","sample_rate":)" << map.sample_rate
               << R"(,"bytes":)" << prefix + end.byte_offset
               << R"(,"access_units":)" << units << R"(,"major_syncs":)" << majors
-              << R"(,"nominal_samples":)" << units * map.samples_per_unit
-              << R"(,"oamd_slots_checked":)" << (oamd ? "true" : "false") << "}\n";
+              << R"(,"nominal_samples":)" << units * map.samples_per_unit;
+    if (embedded) std::cout << R"(,"embedded_oamd_payloads":)" << payloads;
+    std::cout << R"(,"oamd_slots_checked":)" << (oamd || embedded ? "true" : "false") << "}\n";
     return std::cout.flush() ? 0 : 2;
 }

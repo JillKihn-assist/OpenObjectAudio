@@ -77,4 +77,8 @@ struct EmdfParseResult {
 [[nodiscard]] EmdfParseResult parse_emdf(
     std::span<const std::uint8_t> bytes, std::size_t start_bit, std::size_t bit_count);
 
+// TrueHD Evolution v0 carries the body without the EMDF sync/size prefix.
+// The surrounding 12-bit byte count excludes the envelope and parity.
+[[nodiscard]] EmdfParseResult parse_truehd_evolution(std::span<const std::uint8_t> body);
+
 } // namespace ooa
