@@ -555,6 +555,22 @@ Windows 的结果相同，只有 5.1 的第 6 声道为 31.0 dB，读取器与�
 
 `test_000091.iamf` 以退出码 1 拒绝，原因为“mp4a needs audio_roll_distance -1, the codec config gives 0”，不写出文件。
 
+## TrueHD 适配器
+
+[TrueHD 适配器](formats/truehd.md)以 truehd 仓库固定提交中的三份 Atmos 编码器输出片段验证（[清单](../tests/corpus/truehd-fixtures.json)，测试时下载并核对 SHA-256）。期望值只取自三处：crate 测试对这些文件陈述的事实（AU 与样本数、presentation 的路数与标签、全床或 LFE 床的形态、由编码器源 WAV 计算的 PCM 摘要）；另一解码器（FFmpeg 6.1.1）对同一文件的输出；以及独立计算（码流自带的 `lossless_check`、OOA 自己的 OAMD 解析器、分块与随机访问对照连续解码）。适配器自身的输出不作为期望值。
+
+| 层次 | `ooa.truehd_decoder` 的检查 |
+| --- | --- |
+| 基础解码 | `fba_atmos_cbi` 的 presentation 0–3 在严格模式下解码，各 136 AU、5,440 样本、48 kHz，PCM 的 FNV-1a 64 摘要等于 crate 测试给出的源 WAV 摘要，5.1 与 9.1.6 的声道标签等于 crate 测试所列；实际 presentation、路数、连续时间线；两声道只在 decoder channel modifier 为 stereo 时建立 DirectSpeakers 床；presentation 4 被拒绝。两份对象素材的 presentation 0–2 的摘要等于 FFmpeg 6.1.1（`-f truehd -downmix stereo`、`5.1(side)`、`7.1`，s32le 取高 24 位，7.1 的 SL/SR 与 BL/BR 换成 crate 的 Ls/Rs 与 Lb/Rb 顺序）的输出，且不交付 OAMD |
+| 对象提取 | `fba_atmos_obj`（140 AU）与 `fba_atmos_dimtrim`（400 AU）的 presentation 3 在严格模式下解码（每个 restart 的 `lossless_check` 均须相符）；major sync 声明含对象；`fba_atmos_obj` 的床为单独的 LFE。每个 OAMD payload 由 OOA 解析，并与 crate 的解析逐项比较：对象数、动态对象数、床对象数、update block 数与 `sample_offset`、每个 block 的起点与渐变长度、每个对象每个 block 的活动状态、增益（dB，含负无穷）与粗位置码；动态对象的房间坐标在 x、y ∈ [0, 1]、z ∈ [−1, 1] 内 |
+| 时间 | 每个 update 的起点为所在 AU 起点加 `smploffst` 再加 OOA 解析的 `start_sample`，不早于所在 AU、不超出 offset 字段可达的 2047 样本；首个 update 在样本 0，其后每个 update 起于前一个渐变结束处 |
+| 绑定 | 每个 payload 都绑定为 `bound`：槽位数等于 PCM 路数，床与动态槽位覆盖全部声道；首个 payload 之前的帧为 `awaiting_metadata` |
+| 随机访问 | 从每个后续 major sync 起解码，剩余 AU 的 PCM 与连续解码逐样本相同，时间线相对恢复点；下一个 payload 之前为 `awaiting_metadata`，之后的活动状态、增益、位置与更新时间与连续解码相同；从 AU 内第 1 字节开始时在下一个 major sync 恢复，之后没有 major sync 时不输出 |
+| 分块 | 1、7、4096 字节分块与整体送入的 PCM 和元数据相同 |
+| 错误 | `fba_atmos_dimtrim` 去掉最后 1 字节在 `finish()` 返回 `truncated`，之前的 399 个完整 AU 照常交付；每隔 97 字节翻转一位的 572 个变体全部返回 `corrupt`（严格模式），没有崩溃；错误持续到 `reset()`，`reset()` 后完整解码，`finish()` 后 `push()` 返回 `finished`；4096 字节伪随机噪声不产生输出 |
+
+2026-12-14 本机（Ubuntu 24.04 x64，GCC 13.3，CMake 3.28.3，Rust 1.97 离线构建）：`-DOOA_TRUEHD=ON` 的 Release 构建 23 项 CTest 通过；按 `tools/build_sdk.py` 的 sanitize 方式（Debug，全部 C/C++ 目标加 ASan 与 UBSan）同样 23 项通过；不启用该选项的核心构建 22 项通过。测试打印的对象表（最后一个 payload 的槽位、活动状态、增益、坐标与每路 RMS、峰值）显示 `fba_atmos_obj` 的 16 路全部数字静音，`fba_atmos_dimtrim` 的 12 路约 −120 dBFS、峰值 16 LSB；素材没有说明编码器输入，这些电平只作记录，不作断言。[TrueHD 工作流](../.github/workflows/truehd-linux.yml)在 Linux x64 上以 Rust 1.88.0 运行 Release 与 sanitize 两个任务。
+
 ## ABI 1.3 三平台验证
 
 2026-12-05 的 GitHub Actions 验证对应提交 `3f436184ce2adc1d4f79b8fff5a20cc700065b8a`。完整 SDK 栏列出各任务的 CTest 结果。

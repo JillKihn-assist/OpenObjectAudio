@@ -10,6 +10,8 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 
 从 ABI 1.3 起，启用 IAMF/OAR 的 `libooa` 可接收原始 IAMF v2 描述符和时间单元，按 IAMF 允许的采样率解码 LPCM、Opus、FLAC 与 AAC-LC。宿主可选择 mix presentation，读取渲染前元素 PCM、信号身份及子块位置和增益，并经 OAR 生成立体声、5.1、7.1、5.1.4、7.1.4、9.1.6 或双耳 PCM。ABI 1.5 另提供解码前的描述符目录与普通或分片 MP4 中 IAMF 轨的样本表；C++ SDK 与完整配置的 `ooa` CLI 同样读取 MP4。输入边界和依赖见 [IAMF 与 OAR](docs/formats/iamf-oar.md)。
 
+实验性可选构建 `-DOOA_TRUEHD=ON`（默认关闭，需要 Rust）经固定的研究用 Rust crate truehd 0.9.0 解码 Dolby TrueHD 裸流，交付所选 presentation 的 PCM，以及 Atmos 对象 presentation 的各路对象 PCM、原生 OAMD 与槽位绑定和样本时间，尚无渲染与 C 接口。Dolby TrueHD 与 Dolby Atmos 是 Dolby Laboratories 的技术，本库不提供任何专利许可。范围与证据见 [TrueHD 对象音频](docs/formats/truehd.md)。
+
 ## 研发范围
 
 - 以 Dolby Digital Plus / JOC 为首个载体，保留基础音频、对象信号和定时元数据。
@@ -36,7 +38,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 - [C ABI 设计](docs/API_DESIGN.md)：完整目标契约及后续冻结条件。
 - [研发路线图](docs/ROADMAP.md)：阶段产物与发布门槛。
 - [格式生态与优先级](docs/ECOSYSTEM.md)：ADM/BW64、IAMF/OAR、耳机、HOA 与其他载体的实施顺序。
-- [解码器集成](docs/DECODER_INTEGRATION.md)、[E-AC-3 / JOC](docs/formats/eac3-joc.md)、[OAMD](docs/formats/oamd.md)、[原生绑定](docs/formats/joc-scene-binding.md)、[渲染](docs/rendering.md)、[相位模型](docs/algorithms/joc-phase.md)：技术合同、依赖与已核对的范围。
+- [解码器集成](docs/DECODER_INTEGRATION.md)、[E-AC-3 / JOC](docs/formats/eac3-joc.md)、[OAMD](docs/formats/oamd.md)、[原生绑定](docs/formats/joc-scene-binding.md)、[TrueHD 对象音频](docs/formats/truehd.md)、[渲染](docs/rendering.md)、[相位模型](docs/algorithms/joc-phase.md)：技术合同、依赖与已核对的范围。
 - [验证方案](docs/VALIDATION.md)：语料来源、行为测试与分阶段证据。
 
 ## 当前实现

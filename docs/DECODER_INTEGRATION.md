@@ -101,6 +101,12 @@ seek恢复点需要能够初始化当前profile的codec与对象历史。精确p
 
 decoder生产PCM和metadata的工作线程路径可以分配。首期renderer在工作线程执行；获得实时资格的后续实现采用提前准备的场景、几何和容量，公开方法的实时资格逐项声明。跨线程PCM队列、设备重启和效果链属于宿主职责。
 
+## TrueHD 适配器的依赖边界
+
+TrueHD（MLP FBA）的基础解码、Evolution 帧与 OAMD 解析采用固定的 Rust crate truehd 0.9.0（Apache-2.0，经它使用 oamd 0.1.3）。该 crate 是作者定位为研究用途的完整解析与解码实现，提供逐 presentation 的 PCM、声道标签、major sync 信息与 Evolution payload；OOA 不自写 TrueHD 解码。接入点是 [third_party/truehd/shim](../third_party/truehd/README.md) 中的私有 Rust shim：静态库、C ABI、只在 `-DOOA_TRUEHD=ON` 时由 Cargo 以 `--locked` 构建，依赖闭包的版本、SHA-256 与许可记在 `pinned.json`。crate 在不可信输入上的 panic 由 shim 捕获为依赖错误。
+
+职责划分：crate 负责同步、parity/CRC、子流与 restart 语法、矩阵与预测解码、`lossless_check` 与 presentation 解析；shim 负责按 crate 的 `StreamDecoder` 规则维护样本时间线与 epoch，并保留 payload 原始字节；OOA 负责 OAMD 的独立解析（与 E-AC-3/JOC 共用同一解析器）、槽位与 PCM 声道的绑定、状态与错误分类。OAMD 时间由所在 AU 起点、Evolution `smploffst` 与对象元素自身的偏移组成，与 crate 作者的 truehdd 工具导出 DAMF 时相同。seek 由宿主在 `reset()` 后从 major sync 送入；需要元数据在 seek 目标处可用时，从更早的 major sync 预解码。范围、证据与未覆盖项见 [TrueHD 对象音频](formats/truehd.md)。
+
 ## 发布前验证顺序
 
 1. 用固定FFmpeg构建验证EMDF实际承载/导出及bit范围；完成presentation选择、dependent substream、基础PCM、原生声道映射、dialnorm/DRC、截断损坏和reset配置保存；保留独立基础decoder对照。
