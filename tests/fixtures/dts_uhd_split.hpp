@@ -60,8 +60,12 @@ inline Bytes split_frame(Split cfg = {}, bool stereo = false) {
         for (unsigned ch = 0; ch < 2; ++ch) {
             const auto mask = (1U << cfg.low[ch]) - 1;
             for (unsigned i = base; i < base + 256; ++i) {
-                const auto low = static_cast<unsigned>(split_sample(ch, i, cfg.precision)) & mask;
-                lsb.put(width_low(ch), low >> cfg.discarded[ch]);
+                // Truncation toward zero can carry out of the remaining
+                // low word (e.g. −1 with two discarded bits becomes 0).
+                const int source = split_sample(ch, i, cfg.precision);
+                const auto low = static_cast<unsigned>(source) & mask;
+                const auto bias = source < 0 ? (1U << cfg.discarded[ch]) - 1 : 0;
+                lsb.put(width_low(ch), (low + bias) >> cfg.discarded[ch]);
             }
         }
         if (cfg.band_crc) msb.crc();

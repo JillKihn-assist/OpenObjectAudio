@@ -81,7 +81,7 @@ void split_planes() {
             for (unsigned i = 0; i < 512; ++i) {
                 const int source = dts_uhd_fixture::split_sample(ch, i, cfg.precision);
                 const int quantum = 1 << cfg.discarded[ch];
-                CHECK(signal.pcm[i] == static_cast<float>(source & -quantum) / full_scale);
+                CHECK(signal.pcm[i] == static_cast<float>(source / quantum * quantum) / full_scale);
 #ifdef OOA_TEST_DCA
                 CHECK(signal.pcm[i] == reference.pcm[2 * i + ch]);
 #endif
