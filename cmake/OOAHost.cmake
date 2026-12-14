@@ -81,8 +81,8 @@ add_executable(ooa_truehd_seek tools/truehd_seek.cpp)
 target_compile_features(ooa_truehd_seek PRIVATE cxx_std_20)
 set_target_properties(ooa_truehd_seek PROPERTIES CXX_EXTENSIONS OFF)
 target_link_libraries(ooa_truehd_seek PRIVATE ooa_shared)
-if(TARGET ooa_truehd_container)
-    target_link_libraries(ooa_truehd_seek PRIVATE ooa_truehd_container)
+if(TARGET ooa_timed_audio)
+    target_link_libraries(ooa_truehd_seek PRIVATE ooa_timed_audio)
 endif()
 
 if(BUILD_TESTING)
@@ -104,7 +104,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME ooa.truehd_seek COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/truehd_seek.py" $<TARGET_FILE:ooa_truehd_seek> ${ooa_truehd_reference})
-    if(TARGET ooa_truehd_container AND TARGET ooa_truehd_render)
+    if(TARGET ooa_timed_audio AND TARGET ooa_truehd_render)
         add_test(NAME ooa.truehd_seek_container COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/truehd_seek_container.py" $<TARGET_FILE:ooa_truehd_seek> ${ooa_truehd_reference} ${ooa_truehd_ear_test})
     endif()
@@ -336,9 +336,9 @@ if(OOA_CLI_BOOST_PREFIX)
         message(FATAL_ERROR "The CLI requires KISS FFT and a FFmpeg prefix built with --with-file-io")
     endif()
     include("${PROJECT_SOURCE_DIR}/cmake/OOACliBoost.cmake")
-    add_executable(ooa_cli src/cli/main.cpp src/cli/dts.cpp src/cli/adm.cpp src/cli/truehd.cpp src/cli/metadata.cpp)
+    add_executable(ooa_cli src/cli/main.cpp src/cli/dts.cpp src/cli/dts_hd_input.cpp src/cli/adm.cpp src/cli/truehd.cpp src/cli/metadata.cpp)
     target_compile_features(ooa_cli PRIVATE cxx_std_20)
-    target_link_libraries(ooa_cli PRIVATE ooa_shared ooa_truehd_container ooa_container_io ooa_cli_boost ${CMAKE_DL_LIBS})
+    target_link_libraries(ooa_cli PRIVATE ooa_shared ooa_timed_audio ooa_container_io ooa_cli_boost ${CMAKE_DL_LIBS})
     if(TARGET ooa_dts)
         target_sources(ooa_cli PRIVATE src/cli/dts_seek.cpp)
         target_link_libraries(ooa_cli PRIVATE ooa_dts)
@@ -394,6 +394,12 @@ if(OOA_CLI_BOOST_PREFIX)
             add_test(NAME ooa.dts_mp4_cli COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/dts_mp4_cli.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture>)
         endif()
+        if(TARGET ooa_dts_decoder)
+            foreach(suite IN ITEMS dts_hd_container_cli dts_hd_mp4_cli)
+                add_test(NAME ooa.${suite} COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/${suite}.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture>)
+            endforeach()
+        endif()
         add_test(NAME ooa.dts_cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/dts_cli.py"
             --cli "$<TARGET_FILE:ooa_cli>" --fixture "$<TARGET_FILE:ooa_dts_host_fixture>")
         add_test(NAME ooa.cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cli_tests.py"
@@ -424,7 +430,8 @@ endif()
 install(TARGETS ooa_shared EXPORT OpenObjectAudioTargets
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}" RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-install(FILES include/ooa/ooa.h include/ooa/truehd_seek.hpp include/ooa/dts_uhd_seek.hpp DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa")
+install(FILES include/ooa/ooa.h include/ooa/truehd_seek.hpp include/ooa/dts_seek.hpp
+    include/ooa/dts_uhd_seek.hpp DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa")
 install(DIRECTORY python/ooa DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/python"
     FILES_MATCHING PATTERN "*.py")
 # The C host examples and their CMake project, built against the installed SDK.

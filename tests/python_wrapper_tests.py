@@ -506,6 +506,8 @@ class DtsReaderTests(unittest.TestCase):
             if cls.library.can_decode_dts_hd_expanded_sources():
                 cls.hd_lcr = (Path(directory) / "d0-lcr.dts").read_bytes()
                 cls.hd_mixed = (Path(directory) / "d4-mixed.dts").read_bytes()
+                if cls.library.abi >= (1, 16):
+                    cls.hd_history = (Path(directory) / "d4-history.dts").read_bytes()
             if cls.features["dts_uhd_objects"]:
                 cls.objects = (Path(directory) / "objects.dtsuhd").read_bytes()
                 cls.smooth = (Path(directory) / "smooth.dtsuhd").read_bytes()
@@ -818,6 +820,29 @@ class DtsReaderTests(unittest.TestCase):
                 next(old.decode([self.hd_lcr]))
             self.assertEqual(failure.exception.status_name, "unsupported")
 
+    def test_hd_history_flags_and_preroll(self):
+        if self.library.abi < (1, 16) or not self.library.can_decode_dts_hd_expanded_sources():
+            self.skipTest("requires ABI 1.16 DTS-HD expanded sources")
+
+        def collect(reader, chunks):
+            frames = []
+            for frame in reader.decode(chunks):
+                with frame:
+                    frames.append((frame.info().source_byte_offset, frame.dts_info(), frame.copy()))
+            return frames
+
+        with self.library.dts_reader(presentation="hd_objects_v1") as reader:
+            reference = collect(reader, [self.hd_history])
+        self.assertEqual(len(reference), 8)
+        self.assertEqual([(m.hd_static_fields, m.hd_core_residual) for _, m, _ in reference[:3]],
+                         [(True, False), (False, False), (True, True)])
+        units = [self.hd_history[offset:offset + m.access_unit_bytes] for offset, m, _ in reference]
+        with self.library.dts_reader(presentation="hd_objects_v1", input_mode="access_unit",
+                                     start_sample=1024, source_byte_offset=reference[2][0]) as reader:
+            for unit in units[:2]:
+                reader.preroll(unit)
+            self.assertEqual(collect(reader, units[2:]), reference[2:])
+
     def test_hd_mode1_preroll_and_presentation(self):
         if not self.library.can_decode_dts_mode1():
             self.skipTest("requires DTS-HD mode 1")
@@ -837,12 +862,17 @@ class DtsReaderTests(unittest.TestCase):
             with first, second:
                 full = first.dts_info()
                 self.assertEqual(full.profile, meta.profile)
-                # Limit writes to the 1.13 and 1.14 prefixes, leaving stale values after each.
-                for field, fold in ((ooa.dts.Info.hd_fold, None), (ooa.dts.Info.hd_declarations, full.hd_fold)):
-                    prefix = ooa.dts.Info(struct_size=field.offset, hd_fold=2, hd_declarations=5, hd_position_mask=18)
+                self.assertEqual((full.hd_static_fields, full.hd_core_residual),
+                                 (True, False) if self.library.abi >= (1, 16) else (None, None))
+                # Limit writes to older prefixes, leaving stale values after each.
+                v15 = replace(full, hd_static_fields=None, hd_core_residual=None)
+                v14 = replace(v15, hd_declarations=None, hd_position_ids=None)
+                for field, expected in ((ooa.dts.Info.hd_au_flags, v15), (ooa.dts.Info.hd_declarations, v14),
+                                        (ooa.dts.Info.hd_fold, replace(v14, hd_fold=None))):
+                    prefix = ooa.dts.Info(struct_size=field.offset, hd_fold=2, hd_declarations=5,
+                                          hd_position_mask=18, hd_au_flags=3)
                     with patch.object(ooa.dts, "sized", return_value=prefix):
-                        self.assertEqual(first.dts_info(), replace(full, hd_fold=fold, hd_declarations=None,
-                                                                   hd_position_ids=None))
+                        self.assertEqual(first.dts_info(), expected)
                 reader.reset(epoch=0, start_sample=512, source_byte_offset=split)
                 reader.preroll(raw[:split])
                 target, = reader.decode([raw[split:]])

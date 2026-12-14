@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.15。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.16。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -103,6 +103,25 @@ ABI 1.12 的 `dts_preroll(reader, bytes, byte_count)` 为 `OOA_DTS_AUTO` 和 `OO
 3. 从目标 AU 调用 `dts_push`，首个输出的 AU 序号和帧序号均从 0 开始。首次 `dts_push` 或 `dts_finish` 结束预卷阶段。已经提交部分前缀时再预卷会返回 `OOA_INVALID_STATE`，原输入仍可继续。
 
 损坏的预卷数据通过 `dts_diagnostic` 报告阶段和 epoch。前置 AU 位于正式时间轴之前，诊断中的字节、AU 和样本位置均标为未知。读取器需重置才能接收后续输入。DTS-UHD 点对象的预卷调用返回 `OOA_UNSUPPORTED`，该路径使用[检查点](#dts-uhd-随机访问)。
+
+### DTS-HD 对象的预卷起点
+
+ABI 1.16 在 `ooa_dts_info.hd_au_flags` 中逐帧报告两项信息。宿主在连续解码时记录各 AU 的位置和标志。读取前确认 `written_size >= offsetof(ooa_dts_info, hd_au_flags) + sizeof(uint32_t)`。两位可以同时置位，仅用于这个输出字段。声道呈现和 DTS-UHD 将该字段置零。
+
+| 标志 | 当前 AU 的含义 | 对预卷的影响 |
+|---|---|---|
+| `OOA_DTS_HD_STATIC_FIELDS`（位 0） | 扩展子流 ExSS 携带静态映射 | 可从此处读取映射。缺少该位的 AU 继承前面的映射 |
+| `OOA_DTS_HD_CORE_RESIDUAL`（位 1） | 主 XLL 至少有一路相对 Core 编码差值 | 还原连续 PCM 可能依赖此前全部 AU 的 Core 解码历史 |
+
+跳转或区间导出时，从能恢复静态映射和各对象折叠增益历史的 AU 开始预卷。静态映射只给出声道配置。目标区间涉及 Core 差值、历史覆盖范围尚未验证或旧库缺少该字段时，从流首按解码顺序预卷。到达目标 AU 后改用 `dts_push`，再按样本范围裁剪。Core/HD 读取器的 `dts_clone` 返回 `OOA_UNSUPPORTED`。
+
+### DTS-HD 对象的 C++20 索引
+
+安装的 [`ooa/dts_seek.hpp`](../include/ooa/dts_seek.hpp) 提供 `ooa::DtsHdSeekIndex`。在工作线程中使用 ABI 1.16，通过 `OOA_CAP_DTS_DECODE` 确认所需的 HD 对象呈现。另用 `OOA_SCENE_CLONEABLE` 查询目标的 `OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。构造函数接收场景渲染配置、HD 读取配置、检查点间隔和数量上限。读取配置使用 `OOA_ACCESS_UNIT`，采样率为 48 kHz，epoch 由渲染配置指定。按解码顺序调用 `append(offset, au)`，结束时调用 `finish()`。
+
+`read(start, count, epoch, read_at, visit)` 使用相对首个 AU 的样本序号。容器编辑由宿主处理。传给 `read_at` 的偏移沿用 `append` 的值，允许离散的文件位置。它与读取配置的连续字节起点分开。回调恰好填写一个完整 AU。输出回调与下文的 UHD 索引一致。
+
+返回值中的 `preroll_frames` 从渲染检查点计到目标样本。`decoder_preroll_frames` 只统计检查点前为恢复解码状态提交的 PCM 帧数，包含冷启动逆折叠超出范围后从头重放的开销。`bytes_read` 统计全部已读编码字节。涉及 Core 差值时，解码重放开销可随流长度增长。
 
 ### DTS-UHD 对象选择
 
@@ -309,7 +328,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.14 增加 DTS-HD Objects v1 呈现值和查询标志，在 `ooa_dts_info` 尾部追加 `hd_fold`，继续沿用 1.12 函数表。ABI 1.15 增加 DTS-HD 扩展对象源的查询与配置标志，在 `ooa_dts_info` 尾部追加 `hd_declarations` 和 `hd_position_mask`。ABI 1.1 至 1.14 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.14 增加 DTS-HD Objects v1 呈现值和查询标志，在 `ooa_dts_info` 尾部追加 `hd_fold`，继续沿用 1.12 函数表。ABI 1.15 增加 DTS-HD 扩展对象源的查询与配置标志，在 `ooa_dts_info` 尾部追加 `hd_declarations` 和 `hd_position_mask`。ABI 1.16 在 `ooa_dts_info` 尾部追加 `hd_au_flags`，沿用 1.12 函数表。ABI 1.1 至 1.15 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 

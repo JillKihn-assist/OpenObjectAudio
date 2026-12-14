@@ -321,14 +321,12 @@ class DtsCliTests(unittest.TestCase):
 
     def test_hd_option_scope(self):
         path = self.work / "d3.dts"
-        ranges = self.work / "ranges.txt"
-        ranges.write_text("0 512\n", encoding="ascii")
         self.invoke("inspect", path, "--dts-hd-objects", "--dts-hd-mode1", code=2)
         for option in ("--dts-hd-mode1", "--dts-hd-objects"):
             for command in (("tracks", path), ("programmes", path), ("capabilities",),
                             ("decode", path, "--scene", "-o", self.wav)):
                 self.invoke(*command, option, code=2)
-            for conflict in (("--dts-uhd",), ("--dts-object", "0"), ("--ranges", ranges),
+            for conflict in (("--dts-uhd",), ("--dts-object", "0"),
                              ("--interval", "512"), ("--max-checkpoints", "2"), ("--stream", "1"),
                              ("--programme", "0"), ("--presentation", "0"), ("--segment", "0"),
                              ("--complementary", "AO_1001"), ("--base",), ("--assume-au-offset",),
@@ -346,7 +344,9 @@ class DtsCliTests(unittest.TestCase):
         if self.caps["dts_hd_objects_v1"]:
             options.append("--dts-hd-objects")
         for option in options:
-            for path in (self.objects, movie, self.work / "core.dts", self.work / "fixed.dts"):
+            rejected = self.invoke("inspect", movie, option, code=1)
+            self.assertFalse(rejected.stdout)
+            for path in (self.objects, self.work / "core.dts", self.work / "fixed.dts"):
                 with self.subTest(option=option, source=path):
                     result = self.invoke("inspect", path, option, code=1)
                     self.assertFalse(result.stdout)

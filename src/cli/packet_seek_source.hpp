@@ -11,14 +11,16 @@
 #include <stdexcept>
 #include <vector>
 
+namespace cli {
+
 // Owns the file cursor during both indexing and replay. Keep one mapping
 // per physical discontinuity, irrespective of AU and packet boundaries.
-class TruehdSeekSource {
+class PacketSeekSource {
 public:
-    TruehdSeekSource(std::ifstream& input, bool matroska) : input_(input), matroska_(matroska) {}
+    PacketSeekSource(std::ifstream& input, bool matroska) : input_(input), matroska_(matroska) {}
 
     void add(std::int64_t position, std::span<const std::uint8_t> packet) {
-        if (position < 0) throw std::runtime_error("missing TrueHD packet position");
+        if (position < 0) throw std::runtime_error("missing audio packet position");
         auto physical = static_cast<std::uint64_t>(position);
         if (matroska_) {
             // All packets of a Block share the position of its TrackNumber.
@@ -44,7 +46,7 @@ public:
 
     void read_at(std::uint64_t offset, std::span<std::uint8_t> destination) {
         if (offset > size_ || destination.size() > size_ - offset)
-            throw std::runtime_error("read outside indexed TrueHD stream");
+            throw std::runtime_error("read outside indexed audio stream");
         if (destination.empty()) return;
         auto window = std::prev(std::ranges::upper_bound(windows_, offset, {}, &Window::logical));
         while (!destination.empty()) {
@@ -60,7 +62,7 @@ public:
                 const auto count = static_cast<std::size_t>(
                     std::min<std::uint64_t>(end - offset, destination.size()));
                 if (!read(destination.first(count)))
-                    throw std::runtime_error("truncated TrueHD container payload");
+                    throw std::runtime_error("truncated audio container payload");
                 destination = destination.subspan(count);
                 offset += count;
             }
@@ -88,7 +90,7 @@ private:
         if (position > cursor_ && position - cursor_ < 4096)
             input_.ignore(static_cast<std::streamsize>(position - cursor_));
         else input_.seekg(static_cast<std::streamoff>(position));
-        if (!input_) throw std::runtime_error("TrueHD container seek failed");
+        if (!input_) throw std::runtime_error("audio container seek failed");
         cursor_ = position;
     }
 
@@ -134,8 +136,10 @@ private:
         while (!packet.empty()) {
             const auto count = std::min(sizeof buffer, packet.size());
             if (!read({buffer, count}) || std::memcmp(buffer, packet.data(), count))
-                throw std::runtime_error("TrueHD seek requires unmodified Matroska frame bytes");
+                throw std::runtime_error("random access requires unmodified Matroska frame bytes");
             packet = packet.subspan(count);
         }
     }
 };
+
+} // namespace cli

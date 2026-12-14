@@ -3,7 +3,7 @@
 #include "../src/cli/native_options.hpp"
 #ifdef OOA_TRUEHD_CONTAINERS
 #include "../src/cli/truehd_container.hpp"
-#include "truehd_seek_source.hpp"
+#include "../src/cli/packet_seek_source.hpp"
 #endif
 
 #include <bit>
@@ -105,7 +105,7 @@ class Track {
     std::optional<std::int64_t> pts_;
     std::pair<int, int> time_base_{};
 #ifdef OOA_TRUEHD_CONTAINERS
-    std::optional<TruehdSeekSource> packets_;
+    std::optional<cli::PacketSeekSource> packets_;
 
     void map_packets(TruehdContainer& demux) {
         packets_.emplace(input_, demux.matroska());

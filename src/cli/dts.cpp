@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "dts.hpp"
-#include <ooa/dts_uhd_seek.hpp>
+#include <ooa/dts_seek.hpp>
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -128,12 +128,22 @@ std::vector<Window> dts_windows(const DtsTrack &track, uint32_t movie_clock) {
     return windows;
 }
 
-json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_t sample_rate) {
+json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_t sample_rate,
+                       const DtsHdInput *hd) {
     json::object row{{"type", "input"}, {"codec", options.hd ? options.hd->codec : "dts_uhd"},
                      {"stream", track ? track->index : 0},
                      {"byte_coordinates", "file"}, {"sample_rate", sample_rate},
                      {"time_base", json::array{1, track ? track->timescale : sample_rate}},
                      {"export_extent", track && !track->edits.empty() ? "movie_edits" : "decoded_samples"}};
+    if (hd) {
+        const auto &media = hd->container();
+        const auto [num, den] = media.time_base();
+        row["stream"] = media.stream_index();
+        row["format"] = media.matroska() ? "matroska" : "mov";
+        row["byte_coordinates"] = media.matroska() ? "elementary" : "file";
+        row["time_base"] = json::array{num, den};
+        row["export_extent"] = "container_packet_intersections";
+    }
     if (!options.ranges_file.empty()) row["export_extent"] = "ranges";
     if (!options.object_ids.empty()) row["dts_object_ids"] = json::value_from(options.object_ids);
     if (track) {
@@ -195,6 +205,10 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
             case OOA_DTS_FOLD_MIXED: row["hd_fold"] = "mixed"; break;
             }
         }
+        if (dts.written_size >= offsetof(ooa_dts_info, hd_au_flags) + sizeof(dts.hd_au_flags)) {
+            row["hd_static_fields"] = bool(dts.hd_au_flags & OOA_DTS_HD_STATIC_FIELDS);
+            row["hd_core_residual"] = bool(dts.hd_au_flags & OOA_DTS_HD_CORE_RESIDUAL);
+        }
         if (dts.written_size >= offsetof(ooa_dts_info, hd_position_mask) + sizeof(dts.hd_position_mask)) {
             row["hd_declarations"] = dts.hd_declarations;
             row["hd_position_ids"] = object_ids({&dts.hd_position_mask, 1});
@@ -229,11 +243,7 @@ void check_dts_sample(const DtsTrack &track, size_t packet, uint32_t rate, uint3
                                  std::to_string(track.samples[packet].offset));
 }
 
-void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, const DtsTrack *track,
-                    const DtsOptions &options,
-                    const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("cannot open DTS input: " + path.string());
+ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &options) {
     auto config = sized<ooa_dts_config>();
     if (options.hd) {
         config.presentation = options.hd->presentation;
@@ -242,8 +252,19 @@ void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch,
     } else {
         config = ooa::dts_uhd_config(options.object_ids);
     }
+    return config;
+}
+
+void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, const DtsTrack *track,
+                    const DtsOptions &options,
+                    const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume,
+                    DtsHdInput *hd) {
+    std::ifstream file;
+    if (!hd) file.open(path, std::ios::binary);
+    if (!hd && !file) throw std::runtime_error("cannot open DTS input: " + path.string());
+    auto config = dts_reader_config(api, options);
     config.epoch = epoch;
-    if (!track) config.input_mode = OOA_BYTE_STREAM;
+    if (!track && !hd) config.input_mode = OOA_BYTE_STREAM;
     ooa_dts_reader *handle{};
     require(api.dts_create(&config, &handle), "dts_create");
     std::unique_ptr<ooa_dts_reader, decltype(api.dts_destroy)> reader(handle, api.dts_destroy);
@@ -253,7 +274,9 @@ void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch,
     std::span<const uint8_t> remaining;
     for (;;) {
         const auto *sample = track && packet < track->samples.size() ? &track->samples[packet] : nullptr;
-        if (sample) {
+        if (hd) {
+            remaining = hd->next();
+        } else if (sample) {
             remaining = read_dts_sample(file, *track, packet, buffer);
         } else if (!track && remaining.empty() && !file.eof()) {
             file.read(reinterpret_cast<char *>(buffer.data()), buffer.size());
@@ -266,12 +289,16 @@ void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch,
         const auto status = finish ? api.dts_finish(handle, &raw)
                                    : api.dts_push(handle, remaining.data(), static_cast<uint32_t>(remaining.size()),
                                                   &used, &raw);
-        if (status == OOA_END) return;
+        if (status == OOA_END) {
+            if (!consume) throw std::runtime_error("DTS track has no audio frames");
+            return;
+        }
         if (status != OOA_OK && status != OOA_NEED_INPUT) {
             auto d = sized<ooa_diagnostic>();
             if (api.dts_diagnostic(handle, &d) == OOA_OK) {
-                if (sample && d.byte_known)
-                    d.source_byte_offset = sample->offset + (d.source_byte_offset - elementary);
+                if (d.byte_known && !finish && (sample || hd))
+                    d.source_byte_offset = (sample ? sample->offset : hd->source_offset()) +
+                                           (d.source_byte_offset - elementary);
                 if (!consume && d.message) throw std::runtime_error(d.message);
                 auto row = diagnostic(d);
                 row["operation"] = finish ? "dts_finish" : "dts_push";
@@ -287,11 +314,20 @@ void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch,
         if (sample) {
             check_dts_sample(*track, packet, info.sample_rate, info.sample_count, info.signal_count);
             info.source_byte_offset = sample->offset;
-            elementary += used;
             ++packet;
         }
+        if (hd) info.source_byte_offset = hd->source_offset();
+        elementary += used;
         if (!consume) return;
         auto row = scene_frame(api, frame.get(), info);
+        if (hd) {
+            const auto &media = hd->container();
+            row["packet"] = hd->packet_count() - 1;
+            row["packet_position"] = media.packet_position();
+            row["packet_offset"] = hd->packet_offset();
+            row["packet_pts"] = media.packet_pts() == AV_NOPTS_VALUE ? json::value(nullptr)
+                                                                     : json::value(media.packet_pts());
+        }
         if (sample) {
             row["decode_time"] = sample->decode_time;
             row["sync"] = sample->sync;

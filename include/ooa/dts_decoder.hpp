@@ -45,6 +45,7 @@ struct DtsPcmResult {
     std::vector<float> pcm{}; // Interleaved in speaker order, unity full scale, no clipping.
     DtsHdFold hd_fold{};
     unsigned hd_declarations{}, hd_position_mask{};
+    bool hd_static_fields{}, hd_core_residual{};
     std::vector<DtsPoint> objects{}; // Separate mono planes, one position per AU.
     DtsDecodeFailure failure{};
     std::size_t error_offset{}; // Relative to this AU.

@@ -109,8 +109,12 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `hd_fold` | DTS-HD 对象折叠方式。显式系数为 `"explicit"`，按位置估算为 `"position"`，前方三分量为 `"components"`，显式与位置估算并存为 `"mixed"`。纯声道床、UHD 和 ABI 1.14 之前的库返回 `None` |
 | `hd_declarations` | 本 AU 的 DTS-HD 对象声明数，按码流头部计数。一个声明可以对应多个点 |
 | `hd_position_ids` | 按位置估算折叠系数的点索引，按升序排列。空元组 `()` 表示本帧所有点均使用其他折叠方式 |
+| `hd_static_fields` | `True` 表示本 AU 携带 ExSS 静态映射，`False` 表示沿用此前的映射 |
+| `hd_core_residual` | `True` 表示主 XLL 至少一个声道编码了相对于 Core 的残差，`False` 表示所有主 XLL 声道均独立于 Core 编码 |
 
-`available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。纯声道床和 ABI 1.11 之前的库在这两个字段上均给出 `None`。`hd_declarations` 与 `hd_position_ids` 从 ABI 1.15 起用于两种 DTS-HD 对象呈现。旧库、纯声道床和 UHD 均返回 `None`。
+`available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。纯声道床和 ABI 1.11 之前的库在这两个字段上均给出 `None`。
+
+两种 DTS-HD 对象呈现从 ABI 1.15 起提供 `hd_declarations` 与 `hd_position_ids`，从 ABI 1.16 起提供 `hd_static_fields` 与 `hd_core_residual`。纯声道床、UHD 或旧版结构中缺失的字段返回 `None`。
 
 ### DTS-HD 实验性对象场景
 
@@ -169,6 +173,8 @@ with library.dts_reader(presentation="uhd_objects") as reader:
 ### DTS 声道预卷
 
 需要先前解码历史的 DTS 声道流可在创建或 `reset()` 后调用 `reader.preroll(access_unit)`。例如，带多组 Core 残差的 DTS:X 固定高度帧在冷启动时可能返回 `unsupported`。调用方可从更早的解码起点开始，按码流顺序逐个提交目标之前的 AU，让解码器建立历史。
+
+DTS-HD 对象帧的 `hd_static_fields` 只描述本 AU 是否提供静态映射。即使该字段为 `True`，解码仍可能依赖先前的 Core 采样和对象逆折叠增益。为复现连续解码的 PCM，含 Core 残差的序列可能需要从流起点预卷。
 
 `"auto"`、`"compatibility_bed"`、`"hd_mode1_v1"` 和 `"hd_objects_v1"` 均可预卷。两种输入模式下，每次预卷都需要一个完整 AU，接受 `bytes`、`bytearray` 或连续的 `memoryview`。调用成功返回 `None`，随后可以复用输入缓冲区。首次常规输入从 AU 0 开始，使用创建或重置时指定的 `epoch`、`start_sample` 和 `source_byte_offset`。
 
@@ -319,5 +325,7 @@ ABI 1.6 的原生双耳测试以同一份 `c_api_room.ec3` 为输入，将 `ooa-
 使用 `--dts-fixture /path/to/ooa_dts_host_fixture` 时，安装消费测试按能力分别读取自写 DTS Core、DTS:X 与 DTS-UHD 样本。声道床测试核对分块与逐 AU 读取、逐帧来源、四路高度与兼容床的已知 PCM、兼容降级、帧所有权、截断诊断和重置。预卷测试逐样本比较连续解码与预卷后的 Core、固定高度和兼容床 PCM，并核对首帧时钟与错误位置。
 
 Mode 1 测试使用自写的 D3、D1 和 D0 两帧码流，分别核对 4、2、1 个点对象的信号绑定、逐样本 PCM、首个对象的方向变化和场景重建。启用通用场景渲染时，另比较原生帧和 Python 副本的 7.1.4 输出。ABI 1.14 测试还核对 5.1 D0 和 7.1.4 Mode 0 D1 的声道床、逐帧折叠方式、对象波形和位置。ABI 1.15 测试核对 D0 三分量和 D4 五点的声明数、位置估算索引、逐点 PCM 与方向，并验证 ABI 1.13、1.14 的信息结构前缀和 1.14 的读取范围。
+
+ABI 1.16 测试用八帧 D4 码流检查静态映射的继承和 Core 残差标志，比较连续读取与预卷前两帧后得到的六帧字节偏移、元数据、场景和各路 PCM，并检查 ABI 1.15 的信息结构前缀。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

@@ -375,7 +375,11 @@ static void selection(const char* dir, uint8_t* data) {
 #endif
 #if OOA_ABI_MINOR >= 15
         if (api.abi_minor >= 15)
-            CHECK(info.written_size == sizeof(info) && !info.hd_declarations && !info.hd_position_mask);
+            CHECK(info.written_size >= offsetof(ooa_dts_info, hd_position_mask) + sizeof(info.hd_position_mask) &&
+                  !info.hd_declarations && !info.hd_position_mask);
+#endif
+#if OOA_ABI_MINOR >= 16
+        if (api.abi_minor >= 16) CHECK(info.written_size == sizeof(info) && !info.hd_au_flags);
 #endif
         for (unsigned i = 0; i < 8; ++i) {
             CHECK(info.available_ids[i] == (i == 7 ? parents : i == 0 ? members : 0));

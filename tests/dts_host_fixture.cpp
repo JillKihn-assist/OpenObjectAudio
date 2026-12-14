@@ -79,6 +79,22 @@ int main(int argc, char** argv) {
     write("coefficients.dtsuhd", sweep, 1);
     write("d0-lcr.dts", mode1::stream(3, mode1::Mapping::components), 1);
     write("d4-mixed.dts", mode1::stream(5, mode1::Mapping::mixed), 1);
+    Bytes history;
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto ext = mode1::tail(5, i % 2, 58, mode1::Mapping::mixed);
+        mode1::append(history, mode1::packet(ext, i == 2, sample, false, i != 1));
+    }
+    write("d4-history.dts", history, 1);
+    // AU 2 fits the signed 24-bit domain with the incoming position ramp.
+    // Decoded in isolation the inverse fold exceeds negative full scale.
+    Bytes ramp;
+    for (unsigned i = 0; i < 4; ++i) {
+        auto ext = mode1::tail(2, 1 - i % 2, 58, mode1::Mapping::position);
+        mode1::append(ramp, mode1::packet(ext, false, [i](unsigned channel, unsigned t) {
+            return i == 2 && channel == 1 && t == 2 ? -8388608 + 37500 : sample(channel, t);
+        }));
+    }
+    write("d1-ramp.dts", ramp, 1);
     write("d0-51.dts", mode1::stream(1, mode1::Mapping::five_one), 1);
     write("d1-position.dts", mode1::stream(2, mode1::Mapping::position), 1);
     write("d0.dts", mode1::stream(1), 1);

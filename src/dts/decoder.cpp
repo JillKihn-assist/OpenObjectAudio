@@ -226,6 +226,8 @@ DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUn
         output.hd_fold = mode->fold;
         output.hd_declarations = mode->declarations;
         output.hd_position_mask = mode->position_mask;
+        output.hd_static_fields = unit.hd.static_fields;
+        output.hd_core_residual = unit.hd.assets[0].xll.has_core_residual;
         output.objects.reserve(mode->count);
         for (unsigned j = 0; j < mode->count; ++j) {
             const auto& point = mode->points[j];

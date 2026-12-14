@@ -16,13 +16,13 @@ static const uint32_t roles[] = {
     OOA_REAR_LEFT, OOA_REAR_RIGHT, OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT};
 static ooa_api_v1 api;
 
-static uint32_t load(const char* dir, const char* name, uint8_t* data) {
+static uint32_t load(const char* dir, const char* name, uint8_t* data, size_t limit) {
     char path[4096];
     const int length = snprintf(path, sizeof(path), "%s/%s", dir, name);
     CHECK(length > 0 && (size_t)length < sizeof(path));
     FILE* file = fopen(path, "rb");
     CHECK(file);
-    const uint32_t size = (uint32_t)fread(data, 1, capacity, file);
+    const uint32_t size = (uint32_t)fread(data, 1, limit, file);
     CHECK(size && feof(file) && !ferror(file) && fclose(file) == 0);
     return size;
 }
@@ -97,7 +97,11 @@ static void verify(const ooa_frame* f, uint32_t index, uint32_t bytes, uint32_t 
 #endif
 #if OOA_ABI_MINOR >= 15
     if (api.abi_minor >= 15)
-        CHECK(details.written_size == sizeof(details) && !details.hd_declarations && !details.hd_position_mask);
+        CHECK(details.written_size >= offsetof(ooa_dts_info, hd_position_mask) + sizeof(details.hd_position_mask) &&
+              !details.hd_declarations && !details.hd_position_mask);
+#endif
+#if OOA_ABI_MINOR >= 16
+    if (api.abi_minor >= 16) CHECK(details.written_size == sizeof(details) && !details.hd_au_flags);
 #endif
     verify_bed(f, channels);
     /* First signed 24-bit samples from dts_audio.hpp in playback order,
@@ -361,11 +365,15 @@ static void verify_fold(const ooa_dts_info* info, const struct hd_case* test) {
     if (test->fold == positional) CHECK(info->hd_fold == OOA_DTS_FOLD_POSITION);
 #if OOA_ABI_MINOR >= 15
     if (api.abi_minor < 15) return;
-    CHECK(info->written_size == sizeof(*info));
+    CHECK(info->written_size >= offsetof(ooa_dts_info, hd_position_mask) + sizeof(info->hd_position_mask));
     if (test->fold == components) CHECK(info->hd_fold == OOA_DTS_FOLD_COMPONENTS);
     if (test->fold == mixed) CHECK(info->hd_fold == OOA_DTS_FOLD_MIXED);
     CHECK(info->hd_declarations == (test->fold == components ? 1 : test->count));
     CHECK(info->hd_position_mask == position_mask(test));
+#endif
+#if OOA_ABI_MINOR >= 16
+    if (api.abi_minor >= 16)
+        CHECK(info->written_size == sizeof(*info) && info->hd_au_flags == OOA_DTS_HD_STATIC_FIELDS);
 #endif
 }
 #endif
@@ -486,6 +494,21 @@ static void reject_hd(uint32_t presentation, const uint8_t* data, uint32_t lengt
     api.dts_destroy(strict);
 }
 
+static ooa_frame* next_hd(ooa_dts_reader* stream, const uint8_t* data, uint32_t size, uint32_t* received) {
+    ooa_frame* frame = NULL;
+    while (*received < size) {
+        const uint32_t n = size - *received < 113 ? size - *received : 113;
+        uint32_t used;
+        const ooa_status status = api.dts_push(stream, data + *received, n, &used, &frame);
+        CHECK(used && used <= n);
+        *received += used;
+        if (status == OOA_OK && frame) return frame;
+        CHECK(status == OOA_NEED_INPUT && !frame && used == n);
+    }
+    CHECK(api.dts_finish(stream, &frame) == OOA_OK && frame);
+    return frame;
+}
+
 static void hd_scenes(const char* dir, const uint8_t* fixed, uint32_t bytes, uint32_t presentation, uint32_t flags) {
     ooa_dts_reader* packets = create_with_flags(OOA_ACCESS_UNIT, presentation, flags);
     ooa_dts_reader* copy = packets;
@@ -518,23 +541,12 @@ static void hd_scenes(const char* dir, const uint8_t* fixed, uint32_t bytes, uin
             CHECK(api.dts_reset(packets, epoch, -samples, origin) == OOA_OK);
             base = index = 0;
         }
-        const uint32_t size = load(dir, test->file, data);
+        const uint32_t size = load(dir, test->file, data, sizeof(data));
         ooa_dts_reader* stream = create_with_flags(OOA_BYTE_STREAM, presentation, flags);
         ooa_frame* frames[2];
         uint32_t received = 0, offset = 0;
         for (unsigned au = 0; au < 2; ++au) {
-            ooa_status status;
-            do {
-                if (received == size) {
-                    status = api.dts_finish(stream, &frames[au]);
-                    break;
-                }
-                const uint32_t n = size - received < 113 ? size - received : 113;
-                status = api.dts_push(stream, data + received, n, &used, &frames[au]);
-                CHECK(used && used <= n);
-                received += used;
-            } while (status == OOA_NEED_INPUT);
-            CHECK(status == OOA_OK && frames[au]);
+            frames[au] = next_hd(stream, data, size, &received);
             const uint32_t length = verify_hd(frames[au], test, au, offset);
             CHECK(length <= size - offset);
             if (!au) {
@@ -581,6 +593,44 @@ static void hd_scenes(const char* dir, const uint8_t* fixed, uint32_t bytes, uin
 }
 #endif
 
+#if OOA_ABI_MINOR >= 16
+static void hd_history(const char* dir) {
+    uint8_t data[3 * capacity];
+    const uint32_t size = load(dir, "d4-history.dts", data, sizeof(data));
+    ooa_dts_reader* stream = create_with_flags(OOA_BYTE_STREAM, OOA_DTS_HD_OBJECTS_V1, OOA_DTS_HD_EXPANDED_SOURCES);
+    ooa_dts_reader* seek = create_with_flags(OOA_ACCESS_UNIT, OOA_DTS_HD_OBJECTS_V1, OOA_DTS_HD_EXPANDED_SOURCES);
+    uint32_t received = 0, offset = 0;
+    for (unsigned au = 0; au < 8; ++au) {
+        ooa_frame* frame = next_hd(stream, data, size, &received);
+        ooa_dts_info dts = {.struct_size = sizeof(dts)};
+        CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.written_size == sizeof(dts));
+        const uint32_t expected = (au == 1 ? 0u : OOA_DTS_HD_STATIC_FIELDS) |
+                                  (au == 2 ? OOA_DTS_HD_CORE_RESIDUAL : 0u);
+        CHECK(dts.hd_au_flags == expected);
+        const uint32_t bytes = dts.access_unit_bytes;
+        CHECK(bytes && bytes <= size - offset);
+        if (au < 2) {
+            CHECK(api.dts_preroll(seek, data + offset, bytes) == OOA_OK);
+        } else {
+            /* The target carries its own mapping and still needs Core history. */
+            ooa_frame* replay = packet(seek, data + offset, bytes);
+            ooa_dts_info old = {.struct_size = offsetof(ooa_dts_info, hd_au_flags), .hd_au_flags = UINT32_MAX};
+            CHECK(api.dts_frame_info(replay, &old) == OOA_OK && old.written_size == old.struct_size);
+            CHECK(old.hd_position_mask == 0x12 && old.hd_au_flags == UINT32_MAX);
+            for (unsigned c = 0; c < 17; ++c)
+                CHECK(!memcmp(signal_at(frame, c).samples, signal_at(replay, c).samples, samples * sizeof(float)));
+            api.frame_release(replay);
+        }
+        api.frame_release(frame);
+        offset += bytes;
+    }
+    ooa_frame* end = NULL;
+    CHECK(offset == size && received == size && api.dts_finish(stream, &end) == OOA_END && !end);
+    api.dts_destroy(stream);
+    api.dts_destroy(seek);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     CHECK(api.dts_create && api.dts_destroy && api.dts_push && api.dts_finish);
@@ -603,13 +653,13 @@ int main(int argc, char** argv) {
     }
     CHECK(argc == 2 && supported(OOA_CAP_DTS_DECODE) && supported(OOA_CAP_DTS_FIXED_HEIGHTS));
     uint8_t data[capacity], residual[capacity];
-    const uint32_t core = load(argv[1], "core.dts", data);
+    const uint32_t core = load(argv[1], "core.dts", data, sizeof(data));
     compare(data, core, 2);
     truncated(data, core / units);
-    const uint32_t fixed = load(argv[1], "fixed.dts", data);
+    const uint32_t fixed = load(argv[1], "fixed.dts", data, sizeof(data));
     compare(data, fixed, 12);
     compare(data, fixed, 8);
-    const uint32_t size = load(argv[1], "residual.dts", residual);
+    const uint32_t size = load(argv[1], "residual.dts", residual, sizeof(residual));
     recovery(data, fixed / units, residual, size);
 #if OOA_ABI_MINOR >= 12
     if (api.abi_minor >= 12) preroll(data, fixed / units, residual, size);
@@ -622,6 +672,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 15
     if (api.abi_minor >= 15) hd_scenes(argv[1], data, fixed / units, OOA_DTS_HD_OBJECTS_V1, OOA_DTS_HD_EXPANDED_SOURCES);
+#endif
+#if OOA_ABI_MINOR >= 16
+    if (api.abi_minor >= 16) hd_history(argv[1]);
 #endif
     return 0;
 }

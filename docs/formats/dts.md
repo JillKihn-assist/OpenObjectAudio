@@ -73,9 +73,29 @@ build/ooa_streams pack dts-hd movie.mkv track.iec --coded-stream 1
 4. 高度信号采用 24 位存储，先按有效位数左对齐到 24 位，再依次将 TFL、TFR、TBL、TBR 的折叠分量从 FL、FR、Lsr、Rsr 减去。高度采样为 `h` 时，分量是 `(23170 × h + 16384) >> 15`，采用算术右移。最后除以 8388608 得到浮点 PCM。越界、跨帧的 XLL 或未验证的绑定返回错误。
 5. 多声道集使用 Core 残差时，冷启动首帧可能只有恢复后的兼容信号。自动高度路径要求预卷，显式兼容床可交付恢复帧并标记降级。中途丢失高度组会使自动路径失败。单组残差也可能缺失滤波历史，`fallback_units=0` 无法代替预卷。静音样本本身没有判定作用。
 
+## 对象轨选取和区间导出
+
+完整 CLI 的 `--dts-hd-objects` 和 `--dts-hd-mode1` 可读取 48 kHz 裸流，以及本地 MKV、MOV、普通 MP4 和分片 MP4 中符合对应呈现的音轨。用 `ooa tracks` 查看从 0 开始的绝对流编号。多条 DTS 音轨需要 `--stream N`。
+
+```sh
+ooa tracks movie.mkv
+ooa inspect movie.mkv --stream 1 --dts-hd-objects
+ooa render movie.mkv --stream 1 --dts-hd-objects --target 7.1.4 --output full.wav
+printf '48000 12000\n0 24000\n' > excerpts.txt
+ooa render movie.mp4 --stream 1 --dts-hd-objects --target binaural \
+  --ranges excerpts.txt --interval 24000 --max-checkpoints 128 --output excerpts.wav
+```
+
+目录的 `probe=first_access_unit` 表示首个 AU 通过对象读取器验证。`channels` 来自 ExSS 的兼容混音。实际场景的各条信号与点对象见 `inspect`，输出声道见渲染报告。完整扫描还会校验后续的时钟、绑定和扩展。容器需能由固定的 FFmpeg 后端解封装。部分带 IAMF 伴随轨的 MP4 会在打开时失败。
+
+- **MKV** 支持一个包内多个完整 AU，以及 Xiph、EBML 和定长分帧。按整块分配 `DiscardPadding`，保留范围与轨道 `CodecDelay` 之后的样本取交集。`source_byte` 按拼接后的编码流计数，`packet_position` 和 `packet_offset` 分别给出块位置和解封装包内偏移。区间导出要求包字节能在原文件中定位。去头压缩等需要解封装器重建字节的输入可顺序读取。
+- **MP4 和 MOV** 支持依次排列、互不重叠的 1 倍速媒体段。编辑起点用媒体时钟，时长用电影时钟。按两个绝对端点向上取整至 PCM 样本。末段允许小于一个电影刻度的时长取整。普通和分片文件都校验编辑范围。`source_byte` 为文件偏移。分片要求每个样本一个完整 AU，媒体时钟能以整数刻度表示其时长，例如 90 kHz 时为 960 刻度。
+
+`ooa capabilities` 分别报告 `dts_hd_seek` 和 `dts_hd_binaural_seek`。区间文件每行给出起点和长度，以补偿延迟、拼接编辑后的 PCM 帧计，从 0 起，可乱序或重复读取。上例先导出第 1 秒起的 0.25 秒，再导出开头 0.5 秒。首次建表需顺序处理全轨。报告中的 `checkpoint_frame` 对应第一段的编码流采样位置，预卷和读量累计各段，含解码重试。详见 [宿主索引](../HOST_API.md#dts-hd-对象的-c20-索引)。
+
 ## DTS-HD Objects v1
 
-ABI 1.14 的 `OOA_DTS_HD_OBJECTS_V1` 接受下列 48 kHz、每 AU 512 个样本的裸流。每个对象保留自己的单声道波形和位置。渲染后的目标布局与原始波形数量分别报告。
+ABI 1.14 的 `OOA_DTS_HD_OBJECTS_V1` 接受下列 48 kHz、每 AU 512 个样本的访问单元。每个对象保留自己的单声道波形和位置。渲染后的目标布局与原始波形数量分别报告。
 
 | 参考床 | 扩展 | 场景输出 | 每帧的 `hd_fold` |
 |---|---|---|---|
@@ -132,7 +152,7 @@ D1 的两种形式由源声明区分。短式每个点携带四位选项值 1 �
 
 ## DTS-HD Mode 1 v1
 
-此实验模型从一帧 DTS-HD 的 7.1 兼容混音中分离出 7.1.4 声道床和 1、2 或 4 个点对象。启用 DCA 的 SDK 通过 [C ABI 1.13](../HOST_API.md#dts-hd-mode-1-混合场景) 和 [Python](../PYTHON.md) 交付各自的 PCM。默认声道路径保持原有行为。完整 CLI 用显式选项读取裸流。
+此实验模型从一帧 DTS-HD 的 7.1 兼容混音中分离出 7.1.4 声道床和 1、2 或 4 个点对象。启用 DCA 的 SDK 通过 [C ABI 1.13](../HOST_API.md#dts-hd-mode-1-混合场景) 和 [Python](../PYTHON.md) 交付各自的 PCM。默认声道路径保持原有行为。完整 CLI 用显式选项读取裸流或容器中的编码轨。
 
 ```sh
 ooa inspect input.dts --dts-hd-mode1
@@ -140,7 +160,7 @@ ooa render input.dts --dts-hd-mode1 --target 7.1.4 --output room.wav
 ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-direct --output ears.wav
 ```
 
-`ooa capabilities` 的 `dts_hd_mode1_v1` 表示读取能力。渲染另查目标布局和滤波器。扬声器输出需要完整容纳床的角色。双耳使用 48 kHz 场景渲染器。按 ID 筛选、区间导出及 MP4 编辑目前仅对 DTS-UHD 对象路径开放。
+`ooa capabilities` 的 `dts_hd_mode1_v1` 表示读取能力。渲染另查目标布局和滤波器。扬声器输出需要完整容纳床的角色。双耳使用 48 kHz 场景渲染器。按 ID 筛选仅对 DTS-UHD 对象开放。
 
 ### 帧结构和信号
 

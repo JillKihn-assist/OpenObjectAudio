@@ -177,6 +177,8 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
     metadata.hd_fold = static_cast<uint32_t>(pcm.hd_fold);
     metadata.hd_declarations = pcm.hd_declarations;
     metadata.hd_position_mask = pcm.hd_position_mask;
+    if (pcm.hd_static_fields) metadata.hd_au_flags |= OOA_DTS_HD_STATIC_FIELDS;
+    if (pcm.hd_core_residual) metadata.hd_au_flags |= OOA_DTS_HD_CORE_RESIDUAL;
     for (const auto& object : pcm.objects) record(object.index, true);
     if (r.au == 0) {
         r.roles = std::move(pcm.speakers);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "metadata.hpp"
+#include "dts_hd_input.hpp"
 #include "mp4_edits.hpp"
 #include "../dts/uhd_mp4.hpp"
 #include <functional>
@@ -30,17 +31,21 @@ struct DtsOptions {
     size_t max_checkpoints{128};
 };
 
-json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_t sample_rate);
-void render_dts_ranges(const std::filesystem::path &input, const DtsTrack *track, uint32_t movie_clock,
-                       const DtsOptions &options, const std::string &target, const std::string &filters,
+ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &options);
+json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_t sample_rate,
+                       const DtsHdInput *hd = nullptr);
+void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesystem::path &input,
+                       const DtsTrack *track, uint32_t movie_clock, const DtsOptions &options,
+                       const std::string &target, const std::string &filters,
                        const std::filesystem::path &wave, std::ostream &report);
 
 std::span<const uint8_t> read_dts_sample(std::istream &, const DtsTrack &, size_t packet, std::span<uint8_t>);
 void check_dts_sample(const DtsTrack &, size_t packet, uint32_t rate, uint32_t count, uint32_t signals);
 
 // The reader owns each frame for the duration of the callback.
-// An empty callback probes just the first sample for the MP4 catalogue.
+// An empty callback probes the first AU for the track catalogue.
 void read_dts_scene(const ooa_api_v1 &api, const std::filesystem::path &path, uint64_t epoch, const DtsTrack *track,
                     const DtsOptions &options,
-                    const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume);
+                    const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume,
+                    DtsHdInput *hd = nullptr);
 } // namespace cli

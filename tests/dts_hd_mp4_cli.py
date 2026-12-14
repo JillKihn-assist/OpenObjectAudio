@@ -1,0 +1,212 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DTS-HD object scenes in ordinary and fragmented MP4, on coded and edited clocks."""
+from dataclasses import replace
+import json
+from pathlib import Path
+from struct import pack, pack_into
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from cli_tests import box, wav_payload
+from dts_mp4_cli import clip, rows
+from dts_mp4_fixture import Track, mp4, pcm_track
+
+
+OBJECTS = "--dts-hd-objects"
+MODE1 = "--dts-hd-mode1"
+
+
+def hd(path, *, channels=8, repeat=1, clock=48000, edits=(), edit_version=0):
+    # The synthetic core + XLL fixtures have no embedded core sync words.
+    sync = bytes.fromhex("7ffe8001")
+    samples = tuple(sync + tail for tail in path.read_bytes().split(sync)[1:])
+    # Reserve the 20-byte descriptor slot in the shared sample-table writer.
+    return Track(samples * repeat, 512 * clock // 48000, 48000, pack(">B19x", channels),
+                 clock, edits, edit_version)
+
+
+def movie(*tracks, **settings):
+    data, offsets = mp4(*tracks, sync=False, **settings)
+    for t in tracks:
+        if t.udts is None:
+            continue
+        # TS 102 114 E.3.3, construction 14. 512 samples per AU, a 192-byte
+        # 5.1 core and an XLL extension carrying a 5.1 or 7.1 compatible mix.
+        channels = t.udts[0]
+        layout = 0x00f if channels == 6 else 0x84b
+        rates = [len(s) * 8 * 48000 // 512 for s in t.samples]
+        flags = 14 << 25 | 1 << 24 | 9 << 18 | 192 << 4
+        ddts = pack(">IIIBIHB", 48000, max(rates), sum(rates) // len(rates), 24, flags, layout, 0)
+        entry = box("dtsh", pack(">6xH8xHH4xI", 1, channels, 16, 48000 << 16) + box("ddts", ddts))
+        start = data.index(box("udts", t.udts)) - 36  # AudioSampleEntry including its header.
+        data[start:start+len(entry)] = entry
+    return data, offsets
+
+
+class DtsHdMp4Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.caps = json.loads(subprocess.check_output([cli, "capabilities"]))
+        if not cls.caps["dts_hd_objects_v1"]:
+            raise unittest.SkipTest("DTS-HD Objects v1 unavailable")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        subprocess.run([fixture, self.work], check=True)
+        self.small = self.work / "d0-51.dts"
+        self.mode1 = self.work / "d3.dts"
+        self.source = self.work / "objects.mp4"
+        self.wav = self.work / "out.wav"
+        self.report = self.work / "out.wav.jsonl"
+        self.schedule = self.work / "ranges.txt"
+
+    def invoke(self, *args, reject=False):
+        result = subprocess.run([cli, *args], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1 if reject else 0, (args, result.stderr))
+        return result.stderr if reject else rows(result.stdout)
+
+    def render(self, path, target, *options):
+        self.invoke("render", path, OBJECTS, "--target", target, "-o", self.wav, "--overwrite", *options)
+        return wav_payload(self.wav), rows(self.report.read_text(encoding="utf-8"))
+
+    def test_absolute_streams_and_physical_offsets(self):
+        tracks = pcm_track(), hd(self.small, channels=6), hd(self.mode1)
+        for fragmented in (False, True):
+            with self.subTest(fragmented=fragmented):
+                data, offsets = movie(*tracks, fragmented=fragmented, fragment_size=1)
+                self.source.write_bytes(data)
+                catalog = self.invoke("tracks", self.source)
+                self.assertEqual([r["stream"] for r in catalog if r["codec"] == "dts" and r["codec_supported"]],
+                                 [1, 2])
+                self.assertEqual([r["channels"] for r in catalog if r["codec"] == "dts"], [6, 8])
+                for index, option, points in ((1, OBJECTS, 1), (2, MODE1, 4)):
+                    report = self.invoke("inspect", self.source, option, "--stream", str(index))
+                    header, end = report[0], report[-1]
+                    codec = "dts_hd_objects_v1" if option == OBJECTS else "dts_hd_mode1_v1"
+                    self.assertEqual((header["format"], header["codec"], header["byte_coordinates"],
+                                      header["stream"]), ("mov", codec, "file", index))
+                    self.assertEqual((end["packets"], end["frames"]), (2, 2))
+                    frames = [r for r in report if r["type"] == "frame"]
+                    self.assertEqual([(r["source_byte"], r["packet_position"], r["packet_offset"],
+                                       r["access_unit_bytes"], r["start_sample"], r["sample_count"],
+                                       r["dts_active_ids"]) for r in frames],
+                                     [(pos, pos, 0, len(tracks[index].samples[n]), n * 512, 512, list(range(points)))
+                                      for n, pos in enumerate(offsets[index])])
+                for args in ((OBJECTS,), (OBJECTS, "--stream", "0"), (OBJECTS, "--stream", "3"),
+                             (MODE1, "--stream", "1")):
+                    self.invoke("inspect", self.source, *args, reject=True)
+
+    def test_disjoint_edits_and_repeated_ranges(self):
+        if not self.caps["features"]["scene_render"]:
+            self.skipTest("scene renderer unavailable")
+        # 90 kHz movie clock. Both lists select [2,59), [4612,4741) and
+        # [8064,8192) at 48 kHz. The last window is in the binaural drain.
+        cases = ((90000, ((3, 107), (8647, 241), (15120, 240)), (pcm_track(),), dict(co64=True)),
+                 (96000, ((3, 107), (9223, 241), (16128, 240)), (pcm_track(), hd(self.mode1, repeat=8)),
+                  dict(fragmented=True, fragment_size=2)))
+        cuts = [(313, 1), (56, 143), (0, 1), (57, 1), (186, 128), (56, 143)]
+        self.schedule.write_text("".join(f"{start} {n}\n" for start, n in cuts), encoding="ascii")
+        raw = self.work / "continuous.dts"
+        raw.write_bytes(self.small.read_bytes() * 8)
+        for target, channels, seek in (("5.1", 6, "dts_hd_seek"), ("binaural", 2, "dts_hd_binaural_seek")):
+            if target == "binaural" and not self.caps["features"]["scene_binaural"]:
+                continue
+            full, _ = self.render(raw, target)
+            self.assertEqual(len(full), 8192 * channels * 4)
+            expected = b"".join(clip(full, a, b, channels) for a, b in ((2, 59), (4612, 4741), (8064, 8192)))
+            for version, (clock, edits, siblings, settings) in enumerate(cases):
+                with self.subTest(clock=clock, target=target):
+                    track = hd(self.small, channels=6, repeat=8, clock=clock, edits=edits, edit_version=version)
+                    self.source.write_bytes(movie(*siblings, track, **settings)[0])
+                    index = len(siblings)
+                    select = ("--stream", str(index)) if index > 1 else ()
+                    pcm, report = self.render(self.source, target, *select)
+                    self.assertEqual((report[0]["stream"], report[0]["time_base"]), (index, [1, clock]))
+                    self.assertEqual((report[-1]["packets"], report[-1]["exported_samples"]), (16, 314))
+                    written = [w for r in report for w in r.get("written", ())]
+                    self.assertEqual([(w["source_sample"], w["output_sample"], w["samples"]) for w in written],
+                                     [(2, 0, 57), (4612, 57, 129), (8064, 186, 128)])
+                    self.assertEqual(pcm, expected)
+                    if not self.caps[seek]:
+                        continue
+                    actual, report = self.render(self.source, target, *select, "--ranges", self.schedule,
+                                                 "--interval", "512", "--max-checkpoints", "16")
+                    requests = [r for r in report if r["type"] == "range"]
+                    self.assertEqual([(r["start"], r["count"]) for r in requests], cuts)
+                    # Explicit D0 has no earlier position targets. The last
+                    # sample needs one AU, including for the binaural tail.
+                    last = requests[0]
+                    self.assertEqual((last["checkpoint_frame"], last["preroll_frames"],
+                                      last["decoder_preroll_frames"], last["bytes_read"]),
+                                     (7680, 511, 0, len(track.samples[-1])))
+                    offset = 0
+                    for row, (start, count) in zip(requests, cuts):
+                        self.assertEqual(row["output_sample"], offset)
+                        self.assertEqual(clip(actual, offset, offset + count, channels),
+                                         clip(expected, start, start + count, channels))
+                        offset += count
+                    end = report[-1]
+                    self.assertEqual((end["ranges"], end["exported_samples"]), (len(cuts), offset))
+                    self.assertEqual((end["checkpoints"], len(actual)), (16, offset * channels * 4))
+
+    def test_first_au_probe_and_late_diagnostic(self):
+        fixed = hd(self.work / "fixed.dts")
+        valid = hd(self.mode1)
+        late = replace(valid, samples=(valid.samples[0], fixed.samples[0]))
+        data, offsets = movie(fixed, late, fragmented=True, fragment_size=2)
+        self.source.write_bytes(data)
+        catalog = self.invoke("tracks", self.source)
+        self.assertEqual([r["codec_supported"] for r in catalog], [False, True])
+        self.report.write_bytes(b"previous report")
+        err = self.invoke("inspect", self.source, OBJECTS, "--stream", "1", "--overwrite", "-o", self.report,
+                          reject=True)
+        diagnostic, = (json.loads(line) for line in err.splitlines() if line.startswith("{"))
+        # The second AU carries the fixed-height envelope instead of a point scene.
+        envelope = fixed.samples[0].index(bytes.fromhex("02000850284bfa71"))
+        self.assertEqual((diagnostic["status"], diagnostic["au"], diagnostic["sample"], diagnostic["byte"]),
+                         (-4, 1, 512, offsets[1][1] + envelope))
+        self.assertEqual(self.report.read_bytes(), b"previous report")
+
+    def test_edit_extent_and_movie_tick_rounding(self):
+        # 1024 samples at 48 kHz last exactly 1920 ticks at 90 kHz, or
+        # 21 1/3 ticks at 1 kHz. Only the latter needs a rounded-up tick.
+        for fragmented in (False, True):
+            for clock, start, duration, valid in ((90000, 0, 1920, True), (90000, 0, 1921, False),
+                                                    (90000, 512, 1920, False), (90000, 1024, 960, False),
+                                                    (1000, 0, 22, True), (1000, 0, 23, False)):
+                with self.subTest(fragmented=fragmented, start=start, clock=clock, duration=duration):
+                    t = hd(self.small, channels=6, edits=((start, duration),))
+                    data, _ = movie(t, fragmented=fragmented, fragment_size=1)
+                    pack_into(">I", data, data.index(b"mvhd") + 16, clock)
+                    self.source.write_bytes(data)
+                    self.invoke("inspect", self.source, OBJECTS, reject=not valid)
+                    if not self.caps["features"]["scene_render"]:
+                        continue
+                    if valid:
+                        pcm, _ = self.render(self.source, "5.1")
+                        self.assertEqual(len(pcm), 1024 * 6 * 4)
+                    else:
+                        self.wav.write_bytes(b"previous audio")
+                        self.report.write_bytes(b"previous report")
+                        self.invoke("render", self.source, OBJECTS, "--target", "5.1", "--overwrite",
+                                    "-o", self.wav, reject=True)
+                        self.assertEqual(self.wav.read_bytes(), b"previous audio")
+                        self.assertEqual(self.report.read_bytes(), b"previous report")
+
+    def test_invalid_clocks(self):
+        t = hd(self.small, channels=6)
+        self.source.write_bytes(movie(replace(t, edits=((0, 960), (511, 960))))[0])
+        self.invoke("inspect", self.source, OBJECTS, reject=True)
+        data, _ = movie(t, fragmented=True, fragment_size=1)
+        pack_into(">Q", data, data.rindex(b"tfdt") + 8, 513)
+        self.source.write_bytes(data)
+        self.invoke("inspect", self.source, OBJECTS, reject=True)
+
+
+if __name__ == "__main__":
+    cli, fixture = sys.argv[1:3]
+    unittest.main(argv=[sys.argv[0], *sys.argv[3:]])

@@ -22,7 +22,7 @@ using Audio = std::span<const float>;
 constexpr std::uint64_t tick = 512;
 
 void require(bool ok, std::source_location where = std::source_location::current()) {
-    if (!ok) throw std::runtime_error("DTS-UHD seek host mismatch at line " + std::to_string(where.line()));
+    if (!ok) throw std::runtime_error("DTS seek host mismatch at line " + std::to_string(where.line()));
 }
 
 // Disjoint packet extents with identical low 32 bits, as in a sparse file.
@@ -124,6 +124,68 @@ void exercise(const std::array<Bytes, 2>& pair, ooa_render_config config) {
     replay(0, index.frames());
     reject_past_end();
 }
+// A D4 fixture with inherited ExSS fields in AU 1 and a Core residual in AU 2.
+// Physical offsets are sparse, the reader clock and elementary byte origin are not.
+void exercise_hd(const std::filesystem::path& dir, ooa_render_config config) {
+    std::ifstream file(dir / "d4-history.dts", std::ios::binary);
+    const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>{file}, {});
+    constexpr std::array<std::uint8_t, 4> core{0x7f, 0xfe, 0x80, 0x01};
+    std::vector<Bytes> units;
+    for (Bytes rest(data); !rest.empty();) {
+        require(rest.size() >= core.size() && std::ranges::equal(rest.first(core.size()), core));
+        const auto end = std::ranges::search(rest.subspan(core.size()), core).begin();
+        units.emplace_back(rest.begin(), end);
+        rest = rest.subspan(units.back().size());
+    }
+    require(units.size() == 8);
+    ooa_dts_config input{};
+    input.struct_size = sizeof(input);
+    input.presentation = OOA_DTS_HD_OBJECTS_V1;
+    input.required_flags = OOA_DTS_HD_EXPANDED_SOURCES;
+    input.start_sample = -731;
+    input.source_byte_offset = UINT64_C(0x200000055);
+    ooa::DtsHdSeekIndex index(config, input, tick, units.size());
+    const auto channels = index.channels();
+    std::vector<float> reference;
+    const auto collect = [&](const ooa_render_result& r, Audio pcm, unsigned first, unsigned count) {
+        require(r.epoch == config.epoch && first == 0 && count == r.output_frames);
+        require(r.start_sample == input.start_sample + static_cast<std::int64_t>(reference.size() / channels));
+        reference.insert(reference.end(), pcm.begin(), pcm.end());
+    };
+    for (std::size_t i = 0; i < units.size(); ++i) index.append(offset(i), units[i], collect);
+    index.finish(collect);
+    require(index.frames() == tick * units.size() && index.checkpoints() == units.size());
+
+    auto epoch = config.epoch;
+    const auto compare = [&](unsigned packet, unsigned history, unsigned n) {
+        const auto start = tick * packet + 37;
+        auto cursor = start + index.delay_samples();
+        std::uint64_t bytes = 0, expected = packet - history;
+        ++epoch;
+        const auto cost = index.read(start, n, epoch,
+            [&](std::uint64_t at, std::span<std::uint8_t> dst) {
+                require(at == offset(expected));
+                const auto src = units.at(expected++);
+                require(dst.size() == src.size());
+                std::copy(src.begin(), src.end(), dst.begin());
+                bytes += src.size();
+            },
+            [&](const ooa_render_result& r, Audio pcm, unsigned first, unsigned take) {
+                require(r.epoch == epoch && r.start_sample + first == input.start_sample + static_cast<std::int64_t>(cursor));
+                const auto part = pcm.subspan(first * channels, take * channels);
+                require(cursor * channels + part.size() <= reference.size());
+                require(std::equal(part.begin(), part.end(), reference.data() + cursor * channels));
+                cursor += take;
+            });
+        require(cursor == start + n + index.delay_samples() && cost.bytes_read == bytes);
+        require(cost.preroll_frames == 37 && cost.decoder_preroll_frames == history * tick);
+    };
+    compare(7, 1, 475); // includes the last sample and, for ears, the delayed tail
+    compare(1, 1, 1);
+    compare(3, 3, 630); // the previous positional update itself needs residual recovery
+    compare(4, 1, 516);
+    compare(2, 2, 12);
+}
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -148,17 +210,27 @@ int main(int argc, char** argv) try {
     require(ooa_get_api(1, 10, sizeof(api), &api) == OOA_OK);
     ooa_capability_query query{};
     query.struct_size = sizeof(query);
-    query.feature = OOA_CAP_SCENE_BINAURAL;
-    query.required_flags = OOA_SCENE_CLONEABLE;
-    ooa_capability_info info{};
-    info.struct_size = sizeof(info);
-    require(api.query_capability(&query, &info) == OOA_OK);
-    if (info.supported) {
+    const auto supports = [&](unsigned feature, unsigned flags = 0) {
+        query.feature = feature;
+        query.required_flags = flags;
+        ooa_capability_info info{};
+        info.struct_size = sizeof(info);
+        require(api.query_capability(&query, &info) == OOA_OK);
+        return info.supported;
+    };
+    const bool hd = supports(OOA_CAP_DTS_DECODE, OOA_DTS_HD_EXPANDED_SOURCES);
+    if (hd && (supports(OOA_CAP_TRUEHD_RENDER) || supports(OOA_CAP_OAMD_RENDER))) {
+        config.layout = OOA_7_1_4;
+        config.decorrelation = 0;
+        exercise_hd(argv[1], config);
+    }
+    if (supports(OOA_CAP_SCENE_BINAURAL, OOA_SCENE_CLONEABLE)) {
         config.layout = OOA_BINAURAL;
         config.decorrelation = 0;
         config.binaural_block_samples = 192; // A checkpoint splits a filter block.
         config.binaural_filters = "oar-direct";
         exercise(pair, config);
+        if (hd) exercise_hd(argv[1], config);
     }
     return 0;
 } catch (const std::exception& e) {

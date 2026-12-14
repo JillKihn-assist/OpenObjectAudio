@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <ooa/ooa.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace ooa {
+
+// One selectable UHD presentation. The configuration owns its ID list.
+// An older library rejects the selection flag instead of playing defaults.
+inline ooa_dts_config dts_uhd_config(std::span<const std::uint8_t> object_ids = {}) {
+    ooa_dts_config input{};
+    input.struct_size = sizeof(input);
+    input.presentation = OOA_DTS_UHD_OBJECTS;
+    input.input_mode = OOA_ACCESS_UNIT;
+    if (!object_ids.empty()) {
+        if (object_ids.size() > OOA_DTS_MAX_OBJECT_IDS)
+            throw std::invalid_argument("too many DTS-UHD object IDs");
+        input.required_flags = OOA_DTS_SELECT_OBJECTS;
+        input.object_count = static_cast<std::uint32_t>(object_ids.size());
+        std::copy(object_ids.begin(), object_ids.end(), input.object_ids);
+    }
+    return input;
+}
+
+namespace detail {
+
+struct DtsUhdSeekCost { std::uint64_t preroll_frames, bytes_read; };
+struct DtsHdSeekCost { std::uint64_t preroll_frames, bytes_read, decoder_preroll_frames; };
+
+// Each position target depends on the static ExSS fields in force at its AU.
+// Store that starting packet directly, including across later static headers.
+struct DtsHdHistory {
+    std::size_t last_static{};
+    std::array<std::optional<std::size_t>, 5> positions{};
+    bool d4{};
+
+    std::size_t append(std::size_t packet, const ooa_dts_info& info) {
+        if (info.hd_au_flags & OOA_DTS_HD_STATIC_FIELDS) last_static = packet;
+        const bool independent = info.hd_declarations == 5;
+        // D1 pairs end on coded rows. D4 points keep independent targets
+        // across coded rows, until a change of declaration family.
+        if (d4 != independent || (!independent && !info.hd_position_mask)) positions = {};
+        d4 = independent;
+        auto first = last_static;
+        for (std::size_t i = 0; i < positions.size(); ++i) {
+            if (positions[i]) first = std::min(first, *positions[i]);
+            if (info.hd_position_mask & (1u << i)) positions[i] = last_static;
+        }
+        return first;
+    }
+};
+
+// Worker-side index over complete immutable AUs in decode order. The caller
+// owns the byte source; both range and checkpoint positions count PCM frames
+// from its first indexed AU, before container edits. Use serial calls.
+template<bool Hd>
+class DtsSeekIndex {
+    using Reader = std::unique_ptr<ooa_dts_reader, decltype(ooa_api_v1::dts_destroy)>;
+    using Renderer = std::unique_ptr<ooa_renderer, decltype(ooa_api_v1::renderer_destroy)>;
+    struct Worker {
+        Reader reader{nullptr, nullptr};
+        Renderer renderer{nullptr, nullptr};
+    };
+    struct Packet { std::uint64_t offset; std::uint32_t size; bool residual{}; };
+    struct Restart {
+        std::size_t packet;
+        std::int64_t sample;
+        std::uint64_t byte;
+    };
+    struct Point {
+        std::uint64_t frame;
+        std::size_t packet;
+        Worker worker;
+        Restart restart{};
+    };
+    struct Scratch {
+        std::vector<float> pcm;
+        std::vector<float*> planes;
+        std::vector<std::uint32_t> strides;
+
+        ooa_audio_buffer prepare(std::uint32_t frames, std::uint32_t channels) {
+            pcm.resize(std::size_t(frames) * channels);
+            planes.resize(channels);
+            strides.assign(channels, channels);
+            for (std::uint32_t c = 0; c < channels; ++c) planes[c] = pcm.data() + c;
+            return {sizeof(ooa_audio_buffer), channels, frames, planes.data(), strides.data()};
+        }
+    };
+
+protected:
+    DtsSeekIndex(ooa_render_config config, const ooa_dts_config& input,
+                 std::uint64_t interval, std::size_t max_checkpoints)
+        : input_(input), interval_(interval), limit_(max_checkpoints), rate_(config.sample_rate) {
+        if (!interval || !max_checkpoints || config.profile != OOA_SCENE_PROFILE)
+            throw std::invalid_argument("expected a scene target and positive checkpoint settings");
+        if constexpr (Hd) {
+            if (input.struct_size < offsetof(ooa_dts_config, source_byte_offset) + sizeof(input.source_byte_offset) ||
+                input.input_mode != OOA_ACCESS_UNIT || rate_ != 48000 ||
+                (input.presentation != OOA_DTS_HD_MODE1_V1 && input.presentation != OOA_DTS_HD_OBJECTS_V1))
+                throw std::invalid_argument("expected 48 kHz DTS-HD object access units and reader origins");
+        }
+        check(ooa_get_api(1, Hd ? 16 : 10, sizeof(api_), &api_));
+        input_.epoch = config.epoch;
+        live_.reader = create(input_);
+        config.required_flags |= OOA_SCENE_CLONEABLE;
+        ooa_renderer* renderer{};
+        check(api_.renderer_create(&config, &renderer));
+        live_.renderer = Renderer(renderer, api_.renderer_destroy);
+        if (config.layout == OOA_BINAURAL) channels_ = 2;
+        else {
+            for (;;) {
+                ooa_speaker_view view{};
+                view.struct_size = sizeof(view);
+                const auto status = api_.renderer_speaker(renderer, channels_, &view);
+                if (status == OOA_INVALID_ARGUMENT) break;
+                check(status);
+                speakers_.push_back(view.speaker);
+                ++channels_;
+            }
+        }
+        points_.push_back({0, 0, clone(live_, config.epoch)});
+    }
+
+public:
+    using Cost = std::conditional_t<Hd, DtsHdSeekCost, DtsUhdSeekCost>;
+    struct PacketInfo { std::uint32_t sample_count, signal_count; };
+
+    // The visitor borrows (result, interleaved block, first, count).
+    // Sequential delivery includes the leading delay and full filter tail.
+    // A decoder or renderer error ends the build, not a read of its valid prefix.
+    template<class Visit>
+    PacketInfo append(std::uint64_t offset, std::span<const std::uint8_t> packet, Visit&& visit) {
+        require_live();
+        if (packet.empty() || packet.size() > UINT32_MAX || offset > UINT64_MAX - packet.size())
+            throw std::invalid_argument(Hd ? "invalid DTS-HD access unit extent" : "invalid DTS-UHD access unit extent");
+        if (limit_ > 1 && frames_ - points_.back().frame >= interval_) save();
+        ooa_frame_info decoded{};
+        ooa_render_result result{};
+        try {
+            ooa_dts_info info{};
+            result = process(live_, offset, packet, scratch_, decoded, &info);
+            Packet entry{offset, static_cast<std::uint32_t>(packet.size())};
+            if constexpr (Hd) {
+                const auto first = history_.append(packets_.size(), info);
+                if (points_.back().packet == packets_.size())
+                    points_.back().restart = {first, decoded.start_sample, decoded.source_byte_offset};
+                entry.residual = (info.hd_au_flags & OOA_DTS_HD_CORE_RESIDUAL) != 0;
+            }
+            packets_.push_back(entry);
+        } catch (...) {
+            live_ = {};
+            throw;
+        }
+        frames_ += decoded.sample_count;
+        delay_ = result.delay_samples;
+        visit(std::as_const(result), std::span<const float>(scratch_.pcm), 0u, result.output_frames);
+        return {decoded.sample_count, decoded.signal_count};
+    }
+
+    PacketInfo append(std::uint64_t offset, std::span<const std::uint8_t> packet) {
+        return append(offset, packet, [](const auto&...) {});
+    }
+
+    template<class Visit> void finish(Visit&& visit) {
+        require_live();
+        auto worker = std::move(live_);
+        auto result = drain(worker, scratch_);
+        finished_ = true;
+        if (result.output_frames)
+            visit(std::as_const(result), std::span<const float>(scratch_.pcm), 0u, result.output_frames);
+    }
+
+    void finish() { finish([](const auto&...) {}); }
+
+    std::uint64_t decoded_frames() const noexcept { return frames_; }
+    std::uint64_t frames() const noexcept { return finished_ ? frames_ : frames_ - std::min<std::uint64_t>(frames_, delay_); }
+    std::uint32_t sample_rate() const noexcept { return rate_; }
+    std::uint32_t channels() const noexcept { return channels_; }
+    std::uint32_t delay_samples() const noexcept { return delay_; }
+    std::size_t checkpoints() const noexcept { return points_.size(); }
+    std::span<const ooa_speaker> speakers() const noexcept { return speakers_; } // Empty for ears.
+    std::uint64_t checkpoint_frame(std::uint64_t start) const { return locate(start).frame; }
+
+    // read_at(offset, bytes) fills the entire AU or throws. Only the requested
+    // PCM is selected: take count frames at first * channels() in each block.
+    // The block itself retains the renderer clock and may include a filter tail.
+    template<class ReadAt, class Visit>
+    Cost read(std::uint64_t start, std::uint64_t count, std::uint64_t epoch,
+              ReadAt&& read_at, Visit&& visit) const {
+        const auto& point = locate(start);
+        if (!count || count > frames() - start) throw std::out_of_range("range_out_of_bounds");
+        auto worker = clone(point.worker, epoch);
+        Cost cost{};
+        cost.preroll_frames = start - point.frame;
+        auto skip = cost.preroll_frames + delay_;
+        Scratch scratch;
+        const auto deliver = [&](const ooa_render_result& result) {
+            const auto first = static_cast<std::uint32_t>(std::min<std::uint64_t>(skip, result.output_frames));
+            skip -= first;
+            const auto take = static_cast<std::uint32_t>(std::min<std::uint64_t>(count, result.output_frames - first));
+            if (take) visit(result, std::span<const float>(scratch.pcm), first, take);
+            count -= take;
+        };
+        std::vector<std::uint8_t> bytes;
+        const auto load = [&](std::size_t i) -> std::span<const std::uint8_t> {
+            const auto& p = packets_[i];
+            bytes.resize(p.size);
+            read_at(p.offset, std::span(bytes));
+            cost.bytes_read += p.size;
+            return bytes;
+        };
+        if constexpr (Hd)
+            worker.reader = restore(point, start + count, epoch, load, cost);
+        for (auto i = point.packet; count && i < packets_.size(); ++i) {
+            ooa_frame_info decoded{};
+            deliver(process(worker, packets_[i].offset, load(i), scratch, decoded));
+        }
+        if (count) deliver(drain(worker, scratch));
+        if (count) throw std::runtime_error(Hd ? "short DTS-HD replay" : "short DTS-UHD replay");
+        return cost;
+    }
+
+private:
+    ooa_api_v1 api_{};
+    ooa_dts_config input_{};
+    DtsHdHistory history_;
+    Worker live_;
+    Scratch scratch_;
+    std::vector<Packet> packets_;
+    std::vector<Point> points_;
+    std::vector<ooa_speaker> speakers_;
+    std::uint64_t interval_, frames_{};
+    std::size_t limit_;
+    std::uint32_t rate_, channels_{}, delay_{};
+    bool finished_{};
+
+    void require_live() const {
+        if (!live_.reader) throw std::logic_error(Hd ? "DTS-HD index closed" : "DTS-UHD index closed");
+    }
+
+    static void check(ooa_status status) {
+        if (status != OOA_OK)
+            throw std::runtime_error((Hd ? "DTS-HD worker status " : "DTS-UHD worker status ") + std::to_string(status));
+    }
+
+    void check_packet(ooa_status status, const Reader& reader, std::uint64_t offset) const {
+        if (status == OOA_OK) return;
+        ooa_diagnostic d{};
+        d.struct_size = sizeof(d);
+        if (api_.dts_diagnostic(reader.get(), &d) == OOA_OK && d.message)
+            throw std::runtime_error(std::string(d.message) + " in AU at byte " + std::to_string(offset));
+        check(status);
+    }
+
+    Reader create(const ooa_dts_config& input) const {
+        ooa_dts_reader* reader{};
+        check(api_.dts_create(&input, &reader));
+        return Reader(reader, api_.dts_destroy);
+    }
+
+    Worker clone(const Worker& source, std::uint64_t epoch) const {
+        Worker result;
+        if constexpr (!Hd) {
+            ooa_dts_reader* reader{};
+            check(api_.dts_clone(source.reader.get(), epoch, &reader));
+            result.reader = Reader(reader, api_.dts_destroy);
+        }
+        ooa_renderer* renderer{};
+        check(api_.renderer_clone(source.renderer.get(), epoch, &renderer));
+        result.renderer = Renderer(renderer, api_.renderer_destroy);
+        return result;
+    }
+
+    template<class Load>
+    Reader restore(const Point& point, std::uint64_t end, std::uint64_t epoch, Load& load, Cost& cost) const {
+        // Both HD object profiles deliver exactly 512 samples per AU. A Core
+        // residual anywhere in the replay, including decoder history and
+        // renderer lookahead, requires the full DCA history from the origin.
+        constexpr std::uint64_t samples = 512;
+        end += std::min<std::uint64_t>(delay_, frames_ - end);
+        auto first = point.restart.packet;
+        for (auto i = first; i <= (end - 1) / samples; ++i) {
+            if (packets_[i].residual) {
+                first = 0;
+                break;
+            }
+        }
+        auto input = input_;
+        input.epoch = epoch;
+        input.start_sample = point.restart.sample;
+        input.source_byte_offset = point.restart.byte;
+        auto reader = create(input);
+        for (auto i = first; i < point.packet;) {
+            const auto bytes = load(i);
+            const auto status = api_.dts_preroll(reader.get(), bytes.data(), packets_[i].size);
+            cost.decoder_preroll_frames += samples;
+            // A cold positional fold can exceed the PCM range without the
+            // preceding gain ramp. Retry the validated prefix once in full.
+            if (status == OOA_CORRUPT && first) {
+                reader = create(input);
+                first = i = 0;
+                continue;
+            }
+            check_packet(status, reader, packets_[i].offset);
+            ++i;
+        }
+        return reader;
+    }
+
+    const Point& locate(std::uint64_t frame) const {
+        if (frame >= frames()) throw std::out_of_range("range_out_of_bounds");
+        return *std::prev(std::upper_bound(points_.begin(), points_.end(), frame,
+            [](std::uint64_t f, const Point& p) { return f < p.frame; }));
+    }
+
+    void save() {
+        if (points_.size() == limit_) {
+            // Keep the origin and every second snapshot, including for
+            // irregular frame lengths. Never evict all early seek points.
+            interval_ *= 2;
+            std::size_t keep = 1;
+            for (std::size_t i = 2; i < points_.size(); i += 2)
+                points_[keep++] = std::move(points_[i]);
+            points_.resize(keep);
+            if (frames_ - points_.back().frame < interval_) return;
+        }
+        points_.push_back({frames_, packets_.size(), clone(live_, 0)});
+    }
+
+    ooa_render_result process(Worker& worker, std::uint64_t offset, std::span<const std::uint8_t> packet,
+                              Scratch& scratch, ooa_frame_info& decoded, ooa_dts_info* info = nullptr) const {
+        ooa_frame* raw{};
+        std::uint32_t used{};
+        const auto status = api_.dts_push(worker.reader.get(), packet.data(),
+                                           static_cast<std::uint32_t>(packet.size()), &used, &raw);
+        check_packet(status, worker.reader, offset);
+        std::unique_ptr<ooa_frame, decltype(api_.frame_release)> frame(raw, api_.frame_release);
+        decoded.struct_size = sizeof(decoded);
+        check(api_.frame_info(raw, &decoded));
+        if constexpr (Hd) {
+            if (info) {
+                info->struct_size = sizeof(*info);
+                check(api_.dts_frame_info(raw, info));
+            }
+        }
+        auto buffer = scratch.prepare(decoded.sample_count, channels_);
+        ooa_render_result result{};
+        result.struct_size = sizeof(result);
+        check(api_.renderer_process(worker.renderer.get(), raw, &buffer, &result));
+        return result;
+    }
+
+    ooa_render_result drain(Worker& worker, Scratch& scratch) const {
+        ooa_frame* frame{};
+        const auto end = api_.dts_finish(worker.reader.get(), &frame);
+        if (end != OOA_END) check(end);
+        ooa_render_result result{};
+        result.struct_size = sizeof(result);
+        const auto status = api_.renderer_drain(worker.renderer.get(), &result);
+        if (status == OOA_END) return result;
+        if (status != OOA_NEED_OUTPUT) check(status);
+        auto buffer = scratch.prepare(result.required_frames, channels_);
+        check(api_.renderer_drain_audio(worker.renderer.get(), &buffer, &result));
+        return result;
+    }
+};
+
+} // namespace detail
+
+// ABI 1.10. Clone both workers at each checkpoint. Packet offsets can refer
+// directly to interleaved MP4 samples in the caller's source.
+class DtsUhdSeekIndex : public detail::DtsSeekIndex<false> {
+public:
+    explicit DtsUhdSeekIndex(ooa_render_config config, std::uint64_t interval = 24000,
+                             std::size_t max_checkpoints = 128, std::span<const std::uint8_t> object_ids = {})
+        : DtsSeekIndex(config, dts_uhd_config(object_ids), interval, max_checkpoints) {}
+};
+
+// ABI 1.16. The renderer sets the epoch. The HD object reader supplies the
+// sample and byte origins of the first AU. read() restores the renderer and
+// rebuilds decoder history separately. Cost counts all bytes and decoder
+// preroll submissions, including a retry. preroll_frames starts at the
+// renderer checkpoint, just as for UHD.
+class DtsHdSeekIndex : public detail::DtsSeekIndex<true> {
+public:
+    DtsHdSeekIndex(ooa_render_config config, const ooa_dts_config& reader,
+                   std::uint64_t interval = 24000, std::size_t max_checkpoints = 128)
+        : DtsSeekIndex(config, reader, interval, max_checkpoints) {}
+};
+
+} // namespace ooa

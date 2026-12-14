@@ -168,7 +168,7 @@ inline Bytes tail(unsigned count, unsigned frame, unsigned centre = 58,
 
 template <class Signal = decltype(&dts_fixture::sample)>
 inline Bytes packet(const Bytes& extension, bool residual = false, Signal bed = dts_fixture::sample,
-                    bool small = false) {
+                    bool small = false, bool static_fields = true) {
     Bytes body;
     if (small) append_sets(body, {{6, 0, 0x3f, residual}}, 24, false, {}, bed);
     else append_sets(body, {{6, 0, 0x627, residual}, {2, 6, 0x180}}, 24, false, {}, bed);
@@ -181,7 +181,7 @@ inline Bytes packet(const Bytes& extension, bool residual = false, Signal bed = 
     header.put(5, 15); header.put(3, 0); header.put(5, 10); header.crc(4);
     append(header.data, body);
     auto au = core(192, true);
-    append(au, wrap_xll(header.data, small ? 6 : 8, 24, true));
+    append(au, wrap_xll(header.data, small ? 6 : 8, 24, true, true, 512, static_fields));
     return au;
 }
 

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 15u
+#define OOA_ABI_MINOR 16u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1265,6 +1265,15 @@ enum {
     OOA_DTS_FOLD_COMPONENTS = 3, /* One declaration with separate C, L, R planes. */
     OOA_DTS_FOLD_MIXED = 4       /* Explicit rows and approximate position gains. */
 };
+/* ABI 1.16. Bits in ooa_dts_info.hd_au_flags only. */
+enum {
+    /* This AU supplies the static ExSS mapping. Audio and inverse fold
+       history may still be required. */
+    OOA_DTS_HD_STATIC_FIELDS = 1u,
+    /* At least one main XLL channel codes a difference from the Core.
+       Reproducing continuous PCM may require all preceding AUs. */
+    OOA_DTS_HD_CORE_RESIDUAL = 2u
+};
 enum { OOA_DTS_MAX_OBJECT_IDS = 32 };
 enum {
     OOA_DTS_UNKNOWN, OOA_DTS_CORE, OOA_DTS_ES, OOA_DTS_96_24,
@@ -1308,6 +1317,9 @@ typedef struct {
        delivered point index using position-derived inverse folding.
        Both fields are zero for channel and UHD presentations. */
     uint32_t hd_declarations, hd_position_mask;
+    /* ABI 1.16. Per-AU flags for HD objects. Zero for channel and UHD
+       presentations. Read only when written_size covers this field. */
+    uint32_t hd_au_flags;
 } ooa_dts_info;
 
 /* create/receive clear the output handle before validation. Frame getters,

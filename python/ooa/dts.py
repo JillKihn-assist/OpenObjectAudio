@@ -14,6 +14,8 @@ from .scene import NativeFrame, _has_field
 PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x", "hd_ma_x_imax", "express", "uhd_xll")
 PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2, "hd_mode1_v1": 3, "hd_objects_v1": 4}
 HD_FOLDS = {1: "explicit", 2: "position", 3: "components", 4: "mixed"}
+HD_STATIC_FIELDS = 1
+HD_CORE_RESIDUAL = 2
 SELECT_OBJECTS = 4
 MAX_OBJECT_IDS = 32
 
@@ -28,7 +30,7 @@ class Info(C.Structure):
     _fields_ = OUT_HEADER + [("profile", U32), ("compatibility_fallback", U32),
                              ("standard_heights", U32), ("access_unit_bytes", U32),
                              ("available_ids", U32 * 8), ("active_ids", U32 * 8), ("hd_fold", U32),
-                             ("hd_declarations", U32), ("hd_position_mask", U32)]
+                             ("hd_declarations", U32), ("hd_position_mask", U32), ("hd_au_flags", U32)]
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,8 @@ class DtsInfo:
     hd_fold: str | None = None
     hd_declarations: int | None = None
     hd_position_ids: tuple[int, ...] | None = None
+    hd_static_fields: bool | None = None
+    hd_core_residual: bool | None = None
 
 
 def _ids(words) -> tuple[int, ...]:
@@ -65,12 +69,16 @@ class DtsFrame(NativeFrame):
             available, active = _ids(info.available_ids), _ids(info.active_ids)
         fold = HD_FOLDS.get(info.hd_fold) if _has_field(info, "hd_fold") else None
         declarations = position_ids = None
+        static_fields = core_residual = None
         if _has_field(info, "hd_declarations") and info.hd_declarations:
             declarations = info.hd_declarations
             if _has_field(info, "hd_position_mask"):
                 position_ids = _ids((info.hd_position_mask,))
+            if _has_field(info, "hd_au_flags"):
+                static_fields = bool(info.hd_au_flags & HD_STATIC_FIELDS)
+                core_residual = bool(info.hd_au_flags & HD_CORE_RESIDUAL)
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
-                       available, active, fold, declarations, position_ids)
+                       available, active, fold, declarations, position_ids, static_fields, core_residual)
 
 
 def _timeline(epoch: int, start_sample: int, source_byte_offset: int):

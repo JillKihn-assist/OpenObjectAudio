@@ -18,6 +18,7 @@ extern "C" {
 #include <numeric>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -44,21 +45,38 @@ bool truehd(const AVCodecParameters& codec) {
 struct TrackClock {
     AVRational pcm;
     unsigned frames_per_au;
+    std::string codec;
+    // mlpa fragments use the PCM clock. Other tracks may express the same
+    // AU in a different integral number of media ticks.
+    unsigned fragment_ticks{frames_per_au};
+};
+
+TrackClock packet_clock(const AVStream& stream, unsigned frames_per_au, const char* codec) {
+    const AVRational pcm{1, stream.codecpar->sample_rate};
+    if (pcm.den <= 0) throw std::runtime_error("invalid " + std::string(codec) + " track sample rate");
+    // trun durations are uint32_t. fragment_index checks exact agreement
+    // with the coded AU before using the duration for any fragment.
+    const auto ticks = av_rescale_q(frames_per_au, pcm, stream.time_base);
+    return {pcm, frames_per_au, codec, static_cast<unsigned>(ticks)};
+}
+
+struct TruehdRate {
+    unsigned frames_per_au;
     int rate_code;
 };
 
-TrackClock track_clock(int rate) {
+TruehdRate truehd_rate(int rate) {
     for (int shift = 0; shift <= 2; ++shift) {
-        if (rate == (48000 << shift)) return {{1, rate}, 40u << shift, shift};
-        if (rate == (44100 << shift)) return {{1, rate}, 40u << shift, 8 + shift};
+        if (rate == (48000 << shift)) return {40u << shift, shift};
+        if (rate == (44100 << shift)) return {40u << shift, 8 + shift};
     }
     throw std::runtime_error("unsupported TrueHD track sample rate");
 }
 
 // Count nominal frames before the demuxer distributes Block padding across
 // laces. The decoder emits only the valid prefix of a terminating AU.
-std::int64_t packet_samples(const AVPacket& packet, int rate) {
-    const auto clock = track_clock(rate);
+std::int64_t truehd_samples(const AVPacket& packet, int rate) {
+    const auto clock = truehd_rate(rate);
     std::span<const std::uint8_t> bytes(packet.data, static_cast<std::size_t>(packet.size));
     std::int64_t count = 0;
     while (!bytes.empty()) {
@@ -138,6 +156,7 @@ using cli::edit_window;
 
 struct Timeline {
     std::deque<Window> windows{{0, INT64_MAX}};
+    std::int64_t minimum_frames{};
     std::optional<std::deque<FragmentRun>> fragment_runs{};
 };
 
@@ -187,7 +206,7 @@ RunDefaults run_defaults(Box header, const FragmentTrack& track, std::int64_t mo
 // FFmpeg expands the sample table into packets for the selected track.
 // Discarded tracks still occupy ranges of the shared mdat.
 FragmentRun media_run(Box run, const RunDefaults& defaults, const Box& media,
-                      std::int64_t previous_end, unsigned frames_per_au) {
+                      std::int64_t previous_end, const TrackClock& audio) {
     const auto fields = run.field(0, 4);
     const auto count = run.field(4, 4);
     const auto offset = fields & 1 ? static_cast<std::int32_t>(run.field(8, 4)) : 0;
@@ -198,8 +217,8 @@ FragmentRun media_run(Box run, const RunDefaults& defaults, const Box& media,
         static_cast<std::uint64_t>(run.end - run.begin) != prefix + count * bytes)
         throw std::runtime_error("invalid MP4 fragment run");
     const auto begin = defaults.base + offset;
-    if (defaults.selected && !(fields & 0x100) && defaults.duration != frames_per_au)
-        throw std::runtime_error("invalid fragmented TrueHD sample duration");
+    if (defaults.selected && !(fields & 0x100) && defaults.duration != audio.fragment_ticks)
+        throw std::runtime_error("invalid fragmented " + audio.codec + " sample duration");
 
     std::uint64_t length = count * defaults.size;
     const bool durations = fields & 0x100, sizes = fields & 0x200;
@@ -212,8 +231,8 @@ FragmentRun media_run(Box run, const RunDefaults& defaults, const Box& media,
         for (std::uint64_t i = 0; i < count; ++i) {
             if (!run.input.read(reinterpret_cast<char*>(row), bytes))
                 throw std::runtime_error("truncated MP4 fragment run");
-            if (defaults.selected && durations && AV_RB32(row) != frames_per_au)
-                throw std::runtime_error("invalid fragmented TrueHD sample duration");
+            if (defaults.selected && durations && AV_RB32(row) != audio.fragment_ticks)
+                throw std::runtime_error("invalid fragmented " + audio.codec + " sample duration");
             if (sizes) {
                 const auto size = AV_RB32(row + (durations ? 4 : 0));
                 if (!size) throw std::runtime_error("empty MP4 fragment sample");
@@ -228,7 +247,7 @@ FragmentRun media_run(Box run, const RunDefaults& defaults, const Box& media,
 
 // A local sidx or a file-wide sidx can both describe successive moof/mdat
 // pairs. The first offset is relative to the end of this particular sidx.
-void segment_index(Box index, FragmentTracks& tracks, std::uint64_t time, unsigned rate) {
+void segment_index(Box index, FragmentTracks& tracks, std::uint64_t time, unsigned media_scale) {
     auto& track = fragment_track(tracks, index);
     const auto width = index.time_width(0);
     const auto scale = index.field(8, 4);
@@ -239,7 +258,7 @@ void segment_index(Box index, FragmentTracks& tracks, std::uint64_t time, unsign
     if (track.references || !scale || !count || count > UINT16_MAX ||
         count * 12 != static_cast<std::uint64_t>(index.end - index.begin) ||
         offset > static_cast<std::uint64_t>(INT64_MAX - index.end) ||
-        (track.selected && (scale != rate || start != time)))
+        (track.selected && (scale != media_scale || start != time)))
         throw std::runtime_error("invalid MP4 segment index");
     // Sparse companion tracks may skip audio-only fragments. Their
     // navigation offsets do not describe the selected stream. Validate
@@ -298,9 +317,11 @@ void random_access_index(Box data, FragmentTracks& tracks, const FragmentTrack& 
 }
 
 std::deque<FragmentRun> fragment_index(Box data, Box extensions, const AVStream& stream,
-                                       const std::set<std::uint64_t>& track_ids, TrackClock audio_clock) {
-    if (stream.time_base.num != 1 || stream.time_base.den != audio_clock.pcm.den)
-        throw std::runtime_error("fragmented TrueHD media clock must match the sample rate");
+                                       const std::set<std::uint64_t>& track_ids, const TrackClock& audio_clock) {
+    const auto ticks = audio_clock.fragment_ticks;
+    if (stream.time_base.num != 1 ||
+        av_compare_ts(ticks, stream.time_base, audio_clock.frames_per_au, audio_clock.pcm) != 0)
+        throw std::runtime_error("fragmented " + audio_clock.codec + " media clock cannot represent the AU duration exactly");
     FragmentTracks tracks;
     const auto selected = static_cast<unsigned>(stream.id);
     while (auto defaults = extensions.next("trex")) {
@@ -312,14 +333,14 @@ std::deque<FragmentRun> fragment_index(Box data, Box extensions, const AVStream&
             throw std::runtime_error("invalid MP4 fragment track defaults");
     }
     const auto found = tracks.find(selected);
-    if (found == tracks.end()) throw std::runtime_error("missing TrueHD fragment defaults");
+    if (found == tracks.end()) throw std::runtime_error("missing " + audio_clock.codec + " fragment defaults");
     const auto& audio = found->second;
     std::deque<FragmentRun> audio_runs;
     std::vector<FragmentRun> ranges;
     std::uint64_t time = 0, sequence = 1;
     while (data.begin != data.end && !data.starts_with("mfra")) {
         while (data.starts_with("sidx"))
-            segment_index(data.take("sidx"), tracks, time, static_cast<unsigned>(audio_clock.pcm.den));
+            segment_index(data.take("sidx"), tracks, time, static_cast<unsigned>(stream.time_base.den));
         const auto start = data.begin;
         auto moof = data.take("moof");
         auto media = data.take("mdat");
@@ -345,16 +366,16 @@ std::deque<FragmentRun> fragment_index(Box data, Box extensions, const AVStream&
             std::uint64_t count = 0;
             do {
                 const auto run = media_run(part.take("trun"), defaults, media,
-                                           count ? implicit : 0, audio_clock.frames_per_au);
+                                           count ? implicit : 0, audio_clock);
                 implicit = run.end;
                 count += run.remaining;
                 ranges.push_back(run);
                 if (track.selected) audio_runs.push_back(run);
             } while (part.begin != part.end);
             if (track.selected) {
-                if (timestamp != time || count > (INT64_MAX - time) / audio_clock.frames_per_au)
+                if (timestamp != time || count > (INT64_MAX - time) / ticks)
                     throw std::runtime_error("invalid MP4 fragment decode time or sample count");
-                const auto duration = count * audio_clock.frames_per_au;
+                const auto duration = count * ticks;
                 check_segment(track, start, media.end, duration);
                 time += duration;
             }
@@ -368,7 +389,7 @@ std::deque<FragmentRun> fragment_index(Box data, Box extensions, const AVStream&
         }
         if (!number || media.begin != media.end) throw std::runtime_error("unclaimed MP4 fragment payload");
     }
-    if (audio_runs.empty()) throw std::runtime_error("missing TrueHD fragments");
+    if (audio_runs.empty()) throw std::runtime_error("missing " + audio_clock.codec + " fragments");
     for (const auto& [id, track] : tracks)
         if (track.references) throw std::runtime_error("incomplete MP4 segment index");
     if (data.begin != data.end) random_access_index(data, tracks, audio);
@@ -376,7 +397,7 @@ std::deque<FragmentRun> fragment_index(Box data, Box extensions, const AVStream&
 }
 
 // media_time uses the track timescale, segment_duration the movie timescale.
-Timeline movie_timeline(const char* path, const AVStream& stream, TrackClock audio_clock) {
+Timeline movie_timeline(const std::filesystem::path& path, const AVStream& stream, const TrackClock& audio_clock) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     Box data{file, 0, file.tellg()};
     auto movie = data.next("moov");
@@ -432,14 +453,15 @@ Timeline movie_timeline(const char* path, const AVStream& stream, TrackClock aud
             if (ticks < 0) throw std::runtime_error("MP4 edit exceeds media clock");
             earliest_start = start + static_cast<std::uint64_t>(ticks);
         }
-        const auto window = edit_window(start, duration, media, clock, audio_clock.pcm);
+        const auto window = edit_window(start, duration, media, clock, audio_clock.pcm, &timeline.minimum_frames);
         if (i == 0) timeline.windows.clear();
         if (window.begin < window.end) timeline.windows.push_back(window);
     }
+    if (timeline.windows.empty()) throw std::runtime_error("MP4 edits select no PCM samples");
     return timeline;
 }
 
-struct Segment {
+struct TruehdSegment {
     unsigned skip;
     std::optional<std::int64_t> pts{};
     std::uint16_t next_clock{};
@@ -448,7 +470,7 @@ struct Segment {
     // AUs. Compare the missing samples allowed by timestamp quantization
     // with the 16-bit clock. AU alignment repeats after one common period.
     bool possible_wrap(std::int64_t elapsed, std::int64_t samples, AVRational clock,
-                       TrackClock audio) const {
+                       const TrackClock& audio) const {
         if (!next_clock) return true;
         const auto lo = av_rescale_q_rnd(elapsed - 1, clock, audio.pcm, AV_ROUND_UP);
         const auto hi = av_rescale_q_rnd(av_sat_add64(elapsed, 1), clock, audio.pcm, AV_ROUND_DOWN);
@@ -482,9 +504,8 @@ struct Segment {
         return true;
     }
 };
-} // namespace
 
-bool TruehdContainer::recognizes(std::istream& input) {
+bool probe_container(std::istream& input, const char* rewind_error) {
     const auto state = input.rdstate();
     const auto start = input.tellg();
     if (start < 0) {
@@ -495,23 +516,32 @@ bool TruehdContainer::recognizes(std::istream& input) {
     input.read(reinterpret_cast<char*>(bytes.data()), 2048);
     const int size = static_cast<int>(input.gcount());
     input.clear();
-    if (!input.seekg(start)) throw std::runtime_error("cannot rewind TrueHD input");
+    if (!input.seekg(start)) throw std::runtime_error(rewind_error);
     AVProbeData probe{"", bytes.data(), size, nullptr};
     const auto* format = av_probe_input_format(&probe, 1);
     if (!format) return false;
     const std::string_view name(format->name);
     return name == "matroska,webm" || name.starts_with("mov,");
 }
+} // namespace
 
-struct TruehdContainer::State {
+bool TruehdContainer::recognizes(std::istream& input) {
+    return probe_container(input, "cannot rewind TrueHD input");
+}
+
+bool cli::TimedAudioInput::recognizes(std::istream& input) {
+    return probe_container(input, "cannot rewind audio input");
+}
+
+struct cli::TimedAudioInput::State {
     cli::InputFile input;
     const TrackClock audio_clock;
     cli::Packet packet = cli::make_packet();
     std::optional<DemuxErrors> errors;
     Timeline timeline;
-    std::optional<Segment> segment;
+    std::optional<TruehdSegment> segment;
     bool ended{};
-    std::int64_t position{};
+    std::int64_t position{}, packet_frames{};
     std::int64_t anchor_pts{AV_NOPTS_VALUE}, anchor_sample{};
     struct Run {
         std::int64_t frames;
@@ -519,24 +549,37 @@ struct TruehdContainer::State {
     };
     std::deque<Run> pending;
 
+    State(const std::filesystem::path& path, std::optional<unsigned> stream_index,
+          PacketCodec codec, unsigned frames_per_au)
+        : input(path, stream_index, codec),
+          audio_clock(packet_clock(input.stream(), frames_per_au, codec.name)) {
+        if (!input.mov() && !input.matroska()) throw std::runtime_error("expected Matroska or MP4");
+        open_timeline(path);
+    }
+
     State(const char* path, std::optional<unsigned> stream_index, std::optional<unsigned> selection)
-        : input(path, stream_index, {"TrueHD", truehd, packet_samples, true}),
-          audio_clock(track_clock(input.stream().codecpar->sample_rate)) {
+        : input(path, stream_index, {"TrueHD", truehd, truehd_samples, true}),
+          audio_clock{{1, input.stream().codecpar->sample_rate},
+                      truehd_rate(input.stream().codecpar->sample_rate).frames_per_au, "TrueHD"} {
+        if (selection && !input.matroska()) throw std::runtime_error("TrueHD segments require Matroska");
+        if (!input.matroska() && (!input.mov() || input.stream().codecpar->codec_tag != MKTAG('m', 'l', 'p', 'a')))
+            throw std::runtime_error("expected Matroska A_TRUEHD or MP4 mlpa");
+        if (selection) segment.emplace(*selection);
+        open_timeline(path);
+    }
+
+    void open_timeline(const std::filesystem::path& path) {
         const auto& stream = input.stream();
         const auto& codec = *stream.codecpar;
-        if (selection && !input.matroska()) throw std::runtime_error("TrueHD segments require Matroska");
         input.discard_other_streams();
-        if (input.mov() && codec.codec_tag == MKTAG('m', 'l', 'p', 'a')) {
+        if (input.mov()) {
             timeline = movie_timeline(path, stream, audio_clock);
-        } else if (input.matroska()) {
+        } else {
             // CodecDelay is track-wide. Block DiscardPadding is independent.
             if (codec.initial_padding < 0) throw std::runtime_error("invalid Matroska CodecDelay");
             timeline.windows.front().begin = codec.initial_padding;
-            if (selection) segment.emplace(*selection);
             // FFmpeg skips unselected tracks before parsing their lacing.
             errors.emplace();
-        } else {
-            throw std::runtime_error("expected Matroska A_TRUEHD or MP4 mlpa");
         }
     }
 
@@ -563,7 +606,7 @@ struct TruehdContainer::State {
             gap = av_compare_ts(av_sat_sub64(elapsed, 1), clock, samples, pcm) > 0;
             if ((gap && (!segment || segment->possible_wrap(elapsed, samples, clock, audio_clock))) ||
                 av_compare_ts(av_sat_add64(elapsed, 1), clock, samples, pcm) < 0)
-                throw std::runtime_error("discontinuous Matroska TrueHD timeline at byte " +
+                throw std::runtime_error("discontinuous Matroska " + audio_clock.codec + " timeline at byte " +
                                          std::to_string(block.pos));
         }
         if (segment && (first || gap) &&
@@ -580,9 +623,9 @@ struct TruehdContainer::State {
 
     void check_fragment(std::int64_t count) {
         auto& runs = *timeline.fragment_runs;
-        if (runs.empty() || count != audio_clock.frames_per_au || packet->duration != count ||
+        if (runs.empty() || count != audio_clock.frames_per_au || packet->duration != audio_clock.fragment_ticks ||
             (packet->flags & AV_PKT_FLAG_DISCARD))
-            throw std::runtime_error("expected one full TrueHD AU per fragmented MP4 sample");
+            throw std::runtime_error("expected one full " + audio_clock.codec + " AU per fragmented MP4 sample");
         auto& part = runs.front();
         if (packet->pos != part.next_byte || packet->size > part.end - part.next_byte)
             throw std::runtime_error("MP4 packet outside its fragment");
@@ -604,7 +647,7 @@ struct TruehdContainer::State {
             if (packet->pts != packet->dts ||
                 packet->pts < av_rescale_q_rnd(position, pcm, clock, AV_ROUND_DOWN) ||
                 packet->pts > av_rescale_q_rnd(position, pcm, clock, AV_ROUND_UP))
-                throw std::runtime_error("discontinuous MP4 TrueHD timeline");
+                throw std::runtime_error("discontinuous MP4 " + audio_clock.codec + " timeline");
             if (timeline.fragment_runs) {
                 check_fragment(count);
             } else if (stream.duration > 0 &&
@@ -640,51 +683,71 @@ struct TruehdContainer::State {
         const auto* block = input.matroska() ? input.peek_block_start() : nullptr;
         const bool read = (!block || check_block_clock(*block)) &&
                           input.read(packet.get(), samples, !segment || !segment->skip);
-        if (errors && DemuxErrors::failed) throw std::runtime_error("TrueHD container demux error");
+        if (errors && DemuxErrors::failed) throw std::runtime_error(audio_clock.codec + " container demux error");
         if (!read) {
             if (timeline.fragment_runs && !timeline.fragment_runs->empty())
                 throw std::runtime_error("missing MP4 fragment samples");
+            if (position < timeline.minimum_frames)
+                throw std::runtime_error("MP4 edit extends past the audio track");
             if (segment && !segment->pts) throw std::runtime_error("TrueHD segment not found");
             return false;
         }
-        if (position > INT64_MAX - samples.count) throw std::runtime_error("TrueHD sample clock overflow");
+        if (position > INT64_MAX - samples.count) throw std::runtime_error(audio_clock.codec + " sample clock overflow");
         if (segment) segment->next_clock = static_cast<std::uint16_t>(segment->next_clock + samples.count);
         // Advance the absolute track position through earlier segments for
         // CodecDelay. Only the selected segment contributes to the PCM queue.
         if (!segment || !segment->skip) cuts(samples);
         position += samples.count;
+        packet_frames = samples.count;
         return true;
     }
 };
 
 TruehdContainer::TruehdContainer(const char* path, std::optional<unsigned> stream_index,
                                  std::optional<unsigned> segment)
-    : state_(std::make_unique<State>(path, stream_index, segment)) {}
+    : TimedAudioInput(std::make_unique<State>(path, stream_index, segment)) {}
 
 TruehdContainer::~TruehdContainer() = default;
-
-unsigned TruehdContainer::stream_index() const {
-    return static_cast<unsigned>(state_->input.stream().index);
-}
-
-bool TruehdContainer::matroska() const {
-    return state_->input.matroska();
-}
 
 std::optional<std::int64_t> TruehdContainer::segment_pts() const {
     return state_->segment ? state_->segment->pts : std::nullopt;
 }
 
-std::pair<int, int> TruehdContainer::time_base() const {
+namespace cli {
+TimedAudioInput::TimedAudioInput(const std::filesystem::path& path, std::optional<unsigned> stream_index,
+                                 PacketCodec codec, unsigned frames_per_au)
+    : state_(std::make_unique<State>(path, stream_index, codec, frames_per_au)) {}
+
+TimedAudioInput::TimedAudioInput(std::unique_ptr<State> state) : state_(std::move(state)) {}
+
+TimedAudioInput::~TimedAudioInput() = default;
+
+unsigned TimedAudioInput::stream_index() const {
+    return static_cast<unsigned>(state_->input.stream().index);
+}
+
+bool TimedAudioInput::matroska() const {
+    return state_->input.matroska();
+}
+
+std::pair<int, int> TimedAudioInput::time_base() const {
     const auto time_base = state_->input.stream().time_base;
     return {time_base.num, time_base.den};
 }
 
-std::int64_t TruehdContainer::packet_position() const {
+std::int64_t TimedAudioInput::packet_position() const {
     return state_->packet->pos;
 }
 
-std::span<const std::uint8_t> TruehdContainer::next() {
+std::int64_t TimedAudioInput::packet_pts() const {
+    return state_->packet->pts;
+}
+
+std::int64_t TimedAudioInput::packet_samples() const {
+    return state_->packet_frames;
+}
+
+std::span<const std::uint8_t> TimedAudioInput::next() {
     auto& state = *state_;
     if (state.ended) return {};
     do {
@@ -697,9 +760,9 @@ std::span<const std::uint8_t> TruehdContainer::next() {
     return {state.packet->data, static_cast<std::size_t>(state.packet->size)};
 }
 
-TruehdSlice TruehdContainer::take(unsigned frames) {
+AudioSlice TimedAudioInput::take(unsigned frames) {
     auto& pending = state_->pending;
-    if (pending.empty()) throw std::runtime_error("PCM exceeds TrueHD container timeline");
+    if (pending.empty()) throw std::runtime_error("PCM exceeds " + state_->audio_clock.codec + " container timeline");
     auto& run = pending.front();
     const auto count = static_cast<unsigned>(std::min<std::int64_t>(frames, run.frames));
     const auto keep = run.keep;
@@ -707,3 +770,4 @@ TruehdSlice TruehdContainer::take(unsigned frames) {
     if (!run.frames) pending.pop_front();
     return {count, keep};
 }
+} // namespace cli
