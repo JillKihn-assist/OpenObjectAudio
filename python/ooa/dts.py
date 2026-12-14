@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Read DTS channel beds and DTS-UHD XLL point objects as native scene frames."""
+"""Read DTS channel beds, experimental DTS-HD mode 1 scenes and DTS-UHD point objects."""
 from __future__ import annotations
 
 import ctypes as C
@@ -8,11 +8,11 @@ from itertools import islice
 from typing import Iterable, Iterator
 
 from . import (ACCESS_UNIT, BYTE_STREAM, END, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
-               ClosedError, Error, _decoder_diagnostic, signed, sized, unsigned)
+               CapabilityError, ClosedError, Error, _decoder_diagnostic, signed, sized, unsigned)
 from .scene import NativeFrame, _has_field
 
 PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x", "hd_ma_x_imax", "express", "uhd_xll")
-PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2}
+PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2, "hd_mode1_v1": 3}
 SELECT_OBJECTS = 4
 MAX_OBJECT_IDS = 32
 
@@ -55,7 +55,8 @@ class DtsFrame(NativeFrame):
             raise Error("dts_frame_info", status)
         profile = PROFILES[info.profile] if info.profile < len(PROFILES) else str(info.profile)
         available = active = None
-        if profile == "uhd_xll" and _has_field(info, "active_ids"):
+        # Mode 1 keeps the channel backend's profile and reports its point indices.
+        if _has_field(info, "active_ids") and (profile == "uhd_xll" or any(info.available_ids)):
             available, active = _ids(info.available_ids), _ids(info.active_ids)
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
                        available, active)
@@ -77,6 +78,7 @@ class DtsReader:
 
     For uhd_objects, object_ids selects 1–32 distinct bitstream object or group IDs
     before group masks apply. None uses stream defaults. Reset and clone keep the selection.
+    hd_mode1_v1 delivers a 7.1.4 bed and all bound points. It supports preroll.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
@@ -86,7 +88,7 @@ class DtsReader:
         if input_mode not in ("byte_stream", "access_unit"):
             raise ValueError("input_mode must be byte_stream or access_unit")
         if presentation not in PRESENTATIONS:
-            raise ValueError("presentation must be auto, compatibility_bed or uhd_objects")
+            raise ValueError(f"presentation must be one of {', '.join(PRESENTATIONS)}")
         config = sized(Config)
         if object_ids is not None:
             if presentation != "uhd_objects":
@@ -97,7 +99,11 @@ class DtsReader:
             config.required_flags = SELECT_OBJECTS
             config.object_count = len(ids)
             config.object_ids[:len(ids)] = ids
-        library.require("dts_uhd_objects" if presentation == "uhd_objects" else "dts_decode")
+        if presentation == "hd_mode1_v1":
+            if not library.can_decode_dts_mode1():
+                raise CapabilityError(presentation)
+        else:
+            library.require("dts_uhd_objects" if presentation == "uhd_objects" else "dts_decode")
         config.input_mode = BYTE_STREAM if input_mode == "byte_stream" else ACCESS_UNIT
         config.presentation = PRESENTATIONS[presentation]
         config.epoch, config.start_sample, config.source_byte_offset = _timeline(epoch, start_sample, source_byte_offset)

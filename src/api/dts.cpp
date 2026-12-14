@@ -9,7 +9,7 @@
 #include <ooa/dts_scene.hpp>
 #endif
 
-struct ObjectStream {
+struct UhdStream {
     ooa::DtsUhdDirectoryProbe directory;
     ooa::DtsUhdSceneDecoder decoder;
 };
@@ -18,24 +18,25 @@ struct ooa_dts_reader {
     ooa_dts_reader(const ooa_dts_config& c, std::bitset<256> selected)
         : packets(c.input_mode == OOA_ACCESS_UNIT),
 #ifdef OOA_HAVE_DTS
-          decoder(c.presentation == OOA_DTS_COMPATIBILITY_BED
-                      ? ooa::DtsPresentation::compatibility_bed : ooa::DtsPresentation::automatic),
+          decoder(c.presentation == OOA_DTS_COMPATIBILITY_BED ? ooa::DtsPresentation::compatibility_bed :
+                  c.presentation == OOA_DTS_HD_MODE1_V1 ? ooa::DtsPresentation::hd_mode1_v1 :
+                  ooa::DtsPresentation::automatic),
 #endif
           epoch(c.epoch), origin(c.source_byte_offset), sample(c.start_sample) {
         if (c.presentation == OOA_DTS_UHD_OBJECTS)
-            objects.emplace(ObjectStream{{}, ooa::DtsUhdSceneDecoder(selected)});
+            uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected)});
     }
 
     ooa_dts_reader(const ooa_dts_reader& source, uint64_t new_epoch)
         : phase(source.phase), packets(source.packets), framer(source.framer.checkpoint()),
-          objects(ObjectStream{source.objects->directory, source.objects->decoder.clone(new_epoch)}),
+          uhd(UhdStream{source.uhd->directory, source.uhd->decoder.clone(new_epoch)}),
           epoch(new_epoch), origin(source.origin), bytes(source.bytes), au(source.au), sample(source.sample) {}
 
     enum class Phase { initial, feeding, draining };
     Phase phase{};
     bool packets{};
     ooa::dts::Framer framer;
-    std::optional<ObjectStream> objects;
+    std::optional<UhdStream> uhd;
 #ifdef OOA_HAVE_DTS
     ooa::DtsDecoder decoder;
     uint32_t rate{};
@@ -99,13 +100,13 @@ ooa_status channel_error(ooa_dts_reader& r, const ooa::DtsPcmResult& pcm) {
 #endif
 
 ooa_status deliver(ooa_dts_reader& r, std::shared_ptr<const ooa::SceneFrame> scene,
-                   ooa_dts_info metadata, ooa_frame** out) {
+                   ooa_dts_info metadata, uint32_t intent, ooa_frame** out) {
     auto frame = std::make_unique<ooa_frame>();
     frame->scene = std::move(scene);
     auto& info = frame->info;
     fill_info(info, frame->scene->data().info);
     info.profile = OOA_SCENE_PROFILE;
-    info.intent = r.objects ? OOA_COMPLETE_SCENE : OOA_BASE_AUDIO;
+    info.intent = intent;
     info.base_decoded = info.source_known = info.scene_bound = 1;
     info.sequence = info.access_unit = r.au;
     info.source_byte_offset = r.origin + r.bytes;
@@ -124,10 +125,15 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
         return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_INPUT, "DTS byte offset overflow", r.bytes);
     ooa_dts_info metadata{};
     metadata.access_unit_bytes = static_cast<uint32_t>(packet.size());
-    if (r.objects) {
+    const auto record = [&](unsigned id, bool active) {
+        const auto bit = UINT32_C(1) << (id % 32);
+        metadata.available_ids[id / 32] |= bit;
+        if (active) metadata.active_ids[id / 32] |= bit;
+    };
+    if (r.uhd) {
         if (r.sample > INT64_MAX - directory.samples)
             return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_TIMELINE, "DTS sample clock overflow", r.bytes);
-        auto scene = r.objects->decoder.decode(directory, r.epoch, r.sample);
+        auto scene = r.uhd->decoder.decode(directory, r.epoch, r.sample);
         if (!scene) {
             using Stage = ooa::DtsUhdSceneStage;
             const auto stage = scene.stage == Stage::audio ? OOA_STAGE_BASE :
@@ -138,14 +144,9 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
             return fail(r, code, stage, scene.error.data(), r.bytes);
         }
         metadata.profile = OOA_DTS_UHD_XLL;
-        const auto record = [&](unsigned id, bool active) {
-            const auto bit = UINT32_C(1) << (id % 32);
-            metadata.available_ids[id / 32] |= bit;
-            if (active) metadata.active_ids[id / 32] |= bit;
-        };
         for (const auto& source : scene.metadata.sources) record(source.object_id, source.active);
         for (const auto& group : scene.metadata.groups) record(group.id, group.active);
-        return deliver(r, std::move(scene.frame), metadata, out);
+        return deliver(r, std::move(scene.frame), metadata, OOA_COMPLETE_SCENE, out);
     }
 #ifdef OOA_HAVE_DTS
     auto pcm = r.decoder.decode(packet);
@@ -157,16 +158,18 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
         return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_TIMELINE, "DTS sample clock overflow", r.bytes);
     auto scene = ooa::bind_dts_scene(pcm, r.epoch, r.sample);
     if (!scene)
-        return fail(r, OOA_BINDING_UNRESOLVED, OOA_STAGE_BINDING, "DTS speaker binding failed", r.bytes);
+        return fail(r, OOA_BINDING_UNRESOLVED, OOA_STAGE_BINDING, "DTS scene binding failed", r.bytes);
 
     metadata.profile = static_cast<uint32_t>(pcm.profile);
     metadata.standard_heights = pcm.standard_heights;
     metadata.compatibility_fallback = pcm.compatibility_fallback;
+    for (const auto& object : pcm.objects) record(object.index, true);
     if (r.au == 0) {
         r.roles = std::move(pcm.speakers);
         r.rate = pcm.sample_rate;
     }
-    return deliver(r, std::move(scene.frame), metadata, out);
+    const auto intent = pcm.objects.empty() ? OOA_BASE_AUDIO : OOA_COMPLETE_SCENE;
+    return deliver(r, std::move(scene.frame), metadata, intent, out);
 #else
     return OOA_UNSUPPORTED;
 #endif
@@ -182,8 +185,8 @@ ooa_status process(ooa_dts_reader& r, std::span<const uint8_t> input, uint32_t* 
         if (r.packets) {
             if (finish) return OOA_END;
             *consumed = static_cast<uint32_t>(input.size());
-            if (r.objects) {
-                auto parsed = r.objects->directory.probe_frame(input, true);
+            if (r.uhd) {
+                auto parsed = r.uhd->directory.probe_frame(input, true);
                 if (parsed.status != ooa::DtsProbeStatus::frame_ready)
                     return framing_error(r, parsed.error, r.bytes);
                 if (parsed.consumed_bytes != input.size())
@@ -192,8 +195,8 @@ ooa_status process(ooa_dts_reader& r, std::span<const uint8_t> input, uint32_t* 
             }
             return decode_unit(r, input, directory, out);
         }
-        const auto chunk = r.objects ? r.framer.read_uhd(input, r.objects->directory, directory)
-                                     : finish ? r.framer.finish() : r.framer.push(input);
+        const auto chunk = r.uhd ? r.framer.read_uhd(input, r.uhd->directory, directory)
+                                 : finish ? r.framer.finish() : r.framer.push(input);
         if (consumed) *consumed = static_cast<uint32_t>(chunk.consumed_bytes);
         switch (chunk.status) {
         case ooa::DtsProbeStatus::need_more: return OOA_NEED_INPUT;
@@ -217,7 +220,7 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
     ooa_dts_config c{};
     if (auto status = input(config, c, sizeof(uint32_t)); status != OOA_OK) return status;
     if (c.required_flags & ~uint32_t(OOA_DTS_SELECT_OBJECTS)) return OOA_UNSUPPORTED;
-    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_UHD_OBJECTS)
+    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_HD_MODE1_V1)
         return OOA_INVALID_ARGUMENT;
 #ifndef OOA_HAVE_DTS
     if (c.presentation != OOA_DTS_UHD_OBJECTS) return OOA_UNSUPPORTED;
@@ -249,7 +252,7 @@ void OOA_CALL dts_destroy(ooa_dts_reader* reader) noexcept { delete reader; }
 ooa_status OOA_CALL dts_preroll(ooa_dts_reader* reader, const uint8_t* bytes, uint32_t count) noexcept {
 #ifdef OOA_HAVE_DTS
     if (!reader || !bytes || !count) return OOA_INVALID_ARGUMENT;
-    if (reader->objects) return OOA_UNSUPPORTED;
+    if (reader->uhd) return OOA_UNSUPPORTED;
     if (reader->phase != Phase::initial || reader->diagnostic.status != OOA_OK) return OOA_INVALID_STATE;
     const auto status = guarded([&]() -> ooa_status {
         const auto pcm = reader->decoder.preroll({bytes, count});
@@ -291,9 +294,9 @@ ooa_status OOA_CALL dts_reset(ooa_dts_reader* reader, uint64_t epoch, int64_t sa
 #ifdef OOA_HAVE_DTS
     reader->decoder.reset();
 #endif
-    if (reader->objects) {
-        reader->objects->directory.reset();
-        reader->objects->decoder.reset();
+    if (reader->uhd) {
+        reader->uhd->directory.reset();
+        reader->uhd->decoder.reset();
     }
     reader->framer.reset();
     reader->phase = Phase::initial;
@@ -313,7 +316,7 @@ ooa_status OOA_CALL dts_clone(const ooa_dts_reader* reader, uint64_t new_epoch, 
     *out = nullptr;
 #ifdef OOA_HAVE_DTS_UHD
     if (!reader) return OOA_INVALID_ARGUMENT;
-    if (!reader->objects) return OOA_UNSUPPORTED;
+    if (!reader->uhd) return OOA_UNSUPPORTED;
     if (reader->phase == Phase::draining || reader->diagnostic.status != OOA_OK) return OOA_INVALID_STATE;
     return guarded([&]() -> ooa_status {
         *out = new ooa_dts_reader(*reader, new_epoch);

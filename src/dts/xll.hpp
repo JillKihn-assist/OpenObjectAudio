@@ -27,7 +27,7 @@ struct Fields {
 inline constexpr unsigned rates[]{8000, 16000, 32000, 64000, 128000, 22050, 44100, 88200,
                                   176400, 352800, 12000, 24000, 48000, 96000, 192000, 384000};
 
-// TS 102 114 Table 8-1. Both carriers bound the reader to the
+// TS 102 114 Table 8-1. The carriers bound the reader to the
 // CRC-protected fields between SYNCXLL and the checksum.
 inline void read_common(auto& header, DtsXllFrame& xll) {
     xll.version = header.read(4) + 1;
@@ -64,10 +64,10 @@ struct ChannelSet {
 };
 
 // Independent single-band sets without a speaker mapping matrix.
-enum class Carrier { height, uhd };
+enum class Carrier { height, uhd, mode1 };
 ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier);
 
-// One set for the fixed height extension, one or two per UHD audio chunk.
+// One set per HD extension layer, one or two per UHD audio chunk.
 // The return value is any remaining payload after the final coded segment.
 Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<const ChannelSet> sets,
                       Carrier carrier);

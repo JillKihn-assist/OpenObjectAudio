@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Raw DTS-UHD XLL object inspection, sample clocks and offline rendering."""
+"""DTS-HD Mode 1 and DTS-UHD scene inspection, clocks and offline rendering."""
 import argparse
 import hashlib
 import json
@@ -15,6 +15,9 @@ from dts_mp4_fixture import mp4, pcm_track, track
 
 
 GAIN = 23170 / 32768  # Q15 gain code 54 on waveform 0; waveform 1 is at unity.
+BED_714 = [(0, "front_left"), (1, "front_right"), (2, "centre"), (3, "lfe"),
+           (6, "side_left"), (7, "side_right"), (8, "rear_left"), (9, "rear_right"),
+           (10, "top_front_left"), (11, "top_front_right"), (16, "top_rear_left"), (17, "top_rear_right")]
 
 
 def source_pair(i):
@@ -78,6 +81,129 @@ class DtsCliTests(unittest.TestCase):
         self.assertEqual((report[-1]["type"], report[-1]["exported_samples"]), ("end", len(pcm[0])))
         self.assertTrue(all(math.isfinite(v) for plane in pcm for v in plane))
         return report, segment, pcm
+
+    def test_mode1_mixed_scene(self):
+        enabled = self.caps["abi_minor"] >= 13 and self.features["dts_decode"]
+        self.assertIs(self.caps["dts_hd_mode1_v1"], enabled)
+        if not enabled:
+            path = self.work / "d3.dts"
+            self.assertFalse(self.invoke("inspect", path, "--dts-hd-mode1", code=1).stdout)
+            self.invoke("render", path, "--dts-hd-mode1", "--target", "7.1.4", "-o", self.wav, code=1)
+            self.assertFalse(self.wav.exists() or self.sidecar.exists())
+            return
+        bed_signals = [role + 1 for role, _ in BED_714]
+        # The backend labels the one- and two-point fixtures MA X IMAX
+        # and the four-point fixture MA. The selected scene model is common.
+        for count, profile in ((1, 7), (2, 7), (4, 5)):
+            with self.subTest(objects=count):
+                path = self.work / f"d{count - 1}.dts"
+                data = path.read_bytes()
+                offsets = [0, data.index(bytes.fromhex("7ffe8001"), 4), len(data)]
+                report = rows(self.invoke("inspect", path, "--dts-hd-mode1", "--stream", "0").stdout)
+                self.assertEqual((report[0]["codec"], report[0]["time_base"]), ("dts_hd_mode1_v1", [1, 48000]))
+                self.assertEqual((report[-1]["frames"], report[-1]["packets"]), (2, None))
+                frames = [r for r in report if r["type"] == "frame"]
+                self.assertEqual(len(frames), 2)
+                points = [256 + n for n in range(count)]
+                for n, row in enumerate(frames):
+                    self.assertEqual((row["au"], row["source_byte"], row["access_unit_bytes"]),
+                                     (n, offsets[n], offsets[n + 1] - offsets[n]))
+                    self.assertEqual((row["start_sample"], row["sample_count"], row["sample_rate"]),
+                                     (n * 512, 512, 48000))
+                    self.assertEqual((row["dts_profile"], row["profile"], row["scene_bound"]), (profile, 0, True))
+                    self.assertTrue(row["standard_heights"])
+                    self.assertFalse(row["compatibility_fallback"])
+                    self.assertEqual(row["dts_available_ids"], list(range(count)))
+                    self.assertEqual(row["dts_active_ids"], list(range(count)))
+                    self.assertEqual(row["signal_ids"], bed_signals + points)
+                    bed, *objects = row["elements"]
+                    self.assertEqual((bed["id"], bed["kind"], bed["signals"]), (1, 0, bed_signals))
+                    self.assertEqual([(s["role"], s["name"]) for s in bed["speakers"]], BED_714)
+                    self.assertEqual([(e["id"], e["kind"], e["signals"]) for e in objects],
+                                     [(p, 1, [p]) for p in points])
+                    self.assertEqual([(u["element_id"], u["kind"], u["begin_sample"], u["end_sample"])
+                                      for u in row["updates"]], [(p, 0, n * 512, n * 512) for p in points])
+                    step = row["updates"][0]
+                    self.assertEqual(step["first"], step["last"])
+                    self.assertEqual(step["first"]["gain"], 1)
+                    az, el = map(math.radians, (-110, 0) if n else (0, 25.5))
+                    position = (math.sin(az) * math.cos(el), math.cos(az) * math.cos(el), math.sin(el))
+                    for actual, expected in zip(step["first"]["position"], position):
+                        self.assertAlmostEqual(actual, expected)
+
+    def test_mode1_speakers_and_binaural(self):
+        if not self.caps["dts_hd_mode1_v1"]:
+            self.skipTest("DTS-HD Mode 1 unavailable")
+        path = self.work / "d3.dts"
+        if not self.features["scene_render"]:
+            self.invoke("render", path, "--dts-hd-mode1", "--target", "7.1.4", "-o", self.wav, code=1)
+            self.assertFalse(self.wav.exists() or self.sidecar.exists())
+            return
+        full = self.features["oamd_render"] or self.features["truehd_render"]
+        report, segment, pcm = self.render(path, "7.1.4" if full else "5.1", "--dts-hd-mode1")
+        self.assertEqual((report[0]["codec"], segment["render_profile"]), ("dts_hd_mode1_v1", "scene"))
+        self.assertEqual([len(p) for p in pcm], [1024] * (12 if full else 6))
+        if full:
+            self.assertEqual([(s["role"], s["name"]) for s in segment["speakers"]], BED_714)
+            # Bed LFE passes through independently of the object moves.
+            lfe = [(-1 if i & 1 else 1) * (4 * 1301 + i) / 2**23 for i in range(512)]
+            self.assertEqual(list(pcm[3]), lfe * 2)
+        self.assertTrue(all(any(p) for p in pcm))
+        if not self.features["scene_binaural"]:
+            self.invoke("render", path, "--dts-hd-mode1", "--target", "binaural", "--overwrite", "-o", self.wav,
+                        code=1)
+            return
+        report, segment, ears = self.render(path, "binaural", "--dts-hd-mode1", "--binaural-filters", "oar-direct")
+        self.assertEqual((segment["render_profile"], segment["virtual_layout"], segment["binaural_filters"]),
+                         ("scene", "9.1.6", "oar-direct"))
+        self.assertEqual((segment["delay_samples"], segment["delay_compensated"]), (255, True))
+        self.assertEqual([len(p) for p in ears], [1024, 1024])
+        tail, = (r for r in report if r["type"] == "tail")
+        self.assertEqual(tail["written"], [{"source_sample": 769, "output_sample": 769, "samples": 255}])
+        self.assertTrue(all(any(p[-255:]) for p in ears))
+
+    def test_mode1_option_scope(self):
+        path = self.work / "d3.dts"
+        ranges = self.work / "ranges.txt"
+        ranges.write_text("0 512\n", encoding="ascii")
+        for command in (("tracks", path), ("programmes", path), ("capabilities",),
+                        ("decode", path, "--scene", "-o", self.wav)):
+            self.invoke(*command, "--dts-hd-mode1", code=2)
+        for conflict in (("--dts-uhd",), ("--dts-object", "0"), ("--ranges", ranges),
+                         ("--interval", "512"), ("--max-checkpoints", "2"), ("--stream", "1"),
+                         ("--programme", "0"), ("--presentation", "0"), ("--segment", "0"),
+                         ("--complementary", "AO_1001"), ("--base",), ("--assume-au-offset",),
+                         ("--native-profile", "ooa-room-v1"), ("--binaural-filters", "oar-direct")):
+            with self.subTest(conflict=conflict):
+                self.invoke("render", path, "--dts-hd-mode1", "--target", "7.1.4", "-o", self.wav,
+                            *conflict, code=2)
+        self.assertFalse(self.wav.exists() or self.sidecar.exists())
+
+    def test_mode1_forced_reader_and_rollback(self):
+        if not self.caps["dts_hd_mode1_v1"]:
+            self.skipTest("DTS-HD Mode 1 unavailable")
+        movie = self.work / "objects.mp4"
+        movie.write_bytes(mp4(track(self.objects))[0])
+        for path in (self.objects, movie, self.work / "core.dts", self.work / "fixed.dts"):
+            with self.subTest(source=path):
+                result = self.invoke("inspect", path, "--dts-hd-mode1", code=1)
+                self.assertFalse(result.stdout)
+                self.assertEqual(json.loads(result.stderr.splitlines()[0])["au"], 0)
+        path = self.work / "d3.dts"
+        self.invoke("inspect", path, code=1)
+        raw = path.read_bytes()
+        path.write_bytes(raw[:-1])
+        self.wav.write_bytes(b"previous audio")
+        self.sidecar.write_bytes(b"previous report")
+        before = {p: p.read_bytes() for p in self.work.iterdir()}
+        result = self.invoke("inspect", path, "--dts-hd-mode1", "--overwrite", "-o", self.sidecar, code=1)
+        error = json.loads(result.stderr.splitlines()[0])
+        self.assertEqual((error["status"], error["au"], error["byte"], error["sample"]),
+                         (-7, 1, raw.rindex(bytes.fromhex("64582025")), 512))
+        if self.features["scene_render"]:
+            self.invoke("render", path, "--dts-hd-mode1", "--target", "5.1", "--overwrite", "-o", self.wav,
+                        code=1)
+        self.assertEqual({p: p.read_bytes() for p in self.work.iterdir()}, before)
 
     def test_inspect_and_explicit_reader(self):
         path = self.work / "stream.bin"

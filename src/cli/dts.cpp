@@ -68,7 +68,7 @@ void dts_tracks(const ooa_api_v1 &api, const fs::path &path, const DtsMovie &mov
                 if (supports(api, OOA_CAP_DTS_UHD_OBJECTS) && !it->samples.empty()) {
                     try {
                         dts_windows(*it, movie.movie_timescale);
-                        read_dts_uhd(api, path, 1, &*it, {}, {});
+                        read_dts_scene(api, path, 1, &*it, {}, {});
                         row["codec_supported"] = true;
                         row["probe"] = "first_access_unit";
                     } catch (const std::runtime_error &error) {
@@ -125,7 +125,8 @@ std::vector<Window> dts_windows(const DtsTrack &track, uint32_t movie_clock) {
 }
 
 json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_t sample_rate) {
-    json::object row{{"type", "input"}, {"codec", "dts_uhd"}, {"stream", track ? track->index : 0},
+    json::object row{{"type", "input"}, {"codec", options.hd_mode1 ? "dts_hd_mode1_v1" : "dts_uhd"},
+                     {"stream", track ? track->index : 0},
                      {"byte_coordinates", "file"}, {"sample_rate", sample_rate},
                      {"time_base", json::array{1, track ? track->timescale : sample_rate}},
                      {"export_extent", track && !track->edits.empty() ? "movie_edits" : "decoded_samples"}};
@@ -148,19 +149,22 @@ json::array object_ids(std::span<const uint32_t> words) {
     return ids;
 }
 
-json::object object_frame(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_info &info) {
+json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_info &info) {
     auto dts = sized<ooa_dts_info>();
     require(api.dts_frame_info(frame, &dts), "dts_frame_info");
     std::vector<Plane> planes;
     auto scene = frame_metadata(api, frame, info, planes);
-    // A point object binds one waveform. OAMD slots and JOC rows apply
-    // only to native OAMD elements in the generic metadata report.
-    json::array objects;
+    // Keep the scene bindings without the native OAMD slots and JOC rows.
+    json::array elements;
     for (auto &item : scene.at("elements").as_array()) {
         auto &e = item.as_object();
-        json::object point{{"id", e.at("id")}, {"kind", e.at("kind")}, {"signals", std::move(e.at("signals"))}};
-        if (const auto *lambda = e.if_contains("gain_smoothing")) point["gain_smoothing"] = *lambda;
-        objects.push_back(std::move(point));
+        json::object element{{"id", e.at("id")}, {"kind", e.at("kind")}, {"signals", std::move(e.at("signals"))}};
+        if (e.at("kind").to_number<uint32_t>() == OOA_DIRECT_SPEAKERS) {
+            element["speakers"] = std::move(e.at("speakers"));
+            element["surround_side_pair"] = e.at("surround_side_pair");
+        }
+        if (const auto *lambda = e.if_contains("gain_smoothing")) element["gain_smoothing"] = *lambda;
+        elements.push_back(std::move(element));
     }
     json::object row{{"type", "frame"},
                      {"epoch", info.epoch},
@@ -174,8 +178,12 @@ json::object object_frame(const ooa_api_v1 &api, const ooa_frame *frame, const o
                      {"sample_rate", info.sample_rate},
                      {"scene_bound", bool(info.scene_bound)},
                      {"signal_ids", std::move(scene.at("signal_ids"))},
-                     {"elements", std::move(objects)},
+                     {"elements", std::move(elements)},
                      {"updates", std::move(scene.at("updates"))}};
+    if (dts.profile != OOA_DTS_UHD_XLL) {
+        row["standard_heights"] = bool(dts.standard_heights);
+        row["compatibility_fallback"] = bool(dts.compatibility_fallback);
+    }
     if (dts.written_size >= offsetof(ooa_dts_info, active_ids) + sizeof(dts.active_ids)) {
         row["dts_available_ids"] = object_ids(dts.available_ids);
         row["dts_active_ids"] = object_ids(dts.active_ids);
@@ -205,12 +213,16 @@ void check_dts_sample(const DtsTrack &track, size_t packet, uint32_t rate, uint3
                                  std::to_string(track.samples[packet].offset));
 }
 
-void read_dts_uhd(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, const DtsTrack *track,
-                  std::span<const uint8_t> object_ids,
-                  const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume) {
+void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, const DtsTrack *track,
+                    const DtsOptions &options,
+                    const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume) {
     std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("cannot open DTS-UHD input: " + path.string());
-    auto config = ooa::dts_uhd_config(object_ids);
+    if (!file) throw std::runtime_error("cannot open DTS input: " + path.string());
+    auto config = sized<ooa_dts_config>();
+    if (options.hd_mode1)
+        config.presentation = OOA_DTS_HD_MODE1_V1;
+    else
+        config = ooa::dts_uhd_config(options.object_ids);
     config.epoch = epoch;
     if (!track) config.input_mode = OOA_BYTE_STREAM;
     ooa_dts_reader *handle{};
@@ -226,7 +238,7 @@ void read_dts_uhd(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, c
             remaining = read_dts_sample(file, *track, packet, buffer);
         } else if (!track && remaining.empty() && !file.eof()) {
             file.read(reinterpret_cast<char *>(buffer.data()), buffer.size());
-            if (file.bad() || (file.fail() && !file.eof())) throw std::runtime_error("DTS-UHD input read failed");
+            if (file.bad() || (file.fail() && !file.eof())) throw std::runtime_error("DTS input read failed");
             remaining = std::span(buffer).first(static_cast<size_t>(file.gcount()));
         }
         ooa_frame *raw{};
@@ -246,7 +258,7 @@ void read_dts_uhd(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, c
                 row["operation"] = finish ? "dts_finish" : "dts_push";
                 emit(std::cerr, std::move(row));
             }
-            require(status, "DTS-UHD");
+            require(status, options.hd_mode1 ? "DTS-HD Mode 1 v1" : "DTS-UHD");
         }
         remaining = remaining.subspan(used);
         if (status == OOA_NEED_INPUT) continue;
@@ -260,7 +272,7 @@ void read_dts_uhd(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, c
             ++packet;
         }
         if (!consume) return;
-        auto row = object_frame(api, frame.get(), info);
+        auto row = scene_frame(api, frame.get(), info);
         if (sample) {
             row["decode_time"] = sample->decode_time;
             row["sync"] = sample->sync;

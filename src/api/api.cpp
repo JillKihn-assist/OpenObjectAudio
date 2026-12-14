@@ -15,6 +15,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     constexpr uint32_t scene_flags = OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE;
     if (q.required_flags &&
         !(scene && (q.required_flags & ~scene_flags) == 0) &&
+        !(q.feature == OOA_CAP_DTS_DECODE && q.required_flags == OOA_DTS_MODE1_SCENE) &&
         !(q.feature == OOA_CAP_DTS_UHD_OBJECTS &&
           (q.required_flags & ~(scene_flags | OOA_DTS_SELECT_OBJECTS)) == 0) &&
         !(q.feature == OOA_CAP_TRUEHD_DECODE && q.required_flags == OOA_TRUEHD_NATIVE_RATES) &&

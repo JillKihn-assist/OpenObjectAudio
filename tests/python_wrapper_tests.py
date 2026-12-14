@@ -13,6 +13,7 @@ from fractions import Fraction
 import gc
 import io
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -196,6 +197,13 @@ class WrapperTests(unittest.TestCase):
 
     def test_dts_reader_capability(self):
         features = self.library.capabilities()
+        mode1 = self.library.can_decode_dts_mode1()
+        self.assertEqual(self.library.capability_report()["dts_hd_mode1_v1"], mode1)
+        self.assertEqual(mode1, self.library.abi >= (1, 13) and features["dts_decode"])
+        if not mode1:
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.dts_reader(presentation="hd_mode1_v1")
+            self.assertEqual(missing.exception.feature, "hd_mode1_v1")
         if not features["dts_decode"]:
             self.assertFalse(features["dts_fixed_heights"])
             with self.assertRaises(ooa.CapabilityError) as missing:
@@ -220,7 +228,7 @@ class WrapperTests(unittest.TestCase):
                 self.library.dts_reader(**options)
 
     def test_dts_object_selection_arguments(self):
-        for presentation in ("auto", "compatibility_bed"):
+        for presentation in ("auto", "compatibility_bed", "hd_mode1_v1"):
             with self.subTest(presentation=presentation), self.assertRaises(ValueError):
                 self.library.dts_reader(presentation=presentation, object_ids=[7])
         for ids, error in (([], ValueError), ([7, 7], ValueError), (range(33), ValueError),
@@ -255,6 +263,8 @@ class WrapperTests(unittest.TestCase):
                 short = ooa.Library(library_path)
                 self.assertEqual(short.can_clone("scene_render"), renderer and features["scene_render"])
                 self.assertEqual(short.can_clone("dts_uhd_objects"), dts and features["dts_uhd_objects"])
+                with self.assertRaises(ooa.CapabilityError):
+                    short.dts_reader(presentation="hd_mode1_v1")
                 if features["dts_decode"]:
                     with short.dts_reader() as reader:
                         with self.assertRaises(ooa.Error) as failure:
@@ -465,7 +475,7 @@ class WrapperTests(unittest.TestCase):
 
 
 class DtsReaderTests(unittest.TestCase):
-    """Synthetic DTS:X fixed heights and DTS-UHD XLL moving point sources."""
+    """Synthetic fixed heights, DTS-HD mode 1 scenes and DTS-UHD point sources."""
 
     @classmethod
     def setUpClass(cls):
@@ -481,6 +491,8 @@ class DtsReaderTests(unittest.TestCase):
                 cls.raw = (Path(directory) / "fixed.dts").read_bytes()
                 cls.residual = (Path(directory) / "residual.dts").read_bytes()
                 cls.size = len(cls.raw) // 3
+            if cls.library.can_decode_dts_mode1():
+                cls.mode1 = {d: (Path(directory) / f"d{d}.dts").read_bytes() for d in (3, 1, 0)}
             if cls.features["dts_uhd_objects"]:
                 cls.objects = (Path(directory) / "objects.dtsuhd").read_bytes()
                 cls.smooth = (Path(directory) / "smooth.dtsuhd").read_bytes()
@@ -676,6 +688,81 @@ class DtsReaderTests(unittest.TestCase):
             with frame:
                 info = frame.info()
                 self.assertEqual((info.epoch, info.start_sample, info.source_byte_offset), (8, 100, 17))
+
+    def test_hd_mode1_binds_each_waveform_to_its_own_point(self):
+        if not self.library.can_decode_dts_mode1():
+            self.skipTest("requires DTS-HD mode 1")
+        for d, raw in self.mode1.items():
+            with self.library.dts_reader(presentation="hd_mode1_v1") as reader:
+                chunks = (raw[i:i + 137] for i in range(0, len(raw), 137))
+                first, second = reader.decode(chunks)
+            ids = tuple(range(d + 1))
+            scale = 1 << (19 if d == 1 else 23)
+            offset = 0
+            for au, frame in enumerate((first, second)):
+                with self.subTest(variant=d, au=au), frame:
+                    info, meta, scene = frame.info(), frame.dts_info(), frame.copy()
+                    self.assertEqual((info.access_unit, info.source_byte_offset, info.intent),
+                                     (au, offset, ooa.INTENTS["scene"]))
+                    self.assertEqual((scene.start_sample, scene.sample_count, scene.sample_rate),
+                                     (512 * au, 512, 48000))
+                    self.assertEqual(meta.profile, "hd_ma" if d == 3 else "hd_ma_x_imax")
+                    self.assertEqual((meta.available_ids, meta.active_ids), (ids, ids))
+                    self.assertTrue(meta.standard_heights)
+                    self.assertFalse(meta.compatibility_fallback)
+                    offset += meta.access_unit_bytes
+                    bed, *points = scene.elements
+                    self.assertEqual((bed.id, bed.kind, len(bed.speakers)), (1, "direct_speakers", 12))
+                    self.assertEqual(bed.signal_ids, tuple(s.role + 1 for s in bed.speakers))
+                    self.assertEqual([(e.id, e.kind, e.signal_ids) for e in points],
+                                     [(256 + i, "object", (256 + i,)) for i in ids])
+                    for i in ids:
+                        expected = array.array("f", ((-1 if t & (1 << i) else 1) *
+                                                    ((i + 1) * 701 + t + 187 * au) / scale for t in range(512)))
+                        self.assertEqual(scene.plane(256 + i), expected)
+                    point, = (u for u in scene.updates if u.element_id == 256)
+                    self.assertEqual((point.kind, point.begin_sample, point.end_sample),
+                                     ("physical_linear", 512 * au, 512 * au))
+                    az, el = (math.radians(-110), 0) if au else (0, math.radians(25.5))
+                    direction = math.sin(az) * math.cos(el), math.cos(az) * math.cos(el), math.sin(el)
+                    for actual, component in zip(point.first.position, direction):
+                        self.assertAlmostEqual(actual, component)
+                    with ooa.render.create_native(self.library, scene) as rebuilt:
+                        self.assertEqual(rebuilt.copy(), scene)
+                        if self.features["scene_render"]:
+                            with self.library.renderer("7.1.4", sample_rate=48000) as renderer:
+                                output = renderer.process(frame)
+                                renderer.reset(0)
+                                self.assertEqual(renderer.process(rebuilt), output)
+                                self.assertNotEqual(output.planes, tuple(scene.plane(i) for i in bed.signal_ids))
+            self.assertEqual(offset, len(raw))
+
+    def test_hd_mode1_preroll_and_presentation(self):
+        if not self.library.can_decode_dts_mode1():
+            self.skipTest("requires DTS-HD mode 1")
+        raw = self.mode1[0]
+        with self.library.dts_reader() as reader:
+            with next(reader.decode([raw])) as bed:
+                meta = bed.dts_info()
+                self.assertIsNone(meta.available_ids)
+                self.assertIsNone(meta.active_ids)
+                self.assertEqual([(e.kind, len(e.speakers)) for e in bed.copy().elements], [("direct_speakers", 8)])
+        split = meta.access_unit_bytes
+        with self.library.dts_reader(presentation="hd_mode1_v1", input_mode="access_unit") as reader:
+            with self.assertRaises(ooa.Error) as failed:
+                reader.clone(1)
+            self.assertEqual(failed.exception.status_name, "unsupported")
+            first, second = reader.decode([raw[:split], raw[split:]])
+            with first, second:
+                self.assertEqual(first.dts_info().profile, meta.profile)
+                reader.reset(epoch=0, start_sample=512, source_byte_offset=split)
+                reader.preroll(raw[:split])
+                target, = reader.decode([raw[split:]])
+                with target:
+                    info = target.info()
+                    self.assertEqual((info.access_unit, info.source_byte_offset), (0, split))
+                    self.assertEqual(target.copy(), second.copy())
+                    self.assertEqual(target.dts_info(), second.dts_info())
 
     def test_uhd_waveforms_follow_object_navigation_and_timed_positions(self):
         self.require("dts_uhd_objects")

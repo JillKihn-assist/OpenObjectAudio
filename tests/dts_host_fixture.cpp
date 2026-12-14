@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "fixtures/dts_audio.hpp"
+#include "fixtures/dts_mode1.hpp"
 #include "fixtures/dts_uhd_object_stream.hpp"
 #include "fixtures/dts_uhd_multipoint.hpp"
 #include "fixtures/dts_uhd_groups.hpp"
@@ -77,6 +77,9 @@ int main(int argc, char** argv) {
         sweep.insert(sweep.end(), unit.begin(), unit.end());
     }
     write("coefficients.dtsuhd", sweep, 1);
+    write("d0.dts", mode1::stream(1), 1);
+    write("d1.dts", mode1::stream(2), 1);
+    write("d3.dts", mode1::stream(4), 1);
     write("fixed.dts", presentation(Heights::original), 3);
     write("core.dts", core(), 3);
     Bytes varying;

@@ -183,8 +183,9 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
     const auto frequency = fields.read(4);
     // Table 8-5. A set must match the clock directly. Interpolation,
     // replacement sets and explicit mapping matrices are outside this profile.
+    // Mode 1 carries two mapping bits after the two 2-bit fields.
     if ((set.storage_bits != 16 && set.storage_bits != 24) || set.bits < 16 || set.bits > set.storage_bits ||
-        rates[frequency] != sample_rate || sample_rate > 96000 || fields.read(2 + 2 + 1))
+        rates[frequency] != sample_rate || sample_rate > 96000 || fields.read(carrier == Carrier::mode1 ? 6 : 5))
         throw std::string_view("unsupported_dts_xll_set");
     set.allocation_bits = set.storage_bits == 16 && frame.channel_sets == 1 ? 4 : 5;
     const bool reorder = fields.read(1);
@@ -229,8 +230,8 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
         }
     }
     // Table 8-4 permits arbitrary reserved bits before the CRC. The
-    // verified height envelope specifically requires only byte alignment.
-    if (carrier == Carrier::height) fields.finish("invalid_dts_xll_set_padding");
+    // HD extensions use only zero alignment before the checksum.
+    if (carrier != Carrier::uhd) fields.finish("invalid_dts_xll_set_padding");
     return set;
 }
 
@@ -240,9 +241,9 @@ Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<const Chan
                       Carrier carrier) {
     const auto size = (frame.segment_size_bits * frame.segments * sets.size() + 7) / 8 + 2;
     if (size > data.size()) throw std::string_view("short_dts_xll_navi");
-    const auto navi = carrier == Carrier::height ? data.first(size) : data.last(size);
+    const auto navi = carrier != Carrier::uhd ? data.first(size) : data.last(size);
     if (!valid_crc(navi)) throw std::string_view("dts_xll_navi_crc");
-    const auto payload = carrier == Carrier::height ? data.subspan(size) : data.first(data.size() - size);
+    const auto payload = carrier != Carrier::uhd ? data.subspan(size) : data.first(data.size() - size);
     // Replay the small NAVI after reconstructing the high words. This keeps
     // both passes bounded to the same segment without buffering low parts.
     const auto visit = [&](auto consume) {

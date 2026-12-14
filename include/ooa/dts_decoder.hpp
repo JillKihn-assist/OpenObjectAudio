@@ -12,13 +12,20 @@
 namespace ooa {
 
 // The backend profile for this decoded channel presentation. Inspect
-// standard_heights separately. No object signals or positions are returned.
+// standard_heights and objects separately for native extension output.
 enum class DtsPcmProfile {
     unknown, core, es, core_96_24, hd_hra, hd_ma, hd_ma_x, hd_ma_x_imax, express
 };
 
 // compatibility_bed selects the encoded bed before the DTS:X height unfold.
-enum class DtsPresentation { automatic, compatibility_bed };
+// hd_mode1_v1 selects the two-layer HD point-object profile explicitly.
+enum class DtsPresentation { automatic, compatibility_bed, hd_mode1_v1 };
+
+struct DtsPoint {
+    unsigned index{};
+    double azimuth_degrees{}, elevation_degrees{}; // Right-positive azimuth, unit radius.
+    std::vector<float> pcm{};
+};
 
 enum class DtsDecodeFailure { none, framing, unsupported, corrupt, heights, unsupported_heights,
                               backend, allocation };
@@ -29,10 +36,11 @@ struct DtsPcmResult {
     // True for a lower reported profile or known initial multi-set XLL
     // recovery. A false flag is not a bit-exactness guarantee.
     bool compatibility_fallback{};
-    bool standard_heights{}; // Verified DTS:X fixed 7.1.4 channel presentation.
+    bool standard_heights{}; // Four decoded overhead planes in the 7.1.4 bed.
     unsigned sample_rate{}, frames{}, channels{};
     std::vector<SpeakerRole> speakers{}; // Output order, sides before rears.
     std::vector<float> pcm{}; // Interleaved in speaker order, unity full scale, no clipping.
+    std::vector<DtsPoint> objects{}; // Separate mono planes, one position per AU.
     DtsDecodeFailure failure{};
     std::size_t error_offset{}; // Relative to this AU.
     explicit operator bool() const noexcept { return profile != DtsPcmProfile::unknown; }

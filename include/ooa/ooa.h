@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 12u
+#define OOA_ABI_MINOR 13u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -669,7 +669,7 @@ typedef struct {
        and OOA_FRAME_GAIN_SMOOTHING in ooa_frame_desc.required_flags. */
     double gain_smoothing;
 } ooa_element_desc;
-/* OOA_CAP_DTS_UHD_OBJECTS accepts all three query flags in combination.
+/* OOA_CAP_DTS_UHD_OBJECTS accepts the first three query flags in combination.
    OOA_CAP_SCENE_RENDER and OOA_CAP_SCENE_BINAURAL accept the first two.
    Older libraries reject unknown required flags. */
 enum {
@@ -680,7 +680,10 @@ enum {
        object readers already retain the required state. */
     OOA_SCENE_CLONEABLE = 2u,
     /* ABI 1.11. Required in ooa_dts_config for explicit UHD object IDs. */
-    OOA_DTS_SELECT_OBJECTS = 4u
+    OOA_DTS_SELECT_OBJECTS = 4u,
+    /* ABI 1.13. Query OOA_CAP_DTS_DECODE for OOA_DTS_HD_MODE1_V1.
+       This flag applies only to ooa_capability_query. */
+    OOA_DTS_MODE1_SCENE = 8u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1225,14 +1228,21 @@ typedef struct {
     uint32_t oamd_bytes, offset_known, sample_offset, uninterpreted_extra;
 } ooa_truehd_block;
 
-/* ABI 1.8. A DTS reader returns one owned OOA_SCENE_PROFILE frame with
-   named DirectSpeakers (Core/HD) or physical point objects (UHD) per AU.
+/* ABI 1.8. A DTS reader returns one owned OOA_SCENE_PROFILE frame per AU.
+   AUTO and COMPATIBILITY_BED return named DirectSpeakers.
    FIXED_HEIGHTS denotes the verified 48 kHz 7.1.4 presentation.
    OOA_CAP_DTS_UHD_OBJECTS independently indicates support for the single
    presentation UHD XLL point subset. Select it explicitly with
    OOA_DTS_UHD_OBJECTS. It does not require the Core/HD decode backend. */
 typedef struct ooa_dts_reader ooa_dts_reader;
-enum { OOA_DTS_AUTO, OOA_DTS_COMPATIBILITY_BED, OOA_DTS_UHD_OBJECTS };
+enum {
+    OOA_DTS_AUTO, OOA_DTS_COMPATIBILITY_BED, OOA_DTS_UHD_OBJECTS,
+    /* ABI 1.13. Experimental OOA XLLX mode 1 model. Each complete scene
+       has a 7.1.4 bed (element 1) and points at one position per AU.
+       Point index n maps to element and signal ID 0x100 + n.
+       Set required_flags and object_count to zero. */
+    OOA_DTS_HD_MODE1_V1
+};
 enum { OOA_DTS_MAX_OBJECT_IDS = 32 };
 enum {
     OOA_DTS_UNKNOWN, OOA_DTS_CORE, OOA_DTS_ES, OOA_DTS_96_24,
@@ -1263,7 +1273,9 @@ typedef struct {
     uint32_t profile, compatibility_fallback, standard_heights, access_unit_bytes;
     /* ABI 1.11. UHD object and group IDs including inherited definitions.
        ID n is bit (n % 32) of word (n / 32). active_ids reports effective
-       activity after selection and group masks. Both are zero for Core/HD. */
+       activity after selection and group masks. In HD_MODE1_V1 both sets
+       mark the current point indices (0..3). AUTO and COMPATIBILITY_BED
+       leave both sets empty. */
     uint32_t available_ids[8], active_ids[8];
 } ooa_dts_info;
 

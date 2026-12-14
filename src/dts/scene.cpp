@@ -12,7 +12,7 @@ SceneFrameResult bind_dts_scene(const DtsPcmResult& pcm, std::uint64_t epoch, st
 
     SceneFrameData data;
     data.info = {epoch, pcm.sample_rate, start_sample, pcm.frames, {}};
-    data.planes.reserve(pcm.channels);
+    data.planes.reserve(pcm.channels + pcm.objects.size());
     DirectSpeakers bed;
     bed.layout.reserve(pcm.channels);
     bed.signals.reserve(pcm.channels);
@@ -28,6 +28,17 @@ SceneFrameResult bind_dts_scene(const DtsPcmResult& pcm, std::uint64_t epoch, st
             plane.samples[i] = pcm.pcm[i * pcm.channels + c];
     }
     data.elements.push_back({ElementId{1}, std::move(bed)});
+    for (const auto& source : pcm.objects) {
+        const auto position = to_cartesian({-source.azimuth_degrees, source.elevation_degrees, 1.0});
+        if (!position) return {FrameError::invalid_motion, {}};
+        const ObjectState state{*position, 1.0};
+        const auto id = std::uint64_t{256} + source.index;
+        MonoObject object;
+        object.signal = SignalId{id};
+        object.initial = PhysicalRamp{start_sample, start_sample, state, state};
+        data.planes.push_back({object.signal, source.pcm});
+        data.elements.push_back({ElementId{id}, std::move(object)});
+    }
     return SceneFrame::create(data);
 }
 

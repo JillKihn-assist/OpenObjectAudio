@@ -51,6 +51,7 @@ ROLES = ["front_left", "front_right", "centre", "lfe", "surround_left", "surroun
          "top_surround_left", "top_surround_right", "lfe2"]
 ACCESS_UNIT, BYTE_STREAM = 0, 1
 SCENE_CLONEABLE = 2
+DTS_MODE1_SCENE = 8
 BASE_AUDIO = 1
 INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
@@ -404,6 +405,11 @@ class Library:
         """Modules compiled into this binary, one entry per feature of its query."""
         return {name: bool(self._capability(index).supported) for index, name in enumerate(FEATURES)}
 
+    def can_decode_dts_mode1(self) -> bool:
+        """Whether this library supports the experimental hd_mode1_v1 presentation."""
+        return self.abi >= (1, 13) and bool(self._capability(
+            FEATURES.index("dts_decode"), required_flags=DTS_MODE1_SCENE).supported)
+
     def can_clone(self, feature: str) -> bool:
         """Whether this library supports snapshots of the given reader or scene renderer."""
         if feature not in ("dts_uhd_objects", "scene_render", "scene_binaural"):
@@ -433,6 +439,7 @@ class Library:
         truehd, truehd_profiles = profiles(TRUEHD_RENDER)
         uhd = self.can_clone("dts_uhd_objects")
         return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
+                "dts_hd_mode1_v1": self.can_decode_dts_mode1(),
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
                 "native_render_profile": native, "native_render_profiles": native_profiles,
@@ -471,7 +478,7 @@ class Library:
     def dts_reader(self, *, input_mode: str = "byte_stream", presentation: str = "auto",
                    object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                    source_byte_offset: int = 0):
-        """Read DTS (ABI 1.8), optionally selecting UHD objects or groups by ID (ABI 1.11)."""
+        """Read DTS (ABI 1.8), with UHD ID selection (1.11) or explicit HD mode 1 scenes (1.13)."""
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
                          start_sample=start_sample, source_byte_offset=source_byte_offset)

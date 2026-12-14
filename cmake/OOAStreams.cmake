@@ -8,7 +8,7 @@ endfunction()
 
 ooa_stream_module(dts src/dts/probe.cpp src/dts/hd.cpp src/dts/access_unit.cpp
     src/dts/framer.cpp src/dts/uhd_directory.cpp src/dts/uhd.cpp
-    src/dts/uhd_config.cpp src/dts/uhd_mp4.cpp src/dts/xll.cpp src/dts/height.cpp)
+    src/dts/uhd_config.cpp src/dts/uhd_mp4.cpp src/dts/xll.cpp src/dts/height.cpp src/dts/mode1.cpp)
 ooa_stream_module(dts_uhd_scene src/dts/uhd_objects.cpp
     src/dts/uhd_xll.cpp src/dts/uhd_scene.cpp)
 target_link_libraries(ooa_dts_uhd_scene PUBLIC ooa_dts)
@@ -125,6 +125,8 @@ if(BUILD_TESTING)
     if(TARGET ooa_dts_decoder)
         target_link_libraries(ooa_dts_uhd_xll_tests PRIVATE ooa_dts_decoder)
         target_compile_definitions(ooa_dts_uhd_xll_tests PRIVATE OOA_TEST_DCA)
+        ooa_stream_test(dts_mode1 ooa_dts_decoder)
+        target_compile_definitions(ooa_dts_mode1_tests PRIVATE OOA_TEST_DCA)
         ooa_stream_test(dts_decoder ooa_dts_decoder)
         ooa_stream_test(dts_scene ooa_dts_decoder)
         if(TARGET ooa_scene_binaural)
@@ -144,6 +146,8 @@ if(BUILD_TESTING)
             $<TARGET_FILE:ooa_dts_host_fixture> DtsPreroll)
         ooa_stream_test(codec_workers ooa_dts_decoder)
         target_link_libraries(ooa_codec_workers_tests PRIVATE ooa_eac3_backend)
+    else()
+        ooa_stream_test(dts_mode1 ooa_dts)
     endif()
 
     add_executable(ooa_transport_host_tests tests/transport_host_tests.c)

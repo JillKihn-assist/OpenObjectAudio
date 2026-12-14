@@ -17,6 +17,7 @@ const DtsTrack &dts_track(const DtsMovie &movie, std::optional<unsigned> stream)
 std::vector<Window> dts_windows(const DtsTrack &track, uint32_t movie_clock);
 
 struct DtsOptions {
+    bool hd_mode1{};
     std::vector<uint8_t> object_ids;
     std::string ranges_file;
     uint64_t interval{24000};
@@ -33,7 +34,7 @@ void check_dts_sample(const DtsTrack &, size_t packet, uint32_t rate, uint32_t c
 
 // The reader owns each frame for the duration of the callback.
 // An empty callback probes just the first sample for the MP4 catalogue.
-void read_dts_uhd(const ooa_api_v1 &api, const std::filesystem::path &path, uint64_t epoch, const DtsTrack *track,
-                  std::span<const uint8_t> object_ids,
-                  const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume);
+void read_dts_scene(const ooa_api_v1 &api, const std::filesystem::path &path, uint64_t epoch, const DtsTrack *track,
+                    const DtsOptions &options,
+                    const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume);
 } // namespace cli

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/ac4_probe.hpp>
 #include <ooa/dts_access_unit.hpp>
+#include "../src/dts/mode1.hpp"
 #include <ooa/dts_uhd_probe.hpp>
 #include <ooa/dts_uhd_scene.hpp>
 #include <ooa/eac3_access_unit.hpp>
@@ -138,7 +139,38 @@ void write_bytes(std::FILE* output, const void* data, std::size_t size) {
     if (std::fwrite(data, 1, size, output) != size) throw std::runtime_error("write failed");
 }
 
-void print_dts(const DtsAccessUnitResult& au) {
+void print_mode1(const DtsXllFrame& xll, Bytes exss) {
+    const auto decoded = dts::decode_mode1(xll, exss);
+    std::cout << R"(,"hd_mode1_v1":{)";
+    if (!decoded.error.empty()) {
+        std::cout << R"("error":")" << decoded.error << R"("})";
+        return;
+    }
+    const auto codes = [](const auto& row) {
+        std::cout << '[';
+        for (std::size_t i = 0; i < row.size(); ++i) std::cout << (i ? "," : "") << row[i];
+        std::cout << ']';
+    };
+    std::cout << R"("object_bits":)" << decoded.objects.bits
+              << R"(,"height_bits":)" << decoded.heights.bits
+              << R"(,"object_segments":)" << decoded.objects.segments
+              << R"(,"height_segments":)" << decoded.heights.segments
+              << R"(,"height_codes":)";
+    codes(decoded.height_codes);
+    std::cout << R"(,"points":[)";
+    for (unsigned i = 0; i < decoded.count; ++i) {
+        const auto& point = decoded.points[i];
+        if (i) std::cout << ',';
+        std::cout << R"({"index":)" << i << R"(,"azimuth_code":)" << point.azimuth
+                  << R"(,"elevation_code":)" << point.elevation << R"(,"auxiliary":)" << point.auxiliary
+                  << R"(,"fold_codes":)";
+        codes(point.fold_codes);
+        std::cout << '}';
+    }
+    std::cout << "]}";
+}
+
+void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
     if (au.has_core()) {
         constexpr const char* packings[]{"be16", "le16", "be14", "le14"};
         const auto& core = au.core;
@@ -164,6 +196,8 @@ void print_dts(const DtsAccessUnitResult& au) {
             std::cout << R"(,"xll_tail_bytes":)" << xll.tail_bytes;
             if (xll.aligned_tail_bytes >= 4)
                 std::cout << R"(,"xll_tail_word":)" << xll.aligned_tail_word;
+            if (dts::mode1_prefix(xll))
+                print_mode1(xll, packet.subspan(au.exss_offset));
         }
         std::cout << '}';
     }
@@ -281,7 +315,7 @@ void inspect(Input& input, std::string_view format) {
             const auto au = input.parse(inspect_dts_access_unit);
             bytes = au.consumed_bytes;
             std::cout << R"({"offset":)" << input.offset;
-            print_dts(au);
+            print_dts(au, input.view().first(bytes));
         } else if (format == "dts-uhd") {
             const auto frame = input.parse([&](Bytes b, bool end) { return uhd.probe_frame(b, end); }).frame;
             bytes = frame.frame_bytes;

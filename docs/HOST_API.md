@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.12。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.13。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -38,6 +38,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | `OOA_DTS_AUTO` | `OOA_CAP_DTS_DECODE`，四路高度另查 `OOA_CAP_DTS_FIXED_HEIGHTS` | Core 或 DTS-HD 具名声道。固定 7.1.4 要求逐帧验证高度扩展与兼容床 |
 | `OOA_DTS_COMPATIBILITY_BED` | `OOA_CAP_DTS_DECODE` | 保留原有高度折叠的兼容声道床 |
 | `OOA_DTS_UHD_OBJECTS` | `OOA_CAP_DTS_UHD_OBJECTS` | [单呈现 XLL 点对象](formats/dts-uhd-objects.md)及其逻辑块绑定，独立于 FFmpeg |
+| `OOA_DTS_HD_MODE1_V1` | `OOA_CAP_DTS_DECODE`，查询标志 `OOA_DTS_MODE1_SCENE` | OOA 实验性 XLLX Mode 1 模型，交付 7.1.4 声道床和独立点对象，依赖 FFmpeg DCA |
 
 读取器借用本次调用的输入字节。每次成功返回的 `ooa_frame*` 拥有独立 PCM 和空间状态，跨读取、重置和读取器销毁保持有效，用 `frame_release` 释放。调用过程如下。
 
@@ -50,9 +51,18 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 
 文件 CLI 使用 `ooa inspect input.dtsuhd` 或 `ooa render input.dtsuhd --target 7.1.4 --output room.wav`，也可用 `--dts-uhd` 显式选择读取器。[普通和分片 MP4](formats/dts-uhd-objects.md#mp4-和分片-mp4) 通过 `ooa tracks film.mp4` 列目录，再用 `--stream N` 选轨。CLI 按 `OOA_ACCESS_UNIT` 送入解封装后的样本并将帧与诊断映射回文件偏移。C 读取器沿用连续的基本流字节位置。Core/HD 的压缩轨检查和未裁剪 PCM 导出见 [码流工具](formats/dts.md)。[独立传输库](TRANSPORT_API.md)另行提供压缩码流封装。
 
+### DTS-HD Mode 1 混合场景
+
+ABI 1.13 增加 [Mode 1 v1](formats/dts.md#dts-hd-mode-1-v1) 的显式呈现 `OOA_DTS_HD_MODE1_V1`。能力查询的 `required_flags` 仅设置 `OOA_DTS_MODE1_SCENE`，返回 `OOA_OK` 且 `supported == 1` 时可创建读取器。旧库对这个查询返回 `OOA_UNSUPPORTED`。创建时填写 `presentation`，将配置的 `required_flags` 和 `object_count` 保持为零。默认的 `OOA_DTS_AUTO` 仍只交付声道。
+
+- 读取器支持整包、字节流和[预卷](#dts-声道预卷)。同一 epoch 内采样率与床的扬声器身份固定，点对象数量和位置可逐 AU 改变。对象选择标志 `OOA_DTS_SELECT_OBJECTS` 和读取器复制 `dts_clone` 均返回 `OOA_UNSUPPORTED`。
+- 每个成功交付的 `OOA_COMPLETE_SCENE` 包含一个 ID 为 1 的 `OOA_DIRECT_SPEAKERS` 床及若干 `OOA_OBJECT`。对象索引 `n` 取值 0 至 3，对应的元素 ID 与信号 ID 均为 `0x100 + n`。每个对象在 AU 首样本有一个 `OOA_PHYSICAL_LINEAR` 初值，整帧保持该位置。坐标轴依次向右、向前、向上。
+- `dts_frame_info.profile` 沿用 DCA 报告的声道解码类型，`standard_heights` 标识四条已重构的高度信号。`available_ids` 与 `active_ids` 均按当前对象索引置位，例如对象 0 和 1 对应首个 32 位字的值 `3`。宿主按元素的信号 ID 关联 PCM。
+- `OOA_COMPLETE_SCENE` 的范围限于此实验模型。缺少所需的 Mode 1 扩展时读取器返回 `OOA_UNSUPPORTED`，仅需兼容床时可另建 `OOA_DTS_COMPATIBILITY_BED` 读取器。扬声器渲染要求目标包含床的全部角色，7.1.4 可直接接收，立体声目标会返回 `OOA_UNSUPPORTED`。
+
 ### DTS 声道预卷
 
-ABI 1.12 的 `dts_preroll(reader, bytes, byte_count)` 为 `OOA_DTS_AUTO` 和 `OOA_DTS_COMPATIBILITY_BED` 建立连续解码历史。调用前核对 `OOA_CAP_DTS_DECODE`，并确认函数表的写入范围覆盖 `dts_preroll`。
+ABI 1.12 的 `dts_preroll(reader, bytes, byte_count)` 为 `OOA_DTS_AUTO` 和 `OOA_DTS_COMPATIBILITY_BED` 建立连续解码历史，ABI 1.13 的 `OOA_DTS_HD_MODE1_V1` 也沿用此接口。调用前核对相应的解码能力，并确认函数表的写入范围覆盖 `dts_preroll`。
 
 1. 创建或重置读取器，指定正式输入的首样本位置与字节偏移。
 2. 按顺序逐个提交同一条流中的前置 AU。即使读取器采用字节流模式，每次预卷也须传入一个完整 AU。成功返回 `OOA_OK`，解码器保留历史，调用方可以复用输入缓冲区。
@@ -78,7 +88,7 @@ ooa_status status = api.dts_create(&cfg, &reader);
 ```
 
 - 显式列表包含 1 至 32 个不同的 ID，0–223 为对象，224–255 为组。默认选择使用全零的标志与计数。显式选择须提供完整的 `object_ids` 数组字段。旧库遇到选择标志返回 `OOA_UNSUPPORTED`。
-- `dts_frame_info` 在 `available_ids` 和 `active_ids` 中分别报告本帧可选与生效的 ID，含组及继承项。对 ID `n`，用 `(words[n / 32] >> (n % 32)) & 1u` 读位。读取前核对 `written_size` 覆盖相应的整个数组。Core 和 HD 的两个位集均为零。
+- `dts_frame_info` 在 `available_ids` 和 `active_ids` 中分别报告本帧可选与生效的 ID，含组及继承项。对 ID `n`，用 `(words[n / 32] >> (n % 32)) & 1u` 读位。读取前核对 `written_size` 覆盖相应的整个数组。`OOA_DTS_AUTO` 和 `OOA_DTS_COMPATIBILITY_BED` 的两个位集均为零。
 - 读取器复制选择列表，`dts_reset` 和 `dts_clone` 保留选择。使用另一组 ID 时从同步帧建立新读取器与渲染历史。`DtsUhdSeekIndex` 的第四个参数为 ID 序列，索引和所有检查点共用该选择。详见[组展开顺序与输出规则](formats/dts-uhd-objects.md#选择对象和组)。
 
 ### 物理点对象增益平滑
@@ -265,7 +275,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.1 至 1.11 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.1 至 1.12 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 

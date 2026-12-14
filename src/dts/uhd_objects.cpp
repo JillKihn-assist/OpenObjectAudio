@@ -2,6 +2,7 @@
 #include <ooa/dts_uhd_objects.hpp>
 
 #include "uhd_fields.hpp"
+#include "spatial_codes.hpp"
 
 #include <algorithm>
 #include <array>
@@ -48,10 +49,7 @@ struct Fields {
 // the equal-power coefficient, quantized from 1/sqrt(2), in Q15.
 double gain_for(unsigned code) {
     if (code > 60) throw "invalid_dts_uhd_object_gain"sv;
-    if (!code) return 0.0;
-    if (code == 54) return 23170.0 / 32768;
-    const double db = code <= 15 ? 2.0 * code - 60 : code <= 30 ? code - 45.0 : 0.5 * code - 30;
-    return std::round(32768 * std::pow(10.0, db / 20)) / 32768;
+    return code ? dts::gain_q15(code) / 32768.0 : 0.0;
 }
 
 struct Source {
@@ -64,13 +62,10 @@ struct Source {
             const double distance = (*r - 32.0) / 8;
             point.radius = *r <= 32 ? *r / 32.0 : 1 + distance * distance;
         }
-        if (const auto a = f.update(first, azimuth, 8, false)) {
-            int q1 = std::min(357, 3 * static_cast<int>(*a) - 360);
-            if (q1 == 219 || q1 == -219) q1 += q1 > 0 ? 1 : -1;
-            point.azimuth_degrees = 0.5 * q1;
-        }
+        if (const auto a = f.update(first, azimuth, 8, false))
+            point.azimuth_degrees = dts::azimuth_degrees(*a);
         if (const auto e = f.update(first, elevation, 7))
-            point.elevation_degrees = 0.5 * std::min(180, 3 * static_cast<int>(*e) - 180);
+            point.elevation_degrees = dts::elevation_degrees(*e);
     }
 };
 

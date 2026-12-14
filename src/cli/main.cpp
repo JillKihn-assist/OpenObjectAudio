@@ -38,7 +38,7 @@ struct Options {
     std::optional<std::string> programme_text; // --programme as given: E-AC-3 ID or ADM audioProgrammeID.
     std::optional<uint32_t> presentation; // IAMF mix presentation.
     std::optional<uint32_t> native_profile;
-    bool scene{}, base{}, overwrite{}, library_path{}, assume_au_offset{}, dts_uhd{};
+    bool scene{}, base{}, overwrite{}, library_path{}, assume_au_offset{}, dts_scene{};
     std::vector<std::string> complementary; // ADM audioObjectIDs chosen in complementary groups.
     std::string binaural_filters;           // A named filter set; empty for the default.
 };
@@ -51,6 +51,11 @@ void usage() {
                  "ooa tracks INPUT\n"
                  "ooa programmes INPUT [--stream N]\n"
                  "ooa inspect INPUT [--stream N] [--programme N | --presentation ID] [--output REPORT.jsonl] [--overwrite]\n"
+                 "ooa inspect INPUT.dts --dts-hd-mode1 [--output REPORT.jsonl] [--overwrite]\n"
+                 "ooa render INPUT.dts --dts-hd-mode1 --target LAYOUT [--binaural-filters NAME] "
+                 "--output FILE.wav [--overwrite]\n"
+                 "--dts-hd-mode1 selects the experimental OOA Mode 1 v1 model for raw DTS-HD "
+                 "(7.1.4 bed and point objects).\n"
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render INPUT.dtsuhd [--dts-uhd] --target LAYOUT [--binaural-filters NAME] "
                  "--output FILE.wav [--overwrite]\n"
@@ -83,10 +88,11 @@ void usage() {
                  "--complementary AO_ID presents that audioObject instead of its complementary group's default.\n"
                  "An ADM file renders to every LAYOUT of the list above, binaural at 48 kHz.\n"
                  "--binaural-filters NAME selects the filter set of a binaural render; capabilities lists them\n"
-                 "(default: oar-ambient for JOC, TrueHD, DTS-UHD and ADM, each element's own for IAMF).\n";
+                 "(default: oar-ambient for JOC, TrueHD, DTS scenes and ADM, each element's own for IAMF).\n";
 }
 Options parse(int argc, char **argv) {
     Options o;
+    bool dts_uhd{};
     o.command = argv[1];
     const auto inspect = o.command == "inspect", decode = o.command == "decode", render = o.command == "render";
     const bool consume = inspect || decode || render;
@@ -102,7 +108,8 @@ Options parse(int argc, char **argv) {
         flags.add_options()("stream", po::value<int>(), "zero-based container stream index");
     if (inspect || render)
         flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id")(
-            "dts-uhd", po::bool_switch(&o.dts_uhd), "read DTS-UHD XLL point objects")(
+            "dts-uhd", po::bool_switch(&dts_uhd), "read DTS-UHD XLL point objects")(
+            "dts-hd-mode1", po::bool_switch(&o.dts.hd_mode1), "read a raw DTS-HD Mode 1 v1 scene")(
             "dts-object", po::value<std::vector<std::string>>()->composing(), "select a DTS-UHD object or group");
     if (consume) {
         flags.add_options()("segment", po::value<int>(), "zero-based TrueHD clock segment in MKV");
@@ -135,8 +142,10 @@ Options parse(int argc, char **argv) {
                   .run(),
               vars);
     po::notify(vars);
+    if (o.dts.hd_mode1 && (dts_uhd || vars.count("dts-object") || vars.count("ranges")))
+        throw po::error("--dts-hd-mode1 is incompatible with --dts-uhd, --dts-object and --ranges");
+    o.dts_scene = dts_uhd || o.dts.hd_mode1 || vars.count("dts-object");
     if (vars.count("dts-object")) {
-        o.dts_uhd = true;
         const auto &ids = vars["dts-object"].as<std::vector<std::string>>();
         if (ids.size() > OOA_DTS_MAX_OBJECT_IDS) throw po::error("--dts-object accepts up to 32 IDs");
         for (const auto &text : ids) {
@@ -381,6 +390,9 @@ object render_profiles(const ooa_api_v1 &api, uint32_t feature) {
 bool dts_selection_supported(const ooa_api_v1 &api) {
     return api.abi_minor >= 11 && supports(api, OOA_CAP_DTS_UHD_OBJECTS, OOA_DTS_SELECT_OBJECTS);
 }
+bool dts_hd_mode1_supported(const ooa_api_v1 &api) {
+    return api.abi_minor >= 13 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_MODE1_SCENE);
+}
 bool dts_seek_supported(const ooa_api_v1 &api, bool binaural) {
 #ifdef OOA_CLI_DTS
     return api.abi_minor >= 10 && api.dts_clone && api.renderer_clone &&
@@ -427,6 +439,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
         if (truehd_rate_supported(api, rate)) rates.emplace_back(rate);
     object report = {{"type", "capabilities"},
                      {"truehd_compatibility_rates", std::move(rates)},
+                     {"dts_hd_mode1_v1", dts_hd_mode1_supported(api)},
                      {"dts_uhd_object_selection", dts_selection_supported(api)},
                      {"dts_uhd_seek", dts_seek_supported(api, false)},
                      {"dts_uhd_binaural_seek", dts_seek_supported(api, true)},
@@ -529,7 +542,7 @@ class Consumer {
         }
     }
 
-    void run_dts_uhd(const DtsTrack *track, uint32_t movie_clock) {
+    void run_dts_scene(const DtsTrack *track, uint32_t movie_clock) {
         if (!options_.dts.ranges_file.empty()) {
 #ifdef OOA_CLI_DTS
             render_dts_ranges(options_.input, track, movie_clock, options_.dts, options_.target,
@@ -544,8 +557,8 @@ class Consumer {
             cuts_.set(dts_windows(*track, movie_clock));
             packets_ = track->samples.size();
         }
-        read_dts_uhd(api_, options_.input, epoch_, track, options_.dts.object_ids,
-                     [&](const ooa_frame *frame, const ooa_frame_info &info, object row) {
+        read_dts_scene(api_, options_.input, epoch_, track, options_.dts,
+                       [&](const ooa_frame *frame, const ooa_frame_info &info, object row) {
             if (!frames_) {
                 emit(*report_, dts_input(track, options_.dts, info.sample_rate));
                 if (render_) configure_renderer(info.profile, info.sample_rate);
@@ -599,7 +612,7 @@ class Consumer {
         if (frames_ == 0) throw std::runtime_error("input produced no frames");
         emit(*report_, {{"type", "end"},
                         {"frames", frames_},
-                        {"packets", options_.dts_uhd && !packets_ ? value(nullptr) : value(packets_)},
+                        {"packets", options_.dts_scene && !packets_ ? value(nullptr) : value(packets_)},
                         {"segments", segments_},
                         {"exported_samples", exported_}});
         if (outputs_) publish();
@@ -867,7 +880,7 @@ class Consumer {
             wave_ = std::make_unique<WaveFile>(stage(segment_), info.sample_rate,
                                                static_cast<int>(planes.size()), mask);
             object segment{{"type", "segment"},
-                           {"config", options_.dts_uhd ? value(nullptr) : value(config_)},
+                           {"config", options_.dts_scene ? value(nullptr) : value(config_)},
                            {"file", segment_.filename().string()},
                            {"channels", planes.size()},
                            {"rate", info.sample_rate},
@@ -875,7 +888,7 @@ class Consumer {
                            {"speakers", speakers_},
                            {"signal_ids", render_ ? value(nullptr) : row.at("signal_ids")},
                            {"target", render_ ? value(options_.target) : value(nullptr)}};
-            if (render_ && (options_.dts_uhd || options_.target == "binaural"))
+            if (render_ && (options_.dts_scene || options_.target == "binaural"))
                 segment["render_profile"] = info.profile == OOA_SCENE_PROFILE ? "scene" : "oamd";
             if (options_.target == "binaural") {
                 segment["virtual_layout"] = info.profile == OOA_SCENE_PROFILE ? "9.1.6" : "7.1.4";
@@ -941,23 +954,28 @@ bool supports(const ooa_api_v1 &api, uint32_t feature, uint32_t required_flags) 
     require(status, "query_capability");
     return info.supported;
 }
-int run_dts_uhd(const ooa_api_v1 &api, Options &options, const DtsMovie *movie = nullptr) {
+int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie = nullptr) {
     if (movie && !movie->message.empty()) throw std::runtime_error(movie->message);
     if (options.command != "inspect" && options.command != "render")
         throw po::error("use inspect or render for DTS-UHD point objects");
     if ((!movie && options.stream.value_or(0)) || options.programme_text || options.presentation || options.segment ||
         !options.complementary.empty())
-        throw po::error("DTS-UHD selects a single presentation by --stream (0 for raw input)");
+        throw po::error("DTS scenes select a single presentation by --stream (0 for raw input)");
     if (options.base || options.native_profile || options.assume_au_offset)
-        throw po::error("DTS-UHD point objects use the scene renderer without native OAMD options");
-    if (api.written_size < offsetof(ooa_api_v1, dts_frame_info) + sizeof(api.dts_frame_info))
-        throw std::runtime_error("DTS-UHD requires libooa ABI 1.8");
-    if (!supports(api, OOA_CAP_DTS_UHD_OBJECTS))
-        throw std::runtime_error("this libooa has no DTS-UHD XLL point object decoder (OOA_BUILD_STREAMS=ON)");
-    if (!options.dts.object_ids.empty() && !dts_selection_supported(api))
-        throw std::runtime_error("--dts-object requires libooa ABI 1.11 with DTS-UHD object selection");
+        throw po::error("DTS scenes use the scene renderer without native OAMD options");
+    if (options.dts.hd_mode1) {
+        if (!dts_hd_mode1_supported(api))
+            throw std::runtime_error("--dts-hd-mode1 requires libooa ABI 1.13 with the DTS-HD Mode 1 v1 decoder");
+    } else {
+        if (api.written_size < offsetof(ooa_api_v1, dts_frame_info) + sizeof(api.dts_frame_info))
+            throw std::runtime_error("DTS-UHD requires libooa ABI 1.8");
+        if (!supports(api, OOA_CAP_DTS_UHD_OBJECTS))
+            throw std::runtime_error("this libooa has no DTS-UHD XLL point object decoder (OOA_BUILD_STREAMS=ON)");
+        if (!options.dts.object_ids.empty() && !dts_selection_supported(api))
+            throw std::runtime_error("--dts-object requires libooa ABI 1.11 with DTS-UHD object selection");
+    }
     if (options.command == "render" && !supports(api, OOA_CAP_SCENE_RENDER))
-        throw std::runtime_error("DTS-UHD rendering requires the scene renderer (OOA_LIBEAR_PREFIX)");
+        throw std::runtime_error("DTS rendering requires the scene renderer (OOA_LIBEAR_PREFIX)");
     if (options.target == "binaural") {
         if (!supports(api, OOA_CAP_SCENE_BINAURAL))
             throw std::runtime_error("this libooa has no scene binaural renderer");
@@ -966,18 +984,18 @@ int run_dts_uhd(const ooa_api_v1 &api, Options &options, const DtsMovie *movie =
     }
     if (!options.dts.ranges_file.empty() && !dts_seek_supported(api, options.target == "binaural"))
         throw std::runtime_error("DTS-UHD ranges require libooa ABI 1.10 with cloneable scene rendering");
-    options.dts_uhd = true;
+    options.dts_scene = true;
     const auto *track = movie ? &dts_track(*movie, options.stream) : nullptr;
-    Consumer(api, options).run_dts_uhd(track, movie ? movie->movie_timescale : 0);
+    Consumer(api, options).run_dts_scene(track, movie ? movie->movie_timescale : 0);
     return 0;
 }
 // Both native readers use the order of tracks in moov. Reuse the entry
 // directory for dispatch before asking any decoder to open the selected track.
 std::optional<int> dispatch_native(const ooa_api_v1 &api, Options &options) {
-    if (is_dts_uhd(options.input)) return run_dts_uhd(api, options);
-    if (!options.dts_uhd && is_iamf(options.input)) return run_iamf(options);
+    if (options.dts.hd_mode1 || is_dts_uhd(options.input)) return run_dts_scene(api, options);
+    if (!options.dts_scene && is_iamf(options.input)) return run_iamf(options);
     const auto movie = dts_movie(options.input);
-    if (options.dts_uhd) return run_dts_uhd(api, options, movie.uhd_entry_seen ? &movie : nullptr);
+    if (options.dts_scene) return run_dts_scene(api, options, movie.uhd_entry_seen ? &movie : nullptr);
     if (movie.all_tracks.empty()) {
         if (movie.uhd_entry_seen) throw std::runtime_error(movie.message);
         if (is_iamf_mp4(options.input)) return run_iamf(options);
@@ -989,7 +1007,7 @@ std::optional<int> dispatch_native(const ooa_api_v1 &api, Options &options) {
         });
     };
     if (options.stream && *options.stream < movie.all_tracks.size() && movie.all_tracks[*options.stream].uhd)
-        return run_dts_uhd(api, options, &movie);
+        return run_dts_scene(api, options, &movie);
 #ifdef OOA_CLI_IAMF
     if (contains("iamf")) {
         if (movie.uhd_entry_seen && options.command == "tracks") {
@@ -1012,7 +1030,7 @@ std::optional<int> dispatch_native(const ooa_api_v1 &api, Options &options) {
         return 0;
     }
     if (contains("ac-3") || contains("ec-3") || contains("mlpa")) return {};
-    return run_dts_uhd(api, options, &movie);
+    return run_dts_scene(api, options, &movie);
 }
 
 int run_truehd(const ooa_api_v1& api, const Options& options, TruehdSource source) {

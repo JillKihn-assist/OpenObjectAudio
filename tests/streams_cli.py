@@ -132,6 +132,21 @@ class StreamFiles(unittest.TestCase):
             self.invoke(fmt, data[:-1], reject=True)
             self.invoke(fmt, b'', reject=True)
 
+    def test_hd_extension_and_compatibility_inspection(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        data = (self.src.parent / 'd0.dts').read_bytes()
+        rows = self.invoke('dts', data)
+        first, second = [row['assets'][0]['hd_mode1_v1'] for row in rows]
+        self.assertEqual((first['object_segments'], first['height_segments']), (4, 2))
+        self.assertEqual(first['height_codes'], [61] * 4)
+        self.assertEqual(first['points'][0]['fold_codes'], [58, 46, 46, 0, 0, 0, 0, 0])
+        self.assertEqual(second['points'][0]['azimuth_code'], 47)
+        damaged = bytearray(data)
+        damaged[rows[1]['offset'] - 1] ^= 1
+        bad, good = self.invoke('dts', damaged)
+        self.assertEqual(bad['assets'][0]['hd_mode1_v1'], {'error': 'invalid_dts_mode1_padding'})
+        self.assertEqual(good, rows[1])
+
     def test_uhd_object_identity(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)
         coded = (self.src.parent / 'movement.dtsuhd').read_bytes()

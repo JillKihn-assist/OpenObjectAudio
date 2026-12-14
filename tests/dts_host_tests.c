@@ -57,32 +57,38 @@ static void audible(const float* pcm, uint32_t count) {
     CHECK(active);
 }
 
+static void verify_bed(const ooa_frame* f, uint32_t channels) {
+    ooa_element_view bed = {.struct_size = sizeof(bed)};
+    CHECK(api.frame_element(f, 0, &bed) == OOA_OK && bed.kind == OOA_DIRECT_SPEAKERS && bed.element_id == 1);
+    CHECK(bed.signal_count == channels && bed.signal_ids && bed.speakers.count == channels);
+    CHECK(bed.speakers.data && bed.speakers.stride >= sizeof(ooa_speaker));
+    for (uint32_t c = 0; c < channels; ++c) {
+        const ooa_speaker* speaker = (const void*)((const uint8_t*)bed.speakers.data + c * bed.speakers.stride);
+        const ooa_signal_view signal = signal_at(f, c);
+        CHECK(speaker->role == roles[c] && bed.signal_ids[c] == signal.signal_id);
+        audible(signal.samples, samples);
+    }
+}
+
 static void verify(const ooa_frame* f, uint32_t index, uint32_t bytes, uint32_t channels) {
     ooa_frame_info info = {.struct_size = sizeof(info)};
     CHECK(api.frame_info(f, &info) == OOA_OK && info.profile == OOA_SCENE_PROFILE);
     CHECK(info.epoch == epoch && info.start_sample == ((int64_t)index - 1) * samples);
     CHECK(info.source_known && info.access_unit == index && info.source_byte_offset == origin + index * bytes);
     CHECK(info.sample_count == samples && info.sample_rate == 48000);
-    CHECK(info.element_count == 1 && info.signal_count == channels);
+    CHECK(info.intent == OOA_BASE_AUDIO && info.element_count == 1 && info.signal_count == channels);
     ooa_dts_info details = {.struct_size = sizeof(details)};
     CHECK(api.dts_frame_info(f, &details) == OOA_OK && details.access_unit_bytes == bytes);
     CHECK(details.profile == (channels == 2 ? OOA_DTS_CORE : OOA_DTS_HD_MA_X));
     CHECK(details.standard_heights == (channels == 12) && !details.compatibility_fallback);
-    ooa_element_view bed = {.struct_size = sizeof(bed)};
-    CHECK(api.frame_element(f, 0, &bed) == OOA_OK && bed.kind == OOA_DIRECT_SPEAKERS);
-    CHECK(bed.signal_count == channels && bed.signal_ids && bed.speakers.count == channels);
-    CHECK(bed.speakers.data && bed.speakers.stride >= sizeof(ooa_speaker));
+    verify_bed(f, channels);
     /* First signed 24-bit samples from dts_audio.hpp in playback order,
        with and without the four -3 dB height contributions. */
     static const int folded[] = {2602, 3903, 1301, 5204, 6505, 7806, 9107, 10408};
     static const int full[] = {-5677, -5296, 1301, 5204, 6505, 7806, -1012, -631, 11709, 13010, 14311, 15612};
-    for (uint32_t c = 0; c < channels; ++c) {
-        const ooa_speaker* speaker = (const void*)((const uint8_t*)bed.speakers.data + c * bed.speakers.stride);
-        const ooa_signal_view signal = signal_at(f, c);
-        CHECK(speaker->role == roles[c] && bed.signal_ids[c] == signal.signal_id);
-        audible(signal.samples, samples);
-        if (channels > 2) CHECK(signal.samples[0] * 8388608.0 == (channels == 12 ? full[c] : folded[c]));
-    }
+    if (channels > 2)
+        for (uint32_t c = 0; c < channels; ++c)
+            CHECK(signal_at(f, c).samples[0] * 8388608.0 == (channels == 12 ? full[c] : folded[c]));
 }
 
 static void render(const ooa_frame* frame, uint32_t layout) {
@@ -278,10 +284,193 @@ static void preroll(const uint8_t* first, uint32_t bytes, const uint8_t* residua
 }
 #endif
 
+#if OOA_ABI_MINOR >= 13
+static void mode1_capability(int enabled) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE,
+                              .required_flags = OOA_DTS_MODE1_SCENE};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    if (api.abi_minor < 13) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == (uint32_t)enabled);
+    q.required_flags |= OOA_DTS_SELECT_OBJECTS;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    ooa_dts_config cfg = {.struct_size = sizeof(cfg), .presentation = OOA_DTS_HD_MODE1_V1};
+    ooa_dts_reader* reader = NULL;
+    if (!enabled) CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+    cfg.required_flags = OOA_DTS_MODE1_SCENE;
+    CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+    cfg.required_flags = OOA_DTS_SELECT_OBJECTS;
+    cfg.object_count = 1;
+    CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+}
+
+static uint32_t verify_mode1(const ooa_frame* f, unsigned count, unsigned au, uint32_t offset) {
+    ooa_frame_info info = {.struct_size = sizeof(info)};
+    CHECK(api.frame_info(f, &info) == OOA_OK && info.profile == OOA_SCENE_PROFILE);
+    CHECK(info.intent == OOA_COMPLETE_SCENE && info.base_decoded && info.scene_bound);
+    CHECK(info.sample_count == samples && info.sample_rate == 48000);
+    CHECK(info.epoch == epoch && info.start_sample == ((int64_t)au - 1) * samples);
+    CHECK(info.source_known && info.access_unit == au && info.source_byte_offset == origin + offset);
+    CHECK(info.signal_count == 12 + count && info.element_count == 1 + count && info.update_count == count);
+    ooa_dts_info details = {.struct_size = sizeof(details)};
+    CHECK(api.dts_frame_info(f, &details) == OOA_OK && details.standard_heights && !details.compatibility_fallback);
+    CHECK(details.access_unit_bytes && details.profile == (count == 4 ? OOA_DTS_HD_MA : OOA_DTS_HD_MA_X_IMAX));
+    for (unsigned word = 0; word < 8; ++word) {
+        const unsigned mask = word ? 0 : (1u << count) - 1;
+        CHECK(details.available_ids[word] == mask && details.active_ids[word] == mask);
+    }
+    verify_bed(f, 12);
+    for (unsigned i = 0; i < count; ++i) {
+        const ooa_signal_view signal = signal_at(f, 12 + i);
+        ooa_element_view object = {.struct_size = sizeof(object)};
+        CHECK(api.frame_element(f, 1 + i, &object) == OOA_OK && object.kind == OOA_OBJECT);
+        CHECK(object.element_id == 0x100 + i && object.signal_count == 1 && object.signal_ids);
+        CHECK(object.signal_ids[0] == object.element_id && signal.signal_id == object.element_id);
+        /* Signed linear point vectors in dts_mode1.hpp. D1 uses 20-bit precision. */
+        for (unsigned t = 0; t < samples; ++t) {
+            const int value = (int)((i + 1) * 701 + t + 187 * au);
+            CHECK(signal.samples[t] * (count == 2 ? 524288.0 : 8388608.0) == ((t >> i) & 1 ? -value : value));
+        }
+        ooa_update_view u = {.struct_size = sizeof(u)};
+        CHECK(api.frame_update(f, i, &u) == OOA_OK && u.element_id == object.element_id);
+        CHECK(u.kind == OOA_PHYSICAL_LINEAR && u.activation == OOA_INITIAL && u.absolute_time_known);
+        CHECK(u.begin_sample == info.start_sample && u.end_sample == u.begin_sample);
+        CHECK(u.first.gain == 1 && u.last.gain == 1);
+        const ooa_vec3 p = u.first.position;
+        CHECK(p.x == u.last.position.x && p.y == u.last.position.y && p.z == u.last.position.z);
+        if (i == 0) {
+            /* Above centre at 25.5 degrees, then left at 110 degrees. */
+            CHECK(fabs(p.x - (au ? -0.9396926207859084 : 0.0)) < 1e-12);
+            CHECK(fabs(p.y - (au ? -0.3420201433256687 : 0.9025852843498606)) < 1e-12);
+            CHECK(fabs(p.z - (au ? 0 : 0.4305110968082951)) < 1e-12);
+        }
+    }
+    return details.access_unit_bytes;
+}
+
+static void render_mode1(ooa_frame* const frames[2]) {
+    ooa_render_config cfg = {.struct_size = sizeof(cfg), .profile = OOA_SCENE_PROFILE,
+                             .sample_rate = 48000, .epoch = epoch, .layout = OOA_STEREO};
+    ooa_renderer* renderer = NULL;
+    float pcm[12][samples];
+    float* planes[12];
+    for (unsigned c = 0; c < 12; ++c) planes[c] = pcm[c];
+    ooa_audio_buffer buffer = {sizeof(buffer), 2, samples, planes, NULL};
+    ooa_render_result result = {.struct_size = sizeof(result)};
+    CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK);
+    CHECK(api.renderer_process(renderer, frames[0], &buffer, &result) == OOA_UNSUPPORTED);
+    CHECK(!result.committed_frames && !result.output_frames);
+    api.renderer_destroy(renderer);
+
+    cfg.layout = OOA_7_1_4;
+    buffer.channel_count = 12;
+    CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK);
+    for (unsigned au = 0; au < 2; ++au) {
+        CHECK(api.renderer_process(renderer, frames[au], &buffer, &result) == OOA_OK);
+        CHECK(result.output_frames == samples && result.start_sample == ((int64_t)au - 1) * samples);
+        /* Subtract the 12-channel bed. The remaining mono point has unit
+           gain and moves from the front height pair to the left surrounds. */
+        const float* point = signal_at(frames[au], 12).samples;
+        const float* bed[12];
+        for (unsigned c = 0; c < 12; ++c) bed[c] = signal_at(frames[au], c).samples;
+        for (unsigned t = 0; t < samples; ++t) {
+            double power = 0;
+            for (unsigned c = 0; c < 12; ++c) {
+                const double gain = (pcm[c][t] - bed[c][t]) / point[t];
+                if (au ? c == 4 || c == 6 : c == 8 || c == 9) CHECK(gain > 0);
+                else if (au || c == 3) CHECK(fabs(gain) < 1e-5);
+                power += gain * gain;
+            }
+            CHECK(fabs(power - 1) < 1e-5);
+        }
+    }
+    api.renderer_destroy(renderer);
+}
+
+static void mode1(const char* dir, const uint8_t* fixed, uint32_t bytes) {
+    ooa_dts_reader* packets = create(OOA_ACCESS_UNIT, OOA_DTS_HD_MODE1_V1);
+    ooa_dts_reader* copy = packets;
+    CHECK(api.dts_clone(packets, epoch + 1, &copy) == OOA_UNSUPPORTED && !copy);
+    ooa_frame* out = NULL;
+    uint32_t used;
+    CHECK(api.dts_push(packets, fixed, bytes, &used, &out) == OOA_UNSUPPORTED && !out);
+    ooa_diagnostic diag = {.struct_size = sizeof(diag)};
+    CHECK(api.dts_diagnostic(packets, &diag) == OOA_OK && diag.stage == OOA_STAGE_RECONSTRUCTION);
+    CHECK(diag.status == OOA_UNSUPPORTED && diag.au_known && diag.access_unit == 0);
+    CHECK(api.dts_push(packets, fixed, bytes, &used, &out) == OOA_INVALID_STATE && !used && !out);
+    CHECK(api.dts_reset(packets, epoch, -samples, origin) == OOA_OK);
+
+    /* One packet reader spans all three counts on a continuous clock.
+       Each independent byte stream supplies the two exact AU boundaries. */
+    const char* files[] = {"d3.dts", "d1.dts", "d0.dts"};
+    uint8_t data[capacity];
+    uint32_t base = 0;
+    for (unsigned k = 0; k < 3; ++k) {
+        const unsigned count = 4u >> k;
+        const uint32_t size = load(dir, files[k], data);
+        ooa_dts_reader* stream = create(OOA_BYTE_STREAM, OOA_DTS_HD_MODE1_V1);
+        ooa_frame* frames[2];
+        uint32_t received = 0, offset = 0;
+        for (unsigned au = 0; au < 2; ++au) {
+            ooa_status status;
+            do {
+                if (received == size) {
+                    status = api.dts_finish(stream, &frames[au]);
+                    break;
+                }
+                const uint32_t n = size - received < 113 ? size - received : 113;
+                status = api.dts_push(stream, data + received, n, &used, &frames[au]);
+                CHECK(used && used <= n);
+                received += used;
+            } while (status == OOA_NEED_INPUT);
+            CHECK(status == OOA_OK && frames[au]);
+            const uint32_t length = verify_mode1(frames[au], count, au, offset);
+            CHECK(length <= size - offset);
+            if (!au) {
+                /* The same XLLX packet keeps its compatible bed by default. */
+                ooa_dts_reader* automatic = create(OOA_ACCESS_UNIT, OOA_DTS_AUTO);
+                out = packet(automatic, data, length);
+                ooa_frame_info bed = {.struct_size = sizeof(bed)};
+                CHECK(api.frame_info(out, &bed) == OOA_OK && bed.intent == OOA_BASE_AUDIO);
+                CHECK(bed.signal_count == 8 && bed.element_count == 1 && !bed.update_count);
+                ooa_dts_info details = {.struct_size = sizeof(details)};
+                CHECK(api.dts_frame_info(out, &details) == OOA_OK && !details.standard_heights);
+                CHECK(!details.available_ids[0] && !details.active_ids[0]);
+                api.frame_release(out);
+                api.dts_destroy(automatic);
+                if (!k) CHECK(api.dts_preroll(packets, data, length) == OOA_OK);
+            }
+            out = packet(packets, data + offset, length);
+            ooa_frame_info info = {.struct_size = sizeof(info)};
+            CHECK(api.frame_info(out, &info) == OOA_OK && info.signal_count == 12 + count);
+            CHECK(info.access_unit == 2 * k + au && info.start_sample == ((int64_t)info.access_unit - 1) * samples);
+            CHECK(info.source_byte_offset == origin + base + offset);
+            ooa_dts_info dts = {.struct_size = sizeof(dts)};
+            CHECK(api.dts_frame_info(out, &dts) == OOA_OK && dts.active_ids[0] == (1u << count) - 1);
+            for (unsigned c = 0; c < info.signal_count; ++c)
+                CHECK(!memcmp(signal_at(out, c).samples, signal_at(frames[au], c).samples, samples * sizeof(float)));
+            api.frame_release(out);
+            offset += length;
+        }
+        CHECK(received == size && offset == size && api.dts_finish(stream, &out) == OOA_END && !out);
+        api.dts_destroy(stream);
+        if (count == 1 && supported(OOA_CAP_SCENE_RENDER)) render_mode1(frames);
+        for (unsigned au = 0; au < 2; ++au) api.frame_release(frames[au]);
+        base += size;
+    }
+    api.dts_destroy(packets);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     CHECK(api.dts_create && api.dts_destroy && api.dts_push && api.dts_finish);
     CHECK(api.dts_reset && api.dts_diagnostic && api.dts_frame_info);
+#if OOA_ABI_MINOR >= 13
+    mode1_capability(argc == 2);
+#endif
     if (argc == 1) {
         CHECK(!supported(OOA_CAP_DTS_DECODE) && !supported(OOA_CAP_DTS_FIXED_HEIGHTS));
         const ooa_dts_config cfg = {.struct_size = sizeof(cfg)};
@@ -301,6 +490,9 @@ int main(int argc, char** argv) {
     recovery(data, fixed / units, residual, size);
 #if OOA_ABI_MINOR >= 12
     if (api.abi_minor >= 12) preroll(data, fixed / units, residual, size);
+#endif
+#if OOA_ABI_MINOR >= 13
+    if (api.abi_minor >= 13) mode1(argv[1], data, fixed / units);
 #endif
     return 0;
 }

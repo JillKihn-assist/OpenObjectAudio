@@ -51,7 +51,7 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
         api->frame_release(frame);
     }
     if (!packets) return 1;
-    printf("%" PRIu64 " AUs, %" PRIu64 " samples, %" PRIu64 " fixed-height AUs, %" PRIu64 " fallback AUs\n",
+    printf("%" PRIu64 " AUs, %" PRIu64 " samples, %" PRIu64 " overhead AUs, %" PRIu64 " fallback AUs\n",
            packets, samples, heights, fallback);
     return 0;
 }
@@ -60,8 +60,9 @@ int main(int argc, char** argv) {
     ooa_dts_config cfg = {.struct_size = sizeof(cfg), .input_mode = OOA_BYTE_STREAM};
     if (argc == 3 && !strcmp(argv[2], "objects")) cfg.presentation = OOA_DTS_UHD_OBJECTS;
     else if (argc == 3 && !strcmp(argv[2], "bed")) cfg.presentation = OOA_DTS_COMPATIBILITY_BED;
+    else if (argc == 3 && !strcmp(argv[2], "mode1")) cfg.presentation = OOA_DTS_HD_MODE1_V1;
     else if (argc != 2) {
-        fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|objects]\n");
+        fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|objects|mode1]\n");
         return 2;
     }
     ooa_api_v1 api = {0};
@@ -69,6 +70,15 @@ int main(int argc, char** argv) {
         api.written_size < offsetof(ooa_api_v1, dts_frame_info) + sizeof(api.dts_frame_info)) {
         fprintf(stderr, "Requires libooa ABI 1.8\n");
         return 1;
+    }
+    if (cfg.presentation == OOA_DTS_HD_MODE1_V1) {
+        ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE,
+                                  .required_flags = OOA_DTS_MODE1_SCENE};
+        ooa_capability_info cap = {.struct_size = sizeof(cap)};
+        if (api.abi_minor < 13 || api.query_capability(&q, &cap) != OOA_OK || !cap.supported) {
+            fprintf(stderr, "Requires libooa ABI 1.13 with DTS-HD Mode 1 v1\n");
+            return 1;
+        }
     }
     ooa_dts_reader* reader = NULL;
     if (api.dts_create(&cfg, &reader) != OOA_OK) {

@@ -84,8 +84,9 @@ struct HeightCoding {
     unsigned low_bits{};
 };
 
+template <class Signal = decltype(&sample)>
 inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned storage,
-                        bool scalable = false, HeightCoding coding = {}) {
+                        bool scalable = false, HeightCoding coding = {}, Signal signal = sample) {
     const auto bits = coding.precision ? coding.precision : storage;
     const auto high_bits = bits - coding.low_bits;
     const auto append = [&](const Bits& b) { frame.insert(frame.end(), b.data.begin(), b.data.end()); };
@@ -129,7 +130,7 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
             segment.put(width, high_bits - 1);
             for (unsigned c = 0; c < s.channels; ++c)
                 for (unsigned i = 0; i < 256; ++i) {
-                    const auto v = sample(s.first_channel + c, i + block * 256);
+                    const auto v = signal(s.first_channel + c, i + block * 256);
                     const auto high = v >> coding.low_bits;
                     segment.put(high_bits, static_cast<unsigned>(high < 0 ? -2 * high - 1 : 2 * high));
                     low.put(coding.low_bits, static_cast<unsigned>(v));
