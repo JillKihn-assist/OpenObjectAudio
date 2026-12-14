@@ -24,6 +24,8 @@
 
 [独立 C11 测试](../tests/truehd_c_api_tests.c)核对槽位与时间、输出容量、错误后重置、克隆、尾帧和缺少后端时的返回值。[文件消费者测试](../tests/truehd_cli.py)核对实际 WAV、裁剪及失败时的输出保留。C 入口运行在工作线程。
 
+原生采样率和双耳状态恢复复用 `required_flags`，函数表、输入与输出结构的布局保持不变。以 `08d2e35` 的 1.7 头编译的旧宿主按原合同接收 48 kHz、至多 40 帧的 AU，其他采样率返回 `OOA_UNSUPPORTED`。零标志的双耳读取器也保留原先的复制拒绝语义。新宿主分别用 `OOA_TRUEHD_NATIVE_RATES` 和 `OOA_TRUEHD_CLONEABLE` 协商扩展。
+
 ## 双向换库
 
 [ABI 1.5 头](../tests/abi/1.5/ooa/ooa.h)取自 `3eaf467d0dcb4973ce4f14b6a2ae5cd2031513cb`。该快照的函数表以 `renderer_add_head_pose` 结尾。1.6 在其后追加 `render_plan_create`、`render_plan_destroy`、`renderer_prepare` 和 `render_plan_execute`。较早的 1.5 开发版本也有更短的表，调用可选函数前应确认整个指针落在 `written_size` 内，指针有效且对应能力可用。

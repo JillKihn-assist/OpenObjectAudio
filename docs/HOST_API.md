@@ -29,7 +29,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 
 ## TrueHD 的 C 接口
 
-ABI 1.7 在 `render_plan_execute` 后追加七个 `truehd_*` 入口。[C11 示例](../examples/c_truehd.c)演示流式读取与有效 PCM 统计。[宿主测试](../tests/truehd_c_api_tests.c)覆盖逐字节输入、状态复制和双耳排空。[文件工具](../src/cli/truehd.cpp)在同一接口外处理容器和 WAVE。C API 接受以 major sync 起始的 48 kHz FBA 字节流，调用方负责解封装。
+ABI 1.7 在 `render_plan_execute` 后追加七个 `truehd_*` 入口。[C11 示例](../examples/c_truehd.c)演示流式读取与有效 PCM 统计。[宿主测试](../tests/truehd_c_api_tests.c)覆盖逐字节输入、状态复制和双耳排空。[文件工具](../src/cli/truehd.cpp)在同一接口外处理容器和 WAVE。C API 接受以 major sync 起始的连续 FBA 字节流，调用方负责解封装。
 
 | 能力查询 | 可用条件和选择 |
 | --- | --- |
@@ -38,15 +38,24 @@ ABI 1.7 在 `render_plan_execute` 后追加七个 `truehd_*` 入口。[C11 示�
 | `OOA_CAP_TRUEHD_ISF` | 配置 libear 与固定 ISF 表。9.1.6 的 ISF 需显式选择 ID 4 近似。 |
 | `OOA_CAP_TRUEHD_BINAURAL` | 配置 libear 和 IAMF/OAR。先渲染至 7.1.4，再按虚拟扬声器身份滤波。 |
 
-1. 将 `ooa_truehd_config` 清零，设置 `struct_size`、`presentation`、`layout` 和 `epoch`。原始输出选 `OOA_TRUEHD_SIGNALS`。扬声器和双耳要求 `OOA_TRUEHD_FOURTH`。屏幕、冷启动、原生算法和滤波器采用现有 OAMD 约定。`assume_au_offset=1` 仅用于已知编码器省略零外偏的情况。用 `truehd_create` 创建工作线程读取器。
+ABI 1.7 通过 `required_flags` 协商可选行为，保持原有结构大小和函数表布局。先把所需标志写入 `ooa_capability_query`，查询对应能力。确认返回 `OOA_OK` 且 `supported=1` 后，用相同标志创建读取器。较早的库遇到未知标志返回 `OOA_UNSUPPORTED`。
+
+| 查询 | 标志 | 主机须知 |
+| --- | --- | --- |
+| `OOA_CAP_TRUEHD_DECODE` | `OOA_TRUEHD_NATIVE_RATES` | 兼容呈现 0、1、2 及其自动选择可输出 44.1、48、88.2、96、176.4、192 kHz。每个 AU 最多 `OOA_TRUEHD_MAX_AU_FRAMES`（160）帧。默认零标志只接受 48 kHz，每个 AU 至多 40 帧。第四呈现和对象渲染均使用 48 kHz。 |
+| `OOA_CAP_TRUEHD_BINAURAL` | `OOA_TRUEHD_CLONEABLE` | 为双耳读取器保存分块相位、滤波历史与待输出样本，允许 `truehd_clone`。默认双耳读取器节省这部分内存，复制请求返回 `OOA_UNSUPPORTED`。源列与扬声器可直接复制。 |
+
+`ooa capabilities` 的 `truehd_compatibility_rates` 和 `truehd_binaural_seek` 分别列出所加载库的兼容呈现采样率和双耳回读能力。
+
+1. 将 `ooa_truehd_config` 清零，按上表选择标志，设置 `struct_size`、`presentation`、`layout` 和 `epoch`。原始输出选 `OOA_TRUEHD_SIGNALS`。扬声器和双耳要求 `OOA_TRUEHD_FOURTH`。屏幕、冷启动、原生算法和滤波器采用现有 OAMD 约定。`assume_au_offset=1` 仅用于已知编码器省略零外偏的情况。用 `truehd_create` 创建工作线程读取器。
 2. 每次调用 `truehd_push` 传入字节、长度、消费计数指针和已设置容量的 `ooa_truehd_block`。输出容量至少覆盖 `planes`。按 `consumed_bytes` 前移并重新提交剩余部分。`OOA_NEED_INPUT` 时补数据，`OOA_OK` 时取得一个块。所有指针借用至下一次 push、finish、reset 或 destroy。跨线程交付前复制所需数据。
-3. `planes[ch][i]` 是归一化浮点采样，每个 AU 至多 40 帧。兼容呈现及扬声器输出的列名见 `speaker_roles`。第四呈现原始信号按 `slots` 标注床、环或动态对象。`oamd_bytes` 非零时，该 AU 携带新的原始 OAMD，`offset_known` 区分外偏零和缺省。列样本乘以 2²³ 可恢复有符号 24 位整数。双耳顺序为左、右。
+3. `planes[ch][i]` 是归一化浮点采样，按 `block.sample_rate` 和当前 `block.frames` 读取。排空块的帧数可以超过 AU 上限。兼容呈现及扬声器输出的列名见 `speaker_roles`。第四呈现原始信号按 `slots` 标注床、环或动态对象。`oamd_bytes` 非零时，该 AU 携带新的原始 OAMD，`offset_known` 区分外偏零和缺省。列样本乘以 2²³ 可恢复有符号 24 位整数。双耳顺序为左、右。
 4. `source_byte_offset` 从裸流首字节计算。`output_sample` 是展开后的重启时钟。媒体起点为有符号的 `output_sample - delay_samples`。双耳首块可能从 −255 开始。EOF 后重复调用 `truehd_finish` 直至 `OOA_END`，以便发现截断、缺元数据或越尾事件。双耳会先交付一个 `filter_tail=1` 的块，其开头 255 帧补齐延迟，剩余帧是滤波器余响。等长导出取补偿后与源音频相交的部分。
-5. 码流错误由 `truehd_diagnostic` 给出阶段、原因及已知的 AU 字节位置。失败后可用 `truehd_reset` 清空时间线并给定新 epoch。源列和扬声器模式的活动读取器可用 `truehd_clone` 保存任意分块处的状态，恢复时从下一个未消费字节继续。双耳滤波器历史须从流首重放。每个句柄由创建它的库调用 `truehd_destroy` 释放。
+5. 码流错误由 `truehd_diagnostic` 给出阶段、原因及已知的 AU 字节位置。失败后可用 `truehd_reset` 清空时间线并给定新 epoch。源列和扬声器模式的活动读取器可用 `truehd_clone` 保存任意分块处的状态，恢复时从下一个未消费字节继续。启用历史的双耳读取器也能复制，首次处理到完整滤波块时恢复历史。每个句柄由创建它的库调用 `truehd_destroy` 释放。
 
 ### TrueHD 随机读取
 
-SDK 安装的 [`ooa/truehd_seek.hpp`](../include/ooa/truehd_seek.hpp) 提供 C++20 的 `ooa::TruehdSeekIndex`。它在宿主侧调用 ABI 1.7 的函数表，适用于原始信号和扬声器输出。每条索引对应固定的呈现、渲染配置和一份保持不变的裸流。容器宿主提供选中轨解封装后的连续字节坐标，单独处理可听时间线与编码时间线的映射。
+SDK 安装的 [`ooa/truehd_seek.hpp`](../include/ooa/truehd_seek.hpp) 提供 C++20 的 `ooa::TruehdSeekIndex`。它在宿主侧调用 ABI 1.7 的函数表，适用于原始信号、扬声器及双耳输出。双耳索引自动设置 `OOA_TRUEHD_CLONEABLE`。兼容呈现的原生采样率仍由配置选择。每条索引对应固定的呈现、渲染配置和一份保持不变的裸流。容器宿主提供选中轨解封装后的连续字节坐标，单独处理可听时间线与编码时间线的映射。
 
 ```cpp
 ooa_truehd_config cfg{};
@@ -63,8 +72,9 @@ index.finish();
 auto cost = index.read(48000, 512, 2, read_at, deliver_slice);
 ```
 
-- `append` 可接收任意分块，第二个参数可省略。`deliver_block(const ooa_truehd_block&)` 在顺序读取时收到完整 AU。每次 `append` 返回后，`frames()` 表示可回读的完整 PCM 前缀。在流尾调用 `finish()` 核验最终状态。此前交付的前缀只代表已经解出的区间。
-- `read_at(uint64_t offset, std::span<uint8_t> dst)` 负责填满缓冲区，读取失败时抛出异常。`deliver_slice(const ooa_truehd_block& block, uint32_t first, uint32_t count)` 消费每路 `[first, first+count)`。源字节、元数据和展开时钟均指向原 AU，切片首样本时钟为 `block.output_sample + first`。指针仅供回调内使用。
+- `append` 可接收任意分块，第二个参数可省略。`deliver_block(const ooa_truehd_block&)` 在顺序读取时收到完整块。每次 `append` 返回后，`sample_rate()` 给出源采样率，`decoded_frames()` 是已解码帧数，`frames()` 是补偿延迟后可回读的前缀长度。双耳模式的可读长度起始为零，等到解码超过 255 帧后才增长。
+- 在流尾调用 `finish()` 核验最终状态，此后全部有效帧可回读。若还需顺序交付完整滤波余响，使用 `finish(deliver_block)` 接收排空块。
+- `read_at(uint64_t offset, std::span<uint8_t> dst)` 负责填满缓冲区，读取失败时抛出异常。`deliver_slice(const ooa_truehd_block& block, uint32_t first, uint32_t count)` 消费每路 `[first, first+count)`。切片首样本时钟为 `block.output_sample + first - block.delay_samples`。双耳回读可跨进 `filter_tail` 块，其有效前缀补齐最后的延迟帧。指针仅供回调内使用。
 - `read` 从前一个快照复制工作线程，保持顺序解码位置。`checkpoint_frame(frame)` 给出目标使用的恢复点，可用来跨越容器裁掉的长区间。两次调用之间索引可能因新的 `append` 而稀疏化。区间长度须为正，越界抛出 `std::out_of_range`。回读失败后可以重试。顺序输入或流尾校验失败时舍弃索引。
 - 同一实例在工作线程上串行使用。初始化、快照、回调和回读允许分配与 I/O。C 宿主可直接组合 `truehd_clone` 和自己的字节索引。[安装消费测试](../tests/truehd_seek_host.cpp)演示逐字节输入、跨回绕的读取和回调中止后的恢复。
 
