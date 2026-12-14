@@ -11,6 +11,7 @@
 | JOC 重构 | 配置 0/1/2 未移相路径；配置 3/4 的具名 48 kHz 相位模型；每组 1536 样本、最多 16 条重构行 | 移相路径的其他采样率、缺少矩阵行或基础声道身份不匹配各有诊断 |
 | 对象属性 | OAMD v0；床、ISF 与动态对象槽位，位置、增益、尺寸、区域、屏幕、snap、divergence、trim 及来源 | 未知必需属性、保留语义与前驱歧义按实际消费阶段诊断 |
 | 原生绑定 | 同一来源与容器内的唯一 JOC/OAMD 配对；默认数据集、信号身份、精确样本时间、唯一 LFE 旁路 | 基础声道含 LFE2 时，重构输入检查返回 `OOA_UNSUPPORTED`。基础布局合格且槽位顺序明确时，OAMD 声明 LFE2 或多个 LFE 在绑定阶段返回 `OOA_BINDING_UNRESOLVED`。详见[排除项与诊断](PROFILE.md#排除项与诊断) |
+| [TrueHD 离线检查](formats/truehd.md) | `ooa_truehd_probe` 逐 AU 检查固定采样率 FBA 裸流，列出各呈现的子流掩码和第四呈现的床、ISF、动态对象顺序，支持独立 OAMD v0 载荷的槽位对照 | 仅供构建目录中的诊断工具使用。音频块、内嵌元数据提取、逐路 PCM、场景绑定和播放仍待实现 |
 | 文件工具 | AC-3/E-AC-3 裸流及已启用的 MOV/MP4、Matroska、WAVE 解复用；`tracks` 列出容器流，`programmes` 列出所选音轨首个完整 AU 中的独立节目及其 dependent 数，`--stream` 选择实际索引，`--programme 0…7` 选择轨内节目 | 文件 CLI 依赖带文件 I/O 的构建；单候选自动选择，多候选需显式选择。Matroska 支持三种 lacing 的块级首尾裁剪及 CodecDelay 交集，见[验证记录](VALIDATION.md#matroska-block-级裁剪)。编码类型与完整对象渲染资格分别检查 |
 
 完整 AU 的帧边界与分组结构统一验证。未选节目跳过音频解码和元数据处理，其合法 dependent 数量与编码配置变化保持在所选解码状态之外。节目选择入口和时间语义见[宿主接口](HOST_API.md#状态推进)。多 dependent 的基础 PCM 支持适用于一般元素流；CMAF 对象 profile 保持其 I0 与可选 D0 的载体约束，JOC 及原生渲染仍按各自的输入条件验收。
@@ -73,4 +74,4 @@ JOC 的 [48 kHz 双耳输出](HOST_API.md#原生双耳输出)由原生 7.1.4 渲
 
 现有验证包括定向边界/状态测试、ASan/UBSan、独立公式与向量，以及五份真实 JOC 素材的完整解码和布局/分块对照。[持续流测试](../tests/STREAM_LIFETIME.md)另验证自写 cfg0 双床场景的序号回绕、完整排空后 reset、保留帧寿命及 2/6/8/10 路输出，并在 Linux、macOS 与 Windows 的 Release 工作流记录进程内存。覆盖引导的解析 fuzz 已对 E-AC-3、EMDF、OAMD、JOC、IAMF 与 ADM/BW64 的解析入口运行，见[解析 fuzz](VALIDATION.md#解析-fuzz)。首个稳定 profile 的范围、排除项的返回结果、支持平台与兼容政策见[首个稳定 profile](PROFILE.md)；它仍需更多工具组合与状态序列的资源验证和公开 ABI 冻结。有限次测试的成功范围随对应版本和配置记录。
 
-ISF 角向控制的兼容性研究仍需确定连续编码系数、控制施加位置，并取得同一信号的受控多声道参考。JOC 的 LFE2 来源绑定及更广的编码工具组合各有独立的准入条件。[TrueHD](formats/truehd.md) 处于接口评估阶段。ADM/BW64 按上述 profile 交付；IAMF/OAR、耳机、HOA、S-ADM 及更多编码载体按[优先级](ECOSYSTEM.md)推进。规范向量、真实节目兼容、厂商参考输出和物理声场的证据要求见[验证规范](VALIDATION.md)。
+ISF 角向控制的兼容性研究仍需确定连续编码系数、控制施加位置，并取得同一信号的受控多声道参考。JOC 的 LFE2 来源绑定及更广的编码工具组合各有独立的准入条件。ADM/BW64 按上述 profile 交付；IAMF/OAR、耳机、HOA、S-ADM 及更多编码载体按[优先级](ECOSYSTEM.md)推进。规范向量、真实节目兼容、厂商参考输出和物理声场的证据要求见[验证规范](VALIDATION.md)。

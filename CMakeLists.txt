@@ -33,6 +33,7 @@ add_library(ooa STATIC
     src/scene.cpp
     src/scene_frame.cpp
     src/speaker_layout.cpp
+    src/truehd_probe.cpp
 )
 target_compile_features(ooa PUBLIC cxx_std_20)
 # The public shared library owns the name ooa (ooa.dll and its ooa.lib import
@@ -51,6 +52,11 @@ if(OOA_ENABLE_SANITIZERS)
 endif()
 
 
+# Build-tree diagnostic, independent of the optional file playback backends.
+add_executable(ooa_truehd_probe tools/truehd_probe.cpp)
+target_link_libraries(ooa_truehd_probe PRIVATE ooa)
+set_target_properties(ooa_truehd_probe PROPERTIES CXX_EXTENSIONS OFF)
+
 include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
@@ -65,6 +71,14 @@ if(BUILD_TESTING)
     target_link_libraries(ooa_stream_framer_tests PRIVATE ooa)
     set_target_properties(ooa_stream_framer_tests PROPERTIES CXX_EXTENSIONS OFF)
     add_test(NAME ooa.stream_framer COMMAND ooa_stream_framer_tests)
+
+    add_executable(ooa_truehd_stream_tests tests/truehd_stream_tests.cpp)
+    target_link_libraries(ooa_truehd_stream_tests PRIVATE ooa)
+    set_target_properties(ooa_truehd_stream_tests PROPERTIES CXX_EXTENSIONS OFF)
+    add_test(NAME ooa.truehd_stream COMMAND ooa_truehd_stream_tests)
+    add_test(NAME ooa.truehd_probe
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_probe.py"
+                $<TARGET_FILE:ooa_truehd_probe>)
 
     add_executable(ooa_emdf_tests tests/emdf_tests.cpp)
     target_link_libraries(ooa_emdf_tests PRIVATE ooa)

@@ -1,8 +1,41 @@
-# TrueHD 对象音频接入评估
+# TrueHD 裸流检查与对象音频接入
 
-核对日期为 2026-12-14。OOA 尚未接入 TrueHD。现有证据覆盖公开码流结构、候选后端的字段级实测和外部合成场景记录。第四呈现的 PCM、逐对象绑定、随机访问与扬声器输出均待 OOA 验收。交付状态见[支持矩阵](../SUPPORT.md)。
+`ooa_truehd_probe` 读取连续 FBA 裸流，按访问单元（AU）检查同步、子流边界、校验字段和输出时钟。它能列出第四呈现中声明的每一列，并与独立 OAMD v0 载荷中的节目槽位逐项比较。工具随源码构建，依赖 OOA 核心与 C++20 标准库。C ABI、播放器和安装包的解码能力见[支持矩阵](../SUPPORT.md)。
 
-建议首个原型在工作线程读取 **48 kHz、连续、从 major sync 开始的 FBA 裸流**，选择第四呈现（索引 3），先验证动态对象及可选首路 LFE、单一稳定节目、Evolution 中的 OAMD v0。第一个消费者是离线对照程序，按 AU 导出信号摘要、槽位和更新时刻。基础声道、纯声道床、混合床、ISF、分支拼接和容器各自登记结果。
+## 使用
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target ooa_truehd_probe --config Release
+build/ooa_truehd_probe input.thd
+build/ooa_truehd_probe --units --require-dynamic input.thd
+build/ooa_truehd_probe --oamd program.bin input.thd
+```
+
+输出为 JSON Lines，默认每个 major sync 一条记录。文件开头如有 16 字节 SMPTE 头，先输出原始十六进制，后续偏移从文件首字节计。成功读到文件尾时输出 `summary`，其中 `scope` 为 `headers`。结构或对照失败时报告首个出错 AU 的字节位置并返回 1，参数、文件访问或外部载荷错误返回 2。
+
+| 选项 | 检查范围 |
+| --- | --- |
+| `--units` | 同时列出 minor sync。每条记录包含文件偏移、AU 字节数、FIFO 时间、输出起点、各子流去掉校验尾部的字节数，以及非填充扩展区的总字节数。 |
+| `--require-fourth` | 每个 major sync 都须声明第四呈现。允许纯声道床。 |
+| `--require-dynamic` | 每个 major sync 的第四呈现都须包含动态对象。缺第四呈现和缺动态对象分别报告。 |
+| `--oamd program.bin` | 用 OOA 的 OAMD 解析器读取一份独立 v0 载荷（最多 1 MiB）。每个 major sync 逐列对照床实例与扬声器、ISF 格式与环内序号、动态对象序号。仅核对声明，外部载荷与音频的来源和时间关系需另验。 |
+
+`presentation_masks` 按 2、6、8、16 声道呈现排列，位 0 代表子流 0，零代表缺席。`fourth_slots` 展开第四呈现的输出顺序。例如表 19 后的 14 路示例给出 `C LFE M1 M2 M3 M4 M5 M6 M7 U1 U2 U3 Obj1 Obj2`，其中动态对象只有两路。
+
+[原生解析器](../../src/truehd_probe.cpp)以已知 AU 边界开始，按需接收字节，最多暂存一个 8190 字节 AU。首个 AU 须含 major sync，文件工具按 §5 检查后续间距。采样率在整条流内固定，44.1/48、88.2/96、176.4/192 kHz 每 AU 分别推进 40、80、160 个采样。`output_sample` 从首个重启头的 16 位时间开始累计，后续各子流重启时间按模 65536 验证。呈现配置仅在完整 AU 验证通过后更新。
+
+覆盖范围包括 major sync CRC、目录校验半字节、重启同步字与 CRC、带保护的子流奇偶校验与 CRC、非填充 EXTRA_DATA 长度与奇偶校验。扩展区内容与压缩音频块仍按原始字节保留。`nominal_samples` 表示标称时间，流尾有效样本数需解码终止字段。内嵌 OAMD 提取、声道 PCM、对象信号与轨迹绑定、随机访问和渲染各自验收。
+
+## 可重复验证
+
+[增量测试](../../tests/truehd_stream_tests.cpp)覆盖任意字节拆分、截断、EOF 与重置。[文件测试](../../tests/truehd_probe.py)用整数多项式长除法生成带校验的自写头部，覆盖四种子流组合、纯床、动态对象、混合场景、三种 ISF、槽位冲突、配置切换与时钟回绕。合成向量中的音频块仅用于定界。
+
+可选对照命令在临时目录生成多音信号，调用本机 `ffmpeg` 编码并用 `ffprobe` 读取包表。两者只用于测试。FFmpeg 9.1 在六档采样率下生成的九份立体声或 5.1 文件共 4,539 个 AU，逐包字节偏移、长度、起始采样和总标称时长一致。这组文件仅覆盖兼容呈现。
+
+```sh
+python3 -B tests/truehd_probe.py build/ooa_truehd_probe --ffmpeg
+```
 
 ## 载体和呈现
 
@@ -16,9 +49,9 @@
 
 FBA 的 `substream_info` 最高位标记 16 声道呈现存在，实际路数为 `16ch_channel_count + 1`。按 §§4.2、4.4 表 13–19，用 `extended_substream_info` 选择参与重构的子流，同时核对表 16 对较低呈现的约束。第四呈现可能只含扬声器信号。单独取第 4 条子流、识别 Atmos 标记或观察到 16 列缓冲都无法确定对象内容。
 
-## 候选后端
+## 外部对照与候选后端
 
-优先验证 [truehdd 0.8.0，提交 e004cb7](https://github.com/truehdd/truehdd/tree/e004cb7965c6d8ac79a3a59484650f8f789291d9) 中的 [Rust 库 truehd 0.9.0](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/Cargo.toml#L1-L30)。[工作区锁文件](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/Cargo.lock#L596-L604)选用 [oamd 0.1.3](https://github.com/truehdd/oamd/blob/91cd1d47db430c189ac9fa8575147ca7a7ef5406/Cargo.toml)。两库均为 Apache-2.0，保留各自 LICENSE、[truehd NOTICE](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/NOTICE) 和 [oamd NOTICE](https://github.com/truehdd/oamd/blob/91cd1d47db430c189ac9fa8575147ca7a7ef5406/NOTICE)。作者将其定位为[研究实现](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/README.md#L4-L7)，[功能表](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/README.md#L71-L97)列出 DRC 只解析，seek、元数据插值及对象渲染由消费者负责。
+以下接口评估独立于原生检查器。首组对照使用 [truehdd 0.8.0，提交 e004cb7](https://github.com/truehdd/truehdd/tree/e004cb7965c6d8ac79a3a59484650f8f789291d9) 中的 [Rust 库 truehd 0.9.0](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/Cargo.toml#L1-L30)。[工作区锁文件](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/Cargo.lock#L596-L604)选用 [oamd 0.1.3](https://github.com/truehdd/oamd/blob/91cd1d47db430c189ac9fa8575147ca7a7ef5406/Cargo.toml)。两库均为 Apache-2.0，保留各自 LICENSE、[truehd NOTICE](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/NOTICE) 和 [oamd NOTICE](https://github.com/truehdd/oamd/blob/91cd1d47db430c189ac9fa8575147ca7a7ef5406/NOTICE)。作者将其定位为[研究实现](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/README.md#L4-L7)，[功能表](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/README.md#L71-L97)列出 DRC 只解析，seek、元数据插值及对象渲染由消费者负责。
 
 | 候选 | 接口和取舍 |
 | --- | --- |
@@ -52,7 +85,9 @@ FBA 的 `substream_info` 最高位标记 16 声道呈现存在，实际路数为
 
 第三组只验证 OAMD v0 的节目字段。用 `ObjectAudioMetadataPayload::read` 读自写的零元素载荷 `17 80` 和 `12 24 00`，前者解析为 LFE 加 11 个动态对象，后者为 10 路 ISF。[oamd 0.1.3 的 `b_dyn_object_only_program()`](https://github.com/truehdd/oamd/blob/91cd1d47db430c189ac9fa8575147ca7a7ef5406/src/payload.rs#L139-L161) 分别返回假、真，和两组载荷内的标志恰好相反。应按原始载荷和 [OAMD 节目结构](oamd.md#2-位序与节目槽位)核对。另需注意，truehd 功能表中“跳过床对象元素”的描述与锁定依赖有差异，[oamd 已尝试解析该元素](https://github.com/truehdd/oamd/blob/91cd1d47db430c189ac9fa8575147ca7a7ef5406/src/payload.rs#L434-L445)，解析成功也只说明取得了字段。这些测试只覆盖字段与接口行为，未解码压缩音频。
 
-## 信号和元数据如何绑定
+## 第四呈现解码与绑定的验收方案
+
+首个信号实验限定为 48 kHz、连续流、单一稳定节目，使用动态对象及可选首路 LFE。以下步骤描述候选后端的对照路径。
 
 1. 用 `Extractor` 分帧，[Parser](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/parse.rs#L163-L225) 与 Decoder 使用相同的呈现请求。保留 major sync、restart header、AU 偏移、原始 Evolution 载荷及诊断，及时取走分支记录。直接使用 [StreamFrame](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/stream.rs#L198-L215) 会失去原始载荷和部分配置。
 2. 解码器已执行[矩阵插值、移位及 `ch_assign` 重排](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/decode.rs#L784-L861)。以[返回值](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/decode.rs#L916-L939)的 `sample_length × channel_count` 读取 `pcm_data[样本][输出列]`，按有符号 24 位整数留存参考，转平面 float 时除以 `2²³`。按连续配置、实际呈现、输出列标识信号，保留到 AU 的追溯关系。

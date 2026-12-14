@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/oamd.hpp>
-#include "oamd_isf_format.hpp"
+#include "oamd_slots.hpp"
 #include "oamd_references.hpp"
 
 #include <algorithm>
@@ -88,20 +88,6 @@ constexpr std::array<Speaker, 17> nonstandard{Speaker::left,
                                               Speaker::left_wide,
                                               Speaker::right_wide,
                                               Speaker::lfe2};
-struct LabelGroup {
-    Speaker first;
-    std::optional<Speaker> second;
-};
-constexpr std::array<LabelGroup, 10> standard{{{Speaker::left, Speaker::right},
-                                               {Speaker::centre, {}},
-                                               {Speaker::lfe, {}},
-                                               {Speaker::left_surround, Speaker::right_surround},
-                                               {Speaker::left_back, Speaker::right_back},
-                                               {Speaker::top_front_left, Speaker::top_front_right},
-                                               {Speaker::top_side_left, Speaker::top_side_right},
-                                               {Speaker::top_back_left, Speaker::top_back_right},
-                                               {Speaker::left_wide, Speaker::right_wide},
-                                               {Speaker::lfe2, {}}}};
 
 void read_bed(Syntax& s, OamdFrame& f, unsigned instance) {
     auto& p = f.program;
@@ -113,11 +99,7 @@ void read_bed(Syntax& s, OamdFrame& f, unsigned instance) {
     } else if (s.read(1)) {
         bed.assignment = OamdBedAssignment::standard;
         bed.mask = s.read(10);
-        for (unsigned i = 0; i < standard.size(); ++i) {
-            if (!(bed.mask & (1U << i))) continue;
-            add(standard[i].first);
-            if (standard[i].second) add(*standard[i].second);
-        }
+        detail::append_standard_bed(p.slots, instance, bed.mask);
     } else {
         bed.assignment = OamdBedAssignment::nonstandard;
         const auto mask_bit = s.position();
@@ -158,9 +140,7 @@ void read_program(Syntax& s, OamdFrame& frame) {
                 issue(frame, OamdIssue::reserved_isf, bit);
                 unknown_count = true;
             } else {
-                for (unsigned ring = 0; ring < 4; ++ring)
-                    for (unsigned n = 1; n <= detail::isf_rings[format][ring]; ++n)
-                        p.slots.emplace_back(OamdIsfSlot{format, static_cast<OamdRing>(ring), n});
+                detail::append_isf(p.slots, format);
             }
         }
         if (array_flag(p.content_description, 4, 1)) p.dynamic_count = s.extended(5, 7) + 1;

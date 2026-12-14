@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Self-authored FBA envelopes. Audio blocks are opaque, not decodable vectors."""
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from fractions import Fraction
+from functools import reduce
+from operator import xor
+from pathlib import Path
+
+
+def polynomial_mod(value, divisor):
+    # Integer long division over GF(2), independent of the serial shift registers.
+    while value.bit_length() >= divisor.bit_length():
+        value ^= divisor << (value.bit_length() - divisor.bit_length())
+    return value
+
+
+def word(n):
+    return n.to_bytes(2, 'big')
+
+
+def protected(data):
+    crc = polynomial_mod(int.from_bytes(b'\xa2' + data, 'big'), 0x163)
+    return data + bytes([reduce(xor, data, 0xa9), crc])
+
+
+def checked(data):
+    n = reduce(xor, (int(c, 16) for c in data.hex()), 15)
+    return bytes([data[0] | n << 4]) + data[1:]
+
+
+def restart(index, time, channels, bad_crc=False):
+    sync = [0x31ea, 0x31eb, 0x31eb, 0x31ec][index]
+    fields = (f'{sync:014b}{time:016b}0000{channels-1:04b}{channels-1:04b}' +
+              '0' * 71 + ''.join(f'{n:06b}' for n in range(channels)))
+    crc = polynomial_mod(int(fields, 2), 0x11d) ^ bad_crc
+    bits = '11' + fields + f'{crc:08b}' + '01'
+    bits += '0' * (-len(bits) % 16)
+    return int(bits, 2).to_bytes(len(bits) // 8, 'big')
+
+
+MIXED = '2f9ed3880c82'
+BED = '2f9ef08bfe00'
+DYNAMIC = '1f9ebc00'
+ISF = '1f9e9120'
+
+
+def major(meaning=MIXED, info=0xfc, ext=3, count=4, rate=0):
+    header = (bytes.fromhex('f8726fba') + bytes([rate << 4]) +
+              bytes.fromhex('07800fb752000000008c7f') + bytes([count << 4 | ext, info]) +
+              bytes(7) + bytes([bool(meaning)]) + bytes.fromhex(meaning))
+    return header + word(polynomial_mod(int.from_bytes(header, 'big'), 0x1002d))
+
+
+def unit(header, segments, extra=b'', drc=False, ends=None, input_timing=735):
+    directory = bytearray()
+    payload = bytearray()
+    for index, data in enumerate(segments):
+        payload += protected(data)
+        pointer = len(payload) // 2 if ends is None else ends[index]
+        directory += word((0x2000 if header else 0x6000) | (0x8000 if drc else 0) | pointer)
+        if drc:
+            directory += word(0x1710 + index)
+    size = 4 + len(header) + len(directory) + len(payload) + len(extra)
+    prefix = checked(word(size // 2) + word(input_timing) + directory)
+    return prefix[:4] + header + prefix[4:] + payload + extra
+
+
+def four(meaning=MIXED, info=0xfc, ext=3, time=0, **kwargs):
+    channels = 1 + (int(meaning[4], 16) if len(meaning) > 4 else 0)
+    parts = [restart(i, time, n) for i, n in enumerate([2, 6, 8, channels])]
+    return unit(major(meaning, info, ext), parts, **kwargs)
+
+
+def stereo(time=0, rate=0):
+    return unit(major('', 0x14, 0, 1, rate), [restart(0, time, 2)])
+
+
+class TruehdTests(unittest.TestCase):
+    def probe(self, data, *args, error=None, offset=0, oamd=None, code=1):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'test vector.thd'
+            path.write_bytes(data)
+            cmd = [EXE, *args]
+            if oamd is not None:
+                reference = path.with_suffix('.bin')
+                reference.write_bytes(bytes.fromhex(oamd))
+                cmd.extend(['--oamd', str(reference)])
+            result = subprocess.run([*cmd, str(path)], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0 if error is None else code, result.stderr)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        if error is not None:
+            self.assertNotIn('summary', [row['type'] for row in rows])
+            if code == 1:
+                self.assertIn(f'byte {offset}: {error}', result.stderr)
+        else:
+            self.assertEqual(rows[-1]['bytes'], len(data))
+        return rows
+
+    def test_fourth_dependencies_and_roles(self):
+        for info, ext, masks in [(0xc8, 0, [1, 2, 4, 8]), (0xc8, 1, [1, 2, 4, 12]),
+                                 (0xe8, 2, [1, 2, 6, 14]), (0xfc, 3, [1, 3, 7, 15])]:
+            row, summary = self.probe(four(MIXED, info, ext), '--require-dynamic')
+            self.assertEqual(row['presentation_masks'], masks)
+            self.assertEqual(row['dynamic_count'], 2)
+            self.assertEqual(row['fourth_slots'], 'C LFE M1 M2 M3 M4 M5 M6 M7 U1 U2 U3 Obj1 Obj2'.split())
+            self.assertEqual(summary['nominal_samples'], 40)
+        bed, _ = self.probe(four(BED), '--require-fourth')
+        self.assertEqual(bed['fourth_slots'], 'L R C LFE Ls Rs Lb Rb Tfl Tfr Tsl Tsr Tbl Tbr Lw Rw'.split())
+        self.assertEqual(bed['dynamic_count'], 0)
+        self.probe(four(BED), '--require-dynamic', error='no_dynamic_objects')
+        self.probe(stereo(), '--require-fourth', error='missing_fourth_presentation')
+        self.probe(four() + stereo(40), '--require-fourth', error='missing_fourth_presentation',
+                   offset=len(four()))
+
+    def test_oamd_slot_identity(self):
+        # C + LFE, 10 ISF and two dynamic slots. Swap just the bed for L + R.
+        self.probe(four(MIXED), oamd='1a71019040')
+        self.probe(four(MIXED), oamd='1a71005040', error='oamd_slot_mismatch')
+        row, summary = self.probe(four(DYNAMIC), oamd='1780')
+        self.assertTrue(summary['oamd_slots_checked'])
+        self.assertEqual(row['fourth_slots'], ['LFE'] + [f'Obj{i}' for i in range(1, 12)])
+        row, _ = self.probe(four(ISF), oamd='122400')
+        self.assertEqual(row['fourth_slots'], 'M1 M2 M3 M4 M5 M6 M7 U1 U2 U3'.split())
+        # Same column counts; no LFE on the first, dynamics in place of ISF on the second.
+        self.probe(four('1f9eb800'), oamd='1780', error='oamd_slot_mismatch')
+        self.probe(four('1f9e9800'), oamd='122400', error='oamd_slot_mismatch')
+        self.probe(four(), oamd='17', error=True, code=2)
+        self.probe(four(DYNAMIC) + four('1f9eb800', time=40), oamd='1780',
+                   error='oamd_slot_mismatch', offset=len(four(DYNAMIC)))
+
+    def test_rings_and_lfe(self):
+        for meaning, names in [
+                ('1f9ea194', 'LFE M1 M2 M3 M4 M5 M6 M7 U1 U2 U3'),
+                ('1f9ed130', 'M1 M2 M3 M4 M5 M6 M7 M8 M9 U1 U2 U3 U4 U5'),
+                ('1f9ee140', 'M1 M2 M3 M4 M5 M6 M7 U1 U2 U3 U4 U5 L1 L2 L3'),
+                ('1f9e2c00', 'LFE Obj1 Obj2'),
+                ('2f9e108c0800', 'LFE LFE2')]:
+            self.assertEqual(self.probe(four(meaning))[0]['fourth_slots'], names.split())
+
+    def test_directory_and_output_clock(self):
+        extension = checked(word(2)) + bytes.fromhex('010203a9')
+        a = four(time=65520, drc=True, extra=extension)
+        b = unit(b'', [bytes(n) for n in (2, 6, 8, 10)], bytes(4))
+        c = stereo(304)
+        first, minor, *_, last, summary = self.probe(a + b * 7 + c, '--units')
+        self.assertEqual(first['extra_bytes'], len(extension))
+        self.assertEqual(minor['extra_bytes'], 0)
+        self.assertEqual(minor['segment_bytes'], [2, 6, 8, 10])
+        self.assertEqual(last['presentation_masks'], [1, 1, 1, 0])
+        self.assertEqual(last['fourth_slots'], [])
+        self.assertEqual([r['output_sample'] for r in (first, minor, last)], [65520, 65560, 65840])
+        self.assertEqual(last['offset'], len(a + b * 7))
+        self.assertEqual(summary['access_units'], 9)
+        self.assertEqual(summary['major_syncs'], 2)
+        self.probe(a + b + stereo(65), error='discontinuous_output_timing', offset=len(a + b))
+        self.probe(unit(major(), [restart(i, i, 2) for i in range(4)]),
+                   error='discontinuous_output_timing')
+        self.probe(b, error='requires_fba_major')
+
+    def test_rates_and_file_structure(self):
+        prefix = bytes.fromhex('01100012003400560007000a00000000')
+        for code, hz, frames in [(0, 48000, 40), (1, 96000, 80), (2, 192000, 160),
+                                 (8, 44100, 40), (9, 88200, 80), (10, 176400, 160)]:
+            a = stereo(rate=code)
+            stamp, first, last, summary = self.probe(prefix + a + stereo(frames, code))
+            self.assertEqual(stamp['raw'], prefix.hex())
+            self.assertEqual(first['offset'], 16)
+            self.assertEqual(last['offset'], 16 + len(a))
+            self.assertEqual(last['output_sample'], frames)
+            self.assertEqual(summary['sample_rate'], hz)
+            self.assertEqual(summary['nominal_samples'], 2 * frames)
+        self.probe(stereo(rate=3), error='reserved_sample_rate')
+        self.probe(stereo() + stereo(40, 8), error='sample_rate_changed', offset=len(stereo()))
+        self.probe(prefix[:13], error='short_timestamp')
+        b = unit(b'', [bytes(4)])
+        self.probe(stereo() + b * 127 + stereo(5120))
+        self.probe(stereo() + b * 128, error='missing_major_sync', offset=len(stereo() + b * 127))
+        self.probe(stereo() + b + stereo(80), error='short_major_interval', offset=len(stereo() + b))
+
+    def test_full_size_and_timestamp_collision(self):
+        audio = restart(0, 0, 2)
+        for size in (544, 8190):
+            # A raw 272-word AU can start with the same word as a timestamp.
+            header = major('', 0x14, 0, 1)
+            data = unit(header, [audio], bytes(size - len(stereo())), input_timing=728)
+            if size == 544:
+                self.assertEqual(data[:2], word(0x0110))
+            row, _ = self.probe(data)
+            self.assertEqual(row['bytes'], size)
+            self.assertEqual(row['offset'], 0)
+
+    def test_integrity(self):
+        # An unprotected minor segment has no parity/CRC trailer to strip.
+        minor = checked(word(4) + word(775) + word(0x4001)) + bytes.fromhex('1234')
+        self.assertEqual(self.probe(stereo() + minor, '--units')[1]['segment_bytes'], [2])
+        for index, error in [(0, 'check_nibble'), (14, 'major_crc'), (-2, 'substream_parity'),
+                             (-1, 'substream_crc')]:
+            corrupted = bytearray(four())
+            corrupted[index] ^= 0x10
+            self.probe(corrupted, error=error)
+        self.probe(unit(major('', 0x14, 0, 1), [restart(0, 0, 2, True)]), error='restart_crc')
+        self.probe(unit(major('', 0x14, 0, 1), [restart(3, 0, 2)]), error='bad_restart_sync')
+        self.probe(unit(major('', 0x14, 0, 1), [restart(0, 0, 2)[:16]]), error='short_restart')
+        self.probe(four(extra=checked(word(2)) + bytes(4)), error='extra_parity')
+        self.probe(four(extra=checked(word(1)) + bytes(4)), error='extra_length')
+        self.probe(four(ends=[1, 1, 2, 3]), error='bad_substream_extent')
+        self.probe(four(ends=[4095] * 4), error='bad_substream_extent')
+        self.probe(stereo() + four()[:-1], error='truncated_unit', offset=len(stereo()))
+        self.probe(b'', error='empty_stream')
+        self.probe(bytes(2), error='invalid_length')
+
+    def test_invalid_declarations(self):
+        for meaning, error in [('', 'short_channel_meaning'), ('0f9e', 'short_channel_meaning'),
+                               ('1f9ed388', 'short_channel_meaning'), ('1f9ea150', 'reserved_isf'),
+                               ('1f9e9200', 'invalid_channel_types'), ('1f9ea120', 'channel_count_mismatch'),
+                               ('1f9f0800', 'invalid_channel_count')]:
+            self.probe(four(meaning), error=error)
+        self.probe(four(info=0xc8, ext=3), error='inconsistent_presentation_masks')
+        self.probe(unit(major('', 0x3c, 0, 1), [restart(0, 0, 2)]), error='invalid_substream_mask')
+
+    @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional FFmpeg black-box comparison')
+    def test_encoded_files(self):
+        cases = [(rate, 0.32, 2) for rate in (44100, 48000, 88200, 96000, 176400, 192000)]
+        cases += [(48000, 0.17, 2), (48000, 0.17, 6), (48000, 1.6, 2)]
+        tones = [(443, 0.5), (773, 0.4), (553, 0.2), (67, 0.2), (999, 0.4), (1234, 0.2)]
+        for rate, duration, channels in cases:
+            with self.subTest(rate=rate, seconds=duration, channels=channels), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'tones.thd'
+                layout = 'stereo' if channels == 2 else '5.1(side)'
+                signal = '|'.join(f'sin(2*PI*{hz}*t)*{gain}' for hz, gain in tones[:channels])
+                subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+                                f'aevalsrc={signal}:s={rate}:d={duration}:c={layout}',
+                                '-strict', '-2', '-c:a', 'truehd', '-f', 'truehd', str(path)], check=True)
+                reference = json.loads(subprocess.check_output([
+                    'ffprobe', '-v', 'error', '-f', 'truehd', '-show_entries',
+                    'stream=sample_rate,time_base,channels:packet=pts,pos,size,duration', '-of', 'json', str(path)]))
+                stream, = reference['streams']
+                self.assertEqual(stream['channels'], channels)
+                self.assertEqual(int(stream['sample_rate']), rate)
+                scale = rate * Fraction(stream['time_base'])
+                rows = self.probe(path.read_bytes(), '--units')
+                summary = rows.pop()
+                self.assertEqual(summary['sample_rate'], rate)
+                self.assertEqual(summary['access_units'], len(reference['packets']))
+                self.assertEqual(len(rows), len(reference['packets']))
+                for row, packet in zip(rows, reference['packets']):
+                    self.assertEqual(row['offset'], int(packet['pos']))
+                    self.assertEqual(row['bytes'], int(packet['size']))
+                    self.assertEqual(row['output_sample'], packet['pts'] * scale)
+                    if row['type'] == 'major':
+                        self.assertEqual(row['fourth_slots'], [])
+                self.assertEqual(summary['nominal_samples'], sum(p['duration'] for p in reference['packets']) * scale)
+                print(f"{rate} Hz / {channels} ch: {len(rows)} AUs")
+
+
+if __name__ == '__main__':
+    EXE = sys.argv.pop(1)
+    if '--ffmpeg' in sys.argv:
+        sys.argv.remove('--ffmpeg')
+    unittest.main()

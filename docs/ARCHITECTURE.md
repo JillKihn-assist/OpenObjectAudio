@@ -95,13 +95,13 @@ JOC场景呈现消费重构后的非LFE对象essence及已确认的LFE bypass。
 | ADM / BW64 | `scene`、时间与 renderer | TrackUID/pack/channel 关系、DirectSpeakers/Objects/HOA、programme 选择、block 时间与属性；BW64 I/O 独立 |
 | IAMF | 基础 codec、信号组、呈现选择与 renderer | OBU、描述符、子流重构、参数、mix presentation、裁剪；固定具体 IAMF profile/version |
 | MPEG-H | 时间、signal group、元素与呈现 | 特定 transport/profile、对象/声道/HOA、交互与 loudness 规则；解码依赖和分发条件另立门槛 |
-| TrueHD 对象音频 | 原生元数据保留、信号绑定与 renderer | major sync、presentation、矩阵与插值、OAMD/ISF、延迟；逐项验证选定后端 |
+| TrueHD 对象音频 | 原生元数据保留、信号绑定与 renderer | [FBA 结构检查](formats/truehd.md)已覆盖 major sync、呈现依赖与槽位声明。矩阵、插值、OAMD 绑定与延迟需逐项验证 |
 
 ADM 的基础标准为 BS.2076-3；其 renderer 语义另见 BS.2127-1。[ITU BS.2076-3](https://www.itu.int/rec/R-REC-BS.2076-3-202502-I/en)、[ITU BS.2127-1](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I)
 
 IAMF v2.0.0 的模型包含 channel、scene、object audio elements，解码、元素重构、渲染和混音分别定义；这些能力需要按版本检查。[AOMedia IAMF v2.0.0](https://aomediacodec.github.io/iamf/v2.0.0.html) MPEG-H 的公开 ATSC 系统规范同样涉及 channel、object 与 HOA。[ATSC A/342 Part 3](https://www.atsc.org/wp-content/uploads/2021/03/A342-2021-Part-3-MPEG-H.pdf)
 
-上述方向构成模型约束与扩展位置，交付范围由路线图阶段准入决定。现成 TrueHD 实现明确标注实验状态及对象渲染缺口，接入成熟度必须独立评审。[truehd 作者说明](https://github.com/truehdd/truehdd/blob/main/truehd/README.md)
+上述方向构成模型约束与扩展位置，交付范围由路线图阶段准入决定。TrueHD 检查器按公开码流规范独立实现，解码后端的准入依据是逐列信号与定时参考。
 
 ## 4. 最小数据模型
 
