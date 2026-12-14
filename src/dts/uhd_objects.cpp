@@ -110,9 +110,9 @@ struct Object {
         const auto base = out.sources.size();
         for (unsigned i = 0; i < sources.size(); ++i) {
             auto& source = out.sources.emplace_back(DtsUhdSource{id, i, chunk, first_waveform + i, active});
-            source.points.reserve(out.samples / 512);
+            source.points.reserve(out.duration_ticks / 512);
         }
-        for (unsigned offset = 0; offset < out.samples; offset += 512) {
+        for (unsigned offset = 0; offset < out.duration_ticks; offset += 512) {
             const bool first = start && !offset;
             if (!inherited && (first || f.read(1))) {
                 if (fixed && !first) throw "unsupported_dts_uhd_static_update"sv;
@@ -121,7 +121,7 @@ struct Object {
             }
             for (unsigned i = 0; i < sources.size(); ++i) {
                 auto point = sources[i].point;
-                point.sample_offset = offset;
+                point.tick_offset = offset;
                 point.gain = gain;
                 out.sources[base + i].points.push_back(point);
             }
@@ -137,11 +137,11 @@ struct Object {
 } // namespace
 
 struct DtsUhdObjects::State {
-    unsigned samples{};
+    unsigned duration_ticks{};
     std::array<Object, group_start> objects{};
 
     DtsUhdObjectFrame decode(Fields f, bool sync) {
-        DtsUhdObjectFrame result{.samples = samples};
+        DtsUhdObjectFrame result{.duration_ticks = duration_ticks};
         std::bitset<group_start> seen;
         const bool has_chunk = f.bits.remaining_bits() != 0;
         if (sync || has_chunk) {
@@ -188,15 +188,16 @@ DtsUhdObjects& DtsUhdObjects::operator=(DtsUhdObjects&&) noexcept = default;
 void DtsUhdObjects::reset() noexcept { state_.reset(); }
 
 DtsUhdObjectFrame DtsUhdObjects::parse(std::span<const std::uint8_t> metadata,
-                                       bool sync_frame, unsigned samples) try {
+                                       bool sync_frame, unsigned duration_ticks) try {
     auto next = std::move(state_);
     if (sync_frame) {
-        if (!samples || samples > 4096 || samples % 512) return {.error = "unsupported_dts_uhd_object_timing"};
+        if (!duration_ticks || duration_ticks > 4096 || duration_ticks % 512)
+            return {.error = "unsupported_dts_uhd_object_timing"};
         next = std::make_unique<State>();
-        next->samples = samples;
+        next->duration_ticks = duration_ticks;
     } else if (!next) {
         return {.error = "dts_uhd_object_sync_required"};
-    } else if (samples != next->samples) {
+    } else if (duration_ticks != next->duration_ticks) {
         return {.error = "invalid_dts_uhd_object_timing"};
     }
     auto result = next->decode(Fields{BitReader(metadata)}, sync_frame);

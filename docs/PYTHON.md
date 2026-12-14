@@ -78,7 +78,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | --- | --- | --- |
 | `"auto"` | `dts_decode` | 具名 DirectSpeakers 声道床。具备 `dts_fixed_heights` 的构建可对符合条件的 DTS:X 输入展开[固定 7.1.4](formats/dts.md#固定-714-的数值规则) |
 | `"compatibility_bed"` | `dts_decode` | 编码中的兼容声道床，保留原有折叠 |
-| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 的 48 kHz XLL 波形与类型 6 点对象。以同步帧开始，半径为 1，显式平滑系数为 0。该路径独立于 FFmpeg |
+| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 的单频带 XLL 波形与类型 6 点对象。以同步帧开始，半径为 1，显式平滑系数为 0。该路径独立于 FFmpeg |
 
 以下示例将 48 kHz 的连续码流渲染为 7.1.4。通用渲染需要 `scene_render`。声道床的输入扬声器顺序见 `frame.copy().elements[0].speakers`。
 
@@ -101,7 +101,7 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `compatibility_fallback` | 检测到较低档位的解码结果或初始残差恢复。逐样本精度需单独验证 |
 | `access_unit_bytes` | 此 AU 的字节数。分块读取时 `push()` 还可能接受下一 AU 的部分帧头 |
 
-DTS-UHD 的 `elements` 列出活跃点对象，每个元素按 `signal_ids` 绑定波形。`updates` 给出绝对样本位置、笛卡尔坐标与线性增益。位置和增益在每个 512 样本区间内保持恒定。PCM 保留解码波形，通用场景渲染器在渲染时应用对象增益。
+DTS-UHD 的 `elements` 列出活跃点对象，每个元素按 `signal_ids` 绑定波形。`updates` 给出绝对样本位置、笛卡尔坐标与线性增益。位置和增益在每个更新区间内保持恒定。32、44.1、48 kHz 时每个区间为 512 样本，64、88.2、96 kHz 时为 1,024 样本。PCM 保留解码波形，通用场景渲染器在渲染时应用对象增益。
 
 ```python
 with library.dts_reader(presentation="uhd_objects") as reader:

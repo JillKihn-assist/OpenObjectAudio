@@ -22,8 +22,8 @@ constexpr std::uint64_t epoch = 0x100000007;
 constexpr std::int64_t start = -123;
 constexpr double right_gain = 23170.0 / 32768; // TS 103 491 §5.2.2.1, index 54.
 
-// All streams carry the same two original waveforms over 1,024 samples.
-// At sample 512 the sources swap sides, move to the surrounds or rise to
+// All streams carry the same two waveforms over 1,024 metadata ticks.
+// At tick 512 the sources swap sides, move to the surrounds or rise to
 // the top-side pair. Channel 1 mirrors channel 0 about the median plane.
 enum class Route { cross, surround, top_side };
 
@@ -41,10 +41,10 @@ Targets targets(Route route, unsigned index) {
     return {surround_right, surround_left, {0.9396926207859084, -0.3420201433256687, 0}};
 }
 
-std::vector<std::shared_ptr<const SceneFrame>> decode(Route route) {
-    auto bytes = fixture::frame(route == Route::surround ? 512 : 1024, route == Route::top_side);
+std::vector<std::shared_ptr<const SceneFrame>> decode(Route route, fixture::Rate rate) {
+    auto bytes = fixture::frame(route == Route::surround ? 512 : 1024, route == Route::top_side, rate);
     if (route == Route::surround) {
-        const auto next = fixture::surround_update();
+        const auto next = fixture::surround_update(rate);
         bytes.insert(bytes.end(), next.begin(), next.end());
     }
     DtsUhdDirectoryProbe probe;
@@ -70,9 +70,9 @@ double pcm(unsigned channel, unsigned index) {
     return fixture::sample(channel, index) / 32768.0;
 }
 
-void check_sources(const SceneFrame& scene, unsigned offset, unsigned length, Route route) {
+void check_sources(const SceneFrame& scene, unsigned offset, unsigned length, Route route, unsigned rate, unsigned multiplier) {
     const auto& data = scene.data();
-    CHECK(data.info.epoch == epoch && data.info.sample_rate == 48000);
+    CHECK(data.info.epoch == epoch && data.info.sample_rate == rate);
     CHECK(data.info.start_sample == start + offset && data.info.sample_count == length);
     CHECK(data.elements.size() == 2 && data.planes.size() == 2);
     for (unsigned channel : {0u, 1u}) {
@@ -90,7 +90,7 @@ void check_sources(const SceneFrame& scene, unsigned offset, unsigned length, Ro
             const auto at = start + index;
             const auto& step = std::get<PhysicalRamp>(motion_at(object, at));
             const auto state = sample_physical(step, at);
-            const auto expected = targets(route, index).position0;
+            const auto expected = targets(route, index / multiplier).position0;
             CHECK(std::abs(state.position.x - (channel ? -expected.x : expected.x)) < 1e-12);
             CHECK(std::abs(state.position.y - expected.y) < 1e-12);
             CHECK(std::abs(state.position.z - expected.z) < 1e-12);
@@ -103,9 +103,9 @@ void check_sources(const SceneFrame& scene, unsigned offset, unsigned length, Ro
 // Each authored direction coincides with an installed speaker. The expected
 // signal is the original PCM times the single authored object gain.
 void render(const std::vector<std::shared_ptr<const SceneFrame>>& scenes, Route route,
-            LayoutPreset preset) {
+            LayoutPreset preset, unsigned rate, unsigned multiplier) {
     const auto layout = make_layout(preset);
-    auto setup = EarRenderer::create(layout, 48000, epoch);
+    auto setup = EarRenderer::create(layout, rate, epoch);
     CHECK(setup.renderer && setup.renderer->supports_objects());
     unsigned index = 0;
     for (const auto& scene : scenes) {
@@ -116,7 +116,7 @@ void render(const std::vector<std::shared_ptr<const SceneFrame>>& scenes, Route 
         CHECK(audio.info.sample_count == scene->data().info.sample_count);
         for (const auto& plane : audio.planes) CHECK(plane.size() == audio.info.sample_count);
         for (unsigned i = 0; i < audio.info.sample_count; ++i, ++index) {
-            const auto target = targets(route, index);
+            const auto target = targets(route, index / multiplier);
             for (std::size_t c = 0; c < layout.size(); ++c) {
                 const auto role = layout[c].role;
                 double expected = 0;
@@ -126,31 +126,60 @@ void render(const std::vector<std::shared_ptr<const SceneFrame>>& scenes, Route 
             }
         }
     }
-    CHECK(index == 1024);
+    CHECK(index == 1024 * multiplier);
 }
 #endif
-} // namespace
 
-int main() try {
-    const auto crossing = decode(Route::cross);
+void clock_test(fixture::Rate codes, unsigned rate, unsigned multiplier) {
+    const auto step = 512 * multiplier;
+    const auto crossing = decode(Route::cross, codes);
     CHECK(crossing.size() == 1);
-    check_sources(*crossing[0], 0, 1024, Route::cross);
-    const auto surrounds = decode(Route::surround);
+    check_sources(*crossing[0], 0, 2 * step, Route::cross, rate, multiplier);
+    const auto surrounds = decode(Route::surround, codes);
     CHECK(surrounds.size() == 2);
-    check_sources(*surrounds[0], 0, 512, Route::surround);
-    check_sources(*surrounds[1], 512, 512, Route::surround);
-    const auto heights = decode(Route::top_side);
+    check_sources(*surrounds[0], 0, step, Route::surround, rate, multiplier);
+    check_sources(*surrounds[1], step, step, Route::surround, rate, multiplier);
+    const auto heights = decode(Route::top_side, codes);
     CHECK(heights.size() == 1);
-    check_sources(*heights[0], 0, 1024, Route::top_side);
+    check_sources(*heights[0], 0, 2 * step, Route::top_side, rate, multiplier);
 #ifdef OOA_TEST_EAR_RENDERER
     for (auto layout : {LayoutPreset::stereo, LayoutPreset::surround_5_1,
                         LayoutPreset::itu_2_5_0, LayoutPreset::surround_7_1_2_top_side})
-        render(crossing, Route::cross, layout);
+        render(crossing, Route::cross, layout, rate, multiplier);
     for (auto layout : {LayoutPreset::surround_5_1, LayoutPreset::itu_2_5_0})
-        render(surrounds, Route::surround, layout);
+        render(surrounds, Route::surround, layout, rate, multiplier);
     for (auto layout : {LayoutPreset::surround_5_1_2_top_side, LayoutPreset::surround_7_1_2_top_side})
-        render(heights, Route::top_side, layout);
+        render(heights, Route::top_side, layout, rate, multiplier);
 #endif
+}
+
+} // namespace
+
+int main() try {
+    // TS 103 491 Table 6-14 clock codes and TS 102 114 Table 8-5 XLL rates.
+    clock_test({0, 0, 2}, 32000, 1);
+    clock_test({1, 0, 6}, 44100, 1);
+    clock_test({2, 0, 12}, 48000, 1);
+    clock_test({0, 1, 3}, 64000, 2);
+    clock_test({1, 1, 7}, 88200, 2);
+    clock_test({2, 1, 13}, 96000, 2);
+    // Eight metadata periods at double rate exceed the single-rate frame
+    // bound. Check the last update, final sample and the full span of the frame.
+    const auto longest = fixture::frame(4096, false, {2, 1, 13});
+    const auto directory = DtsUhdDirectoryProbe{}.probe_frame(longest, true);
+    CHECK(directory.status == DtsProbeStatus::frame_ready);
+    const auto decoded = DtsUhdSceneDecoder{}.decode(directory.frame, epoch, start);
+    CHECK(decoded);
+    check_sources(*decoded.frame, 0, 8192, Route::cross, 96000, 2);
+    const auto& source = std::get<MonoObject>(decoded.frame->data().elements.front().content);
+    CHECK(source.updates.size() == 7);
+    CHECK(std::get<PhysicalRamp>(source.updates.back()).begin_sample == start + 7168);
+    // An XLL set at 48 kHz cannot supply the 96 kHz declared by the directory.
+    const auto mismatch = fixture::frame(512, false, {2, 1, 12});
+    const auto parsed = DtsUhdDirectoryProbe{}.probe_frame(mismatch, true);
+    CHECK(parsed.status == DtsProbeStatus::frame_ready);
+    const auto rejected = DtsUhdSceneDecoder{}.decode(parsed.frame, epoch, 0);
+    CHECK(!rejected && rejected.stage == DtsUhdSceneStage::audio);
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

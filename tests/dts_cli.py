@@ -52,12 +52,12 @@ class DtsCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stderr)
         return result
 
-    def render(self, path, target, *options):
+    def render(self, path, target, *options, rate=48000):
         self.invoke("render", path, "--target", target, "--overwrite", "-o", self.wav, *options)
         report = rows(self.sidecar.read_text(encoding="utf-8"))
         segment, = (r for r in report if r["type"] == "segment")
         pcm = wave_planes(self.wav)
-        self.assertEqual((segment["target"], segment["rate"], segment["channels"]), (target, 48000, len(pcm)))
+        self.assertEqual((segment["target"], segment["rate"], segment["channels"]), (target, rate, len(pcm)))
         self.assertEqual((report[-1]["type"], report[-1]["exported_samples"]), ("end", len(pcm[0])))
         self.assertTrue(all(math.isfinite(v) for plane in pcm for v in plane))
         return report, segment, pcm
@@ -129,6 +129,29 @@ class DtsCliTests(unittest.TestCase):
                     offset = 0 if i < 512 else layouts[target] - 2
                     expected[offset:offset + 2] = source_pair(i)
                     self.assertLess(max(abs(v - e) for v, e in zip(samples, expected)), 1e-6)
+
+    def test_double_rate_metadata_clock(self):
+        if not self.features["dts_uhd_objects"]:
+            self.skipTest("DTS-UHD decoder unavailable")
+        path = self.work / "double-rate.dtsuhd"
+        rows96 = rows(self.invoke("inspect", path).stdout)
+        self.assertEqual(rows96[0]["time_base"], [1, 96000])
+        frames = [r for r in rows96 if r["type"] == "frame"]
+        self.assertEqual([(f["start_sample"], f["sample_count"]) for f in frames], [(0, 2048), (2048, 2048)])
+        self.assertEqual([sorted(u["begin_sample"] for u in f["updates"]) for f in frames],
+                         [[0, 0, 1024, 1024], [2048, 2048, 3072, 3072]])
+        if self.features["scene_binaural"]:
+            self.invoke("render", path, "--target", "binaural", "-o", self.wav, code=1)
+            self.assertFalse(self.wav.exists() or self.sidecar.exists())
+        if self.features["scene_render"]:
+            _, _, pcm = self.render(path, "5.1.2", rate=96000)
+            self.assertEqual((len(pcm), len(pcm[0])), (8, 4096))
+            for index, samples in enumerate(zip(*pcm)):
+                i = index % 2048
+                expected = [0.0] * 8
+                offset = 0 if i < 1024 else 6
+                expected[offset:offset + 2] = source_pair(i)
+                self.assertLess(max(abs(v - e) for v, e in zip(samples, expected)), 1e-6)
 
     def test_binaural_delay_and_audio(self):
         if not (self.features["dts_uhd_objects"] and self.features["scene_binaural"]):

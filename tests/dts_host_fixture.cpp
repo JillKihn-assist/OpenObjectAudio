@@ -25,6 +25,7 @@ int main(int argc, char** argv) {
         file.close();
     };
     write("objects.dtsuhd", dts_uhd_fixture::frame(1024), 2);
+    write("double-rate.dtsuhd", dts_uhd_fixture::frame(1024, true, {2, 1, 13}), 2);
     write("heights.dtsuhd", dts_uhd_fixture::frame(1024, true), 1);
     auto movement = dts_uhd_fixture::frame(512);
     auto update = dts_uhd_fixture::surround_update();

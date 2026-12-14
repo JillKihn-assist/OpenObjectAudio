@@ -20,8 +20,8 @@ struct DtsUhdSceneResult {
 // order. The caller sets the PCM timeline in samples within epoch. Start
 // with a sync frame after reset, failure or discontinuity. Each XLL waveform
 // must have exactly one type 6 source. Active sources use unit radius and
-// explicit zero smoothing, holding each point for 512 samples at 48 kHz
-// with one sample per clock tick.
+// explicit zero smoothing. A 512-tick step spans 512 or 1024 PCM samples
+// at the original or doubled FTOC clock rate, respectively.
 //
 // ElementId = 1 + 256 * object ID + source index.
 // SignalId  = 1 + 256 * logical audio chunk index + XLL channel index.

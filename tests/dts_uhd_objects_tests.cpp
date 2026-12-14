@@ -43,15 +43,15 @@ void source(Bits& b, unsigned chunk, unsigned wave, bool fixed = false, unsigned
 void navigation_and_motion() {
     DtsUhdObjects decoder;
     const auto first = decoder.parse(dts_uhd_fixture::metadata(1024), true, 1024);
-    CHECK(first && first.samples == 1024 && first.sources.size() == 2);
+    CHECK(first && first.duration_ticks == 1024 && first.sources.size() == 2);
     const auto& a = first.sources[0];
     const auto& b = first.sources[1];
     CHECK(a.object_id == 7 && a.source_index == 0 && a.audio_chunk_index == 3 && a.waveform_index == 1);
     CHECK(b.object_id == 11 && b.source_index == 0 && b.audio_chunk_index == 3 && b.waveform_index == 0);
     CHECK(a.active && b.active && a.smoothing_code == 0 && b.smoothing_code == 0);
     CHECK(a.points.size() == 2 && b.points.size() == 2);
-    CHECK(a.points[0].sample_offset == 0 && a.points[0].azimuth_degrees == -30);
-    CHECK(a.points[1].sample_offset == 512 && a.points[1].azimuth_degrees == 30);
+    CHECK(a.points[0].tick_offset == 0 && a.points[0].azimuth_degrees == -30);
+    CHECK(a.points[1].tick_offset == 512 && a.points[1].azimuth_degrees == 30);
     CHECK(b.points[0].azimuth_degrees == 30 && b.points[1].azimuth_degrees == -30);
     CHECK(a.points[1].gain == 1 && b.points[1].gain == 23170.0 / 32768);
 
@@ -108,7 +108,7 @@ void quantization() {
     CHECK(s.points[1].radius == 2 && s.points[1].azimuth_degrees == 178.5 && s.points[1].elevation_degrees == 90);
     constexpr unsigned gain_q15[]{32768, 0, 1036, 3277, 16423, 32768, 32768, 32768};
     for (unsigned i = 0; i < 8; ++i) {
-        CHECK(s.points[i].sample_offset == i * 512);
+        CHECK(s.points[i].tick_offset == i * 512);
         CHECK(s.points[i].gain == gain_q15[i] / 32768.0);
     }
 }

@@ -3,6 +3,7 @@
 
 #include "../dts_uhd_directory_fixture.hpp"
 
+#include <bit>
 #include <stdexcept>
 #include <utility>
 
@@ -20,8 +21,9 @@ inline int sample(unsigned channel, unsigned i) {
 
 // TS 103 491 V1.2.1 Table 4-2 splits XLL across a common header (0x40)
 // and a channel set (0x41), with its NAVI at the end of the latter.
-inline std::pair<Bytes, Bytes> xll(unsigned samples = 512, unsigned first_sample = 0) {
-    if (samples != 512 && samples != 1024) throw std::invalid_argument("XLL fixture duration");
+inline std::pair<Bytes, Bytes> xll(unsigned samples = 512, unsigned first_sample = 0, unsigned rate_code = 12) {
+    if (!std::has_single_bit(samples) || samples < 512 || samples > 8192)
+        throw std::invalid_argument("XLL fixture duration");
 
     // TS 102 114 V1.6.1 §§8.5.2.2–3. One band, 256 samples per segment,
     // common linear coding, no prediction. Later segments reuse ABIT=16.
@@ -56,19 +58,19 @@ inline std::pair<Bytes, Bytes> xll(unsigned samples = 512, unsigned first_sample
     set.put(10, header_bytes - 1);
     set.put(4, 1); set.put(2, 3);   // Two original PCM waveforms.
     set.put(5, 15); set.put(5, 15); // 16-bit resolution and storage.
-    set.put(4, 12); set.put(4, 0);  // 48 kHz, x1, no replacement.
+    set.put(4, rate_code); set.put(4, 0); // No interpolation or replacement.
     set.put(2, 0);                  // No mapping or pairwise decorrelation.
     set.put(8, 0); set.put(4, 0);   // Adaptive and fixed prediction orders.
     set.data.resize(header_bytes - 2);
     set.crc();
     set.data.insert(set.data.end(), data.begin(), data.end());
 
-    // §8.3.1. One set, 2 or 4 segments. The header CRC starts at Version.
+    // §8.3.1. One set, 256 samples per segment. The header CRC starts at Version.
     Bits common;
     common.put(32, 0x41a29547);
     common.put(4, 0); common.put(8, 15);
     common.put(5, 15); common.put(16, 16 + static_cast<unsigned>(set.data.size()) - 1);
-    common.put(4, 0); common.put(4, samples == 512 ? 1 : 2); common.put(4, 8);
+    common.put(4, 0); common.put(4, std::countr_zero(samples / 256)); common.put(4, 8);
     common.put(5, 11); common.put(3, 0); // 12-bit NAVI sizes, no band CRC or split.
     common.put(5, 0);
     common.data.resize(14);
@@ -78,7 +80,7 @@ inline std::pair<Bytes, Bytes> xll(unsigned samples = 512, unsigned first_sample
 
 // TS 103 491 §§6.3.3–4, 7.4 and 7.8. Two type-6 objects, one point source
 // each. Navigation order deliberately differs from waveform order.
-inline Bytes metadata(unsigned samples, bool top_side = false) {
+inline Bytes metadata(unsigned ticks, bool top_side = false) {
     Bits md;
     md.put(8, 0x01); md.put(1, 0); // Presentation 0.
     md.put(4, 1);                  // Two objects, short count code.
@@ -101,7 +103,7 @@ inline Bytes metadata(unsigned samples, bool top_side = false) {
         md.put(1, 1); md.put(8, azimuth);
         if (top_side) md.put(2, 0b10); // Elevation present, first value is the preset.
         else md.put(1, 0);
-        if (samples == 1024) {
+        if (ticks >= 1024) {
             md.put(3, 0b101); // Tick 512: hold gain, change direction.
             if (top_side) {
                 md.put(8, waveform ? 60 : 180); // ±90°.
@@ -110,6 +112,7 @@ inline Bytes metadata(unsigned samples, bool top_side = false) {
                 md.put(8, 240 - azimuth); // Reflect the azimuth.
             }
         }
+        for (unsigned t = 1024; t < ticks; t += 512) md.put(1, 0); // Hold the last direction.
         md.put(2, 3); md.put(5, 0); // Explicit zero smoothing.
         md.put(1, 0);               // No extension.
     };
@@ -121,17 +124,21 @@ inline Bytes metadata(unsigned samples, bool top_side = false) {
     return md.data;
 }
 
-inline Bytes frame(unsigned samples = 512, bool top_side = false) {
-    auto [common, set] = xll(samples);
-    // §6.4: single selectable presentation, 48 kHz, FTOC and metadata CRCs.
-    return uhd_fixture::frame(true, {metadata(samples, top_side)},
+// Independent FTOC clock and XLL rate codes, also used for mismatched headers.
+struct Rate {
+    unsigned clock_code{2}, shift{}, xll_code{12};
+};
+
+inline Bytes frame(unsigned ticks = 512, bool top_side = false, Rate rate = {}) {
+    auto [common, set] = xll(ticks << rate.shift, 0, rate.xll_code);
+    return uhd_fixture::frame(true, {metadata(ticks, top_side)},
                               {{2, 0x40, std::move(common)}, {3, 0x41, std::move(set)}},
-                              true, samples);
+                              true, ticks, rate.clock_code, rate.shift);
 }
 
 // Follow the 512-sample sync frame. Reverse the metadata order, preserve
 // gains and waveform bindings, and move to the surround pair (§7.8.11.28.3).
-inline Bytes surround_update() {
+inline Bytes surround_update(Rate rate = {}) {
     Bits md;
     md.put(8, 1); md.put(1, 0); md.put(4, 1);
     md.put(5, 11); md.put(5, 7);
@@ -142,7 +149,8 @@ inline Bytes surround_update() {
         md.put(2, 0);     // Hold lambda, no extension.
     }
     md.data.insert(md.data.end(), 2, 0); // 13-byte FTOC + 9-byte MD + CRC.
-    auto [common, set] = xll(512, 512);
+    const unsigned frames = 512u << rate.shift;
+    auto [common, set] = xll(frames, frames, rate.xll_code);
     return uhd_fixture::frame(false, {md.data},
                               {{2, 0x40, std::move(common), false}, {3, 0x41, std::move(set), false}},
                               true);

@@ -32,10 +32,11 @@ inline void variable(Bits& bits, unsigned value, std::array<unsigned, 4> widths 
     throw std::runtime_error("UHD fixture field exceeds capacity");
 }
 
-// General mix, version 2.0, a single selectable presentation at 48 kHz.
+// General mix, version 2.0, a single selectable presentation (default 48 kHz).
 // Pass raw metadata starting at the chunk ID; optional CRCs are appended here.
 inline Bytes frame(bool sync, std::vector<Bytes> metadata, const std::vector<Audio>& audio,
-                   bool md_crc = false, unsigned samples = 512) {
+                   bool md_crc = false, unsigned ticks = 512,
+                   unsigned clock_code = 2, unsigned rate_shift = 0) {
     if (md_crc) {
         for (auto& md : metadata) {
             Bits buf{std::move(md)};
@@ -49,8 +50,8 @@ inline Bytes frame(bool sync, std::vector<Bytes> metadata, const std::vector<Aud
         variable(b, size - 1, {5, 8, 10, 12});
         if (sync) {
             b.put(1, 0); b.put(1, 1); b.put(6, 0); // General mix, short version.
-            b.put(2, 0); b.put(3, samples / 512 - 1); b.put(2, 2);
-            b.put(5, 0); // No time code, single rate, reserved, no interactivity limits.
+            b.put(2, 0); b.put(3, ticks / 512 - 1); b.put(2, clock_code);
+            b.put(1, 0); b.put(2, rate_shift); b.put(2, 0); // No time code or interactivity limits.
             b.put(2, 1); // One presentation, selectable.
         }
         variable(b, static_cast<unsigned>(metadata.size()));

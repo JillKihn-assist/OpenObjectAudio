@@ -11,7 +11,7 @@
 namespace ooa {
 
 struct DtsUhdPoint {
-    unsigned sample_offset{}; // Frame-relative, in steps of 512 samples.
+    unsigned tick_offset{}; // Frame-relative, in steps of 512 clock ticks.
     double azimuth_degrees{}, elevation_degrees{}; // Right and up are positive.
     double radius{1.0}; // Normalized to the reference sphere.
     double gain{1.0};   // Linear object gain, before rendering.
@@ -29,13 +29,13 @@ struct DtsUhdSource {
 
 struct DtsUhdObjectFrame {
     std::string_view error{};
-    unsigned samples{};
+    unsigned duration_ticks{};
     std::vector<DtsUhdSource> sources{};
-    explicit operator bool() const noexcept { return error.empty() && samples != 0; }
+    explicit operator bool() const noexcept { return error.empty() && duration_ticks != 0; }
 };
 
-// Serial worker for a single selectable presentation, XLL, one sample per
-// clock tick. Supply the 0x01 chunk including ID, with its checked CRC removed.
+// Serial worker for a single selectable XLL presentation. Times are in
+// FTOC clock ticks. Supply the 0x01 chunk with ID and without its verified CRC.
 // A predictive frame may omit the entire chunk (an empty span) when
 // every object is static.
 class DtsUhdObjects {
@@ -46,7 +46,7 @@ public:
     DtsUhdObjects& operator=(DtsUhdObjects&&) noexcept;
 
     [[nodiscard]] DtsUhdObjectFrame parse(std::span<const std::uint8_t> metadata,
-                                          bool sync_frame, unsigned samples);
+                                          bool sync_frame, unsigned duration_ticks);
     // An error or discontinuity requires a fresh sync frame.
     void reset() noexcept;
 
