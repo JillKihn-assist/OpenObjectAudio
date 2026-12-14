@@ -6,3 +6,4 @@ corpus/external/
 .superpowers/
 .DS_Store
 __pycache__/
+third_party/truehd/shim/target/

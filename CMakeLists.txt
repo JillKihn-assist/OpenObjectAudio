@@ -7,6 +7,7 @@ set(CMAKE_C_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 option(OOA_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(OOA_TRUEHD "Build the experimental TrueHD adapter over the pinned truehd crate (requires Cargo)" OFF)
 set(OOA_FFMPEG_PREFIX "" CACHE PATH "Prefix built by tools/build_ffmpeg_backend.py")
 set(OOA_KISSFFT_PREFIX "" CACHE PATH "Prefix built by tools/build_kissfft.py")
 set(OOA_LIBEAR_PREFIX "" CACHE PATH "Prefix built by tools/build_libear.py")
@@ -343,6 +344,10 @@ if(TARGET ooa_adm_document)
 endif()
 if(TARGET ooa_adm_reader AND TARGET ooa_libear)
     include(cmake/OOAAdmSdk.cmake)
+endif()
+
+if(OOA_TRUEHD)
+    include(cmake/OOATrueHd.cmake)
 endif()
 
 include(cmake/OOAHost.cmake)
