@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -15,6 +16,7 @@ struct DtsUhdPoint {
     double azimuth_degrees{}, elevation_degrees{}; // Right and up are positive.
     double radius{1.0}; // Normalized to the reference sphere.
     double gain{1.0};   // Linear object gain, before rendering.
+    bool active{true};  // This slot belongs to the current set of positions.
 };
 
 // Zero-based indices. Type 6 advances the waveform with each source.
@@ -22,15 +24,30 @@ struct DtsUhdPoint {
 struct DtsUhdSource {
     unsigned object_id{}, source_index{};
     unsigned audio_chunk_index{}, waveform_index{};
-    bool active{};
-    std::vector<DtsUhdPoint> points{}; // Complete state at each sampling point.
+    bool active{}; // Effective object activity after applying group masks.
+    // One entry per sampling period, including inactive periods. A returning
+    // source inherits the position parameters of its original index.
+    std::vector<DtsUhdPoint> points{};
     std::optional<unsigned> smoothing_code{}; // nullopt: preset. 0: no smoothing.
 };
+
+struct DtsUhdGroup {
+    unsigned id{};
+    bool fixed{}, default_active{}, active{};
+    std::uint32_t mask{};
+    std::vector<unsigned> members{};
+};
+
+// Table 7-5, in wire order for 11, 7, 5 and 2 full-bandwidth channels.
+// The raw five-bit codes have no assumed dB offset.
+using DtsUhdScaleCodes = std::array<std::optional<unsigned>, 4>;
 
 struct DtsUhdObjectFrame {
     std::string_view error{};
     unsigned duration_ticks{};
     std::vector<DtsUhdSource> sources{};
+    std::vector<DtsUhdGroup> groups{};
+    std::optional<DtsUhdScaleCodes> presentation_scale{};
     explicit operator bool() const noexcept { return error.empty() && duration_ticks != 0; }
 };
 

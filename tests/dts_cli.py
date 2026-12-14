@@ -110,6 +110,20 @@ class DtsCliTests(unittest.TestCase):
                     for actual, expected in zip(step["first"]["position"], (direction, math.sqrt(3) / 2, 0)):
                         self.assertAlmostEqual(actual, expected)
 
+    def test_explicit_presentation_scale_requires_a_mapping(self):
+        if not self.features["dts_uhd_objects"]:
+            self.skipTest("no DTS-UHD reader")
+        path = self.work / "scales.dtsuhd"
+        commands = [("inspect", path)]
+        if self.features["scene_render"]:
+            commands.append(("render", path, "--target", "5.1", "-o", self.wav))
+        for command in commands:
+            result = self.invoke(*command, code=1)
+            error = json.loads(result.stderr.splitlines()[0])
+            self.assertEqual((error["status"], error["byte"], error["message"]),
+                             (-4, 0, "unsupported_dts_uhd_presentation_scale"))
+            self.assertFalse(result.stdout or self.wav.exists() or self.sidecar.exists())
+
     def test_loudspeakers_and_predictive_frame(self):
         if not (self.features["dts_uhd_objects"] and self.features["scene_render"]):
             self.invoke("render", self.objects, "--target", "5.1", "-o", self.wav, code=1)

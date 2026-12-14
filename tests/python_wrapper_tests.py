@@ -461,6 +461,8 @@ class DtsReaderTests(unittest.TestCase):
                 cls.objects = (Path(directory) / "objects.dtsuhd").read_bytes()
                 cls.smooth = (Path(directory) / "smooth.dtsuhd").read_bytes()
                 cls.multipoint = (Path(directory) / "multipoint.dtsuhd").read_bytes()
+                cls.groups = (Path(directory) / "groups.dtsuhd").read_bytes()
+                cls.point_activity = (Path(directory) / "point-activity.dtsuhd").read_bytes()
 
     def require(self, feature):
         if not self.features[feature]:
@@ -683,6 +685,49 @@ class DtsReaderTests(unittest.TestCase):
                                  {shared: (770,), shared + 1: (770,), shared + 2: (770,), 1 + 11 * 256: (769,)})
                 with ooa.render.create_native(self.library, scene) as rebuilt:
                     self.assertEqual(rebuilt.copy(), scene)
+
+    def test_uhd_group_switches_survive_chunking_and_clone(self):
+        self.require("dts_uhd_objects")
+        # Clone after the first mask switch, with the next AU split across chunks.
+        with self.library.dts_reader(presentation="uhd_objects") as reader:
+            stream = io.BytesIO(self.groups)
+            frames = reader.decode(iter(lambda: stream.read(37), b""))
+            with next(frames) as left, next(frames) as right:
+                cut = stream.tell()
+                self.assertGreater(cut, sum(f.dts_info().access_unit_bytes for f in (left, right)))
+                scenes = [left.copy(), right.copy()]
+                branch = reader.clone(42)
+            with next(frames) as muted, next(frames) as last:
+                scenes.extend((muted.copy(), last.copy()))
+        with branch:
+            with_frames = branch.decode([self.groups[cut:]])
+            for expected in scenes[2:]:
+                with next(with_frames) as actual:
+                    self.assertEqual(actual.copy(), replace(expected, epoch=42))
+        self.assertEqual([{e.id: e.signal_ids for e in scene.elements} for scene in scenes],
+                         [{1793: (770,), 3841: (769,)}, {2817: (770,), 3841: (769,)},
+                          {3841: (769,)}, {2817: (770,)}])
+        for scene in scenes:
+            self.assertEqual(scene.signal_ids, (769, 770))
+            with ooa.render.create_native(self.library, scene) as rebuilt:
+                self.assertEqual(rebuilt.copy(), scene)
+
+    def test_uhd_dormant_points_keep_smoothing_on_copy(self):
+        self.require("dts_uhd_objects")
+        with self.library.dts_reader(presentation="uhd_objects") as reader:
+            a, b, c = reader.decode([self.point_activity])
+        with a, b, c:
+            scenes = [f.copy() for f in (a, b, c)]
+            for scene in scenes:
+                point, = (e for e in scene.elements if e.id == 1795)
+                self.assertEqual((point.signal_ids, point.gain_smoothing), ((770,), 0.9978))
+            self.assertEqual([u.first.gain for s in scenes for u in s.updates if u.element_id == 1795],
+                             [23170 / 32768] * 4 + [0] * 4 + [16423 / 32768] * 4)
+            if self.features["scene_render"]:
+                with self.library.renderer("5.1", sample_rate=48000) as native:
+                    direct = concatenate(native.process(f) for f in (a, b, c))
+                with self.library.renderer("5.1", sample_rate=48000) as copied:
+                    self.assertEqual(direct, concatenate(copied.process(s) for s in scenes))
 
     def test_uhd_smoothing_follows_objects_across_reordered_frames(self):
         self.require("dts_uhd_objects")

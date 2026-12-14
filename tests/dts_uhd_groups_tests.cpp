@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ooa/dts_uhd_scene.hpp>
+#ifdef OOA_TEST_EAR_RENDERER
+#include <ooa/renderer.hpp>
+#endif
+
+#include "fixtures/dts_uhd_groups.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <span>
+#include <stdexcept>
+#include <string>
+
+namespace {
+using namespace ooa;
+using namespace dts_uhd_fixture::group_data;
+using dts_uhd_fixture::Bits;
+namespace fixture = dts_uhd_fixture;
+
+#define CHECK(expr) do { if (!(expr)) throw std::runtime_error(std::to_string(__LINE__) + ": " #expr); } while (false)
+
+constexpr double right_gain = 23170.0 / 32768;
+
+#ifdef OOA_TEST_EAR_RENDERER
+const auto layout = make_layout(LayoutPreset::surround_5_1);
+
+void check_pcm(EarRenderer& renderer, const SceneFrame& frame, unsigned start, auto expected) {
+    const auto rendered = renderer.process(frame);
+    CHECK(rendered.audio && rendered.audio->planes.size() == layout.size());
+    CHECK(rendered.audio->info.start_sample == start && rendered.audio->info.sample_count == 512);
+    for (std::size_t c = 0; c < layout.size(); ++c) {
+        const auto& plane = rendered.audio->planes[c];
+        CHECK(plane.size() == 512);
+        for (unsigned t = 0; t < 512; ++t) {
+            const double value = expected(layout[c].role, start + t) / 32768.0;
+            CHECK(std::abs(plane[t] - value) < 1e-6);
+        }
+    }
+}
+#endif
+
+void shared_alternatives() {
+    const auto bytes = fixture::groups();
+    std::span<const std::uint8_t> input{bytes};
+    DtsUhdDirectoryProbe probe;
+    DtsUhdObjects objects;
+    DtsUhdSceneDecoder decoder;
+#ifdef OOA_TEST_EAR_RENDERER
+    auto setup = EarRenderer::create(layout, 48000, 1);
+    CHECK(setup.renderer);
+#endif
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto au = probe.probe_frame(input, true);
+        CHECK(au.status == DtsProbeStatus::frame_ready && au.frame.metadata.size() == 1);
+        input = input.subspan(au.consumed_bytes);
+        const auto md = objects.parse(au.frame.metadata.front().bytes, au.frame.sync_frame, au.frame.frame_duration);
+        CHECK(md && md.sources.size() == 3);
+        const unsigned start = i * 512;
+        const auto result = decoder.decode(au.frame, 1, start);
+        if (!result) throw std::runtime_error(std::string(result.error));
+        const auto& data = result.frame->data();
+        CHECK(data.info.start_sample == start && data.info.sample_count == 512);
+        CHECK(data.planes.size() == 2 && data.elements.size() == (i < 2 ? 2 : 1));
+        for (unsigned channel : {0u, 1u}) {
+            const auto* plane = result.frame->plane(SignalId{769 + channel});
+            CHECK(plane && plane->samples.size() == 512);
+            for (unsigned t = 0; t < 512; ++t)
+                CHECK(plane->samples[t] == fixture::sample(channel, start + t) / 32768.0);
+        }
+
+        // The child group's first reference occupies the least significant
+        // bit. The last AU replaces both the ordering and number of references.
+        const bool left = i == 0, right = i == 1 || i == 3, centre = i != 3;
+        for (unsigned object_id : {7u, 11u, 15u}) {
+            const bool active = object_id == 7 ? left : object_id == 11 ? right : centre;
+            const unsigned channel = object_id == 15 ? 0 : 1;
+            const auto s = std::ranges::find(md.sources, object_id, &DtsUhdSource::object_id);
+            CHECK(s != md.sources.end() && s->active == active);
+            CHECK(s->source_index == 0 && s->audio_chunk_index == 3 && s->waveform_index == channel);
+            const ElementId element{1 + 256 * object_id};
+            const auto e = std::ranges::find(data.elements, element, &SceneElement::id);
+            CHECK((e != data.elements.end()) == active);
+            if (!active) continue;
+            const auto& object = std::get<MonoObject>(e->content);
+            CHECK(object.signal == SignalId{769 + channel});
+            const auto state = sample_physical(std::get<PhysicalRamp>(motion_at(object, start)), start);
+            CHECK(state.gain == (object_id == 11 ? right_gain : 1.0));
+            const double x = object_id == 7 ? -0.5 : object_id == 11 ? 0.5 : 0.0;
+            CHECK(std::abs(state.position.x - x) < 1e-12 && state.position.y > 0.0 && state.position.z == 0.0);
+        }
+#ifdef OOA_TEST_EAR_RENDERER
+        check_pcm(*setup.renderer, *result.frame, start, [=](SpeakerRole role, unsigned t) -> double {
+            if (centre && role == SpeakerRole::centre) return fixture::sample(0, t);
+            if (left && role == SpeakerRole::front_left) return fixture::sample(1, t);
+            if (right && role == SpeakerRole::front_right) return right_gain * fixture::sample(1, t);
+            return 0;
+        });
+#endif
+    }
+    CHECK(input.empty());
+}
+
+void static_membership() {
+    auto first = header(true, {5, 6, 240});
+    source(first, 0, {100}, 60, false, false);
+    source(first, 1, {140}, 60, false);
+    first.put(2, 3); members(first, {5, 6}, 1); first.put(1, 0);
+    DtsUhdObjects objects;
+    const auto initial = objects.parse(first.data, true, 512);
+    CHECK(initial && initial.sources.size() == 2 && initial.sources[0].active && !initial.sources[1].active);
+
+    auto next = header(false, {6, 5});
+    next.put(5, 0b11000); // Object 6 active, holding all parameters.
+    next.put(4, 0b1011); next.put(6, 54); // Object 5 inactive, update gain.
+    next.put(1, 1); next.put(8, 140); next.put(2, 0); // Move to FR.
+    const auto moved = objects.parse(next.data, false, 512);
+    CHECK(moved && moved.sources.size() == 2 && !moved.sources[0].active && moved.sources[1].active);
+    const auto& changed = moved.sources[1];
+    CHECK(changed.object_id == 5 && changed.points.size() == 1);
+    CHECK(changed.points[0].gain == right_gain && changed.points[0].azimuth_degrees == 30);
+
+    auto missing = header(false, {5});
+    missing.put(5, 0b11000);
+    DtsUhdObjects copy(objects);
+    CHECK(!copy.parse({}, false, 512));
+    CHECK(!objects.parse(missing.data, false, 512)); // Member 6 is masked off but still required.
+    CHECK(!objects.parse(next.data, false, 512));
+    CHECK(objects.parse(first.data, true, 512));
+}
+
+void overlap_and_mask_history() {
+    // §7.3.2: reverse packing order. Group 250 overrides group 224.
+    DtsUhdObjects objects;
+    for (unsigned fixed = 0; fixed < 4; ++fixed) {
+        auto first = header(true, {7, 250, 224});
+        source(first, 0, {120});
+        first.put(1, fixed & 1); first.put(1, 1); members(first, {7}, 0); first.put(1, 0);
+        first.put(1, fixed >> 1); first.put(1, 1); members(first, {7}, 1); first.put(1, 0);
+        const auto sync = objects.parse(first.data, true, 512);
+        CHECK(sync && sync.sources.size() == 1 && !sync.sources.front().active);
+        // Static groups keep their packing position. Two dynamic groups
+        // can swap precedence by swapping their order in the next AU.
+        Bits update;
+        if (fixed == 0) {
+            update = header(false, {224, 250});
+            update.put(8, 0x88); // Reverse order, hold both masks.
+        } else if (fixed != 3) {
+            update = header(false, {fixed == 1 ? 224u : 250u});
+            update.put(4, 0b1000);
+        }
+        const auto next = objects.parse(update.data, false, 512);
+        CHECK(next && next.sources.size() == 1 && next.sources.front().active == (fixed == 0));
+    }
+
+    // Within a group the last write wins. A referenced object's own
+    // activity is ignored even with its group inactive (§7.8.11.1).
+    auto duplicate = header(true, {7, 224});
+    source(duplicate, 0, {120});
+    duplicate.put(2, 1); members(duplicate, {7, 7}, 1); duplicate.put(1, 0);
+    const auto masked = objects.parse(duplicate.data, true, 512);
+    CHECK(masked && masked.sources.size() == 1 && !masked.sources.front().active);
+    auto change = header(false, {224});
+    change.put(3, 0b101); change.put(2, 2); change.put(1, 0);
+    const auto enabled = objects.parse(change.data, false, 512);
+    CHECK(enabled && enabled.sources.size() == 1 && enabled.sources.front().active);
+    auto inactive = header(false, {224});
+    inactive.put(4, 0);
+    const auto disabled = objects.parse(inactive.data, false, 512);
+    CHECK(disabled && disabled.sources.size() == 1 && !disabled.sources.front().active);
+}
+
+void group_lifetime() {
+    auto first = header(true, {7, 224});
+    source(first, 0, {120}, 60, false);
+    first.put(2, 1); members(first, {7}, 0); first.put(1, 0);
+    DtsUhdObjects objects;
+    const auto sync = objects.parse(first.data, true, 512);
+    CHECK(sync && sync.sources.size() == 1 && !sync.sources.front().active);
+    auto reversed = header(false, {224, 7});
+    reversed.put(4, 0b1000); reversed.put(5, 0b11000);
+    DtsUhdObjects copy(objects);
+    CHECK(!copy.parse(reversed.data, false, 512)); // Held reference points forward.
+
+    auto alone = header(false, {7});
+    alone.put(5, 0b11000);
+    const auto ungrouped = objects.parse(alone.data, false, 512);
+    CHECK(ungrouped && ungrouped.sources.size() == 1 && ungrouped.sources.front().active);
+    auto rejoin = header(false, {7, 224});
+    rejoin.put(5, 0b11000);
+    rejoin.put(2, 3); members(rejoin, {7}, 0); rejoin.put(1, 0); // New static definition.
+    const auto regrouped = objects.parse(rejoin.data, false, 512);
+    CHECK(regrouped && regrouped.sources.size() == 1 && !regrouped.sources.front().active);
+    CHECK(!objects.parse(rejoin.data, false, 512)); // Static group is sent only once.
+}
+
+void inherited_parent() {
+    auto first = header(true, {7, 11, 224, 255});
+    source(first, 0, {100}); source(first, 1, {140});
+    first.put(2, 0); members(first, {7}, 1); first.put(1, 0);
+    first.put(2, 2); members(first, {224}, 1); first.put(1, 0); // Inactive static parent.
+    DtsUhdObjects objects;
+    const auto initial = objects.parse(first.data, true, 512);
+    CHECK(initial && initial.sources.size() == 2 && !initial.sources[0].active && initial.sources[1].active);
+
+    // Insert an unrelated group before 224 and a new ancestor after it.
+    // The inherited parent must still sit between child 224 and ancestor 226.
+    auto inserted = header(false, {225, 224, 226});
+    inserted.put(2, 1); members(inserted, {11}, 0); inserted.put(1, 0);
+    inserted.put(4, 0); // Child stays inactive until enabled by its parent.
+    inserted.put(2, 1); members(inserted, {255}, 1); inserted.put(1, 0);
+    const auto next = objects.parse(inserted.data, false, 512);
+    CHECK(next && next.sources.size() == 2);
+    for (const auto& s : next.sources) CHECK(s.active == (s.object_id == 7));
+    auto dropped = header(false, {225, 224});
+    dropped.put(8, 0x80); // Drop 226, returning 255 to its inactive default.
+    const auto silent = objects.parse(dropped.data, false, 512);
+    CHECK(silent && silent.sources.size() == 2 && !silent.sources[0].active && !silent.sources[1].active);
+    auto missing = header(false, {225});
+    missing.put(4, 0b1000);
+    CHECK(!objects.parse(missing.data, false, 512)); // Inactive parent 255 still refers to 224.
+}
+
+void mask_width() {
+    // §7.8.9.3 caps a group at 32 even though the last variable-length
+    // tier has enough code space for 34. Exercise bit 31 and long IDs.
+    for (unsigned count : {32u, 33u}) {
+        auto md = header(true, {7, 223, 255});
+        source(md, 0, {100}); source(md, 1, {140});
+        md.put(2, 1);
+        uhd_fixture::variable(md, count - 1, {1, 3, 3, 4});
+        for (unsigned i = 0; i < count; ++i) id(md, i == 31 ? 223 : 7);
+        if (count == 33) md.put(1, 0);
+        md.put(32, 0x80000000); md.put(1, 0);
+        const auto parsed = DtsUhdObjects{}.parse(md.data, true, 512);
+        if (count == 33) CHECK(!parsed && parsed.sources.empty());
+        else CHECK(parsed && parsed.sources.size() == 2 && !parsed.sources[0].active && parsed.sources[1].active);
+    }
+}
+
+void multipoint_mask() {
+    // All three points of object 7 use the same bit. Holding the mask
+    // keeps object 11 muted and later keeps both objects muted.
+    auto triplet = header(true, {7, 11, 224});
+    source(triplet, 1, {100, 120, 140});
+    source(triplet, 0, {120});
+    triplet.put(2, 1); members(triplet, {11, 7}, 2); triplet.put(1, 0);
+    auto hold = header(false, {224});
+    hold.put(4, 0b1000); // Active, same members and mask, no extension.
+    auto off = header(false, {224});
+    off.put(3, 0b101); off.put(2, 0); off.put(1, 0);
+    DtsUhdDirectoryProbe probe;
+    DtsUhdObjects objects;
+    DtsUhdSceneDecoder decoder;
+#ifdef OOA_TEST_EAR_RENDERER
+    auto setup = EarRenderer::create(layout, 48000, 1);
+    CHECK(setup.renderer);
+#endif
+    unsigned i = 0;
+    for (const auto* md : {&triplet, &hold, &off, &hold}) {
+        const auto bytes = access_unit(md->data, i);
+        const auto au = probe.probe_frame(bytes, true);
+        CHECK(au.status == DtsProbeStatus::frame_ready);
+        const auto parsed = objects.parse(md->data, i == 0, 512);
+        CHECK(parsed && parsed.sources.size() == 4);
+        for (const auto& s : parsed.sources) CHECK(s.active == (i < 2 && s.object_id == 7));
+        const auto scene = decoder.decode(au.frame, 1, 512 * i);
+        CHECK(scene && scene.frame->data().planes.size() == 2);
+        const auto& elements = scene.frame->data().elements;
+        CHECK(elements.size() == (i < 2 ? 3 : 0));
+        for (const auto& e : elements) CHECK(std::get<MonoObject>(e.content).signal == SignalId{770});
+#ifdef OOA_TEST_EAR_RENDERER
+        check_pcm(*setup.renderer, *scene.frame, 512 * i, [i](SpeakerRole role, unsigned t) {
+            using enum SpeakerRole;
+            const bool front = role == front_left || role == centre || role == front_right;
+            return i < 2 && front ? fixture::sample(1, t) : 0;
+        });
+#endif
+        ++i;
+    }
+}
+
+void invalid_definitions() {
+    const auto reject = [](const Bits& md) {
+        DtsUhdObjects objects;
+        const auto parsed = objects.parse(md.data, true, 512);
+        CHECK(!parsed && !parsed.error.empty() && parsed.sources.empty());
+        const auto bytes = access_unit(md.data, 0);
+        DtsUhdDirectoryProbe probe;
+        const auto au = probe.probe_frame(bytes, true);
+        CHECK(au.status == DtsProbeStatus::frame_ready);
+        const auto scene = DtsUhdSceneDecoder{}.decode(au.frame, 1, 0);
+        CHECK(!scene && scene.stage == DtsUhdSceneStage::metadata);
+    };
+    for (unsigned reference : {11u, 42u, 224u}) { // Forward, dangling, self.
+        auto md = header(true, {7, 224, 11});
+        source(md, 0, {100});
+        md.put(2, 0); members(md, {reference}, 1); md.put(1, 0); // Inactive group.
+        source(md, 1, {140});
+        reject(md);
+    }
+    auto duplicate_id = header(true, {7, 224, 224});
+    source(duplicate_id, 0, {120});
+    for (unsigned mask : {0u, 1u}) {
+        duplicate_id.put(2, 1); members(duplicate_id, {7}, mask); duplicate_id.put(1, 0);
+    }
+    reject(duplicate_id);
+    auto short_extension = header(true, {7, 224});
+    source(short_extension, 0, {120});
+    short_extension.put(2, 1); members(short_extension, {7}, 0); short_extension.put(1, 1);
+    uhd_fixture::variable(short_extension, 159, {5, 7, 9, 11});
+    short_extension.put(8, 0xaa);
+    reject(short_extension);
+}
+
+void rejected_bindings() {
+    // The two active objects cover both XLL channels. A third, masked
+    // object's reference to channel 2 must still resolve.
+    auto md = header(true, {7, 11, 15, 224});
+    source(md, 0, {100}); source(md, 1, {140}); source(md, 2, {120});
+    md.put(2, 1); members(md, {15}, 0); md.put(1, 0);
+    const auto invalid = access_unit(std::move(md.data), 0);
+    DtsUhdDirectoryProbe probe;
+    DtsUhdSceneDecoder decoder;
+    const auto unbound = probe.probe_frame(invalid, true);
+    CHECK(unbound.status == DtsProbeStatus::frame_ready);
+    const auto missing = decoder.decode(unbound.frame, 1, 0);
+    CHECK(!missing && missing.stage == DtsUhdSceneStage::binding && missing.error == "missing_dts_uhd_object_waveform");
+
+    const auto bytes = fixture::groups();
+    const auto first = probe.probe_frame(bytes, true);
+    CHECK(first.status == DtsProbeStatus::frame_ready && decoder.decode(first.frame, 1, 0));
+    auto both = header(false, {224});
+    both.put(3, 0b001); both.put(2, 3); both.put(1, 0);
+    const auto collision = access_unit(std::move(both.data), 1);
+    const auto next = probe.probe_frame(collision, true);
+    CHECK(next.status == DtsProbeStatus::frame_ready);
+    const auto scene = decoder.decode(next.frame, 1, 512);
+    CHECK(!scene && scene.stage == DtsUhdSceneStage::binding && scene.error == "unsupported_dts_uhd_shared_waveform");
+    CHECK(decoder.decode(next.frame, 1, 512).stage == DtsUhdSceneStage::timeline);
+}
+} // namespace
+
+int main() try {
+    shared_alternatives();
+    static_membership();
+    overlap_and_mask_history();
+    group_lifetime();
+    inherited_parent();
+    mask_width();
+    multipoint_mask();
+    invalid_definitions();
+    rejected_bindings();
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

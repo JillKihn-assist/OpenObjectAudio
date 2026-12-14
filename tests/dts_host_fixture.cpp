@@ -2,6 +2,8 @@
 #include "fixtures/dts_audio.hpp"
 #include "fixtures/dts_uhd_object_stream.hpp"
 #include "fixtures/dts_uhd_multipoint.hpp"
+#include "fixtures/dts_uhd_groups.hpp"
+#include "fixtures/dts_uhd_point_activity.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -13,6 +15,30 @@ static Bytes presentation(Heights mode) {
     const auto extension = exss(8, 24, true, true, 512, true, mode);
     bytes.insert(bytes.end(), extension.begin(), extension.end());
     return bytes;
+}
+
+static Bytes scale_sweep() {
+    using namespace dts_uhd_fixture::group_data;
+    Bytes stream;
+    const auto append = [&](const Bytes& au) { stream.insert(stream.end(), au.begin(), au.end()); };
+    for (int mask = 15; mask >= 0; --mask) {
+        auto sync = header(false, {7, 11}); // Supply the sync fields explicitly.
+        unsigned bit = 8;
+        for (unsigned code : {19, 0, 25, 31}) {
+            sync.put(1, (mask & bit) != 0);
+            if (mask & bit) sync.put(5, code);
+            bit >>= 1;
+        }
+        sync.put(2, 0);
+        source(sync, 1, {100}, 60, false);
+        source(sync, 0, {140}, 54, false);
+        append(access_unit(std::move(sync.data), 0));
+        auto next = header(false, {11, 7});
+        next.put(5, 0b11000); // Hold positions, gains and smoothing.
+        next.put(5, 0b11000);
+        append(access_unit(std::move(next.data), 1));
+    }
+    return stream;
 }
 
 int main(int argc, char** argv) {
@@ -38,6 +64,9 @@ int main(int argc, char** argv) {
     };
     write("movement.dtsuhd", movement({0, 0}), 1);
     write("smooth.dtsuhd", movement({22, 31}), 1);
+    write("groups.dtsuhd", dts_uhd_fixture::groups(), 1);
+    write("scales.dtsuhd", scale_sweep(), 1);
+    write("point-activity.dtsuhd", dts_uhd_fixture::point_activity(), 1);
     write("multipoint.dtsuhd", dts_uhd_fixture::multipoint(), 1);
     Bytes sweep;
     for (unsigned code = 0; code < 32; ++code) {

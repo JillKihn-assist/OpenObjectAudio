@@ -14,7 +14,7 @@ ABI 1.6 增加 [JOC 双耳输出与扬声器渲染计划](docs/HOST_API.md#原�
 
 ABI 1.7 增加 [TrueHD 读取器](docs/HOST_API.md#truehd-的-c-接口)。核心构建可按原采样率解码 44.1、48、88.2、96、176.4、192 kHz 的兼容呈现。第四呈现和对象渲染使用 48 kHz。完整构建可用 `ooa tracks input.mkv` 查看轨号，再用 `ooa render input.mkv --stream 1 --target 7.1.4 --output room.wav` 导出选中轨的对象混音。C++20 宿主可在顺序解码时[建立索引并回读](docs/HOST_API.md#truehd-随机读取)。输入条件和测试范围见 [TrueHD](docs/formats/truehd.md)。
 
-ABI 1.8 的 [DTS 读取器](docs/HOST_API.md#dts-的-c-接口)提供两条信号路径。默认构建原生解码 [DTS-UHD 单呈现 XLL 点对象](docs/formats/dts-uhd-objects.md)，保留独立波形、对象身份、增益和位置变化，支持一条波形对应多个固定身份的移动点。完整 CLI 可从[普通和分片 MP4](docs/formats/dts-uhd-objects.md#mp4-和分片-mp4) 选取 `dtsy` 对象轨并按编辑列表渲染。ABI 1.9 进一步支持[逐对象扬声器增益平滑](docs/HOST_API.md#物理点对象增益平滑)。ABI 1.10 支持[随机访问和区间导出](docs/formats/dts-uhd-objects.md#按区间导出)。带 DCA 的构建可读取 Core 和 DTS-HD，解码兼容声道床或还原[固定 7.1.4](docs/formats/dts.md)。C11 和 Python 宿主可将两类场景帧交给同一个扬声器或双耳渲染器。
+ABI 1.8 的 [DTS 读取器](docs/HOST_API.md#dts-的-c-接口)提供两条信号路径。默认构建原生解码 [DTS-UHD 单呈现 XLL 点对象](docs/formats/dts-uhd-objects.md)，保留独立波形、对象身份、增益和位置变化，支持[对象组切换](docs/formats/dts-uhd-objects.md#对象组)和共用一条波形的多个移动点。各点可以独立停用和恢复。完整 CLI 可从[普通和分片 MP4](docs/formats/dts-uhd-objects.md#mp4-和分片-mp4) 选取 `dtsy` 对象轨并按编辑列表渲染。ABI 1.9 进一步支持[逐对象扬声器增益平滑](docs/HOST_API.md#物理点对象增益平滑)。ABI 1.10 支持[随机访问和区间导出](docs/formats/dts-uhd-objects.md#按区间导出)。带 DCA 的构建可读取 Core 和 DTS-HD，解码兼容声道床或还原[固定 7.1.4](docs/formats/dts.md)。C11 和 Python 宿主可将两类场景帧交给同一个扬声器或双耳渲染器。
 
 独立工具 [`ooa_streams`](docs/formats/dts.md) 支持 DTS Core、DTS-HD 帧检查和声道解码，以及一种 48 kHz、24 位的固定 7.1.4 高度呈现。可逐帧检查 DTS-UHD 的对象运动，也提供 AC-4、MHAS 和 DTS-UHD 声道混合分帧检查。[传输模块](docs/TRANSPORT_API.md)通过独立 C11 接口把 AC-3、E-AC-3、DTS、DTS-HD 和 TrueHD 压缩数据封装为 IEC 61937 载波。设备接入与文件解码分开验收。
 

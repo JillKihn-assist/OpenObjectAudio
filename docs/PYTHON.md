@@ -105,7 +105,7 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 
 DTS-UHD 的 `elements` 列出活跃点对象，每个元素按 `signal_ids` 绑定波形。`updates` 给出绝对样本位置、笛卡尔坐标与线性增益。目标位置和增益在每个更新区间内保持恒定。32、44.1、48 kHz 时每个区间为 512 样本，64、88.2、96 kHz 时为 1,024 样本。PCM 保留解码波形，渲染器应用一次对象增益，并按 `Element.gain_smoothing` 逐样本平滑各扬声器增益。预测帧省略平滑参数时，沿用同一对象的上一值。
 
-类型 7 支持固定点数，取 3 至 60 之间且非 2 的幂的整数。同一对象的各点拥有独立的 `Element.id` 和运动轨迹，共享同一个信号 ID。通过 `scene.plane(element.signal_ids[0])` 可取得共用的 PCM 平面。
+对象组通过默认掩码选择活动对象。切组时同一信号可以改由另一个元素使用。类型 7 在首次登记的索引范围内支持点的停用和恢复，每次传输的点数取 3 至 60 之间且非 2 的幂的整数。暂时停用的点保留元素，目标增益为零。同一对象的各点拥有独立的 `Element.id` 和运动轨迹，共享同一个信号 ID。通过 `scene.plane(element.signal_ids[0])` 可取得共用的 PCM 平面。
 
 ```python
 with library.dts_reader(presentation="uhd_objects") as reader:

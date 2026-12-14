@@ -103,6 +103,24 @@ class DtsSeekTests(unittest.TestCase):
                 self.assertEqual((requests[0]["preroll_frames"], requests[0]["bytes_read"]),
                                  (1536, len(double.samples[-1])))
 
+    def test_group_switches_and_point_reentry(self):
+        # Each checkpoint below follows a predictive update. The first
+        # requested cut begins at a point re-entry or group mask change.
+        grouped = track(self.work / "groups.dtsuhd", repeat=2)
+        data, _ = mp4(pcm_track(), grouped, fragmented=True, fragment_size=4)
+        self.movie.write_bytes(data)
+        for target in ("5.1.2", "binaural"):
+            if target == "binaural" and not self.features["scene_binaural"]:
+                continue
+            with self.subTest(target=target):
+                requests, _ = self.compare(self.movie, [(1536, 512), (2540, 211), (512, 128), (0, 4096)],
+                                           "--stream", "1", target=target, seek=("--interval", "512"))
+                self.assertEqual(requests[0]["checkpoint_frame"], 1536)
+                requests, _ = self.compare(self.work / "point-activity.dtsuhd",
+                                           [(4096, 512), (1900, 3072), (511, 514), (6143, 1)],
+                                           target=target, seek=("--interval", "2048"))
+                self.assertEqual(requests[0]["checkpoint_frame"], 4096)
+
     def test_binaural_history_and_delayed_tail(self):
         if not self.features["scene_binaural"]:
             self.skipTest("scene binaural renderer unavailable")

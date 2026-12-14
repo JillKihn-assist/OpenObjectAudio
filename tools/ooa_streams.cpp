@@ -170,6 +170,46 @@ void print_dts(const DtsAccessUnitResult& au) {
     std::cout << ']';
 }
 
+void print_uhd_presentation(const DtsUhdObjectFrame& metadata) {
+    if (metadata.presentation_scale) {
+        constexpr unsigned channels[]{11, 7, 5, 2};
+        std::cout << R"(,"presentation_scale":{"applied":false,"layouts":[)";
+        const auto& codes = *metadata.presentation_scale;
+        std::optional<unsigned> code;
+        unsigned from{};
+        for (unsigned i = 0; i < codes.size(); ++i) {
+            if (codes[i]) {
+                code = codes[i];
+                from = channels[i];
+            }
+            if (i) std::cout << ',';
+            std::cout << R"({"channels":)" << channels[i];
+            if (code) {
+                std::cout << R"(,"code":)" << *code << R"(,"from_channels":)" << from;
+            } else {
+                std::cout << R"(,"unity":true)";
+            }
+            std::cout << '}';
+        }
+        std::cout << "]}";
+    }
+    if (metadata.groups.empty()) return;
+    std::cout << R"(,"groups":[)";
+    for (std::size_t i = 0; i < metadata.groups.size(); ++i) {
+        const auto& group = metadata.groups[i];
+        if (i) std::cout << ',';
+        std::cout << R"({"id":)" << group.id << R"(,"static":)" << group.fixed
+                  << R"(,"default_active":)" << group.default_active << R"(,"active":)" << group.active
+                  << R"(,"mask":)" << group.mask << R"(,"members":[)";
+        for (std::size_t j = 0; j < group.members.size(); ++j) {
+            if (j) std::cout << ',';
+            std::cout << group.members[j];
+        }
+        std::cout << "]}";
+    }
+    std::cout << ']';
+}
+
 void inspect_uhd_objects(Input& input) {
     DtsUhdDirectoryProbe probe;
     DtsUhdSceneDecoder decoder;
@@ -178,12 +218,14 @@ void inspect_uhd_objects(Input& input) {
     while (input.next()) {
         const auto parsed = input.parse([&](Bytes b, bool end) { return probe.probe_frame(b, end); });
         const auto& frame = parsed.frame;
-        const auto scene = decoder.decode(frame, 0, sample);
+        DtsUhdObjectFrame metadata;
+        const auto scene = decoder.inspect_unscaled(frame, 0, sample, metadata);
         if (!scene) fail(input.offset, scene.error);
         std::cout << R"({"offset":)" << input.offset << R"(,"bytes":)" << frame.frame_bytes
                   << R"(,"sync":)" << frame.sync_frame << R"(,"sample_rate":)" << frame.sample_rate
                   << R"(,"start_sample":)" << sample << R"(,"samples":)" << frame.samples;
         if (frame.time_code) std::cout << R"(,"time_code":)" << *frame.time_code;
+        print_uhd_presentation(metadata);
         std::cout << R"(,"signals":[)";
         bool first = true;
         for (const auto& plane : scene.frame->data().planes) {
@@ -196,20 +238,26 @@ void inspect_uhd_objects(Input& input) {
         }
         std::cout << R"(],"objects":[)";
         first = true;
-        for (const auto& element : scene.frame->data().elements) {
+        std::size_t element_index{};
+        for (const auto& source : metadata.sources) {
+            if (!source.active) continue;
+            const auto& element = scene.frame->data().elements.at(element_index++);
             if (!first) std::cout << ',';
             first = false;
             const auto& object = std::get<MonoObject>(element.content);
             std::cout << R"({"element_id":)" << static_cast<std::uint64_t>(element.id)
-                      << R"(,"signal_id":)" << static_cast<std::uint64_t>(object.signal);
+                      << R"(,"signal_id":)" << static_cast<std::uint64_t>(object.signal)
+                      << R"(,"object_id":)" << source.object_id << R"(,"source_index":)" << source.source_index;
             if (const auto lambda = scene.frame->gain_smoothing(element.id); lambda != 0.0)
                 std::cout << R"(,"gain_smoothing":)" << lambda;
             std::cout << R"(,"points":[)";
-            const auto point = [](const ObjectMotion& motion) {
+            std::size_t tick{};
+            const auto point = [&](const ObjectMotion& motion) {
                 const auto& step = std::get<PhysicalRamp>(motion);
                 const auto& p = step.last.position;
                 std::cout << R"({"sample":)" << step.begin_sample << R"(,"xyz":[)" << p.x
-                          << ',' << p.y << ',' << p.z << R"(],"gain":)" << step.last.gain << '}';
+                          << ',' << p.y << ',' << p.z << R"(],"gain":)" << step.last.gain
+                          << R"(,"active":)" << source.points.at(tick++).active << '}';
             };
             point(object.initial);
             for (const auto& update : object.updates) {

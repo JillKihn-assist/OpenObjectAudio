@@ -30,6 +30,17 @@ void DtsUhdSceneDecoder::reset() noexcept {
 
 DtsUhdSceneResult DtsUhdSceneDecoder::decode(const DtsUhdDirectory& frame, std::uint64_t epoch,
                                               std::int64_t start_sample) {
+    return read(frame, epoch, start_sample, nullptr);
+}
+
+DtsUhdSceneResult DtsUhdSceneDecoder::inspect_unscaled(const DtsUhdDirectory& frame, std::uint64_t epoch,
+                                                        std::int64_t start_sample, DtsUhdObjectFrame& metadata) {
+    metadata = {};
+    return read(frame, epoch, start_sample, &metadata);
+}
+
+DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::uint64_t epoch,
+                                            std::int64_t start_sample, DtsUhdObjectFrame* inspection) {
     // Only a completely bound frame can supply predictive state.
     const auto expected = std::exchange(next_sample_, std::nullopt);
     if (!frame.sync_frame && (epoch != epoch_ || expected != start_sample))
@@ -47,8 +58,10 @@ DtsUhdSceneResult DtsUhdSceneDecoder::decode(const DtsUhdDirectory& frame, std::
 
     std::span<const std::uint8_t> metadata;
     if (!frame.metadata.empty()) metadata = frame.metadata.front().bytes;
-    const auto objects = objects_.parse(metadata, frame.sync_frame, frame.frame_duration);
+    auto objects = objects_.parse(metadata, frame.sync_frame, frame.frame_duration);
     if (!objects) return {objects.error, {}, DtsUhdSceneStage::metadata};
+    if (objects.presentation_scale && !inspection)
+        return {"unsupported_dts_uhd_presentation_scale", {}, DtsUhdSceneStage::metadata};
     auto audio = decode_dts_uhd_xll(frame);
     if (!audio) return {audio.error, {}, DtsUhdSceneStage::audio};
 
@@ -59,12 +72,13 @@ DtsUhdSceneResult DtsUhdSceneDecoder::decode(const DtsUhdDirectory& frame, std::
     data.planes.reserve(audio.signals.size());
     struct Waveform {
         SignalId signal;
-        std::optional<unsigned> object_id;
+        bool referenced{};
+        std::optional<unsigned> active_object;
     };
     std::map<std::pair<unsigned, unsigned>, Waveform> signals;
     for (auto& signal : audio.signals) {
         const SignalId id{1u + 256u * signal.chunk_index + signal.channel_index};
-        signals[{signal.chunk_index, signal.channel_index}] = {id, {}};
+        signals[{signal.chunk_index, signal.channel_index}] = {id, false, {}};
         data.planes.push_back({id, std::move(signal.pcm)});
     }
 
@@ -74,16 +88,17 @@ DtsUhdSceneResult DtsUhdSceneDecoder::decode(const DtsUhdDirectory& frame, std::
     for (const auto& source : objects.sources) {
         auto signal = signals.find({source.audio_chunk_index, source.waveform_index});
         if (signal == signals.end()) return {"missing_dts_uhd_object_waveform"};
-        // Type 7 points share their object's gain and lambda. Summing their
-        // filtered sends is linear and needs just one source PCM plane.
+        // A group can switch between alternative metadata for one XLL
+        // waveform. Account for every binding, but route only active ones.
         auto& waveform = signal->second;
-        if (!waveform.object_id) {
-            waveform.object_id = source.object_id;
+        if (!waveform.referenced) {
+            waveform.referenced = true;
             --unbound;
-        } else if (*waveform.object_id != source.object_id) {
-            return {"unsupported_dts_uhd_shared_waveform"};
         }
         if (!source.active) continue;
+        if (waveform.active_object && *waveform.active_object != source.object_id)
+            return {"unsupported_dts_uhd_shared_waveform"};
+        waveform.active_object = source.object_id;
         if (!source.smoothing_code) return {"unsupported_dts_uhd_object_smoothing"};
 
         MonoObject object;
@@ -94,7 +109,10 @@ DtsUhdSceneResult DtsUhdSceneDecoder::decode(const DtsUhdDirectory& frame, std::
             // panning, independently on each speaker of the chosen layout.
             if (point.radius != 1.0) return {"unsupported_dts_uhd_object_radius"};
             const auto position = to_cartesian({-point.azimuth_degrees, point.elevation_degrees, point.radius});
-            const ObjectState state{*position, point.gain};
+            // All positions of a mono object share the same EMA coefficient.
+            // A missing point contributes zero target gain while its previous
+            // contribution decays. Dropping the element would cut off the decay.
+            const ObjectState state{*position, point.active ? point.gain : 0.0};
             const auto at = start_sample + point.tick_offset * samples_per_tick;
             const PhysicalRamp step{at, at, state, state};
             if (point.tick_offset == 0) object.initial = step;
@@ -111,6 +129,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::decode(const DtsUhdDirectory& frame, std::
     if (!scene) return {"invalid_dts_uhd_scene"};
     epoch_ = epoch;
     next_sample_ = start_sample + frame.samples;
+    if (inspection) *inspection = std::move(objects);
     return {{}, std::move(scene.frame)};
 }
 

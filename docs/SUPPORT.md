@@ -33,7 +33,7 @@
 | --- | --- | --- |
 | [DTS Core 与 DTS-HD](formats/dts.md) | 分帧、ExSS、XLL 导航。固定 FFmpeg 9.0.2 前缀启用 DCA 后，验证 Core、ES、96/24、HRA、MA、Express 的声道 PCM。文件配置可选取 MKV、MP4、MOV 编码流 | 有损分支与独立 WAV 的 LFE 和环绕差异见格式说明。IMAX 待独立验证。编码流模式保留所有编码样本 |
 | [DTS:X 固定高度](formats/dts.md#固定-714-的数值规则) | 特定 48 kHz、24 位、每 AU 512 样本的 7.1.4 呈现。独立解码四路高度、移除兼容床中的折叠信号。可显式选择 7.1 | 合成母带逐样本对照。冷启动残差需要预卷。通用对象定位、动态轨迹与商业发行覆盖待验 |
-| [DTS-UHD XLL 点对象](formats/dts-uhd-objects.md) | 独立于 FFmpeg。32、44.1、48、64、88.2、96 kHz，单呈现，16/24 位单频带 XLL，类型 6 点声源和[固定点集合的类型 7](formats/dts-uhd-objects.md#单声道多点对象)。逻辑块与波形绑定、跨帧继承、位置与增益更新、扬声器输出或 48 kHz 双耳输出 | 单位球、32 个显式平滑码，按 OOA 场景处理，限自写码流验证。商业编码器互通、完整 Profile 3、DTS-HD 私有动态对象仍待验证 |
+| [DTS-UHD XLL 点对象](formats/dts-uhd-objects.md) | 独立于 FFmpeg。32、44.1、48、64、88.2、96 kHz，单呈现，16/24 位单频带 XLL，类型 6 点声源、[类型 7 的点停用与恢复](formats/dts-uhd-objects.md#单声道多点对象)和[嵌套对象组](formats/dts-uhd-objects.md#对象组)。逻辑块与波形绑定、跨帧继承、位置与增益更新、扬声器输出或 48 kHz 双耳输出 | 单位球、32 个显式平滑码，每条波形同时至多归属一个活动对象。显式呈现增益仅供检查。限自写码流验证。商业编码器互通、完整 Profile 3、DTS-HD 私有动态对象仍待验证 |
 | [DTS-UHD MP4](formats/dts-uhd-objects.md#mp4-和分片-mp4) | 完整 CLI 读取普通或分片 MP4 的单呈现 `dtsy` 点对象，支持 44.1、48、88.2、96 kHz、交织选轨和多段编辑 | 自包含文件、连续媒体时钟、单一配置。`dtsx` 仅报告配置。C 读取器接收解封装后的访问单元 |
 | [DTS-UHD 随机访问](formats/dts-uhd-objects.md#按区间导出) | ABI 1.10 工作线程副本、C++20 宿主索引和 CLI 范围导出。裸流、普通和分片 MP4，与顺序输出逐样本对照 | 已建索引的 XLL 点对象，双耳限 48 kHz 固定头位。动态头姿和 Core/HD 读状态复制待验证 |
 | [DTS-UHD 声道混合](formats/dts-uhd.md)、[AC-4](formats/ac4.md)、[MPEG-H](formats/mpegh.md) | 分别检查带 ACE 的单呈现帧目录、公共 TOC 前缀、MHAS 包头与载荷边界 | 未提供这三条路径的音频解码与对象重构 |

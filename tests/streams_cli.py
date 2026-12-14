@@ -72,6 +72,47 @@ class StreamFiles(unittest.TestCase):
         self.invoke('dts-uhd-objects', coded[b['offset']:], reject=True)
         self.invoke('dts-uhd-objects', coded[:-1], reject=True)
 
+    def test_uhd_group_and_point_activity(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        frames = self.invoke('dts-uhd-objects', (self.src.parent / 'groups.dtsuhd').read_bytes())
+        self.assertEqual([[obj['object_id'] for obj in row['objects']] for row in frames],
+                         [[7, 15], [11, 15], [15], [11]])
+        for index, row in enumerate(frames):
+            child, parent = row['groups']
+            self.assertEqual((parent['id'], parent['static'], parent['members']), (255, True, [224]))
+            self.assertEqual((child['id'], child['default_active'], child['active']), (224, False, True))
+            self.assertEqual(child['mask'], [1, 2, 0, 1][index])
+            self.assertEqual(child['members'], [7, 11] if index < 3 else [11, 7, 15])
+        frames = self.invoke('dts-uhd-objects', (self.src.parent / 'point-activity.dtsuhd').read_bytes())
+        points = [next(obj['points'] for obj in row['objects']
+                       if obj['object_id'] == 7 and obj['source_index'] == 4) for row in frames]
+        self.assertEqual([[p['active'] for p in ps] for ps in points],
+                         [[True, False, True, True], [False] * 4, [True] * 4])
+        self.assertEqual([p['gain'] for p in points[1]], [0] * 4)
+
+    def test_uhd_layout_scales(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        frames = self.invoke('dts-uhd-objects', (self.src.parent / 'scales.dtsuhd').read_bytes())
+        self.assertEqual(len(frames), 32)
+        for mask in range(16):
+            a, b = frames[(15 - mask) * 2:][:2]
+            self.assertEqual((a['sync'], b['sync']), (True, False))
+            self.assertEqual([obj['object_id'] for obj in b['objects']], [11, 7])
+            if not mask:
+                for row in (a, b):
+                    self.assertNotIn('presentation_scale', row)
+                continue
+            # Select the smallest transmitted layout covering each channel count.
+            table = {ch: code for bit, (ch, code) in enumerate([(2, 31), (5, 25), (7, 0), (11, 19)])
+                     if mask & (1 << bit)}
+            layouts = []
+            for ch in (11, 7, 5, 2):
+                selected = min((n for n in table if n >= ch), default=None)
+                layouts.append(dict(channels=ch, unity=True) if selected is None else
+                               dict(channels=ch, code=table[selected], from_channels=selected))
+            for row in (a, b):
+                self.assertEqual(row['presentation_scale'], dict(applied=False, layouts=layouts))
+
     def test_dts_reader_lookahead(self):
         core = bytes.fromhex('7ffe8001fc3c3ff0b5e00138') + bytes(1012)
         for count in (32, 33):  # 32 KiB exact EOF and a further full AU.

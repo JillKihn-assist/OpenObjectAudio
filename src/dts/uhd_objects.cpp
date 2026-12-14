@@ -26,6 +26,8 @@ struct Fields {
         return static_cast<unsigned>(value);
     }
 
+    unsigned id() { return read(read(1) ? 8 : 4); }
+
     unsigned variable(std::array<unsigned, 4> widths) {
         const auto value = dts::variable(bits, widths);
         if (!value) throw truncated;
@@ -110,15 +112,18 @@ struct Object {
         // Table 7-32 names the width helper without defining its boundary
         // convention. Decode only when count and last index need equal bits.
         const unsigned width = std::bit_width(count);
-        if (width != std::bit_width(count - 1)) throw "unsupported_dts_uhd_source_index_width"sv;
+        if (std::has_single_bit(count)) throw "unsupported_dts_uhd_source_index_width"sv;
         if (first) sources.resize(count);
-        else if (count != sources.size()) throw "unsupported_dts_uhd_source_count_change"sv;
-        std::bitset<60> seen; // 4 + 8 + 16 + 32 possible count codes.
+        else if (count > sources.size()) throw "unsupported_dts_uhd_source_count_change"sv;
+        // Table 7-32 clears membership, not the stored parameters. A
+        // returning index uses the presence bits from object registration.
+        for (auto& source : sources) source.point.active = false;
         for (unsigned i = 0; i < count; ++i) {
             const unsigned index = f.read(width);
-            if (index >= count || seen.test(index)) throw "invalid_dts_uhd_source_index"sv;
-            seen.set(index);
+            if (index >= sources.size() || sources[index].point.active)
+                throw "invalid_dts_uhd_source_index"sv;
             sources[index].position(f, first);
+            sources[index].point.active = true;
         }
     }
 
@@ -160,15 +165,100 @@ struct Object {
     }
 };
 
+// §§7.8.8–9. A group has no waveform or renderer header. The list and
+// its default mask persist independently between updates.
+struct Group {
+    bool fixed{}, active{};
+    std::vector<unsigned> members;
+    std::uint32_t mask{};
+
+    void read(Fields& f) {
+        const bool start = members.empty();
+        if (start) fixed = f.read(1) != 0;
+        active = f.read(1) != 0;
+        const bool replace = start || f.read(1);
+        if (replace) {
+            const auto count = f.variable({1, 3, 3, 4}) + 1;
+            if (count > 32) throw "invalid_dts_uhd_group_size"sv;
+            members.resize(count);
+            for (auto& member : members) member = f.id();
+        }
+        if (replace || f.read(1)) mask = f.read(static_cast<unsigned>(members.size()));
+        if (f.read(1) && !f.bits.skip(f.variable({5, 7, 9, 11}) + 1)) throw truncated;
+    }
+};
+
 } // namespace
 
 struct DtsUhdObjects::State {
     unsigned duration_ticks{};
     std::array<Object, group_start> objects{};
+    std::array<Group, 256 - group_start> groups{};
+    std::vector<unsigned> group_order;
+    std::optional<DtsUhdScaleCodes> presentation_scale;
+
+    bool fixed(unsigned id) const {
+        return id < group_start ? objects[id].fixed : groups[id - group_start].fixed;
+    }
+
+    void resolve(std::vector<unsigned> packed, const std::bitset<256>& listed,
+                 bool has_chunk, DtsUhdObjectFrame& result) {
+        // Static groups are omitted from the predictive directory. Insert
+        // them after their surviving predecessors, not at stale numeric
+        // offsets: new groups can precede a parent's existing children.
+        auto slot = packed.begin();
+        for (auto id : group_order) {
+            if (listed[id]) {
+                const auto it = std::find(slot, packed.end(), id);
+                if (it != packed.end()) slot = it + 1;
+            } else if (fixed(id)) {
+                slot = packed.insert(slot, id) + 1;
+            } else {
+                if (!has_chunk) throw "missing_dts_uhd_object_metadata"sv;
+                groups[id - group_start] = {};
+            }
+        }
+        group_order = std::move(packed);
+        if (group_order.empty()) return;
+
+        // §7.8.11.1: an object named by any group ignores its standalone
+        // default. Resolve into a per-frame copy so that a later membership
+        // change can reveal that default again.
+        std::bitset<256> available, active;
+        for (const auto& source : result.sources) {
+            available.set(source.object_id);
+            active.set(source.object_id, source.active);
+        }
+        for (auto id : group_order) {
+            const auto& group = groups[id - group_start];
+            for (auto member : group.members) {
+                if (!available[member]) throw "invalid_dts_uhd_group_reference"sv;
+                if (member < group_start) active.reset(member);
+            }
+            active.set(id, group.active);
+            available.set(id);
+        }
+
+        // Table 7-3: evaluate parents before children. The first encoded
+        // reference takes the low bit. Both true and false overwrite.
+        for (auto it = group_order.rbegin(); it != group_order.rend(); ++it) {
+            if (!active[*it]) continue;
+            const auto& group = groups[*it - group_start];
+            for (unsigned bit = 0; bit < group.members.size(); ++bit)
+                active.set(group.members[bit], (group.mask >> bit) & 1U);
+        }
+        for (auto& source : result.sources) source.active = active[source.object_id];
+        result.groups.reserve(group_order.size());
+        for (auto id : group_order) {
+            const auto& group = groups[id - group_start];
+            result.groups.push_back({id, group.fixed, group.active, active[id], group.mask, group.members});
+        }
+    }
 
     DtsUhdObjectFrame decode(Fields f, bool sync) {
         DtsUhdObjectFrame result{.duration_ticks = duration_ticks};
-        std::bitset<group_start> seen;
+        std::bitset<256> seen;
+        std::vector<unsigned> packed;
         const bool has_chunk = f.bits.remaining_bits() != 0;
         if (sync || has_chunk) {
             // §§6.3.2–5. Only IDs with metadata in this frame are listed.
@@ -176,32 +266,44 @@ struct DtsUhdObjects::State {
             if (f.variable({0, 2, 4, 4})) throw "invalid_dts_uhd_presentation_index"sv;
             const auto count = f.variable({3, 4, 6, 8}) + 1;
             if (count > 256) throw "invalid_dts_uhd_object_count"sv;
-            if (count > group_start) throw "unsupported_dts_uhd_object_group"sv;
-            std::array<unsigned, group_start> ids;
-            for (unsigned i = 0; i < count; ++i) {
-                const auto id = f.read(f.read(1) ? 8 : 4);
-                if (id >= group_start) throw "unsupported_dts_uhd_object_group"sv;
-                if (seen.test(id) || objects[id].fixed) throw "duplicate_dts_uhd_object"sv;
-                seen.set(id);
-                ids[i] = id;
-            }
+            std::array<unsigned, 256> ids;
+            for (unsigned i = 0; i < count; ++i) ids[i] = f.id();
             if (sync) {
-                // §§7.4–5, 7.8.2. A selectable presentation carries four
-                // layout scale flags, then distributed and studio metadata.
-                if (f.read(4)) throw "unsupported_dts_uhd_presentation_scale"sv;
+                // Table 7-5 interleaves presence flags and five-bit codes.
+                // All flags clear selects decoder-derived scaling.
+                DtsUhdScaleCodes codes{};
+                for (auto& code : codes)
+                    if (f.read(1)) code = f.read(5);
+                if (std::any_of(codes.begin(), codes.end(), [](auto code) { return code.has_value(); }))
+                    presentation_scale = codes;
                 if (f.read(1)) throw "unsupported_dts_uhd_distributed_metadata"sv;
                 if (f.read(1)) throw "unsupported_dts_uhd_studio_metadata"sv;
             }
-            for (unsigned i = 0; i < count; ++i) objects[ids[i]].append(ids[i], f, false, result);
+            for (unsigned i = 0; i < count; ++i) {
+                const auto id = ids[i];
+                if (seen[id] || fixed(id)) throw "duplicate_dts_uhd_object"sv;
+                if (id < group_start) {
+                    objects[id].append(id, f, false, result);
+                } else {
+                    auto& group = groups[id - group_start];
+                    group.read(f);
+                    for (auto member : group.members)
+                        if (!seen[member] && !fixed(member)) throw "invalid_dts_uhd_group_reference"sv;
+                    packed.push_back(id);
+                }
+                seen.set(id);
+            }
             // §6.3.7 permits reserved fields before the chunk boundary.
         }
         for (unsigned id = 0; id < objects.size(); ++id) {
             auto& object = objects[id];
-            if (seen.test(id) || object.sources.empty()) continue;
+            if (seen[id] || object.sources.empty()) continue;
             if (object.fixed) object.append(id, f, true, result);
             else if (has_chunk) object = {}; // Table 7-16: deregister missing dynamic IDs.
             else throw "missing_dts_uhd_object_metadata"sv;
         }
+        resolve(std::move(packed), seen, has_chunk, result);
+        result.presentation_scale = presentation_scale;
         return result;
     }
 };
