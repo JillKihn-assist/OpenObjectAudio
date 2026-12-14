@@ -1,0 +1,146 @@
+name: MPEG-H admission (Linux x64)
+
+# The optional MPEG-H admission adapter (OOA_MPEGHDEC_PREFIX) over the pinned,
+# unmodified mpeghdec r4.0.1 with its ilo and mmtisobmff releases, and its
+# tests on the pinned Fraunhofer MPEG-H test content. Runs when the adapter,
+# the core sources it builds on or its pins change, and on demand; the core
+# workflow and the full SDK keep the component out.
+'on':
+  push:
+    paths:
+      - '.github/workflows/mpegh-linux.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/OOAMpegh.cmake'
+      - 'include/**'
+      - 'src/**'
+      - 'third_party/mpeghdec/**'
+      - 'tests/mpegh_admission_tests.cpp'
+      - 'tests/corpus/mpegh-test-content.json'
+  pull_request:
+    paths:
+      - '.github/workflows/mpegh-linux.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/OOAMpegh.cmake'
+      - 'include/**'
+      - 'src/**'
+      - 'third_party/mpeghdec/**'
+      - 'tests/mpegh_admission_tests.cpp'
+      - 'tests/corpus/mpegh-test-content.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  mpegh:
+    name: ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [release, sanitize]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          uname -srm; . /etc/os-release; echo "$PRETTY_NAME"
+          gcc --version | head -n 1; cmake --version | head -n 1; python3 --version
+
+      # Each archive is `git archive` of the commit pinned in
+      # third_party/mpeghdec/pinned.json, written with LF line endings and
+      # checked against its SHA-256. The recipe itself never downloads.
+      - name: Fetch the pinned mpeghdec, ilo and mmtisobmff
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mpeghdec-archives"
+          python3 - "$RUNNER_TEMP/mpeghdec-archives" <<'EOF'
+          import hashlib, json, subprocess, sys, tempfile
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          pin = json.loads(Path("third_party/mpeghdec/pinned.json").read_text())
+          for name, row in [("mpeghdec", pin), *pin["dependencies"].items()]:
+              with tempfile.TemporaryDirectory() as tree:
+                  run = lambda *a: subprocess.run(["git", "-C", tree, "-c", "core.autocrlf=false", *a], check=True,
+                                                  capture_output=True).stdout
+                  run("init", "-q")
+                  run("fetch", "-q", "--depth", "1", row["git_url"], row["commit"])
+                  data = run("-c", "core.eol=lf", "archive", "--format=tar", f"--prefix={row['archive_prefix']}",
+                             row["commit"], *row["archive_paths"])
+              if hashlib.sha256(data).hexdigest() != row["archive_sha256"]:
+                  sys.exit(f"{name}: SHA-256 mismatch")
+              (out / f"{name}.tar").write_bytes(data)
+              print(name, row["version"], row["archive_sha256"])
+          EOF
+
+      # Fraunhofer's MPEG-H test content (CC BY-NC-ND 4.0) at the pinned
+      # commit, checked against tests/corpus/mpegh-test-content.json. It is
+      # never committed, and no audio decoded from it is kept.
+      - name: Fetch the MPEG-H test content
+        run: |
+          set -euo pipefail
+          corpus="$RUNNER_TEMP/mpegh-material"
+          mkdir -p "$corpus"
+          python3 - "$corpus" <<'EOF'
+          import hashlib, json, sys, time, urllib.request
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          for asset in json.loads(Path("tests/corpus/mpegh-test-content.json").read_text())["assets"]:
+              for attempt in range(5):
+                  try:
+                      data = urllib.request.urlopen(asset["source"]).read()
+                      break
+                  except OSError:
+                      if attempt == 4:
+                          raise
+                      time.sleep(5)
+              if hashlib.sha256(data).hexdigest() != asset["sha256"]:
+                  sys.exit(f"{asset['id']}: SHA-256 mismatch")
+              (out / asset["path"]).write_bytes(data)
+              print(asset["id"], asset["sha256"])
+          EOF
+
+      # The sanitize variant is Debug throughout. OOA gets ASan and UBSan, as
+      # tools/build_sdk.py gives them (the flags for every target and
+      # OOA_ENABLE_SANITIZERS). mpeghdec, mmtisobmff and ilo get ASan only:
+      # mpeghdec's fixed-point code left-shifts negative values (undefined
+      # before C++20, reported by UBSan in mpeghdecoder_init), and the pinned
+      # upstream source is not patched.
+      - name: Build mpeghdec and OOA, run CTest
+        run: |
+          set -euo pipefail
+          sanitize=OFF build_type=Release dep_flags= ooa_flags=
+          if [ "${{ matrix.variant }}" = sanitize ]; then
+            sanitize=ON build_type=Debug
+            dep_flags="-fsanitize=address -fno-omit-frame-pointer"
+            ooa_flags="-fsanitize=address,undefined -fno-omit-frame-pointer"
+            export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+          fi
+          archives="$RUNNER_TEMP/mpeghdec-archives"
+          CFLAGS="$dep_flags" CXXFLAGS="$dep_flags" LDFLAGS="${dep_flags:+-fsanitize=address}" \
+          cmake -S third_party/mpeghdec -B "$RUNNER_TEMP/mpeghdec-build" -DCMAKE_BUILD_TYPE=$build_type \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/mpeghdec-prefix" -DMPEGHDEC_ARCHIVE="$archives/mpeghdec.tar" \
+            -DILO_ARCHIVE="$archives/ilo.tar" -DMMTISOBMFF_ARCHIVE="$archives/mmtisobmff.tar"
+          cmake --build "$RUNNER_TEMP/mpeghdec-build" --parallel 4
+          cmake --install "$RUNNER_TEMP/mpeghdec-build"
+          CFLAGS="$ooa_flags" CXXFLAGS="$ooa_flags" LDFLAGS="${ooa_flags:+-fsanitize=address,undefined}" \
+          cmake -S . -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=$build_type -DOOA_ENABLE_SANITIZERS=$sanitize \
+            -DOOA_MPEGHDEC_PREFIX="$RUNNER_TEMP/mpeghdec-prefix" -DOOA_MPEGH_MATERIALS_DIR="$RUNNER_TEMP/mpegh-material"
+          cmake --build "$RUNNER_TEMP/build" --parallel 4
+          # Every test but the material run of the admission tests, which the
+          # next step runs on its own; the material check is among them.
+          ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure -E '^ooa\.mpegh_admission$'
+
+      # The admission evidence with its tables, for the record; a skipped run
+      # (exit 77) fails here.
+      - name: Admission tables
+        run: |
+          if [ "${{ matrix.variant }}" = sanitize ]; then export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1; fi
+          "$RUNNER_TEMP/build/ooa_mpegh_admission_tests" material "$RUNNER_TEMP/mpegh-material"
