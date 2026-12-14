@@ -74,7 +74,7 @@ IAMF 场景元素的系数 PCM 带有 ACN 身份，可直接交由 OAR 渲染，
 
 ### 其他载体
 
-TrueHD 已有 `truehdd` 的原生信号及 OAMD 候选入口。MPEG-H 的公开 `mpeghdec` 接口目前以目标 PCM 和交互信息为主。DTS:X 已有社区 `dca` 与 SpatialAudioBridge 的特定无损 presentation 路径。三者都需要分别核对来源身份、码流工具、时间和参考输出；源代码存在与可声明支持之间保留清晰的验收阶段。[truehdd](https://github.com/truehdd/truehdd/blob/0.6.3/truehd/README.md) · [mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec/tree/r4.0.1) · [dca](https://github.com/harletty/harletty-bridge/tree/a717bae441b116485f0254603dc20a6ede65d8c6/dca) · [SpatialAudioBridge 验证](https://github.com/kristofferR/SpatialAudioBridge/blob/2.0.1/docs/validation.md)
+TrueHD 已有 `truehdd` 的原生信号及 OAMD 候选入口。MPEG-H 的公开 `mpeghdec` 接口只交付目标 PCM 和交互信息，没有渲染前对象接口；准入评估与首个解码器渲染 profile 见 [MPEG-H 格式范围](formats/mpegh.md)。DTS:X 已有社区 `dca` 与 SpatialAudioBridge 的特定无损 presentation 路径。三者都需要分别核对来源身份、码流工具、时间和参考输出；源代码存在与可声明支持之间保留清晰的验收阶段。[truehdd](https://github.com/truehdd/truehdd/blob/0.6.3/truehd/README.md) · [mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec/tree/r4.0.1) · [dca](https://github.com/harletty/harletty-bridge/tree/a717bae441b116485f0254603dc20a6ede65d8c6/dca) · [SpatialAudioBridge 验证](https://github.com/kristofferR/SpatialAudioBridge/blob/2.0.1/docs/validation.md)
 
 ## 统一验收方法
 

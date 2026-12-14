@@ -627,6 +627,20 @@ Linux 与 Windows 完整配置继续运行安装后的 IAMF 参考音频、MP4 �
 
 仅 ADM 读取配置（`--config adm-read`）只链接 libadm、Expat 与 libbw64，不含 FFmpeg、KISS FFT、渲染器与 CLI，能力查询只报告 `adm_read`；它复用完整配置 Release 任务的依赖缓存。
 
+## MPEG-H 准入
+
+[MPEG-H 格式范围](formats/mpegh.md)的首个 profile `mpegh_mhm1_rendered_v1` 由 [`mpegh_admission_tests.cpp`](../tests/mpegh_admission_tests.cpp) 验证，依赖为固定的 mpeghdec r4.0.1、mmtisobmff r1.0.4 与 ilo r2.0.2，素材为 Fraunhofer mpegh-test-content `405e2ef` 中的 8 个文件（[清单](../tests/corpus/mpegh-test-content.json)，CC BY-NC-ND 4.0，测试时下载）。各层分别报告：基础解码与渲染都由 mpeghdec 完成，本库验证其确定性与时间；对象重构与场景绑定没有可用接口，不验证也不声明；本库自己的部分是声道到 OOA 扬声器的身份、MP4 读取与交互接口。
+
+| 项目 | 内容 |
+| --- | --- |
+| `ooa.mpegh_interface` | 7 个目标布局都能打开，声道数为 2/6/8/10/10/12/16，并通过 OOA 布局校验；mpeghdec 拒绝的 8 个索引没有映射，能打开但没有角色映射的 5 个索引返回空；自写 MHAS 配置的 profile、采样率索引与 24 位显式采样率、参考布局被读出，配置包的 13 种截断与超长包被拒绝；空访问单元、时间刻度 0 与空 `mhaC` 被拒绝，随机、全零与无配置数据不产生帧，UI manager 与 MP4 读取器拒绝无效数据 |
+| `ooa.mpegh_materials` | `tools/corpus_manifest.py verify` 核对 8 个素材的大小与 SHA-256 |
+| `ooa.mpegh_admission` | TRI：轨与样本表（`mhm1`、48 kHz、2813 个样本、末样本 512、59 个同步样本）；7 个目标的声道数、输出样本数等于轨时长、刻度等于 pts、末帧 512、无隐藏帧，两个实例输出相同；CICP 2/6/16/19 的同标签直通与其余输出为零，LFE 信号独立；O1 方位与仰角扫描落在最近扬声器上，每个输出都被到达；无动作 UI manager 与直接解码相同，preset、switch group、突出度改变输出且集中于中置，已激活的选择不改变输出，静音被拒绝，越界方位被限制；目标响度 −7 dB；从同步与非同步单元开始的随机访问，120 帧后逐样本相同；截断、翻转字节与 1 字节访问单元的恢复；普通与分片 MP4、带内配置改变 |
+
+2026-12-14 本地结果（Ubuntu 24.04 x64，GCC 13.3.0，CMake Release，`--parallel 2`）：mpeghdec 配方构建约 68 秒，不访问网络；带 MPEG-H 的 CTest 25 项通过，素材检查约 44 秒；不给前缀的默认核心构建 22 项通过，不注册 MPEG-H 测试。sanitize 构建（Debug；OOA 用 ASan 与 UBSan，mpeghdec 只用 ASan）同样通过全部测试与素材检查。mpeghdec 同时启用 UBSan 时，`mpeghdecoder_init` 的定点运算（`fixmadd.h` 对负数左移）即被报告，因此依赖不启用 UBSan（[依赖说明](../third_party/mpeghdec/README.md)）。
+
+TRI 解码到各目标的 PCM 摘要、静音输出、方位扫描、交互、随机访问、损坏输入与配置改变的表格见[格式范围](formats/mpegh.md#证据)，CI 的 “Admission tables” 步骤输出同样的表格。
+
 ## 离线manifest工具
 
 `tools/corpus_manifest.py`仅读取本地文件，使用Python标准库逐块计算SHA-256。`record`生成单资产manifest，多个记录可合并到同一`assets`数组；`verify`核对必需追溯字段、实际长度与哈希。许可文本和授权判断由登记者提供；`matched`仅表示文件身份一致。

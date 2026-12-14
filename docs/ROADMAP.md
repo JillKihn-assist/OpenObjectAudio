@@ -197,7 +197,8 @@ CLI 子命令按实际实现逐项提供：
 | P1.3 | 通用 HOA 场景绑定 | IAMF 场景元素已有原生 OAR 路径，并绑定为通用场景的 HOA 元素（ACN/SN3D，C 与 Python 接口可读出与创建），通用场景渲染器按 BS.2127 的 AllRAD 设计解码到扬声器，双耳输出经虚拟扬声器得到 |
 | P2 | S-ADM | 元数据帧与独立 PCM 同步、状态保持和重同步，逐项增加运输范围 |
 | P2 | TrueHD 对象音频 | presentation 与真实对象信号、OAMD/ISF、随机访问、时钟和语义绑定 |
-| P2 | MPEG-H、DTS:X | 具体 transport/profile 的渲染前接口、可用参考、交互/重构工具和分发资格 |
+| P2 | MPEG-H | 已完成[准入评估](formats/mpegh.md)：mpeghdec r4.0.1 没有渲染前对象接口；首个 profile `mpegh_mhm1_rendered_v1` 是默认关闭的解码器渲染输出（`mhm1`、7 个目标布局的扬声器身份、时间、UI manager 交互与错误行为），见[验证](VALIDATION.md#mpeg-h-准入)。对象重构与绑定须等待公开的渲染前接口或另一实现 |
+| P2 | DTS:X | 具体 transport/profile 的渲染前接口、可用参考、交互/重构工具和分发资格 |
 
 P0 先闭合一个完整消费链路。后续方向以可验证的接口和素材推进，成熟 decoder 的目标 PCM 接口与对象信号输出分别验收。
 

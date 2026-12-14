@@ -101,7 +101,7 @@ python3 tools/build_sdk.py build --config full --materials /path/to/materials \
   --cache /tmp/ooa-sdk/cache --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install
 ```
 
-可选后端的准备步骤见 [FFmpeg](third_party/ffmpeg/README.md)、[KISS FFT](third_party/kissfft/README.md)、[libear](third_party/libear/README.md)、[ETSI 表数据](third_party/etsi/README.md)、[OAR](third_party/oar/README.md) 和 [libiamf](third_party/iamf/README.md)。给定本地构建与提取目录后，CMake 同时启用对应目标和具名验证项：
+可选后端的准备步骤见 [FFmpeg](third_party/ffmpeg/README.md)、[KISS FFT](third_party/kissfft/README.md)、[libear](third_party/libear/README.md)、[ETSI 表数据](third_party/etsi/README.md)、[OAR](third_party/oar/README.md) 和 [libiamf](third_party/iamf/README.md)。MPEG-H 准入评估用的 [mpeghdec](third_party/mpeghdec/README.md) 默认关闭，不进入 SDK，见 [MPEG-H 格式范围](docs/formats/mpegh.md)。给定本地构建与提取目录后，CMake 同时启用对应目标和具名验证项：
 
 ```sh
 cmake -S . -B /tmp/openobjectaudio-build/full -DCMAKE_BUILD_TYPE=Release \
@@ -123,4 +123,4 @@ C++20 是初始核心实现语言。构建产物与下载的外部语料保存�
 
 ## License
 
-Project-authored code is licensed under Apache-2.0. Third-party dependencies and test materials retain their own licenses. Codec patent and trademark rights are separate from the source-code license.
+Project-authored code is licensed under Apache-2.0. Third-party dependencies and test materials retain their own licenses. Codec patent and trademark rights are separate from the source-code license. The optional MPEG-H admission component builds Fraunhofer's mpeghdec, whose license grants no patent rights; it is off by default and is not part of any SDK.
