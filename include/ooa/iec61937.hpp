@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace ooa {
+
+// One repetition period of interleaved 16-bit little-endian carrier words,
+// including Pa/Pb/Pc/Pd and zero stuffing. The words carry compressed data.
+struct Iec61937Burst {
+    std::vector<std::uint8_t> bytes;
+    std::uint32_t carrier_rate_hz{};
+    std::uint16_t carrier_channels{};
+    std::uint16_t carrier_frames{};
+    std::uint16_t pc{}; // Burst-info.
+    std::uint16_t pd{}; // Length-code in the units specified by the data type.
+};
+
+struct Iec61937Result {
+    std::string_view error{}; // Empty on success. Errors refer to static strings.
+    std::size_t byte_offset{}; // Failing input frame or boundary.
+    Iec61937Burst burst{}; // Owned output on success, empty on error.
+};
+
+// Offline packing checks framing and transport fields. The coded audio,
+// extensions (including JOC) and CRCs travel as opaque payloads.
+// Supply one AC-3 frame or one complete six-block E-AC-3 access unit at
+// 32, 44.1 or 48 kHz. E-AC-3 requires constant blocks per syncframe and
+// convsync or blkid on the first short frame. Word order is per syncframe.
+[[nodiscard]] Iec61937Result pack_iec61937_ac3(std::span<const std::uint8_t> access_unit);
+
+// Supply one normal DTS core frame of 512, 1024 or 2048 samples.
+// Both byte orders and 14-bit packing are normalized to the core bitstream.
+[[nodiscard]] Iec61937Result pack_iec61937_dts_core(std::span<const std::uint8_t> frame);
+
+} // namespace ooa

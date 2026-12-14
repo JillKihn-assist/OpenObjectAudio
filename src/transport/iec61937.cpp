@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "iec61937_internal.hpp"
+
+#include <ooa/bit_reader.hpp>
+#include <ooa/dts_probe.hpp>
+#include <ooa/eac3_access_unit.hpp>
+
+#include <optional>
+#include <utility>
+
+namespace ooa {
+namespace {
+
+bool skip_optional(BitReader& bits, unsigned width) {
+    std::uint64_t present{};
+    return bits.read(1, present) && (!present || bits.skip(width));
+}
+
+// ETSI TS 102 366 E.1.2.2. The mixing fields precede bsmod and convsync.
+bool skip_mix_metadata(BitReader& bits, const Eac3SyncframeHeader& header) {
+    const auto mode = header.audio_coding_mode;
+    if (mode > 2 && !bits.skip(2)) return false;
+    if (mode > 2 && (mode & 1) && !bits.skip(6)) return false;
+    if ((mode & 4) && !bits.skip(6)) return false;
+    if (header.lfe_on && !skip_optional(bits, 5)) return false;
+    if (header.stream_type != Eac3StreamType::independent) return true;
+
+    if (!skip_optional(bits, 6) || (mode == 0 && !skip_optional(bits, 6))
+        || !skip_optional(bits, 6)) return false;
+    std::uint64_t mixdef{};
+    if (!bits.read(2, mixdef)) return false;
+    if (mixdef == 1 && !bits.skip(5)) return false;
+    if (mixdef == 2 && !bits.skip(12)) return false;
+    if (mixdef == 3) {
+        std::uint64_t length{};
+        if (!bits.read(5, length) || !bits.skip(8 * (length + 2))) return false;
+    }
+    if (mode < 2 && !skip_optional(bits, 14)) return false;
+    if (mode == 0 && !skip_optional(bits, 14)) return false;
+    std::uint64_t frame_mix{};
+    if (!bits.read(1, frame_mix)) return false;
+    if (!frame_mix) return true;
+    if (header.audio_blocks == 1) return bits.skip(5);
+    for (unsigned block = 0; block < header.audio_blocks; ++block)
+        if (!skip_optional(bits, 5)) return false;
+    return true;
+}
+
+// Read the transport fields of independent substream zero. The trailing CRC
+// and any following syncframes are outside the BSI reader's bounds.
+std::string_view read_primary_bsi(std::span<const std::uint8_t> frame,
+                                  const Eac3SyncframeHeader& header, bool first,
+                                  std::optional<unsigned>& bsmod) {
+    constexpr std::string_view truncated = "truncated E-AC-3 transport metadata";
+    BitReader bits(frame.first(frame.size() - 2));
+    const auto mode = header.audio_coding_mode;
+    if (!bits.skip(50) || !skip_optional(bits, 8)) return truncated; // Through dialnorm and compr.
+    if (mode == 0 && (!bits.skip(5) || !skip_optional(bits, 8))) return truncated;
+    std::uint64_t present{};
+    if (!bits.read(1, present) || (present && !skip_mix_metadata(bits, header))) return truncated;
+    if (!bits.read(1, present)) return truncated;
+    if (present) {
+        std::uint64_t value{};
+        if (!bits.read(3, value)) return truncated;
+        if (bsmod && *bsmod != value) return "conflicting E-AC-3 bsmod in one burst";
+        bsmod = static_cast<unsigned>(value);
+    }
+    if (!first || header.audio_blocks == 6) return {};
+    if (present) {
+        if (!bits.skip(2) || (mode == 2 && !bits.skip(4)) || (mode >= 6 && !bits.skip(2)))
+            return truncated;
+        if (!skip_optional(bits, 8) || (mode == 0 && !skip_optional(bits, 8)) || !bits.skip(1))
+            return truncated;
+    }
+    // IEC 61937-3 §5.3.3 requires convsync (type 0) or blkid (type 2)
+    // at the start of a burst assembled from short syncframes.
+    std::uint64_t sync{};
+    if (!bits.read(1, sync)) return truncated;
+    if (!sync) return "E-AC-3 burst starts without convsync or blkid";
+    return {};
+}
+
+std::string_view access_unit_error(Eac3Error error) {
+    switch (error) {
+    case Eac3Error::truncated_header:
+    case Eac3Error::truncated_frame: return "truncated AC-3 or E-AC-3 syncframe";
+    case Eac3Error::invalid_block_count: return "expected six audio blocks per substream";
+    case Eac3Error::invalid_substream_order: return "invalid E-AC-3 substream order";
+    case Eac3Error::inconsistent_substream_configuration: return "inconsistent E-AC-3 substreams";
+    default: return "invalid AC-3 or E-AC-3 syncframe header";
+    }
+}
+
+} // namespace
+
+Iec61937Result pack_iec61937_ac3(std::span<const std::uint8_t> access_unit) {
+    const auto au = inspect_eac3_access_unit(access_unit);
+    if (au.error != Eac3Error::none)
+        return {access_unit_error(au.error), au.byte_offset};
+    if (au.info.sample_rate_hz < 32000)
+        return {"reduced-rate AC-3 and E-AC-3 are unsupported"};
+    constexpr std::uint16_t enhanced_frames = 6144;
+    if (access_unit.size() > enhanced_frames * 4 - detail::iec61937_overhead)
+        return {"E-AC-3 access unit exceeds burst capacity"};
+
+    // Inspecting an AU establishes all frame boundaries, but allows varying
+    // block counts and a legacy AC-3 primary with dependent E-AC-3 frames.
+    Eac3SyncframeReader reader(access_unit);
+    std::vector<std::uint8_t> normalized;
+    std::optional<unsigned> bsmod;
+    unsigned blocks = 0;
+    while (reader.position() < access_unit.size()) {
+        const auto parsed = reader.next();
+        const auto& header = parsed.frame.header;
+        const auto offset = parsed.byte_offset;
+        auto frame = parsed.frame.bytes;
+        if (header.byte_order == Eac3ByteOrder::word_swapped) {
+            if (normalized.empty()) normalized.assign(access_unit.begin(), access_unit.end());
+            auto words = std::span(normalized).subspan(offset, frame.size());
+            for (std::size_t i = 0; i < words.size(); i += 2)
+                std::swap(words[i], words[i + 1]);
+            frame = words;
+        }
+        if (header.stream_type == Eac3StreamType::ac3_core) {
+            if (au.info.syncframe_count != 1)
+                return {"AC-3 requires one standalone syncframe", header.frame_bytes};
+            const auto pc = static_cast<std::uint16_t>(1 | ((frame[5] & 7) << 8));
+            return {{}, 0, detail::pack_iec61937_be(frame, header.sample_rate_hz, 2, 1536,
+                                                   pc, static_cast<std::uint16_t>(frame.size() * 8))};
+        }
+        if (header.stream_type == Eac3StreamType::dependent || header.substream_id != 0) continue;
+        if (blocks && blocks != header.audio_blocks)
+            return {"varying E-AC-3 syncframe block count", offset};
+        blocks = header.audio_blocks;
+        const auto error = read_primary_bsi(frame, header, offset == 0, bsmod);
+        if (!error.empty()) return {error, offset};
+    }
+    if (!normalized.empty()) access_unit = normalized;
+    const auto pc = static_cast<std::uint16_t>(21 | (bsmod.value_or(0) << 8));
+    return {{}, 0, detail::pack_iec61937_be(access_unit, au.info.sample_rate_hz * 4, 2,
+                                           enhanced_frames, pc, static_cast<std::uint16_t>(access_unit.size()))};
+}
+
+Iec61937Result pack_iec61937_dts_core(std::span<const std::uint8_t> input) {
+    const auto parsed = probe_dts_frame(input, true);
+    if (parsed.status == DtsProbeStatus::error) return {parsed.error};
+    const auto& frame = parsed.frame;
+    if (parsed.status != DtsProbeStatus::frame_ready || frame.kind != DtsFrameKind::core)
+        return {"expected a DTS core frame"};
+    if (parsed.consumed_bytes != input.size())
+        return {"trailing bytes after DTS core frame", parsed.consumed_bytes};
+    if (frame.termination) return {"DTS termination frames are unsupported"};
+
+    // IEC 61937-5 Table 1. The normal core coding window sets the period.
+    std::uint16_t pc{};
+    switch (frame.samples) {
+    case 512: pc = 11; break;
+    case 1024: pc = 12; break;
+    case 2048: pc = 13; break;
+    default: return {"DTS core period is outside IEC 61937 types I, II and III"};
+    }
+    if (frame.core_bytes > frame.samples * 4 - detail::iec61937_overhead)
+        return {"DTS core frame exceeds burst capacity"};
+    std::vector<std::uint8_t> normalized;
+    if (frame.packing != DtsPacking::be16) {
+        normalized.resize(frame.core_bytes);
+        if (!unpack_dts_core(frame, normalized)) return {"invalid DTS core packing"};
+        input = normalized;
+    }
+    return {{}, 0, detail::pack_iec61937_be(input, frame.sample_rate, 2,
+                                           static_cast<std::uint16_t>(frame.samples), pc,
+                                           static_cast<std::uint16_t>(frame.core_bytes * 8))};
+}
+
+} // namespace ooa
