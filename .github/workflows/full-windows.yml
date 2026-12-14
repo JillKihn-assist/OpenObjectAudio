@@ -133,9 +133,11 @@ jobs:
           EOF
 
       - name: Observe long-stream process memory
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: |
           "$RUNNER_TEMP/build/full-release/Release/ooa_stream_lifetime_tests.exe" tests/c_api_room.ec3 8192
+          "$RUNNER_TEMP/build/full-release/Release/ooa_adm_lifetime_tests.exe" 8192
+          "$RUNNER_TEMP/build/full-release/Release/ooa_iamf_lifetime_tests.exe" 8192
 
       # Callback timing of the native renderer's prepared plans, for the record
       # only: shared runners say nothing about a target machine (tests/REALTIME.md).

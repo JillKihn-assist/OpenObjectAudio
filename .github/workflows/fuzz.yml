@@ -9,7 +9,7 @@ name: Parser fuzzing
   workflow_dispatch:
     inputs:
       seconds:
-        description: Fuzzing time per target, in seconds (60 to 3600)
+        description: Fuzzing time per target, in seconds (60 to 900)
         required: true
         default: '300'
 
@@ -34,8 +34,9 @@ jobs:
 
       - name: Check the requested time
         run: |
-          if ! [[ "$SECONDS_PER_TARGET" =~ ^[0-9]+$ ]] || (( SECONDS_PER_TARGET < 60 || SECONDS_PER_TARGET > 3600 )); then
-            echo "seconds must be a whole number from 60 to 3600" >&2
+          # Eight serial targets share 120 minutes. Reserve 60 for the build and corpus processing.
+          if ! [[ "$SECONDS_PER_TARGET" =~ ^[1-9][0-9]{1,2}$ ]] || (( SECONDS_PER_TARGET < 60 || SECONDS_PER_TARGET > 900 )); then
+            echo "seconds must be a whole number from 60 to 900" >&2
             exit 1
           fi
 
@@ -137,10 +138,18 @@ jobs:
           crashes="$RUNNER_TEMP/crashes"
           mkdir -p "$crashes"
           failed=()
+          programs=()
           for program in "$build"/ooa_fuzz_*; do
+            if [[ -f "$program" && -x "$program" && ${program##*/} != ooa_fuzz_seeds ]]; then
+              programs+=("$program")
+            fi
+          done
+          if (( ${#programs[@]} == 0 || ${#programs[@]} * SECONDS_PER_TARGET > 120 * 60 )); then
+            echo "::error::expected a nonempty target list within the 120-minute budget"
+            exit 1
+          fi
+          for program in "${programs[@]}"; do
             target=${program##*/ooa_fuzz_}
-            [ "$target" = seeds ] && continue
-            [ -x "$program" ] || continue
             corpus=~/ooa-fuzz-corpus/$target
             mkdir -p "$corpus"
             inputs=("$build/fuzz-seeds/$target")

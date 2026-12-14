@@ -1146,3 +1146,32 @@ diff --git a/include/bw64/utils.hpp b/include/bw64/utils.hpp
      /// @brief Decode (integer) PCM samples as float from char array
      template <typename T, typename std::enable_if<
                                std::is_floating_point<T>::value, int>::type = 0>
+diff --git a/include/bw64/writer.hpp b/include/bw64/writer.hpp
+--- a/include/bw64/writer.hpp
++++ b/include/bw64/writer.hpp
+@@ -1,6 +1,7 @@
+ /// @file writer.hpp
+ #pragma once
+ #include <algorithm>
++#include <filesystem>
+ #include <fstream>
+ #include <limits>
+ #include <memory>
+@@ -47,14 +48,13 @@
+      * @note For convenience, you might consider using the `writeFile` helper
+      * function.
+      */
+-    Bw64Writer(const char* filename, uint16_t channels, uint32_t sampleRate,
++    Bw64Writer(const std::filesystem::path& filename, uint16_t channels,
++               uint32_t sampleRate,
+                uint16_t bitDepth,
+                std::vector<std::shared_ptr<Chunk>> additionalChunks) {
+       fileStream_.open(filename, std::fstream::out | std::fstream::binary);
+       if (!fileStream_.is_open()) {
+-        std::stringstream errorString;
+-        errorString << "Could not open file: " << filename;
+-        throw std::runtime_error(errorString.str());
++        throw std::runtime_error("Could not open BW64 output file");
+       }
+       writeRiffHeader();
+       // 28 byte ds64 header + 12 byte entry for axml

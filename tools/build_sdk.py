@@ -526,17 +526,26 @@ def source_revision() -> dict:
             "commit_time": int(seconds) if seconds and seconds.isdigit() else None}
 
 
+def installed_mode(path: Path) -> int:
+    """Map an installed file to its archive mode without granting missing execute bits."""
+    bits = path.stat().st_mode & 0o111
+    if bits not in (0, 0o111):
+        raise BuildError(f"inconsistent execute bits on {path}: {bits:03o}")
+    return 0o755 if bits else 0o644
+
+
 def tree_listing(root: Path) -> dict:
-    """Every regular file of a tree with its SHA-256, and every symbolic link with its
-    target, by POSIX path relative to the root."""
-    files, links = {}, {}
+    """Seal file contents, the executable bits used by packaging, and link targets."""
+    files, links, executables = {}, {}, []
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root).as_posix()
         if path.is_symlink():
             links[relative] = os.readlink(path)
         elif path.is_file():
             files[relative] = digest_file(path)
-    return {"files": files, "symlinks": links}
+            if installed_mode(path) == 0o755:
+                executables.append(relative)
+    return {"files": files, "symlinks": links, "executables": sorted(executables)}
 
 
 def platform_summary(machine: dict) -> dict:
@@ -663,7 +672,8 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     (build_dir / TREE_RECORD).write_text(json.dumps(tree_identity, indent=2) + "\n")
     run(["cmake", "--build", str(build_dir), "--config", build_type, "--parallel", str(args.jobs)], log, env=env)
     if not args.skip_tests:
-        run(["ctest", "--test-dir", str(build_dir), "-C", build_type, "--output-on-failure", "-j", str(args.jobs)],
+        run(["ctest", "--test-dir", str(build_dir), "-C", build_type, "--no-tests=error",
+             "--output-on-failure", "-j", str(args.jobs)],
             log, env=env)
     report["tests"] = "skipped" if args.skip_tests else "passed"
 
@@ -699,7 +709,8 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
             libdir = str(directory.parent.parent)
             inherited = env.get(variable)
             test_env[variable] = libdir + os.pathsep + inherited if inherited else libdir
-        run(["ctest", "--test-dir", str(tree), "-C", build_type, "--output-on-failure"], log, env=test_env)
+        run(["ctest", "--test-dir", str(tree), "-C", build_type, "--no-tests=error", "--output-on-failure"],
+            log, env=test_env)
         consumers.append(source)
 
     try:
