@@ -68,13 +68,13 @@ libiamf 与 OOA 渲染模块共用按 libiamf 子模块提交固定的 liboar。
 
 ### 耳机与声场
 
-OAR 双耳目标使用 liboar 内置的 48 kHz 滤波器，接收 32–16384 样本的块，每块更新一次位置，并按滤波配置声明尾部。三套内置响应以名称列出，附来源提交、映射与摘要，测量来源数据集尚未公开。通用场景（含 ADM）先由 libear 渲染到 liboar 双耳渲染器的 9.1.6 虚拟扬声器，再经同一滤波器得到双耳输出，见[渲染说明](rendering.md#双耳输出)。BEAR 是 ADM 双耳路径的候选，需按具体资产核对 HRTF/BRIR 数据、使用条件与渲染行为。[OAR 双耳数据](formats/iamf-oar.md#双耳数据) · [BEAR](https://github.com/ebu/bear/tree/6127e897b941211051c2ad135ee09b00be2e6ae0) · [EBU Tech 3396](https://tech.ebu.ch/publications/tech3396)
+JOC 的原生 7.1.4 输出可按角色送入双耳虚拟扬声器。OAR 双耳目标使用 liboar 内置的 48 kHz 滤波器，接收 32–16384 样本的块，每块更新一次位置，并按滤波配置声明尾部。三套内置响应以名称列出，附来源提交、映射与摘要，测量来源数据集尚未公开。通用场景（含 ADM）先由 libear 渲染到 liboar 双耳渲染器的 9.1.6 虚拟扬声器，再经同一滤波器得到双耳输出，见[渲染说明](rendering.md#双耳输出)。BEAR 是 ADM 双耳路径的候选，需按具体资产核对 HRTF/BRIR 数据、使用条件与渲染行为。[OAR 双耳数据](formats/iamf-oar.md#双耳数据) · [BEAR](https://github.com/ebu/bear/tree/6127e897b941211051c2ad135ee09b00be2e6ae0) · [EBU Tech 3396](https://tech.ebu.ch/publications/tech3396)
 
 IAMF 场景元素的系数 PCM 带有 ACN 身份，可直接交由 OAR 渲染，也绑定为通用 `SceneFrame` 的 HOA 元素：每路保留阶、度与源 PCM，记下归一化（IAMF 为 SN3D），C 与 Python 接口按同样的字段读出与创建。通用场景渲染器按 BS.2127 的 AllRAD 设计解码 HOA；OOA 的 libear 构建裁去了 libear 的 HOA 组件及其来源条款未写明的球面设计数据，解码所需的求积点由代码计算。[IAMF 场景模型](formats/iamf-oar.md#场景模型的缺口与消费者)
 
 ### 其他载体
 
-TrueHD 已有 `truehdd` 的原生信号及 OAMD 候选入口。MPEG-H 的公开 `mpeghdec` 接口目前以目标 PCM 和交互信息为主。DTS:X 已有社区 `dca` 与 SpatialAudioBridge 的特定无损 presentation 路径。三者都需要分别核对来源身份、码流工具、时间和参考输出；源代码存在与可声明支持之间保留清晰的验收阶段。[truehdd](https://github.com/truehdd/truehdd/blob/0.6.3/truehd/README.md) · [mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec/tree/r4.0.1) · [dca](https://github.com/harletty/harletty-bridge/tree/a717bae441b116485f0254603dc20a6ede65d8c6/dca) · [SpatialAudioBridge 验证](https://github.com/kristofferR/SpatialAudioBridge/blob/2.0.1/docs/validation.md)
+[TrueHD 接入评估](formats/truehd.md)记录了第四呈现选择的回退、纯床识别和 OAMD 绑定边界。MPEG-H 的公开 `mpeghdec` 接口目前以目标 PCM 和交互信息为主。DTS:X 已有社区 `dca` 与 SpatialAudioBridge 的特定无损 presentation 路径。三者都需要分别核对来源身份、码流工具、时间和参考输出；源代码存在与可声明支持之间保留清晰的验收阶段。[mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec/tree/r4.0.1) · [dca](https://github.com/harletty/harletty-bridge/tree/a717bae441b116485f0254603dc20a6ede65d8c6/dca) · [SpatialAudioBridge 验证](https://github.com/kristofferR/SpatialAudioBridge/blob/2.0.1/docs/validation.md)
 
 ## 统一验收方法
 
