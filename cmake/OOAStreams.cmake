@@ -8,9 +8,21 @@ endfunction()
 
 ooa_stream_module(dts src/dts/probe.cpp src/dts/hd.cpp src/dts/access_unit.cpp
     src/dts/uhd.cpp src/dts/height.cpp)
+ooa_stream_module(ac4 src/ac4/probe.cpp)
+ooa_stream_module(mhas src/mpegh/mhas.cpp)
 ooa_stream_module(transport src/transport/iec61937.cpp src/transport/truehd_mat.cpp
     src/transport/dts_hd_burst.cpp)
 target_link_libraries(ooa_transport PRIVATE ooa_dts)
+
+add_executable(ooa_streams tools/ooa_streams.cpp)
+target_link_libraries(ooa_streams PRIVATE ooa_transport_host ooa_ac4 ooa_mhas)
+set_target_properties(ooa_streams PROPERTIES CXX_EXTENSIONS OFF)
+# Static linkers resolve libavformat against libavcodec and libavutil
+# from left to right. Introduce the file stack before the codec-only path.
+if(TARGET ooa_container_io)
+    target_link_libraries(ooa_streams PRIVATE ooa_container_io)
+    target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_CODED_TRACK)
+endif()
 
 # Reuse the exact backend already selected for E-AC-3 and IAMF/AAC.
 # Prefixes predating DCA still support inspection and transport.
@@ -20,6 +32,12 @@ if(TARGET ooa_ffmpeg_dependencies)
         ooa_stream_module(dts_decoder src/dts/decoder.cpp)
         target_link_libraries(ooa_dts_decoder PRIVATE ooa_dts ooa_ffmpeg_dependencies)
     endif()
+endif()
+if(TARGET ooa_dts_decoder)
+    target_link_libraries(ooa_streams PRIVATE ooa_dts_decoder)
+    target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_DCA)
+else()
+    target_link_libraries(ooa_streams PRIVATE ooa_dts)
 endif()
 
 if(APPLE)
@@ -54,6 +72,26 @@ install(EXPORT OOATransportTargets NAMESPACE OOA:: FILE OOATransportConfig.cmake
 install(FILES LICENSE docs/TRANSPORT_API.md DESTINATION "${CMAKE_INSTALL_DATADIR}/OOATransport"
     COMPONENT transport EXCLUDE_FROM_ALL)
 
+# Optional local tools carry the transport runtime. Installing the C SDK
+# alone remains independent of the file and decoding backends.
+ooa_tool_rpath(ooa_streams)
+set(ooa_stream_tools ooa_streams ooa_transport_host)
+if(TARGET ooa_hdmi)
+    list(APPEND ooa_stream_tools ooa_hdmi)
+endif()
+install(TARGETS ${ooa_stream_tools} COMPONENT stream-tools EXCLUDE_FROM_ALL)
+set(ooa_stream_docs "${CMAKE_INSTALL_DATADIR}/OOAStreams")
+install(FILES LICENSE docs/TRANSPORT_API.md DESTINATION "${ooa_stream_docs}"
+    COMPONENT stream-tools EXCLUDE_FROM_ALL)
+install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/ac4.md docs/formats/mpegh.md
+    DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
+if(TARGET ooa_container_io OR TARGET ooa_dts_decoder)
+    file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json"
+        CONTENT "${ooa_ffmpeg_file_identity}\n")
+    install(FILES "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json" "${OOA_FFMPEG_PREFIX}/COPYING.LGPLv2.1"
+        DESTINATION "${ooa_stream_docs}/ffmpeg" COMPONENT stream-tools EXCLUDE_FROM_ALL)
+endif()
+
 if(BUILD_TESTING)
     function(ooa_stream_test name target)
         add_executable(ooa_${name}_tests tests/${name}_tests.cpp)
@@ -64,12 +102,16 @@ if(BUILD_TESTING)
     foreach(suite IN ITEMS dts_probe dts_hd dts_uhd dts_access_unit dts_height)
         ooa_stream_test(${suite} ooa_dts)
     endforeach()
+    ooa_stream_test(ac4_probe ooa_ac4)
+    ooa_stream_test(mhas_probe ooa_mhas)
     foreach(suite IN ITEMS iec61937 truehd_mat dts_hd_burst)
         ooa_stream_test(${suite} ooa_transport)
     endforeach()
     ooa_stream_test(hdmi_formats ooa)
     if(TARGET ooa_dts_decoder)
         ooa_stream_test(dts_decoder ooa_dts_decoder)
+        add_test(NAME ooa.dts_express COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/dts_express.py" $<TARGET_FILE:ooa_streams>)
         ooa_stream_test(codec_workers ooa_dts_decoder)
         target_link_libraries(ooa_codec_workers_tests PRIVATE ooa_eac3_backend)
     endif()
@@ -83,4 +125,6 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME ooa.transport_host COMMAND ooa_transport_host_tests
         "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3" "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
+    add_test(NAME ooa.streams_cli COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/streams_cli.py" $<TARGET_FILE:ooa_streams>)
 endif()

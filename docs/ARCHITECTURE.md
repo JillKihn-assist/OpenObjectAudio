@@ -62,6 +62,9 @@ flowchart TD
 | `geometry` | 物理坐标、扬声器身份、布局验证、纯排列 | `core` | 不可变布局 |
 | `formats/eac3` | 同步帧、AU 分组、BSI、EMDF、OAMD/JOC payload 定界 | `core` | framing 缓冲、原生语法状态 |
 | `codecs/eac3` | 基础 E-AC-3 PCM、原始声道顺序、codec 延迟与增益状态 | `core`、选定 codec 后端 | codec 历史和输出队列 |
+| DTS 分帧和固定高度 | Core、ExSS、XLL、DTS-UHD 分帧，附加四路高度采样 | 核心位读取器和格式字段 | 帧边界、预测历史、声道组 |
+| DTS 声道解码 | 解码兼容床，按声道身份和样本时钟还原固定 7.1.4 | DTS 分帧与高度、几何、与 E-AC-3 共用的编解码后端 | 解码历史、呈现选择、PCM |
+| IEC 61937 封装 | 完整 AU 到载波周期 | 帧解析器、TrueHD 时钟 | 载波格式和待排空 MAT 周期 |
 | `codecs/joc` | QMF、重构参数和对象信号合成 | `core`、基础 PCM 与定界后的 JOC 数据 | 滤波、插值和重构历史 |
 | `adapters/joc_scene` | OAMD 到场景的身份绑定、时序、presentation 与语义记录 | `scene`、原生元数据 | 活跃对象、更新状态、绑定证据 |
 | `adm`、可选 BW64 I/O | 源文档、节目选择、pack 分配、轨道身份与精确时间；按块交付 PCM | `scene`、libadm、libbw64、Expat | 可定位输入、共享定义与谱系、不可变时间线、逻辑读取位置 |
@@ -71,6 +74,10 @@ flowchart TD
 | 宿主 transport | 线程、预解码队列、取消、时钟、seek、设备和效果链 | 公共 API | 播放生命周期 |
 
 表中的目录是目标职责映射，迁移可随功能实现分批完成。启用 ADM 的 `libooa` 与实验性 C++ 套件的 `libooa_adm` 共享读取器实现，各自链接固定依赖并独立安装。C 接口借用宿主的同步 `read_at` 数据源，向宿主交付独立持有的帧和元数据。C++ 套件接收独占流或打开文件，公共头使用第一方和标准库类型。
+
+`OOA_FFMPEG_PREFIX` 选择唯一的产品 FFmpeg 版本和构建。E-AC-3、DTS、IAMF 的 AAC 以及文件解封装按需链接相同的归档。IAMF 的 Opus/AAC 对照测试使用单独的测试配置。固定高度的解码与逆折叠由 OOA 实现，扬声器身份随 PCM 交付。原始 DTS 帧和 XLL 声道组可独立验证。
+
+`ooa_transport_host` 通过独立的[传输 ABI](TRANSPORT_API.md)交付压缩载波，输入为已划分的访问单元。它与 `libooa` 各自持有句柄，调用方选择解码或原码封装。macOS 的 `ooa_hdmi` 进程只读设备属性，设备框架留在该可执行目标。
 
 ### 3.1 JOC 的首条处理路径
 

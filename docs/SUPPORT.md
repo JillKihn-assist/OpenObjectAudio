@@ -25,6 +25,18 @@
 
 对应实现与行为验证：[载体](formats/eac3-joc.md)、[绑定](formats/joc-scene-binding.md)、[子流测试](../tests/ffmpeg_dependent_tests.cpp)、[解码会话测试](../tests/decoder_session_tests.cpp)、[JOC 信号测试](../tests/joc_signal_decoder_tests.cpp)。
 
+## 独立码流模块
+
+`OOA_BUILD_STREAMS` 默认启用。下列能力由构建树工具或独立的传输库提供，`libooa` 1.7 的能力位只覆盖其自身入口。
+
+| 输入 | 可用接口与证据 | 边界 |
+| --- | --- | --- |
+| [DTS Core 与 DTS-HD](formats/dts.md) | 分帧、ExSS、XLL 导航。固定 FFmpeg 9.0.2 前缀启用 DCA 后，验证 Core、ES、96/24、HRA、MA、Express 的声道 PCM。文件配置可选取 MKV、MP4、MOV 编码流 | 有损分支与独立 WAV 的 LFE 和环绕差异见格式说明。IMAX 待独立验证。编码流模式保留所有编码样本 |
+| [DTS:X 固定高度](formats/dts.md#固定-714-的数值规则) | 特定 48 kHz、24 位、每 AU 512 样本的 7.1.4 呈现。独立解码四路高度、移除兼容床中的折叠信号。可显式选择 7.1 | 合成母带逐样本对照。冷启动残差需要预卷。通用对象定位、动态轨迹与商业发行覆盖待验 |
+| [DTS-UHD](formats/dts-uhd.md)、[AC-4](formats/ac4.md)、[MPEG-H](formats/mpegh.md) | 分别检查带 ACE 的单呈现帧目录、公共 TOC 前缀、MHAS 包头与载荷边界 | 未提供这三条路径的音频解码与对象重构 |
+| [IEC 61937](TRANSPORT_API.md) | C ABI 1.0，AC-3、E-AC-3/JOC、DTS Core、DTS-HD、TrueHD MAT 离线封装与排空 | 原始编码内容随载波保留。实时 MAT 2.0 编码与 HDMI 硬件直通待验 |
+| macOS HDMI / DisplayPort | `ooa_hdmi` 只读检查输出流及可选物理格式 | 候选描述符用于诊断，无法证明接收端已经解码 |
+
 ## IAMF 与 OAR
 
 IAMF v2.0.0 与 OAR v1.0.0 已完成[格式范围与依赖评估](formats/iamf-oar.md)：渲染前元素信号取自 libiamf 2.0.1 的 presentation 接点，liboar（`a7a5cc8`，含双耳渲染器）与解码 LPCM、Opus（固定的 libopus 1.5.2）、FLAC（固定的 libFLAC 1.5.0）和 AAC-LC（SDK 固定的 FFmpeg 9.0.2 中 FFmpeg 自己的 AAC 解码器，不用 fdk-aac）的 libiamf 有离线固定配方，可由 `tools/build_sdk.py` 构建。实验性 C++ 组件 `ooa_iamf_adapter` 读取原始 IAMF OBU 序列与 MP4 中 IAMF 轨（普通与分片，`stsz` 或 `stz2` 样本大小，多个样本项时每段样本在其样本项的描述符之后读取，`read_iamf_mp4`）里的 LPCM（16、32、44.1、48、96 kHz）、Opus、FLAC（8–192 kHz 的常用采样率）与含 FFmpeg 的配置中的 AAC-LC（7.35–96 kHz），时间与参数按元素采样率计（[采样率](formats/iamf-oar.md#采样率)）：FLAC 无损，解码逐样本等于源信号（[FLAC](formats/iamf-oar.md#flac)）；Opus 的 pre-skip 与末尾裁剪逐样本等于 libopus 解码同一数据后去掉相同样本，按 `audio_roll_distance` 预滚动的随机 seek 等于 libopus 从同一帧开始解码，与 FFmpeg 自身的 Opus 解码器对照通过 Opus 一致性测试的 `opus_compare` 判据（[Opus](formats/iamf-oar.md#opus)）；AAC-LC 的编码器延迟由起始裁剪去掉，输出与源信号在零偏移处对齐，未使用 PNS 时预滚动一帧的 seek 自目标帧起与从头解码相同（[AAC](formats/iamf-oar.md#aac)）；交付所选 mix presentation 各元素的渲染前 PCM、元素与信号身份、按子块精确时间的位置与增益参数，并把对象（极坐标与笛卡尔，含大圆弧运动、贝塞尔路径与 dB 增益曲线）与布局代码 0–8 的单层声道元素（mono 至 7.1.4、3.1.2 的具名声道床，含增益）绑定为场景帧，见[适配器](formats/iamf-oar.md#适配器)。实验性 `ooa_oar_renderer` 把这些帧经 liboar 渲染到 stereo、5.1、7.1、5.1.4、7.1.4、9.1.6（2、6、8、10、12、16 路）与双耳，声明延迟与尾部；增益与笛卡尔位置的贝塞尔动画按 IAMF 7.5.3 节求值，跨帧子块在帧内裁切后保持同一曲线；扬声器目标逐样本更新位置，双耳目标只接受 48 kHz、32–16384 样本的块，且每块更新一次位置，见 [OAR 渲染器](formats/iamf-oar.md#oar-渲染器)。可伸缩多层声道元素按回放布局交付所选的层，不设时交付最高层，demixing、output gain 与 recon gain 按规范应用（[可伸缩声道元素](formats/iamf-oar.md#可伸缩声道元素)）。两者打包为可迁移的 `OpenObjectAudioIamf` C++ SDK。完整配置的 CLI 读取原始 IAMF 文件与 MP4 中的 IAMF 轨：列出 mix presentation、元素与编码，按 `--presentation ID` 选择并渲染到上述扬声器布局或双耳，见[宿主接口](HOST_API.md#iamf-原始文件)。libiamf 一致性素材 `test_000409`、`test_000818` 经安装后的 CLI 渲染，与 iamf-tools 的参考渲染相差不超过两个 16 位量化步长；六份 Opus 素材与九项 AAC-LC 渲染（含普通与分片 MP4、可伸缩 5.1 与 Ambisonics 元素）按 libiamf 对有损编码的判据（平均声道 PSNR 高于 30 dB）通过。场景元素绑定为场景模型的 HOA 元素（各路的阶、度与 SN3D 归一化），通用场景渲染器按 BS.2127 的 AllRAD 设计把 HOA 解码到扬声器（求积点由代码计算，与 Python EAR 自带设计相差不超过 3.5×10⁻⁴，见[渲染](rendering.md#hoa)）；其他容器（Matroska 等）尚未提供。C ABI 1.3 的可选 IAMF/OAR 接口接收原始描述符与时间单元，通过同一 `libooa` 导出原生元素、参数、渲染结果与双耳尾部。C ABI 1.5 另提供解码前的描述符目录（编码、元素、sub-mix、布局、标签与各 presentation 能否解码）和 MP4 中 IAMF 轨的样本表、描述符与预滚动定位，宿主据此把样本送入同一读取器，普通与分片 MP4 均适用。详见[宿主调用约定](HOST_API.md#iamfoar-的-c-接口)。

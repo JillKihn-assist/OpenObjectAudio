@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ooa/ac4_probe.hpp>
+#include <ooa/dts_access_unit.hpp>
+#include <ooa/dts_uhd_probe.hpp>
+#include <ooa/eac3_access_unit.hpp>
+#include <ooa/mhas_probe.hpp>
+#include <ooa/transport.h>
+#ifdef OOA_HAVE_DCA
+#include <ooa/dts_decoder.hpp>
+#endif
+
+#ifdef OOA_HAVE_CODED_TRACK
+#include "../src/cli/media.hpp"
+#include <charconv>
+#endif
+
+#include <algorithm>
+#include <bit>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace ooa;
+using Bytes = std::span<const std::uint8_t>;
+
+[[noreturn]] void fail(std::uint64_t offset, std::string_view reason) {
+    throw std::runtime_error("byte " + std::to_string(offset) + ": " + std::string(reason));
+}
+
+#ifdef OOA_HAVE_CODED_TRACK
+cli::PacketCodec track_codec(std::string_view name) {
+    using Params = const AVCodecParameters&;
+    if (name == "dts" || name == "dts-hd" || name == "dts-bed")
+        return {"DTS", [](Params p) { return p.codec_id == AV_CODEC_ID_DTS; }, nullptr, true};
+    if (name == "truehd")
+        return {"TrueHD", [](Params p) { return p.codec_id == AV_CODEC_ID_TRUEHD; }, nullptr, true};
+    if (name == "ac3")
+        return {"AC-3", [](Params p) { return p.codec_id == AV_CODEC_ID_AC3; }, nullptr, true};
+    if (name == "eac3")
+        return {"E-AC-3", [](Params p) { return p.codec_id == AV_CODEC_ID_EAC3; }, nullptr, true};
+    throw std::runtime_error("expected a DTS, TrueHD, AC-3 or E-AC-3 track");
+}
+#endif
+
+// Preserve lookahead across elementary units, reading one chunk or demuxed
+// packet at a time. Offsets always refer to the selected elementary stream.
+class Input {
+    std::ifstream file_;
+#ifdef OOA_HAVE_CODED_TRACK
+    std::optional<cli::InputFile> track_;
+    cli::Packet packet_;
+#endif
+    bool end_{};
+    std::vector<std::uint8_t> buffer_;
+    std::size_t first_{};
+
+public:
+    std::uint64_t offset{};
+
+    Input(const char* path, [[maybe_unused]] std::string_view format,
+          [[maybe_unused]] std::optional<unsigned> stream) {
+#ifdef OOA_HAVE_CODED_TRACK
+        if (stream) {
+            // Keep the original sample sequence, including MP4 pre-roll. A
+            // coded stream has no presentation timeline or playback cuts.
+            track_.emplace(path, stream, track_codec(format));
+            if (!track_->matroska() && !track_->mov())
+                throw std::runtime_error("expected a Matroska, MP4 or MOV track");
+            track_->discard_other_streams();
+            packet_ = cli::make_packet();
+            return;
+        }
+#endif
+        file_.open(path, std::ios::binary);
+        if (!file_) throw std::runtime_error("cannot open input");
+    }
+    bool eof() const { return end_; }
+    Bytes view() const { return Bytes(buffer_).subspan(first_); }
+    void advance(std::size_t count) {
+        offset += count;
+        first_ += count;
+    }
+    void read() {
+        buffer_.erase(buffer_.begin(), buffer_.begin() + first_);
+        first_ = 0;
+#ifdef OOA_HAVE_CODED_TRACK
+        if (track_) {
+            end_ = !track_->read_demuxed(packet_.get());
+            if (!end_) buffer_.insert(buffer_.end(), packet_->data, packet_->data + packet_->size);
+            return;
+        }
+#endif
+        const auto n = buffer_.size();
+        constexpr std::size_t chunk = 32768;
+        buffer_.resize(n + chunk);
+        file_.read(reinterpret_cast<char*>(buffer_.data() + n), chunk);
+        end_ = file_.eof();
+        if (file_.bad() || (file_.fail() && !eof())) fail(offset + n, "read failed");
+        buffer_.resize(n + static_cast<std::size_t>(file_.gcount()));
+    }
+    Bytes peek(std::size_t count) {
+        while (view().size() < count && !eof()) read();
+        return view();
+    }
+    bool next() {
+        if (!peek(1).empty()) return true;
+        if (!offset) fail(0, "empty input");
+        return false;
+    }
+
+    // Called at a nonempty unit boundary. Incomplete units at EOF fail in the probe.
+    template<class Probe>
+    auto parse(Probe probe) {
+        for (;;) {
+            auto result = probe(view(), eof());
+            if (!result.error.empty()) {
+                std::size_t position = 0;
+                if constexpr (requires { result.byte_offset; }) position = result.byte_offset;
+                fail(offset + position, result.error);
+            }
+            if (result.consumed_bytes) return result;
+            read();
+        }
+    }
+};
+
+void write_bytes(std::FILE* output, const void* data, std::size_t size) {
+    if (std::fwrite(data, 1, size, output) != size) throw std::runtime_error("write failed");
+}
+
+void print_dts(const DtsAccessUnitResult& au) {
+    if (au.has_core()) {
+        constexpr const char* packings[]{"be16", "le16", "be14", "le14"};
+        const auto& core = au.core;
+        std::cout << R"(,"core_bytes":)" << core.frame_bytes
+                  << R"(,"packing":")" << packings[static_cast<unsigned>(core.packing)]
+                  << R"(","core_rate_hz":)" << core.sample_rate << R"(,"core_samples":)" << core.samples
+                  << R"(,"audio_mode":)" << core.audio_mode << R"(,"lfe":)" << core.lfe;
+        if (core.extension_present) std::cout << R"(,"core_extension_id":)" << core.extension_id;
+    }
+    if (!au.has_hd()) return;
+    const auto& hd = au.hd;
+    std::cout << R"(,"exss_bytes":)" << hd.byte_count << R"(,"assets":[)";
+    for (unsigned i = 0; i < hd.asset_count; ++i) {
+        const auto& asset = hd.assets[i];
+        if (i) std::cout << ',';
+        std::cout << R"({"index":)" << asset.index << R"(,"component_mask":)" << asset.component_mask;
+        if (hd.static_fields) {
+            std::cout << R"(,"sample_rate":)" << asset.sample_rate << R"(,"channels":)" << asset.channels
+                      << R"(,"pcm_bits":)" << asset.pcm_bits;
+        }
+        const auto& xll = asset.xll;
+        if (xll.navi_bytes) {
+            std::cout << R"(,"xll_tail_bytes":)" << xll.tail_bytes;
+            if (xll.aligned_tail_bytes >= 4)
+                std::cout << R"(,"xll_tail_word":)" << xll.aligned_tail_word;
+        }
+        std::cout << '}';
+    }
+    std::cout << ']';
+}
+
+void inspect(Input& input, std::string_view format) {
+    DtsUhdProbe uhd;
+    while (input.next()) {
+        std::size_t bytes{};
+        if (format == "dts") {
+            const auto au = input.parse(inspect_dts_access_unit);
+            bytes = au.consumed_bytes;
+            std::cout << R"({"offset":)" << input.offset;
+            print_dts(au);
+        } else if (format == "dts-uhd") {
+            const auto frame = input.parse([&](Bytes b, bool end) { return uhd.probe_frame(b, end); }).frame;
+            bytes = frame.frame_bytes;
+            std::cout << R"({"offset":)" << input.offset << R"(,"sync":)" << frame.sync_frame
+                      << R"(,"sample_rate":)" << frame.sample_rate << R"(,"samples":)" << frame.samples
+                      << R"(,"ftoc_bytes":)" << frame.ftoc_bytes << R"(,"metadata_bytes":)" << frame.metadata_bytes
+                      << R"(,"audio_bytes":)" << frame.audio_bytes;
+        } else if (format == "ac4") {
+            const auto frame = input.parse(probe_ac4_frame).frame;
+            bytes = frame.byte_count;
+            std::cout << R"({"offset":)" << input.offset << R"(,"version":)" << frame.bitstream_version
+                      << R"(,"sequence":)" << frame.sequence_counter << R"(,"sample_rate":)" << frame.sample_rate
+                      << R"(,"rate_num":)" << frame.frame_rate_num << R"(,"rate_den":)" << frame.frame_rate_den
+                      << R"(,"presentations":)" << frame.presentations << R"(,"crc":)" << frame.crc_present;
+        } else if (format == "mhas") {
+            const auto packet = input.parse(probe_mhas_packet).packet;
+            bytes = packet.header_bytes + packet.payload.size();
+            std::cout << R"({"offset":)" << input.offset << R"(,"type":)" << packet.type
+                      << R"(,"label":)" << packet.label << R"(,"header_bytes":)" << packet.header_bytes;
+        } else throw std::runtime_error("unknown inspection format");
+        std::cout << R"(,"bytes":)" << bytes << "}\n";
+        input.advance(bytes);
+    }
+}
+
+// A six-block primary may still be followed by dependent or secondary frames.
+std::size_t ac3_unit(Input& input, bool enhanced) {
+    unsigned blocks{};
+    std::size_t size{};
+    for (;;) {
+        const auto next = input.peek(size + 8).subspan(size);
+        if (next.empty()) return size;
+        const auto result = parse_eac3_syncframe_header(next);
+        if (result.error != Eac3Error::none) fail(input.offset + size, "invalid AC-3 or E-AC-3 header");
+        const auto& h = result.header;
+        if ((h.stream_type == Eac3StreamType::ac3_core) == enhanced)
+            fail(input.offset + size, "unexpected AC-3 or E-AC-3 format");
+        if (h.stream_type != Eac3StreamType::dependent && h.substream_id == 0) {
+            if (blocks == 6) return size;
+            blocks += h.audio_blocks;
+            if (blocks > 6) fail(input.offset + size, "inconsistent E-AC-3 blocks");
+        }
+        size += h.frame_bytes;
+        if (size > 24576) fail(input.offset, "E-AC-3 payload exceeds one carrier period");
+        if (input.peek(size).size() < size) fail(input.offset + size - h.frame_bytes, "truncated syncframe");
+        if (!enhanced) return size;
+    }
+}
+
+void pack(Input& input, std::FILE* output, std::string_view format, std::ostream& summary) {
+    std::uint32_t type{};
+    if (format == "ac3" || format == "eac3") type = OOA_TRANSPORT_AC3;
+    else if (format == "dts") type = OOA_TRANSPORT_DTS_CORE;
+    else if (format == "dts-hd") type = OOA_TRANSPORT_DTS_HD;
+    else if (format == "truehd") type = OOA_TRANSPORT_TRUEHD_MAT;
+    else throw std::runtime_error("unknown transport format");
+
+    ooa_transport_api_v1 api{};
+    ooa_transport* handle{};
+    if (ooa_transport_get_api(1, 0, sizeof(api), &api) != OOA_TRANSPORT_OK ||
+        api.create(type, &handle) != OOA_TRANSPORT_OK)
+        throw std::runtime_error("could not open the transport worker");
+    const std::unique_ptr<ooa_transport, decltype(api.destroy)> owner(handle, api.destroy);
+    std::uint64_t units{}, bursts{}, total{};
+    std::uint32_t rate{};
+    std::uint16_t channels{};
+    ooa_transport_result result{};
+    auto emit = [&](ooa_transport_status status) {
+        if (status == OOA_TRANSPORT_REJECTED) fail(result.error_offset, result.error);
+        if (status != OOA_TRANSPORT_OK) fail(input.offset, "transport worker failed");
+        for (unsigned i = 0; i < result.burst_count; ++i) {
+            const auto& burst = result.bursts[i];
+            rate = burst.carrier_rate_hz;
+            channels = burst.carrier_channels;
+            write_bytes(output, burst.bytes, burst.byte_count);
+            total += burst.byte_count;
+            ++bursts;
+        }
+    };
+    while (input.next()) {
+        std::size_t size{};
+        if (type == OOA_TRANSPORT_TRUEHD_MAT) {
+            const auto header = input.peek(2);
+            if (header.size() < 2) fail(input.offset, "truncated TrueHD length");
+            size = 2u * ((header[0] & 15u) * 256u + header[1]);
+            if (size < 8 || input.peek(size).size() < size) fail(input.offset, "invalid TrueHD length");
+        } else if (type == OOA_TRANSPORT_AC3) {
+            size = ac3_unit(input, format == "eac3");
+        } else {
+            size = input.parse(inspect_dts_access_unit).consumed_bytes;
+        }
+        emit(api.push(handle, input.view().data(), static_cast<std::uint32_t>(size), &result));
+        input.advance(size);
+        ++units;
+    }
+    emit(api.finish(handle, &result));
+    summary << R"({"format":")" << format << R"(","access_units":)" << units << R"(,"bursts":)" << bursts
+              << R"(,"carrier_rate_hz":)" << rate << R"(,"carrier_channels":)" << channels
+              << R"(,"bytes":)" << total << "}\n";
+}
+
+#ifdef OOA_HAVE_DCA
+const char* role_name(SpeakerRole role) {
+    using enum SpeakerRole;
+    switch (role) {
+    case front_left: return "FL";
+    case front_right: return "FR";
+    case centre: return "FC";
+    case lfe: return "LFE";
+    case surround_left: return "Ls";
+    case surround_right: return "Rs";
+    case side_left: return "Lss";
+    case side_right: return "Rss";
+    case rear_left: return "Lsr";
+    case rear_right: return "Rsr";
+    case back_centre: return "BC";
+    case front_left_of_centre: return "FLC";
+    case front_right_of_centre: return "FRC";
+    case top_front_left: return "TFL";
+    case top_front_right: return "TFR";
+    case top_front_centre: return "TFC";
+    case top_centre: return "TC";
+    case top_rear_left: return "TBL";
+    case top_rear_right: return "TBR";
+    default: throw std::runtime_error("unknown output speaker");
+    }
+}
+
+void decode(Input& input, std::FILE* output, bool bed, std::ostream& summary) {
+    DtsDecoder decoder(bed ? DtsPresentation::compatibility_bed : DtsPresentation::automatic);
+    DtsPcmProfile profile{};
+    std::vector<SpeakerRole> roles;
+    unsigned rate{};
+    std::uint64_t frames{}, units{}, fallbacks{}, heights{};
+    while (input.next()) {
+        const auto size = input.parse(inspect_dts_access_unit).consumed_bytes;
+        auto block = decoder.decode(input.view().first(size));
+        if (!block) fail(input.offset, block.error);
+        if (!units) {
+            rate = block.sample_rate;
+            roles = block.speakers;
+            profile = block.profile;
+        } else if (rate != block.sample_rate || roles != block.speakers) {
+            fail(input.offset, "PCM format changed");
+        } else if (profile != block.profile) profile = DtsPcmProfile::unknown;
+        if (block.standard_heights) ++heights;
+        if (block.compatibility_fallback) ++fallbacks;
+        static_assert(sizeof(float) == 4);
+        if constexpr (std::endian::native == std::endian::big) {
+            auto data = std::as_writable_bytes(std::span(block.pcm));
+            for (std::size_t i = 0; i < data.size(); i += 4)
+                std::reverse(data.begin() + i, data.begin() + i + 4);
+        }
+        write_bytes(output, block.pcm.data(), block.pcm.size() * sizeof(float));
+        frames += block.frames;
+        ++units;
+        input.advance(size);
+    }
+    constexpr const char* names[]{"mixed", "core", "es", "96_24", "hd_hra", "hd_ma",
+                                  "hd_ma_x", "hd_ma_x_imax", "express"};
+    summary << R"({"format":"f32le","backend_profile":")" << names[static_cast<unsigned>(profile)]
+              << R"(","access_units":)" << units << R"(,"fallback_units":)" << fallbacks
+              << R"(,"height_units":)" << heights
+              << R"(,"sample_rate":)" << rate << R"(,"frames":)" << frames
+              << R"(,"channels":)" << roles.size() << R"(,"speakers":[)";
+    for (std::size_t i = 0; i < roles.size(); ++i)
+        summary << (i ? ",\"" : "\"") << role_name(roles[i]) << '"';
+    summary << "]}\n";
+}
+#endif
+
+constexpr const char* usage =
+    "ooa_streams inspect dts|dts-uhd|ac4|mhas INPUT\n"
+    "ooa_streams pack ac3|eac3|dts|dts-hd|truehd INPUT NEW.iec\n"
+#ifdef OOA_HAVE_DCA
+    "ooa_streams decode dts|dts-bed INPUT NEW.f32le\n"
+#endif
+#ifdef OOA_HAVE_CODED_TRACK
+    "Append --coded-stream N for the original DTS, AC-3, E-AC-3 or TrueHD bytes of MKV/MP4/MOV track N.\n"
+    "Uses coded order, including samples outside presentation edits.\n"
+#endif
+    "IEC bursts contain compressed data, never play them as PCM.\n";
+} // namespace
+
+int main(int argc, char** argv) {
+    std::cout << std::boolalpha;
+    if (argc == 2 && std::string_view(argv[1]) == "--help") {
+        std::cout << usage;
+        return 0;
+    }
+    const std::string_view action = argc > 1 ? argv[1] : "";
+    const std::string_view format = argc > 2 ? argv[2] : "";
+    std::optional<unsigned> stream;
+#ifdef OOA_HAVE_CODED_TRACK
+    if (argc >= 6 && std::string_view(argv[argc - 2]) == "--coded-stream") {
+        const std::string_view number = argv[argc - 1];
+        unsigned index{};
+        const auto last = number.data() + number.size();
+        const auto parsed = std::from_chars(number.data(), last, index);
+        if (parsed.ec != std::errc{} || parsed.ptr != last) {
+            std::cerr << "expected a zero-based stream index\n";
+            return 2;
+        }
+        stream = index;
+        argc -= 2;
+    }
+#endif
+    const bool packing = action == "pack" && argc == 5;
+    bool decoding = false;
+#ifdef OOA_HAVE_DCA
+    decoding = action == "decode" && (format == "dts" || format == "dts-bed") && argc == 5;
+#endif
+    std::FILE* output{};
+    try {
+        if (action == "inspect" && argc == 4) {
+            Input input(argv[3], format, stream);
+            inspect(input, format);
+        } else if (packing || decoding) {
+            Input input(argv[3], format, stream);
+            output = std::fopen(argv[4], "wbx");
+            if (!output) throw std::runtime_error("expected a new writable output file");
+            std::ostringstream summary;
+            if (packing) pack(input, output, format, summary);
+#ifdef OOA_HAVE_DCA
+            else decode(input, output, format == "dts-bed", summary);
+#endif
+            const int error = std::fclose(output);
+            output = nullptr;
+            if (error) {
+                std::remove(argv[4]);
+                throw std::runtime_error("close failed");
+            }
+            std::cout << summary.str();
+        } else {
+            std::cerr << usage;
+            return 2;
+        }
+        return std::cout.flush() ? 0 : 1;
+    } catch (const std::exception& error) {
+        if (output) {
+            std::fclose(output);
+            std::remove(argv[4]);
+        }
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

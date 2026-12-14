@@ -14,6 +14,8 @@ ABI 1.6 增加 [JOC 双耳输出与扬声器渲染计划](docs/HOST_API.md#原�
 
 ABI 1.7 增加 [TrueHD 读取器](docs/HOST_API.md#truehd-的-c-接口)。核心构建可按原采样率解码 44.1、48、88.2、96、176.4、192 kHz 的兼容呈现。第四呈现和对象渲染使用 48 kHz。完整构建可用 `ooa tracks input.mkv` 查看轨号，再用 `ooa render input.mkv --stream 1 --target 7.1.4 --output room.wav` 导出选中轨的对象混音。C++20 宿主可在顺序解码时[建立索引并回读](docs/HOST_API.md#truehd-随机读取)。输入条件和测试范围见 [TrueHD](docs/formats/truehd.md)。
 
+独立工具 [`ooa_streams`](docs/formats/dts.md) 支持 DTS Core、DTS-HD 帧检查和声道解码，以及一种 48 kHz、24 位的固定 7.1.4 高度呈现。AC-4、MHAS 和 DTS-UHD 提供分帧检查。[传输模块](docs/TRANSPORT_API.md)通过独立 C11 接口把 AC-3、E-AC-3、DTS、DTS-HD 和 TrueHD 压缩数据封装为 IEC 61937 载波。设备接入与文件解码分开验收。
+
 ## 研发范围
 
 - 以 Dolby Digital Plus / JOC 为首个载体，保留基础音频、对象信号和定时元数据。

@@ -1,6 +1,6 @@
 # 格式生态与实施优先级
 
-核对日期：2026-12-05。本文按可取得的输入、接口与独立验证条件安排实施顺序。库的实际能力见[支持矩阵](SUPPORT.md)。候选依赖在纳入交付前须完成固定构建、许可归档和端到端验收。
+核对日期：2026-12-15。本文按可取得的输入、接口与独立验证条件安排实施顺序。库的实际能力见[支持矩阵](SUPPORT.md)。候选依赖在纳入交付前须完成固定构建、许可归档和端到端验收。
 
 ## 底层库的职责
 
@@ -9,6 +9,11 @@
 ```mermaid
 flowchart LR
     A[文件或压缩码流] --> B[格式适配器与信号解码]
+    A --> K[完整压缩访问单元]
+    K --> L[IEC 61937 与 TrueHD MAT 封装]
+    L --> M[宿主检查并配置设备]
+    B --> N[DTS 兼容床与固定高度]
+    N --> F
     B --> C[源信号与原生元数据绑定]
     C --> D[拥有型场景帧与精确时间]
     D --> E[扬声器渲染器]
@@ -33,7 +38,9 @@ flowchart LR
 | Ambisonics | 按球谐系数表示声场 | 需要系数顺序、归一化、坐标和阶数合同 |
 | Dolby Atmos | 由多种载体、元数据和制作/播放组件组成的生态 | E-AC-3/JOC、TrueHD 等载体分别建立解码和渲染证据 |
 | MPEG-H 3D Audio | 编码、交互与沉浸式呈现标准 | 对象、声道、声场及交互需要相应的渲染前接口 |
-| DTS:X | 多种 DTS 载体上的空间音频技术 | 按具体 presentation、重构与元数据工具分别适配 |
+| DTS:X | 多种 DTS 载体上的空间音频技术 | DTS-HD 固定高度、DTS-UHD 与动态对象逐项适配 |
+| AC-4 | 节目呈现、子流与音频编码 | 从同步帧、公共 TOC 到节目选择与声道解码 |
+| IEC 61937 / MAT | 数字音频链路的压缩数据传输 | 完整保留已有编码，供宿主选择直通路径 |
 
 ADM/S-ADM 的范围由 [BS.2076](https://www.itu.int/rec/R-REC-BS.2076/en) 和 [BS.2125](https://www.itu.int/rec/R-REC-BS.2125/en) 定义；BW64 见 [BS.2088-2](https://www.itu.int/rec/R-REC-BS.2088-2-202511-I/en)。IAMF 与 OAR 的规范分别见 [IAMF v2.0.0](https://aomediacodec.github.io/iamf/v2.0.0.html) 和 [OAR v1.0.0](https://aomedia.org/specifications/oar/1.0.0/)。
 
@@ -41,14 +48,17 @@ ADM/S-ADM 的范围由 [BS.2076](https://www.itu.int/rec/R-REC-BS.2076/en) 和 [
 
 | 顺序 | 首个交付范围 | 完成门槛 |
 | --- | --- | --- |
+| P0 | DTS 基础声道和固定高度 | Core、MA 与一种固定 7.1.4 路径已有逐样本验证。继续补有损分支的独立参考、随机定位、预卷与实际文件。动态对象另验元数据及信号绑定 |
+| P0 | 压缩流直通 | 分离原始载荷、IEC 61937 周期和设备协商。已有离线封装与 macOS 只读查询，后续以硬件接收与回读验收 |
 | P0 | ADM/BW64 点对象与 DirectSpeakers 子集 | programme 选择、TrackUID 到实际 PCM 的绑定、精确 block 时间、分块与 seek 一致、独立渲染对照、可迁移 C11 与 C++ SDK |
 | P0 | 既有 JOC 与公共接口稳定性 | 新格式构建保留旧 C ABI、旧算法与布局行为；独立宿主和安装消费通过 |
 | P1.1 | IAMF v2 与 OAR 的宿主消费 | C ABI 1.3 可读取原始码流、选择 mix presentation 并渲染，Linux、macOS 与 Windows 已验证独立安装消费。ABI 1.5 加入描述符目录与 MP4 轨道的样本表，C++ SDK 与 CLI 同样支持 MP4 |
 | P1.2 | 耳机输出 profile | IAMF 经 OAR、通用场景经 libear 虚拟扬声器接到同一双耳渲染器，滤波器按名称选择，头部姿态由宿主给出；后续验证外部 HRTF/BRIR 数据 |
 | P1.3 | 通用 HOA 场景绑定 | 从一阶 ACN/SN3D 开始，验证系数身份、极性、归一化、旋转及扬声器和耳机输出 |
-| P2 | S-ADM 帧序列 | 元数据帧和 PCM 同步、状态保持、重同步；运输方式逐个验收 |
-| P2 | TrueHD 对象适配 | 扩展第四呈现的编码工具覆盖与分片形式，验证商业参考节目 |
-| P2 | MPEG-H 与 DTS:X 具体工具集 | 足够的渲染前接口、明确使用条件的素材、独立信号/元数据/目标 PCM 证据 |
+| P1 | S-ADM 帧序列 | 元数据帧和 PCM 同步、状态保持、重同步；运输方式逐个验收 |
+| P1 | TrueHD 对象适配 | 扩展第四呈现的编码工具覆盖与分片形式，验证商业参考节目 |
+| P1 | DTS-UHD、MPEG-H、AC-4 | 从分帧扩展到呈现选择、ACE、音频帧与子流解码，分别核对源信号、元数据和目标 PCM |
+| P2 | 实时 MAT 与空间处理 | 建立对象元数据、PCM、链路时钟和接收端对照。上混、虚拟化、耳机输出分别定义算法和测量条件 |
 
 ADM/BW64 读取提供可选的 [C ABI 1.4 接口](HOST_API.md#admbw64-的-c-接口)和独立的实验性 C++ SDK。IAMF/OAR 同时提供 C++ SDK 与 `libooa` 的可选 [C ABI 1.3 接口](HOST_API.md#iamfoar-的-c-接口)，其输入为原始 IAMF 描述符和时间单元；ABI 1.5 加入描述符目录和 MP4 中 IAMF 轨的样本表。
 
@@ -74,7 +84,11 @@ IAMF 场景元素的系数 PCM 带有 ACN 身份，可直接交由 OAR 渲染，
 
 ### 其他载体
 
-[TrueHD 离线工具](formats/truehd.md)提供部分 48 kHz 兼容呈现与第四呈现的 PCM，按源列区分床、ISF 与动态对象，核对内嵌和外部 OAMD 的槽位与时间，并按内嵌时间驱动扬声器及双耳渲染。C ABI 1.7 接收裸流，CLI 另处理 MKV 和 MP4。MPEG-H 的公开 `mpeghdec` 接口目前以目标 PCM 和交互信息为主。DTS:X 已有社区 `dca` 与 SpatialAudioBridge 的特定无损 presentation 路径。三者都需要分别核对来源身份、码流工具、时间和参考输出；源代码存在与可声明支持之间保留清晰的验收阶段。[mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec/tree/r4.0.1) · [dca](https://github.com/harletty/harletty-bridge/tree/a717bae441b116485f0254603dc20a6ede65d8c6/dca) · [SpatialAudioBridge 验证](https://github.com/kristofferR/SpatialAudioBridge/blob/2.0.1/docs/validation.md)
+[TrueHD 离线工具](formats/truehd.md)提供部分 48 kHz 兼容呈现与第四呈现的 PCM，按源列区分床、ISF 与动态对象，核对内嵌和外部 OAMD 的槽位与时间，并按内嵌时间驱动扬声器及双耳渲染。C ABI 1.7 接收裸流，CLI 另处理 MKV 和 MP4。MPEG-H 的公开 `mpeghdec` 接口目前以目标 PCM 和交互信息为主。分帧边界见 [MHAS](formats/mpegh.md)、[AC-4](formats/ac4.md) 和 [DTS-UHD](formats/dts-uhd.md)。[mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec/tree/r4.0.1) 可作为目标 PCM 的候选对照。
+
+[固定 7.1.4](formats/dts.md)只交付具名声道。动态对象路径另需逐帧证明对象标识、位置、运动、增益与信号的对应关系。DTS:X Pro 的大布局处理、Neural:X 的上混、Virtual:X 的虚拟化以及 Headphone:X 和 Ultra 的设备体验各自需要独立的验收条件。OOA 以具体算法名和输出能力描述相应研究，品牌名称只用于区分技术范围。[DTS 技术说明](https://dts.com/dts-x/)
+
+[TrueHD 的 MAT 封装](TRANSPORT_API.md)搬运既有压缩 AU。实时 MAT 2.0 需要从 PCM 与元数据构造不同的输入，验证时钟、反馈延迟和接收端行为，见 [Dolby 家庭影院技术说明第 12 页](https://professional.dolby.com/siteassets/tv/home/dolby-atmos/dolby-atmos-for-home-theater.pdf#page=12)。
 
 ## 统一验收方法
 
