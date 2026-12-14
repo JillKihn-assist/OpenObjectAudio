@@ -377,6 +377,8 @@ if(OOA_FFMPEG_PREFIX)
 
         add_executable(ooa_ffmpeg_dependent_tests tests/ffmpeg_dependent_tests.cpp)
         target_link_libraries(ooa_ffmpeg_dependent_tests PRIVATE ooa ooa_ffmpeg_dependencies)
+        target_compile_definitions(ooa_ffmpeg_dependent_tests PRIVATE
+            OOA_TEST_COUPLED_CORE="${PROJECT_SOURCE_DIR}/tests/fixtures/ffmpeg/coupled_core.ac3")
         set_target_properties(ooa_ffmpeg_dependent_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME ooa.ffmpeg_dependent COMMAND ooa_ffmpeg_dependent_tests)
 

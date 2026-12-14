@@ -59,7 +59,11 @@ python3 tools/build_cli_boost.py \
 
 ## 参考编解码器
 
-`--opus-reference` 以同一 FFmpeg 9.0.2 官方源码包构建另一个独立前缀：不打补丁，只启用 FFmpeg 自己的 Opus decoder（不依赖 libopus，SILK 输出经 libswresample 重采样）以及 AAC encoder 与 AAC decoder，关闭 libavformat、程序和汇编优化。Opus decoder 是 IAMF Opus 测试 `ooa.iamf_opus_reference` 的独立参考，用于和 libiamf 内的 libopus 解码同一批压缩数据；AAC encoder 为 IAMF AAC 测试 `ooa.iamf_aac` 编出码流，AAC decoder 解码同一批包，与读取器的输出对照。库、CLI 与安装的 SDK 都不链接这一前缀；两项测试从共享的 IAMF C++ SDK 取读取器，库自身的 FFmpeg 留在该共享库内部。主库构建参数 `OOA_OPUS_REFERENCE_PREFIX` 指向该前缀时（同时需要相应编码的 `OOA_IAMF_PREFIX`）才生成这些测试；`ooa-backend.json` 的 `opus_reference` 为 `true`。
+`--opus-reference` 从同一 FFmpeg 9.0.2 官方源码包构建独立的测试前缀，启用 FFmpeg 原生 Opus 解码器及 AAC 编解码器，关闭 libavformat、程序和汇编优化。Opus 的 SILK 输出经 libswresample 重采样。
+
+仅此配方应用 `opus-hybrid-delay.patch`。FFmpeg 的 Opus HYBRID 模式按实际输出声道数设置 CELT 延迟缓冲区指针，避免单声道解码时对空的第二路指针计算偏移。混音运算和延迟样本数保持原值。`ooa-backend.json` 记录补丁的 SHA-256，并将 `opus_reference` 标为 `true`。
+
+主库构建时将 `OOA_OPUS_REFERENCE_PREFIX` 指向此目录，并设置支持相应编码的 `OOA_IAMF_PREFIX`。仅两项测试链接该参考前缀。`ooa.iamf_opus_reference` 对照 FFmpeg 原生解码器与 libiamf 内的 libopus 对同一批压缩包的解码结果。`ooa.iamf_aac` 用 FFmpeg 编码，再对照 FFmpeg 与 IAMF 读取器的解码结果。两项测试通过共享的 IAMF C++ SDK 调用读取器。
 
 ```sh
 python3 tools/build_ffmpeg_backend.py --opus-reference   --archive /path/to/ffmpeg-9.0.2.tar.xz --output /tmp/ooa-opus-reference

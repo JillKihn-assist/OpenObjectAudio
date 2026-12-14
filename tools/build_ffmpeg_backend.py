@@ -111,8 +111,7 @@ def main():
     # Keep the exact modifications alongside their corresponding source.
     materials = output / "ooa-inputs"
     materials.mkdir()
-    # The Opus reference is the unmodified release.
-    patch_names = [] if args.opus_reference else ["eac3-observer.patch"]
+    patch_names = ["opus-hybrid-delay.patch"] if args.opus_reference else ["eac3-observer.patch"]
     if args.with_file_io:
         patch_names.append("matroska-padding.patch")
     patches = [Path(shutil.copy(inputs / name, materials)) for name in patch_names]

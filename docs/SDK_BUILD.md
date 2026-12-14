@@ -83,7 +83,7 @@ python3 tools/build_sdk.py build --config full --materials /path/to/materials \
 
 产物位置：
 
-- `CACHE/<组件>/<身份>/prefix`：依赖前缀，CMake 通过对应的 `OOA_*_PREFIX` / `OOA_ETSI_*_DIR` 使用；同一目录还保存 `ooa-sdk.log` 与完成记录 `ooa-sdk-component.json`。libadm 配方以 libear 前缀提供 Boost 头文件与许可；libiamf 配方应用固定的观察回调补丁后编译到 liboar 前缀上，两者共用同一份 OAR，同时构建 libopus；libooa 以 `OOA_OAR_PREFIX`、`OOA_IAMF_PREFIX` 构建 IAMF 适配器。`opus-reference` 组件由同一 FFmpeg 源码包只构建 FFmpeg 自己的 Opus 解码器（`OOA_OPUS_REFERENCE_PREFIX`），只有测试 `ooa.iamf_opus_reference` 链接它，不进入安装的 SDK。
+- `CACHE/<组件>/<身份>/prefix`：依赖前缀，CMake 通过对应的 `OOA_*_PREFIX` / `OOA_ETSI_*_DIR` 使用；同一目录还保存 `ooa-sdk.log` 与完成记录 `ooa-sdk-component.json`。libadm 配方以 libear 前缀提供 Boost 头文件与许可；libiamf 配方应用固定的观察回调补丁后编译到 liboar 前缀上，两者共用同一份 OAR，同时构建 libopus；libooa 以 `OOA_OAR_PREFIX`、`OOA_IAMF_PREFIX` 构建 IAMF 适配器。`opus-reference` 组件由同一 FFmpeg 源码包构建独立的 Opus 解码器和 AAC 编解码器。仅 `ooa.iamf_opus_reference` 和 `ooa.iamf_aac` 测试链接该前缀（`OOA_OPUS_REFERENCE_PREFIX`）。
 - `BUILD/<配置>-<变体>`：libooa 构建树、构建树身份记录 `ooa-sdk-tree.json`，以及本次运行的报告 `ooa-sdk-build.json`。
 - `INSTALL/<配置>-<变体>`：安装好的 SDK。安装先写入同级私有目录，迁移到带空格的路径后运行消费测试，全部通过才替换同名旧 SDK；失败时删除未发布的副本与消费端构建树，原有 SDK 保持不变。
 

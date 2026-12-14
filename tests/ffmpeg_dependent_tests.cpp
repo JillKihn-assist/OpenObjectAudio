@@ -9,7 +9,6 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <cstdio>
-#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -445,8 +444,7 @@ void lfe_transform_window() {
 }
 
 void coupled_ac3_extension() {
-    const auto path = std::filesystem::path(__FILE__).parent_path() / "fixtures/ffmpeg/coupled_core.ac3";
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream input(OOA_TEST_COUPLED_CORE, std::ios::binary);
     Bytes core_bytes{std::istreambuf_iterator<char>(input), {}};
     require(core_bytes.size() == 768, "read two 96 kb/s AC-3 core syncframes");
     const std::array<std::optional<uint8_t>, 5> updates{};

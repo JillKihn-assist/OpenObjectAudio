@@ -201,7 +201,8 @@ def components() -> list[Component]:
                     "--output", "{prefix}", "--jobs", "{jobs}"]], cmake="OOA_FFMPEG_PREFIX"),
         # The reference codecs of the IAMF tests from the same release: FFmpeg's own Opus
         # decoder and AAC encoder and decoder; nothing links them into the installed SDK.
-        Component("opus-reference", ["ffmpeg"], ["tools/build_ffmpeg_backend.py"],
+        Component("opus-reference", ["ffmpeg"],
+                  ["tools/build_ffmpeg_backend.py", "third_party/ffmpeg/opus-hybrid-delay.patch"],
                   [[py, "tools/build_ffmpeg_backend.py", "--opus-reference", "--archive", "{ffmpeg}",
                     "--output", "{prefix}", "--jobs", "{jobs}"]], cmake="OOA_OPUS_REFERENCE_PREFIX"),
         Component("cli-boost", ["boost"], ["tools/build_cli_boost.py", "third_party/libear/pinned.json"],
