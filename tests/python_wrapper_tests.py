@@ -232,16 +232,19 @@ class WrapperTests(unittest.TestCase):
                 self.library.dts_reader(presentation="uhd_objects", object_ids=[7])
             self.assertEqual(failure.exception.status_name, "unsupported")
 
-    def test_clone_capability_requires_negotiated_entry(self):
+    def test_clone_and_preroll_require_negotiated_entries(self):
         features = self.library.capabilities()
         for feature in ("dts_uhd_objects", "scene_render", "scene_binaural"):
             self.assertEqual(self.library.can_clone(feature), features[feature])
         # Ask the real library for shorter prefixes. Even a complete pointer
         # must be ignored if the provider advertises the previous minor.
         entry = self.library._dll.ooa_get_api
-        for minor, size, dts in ((9, ctypes.sizeof(ooa.Table), False),
-                                 (10, ooa.Table.renderer_clone.offset - 1, False),
-                                 (10, ctypes.sizeof(ooa.Table) - 1, True)):
+        preroll = ooa.Table.dts_preroll
+        end = preroll.offset + preroll.size
+        for minor, size, dts, renderer in ((9, end, False, False),
+                                           (10, ooa.Table.renderer_clone.offset - 1, False, False),
+                                           (10, preroll.offset - 1, True, False),
+                                           (11, end, True, True), (12, end - 1, True, True)):
             def prefix(major, minimum, capacity, out):
                 result = entry(major, minimum, min(capacity, size), out)
                 ctypes.cast(out, ctypes.POINTER(ooa.Table)).contents.abi_minor = minor
@@ -250,8 +253,14 @@ class WrapperTests(unittest.TestCase):
             with self.subTest(minor=minor, size=size), patch.object(ctypes, "CDLL") as load:
                 load.return_value.ooa_get_api = prefix
                 short = ooa.Library(library_path)
-                self.assertFalse(short.can_clone("scene_render"))
+                self.assertEqual(short.can_clone("scene_render"), renderer and features["scene_render"])
                 self.assertEqual(short.can_clone("dts_uhd_objects"), dts and features["dts_uhd_objects"])
+                if features["dts_decode"]:
+                    with short.dts_reader() as reader:
+                        with self.assertRaises(ooa.Error) as failure:
+                            reader.preroll(b"\x7f\xfe\x80\x01")
+                        self.assertEqual(failure.exception.status_name, "abi_mismatch")
+                        self.assertIs(reader.finish(), ooa.END)
                 if features["dts_uhd_objects"] and not dts:
                     with short.dts_reader(presentation="uhd_objects") as reader:
                         with self.assertRaises(ooa.Error) as failure:
@@ -466,6 +475,8 @@ class DtsReaderTests(unittest.TestCase):
         cls.features = cls.library.capabilities()
         with tempfile.TemporaryDirectory() as directory:
             subprocess.run([dts_fixture, directory], check=True)
+            if cls.features["dts_decode"] and cls.library.abi >= (1, 12):
+                cls.core = (Path(directory) / "core-varying.dts").read_bytes()
             if cls.features["dts_fixed_heights"]:
                 cls.raw = (Path(directory) / "fixed.dts").read_bytes()
                 cls.residual = (Path(directory) / "residual.dts").read_bytes()
@@ -555,6 +566,91 @@ class DtsReaderTests(unittest.TestCase):
             self.assertTrue(cold.dts_info().compatibility_fallback)
             self.assertFalse(warm.dts_info().compatibility_fallback)
             self.assertNotEqual(cold.copy().planes, warm.copy().planes)
+
+    def test_preroll_recovers_residual_at_selected_origin(self):
+        self.require("dts_fixed_heights", minor=12)
+        fixed = self.raw[:self.size]
+        with self.library.dts_reader(input_mode="access_unit") as reader:
+            with self.assertRaises(ooa.Error) as cold:
+                reader.push(self.residual)
+            self.assertEqual((cold.exception.status_name, cold.exception.diagnostic["stage"]),
+                             ("unsupported", "reconstruction"))
+        for presentation, channels in (("auto", 12), ("compatibility_bed", 8)):
+            with self.library.dts_reader(input_mode="access_unit", presentation=presentation) as sequential:
+                first, second = sequential.decode([fixed, self.residual])
+                with first, second:
+                    expected = second.copy()
+            for mode, prior in (("access_unit", self.residual), ("byte_stream", fixed)):
+                with self.subTest(presentation=presentation, mode=mode), self.library.dts_reader(
+                        input_mode=mode, presentation=presentation, epoch=6, start_sample=-128,
+                        source_byte_offset=(1 << 34) + 7) as reader:
+                    history = bytearray(prior)
+                    self.assertIsNone(reader.preroll(history))
+                    history[:] = bytes(len(history))
+                    frame, = reader.decode([self.residual])
+                    with frame:
+                        info = frame.info()
+                        self.assertEqual((info.epoch, info.start_sample, info.access_unit, info.source_byte_offset),
+                                         (6, -128, 0, (1 << 34) + 7))
+                        self.assertEqual(frame.dts_info(), ooa.dts.DtsInfo(
+                            "hd_ma_x", False, channels == 12, len(self.residual)))
+                        scene = frame.copy()
+                        self.assertEqual(len(scene.signal_ids), channels)
+                        self.assertEqual(scene.planes, expected.planes)
+
+    def test_repeated_preroll_matches_continuous_core_decoding(self):
+        self.require("dts_decode", minor=12)
+        first, second, target = (memoryview(self.core)[i:i + 192] for i in range(0, len(self.core), 192))
+        with self.library.dts_reader() as reader:
+            a, b, c = reader.decode([self.core])
+            with a, b, c:
+                expected = c.copy().planes
+            reader.reset(epoch=7, start_sample=1024, source_byte_offset=384)
+            reader.preroll(first)
+            reader.preroll(second)
+            self.assertEqual(reader.push(target[:3]), (3, None))
+            with self.assertRaises(ooa.Error) as late:
+                reader.preroll(first)
+            self.assertEqual(late.exception.status_name, "invalid_state")
+            frame, = reader.decode([target[3:]])
+            with frame:
+                info = frame.info()
+                self.assertEqual((info.epoch, info.start_sample, info.access_unit, info.source_byte_offset),
+                                 (7, 1024, 0, 384))
+                self.assertEqual(frame.copy().planes, expected)
+            with self.assertRaises(ooa.Error) as ended:
+                reader.preroll(first)
+            self.assertEqual(ended.exception.status_name, "invalid_state")
+            reader.reset()
+            cold, = reader.decode([target])
+            with cold:
+                self.assertNotEqual(cold.copy().planes, expected)
+
+    def test_preroll_framing_errors_have_no_output_position(self):
+        self.require("dts_decode", minor=12)
+        unit = self.core[:192]
+        with self.library.dts_reader() as reader:
+            for data, status in ((unit[:-1], "truncated"), (unit * 2, "corrupt")):
+                reader.reset(epoch=9, start_sample=150, source_byte_offset=90)
+                with self.assertRaises(ooa.Error) as failed:
+                    reader.preroll(data)
+                self.assertEqual(failed.exception.status_name, status)
+                d = failed.exception.diagnostic
+                self.assertEqual((d["stage"], d["epoch"]), ("framing", 9))
+                self.assertEqual((d["byte"], d["sample"], d["access_unit"]), (None, None, None))
+                with self.assertRaises(ooa.Error) as locked:
+                    reader.push(unit)
+                self.assertEqual(locked.exception.status_name, "invalid_state")
+                self.assertEqual(reader.diagnostic(), d)
+
+    def test_uhd_rejects_channel_preroll_without_consuming_input(self):
+        self.require("dts_uhd_objects", minor=12)
+        with self.library.dts_reader(presentation="uhd_objects") as reader, reader.clone(4) as branch:
+            with self.assertRaises(ooa.Error) as rejected:
+                branch.preroll(self.objects[:len(self.objects) // 2])
+            self.assertEqual(rejected.exception.status_name, "unsupported")
+            with next(branch.decode([self.objects])) as frame:
+                self.assertEqual((frame.info().epoch, frame.info().access_unit), (4, 0))
 
     def test_truncated_stream_and_reset(self):
         self.require("dts_fixed_heights")

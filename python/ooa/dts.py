@@ -164,6 +164,17 @@ class DtsReader:
             diagnostic = None
         raise Error(operation, status, diagnostic)
 
+    def preroll(self, access_unit: bytes | bytearray | memoryview) -> None:
+        """Decode one complete channel AU into history without advancing the output timeline (ABI 1.12).
+
+        In either input mode, supply earlier AUs in order before the first push or finish
+        after creation or reset. The configured sample and byte offset refer to the first regular AU.
+        """
+        buffer = _buffer(access_unit)
+        status = self.library.call("dts_preroll", self._live(), buffer, len(buffer))
+        if status != OK:
+            self._fail("dts_preroll", status)
+
     def _push_at(self, buffer, offset):
         consumed, out = U32(), P()
         size = len(buffer) - offset

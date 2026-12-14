@@ -70,7 +70,7 @@ ABI 1.8 的 [DTS 读取器](docs/HOST_API.md#dts-的-c-接口)提供两条信号
 | 可选 IAMF/OAR | 独立实验性 C++ SDK；符合[绑定条件](docs/formats/iamf-oar.md#适配器)的对象、声道床与 HOA 元素可进入通用场景帧。场景元素使用 ACN 顺序与 SN3D 归一化 |
 | 扬声器几何 | 物理坐标换算和具名通道排列；原生 JOC 扬声器目标覆盖 2、6、8、10、12、16 路。9.1.6 支持床、动态对象和 LFE。ISF 仅在显式选择 [ID 4](docs/rendering-isf-reference.md#916-近似算法-id-4) 时使用 7.1.4 矩阵近似渲染，中性控制下前宽和顶侧的 ISF 分量为零 |
 | 可选 FFmpeg 后端 | 固定源码构建、所选节目至多八个 dependent 与 16 个具名基础 PCM 声道、skip/aux 语法边界导出和元数据事务 |
-| 解码会话与 C API | E-AC-3 独立节目 ID 0…7 选择、配置确认、输入背压、EOF 与 reset、独立持有帧、原生及有效属性视图。ABI 1.3 加入 IAMF/OAR，ABI 1.4 加入 ADM 读取和原生场景视图，ABI 1.5 加入 IAMF 描述符目录与 MP4，ABI 1.6 加入原生双耳与渲染计划，ABI 1.7 加入 TrueHD 分块读取、状态复制和渲染，ABI 1.8 加入 DTS 声道与点对象场景，ABI 1.9 支持逐对象扬声器增益平滑，ABI 1.10 增加 DTS-UHD 读取器与场景渲染器的状态复制，ABI 1.11 增加对象选择和逐帧活动信息。见 [ABI 验收](docs/ABI_ACCEPTANCE.md) |
+| 解码会话与 C API | E-AC-3 独立节目 ID 0…7 选择、配置确认、输入背压、EOF 与 reset、独立持有帧、原生及有效属性视图。ABI 1.3 加入 IAMF/OAR，ABI 1.4 加入 ADM 读取和原生场景视图，ABI 1.5 加入 IAMF 描述符目录与 MP4，ABI 1.6 加入原生双耳与渲染计划，ABI 1.7 加入 TrueHD 分块读取、状态复制和渲染，ABI 1.8 加入 DTS 声道与点对象场景，ABI 1.9 支持逐对象扬声器增益平滑，ABI 1.10 增加 DTS-UHD 读取器与场景渲染器的状态复制，ABI 1.11 增加对象选择和逐帧活动信息，ABI 1.12 支持 [DTS 声道预卷](docs/HOST_API.md#dts-声道预卷)。见 [ABI 验收](docs/ABI_ACCEPTANCE.md) |
 | 文件 CLI | 本地文件检查、容器选轨、节目选择、PCM 导出及 JSONL 时间/语义报告。TrueHD 支持 FBA、MKV 显式分段、普通和分片 MP4 的顺序多段编辑，E-AC-3/JOC 提供八种原生扬声器目标、双耳输出和通用场景的顶前 5.1.2 渲染，IAMF 提供 OAR 扬声器与双耳渲染，ADM 提供通用场景的扬声器与双耳渲染 |
 | 语料清单工具 | 来源和使用条件记录、文件大小与 SHA-256 校验 |
 

@@ -79,5 +79,11 @@ int main(int argc, char** argv) {
     write("coefficients.dtsuhd", sweep, 1);
     write("fixed.dts", presentation(Heights::original), 3);
     write("core.dts", core(), 3);
+    Bytes varying;
+    for (unsigned amplitude : {16u, 4u, 9u}) {
+        const auto unit = core(192, false, amplitude);
+        varying.insert(varying.end(), unit.begin(), unit.end());
+    }
+    write("core-varying.dts", varying, 1);
     write("residual.dts", presentation(Heights::residual_bed), 1);
 }

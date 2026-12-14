@@ -175,6 +175,7 @@ ooa_status adm_screen(const ooa_adm_screen* input, ooa::AdmScreen& out);
 ooa_status render_target(const ooa_render_config&, ooa::SpeakerLayout&);
 ooa_status OOA_CALL dts_clone(const ooa_dts_reader*, uint64_t, ooa_dts_reader**) noexcept;
 ooa_status OOA_CALL renderer_clone(const ooa_renderer*, uint64_t, ooa_renderer**) noexcept;
+ooa_status OOA_CALL dts_preroll(ooa_dts_reader*, const uint8_t*, uint32_t) noexcept;
 ooa_status OOA_CALL dts_create(const ooa_dts_config*, ooa_dts_reader**) noexcept;
 void OOA_CALL dts_destroy(ooa_dts_reader*) noexcept;
 ooa_status OOA_CALL dts_push(ooa_dts_reader*, const uint8_t*, uint32_t, uint32_t*, ooa_frame**) noexcept;

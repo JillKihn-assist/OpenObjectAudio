@@ -19,6 +19,83 @@ def swap(data):
     return bytes(out)
 
 
+class DtsPreroll(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        subprocess.run([GENERATOR, self.work], check=True)
+        self.src = self.work / 'in.dts'
+        self.dst = self.work / 'out.f32le'
+
+    def decode(self, *args, codec='dts', code=0):
+        result = subprocess.run([TOOL, 'decode', codec, self.src, self.dst, *args],
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, code, result.stderr)
+        if code:
+            self.assertFalse(result.stdout)
+            self.assertFalse(self.dst.exists())
+            return
+        pcm = self.dst.read_bytes()
+        self.dst.unlink()
+        return json.loads(result.stdout), pcm
+
+    def test_core_history_and_output_range(self):
+        self.src.write_bytes((self.work / 'core-varying.dts').read_bytes())
+        report, pcm = self.decode()
+        self.assertNotIn('preroll_units', report)
+        self.assertEqual(len(pcm), 3 * 512 * 2 * 4)
+        for n in (0, 1, 2):
+            info, suffix = self.decode('--preroll', str(n))
+            self.assertEqual(suffix, pcm[n * 512 * 2 * 4:])
+            self.assertEqual(info, dict(report, preroll_units=n, access_units=3 - n, frames=(3 - n) * 512))
+        for n in (3, 4):
+            self.decode('--preroll', str(n), code=1)
+
+    def test_residual_recovery(self):
+        residual = (self.work / 'residual.dts').read_bytes()
+        fixed = (self.work / 'fixed.dts').read_bytes()
+        # The first fixed-height AU has identical Core history and an independent bed.
+        self.src.write_bytes(fixed[:len(fixed) // 3] + residual * 2)
+        _, reference = self.decode()
+        self.src.write_bytes(residual * 3)
+        self.decode(code=1)
+        self.decode('--preroll', '0', code=1)
+        report, pcm = self.decode('--preroll', '1')
+        self.assertEqual((report['preroll_units'], report['access_units'], report['height_units'],
+                          report['fallback_units'], report['frames'], report['channels']), (1, 2, 2, 0, 1024, 12))
+        self.assertEqual(len(pcm), 1024 * 12 * 4)
+        self.assertEqual(pcm, reference[512 * 12 * 4:])
+        full, bed = self.decode(codec='dts-bed')
+        self.assertEqual(full['fallback_units'], 1)
+        info, suffix = self.decode('--preroll', '1', codec='dts-bed')
+        self.assertEqual(info, dict(full, preroll_units=1, access_units=2, frames=1024, fallback_units=0))
+        self.assertEqual(suffix, bed[512 * 8 * 4:])
+
+    def test_invalid_options_and_rollback(self):
+        data = (self.work / 'core.dts').read_bytes()
+        self.src.write_bytes(data)
+        for args in [(), ('-1',), ('1x',), ('18446744073709551616',), ('0', '--preroll', '1'),
+                     ('1', '--coded-stream', '0', '--coded-stream', '1')]:
+            self.decode('--preroll', *args, code=2)
+        self.decode('--preroll', '1', codec='dts-uhd', code=2)
+        for action in [('inspect', 'dts', self.src), ('pack', 'dts', self.src, self.dst)]:
+            result = subprocess.run([TOOL, *action, '--preroll', '1'], capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(result.stdout)
+            self.assertFalse(self.dst.exists())
+        # A missing output path must never create a file named after the option.
+        result = subprocess.run([Path(TOOL).resolve(), 'decode', 'dts', self.src, '--preroll'],
+                                cwd=self.work, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse((self.work / '--preroll').exists())
+        damaged = bytearray(data)
+        damaged[47] ^= 1  # A complete Core AU with an invalid subframe sync.
+        for invalid in (damaged, data[:-1]):
+            self.src.write_bytes(invalid)
+            self.decode('--preroll', '1', code=1)
+
+
 class StreamFiles(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()

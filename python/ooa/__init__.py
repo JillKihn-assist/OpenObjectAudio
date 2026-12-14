@@ -191,7 +191,8 @@ TABLE = [
     ("dts_push", (I32, P, P, U32, P, P), 8), ("dts_finish", (I32, P, P), 8),
     ("dts_reset", (I32, P, U64, I64, U64), 8), ("dts_diagnostic", (I32, P, P), 8),
     ("dts_frame_info", (I32, P, P), 8),
-    ("dts_clone", (I32, P, U64, P), 10), ("renderer_clone", (I32, P, U64, P), 10)]
+    ("dts_clone", (I32, P, U64, P), 10), ("renderer_clone", (I32, P, U64, P), 10),
+    ("dts_preroll", (I32, P, P, U32), 12)]
 
 
 class Table(C.Structure):

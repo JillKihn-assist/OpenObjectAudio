@@ -32,13 +32,14 @@ def compare(tool, vectors, ffmpeg, work):
         subprocess.run([*args, '-c', 'copy', target], check=True, timeout=30)
         return target
 
-    def invoke(action, codec, source, index=None, reject=False):
+    def invoke(action, codec, source, index=None, reject=False, *, options=()):
         args = [tool, action, codec, source]
         dest = work / 'result.bin'
         if action != 'inspect':
             args.append(dest)
         if index is not None:
             args.extend(['--coded-stream', str(index)])
+        args.extend(options)
         proc = subprocess.run(args, capture_output=True, timeout=30)
         if reject:
             if proc.returncode <= 0 or dest.exists() or proc.stdout:
@@ -60,10 +61,10 @@ def compare(tool, vectors, ffmpeg, work):
     for (_, source), channels in zip(sources, (12, 8)):
         reference = {op: invoke(*op, source) for op in operations}
         rows = [json.loads(row) for row in reference['inspect', 'dts'][0].splitlines()]
-        report, samples = reference['decode', 'dts']
-        pcm = json.loads(report)
         if len(rows) != 24 or sum(row['bytes'] for row in rows) != source.stat().st_size:
             raise AssertionError(f'incomplete DTS access units: {source}')
+        report, samples = reference['decode', 'dts']
+        pcm = json.loads(report)
         if ((pcm['channels'], pcm['frames'], pcm['fallback_units']) != (channels, 24 * 512, 0)
                 or len(samples) != channels * 24 * 512 * 4 or not any(samples)):
             raise AssertionError(f'unexpected DTS decode: {pcm}')
@@ -75,7 +76,17 @@ def compare(tool, vectors, ffmpeg, work):
             for op, expected in reference.items():
                 if invoke(*op, container, index) != expected:
                     raise AssertionError(f'{container.name} stream {index}: {op} differs from elementary input')
-            print(f'{container.name} stream {index}: AU offsets, IEC bursts and PCM exact')
+            # Start at AU 12, where the height vector first uses all speakers.
+            select, warm = ['--coded-stream', str(index)], ['--preroll', '12']
+            options = select + warm if index == 0 else warm + select
+            summary, suffix = invoke('decode', 'dts', container, options=options)
+            full, samples = reference['decode', 'dts']
+            info = json.loads(full)
+            expected = dict(info, preroll_units=12, access_units=12, frames=12 * 512,
+                            height_units=12 if index == 0 else 0)
+            if json.loads(summary) != expected or suffix != samples[12 * 512 * info['channels'] * 4:]:
+                raise AssertionError(f'{container.name} stream {index}: preroll differs from sequential PCM')
+            print(f'{container.name} stream {index}: AU offsets, IEC bursts, PCM and preroll exact')
 
     # A leading subtitle distinguishes absolute stream indices from audio ordinals.
     caption = work / 'caption.srt'

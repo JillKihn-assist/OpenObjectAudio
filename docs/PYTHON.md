@@ -74,7 +74,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## DTS 声道与 DTS-UHD 点对象
 
-`library.dts_reader(input_mode="byte_stream", presentation="auto", object_ids=None, epoch=0, start_sample=0, source_byte_offset=0)` 创建 `ooa.dts.DtsReader`。基础读取需要 ABI 1.8，显式选择对象需要 ABI 1.11。Python 默认按任意长度的非空分块读取裸流。使用 `input_mode="access_unit"` 时，每块须包含一个完整的访问单元（AU）。容器解封装、预卷与时间线裁剪由调用方负责。
+`library.dts_reader(input_mode="byte_stream", presentation="auto", object_ids=None, epoch=0, start_sample=0, source_byte_offset=0)` 创建 `ooa.dts.DtsReader`。基础读取需要 ABI 1.8，显式选择对象需要 ABI 1.11，声道预卷需要 ABI 1.12。Python 默认按任意长度的非空分块读取裸流。使用 `input_mode="access_unit"` 时，每块须包含一个完整的访问单元（AU）。调用方负责容器解封装、选择预卷范围与裁剪时间线。
 
 | `presentation` | 所需能力 | 场景内容 |
 | --- | --- | --- |
@@ -131,6 +131,25 @@ with library.dts_reader(presentation="uhd_objects") as reader:
 `decode(chunks)` 自动重投剩余字节并排空到 `ooa.END`。手动调用 `push(data)` 时，返回值为 `(consumed, frame)`。需要更多输入时 `frame` 为 `None`，否则调用方接收一帧并继续提交自 `consumed` 起的剩余字节。输入结束后反复调用 `finish()`，逐帧取出剩余输出，直到返回 `ooa.END`。
 
 码流错误会抛出 `ooa.Error`，其 `diagnostic` 给出阶段与可用的源位置。遇到错误或跳转后，调用 `reset(epoch=…, start_sample=…, source_byte_offset=…)` 清空历史，从可独立解码的位置重新输入。输入模式和呈现选择保持不变。缺省 epoch 按 uint64 递增，起始样本（int64）和字节偏移（uint64）缺省为 0。
+
+### DTS 声道预卷
+
+需要先前解码历史的 DTS 声道流可在创建或 `reset()` 后调用 `reader.preroll(access_unit)`。例如，带多组 Core 残差的 DTS:X 固定高度帧在冷启动时可能返回 `unsupported`。调用方可从更早的解码起点开始，按码流顺序逐个提交目标之前的 AU，让解码器建立历史。
+
+`"auto"` 和 `"compatibility_bed"` 均可预卷。两种输入模式下，每次预卷都需要一个完整 AU，接受 `bytes`、`bytearray` 或连续的 `memoryview`。调用成功返回 `None`，随后可以复用输入缓冲区。首次常规输入从 AU 0 开始，使用创建或重置时指定的 `epoch`、`start_sample` 和 `source_byte_offset`。
+
+```python
+def decode_target(library, earlier_units, target, start_sample, byte_offset):
+    with library.dts_reader(input_mode="access_unit", start_sample=start_sample,
+                            source_byte_offset=byte_offset) as reader:
+        for unit in earlier_units:
+            reader.preroll(unit)
+        frame, = reader.decode([target])
+        with frame:
+            return frame.copy()
+```
+
+首次 `push()` 接收字节后（包括部分 AU）或调用 `finish()` 后，再预卷会抛出 `ooa.Error`（`invalid_state`）。`"uhd_objects"` 返回 `unsupported`，ABI 1.12 之前的库返回 `abi_mismatch`。遇到预卷码流错误时，先调用 `reset()` 再输入。异常的 `diagnostic` 保留阶段与 epoch，`byte`、`sample`、`access_unit` 均为 `None`。
 
 ### 从同一帧继续解码与渲染
 
@@ -263,4 +282,6 @@ with library.decoder(intent="scene", native=True) as decoder:
 
 ABI 1.6 的原生双耳测试以同一份 `c_api_room.ec3` 为输入，将 `ooa-room-v1` 的双耳 PCM 与先输出 7.1.4、再以具名声道床送入通用场景双耳渲染器的 PCM 逐样本对照，覆盖解码器尾帧、渲染尾音、算法 ID、延迟、有效区间、头部姿态、切换滤波器及重置重放。
 
-使用 `--dts-fixture /path/to/ooa_dts_host_fixture` 时，安装消费测试按能力分别读取自写 DTS:X 与 DTS-UHD 样本。声道床测试核对分块与逐 AU 读取、逐帧来源、四路高度与兼容床的已知 PCM、兼容降级、帧所有权、截断诊断和重置。点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。
+使用 `--dts-fixture /path/to/ooa_dts_host_fixture` 时，安装消费测试按能力分别读取自写 DTS Core、DTS:X 与 DTS-UHD 样本。声道床测试核对分块与逐 AU 读取、逐帧来源、四路高度与兼容床的已知 PCM、兼容降级、帧所有权、截断诊断和重置。预卷测试逐样本比较连续解码与预卷后的 Core、固定高度和兼容床 PCM，并核对首帧时钟与错误位置。
+
+点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

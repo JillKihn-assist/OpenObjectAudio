@@ -46,10 +46,14 @@ class DtsDecoder {
   public:
     explicit DtsDecoder(DtsPresentation presentation = DtsPresentation::automatic);
     ~DtsDecoder();
+    // Decode complete preceding AUs in order. Discard this output: the
+    // cold multi-set XLL recovery AU can contain only the compatible bed.
+    [[nodiscard]] DtsPcmResult preroll(std::span<const std::uint8_t> access_unit);
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit);
     void reset() noexcept;
 
   private:
+    DtsPcmResult consume(std::span<const std::uint8_t> access_unit, bool preroll);
     struct State;
     DtsPresentation presentation_;
     std::unique_ptr<State> state_;

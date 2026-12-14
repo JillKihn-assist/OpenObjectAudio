@@ -245,7 +245,7 @@ struct DtsDecoder::State {
         return avcodec_open2(context, codec, nullptr) >= 0;
     }
 
-    DtsPcmResult decode(std::span<const std::uint8_t> bytes, DtsPresentation presentation) {
+    DtsPcmResult decode(std::span<const std::uint8_t> bytes, DtsPresentation presentation, bool preroll) {
         const auto unit = inspect_dts_access_unit(bytes, true);
         if (unit.status != DtsProbeStatus::frame_ready)
             return {.error = unit.error.empty() ? "empty DTS access unit" : unit.error,
@@ -254,7 +254,7 @@ struct DtsDecoder::State {
             return {.error = "trailing bytes after DTS access unit", .failure = Failure::framing, .error_offset = unit.consumed_bytes};
         if (const auto error = configure(unit, hd); !error.empty())
             return {.error = error, .failure = Failure::unsupported};
-        const auto height = presentation == DtsPresentation::automatic
+        auto height = presentation == DtsPresentation::automatic
             ? dts::decode_height(unit.hd.assets[0], bytes.subspan(unit.exss_offset))
             : dts::HeightResult{};
         if (const auto error = check_heights(unit, height); !error.empty())
@@ -266,8 +266,13 @@ struct DtsDecoder::State {
         // recovery. Its public profile and frame flags still describe XLL.
         const auto& xll = unit.hd.assets[0].xll;
         const bool recovering = !context && unit.has_core() && xll.channel_sets > 1 && xll.has_core_residual;
-        if (recovering && heights)
-            return {.error = "DTS:X height recovery requires preroll, select compatibility_bed", .failure = Failure::unsupported_heights};
+        if (recovering && heights) {
+            if (!preroll)
+                return {.error = "DTS:X height recovery requires preroll or compatibility_bed", .failure = Failure::unsupported_heights};
+            // Keep the validated stream identity. Only the recovery frame
+            // lacks the lossless bed required to reverse its height fold.
+            height.present = false;
+        }
         if (!context && !open()) return {.error = "could not open the FFmpeg dca decoder", .failure = Failure::backend};
         // The validated single Core + ExSS sizes fit an AVPacket. av_new_packet
         // supplies the zero padding libavcodec requires after compressed data.
@@ -293,11 +298,19 @@ DtsDecoder::DtsDecoder(DtsPresentation presentation) : presentation_(presentatio
 DtsDecoder::~DtsDecoder() = default;
 void DtsDecoder::reset() noexcept { state_.reset(); }
 
+DtsPcmResult DtsDecoder::preroll(std::span<const std::uint8_t> bytes) {
+    return consume(bytes, true);
+}
+
 DtsPcmResult DtsDecoder::decode(std::span<const std::uint8_t> bytes) {
+    return consume(bytes, false);
+}
+
+DtsPcmResult DtsDecoder::consume(std::span<const std::uint8_t> bytes, bool preroll) {
     if (!state_) state_ = std::make_unique<State>();
     if (state_->failed) return {.error = "DTS decoder requires reset", .failure = Failure::backend};
     state_->failed = true;
-    auto result = state_->decode(bytes, presentation_);
+    auto result = state_->decode(bytes, presentation_, preroll);
     state_->failed = !result;
     return result;
 }

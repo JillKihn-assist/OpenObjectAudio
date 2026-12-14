@@ -139,6 +139,9 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME ooa.dts_express COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/dts_express.py" $<TARGET_FILE:ooa_streams>)
+        add_test(NAME ooa.dts_preroll COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/streams_cli.py" $<TARGET_FILE:ooa_streams>
+            $<TARGET_FILE:ooa_dts_host_fixture> DtsPreroll)
         ooa_stream_test(codec_workers ooa_dts_decoder)
         target_link_libraries(ooa_codec_workers_tests PRIVATE ooa_eac3_backend)
     endif()
@@ -154,5 +157,5 @@ if(BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3" "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
     add_test(NAME ooa.streams_cli COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/streams_cli.py" $<TARGET_FILE:ooa_streams>
-        $<TARGET_FILE:ooa_dts_host_fixture>)
+        $<TARGET_FILE:ooa_dts_host_fixture> StreamFiles)
 endif()

@@ -27,11 +27,13 @@ struct ooa_dts_reader {
     }
 
     ooa_dts_reader(const ooa_dts_reader& source, uint64_t new_epoch)
-        : packets(source.packets), framer(source.framer.checkpoint()),
+        : phase(source.phase), packets(source.packets), framer(source.framer.checkpoint()),
           objects(ObjectStream{source.objects->directory, source.objects->decoder.clone(new_epoch)}),
           epoch(new_epoch), origin(source.origin), bytes(source.bytes), au(source.au), sample(source.sample) {}
 
-    bool packets{}, draining{};
+    enum class Phase { initial, feeding, draining };
+    Phase phase{};
+    bool packets{};
     ooa::dts::Framer framer;
     std::optional<ObjectStream> objects;
 #ifdef OOA_HAVE_DTS
@@ -50,6 +52,8 @@ struct ooa_dts_reader {};
 namespace host {
 #ifdef OOA_HAVE_DTS_UHD
 namespace {
+using Phase = ooa_dts_reader::Phase;
+
 // Decoder diagnostics are null-terminated literals with static lifetime.
 ooa_status fail(ooa_dts_reader& r, ooa_status status, uint32_t stage,
                 const char* message, uint64_t offset) noexcept {
@@ -58,6 +62,9 @@ ooa_status fail(ooa_dts_reader& r, ooa_status status, uint32_t stage,
     d.stage = stage;
     d.epoch = r.epoch;
     d.message = message;
+    // Preroll precedes the supplied timeline. Its packet has no declared
+    // source offset, AU number or sample position.
+    if (r.phase == Phase::initial) return status;
     d.au_known = d.sample_known = 1;
     d.access_unit = r.au;
     d.sample = r.sample;
@@ -73,6 +80,23 @@ ooa_status framing_error(ooa_dts_reader& r, std::string_view error, uint64_t off
                     : error.starts_with("unsupported_") ? OOA_UNSUPPORTED : OOA_CORRUPT;
     return fail(r, code, OOA_STAGE_FRAMING, error.data(), offset);
 }
+
+#ifdef OOA_HAVE_DTS
+ooa_status channel_error(ooa_dts_reader& r, const ooa::DtsPcmResult& pcm) {
+    using enum ooa::DtsDecodeFailure;
+    const auto offset = r.bytes + pcm.error_offset;
+    const auto* reason = pcm.error.data();
+    switch (pcm.failure) {
+    case framing: return framing_error(r, pcm.error, offset);
+    case unsupported: return fail(r, OOA_UNSUPPORTED, OOA_STAGE_BASE, reason, offset);
+    case heights: return fail(r, OOA_CORRUPT, OOA_STAGE_RECONSTRUCTION, reason, offset);
+    case unsupported_heights: return fail(r, OOA_UNSUPPORTED, OOA_STAGE_RECONSTRUCTION, reason, offset);
+    case backend: return fail(r, OOA_DEPENDENCY_ERROR, OOA_STAGE_BASE, reason, offset);
+    case allocation: return fail(r, OOA_OUT_OF_MEMORY, OOA_STAGE_BASE, reason, offset);
+    default: return fail(r, OOA_CORRUPT, OOA_STAGE_BASE, reason, offset);
+    }
+}
+#endif
 
 ooa_status deliver(ooa_dts_reader& r, std::shared_ptr<const ooa::SceneFrame> scene,
                    ooa_dts_info metadata, ooa_frame** out) {
@@ -125,20 +149,7 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
     }
 #ifdef OOA_HAVE_DTS
     auto pcm = r.decoder.decode(packet);
-    if (!pcm) {
-        using enum ooa::DtsDecodeFailure;
-        const auto offset = r.bytes + pcm.error_offset;
-        const auto* reason = pcm.error.data();
-        switch (pcm.failure) {
-        case framing: return framing_error(r, pcm.error, offset);
-        case unsupported: return fail(r, OOA_UNSUPPORTED, OOA_STAGE_BASE, reason, offset);
-        case heights: return fail(r, OOA_CORRUPT, OOA_STAGE_RECONSTRUCTION, reason, offset);
-        case unsupported_heights: return fail(r, OOA_UNSUPPORTED, OOA_STAGE_RECONSTRUCTION, reason, offset);
-        case backend: return fail(r, OOA_DEPENDENCY_ERROR, OOA_STAGE_BASE, reason, offset);
-        case allocation: return fail(r, OOA_OUT_OF_MEMORY, OOA_STAGE_BASE, reason, offset);
-        default: return fail(r, OOA_CORRUPT, OOA_STAGE_BASE, reason, offset);
-        }
-    }
+    if (!pcm) return channel_error(r, pcm);
     // One epoch uses one sample clock and one speaker assignment.
     if (r.au && (r.rate != pcm.sample_rate || r.roles != pcm.speakers))
         return fail(r, OOA_UNSUPPORTED, OOA_STAGE_TIMELINE, "DTS format changed within epoch", r.bytes);
@@ -164,8 +175,8 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
 ooa_status process(ooa_dts_reader& r, std::span<const uint8_t> input, uint32_t* consumed,
                    ooa_frame** out) noexcept {
     const bool finish = input.empty();
-    if (r.diagnostic.status != OOA_OK || (r.draining && !finish)) return OOA_INVALID_STATE;
-    r.draining = finish;
+    if (r.diagnostic.status != OOA_OK || (r.phase == Phase::draining && !finish)) return OOA_INVALID_STATE;
+    r.phase = finish ? Phase::draining : Phase::feeding;
     const auto status = guarded([&]() -> ooa_status {
         ooa::DtsUhdDirectory directory;
         if (r.packets) {
@@ -235,6 +246,23 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 
 void OOA_CALL dts_destroy(ooa_dts_reader* reader) noexcept { delete reader; }
 
+ooa_status OOA_CALL dts_preroll(ooa_dts_reader* reader, const uint8_t* bytes, uint32_t count) noexcept {
+#ifdef OOA_HAVE_DTS
+    if (!reader || !bytes || !count) return OOA_INVALID_ARGUMENT;
+    if (reader->objects) return OOA_UNSUPPORTED;
+    if (reader->phase != Phase::initial || reader->diagnostic.status != OOA_OK) return OOA_INVALID_STATE;
+    const auto status = guarded([&]() -> ooa_status {
+        const auto pcm = reader->decoder.preroll({bytes, count});
+        return pcm ? OOA_OK : channel_error(*reader, pcm);
+    });
+    if (status < 0 && reader->diagnostic.status == OOA_OK)
+        return fail(*reader, status, OOA_STAGE_BASE, "DTS preroll failed", 0);
+    return status;
+#else
+    return OOA_UNSUPPORTED;
+#endif
+}
+
 ooa_status OOA_CALL dts_push(ooa_dts_reader* reader, const uint8_t* bytes, uint32_t count,
                              uint32_t* consumed, ooa_frame** out) noexcept {
     if (out) *out = nullptr;
@@ -268,7 +296,7 @@ ooa_status OOA_CALL dts_reset(ooa_dts_reader* reader, uint64_t epoch, int64_t sa
         reader->objects->decoder.reset();
     }
     reader->framer.reset();
-    reader->draining = false;
+    reader->phase = Phase::initial;
     reader->diagnostic = {};
     reader->epoch = epoch;
     reader->origin = offset;
@@ -286,7 +314,7 @@ ooa_status OOA_CALL dts_clone(const ooa_dts_reader* reader, uint64_t new_epoch, 
 #ifdef OOA_HAVE_DTS_UHD
     if (!reader) return OOA_INVALID_ARGUMENT;
     if (!reader->objects) return OOA_UNSUPPORTED;
-    if (reader->draining || reader->diagnostic.status != OOA_OK) return OOA_INVALID_STATE;
+    if (reader->phase == Phase::draining || reader->diagnostic.status != OOA_OK) return OOA_INVALID_STATE;
     return guarded([&]() -> ooa_status {
         *out = new ooa_dts_reader(*reader, new_epoch);
         return OOA_OK;

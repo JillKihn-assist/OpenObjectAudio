@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 11u
+#define OOA_ABI_MINOR 12u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1465,6 +1465,12 @@ typedef struct {
        speakers and stationary scene binaural with OOA_SCENE_CLONEABLE. */
     ooa_status(OOA_CALL* dts_clone)(const ooa_dts_reader*, uint64_t new_epoch, ooa_dts_reader**);
     ooa_status(OOA_CALL* renderer_clone)(const ooa_renderer*, uint64_t new_epoch, ooa_renderer**);
+    /* ABI 1.12. With OOA_CAP_DTS_DECODE, submit preceding Core/HD AUs in
+       order after create/reset and before any push/finish. One complete
+       AU per call in either input mode. Updates decoder history only.
+       No PCM is delivered and the first regular AU keeps the configured
+       byte and sample origins. Reset after any stream error. */
+    ooa_status(OOA_CALL* dts_preroll)(ooa_dts_reader*, const uint8_t*, uint32_t byte_count);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

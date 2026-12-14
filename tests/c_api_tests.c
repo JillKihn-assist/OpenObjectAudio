@@ -46,17 +46,22 @@ static void test_prefix(void) {
     for (size_t i = copied.written_size; i < sizeof(storage); ++i)
         CHECK(storage[i] == 0xcc);
 #if OOA_ABI_MINOR >= 10
-    /* ABI 1.9 ends at dts_frame_info. A capacity partway through either
+    /* ABI 1.9 ends at dts_frame_info. A capacity partway through a
        new entry must leave all bytes after the last whole pointer alone. */
     const size_t ends[] = {offsetof(ooa_api_v1, dts_clone), offsetof(ooa_api_v1, renderer_clone),
-                           offsetof(ooa_api_v1, renderer_clone) + sizeof(api.renderer_clone)};
-    for (size_t i = 0; i < 2; ++i) {
+                           offsetof(ooa_api_v1, renderer_clone) + sizeof(api.renderer_clone),
+#if OOA_ABI_MINOR >= 12
+                           offsetof(ooa_api_v1, dts_preroll) + sizeof(api.dts_preroll),
+#endif
+    };
+    for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {
             memset(storage, 0xcc, sizeof(storage));
             CHECK(ooa_get_api(1, 9, (uint32_t)cap, storage) == OOA_OK);
             memcpy(&copied, storage, ends[i]);
             CHECK(copied.written_size == ends[i] && copied.dts_frame_info == api.dts_frame_info);
             if (i) CHECK(copied.dts_clone == api.dts_clone);
+            if (i >= 2) CHECK(copied.renderer_clone == api.renderer_clone);
             for (size_t j = ends[i]; j < sizeof(storage); ++j) CHECK(storage[j] == 0xcc);
         }
     }

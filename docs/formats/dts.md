@@ -25,6 +25,19 @@ build/ooa_streams pack dts-hd input.dts output.iec
 - `backend_profile` 是基础解码器的标识，`height_units` 是实际还原四路高度的 AU 数，`fallback_units` 统计检测到的恢复或降级。文件中多种后端标识记作 `mixed`。采样率或扬声器身份变化时停止，删除本次创建的文件。输出路径必须是新文件。
 - `pack dts` 只接收独立 Core。`pack dts-hd` 保留 Core、对齐字节和扩展子流。IEC 61937 输出是压缩数据载波，禁止按 PCM 播放。
 
+## 声道流预卷
+
+跳转到使用 Core 残差的 XLL 帧时，先提供同一条流上连续的前置 AU。多声道集的首个恢复帧可能只提供兼容床，解码器用它建立历史，随后从目标位置输出已还原的声道。预卷期间仍校验扩展和声道绑定。
+
+```sh
+ooa_streams decode dts input.dts output.f32le --preroll 1
+ooa_streams decode dts movie.mkv track.f32le --coded-stream 1 --preroll 12
+```
+
+`--preroll N` 从输入起点按编码顺序解码 N 个完整 AU 并丢弃其 PCM。指定时报告另列 `preroll_units`，其余统计只计算输出的 AU。输入须在预卷后至少剩一个完整 AU。默认值 0 保留全部输出，遇到无法直接恢复高度的首帧返回错误。连续流的起点、预卷量和编辑时间由宿主选择。没有更早的输入时，`dts-bed` 可单独读取兼容声道。
+
+[ABI 1.12](../HOST_API.md#dts-声道预卷) 与 [Python](../PYTHON.md#dts-声道预卷) 可将前置 AU 和正式输入分别提交。该接口作用于 Core 与 DTS-HD。DTS-UHD 点对象使用[检查点](dts-uhd-objects.md#按区间导出)恢复元数据和渲染状态。
+
 ## 读取容器中的原始轨道
 
 用 `--with-file-io` 构建同一 FFmpeg 前缀，工具可在命令末尾接受 `--coded-stream N`。N 是 MKV、MP4 或 MOV 的从零开始的绝对流索引，计入视频和字幕。示例从第二条流提取 DTS 编码序列参与检查、解码或封装，磁盘无需中转裸流。
@@ -89,7 +102,7 @@ python3 -B tests/streams_oracle.py build/ooa_streams --ffmpeg /path/to/ffmpeg
 python3 -B tests/streams_tracks.py build/ooa_streams "$work/vectors" --ffmpeg /path/to/ffmpeg
 ```
 
-[制样程序](../../tests/fixtures/dts_reference.rs)先保存母带，再编码。主向量依次单独激励每一路，然后同时激励所有声道。额外八组覆盖分段数、单最低有效位、极值、脉冲、反相和静音。[验证程序](../../tests/dts_reference.py)按扬声器身份重排后逐字节比较，另检查冷启动与中途缺失高度的输出回滚。[AndroidX 抽取测试](https://github.com/androidx/media/pull/2485)两条静音流各 94 个 AU，用于验证分帧、兼容床和传输。商业发行音轨、独立对象参考及功放输出另行验收。
+[制样程序](../../tests/fixtures/dts_reference.rs)先保存母带，再编码。主向量依次单独激励每一路，然后同时激励所有声道。额外八组覆盖分段数、单最低有效位、极值、脉冲、反相和静音。[验证程序](../../tests/dts_reference.py)按扬声器身份重排后逐字节比较，另检查冷启动与中途缺失高度的输出回滚。[AndroidX 抽取测试](https://github.com/androidx/media/pull/2485)两条静音流各 94 个 AU，用于验证分帧、兼容床和传输。[双轨容器对照](../../tests/streams_tracks.py)在 MKV、MP4、MOV 中各检查一条固定 7.1.4 和一条 7.1 流，从第 12 个 AU（从 0 计）开始的输出与完整顺序解码的相应片段逐字节比较。商业发行音轨、独立对象参考及功放输出另行验收。
 
 ### 其他参考信号
 

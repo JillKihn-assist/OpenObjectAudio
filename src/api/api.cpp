@@ -220,7 +220,8 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          dts_diagnostic,
                          dts_frame_info,
                          dts_clone,
-                         renderer_clone};
+                         renderer_clone,
+                         dts_preroll};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

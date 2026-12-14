@@ -235,6 +235,49 @@ static void recovery(const uint8_t* first, uint32_t bytes, const uint8_t* residu
     api.dts_destroy(r);
 }
 
+#if OOA_ABI_MINOR >= 12
+static void preroll(const uint8_t* first, uint32_t bytes, const uint8_t* residual, uint32_t size) {
+    ooa_dts_reader* r = create(OOA_ACCESS_UNIT, OOA_DTS_AUTO);
+    CHECK(api.dts_preroll && api.dts_preroll(r, NULL, 0) == OOA_INVALID_ARGUMENT);
+    /* Both inputs carry the same Core. The independent bed on the first
+       AU gives a continuous reference without a cold recovery output. */
+    api.frame_release(packet(r, first, bytes));
+    ooa_frame* ref = packet(r, residual, size);
+    CHECK(api.dts_preroll(r, first, bytes) == OOA_INVALID_STATE);
+    CHECK(api.dts_reset(r, epoch, -samples, origin) == OOA_OK);
+    CHECK(api.dts_preroll(r, residual, size) == OOA_OK);
+    ooa_frame* f = packet(r, residual, size);
+    ooa_frame_info info = {.struct_size = sizeof(info)};
+    CHECK(api.frame_info(f, &info) == OOA_OK && info.signal_count == 12);
+    CHECK(info.epoch == epoch && info.start_sample == -samples && info.source_byte_offset == origin);
+    CHECK(info.sequence == 0 && info.access_unit == 0 && info.source_known);
+    ooa_dts_info details = {.struct_size = sizeof(details)};
+    CHECK(api.dts_frame_info(f, &details) == OOA_OK && details.standard_heights && !details.compatibility_fallback);
+    api.dts_destroy(r);
+    for (unsigned c = 0; c < 12; ++c)
+        CHECK(!memcmp(signal_at(f, c).samples, signal_at(ref, c).samples, samples * sizeof(float)));
+    api.frame_release(f);
+    api.frame_release(ref);
+
+    r = create(OOA_BYTE_STREAM, OOA_DTS_AUTO);
+    uint32_t used = 0;
+    CHECK(api.dts_push(r, first, 3, &used, &f) == OOA_NEED_INPUT && used == 3 && !f);
+    CHECK(api.dts_preroll(r, residual, size) == OOA_INVALID_STATE);
+    CHECK(api.dts_reset(r, epoch, -samples, origin) == OOA_OK);
+    /* Two contiguous AUs in a single preroll call are not one packet. */
+    CHECK(api.dts_preroll(r, first, 2 * bytes) == OOA_CORRUPT);
+    ooa_diagnostic d = {.struct_size = sizeof(d)};
+    CHECK(api.dts_diagnostic(r, &d) == OOA_OK && d.stage == OOA_STAGE_FRAMING);
+    CHECK(d.epoch == epoch && !d.byte_known && !d.au_known && !d.sample_known);
+    CHECK(api.dts_preroll(r, first, bytes) == OOA_INVALID_STATE);
+    CHECK(api.dts_reset(r, epoch, -samples, origin) == OOA_OK);
+    CHECK(api.dts_preroll(r, first, bytes) == OOA_OK);
+    CHECK(api.dts_finish(r, &f) == OOA_END && !f);
+    CHECK(api.dts_preroll(r, first, bytes) == OOA_INVALID_STATE);
+    api.dts_destroy(r);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     CHECK(api.dts_create && api.dts_destroy && api.dts_push && api.dts_finish);
@@ -256,5 +299,8 @@ int main(int argc, char** argv) {
     compare(data, fixed, 8);
     const uint32_t size = load(argv[1], "residual.dts", residual);
     recovery(data, fixed / units, residual, size);
+#if OOA_ABI_MINOR >= 12
+    if (api.abi_minor >= 12) preroll(data, fixed / units, residual, size);
+#endif
     return 0;
 }

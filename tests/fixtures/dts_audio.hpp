@@ -34,7 +34,7 @@ struct Bits {
 
 // TS 102 114 §5. Two 256-sample subframes, one active subband per
 // primary channel. Signed 8-bit samples, no predictors or Huffman coding.
-inline Bytes core(unsigned size = 192, bool surround = false) {
+inline Bytes core(unsigned size = 192, bool surround = false, unsigned amplitude = 16) {
     const unsigned channels = surround ? 5 : 2;
     Bits b;
     b.put(32, 0x7ffe8001);
@@ -58,7 +58,7 @@ inline Bytes core(unsigned size = 192, bool surround = false) {
         }
         for (unsigned c = 0; c < channels; ++c)
             for (unsigned i = 0; i < 8; ++i) {
-                const unsigned value = 16 * (c + 1);
+                const unsigned value = amplitude * (c + 1);
                 b.put(8, i % 2 ? 256 - value : value);
             }
         b.put(16, 0xffff);
