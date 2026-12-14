@@ -65,7 +65,7 @@ def matrix(rows, delta=None, precision=0, *, scales=(), channels=3, delta_bits=3
     return config + values + '111' + f'{delta_bits:04b}{precision:02b}' * len(rows) + changes
 
 
-def fourth(meaning=DYNAMIC, extension=3, *, time=0, check=0, values=None, controls=None,
+def fourth(meaning=DYNAMIC, extension=3, *, time=0, check=0, values=None,
            extra=b'', flagged=True, **kwargs):
     count = int(meaning[4], 16) + 1
     values = values or list(range(1, count + 1))
@@ -75,11 +75,6 @@ def fourth(meaning=DYNAMIC, extension=3, *, time=0, check=0, values=None, contro
         parts.append(segment(first, range(first + 1, end + 1), sync=sync, time=time))
     first = 8 if extension else 0
     last = segment(first, values[first:], sync=0x31ec, time=time, check=check, **kwargs)
-    if controls is not None:
-        # Replace the initial matrix-present flag just after the block size.
-        pos = 123 + 6 * count + 11
-        raw = bits(last)
-        last = pack(raw[:pos] + '1' + controls + raw[pos+1:].rstrip('0'))
     return unit(header(meaning, extension, flagged), parts + [last], extra, input_timing=(time-40) % 65536)
 
 
@@ -258,6 +253,27 @@ class FourthTests(unittest.TestCase):
                       bypass=[f'{n:03b}' for n in range(8)])
         self.decode(data, pcm([(-11, 22, -12 + n % 8) for n in range(40)]))
 
+    def test_signed_output_shift_range(self):
+        # Exercise both signs at every four-bit shift, including the inherited AU.
+        shifts = range(-8, 8)
+        data = fourth(BED, 0, values=[-61]*16, shifts=shifts) + minor(1, [63]*16)
+        expected = [[math.floor(x * Fraction(2)**shift) for shift in shifts]
+                    for x in (-61, 63) for _ in range(40)]
+        self.decode(data, pcm(expected))
+
+    def test_output_shift_after_bypass_before_assignment(self):
+        values = (-61, 63, 3)
+        controls = matrix([(2, 0, 0, 2, {0: 1, 1: -1})])
+        data = fourth(THREE, 0, values=values, controls=controls, steps=(0, 0, 2),
+                      lengths=(8, 32), shifts=(1, -2, -1), second_shifts=(-1, 1, -2),
+                      bypass=('00', '01', '10', '11'), assignment=(2, 0, 1))
+        data += minor(1, values, resize=True, change=matrix([(2, 0, 0, 0, {0: 1})]))
+        # First reconstruct -124 plus the two bypass bits. The next AU
+        # quantizes -61 to -64 and inherits the second block's right shift.
+        expected = [(15, (-124 + i%4)//2, -122) for i in range(8)]
+        expected += [(126, -31, -31)] * 32 + [(126, -16, -31)] * 40
+        self.decode(data, pcm(expected))
+
     def test_joint_prediction(self):
         # Six FIR taps and two IIR taps share a denominator of eight. The
         # explicit seeds (-28, 32) give prediction 38 at sample 8. Quantizing
@@ -309,6 +325,54 @@ class FourthTests(unittest.TestCase):
         expected = [(1 << 20, 22, start + i * step)
                     for start, step in [(0, 6552), (262144, 6552), (524288, -13104), (0, 0)]
                     for i in range(40)]
+        self.decode(data, pcm(expected))
+
+    def test_base_and_delta_configuration_are_independent(self):
+        values = (-61, 22, 33)
+        first = matrix([(2, 3, 0, 0, {0: 1})], [1], precision=1)
+        # A new row mask and coefficient scale. Reuse the four-bit signed
+        # delta fields and one fractional bit for the new numerators -2, 3.
+        second = matrix([(2, 2, 0, 0, {0: 1, 1: 2})])[:-1] + '110' + '1110' + '0011'
+        data = fourth(THREE, 0, values=values, controls=first)
+        data += minor(1, values, change=second) + minor(2, values)
+        data += minor(3, values, change='00') + minor(4, values, change='010')
+        data += minor(5, values, change='0110' + '1110' + '0011')
+        # Disabling interpolation clears the increment but retains its format.
+        base = Fraction(-61 + 2*22, 4)
+        step = Fraction(-2*(-61) + 3*22, 8)
+        stop = base + 2*step
+        intervals = [(Fraction(-61, 8), Fraction(-61, 16)), (base, step), (base + step, step),
+                     (stop, 0), (stop, 0), (stop, step)]
+        expected = [(-61, 22, math.floor(a + math.floor(d) * Fraction(i*819, 32768)))
+                    for a, d in intervals for i in range(40)]
+        self.decode(data, pcm(expected))
+
+    def test_second_block_reuses_scaled_increment(self):
+        values = (64, 22, 33)
+        first = matrix([(2, 2, 0, 0, {0: 1})], [1])
+        # Replace the base with 3/8 of column 1. The increment still reads
+        # 1/4 of column 0, even though that bit is absent in the new mask.
+        second = matrix([(2, 3, 0, 0, {1: 3})])[:-1] + '10'
+        data = fourth(THREE, 0, values=values, steps=(14, 0, 0), lengths=(13, 27),
+                      controls=first, second_controls=second)
+        data += minor(1, values, resize=True) + minor(2, values, change='00')
+        base = Fraction(3*22, 8)
+        step = 1 << 18
+        expected = [(1 << 20, 22, math.floor((step if i < 13 else base) + i*6552)) for i in range(40)]
+        expected += [(1 << 20, 22, math.floor(base + step + i*6552)) for i in range(40)]
+        expected += [(1 << 20, 22, math.floor(base + 2*step))] * 40
+        self.decode(data, pcm(expected))
+
+    def test_second_block_changes_rows_and_delta(self):
+        # The second row reads the new third column, then adds its bypass bit.
+        first = matrix([(1, 2, 0, 1, {0: 1})], [1])
+        second = matrix([(2, 3, 0, 0, {0: -1}), (1, 0, 0, 1, {2: -1})], [1, 0])
+        data = fourth(THREE, 0, values=(64, 22, 33), steps=(4, 0, 0), lengths=(32, 8),
+                      controls=first, second_controls=second, bypass=('0', '1'))
+        expected = [(1024, 256 + 256*i*819//32768 + i%2, 33) for i in range(32)]
+        for i in range(32, 40):
+            third = -128 + 128*i*819//32768
+            expected.append((1024, -third + i%2, third))
         self.decode(data, pcm(expected))
 
     def test_rounding_and_mask_order(self):
@@ -386,6 +450,22 @@ class FourthTests(unittest.TestCase):
         self.decode(fourth(THREE, 0, controls=matrix([(3, 2, 0, 0, {0: 1})])), error='invalid_matrix')
         self.decode(fourth(THREE, 0, controls=matrix([(2, 15, -1, 0, {0: 1})], [1], precision=3)),
                     error='unsupported_interpolation_precision')
+        # An inherited delta format can exceed Q18 when a base changes scale.
+        first = matrix([(2, 14, -1, 0, {0: 1})], [1], precision=3)
+        second = matrix([(2, 15, -1, 0, {0: 1})])[:-1] + '1100001'
+        self.decode(fourth(THREE, 0, controls=first, lengths=(8, 32), second_controls=second),
+                    error='unsupported_interpolation_precision')
+
+    def test_increment_and_endpoint_range(self):
+        # The negative endpoint is exactly representable in signed Q18.
+        controls = matrix([(2, 0, 6, 0, {0: 0})], [-128], delta_bits=8)
+        data = fourth(THREE, 0, controls=controls) + minor(1, (1, 2, 3), change='00')
+        expected = [(1, 2, -8192*i*819//32768) for i in range(40)] + [(1, 2, -8192)] * 40
+        self.decode(data, pcm(expected))
+        for increment, base in [(128, 0), (127, 1)]:
+            # 128 * 2^6 exceeds signed Q18, either on input or at the AU boundary.
+            controls = matrix([(2, 0, 6, 0, {0: base})], [increment], delta_bits=8)
+            self.decode(fourth(THREE, 0, controls=controls), error='matrix_coefficient_range')
 
     def test_misdeclared_prefix(self):
         # The combined count is correct, but only seven of the eight shared

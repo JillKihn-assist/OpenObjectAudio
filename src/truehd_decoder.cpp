@@ -95,36 +95,40 @@ struct Channel {
 struct Matrix {
     unsigned target{}, precision{}, bypass{}, dither_scale{};
     Row coefficients{};
-    unsigned mask{}, width{}, delta_bits{}, delta_precision{};
+    unsigned mask{}, width{}, scale_bits{}, delta_bits{}, delta_precision{};
     Row delta{};
+
+    static Sample coefficient(std::int64_t value) {
+        if (!std::in_range<Sample>(value)) throw Failure{"matrix_coefficient_range"};
+        return static_cast<Sample>(value);
+    }
 };
 
 struct Substream {
     TruehdRestart restart;
     detail::TruehdDither dither;
     unsigned flags{255}, length{8};
-    std::array<unsigned, max_channels> quant{}, shift{};
+    std::array<unsigned, max_channels> quant{};
+    std::array<int, max_channels> shift{};
     std::array<Channel, max_channels> channel{};
     std::array<Matrix, max_channels> matrices{};
     unsigned matrix_count{};
     bool interpolating{};
 
-    // 31EC transmits row descriptions together, then coefficients in
-    // ascending order of the set bits in each row's column mask.
+    // 31EC updates base and delta descriptions independently by row index.
+    // Keep both vectors in Q18 so a new base precision can reuse a delta.
     void fourth_matrix(Syntax& s) {
         if (s.read(1)) {
             if (s.read(1)) {
                 matrix_count = s.read(4) + 1;
                 for (unsigned i = 0; i < matrix_count; ++i) {
                     auto& m = matrices[i];
-                    m = {};
                     m.target = s.read(4);
                     const auto fraction = s.read(4);
                     const auto shift_code = s.read(3);
                     m.width = fraction + 2;
-                    // Six extra fractional bits cover all coefficient shifts
-                    // (-1 through +6) and all four delta precisions.
-                    m.precision = 7 + fraction - shift_code;
+                    m.precision = 18;
+                    m.scale_bits = m.precision + shift_code - 1 - fraction;
                     m.bypass = s.read(2);
                     m.dither_scale = s.read(4);
                     if (m.target > restart.last_matrix_channel) throw Failure{"invalid_matrix"};
@@ -135,13 +139,17 @@ struct Substream {
             }
             for (unsigned i = 0; i < matrix_count; ++i) {
                 auto& m = matrices[i];
+                m.coefficients = {};
                 for (unsigned j = 0; j <= restart.last_matrix_channel; ++j)
                     if (m.mask & (1U << j))
-                        m.coefficients[j] = s.signed_field(m.width) * 64;
+                        m.coefficients[j] = s.signed_field(m.width) * (1 << m.scale_bits);
             }
         }
         interpolating = s.read(1) != 0;
-        if (!interpolating) return;
+        if (!interpolating) {
+            for (unsigned i = 0; i < matrix_count; ++i) matrices[i].delta = {};
+            return;
+        }
         if (!matrix_count) throw Failure{"missing_matrix_config"};
         if (!s.read(1)) return;
         if (s.read(1)) {
@@ -149,19 +157,17 @@ struct Substream {
                 auto& m = matrices[i];
                 m.delta_bits = s.read(4);
                 m.delta_precision = s.read(2);
-                // Six internal guard bits plus up to 18 fractional bits
-                // verified for the signalled coefficient increment.
-                if (m.delta_bits && m.precision + m.delta_precision > 6 + 18)
-                    throw Failure{"unsupported_interpolation_precision"};
             }
         }
         for (unsigned i = 0; i < matrix_count; ++i) {
             auto& m = matrices[i];
             m.delta = {};
             if (!m.delta_bits) continue;
+            if (m.delta_precision > m.scale_bits) throw Failure{"unsupported_interpolation_precision"};
+            const auto scale = std::int64_t{1} << (m.scale_bits - m.delta_precision);
             for (unsigned j = 0; j <= restart.last_matrix_channel; ++j)
                 if (m.mask & (1U << j))
-                    m.delta[j] = s.signed_field(m.delta_bits + 1) * (64 >> m.delta_precision);
+                    m.delta[j] = Matrix::coefficient(s.signed_field(m.delta_bits + 1) * scale);
         }
     }
 
@@ -185,22 +191,19 @@ struct Substream {
         }
     }
 
-    void parameters(Syntax& s, unsigned frame) {
+    void parameters(Syntax& s) {
         // Bit zero gates the next presence mask itself. The other seven bits
         // run from block size (MSB) down to the per-channel entropy offset.
         const auto update = [&](unsigned bit) { return (flags & bit) && s.read(1); };
         if (update(0x01)) flags = s.read(8);
         if (update(0x80)) length = s.read(9);
         if (update(0x40)) {
-            if (restart.sync_word != 0x31ec) read_matrices(s);
-            else if (!frame) fourth_matrix(s);
-            else throw Failure{"unsupported_mid_unit_matrix"};
+            if (restart.sync_word == 0x31ec) fourth_matrix(s);
+            else read_matrices(s);
         }
         if (update(0x20)) {
-            for (unsigned i = 0; i <= restart.last_matrix_channel; ++i) {
-                shift[i] = s.read(4);
-                if (shift[i] > 7) throw Failure{"unsupported_output_shift"};
-            }
+            for (unsigned i = 0; i <= restart.last_matrix_channel; ++i)
+                shift[i] = s.signed_field(4);
         }
         if (update(0x10)) {
             for (unsigned i = 0; i <= restart.last_channel; ++i) quant[i] = s.read(4);
@@ -246,7 +249,8 @@ struct Substream {
                 // Round the delta dot product down before the Q15 time step.
                 // All additions have Q15 precision. The remaining low bits
                 // of the positive fraction cannot carry into the final floor.
-                // |delta| <= 16 * 2^23 * 2^21; tick <= 39 * 819 < 2^15.
+                // Q18 dot products have magnitude <= 16 * 2^23 * 2^31. The time step
+                // uses the AU sample index even when this block changes rows.
                 const auto fraction = acc & ((std::int64_t{1} << m.precision) - 1);
                 const auto tick = 819 * frame;
                 const auto noise = dither.q15(matrix_count - i, frame, m.dither_scale);
@@ -258,7 +262,8 @@ struct Substream {
             row[m.target] = static_cast<Sample>(value);
         }
         for (unsigned i = 0; i <= restart.last_matrix_channel; ++i) {
-            const auto value = std::int64_t{row[i]} * (1 << shift[i]);
+            const auto sample = std::int64_t{row[i]};
+            const auto value = shift[i] < 0 ? sample >> -shift[i] : sample * (1 << shift[i]);
             if (value < -8388608 || value > 8388607) throw Failure{"output_out_of_range"};
             row[i] = static_cast<Sample>(value);
         }
@@ -274,10 +279,10 @@ struct Substream {
         const unsigned limit = restart.sync_word == 0x31ea ? 4 : 2; // §4.6.1
         for (unsigned block = 0;; ++block) {
             if (block >= limit) throw Failure{"too_many_blocks"};
-            if (major && !block) parameters(s, frames);
+            if (major && !block) parameters(s);
             else if (s.read(1)) {
                 if (s.read(1)) throw Failure{"unexpected_restart"};
-                parameters(s, frames);
+                parameters(s);
             }
             if (length < 8 || length > samples.size() - frames) throw Failure{"bad_block_size"};
             for (unsigned i = 0; i < length; ++i, ++frames) read_row(s, samples[frames], final, frames);
@@ -285,16 +290,11 @@ struct Substream {
         }
         if (frames != samples.size()) throw Failure{"incomplete_frame"};
         if (interpolating) {
-            // Advance to the exact AU endpoint, not 40 rounded time steps.
-            // Bound the accumulated coefficients before the next dot product.
-            constexpr auto bound = 1 << 28;
+            // Only the final block's matrix advances at the AU boundary.
             for (unsigned i = 0; i < matrix_count; ++i) {
                 auto& m = matrices[i];
-                for (unsigned j = 0; j <= restart.last_matrix_channel; ++j) {
-                    m.coefficients[j] += m.delta[j];
-                    if (m.coefficients[j] < -bound || m.coefficients[j] > bound)
-                        throw Failure{"matrix_coefficient_range"};
-                }
+                for (unsigned j = 0; j <= restart.last_matrix_channel; ++j)
+                    m.coefficients[j] = Matrix::coefficient(std::int64_t{m.coefficients[j]} + m.delta[j]);
             }
         }
         const auto padding = static_cast<unsigned>((16 - s.bits.position() % 16) % 16);

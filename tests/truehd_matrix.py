@@ -24,33 +24,40 @@ def predictor(coefficients, *, precision=8, scale=0, state=None, state_bits=9, s
 
 
 def segment(first, residuals, *, steps=(), shifts=(), assignment=(), matrices=(), bypass=('',),
-            sync=0x31ea, time=0, check=0, noise=0, lengths=(40,), filters=None, seed=0, dither_shift=0):
+            sync=0x31ea, time=0, check=0, noise=0, lengths=(40,), filters=None, seed=0, dither_shift=0,
+            controls=None, second_controls=None, second_shifts=()):
     channels = first + len(residuals)
     steps = steps or (0,) * channels
     shifts = shifts or (0,) * channels
     assignment = assignment or range(channels)
 
+    def shift_fields(values):
+        return '1' + ''.join(f'{n % 16:04b}' for n in values) if values else '0'
+
     bits = '10'  # Parameter update without a restart header.
     if time is not None:
         fields = f'{sync:014b}{time:016b}{first:04b}' + f'{channels-1:04b}' * 2
-        fields += f'{dither_shift:04b}{seed:023b}{max(shifts):04b}{8+max(steps[first:]):05b}' + '11000' * 2
+        max_shift = max(0, *shifts, *second_shifts)
+        fields += f'{dither_shift:04b}{seed:023b}{max_shift:04b}{8+max(steps[first:]):05b}' + '11000' * 2
         fields += f'0{check:08b}' + '0' * 16 + ''.join(f'{dest:06b}' for dest in assignment)
         crc = polynomial_mod(int(fields, 2), 0x11d)
         bits = '11' + fields + f'{crc:08b}'
     bits += '01' + f'{lengths[0]:09b}'
-    bits += '1' + f'{len(matrices):04b}' if matrices else '0'
+    if matrices:
+        controls = f'{len(matrices):04b}'
     for target, fraction, has_bypass, numerators in matrices:
-        bits += f'{target:04b}{fraction:04b}{has_bypass:01b}'
+        controls += f'{target:04b}{fraction:04b}{has_bypass:01b}'
         width = fraction + 2
         for source in range(channels + (2 if sync == 0x31ea else 0)):
             if source in numerators:
                 value = numerators[source] % (1 << width)
-                bits += '1' + f'{value:0{width}b}'
+                controls += '1' + f'{value:0{width}b}'
             else:
-                bits += '0'
+                controls += '0'
         if sync == 0x31eb:
-            bits += f'{noise:04b}'
-    bits += '1' + ''.join(f'{n:04b}' for n in shifts)
+            controls += f'{noise:04b}'
+    bits += '1' + controls if controls is not None else '0'
+    bits += shift_fields(shifts)
     bits += '1' + ''.join(f'{n:04b}' for n in steps)
 
     # Book 0, no offset. Eight raw bits per coded channel.
@@ -58,7 +65,9 @@ def segment(first, residuals, *, steps=(), shifts=(), assignment=(), matrices=()
     samples = ''.join(f'{x+128:08b}' for x in residuals)
     for block, length in enumerate(lengths):
         if block:
-            bits += '01001' + f'{length:09b}' + '000'
+            bits += '01001' + f'{length:09b}'
+            bits += '1' + second_controls if second_controls is not None else '0'
+            bits += shift_fields(second_shifts) + '0'
         for column in range(first, channels):
             if block and (block, column) not in filters:
                 bits += '0'
