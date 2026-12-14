@@ -257,8 +257,7 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
     SceneElement el{ElementId(input.element_id)};
     if (input.kind != OOA_OBJECT && input.kind != OOA_DIRECT_SPEAKERS && input.kind != OOA_HOA && input.iamf_gains.count)
         return OOA_INVALID_ARGUMENT;
-    if (input.kind != OOA_HOA && input.struct_size >= OOA_END_FIELD(ooa_element_desc, hoa_normalization) &&
-        (input.hoa_components.count || input.hoa_normalization))
+    if (input.kind != OOA_HOA && (input.hoa_components.count || input.hoa_normalization || input.reserved_hoa))
         return OOA_INVALID_ARGUMENT;
     if (input.kind == OOA_DIRECT_SPEAKERS) {
         if (input.signal_count != input.speakers.count || input.motions.count || input.surround_side_pair > 1)

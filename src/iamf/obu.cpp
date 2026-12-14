@@ -37,8 +37,13 @@ Framing frame_obu(std::span<const std::uint8_t> bytes, Obu& obu) {
     if (bytes.size() - obu.header < obu.payload) return Framing::need_more;
     const auto within = bytes.first(obu.size());
     std::size_t at = obu.header;
-    if (audio_frame(obu.type) && (bytes[0] & 0x02))
-        if (!read_leb128(within, at) || !read_leb128(within, at)) return Framing::invalid_header;
+    obu.trim = {};
+    if (audio_frame(obu.type) && (bytes[0] & 0x02)) {
+        const auto end = read_leb128(within, at);
+        const auto start = read_leb128(within, at);
+        if (!end || !start) return Framing::invalid_header;
+        obu.trim = {*start, *end};
+    }
     if (bytes[0] & 0x01) {
         const auto extension = read_leb128(within, at);
         if (!extension || *extension > within.size() - at) return Framing::invalid_header;
