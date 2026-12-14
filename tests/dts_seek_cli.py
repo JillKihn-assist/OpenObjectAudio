@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Compare DTS-UHD range exports with the edited PCM of a sequential render."""
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from cli_tests import wav_payload
+from dts_mp4_cli import clip, rows
+from dts_mp4_fixture import mp4, pcm_track, track
+
+
+class DtsSeekTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.features = json.loads(subprocess.check_output([cli, "capabilities"]))["features"]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        subprocess.run([fixture, self.work], check=True)
+        self.smooth = self.work / "smooth.dtsuhd"
+        self.double = self.work / "double-rate.dtsuhd"
+        self.movie = self.work / "input.mp4"
+        self.ranges = self.work / "ranges.tsv"
+        self.wav = self.work / "out.wav"
+        self.report = self.work / "out.wav.jsonl"
+
+    def render(self, source, target, *options):
+        result = subprocess.run([cli, "render", source, "--target", target, *options,
+                                 "--overwrite", "--output", self.wav], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        wave = self.wav.read_bytes()
+        offset = wave.index(b"fmt ") + 8
+        size, = struct.unpack_from("<I", wave, offset - 4)
+        return wave[offset:offset+size], wav_payload(self.wav), rows(self.report.read_text(encoding="utf-8"))
+
+    def compare(self, source, cuts, *options, target="5.1.2", rate=48000, seek=()):
+        fmt, pcm, report = self.render(source, target, *options)
+        channels = 2 if target in ("2.0", "binaural") else 8
+        self.assertEqual(struct.unpack_from("<HI", fmt, 2), (channels, rate))
+        self.assertEqual(len(pcm), report[-1]["exported_samples"] * channels * 4)
+        lines = [f"{start}\t{count}" if i else f"{start} {count}" for i, (start, count) in enumerate(cuts)]
+        self.ranges.write_text("\n".join(lines), encoding="ascii")
+        actual_fmt, actual, report = self.render(source, target, *options, "--ranges", self.ranges, *seek)
+        self.assertEqual(actual_fmt, fmt)
+        requests = [row for row in report if row["type"] == "range"]
+        self.assertEqual([(r["start"], r["count"]) for r in requests], cuts)
+        end = report[-1]
+        self.assertEqual((end["type"], end["exported_samples"]), ("end", sum(n for _, n in cuts)))
+        self.assertEqual(len(actual), end["exported_samples"] * channels * 4)
+        offset = 0
+        for row in requests:
+            start, count = row["start"], row["count"]
+            self.assertEqual(clip(actual, offset, offset + count, channels),
+                             clip(pcm, start, start + count, channels), f"range {start} + {count}")
+            offset += count
+        return requests, end["checkpoints"]
+
+    def test_raw_predictive_history_and_budget(self):
+        # Repeating the same sync + predictive pair retains object gain history.
+        raw = self.work / "repeated.dtsuhd"
+        raw.write_bytes(self.smooth.read_bytes() * 12)
+        cuts = [(12287, 1), (511, 514), (0, 1), (7168, 531), (511, 514), (12031, 257)]
+        for limit in (1, 3, 32):
+            with self.subTest(limit=limit):
+                requests, saved = self.compare(raw, cuts, seek=("--interval", "512", "--max-checkpoints", str(limit)))
+                self.assertLessEqual(saved, limit)
+                self.assertLessEqual(len({r["checkpoint_frame"] for r in requests}), saved)
+                for r in requests:
+                    point = r["checkpoint_frame"]
+                    self.assertEqual(r["preroll_frames"], r["start"] - point)
+                    self.assertGreater(r["bytes_read"], 0)
+                    if limit == 1:
+                        self.assertEqual(point, 0)
+                    elif limit == 32:
+                        self.assertEqual(point, r["start"] // 512 * 512)
+                if limit > 1:
+                    self.assertGreater(requests[0]["checkpoint_frame"], 0)
+                    self.assertLess(requests[0]["bytes_read"], raw.stat().st_size)
+
+    def test_interleaved_edits_and_source_checkpoints(self):
+        # Movie clock 90 kHz. The 48 kHz edits select [2,59), [4612,4741)
+        # and [8064,8192). The 96 kHz edits select [386,3458), [32256,32768).
+        smooth = track(self.smooth, repeat=8, clock=96000, edits=((3, 107), (9223, 241), (16128, 240)), edit_version=1)
+        double = track(self.double, repeat=8, edits=((193, 2880), (16128, 480)))
+        for fragmented in (False, True):
+            with self.subTest(fragmented=fragmented):
+                data, _ = mp4(pcm_track(), smooth, double, fragmented=fragmented, fragment_size=2)
+                self.movie.write_bytes(data)
+                cuts = [(57, 1), (56, 143), (313, 1), (0, 57), (186, 128)]
+                requests, _ = self.compare(self.movie, cuts, "--stream", "1", seek=("--interval", "512"))
+                self.assertEqual([r["checkpoint_frame"] for r in requests], [4608, 0, 7680, 0, 7680])
+                self.assertEqual((requests[0]["preroll_frames"], requests[0]["bytes_read"]),
+                                 (4, len(smooth.samples[9])))
+                cuts = [(3072, 512), (3071, 2), (0, 12), (3583, 1)]
+                requests, _ = self.compare(self.movie, cuts, "--stream", "2", rate=96000, seek=("--interval", "2048"))
+                self.assertEqual([r["checkpoint_frame"] for r in requests], [30720, 2048, 0, 30720])
+                self.assertEqual((requests[0]["preroll_frames"], requests[0]["bytes_read"]),
+                                 (1536, len(double.samples[-1])))
+
+    def test_binaural_history_and_delayed_tail(self):
+        if not self.features["scene_binaural"]:
+            self.skipTest("scene binaural renderer unavailable")
+        # Keep the last 512 frames, including the 255 delayed samples at EOF.
+        edited = track(self.smooth, repeat=12, edits=((543, 960), (11776, 960)))
+        self.movie.write_bytes(mp4(edited, fragmented=True, fragment_size=2)[0])
+        cuts = [(1023, 1), (511, 260), (512, 512), (769, 255), (0, 1), (1023, 1)]
+        for filters in ((), ("--binaural-filters", "oar-direct")):
+            with self.subTest(filters=filters):
+                requests, _ = self.compare(self.movie, cuts, *filters, target="binaural", seek=("--interval", "1024"))
+                self.assertGreater(requests[0]["checkpoint_frame"], 0)
+
+    def test_default_options_and_stereo(self):
+        self.compare(self.double, [(2047, 3), (4095, 1), (0, 4096)], target="2.0", rate=96000)
+
+    def reject(self, *args):
+        before = {p: p.read_bytes() for p in self.work.iterdir()}
+        result = subprocess.run([cli, *args], capture_output=True, text=True)
+        self.assertIn(result.returncode, (1, 2), (args, result.stderr))
+        self.assertEqual({p: p.read_bytes() for p in self.work.iterdir()}, before)
+
+    def test_reject_invalid_ranges_and_preserve_outputs(self):
+        # Only 448 samples are visible, even though the source contains 1024.
+        data, offsets = mp4(track(self.smooth, edits=((64, 840),)))
+        self.movie.write_bytes(data)
+        args = ("render", self.movie, "--target", "5.1.2", "--ranges", self.ranges, "--output", self.wav)
+        for schedule in ("", "1", "0 0", "-1 1", "1 -1", "0 1 2", "3x 4", "1 18446744073709551615",
+                         "447 2", "448 1"):
+            with self.subTest(schedule=schedule):
+                self.ranges.write_text(schedule, encoding="ascii")
+                self.reject(*args)
+        self.render(self.movie, "5.1.2")
+        self.ranges.write_text("0 1\n448 1\n", encoding="ascii")
+        self.reject(*args, "--overwrite")
+        self.ranges.write_text("0 1\n", encoding="ascii")
+        self.reject(*args)
+        data[offsets[0][-1] + 13] ^= 1  # Bad predictive metadata CRC beyond the selected edit.
+        self.movie.write_bytes(data)
+        self.reject(*args, "--overwrite")
+
+    def test_ranges_file_is_protected_from_overwrite(self):
+        for path in (self.wav, self.report):
+            with self.subTest(path=path.name):
+                path.write_text("0 1\n", encoding="ascii")
+                self.reject("render", self.smooth, "--target", "2.0", "--ranges", path,
+                            "--output", self.wav, "--overwrite")
+
+    def test_option_scope(self):
+        self.ranges.write_text("0 1\n", encoding="ascii")
+        self.reject("inspect", self.smooth, "--ranges", self.ranges)
+        args = ("render", self.smooth, "--target", "2.0", "--output", self.wav)
+        for option in ("--interval", "--max-checkpoints"):
+            with self.subTest(option=option):
+                self.reject(*args, option, "512")
+                for value in ("0", "-1"):
+                    self.reject(*args, "--ranges", self.ranges, option, value)
+        if self.features["joc"] and self.features["oamd_render"]:
+            self.reject("render", Path(__file__).with_name("c_api_room.ec3"), "--target", "5.1",
+                        "--ranges", self.ranges, "--output", self.wav)
+
+
+if __name__ == "__main__":
+    cli, fixture = sys.argv[1:3]
+    unittest.main(argv=[sys.argv[0], *sys.argv[3:]])

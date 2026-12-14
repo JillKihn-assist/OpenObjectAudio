@@ -264,6 +264,9 @@ class FileConsumerTests(unittest.TestCase):
         self.assertIs(caps["features"]["dts_decode"], available and args.dts)
         self.assertIs(caps["features"]["dts_fixed_heights"], available and args.dts)
         self.assertIs(caps["features"]["dts_uhd_objects"], available and args.dts_uhd)
+        seek = caps["abi_minor"] >= 10 and args.dts_uhd
+        self.assertIs(caps["dts_uhd_seek"], seek and caps["features"]["scene_render"])
+        self.assertIs(caps["dts_uhd_binaural_seek"], seek and caps["features"]["scene_binaural"])
 
     def test_truehd_capabilities(self):
         caps = json.loads(self.run_cli("capabilities").stdout)

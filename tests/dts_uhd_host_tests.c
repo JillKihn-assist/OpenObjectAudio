@@ -62,13 +62,14 @@ static void endpoint(ooa_endpoint state, unsigned channel, enum route route, uns
     CHECK(state.gain == gain[channel]);
 }
 
-static void verify(const ooa_frame* frame, enum route route, unsigned au, uint32_t offset, uint32_t bytes) {
+static void verify(const ooa_frame* frame, enum route route, unsigned au, uint32_t offset, uint32_t bytes,
+                   uint64_t expected_epoch) {
     const unsigned samples = route == crossing ? 2 * tick : tick;
     const unsigned base = route == crossing ? 0 : au * tick;
     ooa_frame_info info = {.struct_size = sizeof(info)};
     CHECK(api.frame_info(frame, &info) == OOA_OK && info.profile == OOA_SCENE_PROFILE);
     CHECK(info.intent == OOA_COMPLETE_SCENE && info.base_decoded && info.scene_bound);
-    CHECK(info.epoch == epoch && info.start_sample == start + au * samples);
+    CHECK(info.epoch == expected_epoch && info.start_sample == start + au * samples && info.sequence == au);
     CHECK(info.source_known && info.access_unit == au && info.source_byte_offset == origin + offset);
     CHECK(info.sample_rate == 48000 && info.sample_count == samples);
     CHECK(info.element_count == 2 && info.signal_count == 2 && info.update_count == 2 * (samples / tick));
@@ -168,7 +169,7 @@ static void stream(const uint8_t* data, uint32_t size, uint32_t split, enum rout
             }
         }
         CHECK(status == OOA_OK && frame && au < 2);
-        verify(frame, route, au, au ? split : 0, au ? size - split : split);
+        verify(frame, route, au, au ? split : 0, au ? size - split : split, epoch);
         api.frame_release(frame);
         ++au;
     }
@@ -189,7 +190,7 @@ static void truncated_update(const uint8_t* data, uint32_t size, uint32_t split)
     CHECK(d.byte_known && d.source_byte_offset == origin + split && d.au_known && d.access_unit == 1);
     CHECK(d.sample_known && d.sample == start + tick);
     api.dts_destroy(reader);
-    verify(held, surrounds, 0, 0, split);
+    verify(held, surrounds, 0, 0, split, epoch);
     api.frame_release(held);
 }
 
@@ -218,8 +219,8 @@ static void packets(const uint8_t* data, uint32_t size, uint32_t split, enum rou
     api.frame_release(out);
     api.dts_destroy(reader);
 
-    verify(frames[0], route, 0, 0, split);
-    verify(frames[1], route, 1, split, size - split);
+    verify(frames[0], route, 0, 0, split, epoch);
+    verify(frames[1], route, 1, split, size - split, epoch);
     if (supported(OOA_CAP_SCENE_RENDER)) render(frames, route);
     api.frame_release(frames[0]);
     api.frame_release(frames[1]);
@@ -241,10 +242,90 @@ static void damaged_payload(uint8_t* data, uint32_t split, uint32_t mode) {
     api.dts_destroy(reader);
 }
 
+#if OOA_ABI_MINOR >= 10
+static void checkpoint(const uint8_t* data, uint32_t size, uint32_t split, uint32_t mode, uint32_t prefix) {
+    ooa_dts_reader* source = create(mode);
+    ooa_frame* frame = NULL;
+    uint32_t used;
+    CHECK(api.dts_push(source, data, split, &used, &frame) == OOA_OK && frame && used == split);
+    api.frame_release(frame);
+    if (prefix) {
+        CHECK(api.dts_push(source, data + split, prefix, &used, &frame) == OOA_NEED_INPUT);
+        CHECK(!frame && used == prefix);
+    }
+    ooa_dts_reader* copy = NULL;
+    CHECK(api.dts_clone(source, epoch + 1, &copy) == OOA_OK && copy && copy != source);
+    if (!prefix) {
+        /* A short packet fails immediately. A stream waits for EOF.
+           Both diagnostics refer to the start of the predictive AU. */
+        ooa_dts_reader* partial = NULL;
+        CHECK(api.dts_clone(copy, epoch + 2, &partial) == OOA_OK && partial);
+        ooa_status status = api.dts_push(partial, data + split, 1, &used, &frame);
+        CHECK(!frame && used == 1);
+        if (mode == OOA_BYTE_STREAM) {
+            CHECK(status == OOA_NEED_INPUT);
+            status = api.dts_finish(partial, &frame);
+        }
+        CHECK(status == OOA_TRUNCATED && !frame);
+        ooa_diagnostic d = {.struct_size = sizeof(d)};
+        CHECK(api.dts_diagnostic(partial, &d) == OOA_OK && d.epoch == epoch + 2);
+        CHECK(d.byte_known && d.source_byte_offset == origin + split && d.access_unit == 1 && d.sample == start + tick);
+        ooa_dts_reader* invalid = partial;
+        CHECK(api.dts_clone(partial, epoch + 3, &invalid) == OOA_INVALID_STATE && !invalid);
+        api.dts_destroy(partial);
+    }
+
+    /* Destroy the original before resuming the copy. The update carries
+       only new azimuths, inheriting both chunk IDs, gains and smoothing. */
+    const uint32_t remaining = size - split - prefix;
+    for (unsigned i = 0; i < 2; ++i) {
+        ooa_dts_reader* reader = i ? copy : source;
+        CHECK(api.dts_push(reader, data + split + prefix, remaining, &used, &frame) == OOA_OK);
+        CHECK(frame && used == remaining);
+        verify(frame, surrounds, 1, split, size - split, epoch + i);
+        for (unsigned j = 0; j < 2; ++j) {
+            ooa_element_view e = {.struct_size = sizeof(e)};
+            CHECK(api.frame_element(frame, j, &e) == OOA_OK);
+            CHECK(e.gain_smoothing == (channel_of(e.element_id) ? 0.9999 : 0.9978));
+        }
+        api.frame_release(frame);
+        CHECK(api.dts_finish(reader, &frame) == OOA_END && !frame);
+        ooa_dts_reader* invalid = reader;
+        CHECK(api.dts_clone(reader, epoch + 2, &invalid) == OOA_INVALID_STATE && !invalid);
+        api.dts_destroy(reader);
+    }
+}
+
+static void checkpoints(const char* dir, uint8_t* data) {
+    const uint32_t size = load(dir, "smooth.dtsuhd", data);
+    const uint32_t split = size / 2 + 8;
+    CHECK(split + 1 < size);
+    checkpoint(data, size, split, OOA_ACCESS_UNIT, 0);
+    checkpoint(data, size, split, OOA_BYTE_STREAM, 0);
+    checkpoint(data, size, split, OOA_BYTE_STREAM, 1);
+    checkpoint(data, size, split, OOA_BYTE_STREAM, size - split - 1);
+
+    if (supported(OOA_CAP_DTS_DECODE)) {
+        const ooa_dts_config cfg = {.struct_size = sizeof(cfg), .presentation = OOA_DTS_AUTO};
+        ooa_dts_reader* reader = NULL;
+        CHECK(api.dts_create(&cfg, &reader) == OOA_OK && reader);
+        ooa_dts_reader* copy = reader;
+        CHECK(api.dts_clone(reader, epoch + 1, &copy) == OOA_UNSUPPORTED && !copy);
+        api.dts_destroy(reader);
+    }
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     CHECK(supported(OOA_CAP_DTS_UHD_OBJECTS));
     uint8_t data[capacity];
+#if OOA_ABI_MINOR >= 10
+    if (api.abi_minor >= 10) {
+        CHECK(api.dts_clone);
+        checkpoints(argv[1], data);
+    }
+#endif
     for (enum route route = crossing; route <= surrounds; ++route) {
         const uint32_t size = load(argv[1], route == crossing ? "objects.dtsuhd" : "movement.dtsuhd", data);
         /* Movement has the same amount of XLL data in both packets. The

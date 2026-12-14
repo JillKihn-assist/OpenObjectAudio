@@ -16,6 +16,19 @@ void dts_tracks(const ooa_api_v1 &api, const std::filesystem::path &path, const 
 const DtsTrack &dts_track(const DtsMovie &movie, std::optional<unsigned> stream);
 std::vector<Window> dts_windows(const DtsTrack &track, uint32_t movie_clock);
 
+struct DtsRanges {
+    std::string file;
+    uint64_t interval{24000};
+    size_t max_checkpoints{128};
+};
+
+void render_dts_ranges(const std::filesystem::path &input, const DtsTrack *track, uint32_t movie_clock,
+                       const DtsRanges &ranges, const std::string &target, const std::string &filters,
+                       const std::filesystem::path &wave, std::ostream &report);
+
+std::span<const uint8_t> read_dts_sample(std::istream &, const DtsTrack &, size_t packet, std::span<uint8_t>);
+void check_dts_sample(const DtsTrack &, size_t packet, uint32_t rate, uint32_t count, uint32_t signals);
+
 // The reader owns each frame for the duration of the callback.
 // An empty callback probes just the first sample for the MP4 catalogue.
 void read_dts_uhd(const ooa_api_v1 &api, const std::filesystem::path &path, uint64_t epoch, const DtsTrack *track,

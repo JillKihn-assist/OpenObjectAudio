@@ -43,7 +43,7 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 [`tools/build_sdk.py`](../../docs/SDK_BUILD.md) 在迁移安装目录后自动运行本工程，并传入构建树中可用的测试素材生成器。手工配置可选用以下参数。
 
 - `-DOOA_TEST_FIXTURE=/path/to/build/ooa_cli_fixture` 生成多节目、多 dependent 与配置变化输入。
-- `-DOOA_DTS_TEST_FIXTURE=/path/to/build/ooa_dts_host_fixture` 生成 DTS 读取测试素材。
+- `-DOOA_DTS_TEST_FIXTURE=/path/to/build/ooa_dts_host_fixture` 生成 DTS 读取测试素材。启用 `dts_uhd_objects` 与 `scene_render` 时，`ooa.installed_dts_seek` 同时核验 C++20 随机访问宿主。
 - `-DOOA_ADM_FIXTURE_DIR=/path/to/fixtures` 指定 `ooa_adm_c_api_fixture DIR` 写入的目录，验证 Python 的 ADM 读取。
 
 ADM 与 IAMF/OAR 的 C 接口分别由相应的纯 C 工程验收。[ADM/BW64](../installed_adm_c/README.md) · [IAMF/OAR](../installed_iamf_c/README.md)

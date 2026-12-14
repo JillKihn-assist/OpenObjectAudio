@@ -84,6 +84,8 @@ flowchart TD
 
 IAMF 和 DTS-UHD 共用 [MP4 索引读取器](../src/container/mp4_index.hpp)，按轨道 ID 解析采样表、媒体时间与分片。IAMF 适配器负责 `iacb` 描述符与预卷组，DTS-UHD 适配器负责 `udts`、同步点和访问单元边界。CLI 通过现有 DTS C 接口逐包解码，DTS-UHD 和 TrueHD 共用编辑区间到 PCM 样本的换算。
 
+DTS-UHD 的[宿主索引](../include/ooa/dts_uhd_seek.hpp)在完整访问单元边界同时保存解码与场景渲染状态。读取器负责逻辑块和对象预测，渲染器负责各对象的扬声器增益与双耳滤波历史。不可变布局在副本间共享，恢复后按需创建独立计算器。静态双耳检查点只保存有数据的完整声道块、当前未满块和待交付输出，按原环形缓冲位置恢复。文件读取与编辑时间轴由宿主管理。
+
 `ooa_transport_host` 通过独立的[传输 ABI](TRANSPORT_API.md)交付压缩载波，输入为已划分的访问单元。它与 `libooa` 各自持有句柄，调用方选择解码或原码封装。macOS 的 `ooa_hdmi` 进程只读设备属性，设备框架留在该可执行目标。
 
 ### 3.1 JOC 的首条处理路径

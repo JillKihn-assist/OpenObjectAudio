@@ -11,10 +11,11 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     auto status = input(query, q, OOA_END_FIELD(ooa_capability_query, feature));
     if (status != OOA_OK)
         return status;
-    const bool smoothing = q.feature == OOA_CAP_SCENE_RENDER || q.feature == OOA_CAP_SCENE_BINAURAL ||
-                           q.feature == OOA_CAP_DTS_UHD_OBJECTS;
+    const bool scene = q.feature == OOA_CAP_SCENE_RENDER || q.feature == OOA_CAP_SCENE_BINAURAL ||
+                       q.feature == OOA_CAP_DTS_UHD_OBJECTS;
+    constexpr uint32_t scene_flags = OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE;
     if (q.required_flags &&
-        !(smoothing && q.required_flags == OOA_FRAME_GAIN_SMOOTHING) &&
+        !(scene && (q.required_flags & ~scene_flags) == 0) &&
         !(q.feature == OOA_CAP_TRUEHD_DECODE && q.required_flags == OOA_TRUEHD_NATIVE_RATES) &&
         !(q.feature == OOA_CAP_TRUEHD_BINAURAL && q.required_flags == OOA_TRUEHD_CLONEABLE))
         return OOA_UNSUPPORTED;
@@ -216,7 +217,9 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          dts_finish,
                          dts_reset,
                          dts_diagnostic,
-                         dts_frame_info};
+                         dts_frame_info,
+                         dts_clone,
+                         renderer_clone};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

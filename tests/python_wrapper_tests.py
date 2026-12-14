@@ -219,6 +219,33 @@ class WrapperTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.library.dts_reader(**options)
 
+    def test_clone_capability_requires_negotiated_entry(self):
+        features = self.library.capabilities()
+        for feature in ("dts_uhd_objects", "scene_render", "scene_binaural"):
+            self.assertEqual(self.library.can_clone(feature), features[feature])
+        # Ask the real library for shorter prefixes. Even a complete pointer
+        # must be ignored if the provider advertises the previous minor.
+        entry = self.library._dll.ooa_get_api
+        for minor, size, dts in ((9, ctypes.sizeof(ooa.Table), False),
+                                 (10, ooa.Table.renderer_clone.offset - 1, False),
+                                 (10, ctypes.sizeof(ooa.Table) - 1, True)):
+            def prefix(major, minimum, capacity, out):
+                result = entry(major, minimum, min(capacity, size), out)
+                ctypes.cast(out, ctypes.POINTER(ooa.Table)).contents.abi_minor = minor
+                return result
+
+            with self.subTest(minor=minor, size=size), patch.object(ctypes, "CDLL") as load:
+                load.return_value.ooa_get_api = prefix
+                short = ooa.Library(library_path)
+                self.assertFalse(short.can_clone("scene_render"))
+                self.assertEqual(short.can_clone("dts_uhd_objects"), dts and features["dts_uhd_objects"])
+                if features["dts_uhd_objects"] and not dts:
+                    with short.dts_reader(presentation="uhd_objects") as reader:
+                        with self.assertRaises(ooa.Error) as failure:
+                            reader.clone(1)
+                        self.assertEqual(failure.exception.status_name, "abi_mismatch")
+                        self.assertIs(reader.finish(), ooa.END)
+
     def test_render_plan_table(self):
         plan = ctypes.c_void_p()
         if not self.library.capabilities()["oamd_prepare"]:
@@ -585,6 +612,63 @@ class DtsReaderTests(unittest.TestCase):
                     for actual, expected in zip(audio.planes[:2], front):
                         self.assertLess(max(abs(a - b) for a, b in zip(actual, expected)), 1e-6)
                     self.assertLess(max(abs(v) for plane in audio.planes[2:] for v in plane), 1e-6)
+
+    def test_uhd_clone_in_partial_predictive_frame(self):
+        self.require("dts_uhd_objects")
+        base, epoch = (1 << 35) + 3, (1 << 64) - 1
+        with self.library.dts_reader(presentation="uhd_objects", epoch=4, start_sample=-123,
+                                     source_byte_offset=base) as reader:
+            used, first = reader.push(self.smooth)
+            with first:
+                split = first.dts_info().access_unit_bytes
+            cut = split + 13
+            self.assertEqual(reader.push(self.smooth[used:cut]), (cut - used, None))
+            with self.assertRaises(ValueError):
+                reader.clone(1 << 64)
+            branch = reader.clone(epoch)
+            self.addCleanup(branch.close)
+            second, = reader.decode([self.smooth[cut:]])
+            with second:
+                expected = second.copy()
+            self.assertEqual(expected.epoch, 4)
+            with self.assertRaises(ooa.Error) as failure:
+                reader.clone(8)
+            self.assertEqual(failure.exception.status_name, "invalid_state")
+        with self.assertRaises(ooa.ClosedError):
+            reader.clone(5)
+        with branch:
+            second, = branch.decode((self.smooth[cut:-1], self.smooth[-1:]))
+            branch.reset()
+            self.assertEqual(branch.epoch, 0)
+        with second:
+            info = second.info()
+            self.assertEqual((info.epoch, info.start_sample, info.access_unit, info.source_byte_offset),
+                             (epoch, 512 - 123, 1, base + split))
+            self.assertEqual(second.copy(), replace(expected, epoch=epoch))
+
+    def test_uhd_clone_keeps_only_the_paused_chunk(self):
+        self.require("dts_uhd_objects")
+        with self.library.dts_reader(presentation="uhd_objects") as reader:
+            frames = reader.decode([self.smooth, self.objects])
+            with next(frames):
+                branch = reader.clone(42)
+                self.addCleanup(branch.close)
+            with self.assertRaises(RuntimeError):
+                next(reader.decode([self.objects]))
+            with next(frames) as second:
+                expected = replace(second.copy(), epoch=42)
+            reader.reset()
+            self.assertEqual(list(frames), [])
+        with branch, branch.clone(43) as manual:
+            second, = branch.decode([])
+            with second:
+                self.assertEqual(second.copy(), expected)
+            used, pending = manual.push(self.objects)
+            self.assertEqual(used, 0)
+            with pending:
+                self.assertEqual(pending.copy(), replace(expected, epoch=43))
+            with next(manual.decode([self.objects])) as third:
+                self.assertEqual((third.info().access_unit, third.info().start_sample), (2, 1024))
 
     def test_uhd_multipoint_copy_preserves_shared_signal(self):
         self.require("dts_uhd_objects")
@@ -1045,6 +1129,64 @@ class SceneTests(unittest.TestCase):
         bad = replace(element, hoa_components=(S.HoaComponent(0, 0), S.HoaComponent(1, -2), S.HoaComponent(1, 1)))
         with self.assertRaises(ooa.Error):
             ooa.render.create_native(self.library, replace(frame, elements=(bad,)))
+
+    def test_scene_clone_continues_gain_and_sample_clock(self):
+        self.require("scene_render")
+        scene = ooa.scene
+        point = scene.Endpoint((-0.5, 0.75 ** 0.5, 0), 1.0)
+        element = scene.Element(1, "object", (3,), (), gain_smoothing=0.5)
+
+        def frame(epoch, start):
+            step = scene.Update(1, "physical_linear", "initial", start, start, point, point)
+            return scene.SceneFrame(epoch, 48000, start, 1, (0, 1), (3,), (array.array("f", [1]),), (element,), (step,))
+
+        epoch = (1 << 40) + 9
+        with self.library.renderer("5.1", sample_rate=48000) as renderer:
+            self.assertAlmostEqual(renderer.process(frame(0, -1)).planes[0][0], 0.5)
+            with self.assertRaises(ValueError):
+                renderer.clone(-1)
+            branch = renderer.clone(epoch)
+            self.addCleanup(branch.close)
+            reference = renderer.process(frame(0, 0))
+            self.assertAlmostEqual(reference.planes[0][0], 0.75)
+            self.assertIsNone(renderer.drain())
+        with self.assertRaises(ooa.ClosedError):
+            renderer.clone(epoch)
+        with branch:
+            self.assertEqual(branch.speakers, renderer.speakers)
+            self.assertEqual(branch.process(frame(epoch, 0)), reference)
+            self.assertAlmostEqual(branch.process(frame(epoch, 1)).planes[0][0], 0.875)
+
+    def test_binaural_clone_retains_partial_blocks_and_tail(self):
+        self.require("scene_binaural")
+        left = ooa.Speaker(0, "front_left", 0, None)
+        bed = ooa.scene.Element(3, "direct_speakers", (11,), (left,))
+        signal = array.array("f", [0]) * 317
+        signal[240], signal[303] = 1.0, -0.5
+        first = ooa.scene.SceneFrame(5, 48000, -91, len(signal), (None, None), (11,), (signal,), (bed,))
+        silence = replace(first, start_sample=226, sample_count=103, planes=(array.array("f", [0]) * 103,))
+        with self.library.renderer("binaural", sample_rate=48000, epoch=5) as ordinary:
+            with self.assertRaises(ooa.Error) as refused:
+                ordinary.clone(6)
+            self.assertEqual(refused.exception.status_name, "unsupported")
+        with self.library.renderer("binaural", sample_rate=48000, epoch=5, binaural_block_samples=128,
+                                   binaural_filters="oar-direct", cloneable=True) as source:
+            source.process(first)
+            branch = source.clone(6)
+            self.addCleanup(branch.close)
+            reference, tail = source.process(silence), source.drain()
+            self.assertGreater(max(map(abs, tail.planes[0])), 0)
+        with branch:
+            self.assertEqual((branch.layout, branch.filters.name, branch.delay_samples, branch.tail_samples),
+                             ("binaural", "oar-direct", 127, 382))
+            self.assertEqual(branch.process(replace(silence, epoch=6)), reference)
+            self.assertEqual(branch.drain(), tail)
+            self.assertIsNone(branch.drain())
+            branch.reset(7)
+            branch.add_head_pose(0, (1, 0, 0, 0))
+            with self.assertRaises(ooa.Error) as refused:
+                branch.clone(8)
+            self.assertEqual(refused.exception.status_name, "unsupported")
 
     def test_binaural_scene_rendering(self):
         if not self.library.capabilities()["scene_binaural"]:

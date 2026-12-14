@@ -24,6 +24,11 @@ struct ooa_dts_reader {
         if (c.presentation == OOA_DTS_UHD_OBJECTS) objects.emplace();
     }
 
+    ooa_dts_reader(const ooa_dts_reader& source, uint64_t new_epoch)
+        : packets(source.packets), framer(source.framer.checkpoint()),
+          objects(ObjectStream{source.objects->directory, source.objects->decoder.clone(new_epoch)}),
+          epoch(new_epoch), origin(source.origin), bytes(source.bytes), au(source.au), sample(source.sample) {}
+
     bool packets{}, draining{};
     ooa::dts::Framer framer;
     std::optional<ObjectStream> objects;
@@ -248,6 +253,22 @@ ooa_status OOA_CALL dts_reset(ooa_dts_reader* reader, uint64_t epoch, int64_t sa
     reader->sample = sample;
     reader->au = reader->bytes = 0;
     return OOA_OK;
+#else
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL dts_clone(const ooa_dts_reader* reader, uint64_t new_epoch, ooa_dts_reader** out) noexcept {
+    if (!out) return OOA_INVALID_ARGUMENT;
+    *out = nullptr;
+#ifdef OOA_HAVE_DTS_UHD
+    if (!reader) return OOA_INVALID_ARGUMENT;
+    if (!reader->objects) return OOA_UNSUPPORTED;
+    if (reader->draining || reader->diagnostic.status != OOA_OK) return OOA_INVALID_STATE;
+    return guarded([&]() -> ooa_status {
+        *out = new ooa_dts_reader(*reader, new_epoch);
+        return OOA_OK;
+    });
 #else
     return OOA_UNSUPPORTED;
 #endif

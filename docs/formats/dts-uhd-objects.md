@@ -32,6 +32,20 @@ ooa render film.mp4 --stream 1 --target 7.1.4 --output room.wav
 - `decode_time` 采用 `time_base` 的媒体刻度，`start_sample` 与对象更新采用 PCM 样本。媒体时钟须为 44.1 或 48 kHz 基准时钟的整数倍。PCM 采样率可以是基准值或两倍。例如，48 kHz 基准上 1,024 个周期的 96 kHz 音频产生 2,048 帧 PCM。
 - 当前媒体时间轴从零开始且连续。支持按时间顺序排列、互不重叠的等速媒体编辑。渲染保留预测和平滑所需的前序帧，补偿双耳延迟后按半开区间导出。空白插入、倒序、重复片段、外部媒体引用、分离的网络分片和多流组合留待后续支持。
 
+## 按区间导出
+
+```sh
+printf '48000 12000\n0 4800\n48000 12000\n' > ranges.txt
+ooa render film.mp4 --stream 1 --target 5.1.2 --ranges ranges.txt --output excerpts.wav
+ooa render input.dtsuhd --target binaural --ranges ranges.txt --interval 24000 --max-checkpoints 128 --output ears.wav
+```
+
+每行依次填写起始帧和正整数帧数。起点从零算起，采用正常导出 WAVE 的采样率和编辑后时间轴。输出按文件顺序拼接，可重复、倒序或跨越多个编辑段。上例在 48 kHz 下依次取第 1 秒起的 250 ms、开头 100 ms，再重复第一段。
+
+CLI 先顺序解码并渲染整条音轨，建立[稀疏检查点](../HOST_API.md#dts-uhd-随机访问)。每个请求从相应的源位置之前或恰在该位置的检查点恢复。检查点覆盖对象预测、平滑和静态双耳滤波历史。首次建表的时间随曲长增加，宿主可在顺序播放中同步建表。双耳目标限 48 kHz。用 `ooa capabilities` 的 `dts_uhd_seek` 与 `dts_uhd_binaural_seek` 查询。
+
+`--interval` 以编辑前的 PCM 帧指定检查点间隔，实际位置对齐到 AU 边界。`--max-checkpoints` 包含原点，设为 1 时每次从头开始。JSONL 中的 `range` 记录列出请求、输出位置和第一段的源检查点位置 `checkpoint_frame`。跨编辑段的 `preroll_frames` 与 `bytes_read` 累加各段重放量，均不含首次建表。越界、无效范围和码流错误保留原有输出文件。
+
 ## 从码流到场景
 
 1. [`DtsUhdDirectoryProbe`](../../include/ooa/dts_uhd_directory.hpp) 逐帧确定各块边界，验证 FTOC 和显式携带的元数据 CRC。目录中的字节区间借用输入缓冲。取得 `frame_ready` 后，向 [`DtsUhdSceneDecoder::decode`](../../include/ooa/dts_uhd_scene.hpp) 传入该目录、时间轴编号和帧起始样本。
@@ -79,10 +93,11 @@ ooa render film.mp4 --stream 1 --target 7.1.4 --output room.wav
 
 [TS 103 584 §5.2.4](https://www.etsi.org/deliver/etsi_ts/103500_103599/103584/01.01.01_60/ts_103584v010101p.pdf#page=18) 描述逐采样、逐扬声器的指数平滑。OOA 依据图 5 和 TS 103 491 §7.8.11.22.3，将对象振幅乘入目标增益一次。TS 103 584 §6.5.1 的伪码在混合处再次乘入增益，与图示存在差异。采用的公式与状态规则见[物理点对象增益平滑](../rendering.md#物理点对象增益平滑)。
 
-同步帧重新声明元数据，连续播放中相同的活动元素仍沿用渲染历史。跳转时应同时重置读取器和渲染器。非零系数由 [C ABI 1.9](../HOST_API.md#物理点对象增益平滑) 和 Python 元素字段 `gain_smoothing` 交付。两个检查工具只在值非零时输出该字段。
+同步帧重新声明元数据，连续播放中相同的活动元素仍沿用渲染历史。恢复已有时间线时使用同一位置的读取器和渲染器副本。重置两端会从零开始建立平滑与滤波历史。非零系数由 [C ABI 1.9](../HOST_API.md#物理点对象增益平滑) 和 Python 元素字段 `gain_smoothing` 交付。两个检查工具只在值非零时输出该字段。
 
 ## 验证范围
 
+- [随机访问测试](../../tests/dts_seek_cli.py) 按顺序导出结果逐字节核对裸流、普通与分片 MP4 的范围请求，包括预测帧、跨编辑段、双耳延迟、尾端和重复请求。
 - [MP4 文件测试](../../tests/dts_mp4_cli.py) 对比普通与分片文件和对应裸流的渲染结果，覆盖 44.1、48、88.2、96 kHz、交织选轨、分片同步、跨时钟编辑、双耳尾音与中途失败时的文件保留。样本来自自写码流，商业编码器互通需要独立验证。
 - [元数据测试](../../tests/dts_uhd_objects_tests.cpp) 覆盖同一对象的多个源、逆序更新、静态继承、动态再登记、增益与角度量化、扩展字段跳过及残缺输入。
 - [合成码流](../../tests/fixtures/dts_uhd_object_stream.hpp) 将两条不同的双极性信号编码进逻辑块 3。对象 7 指向声道 1，对象 11 指向声道 0。[集成测试](../../tests/dts_uhd_integration_tests.cpp) 对照六种采样率的逐样本 PCM、对象身份、增益、帧内换位和跨帧移动，另核对 96 kHz、8,192 样本帧的最后一次更新。[文件工具测试](../../tests/dts_cli.py) 在完整构建中检查九种扬声器布局的前方声像，在 5.1 检查移向环绕，在 5.1.2 和 7.1.2 检查移向顶侧。双耳测试把同一组参考波形写入 ADM，使用相同的虚拟扬声器与两种 OAR 滤波器，补偿 255 样本延迟后比较 PCM。

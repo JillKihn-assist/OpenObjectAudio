@@ -267,7 +267,7 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(truehd_diagnostic),
     OOA_FIELD_END(dts_create), OOA_FIELD_END(dts_destroy), OOA_FIELD_END(dts_push),
     OOA_FIELD_END(dts_finish), OOA_FIELD_END(dts_reset), OOA_FIELD_END(dts_diagnostic),
-    OOA_FIELD_END(dts_frame_info))
+    OOA_FIELD_END(dts_frame_info), OOA_FIELD_END(dts_clone), OOA_FIELD_END(renderer_clone))
 OOA_LAYOUT(ooa_dts_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(input_mode),
     OOA_FIELD_END(presentation), OOA_FIELD_END(epoch), OOA_FIELD_END(start_sample), OOA_FIELD_END(source_byte_offset))

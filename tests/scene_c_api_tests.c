@@ -34,16 +34,40 @@ static int supported(uint32_t feature) {
 static const float pcm[3][samples] = {{0.5f, -0.25f, 0.125f, 1}, {-1, 0.75f, 0, 0.5f}, {0.25f, 0.25f, -0.5f, 0}};
 static const uint64_t ids[3] = {11, 12, 13};
 
-static void test_gain_smoothing(void) {
+static void test_scene_capabilities(void) {
     const uint32_t features[] = {OOA_CAP_SCENE_RENDER, OOA_CAP_SCENE_BINAURAL, OOA_CAP_DTS_UHD_OBJECTS};
+    const uint32_t flags[] = {OOA_FRAME_GAIN_SMOOTHING, OOA_SCENE_CLONEABLE,
+                              OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE};
     for (size_t i = 0; i < sizeof(features) / sizeof(features[0]); ++i) {
-        ooa_capability_query query = {sizeof(query), features[i], OOA_FRAME_GAIN_SMOOTHING};
+        const uint32_t available = (uint32_t)supported(features[i]);
+        ooa_capability_query query = {sizeof(query), features[i], 0};
         ooa_capability_info info = INIT(ooa_capability_info);
-        CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == (uint32_t)supported(features[i]));
-        query.required_flags |= 2;
+        for (size_t j = 0; j < sizeof(flags) / sizeof(flags[0]); ++j) {
+            query.required_flags = flags[j];
+            CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == available);
+        }
+        query.required_flags |= UINT32_C(0x80000000);
         CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
     }
+    ooa_renderer* copy = (ooa_renderer*)1;
+    CHECK(api.renderer_clone(NULL, 1, &copy) == OOA_INVALID_ARGUMENT && !copy);
+    ooa_render_config config = INIT(ooa_render_config);
+    config.profile = OOA_OAMD_PROFILE;
+    config.layout = OOA_STEREO;
+    config.sample_rate = 48000;
+    config.required_flags = OOA_SCENE_CLONEABLE;
+    ooa_renderer* renderer = NULL;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
+    if (supported(OOA_CAP_OAMD_RENDER)) {
+        config.required_flags = 0;
+        CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+        copy = renderer;
+        CHECK(api.renderer_clone(renderer, 1, &copy) == OOA_UNSUPPORTED && !copy);
+        api.renderer_destroy(renderer);
+    }
+}
 
+static void test_gain_smoothing(void) {
     /* A descriptor ending before the coefficient still gives immediate
        gain changes, even with nonzero bytes after the old prefix. */
     const ooa_plane_desc plane = {sizeof(plane), ids[0], pcm[0], 1};
@@ -114,12 +138,47 @@ static void test_gain_smoothing(void) {
         for (int c = 0; c < 2; ++c)
             for (int n = 0; n < samples; ++n)
                 CHECK(fabs(out[c][n] - pcm[0][n] * gains[c][n]) < 1e-6);
+
+        /* The target is now silent. Both output planes depend entirely on
+           the gain history at the end of the second frame. */
+        const uint64_t epoch = UINT64_C(0x100000003);
+        ooa_renderer* copy = NULL;
+        CHECK(api.renderer_clone(renderer, epoch, NULL) == OOA_INVALID_ARGUMENT);
+        CHECK(api.renderer_clone(renderer, epoch, &copy) == OOA_OK && copy && copy != renderer);
+        ooa_frame_desc next = desc;
+        element.gain_smoothing = 0.75;
+        next.start_sample += samples;
+        ooa_frame* frame = NULL;
+        CHECK(api.frame_create(&next, &frame) == OOA_OK);
+        CHECK(api.renderer_process(copy, frame, &buffer, &result) == OOA_INVALID_ARGUMENT && !result.committed_frames);
+        CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK && result.epoch == desc.epoch);
+        api.frame_release(frame);
+        float expected[2][samples];
+        memcpy(expected, out, sizeof(expected));
+        CHECK(expected[0][0] > 0 && expected[1][0] > 0);
+
         /* Starting at the second frame after reset gives zero prior gains. */
         CHECK(api.renderer_reset(renderer, desc.epoch) == OOA_OK);
         CHECK(api.renderer_process(renderer, second, &buffer, &result) == OOA_OK);
         for (int n = 0; n < samples; ++n)
             CHECK(fabs(out[0][n]) < 1e-6 && fabs(out[1][n] - pcm[0][n] * gains[1][n]) < 1e-6);
         api.renderer_destroy(renderer);
+
+        next.epoch = epoch;
+        ++next.start_sample;
+        CHECK(api.frame_create(&next, &frame) == OOA_OK);
+        CHECK(api.renderer_process(copy, frame, &buffer, &result) == OOA_INVALID_STATE && !result.committed_frames);
+        api.frame_release(frame);
+        --next.start_sample;
+        CHECK(api.frame_create(&next, &frame) == OOA_OK);
+        CHECK(api.renderer_process(copy, frame, &buffer, &result) == OOA_OK && result.epoch == epoch &&
+              result.start_sample == next.start_sample && result.output_frames == samples);
+        CHECK(memcmp(out, expected, sizeof(out)) == 0);
+        api.frame_release(frame);
+        CHECK(api.renderer_drain(copy, &result) == OOA_END && result.epoch == epoch);
+        ooa_renderer* ended = copy;
+        CHECK(api.renderer_clone(copy, 9, &ended) == OOA_INVALID_STATE && !ended);
+        api.renderer_destroy(copy);
     } else {
         api.frame_release(first);
     }
@@ -838,6 +897,27 @@ static void test_screens(void) {
     CHECK(!frame);
 }
 
+/* A pending tail remains live after a size query. Drain the source first
+   and compare both channels of the independent copy in its own epoch. */
+static void drain_with_copy(ooa_renderer* renderer, const ooa_audio_buffer* buffer, ooa_render_result* result) {
+    const uint64_t epoch = result->epoch + 1;
+    ooa_renderer* copy = NULL;
+    CHECK(api.renderer_clone(renderer, epoch, &copy) == OOA_OK && copy);
+    CHECK(api.renderer_drain_audio(renderer, buffer, result) == OOA_OK);
+    const uint32_t count = buffer->frame_capacity;
+    float* pcm_copy = malloc(2 * sizeof(float) * count);
+    CHECK(pcm_copy);
+    float* planes[] = {pcm_copy, pcm_copy + count};
+    const ooa_audio_buffer output = {sizeof(output), 2, count, planes, NULL};
+    ooa_render_result replay = INIT(ooa_render_result);
+    CHECK(api.renderer_drain_audio(copy, &output, &replay) == OOA_OK && replay.filter_tail && replay.epoch == epoch &&
+          replay.start_sample == result->start_sample && replay.delay_samples == result->delay_samples &&
+          replay.output_frames == count && result->output_frames == count);
+    for (int c = 0; c < 2; ++c) CHECK(memcmp(planes[c], buffer->planes[c], sizeof(float) * count) == 0);
+    free(pcm_copy);
+    api.renderer_destroy(copy);
+}
+
 /* Diffuse passes through frame_create and the view. A decorrelating renderer
    delays its output, reports the tail through renderer_drain and delivers it
    through renderer_drain_audio; a plain one refuses a diffuse object. */
@@ -870,6 +950,7 @@ static void test_diffuse(void) {
         config.decorrelation = 2;
         CHECK(api.renderer_create(&config, &renderer) == OOA_INVALID_ARGUMENT && !renderer);
         config.decorrelation = 1;
+        config.required_flags = OOA_SCENE_CLONEABLE;
         CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
         ooa_render_result drained = INIT(ooa_render_result);
         CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK && result.delay_samples == 255 &&
@@ -883,8 +964,8 @@ static void test_diffuse(void) {
         CHECK(api.renderer_drain_audio(renderer, &small, &drained) == OOA_BUFFER_TOO_SMALL &&
               drained.required_frames == 511);
         const ooa_audio_buffer whole = {sizeof(whole), 2, 511, tail_planes, NULL};
-        CHECK(api.renderer_drain_audio(renderer, &whole, &drained) == OOA_OK && drained.output_frames == 511 &&
-              drained.filter_tail == 1 && drained.start_sample == 6 && drained.delay_samples == 255);
+        drain_with_copy(renderer, &whole, &drained);
+        CHECK(drained.filter_tail == 1 && drained.start_sample == 6 && drained.delay_samples == 255);
         /* The direct sound of samples 2 to 5 leaves 255 samples later, inside the tail. */
         for (int n = 0; n < 2 * 511; ++n) CHECK(isfinite(tail[n]));
         double direct = 0;
@@ -1017,6 +1098,8 @@ static void test_decorrelation_tail_diagnostic(void) {
     CHECK(diagnostic.message && strstr(diagnostic.message, "overflow"));
     CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_INVALID_STATE);
     CHECK(api.renderer_process(renderer, reference, &buffer, &result) == OOA_INVALID_STATE);
+    ooa_renderer* copy = renderer;
+    CHECK(api.renderer_clone(renderer, 4, &copy) == OOA_INVALID_STATE && !copy);
 
     CHECK(api.renderer_reset(renderer, config.epoch) == OOA_OK);
     CHECK(api.renderer_process(renderer, reference, &buffer, &result) == OOA_OK);
@@ -1650,9 +1733,12 @@ static void test_binaural(void) {
     config.profile = OOA_SCENE_PROFILE;
     config.binaural_block_samples = 32;
     CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+    ooa_renderer* copy = renderer;
+    CHECK(api.renderer_clone(renderer, 4, &copy) == OOA_UNSUPPORTED && !copy);
     api.renderer_destroy(renderer);
     /* A configuration that ends before the block length takes 256. */
     config.struct_size = (uint32_t)offsetof(ooa_render_config, binaural_block_samples);
+    config.required_flags = OOA_SCENE_CLONEABLE;
     CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
 
     ooa_speaker_view ear = INIT(ooa_speaker_view);
@@ -1705,8 +1791,8 @@ static void test_binaural(void) {
               result.delay_samples == 255);
         float* planes[2] = {out + total, out + total + tail + total};
         const ooa_audio_buffer buffer = {sizeof(buffer), 2, tail, planes, NULL};
-        CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_OK && result.output_frames == tail &&
-              result.filter_tail == 1 && result.start_sample == total);
+        drain_with_copy(renderer, &buffer, &result);
+        CHECK(result.filter_tail == 1 && result.start_sample == total);
         CHECK(api.renderer_drain(renderer, &result) == OOA_END);
         double energy[2] = {0, 0};
         for (int c = 0; c < 2; ++c) {
@@ -1754,6 +1840,8 @@ static void test_binaural(void) {
             CHECK(api.renderer_add_head_pose(renderer, NULL) == OOA_INVALID_ARGUMENT);
             CHECK(api.renderer_add_head_pose(NULL, &pose) == OOA_INVALID_ARGUMENT);
             CHECK(api.renderer_add_head_pose(renderer, &pose) == OOA_OK);
+            copy = renderer;
+            CHECK(api.renderer_clone(renderer, 5, &copy) == OOA_UNSUPPORTED && !copy);
             pose.sample = -1;
             CHECK(api.renderer_add_head_pose(renderer, &pose) == OOA_INVALID_ARGUMENT);
             pose.sample = 1;
@@ -1800,7 +1888,8 @@ static void test_binaural(void) {
 
 int main(int argc, char** argv) {
     CHECK(argc <= 2);
-    CHECK(ooa_get_api(OOA_ABI_MAJOR, 5, sizeof(api), &api) == OOA_OK);
+    CHECK(ooa_get_api(OOA_ABI_MAJOR, 10, sizeof(api), &api) == OOA_OK && api.renderer_clone);
+    test_scene_capabilities();
     test_create_and_query();
     test_prefixes_and_refusals();
     test_gain_smoothing();

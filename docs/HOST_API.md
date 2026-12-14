@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.9。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.10。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -57,6 +57,41 @@ ABI 1.9 为 `ooa_element_view` 和 `ooa_element_desc` 追加 `double gain_smooth
 - 查询能力时，将 `ooa_capability_query.required_flags` 设置为 `OOA_FRAME_GAIN_SMOOTHING`，分别查询 `OOA_CAP_DTS_UHD_OBJECTS`、`OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。旧库对该标志返回 `OOA_UNSUPPORTED`。
 - 从视图重建场景时，完整复制每个元素的系数。对非零系数，调用方须设置 `ooa_frame_desc.required_flags` 中的同一位。短描述符默认 λ 为零。旧版视图容量不足时，读取含非零系数的元素返回 `OOA_ABI_MISMATCH`。
 - 连续帧交给同一个渲染器。重置、停用后再引入或重建渲染器时，相关历史从零开始。切换双耳滤波器保留虚拟扬声器级历史。详细算法见[场景增益平滑](rendering.md#物理点对象增益平滑)。
+
+### DTS-UHD 随机访问
+
+ABI 1.10 允许宿主在工作线程上为同一播放位置复制读取器和渲染器。用 `OOA_SCENE_CLONEABLE` 查询 `OOA_CAP_DTS_UHD_OBJECTS` 以及目标的 `OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。查询时可同时指定 `OOA_FRAME_GAIN_SMOOTHING`。
+
+| 入口 | 条件 | 副本保留的状态 |
+| --- | --- | --- |
+| `dts_clone(reader, epoch, &copy)` | `OOA_DTS_UHD_OBJECTS`，允许字节流和整包模式 | 未完成的帧前缀、逻辑块目录、对象预测、AU 序号、字节与样本时钟 |
+| `renderer_clone(renderer, epoch, &copy)` | 扬声器 `OOA_SCENE_PROFILE` | 扬声器顺序、对象平滑、去相关滤波和延迟 |
+| 同上，目标为 `OOA_BINAURAL` | 创建时在 `ooa_render_config.required_flags` 指定 `OOA_SCENE_CLONEABLE`，自上次 reset 以来保持固定头位 | 虚拟扬声器历史、各滤波器的输入与待输出样本、未满的滤波块 |
+
+在一个 AU 解码并渲染完成后，用同一个新 epoch 复制两端。宿主记录尚未送入的首字节或下一包序号。两份副本可在原实例销毁后继续使用，分别由 `dts_destroy` 与 `renderer_destroy` 释放。仅复制活动状态。已排空或错误终止的实例返回 `OOA_INVALID_STATE`，其他读取模式或渲染类型返回 `OOA_UNSUPPORTED`。失败时输出句柄置空。
+
+安装的 [`ooa/dts_uhd_seek.hpp`](../include/ooa/dts_uhd_seek.hpp) 在宿主侧通过 C 函数表实现 `ooa::DtsUhdSeekIndex`。输入按解码顺序排列的完整访问单元，每个单元可来自文件中的独立位置。调用方保持源内容稳定。
+
+```cpp
+ooa_render_config config{};
+config.struct_size = sizeof(config);
+config.profile = OOA_SCENE_PROFILE;
+config.layout = OOA_5_1;
+config.sample_rate = 48000;
+ooa::DtsUhdSeekIndex index(config, 24000, 128);
+for (const auto &au : track) index.append(au.file_offset, au.bytes);
+index.finish();
+const auto cost = index.read(start, count, epoch, read_at,
+    [&](const ooa_render_result &, std::span<const float> pcm, uint32_t first, uint32_t take) {
+        const auto channels = index.channels();
+        write_interleaved(pcm.subspan(size_t(first) * channels, size_t(take) * channels));
+    });
+```
+
+- `read_at(uint64_t offset, std::span<uint8_t> bytes)` 应填满整个区间，读取失败时抛出异常。请求的起点与长度以编辑前的 PCM 帧计。返回的 `preroll_frames` 为检查点到起点的距离，`bytes_read` 为重放实际读取的压缩字节数。
+- `append` 与 `finish` 可接收同样的回调，同步交付含延迟和完整尾音的顺序输出。回调中的 PCM 只在本次调用内有效。每次调用串行执行。
+- `decoded_frames()` 返回已解码的长度。构建期间，`frames()` 是已扣除待输出延迟的可读前缀。调用 `finish()` 后可读至原始 PCM 末尾。`read` 会补偿延迟并从排空块取回末端样本。
+- 索引保留每个访问单元的位置和长度，以及数量受限的状态副本。默认间隔 24,000 帧，上限 128 个，包含原点。达到上限时保留原点和每隔一个的检查点，增大间隔继续建表。内存与 AU 数量、检查点上限和活动滤波历史相关。只读跳转使用临时副本，读失败后可再次请求。
 
 ## TrueHD 的 C 接口
 
@@ -199,7 +234,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.1 至 1.8 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.1 至 1.9 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 

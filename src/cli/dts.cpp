@@ -154,6 +154,27 @@ json::object object_frame(const ooa_api_v1 &api, const ooa_frame *frame, const o
 }
 } // namespace
 
+std::span<const uint8_t> read_dts_sample(std::istream &file, const DtsTrack &track, size_t packet,
+                                         std::span<uint8_t> buffer) {
+    const auto &sample = track.samples[packet];
+    if (!packet || sample.offset != track.samples[packet - 1].offset + track.samples[packet - 1].size)
+        file.seekg(static_cast<std::streamoff>(sample.offset));
+    if (!file.read(reinterpret_cast<char *>(buffer.data()), sample.size))
+        throw std::runtime_error("short DTS-UHD MP4 sample");
+    const bool sync = buffer[0] == 0x40 && buffer[1] == 0x41 && buffer[2] == 0x1b && buffer[3] == 0xf2;
+    if (sample.sync != sync)
+        throw std::runtime_error("DTS-UHD sync flag mismatch at byte " + std::to_string(sample.offset));
+    return buffer.first(sample.size);
+}
+
+void check_dts_sample(const DtsTrack &track, size_t packet, uint32_t rate, uint32_t count, uint32_t signals) {
+    const auto &entry = track.entries.front();
+    if (rate != entry.sample_rate || signals != entry.waveforms ||
+        count != entry.frame_ticks * (entry.sample_rate / entry.clock_rate))
+        throw std::runtime_error("DTS-UHD access unit disagrees with udts at byte " +
+                                 std::to_string(track.samples[packet].offset));
+}
+
 void read_dts_uhd(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, const DtsTrack *track,
                   const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume) {
     std::ifstream file(path, std::ios::binary);
@@ -172,14 +193,7 @@ void read_dts_uhd(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, c
     for (;;) {
         const auto *sample = track && packet < track->samples.size() ? &track->samples[packet] : nullptr;
         if (sample) {
-            if (!packet || sample->offset != track->samples[packet - 1].offset + track->samples[packet - 1].size)
-                file.seekg(static_cast<std::streamoff>(sample->offset));
-            if (!file.read(reinterpret_cast<char *>(buffer.data()), sample->size))
-                throw std::runtime_error("short DTS-UHD MP4 sample");
-            remaining = std::span(buffer).first(sample->size);
-            const bool sync = remaining[0] == 0x40 && remaining[1] == 0x41 && remaining[2] == 0x1b && remaining[3] == 0xf2;
-            if (sample->sync != sync)
-                throw std::runtime_error("DTS-UHD sync flag mismatch at byte " + std::to_string(sample->offset));
+            remaining = read_dts_sample(file, *track, packet, buffer);
         } else if (!track && remaining.empty() && !file.eof()) {
             file.read(reinterpret_cast<char *>(buffer.data()), buffer.size());
             if (file.bad() || (file.fail() && !file.eof())) throw std::runtime_error("DTS-UHD input read failed");
@@ -210,10 +224,7 @@ void read_dts_uhd(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, c
         auto info = sized<ooa_frame_info>();
         require(api.frame_info(frame.get(), &info), "frame_info");
         if (sample) {
-            const auto &entry = track->entries.front();
-            if (info.sample_rate != entry.sample_rate || info.signal_count != entry.waveforms ||
-                info.sample_count != entry.frame_ticks * (entry.sample_rate / entry.clock_rate))
-                throw std::runtime_error("DTS-UHD access unit disagrees with udts at byte " + std::to_string(sample->offset));
+            check_dts_sample(*track, packet, info.sample_rate, info.sample_count, info.signal_count);
             info.source_byte_offset = sample->offset;
             elementary += used;
             ++packet;

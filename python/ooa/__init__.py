@@ -50,6 +50,7 @@ ROLES = ["front_left", "front_right", "centre", "lfe", "surround_left", "surroun
          "surround_direct_left", "surround_direct_right", "wide_left", "wide_right", "top_front_centre",
          "top_surround_left", "top_surround_right", "lfe2"]
 ACCESS_UNIT, BYTE_STREAM = 0, 1
+SCENE_CLONEABLE = 2
 BASE_AUDIO = 1
 INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
@@ -189,7 +190,8 @@ TABLE = [
     ("dts_create", (I32, P, P), 8), ("dts_destroy", (None, P), 8),
     ("dts_push", (I32, P, P, U32, P, P), 8), ("dts_finish", (I32, P, P), 8),
     ("dts_reset", (I32, P, U64, I64, U64), 8), ("dts_diagnostic", (I32, P, P), 8),
-    ("dts_frame_info", (I32, P, P), 8)]
+    ("dts_frame_info", (I32, P, P), 8),
+    ("dts_clone", (I32, P, U64, P), 10), ("renderer_clone", (I32, P, U64, P), 10)]
 
 
 class Table(C.Structure):
@@ -375,9 +377,10 @@ class Library:
             entry = self._calls[name] = C.CFUNCTYPE(restype, *argtypes)(pointer)
         return entry(*args)
 
-    def _query(self, feature: int, profile: int | None = None) -> CapabilityInfo:
+    def _query(self, feature: int, profile: int | None = None, *, required_flags: int = 0) -> CapabilityInfo:
         query, info = sized(CapabilityQuery), sized(CapabilityInfo)
         query.feature = feature
+        query.required_flags = required_flags
         if profile is not None:
             query.native_profile_known, query.native_profile = 1, profile
         status = self.call("query_capability", C.addressof(query), C.addressof(info))
@@ -385,12 +388,12 @@ class Library:
             raise Error("query_capability", status)
         return info
 
-    def _capability(self, feature: int) -> CapabilityInfo:
+    def _capability(self, feature: int, *, required_flags: int = 0) -> CapabilityInfo:
         minor = FEATURE_MINOR.get(FEATURES[feature], 0)
         if self.abi[1] < minor:
             return CapabilityInfo()  # A library older than the feature cannot have it.
         try:
-            return self._query(feature)
+            return self._query(feature, required_flags=required_flags)
         except Error as error:
             if error.status == -4:  # Unknown feature in an earlier build of this ABI minor.
                 return CapabilityInfo()
@@ -399,6 +402,14 @@ class Library:
     def capabilities(self) -> dict[str, bool]:
         """Modules compiled into this binary, one entry per feature of its query."""
         return {name: bool(self._capability(index).supported) for index, name in enumerate(FEATURES)}
+
+    def can_clone(self, feature: str) -> bool:
+        """Whether this library supports snapshots of the given reader or scene renderer."""
+        if feature not in ("dts_uhd_objects", "scene_render", "scene_binaural"):
+            raise ValueError("feature must be dts_uhd_objects, scene_render or scene_binaural")
+        entry = "dts_clone" if feature == "dts_uhd_objects" else "renderer_clone"
+        return entry in self._calls and bool(self._capability(FEATURES.index(feature),
+                                                             required_flags=SCENE_CLONEABLE).supported)
 
     def capability_report(self) -> dict:
         """The library's ABI, version, modules and native rendering algorithms:
@@ -419,7 +430,10 @@ class Library:
 
         native, native_profiles = profiles(OAMD_RENDER)
         truehd, truehd_profiles = profiles(TRUEHD_RENDER)
+        uhd = self.can_clone("dts_uhd_objects")
         return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
+                "dts_uhd_seek": uhd and self.can_clone("scene_render"),
+                "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
                 "native_render_profile": native, "native_render_profiles": native_profiles,
                 "truehd_render_profile": truehd, "truehd_render_profiles": truehd_profiles, "features": features}
 
@@ -434,13 +448,13 @@ class Library:
     def renderer(self, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: str | None = None, cold_start_first_target: bool = False, screen="default",
                  decorrelate: bool = False, binaural_block_samples: int | None = None,
-                 binaural_filters: str | None = None):
+                 binaural_filters: str | None = None, cloneable: bool = False):
         """A scene or native OAMD renderer for a named layout. See ooa.render.Renderer."""
         from .render import Renderer
         return Renderer(self, layout, sample_rate=sample_rate, epoch=epoch, profile=profile,
                         native_profile=native_profile, cold_start_first_target=cold_start_first_target,
                         screen=screen, decorrelate=decorrelate, binaural_block_samples=binaural_block_samples,
-                        binaural_filters=binaural_filters)
+                        binaural_filters=binaural_filters, cloneable=cloneable)
 
     def binaural_filters(self):
         """The named sets of binaural filters in the library (feature oar_render), as

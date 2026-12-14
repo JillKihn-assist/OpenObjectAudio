@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 9u
+#define OOA_ABI_MINOR 10u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -669,11 +669,16 @@ typedef struct {
        and OOA_FRAME_GAIN_SMOOTHING in ooa_frame_desc.required_flags. */
     double gain_smoothing;
 } ooa_element_desc;
-/* ABI 1.9: set this bit in ooa_frame_desc.required_flags when supplying
-   nonzero gain_smoothing. For capability queries use it in required_flags
-   with OOA_CAP_SCENE_RENDER, OOA_CAP_SCENE_BINAURAL or OOA_CAP_DTS_UHD_OBJECTS.
-   Older libraries return OOA_UNSUPPORTED for the flag. */
-enum { OOA_FRAME_GAIN_SMOOTHING = 1u };
+/* Query either flag or both for OOA_CAP_DTS_UHD_OBJECTS, OOA_CAP_SCENE_RENDER
+   or OOA_CAP_SCENE_BINAURAL. Older libraries reject unknown required flags. */
+enum {
+    /* ABI 1.9. Required in ooa_frame_desc for nonzero gain_smoothing. */
+    OOA_FRAME_GAIN_SMOOTHING = 1u,
+    /* ABI 1.10. Set in ooa_render_config.required_flags to retain history for
+       stationary scene binaural playback. Speaker scenes and native DTS-UHD
+       object readers already retain the required state. */
+    OOA_SCENE_CLONEABLE = 2u
+};
 typedef struct {
     uint32_t struct_size, required_flags;
     uint64_t epoch;
@@ -1437,6 +1442,14 @@ typedef struct {
                                   uint64_t source_byte_offset);
     ooa_status(OOA_CALL* dts_diagnostic)(const ooa_dts_reader*, ooa_diagnostic*);
     ooa_status(OOA_CALL* dts_frame_info)(const ooa_frame*, ooa_dts_info*);
+    /* ABI 1.10. Serial worker snapshots. Preserve clocks and history,
+       changing just the epoch. The copy has independent ownership, including
+       any partial input or pending audio. Release with the usual destroy
+       function. The source must be live. Errors clear the destination.
+       dts_clone accepts OOA_DTS_UHD_OBJECTS. renderer_clone accepts scene
+       speakers and stationary scene binaural with OOA_SCENE_CLONEABLE. */
+    ooa_status(OOA_CALL* dts_clone)(const ooa_dts_reader*, uint64_t new_epoch, ooa_dts_reader**);
+    ooa_status(OOA_CALL* renderer_clone)(const ooa_renderer*, uint64_t new_epoch, ooa_renderer**);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

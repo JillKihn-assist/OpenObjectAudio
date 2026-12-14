@@ -174,6 +174,14 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME ooa.dts_uhd_host COMMAND ooa_dts_uhd_host_tests "${dts_fixture_dir}")
         set_tests_properties(ooa.dts_uhd_host PROPERTIES FIXTURES_REQUIRED dts_fixture)
+        if(TARGET ooa_renderer)
+            add_executable(ooa_dts_uhd_seek_host tests/dts_uhd_seek_host.cpp)
+            target_compile_features(ooa_dts_uhd_seek_host PRIVATE cxx_std_20)
+            set_target_properties(ooa_dts_uhd_seek_host PROPERTIES CXX_EXTENSIONS OFF)
+            target_link_libraries(ooa_dts_uhd_seek_host PRIVATE ooa_shared)
+            add_test(NAME ooa.dts_uhd_seek_host COMMAND ooa_dts_uhd_seek_host "${dts_fixture_dir}")
+            set_tests_properties(ooa.dts_uhd_seek_host PROPERTIES FIXTURES_REQUIRED dts_fixture)
+        endif()
     endif()
     add_executable(ooa_frame_threads_tests tests/abi/1.5/frame_threads.cpp)
     target_include_directories(ooa_frame_threads_tests BEFORE PRIVATE "${PROJECT_SOURCE_DIR}/tests/abi/1.5")
@@ -332,6 +340,7 @@ if(OOA_CLI_BOOST_PREFIX)
     target_compile_features(ooa_cli PRIVATE cxx_std_20)
     target_link_libraries(ooa_cli PRIVATE ooa_shared ooa_truehd_container ooa_container_io ooa_cli_boost ${CMAKE_DL_LIBS})
     if(TARGET ooa_dts)
+        target_sources(ooa_cli PRIVATE src/cli/dts_seek.cpp)
         target_link_libraries(ooa_cli PRIVATE ooa_dts)
         target_compile_definitions(ooa_cli PRIVATE OOA_CLI_DTS)
     endif()
@@ -380,6 +389,8 @@ if(OOA_CLI_BOOST_PREFIX)
                 $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_truehd_render> ${ooa_truehd_ear_test})
         endif()
         if(TARGET ooa_dts_uhd_scene AND TARGET ooa_renderer)
+            add_test(NAME ooa.dts_seek_cli COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/dts_seek_cli.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture>)
             add_test(NAME ooa.dts_mp4_cli COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/dts_mp4_cli.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture>)
         endif()
@@ -398,7 +409,7 @@ if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
             ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
             ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_c_api_abi_1_7_tests ooa_c_api_abi_1_8_tests ooa_abi_1_5_stream_tests
-            ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_uhd_host_tests
+            ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_uhd_host_tests ooa_dts_uhd_seek_host
             ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
@@ -413,7 +424,7 @@ endif()
 install(TARGETS ooa_shared EXPORT OpenObjectAudioTargets
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}" RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-install(FILES include/ooa/ooa.h include/ooa/truehd_seek.hpp DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa")
+install(FILES include/ooa/ooa.h include/ooa/truehd_seek.hpp include/ooa/dts_uhd_seek.hpp DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa")
 install(DIRECTORY python/ooa DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/python"
     FILES_MATCHING PATTERN "*.py")
 # The C host examples and their CMake project, built against the installed SDK.

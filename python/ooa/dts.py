@@ -75,6 +75,8 @@ class DtsReader:
         if status != OK:
             raise Error("dts_create", status)
         self.epoch = config.epoch
+        self._pending = None
+        self._iterator = None
 
     def __enter__(self):
         return self
@@ -96,6 +98,7 @@ class DtsReader:
         """Destroy the reader. Delivered frames retain their own references."""
         if self._handle:
             handle, self._handle = self._handle, P()
+            self._pending = self._iterator = None
             self.library.call("dts_destroy", handle)
 
     def _live(self):
@@ -105,6 +108,21 @@ class DtsReader:
 
     def diagnostic(self) -> dict:
         return _decoder_diagnostic(self.library, "dts_diagnostic", self._live())
+
+    def clone(self, epoch: int) -> DtsReader:
+        """Copy a live UHD object reader, including the rest of decode()'s current chunk.
+        Each reader needs its own subsequent chunks. A manual push() leaves its suffix
+        with the caller. The epoch changes; byte, AU and sample positions are preserved.
+        """
+        copy = DtsReader.__new__(DtsReader)
+        copy.library, copy._handle = self.library, P()
+        copy.epoch = unsigned("epoch", epoch, 64)
+        status = self.library.call("dts_clone", self._live(), copy.epoch, C.byref(copy._handle))
+        if status != OK:
+            raise Error("dts_clone", status)
+        # The buffer is an owned, read-only copy. Advancing replaces the (buffer, offset) pair.
+        copy._pending, copy._iterator = self._pending, None
+        return copy
 
     def _fail(self, operation, status):
         try:
@@ -125,12 +143,27 @@ class DtsReader:
             self._fail("dts_push", status)
         return consumed.value, DtsFrame(self.library, out) if status == OK else None
 
+    def _pending_frame(self):
+        if self._pending is None:
+            return None
+        buffer, offset = self._pending
+        used, frame = self._push_at(buffer, offset)
+        offset += used
+        self._pending = (buffer, offset) if offset < len(buffer) else None
+        return frame
+
     def push(self, data: bytes | bytearray | memoryview) -> tuple[int, DtsFrame | None]:
         """Return (bytes consumed, frame or None). Resubmit the unconsumed suffix."""
+        frame = self._pending_frame()
+        if frame is not None:
+            return 0, frame
         return self._push_at(_buffer(data), 0)
 
     def finish(self) -> DtsFrame | int:
         """Deliver one remaining frame per call, then return ooa.END."""
+        frame = self._pending_frame()
+        if frame is not None:
+            return frame
         out = P()
         status = self.library.call("dts_finish", self._live(), C.byref(out))
         if status == END:
@@ -148,21 +181,31 @@ class DtsReader:
         if status != OK:
             self._fail("dts_reset", status)
         self.epoch = epoch
+        self._pending = self._iterator = None
 
     def decode(self, chunks: Iterable[bytes]) -> Iterator[DtsFrame]:
         """Feed each chunk, retry any unconsumed bytes and drain at EOF. Release each yielded frame."""
-        for chunk in chunks:
-            buffer = _buffer(chunk)
-            offset = 0
-            while True:
-                used, frame = self._push_at(buffer, offset)
-                offset += used
+        self._live()
+        if self._iterator is not None:
+            raise RuntimeError("a decode iterator is already active on this DTS reader")
+        token = self._iterator = object()
+        try:
+            inputs = iter(chunks)
+            while self._iterator is token:
+                if self._pending is None:
+                    try:
+                        chunk = next(inputs)
+                    except StopIteration:
+                        break
+                    self._pending = _buffer(chunk), 0
+                frame = self._pending_frame()
                 if frame is not None:
                     yield frame
-                if offset == len(buffer):
-                    break
-        while True:
-            frame = self.finish()
-            if frame is END:
-                return
-            yield frame
+            while self._iterator is token:
+                frame = self.finish()
+                if frame is END:
+                    return
+                yield frame
+        finally:
+            if self._iterator is token:
+                self._iterator = None

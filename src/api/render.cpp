@@ -494,7 +494,8 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
         auto s = input(cfg, c, OOA_END_FIELD(ooa_render_config, layout));
         if (s != OOA_OK)
             return s;
-        if (c.required_flags || c.profile > OOA_OAMD_PROFILE)
+        if (c.profile > OOA_OAMD_PROFILE ||
+            (c.required_flags && (c.profile != OOA_SCENE_PROFILE || c.required_flags != OOA_SCENE_CLONEABLE)))
             return OOA_UNSUPPORTED;
         s = validate_native_selection(c, c.profile == OOA_OAMD_PROFILE);
         if (s != OOA_OK)
@@ -517,6 +518,7 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
                 return OOA_UNSUPPORTED;
             SceneBinauralConfig config;
             config.rendered_bed = c.profile == OOA_OAMD_PROFILE;
+            config.retain_bed_history = (c.required_flags & OOA_SCENE_CLONEABLE) != 0;
             if (config.rendered_bed) {
                 if (c.adm_screen_mode || c.adm_screen || c.decorrelation || c.adm_screen_reserved ||
                     c.decorrelation_reserved)
@@ -591,6 +593,34 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
         return OOA_OK;
     });
 }
+ooa_status OOA_CALL renderer_clone(const ooa_renderer* source, uint64_t epoch, ooa_renderer** out) noexcept {
+    if (!out) return OOA_INVALID_ARGUMENT;
+    *out = nullptr;
+    if (!source) return OOA_INVALID_ARGUMENT;
+    if (source->failed || source->drained) return OOA_INVALID_STATE;
+    if (source->profile != OOA_SCENE_PROFILE) return OOA_UNSUPPORTED;
+    return guarded([&]() -> ooa_status {
+        auto copy = std::make_unique<ooa_renderer>();
+        copy->epoch = epoch;
+        copy->profile = source->profile;
+        copy->layout = source->layout;
+#ifdef OOA_HAVE_RENDERER
+        if (source->scene) {
+            copy->scene = source->scene->clone(epoch);
+            if (!copy->scene) return OOA_UNSUPPORTED;
+        }
+#endif
+#ifdef OOA_HAVE_SCENE_BINAURAL
+        if (source->binaural) {
+            copy->binaural = source->binaural->clone(epoch);
+            if (!copy->binaural) return OOA_UNSUPPORTED;
+        }
+#endif
+        *out = copy.release();
+        return OOA_OK;
+    });
+}
+
 void OOA_CALL renderer_destroy(ooa_renderer* r) noexcept { delete r; }
 ooa_status OOA_CALL renderer_speaker(const ooa_renderer* r, uint32_t i, ooa_speaker_view* out) noexcept {
     if (!r) return OOA_INVALID_ARGUMENT;

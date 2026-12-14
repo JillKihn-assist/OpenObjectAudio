@@ -45,6 +45,8 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 `library.capability_report()` 另给出 ABI、缺省原生渲染算法和逐个查询所得的原生算法名称与 ID，字段与 `ooa capabilities` 对应。`oamd_prepare` 仅表示 C 接口可分步准备和执行 OAMD 扬声器渲染。Python 的 `Renderer.process()` 在调用线程完成整帧渲染和 PCM 复制，适合离线处理。全局 `realtime` 仍为 `False`。
 
+`library.can_clone(feature)` 查询 ABI 1.10 的快照能力，参数可取 `"dts_uhd_objects"`、`"scene_render"` 或 `"scene_binaural"`。封装核对版本、函数表中完整的克隆入口和 `OOA_SCENE_CLONEABLE` 能力标志。旧库返回 `False`，直接请求克隆时抛出 `ooa.Error`（`abi_mismatch`）。
+
 ## 会话与状态
 
 `library.decoder(programme=0, input_mode="byte_stream", epoch=1)` 以基础音频意图创建会话，`programme` 为原生独立节目 ID `0…7`；`8…2³²−1` 由库在创建时返回 `unsupported`。传给 C 接口的整数先按其 C 类型检查：`programme` 为 `uint32`，`epoch` 与 `source_byte_offset` 为 `uint64`；非整数（包括 `bool`）抛出 `TypeError`，超出范围抛出 `ValueError`，不会被截断。
@@ -120,6 +122,29 @@ with library.dts_reader(presentation="uhd_objects") as reader:
 
 码流错误会抛出 `ooa.Error`，其 `diagnostic` 给出阶段与可用的源位置。遇到错误或跳转后，调用 `reset(epoch=…, start_sample=…, source_byte_offset=…)` 清空历史，从可独立解码的位置重新输入。输入模式和呈现选择保持不变。缺省 epoch 按 uint64 递增，起始样本（int64）和字节偏移（uint64）缺省为 0。
 
+### 从同一帧继续解码与渲染
+
+`reader.clone(epoch)` 适用于 `presentation="uhd_objects"`。它将读取器的输入模式、预测历史、已接收的部分 AU、字节位置、AU 序号和样本时钟复制到指定的 uint64 epoch。配套的通用场景渲染器应在处理完同一帧后调用 `renderer.clone(epoch)`。两个副本各自拥有原生句柄，原实例随后可以独立推进、重置或关闭。克隆在工作线程串行执行，时机为开始排空之前、实例仍可正常接收输入时。
+
+以下示例从 48 kHz 文件中读取一帧，在新的 epoch 继续渲染其余帧。两个读取器各自记录当前块的进度，后续文件分块交给副本读取。
+
+```python
+chunks = ooa.read_chunks("objects.dtsuhd")
+with library.dts_reader(presentation="uhd_objects") as reader, library.renderer("5.1", sample_rate=48000) as renderer:
+    frames = reader.decode(chunks)
+    with next(frames) as first:
+        renderer.process(first)
+    with reader.clone(2) as branch, renderer.clone(2) as output:
+        for frame in branch.decode(chunks):
+            with frame:
+                block = output.process(frame)
+                print(block.start_sample, block.sample_count)
+```
+
+`decode(chunks)` 暂停时，副本保留当前块中尚未提交给库的字节。后续迭代器由调用方提供。若两个读取器都要继续，应分别提供从下一块开始的输入。每个读取器同时只允许一个活动的 `decode()` 迭代器。`reset()` 和 `close()` 会丢弃当前块并结束旧迭代器。
+
+手动调用 `push(data)` 时，`data[consumed:]` 仍归调用方，克隆后应分别重投。若副本先从 `decode()` 保留的块尾交付了一帧，本次 `push(data)` 返回 `(0, frame)`，下一次应重新提交完整的 `data`。
+
 ## ADM/BW64 读取
 
 `library.adm_reader(source, programme=None, epoch=0, complementary_objects=())` 经 libooa 的 ADM C 读取器（ABI 1.4，需要 `adm_read` 能力，缺少时抛出 `CapabilityError`）打开一个 ADM/BW64 来源，返回 `ooa.adm.AdmReader`。`source` 可以是路径、bytes 类对象或带 `seek()`／`read()` 的二进制文件；路径由读取器打开并在 `close()` 时关闭，传入的文件对象归调用方所有，读取器关闭后仍保持打开。`programme` 为 `audioProgrammeID` 字符串，缺省时由读取器选择数值最小的节目，没有节目时读取根对象。`complementary_objects` 为各互补对象组至多选择一个 `audioObjectID`，代替组的默认成员；成员选择需要 SDK 的函数表包含 `adm_complementary_group`。缺少此入口时，显式选择抛出 `ooa.Error`（`abi_mismatch`），默认选择仍可使用。成员不属于所选呈现的互补组时抛出 `ooa.Error`（`invalid_argument`）。
@@ -172,12 +197,14 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 
 ABI 1.9 预览版通过元素结构尾部传递 `gain_smoothing`。复制旧库交付的短视图时，Python 按 `written_size` 判断字段是否完整，缺省值为 0。重建含非零平滑系数的 `SceneFrame` 时，Python 设置 `OOA_FRAME_GAIN_SMOOTHING`。缺少该功能的旧库在 `frame_create` 时返回 `unsupported`，封装抛出 `ooa.Error`。
 
-`library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None)` 创建 `ooa.render.Renderer`。扬声器目标包括 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4` 与 `9.1.6`，通用场景另有 `5.1.2-top-front`。`speakers` 给出输出顺序。
+`library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None, cloneable=False)` 创建 `ooa.render.Renderer`。扬声器目标包括 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4` 与 `9.1.6`，通用场景另有 `5.1.2-top-front`。`speakers` 给出输出顺序。
 
 - `profile="scene"` 使用通用场景渲染器（`scene_render`）。`screen` 指定 ADM screenRef 与 screenEdgeLock 使用的实际屏幕，可用 `"default"`（BS.2076 默认屏幕）、`ooa.scene.PolarScreen`、`CartesianScreen` 或 `None`（保留原始位置）。`decorrelate=True` 为 ADM diffuse 启用 BS.2127 去相关，增加 255 样本直达声延迟和 511 样本尾音。含 diffuse 的对象需要启用此项。
 - `profile="oamd"` 使用原生 OAMD 渲染器（`oamd_render`），消费 `decoder(intent="scene", native=True)` 交付的原生帧。`native_profile` 可选 `s420-s448-v2`、`ooa-room-v1`、`ooa-isf-reference-v1` 或 `ooa-isf-916-approx-v1`。各算法的适用范围见[原生渲染合同](rendering-oamd.md)。
 
 `process(frame)` 返回 Python 自有的 `RenderedBlock`。`native_profile` 为实际执行的原生算法 ID，通用场景为 `None`。`delay_samples` 给出渲染器延迟，解码器延迟见 `StreamConfig.delay_samples`。`filter_tail` 沿用输入帧的滤波尾帧标记，渲染器 `drain()` 排出的尾音也带此标记。`drain()` 结束输入，交付剩余尾音，排空后返回 `None`。`reset(epoch)` 清空历史并接受该 epoch 的帧。
+
+`renderer.clone(epoch)` 适用于 `profile="scene"`。副本从下一样本继续，保留布局、增益平滑和滤波历史。扬声器渲染器默认可克隆。双耳场景需在创建时设置 `cloneable=True`，为静止听者保留滤波器输入历史和待交付音频。调用 `add_head_pose()` 后，克隆会返回 `unsupported`，直到 `reset(epoch)` 清空姿态与历史。
 
 ### 双耳输出
 

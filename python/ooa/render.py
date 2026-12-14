@@ -13,7 +13,7 @@ import ctypes as C
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple, Union
 
-from . import (END, F64, I32, I64, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64, Array, ClosedError,
+from . import (END, F64, I32, I64, OK, OUT_HEADER, P, SCENE_CLONEABLE, STAGES, STATUS_NAMES, U32, U64, Array, ClosedError,
                DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, signed, sized, speaker, unsigned)
 from .scene import (EDGES, ELEMENT_KINDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDATE_KINDS,
                     CartesianScreen, EndpointStruct, ExtentStruct, FractionStruct, HoaComponentStruct, IamfCurve,
@@ -437,13 +437,15 @@ class Renderer:
     16384, default 256), which adds that less one to delay_samples, and
     drain() returns the filters' tail. binaural_filters names the filter set
     (Library.binaural_filters(), default "oar-ambient"); select_filters()
-    takes another for the frames that follow.
+    takes another for the frames that follow. Set cloneable=True to retain
+    filter history for snapshots of a stationary binaural scene.
     """
 
     def __init__(self, library, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: Optional[str] = None, cold_start_first_target: bool = False,
                  screen: Union[str, PolarScreen, CartesianScreen, None] = "default", decorrelate: bool = False,
-                 binaural_block_samples: Optional[int] = None, binaural_filters: Optional[str] = None):
+                 binaural_block_samples: Optional[int] = None, binaural_filters: Optional[str] = None,
+                 cloneable: bool = False):
         if layout not in LAYOUTS:
             raise ValueError(f"layout must be one of {', '.join(LAYOUTS)}")
         if profile not in PROFILES:
@@ -454,6 +456,8 @@ class Renderer:
             raise ValueError('screen must be "default", None, a PolarScreen or a CartesianScreen')
         if (screen != "default" or decorrelate) and profile != "scene":
             raise ValueError("screen and decorrelate need profile scene")
+        if cloneable and profile != "scene":
+            raise ValueError("cloneable needs profile scene")
         binaural = layout == "binaural"
         if (binaural_block_samples is not None or binaural_filters is not None) and not binaural:
             raise ValueError("binaural_block_samples and binaural_filters need layout binaural")
@@ -465,6 +469,9 @@ class Renderer:
         self.layout = layout
         self._handle = P()
         config = sized(RenderConfig)
+        if cloneable:
+            library._entry("renderer_clone")
+            config.required_flags = SCENE_CLONEABLE
         config.profile = PROFILES[profile]
         config.sample_rate = unsigned("sample_rate", sample_rate, 32)
         config.epoch = unsigned("epoch", epoch, 64)
@@ -525,6 +532,19 @@ class Renderer:
         if not self._handle:
             raise ClosedError("renderer is closed")
         return self._handle
+
+    def clone(self, epoch: int) -> Renderer:
+        """Continue a live scene at the same sample in another epoch (ABI 1.10).
+        Binaural snapshots require cloneable=True and no head poses since reset.
+        """
+        copy = Renderer.__new__(Renderer)
+        copy.library, copy._handle = self.library, P()
+        status = self.library.call("renderer_clone", self._live(), unsigned("epoch", epoch, 64), C.byref(copy._handle))
+        if status != OK:
+            raise Error("renderer_clone", status)
+        copy.layout, copy._channels, copy.speakers = self.layout, self._channels, self.speakers
+        copy.delay_samples, copy.tail_samples, copy.filters = self.delay_samples, self.tail_samples, self.filters
+        return copy
 
     def _fail(self, operation: str, status: int):
         d = sized(DiagnosticStruct)
