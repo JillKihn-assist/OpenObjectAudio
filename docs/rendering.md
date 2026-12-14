@@ -192,3 +192,19 @@ libear 的构建依赖包含 Boost、Eigen、xsimd 与 KISS FFT。[固定构建�
 5. JOC、OAMD 或其他发行格式的映射验证独立进行，公开标准 renderer 的一致性与特定厂商 renderer 的等价性分别报告。
 
 当前测试覆盖几何、身份映射、实际基础解码至床直通、对象逐路 PCM、分帧、reset 和时间边界。七种布局的直接声输出已与固定 Python EAR 参考进行数值对照。完整空间属性、硬件声场和特定厂商 renderer 等价性分别验收。
+
+## 实时路径审计
+
+下表列出每帧渲染调用中的动态分配、锁和 I/O。审计依据本仓库源码；libear、liboar 等第三方组件按调用点记录。
+
+| 路径 | 每帧分配 | 锁 | I/O | 音频回调 |
+| --- | --- | --- | --- | --- |
+| OAMD 原生：`OamdRenderer::prepare` | 端点矩阵、斜坡端点和计划存储；重新准备复用计划容量 | 无 | 无 | 工作线程 |
+| OAMD 原生：`OamdRenderPlan::execute` | 无，测试按次计数为零 | 无 | 无 | 可用，耗时待目标机器测量，见[准备与执行](rendering-oamd.md#准备与执行) |
+| OAMD 原生：`OamdRenderer::process` | 上述准备，另加输出平面 | 无 | 无 | 工作线程 |
+| 通用场景 `EarRenderer::process` | 输出平面、对象缓冲、libear 增益计算的 Eigen 临时向量、HOA 设计表、去相关历史 | 无 | 无 | 工作线程 |
+| 场景双耳（liboar） | 每帧重建 liboar 场景描述，滤波器组切换时构建实例 | 仅创建时一次 `call_once` | liboar 经 Abseil 向 stderr 写警告和错误 | 工作线程 |
+| IAMF OAR（liboar） | 每帧的元数据与增益分段、liboar 内部缓冲 | 仅创建时一次 `call_once` | 同上 | 工作线程 |
+| C 接口 `renderer_process` | 上述 C++ 渲染的输出，再复制到宿主缓冲 | 无 | 无 | 工作线程 |
+
+`OOA_CAP_REALTIME` 保持 false。通用场景与双耳路径的拆分以后在实际消费者出现时进行；OAMD 原生路径的实时声明在目标机器测量后连同 C 接口一起发布。

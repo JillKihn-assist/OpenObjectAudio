@@ -302,7 +302,7 @@ target context 或实际布局变化通过创建新 renderer 生效，decoder �
 
 首版 decoder 和 renderer 全部在工作线程运行；同一 renderer 的 create/process/drain/reset/diagnostic/destroy 串行调度，可变调用期间保持实例存活。`renderer_process` 有同步、有界输入的调用形态，这一形态本身尚未赋予音频回调资格。
 
-后续实时能力需要实现证明：prepare 阶段完成所有动态分配和几何/语义计划；process 的最大容量、执行时间和后端行为已审计。若选定后端需要逐帧分配或复杂元数据计划，则新增独立的工作线程准备入口与不可变 render plan，实时线程仅执行 DSP。新增入口通过 ABI minor 扩展，既有工作线程 API 保持可用。
+后续实时能力需要实现证明：prepare 阶段完成所有动态分配和几何/语义计划；process 的最大容量、执行时间和后端行为已审计。若选定后端需要逐帧分配或复杂元数据计划，则新增独立的工作线程准备入口与不可变 render plan，实时线程仅执行 DSP。新增入口通过 ABI minor 扩展，既有工作线程 API 保持可用。OAMD 原生渲染器的 C++ 接口已有这一拆分（`OamdRenderer::prepare` 与 `OamdRenderPlan`）；对应 C 入口在目标机器测量完成、可以同时声明实时资格时加入。
 
 实时资格在能力查询中逐实现/配置发布，并附容量与测试配置。帧引用释放、诊断字符串生成、配置变化及资源扩容始终在工作线程完成。
 

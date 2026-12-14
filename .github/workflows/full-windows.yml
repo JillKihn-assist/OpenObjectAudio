@@ -137,6 +137,16 @@ jobs:
         run: |
           "$RUNNER_TEMP/build/full-release/Release/ooa_stream_lifetime_tests.exe" tests/c_api_room.ec3 8192
 
+      # Callback timing of the native renderer's prepared plans, for the record
+      # only: shared runners say nothing about a target machine (tests/REALTIME.md).
+      - name: Native renderer callback measurement
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          program="$RUNNER_TEMP/build/full-release/Release/ooa_oamd_realtime_measure.exe"
+          for period in 128 256 512; do "$program" --period "$period"; done
+          "$program" --period 256 --layout 5.1
+
       # The minimal player host's tables, as in the Linux workflow.
       - name: Player host tables
         run: |

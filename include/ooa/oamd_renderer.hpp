@@ -81,13 +81,46 @@ struct OamdRenderResult {
     std::optional<OamdRenderDiagnostic> diagnostic;
 };
 class OamdRenderer;
+
+// One bound frame's rendering, prepared by OamdRenderer::prepare on the decoding
+// worker: the input rows of the frame and the gain ramps between its OAMD
+// activations. It refers to neither the renderer nor anything the renderer
+// keeps, and it borrows the frame's PCM: the frame must outlive execute().
+// Preparing into a plan reuses its storage; create, prepare into and destroy
+// plans on the worker, never while the plan executes.
+class OamdRenderPlan {
+public:
+    OamdRenderPlan() noexcept;
+    ~OamdRenderPlan();
+    OamdRenderPlan(OamdRenderPlan&&) noexcept;
+    OamdRenderPlan& operator=(OamdRenderPlan&&) noexcept;
+    // The rendered interval and its output plane count; empty and 0 before a
+    // successful prepare and after a failed one.
+    [[nodiscard]] FrameInfo info() const noexcept;
+    [[nodiscard]] std::size_t channels() const noexcept;
+    // Writes channels() planes of info().sample_count samples, in the target
+    // order, replacing their contents. It allocates, locks, waits and throws
+    // nothing, keeps no state and can run on an audio callback thread while
+    // the worker prepares later plans. An empty plan or another plane count
+    // returns invalid_bound_frame and writes nothing. A non-finite output
+    // sample returns numeric_overflow after the planes are written.
+    [[nodiscard]] OamdRenderError execute(std::span<float* const> planes) const noexcept;
+    struct Data; // Defined by the renderer.
+
+private:
+    friend class OamdRenderer;
+    std::unique_ptr<Data> data_;
+};
+
 struct OamdRendererSetup {
     OamdRenderError error{};
     std::unique_ptr<OamdRenderer> renderer;
 };
 
-// Serial worker. The S420 room/screen, actual-speaker snap and zone profile
-// uses S448 nominal panner targets, Cartesian extent, divergence and D+1 ramps.
+// Serial worker: create, process, prepare, drain and reset run on the decoding
+// worker; a prepared plan executes on any thread (see OamdRenderPlan). The S420
+// room/screen, actual-speaker snap and zone profile uses S448 nominal panner
+// targets, Cartesian extent, divergence and D+1 ramps.
 // V2 applies the S420 Y warp to the direct 5.1, 5.1.2 and 5.1.4 targets.
 // OOA room v1 transports labelled bed sends and applies height-dependent
 // front/back balance and capped surround/height trim to beds and points.
@@ -112,6 +145,14 @@ public:
     // Render the full media interval, including filter preroll and tail. Errors
     // preserve the last successful position and gains for retry.
     [[nodiscard]] OamdRenderResult process(const JocBoundFrame& frame);
+    // The worker half of process(): validates the frame and computes its gains
+    // into plan, then advances the renderer past the frame. The result carries
+    // no audio. An error clears the plan and keeps the renderer's position and
+    // gains, as process() does. Gains depend on metadata alone, so the next
+    // frame can be prepared before this plan executes, and each plan renders
+    // its own interval. An output overflow found by execute() does not roll
+    // the renderer back.
+    [[nodiscard]] OamdRenderResult prepare(const JocBoundFrame& frame, OamdRenderPlan& plan);
     void drain() noexcept;
     void reset(std::uint64_t new_epoch) noexcept;
 

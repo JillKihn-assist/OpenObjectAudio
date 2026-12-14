@@ -38,21 +38,11 @@ struct Ramp {
         phase = duration ? 0 : length;
         has_event = true;
     }
-    void mix(const float* const* inputs, float* const* outputs, long begin, long end) {
-        // Use local offsets for libear. Even negative preroll and large media
-        // timestamps have the same small exact integral interpolation phase.
-        const long ramp_end = std::min(end, begin + static_cast<long>(length - phase));
-        if (begin < ramp_end) {
-            // At the final sample write the exact endpoint with the constant
-            // kernel. Floating multiplication by the reciprocal can round below 1.
-            const long interior = ramp_end - (ramp_end - begin == length - phase);
-            if (begin < interior)
-                DSP::apply_interp(inputs, outputs, begin, interior, static_cast<long>(phase) + 1 - begin, 0,
-                                  length, start, target);
-            phase += static_cast<unsigned>(ramp_end - begin);
-            begin = interior;
-        }
-        if (begin < end) DSP::apply_constant(inputs, outputs, begin, end, target);
+    // Records [begin, end) with the ramp as it stands, then advances it as
+    // rendering that interval would.
+    void record(OamdRenderPlan::Data& plan, long begin, long end) const;
+    void advance(long begin, long end) {
+        if (begin < end) phase += static_cast<unsigned>(std::min<long>(end - begin, length - phase));
     }
 };
 
@@ -73,6 +63,81 @@ OamdRenderResult fail(Error error, std::optional<OamdRenderDiagnostic> diagnosti
 }
 } // namespace
 
+// One interval between activations: the ramp's endpoints in the plan's matrix
+// pool and its length and consumed samples at the interval's start.
+struct OamdRenderPlan::Data {
+    struct Segment {
+        long begin{}, end{};
+        std::size_t start{}, target{};
+        unsigned length{}, phase{};
+    };
+    FrameInfo info;
+    std::size_t channels{};
+    std::vector<const float*> inputs;
+    std::vector<Segment> segments;
+    std::vector<Matrix> matrices; // The first used entries belong to this plan.
+    std::size_t used{};
+
+    void clear() noexcept {
+        info = {};
+        channels = 0;
+        inputs.clear();
+        segments.clear();
+        used = 0;
+    }
+    std::size_t keep(const Matrix& m) {
+        if (used == matrices.size()) matrices.push_back(m);
+        else matrices[used] = m; // Same shape as before: assignment reuses the storage.
+        return used++;
+    }
+    // Ramp::mix of the worker renderer before the split, with the phase local.
+    void mix(const Segment& s, float* const* outputs) const noexcept {
+        const auto& start = matrices[s.start];
+        const auto& target = matrices[s.target];
+        long begin = s.begin;
+        const long end = s.end;
+        // Use local offsets for libear. Even negative preroll and large media
+        // timestamps have the same small exact integral interpolation phase.
+        const long ramp_end = std::min(end, begin + static_cast<long>(s.length - s.phase));
+        if (begin < ramp_end) {
+            // At the final sample write the exact endpoint with the constant
+            // kernel. Floating multiplication by the reciprocal can round below 1.
+            const long interior = ramp_end - (ramp_end - begin == s.length - s.phase);
+            if (begin < interior)
+                DSP::apply_interp(inputs.data(), outputs, begin, interior, static_cast<long>(s.phase) + 1 - begin, 0,
+                                  s.length, start, target);
+            begin = interior;
+        }
+        if (begin < end) DSP::apply_constant(inputs.data(), outputs, begin, end, target);
+    }
+};
+
+void Ramp::record(OamdRenderPlan::Data& plan, long begin, long end) const {
+    if (begin >= end) return;
+    const auto target_index = plan.keep(target);
+    const auto start_index = phase < length ? plan.keep(start) : target_index;
+    plan.segments.push_back({begin, end, start_index, target_index, length, phase});
+}
+
+OamdRenderPlan::OamdRenderPlan() noexcept = default;
+OamdRenderPlan::~OamdRenderPlan() = default;
+OamdRenderPlan::OamdRenderPlan(OamdRenderPlan&&) noexcept = default;
+OamdRenderPlan& OamdRenderPlan::operator=(OamdRenderPlan&&) noexcept = default;
+FrameInfo OamdRenderPlan::info() const noexcept { return data_ ? data_->info : FrameInfo{}; }
+std::size_t OamdRenderPlan::channels() const noexcept { return data_ ? data_->channels : 0; }
+
+OamdRenderError OamdRenderPlan::execute(std::span<float* const> planes) const noexcept {
+    if (!data_ || !data_->channels || planes.size() != data_->channels) return Error::invalid_bound_frame;
+    if (std::ranges::any_of(planes, [](const float* p) { return !p; })) return Error::invalid_bound_frame;
+    const auto count = data_->info.sample_count;
+    for (auto* plane : planes) std::fill_n(plane, count, 0.0f);
+    for (const auto& segment : data_->segments) data_->mix(segment, planes.data());
+    for (const auto* plane : planes)
+        if (!std::all_of(plane, plane + count, [](float x) { return std::isfinite(x); }))
+            return Error::numeric_overflow;
+    return Error::none;
+}
+
 struct OamdRenderer::State {
     oamd_render::Target target;
     std::optional<OamdTargetScreen> screen;
@@ -83,6 +148,16 @@ struct OamdRenderer::State {
     std::optional<std::int64_t> next;
     Ramp ramp;
     bool drained{};
+
+    // Checks the frame and writes its rendering into plan. On success ramp
+    // holds the gains after the frame; nothing in the state changes.
+    OamdRenderResult plan(const JocBoundFrame& frame, OamdRenderPlan::Data& plan, Ramp& ramp) const;
+    void commit(const JocBoundFrame& frame, Ramp&& ramp) {
+        const auto& info = frame.audio.info();
+        owner = frame.audio_owner;
+        next = info.start_sample + info.sample_count;
+        this->ramp = std::move(ramp);
+    }
 };
 
 OamdRenderer::OamdRenderer(std::unique_ptr<State> state) : state_(std::move(state)) {}
@@ -118,8 +193,10 @@ void OamdRenderer::reset(std::uint64_t epoch) noexcept {
     state_->drained = false;
 }
 
-OamdRenderResult OamdRenderer::process(const JocBoundFrame& frame) {
-    auto& st = *state_;
+OamdRenderResult OamdRenderer::State::plan(const JocBoundFrame& frame, OamdRenderPlan::Data& plan,
+                                           Ramp& result) const {
+    const auto& st = *this;
+    plan.clear();
     const auto& info = frame.audio.info();
     if (st.drained) return fail(Error::drained);
     if (info.epoch != st.epoch) return fail(Error::epoch_mismatch);
@@ -134,7 +211,7 @@ OamdRenderResult OamdRenderer::process(const JocBoundFrame& frame) {
     if (st.owner && st.owner->native.program.slots != slots) return fail(Error::topology_change);
     if (slots.empty() || slots.size() != frame.audio_owner->slots.size())
         return fail(Error::invalid_bound_frame);
-    std::vector<const float*> inputs;
+    auto& inputs = plan.inputs;
     for (std::size_t i = 0; i < slots.size(); ++i) {
         const auto& binding = frame.audio_owner->slots[i];
         if (binding.slot != slots[i]) return fail(Error::invalid_bound_frame);
@@ -213,26 +290,50 @@ OamdRenderResult OamdRenderer::process(const JocBoundFrame& frame) {
             ramp.phase = static_cast<unsigned>(info.start_sample - current.start_sample);
     }
 
-    RenderedAudio out{
-        {info.epoch, info.sample_rate, info.start_sample, info.sample_count, {}}, st.target.layout, {}};
-    out.planes.assign(st.target.layout.size(), std::vector<float>(info.sample_count));
-    std::vector<float*> outputs;
-    for (auto& plane : out.planes) outputs.push_back(plane.data());
+    const auto mix = [&](std::int64_t from, std::int64_t to) {
+        const auto begin = static_cast<long>(from - info.start_sample), stop = static_cast<long>(to - info.start_sample);
+        ramp.record(plan, begin, stop);
+        ramp.advance(begin, stop);
+    };
     std::int64_t cursor = info.start_sample;
     for (const auto& event : frame.updates) {
         if (event.start_sample < cursor || event.start_sample >= end) return fail(Error::invalid_bound_frame);
-        ramp.mix(inputs.data(), outputs.data(), static_cast<long>(cursor - info.start_sample),
-                 static_cast<long>(event.start_sample - info.start_sample));
+        mix(cursor, event.start_sample);
         if (const auto error = activate(event); error != Error::none) return fail(error, diagnostic);
         cursor = event.start_sample;
     }
-    ramp.mix(inputs.data(), outputs.data(), static_cast<long>(cursor - info.start_sample), info.sample_count);
-    for (const auto& plane : out.planes)
-        if (!std::ranges::all_of(plane, [](float x) { return std::isfinite(x); }))
-            return fail(Error::numeric_overflow);
-    st.owner = frame.audio_owner;
-    st.next = end;
-    st.ramp = std::move(ramp);
+    mix(cursor, end);
+    plan.info = {info.epoch, info.sample_rate, info.start_sample, info.sample_count, {}};
+    plan.channels = st.target.layout.size();
+    result = std::move(ramp);
+    return {};
+}
+
+OamdRenderResult OamdRenderer::prepare(const JocBoundFrame& frame, OamdRenderPlan& plan) {
+    if (!plan.data_) plan.data_ = std::make_unique<OamdRenderPlan::Data>();
+    Ramp ramp;
+    auto result = state_->plan(frame, *plan.data_, ramp);
+    if (result.error != Error::none) {
+        plan.data_->clear();
+        return result;
+    }
+    state_->commit(frame, std::move(ramp));
+    return result;
+}
+
+OamdRenderResult OamdRenderer::process(const JocBoundFrame& frame) {
+    auto& st = *state_;
+    OamdRenderPlan plan;
+    plan.data_ = std::make_unique<OamdRenderPlan::Data>();
+    Ramp ramp;
+    if (auto result = st.plan(frame, *plan.data_, ramp); result.error != Error::none) return result;
+    const auto info = plan.info();
+    RenderedAudio out{info, st.target.layout, {}};
+    out.planes.assign(plan.channels(), std::vector<float>(info.sample_count));
+    std::vector<float*> outputs;
+    for (auto& plane : out.planes) outputs.push_back(plane.data());
+    if (const auto error = plan.execute(outputs); error != Error::none) return fail(error);
+    st.commit(frame, std::move(ramp));
     return {Error::none, std::move(out), {}};
 }
 } // namespace ooa
