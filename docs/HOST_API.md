@@ -1,12 +1,12 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.7。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.8。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
 `ooa_shared` 构建共享库 `libooa`，唯一公开入口为 `ooa_get_api`。C11 宿主使用 `ooa/ooa.h`，通过函数表管理读取器、解码会话、帧和 renderer。核心的静态 C++ 模块仍用于库内开发。
 
-默认构建可创建、持有和检查合成场景帧，也支持 TrueHD 原生解码。E-AC-3 解码会话需要固定 FFmpeg 与 KISS FFT；完整 JOC 场景需要经校验的 ETSI 码表与 QMF 窗。renderer 需要固定 libear，ISF 另外需要标准矩阵。各项来源与构建步骤见 [README](../README.md) 的依赖链接。
+默认构建可创建、持有和检查合成场景帧，也支持 TrueHD 和 DTS-UHD XLL 点对象的原生解码。E-AC-3 解码会话需要固定 FFmpeg 与 KISS FFT；完整 JOC 场景需要经校验的 ETSI 码表与 QMF 窗。renderer 需要固定 libear，ISF 另外需要标准矩阵。各项来源与构建步骤见 [README](../README.md) 的依赖链接。
 
 文件 CLI 复用同一 C 函数表。其 FFmpeg 前缀通过 `tools/build_ffmpeg_backend.py --with-file-io` 构建，仅启用本地文件协议；Boost.Program_options 与 Boost.JSON 通过 `tools/build_cli_boost.py` 从固定 1.92.0 本地源码包构建。
 
@@ -26,6 +26,27 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 安装提供共享库、C 头文件、CMake 包及启用时的 `ooa` 命令。安装目录相对于前缀时，可整体迁移安装目录。宿主以 `find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)` 查找，再链接 `OOA::ooa`。发布打包还需收集对应构建的依赖许可、notice 与源码材料。各版本的构建、安装迁移与平台结果见[验证记录](VALIDATION.md)。
 
 安装后可通过[独立 SDK 消费测试](../tests/installed/README.md)验证导出的 CMake 包、C11 接口、ctypes 加载及已启用的解码/渲染行为。测试工程直接链接指定安装前缀，也适用于无后端的最小构建。[`tools/build_sdk.py`](SDK_BUILD.md) 把依赖构建、库构建、测试、安装和迁移后的消费测试串成一条可重跑的流程。安装目录另含 [Python 基础解码封装](PYTHON.md)，CMake 包以 `OpenObjectAudio_PYTHON_DIR` 给出其位置。
+
+## DTS 的 C 接口
+
+从 ABI 1.8 起，宿主可用 `dts_create` 创建工作线程读取器。[C11 示例](../examples/c_dts.c)演示分块、排空与逐帧统计，[Python 接口](PYTHON.md)提供相同的生命周期。
+
+| `ooa_dts_config.presentation` | 能力查询 | 交付内容 |
+| --- | --- | --- |
+| `OOA_DTS_AUTO` | `OOA_CAP_DTS_DECODE`，四路高度另查 `OOA_CAP_DTS_FIXED_HEIGHTS` | Core 或 DTS-HD 具名声道。固定 7.1.4 要求逐帧验证高度扩展与兼容床 |
+| `OOA_DTS_COMPATIBILITY_BED` | `OOA_CAP_DTS_DECODE` | 保留原有高度折叠的兼容声道床 |
+| `OOA_DTS_UHD_OBJECTS` | `OOA_CAP_DTS_UHD_OBJECTS` | [单呈现 XLL 点对象](formats/dts-uhd-objects.md)及其逻辑块绑定，独立于 FFmpeg |
+
+读取器借用本次调用的输入字节。每次成功返回的 `ooa_frame*` 拥有独立 PCM 和空间状态，跨读取、重置和读取器销毁保持有效，用 `frame_release` 释放。调用过程如下。
+
+1. 对输入结构清零并设置 `struct_size`。`epoch` 标识时间轴，`start_sample` 为首个编码样本的有符号位置，`source_byte_offset` 为首个输入字节的位置。默认都为零。读取器以解码样本为时钟，容器的时间戳、编辑列表、预卷选择和裁剪由宿主管理。
+2. `OOA_ACCESS_UNIT` 每次传一个完整 AU。`OOA_BYTE_STREAM` 从同步边界起接受任意非空分块。每次 `dts_push` 最多交付一帧。按 `consumed_bytes` 推进，重投未消费后缀。Core/HD 判断扩展归属可能读取下一帧的少量前缀。该前缀已计入消费量，首个源字节位置和 AU 实际长度分别从 `frame_info` 与 `dts_frame_info` 读取。
+3. `OOA_NEED_INPUT` 表示本次字节都已接收。文件结束后循环调用 `dts_finish`，直至 `OOA_END`。两种调用只有 `OOA_OK` 交付非空帧。流错误后先读 `dts_diagnostic`，再调用 `dts_reset` 指定新时间轴及起点。预测帧依赖同步帧，使用 Core 残差的 XLL 需预卷才能恢复完整音频历史。
+4. `frame_info` 报告零起始 AU 序号、编码字节偏移、采样率、起点与长度。声道模式每个时间轴保持采样率和扬声器身份稳定。元素为 `OOA_DIRECT_SPEAKERS`，按元素的 signal ID 与扬声器顺序关联平面。`standard_heights` 确认本帧实际还原四条高度信号。`compatibility_fallback` 标识已知降级或恢复。其他来源的帧调用 `dts_frame_info` 返回 `OOA_NOT_FOUND`。
+5. UHD 对象模式用 `OOA_OBJECT` 和 `OOA_PHYSICAL_LINEAR` 表达每 512 样本的阶跃。源信号保留原始幅度，增益存于对象状态，渲染时应用一次。用 `frame_signal`、`frame_element` 和 `frame_update` 查询，身份按逻辑索引保持，允许传输次序改变。激活源与波形的对应关系详见[对象绑定规则](formats/dts-uhd-objects.md#从码流到场景)。
+6. 渲染时选用 `OOA_SCENE_PROFILE` 并核对 `OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。声道床使用具名扬声器，目标缺少对应角色时返回诊断。对象则按目标布局定位。双耳输出还要处理滤波延迟与尾音。
+
+文件 CLI 使用 `ooa inspect input.dtsuhd` 或 `ooa render input.dtsuhd --target 7.1.4 --output room.wav`，也可用 `--dts-uhd` 显式选择裸流。Core/HD 的压缩轨检查和未裁剪 PCM 导出见 [码流工具](formats/dts.md)。[独立传输库](TRANSPORT_API.md)另行提供压缩码流封装。
 
 ## TrueHD 的 C 接口
 
@@ -168,7 +189,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口。ABI 1.1 至 1.6 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器。ABI 1.1 至 1.7 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 

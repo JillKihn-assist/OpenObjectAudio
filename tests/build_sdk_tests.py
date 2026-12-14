@@ -484,12 +484,14 @@ class BuildCommandTests(unittest.TestCase):
                                        cmake=cmake, depends=depends)
         every = [component("kissfft", "OOA_KISSFFT_PREFIX"), component("libear", "OOA_LIBEAR_PREFIX"),
                  component("adm", "OOA_ADM_PREFIX", ["libear"]), component("oar", "OOA_OAR_PREFIX")]
-        expected = {"core": ([], "truehd_decode"),
-                    "read": (["kissfft", "libear", "adm"], "decode;joc;adm_read;truehd_decode"),
-                    "adm-read": (["libear", "adm"], "adm_read;truehd_decode"),
+        expected = {"core": ([], "truehd_decode;dts_uhd_objects"),
+                    "read": (["kissfft", "libear", "adm"],
+                             "decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects"),
+                    "adm-read": (["libear", "adm"], "adm_read;truehd_decode;dts_uhd_objects"),
                     "full": (["kissfft", "libear", "adm", "oar"],
                              "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read;scene_binaural;"
-                             "oamd_binaural;oamd_prepare;truehd_decode;truehd_render;truehd_isf;truehd_binaural")}
+                             "oamd_binaural;oamd_prepare;truehd_decode;truehd_render;truehd_isf;truehd_binaural;"
+                             "dts_decode;dts_fixed_heights;dts_uhd_objects")}
         passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX"}, "adm-read": {"OOA_ADM_PREFIX"},
                   "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX", "OOA_OAR_PREFIX"}}
         with mock.patch.object(build_sdk, "components", lambda: every):
@@ -1171,19 +1173,23 @@ class PackageTests(unittest.TestCase):
                     sdk_package.extract(path, "pkg", destination)
 
     def test_same_library_loaded_from_another_prefix_is_refused(self):
-        # Use the actual C host twice with byte-identical libraries. Only the
-        # loader's search directory changes between the two executions.
+        # The current C host loads a probe built with the frozen 1.7 header.
+        # Only the loader's search directory changes between the two executions.
         (self.source / "probe.c").write_text("""
 #define OOA_BUILD_SHARED
 #include <ooa/ooa.h>
+#include <string.h>
 static ooa_status OOA_CALL query(const ooa_capability_query* q, ooa_capability_info* out) {
+    if (q->feature > OOA_CAP_TRUEHD_BINAURAL) return OOA_UNSUPPORTED;
     out->library_version = "0.2.0";
+    out->supported = q->feature == OOA_CAP_TRUEHD_DECODE;
     return OOA_OK;
 }
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t minor, uint32_t capacity, void* out) {
-    ooa_api_v1 api = {.written_size = sizeof(api), .abi_major = major, .abi_minor = minor, .query_capability = query};
-    if (capacity != sizeof(api)) return OOA_ABI_MISMATCH;
-    *(ooa_api_v1*)out = api;
+    ooa_api_v1 api = {.written_size = sizeof(api), .abi_major = OOA_ABI_MAJOR, .abi_minor = OOA_ABI_MINOR,
+                      .query_capability = query};
+    if (major != OOA_ABI_MAJOR || minor > OOA_ABI_MINOR || capacity < sizeof(api)) return OOA_ABI_MISMATCH;
+    memcpy(out, &api, sizeof(api));
     return OOA_OK;
 }
 """)
@@ -1192,8 +1198,9 @@ cmake_minimum_required(VERSION 3.20)
 project(loader_probe C)
 set(CMAKE_C_STANDARD 11)
 add_library(ooa SHARED probe.c)
-target_include_directories(ooa PUBLIC "${OOA_SOURCE}/include")
+target_include_directories(ooa PRIVATE "${OOA_SOURCE}/tests/abi/1.7")
 add_executable(host "${OOA_SOURCE}/examples/c_capabilities.c")
+target_include_directories(host PRIVATE "${OOA_SOURCE}/include")
 target_link_libraries(host PRIVATE ooa ${CMAKE_DL_LIBS})
 target_compile_definitions(host PRIVATE _GNU_SOURCE)
 set_target_properties(host PROPERTIES SKIP_BUILD_RPATH ON)
@@ -1218,6 +1225,11 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
 
         sdk = library.resolve().parent
         local, other = load(sdk), load(outside)
+        self.assertEqual(local["library_abi"], [1, 7])
+        self.assertTrue(local["features"]["truehd_decode"])
+        self.assertFalse(local["features"]["dts_decode"])
+        self.assertFalse(local["features"]["dts_fixed_heights"])
+        self.assertFalse(local["features"]["dts_uhd_objects"])
         self.assertEqual(local["features"], other["features"])
         self.assertEqual(local["library_abi"], other["library_abi"])
         self.assertEqual(local["library_version"], other["library_version"])

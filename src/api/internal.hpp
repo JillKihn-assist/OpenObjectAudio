@@ -46,6 +46,7 @@ struct ooa_frame {
 #endif
     mutable std::atomic<size_t> refs{1};
     ooa_frame_info info{};
+    ooa_dts_info dts{}; // A nonzero access_unit_bytes identifies a DTS frame.
     std::shared_ptr<const ooa::SceneFrame> scene;
     std::shared_ptr<const ooa::JocBoundFrame> bound;
     std::vector<ooa_signal_view> signals;
@@ -172,6 +173,13 @@ ooa_status OOA_CALL iamf_mp4_locate(const ooa_iamf_mp4*, uint32_t, uint64_t, ooa
 ooa_status OOA_CALL adm_complementary_group(const ooa_adm_metadata*, uint64_t, ooa_adm_complementary_group_view*) noexcept;
 ooa_status adm_screen(const ooa_adm_screen* input, ooa::AdmScreen& out);
 ooa_status render_target(const ooa_render_config&, ooa::SpeakerLayout&);
+ooa_status OOA_CALL dts_create(const ooa_dts_config*, ooa_dts_reader**) noexcept;
+void OOA_CALL dts_destroy(ooa_dts_reader*) noexcept;
+ooa_status OOA_CALL dts_push(ooa_dts_reader*, const uint8_t*, uint32_t, uint32_t*, ooa_frame**) noexcept;
+ooa_status OOA_CALL dts_finish(ooa_dts_reader*, ooa_frame**) noexcept;
+ooa_status OOA_CALL dts_reset(ooa_dts_reader*, uint64_t, int64_t, uint64_t) noexcept;
+ooa_status OOA_CALL dts_diagnostic(const ooa_dts_reader*, ooa_diagnostic*) noexcept;
+ooa_status OOA_CALL dts_frame_info(const ooa_frame*, ooa_dts_info*) noexcept;
 ooa_status OOA_CALL truehd_create(const ooa_truehd_config*, ooa_truehd_reader**) noexcept;
 void OOA_CALL truehd_destroy(ooa_truehd_reader*) noexcept;
 ooa_status OOA_CALL truehd_push(ooa_truehd_reader*, const uint8_t*, uint32_t, uint32_t*, ooa_truehd_block*) noexcept;

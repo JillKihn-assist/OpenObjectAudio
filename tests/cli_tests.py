@@ -258,6 +258,13 @@ class FileConsumerTests(unittest.TestCase):
         self.assertTrue(loaded.is_absolute() and loaded.is_file(), loaded)
         self.assertEqual(report, normal)
 
+    def test_dts_capabilities(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        available = caps["abi_minor"] >= 8
+        self.assertIs(caps["features"]["dts_decode"], available and args.dts)
+        self.assertIs(caps["features"]["dts_fixed_heights"], available and args.dts)
+        self.assertIs(caps["features"]["dts_uhd_objects"], available and args.dts_uhd)
+
     def test_truehd_capabilities(self):
         caps = json.loads(self.run_cli("capabilities").stdout)
         features = caps["features"]
@@ -2523,6 +2530,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, required=True)
+    parser.add_argument("--dts", action="store_true", help="expect DTS decoding and fixed heights in ABI 1.8+")
+    parser.add_argument("--dts-uhd", action="store_true", help="expect DTS-UHD XLL objects in ABI 1.8+")
     parser.add_argument("--iamf-aac", action="store_true")
     parser.add_argument("--adm-fixture", type=Path, help="ooa_adm_c_api_fixture, which writes the ADM test files")
     args = parser.parse_args()

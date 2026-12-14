@@ -173,7 +173,8 @@ int main(int argc, char** argv) {
     int result = 1;
     ooa_status status = ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(c.api), &c.api);
     if (status != OOA_OK || c.api.written_size < sizeof(c.api)) {
-        fputs("This example requires the complete OOA C ABI 1.1 function table\n", stderr);
+        fprintf(stderr, "This example requires the complete OOA C ABI %u.%u function table\n",
+                OOA_ABI_MAJOR, OOA_ABI_MINOR);
         return 1;
     }
     const ooa_decoder_config config = {.struct_size = sizeof(config),

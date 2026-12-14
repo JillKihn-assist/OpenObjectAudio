@@ -193,6 +193,31 @@ class WrapperTests(unittest.TestCase):
                 self.assertEqual(status, ooa.OK if features[feature] else -4)
                 self.assertEqual(bool(reader), features[feature])
 
+    def test_dts_reader_capability(self):
+        features = self.library.capabilities()
+        if not features["dts_decode"]:
+            self.assertFalse(features["dts_fixed_heights"])
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.dts_reader()
+            self.assertEqual(missing.exception.feature, "dts_decode")
+        if not features["dts_uhd_objects"]:
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.dts_reader(presentation="uhd_objects")
+            self.assertEqual(missing.exception.feature, "dts_uhd_objects")
+        if not (features["dts_decode"] or features["dts_uhd_objects"]):
+            return
+        presentation = "auto" if features["dts_decode"] else "uhd_objects"
+        with self.library.dts_reader(presentation=presentation) as reader:
+            self.assertIs(reader.finish(), ooa.END)
+            for options, error in (({"epoch": -1}, ValueError), ({"start_sample": 1 << 63}, ValueError),
+                                   ({"start_sample": True}, TypeError), ({"source_byte_offset": 1 << 64}, ValueError)):
+                with self.subTest(options=options), self.assertRaises(error):
+                    reader.reset(**options)
+            self.assertEqual(reader.epoch, 0)
+        for options in ({"input_mode": "packet"}, {"presentation": "objects"}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.library.dts_reader(**options)
+
     def test_render_plan_table(self):
         plan = ctypes.c_void_p()
         if not self.library.capabilities()["oamd_prepare"]:
@@ -387,6 +412,175 @@ class WrapperTests(unittest.TestCase):
         _, frames = self.decode(TESTS / "c_api_mono.ac3")
         self.assertEqual([p.tobytes() for p in wav_planes(out)], [p.tobytes() for p in concatenate(frames)])
         self.assertIn("centre", call.stdout)
+
+
+class DtsReaderTests(unittest.TestCase):
+    """Synthetic DTS:X fixed heights and DTS-UHD XLL moving point sources."""
+
+    @classmethod
+    def setUpClass(cls):
+        if dts_fixture is None:
+            raise unittest.SkipTest("DTS inputs need --dts-fixture")
+        cls.library = ooa.Library(library_path)
+        cls.features = cls.library.capabilities()
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run([dts_fixture, directory], check=True)
+            if cls.features["dts_fixed_heights"]:
+                cls.raw = (Path(directory) / "fixed.dts").read_bytes()
+                cls.residual = (Path(directory) / "residual.dts").read_bytes()
+                cls.size = len(cls.raw) // 3
+            if cls.features["dts_uhd_objects"]:
+                cls.objects = (Path(directory) / "objects.dtsuhd").read_bytes()
+
+    def require(self, feature):
+        if not self.features[feature]:
+            self.skipTest(f"this SDK lacks {feature}")
+
+    def test_stream_and_packets_preserve_frame_identity_and_pcm(self):
+        self.require("dts_fixed_heights")
+        epoch, start, base = (1 << 64) - 1, -512, (1 << 33) + 7
+        with self.library.dts_reader(epoch=epoch, start_sample=start, source_byte_offset=base) as reader:
+            self.assertEqual(reader.push(self.raw[:7]), (7, None))
+            frames = list(reader.decode([self.raw[7:]]))
+            self.assertIs(reader.finish(), ooa.END)
+            reader.reset()
+            self.assertEqual(reader.epoch, 0)
+            chunks = (memoryview(self.raw)[i:i + 31] for i in range(0, len(self.raw), 31))
+            replay = list(reader.decode(chunks))
+        reader.close()
+        with self.assertRaises(ooa.ClosedError):
+            reader.finish()
+        with self.library.dts_reader(input_mode="access_unit", epoch=epoch, start_sample=start,
+                                     source_byte_offset=base) as packets:
+            by_au = list(packets.decode(self.raw[i:i + self.size] for i in range(0, len(self.raw), self.size)))
+        self.assertEqual((len(frames), len(replay), len(by_au)), (3, 3, 3))
+        for index, (frame, repeated, packet) in enumerate(zip(frames, replay, by_au)):
+            with frame, repeated, packet:
+                info = frame.info()
+                self.assertTrue(info.source_known)
+                self.assertEqual((info.epoch, info.start_sample, info.sample_count, info.sample_rate),
+                                 (epoch, start + index * 512, 512, 48000))
+                self.assertEqual((info.access_unit, info.source_byte_offset), (index, base + index * self.size))
+                meta, scene = frame.dts_info(), frame.copy()
+                self.assertEqual(packet.dts_info(), meta)
+                self.assertEqual(packet.copy(), scene)
+                self.assertEqual(repeated.copy(), replace(scene, epoch=0, start_sample=index * 512))
+                self.assertEqual(repeated.info().source_byte_offset, index * self.size)
+            with self.assertRaises(ooa.ClosedError):
+                frame.dts_info()
+            self.assertEqual(meta, ooa.dts.DtsInfo("hd_ma_x", False, True, self.size))
+            bed, = scene.elements
+            self.assertEqual((bed.kind, bed.signal_ids), ("direct_speakers", scene.signal_ids))
+            self.assertEqual(scene.signal_ids, tuple(s.role + 1 for s in bed.speakers))
+            self.assertEqual([s.name for s in bed.speakers],
+                             ["front_left", "front_right", "centre", "lfe", "side_left", "side_right",
+                              "rear_left", "rear_right", "top_front_left", "top_front_right",
+                              "top_rear_left", "top_rear_right"])
+            for channel in range(8, 12):
+                self.assertEqual(scene.planes[channel], self.coded_plane(channel))
+
+    @staticmethod
+    def coded_plane(channel):
+        # The signed 24-bit ramp encoded by fixtures/dts_audio.hpp.
+        return array.array("f", ((-1 if i % 2 else 1) * ((channel + 1) * 1301 + i) / (1 << 23) for i in range(512)))
+
+    def test_compatibility_bed_and_scene_rendering(self):
+        self.require("dts_fixed_heights")
+        for presentation, target, heights in (("auto", "7.1.4", True), ("compatibility_bed", "7.1", False)):
+            with self.subTest(presentation=presentation), self.library.dts_reader(
+                    input_mode="access_unit", presentation=presentation) as reader:
+                used, frame = reader.push(bytearray(self.raw[:self.size]))
+                self.assertEqual(used, self.size)
+                self.assertIs(reader.finish(), ooa.END)
+                with frame:
+                    self.assertEqual(frame.dts_info(), ooa.dts.DtsInfo("hd_ma_x", False, heights, self.size))
+                    scene = frame.copy()
+                    if not heights:
+                        self.assertEqual(scene.planes, tuple(self.coded_plane(c) for c in (1, 2, 0, 3, 4, 5, 6, 7)))
+                    if self.features["scene_render"]:
+                        with self.library.renderer(target, sample_rate=scene.sample_rate) as renderer:
+                            block = renderer.process(frame)
+                            self.assertEqual(block.planes, scene.planes)
+
+    def test_compatibility_recovery_is_reported_per_frame(self):
+        self.require("dts_fixed_heights")
+        with self.library.dts_reader(input_mode="access_unit", presentation="compatibility_bed") as reader:
+            cold, warm = reader.decode([self.residual, self.residual])
+        with cold, warm:
+            self.assertTrue(cold.dts_info().compatibility_fallback)
+            self.assertFalse(warm.dts_info().compatibility_fallback)
+            self.assertNotEqual(cold.copy().planes, warm.copy().planes)
+
+    def test_truncated_stream_and_reset(self):
+        self.require("dts_fixed_heights")
+        with self.library.dts_reader(epoch=4, start_sample=-256, source_byte_offset=97) as reader:
+            frames = reader.decode([self.raw[:2 * self.size - 1]])
+            with next(frames) as first:
+                self.assertEqual(first.info().start_sample, -256)
+            with self.assertRaises(ooa.Error) as failed:
+                next(frames)
+            self.assertEqual(failed.exception.status_name, "truncated")
+            diagnostic = failed.exception.diagnostic
+            self.assertEqual((diagnostic["stage"], diagnostic["epoch"]), ("framing", 4))
+            # The second AU's truncated extension follows its 192-byte Core.
+            self.assertEqual((diagnostic["byte"], diagnostic["access_unit"], diagnostic["sample"]),
+                             (97 + self.size + 192, 1, 256))
+            with self.assertRaises(ooa.Error) as invalid:
+                reader.push(self.raw)
+            self.assertEqual(invalid.exception.status_name, "invalid_state")
+            self.assertIsNone(invalid.exception.diagnostic)
+            self.assertEqual(reader.diagnostic(), diagnostic)
+            reader.reset(epoch=8, start_sample=100, source_byte_offset=17)
+            frame, = reader.decode([self.raw[:self.size]])
+            with frame:
+                info = frame.info()
+                self.assertEqual((info.epoch, info.start_sample, info.source_byte_offset), (8, 100, 17))
+
+    def test_uhd_waveforms_follow_object_navigation_and_timed_positions(self):
+        self.require("dts_uhd_objects")
+        options = dict(presentation="uhd_objects", epoch=9, start_sample=-512, source_byte_offset=83)
+        size = len(self.objects) // 2
+        with self.library.dts_reader(**options) as reader:
+            chunks = (self.objects[i:i + 113] for i in range(0, len(self.objects), 113))
+            frames = list(reader.decode(chunks))
+        with self.library.dts_reader(**options, input_mode="access_unit") as reader:
+            packets = list(reader.decode([self.objects[:size], self.objects[size:]]))
+        self.assertEqual((len(frames), len(packets)), (2, 2))
+        # Chunk 3 holds two 16-bit signals. Object 7 uses its second waveform, object 11 its first.
+        signal0, signal1 = 1 + 3 * 256, 2 + 3 * 256
+        object7, object11 = 1 + 7 * 256, 1 + 11 * 256
+        for n, (frame, packet) in enumerate(zip(frames, packets)):
+            with frame, packet:
+                scene = frame.copy()
+                self.assertEqual(packet.copy(), scene)
+                self.assertEqual(frame.dts_info(), ooa.dts.DtsInfo("uhd_xll", False, False, size))
+                self.assertEqual(frame.info().source_byte_offset, 83 + n * size)
+                start = n * 1024 - 512
+                self.assertEqual((scene.epoch, scene.start_sample, scene.sample_count, scene.sample_rate),
+                                 (9, start, 1024, 48000))
+                for channel, (signal, magnitude) in enumerate(((signal0, 3000), (signal1, 9000))):
+                    expected = array.array("f", ((-1 if (i >> channel) & 1 else 1) * (magnitude + i) / 32768
+                                                 for i in range(1024)))
+                    self.assertEqual(scene.plane(signal), expected)
+                self.assertEqual({e.id: (e.kind, e.signal_ids) for e in scene.elements},
+                                 {object7: ("object", (signal1,)), object11: ("object", (signal0,))})
+                for element, first_x, gain in ((object7, -0.5, 1), (object11, 0.5, 23170 / 32768)):
+                    changes = [u for u in scene.updates if u.element_id == element]
+                    self.assertEqual([(u.activation, u.begin_sample, u.end_sample) for u in changes],
+                                     [("initial", start, start), ("update", start + 512, start + 512)])
+                    for change, x in zip(changes, (first_x, -first_x)):
+                        self.assertAlmostEqual(change.first.position[0], x)
+                        self.assertEqual(change.first.gain, gain)
+                if self.features["scene_render"]:
+                    with self.library.renderer("5.1", sample_rate=48000, epoch=9) as renderer:
+                        audio = renderer.process(frame)
+                    self.assertEqual((audio.start_sample, audio.sample_count, len(audio.planes)), (start, 1024, 6))
+                    left = scene.plane(signal1)
+                    right = array.array("f", (v * (23170 / 32768) for v in scene.plane(signal0)))
+                    front = (left[:512] + right[512:], right[:512] + left[512:])
+                    for actual, expected in zip(audio.planes[:2], front):
+                        self.assertLess(max(abs(a - b) for a, b in zip(actual, expected)), 1e-6)
+                    self.assertLess(max(abs(v) for plane in audio.planes[2:] for v in plane), 1e-6)
 
 
 class AdmReaderTests(unittest.TestCase):
@@ -1144,11 +1338,13 @@ if __name__ == "__main__":
     parser.add_argument("--library", type=Path, required=True, help="installed libooa")
     parser.add_argument("--python-dir", type=Path, required=True, help="installed Python package directory")
     parser.add_argument("--fixture", type=Path, help="build-tree ooa_cli_fixture for generated inputs")
+    parser.add_argument("--dts-fixture", type=Path, help="build-tree ooa_dts_host_fixture for DTS inputs")
     parser.add_argument("--expect-features", help="comma-separated capabilities the library must report, or none")
     parser.add_argument("--adm-fixtures", type=Path, help="directory written by ooa_adm_c_api_fixture")
     args, rest = parser.parse_known_args()
     preload_sanitizer(str(args.library))
     library_path, python_dir, fixture, adm_fixtures = args.library, args.python_dir, args.fixture, args.adm_fixtures
+    dts_fixture = args.dts_fixture
     expected_features = None
     if args.expect_features is not None:
         expected_features = set() if args.expect_features == "none" else set(args.expect_features.split(","))

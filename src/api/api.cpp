@@ -21,6 +21,13 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     ooa_capability_info result{};
     result.library_version = OOA_VERSION_STRING;
     switch (q.feature) {
+#ifdef OOA_HAVE_DTS_UHD
+    case OOA_CAP_DTS_UHD_OBJECTS:
+#endif
+#ifdef OOA_HAVE_DTS
+    case OOA_CAP_DTS_DECODE:
+    case OOA_CAP_DTS_FIXED_HEIGHTS:
+#endif
     case OOA_CAP_TRUEHD_DECODE:
 #if defined(OOA_HAVE_TRUEHD_RENDERER) && defined(OOA_ISF_HEADER)
     case OOA_CAP_TRUEHD_ISF:
@@ -89,7 +96,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_TRUEHD_BINAURAL)
+        if (q.feature > OOA_CAP_DTS_UHD_OBJECTS)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);
@@ -199,7 +206,14 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          truehd_finish,
                          truehd_reset,
                          truehd_clone,
-                         truehd_diagnostic};
+                         truehd_diagnostic,
+                         dts_create,
+                         dts_destroy,
+                         dts_push,
+                         dts_finish,
+                         dts_reset,
+                         dts_diagnostic,
+                         dts_frame_info};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

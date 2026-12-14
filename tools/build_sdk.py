@@ -73,9 +73,9 @@ class BuildError(RuntimeError):
 
 
 # Each configuration's components (None: all), and the capabilities its libooa
-# must report. All configurations include the native TrueHD decoder. The read
-# configurations add ADM/BW64 and, for read, E-AC-3/JOC. In both, libear is built
-# only for the Boost headers the ADM recipe takes from its prefix.
+# must report. All include native TrueHD decoding and DTS-UHD XLL objects.
+# Both read configurations add ADM/BW64 and build libear only for the Boost
+# headers the ADM recipe uses. The read configuration also adds E-AC-3/JOC and DTS.
 CONFIG_COMPONENTS = {
     "core": (),
     "read": ("kissfft", "ffmpeg-file-io", "cli-boost", "adm", "bw64", "etsi-joc-tables"),
@@ -83,12 +83,13 @@ CONFIG_COMPONENTS = {
     "full": None,
 }
 CONFIG_FEATURES = {
-    "core": ("truehd_decode",),
-    "read": ("decode", "joc", "adm_read", "truehd_decode"),
-    "adm-read": ("adm_read", "truehd_decode"),
+    "core": ("truehd_decode", "dts_uhd_objects"),
+    "read": ("decode", "joc", "adm_read", "truehd_decode", "dts_decode", "dts_fixed_heights", "dts_uhd_objects"),
+    "adm-read": ("adm_read", "truehd_decode", "dts_uhd_objects"),
     "full": ("decode", "joc", "scene_render", "oamd_render", "isf", "iamf_decode", "oar_render", "adm_read",
              "scene_binaural", "oamd_binaural", "oamd_prepare",
-             "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural"),
+             "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural",
+             "dts_decode", "dts_fixed_heights", "dts_uhd_objects"),
 }
 
 
@@ -665,6 +666,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
                      "environment": selected_environment(env), "toolchain": machine}
     report["build_tree"] = prepare_tree(build_dir, tree_identity, log)
     configure = ["cmake", "-S", str(ROOT), "-B", str(build_dir), f"-DCMAKE_BUILD_TYPE={build_type}",
+                 "-DOOA_BUILD_STREAMS=ON",
                  f"-DOOA_ENABLE_SANITIZERS={'ON' if args.variant == 'sanitize' else 'OFF'}"]
     configure += [f"-D{variable}={prefixes.get(variable, '')}" for variable in PREFIX_VARIABLES]
     configure.append(f"-DOOA_ETSI_ISF_ARCHIVE={archives.get('etsi-isf', '')}")
@@ -721,6 +723,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         package_dirs = {config.stem.removesuffix("Config"): config.parent
                         for config in relocated.rglob("OpenObjectAudio*Config.cmake") if config.is_file()}
         fixture = built_program(build_dir, "ooa_cli_fixture", build_type)
+        dts_fixture = built_program(build_dir, "ooa_dts_host_fixture", build_type)
         # The ADM files for the C11 and Python consumers.
         adm_c_writer = built_program(build_dir, "ooa_adm_c_api_fixture", build_type)
         fixtures = adm_c_scratch / "fixtures"
@@ -729,6 +732,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
             run([str(adm_c_writer), str(fixtures)], log, env=env)
         features = f"-DOOA_EXPECTED_FEATURES={';'.join(CONFIG_FEATURES[args.config])}"
         consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}", features,
+                f"-DOOA_DTS_TEST_FIXTURE={dts_fixture or ''}",
                 f"-DOOA_ADM_FIXTURE_DIR={fixtures if adm_c_writer else ''}")
         # The C hosts shipped with ABI 1.4, with the inputs they were written for.
         consume("tests/abi/1.4/clients", scratch[6], "OpenObjectAudio", features)
@@ -859,7 +863,8 @@ def main(argv: list[str] | None = None) -> int:
     listing.add_argument("--check", type=Path, action="append", help="report which archives a directory holds")
     sdk = commands.add_parser("build", help="build dependencies, then build, test, install and consume the SDK")
     sdk.add_argument("--config", choices=tuple(CONFIG_FEATURES), default="core",
-                     help="core: native TrueHD decoding; read: core plus E-AC-3/JOC decoding and ADM reading; "
+                     help="core: native TrueHD decoding and DTS-UHD XLL objects; "
+                          "read: core plus E-AC-3/JOC and DTS channel decoding and ADM reading; "
                           "adm-read: core plus ADM reading; full: every backend")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],

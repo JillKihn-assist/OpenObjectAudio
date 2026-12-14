@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: Apache-2.0
+// Serial worker. Inspect the owned scene before releasing each AU.
+#include <ooa/ooa.h>
+
+#include <inttypes.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reader) {
+    uint8_t bytes[4096];
+    uint32_t size = 0, pos = 0;
+    uint64_t packets = 0, samples = 0, heights = 0, fallback = 0;
+    for (;;) {
+        if (pos == size) {
+            size = (uint32_t)fread(bytes, 1, sizeof(bytes), input);
+            if (ferror(input)) return 1;
+            pos = 0;
+        }
+        ooa_frame* frame = NULL;
+        ooa_status status;
+        if (size) {
+            uint32_t used;
+            status = api->dts_push(reader, bytes + pos, size - pos, &used, &frame);
+            pos += used; // Keep the suffix. Some of the consumed prefix may be lookahead.
+        } else {
+            status = api->dts_finish(reader, &frame);
+        }
+        if (status == OOA_END) break;
+        if (status == OOA_NEED_INPUT) continue;
+        if (status != OOA_OK) {
+            ooa_diagnostic d = {.struct_size = sizeof(d)};
+            api->dts_diagnostic(reader, &d);
+            fprintf(stderr, "DTS status %d, byte %" PRIu64 ", %s\n", (int)status,
+                    d.source_byte_offset, d.message ? d.message : "unknown error");
+            return 1;
+        }
+        ooa_frame_info info = {.struct_size = sizeof(info)};
+        ooa_dts_info metadata = {.struct_size = sizeof(metadata)};
+        if (api->frame_info(frame, &info) != OOA_OK || api->dts_frame_info(frame, &metadata) != OOA_OK) {
+            api->frame_release(frame);
+            return 1;
+        }
+        if (!packets)
+            printf("%u Hz, %u signals, %u elements, %u position updates in first AU\n",
+                   info.sample_rate, info.signal_count, info.element_count, info.update_count);
+        ++packets;
+        samples += info.sample_count;
+        heights += metadata.standard_heights;
+        fallback += metadata.compatibility_fallback;
+        api->frame_release(frame);
+    }
+    if (!packets) return 1;
+    printf("%" PRIu64 " AUs, %" PRIu64 " samples, %" PRIu64 " fixed-height AUs, %" PRIu64 " fallback AUs\n",
+           packets, samples, heights, fallback);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    ooa_dts_config cfg = {.struct_size = sizeof(cfg), .input_mode = OOA_BYTE_STREAM};
+    if (argc == 3 && !strcmp(argv[2], "objects")) cfg.presentation = OOA_DTS_UHD_OBJECTS;
+    else if (argc == 3 && !strcmp(argv[2], "bed")) cfg.presentation = OOA_DTS_COMPATIBILITY_BED;
+    else if (argc != 2) {
+        fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|objects]\n");
+        return 2;
+    }
+    ooa_api_v1 api = {0};
+    if (ooa_get_api(1, 8, sizeof(api), &api) != OOA_OK ||
+        api.written_size < offsetof(ooa_api_v1, dts_frame_info) + sizeof(api.dts_frame_info)) {
+        fprintf(stderr, "Requires libooa ABI 1.8\n");
+        return 1;
+    }
+    ooa_dts_reader* reader = NULL;
+    if (api.dts_create(&cfg, &reader) != OOA_OK) {
+        fprintf(stderr, "Cannot create the selected DTS reader\n");
+        return 1;
+    }
+    FILE* input = fopen(argv[1], "rb");
+    int result = 1;
+    if (input) {
+        result = read_stream(input, &api, reader);
+        fclose(input);
+    } else perror(argv[1]);
+    api.dts_destroy(reader);
+    return result;
+}

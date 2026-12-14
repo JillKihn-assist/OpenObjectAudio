@@ -1,6 +1,6 @@
 # Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、ADM/BW64 读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
+`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、DTS 声道与 DTS-UHD 点对象、ADM/BW64 读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
 
 ```python
 import sys
@@ -39,6 +39,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.5 | `scene_binaural` |
 | 1.6 | `oamd_binaural`、`oamd_prepare` |
 | 1.7 | `truehd_decode`、`truehd_render`、`truehd_isf`、`truehd_binaural` |
+| 1.8 | `dts_decode`、`dts_fixed_heights`、`dts_uhd_objects` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -68,6 +69,52 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 `StreamConfig` 包含 config ID、确认的 epoch、采样率、原生节目 ID 与 `presentation_id`、扬声器身份（`Speaker` 的 role、名称、custom ID 与已知时的极坐标）、信号数、所在 AU 与字节位置、起始样本、延迟与尾长。
 
 `Frame` 的 `planes` 是每个信号一个 `array('f')`，顺序与配置中的扬声器顺序一致；`signal_ids`、`start_sample`（源样本时钟）、`epoch`、`codec_valid`（帧内有效区间，未知端为 `None`）、`access_unit`、`source_byte_offset` 与 `filter_tail` 一并给出。库交付的帧在复制后立即释放，因此 Python 侧数据完全自有：关闭会话或丢弃库对象后仍然有效。会话只保留当前配置用于标注后续帧；确认新配置或 reset 后，旧配置只由已交付的帧继续持有，长时间反复 reset 不会累积。
+
+## DTS 声道与 DTS-UHD 点对象
+
+`library.dts_reader(input_mode="byte_stream", presentation="auto", epoch=0, start_sample=0, source_byte_offset=0)` 创建 `ooa.dts.DtsReader`（ABI 1.8）。Python 默认按任意长度的非空分块读取裸流。使用 `input_mode="access_unit"` 时，每块须包含一个完整的访问单元（AU）。容器解封装、预卷与时间线裁剪由调用方负责。
+
+| `presentation` | 所需能力 | 场景内容 |
+| --- | --- | --- |
+| `"auto"` | `dts_decode` | 具名 DirectSpeakers 声道床。具备 `dts_fixed_heights` 的构建可对符合条件的 DTS:X 输入展开[固定 7.1.4](formats/dts.md#固定-714-的数值规则) |
+| `"compatibility_bed"` | `dts_decode` | 编码中的兼容声道床，保留原有折叠 |
+| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 的 48 kHz XLL 波形与类型 6 点对象。以同步帧开始，半径为 1，显式平滑系数为 0。该路径独立于 FFmpeg |
+
+以下示例将 48 kHz 的连续码流渲染为 7.1.4。通用渲染需要 `scene_render`。声道床的输入扬声器顺序见 `frame.copy().elements[0].speakers`。
+
+```python
+with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000) as renderer:
+    for frame in reader.decode(ooa.read_chunks("input.dts")):
+        with frame:
+            origin = frame.info()
+            meta = frame.dts_info()
+            print(origin.source_byte_offset, meta.profile, meta.standard_heights, meta.compatibility_fallback)
+            block = renderer.process(frame)
+```
+
+每个 `DtsFrame` 持有一个原生场景帧引用。读取器重置或关闭后，已交付的帧仍然有效。`release()` 或退出帧的 `with` 块会释放引用。`copy()` 返回 Python 自有的 `SceneFrame`，含元素、运动、信号 ID 和 PCM。`info()` 给出通用帧头，含 AU 序号、字节偏移、起始样本和采样率。`dts_info()` 返回 Python 自有的 `DtsInfo`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `profile` | 解码标识，如 `core`、`hd_ma`、`hd_ma_x`、`uhd_xll`。同一标识下可以交付不同的声道呈现 |
+| `standard_heights` | 本帧已还原固定 7.1.4 的四路高度信号 |
+| `compatibility_fallback` | 检测到较低档位的解码结果或初始残差恢复。逐样本精度需单独验证 |
+| `access_unit_bytes` | 此 AU 的字节数。分块读取时 `push()` 还可能接受下一 AU 的部分帧头 |
+
+DTS-UHD 的 `elements` 列出活跃点对象，每个元素按 `signal_ids` 绑定波形。`updates` 给出绝对样本位置、笛卡尔坐标与线性增益。位置和增益在每个 512 样本区间内保持恒定。PCM 保留解码波形，通用场景渲染器在渲染时应用对象增益。
+
+```python
+with library.dts_reader(presentation="uhd_objects") as reader:
+    for frame in reader.decode(ooa.read_chunks("objects.dtsuhd")):
+        with frame:
+            scene = frame.copy()
+        for update in scene.updates:
+            print(update.element_id, update.begin_sample, update.first.position, update.first.gain)
+```
+
+`decode(chunks)` 自动重投剩余字节并排空到 `ooa.END`。手动调用 `push(data)` 时，返回值为 `(consumed, frame)`。需要更多输入时 `frame` 为 `None`，否则调用方接收一帧并继续提交自 `consumed` 起的剩余字节。输入结束后反复调用 `finish()`，逐帧取出剩余输出，直到返回 `ooa.END`。
+
+码流错误会抛出 `ooa.Error`，其 `diagnostic` 给出阶段与可用的源位置。遇到错误或跳转后，调用 `reset(epoch=…, start_sample=…, source_byte_offset=…)` 清空历史，从可独立解码的位置重新输入。输入模式和呈现选择保持不变。缺省 epoch 按 uint64 递增，起始样本（int64）和字节偏移（uint64）缺省为 0。
 
 ## ADM/BW64 读取
 
@@ -166,3 +213,5 @@ with library.decoder(intent="scene", native=True) as decoder:
 [安装消费工程](../tests/installed/README.md)中的 `ooa.installed_python` 使用安装后的库、包和 CLI 运行 `tests/python_wrapper_tests.py`：函数表与能力（核心 SDK 中验证 `CapabilityError`）；`from ooa import *` 导出文档中使用的名称；`c_api_mono.ac3`、`coupled_core.ac3` 的 PCM 与 CLI 逐位一致，1、7、4096 字节分块与整块相同；节目 0、1、7 的选择与 CLI 一致且互不相同；16 个具名信号的身份与顺序；缺席节目与超范围节目的错误；超出 C 类型的整数被拒绝；配置变化的 epoch 与各段 PCM，以及从 `2⁶⁴−1` 回绕到 `0`；200 次 decode/reset 后不残留旧配置；手动 push/receive、END 重复、reset 重放；重复 close、关闭后使用、异常退出、截断输入，以及示例程序的输出。完整 SDK 通过 `OOA_TEST_FIXTURE` 使用构建树的 `ooa_cli_fixture` 生成多节目输入。完整场景用 `c_api_room.ec3` 检验：`inspect` 意图的元素、更新与来源和 CLI `inspect` 逐帧相同，原生 OAMD 渲染（缺省与 `ooa-room-v1`）的 5.1.4 输出与 CLI `render` 写出的 WAVE 逐位相同。给出 `OOA_ADM_FIXTURE_DIR`（`ooa_adm_c_api_fixture` 写入的目录）时另测 ADM 读取：节目、长度、TrackUID、CHNA 行与对象路径；PCM 与 DirectSpeakers 字段；运动的精确分数时刻；seek、position、关闭后的帧与元数据；路径、bytes、memoryview 与文件对象读出相同的帧，文件对象不被关闭；节目缺席、XML 损坏与文件读取异常的诊断；同一 ADM 帧的 Python 副本（经 `frame_create` 重建）与原生帧渲染结果逐位相同，高度床各扬声器只在自己的输出声道出现，渲染器 epoch 不符时拒绝、reset 后恢复。
 
 ABI 1.6 的原生双耳测试以同一份 `c_api_room.ec3` 为输入，将 `ooa-room-v1` 的双耳 PCM 与先输出 7.1.4、再以具名声道床送入通用场景双耳渲染器的 PCM 逐样本对照，覆盖解码器尾帧、渲染尾音、算法 ID、延迟、有效区间、头部姿态、切换滤波器及重置重放。
+
+使用 `--dts-fixture /path/to/ooa_dts_host_fixture` 时，安装消费测试按能力分别读取自写 DTS:X 与 DTS-UHD 样本。声道床测试核对分块与逐 AU 读取、逐帧来源、四路高度与兼容床的已知 PCM、兼容降级、帧所有权、截断诊断和重置。点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。

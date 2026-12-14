@@ -13,12 +13,14 @@ if(TARGET ooa_eac3_backend AND TARGET ooa_joc_scene_binding)
 endif()
 
 add_library(ooa_api_objects OBJECT
-    src/api/api.cpp src/api/truehd.cpp src/api/decoder.cpp src/api/frame.cpp src/api/native.cpp src/api/probe.cpp src/api/render.cpp src/api/iamf.cpp src/api/iamf_host.cpp src/api/adm.cpp)
+    src/api/api.cpp src/api/dts.cpp src/api/truehd.cpp src/api/decoder.cpp src/api/frame.cpp src/api/native.cpp src/api/probe.cpp src/api/render.cpp src/api/iamf.cpp src/api/iamf_host.cpp src/api/adm.cpp)
 target_link_libraries(ooa_api_objects PRIVATE ooa)
 target_compile_definitions(ooa_api_objects PRIVATE OOA_BUILD_SHARED OOA_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(ooa_api_objects PROPERTIES CXX_EXTENSIONS OFF)
 set(ooa_host_modules ooa)
 foreach(ooa_module_macro IN ITEMS
+        "ooa_dts_decoder|OOA_HAVE_DTS"
+        "ooa_dts_uhd_scene|OOA_HAVE_DTS_UHD"
         "ooa_decoder_session|OOA_HAVE_DECODER"
         "ooa_joc_scene_binding|OOA_HAVE_BINDING"
         "ooa_renderer|OOA_HAVE_RENDERER"
@@ -122,7 +124,7 @@ if(BUILD_TESTING)
     add_test(NAME ooa.c_api COMMAND ooa_c_api_tests "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3"
         "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
     # Compile old hosts with the exact shipped headers and run them against the current binary.
-    foreach(minor IN ITEMS 1 2 3 4 5 6)
+    foreach(minor IN ITEMS 1 2 3 4 5 6 7)
         set(target ooa_c_api_abi_1_${minor}_tests)
         add_executable(${target} tests/c_api_tests.c)
         target_compile_features(${target} PRIVATE c_std_11)
@@ -135,9 +137,44 @@ if(BUILD_TESTING)
         add_test(NAME ooa.c_api_abi_1_${minor} COMMAND ${target} "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3"
             "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
     endforeach()
+    add_executable(ooa_dts_abi_compat tests/dts_abi_compat.c)
+    target_include_directories(ooa_dts_abi_compat BEFORE PRIVATE "${PROJECT_SOURCE_DIR}/tests/abi/1.7")
+    target_compile_features(ooa_dts_abi_compat PRIVATE c_std_11)
+    set_target_properties(ooa_dts_abi_compat PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(ooa_dts_abi_compat PRIVATE ooa_shared)
+    add_test(NAME ooa.dts_abi_compat COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/truehd_c_api.py" $<TARGET_FILE:ooa_dts_abi_compat>)
+
     add_executable(ooa_dts_host_fixture tests/dts_host_fixture.cpp)
     target_compile_features(ooa_dts_host_fixture PRIVATE cxx_std_20)
     set_target_properties(ooa_dts_host_fixture PROPERTIES CXX_EXTENSIONS OFF)
+    add_executable(ooa_dts_host_tests tests/dts_host_tests.c)
+    target_compile_features(ooa_dts_host_tests PRIVATE c_std_11)
+    set_target_properties(ooa_dts_host_tests PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(ooa_dts_host_tests PRIVATE ooa_shared)
+    if(UNIX)
+        target_link_libraries(ooa_dts_host_tests PRIVATE m)
+    endif()
+    set(dts_fixture_dir "${PROJECT_BINARY_DIR}/dts-fixtures")
+    add_test(NAME ooa.dts_fixture COMMAND ooa_dts_host_fixture "${dts_fixture_dir}")
+    set_tests_properties(ooa.dts_fixture PROPERTIES FIXTURES_SETUP dts_fixture)
+    if(TARGET ooa_dts_decoder)
+        add_test(NAME ooa.dts_host COMMAND ooa_dts_host_tests "${dts_fixture_dir}")
+        set_tests_properties(ooa.dts_host PROPERTIES FIXTURES_REQUIRED dts_fixture)
+    else()
+        add_test(NAME ooa.dts_host COMMAND ooa_dts_host_tests)
+    endif()
+    if(TARGET ooa_dts_uhd_scene)
+        add_executable(ooa_dts_uhd_host_tests tests/dts_uhd_host_tests.c)
+        target_compile_features(ooa_dts_uhd_host_tests PRIVATE c_std_11)
+        set_target_properties(ooa_dts_uhd_host_tests PROPERTIES C_EXTENSIONS OFF)
+        target_link_libraries(ooa_dts_uhd_host_tests PRIVATE ooa_shared)
+        if(UNIX)
+            target_link_libraries(ooa_dts_uhd_host_tests PRIVATE m)
+        endif()
+        add_test(NAME ooa.dts_uhd_host COMMAND ooa_dts_uhd_host_tests "${dts_fixture_dir}")
+        set_tests_properties(ooa.dts_uhd_host PROPERTIES FIXTURES_REQUIRED dts_fixture)
+    endif()
     add_executable(ooa_frame_threads_tests tests/abi/1.5/frame_threads.cpp)
     target_include_directories(ooa_frame_threads_tests BEFORE PRIVATE "${PROJECT_SOURCE_DIR}/tests/abi/1.5")
     target_compile_features(ooa_frame_threads_tests PRIVATE cxx_std_20)
@@ -286,27 +323,12 @@ if(BUILD_TESTING)
 endif()
 
 
-function(ooa_tool_rpath target)
-    if(UNIX)
-        set(ooa_cli_rpath "${CMAKE_INSTALL_FULL_LIBDIR}")
-        if(NOT IS_ABSOLUTE "${CMAKE_INSTALL_BINDIR}" AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
-            file(RELATIVE_PATH ooa_cli_libdir "/${CMAKE_INSTALL_BINDIR}" "/${CMAKE_INSTALL_LIBDIR}")
-            if(APPLE)
-                set(ooa_cli_rpath "@loader_path/${ooa_cli_libdir}")
-            else()
-                set(ooa_cli_rpath "$ORIGIN/${ooa_cli_libdir}")
-            endif()
-        endif()
-        set_property(TARGET ${target} PROPERTY INSTALL_RPATH "${ooa_cli_rpath}")
-    endif()
-endfunction()
-
 if(OOA_CLI_BOOST_PREFIX)
     if(NOT TARGET ooa_decoder_session OR NOT TARGET ooa_ffmpeg_file_io)
         message(FATAL_ERROR "The CLI requires KISS FFT and a FFmpeg prefix built with --with-file-io")
     endif()
     include("${PROJECT_SOURCE_DIR}/cmake/OOACliBoost.cmake")
-    add_executable(ooa_cli src/cli/main.cpp src/cli/adm.cpp src/cli/truehd.cpp src/cli/metadata.cpp)
+    add_executable(ooa_cli src/cli/main.cpp src/cli/dts.cpp src/cli/adm.cpp src/cli/truehd.cpp src/cli/metadata.cpp)
     target_compile_features(ooa_cli PRIVATE cxx_std_20)
     target_link_libraries(ooa_cli PRIVATE ooa_shared ooa_truehd_container ooa_container_io ooa_cli_boost ${CMAKE_DL_LIBS})
     target_include_directories(ooa_cli PRIVATE "${PROJECT_SOURCE_DIR}/examples")
@@ -337,6 +359,12 @@ if(OOA_CLI_BOOST_PREFIX)
             target_compile_definitions(ooa_cli_fixture PRIVATE OOA_TEST_ETSI_HEADER="${ooa_etsi_header}")
         endif()
         set(ooa_cli_test_args --cli "$<TARGET_FILE:ooa_cli>" --fixture "$<TARGET_FILE:ooa_cli_fixture>")
+        if(TARGET ooa_dts_uhd_scene)
+            list(APPEND ooa_cli_test_args --dts-uhd)
+        endif()
+        if(TARGET ooa_dts_decoder)
+            list(APPEND ooa_cli_test_args --dts)
+        endif()
         if("mp4a" IN_LIST ooa_iamf_codecs)
             list(APPEND ooa_cli_test_args --iamf-aac)
         endif()
@@ -347,6 +375,8 @@ if(OOA_CLI_BOOST_PREFIX)
             add_test(NAME ooa.truehd_cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/truehd_cli.py"
                 $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_truehd_render> ${ooa_truehd_ear_test})
         endif()
+        add_test(NAME ooa.dts_cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/dts_cli.py"
+            --cli "$<TARGET_FILE:ooa_cli>" --fixture "$<TARGET_FILE:ooa_dts_host_fixture>")
         add_test(NAME ooa.cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cli_tests.py"
             ${ooa_cli_test_args})
         add_test(NAME ooa.verify_audio_cli
@@ -359,7 +389,8 @@ endif()
 if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
             ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
-            ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_abi_1_5_stream_tests
+            ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_c_api_abi_1_7_tests ooa_abi_1_5_stream_tests
+            ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_uhd_host_tests
             ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
@@ -379,7 +410,7 @@ install(DIRECTORY python/ooa DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAud
     FILES_MATCHING PATTERN "*.py")
 # The C host examples and their CMake project, built against the installed SDK.
 install(FILES examples/CMakeLists.txt examples/README.md examples/c_capabilities.c examples/loaded_library.h examples/c_decode.c
-    examples/c_render.c examples/c_iamf_player.c examples/c_truehd.c examples/python_decode.py
+    examples/c_render.c examples/c_iamf_player.c examples/c_truehd.c examples/c_dts.c examples/python_decode.py
     DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/examples")
 install(EXPORT OpenObjectAudioTargets NAMESPACE OOA:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OpenObjectAudio")
 include(CMakePackageConfigHelpers)

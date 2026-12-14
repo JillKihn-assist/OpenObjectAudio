@@ -32,10 +32,12 @@ STAGES = ["input", "framing", "base", "carrier", "joc", "oamd", "reconstruction"
 # ooa_capability_query features in enum order, with the ABI minor that added each.
 FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "iamf_decode", "oar_render",
             "adm_read", "scene_binaural", "oamd_binaural", "oamd_prepare",
-            "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural"]
+            "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural",
+            "dts_decode", "dts_fixed_heights", "dts_uhd_objects"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
-                 "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7}
+                 "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
+                 "dts_decode": 8, "dts_fixed_heights": 8, "dts_uhd_objects": 8}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -183,7 +185,11 @@ TABLE = [
     ("renderer_prepare", (I32, P, P, P, P), 6), ("render_plan_execute", (I32, P, P, P), 6),
     ("truehd_create", None, 7), ("truehd_destroy", None, 7), ("truehd_push", None, 7),
     ("truehd_finish", None, 7), ("truehd_reset", None, 7), ("truehd_clone", None, 7),
-    ("truehd_diagnostic", None, 7)]
+    ("truehd_diagnostic", None, 7),
+    ("dts_create", (I32, P, P), 8), ("dts_destroy", (None, P), 8),
+    ("dts_push", (I32, P, P, U32, P, P), 8), ("dts_finish", (I32, P, P), 8),
+    ("dts_reset", (I32, P, U64, I64, U64), 8), ("dts_diagnostic", (I32, P, P), 8),
+    ("dts_frame_info", (I32, P, P), 8)]
 
 
 class Table(C.Structure):
@@ -438,11 +444,35 @@ class Library:
         from .iamf import IamfReader
         return IamfReader(self, presentation=presentation, epoch=epoch, start_sample=start_sample)
 
+    def dts_reader(self, *, input_mode: str = "byte_stream", presentation: str = "auto",
+                   epoch: int = 0, start_sample: int = 0, source_byte_offset: int = 0):
+        """A reader of DTS bytes or complete access units (ABI 1.8). See ooa.dts.DtsReader."""
+        from .dts import DtsReader
+        return DtsReader(self, input_mode=input_mode, presentation=presentation, epoch=epoch,
+                         start_sample=start_sample, source_byte_offset=source_byte_offset)
+
     def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0, complementary_objects=()):
         """Opens an ADM/BW64 source (a path, a bytes-like object or a seekable binary
         file) with the library's ADM reader. See ooa.adm.AdmReader."""
         from .adm import AdmReader
         return AdmReader(self, source, programme=programme, epoch=epoch, complementary_objects=complementary_objects)
+
+
+def _decoder_diagnostic(library: Library, operation: str, handle) -> dict:
+    d = sized(DiagnosticStruct)
+    status = library.call(operation, handle, C.addressof(d))
+    if status != OK:
+        raise Error(operation, status)
+    known = lambda flag, value: value if flag else None  # noqa: E731
+    result = {"status": d.status, "status_name": STATUS_NAMES.get(d.status, str(d.status)),
+              "stage": STAGES[d.stage] if d.stage < len(STAGES) else str(d.stage), "detail": d.detail,
+              "epoch": d.epoch, "byte": known(d.byte_known, d.source_byte_offset),
+              "bit": known(d.bit_known, d.source_bit_offset), "access_unit": known(d.au_known, d.access_unit),
+              "sample": known(d.sample_known, d.sample),
+              "message": d.message.decode(errors="replace") if d.message else None}
+    if d.backend_known:
+        result["backend"] = {"stage": d.backend_stage, "status": d.backend_status, "detail": d.backend_detail}
+    return result
 
 
 class Decoder:
@@ -512,20 +542,7 @@ class Decoder:
         return self._handle
 
     def diagnostic(self) -> dict:
-        d = sized(DiagnosticStruct)
-        status = self.library.call("decoder_diagnostic", self._live(), C.addressof(d))
-        if status != OK:
-            raise Error("decoder_diagnostic", status)
-        known = lambda flag, value: value if flag else None  # noqa: E731
-        result = {"status": d.status, "status_name": STATUS_NAMES.get(d.status, str(d.status)),
-                  "stage": STAGES[d.stage] if d.stage < len(STAGES) else str(d.stage), "detail": d.detail,
-                  "epoch": d.epoch, "byte": known(d.byte_known, d.source_byte_offset),
-                  "bit": known(d.bit_known, d.source_bit_offset), "access_unit": known(d.au_known, d.access_unit),
-                  "sample": known(d.sample_known, d.sample),
-                  "message": d.message.decode(errors="replace") if d.message else None}
-        if d.backend_known:
-            result["backend"] = {"stage": d.backend_stage, "status": d.backend_status, "detail": d.backend_detail}
-        return result
+        return _decoder_diagnostic(self.library, "decoder_diagnostic", self._live())
 
     def _fail(self, operation: str, status: int):
         try:

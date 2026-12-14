@@ -264,7 +264,16 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(render_plan_destroy), OOA_FIELD_END(renderer_prepare), OOA_FIELD_END(render_plan_execute),
     OOA_FIELD_END(truehd_create), OOA_FIELD_END(truehd_destroy), OOA_FIELD_END(truehd_push),
     OOA_FIELD_END(truehd_finish), OOA_FIELD_END(truehd_reset), OOA_FIELD_END(truehd_clone),
-    OOA_FIELD_END(truehd_diagnostic))
+    OOA_FIELD_END(truehd_diagnostic),
+    OOA_FIELD_END(dts_create), OOA_FIELD_END(dts_destroy), OOA_FIELD_END(dts_push),
+    OOA_FIELD_END(dts_finish), OOA_FIELD_END(dts_reset), OOA_FIELD_END(dts_diagnostic),
+    OOA_FIELD_END(dts_frame_info))
+OOA_LAYOUT(ooa_dts_config,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(input_mode),
+    OOA_FIELD_END(presentation), OOA_FIELD_END(epoch), OOA_FIELD_END(start_sample), OOA_FIELD_END(source_byte_offset))
+OOA_LAYOUT(ooa_dts_info,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(profile),
+    OOA_FIELD_END(compatibility_fallback), OOA_FIELD_END(standard_heights), OOA_FIELD_END(access_unit_bytes))
 OOA_LAYOUT(ooa_truehd_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(presentation), OOA_FIELD_END(layout),
     OOA_FIELD_END(epoch), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),

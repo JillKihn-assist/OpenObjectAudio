@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 7u
+#define OOA_ABI_MINOR 8u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -224,7 +224,8 @@ enum {
 enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, OOA_CAP_ISF, OOA_CAP_REALTIME,
        OOA_CAP_IAMF_DECODE, OOA_CAP_OAR_RENDER, OOA_CAP_ADM_READ, OOA_CAP_SCENE_BINAURAL,
        OOA_CAP_OAMD_BINAURAL, OOA_CAP_OAMD_PREPARE,
-       OOA_CAP_TRUEHD_DECODE, OOA_CAP_TRUEHD_RENDER, OOA_CAP_TRUEHD_ISF, OOA_CAP_TRUEHD_BINAURAL };
+       OOA_CAP_TRUEHD_DECODE, OOA_CAP_TRUEHD_RENDER, OOA_CAP_TRUEHD_ISF, OOA_CAP_TRUEHD_BINAURAL,
+       OOA_CAP_DTS_DECODE, OOA_CAP_DTS_FIXED_HEIGHTS, OOA_CAP_DTS_UHD_OBJECTS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1199,6 +1200,36 @@ typedef struct {
     uint32_t oamd_bytes, offset_known, sample_offset, uninterpreted_extra;
 } ooa_truehd_block;
 
+/* ABI 1.8. A DTS reader returns one owned OOA_SCENE_PROFILE frame with
+   named DirectSpeakers (Core/HD) or physical point objects (UHD) per AU.
+   FIXED_HEIGHTS denotes the verified 48 kHz 7.1.4 presentation.
+   OOA_CAP_DTS_UHD_OBJECTS independently indicates support for the single
+   presentation UHD XLL point subset. Select it explicitly with
+   OOA_DTS_UHD_OBJECTS. It does not require the Core/HD decode backend. */
+typedef struct ooa_dts_reader ooa_dts_reader;
+enum { OOA_DTS_AUTO, OOA_DTS_COMPATIBILITY_BED, OOA_DTS_UHD_OBJECTS };
+enum {
+    OOA_DTS_UNKNOWN, OOA_DTS_CORE, OOA_DTS_ES, OOA_DTS_96_24,
+    OOA_DTS_HD_HRA, OOA_DTS_HD_MA, OOA_DTS_HD_MA_X, OOA_DTS_HD_MA_X_IMAX, OOA_DTS_EXPRESS,
+    OOA_DTS_UHD_XLL
+};
+/* Default: one complete access unit per push, automatic presentation.
+   The sample clock and byte positions start at the supplied origins.
+   Input is untrimmed. Supply codec history before the intended playback point. */
+typedef struct {
+    uint32_t struct_size, required_flags, input_mode, presentation;
+    uint64_t epoch;
+    int64_t start_sample;
+    uint64_t source_byte_offset;
+} ooa_dts_config;
+/* profile identifies the channel decoder label or native UHD XLL. standard_heights confirms four
+   reconstructed height signals on this frame. compatibility_fallback reports
+   known profile fallback or initial residual recovery, not sample accuracy. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t profile, compatibility_fallback, standard_heights, access_unit_bytes;
+} ooa_dts_info;
+
 /* create/receive clear the output handle before validation. Frame getters,
    retain and release may run concurrently while the caller owns a reference.
    pending_config views survive repeated reads and finish until their pending
@@ -1373,6 +1404,22 @@ typedef struct {
     ooa_status(OOA_CALL* truehd_reset)(ooa_truehd_reader*, uint64_t new_epoch);
     ooa_status(OOA_CALL* truehd_clone)(const ooa_truehd_reader*, uint64_t new_epoch, ooa_truehd_reader**);
     ooa_status(OOA_CALL* truehd_diagnostic)(const ooa_truehd_reader*, ooa_diagnostic*);
+    /* ABI 1.8. Worker-serial. OOA_BYTE_STREAM accepts arbitrary nonempty
+       chunks. consumed_bytes includes retained lookahead. Resubmit the suffix
+       after OOA_OK. OOA_NEED_INPUT accepts all bytes. In OOA_ACCESS_UNIT mode
+       supply one exact packet. Only OOA_OK on push/finish returns a frame.
+       Call finish until OOA_END. Reset after a stream error or discontinuity.
+       Delivered frames survive reset and destruction. dts_frame_info returns
+       OOA_NOT_FOUND on frames produced by other sources. */
+    ooa_status(OOA_CALL* dts_create)(const ooa_dts_config*, ooa_dts_reader**);
+    void(OOA_CALL* dts_destroy)(ooa_dts_reader*);
+    ooa_status(OOA_CALL* dts_push)(ooa_dts_reader*, const uint8_t*, uint32_t byte_count,
+                                 uint32_t* consumed_bytes, ooa_frame**);
+    ooa_status(OOA_CALL* dts_finish)(ooa_dts_reader*, ooa_frame**);
+    ooa_status(OOA_CALL* dts_reset)(ooa_dts_reader*, uint64_t epoch, int64_t start_sample,
+                                  uint64_t source_byte_offset);
+    ooa_status(OOA_CALL* dts_diagnostic)(const ooa_dts_reader*, ooa_diagnostic*);
+    ooa_status(OOA_CALL* dts_frame_info)(const ooa_frame*, ooa_dts_info*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

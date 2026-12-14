@@ -20,7 +20,20 @@ SDK 安装时把本目录的工程与源码一并装到 `share/OpenObjectAudio/e
 /tmp/ooa-examples/ooa_c_capabilities
 ```
 
-打印一行 JSON：编译时头文件的 ABI、实际加载库的路径、ABI 与版本，以及各模块是否可用。取接口表或查询失败时以非零状态退出。SDK 验包用它核对包内库与记录是否一致。
+打印一行 JSON，列出编译时头文件的 ABI、实际加载库的路径、ABI 与版本，以及各模块是否可用。示例请求 ABI 1.1 的查询入口，旧库对未知能力返回 `OOA_UNSUPPORTED` 时，相应字段为 `false`。取接口表或查询失败时以非零状态退出。SDK 验包用它核对包内库与记录是否一致。
+
+ABI 1.8 分别报告三项 DTS 能力。
+
+- `dts_decode` 和 `dts_fixed_heights` 分别表示 [DTS 声道解码](../docs/formats/dts.md)和 48 kHz 固定四路高度的 7.1.4 解码。两项均由 `read` 和 `full` SDK 提供。要确认某一帧是否还原了四路高度，读取 `dts_frame_info` 返回的 `standard_heights`。
+- `dts_uhd_objects` 表示 [DTS-UHD 的单呈现 XLL 点对象读取](../docs/formats/dts-uhd-objects.md)。四种 SDK 配置均提供这项能力，直接用 CMake 构建时由 `OOA_BUILD_STREAMS` 控制。创建读取器时显式选择 `OOA_DTS_UHD_OBJECTS`。
+
+[`c_dts.c`](c_dts.c) 展示 4 KiB 分块读取、保留未消费后缀、排空和场景帧释放。参数 `bed` 选择兼容声道，`objects` 选择 DTS-UHD 的 XLL 点对象。
+
+```sh
+/tmp/ooa-examples/ooa_c_dts input.dts
+/tmp/ooa-examples/ooa_c_dts input.dts bed
+/tmp/ooa-examples/ooa_c_dts input.dtsuhd objects
+```
 
 ## TrueHD 兼容呈现与第四呈现
 

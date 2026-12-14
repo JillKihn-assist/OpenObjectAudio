@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Read DTS channel beds and DTS-UHD XLL point objects as native scene frames (ABI 1.8)."""
+from __future__ import annotations
+
+import ctypes as C
+from dataclasses import dataclass
+from typing import Iterable, Iterator
+
+from . import (ACCESS_UNIT, BYTE_STREAM, END, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
+               ClosedError, Error, _decoder_diagnostic, sized, unsigned)
+from .scene import NativeFrame
+
+PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x", "hd_ma_x_imax", "express", "uhd_xll")
+PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2}
+
+
+class Config(C.Structure):
+    _fields_ = [("struct_size", U32), ("required_flags", U32), ("input_mode", U32), ("presentation", U32),
+                ("epoch", U64), ("start_sample", I64), ("source_byte_offset", U64)]
+
+
+class Info(C.Structure):
+    _fields_ = OUT_HEADER + [("profile", U32), ("compatibility_fallback", U32),
+                             ("standard_heights", U32), ("access_unit_bytes", U32)]
+
+
+@dataclass(frozen=True)
+class DtsInfo:
+    """Backend profile and the actual presentation delivered for one access unit."""
+    profile: str
+    compatibility_fallback: bool
+    standard_heights: bool
+    access_unit_bytes: int
+
+
+class DtsFrame(NativeFrame):
+    """One native reference. copy() gives the scene and PCM as a Python-owned SceneFrame."""
+
+    def dts_info(self) -> DtsInfo:
+        info = sized(Info)
+        status = self.library.call("dts_frame_info", self.handle(), C.byref(info))
+        if status != OK:
+            raise Error("dts_frame_info", status)
+        profile = PROFILES[info.profile] if info.profile < len(PROFILES) else str(info.profile)
+        return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes)
+
+
+def _timeline(epoch: int, start_sample: int, source_byte_offset: int):
+    if not isinstance(start_sample, int) or isinstance(start_sample, bool):
+        raise TypeError("start_sample must be an integer")
+    if not -(1 << 63) <= start_sample < (1 << 63):
+        raise ValueError("start_sample must fit int64")
+    return unsigned("epoch", epoch, 64), start_sample, unsigned("source_byte_offset", source_byte_offset, 64)
+
+
+def _buffer(data):
+    view = memoryview(data).cast("B")
+    size = unsigned("byte_count", len(view), 32)
+    return (C.c_ubyte * size).from_buffer_copy(view)
+
+
+class DtsReader:
+    """Serial worker for a raw DTS stream or one complete access unit per push."""
+
+    def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
+                 epoch: int = 0, start_sample: int = 0, source_byte_offset: int = 0):
+        self.library, self._handle = library, P()
+        if input_mode not in ("byte_stream", "access_unit"):
+            raise ValueError("input_mode must be byte_stream or access_unit")
+        if presentation not in PRESENTATIONS:
+            raise ValueError("presentation must be auto, compatibility_bed or uhd_objects")
+        library.require("dts_uhd_objects" if presentation == "uhd_objects" else "dts_decode")
+        config = sized(Config)
+        config.input_mode = BYTE_STREAM if input_mode == "byte_stream" else ACCESS_UNIT
+        config.presentation = PRESENTATIONS[presentation]
+        config.epoch, config.start_sample, config.source_byte_offset = _timeline(epoch, start_sample, source_byte_offset)
+        status = library.call("dts_create", C.byref(config), C.byref(self._handle))
+        if status != OK:
+            raise Error("dts_create", status)
+        self.epoch = config.epoch
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @property
+    def closed(self) -> bool:
+        return not self._handle
+
+    def close(self) -> None:
+        """Destroy the reader. Delivered frames retain their own references."""
+        if self._handle:
+            handle, self._handle = self._handle, P()
+            self.library.call("dts_destroy", handle)
+
+    def _live(self):
+        if not self._handle:
+            raise ClosedError("DTS reader is closed")
+        return self._handle
+
+    def diagnostic(self) -> dict:
+        return _decoder_diagnostic(self.library, "dts_diagnostic", self._live())
+
+    def _fail(self, operation, status):
+        try:
+            diagnostic = self.diagnostic()
+            # The reader keeps the stream error across later invalid calls.
+            if diagnostic["status"] != status:
+                diagnostic = None
+        except Error:
+            diagnostic = None
+        raise Error(operation, status, diagnostic)
+
+    def _push_at(self, buffer, offset):
+        consumed, out = U32(), P()
+        size = len(buffer) - offset
+        status = self.library.call("dts_push", self._live(), C.byref(buffer, offset) if size else None,
+                                   size, C.byref(consumed), C.byref(out))
+        if status not in (OK, NEED_INPUT):
+            self._fail("dts_push", status)
+        return consumed.value, DtsFrame(self.library, out) if status == OK else None
+
+    def push(self, data: bytes | bytearray | memoryview) -> tuple[int, DtsFrame | None]:
+        """Return (bytes consumed, frame or None). Resubmit the unconsumed suffix."""
+        return self._push_at(_buffer(data), 0)
+
+    def finish(self) -> DtsFrame | int:
+        """Deliver one remaining frame per call, then return ooa.END."""
+        out = P()
+        status = self.library.call("dts_finish", self._live(), C.byref(out))
+        if status == END:
+            return END
+        if status != OK:
+            self._fail("dts_finish", status)
+        return DtsFrame(self.library, out)
+
+    def reset(self, *, epoch: int | None = None, start_sample: int = 0, source_byte_offset: int = 0) -> None:
+        """Clear decoding history and start a new timeline with the same presentation and input mode."""
+        if epoch is None:
+            epoch = (self.epoch + 1) % (1 << 64)
+        timeline = _timeline(epoch, start_sample, source_byte_offset)
+        status = self.library.call("dts_reset", self._live(), *timeline)
+        if status != OK:
+            self._fail("dts_reset", status)
+        self.epoch = epoch
+
+    def decode(self, chunks: Iterable[bytes]) -> Iterator[DtsFrame]:
+        """Feed each chunk, retry any unconsumed bytes and drain at EOF. Release each yielded frame."""
+        for chunk in chunks:
+            buffer = _buffer(chunk)
+            offset = 0
+            while True:
+                used, frame = self._push_at(buffer, offset)
+                offset += used
+                if frame is not None:
+                    yield frame
+                if offset == len(buffer):
+                    break
+        while True:
+            frame = self.finish()
+            if frame is END:
+                return
+            yield frame

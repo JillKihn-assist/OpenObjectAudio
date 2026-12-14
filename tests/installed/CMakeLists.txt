@@ -38,7 +38,7 @@ add_test(NAME ooa.installed_c_api
         "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_room.ec3"
 )
 # Rebuild the same host with each frozen ABI header and run it on the installed library.
-foreach(minor IN ITEMS 1 2 3 4 5 6)
+foreach(minor IN ITEMS 1 2 3 4 5 6 7)
     set(target ooa_installed_c_api_abi_1_${minor}_tests)
     add_executable(${target} ../c_api_tests.c)
     set_target_properties(${target} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
@@ -95,12 +95,29 @@ add_test(NAME ooa.installed_c_api_ffi
 )
 
 # The installed Python package with the installed library and, when present, CLI.
+set(OOA_DTS_TEST_FIXTURE "" CACHE FILEPATH "Optional build-tree ooa_dts_host_fixture for channel and object streams")
 set(OOA_TEST_FIXTURE "" CACHE FILEPATH "Optional build-tree ooa_cli_fixture that generates multi-programme inputs")
 # The capabilities the SDK must report: a list of ooa_capability_query feature
 # names, or "none" for an SDK without backends. Empty skips the comparison.
 set(OOA_EXPECTED_FEATURES "" CACHE STRING "Capabilities the installed libooa must report")
 set(OOA_ADM_FIXTURE_DIR "" CACHE PATH "Files written by ooa_adm_c_api_fixture, for the Python ADM reader tests")
 set(ooa_python_args --library "$<TARGET_FILE:OOA::ooa>" --python-dir "${OpenObjectAudio_PYTHON_DIR}")
+if(OOA_DTS_TEST_FIXTURE)
+    list(APPEND ooa_python_args --dts-fixture "${OOA_DTS_TEST_FIXTURE}")
+    set(dts_dir "${CMAKE_CURRENT_BINARY_DIR}/dts-fixtures")
+    add_test(NAME ooa.installed_dts_fixture COMMAND "${OOA_DTS_TEST_FIXTURE}" "${dts_dir}")
+    set_tests_properties(ooa.installed_dts_fixture PROPERTIES FIXTURES_SETUP dts_inputs)
+    add_executable(ooa_installed_dts ../dts_uhd_host_tests.c)
+    set_target_properties(ooa_installed_dts PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    target_link_libraries(ooa_installed_dts PRIVATE OOA::ooa)
+    if(UNIX)
+        target_link_libraries(ooa_installed_dts PRIVATE m)
+    endif()
+    if("dts_uhd_objects" IN_LIST OOA_EXPECTED_FEATURES)
+        add_test(NAME ooa.installed_dts_objects COMMAND ooa_installed_dts "${dts_dir}")
+        set_tests_properties(ooa.installed_dts_objects PROPERTIES FIXTURES_REQUIRED dts_inputs)
+    endif()
+endif()
 if(OOA_TEST_FIXTURE)
     list(APPEND ooa_python_args --fixture "${OOA_TEST_FIXTURE}")
 endif()

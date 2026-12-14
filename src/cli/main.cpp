@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "adm.hpp"
+#include "dts.hpp"
 #include "truehd.hpp"
 #include "native_options.hpp"
 #include "iamf.hpp"
@@ -36,7 +37,7 @@ struct Options {
     std::optional<std::string> programme_text; // --programme as given: E-AC-3 ID or ADM audioProgrammeID.
     std::optional<uint32_t> presentation; // IAMF mix presentation.
     std::optional<uint32_t> native_profile;
-    bool scene{}, base{}, overwrite{}, library_path{}, assume_au_offset{};
+    bool scene{}, base{}, overwrite{}, library_path{}, assume_au_offset{}, dts_uhd{};
     std::vector<std::string> complementary; // ADM audioObjectIDs chosen in complementary groups.
     std::string binaural_filters;           // A named filter set; empty for the default.
 };
@@ -49,6 +50,10 @@ void usage() {
                  "ooa tracks INPUT\n"
                  "ooa programmes INPUT [--stream N]\n"
                  "ooa inspect INPUT [--stream N] [--programme N | --presentation ID] [--output REPORT.jsonl] [--overwrite]\n"
+                 "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
+                 "ooa render INPUT.dtsuhd [--dts-uhd] --target LAYOUT [--binaural-filters NAME] "
+                 "--output FILE.wav [--overwrite]\n"
+                 "Use --dts-uhd for raw DTS-UHD XLL point objects. A .dtsuhd suffix or UHD sync word also selects this reader.\n"
                  "ooa decode INPUT [--stream N] [--programme N] (--base | --scene) --output FILE.wav [--overwrite]\n"
                  "ooa inspect ADM.wav [--programme APR_ID] [--complementary AO_ID]... [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render ADM.wav [--programme APR_ID] [--complementary AO_ID]... --target LAYOUT --output FILE.wav "
@@ -73,7 +78,7 @@ void usage() {
                  "--complementary AO_ID presents that audioObject instead of its complementary group's default.\n"
                  "An ADM file renders to every LAYOUT of the list above, binaural at 48 kHz.\n"
                  "--binaural-filters NAME selects the filter set of a binaural render; capabilities lists them\n"
-                 "(default: oar-ambient for JOC and ADM, each element's own for IAMF).\n";
+                 "(default: oar-ambient for JOC, TrueHD, DTS-UHD and ADM, each element's own for IAMF).\n";
 }
 Options parse(int argc, char **argv) {
     Options o;
@@ -90,8 +95,9 @@ Options parse(int argc, char **argv) {
         flags.add_options()("input", po::value(&o.input)->required(), "local input file");
     if (consume || catalogue)
         flags.add_options()("stream", po::value<int>(), "zero-based container stream index");
-    if (o.command == "inspect" || o.command == "render")
-        flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id");
+    if (inspect || render)
+        flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id")(
+            "dts-uhd", po::bool_switch(&o.dts_uhd), "read raw DTS-UHD XLL point objects");
     if (consume) {
         flags.add_options()("segment", po::value<int>(), "zero-based TrueHD clock segment in MKV");
         flags.add_options()("programme", po::value<std::string>(),
@@ -334,8 +340,9 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
     static const char *names[] = {"decode",        "joc",            "scene_render",  "oamd_render",
                                   "isf",           "realtime",       "iamf_decode",   "oar_render",
                                   "adm_read",      "scene_binaural", "oamd_binaural", "oamd_prepare",
-                                  "truehd_decode", "truehd_render",  "truehd_isf",    "truehd_binaural"};
-    static_assert(std::size(names) == OOA_CAP_TRUEHD_BINAURAL + 1);
+                                  "truehd_decode", "truehd_render",  "truehd_isf",    "truehd_binaural",
+                                  "dts_decode",    "dts_fixed_heights", "dts_uhd_objects"};
+    static_assert(std::size(names) == OOA_CAP_DTS_UHD_OBJECTS + 1);
     object features;
     value native_profile, truehd_profile;
     object supported_native, supported_truehd;
@@ -453,7 +460,7 @@ class ContainerCuts {
 class Consumer {
   public:
     Consumer(const ooa_api_v1 &api, const Options &options)
-        : api_(api), options_(options), input_(options.input, options.stream), renderer_(nullptr, api.renderer_destroy),
+        : api_(api), options_(options), renderer_(nullptr, api.renderer_destroy),
           decoder_(nullptr, api.decoder_destroy) {
         inspect_ = options.command == "inspect";
         render_ = options.command == "render";
@@ -464,47 +471,66 @@ class Consumer {
             file_.open(stage(path));
             report_ = &file_;
         }
+    }
+
+    void run_dts_uhd() {
+        read_dts_uhd(api_, options_.input, epoch_, [&](const ooa_frame *frame, const ooa_frame_info &info, object row) {
+            if (!frames_) {
+                emit(*report_, {{"type", "input"}, {"codec", "dts_uhd"}, {"stream", 0},
+                                {"byte_coordinates", "file"}, {"sample_rate", info.sample_rate},
+                                {"time_base", json::array{1, info.sample_rate}}, {"export_extent", "decoded_samples"}});
+                if (render_) configure_renderer(info.profile, info.sample_rate);
+            }
+            output(frame, info, std::move(row), {}, true);
+        });
+        finish();
+    }
+
+    void run(InputFile &input) {
         auto cfg = sized<ooa_decoder_config>();
         cfg.epoch = epoch_;
-        cfg.intent = inspect_ ? OOA_INSPECT : (options.base ? OOA_BASE_AUDIO : OOA_COMPLETE_SCENE);
-        cfg.input_mode = input_.mov() ? OOA_ACCESS_UNIT : OOA_BYTE_STREAM;
-        cfg.presentation_source_id = options.programme.value_or(0);
+        cfg.intent = inspect_ ? OOA_INSPECT : (options_.base ? OOA_BASE_AUDIO : OOA_COMPLETE_SCENE);
+        cfg.input_mode = input.mov() ? OOA_ACCESS_UNIT : OOA_BYTE_STREAM;
+        cfg.presentation_source_id = options_.programme.value_or(0);
         cfg.clip_policy = OOA_CLIP_ENCODED_DOWNMIX;
         ooa_decoder *decoder = nullptr;
         require(api_.decoder_create(&cfg, &decoder), "decoder_create");
         decoder_.reset(decoder);
-        const auto &s = input_.stream();
+        const auto &s = input.stream();
         emit(*report_,
              {{"type", "input"},
-              {"format", input_.format()},
+              {"format", input.format()},
               {"stream", s.index},
-              {"programme", options.programme.value_or(0)},
+              {"programme", options_.programme.value_or(0)},
               {"intent", cfg.intent},
               {"mode", cfg.input_mode},
               {"byte_coordinates",
-               input_.raw() || input_.mov() ? "file_or_elementary_if_unavailable" : "elementary"},
+               input.raw() || input.mov() ? "file_or_elementary_if_unavailable" : "elementary"},
               {"time_base", json::array{s.time_base.num, s.time_base.den}},
-              {"start", input_.raw() ? value(nullptr) : timestamp(media_time(s.start_time, s.time_base))},
-              {"duration", input_.raw() ? value(nullptr) : timestamp(media_time(s.duration, s.time_base))},
+              {"start", input.raw() ? value(nullptr) : timestamp(media_time(s.start_time, s.time_base))},
+              {"duration", input.raw() ? value(nullptr) : timestamp(media_time(s.duration, s.time_base))},
               {"initial_padding", s.codecpar->initial_padding},
               {"trailing_padding", s.codecpar->trailing_padding},
               {"author_content_extent", "unknown"},
               {"export_extent",
-               input_.raw() ? "decoded_including_filter_preroll_and_tail" : "container_packet_intersections"}});
-    }
+               input.raw() ? "decoded_including_filter_preroll_and_tail" : "container_packet_intersections"}});
 
-    void run() {
         auto packet = make_packet();
         PacketSamples samples;
-        while (input_.read(packet.get(), samples))
-            push(*packet, samples);
+        while (input.read(packet.get(), samples))
+            push(input, *packet, samples);
         fail(api_.decoder_finish(decoder_.get()), false, "decoder_finish");
-        if (receive() != OOA_END) throw std::runtime_error("decoder requested input after finish");
+        if (receive(input.raw()) != OOA_END) throw std::runtime_error("decoder requested input after finish");
+        finish();
+    }
+
+  private:
+    void finish() {
         finish_segment();
         if (frames_ == 0) throw std::runtime_error("input produced no frames");
         emit(*report_, {{"type", "end"},
                         {"frames", frames_},
-                        {"packets", packets_},
+                        {"packets", options_.dts_uhd ? value(nullptr) : value(packets_)},
                         {"segments", segments_},
                         {"exported_samples", exported_}});
         if (outputs_) {
@@ -513,10 +539,8 @@ class Consumer {
         }
     }
 
-  private:
     const ooa_api_v1 &api_;
     const Options &options_;
-    InputFile input_;
     std::unique_ptr<ooa_renderer, decltype(ooa_api_v1::renderer_destroy)> renderer_;
     std::unique_ptr<ooa_decoder, decltype(ooa_api_v1::decoder_destroy)> decoder_;
     std::unique_ptr<Outputs> outputs_;
@@ -622,34 +646,7 @@ class Consumer {
         speakers_ = speaker_list(c.speakers);
         roles_.clear();
         if (render_) {
-            auto rc = sized<ooa_render_config>();
-            rc.epoch = epoch_;
-            rc.profile = c.profile;
-            rc.native_profile_known = options_.native_profile.has_value();
-            rc.native_profile = options_.native_profile.value_or(0);
-            rc.sample_rate = c.sample_rate;
-            const auto [layout, channels] = targets.at(options_.target);
-            rc.layout = layout;
-            if (layout == OOA_BINAURAL) {
-                if (c.sample_rate != 48000)
-                    throw std::runtime_error("binaural rendering takes 48 kHz; this stream has " +
-                                             std::to_string(c.sample_rate) + " Hz");
-                rc.binaural_filters = options_.binaural_filters.c_str();
-            }
-            ooa_renderer *r = nullptr;
-            require(api_.renderer_create(&rc, &r), "renderer_create");
-            renderer_.reset(r);
-            speakers_.clear();
-            for (uint32_t i = 0; i < channels; ++i) {
-                if (layout == OOA_BINAURAL) {
-                    speakers_.push_back(ear(i));
-                    continue;
-                }
-                auto v = sized<ooa_speaker_view>();
-                fail(api_.renderer_speaker(r, i, &v), true, "renderer_speaker");
-                speakers_.push_back(speaker(v.speaker));
-                roles_.push_back(v.speaker.role);
-            }
+            configure_renderer(c.profile, c.sample_rate);
         } else if (options_.base) {
             for (auto &s : speakers_)
                 roles_.push_back(static_cast<uint32_t>(s.as_object().at("role").to_number<uint64_t>()));
@@ -658,7 +655,37 @@ class Consumer {
         fail(api_.decoder_accept_config(decoder_.get(), config_, epoch_), false, "decoder_accept_config");
         emit(*report_, std::move(accepted));
     }
-    ooa_status receive() {
+    void configure_renderer(uint32_t profile, uint32_t sample_rate) {
+        auto rc = sized<ooa_render_config>();
+        rc.epoch = epoch_;
+        rc.profile = profile;
+        rc.native_profile_known = options_.native_profile.has_value();
+        rc.native_profile = options_.native_profile.value_or(0);
+        rc.sample_rate = sample_rate;
+        const auto [layout, channels] = targets.at(options_.target);
+        rc.layout = layout;
+        if (layout == OOA_BINAURAL) {
+            if (sample_rate != 48000)
+                throw std::runtime_error("binaural rendering takes 48 kHz; this stream has " +
+                                         std::to_string(sample_rate) + " Hz");
+            rc.binaural_filters = options_.binaural_filters.c_str();
+        }
+        ooa_renderer *r = nullptr;
+        require(api_.renderer_create(&rc, &r), "renderer_create");
+        renderer_.reset(r);
+        speakers_.clear();
+        for (uint32_t i = 0; i < channels; ++i) {
+            if (layout == OOA_BINAURAL) {
+                speakers_.push_back(ear(i));
+                continue;
+            }
+            auto v = sized<ooa_speaker_view>();
+            fail(api_.renderer_speaker(r, i, &v), true, "renderer_speaker");
+            speakers_.push_back(speaker(v.speaker));
+            roles_.push_back(v.speaker.role);
+        }
+    }
+    ooa_status receive(bool raw_input) {
         for (;;) {
             ooa_frame *raw = nullptr;
             auto status = api_.decoder_receive(decoder_.get(), &raw);
@@ -669,11 +696,15 @@ class Consumer {
             }
             fail(status, false, "decoder_receive");
             std::unique_ptr<ooa_frame, decltype(api_.frame_release)> frame(raw, api_.frame_release);
-            output(frame.get());
+            auto info = sized<ooa_frame_info>();
+            require(api_.frame_info(frame.get(), &info), "frame_info");
+            std::vector<Plane> planes;
+            auto row = frame_metadata(api_, frame.get(), info, planes);
+            output(frame.get(), info, std::move(row), std::move(planes), raw_input);
         }
     }
-    void push(const AVPacket &p, const PacketSamples &samples) {
-        const auto &s = input_.stream();
+    void push(const InputFile &input, const AVPacket &p, const PacketSamples &samples) {
+        const auto &s = input.stream();
         auto pts = media_time(p.pts, s.time_base), dts = media_time(p.dts, s.time_base);
         size_t size = 0;
         const auto *skip = av_packet_get_side_data(&p, AV_PKT_DATA_SKIP_SAMPLES, &size);
@@ -683,16 +714,16 @@ class Consumer {
         const auto rate = s.codecpar->sample_rate;
         // On sequential AC-3/E-AC-3 reads, FFmpeg 9.0.2 MOV injects
         // edit-list leading trim in media ticks. Trailing discard uses PCM samples.
-        if (leading && input_.mov() && rate > 0)
+        if (leading && input.mov() && rate > 0)
             leading = av_rescale_q_rnd(leading, s.time_base, {1, rate}, AV_ROUND_UP);
         value sample_begin;
-        if (!input_.raw()) {
+        if (!input.raw()) {
             if (!samples.first_primary && (pts.valid || dts.valid || leading || trailing))
                 throw std::runtime_error("timed container packet has no primary frame start");
-            sample_begin = cuts_.add(input_, p, samples, leading, trailing);
+            sample_begin = cuts_.add(input, p, samples, leading, trailing);
         }
-        const bool file_offset = (input_.raw() || input_.mov()) && p.pos >= 0;
-        const bool payload_position = file_offset || (p.pos >= 0 && std::string_view(input_.format()) == "wav");
+        const bool file_offset = (input.raw() || input.mov()) && p.pos >= 0;
+        const bool payload_position = file_offset || (p.pos >= 0 && std::string_view(input.format()) == "wav");
         emit(*report_, {{"type", "packet"},
                         {"index", packets_++},
                         {"bytes", p.size},
@@ -701,7 +732,7 @@ class Consumer {
                         {"source_offset_is_file", file_offset},
                         {"file_position_is_payload", payload_position},
                         {"start_sample", sample_begin},
-                        {"sample_count", input_.raw() ? value(nullptr) : value(samples.count)},
+                        {"sample_count", input.raw() ? value(nullptr) : value(samples.count)},
                         {"pts", timestamp(pts)},
                         {"dts", timestamp(dts)},
                         {"duration_ticks", p.duration > 0 ? value(p.duration) : value(nullptr)},
@@ -728,15 +759,12 @@ class Consumer {
             if (consumed > in.byte_count || (!consumed && status != OOA_NEED_OUTPUT))
                 throw std::runtime_error("decoder consumed invalid byte count");
             offset += consumed;
-            receive();
+            receive(input.raw());
         }
         elementary_ += static_cast<unsigned>(p.size);
     }
-    void output(const ooa_frame *frame) {
-        auto info = sized<ooa_frame_info>();
-        require(api_.frame_info(frame, &info), "frame_info");
-        std::vector<Plane> planes;
-        auto row = frame_metadata(api_, frame, info, planes);
+    void output(const ooa_frame *frame, const ooa_frame_info &info, object row, std::vector<Plane> planes,
+                bool raw_input) {
         ++frames_;
         if (inspect_) {
             emit(*report_, std::move(row));
@@ -768,7 +796,7 @@ class Consumer {
             wave_ = std::make_unique<WaveFile>(stage(segment_), info.sample_rate,
                                                static_cast<int>(planes.size()), mask);
             object segment{{"type", "segment"},
-                           {"config", config_},
+                           {"config", options_.dts_uhd ? value(nullptr) : value(config_)},
                            {"file", segment_.filename().string()},
                            {"channels", planes.size()},
                            {"rate", info.sample_rate},
@@ -776,9 +804,10 @@ class Consumer {
                            {"speakers", speakers_},
                            {"signal_ids", render_ ? value(nullptr) : row.at("signal_ids")},
                            {"target", render_ ? value(options_.target) : value(nullptr)}};
+            if (render_ && (options_.dts_uhd || options_.target == "binaural"))
+                segment["render_profile"] = info.profile == OOA_SCENE_PROFILE ? "scene" : "oamd";
             if (options_.target == "binaural") {
-                segment["render_profile"] = "oamd";
-                segment["virtual_layout"] = "7.1.4";
+                segment["virtual_layout"] = info.profile == OOA_SCENE_PROFILE ? "9.1.6" : "7.1.4";
                 segment["binaural_filters"] = options_.binaural_filters;
                 segment["delay_samples"] = delay;
                 segment["delay_compensated"] = true;
@@ -788,7 +817,7 @@ class Consumer {
         const auto select = [&](int64_t begin, int64_t end) {
             if (begin < end) pending_.push_back({begin, end});
         };
-        if (input_.raw())
+        if (raw_input)
             select(start, start + count);
         else
             cuts_.intersect(start + (valid.begin_known ? valid.begin : 0),
@@ -837,6 +866,30 @@ bool supports(const ooa_api_v1 &api, uint32_t feature, uint32_t required_flags) 
     if (status == OOA_UNSUPPORTED) return false;
     require(status, "query_capability");
     return info.supported;
+}
+int run_dts_uhd(const ooa_api_v1 &api, Options &options) {
+    if (options.command != "inspect" && options.command != "render")
+        throw po::error("use inspect or render for raw DTS-UHD point objects");
+    if (options.stream.value_or(0) || options.programme_text || options.presentation || options.segment ||
+        !options.complementary.empty())
+        throw po::error("raw DTS-UHD uses stream 0 with a single presentation");
+    if (options.base || options.native_profile || options.assume_au_offset)
+        throw po::error("DTS-UHD point objects use the scene renderer without native OAMD options");
+    if (api.written_size < offsetof(ooa_api_v1, dts_frame_info) + sizeof(api.dts_frame_info))
+        throw std::runtime_error("DTS-UHD requires libooa ABI 1.8");
+    if (!supports(api, OOA_CAP_DTS_UHD_OBJECTS))
+        throw std::runtime_error("this libooa has no DTS-UHD XLL point object decoder (OOA_BUILD_STREAMS=ON)");
+    if (options.command == "render" && !supports(api, OOA_CAP_SCENE_RENDER))
+        throw std::runtime_error("DTS-UHD rendering requires the scene renderer (OOA_LIBEAR_PREFIX)");
+    if (options.target == "binaural") {
+        if (!supports(api, OOA_CAP_SCENE_BINAURAL))
+            throw std::runtime_error("this libooa has no scene binaural renderer");
+        require_binaural_filters(api, options.binaural_filters);
+        if (options.binaural_filters.empty()) options.binaural_filters = "oar-ambient";
+    }
+    options.dts_uhd = true;
+    Consumer(api, options).run_dts_uhd();
+    return 0;
 }
 int run_truehd(const ooa_api_v1& api, const Options& options, TruehdSource source) {
     if (options.programme_text || options.presentation || !options.complementary.empty())
@@ -895,6 +948,7 @@ int main(int argc, char **argv) {
     try {
         auto options = parse(argc, argv);
         const auto api = load_api();
+        if (options.dts_uhd || (!options.input.empty() && is_dts_uhd(options.input))) return run_dts_uhd(api, options);
         if (!options.input.empty()) {
             // IAMF has its own MP4 reader, including sample entries that
             // libavformat cannot parse. Dispatch it before opening the demuxer.
@@ -932,8 +986,10 @@ int main(int argc, char **argv) {
         }
         if (options.command == "capabilities")
             capabilities(api, options.library_path);
-        else
-            Consumer(api, options).run();
+        else {
+            InputFile input(options.input, options.stream);
+            Consumer(api, options).run(input);
+        }
         return 0;
     } catch (const boost::program_options::error &e) {
         std::cerr << e.what() << '\n';
