@@ -1,0 +1,12 @@
+diff --git a/code/src/iamf_dec/iamf_element_reconstructor.c b/code/src/iamf_dec/iamf_element_reconstructor.c
+--- a/code/src/iamf_dec/iamf_element_reconstructor.c
++++ b/code/src/iamf_dec/iamf_element_reconstructor.c
+@@ -1015,6 +1015,8 @@
+ static void _reconstructor_delete(base_reconstructor_t* self) {
+   if (!self) return;
++  // Closing mid-unit leaves the received substreams in their per-element slots.
++  _reconstructor_delete_all_audio_frame_obus(self);
+   if (self->destroy) self->destroy(self);
+ }
+ 
+ static void iamf_element_reconstructor_priv_delete_all_audio_frame_obus(
