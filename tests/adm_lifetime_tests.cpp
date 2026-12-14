@@ -34,8 +34,9 @@ constexpr std::uint32_t max_read = 4096, max_channels = 10;
 constexpr std::uint64_t data_offset = 80;
 ooa_api_v1 api{};
 
-// Track 0 and 1 are the bed's left and right, track 2 the object.
+// Tracks 0 and 1 are silent in the opening window so track 2 plays alone.
 std::int16_t word(unsigned track, std::uint64_t t) {
+    if (track < 2 && t < window) return 0;
     const auto mixed = static_cast<std::uint32_t>(t * 2654435761u + (track + 1) * 0x9e3779b9u);
     return static_cast<std::int16_t>(static_cast<int>(mixed >> 18) - 8192);
 }
@@ -70,11 +71,11 @@ std::string time_code(std::uint64_t samples) {
     return text;
 }
 
-// Block k ramps from block k-1's position to its own over its whole duration.
+// Block 0 holds at M+030. Later blocks ramp from the preceding position.
 struct Direction {
     int azimuth, elevation;
 };
-Direction direction(unsigned k) { return {-150 + static_cast<int>(k * 97 % 300), static_cast<int>(k % 4) * 10}; }
+Direction direction(unsigned k) { return {static_cast<int>((180 + k * 97) % 300) - 150, static_cast<int>(k % 4) * 10}; }
 
 std::string scene_xml(std::uint64_t block_samples) {
     std::string blocks_xml;
@@ -291,14 +292,12 @@ void prepare(Outputs& outputs, std::uint64_t epoch) {
         ooa_renderer* raw{};
         CHECK(api.renderer_create(&config, &raw) == OOA_OK && raw);
         output.renderer.reset(raw);
-        unsigned fronts = 0;
         for (std::uint32_t ch = 0; ch < layouts[i].channels; ++ch) {
             auto speaker = view<ooa_speaker_view>();
             CHECK(api.renderer_speaker(raw, ch, &speaker) == OOA_OK);
             output.roles[ch] = speaker.speaker.role;
-            fronts += speaker.speaker.role == OOA_FRONT_LEFT || speaker.speaker.role == OOA_FRONT_RIGHT;
         }
-        CHECK(fronts == 2);
+        CHECK(output.roles[0] == OOA_FRONT_LEFT && output.roles[1] == OOA_FRONT_RIGHT);
     }
 }
 
@@ -375,10 +374,15 @@ void render(const ooa_frame* frame, Outputs& outputs, const Block& block) {
               result.start_sample == static_cast<std::int64_t>(block.start));
         for (std::uint32_t ch = 0; ch < layouts[i].channels; ++ch) {
             for (std::uint32_t n = 0; n < block.count; ++n) {
-                CHECK(std::isfinite(output.pcm[ch][n]));
-                // The bed routes by label, so the bed programme is exact on every channel.
-                if (block.programme == Programme::bed)
-                    CHECK(output.pcm[ch][n] == bed_sample(output.roles[ch], block.start + n));
+                const auto t = block.start + n;
+                const float value = output.pcm[ch][n];
+                CHECK(std::isfinite(value));
+                if (block.programme == Programme::bed) {
+                    CHECK(value == bed_sample(output.roles[ch], t));
+                } else if (t < window) {
+                    const float expected = output.roles[ch] == OOA_FRONT_LEFT ? sample(2, t) : 0.0f;
+                    CHECK(std::abs(value - expected) < 1e-6f);
+                }
             }
         }
     }
@@ -502,14 +506,6 @@ void replay(const Opened& opened, Outputs& outputs, const Capture& capture, std:
     CHECK(position(opened) == capture.start + capture.length);
 }
 
-void check_object_audible(const Block& block, std::array<bool, layouts.size()>& audible) {
-    for (std::size_t i = 0; i < layouts.size(); ++i)
-        for (std::uint32_t ch = 0; ch < layouts[i].channels; ++ch)
-            for (std::uint32_t n = 0; n < block.count; ++n)
-                if (std::abs((*block.outputs)[i].pcm[ch][n] - bed_sample((*block.outputs)[i].roles[ch], block.start + n)) > .01f)
-                    audible[i] = true;
-}
-
 void checkpoint(bool measure, std::string_view phase, std::uint32_t cycle, std::uint64_t sample) {
     if (measure) lifetime::checkpoint(phase, cycle, "sample", sample);
 }
@@ -551,7 +547,6 @@ int main(int argc, char** argv) try {
     prepare(outputs, 1);
     auto a = open(source, Programme::point_over_bed, 1);
     StreamDigest reference;
-    std::array<bool, layouts.size()> audible{};
     {
         Block block;
         Progress progress{measure, 1, frames};
@@ -563,7 +558,6 @@ int main(int argc, char** argv) try {
                 CHECK(b.start / block_samples == (b.start + b.count - 1) / block_samples);
                 reference.add(b);
                 for (auto& capture : captures) capture.record(b);
-                check_object_audible(b, audible);
             }, &keep);
             if (!more) break;
             for (std::size_t h = 0; h < held.size(); ++h) {
@@ -580,7 +574,6 @@ int main(int argc, char** argv) try {
         CHECK(reference.samples == frames && position(a) == frames);
         for (const auto& capture : captures) CHECK(capture.complete());
         for (const auto& h : held) CHECK(h.frame && h.rendered.complete());
-        for (const auto heard : audible) CHECK(heard);
     }
 
     // Cycle 2: the same reader from the start in 997-sample reads; a read

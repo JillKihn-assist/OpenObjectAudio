@@ -137,14 +137,12 @@ void create_renderers(Outputs& outputs, const ooa_frame* first) {
         auto info = view<ooa_oar_info>();
         CHECK(api.oar_info(raw, &info) == OOA_OK);
         CHECK(info.channel_count == targets[i].channels && info.delay_samples == 0 && info.tail_samples == 0);
-        unsigned fronts = 0;
         for (std::uint32_t ch = 0; ch < targets[i].channels; ++ch) {
             auto channel = view<ooa_oar_channel_view>();
             CHECK(api.oar_channel(raw, ch, &channel) == OOA_OK);
             output.roles[ch] = channel.speaker_known ? channel.speaker.role : std::uint32_t{OOA_CUSTOM};
-            fronts += output.roles[ch] == OOA_FRONT_LEFT || output.roles[ch] == OOA_FRONT_RIGHT;
         }
-        CHECK(fronts == 2);
+        CHECK(output.roles[0] == OOA_FRONT_LEFT && output.roles[1] == OOA_FRONT_RIGHT);
     }
 }
 
@@ -221,12 +219,14 @@ void render(const ooa_frame* raw, Outputs& outputs, const Unit& unit) {
             for (auto n = unit.range.begin; n < unit.range.end; ++n) {
                 const float value = output.pcm[ch][n];
                 CHECK(std::isfinite(value));
-                if (unit.presentation != bed_presentation) continue;
-                // The bed plays on the front pair, within the IAMF C API test's tolerance.
+                // The final quarter holds the object at M+030 and 0 dB.
+                // Allow one sample for the last position update.
+                const bool bed = unit.presentation == bed_presentation;
+                if (!bed && n <= 3 * frame / 4) continue;
                 const auto t = std::uint64_t{unit.index} * frame + n;
-                const float expected = output.roles[ch] == OOA_FRONT_LEFT    ? sample(1, t)
-                                       : output.roles[ch] == OOA_FRONT_RIGHT ? sample(2, t)
-                                                                             : 0.0f;
+                const float expected = output.roles[ch] == OOA_FRONT_LEFT          ? sample(bed ? 1 : 0, t)
+                                       : bed && output.roles[ch] == OOA_FRONT_RIGHT ? sample(2, t)
+                                                                                    : 0.0f;
                 CHECK(std::abs(value - expected) < 2e-5f);
             }
         }
@@ -308,6 +308,9 @@ Fed feed(ooa_iamf_reader* reader, Outputs& outputs, const Segment& segment, unsi
         std::uint32_t consumed{};
         const auto status = api.iamf_reader_push(reader, pending.data() + at, n, &consumed);
         if (status < 0) {
+            if (!corrupted)
+                throw std::runtime_error("iamf_reader_push " + std::to_string(status) + " epoch " +
+                                         std::to_string(segment.epoch) + " received " + std::to_string(fed.received));
             fed.status = status;
             return fed;
         }
@@ -383,7 +386,10 @@ struct Progress {
     unsigned count;
     unsigned next{1};
     void operator()(unsigned done) {
-        while (next <= 4 && done >= count / 4 * next) checkpoint(measure, "steady", cycle, count / 4 * next++);
+        if (next <= 4 && done == std::uint64_t{count} * next / 4) {
+            checkpoint(measure, "steady", cycle, done);
+            ++next;
+        }
     }
 };
 } // namespace
