@@ -59,6 +59,7 @@ endif()
 # aac-ffmpeg.patch decodes AAC-LC with FFmpeg's AAC decoder instead of
 # fdk-aac (its sources compile only with CONFIG_AAC_CODEC).
 set(patches "${CMAKE_CURRENT_SOURCE_DIR}/observer.patch" "${CMAKE_CURRENT_SOURCE_DIR}/flac-bounds.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/pending-frames.patch"
     "${CMAKE_CURRENT_SOURCE_DIR}/scalable-layers.patch" "${CMAKE_CURRENT_SOURCE_DIR}/aac-ffmpeg.patch")
 set(patch_shas "")
 foreach(patch IN LISTS patches)
