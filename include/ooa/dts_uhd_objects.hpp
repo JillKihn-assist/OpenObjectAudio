@@ -17,8 +17,8 @@ struct DtsUhdPoint {
     double gain{1.0};   // Linear object gain, before rendering.
 };
 
-// One type-6 source per XLL waveform. Both indices are zero-based. The
-// waveform index includes the source offset within the object's channel run.
+// Zero-based indices. Type 6 advances the waveform with each source.
+// Type 7 carries distinct source indices sharing one waveform.
 struct DtsUhdSource {
     unsigned object_id{}, source_index{};
     unsigned audio_chunk_index{}, waveform_index{};

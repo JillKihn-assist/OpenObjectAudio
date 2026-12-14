@@ -228,6 +228,43 @@ class DtsCliTests(unittest.TestCase):
         for actual, ref in zip(ears, delayed):
             self.assertLess(max(abs(v - e) for v, e in zip(actual, ref[255:])), 1e-6)
 
+    def test_multipoint_shared_waveform_and_centre_mix(self):
+        if not self.features["dts_uhd_objects"] or self.caps["abi_minor"] < 9:
+            self.skipTest("DTS-UHD object smoothing unavailable")
+        path = self.work / "multipoint.dtsuhd"
+        frames = [r for r in rows(self.invoke("inspect", path).stdout) if r["type"] == "frame"]
+        self.assertEqual([(r["start_sample"], r["sample_count"]) for r in frames], [(0, 512), (512, 512)])
+        shared, single = 1 + 256 * 7, 1 + 256 * 11
+        coefficient, next_gain = 0.9978, 16423 / 32768
+        bindings = {shared + i: ([770], coefficient) for i in range(3)}
+        bindings[single] = ([769], 0)
+        for frame, angle, gain in zip(frames, (30, 110), (GAIN, next_gain)):
+            self.assertEqual(frame["signal_ids"], [769, 770])
+            self.assertEqual(len(frame["elements"]), 4)
+            self.assertEqual({e["id"]: (e["signals"], e.get("gain_smoothing", 0)) for e in frame["elements"]},
+                             bindings)
+            # The predictive AU changes both object order and source order.
+            updates = {u["element_id"]: u["first"] for u in frame["updates"]}
+            for element, direction in ((shared, -angle), (shared + 1, 0), (shared + 2, angle), (single, 0)):
+                x, y, z = updates[element]["position"]
+                self.assertAlmostEqual(x, math.sin(math.radians(direction)))
+                self.assertAlmostEqual(y, math.cos(math.radians(direction)))
+                self.assertEqual(z, 0)
+                self.assertEqual(updates[element]["gain"], 1 if element == single else gain)
+        if not self.features["scene_render"]:
+            return
+        _, _, pcm = self.render(path, "5.1")
+        self.assertEqual((len(pcm), len(pcm[0])), (6, 1024))
+        for i, actual in enumerate(zip(*pcm)):
+            wave = (9000 + i) * (-1 if i & 2 else 1) / 32768
+            centre = (3000 + i) * (-1 if i & 1 else 1) / 32768
+            # The centre point retains its previous level as the new gain rises.
+            decay = coefficient ** max(0, i + 1 - 512)
+            front = wave * GAIN * (1 - coefficient ** min(512, i + 1)) * decay
+            surround = wave * next_gain * (1 - decay)
+            expected = (front, front, centre + front + surround, 0, surround, surround)
+            self.assertLess(max(abs(v - e) for v, e in zip(actual, expected)), 1e-7, f"sample {i}")
+
     def test_double_rate_metadata_clock(self):
         if not self.features["dts_uhd_objects"]:
             self.skipTest("DTS-UHD decoder unavailable")

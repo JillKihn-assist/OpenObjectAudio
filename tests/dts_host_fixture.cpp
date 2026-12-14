@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fixtures/dts_audio.hpp"
 #include "fixtures/dts_uhd_object_stream.hpp"
+#include "fixtures/dts_uhd_multipoint.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -35,6 +36,7 @@ int main(int argc, char** argv) {
     };
     write("movement.dtsuhd", movement({0, 0}), 1);
     write("smooth.dtsuhd", movement({22, 31}), 1);
+    write("multipoint.dtsuhd", dts_uhd_fixture::multipoint(), 1);
     Bytes sweep;
     for (unsigned code = 0; code < 32; ++code) {
         const auto unit = dts_uhd_fixture::frame(1024, false, {}, {31 - code, code});

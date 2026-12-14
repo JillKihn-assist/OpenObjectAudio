@@ -4,7 +4,7 @@
 #include <ooa/renderer.hpp>
 #endif
 
-#include "fixtures/dts_uhd_object_stream.hpp"
+#include "fixtures/dts_uhd_multipoint.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -226,6 +226,40 @@ void prediction_boundaries() {
     CHECK(!stream.feed(true, {fixed}, std::numeric_limits<std::int64_t>::max() - 1023));
 }
 
+void shared_waveform() {
+    using enum dts_uhd_fixture::MultipointCase;
+    for (const auto variant : {normal, duplicate_index, invalid_index, changed_count, missing_flags}) {
+        const auto bytes = dts_uhd_fixture::multipoint(variant);
+        DtsUhdDirectoryProbe probe;
+        DtsUhdSceneDecoder decoder;
+        const auto first = probe.probe_frame(bytes, true);
+        CHECK(first.status == DtsProbeStatus::frame_ready);
+        const auto sync = decoder.decode(first.frame, epoch, -512);
+        CHECK(sync && sync.frame->data().planes.size() == 2 && sync.frame->data().elements.size() == 4);
+        const auto second = probe.probe_frame(std::span(bytes).subspan(first.consumed_bytes), true);
+        CHECK(second.status == DtsProbeStatus::frame_ready);
+        const auto update = decoder.decode(second.frame, epoch, 0);
+        if (variant != normal) {
+            CHECK(!update && update.stage == DtsUhdSceneStage::metadata);
+            if (variant == changed_count) CHECK(update.error == "unsupported_dts_uhd_source_count_change");
+            else if (variant == missing_flags) CHECK(update.error == "short_dts_uhd_object_metadata");
+            else CHECK(update.error == "invalid_dts_uhd_source_index");
+            CHECK(decoder.decode(second.frame, epoch, 0).stage == DtsUhdSceneStage::timeline);
+            continue;
+        }
+        CHECK(update && update.frame->data().planes.size() == 2 && update.frame->data().elements.size() == 4);
+        const auto* shared = update.frame->plane(SignalId{770});
+        CHECK(shared && shared->samples[0] == dts_uhd_fixture::sample(1, 512) / 32768.0f);
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto& before = sync.frame->data().elements[i];
+            const auto& after = update.frame->data().elements[i + 1];
+            CHECK(before.id == ElementId{1793 + i} && before.id == after.id);
+            CHECK(update.frame->plane(std::get<MonoObject>(after.content).signal) == shared);
+            CHECK(at(before, -1).position.y > 0.0 && (at(after, 0).position.y > 0.0) == (i == 1));
+        }
+    }
+}
+
 void rejected_bindings() {
     Stream stream;
     CHECK(stream.feed(true, {pair_metadata(16)}).error == "unsupported_dts_uhd_object_radius");
@@ -252,6 +286,7 @@ int main() try {
         smoothing_transition(rate);
     smoothing_transition({}, false); // Both sources start with immediate steps.
     prediction_boundaries();
+    shared_waveform();
     rejected_bindings();
     return 0;
 } catch (const std::exception& error) {

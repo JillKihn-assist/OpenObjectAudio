@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
 #include <cmath>
 #include <utility>
@@ -72,15 +73,18 @@ struct Source {
 };
 
 struct Object {
-    bool fixed{}, active{}, gain_present{}, smoothing_present{};
+    bool fixed{}, active{}, multipoint{}, gain_present{}, smoothing_present{};
     unsigned chunk{}, first_waveform{};
     double gain{1.0};
     std::optional<unsigned> smoothing;
     std::vector<Source> sources;
 
-    // Tables 7-22 and 7-23: one point source per consecutive XLL waveform.
+    // Tables 7-22 and 7-23: type 6 has one point per waveform. Type 7
+    // carries a single waveform and signals its point count at each update.
     void definition(Fields& f) {
-        if (f.read(3) != 6) throw "unsupported_dts_uhd_representation"sv;
+        const auto representation = f.read(3);
+        if (representation != 6 && representation != 7) throw "unsupported_dts_uhd_representation"sv;
+        multipoint = representation == 7;
         f.read(3); // Importance
         if (f.read(1)) {
             const auto type = f.read(f.read(1) ? 3 : 5);
@@ -90,11 +94,32 @@ struct Object {
         first_waveform = f.variable({3, 3, 4, 8});
         if (f.read(1)) throw "unsupported_dts_uhd_object_loudness"sv;
         if (f.read(1)) throw "unsupported_dts_uhd_interaction"sv;
-        const auto count = f.variable({1, 3, 3, 4}) + 1;
+        const auto count = multipoint ? 1u : f.variable({1, 3, 3, 4}) + 1;
         // An XLL chunk holds at most two 16-channel sets (Table 4-2).
         if (chunk > 255 || first_waveform + count > 32) throw "invalid_dts_uhd_object_navigation"sv;
         if (f.read(2)) throw "unsupported_dts_uhd_renderer_config"sv;
-        sources.resize(count);
+        if (!multipoint) sources.resize(count);
+    }
+
+    void positions(Fields& f, bool first) {
+        if (!multipoint) {
+            for (auto& source : sources) source.position(f, first);
+            return;
+        }
+        const auto count = f.variable({2, 3, 4, 5}) + 1;
+        // Table 7-32 names the width helper without defining its boundary
+        // convention. Decode only when count and last index need equal bits.
+        const unsigned width = std::bit_width(count);
+        if (width != std::bit_width(count - 1)) throw "unsupported_dts_uhd_source_index_width"sv;
+        if (first) sources.resize(count);
+        else if (count != sources.size()) throw "unsupported_dts_uhd_source_count_change"sv;
+        std::bitset<60> seen; // 4 + 8 + 16 + 32 possible count codes.
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned index = f.read(width);
+            if (index >= count || seen.test(index)) throw "invalid_dts_uhd_source_index"sv;
+            seen.set(index);
+            sources[index].position(f, first);
+        }
     }
 
     // Tables 7-32 and 7-34. An omitted point inherits the *last* point,
@@ -108,18 +133,19 @@ struct Object {
             if (start) definition(f);
         }
         const auto base = out.sources.size();
-        for (unsigned i = 0; i < sources.size(); ++i) {
-            auto& source = out.sources.emplace_back(DtsUhdSource{id, i, chunk, first_waveform + i, active});
-            source.points.reserve(out.duration_ticks / 512);
-        }
         for (unsigned offset = 0; offset < out.duration_ticks; offset += 512) {
             const bool first = start && !offset;
             if (!inherited && (first || f.read(1))) {
                 if (fixed && !first) throw "unsupported_dts_uhd_static_update"sv;
                 if (const auto code = f.update(first, gain_present, 6)) gain = gain_for(*code);
-                for (auto& source : sources) source.position(f, first);
+                positions(f, first);
             }
             for (unsigned i = 0; i < sources.size(); ++i) {
+                if (offset == 0) {
+                    const auto waveform = multipoint ? first_waveform : first_waveform + i;
+                    auto& source = out.sources.emplace_back(DtsUhdSource{id, i, chunk, waveform, active});
+                    source.points.reserve(out.duration_ticks / 512);
+                }
                 auto point = sources[i].point;
                 point.tick_offset = offset;
                 point.gain = gain;

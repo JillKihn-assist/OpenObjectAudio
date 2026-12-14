@@ -51,25 +51,37 @@ DtsUhdSceneResult DtsUhdSceneDecoder::decode(const DtsUhdDirectory& frame, std::
     SceneFrameData data;
     data.info = {epoch, audio.sample_rate, start_sample, audio.frames, {}};
     data.planes.reserve(audio.signals.size());
-    std::map<std::pair<unsigned, unsigned>, SignalId> signals;
+    struct Waveform {
+        SignalId signal;
+        std::optional<unsigned> object_id;
+    };
+    std::map<std::pair<unsigned, unsigned>, Waveform> signals;
     for (auto& signal : audio.signals) {
         const SignalId id{1u + 256u * signal.chunk_index + signal.channel_index};
-        signals[{signal.chunk_index, signal.channel_index}] = id;
+        signals[{signal.chunk_index, signal.channel_index}] = {id, {}};
         data.planes.push_back({id, std::move(signal.pcm)});
     }
 
     data.elements.reserve(objects.sources.size());
     ObjectSmoothing smoothing;
+    auto unbound = signals.size();
     for (const auto& source : objects.sources) {
         auto signal = signals.find({source.audio_chunk_index, source.waveform_index});
         if (signal == signals.end()) return {"missing_dts_uhd_object_waveform"};
-        const auto id = std::exchange(signal->second, SignalId{});
-        if (id == SignalId{}) return {"unsupported_dts_uhd_shared_waveform"};
+        // Type 7 points share their object's gain and lambda. Summing their
+        // filtered sends is linear and needs just one source PCM plane.
+        auto& waveform = signal->second;
+        if (!waveform.object_id) {
+            waveform.object_id = source.object_id;
+            --unbound;
+        } else if (*waveform.object_id != source.object_id) {
+            return {"unsupported_dts_uhd_shared_waveform"};
+        }
         if (!source.active) continue;
         if (!source.smoothing_code) return {"unsupported_dts_uhd_object_smoothing"};
 
         MonoObject object;
-        object.signal = id;
+        object.signal = waveform.signal;
         for (const auto& point : source.points) {
             // TS 103 584 §§5.2.1, 5.2.4: azimuth increases to the right.
             // The target changes at the tick. Smoothing applies after
@@ -87,7 +99,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::decode(const DtsUhdDirectory& frame, std::
             smoothing.emplace(element, smoothing_factor(*source.smoothing_code));
         data.elements.push_back({element, std::move(object)});
     }
-    if (data.planes.size() != objects.sources.size()) return {"unbound_dts_uhd_waveform"};
+    if (unbound) return {"unbound_dts_uhd_waveform"};
 
     auto scene = SceneFrame::create(data, std::move(smoothing));
     if (!scene) return {"invalid_dts_uhd_scene"};

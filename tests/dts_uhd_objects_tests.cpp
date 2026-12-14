@@ -3,6 +3,7 @@
 
 #include "fixtures/dts_uhd_object_stream.hpp"
 
+#include <bit>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -37,7 +38,9 @@ void source(Bits& b, unsigned chunk, unsigned wave, bool fixed = false, unsigned
     b.put(3, type); b.put(3, 7); b.put(1, 0);
     variable(b, chunk, {1, 4, 4, 8});
     variable(b, wave, {3, 3, 4, 8});
-    b.put(6, 0); // No loudness or interaction, single waveform, basic renderer.
+    b.put(2, 0); // No loudness or interaction.
+    if (type == 6) b.put(2, 0); // One waveform, implicit for type 7.
+    b.put(2, 0); // Basic renderer.
 }
 
 void navigation_and_motion() {
@@ -85,6 +88,42 @@ void multiple_sources() {
     CHECK(a.points[0].azimuth_degrees == -30 && a.points[1].azimuth_degrees == 30);
     CHECK(a.points[1].elevation_degrees == 45 && a.points[1].radius == 0.5);
     CHECK(b.points[1].radius == 1 && b.points[1].azimuth_degrees == 0 && b.points[1].elevation_degrees == 0);
+}
+
+void indexed_sources() {
+    DtsUhdObjects decoder;
+    for (unsigned count = 1; count <= 60; ++count) {
+        auto md = header(true, {7});
+        source(md, 3, 31, false, 7);
+        md.put(1, 0); // Unity gain.
+        variable(md, count - 1, {2, 3, 4, 5});
+        const auto width = std::bit_width(count - 1);
+        // Index in descending order, each source with a distinct azimuth.
+        for (unsigned i = count; i-- > 0;) {
+            md.put(width, i);
+            md.put(2, 1); md.put(8, 120 + i); md.put(1, 0);
+        }
+        md.put(1, 1); // Next tick updates only the first source, in ascending order.
+        variable(md, count - 1, {2, 3, 4, 5});
+        for (unsigned i = 0; i < count; ++i) {
+            md.put(width, i);
+            md.put(1, i == 0);
+            if (i == 0) md.put(8, 100);
+        }
+        md.put(2, 3); md.put(5, 0); md.put(1, 0);
+        const auto parsed = decoder.parse(md.data, true, 1024);
+        if (std::has_single_bit(count)) {
+            CHECK(!parsed && parsed.error == "unsupported_dts_uhd_source_index_width");
+            continue;
+        }
+        CHECK(parsed && parsed.sources.size() == count);
+        for (unsigned i = 0; i < count; ++i) {
+            const auto& point = parsed.sources[i];
+            CHECK(point.waveform_index == 31 && point.source_index == i);
+            CHECK(point.points.size() == 2 && point.points[0].azimuth_degrees == 1.5 * i);
+            CHECK(point.points[1].azimuth_degrees == (i ? 1.5 * i : -30.0));
+        }
+    }
 }
 
 void quantization() {
@@ -179,7 +218,7 @@ void malformed() {
     CHECK(!single(224, 3, 0, 6, 60)); // Object group
     CHECK(!single(7, 256, 0, 6, 60));
     CHECK(!single(7, 3, 32, 6, 60));
-    CHECK(!single(7, 3, 0, 7, 60)); // Mono with multiple sources
+    CHECK(!single(7, 3, 0, 5, 60)); // Audio tracks with mixing matrix.
     CHECK(!single(7, 3, 0, 6, 61));
     auto extended = header(true, {7});
     source(extended, 3, 0);
@@ -193,6 +232,7 @@ void malformed() {
 int main() try {
     navigation_and_motion();
     multiple_sources();
+    indexed_sources();
     quantization();
     lifetime();
     malformed();

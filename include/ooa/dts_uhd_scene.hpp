@@ -19,7 +19,8 @@ struct DtsUhdSceneResult {
 // Serial worker. Supply directories from DtsUhdDirectoryProbe in decode
 // order. The caller sets the PCM timeline in samples within epoch. Start
 // with a sync frame after reset, failure or discontinuity. Each XLL waveform
-// must have exactly one type 6 source. Active sources use unit radius and
+// belongs to one object. Type 7 points share its SignalId and have distinct
+// ElementIds. Active sources use unit radius and
 // an explicit smoothing code. A 512-tick step spans 512 or 1024 PCM samples
 // at the original or doubled FTOC clock rate, respectively.
 //
