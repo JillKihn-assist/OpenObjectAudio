@@ -1,0 +1,195 @@
+name: Parser fuzzing
+
+# Coverage-guided fuzzing of the untrusted-input parsers (tests/fuzz), on
+# demand only and for a bounded time per target. Each run starts from the
+# generated seeds, the saved regressions and the corpus the previous run left
+# in the Actions cache. A crash fails the run; the log carries the minimized
+# input in base64 so it can be saved under tests/fuzz/regressions/.
+'on':
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Fuzzing time per target, in seconds (60 to 900)
+        required: true
+        default: '300'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: libFuzzer (Clang, ASan+UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      SECONDS_PER_TARGET: ${{ inputs.seconds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the requested time
+        run: |
+          # Eight serial targets share 120 minutes. Reserve 60 for the build and corpus processing.
+          if ! [[ "$SECONDS_PER_TARGET" =~ ^[1-9][0-9]{1,2}$ ]] || (( SECONDS_PER_TARGET < 60 || SECONDS_PER_TARGET > 900 )); then
+            echo "seconds must be a whole number from 60 to 900" >&2
+            exit 1
+          fi
+
+      # As in full-linux.yml: every pinned archive, checked against its SHA-256.
+      - name: Fetch pinned materials
+        run: |
+          set -euo pipefail
+          materials="$RUNNER_TEMP/materials"
+          mkdir -p "$materials"
+          python3 tools/build_sdk.py materials | python3 -c '
+          import json, sys
+          for row in json.load(sys.stdin):
+              git = row.get("git")
+              print(row["sha256"], row["url"], *((git["url"], git["commit"], git["prefix"], *git["paths"]) if git else ()))
+          ' | while read -r sha url repo commit prefix paths; do
+            if [ -z "${repo:-}" ]; then
+              curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$materials/$sha" "$url"
+            else
+              tree="$RUNNER_TEMP/git-$sha"
+              git init -q "$tree"
+              git -C "$tree" fetch -q --depth 1 --filter=blob:none "$repo" "$commit"
+              if [ -n "${paths:-}" ]; then
+                git -C "$tree" sparse-checkout set --no-cone $paths
+              fi
+              git -C "$tree" -c core.autocrlf=false checkout -q "$commit"
+              git -C "$tree" -c core.autocrlf=false -c core.eol=lf archive --format=tar \
+                --prefix="$prefix" "$commit" ${paths:-} > "$materials/$sha"
+              rm -rf "$tree"
+            fi
+            echo "$sha  $materials/$sha" | sha256sum -c -
+          done
+          python3 tools/build_sdk.py materials --check "$materials" > /dev/null
+
+      - name: Identify runner image
+        id: cache-image
+        run: |
+          image_os=${ImageOS:-${IMAGE_OS:?missing runner image OS}}
+          image_version=${ImageVersion:-${IMAGE_VERSION:?missing runner image version}}
+          printf 'identity=%s-%s\n' "$image_os" "$image_version" >> "$GITHUB_OUTPUT"
+
+      # The release Makefiles prefixes of full-linux.yml, read only.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/ooa-cache
+          key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-make-${{ steps.cache-image.outputs.identity }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
+          restore-keys: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-make-
+
+      # The read-only SDK build provides the pinned libadm, libbw64 and ETSI
+      # JOC table prefixes; its report names them.
+      - name: Dependency prefixes
+        run: |
+          python3 tools/build_sdk.py build --config read --variant release \
+            --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
+            --build "$RUNNER_TEMP/sdk" --install "$RUNNER_TEMP/sdk-install" --jobs 4 --skip-tests
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          clang++ --version | head -n 1; cmake --version | head -n 1
+          probe="$RUNNER_TEMP/probe"
+          mkdir -p "$probe"
+          printf '%s\n' '#include <cstddef>' '#include <cstdint>' \
+            'extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t*, std::size_t) { return 0; }' > "$probe/probe.cpp"
+          clang++ -fsanitize=fuzzer,address,undefined "$probe/probe.cpp" -o "$probe/probe"
+          "$probe/probe" -runs=1
+
+      - name: Build the fuzz targets
+        run: |
+          set -euo pipefail
+          mapfile -t prefixes < <(python3 -c '
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          keep = ("-DOOA_ADM_PREFIX=", "-DOOA_BW64_PREFIX=", "-DOOA_ETSI_TABLES_DIR=")
+          print("\n".join(a for a in report["cmake_configure"] if a.startswith(keep) and not a.endswith("=")))
+          ' "$RUNNER_TEMP/sdk/read-release/ooa-sdk-build.json")
+          printf '%s\n' "${prefixes[@]}"
+          [ "${#prefixes[@]}" -eq 3 ] || { echo "the SDK build named ${#prefixes[@]} of the 3 prefixes" >&2; exit 1; }
+          cmake -S . -B "$RUNNER_TEMP/fuzz" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DOOA_ENABLE_SANITIZERS=ON -DOOA_BUILD_FUZZERS=ON "${prefixes[@]}"
+          targets=$(cmake --build "$RUNNER_TEMP/fuzz" --target help | sed -n 's/^\.\.\. \(ooa_fuzz_[a-z0-9_]*\)$/\1/p')
+          cmake --build "$RUNNER_TEMP/fuzz" --parallel 4 --target $targets ooa_adm_reader_tests
+          # Seeds, then one pass over seeds and regressions.
+          ctest --test-dir "$RUNNER_TEMP/fuzz" -R '^ooa\.fuzz\.' --output-on-failure
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/ooa-fuzz-corpus
+          key: ooa-fuzz-corpus-${{ github.run_id }}
+          restore-keys: ooa-fuzz-corpus-
+
+      - name: Fuzz
+        env:
+          ASAN_OPTIONS: detect_leaks=1:allocator_may_return_null=0
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          set +e -uo pipefail
+          build="$RUNNER_TEMP/fuzz"
+          crashes="$RUNNER_TEMP/crashes"
+          mkdir -p "$crashes"
+          failed=()
+          programs=()
+          for program in "$build"/ooa_fuzz_*; do
+            if [[ -f "$program" && -x "$program" && ${program##*/} != ooa_fuzz_seeds ]]; then
+              programs+=("$program")
+            fi
+          done
+          if (( ${#programs[@]} == 0 || ${#programs[@]} * SECONDS_PER_TARGET > 120 * 60 )); then
+            echo "::error::expected a nonempty target list within the 120-minute budget"
+            exit 1
+          fi
+          for program in "${programs[@]}"; do
+            target=${program##*/ooa_fuzz_}
+            corpus=~/ooa-fuzz-corpus/$target
+            mkdir -p "$corpus"
+            inputs=("$build/fuzz-seeds/$target")
+            [ -d "tests/fuzz/regressions/$target" ] && inputs+=("tests/fuzz/regressions/$target")
+            options=(-max_total_time="$SECONDS_PER_TARGET" -timeout=10 -rss_limit_mb=2048 -max_len=65536
+                     -print_final_stats=1 -artifact_prefix="$crashes/$target-")
+            [[ $target == adm_* ]] && options+=(-dict=tests/fuzz/adm.dict)
+            echo "::group::$target"
+            "$program" "${options[@]}" "$corpus" "${inputs[@]}" 2>&1 | tail -n 60
+            status=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              failed+=("$target")
+              continue
+            fi
+            # Keep the cached corpus to the inputs that add coverage.
+            merged="$RUNNER_TEMP/merged-$target"
+            mkdir -p "$merged"
+            "$program" -merge=1 "$merged" "$corpus" > /dev/null 2>&1 && rm -rf "$corpus" && mv "$merged" "$corpus"
+          done
+          for artifact in "$crashes"/*; do
+            [ -f "$artifact" ] || continue
+            name=${artifact##*/}
+            target=${name%%-crash-*}; target=${target%%-leak-*}; target=${target%%-timeout-*}; target=${target%%-oom-*}
+            program="$build/ooa_fuzz_$target"
+            echo "::group::minimize $name"
+            "$program" -minimize_crash=1 -runs=20000 -exact_artifact_path="$artifact.min" "$artifact" > /dev/null 2>&1 || true
+            [ -f "$artifact.min" ] || cp "$artifact" "$artifact.min"
+            "$program" "$artifact.min" 2>&1 | tail -n 40
+            echo "::endgroup::"
+            echo "Reproducer for $target ($(wc -c < "$artifact.min") bytes), base64:"
+            base64 -w 76 "$artifact.min"
+          done
+          if [ "${#failed[@]}" -ne 0 ]; then
+            echo "::error::fuzzing found failures in: ${failed[*]}"
+            exit 1
+          fi
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always()
+        with:
+          path: ~/ooa-fuzz-corpus
+          key: ooa-fuzz-corpus-${{ github.run_id }}

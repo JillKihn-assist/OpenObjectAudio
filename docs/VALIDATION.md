@@ -117,6 +117,12 @@ reset后同一流须与新建session结果一致，同时验证全部解码选�
 
 内存安全测试覆盖有界输入与真实长度字段，使用ASan/UBSan。性能报告同时列出离线吞吐、每AU分位耗时、峰值内存、队列上限和取消响应；平均吞吐与实时回调资格分别验收。
 
+## 解析 fuzz
+
+[`tests/fuzz`](../tests/fuzz/README.md)为每个处理不可信字节的解析入口建立一个独立目标：E-AC-3 AU 组帧（严格读取与增量组帧逐帧对照）、EMDF 容器链、OAMD、JOC（解码后接重构）、IAMF OBU 与描述符、MP4 中的 IAMF、BW64/RF64 容器，以及 ADM 元数据与 CHNA 的绑定。目标除捕获内存错误外，还检查解析合同：失败不消费输入、返回的区间落在给定位范围内、成功结果满足各自的结构上限、前缀与完整输入的结论一致、读取请求不越过文件末尾。ADM 两个目标只接受 `AdmReaderError` 作为拒绝。
+
+每个测试构建都以重放入口编译这些目标，CTest 用 `ooa.fuzz.seeds` 从仓库自带样本和测试夹具生成种子，再把种子与 `tests/fuzz/regressions/` 中保存的最小复现各运行一次，因而现有各平台工作流和 sanitizer 构建都会重放它们。覆盖引导的运行使用 Clang、libFuzzer 与 ASan/UBSan，由[手动触发的工作流](../.github/workflows/fuzz.yml)在 GitHub 托管的一次性 runner 上按每个目标的限定时间执行；语料保存在 Actions 缓存中，崩溃输入经最小化后以 base64 写入日志，修复时连同修复一起加入回归目录。
+
 ## 持续流与安装平台记录
 
 [`ooa.stream_lifetime`](../tests/STREAM_LIFETIME.md)以自写 48 kHz、cfg0、双顶后床素材验证连续 JOC 序号回绕、四种真实输出布局、完整排空后的 decoder/renderer reset，以及会话销毁后仍由宿主持有的帧。默认 CTest 每周期 32 个 AU；显式参数可扩展同一流程。[`ooa.adm_lifetime`](../tests/STREAM_LIFETIME.md#admbw64)以内存中生成的 BW64 验证 ADM 读取器与场景渲染器的反复 seek、读取失败后的恢复、节目切换和持有帧；[`ooa.iamf_lifetime`](../tests/STREAM_LIFETIME.md#iamf)以生成的 LPCM 码流验证 IAMF 读取器与 OAR 渲染器的 reset、损坏 OBU 后的恢复、呈现切换和持有帧。两项均逐样本对照重读结果，显式参数可扩展为长测。
