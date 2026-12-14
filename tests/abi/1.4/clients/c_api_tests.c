@@ -795,7 +795,7 @@ static void test_motion(void) {
                 outputs[i] = storage[i];
             b.channel_count = 12;
             b.planes = outputs;
-            /* ABI 1.5: OAMD scenes render on 7.1.4; ABI 1.4 returned OOA_UNSUPPORTED here. */
+            /* ABI 1.5: scene objects render on 7.1.4; ABI 1.4 returned OOA_UNSUPPORTED here. */
             CHECK(api.renderer_process(r, f, &b, &result) == OOA_OK && result.output_frames == 4);
             api.renderer_destroy(r);
         }

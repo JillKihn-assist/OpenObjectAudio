@@ -229,9 +229,8 @@ std::vector<std::vector<float>> impulse_response(IamfElementInfo info, std::uint
     const bool object = info.type == IamfElementType::object_based;
     if (object) info.position_parameter_id = 40;
     OarRendererConfig config{OarTarget::binaural, rate, block};
-    config.binaural_filters = std::move(filters);
     OarDiagnostic d;
-    const auto renderer = OarRenderer::create(config, std::span(&info, 1), d);
+    const auto renderer = OarRenderer::create(config, std::span(&info, 1), d, filters);
     CHECK(renderer);
     IamfFrame f;
     f.info = {0, rate, 0, block, {}};
@@ -327,9 +326,8 @@ void selection() {
     info.position_parameter_id = 40;
     for (const auto& [target, name] : {std::pair{OarTarget::binaural, "unknown"}, {OarTarget::stereo, "oar-direct"}}) {
         OarRendererConfig config{target, rate, block};
-        config.binaural_filters = name;
         OarDiagnostic d;
-        CHECK(!OarRenderer::create(config, std::span(&info, 1), d) && d.status == OarStatus::invalid_argument);
+        CHECK(!OarRenderer::create(config, std::span(&info, 1), d, name) && d.status == OarStatus::invalid_argument);
     }
 }
 

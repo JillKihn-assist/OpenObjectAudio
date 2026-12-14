@@ -422,7 +422,10 @@ class OarRenderer:
         config.target = TARGETS[target]
         config.position_unit_samples = unsigned("position_unit_samples", position_unit_samples, 32)
         if binaural_filters is not None:
-            config.binaural_filters = binaural_filters.encode()
+            from .render import filter_set
+            if target != "binaural":
+                raise ValueError("binaural_filters needs target binaural")
+            config.binaural_filters = filter_set(library.binaural_filters(), binaural_filters).name.encode()
         d = sized(DiagnosticStruct)
         status = _call(library, "oar_create", C.addressof(config), frame.handle(), C.byref(self._handle),
                        C.addressof(d))
@@ -472,7 +475,7 @@ class OarRenderer:
         """Adds the listener's head pose at a sample of the frames' clock to a renderer for
         binaural, as ooa.render.Renderer.add_head_pose. Head-locked elements and those
         rendered as stereo turn with the head."""
-        add_head_pose(self.library, self._live(), sample, pose)
+        add_head_pose(self, sample, pose)
 
     def process(self, frame: IamfFrame) -> RenderedBlock:
         capacity, handle = frame.info().sample_count, frame.handle()

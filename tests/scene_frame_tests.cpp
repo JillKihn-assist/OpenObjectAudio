@@ -347,6 +347,10 @@ void invalid_inputs() {
 // HOA components keep their signals, orders, degrees and normalisation; the
 // ACN helper gives the order and degree of a channel number.
 void hoa() {
+    const auto high = hoa_acn_component(vocal, 1u << 31);
+    const auto last = hoa_acn_component(vocal, UINT32_MAX);
+    check(high.order == 46340 && high.degree == 41708, "ACN above signed range");
+    check(last.order == 65535 && last.degree == 65535, "last ACN");
     check(hoa_acn_component(vocal, 0).order == 0 && hoa_acn_component(vocal, 0).degree == 0, "ACN 0 is W");
     check(hoa_acn_component(vocal, 1).order == 1 && hoa_acn_component(vocal, 1).degree == -1, "ACN 1 is Y");
     check(hoa_acn_component(vocal, 3).order == 1 && hoa_acn_component(vocal, 3).degree == 1, "ACN 3 is X");
