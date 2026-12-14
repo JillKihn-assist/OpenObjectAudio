@@ -183,6 +183,19 @@ if(BUILD_TESTING)
     target_compile_features(ooa_c_api_metadata_tests PRIVATE cxx_std_20)
     target_link_libraries(ooa_c_api_metadata_tests PRIVATE ooa_shared)
     add_test(NAME ooa.c_api_metadata COMMAND ooa_c_api_metadata_tests)
+    # Profile exclusions through ooa.h. Library-internal enums (src/backends and
+    # the C++ headers) only name the detail values that have no public names.
+    add_executable(ooa_c_api_exclusion_tests tests/c_api_exclusion_tests.cpp)
+    target_compile_features(ooa_c_api_exclusion_tests PRIVATE cxx_std_20)
+    target_include_directories(ooa_c_api_exclusion_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/backends")
+    target_link_libraries(ooa_c_api_exclusion_tests PRIVATE ooa_shared)
+    set_target_properties(ooa_c_api_exclusion_tests PROPERTIES CXX_EXTENSIONS OFF)
+    # base needs E-AC-3 decoding, oamd complete scenes (JOC); without them each skips.
+    foreach(part IN ITEMS base oamd)
+        add_test(NAME ooa.c_api_exclusions_${part} COMMAND ooa_c_api_exclusion_tests ${part}
+            "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
+        set_tests_properties(ooa.c_api_exclusions_${part} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
     if(TARGET ooa_decoder_session AND TARGET ooa_oamd_renderer AND OOA_ETSI_TABLES_DIR)
         add_executable(ooa_stream_lifetime_tests tests/stream_lifetime_tests.cpp)
         target_compile_features(ooa_stream_lifetime_tests PRIVATE cxx_std_20)
@@ -276,7 +289,7 @@ if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
             ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
-            ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
+            ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_c_api_exclusion_tests ooa_iamf_c_api_tests
             ooa_stream_lifetime_tests ooa_cli ooa_cli_fixture)
         if(TARGET ${ooa_consumer})
             target_compile_options(${ooa_consumer} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
