@@ -17,9 +17,35 @@ build/ooa_truehd_probe --oamd program.bin objects.thd
 build/ooa_truehd_probe --oamd program.bin --anchor-au 1 --sample-offset 7 objects.thd
 ```
 
+## 文件工具与容器
+
+带文件 I/O 的 [FFmpeg 前缀](../../third_party/ffmpeg/README.md)启用本地容器输入。FFmpeg 负责解封装，PCM 和对象信号由 OOA 还原。安装的 `ooa` 通过 [C ABI 1.7](../HOST_API.md#truehd-的-c-接口) 读取同一音轨。解码可用 `read` 或 `full` SDK，渲染需要相应后端。
+
+```sh
+ooa tracks movie.mkv
+ooa programmes movie.mkv --stream 1
+ooa inspect movie.mkv --stream 1 --output stream.jsonl
+ooa decode movie.mkv --stream 1 --base --output compatible.wav
+ooa decode movie.mkv --stream 1 --scene --output columns.wav
+ooa render movie.mkv --stream 1 --target 7.1.4 --output room.wav
+ooa render movie.mp4 --target binaural --binaural-filters oar-direct --output ears.wav
+```
+
+`--stream` 是容器中从零起算的全局流索引。有多个可选音轨时用 `tracks` 查看后指定。裸流只有流 0。`programmes` 列出首个 major sync 的呈现和物理子流掩码。`inspect` 按 AU 报告裸流字节坐标、展开的重启时钟和有效帧数，优先检查第四呈现。`decode --base` 读取呈现 2（允许复制低阶兼容音频），`decode --scene` 输出呈现 3 的槽位信号。`render` 要求带对象控制的第四呈现。WAVE 采用浮点 PCM，列顺序沿用 OOA，配套的 `.jsonl` 记录所选轨号、列身份、延迟和渲染设置。WAVE 掩码无法表达该列序时使用零掩码。
+
+三个独立工具也接受 MKV 和 MP4。检查器的字节位置和标称样本数针对完整编码音轨。解码和渲染工具的 `--start-sample`、`--frames` 针对容器裁剪后的连续有效帧。每个包需含完整 AU。解码器处理所有 AU，包括编辑范围以外的音频，保留预测器、对象控制和双耳滤波历史。导出端先补偿处理延迟，再取编码器有效范围与容器区间的交集，最后按用户范围截取。
+
+| 封装 | 验证范围 |
+| --- | --- |
+| MKV | `A_TRUEHD`，支持单包多 AU，以及 Xiph、固定长度和 EBML lacing。每个 Block 的正负 `DiscardPadding` 按整个块分配一次。`CodecDelay` 与块首裁剪重叠时取交集。检查有时间戳的块首相对编码时钟的偏差，允许一个刻度的量化误差。 |
+| MP4 | `mlpa`，按轨道 ID 关联样本。支持无编辑或一个正时长、非负起点、速率 1× 的 v0/v1 媒体编辑。媒体起点使用轨道时基，段时长使用电影时基。按半开区间的两个绝对端点确定采样边界。 |
+| 本地分片 MP4 | 48 kHz 媒体时钟的单轨完整文件。初始化段后连续排列 `moof/mdat`，每片一个 `traf/trun`，每个样本一个 40 帧 AU。片号从 1 开始，`tfdt` 从 0 连续递增。尾部需要完整 `mfra/mfro` 及每片一项的 v1 `tfra`，三种序号各一字节且均为 1。支持省略编辑表或零起点、零时长、1× 占位项。 |
+
+当前文件路径要求连续的编码时间线。复合编辑、多轨分片、中插 `sidx`、无尾索引的片段及在线流仍在验证范围外。分片索引检查文件内的一致性，确认原节目完整性还需外部长度或散列。
+
 ## 第四呈现渲染
 
-按[构建说明](../../README.md)准备 libear 和可选的 [ISF 矩阵](isf.md)。扬声器渲染独立于 FFmpeg、KISS FFT 和 JOC。输入为从字节 0 开始的连续 48 kHz FBA 裸流。示例导出整段 7.1.4 和从第 2 秒起的一秒 5.1。
+按[构建说明](../../README.md)准备 libear 和可选的 [ISF 矩阵](isf.md)。扬声器渲染独立于 FFmpeg、KISS FFT 和 JOC。裸流输入从字节 0 的 48 kHz FBA major sync 开始。示例导出整段 7.1.4 和从第 2 秒起的一秒 5.1。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
@@ -59,7 +85,9 @@ build/ooa_truehd_render --target binaural --filters oar-direct objects.thd headp
 
 ### 事件与状态
 
-每个载荷使用唯一的默认对象元素和同载荷的控制参数。首版要求显式外层偏移、稳定槽位、严格递增的事件起点。外层持续时间、对象备选元素、多个候选对象元素和起点冲突会返回错误。扩展区须与 Evolution 声明相符。内层长度之后至奇偶校验字节之前仅接受零填充。
+每个载荷使用唯一的默认对象元素和同载荷的控制参数。默认要求显式外层偏移、稳定槽位、严格递增的事件起点。外层持续时间、对象备选元素、多个候选对象元素和起点冲突会返回错误。扩展区须与 Evolution 声明相符。内层长度之后至奇偶校验字节之前仅接受零填充。
+
+已知编码器将零外偏写成字段缺省时，可显式传 `--assume-au-offset`，对应 C 配置 `assume_au_offset=1` 和 C++ `TruehdRenderer::create(config, true)`。该约定以承载 AU 首样本为外层锚点，保留内层偏移和块因子。显式 `frame_aligned=false` 的无偏移载荷仍拒绝。原始输出和检查器始终保留缺省状态。此选择已用下文独立编码器验证，其他编码器需要各自核对。
 
 1. 按 `AU.output_sample + Evolution.sample_offset + update.start_sample` 定位事件。`update.start_sample` 已包含内层偏移和块因子。外层相加采用下文的实现对照规则。进入播放队列的只有未来的增益矩阵，两个偏移相加最多提前 4094 个采样。
 2. 首事件前保持静音。零时长立即切换。时长 D 的事件在起点推进首个 `1/(D+1)` 步，在起点加 D 处到达端点。新事件从上一采样实际应用的增益继续。无新载荷的重启点保留渐变、待生效更新和对象历史。
@@ -98,15 +126,16 @@ build/ooa_truehd_render --target binaural --filters oar-direct objects.thd headp
 
 `fourth_slots` 的每个元素对应一列输出整数，`speakers` 留空。文件工具按此顺序输出并打印列名。动态专用节目的可选 LFE 排在最前。混合节目先输出床，再输出按环与序号排列的 ISF，最后输出动态信号。列名代表编码后的信号身份，`Obj1` 表示本节目的第一个动态信号。上游空间聚类可能已合并制作工程中的对象。扬声器输出由第四呈现渲染器计算。
 
-`0x31EC` 首块可更新矩阵。所有行先给出目标列、精度、移位、旁路位数、噪声字段和源列掩码，然后按行读取系数。掩码最低位对应源列 0。每行最多 3 个旁路位，噪声字段须为零。插值使用同一 AU 的采样序号，跨块连续。设 `a` 为基准行与当前信号的点积，`d` 为增量行点积，均已应用系数精度及移位。第 `i` 帧在量化和加旁路位之前的值为 `floor(a + floor(d) × 819 × i / 32768)`。下一 AU 的基准系数按完整增量推进。增量非零位宽时，分数位数减去系数移位再加增量精度至多 15。AU 内第二块重设矩阵、超出已验证精度或系数范围会返回错误。
+`0x31EC` 首块可更新矩阵。所有行先给出目标列、精度、移位、旁路位数、噪声字段和源列掩码，然后按行读取系数。掩码最低位对应源列 0。每行最多 3 个旁路位和一个 4 位噪声量级。插值使用同一 AU 的采样序号，跨块连续。设 `a` 为基准行与当前信号的点积，`d` 为增量行点积，均已应用系数精度及移位。第 `i` 帧、噪声值为 `n` 时，在量化和加旁路位之前的值为 `floor(a + floor(d) × 819 × i / 32768 + n)`。下一 AU 的基准系数按完整增量推进。增量非零位宽时，分数位数减去系数移位再加增量精度至多 18。AU 内第二块重设矩阵、超出已验证精度或系数范围会返回错误。
 
 ### 块解码与校验
 
 - [原生块解码器](../../src/truehd_decoder.cpp)按重启字区分语法。`0x31EA` 每个子流段 1–4 块，`0x31EB` 与 `0x31EC` 为 1–2 块，每块至少 8 帧，合计 40 帧。按存在掩码更新块长、矩阵、移位、量化和各路编码参数。重启点清空预测历史，普通块继承未更新的参数。
-- [残差](../../src/truehd_residual.hpp)采用定长或三套 Huffman 前缀码。FIR 最多 8 阶，系数宽度加缩放位数最多 16 位。预测值按量化步长向下取整后加残差，历史保存矩阵处理前的样本。
-- 所需子流按源列连续拼接。低阶矩阵的系数和旁路位照常消耗，只有最高参与子流的矩阵作用于输出。每行先累加再量化，随后加旁路位，依次原位运算。兼容呈现每块最多 8 行，分数精度至多 14 位。第四呈现最多 16 行。输出左移 0–7 位。对选中矩阵，`0x31EA` 的两路噪声系数须为零或缺省，`0x31EB` 每行的 4 位噪声字段须为零。
+- [残差](../../src/truehd_residual.hpp)采用定长或三套 Huffman 前缀码。FIR 最多 8 阶、IIR 最多 4 阶，总阶数至多 8，联合启用时共用预测移位。系数宽度加缩放位数最多 16 位。支持显式 IIR 初态。两个点积相加并移位得到预测值，按量化步长向下取整后加残差。FIR 保存矩阵处理前的样本，IIR 保存该样本与量化前预测值的差。
+- 所需子流按源列连续拼接。低阶矩阵的系数和旁路位照常消耗，只有最高参与子流的矩阵作用于输出。每行先累加再量化，随后加旁路位，依次原位运算。兼容呈现每块最多 8 行，分数精度至多 14 位。第四呈现最多 16 行。输出左移 0–7 位。`0x31EA` 追加两列噪声输入，`0x31EB` 和 `0x31EC` 使用各行噪声量级。
+- [矩阵噪声](../../src/truehd_dither.hpp)由重启头的 23 位种子推进。按多项式 x²³ + x⁵ + 1，每次取高 16 位并前进 16 步。`0x31EA` 每帧将高、低两个有符号字节乘以 2 的 `dither_shift` 次方。`0x31EB/EC` 每 AU 用 32 对字节查表生成 64 项。自末行起从 1 计数为 r，AU 内采样从 0 计数为 i，索引为 `(r + (2r+1) × i) mod 64`。量级 0 关闭噪声，其他量级将表值乘以 `2^(scale−7)`。
 - `lossless_check` 按移位后的矩阵列累计，随后按 `ch_assign` 重排。进入下一个重启点时核对上个区间的 PCM 校验字节。单独起读时跳过首个前驱校验，末段没有后继重启头。仅在完整块结束并对齐后识别终止字段，所选各子流须声明相同的流尾裁剪量。需要整文件成功的调用方应等待 `finish`。
-- 当前要求预测还原、矩阵更新和最终移位的结果均落在有符号 24 位内。其他采样率、IIR、显式滤波器初态、额外块保护、所选矩阵的非零噪声和负输出移位返回错误。
+- 当前要求预测还原、矩阵更新和最终移位的结果均落在有符号 24 位内。其他采样率、显式 FIR 初态、额外块保护和负输出移位返回错误。
 
 [Dolby 高层码流说明](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=18)给出块边界、重启头和终止字段。`block_header()` 与 `block_data()` 的内部规则依据自写码流、已知整数信号及外部编解码器的黑箱对照验证，证据范围限于已测编码工具组合。
 
@@ -114,7 +143,7 @@ build/ooa_truehd_render --target binaural --filters oar-direct objects.thd headp
 
 `ooa_truehd_probe --embedded-oamd` 以单一稳定节目为单位检查全部 AU，要求至少一个匹配的 OAMD。第四呈现的 PCM 解码也使用同一[读取路径](../../src/truehd_probe.cpp)，允许仅含音频的段。需要保留元数据时读取 C++ 结果的 `oamd` 字段，包含本 AU 新增的原始载荷字节、解析后的元素、外层配置和保护码。没有新载荷时该字段为空。调用方可在下一次 `push`、`reset` 或销毁解码器后继续读取之前的结果。
 
-- 以 major sync 标志 `0x1000` 和已校验的 EXTRA_DATA 为入口。按扩展区内的 12 位字节数限定 Evolution v0，复用 EMDF 载荷语法，读取 ID 11。该标志在 2018 年高层说明中属于保留位，具体用法来自独立实现对照。普通 EMDF 的同步字和保护要求保持不变。
+- 以 major sync 标志 `0x1000` 和已校验的 EXTRA_DATA 为入口。按扩展区内的 12 位字节数限定 Evolution v0，复用 EMDF 载荷语法，读取 ID 11。该标志在 2018 年高层说明中属于保留位，具体用法来自独立实现对照。普通 EMDF 的同步字和保护要求保持不变。Evolution 接受字节对齐的零填充。若声明长度为奇数字节，允许计入奇偶校验前的整字对齐填充，至多 15 个零位。外偏限单组 11 位，续位为 1 时拒绝。
 - 每 AU 接受一个可唯一识别的 OAMD。检查床实例和扬声器、ISF 格式与环内序号、动态对象序号。重复 ID、截断、未知列顺序或槽位不符会失败。选择兼容呈现时对第四呈现的载荷内容保持独立。
 - `embedded_oamd` 记录 AU、样本位置、载荷大小、密钥编号及保护码。保护字段的存在与认证结果分别报告，当前 `protection_verified` 为假。分组、去重和密钥验证仍待实现。
 - 有显式外层偏移且默认对象元素唯一时输出 `embedded_oamd_update`，起点按本 AU 输出时钟、外层偏移、OAMD 偏移和块因子计算。偏移缺失时报告 `null` 并保留载荷。检查器按标称帧数在 EOF 核对更新范围，消费流式记录时须确认最终 `summary` 和退出状态。完整的渐变历史与实际流尾裁剪需在场景层处理。
@@ -140,6 +169,17 @@ build/ooa_truehd_render --target binaural --filters oar-direct objects.thd headp
 覆盖范围包括 major sync CRC、目录校验半字节、重启同步字与 CRC、带保护的子流奇偶校验与 CRC、非填充 EXTRA_DATA 长度与奇偶校验。检查器保留扩展区与压缩块的原始字节。`nominal_samples` 包括流尾填充，实际导出以解码器处理终止字段后的帧数为准。
 
 ## 可重复验证
+
+[独立编码器对照](../../tests/truehd_harlettizer.py)使用 [harlettizer 的固定版本](https://github.com/harletty/harlettizer/tree/b623e525b3c46d26386f00531bae0a17b3a6e842)在独立测试进程中编码自写 PCM。测试读取已有的本地源码，使用 Rust 2024 工具链，OOA 与 SDK 均不链接该编码器。测试包含阶跃、分列正弦、错位冲激和确定性噪声，交叉 9、12、14、16 列与三种外层偏移。48 条码流各 8,017 帧，共核对 4,906,404 个源整数和 2,308,896 个 5.1 输出样本。可选 `--remux` 用 FFmpeg 分别封装 MKV 与 MP4，经独立工具检查源整数，再对照主 CLI 的 WAVE 负载。该组验证实际压缩码流互操作，商业发行音轨和独立商业渲染器仍待核对。
+
+```sh
+python3 -B tests/truehd_harlettizer.py build /path/to/harlettizer --remux
+python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
+```
+
+[噪声向量](../../tests/truehd_dither.py)按独立的多项式长除法核对种子推进。增加 `--reference PATH --measure` 可用外部解码器重测全部 256 个量级表项。参考程序接收裸流路径和呈现编号，在标准输出写入交织 s24le。用单行静音矩阵、量级 7 和种子 `i × 128`，首帧目标列给出第 i 项。0x31EB 在同一 AU 内改变行数时，OOA 和 truehd 0.9.0 按块应用，FFmpeg 9.1 对照显示末块配置作用于整个 AU。此组合仍需外部参考确认。
+
+[容器测试](../../tests/truehd_containers.py)和[分片测试](../../tests/truehd_fragmented.py)覆盖轨道选择、时基量化、跨块裁剪、短编辑、断片与损坏尾部。[主 CLI 测试](../../tests/truehd_cli.py)经 C 函数表导出 WAVE 和 JSONL，校验双耳时钟和失败时原文件的保留。
 
 [对象渲染](../../tests/truehd_render.py)逐个激励八种布局的扬声器，核对重排、跨载荷 divergence、渐变中断、流尾和截取范围。[时钟测试](../../tests/truehd_render_clock.py)的 5,184 个 AU 跨过四次回绕和 168 处 major sync，按独立公式核对 207,360 帧 5.1 PCM。[工作线程测试](../../tests/truehd_renderer_tests.cpp)从不完整 AU、待激活和渐变中点恢复，并在重置或销毁原实例后核对时间和全部输出样本。
 

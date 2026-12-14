@@ -1,6 +1,6 @@
 # OpenObjectAudio 支持范围
 
-库版本 0.2.0，C ABI 1.6，开发预览。范围按输入解码、对象绑定、渲染算法与构建能力分别说明；首个稳定版依照[路线图 M6](ROADMAP.md)验收，候选范围与逐项证据见[首个稳定 profile](PROFILE.md)。
+库版本 0.2.0，C ABI 1.7，开发预览。范围按输入解码、对象绑定、渲染算法与构建能力分别说明；首个稳定版依照[路线图 M6](ROADMAP.md)验收，候选范围与逐项证据见[首个稳定 profile](PROFILE.md)。
 
 ## 载体与节目
 
@@ -11,10 +11,11 @@
 | JOC 重构 | 配置 0/1/2 未移相路径；配置 3/4 的具名 48 kHz 相位模型；每组 1536 样本、最多 16 条重构行 | 移相路径的其他采样率、缺少矩阵行或基础声道身份不匹配各有诊断 |
 | 对象属性 | OAMD v0；床、ISF 与动态对象槽位，位置、增益、尺寸、区域、屏幕、snap、divergence、trim 及来源 | 未知必需属性、保留语义与前驱歧义按实际消费阶段诊断 |
 | 原生绑定 | 同一来源与容器内的唯一 JOC/OAMD 配对；默认数据集、信号身份、精确样本时间、唯一 LFE 旁路 | 基础声道含 LFE2 时，重构输入检查返回 `OOA_UNSUPPORTED`。基础布局合格且槽位顺序明确时，OAMD 声明 LFE2 或多个 LFE 在绑定阶段返回 `OOA_BINDING_UNRESOLVED`。详见[排除项与诊断](PROFILE.md#排除项与诊断) |
-| [TrueHD 兼容呈现](formats/truehd.md) | 构建目录的 `ooa_truehd_decode` 从 major sync 读取 48 kHz 连续 FBA。0x31EA 和 0x31EB 支持单声道、立体声、5.1(side)、7.1、顶前或顶侧 5.1.2 的限定组合。按呈现掩码选择参与解码的物理子流，输出交织 s24le | 已验证自写三子流与组合编码样本。四子流文件须显式选择呈现。所选矩阵的非零噪声、IIR、容器和宿主解码接口待实现 |
-| [TrueHD 第四呈现](formats/truehd.md) | 实验性 `--presentation 3` 在 48 kHz 下还原 0x31EC 源信号，最多 16 列，支持四种子流组合、稀疏矩阵、限定插值与列重排 | 已用自写和组合编码向量核对。输出为渲染前信号。非零噪声、AU 内第二次矩阵配置、商业节目兼容仍待验证 |
-| [TrueHD 声明与时间](formats/truehd.md) | `--embedded-oamd` 读取标记的 Evolution v0 载荷，按床、ISF 和动态对象核对列身份。显式偏移和唯一默认对象元素可得到更新起点、渐变终点及活动列。保留独立外部载荷对照 | 单一稳定节目，每 AU 最多一个 OAMD。保护字段未经认证。缺省偏移、分组与重复载荷的完整语义仍待验证 |
-| [TrueHD 对象渲染](formats/truehd.md#第四呈现渲染) | 实验性 C++ 工作线程与 `ooa_truehd_render`，48 kHz、显式偏移、单一默认对象元素。八种扬声器布局，支持床、动态对象、独立低频列、ISF、跨 AU 渐变、流尾裁剪和状态复制。离线工具可经 7.1.4 输出双耳 PCM | 需 libear，ISF 另需固定表，双耳选项需 OAR 和 IAMF 后端。9.1.6 的 ISF 限显式 ID 4 近似。自写与组合编码码流已测。容器、C ABI、显式外层持续时间与商业渲染参考待补充 |
+| [TrueHD 兼容呈现](formats/truehd.md) | 构建目录的 `ooa_truehd_decode` 从 major sync 读取 48 kHz 连续 FBA。0x31EA 和 0x31EB 支持单声道、立体声、5.1(side)、7.1、顶前或顶侧 5.1.2 的限定组合。按呈现掩码选择参与解码的物理子流，输出交织 s24le | 已验证自写三子流与组合编码样本。四子流文件须显式选择呈现。C ABI 1.7 支持分块读取、FIR/IIR 联合预测与矩阵噪声。显式 FIR 初态和负输出移位仍待支持 |
+| [TrueHD 第四呈现](formats/truehd.md) | 实验性 `--presentation 3` 在 48 kHz 下还原 0x31EC 源信号，最多 16 列，支持四种子流组合、稀疏矩阵、限定插值与列重排 | 已用自写和组合编码向量核对。输出为渲染前信号。已覆盖矩阵噪声与净精度至 18 位的插值。AU 内第二次矩阵配置与商业节目兼容仍待验证 |
+| [TrueHD 声明与时间](formats/truehd.md) | `--embedded-oamd` 读取标记的 Evolution v0 载荷，按床、ISF 和动态对象核对列身份。显式偏移和唯一默认对象元素可得到更新起点、渐变终点及活动列。保留独立外部载荷对照 | 单一稳定节目，每 AU 最多一个 OAMD。保护字段未经认证。默认渲染要求显式偏移，可对已知编码器选择缺省取零。分组与重复载荷的完整语义仍待验证 |
+| [TrueHD 对象渲染](formats/truehd.md#第四呈现渲染) | C ABI 1.7、实验性 C++ 工作线程与文件工具，48 kHz、单一默认对象元素。八种扬声器布局，支持床、动态对象、独立低频列、ISF、跨 AU 渐变、流尾裁剪和状态复制。离线工具可经 7.1.4 输出双耳 PCM | 需 libear，ISF 另需固定表，双耳选项需 OAR 和 IAMF 后端。9.1.6 的 ISF 限显式 ID 4 近似。自写与组合编码码流已测。显式外层持续时间与商业渲染参考待补充 |
+| [TrueHD 文件](formats/truehd.md#文件工具与容器) | `ooa` 和独立工具可读取裸流、MKV 的 A_TRUEHD、MP4 的 mlpa 和带尾索引的单轨连续分片。CLI 处理选轨、lacing、CodecDelay、DiscardPadding 与单段编辑 | 容器需要带文件 I/O 的 FFmpeg。复合编辑、跨包拆分 AU 和在线分片超出范围 |
 | 文件工具 | AC-3/E-AC-3 裸流及已启用的 MOV/MP4、Matroska、WAVE 解复用；`tracks` 列出容器流，`programmes` 列出所选音轨首个完整 AU 中的独立节目及其 dependent 数，`--stream` 选择实际索引，`--programme 0…7` 选择轨内节目 | 文件 CLI 依赖带文件 I/O 的构建；单候选自动选择，多候选需显式选择。Matroska 支持三种 lacing 的块级首尾裁剪及 CodecDelay 交集，见[验证记录](VALIDATION.md#matroska-block-级裁剪)。编码类型与完整对象渲染资格分别检查 |
 
 完整 AU 的帧边界与分组结构统一验证。未选节目跳过音频解码和元数据处理，其合法 dependent 数量与编码配置变化保持在所选解码状态之外。节目选择入口和时间语义见[宿主接口](HOST_API.md#状态推进)。多 dependent 的基础 PCM 支持适用于一般元素流；CMAF 对象 profile 保持其 I0 与可选 D0 的载体约束，JOC 及原生渲染仍按各自的输入条件验收。
@@ -65,7 +66,7 @@ JOC 的 [48 kHz 双耳输出](HOST_API.md#原生双耳输出)由原生 7.1.4 渲
 | 默认无后端构建 | 合成帧创建、持有及查询可用；未编入的解码与渲染入口返回 `OOA_UNSUPPORTED` |
 | 仅读取构建 | `tools/build_sdk.py build --config read`：E-AC-3/JOC 解码与 ADM/BW64 读取，不含任何渲染器；场景与原生渲染、IAMF/OAR 入口返回 `OOA_UNSUPPORTED`，能力查询只报告 `decode`、`joc`、`adm_read`。`--config adm-read` 只含 ADM/BW64 读取（libadm、libbw64，不含 FFmpeg 与 KissFFT），只报告 `adm_read` |
 | 完整构建 | 使用固定的解码、渲染、ADM、IAMF/OAR 和 CLI 依赖，具体组件见 [SDK 构建入口](SDK_BUILD.md) |
-| C ABI | C11 头文件、版本化函数表、旧结构前缀及不可变帧。ABI 1.2 新增 `access_unit_probe`，ABI 1.3 追加 IAMF/OAR，ABI 1.4 追加 ADM 读取及视图，ABI 1.5 追加 IAMF 描述符目录与 MP4 中 IAMF 轨的样本表。ABI 1.6 增加原生双耳与扬声器渲染计划。按 ABI 1.1 至 1.5 头文件编译的宿主沿用原表前缀；ABI 1.4 发布时的 C 宿主保存在 [`tests/abi/1.4/clients`](../tests/abi/1.4/clients/README.md)，源码与已编译二进制都在当前库上验证；当前为预发布兼容验证阶段 |
+| C ABI | C11 头文件、版本化函数表、旧结构前缀及不可变帧。ABI 1.2 新增 `access_unit_probe`，ABI 1.3 追加 IAMF/OAR，ABI 1.4 追加 ADM 读取及视图，ABI 1.5 追加 IAMF 描述符目录与 MP4 中 IAMF 轨的样本表。ABI 1.6 增加原生双耳与扬声器渲染计划，ABI 1.7 增加 TrueHD 读取器。按 ABI 1.1 至 1.6 头文件编译的宿主沿用原表前缀；ABI 1.4 发布时的 C 宿主保存在 [`tests/abi/1.4/clients`](../tests/abi/1.4/clients/README.md)，源码与已编译二进制都在当前库上验证；当前为预发布兼容验证阶段 |
 | Python 封装 | 安装在 `share/OpenObjectAudio/python` 的 ctypes 封装，提供 E-AC-3 基础与完整场景解码、ADM/BW64 读取（节目、TrackUID 与 CHNA 等元数据、场景帧、seek）、IAMF 解码（描述符目录、presentation 选择、原生参数）、场景检查（对象、床、运动与 OAMD 来源），以及通用场景（扬声器与双耳）、原生 OAMD 与 OAR 扬声器／双耳渲染、reset 与排空；数据缺省复制为 Python 对象，渲染所需的库内帧以显式持有的引用交付，并报告所加载库的 ABI、版本、全部能力（含 ADM、IAMF、OAR）与原生渲染算法；播放与设备输出不在范围内，见 [PYTHON.md](PYTHON.md) |
 | 构建与校验工具 | [`tools/build_sdk.py`](SDK_BUILD.md) 从本地固定材料构建默认核心、仅读取、仅 ADM 读取或完整 SDK 并验证安装；[`tools/verify_audio.py`](VERIFY_AUDIO.md) 按清单比较 CLI 输出与参考 |
 | 线程 | 解码会话、读取器与 renderer 在宿主工作线程串行调用；`OOA_CAP_REALTIME` 为 false。回调消费准备好的 PCM 或执行 `OOA_CAP_OAMD_PREPARE` 的[扬声器计划](HOST_API.md#工作线程准备与回调执行) |

@@ -38,6 +38,9 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.4 | `adm_read` |
 | 1.5 | `scene_binaural` |
 | 1.6 | `oamd_binaural`、`oamd_prepare` |
+| 1.7 | `truehd_decode`、`truehd_render`、`truehd_isf`、`truehd_binaural` |
+
+`truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
 `library.capability_report()` 另给出 ABI、缺省原生渲染算法和逐个查询所得的原生算法名称与 ID，字段与 `ooa capabilities` 对应。`oamd_prepare` 仅表示 C 接口可分步准备和执行 OAMD 扬声器渲染。Python 的 `Renderer.process()` 在调用线程完成整帧渲染和 PCM 复制，适合离线处理。全局 `realtime` 仍为 `False`。
 

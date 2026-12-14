@@ -1,12 +1,12 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.6。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.7。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
 `ooa_shared` 构建共享库 `libooa`，唯一公开入口为 `ooa_get_api`。C11 宿主使用 `ooa/ooa.h`，通过函数表管理读取器、解码会话、帧和 renderer。核心的静态 C++ 模块仍用于库内开发。
 
-默认构建可创建、持有和检查合成场景帧。解码会话需要固定 FFmpeg 与 KISS FFT；完整 JOC 场景需要经校验的 ETSI 码表与 QMF 窗。renderer 需要固定 libear，ISF 另外需要标准矩阵。各项来源与构建步骤见 [README](../README.md) 的依赖链接。
+默认构建可创建、持有和检查合成场景帧，也支持 TrueHD 原生解码。E-AC-3 解码会话需要固定 FFmpeg 与 KISS FFT；完整 JOC 场景需要经校验的 ETSI 码表与 QMF 窗。renderer 需要固定 libear，ISF 另外需要标准矩阵。各项来源与构建步骤见 [README](../README.md) 的依赖链接。
 
 文件 CLI 复用同一 C 函数表。其 FFmpeg 前缀通过 `tools/build_ffmpeg_backend.py --with-file-io` 构建，仅启用本地文件协议；Boost.Program_options 与 Boost.JSON 通过 `tools/build_cli_boost.py` 从固定 1.92.0 本地源码包构建。
 
@@ -26,6 +26,23 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 安装提供共享库、C 头文件、CMake 包及启用时的 `ooa` 命令。安装目录相对于前缀时，可整体迁移安装目录。宿主以 `find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)` 查找，再链接 `OOA::ooa`。发布打包还需收集对应构建的依赖许可、notice 与源码材料。各版本的构建、安装迁移与平台结果见[验证记录](VALIDATION.md)。
 
 安装后可通过[独立 SDK 消费测试](../tests/installed/README.md)验证导出的 CMake 包、C11 接口、ctypes 加载及已启用的解码/渲染行为。测试工程直接链接指定安装前缀，也适用于无后端的最小构建。[`tools/build_sdk.py`](SDK_BUILD.md) 把依赖构建、库构建、测试、安装和迁移后的消费测试串成一条可重跑的流程。安装目录另含 [Python 基础解码封装](PYTHON.md)，CMake 包以 `OpenObjectAudio_PYTHON_DIR` 给出其位置。
+
+## TrueHD 的 C 接口
+
+ABI 1.7 在 `render_plan_execute` 后追加七个 `truehd_*` 入口。[C11 示例](../examples/c_truehd.c)演示流式读取与有效 PCM 统计。[宿主测试](../tests/truehd_c_api_tests.c)覆盖逐字节输入、状态复制和双耳排空。[文件工具](../src/cli/truehd.cpp)在同一接口外处理容器和 WAVE。C API 接受以 major sync 起始的 48 kHz FBA 字节流，调用方负责解封装。
+
+| 能力查询 | 可用条件和选择 |
+| --- | --- |
+| `OOA_CAP_TRUEHD_DECODE` | 核心内置。选择 `OOA_TRUEHD_TWO`、`OOA_TRUEHD_SIX`、`OOA_TRUEHD_EIGHT` 或 `OOA_TRUEHD_FOURTH`。四子流节目须明确选择呈现，其他流也可用 `OOA_TRUEHD_AUTO`。 |
+| `OOA_CAP_TRUEHD_RENDER` | 配置 libear。查询可带 `native_profile_known` 和 `native_profile`，目标为[八种扬声器布局](formats/truehd.md#第四呈现渲染)。 |
+| `OOA_CAP_TRUEHD_ISF` | 配置 libear 与固定 ISF 表。9.1.6 的 ISF 需显式选择 ID 4 近似。 |
+| `OOA_CAP_TRUEHD_BINAURAL` | 配置 libear 和 IAMF/OAR。先渲染至 7.1.4，再按虚拟扬声器身份滤波。 |
+
+1. 将 `ooa_truehd_config` 清零，设置 `struct_size`、`presentation`、`layout` 和 `epoch`。原始输出选 `OOA_TRUEHD_SIGNALS`。扬声器和双耳要求 `OOA_TRUEHD_FOURTH`。屏幕、冷启动、原生算法和滤波器采用现有 OAMD 约定。`assume_au_offset=1` 仅用于已知编码器省略零外偏的情况。用 `truehd_create` 创建工作线程读取器。
+2. 每次调用 `truehd_push` 传入字节、长度、消费计数指针和已设置容量的 `ooa_truehd_block`。输出容量至少覆盖 `planes`。按 `consumed_bytes` 前移并重新提交剩余部分。`OOA_NEED_INPUT` 时补数据，`OOA_OK` 时取得一个块。所有指针借用至下一次 push、finish、reset 或 destroy。跨线程交付前复制所需数据。
+3. `planes[ch][i]` 是归一化浮点采样，每个 AU 至多 40 帧。兼容呈现及扬声器输出的列名见 `speaker_roles`。第四呈现原始信号按 `slots` 标注床、环或动态对象。`oamd_bytes` 非零时，该 AU 携带新的原始 OAMD，`offset_known` 区分外偏零和缺省。列样本乘以 2²³ 可恢复有符号 24 位整数。双耳顺序为左、右。
+4. `source_byte_offset` 从裸流首字节计算。`output_sample` 是展开后的重启时钟。媒体起点为有符号的 `output_sample - delay_samples`。双耳首块可能从 −255 开始。EOF 后重复调用 `truehd_finish` 直至 `OOA_END`，以便发现截断、缺元数据或越尾事件。双耳会先交付一个 `filter_tail=1` 的块，其开头 255 帧补齐延迟，剩余帧是滤波器余响。等长导出取补偿后与源音频相交的部分。
+5. 码流错误由 `truehd_diagnostic` 给出阶段、原因及已知的 AU 字节位置。失败后可用 `truehd_reset` 清空时间线并给定新 epoch。源列和扬声器模式的活动读取器可用 `truehd_clone` 保存任意分块处的状态，恢复时从下一个未消费字节继续。双耳滤波器历史须从流首重放。每个句柄由创建它的库调用 `truehd_destroy` 释放。
 
 ## ADM/BW64 的 C 接口
 
@@ -117,7 +134,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数。ABI 1.1 至 1.5 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口。ABI 1.1 至 1.6 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 
