@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Self-authored 48 kHz FBA vectors for the two-substream 5.1 presentation."""
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from truehd_probe import four, major, polynomial_mod, unit, word
+
+
+def segment(first, residuals, *, steps=(), shifts=(), assignment=(), matrices=(), bypass=('',)):
+    channels = first + len(residuals)
+    steps = steps or (0,) * channels
+    shifts = shifts or (0,) * channels
+    assignment = assignment or range(channels)
+
+    # One 40-sample restart block. Both substreams use 0x31ea.
+    fields = f'{0x31ea:014b}{0:016b}{first:04b}' + f'{channels-1:04b}' * 2
+    fields += '0' * 27 + f'{max(shifts):04b}{8+max(steps[first:]):05b}' + '11000' * 2
+    fields += '0' * 25 + ''.join(f'{dest:06b}' for dest in assignment)
+    crc = polynomial_mod(int(fields, 2), 0x11d)
+    bits = '11' + fields + f'{crc:08b}' + '01' + f'{40:09b}'
+    bits += '1' + f'{len(matrices):04b}' if matrices else '0'
+    for target, fraction, has_bypass, numerators in matrices:
+        bits += f'{target:04b}{fraction:04b}{has_bypass:01b}'
+        width = fraction + 2
+        for source in range(channels + 2):
+            if source in numerators:
+                value = numerators[source] % (1 << width)
+                bits += '1' + f'{value:0{width}b}'
+            else:
+                bits += '0'
+    bits += '1' + ''.join(f'{n:04b}' for n in shifts)
+    bits += '1' + ''.join(f'{n:04b}' for n in steps)
+
+    # Book 0, no filter or offset. Eight raw bits per coded channel.
+    bits += ''.join('100000' + f'{8+step:05b}' for step in steps[first:])
+    samples = ''.join(f'{x+128:08b}' for x in residuals)
+    bits += ''.join(bypass[i % len(bypass)] + samples for i in range(40)) + '1'
+    bits += '0' * (-len(bits) % 16)
+    return int(bits, 2).to_bytes(len(bits) // 8, 'big')
+
+
+class TruehdMatrixTests(unittest.TestCase):
+    def reject(self, data, reason):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'invalid.thd'
+            source.write_bytes(data)
+            output = source.with_suffix('.s24le')
+            result = subprocess.run([EXE, source, output], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(reason, result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_invalid_layout_and_matrix(self):
+        stereo = segment(0, (3, 4))
+        surround = segment(2, (0, 0, 0, 0))
+        header = major('', 0x3c, 0, 2)
+        # The copied presentation declares Tfl/Tfr where the source declares Ls/Rs.
+        altered = bytearray(header[:-2])
+        altered[7] = 23
+        conflict = altered + word(polynomial_mod(int.from_bytes(altered, 'big'), 0x1002d))
+        self.reject(unit(conflict, [stereo, surround]), 'inconsistent_layout')
+        duplicate = segment(2, (0, 0, 0, 0), assignment=(0, 1, 2, 3, 5, 5))
+        self.reject(unit(header, [stereo, duplicate]), 'channel_assignment')
+        for row, reason in [((6, 0, 0, {0: 1}), 'invalid_matrix'),
+                            ((1, 0, 0, {6: 1}), 'unsupported_noise_matrix')]:
+            bad = segment(2, (0, 0, 0, 0), matrices=[row])
+            self.reject(unit(header, [stereo, bad]), reason)
+        self.reject(four(), 'unsupported_presentation')
+        self.reject(unit(major('', 0x3c, 0, 2, 1), [stereo, surround]), 'requires_48khz')
+
+    def test_invalid_tail_and_output_lifecycle(self):
+        stereo = segment(0, (3, 4))
+        surround = segment(2, (0, 0, 0, 0))
+        header = major('', 0x3c, 0, 2)
+        trim = bytes.fromhex('d234e005')
+        self.reject(unit(header, [stereo + trim, surround]), 'inconsistent_tail')
+        self.reject(unit(header, [stereo + bytes.fromhex('d234e028'), surround]), 'bad_tail')
+        self.reject(unit(header, [stereo + bytes.fromhex('d234d235'), surround]), 'bad_tail')
+        self.reject(unit(header, [stereo + bytes.fromhex('d235d234'), surround]), 'bad_terminator')
+        data = unit(header, [stereo + trim, surround + trim])
+        self.reject(data + data, 'data_after_terminator')
+        self.reject(unit(header, [stereo, surround]) + data[:5], 'truncated_unit')
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'keep.thd'
+            source.write_bytes(data)
+            result = subprocess.run([EXE, source, source], capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(source.read_bytes(), data)
+
+    def compare(self, stereo, surround, expected):
+        data = unit(major('', 0x3c, 0, 2), [stereo, surround], input_timing=65536 - 40)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'matrix.thd'
+            source.write_bytes(data)
+            output = source.with_suffix('.s24le')
+            subprocess.run([EXE, source, output], check=True)
+            pcm = output.read_bytes()
+        self.assertEqual(len(pcm), 40 * 6 * 3)
+        for i, want in enumerate(expected):
+            row = pcm[i * 18:(i + 1) * 18]
+            actual = tuple(int.from_bytes(row[j:j+3], 'little', signed=True) for j in range(0, 18, 3))
+            self.assertEqual(actual, want, f'frame {i}')
+
+    def test_lower_presentation_and_output_assignment(self):
+        # The upper substream consumes the quantized pair (4, 88) before
+        # the stereo presentation's matrix, output shifts and permutation.
+        stereo = segment(0, (1, 11), steps=(2, 3), shifts=(1, 1), assignment=(1, 0),
+                         matrices=[(0, 1, 1, {1: -1})], bypass=('0', '1'))
+        surround = segment(2, (21, 31, 41, 51), shifts=(1, 2, 3, 4, 5, 6),
+                           assignment=(2, 0, 1, 5, 3, 4))
+        self.compare(stereo, surround, [(352, 168, 8, 1312, 3264, 496)] * 40)
+
+    def test_chained_bypass_and_fractional_coefficients(self):
+        # First round -11/2 down to a multiple of four. The second row
+        # uses the updated value including its bypass bit. The last row
+        # is (L + R + C) / 2 + L / 16384, rounded once after summation.
+        stereo = segment(0, (1, 11))
+        surround = segment(2, (21, 31, 41, 51), steps=(2, 1, 0, 0, 0, 0),
+                           shifts=(2, 3, 1, 1, 1, 4), bypass=('00', '01', '10', '11'),
+                           matrices=[(0, 1, 1, {1: -1}),
+                                     (1, 0, 1, {0: 1, 2: 1}),
+                                     (5, 14, 0, {0: 8193, 1: 8192, 2: 8192})])
+        self.compare(stereo, surround, [(-32, 96, 42, 62, 82, 192),
+                                        (-32, 104, 42, 62, 82, 192),
+                                        (-28, 112, 42, 62, 82, 208),
+                                        (-28, 120, 42, 62, 82, 224)] * 10)
+
+
+if __name__ == '__main__':
+    EXE = sys.argv.pop(1)
+    unittest.main()

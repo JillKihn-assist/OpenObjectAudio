@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ooa/truehd_decoder.hpp>
+
+#include <algorithm>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace ooa;
+using Bytes = std::span<const std::uint8_t>;
+
+void check(bool ok, const char* expression, int line) {
+    if (!ok) throw std::runtime_error(std::to_string(line) + ": " + expression);
+}
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+template <std::size_t N> consteval auto hex(const char (&s)[N]) {
+    static_assert(N % 2 == 1);
+    std::array<std::uint8_t, N / 2> bytes{};
+    for (std::size_t i = 0; i < N - 1; ++i) {
+        const int digit = s[i] <= '9' ? s[i] - '0' : s[i] - 'a' + 10;
+        bytes[i / 2] = static_cast<std::uint8_t>(bytes[i / 2] * 16 + digit);
+    }
+    return bytes;
+}
+
+// Hand-authored mono FBA. Eight four-bit seeds (-4..3), then a one-tap
+// predictor (2/2) with a constant residual of +1. The next AU changes only
+// the block size to 40. The final AU inherits it and trims nine samples.
+constexpr auto start = hex("a023ffd8f8726fba00f16002b752000000008c7f10140000000000000000691a2012"
+                           "f1ea0000000000000018c6000000002da08120000222b3c4d5a44031118440008080c28d");
+constexpr auto next_unit = hex("c006000060039140400038d1");
+constexpr auto last = hex("0007002860044000d234e009e6ed");
+
+void chunked() {
+    std::vector<std::uint8_t> stream(start.begin(), start.end());
+    stream.insert(stream.end(), next_unit.begin(), next_unit.end());
+    stream.insert(stream.end(), last.begin(), last.end());
+    TruehdDecoder decoder;
+    for (std::size_t chunk = 1; chunk <= stream.size(); ++chunk) {
+        decoder.reset();
+        auto bytes = Bytes(stream);
+        unsigned position = 0;
+        while (!bytes.empty()) {
+            const auto n = std::min(chunk, bytes.size());
+            const auto r = decoder.push(bytes.first(n));
+            CHECK(r.consumed_bytes > 0 && r.consumed_bytes <= n);
+            bytes = bytes.subspan(r.consumed_bytes);
+            if (r.status == TruehdStatus::need_input) {
+                CHECK(r.frames == 0 && r.consumed_bytes == n);
+                continue;
+            }
+            CHECK(r.status == TruehdStatus::unit_ready && r.channels == 1);
+            CHECK(r.output_sample == position && r.frames == (position == 80 ? 31 : 40));
+            for (unsigned i = 0; i < r.frames; ++i)
+                CHECK(r.pcm[i] == static_cast<int>(position + i) - 4);
+            position += r.frames;
+        }
+        CHECK(position == 111);
+        CHECK(decoder.finish().status == TruehdStatus::end);
+        CHECK(decoder.finish().byte_offset == stream.size());
+        CHECK(decoder.push(start).status == TruehdStatus::error);
+    }
+}
+
+void selective_updates() {
+    // Mask 0x8a selects only size, FIR and offset. The next block omits
+    // the mask flag itself. Its unit predictor continues across the boundary.
+    constexpr auto fir = hex("a025ffd8f8726fba00f16002b752000000008c7f10140000000000000000691a2014"
+                             "f1ea0000000000000018c6000000002de2a08c4461200200ffa88311184802003ffffffff0002f51");
+    // Mask 0xa2 selects a two-bit output shift in place of prediction.
+    constexpr auto shifted = hex("a023ffd8f8726fba00f16002b752000000008c7f10140000000000000000691a2012"
+                                 "f1ea0000000000000018c6000000002de8a089600200ffa8825802003ffffffff0005d1d");
+    const auto a = TruehdDecoder{}.push(fir);
+    const auto b = TruehdDecoder{}.push(shifted);
+    CHECK(a.frames == 40 && b.frames == 40);
+    for (int i = 0; i < 40; ++i) {
+        const auto n = static_cast<unsigned>(i);
+        CHECK(a.pcm[n] == (i < 8 ? (i + 1) * 8 : 64 + (i - 7) * 32));
+        CHECK(b.pcm[n] == (i < 8 ? 32 : 128));
+    }
+}
+
+void failures() {
+    // Independent header and segment CRCs are valid. The second restart
+    // declares 1 for the preceding PCM check instead of the expected zero.
+    constexpr auto mismatch = hex("f0230000f8726fba00f16002b752000000008c7f10140000000000000000691a2012"
+                                  "f1ea0028000000000018c6002000004da08120000222b3c4d5a44031118440008080aace");
+    TruehdDecoder decoder;
+    const auto held = decoder.push(start);
+    const auto bad = decoder.push(mismatch);
+    CHECK(bad.status == TruehdStatus::error && bad.error == "lossless_check");
+    CHECK(bad.frames == 0 && bad.byte_offset == start.size());
+    CHECK(decoder.push(next_unit).consumed_bytes == 0);
+    CHECK(decoder.finish().byte_offset == start.size() && decoder.finish().error == bad.error);
+    decoder.reset();
+    // Independent restart has no preceding interval to compare.
+    const auto seek = decoder.push(mismatch);
+    CHECK(seek.status == TruehdStatus::unit_ready && seek.output_sample == 40);
+    CHECK(held.pcm[39] == 35 && seek.pcm == held.pcm);
+    decoder.reset();
+    CHECK(decoder.push(next_unit).status == TruehdStatus::error);
+    decoder.reset();
+    CHECK(decoder.push(start).frames == 40);
+    CHECK(decoder.push(next_unit).frames == 40);
+    CHECK(decoder.push(last).frames == 31);
+    CHECK(decoder.push(next_unit).error == "data_after_terminator");
+    CHECK(decoder.finish().status == TruehdStatus::error);
+    decoder.reset();
+    CHECK(decoder.push(Bytes(start).first(19)).status == TruehdStatus::need_input);
+    CHECK(decoder.finish().error == "truncated_unit");
+
+    // Coefficient field width 16 plus three scaling bits, then a separate
+    // segment carrying five 8-sample blocks instead of the permitted four.
+    constexpr auto wide = hex("801fffd8f8726fba00f16002b752000000008c7f10140000000000000000691a200e"
+                              "f1ea0000000000000018c6000000002da28188c18001100020009a5c");
+    constexpr auto excess = hex("a01effd8f8726fba00f16002b752000000008c7f10140000000000000000691a200d"
+                                "f1ea0000000000000018c6000000002da0812000c0004000c0e0");
+    decoder.reset();
+    CHECK(decoder.push(wide).error == "unsupported_coefficient_width");
+    decoder.reset();
+    CHECK(decoder.push(excess).error == "too_many_blocks");
+}
+} // namespace
+
+int main() try {
+    chunked();
+    selective_updates();
+    failures();
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

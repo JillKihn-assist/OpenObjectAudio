@@ -95,7 +95,7 @@ JOC场景呈现消费重构后的非LFE对象essence及已确认的LFE bypass。
 | ADM / BW64 | `scene`、时间与 renderer | TrackUID/pack/channel 关系、DirectSpeakers/Objects/HOA、programme 选择、block 时间与属性；BW64 I/O 独立 |
 | IAMF | 基础 codec、信号组、呈现选择与 renderer | OBU、描述符、子流重构、参数、mix presentation、裁剪；固定具体 IAMF profile/version |
 | MPEG-H | 时间、signal group、元素与呈现 | 特定 transport/profile、对象/声道/HOA、交互与 loudness 规则；解码依赖和分发条件另立门槛 |
-| TrueHD 对象音频 | 原生元数据保留、信号绑定与 renderer | [FBA 结构检查](formats/truehd.md)已覆盖 major sync、呈现依赖与槽位声明。矩阵、插值、OAMD 绑定与延迟需逐项验证 |
+| TrueHD 对象音频 | 原生元数据保留、信号绑定与 renderer | [FBA 解析器](formats/truehd.md)提供子流边界、时钟和呈现依赖。兼容呈现由独立工作线程解码器重构，第四呈现的 PCM、矩阵插值与 OAMD 绑定另行验收 |
 
 ADM 的基础标准为 BS.2076-3；其 renderer 语义另见 BS.2127-1。[ITU BS.2076-3](https://www.itu.int/rec/R-REC-BS.2076-3-202502-I/en)、[ITU BS.2127-1](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I)
 

@@ -13,9 +13,19 @@ namespace ooa {
 // Declarations from FBA major sync, independent of any decoded signals or metadata.
 struct TruehdPresentations {
     unsigned sample_rate{}, samples_per_unit{};
+    unsigned six_channel_assignment{}, eight_channel_assignment{};
+    bool standard_layout{}, mono{};
     unsigned substreams{};
     std::array<unsigned, 4> masks{}; // Physical substream bits. Zero means absent.
     std::vector<OamdSlot> fourth;
+};
+
+struct TruehdRestart {
+    unsigned first_channel{}, last_channel{}, last_matrix_channel{};
+    bool error_protect{};
+    unsigned previous_check{};
+    std::array<unsigned, 16> assignment{};
+    unsigned block_header_bit{}; // Relative to the beginning of the segment.
 };
 
 struct TruehdUnit {
@@ -24,6 +34,7 @@ struct TruehdUnit {
     std::uint16_t input_timing{}; // FIFO clock, modulo 65536.
     std::uint64_t output_sample{}; // First restart clock plus nominal AU advances.
     std::array<std::span<const std::uint8_t>, 4> segments{}; // Excludes parity and CRC.
+    std::array<TruehdRestart, 4> restart{}; // Populated only on a major sync.
     std::span<const std::uint8_t> extra_data{}; // Non-padding extension, including its envelope.
 };
 

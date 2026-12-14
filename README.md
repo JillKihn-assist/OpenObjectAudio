@@ -47,7 +47,7 @@ ABI 1.6 增加 [JOC 双耳输出与扬声器渲染计划](docs/HOST_API.md#原�
 | --- | --- |
 | `BitReader` | 有界位读取、非字节对齐位范围、跳过和字节对齐 |
 | AC-3 / E-AC-3 检查 | 各自的帧长、采样率和声道前缀、连续与任意分块同步帧定界、完整访问单元的子流顺序与块数检查 |
-| [TrueHD 结构检查](docs/formats/truehd.md) | 构建目录中的 `ooa_truehd_probe` 检查 FBA 裸流的子流、时间和第四呈现声明，可与外部 OAMD 槽位对照。PCM 解码与渲染待实现 |
+| [TrueHD 离线工具](docs/formats/truehd.md) | `ooa_truehd_decode` 原生解码受支持的 48 kHz FBA 单声道、立体声与 5.1(side) 兼容呈现，输出 24 位整数 PCM。`ooa_truehd_probe` 检查第四呈现声明及外部 OAMD 的槽位与时间。两个工具均在构建目录使用 |
 | EMDF | 容器与 payload 配置、精确源位范围、保护字段及未验证状态 |
 | 场景帧 | 拥有型 PCM、独立元素/信号身份、具名声道床、原始 ramp 端点和原生 metadata |
 | JOC 数学内核 | 已解析量化矩阵的频带展开、逐时隙插值、跨帧历史及对象 QMF 输出 |

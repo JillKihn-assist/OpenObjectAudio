@@ -33,6 +33,7 @@ add_library(ooa STATIC
     src/scene.cpp
     src/scene_frame.cpp
     src/speaker_layout.cpp
+    src/truehd_decoder.cpp
     src/truehd_probe.cpp
 )
 target_compile_features(ooa PUBLIC cxx_std_20)
@@ -52,10 +53,12 @@ if(OOA_ENABLE_SANITIZERS)
 endif()
 
 
-# Build-tree diagnostic, independent of the optional file playback backends.
-add_executable(ooa_truehd_probe tools/truehd_probe.cpp)
-target_link_libraries(ooa_truehd_probe PRIVATE ooa)
-set_target_properties(ooa_truehd_probe PROPERTIES CXX_EXTENSIONS OFF)
+# Build-tree tools, independent of the optional file playback backends.
+foreach(tool IN ITEMS truehd_probe truehd_decode)
+    add_executable(ooa_${tool} tools/${tool}.cpp)
+    target_link_libraries(ooa_${tool} PRIVATE ooa)
+    set_target_properties(ooa_${tool} PROPERTIES CXX_EXTENSIONS OFF)
+endforeach()
 
 include(CTest)
 if(BUILD_TESTING)
@@ -72,13 +75,18 @@ if(BUILD_TESTING)
     set_target_properties(ooa_stream_framer_tests PROPERTIES CXX_EXTENSIONS OFF)
     add_test(NAME ooa.stream_framer COMMAND ooa_stream_framer_tests)
 
-    add_executable(ooa_truehd_stream_tests tests/truehd_stream_tests.cpp)
-    target_link_libraries(ooa_truehd_stream_tests PRIVATE ooa)
-    set_target_properties(ooa_truehd_stream_tests PROPERTIES CXX_EXTENSIONS OFF)
-    add_test(NAME ooa.truehd_stream COMMAND ooa_truehd_stream_tests)
+    foreach(suite IN ITEMS truehd_stream truehd_residual truehd_decoder)
+        add_executable(ooa_${suite}_tests tests/${suite}_tests.cpp)
+        target_link_libraries(ooa_${suite}_tests PRIVATE ooa)
+        set_target_properties(ooa_${suite}_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.${suite} COMMAND ooa_${suite}_tests)
+    endforeach()
     add_test(NAME ooa.truehd_probe
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_probe.py"
                 $<TARGET_FILE:ooa_truehd_probe>)
+    add_test(NAME ooa.truehd_matrix
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_matrix.py"
+                $<TARGET_FILE:ooa_truehd_decode>)
 
     add_executable(ooa_emdf_tests tests/emdf_tests.cpp)
     target_link_libraries(ooa_emdf_tests PRIVATE ooa)

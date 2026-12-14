@@ -116,6 +116,10 @@ std::size_t read_major(Bytes au, TruehdPresentations& map) {
     if (shift > 2) throw Failure{"reserved_sample_rate"};
     map.sample_rate = ((code & 8) ? 44100U : 48000U) << shift;
     map.samples_per_unit = 40U << shift;
+    map.six_channel_assignment = (word(au, 9) >> 7) & 31;
+    map.eight_channel_assignment = word(au, 10) & 0x1fff;
+    map.standard_layout = !(au[8] & 0x0c) && !(word(au, 14) & 0x0800);
+    map.mono = (au[9] >> 6) == 3;
     map.substreams = au[20] >> 4;
     if (!map.substreams || map.substreams > 4) throw Failure{"unsupported_substreams"};
     read_masks(au[21], au[20] & 3, map);
@@ -123,19 +127,31 @@ std::size_t read_major(Bytes au, TruehdPresentations& map) {
     return crc_offset + 2;
 }
 
-unsigned restart_clock(Bytes segment, unsigned index) {
+unsigned read_restart(Bytes segment, unsigned index, TruehdRestart& restart) {
     const auto marker = word(segment, 0);
     constexpr unsigned expected[]{0xf1ea, 0xf1ea, 0xf1eb, 0xf1ec};
     if (marker != expected[index] && !(index == 1 && marker == 0xf1eb))
         throw Failure{"bad_restart_sync"};
     if (segment.size() < 6) throw Failure{"short_restart"};
     // The two block flags precede the restart. ch_assign has max_matrix_chan+1 entries.
-    const auto end = 115U + 6U * ((segment[5] >> 4) + 1);
+    restart.first_channel = segment[4] >> 4;
+    restart.last_channel = segment[4] & 15;
+    restart.last_matrix_channel = segment[5] >> 4;
     BitReader bits(segment);
-    std::uint64_t stored;
-    if (!bits.skip(end) || !bits.read(8, stored) || !bits.remaining_bits())
+    std::uint64_t value;
+    if (!bits.skip(90) || !bits.read(1, value)) throw Failure{"short_restart"};
+    restart.error_protect = value != 0;
+    if (!bits.read(8, value) || !bits.skip(16)) throw Failure{"short_restart"};
+    restart.previous_check = static_cast<unsigned>(value);
+    for (unsigned i = 0; i <= restart.last_matrix_channel; ++i) {
+        if (!bits.read(6, value)) throw Failure{"short_restart"};
+        restart.assignment[i] = static_cast<unsigned>(value);
+    }
+    const auto end = bits.position();
+    if (!bits.read(8, value) || !bits.remaining_bits())
         throw Failure{"short_restart"};
-    if (remainder(segment, 0x11d, 0, 2, end) != stored) throw Failure{"restart_crc"};
+    if (remainder(segment, 0x11d, 0, 2, end) != value) throw Failure{"restart_crc"};
+    restart.block_header_bit = static_cast<unsigned>(bits.position());
     return word(segment, 2);
 }
 
@@ -185,7 +201,7 @@ TruehdUnit inspect(Bytes au, TruehdPresentations& current, std::uint64_t next_sa
             if (remainder(segment, 0x163, 0xa2) != au[end - 1]) throw Failure{"substream_crc"};
         }
         if (unit.major) {
-            const auto clock = restart_clock(segment, i);
+            const auto clock = read_restart(segment, i, unit.restart[i]);
             if (first && !i) unit.output_sample = clock;
             if (clock != (unit.output_sample & 0xffff)) throw Failure{"discontinuous_output_timing"};
         }
