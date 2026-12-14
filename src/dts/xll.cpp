@@ -183,9 +183,9 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
     const auto frequency = fields.read(4);
     // Table 8-5. A set must match the clock directly. Interpolation,
     // replacement sets and explicit mapping matrices are outside this profile.
-    // Mode 1 carries two mapping bits after the two 2-bit fields.
+    // HD object audio carries two mapping bits after the two 2-bit fields.
     if ((set.storage_bits != 16 && set.storage_bits != 24) || set.bits < 16 || set.bits > set.storage_bits ||
-        rates[frequency] != sample_rate || sample_rate > 96000 || fields.read(carrier == Carrier::mode1 ? 6 : 5))
+        rates[frequency] != sample_rate || sample_rate > 96000 || fields.read(carrier == Carrier::hd_objects ? 6 : 5))
         throw std::string_view("unsupported_dts_xll_set");
     set.allocation_bits = set.storage_bits == 16 && frame.channel_sets == 1 ? 4 : 5;
     const bool reorder = fields.read(1);

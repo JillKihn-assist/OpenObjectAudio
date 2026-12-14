@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "../src/dts/mode1.hpp"
+#include "../src/dts/hd_objects.hpp"
+#include "../src/dts/hd_fold.hpp"
 #include "fixtures/dts_mode1.hpp"
 #include <ooa/dts_access_unit.hpp>
 
 #ifdef OOA_TEST_DCA
 #include <ooa/dts_decoder.hpp>
-#include <cmath>
 #endif
-
+#include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace {
@@ -16,11 +17,11 @@ using namespace dts_fixture;
 
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (false)
 
-auto parse(const Bytes& extension) {
-    const auto data = mode1::packet(extension);
+auto parse(const Bytes& extension, bool small = false) {
+    const auto data = mode1::packet(extension, false, sample, small);
     const auto unit = inspect_dts_access_unit(data, true);
     CHECK(unit.status == DtsProbeStatus::frame_ready);
-    return dts::decode_mode1(unit.hd.assets[0].xll, std::span(data).subspan(unit.exss_offset));
+    return dts::decode_hd_objects(unit.hd.assets[0].xll, std::span(data).subspan(unit.exss_offset));
 }
 
 void geometry() {
@@ -38,6 +39,42 @@ void geometry() {
             }
         }
     }
+}
+
+// Independent side-facet calibration and directions across
+// the rear seam, virtual ring and coplanar cap.
+void position_geometry() {
+    constexpr auto position = mode1::Mapping::position;
+    const auto indirect = parse(mode1::tail(2, 0, 58, position));
+    CHECK(indirect.error.empty() && indirect.positional && indirect.points[0].azimuth == 97);
+    const auto direct = parse(mode1::tail(2, 0, 58, position, 36));
+    CHECK(direct.error.empty() && direct.points[0].direct);
+    CHECK(std::abs(direct.points[0].gains[1] - 0.950391231611) < 1e-10);
+    CHECK(direct.points[0].gains[0] == 0 && direct.points[0].gains[4] == 0);
+    CHECK(!parse(mode1::tail(2, 0, 58, position, 33)).error.empty());
+    CHECK(!parse(mode1::tail(1, 0, 58, mode1::Mapping::five_one)).error.empty()); // 7.1 carrier
+    CHECK(!parse(mode1::tail(1, 0), true).error.empty()); // 5.1 carrier
+    const auto small = parse(mode1::tail(1, 0, 58, mode1::Mapping::five_one), true);
+    CHECK(small.error.empty() && small.count == 1 && !small.has_heights() && !small.positional);
+    CHECK(small.heights.segments == 0 && small.points[0].gains[0] == 27571.0 / 32768);
+    for (bool whole : {false, true}) {
+        constexpr unsigned mirror[]{0, 2, 1, 3, 5, 4, 7, 6};
+        for (int a = 0; a <= 120; ++a) {
+            for (int e = 0; e <= 60; ++e) {
+                const auto g = dts::position_fold(1.5 * a, 1.5 * e, whole);
+                const auto opposite = dts::position_fold(-1.5 * a, -1.5 * e, whole);
+                double energy = 0;
+                for (unsigned c = 0; c < g.size(); ++c) {
+                    CHECK(g[c] >= 0 && std::abs(g[c] - opposite[mirror[c]]) < 1e-10);
+                    energy += g[c] * g[c];
+                }
+                CHECK(g[3] == 0 && std::abs(energy - 1) < 1e-12);
+            }
+        }
+    }
+    // Distinguish equal weight per containing triple from a single cap triangulation.
+    CHECK(std::abs(dts::position_fold(0, 90, false)[0] - 0.27407208582) < 1e-10);
+    CHECK(std::abs(dts::position_fold(-90, 63, false)[1] - 0.41378668) < 1e-7);
 }
 
 void boundaries() {
@@ -72,7 +109,7 @@ void boundaries() {
     mode1::append(mismatched, mode1::layer(2, 0, 0, 24));
     mode1::append(mismatched, mode1::layer(4, 2, 0, 24));
     while (mismatched.size() % 4) mismatched.push_back(0);
-    CHECK(parse(mismatched).error == "unsupported_dts_mode1_waveforms");
+    CHECK(parse(mismatched).error == "unsupported_dts_hd_object_waveforms");
     for (unsigned code : {0, 62, 63}) {
         auto data = mode1::tail(1, 0, code);
         CHECK(parse(data).error == "unsupported_dts_mode1_fold_gain");
@@ -125,6 +162,95 @@ void recover_master(unsigned count) {
     }
 }
 
+// Forward-mix a known D0 signal into C, L, R on a single 5.1 set. The
+// six-channel mapping places LFE last in the stream and fourth in PCM.
+void small_bed() {
+    const auto mix = [](unsigned ch, unsigned t) {
+        const double gain = ch == 0 ? 27571 : ch <= 2 ? 13818 : 0;
+        return sample(ch, t) + int(std::floor(mode1::sample(0, t, 0) * gain / 32768 + 0.5));
+    };
+    const auto data = mode1::packet(mode1::tail(1, 0, 58, mode1::Mapping::five_one), false, mix, true);
+    DtsDecoder reader(DtsPresentation::hd_objects_v1);
+    const auto out = reader.decode(data);
+    CHECK(out && out.channels == 6 && !out.standard_heights && out.hd_fold == DtsHdFold::explicit_rows);
+    constexpr unsigned order[]{1, 2, 0, 5, 3, 4};
+    for (unsigned t = 0; t < 512; ++t)
+        for (unsigned ch = 0; ch < 6; ++ch)
+            CHECK(out.pcm[t * 6 + ch] * 0x1p23 == sample(order[ch], t));
+    CHECK(!reader.decode(mode1::packet(mode1::tail(1, 0))));
+    reader.reset();
+    CHECK(reader.decode(mode1::packet(mode1::tail(1, 0))));
+    CHECK(!reader.decode(data));
+}
+
+void reference_assignment() {
+    // Recalculate the channel-set checksum after changing Ls/Rs into
+    // Lss/Rss (or vice versa). Both decode to the same AV channel labels.
+    for (bool small : {false, true}) {
+        const auto layout = small ? mode1::Mapping::five_one : mode1::Mapping::rows;
+        const auto data = mode1::packet(mode1::tail(1, 0, 58, layout), false, sample, small);
+        const auto unit = inspect_dts_access_unit(data, true);
+        const auto& asset = unit.hd.assets[0];
+        const auto offset = unit.exss_offset + asset.components[0].byte_offset + asset.components[0].header_bytes;
+        Bits set;
+        set.data.assign(data.begin() + offset, data.begin() + offset + 14);
+        set.data[5] ^= 0x30; // Bits 42..52, mask xor 0x618.
+        set.data[6] ^= 0xc0;
+        set.crc();
+        auto swapped = data;
+        std::copy(set.data.begin(), set.data.end(), swapped.begin() + offset);
+        const auto conflict = inspect_dts_access_unit(swapped, true);
+        CHECK(conflict.status == DtsProbeStatus::frame_ready);
+        CHECK(conflict.hd.assets[0].xll.direct_speaker_mask == (small ? 0x627u : 0x1bfu));
+        DtsDecoder reader(DtsPresentation::hd_objects_v1);
+        CHECK(reader.decode(data));
+        const auto rejected = reader.decode(swapped);
+        CHECK(!rejected && rejected.failure == DtsDecodeFailure::unsupported_heights);
+        CHECK(rejected.pcm.empty() && rejected.objects.empty());
+        reader.reset();
+        CHECK(!reader.preroll(swapped));
+    }
+}
+
+void position_history() {
+    const auto ext = mode1::tail(2, 0, 58, mode1::Mapping::position);
+    const auto first = mode1::packet(ext);
+    const auto second = mode1::packet(mode1::tail(2, 1, 58, mode1::Mapping::position));
+    DtsDecoder reader(DtsPresentation::hd_objects_v1);
+    auto a = reader.decode(first);
+    auto b = reader.decode(second);
+    CHECK(a && b && a.hd_fold == DtsHdFold::position && b.hd_fold == DtsHdFold::position);
+    constexpr double left[]{.915177954699, .130516743632, .130516743632, 0, .342959067018, 0, .103726317042, 0};
+    constexpr unsigned mirror[]{1, 0, 2, 3, 5, 4, 7, 6};
+    constexpr unsigned order[]{1, 2, 0, 3, 4, 5, 6, 7};
+    constexpr int top[]{2, 3, -1, -1, -1, -1, 4, 5};
+    for (unsigned t = 0; t < 512; ++t)
+        for (unsigned ch = 0; ch < 8; ++ch) {
+            const auto estimate = [&](unsigned frame, double blend) {
+                const auto wave = [&](int n) { return 16 * mode1::sample(n, t, frame); };
+                const double l = left[ch] * (1 - blend) + (ch == 0 ? blend : 0);
+                const double r = left[mirror[ch]] * (1 - blend) + (ch == 1 ? blend : 0);
+                const auto h = top[ch] < 0 ? 0 : std::floor(wave(top[ch]) * (23170. / 32768) + .5);
+                return (sample(order[ch], t) - l * wave(0) - r * wave(1) - h) / 0x1p23;
+            };
+            CHECK(std::abs(a.pcm[t * 12 + ch] - estimate(0, 0)) < 1e-9);
+            CHECK(std::abs(b.pcm[t * 12 + ch] - estimate(1, t / 512.)) < 1e-9);
+        }
+    reader.reset();
+    const auto fresh = reader.decode(second);
+    CHECK(fresh && fresh.pcm != b.pcm);
+    for (bool residual : {false, true}) {
+        reader.reset();
+        CHECK(reader.preroll(mode1::packet(ext, residual)));
+        CHECK(reader.decode(second).pcm == b.pcm);
+    }
+    // Coded and position-derived rows have independent histories.
+    reader.reset();
+    CHECK(reader.decode(first));
+    CHECK(reader.decode(mode1::packet(mode1::tail(2, 0))).hd_fold == DtsHdFold::explicit_rows);
+    CHECK(reader.decode(second).pcm == fresh.pcm);
+}
+
 void preroll() {
     const auto first = mode1::packet(mode1::tail(2, 0), true);
     const auto next = mode1::packet(mode1::tail(2, 1), true);
@@ -150,9 +276,13 @@ void preroll() {
 
 int main() {
     geometry();
+    position_geometry();
     boundaries();
 #ifdef OOA_TEST_DCA
     for (unsigned count : {1, 2, 4}) recover_master(count);
+    small_bed();
+    reference_assignment();
+    position_history();
     preroll();
 #endif
 }

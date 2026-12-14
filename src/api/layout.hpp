@@ -276,7 +276,7 @@ OOA_LAYOUT(ooa_dts_config,
 OOA_LAYOUT(ooa_dts_info,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(profile),
     OOA_FIELD_END(compatibility_fallback), OOA_FIELD_END(standard_heights), OOA_FIELD_END(access_unit_bytes),
-    OOA_FIELD_END(available_ids), OOA_FIELD_END(active_ids))
+    OOA_FIELD_END(available_ids), OOA_FIELD_END(active_ids), OOA_FIELD_END(hd_fold))
 OOA_LAYOUT(ooa_truehd_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(presentation), OOA_FIELD_END(layout),
     OOA_FIELD_END(epoch), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),

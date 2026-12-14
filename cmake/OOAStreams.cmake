@@ -8,7 +8,8 @@ endfunction()
 
 ooa_stream_module(dts src/dts/probe.cpp src/dts/hd.cpp src/dts/access_unit.cpp
     src/dts/framer.cpp src/dts/uhd_directory.cpp src/dts/uhd.cpp
-    src/dts/uhd_config.cpp src/dts/uhd_mp4.cpp src/dts/xll.cpp src/dts/height.cpp src/dts/mode1.cpp)
+    src/dts/uhd_config.cpp src/dts/uhd_mp4.cpp src/dts/xll.cpp src/dts/height.cpp
+    src/dts/hd_objects.cpp src/dts/hd_fold.cpp)
 ooa_stream_module(dts_uhd_scene src/dts/uhd_objects.cpp
     src/dts/uhd_xll.cpp src/dts/uhd_scene.cpp)
 target_link_libraries(ooa_dts_uhd_scene PUBLIC ooa_dts)

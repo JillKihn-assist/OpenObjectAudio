@@ -144,8 +144,26 @@ class StreamFiles(unittest.TestCase):
         damaged = bytearray(data)
         damaged[rows[1]['offset'] - 1] ^= 1
         bad, good = self.invoke('dts', damaged)
-        self.assertEqual(bad['assets'][0]['hd_mode1_v1'], {'error': 'invalid_dts_mode1_padding'})
+        self.assertEqual(bad['assets'][0]['hd_mode1_v1'], {'error': 'invalid_dts_hd_object_padding'})
         self.assertEqual(good, rows[1])
+        for filename, channels, fold in [('d0-51.dts', 6, 'explicit'), ('d1-position.dts', 8, 'position')]:
+            stream = (self.src.parent / filename).read_bytes()
+            first, following = self.invoke('dts', stream)
+            asset = first['assets'][0]
+            self.assertEqual(asset['xll_speaker_mask'], 0x3f if channels == 6 else 0x7a7)
+            extension = asset['hd_objects_v1']
+            self.assertEqual((extension['reference_channels'], extension['hd_fold']), (channels, fold))
+            if channels == 6:
+                self.assertNotIn('height_codes', extension)
+                self.assertEqual(extension['points'][0]['fold_codes'], [58, 46, 46, 0, 0, 0])
+            else:
+                self.assertNotIn('fold_codes', extension['points'][0])
+                self.assertAlmostEqual(extension['points'][0]['target_gains'][1], 0.915177954699, places=10)
+            damaged = bytearray(stream)
+            damaged[following['offset'] - 1] ^= 1
+            bad, good = self.invoke('dts', damaged)
+            self.assertEqual(bad['assets'][0]['hd_objects_v1'], {'error': 'invalid_dts_hd_object_padding'})
+            self.assertEqual(following, good)
 
     def test_uhd_object_identity(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)

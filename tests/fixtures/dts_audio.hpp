@@ -193,8 +193,9 @@ inline Bytes wrap_xll(const Bytes& payload, unsigned channels, unsigned bits, bo
     if (static_fields) {
         h.put(3, 0); h.put(5, bits - 1); h.put(4, 12); h.put(8, channels - 1);
         h.put(1, 1);
-        if (channels == 8) h.put(2, 0);
-        h.put(1, 1); h.put(2, 2); h.put(12, channels == 8 ? 0x84b : 2);
+        if (channels > 2) h.put(1, 0);
+        if (channels > 6) h.put(1, 0);
+        h.put(1, 1); h.put(2, 2); h.put(12, channels == 8 ? 0x84b : channels == 6 ? 0x00f : 2);
         h.put(3, 0);
     }
     h.put(2, 0); h.put(2, with_core ? 0 : 1);

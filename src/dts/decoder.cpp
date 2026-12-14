@@ -2,7 +2,7 @@
 #include <ooa/dts_decoder.hpp>
 #include <ooa/dts_access_unit.hpp>
 #include "height.hpp"
-#include "mode1.hpp"
+#include "hd_objects.hpp"
 #include "spatial_codes.hpp"
 
 extern "C" {
@@ -113,21 +113,26 @@ void interleave(const std::uint8_t* data, float scale, DtsPcmResult& output, std
         output.pcm[i * output.channels + channel] = static_cast<float>(samples[i]) * scale;
 }
 
-// Reverse each signalled contribution in the signed 24-bit domain. For
-// Mode 1 v1 the coefficients are held for the AU, with one Q15 rounding
-// per waveform, including when several points share a reference speaker.
+// Decode the point fold in reference order, independent of the native
+// DCA channel ordering. D1 Mode 0 interpolates the preceding AU's target
+// gains. Coded rows and the height map use per-waveform Q15 rounding.
+using PositionGains = std::array<std::array<double, 8>, 2>;
+
 bool separate_channel(const std::uint8_t* data, const dts::HeightResult& fixed,
-                      const dts::Mode1Result* mode, DtsPcmResult& output, std::size_t dest, int top) {
+                      const dts::HdObjects* mode, const PositionGains* previous,
+                      DtsPcmResult& output, std::size_t dest, int top) {
     const auto* bed = reinterpret_cast<const std::int32_t*>(data);
     const auto& overhead = mode ? mode->heights.pcm : fixed.pcm;
     const auto height_gain = top < 0 ? 0 : mode ? dts::gain_q15(mode->height_codes[top] - 1) : 23170;
-    std::array<int, 4> gains{};
+    constexpr unsigned five_one[]{1, 2, 0, 5, 3, 4};
+    constexpr unsigned seven_one[]{1, 2, 0, 3, 6, 7, 4, 5};
+    const auto column = output.standard_heights ? seven_one[dest] : five_one[dest];
+    std::array<double, 4> begin{}, step{};
     if (mode) {
-        // From OOA speaker order into the reference columns of the point rows.
-        constexpr unsigned column[]{1, 2, 0, 3, 6, 7, 4, 5};
         for (unsigned j = 0; j < mode->count; ++j) {
-            const auto code = mode->points[j].fold_codes[column[dest]];
-            if (code) gains[j] = dts::gain_q15(code - 1);
+            const auto gain = mode->points[j].gains[column];
+            begin[j] = previous ? (*previous)[j][column] : gain;
+            step[j] = (gain - begin[j]) / output.frames;
         }
     }
     const auto contribution = [](std::int32_t sample, int gain) {
@@ -135,15 +140,18 @@ bool separate_channel(const std::uint8_t* data, const dts::HeightResult& fixed,
     };
     for (std::size_t i = 0; i < output.frames; ++i) {
         const auto base = i * output.channels;
-        std::int64_t separated = bed[i] >> 8;
+        double separated = bed[i] >> 8;
+        if (mode) {
+            for (unsigned j = 0; j < mode->count; ++j) {
+                const auto value = mode->objects.pcm[j][i] * (begin[j] + i * step[j]);
+                separated -= mode->positional ? value : std::floor(value + 0.5);
+            }
+        }
         if (top >= 0) {
             const auto sample = overhead[top][i];
             separated -= contribution(sample, height_gain);
             output.pcm[base + 8 + top] = static_cast<float>(sample) * 0x1p-23f;
         }
-        if (mode)
-            for (unsigned j = 0; j < mode->count; ++j)
-                separated -= contribution(mode->objects.pcm[j][i], gains[j]);
         if (separated < -8388608 || separated > 8388607) return false;
         output.pcm[base + dest] = static_cast<float>(separated) * 0x1p-23f;
     }
@@ -151,7 +159,8 @@ bool separate_channel(const std::uint8_t* data, const dts::HeightResult& fixed,
 }
 
 DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUnitResult& unit,
-                        HdLayout hd, const dts::HeightResult& heights, const dts::Mode1Result* mode) {
+                        HdLayout hd, const dts::HeightResult& heights, const dts::HdObjects* mode,
+                        const PositionGains* previous) {
     if (frame.decode_error_flags || (frame.flags & AV_FRAME_FLAG_CORRUPT))
         return {.error = "corrupt DTS output", .failure = Failure::corrupt};
     if (profile == Profile::unknown || frame.ch_layout.order != AV_CHANNEL_ORDER_NATIVE)
@@ -159,7 +168,7 @@ DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUn
     DtsPcmResult output;
     output.profile = profile;
     output.compatibility_fallback = fell_back(profile, unit.core, unit.hd.assets[0].component_mask);
-    output.standard_heights = heights.present || mode;
+    output.standard_heights = heights.present || (mode && mode->has_heights());
     output.frames = static_cast<unsigned>(frame.nb_samples);
     output.sample_rate = static_cast<unsigned>(frame.sample_rate);
     output.channels = static_cast<unsigned>(frame.ch_layout.nb_channels);
@@ -172,13 +181,14 @@ DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUn
     if (output.compatibility_fallback) hd = {}; // The extension's speaker map no longer applies.
     if (hd.channels && output.channels != hd.channels)
         return {.error = "DTS-HD decoded channel count mismatch", .failure = Failure::corrupt};
-    if (output.standard_heights) {
+    if (heights.present || mode) {
+        const auto layout = output.standard_heights ? AV_CH_LAYOUT_7POINT1 : AV_CH_LAYOUT_5POINT1;
         if (output.compatibility_fallback || (!mode && profile != Profile::hd_ma_x) ||
-            frame.ch_layout.u.mask != AV_CH_LAYOUT_7POINT1 || frame.sample_rate != 48000 ||
+            frame.ch_layout.u.mask != layout || frame.sample_rate != 48000 ||
             frame.format != AV_SAMPLE_FMT_S32P)
-            return {.error = "DTS:X extension requires a 48 kHz lossless 7.1 bed",
+            return {.error = "DTS:X extension requires its matching 48 kHz lossless bed",
                     .failure = Failure::unsupported_heights};
-        output.channels += 4;
+        if (output.standard_heights) output.channels += 4;
     }
 
     // dca exports both Ls/Rs and Lss/Rss as AV_CHAN_SIDE_*. Use the
@@ -199,7 +209,8 @@ DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUn
         const auto* data = frame.extended_data[index];
         const auto dest = output.speakers.size();
         if (mode || (heights.present && channel.height >= 0)) {
-            if (!separate_channel(data, heights, mode, output, dest, channel.height))
+            const auto top = output.standard_heights ? channel.height : -1;
+            if (!separate_channel(data, heights, mode, previous, output, dest, top))
                 return {.error = "DTS:X unfolded bed exceeds signed 24-bit PCM", .failure = Failure::heights};
         } else {
             switch (frame.format) {
@@ -212,6 +223,7 @@ DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUn
         output.speakers.push_back(channel.role);
     }
     if (mode) {
+        output.hd_fold = mode->positional ? DtsHdFold::position : DtsHdFold::explicit_rows;
         output.objects.reserve(mode->count);
         for (unsigned j = 0; j < mode->count; ++j) {
             const auto& point = mode->points[j];
@@ -242,7 +254,8 @@ struct DtsDecoder::State {
     AVPacket* packet{};
     AVFrame* frame{};
     HdLayout hd{};
-    bool heights{};
+    unsigned reference_channels{};
+    std::optional<PositionGains> previous_position;
     unsigned stream_id{};
     bool failed{};
 
@@ -254,19 +267,23 @@ struct DtsDecoder::State {
 
     // The backend may retain a profile across packets. Require the matching
     // extension and a stable presentation on every AU.
-    std::string_view check_heights(const DtsAccessUnitResult& unit, bool present) {
+    std::string_view check_extension(const DtsAccessUnitResult& unit, unsigned channels) {
         const auto& asset = unit.hd.assets[0];
-        if (context && (heights != present || (heights && stream_id != asset.xll_stream_id)))
+        if (context && (reference_channels != channels || (channels && stream_id != asset.xll_stream_id)))
             return "DTS:X presentation changed, reset or select compatibility_bed";
-        if (!present) return {};
+        if (!channels) return {};
         // One complete XLL frame per AU keeps the verified tail and the decoded
         // frame on the same clock. Buffered cross-AU XLL is a separate case.
         if (unit.core.sample_rate != 48000 || asset.component_mask != 0x201 ||
             asset.components[0].byte_count != asset.xll.byte_count || asset.xll_delay_frames ||
-            hd.rate != 48000 || hd.bits != 24 || hd.channels != 8 ||
-            hd.groups != 0x84b || hd.clock != 48000 || hd.duration != 512)
+            hd.rate != 48000 || hd.bits != 24 || hd.channels != channels ||
+            hd.groups != (channels == 6 ? 0x00fu : 0x84bu) || hd.clock != 48000 || hd.duration != 512)
             return "unsupported DTS:X bed or timing, select compatibility_bed";
-        heights = true;
+        // DCA maps both Ls/Rs and Lss/Rss to AV_CHAN_SIDE_*. Verify
+        // the coded speaker identities before subtracting any waveform.
+        if (asset.xll.direct_speaker_mask != (channels == 6 ? 0x03fu : 0x7a7u))
+            return "DTS:X reference bed disagrees with XLL speaker assignments";
+        reference_channels = channels;
         stream_id = asset.xll_stream_id;
         return {};
     }
@@ -295,28 +312,31 @@ struct DtsDecoder::State {
         const auto& asset = unit.hd.assets[0];
         const auto exss = bytes.subspan(unit.exss_offset);
         dts::HeightResult height;
-        std::optional<dts::Mode1Result> mode;
+        std::optional<dts::HdObjects> mode;
         if (presentation == DtsPresentation::automatic)
             height = dts::decode_height(asset, exss);
-        else if (presentation == DtsPresentation::hd_mode1_v1)
-            mode = dts::decode_mode1(asset.xll, exss);
+        else if (presentation == DtsPresentation::hd_mode1_v1 || presentation == DtsPresentation::hd_objects_v1)
+            mode = dts::decode_hd_objects(asset.xll, exss);
         const auto offset = unit.exss_offset + asset.xll.aligned_tail_offset;
         if (const auto error = mode ? mode->error : height.error; !error.empty())
             return {.error = error, .failure = error.starts_with("unsupported_")
                         ? Failure::unsupported_heights : Failure::heights, .error_offset = offset};
-        if (const auto error = check_heights(unit, height.present || mode); !error.empty())
+        if (presentation == DtsPresentation::hd_mode1_v1 && !mode->mode1_v1())
+            return {.error = "DTS-HD extension requires hd_objects_v1", .failure = Failure::unsupported_heights,
+                    .error_offset = offset};
+        const auto channels = mode ? mode->bed_channels : height.present ? 8u : 0u;
+        if (const auto error = check_extension(unit, channels); !error.empty())
             return {.error = error, .failure = Failure::unsupported_heights, .error_offset = offset};
         // FFmpeg 9.0.2 uses the lossy Core during initial multi-set residual
         // recovery. Its public profile and frame flags still describe XLL.
         const auto& xll = unit.hd.assets[0].xll;
         const bool recovering = !context && unit.has_core() && xll.channel_sets > 1 && xll.has_core_residual;
-        if (recovering && heights) {
+        if (recovering && reference_channels) {
             if (!preroll)
                 return {.error = "DTS:X height recovery requires preroll or compatibility_bed", .failure = Failure::unsupported_heights};
             // Keep the validated stream identity. Only the recovery frame
             // lacks the lossless bed required to reverse its height fold.
             height.present = false;
-            mode.reset();
         }
         if (!context && !open()) return {.error = "could not open the FFmpeg dca decoder", .failure = Failure::backend};
         // The validated single Core + ExSS sizes fit an AVPacket. av_new_packet
@@ -329,9 +349,17 @@ struct DtsDecoder::State {
         if (sent < 0 || avcodec_receive_frame(context, frame) < 0)
             return {.error = "FFmpeg dca failed to decode the access unit", .failure = Failure::corrupt};
         const auto profile = profile_of(context->profile);
-        if (presentation == DtsPresentation::automatic && profile == Profile::hd_ma_x && !heights)
+        if (presentation == DtsPresentation::automatic && profile == Profile::hd_ma_x && !reference_channels)
             return {.error = "unverified DTS:X height payload, select compatibility_bed", .failure = Failure::unsupported_heights};
-        auto result = copy_frame(*frame, profile, unit, hd, height, mode ? &*mode : nullptr);
+        const bool positional = mode && mode->positional;
+        auto result = copy_frame(*frame, profile, unit, hd, height, mode && !recovering ? &*mode : nullptr,
+                                 positional && previous_position ? &*previous_position : nullptr);
+        // A cold recovery AU cannot be unfolded, but its verified target
+        // coefficients are needed for the next AU after preroll.
+        if (positional)
+            previous_position = PositionGains{mode->points[0].gains, mode->points[1].gains};
+        else
+            previous_position.reset();
         if (result && recovering) result.compatibility_fallback = true;
         if (avcodec_receive_frame(context, frame) != AVERROR(EAGAIN))
             return {.error = "expected one DTS PCM frame per access unit", .failure = Failure::backend};

@@ -125,7 +125,7 @@ std::vector<Window> dts_windows(const DtsTrack &track, uint32_t movie_clock) {
 }
 
 json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_t sample_rate) {
-    json::object row{{"type", "input"}, {"codec", options.hd_mode1 ? "dts_hd_mode1_v1" : "dts_uhd"},
+    json::object row{{"type", "input"}, {"codec", options.hd ? options.hd->codec : "dts_uhd"},
                      {"stream", track ? track->index : 0},
                      {"byte_coordinates", "file"}, {"sample_rate", sample_rate},
                      {"time_base", json::array{1, track ? track->timescale : sample_rate}},
@@ -183,6 +183,10 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
     if (dts.profile != OOA_DTS_UHD_XLL) {
         row["standard_heights"] = bool(dts.standard_heights);
         row["compatibility_fallback"] = bool(dts.compatibility_fallback);
+        if (dts.written_size >= offsetof(ooa_dts_info, hd_fold) + sizeof(dts.hd_fold)) {
+            if (dts.hd_fold == OOA_DTS_FOLD_EXPLICIT) row["hd_fold"] = "explicit";
+            if (dts.hd_fold == OOA_DTS_FOLD_POSITION) row["hd_fold"] = "position";
+        }
     }
     if (dts.written_size >= offsetof(ooa_dts_info, active_ids) + sizeof(dts.active_ids)) {
         row["dts_available_ids"] = object_ids(dts.available_ids);
@@ -219,8 +223,8 @@ void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch,
     std::ifstream file(path, std::ios::binary);
     if (!file) throw std::runtime_error("cannot open DTS input: " + path.string());
     auto config = sized<ooa_dts_config>();
-    if (options.hd_mode1)
-        config.presentation = OOA_DTS_HD_MODE1_V1;
+    if (options.hd)
+        config.presentation = options.hd->presentation;
     else
         config = ooa::dts_uhd_config(options.object_ids);
     config.epoch = epoch;
@@ -258,7 +262,7 @@ void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch,
                 row["operation"] = finish ? "dts_finish" : "dts_push";
                 emit(std::cerr, std::move(row));
             }
-            require(status, options.hd_mode1 ? "DTS-HD Mode 1 v1" : "DTS-UHD");
+            require(status, options.hd ? options.hd->name : "DTS-UHD");
         }
         remaining = remaining.subspan(used);
         if (status == OOA_NEED_INPUT) continue;

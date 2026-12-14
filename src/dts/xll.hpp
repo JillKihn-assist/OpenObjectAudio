@@ -29,9 +29,9 @@ inline constexpr unsigned rates[]{8000, 16000, 32000, 64000, 128000, 22050, 4410
 
 // TS 102 114 Table 8-1. The carriers bound the reader to the
 // CRC-protected fields between SYNCXLL and the checksum.
-inline void read_common(auto& header, DtsXllFrame& xll) {
+inline unsigned read_common(auto& header, DtsXllFrame& xll) {
     xll.version = header.read(4) + 1;
-    if (xll.version != 1) return;
+    if (xll.version != 1) return 0;
     header.read(8); // Header size, already used to locate the CRC.
     xll.byte_count = std::uint64_t{header.read(header.read(5) + 1)} + 1;
     xll.channel_sets = header.read(4) + 1;
@@ -40,8 +40,9 @@ inline void read_common(auto& header, DtsXllFrame& xll) {
     xll.segment_size_bits = header.read(5) + 1;
     xll.band_crc = header.read(2);
     xll.scalable_lsb = header.read(1);
-    header.read(5); // Speaker mask width.
+    const auto mask_bits = header.read(5) + 1;
     if (xll.scalable_lsb) xll.fixed_lsb_width = header.read(4);
+    return mask_bits;
 }
 
 struct Predictor {
@@ -64,7 +65,7 @@ struct ChannelSet {
 };
 
 // Independent single-band sets without a speaker mapping matrix.
-enum class Carrier { height, uhd, mode1 };
+enum class Carrier { height, uhd, hd_objects };
 ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier);
 
 // One set per HD extension layer, one or two per UHD audio chunk.

@@ -20,7 +20,7 @@ build/ooa_streams pack dts-hd input.dts output.iec
 
 省略 `OOA_FFMPEG_PREFIX` 或使用尚未启用 `dca` 的旧前缀时，工具提供 `inspect` 和 `pack`。以 `--help` 查看当前构建可用的命令。
 
-- `inspect dts` 每个 AU 输出一行 JSON。偏移与长度以原文件字节计，`core_bytes` 包含物理打包开销。资产的采样率与位深是声明的上限。XLL 尾部长度包含对齐填充，`xll_tail_word` 为对齐后的首个大端 32 位字。该值仅供进一步解析。
+- `inspect dts` 每个 AU 输出一行 JSON。偏移与长度以原文件字节计，`core_bytes` 包含物理打包开销。资产的采样率与位深是声明的上限。XLL 尾部长度包含对齐填充，`xll_tail_word` 为对齐后的首个大端 32 位字。完整直连帧的 `xll_speaker_mask` 报告 XLL 各声道集的显式位置并集。
 - `decode dts` 解码当前可验证的声道呈现。`decode dts-bed` 显式选择兼容声道，跳过高度展开。每种模式均写出小端 float32 交织 PCM，满幅为 1。按输出 JSON 的 `speakers` 数组解释通道顺序。7.1 顺序为 FL、FR、FC、LFE、Lss、Rss、Lsr、Rsr，7.1.4 追加 TFL、TFR、TBL、TBR。
 - `backend_profile` 是基础解码器的标识，`height_units` 是实际还原四路高度的 AU 数，`fallback_units` 统计检测到的恢复或降级。文件中多种后端标识记作 `mixed`。采样率或扬声器身份变化时停止，删除本次创建的文件。输出路径必须是新文件。
 - `pack dts` 只接收独立 Core。`pack dts-hd` 保留 Core、对齐字节和扩展子流。IEC 61937 输出是压缩数据载波，禁止按 PCM 播放。
@@ -73,6 +73,45 @@ build/ooa_streams pack dts-hd movie.mkv track.iec --coded-stream 1
 4. 高度信号采用 24 位存储，先按有效位数左对齐到 24 位，再依次将 TFL、TFR、TBL、TBR 的折叠分量从 FL、FR、Lsr、Rsr 减去。高度采样为 `h` 时，分量是 `(23170 × h + 16384) >> 15`，采用算术右移。最后除以 8388608 得到浮点 PCM。越界、跨帧的 XLL 或未验证的绑定返回错误。
 5. 多声道集使用 Core 残差时，冷启动首帧可能只有恢复后的兼容信号。自动高度路径要求预卷，显式兼容床可交付恢复帧并标记降级。中途丢失高度组会使自动路径失败。单组残差也可能缺失滤波历史，`fallback_units=0` 无法代替预卷。静音样本本身没有判定作用。
 
+## DTS-HD Objects v1
+
+ABI 1.14 的 `OOA_DTS_HD_OBJECTS_V1` 接受下列 48 kHz、每 AU 512 个样本的裸流。每个对象保留自己的单声道波形和位置。渲染后的目标布局与原始波形数量分别报告。
+
+| 参考床 | 扩展 | 场景输出 | 每帧的 `hd_fold` |
+|---|---|---|---|
+| 5.1 | D0 单层，Mode 1 | 5.1 床与 1 个点 | `explicit` |
+| 7.1 | D1 双层，Mode 0 | 7.1.4 床与 2 个点 | `position`，近似还原 |
+| 7.1 | [D0、D1、D3 双层，Mode 1](#dts-hd-mode-1-v1) | 7.1.4 床与 1、2 或 4 个点 | `explicit` |
+
+```sh
+ooa inspect input.dts --dts-hd-objects
+ooa render one-point.dts --dts-hd-objects --target 5.1 --output room.wav
+ooa render pair.dts --dts-hd-objects --target 7.1.4 --output overhead.wav
+ooa render pair.dts --dts-hd-objects --target binaural --binaural-filters oar-direct --output ears.wav
+```
+
+`ooa capabilities` 的 `dts_hd_objects_v1` 表示读取器可用。C 宿主通过 [DTS-HD Objects v1](../HOST_API.md#dts-hd-objects-v1) 查询，Python 使用 `library.dts_reader(presentation="hd_objects_v1")`。原来的 `--dts-hd-mode1` 只接受表中最后一行。默认读取仍输出具名声道。
+
+### 参考床与波形
+
+主 XLL 使用 24 位 ExSS 声明。按照 [TS 102 114 表 8-4 与表 8-8](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=124) 读取直连声道集，按层级和降混类型跨过系数表，合并各组显式扬声器掩码。解码器核对 ExSS 声道组、XLL 位置和基础 PCM 输出身份。相同的后端侧环绕标签可能来自 Ls/Rs 或 Lss/Rss。缺少可核对的显式位置或身份冲突时，读取器停止交付扩展场景。
+
+- [单层 D0](https://github.com/harletty/harletty-bridge/blob/649fde121078ac78c054ff304a318c6b16e40bc9/docs/private-metadata-probe.md#the-object-only-variant-on-a-51-bed) 的参考掩码为 `0x00f`，主 XLL 单组掩码为 `0x03f`。六列按 C、L、R、Ls、Rs、LFE 排列。组标志 1 后只有一条独立对象波形。按下述 Q15 规则扣除对象，保留六路声道，`standard_heights` 为零。
+- 双层扩展的参考掩码为 `0x84b`，主 XLL 两组联合掩码为 `0x7a7`。八列按 C、L、R、LFE、Lsr、Rsr、Lss、Rss 排列。类型 3 映射和四路高度恢复沿用 Mode 1 的规则。
+- `ooa_streams inspect dts` 可单独检查扩展波形与保护字段。单层和位置模式输出 `hd_objects_v1`，已支持的双层 Mode 1 保留 `hd_mode1_v1`。前者按模式提供显式的 `fold_codes` 或推算的 `target_gains`。扩展校验失败时仅给出错误，能确认的载体类别以已通过 CRC 的元数据为准。兼容床输出和完整场景由宿主读取器另行验证。
+
+### 位置折叠模型
+
+D1 的两种形式由源声明区分。短式每个点携带四位选项值 1 和单位半径位置，省略显式折叠行。以下为 OOA 对[公开测量](https://github.com/harletty/harletty-bridge/blob/649fde121078ac78c054ff304a318c6b16e40bc9/docs/private-metadata-probe.md#the-mode-0-law-the-encoders-object-renderer)的独立几何实现，适用于双点、整帧单位增益。推算误差会留在还原的声道床里。
+
+1. 在 0°、±30°、±90°、±150° 布置水平全频参考点，上下各加仰角 ±45° 的虚拟环。LFE 权重恒为零。
+2. 在相邻方位间分解水平投影，得到左右分量 `a, b`，垂直分量取绝对值 `z`。若 `z ≤ a + b`，两条对角线的三角剖分给出两个非负解。左侧虚拟点的水平分量取 `max(0, z − b)` 与 `min(a, z)` 的均值 `t`。真实点功率为 `a − t, b − z + t`，虚拟点功率为 `√2 t, √2 (z − t)`。
+3. 极区将方向投影到虚拟环平面，合并所有包含投影点的三角形重心坐标，内部边界取半权。此约定在部分三角形边界可能出现增益跳变。
+4. 位置选项 `0x20` 用同方位和左右各偏 45° 的三个水平探针，将虚拟点功率按 1、½、½ 加权分配。每行归一化。选项 `0x24` 将全部功率归给同方位真实点。合并功率并归一化，开方得到振幅增益。
+5. 连续位置帧在样本 `n = 0…511` 用 `previous + (target − previous) × n / 512` 扣除各点贡献。首次输入、重置后及显式行切回位置模式时直接使用当前目标值。预卷传递前一帧目标，包括建立 Core 残差历史的首帧。增益插值只作用于兼容混音的分离。交付的点位置在 AU 起点更新，整帧保持。
+
+[自写码流](../../tests/fixtures/dts_mode1.hpp)覆盖表中五种组合，每种两帧。与独立 [dca 0.9.0](https://github.com/harletty/harletty-bridge/tree/649fde121078ac78c054ff304a318c6b16e40bc9/dca) 对照的 128 个源平面共 65,536 个 float32 样本逐位相同，20 个位置的笛卡尔分量差小于 10⁻¹²。38,912 个分离后参考床样本的最大绝对差小于 10⁻⁹，18 组角度与选项的目标增益差小于 3 × 10⁻⁸。该对照只验证这些合成输入及指定实现。商业发行素材、连续运动的真实编码规律与商业渲染器的等价性仍待验证。
+
 ## DTS-HD Mode 1 v1
 
 此实验模型从一帧 DTS-HD 的 7.1 兼容混音中分离出 7.1.4 声道床和 1、2 或 4 个点对象。启用 DCA 的 SDK 通过 [C ABI 1.13](../HOST_API.md#dts-hd-mode-1-混合场景) 和 [Python](../PYTHON.md) 交付各自的 PCM。默认声道路径保持原有行为。完整 CLI 用显式选项读取裸流。
@@ -88,7 +127,7 @@ ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-dir
 ### 帧结构和信号
 
 - 主 XLL 和兼容床沿用[固定高度路径](#固定-714-的数值规则)的 48 kHz、512 样本、24 位、双声道集和时钟约束。DCA 负责兼容床，OOA 独立解码附加波形。后端的 `hd_ma` 和 `hd_ma_x_imax` 标签均可能出现。判定依据是 XLL 尾部的实际字段、校验和信号布局。
-- [扩展读取器](../../src/dts/mode1.cpp)按声明顺序解析类型 241 的 D0、D1、D3 单点记录及类型 3 的四路高度映射，验证元数据 CRC。每个对象为单位半径、单位增益。附加记录仅保留存在标志。角度按半度定点数表示，水平向右为正，位置在 AU 起点更新，帧内保持。
+- [扩展读取器](../../src/dts/hd_objects.cpp)按声明顺序解析类型 241 的 D0、D1、D3 单点记录及类型 3 的四路高度映射，验证元数据 CRC。每个对象为单位半径、单位增益。附加记录仅保留存在标志。角度按半度定点数表示，水平向右为正，位置在 AU 起点更新，帧内保持。
 - 两组附加波形的掩码依次为 3、2，私有同步字为 `0x34388c4f`。各组分别读取公共头、组头、NAVI 及分段，依照声明的帧长定位下一组。首组按点索引排列，第二组为 TFL、TFR、TBL、TBR。每组独立校验三个头部的 CRC、分段样本总数和零填充。当前支持单频带、24 位存储、16 至 24 个有效位、低位宽度全零的独立编码组。
 - `ooa_streams inspect dts` 遇到匹配前缀时在资产中输出 `hd_mode1_v1`，包含每组位深与段数、角度码、折叠码及附加记录标志。扩展校验失败时只给出 `error`。此工具可单独检查两组波形。兼容床身份、时钟、联合重构与渲染需用上述读取器验证。
 
@@ -107,7 +146,7 @@ ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-dir
 
 ## XLL 采样精度
 
-[原生 XLL 解码器](../../src/dts/xll.cpp)由 [DTS-UHD 对象](dts-uhd-objects.md)、固定高度扩展和 Mode 1 共用。对象支持 16 或 24 位存储，高度扩展要求 24 位存储。有效位数为 16 至存储位宽。依据 [TS 102 114 表 8-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=124)，分配码的长度取决于存储位宽与声道集数。浮点 PCM 的归一化按有效位数计算。
+[原生 XLL 解码器](../../src/dts/xll.cpp)由 [DTS-UHD 对象](dts-uhd-objects.md)、固定高度扩展和 HD 对象扩展共用。对象支持 16 或 24 位存储，高度扩展要求 24 位存储。有效位数为 16 至存储位宽。依据 [TS 102 114 表 8-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=124)，分配码的长度取决于存储位宽与声道集数。浮点 PCM 的归一化按有效位数计算。
 
 [§§8.4–8.6](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=137) 的单频带数据以 NAVI 中每段、每组的长度为界。先解出高位并完成跨段预测和成对去相关，再按原始声道顺序合入无符号低位。支持固定与逐声道可变分割。每段的低位字节数必须与声道位宽及样本数一致。按公共头指示分别核对高位、低位的 CRC16。制作端若已削减位宽，解码器按剩余码字和削减量恢复量级，丢弃的低位信息无法还原。
 

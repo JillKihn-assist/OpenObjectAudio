@@ -27,12 +27,15 @@ ABI 1.8 分别报告三项 DTS 能力。
 - `dts_decode` 和 `dts_fixed_heights` 分别表示 [DTS 声道解码](../docs/formats/dts.md)和 48 kHz 固定四路高度的 7.1.4 解码。两项均由 `read` 和 `full` SDK 提供。要确认某一帧是否还原了四路高度，读取 `dts_frame_info` 返回的 `standard_heights`。
 - `dts_uhd_objects` 表示 [DTS-UHD 的单呈现 XLL 点对象读取](../docs/formats/dts-uhd-objects.md)。四种 SDK 配置均提供这项能力，直接用 CMake 构建时由 `OOA_BUILD_STREAMS` 控制。创建读取器时显式选择 `OOA_DTS_UHD_OBJECTS`。
 
-[`c_dts.c`](c_dts.c) 展示 4 KiB 分块读取、保留未消费后缀、排空和场景帧释放。参数 `bed` 选择兼容声道，`mode1` 选择 [DTS-HD Mode 1 v1](../docs/formats/dts.md#dts-hd-mode-1-v1) 混合场景，`objects` 选择 DTS-UHD 的 XLL 点对象。
+[`c_dts.c`](c_dts.c) 展示 4 KiB 分块读取、保留未消费后缀、排空和场景帧释放。参数 `bed` 选择兼容声道，`objects` 选择 DTS-UHD 的 XLL 点对象。
+
+读取 DTS-HD 混合场景时，`mode1` 选择 ABI 1.13 的 [Mode 1 v1](../docs/formats/dts.md#dts-hd-mode-1-v1)，`hd-objects` 选择 ABI 1.14 的 [HD Objects v1](../docs/HOST_API.md#dts-hd-objects-v1)。后者还可读取 5.1 单点和 7.1.4 Mode 0 双点。示例按帧统计使用显式折叠系数和按位置估算折叠增益的 AU 数。位置估算得到的床为近似值。
 
 ```sh
 /tmp/ooa-examples/ooa_c_dts input.dts
 /tmp/ooa-examples/ooa_c_dts input.dts bed
 /tmp/ooa-examples/ooa_c_dts input.dts mode1
+/tmp/ooa-examples/ooa_c_dts input.dts hd-objects
 /tmp/ooa-examples/ooa_c_dts input.dtsuhd objects
 ```
 

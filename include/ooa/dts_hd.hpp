@@ -29,6 +29,9 @@ struct DtsXllFrame {
     unsigned segment_size_bits{}, samples_per_segment{}, band_crc{}, fixed_lsb_width{};
     bool scalable_lsb{};
     bool has_core_residual{}; // Complete v1 frame, any channel codes a lossy-core difference.
+    // Union of explicit XLL speaker positions for a one-to-one ExSS asset.
+    // Zero if incomplete. The caller resolves inherited ExSS static fields.
+    unsigned direct_speaker_mask{};
     std::uint64_t byte_count{};
     // Nonzero navi_bytes identifies verified navigation for a complete v1
     // frame with single-band channel sets (up to 96 kHz per set).

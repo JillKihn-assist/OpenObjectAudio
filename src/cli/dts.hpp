@@ -16,8 +16,13 @@ void dts_tracks(const ooa_api_v1 &api, const std::filesystem::path &path, const 
 const DtsTrack &dts_track(const DtsMovie &movie, std::optional<unsigned> stream);
 std::vector<Window> dts_windows(const DtsTrack &track, uint32_t movie_clock);
 
+struct DtsHdProfile {
+    const char *option, *codec, *name;
+    uint32_t abi_minor, query_flag, presentation;
+};
+
 struct DtsOptions {
-    bool hd_mode1{};
+    const DtsHdProfile *hd{}; // Null selects DTS-UHD.
     std::vector<uint8_t> object_ids;
     std::string ranges_file;
     uint64_t interval{24000};

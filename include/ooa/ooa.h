@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 13u
+#define OOA_ABI_MINOR 14u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -683,7 +683,10 @@ enum {
     OOA_DTS_SELECT_OBJECTS = 4u,
     /* ABI 1.13. Query OOA_CAP_DTS_DECODE for OOA_DTS_HD_MODE1_V1.
        This flag applies only to ooa_capability_query. */
-    OOA_DTS_MODE1_SCENE = 8u
+    OOA_DTS_MODE1_SCENE = 8u,
+    /* ABI 1.14. Query OOA_CAP_DTS_DECODE for OOA_DTS_HD_OBJECTS_V1.
+       Use one HD query flag at a time. Neither is a reader config flag. */
+    OOA_DTS_HD_OBJECT_SCENE = 16u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1241,7 +1244,17 @@ enum {
        has a 7.1.4 bed (element 1) and points at one position per AU.
        Point index n maps to element and signal ID 0x100 + n.
        Set required_flags and object_count to zero. */
-    OOA_DTS_HD_MODE1_V1
+    OOA_DTS_HD_MODE1_V1,
+    /* ABI 1.14. Experimental HD objects v1 extends the Mode 1 subset
+       with a 5.1 bed and one D0 point, or a 7.1.4 bed and two Mode 0
+       D1 points. Same IDs and config rules. Read hd_fold on each AU. */
+    OOA_DTS_HD_OBJECTS_V1 = 4
+};
+/* ABI 1.14. How HD point contributions were removed from the bed. */
+enum {
+    OOA_DTS_FOLD_NONE = 0,     /* Channel or UHD presentation. */
+    OOA_DTS_FOLD_EXPLICIT = 1, /* Fold rows carried in the AU. */
+    OOA_DTS_FOLD_POSITION = 2  /* Approximate VBAP gains from point positions. */
 };
 enum { OOA_DTS_MAX_OBJECT_IDS = 32 };
 enum {
@@ -1273,10 +1286,12 @@ typedef struct {
     uint32_t profile, compatibility_fallback, standard_heights, access_unit_bytes;
     /* ABI 1.11. UHD object and group IDs including inherited definitions.
        ID n is bit (n % 32) of word (n / 32). active_ids reports effective
-       activity after selection and group masks. In HD_MODE1_V1 both sets
-       mark the current point indices (0..3). AUTO and COMPATIBILITY_BED
-       leave both sets empty. */
+       activity after selection and group masks. Both HD object presentations
+       mark the current point indices (0..3) in both sets. AUTO and
+       COMPATIBILITY_BED leave both sets empty. */
     uint32_t available_ids[8], active_ids[8];
+    /* ABI 1.14. OOA_DTS_FOLD_* for this AU, independent of standard_heights. */
+    uint32_t hd_fold;
 } ooa_dts_info;
 
 /* create/receive clear the output handle before validation. Frame getters,

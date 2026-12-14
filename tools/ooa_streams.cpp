@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/ac4_probe.hpp>
 #include <ooa/dts_access_unit.hpp>
-#include "../src/dts/mode1.hpp"
+#include "../src/dts/hd_objects.hpp"
 #include <ooa/dts_uhd_probe.hpp>
 #include <ooa/dts_uhd_scene.hpp>
 #include <ooa/eac3_access_unit.hpp>
@@ -139,9 +139,9 @@ void write_bytes(std::FILE* output, const void* data, std::size_t size) {
     if (std::fwrite(data, 1, size, output) != size) throw std::runtime_error("write failed");
 }
 
-void print_mode1(const DtsXllFrame& xll, Bytes exss) {
-    const auto decoded = dts::decode_mode1(xll, exss);
-    std::cout << R"(,"hd_mode1_v1":{)";
+void print_hd_objects(const DtsXllFrame& xll, Bytes exss) {
+    const auto decoded = dts::decode_hd_objects(xll, exss);
+    std::cout << (decoded.mode1_v1() ? R"(,"hd_mode1_v1":{)" : R"(,"hd_objects_v1":{)");
     if (!decoded.error.empty()) {
         std::cout << R"("error":")" << decoded.error << R"("})";
         return;
@@ -152,19 +152,28 @@ void print_mode1(const DtsXllFrame& xll, Bytes exss) {
         std::cout << ']';
     };
     std::cout << R"("object_bits":)" << decoded.objects.bits
-              << R"(,"height_bits":)" << decoded.heights.bits
               << R"(,"object_segments":)" << decoded.objects.segments
-              << R"(,"height_segments":)" << decoded.heights.segments
-              << R"(,"height_codes":)";
-    codes(decoded.height_codes);
+              << R"(,"reference_channels":)" << decoded.bed_channels
+              << R"(,"hd_fold":")" << (decoded.positional ? "position" : "explicit") << '"';
+    if (decoded.has_heights()) {
+        std::cout << R"(,"height_bits":)" << decoded.heights.bits
+                  << R"(,"height_segments":)" << decoded.heights.segments
+                  << R"(,"height_codes":)";
+        codes(decoded.height_codes);
+    }
     std::cout << R"(,"points":[)";
     for (unsigned i = 0; i < decoded.count; ++i) {
         const auto& point = decoded.points[i];
         if (i) std::cout << ',';
         std::cout << R"({"index":)" << i << R"(,"azimuth_code":)" << point.azimuth
-                  << R"(,"elevation_code":)" << point.elevation << R"(,"auxiliary":)" << point.auxiliary
-                  << R"(,"fold_codes":)";
-        codes(point.fold_codes);
+                  << R"(,"elevation_code":)" << point.elevation << R"(,"auxiliary":)" << point.auxiliary;
+        if (decoded.positional) {
+            std::cout << std::setprecision(17) << R"(,"direct":)" << point.direct << R"(,"target_gains":)";
+            codes(point.gains);
+        } else {
+            std::cout << R"(,"fold_codes":)";
+            codes(std::span(point.fold_codes).first(decoded.bed_channels));
+        }
         std::cout << '}';
     }
     std::cout << "]}";
@@ -193,11 +202,13 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
         }
         const auto& xll = asset.xll;
         if (xll.navi_bytes) {
+            if (asset.one_to_one && xll.direct_speaker_mask)
+                std::cout << R"(,"xll_speaker_mask":)" << xll.direct_speaker_mask;
             std::cout << R"(,"xll_tail_bytes":)" << xll.tail_bytes;
             if (xll.aligned_tail_bytes >= 4)
                 std::cout << R"(,"xll_tail_word":)" << xll.aligned_tail_word;
-            if (dts::mode1_prefix(xll))
-                print_mode1(xll, packet.subspan(au.exss_offset));
+            if (dts::hd_object_prefix(xll))
+                print_hd_objects(xll, packet.subspan(au.exss_offset));
         }
         std::cout << '}';
     }

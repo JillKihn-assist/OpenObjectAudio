@@ -69,10 +69,41 @@ void check_channel_sets(Fields& fields, Kind kind, std::size_t data_bytes) {
     }
 }
 
+// TS 102 114 Tables 8-4 and 8-8. Retain the one-to-one interpretation
+// for the decoder, which owns the static ExSS mapping across packets.
+// Other mappings still permit NAVI and payload inspection.
+struct XllSpeakerMap {
+    unsigned mask{}, preceding{};
+    bool complete{true};
+
+    void add(BitReader bits, unsigned channels, unsigned width) {
+        if (!complete) return;
+        std::uint64_t primary, coefficients, hierarchical, type{}, enabled, positions;
+        constexpr unsigned outputs[]{1, 2, 2, 3, 3, 4, 4};
+        complete = false;
+        if (!bits.read(1, primary) || !bits.read(1, coefficients)) return;
+        if (coefficients) {
+            if (!bits.skip(1)) return; // Embedded downmix flag.
+            if (primary && (!bits.read(3, type) || type >= std::size(outputs))) return;
+        }
+        if (!bits.read(1, hierarchical)) return;
+        if (coefficients) {
+            const auto count = primary ? channels * outputs[type] : (channels + 1) * preceding;
+            if (!bits.skip(9 * count)) return;
+        }
+        if (!bits.read(1, enabled) || !enabled || !bits.read(width, positions)) return;
+        const auto speakers = static_cast<unsigned>(positions);
+        if (bit_count(speakers) != channels || (mask & speakers)) return;
+        mask |= speakers;
+        if (hierarchical) preceding += channels;
+        complete = true;
+    }
+};
+
 // Tables 8-1, 8-4 and Figure 8-4. Only the first indicated sync is inspected.
 // The ExSS size bounds our view even when a later frame completes this XLL frame.
 void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXllFrame& xll) {
-    dts::xll::read_common(header, xll);
+    const auto mask_bits = dts::xll::read_common(header, xll);
     if (xll.version != 1) return;
     if (xll.byte_count <= component.header_bytes) throw Failure{"exss_xll_frame_size"};
     if (xll.samples_per_segment > 512) throw Failure{"xll_segment_samples"};
@@ -80,6 +111,7 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
 
     data = data.first(static_cast<std::size_t>(xll.byte_count));
     auto offset = component.header_bytes;
+    XllSpeakerMap mapping;
     bool single_band = true;
     for (unsigned i = 0; i < xll.channel_sets; ++i) {
         auto set = data.subspan(offset);
@@ -99,8 +131,10 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
             throw Failure{"xll_segment_samples"};
         if (rate > 96000) single_band = false;
         fields.skip(2 + 2);
+        mapping.add(fields.bits, channels, mask_bits);
         offset += size;
     }
+    if (mapping.complete) xll.direct_speaker_mask = mapping.mask;
     // Higher rates require band flags after the mapping/downmix matrices.
     if (!single_band) return;
 

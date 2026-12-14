@@ -354,6 +354,10 @@ static void selection(const char* dir, uint8_t* data) {
     const uint32_t members = (1u << 7) | (1u << 11) | (1u << 15);
     const uint32_t parents = UINT32_C(0x80000001); // Group IDs 224 and 255.
     const uint32_t selected[] = {1u << 7, 1u << 11, 0, 1u << 11};
+    const size_t old = offsetof(ooa_dts_info, available_ids);
+    const size_t active = offsetof(ooa_dts_info, active_ids);
+    ooa_dts_info info = {.struct_size = sizeof(info)};
+    const size_t ids_end = active + sizeof(info.active_ids);
     uint32_t offset = 0;
     ooa_frame* first = NULL;
     for (unsigned au = 0; au < 4; ++au) {
@@ -362,8 +366,12 @@ static void selection(const char* dir, uint8_t* data) {
         CHECK(api.dts_push(reader, data + offset, size - offset, &consumed, &frame) == OOA_OK);
         CHECK(frame && consumed && consumed <= size - offset);
         offset += consumed;
-        ooa_dts_info info = {.struct_size = sizeof(info)};
-        CHECK(api.dts_frame_info(frame, &info) == OOA_OK && info.written_size == sizeof(info));
+        CHECK(api.dts_frame_info(frame, &info) == OOA_OK && info.written_size >= ids_end);
+        if (api.abi_minor == OOA_ABI_MINOR) CHECK(info.required_size == sizeof(info));
+        CHECK(info.written_size == (info.required_size < sizeof(info) ? info.required_size : sizeof(info)));
+#if OOA_ABI_MINOR >= 14
+        if (api.abi_minor >= 14) CHECK(info.written_size == sizeof(info) && info.hd_fold == OOA_DTS_FOLD_NONE);
+#endif
         for (unsigned i = 0; i < 8; ++i) {
             CHECK(info.available_ids[i] == (i == 7 ? parents : i == 0 ? members : 0));
             CHECK(info.active_ids[i] == (i == 7 ? parents : i == 0 ? selected[au] : 0));
@@ -374,22 +382,21 @@ static void selection(const char* dir, uint8_t* data) {
     CHECK(offset == size);
     api.dts_destroy(reader);
 
-    // A retained frame owns its ID sets. Older hosts and partial arrays
-    // receive only complete fields, with the original access-unit size.
-    const size_t old = offsetof(ooa_dts_info, available_ids);
-    const size_t active = offsetof(ooa_dts_info, active_ids);
+    // A retained frame owns its ID sets. A partial array or fold field
+    // stays untouched, including when a newer host loads an older library.
     for (size_t n = old; n < sizeof(ooa_dts_info); ++n) {
         ooa_dts_info view;
         memset(&view, 0xcc, sizeof(view));
         view.struct_size = (uint32_t)n;
         CHECK(api.dts_frame_info(first, &view) == OOA_OK);
-        CHECK(view.written_size == (n < active ? old : active) && view.required_size == sizeof(view));
+        CHECK(view.written_size == (n < active ? old : n < ids_end ? active : ids_end));
+        CHECK(view.required_size == info.required_size);
         CHECK(view.profile == OOA_DTS_UHD_XLL && view.access_unit_bytes > 0);
         if (n >= active) CHECK(view.available_ids[7] == parents);
+        if (n >= ids_end) CHECK(view.active_ids[0] == selected[0]);
         for (size_t i = view.written_size; i < sizeof(view); ++i)
             CHECK(((const unsigned char*)&view)[i] == 0xcc);
     }
-    ooa_dts_info info = {.struct_size = sizeof(info)};
     CHECK(api.dts_frame_info(first, &info) == OOA_OK && info.active_ids[0] == selected[0]);
     api.frame_release(first);
 }

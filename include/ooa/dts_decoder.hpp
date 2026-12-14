@@ -19,7 +19,9 @@ enum class DtsPcmProfile {
 
 // compatibility_bed selects the encoded bed before the DTS:X height unfold.
 // hd_mode1_v1 selects the two-layer HD point-object profile explicitly.
-enum class DtsPresentation { automatic, compatibility_bed, hd_mode1_v1 };
+// hd_objects_v1 also supports the 5.1 object carrier and position-derived folds.
+enum class DtsPresentation { automatic, compatibility_bed, hd_mode1_v1, hd_objects_v1 };
+enum class DtsHdFold { none, explicit_rows, position };
 
 struct DtsPoint {
     unsigned index{};
@@ -40,6 +42,7 @@ struct DtsPcmResult {
     unsigned sample_rate{}, frames{}, channels{};
     std::vector<SpeakerRole> speakers{}; // Output order, sides before rears.
     std::vector<float> pcm{}; // Interleaved in speaker order, unity full scale, no clipping.
+    DtsHdFold hd_fold{};
     std::vector<DtsPoint> objects{}; // Separate mono planes, one position per AU.
     DtsDecodeFailure failure{};
     std::size_t error_offset{}; // Relative to this AU.
