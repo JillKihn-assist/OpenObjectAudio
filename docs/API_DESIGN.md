@@ -302,7 +302,7 @@ target context 或实际布局变化通过创建新 renderer 生效，decoder �
 
 首版 decoder 和 renderer 全部在工作线程运行；同一 renderer 的 create/process/drain/reset/diagnostic/destroy 串行调度，可变调用期间保持实例存活。`renderer_process` 有同步、有界输入的调用形态，这一形态本身尚未赋予音频回调资格。
 
-后续实时能力需要实现证明：prepare 阶段完成所有动态分配和几何/语义计划；process 的最大容量、执行时间和后端行为已审计。若选定后端需要逐帧分配或复杂元数据计划，则新增独立的工作线程准备入口与不可变 render plan，实时线程仅执行 DSP。新增入口通过 ABI minor 扩展，既有工作线程 API 保持可用。OAMD 原生渲染器的 C++ 接口已有这一拆分（`OamdRenderer::prepare` 与 `OamdRenderPlan`）；对应 C 入口在目标机器测量完成、可以同时声明实时资格时加入。
+ABI 1.6 为 OAMD 扬声器增加 `renderer_prepare` 和 `render_plan_execute`。工作线程完成动态分配、空间计算与输入持有，回调执行预计算的增益计划。各计划独立，同一计划串行使用。见[计划的生命周期](HOST_API.md#工作线程准备与回调执行)。
 
 实时资格在能力查询中逐实现/配置发布，并附容量与测试配置。帧引用释放、诊断字符串生成、配置变化及资源扩容始终在工作线程完成。
 
@@ -388,6 +388,8 @@ decoder_drained:
 部分输出和基础回退必须由相应意图与策略显式选择。CLI 与宿主使用同一支持判定，报告包含实际输出布局和有效样本数量。
 
 ## 10. ABI 冻结前的验收
+
+逐项证据与尚待验证的范围见 [ABI 验收](ABI_ACCEPTANCE.md)。
 
 | 面向 | 必须证明 |
 | --- | --- |

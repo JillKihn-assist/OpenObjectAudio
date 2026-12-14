@@ -1,0 +1,52 @@
+# libooa C ABI 验收
+
+0.2.0 的 ABI 1.6 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+
+## 逐项核对
+
+| 项目 | 证据 | 判定与缺口 |
+| --- | --- | --- |
+| C 与跨语言 | [C11 安装宿主](../tests/installed/README.md)、[C++20 调用 C 表](../tests/abi/1.5/stream.cpp)、[独立 ctypes](../tests/c_api_ffi.py) 和 [Python 封装](../tests/python_wrapper_tests.py)实际调用共享库。[C 边界](../tests/c_api_allocation_tests.cpp)与 [ADM 读取](../tests/adm_c_api_allocation_tests.cpp)通过静态链接注入真实的分配异常，核对状态、句柄、位置和恢复。 | 部分覆盖。分配失败的直接证据集中在帧、解码、通用场景渲染和 ADM 读取。新建及替换 OAMD 计划时的分配失败、后端其他异常跨 C 边界的映射仍需验证。 |
+| 版本 | [C 前缀测试](../tests/c_api_tests.c)核对错误主次版本、未知必需标志及重复写入短输出。[ABI 1.5 宿主](../tests/abi/1.5/host.c)核对表尾前后一字节、两个不同大小的描述共用加宽步长和采样步长默认值。构建树和安装目录均运行 1.1 至 1.5 头文件编译的 C 宿主。 | 已覆盖这些前缀与协商规则。另有 [1.4 二进制](../tests/abi/1.4/clients/README.md#旧二进制)和下文的 1.5 双向换库。正式候选仍需逐平台换库记录。 |
+| 输入 | [旧表流测试](../tests/abi/1.5/stream.cpp)用同一码流分别输入完整 AU、整段字节、单字节和固定种子的随机分块。AU 整包接受，字节流按消费数推进，遇到 `OOA_NEED_OUTPUT` 确认零消费，先取输出再原样重试。两路重构 PCM 覆盖预滚动和滤波尾部，按样本比较。[播放宿主](../tests/player_host.c)另对照 1、7、4096 字节分块和连续播放。 | 已覆盖三 AU 合成流和播放宿主用例。 |
+| 帧所有权 | [持续流测试](../tests/stream_lifetime_tests.cpp)在 decoder reset 和销毁后重读保留帧的 PCM、元数据和来源。[跨线程测试](../tests/abi/1.5/frame_threads.cpp)让两个线程分别持有引用并读取同一场景帧，最后由工作线程释放，通过该线程的 `operator delete` 观察句柄回收。 | 已覆盖。线程测试使用静态链接的 C 接口，回收观测限于帧句柄。 |
+| 时间 | [旧表流测试](../tests/abi/1.5/stream.cpp)从 90 kHz 时钟的 `2^53 + 1` tick 起步，以 720 kHz 整数时钟核对 48 kHz 帧时间。[原生时序](../tests/c_api_metadata_tests.cpp)核对 JOC 配置 0…4 的负起点、尾长与有效区间。[渲染测试](../tests/oamd_renderer_tests.cpp)覆盖跨帧斜坡，[场景 C 测试](../tests/scene_c_api_tests.c)覆盖时钟极值附近的单样本变化。[CLI](../tests/cli_tests.py)将同一 3072 样本输入的两种 MP4 编辑分别与原始 PCM 切片比较，并测 Matroska 整块裁剪和 raw 内容长度未知。 | 已覆盖所列时基和裁剪场景。容器裁剪归宿主，解码器交付 codec 有效区间。 |
+| 增益 | [旧表流测试](../tests/abi/1.5/stream.cpp)为同一 JOC 数据设置 `x=5, y=0`。两种策略分别给出 2 和 1，核对 `frame_gain`、reset 后的记录、两路 PCM 的 2 倍幅度关系及各自折叠到立体声的 0.5 系数。尾帧只带后端记录。[重构向量](../tests/joc_signal_decoder_tests.cpp)另测增益变化与 LFE。 | 已覆盖该组合。后端 DRC、target level 和 heavy compression 的公开记录对应关闭状态。可变增益斜坡与 LFE 的独立数值对照位于重构组件层。 |
+| 布局 | [C11 宿主](../tests/c_api_tests.c)核对 2、6、8、10 等实际缓冲、短容量零提交和原帧重试。[扬声器几何](../tests/renderer_tests.cpp)和 [CLI](../tests/cli_tests.py)区分侧、后、顶前、顶侧方向。[计划执行](../tests/oamd_plan_c_api_tests.cpp)对照 2、6、8、10、12、16 路平面及交错输出。 | 已覆盖离线 PCM。物理设备与接线由宿主验收。 |
+| 语义 | [元数据与诊断](../tests/c_api_metadata_tests.cpp)分别触发未知 OAMD 元素、未支持版本、损坏 AU、截断输入和绑定缺口。检查模式保留可解析的独立载荷及原始位位置，严格模式拒绝缺少必要语义的场景。[解码会话](../tests/decoder_session_tests.cpp)核对部分可解析的输入。 | 部分覆盖。未知元素以 `OOA_UNSUPPORTED` 和 `OOA_ISSUE_UNKNOWN_ELEMENT` 表示。设计中的三态能力查询仍需定型，当前能力结构只有 `supported`。部分[排除项](PROFILE.md#排除项与诊断)只在组件层验证。 |
+| 生命周期 | [解码会话](../tests/decoder_session_tests.cpp)、[C11 宿主](../tests/c_api_tests.c)、[播放宿主](../tests/player_host.c)和 [Python](../tests/python_wrapper_tests.py)覆盖首次配置、错误 ID、重复 finish、EOF 与待确认配置并存、连续两次配置变化、过期 epoch、seek 和重置。取消及故障恢复见[持续流测试](../tests/STREAM_LIFETIME.md)。 | 已覆盖这些状态序列。新计划的失效、生产端销毁后重放和容量重试见[计划测试](../tests/oamd_plan_c_api_tests.cpp)。 |
+| 节目与空间上下文 | [C11 宿主](../tests/c_api_tests.c)选择两个可辨识节目，[Python](../tests/python_wrapper_tests.py)对照 PCM 并请求缺席节目。[场景 C 测试](../tests/scene_c_api_tests.c)区分参考屏幕和重放屏幕，[几何测试](../tests/renderer_tests.cpp)对照名义与实装方向，[OAMD 坐标测试](../tests/oamd_coordinates_tests.cpp)覆盖缺失必要屏幕。 | 部分覆盖。OAMD 必要屏幕缺失与实装方向的证据主要来自 C++ 组件，还需通过公开 C 表核对拒绝结果和恢复。 |
+| 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
+
+## 双向换库
+
+[ABI 1.5 头](../tests/abi/1.5/ooa/ooa.h)取自 `3eaf467d0dcb4973ce4f14b6a2ae5cd2031513cb`。该快照的函数表以 `renderer_add_head_pose` 结尾。1.6 在其后追加 `render_plan_create`、`render_plan_destroy`、`renderer_prepare` 和 `render_plan_execute`。较早的 1.5 开发版本也有更短的表，调用可选函数前应确认整个指针落在 `written_size` 内，指针有效且对应能力可用。
+
+[交叉验证脚本](../tests/abi/1.5/cross.py)以两个独立的 CMake 包分别编译并链接同一份 C11 宿主，每个二进制各运行两次。脚本用函数表中的 `query_capability` 定位实际加载的模块，和各自安装包导入的共享库按文件身份核对。已有当前版本安装目录时，在仓库根目录运行以下命令。旧提交须在本地可用。
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/source"
+git archive 3eaf467d0dcb4973ce4f14b6a2ae5cd2031513cb | tar -x -C "$work/source"
+cmake -S "$work/source" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+cmake --build "$work/build" --config Release --parallel 2
+cmake --install "$work/build" --config Release --prefix "$work/old SDK"
+python3 tests/abi/1.5/cross.py --old-sdk "$work/old SDK" --sdk /path/to/current-sdk --work "$work/clients"
+```
+
+2026-12-14，macOS arm64、Apple Clang 21，旧版使用默认核心，新版使用完整 Release SDK。两版函数表分别为 648 和 680 字节，最后一个 1.5 函数的偏移均为 640。四次运行均通过。表中尺寸适用于本次平台，宿主使用 `sizeof` 和 `offsetof` 计算容量。
+
+| 链接时的 SDK | 运行时的库 | 实际行为 |
+| --- | --- | --- |
+| 1.5 | 1.5 | 读取 648 字节，创建双声道帧并逐样本核对，核心报告场景渲染不可用。 |
+| 1.5 | 1.6 | 写入 648 字节，报告完整表更大。调用旧表最后一项，立体声渲染器拒绝头部姿态，后续 PCM 正确。 |
+| 1.6 | 1.5 | 要求 1.6 返回 `OOA_ABI_MISMATCH` 并清空表。改用最低版本 1.5 后得到 648 字节，新表尾保持空指针，新能力查询返回 `OOA_UNSUPPORTED`，旧帧接口正常工作。 |
+| 1.6 | 1.6 | 协商完整表，四个新增入口可见，旧帧接口和立体声 PCM 正确。 |
+
+[Core 工作流](../.github/workflows/core.yml)在默认核心配置上构建固定的 1.5 实现与当前实现，并运行同一组换库测试。默认核心只验证协商、实际加载路径、帧数据与可选模块缺席时的行为。渲染输出另由完整配置覆盖。
+
+## 冻结前的决策
+
+1. 以最终头文件和库确定结构布局、常量、能力查询与错误语义。对照上述部分覆盖项补齐故障和上下文验证，列明与设计草案的差异。
+2. 每项公开操作需要两个实际消费者的行为证据。1.6 的扬声器计划由[跨线程测试](../tests/oamd_plan_c_api_tests.cpp)和 [C11 播放宿主](../tests/player_host.c)验证。后者在 1、7、4096 字节分块、5.1.4 转 9.1.6 以及 200 轮跳转中对照同步 PCM。新旧宿主的独立集成仍需按产品负载验收。
+3. 在 Linux x64、macOS arm64 和 Windows x64 上，以同一候选提交复核安装、换库和实际调用。将选定版本的头与消费者保留为后续兼容基线。首个稳定 profile 的语料、参考对照及发布条件另见 [M6 核对表](PROFILE.md#m6-核对表)。实时能力另按[测量要求](../tests/REALTIME.md)判定。

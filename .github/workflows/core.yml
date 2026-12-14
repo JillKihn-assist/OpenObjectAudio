@@ -75,3 +75,21 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/ooa SDK" -DOOA_EXPECTED_FEATURES=none
           cmake --build "$RUNNER_TEMP/ooa-abi-1.4" --config Release --parallel 2
           ctest --test-dir "$RUNNER_TEMP/ooa-abi-1.4" -C Release --output-on-failure
+
+      # Use the last ABI 1.5 implementation to test both loader directions.
+      # Checkout follows the current build so its sources stay out of package metadata.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 3eaf467d0dcb4973ce4f14b6a2ae5cd2031513cb
+          path: old-abi-1.5
+          persist-credentials: false
+
+      - name: Run ABI 1.5 and current hosts against both libraries
+        run: |
+          set -euo pipefail
+          cmake -S old-abi-1.5 -B "$RUNNER_TEMP/old-core" -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/old-core" --config Release --parallel 2
+          cmake --install "$RUNNER_TEMP/old-core" --config Release --prefix "$RUNNER_TEMP/old SDK"
+          sdk="$RUNNER_TEMP/ooa SDK"
+          if [[ "${{ matrix.runner }}" == ubuntu-24.04 ]]; then sdk="$RUNNER_TEMP/install/core-release"; fi
+          python3 tests/abi/1.5/cross.py --old-sdk "$RUNNER_TEMP/old SDK" --sdk "$sdk" --work "$RUNNER_TEMP/abi-swap"

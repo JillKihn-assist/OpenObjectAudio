@@ -35,7 +35,7 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 | semantic binding | 原生适配器已实现并验证 | 载体关联、slot/信号、时间和覆盖区间；时间前驱下的有效端点已实现；通用场景转换继续推进 |
 | ADM/BW64 | 可选 C ABI 1.4 与实验性 C++ SDK | polar 与 Cartesian 点对象、块内固定或按 jumpPosition 渐变增益的 ADM DirectSpeakers、programme、互补对象选择、alternativeValueSet、CHNA/pack 关联、精确时间及 seek。C 读取器从宿主 `read_at` 回调取数据，可持有帧与来源元数据。点对象与 DirectSpeakers 可渲染到 2 至 16 路目标，7.1.4 与 9.1.6 的增益与 Python EAR 一致 |
 | IAMF/OAR | 可选 C ABI 1.3/1.5、实验性 C++ SDK 与完整配置 CLI | C 接口接收原始描述符与时间单元，ABI 1.5 另提供描述符目录与普通和分片 MP4 中 IAMF 轨的样本表，C++ SDK 与 CLI 同样读取 MP4。支持 IAMF 允许采样率下的 LPCM、Opus、FLAC 与 AAC-LC（FFmpeg 的 AAC 解码器）、mix presentation 选择、渲染前元素 PCM、子块位置和增益（OAR 渲染 STEP、线性与贝塞尔动画）。OAR 提供六种扬声器布局（含 9.1.6）与双耳输出。对象元素的位置（极坐标大圆弧、笛卡尔与贝塞尔路径）与 dB 增益曲线按 IAMF 原语义绑定到通用场景，布局代码 0–8 的声道元素绑定为具名声道床，可伸缩声道元素按回放布局选层。场景元素可经 OAR 渲染，并绑定为通用场景的 HOA 元素（ACN/SN3D 分量） |
-| C ABI / `ooa` CLI | 0.2.0 / ABI 1.5 开发预览 | 函数表、会话、原生视图及 CLI 的文件解复用与导出已实现。ABI 1.3 追加 IAMF/OAR，ABI 1.4 追加 ADM，ABI 1.5 追加 IAMF 描述符目录与 MP4，保留 ABI 1.1 至 1.4 的函数表前缀 |
+| C ABI / `ooa` CLI | 0.2.0 / ABI 1.6 开发预览 | 函数表、会话、原生视图及 CLI 的文件解复用与导出已实现。ABI 1.3 追加 IAMF/OAR，ABI 1.4 追加 ADM，ABI 1.5 追加 IAMF 描述符目录与 MP4，ABI 1.6 追加原生双耳与扬声器计划，保留 ABI 1.1 至 1.5 的函数表前缀 |
 
 当前载体、节目、算法与布局边界集中记录在[支持矩阵](SUPPORT.md)。所有构建/测试结果以对应版本的命令输出为准；稳定发布按 M6 的各项门槛验收。
 
@@ -193,10 +193,10 @@ CLI 子命令按实际实现逐项提供：
 | P0 | ADM/BW64 | `adm_direct_polar_v1` 提供点对象和 ADM DirectSpeakers 的实际 TrackUID/PCM 绑定、programme、精确块时序、分块与 seek。通过 [C11 宿主接口](HOST_API.md#admbw64-的-c-接口)和实验性 C++ SDK 消费；以独立数值对照、安装迁移和各平台构建结果验收 |
 | P0 | 既有格式和接口 | 新依赖组合下保留 JOC 原生 profile、旧 C ABI 和独立宿主行为 |
 | P1.1 | IAMF 与 OAR | 已实现原始 IAMF 与 OAR 的 [C 宿主入口](HOST_API.md#iamfoar-的-c-接口)，Linux、macOS 与 Windows 的完整 SDK 均通过迁移后的[独立 C11 安装消费](../tests/installed_iamf_c/README.md)，见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。ABI 1.5 加入描述符目录与 MP4 中 IAMF 轨的样本表 |
-| P1.2 | 耳机渲染 | OAR 已提供 48 kHz 双耳输出，块长为 32–16384 样本，位置每块更新一次。通用场景（ADM、HOA、声道床等）经 libear 的虚拟扬声器接到同一双耳渲染器，帧长不限，C、Python 与 ADM 命令行可用，见[双耳输出](rendering.md#双耳输出)。三套嵌入滤波器按名称选择，记录来源、映射与摘要，场景渲染可在播放中切换；其测量来源数据集尚未公开。两条双耳路径接受宿主给出的头部姿态，相邻姿态间插值，每块更新。外部 HRTF/BRIR 数据另行验收 |
+| P1.2 | 耳机渲染 | JOC 可经 7.1.4 虚拟声道床输出双耳。OAR 已提供 48 kHz 双耳输出，块长为 32–16384 样本，位置每块更新一次。通用场景（ADM、HOA、声道床等）经 libear 的虚拟扬声器接到同一双耳渲染器，帧长不限，C、Python 与 ADM 命令行可用，见[双耳输出](rendering.md#双耳输出)。三套嵌入滤波器按名称选择，记录来源、映射与摘要，场景渲染可在播放中切换；其测量来源数据集尚未公开。两条双耳路径接受宿主给出的头部姿态，相邻姿态间插值，每块更新。外部 HRTF/BRIR 数据另行验收 |
 | P1.3 | 通用 HOA 场景绑定 | IAMF 场景元素已有原生 OAR 路径，并绑定为通用场景的 HOA 元素（ACN/SN3D，C 与 Python 接口可读出与创建），通用场景渲染器按 BS.2127 的 AllRAD 设计解码到扬声器，双耳输出经虚拟扬声器得到 |
 | P2 | S-ADM | 实验性 C++ SDK 已有进程内的帧读取原型，含独立 PCM 的同步合同、状态保持、增量更新和重同步，见 [S-ADM 帧序列](formats/adm-bw64.md#s-adm-帧序列)；分块帧与各运输方式逐项增加 |
-| P2 | TrueHD 对象音频 | presentation 与真实对象信号、OAMD/ISF、随机访问、时钟和语义绑定 |
+| P2 | [TrueHD 对象音频](formats/truehd.md) | presentation 与真实对象信号、OAMD/ISF、随机访问、时钟和语义绑定 |
 | P2 | MPEG-H、DTS:X | 具体 transport/profile 的渲染前接口、可用参考、交互/重构工具和分发资格 |
 
 P0 先闭合一个完整消费链路。后续方向以可验证的接口和素材推进，成熟 decoder 的目标 PCM 接口与对象信号输出分别验收。
@@ -223,7 +223,7 @@ P0 先闭合一个完整消费链路。后续方向以可验证的接口和素�
 2. 官方QWIN/Huffman附件已取得；归档其哈希、来源，以及[ETSI软件版权政策](https://www.etsi.org/resources/intellectual-property-rights/)对该附件和实现用途的适用条款与notice，第三方表格许可单独保留。
 3. 公共流式场景交换格式：CLI 实际导出消费者形成后，选择成熟容器与最小 metadata schema；保留有损转换报告。
 4. 完整 renderer 的共同语义范围：先核实 libear 实际能力，再决定补齐组件或引入其他实现。
-5. 实时准备与执行的最终接口：以真实 renderer 的状态、分配和性能测试决定，初期使用工作线程。OAMD 原生渲染器已拆分并通过零分配与逐位等价测试，C 入口与能力声明等待目标机器的回调测量，见[准备与执行测试](../tests/REALTIME.md)。
+5. 实时准备与执行的最终接口：以真实 renderer 的状态、分配和性能测试决定，初期使用工作线程。OAMD 原生渲染器已拆分并通过零分配与逐位等价测试，C 入口已在 ABI 1.6 提供，整体实时资格仍待目标机器的回调测量，见[准备与执行测试](../tests/REALTIME.md)。
 6. 平台与 ABI 发布矩阵：macOS arm64 与 Ubuntu 24.04 arm64 的完整 Release SDK 已验证；ABI 1.4 的完整 SDK 在 Linux x64、macOS arm64 与 Windows x64 的 CI 中通过（Linux 另含 ASan/UBSan），默认核心另覆盖 Linux arm64 与 Python 3.9，见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。Linux CI 另构建只含读取器的配置与只含 ADM 读取的配置，两者都运行 ABI 1.4 宿主的源码与已编译二进制，见[验证记录](VALIDATION.md#abi-14-宿主与最小依赖组合)。首个稳定 profile 的平台清单见[支持平台](PROFILE.md#支持平台)；其余最小依赖组合继续确定。
 
 这些问题各自具有完成阶段和证据门槛。阶段推进以实际交付和测试结果更新，代码量与单个演示输出只作为进度信息。

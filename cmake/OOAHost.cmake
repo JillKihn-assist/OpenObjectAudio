@@ -83,7 +83,7 @@ if(BUILD_TESTING)
     add_test(NAME ooa.c_api COMMAND ooa_c_api_tests "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3"
         "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
     # Compile old hosts with the exact shipped headers and run them against the current binary.
-    foreach(minor IN ITEMS 1 2 3 4)
+    foreach(minor IN ITEMS 1 2 3 4 5)
         set(target ooa_c_api_abi_1_${minor}_tests)
         add_executable(${target} tests/c_api_tests.c)
         target_compile_features(${target} PRIVATE c_std_11)
@@ -96,6 +96,11 @@ if(BUILD_TESTING)
         add_test(NAME ooa.c_api_abi_1_${minor} COMMAND ${target} "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3"
             "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
     endforeach()
+    add_executable(ooa_frame_threads_tests tests/abi/1.5/frame_threads.cpp)
+    target_include_directories(ooa_frame_threads_tests BEFORE PRIVATE "${PROJECT_SOURCE_DIR}/tests/abi/1.5")
+    target_compile_features(ooa_frame_threads_tests PRIVATE cxx_std_20)
+    target_link_libraries(ooa_frame_threads_tests PRIVATE ooa_c Threads::Threads)
+    add_test(NAME ooa.frame_threads COMMAND ooa_frame_threads_tests)
     add_executable(ooa_oamd_plan_c_api_tests tests/oamd_plan_c_api_tests.cpp)
     target_compile_features(ooa_oamd_plan_c_api_tests PRIVATE cxx_std_20)
     target_link_libraries(ooa_oamd_plan_c_api_tests PRIVATE ooa_c Threads::Threads)
@@ -189,6 +194,12 @@ if(BUILD_TESTING)
     target_link_libraries(ooa_c_api_metadata_tests PRIVATE ooa_shared)
     add_test(NAME ooa.c_api_metadata COMMAND ooa_c_api_metadata_tests)
     if(TARGET ooa_decoder_session AND TARGET ooa_oamd_renderer AND OOA_ETSI_TABLES_DIR)
+        add_executable(ooa_abi_1_5_stream_tests tests/abi/1.5/stream.cpp)
+        target_include_directories(ooa_abi_1_5_stream_tests BEFORE PRIVATE "${PROJECT_SOURCE_DIR}/tests/abi/1.5")
+        target_compile_features(ooa_abi_1_5_stream_tests PRIVATE cxx_std_20)
+        target_link_libraries(ooa_abi_1_5_stream_tests PRIVATE ooa_shared)
+        add_test(NAME ooa.abi_1_5_stream COMMAND ooa_abi_1_5_stream_tests
+            "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
         add_executable(ooa_stream_lifetime_tests tests/stream_lifetime_tests.cpp)
         target_compile_features(ooa_stream_lifetime_tests PRIVATE cxx_std_20)
         target_link_libraries(ooa_stream_lifetime_tests PRIVATE ooa_shared)
@@ -295,8 +306,9 @@ endif()
 
 if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
-            ooa_oamd_plan_c_api_tests
             ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
+            ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_abi_1_5_stream_tests
+            ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
             ooa_stream_lifetime_tests ooa_adm_lifetime_tests ooa_iamf_lifetime_tests ooa_cli ooa_cli_fixture)

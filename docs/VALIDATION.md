@@ -152,6 +152,19 @@ Linux 验证在禁止联网的运行容器内完成，源目录只读；依赖�
 
 [安装消费工程](../tests/installed/README.md)复用现有 C 与 ctypes 行为测试。[基础工作流](../.github/workflows/core.yml)在 Ubuntu x64、Ubuntu arm64 和 macOS 标签上构建默认核心、执行测试、迁移安装目录后运行 SDK 消费测试。工作流中的命令已在本地 macOS arm64 和 Linux arm64 实际通过；[GitHub Actions 的 45d541a 运行](https://github.com/SamKuler/OpenObjectAudio/actions/runs/46157846440)已在 Ubuntu x64、Ubuntu arm64 与 macOS 三个任务中通过默认核心和迁移安装消费测试。Linux x64 完整后端的 Release 与 ASan/UBSan 结果见 [SDK 构建入口](#linux-x64-完整后端)。Linux arm64 sanitizer、其他架构、Windows 和跨平台内存趋势继续独立验证。
 
+## ABI 1.6 原生耳机与扬声器计划
+
+2026-12-14，macOS arm64、Apple Clang 21。输入为仓库自写的 `tests/c_api_room.ec3`，完整重构包含顶后声道床。以两种方式生成耳机 PCM，第一种在原生 renderer 内以 7.1.4 馈入双耳滤波器，第二种按扬声器角色从 7.1.4 PCM 重建具名床后使用场景双耳接口。两者共用 liboar，覆盖信号来源、路由和时间对齐。商业渲染等价性需要独立参考。
+
+| 验证 | 结果 |
+| --- | --- |
+| [Python 双耳](../tests/python_wrapper_tests.py) | 四个原生算法、三套滤波器、32/256/1024/16384 样本块长的 48 组对照含尾音逐字节相同 |
+| [CLI](../tests/cli_tests.py) | 单 AU、连续双 AU 在三套滤波器下均与独立写入 ADM 轨的相同信号逐样本一致。默认滤波块延迟 255 样本，单 AU 裸流按解码范围导出 2688 样本，连续双 AU 为 4224 样本。容器另按编辑区间裁剪 |
+| [虚拟扬声器](../tests/scene_binaural_tests.cpp) | 分别激励 12 个角色，对照逆序输入、负时钟、有效区间、头部姿态、切换滤波器与排空 |
+| [C 计划执行](../tests/oamd_plan_c_api_tests.cpp) | 六种布局、普通帧和尾帧、平面和交错共 24 个输出逐位等于同步渲染，短缓冲与错误步长保持输出。执行线程的普通 C++ 分配与释放计数均为零 |
+
+旧宿主的函数表协商、换库、帧释放和失败恢复见 [ABI 验收](ABI_ACCEPTANCE.md)。资源观测见[长流测试](../tests/STREAM_LIFETIME.md)，回调周期实测见[执行测试](../tests/REALTIME.md)。
+
 ## 播放宿主
 
 [`tests/player_host.c`](../tests/player_host.c) 只用 `ooa/ooa.h` 完成播放器的操作：以 `access_unit_probe` 建立访问单元索引并列出节目，把节目 0 播放到 5.1.4，seek（0–4 个单元的预滚动），切换到 9.1.6（新渲染器先渲染 0–4 个保留帧并丢弃其输出），最后排空。每项结果都与整段连续播放逐样本比较。构建树中的 `ooa.player_host` 与迁移后安装目录中的 `ooa.installed_player` 运行自写流：`c_api_room.ec3` 的单个访问单元重复 48 次，JOC 序号连续；`ooa.player_host_configurations` 让序号在第 16、32 份重新开始，共三个配置。两个完整 SDK 工作流另在 Dolby Encoding Engine 编码的 `dee_joc_916.ec3`（50 个单元）上运行宿主。
