@@ -10,10 +10,32 @@
 namespace ooa {
 using Error = OamdRenderError;
 
+std::string_view truehd_render_error(OamdRenderError code) noexcept {
+    using enum OamdRenderError;
+    switch (code) {
+    case none: return {};
+    case missing_metadata: return "missing_metadata";
+    case reserved_metadata: return "reserved_metadata";
+    case unsupported_element: return "unsupported_element";
+    case ambiguous_frame_controls: return "ambiguous_frame_controls";
+    case missing_isf_matrix: return "missing_isf_matrix";
+    case unsupported_balance: return "unsupported_balance";
+    case unsupported_warp: return "unsupported_warp";
+    case missing_screen: return "missing_screen";
+    case undefined_position: return "undefined_position";
+    case empty_zone: return "empty_zone";
+    case numeric_overflow: return "numeric_overflow";
+    case invalid_isf_matrix: return "invalid_isf_matrix";
+    case unsupported_isf_trim: return "unsupported_isf_trim";
+    default: return "invalid_render_configuration";
+    }
+}
+
 struct TruehdRenderer::State {
     std::shared_ptr<const oamd_render::Target> target;
     std::optional<OamdTargetScreen> screen;
     OamdColdStart cold_start;
+    bool assume_au_offset;
     std::uint64_t epoch;
     TruehdDecoder decoder{TruehdPresentation::fourth};
     struct Event {
@@ -40,11 +62,12 @@ struct TruehdRenderer::State {
         if (!au.oamd) return {};
         const auto& frame = au.oamd->frame;
         const auto& config = au.oamd->config;
-        if (!config.sample_offset) return "missing_oamd_offset";
+        if (!config.sample_offset && (!assume_au_offset || config.frame_aligned == false))
+            return "missing_oamd_offset";
         if (config.duration) return "unsupported_oamd_duration";
         OamdRenderDiagnostic diagnostic;
         render_error = oamd_render::check_source(frame, diagnostic);
-        if (render_error != Error::none) return "invalid_oamd_source";
+        if (render_error != Error::none) return truehd_render_error(render_error);
         const auto [objects, error] = detail::truehd_objects(frame);
         if (!objects) return error;
 
@@ -52,11 +75,11 @@ struct TruehdRenderer::State {
         // order. Require the same predecessor in presentation time. All past
         // activations precede this AU since both offsets are nonnegative.
         for (const auto& update : objects->updates) {
-            const auto start = au.output_sample + *config.sample_offset + update.start_sample;
+            const auto start = au.output_sample + config.sample_offset.value_or(0) + update.start_sample;
             if (!pending.empty() && start <= pending.back().start) return "conflicting_oamd_time";
             oamd_render::Matrix gains;
             render_error = oamd_render::calculate(*target, screen, frame, update, frame, gains, diagnostic);
-            if (render_error != Error::none) return "oamd_endpoint";
+            if (render_error != Error::none) return truehd_render_error(render_error);
             pending.push_back({start, au.byte_offset, update.ramp_samples, std::move(gains)});
         }
         return {};
@@ -66,6 +89,7 @@ struct TruehdRenderer::State {
         result.epoch = epoch;
         result.output_sample = au.output_sample;
         result.frames = au.frames;
+        result.substream_mask = au.substream_mask;
         result.channels = static_cast<unsigned>(target->layout.size());
         if (ramp.target.empty()) ramp.target.assign(au.channels, std::vector<float>(result.channels));
 
@@ -102,7 +126,7 @@ struct TruehdRenderer::State {
 TruehdRenderer::TruehdRenderer(std::unique_ptr<State> state) : state_(std::move(state)) {}
 TruehdRenderer::~TruehdRenderer() = default;
 
-TruehdRendererSetup TruehdRenderer::create(OamdRenderConfig config) {
+TruehdRendererSetup TruehdRenderer::create(OamdRenderConfig config, bool assume_au_offset) {
     if (config.sample_rate != 48000) return {Error::invalid_sample_rate, {}};
     auto [error, target] = oamd_render::setup(config);
     if (error != Error::none) return {error, {}};
@@ -111,6 +135,7 @@ TruehdRendererSetup TruehdRenderer::create(OamdRenderConfig config) {
     state->screen = config.screen;
     state->cold_start = config.cold_start;
     state->epoch = config.epoch;
+    state->assume_au_offset = assume_au_offset;
     return {Error::none, std::unique_ptr<TruehdRenderer>(new TruehdRenderer(std::move(state)))};
 }
 

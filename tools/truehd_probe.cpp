@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/truehd_probe.hpp>
 #include "truehd_slots.hpp"
+#include "../src/cli/truehd_input.hpp"
 #include "../src/truehd_oamd.hpp"
 
 #include <algorithm>
@@ -133,13 +134,17 @@ constexpr auto usage =
     "ooa_truehd_probe [--units] [--require-fourth | --require-dynamic]\n"
     "                 [--embedded-oamd | --oamd payload.bin [--anchor-au N --sample-offset S]] input.thd\n"
     "Inspect TrueHD FBA file headers as JSON Lines. No PCM decoding.\n"
+#ifdef OOA_TRUEHD_CONTAINERS
+    "MKV/MP4: --stream N selects the zero-based stream. Byte offsets are elementary-stream offsets.\n"
+#endif
     "--units includes minor syncs. --oamd compares declared slots against one raw OAMD payload.\n"
     "--embedded-oamd requires a matching in-band Evolution v0 payload and reports explicit offsets.\n"
     "At 48 kHz, time external updates relative to AU N (zero-based, including minor syncs)\n"
     "plus S samples (nonnegative). The caller supplies both the payload and its timing.\n";
 } // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
+    TruehdRange selection;
     bool all_units = false, require_fourth = false, require_dynamic = false, embedded = false;
     const char* path = nullptr;
     const char* oamd = nullptr;
@@ -150,7 +155,12 @@ int main(int argc, char** argv) {
             std::cout << usage;
             return 0;
         }
-        if (arg == "--units") all_units = true;
+        if (arg == "--stream" && i + 1 < argc) {
+            if (!selection.parse(arg, argv[++i])) {
+                std::cerr << usage;
+                return 2;
+            }
+        } else if (arg == "--units") all_units = true;
         else if (arg == "--embedded-oamd") embedded = true;
         else if (arg == "--require-fourth") require_fourth = true;
         else if (arg == "--require-dynamic") require_dynamic = true;
@@ -196,13 +206,15 @@ int main(int argc, char** argv) {
     std::uint64_t payloads{}, last_target{};
     std::uint64_t units{}, majors{}, last_major{}, prefix{};
     std::optional<Anchor> anchor;
-    std::array<std::uint8_t, 16384> block;
-    while (input.read(reinterpret_cast<char*>(block.data()), block.size()) || input.gcount()) {
-        auto bytes = std::span(block).first(static_cast<std::size_t>(input.gcount()));
+    TruehdInput source(input, path, selection);
+    const auto stream = source.stream_index();
+    for (;;) {
+        auto bytes = source.next();
+        if (bytes.empty()) break;
         // §5.2 gives priority to a major sync at byte 4 even if the length word
         // resembles the optional timestamp. Preserve the timestamp as raw hex.
         constexpr std::array<std::uint8_t, 4> fba{0xf8, 0x72, 0x6f, 0xba};
-        if (!units && bytes.size() >= 2 && bytes[0] == 1 && bytes[1] == 0x10 &&
+        if (!stream && !units && bytes.size() >= 2 && bytes[0] == 1 && bytes[1] == 0x10 &&
             (bytes.size() < 8 || !std::equal(fba.begin(), fba.end(), bytes.begin() + 4))) {
             if (bytes.size() < 16) return fail("short_timestamp", 0);
             constexpr auto digits = "0123456789abcdef";
@@ -221,6 +233,9 @@ int main(int argc, char** argv) {
             if (anchor_au == units) anchor = Anchor{units, result.unit.output_sample, *sample_offset};
             ++units;
             const auto& map = probe.presentations();
+            // Retire the container runs for this nominal AU. Header inspection
+            // has no decoded tail and reports the original coded clock.
+            if (stream) source.select(map.samples_per_unit, [](unsigned, unsigned) { return true; });
             if (result.unit.major) {
                 if (majors && units != 2 && units - last_major < 8)
                     return fail("short_major_interval", result.byte_offset);
@@ -261,10 +276,6 @@ int main(int argc, char** argv) {
             }
         }
     }
-    if (input.bad()) {
-        std::cerr << "FBA read error\n";
-        return 2;
-    }
     const auto end = probe.finish();
     if (end.status == TruehdStatus::error) return fail(end.error, prefix + end.byte_offset);
     const auto& map = probe.presentations();
@@ -279,7 +290,11 @@ int main(int argc, char** argv) {
               << R"(,"bytes":)" << prefix + end.byte_offset
               << R"(,"access_units":)" << units << R"(,"major_syncs":)" << majors
               << R"(,"nominal_samples":)" << units * map.samples_per_unit;
+    if (stream) std::cout << R"(,"stream":)" << *stream << R"(,"byte_coordinates":"elementary")";
     if (embedded) std::cout << R"(,"embedded_oamd_payloads":)" << payloads;
     std::cout << R"(,"oamd_slots_checked":)" << (oamd || embedded ? "true" : "false") << "}\n";
     return std::cout.flush() ? 0 : 2;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
 }

@@ -61,11 +61,13 @@ bool InputFile::matroska() const {
     return is_matroska(*context_);
 }
 
-InputContext open_input(const fs::path &path) {
+InputContext open_input(const fs::path &path, bool ignore_editlist) {
     if (!fs::is_regular_file(path)) throw std::runtime_error("input must be a local regular file");
     const auto filename = fs::absolute(path).string();
     Dictionary options;
     av_check(av_dict_set(&options.entries, block_padding_option, "1", 0), "set Matroska padding option");
+    if (ignore_editlist)
+        av_check(av_dict_set(&options.entries, "ignore_editlist", "1", 0), "preserve MOV samples");
     auto *context = avformat_alloc_context();
     if (!context) throw std::bad_alloc();
     // Preserve original container samples. The session frames raw byte chunks.
@@ -83,8 +85,8 @@ bool supported_audio(const AVCodecParameters &codec) {
            (codec.codec_id == AV_CODEC_ID_EAC3 || codec.codec_id == AV_CODEC_ID_AC3);
 }
 
-InputFile::InputFile(const fs::path &path, std::optional<unsigned> stream_index)
-    : context_(open_input(path)) {
+InputFile::InputFile(const fs::path &path, std::optional<unsigned> stream_index, PacketCodec format)
+    : context_(open_input(path, format.ignore_editlist)), count_packet_samples_(format.sample_count) {
     if (stream_index) {
         if (*stream_index >= context_->nb_streams)
             throw std::runtime_error("stream index " + std::to_string(*stream_index) + " is not in the input");
@@ -92,24 +94,30 @@ InputFile::InputFile(const fs::path &path, std::optional<unsigned> stream_index)
         const auto &codec = *stream().codecpar;
         if (codec.codec_type != AVMEDIA_TYPE_AUDIO)
             throw std::runtime_error("stream " + std::to_string(index_) + " is not audio");
-        if (!supported_audio(codec))
+        if (!format.supports(codec))
             throw std::runtime_error("unsupported audio codec for stream " + std::to_string(index_) +
                                      ": " + avcodec_get_name(codec.codec_id));
     } else {
         index_ = -1;
         for (unsigned i = 0; i < context_->nb_streams; ++i) {
             const auto &candidate = *context_->streams[i];
-            if (!supported_audio(*candidate.codecpar)) continue;
+            if (!format.supports(*candidate.codecpar)) continue;
             if (index_ >= 0)
-                throw std::runtime_error("multiple AC-3/E-AC-3 audio tracks; list with 'ooa tracks INPUT' "
-                                         "and select one with --stream N");
+                throw std::runtime_error(std::string("multiple ") + format.name + " audio tracks; " +
+                                         (count_packet_samples_ ? "" : "list with 'ooa tracks INPUT' and ") +
+                                         "select one with --stream N");
             index_ = candidate.index;
         }
-        if (index_ < 0) throw std::runtime_error("no AC-3/E-AC-3 audio track");
+        if (index_ < 0) throw std::runtime_error(std::string("no ") + format.name + " audio track");
     }
     const auto *par = stream().codecpar;
     if (av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_ENCRYPTION_INIT_INFO))
         throw std::runtime_error("encrypted audio track");
+}
+
+void InputFile::discard_other_streams() {
+    for (unsigned i = 0; i < context_->nb_streams; ++i)
+        if (context_->streams[i]->index != index_) context_->streams[i]->discard = AVDISCARD_ALL;
 }
 
 bool InputFile::read_demuxed(AVPacket *packet) {
@@ -186,7 +194,14 @@ bool InputFile::queue_packet() {
     const auto begin = packet_end_;
     packet_end_ += static_cast<unsigned>(next->size);
     pending_.push_back({std::move(next), begin, packet_end_, {}});
-    map_samples(*pending_.back().packet);
+    auto &entry = pending_.back();
+    if (count_packet_samples_) {
+        entry.samples = {count_packet_samples_(*entry.packet), 0};
+        entry.rate = stream().codecpar->sample_rate;
+        framed_end_ = packet_end_;
+    } else {
+        map_samples(*entry.packet);
+    }
     return true;
 }
 
@@ -220,9 +235,11 @@ void InputFile::apply_block_padding(size_t laces) {
 
 bool InputFile::read(AVPacket *packet, PacketSamples &samples) {
     if (raw() || mov()) {
-        // The BMFF decoder validates every sample against the six-block AU contract.
-        samples = mov() ? PacketSamples{6 * 256, 0} : PacketSamples{};
-        return read_demuxed(packet);
+        if (!read_demuxed(packet)) return false;
+        // The AC-3 family BMFF decoder validates the six-block AU contract.
+        samples = mov() ? PacketSamples{count_packet_samples_ ? count_packet_samples_(*packet) : 6 * 256, 0}
+                        : PacketSamples{};
+        return true;
     }
     if (!ready_) {
         if (pending_.empty() && !queue_packet()) return false;

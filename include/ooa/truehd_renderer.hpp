@@ -15,9 +15,11 @@ struct TruehdRenderResult {
     std::string_view error{};
     OamdRenderError render_error{};
     std::uint64_t epoch{}, output_sample{};
-    unsigned frames{}, channels{};
+    unsigned frames{}, channels{}, substream_mask{};
     std::array<std::array<float, 40>, 16> planes{};
 };
+
+[[nodiscard]] std::string_view truehd_render_error(OamdRenderError code) noexcept;
 
 class TruehdRenderer;
 struct TruehdRendererSetup {
@@ -32,7 +34,8 @@ struct TruehdRendererSetup {
 // To seek exactly, replay from the beginning or a saved worker state.
 class TruehdRenderer {
 public:
-    [[nodiscard]] static TruehdRendererSetup create(OamdRenderConfig config);
+    // Opt in for encoders that omit an AU-relative offset of zero.
+    [[nodiscard]] static TruehdRendererSetup create(OamdRenderConfig config, bool assume_au_offset = false);
     ~TruehdRenderer();
     [[nodiscard]] TruehdRenderResult push(std::span<const std::uint8_t> bytes);
     [[nodiscard]] TruehdRenderResult finish() noexcept;

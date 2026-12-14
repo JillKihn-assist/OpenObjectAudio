@@ -25,7 +25,7 @@ struct InputContextDelete {
     void operator()(AVFormatContext *p) const { avformat_close_input(&p); }
 };
 using InputContext = std::unique_ptr<AVFormatContext, InputContextDelete>;
-InputContext open_input(const std::filesystem::path &path);
+InputContext open_input(const std::filesystem::path &path, bool ignore_editlist = false);
 bool supported_audio(const AVCodecParameters &codec);
 
 struct PacketSamples {
@@ -34,9 +34,20 @@ struct PacketSamples {
     int64_t block_leading{}, block_trailing{};
 };
 
+// Independent file tools may supply a codec with complete access units per
+// packet. AC-3 family streams use the incremental framer for split syncframes.
+struct PacketCodec {
+    const char *name;
+    bool (*supports)(const AVCodecParameters &);
+    int64_t (*sample_count)(const AVPacket &);
+    bool ignore_editlist{};
+};
+
 class InputFile {
   public:
-    InputFile(const std::filesystem::path &path, std::optional<unsigned> stream_index);
+    InputFile(const std::filesystem::path &path, std::optional<unsigned> stream_index,
+              PacketCodec codec = {"AC-3/E-AC-3", supported_audio, nullptr});
+    void discard_other_streams();
     bool read(AVPacket *packet, PacketSamples &samples);
     const AVStream &stream() const { return *context_->streams[index_]; }
     const char *format() const { return context_->iformat->name; }
@@ -57,6 +68,7 @@ class InputFile {
     void apply_block_padding(size_t laces);
 
     InputContext context_;
+    int64_t (*count_packet_samples_)(const AVPacket &);
     int index_{};
     ooa::Eac3StreamFramer framer_;
     std::deque<PendingPacket> pending_;

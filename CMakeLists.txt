@@ -56,7 +56,6 @@ endif()
 # Build-tree tools, independent of the optional file playback backends.
 foreach(tool IN ITEMS truehd_probe truehd_decode)
     add_executable(ooa_${tool} tools/${tool}.cpp)
-    target_link_libraries(ooa_${tool} PRIVATE ooa)
     set_target_properties(ooa_${tool} PROPERTIES CXX_EXTENSIONS OFF)
 endforeach()
 
@@ -86,6 +85,9 @@ if(BUILD_TESTING)
                 $<TARGET_FILE:ooa_truehd_probe>)
     add_test(NAME ooa.truehd_matrix
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_matrix.py"
+                $<TARGET_FILE:ooa_truehd_decode>)
+    add_test(NAME ooa.truehd_dither
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_dither.py"
                 $<TARGET_FILE:ooa_truehd_decode>)
     add_test(NAME ooa.truehd_eight
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_eight.py"
@@ -352,6 +354,15 @@ endif()
 
 if(OOA_FFMPEG_PREFIX)
     include(cmake/OOAFfmpeg.cmake)
+    if(TARGET ooa_ffmpeg_file_io)
+        add_library(ooa_truehd_container STATIC src/cli/truehd_container.cpp src/cli/media.cpp)
+        target_link_libraries(ooa_truehd_container PUBLIC ooa PRIVATE ooa_ffmpeg_file_io)
+        target_compile_definitions(ooa_truehd_container INTERFACE OOA_TRUEHD_CONTAINERS)
+        set_target_properties(ooa_truehd_container PROPERTIES CXX_EXTENSIONS OFF)
+        if(TARGET ooa_truehd_render)
+            target_link_libraries(ooa_truehd_render PRIVATE ooa_truehd_container)
+        endif()
+    endif()
     add_library(ooa_eac3_backend STATIC src/backends/ffmpeg_eac3_decoder.cpp src/backends/joc_payload_selection.cpp)
     target_link_libraries(ooa_eac3_backend PUBLIC ooa PRIVATE ooa_ffmpeg_dependencies)
     target_include_directories(ooa_eac3_backend PUBLIC
@@ -408,6 +419,7 @@ if(TARGET ooa_scene_binaural AND TARGET ooa_truehd_render)
     target_link_libraries(ooa_truehd_render PRIVATE ooa_scene_binaural)
     target_compile_definitions(ooa_truehd_render PRIVATE OOA_HAVE_SCENE_BINAURAL)
     if(BUILD_TESTING)
+        set(ooa_truehd_ear_test --binaural)
         add_test(NAME ooa.truehd_render_binaural
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_render_binaural.py"
                     $<TARGET_FILE:ooa_truehd_render> --library $<TARGET_FILE:ooa_shared>)
@@ -429,5 +441,20 @@ if(TARGET ooa_adm_reader AND TARGET ooa_libear)
     include(cmake/OOAAdmSdk.cmake)
 endif()
 
+foreach(tool IN ITEMS truehd_probe truehd_decode)
+    if(TARGET ooa_truehd_container)
+        target_link_libraries(ooa_${tool} PRIVATE ooa_truehd_container)
+    else()
+        target_link_libraries(ooa_${tool} PRIVATE ooa)
+    endif()
+endforeach()
+if(BUILD_TESTING AND TARGET ooa_truehd_container AND TARGET ooa_truehd_render)
+    add_test(NAME ooa.truehd_fragmented
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_fragmented.py"
+                $<TARGET_FILE:ooa_truehd_render> $<TARGET_FILE:ooa_truehd_decode>)
+    add_test(NAME ooa.truehd_containers
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_containers.py"
+                $<TARGET_FILE:ooa_truehd_render> $<TARGET_FILE:ooa_truehd_decode> $<TARGET_FILE:ooa_truehd_probe> ${ooa_truehd_ear_test})
+endif()
 include(cmake/OOAHost.cmake)
 include(cmake/OOAFuzz.cmake)
