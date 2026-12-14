@@ -224,9 +224,12 @@ TruehdMetadataResult read_truehd_metadata(
     // EXTRA_DATA header, reserved nibble + byte count, body, padding, parity.
     if (extra.size() < 5) return {"short_evolution"};
     const auto length = word(extra, 2) & 0xfffU;
-    if (length > extra.size() - 5) return {"bad_evolution_length"};
+    const auto data = extra.subspan(4, extra.size() - 5);
+    if (length > data.size()) return {"bad_evolution_length"};
+    if (std::ranges::any_of(data.subspan(length), [](auto byte) { return byte != 0; }))
+        return {"nonzero_evolution_padding"};
     if (!length) return {};
-    const auto parsed = parse_truehd_evolution(extra.subspan(4, length));
+    const auto parsed = parse_truehd_evolution(data.first(length));
     if (parsed.error != EmdfError::none) return {"invalid_evolution"};
     const auto& container = parsed.container;
     const EmdfPayload* selected = nullptr;

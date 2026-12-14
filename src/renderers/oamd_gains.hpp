@@ -4,6 +4,8 @@
 #include <ooa/oamd_renderer.hpp>
 #include "../oamd_isf_format.hpp"
 
+#include <utility>
+
 namespace ooa::oamd_render {
 using Matrix = std::vector<std::vector<float>>; // [bound input slot][actual output plane]
 
@@ -52,6 +54,13 @@ struct Target {
 [[nodiscard]] OamdRenderError isf_control_row(const Target& target, OamdIsfSlot slot,
                                               const OamdTrimConfig& trim, bool warp,
                                               std::vector<double>& row);
+
+[[nodiscard]] std::pair<OamdRenderError, std::optional<Target>> setup(OamdRenderConfig& config);
+[[nodiscard]] const OamdTrim* controls_of(const OamdFrame& native);
+[[nodiscard]] OamdRenderError check_source(const OamdFrame& native, OamdRenderDiagnostic& diagnostic);
+[[nodiscard]] OamdRenderError calculate(const Target& target, const std::optional<OamdTargetScreen>& screen,
+                                        const OamdFrame& native, const OamdUpdate& update, const OamdFrame& controls,
+                                        Matrix& gains, OamdRenderDiagnostic& diagnostic);
 
 // A frame control element applies to the object update carried by its source.
 // This also checks unsupported standalone elements before rendering their interval.

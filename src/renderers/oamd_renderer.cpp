@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "oamd_gains.hpp"
-
-#include <ear/dsp/gain_interpolator.hpp>
+#include "oamd_mix.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,40 +9,9 @@ namespace ooa {
 namespace {
 using Error = OamdRenderError;
 using Matrix = oamd_render::Matrix;
-using DSP = ear::dsp::LinearInterpMatrix;
 using Source = std::shared_ptr<const JocBindingMetadata>;
 
-// All slots in an OAMD update share the same activation and duration.
-// The matrix rows stay in native slot order across every slice of the epoch.
-struct Ramp {
-    Matrix start, target;
-    unsigned length{}, phase{}; // D+1 and the number of already consumed samples.
-    bool has_event{};
-
-    Matrix last() const {
-        if (phase == length) return target;
-        const float p = static_cast<float>(phase) * (1.0f / length);
-        Matrix gains = start;
-        for (std::size_t i = 0; i < gains.size(); ++i)
-            for (std::size_t ch = 0; ch < gains[i].size(); ++ch)
-                gains[i][ch] = (1 - p) * start[i][ch] + p * target[i][ch];
-        return gains;
-    }
-    void apply(Matrix next, unsigned duration, OamdColdStart policy) {
-        if (!has_event && policy == OamdColdStart::first_target) duration = 0;
-        if (duration) start = last();
-        target = std::move(next);
-        length = duration + 1;
-        phase = duration ? 0 : length;
-        has_event = true;
-    }
-    // Records [begin, end) with the ramp as it stands, then advances it as
-    // rendering that interval would.
-    void record(OamdRenderPlan::Data& plan, long begin, long end) const;
-    void advance(long begin, long end) {
-        if (begin < end) phase += static_cast<unsigned>(std::min<long>(end - begin, length - phase));
-    }
-};
+using oamd_render::Ramp;
 
 bool valid_event(const JocBoundUpdate& event, const std::vector<OamdSlot>& slots) {
     if (!event.source || event.source->native.program.slots != slots ||
@@ -90,34 +57,13 @@ struct OamdRenderPlan::Data {
         else matrices[used] = m; // Same shape as before: assignment reuses the storage.
         return used++;
     }
-    // Ramp::mix of the worker renderer before the split, with the phase local.
-    void mix(const Segment& s, float* const* outputs) const noexcept {
-        const auto& start = matrices[s.start];
-        const auto& target = matrices[s.target];
-        long begin = s.begin;
-        const long end = s.end;
-        // Use local offsets for libear. Even negative preroll and large media
-        // timestamps have the same small exact integral interpolation phase.
-        const long ramp_end = std::min(end, begin + static_cast<long>(s.length - s.phase));
-        if (begin < ramp_end) {
-            // At the final sample write the exact endpoint with the constant
-            // kernel. Floating multiplication by the reciprocal can round below 1.
-            const long interior = ramp_end - (ramp_end - begin == s.length - s.phase);
-            if (begin < interior)
-                DSP::apply_interp(inputs.data(), outputs, begin, interior, static_cast<long>(s.phase) + 1 - begin, 0,
-                                  s.length, start, target);
-            begin = interior;
-        }
-        if (begin < end) DSP::apply_constant(inputs.data(), outputs, begin, end, target);
+    void record(const Ramp& ramp, long begin, long end) {
+        if (begin >= end) return;
+        const auto target = keep(ramp.target);
+        const auto start = ramp.phase < ramp.length ? keep(ramp.start) : target;
+        segments.push_back({begin, end, start, target, ramp.length, ramp.phase});
     }
 };
-
-void Ramp::record(OamdRenderPlan::Data& plan, long begin, long end) const {
-    if (begin >= end) return;
-    const auto target_index = plan.keep(target);
-    const auto start_index = phase < length ? plan.keep(start) : target_index;
-    plan.segments.push_back({begin, end, start_index, target_index, length, phase});
-}
 
 OamdRenderPlan::OamdRenderPlan() noexcept = default;
 OamdRenderPlan::~OamdRenderPlan() = default;
@@ -131,12 +77,51 @@ OamdRenderError OamdRenderPlan::execute(std::span<float* const> planes) const no
     if (std::ranges::any_of(planes, [](const float* p) { return !p; })) return Error::invalid_bound_frame;
     const auto count = data_->info.sample_count;
     for (auto* plane : planes) std::fill_n(plane, count, 0.0f);
-    for (const auto& segment : data_->segments) data_->mix(segment, planes.data());
+    for (const auto& s : data_->segments)
+        oamd_render::mix(data_->inputs.data(), planes.data(), s.begin, s.end, s.length, s.phase,
+                         data_->matrices[s.start], data_->matrices[s.target]);
     for (const auto* plane : planes)
         if (!std::all_of(plane, plane + count, [](float x) { return std::isfinite(x); }))
             return Error::numeric_overflow;
     return Error::none;
 }
+
+namespace oamd_render {
+Error check_source(const std::shared_ptr<const JocBindingMetadata>& source,
+                   OamdRenderDiagnostic& diagnostic) {
+    if (!source) return Error::invalid_bound_frame;
+    diagnostic = {source, {}, {}, {}, {}};
+    return check_source(source->native, diagnostic);
+}
+
+Error endpoint(const Target& target, const std::optional<OamdTargetScreen>& screen,
+               const JocBoundUpdate& event, Matrix& gains, OamdRenderDiagnostic& diagnostic) {
+    diagnostic = {event.source, event.element_index, {}, {}, {}};
+    const auto& native = event.source->native;
+    return calculate(target, screen, native, event.effective(), native, gains, diagnostic);
+}
+
+Error compare_controls(const Target& target, const std::optional<OamdTargetScreen>& screen,
+                       const JocBoundUpdate& event, const Matrix& gains,
+                       const std::shared_ptr<const JocBindingMetadata>& other,
+                       OamdRenderDiagnostic& diagnostic) {
+    if (other == event.source) return Error::none;
+    const auto& own = event.source->native;
+    const auto& peer = other->native;
+    if (!controls_of(own) && !controls_of(peer)) return Error::none;
+    // Compare the rendered rows under the selected profile. Unsupported controls
+    // retain the diagnostic identity of the carrier that supplied them.
+    diagnostic = {other, {}, {}, {}, {}};
+    Matrix alternative;
+    if (const auto error = calculate(target, screen, own, event.effective(), peer, alternative, diagnostic);
+        error != Error::none)
+        return error;
+    const auto different = std::mismatch(gains.begin(), gains.end(), alternative.begin()).first;
+    if (different == gains.end()) return Error::none;
+    diagnostic.slot_index = static_cast<std::size_t>(different - gains.begin());
+    return Error::ambiguous_frame_controls;
+}
+} // namespace oamd_render
 
 struct OamdRenderer::State {
     oamd_render::Target target;
@@ -165,20 +150,8 @@ OamdRenderer::~OamdRenderer() = default;
 OamdRenderProfile OamdRenderer::render_profile() const noexcept { return state_->target.profile; }
 
 OamdRendererSetup OamdRenderer::create(OamdRenderConfig config) {
-    if (!supports_profile(config.profile)) return {Error::unsupported_profile, {}};
-    if (config.sample_rate == 0) return {Error::invalid_sample_rate, {}};
-    auto target = oamd_render::qualify(std::move(config.target));
-    if (!target) return {Error::invalid_layout, {}};
-    target->profile = config.profile;
-    if (config.screen) {
-        const auto& s = *config.screen;
-        if (!(s.width > 0 && s.height > 0) || !std::isfinite(s.bottom_left.x) ||
-            !std::isfinite(s.bottom_left.y) || !std::isfinite(s.bottom_left.z) ||
-            !std::isfinite(s.bottom_left.x + s.width) || !std::isfinite(s.bottom_left.z + s.height))
-            return {Error::invalid_screen, {}};
-    }
-    if (const auto error = oamd_render::prepare_isf(*target, config.isf_matrices); error != Error::none)
-        return {error, {}};
+    auto [error, target] = oamd_render::setup(config);
+    if (error != Error::none) return {error, {}};
     auto state = std::make_unique<State>(State{
         std::move(*target), config.screen, config.sample_rate, config.epoch, config.cold_start, {}, {}, {}});
     return {Error::none, std::unique_ptr<OamdRenderer>(new OamdRenderer(std::move(state)))};
@@ -292,7 +265,7 @@ OamdRenderResult OamdRenderer::State::plan(const JocBoundFrame& frame, OamdRende
 
     const auto mix = [&](std::int64_t from, std::int64_t to) {
         const auto begin = static_cast<long>(from - info.start_sample), stop = static_cast<long>(to - info.start_sample);
-        ramp.record(plan, begin, stop);
+        plan.record(ramp, begin, stop);
         ramp.advance(begin, stop);
     };
     std::int64_t cursor = info.start_sample;

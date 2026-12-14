@@ -12,8 +12,9 @@
 | 对象属性 | OAMD v0；床、ISF 与动态对象槽位，位置、增益、尺寸、区域、屏幕、snap、divergence、trim 及来源 | 未知必需属性、保留语义与前驱歧义按实际消费阶段诊断 |
 | 原生绑定 | 同一来源与容器内的唯一 JOC/OAMD 配对；默认数据集、信号身份、精确样本时间、唯一 LFE 旁路 | 基础声道含 LFE2 时，重构输入检查返回 `OOA_UNSUPPORTED`。基础布局合格且槽位顺序明确时，OAMD 声明 LFE2 或多个 LFE 在绑定阶段返回 `OOA_BINDING_UNRESOLVED`。详见[排除项与诊断](PROFILE.md#排除项与诊断) |
 | [TrueHD 兼容呈现](formats/truehd.md) | 构建目录的 `ooa_truehd_decode` 从 major sync 读取 48 kHz 连续 FBA。0x31EA 和 0x31EB 支持单声道、立体声、5.1(side)、7.1、顶前或顶侧 5.1.2 的限定组合。按呈现掩码选择参与解码的物理子流，输出交织 s24le | 已验证自写三子流与组合编码样本。四子流文件须显式选择呈现。所选矩阵的非零噪声、IIR、容器和宿主解码接口待实现 |
-| [TrueHD 第四呈现](formats/truehd.md) | 实验性 `--presentation 3` 在 48 kHz 下还原 0x31EC 源信号，最多 16 列，支持四种子流组合、稀疏矩阵、限定插值与列重排 | 已用自写和组合编码向量核对。输出为渲染前信号。非零噪声、AU 内第二次矩阵配置、完整场景渲染与商业节目兼容仍待验证 |
-| [TrueHD 声明与时间](formats/truehd.md) | `--embedded-oamd` 读取标记的 Evolution v0 载荷，按床、ISF 和动态对象核对列身份。显式偏移和唯一默认对象元素可得到更新起点、渐变终点及活动列。保留独立外部载荷对照 | 单一稳定节目，每 AU 最多一个 OAMD。保护字段未经认证。缺省偏移、分组与重复载荷的完整语义、场景时间线和跳转仍待验证 |
+| [TrueHD 第四呈现](formats/truehd.md) | 实验性 `--presentation 3` 在 48 kHz 下还原 0x31EC 源信号，最多 16 列，支持四种子流组合、稀疏矩阵、限定插值与列重排 | 已用自写和组合编码向量核对。输出为渲染前信号。非零噪声、AU 内第二次矩阵配置、商业节目兼容仍待验证 |
+| [TrueHD 声明与时间](formats/truehd.md) | `--embedded-oamd` 读取标记的 Evolution v0 载荷，按床、ISF 和动态对象核对列身份。显式偏移和唯一默认对象元素可得到更新起点、渐变终点及活动列。保留独立外部载荷对照 | 单一稳定节目，每 AU 最多一个 OAMD。保护字段未经认证。缺省偏移、分组与重复载荷的完整语义仍待验证 |
+| [TrueHD 对象渲染](formats/truehd.md#第四呈现渲染) | 实验性 C++ 工作线程与 `ooa_truehd_render`，48 kHz、显式偏移、单一默认对象元素。八种扬声器布局，支持床、动态对象、独立低频列、ISF、跨 AU 渐变、流尾裁剪和状态复制 | 需 libear，ISF 另需固定表。9.1.6 的 ISF 限显式 ID 4 近似。自写与组合编码码流已测。容器、C ABI、显式外层持续时间与商业渲染参考待补充 |
 | 文件工具 | AC-3/E-AC-3 裸流及已启用的 MOV/MP4、Matroska、WAVE 解复用；`tracks` 列出容器流，`programmes` 列出所选音轨首个完整 AU 中的独立节目及其 dependent 数，`--stream` 选择实际索引，`--programme 0…7` 选择轨内节目 | 文件 CLI 依赖带文件 I/O 的构建；单候选自动选择，多候选需显式选择。Matroska 支持三种 lacing 的块级首尾裁剪及 CodecDelay 交集，见[验证记录](VALIDATION.md#matroska-block-级裁剪)。编码类型与完整对象渲染资格分别检查 |
 
 完整 AU 的帧边界与分组结构统一验证。未选节目跳过音频解码和元数据处理，其合法 dependent 数量与编码配置变化保持在所选解码状态之外。节目选择入口和时间语义见[宿主接口](HOST_API.md#状态推进)。多 dependent 的基础 PCM 支持适用于一般元素流；CMAF 对象 profile 保持其 I0 与可选 D0 的载体约束，JOC 及原生渲染仍按各自的输入条件验收。

@@ -496,6 +496,8 @@ Error dynamic_gains(const Target& target, const std::optional<OamdTargetScreen>&
     for (std::size_t i = 0; i < channels.size(); ++i) result[channels[i]] = gains[i] * trim_gain;
     return Error::none;
 }
+} // namespace
+
 const OamdTrim* controls_of(const OamdFrame& native) {
     for (const auto& el : native.elements) {
         if (el.alternate_id) continue;
@@ -504,6 +506,7 @@ const OamdTrim* controls_of(const OamdFrame& native) {
     return nullptr;
 }
 
+namespace {
 OamdTrimConfig select_trim(const OamdTrim* trim, const Target& target, std::size_t slot) {
     OamdTrimConfig result{};
     if (trim) {
@@ -521,11 +524,25 @@ OamdTrimConfig select_trim(const OamdTrim* trim, const Target& target, std::size
 }
 } // namespace
 
-Error check_source(const std::shared_ptr<const JocBindingMetadata>& source,
-                   OamdRenderDiagnostic& diagnostic) {
-    if (!source) return Error::invalid_bound_frame;
-    diagnostic = {source, {}, {}, {}, {}};
-    const auto& native = source->native;
+std::pair<Error, std::optional<Target>> setup(OamdRenderConfig& config) {
+    if (!OamdRenderer::supports_profile(config.profile)) return {Error::unsupported_profile, {}};
+    if (config.sample_rate == 0) return {Error::invalid_sample_rate, {}};
+    auto target = qualify(std::move(config.target));
+    if (!target) return {Error::invalid_layout, {}};
+    target->profile = config.profile;
+    if (config.screen) {
+        const auto& s = *config.screen;
+        if (!(s.width > 0 && s.height > 0) || !std::isfinite(s.bottom_left.x) ||
+            !std::isfinite(s.bottom_left.y) || !std::isfinite(s.bottom_left.z) ||
+            !std::isfinite(s.bottom_left.x + s.width) || !std::isfinite(s.bottom_left.z + s.height))
+            return {Error::invalid_screen, {}};
+    }
+    if (const auto error = prepare_isf(*target, config.isf_matrices); error != Error::none)
+        return {error, {}};
+    return {Error::none, std::move(target)};
+}
+
+Error check_source(const OamdFrame& native, OamdRenderDiagnostic& diagnostic) {
     bool has_update = false, has_trim = false;
     for (std::size_t i = 0; i < native.elements.size(); ++i) {
         const auto& el = native.elements[i];
@@ -564,19 +581,15 @@ Error check_source(const std::shared_ptr<const JocBindingMetadata>& source,
     return Error::none;
 }
 
-namespace {
 Error calculate(const Target& target, const std::optional<OamdTargetScreen>& screen,
-                const JocBoundUpdate& event, const std::shared_ptr<const JocBindingMetadata>& source,
+                const OamdFrame& native, const OamdUpdate& update, const OamdFrame& control_frame,
                 Matrix& gains, OamdRenderDiagnostic& diagnostic) {
-    const auto& native = event.source->native;
-    const auto* controls = controls_of(source->native);
+    const auto* controls = controls_of(control_frame);
     // The OOA native profiles apply warp to 5.1.X. Stereo and 7.1.X bypass this stage.
     const bool warp = target.mid == 2 && controls && controls->warp_mode == 1;
     const bool room_controls = uses_ooa_room_controls(target);
-    const auto& objects = event.effective().objects;
+    const auto& objects = update.objects;
     gains.assign(objects.size(), std::vector<float>(target.layout.size()));
-    diagnostic = {source, {}, {}, {}, {}};
-    if (source == event.source) diagnostic.element_index = event.element_index;
     for (std::size_t i = 0; i < objects.size(); ++i) {
         diagnostic.slot_index = i;
         const auto& state = objects[i];
@@ -614,32 +627,6 @@ Error calculate(const Target& target, const std::optional<OamdTargetScreen>& scr
         }
     }
     return Error::none;
-}
-} // namespace
-
-Error endpoint(const Target& target, const std::optional<OamdTargetScreen>& screen,
-               const JocBoundUpdate& event, Matrix& gains, OamdRenderDiagnostic& diagnostic) {
-    return calculate(target, screen, event, event.source, gains, diagnostic);
-}
-
-Error compare_controls(const Target& target, const std::optional<OamdTargetScreen>& screen,
-                       const JocBoundUpdate& event, const Matrix& gains,
-                       const std::shared_ptr<const JocBindingMetadata>& other,
-                       OamdRenderDiagnostic& diagnostic) {
-    if (other == event.source) return Error::none;
-    const auto& own = event.source->native;
-    const auto& peer = other->native;
-    if (!controls_of(own) && !controls_of(peer)) return Error::none;
-    // Compare the rendered rows under the selected profile. Unsupported controls
-    // retain the diagnostic identity of the carrier that supplied them.
-    Matrix alternative;
-    if (const auto error = calculate(target, screen, event, other, alternative, diagnostic);
-        error != Error::none)
-        return error;
-    const auto different = std::mismatch(gains.begin(), gains.end(), alternative.begin()).first;
-    if (different == gains.end()) return Error::none;
-    diagnostic.slot_index = static_cast<std::size_t>(different - gains.begin());
-    return Error::ambiguous_frame_controls;
 }
 } // namespace oamd_render
 } // namespace ooa

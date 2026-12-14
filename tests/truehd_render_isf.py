@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Signed matrix responses from self-authored fourth-presentation FBA to speaker PCM."""
+import math
+from pathlib import Path
+import sys
+import unittest
+
+from truehd_fourth import evolution, fourth, minor
+from truehd_probe import BED, ISF, MIXED
+from truehd_render import LAYOUTS, RenderCase, objects
+
+
+# TrueHD Table 19 and TS 103 190-2 Annex A.2.1. M, U and L in source order.
+FORMATS = {2: (ISF, '7300'), 3: ('1f9ed130', '9500'), 4: ('1f9ee140', '7530')}
+MODES = {'2.0': '2', '5.1': '5', '7.1': '7', '5.1.2': '502',
+         '5.1.4': '504', '7.1.2': '702', '7.1.4': '704'}
+
+
+def isf_rows(code, target):
+    # Read only the decimal coefficient arrays. Select the mode, index the raw
+    # ring rows and place speakers independently of the renderer's labelled views.
+    mode = '704' if target == '9.1.6' else MODES[target]
+    cols = sum(map(int, mode))
+    body = TABLES.split(f'float SR{code}_to_{mode}[]{{', 1)[1].split('};', 1)[0]
+    values = [float(literal.strip()[:-1]) for literal in body.split(',') if literal.strip()]
+    if len(values) != cols * sum(map(int, code)):
+        raise ValueError(f'unexpected SR{code} to {mode} matrix dimensions')
+    rows = []
+    for offset in range(0, len(values), cols):
+        row = values[offset:offset + cols]
+        if target == '9.1.6':
+            # Neutral ID 4 maps only the shared 7.1.4 roles, leaving wide and top side silent.
+            row = row[:7] + [0, 0] + row[7:9] + [0, 0] + row[9:]
+        if target != '2.0':
+            row.insert(3, 0)  # LFE is absent from every ISF output matrix.
+        rows.append(row)
+    return rows
+
+
+def oamd(program, gains, dynamic=0):
+    # Default object element, 16-sample offset, one update, 64-sample ramp.
+    timing = '0101' + '000' + '000000' + '1110001' + '1'
+    states = ''
+    for i, gain in enumerate(gains):
+        basic = {0: '00', 3: '10001100', -6: '10010100'}[gain]
+        states += '0' + basic + '1'  # Active, gain, default priority.
+        if i >= len(gains) - dynamic:
+            # The last two slots are points at the front left and right corners.
+            x = 62 if i == len(gains) - 1 else 0
+            states += f'{x:06b}000000100000' + '00010000'
+        states += '0'
+    return objects(f'{len(gains)-1:05b}0' + program, states, timing=timing)
+
+
+def stimulus(meaning, program, count, dynamic=0):
+    gains = [(0, -6, 3)[i % 3] for i in range(count)]
+    revised = [(-6, 3, 0)[i % 3] for i in range(count)]
+    # Simultaneous signed mix, each column in isolation, then the full mix at
+    # steady gain. Book 0 with step 14 gives a scale of 2^14 / 2^23.
+    mix = [(-1)**i * (21 + 3*i) for i in range(count)]
+    rows = [mix] + [[value if i == j else 0 for j in range(count)]
+                    for i, value in enumerate(mix)] + [mix]
+    data = bytearray()
+    order = list(range(count))
+    for index, row in enumerate(rows):
+        extra = b''
+        if index == 0:
+            extra = evolution(oamd(program, gains, dynamic), offset=7)
+        elif index == 7:
+            # The second update is sent before the restart and takes effect after it.
+            extra = evolution(oamd(program, revised, dynamic), offset=35)
+        if index == 8:
+            # New restart, rotated coded columns, no new metadata. Each AU
+            # has 40 identical sample rows, so its XOR check is zero.
+            order = order[1:] + order[:1]
+        values = [row[i] for i in order]
+        if index in (0, 8):
+            data += fourth(meaning, 0, time=40 * index, values=values, steps=[14] * count,
+                           assignment=order, extra=extra)
+        else:
+            data += minor(index, values, extra=extra)
+
+    # Interpolate linear source amplitudes independently of speaker placement.
+    # The two non-overlapping ramps start at samples 23 and 331.
+    levels = [(10**(a / 20), 10**(b / 20)) for a, b in zip(gains, revised)]
+    amplitudes = []
+    for sample in range(len(rows) * 40):
+        first = min(1, max(0, (sample - (7 + 16) + 1) / 65))
+        second = min(1, max(0, (sample - (7 * 40 + 35 + 16) + 1) / 65))
+        amplitudes.append([x / 512 * (a * (first - second) + b * second)
+                           for x, (a, b) in zip(rows[sample // 40], levels)])
+    return data, amplitudes
+
+
+def reference(amplitudes, matrix):
+    columns = list(zip(*matrix))
+    return [tuple(math.fsum(x * c for x, c in zip(inputs, column)) for column in columns)
+            for inputs in amplitudes]
+
+
+class TruehdRenderIsfTests(RenderCase):
+    def test_signed_ring_responses(self):
+        for fmt, (meaning, code) in FORMATS.items():
+            data, amplitudes = stimulus(meaning, f'0010{fmt:03b}', sum(map(int, code)))
+            for target in MODES:
+                with self.subTest(code=code, target=target):
+                    expected = reference(amplitudes, isf_rows(code, target))
+                    self.compare(self.render(data, target), expected)
+            with self.subTest(code=code, target='9.1.6'):
+                self.render(data, '9.1.6', error='missing_isf_matrix')
+                raw = self.render(data, '9.1.6', '--profile', 'ooa-isf-916-approx-v1')
+                self.compare(raw, reference(amplitudes, isf_rows(code, '9.1.6')))
+
+    def test_bed_rings_and_points(self):
+        # C and LFE, SR7300, two dynamic points. C folds to both stereo
+        # channels while LFE contributes only on layouts with a physical LFE.
+        program = '0111' + '0001' + f'{6:010b}' + '010' + '00001'
+        data, amplitudes = stimulus(MIXED, program, 14, dynamic=2)
+        for target in ('2.0', '5.1', '7.1.4'):
+            with self.subTest(target=target):
+                rings = isf_rows('7300', target)
+                outputs = range(len(rings[0]))
+                direct = [[float(i == j) for j in outputs] for i in range(4)]
+                bed = [[math.sqrt(.5)] * 2, [0, 0]] if target == '2.0' else direct[2:]
+                expected = reference(amplitudes, bed + rings + direct[:2])
+                self.compare(self.render(data, target), expected)
+                for start, length in ((51, 283), (333, 159)):
+                    raw = self.render(data, target, '--start-sample', str(start), '--frames', str(length))
+                    self.compare(raw, expected[start:start + length])
+
+    def test_bed_fold_down(self):
+        # S448 Table 6. Width folds to front, top side splits between
+        # top front and top rear. All other Table 18 speakers send directly.
+        data, amplitudes = stimulus(BED, '0001' + '0001' + f'{0x1ff:010b}', 16)
+        sources = 'L R C LFE Ls Rs Lb Rb Tfl Tfr Tsl Tsr Tbl Tbr Lw Rw'.split()
+        folds = {'Lw': ['L'], 'Rw': ['R'], 'Tsl': ['Tfl', 'Tbl'], 'Tsr': ['Tfr', 'Tbr']}
+        matrix = []
+        for src in sources:
+            gain = math.sqrt(.5) if src in folds else 1
+            matrix.append([gain if dst in folds.get(src, [src]) else 0 for dst in LAYOUTS['7.1.4'].split()])
+        self.compare(self.render(data, '7.1.4'), reference(amplitudes, matrix))
+
+    def test_dual_lfe(self):
+        # Table 18 bits 2 and 9. LFE and LFE2 have independent signed
+        # signals and source gains, both feeding the single physical LFE.
+        data, amplitudes = stimulus('2f9e108c0800', '0001' + '0001' + f'{0x204:010b}', 2)
+        for target in ('5.1', '2.0'):
+            with self.subTest(target=target):
+                route = [float(dst == 'LFE') for dst in LAYOUTS[target].split()]
+                self.compare(self.render(data, target), reference(amplitudes, [route, route]))
+
+
+if __name__ == '__main__':
+    TruehdRenderIsfTests.exe = sys.argv.pop(1)
+    TABLES = Path(sys.argv.pop(1)).read_text(encoding='ascii')
+    unittest.main()

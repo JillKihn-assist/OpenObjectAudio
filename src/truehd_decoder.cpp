@@ -412,8 +412,10 @@ struct TruehdDecoder::State {
             if (i != first && trim != tail) throw Failure{"inconsistent_tail"};
             tail = trim;
         }
+        const auto& map = probe.presentations();
+        result.uninterpreted_extra = !map.evolution && !unit.extra_data.empty();
         if (selected.index == 3) {
-            auto parsed = read_truehd_metadata(probe.presentations(), unit, metadata);
+            auto parsed = read_truehd_metadata(map, unit, metadata);
             if (!parsed.error.empty()) throw Failure{parsed.error};
             result.oamd = std::move(parsed.oamd);
         }
@@ -442,6 +444,8 @@ struct TruehdDecoder::State {
 TruehdDecoder::TruehdDecoder() : TruehdDecoder(TruehdPresentation::automatic) {}
 TruehdDecoder::TruehdDecoder(TruehdPresentation presentation)
     : state_(std::make_unique<State>()), presentation_(presentation) {}
+TruehdDecoder::TruehdDecoder(const TruehdDecoder& other)
+    : state_(std::make_unique<State>(*other.state_)), presentation_(other.presentation_) {}
 TruehdDecoder::~TruehdDecoder() = default;
 
 TruehdPcmResult TruehdDecoder::push(std::span<const std::uint8_t> bytes) {

@@ -29,11 +29,13 @@ def header(meaning, extension, evolution=True):
     return data + word(polynomial_mod(int.from_bytes(data, 'big'), 0x1002d))
 
 
-def evolution(payload, offset=7, *, repeat=1, size=None, primary=True):
-    config = ('0' if offset is None else f'1{offset:011b}0') + '0001'
-    element = '01011' + config + f'{len(payload):08b}0' + bits(payload)
+def evolution(payload, offset=7, *, repeat=1, size=None, primary=True, padding=b'', duration=None):
+    config = '0' if offset is None else f'1{offset:011b}0'
+    config += '0' if duration is None else f'1{duration:011b}0'
+    element = '01011' + config + '001' + f'{len(payload):08b}0' + bits(payload)
     body = '00000' + element * repeat + '00000' + ('0100' + '0' * 8 if primary else '0000')
-    data = word((len(body) + 7) // 8 if size is None else size) + pack(body)[:(len(body)+7)//8]
+    encoded = pack(body)[:(len(body) + 7) // 8]
+    data = word(len(encoded) if size is None else size) + encoded[:size] + padding
     if len(data) % 2 == 0:
         data += bytes(1)
     return checked(word((len(data) + 1) // 2)) + data + bytes([reduce(xor, data, 0xa9)])
@@ -99,7 +101,8 @@ def relocated_restart(part, channels, check):
     return pack('11' + fields + f'{polynomial_mod(int(fields, 2), 0x11d):08b}' + body.rstrip('0'))
 
 
-def combined(channels):
+def combined(channels, *, extras=None):
+    """Combine independent encoded blocks with optional Evolution data keyed by AU."""
     rng = random.Random(20261214)
     if channels == 9:
         rows = [list(range(1, 9)) + [round(3500000 * math.sin(i * 0.04367))] for i in range(1920)]
@@ -123,7 +126,7 @@ def combined(channels):
                      for a, b in ((0, 2), (2, 6))]
         head = b''
         if sync:
-            head = header('1f9e8c00' if channels == 9 else '1f9e9800', 3, False)
+            head = header('1f9e8c00' if channels == 9 else '1f9e9800', 3, bool(extras))
             matrices = [(6, 0, 0, {6: 1, 7: 1})] if base else []
             third = segment(6, rows[0][6:8], sync=0x31eb, time=i*40, check=check[0],
                             matrices=matrices)
@@ -131,7 +134,8 @@ def combined(channels):
             check = [0, 0]
         else:
             third, last = plain_block(rows[0][6:8]), parts[0]
-        out += unit(head, lower + [third, last], input_timing=time)
+        extra = extras.get(i, b'') if extras else b''
+        out += unit(head, lower + [third, last], extra, input_timing=time)
         for row in rows[40*i:40*(i+1)]:
             for j, sample in enumerate(row):
                 value = (sample & 0xffffff) << j
@@ -160,11 +164,12 @@ class FourthTests(unittest.TestCase):
             if REFERENCE and presentation == 3:
                 self.assertEqual(subprocess.check_output([REFERENCE, path]), expected)
 
-    def inspect(self, data, error=None):
+    def inspect(self, data, error=None, *, embedded=True):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'input.thd'
             path.write_bytes(data)
-            result = subprocess.run([PROBE, '--embedded-oamd', path], capture_output=True, text=True)
+            args = ['--embedded-oamd'] if embedded else []
+            result = subprocess.run([PROBE, *args, path], capture_output=True, text=True)
         rows = [json.loads(line) for line in result.stdout.splitlines()]
         if error:
             self.assertEqual(result.returncode, 1, result.stderr)
@@ -291,6 +296,24 @@ class FourthTests(unittest.TestCase):
         _, record, _ = self.inspect(untimed)
         self.assertIsNone(record['sample_offset'])
         self.assertEqual(record['protection_codes'], [0, 0])
+
+    def test_evolution_padding(self):
+        payload = bytes.fromhex('1780')
+        padded = fourth(extra=evolution(payload, padding=bytes(12)))
+        empty = fourth(time=40, extra=evolution(payload, size=0, padding=bytes(6)))
+        self.assertEqual(self.inspect(padded + empty)[-1]['embedded_oamd_payloads'], 1)
+        self.decode(padded + empty, pcm([list(range(1, 13))] * 80))
+
+        # Two equal nonzero bytes leave the parity unchanged. Both are outside
+        # the declared body, including when that body is empty.
+        for size in (None, 0):
+            with self.subTest(size=size):
+                extra = evolution(payload, size=size, padding=b'\x11\x11')
+                data = padded + fourth(time=40, extra=extra)
+                self.assertEqual(self.inspect(data, embedded=False)[1]['extra_bytes'], len(extra))
+                self.inspect(data, 'nonzero_evolution_padding')
+                self.decode(data, error='nonzero_evolution_padding')
+                self.decode(data, pcm([(1, 2)] * 80), presentation=0)
 
     def test_embedded_errors_and_isolation(self):
         payload = bytes.fromhex('1780')

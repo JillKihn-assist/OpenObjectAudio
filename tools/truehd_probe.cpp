@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/truehd_probe.hpp>
 #include "truehd_slots.hpp"
+#include "../src/truehd_oamd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -61,16 +62,6 @@ bool read_oamd(const char* path, OamdFrame& frame) {
     }
     frame = std::move(parsed.frame);
     return true;
-}
-
-const OamdObjects* object_element(const OamdFrame& frame) {
-    const OamdObjects* objects = nullptr;
-    for (const auto& element : frame.elements) {
-        if (element.id != 1) continue;
-        if (objects || element.alternate_id) return nullptr;
-        objects = std::get_if<OamdObjects>(&element.data);
-    }
-    return objects;
 }
 
 std::optional<std::uint64_t> number(std::string_view arg) {
@@ -193,7 +184,7 @@ int main(int argc, char** argv) {
         std::cerr << "Expected a raw OAMD v0 payload with verifiable slot order (1 byte to 1 MiB)\n";
         return 2;
     }
-    const auto* objects = anchor_au ? object_element(reference) : nullptr;
+    const auto* objects = anchor_au ? detail::truehd_objects(reference).objects : nullptr;
     if (anchor_au && !objects) {
         std::cerr << "Expected one default OAMD object element for external timing\n";
         return 2;
@@ -262,7 +253,7 @@ int main(int argc, char** argv) {
                 ++payloads;
                 report_metadata(data, units - 1, result.unit.output_sample);
                 if (!data.config.sample_offset) continue;
-                const auto* element = object_element(data.frame);
+                const auto* element = detail::truehd_objects(data.frame).objects;
                 if (!element) continue;
                 const Anchor at{units - 1, result.unit.output_sample, *data.config.sample_offset};
                 const auto error = report_updates(*element, at, map.samples_per_unit, std::nullopt, last_target);

@@ -31,6 +31,8 @@ struct TruehdPcmResult {
     std::optional<TruehdOamd> oamd{};
     // Signed 24-bit interleaved PCM at 48000 Hz. Read frames * channels on unit_ready.
     std::array<std::int32_t, 40 * max_channels> pcm{};
+    // Non-padding EXTRA_DATA without an Evolution declaration in the current major sync.
+    bool uninterpreted_extra{};
 };
 
 // Serial worker for aligned 48 kHz FBA. Begin at a major sync.
@@ -46,6 +48,8 @@ class TruehdDecoder {
     void reset() noexcept;
 
   private:
+    friend class TruehdRenderer;
+    TruehdDecoder(const TruehdDecoder&);
     struct State;
     std::unique_ptr<State> state_;
     TruehdPresentation presentation_;

@@ -95,7 +95,7 @@ JOC场景呈现消费重构后的非LFE对象essence及已确认的LFE bypass。
 | ADM / BW64 | `scene`、时间与 renderer | TrackUID/pack/channel 关系、DirectSpeakers/Objects/HOA、programme 选择、block 时间与属性；BW64 I/O 独立 |
 | IAMF | 基础 codec、信号组、呈现选择与 renderer | OBU、描述符、子流重构、参数、mix presentation、裁剪；固定具体 IAMF profile/version |
 | MPEG-H | 时间、signal group、元素与呈现 | 特定 transport/profile、对象/声道/HOA、交互与 loudness 规则；解码依赖和分发条件另立门槛 |
-| TrueHD 对象音频 | 原生元数据保留、信号绑定与 renderer | [FBA 解析器](formats/truehd.md)提供子流边界、时钟和呈现依赖。工作线程按所选呈现的子流掩码还原源列，仅应用最终矩阵。第四呈现按槽位顺序交付 PCM，绑定同一 AU 的 Evolution v0 / OAMD 声明。场景时间线和目标渲染另行验收 |
+| TrueHD 对象音频 | 原生元数据保留、信号绑定与 renderer | [FBA 解析器](formats/truehd.md)提供子流边界、时钟和呈现依赖。工作线程按所选呈现的子流掩码还原源列，仅应用最终矩阵。第四呈现按槽位顺序交付 PCM，绑定同一 AU 的 Evolution v0 / OAMD 声明。按展开的输出时钟调度增益矩阵，与 JOC 共用增益计算与插值。工作线程副本保留解码历史、未完成的 AU 与待生效事件 |
 
 ADM 的基础标准为 BS.2076-3；其 renderer 语义另见 BS.2127-1。[ITU BS.2076-3](https://www.itu.int/rec/R-REC-BS.2076-3-202502-I/en)、[ITU BS.2127-1](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I)
 

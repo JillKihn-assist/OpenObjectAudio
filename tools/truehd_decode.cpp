@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/truehd_decoder.hpp>
+#include "truehd_file.hpp"
 #include "truehd_slots.hpp"
 
 #include <array>
 #include <cstdio>
-#include <fstream>
 #include <iostream>
 #include <numeric>
 #include <string_view>
@@ -38,7 +38,6 @@ const char* name(ooa::SpeakerRole role) {
 
 bool decode(std::istream& input, std::FILE* output, ooa::TruehdPresentation presentation) {
     ooa::TruehdDecoder decoder(presentation);
-    std::array<std::uint8_t, 16384> chunk;
     std::array<std::uint8_t, 40 * ooa::TruehdPcmResult::max_channels * 3> packed;
     std::array<unsigned, ooa::TruehdPcmResult::max_channels> order{};
     std::iota(order.begin(), order.end(), 0U);
@@ -50,42 +49,31 @@ bool decode(std::istream& input, std::FILE* output, ooa::TruehdPresentation pres
         std::cerr << "TrueHD AU at byte " << result.byte_offset << ": " << result.error << '\n';
         return false;
     };
-    while (input.read(reinterpret_cast<char*>(chunk.data()), chunk.size()) || input.gcount()) {
-        auto bytes = std::span(chunk).first(static_cast<std::size_t>(input.gcount()));
-        while (!bytes.empty()) {
-            const auto result = decoder.push(bytes);
-            if (result.status == ooa::TruehdStatus::error) return failed(result);
-            bytes = bytes.subspan(result.consumed_bytes);
-            if (result.status == ooa::TruehdStatus::need_input) break;
-            if (frames == 0) {
-                slots = result.fourth_slots;
-                speakers = result.speakers;
-                index = result.presentation;
-                // Raw 7.1 consumers conventionally read BL/BR before SL/SR.
-                if (speakers.size() == 8 && speakers[6] == ooa::SpeakerRole::rear_left)
-                    order = {0, 1, 2, 3, 6, 7, 4, 5};
-            }
-            frames += result.frames;
-            unsigned size = 0;
-            for (unsigned i = 0; i < result.frames; ++i) {
-                for (unsigned j = 0; j < result.channels; ++j) {
-                    const auto sample = static_cast<std::uint32_t>(result.pcm[i * result.channels + order[j]]);
-                    for (unsigned k = 0; k < 24; k += 8)
-                        packed[size++] = static_cast<std::uint8_t>(sample >> k);
-                }
-            }
-            if (std::fwrite(packed.data(), 1, size, output) != size) {
-                std::cerr << "PCM write error\n";
-                return false;
+    const auto consume = [&](const ooa::TruehdPcmResult& result) {
+        if (frames == 0) {
+            slots = result.fourth_slots;
+            speakers = result.speakers;
+            index = result.presentation;
+            // Raw 7.1 consumers conventionally read BL/BR before SL/SR.
+            if (speakers.size() == 8 && speakers[6] == ooa::SpeakerRole::rear_left)
+                order = {0, 1, 2, 3, 6, 7, 4, 5};
+        }
+        frames += result.frames;
+        unsigned size = 0;
+        for (unsigned i = 0; i < result.frames; ++i) {
+            for (unsigned j = 0; j < result.channels; ++j) {
+                const auto sample = static_cast<std::uint32_t>(result.pcm[i * result.channels + order[j]]);
+                for (unsigned k = 0; k < 24; k += 8)
+                    packed[size++] = static_cast<std::uint8_t>(sample >> k);
             }
         }
-    }
-    if (input.bad()) {
-        std::cerr << "FBA read error\n";
-        return false;
-    }
-    const auto end = decoder.finish();
-    if (end.status == ooa::TruehdStatus::error) return failed(end);
+        if (std::fwrite(packed.data(), 1, size, output) != size) {
+            std::cerr << "PCM write error\n";
+            return false;
+        }
+        return true;
+    };
+    if (!truehd_blocks(input, decoder, consume, failed)) return false;
     std::cout << "48000 Hz, " << (slots.empty() ? speakers.size() : slots.size()) << " channels, " << frames
               << " frames, presentation " << index << ',';
     for (unsigned j = 0; j < speakers.size(); ++j) std::cout << ' ' << name(speakers[order[j]]);
@@ -115,23 +103,7 @@ int main(int argc, char** argv) {
         std::cerr << usage;
         return 2;
     }
-    std::ifstream input(argv[argc - 2], std::ios::binary);
-    if (!input) {
-        std::cerr << "Cannot read input\n";
-        return 2;
-    }
-    const auto* path = argv[argc - 1];
-    auto* output = std::fopen(path, "wbx");
-    if (!output) {
-        std::cerr << "Cannot create output (expected a new file)\n";
-        return 2;
-    }
-    const bool ok = decode(input, output, presentation);
-    const bool closed = std::fclose(output) == 0;
-    if (!closed) std::cerr << "PCM close error\n";
-    if (!ok || !closed) {
-        std::remove(path);
-        return 1;
-    }
-    return 0;
+    return truehd_file(argv[argc - 2], argv[argc - 1], [&](std::istream& input, std::FILE* output) {
+        return decode(input, output, presentation);
+    });
 }

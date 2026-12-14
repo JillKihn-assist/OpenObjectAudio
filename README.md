@@ -47,7 +47,7 @@ ABI 1.6 增加 [JOC 双耳输出与扬声器渲染计划](docs/HOST_API.md#原�
 | --- | --- |
 | `BitReader` | 有界位读取、非字节对齐位范围、跳过和字节对齐 |
 | AC-3 / E-AC-3 检查 | 各自的帧长、采样率和声道前缀、连续与任意分块同步帧定界、完整访问单元的子流顺序与块数检查 |
-| [TrueHD 离线工具](docs/formats/truehd.md) | `ooa_truehd_decode` 原生解码 48 kHz FBA 的部分兼容呈现，支持单声道、立体声、5.1(side)、7.1 和顶前或顶侧 5.1.2。选项 `--presentation 3` 实验性导出第四呈现的床、ISF 和动态信号，最多 16 列。`ooa_truehd_probe` 检查内嵌或外部 OAMD 的槽位与时间。两个工具均在构建目录使用 |
+| [TrueHD 离线工具](docs/formats/truehd.md) | `ooa_truehd_decode` 原生解码 48 kHz FBA 的部分兼容呈现，支持单声道、立体声、5.1(side)、7.1 和顶前或顶侧 5.1.2。选项 `--presentation 3` 实验性导出第四呈现的床、ISF 和动态信号，最多 16 列。`ooa_truehd_probe` 检查内嵌或外部 OAMD 的槽位与时间。配置 libear 后，`ooa_truehd_render` 可将带显式时间的内嵌 OAMD 渲染到 2.0 至 9.1.6 的八种目标，输出 f32le。三者均在构建目录使用 |
 | EMDF | 容器与 payload 配置、精确源位范围、保护字段及未验证状态 |
 | 场景帧 | 拥有型 PCM、独立元素/信号身份、具名声道床、原始 ramp 端点和原生 metadata |
 | JOC 数学内核 | 已解析量化矩阵的频带展开、逐时隙插值、跨帧历史及对象 QMF 输出 |
@@ -116,7 +116,7 @@ cmake --build /tmp/openobjectaudio-build/full --parallel
 ctest --test-dir /tmp/openobjectaudio-build/full --output-on-failure
 ```
 
-`ooa_eac3_backend` 在宿主工作线程交付拥有型基础音频帧，`ooa_qmf` 提供可组合的分析与合成，`ooa_joc_signal` 管理信号重构与排空，`ooa_joc_scene_binding` 交付原生绑定帧，`ooa_renderer` 消费通用已绑定场景，`ooa_oamd_renderer` 消费原生绑定帧。同时给出 `OOA_OAR_PREFIX` 与 `OOA_IAMF_PREFIX` 时，`ooa_iamf_adapter` 读取 IAMF，`ooa_oar_renderer` 经 OAR 渲染，两者供 `libooa` 的 C 接口和 `ooa_iamf_shared` 生成的 `OpenObjectAudioIamf` C++ 套件使用。默认 JOC 参数测试使用独立合成码表，官方表测试作为单独的 CTest 项注册。
+`ooa_eac3_backend` 在宿主工作线程交付拥有型基础音频帧，`ooa_qmf` 提供可组合的分析与合成，`ooa_joc_signal` 管理信号重构与排空，`ooa_joc_scene_binding` 交付原生绑定帧，`ooa_renderer` 消费通用已绑定场景，`ooa_oamd_renderer` 消费原生绑定帧。`ooa_truehd_renderer` 从第四呈现直接交付扬声器 PCM，和 JOC 共用 `ooa_oamd_dsp`。同时给出 `OOA_OAR_PREFIX` 与 `OOA_IAMF_PREFIX` 时，`ooa_iamf_adapter` 读取 IAMF，`ooa_oar_renderer` 经 OAR 渲染，两者供 `libooa` 的 C 接口和 `ooa_iamf_shared` 生成的 `OpenObjectAudioIamf` C++ 套件使用。默认 JOC 参数测试使用独立合成码表，官方表测试作为单独的 CTest 项注册。
 
 ## 开发原则
 

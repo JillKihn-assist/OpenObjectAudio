@@ -270,19 +270,48 @@ if(OOA_LIBEAR_PREFIX)
         add_test(NAME ooa.renderer COMMAND ooa_renderer_tests)
     endif()
 
+    # Native slot gains and interpolation are independent of the carrier.
+    add_library(ooa_oamd_dsp STATIC
+        src/renderers/oamd_mix.cpp
+        src/renderers/oamd_gains.cpp
+        src/renderers/oamd_isf.cpp
+        src/renderers/oamd_isf_controls.cpp
+    )
+    target_link_libraries(ooa_oamd_dsp PUBLIC ooa PRIVATE ooa_libear)
+    target_include_directories(ooa_oamd_dsp BEFORE PRIVATE "${OOA_LIBEAR_PREFIX}/include")
+    set_target_properties(ooa_oamd_dsp PROPERTIES CXX_EXTENSIONS OFF NO_SYSTEM_FROM_IMPORTED ON)
+
+    add_library(ooa_truehd_renderer STATIC src/renderers/truehd_renderer.cpp)
+    target_link_libraries(ooa_truehd_renderer PUBLIC ooa PRIVATE ooa_oamd_dsp)
+    add_executable(ooa_truehd_render tools/truehd_render.cpp)
+    target_link_libraries(ooa_truehd_render PRIVATE ooa_truehd_renderer)
+    set_target_properties(ooa_truehd_renderer ooa_truehd_render PROPERTIES CXX_EXTENSIONS OFF)
+    if(OOA_ETSI_ISF_TABLES_DIR)
+        target_compile_definitions(ooa_truehd_render PRIVATE OOA_ISF_HEADER="${ooa_isf_header}")
+    endif()
+    if(BUILD_TESTING)
+        add_executable(ooa_truehd_renderer_tests tests/truehd_renderer_tests.cpp)
+        target_link_libraries(ooa_truehd_renderer_tests PRIVATE ooa_truehd_renderer)
+        set_target_properties(ooa_truehd_renderer_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.truehd_render_worker
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_render.py"
+                    --worker $<TARGET_FILE:ooa_truehd_renderer_tests>)
+        foreach(suite IN ITEMS truehd_render truehd_render_clock)
+            add_test(NAME ooa.${suite}
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/${suite}.py"
+                        $<TARGET_FILE:ooa_truehd_render>)
+        endforeach()
+        if(OOA_ETSI_ISF_TABLES_DIR)
+            add_test(NAME ooa.truehd_render_isf
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_render_isf.py"
+                        $<TARGET_FILE:ooa_truehd_render> "${ooa_isf_header}")
+        endif()
+    endif()
+
     if(TARGET ooa_joc_scene_binding)
-        add_library(ooa_oamd_renderer STATIC
-            src/renderers/oamd_renderer.cpp
-            src/renderers/oamd_gains.cpp
-            src/renderers/oamd_isf.cpp
-            src/renderers/oamd_isf_controls.cpp
-        )
-        target_link_libraries(ooa_oamd_renderer PUBLIC ooa_joc_scene_binding PRIVATE ooa_libear)
-        target_include_directories(ooa_oamd_renderer BEFORE PRIVATE "${OOA_LIBEAR_PREFIX}/include")
-        set_target_properties(ooa_oamd_renderer PROPERTIES
-            CXX_EXTENSIONS OFF
-            NO_SYSTEM_FROM_IMPORTED ON
-        )
+        add_library(ooa_oamd_renderer STATIC src/renderers/oamd_renderer.cpp)
+        target_link_libraries(ooa_oamd_renderer PUBLIC ooa_joc_scene_binding PRIVATE ooa_oamd_dsp)
+        set_target_properties(ooa_oamd_renderer PROPERTIES CXX_EXTENSIONS OFF)
         if(BUILD_TESTING AND OOA_ETSI_TABLES_DIR)
             add_executable(ooa_oamd_renderer_tests tests/oamd_renderer_tests.cpp)
             target_link_libraries(ooa_oamd_renderer_tests PRIVATE ooa_oamd_renderer)
