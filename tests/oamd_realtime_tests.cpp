@@ -3,7 +3,7 @@
 // samples, bit for bit, whatever order and thread the plans run in, and no
 // allocation while a plan executes.
 #include <ooa/oamd_renderer.hpp>
-#include "fixtures/oamd_render_stream.hpp"
+#include "fixtures/oamd_render_period.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -155,11 +155,16 @@ Planes storage(const OamdRenderPlan& plan, float fill = 0) {
     return Planes(plan.channels(), std::vector<float>(plan.info().sample_count, fill));
 }
 
+bool same_bits(std::span<const float> a, std::span<const float> b) {
+    return std::ranges::equal(std::as_bytes(a), std::as_bytes(b));
+}
+
 void same(const OamdRenderPlan& plan, const Planes& planes, const RenderedAudio& reference) {
     const auto info = plan.info();
     CHECK(info.epoch == reference.info.epoch && info.sample_rate == reference.info.sample_rate &&
           info.start_sample == reference.info.start_sample && info.sample_count == reference.info.sample_count);
-    CHECK(plan.channels() == reference.layout.size() && planes == reference.planes);
+    CHECK(plan.channels() == reference.layout.size());
+    CHECK(std::ranges::equal(planes, reference.planes, same_bits));
 }
 
 // Every frame prepared before any plan runs, then the plans executed last to
@@ -203,7 +208,7 @@ void ramps() {
             equivalent(Layout::surround_7_1_4, cold, frames);
         }
     }
-    // Sixteen inputs to sixteen outputs, a ramp running through every sample.
+    // Sixteen inputs to sixteen outputs, two ramps per packet.
     const auto bed_first = timed(bed_9_1_6, {{0, 767, -6}, {768, 767, 0}});
     const auto bed_second = timed(bed_9_1_6, {{0, 767, -9}, {768, 767, -3}});
     equivalent(Layout::surround_9_1_6, OamdColdStart::silence_until_first_update,
@@ -212,6 +217,54 @@ void ramps() {
     const auto lfe_first = timed(lfe_rows, {{0, 255, 0}});
     const auto lfe_second = timed(lfe_rows, {{100, 511, -6}});
     equivalent(Layout::surround_5_1, OamdColdStart::first_target, slices(lfe_first, lfe_second, 4));
+}
+
+// Compare reused callback storage with a continuous whole-packet render.
+// 480 leaves 96 samples before the first boundary. Larger periods span two
+// or more packets, and the slice count changes as the start offset advances.
+void callback_periods() {
+    constexpr auto layout = Layout::surround_9_1_6;
+    constexpr auto cold = OamdColdStart::first_target;
+    constexpr auto packet_samples = JocSignalDecoder::frame_samples;
+    constexpr unsigned periods = 6;
+    constexpr unsigned sizes[]{480, 1535, 1537, 2048, 8192};
+    const auto packet = [](unsigned index) {
+        return timed(bed_9_1_6, {{0, 767, -double(index % 7)}, {768, 767, -double((index + 3) % 7)}});
+    };
+
+    Stream stream;
+    const auto whole = renderer(layout, cold);
+    Planes reference(make_oamd_layout(layout).size());
+    for (unsigned i = 0; i * packet_samples < periods * std::ranges::max(sizes); ++i) {
+        stream.submit(packet(i), i * packet_samples, i);
+        const auto result = whole->process(*stream.take(packet_samples));
+        CHECK(result.audio);
+        for (std::size_t ch = 0; ch < reference.size(); ++ch) {
+            const auto& plane = result.audio->planes[ch];
+            reference[ch].insert(reference[ch].end(), plane.begin(), plane.end());
+        }
+    }
+
+    for (auto samples : sizes) {
+        const auto sliced = renderer(layout, cold);
+        test::PeriodSource source;
+        test::PreparedPeriod period;
+        Planes output(reference.size(), std::vector<float>(samples));
+        std::vector<float*> pointers;
+        for (auto& plane : output) pointers.push_back(plane.data());
+        for (unsigned n = 0; n < periods; ++n) {
+            source.read(period, samples, pointers, packet);
+            CHECK(period.prepare(*sliced) == Error::none);
+            for (auto& plane : output) std::ranges::fill(plane, 1.f);
+            allocations = 0;
+            counting = true;
+            const auto error = period.execute();
+            counting = false;
+            CHECK(error == Error::none && allocations == 0);
+            for (std::size_t ch = 0; ch < reference.size(); ++ch)
+                CHECK(same_bits(output[ch], std::span(reference[ch]).subspan(n * samples, samples)));
+        }
+    }
 }
 
 void cold_slice() {
@@ -284,6 +337,7 @@ void errors() {
 int main() {
     try {
         ramps();
+        callback_periods();
         cold_slice();
         errors();
     } catch (const std::exception& e) {

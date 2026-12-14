@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Times OamdRenderPlan::execute on a simulated audio callback. A worker thread
-// decodes the JOC stream and prepares one plan per period ahead of the
+// decodes the JOC stream and prepares each period ahead of the
 // callback; the callback waits for each period's start on the clock, executes
-// the next plan into preallocated planes and hands the plan back. It prints
+// its plans into preallocated planes and hands the period back. It prints
 // one JSON line. The timing never fails the run; an allocation in a callback,
 // an execute error or a prepare error does.
 #include <ooa/oamd_renderer.hpp>
-#include "fixtures/oamd_render_stream.hpp"
+#include "fixtures/oamd_render_period.hpp"
 
 #if defined(_WIN32)
 #define NOMINMAX
@@ -72,7 +72,7 @@ OamdFrame decode(std::string_view hex) {
 }
 
 // The sixteen-slot 9.1.6 bed of Table 6, configuration 7, with two gain ramps
-// per 1536-sample packet so that every rendered sample interpolates.
+// per 1536-sample packet. The first target and ramp endpoints are constant.
 OamdFrame packet(unsigned index) {
     auto native = decode("1e197fc436000221084210842108421084200100");
     for (auto& element : native.elements) {
@@ -130,7 +130,7 @@ std::optional<Options> parse(int argc, char** argv) {
     return o;
 }
 
-// Single producer, single consumer ring of plan slot indices.
+// Single producer, single consumer ring of period slot indices.
 struct Ring {
     std::vector<std::size_t> items;
     std::atomic<std::size_t> head{}, tail{};
@@ -149,11 +149,6 @@ struct Ring {
         head.store((h + 1) % items.size(), std::memory_order_release);
         return true;
     }
-};
-
-struct Slot {
-    OamdRenderPlan plan;
-    std::shared_ptr<const JocBoundFrame> frame; // Released by the worker only.
 };
 
 std::string priority() {
@@ -217,7 +212,10 @@ int run(const Options& o) {
     auto& renderer = *setup.renderer;
     const std::size_t callbacks = std::size_t{o.seconds} * rate / o.period;
 
-    std::vector<Slot> slots(o.queue);
+    std::vector<std::vector<float>> planes(layout.size(), std::vector<float>(o.period));
+    std::vector<float*> pointers;
+    for (auto& p : planes) pointers.push_back(p.data());
+    std::vector<ooa::test::PreparedPeriod> slots(o.queue);
     Ring ready(o.queue), spare(o.queue);
     for (std::size_t i = 0; i < slots.size(); ++i) spare.push(i);
     std::vector<double> prepare_us;
@@ -227,9 +225,7 @@ int run(const Options& o) {
 
     std::thread worker([&] {
         try {
-            ooa::test::Stream stream;
-            std::int64_t available{}, start{};
-            unsigned packet_index{}, sequence{};
+            ooa::test::PeriodSource source;
             std::size_t prepared{};
             while (prepared < callbacks && !stop.load(std::memory_order_relaxed)) {
                 std::size_t slot;
@@ -238,20 +234,12 @@ int run(const Options& o) {
                     continue;
                 }
                 auto& s = slots[slot];
-                s.frame.reset();
-                while (available < o.period) {
-                    stream.submit(packet(packet_index++), start, sequence);
-                    sequence = sequence % 1023 + 1;
-                    start += 1536;
-                    available += 1536;
-                }
-                s.frame = stream.take(o.period);
-                available -= o.period;
+                source.read(s, o.period, pointers, packet);
                 const auto begin = Clock::now();
-                const auto result = renderer.prepare(*s.frame, s.plan);
+                const auto error = s.prepare(renderer);
                 prepare_us.push_back(Micros(Clock::now() - begin).count());
-                if (result.error != OamdRenderError::none)
-                    throw std::runtime_error("prepare failed: " + std::to_string(static_cast<int>(result.error)));
+                if (error != OamdRenderError::none)
+                    throw std::runtime_error("prepare failed: " + std::to_string(static_cast<int>(error)));
                 while (!ready.push(slot)) std::this_thread::yield();
                 ++prepared;
             }
@@ -266,9 +254,6 @@ int run(const Options& o) {
     while (!failed && (ready.tail.load() + ready.items.size() - ready.head.load()) % ready.items.size() < primed)
         std::this_thread::yield();
 
-    std::vector<std::vector<float>> planes(layout.size(), std::vector<float>(o.period));
-    std::vector<float*> pointers;
-    for (auto& p : planes) pointers.push_back(p.data());
     std::vector<double> execute_us(callbacks), late_us(callbacks);
     std::size_t misses{}, underruns{}, executed{}, callback_allocations{};
     OamdRenderError error{};
@@ -289,7 +274,7 @@ int run(const Options& o) {
             std::size_t slot;
             if (ready.pop(slot)) {
                 const auto begin = Clock::now();
-                const auto e = slots[slot].plan.execute(pointers);
+                const auto e = slots[slot].execute();
                 execute_us[executed++] = Micros(Clock::now() - begin).count();
                 if (e != OamdRenderError::none && error == OamdRenderError::none) error = e;
                 spare.push(slot);
@@ -335,7 +320,7 @@ int run(const Options& o) {
 int main(int argc, char** argv) {
     const auto options = parse(argc, argv);
     if (!options) {
-        std::fprintf(stderr, "usage: %s [--period samples] [--seconds n] [--queue plans] "
+        std::fprintf(stderr, "usage: %s [--period samples] [--seconds n] [--queue periods] "
                              "[--layout 2.0|5.1|7.1.4|9.1.6]\n", argv[0]);
         return 2;
     }
