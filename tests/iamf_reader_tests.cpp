@@ -645,6 +645,19 @@ void test_substream_trims() {
         CHECK(valid.size() == 2 && valid[0].info.codec_valid.begin == 9 &&
               valid[1].info.codec_valid.end == frame - 7 && valid[1].elements.at(0).planes.size() == 6);
 
+        // Cancel a valid stream after only the first substream of the next unit.
+        // Both reset and destruction must release its pending audio frame.
+        {
+            IamfReader reader;
+            CHECK(reader.push(prefix) == IamfStatus::ok);
+            CHECK(reader.pop() && !reader.pop());
+            reader.reset();
+            CHECK(same(decode(reader, good), valid));
+            reader.reset();
+            CHECK(reader.push(prefix) == IamfStatus::ok);
+            CHECK(reader.pop() && !reader.pop());
+        }
+
         // Implicit and explicit IDs, including a conflict at the very last
         // substream. The last two cases check both edges and their sum.
         for (const auto [bad_id, end, start] : {std::tuple{1u, 0u, 0u}, {40u, 0u, 0u}, {41u, 0u, 0u},
