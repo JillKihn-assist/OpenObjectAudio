@@ -26,6 +26,12 @@ struct IsfReference {
     std::array<Gains, isf_reference_roles.size()> neutral_sends;
 };
 
+// ooa_isf_916_approx_v1 applies the ISF reference v1 rules everywhere.
+[[nodiscard]] constexpr bool uses_isf_reference(OamdRenderProfile profile) {
+    return profile == OamdRenderProfile::ooa_isf_reference_v1 ||
+           profile == OamdRenderProfile::ooa_isf_916_approx_v1;
+}
+
 struct Target {
     SpeakerLayout layout;
     IsfMatrices isf; // [format][canonical M/U/L/Z row][target plane]

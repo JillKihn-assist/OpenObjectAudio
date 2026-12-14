@@ -125,7 +125,7 @@ reset后同一流须与新建session结果一致，同时验证全部解码选�
 
 ## 持续流与安装平台记录
 
-[`ooa.stream_lifetime`](../tests/STREAM_LIFETIME.md)以自写 48 kHz、cfg0、双顶后床素材验证连续 JOC 序号回绕、四种真实输出布局、完整排空后的 decoder/renderer reset，以及会话销毁后仍由宿主持有的帧。默认 CTest 每周期 32 个 AU；显式参数可扩展同一流程。
+[`ooa.stream_lifetime`](../tests/STREAM_LIFETIME.md)以自写 48 kHz、cfg0、双顶后床素材验证连续 JOC 序号回绕、四种真实输出布局、完整排空后的 decoder/renderer reset，以及会话销毁后仍由宿主持有的帧。默认 CTest 每周期 32 个 AU；显式参数可扩展同一流程。[`ooa.adm_lifetime`](../tests/STREAM_LIFETIME.md#admbw64)以内存中生成的 BW64 验证 ADM 读取器与场景渲染器的反复 seek、读取失败后的恢复、节目切换和持有帧；[`ooa.iamf_lifetime`](../tests/STREAM_LIFETIME.md#iamf)以生成的 LPCM 码流验证 IAMF 读取器与 OAR 渲染器的 reset、损坏 OBU 后的恢复、呈现切换和持有帧。两项均逐样本对照重读结果，显式参数可扩展为长测。
 
 2026-11-28 在 macOS arm64、AppleClang 21 上，两次 Release 运行各完成 32,768 AU × 4 个周期，五个场景/PCM 摘要一致。每周期对应 1,048.576 秒源音频，跨越 33 次序号回绕；单次运行的实际耗时约 32 秒。各周期第 1,000、8,192、16,384、24,576、32,768 AU 的 RSS 与物理内存测点分别保持水平。首个 reset 前后的阶跃为 96 或 112 KiB，第二次 reset 后的稳态与前轮一致。进程快照包含分配器缓存与宿主缓冲，帧释放后的对象回收归因仍需独立测量。ASan/UBSan 另完成 2,048 AU × 4 个周期。
 
@@ -246,6 +246,19 @@ C11 消费者通过真实合成 E-AC-3/JOC ISF 帧选择 ID 3，逐样本验证 
 
 macOS arm64 Release、ASan/UBSan 与 Linux arm64 Release 均通过完整 30 项 CTest及独立安装 C11／ctypes 消费。五份既有真实 JOC 素材通过新 SDK 的 room-v1/5.1.4 路径渲染，WAVE 与冻结基线逐字节一致。新角向控制的执行证据来自自写信号与公开公式，标准或商业控制兼容仍需独立受控参考。
 
+## 9.1.6 ISF 近似（算法 ID 4）
+
+[ID 4](rendering-isf-reference.md#916-近似算法-id-4) 的验收依据为 OOA 自定义投影和残差公式，商业 renderer 等价性需独立验证。以下合成信号和矩阵结果来自 2026-12-14 macOS arm64 Release，使用固定的 ETSI 表。
+
+- **中性行**。六种格式共 81 个输入槽，在标准、反序和轮换三种输出顺序下分别使用默认与禁用 trim，共检查 486 行。与 `704` 共享的扬声器逐值相同，非零系数共核对 2,916 次，Lw、Rw、Tsl、Tsr 和 LFE 均为零。
+- **其他目标**。三组 trim 下，三个 5.1.X 目标各测 warp 开、关，其余四个目标各测一次，合计 `81 × 3 × (3 × 2 + 4) = 2,430` 个不同组合。控制行与 ID 3 完全相同。
+- **受控行**。六组 trim 覆盖分层 balance 的 −1、+1 和中间值、surround −36 dB 与 height −12 dB。三种排列共 1,458 行，与独立闭式投影及残差公式的最大绝对误差为 `2.22045e−16`。前宽和顶侧的最大绝对系数分别为 0.639343、0.149625。
+- **分层 balance 的 PCM**。`ooa.oamd_isf_controls` 分别激励 SR3.1.0.0 的 M2 和 U1，源增益 −6 dB，仅在 trim 配置 8 写入 listener −0.5、top +0.5。M2 的前宽系数为 `504` 的同侧环绕列乘 `sin(π/2 × 0.25/0.2929)`，U1 的顶侧系数为同侧顶前列乘 `√0.5`，两个顶前声道归零以确认位移方向。由 JOC 重构行、上述系数和样本 32 开始的 D=7 斜坡逐样本计算，最大绝对误差 `4.2214e−9`。Lw、Rw、Tsl、Tsr 峰值依次为 0.0821625、0.0134721、0.0253367、0.0253367，LFE 逐样本为零。整帧 1,536 样本与 612/3/921 切片的 16 路 PCM 逐位相同。
+- **恒定增益与中性控制**。五种可绑定格式经 QMF/JOC 和绑定后，以 612/3/921 样本切片渲染。共检查 240 个切片平面，11 个共享全频扬声器与 ID 3 的 7.1.4 输出逐位相同，其余为零。C 接口渲染合成 E-AC-3/JOC 的 M2（centre −6 dB）至 9.1.6，与 `704` 的最大样本误差 `5.92e−9`。CLI 的中性 ISF 在共享扬声器上与 ID 3 的 7.1.4 输出相同。
+- **诊断**。缺少 `704` 或 `504` 任一矩阵时，ID 4 返回 `missing_isf_matrix`。C 接口下 ID 1 至 3 拒绝上述 M2，报告 `OOA_UNSUPPORTED`、`OOA_STAGE_OAMD_RENDER` 和槽位 1。CLI 的中性输入均报告 `missing_isf_matrix`，listener +1 时 ID 1、2 先报告 `unsupported_balance`，ID 3 报告 `missing_isf_matrix`。
+
+2026-12-13 的 Linux、Windows、macOS 完整 SDK 工作流另验证了非 ISF 输入。DEE 9.1.6 床在 ID 4 下的 15 个有声片段同样落在同身份输出，领先次响输出 74.4–122.5 dB，与其他三个 profile 相同。
+
 ## 原生 7.1.4 十二通道目标
 
 7.1.4 的 C/C++ 接口按 S448 表 6 配置列 3、表 A.5 和 ISF `704` 列身份验证。14 个独立床激励分别经过三个 profile，逐样本检查 12 个置换输出，覆盖侧/后身份、顶前/顶后直送、顶侧等功率双发送及 LFE 旁路。动态点素材为 trim 配置 7 和 8 写入不同值，用独立三角函数和增益公式验证实际选择、默认 0 dB trim、warp 旁路以及中断坡道的分块/reset 行为。
@@ -269,7 +282,7 @@ macOS arm64 Release、Debug ASan/UBSan 和 Linux arm64 Release 各通过完整 3
 
 `ooa render --target 7.1.4` 与 `--native-profile ooa-isf-reference-v1` 由 `ooa.cli` 验证。7.1.4 用例把自写 `c_api_room.ec3` 的 OAMD 标准床掩码依次改为侧环绕、后环绕、顶前和顶后各一对（重算 E-AC-3 CRC），先由 `decode --scene` 核对两路 JOC 信号绑定到对应床角色，再渲染为 12 路：sidecar 的扬声器顺序为 L、R、C、LFE、侧对、后对、顶前对、顶后对，未驱动的 10 路逐样本为零；被驱动的每路以单位增益拟合自身床信号，残余能量低于其能量的 10⁻⁶，另一路床信号则不能以单位增益拟合。`ooa.verify_audio_cli` 用解码出的床信号组装 12 路独立参考，按 `max_abs_error=1e−4`、`rms_error=1e−5` 判定通过（实测分别约为 1.0×10⁻⁵ 与 5.5×10⁻⁷，未驱动的 10 路误差为零），左右交换或移到侧对的参考均被检出。
 
-ISF 用例由测试夹具把同一素材改写为 SR3.1.0.0 ISF：两路原 JOC 行作为 M1、M2，另两行为零矩阵的 M3、U1，trim 为默认或九组配置均为 +1 的监听层 balance；夹具用库自带的 EMDF、OAMD 与 JOC 解析器复核改写结果。中性控制下三个 profile 渲染到 5.1.4 的 PCM 逐字节相同；+1 balance 时 v2 与 room v1 均以 `unsupported_balance` 拒绝且不发布输出，ISF reference v1 把 M 环参考发送全部移到后墙，L/R/C 的最大幅度低于 10⁻⁶，Ls/Rs 能量高于中性控制。`capabilities` 的 `native_render_profiles` 与测试夹具直接经 C 接口查询 ID 0…255 的结果一致。
+ISF 用例由测试夹具把同一素材改写为 SR3.1.0.0 ISF：两路原 JOC 行作为 M1、M2，另两行为零矩阵的 M3、U1，trim 为默认或九组配置均为 +1 的监听层 balance；夹具用库自带的 EMDF、OAMD 与 JOC 解析器复核改写结果。中性控制下四个 profile 渲染到 5.1.4 的 PCM 逐字节相同；+1 balance 时 v2 与 room v1 均以 `unsupported_balance` 拒绝且不发布输出，ISF reference v1 把 M 环参考发送全部移到后墙，L/R/C 的最大幅度低于 10⁻⁶，Ls/Rs 能量高于中性控制。`capabilities` 的 `native_render_profiles` 与测试夹具直接经 C 接口查询 ID 0…255 的结果一致。
 
 2026-11-30 Linux x64 完整 SDK 的 Release（Unix Makefiles、Ninja Multi-Config）与 ASan/UBSan 构建均通过上述用例及全部 41 项 CTest。
 
@@ -282,9 +295,9 @@ ISF 用例由测试夹具把同一素材改写为 SR3.1.0.0 ISF：两路原 JOC 
 - **动态点**：八个位置的声像增益与手算值（两目标中点各为 cos(π/4)，目标点为 1）比较，覆盖 L 与 Lw、Rw 与 Rss、Lss 与 Lb、顶前与顶侧、顶侧与顶后以及中层与上层之间。
 - **区域**：排除侧区域时 Lw/Rw 与侧对一起排除，排除后区域时保留，仅环绕、仅屏幕与中置加后方各自给出 S420 表 A.7 的扬声器；排除侧区域后 Lw 位置的点在 L 与 Lb 之间声像。
 - **Trim**：默认上限为 0 dB；自定义 trim 选配置 8（配置 7 写入不同值），左墙 Y=15/62 的点按 L、Lw 之间的声像与 −6 dB 环绕 trim 得到预期 PCM，warp 位开关结果相同。
-- **ISF**：三个 profile 下活动 ISF 槽位返回 `missing_isf_matrix`，诊断给出槽位 0。
+- **ISF**：ID 1 至 3 对该素材的活动 ISF 槽位返回 `missing_isf_matrix`，诊断给出槽位 0。ID 4 的证据见[近似渲染](#916-isf-近似算法-id-4)。
 
-C 接口测试核对 `OOA_9_1_6 == 9`、`OOA_7_1_4 == 8`，三个 profile 下 16 路角色与位置，越界序号返回 `OOA_INVALID_ARGUMENT`；通用场景 renderer 的 16 路具名床按身份直送。CLI 测试把 `c_api_room.ec3` 的标准床掩码依次改为侧、后、顶前、顶侧、顶后与前宽各一对，`--target 9.1.6` 的 16 路输出中只有对应两路分别以单位增益承载各自的 JOC 行。
+C 接口测试核对 `OOA_9_1_6 == 9`、`OOA_7_1_4 == 8`，四个 profile 下 16 路角色与位置，越界序号返回 `OOA_INVALID_ARGUMENT`；通用场景 renderer 的 16 路具名床按身份直送。CLI 测试把 `c_api_room.ec3` 的标准床掩码依次改为侧、后、顶前、顶侧、顶后与前宽各一对，`--target 9.1.6` 的 16 路输出中只有对应两路分别以单位增益承载各自的 JOC 行。
 
 本机 Windows 11、MSVC 19.52（libear、KISS FFT 以本机配方构建）通过包括上述测试在内的 24 项 CTest（`ooa.isf_tables` 的 C 编译步骤在 MSVC 上不可运行，未计入）。逐项变异后测试均失败：Lw/Rw 床折入前方、Lw 的声像 Y 改为 0.25、Lw/Rw 不属侧区域、顶侧床拆为顶前与顶后、trim 索引恢复为 `mid/2 + 3·(top/2)` 或把 `num_mid = 6` 归入第二行、默认上限去掉两个 `min`、交换 Lw/Rw 的输出顺序、ISF 准备遇到前宽时抛出。
 
@@ -323,11 +336,11 @@ C 接口测试核对 `OOA_9_1_6 == 9`、`OOA_7_1_4 == 8`，三个 profile 下 16
 
 ## SDK 候选包
 
-[`build_sdk.py package` 与 `verify-package`](SDK_BUILD.md#候选包) 在完整 SDK 工作流的每个 Release 任务中运行：`build` 发布 SDK 后打包两次并核对两个归档的 SHA-256 相同，再把包解到新目录，以去掉查找变量、`PATH` 中不含源码树/缓存/构建/安装/材料目录的环境构建包内示例，确认 CMake 只找到包内的 `OpenObjectAudio`，并由 C 示例、Python 封装与 CLI 核对 ABI 1.5、库版本 0.2.0 与配置的可用模块。消费在同一 runner 的新目录中进行，不是新的容器或虚拟机。归档不上传。
+[`build_sdk.py package` 与 `verify-package`](SDK_BUILD.md#候选包) 在完整 SDK 工作流的每个 Release 任务中运行：`build` 发布 SDK 后打包两次并核对两个归档的 SHA-256 相同，再把包解到新目录，以去掉查找变量、`PATH` 中不含源码树/缓存/构建/安装/材料目录的环境构建包内示例，确认 CMake 只找到包内的 `OpenObjectAudio`，并由 C 示例、Python 封装与 CLI 核对 ABI 1.5、库版本 0.2.0 与配置的可用模块。消费在同一 runner 的新目录中进行。基础工作流的 Ubuntu x64 任务另行构建、打包并验证 `core`，其中只有 C 示例和 Python 封装。归档留在 runner 本机。
 
 2026-12-13 在 fork 上运行（源码提交 `3cef967`；Linux [49123597987](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49123597987)、macOS [49123600107](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49123600107)、Windows [49123602075](https://github.com/JillKihn-assist/OpenObjectAudio/actions/runs/49123602075)）：
 
-| 任务 | 包 | 大小 | 许可与来源文件 | 新目录消费 |
+| 任务 | 包 | 大小 | 当时索引的主库及 CLI 许可与来源文件 | 新目录消费 |
 | --- | --- | --- | --- | --- |
 | Linux 完整 Release，Unix Makefiles | `full-linux-x86_64.tar.gz` | 20.8 MB | 53 | 通过，10 个模块中除 `realtime` 外全部可用 |
 | Linux 完整 Release，Ninja Multi-Config | `full-linux-x86_64.tar.gz` | 20.8 MB | 53 | 通过 |
@@ -335,6 +348,8 @@ C 接口测试核对 `OOA_9_1_6 == 9`、`OOA_7_1_4 == 8`，三个 profile 下 16
 | Linux 仅 ADM 读取 | `adm-read-linux-x86_64.tar.gz` | 1.1 MB | 12 | 通过，`adm_read` |
 | macOS arm64 完整 Release | `full-macos-arm64.tar.gz` | 13.0 MB | 53 | 通过 |
 | Windows x64 完整 Release（Visual Studio） | `full-windows-x86_64.zip` | 11.2 MB | 53 | 通过，示例工程把 `ooa.dll` 复制到程序旁 |
+
+上表中的 53 份仅覆盖主库和 CLI。当前包清单还索引 `OpenObjectAudioAdm/licenses` 与 `OpenObjectAudioIamf/licenses`。对 macOS 完整 SDK 安装树按路径逐项清点，主库 51 份、CLI 2 份、ADM 30 份、IAMF/OAR 25 份，合计 108 份。不同组件各自附带的同名文件分别计数。历史工作流核对了配置和能力，当前验包还核验动态库加载路径及安装摘要。
 
 每个任务两次打包的摘要相同。两个 Linux 完整任务的包同名但字节不同（生成器不同，二进制不同），`package.json` 记录各自的生成器。所有 CMake 配置、脚本与文本文件都不含构建机目录；二进制中仍有构建机路径字符串：各平台的 `libooa` 及 ADM、IAMF 库含依赖缓存目录，CLI 另含源码树目录，来自依赖与 CLI 编译时写入的源文件路径。它们不用于查找文件，迁移后的消费不受影响，记录在各包的 `build_paths_in_binaries` 中；若要去掉，需要在依赖配方与 CLI 构建中映射源文件路径。同次运行的构建树 CTest 全部通过：Linux 完整 68 项（两个 Release 任务与 ASan/UBSan 任务）、仅读取 41 项、仅 ADM 读取 30 项，macOS 68 项，Windows 66 项；安装消费、ABI 1.4 宿主与其余步骤也全部通过。
 

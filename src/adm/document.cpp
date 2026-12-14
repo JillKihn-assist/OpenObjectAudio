@@ -593,6 +593,15 @@ void collect_common(const adm::Document& doc, std::unordered_set<std::string>& i
 }
 } // namespace
 
+std::string canonical_adm_id(std::string_view kind, std::string_view value, XmlLocation where) {
+    if (kind == "audioBlockFormat")
+        return located(where, [&] { return canonical<adm::parseAudioBlockFormatId>(value); });
+    for (const auto& type : types)
+        if (kind == type.element || kind == type.ref_field)
+            return located(where, [&] { return type.id(value); });
+    throw XmlError(XmlErrorKind::unsupported, where, "unsupported ADM identifier " + std::string(kind));
+}
+
 ParsedDocument parse_document(std::string axml, std::span<const ChnaEntry> chna, const XmlLimits& limits) {
     ParsedDocument out;
     out.axml = std::move(axml);

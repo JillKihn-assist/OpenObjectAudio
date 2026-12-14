@@ -269,6 +269,13 @@ if(OOA_LIBEAR_PREFIX)
                     OOA_TEST_ETSI_HEADER="${ooa_etsi_header}" OOA_TEST_ISF_HEADER="${ooa_isf_header}")
                 set_target_properties(ooa_oamd_isf_controls_tests PROPERTIES CXX_EXTENSIONS OFF)
                 add_test(NAME ooa.oamd_isf_controls COMMAND ooa_oamd_isf_controls_tests)
+
+                add_executable(ooa_oamd_isf_916_tests tests/oamd_isf_916_tests.cpp)
+                target_link_libraries(ooa_oamd_isf_916_tests PRIVATE ooa_oamd_renderer)
+                target_compile_definitions(ooa_oamd_isf_916_tests PRIVATE
+                    OOA_TEST_ISF_HEADER="${ooa_isf_header}")
+                set_target_properties(ooa_oamd_isf_916_tests PROPERTIES CXX_EXTENSIONS OFF)
+                add_test(NAME ooa.oamd_isf_916 COMMAND ooa_oamd_isf_916_tests)
             endif()
             set_target_properties(ooa_oamd_renderer_tests PROPERTIES CXX_EXTENSIONS OFF)
             add_test(NAME ooa.oamd_renderer COMMAND ooa_oamd_renderer_tests)

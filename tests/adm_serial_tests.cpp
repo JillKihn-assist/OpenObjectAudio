@@ -1,0 +1,797 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "ooa/adm_serial.hpp"
+#if OOA_TEST_ADM_RENDERER
+#include "ooa/renderer.hpp"
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace {
+
+using namespace ooa;
+using namespace std::string_view_literals;
+
+void check(bool condition, const char* description, int line) {
+    if (!condition) throw std::runtime_error("line " + std::to_string(line) + ": " + description);
+}
+#define CHECK(...) check(static_cast<bool>((__VA_ARGS__)), #__VA_ARGS__, __LINE__)
+
+template <class Operation>
+AdmDiagnostic rejects(AdmErrorKind kind, AdmStage stage, Operation operation, int line) {
+    try {
+        operation();
+    } catch (const AdmReaderError& error) {
+        const auto& diagnostic = error.diagnostic();
+        if (diagnostic.kind != kind || diagnostic.stage != stage)
+            throw std::runtime_error("line " + std::to_string(line) + ": unexpected ADM diagnostic: " +
+                                     diagnostic.message);
+        return diagnostic;
+    }
+    throw std::runtime_error("line " + std::to_string(line) + ": expected an ADM diagnostic");
+}
+#define REJECTS(kind, stage, ...) rejects(kind, stage, __VA_ARGS__, __LINE__)
+
+// Two mono objects whose blocks follow the 960-sample (20 ms) frames. Even
+// blocks jump; odd blocks ramp from their predecessor, so losing a block
+// across frames changes the output.
+constexpr std::uint32_t rate = 48000, frame_samples = 960, frames = 6, total = frames * frame_samples;
+
+std::string time(unsigned hours, unsigned frame) {
+    char text[32];
+    std::snprintf(text, sizeof text, "%02u:00:00.%05u", hours, frame * 2000);
+    return text;
+}
+
+std::string block(unsigned channel, unsigned k) {
+    const int azimuth = channel == 1 ? -30 + 12 * static_cast<int>(k) : 40 - 10 * static_cast<int>(k);
+    char id[32];
+    std::snprintf(id, sizeof id, "AB_0003100%u_%08X", channel, k + 1);
+    return "<audioBlockFormat audioBlockFormatID=\"" + std::string(id) + "\" rtime=\"" + time(0, k) +
+           "\" duration=\"00:00:00.02000\"><position coordinate=\"azimuth\">" + std::to_string(azimuth) +
+           "</position><position coordinate=\"elevation\">" + std::to_string(channel == 1 ? 0 : 10) +
+           "</position><position coordinate=\"distance\">1</position>" +
+           (k % 2 == 0 ? "<jumpPosition>1</jumpPosition>" : "") + "</audioBlockFormat>";
+}
+
+// The values of block k as a channel's initialization block.
+std::string initial_block(unsigned channel, unsigned k) {
+    auto text = block(channel, k);
+    const auto times = text.find(" rtime=");
+    const auto end = text.find('>', times);
+    text = text.substr(0, times) + " initializeBlock=\"1\"" + text.substr(end);
+    const auto id = text.find("AB_");
+    return text.replace(id + 12, 8, "00000000");
+}
+
+std::string channel(unsigned which, const std::vector<unsigned>& blocks, std::string_view extra = {}) {
+    const auto n = std::to_string(which);
+    std::string text = "<audioChannelFormat audioChannelFormatID=\"AC_0003100" + n +
+                       "\" audioChannelFormatName=\"c" + n + "\" typeLabel=\"0003\" typeDefinition=\"Objects\">";
+    text += extra;
+    for (const auto k : blocks) text += block(which, k);
+    return text + "</audioChannelFormat>";
+}
+
+std::string content(bool both = true) {
+    return std::string("<audioContent audioContentID=\"ACO_1001\" audioContentName=\"c\">"
+                       "<audioObjectIDRef>AO_1001</audioObjectIDRef>") +
+           (both ? "<audioObjectIDRef>AO_1002</audioObjectIDRef>" : "") + "</audioContent>";
+}
+
+std::string static_elements() {
+    std::string text = "<audioProgramme audioProgrammeID=\"APR_1001\" audioProgrammeName=\"p\" "
+                       "start=\"10:00:00.00000\"><audioContentIDRef>ACO_1001</audioContentIDRef></audioProgramme>" +
+                       content();
+    for (const std::string n : {"1", "2"}) {
+        text += "<audioObject audioObjectID=\"AO_100" + n + "\" audioObjectName=\"o" + n +
+                "\"><audioPackFormatIDRef>AP_0003100" + n + "</audioPackFormatIDRef><audioTrackUIDRef>ATU_0000000" +
+                n + "</audioTrackUIDRef></audioObject><audioPackFormat audioPackFormatID=\"AP_0003100" + n +
+                "\" audioPackFormatName=\"p" + n + "\" typeLabel=\"0003\" typeDefinition=\"Objects\">"
+                "<audioChannelFormatIDRef>AC_0003100" + n + "</audioChannelFormatIDRef></audioPackFormat>"
+                "<audioTrackUID UID=\"ATU_0000000" + n + "\"><audioChannelFormatIDRef>AC_0003100" + n +
+                "</audioChannelFormatIDRef><audioPackFormatIDRef>AP_0003100" + n +
+                "</audioPackFormatIDRef></audioTrackUID>";
+    }
+    return text;
+}
+
+// Object 1 plays from PCM track 2 and object 2 from track 1.
+constexpr auto transport = "<transportTrackFormat transportID=\"TP_0001\" numTracks=\"2\" numIDs=\"2\">"
+                           "<audioTrack trackID=\"1\"><audioTrackUIDRef>ATU_00000002</audioTrackUIDRef></audioTrack>"
+                           "<audioTrack trackID=\"2\"><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef></audioTrack>"
+                           "</transportTrackFormat>"sv;
+
+struct FrameText {
+    unsigned k;
+    std::string_view type = "full";
+    std::string afe;
+    bool with_transport = true;
+    std::string changed{};
+    std::string attributes{}; // Extra frameFormat attributes.
+    unsigned counter = 0;     // Defaults to k + 1.
+    bool namespaced = false;
+};
+
+std::string frame(const FrameText& f) {
+    char id[16];
+    std::snprintf(id, sizeof id, "FF_%08X", f.counter ? f.counter : f.k + 1);
+    std::string text = std::string("<?xml version=\"1.0\"?><frame version=\"ITU-R_BS.2125-1\"") +
+                       (f.namespaced ? " xmlns=\"urn:metadata-schema:adm\"" : "") +
+                       "><frameHeader><frameFormat frameFormatID=\"" + id + "\" start=\"" + time(10, f.k) +
+                       "\" duration=\"00:00:00.02000\" type=\"" + std::string(f.type) +
+                       "\" flowID=\"0f3c2a7e-6f8b-4c1d-9a51-2c7d3e4b5a60\"" + f.attributes + ">";
+    if (!f.changed.empty()) text += "<changedIDs>" + f.changed + "</changedIDs>";
+    text += "</frameFormat>";
+    if (f.with_transport) text += transport;
+    text += "</frameHeader>";
+    if (f.namespaced)
+        text += "<coreMetadata><format><audioFormatExtended>" + f.afe + "</audioFormatExtended></format></coreMetadata>";
+    else
+        text += "<audioFormatExtended>" + f.afe + "</audioFormatExtended>";
+    return text + "</frame>";
+}
+
+FrameText full(unsigned k) { return {k, "full", static_elements() + channel(1, {k}) + channel(2, {k})}; }
+
+FrameText intermediate(unsigned k) { return {k, "intermediate", channel(1, {k}) + channel(2, {k}), false}; }
+
+const std::vector<float>& pcm() {
+    static const auto samples = [] {
+        std::vector<float> out(std::size_t{total} * 2);
+        std::uint32_t state = 12345;
+        for (auto& sample : out) {
+            state = state * 1664525u + 1013904223u;
+            sample = static_cast<float>(static_cast<std::int16_t>(state >> 16)) / 32768.0f;
+        }
+        return out;
+    }();
+    return samples;
+}
+
+std::unique_ptr<AdmSerialReader> reader(AdmSerialOptions options = {}) {
+    options.sample_rate = rate;
+    options.channels = 2;
+    if (!options.epoch) options.epoch = 7;
+    return AdmSerialReader::create(std::move(options));
+}
+
+// Rendered output on the programme sample clock.
+struct Output {
+    std::vector<std::vector<float>> planes;
+    std::vector<bool> written = std::vector<bool>(total);
+    std::size_t elements{};
+};
+
+struct Render {
+#if OOA_TEST_ADM_RENDERER
+    std::unique_ptr<EarRenderer> renderer;
+#endif
+    Output out;
+
+    explicit Render(std::uint64_t epoch) {
+#if OOA_TEST_ADM_RENDERER
+        auto setup = EarRenderer::create(make_layout(LayoutPreset::surround_5_1), rate, epoch);
+        CHECK(setup.renderer && setup.renderer->supports_objects());
+        renderer = std::move(setup.renderer);
+        out.planes.assign(6, std::vector<float>(total));
+#else
+        (void)epoch;
+#endif
+    }
+
+    void reset([[maybe_unused]] std::uint64_t epoch) {
+#if OOA_TEST_ADM_RENDERER
+        renderer->reset(epoch);
+#endif
+    }
+
+    void add(const SceneFrame& frame) {
+        const auto& info = frame.data().info;
+        out.elements = std::max(out.elements, frame.data().elements.size());
+        for (std::size_t i = 0; i < info.sample_count; ++i) out.written[info.start_sample + i] = true;
+#if OOA_TEST_ADM_RENDERER
+        const auto rendered = renderer->process(frame);
+        CHECK(rendered.error == RenderError::none && rendered.audio);
+        for (std::size_t c = 0; c < rendered.audio->planes.size(); ++c)
+            std::copy(rendered.audio->planes[c].begin(), rendered.audio->planes[c].end(),
+                      out.planes[c].begin() + info.start_sample);
+#endif
+    }
+};
+
+// Reads frame k's PCM in uneven chunks. A frame outside the test's programme
+// clock (before a programme start is known) is read but not rendered.
+void play(AdmSerialReader& serial, unsigned k, Render& render) {
+    const auto& samples = pcm();
+    std::size_t offset = std::size_t{k} * frame_samples * 2;
+    std::uint32_t chunk = 397;
+    while (auto scene = serial.read(samples.data() + offset, chunk)) {
+        const auto& info = scene->data().info;
+        if (info.start_sample < total) {
+            CHECK(info.start_sample == static_cast<std::int64_t>(offset / 2));
+            render.add(*scene);
+        }
+        offset += std::size_t{info.sample_count} * 2;
+        chunk = chunk == 397 ? 1000 : 397;
+    }
+}
+
+void play(AdmSerialReader& serial, unsigned k, const AdmSerialFrame& header) {
+    Render render(header.epoch);
+    play(serial, k, render);
+}
+
+void put(std::string& bytes, std::uint64_t value, unsigned width) {
+    for (unsigned i = 0; i < width; ++i) bytes.push_back(static_cast<char>(value >> (8 * i)));
+}
+
+std::string chunk(std::string_view id, std::string_view payload) {
+    std::string bytes(id);
+    put(bytes, payload.size(), 4);
+    bytes.append(payload);
+    if (payload.size() % 2) bytes.push_back('\0');
+    return bytes;
+}
+
+// The same metadata and PCM read whole from a BW64 file, from sample start on.
+Output reference(std::uint64_t start = 0) {
+    std::string fmt;
+    for (const auto& [value, width] : {std::pair<std::uint64_t, unsigned>{1, 2}, {2, 2}, {rate, 4},
+                                       {rate * 4, 4}, {4, 2}, {16, 2}})
+        put(fmt, value, width);
+    std::string data;
+    for (const auto sample : pcm())
+        put(data, static_cast<std::uint16_t>(static_cast<std::int16_t>(sample * 32768.0f)), 2);
+    std::string rows;
+    put(rows, 2, 2);
+    put(rows, 2, 2);
+    for (const auto& [track, uid, ref, pack] :
+         {std::tuple{1u, "ATU_00000002"sv, "AC_00031002_00"sv, "AP_00031002"sv},
+          std::tuple{2u, "ATU_00000001"sv, "AC_00031001_00"sv, "AP_00031001"sv}}) {
+        put(rows, track, 2);
+        rows.append(uid).append(ref).append(pack).append(1, '\0');
+    }
+    std::vector<unsigned> all(frames);
+    for (unsigned k = 0; k < frames; ++k) all[k] = k;
+    const auto axml = "<audioFormatExtended version=\"ITU-R_BS.2076-2\">" + static_elements() + channel(1, all) +
+                      channel(2, all) + "</audioFormatExtended>";
+    const auto body = chunk("fmt ", fmt) + chunk("chna", rows) + chunk("axml", axml) + chunk("data", data);
+    std::string file = "RIFF";
+    put(file, 4 + body.size(), 4);
+    file += "WAVE" + body;
+    auto input = AdmReader::open(std::make_unique<std::istringstream>(file), {.epoch = 3});
+    input->seek(start, 3);
+    Render render(3);
+    while (auto scene = input->read(500)) render.add(*scene);
+    return std::move(render.out);
+}
+
+void same(const Output& expected, const Output& actual, std::uint64_t from = 0) {
+    CHECK(expected.elements == actual.elements);
+    for (std::size_t i = from; i < total; ++i) CHECK(actual.written[i]);
+    for (std::size_t c = 0; c < expected.planes.size(); ++c)
+        for (std::size_t i = from; i < total; ++i)
+            CHECK(std::abs(expected.planes[c][i] - actual.planes[c][i]) <= 1e-5f);
+}
+
+// Plays a flow, resetting the renderer when the epoch changes.
+Output stream(AdmSerialReader& serial, const std::vector<FrameText>& flow,
+              std::vector<AdmSerialFrame>* headers = {}) {
+    Render render(7);
+    std::uint64_t epoch = 7;
+    for (const auto& f : flow) {
+        const auto header = serial.push(frame(f));
+        if (header.epoch != epoch) render.reset(epoch = header.epoch);
+        if (headers) headers->push_back(header);
+        play(serial, f.k, render);
+    }
+    return std::move(render.out);
+}
+
+void full_flow() {
+    auto serial = reader();
+    std::vector<FrameText> flow;
+    for (unsigned k = 0; k < frames; ++k) flow.push_back(full(k));
+    std::vector<AdmSerialFrame> headers;
+    same(reference(), stream(*serial, flow, &headers));
+    CHECK(headers.size() == frames);
+    for (unsigned k = 0; k < frames; ++k) {
+        const auto& h = headers[k];
+        CHECK(h.status == AdmSerialStatus::presented && h.epoch == 7);
+        CHECK(h.header.counter == k + 1 && h.header.type == AdmSerialFrameType::full);
+        CHECK(h.header.start_sample == static_cast<std::int64_t>(k * frame_samples));
+        CHECK(h.header.sample_count == frame_samples && h.header.transport_tracks);
+        CHECK(h.header.flow_id == "0f3c2a7e-6f8b-4c1d-9a51-2c7d3e4b5a60");
+    }
+    // Blocks no object can reach any more are dropped.
+    const auto& axml = *serial->metadata()->axml;
+    CHECK(axml.find("rtime=\"00:00:00.10000\"") != std::string::npos);
+    CHECK(axml.find("rtime=\"00:00:00.06000\"") == std::string::npos);
+    CHECK(serial->metadata()->elements.size() == 2);
+}
+
+void intermediate_flow() {
+    auto serial = reader();
+    std::vector<FrameText> flow{full(0)};
+    for (unsigned k = 1; k < frames; ++k) flow.push_back(intermediate(k));
+    std::vector<AdmSerialFrame> headers;
+    same(reference(), stream(*serial, flow, &headers));
+    for (const auto& h : headers) CHECK(h.status == AdmSerialStatus::presented && h.epoch == 7);
+    CHECK(headers[1].header.type == AdmSerialFrameType::intermediate && !headers[1].header.transport_tracks);
+
+    // Blocks may arrive ahead of their frames; empty frames keep the state.
+    auto quiet = reader();
+    std::vector<FrameText> sparse{{0, "full", static_elements() + channel(1, {0, 1, 2}) + channel(2, {0, 1, 2})}};
+    for (unsigned k = 1; k < 3; ++k) sparse.push_back({k, "intermediate", "", false});
+    for (unsigned k = 3; k < frames; ++k) sparse.push_back(intermediate(k));
+    same(reference(), stream(*quiet, sparse));
+}
+
+void namespaced_mixed_flow() {
+    // A full frame every third frame, in the ADM namespace under coreMetadata.
+    auto serial = reader();
+    std::vector<FrameText> flow;
+    for (unsigned k = 0; k < frames; ++k) {
+        auto f = k % 3 == 0 ? full(k) : intermediate(k);
+        f.namespaced = true;
+        flow.push_back(f);
+    }
+    same(reference(), stream(*serial, flow));
+}
+
+void joins_and_resynchronises() {
+    // Joining at an intermediate frame waits for a complete one.
+    auto serial = reader();
+    std::vector<FrameText> flow{intermediate(1), full(2)};
+    for (unsigned k = 3; k < frames; ++k) flow.push_back(intermediate(k));
+    std::vector<AdmSerialFrame> headers;
+    auto joined = stream(*serial, flow, &headers);
+    // Until a programme start is known, frame times count from time zero.
+    CHECK(headers[0].status == AdmSerialStatus::waiting && headers[0].epoch == 7);
+    CHECK(headers[0].header.start_sample == std::int64_t{36000} * rate + frame_samples);
+    CHECK(headers[1].status == AdmSerialStatus::resynchronised && headers[1].epoch == 8);
+    CHECK(headers[1].header.start_sample == 2 * frame_samples);
+    CHECK(headers[2].status == AdmSerialStatus::presented && headers[2].epoch == 8);
+    same(reference(2 * frame_samples), joined, 2 * frame_samples);
+
+    // A lost frame drops the state until the next complete frame. The gap
+    // starts a new epoch.
+    auto lossy = reader();
+    headers.clear();
+    flow = {full(0), intermediate(1), intermediate(3), full(4), intermediate(5)};
+    const auto recovered = stream(*lossy, flow, &headers);
+    CHECK(headers[2].status == AdmSerialStatus::waiting && headers[2].epoch == 8);
+    CHECK(headers[3].status == AdmSerialStatus::resynchronised && headers[3].epoch == 8);
+    CHECK(headers[4].status == AdmSerialStatus::presented && headers[4].epoch == 8);
+    same(reference(4 * frame_samples), recovered, 4 * frame_samples);
+
+    // So does a counter that skips while time stays contiguous, and a new flow.
+    auto skipped = reader();
+    play(*skipped, 0, skipped->push(frame(full(0))));
+    auto second = full(1);
+    second.counter = 3;
+    auto header = skipped->push(frame(second));
+    CHECK(header.status == AdmSerialStatus::resynchronised && header.epoch == 8);
+    play(*skipped, 1, header);
+    auto third = frame({2, "intermediate", channel(1, {2}), false, {}, {}, 4});
+    third.replace(third.find("0f3c2a7e"), 8, "1f3c2a7e");
+    header = skipped->push(third);
+    CHECK(header.status == AdmSerialStatus::waiting && header.epoch == 9);
+}
+
+void initialization_blocks() {
+    // A full frame joined mid-ramp: the initialization blocks stand in for the
+    // unknown predecessors, so the ramps match the whole file.
+    auto serial = reader();
+    auto start = full(3);
+    start.afe = static_elements() + channel(1, {3}, initial_block(1, 2)) + channel(2, {3}, initial_block(2, 2));
+    const auto joined = stream(*serial, {start, intermediate(4), intermediate(5)});
+    same(reference(3 * frame_samples), joined, 3 * frame_samples);
+    CHECK(serial->metadata()->axml->find("initializeBlock") == std::string::npos);
+
+    // Continuous metadata ignores them: the real predecessors win.
+    auto continuous = reader();
+    std::vector<FrameText> all{full(0)};
+    for (unsigned k = 1; k < frames; ++k) {
+        auto f = intermediate(k);
+        f.afe = channel(1, {k}, initial_block(1, 0)) + channel(2, {k}, initial_block(2, 0));
+        all.push_back(f);
+    }
+    same(reference(), stream(*continuous, all));
+}
+
+void changes_and_expiry() {
+    auto serial = reader();
+    Render render(7);
+    serial->push(frame(full(0)));
+    play(*serial, 0, render);
+    CHECK(serial->metadata()->elements.size() == 2);
+    auto f = intermediate(1);
+    f.afe = content(false) + channel(1, {1});
+    f.changed = "<audioObjectIDRef status=\"expired\">AO_1002</audioObjectIDRef>"
+                "<audioContentIDRef status=\"changed\">ACO_1001</audioContentIDRef>"
+                "<audioTrackUIDRef status=\"expired\">ATU_00000002</audioTrackUIDRef>"
+                "<audioChannelFormatIDRef status=\"extended\">AC_00031001</audioChannelFormatIDRef>";
+    const auto header = serial->push(frame(f));
+    CHECK(header.status == AdmSerialStatus::presented && header.header.changes.size() == 4);
+    CHECK(header.header.changes[0].id == "AO_1002" &&
+          header.header.changes[0].status == AdmSerialChangeStatus::expired);
+    CHECK(header.header.changes[3].status == AdmSerialChangeStatus::extended);
+    CHECK(serial->metadata()->elements.size() == 1);
+    CHECK(serial->metadata()->elements[0].physical_track == 2u);
+    play(*serial, 1, render);
+}
+
+std::string edit(const FrameText& f, std::string_view from, std::string_view to) {
+    auto text = frame(f);
+    const auto at = text.find(from);
+    CHECK(at != std::string::npos);
+    return text.replace(at, from.size(), to);
+}
+
+void consume(AdmSerialReader& serial) {
+    while (serial.remaining()) {
+        const auto scene = serial.read(pcm().data(), frame_samples);
+        CHECK(scene && scene->data().info.sample_count);
+    }
+}
+
+void snapshot_history() {
+    // A replacement withdraws any lookahead omitted from the new snapshot.
+    for (bool continuous : {false, true}) {
+        auto serial = reader();
+        if (continuous) {
+            serial->push(frame({0, "full", static_elements() + channel(1, {0, 1, 2}) + channel(2, {0, 1, 2})}));
+            consume(*serial);
+        }
+        serial->push(frame(full(1)));
+        consume(*serial);
+        serial->push(frame({2, "intermediate", "", false}));
+        const auto scene = serial->read(pcm().data(), frame_samples);
+        CHECK(scene && scene->data().elements.empty() && scene->data().planes.empty());
+    }
+
+    // An announced but unplayed block takes the new snapshot's initializer.
+    for (bool old_initial : {false, true}) {
+        auto serial = reader();
+        auto first = full(0);
+        first.afe = static_elements() + channel(1, {1}, old_initial ? initial_block(1, 0) : "") + channel(2, {0});
+        serial->push(frame(first));
+        const auto before = serial->read(pcm().data(), frame_samples);
+        CHECK(before && before->data().elements.size() == 1);
+        auto next = full(1);
+        next.afe = static_elements() + channel(1, {1}, initial_block(1, 4)) + channel(2, {1});
+        serial->push(frame(next));
+        const auto scene = serial->read(pcm().data(), frame_samples);
+        CHECK(scene && scene->data().elements.size() == 2);
+        const auto& object = std::get<MonoObject>(scene->data().elements.front().content);
+        const auto& motion = std::get<AdmRamp<AdmPolarState>>(object.initial);
+        CHECK(motion.first.azimuth == 18 && motion.last.azimuth == -18);
+    }
+
+    // A single ramp spans two frame documents. Repeating the block with
+    // another initialization value must preserve the original ramp.
+    for (bool replace : {false, true}) {
+        auto serial = reader();
+        auto ramp = block(1, 1);
+        ramp.replace(ramp.find(time(0, 1)), time(0, 1).size(), time(0, 0));
+        ramp.replace(ramp.find(time(0, 1)), time(0, 1).size(), time(0, 2));
+        for (unsigned k = 0; k < 2; ++k) {
+            auto f = k && !replace ? intermediate(k) : full(k);
+            f.afe = (f.with_transport ? static_elements() : "") +
+                    channel(1, {}, initial_block(1, k ? 4 : 0) + ramp) + channel(2, {k});
+            serial->push(frame(f));
+            const auto scene = serial->read(pcm().data(), frame_samples);
+            CHECK(scene && scene->data().elements.size() == 2);
+            const auto& object = std::get<MonoObject>(scene->data().elements.front().content);
+            const auto& motion = std::get<AdmRamp<AdmPolarState>>(object.initial);
+            CHECK(motion.first.azimuth == -30 && motion.last.azimuth == -18);
+        }
+    }
+
+    auto serial = reader();
+    serial->push(frame(full(0)));
+    consume(*serial);
+    auto next = full(1);
+    next.afe.replace(next.afe.find(time(10, 0)), time(10, 0).size(), time(10, 1));
+    for (unsigned n : {1, 2}) {
+        auto b = block(n, 1);
+        b.replace(b.find(time(0, 1)), time(0, 1).size(), time(0, 0));
+        next.afe.replace(next.afe.find(block(n, 1)), b.size(), b);
+    }
+    const auto header = serial->push(frame(next));
+    CHECK(header.header.start_sample == 0 && header.epoch == 8);
+    const auto scene = serial->read(pcm().data(), frame_samples);
+    CHECK(scene && scene->data().elements.size() == 2);
+    const auto& motion = std::get<AdmRamp<AdmPolarState>>(
+        std::get<MonoObject>(scene->data().elements.front().content).initial);
+    CHECK(motion.first.azimuth == -18);
+}
+
+void shared_channel_predecessor() {
+    auto elements = static_elements();
+    elements.insert(elements.find("audioObjectName=\"o2\""), "start=\"00:00:00.02000\" ");
+    for (auto at = elements.find("AC_00031002"); at != std::string::npos; at = elements.find("AC_00031002"))
+        elements.replace(at, 11, "AC_00031001");
+    for (bool continuous : {false, true}) {
+        auto serial = reader();
+        if (continuous) {
+            auto prior = frame({0, "full", elements + channel(1, {0})});
+            prior.insert(prior.find("<jumpPosition") + 13, " interpolationLength=\"0.01000\"");
+            serial->push(prior);
+            consume(*serial);
+        }
+        serial->push(frame({1, "full", elements + channel(1, {1})}));
+        const auto scene = serial->read(pcm().data(), frame_samples);
+        CHECK(scene && scene->data().elements.size() == 1 && scene->data().planes.size() == 1);
+        const auto& object = std::get<MonoObject>(scene->data().elements.front().content);
+        const auto& motion = std::get<AdmRamp<AdmPolarState>>(object.initial);
+        CHECK(motion.first.azimuth == (continuous ? -30 : -18) && motion.last.azimuth == -18);
+        CHECK(scene->plane(object.signal)->samples.front() == pcm()[1]);
+    }
+}
+
+void bounded_history() {
+    AdmSerialOptions options;
+    options.limits.max_compiled_blocks = 4;
+    auto serial = reader(options);
+    auto first = full(0);
+    first.afe += "<audioObject audioObjectID=\"AO_1003\" audioObjectName=\"future\" start=\"00:01:00.00000\"/>";
+    std::vector<FrameText> flow{first};
+    for (unsigned k = 1; k < frames; ++k) flow.push_back(intermediate(k));
+    same(reference(), stream(*serial, flow));
+
+    auto start = full(1);
+    start.afe = static_elements() + channel(1, {1}, initial_block(1, 0)) + channel(2, {1}, initial_block(2, 0));
+    options.limits.max_axml_bytes = frame(start).size();
+    auto joined = reader(options);
+    joined->push(frame(start));
+    consume(*joined);
+    joined->push(frame(intermediate(2)));
+    const auto after = joined->read(pcm().data(), frame_samples);
+    CHECK(after && after->data().elements.size() == 2);
+
+    // A later start on a real user of one channel delays that channel's
+    // history window, preserving the delayed ramp and its predecessor.
+    auto delayed = reader();
+    first = full(0);
+    first.afe.insert(first.afe.find("audioObjectName=\"o2\""), "start=\"00:00:00.04000\" ");
+    for (unsigned k = 0; k < 4; ++k) {
+        delayed->push(frame(k ? intermediate(k) : first));
+        const auto scene = delayed->read(pcm().data(), frame_samples);
+        CHECK(scene && scene->data().elements.size() == (k < 2 ? 1u : 2u));
+        if (k == 3) {
+            const auto& object = std::get<MonoObject>(scene->data().elements[1].content);
+            const auto& motion = std::get<AdmRamp<AdmPolarState>>(object.initial);
+            CHECK(motion.first.azimuth == 40 && motion.last.azimuth == 30);
+        }
+    }
+}
+
+void expired_mapping() {
+    auto serial = reader();
+    serial->push(frame(full(0)));
+    consume(*serial);
+    auto expire = intermediate(1);
+    expire.afe = content(false) + channel(1, {1});
+    expire.changed = "<audioObjectIDRef status=\"expired\">AO_1002</audioObjectIDRef>"
+                     "<audioTrackUIDRef status=\"expired\">ATU_00000002</audioTrackUIDRef>";
+    serial->push(frame(expire));
+    consume(*serial);
+    auto retained = intermediate(2);
+    retained.with_transport = true;
+    serial->push(frame(retained));
+    CHECK(serial->metadata()->elements.size() == 1);
+    consume(*serial);
+    // A new mapping withdraws both the old track and its expiration.
+    auto reduced = frame(intermediate(3));
+    reduced.insert(reduced.find("</frameHeader>"),
+                   "<transportTrackFormat transportID=\"TP_0001\"><audioTrack trackID=\"2\">"
+                   "<audioTrackUIDRef>ATU_00000001</audioTrackUIDRef></audioTrack></transportTrackFormat>");
+    serial->push(reduced);
+    consume(*serial);
+    auto stale = intermediate(4);
+    stale.with_transport = true;
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::xml, [&] { serial->push(frame(stale)); });
+}
+
+void independent_clocks() {
+    for (bool reset : {false, true}) {
+        auto serial = reader();
+        serial->push(frame(full(0)));
+        consume(*serial);
+        auto text = edit(intermediate(1), time(10, 1), time(0, 1));
+        if (reset)
+            serial->reset();
+        else
+            text.replace(text.find("0f3c2a7e"), 8, "1f3c2a7e");
+        const auto h = serial->push(text);
+        CHECK(h.status == AdmSerialStatus::waiting && h.epoch == 8 && h.header.start_sample == frame_samples);
+        const auto scene = serial->read(pcm().data(), frame_samples);
+        CHECK(scene && scene->data().elements.empty() && scene->data().info.start_sample == frame_samples);
+    }
+    auto serial = reader();
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::xml, [&] { serial->push("<frame"); });
+    CHECK(serial->push(frame(full(0))).status == AdmSerialStatus::resynchronised);
+}
+
+void transport_selection() {
+    AdmSerialOptions options;
+    options.transport_id = "TP_0001";
+    auto other = std::string(transport);
+    other.replace(other.find("TP_0001"), 7, "TP_0002");
+    other.replace(other.find("trackID=\"2\""), 11, "trackID=\"3\"");
+    auto text = frame(full(0));
+    text.insert(text.find("</frameHeader>"), other);
+    auto serial = reader(options);
+    CHECK(serial->push(text).header.transport_tracks);
+    const auto scene = serial->read(pcm().data(), frame_samples);
+    CHECK(scene && scene->plane(serial->metadata()->elements.at(0).signal)->samples[0] == pcm()[1]);
+    auto duplicate = frame(full(0));
+    duplicate.insert(duplicate.find("</frameHeader>"), transport);
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::xml, [&] { reader(options)->push(duplicate); });
+
+    auto wait = frame(intermediate(1));
+    wait.insert(wait.find("</frameHeader>"), other);
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::xml, [&] { reader(options)->push(wait); });
+    wait.insert(wait.find("</frameHeader>"), transport);
+    REJECTS(AdmErrorKind::unsupported, AdmStage::xml, [&] { reader()->push(wait); });
+    const auto h = reader(options)->push(wait);
+    CHECK(h.status == AdmSerialStatus::waiting && h.header.transport_tracks);
+}
+
+void validate_ids() {
+    auto f = full(0);
+    f.afe += "<audioObject audioObjectID=\"AO_1001\" audioObjectName=\"duplicate\"/>";
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::xml, [&] { reader()->push(frame(f)); });
+    f = full(0);
+    f.afe += channel(1, {1});
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::xml, [&] { reader()->push(frame(f)); });
+    f = full(0);
+    f.afe = static_elements() + channel(1, {0, 0}) + channel(2, {0});
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::xml, [&] { reader()->push(frame(f)); });
+    for (const auto* bad : {"oops", "AB_00031002_00000001", "AB_00031001_0000000Z"})
+        REJECTS(AdmErrorKind::invalid_data, AdmStage::xml,
+                [&] { reader()->push(edit(full(0), "AB_00031001_00000001", bad)); });
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::xml,
+            [&] { reader()->push(edit(intermediate(1), "AB_00031001_00000002", "oops")); });
+    f = intermediate(1);
+    f.changed = "<audioProgrammeIDRef status=\"expired\">AO_1002</audioProgrammeIDRef>";
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::xml, [&] { reader()->push(frame(f)); });
+    REJECTS(AdmErrorKind::unsupported, AdmStage::xml,
+            [&] { reader()->push(edit(full(0), "<frameHeader>", "<frameHeader unknown=\"1\">")); });
+}
+
+void rejects_frames() {
+    auto serial = reader();
+    Render render(7);
+    serial->push(frame(full(0)));
+    // The previous PCM must be read first; misuse keeps the state.
+    REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader, [&] { serial->push(frame(intermediate(1))); });
+    REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader, [&] { (void)serial->read(pcm().data(), 0); });
+    CHECK(serial->remaining() == frame_samples);
+    play(*serial, 0, render);
+    CHECK(!serial->read(pcm().data(), 1) && serial->remaining() == 0);
+    CHECK(serial->push(frame(intermediate(1))).status == AdmSerialStatus::presented);
+    play(*serial, 1, render);
+
+    // Each failure drops the state, so the next intermediate frame waits.
+    const auto failing = [&](AdmErrorKind kind, const std::string& text, int line) {
+        rejects(kind, AdmStage::xml, [&] { serial->push(text); }, line);
+        CHECK(!serial->metadata() && serial->remaining() == 0);
+        auto header = serial->push(frame(intermediate(2)));
+        CHECK(header.status == AdmSerialStatus::waiting);
+        play(*serial, 2, header);
+        header = serial->push(frame(full(3)));
+        CHECK(header.status == AdmSerialStatus::resynchronised);
+        play(*serial, 3, header);
+    };
+    auto local = full(2);
+    local.attributes = " timeReference=\"local\"";
+    failing(AdmErrorKind::unsupported, frame(local), __LINE__);
+    failing(AdmErrorKind::unsupported, edit(full(2), "type=\"full\"", "type=\"divided\""), __LINE__);
+    failing(AdmErrorKind::invalid_data, edit(full(2), "type=\"full\"", "type=\"partial\""), __LINE__);
+    failing(AdmErrorKind::invalid_data, edit(full(2), "start=\"10:00:00.04000\"", "start=\"10:00:00.04001\""),
+            __LINE__);
+    failing(AdmErrorKind::invalid_data, edit(full(2), "trackID=\"2\"", "trackID=\"3\""), __LINE__);
+    failing(AdmErrorKind::invalid_data, edit(full(2), "numIDs=\"2\"", "numIDs=\"3\""), __LINE__);
+    failing(AdmErrorKind::invalid_data, edit(full(2), "FF_00000003", "FF_3"), __LINE__);
+    failing(AdmErrorKind::invalid_data, edit(full(2), "audioBlockFormatID=\"AB_00031001_00000003\"", ""),
+            __LINE__);
+    failing(AdmErrorKind::unsupported,
+            edit(full(2), "trackID=\"1\"", "trackID=\"1\" formatDefinition=\"DATA\""), __LINE__);
+    failing(AdmErrorKind::unsupported, edit(full(2), "frameFormatID=", "frameRate=\"50\" frameFormatID="),
+            __LINE__);
+    auto renamed = edit(full(2), "<frame ", "<frames ");
+    renamed.replace(renamed.find("</frame>"), 8, "</frames>");
+    failing(AdmErrorKind::unsupported, renamed, __LINE__);
+    failing(AdmErrorKind::invalid_data, edit(full(2), "</frame>", ""), __LINE__);
+    auto bare = full(2);
+    bare.with_transport = false;
+    failing(AdmErrorKind::invalid_data, frame(bare), __LINE__);
+    failing(AdmErrorKind::invalid_data,
+            edit(full(2), "ATU_00000002</audioTrackUIDRef></audioTrack>", "ATU_00000009</audioTrackUIDRef></audioTrack>"),
+            __LINE__);
+    // The accumulated metadata reports errors at the document stages.
+    failing(AdmErrorKind::invalid_data, edit(full(2), "<audioObjectIDRef>AO_1002", "<audioObjectIDRef>AO_1009"),
+            __LINE__);
+    rejects(AdmErrorKind::invalid_data, AdmStage::timeline,
+            [&] { serial->push(edit(full(4), "rtime=\"00:00:00.08000\"", "rtime=\"00:00:00.07000\"")); }, __LINE__);
+}
+
+void options_and_limits() {
+    REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader, [] { (void)AdmSerialReader::create({}); });
+    AdmSerialOptions zero{.sample_rate = rate, .channels = 2};
+    zero.limits.max_xml_nodes = 0;
+    REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader, [&] { (void)AdmSerialReader::create(zero); });
+
+    // Each frame and the accumulated document obey the AXML byte limit.
+    AdmSerialOptions small;
+    small.limits.max_axml_bytes = frame(full(0)).size() - 1;
+    REJECTS(AdmErrorKind::resource_limit, AdmStage::xml, [&] { reader(small)->push(frame(full(0))); });
+    small.limits.max_axml_bytes = frame(full(0)).size();
+    auto serial = reader(small);
+    play(*serial, 0, serial->push(frame(full(0))));
+    auto grown = intermediate(1);
+    grown.afe = channel(1, {1, 2, 3}) + channel(2, {1, 2, 3});
+    grown.afe += std::string(small.limits.max_axml_bytes - frame(grown).size() - 40, ' ');
+    REJECTS(AdmErrorKind::resource_limit, AdmStage::xml, [&] { serial->push(frame(grown)); });
+
+    // Two transports need a selection.
+    auto two = full(0);
+    two.with_transport = false;
+    auto text = frame(two);
+    auto second = std::string(transport);
+    second.replace(second.find("TP_0001"), 7, "TP_0002");
+    text.insert(text.find("</frameHeader>"), std::string(transport) + second);
+    REJECTS(AdmErrorKind::unsupported, AdmStage::xml, [&] { reader()->push(text); });
+    AdmSerialOptions chosen;
+    chosen.transport_id = "TP_0002";
+    CHECK(reader(chosen)->push(text).status == AdmSerialStatus::presented);
+    chosen.transport_id = "TP_0003";
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::xml, [&] { reader(chosen)->push(text); });
+    AdmSerialOptions programme;
+    programme.programme_id = "APR_1002";
+    REJECTS(AdmErrorKind::missing_programme, AdmStage::binding, [&] { reader(programme)->push(frame(full(0))); });
+
+    // reset() forgets the flow and any unread PCM.
+    serial = reader();
+    serial->push(frame(full(0)));
+    serial->reset();
+    CHECK(serial->remaining() == 0 && !serial->metadata());
+    const auto header = serial->push(frame(intermediate(1)));
+    CHECK(header.status == AdmSerialStatus::waiting && header.epoch == 8);
+}
+
+} // namespace
+
+int main() {
+    try {
+        full_flow();
+        intermediate_flow();
+        namespaced_mixed_flow();
+        joins_and_resynchronises();
+        initialization_blocks();
+        changes_and_expiry();
+        snapshot_history();
+        shared_channel_predecessor();
+        bounded_history();
+        expired_mapping();
+        independent_clocks();
+        transport_selection();
+        validate_ids();
+        rejects_frames();
+        options_and_limits();
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+    return 0;
+}

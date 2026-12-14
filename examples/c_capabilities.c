@@ -3,6 +3,7 @@
    library it loaded, and which modules that library was built with, as one
    line of JSON. */
 #include <ooa/ooa.h>
+#include "loaded_library.h"
 
 #include <stdio.h>
 
@@ -52,6 +53,8 @@ int main(void) {
     printf("{\"header_abi\":[%u,%u],\"library_abi\":[%u,%u],\"library_version\":", OOA_ABI_MAJOR, OOA_ABI_MINOR,
            api.abi_major, api.abi_minor);
     print_string(version);
+    fputs(",\"library_path\":", stdout);
+    print_string(ooa_loaded_library(&api));
     fputs(",\"features\":{", stdout);
     for (int feature = 0; feature < FEATURE_COUNT; ++feature) {
         printf("%s\"%s\":%s", feature ? "," : "", feature_names[feature], supported[feature] ? "true" : "false");
