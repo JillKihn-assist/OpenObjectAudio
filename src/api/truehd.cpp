@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "internal.hpp"
+#include <ooa/truehd_decoder.hpp>
+#ifdef OOA_HAVE_TRUEHD_RENDERER
+#include <ooa/truehd_renderer.hpp>
+#ifdef OOA_ISF_HEADER
+#include OOA_ISF_HEADER
+#endif
+#ifdef OOA_HAVE_SCENE_BINAURAL
+#include "../renderers/scene_binaural.hpp"
+#include "../renderers/truehd_bed.hpp"
+#endif
+#endif
+
+struct ooa_truehd_reader {
+    uint64_t epoch{};
+    uint32_t layout{};
+    bool ended{};
+    ooa_diagnostic diagnostic{};
+    std::unique_ptr<ooa::TruehdDecoder> decoder;
+    std::array<std::array<float, 40>, 16> signals{};
+    std::vector<uint8_t> payload;
+    std::array<ooa_slot, 16> slots{};
+    std::array<uint32_t, 16> roles{};
+    std::array<const float*, 16> planes{};
+#ifdef OOA_HAVE_TRUEHD_RENDERER
+    std::unique_ptr<ooa::TruehdRenderer> renderer;
+    ooa::TruehdRenderResult rendered;
+#ifdef OOA_HAVE_SCENE_BINAURAL
+    std::unique_ptr<ooa::SceneBinauralRenderer> ears;
+    ooa::SpeakerLayout bed;
+    std::optional<ooa::RenderedAudio> filtered;
+#endif
+#endif
+};
+
+namespace host {
+using namespace ooa;
+namespace {
+ooa_status fail(ooa_truehd_reader& r, ooa_status code, const char* message, uint32_t stage,
+                std::optional<uint64_t> offset = {}) {
+    auto& d = r.diagnostic;
+    d.status = code;
+    d.stage = stage;
+    d.epoch = r.epoch;
+    d.byte_known = offset.has_value();
+    d.source_byte_offset = offset.value_or(0);
+    d.message = message;
+    return code;
+}
+
+ooa_status stream_error(ooa_truehd_reader& r, std::string_view reason, uint64_t offset) {
+    // The native reader's error names are static, null-terminated literals.
+    if (reason == "truncated_unit" || reason == "empty_stream")
+        return fail(r, OOA_TRUNCATED, reason.data(), OOA_STAGE_FRAMING, offset);
+    if (reason == "unsupported_oamd_duration" || reason == "uninterpreted_extra")
+        return fail(r, OOA_UNSUPPORTED, reason.data(), OOA_STAGE_CARRIER, offset);
+    if (reason.starts_with("unsupported_") || reason == "requires_48khz")
+        return fail(r, OOA_UNSUPPORTED, reason.data(), OOA_STAGE_BASE, offset);
+    if (reason == "missing_fourth_presentation")
+        return fail(r, OOA_NOT_FOUND, reason.data(), OOA_STAGE_CARRIER, offset);
+    if (reason == "missing_oamd_offset" || reason == "missing_embedded_oamd" ||
+        reason == "missing_oamd_objects" || reason == "ambiguous_oamd_objects" ||
+        reason == "conflicting_oamd_time" || reason == "unverified_oamd_slots")
+        return fail(r, OOA_BINDING_UNRESOLVED, reason.data(), OOA_STAGE_BINDING, offset);
+    return fail(r, OOA_CORRUPT, reason.data(), OOA_STAGE_BASE, offset);
+}
+
+#ifdef OOA_HAVE_TRUEHD_RENDERER
+ooa_status setup_renderer(ooa_truehd_reader& r, const ooa_truehd_config& c) {
+    ooa_render_config selection{};
+    selection.layout = c.layout == OOA_BINAURAL ? OOA_7_1_4 : c.layout;
+    OamdRenderConfig config{};
+    if (auto status = render_target(selection, config.target); status != OOA_OK) return status;
+    config.sample_rate = 48000;
+    config.epoch = c.epoch;
+    if (c.native_profile_known) config.profile = static_cast<OamdRenderProfile>(c.native_profile);
+    if (c.cold_start_first_target) config.cold_start = OamdColdStart::first_target;
+    if (c.screen_known) {
+        const auto& p = c.screen_bottom_left;
+        config.screen = OamdTargetScreen{{p.x, p.y, p.z}, c.screen_width, c.screen_height};
+    }
+#ifdef OOA_ISF_HEADER
+    config.isf_matrices = etsi_ts103190::isf_matrices;
+#endif
+    for (size_t i = 0; i < config.target.size(); ++i)
+        r.roles[i] = static_cast<uint32_t>(config.target[i].role);
+    if (c.layout == OOA_BINAURAL) {
+#ifdef OOA_HAVE_SCENE_BINAURAL
+        SceneBinauralConfig ears;
+        ears.rendered_bed = true;
+        ears.epoch = c.epoch;
+        if (c.binaural_filters) ears.filters = c.binaural_filters;
+        auto setup = SceneBinauralRenderer::create(ears);
+        if (setup.error == RenderError::unknown_binaural_filters) return OOA_INVALID_ARGUMENT;
+        if (!setup.renderer) return OOA_DEPENDENCY_ERROR;
+        r.ears = std::move(setup.renderer);
+        r.bed = config.target;
+#else
+        return OOA_UNSUPPORTED;
+#endif
+    }
+    auto setup = TruehdRenderer::create(std::move(config), c.assume_au_offset != 0);
+    if (setup.error == OamdRenderError::invalid_screen) return OOA_INVALID_ARGUMENT;
+    if (!setup.renderer) return OOA_UNSUPPORTED;
+    r.renderer = std::move(setup.renderer);
+    return OOA_OK;
+}
+
+#ifdef OOA_HAVE_SCENE_BINAURAL
+ooa_status headphone_block(ooa_truehd_reader& r, RenderResult audio, ooa_truehd_block& block) {
+    if (!audio.audio)
+        return fail(r, OOA_DEPENDENCY_ERROR, "binaural_render_failed", OOA_STAGE_OAR_RENDER);
+    r.filtered = std::move(audio.audio);
+    for (unsigned ch = 0; ch < 2; ++ch) r.planes[ch] = r.filtered->planes[ch].data();
+    block.output_sample = r.filtered->info.start_sample;
+    block.channels = 2;
+    block.frames = r.filtered->info.sample_count;
+    block.delay_samples = r.ears->delay_samples();
+    return OOA_OK;
+}
+#endif
+
+ooa_status render_block(ooa_truehd_reader& r, std::span<const uint8_t> bytes, uint32_t* consumed,
+                        ooa_truehd_block& block) {
+    auto& result = r.rendered;
+    result = consumed ? r.renderer->push(bytes) : r.renderer->finish();
+    if (consumed) *consumed = static_cast<uint32_t>(result.consumed_bytes);
+    if (result.status == TruehdStatus::error) {
+        if (result.render_error == OamdRenderError::none)
+            return stream_error(r, result.error, result.byte_offset);
+        r.diagnostic.detail = static_cast<int32_t>(result.render_error);
+        const auto code = result.render_error == OamdRenderError::numeric_overflow ? OOA_DEPENDENCY_ERROR :
+                          result.render_error == OamdRenderError::missing_metadata ? OOA_BINDING_UNRESOLVED :
+                          OOA_UNSUPPORTED;
+        return fail(r, code, result.error.data(), OOA_STAGE_OAMD_RENDER, result.byte_offset);
+    }
+    if (result.status == TruehdStatus::need_input) return OOA_NEED_INPUT;
+    block.presentation = OOA_TRUEHD_FOURTH;
+    if (result.status == TruehdStatus::end) {
+#ifdef OOA_HAVE_SCENE_BINAURAL
+        if (r.ears) {
+            block.filter_tail = 1;
+            return headphone_block(r, r.ears->flush(), block);
+        }
+#endif
+        return OOA_END;
+    }
+    block.source_byte_offset = result.byte_offset;
+    block.substream_mask = result.substream_mask;
+#ifdef OOA_HAVE_SCENE_BINAURAL
+    if (r.ears)
+        return headphone_block(r, r.ears->process_bed(ooa::detail::truehd_bed(result, r.bed)), block);
+#endif
+    block.frames = result.frames;
+    block.channels = result.channels;
+    block.output_sample = static_cast<int64_t>(result.output_sample);
+    for (unsigned ch = 0; ch < block.channels; ++ch) r.planes[ch] = result.planes[ch].data();
+    block.speaker_roles = r.roles.data();
+    return OOA_OK;
+}
+#endif
+
+ooa_status decode_block(ooa_truehd_reader& r, std::span<const uint8_t> bytes, uint32_t* consumed,
+                        ooa_truehd_block& block) {
+    auto au = consumed ? r.decoder->push(bytes) : r.decoder->finish();
+    if (consumed) *consumed = static_cast<uint32_t>(au.consumed_bytes);
+    if (au.status == TruehdStatus::error) return stream_error(r, au.error, au.byte_offset);
+    if (au.status == TruehdStatus::need_input) return OOA_NEED_INPUT;
+    if (au.status == TruehdStatus::end) return OOA_END;
+    block.source_byte_offset = au.byte_offset;
+    block.output_sample = static_cast<int64_t>(au.output_sample);
+    block.frames = au.frames;
+    block.channels = au.channels;
+    block.presentation = au.presentation;
+    block.substream_mask = au.substream_mask;
+    block.uninterpreted_extra = au.uninterpreted_extra;
+    for (unsigned ch = 0; ch < au.channels; ++ch) {
+        if (au.presentation == OOA_TRUEHD_FOURTH) r.slots[ch] = slot_identity(au.fourth_slots[ch]);
+        else r.roles[ch] = static_cast<uint32_t>(au.speakers[ch]);
+        for (unsigned i = 0; i < au.frames; ++i)
+            r.signals[ch][i] = static_cast<float>(au.pcm[i * au.channels + ch]) * 0x1p-23f;
+        r.planes[ch] = r.signals[ch].data();
+    }
+    if (au.presentation == OOA_TRUEHD_FOURTH) block.slots = r.slots.data();
+    else block.speaker_roles = r.roles.data();
+    if (au.oamd) {
+        r.payload = std::move(au.oamd->frame.payload);
+        block.oamd = r.payload.data();
+        block.oamd_bytes = static_cast<uint32_t>(r.payload.size());
+        block.offset_known = au.oamd->config.sample_offset.has_value();
+        block.sample_offset = au.oamd->config.sample_offset.value_or(0);
+    }
+    return OOA_OK;
+}
+
+ooa_status advance(ooa_truehd_reader* r, std::span<const uint8_t> bytes, uint32_t* consumed,
+                   ooa_truehd_block* out) noexcept {
+    if (!r || !out) return OOA_INVALID_ARGUMENT;
+    if (out->struct_size < OOA_END_FIELD(ooa_truehd_block, planes)) return OOA_ABI_MISMATCH;
+    if (r->diagnostic.status != OOA_OK) return r->diagnostic.status;
+    if (r->ended) return consumed ? OOA_INVALID_STATE : OOA_END;
+    ooa_truehd_block block{};
+    block.epoch = r->epoch;
+    block.sample_rate = 48000;
+    block.layout = r->layout;
+    block.planes = r->planes.data();
+    const auto status = guarded([&] {
+#ifdef OOA_HAVE_TRUEHD_RENDERER
+        if (r->renderer) return render_block(*r, bytes, consumed, block);
+#endif
+        return decode_block(*r, bytes, consumed, block);
+    });
+    if (status < OOA_OK && r->diagnostic.status == OOA_OK)
+        return fail(*r, status, "truehd_worker_failure", OOA_STAGE_HOST_DELIVERY);
+    if (!consumed) r->ended = true;
+    return status == OOA_OK ? output(out, block) : status;
+}
+} // namespace
+
+ooa_status OOA_CALL truehd_create(const ooa_truehd_config* config, ooa_truehd_reader** out) noexcept {
+    if (!out) return OOA_INVALID_ARGUMENT;
+    *out = nullptr;
+    ooa_truehd_config c{};
+    if (const auto s = input(config, c, OOA_END_FIELD(ooa_truehd_config, layout)); s != OOA_OK) return s;
+    if (c.required_flags) return OOA_UNSUPPORTED;
+    if (c.presentation > OOA_TRUEHD_AUTO || c.screen_known > 1 || c.cold_start_first_target > 1 ||
+        c.assume_au_offset > 1 || (c.layout && c.presentation != OOA_TRUEHD_FOURTH) ||
+        (c.layout != OOA_BINAURAL && c.binaural_filters)) return OOA_INVALID_ARGUMENT;
+    if (const auto s = validate_native_selection(c, c.layout != 0); s != OOA_OK) return s;
+    if (c.screen_known && c.struct_size < OOA_END_FIELD(ooa_truehd_config, screen_height))
+        return OOA_ABI_MISMATCH;
+    if (!c.layout && (c.screen_known || c.cold_start_first_target || c.assume_au_offset)) return OOA_INVALID_ARGUMENT;
+    return guarded([&]() -> ooa_status {
+        auto r = std::make_unique<ooa_truehd_reader>();
+        r->layout = c.layout;
+        r->epoch = c.epoch;
+        if (!c.layout) {
+            r->decoder = std::make_unique<TruehdDecoder>(static_cast<TruehdPresentation>(c.presentation));
+        } else {
+#ifdef OOA_HAVE_TRUEHD_RENDERER
+            if (auto s = setup_renderer(*r, c); s != OOA_OK) return s;
+#else
+            return OOA_UNSUPPORTED;
+#endif
+        }
+        *out = r.release();
+        return OOA_OK;
+    });
+}
+
+void OOA_CALL truehd_destroy(ooa_truehd_reader* r) noexcept { delete r; }
+
+ooa_status OOA_CALL truehd_push(ooa_truehd_reader* r, const uint8_t* data, uint32_t count,
+                                uint32_t* consumed, ooa_truehd_block* out) noexcept {
+    if (!consumed) return OOA_INVALID_ARGUMENT;
+    *consumed = 0;
+    if (count && !data) return OOA_INVALID_ARGUMENT;
+    return advance(r, {data, count}, consumed, out);
+}
+ooa_status OOA_CALL truehd_finish(ooa_truehd_reader* r, ooa_truehd_block* out) noexcept {
+    return advance(r, {}, nullptr, out);
+}
+ooa_status OOA_CALL truehd_reset(ooa_truehd_reader* r, uint64_t epoch) noexcept {
+    if (!r) return OOA_INVALID_ARGUMENT;
+    if (r->decoder) r->decoder->reset();
+#ifdef OOA_HAVE_TRUEHD_RENDERER
+    if (r->renderer) r->renderer->reset(epoch);
+#ifdef OOA_HAVE_SCENE_BINAURAL
+    if (r->ears) r->ears->reset(epoch);
+#endif
+#endif
+    r->epoch = epoch;
+    r->diagnostic = {};
+    r->ended = false;
+    return OOA_OK;
+}
+ooa_status OOA_CALL truehd_clone(const ooa_truehd_reader* source, uint64_t epoch, ooa_truehd_reader** out) noexcept {
+    if (!out) return OOA_INVALID_ARGUMENT;
+    *out = nullptr;
+    if (!source) return OOA_INVALID_ARGUMENT;
+    if (source->layout == OOA_BINAURAL) return OOA_UNSUPPORTED;
+    if (source->ended || source->diagnostic.status != OOA_OK) return OOA_INVALID_STATE;
+    return guarded([&]() -> ooa_status {
+        auto r = std::make_unique<ooa_truehd_reader>();
+        r->epoch = epoch;
+        r->layout = source->layout;
+        r->roles = source->roles;
+        if (source->decoder) r->decoder = std::make_unique<TruehdDecoder>(*source->decoder);
+#ifdef OOA_HAVE_TRUEHD_RENDERER
+        if (source->renderer) r->renderer = source->renderer->clone(epoch);
+#endif
+        *out = r.release();
+        return OOA_OK;
+    });
+}
+ooa_status OOA_CALL truehd_diagnostic(const ooa_truehd_reader* r, ooa_diagnostic* out) noexcept {
+    if (!r) return OOA_INVALID_ARGUMENT;
+    return output(out, r->diagnostic);
+}
+} // namespace host

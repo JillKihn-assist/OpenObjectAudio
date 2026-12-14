@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "adm.hpp"
+#include "truehd.hpp"
 #include "iamf.hpp"
 #include "metadata.hpp"
 #include "loaded_library.h"
@@ -35,7 +36,7 @@ struct Options {
     std::optional<std::string> programme_text; // --programme as given: E-AC-3 ID or ADM audioProgrammeID.
     std::optional<uint32_t> presentation; // IAMF mix presentation.
     std::optional<uint32_t> native_profile;
-    bool scene{}, base{}, overwrite{}, library_path{};
+    bool scene{}, base{}, overwrite{}, library_path{}, assume_au_offset{};
     std::vector<std::string> complementary; // ADM audioObjectIDs chosen in complementary groups.
     std::string binaural_filters;           // A named filter set; empty for the default.
 };
@@ -55,6 +56,10 @@ const std::map<std::string, uint32_t> native_profiles{
 
 void usage() {
     std::cout << "ooa capabilities [--library-path]\n"
+                 "ooa render TrueHD.thd|INPUT.mkv|INPUT.mp4 [--stream N] --target LAYOUT "
+                 "[--assume-au-offset] --output FILE.wav [--overwrite]\n"
+                 "TrueHD decode --base selects presentation 2, --scene exports presentation 3 signals.\n"
+                 "--assume-au-offset treats omitted TrueHD outer offsets as zero for known encoders.\n"
                  "ooa tracks INPUT\n"
                  "ooa programmes INPUT [--stream N]\n"
                  "ooa inspect INPUT [--stream N] [--programme N | --presentation ID] [--output REPORT.jsonl] [--overwrite]\n"
@@ -74,7 +79,7 @@ void usage() {
                  "or the mix presentations of a raw IAMF file.\n"
                  "E-AC-3 binaural output requires a 48 kHz JOC scene and renders through virtual 7.1.4 speakers.\n"
                  "A raw IAMF file (OBUs starting with an IA sequence header) renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4,\n"
-                 "9.1.6 or binaural; decode, --base and --native-profile apply to E-AC-3 input.\n"
+                 "9.1.6 or binaural. Native profiles apply to JOC and TrueHD object rendering.\n"
                  "A WAVE, RF64 or BW64 file with ADM metadata (an axml, bxml, sxml or chna chunk) is read by the\n"
                  "ADM reader: programmes lists its audioProgrammes, tracks its PCM tracks with their CHNA rows and\n"
                  "TrackUIDs, and --programme APR_ID selects an audioProgramme (default: the lowest numeric ID).\n"
@@ -112,7 +117,8 @@ Options parse(int argc, char **argv) {
     if (decode || render) flags.add_options()("base", po::bool_switch(&o.base), "decode base channels");
     if (decode) flags.add_options()("scene", po::bool_switch(&o.scene), "reconstruct complete scene");
     if (render)
-        flags.add_options()("target", po::value(&o.target)->required(), "target layout")(
+        flags.add_options()("assume-au-offset", po::bool_switch(&o.assume_au_offset),
+                            "allow omitted zero outer offset in TrueHD")("target", po::value(&o.target)->required(), "target layout")(
             "native-profile", po::value<std::string>(), "native OAMD rendering algorithm")(
             "binaural-filters", po::value(&o.binaural_filters), "named filter set of a binaural render");
     po::positional_options_description position;
@@ -160,7 +166,7 @@ void eac3_programme(Options &o) {
         throw po::error("--programme must be an integer from 0 to 7");
     o.programme = static_cast<uint32_t>(id);
 }
-void tracks(const fs::path &path) {
+void tracks(const fs::path &path, bool truehd) {
     const auto input = open_input(path);
     for (unsigned i = 0; i < input->nb_streams; ++i) {
         const auto &stream = *input->streams[i];
@@ -185,7 +191,8 @@ void tracks(const fs::path &path) {
                          {"media_type", media_type ? value(media_type) : value(nullptr)},
                          {"codec", codec.codec_id == AV_CODEC_ID_NONE
                                        ? value(nullptr) : value(avcodec_get_name(codec.codec_id))},
-                         {"codec_supported", supported_audio(codec)},
+                         {"codec_supported", supported_audio(codec) ||
+                             (truehd && codec.codec_id == AV_CODEC_ID_TRUEHD && codec.sample_rate == 48000)},
                          {"sample_rate", audio && codec.sample_rate > 0 ? value(codec.sample_rate) : value(nullptr)},
                          {"channels", audio && codec.ch_layout.nb_channels > 0
                                           ? value(codec.ch_layout.nb_channels) : value(nullptr)},
@@ -276,7 +283,7 @@ void programmes(const Options &options) {
     }
 }
 ooa_api_v1 load_api() {
-    // The CLI uses the ABI 1.5 table. Newer render targets are discovered by capability.
+    // The common features work with ABI 1.5. Gate later entries on the returned prefix.
     ooa_api_v1 api{};
     require(ooa_get_api(OOA_ABI_MAJOR, 5, sizeof(api), &api), "ooa_get_api");
     return api;
@@ -316,14 +323,29 @@ void require_binaural_filters(const ooa_api_v1 &api, const std::string &name) {
     }
     throw po::error("unknown binaural filter set: " + name);
 }
+object render_profiles(const ooa_api_v1 &api, uint32_t feature) {
+    object supported;
+    for (const auto &[name, id] : native_profiles) {
+        auto query = sized<ooa_capability_query>();
+        query.feature = feature;
+        query.native_profile_known = 1;
+        query.native_profile = id;
+        auto info = sized<ooa_capability_info>();
+        require(api.query_capability(&query, &info), "query_capability");
+        if (info.supported) supported[name] = info.native_render_profile;
+    }
+    return supported;
+}
 void capabilities(const ooa_api_v1 &api, bool library_path) {
     // ooa_capability_query features in enum order.
-    static const char *names[] = {"decode",       "joc",            "scene_render",  "oamd_render",
-                                  "isf",          "realtime",       "iamf_decode",   "oar_render",
-                                  "adm_read",     "scene_binaural", "oamd_binaural", "oamd_prepare"};
-    static_assert(std::size(names) == OOA_CAP_OAMD_PREPARE + 1);
+    static const char *names[] = {"decode",        "joc",            "scene_render",  "oamd_render",
+                                  "isf",           "realtime",       "iamf_decode",   "oar_render",
+                                  "adm_read",      "scene_binaural", "oamd_binaural", "oamd_prepare",
+                                  "truehd_decode", "truehd_render",  "truehd_isf",    "truehd_binaural"};
+    static_assert(std::size(names) == OOA_CAP_TRUEHD_BINAURAL + 1);
     object features;
-    value native_profile;
+    value native_profile, truehd_profile;
+    object supported_native, supported_truehd;
     std::string version;
     for (uint32_t i = 0; i < std::size(names); ++i) {
         auto query = sized<ooa_capability_query>();
@@ -337,24 +359,22 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
         require(status, "query_capability");
         features[names[i]] = bool(info.supported);
         version = info.library_version;
-        if (info.native_render_profile_known) native_profile = info.native_render_profile;
-    }
-    object supported_profiles;
-    for (const auto &[name, id] : native_profiles) {
-        auto query = sized<ooa_capability_query>();
-        query.feature = OOA_CAP_OAMD_RENDER;
-        query.native_profile_known = 1;
-        query.native_profile = id;
-        auto info = sized<ooa_capability_info>();
-        require(api.query_capability(&query, &info), "query_capability");
-        if (info.supported) supported_profiles[name] = info.native_render_profile;
+        if (info.supported && i == OOA_CAP_OAMD_RENDER) {
+            if (info.native_render_profile_known) native_profile = info.native_render_profile;
+            supported_native = render_profiles(api, i);
+        } else if (info.supported && i == OOA_CAP_TRUEHD_RENDER) {
+            if (info.native_render_profile_known) truehd_profile = info.native_render_profile;
+            supported_truehd = render_profiles(api, i);
+        }
     }
     object report = {{"type", "capabilities"},
                      {"abi_major", api.abi_major},
                      {"abi_minor", api.abi_minor},
                      {"library_version", version},
                      {"native_render_profile", std::move(native_profile)},
-                     {"native_render_profiles", std::move(supported_profiles)},
+                     {"native_render_profiles", std::move(supported_native)},
+                     {"truehd_render_profile", std::move(truehd_profile)},
+                     {"truehd_render_profiles", std::move(supported_truehd)},
                      {"features", features},
                      {"binaural_filters", binaural_filters(api)},
 #ifdef OOA_CLI_IAMF
@@ -819,6 +839,24 @@ bool supports(const ooa_api_v1 &api, uint32_t feature) {
     require(status, "query_capability");
     return info.supported;
 }
+int run_truehd(const ooa_api_v1& api, const Options& options, TruehdSource source) {
+    if (options.programme_text || options.presentation || !options.complementary.empty())
+        throw po::error("TrueHD selects a track with --stream");
+    if (options.base && options.command == "render")
+        throw po::error("TrueHD render uses presentation 3; use decode --base for compatibility PCM");
+    auto config = sized<ooa_truehd_config>();
+    config.presentation = options.base ? OOA_TRUEHD_EIGHT : OOA_TRUEHD_FOURTH;
+    if (options.command == "render") {
+        config.layout = targets.at(options.target).first;
+        config.native_profile_known = options.native_profile.has_value();
+        config.native_profile = options.native_profile.value_or(0);
+        config.binaural_filters = options.binaural_filters.empty() ? nullptr : options.binaural_filters.c_str();
+        config.assume_au_offset = options.assume_au_offset;
+    }
+    truehd_consume(api, {options.command, options.input, options.output, options.target,
+                                options.stream, options.overwrite, config}, source);
+    return 0;
+}
 int run_adm(const Options &options) {
     if (options.presentation) throw po::error("--presentation selects an IAMF mix presentation; use --programme for ADM");
     if (options.stream) throw po::error("an ADM file has no container streams to select; use --programme for ADM");
@@ -857,7 +895,19 @@ int main(int argc, char **argv) {
     }
     try {
         auto options = parse(argc, argv);
-        if (!options.input.empty() && (is_iamf(options.input) || is_iamf_mp4(options.input))) return run_iamf(options);
+        const auto api = load_api();
+        if (!options.input.empty()) {
+            // IAMF has its own MP4 reader, including sample entries that
+            // libavformat cannot parse. Dispatch it before opening the demuxer.
+            if (is_iamf(options.input) || is_iamf_mp4(options.input)) {
+                if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
+                return run_iamf(options);
+            }
+            const auto source = truehd_source(options.input, options.stream, options.command == "tracks",
+                                              supports(api, OOA_CAP_TRUEHD_DECODE));
+            if (source != TruehdSource::other) return run_truehd(api, options, source);
+            if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
+        }
         if (!options.input.empty() && adm_wave(options.input)) return run_adm(options);
         if (!options.complementary.empty()) throw po::error("--complementary applies to ADM input");
         eac3_programme(options);
@@ -865,14 +915,13 @@ int main(int argc, char **argv) {
         if (options.target == "binaural" && options.base)
             throw po::error("E-AC-3 binaural rendering requires a JOC scene; omit --base");
         if (options.command == "tracks") {
-            tracks(options.input);
+            tracks(options.input, supports(api, OOA_CAP_TRUEHD_DECODE));
             return 0;
         }
         if (options.command == "programmes") {
             programmes(options);
             return 0;
         }
-        const auto api = load_api();
         if (options.target == "binaural") {
             if (!supports(api, OOA_CAP_OAMD_BINAURAL) || !supports(api, OOA_CAP_JOC))
                 throw std::runtime_error("this libooa lacks JOC decoding or OAMD binaural rendering");

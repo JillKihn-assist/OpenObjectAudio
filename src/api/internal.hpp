@@ -171,4 +171,12 @@ ooa_status OOA_CALL iamf_mp4_edit(const ooa_iamf_mp4*, uint32_t, uint32_t, ooa_i
 ooa_status OOA_CALL iamf_mp4_locate(const ooa_iamf_mp4*, uint32_t, uint64_t, ooa_iamf_mp4_locate_view*) noexcept;
 ooa_status OOA_CALL adm_complementary_group(const ooa_adm_metadata*, uint64_t, ooa_adm_complementary_group_view*) noexcept;
 ooa_status adm_screen(const ooa_adm_screen* input, ooa::AdmScreen& out);
+ooa_status render_target(const ooa_render_config&, ooa::SpeakerLayout&);
+ooa_status OOA_CALL truehd_create(const ooa_truehd_config*, ooa_truehd_reader**) noexcept;
+void OOA_CALL truehd_destroy(ooa_truehd_reader*) noexcept;
+ooa_status OOA_CALL truehd_push(ooa_truehd_reader*, const uint8_t*, uint32_t, uint32_t*, ooa_truehd_block*) noexcept;
+ooa_status OOA_CALL truehd_finish(ooa_truehd_reader*, ooa_truehd_block*) noexcept;
+ooa_status OOA_CALL truehd_reset(ooa_truehd_reader*, uint64_t) noexcept;
+ooa_status OOA_CALL truehd_clone(const ooa_truehd_reader*, uint64_t, ooa_truehd_reader**) noexcept;
+ooa_status OOA_CALL truehd_diagnostic(const ooa_truehd_reader*, ooa_diagnostic*) noexcept;
 } // namespace host

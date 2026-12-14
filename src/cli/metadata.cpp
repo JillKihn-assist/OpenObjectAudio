@@ -141,7 +141,7 @@ array speaker_list(ooa_array list) {
         result.push_back(speaker(*reinterpret_cast<const ooa_speaker *>(data + size_t(i) * list.stride)));
     return result;
 }
-static value slot(const ooa_slot &s) {
+value slot(const ooa_slot &s) {
     return object{{"kind", s.kind},
                   {"bed_instance", s.bed_instance},
                   {"bed_role", s.bed_role},

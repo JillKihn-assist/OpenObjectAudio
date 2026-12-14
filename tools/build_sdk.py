@@ -73,10 +73,9 @@ class BuildError(RuntimeError):
 
 
 # Each configuration's components (None: all), and the capabilities its libooa
-# must report. The read configuration has the readers without any renderer:
-# E-AC-3/JOC decoding and ADM/BW64 reading; adm-read has ADM/BW64 reading alone,
-# without FFmpeg. libear is built only for the Boost headers the ADM recipe takes
-# from its prefix; these SDKs are configured without it.
+# must report. All configurations include the native TrueHD decoder. The read
+# configurations add ADM/BW64 and, for read, E-AC-3/JOC. In both, libear is built
+# only for the Boost headers the ADM recipe takes from its prefix.
 CONFIG_COMPONENTS = {
     "core": (),
     "read": ("kissfft", "ffmpeg-file-io", "cli-boost", "adm", "bw64", "etsi-joc-tables"),
@@ -84,11 +83,12 @@ CONFIG_COMPONENTS = {
     "full": None,
 }
 CONFIG_FEATURES = {
-    "core": (),
-    "read": ("decode", "joc", "adm_read"),
-    "adm-read": ("adm_read",),
+    "core": ("truehd_decode",),
+    "read": ("decode", "joc", "adm_read", "truehd_decode"),
+    "adm-read": ("adm_read", "truehd_decode"),
     "full": ("decode", "joc", "scene_render", "oamd_render", "isf", "iamf_decode", "oar_render", "adm_read",
-             "scene_binaural", "oamd_binaural", "oamd_prepare"),
+             "scene_binaural", "oamd_binaural", "oamd_prepare",
+             "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural"),
 }
 
 
@@ -726,7 +726,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         if adm_c_writer:
             fixtures.mkdir(parents=True)
             run([str(adm_c_writer), str(fixtures)], log, env=env)
-        features = f"-DOOA_EXPECTED_FEATURES={';'.join(CONFIG_FEATURES[args.config]) or 'none'}"
+        features = f"-DOOA_EXPECTED_FEATURES={';'.join(CONFIG_FEATURES[args.config])}"
         consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}", features,
                 f"-DOOA_ADM_FIXTURE_DIR={fixtures if adm_c_writer else ''}")
         # The C hosts shipped with ABI 1.4, with the inputs they were written for.
@@ -767,6 +767,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     report["install"] = str(final)
     # What the tests ran against, so a package can tell whether the SDK changed since.
     report["installed"] = tree_listing(final)
+    report["features"] = list(CONFIG_FEATURES[args.config])
     report["installed_consumers"] = consumers
     report["status"] = "ok"
     write_report(build_dir, report, log)
@@ -857,8 +858,8 @@ def main(argv: list[str] | None = None) -> int:
     listing.add_argument("--check", type=Path, action="append", help="report which archives a directory holds")
     sdk = commands.add_parser("build", help="build dependencies, then build, test, install and consume the SDK")
     sdk.add_argument("--config", choices=tuple(CONFIG_FEATURES), default="core",
-                     help="core: no backends; read: E-AC-3/JOC decoding and ADM reading without renderers; "
-                          "adm-read: ADM reading alone; full: every backend")
+                     help="core: native TrueHD decoding; read: core plus E-AC-3/JOC decoding and ADM reading; "
+                          "adm-read: core plus ADM reading; full: every backend")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],
                      help="directory of local archives (repeatable); required for every --config but core")

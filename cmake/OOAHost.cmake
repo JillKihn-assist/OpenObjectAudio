@@ -13,7 +13,7 @@ if(TARGET ooa_eac3_backend AND TARGET ooa_joc_scene_binding)
 endif()
 
 add_library(ooa_api_objects OBJECT
-    src/api/api.cpp src/api/decoder.cpp src/api/frame.cpp src/api/native.cpp src/api/probe.cpp src/api/render.cpp src/api/iamf.cpp src/api/iamf_host.cpp src/api/adm.cpp)
+    src/api/api.cpp src/api/truehd.cpp src/api/decoder.cpp src/api/frame.cpp src/api/native.cpp src/api/probe.cpp src/api/render.cpp src/api/iamf.cpp src/api/iamf_host.cpp src/api/adm.cpp)
 target_link_libraries(ooa_api_objects PRIVATE ooa)
 target_compile_definitions(ooa_api_objects PRIVATE OOA_BUILD_SHARED OOA_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(ooa_api_objects PROPERTIES CXX_EXTENSIONS OFF)
@@ -23,6 +23,7 @@ foreach(ooa_module_macro IN ITEMS
         "ooa_joc_scene_binding|OOA_HAVE_BINDING"
         "ooa_renderer|OOA_HAVE_RENDERER"
         "ooa_oamd_renderer|OOA_HAVE_OAMD_RENDERER"
+        "ooa_truehd_renderer|OOA_HAVE_TRUEHD_RENDERER"
         "ooa_iamf_adapter|OOA_HAVE_IAMF"
         "ooa_adm_reader|OOA_HAVE_ADM"
         "ooa_scene_binaural|OOA_HAVE_SCENE_BINAURAL")
@@ -35,7 +36,9 @@ foreach(ooa_module_macro IN ITEMS
         list(APPEND ooa_host_modules ${ooa_module})
     endif()
 endforeach()
-if(TARGET ooa_oar_renderer)
+if(TARGET ooa_scene_binaural)
+    list(REMOVE_ITEM ooa_host_modules ooa_renderer)
+elseif(TARGET ooa_oar_renderer)
     list(APPEND ooa_host_modules ooa_oar_renderer)
 endif()
 # Keep only leaf modules on the final link line; their dependencies carry the core.
@@ -73,6 +76,18 @@ elseif(UNIX)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(ooa_truehd_c_api_tests tests/truehd_c_api_tests.c)
+    target_compile_features(ooa_truehd_c_api_tests PRIVATE c_std_11)
+    set_target_properties(ooa_truehd_c_api_tests PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(ooa_truehd_c_api_tests PRIVATE ooa_shared)
+    if(UNIX)
+        target_link_libraries(ooa_truehd_c_api_tests PRIVATE m)
+    endif()
+    if(TARGET ooa_truehd_render)
+        set(ooa_truehd_reference $<TARGET_FILE:ooa_truehd_render>)
+    endif()
+    add_test(NAME ooa.truehd_c_api COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/truehd_c_api.py" $<TARGET_FILE:ooa_truehd_c_api_tests> ${ooa_truehd_reference})
     add_executable(ooa_c_api_tests tests/c_api_tests.c)
     target_compile_features(ooa_c_api_tests PRIVATE c_std_11)
     set_target_properties(ooa_c_api_tests PROPERTIES C_EXTENSIONS OFF)
@@ -83,7 +98,7 @@ if(BUILD_TESTING)
     add_test(NAME ooa.c_api COMMAND ooa_c_api_tests "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3"
         "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
     # Compile old hosts with the exact shipped headers and run them against the current binary.
-    foreach(minor IN ITEMS 1 2 3 4 5)
+    foreach(minor IN ITEMS 1 2 3 4 5 6)
         set(target ooa_c_api_abi_1_${minor}_tests)
         add_executable(${target} tests/c_api_tests.c)
         target_compile_features(${target} PRIVATE c_std_11)
@@ -249,9 +264,9 @@ if(OOA_CLI_BOOST_PREFIX)
         message(FATAL_ERROR "The CLI requires KISS FFT and a FFmpeg prefix built with --with-file-io")
     endif()
     include("${PROJECT_SOURCE_DIR}/cmake/OOACliBoost.cmake")
-    add_executable(ooa_cli src/cli/main.cpp src/cli/adm.cpp src/cli/media.cpp src/cli/metadata.cpp)
+    add_executable(ooa_cli src/cli/main.cpp src/cli/adm.cpp src/cli/truehd.cpp src/cli/metadata.cpp)
     target_compile_features(ooa_cli PRIVATE cxx_std_20)
-    target_link_libraries(ooa_cli PRIVATE ooa_shared ooa_ffmpeg_file_io ooa_cli_boost ooa ooa_iamf_obu ${CMAKE_DL_LIBS})
+    target_link_libraries(ooa_cli PRIVATE ooa_shared ooa_ffmpeg_file_io ooa_cli_boost ooa_truehd_container ${CMAKE_DL_LIBS})
     target_include_directories(ooa_cli PRIVATE "${PROJECT_SOURCE_DIR}/examples")
     target_include_directories(ooa_cli BEFORE PRIVATE "${OOA_CLI_BOOST_PREFIX}/include")
     # programmes reuses the session's header-only byte-stream AU assembly.
@@ -273,6 +288,8 @@ if(OOA_CLI_BOOST_PREFIX)
         target_sources(ooa_cli PRIVATE src/cli/iamf.cpp)
         target_link_libraries(ooa_cli PRIVATE ooa_iamf_adapter ooa_oar_renderer)
         target_compile_definitions(ooa_cli PRIVATE OOA_CLI_IAMF)
+    else()
+        target_link_libraries(ooa_cli PRIVATE ooa_iamf_obu)
     endif()
     if(TARGET ooa_adm_reader)
         target_link_libraries(ooa_cli PRIVATE ooa_adm_reader)
@@ -281,7 +298,7 @@ if(OOA_CLI_BOOST_PREFIX)
     if(BUILD_TESTING)
         add_executable(ooa_cli_fixture tests/cli_fixture.cpp src/cli/media.cpp src/cli/metadata.cpp)
         target_compile_features(ooa_cli_fixture PRIVATE cxx_std_20)
-        target_link_libraries(ooa_cli_fixture PRIVATE ooa_shared ooa_ffmpeg_file_io ooa_cli_boost ooa ooa_iamf_obu)
+        target_link_libraries(ooa_cli_fixture PRIVATE ooa_shared ooa_ffmpeg_file_io ooa_cli_boost ooa_iamf_obu)
         target_include_directories(ooa_cli_fixture BEFORE PRIVATE "${OOA_CLI_BOOST_PREFIX}/include")
         set_property(TARGET ooa_cli_fixture PROPERTY NO_SYSTEM_FROM_IMPORTED ON)
         if(OOA_ETSI_TABLES_DIR)
@@ -295,6 +312,10 @@ if(OOA_CLI_BOOST_PREFIX)
         if(TARGET ooa_adm_c_api_fixture)
             list(APPEND ooa_cli_test_args --adm-fixture "$<TARGET_FILE:ooa_adm_c_api_fixture>")
         endif()
+        if(TARGET ooa_truehd_render)
+            add_test(NAME ooa.truehd_cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/truehd_cli.py"
+                $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_truehd_render> ${ooa_truehd_ear_test})
+        endif()
         add_test(NAME ooa.cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cli_tests.py"
             ${ooa_cli_test_args})
         add_test(NAME ooa.verify_audio_cli
@@ -306,8 +327,8 @@ endif()
 
 if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
-            ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
-            ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_abi_1_5_stream_tests
+            ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
+            ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_abi_1_5_stream_tests
             ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
@@ -327,7 +348,7 @@ install(DIRECTORY python/ooa DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAud
     FILES_MATCHING PATTERN "*.py")
 # The C host examples and their CMake project, built against the installed SDK.
 install(FILES examples/CMakeLists.txt examples/README.md examples/c_capabilities.c examples/loaded_library.h examples/c_decode.c
-    examples/c_render.c examples/c_iamf_player.c examples/python_decode.py
+    examples/c_render.c examples/c_iamf_player.c examples/c_truehd.c examples/python_decode.py
     DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/examples")
 install(EXPORT OpenObjectAudioTargets NAMESPACE OOA:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OpenObjectAudio")
 include(CMakePackageConfigHelpers)

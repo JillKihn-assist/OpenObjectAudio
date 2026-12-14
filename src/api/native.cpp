@@ -1,8 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.hpp"
-#ifdef OOA_HAVE_BINDING
 namespace host {
 using namespace ooa;
+ooa_slot slot_identity(const OamdSlot& slot) {
+    ooa_slot out{};
+    if (auto* bed = std::get_if<OamdBedSlot>(&slot)) {
+        out.kind = OOA_OAMD_BED;
+        out.bed_instance = bed->instance;
+        out.bed_role = uint32_t(bed->speaker);
+    } else if (auto* isf = std::get_if<OamdIsfSlot>(&slot)) {
+        out.kind = OOA_OAMD_ISF;
+        out.isf_format = isf->format;
+        out.isf_number = isf->number;
+        out.isf_ring = uint32_t(isf->ring);
+    } else {
+        out.kind = OOA_OAMD_DYNAMIC;
+        out.dynamic_ordinal = std::get<OamdDynamicSlot>(slot).ordinal;
+    }
+    return out;
+}
+#ifdef OOA_HAVE_BINDING
 namespace {
 template <class T> ooa_value value(const OamdValue<T>& item) {
     return {item.value.has_value(), uint32_t(item.origin), double(item.value.value_or(T{}))};
@@ -143,23 +160,6 @@ void add_event(ooa_frame& f, const JocBoundUpdate& e, uint32_t activation) {
 }
 } // namespace
 
-ooa_slot slot_identity(const OamdSlot& slot) {
-    ooa_slot out{};
-    if (auto* bed = std::get_if<OamdBedSlot>(&slot)) {
-        out.kind = OOA_OAMD_BED;
-        out.bed_instance = bed->instance;
-        out.bed_role = uint32_t(bed->speaker);
-    } else if (auto* isf = std::get_if<OamdIsfSlot>(&slot)) {
-        out.kind = OOA_OAMD_ISF;
-        out.isf_format = isf->format;
-        out.isf_number = isf->number;
-        out.isf_ring = uint32_t(isf->ring);
-    } else {
-        out.kind = OOA_OAMD_DYNAMIC;
-        out.dynamic_ordinal = std::get<OamdDynamicSlot>(slot).ordinal;
-    }
-    return out;
-}
 void inspect_source(ooa_frame& f, const std::shared_ptr<const OamdFrame>& native,
                     const JocBindingOrigin& origin) {
     const auto interval = origin.interval();
@@ -236,5 +236,5 @@ void build_native_views(ooa_frame& f) {
     for (const auto& e : b.updates)
         add_event(f, e, OOA_UPDATE);
 }
-} // namespace host
 #endif
+} // namespace host

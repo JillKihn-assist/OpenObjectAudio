@@ -15,6 +15,7 @@ template <class T> T sized() {
 void require(ooa_status status, const char *operation);
 json::value timestamp(ooa_time);
 json::value valid_range(ooa_range);
+json::value slot(const ooa_slot &);
 json::value speaker(const ooa_speaker &);
 json::object ear(uint32_t channel);
 json::array speaker_list(ooa_array);

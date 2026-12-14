@@ -258,6 +258,20 @@ class FileConsumerTests(unittest.TestCase):
         self.assertTrue(loaded.is_absolute() and loaded.is_file(), loaded)
         self.assertEqual(report, normal)
 
+    def test_truehd_capabilities(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        features = caps["features"]
+        available = caps["abi_minor"] >= 7
+        self.assertEqual(features["truehd_decode"], available)
+        self.assertEqual(features["truehd_render"], available and features["scene_render"])
+        self.assertEqual(features["truehd_binaural"], available and features["scene_binaural"])
+        if features["oamd_render"]:
+            self.assertEqual(features["truehd_isf"], available and features["isf"])
+        self.assertEqual(caps["truehd_render_profile"], 1 if features["truehd_render"] else None)
+        self.assertEqual(caps["truehd_render_profiles"],
+                         {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3,
+                          "ooa-isf-916-approx-v1": 4} if features["truehd_render"] else {})
+
     def programmes(self):
         path = self.work / "programmes.ec3"
         subprocess.run([fixture, "programmes", path], check=True)

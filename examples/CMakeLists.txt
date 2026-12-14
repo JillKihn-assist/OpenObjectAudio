@@ -4,7 +4,7 @@ project(OpenObjectAudioExamples LANGUAGES C)
 find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)
 option(OOA_COPY_RUNTIME_DLLS "Copy the SDK DLL beside each Windows example" ON)
 
-foreach(example IN ITEMS capabilities decode render iamf_player)
+foreach(example IN ITEMS capabilities decode render iamf_player truehd)
     add_executable(ooa_c_${example} c_${example}.c)
     target_compile_features(ooa_c_${example} PRIVATE c_std_11)
     set_target_properties(ooa_c_${example} PROPERTIES C_EXTENSIONS OFF)

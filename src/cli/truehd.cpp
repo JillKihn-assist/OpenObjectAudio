@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "truehd.hpp"
+#include "truehd_input.hpp"
+
+#include <fstream>
+#include <iostream>
+
+namespace cli {
+namespace fs = std::filesystem;
+
+TruehdSource truehd_source(const fs::path& path, std::optional<unsigned> stream, bool listing, bool available) {
+    if (!fs::is_regular_file(path)) return TruehdSource::other;
+    std::ifstream input(path, std::ios::binary);
+    std::array<unsigned char, 8> prefix;
+    if (!input.read(reinterpret_cast<char*>(prefix.data()), prefix.size())) return TruehdSource::other;
+    if (prefix[4] == 0xf8 && prefix[5] == 0x72 && prefix[6] == 0x6f && prefix[7] == 0xba)
+        return TruehdSource::raw;
+    if (listing) return TruehdSource::other;
+    input.seekg(0);
+    if (!TruehdContainer::recognizes(input)) return TruehdSource::other;
+    auto context = open_input(path, true);
+    bool truehd = false, ac3 = false;
+    for (unsigned i = 0; i < context->nb_streams; ++i) {
+        if (stream && i != *stream) continue;
+        const auto& codec = *context->streams[i]->codecpar;
+        truehd |= codec.codec_type == AVMEDIA_TYPE_AUDIO && codec.codec_id == AV_CODEC_ID_TRUEHD;
+        ac3 |= supported_audio(codec);
+    }
+    if (truehd && ac3 && !available) return TruehdSource::other;
+    if (truehd && ac3) throw std::runtime_error("multiple supported audio tracks; select one with --stream N");
+    return truehd ? TruehdSource::container : TruehdSource::other;
+}
+
+namespace {
+json::array channels(const ooa_truehd_block& block, std::vector<uint32_t>& roles) {
+    json::array items;
+    for (uint32_t i = 0; i < block.channels; ++i) {
+        if (block.slots) {
+            items.push_back(slot(block.slots[i]));
+        } else if (block.speaker_roles) {
+            auto s = sized<ooa_speaker>();
+            s.role = block.speaker_roles[i];
+            roles.push_back(s.role);
+            items.emplace_back(speaker(s));
+        } else {
+            items.emplace_back(ear(i));
+        }
+    }
+    return items;
+}
+} // namespace
+
+void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdSource source) {
+    if (api.written_size < offsetof(ooa_api_v1, truehd_diagnostic) + sizeof(api.truehd_diagnostic))
+        throw std::runtime_error("TrueHD requires libooa ABI 1.7");
+    std::ifstream file(request.input, std::ios::binary);
+    TruehdRange range;
+    if (source == TruehdSource::container) range.stream = request.stream;
+    else if (request.stream.value_or(0)) throw std::runtime_error("raw TrueHD has only stream 0");
+    TruehdInput input(file, request.input.c_str(), range);
+    auto bytes = input.next();
+    ooa::TruehdProbe probe;
+    const auto header = probe.push(bytes);
+    if (header.status != ooa::TruehdStatus::unit_ready)
+        throw std::runtime_error(header.error.empty() ? "incomplete TrueHD header" : std::string(header.error));
+    const auto& map = probe.presentations();
+    if (request.command == "tracks") {
+        emit(std::cout, {{"type","track"},{"stream",0},{"media_type","audio"},{"codec","truehd"},
+                         {"codec_supported",map.sample_rate == 48000},{"sample_rate",map.sample_rate}});
+        return;
+    }
+    if (request.command == "programmes") {
+        for (unsigned i = 0; i < map.masks.size(); ++i)
+            if (map.masks[i])
+                emit(std::cout, {{"type","presentation"},{"presentation",i},{"substream_mask",map.masks[i]},
+                                 {"sample_rate",map.sample_rate},{"signal_count",i == 3 ? json::value(map.fourth.size()) : nullptr}});
+        return;
+    }
+    const bool inspect = request.command == "inspect";
+    auto config = request.config;
+    if (inspect) config.presentation = map.masks[3] ? OOA_TRUEHD_FOURTH : OOA_TRUEHD_EIGHT;
+    ooa_truehd_reader* handle{};
+    require(api.truehd_create(&config, &handle), "truehd_create");
+    std::unique_ptr<ooa_truehd_reader, decltype(api.truehd_destroy)> reader(handle, api.truehd_destroy);
+    std::unique_ptr<Outputs> outputs;
+    std::ofstream sidecar;
+    std::ostream* report = &std::cout;
+    const auto stage = [&](const fs::path& path) {
+        if (fs::exists(path) && fs::equivalent(path, request.input))
+            throw std::runtime_error("output aliases input");
+        return outputs->stage(path);
+    };
+    if (!request.output.empty()) {
+        outputs = std::make_unique<Outputs>(request.output, request.overwrite);
+        sidecar.exceptions(std::ios::badbit | std::ios::failbit);
+        sidecar.open(stage(inspect ? request.output : request.output + ".jsonl"));
+        report = &sidecar;
+    }
+    json::object origin{{"type", "input"}, {"codec", "truehd"}, {"sample_rate", map.sample_rate},
+                        {"stream", input.stream_index().value_or(0)}, {"byte_coordinates", "elementary"},
+                        {"presentation", config.presentation}, {"assume_au_offset", bool(config.assume_au_offset)}};
+    if (config.layout) {
+        auto q = sized<ooa_capability_query>();
+        q.feature = OOA_CAP_TRUEHD_RENDER;
+        q.native_profile_known = config.native_profile_known;
+        q.native_profile = config.native_profile;
+        auto profile = sized<ooa_capability_info>();
+        require(api.query_capability(&q, &profile), "truehd_render_profile");
+        origin["native_profile"] = profile.native_render_profile;
+    }
+    if (config.layout == OOA_BINAURAL) {
+        origin["virtual_layout"] = "7.1.4";
+        origin["binaural_filters"] = config.binaural_filters ? config.binaural_filters : "oar-ambient";
+    }
+    emit(*report, std::move(origin));
+    std::unique_ptr<WaveFile> wave;
+    uint64_t units = 0;
+    uint32_t skip_delay = 0;
+    for (;;) {
+        auto block = sized<ooa_truehd_block>();
+        uint32_t used{};
+        const auto status = bytes.empty() ? api.truehd_finish(handle, &block)
+            : api.truehd_push(handle, bytes.data(), static_cast<uint32_t>(bytes.size()), &used, &block);
+        if (status == OOA_END) break;
+        if (status == OOA_NEED_INPUT) {
+            bytes = input.next();
+            continue;
+        }
+        if (status != OOA_OK) {
+            auto d = sized<ooa_diagnostic>();
+            if (api.truehd_diagnostic(handle, &d) == OOA_OK) emit(std::cerr, diagnostic(d));
+            require(status, "TrueHD");
+        }
+        if (!units) {
+            std::vector<uint32_t> roles;
+            auto order = channels(block, roles);
+            const auto mask = ordered_mask(roles);
+            skip_delay = block.delay_samples;
+            if (!inspect) wave = std::make_unique<WaveFile>(stage(request.output), 48000, block.channels, mask);
+            emit(*report, {{"type","segment"},{"channels",block.channels},{"channel_order",std::move(order)},
+                           {"wave_mask",block.channels > 2 ? mask : 0},{"rate",48000},{"target",request.target},
+                           {"delay_samples",block.delay_samples}});
+        }
+        if (!block.filter_tail) {
+            ++units;
+            if (inspect)
+                emit(*report, {{"type","frame"},{"source_byte_offset",block.source_byte_offset},
+                               {"output_sample",block.output_sample},{"frames",block.frames},
+                               {"channels",block.channels},{"presentation",block.presentation},
+                               {"substream_mask",block.substream_mask},{"oamd_bytes",block.oamd_bytes},
+                               {"sample_offset",block.offset_known ? json::value(block.sample_offset) : nullptr}});
+        }
+        // The filter tail supplies the last delayed media samples. Its
+        // remaining decay is outside the selected track.
+        const auto count = block.filter_tail ? block.delay_samples : block.frames;
+        const auto skip = std::min(skip_delay, count);
+        skip_delay -= skip;
+        input.select(count - skip, [&](unsigned offset, unsigned n) {
+            if (wave) {
+                std::array<Plane, 16> planes;
+                for (uint32_t i = 0; i < block.channels; ++i) planes[i] = {block.planes[i], 1};
+                wave->append(std::span(planes).first(block.channels), offset + skip, n);
+            }
+            return true;
+        });
+        if (!bytes.empty()) {
+            bytes = bytes.subspan(used);
+            if (bytes.empty()) bytes = input.next();
+        }
+    }
+    if (wave) wave->close();
+    emit(*report, {{"type","end"},{"frames",units},{"exported_samples",inspect ? 0 : input.written()}});
+    if (outputs) {
+        sidecar.close();
+        outputs->publish();
+    }
+}
+} // namespace cli

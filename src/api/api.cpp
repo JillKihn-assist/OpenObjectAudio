@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.hpp"
 
-#ifdef OOA_HAVE_OAMD_RENDERER
+#if defined(OOA_HAVE_OAMD_RENDERER) || defined(OOA_HAVE_TRUEHD_RENDERER)
 #include <ooa/oamd_renderer.hpp>
 #endif
 
@@ -13,12 +13,19 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         return status;
     if (q.required_flags)
         return OOA_UNSUPPORTED;
-    status = validate_native_selection(q, q.feature == OOA_CAP_OAMD_RENDER);
+    status = validate_native_selection(q, q.feature == OOA_CAP_OAMD_RENDER || q.feature == OOA_CAP_TRUEHD_RENDER);
     if (status != OOA_OK)
         return status;
     ooa_capability_info result{};
     result.library_version = OOA_VERSION_STRING;
     switch (q.feature) {
+    case OOA_CAP_TRUEHD_DECODE:
+#if defined(OOA_HAVE_TRUEHD_RENDERER) && defined(OOA_ISF_HEADER)
+    case OOA_CAP_TRUEHD_ISF:
+#endif
+#if defined(OOA_HAVE_TRUEHD_RENDERER) && defined(OOA_HAVE_SCENE_BINAURAL)
+    case OOA_CAP_TRUEHD_BINAURAL:
+#endif
 #ifdef OOA_HAVE_DECODER
     case OOA_CAP_DECODE:
 #endif
@@ -62,12 +69,16 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     case OOA_CAP_OAMD_RENDER:
+    case OOA_CAP_TRUEHD_RENDER:
         if (q.native_profile_known) {
             result.native_render_profile_known = 1;
             result.native_render_profile = q.native_profile;
         }
-#ifdef OOA_HAVE_OAMD_RENDERER
-        else {
+#if defined(OOA_HAVE_OAMD_RENDERER) || defined(OOA_HAVE_TRUEHD_RENDERER)
+#ifndef OOA_HAVE_OAMD_RENDERER
+        if (q.feature == OOA_CAP_OAMD_RENDER) break;
+#endif
+        if (!q.native_profile_known) {
             result.native_render_profile_known = 1;
             result.native_render_profile = static_cast<uint32_t>(ooa::OamdRenderer::profile);
         }
@@ -76,7 +87,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_OAMD_PREPARE)
+        if (q.feature > OOA_CAP_TRUEHD_BINAURAL)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);
@@ -179,7 +190,14 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          render_plan_create,
                          render_plan_destroy,
                          renderer_prepare,
-                         render_plan_execute};
+                         render_plan_execute,
+                         truehd_create,
+                         truehd_destroy,
+                         truehd_push,
+                         truehd_finish,
+                         truehd_reset,
+                         truehd_clone,
+                         truehd_diagnostic};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

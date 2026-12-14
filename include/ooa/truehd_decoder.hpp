@@ -42,14 +42,14 @@ class TruehdDecoder {
   public:
     TruehdDecoder();
     explicit TruehdDecoder(TruehdPresentation presentation);
+    // Independent checkpoint including partial AU bytes and predictors.
+    TruehdDecoder(const TruehdDecoder&);
     ~TruehdDecoder();
     [[nodiscard]] TruehdPcmResult push(std::span<const std::uint8_t> bytes);
     [[nodiscard]] TruehdPcmResult finish() noexcept;
     void reset() noexcept;
 
   private:
-    friend class TruehdRenderer;
-    TruehdDecoder(const TruehdDecoder&);
     struct State;
     std::unique_ptr<State> state_;
     TruehdPresentation presentation_;

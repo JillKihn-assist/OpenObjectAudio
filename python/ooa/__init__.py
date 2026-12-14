@@ -31,10 +31,13 @@ STAGES = ["input", "framing", "base", "carrier", "joc", "oamd", "reconstruction"
           "iamf_binding", "oar_render"]
 # ooa_capability_query features in enum order, with the ABI minor that added each.
 FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "iamf_decode", "oar_render",
-            "adm_read", "scene_binaural", "oamd_binaural", "oamd_prepare"]
+            "adm_read", "scene_binaural", "oamd_binaural", "oamd_prepare",
+            "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
-                 "oamd_binaural": 6, "oamd_prepare": 6}
+                 "oamd_binaural": 6, "oamd_prepare": 6,
+                 "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7}
 OAMD_RENDER = FEATURES.index("oamd_render")
+TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
 NATIVE_RENDER_PROFILES = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3,
                           "ooa-isf-916-approx-v1": 4}
@@ -177,7 +180,10 @@ TABLE = [
     ("iamf_mp4_locate", None, 5), ("adm_complementary_group", (I32, P, U64, P), 5),
     ("binaural_filters", None, 5), ("renderer_set_binaural_filters", None, 5), ("renderer_add_head_pose", None, 5),
     ("render_plan_create", (I32, P), 6), ("render_plan_destroy", (None, P), 6),
-    ("renderer_prepare", (I32, P, P, P, P), 6), ("render_plan_execute", (I32, P, P, P), 6)]
+    ("renderer_prepare", (I32, P, P, P, P), 6), ("render_plan_execute", (I32, P, P, P), 6),
+    ("truehd_create", None, 7), ("truehd_destroy", None, 7), ("truehd_push", None, 7),
+    ("truehd_finish", None, 7), ("truehd_reset", None, 7), ("truehd_clone", None, 7),
+    ("truehd_diagnostic", None, 7)]
 
 
 class Table(C.Structure):
@@ -364,37 +370,46 @@ class Library:
             raise Error("query_capability", status)
         return info
 
-    def _capability(self, feature: int) -> tuple[bool, str]:
+    def _capability(self, feature: int) -> CapabilityInfo:
         minor = FEATURE_MINOR.get(FEATURES[feature], 0)
         if self.abi[1] < minor:
-            return False, self.version  # A library older than the feature cannot have it.
+            return CapabilityInfo()  # A library older than the feature cannot have it.
         try:
-            info = self._query(feature)
+            return self._query(feature)
         except Error as error:
             if error.status == -4:  # Unknown feature in an earlier build of this ABI minor.
-                return False, self.version
+                return CapabilityInfo()
             raise
-        return bool(info.supported), (info.library_version or b"").decode()
 
     def capabilities(self) -> dict[str, bool]:
         """Modules compiled into this binary, one entry per feature of its query."""
-        return {name: self._capability(index)[0] for index, name in enumerate(FEATURES)}
+        return {name: bool(self._capability(index).supported) for index, name in enumerate(FEATURES)}
 
     def capability_report(self) -> dict:
         """The library's ABI, version, modules and native rendering algorithms:
         the same fields as `ooa capabilities` prints for this library."""
-        default = self._query(OAMD_RENDER)
-        profiles = {}
-        for name, profile in NATIVE_RENDER_PROFILES.items():
-            info = self._query(OAMD_RENDER, profile)
-            if info.supported:
-                profiles[name] = info.native_render_profile
+        entries = [self._capability(index) for index in range(len(FEATURES))]
+        features = {name: bool(info.supported) for name, info in zip(FEATURES, entries)}
+
+        def profiles(index: int):
+            default = entries[index]
+            if not default.supported:
+                return None, {}
+            supported = {}
+            for name, profile in NATIVE_RENDER_PROFILES.items():
+                info = self._query(index, profile)
+                if info.supported:
+                    supported[name] = info.native_render_profile
+            return (default.native_render_profile if default.native_render_profile_known else None), supported
+
+        native, native_profiles = profiles(OAMD_RENDER)
+        truehd, truehd_profiles = profiles(TRUEHD_RENDER)
         return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
-                "native_render_profile": default.native_render_profile if default.native_render_profile_known
-                else None, "native_render_profiles": profiles, "features": self.capabilities()}
+                "native_render_profile": native, "native_render_profiles": native_profiles,
+                "truehd_render_profile": truehd, "truehd_render_profiles": truehd_profiles, "features": features}
 
     def require(self, feature: str) -> None:
-        if not self._capability(FEATURES.index(feature))[0]:
+        if not self._capability(FEATURES.index(feature)).supported:
             raise CapabilityError(feature)
 
     def decoder(self, *, programme: int = 0, input_mode: str = "byte_stream", epoch: int = 1,

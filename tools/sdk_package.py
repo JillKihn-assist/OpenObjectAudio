@@ -251,7 +251,14 @@ def package(args) -> int:
         raise BuildError(f"the SDK already holds {PACKAGE_DIR}: {clash[0]}")
     manifest = json.loads((sdk / "share/OpenObjectAudio/licenses/manifest.json").read_text())
     version = manifest["OpenObjectAudio"]["version"]
-    abi = header_abi(sdk / "include/ooa/ooa.h")
+    header = sdk / "include/ooa/ooa.h"
+    abi = header_abi(header)
+    # Keep the capabilities validated at build time, even if the packaging
+    # tool now builds a different ABI. Earlier reports predate this field.
+    features = report.get("features")
+    if features is None:
+        declared = {name.lower() for name in re.findall(r"\bOOA_CAP_([A-Z0-9_]+)\b", header.read_text())}
+        features = [name for name in build_sdk.CONFIG_FEATURES[args.config] if name in declared]
     tag = platform_tag(report["platform"])
     commit = revision.get("commit")
     label = f"g{commit[:12]}" if commit else "unversioned"
@@ -279,7 +286,7 @@ def package(args) -> int:
         "source": {key: revision.get(key) for key in ("commit", "dirty", "commit_time")},
         "configuration": args.config,
         "build_type": "Release",
-        "features": list(build_sdk.CONFIG_FEATURES[args.config]),
+        "features": features,
         "platform_tag": tag,
         "platform": report["platform"],
         "dependencies": manifest,

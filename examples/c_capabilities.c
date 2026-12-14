@@ -8,9 +8,11 @@
 #include <stdio.h>
 
 /* ooa_capability_query features in enum order (OOA_CAP_DECODE first). */
-static const char* const feature_names[] = {"decode",     "joc",         "scene_render", "oamd_render",
-                                            "isf",        "realtime",    "iamf_decode",  "oar_render",
-                                            "adm_read",   "scene_binaural", "oamd_binaural", "oamd_prepare"};
+static const char* const feature_names[] = {
+    "decode",        "joc",            "scene_render",  "oamd_render",
+    "isf",           "realtime",       "iamf_decode",   "oar_render",
+    "adm_read",      "scene_binaural", "oamd_binaural", "oamd_prepare",
+    "truehd_decode", "truehd_render",  "truehd_isf",    "truehd_binaural"};
 enum { FEATURE_COUNT = sizeof(feature_names) / sizeof(feature_names[0]) };
 
 static void print_string(const char* text) {
@@ -29,9 +31,10 @@ static void print_string(const char* text) {
 
 int main(void) {
     ooa_api_v1 api;
-    ooa_status status = ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api);
-    if (status != OOA_OK || api.written_size < sizeof(api)) {
-        fprintf(stderr, "libooa does not provide C ABI %u.%u (status %d)\n", OOA_ABI_MAJOR, OOA_ABI_MINOR,
+    /* Only the query entry of the ABI 1.1 prefix is needed. */
+    ooa_status status = ooa_get_api(OOA_ABI_MAJOR, 1, sizeof(api), &api);
+    if (status != OOA_OK || api.written_size < offsetof(ooa_api_v1, query_capability) + sizeof(api.query_capability)) {
+        fprintf(stderr, "libooa does not provide the ABI %u.1 capability query (status %d)\n", OOA_ABI_MAJOR,
                 (int)status);
         return 1;
     }
@@ -41,6 +44,10 @@ int main(void) {
         const ooa_capability_query query = {.struct_size = sizeof(query), .feature = feature};
         ooa_capability_info info = {.struct_size = sizeof(info)};
         status = api.query_capability(&query, &info);
+        if (status == OOA_UNSUPPORTED) { /* Feature added after the loaded library. */
+            supported[feature] = 0;
+            continue;
+        }
         if (status != OOA_OK) {
             fprintf(stderr, "query_capability(%s) returned %d\n", feature_names[feature], (int)status);
             return 1;

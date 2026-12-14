@@ -44,8 +44,7 @@ struct ooa_render_plan {
 
 namespace host {
 using namespace ooa;
-namespace {
-ooa_status target(const ooa_render_config& c, SpeakerLayout& result) {
+ooa_status render_target(const ooa_render_config& c, SpeakerLayout& result) {
     if (c.layout == OOA_LAYOUT_CUSTOM)
         return speakers(c.speakers, result);
     if (c.speakers.count)
@@ -66,7 +65,7 @@ ooa_status target(const ooa_render_config& c, SpeakerLayout& result) {
     case OOA_7_1_2_TOP_SIDE:
         result = make_layout(LayoutPreset::surround_7_1_2_top_side);
         break;
-#ifdef OOA_HAVE_OAMD_RENDERER
+#if defined(OOA_HAVE_OAMD_RENDERER) || defined(OOA_HAVE_TRUEHD_RENDERER)
     case OOA_7_1:
         result = make_oamd_layout(OamdLayout::surround_7_1);
         break;
@@ -85,6 +84,7 @@ ooa_status target(const ooa_render_config& c, SpeakerLayout& result) {
     }
     return OOA_OK;
 }
+namespace {
 ooa_status map(RenderError e) {
     switch (e) {
     case RenderError::none:
@@ -541,7 +541,7 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
             return OOA_UNSUPPORTED;
 #endif
         } else {
-            s = target(c, r->layout);
+            s = render_target(c, r->layout);
             if (s != OOA_OK)
                 return s;
             if (!validate_layout(r->layout))

@@ -261,7 +261,23 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(binaural_filters),
     OOA_FIELD_END(renderer_set_binaural_filters),
     OOA_FIELD_END(renderer_add_head_pose), OOA_FIELD_END(render_plan_create),
-    OOA_FIELD_END(render_plan_destroy), OOA_FIELD_END(renderer_prepare), OOA_FIELD_END(render_plan_execute))
+    OOA_FIELD_END(render_plan_destroy), OOA_FIELD_END(renderer_prepare), OOA_FIELD_END(render_plan_execute),
+    OOA_FIELD_END(truehd_create), OOA_FIELD_END(truehd_destroy), OOA_FIELD_END(truehd_push),
+    OOA_FIELD_END(truehd_finish), OOA_FIELD_END(truehd_reset), OOA_FIELD_END(truehd_clone),
+    OOA_FIELD_END(truehd_diagnostic))
+OOA_LAYOUT(ooa_truehd_config,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(presentation), OOA_FIELD_END(layout),
+    OOA_FIELD_END(epoch), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),
+    OOA_FIELD_END(cold_start_first_target), OOA_FIELD_END(screen_known), OOA_FIELD_END(screen_bottom_left),
+    OOA_FIELD_END(screen_width), OOA_FIELD_END(screen_height), OOA_FIELD_END(binaural_filters),
+    OOA_FIELD_END(assume_au_offset))
+OOA_LAYOUT(ooa_truehd_block,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(epoch),
+    OOA_FIELD_END(source_byte_offset), OOA_FIELD_END(output_sample), OOA_FIELD_END(sample_rate),
+    OOA_FIELD_END(frames), OOA_FIELD_END(channels), OOA_FIELD_END(presentation), OOA_FIELD_END(substream_mask),
+    OOA_FIELD_END(layout), OOA_FIELD_END(delay_samples), OOA_FIELD_END(filter_tail), OOA_FIELD_END(planes),
+    OOA_FIELD_END(speaker_roles), OOA_FIELD_END(slots), OOA_FIELD_END(oamd), OOA_FIELD_END(oamd_bytes),
+    OOA_FIELD_END(offset_known), OOA_FIELD_END(sample_offset), OOA_FIELD_END(uninterpreted_extra))
 OOA_LAYOUT(ooa_probe_input,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(bytes), OOA_FIELD_END(byte_count),
     OOA_FIELD_END(at_end), OOA_FIELD_END(reserved))

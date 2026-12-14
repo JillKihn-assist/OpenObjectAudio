@@ -6,6 +6,15 @@ find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
 
 enable_testing()
 
+add_executable(ooa_installed_truehd ../truehd_c_api_tests.c)
+set_target_properties(ooa_installed_truehd PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+target_link_libraries(ooa_installed_truehd PRIVATE OOA::ooa)
+if(UNIX)
+    target_link_libraries(ooa_installed_truehd PRIVATE m)
+endif()
+add_test(NAME ooa.installed_truehd COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/../truehd_c_api.py" $<TARGET_FILE:ooa_installed_truehd>)
+
 add_executable(ooa_installed_c_api_tests ../c_api_tests.c)
 set_target_properties(ooa_installed_c_api_tests PROPERTIES
     C_STANDARD 11
@@ -22,7 +31,7 @@ add_test(NAME ooa.installed_c_api
         "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_room.ec3"
 )
 # Rebuild the same host with each frozen ABI header and run it on the installed library.
-foreach(minor IN ITEMS 1 2 3 4 5)
+foreach(minor IN ITEMS 1 2 3 4 5 6)
     set(target ooa_installed_c_api_abi_1_${minor}_tests)
     add_executable(${target} ../c_api_tests.c)
     set_target_properties(${target} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)

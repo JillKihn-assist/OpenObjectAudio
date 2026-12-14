@@ -136,6 +136,7 @@ class WrapperTests(unittest.TestCase):
         header = (python_dir.parents[2] / "include" / "ooa" / "ooa.h").read_text()
         abi = tuple(int(re.search(rf"#define OOA_ABI_{part} (\d+)u", header).group(1)) for part in ("MAJOR", "MINOR"))
         self.assertEqual(self.library.abi, abi)
+        self.assertEqual(self.library._table.required_size, ctypes.sizeof(ooa.Table))
         names = re.search(r"enum \{ (OOA_CAP_DECODE[^}]*)\}", header).group(1)
         self.assertEqual(ooa.FEATURES, [n.strip()[len("OOA_CAP_"):].lower() for n in names.split(",")])
         with self.assertRaises(ooa.Error) as raised:
@@ -151,11 +152,13 @@ class WrapperTests(unittest.TestCase):
         report = self.library.capability_report()
         self.assertEqual(report["features"], features)
         self.assertEqual((report["abi_major"], report["abi_minor"]), abi)
-        native = features["oamd_render"]
-        self.assertEqual(report["native_render_profile"], 1 if native else None)
-        self.assertEqual(report["native_render_profiles"],
-                         {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3,
-                          "ooa-isf-916-approx-v1": 4} if native else {})
+        if features["oamd_render"]:
+            self.assertEqual(features["truehd_isf"], features["isf"])
+        for prefix, enabled in (("native", features["oamd_render"]), ("truehd", features["truehd_render"])):
+            self.assertEqual(report[f"{prefix}_render_profile"], 1 if enabled else None)
+            self.assertEqual(report[f"{prefix}_render_profiles"],
+                             {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3,
+                              "ooa-isf-916-approx-v1": 4} if enabled else {})
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
             self.assertEqual({key: reported[key] for key in report}, report)
@@ -172,6 +175,23 @@ class WrapperTests(unittest.TestCase):
             with self.assertRaises(ooa.CapabilityError) as raised:
                 self.library.decoder()
             self.assertEqual(raised.exception.feature, "decode")
+
+    def test_truehd_table_matches_capabilities(self):
+        # ABI 1.7 config through layout, fourth presentation. Check the raw
+        # table entries without requiring a high-level TrueHD wrapper.
+        config = ooa.U32 * 4
+        features = self.library.capabilities()
+        for feature, layout in (("truehd_decode", 0), ("truehd_render", ooa.render.LAYOUTS["2.0"][0]),
+                                ("truehd_binaural", ooa.render.LAYOUTS["binaural"][0])):
+            with self.subTest(feature=feature):
+                cfg = config(ctypes.sizeof(config), 0, 3, layout)
+                reader = ooa.P()
+                status = self.library.call_typed("truehd_create", (ooa.I32, ooa.P, ooa.P),
+                                                 ctypes.byref(cfg), ctypes.byref(reader))
+                if reader:
+                    self.library.call_typed("truehd_destroy", (None, ooa.P), reader)
+                self.assertEqual(status, ooa.OK if features[feature] else -4)
+                self.assertEqual(bool(reader), features[feature])
 
     def test_render_plan_table(self):
         plan = ctypes.c_void_p()
@@ -195,7 +215,7 @@ class WrapperTests(unittest.TestCase):
 
     def require_decode(self):
         if not self.library.capabilities()["decode"]:
-            self.skipTest("this SDK has no decoder backend")
+            self.skipTest("this SDK has no AC-3/E-AC-3 decoder")
 
     def test_base_pcm_matches_cli_and_chunking(self):
         self.require_decode()

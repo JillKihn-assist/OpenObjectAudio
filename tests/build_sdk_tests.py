@@ -484,11 +484,12 @@ class BuildCommandTests(unittest.TestCase):
                                        cmake=cmake, depends=depends)
         every = [component("kissfft", "OOA_KISSFFT_PREFIX"), component("libear", "OOA_LIBEAR_PREFIX"),
                  component("adm", "OOA_ADM_PREFIX", ["libear"]), component("oar", "OOA_OAR_PREFIX")]
-        expected = {"core": ([], "none"), "read": (["kissfft", "libear", "adm"], "decode;joc;adm_read"),
-                    "adm-read": (["libear", "adm"], "adm_read"),
+        expected = {"core": ([], "truehd_decode"),
+                    "read": (["kissfft", "libear", "adm"], "decode;joc;adm_read;truehd_decode"),
+                    "adm-read": (["libear", "adm"], "adm_read;truehd_decode"),
                     "full": (["kissfft", "libear", "adm", "oar"],
                              "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read;scene_binaural;"
-                             "oamd_binaural;oamd_prepare")}
+                             "oamd_binaural;oamd_prepare;truehd_decode;truehd_render;truehd_isf;truehd_binaural")}
         passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX"}, "adm-read": {"OOA_ADM_PREFIX"},
                   "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX", "OOA_OAR_PREFIX"}}
         with mock.patch.object(build_sdk, "components", lambda: every):
@@ -497,6 +498,7 @@ class BuildCommandTests(unittest.TestCase):
                     self.commands.clear()
                     self.assertEqual(self.build(config), 0)
                     self.assertEqual([c["component"] for c in self.report(config)["components"]], names)
+                    self.assertEqual(self.report(config)["features"], features.split(";"))
                     configure = next(c for c in self.commands if c[:3] == ["cmake", "-S", str(self.repo)])
                     values = dict(arg[2:].split("=", 1) for arg in configure if arg.startswith("-DOOA_"))
                     self.assertEqual({k for k in ("OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX",
@@ -960,6 +962,7 @@ class PackageTests(unittest.TestCase):
             metadata = json.loads(archive.extractfile(f"{stem}/{sdk_package.METADATA}").read())
             sums = archive.extractfile(f"{stem}/{sdk_package.CHECKSUMS}").read().decode()
         self.assertEqual(metadata["abi"], {"major": 1, "minor": 5})
+        self.assertEqual(metadata["features"], [])
         self.assertEqual(metadata["version"], "0.2.0")
         self.assertEqual(metadata["source"], self.revision)
         self.assertEqual(metadata["licenses"], sorted(extras + ["share/OpenObjectAudio/licenses/OpenObjectAudio/LICENSE",
@@ -972,6 +975,16 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(members[f"{stem}/lib/libooa.so.0"].linkname, "libooa.so.0.2.0")
             self.assertEqual(metadata["symlinks"], {"lib/libooa.so.0": "libooa.so.0.2.0"})
         self.assertNotIn(str(self.base), json.dumps(metadata))
+
+    def test_package_preserves_features_tested_by_the_sdk_builder(self):
+        (self.sdk / "include/ooa/ooa.h").write_text("#define OOA_ABI_MAJOR 1u\n#define OOA_ABI_MINOR 7u\n")
+        self.write_report(features=["truehd_decode"])
+        with mock.patch.dict(build_sdk.CONFIG_FEATURES, {"core": ("truehd_decode", "truehd_render")}):
+            package = self.package("newer-tool")
+        with tarfile.open(package) as archive:
+            name = package.name.removesuffix(".tar.gz")
+            metadata = json.loads(archive.extractfile(f"{name}/{sdk_package.METADATA}").read())
+        self.assertEqual(metadata["features"], ["truehd_decode"])
 
     def test_zip_package_is_reproducible_and_unpacks_to_its_checksums(self):
         (self.sdk / "lib/libooa.so.0").unlink(missing_ok=True)

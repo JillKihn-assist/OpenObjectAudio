@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 6u
+#define OOA_ABI_MINOR 7u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -223,13 +223,14 @@ enum {
 };
 enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, OOA_CAP_ISF, OOA_CAP_REALTIME,
        OOA_CAP_IAMF_DECODE, OOA_CAP_OAR_RENDER, OOA_CAP_ADM_READ, OOA_CAP_SCENE_BINAURAL,
-       OOA_CAP_OAMD_BINAURAL, OOA_CAP_OAMD_PREPARE };
+       OOA_CAP_OAMD_BINAURAL, OOA_CAP_OAMD_PREPARE,
+       OOA_CAP_TRUEHD_DECODE, OOA_CAP_TRUEHD_RENDER, OOA_CAP_TRUEHD_ISF, OOA_CAP_TRUEHD_BINAURAL };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
 /* ABI 1.5 adds OOA_CAP_SCENE_BINAURAL: OOA_SCENE_PROFILE renders to
    OOA_BINAURAL through liboar's binaural renderer. */
-/* For OOA_CAP_OAMD_RENDER, a known profile selects one algorithm. The query
+/* For OOA_CAP_OAMD_RENDER and OOA_CAP_TRUEHD_RENDER, a known profile selects one algorithm. The query
    returns OOA_OK and supported=0 for unavailable IDs. Omitting the selection
    queries the default. Other features reject an explicit selection. */
 typedef struct {
@@ -1150,6 +1151,46 @@ typedef struct {
     uint64_t sample, preroll_sample, preroll_decode_time;
 } ooa_iamf_mp4_locate_view;
 
+/* ABI 1.7. Serial worker, aligned 48 kHz FBA starting with a major sync.
+   Explicitly select presentation 0..3 on four-substream inputs. Layout
+   OOA_TRUEHD_SIGNALS returns the selected presentation's PCM. Only the
+   fourth presentation accepts a named native speaker layout or OOA_BINAURAL.
+   A null binaural_filters selects the default. create copies the name. */
+typedef struct ooa_truehd_reader ooa_truehd_reader;
+enum { OOA_TRUEHD_TWO, OOA_TRUEHD_SIX, OOA_TRUEHD_EIGHT, OOA_TRUEHD_FOURTH, OOA_TRUEHD_AUTO };
+enum { OOA_TRUEHD_SIGNALS = 0 };
+typedef struct {
+    uint32_t struct_size, required_flags, presentation, layout;
+    uint64_t epoch;
+    uint32_t native_profile_known, native_profile, cold_start_first_target, screen_known;
+    ooa_vec3 screen_bottom_left;
+    double screen_width, screen_height;
+    const char* binaural_filters;
+    /* With 1, an omitted outer offset denotes zero unless frame_aligned
+       is explicitly false. Only for known encoder conventions. */
+    uint32_t assume_au_offset;
+} ooa_truehd_config;
+/* All pointers borrow from the reader until its next push, finish, reset
+   or destroy. Each plane contains frames contiguous floats. Unrendered
+   samples are exact signed 24-bit values divided by 2^23. speaker_roles
+   identifies each speaker plane. Raw fourth signals have slots instead,
+   and oamd holds any new payload on this AU. Ears are left then right,
+   with neither speaker_roles nor slots. output_sample uses the unwrapped
+   restart clock. output_sample - delay_samples may be negative during preroll.
+   A filter tail has no source AU. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint64_t epoch, source_byte_offset;
+    int64_t output_sample;
+    uint32_t sample_rate, frames, channels, presentation, substream_mask, layout;
+    uint32_t delay_samples, filter_tail;
+    const float* const* planes;
+    const uint32_t* speaker_roles;
+    const ooa_slot* slots;
+    const uint8_t* oamd;
+    uint32_t oamd_bytes, offset_known, sample_offset, uninterpreted_extra;
+} ooa_truehd_block;
+
 /* create/receive clear the output handle before validation. Frame getters,
    retain and release may run concurrently while the caller owns a reference.
    pending_config views survive repeated reads and finish until their pending
@@ -1309,6 +1350,20 @@ typedef struct {
        retryable. On numeric overflow discard all output. Execution can be
        repeated and never advances the renderer. */
     ooa_status(OOA_CALL* render_plan_execute)(const ooa_render_plan*, const ooa_audio_buffer*, ooa_render_result*);
+    /* ABI 1.7. Output block capacity must cover planes. OOA_OK delivers
+       one block. Resubmit the unconsumed suffix. OOA_NEED_INPUT requests
+       another chunk. Call finish until OOA_END, including after the last
+       PCM block. Only binaural finish can deliver a filter tail. Stream
+       failures persist until reset. clone resumes at the next unconsumed
+       byte under a new epoch and is unavailable for binaural filters. */
+    ooa_status(OOA_CALL* truehd_create)(const ooa_truehd_config*, ooa_truehd_reader**);
+    void(OOA_CALL* truehd_destroy)(ooa_truehd_reader*);
+    ooa_status(OOA_CALL* truehd_push)(ooa_truehd_reader*, const uint8_t*, uint32_t byte_count,
+                                    uint32_t* consumed_bytes, ooa_truehd_block*);
+    ooa_status(OOA_CALL* truehd_finish)(ooa_truehd_reader*, ooa_truehd_block*);
+    ooa_status(OOA_CALL* truehd_reset)(ooa_truehd_reader*, uint64_t new_epoch);
+    ooa_status(OOA_CALL* truehd_clone)(const ooa_truehd_reader*, uint64_t new_epoch, ooa_truehd_reader**);
+    ooa_status(OOA_CALL* truehd_diagnostic)(const ooa_truehd_reader*, ooa_diagnostic*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);
