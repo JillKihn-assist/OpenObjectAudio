@@ -119,7 +119,7 @@ reset后同一流须与新建session结果一致，同时验证全部解码选�
 
 ## 持续流与安装平台记录
 
-[`ooa.stream_lifetime`](../tests/STREAM_LIFETIME.md)以自写 48 kHz、cfg0、双顶后床素材验证连续 JOC 序号回绕、四种真实输出布局、完整排空后的 decoder/renderer reset，以及会话销毁后仍由宿主持有的帧。默认 CTest 每周期 32 个 AU；显式参数可扩展同一流程。
+[`ooa.stream_lifetime`](../tests/STREAM_LIFETIME.md)以自写 48 kHz、cfg0、双顶后床素材验证连续 JOC 序号回绕、四种真实输出布局、完整排空后的 decoder/renderer reset，以及会话销毁后仍由宿主持有的帧。默认 CTest 每周期 32 个 AU；显式参数可扩展同一流程。[`ooa.adm_lifetime`](../tests/STREAM_LIFETIME.md#admbw64)以内存中生成的 BW64 验证 ADM 读取器与场景渲染器的反复 seek、读取失败后的恢复、节目切换和持有帧；[`ooa.iamf_lifetime`](../tests/STREAM_LIFETIME.md#iamf)以生成的 LPCM 码流验证 IAMF 读取器与 OAR 渲染器的 reset、损坏 OBU 后的恢复、呈现切换和持有帧。两项均逐样本对照重读结果，显式参数可扩展为长测。
 
 2026-11-28 在 macOS arm64、AppleClang 21 上，两次 Release 运行各完成 32,768 AU × 4 个周期，五个场景/PCM 摘要一致。每周期对应 1,048.576 秒源音频，跨越 33 次序号回绕；单次运行的实际耗时约 32 秒。各周期第 1,000、8,192、16,384、24,576、32,768 AU 的 RSS 与物理内存测点分别保持水平。首个 reset 前后的阶跃为 96 或 112 KiB，第二次 reset 后的稳态与前轮一致。进程快照包含分配器缓存与宿主缓冲，帧释放后的对象回收归因仍需独立测量。ASan/UBSan 另完成 2,048 AU × 4 个周期。
 
