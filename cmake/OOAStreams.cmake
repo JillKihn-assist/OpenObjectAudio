@@ -43,7 +43,7 @@ endif()
 if(APPLE)
     add_executable(ooa_hdmi tools/ooa_hdmi.cpp)
     target_compile_features(ooa_hdmi PRIVATE cxx_std_20)
-    target_link_libraries(ooa_hdmi PRIVATE "-framework CoreAudio")
+    target_link_libraries(ooa_hdmi PRIVATE ooa_transport "-framework CoreAudio")
     set_target_properties(ooa_hdmi PROPERTIES CXX_EXTENSIONS OFF)
 endif()
 
@@ -71,6 +71,8 @@ install(EXPORT OOATransportTargets NAMESPACE OOA:: FILE OOATransportConfig.cmake
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OOATransport" COMPONENT transport EXCLUDE_FROM_ALL)
 install(FILES LICENSE docs/TRANSPORT_API.md DESTINATION "${CMAKE_INSTALL_DATADIR}/OOATransport"
     COMPONENT transport EXCLUDE_FROM_ALL)
+install(FILES docs/formats/hdmi.md docs/formats/dts.md
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/OOATransport/formats" COMPONENT transport EXCLUDE_FROM_ALL)
 
 # Optional local tools carry the transport runtime. Installing the C SDK
 # alone remains independent of the file and decoding backends.
@@ -83,7 +85,7 @@ install(TARGETS ${ooa_stream_tools} COMPONENT stream-tools EXCLUDE_FROM_ALL)
 set(ooa_stream_docs "${CMAKE_INSTALL_DATADIR}/OOAStreams")
 install(FILES LICENSE docs/TRANSPORT_API.md DESTINATION "${ooa_stream_docs}"
     COMPONENT stream-tools EXCLUDE_FROM_ALL)
-install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/ac4.md docs/formats/mpegh.md
+install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/ac4.md docs/formats/mpegh.md docs/formats/hdmi.md
     DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
 if(TARGET ooa_container_io OR TARGET ooa_dts_decoder)
     file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json"
@@ -107,7 +109,7 @@ if(BUILD_TESTING)
     foreach(suite IN ITEMS iec61937 truehd_mat dts_hd_burst)
         ooa_stream_test(${suite} ooa_transport)
     endforeach()
-    ooa_stream_test(hdmi_formats ooa)
+    ooa_stream_test(hdmi_formats ooa_transport)
     if(TARGET ooa_dts_decoder)
         ooa_stream_test(dts_decoder ooa_dts_decoder)
         add_test(NAME ooa.dts_express COMMAND "${Python3_EXECUTABLE}" -B

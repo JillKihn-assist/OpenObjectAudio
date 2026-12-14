@@ -8,6 +8,23 @@ namespace ooa::detail {
 // IEC 61937-1 §6.3 reserves four zero subframes after the payload.
 inline constexpr std::size_t iec61937_overhead = 8 + 8; // Preamble and gap in bytes.
 
+// IEC 61937-9. MAT marker words and offsets measured on synthetic FBA
+// streams with FFmpeg 9.1 spdif. Payload offsets exclude the IEC preamble.
+namespace mat {
+inline constexpr std::uint8_t prefix[]{
+    0x07, 0x9e, 0x00, 0x03, 0x84, 0x01, 0x01, 0x01, 0x80, 0x00,
+    0x56, 0xa5, 0x3b, 0xf4, 0x81, 0x83, 0x49, 0x80, 0x77, 0xe0};
+inline constexpr std::uint8_t divider[]{
+    0xc3, 0xc1, 0x42, 0x49, 0x3b, 0xfa, 0x82, 0x83, 0x49, 0x80, 0x77, 0xe0};
+inline constexpr std::uint8_t suffix[]{
+    0xc3, 0xc2, 0xc0, 0xc4, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x97, 0x11};
+inline constexpr int period = 15360 * 4;
+inline constexpr int middle = period / 2;
+inline constexpr int first_end = middle - sizeof(divider);
+inline constexpr int second_end = period - iec61937_overhead - sizeof(suffix);
+} // namespace mat
+
 // Callers bound the payload to the repetition period less iec61937_overhead.
 inline Iec61937Burst pack_iec61937_be(std::span<const std::uint8_t> payload,
                                      std::uint32_t rate_hz, std::uint16_t channels,

@@ -4,23 +4,34 @@
 #include <CoreAudio/CoreAudio.h>
 
 #include <cmath>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <vector>
 
 namespace {
 using namespace ooa::hdmi;
+using ooa::iec::Inspection;
 
 static_assert(fourcc("lpcm") == kAudioFormatLinearPCM && fourcc("ac-3") == kAudioFormatAC3 &&
               fourcc("cac3") == kAudioFormat60958AC3 && fourcc("ec-3") == kAudioFormatEnhancedAC3);
+static_assert((kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked |
+               kAudioFormatFlagIsNonMixable) == 0x4c);
 
 struct Error {
     AudioObjectID object;
     AudioObjectPropertySelector selector;
     OSStatus status;
 };
+
+StreamFormat describe(const AudioStreamBasicDescription& f, AudioValueRange range) {
+    return {f.mFormatID, f.mFormatFlags, f.mSampleRate, range.mMinimum, range.mMaximum,
+            f.mChannelsPerFrame, f.mBitsPerChannel, f.mBytesPerFrame,
+            f.mFramesPerPacket, f.mBytesPerPacket};
+}
 
 struct Probe {
     std::vector<Error> errors;
@@ -32,12 +43,15 @@ struct Probe {
         return false;
     }
 
-    UInt32 value(AudioDeviceID device, AudioObjectPropertySelector selector) {
+    template<class T>
+    std::optional<T> value(AudioObjectID object, AudioObjectPropertySelector selector) {
         const AudioObjectPropertyAddress address{selector, kAudioObjectPropertyScopeGlobal,
                                                  kAudioObjectPropertyElementMain};
-        UInt32 result{}, size = sizeof(result);
-        const auto status = AudioObjectGetPropertyData(device, &address, 0, nullptr, &size, &result);
-        return check(device, selector, status, size == sizeof(result)) ? result : 0;
+        T result{};
+        UInt32 size = sizeof(result);
+        const auto status = AudioObjectGetPropertyData(object, &address, 0, nullptr, &size, &result);
+        if (!check(object, selector, status, size == sizeof(result))) return {};
+        return result;
     }
 
     template<class T>
@@ -54,6 +68,19 @@ struct Probe {
         if (!check(object, selector, status, used <= size && used % sizeof(T) == 0)) return {};
         data.resize(used / sizeof(T));
         return data;
+    }
+
+    std::vector<StreamFormat> available(AudioStreamID stream, AudioObjectPropertySelector selector) {
+        std::vector<StreamFormat> formats;
+        for (const auto& item : list<AudioStreamRangedDescription>(stream, selector))
+            formats.push_back(describe(item.mFormat, item.mSampleRateRange));
+        return formats;
+    }
+
+    std::optional<StreamFormat> current(AudioStreamID stream, AudioObjectPropertySelector selector) {
+        const auto f = value<AudioStreamBasicDescription>(stream, selector);
+        if (!f) return {};
+        return describe(*f, {f->mSampleRate, f->mSampleRate});
     }
 };
 
@@ -75,41 +102,108 @@ void write_rate(double rate) {
     else std::cout << "null";
 }
 
-void write_format(const AudioStreamRangedDescription& item) {
-    const auto& f = item.mFormat;
-    const auto& range = item.mSampleRateRange;
-    const auto match = classify({f.mFormatID, f.mFormatFlags, f.mSampleRate, range.mMinimum, range.mMaximum,
-                                 f.mChannelsPerFrame, f.mBitsPerChannel, f.mBytesPerFrame,
-                                 f.mFramesPerPacket, f.mBytesPerPacket});
-    std::cout << R"({"format_id":)" << f.mFormatID << R"(,"fourcc":)";
-    write_fourcc(f.mFormatID);
-    std::cout << R"(,"flags":)" << f.mFormatFlags << R"(,"sample_rate":)";
-    write_rate(f.mSampleRate);
+std::string_view label(Evidence evidence) {
+    switch (evidence) {
+    case Evidence::documented: return "documented";
+    case Evidence::experimental: return "experimental";
+    case Evidence::pcm_only: return "pcm_only";
+    case Evidence::no_match: return "no_match";
+    case Evidence::unknown: return "unknown";
+    }
+}
+
+std::string_view label(ooa::iec::Format format) {
+    using ooa::iec::Format;
+    switch (format) {
+    case Format::ac3: return "ac3";
+    case Format::eac3: return "eac3";
+    case Format::dts_core: return "dts";
+    case Format::dts_hd: return "dts-hd";
+    case Format::truehd_mat: return "truehd";
+    }
+}
+
+void write_format(const StreamFormat& f, const Inspection* input) {
+    const auto description = classify(f);
+    std::cout << R"({"format_id":)" << f.id << R"(,"fourcc":)";
+    write_fourcc(f.id);
+    std::cout << R"(,"flags":)" << f.flags << R"(,"sample_rate":)";
+    write_rate(f.rate);
     std::cout << R"(,"min_rate":)";
-    write_rate(range.mMinimum);
+    write_rate(f.min_rate);
     std::cout << R"(,"max_rate":)";
-    write_rate(range.mMaximum);
-    std::cout << R"(,"channels_per_frame":)" << f.mChannelsPerFrame
-              << R"(,"bits_per_channel":)" << f.mBitsPerChannel
-              << R"(,"bytes_per_frame":)" << f.mBytesPerFrame
-              << R"(,"frames_per_packet":)" << f.mFramesPerPacket
-              << R"(,"bytes_per_packet":)" << f.mBytesPerPacket
-              << R"(,"kind":)" << std::quoted(match.kind)
+    write_rate(f.max_rate);
+    std::cout << R"(,"channels_per_frame":)" << f.channels
+              << R"(,"bits_per_channel":)" << f.bits_per_channel
+              << R"(,"bytes_per_frame":)" << f.bytes_per_frame
+              << R"(,"frames_per_packet":)" << f.frames_per_packet
+              << R"(,"bytes_per_packet":)" << f.bytes_per_packet
+              << R"(,"kind":)" << std::quoted(description.kind)
               << R"(,"experimental_candidate":)";
-    if (match.experimental_candidate.empty()) std::cout << "null";
-    else std::cout << std::quoted(match.experimental_candidate);
+    if (description.experimental_candidate.empty()) std::cout << "null";
+    else std::cout << std::quoted(description.experimental_candidate);
+    if (input) std::cout << R"(,"match":)" << std::quoted(label(match(*input, f)));
     std::cout << '}';
 }
 
-int report() {
+void write_formats(std::span<const StreamFormat> formats, const Inspection* input) {
+    std::cout << '[';
+    for (std::size_t i = 0; i < formats.size(); ++i) {
+        if (i) std::cout << ',';
+        write_format(formats[i], input);
+    }
+    std::cout << ']';
+}
+
+void write_stream(Probe& probe, AudioStreamID stream, const Inspection* input) {
+    const auto physical = probe.available(stream, kAudioStreamPropertyAvailablePhysicalFormats);
+    std::cout << R"({"stream_id":)" << stream << R"(,"physical_formats":)";
+    write_formats(physical, input);
+    if (input) {
+        const auto io = probe.available(stream, kAudioStreamPropertyAvailableVirtualFormats);
+        const auto p = probe.current(stream, kAudioStreamPropertyPhysicalFormat);
+        const auto v = probe.current(stream, kAudioStreamPropertyVirtualFormat);
+        const auto current = p && v ? route(*input, {&*p, 1}, {&*v, 1}) : Evidence::unknown;
+        std::cout << R"(,"virtual_formats":)";
+        write_formats(io, input);
+        std::cout << R"(,"current_physical_format":)";
+        if (p) write_format(*p, input);
+        else std::cout << "null";
+        std::cout << R"(,"current_virtual_format":)";
+        if (v) write_format(*v, input);
+        else std::cout << "null";
+        std::cout << R"(,"available_route":)" << std::quoted(label(route(*input, physical, io)))
+                  << R"(,"current_route":)" << std::quoted(label(current));
+    }
+    std::cout << '}';
+}
+
+void write_input(const Inspection& input) {
+    std::cout << R"(,"input":{"format":)" << std::quoted(label(input.format))
+              << R"(,"periods":)" << input.periods << R"(,"bytes":)" << input.bytes
+              << R"(,"carrier_rate_hz":)" << input.rate_hz << R"(,"carrier_channels":)" << input.channels
+              << R"(,"min_carrier_frames":)" << input.min_frames << R"(,"max_carrier_frames":)" << input.max_frames
+              << R"(,"two_word_packet":)";
+    if (const auto view = packet_view(input)) {
+        std::cout << R"({"rate_hz":)" << view->rate_hz << R"(,"frames":)" << view->frames
+                  << R"(,"bytes":)" << view->frames * 4 << '}';
+    } else {
+        std::cout << "null";
+    }
+    std::cout << '}';
+}
+
+int report(const Inspection* input) {
     Probe probe;
     std::cout << std::setprecision(std::numeric_limits<double>::max_digits10)
-              << R"({"schema":"ooa.hdmi.v1","passthrough":"untested","devices":[)";
+              << R"({"schema":")" << (input ? "ooa.hdmi.v2" : "ooa.hdmi.v1") << '"';
+    if (input) write_input(*input);
+    std::cout << R"(,"passthrough":"untested","devices":[)";
     bool first = true;
     for (auto device : probe.list<AudioDeviceID>(kAudioObjectSystemObject, kAudioHardwarePropertyDevices)) {
-        const auto type = probe.value(device, kAudioDevicePropertyTransportType);
+        const auto type = probe.value<UInt32>(device, kAudioDevicePropertyTransportType);
         if (type != kAudioDeviceTransportTypeHDMI && type != kAudioDeviceTransportTypeDisplayPort) continue;
-        if (!probe.value(device, kAudioDevicePropertyDeviceIsAlive)) continue;
+        if (!probe.value<UInt32>(device, kAudioDevicePropertyDeviceIsAlive).value_or(0)) continue;
         const auto streams = probe.list<AudioStreamID>(device, kAudioDevicePropertyStreams,
                                                        kAudioObjectPropertyScopeOutput);
         if (streams.empty()) continue;
@@ -120,21 +214,14 @@ int report() {
                   << R"(","streams":[)";
         for (std::size_t i = 0; i < streams.size(); ++i) {
             if (i) std::cout << ',';
-            std::cout << R"({"stream_id":)" << streams[i] << R"(,"physical_formats":[)";
-            const auto formats = probe.list<AudioStreamRangedDescription>(
-                streams[i], kAudioStreamPropertyAvailablePhysicalFormats);
-            for (std::size_t j = 0; j < formats.size(); ++j) {
-                if (j) std::cout << ',';
-                write_format(formats[j]);
-            }
-            std::cout << "]}";
+            write_stream(probe, streams[i], input);
         }
         std::cout << "]}";
     }
     std::cout << R"(],"errors":[)";
     for (std::size_t i = 0; i < probe.errors.size(); ++i) {
-        const auto& error = probe.errors[i];
         if (i) std::cout << ',';
+        const auto& error = probe.errors[i];
         std::cout << R"({"object_id":)" << error.object << R"(,"selector":)";
         write_fourcc(error.selector);
         std::cout << R"(,"os_status":)" << error.status << '}';
@@ -145,9 +232,23 @@ int report() {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 1) return report();
+    if (argc == 1) return report(nullptr);
+    if (argc == 3 && std::string_view(argv[1]) == "--check") {
+        std::ifstream file(argv[2], std::ios::binary);
+        if (!file) {
+            std::cerr << "Cannot open IEC file\n";
+            return 1;
+        }
+        const auto input = ooa::iec::inspect_bursts(file);
+        if (!input.error.empty()) {
+            std::cerr << "IEC check failed after " << input.bytes << " verified bytes: " << input.error << '\n';
+            return 1;
+        }
+        return report(&input);
+    }
     const bool help = argc == 2 && std::string_view(argv[1]) == "--help";
     (help ? std::cout : std::cerr)
-        << "Usage: ooa_hdmi\nList available Core Audio HDMI and DisplayPort output formats as JSON.\n";
+        << "Usage: ooa_hdmi [--check INPUT.iec]\n"
+           "List HDMI and DisplayPort formats or compare an OOA IEC 61937 file against them.\n";
     return help ? 0 : 2;
 }

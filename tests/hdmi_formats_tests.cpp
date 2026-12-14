@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/platform/hdmi_formats.hpp"
 
+#include "fixtures/dts_audio.hpp"
+#include "fixtures/ffmpeg/mono_frame.hpp"
+
+#include <array>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -16,9 +21,9 @@ void check(bool ok, const char* expression, int line) {
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
 // Core Audio physical descriptors from https://github.com/mpv-player/mpv/issues/18783.
-constexpr PhysicalFormat ac3{0x63616333, 0x4c, 48000, 48000, 48000, 2, 16, 4, 1536, 6144};
-constexpr PhysicalFormat eac3{0x63632b33, 0x4c, 192000, 192000, 192000, 2, 16, 4, 6144, 24576};
-constexpr PhysicalFormat mat{0x6d74632b, 0x4c, 768000, 768000, 768000, 2, 16, 4, 15360, 61440};
+constexpr StreamFormat ac3{0x63616333, 0x4c, 48000, 48000, 48000, 2, 16, 4, 1536, 6144};
+constexpr StreamFormat eac3{0x63632b33, 0x4c, 192000, 192000, 192000, 2, 16, 4, 6144, 24576};
+constexpr StreamFormat mat{0x6d74632b, 0x4c, 768000, 768000, 768000, 2, 16, 4, 15360, 61440};
 
 void format_identity() {
     CHECK(classify(ac3).kind == "ac3_iec60958");
@@ -51,14 +56,14 @@ void format_identity() {
 }
 
 void descriptor_mismatches() {
-    for (auto field : {&PhysicalFormat::flags, &PhysicalFormat::channels, &PhysicalFormat::bits_per_channel,
-                       &PhysicalFormat::bytes_per_frame, &PhysicalFormat::frames_per_packet,
-                       &PhysicalFormat::bytes_per_packet}) {
+    for (auto field : {&StreamFormat::flags, &StreamFormat::channels, &StreamFormat::bits_per_channel,
+                       &StreamFormat::bytes_per_frame, &StreamFormat::frames_per_packet,
+                       &StreamFormat::bytes_per_packet}) {
         auto format = eac3;
         ++(format.*field);
         CHECK(classify(format).experimental_candidate.empty());
     }
-    const PhysicalFormat same_throughput{mat.id, mat.flags, 192000, 192000, 192000, 8, 16, 16, 3840, 61440};
+    const StreamFormat same_throughput{mat.id, mat.flags, 192000, 192000, 192000, 8, 16, 16, 3840, 61440};
     CHECK(classify(same_throughput).experimental_candidate.empty());
 }
 
@@ -81,12 +86,183 @@ void rate_selection() {
     format.max_rate = std::numeric_limits<double>::infinity();
     CHECK(classify(format).experimental_candidate.empty());
 }
+using Data = std::vector<std::uint8_t>;
+using ooa::iec::Format;
+
+ooa::iec::Inspection inspect(const Data& file) {
+    std::istringstream input(std::string(file.begin(), file.end()));
+    return ooa::iec::inspect_bursts(input);
+}
+
+Data pack(const ooa::Iec61937Result& packed) {
+    CHECK(packed.error.empty());
+    return packed.burst.bytes;
+}
+
+Data joined(Data first, const Data& second) {
+    first.insert(first.end(), second.begin(), second.end());
+    return first;
+}
+
+void corrupt(const Data& file, std::initializer_list<std::size_t> offsets) {
+    auto copy = file;
+    for (const auto offset : offsets) {
+        copy.at(offset) ^= 1;
+        CHECK(!inspect(copy).error.empty());
+        copy.at(offset) ^= 1;
+    }
+    copy.pop_back();
+    CHECK(!inspect(copy).error.empty());
+}
+
+void ac3_inspection() {
+    auto frame = eac3_fixture::ac3_mono();
+    const auto first = pack(ooa::pack_iec61937_ac3(frame));
+    frame[5] |= 5; // Vary bsmod in the second period.
+    const auto second = pack(ooa::pack_iec61937_ac3(frame));
+    const auto file = joined(first, second);
+    const auto result = inspect(file);
+    CHECK(result.error.empty() && result.format == Format::ac3 && result.periods == 2);
+    CHECK(result.rate_hz == 48000 && result.channels == 2 && result.bytes == file.size());
+    CHECK(result.min_frames == 1536 && result.max_frames == 1536);
+    CHECK(match(result, ac3) == Evidence::documented);
+    CHECK(match(result, mat) == Evidence::no_match);
+    CHECK(route(result, std::array{eac3, ac3}, std::array{ac3}) == Evidence::documented);
+    CHECK(route(result, std::array{ac3}, {}) == Evidence::unknown);
+
+    auto low = ac3;
+    low.rate = low.min_rate = low.max_rate = 44100;
+    frame[4] = 0x40; // 32 kb/s, 44.1 kHz, 69 words.
+    frame.resize(138);
+    const auto next = pack(ooa::pack_iec61937_ac3(frame));
+    CHECK(match(inspect(next), low) == Evidence::documented);
+    CHECK(match(result, low) == Evidence::no_match);
+    const auto changed = inspect(joined(file, next));
+    CHECK(!changed.error.empty() && changed.bytes == file.size());
+
+    CHECK(!inspect({}).error.empty());
+    CHECK(!inspect(joined(file, {0x72, 0xf8})).error.empty());
+    corrupt(file, {0, 3, 4, 5, 6, 7, 8, 500, 6144 + 4, 6144 + 5, 6144 + 6, 6144 + 9, file.size() - 1});
+}
+
+void eac3_inspection() {
+    const auto plain = pack(ooa::pack_iec61937_ac3(eac3_fixture::mono_frame(6, false, false).bytes));
+    const auto joc = pack(ooa::pack_iec61937_ac3(eac3_fixture::mono_with_joc_oamd()));
+    const auto result = inspect(joined(plain, joc));
+    CHECK(result.error.empty() && result.format == Format::eac3 && result.periods == 2);
+    CHECK(result.rate_hz == 192000 && result.channels == 2 && result.bytes == 49152);
+    CHECK(match(result, eac3) == Evidence::experimental);
+    CHECK(match(result, ac3) == Evidence::no_match);
+
+    auto pcm = eac3, raw = eac3, other = eac3;
+    pcm.id = fourcc("lpcm");
+    raw.id = fourcc("ec-3");
+    other.id = fourcc("cec3");
+    CHECK(route(result, std::array{eac3}, std::array{other}) == Evidence::no_match);
+    CHECK(route(result, std::array{eac3, other}, std::array{other}) == Evidence::experimental);
+    CHECK(route(result, std::array{eac3}, std::array{pcm}) == Evidence::no_match);
+    CHECK(route(result, std::array{pcm}, std::array{pcm}) == Evidence::pcm_only);
+    CHECK(route(result, std::array{raw}, std::array{raw}) == Evidence::no_match);
+    auto range = other;
+    range.rate = 0;
+    range.min_rate = 32000;
+    CHECK(route(result, std::array{range}, std::array{other}) == Evidence::experimental);
+    range.max_rate = 176400;
+    CHECK(route(result, std::array{range}, std::array{other}) == Evidence::no_match);
+
+    auto short_frame = eac3_fixture::mono_frame(3, false, false).bytes;
+    eac3_fixture::write(short_frame, 53, 1, 1);
+    const auto pair = pack(ooa::pack_iec61937_ac3(joined(short_frame, short_frame)));
+    CHECK(inspect(pair).error.empty());
+    CHECK(!inspect(joined(pair, joc)).error.empty());
+    CHECK(!inspect(joined(joc, pack(ooa::pack_iec61937_ac3(eac3_fixture::ac3_mono())))).error.empty());
+    corrupt(joc, {4, 6, 7, 8, 9, 10, 24575});
+}
+
+void dts_inspection() {
+    auto core = dts_fixture::core(193);
+    const auto odd = pack(ooa::pack_iec61937_dts_core(core));
+    core[5] = 31 << 2;
+    const auto longer = pack(ooa::pack_iec61937_dts_core(core));
+    const auto result = inspect(joined(odd, longer));
+    CHECK(result.error.empty() && result.format == Format::dts_core && result.periods == 2);
+    CHECK(result.min_frames == 512 && result.max_frames == 1024);
+    CHECK(route(result, std::array{ac3}, std::array{ac3}) == Evidence::unknown);
+    corrupt(odd, {4, 6, 8, 200, odd.size() - 1});
+
+    const auto unit = joined(dts_fixture::core(1024), dts_fixture::exss(2, 16, true));
+    const auto file = pack(ooa::pack_iec61937_dts_hd(unit));
+    const auto hd = inspect(file);
+    CHECK(hd.error.empty() && hd.format == Format::dts_hd && hd.rate_hz == 192000 && hd.channels == 8);
+    CHECK(!packet_view(hd));
+    CHECK(route(hd, std::array{mat}, std::array{mat}) == Evidence::unknown);
+    corrupt(file, {4, 5, 6, 8, 17, 18, 19, 20, file.size() - 1});
+}
+
+void mat_inspection() {
+    // Synthetic two-channel major from truehd_probe.py. input_timing = -40.
+    Data major{
+        0x80,0x1b,0xff,0xd8,0xf8,0x72,0x6f,0xba,0x00,0x07,0x80,0x0f,0xb7,0x52,0x00,0x00,
+        0x00,0x00,0x8c,0x7f,0x10,0x14,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x4c,0xa0,
+        0x20,0x0a,0xf1,0xea,0x00,0x00,0x01,0x10,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x00,0x02,0xd2,0x80,0xf3,0xd8};
+    ooa::TruehdMatPacker packer;
+    Data file;
+    const auto append = [&](const ooa::TruehdMatResult& result) {
+        CHECK(result.error.empty());
+        for (const auto& burst : result.bursts)
+            file.insert(file.end(), burst.bytes.begin(), burst.bytes.end());
+    };
+    const auto minor = [&](unsigned timing) {
+        // 820 bytes with a single unprotected substream.
+        Data au{0x01,0x9a,std::uint8_t(timing >> 8),std::uint8_t(timing),0x41,0x97};
+        unsigned parity = 15;
+        for (auto c : au) parity ^= c ^ (c >> 4);
+        au[0] |= std::uint8_t(parity << 4);
+        au.resize(820, 0xa1);
+        append(packer.push(au));
+    };
+    append(packer.push(major));
+    minor(437);  // Intersects the middle marker.
+    minor(1879); // Closes two periods and continues into a third.
+    append(packer.finish());
+    const auto result = inspect(file);
+    CHECK(result.error.empty() && result.format == Format::truehd_mat && result.periods == 3);
+    CHECK(result.rate_hz == 192000 && result.channels == 8 && result.min_frames == 3840);
+    const auto view = packet_view(result);
+    CHECK(view && view->frames * 4 == 61440 && view->rate_hz == 768000);
+    CHECK(view->frames * result.rate_hz == result.min_frames * view->rate_hz);
+    CHECK(route(result, std::array{mat}, std::array{mat}) == Evidence::experimental);
+    corrupt(file, {5, 6, 8, 28, 33, 30716, 61416, 61440 + 6, 61440 + 30716, file.size() - 1});
+    file.resize(2 * 61440);
+    CHECK(!inspect(file).error.empty()); // Whole period, incomplete last AU.
+    file.clear();
+    packer.reset();
+    major[8] = 0x80; major[30] = 0xc9; major[31] = 0x9f;
+    append(packer.push(major));
+    append(packer.finish());
+    const auto low = inspect(file);
+    CHECK(low.error.empty() && low.rate_hz == 176400);
+    CHECK(match(low, mat) == Evidence::no_match);
+    auto alternate = mat;
+    alternate.rate = alternate.min_rate = alternate.max_rate = 705600;
+    CHECK(match(low, alternate) == Evidence::no_match);
+    // A range containing both rates cannot extend the observed MAT profile.
+    alternate.rate = 0;
+    alternate.max_rate = 768000;
+    CHECK(match(result, alternate) == Evidence::experimental);
+    CHECK(match(low, alternate) == Evidence::no_match);
+}
 } // namespace
 
 int main() try {
     format_identity();
     descriptor_mismatches();
     rate_selection();
+    ac3_inspection();
+    eac3_inspection();
+    dts_inspection();
+    mat_inspection();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

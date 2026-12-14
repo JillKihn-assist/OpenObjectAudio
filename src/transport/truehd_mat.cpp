@@ -6,21 +6,7 @@
 
 namespace ooa {
 namespace {
-// IEC 61937-9, 15360 two-word carrier frames per MAT burst. The 16-bit
-// words and positions below were measured with synthetic FBA streams and
-// the FFmpeg 9.1 spdif muxer, relative to the start of the MAT payload.
-constexpr std::uint8_t prefix[]{
-    0x07, 0x9e, 0x00, 0x03, 0x84, 0x01, 0x01, 0x01, 0x80, 0x00,
-    0x56, 0xa5, 0x3b, 0xf4, 0x81, 0x83, 0x49, 0x80, 0x77, 0xe0};
-constexpr std::uint8_t divider[]{
-    0xc3, 0xc1, 0x42, 0x49, 0x3b, 0xfa, 0x82, 0x83, 0x49, 0x80, 0x77, 0xe0};
-constexpr std::uint8_t suffix[]{
-    0xc3, 0xc2, 0xc0, 0xc4, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x97, 0x11};
-constexpr int period = 15360 * 4;
-constexpr int middle = period / 2;
-constexpr int first_end = middle - sizeof(divider);
-constexpr int second_end = period - detail::iec61937_overhead - sizeof(suffix);
+using namespace detail::mat;
 constexpr int au_bytes = period / 24;
 constexpr auto carrier_channels = 8;
 constexpr auto carrier_frames = period / (2 * carrier_channels);
