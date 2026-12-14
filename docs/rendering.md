@@ -82,6 +82,8 @@ HOA 元素按 BS.2127（Python EAR 的 HOA 解码器设计）解码：球面上�
 
 ### 双耳输出
 
+原生 OAMD 路径先以 7.1.4 生成 12 路信号，再按角色送入下述虚拟扬声器的对应输入。床、动态对象和 ISF 的增益由原生算法确定，双耳阶段复用滤波、姿态和排空逻辑。原生解码时间与基础 PCM 时间各自独立，双耳输入以重构帧的起点和有效区间为准。见[宿主接口](HOST_API.md#原生双耳输出)。
+
 内部的 `SceneBinauralRenderer`（`src/renderers/scene_binaural.hpp`，C 接口为场景 profile 的 `OOA_BINAURAL` 布局）把任意场景帧渲染为左、右耳两路 PCM：场景先由 `EarRenderer` 渲染到一组虚拟扬声器，再由固定的 liboar 双耳渲染器（OBR）编码为三阶 Ambisonics 并与双耳滤波器卷积。上文对 ADM 尺寸、发散、区域排除、屏幕、diffuse 以及 HOA 与 IAMF 增益的处理因此全部适用，与扬声器目标相同。IAMF 帧仍可经 [OAR 渲染器](formats/iamf-oar.md#oar-渲染器)直接得到双耳输出。
 
 - 虚拟扬声器：OBR 9.1.6 布局的 15 个方向，即中层 0°、±30°、±60°、±90°、±135° 与仰角 45° 的上层 ±45°、±90°、±135°。位于这些方向的声源与 OBR 直接渲染同方向对象的结果相同，其间的声源是相邻虚拟扬声器之间的幻像。
@@ -207,4 +209,4 @@ libear 的构建依赖包含 Boost、Eigen、xsimd 与 KISS FFT。[固定构建�
 | IAMF OAR（liboar） | 每帧的元数据与增益分段、liboar 内部缓冲 | 仅创建时一次 `call_once` | 同上 | 工作线程 |
 | C 接口 `renderer_process` | 上述 C++ 渲染的输出，再复制到宿主缓冲 | 无 | 无 | 工作线程 |
 
-`OOA_CAP_REALTIME` 保持 false。通用场景与双耳路径的拆分以后在实际消费者出现时进行；OAMD 原生路径的实时声明在目标机器测量后连同 C 接口一起发布。
+`OOA_CAP_REALTIME` 保持 false。C ABI 1.6 的 `OOA_CAP_OAMD_PREPARE` 允许工作线程准备原生扬声器计划。只有 `render_plan_execute` 可在回调中执行。它使用上述矩阵核，交错输出另有一次向宿主缓冲的逐样本拷贝。

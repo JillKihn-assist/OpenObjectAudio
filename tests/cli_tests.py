@@ -179,10 +179,10 @@ def matroska_tracks(tracks, blocks):
     return header + ebml("18538067", info + ebml("1654ae6b", track_table) + ebml("1f43b675", cluster))
 
 
-def compressed_wave(fmt, samples, payload):
+def wave_with_fact(fmt, samples, payload, extra=b""):
     chunks = b"fmt " + struct.pack("<I", len(fmt)) + fmt
     chunks += b"fact" + struct.pack("<II", 4, samples)
-    chunks += b"data" + struct.pack("<I", len(payload)) + payload
+    chunks += b"data" + struct.pack("<I", len(payload)) + payload + extra
     return b"RIFF" + struct.pack("<I", len(chunks) + 4) + b"WAVE" + chunks
 
 
@@ -410,11 +410,14 @@ class FileConsumerTests(unittest.TestCase):
             offset = frame[key] if key == "source_byte" else frame[key]["source_byte_offset"]
             self.assertEqual(offset, len(cores[0]))
 
-        for command, args, channels in (("decode", ("--scene",), 2), ("render", ("--target", "5.1"), 6)):
-            with self.subTest(command=command):
+        commands = [("decode", ("--scene",), 2), ("render", ("--target", "5.1"), 6)]
+        if caps["features"]["oamd_binaural"]:
+            commands.append(("render", ("--target", "binaural"), 2))
+        for command, args, channels in commands:
+            with self.subTest(command=command, target=args[-1]):
                 outputs = []
                 for path in (main, alternate):
-                    wav = self.work / f"{command}-{path.stem}.wav"
+                    wav = self.work / f"{command}-{args[-1]}-{path.stem}.wav"
                     self.run_cli(command, path, "--programme", 1, *args, "-o", wav)
                     self.assert_wave(wav, channels, 2688)
                     rows = self.rows(wav)
@@ -426,7 +429,7 @@ class FileConsumerTests(unittest.TestCase):
                         self.assertEqual([r["render"]["native_profile"] for r in frames], [1, 1])
                     pcm = wav_payload(wav)
                     samples = memoryview(pcm).cast("f")
-                    # The room source places its two objects at the surround pair.
+                    # Both reconstructed rows reach the surround pair in 5.1.
                     for ch in (0, 1) if channels == 2 else (4, 5):
                         self.assertGreater(max(map(abs, samples[ch::channels])), 0.01)
                     outputs.append(pcm)
@@ -539,7 +542,7 @@ class FileConsumerTests(unittest.TestCase):
         core = (self.work / "ac3.ac3").read_bytes()
         fmt = struct.pack("<HHIIHHH", 0x2000, 1, 48000, 4000, 3840, 16, 0)
         wrapped = self.work / "core.wav"
-        wrapped.write_bytes(compressed_wave(fmt, 6144, core))
+        wrapped.write_bytes(wave_with_fact(fmt, 6144, core))
         self.assert_catalogue(self.catalogue(wrapped), 0, [("ac3_core", 0)], time_groups=1, syncframes=1)
 
     def test_programme_catalogue_rejects_incomplete_or_inconsistent_units(self):
@@ -694,9 +697,12 @@ class FileConsumerTests(unittest.TestCase):
         self.assertEqual([r["codec_supported"] for r in self.catalog(path)], [True, True])
         reference = self.work / "scene-reference.mka"
         reference.write_bytes(matroska(scene_blocks))
-        for command, args in (("decode", ("--scene",)), ("render", ("--target", "5.1"))):
-            wav = self.work / f"{command}.wav"
-            ref = self.work / f"{command}-reference.wav"
+        commands = [("decode", ("--scene",)), ("render", ("--target", "5.1"))]
+        if caps["features"]["oamd_binaural"]:
+            commands.append(("render", ("--target", "binaural")))
+        for command, args in commands:
+            wav = self.work / f"{command}-{args[-1]}.wav"
+            ref = self.work / f"{command}-{args[-1]}-reference.wav"
             self.run_cli(command, reference, *args, "-o", ref)
             self.run_cli(command, path, "--stream", "1", *args, "-o", wav)
             pcm = wav_payload(wav)
@@ -786,6 +792,127 @@ class FileConsumerTests(unittest.TestCase):
         for args in (("--native-profile", "unknown"), ("--base", "--native-profile", "ooa-room-v1")):
             self.run_cli("render", source, "--target", "5.1", *args, "-o", refused, ok=False)
             self.assertFalse(refused.exists())
+
+    def test_joc_binaural_filters_and_configuration_boundaries(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        features = caps["features"]
+        self.assertEqual(features["oamd_prepare"], caps["abi_minor"] >= 6 and features["oamd_render"])
+        self.assertEqual(features["oamd_binaural"], caps["abi_minor"] >= 6 and features["oamd_render"]
+                         and features["scene_binaural"])
+        room = Path(__file__).with_name("c_api_room.ec3")
+        out = self.work / "ears.wav"
+        args = ("--target", "binaural", "-o", out)
+        self.assertEqual(self.run_cli("render", room, *args, "--base", ok=False).returncode, 2)
+        self.assertEqual(self.run_cli("render", self.raw, *args, ok=False).returncode, 1)
+        if not (features["oamd_binaural"] and features["joc"]):
+            self.assertEqual(self.run_cli("render", room, *args, ok=False).returncode, 1)
+            self.assertFalse(out.exists() or out.with_suffix(".wav.jsonl").exists())
+            return
+        self.assertEqual(self.run_cli("render", room, *args, "--binaural-filters", "missing", ok=False).returncode, 2)
+        # Change fscod to 44.1 kHz. The same JOC stream remains renderable on loudspeakers.
+        other_rate = bytearray(room.read_bytes())
+        put_bits(other_rate, 32, 2, 1)
+        other_rate[-2:] = eac3_crc(other_rate).to_bytes(2, "big")
+        self.raw.write_bytes(other_rate)
+        speakers = self.work / "speakers.wav"
+        self.run_cli("render", self.raw, "--target", "7.1.4", "-o", speakers)
+        self.assertEqual([r["rate"] for r in self.rows(speakers) if r["type"] == "segment"], [44100])
+        self.assertEqual(self.run_cli("render", self.raw, *args, ok=False).returncode, 1)
+        self.assertFalse(out.exists() or out.with_suffix(".wav.jsonl").exists())
+
+        # Repeating the JOC sequence count starts a new configuration. Each
+        # segment has its own renderer delay, decoder tail and WAVE sample clock.
+        self.raw.write_bytes(room.read_bytes() * 2)
+        for name, length in (("oar-ambient", 8192), ("oar-direct", 256)):
+            filters = () if name == "oar-ambient" else ("--binaural-filters", name)
+            self.run_cli("render", self.raw, *args, "--native-profile", "ooa-room-v1", *filters, "--overwrite")
+            rows = self.rows(out)
+            segments = [r for r in rows if r["type"] == "segment"]
+            tails = [r for r in rows if r["type"] == "tail"]
+            self.assertEqual((len(segments), len(tails), rows[-1]["exported_samples"]), (2, 2, 5376))
+            self.assertEqual([r["render"]["native_profile"] for r in rows if r["type"] == "frame"], [2] * 4)
+            for index, (segment, tail) in enumerate(zip(segments, tails)):
+                path = self.work / segment["file"]
+                self.assertEqual(self.assert_wave(path, 2, 2688), 0)
+                self.assertEqual((segment["target"], segment["wave_mask"], segment["binaural_filters"]),
+                                 ("binaural", 0, name))
+                self.assertEqual([(s["name"], s["role"]) for s in segment["speakers"]],
+                                 [("left_ear", None), ("right_ear", None)])
+                self.assertEqual((segment["render_profile"], segment["virtual_layout"]), ("oamd", "7.1.4"))
+                self.assertEqual((segment["delay_samples"], segment["delay_compensated"]), (255, True))
+                self.assertEqual((tail["start_sample"], tail["samples"], tail["delay_samples"]),
+                                 (2111 + index * 1536, length - 1 + 255, 255))
+                self.assertEqual(tail["written"], [{"source_sample": tail["start_sample"] - 255,
+                                                     "output_sample": 2688 - 255, "samples": 255}])
+                left, right = wave_planes(path)
+                self.assertTrue(any(left) and any(right) and left != right)
+            if name == "oar-ambient":
+                ambient = wav_payload(out)
+            else:
+                self.assertNotEqual(wav_payload(out), ambient)
+
+    def test_joc_binaural_alignment_and_container_edits(self):
+        features = json.loads(self.run_cli("capabilities").stdout)["features"]
+        if not (features["oamd_binaural"] and features["joc"]):
+            self.skipTest("native JOC binaural rendering unavailable")
+        room = Path(__file__).with_name("c_api_room.ec3")
+        frame, = (r for r in self.inspect(room) if r["type"] == "frame")
+        # Advance the 10-bit JOC sequence count for continuous decoding.
+        data = bytearray(room.read_bytes())
+        put_bits(data, frame["inspect_joc_source"]["source_bit_offset"] + 20, 10, 1)
+        data[-2:] = eac3_crc(data).to_bytes(2, "big")
+        units = [room.read_bytes(), bytes(data)]
+        self.raw.write_bytes(b"".join(units))
+        out = self.work / "raw.wav"
+        self.run_cli("render", self.raw, "--target", "binaural", "-o", out)
+        self.assert_wave(out, 2, 4224)
+        raw = wav_payload(out)
+        frames = [r for r in self.rows(out) if r["type"] == "frame"]
+        self.assertEqual([f["start_sample"] for f in frames], [-577, 959, 2495])
+        for f in frames:
+            self.assertEqual((f["render"]["start_sample"], f["render"]["codec_valid"], f["render"]["delay_samples"]),
+                             (f["start_sample"], f["codec_valid"], 255))
+
+        if features["adm_read"] and features["scene_binaural"]:
+            # Independent file path: the 7.1.4 render, silenced outside
+            # codec validity, becomes the ADM common 4+7+0 bed.
+            # ADM writes its entire delayed response. Align that response once.
+            bed = self.work / "bed.wav"
+            self.run_cli("render", self.raw, "--target", "7.1.4", "-o", bed)
+            self.assert_wave(bed, 12, 4224)
+            pcm = bytes(48 * 577) + wav_payload(bed)[48 * 577:48 * (577 + 3072)] + bytes(48 * 575)
+            fmt = struct.pack("<HHIIHH", 3, 12, 48000, 48000 * 48, 48, 32)
+            channel_ids = (1, 2, 3, 4, 10, 11, 28, 29, 34, 35, 30, 31)
+            chna = chna_chunk([(i, f"ATU_{i:08x}", f"AC_000100{c:02x}", "AP_00010017")
+                               for i, c in enumerate(channel_ids, 1)])
+            tagged, reference = self.work / "adm.wav", self.work / "reference.wav"
+            tagged.write_bytes(wave_with_fact(fmt, 4224, pcm, chna))
+            self.run_cli("render", tagged, "--target", "binaural", "-o", reference)
+            for actual, delayed in zip(wave_planes(out), wave_planes(reference)):
+                self.assertGreater(max(map(abs, actual[-255:])), 1e-6)
+                self.assertLess(max(abs(a - b) for a, b in zip(actual, delayed[255:])), 1e-6)
+
+        # MOV edits use a 90 kHz time base. The two Matroska cuts land inside
+        # portions of the preceding frame that the next render call delivers.
+        for name, payload, keep in (
+                ("edit.m4a", mp4_tracks([(units, 192, 2760, 90000)]), [(192, 2952)]),
+                ("gap.mka", matroska([(0, units[0], 16_000_000), (32, units[1], -15_000_000)]),
+                 [(0, 768), (2256, 3072)])):
+            with self.subTest(name=name):
+                container = self.work / name
+                container.write_bytes(payload)
+                output = container.with_suffix(".wav")
+                self.run_cli("render", container, "--target", "binaural", "-o", output)
+                expected = b"".join(raw[(a + 577) * 8:(b + 577) * 8] for a, b in keep)
+                self.assertEqual(wav_payload(output), expected)
+                rows = self.rows(output)
+                self.assertEqual(rows[-1]["exported_samples"], len(expected) // 8)
+                offsets = []
+                for r in rows:
+                    for s in r.get("written", []):
+                        self.assertEqual(s["output_sample"], len(offsets))
+                        offsets.extend(range(s["source_sample"], s["source_sample"] + s["samples"]))
+                self.assertEqual(offsets, [n for a, b in keep for n in range(a, b)])
 
     def test_render_7_1_4_keeps_side_rear_and_height_pairs_apart(self):
         names = ["front_left", "front_right", "centre", "lfe", "side_left", "side_right", "rear_left",
@@ -1337,7 +1464,7 @@ class FileConsumerTests(unittest.TestCase):
         payload = src.read_bytes()
         fmt = struct.pack("<HHIIHHH", 0x2000, 1, 48000, 4000, 3840, 16, 0)
         wrapped = self.work / "multi.wav"
-        wrapped.write_bytes(compressed_wave(fmt, 6144, payload))
+        wrapped.write_bytes(wave_with_fact(fmt, 6144, payload))
         a, b = self.work / "a.wav", self.work / "b.wav"
         for path, out in ((src, a), (wrapped, b)):
             self.run_cli("decode", path, "--base", "-o", out)
@@ -1360,7 +1487,7 @@ class FileConsumerTests(unittest.TestCase):
         fmt = struct.pack("<HHIIHHHHI", 0xfffe, 1, 48000, 39375, 2, 16, 22, 16, 4)
         fmt += bytes.fromhex("af87fba7022dfb42a4d405cd93843bdd")
         path = self.work / "fragments.wav"
-        path.write_bytes(compressed_wave(fmt, 9216, payload))
+        path.write_bytes(wave_with_fact(fmt, 9216, payload))
         a, b = self.work / "a.wav", self.work / "b.wav"
         for inp, out in ((self.raw, a), (path, b)):
             self.run_cli("decode", inp, "--base", "-o", out)
@@ -1957,7 +2084,6 @@ class IamfFileTests(unittest.TestCase):
         eac3 = self.work / "two.ec3"
         subprocess.run([fixture, "complete", eac3], check=True)
         self.run_cli("render", eac3, "--presentation", 1, "--target", "5.1", "-o", output, code=2)
-        self.run_cli("render", eac3, "--target", "binaural", "-o", output, code=2)
 
 
 def pcm_wave(channels, frames, chunks=b"", form=b"RIFF"):

@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "lifetime_support.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <iterator>
+#include <limits>
+#include <new>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+// The C boundary is linked statically. Count only the call on the consumer
+// thread, including the first execution and unsuccessful calls.
+thread_local bool counting{}, fail_next{};
+thread_local std::size_t allocations{}, releases{};
+}
+
+void* operator new(std::size_t size) {
+    if (counting) ++allocations;
+    if (std::exchange(fail_next, false)) throw std::bad_alloc();
+    if (auto* p = std::malloc(size ? size : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept {
+    if (counting && p) ++releases;
+    std::free(p);
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete[](void* p) noexcept { ::operator delete(p); }
+void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
+void operator delete[](void* p, std::size_t) noexcept { ::operator delete(p); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+void* operator new[](std::size_t size, const std::nothrow_t& tag) noexcept { return ::operator new(size, tag); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
+
+namespace {
+using lifetime::view;
+ooa_api_v1 api{};
+constexpr uint64_t epoch = (uint64_t{1} << 32) + 7;
+constexpr uint32_t au_samples = 1536, decoder_tail = 1152;
+constexpr int64_t first_sample = -577;
+constexpr float untouched = 43.f;
+
+bool supports(uint32_t feature) {
+    auto query = view<ooa_capability_query>();
+    query.feature = feature;
+    auto info = view<ooa_capability_info>();
+    CHECK(api.query_capability(&query, &info) == OOA_OK);
+    return info.supported;
+}
+
+using Frames = std::array<ooa_frame*, 2>;
+
+Frames decode(const char* path) {
+    std::ifstream file(path, std::ios::binary);
+    const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(file), {}};
+    CHECK(!bytes.empty());
+    auto config = view<ooa_decoder_config>();
+    config.intent = OOA_COMPLETE_SCENE;
+    config.epoch = epoch;
+    ooa_decoder* decoder{};
+    CHECK(api.decoder_create(&config, &decoder) == OOA_OK);
+    auto input = view<ooa_input>();
+    input.epoch = epoch;
+    input.bytes = bytes.data();
+    input.byte_count = bytes.size();
+    uint64_t consumed{};
+    CHECK(api.decoder_push(decoder, &input, &consumed) == OOA_OK && consumed == bytes.size());
+    CHECK(api.decoder_finish(decoder) == OOA_OK);
+    ooa_frame* empty{};
+    CHECK(api.decoder_receive(decoder, &empty) == OOA_CONFIG_CHANGED && !empty);
+    auto pending = view<ooa_stream_config>();
+    CHECK(api.decoder_pending_config(decoder, &pending) == OOA_OK);
+    CHECK(api.decoder_accept_config(decoder, pending.config_id, epoch) == OOA_OK);
+    Frames frames{};
+    for (auto& frame : frames) CHECK(api.decoder_receive(decoder, &frame) == OOA_OK && frame);
+    CHECK(api.decoder_receive(decoder, &empty) == OOA_END && !empty);
+    api.decoder_destroy(decoder);
+    return frames;
+}
+
+void check_result(const ooa_render_result& result, const ooa_frame_info& info, uint32_t committed,
+                  uint32_t delay = 0) {
+    CHECK(result.required_frames == info.sample_count && result.output_frames == committed &&
+          result.committed_frames == committed);
+    CHECK(result.start_sample == info.start_sample && result.epoch == epoch && result.filter_tail == info.filter_tail);
+    CHECK(result.codec_valid.begin_known && result.codec_valid.end_known &&
+          result.codec_valid.begin == info.codec_valid.begin && result.codec_valid.end == info.codec_valid.end);
+    CHECK(result.native_profile_known && result.native_profile == OOA_NATIVE_RENDER_OOA_ROOM_V1 &&
+          result.delay_samples == delay);
+}
+
+struct Block {
+    ooa_render_plan* plan{};
+    ooa_frame_info info = view<ooa_frame_info>();
+    uint32_t channels{};
+    std::vector<float> reference, pcm;
+
+    void prepare(ooa_renderer* serial, ooa_renderer* ahead, const ooa_frame* frame, bool tail) {
+        CHECK(api.frame_info(frame, &info) == OOA_OK && info.scene_bound && info.signals_reconstructed);
+        CHECK(info.epoch == epoch && info.filter_tail == tail &&
+              info.start_sample == first_sample + (tail ? au_samples : 0));
+        CHECK(info.sample_count == (tail ? decoder_tail : au_samples));
+        pcm.resize((channels + 1) * info.sample_count);
+        reference.resize(channels * info.sample_count, std::numeric_limits<float>::quiet_NaN());
+        float* planes[16];
+        for (uint32_t c = 0; c < channels; ++c) planes[c] = reference.data() + c * info.sample_count;
+        ooa_audio_buffer buffer{sizeof(buffer), channels, info.sample_count, planes, nullptr};
+        auto result = view<ooa_render_result>();
+        CHECK(api.renderer_process(serial, frame, &buffer, &result) == OOA_OK);
+        check_result(result, info, info.sample_count);
+        CHECK(std::ranges::all_of(reference, [](float x) { return std::isfinite(x); }));
+        CHECK(std::ranges::any_of(reference, [](float x) { return std::abs(x) > 1e-6f; }));
+        CHECK(api.render_plan_create(&plan) == OOA_OK && plan);
+        CHECK(api.renderer_prepare(ahead, frame, plan, &result) == OOA_OK);
+        check_result(result, info, 0);
+    }
+
+    void execute(bool interleaved) {
+        const auto n = info.sample_count;
+        const uint32_t stride = interleaved ? channels + 1 : 1;
+        std::ranges::fill(pcm, untouched);
+        float* planes[16];
+        uint32_t strides[16];
+        for (uint32_t c = 0; c < channels; ++c) {
+            planes[c] = pcm.data() + (interleaved ? c : c * n);
+            strides[c] = stride;
+        }
+        ooa_audio_buffer buffer{sizeof(buffer), channels, n - 1, planes, interleaved ? strides : nullptr};
+        auto result = view<ooa_render_result>();
+        const auto run = [&] {
+            counting = true;
+            const auto status = api.render_plan_execute(plan, &buffer, &result);
+            counting = false;
+            CHECK(!allocations && !releases);
+            return status;
+        };
+        CHECK(run() == OOA_BUFFER_TOO_SMALL && result.required_frames == n &&
+              !result.committed_frames && !result.output_frames);
+        buffer.frame_capacity = n;
+        if (interleaved) {
+            strides[channels - 1] = 0;
+            CHECK(run() == OOA_INVALID_ARGUMENT);
+            strides[channels - 1] = stride;
+        }
+        CHECK(std::ranges::all_of(pcm, [](float x) { return x == untouched; }));
+        CHECK(run() == OOA_OK);
+        check_result(result, info, n);
+        for (uint32_t i = 0; i < n; ++i) {
+            for (uint32_t c = 0; c < channels; ++c)
+                CHECK(std::bit_cast<uint32_t>(planes[c][stride * i]) == std::bit_cast<uint32_t>(reference[c * n + i]));
+            CHECK(pcm[interleaved ? i * stride + channels : channels * n + i] == untouched);
+        }
+    }
+};
+
+void invalidation(ooa_renderer* renderer, ooa_render_plan* plan, const Frames& frames) {
+    std::array<float, 2 * au_samples> pcm;
+    float* planes[]{pcm.data(), pcm.data() + au_samples};
+    ooa_audio_buffer buffer{sizeof(buffer), 2, au_samples, planes, nullptr};
+    auto result = view<ooa_render_result>();
+    const auto empty = [&] {
+        pcm.fill(untouched);
+        CHECK(api.render_plan_execute(plan, &buffer, &result) == OOA_INVALID_STATE);
+        CHECK(!result.committed_frames && !result.output_frames);
+        CHECK(std::ranges::all_of(pcm, [](float x) { return x == untouched; }));
+    };
+    empty();
+    // Fail the first worker allocation, then recover using the same slot.
+    fail_next = true;
+    CHECK(api.renderer_prepare(renderer, frames[0], plan, &result) == OOA_OUT_OF_MEMORY && !fail_next);
+    empty();
+    CHECK(api.renderer_reset(renderer, epoch) == OOA_OK);
+    CHECK(api.renderer_prepare(renderer, frames[0], plan, &result) == OOA_OK);
+    CHECK(api.renderer_prepare(renderer, frames[0], plan, &result) == OOA_INVALID_STATE);
+    empty();
+    CHECK(api.renderer_prepare(renderer, frames[1], plan, &result) == OOA_OK);
+    CHECK(api.renderer_reset(renderer, epoch + 1) == OOA_OK);
+    CHECK(api.render_plan_execute(plan, &buffer, &result) == OOA_OK && result.epoch == epoch &&
+          result.filter_tail && result.output_frames == decoder_tail);
+    CHECK(api.renderer_prepare(renderer, frames[0], plan, &result) == OOA_INVALID_ARGUMENT);
+    empty();
+    CHECK(api.renderer_reset(renderer, epoch) == OOA_OK);
+}
+
+void binaural(ooa_render_config config, ooa_render_plan* plan, const Frames& frames) {
+    config.layout = OOA_BINAURAL;
+    ooa_renderer* renderer{};
+    if (!supports(OOA_CAP_OAMD_BINAURAL)) {
+        CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
+        return;
+    }
+    CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+    auto result = view<ooa_render_result>();
+    CHECK(api.renderer_prepare(renderer, frames[0], plan, &result) == OOA_UNSUPPORTED);
+    constexpr uint32_t delay = 255, tail = delay + 8191;
+    std::vector<float> pcm(2 * tail);
+    float* planes[]{pcm.data(), pcm.data() + tail};
+    ooa_audio_buffer buffer{sizeof(buffer), 2, tail, planes, nullptr};
+    for (auto* frame : frames) {
+        auto info = view<ooa_frame_info>();
+        CHECK(api.frame_info(frame, &info) == OOA_OK);
+        std::ranges::fill(pcm, std::numeric_limits<float>::quiet_NaN());
+        lifetime::short_output(api, renderer, frame, buffer, info.sample_count);
+        CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK);
+        check_result(result, info, info.sample_count, delay);
+        for (auto* plane : planes) {
+            const std::span samples(plane, info.sample_count);
+            CHECK(std::ranges::all_of(samples, [](float x) { return std::isfinite(x); }));
+            CHECK(std::ranges::any_of(samples, [](float x) { return std::abs(x) > 1e-6f; }));
+        }
+    }
+    CHECK(api.renderer_drain(renderer, &result) == OOA_NEED_OUTPUT && result.required_frames == tail);
+    std::ranges::fill(pcm, untouched);
+    buffer.frame_capacity = tail - 1;
+    CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_BUFFER_TOO_SMALL);
+    CHECK(std::ranges::all_of(pcm, [](float x) { return x == untouched; }));
+    buffer.frame_capacity = tail;
+    CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_OK && result.filter_tail &&
+          result.start_sample == first_sample + au_samples + decoder_tail &&
+          result.output_frames == tail && result.delay_samples == delay);
+    CHECK(std::ranges::all_of(pcm, [](float x) { return std::isfinite(x) && x != untouched; }));
+    CHECK(std::ranges::any_of(pcm, [](float x) { return std::abs(x) > 1e-6f; }));
+    CHECK(api.renderer_drain(renderer, &result) == OOA_END);
+    api.renderer_destroy(renderer);
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    CHECK(ooa_get_api(1, 6, sizeof(api), &api) == OOA_OK);
+    CHECK(!supports(OOA_CAP_REALTIME));
+    CHECK(supports(OOA_CAP_OAMD_PREPARE) == supports(OOA_CAP_OAMD_RENDER));
+    ooa_render_plan* plan{};
+    if (!supports(OOA_CAP_OAMD_PREPARE)) {
+        CHECK(api.render_plan_create(&plan) == OOA_UNSUPPORTED && !plan);
+        return 0;
+    }
+    CHECK(api.render_plan_create(&plan) == OOA_OK && plan);
+    if (!supports(OOA_CAP_JOC)) {
+        api.render_plan_destroy(plan);
+        return 0;
+    }
+    CHECK(argc == 2);
+    const auto frames = decode(argv[1]);
+    auto config = view<ooa_render_config>();
+    config.profile = OOA_OAMD_PROFILE;
+    config.sample_rate = 48000;
+    config.epoch = epoch;
+    config.native_profile_known = 1;
+    config.native_profile = OOA_NATIVE_RENDER_OOA_ROOM_V1;
+    struct Layout { uint32_t preset, channels; };
+    constexpr Layout layouts[]{{OOA_STEREO, 2}, {OOA_5_1, 6}, {OOA_5_1_2_TOP_SIDE, 8},
+                               {OOA_5_1_4, 10}, {OOA_7_1_4, 12}, {OOA_9_1_6, 16}};
+    std::vector<Block> blocks;
+    for (const auto [layout, channels] : layouts) {
+        config.layout = layout;
+        ooa_renderer *serial{}, *ahead{};
+        CHECK(api.renderer_create(&config, &serial) == OOA_OK);
+        CHECK(api.renderer_create(&config, &ahead) == OOA_OK);
+        if (layout == OOA_STEREO) invalidation(ahead, plan, frames);
+        for (auto* frame : frames) {
+            auto& block = blocks.emplace_back();
+            block.channels = channels;
+            block.prepare(serial, ahead, frame, frame == frames.back());
+        }
+        api.renderer_destroy(ahead);
+        api.renderer_destroy(serial);
+    }
+    binaural(config, plan, frames);
+    api.render_plan_destroy(plan);
+    for (auto* frame : frames) api.frame_release(frame);
+
+    // All producer handles have gone away. Replay each plan twice, tail first.
+    std::thread consumer([&] {
+        for (auto it = blocks.rbegin(); it != blocks.rend(); ++it) {
+            it->execute(true);
+            it->execute(false);
+        }
+    });
+    consumer.join();
+    for (const auto& block : blocks) api.render_plan_destroy(block.plan);
+}

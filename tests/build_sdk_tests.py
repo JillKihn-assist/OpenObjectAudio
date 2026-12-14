@@ -487,7 +487,8 @@ class BuildCommandTests(unittest.TestCase):
         expected = {"core": ([], "none"), "read": (["kissfft", "libear", "adm"], "decode;joc;adm_read"),
                     "adm-read": (["libear", "adm"], "adm_read"),
                     "full": (["kissfft", "libear", "adm", "oar"],
-                             "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read;scene_binaural")}
+                             "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read;scene_binaural;"
+                             "oamd_binaural;oamd_prepare")}
         passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX"}, "adm-read": {"OOA_ADM_PREFIX"},
                   "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX", "OOA_OAR_PREFIX"}}
         with mock.patch.object(build_sdk, "components", lambda: every):

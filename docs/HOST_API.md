@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.5。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.6。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -85,7 +85,7 @@ ABI 1.5 让 C 宿主在解码前检查 IAMF 码流，并自行读取 MP4 中的 
 
 ## 帧、时间和输出
 
-帧拥有 PCM 与元数据。receive 返回一个引用，`frame_retain` / `frame_release` 管理生命周期。getter 中的指针在该帧至少保留一个引用期间有效，decoder reset 或销毁保持已交付帧的内容。单个 decoder 或 renderer 的可变操作在工作线程串行执行。当前 `OOA_CAP_REALTIME` 为 false，设备回调消费宿主提前准备的 PCM。
+帧拥有 PCM 与元数据。receive 返回一个引用，`frame_retain` / `frame_release` 管理生命周期。getter 中的指针在该帧至少保留一个引用期间有效，decoder reset 或销毁保持已交付帧的内容。单个 decoder 或 renderer 的可变操作在工作线程串行执行。默认回调消费提前准备的 PCM。OAMD 扬声器还可执行[预先准备的计划](#工作线程准备与回调执行)。
 
 源样本索引、媒体 PTS/DTS 和字节位置分开表示。PTS 使用整数 tick 与有理时间基，滤波输出的媒体起点按精确采样偏移换算。`source_pts` 与 `dts` 保留所属 AU 内最近一次显式提供的原始时标。字节流模式可在同一 AU 内的各主时间组更新时标。每组时标锚定独立 ID 0 的起点，组内所选节目的字节位置保留为来源位置；选择非零节目时沿用该时间组的 PTS/DTS。后续组的媒体 PTS 按样本数外推。`codec_valid` 分别标识两端是否已知，`filter_tail`、delay 和 tail 长度保留算法贡献。宿主应先渲染所有维持历史所需的帧，再将 codec、容器及 seek 范围求交。
 
@@ -117,7 +117,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口。ABI 1.1 至 1.4 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数。ABI 1.1 至 1.5 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 
@@ -129,6 +129,23 @@ ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM �
 
 `ooa_frame_info.eac3_extension_type_a` 描述所属音频组中已选 E-AC-3 同步帧的 type-A 标记。读取前，宿主同时核对 `source_known` 与 `written_size` 是否覆盖该成员；旧结构前缀及合成帧的此项信息为未知。已知字段为零表示该组未声明标记，为一表示至少一个已选同步帧声明标记；滤波尾部沿用所属源组的值。JOC 解析、对象绑定和完整渲染能力仍由各自结果确定。
 
+## 原生双耳输出
+
+48 kHz 的 JOC 节目可在工作线程渲染成两路耳机 PCM。先查询 `OOA_CAP_OAMD_BINAURAL` 和 `OOA_CAP_JOC`，用 `OOA_COMPLETE_SCENE` 取得已绑定的帧。创建时设置 `ooa_render_config.profile = OOA_OAMD_PROFILE`、`layout = OOA_BINAURAL`，保留帧的采样率和 epoch。原生算法、目标屏幕和冷启动策略适用于内部 7.1.4 布局，ADM 屏幕与去相关字段保持零值。
+
+原生渲染器执行床路由、运动轨迹和 ISF 发送。选择 7.1.4 可使用标准 `704` 矩阵，ISF 仍需相应矩阵数据及算法支持。12 路 PCM 按扬声器身份送到 liboar 对应的虚拟位置，LFE 走独立输入，输出顺序为左耳、右耳。`renderer_speaker` 对两个耳机通道返回 `OOA_UNSUPPORTED`。渲染结果保留实际的原生算法 ID。
+
+双耳滤波采用与场景路径相同的块长、姿态和滤波器接口。先完整提交解码器的有效帧与尾帧，再排空双耳滤波器。输入的 `codec_valid` 外侧在滤波前静音。第 i 个输出样本映射到 `start_sample + i - delay_samples`，其中延迟为块长减一，默认 255。JOC 解码延迟已计入输入时钟。导出时按映射后的时间与所需源区间求交，保留下一块或排空时才到达的样本。渲染示例见 [CLI](#cli)。
+
+## 工作线程准备与回调执行
+
+`OOA_CAP_OAMD_PREPARE` 表示原生扬声器支持以下分工。该能力与 `OOA_CAP_REALTIME` 分开，后者保持 false。场景、IAMF/OAR 和耳机渲染走同步工作线程路径。
+
+1. 工作线程用 `render_plan_create` 为每个在途帧建立一个可复用的计划槽。调用 `renderer_prepare` 时传入 renderer、完整绑定帧和空闲槽。成功后渲染器时钟推进一帧。结果含源时钟、有效区间、epoch、原生算法和所需样本数，已写入样本数为零。
+2. 计划独立持有所需输入，宿主可释放源帧。工作线程可继续准备其他槽。重置或销毁渲染器后原计划仍然有效，宿主按 epoch 丢弃过期计划。重新准备会替换旧输入，失败后该槽为空。
+3. 消费线程调用 `render_plan_execute` 输出整帧平面或交错 PCM。只有这一步适用于回调。执行可重复，短缓冲返回 `OOA_BUFFER_TOO_SMALL` 和所需长度，重试时直接执行同一计划。数值溢出后丢弃整块。输出缓冲和每个计划的使用由宿主串行调度。设备周期与帧长不同时由宿主预留跨周期的输出缓冲。
+4. 工作线程接回空闲槽，重新准备或调用 `render_plan_destroy`。计划的释放、诊断和队列管理留在回调之外。参见 [C11 播放宿主](../tests/player_host.c)和[跨线程测试](../tests/oamd_plan_c_api_tests.cpp)。
+
 ## 原生 profile 选择
 
 ABI 1.5 在 `ooa_render_config` 末尾为场景 profile 追加去相关与实际屏幕。`decorrelation` 为 1 时按 BS.2127 去相关 ADM diffuse：`ooa_render_result.delay_samples` 为 255，所有输出随之延迟；处理过帧之后 `renderer_drain` 返回 `OOA_NEED_OUTPUT` 并给出 511 的 `required_frames`，`renderer_drain_audio` 交付这段尾部（`filter_tail` 为 1，起点为最后一帧的结束样本），之后返回 `OOA_END`。未开启时带 diffuse 的对象返回 `OOA_UNSUPPORTED`；去相关需要具名目标布局。实际屏幕：`adm_screen_mode` 为 `OOA_ADM_SCREEN_DEFAULT`（BS.2076 默认屏幕，也是较短结构的含义）、`OOA_ADM_SCREEN_GIVEN`（使用 `adm_screen` 指向的 `ooa_adm_screen`）或 `OOA_ADM_SCREEN_NONE`（screenRef 与 screenEdgeLock 不改变位置），边界无法确定的屏幕返回 `OOA_INVALID_ARGUMENT`。处理规则见 [ADM/BW64 合同](formats/adm-bw64.md#屏幕)。
@@ -137,9 +154,9 @@ ABI 1.5 在 `ooa_render_config` 末尾为场景 profile 追加去相关与实际
 
 场景 profile 的 `layout` 为 `OOA_BINAURAL` 时输出左、右耳两路（ABI 1.5，先查询 `OOA_CAP_SCENE_BINAURAL`；同时编入 libear 与 liboar 的库支持）。`sample_rate` 须为 48000，其他采样率返回 `OOA_UNSUPPORTED`。`binaural_block_samples` 是双耳滤波的块长，32–16384，0 与较短的结构取 256，其他值以及用于其他布局时返回 `OOA_INVALID_ARGUMENT`。帧长不受块长限制；输出固定晚块长减一个样本，计入 `delay_samples`。处理过帧之后 `renderer_drain` 返回 `OOA_NEED_OUTPUT` 与尾部长度（滤波器长度减一，缺省为 8191，加上块长减一，去相关时再加 511），由 `renderer_drain_audio` 交付。屏幕与去相关的设置同样有效。`renderer_speaker` 对两耳返回 `OOA_UNSUPPORTED`。渲染方法见[双耳输出](rendering.md#双耳输出)。IAMF profile 的帧使用 `oar_create`。
 
-双耳滤波器按名称选择（ABI 1.5）。`binaural_filters(index, &view)` 从 0 起列出库中的各套数据：名称、说明、来源提交、SHA-256、采样率、长度、最高阶与对应的 IAMF 代码，`count` 为总数；没有 liboar 的库返回 `OOA_UNSUPPORTED`。`ooa_render_config.binaural_filters` 为 NULL 时场景渲染器使用 `oar-ambient`，`ooa_oar_config.binaural_filters` 为 NULL 时每个 IAMF 元素使用码流给出的配置，给出名称时全部改用该套。未知名称或用于扬声器目标时返回 `OOA_INVALID_ARGUMENT`。场景双耳渲染器可在两帧之间调用 `renderer_set_binaural_filters` 换用另一套：之后的帧经过新的一套，之前的声音在原来的一套中衰减完，`renderer_drain` 报告的尾部包含两者；选择在 reset 之后保留。数据的来源与映射见[双耳数据](formats/iamf-oar.md#双耳数据)。
+双耳滤波器按名称选择（ABI 1.5）。`binaural_filters(index, &view)` 从 0 起列出库中的各套数据：名称、说明、来源提交、SHA-256、采样率、长度、最高阶与对应的 IAMF 代码，`count` 为总数；没有 liboar 的库返回 `OOA_UNSUPPORTED`。`ooa_render_config.binaural_filters` 为 NULL 时场景和原生双耳渲染器使用 `oar-ambient`，`ooa_oar_config.binaural_filters` 为 NULL 时每个 IAMF 元素使用码流给出的配置，给出名称时全部改用该套。未知名称或用于扬声器目标时返回 `OOA_INVALID_ARGUMENT`。场景和原生双耳渲染器可在两帧之间调用 `renderer_set_binaural_filters` 换用另一套：之后的帧经过新的一套，之前的声音在原来的一套中衰减完，`renderer_drain` 报告的尾部包含两者；选择在 reset 之后保留。数据的来源与映射见[双耳数据](formats/iamf-oar.md#双耳数据)。
 
-头部姿态（ABI 1.5）：`renderer_add_head_pose(renderer, &pose)` 向双耳渲染器（场景 profile 或 `oar_create` 创建的）加入一个 `ooa_head_pose`：`sample` 为帧时钟上的样本，`w`、`x`、`y`、`z` 为头部坐标到场景坐标的单位四元数。宿主读取传感器，按时间顺序在送入相应的帧之前给出姿态：实时宿主可在每帧之前以该帧末尾的样本给出预测姿态，离线渲染可一次给出整条轨迹。相邻姿态之间匀速转动，最后一个之后保持。四元数长度不为 1、时间早于上一个姿态或保留字段非零时返回 `OOA_INVALID_ARGUMENT`，扬声器渲染器返回 `OOA_UNSUPPORTED`，`renderer_reset` 丢弃全部姿态。坐标、插值与更新粒度见[头部姿态](rendering.md#头部姿态)。
+头部姿态（ABI 1.5）：`renderer_add_head_pose(renderer, &pose)` 向双耳渲染器（场景、原生 OAMD 或 `oar_create` 创建的）加入一个 `ooa_head_pose`：`sample` 为帧时钟上的样本，`w`、`x`、`y`、`z` 为头部坐标到场景坐标的单位四元数。宿主读取传感器，按时间顺序在送入相应的帧之前给出姿态：实时宿主可在每帧之前以该帧末尾的样本给出预测姿态，离线渲染可一次给出整条轨迹。相邻姿态之间匀速转动，最后一个之后保持。四元数长度不为 1、时间早于上一个姿态或保留字段非零时返回 `OOA_INVALID_ARGUMENT`，扬声器渲染器返回 `OOA_UNSUPPORTED`，`renderer_reset` 丢弃全部姿态。坐标、插值与更新粒度见[头部姿态](rendering.md#头部姿态)。
 
 `ooa_render_config` 尾部的 `native_profile_known` 和 `native_profile` 选择原生算法。known 为零或使用 1.0 的结构前缀时采用 S420/S448 v2（ID 1）；显式 ID 2 选择 OOA room v1，ID 3 选择 [OOA ISF reference v1](rendering-isf-reference.md)，ID 4（ABI 1.5）选择其 [9.1.6 近似](rendering-isf-reference.md#916-近似算法-id-4)：9.1.6 的 ISF 矩阵由 7.1.4 矩阵近似得到，其他目标与 ID 3 相同。`ooa_render_result` 的对应字段报告实际实例。scene renderer 接收通用场景参数，原生选择用于 OAMD renderer。
 
@@ -157,11 +174,20 @@ ooa decode input.ec3 --scene --output signals.wav
 ooa render input.ec3 --target 5.1.4 --native-profile ooa-room-v1 --output rendered.wav
 ooa render input.mkv --stream 2 --programme 1 --target 5.1.4 --native-profile ooa-room-v1 --output selected.wav
 ooa render input.ec3 --target 7.1.4 --native-profile ooa-isf-reference-v1 --output isf.wav
+ooa render input.ec3 --target binaural --native-profile ooa-room-v1 --binaural-filters oar-direct --output ears.wav
 ```
 
 `ooa capabilities --library-path` 额外输出 `library_path`，记录能力查询函数所在动态库的加载路径。默认报告保持原字段。
 
-CLI 的原生渲染目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`9.1.6`（16 路，顺序同 `OOA_9_1_6`，`wave_mask` 为 0），其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器；`7.1.4` 输出 12 路，顺序为 L、R、C、LFE、侧环绕对、后环绕对、顶前对、顶后对，侧对排在后对之前，WAVE 声道掩码无法表达这一顺序，故 `wave_mask` 为 0，实际顺序以 sidecar 的 `speakers` 为准。`--native-profile` 接受 `s420-s448-v2`（ID 1，默认）、`ooa-room-v1`（ID 2）、`ooa-isf-reference-v1`（ID 3）和 `ooa-isf-916-approx-v1`（ID 4）；`capabilities` 的 `native_render_profiles` 逐个查询这四个 ID，只列出 C 接口报告支持的项。`capabilities` 输出一行 JSON：所加载库的 `abi_major`、`abi_minor` 与 `library_version`，`features` 按 `ooa_capability_query` 的顺序给出 `decode`、`joc`、`scene_render`、`oamd_render`、`isf`、`realtime`、`iamf_decode`、`oar_render`、`adm_read`、`scene_binaural` 是否可用，`native_render_profile` 为缺省原生算法，`iamf` 说明 CLI 读取 IAMF 文件的编码、采样率与目标（CLI 未编入 IAMF 时为 `null`），`binaural_filters` 列出各套命名双耳滤波器的来源、摘要、采样率、长度与阶（库中没有 liboar 时为 `null`）。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围。
+CLI 的原生扬声器目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4` 和 `9.1.6`。其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器。`7.1.4` 输出 12 路，顺序为 L、R、C、LFE、侧环绕对、后环绕对、顶前对、顶后对，侧对排在后对之前。`9.1.6` 输出 16 路，顺序同 `OOA_9_1_6`。这两种布局的 `wave_mask` 为 0，实际顺序以 sidecar 的 `speakers` 为准。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围。
+
+`--native-profile` 接受 `s420-s448-v2`（ID 1，默认）、`ooa-room-v1`（ID 2）、`ooa-isf-reference-v1`（ID 3）和 `ooa-isf-916-approx-v1`（ID 4）。`capabilities` 的 `native_render_profiles` 逐个查询这四个 ID，只列出 C 接口报告支持的项。
+
+`ooa capabilities` 输出一行 JSON。所加载库的版本由 `abi_major`、`abi_minor` 与 `library_version` 给出。`features` 按 `ooa_capability_query` 的顺序报告 `decode`、`joc`、`scene_render`、`oamd_render`、`isf`、`realtime`、`iamf_decode`、`oar_render`、`adm_read`、`scene_binaural`、`oamd_binaural`、`oamd_prepare` 是否可用。CLI 请求的最低 ABI 为 1.5，旧库对未知特性返回 `OOA_UNSUPPORTED` 时该项记为 `false`。`native_render_profile` 为缺省原生算法，`iamf` 说明 CLI 读取 IAMF 文件的编码、采样率与目标（CLI 未编入 IAMF 时为 `null`），`binaural_filters` 列出各套命名双耳滤波器的来源、摘要、采样率、长度与阶（库中没有 liboar 时为 `null`）。
+
+48 kHz E-AC-3/JOC 的 `--target binaural` 需要 `joc` 和 `oamd_binaural`。所选 `--native-profile` 先把完整场景渲染到 7.1.4，再按声道身份送入 liboar 双耳滤波器。`--binaural-filters NAME` 选择滤波器，缺省为 `oar-ambient`。`segment` 记录 `render_profile=oamd`、`virtual_layout=7.1.4`、`binaural_filters` 和 `wave_mask=0`。两路输出依次为 `left_ear`、`right_ear`，两者的 `role` 均为 `null`。
+
+双耳渲染按 256 样本分块。CLI 补偿 255 个样本的渲染延迟（`segment.delay_samples` 和 `delay_compensated=true`），WAVE 与同一输入的原生扬声器输出等长。裸流保留解码器的前导和尾部时长，容器取 `codec_valid` 与包裁剪区间的交集。`frame.render` 保留 C 接口返回的帧时钟与有效区间。每块 PCM 的首样本对应源时钟上的 `start_sample - delay_samples`，所以 `written` 可包含上一帧的样本。每次配置结束时，`tail.samples` 记录渲染器实际排空的长度，`tail.written` 只列出补齐导出范围所需的切片。
 
 `ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。目录仅描述文件头信息，`codec_supported` 表示 AC-3/E-AC-3 编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。
 
@@ -223,7 +249,7 @@ ooa render input.wav --programme APR_1001 --target 5.1 --output rendered.wav
 - `programmes` 每个 `audioProgramme` 一行：`id`、`name`、原始 `start`／`end`、`default`（不指定 `--programme` 时选中），以及按 `render` 与 `inspect` 的方式打开该节目的结果：`readable`、元素数、可读帧数、声明帧数，不可读时 `diagnostic` 给出阶段、状态与位置。没有节目的文件输出一行 `id` 为 `null` 的根对象呈现。
 - `tracks` 每条物理 PCM 轨一行（`track` 与 CHNA 相同，从 1 开始；位深、采样率、源帧数），`bindings` 列出各可读节目绑定到该轨的元素：节目、元素与信号 ID、TrackUID、channel、content、CHNA 行（从 0 开始）、pack 实例与槽、对象路径（含同一引用的出现序号）与 pack 路径。打不开的节目各有一行 `programme_unreadable`。静音槽不占物理轨，不出现在轨的绑定中。
 - `inspect` 与 `render` 可多次使用 `--complementary AO_ID`，在各自的互补对象组中选择要呈现的对象。`inspect` 输出 `input`（profile、所选节目、采样率、声道数、位深、AXML 版本、源帧数、节目声明帧数、实际可读帧数、AXML 字节数，以及 `complementary_groups`：各组成员与实际呈现的成员）、各 `programme` 行（`selected` 标出所选节目）、所选节目每个元素的 `binding` 行（字段同上，静音槽的 TrackUID、物理轨与 CHNA 行为 `null`），再逐块输出 `frame`：信号、元素与其扬声器、`OOA_ADM_POLAR` 更新的端点与精确分数时刻（`begin_fraction`／`end_fraction` 为 `[分子, 分母]`，整数样本时刻减去该分数即原端点）、DirectSpeakers 的位置、范围、增益、频率、common pack 与原序标签。`end` 行汇总帧数与样本数。
-- `render` 以 `OOA_SCENE_PROFILE` 的场景渲染器输出 float32 WAVE，样本数恰为实际可读帧数（节目声明长度短于源 PCM 时按声明长度）。含 diffuse 的节目以去相关渲染：WAVE 为可读帧的输出（整体延迟 255 个样本）加上 511 个样本的尾部，`input` 行的 `export_extent` 为 `readable_frames_then_renderer_tail`，`segment` 记录 `decorrelation`，尾部单独记为 `tail` 行。sidecar 的 `segment` 记录渲染器给出的扬声器顺序与身份、`render_profile`（`scene`）、`input_profile`（`adm_direct_polar_v1`）与所选节目，`frame` 行另含 `render` 与实际写出的切片。目标名同 E-AC-3，另有 `binaural`；场景渲染器不接受的布局以渲染器诊断退出。`binaural` 输出 48 kHz 节目的左、右耳两路（其他采样率报错退出），`speakers` 的名称为 `left_ear`、`right_ear`，`--binaural-filters NAME` 选择滤波器（缺省 `oar-ambient`，记录在 `segment` 的 `binaural_filters`）：WAVE 为可读帧的输出（整体延迟 255 个样本，含 diffuse 时 510）加上渲染器尾部（缺省滤波器为 8446，含 diffuse 时 8957 个样本），`export_extent` 与 `tail` 行同去相关渲染。
+- `render` 以 `OOA_SCENE_PROFILE` 的场景渲染器输出 float32 WAVE，样本数恰为实际可读帧数（节目声明长度短于源 PCM 时按声明长度）。含 diffuse 的节目以去相关渲染：WAVE 为可读帧的输出（整体延迟 255 个样本）加上 511 个样本的尾部，`input` 行的 `export_extent` 为 `readable_frames_then_renderer_tail`，`segment` 记录 `decorrelation`，尾部单独记为 `tail` 行。sidecar 的 `segment` 记录渲染器给出的扬声器顺序与身份、`render_profile`（`scene`）、`input_profile`（`adm_direct_polar_v1`）与所选节目，`frame` 行另含 `render` 与实际写出的切片。支持上述通用场景扬声器目标与 `binaural`。`binaural` 输出 48 kHz 节目的左、右耳两路（其他采样率报错退出），`speakers` 的名称为 `left_ear`、`right_ear`，`--binaural-filters NAME` 选择滤波器（缺省 `oar-ambient`，记录在 `segment` 的 `binaural_filters`）：WAVE 为可读帧的输出（整体延迟 255 个样本，含 diffuse 时 510）加上渲染器尾部（缺省滤波器为 8446，含 diffuse 时 8957 个样本），`export_extent` 与 `tail` 行同去相关渲染。
 - 打开、读取或渲染失败时，stderr 输出 `{"type":"diagnostic","format":"adm",…}`：`stage`（`container`、`xml`、`binding`、`timeline`、`reader`）、`status_name`、字节偏移、XML 行列、CHNA 行与消息，退出码为 1，输出文件不发布。
 
 [独立 C11 示例](../examples/README.md)通过安装后的 `OOA::ooa` 目标构建。流式解码示例读取裸流，演示部分输入接受、背压、配置确认和 EOF 排空，打印实际 PCM 统计；渲染示例创建合成场景并输出两个样本。测试中的 C11 与独立 ctypes 消费者验证函数表、实际 PCM、容量、所有权和状态转换；自动测试保持无声、无原生窗口。

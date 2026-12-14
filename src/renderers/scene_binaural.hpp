@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Headphone rendering of scene frames: the scene renderer feeds liboar's
-// binaural renderer through its 9.1.6 virtual loudspeakers. See
-// docs/rendering.md.
+// Scene frames and rendered beds feed liboar's binaural renderer through
+// its 9.1.6 virtual loudspeakers. See docs/rendering.md.
 #pragma once
 
 #include "head_trajectory.hpp"
@@ -9,6 +8,7 @@
 #include "ooa/renderer.hpp"
 
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace ooa {
@@ -27,6 +27,9 @@ struct SceneBinauralConfig {
     // The name of a filter set (binaural_filter_sets()); any other returns
     // unknown_binaural_filters.
     std::string filters{default_binaural_filter_set};
+    // The upstream renderer supplies a speaker bed via process_bed().
+    // This bypasses the scene renderer and its screen and diffuse options.
+    bool rendered_bed{};
 };
 
 class SceneBinauralRenderer;
@@ -50,6 +53,14 @@ public:
     // renders to them; the LFE feed enters liboar as a source at azimuth 0,
     // elevation -30 degrees, liboar's LFE direction in its smaller layouts.
     [[nodiscard]] static SpeakerLayout virtual_layout();
+
+    // Check continuity and room for the complete response before advancing
+    // an upstream renderer.
+    [[nodiscard]] RenderError check_frame(const FrameInfo& info) const noexcept;
+    // In rendered_bed mode each plane feeds the virtual speaker of its role.
+    // The input includes decoder tail frames with their own codec-valid
+    // ranges. The output clock and filter response follow process().
+    [[nodiscard]] RenderResult process_bed(RenderedAudio&& bed);
 
     // Output planes 0 and 1 are the left and right ear; the audio's layout is
     // empty. delay_samples() measures direct-path alignment. The diffuse
@@ -101,10 +112,12 @@ public:
 
 private:
     struct Backend;
-    SceneBinauralRenderer(const SceneBinauralConfig& config, const EarRenderer& scene);
+    explicit SceneBinauralRenderer(const SceneBinauralConfig& config);
+    RenderError prepare_filters();
+    RenderResult render_ears(const FrameInfo& info);
     SpeakerLayout layout_;
-    EarRendererOptions options_;
-    std::uint32_t scene_delay_, scene_tail_;
+    std::optional<EarRendererOptions> options_; // Absent for rendered beds.
+    std::uint32_t scene_delay_{}, scene_tail_{};
     std::unique_ptr<Backend> backend_;
     std::uint64_t epoch_;
     std::int64_t next_sample_{}; // The sample after the last frame.

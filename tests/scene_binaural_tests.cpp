@@ -599,6 +599,87 @@ HeadPose pose(double yaw, double pitch = 0, double roll = 0) {
                  {std::cos(half(roll)), 0, std::sin(half(roll)), 0});
 }
 
+// A rendered 7.1.4 bed enters the same virtual loudspeakers as the
+// corresponding scene channels, including LFE and both surround pairs.
+void rendered_beds() {
+    using R = SpeakerRole;
+    SpeakerLayout layout;
+    for (const auto role : {R::front_left, R::front_right, R::centre, R::lfe, R::side_left, R::side_right,
+                            R::rear_left, R::rear_right, R::top_front_left, R::top_front_right,
+                            R::top_rear_left, R::top_rear_right})
+        layout.push_back({role, {}, 0});
+    SceneBinauralConfig config;
+    config.epoch = epoch;
+    config.rendered_bed = true;
+    auto r = SceneBinauralRenderer::create(config).renderer;
+    CHECK(r && r->delay_samples() == 255);
+    const auto signal = noise(513, 11);
+    for (std::size_t i = 0; i < layout.size(); ++i) {
+        RenderedAudio input{{epoch, rate, 0, 513, {}}, layout, {}};
+        input.planes.resize(layout.size(), std::vector<float>(513));
+        input.planes[i] = signal;
+        if (i % 2) {
+            std::ranges::reverse(input.layout);
+            std::ranges::reverse(input.planes);
+        }
+        Ears ears;
+        append(ears, r->process_bed(std::move(input)));
+        append(ears, r->flush());
+        CHECK(peak(ears[0]) > 0 && peak(ears[1]) > 0);
+        CHECK(ears == render(*binaural(), bed(signal, layout[i].role), 513));
+        r->reset(epoch);
+    }
+
+    // One 1536-sample JOC interval and its 1152-sample reconstruction
+    // tail. The reference contains only the valid media samples, [0,1536).
+    // The head turns across the origin and the filter changes mid-block.
+    auto reference = binaural();
+    for (auto* renderer : {r.get(), reference.get()}) {
+        CHECK(renderer->add_head_pose(-577, pose(-40)) == RenderError::none);
+        CHECK(renderer->add_head_pose(1536, pose(70, 20)) == RenderError::none);
+    }
+    Ears actual, expected;
+    for (const FrameInfo info : {FrameInfo{epoch, rate, -577, 601, {577, 601}},
+                                 {epoch, rate, 24, 935, {0, 935}},
+                                 {epoch, rate, 959, 1, {0, 1}},
+                                 {epoch, rate, 960, 640, {0, 576}},
+                                 {epoch, rate, 1600, 511, {0, 0}}}) {
+        if (info.start_sample == 960) {
+            CHECK(r->select_filters("oar-direct") == RenderError::none);
+            CHECK(reference->select_filters("oar-direct") == RenderError::none);
+        }
+        RenderedAudio input{info, layout, {}};
+        SceneFrameData data{info, {}, {}, {}};
+        data.info.codec_valid = {};
+        DirectSpeakers channels;
+        channels.layout = layout;
+        for (std::size_t i = 0; i < layout.size(); ++i) {
+            const auto id = SignalId{i + 1};
+            auto samples = noise(info.sample_count, static_cast<std::uint32_t>(i + 50));
+            input.planes.push_back(samples);
+            for (std::uint32_t n = 0; n < info.sample_count; ++n)
+                if (info.start_sample + n < 0 || info.start_sample + n >= 1536) samples[n] = 0;
+            data.planes.push_back({id, std::move(samples)});
+            channels.signals.push_back(id);
+        }
+        data.elements.push_back({singer, std::move(channels)});
+        CHECK(r->check_frame(info) == RenderError::none);
+        const auto result = r->process_bed(std::move(input));
+        append(actual, result);
+        CHECK(result.audio->info.start_sample == info.start_sample && result.audio->info.sample_count == info.sample_count);
+        CHECK(result.audio->info.codec_valid.begin == info.codec_valid.begin &&
+              result.audio->info.codec_valid.end == info.codec_valid.end);
+        append(expected, reference->process(*frame(data)));
+    }
+    CHECK(r->pending_tail_samples() == filter_tail + r->delay_samples() - 1151);
+    const auto tail = r->flush();
+    append(actual, tail);
+    append(expected, reference->flush());
+    CHECK(tail.audio->info.start_sample == 2111 && peak(tail.audio->planes[0]) > 0);
+    CHECK(actual == expected && r->pending_tail_samples() == 0);
+    CHECK(r->flush().error == RenderError::drained);
+}
+
 // With the head turned, a loudspeaker sounds as the one in its direction from
 // the head does with the head straight.
 void still_head() {
@@ -861,6 +942,7 @@ int main() {
         frame_division();
         lifecycle();
         filter_switching();
+        rendered_beds();
         still_head();
         moving_head();
         turning_is_smooth();

@@ -105,6 +105,10 @@ ooa_status OOA_CALL frame_update(const ooa_frame*, uint32_t, ooa_update_view*) n
 ooa_status OOA_CALL frame_blob(const ooa_frame*, uint32_t, ooa_blob_view*) noexcept;
 ooa_status OOA_CALL renderer_create(const ooa_render_config*, ooa_renderer**) noexcept;
 void OOA_CALL renderer_destroy(ooa_renderer*) noexcept;
+ooa_status OOA_CALL render_plan_create(ooa_render_plan**) noexcept;
+void OOA_CALL render_plan_destroy(ooa_render_plan*) noexcept;
+ooa_status OOA_CALL renderer_prepare(ooa_renderer*, const ooa_frame*, ooa_render_plan*, ooa_render_result*) noexcept;
+ooa_status OOA_CALL render_plan_execute(const ooa_render_plan*, const ooa_audio_buffer*, ooa_render_result*) noexcept;
 ooa_status OOA_CALL renderer_process(ooa_renderer*, const ooa_frame*, const ooa_audio_buffer*,
                                      ooa_render_result*) noexcept;
 ooa_status OOA_CALL renderer_drain(ooa_renderer*, ooa_render_result*) noexcept;

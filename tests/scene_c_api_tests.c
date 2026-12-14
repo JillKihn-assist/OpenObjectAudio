@@ -1530,7 +1530,15 @@ static void test_binaural(void) {
     config.binaural_filters = NULL;
     config.binaural_block_samples = 256;
     config.profile = OOA_OAMD_PROFILE;
-    CHECK(api.renderer_create(&config, &renderer) != OOA_OK && !renderer);
+    if (supported(OOA_CAP_OAMD_BINAURAL)) {
+        CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+        ooa_speaker_view view = INIT(ooa_speaker_view);
+        CHECK(api.renderer_speaker(renderer, 0, &view) == OOA_UNSUPPORTED);
+        CHECK(api.renderer_speaker(renderer, 2, &view) == OOA_INVALID_ARGUMENT);
+        api.renderer_destroy(renderer);
+    } else {
+        CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
+    }
     config.profile = OOA_SCENE_PROFILE;
     config.binaural_block_samples = 32;
     CHECK(api.renderer_create(&config, &renderer) == OOA_OK);

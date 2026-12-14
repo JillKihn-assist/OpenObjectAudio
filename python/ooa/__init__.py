@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline base-audio decoding through the versioned libooa C function table.
+"""Offline decoding and rendering through the versioned libooa C function table.
 
-Load an explicit shared library, then decode AC-3/E-AC-3 bytes into PCM that
-Python owns. Every delivered frame is copied out of libooa and released before it
-reaches the caller, so results stay valid after the decoder or library closes.
+Frame copies and rendered PCM belong to Python. Native frames retain a libooa
+reference for rendering until release() or the end of their context manager.
 """
 from __future__ import annotations
 
@@ -32,8 +31,9 @@ STAGES = ["input", "framing", "base", "carrier", "joc", "oamd", "reconstruction"
           "iamf_binding", "oar_render"]
 # ooa_capability_query features in enum order, with the ABI minor that added each.
 FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "iamf_decode", "oar_render",
-            "adm_read", "scene_binaural"]
-FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5}
+            "adm_read", "scene_binaural", "oamd_binaural", "oamd_prepare"]
+FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
+                 "oamd_binaural": 6, "oamd_prepare": 6}
 OAMD_RENDER = FEATURES.index("oamd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
 NATIVE_RENDER_PROFILES = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3,
@@ -175,7 +175,9 @@ TABLE = [
     ("iamf_mp4_open", None, 5), ("iamf_mp4_release", None, 5), ("iamf_mp4_info", None, 5),
     ("iamf_mp4_track", None, 5), ("iamf_mp4_sample", None, 5), ("iamf_mp4_edit", None, 5),
     ("iamf_mp4_locate", None, 5), ("adm_complementary_group", (I32, P, U64, P), 5),
-    ("binaural_filters", None, 5), ("renderer_set_binaural_filters", None, 5), ("renderer_add_head_pose", None, 5)]
+    ("binaural_filters", None, 5), ("renderer_set_binaural_filters", None, 5), ("renderer_add_head_pose", None, 5),
+    ("render_plan_create", (I32, P), 6), ("render_plan_destroy", (None, P), 6),
+    ("renderer_prepare", (I32, P, P, P, P), 6), ("render_plan_execute", (I32, P, P, P), 6)]
 
 
 class Table(C.Structure):

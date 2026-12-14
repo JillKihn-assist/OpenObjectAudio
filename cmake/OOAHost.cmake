@@ -96,6 +96,11 @@ if(BUILD_TESTING)
         add_test(NAME ooa.c_api_abi_1_${minor} COMMAND ${target} "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3"
             "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
     endforeach()
+    add_executable(ooa_oamd_plan_c_api_tests tests/oamd_plan_c_api_tests.cpp)
+    target_compile_features(ooa_oamd_plan_c_api_tests PRIVATE cxx_std_20)
+    target_link_libraries(ooa_oamd_plan_c_api_tests PRIVATE ooa_c Threads::Threads)
+    add_test(NAME ooa.oamd_plan_c_api COMMAND ooa_oamd_plan_c_api_tests
+        "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
     add_test(NAME ooa.c_api_ffi COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/c_api_ffi.py" "$<TARGET_FILE:ooa_shared>")
     add_executable(ooa_c_api_allocation_tests tests/c_api_allocation_tests.cpp)
@@ -290,6 +295,7 @@ endif()
 
 if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
+            ooa_oamd_plan_c_api_tests
             ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests

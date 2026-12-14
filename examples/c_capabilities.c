@@ -10,7 +10,7 @@
 /* ooa_capability_query features in enum order (OOA_CAP_DECODE first). */
 static const char* const feature_names[] = {"decode",     "joc",         "scene_render", "oamd_render",
                                             "isf",        "realtime",    "iamf_decode",  "oar_render",
-                                            "adm_read",   "scene_binaural"};
+                                            "adm_read",   "scene_binaural", "oamd_binaural", "oamd_prepare"};
 enum { FEATURE_COUNT = sizeof(feature_names) / sizeof(feature_names[0]) };
 
 static void print_string(const char* text) {

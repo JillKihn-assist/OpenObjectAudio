@@ -4,7 +4,7 @@
 
 ## 呈现规则
 
-库 0.2.0（ABI 1.5）提供默认 v2 和三个显式可选算法。它们共用帧所有权、定时过渡和目标扬声器身份。本节描述默认 v2 的呈现规则。其他算法见 [`ooa_room_v1`](rendering-ooa-room.md)、[`ooa_isf_reference_v1`](rendering-isf-reference.md) 及其 [9.1.6 近似 `ooa_isf_916_approx_v1`](rendering-isf-reference.md#916-近似算法-id-4)。
+库 0.2.0（ABI 1.6）提供默认 v2 和三个显式可选算法。它们共用帧所有权、定时过渡和目标扬声器身份。本节描述默认 v2 的呈现规则。其他算法见 [`ooa_room_v1`](rendering-ooa-room.md)、[`ooa_isf_reference_v1`](rendering-isf-reference.md) 及其 [9.1.6 近似 `ooa_isf_916_approx_v1`](rendering-isf-reference.md#916-近似算法-id-4)。
 
 默认 profile 为 `native_room_s420_s448_v2`（编号 1）。编号 0 保留为 v1 的历史身份。ROOM、SCREEN、实际扬声器 snap 和区域身份采用 [TS 103 420](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf)；轴向声像、三轴尺寸、divergence、目标增益过渡及动态点的默认 trim 采用 [TS 103 448](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf) 的对应算法。该具名组合具有独立数值合同，商业 renderer 等价性另行验证。
 
@@ -79,7 +79,7 @@ ISF 使用 TS 103 190-2 表 A.37 对应的 `704` 矩阵，包含 11 个全频输
 
 计划借用帧的 PCM，帧须存活到执行结束。计划的创建、重新准备和销毁留在工作线程；重新准备复用计划已有的容量。`prepare` 失败时清空计划，渲染器保持原位置和增益，与 `process` 相同；`execute` 发现非有限输出时返回 `numeric_overflow`，渲染器不回退。`process` 等于准备一个临时计划、执行到自有输出，成功后才推进。
 
-这一拆分目前是构建树内的 C++ 接口，不随 SDK 安装；C ABI 与 `OOA_CAP_REALTIME` 不变。能力声明需要目标机器上的测量，测试与测量程序见[准备与执行测试](../tests/REALTIME.md)。
+[C ABI 1.6](HOST_API.md#工作线程准备与回调执行) 将计划封装为 `ooa_render_plan`，额外持有绑定帧并在准备时为交错输出分配暂存区。C 计划的同一槽位串行使用。使用 `OOA_CAP_OAMD_PREPARE` 查询可用性。整体实时资格仍需目标机器测量，见[准备与执行测试](../tests/REALTIME.md)。
 
 ## 验证范围
 

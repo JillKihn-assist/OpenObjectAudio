@@ -51,6 +51,16 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         result.supported = 1;
 #endif
         break;
+    case OOA_CAP_OAMD_BINAURAL:
+#if defined(OOA_HAVE_OAMD_RENDERER) && defined(OOA_HAVE_SCENE_BINAURAL)
+        result.supported = 1;
+#endif
+        break;
+    case OOA_CAP_OAMD_PREPARE:
+#ifdef OOA_HAVE_OAMD_RENDERER
+        result.supported = 1;
+#endif
+        break;
     case OOA_CAP_OAMD_RENDER:
         if (q.native_profile_known) {
             result.native_render_profile_known = 1;
@@ -66,7 +76,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_SCENE_BINAURAL)
+        if (q.feature > OOA_CAP_OAMD_PREPARE)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);
@@ -165,7 +175,11 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          adm_complementary_group,
                          binaural_filters,
                          renderer_set_binaural_filters,
-                         renderer_add_head_pose};
+                         renderer_add_head_pose,
+                         render_plan_create,
+                         render_plan_destroy,
+                         renderer_prepare,
+                         render_plan_execute};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

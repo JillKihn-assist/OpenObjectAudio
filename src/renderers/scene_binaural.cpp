@@ -376,8 +376,8 @@ struct SceneBinauralRenderer::Backend {
     }
 };
 
-SceneBinauralRenderer::SceneBinauralRenderer(const SceneBinauralConfig& config, const EarRenderer& scene)
-    : layout_(virtual_layout()), options_(config.options), scene_delay_(scene.delay_samples()), scene_tail_(scene.tail_samples()),
+SceneBinauralRenderer::SceneBinauralRenderer(const SceneBinauralConfig& config)
+    : layout_(virtual_layout()), options_(config.rendered_bed ? std::nullopt : std::optional{config.options}),
       backend_(std::make_unique<Backend>(*find_binaural_filter_set(config.filters), config.block_samples)),
       epoch_(config.epoch) {}
 
@@ -400,32 +400,75 @@ SceneBinauralSetup SceneBinauralRenderer::create(const SceneBinauralConfig& conf
     if (config.block_samples < min_block || config.block_samples > max_block)
         return {RenderError::invalid_block_length, {}};
     if (!find_binaural_filter_set(config.filters)) return {RenderError::unknown_binaural_filters, {}};
-    auto setup = EarRenderer::create(virtual_layout(), binaural_rate, config.epoch, config.options);
-    if (!setup.renderer) return {setup.error, {}};
-    if (!setup.renderer->supports_objects()) return {RenderError::unsupported_object_layout, {}};
-    quiet_backend_logs();
-    auto renderer =
-        std::unique_ptr<SceneBinauralRenderer>(new SceneBinauralRenderer(config, *setup.renderer));
-    if (!renderer->backend_->prepare(renderer->filters(), std::move(setup.renderer))) return {RenderError::backend_failure, {}};
+    auto renderer = std::unique_ptr<SceneBinauralRenderer>(new SceneBinauralRenderer(config));
+    if (auto error = renderer->prepare_filters(); error != RenderError::none) return {error, {}};
     return {RenderError::none, std::move(renderer)};
 }
 
+RenderError SceneBinauralRenderer::prepare_filters() {
+    if (backend_->find(filters())) return RenderError::none;
+    std::unique_ptr<EarRenderer> scene;
+    if (options_) {
+        auto setup = EarRenderer::create(layout_, binaural_rate, epoch_, *options_);
+        if (!setup.renderer) return setup.error;
+        if (!setup.renderer->supports_objects()) return RenderError::unsupported_object_layout;
+        scene = std::move(setup.renderer);
+        scene_delay_ = scene->delay_samples();
+        scene_tail_ = scene->tail_samples();
+    }
+    quiet_backend_logs();
+    return backend_->prepare(filters(), std::move(scene)) ? RenderError::none : RenderError::backend_failure;
+}
+
+RenderError SceneBinauralRenderer::check_frame(const FrameInfo& info) const noexcept {
+    if (broken_) return RenderError::backend_failure;
+    if (drained_) return RenderError::drained;
+    if (info.epoch != epoch_) return RenderError::epoch_mismatch;
+    if (info.sample_rate != binaural_rate) return RenderError::sample_rate_mismatch;
+    if (rendered_ && info.start_sample != next_sample_) return RenderError::discontinuity;
+    if (info.start_sample > std::numeric_limits<std::int64_t>::max() - info.sample_count - tail_samples())
+        return RenderError::invalid_block_length;
+    return RenderError::none;
+}
+
+RenderResult SceneBinauralRenderer::process_bed(RenderedAudio&& bed) {
+    if (options_) return {RenderError::invalid_layout, {}};
+    const auto& info = bed.info;
+    if (auto error = check_frame(info); error != RenderError::none) return {error, {}};
+    const auto begin = info.codec_valid.begin.value_or(0);
+    const auto end = info.codec_valid.end.value_or(info.sample_count);
+    if (!info.sample_count || begin > end || end > info.sample_count) return {RenderError::invalid_block_length, {}};
+    if (bed.layout.empty() || bed.layout.size() != bed.planes.size()) return {RenderError::invalid_layout, {}};
+
+    // Leave unused feeds empty. collect() takes silence there, including
+    // when this frame shares its first block with the previous frame.
+    Planes input(layout_.size());
+    for (std::size_t i = 0; i < bed.layout.size(); ++i) {
+        const auto it = std::ranges::find(layout_, bed.layout[i].role, &Speaker::role);
+        if (it == layout_.end()) return {RenderError::missing_speaker, {}};
+        auto& feed = input[static_cast<std::size_t>(it - layout_.begin())];
+        if (!feed.empty()) return {RenderError::invalid_layout, {}};
+        auto& plane = bed.planes[i];
+        if (plane.size() != info.sample_count) return {RenderError::invalid_block_length, {}};
+        std::fill(plane.begin(), plane.begin() + begin, 0.0f);
+        std::fill(plane.begin() + end, plane.end(), 0.0f);
+        feed = std::move(plane);
+    }
+    if (auto error = prepare_filters(); error != RenderError::none) return {error, {}};
+    auto& current = *backend_->find(filters());
+    broken_ = true;
+    current.input = std::move(input);
+    current.input_end = backend_->position + info.sample_count;
+    return render_ears(info);
+}
+
 RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
-    if (broken_) return {RenderError::backend_failure, {}};
-    if (drained_) return {RenderError::drained, {}};
+    if (!options_) return {RenderError::invalid_layout, {}};
     const auto& info = frame.data().info;
-    if (info.epoch != epoch_) return {RenderError::epoch_mismatch, {}};
-    if (info.sample_rate != binaural_rate) return {RenderError::sample_rate_mismatch, {}};
-    if (rendered_ && info.start_sample != next_sample_) return {RenderError::discontinuity, {}};
-    if (info.start_sample + info.sample_count > std::numeric_limits<std::int64_t>::max() - tail_samples())
-        return {RenderError::invalid_block_length, {}};
+    if (auto error = check_frame(info); error != RenderError::none) return {error, {}};
     const auto adapted = adapt(frame, layout_);
     if (adapted.missing_speaker) return {RenderError::missing_speaker, {}, adapted.missing_speaker};
-    if (!backend_->find(filters())) {
-        auto setup = EarRenderer::create(layout_, binaural_rate, epoch_, options_);
-        if (!setup.renderer) return {setup.error, {}};
-        if (!backend_->prepare(filters(), std::move(setup.renderer))) return {RenderError::backend_failure, {}};
-    }
+    if (auto error = prepare_filters(); error != RenderError::none) return {error, {}};
     auto& current = *backend_->find(filters());
     auto result = current.scene->process(adapted.frame ? *adapted.frame : frame);
     if (!result.audio) return result;
@@ -443,6 +486,10 @@ RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
         if (!ringing.audio) return {ringing.error, {}};
         instance->input = std::move(ringing.audio->planes);
     }
+    return render_ears(info);
+}
+
+RenderResult SceneBinauralRenderer::render_ears(const FrameInfo& info) {
     if (!rendered_) {
         backend_->origin = info.start_sample;
         backend_->delay = scene_delay_;

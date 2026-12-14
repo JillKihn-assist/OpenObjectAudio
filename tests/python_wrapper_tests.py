@@ -173,6 +173,20 @@ class WrapperTests(unittest.TestCase):
                 self.library.decoder()
             self.assertEqual(raised.exception.feature, "decode")
 
+    def test_render_plan_table(self):
+        plan = ctypes.c_void_p()
+        if not self.library.capabilities()["oamd_prepare"]:
+            with self.assertRaises(ooa.CapabilityError):
+                self.library.require("oamd_prepare")
+            if self.library.abi < (1, 6):
+                with self.assertRaises(ooa.Error) as missing:
+                    self.library.call("render_plan_create", ctypes.byref(plan))
+                self.assertEqual(missing.exception.status_name, "abi_mismatch")
+            return
+        self.assertEqual(self.library.call("render_plan_create", ctypes.byref(plan)), ooa.OK)
+        self.assertTrue(plan)
+        self.library.call("render_plan_destroy", plan)
+
     def test_star_import_exposes_the_documented_names(self):
         namespace = {}
         exec("from ooa import *", namespace)
@@ -774,7 +788,7 @@ class SceneTests(unittest.TestCase):
                 self.library.renderer("binaural", sample_rate=48000)
             self.assertEqual(missing.exception.feature, "scene_binaural")
             return
-        for arguments in ({"profile": "oamd"}, {"binaural_block_samples": 31}, {"binaural_block_samples": 16385}):
+        for arguments in ({"binaural_block_samples": 31}, {"binaural_block_samples": 16385}):
             with self.subTest(arguments=arguments), self.assertRaises(ValueError):
                 self.library.renderer("binaural", sample_rate=48000, **arguments)
         with self.assertRaises(ValueError):
@@ -988,6 +1002,68 @@ class SceneTests(unittest.TestCase):
                 segment, = [r for r in rows if r["type"] == "segment"]
                 self.assertEqual(speakers, [s["name"] for s in segment["speakers"]])
                 self.assertEqual([p.tobytes() for p in planes], [p.tobytes() for p in wav_planes(out)])
+
+    def test_native_binaural_rendering(self):
+        available = self.library.capabilities()
+        if not available["oamd_binaural"]:
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.renderer("binaural", profile="oamd", sample_rate=48000)
+            self.assertEqual(missing.exception.feature, "oamd_binaural")
+            return
+        with self.assertRaises(ooa.Error) as rate:
+            self.library.renderer("binaural", profile="oamd", sample_rate=44100)
+        self.assertEqual(rate.exception.status_name, "unsupported")
+        self.require("decode", "joc")
+        with self.library.decoder(intent="scene", native=True) as decoder:
+            config, *frames = decoder.decode(ooa.read_chunks(self.room, 7))
+        for frame in frames:
+            self.addCleanup(frame.release)
+        native = dict(profile="oamd", native_profile="ooa-room-v1")
+        ears = dict(sample_rate=config.sample_rate, epoch=config.epoch,
+                    binaural_block_samples=1024, binaural_filters="oar-direct")
+        with self.library.renderer("binaural", **native, **ears) as renderer:
+            self.assertEqual(renderer.speakers, ())
+            self.assertEqual((renderer.delay_samples, renderer.tail_samples), (1023, 1023 + 255))
+            # The decoder's partial first frame and filter tail both feed the
+            # renderer. Its own response extends past the final decoder frame.
+            blocks = [renderer.process(frame) for frame in frames]
+            blocks.append(renderer.drain())
+            self.assertIsNone(renderer.drain())
+            self.assertEqual([(b.start_sample, b.sample_count, b.codec_valid, b.filter_tail) for b in blocks],
+                             [(-577, 1536, (577, 1536), False), (959, 1152, (0, 577), True),
+                              (2111, 1278, (0, 1278), True)])
+            for block in blocks:
+                self.assertEqual((len(block.planes), block.native_profile, block.delay_samples), (2, 2, 1023))
+            for plane in blocks[-1].planes:
+                self.assertGreater(max(map(abs, plane)), 0.01)
+
+            renderer.reset(config.epoch)
+            renderer.add_head_pose(0, (0.5 ** 0.5, 0, 0, 0.5 ** 0.5))
+            turned = [renderer.process(frame) for frame in frames]
+            self.assertNotEqual(turned[-1].planes, blocks[-2].planes)
+            renderer.reset(config.epoch)
+            renderer.select_filters("oar-ambient")
+            renderer.process(frames[0])
+            renderer.select_filters("oar-direct")
+            renderer.process(frames[1])
+            # The old response outlasts the new set, requiring the drain retry.
+            self.assertEqual(renderer.drain().sample_count, 8191 + 1023 - 1152)
+            renderer.reset(config.epoch)
+            self.assertEqual([renderer.process(f) for f in frames] + [renderer.drain()], blocks)
+
+        if available["scene_binaural"]:
+            # Route the same profile's 7.1.4 PCM by speaker identity through
+            # the public scene path, independent of the native binaural adapter.
+            with self.library.renderer("7.1.4", sample_rate=config.sample_rate, epoch=config.epoch, **native) as bed, \
+                    self.library.renderer("binaural", **ears) as reference:
+                ids = tuple(range(1, len(bed.speakers) + 1))
+                element = ooa.scene.Element(1, "direct_speakers", ids, bed.speakers)
+                for frame, actual in zip(frames, blocks):
+                    b = bed.process(frame)
+                    scene = ooa.scene.SceneFrame(config.epoch, config.sample_rate, b.start_sample, b.sample_count,
+                                                 b.codec_valid, ids, b.planes, (element,))
+                    self.assertEqual(actual.planes, reference.process(scene).planes)
+                self.assertEqual(blocks[-1].planes, reference.drain().planes)
 
     def test_scene_rendering_of_copies_and_native_frames(self):
         self.require("scene_render", "adm_read")

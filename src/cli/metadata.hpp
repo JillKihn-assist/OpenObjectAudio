@@ -16,6 +16,7 @@ void require(ooa_status status, const char *operation);
 json::value timestamp(ooa_time);
 json::value valid_range(ooa_range);
 json::value speaker(const ooa_speaker &);
+json::object ear(uint32_t channel);
 json::array speaker_list(ooa_array);
 json::object configuration(const ooa_stream_config &, uint64_t accepted_epoch);
 json::object frame_metadata(const ooa_api_v1 &, const ooa_frame *, const ooa_frame_info &,

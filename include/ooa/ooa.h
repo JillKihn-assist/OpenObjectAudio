@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 5u
+#define OOA_ABI_MINOR 6u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -47,6 +47,7 @@ enum {
 typedef struct ooa_decoder ooa_decoder;
 typedef struct ooa_frame ooa_frame;
 typedef struct ooa_renderer ooa_renderer;
+typedef struct ooa_render_plan ooa_render_plan;
 
 /* Extensible structures use natural alignment. Zero inputs, set struct_size to
    actual capacity. Required flags default to zero. Outputs preserve capacity and
@@ -221,7 +222,11 @@ enum {
     OOA_STAGE_OAR_RENDER
 };
 enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, OOA_CAP_ISF, OOA_CAP_REALTIME,
-       OOA_CAP_IAMF_DECODE, OOA_CAP_OAR_RENDER, OOA_CAP_ADM_READ, OOA_CAP_SCENE_BINAURAL };
+       OOA_CAP_IAMF_DECODE, OOA_CAP_OAR_RENDER, OOA_CAP_ADM_READ, OOA_CAP_SCENE_BINAURAL,
+       OOA_CAP_OAMD_BINAURAL, OOA_CAP_OAMD_PREPARE };
+/* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
+   OAMD_PREPARE covers only the split loudspeaker path below. The general
+   OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
 /* ABI 1.5 adds OOA_CAP_SCENE_BINAURAL: OOA_SCENE_PROFILE renders to
    OOA_BINAURAL through liboar's binaural renderer. */
 /* For OOA_CAP_OAMD_RENDER, a known profile selects one algorithm. The query
@@ -698,7 +703,12 @@ typedef struct {
        delays the output by the block length less one, part of delay_samples
        in ooa_render_result. renderer_drain reports NEED_OUTPUT for the tail
        that renderer_drain_audio delivers. renderer_speaker returns
-       OOA_UNSUPPORTED for an ear. Other layouts take 0. */
+       OOA_UNSUPPORTED for an ear. Other layouts take 0.
+       ABI 1.6 also accepts OOA_OAMD_PROFILE with OOA_BINAURAL at 48 kHz.
+       Native options apply to a 7.1.4 stage. The ears use the matching
+       virtual speaker roles. Samples outside codec_valid are muted before
+       filtering. The returned interval describes input time; subtract
+       delay_samples from start_sample to place the output on that clock. */
     uint32_t binaural_block_samples, binaural_reserved;
     /* ABI 1.5, with OOA_BINAURAL: the name of a filter set that the function
        binaural_filters lists, or NULL for oar-ambient. An unknown name, or any
@@ -1260,7 +1270,7 @@ typedef struct {
     /* ABI 1.5. The filter sets from index 0; an index past the last returns
        OOA_INVALID_ARGUMENT and a library without liboar OOA_UNSUPPORTED. */
     ooa_status(OOA_CALL* binaural_filters)(uint32_t index, ooa_binaural_filters_view*);
-    /* Takes the named filter set of an OOA_SCENE_PROFILE renderer for
+    /* Takes the named filter set of a scene or native OAMD renderer for
        OOA_BINAURAL from the next frame on: the sound of the frames that follow
        passes it, and the sound before rings out through the sets it entered.
        The tail that renderer_drain reports covers both. The set stays in
@@ -1268,7 +1278,7 @@ typedef struct {
        OOA_INVALID_ARGUMENT and changes nothing; other renderers return
        OOA_UNSUPPORTED. */
     ooa_status(OOA_CALL* renderer_set_binaural_filters)(ooa_renderer*, const char* name);
-    /* Adds a head pose to a renderer for OOA_BINAURAL, of OOA_SCENE_PROFILE or
+    /* Adds a head pose to a renderer for OOA_BINAURAL, of scene, OAMD or
        oar_create: sources keep their place in the scene while the head turns,
        except IAMF elements that are head-locked or rendered as stereo. Give
        poses in order of time, in advance of the frames they apply to; one for
@@ -1283,6 +1293,22 @@ typedef struct {
        reserved field returns OOA_INVALID_ARGUMENT, and a renderer for
        loudspeakers OOA_UNSUPPORTED. */
     ooa_status(OOA_CALL* renderer_add_head_pose)(ooa_renderer*, const ooa_head_pose*);
+    /* ABI 1.6. A worker owns each plan. Create, prepare, replace and destroy
+       on the worker. Serialize all uses of a given plan. Separate plans may
+       execute while the worker prepares later frames on the same renderer. */
+    ooa_status(OOA_CALL* render_plan_create)(ooa_render_plan**);
+    void(OOA_CALL* render_plan_destroy)(ooa_render_plan*);
+    /* OOA_OAMD_PROFILE loudspeakers only. Success advances the renderer by
+       one frame and retains its PCM until the next prepare or destroy.
+       required_frames and timing describe the plan; no samples are written.
+       Failure empties the plan. Completed plans survive renderer reset and
+       destruction. Hosts discard stale epochs before handing off to audio. */
+    ooa_status(OOA_CALL* renderer_prepare)(ooa_renderer*, const ooa_frame*, ooa_render_plan*, ooa_render_result*);
+    /* Execute only is callback-safe: no allocation, release, I/O or locks.
+       Writes one complete frame, including preroll. A short buffer is
+       retryable. On numeric overflow discard all output. Execution can be
+       repeated and never advances the renderer. */
+    ooa_status(OOA_CALL* render_plan_execute)(const ooa_render_plan*, const ooa_audio_buffer*, ooa_render_result*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

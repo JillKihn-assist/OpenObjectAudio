@@ -418,8 +418,7 @@ class Render {
         std::vector<uint32_t> roles;
         for (uint32_t i = 0; i < channels; ++i) {
             if (binaural) {
-                speakers.push_back(object{{"role", nullptr}, {"name", i ? "right_ear" : "left_ear"},
-                                          {"custom_id", 0}, {"polar", nullptr}});
+                speakers.push_back(ear(i));
                 continue;
             }
             auto v = sized<ooa_speaker_view>();

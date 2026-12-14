@@ -325,6 +325,7 @@ static double carried(const RampLog* log, int64_t until) {
 typedef struct {
     ooa_decoder* decoder;
     ooa_renderer* renderer;
+    ooa_render_plan* plan;
     uint32_t layout, programme, channels;
     uint64_t epoch;
     int configured;   /* A configuration is active: the next one needs a new epoch. */
@@ -395,6 +396,13 @@ static ooa_status render(Player* p, const ooa_frame* frame, int keep) {
         ramp_log_frame(&p->ramps, frame, p->base);
         if (p->configs <= 1)
             p->missing_predecessor += (uint32_t)lacks_predecessor(frame);
+        if (p->plan) {
+            ooa_render_result prepared = INIT(ooa_render_result);
+            ooa_status status = api.renderer_prepare(p->renderer, frame, p->plan, &prepared);
+            if (status != OOA_OK) return status;
+            CHECK(prepared.epoch == p->epoch && prepared.required_frames && !prepared.output_frames);
+            capacity = prepared.required_frames;
+        }
     }
     for (;;) {
         float* planes[max_channels];
@@ -404,8 +412,13 @@ static ooa_status render(Player* p, const ooa_frame* frame, int keep) {
             planes[c] = storage + (size_t)c * capacity;
         ooa_audio_buffer buffer = {sizeof(buffer), p->channels, capacity, planes, NULL};
         ooa_render_result result = INIT(ooa_render_result);
-        const ooa_status status = frame ? api.renderer_process(p->renderer, frame, &buffer, &result)
-                                        : api.renderer_drain(p->renderer, &result);
+        ooa_status status;
+        if (!frame)
+            status = api.renderer_drain(p->renderer, &result);
+        else if (p->plan)
+            status = api.render_plan_execute(p->plan, &buffer, &result);
+        else
+            status = api.renderer_process(p->renderer, frame, &buffer, &result);
         if (status == OOA_BUFFER_TOO_SMALL) {
             capacity = result.required_frames;
             free(storage);
@@ -581,6 +594,7 @@ static Player open_player(uint32_t programme, uint32_t layout, Output* out, uint
 static void close_player(Player* p) {
     forget_history(p);
     free(p->ramps.ramps);
+    api.render_plan_destroy(p->plan);
     api.renderer_destroy(p->renderer);
     api.decoder_destroy(p->decoder);
 }
@@ -600,10 +614,10 @@ static void seek(Player* p, const Stream* s, uint32_t first, int64_t keep_from) 
     p->keep_from = keep_from;
 }
 
-static Output play_all(const Stream* s, uint32_t layout, uint32_t channels, size_t chunk, Output* decoded) {
+static Output play_all(const Stream* s, uint32_t layout, uint32_t channels, size_t chunk, int prepared) {
     Output out = output_new(s, channels);
     Player p = open_player(0, layout, &out, 1);
-    p.decoded = decoded;
+    if (prepared) CHECK(api.render_plan_create(&p.plan) == OOA_OK);
     push(&p, s->bytes, s->size, chunk);
     finish(&p);
     close_player(&p);
@@ -796,10 +810,10 @@ int main(int argc, char** argv) {
     require_coverage(&decoded_reference, 0, end, 1);
     comparator_controls(&reference, 0, end);
 
-    /* Byte chunking changes nothing. */
+    /* Compare a reusable plan with the synchronous whole-stream reference. */
     const size_t chunks[] = {1, 7, 4096};
     for (size_t i = 0; i < sizeof(chunks) / sizeof(chunks[0]); ++i) {
-        Output chunked = play_all(&s, layout, channels, chunks[i], NULL);
+        Output chunked = play_all(&s, layout, channels, chunks[i], 1);
         require_coverage(&chunked, 0, end, 1);
         const Difference d = compare(&reference, &chunked, 0, end);
         printf("chunks of %zu bytes: max difference %g over %lld samples\n", chunks[i], d.max_abs,
@@ -854,7 +868,7 @@ int main(int argc, char** argv) {
     /* A target switch from 5.1.4 to 9.1.6 at the frame that starts access unit
        k: a new renderer, first rendering the last `warm` frames (discarded).
        One unit after a restart, fewer frames of the new configuration exist. */
-    Output reference_916 = play_all(&s, OOA_9_1_6, 16, s.size, NULL);
+    Output reference_916 = play_all(&s, OOA_9_1_6, 16, s.size, 0);
     require_coverage(&reference_916, 0, end, 1);
     printf("target switch at sample | retained frames rendered first (asked) | max difference from the switch | "
            "gain difference carried to the switch | output identical after the switch\n");
@@ -863,6 +877,7 @@ int main(int argc, char** argv) {
         for (uint32_t warm = 0; warm <= MAX_WARM; ++warm) {
             Output before = output_new(&s, channels), after = output_new(&s, 16);
             Player p = open_player(0, layout, &before, 1);
+            CHECK(api.render_plan_create(&p.plan) == OOA_OK);
             p.switch_layout = OOA_9_1_6;
             p.switch_sample = (int64_t)switches[w] * unit;
             p.switch_out = &after;
@@ -904,6 +919,8 @@ int main(int argc, char** argv) {
         const int64_t at = (int64_t)k * unit, until = unit_ends[k];
         CHECK(until - at >= 2);
         for (int cycle = 0; cycle < 200; ++cycle) {
+            /* First pass uses renderer_process. Reuse one plan for all subsequent seeks. */
+            if (cycle == 1) CHECK(api.render_plan_create(&p.plan) == OOA_OK);
             memset(out.written, 0, (size_t)out.length);
             seek(&p, &s, k - pre, at);
             push(&p, s.bytes + s.offsets[k - pre], s.offsets[k + 2] - s.offsets[k - pre], 4096);

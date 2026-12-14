@@ -180,13 +180,16 @@ class RenderedBlock:
     codec_valid: Tuple[Optional[int], Optional[int]]  # Frame-relative; None is an open edge.
     planes: Tuple[array.array, ...]
     native_profile: Optional[int] = None  # The native OAMD algorithm that rendered it, when one did.
+    delay_samples: int = 0  # Renderer delay, separate from the decoder's delay.
+    filter_tail: bool = False  # Includes both decoder tail frames and the renderer's drain output.
 
     @property
     def sample_count(self) -> int:
         return len(self.planes[0]) if self.planes else 0
 
     def valid(self) -> Tuple[array.array, ...]:
-        """The planes cut to codec_valid."""
+        """The planes cut to codec_valid. For delayed binaural audio, join the
+        full blocks and drain output before applying the delay and trimming."""
         begin = self.codec_valid[0] or 0
         end = self.sample_count if self.codec_valid[1] is None else self.codec_valid[1]
         return tuple(p[begin:end] for p in self.planes)
@@ -220,7 +223,8 @@ def render_call(library, channels: int, capacity: int, call, fail) -> Optional[R
         valid = result.codec_valid
         return RenderedBlock(result.start_sample, (valid.begin if valid.begin_known else None,
                                                    valid.end if valid.end_known else None), tuple(copies),
-                             result.native_profile if result.native_profile_known else None)
+                             result.native_profile if result.native_profile_known else None,
+                             result.delay_samples, bool(result.filter_tail))
     fail(BUFFER_TOO_SMALL)
 
 
@@ -415,8 +419,9 @@ class Renderer:
     delayed by delay_samples and drain() returns the tail_samples after the
     last frame; without it a diffuse object raises ooa.Error.
 
-    The scene profile's layout "binaural" renders 48 kHz frames to the left and
-    the right ear through liboar's binaural renderer (feature scene_binaural);
+    Layout "binaural" renders 48 kHz frames to the left and right ear through
+    liboar (feature scene_binaural or oamd_binaural). The OAMD profile uses
+    the selected native algorithm's 7.1.4 output as the virtual speaker feeds.
     speakers is empty. It filters blocks of binaural_block_samples (32 to
     16384, default 256), which adds that less one to delay_samples, and
     drain() returns the filters' tail. binaural_filters names the filter set
@@ -439,14 +444,12 @@ class Renderer:
         if (screen != "default" or decorrelate) and profile != "scene":
             raise ValueError("screen and decorrelate need profile scene")
         binaural = layout == "binaural"
-        if binaural and profile != "scene":
-            raise ValueError("layout binaural needs profile scene")
         if (binaural_block_samples is not None or binaural_filters is not None) and not binaural:
             raise ValueError("binaural_block_samples and binaural_filters need layout binaural")
         block = 256 if binaural_block_samples is None else unsigned("binaural_block_samples", binaural_block_samples, 32)
         if binaural and not 32 <= block <= 16384:
             raise ValueError("binaural_block_samples must be 32 to 16384")
-        library.require("scene_binaural" if binaural else "scene_render" if profile == "scene" else "oamd_render")
+        library.require(f"{profile}_binaural" if binaural else f"{profile}_render")
         self.library = library
         self.layout = layout
         self._handle = P()
@@ -553,7 +556,7 @@ class Renderer:
                            lambda status: self._fail("renderer_process", status))
 
     def drain(self) -> Optional[RenderedBlock]:
-        """Ends the input. A decorrelating or binaural scene renderer returns its tail
+        """Ends the input. A decorrelating or binaural renderer returns its tail
         after the last frame; otherwise there is none and this returns None."""
         if not self.tail_samples:
             result = sized(RenderResult)

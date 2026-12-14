@@ -260,7 +260,8 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(adm_complementary_group),
     OOA_FIELD_END(binaural_filters),
     OOA_FIELD_END(renderer_set_binaural_filters),
-    OOA_FIELD_END(renderer_add_head_pose))
+    OOA_FIELD_END(renderer_add_head_pose), OOA_FIELD_END(render_plan_create),
+    OOA_FIELD_END(render_plan_destroy), OOA_FIELD_END(renderer_prepare), OOA_FIELD_END(render_plan_execute))
 OOA_LAYOUT(ooa_probe_input,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(bytes), OOA_FIELD_END(byte_count),
     OOA_FIELD_END(at_end), OOA_FIELD_END(reserved))

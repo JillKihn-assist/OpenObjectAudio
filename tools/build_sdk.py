@@ -88,7 +88,7 @@ CONFIG_FEATURES = {
     "read": ("decode", "joc", "adm_read"),
     "adm-read": ("adm_read",),
     "full": ("decode", "joc", "scene_render", "oamd_render", "isf", "iamf_decode", "oar_render", "adm_read",
-             "scene_binaural"),
+             "scene_binaural", "oamd_binaural", "oamd_prepare"),
 }
 
 

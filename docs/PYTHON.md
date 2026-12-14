@@ -1,6 +1,6 @@
 # Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线基础声道解码，只依赖 Python 3.9+ 标准库的 `ctypes`。SDK 安装时把它放在 `share/OpenObjectAudio/python/ooa`，CMake 包以 `OpenObjectAudio_PYTHON_DIR` 给出该目录。范围是 E-AC-3 基础与完整场景解码、ADM/BW64 读取、IAMF 解码、场景检查，以及通用场景、原生 OAMD 与 OAR 渲染；播放设备与异步服务不在此封装中。
+`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、ADM/BW64 读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
 
 ```python
 import sys
@@ -27,7 +27,19 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## 加载与能力
 
-`Library(path)` 只加载调用方指定的共享库，以 ABI 1.1 请求函数表（封装只用到其中的入口），并核对主版本、次版本、写入长度和所用函数指针。不满足时抛出 `ooa.Error`（状态 `abi_mismatch`）。`library.abi` 为所加载库实现的 ABI（主、次版本），`library.version` 为库版本。`library.capabilities()` 按 `ooa_capability_query` 的顺序返回当前二进制是否编入 `decode`、`joc`、`scene_render`、`oamd_render`、`isf`、`realtime`、`iamf_decode`、`oar_render`、`adm_read`、`scene_binaural`；早于某项所属 ABI 的库（IAMF/OAR 为 1.3，ADM 为 1.4，场景双耳为 1.5）对该项报告不可用。`library.capability_report()` 另给出 ABI、缺省原生渲染算法和支持的原生算法（逐个查询 `s420-s448-v2`、`ooa-room-v1`、`ooa-isf-reference-v1`、`ooa-isf-916-approx-v1`），字段与 `ooa capabilities` 的同名字段相同。创建解码会话前检查 `decode`，缺失时抛出 `CapabilityError`，其 `feature` 字段给出模块名。
+`Library(path)` 只加载指定的共享库，以 ABI 1.1 为最低版本请求函数表。主版本、次版本、已写入长度或所需函数指针不满足要求时，抛出 `ooa.Error`（`abi_mismatch`）。`library.abi` 为库实际实现的 ABI（主、次版本），`library.version` 为库版本。
+
+`library.capabilities()` 按 C 接口的顺序返回能力名与布尔值。早于下表所列版本的库对相应项返回 `False`。`library.require(name)` 在缺少能力时抛出 `ooa.CapabilityError`，其 `feature` 字段给出能力名。
+
+| ABI | 能力 |
+| --- | --- |
+| 1.1 | `decode`、`joc`、`scene_render`、`oamd_render`、`isf`、`realtime` |
+| 1.3 | `iamf_decode`、`oar_render` |
+| 1.4 | `adm_read` |
+| 1.5 | `scene_binaural` |
+| 1.6 | `oamd_binaural`、`oamd_prepare` |
+
+`library.capability_report()` 另给出 ABI、缺省原生渲染算法和逐个查询所得的原生算法名称与 ID，字段与 `ooa capabilities` 对应。`oamd_prepare` 仅表示 C 接口可分步准备和执行 OAMD 扬声器渲染。Python 的 `Renderer.process()` 在调用线程完成整帧渲染和 PCM 复制，适合离线处理。全局 `realtime` 仍为 `False`。
 
 ## 会话与状态
 
@@ -102,9 +114,41 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 
 `SceneFrame` 可直接检查：`elements` 列出床（每路扬声器身份、侧环绕对）、对象、ADM DirectSpeakers 与原生 OAMD 床／ISF／动态对象，后者带 `native_slot`（床实例与角色、ISF 格式、环与序号、动态序号、LFE 旁路与 JOC 行）；`updates` 列出运动：类型、激活方式、整数与精确端点、首末位置与增益，OAMD 更新另有来源序号与斜坡长度；`sources` 列出 OAMD 来源：所在访问单元、字节与位偏移、生效样本与覆盖终点、对象与动态对象数、LFE、ISF 格式、原始负载与按位置记录的问题。
 
-`library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None)` 创建 `ooa.render.Renderer`：`profile="scene"` 为通用场景渲染器（需要 `scene_render`），`"oamd"` 为原生 OAMD 渲染器（需要 `oamd_render`，`native_profile` 可选 `s420-s448-v2`、`ooa-room-v1`、`ooa-isf-reference-v1`、`ooa-isf-916-approx-v1`）。`layout` 取 `2.0`、`5.1`、`5.1.2`、`5.1.2-top-front`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`9.1.6`，`speakers` 给出输出顺序。场景渲染器的 `screen` 是 ADM screenRef 与 screenEdgeLock 使用的实际屏幕：`"default"`（BS.2076 默认屏幕）、`ooa.scene.PolarScreen`／`CartesianScreen`，或 None（两者都不改变位置）。`decorrelate=True` 按 BS.2127 渲染 ADM diffuse（`AdmReader` 元数据的 `diffuse` 为真时需要）：`delay_samples`（255）与 `tail_samples`（511）给出延迟与尾部，`drain()` 返回最后一帧之后的尾部 `RenderedBlock`；未开启时带 diffuse 的对象抛出 `ooa.Error`。场景渲染器的 `layout="binaural"`（需要 `scene_binaural`）把 48 kHz 帧渲染为左、右耳两路，`speakers` 为空；`binaural_block_samples`（32–16384，缺省 256）是双耳滤波的块长，`delay_samples` 为块长减一，`drain()` 返回滤波器尾部。`library.binaural_filters()` 列出各套命名滤波器（`BinauralFilterSet`：名称、说明、来源、SHA-256、采样率、长度、阶），`binaural_filters` 参数选择一套（缺省 `oar-ambient`），`select_filters(name)` 在两帧之间换用另一套，之前的声音在原来的一套中衰减完。`add_head_pose(sample, (w, x, y, z))` 按时间顺序加入听者的头部姿态，坐标与插值见[头部姿态](rendering.md#头部姿态)，`reset()` 丢弃它们。`process(frame)` 返回 Python 自有的 `RenderedBlock`（另记实际执行的原生算法）；`reset(epoch)` 清空历史并接受该 epoch 的帧；`drain()` 结束输入，没有尾部时返回 `None`。
+`library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None)` 创建 `ooa.render.Renderer`。扬声器目标包括 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4` 与 `9.1.6`，通用场景另有 `5.1.2-top-front`。`speakers` 给出输出顺序。
 
-**复制与持有**：
+- `profile="scene"` 使用通用场景渲染器（`scene_render`）。`screen` 指定 ADM screenRef 与 screenEdgeLock 使用的实际屏幕，可用 `"default"`（BS.2076 默认屏幕）、`ooa.scene.PolarScreen`、`CartesianScreen` 或 `None`（保留原始位置）。`decorrelate=True` 为 ADM diffuse 启用 BS.2127 去相关，增加 255 样本直达声延迟和 511 样本尾音。含 diffuse 的对象需要启用此项。
+- `profile="oamd"` 使用原生 OAMD 渲染器（`oamd_render`），消费 `decoder(intent="scene", native=True)` 交付的原生帧。`native_profile` 可选 `s420-s448-v2`、`ooa-room-v1`、`ooa-isf-reference-v1` 或 `ooa-isf-916-approx-v1`。各算法的适用范围见[原生渲染合同](rendering-oamd.md)。
+
+`process(frame)` 返回 Python 自有的 `RenderedBlock`。`native_profile` 为实际执行的原生算法 ID，通用场景为 `None`。`delay_samples` 给出渲染器延迟，解码器延迟见 `StreamConfig.delay_samples`。`filter_tail` 沿用输入帧的滤波尾帧标记，渲染器 `drain()` 排出的尾音也带此标记。`drain()` 结束输入，交付剩余尾音，排空后返回 `None`。`reset(epoch)` 清空历史并接受该 epoch 的帧。
+
+### 双耳输出
+
+`layout="binaural"` 输入为 48 kHz，`planes` 按左耳、右耳排列，`speakers` 为空。`profile="scene"` 需要 `scene_binaural`。`profile="oamd"` 需要 `oamd_binaural`，按所选原生算法先渲染到 7.1.4，再按扬声器身份送入 liboar 的双耳滤波器。
+
+以下示例读取单一配置的 JOC 裸流，列出各输出块和尾音在源时钟上的起始样本与长度。
+
+```python
+with library.decoder(intent="scene", native=True) as decoder:
+    events = decoder.decode(ooa.read_chunks("input.ec3"))
+    config = next(events)
+    with library.renderer("binaural", profile="oamd", native_profile="ooa-room-v1",
+                          sample_rate=config.sample_rate, epoch=config.epoch,
+                          binaural_filters="oar-direct", binaural_block_samples=256) as renderer:
+        for frame in events:
+            with frame:
+                block = renderer.process(frame)
+                print(block.start_sample - block.delay_samples, block.sample_count, block.native_profile)
+        tail = renderer.drain()
+        if tail is not None:
+            print(tail.start_sample - tail.delay_samples, tail.sample_count)
+```
+
+`binaural_block_samples` 是双耳滤波块长（32–16384，缺省 256），增加块长减一的延迟。`codec_valid` 仍描述输入帧的有效区间，区间外的输入在进入滤波器前静音。对齐时间时，每块首样本位于源时钟的 `start_sample - delay_samples`。拼接完整的 `planes` 和 `drain()` 返回的尾音后，再按所需时段裁剪。逐帧调用 `valid()` 会截掉延迟到后续块的声音。
+
+`library.binaural_filters()` 列出命名滤波器的名称、说明、来源、SHA-256、采样率、长度和阶。`binaural_filters` 缺省为 `oar-ambient`。`select_filters(name)` 在两帧之间切换，旧滤波器继续输出其余响。`tail_samples` 按当前滤波器计算，旧滤波器仍有余响时 `drain()` 可能返回更长的尾音。`add_head_pose(sample, (w, x, y, z))` 在送入对应帧前按源样本时间顺序设置听者姿态，坐标与插值见[头部姿态](rendering.md#头部姿态)。`reset(epoch)` 丢弃姿态和滤波历史，保留滤波器选择。
+
+### 复制与持有
+
 - 复制（缺省）：解码会话、`AdmReader.read()` 与 `IamfFrame.copy()` 交付的 `Frame`、`SceneFrame`、`IamfNative` 以及渲染得到的 `RenderedBlock` 都是 Python 对象，与库、会话、读取器和渲染器的寿命无关。`Renderer.process()` 接受 `SceneFrame` 时先经 `frame_create` 在库内重建原生帧（床、物理与 ADM polar／Cartesian 对象、ADM DirectSpeakers；原生 OAMD 元素不能重建，需要原生帧），渲染后即释放。
 - 持有：`native=True` 的解码会话、`AdmReader.read_native()` 与 `IamfReader` 交付 `ooa.scene.NativeFrame`，各持有一个库内帧引用，直到 `release()`、离开 `with` 或被回收；渲染器直接消费它们，不再复制 PCM。释放之后再用会抛出 `ClosedError`，此前得到的副本不受影响。
 
@@ -117,3 +161,5 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 ## 测试
 
 [安装消费工程](../tests/installed/README.md)中的 `ooa.installed_python` 使用安装后的库、包和 CLI 运行 `tests/python_wrapper_tests.py`：函数表与能力（核心 SDK 中验证 `CapabilityError`）；`from ooa import *` 导出文档中使用的名称；`c_api_mono.ac3`、`coupled_core.ac3` 的 PCM 与 CLI 逐位一致，1、7、4096 字节分块与整块相同；节目 0、1、7 的选择与 CLI 一致且互不相同；16 个具名信号的身份与顺序；缺席节目与超范围节目的错误；超出 C 类型的整数被拒绝；配置变化的 epoch 与各段 PCM，以及从 `2⁶⁴−1` 回绕到 `0`；200 次 decode/reset 后不残留旧配置；手动 push/receive、END 重复、reset 重放；重复 close、关闭后使用、异常退出、截断输入，以及示例程序的输出。完整 SDK 通过 `OOA_TEST_FIXTURE` 使用构建树的 `ooa_cli_fixture` 生成多节目输入。完整场景用 `c_api_room.ec3` 检验：`inspect` 意图的元素、更新与来源和 CLI `inspect` 逐帧相同，原生 OAMD 渲染（缺省与 `ooa-room-v1`）的 5.1.4 输出与 CLI `render` 写出的 WAVE 逐位相同。给出 `OOA_ADM_FIXTURE_DIR`（`ooa_adm_c_api_fixture` 写入的目录）时另测 ADM 读取：节目、长度、TrackUID、CHNA 行与对象路径；PCM 与 DirectSpeakers 字段；运动的精确分数时刻；seek、position、关闭后的帧与元数据；路径、bytes、memoryview 与文件对象读出相同的帧，文件对象不被关闭；节目缺席、XML 损坏与文件读取异常的诊断；同一 ADM 帧的 Python 副本（经 `frame_create` 重建）与原生帧渲染结果逐位相同，高度床各扬声器只在自己的输出声道出现，渲染器 epoch 不符时拒绝、reset 后恢复。
+
+ABI 1.6 的原生双耳测试以同一份 `c_api_room.ec3` 为输入，将 `ooa-room-v1` 的双耳 PCM 与先输出 7.1.4、再以具名声道床送入通用场景双耳渲染器的 PCM 逐样本对照，覆盖解码器尾帧、渲染尾音、算法 ID、延迟、有效区间、头部姿态、切换滤波器及重置重放。

@@ -14,6 +14,7 @@ extern "C" {
 #include <charconv>
 #include <array>
 #include <cstddef>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -43,7 +44,7 @@ const std::map<std::string, std::pair<uint32_t, unsigned>> targets{
     {"5.1.2", {OOA_5_1_2_TOP_SIDE, 8}}, {"5.1.2-top-front", {OOA_5_1_2_TOP_FRONT, 8}},
     {"5.1.4", {OOA_5_1_4, 10}},         {"7.1", {OOA_7_1, 8}},
     {"7.1.2", {OOA_7_1_2_TOP_SIDE, 10}}, {"7.1.4", {OOA_7_1_4, 12}},
-    {"9.1.6", {OOA_9_1_6, 16}}};
+    {"9.1.6", {OOA_9_1_6, 16}},         {"binaural", {OOA_BINAURAL, 2}}};
 // Every selectable native render profile in ooa.h (ID 0 is historical and never
 // supported). render accepts these names and capabilities queries each one.
 const std::map<std::string, uint32_t> native_profiles{
@@ -64,13 +65,14 @@ void usage() {
                  "ooa render INPUT [--stream N] [--programme N | --presentation ID] "
                  "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2,7.1.4,9.1.6,binaural} "
                  "[--base | --native-profile {s420-s448-v2,ooa-room-v1,ooa-isf-reference-v1,ooa-isf-916-approx-v1}] "
-                 "--output FILE.wav [--overwrite]\n"
+                 "[--binaural-filters NAME] --output FILE.wav [--overwrite]\n"
                  "--stream N selects the container stream by index.\n"
                  "--programme N selects an independent E-AC-3 programme within that stream (0-7, default 0).\n"
                  "--presentation ID selects an IAMF mix presentation by its mix_presentation_id "
                  "(default: the first in the stream).\n"
                  "programmes lists the independent programmes observed in the stream's first complete access unit,\n"
                  "or the mix presentations of a raw IAMF file.\n"
+                 "E-AC-3 binaural output requires a 48 kHz JOC scene and renders through virtual 7.1.4 speakers.\n"
                  "A raw IAMF file (OBUs starting with an IA sequence header) renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4,\n"
                  "9.1.6 or binaural; decode, --base and --native-profile apply to E-AC-3 input.\n"
                  "A WAVE, RF64 or BW64 file with ADM metadata (an axml, bxml, sxml or chna chunk) is read by the\n"
@@ -79,7 +81,7 @@ void usage() {
                  "--complementary AO_ID presents that audioObject instead of its complementary group's default.\n"
                  "An ADM file renders to every LAYOUT of the list above, binaural at 48 kHz.\n"
                  "--binaural-filters NAME selects the filter set of a binaural render; capabilities lists them\n"
-                 "(default: oar-ambient for ADM, each element's own for IAMF).\n";
+                 "(default: oar-ambient for JOC and ADM, each element's own for IAMF).\n";
 }
 Options parse(int argc, char **argv) {
     Options o;
@@ -137,7 +139,7 @@ Options parse(int argc, char **argv) {
     }
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
-    if (render && !targets.contains(o.target) && o.target != "binaural") throw po::error("unknown target layout");
+    if (render && !targets.contains(o.target)) throw po::error("unknown target layout");
     if (vars.count("binaural-filters") && (o.target != "binaural" || o.binaural_filters.empty()))
         throw po::error("--binaural-filters names a filter set for --target binaural");
     if (vars.count("native-profile")) {
@@ -273,6 +275,12 @@ void programmes(const Options &options) {
                          {"syncframes", info.syncframe_count}});
     }
 }
+ooa_api_v1 load_api() {
+    // The CLI uses the ABI 1.5 table. Newer render targets are discovered by capability.
+    ooa_api_v1 api{};
+    require(ooa_get_api(OOA_ABI_MAJOR, 5, sizeof(api), &api), "ooa_get_api");
+    return api;
+}
 bool has_filter_catalogue(const ooa_api_v1 &api) {
     return api.written_size >= offsetof(ooa_api_v1, binaural_filters) + sizeof(api.binaural_filters) &&
            api.binaural_filters;
@@ -310,9 +318,10 @@ void require_binaural_filters(const ooa_api_v1 &api, const std::string &name) {
 }
 void capabilities(const ooa_api_v1 &api, bool library_path) {
     // ooa_capability_query features in enum order.
-    static const char *names[] = {"decode", "joc",         "scene_render", "oamd_render", "isf",
-                                  "realtime", "iamf_decode", "oar_render",  "adm_read",    "scene_binaural"};
-    static_assert(std::size(names) == OOA_CAP_SCENE_BINAURAL + 1);
+    static const char *names[] = {"decode",       "joc",            "scene_render",  "oamd_render",
+                                  "isf",          "realtime",       "iamf_decode",   "oar_render",
+                                  "adm_read",     "scene_binaural", "oamd_binaural", "oamd_prepare"};
+    static_assert(std::size(names) == OOA_CAP_OAMD_PREPARE + 1);
     object features;
     value native_profile;
     std::string version;
@@ -322,7 +331,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
         auto info = sized<ooa_capability_info>();
         const auto status = api.query_capability(&query, &info);
         if (status == OOA_UNSUPPORTED) {
-            features[names[i]] = false; // An earlier build of the same ABI minor.
+            features[names[i]] = false; // An earlier library may not recognise this feature.
             continue;
         }
         require(status, "query_capability");
@@ -502,6 +511,8 @@ class Consumer {
     bool inspect_{}, render_{};
     json::array speakers_;
     std::vector<uint32_t> roles_;
+    std::vector<std::vector<float>> rendered_;
+    std::deque<Interval> pending_;
 
     fs::path stage(const fs::path &path) {
         if (fs::exists(path) && fs::equivalent(path, options_.input))
@@ -520,11 +531,59 @@ class Consumer {
         }
         require(status, name);
     }
+    ooa_render_result render(const ooa_frame *frame, uint32_t count, std::vector<Plane> &planes) {
+        rendered_.resize(speakers_.size());
+        planes.clear();
+        std::vector<float *> outputs;
+        for (auto &channel : rendered_) {
+            channel.resize(count);
+            outputs.push_back(channel.data());
+            planes.push_back({channel.data(), 1});
+        }
+        auto b = sized<ooa_audio_buffer>();
+        b.channel_count = static_cast<uint32_t>(outputs.size());
+        b.planes = outputs.data();
+        b.frame_capacity = count;
+        auto rr = sized<ooa_render_result>();
+        if (frame)
+            fail(api_.renderer_process(renderer_.get(), frame, &b, &rr), true, "renderer_process");
+        else
+            fail(api_.renderer_drain_audio(renderer_.get(), &b, &rr), true, "renderer_drain_audio");
+        return rr;
+    }
+    // Container and codec cuts select source samples. A delayed renderer can
+    // deliver them in a later frame or in the drain, whose extra decay is outside the edit.
+    json::array write_pending(std::span<const Plane> planes, int64_t start, uint32_t count) {
+        json::array slices;
+        while (!pending_.empty() && pending_.front().begin < start + count) {
+            auto &span = pending_.front();
+            if (span.begin < start) throw std::runtime_error("renderer skipped requested source samples");
+            const auto end = std::min(span.end, start + count);
+            const auto length = static_cast<uint32_t>(end - span.begin);
+            slices.push_back(object{{"source_sample", span.begin}, {"output_sample", wave_->samples()}, {"samples", length}});
+            wave_->append(planes, static_cast<uint32_t>(span.begin - start), length);
+            exported_ += length;
+            span.begin = end;
+            if (span.begin == span.end) pending_.pop_front();
+        }
+        return slices;
+    }
     void finish_segment() {
         if (renderer_) {
             auto result = sized<ooa_render_result>();
             auto status = api_.renderer_drain(renderer_.get(), &result);
+            if (status == OOA_NEED_OUTPUT) {
+                std::vector<Plane> planes;
+                const auto tail = render(nullptr, result.required_frames, planes);
+                emit(*report_, {{"type", "tail"},
+                                {"start_sample", tail.start_sample},
+                                {"samples", tail.output_frames},
+                                {"delay_samples", tail.delay_samples},
+                                {"written", write_pending(planes, tail.start_sample - tail.delay_samples, tail.output_frames)}});
+                status = api_.renderer_drain(renderer_.get(), &result);
+            }
             if (status != OOA_END) fail(status, true, "renderer_drain");
+            if (!pending_.empty()) throw std::runtime_error("renderer ended before the requested source samples");
             renderer_.reset();
         }
         if (wave_) {
@@ -551,12 +610,23 @@ class Consumer {
             rc.native_profile_known = options_.native_profile.has_value();
             rc.native_profile = options_.native_profile.value_or(0);
             rc.sample_rate = c.sample_rate;
-            rc.layout = targets.at(options_.target).first;
+            const auto [layout, channels] = targets.at(options_.target);
+            rc.layout = layout;
+            if (layout == OOA_BINAURAL) {
+                if (c.sample_rate != 48000)
+                    throw std::runtime_error("binaural rendering takes 48 kHz; this stream has " +
+                                             std::to_string(c.sample_rate) + " Hz");
+                rc.binaural_filters = options_.binaural_filters.c_str();
+            }
             ooa_renderer *r = nullptr;
             require(api_.renderer_create(&rc, &r), "renderer_create");
             renderer_.reset(r);
             speakers_.clear();
-            for (uint32_t i = 0; i < targets.at(options_.target).second; ++i) {
+            for (uint32_t i = 0; i < channels; ++i) {
+                if (layout == OOA_BINAURAL) {
+                    speakers_.push_back(ear(i));
+                    continue;
+                }
                 auto v = sized<ooa_speaker_view>();
                 fail(api_.renderer_speaker(r, i, &v), true, "renderer_speaker");
                 speakers_.push_back(speaker(v.speaker));
@@ -657,24 +727,13 @@ class Consumer {
         auto start = info.start_sample;
         auto count = info.sample_count;
         auto valid = info.codec_valid;
-        std::vector<std::vector<float>> storage;
+        uint32_t delay = 0;
         if (render_) {
-            storage.resize(roles_.size(), std::vector<float>(count));
-            std::vector<float *> outputs;
-            for (auto &channel : storage)
-                outputs.push_back(channel.data());
-            auto b = sized<ooa_audio_buffer>();
-            b.channel_count = static_cast<uint32_t>(outputs.size());
-            b.planes = outputs.data();
-            b.frame_capacity = count;
-            auto rr = sized<ooa_render_result>();
-            fail(api_.renderer_process(renderer_.get(), frame, &b, &rr), true, "renderer_process");
+            const auto rr = render(frame, count, planes);
             start = rr.start_sample;
             count = rr.output_frames;
             valid = rr.codec_valid;
-            planes.clear();
-            for (auto p : outputs)
-                planes.push_back({p, 1});
+            delay = rr.delay_samples;
             row["render"] = object{{"start_sample", start},
                                    {"native_profile", rr.native_profile_known ? value(rr.native_profile) : value(nullptr)},
                                    {"output_frames", count},
@@ -690,31 +749,33 @@ class Consumer {
             const auto mask = ordered_mask(roles_);
             wave_ = std::make_unique<WaveFile>(stage(segment_), info.sample_rate,
                                                static_cast<int>(planes.size()), mask);
-            emit(*report_, {{"type", "segment"},
-                            {"config", config_},
-                            {"file", segment_.filename().string()},
-                            {"channels", planes.size()},
-                            {"rate", info.sample_rate},
-                            {"wave_mask", planes.size() > 2 || info.sample_rate > 48000 ? mask : 0},
-                            {"speakers", speakers_},
-                            {"signal_ids", render_ ? value(nullptr) : row.at("signal_ids")},
-                            {"target", render_ ? value(options_.target) : value(nullptr)}});
+            object segment{{"type", "segment"},
+                           {"config", config_},
+                           {"file", segment_.filename().string()},
+                           {"channels", planes.size()},
+                           {"rate", info.sample_rate},
+                           {"wave_mask", planes.size() > 2 || info.sample_rate > 48000 ? mask : 0},
+                           {"speakers", speakers_},
+                           {"signal_ids", render_ ? value(nullptr) : row.at("signal_ids")},
+                           {"target", render_ ? value(options_.target) : value(nullptr)}};
+            if (options_.target == "binaural") {
+                segment["render_profile"] = "oamd";
+                segment["virtual_layout"] = "7.1.4";
+                segment["binaural_filters"] = options_.binaural_filters;
+                segment["delay_samples"] = delay;
+                segment["delay_compensated"] = true;
+            }
+            emit(*report_, std::move(segment));
         }
-        json::array slices;
-        const auto write = [&](int64_t begin, int64_t end) {
-            if (begin >= end) return;
-            auto length = static_cast<uint32_t>(end - begin);
-            slices.push_back(
-                object{{"source_sample", begin}, {"output_sample", wave_->samples()}, {"samples", length}});
-            wave_->append(planes, static_cast<uint32_t>(begin - start), length);
-            exported_ += length;
+        const auto select = [&](int64_t begin, int64_t end) {
+            if (begin < end) pending_.push_back({begin, end});
         };
         if (input_.raw())
-            write(start, start + count);
+            select(start, start + count);
         else
             cuts_.intersect(start + (valid.begin_known ? valid.begin : 0),
-                            start + (valid.end_known ? valid.end : count), write);
-        row["written"] = std::move(slices);
+                            start + (valid.end_known ? valid.end : count), select);
+        row["written"] = write_pending(planes, start - delay, count);
         emit(*report_, std::move(row));
     }
 };
@@ -734,9 +795,7 @@ int run_iamf(const Options &options) {
     if (options.command == "render" && !iamf_target(options.target))
         throw po::error("IAMF renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4, 9.1.6 or binaural");
     if (!options.binaural_filters.empty()) {
-        ooa_api_v1 api{};
-        require(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
-        require_binaural_filters(api, options.binaural_filters);
+        require_binaural_filters(load_api(), options.binaural_filters);
     }
     const IamfRequest request{options.command, options.input,         options.output, options.target,
                               options.presentation, options.stream, options.overwrite, options.binaural_filters};
@@ -751,7 +810,6 @@ int run_iamf(const Options &options) {
     throw std::runtime_error("this ooa build has no IAMF support (configure with OOA_OAR_PREFIX and OOA_IAMF_PREFIX)");
 #endif
 }
-#ifdef OOA_CLI_ADM
 bool supports(const ooa_api_v1 &api, uint32_t feature) {
     auto query = sized<ooa_capability_query>();
     query.feature = feature;
@@ -761,15 +819,13 @@ bool supports(const ooa_api_v1 &api, uint32_t feature) {
     require(status, "query_capability");
     return info.supported;
 }
-#endif
 int run_adm(const Options &options) {
     if (options.presentation) throw po::error("--presentation selects an IAMF mix presentation; use --programme for ADM");
     if (options.stream) throw po::error("an ADM file has no container streams to select; use --programme for ADM");
     if (options.command == "decode") throw po::error("decode applies to E-AC-3; render or inspect an ADM file");
     if (options.base || options.native_profile) throw po::error("--base and --native-profile apply to E-AC-3 input");
 #ifdef OOA_CLI_ADM
-    ooa_api_v1 api{};
-    require(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
+    const auto api = load_api();
     if (!supports(api, OOA_CAP_ADM_READ))
         throw std::runtime_error("this libooa has no ADM reader (configure with OOA_ADM_PREFIX and OOA_BW64_PREFIX)");
     if (options.command == "render" && !supports(api, OOA_CAP_SCENE_RENDER))
@@ -806,7 +862,8 @@ int main(int argc, char **argv) {
         if (!options.complementary.empty()) throw po::error("--complementary applies to ADM input");
         eac3_programme(options);
         if (options.presentation) throw po::error("--presentation selects a mix presentation of an IAMF file");
-        if (options.target == "binaural") throw po::error("binaural rendering applies to IAMF and ADM input");
+        if (options.target == "binaural" && options.base)
+            throw po::error("E-AC-3 binaural rendering requires a JOC scene; omit --base");
         if (options.command == "tracks") {
             tracks(options.input);
             return 0;
@@ -815,8 +872,13 @@ int main(int argc, char **argv) {
             programmes(options);
             return 0;
         }
-        ooa_api_v1 api{};
-        require(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
+        const auto api = load_api();
+        if (options.target == "binaural") {
+            if (!supports(api, OOA_CAP_OAMD_BINAURAL) || !supports(api, OOA_CAP_JOC))
+                throw std::runtime_error("this libooa lacks JOC decoding or OAMD binaural rendering");
+            require_binaural_filters(api, options.binaural_filters);
+            if (options.binaural_filters.empty()) options.binaural_filters = "oar-ambient";
+        }
         if (options.command == "capabilities")
             capabilities(api, options.library_path);
         else

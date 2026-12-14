@@ -75,6 +75,9 @@ value speaker(const ooa_speaker &s) {
         {"custom_id", s.custom_id},
         {"polar", s.position_known ? value(array{s.azimuth, s.elevation, s.distance}) : value(nullptr)}};
 }
+object ear(uint32_t channel) {
+    return {{"role", nullptr}, {"name", channel ? "right_ear" : "left_ear"}, {"custom_id", 0}, {"polar", nullptr}};
+}
 void emit(std::ostream &out, object row) {
     out << json::serialize(row) << '\n';
     if (!out) throw std::runtime_error("metadata write failed");
