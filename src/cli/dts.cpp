@@ -27,8 +27,9 @@ json::object object_frame(const ooa_api_v1 &api, const ooa_frame *frame, const o
     json::array objects;
     for (auto &item : scene.at("elements").as_array()) {
         auto &e = item.as_object();
-        objects.push_back(json::object{{"id", e.at("id")}, {"kind", e.at("kind")},
-                                       {"signals", std::move(e.at("signals"))}});
+        json::object point{{"id", e.at("id")}, {"kind", e.at("kind")}, {"signals", std::move(e.at("signals"))}};
+        if (const auto *lambda = e.if_contains("gain_smoothing")) point["gain_smoothing"] = *lambda;
+        objects.push_back(std::move(point));
     }
     return {{"type", "frame"},
             {"epoch", info.epoch},

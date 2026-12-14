@@ -201,8 +201,10 @@ void inspect_uhd_objects(Input& input) {
             first = false;
             const auto& object = std::get<MonoObject>(element.content);
             std::cout << R"({"element_id":)" << static_cast<std::uint64_t>(element.id)
-                      << R"(,"signal_id":)" << static_cast<std::uint64_t>(object.signal)
-                      << R"(,"points":[)";
+                      << R"(,"signal_id":)" << static_cast<std::uint64_t>(object.signal);
+            if (const auto lambda = scene.frame->gain_smoothing(element.id); lambda != 0.0)
+                std::cout << R"(,"gain_smoothing":)" << lambda;
+            std::cout << R"(,"points":[)";
             const auto point = [](const ObjectMotion& motion) {
                 const auto& step = std::get<PhysicalRamp>(motion);
                 const auto& p = step.last.position;

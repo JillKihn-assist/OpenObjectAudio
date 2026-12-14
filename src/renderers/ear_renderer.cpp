@@ -138,6 +138,31 @@ struct ObjectBuffer {
         : planes(channels, std::vector<float>(samples)), pointers(channels) {}
     Planes planes;
     std::vector<float*> pointers;
+    double lambda{};
+    std::vector<double> previous;
+
+    // Smooth the gain on each feed, even while its input waveform is silent.
+    // A step holds the target throughout the interval, not the filter output.
+    void physical(const float* input, std::size_t offset, std::size_t count, const Gains& target) {
+        if (lambda == 0.0) {
+            if (count == 1) {
+                for (std::size_t c = 0; c < target.size(); ++c)
+                    planes[c][offset] = input[offset] * target[c];
+            } else {
+                apply(input, offset, count, target, target);
+            }
+            return;
+        }
+        for (std::size_t c = 0; c < target.size(); ++c) {
+            const double step = (1.0 - lambda) * target[c];
+            double g = previous[c];
+            for (std::size_t i = offset; i < offset + count; ++i) {
+                g = step + lambda * g;
+                planes[c][i] = static_cast<float>(input[i] * g);
+            }
+            previous[c] = g;
+        }
+    }
 
     void apply(const float* input, std::size_t offset, std::size_t count, const Gains& first,
                const Gains& last, SampleIndex phase = 0, SampleIndex duration = 0) {
@@ -259,6 +284,8 @@ static double separation(const std::array<double, 3>& a, const std::array<double
 }
 
 struct EarRenderer::ObjectPanner {
+    using History = std::map<ElementId, std::vector<double>>;
+    History history;
     // A directional loudspeaker of the panner layout, by index into its gains.
     struct Loudspeaker {
         std::size_t channel;
@@ -607,14 +634,15 @@ struct EarRenderer::ObjectPanner {
         Gains values(targets.size());
         for (; sample < std::min(stop, ramp.end_sample); ++sample) {
             gains(sample_physical(ramp, sample), values);
-            auto offset = static_cast<std::size_t>(sample - origin);
-            for (std::size_t c = 0; c < values.size(); ++c)
-                out.planes[c][offset] = input[offset] * values[c];
+            out.physical(input, sample - origin, 1, values);
         }
         if (sample < stop) {
             gains(ramp.last, values);
-            out.apply(input, sample - origin, stop - sample, values, values);
+            out.physical(input, sample - origin, stop - sample, values);
         }
+        // A subsequent frame may enable smoothing after an instantaneous step.
+        if (out.lambda == 0.0 && part == Part::direct)
+            out.previous.assign(values.begin(), values.end());
     }
 
     // IAMF positions take the panning of their polar or Cartesian position at
@@ -671,11 +699,18 @@ struct EarRenderer::ObjectPanner {
         return scaled.data();
     }
 
-    void render(const MonoObject& object, const SceneFrame& frame, ObjectBuffer& buffer, RenderedAudio& out,
-                Planes* diffuse_bus) {
+    void render(ElementId id, const MonoObject& object, const SceneFrame& frame, ObjectBuffer& buffer,
+                RenderedAudio& out, Planes* diffuse_bus, const History& prior, History& next) {
         part = Part::direct;
         const auto* input = input_of(object, frame, out.info);
+        buffer.lambda = frame.gain_smoothing(id);
+        if (buffer.lambda != 0.0) {
+            if (const auto it = prior.find(id); it != prior.end()) buffer.previous = it->second;
+            else buffer.previous.assign(targets.size(), 0.0);
+        }
         render_part(object, input, buffer, out);
+        if (std::holds_alternative<PhysicalRamp>(object.updates.empty() ? object.initial : object.updates.back()))
+            next.emplace(id, std::move(buffer.previous));
         for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], out.planes[targets[c]]);
         if (!diffuse_motion(object.initial) &&
             std::none_of(object.updates.begin(), object.updates.end(), diffuse_motion))
@@ -1075,6 +1110,10 @@ bool EarRenderer::supports_hoa() const noexcept { return hoa_ != nullptr; }
 bool EarRenderer::supports_adm_direct_speakers() const noexcept { return adm_direct_ != nullptr; }
 
 RenderResult EarRenderer::process(const SceneFrame& frame) {
+    return process_continuing(frame, *this);
+}
+
+RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarRenderer& previous) {
     const auto& data = frame.data();
     const auto& info = data.info;
     if (drained_) return {RenderError::drained, {}};
@@ -1085,12 +1124,16 @@ RenderResult EarRenderer::process(const SceneFrame& frame) {
     std::optional<Planes> diffuse;
     if (decorrelator_) diffuse.emplace(target_.size(), std::vector<float>(info.sample_count));
     std::optional<ObjectBuffer> buffer;
+    // Commit only after all elements and the decorrelator have succeeded.
+    // Objects absent from this frame release their history at the same point.
+    ObjectPanner::History next_gains;
     for (const auto& element : data.elements) {
         try {
             if (const auto* object = std::get_if<MonoObject>(&element.content)) {
                 if (!objects_) return {RenderError::unsupported_object_layout, {}, element.id};
                 if (!buffer) buffer.emplace(target_.size(), info.sample_count);
-                objects_->render(*object, frame, *buffer, out, diffuse ? &*diffuse : nullptr);
+                objects_->render(element.id, *object, frame, *buffer, out, diffuse ? &*diffuse : nullptr,
+                                 previous.objects_->history, next_gains);
             } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
                 render_bed(*bed, frame, out);
             } else if (const auto* hoa = std::get_if<HoaScene>(&element.content)) {
@@ -1116,6 +1159,7 @@ RenderResult EarRenderer::process(const SceneFrame& frame) {
         if (!history) return {RenderError::numeric_overflow, {}};
         decorrelator_->history = std::move(*history);
     }
+    if (objects_) objects_->history.swap(next_gains);
     next_sample_ = info.start_sample + info.sample_count;
     return {RenderError::none, std::move(out)};
 }
@@ -1152,6 +1196,7 @@ void EarRenderer::reset(std::uint64_t epoch) noexcept {
     epoch_ = epoch;
     next_sample_.reset();
     drained_ = false;
+    if (objects_) objects_->history.clear();
     if (decorrelator_) decorrelator_->clear();
 }
 

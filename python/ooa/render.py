@@ -15,13 +15,14 @@ from typing import Optional, Sequence, Tuple, Union
 
 from . import (END, F64, I32, I64, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64, Array, ClosedError,
                DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, sized, speaker, unsigned)
-from .scene import (ADM_DIRECT_SPEAKER, EDGES, ELEMENT_KINDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDATE_KINDS,
+from .scene import (EDGES, ELEMENT_KINDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDATE_KINDS,
                     CartesianScreen, EndpointStruct, ExtentStruct, FractionStruct, HoaComponentStruct, IamfCurve,
                     IamfCurveStruct, IamfGainSubblockStruct, IamfGainTrackStruct, IamfPositionStruct, NativeFrame,
                     ObjectParamsStruct, OptionalDouble, PolarScreen, PolarZone, SceneFrame, ScreenStruct, Vec3,
                     ZoneStruct, screen_struct)
 
 BUFFER_TOO_SMALL = -1
+FRAME_GAIN_SMOOTHING = 1
 # Named layouts by the names the CLI uses: (ooa_layout value, channels).
 LAYOUTS = {"2.0": (1, 2), "5.1": (2, 6), "5.1.2-top-front": (3, 8), "5.1.2": (4, 8), "7.1.2": (5, 10),
            "7.1": (6, 8), "5.1.4": (7, 10), "7.1.4": (8, 12), "9.1.6": (9, 16), "binaural": (10, 2)}
@@ -108,7 +109,8 @@ class ElementDesc(C.Structure):
     _fields_ = [("struct_size", U32), ("kind", U32), ("element_id", U64), ("signal_ids", C.POINTER(U64)),
                 ("signal_count", U32), ("speakers", Array), ("motions", Array), ("surround_side_pair", U32),
                 ("adm_direct_speaker", C.POINTER(DirectSpeakerDesc)), ("iamf_gains", Array),
-                ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32)]
+                ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32),
+                ("gain_smoothing", F64)]
 
 
 class FrameDesc(C.Structure):
@@ -246,6 +248,7 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
         keep.append(storage)
         planes[i] = PlaneDesc(C.sizeof(PlaneDesc), signal_id, C.cast(storage, C.POINTER(C.c_float)), 1)
     elements = (ElementDesc * len(frame.elements))()
+    required_flags = 0
     for i, element in enumerate(frame.elements):
         if element.kind not in ("direct_speakers", "object", "adm_direct_speaker", "hoa"):
             raise ValueError(f"frame_create cannot describe {element.kind} elements; render the native frame")
@@ -253,6 +256,9 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
         desc = ElementDesc(C.sizeof(ElementDesc), ELEMENT_KINDS.index(element.kind), element.id,
                            C.cast(ids, C.POINTER(U64)), len(element.signal_ids))
         desc.surround_side_pair = int(element.surround_side_pair)
+        desc.gain_smoothing = element.gain_smoothing
+        if desc.gain_smoothing:
+            required_flags |= FRAME_GAIN_SMOOTHING
         keep.append(ids)
         if element.kind == "direct_speakers":
             speakers = (SpeakerStruct * len(element.speakers))()
@@ -345,6 +351,7 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
             desc.iamf_gains = Array(C.cast(tracks, P), len(element.iamf_gains), C.sizeof(IamfGainTrackStruct))
         elements[i] = desc
     desc = sized(FrameDesc)
+    desc.required_flags = required_flags
     desc.epoch, desc.sample_rate, desc.sample_count, desc.start_sample = (frame.epoch, frame.sample_rate,
                                                                           sample_count, frame.start_sample)
     begin, end = frame.codec_valid

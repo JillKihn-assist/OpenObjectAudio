@@ -431,6 +431,7 @@ class DtsReaderTests(unittest.TestCase):
                 cls.size = len(cls.raw) // 3
             if cls.features["dts_uhd_objects"]:
                 cls.objects = (Path(directory) / "objects.dtsuhd").read_bytes()
+                cls.smooth = (Path(directory) / "smooth.dtsuhd").read_bytes()
 
     def require(self, feature):
         if not self.features[feature]:
@@ -564,6 +565,7 @@ class DtsReaderTests(unittest.TestCase):
                     self.assertEqual(scene.plane(signal), expected)
                 self.assertEqual({e.id: (e.kind, e.signal_ids) for e in scene.elements},
                                  {object7: ("object", (signal1,)), object11: ("object", (signal0,))})
+                self.assertTrue(all(e.gain_smoothing == 0 for e in scene.elements))
                 for element, first_x, gain in ((object7, -0.5, 1), (object11, 0.5, 23170 / 32768)):
                     changes = [u for u in scene.updates if u.element_id == element]
                     self.assertEqual([(u.activation, u.begin_sample, u.end_sample) for u in changes],
@@ -581,6 +583,38 @@ class DtsReaderTests(unittest.TestCase):
                     for actual, expected in zip(audio.planes[:2], front):
                         self.assertLess(max(abs(a - b) for a, b in zip(actual, expected)), 1e-6)
                     self.assertLess(max(abs(v) for plane in audio.planes[2:] for v in plane), 1e-6)
+
+    def test_uhd_smoothing_follows_objects_across_reordered_frames(self):
+        self.require("dts_uhd_objects")
+        with self.library.dts_reader(presentation="uhd_objects") as reader:
+            first, second = reader.decode([self.smooth])
+        with first, second:
+            scenes = first.copy(), second.copy()
+            left, right = (1 + 7 * 256, 0.9999), (1 + 11 * 256, 0.9978)
+            for scene, order in zip(scenes, ((left, right), (right, left))):
+                self.assertEqual(tuple((e.id, e.gain_smoothing) for e in scene.elements), order)
+                with ooa.render.create_native(self.library, scene) as rebuilt:
+                    self.assertEqual(rebuilt.copy(), scene)
+            if not self.features["scene_render"]:
+                return
+            with self.library.renderer("5.1", sample_rate=48000) as native, \
+                    self.library.renderer("5.1", sample_rate=48000) as copied:
+                direct = concatenate(native.process(f) for f in (first, second))
+                self.assertEqual(direct, concatenate(copied.process(s) for s in scenes))
+
+        # Closed-form step response. The front gain decays after 512 samples
+        # while the same waveform builds up in its surround loudspeaker.
+        self.assertEqual([len(p) for p in direct], [1024] * 6)
+        for front, surround, wave, peak, gain, weight in ((0, 4, 1, 9000, 1.0, left[1]),
+                                                         (1, 5, 0, 3000, 23170 / 32768, right[1])):
+            for i in range(1024):
+                pcm = (-1 if (i >> wave) & 1 else 1) * (peak + i) / 32768
+                elapsed = max(0, i + 1 - 512)
+                decay = weight ** elapsed
+                expected = pcm * gain * (1 - weight ** min(i + 1, 512)) * decay
+                self.assertAlmostEqual(direct[front][i], expected, delta=1e-7)
+                self.assertAlmostEqual(direct[surround][i], pcm * gain * (1 - decay), delta=1e-7)
+        self.assertLess(max(abs(v) for plane in direct[2:4] for v in plane), 1e-7)
 
 
 class AdmReaderTests(unittest.TestCase):

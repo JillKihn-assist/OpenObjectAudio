@@ -273,6 +273,9 @@ object frame_metadata(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_f
                                   {"dynamic_ordinal", e.dynamic_ordinal},
                                   {"lfe_bypass", bool(e.lfe_bypass)},
                                   {"joc_row", e.joc_row}});
+        if (e.written_size >= offsetof(ooa_element_view, gain_smoothing) + sizeof(e.gain_smoothing) &&
+            e.gain_smoothing != 0.0)
+            elements.back().as_object()["gain_smoothing"] = e.gain_smoothing;
     }
     for (uint32_t i = 0; i < f.update_count; ++i) {
         auto u = sized<ooa_update_view>();

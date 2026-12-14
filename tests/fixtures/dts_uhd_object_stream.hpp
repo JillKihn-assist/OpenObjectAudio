@@ -3,7 +3,9 @@
 
 #include "../dts_uhd_directory_fixture.hpp"
 
+#include <array>
 #include <bit>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -78,9 +80,12 @@ inline std::pair<Bytes, Bytes> xll(unsigned samples = 512, unsigned first_sample
     return {std::move(common.data), std::move(set.data)};
 }
 
+// Five-bit lambda codes in waveform order (ID 11, ID 7) in both AUs.
+using Smoothing = std::array<unsigned, 2>;
+
 // TS 103 491 §§6.3.3–4, 7.4 and 7.8. Two type-6 objects, one point source
 // each. Navigation order deliberately differs from waveform order.
-inline Bytes metadata(unsigned ticks, bool top_side = false) {
+inline Bytes metadata(unsigned ticks, bool top_side = false, Smoothing smoothing = {}) {
     Bits md;
     md.put(8, 0x01); md.put(1, 0); // Presentation 0.
     md.put(4, 1);                  // Two objects, short count code.
@@ -113,8 +118,8 @@ inline Bytes metadata(unsigned ticks, bool top_side = false) {
             }
         }
         for (unsigned t = 1024; t < ticks; t += 512) md.put(1, 0); // Hold the last direction.
-        md.put(2, 3); md.put(5, 0); // Explicit zero smoothing.
-        md.put(1, 0);               // No extension.
+        md.put(2, 3); md.put(5, smoothing[waveform]); // Explicit lambda.
+        md.put(1, 0); // No extension.
     };
     object(1, 60, 100); // ID 7, unity, -30° (left).
     object(0, 54, 140); // ID 11, 23170/32768, +30° (right).
@@ -129,26 +134,29 @@ struct Rate {
     unsigned clock_code{2}, shift{}, xll_code{12};
 };
 
-inline Bytes frame(unsigned ticks = 512, bool top_side = false, Rate rate = {}) {
+inline Bytes frame(unsigned ticks = 512, bool top_side = false, Rate rate = {}, Smoothing smoothing = {}) {
     auto [common, set] = xll(ticks << rate.shift, 0, rate.xll_code);
-    return uhd_fixture::frame(true, {metadata(ticks, top_side)},
+    return uhd_fixture::frame(true, {metadata(ticks, top_side, smoothing)},
                               {{2, 0x40, std::move(common)}, {3, 0x41, std::move(set)}},
                               true, ticks, rate.clock_code, rate.shift);
 }
 
-// Follow the 512-sample sync frame. Reverse the metadata order, preserve
+// Follow the 512-tick sync frame. Reverse the metadata order, preserve
 // gains and waveform bindings, and move to the surround pair (§7.8.11.28.3).
-inline Bytes surround_update(Rate rate = {}) {
+inline Bytes surround_update(Rate rate = {}, std::optional<Smoothing> smoothing = {}) {
     Bits md;
     md.put(8, 1); md.put(1, 0); md.put(4, 1);
     md.put(5, 11); md.put(5, 7);
-    for (unsigned azimuth : {193u, 47u}) { // +110°, -110°.
+    for (unsigned waveform : {0u, 1u}) {
         md.put(2, 3);     // All renderers, active.
         md.put(3, 0b101); // Update azimuth only.
-        md.put(8, azimuth);
-        md.put(2, 0);     // Hold lambda, no extension.
+        md.put(8, waveform ? 47 : 193); // ID 11 at +110°, ID 7 at -110°.
+        md.put(1, smoothing.has_value()); // Omission holds each object's lambda.
+        if (smoothing) md.put(5, (*smoothing)[waveform]);
+        md.put(1, 0); // No extension.
     }
-    md.data.insert(md.data.end(), 2, 0); // 13-byte FTOC + 9-byte MD + CRC.
+    // Align XLL after the 13-byte predictive FTOC, metadata and its CRC.
+    while ((13 + md.data.size() + 2) % 4) md.data.push_back(0);
     const unsigned frames = 512u << rate.shift;
     auto [common, set] = xll(frames, frames, rate.xll_code);
     return uhd_fixture::frame(false, {md.data},

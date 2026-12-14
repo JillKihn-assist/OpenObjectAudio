@@ -32,7 +32,7 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 
 `ooa.installed_truehd` 用 C11 宿主验证分块解码、192 kHz 兼容呈现的选择与重置、第四呈现的槽位、元数据与时钟，按可用能力追加扬声器及双耳检查。默认 SDK 覆盖 ABI 版本协商、结构体容量、场景帧生命周期和后端不可用时的状态。完整 SDK 还会运行其已启用的解码与渲染分支，验证实际 PCM。基础 CI 使用默认 SDK 并同时运行核心测试。
 
-`ooa.installed_c_api_abi_1_1` 至 `ooa.installed_c_api_abi_1_7` 分别用 ABI 1.1 至 1.7 的头文件编译同一 C 测试，验证旧头文件构建的宿主在当前库上运行。ABI 1.4 发布时的全部 C 宿主另见 [ABI 1.4 宿主](../abi/1.4/clients/README.md)。`ooa.installed_player` 只用 `ooa/ooa.h` 建立访问单元索引、列出节目、播放、seek、切换目标与排空，并逐样本对照连续播放。需要 JOC 解码能力。[最小播放宿主](../player_host.c)
+`ooa.installed_c_api_abi_1_1` 至 `ooa.installed_c_api_abi_1_8` 分别用 ABI 1.1 至 1.8 的头文件编译同一 C 测试，验证旧头文件构建的宿主在当前库上运行。ABI 1.4 发布时的全部 C 宿主另见 [ABI 1.4 宿主](../abi/1.4/clients/README.md)。`ooa.installed_player` 只用 `ooa/ooa.h` 建立访问单元索引、列出节目、播放、seek、切换目标与排空，并逐样本对照连续播放。需要 JOC 解码能力。[最小播放宿主](../player_host.c)
 
 `ooa.installed_abi_1_5_host` 和 `ooa.installed_abi_current_host` 分别用冻结的 ABI 1.5 头和安装头编译 [C11 宿主](../abi/1.5/host.c)。两者均检查 ABI 1.5 的最后一个函数指针、结构数组的步长与实际 PCM。默认测试链接并加载当前库。提供两个 SDK 后，可用 [cross.py](../abi/1.5/cross.py) 让各自链接的二进制分别加载两版库，验证新宿主向旧库协商降级。运行方法和验证边界见 [ABI 验收](../../docs/ABI_ACCEPTANCE.md#双向换库)。
 

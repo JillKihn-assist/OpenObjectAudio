@@ -11,7 +11,10 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     auto status = input(query, q, OOA_END_FIELD(ooa_capability_query, feature));
     if (status != OOA_OK)
         return status;
+    const bool smoothing = q.feature == OOA_CAP_SCENE_RENDER || q.feature == OOA_CAP_SCENE_BINAURAL ||
+                           q.feature == OOA_CAP_DTS_UHD_OBJECTS;
     if (q.required_flags &&
+        !(smoothing && q.required_flags == OOA_FRAME_GAIN_SMOOTHING) &&
         !(q.feature == OOA_CAP_TRUEHD_DECODE && q.required_flags == OOA_TRUEHD_NATIVE_RATES) &&
         !(q.feature == OOA_CAP_TRUEHD_BINAURAL && q.required_flags == OOA_TRUEHD_CLONEABLE))
         return OOA_UNSUPPORTED;

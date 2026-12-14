@@ -124,7 +124,7 @@ if(BUILD_TESTING)
     add_test(NAME ooa.c_api COMMAND ooa_c_api_tests "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3"
         "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
     # Compile old hosts with the exact shipped headers and run them against the current binary.
-    foreach(minor IN ITEMS 1 2 3 4 5 6 7)
+    foreach(minor RANGE 1 8)
         set(target ooa_c_api_abi_1_${minor}_tests)
         add_executable(${target} tests/c_api_tests.c)
         target_compile_features(${target} PRIVATE c_std_11)
@@ -389,7 +389,7 @@ endif()
 if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
             ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
-            ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_c_api_abi_1_7_tests ooa_abi_1_5_stream_tests
+            ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_c_api_abi_1_7_tests ooa_c_api_abi_1_8_tests ooa_abi_1_5_stream_tests
             ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_uhd_host_tests
             ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player

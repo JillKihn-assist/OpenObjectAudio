@@ -38,7 +38,7 @@ add_test(NAME ooa.installed_c_api
         "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_room.ec3"
 )
 # Rebuild the same host with each frozen ABI header and run it on the installed library.
-foreach(minor IN ITEMS 1 2 3 4 5 6 7)
+foreach(minor RANGE 1 8)
     set(target ooa_installed_c_api_abi_1_${minor}_tests)
     add_executable(${target} ../c_api_tests.c)
     set_target_properties(${target} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)

@@ -6,6 +6,21 @@
 
 直接声路径支持物理点对象、ADM polar 与 Cartesian 对象（含 width/height/depth 尺寸）的扬声器增益 ramp，以及 DirectSpeakers 的身份路由。输出拥有独立存储，保留目标顺序、媒体区间和 codec-valid 信息。算法延迟与尾部为零；开启去相关以渲染 ADM diffuse 时，延迟为 255、尾部为 511 个样本，见[下文](#adm-diffuse)。场景帧中的 HOA 元素（`HoaScene`）按 BS.2127 的 AllRAD 设计解码到扬声器，见[下文](#hoa)。同时构建 libear 与 liboar 时，同样的场景帧可渲染为双耳输出，见[下文](#双耳输出)。OAMD 的原生位置、size、zone、snap 等工具由[原生房间 renderer](rendering-oamd.md)执行。
 
+## 物理点对象增益平滑
+
+`SceneFrame::create(data, smoothing)` 接受按 `ElementId` 索引的 `ObjectSmoothing`。每一项是物理点对象的指数平滑系数，范围为 `0 < λ < 1`。省略对应于零。`gain_smoothing(id)` 可查询当前值。复制场景时用 `SceneFrame::create(frame.data(), frame.smoothing())` 保留系数。
+
+声像器先根据当前位置和对象振幅得到每路扬声器的目标增益 `t[n]`。对每个元素和每路扬声器独立执行以下操作。
+
+```text
+g[n] = (1 - λ) × t[n] + λ × g[n - 1]
+out[n] += waveform[n] × g[n]
+```
+
+新对象从零起步，静音样本照常推进状态。λ 为零时，最后一个目标增益作为下一帧的初值。相邻帧按元素 ID 衔接，元素排序和输入平面号可变。渲染器接受整帧时才提交历史，失败重试沿用上一成功帧的末值。物理对象离开活动集、渲染器重置或切换到新布局时，相关历史清空。双耳滤波器切换沿用同一组虚拟扬声器的增益，各滤波器独立排空卷积尾音。
+
+[渲染测试](../tests/renderer_tests.cpp)覆盖任意分块、静音、消失后重新出现和失败重试。[双耳测试](../tests/scene_binaural_tests.cpp)对照解析计算的扬声器信号，覆盖声源换位、裁剪、滤波器切换与尾音。
+
 ## 坐标与身份
 
 物理 Cartesian 坐标为 x 向右、y 向前、z 向上；极坐标使用角度制，方位角正值朝左，仰角正值朝上。`distance` 与 Cartesian 分量使用调用方统一指定的距离单位。参考方向、方位角和层级身份依据 [ITU-R BS.2051-3 §3 与表 1](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2051-3-202205-I!!PDF-E.pdf)。

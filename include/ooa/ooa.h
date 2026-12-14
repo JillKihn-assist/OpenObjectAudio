@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 8u
+#define OOA_ABI_MINOR 9u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -383,6 +383,14 @@ typedef struct {
        ends before them. */
     ooa_array hoa_components;
     uint32_t hoa_normalization, reserved_hoa;
+    /* ABI 1.9: per-sample exponential smoothing of a physical object's
+       loudspeaker gains. Each gain is lambda * previous + (1 - lambda) *
+       target, where lambda = gain_smoothing in [0, 1). Zero applies the
+       target immediately. The renderer retains the last physical gain
+       vector by element_id across consecutive frames, starting from zero
+       on reset or introduction. A nonzero value requires a view through
+       this field, otherwise frame_element returns OOA_ABI_MISMATCH. */
+    double gain_smoothing;
 } ooa_element_view;
 /* PHYSICAL_LINEAR uses Cartesian x right, y front, z up; ADM_POLAR uses
    azimuth in degrees (left positive), elevation in degrees, and distance;
@@ -656,7 +664,16 @@ typedef struct {
        without speakers or motions. */
     ooa_array hoa_components;
     uint32_t hoa_normalization, reserved_hoa;
+    /* ABI 1.9: as in ooa_element_view. A shorter descriptor means zero.
+       Nonzero requires OOA_OBJECT with only OOA_PHYSICAL_LINEAR motions
+       and OOA_FRAME_GAIN_SMOOTHING in ooa_frame_desc.required_flags. */
+    double gain_smoothing;
 } ooa_element_desc;
+/* ABI 1.9: set this bit in ooa_frame_desc.required_flags when supplying
+   nonzero gain_smoothing. For capability queries use it in required_flags
+   with OOA_CAP_SCENE_RENDER, OOA_CAP_SCENE_BINAURAL or OOA_CAP_DTS_UHD_OBJECTS.
+   Older libraries return OOA_UNSUPPORTED for the flag. */
+enum { OOA_FRAME_GAIN_SMOOTHING = 1u };
 typedef struct {
     uint32_t struct_size, required_flags;
     uint64_t epoch;

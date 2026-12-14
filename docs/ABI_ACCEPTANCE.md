@@ -1,13 +1,13 @@
 # libooa C ABI 验收
 
-0.2.0 的 ABI 1.8 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+0.2.0 的 ABI 1.9 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
 
 ## 逐项核对
 
 | 项目 | 证据 | 判定与缺口 |
 | --- | --- | --- |
 | C 与跨语言 | [C11 安装宿主](../tests/installed/README.md)、[C++20 调用 C 表](../tests/abi/1.5/stream.cpp)、[独立 ctypes](../tests/c_api_ffi.py) 和 [Python 封装](../tests/python_wrapper_tests.py)实际调用共享库。[C 边界](../tests/c_api_allocation_tests.cpp)与 [ADM 读取](../tests/adm_c_api_allocation_tests.cpp)通过静态链接注入真实的分配异常，核对状态、句柄、位置和恢复。 | 部分覆盖。分配失败的直接证据集中在帧、解码、通用场景渲染和 ADM 读取。新建及替换 OAMD 计划时的分配失败、后端其他异常跨 C 边界的映射仍需验证。 |
-| 版本 | [C 前缀测试](../tests/c_api_tests.c)核对错误主次版本、未知必需标志及重复写入短输出。[ABI 1.5 宿主](../tests/abi/1.5/host.c)核对表尾前后一字节、两个不同大小的描述共用加宽步长和采样步长默认值。构建树和安装目录均运行 1.1 至 1.5 头文件编译的 C 宿主。 | 已覆盖这些前缀与协商规则。另有 [1.4 二进制](../tests/abi/1.4/clients/README.md#旧二进制)和下文的 1.5 双向换库。正式候选仍需逐平台换库记录。 |
+| 版本 | [C 前缀测试](../tests/c_api_tests.c)核对错误主次版本、未知必需标志及重复写入短输出。[ABI 1.5 宿主](../tests/abi/1.5/host.c)核对表尾前后一字节、两个不同大小的描述共用加宽步长和采样步长默认值。构建树和安装目录均运行 1.1 至 1.8 头文件编译的 C 宿主。 | 已覆盖这些前缀与协商规则。另有 [1.4 二进制](../tests/abi/1.4/clients/README.md#旧二进制)和下文的 1.5 双向换库。正式候选仍需逐平台换库记录。 |
 | 输入 | [旧表流测试](../tests/abi/1.5/stream.cpp)用同一码流分别输入完整 AU、整段字节、单字节和固定种子的随机分块。AU 整包接受，字节流按消费数推进，遇到 `OOA_NEED_OUTPUT` 确认零消费，先取输出再原样重试。两路重构 PCM 覆盖预滚动和滤波尾部，按样本比较。[播放宿主](../tests/player_host.c)另对照 1、7、4096 字节分块和连续播放。 | 已覆盖三 AU 合成流和播放宿主用例。 |
 | 帧所有权 | [持续流测试](../tests/stream_lifetime_tests.cpp)在 decoder reset 和销毁后重读保留帧的 PCM、元数据和来源。[跨线程测试](../tests/abi/1.5/frame_threads.cpp)让两个线程分别持有引用并读取同一场景帧，最后由工作线程释放，通过该线程的 `operator delete` 观察句柄回收。 | 已覆盖。线程测试使用静态链接的 C 接口，回收观测限于帧句柄。 |
 | 时间 | [旧表流测试](../tests/abi/1.5/stream.cpp)从 90 kHz 时钟的 `2^53 + 1` tick 起步，以 720 kHz 整数时钟核对 48 kHz 帧时间。[原生时序](../tests/c_api_metadata_tests.cpp)核对 JOC 配置 0…4 的负起点、尾长与有效区间。[渲染测试](../tests/oamd_renderer_tests.cpp)覆盖跨帧斜坡，[场景 C 测试](../tests/scene_c_api_tests.c)覆盖时钟极值附近的单样本变化。[CLI](../tests/cli_tests.py)将同一 3072 样本输入的两种 MP4 编辑分别与原始 PCM 切片比较，并测 Matroska 整块裁剪和 raw 内容长度未知。 | 已覆盖所列时基和裁剪场景。容器裁剪归宿主，解码器交付 codec 有效区间。 |
@@ -17,6 +17,10 @@
 | 生命周期 | [解码会话](../tests/decoder_session_tests.cpp)、[C11 宿主](../tests/c_api_tests.c)、[播放宿主](../tests/player_host.c)和 [Python](../tests/python_wrapper_tests.py)覆盖首次配置、错误 ID、重复 finish、EOF 与待确认配置并存、连续两次配置变化、过期 epoch、seek 和重置。取消及故障恢复见[持续流测试](../tests/STREAM_LIFETIME.md)。 | 已覆盖这些状态序列。新计划的失效、生产端销毁后重放和容量重试见[计划测试](../tests/oamd_plan_c_api_tests.cpp)。 |
 | 节目与空间上下文 | [C11 宿主](../tests/c_api_tests.c)选择两个可辨识节目，[Python](../tests/python_wrapper_tests.py)对照 PCM 并请求缺席节目。[场景 C 测试](../tests/scene_c_api_tests.c)区分参考屏幕和重放屏幕，[几何测试](../tests/renderer_tests.cpp)对照名义与实装方向，[OAMD 坐标测试](../tests/oamd_coordinates_tests.cpp)覆盖缺失必要屏幕。 | 部分覆盖。OAMD 必要屏幕缺失与实装方向的证据主要来自 C++ 组件，还需通过公开 C 表核对拒绝结果和恢复。 |
 | 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
+
+## 物理点对象增益平滑
+
+[ABI 1.8 头](../tests/abi/1.8/ooa/ooa.h)取自 `8c7d51e`。ABI 1.9 保留函数表并在元素描述、元素视图尾部追加系数。非零输入通过 `OOA_FRAME_GAIN_SMOOTHING` 协商，读取时要求对应视图容量。[C11 场景测试](../tests/scene_c_api_tests.c)核对短前缀、无效字段、跨帧滤波、短缓冲区重试与重置。[Python 测试](../tests/python_wrapper_tests.py)比较原帧与复制后重建的场景输出。
 
 ## DTS 读取器
 

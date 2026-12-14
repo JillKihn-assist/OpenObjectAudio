@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Raw DTS-UHD XLL object inspection, sample clocks and offline rendering."""
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -26,6 +27,17 @@ def crossing(index):
     i = index % 1024
     pair = source_pair(i)
     return pair if i < 512 else pair[::-1]
+
+
+def smooth_surround(i):
+    """Closed-form response to two 512-sample gain steps, starting from silence."""
+    sample = i + 1
+    moved = max(0, sample - 512)
+    output = [0.0] * 6
+    for c, (value, coefficient) in enumerate(zip(source_pair(i), (0.9999, 0.9978))):
+        output[c] = value * (1 - coefficient ** min(sample, 512)) * coefficient ** moved
+        output[4 + c] = value * (1 - coefficient ** moved)
+    return output
 
 
 def rows(text):
@@ -86,6 +98,7 @@ class DtsCliTests(unittest.TestCase):
             self.assertEqual(row["signal_ids"], [769, 770])
             self.assertEqual({e["id"]: (e["kind"], e["signals"]) for e in row["elements"]},
                              {1793: (1, [770]), 2817: (1, [769])})
+            self.assertFalse(any("gain_smoothing" in e for e in row["elements"]))
             updates = {(u["element_id"], u["begin_sample"]): u for u in row["updates"]}
             self.assertEqual(len(row["updates"]), 4)
             for element, x, gain in ((1793, -0.5, 1.0), (2817, 0.5, GAIN)):
@@ -129,6 +142,91 @@ class DtsCliTests(unittest.TestCase):
                     offset = 0 if i < 512 else layouts[target] - 2
                     expected[offset:offset + 2] = source_pair(i)
                     self.assertLess(max(abs(v - e) for v, e in zip(samples, expected)), 1e-6)
+
+    def test_smoothing_codebook_and_sync_continuity(self):
+        if not self.features["dts_uhd_objects"] or self.caps["abi_minor"] < 9:
+            self.skipTest("DTS-UHD object smoothing unavailable")
+        path = self.work / "coefficients.dtsuhd"
+        frames = [r for r in rows(self.invoke("inspect", path).stdout) if r["type"] == "frame"]
+        self.assertEqual(len(frames), 32)
+        coefficients = [{e["id"]: e.get("gain_smoothing", 0) for e in f["elements"]} for f in frames]
+        grid = [pair[1793] for pair in coefficients]
+        self.assertEqual(grid[::-1], [pair[2817] for pair in coefficients])
+        # TS 103 491 §5.2.2.7, 32 numerical values in units of 0.0001, as u16le.
+        encoded = struct.pack("<32H", *(round(v * 10000) for v in grid))
+        self.assertEqual(hashlib.sha256(encoded).hexdigest(),
+                         "4258d0bdace5110b4b73cc536f96adec17f2bd29ef2d62500c88ef692c790507")
+        if not self.features["scene_render"]:
+            return
+        _, _, pcm = self.render(path, "5.1")
+        self.assertEqual(len(pcm[0]), 32 * 1024)
+        # The two signals cross at tick 512. Evaluate each interval in
+        # closed form, carrying the previous endpoint through sync frames.
+        history = [[0.0, 0.0], [0.0, 0.0]]
+        for frame_index, pair in enumerate(coefficients):
+            for half in (0, 1):
+                for n in range(512):
+                    i = half * 512 + n
+                    expected = [0., 0.]
+                    for source, amplitude in enumerate(source_pair(i)):
+                        decay = pair[(1793, 2817)[source]] ** (n + 1)
+                        for c in (0, 1):
+                            target = float(c == (source ^ half))
+                            level = target + (history[source][c] - target) * decay
+                            expected[c] += amplitude * level
+                            if n == 511:
+                                history[source][c] = level
+                    for c in (0, 1):
+                        self.assertLess(abs(pcm[c][frame_index * 1024 + i] - expected[c]), 1e-7)
+        for plane in pcm[2:]:
+            self.assertLess(max(map(abs, plane)), 1e-7)
+
+    def test_smoothing_follows_object_identity(self):
+        if not self.features["dts_uhd_objects"] or self.caps["abi_minor"] < 9:
+            self.skipTest("DTS-UHD decoder unavailable")
+        path = self.work / "smooth.dtsuhd"
+        inspected = [r for r in rows(self.invoke("inspect", path).stdout) if r["type"] == "frame"]
+        self.assertEqual([r["start_sample"] for r in inspected], [0, 512])
+        # The second AU reverses object order and inherits both coefficients.
+        for frame in inspected:
+            self.assertEqual({e["id"]: (e["signals"], e["gain_smoothing"]) for e in frame["elements"]},
+                             {1793: ([770], 0.9999), 2817: ([769], 0.9978)})
+        if not self.features["scene_render"]:
+            return
+        reference = [smooth_surround(i) for i in range(1024)]
+        report, _, pcm = self.render(path, "5.1")
+        self.assertEqual([r["elements"] for r in report if r["type"] == "frame"],
+                         [r["elements"] for r in inspected])
+        self.assertEqual((len(pcm), len(pcm[0])), (6, 1024))
+        for c, plane in enumerate(pcm):
+            self.assertLess(max(abs(v - sample[c]) for v, sample in zip(plane, reference)), 1e-7)
+        # The stereo panner sends ±110° to the same side at 1/sqrt(2).
+        _, _, stereo = self.render(path, "2.0")
+        self.assertEqual((len(stereo), len(stereo[0])), (2, 1024))
+        for c, plane in enumerate(stereo):
+            self.assertLess(max(abs(v - (s[c] + s[c + 4] / math.sqrt(2))) for v, s in zip(plane, reference)), 1e-7)
+
+        if not (self.features["scene_binaural"] and self.features["adm_read"]):
+            return
+        # Route the analytic response into ADM feeds for the virtual stage.
+        # ±110° lies between the side (90°) and rear (135°) directions.
+        side, rear = math.sin(math.radians(25)), math.sin(math.radians(20))
+        norm = math.hypot(side, rear)
+        data = bytearray()
+        for left, right, _, _, sl, sr in reference:
+            data.extend(struct.pack("<12f", left, right, 0, 0, sl * side / norm, sr * side / norm,
+                                    sl * rear / norm, sr * rear / norm, 0, 0, 0, 0))
+        fmt = struct.pack("<HHIIHH", 3, 12, 48000, 48000 * 48, 48, 32)
+        channels = (1, 2, 3, 4, 10, 11, 28, 29, 34, 35, 30, 31)
+        chna = chna_chunk([(i, f"ATU_{i:08x}", f"AC_000100{c:02x}", "AP_00010017")
+                           for i, c in enumerate(channels, 1)])
+        bed = self.work / "smoothed-bed.wav"
+        bed.write_bytes(wave_with_fact(fmt, 1024, data, chna))
+        _, _, delayed = self.render(bed, "binaural")
+        _, segment, ears = self.render(path, "binaural")
+        self.assertEqual((segment["delay_samples"], len(ears), len(ears[0])), (255, 2, 1024))
+        for actual, ref in zip(ears, delayed):
+            self.assertLess(max(abs(v - e) for v, e in zip(actual, ref[255:])), 1e-6)
 
     def test_double_rate_metadata_clock(self):
         if not self.features["dts_uhd_objects"]:

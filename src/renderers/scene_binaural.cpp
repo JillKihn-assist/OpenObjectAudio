@@ -127,7 +127,7 @@ Adapted adapt(const SceneFrame& frame, const SpeakerLayout& layout) {
         }
         if (!bed.layout.empty()) data.elements.push_back({element.id, std::move(bed)});
     }
-    return {SceneFrame::create(data).frame, {}};
+    return {SceneFrame::create(data, frame.smoothing()).frame, {}};
 }
 
 } // namespace
@@ -264,6 +264,8 @@ struct Instance {
 struct SceneBinauralRenderer::Backend {
     std::uint32_t block;
     const BinauralFilterSet* selected;
+    // The last accepted frame's panner, independent of the selected ear filters.
+    const EarRenderer* previous_scene{};
     bool retain_bed_history{};
     std::vector<std::unique_ptr<Instance>> instances; // At most one for a set.
     std::uint64_t position{};  // Feed samples taken.
@@ -280,6 +282,7 @@ struct SceneBinauralRenderer::Backend {
     }
 
     void clear() noexcept {
+        previous_scene = nullptr;
         instances.clear();
         position = 0;
         filled = 0;
@@ -525,8 +528,10 @@ RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
     if (adapted.missing_speaker) return {RenderError::missing_speaker, {}, adapted.missing_speaker};
     if (auto error = prepare_filters(); error != RenderError::none) return {error, {}};
     auto& current = *backend_->find(filters());
-    auto result = current.scene->process(adapted.frame ? *adapted.frame : frame);
+    const auto* previous = backend_->previous_scene ? backend_->previous_scene : current.scene.get();
+    auto result = current.scene->process_continuing(adapted.frame ? *adapted.frame : frame, *previous);
     if (!result.audio) return result;
+    backend_->previous_scene = current.scene.get();
     broken_ = true; // Once the selected path advances, a later failure requires reset.
     current.input = std::move(result.audio->planes);
     current.input_end = backend_->position + info.sample_count + scene_tail_;

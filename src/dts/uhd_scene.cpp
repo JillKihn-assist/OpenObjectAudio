@@ -2,11 +2,20 @@
 #include <ooa/dts_uhd_scene.hpp>
 #include <ooa/dts_uhd_xll.hpp>
 
+#include <cmath>
 #include <limits>
 #include <map>
 #include <utility>
 
 namespace ooa {
+
+namespace {
+// Independent fit to the four-decimal grid in TS 103 491 §5.2.2.7.
+// Rounding after the fit reproduces all 32 transmitted coefficients.
+double smoothing_factor(unsigned index) {
+    return std::round(9999.88 * std::tanh(0.154755 * index)) / 10000.0;
+}
+} // namespace
 
 void DtsUhdSceneDecoder::reset() noexcept {
     objects_.reset();
@@ -50,20 +59,21 @@ DtsUhdSceneResult DtsUhdSceneDecoder::decode(const DtsUhdDirectory& frame, std::
     }
 
     data.elements.reserve(objects.sources.size());
+    ObjectSmoothing smoothing;
     for (const auto& source : objects.sources) {
         auto signal = signals.find({source.audio_chunk_index, source.waveform_index});
         if (signal == signals.end()) return {"missing_dts_uhd_object_waveform"};
         const auto id = std::exchange(signal->second, SignalId{});
         if (id == SignalId{}) return {"unsupported_dts_uhd_shared_waveform"};
         if (!source.active) continue;
-        if (source.smoothing_code != 0u) return {"unsupported_dts_uhd_object_smoothing"};
+        if (!source.smoothing_code) return {"unsupported_dts_uhd_object_smoothing"};
 
         MonoObject object;
         object.signal = id;
         for (const auto& point : source.points) {
             // TS 103 584 §§5.2.1, 5.2.4: azimuth increases to the right.
-            // With lambda=0 the new gains apply at the first sample of the
-            // period. No trajectory is implied between the sampled points.
+            // The target changes at the tick. Smoothing applies after
+            // panning, independently on each speaker of the chosen layout.
             if (point.radius != 1.0) return {"unsupported_dts_uhd_object_radius"};
             const auto position = to_cartesian({-point.azimuth_degrees, point.elevation_degrees, point.radius});
             const ObjectState state{*position, point.gain};
@@ -73,11 +83,13 @@ DtsUhdSceneResult DtsUhdSceneDecoder::decode(const DtsUhdDirectory& frame, std::
             else object.updates.emplace_back(step);
         }
         const ElementId element{1u + 256u * source.object_id + source.source_index};
+        if (*source.smoothing_code)
+            smoothing.emplace(element, smoothing_factor(*source.smoothing_code));
         data.elements.push_back({element, std::move(object)});
     }
     if (data.planes.size() != objects.sources.size()) return {"unbound_dts_uhd_waveform"};
 
-    auto scene = SceneFrame::create(data);
+    auto scene = SceneFrame::create(data, std::move(smoothing));
     if (!scene) return {"invalid_dts_uhd_scene"};
     epoch_ = epoch;
     next_sample_ = start_sample + frame.samples;

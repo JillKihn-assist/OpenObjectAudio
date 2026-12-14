@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// frame_create for what readers deliver (ABI 1.5): ADM DirectSpeakers elements and
-// ADM polar and Cartesian motions with fractional endpoints, IAMF positions and
-// gains, queried back, older structure prefixes, and frames rebuilt from views
-// that render alike.
+// Scene creation, metadata views, older structure prefixes and rendering
+// of ADM, IAMF, HOA and physical objects through the C API.
 #include <ooa/ooa.h>
 
 #include <float.h>
@@ -35,6 +33,116 @@ static int supported(uint32_t feature) {
 
 static const float pcm[3][samples] = {{0.5f, -0.25f, 0.125f, 1}, {-1, 0.75f, 0, 0.5f}, {0.25f, 0.25f, -0.5f, 0}};
 static const uint64_t ids[3] = {11, 12, 13};
+
+static void test_gain_smoothing(void) {
+    const uint32_t features[] = {OOA_CAP_SCENE_RENDER, OOA_CAP_SCENE_BINAURAL, OOA_CAP_DTS_UHD_OBJECTS};
+    for (size_t i = 0; i < sizeof(features) / sizeof(features[0]); ++i) {
+        ooa_capability_query query = {sizeof(query), features[i], OOA_FRAME_GAIN_SMOOTHING};
+        ooa_capability_info info = INIT(ooa_capability_info);
+        CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == (uint32_t)supported(features[i]));
+        query.required_flags |= 2;
+        CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+    }
+
+    /* A descriptor ending before the coefficient still gives immediate
+       gain changes, even with nonzero bytes after the old prefix. */
+    const ooa_plane_desc plane = {sizeof(plane), ids[0], pcm[0], 1};
+    const ooa_endpoint left = {{-0.5, 0.8660254037844386, 0}, 1};
+    ooa_motion motions[2] = {INIT(ooa_motion), INIT(ooa_motion)};
+    motions[0].kind = OOA_PHYSICAL_LINEAR;
+    motions[0].first = motions[0].last = left;
+    ooa_element_desc element = INIT(ooa_element_desc);
+    element.struct_size = (uint32_t)offsetof(ooa_element_desc, gain_smoothing);
+    element.kind = OOA_OBJECT;
+    element.element_id = 77;
+    element.signal_ids = ids;
+    element.signal_count = 1;
+    element.motions = (ooa_array){motions, 1, sizeof(ooa_motion)};
+    element.gain_smoothing = 0.75;
+    ooa_frame_desc desc = INIT(ooa_frame_desc);
+    desc.sample_rate = 48000;
+    desc.sample_count = samples;
+    desc.planes = (ooa_array){&plane, 1, sizeof(plane)};
+    desc.elements = (ooa_array){&element, 1, element.struct_size};
+    ooa_frame* first = NULL;
+    ooa_frame* second = NULL;
+    CHECK(api.frame_create(&desc, &first) == OOA_OK);
+    ooa_element_view view = INIT(ooa_element_view);
+    CHECK(api.frame_element(first, 0, &view) == OOA_OK && view.gain_smoothing == 0);
+    const uint32_t prefix = (uint32_t)offsetof(ooa_element_view, gain_smoothing);
+    ooa_element_view old = {.struct_size = prefix, .gain_smoothing = -1};
+    CHECK(api.frame_element(first, 0, &old) == OOA_OK && old.written_size == prefix &&
+          old.required_size == sizeof(old) && old.gain_smoothing == -1);
+
+    /* Same identity, now at the right speaker, with target amplitudes
+       1, 1/2, 0, 0. Smoothing acts on each speaker gain before the PCM. */
+    element.struct_size = desc.elements.stride = sizeof(element);
+    motions[0].begin_sample = desc.start_sample = samples;
+    motions[0].end_sample = samples + 2;
+    motions[0].first = motions[0].last = (ooa_endpoint){{0.5, 0.8660254037844386, 0}, 1};
+    motions[0].last.gain = 0;
+    CHECK(api.frame_create(&desc, &second) == OOA_INVALID_ARGUMENT && !second);
+    desc.required_flags = OOA_FRAME_GAIN_SMOOTHING;
+    CHECK(api.frame_create(&desc, &second) == OOA_OK);
+    element.gain_smoothing = 0;
+    CHECK(api.frame_element(second, 0, &view) == OOA_OK && view.written_size == sizeof(view) &&
+          view.gain_smoothing == 0.75);
+    CHECK(api.frame_element(second, 0, &old) == OOA_ABI_MISMATCH);
+    old.struct_size = sizeof(old) - 1;
+    CHECK(api.frame_element(second, 0, &old) == OOA_ABI_MISMATCH && old.gain_smoothing == -1);
+
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        ooa_render_config config = INIT(ooa_render_config);
+        config.profile = OOA_SCENE_PROFILE;
+        config.sample_rate = desc.sample_rate;
+        config.layout = OOA_STEREO;
+        ooa_renderer* renderer = NULL;
+        CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+        float out[2][samples];
+        float* planes[] = {out[0], out[1]};
+        ooa_audio_buffer buffer = {sizeof(buffer), 2, samples, planes, NULL};
+        ooa_render_result result = INIT(ooa_render_result);
+        CHECK(api.renderer_process(renderer, first, &buffer, &result) == OOA_OK);
+        api.frame_release(first); /* The renderer owns the preceding speaker gains. */
+        buffer.frame_capacity = samples - 1;
+        CHECK(api.renderer_process(renderer, second, &buffer, &result) == OOA_BUFFER_TOO_SMALL &&
+              result.required_frames == samples && result.committed_frames == 0);
+        buffer.frame_capacity = samples;
+        CHECK(api.renderer_process(renderer, second, &buffer, &result) == OOA_OK && result.output_frames == samples);
+        const double gains[2][samples] = {{0.75, 0.5625, 0.421875, 0.31640625},
+                                          {0.25, 0.3125, 0.234375, 0.17578125}};
+        for (int c = 0; c < 2; ++c)
+            for (int n = 0; n < samples; ++n)
+                CHECK(fabs(out[c][n] - pcm[0][n] * gains[c][n]) < 1e-6);
+        /* Starting at the second frame after reset gives zero prior gains. */
+        CHECK(api.renderer_reset(renderer, desc.epoch) == OOA_OK);
+        CHECK(api.renderer_process(renderer, second, &buffer, &result) == OOA_OK);
+        for (int n = 0; n < samples; ++n)
+            CHECK(fabs(out[0][n]) < 1e-6 && fabs(out[1][n] - pcm[0][n] * gains[1][n]) < 1e-6);
+        api.renderer_destroy(renderer);
+    } else {
+        api.frame_release(first);
+    }
+    api.frame_release(second);
+
+    ooa_frame* refused = NULL;
+    const double invalid[] = {-0.5, 1.0, INFINITY, NAN};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        element.gain_smoothing = invalid[i];
+        CHECK(api.frame_create(&desc, &refused) == OOA_INVALID_ARGUMENT && !refused);
+    }
+    element.gain_smoothing = 0.5;
+    motions[1].kind = OOA_ADM_POLAR;
+    motions[1].begin_sample = motions[1].end_sample = samples + 2;
+    motions[1].first = motions[1].last = (ooa_endpoint){{30, 0, 1}, 1};
+    element.motions.count = 2;
+    CHECK(api.frame_create(&desc, &refused) == OOA_INVALID_ARGUMENT && !refused);
+    element.kind = OOA_DIRECT_SPEAKERS;
+    element.motions.count = 0;
+    const ooa_speaker speaker = {sizeof(speaker), OOA_FRONT_LEFT};
+    element.speakers = (ooa_array){&speaker, 1, sizeof(speaker)};
+    CHECK(api.frame_create(&desc, &refused) == OOA_INVALID_ARGUMENT && !refused);
+}
 
 typedef struct {
     ooa_plane_desc planes[3];
@@ -1695,6 +1803,7 @@ int main(int argc, char** argv) {
     CHECK(ooa_get_api(OOA_ABI_MAJOR, 5, sizeof(api), &api) == OOA_OK);
     test_create_and_query();
     test_prefixes_and_refusals();
+    test_gain_smoothing();
     test_cartesian();
     test_extent();
     test_channel_lock();

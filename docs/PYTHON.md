@@ -78,7 +78,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | --- | --- | --- |
 | `"auto"` | `dts_decode` | 具名 DirectSpeakers 声道床。具备 `dts_fixed_heights` 的构建可对符合条件的 DTS:X 输入展开[固定 7.1.4](formats/dts.md#固定-714-的数值规则) |
 | `"compatibility_bed"` | `dts_decode` | 编码中的兼容声道床，保留原有折叠 |
-| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 的单频带 XLL 波形与类型 6 点对象。以同步帧开始，半径为 1，显式平滑系数为 0。该路径独立于 FFmpeg |
+| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 的单频带 XLL 波形与类型 6 点对象。以同步帧开始，活动源半径为 1，需显式给出平滑系数。该路径独立于 FFmpeg |
 
 以下示例将 48 kHz 的连续码流渲染为 7.1.4。通用渲染需要 `scene_render`。声道床的输入扬声器顺序见 `frame.copy().elements[0].speakers`。
 
@@ -101,13 +101,15 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `compatibility_fallback` | 检测到较低档位的解码结果或初始残差恢复。逐样本精度需单独验证 |
 | `access_unit_bytes` | 此 AU 的字节数。分块读取时 `push()` 还可能接受下一 AU 的部分帧头 |
 
-DTS-UHD 的 `elements` 列出活跃点对象，每个元素按 `signal_ids` 绑定波形。`updates` 给出绝对样本位置、笛卡尔坐标与线性增益。位置和增益在每个更新区间内保持恒定。32、44.1、48 kHz 时每个区间为 512 样本，64、88.2、96 kHz 时为 1,024 样本。PCM 保留解码波形，通用场景渲染器在渲染时应用对象增益。
+DTS-UHD 的 `elements` 列出活跃点对象，每个元素按 `signal_ids` 绑定波形。`updates` 给出绝对样本位置、笛卡尔坐标与线性增益。目标位置和增益在每个更新区间内保持恒定。32、44.1、48 kHz 时每个区间为 512 样本，64、88.2、96 kHz 时为 1,024 样本。PCM 保留解码波形，渲染器应用一次对象增益，并按 `Element.gain_smoothing` 逐样本平滑各扬声器增益。预测帧省略平滑参数时，沿用同一对象的上一值。
 
 ```python
 with library.dts_reader(presentation="uhd_objects") as reader:
     for frame in reader.decode(ooa.read_chunks("objects.dtsuhd")):
         with frame:
             scene = frame.copy()
+        for element in scene.elements:
+            print(element.id, element.signal_ids, element.gain_smoothing)
         for update in scene.updates:
             print(update.element_id, update.begin_sample, update.first.position, update.first.gain)
 ```
@@ -164,6 +166,10 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 
 `SceneFrame` 可直接检查：`elements` 列出床（每路扬声器身份、侧环绕对）、对象、ADM DirectSpeakers 与原生 OAMD 床／ISF／动态对象，后者带 `native_slot`（床实例与角色、ISF 格式、环与序号、动态序号、LFE 旁路与 JOC 行）；`updates` 列出运动：类型、激活方式、整数与精确端点、首末位置与增益，OAMD 更新另有来源序号与斜坡长度；`sources` 列出 OAMD 来源：所在访问单元、字节与位偏移、生效样本与覆盖终点、对象与动态对象数、LFE、ISF 格式、原始负载与按位置记录的问题。
 
+`Element.gain_smoothing` 是上一采样点增益的权重 λ，取值范围为 `0 ≤ λ < 1`。默认值 0 使目标增益立即生效。仅 `kind="object"` 且全部运动为 `physical_linear` 的元素可设置非零值。对每个对象、每个扬声器，目标增益 `t[n]` 已含对象线性增益。渲染器从零开始，按 `g[n] = (1 − λ) × t[n] + λ × g[n−1]` 更新，再将当前样本乘以 `g[n]`。连续帧共用同一渲染器，历史按元素 ID 保留，元素顺序可以变化。调用 `reset(epoch)` 会清空历史。48 kHz 双耳输出先在 9.1.6 虚拟扬声器上进行平滑。
+
+ABI 1.9 预览版通过元素结构尾部传递 `gain_smoothing`。复制旧库交付的短视图时，Python 按 `written_size` 判断字段是否完整，缺省值为 0。重建含非零平滑系数的 `SceneFrame` 时，Python 设置 `OOA_FRAME_GAIN_SMOOTHING`。缺少该功能的旧库在 `frame_create` 时返回 `unsupported`，封装抛出 `ooa.Error`。
+
 `library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None)` 创建 `ooa.render.Renderer`。扬声器目标包括 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4` 与 `9.1.6`，通用场景另有 `5.1.2-top-front`。`speakers` 给出输出顺序。
 
 - `profile="scene"` 使用通用场景渲染器（`scene_render`）。`screen` 指定 ADM screenRef 与 screenEdgeLock 使用的实际屏幕，可用 `"default"`（BS.2076 默认屏幕）、`ooa.scene.PolarScreen`、`CartesianScreen` 或 `None`（保留原始位置）。`decorrelate=True` 为 ADM diffuse 启用 BS.2127 去相关，增加 255 样本直达声延迟和 511 样本尾音。含 diffuse 的对象需要启用此项。
@@ -214,4 +220,4 @@ with library.decoder(intent="scene", native=True) as decoder:
 
 ABI 1.6 的原生双耳测试以同一份 `c_api_room.ec3` 为输入，将 `ooa-room-v1` 的双耳 PCM 与先输出 7.1.4、再以具名声道床送入通用场景双耳渲染器的 PCM 逐样本对照，覆盖解码器尾帧、渲染尾音、算法 ID、延迟、有效区间、头部姿态、切换滤波器及重置重放。
 
-使用 `--dts-fixture /path/to/ooa_dts_host_fixture` 时，安装消费测试按能力分别读取自写 DTS:X 与 DTS-UHD 样本。声道床测试核对分块与逐 AU 读取、逐帧来源、四路高度与兼容床的已知 PCM、兼容降级、帧所有权、截断诊断和重置。点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。
+使用 `--dts-fixture /path/to/ooa_dts_host_fixture` 时，安装消费测试按能力分别读取自写 DTS:X 与 DTS-UHD 样本。声道床测试核对分块与逐 AU 读取、逐帧来源、四路高度与兼容床的已知 PCM、兼容降级、帧所有权、截断诊断和重置。点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

@@ -588,6 +588,67 @@ void filter_switching() {
     CHECK(render(*r, source, 3000) == render(*binaural(256, {}, "oar-reverberant"), source, 3000));
 }
 
+// Two physical objects exchange front speakers as the ear filters change.
+// The original filter is reselected while both responses are still ringing.
+void smoothed_objects_across_filters() {
+    constexpr std::uint32_t change = 1023, back = change + 311, total = 3072, trim = 59;
+    constexpr std::array<double, 2> lambda{.9999, .999};
+    constexpr std::array ids{singer, ElementId{71}};
+    constexpr std::array signals{voice, SignalId{82}};
+    const std::array pcm{noise(total, 37), noise(total, 43)};
+    const std::array positions{ObjectState{*to_cartesian({30, 0, 1})}, ObjectState{*to_cartesian({-30, 0, 1})}};
+    const DirectSpeakers stereo{make_layout(LayoutPreset::stereo), {signals[0], signals[1]},
+                                SurroundReference::as_labelled, {}};
+
+    // Closed-form unit-step responses. The gains advance over the trimmed
+    // prefix even though its waveform is silent at the filter input.
+    std::array feeds{std::vector<float>(total), std::vector<float>(total)};
+    for (std::size_t i = 0; i < 2; ++i) {
+        for (std::uint32_t n = trim; n < total; ++n) {
+            const auto first = std::min(n + 1, change);
+            const double decay = std::pow(lambda[i], n + 1 - first);
+            const double original = (1 - std::pow(lambda[i], first)) * decay;
+            feeds[i][n] += static_cast<float>(pcm[i][n] * original);
+            feeds[1 - i][n] += static_cast<float>(pcm[i][n] * (1 - decay));
+        }
+    }
+
+    for (const bool decorrelate : {false, true}) {
+        auto objects = binaural(256, {.decorrelate = decorrelate});
+        auto speakers = binaural(256, {.decorrelate = decorrelate});
+        Ears actual, expected;
+        std::uint32_t start = 0;
+        for (const auto end : {change, back, total}) {
+            const auto* filters = start == change ? "oar-direct" : "oar-ambient";
+            CHECK(objects->select_filters(filters) == RenderError::none);
+            CHECK(speakers->select_filters(filters) == RenderError::none);
+            const FrameInfo info{epoch, rate, start, end - start, {}};
+            SceneFrameData source{info, {}, {}, {}}, reference{info, {}, {{singer, stereo}}, {}};
+            if (start == 0) source.info.codec_valid.begin = trim;
+            // Signal IDs follow the target speakers. Only the element IDs
+            // follow the objects through the change in direction and order.
+            for (std::size_t c = 0; c < 2; ++c) {
+                const auto i = start < change ? c : 1 - c;
+                source.planes.push_back({signals[c], slice(pcm[i], start, info.sample_count)});
+                const PhysicalRamp step{start, start, positions[c], positions[c]};
+                source.elements.push_back({ids[i], MonoObject{signals[c], step, {}, {}}});
+                reference.planes.push_back({signals[c], slice(feeds[c], start, info.sample_count)});
+            }
+            const auto input = SceneFrame::create(source, ObjectSmoothing{{ids[0], lambda[0]}, {ids[1], lambda[1]}});
+            CHECK(input);
+            append(actual, objects->process(*input.frame));
+            append(expected, speakers->process(*frame(reference)));
+            start = end;
+        }
+        append(actual, objects->flush());
+        append(expected, speakers->flush());
+        for (std::size_t e = 0; e < 2; ++e) {
+            CHECK(expected[e].size() == total + speakers->tail_samples() && peak(expected[e]) > 0);
+            CHECK(largest_difference(actual[e], expected[e]) <= 2e-6 * peak(expected[e]));
+        }
+    }
+}
+
 HeadPose times(const HeadPose& p, const HeadPose& q) {
     return {p.w * q.w - p.x * q.x - p.y * q.y - p.z * q.z, p.w * q.x + p.x * q.w + p.y * q.z - p.z * q.y,
             p.w * q.y - p.x * q.z + p.y * q.w + p.z * q.x, p.w * q.z + p.x * q.y - p.y * q.x + p.z * q.w};
@@ -942,6 +1003,7 @@ int main() {
         frame_division();
         lifecycle();
         filter_switching();
+        smoothed_objects_across_filters();
         rendered_beds();
         still_head();
         moving_head();

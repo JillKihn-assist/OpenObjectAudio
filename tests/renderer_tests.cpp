@@ -1484,6 +1484,52 @@ void motion_and_updates() {
         close(actual.planes[2][i], i < 5 ? 0 : 2, 1e-6, "sample-exact update following hold");
 }
 
+void smoothing_lifecycle() {
+    auto session = renderer(make_layout(LayoutPreset::stereo));
+    const ObjectState left{*to_cartesian({30, 0, 1}), 1}, right{*to_cartesian({-30, 0, 1}), 1};
+    const auto smoothed = [](const SceneFrameData& data) {
+        auto result = SceneFrame::create(data, {{singer, .5}});
+        check(bool(result), "smoothed physical frame");
+        return result.frame;
+    };
+
+    // Silent PCM still advances the gain filter to 1 - .5^3 on the left.
+    auto first = point(-3, 3, PhysicalRamp{-3, -3, left, left});
+    std::fill_n(first.planes[0].samples.begin(), 3, 0);
+    const auto silent = session->process(*smoothed(first));
+    check(silent.audio && silent.audio->planes[0] == std::vector<float>(3, 0), "silent PCM");
+    auto next = point(0, 1, PhysicalRamp{0, 0, right, right});
+    auto broken = next;
+    broken.elements.push_back({kit, DirectSpeakers{{{SpeakerRole::side_left, {}, 0}}, {voice}}});
+    const auto rejected = session->process(*smoothed(broken));
+    check(rejected.error == RenderError::missing_speaker && !rejected.audio, "late failure");
+    const auto retry = session->process(*smoothed(next));
+    check(retry.audio && retry.audio->planes[0][0] == .4375f && retry.audio->planes[1][0] == .5f,
+          "failed render must not advance panning history");
+
+    render(*session, {{7, 48000, 1, 1, {}}, {}, {}, {}});
+    next.info.start_sample = 2;
+    const auto fresh = session->process(*smoothed(next));
+    check(fresh.audio && fresh.audio->planes[0][0] == 0 && fresh.audio->planes[1][0] == .5f,
+          "absent object drops history");
+
+    // A ramp spanning frames uses the previous gain of each actual speaker.
+    const PhysicalRamp motion{0, 29, left, right};
+    auto panner = renderer(make_layout(LayoutPreset::surround_5_1));
+    const auto whole = panner->process(*smoothed(point(0, 33, motion)));
+    check(bool(whole.audio), "whole smoothed motion");
+    panner->reset(7);
+    unsigned offset = 0;
+    for (const auto count : {1u, 5u, 21u, 6u}) {
+        const auto part = panner->process(*smoothed(point(offset, count, motion)));
+        check(bool(part.audio), "split smoothed motion");
+        for (size_t c = 0; c < part.audio->planes.size(); ++c)
+            check(std::equal(part.audio->planes[c].begin(), part.audio->planes[c].end(),
+                             whole.audio->planes[c].begin() + offset), "smoothed ramp partition");
+        offset += count;
+    }
+}
+
 void split_equivalence() {
     auto session = renderer(make_layout(LayoutPreset::surround_7_1_2_top_side));
     constexpr auto low = std::numeric_limits<std::int64_t>::min();
@@ -1963,6 +2009,7 @@ int main() {
         adm_direct_failures();
         python_ear_reference();
         motion_and_updates();
+        smoothing_lifecycle();
         split_equivalence();
         speaker_geometry();
         lifecycle();

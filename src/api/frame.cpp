@@ -435,6 +435,7 @@ void scene_views(ooa_frame& f) {
         } else {
             const auto& obj = std::get<MonoObject>(el.content);
             out.view.kind = OOA_OBJECT;
+            out.view.gain_smoothing = f.scene->gain_smoothing(el.id);
             out.signals.push_back(uint64_t(obj.signal));
             gains(obj.iamf_gains);
             const auto add = [&](const ObjectMotion& m, uint32_t activation) {
@@ -560,7 +561,7 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
         auto status = input(desc, d, OOA_END_FIELD(ooa_frame_desc, planes));
         if (status != OOA_OK)
             return status;
-        if (d.required_flags)
+        if (d.required_flags & ~uint32_t(OOA_FRAME_GAIN_SMOOTHING))
             return OOA_UNSUPPORTED;
         if (d.codec_valid.begin_known > 1 || d.codec_valid.end_known > 1)
             return OOA_INVALID_ARGUMENT;
@@ -586,11 +587,19 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
             });
         if (status != OOA_OK)
             return status;
+        ObjectSmoothing smoothing;
         status = each<ooa_element_desc>(d.elements, OOA_END_FIELD(ooa_element_desc, signal_count),
-                                        [&](const auto& el) { return make_element(el, data); });
+                                        [&](const auto& el) -> ooa_status {
+            if (el.gain_smoothing != 0) {
+                if (!(d.required_flags & OOA_FRAME_GAIN_SMOOTHING))
+                    return OOA_INVALID_ARGUMENT;
+                smoothing.emplace(ElementId(el.element_id), el.gain_smoothing);
+            }
+            return make_element(el, data);
+        });
         if (status != OOA_OK)
             return status;
-        auto result = SceneFrame::create(data);
+        auto result = SceneFrame::create(data, std::move(smoothing));
         if (!result)
             return OOA_INVALID_ARGUMENT;
         auto frame = std::make_unique<ooa_frame>();
@@ -624,6 +633,8 @@ ooa_status OOA_CALL frame_element(const ooa_frame* f, uint32_t i, ooa_element_vi
     if (out && view.iamf_gains.count && out->struct_size < OOA_END_FIELD(ooa_element_view, iamf_gains))
         return OOA_ABI_MISMATCH;
     if (out && view.kind == OOA_HOA && out->struct_size < OOA_END_FIELD(ooa_element_view, hoa_normalization))
+        return OOA_ABI_MISMATCH;
+    if (out && view.gain_smoothing != 0 && out->struct_size < OOA_END_FIELD(ooa_element_view, gain_smoothing))
         return OOA_ABI_MISMATCH;
     return output(out, view);
 }

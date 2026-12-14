@@ -80,10 +80,13 @@ public:
     // The samples flush() would return now: tail_samples() once a frame was
     // processed, until flush, drain or reset; otherwise 0.
     [[nodiscard]] OOA_CPP_PUBLIC std::uint32_t pending_tail_samples() const noexcept;
-    // Also clears the delay and filter history.
+    // Also clears the delay, filters and per-object loudspeaker gains.
     OOA_CPP_PUBLIC void reset(std::uint64_t new_epoch) noexcept;
 
 private:
+    friend class SceneBinauralRenderer;
+    // Filter changes preserve panning on the same virtual speaker layout.
+    RenderResult process_continuing(const SceneFrame& frame, const EarRenderer& previous);
     struct ObjectPanner;
     struct AdmDirectPanner;
     struct Decorrelator;

@@ -4,8 +4,10 @@
 #include "ooa/scene.hpp"
 
 #include <array>
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <variant>
 
 namespace ooa {
@@ -327,18 +329,31 @@ struct SceneFrameResult {
     explicit operator bool() const noexcept { return frame != nullptr; }
 };
 
+// A positive coefficient below one filters the panned loudspeaker gains
+// of a physical object, once per PCM sample. Omitted objects use zero.
+using ObjectSmoothing = std::map<ElementId, double>;
+
 class SceneFrame final {
 public:
     // Worker operation. Copies PCM and metadata into independent storage.
     // Allocation errors propagate.
     [[nodiscard]] static OOA_CPP_PUBLIC SceneFrameResult create(const SceneFrameData& input);
+    [[nodiscard]] static OOA_CPP_PUBLIC SceneFrameResult create(const SceneFrameData& input,
+                                                                ObjectSmoothing smoothing);
     [[nodiscard]] const SceneFrameData& data() const noexcept { return data_; }
+    [[nodiscard]] const ObjectSmoothing& smoothing() const noexcept { return smoothing_; }
+    [[nodiscard]] double gain_smoothing(ElementId id) const noexcept {
+        const auto it = smoothing_.find(id);
+        return it == smoothing_.end() ? 0.0 : it->second;
+    }
     [[nodiscard]] OOA_CPP_PUBLIC const SignalPlane* plane(SignalId id) const noexcept;
 private:
-    explicit SceneFrame(const SceneFrameData& input) : data_(input) {}
+    SceneFrame(const SceneFrameData& input, ObjectSmoothing smoothing)
+        : data_(input), smoothing_(std::move(smoothing)) {}
     SceneFrame(const SceneFrame&) = delete;
     SceneFrame& operator=(const SceneFrame&) = delete;
     SceneFrameData data_;
+    ObjectSmoothing smoothing_;
 };
 
 // Borrowed from a validated frame, with sample in the frame's half-open interval.

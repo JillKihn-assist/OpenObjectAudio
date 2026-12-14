@@ -27,10 +27,20 @@ int main(int argc, char** argv) {
     write("objects.dtsuhd", dts_uhd_fixture::frame(1024), 2);
     write("double-rate.dtsuhd", dts_uhd_fixture::frame(1024, true, {2, 1, 13}), 2);
     write("heights.dtsuhd", dts_uhd_fixture::frame(1024, true), 1);
-    auto movement = dts_uhd_fixture::frame(512);
-    auto update = dts_uhd_fixture::surround_update();
-    movement.insert(movement.end(), update.begin(), update.end());
-    write("movement.dtsuhd", movement, 1);
+    const auto update = dts_uhd_fixture::surround_update();
+    const auto movement = [&](dts_uhd_fixture::Smoothing smoothing) {
+        auto bytes = dts_uhd_fixture::frame(512, false, {}, smoothing);
+        bytes.insert(bytes.end(), update.begin(), update.end());
+        return bytes;
+    };
+    write("movement.dtsuhd", movement({0, 0}), 1);
+    write("smooth.dtsuhd", movement({22, 31}), 1);
+    Bytes sweep;
+    for (unsigned code = 0; code < 32; ++code) {
+        const auto unit = dts_uhd_fixture::frame(1024, false, {}, {31 - code, code});
+        sweep.insert(sweep.end(), unit.begin(), unit.end());
+    }
+    write("coefficients.dtsuhd", sweep, 1);
     write("fixed.dts", presentation(Heights::original), 3);
     write("core.dts", core(), 3);
     write("residual.dts", presentation(Heights::residual_bed), 1);

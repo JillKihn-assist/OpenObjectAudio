@@ -225,7 +225,7 @@ bool valid(const AdmDirectSpeaker& speaker) noexcept {
            finite_nonnegative(speaker.gain);
 }
 
-FrameError validate_frame(const SceneFrameData& data) {
+FrameError validate_frame(const SceneFrameData& data, const ObjectSmoothing& smoothing) {
     const auto& info = data.info;
     if (info.sample_rate == 0) return FrameError::invalid_sample_rate;
     if (info.sample_count == 0 ||
@@ -246,6 +246,7 @@ FrameError validate_frame(const SceneFrameData& data) {
     }
 
     std::unordered_set<ElementId> elements;
+    auto unbound = smoothing.size();
     for (const auto& element : data.elements) {
         if (element.id == ElementId{}) return FrameError::invalid_element_id;
         if (!elements.insert(element.id).second) return FrameError::duplicate_element_id;
@@ -253,6 +254,13 @@ FrameError validate_frame(const SceneFrameData& data) {
             if (!signals.contains(object->signal)) return FrameError::unknown_signal;
             const auto error = validate_object(*object, info.start_sample, info.start_sample + info.sample_count);
             if (error != FrameError::none) return error;
+            if (const auto it = smoothing.find(element.id); it != smoothing.end()) {
+                const auto physical = [](const ObjectMotion& m) { return std::holds_alternative<PhysicalRamp>(m); };
+                if (!(it->second > 0.0 && it->second < 1.0) || !physical(object->initial) ||
+                    !std::all_of(object->updates.begin(), object->updates.end(), physical))
+                    return FrameError::invalid_motion;
+                --unbound;
+            }
         } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
             if (bed->signals.size() != bed->layout.size() || !valid_bed_layout(*bed))
                 return FrameError::invalid_bed;
@@ -281,6 +289,7 @@ FrameError validate_frame(const SceneFrameData& data) {
             if (!valid(speaker)) return FrameError::invalid_adm_direct_speaker;
         }
     }
+    if (unbound) return FrameError::invalid_element_id;
     for (const auto& blob : data.blobs)
         if (!valid_blob(blob)) return FrameError::invalid_blob;
     return FrameError::none;
@@ -306,9 +315,13 @@ SpeakerRole DirectSpeakers::playback_role(std::size_t channel) const noexcept {
 }
 
 SceneFrameResult SceneFrame::create(const SceneFrameData& input) {
-    const auto error = validate_frame(input);
+    return create(input, {});
+}
+
+SceneFrameResult SceneFrame::create(const SceneFrameData& input, ObjectSmoothing smoothing) {
+    const auto error = validate_frame(input, smoothing);
     if (error != FrameError::none) return {error, {}};
-    return {FrameError::none, std::shared_ptr<const SceneFrame>(new const SceneFrame(input))};
+    return {FrameError::none, std::shared_ptr<const SceneFrame>(new const SceneFrame(input, std::move(smoothing)))};
 }
 
 const SignalPlane* SceneFrame::plane(SignalId id) const noexcept {

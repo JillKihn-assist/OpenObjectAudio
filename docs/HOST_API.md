@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.8。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.9。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -47,6 +47,14 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 6. 渲染时选用 `OOA_SCENE_PROFILE` 并核对 `OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。声道床使用具名扬声器，目标缺少对应角色时返回诊断。对象则按目标布局定位。双耳输出限 48 kHz，需处理滤波延迟与尾音。
 
 文件 CLI 使用 `ooa inspect input.dtsuhd` 或 `ooa render input.dtsuhd --target 7.1.4 --output room.wav`，也可用 `--dts-uhd` 显式选择裸流。Core/HD 的压缩轨检查和未裁剪 PCM 导出见 [码流工具](formats/dts.md)。[独立传输库](TRANSPORT_API.md)另行提供压缩码流封装。
+
+### 物理点对象增益平滑
+
+ABI 1.9 为 `ooa_element_view` 和 `ooa_element_desc` 追加 `double gain_smoothing`。系数 λ 表示逐样本保留的前一次扬声器增益比例，范围为 `0 ≤ λ < 1`。省略或为零时，当前增益立即生效。非零值适用于所有运动均为 `OOA_PHYSICAL_LINEAR` 的 `OOA_OBJECT`。对象的原始增益和位置仍可在 `frame_update` 中逐项读取。
+
+- 查询能力时，将 `ooa_capability_query.required_flags` 设置为 `OOA_FRAME_GAIN_SMOOTHING`，分别查询 `OOA_CAP_DTS_UHD_OBJECTS`、`OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。旧库对该标志返回 `OOA_UNSUPPORTED`。
+- 从视图重建场景时，完整复制每个元素的系数。对非零系数，调用方须设置 `ooa_frame_desc.required_flags` 中的同一位。短描述符默认 λ 为零。旧版视图容量不足时，读取含非零系数的元素返回 `OOA_ABI_MISMATCH`。
+- 连续帧交给同一个渲染器。重置、停用后再引入或重建渲染器时，相关历史从零开始。切换双耳滤波器保留虚拟扬声器级历史。详细算法见[场景增益平滑](rendering.md#物理点对象增益平滑)。
 
 ## TrueHD 的 C 接口
 
@@ -189,7 +197,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器。ABI 1.1 至 1.7 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.1 至 1.8 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 

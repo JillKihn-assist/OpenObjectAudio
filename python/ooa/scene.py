@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Optional, Tuple, Union
 
-from . import (F64, I32, I64, OUT_HEADER, P, U32, U64, Array, Error, FrameInfoStruct, Range, SignalView, Speaker,
+from . import (F64, I32, I64, OUT_HEADER, P, U32, U64, Array, Error, FrameInfoStruct, SignalView, Speaker,
                SpeakerStruct, sized, speaker)
 
 ELEMENT_KINDS = ["direct_speakers", "object", "oamd_bed", "oamd_isf", "oamd_dynamic", "adm_direct_speaker", "hoa"]
@@ -97,7 +97,8 @@ class ElementView(C.Structure):
         ("element_id", U64), ("kind", U32), ("surround_side_pair", U32), ("signal_ids", C.POINTER(U64)),
         ("signal_count", U32), ("speakers", Array), ("bed_instance", U32), ("bed_role", U32), ("isf_format", U32),
         ("isf_ring", U32), ("isf_number", U32), ("dynamic_ordinal", U32), ("lfe_bypass", U32), ("joc_row", U32),
-        ("iamf_gains", Array), ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32)]
+        ("iamf_gains", Array), ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32),
+        ("gain_smoothing", F64)]
 
 
 class UpdateView(C.Structure):
@@ -255,6 +256,7 @@ class Element:
     # HOA elements: one component per signal, and their normalisation (one of HOA_NORMALIZATIONS).
     hoa_components: Tuple[HoaComponent, ...] = ()
     hoa_normalization: Optional[str] = None
+    gain_smoothing: float = 0.0  # Physical objects: weight of the previous sample's loudspeaker gains.
 
 
 @dataclass(frozen=True)
@@ -437,7 +439,8 @@ def _fraction(f: FractionStruct) -> Fraction:
 
 def _has_field(value: C.Structure, name: str) -> bool:
     field = getattr(type(value), name)
-    return field.offset + field.size <= value.struct_size
+    # Output views report bytes written. Borrowed inputs carry their own size.
+    return field.offset + field.size <= getattr(value, "written_size", value.struct_size)
 
 
 def _endpoint(e: EndpointStruct, extent: Optional[ExtentStruct] = None, params=None, diffuse: float = 0.0) -> Endpoint:
@@ -511,7 +514,7 @@ def copy_frame(library, frame) -> SceneFrame:
             normalization = HOA_NORMALIZATIONS[e.hoa_normalization]
         elements.append(Element(e.element_id, kind, tuple(e.signal_ids[n] for n in range(e.signal_count)),
                                 speakers, direct, bool(e.surround_side_pair), slot, _iamf_gains(e.iamf_gains),
-                                components, normalization))
+                                components, normalization, e.gain_smoothing if _has_field(e, "gain_smoothing") else 0.0))
     updates = []
     for i in range(info.update_count):
         u = sized(UpdateView)
