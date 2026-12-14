@@ -75,7 +75,21 @@ elseif(UNIX)
     set_property(TARGET ooa_shared APPEND PROPERTY LINK_DEPENDS "${PROJECT_SOURCE_DIR}/cmake/ooa.map")
 endif()
 
+add_executable(ooa_truehd_seek tools/truehd_seek.cpp)
+target_compile_features(ooa_truehd_seek PRIVATE cxx_std_20)
+set_target_properties(ooa_truehd_seek PROPERTIES CXX_EXTENSIONS OFF)
+target_link_libraries(ooa_truehd_seek PRIVATE ooa_shared)
+if(TARGET ooa_truehd_container)
+    target_link_libraries(ooa_truehd_seek PRIVATE ooa_truehd_container)
+endif()
+
 if(BUILD_TESTING)
+    add_executable(ooa_truehd_seek_host tests/truehd_seek_host.cpp)
+    target_compile_features(ooa_truehd_seek_host PRIVATE cxx_std_20)
+    set_target_properties(ooa_truehd_seek_host PROPERTIES CXX_EXTENSIONS OFF)
+    target_link_libraries(ooa_truehd_seek_host PRIVATE ooa_shared)
+    add_test(NAME ooa.truehd_seek_host COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/truehd_c_api.py" $<TARGET_FILE:ooa_truehd_seek_host>)
     add_executable(ooa_truehd_c_api_tests tests/truehd_c_api_tests.c)
     target_compile_features(ooa_truehd_c_api_tests PRIVATE c_std_11)
     set_target_properties(ooa_truehd_c_api_tests PROPERTIES C_EXTENSIONS OFF)
@@ -85,6 +99,12 @@ if(BUILD_TESTING)
     endif()
     if(TARGET ooa_truehd_render)
         set(ooa_truehd_reference $<TARGET_FILE:ooa_truehd_render>)
+    endif()
+    add_test(NAME ooa.truehd_seek COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/truehd_seek.py" $<TARGET_FILE:ooa_truehd_seek> ${ooa_truehd_reference})
+    if(TARGET ooa_truehd_container AND TARGET ooa_truehd_render)
+        add_test(NAME ooa.truehd_seek_container COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/truehd_seek_container.py" $<TARGET_FILE:ooa_truehd_seek> ${ooa_truehd_reference})
     endif()
     add_test(NAME ooa.truehd_c_api COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/truehd_c_api.py" $<TARGET_FILE:ooa_truehd_c_api_tests> ${ooa_truehd_reference})
@@ -327,7 +347,7 @@ endif()
 
 if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
-            ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
+            ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
             ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_abi_1_5_stream_tests
             ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
@@ -343,7 +363,7 @@ endif()
 install(TARGETS ooa_shared EXPORT OpenObjectAudioTargets
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}" RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-install(FILES include/ooa/ooa.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa")
+install(FILES include/ooa/ooa.h include/ooa/truehd_seek.hpp DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa")
 install(DIRECTORY python/ooa DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/python"
     FILES_MATCHING PATTERN "*.py")
 # The C host examples and their CMake project, built against the installed SDK.

@@ -21,9 +21,9 @@ def levels(au):
     return 16 + au % 109, -32 - au % 83, 16 + au % 107
 
 
-def stream():
+def stream(frames=FRAMES):
     events = {}
-    for i, sample in enumerate(range(0, FRAMES, PERIOD)):
+    for i, sample in enumerate(range(0, frames, PERIOD)):
         au, offset = divmod(sample, 40)
         # Swap L/R every 1536 frames. The 512-sample return reaches steady
         # state, while the 1536-sample outward ramp loses its last step.
@@ -34,7 +34,7 @@ def stream():
 
     data = bytearray()
     lower = [plain_block([0] * n) for n in (2, 6, 8)]
-    for au in range(FRAMES // 40):
+    for au in range(frames // 40):
         time = (40 * au - WRAP) % 65536
         extra = events.get(au, b'')
         # Every column repeats 40 times per AU, so the restart XOR is zero.

@@ -1,6 +1,6 @@
 # 安装后的 SDK 消费测试
 
-此工程使用 CMake 3.20 及以上版本、C11 编译器和 Python 3.9 及以上版本。C 程序通过 `find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)` 链接安装包中的 `OOA::ooa`，ctypes 直接加载该目标指向的共享库。测试源码和自制音频素材来自仓库 `tests/`。测试全程无声运行。
+此工程使用 CMake 3.20 及以上版本、C11 与 C++20 编译器和 Python 3.9 及以上版本。C 程序通过 `find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)` 链接安装包中的 `OOA::ooa`，ctypes 直接加载该目标指向的共享库。测试源码和自制音频素材来自仓库 `tests/`。测试全程无声运行。
 
 在仓库根目录构建并安装默认 SDK，再迁移前缀以验证安装包的可迁移性。以下命令使用新建临时目录。
 
@@ -27,6 +27,8 @@ ctest --test-dir "$ooa_test_dir/consumer-full" --output-on-failure
 ```
 
 Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的 `bin`（`ooa.dll` 所在目录）加到 `PATH` 前端，原位使用安装的库；Windows 上此工程需要 CMake 3.22 及以上版本。Visual Studio 等多配置生成器在构建与测试时给出配置名：`cmake --build … --config Release`、`ctest … -C Release`。
+
+`ooa.installed_truehd_seek` 用 C++20 通过同一 C 函数表验证边播边建索引、短尾和随机回读。
 
 `ooa.installed_truehd` 用 C11 宿主验证分块解码和第四呈现的槽位、元数据与时钟，按可用能力追加扬声器及双耳检查。默认 SDK 覆盖 ABI 版本协商、结构体容量、场景帧生命周期和后端不可用时的状态。完整 SDK 还会运行其已启用的解码与渲染分支，验证实际 PCM。基础 CI 使用默认 SDK 并同时运行核心测试。
 

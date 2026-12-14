@@ -2,6 +2,7 @@
 #include "adm.hpp"
 #ifdef OOA_CLI_ADM
 #include "../api/adm_diagnostic.hpp"
+#include "native_options.hpp"
 #endif
 #include <algorithm>
 #include <array>
@@ -29,15 +30,6 @@ uint32_t le32(const unsigned char *p) {
 uint64_t le64(const unsigned char *p) { return le32(p) | uint64_t(le32(p + 4)) << 32; }
 
 #ifdef OOA_CLI_ADM
-// The CLI's render targets that the scene renderer may accept for ADM content;
-// the renderer decides which layouts each kind of element supports. Binaural
-// output is the left and the right ear.
-const std::map<std::string, std::pair<uint32_t, unsigned>> targets{
-    {"2.0", {OOA_STEREO, 2}},           {"5.1", {OOA_5_1, 6}},
-    {"5.1.2", {OOA_5_1_2_TOP_SIDE, 8}}, {"5.1.2-top-front", {OOA_5_1_2_TOP_FRONT, 8}},
-    {"5.1.4", {OOA_5_1_4, 10}},         {"7.1", {OOA_7_1, 8}},
-    {"7.1.2", {OOA_7_1_2_TOP_SIDE, 10}}, {"7.1.4", {OOA_7_1_4, 12}},
-    {"9.1.6", {OOA_9_1_6, 16}},         {"binaural", {OOA_BINAURAL, 2}}};
 constexpr uint32_t block_frames = 4096;
 
 template <class T> value known(uint32_t present, T v) { return present ? value(v) : value(nullptr); }

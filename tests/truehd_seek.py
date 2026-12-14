@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Compare indexed FBA reads with authored source columns and sequential renders."""
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from truehd_fourth import THREE, evolution, fourth, matrix, minor
+from truehd_render import LAYOUTS, RAMP_64, RenderCase, points, timeline
+from truehd_render_clock import FRAMES, WRAP, stream
+
+
+class SeekCase(RenderCase):
+    def invoke(self, data, schedule, *options, reject=False, existing=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, ranges, output = (Path(tmp) / name for name in ('input.thd', 'ranges.tsv', 'out.f32le'))
+            source.write_bytes(data)
+            ranges.write_text(schedule, encoding='ascii')
+            if existing is not None:
+                output.write_bytes(existing)
+            result = subprocess.run([self.seek, *options, '--ranges', ranges, source, output],
+                                    capture_output=True, text=True)
+            if reject:
+                self.assertIn(result.returncode, (1, 2), result.stderr)
+                if existing is None:
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(output.read_bytes(), existing)
+                return
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return output.read_bytes(), json.loads(result.stdout)
+
+    def check_ranges(self, data, pcm, channels, cuts, *options):
+        schedule = '\n'.join(f'{start}\t{count}' if i else f'{start} {count}'
+                             for i, (start, count) in enumerate(cuts))
+        actual, stats = self.invoke(data, schedule, *options)
+        stride = 4 * channels
+        self.assertEqual((stats['frames'] * stride, stats['channels'], stats['ranges']),
+                         (len(pcm), channels, len(cuts)))
+        self.assertGreater(stats['bytes_read'], 0)
+        self.assertGreaterEqual(stats['indexing_ms'], 0)
+        self.assertGreaterEqual(stats['ranges_ms'], 0)
+        pos = 0
+        for start, count in cuts:
+            end = pos + count * stride
+            self.assertEqual(actual[pos:end], pcm[start * stride:(start + count) * stride],
+                             f'range at frame {start} for {count} frames')
+            pos = end
+        self.assertEqual(len(actual), pos)
+        return stats
+
+
+class SeekTests(SeekCase):
+    @unittest.skipUnless('--measure' in sys.argv, 'optional 40.96 s random access comparison')
+    def test_replay_cost(self):
+        if not self.exe:
+            self.skipTest('speaker rendering disabled')
+        frames = 1966080
+        data = stream(frames)
+        pcm = self.render(data)
+        # Four wraps, pending updates, interrupted ramps and distant nonaligned cuts.
+        cuts = [(454853, 512), (1903660, 617), (789852, 512), (920620, 617),
+                (982960, 512), (0, 512), (1946128, 512), (1286599, 512),
+                (frames - 1, 1), (frames - 512, 512), (561710, 512), (1655737, 512),
+                (1345797, 512), (1069421, 512), (93425, 512), (195367, 512),
+                (38454, 53), (1535102, 512), (983041, 512), (55, 1),
+                (68652, 617), (956713, 512), (38440, 1541), (3116, 617)]
+        for budget in (1, 64, 128):
+            stats = self.check_ranges(data, pcm, 6, cuts, '--target', '5.1', '--interval', '24000',
+                                      '--max-checkpoints', str(budget))
+            self.assertLessEqual(stats['checkpoints'], budget)
+            if budget == 1:
+                self.assertEqual(stats['preroll_frames'], sum(first for first, _ in cuts))
+            else:
+                self.assertLess(stats['bytes_read'], len(data))
+            print(json.dumps({'budget': budget, 'source_bytes': len(data), **stats}))
+
+    def test_presentations(self):
+        data = fourth(assignment=[*range(1, 12), 0])
+        for presentation, channels in enumerate((2, 6, 8, 12)):
+            with self.subTest(presentation=presentation):
+                # API signal order retains side before rear in presentation 2.
+                levels = [12, *range(1, 12)] if presentation == 3 else range(1, channels + 1)
+                row = struct.pack(f'<{channels}f', *(x / 2**23 for x in levels))
+                stats = self.check_ranges(data, row * 40, channels, [(0, 40)], '--presentation', str(presentation))
+                self.assertEqual(stats['bytes_read'], len(data))
+
+    def test_matrix_history_and_checkpoint_budget(self):
+        values = (64, -22, 33)
+        controls = matrix([(2, 4, 0, 0, {0: 0})], [1])
+        data = fourth(THREE, 0, values=values, steps=(14, 0, 0), controls=controls)
+        data += b''.join(minor(i, values) for i in range(1, 21))
+        # Each AU advances the coefficient by 1/16. The 40 steps use
+        # floor(32768/40), while each new AU starts at the exact endpoint.
+        pcm = b''.join(struct.pack('<3f', 1/8, -22 / 2**23, (au * 65536 + i * 1638) / 2**23)
+                       for au in range(21) for i in range(40))
+        cuts = [(839, 1), (319, 89), (0, 1), (400, 42), (319, 89), (798, 42)]
+        dense = sum(start % 40 for start, _ in cuts)
+        replay = sum(start for start, _ in cuts)
+        for limit in (32, 3, 1):
+            with self.subTest(limit=limit):
+                stats = self.check_ranges(data, pcm, 3, cuts, '--presentation', '3', '--interval', '40',
+                                          '--max-checkpoints', str(limit))
+                self.assertLessEqual(stats['checkpoints'], limit)
+                if limit == 1:
+                    self.assertEqual(stats['preroll_frames'], replay)
+                elif limit == 3:
+                    self.assertGreater(stats['preroll_frames'], dense)
+                    self.assertLess(stats['preroll_frames'], replay)
+                else:
+                    self.assertEqual(stats['preroll_frames'], dense)
+
+    def test_invalid_requests_and_output_ownership(self):
+        data = timeline()
+        mode = ('--presentation', '3')
+        # The final major sync drops seven of its 40 coded samples.
+        pcm = b''.join(struct.pack('<3f', 64 / 512, -96 / 512, (32 + i // 40) / 512) for i in range(353))
+        self.check_ranges(data, pcm, 3, [(352, 1), (318, 35)], *mode, '--interval', '47')
+        for schedule in ('', '0 0', '-1 1', '0 1 2', '0 1\n353 1', '352 2', '1 18446744073709551615'):
+            with self.subTest(schedule=schedule):
+                self.invoke(data, schedule, *mode, reject=True)
+        for option in ('--interval', '--max-checkpoints'):
+            with self.subTest(option=option):
+                self.invoke(data, '0 1', *mode, option, '0', reject=True)
+        self.invoke(data[:-1], '0 1', *mode, reject=True)
+        self.invoke(data, '0 1', *mode, existing=b'previous PCM', reject=True)
+
+    def test_interrupted_ramp_and_short_final_au(self):
+        if not self.exe:
+            self.skipTest('speaker rendering disabled')
+        payload = points('L', timing=RAMP_64)
+        data = timeline(last_extra=evolution(payload, 32))
+        cuts = [(352, 1), (54, 66), (39, 49), (86, 75), (319, 34), (352, 1)]
+        for target in ('2.0', '7.1.4', '9.1.6'):
+            with self.subTest(target=target):
+                self.check_ranges(data, self.render(data, target), len(LAYOUTS[target].split()), cuts,
+                                  '--target', target, '--interval', '40')
+        # The last AU carries 33 valid samples. Even a request at the
+        # beginning must reject a metadata update one sample past EOF.
+        late = timeline(last_extra=evolution(payload, 33))
+        self.invoke(late, '0 1', '--target', '5.1', reject=True)
+
+    def test_sparse_events_and_clock_wraps(self):
+        if not self.exe:
+            self.skipTest('speaker rendering disabled')
+        data = stream()
+        # At the restart at 38440 a change for frame 38455 is already pending.
+        cuts = [(FRAMES - 1, 1), (38440, 1541), (0, 56)]
+        cuts += [(WRAP + i * 65536 - 11, 617) for i in reversed(range(4))]
+        stats = self.check_ranges(data, self.render(data), 6, cuts, '--target', '5.1',
+                                  '--interval', '1240', '--max-checkpoints', '192')
+        self.assertLess(stats['bytes_read'], len(data))
+        self.assertLess(stats['preroll_frames'], len(cuts) * 1240)
+
+    def test_omitted_outer_offset(self):
+        if not self.exe:
+            self.skipTest('speaker rendering disabled')
+        data = fourth(THREE, 0, extra=evolution(points('L', snap=True), None))
+        self.invoke(data, '0 1', '--target', '5.1', reject=True)
+        row = struct.pack('<6f', 2 / 2**23, 0, 0, 0, 0, 0)
+        self.check_ranges(data, row * 40, 6, [(17, 2)], '--target', '5.1', '--assume-au-offset')
+
+
+if __name__ == '__main__':
+    if '--measure' in sys.argv:
+        sys.argv.remove('--measure')
+    SeekTests.seek = sys.argv.pop(1)
+    SeekTests.exe = sys.argv.pop(1) if len(sys.argv) > 1 else None
+    unittest.main()
