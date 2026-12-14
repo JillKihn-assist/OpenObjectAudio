@@ -18,6 +18,10 @@ class TruehdContainer {
     TruehdContainer(const char* path, std::optional<unsigned> stream_index);
     ~TruehdContainer();
     unsigned stream_index() const;
+    bool matroska() const;
+    // Physical start of the current MP4 sample or Matroska Block. All laces
+    // of one Block share this position.
+    std::int64_t packet_position() const;
 
     // The bytes belong to the demuxer until the next read. An empty span is EOF.
     std::span<const std::uint8_t> next();

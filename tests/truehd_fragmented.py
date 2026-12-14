@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Finalized single-track mlpa fragments over a self-authored TrueHD programme."""
+"""Local mlpa fragments over self-authored TrueHD signals. Add --ffmpeg for muxer interop."""
 from pathlib import Path
 import struct
 import subprocess
@@ -9,10 +9,12 @@ import unittest
 
 from cli_tests import box, full, words
 from truehd_containers import access_units, mp4
+from truehd_eight import pcm, surround
+from truehd_pcm import FFMPEG, encode
 from truehd_render import FRAME_BYTES_51, timeline
 
 
-def initialization(data):
+def initialization(data, tracks=1):
     """Reuse the mlpa description and leave sample tables for the fragments."""
     out = bytearray()
     while data:
@@ -23,7 +25,7 @@ def initialization(data):
         if kind in (b'moov', b'trak', b'mdia', b'minf', b'stbl'):
             body = initialization(body)
             if kind == b'moov':
-                body += box('mvex', full('trex', words(1, 1, 0, 0, 0)))
+                body += box('mvex', b''.join(full('trex', words(i + 1, 1, 0, 0, 0)) for i in range(tracks)))
         elif kind == b'mdhd':
             body = words(0, 0, 0, 48000, 0, 0)
         elif kind in (b'stts', b'stsc', b'stco'):
@@ -34,33 +36,55 @@ def initialization(data):
     return bytes(out)
 
 
-def fragment(number, start, units):
+def fragment(number, *runs, durations=None):
+    """Runs in mdat order. Each track supplies its decode time on the first run."""
     head = full('mfhd', words(number))
-    track = box('tfhd', words(0x020038, 1, 40, len(units[0]), 0x01010000))
-    clock = box('tfdt', words(1 << 24, 0, start))
 
     def moof(offset):
-        run = box('trun', words(0x201, len(units), offset, *map(len, units)))
-        return box('moof', head + box('traf', track + clock + run))
+        tracks = {}
+        ticks = iter(durations) if durations is not None else None
+        for track_id, start, units in runs:
+            if start is not None:
+                track = box('tfhd', words(0x020038, track_id, 40, len(units[0]), 0x01010000))
+                tracks[track_id] = track + box('tfdt', words(1 << 24, 0, start))
+            if ticks is None:
+                run = box('trun', words(0x201, len(units), offset, *map(len, units)))
+            else:
+                rows = b''.join(words(next(ticks), len(au)) for au in units)
+                run = box('trun', words(0x301, len(units), offset) + rows)
+            tracks[track_id] += run
+            offset += sum(map(len, units))
+        return box('moof', head + b''.join(box('traf', track) for track in tracks.values()))
 
-    return moof(len(moof(0)) + 8) + box('mdat', b''.join(units))
+    media = b''.join(au for _, _, units in runs for au in units)
+    return moof(len(moof(0)) + 8) + box('mdat', media)
 
 
-def index(entries):
-    rows = b''.join(struct.pack('>QQBBB', start, offset, 1, 1, 1) for start, offset in entries)
-    table = box('tfra', words(1 << 24, 1, 0, len(entries)) + rows)
+def sidx(parts, start=0, *, track=1, offset=0, duration=120, version=1):
+    rows = b''.join(words(len(part), duration, 0) for part in parts)
+    clock = struct.pack('>QQ' if version else '>II', start, offset)
+    return box('sidx', words(version << 24, track, 48000) + clock + words(len(parts)) + rows)
+
+
+def index(entries, *, version=1, flags=0, widths=(1, 1, 1), sample=1):
+    fmt = '>QQ' if version else '>II'
+    sizes = sum((width - 1) << shift for width, shift in zip(widths, (4, 2, 0)))
+    numbers = b''.join(n.to_bytes(width, 'big') for n, width in zip((1, 1, sample), widths))
+    rows = b''.join(struct.pack(fmt, start, offset) + numbers for start, offset in entries)
+    table = box('tfra', words(version << 24 | flags, 1, sizes, len(entries)) + rows)
     return box('mfra', table + full('mfro', words(8 + len(table) + 16)))
 
 
 class FragmentedTruehd(unittest.TestCase):
     def setUp(self):
         self.raw = timeline()
-        units = access_units(self.raw)
-        self.init = initialization(mp4((units, 48000, 0, 0)))
-        self.parts = [fragment(i + 1, 120 * i, units[3*i:3*i+3]) for i in range(3)]
+        self.units = access_units(self.raw)
+        self.init = initialization(mp4((self.units, 48000, 0, 0)))
+        self.parts = [fragment(i + 1, (1, 120 * i, self.units[3*i:3*i+3])) for i in range(3)]
         self.entries = [(120 * i, len(self.init) + sum(map(len, self.parts[:i]))) for i in range(3)]
         self.body = self.init + b''.join(self.parts)
         self.end = index(self.entries)
+        self.slots = pcm([(64 << 14, -96 << 14, (32 + i // 40) << 14) for i in range(353)])
 
     def run_tool(self, command, data, *options, valid=True):
         with tempfile.TemporaryDirectory() as root:
@@ -73,20 +97,131 @@ class FragmentedTruehd(unittest.TestCase):
             self.assertFalse(output.exists())
 
     def test_continuous_fragments(self):
+        global_index = sidx(self.parts, version=0)
+        shifted = [(time, pos + len(global_index)) for time, pos in self.entries]
+        local = b''.join(sidx([part], 120 * i) + part for i, part in enumerate(self.parts))
+        files = {
+            'mfra': self.body + self.end,
+            'no index': self.body,
+            'per-fragment sidx': self.init + local,
+            'v0 global sidx and tfra': self.init + global_index + b''.join(self.parts) + index(shifted, version=0),
+        }
         for command, stride in ((self.decode, 9), (self.render, FRAME_BYTES_51)):
             expected = self.run_tool(command, self.raw)
             self.assertEqual(len(expected), 353 * stride)
-            data = self.body + self.end
-            self.assertEqual(self.run_tool(command, data), expected)
-            # Both transitions occur between minor AUs, before the terminal padding.
-            excerpt = self.run_tool(command, data, '--start-sample', '117', '--frames', '126')
+            if command == self.decode:
+                self.assertEqual(expected, self.slots)
+            for name, data in files.items():
+                with self.subTest(tool=command[0], index=name):
+                    self.assertEqual(self.run_tool(command, data), expected)
+                    # Both transitions occur between minor AUs, before the terminal padding.
+                    excerpt = self.run_tool(command, data, '--start-sample', '117', '--frames', '126')
+                    self.assertEqual(excerpt, expected[117*stride:243*stride])
+
+    def test_fragmented_edit(self):
+        # 451 ticks at 90 kHz retain 241 sample instants across two fragment boundaries.
+        init = initialization(mp4((self.units, 48000, 73, 451), movie_clock=90000))
+        data = init + sidx(self.parts) + b''.join(self.parts)
+        for command, stride in ((self.decode, 9), (self.render, FRAME_BYTES_51)):
+            expected = self.run_tool(command, self.raw)
+            self.assertEqual(self.run_tool(command, data), expected[73*stride:314*stride])
+            excerpt = self.run_tool(command, data, '--start-sample', '44', '--frames', '126')
             self.assertEqual(excerpt, expected[117*stride:243*stride])
+            self.run_tool(command, data, '--start-sample', '240', '--frames', '2', valid=False)
+        fast = full('elst', words(1, 120, 0, 2 << 16))
+        invalid = initialization(mp4((self.units, 48000, None, 120), elst=fast))
+        self.run_tool(self.decode, invalid + b''.join(self.parts), valid=False)
+
+    def test_variable_index_numbers(self):
+        for widths in [(2, 4, 3), (3, 1, 2), (4, 3, 1)]:
+            with self.subTest(widths=widths):
+                data = self.body + index(self.entries, widths=widths)
+                self.assertEqual(self.run_tool(self.decode, data), self.slots)
+        wrong = self.body + index(self.entries, widths=(1, 2, 4), sample=65537)
+        self.run_tool(self.decode, wrong, valid=False)
+
+    def test_sparse_companion_index(self):
+        # The second track skips the middle fragment. Its global sidx
+        # counts only its two fragments, so its last reference starts early.
+        u = self.units
+        init = initialization(mp4((u, 48000, 0, 0), (u, 48000, 0, 0)), tracks=2)
+        first = fragment(1, (1, 0, u[:3]), (2, 0, u[:3]))
+        middle = fragment(2, (1, 120, u[3:6]))
+        last = fragment(3, (1, 240, u[6:]), (2, 120, u[3:6]))
+        companion = sidx([first, last], track=2)
+        audio = sidx([first, middle, last], offset=len(companion))
+        data = init + audio + companion + first + middle + last
+        self.assertEqual(self.run_tool(self.decode, data, '--stream', '0'), self.slots)
+        self.run_tool(self.decode, data, '--stream', '1', valid=False)
+
+    def test_interleaved_runs(self):
+        u, short = self.units, [surround()]
+        init = initialization(mp4((u, 48000, 0, 0), (short, 48000, None, 0)), tracks=2)
+        runs = [(1, 0, u[:3]), (1, None, u[3:4]), (2, 0, short), (1, None, u[4:5]), (1, None, u[5:])]
+        part = fragment(1, *runs, durations=[40] * 10)
+        head = init + sidx([part], duration=360)
+        self.assertEqual(self.run_tool(self.decode, head + part, '--stream', '0'), self.slots)
+        self.assertEqual(self.run_tool([self.decoder], head + part, '--stream', '1'),
+                         pcm([(10, 20, 30, 40, 70, 80, 50, 60)] * 40))
+        # The final AU retains 33 frames but occupies 40 on the coded clock.
+        bad = fragment(1, *runs, durations=[40] * 9 + [33])
+        self.run_tool(self.decode, head + bad, '--stream', '0', '--frames', '1', valid=False)
+        # Exchange two equal-sized runs. Coverage is still complete, but the
+        # track now goes backwards in the mdat. Stream 1 remains untouched.
+        second = part.index(b'trun', part.index(b'trun') + 4) + 12
+        third = part.index(b'trun', second + 4) + 12
+        reversed_runs = bytearray(part)
+        reversed_runs[second:second+4], reversed_runs[third:third+4] = part[third:third+4], part[second:second+4]
+        self.run_tool([self.decoder], head + reversed_runs, '--stream', '1', valid=False)
+        overlap = bytearray(part)
+        struct.pack_into('>I', overlap, third, struct.unpack_from('>I', part, third)[0] - 1)
+        self.run_tool([self.decoder], head + overlap, '--stream', '1', valid=False)
+
+    def test_track_selection(self):
+        short = [surround()]
+        init = initialization(mp4((short, 48000, None, 0), (self.units, 48000, 0, 0)), tracks=2)
+        first = fragment(1, (1, 0, short), (2, 0, self.units[:3]))
+        second_index = sidx([first], track=2)
+        first_index = sidx([first], offset=len(second_index), duration=40)
+        rest = fragment(2, (2, 120, self.units[3:]))
+        data = init + first_index + second_index + first + sidx([rest], 120, track=2, duration=240) + rest
+        self.run_tool([self.decoder], data, valid=False)
+        self.assertEqual(self.run_tool([self.decoder], data, '--stream', '0'),
+                         pcm([(10, 20, 30, 40, 70, 80, 50, 60)] * 40))
+        self.assertEqual(self.run_tool(self.decode, data, '--stream', '1'), self.slots)
+        self.assertEqual(self.run_tool(self.render, data, '--stream', '1'), self.run_tool(self.render, self.raw))
+        # Shift the unselected run into the selected track's first byte.
+        overlap = bytearray(data)
+        pos = overlap.index(b'trun') + 12
+        struct.pack_into('>I', overlap, pos, struct.unpack_from('>I', overlap, pos)[0] + 1)
+        self.run_tool(self.decode, overlap, '--stream', '1', '--frames', '1', valid=False)
+        # A second trex and traf can claim bytes even when the movie has
+        # only one track. The selected stream still demuxes in full.
+        orphan = initialization(mp4((self.units, 48000, 0, 0)), tracks=2)
+        self.run_tool(self.decode, orphan + fragment(1, (1, 0, self.units), (2, 0, short)), valid=False)
+
+    def test_inconsistent_segment_index(self):
+        first, middle, last = self.parts
+        head = sidx([first]) + first
+        mid = sidx([middle], 120) + middle
+        tail = sidx([last], 240) + last
+        cases = {
+            'offset': sidx([first], offset=1) + first + mid + tail,
+            'length': sidx([first[:-1]]) + first + mid + tail,
+            'time': head + sidx([middle], 121) + middle + tail,
+            'duration': head + mid + sidx([last], 240, duration=113) + last,
+            'missing reference': sidx(self.parts) + first + middle,
+            'dangling sidx': head + mid + sidx([last], 240),
+        }
+        for name, payload in cases.items():
+            with self.subTest(name=name):
+                self.run_tool(self.decode, self.init + payload, '--frames', '1', valid=False)
 
     def test_incomplete_or_inconsistent_fragments(self):
         first, middle, last = self.parts
-        units = access_units(self.raw)[3:6]
-        wrong_clock = fragment(2, 121, units)
-        wrong_sequence = fragment(4, 120, units)
+        units = self.units[3:6]
+        wrong_clock = fragment(2, (1, 121, units))
+        wrong_sequence = fragment(4, (1, 120, units))
         bad_offset = self.entries.copy()
         bad_offset[1] = (120, bad_offset[1][1] + 1)
         # A sample table can expose a clean set of AUs while leaving
@@ -95,22 +230,65 @@ class FragmentedTruehd(unittest.TestCase):
         size_at = extra.index(b'mdat') - 4
         struct.pack_into('>I', extra, size_at, len(extra) - size_at)
         cases = {
-            'no index': self.body,
             'missing first': self.init + middle + last + self.end,
             'missing middle': self.init + first + last + self.end,
             'missing tail': self.init + first + middle + self.end,
             'short final payload': self.body[:-1] + self.end,
+            'short unindexed payload': self.body[:-1],
+            'short footer': self.body + self.end[:-1],
+            'short AU in complete mdat': self.init + first + middle +
+                fragment(3, (1, 240, self.units[6:8] + [self.units[-1][:-2]])),
             'unindexed payload': self.init + first + middle + extra + self.end,
             'sequence': self.init + first + wrong_sequence + last + self.end,
             'decode time': self.init + first + wrong_clock + last + self.end,
             'index position': self.body + index(bad_offset),
+            'reserved tfra flags': self.body + index(self.entries, flags=1),
         }
         for name, data in cases.items():
             with self.subTest(name=name):
                 self.run_tool(self.decode, data, '--frames', '1', valid=False)
 
+    @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional FFmpeg fragmented MP4 interop')
+    def test_ffmpeg_remux(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stereo, objects = Path(tmp) / 'stereo.thd', Path(tmp) / 'objects.thd'
+            tones = encode(stereo, 2, 'tones', 1681, 8)
+            objects.write_bytes(self.raw)
+            mix = self.run_tool(self.render, self.raw)
+            # The object track ends first. Its final AU retains 33 frames,
+            # while the stereo encoder's final AU retains just one.
+            variants = [('delay_moov', 0), ('delay_moov+default_base_moof+skip_trailer', 0),
+                        ('delay_moov+dash', 0), ('delay_moov+dash+global_sidx', 0),
+                        ('delay_moov+dash+separate_moof', 0), ('delay_moov+dash+skip_trailer', 0),
+                        ('delay_moov+dash', 2)]
+            for flags, interleave in variants:
+                with self.subTest(flags=flags, interleave=interleave):
+                    path = Path(tmp) / f'{flags}-{interleave}.mp4'
+                    subprocess.run([*FFMPEG, '-f', 'truehd', '-i', stereo, '-f', 'truehd', '-i', objects,
+                                    '-map', '0:a', '-map', '1:a', '-c', 'copy', '-strict', '-2',
+                                    '-movflags', flags, '-frag_interleave', str(interleave),
+                                    '-frag_duration', '3000', path], check=True)
+                    data = path.read_bytes()
+                    self.assertEqual(self.run_tool([self.decoder], data, '--stream', '0'), tones)
+                    self.assertEqual(self.run_tool(self.decode, data, '--stream', '1'), self.slots)
+                    excerpt = self.run_tool(self.render, data, '--stream', '1', '--start-sample', '153')
+                    self.assertEqual(excerpt, mix[153 * FRAME_BYTES_51:])
+            for flags in ('delay_moov+dash', 'delay_moov+dash+separate_moof'):
+                with self.subTest(video=flags):
+                    path = Path(tmp) / f'video-{flags}.mp4'
+                    subprocess.run([*FFMPEG, '-f', 'lavfi', '-i', 'color=s=32x32:r=25:d=0.12',
+                                    '-f', 'truehd', '-i', objects, '-map', '0:v', '-map', '1:a',
+                                    '-c:v', 'mpeg4', '-g', '1', '-c:a', 'copy', '-strict', '-2',
+                                    '-movflags', flags, '-frag_duration', '3000', path], check=True)
+                    data = path.read_bytes()
+                    self.assertEqual(self.run_tool(self.render, data), mix)
+                    self.run_tool(self.decode, data, '--stream', '0', valid=False)
+
 
 if __name__ == '__main__':
     FragmentedTruehd.render = [sys.argv.pop(1), '--target', '5.1']
-    FragmentedTruehd.decode = [sys.argv.pop(1), '--presentation', '3']
+    FragmentedTruehd.decoder = sys.argv.pop(1)
+    FragmentedTruehd.decode = [FragmentedTruehd.decoder, '--presentation', '3']
+    if '--ffmpeg' in sys.argv:
+        sys.argv.remove('--ffmpeg')
     unittest.main()
