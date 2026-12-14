@@ -1,6 +1,6 @@
-# ADM/BW64 读取与渲染
+# ADM/BW64 读取、写出与渲染
 
-`adm_direct_polar_v1` 将多轨 PCM、ADM 场景和 CHNA 轨道关联编译为拥有型场景帧。C11 宿主可通过 `libooa` 的 [C ABI 1.4](../HOST_API.md#admbw64-的-c-接口)读取，C++20 宿主可使用独立实验性 SDK 中的 [adm_reader.hpp](../../include/ooa/adm_reader.hpp)。两个接口使用同一读取器和场景时间线。
+`adm_direct_polar_v1` 将多轨 PCM、ADM 场景和 CHNA 轨道关联编译为拥有型场景帧。C11 宿主可通过 `libooa` 的 [C ABI 1.4](../HOST_API.md#admbw64-的-c-接口)读取，C++20 宿主可使用独立实验性 SDK 中的 [adm_reader.hpp](../../include/ooa/adm_reader.hpp)。两个接口使用同一读取器和场景时间线。同一 SDK 的 [adm_writer.hpp](../../include/ooa/adm_writer.hpp) 写出一个明确子集，见[写出](#写出)。
 
 ## 输入 profile
 
@@ -117,6 +117,25 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 读取失败保持逻辑位置和 epoch。I/O 可通过下一次成功 seek 恢复；PCM 已读出、公共帧尚未交付时的分配失败也保留原逻辑位置。调用方分别处理 `AdmReaderError` 和实际 `std::bad_alloc`。诊断包含容器/XML/绑定/时间线/读取阶段，以及已知的字节位置、XML 行列、CHNA 行或来源路径。
 
 帧和元数据可以在 reader 销毁后继续使用。原始 AXML 使用共享别名持有，其所有者同时保留不可变解析图。宿主持有多少个返回帧，由宿主决定。动态卸载前释放该共享库创建的全部对象和异常。实验性 C++ 套件要求匹配的编译器、标准库和 ABI，更新套件时重新构建客户端。
+
+## 写出
+
+`AdmWriter` 写出 BW64，CHNA 位于 PCM 之前，AXML 位于其后。文档由固定版本的 libadm 生成，容器由固定版本的 libbw64 写出，两者与读取器使用同一份配方。写出范围限于以下子集：
+
+| 内容 | 写出范围 |
+| --- | --- |
+| PCM | 16、24、32 位有符号整数；样本乘以 2^(位数−1) 后取最近整数并按字宽截断，非有限样本拒绝写入 |
+| 点对象 | 每个对象一条物理轨；polar 位置、距离 0–1、线性增益；块按样本给出起点与时长，写为精确分数时间，可留空隙；jumpPosition 的 interpolationLength 须为 10 µs 的整数倍 |
+| 床 | 引用 BS.2094 common definitions 的 DirectSpeakers pack：0+1+0、0+2+0、0+5+0、2+5+0、4+5+0、4+5+1、3+7+0、4+9+0、9+10+3、0+7+0、4+7+0；每个扬声器一条物理轨，按 common definitions 的顺序 |
+| 呈现 | 每个对象或床各占一个 audioContent；一个或多个 programme，从样本 0 开始，结束于写入的帧数 |
+
+物理轨按条目顺序排列。`finish()` 返回每条轨的 UID、track format、pack 与 channel ID、programme 和 object ID 以及写入的 AXML，宿主可据此核对读回结果。AXML 声明 `version="ITU-R_BS.2076-2"`。数值、时间和插值长度采用固定小数点与无分组数字，分数时间的样本数与采样率位数相同（如 `00:00:00.04800S48000`）。位置按 libadm 写为单精度、六位小数；增益同样保留六位小数，按线性值与 dB 中读回更接近的一种写出，0.5 保持精确，1e-7 也不会变为 0。ADM 时钟只有两位小时，块与节目都须在 100 小时之前结束。
+
+节目、床与对象名称须为非空 UTF-8 文本，字符范围遵循 XML 1.0。制表符、换行和回车以字符引用保存。名称按原文读回，包括形如时间码的名称。`4+9+0` 床的 M+SC、M-SC 分别保留 common definitions 的屏幕左、右边缘锁。
+
+`create()` 要求目标路径非空且无内嵌 NUL，按创建时的工作目录确定绝对路径。写入器在宿主管理的目标目录中独占创建临时文件，提交和清理前核对文件身份。若临时路径已指向其他文件，写入器保留该文件，提交返回 `io`。`finish()` 成功后才移动到目标路径，并替换已有文件。块结束晚于已写帧数时 `finish()` 返回 `invalid_state` 且写出器仍可继续写入；I/O 失败（包括此前写入积累的错误）时目标路径保持原状，写出器此后只能销毁。销毁未完成的写出器会删除临时文件。对象在块之外不激活，读取器不呈现该时段的 PCM。
+
+测试把写出的文件交给 `AdmReader` 读回，核对三种字宽的逐样本 PCM、全部 11 种床布局的轨道与边缘锁、每条轨的 UID、CHNA 行与对象路径、两个 programme 的选择、对象块的起止样本、jump、增益和距离，以及 seek 后的 PCM。安装消费测试经共享库写出并读回一个双声道床。多于 4 GB 的 ds64 输出、Cartesian 对象、对象之外的复杂结构和 IEEE float PCM 仍未写出。
 
 ## 资源与验证边界
 

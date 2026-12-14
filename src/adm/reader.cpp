@@ -22,6 +22,11 @@ using namespace adm_detail;
 
 using SourceName = std::optional<std::string>;
 
+std::string source_name(const std::filesystem::path& path) {
+    const auto utf8 = path.u8string();
+    return {utf8.begin(), utf8.end()};
+}
+
 AdmErrorKind public_kind(Bw64ErrorKind kind) {
     switch (kind) {
     case Bw64ErrorKind::corrupt: return AdmErrorKind::invalid_data;
@@ -284,7 +289,7 @@ AdmReader::~AdmReader() noexcept = default;
 
 AdmCatalogue AdmReader::read_catalogue(const std::filesystem::path& path,
                                        const AdmReaderLimits& limits) {
-    const SourceName source(path.string());
+    const SourceName source(source_name(path));
     auto input = with_container(source, [&] { return Bw64Source(path, container_limits(limits, source)); });
     const auto document = read_document(input, limits, source);
     const auto& format = input.format();
@@ -295,7 +300,7 @@ AdmCatalogue AdmReader::read_catalogue(const std::filesystem::path& path,
 std::unique_ptr<AdmReader> AdmReader::open(const std::filesystem::path& path,
                                           AdmReaderOptions options) {
     return std::unique_ptr<AdmReader>(new AdmReader(
-        std::make_unique<Impl>(path, path.string(), std::move(options))));
+        std::make_unique<Impl>(path, source_name(path), std::move(options))));
 }
 
 std::unique_ptr<AdmReader> AdmReader::open(std::unique_ptr<std::istream> stream,
