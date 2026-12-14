@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ooa/dts_uhd_probe.hpp>
+
+#include <initializer_list>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using Bytes = std::vector<std::uint8_t>;
+using Status = ooa::DtsProbeStatus;
+
+void check(bool ok, const char* expression, int line) {
+    if (!ok) throw std::runtime_error(std::to_string(line) + ": " + expression);
+}
+#define CHECK(expression) check((expression), #expression, __LINE__)
+
+// Hand-packed FTOC fields, zero-extended before CRC. The check words were
+// computed independently with binascii.crc_hqx(header, 0xffff).
+Bytes sync_frame(std::size_t ftoc, std::initializer_list<std::uint8_t> fields,
+                 unsigned crc, std::size_t payload = 0) {
+    Bytes bytes{0x40, 0x41, 0x1b, 0xf2};
+    bytes.insert(bytes.end(), fields);
+    bytes.resize(ftoc - 2);
+    bytes.push_back(static_cast<std::uint8_t>(crc >> 8));
+    bytes.push_back(static_cast<std::uint8_t>(crc));
+    bytes.resize(ftoc + payload, 0xa5);
+    return bytes;
+}
+
+const auto first = sync_frame(11, {0x2a, 0x18, 0x03, 0x20, 0x60}, 0x736e, 15);
+// A 36-bit time code precedes the sample rate multiplier.
+const auto timed = sync_frame(16, {0x3e, 0x17, 0x0e, 0xca, 0x86, 0x42, 0x00, 0x32, 0x06}, 0x46b3, 15);
+const Bytes predictive{0x71, 0xc4, 0x42, 0xe8, 0x14, 0x0b,
+                       0x40, 0x41, 0x1b, 0xf2, 0x71, 0xc4, 0x42, 0xe8, 0x01, 0x02, 0x03};
+
+void incremental_frames() {
+    ooa::DtsUhdProbe probe;
+    CHECK(probe.probe_frame({}, true).status == Status::end);
+    CHECK(ooa::probe_dts_uhd_frame(predictive).status == Status::error);
+    for (const auto* bytes : {&first, &predictive}) {
+        const bool sync = bytes == &first;
+        for (std::size_t cut = 0; cut < bytes->size(); ++cut) {
+            const auto prefix = std::span(*bytes).first(cut);
+            const auto result = probe.probe_frame(prefix);
+            CHECK(result.status == Status::need_more && result.consumed_bytes == 0);
+            CHECK(result.required_bytes > cut && result.required_bytes <= bytes->size());
+            if (cut) {
+                auto ending = probe;
+                const auto eof = ending.probe_frame(prefix, true);
+                CHECK(eof.status == Status::error && eof.consumed_bytes == 0);
+            }
+        }
+        if (sync) CHECK(probe.probe_frame(predictive).status == Status::error);
+        auto joined = *bytes;
+        joined.insert(joined.end(), predictive.begin(), predictive.end());
+        const auto result = probe.probe_frame(joined, true);
+        CHECK(result.status == Status::frame_ready && result.consumed_bytes == bytes->size());
+        const auto& f = result.frame;
+        CHECK(f.frame_bytes == bytes->size() && f.sync_frame == sync);
+        CHECK(f.sample_rate == 48000 && f.samples == 1024 && f.audio_chunk_id == 1);
+        CHECK(f.ftoc_bytes == (sync ? 11 : 6));
+        CHECK(f.metadata_bytes == (sync ? 3 : 0) && f.audio_bytes == (sync ? 12 : 11));
+    }
+    CHECK(probe.probe_frame(timed).status == Status::error); // Rate change within one stream.
+    CHECK(probe.probe_frame(predictive).status == Status::error);
+    CHECK(probe.probe_frame(timed).frame.sample_rate == 44100);
+    CHECK(probe.probe_frame(predictive).frame.sample_rate == 44100);
+    probe.reset();
+    CHECK(probe.probe_frame(predictive).status == Status::error);
+    CHECK(probe.probe_frame(first).status == Status::frame_ready);
+    CHECK(probe.probe_frame({}, true).status == Status::end);
+    CHECK(probe.probe_frame(predictive).status == Status::error);
+}
+
+void length_codes() {
+    const auto verify = [](std::size_t ftoc, std::size_t md, std::size_t ac,
+                           std::initializer_list<std::uint8_t> fields, unsigned crc) {
+        const auto bytes = sync_frame(ftoc, fields, crc, md + ac);
+        const auto result = ooa::probe_dts_uhd_frame(bytes);
+        CHECK(result.status == Status::frame_ready && result.consumed_bytes == bytes.size());
+        CHECK(result.frame.ftoc_bytes == ftoc && result.frame.metadata_bytes == md);
+        CHECK(result.frame.audio_bytes == ac);
+        const auto partial = ooa::probe_dts_uhd_frame(std::span(bytes).first(ftoc));
+        CHECK(partial.status == Status::need_more && partial.required_bytes == bytes.size());
+    };
+    // No space after the ACE size field. The CRC high bit belongs to the checksum.
+    verify(11, 3, 704, {0x2a, 0x18, 0x03, 0x30, 0xc0}, 0xc5f7);
+    verify(33, 64, 512, {0x80, 0x21, 0x84, 0x00, 0x30}, 0xff07);
+    verify(289, 576, 2560, {0xc0, 0x04, 0x30, 0xc0, 0x00, 0x70}, 0xf963);
+    verify(1313, 4672, 10752, {0xe0, 0x01, 0x0c, 0x38, 0x00, 0x03, 0xc0}, 0x61c6);
+    verify(5408, 32767, 65535, {0xff, 0xff, 0x0c, 0x3e, 0xdb, 0xf3, 0xf5, 0x7f, 0xc0}, 0x8ad3);
+}
+
+void malformed_frames() {
+    const auto reject = [](const Bytes& bytes) {
+        const auto result = ooa::probe_dts_uhd_frame(bytes);
+        CHECK(result.status == Status::error && result.consumed_bytes == 0);
+        CHECK(!result.error.empty());
+    };
+    reject({0x64, 0x58, 0x20, 0x25}); // DTS-HD ExSS
+    reject({0x40, 0x41, 0x1b, 0xf2, 0x00}); // FTOC shorter than its length field
+    auto bad = first;
+    bad[8] ^= 1; // Alignment bits are covered by the CRC.
+    reject(bad);
+    bad = first;
+    bad[10] ^= 1;
+    reject(bad);
+    // Valid CRCs with fields that would extend into the checksum or payload.
+    reject(sync_frame(10, {0x26, 0x18, 0x03, 0x20}, 0x8bb4, 64));
+    reject(sync_frame(11, {0x2a, 0x1a}, 0xad16, 64));
+    reject(sync_frame(11, {0x28, 0x18, 0x03, 0x20, 0x60}, 0x37ed)); // General mix
+    reject(sync_frame(11, {0x2a, 0x18, 0x03, 0x40, 0x60}, 0x7844)); // Audio ID 2
+    reject(sync_frame(11, {0x2a, 0x18, 0x03, 0x20, 0x64}, 0x33ea)); // XLL PBR
+    reject(sync_frame(11, {0x2a, 0x38, 0x03, 0x20, 0x60}, 0x4420)); // 2048 samples
+    reject(sync_frame(11, {0x2a, 0x1c, 0x03, 0x20, 0x60}, 0xb99f)); // Unused clock
+    reject(sync_frame(11, {0x2a, 0x18, 0x83, 0x20, 0x60}, 0x4834)); // 96 kHz
+    reject(sync_frame(11, {0x2a, 0x18, 0x00, 0x20, 0x60}, 0x2a3e)); // Empty metadata
+    reject(sync_frame(11, {0x2a, 0x18, 0x03, 0x20}, 0x1fc8)); // Empty audio
+    reject(sync_frame(12, {0x2e, 0x18, 0x7d, 0xb8, 0x04, 0x0c}, 0x1180)); // 32768 metadata
+    reject(sync_frame(13, {0x32, 0x18, 0x03, 0x3f, 0x58}, 0xd7f9)); // 65536 audio
+
+    ooa::DtsUhdProbe probe;
+    CHECK(probe.probe_frame(first).status == Status::frame_ready);
+    bad = predictive;
+    bad[4] |= 2; // 13-bit size in a 10-bit field.
+    CHECK(probe.probe_frame(bad).status == Status::error);
+    CHECK(probe.probe_frame(predictive).status == Status::error);
+}
+
+} // namespace
+
+int main() try {
+    incremental_frames();
+    length_codes();
+    malformed_frames();
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

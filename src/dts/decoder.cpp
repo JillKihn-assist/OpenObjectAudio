@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ooa/dts_decoder.hpp>
+#include <ooa/dts_access_unit.hpp>
+#include "height.hpp"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/channel_layout.h>
+}
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace ooa {
+namespace {
+
+using Profile = DtsPcmProfile;
+
+Profile profile_of(int profile) noexcept {
+    switch (profile) {
+    case AV_PROFILE_DTS: return Profile::core;
+    case AV_PROFILE_DTS_ES: return Profile::es;
+    case AV_PROFILE_DTS_96_24: return Profile::core_96_24;
+    case AV_PROFILE_DTS_HD_HRA: return Profile::hd_hra;
+    case AV_PROFILE_DTS_HD_MA: return Profile::hd_ma;
+    case AV_PROFILE_DTS_HD_MA_X: return Profile::hd_ma_x;
+    case AV_PROFILE_DTS_HD_MA_X_IMAX: return Profile::hd_ma_x_imax;
+    case AV_PROFILE_DTS_EXPRESS: return Profile::express;
+    default: return Profile::unknown;
+    }
+}
+
+struct HdLayout {
+    unsigned clock{}, duration{}, channels{}, groups{}, rate{}, bits{};
+};
+
+// DTS-HD static fields can be omitted on subsequent packets of the same stream.
+std::string_view configure(const DtsAccessUnitResult& unit, HdLayout& hd) noexcept {
+    if (unit.core.termination) return "unsupported DTS termination frame";
+    if (unit.core.encoder_version > 7) return "unsupported DTS encoder revision";
+    if (unit.core.audio_mode == 1) return "DTS dual mono needs programme selection";
+    if (!unit.has_hd()) {
+        hd = {};
+        return {};
+    }
+    const auto& frame = unit.hd;
+    if (frame.asset_count != 1 || frame.presentation_count != 1)
+        return "expected one DTS-HD presentation and one asset in ExSS 0";
+    const auto& asset = frame.assets[0];
+    if (asset.index != 0 || (frame.static_fields && frame.presentations[0].asset_masks[0] != 1))
+        return "expected active DTS-HD asset 0";
+    if (frame.static_fields) {
+        if (!asset.one_to_one) return "DTS-HD asset does not declare speaker feeds";
+        hd = {frame.reference_clock, frame.duration_samples, asset.channels, asset.channel_mask,
+              asset.sample_rate, asset.pcm_bits};
+    } else if (!hd.clock) {
+        return "missing initial DTS-HD static fields";
+    }
+    // TS 102 114 table 7-15. dca consumes an external Core, never an
+    // independent Core embedded in ExSS or auxiliary data as PCM.
+    if ((asset.component_mask & 0x010) || asset.coding_mode == 3)
+        return "unsupported DTS-HD embedded Core or auxiliary asset";
+    if ((asset.component_mask & 0x001) && !unit.has_core())
+        return "DTS-HD asset requires a Core substream";
+    return {};
+}
+
+bool fell_back(Profile profile, const DtsFrame& core, unsigned components) noexcept {
+    if (components & 0x200)
+        return profile != Profile::hd_ma && profile != Profile::hd_ma_x && profile != Profile::hd_ma_x_imax;
+    if (components & 0x100) return profile != Profile::express;
+    if (components & 0x0e0) return profile != Profile::hd_hra;
+    return core.extension_present && profile == Profile::core;
+}
+
+struct Channel {
+    AVChannel id;
+    SpeakerRole role;
+    unsigned group; // TS 102 114 table 7-10.
+    int height{-1}; // Extension plane folded into this speaker, for fixed 7.1.4.
+};
+
+// Output order is independent of libavcodec's native order (backs before sides).
+constexpr Channel order[] = {
+    {AV_CHAN_FRONT_LEFT, SpeakerRole::front_left, 0x002, 0},
+    {AV_CHAN_FRONT_RIGHT, SpeakerRole::front_right, 0x002, 1},
+    {AV_CHAN_FRONT_CENTER, SpeakerRole::centre, 0x001},
+    {AV_CHAN_LOW_FREQUENCY, SpeakerRole::lfe, 0x008},
+    {AV_CHAN_SIDE_LEFT, SpeakerRole::side_left, 0x800},
+    {AV_CHAN_SIDE_RIGHT, SpeakerRole::side_right, 0x800},
+    {AV_CHAN_BACK_LEFT, SpeakerRole::rear_left, 0x040, 2},
+    {AV_CHAN_BACK_RIGHT, SpeakerRole::rear_right, 0x040, 3},
+    {AV_CHAN_BACK_CENTER, SpeakerRole::back_centre, 0x010},
+    {AV_CHAN_FRONT_LEFT_OF_CENTER, SpeakerRole::front_left_of_centre, 0x200},
+    {AV_CHAN_FRONT_RIGHT_OF_CENTER, SpeakerRole::front_right_of_centre, 0x200},
+    {AV_CHAN_TOP_FRONT_LEFT, SpeakerRole::top_front_left, 0x020},
+    {AV_CHAN_TOP_FRONT_RIGHT, SpeakerRole::top_front_right, 0x020},
+    {AV_CHAN_TOP_FRONT_CENTER, SpeakerRole::top_front_centre, 0x080},
+    {AV_CHAN_TOP_CENTER, SpeakerRole::top_centre, 0x100},
+    {AV_CHAN_TOP_BACK_LEFT, SpeakerRole::top_rear_left, 0x8000},
+    {AV_CHAN_TOP_BACK_RIGHT, SpeakerRole::top_rear_right, 0x8000},
+};
+
+template <class T>
+void interleave(const std::uint8_t* data, float scale, DtsPcmResult& output, std::size_t channel) {
+    const auto* samples = reinterpret_cast<const T*>(data);
+    for (std::size_t i = 0; i < output.frames; ++i)
+        output.pcm[i * output.channels + channel] = static_cast<float>(samples[i]) * scale;
+}
+
+// The 7.1 presentation carries a Q15 contribution from each corresponding
+// height. Undo it in the original signed 24-bit domain before scaling to float.
+bool separate_pair(const std::uint8_t* data, const dts::HeightResult& heights,
+                   DtsPcmResult& output, std::size_t dest, unsigned plane) {
+    const auto* bed = reinterpret_cast<const std::int32_t*>(data);
+    const auto& overhead = heights.pcm[plane];
+    for (std::size_t i = 0; i < overhead.size(); ++i) {
+        const auto contribution = (std::int64_t{overhead[i]} * 23170 + 16384) >> 15;
+        const auto separated = (bed[i] >> 8) - contribution;
+        if (separated < -8388608 || separated > 8388607) return false;
+        output.pcm[i * output.channels + dest] = static_cast<float>(separated) * 0x1p-23f;
+        output.pcm[i * output.channels + 8 + plane] = static_cast<float>(overhead[i]) * 0x1p-23f;
+    }
+    return true;
+}
+
+DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUnitResult& unit,
+                        HdLayout hd, const dts::HeightResult& heights) {
+    if (frame.decode_error_flags || (frame.flags & AV_FRAME_FLAG_CORRUPT))
+        return {.error = "corrupt DTS output"};
+    if (profile == Profile::unknown || frame.ch_layout.order != AV_CHANNEL_ORDER_NATIVE)
+        return {.error = "unsupported DTS decoder output"};
+    DtsPcmResult output;
+    output.profile = profile;
+    output.compatibility_fallback = fell_back(profile, unit.core, unit.hd.assets[0].component_mask);
+    output.standard_heights = heights.present;
+    output.frames = static_cast<unsigned>(frame.nb_samples);
+    output.sample_rate = static_cast<unsigned>(frame.sample_rate);
+    output.channels = static_cast<unsigned>(frame.ch_layout.nb_channels);
+    const auto matches_duration = [&](unsigned frames, unsigned rate) {
+        return std::uint64_t{output.frames} * rate == std::uint64_t{output.sample_rate} * frames;
+    };
+    if ((unit.has_core() && !matches_duration(unit.core.samples, unit.core.sample_rate)) ||
+        (hd.clock && !matches_duration(hd.duration, hd.clock)))
+        return {.error = "DTS access unit duration mismatch"};
+    if (output.compatibility_fallback) hd = {}; // The extension's speaker map no longer applies.
+    if (hd.channels && output.channels != hd.channels)
+        return {.error = "DTS-HD decoded channel count mismatch"};
+    if (heights.present) {
+        if (profile != Profile::hd_ma_x || frame.ch_layout.u.mask != AV_CH_LAYOUT_7POINT1 ||
+            frame.sample_rate != 48000 || frame.format != AV_SAMPLE_FMT_S32P)
+            return {.error = "DTS:X standard presentation requires a 48 kHz 7.1 bed"};
+        output.channels += 4;
+    }
+
+    // dca exports both Ls/Rs and Lss/Rss as AV_CHAN_SIDE_*. Use the
+    // declared assignment when available, otherwise the native bed layout.
+    const bool sides = hd.groups ? (hd.groups & 0x800) != 0
+                                 : (frame.ch_layout.u.mask & AV_CH_BACK_LEFT) != 0;
+    unsigned groups = 0;
+    output.pcm.resize(static_cast<std::size_t>(output.frames) * output.channels);
+    for (auto channel : order) {
+        const auto index = av_channel_layout_index_from_channel(&frame.ch_layout, channel.id);
+        if (index < 0) continue;
+        if (!sides && channel.group == 0x800) {
+            channel.group = 0x004;
+            channel.role = channel.id == AV_CHAN_SIDE_LEFT ? SpeakerRole::surround_left
+                                                           : SpeakerRole::surround_right;
+        }
+        groups |= channel.group;
+        const auto* data = frame.extended_data[index];
+        const auto dest = output.speakers.size();
+        if (heights.present && channel.height >= 0) {
+            if (!separate_pair(data, heights, output, dest, static_cast<unsigned>(channel.height)))
+                return {.error = "DTS:X unfolded bed exceeds signed 24-bit PCM"};
+        } else {
+            switch (frame.format) {
+            case AV_SAMPLE_FMT_FLTP: interleave<float>(data, 1.f, output, dest); break;
+            case AV_SAMPLE_FMT_S16P: interleave<std::int16_t>(data, 0x1p-15f, output, dest); break;
+            case AV_SAMPLE_FMT_S32P: interleave<std::int32_t>(data, 0x1p-31f, output, dest); break;
+            default: return {.error = "unsupported DTS PCM format"};
+            }
+        }
+        output.speakers.push_back(channel.role);
+    }
+    if (heights.present)
+        output.speakers.insert(output.speakers.end(), {SpeakerRole::top_front_left,
+            SpeakerRole::top_front_right, SpeakerRole::top_rear_left, SpeakerRole::top_rear_right});
+    if (output.speakers.size() != output.channels || (hd.groups && groups != hd.groups))
+        return {.error = "unsupported or inconsistent DTS speaker assignment"};
+    if (frame.format == AV_SAMPLE_FMT_FLTP &&
+        !std::all_of(output.pcm.begin(), output.pcm.end(), [](float x) { return std::isfinite(x); }))
+        return {.error = "non-finite DTS sample"};
+    return output;
+}
+
+} // namespace
+
+struct DtsDecoder::State {
+    AVCodecContext* context{};
+    AVPacket* packet{};
+    AVFrame* frame{};
+    HdLayout hd{};
+    bool heights{};
+    unsigned stream_id{};
+    bool failed{};
+
+    ~State() {
+        av_frame_free(&frame);
+        av_packet_free(&packet);
+        avcodec_free_context(&context);
+    }
+
+    // The backend may retain a profile across packets. Require the matching
+    // extension and a stable presentation on every AU.
+    std::string_view check_heights(const DtsAccessUnitResult& unit, const dts::HeightResult& check) {
+        const auto& asset = unit.hd.assets[0];
+        if (!check.error.empty()) return check.error;
+        if (context && (heights != check.present || (heights && stream_id != asset.xll_stream_id)))
+            return "DTS:X presentation changed, reset or select compatibility_bed";
+        if (!check.present) return {};
+        // One complete XLL frame per AU keeps the verified tail and the decoded
+        // frame on the same clock. Buffered cross-AU XLL is a separate case.
+        if (unit.core.sample_rate != 48000 || asset.component_mask != 0x201 ||
+            asset.components[0].byte_count != asset.xll.byte_count || asset.xll_delay_frames ||
+            hd.rate != 48000 || hd.bits != 24 || hd.channels != 8 ||
+            hd.groups != 0x84b || hd.clock != 48000 || hd.duration != 512)
+            return "unsupported DTS:X bed or timing, select compatibility_bed";
+        heights = true;
+        stream_id = asset.xll_stream_id;
+        return {};
+    }
+
+    bool open() {
+        const auto* codec = avcodec_find_decoder_by_name("dca");
+        if (!codec) return false;
+        context = avcodec_alloc_context3(codec);
+        packet = av_packet_alloc();
+        frame = av_frame_alloc();
+        if (!context || !packet || !frame) return false;
+        context->thread_count = 1;
+        context->err_recognition = AV_EF_CRCCHECK | AV_EF_EXPLODE;
+        return avcodec_open2(context, codec, nullptr) >= 0;
+    }
+
+    DtsPcmResult decode(std::span<const std::uint8_t> bytes, DtsPresentation presentation) {
+        const auto unit = inspect_dts_access_unit(bytes, true);
+        if (unit.status != DtsProbeStatus::frame_ready)
+            return {.error = unit.error.empty() ? "empty DTS access unit" : unit.error};
+        if (unit.consumed_bytes != bytes.size())
+            return {.error = "trailing bytes after DTS access unit"};
+        if (const auto error = configure(unit, hd); !error.empty())
+            return {.error = error};
+        const auto height = presentation == DtsPresentation::automatic
+            ? dts::decode_height(unit.hd.assets[0], bytes.subspan(unit.exss_offset))
+            : dts::HeightResult{};
+        if (const auto error = check_heights(unit, height); !error.empty()) return {.error = error};
+        // FFmpeg 9.0.2 uses the lossy Core during initial multi-set residual
+        // recovery. Its public profile and frame flags still describe XLL.
+        const auto& xll = unit.hd.assets[0].xll;
+        const bool recovering = !context && unit.has_core() && xll.channel_sets > 1 && xll.has_core_residual;
+        if (recovering && heights)
+            return {.error = "DTS:X height recovery requires preroll, select compatibility_bed"};
+        if (!context && !open()) return {.error = "could not open the FFmpeg dca decoder"};
+        // The validated single Core + ExSS sizes fit an AVPacket. av_new_packet
+        // supplies the zero padding libavcodec requires after compressed data.
+        if (av_new_packet(packet, static_cast<int>(bytes.size())) < 0)
+            return {.error = "could not allocate DTS packet"};
+        std::memcpy(packet->data, bytes.data(), bytes.size());
+        const auto sent = avcodec_send_packet(context, packet);
+        av_packet_unref(packet);
+        if (sent < 0 || avcodec_receive_frame(context, frame) < 0)
+            return {.error = "FFmpeg dca failed to decode the access unit"};
+        const auto profile = profile_of(context->profile);
+        if (presentation == DtsPresentation::automatic && profile == Profile::hd_ma_x && !heights)
+            return {.error = "unverified DTS:X height payload, select compatibility_bed"};
+        auto result = copy_frame(*frame, profile, unit, hd, height);
+        if (result && recovering) result.compatibility_fallback = true;
+        if (avcodec_receive_frame(context, frame) != AVERROR(EAGAIN))
+            return {.error = "expected one DTS PCM frame per access unit"};
+        return result;
+    }
+};
+
+DtsDecoder::DtsDecoder(DtsPresentation presentation) : presentation_(presentation) {}
+DtsDecoder::~DtsDecoder() = default;
+void DtsDecoder::reset() noexcept { state_.reset(); }
+
+DtsPcmResult DtsDecoder::decode(std::span<const std::uint8_t> bytes) {
+    if (!state_) state_ = std::make_unique<State>();
+    if (state_->failed) return {.error = "DTS decoder requires reset"};
+    state_->failed = true;
+    auto result = state_->decode(bytes, presentation_);
+    state_->failed = !result;
+    return result;
+}
+
+} // namespace ooa

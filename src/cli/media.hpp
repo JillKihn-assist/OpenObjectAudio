@@ -48,6 +48,9 @@ class InputFile {
     InputFile(const std::filesystem::path &path, std::optional<unsigned> stream_index,
               PacketCodec codec = {"AC-3/E-AC-3", supported_audio, nullptr});
     void discard_other_streams();
+    // Coded-stream tools consume demuxed payloads directly, without sample
+    // mapping or trimming. Choose this or read() for the lifetime of the input.
+    bool read_demuxed(AVPacket *packet);
     // For Matroska with complete AUs, inspect the next Block's first lace
     // before reading the group. Null between laces and at EOF.
     const AVPacket *peek_block_start();
@@ -65,7 +68,6 @@ class InputFile {
         PacketSamples samples;
         int rate{}; // ID 0 sample rate, or -1 for a change within the packet.
     };
-    bool read_demuxed(AVPacket *packet);
     bool queue_packet();
     void map_samples(const AVPacket &packet);
     void apply_block_padding(size_t laces);

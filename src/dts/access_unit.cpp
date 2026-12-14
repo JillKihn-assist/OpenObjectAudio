@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ooa/dts_access_unit.hpp>
+
+#include <algorithm>
+#include <array>
+
+namespace ooa {
+namespace {
+
+using Bytes = std::span<const std::uint8_t>;
+
+bool possible_exss(Bytes bytes) noexcept {
+    constexpr std::array<std::uint8_t, 4> sync{0x64, 0x58, 0x20, 0x25};
+    const auto prefix = bytes.first(std::min(sync.size(), bytes.size()));
+    return std::equal(prefix.begin(), prefix.end(), sync.begin());
+}
+
+DtsAccessUnitResult invalid(std::size_t offset, std::string_view reason) noexcept {
+    return {DtsProbeStatus::error, 0, 0, offset, reason};
+}
+
+} // namespace
+
+DtsAccessUnitResult inspect_dts_access_unit(Bytes bytes, bool at_end) noexcept {
+    DtsAccessUnitResult unit;
+    unit.status = DtsProbeStatus::frame_ready;
+    if (bytes.size() < 4 || !possible_exss(bytes)) {
+        const auto first = probe_dts_frame(bytes, at_end);
+        if (first.status != DtsProbeStatus::frame_ready)
+            return {first.status, 0, first.required_bytes, 0, first.error};
+        unit.core = first.frame;
+        unit.consumed_bytes = first.consumed_bytes;
+        auto tail = bytes.subspan(first.consumed_bytes);
+        if (tail.empty() && at_end) return unit;
+        const auto padding = (4 - first.consumed_bytes % 4) % 4;
+        if (padding && !tail.empty() && tail.front() == 0) {
+            if (tail.size() < padding)
+                return at_end ? invalid(first.consumed_bytes, "truncated_dts_alignment")
+                              : DtsAccessUnitResult{DtsProbeStatus::need_more, 0, first.consumed_bytes + padding};
+            if (!std::ranges::all_of(tail.first(padding), [](auto b) { return b == 0; }))
+                return invalid(first.consumed_bytes, "invalid_dts_alignment");
+            tail = tail.subspan(padding);
+        } else if (!possible_exss(tail)) {
+            return unit;
+        } else if (tail.empty()) {
+            return {DtsProbeStatus::need_more, 0, first.consumed_bytes + 1};
+        } else if (padding) {
+            return invalid(first.consumed_bytes, "unaligned_dts_exss");
+        }
+        if (first.frame.packing != DtsPacking::be16)
+            return invalid(first.consumed_bytes, "unsupported_dts_hd_packing");
+        unit.exss_offset = first.consumed_bytes + padding;
+    }
+
+    const auto extension = parse_dts_hd(bytes.subspan(unit.exss_offset));
+    if (extension.status == DtsHdStatus::need_input) {
+        if (at_end) return invalid(unit.exss_offset, "truncated_dts_exss");
+        return {DtsProbeStatus::need_more, 0, unit.exss_offset + extension.required_bytes};
+    }
+    if (extension.status == DtsHdStatus::error) return invalid(unit.exss_offset, extension.error);
+    unit.hd = extension.frame;
+    if (unit.hd.index) return invalid(unit.exss_offset, "expected_dts_exss_zero");
+    if (unit.has_core() && unit.hd.static_fields &&
+        unit.core.samples * unit.hd.reference_clock != unit.hd.duration_samples * unit.core.sample_rate)
+        return invalid(unit.exss_offset, "dts_substream_duration_mismatch");
+    unit.consumed_bytes = unit.exss_offset + unit.hd.byte_count;
+
+    // ExSS 1..3 extend the same AU. Do not deliver only its first asset.
+    const auto tail = bytes.subspan(unit.consumed_bytes);
+    if (possible_exss(tail)) {
+        if (tail.size() < 6 && !at_end)
+            return {DtsProbeStatus::need_more, 0, unit.consumed_bytes + 6};
+        if (tail.size() >= 6 && (tail[5] >> 6))
+            return invalid(unit.consumed_bytes, "unsupported_multiple_dts_exss");
+    }
+    return unit;
+}
+
+} // namespace ooa

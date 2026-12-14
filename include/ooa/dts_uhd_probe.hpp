@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <ooa/dts_probe.hpp>
+
+namespace ooa {
+
+// DTS-UHD elementary frames using the full channel-based mix and one ACE chunk.
+// The FTOC describes the payload. Metadata contents and ACE audio remain opaque.
+struct DtsUhdFrame {
+    bool sync_frame{}; // Only sync frames carry and verify an FTOC CRC.
+    std::size_t frame_bytes{}, ftoc_bytes{}, metadata_bytes{}, audio_bytes{};
+    unsigned sample_rate{}, samples{}, audio_chunk_id{};
+};
+
+struct DtsUhdProbeResult {
+    DtsProbeStatus status{};
+    std::size_t consumed_bytes{}; // One complete frame on frame_ready, zero otherwise.
+    std::size_t required_bytes{}; // Total prefix size to resubmit on need_more.
+    std::string_view error{};
+    DtsUhdFrame frame{}; // Valid only on frame_ready.
+};
+
+// Supply successive frames of one elementary stream at known frame boundaries.
+// Retain the prefix on need_more. After reset, error or end, start with a sync frame.
+class DtsUhdProbe {
+public:
+    [[nodiscard]] DtsUhdProbeResult probe_frame(std::span<const std::uint8_t> bytes,
+                                                bool at_end = false) noexcept;
+    void reset() noexcept { sample_rate_ = 0; }
+
+private:
+    unsigned sample_rate_{};
+};
+
+// Inspect a standalone sync frame. Use DtsUhdProbe for predictive frames.
+[[nodiscard]] DtsUhdProbeResult probe_dts_uhd_frame(std::span<const std::uint8_t> bytes,
+                                                    bool at_end = false) noexcept;
+
+} // namespace ooa

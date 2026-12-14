@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include <initializer_list>
+#include <vector>
+
+namespace dts_fixture {
+
+using Bytes = std::vector<std::uint8_t>;
+
+struct Bits {
+    Bytes data;
+    unsigned count{};
+
+    void put(unsigned width, unsigned value) {
+        while (width) {
+            if (count % 8 == 0) data.push_back(0);
+            data.back() |= ((value >> --width) & 1) << (7 - count++ % 8);
+        }
+    }
+
+    void crc(unsigned skip = 0) {
+        unsigned sum = 0xffff;
+        for (unsigned i = skip; i < data.size(); ++i) {
+            sum ^= unsigned{data[i]} << 8;
+            for (int j = 0; j < 8; ++j)
+                sum = (sum << 1) ^ ((sum & 0x8000) ? 0x1021U : 0U);
+        }
+        data.push_back(static_cast<std::uint8_t>(sum >> 8));
+        data.push_back(static_cast<std::uint8_t>(sum));
+    }
+};
+
+// TS 102 114 §5. Two 256-sample subframes, one active subband per
+// primary channel. Signed 8-bit samples, no predictors or Huffman coding.
+inline Bytes core(unsigned size = 192, bool surround = false) {
+    const unsigned channels = surround ? 5 : 2;
+    Bits b;
+    b.put(32, 0x7ffe8001);
+    b.put(7, 0x7e); b.put(7, 15); b.put(14, size - 1);
+    b.put(6, surround ? 9 : 2); b.put(4, 13); b.put(5, 29);
+    b.put(10, 0); b.put(2, surround ? 2 : 0); b.put(2, 0);
+    b.put(4, 7); b.put(11, 0);
+    b.put(4, 1); b.put(3, channels - 1);
+    b.put(5 * channels, 0);
+    for (unsigned c = 0; c < channels; ++c) b.put(5, 1);
+    b.put(5 * channels, 0);
+    for (unsigned c = 0; c < 2 * channels; ++c) b.put(3, 6);
+    for (unsigned c = 0; c < channels; ++c) b.put(24, 0xffffff);
+    for (unsigned block = 0; block < 2; ++block) {
+        b.put(5 + 2 * channels, 0);
+        for (unsigned c = 0; c < channels; ++c) b.put(10, 11 << 5);
+        for (unsigned c = 0; c < channels; ++c) b.put(7, 110);
+        if (surround) {
+            b.put(32, 0x002800d8);
+            b.put(8, 90);
+        }
+        for (unsigned c = 0; c < channels; ++c)
+            for (unsigned i = 0; i < 8; ++i) {
+                const unsigned value = 16 * (c + 1);
+                b.put(8, i % 2 ? 256 - value : value);
+            }
+        b.put(16, 0xffff);
+    }
+    b.data.resize(size);
+    return b.data;
+}
+
+inline int sample(unsigned coded_channel, unsigned i) {
+    const int value = static_cast<int>((coded_channel + 1) * 1301 + i);
+    return i % 2 ? -value : value;
+}
+
+// TS 102 114 §8. Each set uses two linear-coded segments. A mask of
+// zero selects the separate, four-channel height set with implicit order.
+struct Set {
+    unsigned channels, first_channel, mask;
+    bool residual{};
+};
+
+inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned bits) {
+    const auto append = [&](const Bits& b) { frame.insert(frame.end(), b.data.begin(), b.data.end()); };
+    for (const auto& s : sets) {
+        Bits h;
+        const unsigned bytes = !s.mask ? 10 : s.channels > 2 ? 16 : 12;
+        h.put(10, bytes - 1); h.put(4, s.channels - 1);
+        h.put(s.channels, (1U << s.channels) - 1 - s.residual);
+        h.put(5, bits - 1); h.put(5, bits - 1); h.put(4, 12);
+        h.put(4, 0);
+        if (s.mask) {
+            h.put(4, s.first_channel ? 3 : 0xb);
+            h.put(11, s.mask);
+        } else {
+            h.put(1, 0);
+        }
+        h.put(1, 0);
+        for (unsigned c = 0; c < s.channels; ++c) h.put(6, 0);
+        h.data.resize(bytes - 2);
+        h.crc();
+        append(h);
+    }
+    Bits navi;
+    for (unsigned block = 0; block < 2; ++block)
+        for (const auto& s : sets) navi.put(16, (block ? 0 : 1) + s.channels * 256 * bits / 8);
+    navi.crc();
+    append(navi);
+    const unsigned width = bits > 16 ? 5 : 4;
+    for (unsigned block = 0; block < 2; ++block) {
+        for (const auto& s : sets) {
+            Bits segment;
+            if (block) segment.put(1, 0);
+            segment.put(2, 2); // Common parameters, linear coding.
+            if (!block) segment.put(width, 0);
+            segment.put(width, bits - 1);
+            for (unsigned c = 0; c < s.channels; ++c)
+                for (unsigned i = 0; i < 256; ++i) {
+                    const auto v = sample(s.first_channel + c, i + block * 256);
+                    segment.put(bits, static_cast<unsigned>(v < 0 ? -2 * v - 1 : 2 * v));
+                }
+            append(segment);
+        }
+    }
+}
+
+enum class Heights { none, original, residual_bed };
+
+inline Bytes xll(unsigned channels, unsigned bits, Heights heights) {
+    Bytes body;
+    if (heights == Heights::none) {
+        // 7.1 coded order: C L R LFE Lsr Rsr Lss Rss.
+        append_sets(body, {{channels, 0, channels == 8 ? 0x7a7U : 6U}}, bits);
+    } else {
+        // Two bed sets: C L R LFE Lss Rss, then Lsr Rsr.
+        append_sets(body, {{6, 0, 0x627, heights == Heights::residual_bed}, {2, 6, 0x180}}, bits);
+        while ((14 + body.size()) % 4) body.push_back(0);
+        // Fixed DTS:X standard binding. The 19-byte envelope has its own CRC.
+        Bits envelope;
+        envelope.data = {0x02, 0x00, 0x08, 0x50, 0x28, 0x4b, 0xfa, 0x71, 0x0d, 0x62,
+                         0x02, 0xfa, 0x02, 0xdc, 0x13, 0x71, 0x0d, 0xc8, 0x37};
+        envelope.crc();
+        body.insert(body.end(), envelope.data.begin(), envelope.data.end());
+        body.push_back(2);
+        append_sets(body, {{4, 8, 0}}, bits);
+        body.insert(body.end(), {0, 0});
+        while ((14 + body.size()) % 4) body.push_back(0);
+    }
+    Bits common;
+    common.put(32, 0x41a29547); common.put(4, 0);
+    common.put(8, 13); common.put(5, 15); common.put(16, 13 + static_cast<unsigned>(body.size()));
+    common.put(4, heights == Heights::none ? 0 : 1); common.put(4, 1); common.put(4, 8);
+    common.put(5, 15); common.put(3, 0); common.put(5, 10);
+    common.crc(4);
+    common.data.insert(common.data.end(), body.begin(), body.end());
+    return common.data;
+}
+
+// TS 102 114 §7. One presentation with a single XLL asset in ExSS 0.
+inline Bytes exss(unsigned channels = 2, unsigned bits = 16, bool with_core = false,
+                  bool sync = true, unsigned duration = 512, bool static_fields = true,
+                  Heights heights = Heights::none) {
+    const auto payload = sync ? xll(channels, bits, heights) : Bytes(16, 0x55);
+    const auto size = static_cast<unsigned>(payload.size());
+    Bits h;
+    h.put(32, 0x64582025); h.put(11, 0); h.put(8, 35); h.put(16, size + 35);
+    h.put(1, static_fields);
+    if (static_fields) {
+        h.put(2, 2); h.put(3, duration / 512 - 1); h.put(7, 0);
+        h.put(1, 1); h.put(8, 1); h.put(1, 0);
+    }
+    h.put(16, size - 1);
+    const auto end = h.count + 16 * 8;
+    h.put(9, 15); h.put(3, 0);
+    if (static_fields) {
+        h.put(3, 0); h.put(5, bits - 1); h.put(4, 12); h.put(8, channels - 1);
+        h.put(1, 1);
+        if (channels == 8) h.put(2, 0);
+        h.put(1, 1); h.put(2, 2); h.put(12, channels == 8 ? 0x84b : 2);
+        h.put(3, 0);
+    }
+    h.put(2, 0); h.put(2, with_core ? 0 : 1);
+    if (with_core) h.put(12, 0x201);
+    h.put(16, size - 1); h.put(1, sync);
+    if (sync) h.put(26, 0);
+    while (h.count < end) h.put(1, 0);
+    h.put(1, with_core); // Backwards-compatible core, asset 0.
+    h.data.resize(34);
+    h.crc(5);
+    h.data.insert(h.data.end(), payload.begin(), payload.end());
+    return h.data;
+}
+
+} // namespace dts_fixture

@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ooa/bit_reader.hpp>
+#include <ooa/dts_hd.hpp>
+#include <ooa/dts_probe.hpp>
+#include "crc.hpp"
+
+#include <bit>
+
+namespace ooa {
+namespace {
+using Bytes = std::span<const std::uint8_t>;
+using Kind = DtsHdComponentKind;
+struct Failure { std::string_view reason; };
+// Tables 7-9 and 8-5.
+constexpr unsigned rates[]{8000, 16000, 32000, 64000, 128000, 22050, 44100, 88200,
+                           176400, 352800, 12000, 24000, 48000, 96000, 192000, 384000};
+
+unsigned bit_count(unsigned mask) {
+    return static_cast<unsigned>(std::popcount(mask));
+}
+
+struct Fields {
+    BitReader bits;
+
+    unsigned read(unsigned width) {
+        std::uint64_t value;
+        if (!bits.read(width, value)) throw Failure{"short_dts_hd_header"};
+        return static_cast<unsigned>(value);
+    }
+
+    void skip(unsigned width) {
+        if (!bits.skip(width)) throw Failure{"short_dts_hd_header"};
+    }
+
+    // The descriptor size includes its own nine bits and starts at an arbitrary bit.
+    Fields descriptor() {
+        const unsigned length = (read(9) + 1) * 8;
+        Fields child = *this;
+        if (length < 12 || !child.bits.limit(length - 9)) throw Failure{"exss_descriptor_size"};
+        skip(length - 9);
+        return child;
+    }
+};
+
+// Tables 6-3, 6-12, 6-13 and 6-21. The channel sets follow the protected header.
+void check_channel_sets(Fields& fields, Kind kind, std::size_t data_bytes) {
+    unsigned mask_bits{};
+    fields.skip(6); // Header size.
+    if (kind == Kind::xxch) {
+        fields.skip(1);
+        mask_bits = fields.read(5) + 1;
+    } else if (kind == Kind::x96) {
+        fields.skip(5);
+    }
+    const unsigned sets = fields.read(2) + 1;
+    std::size_t total{};
+    for (unsigned i = 0; i < sets; ++i)
+        total += fields.read(kind == Kind::x96 ? 12 : 14) + 1;
+    if (total > data_bytes) throw Failure{"exss_channel_set_size"};
+    if (kind == Kind::xxch) {
+        fields.skip(mask_bits);
+    } else if (kind == Kind::x96) {
+        fields.skip(3 * sets);
+    } else {
+        fields.skip(1);
+        for (unsigned i = 0; i < sets; ++i) {
+            const unsigned channels = fields.read(3) + 1;
+            fields.skip(channels * (fields.read(2) + 5));
+        }
+    }
+}
+
+// Tables 8-1, 8-4 and Figure 8-4. Only the first indicated sync is inspected.
+// The ExSS size bounds our view even when a later frame completes this XLL frame.
+void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXllFrame& xll) {
+    xll.version = header.read(4) + 1;
+    if (xll.version != 1) return;
+    header.skip(8);
+    xll.byte_count = std::uint64_t{header.read(header.read(5) + 1)} + 1;
+    if (xll.byte_count <= component.header_bytes) throw Failure{"exss_xll_frame_size"};
+    xll.channel_sets = header.read(4) + 1;
+    xll.segments = 1U << header.read(4);
+    xll.samples_per_segment = 1U << header.read(4);
+    if (xll.samples_per_segment > 512) throw Failure{"xll_segment_samples"};
+    xll.segment_size_bits = header.read(5) + 1;
+    xll.band_crc = header.read(2);
+    xll.scalable_lsb = header.read(1);
+    header.skip(5);
+    if (xll.scalable_lsb) xll.fixed_lsb_width = header.read(4);
+    if (xll.byte_count > data.size()) return;
+
+    data = data.first(static_cast<std::size_t>(xll.byte_count));
+    auto offset = component.header_bytes;
+    bool single_band = true;
+    for (unsigned i = 0; i < xll.channel_sets; ++i) {
+        auto set = data.subspan(offset);
+        Fields prefix{BitReader(set)};
+        const auto size = prefix.read(10) + 1;
+        if (size < 7 || size > set.size()) throw Failure{"xll_channel_set_size"};
+        set = set.first(size);
+        if (!dts::valid_crc(set)) throw Failure{"xll_channel_set_crc"};
+        Fields fields{BitReader(set.first(size - 2))};
+        fields.skip(10);
+        const auto channels = fields.read(4) + 1;
+        if (fields.read(channels) != (1U << channels) - 1) xll.has_core_residual = true;
+        fields.skip(5 + 5);
+        const auto rate = rates[fields.read(4)];
+        // §8.3.1 defines the encoded count per band of the first channel set.
+        if (i == 0 && rate <= 48000 && xll.samples_per_segment > 256)
+            throw Failure{"xll_segment_samples"};
+        if (rate > 96000) single_band = false;
+        fields.skip(2 + 2);
+        offset += size;
+    }
+    // Higher rates require band flags after the mapping/downmix matrices.
+    if (!single_band) return;
+
+    const auto entries = xll.segments * xll.channel_sets;
+    const auto bits = entries * xll.segment_size_bits;
+    const auto size = (bits + 7) / 8 + 2;
+    if (size > data.size() - offset) throw Failure{"xll_navi_size"};
+    const auto navi = data.subspan(offset, size);
+    if (!dts::valid_crc(navi)) throw Failure{"xll_navi_crc"};
+    Fields index{BitReader(navi.first(size - 2))};
+    const auto start = component.byte_offset + component.sync_offset;
+    xll.navi_offset = start + offset;
+    xll.navi_bytes = size;
+    offset += size;
+    for (unsigned i = 0; i < entries; ++i) {
+        const auto count = std::uint64_t{index.read(xll.segment_size_bits)} + 1;
+        if (count > data.size() - offset) throw Failure{"xll_band_size"};
+        offset += static_cast<std::size_t>(count);
+    }
+    if (index.read((8 - bits % 8) % 8)) throw Failure{"xll_navi_padding"};
+    xll.tail_offset = start + offset;
+    xll.tail_bytes = data.size() - offset;
+    const auto padding = (4 - offset % 4) % 4;
+    if (xll.tail_bytes < padding) return;
+    Fields tail{BitReader(data.subspan(offset))};
+    if (tail.read(static_cast<unsigned>(padding * 8))) return;
+    xll.aligned_tail_offset = xll.tail_offset + padding;
+    xll.aligned_tail_bytes = xll.tail_bytes - padding;
+    if (xll.aligned_tail_bytes >= 4) xll.aligned_tail_word = tail.read(32);
+}
+
+void check_sync(DtsHdComponent& component, Bytes data, unsigned expected, DtsXllFrame& frame) {
+    if (component.sync_offset > data.size()) throw Failure{"exss_sync_offset"};
+    data = data.subspan(component.sync_offset);
+    Fields fields{BitReader(data)};
+    if (fields.read(32) != expected) throw Failure{"exss_component_sync"};
+    if (component.kind == Kind::core) return;
+    if (component.kind == Kind::lbr) {
+        const unsigned format = fields.read(8);
+        if (format == 2) fields.skip(11 * 8); // Decoder initialization, Table 9-1.
+        else if (format != 1) throw Failure{"exss_lbr_header_type"};
+        return;
+    }
+
+    const bool xll = component.kind == Kind::xll;
+    if (xll) {
+        // An XLL frame may straddle ExSS frames in the smoothing buffer.
+        if (data.size() < 6) return;
+        fields.skip(4); // Version.
+    }
+    const auto size = fields.read(xll ? 8 : 6) + 1;
+    if (xll && size > data.size()) return;
+    if (size < 7 || size > data.size()) throw Failure{"exss_component_header_size"};
+    if (!dts::valid_crc(data.subspan(4, size - 4))) throw Failure{"exss_component_crc"};
+    Fields header{BitReader(data.subspan(4, size - 6))};
+    component.header_bytes = size;
+    if (xll) read_xll(header, component, data, frame);
+    else check_channel_sets(header, component.kind, data.size() - size);
+}
+
+// Tables 7-1, 7-7 and 7-15. Low mask bits describe the separate core substream.
+void read_navigation(Fields& fields, unsigned size_bits, Bytes bytes, DtsHdAsset& asset) {
+    asset.coding_mode = fields.read(2);
+    switch (asset.coding_mode) {
+    case 0: asset.component_mask = fields.read(12); break;
+    case 1: asset.component_mask = static_cast<unsigned>(Kind::xll); break;
+    case 2: asset.component_mask = static_cast<unsigned>(Kind::lbr); break;
+    case 3: // Reserved auxiliary codec. Keep the asset opaque.
+        if (fields.read(14) + 1 > asset.byte_count) throw Failure{"exss_aux_size"};
+        fields.skip(8);
+        if (fields.read(1)) fields.skip(3);
+        return;
+    }
+
+    constexpr struct { Kind kind; unsigned sync, width; } navigation[] = {
+        {Kind::core, 0x02b09261, 14}, {Kind::xbr, 0x655e315e, 14},
+        {Kind::xxch, 0x47004a03, 14}, {Kind::x96, 0x1d95f262, 12},
+        {Kind::lbr, 0x0a801921, 14}, {Kind::xll, 0x41a29547, 0}
+    };
+    auto offset = asset.byte_offset;
+    for (const auto& nav : navigation) {
+        if (!(asset.component_mask & static_cast<unsigned>(nav.kind))) continue;
+        auto& component = asset.components[asset.component_count++];
+        component.kind = nav.kind;
+        component.byte_offset = offset;
+        component.byte_count = fields.read(nav.width ? nav.width : size_bits) + 1;
+        offset += component.byte_count;
+        if (offset > asset.byte_offset + asset.byte_count) throw Failure{"exss_component_size"};
+        if (nav.kind == Kind::xll) {
+            component.sync_present = fields.read(1);
+            if (component.sync_present) {
+                fields.skip(4);
+                asset.xll_delay_frames = fields.read(fields.read(5) + 1);
+                component.sync_offset = fields.read(size_bits);
+            }
+        } else if (nav.kind == Kind::core || nav.kind == Kind::lbr) {
+            component.sync_present = fields.read(1);
+            if (component.sync_present) fields.skip(2);
+        } else {
+            component.sync_present = true;
+        }
+        if (component.sync_present)
+            check_sync(component, bytes.subspan(component.byte_offset, component.byte_count),
+                       nav.sync, asset.xll);
+    }
+    fields.skip(16 * bit_count(asset.component_mask & 0xc00U));
+    if (asset.component_mask & static_cast<unsigned>(Kind::xll)) asset.xll_stream_id = fields.read(3);
+}
+
+unsigned speakers(unsigned mask) {
+    // Table 7-10. Each pair contributes a second channel.
+    return bit_count(mask) + bit_count(mask & 0xae66U);
+}
+
+struct Mix {
+    unsigned count{};
+    std::array<unsigned, 4> outputs{};
+};
+
+void read_static(Fields& fields, DtsHdFrame& frame, Mix& mix) {
+    constexpr unsigned clocks[]{32000, 44100, 48000, 0};
+    frame.reference_clock = clocks[fields.read(2)];
+    if (!frame.reference_clock) throw Failure{"exss_reference_clock"};
+    frame.duration_samples = (fields.read(3) + 1) * 512;
+    if (fields.read(1)) fields.skip(36);
+    frame.presentation_count = fields.read(3) + 1;
+    frame.asset_count = fields.read(3) + 1;
+    auto presentations = std::span(frame.presentations).first(frame.presentation_count);
+    for (auto& p : presentations) p.substream_mask = fields.read(frame.index + 1);
+    for (auto& p : presentations)
+        for (unsigned i = 0; i <= frame.index; ++i)
+            if (p.substream_mask & (1U << i)) p.asset_masks[i] = fields.read(8);
+    if (fields.read(1)) {
+        fields.skip(2);
+        const unsigned width = (fields.read(2) + 1) * 4;
+        mix.count = fields.read(2) + 1;
+        for (unsigned i = 0; i < mix.count; ++i) mix.outputs[i] = speakers(fields.read(width));
+    }
+}
+
+// Table 7-5. Remapping sizes depend on the speaker groups, not the channel count.
+void read_mapping(Fields& fields, DtsHdAsset& asset, bool& stereo, bool& six) {
+    if (fields.read(1)) fields.skip(4);
+    if (fields.read(1)) fields.skip(24);
+    if (fields.read(1)) fields.skip((fields.read(10) + 1) * 8);
+    asset.pcm_bits = fields.read(5) + 1;
+    asset.sample_rate = rates[fields.read(4)];
+    asset.channels = fields.read(8) + 1;
+    asset.one_to_one = fields.read(1);
+    if (!asset.one_to_one) {
+        asset.representation_type = fields.read(3);
+        return;
+    }
+    stereo = asset.channels > 2 && fields.read(1);
+    six = asset.channels > 6 && fields.read(1);
+    unsigned width{};
+    if (fields.read(1)) {
+        width = (fields.read(2) + 1) * 4;
+        asset.channel_mask = fields.read(width);
+    }
+    const unsigned sets = fields.read(3);
+    if (sets && !width) throw Failure{"exss_missing_remap_mask"};
+    std::array<unsigned, 7> outputs{};
+    for (unsigned i = 0; i < sets; ++i) outputs[i] = speakers(fields.read(width));
+    for (unsigned i = 0; i < sets; ++i) {
+        const unsigned inputs = fields.read(5) + 1;
+        for (unsigned n = 0; n < outputs[i]; ++n)
+            fields.skip(5 * bit_count(fields.read(inputs)));
+    }
+}
+
+void skip_dynamic(Fields& fields, const Mix& mix, unsigned channels, bool stereo, bool six) {
+    const bool drc = fields.read(1);
+    if (drc) fields.skip(8);
+    if (fields.read(1)) fields.skip(5);
+    if (drc && stereo) fields.skip(8);
+    if (!mix.count || !fields.read(1)) return;
+    fields.skip(1 + 6);
+    fields.skip(fields.read(2) == 3 ? 8 : 3);
+    const bool per_channel = fields.read(1);
+    auto outputs = std::span(mix.outputs).first(mix.count);
+    for (auto count : outputs) fields.skip(6 * (per_channel ? count : 1));
+    const unsigned inputs = channels + (stereo ? 2 : 0) + (six ? 6 : 0);
+    for (auto count : outputs)
+        for (unsigned n = 0; n < inputs; ++n)
+            fields.skip(6 * bit_count(fields.read(count)));
+}
+
+void inspect(const DtsFrame& source, DtsHdFrame& frame) {
+    frame.byte_count = source.frame_bytes;
+    frame.header_bytes = source.header_bytes;
+    frame.index = source.exss_index;
+    const auto header = source.bytes.first(source.header_bytes);
+    if (!dts::valid_crc(header.subspan(5))) throw Failure{"exss_header_crc"};
+    const unsigned size_bits = source.large_header ? 20 : 16;
+    Fields fields{BitReader(header.first(header.size() - 2))};
+    fields.skip(32 + 8 + 2 + 1 + (source.large_header ? 12 : 8) + size_bits);
+    frame.static_fields = fields.read(1);
+    Mix mix;
+    if (frame.static_fields) read_static(fields, frame, mix);
+    else frame.presentation_count = frame.asset_count = 1;
+
+    auto assets = std::span(frame.assets).first(frame.asset_count);
+    auto offset = frame.header_bytes;
+    for (auto& asset : assets) {
+        asset.byte_offset = offset;
+        asset.byte_count = fields.read(size_bits) + 1;
+        offset += asset.byte_count;
+        if (offset > frame.byte_count) throw Failure{"exss_asset_size"};
+    }
+    unsigned used{};
+    for (auto& asset : assets) {
+        auto descriptor = fields.descriptor();
+        asset.index = descriptor.read(3);
+        if (used & (1U << asset.index)) throw Failure{"exss_duplicate_asset"};
+        used |= 1U << asset.index;
+        bool stereo{}, six{};
+        if (frame.static_fields) read_mapping(descriptor, asset, stereo, six);
+        skip_dynamic(descriptor, mix, asset.channels, stereo, six);
+        read_navigation(descriptor, size_bits, source.bytes, asset);
+        // Optional post-navigation mixing, DRC and reserved data stay in this descriptor.
+    }
+    // §§7.5.2–7.5.3.2. ExSS 0 can mix a supplemental asset with primary
+    // audio carried outside ExSS. A continuation omits the mixing flag.
+    const bool external_primary = frame.index == 0 && !(used & 1U) &&
+                                  (mix.count || !frame.static_fields);
+    if (!external_primary && (used >> frame.asset_count)) throw Failure{"exss_asset_index"};
+    const auto available = used | (external_primary ? 1U : 0U);
+    auto presentations = std::span(frame.presentations).first(frame.presentation_count);
+    for (auto& p : presentations) {
+        // Lower substreams have their own asset namespaces.
+        if (p.asset_masks[frame.index] & ~available) throw Failure{"exss_missing_asset"};
+        p.core_present = fields.read(1);
+    }
+    for (auto& p : presentations) {
+        if (!p.core_present) continue;
+        p.core_substream = fields.read(2);
+        p.core_asset = fields.read(3);
+        if (p.core_substream == frame.index && !(available & (1U << p.core_asset)))
+            throw Failure{"exss_missing_core_asset"};
+    }
+}
+} // namespace
+
+DtsHdResult parse_dts_hd(Bytes bytes) noexcept {
+    const auto probe = probe_dts_frame(bytes);
+    if (probe.status == DtsProbeStatus::need_more)
+        return {DtsHdStatus::need_input, probe.required_bytes};
+    if (probe.status != DtsProbeStatus::frame_ready)
+        return {DtsHdStatus::error, 0, probe.error};
+    if (probe.frame.kind != DtsFrameKind::exss)
+        return {DtsHdStatus::error, 0, "expected_exss"};
+    DtsHdResult result;
+    try {
+        inspect(probe.frame, result.frame);
+        result.status = DtsHdStatus::frame_ready;
+        return result;
+    } catch (const Failure& failure) {
+        return {DtsHdStatus::error, 0, failure.reason};
+    }
+}
+
+} // namespace ooa

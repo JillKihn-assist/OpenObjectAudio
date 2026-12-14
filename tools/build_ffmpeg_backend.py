@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Build the pinned scalar E-AC-3 backend from a local release archive. The
-backend also holds FFmpeg's AAC decoder, which libiamf decodes IAMF's AAC-LC
+"""Build the pinned scalar E-AC-3 and DTS channel backend from a local archive.
+The backend also holds FFmpeg's AAC decoder, which libiamf decodes IAMF's AAC-LC
 substreams with when its recipe is given this prefix (third_party/iamf).
 
 With --opus-reference, the same release builds the reference codecs of the
@@ -26,7 +26,7 @@ OPTIONS = [
     "--disable-everything", "--disable-autodetect", "--disable-programs",
     "--disable-doc", "--disable-network", "--disable-avdevice",
     "--disable-avfilter", "--disable-swresample", "--disable-swscale", "--disable-asm",
-    "--enable-decoder=eac3", "--enable-parser=ac3", "--enable-decoder=aac",
+    "--enable-decoder=eac3", "--enable-parser=ac3", "--enable-decoder=aac", "--enable-decoder=dca",
 ]
 # FFmpeg's Opus decoder resamples SILK output with libswresample.
 OPUS_REFERENCE_OPTIONS = [

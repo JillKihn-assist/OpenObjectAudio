@@ -26,7 +26,7 @@ cmake --build /tmp/ooa-with-ffmpeg --parallel
 ctest --test-dir /tmp/ooa-with-ffmpeg --output-on-failure
 ```
 
-默认配置启用 E-AC-3 decoder、AC-3 parser 和 AAC decoder，采用 scalar 实现进行数值验证。AAC decoder 供 libiamf 解 IAMF 的 AAC-LC 子流：[libiamf 配方](../iamf/README.md)得到本前缀时经固定补丁调用它，与 E-AC-3 后端共用同一份 libavcodec。可通过 `CFLAGS`、`LDFLAGS` 启用 sanitizer；主库和测试需使用相应构建配置。CMake 核对构建记录中的补丁与私有头版本。
+默认配置启用 E-AC-3、AAC、DCA 解码器和 AC-3 解析器，采用标量实现进行数值验证。DCA 输出 DTS 基础声道，OOA 在[独立的高度解码器](../../src/dts/height.cpp)中还原固定 7.1.4 呈现的四路附加信号。AAC decoder 供 libiamf 解 IAMF 的 AAC-LC 子流：[libiamf 配方](../iamf/README.md)得到本前缀时经固定补丁调用它，与 E-AC-3 后端共用同一份 libavcodec。可通过 `CFLAGS`、`LDFLAGS` 启用 sanitizer；主库和测试需使用相应构建配置。CMake 核对构建记录中的补丁与私有头版本。
 
 ## 耦合 AC-3 测试素材
 

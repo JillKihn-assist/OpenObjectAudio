@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string_view>
+
+namespace ooa {
+
+// Values match the ExSS portion of ETSI TS 102 114, Table 7-15.
+enum class DtsHdComponentKind : unsigned {
+    core = 0x010, xbr = 0x020, xxch = 0x040, x96 = 0x080, lbr = 0x100, xll = 0x200
+};
+
+struct DtsHdComponent {
+    DtsHdComponentKind kind{};
+    std::size_t byte_offset{}, byte_count{}; // Relative to the ExSS start.
+    bool sync_present{}; // Verified at the signalled position, including XLL fragments.
+    std::size_t sync_offset{}; // Relative to this component when sync_present.
+    std::size_t header_bytes{}; // CRC-verified XBR, XXCH, X96 or XLL header, if available.
+};
+
+// First signalled XLL sync. A v1 common header can declare a frame spanning
+// multiple ExSS contributions. Offsets are relative to the start of this ExSS.
+struct DtsXllFrame {
+    unsigned version{}, channel_sets{}, segments{};
+    unsigned segment_size_bits{}, samples_per_segment{}, band_crc{}, fixed_lsb_width{};
+    bool scalable_lsb{};
+    bool has_core_residual{}; // Complete v1 frame, any channel codes a lossy-core difference.
+    std::uint64_t byte_count{};
+    // Nonzero navi_bytes identifies verified navigation for a complete v1
+    // frame with single-band channel sets (up to 96 kHz per set).
+    std::size_t navi_offset{}, navi_bytes{};
+    std::size_t tail_offset{}, tail_bytes{}; // After coded bands, including any alignment.
+    // Remaining region after zero padding to an XLL-relative DWORD boundary.
+    std::size_t aligned_tail_offset{}, aligned_tail_bytes{};
+    std::uint32_t aligned_tail_word{}; // First big-endian word when at least four bytes remain.
+};
+
+struct DtsHdAsset {
+    unsigned index{};
+    std::size_t byte_offset{}, byte_count{}; // Relative to the ExSS start.
+    // Static declarations. Rates and bit depths are source maxima.
+    unsigned sample_rate{}, channels{}, pcm_bits{};
+    bool one_to_one{};
+    unsigned channel_mask{}; // Table 7-10 speaker groups. Zero if unavailable.
+    unsigned representation_type{}; // When static fields are present and !one_to_one.
+
+    unsigned coding_mode{};
+    unsigned component_mask{}; // Includes core-substream flags. Modes 1 and 2 imply XLL and LBR.
+    unsigned component_count{};
+    std::array<DtsHdComponent, 6> components{}; // Known components within this ExSS only.
+    unsigned xll_stream_id{};
+    std::uint32_t xll_delay_frames{}; // Initial decoding delay when XLL sync is present.
+    DtsXllFrame xll{};
+};
+
+struct DtsHdPresentation {
+    unsigned substream_mask{};
+    std::array<unsigned, 4> asset_masks{}; // Indexed by ExSS number.
+    bool core_present{};
+    unsigned core_substream{}, core_asset{};
+};
+
+struct DtsHdFrame {
+    std::size_t byte_count{}, header_bytes{};
+    unsigned index{};
+    bool static_fields{};
+    unsigned reference_clock{}, duration_samples{}; // Hz and cycles at that clock, if static.
+    unsigned presentation_count{}, asset_count{};
+    std::array<DtsHdPresentation, 8> presentations{};
+    std::array<DtsHdAsset, 8> assets{}; // Wire order, use index for presentation masks.
+};
+
+enum class DtsHdStatus { need_input, frame_ready, error };
+
+struct DtsHdResult {
+    DtsHdStatus status{};
+    std::size_t required_bytes{}; // Total prefix size to resubmit on need_input.
+    std::string_view error{};
+    DtsHdFrame frame{}; // Valid only on frame_ready.
+};
+
+// Inspect one big-endian extension substream at a sync boundary. Checks the ExSS
+// header CRC and component navigation. Audio and object metadata are not decoded.
+[[nodiscard]] DtsHdResult parse_dts_hd(std::span<const std::uint8_t> bytes) noexcept;
+
+} // namespace ooa
