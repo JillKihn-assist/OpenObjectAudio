@@ -413,11 +413,23 @@ void test_ambisonics() {
             CHECK(projected_pcm.at(k++).samples.at(i) == want);
     }
     matrix.pop_back();
-    for (const auto& invalid : {projected(matrix), ambisonics_element(30, 1, {40}, {0, 1, 255, 0})}) {
+    const auto reject = [&](const Bytes& invalid) {
         IamfDescriptors directory;
         IamfDiagnostic diag;
-        CHECK(describe_iamf(with_element(invalid), true, directory, diag) == IamfStatus::invalid_data);
-    }
+        const auto bytes = with_element(invalid);
+        CHECK(describe_iamf(bytes, true, directory, diag) == IamfStatus::invalid_data);
+        CHECK(diag.stage == IamfStage::obu && diag.element_id == 30 &&
+              diag.byte_offset == ia_sequence_header().size() + lpcm_codec_config(1, frame).size());
+        IamfReader reader;
+        CHECK(reader.push(bytes) == IamfStatus::invalid_data && !reader.pop());
+        const auto& d = reader.diagnostic();
+        CHECK(d.message == diag.message && d.element_id == diag.element_id && d.byte_offset == diag.byte_offset);
+        return diag.message;
+    };
+    const auto short_matrix = reject(projected(matrix));
+    const auto bad_source = reject(ambisonics_element(30, 1, {40}, {0, 1, 255, 0}));
+    CHECK(short_matrix.find("truncated") != std::string::npos);
+    CHECK(bad_source.find("mapping") != std::string::npos && bad_source.find("truncated") == std::string::npos);
 
     struct Case {
         std::vector<std::uint8_t> mapping;
@@ -605,6 +617,74 @@ void test_chunking_reset_and_replay() {
     CHECK(same(decode(reader, bytes), first));
     // After finish() the reader accepts nothing until reset.
     CHECK(reader.push(bytes) == IamfStatus::invalid_state);
+}
+
+// A 5.1 element uses two coupled and two mono substreams. A second
+// presentation selects only the mono element trailing each unit.
+void test_substream_trims() {
+    const std::vector<std::int16_t> mono(frame, 1234), pair(2 * frame, 2345);
+    for (bool delimiter : {false, true}) {
+        auto prefix = ia_sequence_header();
+        append(prefix, lpcm_codec_config(1, frame));
+        append(prefix, channel_element(10, 1, {0, 1, 40, 41}, 2, 2));
+        append(prefix, channel_element(20, 1, {2}, 0, 0));
+        append(prefix, mix_presentation_obu(100, 48000, {{10, 30, 0, {}, {}}}, 32));
+        append(prefix, mix_presentation_obu(200, 48000, {{20, 31, 0, {}, {}}}, 33));
+        if (delimiter) append(prefix, obu(temporal_delimiter, {}));
+        for (auto id : {0u, 1u, 40u, 41u}) append(prefix, lpcm_frame(id, id < 2 ? pair : mono, 0, 9));
+        append(prefix, lpcm_frame(2, mono));
+        if (delimiter) append(prefix, obu(temporal_delimiter, {}));
+        append(prefix, lpcm_frame(0, pair, 7));
+
+        auto good = prefix;
+        append(good, lpcm_frame(1, pair, 7));
+        append(good, lpcm_frame(40, mono, 7));
+        append(good, lpcm_frame(41, mono, 7));
+        append(good, lpcm_frame(2, mono));
+        auto valid = decode(good, 7);
+        CHECK(valid.size() == 2 && valid[0].info.codec_valid.begin == 9 &&
+              valid[1].info.codec_valid.end == frame - 7 && valid[1].elements.at(0).planes.size() == 6);
+
+        // Implicit and explicit IDs, including a conflict at the very last
+        // substream. The last two cases check both edges and their sum.
+        for (const auto [bad_id, end, start] : {std::tuple{1u, 0u, 0u}, {40u, 0u, 0u}, {41u, 0u, 0u},
+                                                {41u, 7u, 1u}, {41u, 7u, frame - 6}}) {
+            auto bytes = prefix;
+            std::size_t offset{};
+            for (auto id : {1u, 40u, 41u}) {
+                if (id == bad_id) offset = bytes.size();
+                append(bytes, lpcm_frame(id, id < 2 ? pair : mono, id == bad_id ? end : 7, id == bad_id ? start : 0));
+            }
+            append(bytes, lpcm_frame(2, mono));
+            const auto other = decode(bytes, 7, {.mix_presentation_id = 200});
+            CHECK(other.size() == 2 && other.back().elements.at(0).planes.at(0).samples.at(0) == 1234 / 32768.0f);
+            for (bool bounded : {false, true}) {
+                for (auto chunk : {std::size_t{1}, bytes.size()}) {
+                    IamfReader reader;
+                    auto status = IamfStatus::need_input;
+                    unsigned delivered = 0;
+                    for (std::size_t at = 0; at < bytes.size();) {
+                        auto n = std::min(chunk, bytes.size() - at);
+                        const auto piece = std::span(bytes).subspan(at, n);
+                        status = bounded ? reader.push_until_frame(piece, n) : reader.push(piece);
+                        while (auto f = reader.pop()) {
+                            CHECK(f->unit == 0 && f->info.codec_valid.begin == 9);
+                            ++delivered;
+                        }
+                        if (status != IamfStatus::ok && status != IamfStatus::need_input) break;
+                        CHECK(n > 0);
+                        at += n;
+                    }
+                    CHECK(status == IamfStatus::invalid_data && delivered == 1);
+                    const auto& d = reader.diagnostic();
+                    CHECK(d.stage == IamfStage::obu && d.element_id == 10 && d.byte_offset == offset);
+                    CHECK(d.message.find(start + end > frame ? "exceeds" : "inconsistent") != std::string::npos);
+                    reader.reset();
+                    CHECK(same(decode(reader, good), valid));
+                }
+            }
+        }
+    }
 }
 
 void test_offsets_without_delimiters() {
@@ -1140,6 +1220,7 @@ int main() {
         test_parameter_times_and_scene_binding();
         test_parameter_clock_conversion();
         test_named_beds();
+        test_substream_trims();
         test_ambisonics();
         test_sample_rates();
         test_chunking_reset_and_replay();

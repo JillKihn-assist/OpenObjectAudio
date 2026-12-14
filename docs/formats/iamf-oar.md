@@ -120,6 +120,10 @@ libiamf 解 LPCM、Opus、FLAC 与 AAC-LC。libiamf 上游以 fdk-aac 解 AAC，
 
 OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`extension_header_size` 及其字节）都在 `obu_size` 之内，描述符检查从其后的载荷开始，交给 libiamf 的 OBU 保持原样；扩展头或裁剪计数越过 `obu_size` 时报告无效数据。可伸缩声道元素交付 libiamf 重建的那一层，见[可伸缩声道元素](#可伸缩声道元素)。
 
+每个交付帧的所有平面共用一个 `codec_valid` 区间。读取器在解码前逐个检查所选 presentation 的音频子流：起止裁剪之和至多为一帧，省略裁剪等同于两端为零，同一时间单元内各子流的起止值须分别一致。冲突时返回 `invalid_data`，定位到冲突 OBU 的字节偏移、元素及子流。已完成的帧仍可取出。其他 presentation 独占的子流不参与比较。
+
+Ambisonics 描述符的诊断同时用于目录查询和解码。声道映射引用越界时给出 ACN 与子流索引；映射或投影矩阵的字节不足时指出具体截断字段。
+
 流结束时，若 libiamf 已收到当前时间单元中所选 presentation 的部分音频帧而单元未完成（例如缺少最后一个必需子流），`finish()` 报告截断并列出缺少的子流；libiamf 自身会静默丢弃这样的单元。此前已完整解码的单元仍可 `pop()`。
 
 诊断按阶段区分：`obu`（OBU 帧结构、超过 8 字节的 leb128 长度、越过 `obu_size` 的扩展头或裁剪计数、超过 2 MB 的 OBU、IA 序列头、元素引用未知编码配置、mix presentation 引用未知元素、截断的末尾 OBU 或时间单元）、`codec`（所选 presentation 中本构建不解码的编码、IAMF 不允许该编码的采样率、超出 profile 限制的编码配置）、`element`（元素数或声道总数超过上限，默认 28/28；单个元素超过 255 路；libiamf 重建的层不是所求的层；libiamf 拒绝的单元数据）、`binding`（见上）。失败后读取器保持失败状态，直至 `reset()`。

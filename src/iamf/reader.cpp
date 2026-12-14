@@ -107,9 +107,7 @@ struct IamfReader::State {
     std::map<std::uint64_t, std::vector<std::uint64_t>> substreams; // Audio element -> substream IDs.
     // Data OBUs libiamf took since it last completed a temporal unit.
     std::set<std::uint64_t> unit_substreams;
-    bool unit_open{};
-    std::optional<std::uint64_t> undecoded; // Start of a unit libiamf skipped before the next one.
-    std::uint64_t call_units{};             // Units delivered before the current decode call.
+    std::optional<AudioTrim> unit_trim; // Set by the first selected substream in this unit.
 
     explicit State(IamfReaderConfig c) : config(c), next_sample(c.start_sample) { open(); }
     ~State() { close(); }
@@ -550,42 +548,50 @@ struct IamfReader::State {
         return IamfStatus::ok;
     }
 
-    // Length of the leading complete OBUs, after checking their framing.
-    IamfStatus complete_prefix(std::size_t& length, bool one_audio) {
-        length = 0;
+    IamfStatus read_header(std::span<const std::uint8_t> bytes, std::uint64_t offset, Obu& obu) {
+        switch (frame_obu(bytes, obu)) {
+        case Framing::need_more:
+            return IamfStatus::need_input;
+        case Framing::invalid_size:
+            return fail(IamfStage::obu, IamfStatus::invalid_data, offset, "obu_size longer than 8 bytes");
+        case Framing::invalid_header:
+            return fail(IamfStage::obu, IamfStatus::invalid_data, offset,
+                        "OBU trimming or extension fields run past obu_size");
+        case Framing::too_large:
+            return fail(IamfStage::obu, IamfStatus::resource_limit, offset, "OBU larger than 2 MB");
+        case Framing::complete:
+            return IamfStatus::ok;
+        }
+        return IamfStatus::invalid_data;
+    }
+
+    // libiamf recognizes the end of the descriptors by looking ahead to a data OBU.
+    IamfStatus configuration_prefix(std::size_t& length) {
         while (length < buffer.size()) {
             Obu obu;
             const auto span = std::span(buffer).subspan(length);
-            switch (frame_obu(span, obu)) {
-            case Framing::need_more:
-                return IamfStatus::ok;
-            case Framing::invalid_size:
-                return fail(IamfStage::obu, IamfStatus::invalid_data, consumed + length, "obu_size longer than 8 bytes");
-            case Framing::invalid_header:
-                return fail(IamfStage::obu, IamfStatus::invalid_data, consumed + length,
-                            "OBU trimming or extension fields run past obu_size");
-            case Framing::too_large:
-                return fail(IamfStage::obu, IamfStatus::resource_limit, consumed + length, "OBU larger than 2 MB");
-            case Framing::complete:
-                break;
-            }
+            const auto framing = read_header(span, consumed + length, obu);
+            if (framing == IamfStatus::need_input) break;
+            if (framing != IamfStatus::ok) return framing;
             // Each OBU is recorded once, also when it waits in the buffer for the next call.
-            if (!configured && consumed + length >= recorded_until) {
+            if (consumed + length >= recorded_until) {
                 const auto status =
                     check_descriptor(obu, span.subspan(obu.body, obu.size() - obu.body), consumed + length);
                 if (status != IamfStatus::ok) return status;
                 recorded_until = consumed + length + obu.size();
             }
             length += obu.size();
-            if (one_audio && audio_frame(obu.type)) break;
+            if (audio_frame(obu.type)) break;
         }
         return IamfStatus::ok;
     }
 
-    bool required(std::uint64_t substream) {
-        return std::ranges::any_of(elements, [&](const IamfElementInfo& e) {
-            return std::ranges::find(substreams[e.id], substream) != substreams[e.id].end();
-        });
+    const IamfElementInfo* selected_element(std::uint64_t substream) const {
+        for (const auto& e : elements) {
+            const auto& ids = substreams.at(e.id);
+            if (std::ranges::find(ids, substream) != ids.end()) return &e;
+        }
+        return nullptr;
     }
 
     // libiamf took every substream of the selected elements in the open unit.
@@ -595,69 +601,50 @@ struct IamfReader::State {
         });
     }
 
-    // libiamf decodes a unit as soon as its last required substream arrives;
-    // when decoding fails it drops the unit with a log line alone and parses
-    // on, which would shift every later unit. A complete unit without a frame
-    // is that failure, reported at the unit's start.
-    IamfStatus undecoded_unit() {
-        return fail(IamfStage::element, IamfStatus::invalid_data, undecoded.value_or(unit_offset),
-                    "libiamf decoded no frame from temporal unit " + std::to_string(undecoded ? call_units : units));
-    }
-
-    // Records the audio frames libiamf took in [begin, end) of the buffer that
-    // belong to the selected presentation: a temporal unit not yet completed.
-    void note_taken(std::size_t begin, std::size_t end) {
-        const auto first = begin;
-        while (begin < end) {
-            Obu obu;
-            const auto span = std::span(buffer).subspan(begin, end - begin);
-            if (frame_obu(span, obu) != Framing::complete) return;
-            // Under IAMF profile rules (section 4), all substreams share a
-            // clock and frame count. A physical TU ends after its last audio
-            // frame, including audio for presentations the decoder skipped.
-            // Redundant descriptors can appear between units (section 5.1).
-            // libiamf returns as soon as it delivers a unit, so a complete
-            // unit followed by another within one call's bytes was dropped,
-            // also when libiamf went on to deliver the next one in that call.
-            if (obu.type == obu_temporal_delimiter || (!remaining_streams && !(obu.flags & 4) && !descriptor(obu.type))) {
-                if (unit_open) {
-                    undecoded = unit_offset;
-                    return;
-                }
-                unit_offset = consumed + (begin - first);
-                remaining_streams = stream_count;
-            }
-            if (audio_frame(obu.type)) {
-                if (remaining_streams && !(obu.flags & 4)) --remaining_streams;
-                std::optional<std::uint64_t> id;
-                if (obu.type == obu_audio_frame) {
-                    std::size_t i = obu.body;
-                    id = read_leb128(span.first(obu.size()), i);
-                } else {
-                    id = obu.type - obu_audio_frame_id0;
-                }
-                if (id && required(*id)) {
-                    unit_open = true;
-                    unit_substreams.insert(*id);
-                }
-            }
-            begin += obu.size();
+    // A physical unit includes unselected substreams. Only selected ones
+    // contribute to the single codec-valid interval delivered with the PCM.
+    IamfStatus check_data_obu(const Obu& obu, std::span<const std::uint8_t> bytes) {
+        if (obu.type == obu_temporal_delimiter || (!remaining_streams && !(obu.flags & 4) && !descriptor(obu.type))) {
+            if (unit_trim) return missing_substreams(false);
+            unit_offset = consumed;
+            remaining_streams = stream_count;
         }
+        if (!audio_frame(obu.type)) return IamfStatus::ok;
+        if (remaining_streams && !(obu.flags & 4)) --remaining_streams;
+        std::uint64_t id;
+        if (obu.type == obu_audio_frame) {
+            auto at = obu.body;
+            const auto explicit_id = read_leb128(bytes, at);
+            if (!explicit_id || *explicit_id > UINT32_MAX)
+                return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "invalid audio substream ID");
+            id = *explicit_id;
+        } else {
+            id = obu.type - obu_audio_frame_id0;
+        }
+        const auto* e = selected_element(id);
+        if (!e) return IamfStatus::ok;
+
+        // libiamf narrows the counts and reports only the first substream's
+        // trim. Check the original two LEB128 values (at most 56 bits each).
+        if (obu.trim.start + obu.trim.end > e->samples_per_frame)
+            return fail(IamfStage::obu, IamfStatus::invalid_data, consumed,
+                        "codec trim exceeds frame for substream " + std::to_string(id), 0, e->id);
+        if (unit_trim && *unit_trim != obu.trim)
+            return fail(IamfStage::obu, IamfStatus::invalid_data, consumed,
+                        "inconsistent codec trim for substream " + std::to_string(id), 0, e->id);
+        unit_trim = obu.trim;
+        unit_substreams.insert(id);
+        return IamfStatus::ok;
     }
 
-    // At a unit boundary or EOF, a temporal unit whose audio frames libiamf
-    // started to receive but never completed is truncation; libiamf itself
-    // drops it without an error.
-    IamfStatus check_last_unit() {
-        if (!unit_open) return IamfStatus::ok;
-        if (unit_complete()) return undecoded_unit();
+    IamfStatus missing_substreams(bool at_end) {
         std::string missing;
         for (const auto& e : elements)
             for (auto s : substreams[e.id])
                 if (!unit_substreams.contains(s)) missing += (missing.empty() ? "" : ", ") + std::to_string(s);
         return fail(IamfStage::obu, IamfStatus::invalid_data, unit_offset,
-                    std::string(undecoded ? "incomplete temporal unit " : "stream ends inside temporal unit ") +
-                        std::to_string(undecoded ? call_units : units) + "; missing substreams " + missing);
+                    std::string(at_end ? "stream ends inside temporal unit " : "incomplete temporal unit ") +
+                        std::to_string(units) + "; missing substreams " + missing);
     }
 
     IamfStatus after_call(int result, std::uint64_t offset) {
@@ -671,9 +658,11 @@ struct IamfReader::State {
         return IamfStatus::ok;
     }
 
-    IamfStatus run(bool at_end, bool one_audio = false) {
+    IamfStatus run(bool at_end, bool stop_at_frame = false) {
         std::size_t length = 0;
-        if (const auto status = complete_prefix(length, one_audio); status != IamfStatus::ok) return status;
+        if (!configured) {
+            if (const auto status = configuration_prefix(length); status != IamfStatus::ok) return status;
+        }
         std::size_t used = 0;
         // libiamf configures once every descriptor is known and the selected presentation is decodable.
         if (!selected && (descriptors_done || at_end)) {
@@ -702,39 +691,38 @@ struct IamfReader::State {
                 scratch.assign(samples * output_channels * 2, 0.0f);
             }
         }
-        while (configured && used < length) {
+        while (configured && used < buffer.size()) {
+            // Give the backend exactly one validated OBU. This also prevents
+            // it from skipping a failed unit and delivering a later one in
+            // the same call. Earlier units remain available on failure.
+            Obu obu;
+            const auto span = std::span(buffer).subspan(used);
+            const auto framing = read_header(span, consumed, obu);
+            if (framing == IamfStatus::need_input) break;
+            if (framing != IamfStatus::ok) return framing;
+            if (const auto status = check_data_obu(obu, span.first(obu.size())); status != IamfStatus::ok)
+                return status;
             std::uint32_t taken = 0;
-            call_units = units;
-            const int result = IAMF_decoder_decode(decoder, buffer.data() + used,
-                                                   static_cast<std::uint32_t>(length - used), &taken, scratch.data());
-            // The synchronous observers run before decode returns the byte range
-            // ending at their unit's audio OBU. Resolve its start for errors and frames alike.
-            note_taken(used, used + taken);
+            const int result = IAMF_decoder_decode(decoder, span.data(), static_cast<std::int32_t>(obu.size()),
+                                                   &taken, scratch.data());
             if (const auto status = after_call(result, consumed); status != IamfStatus::ok) return status;
-            if (undecoded) {
-                // The frame libiamf delivered in this call is of a later unit.
-                if (unit_delivered) ready.pop_back();
-                return check_last_unit();
-            }
-            if (!taken) break;
-            if (unit_delivered) {
-                auto& frame = ready.back();
-                frame.source_byte_offset = unit_offset;
-                if (frame.binding_error) frame.binding_error->byte_offset = unit_offset;
-            }
+            if (taken != obu.size())
+                return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "libiamf did not consume a complete OBU");
             used += taken;
             consumed += taken;
             // A unit is complete when libiamf delivers it, also one trimmed whole that yields no samples.
             if (result > 0 || unit_delivered) {
                 unit_delivered = false;
-                unit_open = false;
+                unit_trim.reset();
                 unit_substreams.clear();
-            } else if (unit_open && unit_complete()) {
-                return undecoded_unit();
+                if (stop_at_frame) break;
+            } else if (unit_trim && unit_complete()) {
+                return fail(IamfStage::element, IamfStatus::invalid_data, unit_offset,
+                            "libiamf decoded no frame from temporal unit " + std::to_string(units));
             }
         }
         buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(used));
-        if ((!one_audio || !used) && buffer.size() > config.max_buffered_bytes)
+        if ((!stop_at_frame || !used) && buffer.size() > config.max_buffered_bytes)
             return fail(IamfStage::obu, IamfStatus::resource_limit, consumed, "incomplete OBU beyond the buffer limit");
         if (at_end) {
             // Complete descriptors that libiamf still does not configure: its IA
@@ -748,10 +736,10 @@ struct IamfReader::State {
                 const int result = IAMF_decoder_decode(decoder, nullptr, 0, &taken, scratch.data());
                 if (const auto status = after_call(result, consumed); status != IamfStatus::ok) return status;
                 if (result <= 0) break;
-                unit_open = false;
+                unit_trim.reset();
                 unit_substreams.clear();
             }
-            if (const auto status = check_last_unit(); status != IamfStatus::ok) return status;
+            if (unit_trim) return missing_substreams(true);
             finished = true;
         }
         return IamfStatus::ok;

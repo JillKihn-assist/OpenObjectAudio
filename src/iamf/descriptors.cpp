@@ -163,11 +163,17 @@ std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8
     return codec;
 }
 
-std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload) {
+std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload, DescriptorStep* detail) {
     Cursor c(payload);
     IamfElementDescriptor e;
     std::uint32_t type{}, count{};
-    if (!c.leb32(e.id) || !c.u8(type) || !c.leb32(e.codec_config_id) || !c.leb32(count) || count > payload.size())
+    if (!c.leb32(e.id)) return std::nullopt;
+    if (detail) detail->element = e.id;
+    auto invalid = [&](std::string message) {
+        if (detail) detail->error = std::move(message);
+        return std::nullopt;
+    };
+    if (!c.u8(type) || !c.leb32(e.codec_config_id) || !c.leb32(count) || count > payload.size())
         return std::nullopt;
     type >>= 5;
     e.type = type == 0 ? IamfElementType::channel_based
@@ -209,19 +215,25 @@ std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::ui
         std::uint64_t mode{};
         std::uint32_t channels{};
         std::uint32_t streams{};
-        if (!c.leb(mode) || !c.u8(channels) || !c.u8(streams) || !streams || streams != count || streams > channels)
-            return std::nullopt;
+        if (!c.leb(mode)) return std::nullopt;
+        if (mode > 1) return invalid("unknown ambisonics mode " + std::to_string(mode));
+        if (!c.u8(channels) || !c.u8(streams)) return std::nullopt;
+        if (!streams || streams != count || streams > channels)
+            return invalid("invalid ambisonics substream count " + std::to_string(streams));
         if (mode == 0) {
             for (std::uint32_t k = 0; k < channels; ++k) {
                 std::uint32_t source{};
-                if (!c.u8(source) || (source != 255 && source >= streams)) return std::nullopt;
+                if (!c.u8(source)) return invalid("truncated ambisonics channel mapping");
+                if (source != 255 && source >= streams)
+                    return invalid("ambisonics channel mapping for ACN " + std::to_string(k) +
+                                   " references out-of-range substream index " + std::to_string(source));
             }
-        } else if (mode == 1) {
-            std::uint32_t coupled{};
-            if (!c.u8(coupled) || coupled > streams || streams + coupled > channels ||
-                !c.skip(2 * channels * (streams + coupled))) return std::nullopt;
         } else {
-            return std::nullopt;
+            std::uint32_t coupled{};
+            if (!c.u8(coupled)) return std::nullopt;
+            if (coupled > streams || streams + coupled > channels)
+                return invalid("invalid ambisonics coupled substream count " + std::to_string(coupled));
+            if (!c.skip(2 * channels * (streams + coupled))) return invalid("truncated ambisonics projection matrix");
         }
         e.channels = channels;
     } else { // objects_config
@@ -307,8 +319,9 @@ DescriptorStep record_descriptor(IamfDescriptors& out, bool& header, const Obu& 
         else if (!redundant)
             return invalid("codec config ID " + std::to_string(codec->id) + " repeated");
     } else if (obu.type == obu_audio_element) {
-        auto element = parse_audio_element(payload);
-        if (!element) return invalid("truncated audio element");
+        DescriptorStep detail;
+        auto element = parse_audio_element(payload, &detail);
+        if (!element) return detail.error ? detail : invalid("truncated audio element", detail.element);
         if (std::ranges::none_of(out.elements, [&](const auto& e) { return e.id == element->id; }))
             out.elements.push_back(std::move(*element));
         else if (!redundant)
