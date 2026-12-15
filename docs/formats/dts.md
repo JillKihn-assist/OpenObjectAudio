@@ -436,7 +436,7 @@ ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-dir
 
 | 来源 | 可验证的内容 | 还需要的证据 |
 |---|---|---|
-| [DTS:X MediaPlayer](https://consumer.dts.com/production-tools/) | 对打包前的 DTS 音轨与视频做专业质检 | 确认工具版本支持目标码流及呈现。逐样本核对还需取得同一呈现、同一布局的未处理多声道 PCM。厂商公告未说明 WAV 导出能力 |
+| [DTS:X MediaPlayer](https://dts.com/insights/dts-announces-new-dtsx-tools-for-content-professionals/) | 对打包前的 DTS 音轨与视频做专业质检 | 确认工具版本支持目标码流及呈现。逐样本核对还需取得同一呈现、同一布局的未处理多声道 PCM。厂商公告未说明 WAV 导出能力 |
 | [DTS:X Encoder Suite](https://dts.com/insights/new-dtsx-tools-for-content-professionals/) | 用已知母带生成 DTS-HD 或 DTS:X 码流，在配套 MediaPlayer 中检查编码结果 | 保存原始声道、对象轨迹、编码设置与码流摘要。无损声道核对延迟、长度和扬声器顺序后再逐样本比较 |
 | [DTS Sound Unbound 的 DTS:X 解码器](https://dts.com/dts-sound-unbound-faq/) | 在使用系统解码器的 Windows 播放器中复核播放兼容性。DTS 提供试用与授权 | 确认播放器实际选中的解码器及版本。MKV 解封装、系统空间处理和设备输出分别记录 |
 
@@ -446,7 +446,7 @@ ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-dir
 
 [增强点对象](dts-uhd-objects.md#增强点对象控制)的厂商对照需要分别测量吸附边界、等距候选、两层高度排除和弧形扩散。在同一布局上固定单个声源，依次改变一个参数。记录每路增益、被排除声道的残余电平和矩阵切换点。保留播放器版本、码流 Profile、输入摘要、参考 PCM 与原始声道顺序。仅有监听结果时记录播放兼容性。
 
-以 ETSI 语法、已知输入和独立数学公式建立可重复测试。FFmpeg、社区 dca 等用于差异定位。仅有 7.1.4 混音时，比较范围限于该布局的渲染结果。验证对象重构还需分离前的源信号、轨迹与时间基准。
+以 ETSI 语法、已知输入和独立数学公式建立可重复测试。FFmpeg、社区 dca 等用于差异定位。原生 Core 的可选 [VQ 与低频响应数据](../../third_party/etsi/README.md#dts-core-响应测量)由 FFmpeg 解码合成信号测得，使用同一实现比对这些参数只能检验回归。厂商对照须独立提供码流和已知响应，分别核对预测系数、高频子带与低频脉冲。仅有 7.1.4 混音时，比较范围限于该布局的渲染结果。验证对象重构还需分离前的源信号、轨迹与时间基准。
 
 ## XLL 采样精度
 
