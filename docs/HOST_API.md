@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.23。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.24。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -72,7 +72,11 @@ ABI 1.22 支持在 `OOA_SCENE_PROFILE` 扬声器渲染器上选择[跨布局路�
 
 ### 原生 DTS Express
 
-ABI 1.21 增加独立 [LBR 解码](formats/dts.md#原生-dts-express)。选择 `OOA_DTS_NATIVE_EXPRESS_V1` 时保持配置标志和对象数为零。宿主读取器接收单节目单资产，独立节目选择见[码流工具](formats/dts.md#express-节目选择)。首个 AU 需带 ExSS 静态字段及 LBR 解码器初始化。随后可沿用上一帧的配置。每个 AU 通常输出 1,024、2,048 或 4,096 个样本。2/3、1/3 带宽的帧长增加 50%，最大为 6,144 个样本。宿主按 `frame_info` 的 `sample_rate` 与 `sample_count` 分配输出，按原始声道床的扬声器身份取样。呈现交付 `OOA_BASE_AUDIO`，原有 `OOA_DTS_AUTO` 保留 DCA 语义。
+ABI 1.21 增加独立 [LBR 解码](formats/dts.md#原生-dts-express)。设 `ooa_dts_config.presentation = OOA_DTS_NATIVE_EXPRESS_V1`，`object_count = 0`。默认 `required_flags = 0` 接收单节目单资产。
+
+ABI 1.24 支持[按节目选择](formats/dts.md#express-节目选择)。先对 `OOA_CAP_DTS_DECODE` 单独查询 `OOA_DTS_SELECT_EXPRESS_PRESENTATION`。确认支持后，将同一标志写入配置的 `required_flags`，并填写 `express_presentation`（0 至 7）。显式选择首个节目也需设置标志。每个节目须指向一个独立 LBR 资产。选择随读取器保留，重置与克隆均沿用原节目。切换节目时用新配置创建读取器。示例见 [C11 宿主](../examples/c_dts.c) 和 [Python](PYTHON.md#dts-express-节目选择)。
+
+首个 AU 需带 ExSS 静态字段及 LBR 解码器初始化。随后可沿用上一帧的配置。每个 AU 通常输出 1,024、2,048 或 4,096 个样本。2/3、1/3 带宽的帧长增加 50%，最大为 6,144 个样本。宿主按 `frame_info` 的 `sample_rate` 与 `sample_count` 分配输出，按原始声道床的扬声器身份取样。呈现交付 `OOA_BASE_AUDIO`，原有 `OOA_DTS_AUTO` 保留 DCA 语义。
 
 支持 `dts_preroll`、`dts_clone` 和 `dts_reset`。跳转时从初始化帧顺序预卷，或从已建立历史的快照继续。读取器报错后需重置并重新初始化。工作线程使用该路径，音频回调只消费准备好的 PCM。
 
@@ -127,7 +131,7 @@ ooa_status open_native_hd(const ooa_api_v1 *api, ooa_dts_reader **reader) {
 - `OOA_DTS_NATIVE_XLL_CORE_V1` 和 `OOA_DTS_NATIVE_HD_OBJECTS_V1` 等待同步、缓冲或切流时，同速兼容帧报告 `OOA_BASE_AUDIO`、`compatibility_fallback=1` 及 `OOA_DTS_CORE` 或 `OOA_DTS_ES`。固定高度和跨采样率切入须先通过 `dts_preroll` 建立历史。若正式输出只有等待帧，`dts_finish` 返回 `OOA_TRUNCATED`。时间和字节偏移归属交付当帧，重组对象层的错误定位到交付 AU 起点。
 - 支持整包、字节流、[预卷](#dts-声道预卷)和重置。每个 AU 都推进 Core 滤波历史，包括主床各声道独立编码的 AU。原生 XLL 快照保存同步状态、剩余延迟和待用字节。仅靠 ExSS 静态映射无法恢复已提前发送的 XLL 前缀。切换采样率、Core 声道配置或 LFE 模式时先重置，再按解码顺序预卷。ABI 1.18 起可复制原生读取器，ABI 1.19 的 XCh 和 X96 保留各自的预测及合成历史。
 
-`OOA_CAP_DTS_DECODE` 的 `required_flags` 按下表查询。创建读取器时仍用零标志。
+`OOA_CAP_DTS_DECODE` 的 `required_flags` 按下表查询。表中仅 Express 节目选择标志同时用于创建读取器。
 
 | 查询标志 | 能力 | CLI 字段 |
 | --- | --- | --- |
@@ -137,6 +141,7 @@ ooa_status open_native_hd(const ooa_api_v1 *api, ooa_dts_reader **reader) {
 | `OOA_DTS_NATIVE_X96` | ABI 1.19，D.9 与 VQ 表均可用 | `dts_native_x96` |
 | `OOA_DTS_NATIVE_HRA` | ABI 1.20，含 D.2.2 的标准表和 VQ 表，支持 HRA 快照 | `dts_native_hra` |
 | `OOA_DTS_NATIVE_EXPRESS` | ABI 1.21，LBR 第 9 章表和独立原生读取器 | `dts_native_express` |
+| `OOA_DTS_SELECT_EXPRESS_PRESENTATION` | ABI 1.24，按 ExSS 0 节目索引选取一个独立 LBR 资产 | `dts_express_presentation_selection` |
 
 `start_sample` 和 `sample_count` 按输出时钟计。48 kHz Core 的 512 个样本对应 X96 的 1,024 个样本，或双频带 192 kHz XLL 的 2,048 个样本。HRA 的标识在 48 和 96 kHz 下相同，宿主按实际 `sample_rate` 及逐帧扬声器视图配置输出。高采样率 XLL 仍选择 `OOA_DTS_NATIVE_XLL_CORE_V1`。`OOA_DTS_NATIVE_CORE_V1` 保留原始 Core 布局和时钟。
 
@@ -206,7 +211,7 @@ ABI 1.16 在 `ooa_dts_info.hd_au_flags` 中逐帧报告两项信息。宿主在�
 
 ### DTS-HD 的 C++20 索引
 
-安装的 [`ooa/dts_seek.hpp`](../include/ooa/dts_seek.hpp) 提供 `ooa::DtsHdSeekIndex`。DCA 对象呈现使用 ABI 1.16，`OOA_DTS_NATIVE_HD_OBJECTS_V1` 使用 ABI 1.17。原生 HRA 使用 ABI 1.20，Express 使用 ABI 1.21。在工作线程通过 `OOA_CAP_DTS_DECODE` 确认所选呈现。另用 `OOA_SCENE_CLONEABLE` 查询目标的 `OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。构造函数接收场景渲染配置、HD 读取配置、检查点间隔和数量上限。读取配置使用 `OOA_ACCESS_UNIT`，epoch 由渲染配置指定。HD 对象为 48 kHz。HRA 用 `OOA_DTS_NATIVE_HRA_V1`，按解码时钟设置渲染采样率，普通声道床为 48 kHz，带 X96 的声道床为 96 kHz。Express 用 `OOA_DTS_NATIVE_EXPRESS_V1`，按原采样率创建索引，检查点保留音调尾部、预测、重叠和低频历史。双耳目标限 48 kHz。HRA 的检查点保存读取器与渲染器快照，包含后环绕预测、合成滤波及低频历史。按解码顺序调用 `append(offset, au)`，结束时调用 `finish()`。
+安装的 [`ooa/dts_seek.hpp`](../include/ooa/dts_seek.hpp) 提供 `ooa::DtsHdSeekIndex`。DCA 对象呈现使用 ABI 1.16，`OOA_DTS_NATIVE_HD_OBJECTS_V1` 使用 ABI 1.17。原生 HRA 使用 ABI 1.20，Express 默认使用 ABI 1.21，显式指定节目使用 ABI 1.24。在工作线程通过 `OOA_CAP_DTS_DECODE` 确认所选呈现。另用 `OOA_SCENE_CLONEABLE` 查询目标的 `OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。构造函数接收场景渲染配置、HD 读取配置、检查点间隔和数量上限。读取配置使用 `OOA_ACCESS_UNIT`，epoch 由渲染配置指定。HD 对象为 48 kHz。HRA 用 `OOA_DTS_NATIVE_HRA_V1`，按解码时钟设置渲染采样率，普通声道床为 48 kHz，带 X96 的声道床为 96 kHz。Express 用 `OOA_DTS_NATIVE_EXPRESS_V1`，按所选节目的采样率创建索引，检查点保留音调尾部、预测、重叠和低频历史。双耳目标限 48 kHz。HRA 的检查点保存读取器与渲染器快照，包含后环绕预测、合成滤波及低频历史。按解码顺序调用 `append(offset, au)`，结束时调用 `finish()`。
 
 `read(start, count, epoch, read_at, visit)` 使用相对首个 AU 的样本序号。容器编辑由宿主处理。传给 `read_at` 的偏移沿用 `append` 的值，允许离散的文件位置。它与读取配置的连续字节起点分开。回调恰好填写一个完整 AU。输出回调与下文的 UHD 索引一致。
 
@@ -417,7 +422,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.14 增加 DTS-HD Objects v1 呈现值和查询标志，在 `ooa_dts_info` 尾部追加 `hd_fold`，继续沿用 1.12 函数表。ABI 1.15 增加 DTS-HD 扩展对象源的查询与配置标志，在 `ooa_dts_info` 尾部追加 `hd_declarations` 和 `hd_position_mask`。ABI 1.16 在 `ooa_dts_info` 尾部追加 `hd_au_flags`，沿用 1.12 函数表。ABI 1.17 增加原生 DTS Core 系列的独立查询标志和四个呈现值，沿用 1.16 的结构布局。ABI 1.18 增加原生 DTS 矢量表查询和读取器快照。ABI 1.19 增加 XCh、X96 独立查询和呈现值，沿用 1.18 的布局。ABI 1.20 增加 HRA 查询和呈现，沿用 1.19 的布局。ABI 1.21 增加原生 Express 查询和呈现值，沿用 1.20 的布局。ABI 1.22 增加声道床适配标志，结构和函数表布局保持不变。ABI 1.23 在 `dts_preroll` 后追加 `dts_ace_frame_info`，在 `ooa_dts_config` 末尾追加 `ace`。ABI 1.1 至 1.22 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.14 增加 DTS-HD Objects v1 呈现值和查询标志，在 `ooa_dts_info` 尾部追加 `hd_fold`，继续沿用 1.12 函数表。ABI 1.15 增加 DTS-HD 扩展对象源的查询与配置标志，在 `ooa_dts_info` 尾部追加 `hd_declarations` 和 `hd_position_mask`。ABI 1.16 在 `ooa_dts_info` 尾部追加 `hd_au_flags`，沿用 1.12 函数表。ABI 1.17 增加原生 DTS Core 系列的独立查询标志和四个呈现值，沿用 1.16 的结构布局。ABI 1.18 增加原生 DTS 矢量表查询和读取器快照。ABI 1.19 增加 XCh、X96 独立查询和呈现值，沿用 1.18 的布局。ABI 1.20 增加 HRA 查询和呈现，沿用 1.19 的布局。ABI 1.21 增加原生 Express 查询和呈现值，沿用 1.20 的布局。ABI 1.22 增加声道床适配标志，结构和函数表布局保持不变。ABI 1.23 在 `dts_preroll` 后追加 `dts_ace_frame_info`，在 `ooa_dts_config` 末尾追加 `ace`。ABI 1.24 在 `ace` 之后增加由标志启用的 `express_presentation`，沿用 1.23 的函数表。ABI 1.1 至 1.23 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 
@@ -490,6 +495,8 @@ CLI 的原生扬声器目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1
 双耳渲染按 256 样本分块。CLI 补偿 255 个样本的渲染延迟（`segment.delay_samples` 和 `delay_compensated=true`），WAVE 与同一输入的原生扬声器输出等长。裸流保留解码器的前导和尾部时长，容器取 `codec_valid` 与包裁剪区间的交集。`frame.render` 保留 C 接口返回的帧时钟与有效区间。每块 PCM 的首样本对应源时钟上的 `start_sample - delay_samples`，所以 `written` 可包含上一帧的样本。每次配置结束时，`tail.samples` 记录渲染器实际排空的长度，`tail.written` 只列出补齐导出范围所需的切片。
 
 `ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。AC-3/E-AC-3 的 `codec_supported` 表示编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。DTS-UHD 和 DTS-HD 轨试解首个访问单元时报告 `probe=first_access_unit`。原生 HD 对象有起始等待时试解到首个完整对象帧并报告 `probe=first_lossless_access_unit`。DTS-HD 的 `dts_profile_option` 给出可传给 `inspect` 或 `render` 的读取选项。`channels` 对 HRA 与 Express 表示解码声道数，对 HD 对象表示兼容声道床的声道数。MOV 和 MP4 的 DTS 轨缺少可核对的资产声明和解码结果时，`channels` 为 `null`。
+
+Express 多节目或多资产轨报告 `dts_presentation_required=true`，轨道的 `sample_rate` 保留容器值，`channels` 为 `null`。`dts_presentations` 按节目索引给出首个 AU 的试解结果，成功时列出采样率与声道数，失败时给出诊断。至少一个节目试解成功时，该轨的 `codec_supported` 为 `true`。用 `--stream N --dts-native-express --presentation P` 指定轨道和节目。
 
 `inspect`、`decode`、`render` 使用 `--stream N` 选择上述索引。只有一条受支持音频流时可省略，多条候选时需明确指定。显式选择不存在的流、非音频流或不支持的编码会报错。语言、标题和 default 标记供选择参考，未指定时沿用唯一候选规则。
 

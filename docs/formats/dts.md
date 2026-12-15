@@ -39,7 +39,21 @@ ooa_streams decode dts-express programme.dts music.f32le --presentation 0
 ooa_streams decode dts-express film.mkv commentary.f32le --coded-stream 1 --presentation 1
 ```
 
-`--coded-stream` 选择容器轨道，`--presentation` 选择该轨道的 ExSS 0 节目，两个编号都从 0 起算。多节目或多资产时需指定节目。每个所选节目必须只启用一个独立 LBR 资产。解码按逻辑 ID 延续预测和滤波状态，支持资产表换序。选中资产 ID 改变或其帧校验失败时停止导出。容器解封装保留编码顺序和编辑区间外的音频。C ABI、Python 和 `ooa render` 仍接收单节目单资产。
+`--coded-stream` 选择容器轨道，`--presentation` 选择该轨道的 ExSS 0 节目，两个编号都从 0 起算。多节目或多资产时需指定节目。每个所选节目必须只启用一个独立 LBR 资产。解码按逻辑 ID 延续预测和滤波状态，支持资产表换序。选中资产 ID 改变或其帧校验失败时停止导出。`ooa_streams` 保留编码顺序和编辑区间外的音频。
+
+[ABI 1.24](../HOST_API.md#原生-dts-express) 和 [Python](../PYTHON.md#dts-express-节目选择) 支持在创建读取器时选择节目。完整 CLI 可先用 `tracks` 查看容器内的 `dts_presentations`，再组合 `--stream` 与 `--presentation`。例如第 2 条流中节目 0 为 5.1、节目 1 为立体声时，可分别导出两个节目。
+
+```sh
+ooa tracks film.mkv
+ooa inspect film.mkv --stream 1 --dts-native-express --presentation 0
+ooa render film.mkv --stream 1 --dts-native-express --presentation 0 --target 5.1 --output main.wav
+ooa render film.mkv --stream 1 --dts-native-express --presentation 1 --target 2.0 --output stereo.wav
+```
+
+同一 AU 内各节目的持续时间相同，采样率和帧长可以不同。`sample_rate` 表示所选节目的 PCM 采样率，显式选节目时另以 `container_sample_rate` 记录容器声明。裸流省略 `--stream`。`--ranges` 的起点和长度按所选节目的编辑后样本计，双耳目标要求所选节目为 48 kHz。
+
+- Matroska 轨道采样率须匹配其中一项资产。每个 Block 的 `DiscardPadding` 按所选节目的采样率换算一次。轨道级 `CodecDelay` 由解封装器先量化为轨道采样数，再换算到所选节目的时钟，精度受前一次量化限制。
+- 普通和分片 MP4 的多资产轨按 [TS 102 114 附录 E](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=283) 使用 `dtsh`，`ddts` 设置 `MultiAssetFlag`。读取器按首项资产核对采样率，按所选节目的帧时长核对持续时间，再将编辑区间换算到所选时钟。
 
 每项资产的 `lbr.header` 标识初始化、仅同步或延续帧。`init` 带有版本、采样率、扬声器掩码、带宽、原始及缩减后码率、立体声与多声道下混标志。`samples` 是按 LBR 初始化参数推算的每声道样本数。若同时有 ExSS 静态时钟，`duration_matches_exss` 将这个时长与 `exss_ticks / exss_clock_hz` 比较。冲突时仍能查看声明，解码器会拒绝该节目。同步与延续帧只报告当帧携带的数据。`ecs_bytes` 是嵌入声道集的载荷字节数，零表示缺省。块长度或校验和异常时以 `chunk_error` 记录原因。结构检查独立于解码表，`multichannel_downmix=true` 仅表明码流声明了多声道下混。
 
