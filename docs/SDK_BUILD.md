@@ -41,6 +41,8 @@ python3 -B tools/build_sdk.py build --config core --with-dts-vq \
   --build build-sdk --install build-install
 ```
 
+ABI 1.19 的 `OOA_DTS_NATIVE_XCH` 对应 Core 表构建。`OOA_DTS_NATIVE_X96` 还需要 D.9 的 1,024 个抽头与 VQ 测量表。已固定摘要的旧版表仍可构建 Core 和 XCh。需要 48 → 96 kHz XLL 参考合成时，请用当前提取工具重新生成 D.9。
+
 VQ 构建通过 ABI 1.18 的 `OOA_DTS_NATIVE_VQ` 查询识别。仅使用 PDF 的构建仍可复制原生读取器，遇到依赖码本或 64 倍低频残差的帧时返回 `OOA_UNSUPPORTED`。生成的头文件由 CMake 核对摘要。再次使用同一表目录时以最后一次成功生成的 `provenance.json` 为准。
 
 ### macOS 完整配置

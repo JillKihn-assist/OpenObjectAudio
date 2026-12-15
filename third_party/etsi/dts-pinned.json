@@ -3,7 +3,8 @@
   "source_url": "https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf",
   "pdf_sha256": "29f9e50575e48bfe55222c5f004088af379bc9a6c65274ed975a81dca10647ba",
   "notice": "Copyright (c) ETSI 2019 and European Broadcasting Union 2019. All rights reserved.",
-  "header_sha256": "4ff7d309d201c2cd0b232ef1e41cc764a0bf50224e867640f418b35e8d1a0697",
+  "header_sha256": "324d706c7eeb32f38b802dfc4030ae7782c54b514a65851ee7ac131df552914e",
+  "legacy_header_sha256": "4ff7d309d201c2cd0b232ef1e41cc764a0bf50224e867640f418b35e8d1a0697",
   "vq": {
     "reference": "TS 102 114 Annex D.10.1 and D.10.2 plus fixed 64x LFE, measured from synthetic DTS Core PCM",
     "method": "tools/measure_dts_vq.py",

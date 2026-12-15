@@ -21,11 +21,9 @@ Sample rounded(Wide value, unsigned bits) noexcept {
     return static_cast<Sample>((value + (Wide{1} << (bits - 1))) >> bits);
 }
 
-// TS 102 114 C.3.6 and D.8. Fold the synthesis gain 128 sqrt(2) into
-// Q21 FIR taps. The normalized square root has 23 fractional bits.
-constexpr Block<512> fir(const std::array<double, 512>& coefficients) {
-    Block<512> taps{};
-    constexpr double gain = static_cast<float>(std::numbers::sqrt2) * (1 << 28);
+template<std::size_t N>
+constexpr Block<N> fir(const std::array<double, N>& coefficients, double gain) {
+    Block<N> taps{};
     for (std::size_t i = 0; i < taps.size(); ++i) {
         const double scaled = coefficients[i] * gain;
         taps[i] = static_cast<Sample>(scaled + (scaled < 0 ? -0.5 : 0.5));
@@ -33,9 +31,12 @@ constexpr Block<512> fir(const std::array<double, 512>& coefficients) {
     return taps;
 }
 
-constexpr auto nonperfect_fir = fir(tables::nonperfect);
+// TS 102 114 C.3.6 and D.8. Fold the synthesis gain 128 sqrt(2) into
+// Q21 FIR taps. The normalized square root has 23 fractional bits.
+constexpr double core_gain = static_cast<float>(std::numbers::sqrt2) * (1 << 28);
+constexpr auto nonperfect_fir = fir(tables::nonperfect, core_gain);
 constexpr auto perfect_fir = [] {
-    auto taps = fir(tables::perfect);
+    auto taps = fir(tables::perfect, core_gain);
     // Two antisymmetric pairs lose one Q21 unit at D.8's decimal precision.
     // Recovered by isolating each of the 32 bands with ABITS=2 impulses
     // at scale6 indices 43, 52, 56 and 60 against bit-exact Core PCM.
@@ -73,9 +74,15 @@ Matrix cosine_matrix(double offset) {
 
 const auto dct_iii = cosine_matrix(0);
 const auto dct_iv = cosine_matrix(0.5);
-const auto gain8 = gains<8>(0.5);
-const auto gain16 = gains<16>(0.5);
+template<std::size_t N> const auto reciprocal = gains<N>(0.5);
 const auto gain32 = gains<32>(0.125);
+
+#ifdef OOA_HAVE_DTS_X96
+// TS 102 114 §6.2 and D.9. The prototype already includes the alternating
+// 128-tap signs. Use a 512 gain in Q20 and a DCT-IV scaled by 1/(4 sqrt(2)).
+constexpr auto x96_fir = fir(tables::x96, 1 << 29);
+const auto gain64 = gains<64>(0.125 / std::numbers::sqrt2);
+#endif
 
 Block<8> transform(const Matrix& matrix, const Block<8>& input) noexcept {
     Block<8> output{};
@@ -88,75 +95,100 @@ Block<8> transform(const Matrix& matrix, const Block<8>& input) noexcept {
     return output;
 }
 
-// C.3.6 is a DCT-IV divided by four. Split adjacent band pairs into
-// 16-point DCT-IV and DCT-III inputs, then factor each into 8-point sums.
-Block<32> modulate(std::span<const Sample, 32> bands) noexcept {
+// A DCT-III separates even and odd bands. Sum adjacent odd inputs before
+// the smaller DCT-III, then undo the cosine factor when combining halves.
+template<std::size_t N>
+Block<N> type_iii(const Block<N>& input) noexcept {
+    if constexpr (N == 8) {
+        return transform(dct_iii, input);
+    } else {
+        Block<N / 2> even{}, odd{};
+        for (unsigned i = 0; i < N / 2; ++i) {
+            even[i] = input[2 * i];
+            odd[i] = clip(input[2 * i + 1] + (i ? input[2 * i - 1] : 0));
+        }
+        even = type_iii(even);
+        odd = type_iii(odd);
+        Block<N> result{};
+        for (unsigned i = 0; i < N / 2; ++i) {
+            const auto term = rounded(Wide{odd[i]} * reciprocal<N / 2>[i], 23);
+            result[i] = clip(even[i] + term);
+            result[N - 1 - i] = clip(even[i] - term);
+        }
+        return result;
+    }
+}
+
+// C.3.6 splits a DCT-IV into half-size DCT-IV and DCT-III transforms.
+// Keep the fixed-point rounding at each stage down to the 8-point kernels.
+template<std::size_t N>
+Block<N> type_iv(const Block<N>& input, const Block<N>& gain, int scale) noexcept {
+    Block<N / 2> a{}, b{};
+    for (unsigned i = 0; i < N / 2; ++i) {
+        a[i] = clip(input[2 * i] + input[2 * i + 1]);
+        b[i] = clip(input[2 * i] + (i ? input[2 * i - 1] : 0));
+    }
+    if constexpr (N == 16)
+        a = transform(dct_iv, a);
+    else
+        a = type_iv(a, reciprocal<N / 2>, 1);
+    b = type_iii(b);
+    Block<N> result{};
+    for (unsigned i = 0; i < N / 2; ++i) {
+        const auto j = N - 1 - i;
+        result[i] = clip(rounded(Wide{a[i] + b[i]} * gain[i], 23) * scale);
+        result[j] = clip(rounded(Wide{b[i] - a[i]} * gain[j], 23) * scale);
+    }
+    return result;
+}
+
+template<std::size_t N>
+Block<N> modulate(std::span<const Sample, N> bands, const Block<N>& gain) noexcept {
     Wide magnitude{};
     for (const auto band : bands) magnitude += std::abs(Wide{band});
     const bool rescale = magnitude > (1 << 22);
-    Block<32> x{};
-    for (unsigned i = 0; i < 32; ++i)
+    Block<N> x{};
+    for (unsigned i = 0; i < N; ++i)
         x[i] = rescale ? rounded(bands[i], 2) : bands[i];
-
-    Block<16> a{}, b{};
-    for (unsigned i = 0; i < 16; ++i) {
-        a[i] = x[2 * i] + x[2 * i + 1];
-        b[i] = x[2 * i] + (i ? x[2 * i - 1] : 0);
-    }
-    Block<8> u{}, v{}, even{}, odd{};
-    for (unsigned i = 0; i < 8; ++i) {
-        // Four positive full-scale inputs round up to 2^23 after rescaling.
-        u[i] = clip(a[2 * i] + a[2 * i + 1]);
-        v[i] = clip(a[2 * i] + (i ? a[2 * i - 1] : 0));
-        even[i] = b[2 * i];
-        odd[i] = clip(b[2 * i + 1] + (i ? b[2 * i - 1] : 0));
-    }
-    u = transform(dct_iv, u);
-    v = transform(dct_iii, v);
-    even = transform(dct_iii, even);
-    odd = transform(dct_iii, odd);
-    for (unsigned i = 0; i < 8; ++i) {
-        const auto j = 15 - i;
-        a[i] = clip(rounded(Wide{u[i] + v[i]} * gain16[i], 23));
-        a[j] = clip(rounded(Wide{v[i] - u[i]} * gain16[j], 23));
-        const auto term = rounded(Wide{odd[i]} * gain8[i], 23);
-        b[i] = clip(even[i] + term);
-        b[j] = clip(even[i] - term);
-    }
-    const int scale = rescale ? 4 : 1;
-    for (unsigned i = 0; i < 16; ++i) {
-        const auto j = 31 - i;
-        x[i] = clip(rounded(Wide{a[i] + b[i]} * gain32[i], 23) * scale);
-        x[j] = clip(rounded(Wide{b[i] - a[i]} * gain32[j], 23) * scale);
-    }
-    return x;
+    return type_iv(x, gain, rescale ? 4 : 1);
 }
 } // namespace
 
-void CoreSynthesis::synthesize(std::span<const Sample, 32> bands, bool perfect,
-                               std::span<Sample, 32> pcm) noexcept {
-    const auto& taps = perfect ? perfect_fir : nonperfect_fir;
-    const auto x = modulate(bands);
+template<std::size_t N>
+void CoreSynthesisHistory<N>::filter(const Block<N>& x, const Block<16 * N>& taps,
+                                     unsigned fractional_bits, std::span<Sample, N> pcm) noexcept {
     auto& phase = history_[cursor_];
-    for (unsigned i = 0; i < 16; ++i) {
-        const auto j = 31 - i;
+    for (unsigned i = 0; i < N / 2; ++i) {
+        const auto j = N - 1 - i;
         phase.difference[i] = clip(x[i] - x[j]);
         phase.sum[i] = clip(x[i] + x[j]);
         Wide left{}, right{}, next_left{}, next_right{};
-        for (unsigned k = 0; k < 512; k += 64) {
-            const auto& row = history_[(cursor_ + k / 32) % 16];
+        for (unsigned k = 0; k < taps.size(); k += 2 * N) {
+            const auto& row = history_[(cursor_ + k / N) % 16];
             left += Wide{row.difference[i]} * taps[k + i];
             right -= Wide{row.difference[i]} * taps[k + j];
-            next_left -= Wide{row.sum[i]} * taps[k + 32 + i];
-            next_right -= Wide{row.sum[i]} * taps[k + 32 + j];
+            next_left -= Wide{row.sum[i]} * taps[k + N + i];
+            next_right -= Wide{row.sum[i]} * taps[k + N + j];
         }
-        // Each half of the 64-sample contribution rounds independently.
-        pcm[i] = clip(pending_[i] + rounded(left, 21));
-        pcm[j] = clip(pending_[j] + rounded(right, 21));
-        pending_[i] = rounded(next_left, 21);
-        pending_[j] = rounded(next_right, 21);
+        // Each half of the polyphase contribution rounds independently.
+        pcm[i] = clip(pending_[i] + rounded(left, fractional_bits));
+        pcm[j] = clip(pending_[j] + rounded(right, fractional_bits));
+        pending_[i] = rounded(next_left, fractional_bits);
+        pending_[j] = rounded(next_right, fractional_bits);
     }
     cursor_ = (cursor_ + 15) % 16;
 }
+
+void CoreSynthesis::synthesize(std::span<const Sample, 32> bands, bool perfect,
+                               std::span<Sample, 32> pcm) noexcept {
+    history_.filter(modulate(bands, gain32), perfect ? perfect_fir : nonperfect_fir, 21, pcm);
+}
+
+#ifdef OOA_HAVE_DTS_X96
+void CoreSynthesis96::synthesize(std::span<const Sample, 64> bands,
+                                 std::span<Sample, 64> pcm) noexcept {
+    history_.filter(modulate(bands, gain64), x96_fir, 20, pcm);
+}
+#endif
 
 } // namespace ooa::dts

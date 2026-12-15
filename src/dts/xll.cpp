@@ -67,7 +67,8 @@ struct Segment {
     bool common{};
     std::array<Coding, 16> coding{};
 
-    void decode(Bytes data, const ChannelSet& set, unsigned start, unsigned count) {
+    void decode(Bytes data, ChannelSet& set, bool upper, unsigned start, unsigned count) {
+        const Band& band = upper ? set.upper : set;
         Fields fields{BitReader(data)};
         if (!start || !fields.read(1)) {
             common = fields.read(1) != 0;
@@ -84,8 +85,8 @@ struct Segment {
         }
         for (unsigned ch = 0; ch < set.channels; ++ch) {
             const auto& code = coding[common ? 0 : ch];
-            const auto warmup = start ? 0 : common ? set.max_order : set.predictors[ch].adaptive;
-            auto samples = set.pcm[set.order[ch]].subspan(start, count);
+            const auto warmup = start ? 0 : common ? band.max_order : band.predictors[ch].adaptive;
+            auto samples = band.pcm[band.order[ch]].subspan(start, count);
             for (auto& sample : samples.first(warmup))
                 sample = code.sample(fields, code.initial);
             samples = samples.subspan(warmup);
@@ -105,6 +106,14 @@ struct Segment {
             for (unsigned i = 0; i < samples.size(); ++i)
                 samples[i] = isolated[i] ? signed_code(fields.read(code.isolated))
                                          : code.sample(fields, code.residual);
+        }
+        // §8.5.2.4. The filter history is in original channel order,
+        // outside the entropy-coded residuals and pairwise decorrelation.
+        if (upper && !start) {
+            if (fields.read(5) != 31) throw std::string_view("invalid_dts_xll_history_width");
+            for (auto& row : std::span(set.history).first(set.channels))
+                for (auto& value : row)
+                    value = std::bit_cast<std::int32_t>(fields.read(32));
         }
         fields.finish("invalid_dts_xll_segment_padding");
     }
@@ -129,13 +138,13 @@ void reconstruct(const Predictor& predictor, std::span<std::int32_t> samples) {
 
 // §8.5.5. Use the coded order for pairs. Each plane is already stored
 // at its original channel index, including any unpaired final channel.
-void restore(const ChannelSet& set) {
-    for (unsigned ch = 0; ch < set.channels; ++ch) {
-        auto samples = set.pcm[set.order[ch]];
-        reconstruct(set.predictors[ch], samples);
+void restore(const Band& band, unsigned channels) {
+    for (unsigned ch = 0; ch < channels; ++ch) {
+        auto samples = band.pcm[band.order[ch]];
+        reconstruct(band.predictors[ch], samples);
         if (ch % 2) {
-            const auto base = set.pcm[set.order[ch - 1]];
-            const auto gain = set.pair_gain[ch / 2];
+            const auto base = band.pcm[band.order[ch - 1]];
+            const auto gain = band.pair_gain[ch / 2];
             for (unsigned i = 0; i < base.size(); ++i)
                 samples[i] = checked(samples[i] + ((std::int64_t{gain} * base[i] + 4) >> 3));
         }
@@ -144,18 +153,70 @@ void restore(const ChannelSet& set) {
 
 // §§8.5.2.5, 8.6.1. Prediction and pairwise decorrelation use only
 // high words. Low codes are unsigned and packed in original order.
-void assemble(Bytes low, const ChannelSet& set, unsigned start, unsigned count) {
+void assemble(Bytes low, const Band& band, unsigned channels, unsigned start, unsigned count) {
     Fields fields{BitReader(low)};
-    for (unsigned ch = 0; ch < set.channels; ++ch) {
-        const auto [width, discarded, shift] = set.split[ch];
+    for (unsigned ch = 0; ch < channels; ++ch) {
+        const auto [width, discarded, shift] = band.split[ch];
         if (!shift) continue;
-        auto samples = set.pcm[ch].subspan(start, count);
+        auto samples = band.pcm[ch].subspan(start, count);
         for (auto& sample : samples) {
             const auto high = std::int64_t{sample} * (std::int64_t{1} << shift);
             sample = checked(high + (std::int64_t{fields.read(width)} << discarded));
         }
     }
     fields.finish("invalid_dts_xll_lsb_padding");
+}
+
+// Table 8-4. Predictors, decorrelation and channel permutation are
+// independent for each band. The high band signals its own precision.
+void read_band(Fields& fields, const DtsXllFrame& frame, ChannelSet& set, bool upper, bool embedded) {
+    Band& band = upper ? set.upper : set;
+    const bool reorder = fields.read(1);
+    const auto order_bits = static_cast<unsigned>(std::bit_width(set.channels - 1));
+    unsigned seen{};
+    for (unsigned ch = 0; ch < set.channels; ++ch) {
+        const auto original = reorder ? fields.read(order_bits) : ch;
+        if (original >= set.channels || (seen & (1U << original)))
+            throw std::string_view("invalid_dts_xll_order");
+        seen |= 1U << original;
+        band.order[ch] = original;
+    }
+    if (reorder)
+        for (auto& gain : std::span(band.pair_gain).first(set.channels / 2))
+            if (fields.read(1)) gain = signed_code(fields.read(7));
+    auto predictors = std::span(band.predictors).first(set.channels);
+    for (auto& p : predictors) {
+        p.adaptive = fields.read(4);
+        band.max_order = std::max(band.max_order, p.adaptive);
+    }
+    if (band.max_order > frame.samples_per_segment)
+        throw std::string_view("invalid_dts_xll_predictor");
+    for (auto& p : predictors)
+        if (!p.adaptive) p.fixed = fields.read(2);
+    for (auto& p : predictors) read_coefficients(fields, p);
+
+    if (upper && embedded) set.upper_downmix = fields.read(1);
+    const bool split = upper ? fields.read(1) != 0 : frame.scalable_lsb;
+    if (split && !frame.scalable_lsb) throw std::string_view("invalid_dts_xll_upper_split");
+    auto channels = std::span(band.split).first(set.channels);
+    if (split) {
+        band.lsb_bytes = fields.read(frame.segment_size_bits);
+        unsigned total_width{};
+        for (auto& part : channels) {
+            part.width = fields.read(4);
+            total_width += part.width;
+        }
+        if (band.lsb_bytes != (total_width * frame.samples_per_segment + 7) / 8)
+            throw std::string_view("invalid_dts_xll_lsb_size");
+    }
+    const bool adjusted = upper ? fields.read(1) != 0 : frame.scalable_lsb;
+    for (auto& part : channels) {
+        if (adjusted) part.discarded = fields.read(4);
+        // §8.6.1: a dithered residual includes one extra bit.
+        part.shift = part.width + part.discarded - (part.width && part.discarded);
+        if (part.shift >= set.bits || (split && frame.fixed_lsb_width && part.shift != frame.fixed_lsb_width))
+            throw std::string_view("invalid_dts_xll_lsb_width");
+    }
 }
 
 Bytes verify(Bytes part, std::string_view error) {
@@ -176,7 +237,7 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, unsigned
     Mapping result{primary != 0, hierarchy != 0, 0, {}};
     if (coefficients) {
         const unsigned count = primary ? channels * outputs[type] : (channels + 1) * preceding;
-        if (!primary && embedded) result.embedded = Fields{bits};
+        if (embedded) result.embedded = Fields{bits};
         // C.9 reserves magnitudes above 241. Each supplementary row
         // starts with a scale in the narrower range from -40 dB to 0 dB.
         for (unsigned i = 0; i < count; ++i) {
@@ -214,112 +275,94 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
     // Table 8-5. A set must match the clock directly. Interpolation,
     // replacement sets and explicit mapping matrices are outside this profile.
     if ((set.storage_bits != 16 && set.storage_bits != 24) || set.bits < 16 || set.bits > set.storage_bits ||
-        rates[frequency] != sample_rate || sample_rate > 96000 || fields.read(4))
+        rates[frequency] != sample_rate || sample_rate > (carrier == Carrier::bed ? 192000U : 96000U) ||
+        fields.read(4))
         throw std::string_view("unsupported_dts_xll_set");
+    bool embedded{};
     if (carrier == Carrier::bed) {
         const auto mapping = read_mapping(fields.bits, set.channels, preceding, frame.mask_bits);
         if (!mapping || !mapping->hierarchical)
             throw std::string_view("unsupported_dts_xll_bed_mapping");
         set.primary = mapping->primary;
         set.speaker_mask = mapping->speakers;
-        set.downmix = mapping->embedded;
+        if (!set.primary) set.downmix = mapping->embedded;
+        embedded = mapping->embedded.has_value();
     } else if (fields.read(carrier == Carrier::hd_objects ? 2 : 1)) {
         throw std::string_view("unsupported_dts_xll_set");
     }
-    set.allocation_bits = set.storage_bits == 16 && frame.channel_sets == 1 ? 4 : 5;
-    const bool reorder = fields.read(1);
-    const auto order_bits = static_cast<unsigned>(std::bit_width(set.channels - 1));
-    unsigned seen{};
-    for (unsigned ch = 0; ch < set.channels; ++ch) {
-        const auto original = reorder ? fields.read(order_bits) : ch;
-        if (original >= set.channels || (seen & (1U << original)))
-            throw std::string_view("invalid_dts_xll_order");
-        seen |= 1U << original;
-        set.order[ch] = original;
-    }
-    if (reorder)
-        for (auto& gain : std::span(set.pair_gain).first(set.channels / 2))
-            if (fields.read(1)) gain = signed_code(fields.read(7));
-    auto predictors = std::span(set.predictors).first(set.channels);
-    for (auto& p : predictors) {
-        p.adaptive = fields.read(4);
-        set.max_order = std::max(set.max_order, p.adaptive);
-    }
-    if (set.max_order > frame.samples_per_segment)
-        throw std::string_view("invalid_dts_xll_predictor");
-    for (auto& p : predictors)
-        if (!p.adaptive) p.fixed = fields.read(2);
-    for (auto& p : predictors) read_coefficients(fields, p);
-    if (frame.scalable_lsb) {
-        set.lsb_bytes = fields.read(frame.segment_size_bits);
-        auto channels = std::span(set.split).first(set.channels);
-        unsigned total_width{};
-        for (auto& part : channels) {
-            part.width = fields.read(4);
-            total_width += part.width;
-        }
-        if (set.lsb_bytes != (total_width * frame.samples_per_segment + 7) / 8)
-            throw std::string_view("invalid_dts_xll_lsb_size");
-        for (auto& part : channels) {
-            part.discarded = fields.read(4);
-            // §8.6.1: a dithered residual includes one extra bit.
-            part.shift = part.width + part.discarded - (part.width && part.discarded);
-            if (part.shift >= set.bits || (frame.fixed_lsb_width && part.shift != frame.fixed_lsb_width))
-                throw std::string_view("invalid_dts_xll_lsb_width");
-        }
-    }
+    set.bands = read_band_count(fields.bits, sample_rate);
+    if (!set.bands) throw std::string_view("truncated_dts_xll_data");
+    if (set.bands > 2) throw std::string_view("unsupported_dts_xll_bands");
+    // Interband reconstruction and embedded downmix both need the
+    // wider allocation field for a 16-bit source.
+    set.allocation_bits = set.storage_bits == 16 && frame.channel_sets == 1 && set.bands == 1 ? 4 : 5;
+    read_band(fields, frame, set, false, embedded);
+    if (set.bands == 2) read_band(fields, frame, set, true, embedded);
     // Table 8-4 permits arbitrary reserved bits before the CRC. The
     // HD extensions use only zero alignment before the checksum.
     if (carrier == Carrier::height || carrier == Carrier::hd_objects) fields.finish("invalid_dts_xll_set_padding");
     return set;
 }
 
-// §8.4.2 Figure 8-4. Each entry describes a set within the current
-// segment. Each set keeps its own entropy parameters across segments.
-Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<const ChannelSet> sets,
+// §8.4.2 Figure 8-4. NAVI lists all segments of the low band before
+// the upper band. Each segment contains the channel sets in wire order.
+Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<ChannelSet> sets,
                       Carrier carrier) {
-    const auto size = (frame.segment_size_bits * frame.segments * sets.size() + 7) / 8 + 2;
+    const auto bands = sets.front().bands;
+    const auto size = (frame.segment_size_bits * frame.segments * sets.size() * bands + 7) / 8 + 2;
     if (size > data.size()) throw std::string_view("short_dts_xll_navi");
     const auto navi = carrier != Carrier::uhd ? data.first(size) : data.last(size);
     if (!valid_crc(navi)) throw std::string_view("dts_xll_navi_crc");
-    const auto payload = carrier != Carrier::uhd ? data.subspan(size) : data.first(data.size() - size);
-    // Replay the small NAVI after reconstructing the high words. This keeps
-    // both passes bounded to the same segment without buffering low parts.
-    const auto visit = [&](auto consume) {
-        Fields index{BitReader(navi.first(size - 2))};
-        auto remaining = payload;
-        for (unsigned i = 0; i < frame.segments; ++i) {
-            for (unsigned j = 0; j < sets.size(); ++j) {
-                const auto code = index.read(frame.segment_size_bits);
-                if (code >= remaining.size()) throw std::string_view("invalid_dts_xll_segment_size");
-                const auto bytes = static_cast<std::size_t>(code) + 1;
-                const auto segment = remaining.first(bytes);
-                // Table 8-2. NAVI includes the CRCs, nLSBFsize excludes them.
-                const auto low = sets[j].lsb_bytes;
-                const auto tail = low + (low && frame.band_crc >= 2 ? 2u : 0u);
-                if (tail >= bytes) throw std::string_view("invalid_dts_xll_lsb_size");
-                consume(i * frame.samples_per_segment, j, segment.first(bytes - tail), segment.last(tail));
-                remaining = remaining.subspan(bytes);
+    auto payload = carrier != Carrier::uhd ? data.subspan(size) : data.first(data.size() - size);
+    Fields index{BitReader(navi.first(size - 2))};
+    for (unsigned b = 0; b < bands; ++b) {
+        const bool upper = b != 0;
+        // Replay this band's part of NAVI after inverse prediction. No
+        // per-segment allocation is needed to hold the low words.
+        auto visit = [&](Fields& nav, Bytes& remaining, auto consume) {
+            for (unsigned i = 0; i < frame.segments; ++i) {
+                for (unsigned j = 0; j < sets.size(); ++j) {
+                    const auto code = nav.read(frame.segment_size_bits);
+                    if (code >= remaining.size()) throw std::string_view("invalid_dts_xll_segment_size");
+                    const auto bytes = static_cast<std::size_t>(code) + 1;
+                    auto segment = remaining.first(bytes);
+                    remaining = remaining.subspan(bytes);
+                    consume(i * frame.samples_per_segment, j, segment);
+                }
             }
-        }
-        index.finish("invalid_dts_xll_navi_padding");
-        return remaining;
-    };
-    std::array<Segment, max_sets> state{};
-    const auto remaining = visit([&](unsigned start, unsigned j, Bytes high, Bytes) {
-        if (frame.band_crc) high = verify(high, "dts_xll_msb_crc");
-        state[j].decode(high, sets[j], start, frame.samples_per_segment);
-    });
-    for (const auto& set : sets) restore(set);
-    if (frame.scalable_lsb) {
-        visit([&](unsigned start, unsigned j, Bytes, Bytes low) {
-            if (!low.empty() && frame.band_crc >= 2) low = verify(low, "dts_xll_lsb_crc");
-            assemble(low, sets[j], start, frame.samples_per_segment);
+        };
+        auto low_index = index;
+        auto low_payload = payload;
+        std::array<Segment, max_sets> state{};
+        const bool band_crc = upper && frame.band_crc == 3;
+        const bool low_crc = !upper && frame.band_crc >= 2;
+        auto select = [&](unsigned j) -> const Band& { return upper ? sets[j].upper : sets[j]; };
+        auto tail = [&](unsigned j) {
+            const auto low = select(j).lsb_bytes;
+            return low + (low && low_crc ? 2u : 0u);
+        };
+        visit(index, payload, [&](unsigned start, unsigned j, Bytes data) {
+            // Table 8-2. Only band 0 has separate MSB and LSB checksums.
+            if (band_crc) data = verify(data, "dts_xll_band_crc");
+            if (tail(j) >= data.size()) throw std::string_view("invalid_dts_xll_lsb_size");
+            auto high = data.first(data.size() - tail(j));
+            if (!upper && frame.band_crc) high = verify(high, "dts_xll_msb_crc");
+            state[j].decode(high, sets[j], upper, start, frame.samples_per_segment);
         });
+        for (unsigned j = 0; j < sets.size(); ++j) restore(select(j), sets[j].channels);
+        if (frame.scalable_lsb || upper) {
+            visit(low_index, low_payload, [&](unsigned start, unsigned j, Bytes data) {
+                if (band_crc) data = data.first(data.size() - 2);
+                auto low = data.last(tail(j));
+                if (!low.empty() && low_crc) low = verify(low, "dts_xll_lsb_crc");
+                assemble(low, select(j), sets[j].channels, start, frame.samples_per_segment);
+            });
+        }
     }
+    index.finish("invalid_dts_xll_navi_padding");
     // A folded bed can exceed its nominal precision before both the Core
     // reference and higher channel sets have been restored.
-    if (carrier == Carrier::bed) return remaining;
+    if (carrier == Carrier::bed) return payload;
     for (const auto& set : sets) {
         const auto limit = 1 << (set.bits - 1);
         for (unsigned ch = 0; ch < set.channels; ++ch) {
@@ -327,7 +370,7 @@ Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<const Chan
                 if (sample < -limit || sample >= limit) throw std::string_view("dts_xll_pcm_range");
         }
     }
-    return remaining;
+    return payload;
 }
 
 } // namespace ooa::dts::xll

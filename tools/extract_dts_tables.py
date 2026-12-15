@@ -18,12 +18,16 @@ STANDARD, SOURCE = PIN["standard"], PIN["source_url"]
 PDF_SHA256, NOTICE = PIN["pdf_sha256"], PIN["notice"]
 
 
-def indexed_rows(text, clause, width, size):
+def indexed_rows(text, clause, width, size, first=0):
     """Unpack side-by-side groups by printed index, skipping repeated page headings."""
     start = re.search(rf"^{re.escape(clause)}[ \t]+[^\n]*$", text, re.M)
     if not start:
         raise ValueError(f"missing {clause}")
     body = re.split(r"^D\.\d", text[start.end():], maxsplit=1, flags=re.M)[0]
+    indices = range(first, first + size)
+    if indices[-1] >= 1000:
+        # ETSI groups thousands with a space in printed coefficient numbers.
+        body = re.sub(r"(?<!\S)(\d) (\d{3})(?!\S)", r"\1\2", body)
     rows = {}
     for line in body.splitlines():
         fields = line.split()
@@ -33,12 +37,13 @@ def indexed_rows(text, clause, width, size):
             raise ValueError(f"{clause}: incomplete row {line}")
         for offset in range(0, len(fields), width):
             index = int(fields[offset])
-            if index in rows:
-                raise ValueError(f"{clause}: duplicate index {index}")
-            rows[index] = fields[offset + 1:offset + width]
-    if sorted(rows) != list(range(size)):
-        raise ValueError(f"{clause}: expected indices 0 through {size - 1}")
-    return [rows[i] for i in range(size)]
+            values = fields[offset + 1:offset + width]
+            # D.9 repeats coefficient 160 verbatim on page 269.
+            if rows.setdefault(index, values) != values:
+                raise ValueError(f"{clause}: conflicting entries at index {index}")
+    if sorted(rows) != list(indices):
+        raise ValueError(f"{clause}: expected indices {first} through {indices[-1]}")
+    return [rows[i] for i in indices]
 
 
 def tables(text):
@@ -66,6 +71,7 @@ def tables(text):
     fir = indexed_rows(text, "D.8", 5, 512)
     for column, name in enumerate(("perfect", "nonperfect", "lfe64", "lfe128")):
         yield name, "double", [row[column] for row in fir]
+    yield "x96", "double", [row[0] for row in indexed_rows(text, "D.9", 2, 1024, first=1)]
 
 
 def vq_header(path):
@@ -108,7 +114,7 @@ def extract(pdf, output, vq=None):
     header += [dts_huffman.emit(text), "} // namespace ooa::dts::tables", ""]
     result = "\n".join(header).encode("ascii")
     provenance = {
-        "standard": STANDARD, "reference": "Annex D.1, D.2.1, D.3, D.5 and D.8",
+        "standard": STANDARD, "reference": "Annex D.1, D.2.1, D.3, D.5, D.8 and D.9",
         "source_url": SOURCE, "pdf_sha256": PDF_SHA256, "notice": NOTICE,
         "huffman_corrections": dts_huffman.CORRECTIONS,
         "jointQ17": "Reconstruction: round(2^17 * round(15625 * 10^((index-64)/40)) / 15625), ties to even. "

@@ -85,6 +85,47 @@ void precision() {
     }
 }
 
+// The same duration holds 512 Core samples and two 512-sample XLL segments.
+// Only the second AU needs a doubled Core reference for its left channel.
+void double_rate_bed() {
+    struct Clock { unsigned hz, core_code, xll_code, reference_clock; };
+    constexpr Clock clocks[]{{32000, 3, 3, 0}, {44100, 8, 7, 1}, {48000, 13, 13, 2}};
+    const std::vector<SpeakerRole> stereo{front_left, front_right};
+    for (const auto [hz, core_code, xll_code, reference_clock] : clocks) {
+        const auto make_au = [&](bool residual) {
+            Bytes body;
+            append_sets(body, {{2, 0, 6, residual}}, 24, false, {}, sample, xll_code, 512);
+            const auto xll = xll_frame(body, 1, false, 9);
+            const auto hd = wrap_xll(xll, 2, 24, true, true, 512, true, 0, xll_code, reference_clock);
+            auto au = core(192, false, 16, core_code);
+            au.insert(au.end(), hd.begin(), hd.end());
+            return au;
+        };
+        CoreDecoder reader{CoreDecoder::Output::xll};
+        const auto bed = reader.decode(make_au(false));
+        CHECK(bed && bed.profile == DtsPcmProfile::hd_ma && !bed.compatibility_fallback);
+        CHECK(bed.sample_rate == 2 * hz && bed.frames == 1024 && bed.channels == 2);
+        CHECK(bed.speakers == stereo && bed.pcm.size() == 2048);
+        for (unsigned i = 0; i < bed.frames; ++i)
+            for (unsigned ch = 0; ch < 2; ++ch)
+                CHECK(bed.pcm[2 * i + ch] * 0x1p23 == sample(ch, i));
+
+        const auto next = reader.decode(make_au(true));
+#ifdef OOA_HAVE_DTS_X96
+        if (hz == 48000) {
+            // DCA reference in signed 24-bit units after the independent AU.
+            CHECK(next && next.sample_rate == 96000 && next.frames == 1024 && next.pcm.size() == 2048);
+            CHECK(next.pcm[0] * 0x1p23 == 772737 && next.pcm[2 * 511] * 0x1p23 == 808429);
+            CHECK(next.pcm[2 * 512] * 0x1p23 == 773249 && next.pcm[2 * 1023] * 0x1p23 == 807917);
+            for (unsigned i = 0; i < next.frames; ++i)
+                CHECK(next.pcm[2 * i + 1] == bed.pcm[2 * i + 1]);
+            continue;
+        }
+#endif
+        CHECK(!next && next.failure == DtsDecodeFailure::unsupported && next.pcm.empty());
+    }
+}
+
 void channel_sets() {
     const auto prefix = core(192, true, 9);
     const auto base = CoreDecoder{CoreDecoder::Output::core}.decode(prefix);
@@ -206,6 +247,7 @@ void wide_residual(bool overflow) {
 
 int main() {
     precision();
+    double_rate_bed();
     channel_sets();
     history();
     wide_residual(false);

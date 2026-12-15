@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// ABI 1.17 and 1.18: native DTS presentation, prediction and worker snapshots.
+// Native DTS presentations, prediction and worker snapshots.
 #include <ooa/ooa.h>
 
 #include <stdio.h>
@@ -13,6 +13,10 @@ _Static_assert(OOA_ABI_MINOR >= 17 && OOA_DTS_NATIVE_CORE == 64u && OOA_DTS_NATI
                OOA_DTS_NATIVE_XLL_CORE_V1 == 6 && OOA_DTS_NATIVE_HD_OBJECTS_V1 == 7 &&
                OOA_DTS_NATIVE_FIXED_HEIGHTS_V1 == 8, "ABI 1.17 DTS values");
 _Static_assert(OOA_ABI_MINOR >= 18 && OOA_DTS_NATIVE_VQ == 128u, "ABI 1.18 DTS query");
+#if OOA_ABI_MINOR >= 19
+_Static_assert(OOA_DTS_NATIVE_X96 == 256u && OOA_DTS_NATIVE_96_24_V1 == 9, "ABI 1.19 DTS 96/24");
+_Static_assert(OOA_DTS_NATIVE_XCH == 512u && OOA_DTS_NATIVE_ES_V1 == 10, "ABI 1.19 DTS-ES");
+#endif
 
 enum { samples = 512, q23 = 8388608 };
 static const uint64_t epoch = UINT64_C(0x100000013), origin = UINT64_C(0x200000025);
@@ -75,24 +79,31 @@ static ooa_frame* next(ooa_dts_reader* stream, uint32_t* offset, uint32_t chunk)
     return frame;
 }
 
-static ooa_signal_view signal_at(const ooa_frame* frame, unsigned ch) {
+static ooa_signal_view plane(const ooa_frame* frame, unsigned ch, unsigned frames) {
     ooa_signal_view signal = INIT(ooa_signal_view);
     CHECK(api.frame_signal(frame, ch, &signal) == OOA_OK && signal.samples);
-    CHECK(signal.sample_count == samples && signal.sample_stride == 1);
+    CHECK(signal.sample_count == frames && signal.sample_stride == 1);
     return signal;
+}
+
+static ooa_signal_view signal_at(const ooa_frame* frame, unsigned ch) {
+    return plane(frame, ch, samples);
 }
 
 static ooa_dts_info verify(const ooa_frame* frame, uint64_t generation, uint32_t index, uint32_t offset,
                            uint32_t profile, unsigned channels, unsigned points) {
+    const uint32_t mono[] = {OOA_CENTRE};
     const uint32_t surround[] = {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
-                                 OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT};
+                                 OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT, OOA_BACK_CENTRE};
     const uint32_t wide[] = {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE, OOA_SIDE_LEFT, OOA_SIDE_RIGHT,
                              OOA_REAR_LEFT, OOA_REAR_RIGHT, OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT,
                              OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT};
-    const uint32_t* roles = channels == 6 ? surround : wide;
+    const uint32_t* roles = channels == 1 ? mono : (channels == 6 || channels == 7) ? surround : wide;
+    const unsigned factor = profile == OOA_DTS_96_24 ? 2 : 1;
     ooa_frame_info info = INIT(ooa_frame_info);
-    CHECK(api.frame_info(frame, &info) == OOA_OK && info.sample_rate == 48000 && info.sample_count == samples);
-    CHECK(info.epoch == generation && info.start_sample == ((int64_t)index - 1) * samples);
+    CHECK(api.frame_info(frame, &info) == OOA_OK);
+    CHECK(info.sample_rate == 48000 * factor && info.sample_count == samples * factor);
+    CHECK(info.epoch == generation && info.start_sample == (int64_t)index * info.sample_count - samples);
     CHECK(info.source_known && info.source_byte_offset == origin + offset && info.access_unit == index && info.sequence == index);
     CHECK(info.base_decoded && info.scene_bound && info.profile == OOA_SCENE_PROFILE);
     CHECK(info.intent == (points ? OOA_COMPLETE_SCENE : OOA_BASE_AUDIO));
@@ -114,7 +125,7 @@ static ooa_dts_info verify(const ooa_frame* frame, uint64_t generation, uint32_t
     CHECK(bed.speakers.stride >= sizeof(ooa_speaker));
     for (unsigned c = 0; c < channels; ++c) {
         const ooa_speaker* speaker = (const void*)((const uint8_t*)bed.speakers.data + c * bed.speakers.stride);
-        CHECK(speaker->role == roles[c] && bed.signal_ids[c] == signal_at(frame, c).signal_id);
+        CHECK(speaker->role == roles[c] && bed.signal_ids[c] == plane(frame, c, info.sample_count).signal_id);
     }
     return details;
 }
@@ -324,6 +335,48 @@ static void reject_packet(ooa_dts_reader* reader, uint32_t bytes, uint32_t stage
     CHECK(api.dts_reset(reader, epoch, -samples, origin) == OOA_OK);
 }
 
+#if OOA_ABI_MINOR >= 19
+static void core_extension(const char* dir, uint32_t presentation) {
+    // FFmpeg 9.1 -flags +bitexact, signed Q23 at the start, middle and
+    // end of each AU. X96 exercises the mono centre, XCh the back centre.
+    const int high[3][3] = {{-3, 388409, -145}, {-2, 20773, -11}, {-201, 890168, -240}};
+    const int back[3][3] = {{-11, 1444049, -703782}, {-776561, 777113, -139283}, {-121302, 116693, -91316}};
+    const int x96 = presentation == OOA_DTS_NATIVE_96_24_V1;
+    const int (*expected)[3] = x96 ? high : back;
+    const unsigned channels = x96 ? 1 : 7, frames = x96 ? 2 * samples : samples;
+    const uint32_t profile = x96 ? OOA_DTS_96_24 : OOA_DTS_ES;
+    ooa_dts_reader* reader = create(presentation, OOA_ACCESS_UNIT);
+    load(dir, "core-varying.dts");
+    reject_packet(reader, size / 3, OOA_STAGE_BASE);
+    load(dir, x96 ? "x96.dts" : "xch.dts");
+    ooa_dts_reader* stream = create(presentation, OOA_BYTE_STREAM);
+    uint32_t received = 0, offset = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        ooa_frame* reference = next(stream, &received, 37);
+        const uint32_t bytes = verify(reference, epoch, i, offset, profile, channels, 0).access_unit_bytes;
+        ooa_frame* frame = packet(reader, offset, bytes);
+        CHECK(verify(frame, epoch + (i != 0), i, offset, profile, channels, 0).access_unit_bytes == bytes);
+        for (unsigned c = 0; c < channels; ++c)
+            CHECK(!memcmp(plane(reference, c, frames).samples, plane(frame, c, frames).samples, frames * sizeof(float)));
+        const float* pcm = plane(frame, channels - 1, frames).samples;
+        CHECK(pcm[0] * q23 == expected[i][0] && pcm[frames / 2] * q23 == expected[i][1]);
+        CHECK(pcm[frames - 1] * q23 == expected[i][2]);
+        offset += bytes;
+        api.frame_release(reference);
+        api.frame_release(frame);
+        if (!i) {
+            ooa_dts_reader* copy = snapshot(reader, epoch + 1);
+            api.dts_destroy(reader);
+            reader = copy;
+        }
+    }
+    ooa_frame* end = NULL;
+    CHECK(offset == size && received == size && api.dts_finish(stream, &end) == OOA_END && !end);
+    api.dts_destroy(stream);
+    api.dts_destroy(reader);
+}
+#endif
+
 struct hd_case {
     const char* file;
     unsigned channels, points, fold, position_mask, units;
@@ -424,9 +477,33 @@ static void hd(const char* dir, const struct hd_case* test, int dca) {
 }
 
 int main(int argc, char** argv) {
-    CHECK(argc == 1 || argc == 2 || (argc == 3 && !strcmp(argv[2], "--vq")));
+    const uint32_t high_rate = argc == 3 && !strcmp(argv[2], "--x96");
+    CHECK(argc == 1 || argc == 2 || high_rate || (argc == 3 && !strcmp(argv[2], "--vq")));
     CHECK(ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     const uint32_t enabled = argc >= 2, vq = argc == 3;
+#if OOA_ABI_MINOR >= 19
+    if (api.abi_minor < 19) {
+        capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_X96, OOA_UNSUPPORTED);
+        capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_XCH, OOA_UNSUPPORTED);
+        CHECK(!high_rate);
+    } else {
+        CHECK(capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_X96, OOA_OK) == high_rate);
+        CHECK(capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_XCH, OOA_OK) == enabled);
+        capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_XCH | OOA_DTS_NATIVE_CORE, OOA_UNSUPPORTED);
+        capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_XCH | OOA_DTS_NATIVE_X96, OOA_UNSUPPORTED);
+        capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_X96 | OOA_DTS_NATIVE_VQ, OOA_UNSUPPORTED);
+        capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_X96 | OOA_SCENE_CLONEABLE, OOA_UNSUPPORTED);
+        capability(OOA_CAP_DTS_FIXED_HEIGHTS, OOA_DTS_NATIVE_X96, OOA_UNSUPPORTED);
+        reject_config(OOA_DTS_NATIVE_96_24_V1, OOA_DTS_NATIVE_X96, 0, OOA_UNSUPPORTED);
+        reject_config(OOA_DTS_NATIVE_ES_V1, OOA_DTS_NATIVE_XCH, 0, OOA_UNSUPPORTED);
+        if (high_rate) reject_config(OOA_DTS_NATIVE_96_24_V1, 0, 1, OOA_INVALID_ARGUMENT);
+        else reject_config(OOA_DTS_NATIVE_96_24_V1, 0, 0, OOA_UNSUPPORTED);
+        if (enabled) reject_config(OOA_DTS_NATIVE_ES_V1, 0, 1, OOA_INVALID_ARGUMENT);
+        else reject_config(OOA_DTS_NATIVE_ES_V1, 0, 0, OOA_UNSUPPORTED);
+    }
+#else
+    CHECK(!high_rate);
+#endif
     const uint32_t clone = OOA_DTS_NATIVE_CORE | OOA_SCENE_CLONEABLE;
     if (api.abi_minor < 18) {
         capability(OOA_CAP_DTS_DECODE, clone, OOA_UNSUPPORTED);
@@ -468,6 +545,10 @@ int main(int argc, char** argv) {
         else reject_config(p, 0, 0, OOA_UNSUPPORTED);
     }
     if (!enabled) return 0;
+#if OOA_ABI_MINOR >= 19
+    if (high_rate) core_extension(argv[1], OOA_DTS_NATIVE_96_24_V1);
+    if (api.abi_minor >= 19) core_extension(argv[1], OOA_DTS_NATIVE_ES_V1);
+#endif
     core(argv[1], 0);
     if (vq) {
         core(argv[1], 1);

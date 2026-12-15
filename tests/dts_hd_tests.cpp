@@ -121,8 +121,8 @@ void higher_rate() {
     single[44] = 0xf8; single[47] = 0x55; single[48] = 0x16;
     reject(single); // 32768 samples per segment exceeds the high-rate limit too.
 
-    // The two-band channel set has four NAVI entries. Only the common and set
-    // headers are inspected at this rate, even with a marker in the band data.
+    // A two-band set needs four NAVI entries. The two-entry CRC below
+    // must not validate the shorter table or expose a marker in band data.
     auto data = lossless();
     data[16] = 0x80; data[30] = 0x4f; data[31] = 0x3d;
     data.resize(36);
@@ -131,9 +131,7 @@ void higher_rate() {
         0x03, 0x47, 0x7b, 0xf8, 0x2d, 0xa0, 0, 0, 0, 0, 0, 0, 0x1d, 0x9e,
         0x00, 0x01, 0x0d, 0x2e, 0x00, 0x02, 0x00, 0x08, 0x50
     });
-    const auto a = parse(data).assets[0];
-    CHECK(a.sample_rate == 192000 && a.xll.samples_per_segment == 512);
-    CHECK(a.xll.byte_count == 36 && !a.xll.navi_bytes && !a.xll.aligned_tail_word);
+    reject(data);
 }
 
 void invalid_sizes_and_protection() {

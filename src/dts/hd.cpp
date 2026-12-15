@@ -76,7 +76,7 @@ struct XllSpeakerMap {
     unsigned mask{}, preceding{};
     bool complete{true};
 
-    void add(BitReader bits, unsigned channels, unsigned width) {
+    void add(BitReader& bits, unsigned channels, unsigned width) {
         if (!complete) return;
         const auto mapping = dts::xll::read_mapping(bits, channels, preceding, width);
         complete = mapping && !(mask & mapping->speakers);
@@ -98,7 +98,8 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
     data = data.first(static_cast<std::size_t>(xll.byte_count));
     auto offset = component.header_bytes;
     XllSpeakerMap mapping;
-    bool single_band = true;
+    unsigned band_sets{};
+    bool known = true;
     for (unsigned i = 0; i < xll.channel_sets; ++i) {
         auto set = data.subspan(offset);
         Fields prefix{BitReader(set)};
@@ -115,16 +116,32 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
         // §8.3.1 defines the encoded count per band of the first channel set.
         if (i == 0 && rate <= 48000 && xll.samples_per_segment > 256)
             throw Failure{"xll_segment_samples"};
-        if (rate > 96000) single_band = false;
-        fields.skip(2 + 2);
+        fields.skip(2); // Sampling-frequency modifier.
+        if (fields.read(2)) fields.skip(1); // Active replacement set.
         mapping.add(fields.bits, channels, xll.mask_bits);
+        // For higher rates the extra-band flag follows the speaker map.
+        // The ExSS asset's maximum rate is not the coded band count.
+        if (rate > 96000 && !mapping.complete) known = false;
+        if (known) {
+            const auto count = dts::xll::read_band_count(fields.bits, rate);
+            if (!count) throw Failure{"short_dts_xll_band_header"};
+            band_sets += count;
+            if (i == 0) {
+                xll.bands = count;
+                xll.band_rate = rate / count;
+            } else if (xll.bands != count || xll.band_rate != rate / count) {
+                xll.bands = xll.band_rate = 0;
+            }
+        }
         offset += size;
     }
     if (mapping.complete) xll.direct_speaker_mask = mapping.mask;
-    // Higher rates require band flags after the mapping/downmix matrices.
-    if (!single_band) return;
+    if (!known) {
+        xll.bands = xll.band_rate = 0;
+        return;
+    }
 
-    const auto entries = xll.segments * xll.channel_sets;
+    const auto entries = xll.segments * band_sets;
     const auto bits = entries * xll.segment_size_bits;
     const auto size = (bits + 7) / 8 + 2;
     if (size > data.size() - offset) throw Failure{"xll_navi_size"};

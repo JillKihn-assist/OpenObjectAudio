@@ -21,9 +21,36 @@ void sum_difference(std::span<CorePlane> planes, std::size_t left) {
     }
 }
 
-DtsPcmResult interleave(unsigned rate, unsigned frames, std::span<const CorePlane> planes) {
+void remove_back_centre(std::span<CorePlane, 3> surrounds) {
+    // ES carries Cs at equal power in both compatible surrounds.
+    const auto& centre_feed = surrounds.back().samples;
+    for (auto& plane : surrounds.first<2>()) {
+        auto& samples = plane.samples;
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+            const auto fold = (std::int64_t{centre_feed[i]} * 23170 + 16384) >> 15;
+            samples[i] = static_cast<std::int32_t>(std::clamp<std::int64_t>(samples[i] - fold, -8388608, 8388607));
+        }
+    }
+}
+
+// Table 7-10. The Core arrangement determines complete speaker groups.
+bool matches_core(const HdLayout& layout, std::span<const SpeakerRole> roles, bool has_lfe) {
+    unsigned groups = has_lfe ? 0x008 : 0;
+    for (const auto role : roles) {
+        switch (role) {
+        case centre: groups |= 0x001; break;
+        case front_left: case front_right: groups |= 0x002; break;
+        case surround_left: case surround_right: groups |= 0x004; break;
+        case back_centre: groups |= 0x010; break;
+        default: return false;
+        }
+    }
+    return layout.channels == roles.size() + has_lfe && (!layout.groups || layout.groups == groups);
+}
+
+DtsPcmResult interleave(unsigned rate, unsigned frames, std::span<const CorePlane> planes, DtsPcmProfile profile) {
     DtsPcmResult result;
-    result.profile = DtsPcmProfile::core;
+    result.profile = profile;
     result.sample_rate = rate;
     result.frames = frames;
     result.channels = static_cast<unsigned>(planes.size());
@@ -54,57 +81,115 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes) try {
     if (!unit.has_core() || frame.termination || frame.blocks % 8 || frame.encoder_version > 7)
         return {.error = "expected a DTS Core frame of complete subsubframes",
                 .failure = Failure::unsupported};
-    // The compatible mix is sufficient only for explicit Core playback.
-    // XLL residuals can reference the extra channels or the higher rate.
-    if (frame.extension_present && output_ != Output::core)
-        return {.error = "unsupported DTS-HD dependency on a Core extension", .failure = Failure::unsupported};
-    if (rate_ && (mode_ != frame.audio_mode || rate_ != frame.sample_rate || lff_ != frame.lfe))
+    const bool bed = output_ == Output::xll || output_ == Output::fixed_heights || output_ == Output::objects;
+    const auto& asset = unit.hd.assets[0];
+    const auto exss = bytes.subspan(unit.exss_offset);
+    CoreExtension extension = CoreExtension::none;
+    std::span<const std::uint8_t> external;
+    if (output_ == Output::x96) {
+        extension = CoreExtension::x96;
+        if (unit.has_hd() && (asset.component_mask & static_cast<unsigned>(DtsHdComponentKind::x96))) {
+            if (const auto error = configure_hd(unit, extension_layout_); !error.empty())
+                return {.error = error, .failure = Failure::unsupported};
+            if (!matches_components(unit, DtsHdComponentKind::x96))
+                throw std::string_view("unsupported_dts_x96_asset");
+            const auto& component = asset.components[0];
+            external = exss.subspan(component.byte_offset, component.byte_count);
+        } else extension_layout_ = {};
+    } else if (output_ == Output::es || (bed && (asset.component_mask & 0x008))) {
+        extension = CoreExtension::xch;
+    }
+    // The XLL difference uses the interpolated Core before the lossy
+    // X96 correction. Only explicit 96/24 applies that correction.
+    bool double_rate = extension == CoreExtension::x96;
+    if (double_rate && frame.sample_rate != 48000)
+        throw std::string_view("unsupported_dts_x96_clock");
+    if (double_rate && frame.lfe == 1)
+        throw std::string_view("unsupported_dts_x96_lfe_128");
+#ifdef OOA_HAVE_DTS_X96
+    // Independent channels need no reference. For other clocks add_core
+    // rejects an actual residual when its plane length differs.
+    if (bed && frame.sample_rate == 48000 && asset.xll.band_rate == 96000) double_rate = true;
+#endif
+    const auto rate = frame.sample_rate * (double_rate ? 2 : 1);
+    const auto frames = frame.samples * (double_rate ? 2 : 1);
+    if (rate_ && (mode_ != frame.audio_mode || rate_ != rate || lff_ != frame.lfe || extension_ != extension))
         return {.error = "DTS Core configuration changed, reset required", .failure = Failure::unsupported};
-    const auto bands = subbands_.decode(frame);
+    const auto bands = subbands_.decode(frame, extension, external);
     const auto roles = bands.roles;
+    if (!external.empty() && (extension_layout_.rate != rate || !extension_layout_.matches(unit, frames, rate) ||
+                              !matches_core(extension_layout_, roles, frame.lfe != 0)))
+        throw std::string_view("invalid_dts_x96_layout");
+    if (rate_ && (double_rate ? filters96_.size() : filters_.size()) != roles.size())
+        throw std::string_view("unsupported_dts_core_channel_change");
     if (!rate_) {
-        rate_ = frame.sample_rate;
+        rate_ = rate;
+        extension_ = extension;
         mode_ = frame.audio_mode;
         lff_ = frame.lfe;
-        filters_.resize(roles.size());
+        if (double_rate) filters96_.resize(roles.size());
+        else filters_.resize(roles.size());
     }
     std::vector<CorePlane> planes;
     planes.reserve(roles.size() + (lff_ != 0));
     for (std::size_t ch = 0; ch < roles.size(); ++ch) {
-        auto& plane = planes.emplace_back(roles[ch], std::vector<std::int32_t>(frame.samples));
+        auto& plane = planes.emplace_back(roles[ch], std::vector<std::int32_t>(frames));
         auto pcm = std::span(plane.samples);
+        if (double_rate) {
+#ifdef OOA_HAVE_DTS_X96
+            CoreBlock96 expanded{};
+            for (unsigned i = 0; i < frame.blocks; ++i) {
+                if (bands.x96.empty()) std::ranges::copy(bands.channels[ch][i], expanded.begin());
+                const auto& block = bands.x96.empty() ? expanded : bands.x96[ch][i];
+                filters96_[ch].synthesize(block, pcm.first<64>());
+                pcm = pcm.subspan(64);
+            }
+            continue;
+#else
+            throw std::string_view("unsupported_dts_double_rate_reference");
+#endif
+        }
         for (const auto& block : bands.channels[ch]) {
             filters_[ch].synthesize(block, bands.perfect, pcm.first<32>());
             pcm = pcm.subspan(32);
         }
     }
     if (bands.sum_front) sum_difference(planes, roles.front() == centre ? 1 : 0);
-    if (bands.sum_surround) sum_difference(planes, roles.size() - 2);
-    if (lff_ && output_ == Output::core) {
+    const bool xch = roles.back() == back_centre && roles.size() == 6;
+    if (bands.sum_surround) sum_difference(planes, roles.size() - (xch ? 3 : 2));
+    if (!bed && xch && bands.es) remove_back_centre(std::span(planes).last<3>());
+    if (lff_ && !bed && !double_rate) {
         planes.push_back({lfe, std::vector<std::int32_t>(frame.samples)});
         lfe_.synthesize(bands.lfe, lff_, planes.back().samples);
     }
 #ifdef OOA_HAVE_DTS_VQ
     // Keep the XLL reference warm even when this AU codes LFE independently.
-    if (lff_ == 2 && output_ != Output::core) {
-        planes.push_back({lfe, std::vector<std::int32_t>(frame.samples)});
-        lfe_.reference(bands.lfe, planes.back().samples);
+    if (lff_ == 2 && (bed || double_rate)) {
+        planes.push_back({lfe, std::vector<std::int32_t>(frames)});
+        if (double_rate) lfe_.reference96(bands.lfe, planes.back().samples);
+        else lfe_.reference(bands.lfe, planes.back().samples);
     }
 #endif
+    if (!bed) {
+        const auto profile = output_ == Output::es ? DtsPcmProfile::es :
+                             output_ == Output::x96 ? DtsPcmProfile::core_96_24 : DtsPcmProfile::core;
+        auto result = interleave(rate_, frames, planes, profile);
+        failed_ = false;
+        return result;
+    }
     // Every Core frame advances the filter bank, including AUs whose
     // XLL channels are all independent. A later residual uses that history.
-    auto result = output_ == Output::core ? interleave(rate_, frame.samples, planes) :
-                  bed_.decode(unit, bytes.subspan(unit.exss_offset), planes);
+    auto result = bed_.decode(unit, exss, planes);
     if ((output_ == Output::objects || output_ == Output::fixed_heights) && result) {
-        HdExtension extension;
+        HdExtension hd;
         const auto presentation = output_ == Output::objects ? DtsPresentation::hd_expanded_sources
                                                               : DtsPresentation::automatic;
-        if (auto error = unfold_.prepare(unit, bytes.subspan(unit.exss_offset), bed_.layout(), presentation, extension))
+        if (auto error = unfold_.prepare(unit, exss, bed_.layout(), presentation, hd))
             return *error;
-        if (output_ == Output::fixed_heights && !extension.fixed.present)
+        if (output_ == Output::fixed_heights && !hd.fixed.present)
             return {.error = "expected a fixed four-channel DTS height extension",
                     .failure = Failure::unsupported_heights, .error_offset = unit.exss_offset};
-        result = unfold_.apply(std::move(result), unit, extension);
+        result = unfold_.apply(std::move(result), unit, hd);
     }
     failed_ = !result;
     return result;

@@ -15,10 +15,15 @@
 namespace ooa::dts {
 namespace {
 using namespace std::string_view_literals;
+using core::clip;
+using core::Codebook;
+using core::Fields;
+using core::widths;
 
 // TS 102 114 Tables 5-11/12. FSIZE includes the extension. Only look
 // beyond the last primary DSYNC: sample bits can mimic an entire header.
-void check_extension(const DtsFrame& frame, std::span<const std::uint8_t> bytes, std::size_t primary_end) {
+std::span<const std::uint8_t> extension(const DtsFrame& frame, std::span<const std::uint8_t> bytes,
+                                        std::size_t primary_end) {
     unsigned sync;
     switch (frame.extension_id) {
     case 0: sync = 0x5a5a5a5a; break; // XCH
@@ -40,19 +45,22 @@ void check_extension(const DtsFrame& frame, std::span<const std::uint8_t> bytes,
         if (frame.extension_id == 0) {
             // §6.4.2 also permits the legacy distance without the +1.
             const unsigned size = fields >> 6;
-            if (size >= 95 && (tail.size() == size + 1 || tail.size() == size)) return;
+            if (size >= 95 && (tail.size() == size + 1 || tail.size() == size)) return tail;
         } else if (frame.extension_id == 2) {
             const unsigned size = (fields >> 4) + 1; // §6.2.4.2
-            if (size >= 96 && tail.size() == size) return;
+            if (size >= 96 && tail.size() == size) return tail;
         } else {
             // Table 6-21. XXCH identifies its start by a protected
             // header rather than a distance to the end of the frame.
             const unsigned size = (fields >> 10) + 1;
-            if (size >= 10 && size < tail.size() && valid_crc(tail.subspan(4, size - 4))) return;
+            if (size >= 10 && size < tail.size() && valid_crc(tail.subspan(4, size - 4))) return tail;
         }
     }
     throw "invalid_dts_core_extension_boundary"sv;
 }
+
+constexpr SpeakerRole es_order[]{SpeakerRole::centre, SpeakerRole::front_left, SpeakerRole::front_right,
+                                 SpeakerRole::surround_left, SpeakerRole::surround_right, SpeakerRole::back_centre};
 
 // TS 102 114 Table 5-4. The transmitted order also defines the number
 // of primary channels in the coding header. LFE is coded separately.
@@ -61,53 +69,19 @@ std::span<const SpeakerRole> primary_order(unsigned mode) {
     static constexpr SpeakerRole stereo[]{front_left, front_right};
     static constexpr SpeakerRole front[]{centre, front_left, front_right};
     static constexpr SpeakerRole rear[]{centre, front_left, front_right, back_centre};
-    static constexpr SpeakerRole surround[]{centre, front_left, front_right, surround_left, surround_right};
     switch (mode) {
     case 0: return std::span(front).first<1>();
     case 2: case 3: case 4: return stereo;
     case 5: return front;
     case 6: return std::span(rear).subspan<1>();
     case 7: return rear;
-    case 8: return std::span(surround).subspan<1>();
-    case 9: return surround;
+    case 8: return std::span(es_order).subspan<1, 4>();
+    case 9: return std::span(es_order).first<5>();
     default: throw "unsupported_dts_core_arrangement"sv;
     }
 }
 
-struct Fields {
-    BitReader bits;
-
-    unsigned read(unsigned width) {
-        std::uint64_t value;
-        if (!bits.read(width, value)) throw "truncated_dts_core_data"sv;
-        return static_cast<unsigned>(value);
-    }
-
-    int linear(unsigned width) {
-        const auto sign = 1U << (width - 1);
-        return static_cast<int>(read(width) ^ sign) - static_cast<int>(sign);
-    }
-
-    unsigned book() {
-        const auto code = read(3);
-        if (code == 7) throw "invalid_dts_core_codebook"sv;
-        return code;
-    }
-};
-
-std::int32_t clip(std::int64_t value) {
-    return static_cast<std::int32_t>(std::clamp<std::int64_t>(value, -8388608, 8388607));
-}
-
-// TS 102 114 Tables 5-21, 5-26 and 5-27. The last selector of each
-// width uses either a four-sample block or straight two's complement.
 constexpr unsigned levels[]{0, 3, 5, 7, 9, 13, 17, 25, 33, 65, 129};
-constexpr unsigned widths[]{0, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3};
-
-struct Codebook {
-    unsigned selector{};
-    int adjustment{}; // Q4, present only for Huffman-coded samples.
-};
 
 struct Band {
     unsigned allocation{}, transition{};
@@ -126,7 +100,10 @@ struct Channel {
     std::span<Band> scalar_bands() { return std::span(data).first(vq_start); }
 };
 
-void read_channels(Fields& bits, std::span<Channel> channels) {
+// Tables 5-21 and 6-18. XCh carries a separate header for Cs, while
+// JOINX still numbers its source in the preceding Core channels.
+void read_channels(Fields& bits, std::span<Channel> all, unsigned first) {
+    auto channels = all.subspan(first);
     for (auto& ch : channels) {
         ch.count = bits.read(5) + 2;
         if (ch.count > 32) throw "invalid_dts_core_subbands"sv;
@@ -141,7 +118,7 @@ void read_channels(Fields& bits, std::span<Channel> channels) {
     for (unsigned i = 0; i < channels.size(); ++i) {
         auto& ch = channels[i];
         ch.source = bits.read(3); // JOINX is one-based and references an earlier channel.
-        if (ch.source > i || (ch.source && channels[ch.source - 1].count <= ch.count))
+        if (ch.source > first + i || (ch.source && all[ch.source - 1].count <= ch.count))
             throw "invalid_dts_core_joint_source"sv;
     }
     for (auto& ch : channels) ch.transient_book = bits.read(2);
@@ -160,14 +137,8 @@ void read_channels(Fields& bits, std::span<Channel> channels) {
     }
 }
 
-// Table 5-28. Only the primary Huffman scale factors accumulate deltas.
-// Joint intensity indices use a fresh bias of 64 for every source band.
-int scale_code(Fields& bits, unsigned book, int previous) {
-    return book < 5 ? previous + core::scale_huffman(bits, book)
-                    : static_cast<int>(bits.read(book + 1));
-}
-
-void read_side_info(Fields& bits, std::span<Channel> channels, unsigned groups) {
+void read_side_info(Fields& bits, std::span<Channel> all, unsigned first, unsigned groups) {
+    auto channels = all.subspan(first);
 #ifdef OOA_HAVE_DTS_VQ
     // Table 5-28. All PMODE fields precede the first predictor index.
     std::array<unsigned, 5> modes{};
@@ -216,7 +187,7 @@ void read_side_info(Fields& bits, std::span<Channel> channels, unsigned groups) 
         if (ch.source) ch.joint_book = bits.book();
     for (auto& ch : channels) {
         if (!ch.source) continue;
-        for (unsigned n = ch.count; n < channels[ch.source - 1].count; ++n) {
+        for (unsigned n = ch.count; n < all[ch.source - 1].count; ++n) {
             const auto index = 64 + scale_code(bits, ch.joint_book, 0);
             if (static_cast<unsigned>(index) >= tables::jointQ17.size())
                 throw "invalid_dts_core_joint_scale"sv;
@@ -265,17 +236,9 @@ void read_group(Fields& bits, const Channel& ch, unsigned group, std::span<CoreB
         const auto a = band.allocation;
         if (!a) continue;
         const auto book = a <= 10 ? ch.books[a] : Codebook{};
-        const auto codes = samples(bits, a, book);
-        auto scale = band.scale[band.transition && group >= band.transition];
-        if (book.adjustment) scale = clip((scale * book.adjustment) >> 4);
-        // D.2.1 gives a Q22 step. The fixed-point product retains 23
-        // significant bits, down to zero fractional bits at large gains.
-        auto gain = std::int64_t{scale} * tables::lossyStepQ22[a];
-        const int digits = std::bit_width(static_cast<std::uint64_t>(gain));
-        const auto drop = std::max(0, digits - 23);
-        gain = (gain >> drop) << std::min(drop, 22);
-        for (unsigned i = 0; i < 8; ++i)
-            blocks[i][n] = clip((codes[i] * gain + (1 << 21)) >> 22);
+        const auto scale = band.scale[band.transition && group >= band.transition];
+        const auto values = core::read_scalar(bits, a, book, scale);
+        for (unsigned i = 0; i < 8; ++i) blocks[i][n] = values[i];
     }
 }
 
@@ -291,28 +254,16 @@ void read_vectors(Fields& bits, const Channel& ch, std::span<CoreBlock> blocks) 
     }
 }
 
-// C.3.3 and D.10.1. The four most recent reconstructed samples are
-// available even when the preceding subframe used no prediction.
 void predict(const Channel& ch, std::span<CoreBlock> blocks, const std::array<CoreBlock, 4>& history) {
-    for (unsigned n = 0; n < ch.count; ++n) {
-        const auto* coefficients = ch.data[n].predictor;
-        if (!coefficients) continue;
-        for (unsigned i = 0; i < blocks.size(); ++i) {
-            std::int64_t dot{};
-            for (unsigned k = 0; k < 4; ++k) {
-                const auto previous = i > k ? blocks[i - 1 - k][n] : history[3 + i - k][n];
-                dot += std::int64_t{previous} * coefficients[k];
-            }
-            const auto prediction = clip((dot + 4096) >> 13);
-            blocks[i][n] = clip(blocks[i][n] + prediction);
-        }
-    }
+    for (unsigned n = 0; n < ch.count; ++n)
+        if (const auto* coefficients = ch.data[n].predictor)
+            core::predict_band(blocks, history, n, coefficients);
 }
 #endif
 
 // C.3.4. The source still contains coded sum/difference at this stage.
-void copy_joint(CoreBands& output, std::span<const Channel> channels, unsigned begin, unsigned end) {
-    for (unsigned i = 0; i < channels.size(); ++i) {
+void copy_joint(CoreBands& output, std::span<const Channel> channels, unsigned first, unsigned begin, unsigned end) {
+    for (unsigned i = first; i < channels.size(); ++i) {
         const auto& ch = channels[i];
         if (!ch.source) continue;
         const auto src = ch.source - 1;
@@ -327,7 +278,27 @@ void copy_joint(CoreBands& output, std::span<const Channel> channels, unsigned b
 
 } // namespace
 
-CoreBands CoreSubbands::decode(const DtsFrame& frame) {
+// Table 5-28. Only the primary Huffman scale factors accumulate deltas.
+// Joint intensity indices use a fresh bias of 64 for every source band.
+int core::scale_code(Fields& bits, unsigned book, int previous) {
+    return book < 5 ? previous + core::scale_huffman(bits, book)
+                    : static_cast<int>(bits.read(book + 1));
+}
+
+std::array<int, 8> core::read_scalar(Fields& bits, unsigned allocation, Codebook book, int scale) {
+    auto values = samples(bits, allocation, book);
+    if (book.adjustment) scale = clip((scale * book.adjustment) >> 4);
+    // D.2.1 gives a Q22 step. Retain 23 significant bits down to zero fractional bits.
+    auto gain = std::int64_t{scale} * tables::lossyStepQ22[allocation];
+    const int digits = std::bit_width(static_cast<std::uint64_t>(gain));
+    const auto drop = std::max(0, digits - 23);
+    gain = (gain >> drop) << std::min(drop, 22);
+    for (auto& value : values) value = clip((value * gain + (1 << 21)) >> 22);
+    return values;
+}
+
+CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext,
+                               std::span<const std::uint8_t> exss_x96) {
     std::vector<std::uint8_t> bytes(frame.core_bytes);
     if (!unpack_dts_core(frame, bytes)) throw "invalid_dts_core_packing"sv;
     // §5.4.2. The variable part starts after HFLAG. Legacy CRC words
@@ -340,6 +311,7 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame) {
     bits.read(6); // VERNUM, CHIST
     const auto pcm = bits.read(3);
     if (pcm == 4 || pcm == 7) throw "invalid_dts_core_resolution"sv;
+    output.es = (pcm & 1) != 0; // Table 5-17: matrixed surrounds.
     const auto mode = frame.audio_mode;
     output.roles = primary_order(mode);
     output.sum_front = bits.read(1) || mode == 3;
@@ -350,56 +322,97 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame) {
     const auto subframes = bits.read(4) + 1;
     const auto count = bits.read(3) + 1;
     if (count != output.roles.size()) throw "invalid_dts_core_channels"sv;
-    std::array<Channel, 5> storage{};
-    auto channels = std::span(storage).first(count);
-    read_channels(bits, channels);
-    if (crc) bits.read(16);
+    const bool embedded_xch = frame.extension_present && frame.extension_id == 0;
+    const bool xch = ext == CoreExtension::xch ||
+                     (ext == CoreExtension::x96 && !exss_x96.empty() && embedded_xch);
+    if (xch) {
+        if (!embedded_xch || mode != 9) throw "unsupported_dts_xch_carrier"sv;
+        output.roles = es_order;
+    }
 #ifdef OOA_HAVE_DTS_VQ
     if (!(bytes[10] & 1)) history_.clear(); // HFLAG governs inter-frame ADPCM history.
-    history_.resize(count);
+    history_.resize(output.roles.size());
 #endif
-    output.channels.resize(count);
+    output.channels.resize(output.roles.size());
     for (auto& channel : output.channels) channel.resize(frame.blocks);
     output.lfe.resize(frame.blocks * frame.lfe / 4);
-    unsigned start = 0;
-    for (unsigned sf = 0; sf < subframes; ++sf) {
-        const auto groups = bits.read(2) + 1;
-        const auto end = start + groups * 8;
-        if (bits.read(3) || end > frame.blocks) throw "invalid_dts_core_subframe"sv;
-        read_side_info(bits, channels, groups);
-        if (dynamic) bits.read(8); // RANGE, optional post-synthesis compression.
-        if (crc) bits.read(16);
+    std::array<Channel, 6> storage{};
+    std::array<unsigned, 16> group_counts{};
+
+    // Tables 6-18 to 6-20 reuse the Core channel coding and subframe
+    // partition. Only the primary stream carries RANGE and LFE samples.
+    const auto read_layer = [&](Fields& input, unsigned first, unsigned limit) {
+        const auto channels = std::span(storage).first(limit);
+        read_channels(input, channels, first);
+        if (crc) input.read(16);
+        unsigned start = 0;
+        for (unsigned sf = 0; sf < subframes; ++sf) {
+            if (!first) {
+                group_counts[sf] = input.read(2) + 1;
+                if (input.read(3) || start + group_counts[sf] * 8 > frame.blocks)
+                    throw "invalid_dts_core_subframe"sv;
+            }
+            const auto groups = group_counts[sf];
+            const auto end = start + groups * 8;
+            read_side_info(input, channels, first, groups);
+            if (!first && dynamic) input.read(8);
+            if (crc) input.read(16);
 #ifdef OOA_HAVE_DTS_VQ
-        for (unsigned i = 0; i < count; ++i)
-            read_vectors(bits, channels[i], std::span(output.channels[i]).subspan(start, groups * 8));
+            for (unsigned i = first; i < limit; ++i)
+                read_vectors(input, channels[i], std::span(output.channels[i]).subspan(start, groups * 8));
 #endif
-        if (frame.lfe) {
-            const auto offset = start * frame.lfe / 4;
-            read_lfe(bits, std::span(output.lfe).subspan(offset, groups * 2 * frame.lfe));
+            if (!first && frame.lfe) {
+                const auto offset = start * frame.lfe / 4;
+                read_lfe(input, std::span(output.lfe).subspan(offset, groups * 2 * frame.lfe));
+            }
+            for (unsigned group = 0; group < groups; ++group) {
+                const auto offset = start + 8 * group;
+                for (unsigned i = first; i < limit; ++i)
+                    read_group(input, channels[i], group, std::span(output.channels[i]).subspan(offset, 8));
+                if ((sync_each || group + 1 == groups) && input.read(16) != 0xffff)
+                    throw "invalid_dts_core_dsync"sv;
+            }
+#ifdef OOA_HAVE_DTS_VQ
+            for (unsigned i = first; i < limit; ++i)
+                predict(channels[i], std::span(output.channels[i]).subspan(start, groups * 8), history_[i]);
+#endif
+            copy_joint(output, channels, first, start, end);
+#ifdef OOA_HAVE_DTS_VQ
+            // A jointly coded band can become independently predicted in the next frame.
+            for (unsigned i = first; i < limit; ++i)
+                std::copy_n(output.channels[i].begin() + end - 4, 4, history_[i].begin());
+#endif
+            start = end;
         }
-        for (unsigned group = 0; group < groups; ++group) {
-            const auto offset = start + 8 * group;
-            for (unsigned i = 0; i < count; ++i)
-                read_group(bits, channels[i], group, std::span(output.channels[i]).subspan(offset, 8));
-            if ((sync_each || group + 1 == groups) && bits.read(16) != 0xffff)
-                throw "invalid_dts_core_dsync"sv;
-        }
-#ifdef OOA_HAVE_DTS_VQ
-        for (unsigned i = 0; i < count; ++i)
-            predict(channels[i], std::span(output.channels[i]).subspan(start, groups * 8), history_[i]);
-#endif
-        copy_joint(output, channels, start, end);
-#ifdef OOA_HAVE_DTS_VQ
-        // A jointly coded band can become independently predicted in the
-        // next frame. Preserve its reconstructed values in the destination.
-        for (unsigned i = 0; i < count; ++i)
-            std::copy_n(output.channels[i].begin() + end - 4, 4, history_[i].begin());
-#endif
-        start = end;
-    }
-    if (start != frame.blocks) throw "invalid_dts_core_block_count"sv;
+        return start;
+    };
+    if (read_layer(bits, 0, count) != frame.blocks) throw "invalid_dts_core_block_count"sv;
+    std::span<const std::uint8_t> embedded;
     if (frame.extension_present)
-        check_extension(frame, bytes, offset_bytes + (bits.bits.position() + 7) / 8);
+        embedded = extension(frame, bytes, offset_bytes + (bits.bits.position() + 7) / 8);
+    if (xch) {
+        // XChSYNC and XChFSIZE were validated at the extension boundary.
+        Fields cs{BitReader(embedded.subspan(4))};
+        cs.read(10);
+        if (cs.read(4) != 1 || cs.read(3) != 0) throw "invalid_dts_xch_arrangement"sv;
+        read_layer(cs, count, count + 1);
+    }
+    if (ext == CoreExtension::x96) {
+#if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
+        const bool external = !exss_x96.empty();
+        if (external ? (frame.extension_present && !xch) : (embedded.empty() || frame.extension_id != 2))
+            throw "unsupported_dts_x96_carrier"sv;
+        if (!(bytes[10] & 1)) history96_.clear();
+        history96_.resize(output.roles.size());
+        decode_extension(output, external ? exss_x96 : embedded, external,
+                         std::span(group_counts).first(subframes), crc, sync_each);
+#else
+        (void)exss_x96;
+        throw "unsupported_dts_x96"sv;
+#endif
+    } else {
+        history96_.clear();
+    }
     return output;
 }
 

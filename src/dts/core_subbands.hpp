@@ -1,31 +1,102 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <ooa/bit_reader.hpp>
 #include <ooa/dts_probe.hpp>
 #include <ooa/speaker_layout.hpp>
 
+#include <algorithm>
 #include <array>
+#include <string_view>
 #include <vector>
 
 namespace ooa::dts {
 
 using CoreBlock = std::array<std::int32_t, 32>;
 
+using CoreBlock96 = std::array<std::int32_t, 64>;
+
+enum class CoreExtension { none, x96, xch };
+
 struct CoreBands {
-    bool perfect{}, sum_front{}, sum_surround{};
+    bool perfect{}, sum_front{}, sum_surround{}, es{};
     std::span<const SpeakerRole> roles;
     // Signed 24-bit values in Core transmission order, then by 32-sample block and band.
     std::vector<std::vector<CoreBlock>> channels;
+    // Combined Core and X96 samples, before the sum/difference matrix.
+    // One 64-band block for each Core block, only on explicit X96 decode.
+    std::vector<std::vector<CoreBlock96>> x96;
     std::vector<std::int32_t> lfe; // Dequantized, in decimated sample order.
 };
 
 class CoreSubbands {
 public:
     // Probed Core frames of a single programme, in transmission order.
-    [[nodiscard]] CoreBands decode(const DtsFrame& core);
+    // An external X96 component includes its protected frame header.
+    [[nodiscard]] CoreBands decode(const DtsFrame& core, CoreExtension ext = CoreExtension::none,
+                                   std::span<const std::uint8_t> exss_x96 = {});
 
 private:
     std::vector<std::array<CoreBlock, 4>> history_;
+    std::vector<std::array<CoreBlock96, 4>> history96_;
+    void decode_extension(CoreBands& output, std::span<const std::uint8_t> data, bool external,
+                          std::span<const unsigned> groups, bool crc, bool sync_each);
 };
 
+namespace core {
+
+struct Fields {
+    BitReader bits;
+
+    unsigned read(unsigned width) {
+        std::uint64_t value;
+        if (!bits.read(width, value)) throw std::string_view("truncated_dts_core_data");
+        return static_cast<unsigned>(value);
+    }
+
+    int linear(unsigned width) {
+        const auto sign = 1U << (width - 1);
+        return static_cast<int>(read(width) ^ sign) - static_cast<int>(sign);
+    }
+
+    unsigned book() {
+        const auto code = read(3);
+        if (code == 7) throw std::string_view("invalid_dts_core_codebook");
+        return code;
+    }
+};
+
+inline std::int32_t clip(std::int64_t value) {
+    return static_cast<std::int32_t>(std::clamp<std::int64_t>(value, -8388608, 8388607));
+}
+
+// TS 102 114 Tables 5-21, 5-26 and 5-27. The last selector of each
+// width uses either a four-sample block or straight two's complement.
+inline constexpr unsigned widths[]{0, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3};
+
+struct Codebook {
+    unsigned selector{};
+    int adjustment{}; // Q4, present only for Huffman-coded samples.
+};
+
+std::array<int, 8> read_scalar(Fields& bits, unsigned allocation, Codebook book, int scale);
+int scale_code(Fields& bits, unsigned book, int previous);
+
+// C.3.3 and D.10.1. History contains the four most recent reconstructed
+// samples of the same layer, including subframes without prediction.
+template<class Block>
+void predict_band(std::span<Block> blocks, const std::array<Block, 4>& history,
+                  unsigned n, const std::int16_t* coefficients) {
+    for (unsigned i = 0; i < blocks.size(); ++i) {
+        std::int64_t dot{};
+        for (unsigned k = 0; k < 4; ++k) {
+            const auto previous = i > k ? blocks[i - 1 - k][n] : history[3 + i - k][n];
+            dot += std::int64_t{previous} * coefficients[k];
+        }
+        const auto prediction = clip((dot + 4096) >> 13);
+        blocks[i][n] = clip(blocks[i][n] + prediction);
+    }
+}
+
+} // namespace core
 } // namespace ooa::dts

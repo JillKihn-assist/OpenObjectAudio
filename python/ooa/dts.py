@@ -13,7 +13,7 @@ from .scene import NativeFrame, _has_field
 
 PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x", "hd_ma_x_imax", "express", "uhd_xll")
 NATIVE_PRESENTATIONS = {"native_core_v1": 5, "native_xll_core_v1": 6, "native_hd_objects_v1": 7,
-                        "native_fixed_heights_v1": 8}
+                        "native_fixed_heights_v1": 8, "native_96_24_v1": 9, "native_es_v1": 10}
 PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2, "hd_mode1_v1": 3, "hd_objects_v1": 4,
                  **NATIVE_PRESENTATIONS}
 HD_FOLDS = {1: "explicit", 2: "position", 3: "components", 4: "mixed"}
@@ -106,6 +106,8 @@ class DtsReader:
     The native presentations (ABI 1.17) decode Core, the XLL bed, fixed
     7.1.4 or HD objects independently of the FFmpeg DCA backend.
     ABI 1.18 reports native ADPCM/high-frequency VQ and clone support separately.
+    native_96_24_v1 (ABI 1.19) requires X96 and uses the 96 kHz output clock.
+    native_es_v1 (ABI 1.19) requires XCh and delivers a separate back centre.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
@@ -134,6 +136,12 @@ class DtsReader:
                 raise CapabilityError(presentation)
             if library.can_decode_dts_hd_expanded_sources():
                 config.required_flags = DTS_HD_EXPANDED_SOURCES
+        elif presentation == "native_96_24_v1":
+            if not library.can_decode_dts_native_x96():
+                raise CapabilityError(presentation)
+        elif presentation == "native_es_v1":
+            if not library.can_decode_dts_native_xch():
+                raise CapabilityError(presentation)
         elif presentation in NATIVE_PRESENTATIONS:
             if not library.can_decode_dts_native_core():
                 raise CapabilityError(presentation)

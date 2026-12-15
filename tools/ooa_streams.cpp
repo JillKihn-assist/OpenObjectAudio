@@ -211,6 +211,8 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
         }
         const auto& xll = asset.xll;
         if (xll.navi_bytes) {
+            if (xll.bands > 1)
+                std::cout << R"(,"xll_bands":)" << xll.bands << R"(,"xll_band_rate":)" << xll.band_rate;
             if (asset.one_to_one && xll.direct_speaker_mask)
                 std::cout << R"(,"xll_speaker_mask":)" << xll.direct_speaker_mask;
             std::cout << R"(,"xll_tail_bytes":)" << xll.tail_bytes;
@@ -538,7 +540,10 @@ constexpr const char* usage =
     "dts|dts-bed|"
 #endif
 #ifdef OOA_HAVE_DTS_CORE
-    "dts-core|dts-xll-core|dts-fixed-heights|"
+    "dts-core|dts-es|dts-xll-core|dts-fixed-heights|"
+#if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
+    "dts-96-24|"
+#endif
 #endif
     "dts-xll INPUT NEW.f32le [--preroll N]\n"
     "Preroll decodes the first N complete access units without writing their PCM.\n"
@@ -568,6 +573,10 @@ int main(int argc, char** argv) {
     struct NativeMode { std::string_view name; Output mode; const char* profile; };
     constexpr NativeMode native_modes[]{
         {"dts-core", Output::core, "native_core"},
+        {"dts-es", Output::es, "native_es"},
+#if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
+        {"dts-96-24", Output::x96, "native_96_24"},
+#endif
         {"dts-xll-core", Output::xll, "native_xll_core"},
         {"dts-fixed-heights", Output::fixed_heights, "native_fixed_heights"},
     };

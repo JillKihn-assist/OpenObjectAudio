@@ -16,13 +16,13 @@ python3 tools/extract_etsi_tables.py /path/to/ts_103420v010201p0.zip /tmp/ooa-et
 
 ## TS 102 114 的 DTS Core 解码表
 
-[TS 102 114 V1.6.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf) 附录 D.1、D.2.1、D.3、D.5、D.8 给出比例因子、量化步长、联合编码增益、Huffman 码和合成滤波器。构建工具使用 Poppler 的 `pdftotext -layout` 读取本地 PDF。输入及生成头文件的 SHA-256 见 [dts-pinned.json](dts-pinned.json)。
+[TS 102 114 V1.6.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf) 附录 D.1、D.2.1、D.3、D.5、D.8、D.9 给出比例因子、量化步长、联合编码增益、Huffman 码和合成滤波器。构建工具使用 Poppler 的 `pdftotext -layout` 读取本地 PDF。输入及生成头文件的 SHA-256 见 [dts-pinned.json](dts-pinned.json)。
 
 ```sh
 python3 -B tools/extract_dts_tables.py /path/to/ts_102114v010601p.pdf /tmp/ooa-dts-tables
 ```
 
-生成器逐表校验索引和码树，按 [V1.2.1 第 76 页](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.02.01_60/ts_102114v010201p.pdf#page=76) 补齐 D.65 末四项，按[第 97 页](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.02.01_60/ts_102114v010201p.pdf#page=97) 还原 D.129 中缺失的负号。D.3 的半分贝步进按线性值复算并核对印刷精度。`provenance.json` 记录两处校订、增益公式和输出摘要。PDF 和生成表保留在本机构建目录。标准表的权利声明与仓库自有代码的许可分别记录。
+D.9 的 1,024 个抽头从 1 开始编号。第 269 页重复印刷了第 160 项，生成器核对两处数值后只保留一次。生成器逐表校验索引和码树，按 [V1.2.1 第 76 页](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.02.01_60/ts_102114v010201p.pdf#page=76) 补齐 D.65 末四项，按[第 97 页](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.02.01_60/ts_102114v010201p.pdf#page=97) 还原 D.129 中缺失的负号。D.3 的半分贝步进按线性值复算并核对印刷精度。`provenance.json` 记录两处校订、增益公式和输出摘要。PDF 和生成表保留在本机构建目录。标准表的权利声明与仓库自有代码的许可分别记录。
 
 ### DTS Core 响应测量
 

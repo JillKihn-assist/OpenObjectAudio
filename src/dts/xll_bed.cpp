@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "xll_bed.hpp"
 #include "xll.hpp"
+#include "xll_synthesis.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,7 @@ constexpr struct {
     {0x002, 0x002, front_left}, {0x004, 0x002, front_right},
     {0x001, 0x001, centre},     {0x020, 0x008, lfe},
     {0x008, 0x004, surround_left}, {0x010, 0x004, surround_right},
+    {0x040, 0x010, back_centre},
     {0x200, 0x800, side_left},  {0x400, 0x800, side_right},
     {0x080, 0x040, rear_left},  {0x100, 0x040, rear_right},
 };
@@ -60,7 +62,7 @@ struct Hierarchy {
     std::array<Wide, max_channels> inverse{};
     Wide removal[max_channels][max_channels]{};
 
-    Hierarchy(std::span<const xll::ChannelSet> sets, unsigned total) {
+    Hierarchy(std::span<const xll::ChannelSet> sets, unsigned total, bool upper = false) {
         inverse.fill(65536);
         std::array<Wide, max_channels> forward;
         forward.fill(32768);
@@ -68,7 +70,7 @@ struct Hierarchy {
         // At most two factors (100x each) enter any Core reference.
         for (auto it = sets.rbegin(); it != sets.rend(); ++it) {
             total -= it->channels;
-            if (!it->downmix) continue;
+            if (!it->downmix || (upper && !it->upper_downmix)) continue;
             auto fields = *it->downmix;
             for (unsigned dest = 0; dest < total; ++dest) {
                 const auto code = fields.read(9);
@@ -134,16 +136,17 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     const auto& asset = unit.hd.assets[0];
     const auto& component = asset.components[0];
     const auto& frame = asset.xll;
-    if ((asset.component_mask & ~1u) != static_cast<unsigned>(DtsHdComponentKind::xll) ||
+    if (!matches_components(unit, DtsHdComponentKind::xll) ||
         !frame.navi_bytes || component.byte_count != frame.byte_count || asset.xll_delay_frames ||
-        frame.channel_sets > xll::max_sets || !frame.direct_speaker_mask)
-        return {.error = "expected one complete single-band XLL frame with direct speaker masks",
+        frame.channel_sets > xll::max_sets || !frame.direct_speaker_mask || !frame.bands || frame.bands > 2)
+        return {.error = "expected one complete one- or two-band XLL frame with direct speaker masks",
                 .failure = Failure::unsupported};
-    if (frame.has_core_residual && (core.empty() || layout.rate != unit.core.sample_rate))
+    if (frame.has_core_residual && core.empty())
         return {.error = "XLL residual requires decoded Core PCM", .failure = Failure::unsupported};
 
-    const auto frames = frame.samples_per_segment * frame.segments;
-    if (!layout.matches(unit, frames, layout.rate))
+    const auto samples = frame.samples_per_segment * frame.segments;
+    const auto frames = samples * frame.bands;
+    if (layout.rate != frame.band_rate * frame.bands || !layout.matches(unit, frames, layout.rate))
         return {.error = "DTS access unit duration mismatch", .failure = Failure::corrupt};
 
     // A direct mask from the AU parser has one unique bit per coded channel
@@ -165,7 +168,9 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     std::array<xll::ChannelSet, xll::max_sets> sets;
     auto used = std::span(sets).first(frame.channel_sets);
     std::vector<std::int32_t> pcm(layout.channels * frames);
-    auto planes = std::span(pcm);
+    const auto plane_size = layout.channels * samples;
+    auto planes = std::span(pcm).first(plane_size);
+    auto upper = std::span(pcm).subspan(plane_size);
     unsigned preceding{};
     for (auto& set : used) {
         set = xll::read_set(data, frame, layout.rate, xll::Carrier::bed, preceding);
@@ -178,8 +183,14 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
         if (set.bits > layout.bits)
             return {.error = "XLL precision exceeds ExSS maximum", .failure = Failure::corrupt};
         for (auto& plane : std::span(set.pcm).first(set.channels)) {
-            plane = planes.first(frames);
-            planes = planes.subspan(frames);
+            plane = planes.first(samples);
+            planes = planes.subspan(samples);
+        }
+        if (set.bands == 2) {
+            for (auto& plane : std::span(set.upper.pcm).first(set.channels)) {
+                plane = upper.first(samples);
+                upper = upper.subspan(samples);
+            }
         }
     }
     if (std::ranges::any_of(used, [](const auto& s) { return s.downmix.has_value(); }) &&
@@ -205,17 +216,42 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
         }
         first += set.channels;
     }
-    mix.restore(pcm, frames);
+    mix.restore(std::span(pcm).first(plane_size), samples);
+    std::vector<std::int32_t> joined;
+    if (frame.bands == 2) {
+        const Hierarchy upper_mix(used, layout.channels, true);
+        upper_mix.restore(std::span(pcm).subspan(plane_size), samples);
+        // Decimator states use the original channel order and the upper
+        // band's embedded mix. Reverse that mix before the first rotation.
+        std::array<std::int32_t, 7 * Hierarchy::max_channels> history{};
+        auto cursor = history.begin();
+        for (const auto& set : used)
+            for (const auto& row : std::span(set.history).first(set.channels))
+                cursor = std::copy(row.begin(), row.end(), cursor);
+        upper_mix.restore(std::span(history).first(7 * layout.channels), 7);
+        cursor = history.begin();
+        for (auto& set : used)
+            for (auto& row : std::span(set.history).first(set.channels)) {
+                std::copy_n(cursor, row.size(), row.begin());
+                cursor += row.size();
+            }
+        joined.resize(frames);
+    }
     result.pcm.resize(pcm.size());
     for (const auto& channel : order) {
         for (const auto& set : used) {
             if (!(channel.bit & set.speaker_mask)) continue;
             const auto ch = static_cast<unsigned>(std::popcount(set.speaker_mask & (channel.bit - 1)));
+            std::span<const std::int32_t> signal = set.pcm[ch];
+            if (frame.bands == 2) {
+                xll::synthesize(signal, set.upper.pcm[ch], set.history[ch], joined);
+                signal = joined;
+            }
             const auto limit = 1 << (set.bits - 1);
             const auto scale = std::ldexp(1.0f, 1 - static_cast<int>(set.bits));
             const auto dest = result.speakers.size();
             for (unsigned i = 0; i < frames; ++i) {
-                const auto sample = set.pcm[ch][i];
+                const auto sample = signal[i];
                 if (sample < -limit || sample >= limit) throw std::string_view("dts_xll_pcm_range");
                 result.pcm[i * layout.channels + dest] = static_cast<float>(sample) * scale;
             }

@@ -35,13 +35,13 @@ struct DtsXllFrame {
     // Zero if incomplete. The caller resolves inherited ExSS static fields.
     unsigned direct_speaker_mask{};
     std::uint64_t byte_count{};
-    // Nonzero navi_bytes identifies verified navigation for a complete v1
-    // frame with single-band channel sets (up to 96 kHz per set).
+    // NAVI covers every channel set and coded frequency band.
     std::size_t navi_offset{}, navi_bytes{};
     std::size_t tail_offset{}, tail_bytes{}; // After coded bands, including any alignment.
     // Remaining region after zero padding to an XLL-relative DWORD boundary.
     std::size_t aligned_tail_offset{}, aligned_tail_bytes{};
     std::uint32_t aligned_tail_word{}; // First big-endian word when at least four bytes remain.
+    unsigned bands{}, band_rate{}; // Per-set count and base rate, zero for mixed or unknown clocks.
 };
 
 struct DtsHdAsset {

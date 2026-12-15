@@ -1,6 +1,6 @@
 # OpenObjectAudio 支持范围
 
-库版本 0.2.0，C ABI 1.18，开发预览。范围按输入解码、对象绑定、渲染算法与构建能力分别说明；首个稳定版依照[路线图 M6](ROADMAP.md)验收，候选范围与逐项证据见[首个稳定 profile](PROFILE.md)。
+库版本 0.2.0，C ABI 1.19，开发预览。范围按输入解码、对象绑定、渲染算法与构建能力分别说明；首个稳定版依照[路线图 M6](ROADMAP.md)验收，候选范围与逐项证据见[首个稳定 profile](PROFILE.md)。
 
 ## 载体与节目
 
@@ -32,9 +32,10 @@
 | 输入 | 可用接口与证据 | 边界 |
 | --- | --- | --- |
 | [DTS Core 与 DTS-HD](formats/dts.md) | 分帧、ExSS、XLL 导航。固定 FFmpeg 9.0.2 前缀启用 DCA 后，验证 Core、ES、96/24、HRA、MA、Express 的声道 PCM。文件配置可选取 MKV、MP4、MOV 编码流，支持[逐 AU 预卷](formats/dts.md#声道流预卷) | 有损分支与独立 WAV 的 LFE 和环绕差异见格式说明。IMAX 待独立验证。编码流模式保留所有编码样本 |
-| [DTS 原生 Core](formats/dts.md#原生-core-与-xll-残差) | ABI 1.17、Python、`ooa_streams decode dts-core`。可单独构建，支持常规帧、32 子带合成、LFE 64/128 倍插值。32、44.1、48 kHz 全频样本与定点参考对照 | 通过 ABI 1.18 单独查询 ADPCM 和高频 VQ。带 XCh、X96、XXCH 内嵌扩展时仅交付兼容 Core。终止帧与 AMODE 1 待支持 |
-| [原生 XLL 残差与 HD 对象](formats/dts.md#原生-core-与-xll-残差) | `dts-xll-core` 解出含全频 Core 差值的主床。C 和 Python 还可选择 HD 对象，完整 CLI 用 `--dts-native-objects` | 每个 AU 带受支持的 Core，限直接映射的同采样率单频带 XLL。测量表支持 64 倍 LFE 残差。128 倍 LFE 须独立编码。对象沿用 HD Objects v1 的折叠规则与证据范围 |
-| [DTS-HD 原生 XLL 主床](formats/dts.md#原生-xll-主声道床) | 独立工具 `ooa_streams decode dts-xll`。原生解码 1–3 组、至多八路的单频带兼容混音，裸流无需 FFmpeg | 48 kHz 合成向量验证单声道、立体声、5.1 和 7.1。限独立声道、直接映射、完整帧。支持同精度分层逆下混。带 Core 差值时用 `dts-xll-core` |
+| [DTS 原生 Core](formats/dts.md#原生-core-与-xll-残差) | ABI 1.17、Python、`ooa_streams decode dts-core`。可单独构建，支持常规帧、32 子带合成、LFE 64/128 倍插值。32、44.1、48 kHz 全频样本与定点参考对照 | 通过 ABI 1.18 单独查询 ADPCM 和高频 VQ。`dts-core` 保留兼容布局与采样率。终止帧与 AMODE 1 待支持 |
+| [DTS-ES 和 96/24](formats/dts.md#原生-core-与-xll-残差) | ABI 1.19，`dts-es` 解出 XCh 后中置，`dts-96-24` 解出内嵌 X96 或外置 X96 配合 XCh 的 96 kHz PCM | XCh 要求 AMODE 9。X96 要求 48 kHz Core、D.9 和 VQ，限支持的子带编码。XXCH、噪声替代与 128 倍 X96 低频待验证 |
+| [原生 XLL 残差与 HD 对象](formats/dts.md#原生-core-与-xll-残差) | `dts-xll-core` 解出含全频 Core 差值的主床。C 和 Python 还可选择 HD 对象，完整 CLI 用 `--dts-native-objects` | 每个 AU 带受支持的 Core，直接映射的单、双频带 XLL。低带可用同速或 48 → 96 kHz Core 参考。测量表支持 64 倍 LFE 残差。128 倍 LFE 须独立编码。对象沿用 HD Objects v1 的折叠规则与证据范围 |
+| [DTS-HD 原生 XLL 主床](formats/dts.md#原生-xll-主声道床) | 独立工具 `ooa_streams decode dts-xll`。原生解码 1–3 组、至多八路的单、双频带兼容混音，裸流无需 FFmpeg | 合成向量覆盖 48 kHz 单声道、立体声、5.1 和 7.1，以及 192 kHz 立体声。限独立声道、直接映射、完整帧。支持同精度分层逆下混。带 Core 差值时用 `dts-xll-core` |
 | [DTS:X 固定高度](formats/dts.md#固定-714-的数值规则) | DCA 自动呈现或原生 `dts-fixed-heights`。特定 48 kHz、24 位、每 AU 512 样本的 7.1.4 呈现。独立解码四路高度、移除兼容床中的折叠信号。原生固定高度要求每个 AU 都有四路高度。兼容床呈现可单独交付 7.1 | 合成母带逐样本对照。DCA 冷启动残差需要预卷。通用对象定位、动态轨迹与商业发行覆盖待验 |
 | [DTS-HD Objects v1](formats/dts.md#dts-hd-objects-v1) | 在双层 Mode 1 基础上增加单层 D0 的 5.1 床加一点，以及 D1 Mode 0 的 7.1.4 床加两点。逐帧报告折叠方式 | 单层 D0 使用显式行。D1 Mode 0 按位置估算，连续帧与预卷传递增益。商业发行流及极区动态轨迹待验 |
 | [DTS-HD 扩展源](formats/dts.md#lcr-分量与五点混合场景) | 7.1.4 床加 D0 的 C、L、R 三条分量或 D4 的五个点。区分声明数和波形数，报告位置估算项 | 自写码流和独立解码器对照。D4 按索引保留位置目标。真实发行流的混合模式与连续运动仍待核对 |

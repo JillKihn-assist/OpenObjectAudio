@@ -56,6 +56,8 @@ DTS_HD_OBJECT_SCENE = 16
 DTS_HD_EXPANDED_SOURCES = 32
 DTS_NATIVE_CORE = 64
 DTS_NATIVE_VQ = 128
+DTS_NATIVE_X96 = 256
+DTS_NATIVE_XCH = 512
 BASE_AUDIO = 1
 INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
@@ -433,8 +435,16 @@ class Library:
         """Whether native Core decoding includes ADPCM and high-frequency vector quantization."""
         return self._dts_capability(18, DTS_NATIVE_VQ)
 
+    def can_decode_dts_native_x96(self) -> bool:
+        """Whether native_96_24_v1 can decode the Core X96 extension."""
+        return self._dts_capability(19, DTS_NATIVE_X96)
+
+    def can_decode_dts_native_xch(self) -> bool:
+        """Whether native_es_v1 can decode the Core XCh extension."""
+        return self._dts_capability(19, DTS_NATIVE_XCH)
+
     def can_clone_dts_native_core(self) -> bool:
-        """Whether this library can snapshot all four native Core presentations."""
+        """Whether this library can snapshot its supported native Core presentations."""
         return "dts_clone" in self._calls and self._dts_capability(18, DTS_NATIVE_CORE | SCENE_CLONEABLE)
 
     def can_clone(self, feature: str) -> bool:
@@ -471,6 +481,8 @@ class Library:
                 "dts_hd_expanded_sources": self.can_decode_dts_hd_expanded_sources(),
                 "dts_native_core": self.can_decode_dts_native_core(),
                 "dts_native_vq": self.can_decode_dts_native_vq(),
+                "dts_native_x96": self.can_decode_dts_native_x96(),
+                "dts_native_xch": self.can_decode_dts_native_xch(),
                 "dts_native_clone": self.can_clone_dts_native_core(),
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),

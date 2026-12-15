@@ -45,6 +45,22 @@ void CoreLfe::reference(std::span<const std::int32_t> input, std::span<std::int3
         }
     }
 }
+
+void CoreLfe::reference96(std::span<const std::int32_t> input, std::span<std::int32_t> pcm) {
+    // TS 102 114 §6.2.4.7 places the 2x stage after 64x reconstruction.
+    // Stage the 48 kHz samples in the upper half for forward expansion in place.
+    const auto base = pcm.last(input.size() * 64);
+    reference(input, base);
+    auto out = pcm.begin();
+    for (const auto current : base) {
+        // XLL residual probes give complementary Q23 weights 2097471 and
+        // 6291137. Round the two phases independently across frame boundaries.
+        const auto step = std::int64_t{current - previous_} * 2097471;
+        *out++ = previous_ + static_cast<std::int32_t>((step + (1 << 22)) >> 23);
+        *out++ = current + static_cast<std::int32_t>((-step + (1 << 22)) >> 23);
+        previous_ = current;
+    }
+}
 #endif
 
 } // namespace ooa::dts

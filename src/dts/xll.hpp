@@ -38,6 +38,14 @@ struct Mapping {
 };
 std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, unsigned preceding, unsigned width);
 
+// Table 8-4. The extra frequency band bit follows the channel mapping.
+inline unsigned read_band_count(BitReader& bits, unsigned rate) {
+    if (rate <= 96000) return 1;
+    std::uint64_t extra;
+    if (!bits.read(1, extra)) return 0;
+    return extra ? 4 : 2;
+}
+
 // TS 102 114 Table 8-1. The carriers bound the reader to the
 // CRC-protected fields between SYNCXLL and the checksum.
 inline void read_common(auto& header, DtsXllFrame& xll) {
@@ -64,18 +72,28 @@ struct Split {
     unsigned width{}, discarded{}, shift{};
 };
 
-struct ChannelSet {
-    unsigned channels{}, bits{}, storage_bits{}, allocation_bits{}, max_order{};
-    unsigned speaker_mask{}; // Direct speaker feeds in the main XLL stream.
-    unsigned residual_mask{}; // Original set order. Each set bit needs the corresponding Core signal.
-    bool primary{};
-    std::optional<Fields> downmix; // Borrowed supplementary matrix in original channel order.
+struct Band {
+    unsigned max_order{};
     unsigned lsb_bytes{}; // Per segment, excluding any CRC.
     std::array<Split, 16> split{}; // Original channel order after pairwise reconstruction.
     std::array<unsigned, 16> order{};
     std::array<std::int32_t, 8> pair_gain{};
     std::array<Predictor, 16> predictors{};
     std::array<std::span<std::int32_t>, 16> pcm{}; // Signed source precision, one frame per original channel.
+};
+
+// The base band is present in every carrier. Dual-band sets add a
+// separately predicted upper band and a per-channel synthesis history.
+struct ChannelSet : Band {
+    unsigned channels{}, bits{}, storage_bits{}, allocation_bits{};
+    unsigned speaker_mask{}; // Direct speaker feeds in the main XLL stream.
+    unsigned residual_mask{}; // Original set order. Each set bit needs the corresponding Core signal.
+    bool primary{};
+    std::optional<Fields> downmix; // Borrowed supplementary matrix in original channel order.
+    unsigned bands{1};
+    Band upper{};
+    bool upper_downmix{};
+    std::array<std::array<std::int32_t, 7>, 16> history{};
 };
 
 // Main beds use direct speaker masks. Other carriers have their own bindings.
@@ -85,7 +103,7 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
 
 // One set per HD extension layer, up to three per bed and two per UHD audio chunk.
 // The return value is any remaining payload after the final coded segment.
-Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<const ChannelSet> sets,
+Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<ChannelSet> sets,
                       Carrier carrier);
 
 } // namespace ooa::dts::xll

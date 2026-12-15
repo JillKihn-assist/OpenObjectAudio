@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 18u
+#define OOA_ABI_MINOR 19u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -692,14 +692,20 @@ enum {
        sources. Keep object_count zero. */
     OOA_DTS_HD_EXPANDED_SOURCES = 32u,
     /* ABI 1.17. Query OOA_CAP_DTS_DECODE with this flag alone for
-       the native Core presentations, independently of FFmpeg DCA.
+       native presentations 5..8, independently of FFmpeg DCA.
        ABI 1.18. Combine with OOA_SCENE_CLONEABLE to query dts_clone
-       for all four native Core presentations. */
+       for supported native Core presentations. */
     OOA_DTS_NATIVE_CORE = 64u,
     /* ABI 1.18. Query OOA_CAP_DTS_DECODE with this flag alone for
        native Core ADPCM, high-frequency VQ and the 64x XLL LFE reference.
        Native Core readers continue to use zero config flags. */
-    OOA_DTS_NATIVE_VQ = 128u
+    OOA_DTS_NATIVE_VQ = 128u,
+    /* ABI 1.19. Query OOA_CAP_DTS_DECODE with this flag alone for
+       OOA_DTS_NATIVE_96_24_V1. X96 requires the native Core VQ tables. */
+    OOA_DTS_NATIVE_X96 = 256u,
+    /* ABI 1.19. Query OOA_CAP_DTS_DECODE with this flag alone for
+       OOA_DTS_NATIVE_ES_V1 with a discrete XCh extension. */
+    OOA_DTS_NATIVE_XCH = 512u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1270,7 +1276,14 @@ enum {
     OOA_DTS_NATIVE_CORE_V1 = 5,       /* Core channels. */
     OOA_DTS_NATIVE_XLL_CORE_V1 = 6,   /* XLL bed with Core residual support. */
     OOA_DTS_NATIVE_HD_OBJECTS_V1 = 7, /* XLL bed and separate HD objects. */
-    OOA_DTS_NATIVE_FIXED_HEIGHTS_V1 = 8 /* Fixed 7.1.4 only, no compatibility fallback. */
+    OOA_DTS_NATIVE_FIXED_HEIGHTS_V1 = 8, /* Fixed 7.1.4 only, no compatibility fallback. */
+    /* ABI 1.19. Requires an X96 extension. Delivers 96 kHz channels
+       normalized from signed Q23 and reports OOA_DTS_96_24. Keep
+       required_flags and object_count zero. */
+    OOA_DTS_NATIVE_96_24_V1 = 9,
+    /* ABI 1.19. Requires XCh and reports OOA_DTS_ES. Keep
+       required_flags and object_count zero. */
+    OOA_DTS_NATIVE_ES_V1 = 10
 };
 /* ABI 1.14. How HD point contributions were removed from the bed. */
 enum {
@@ -1532,7 +1545,7 @@ typedef struct {
        changing just the epoch. The copy has independent ownership, including
        any partial input or pending audio. Release with the usual destroy
        function. The source must be live. Errors clear the destination.
-       dts_clone accepts OOA_DTS_UHD_OBJECTS and, since ABI 1.18, all four
+       dts_clone accepts OOA_DTS_UHD_OBJECTS and, since ABI 1.18, supported
        native Core presentations. It preserves decoder history, preroll
        phase and partial input. These readers return OOA_INVALID_STATE once
        draining or after a stream error. DCA readers return OOA_UNSUPPORTED.

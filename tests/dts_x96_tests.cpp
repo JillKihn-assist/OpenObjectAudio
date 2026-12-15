@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "../src/dts/core.hpp"
+#include "fixtures/dts_audio.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace {
+using namespace ooa;
+using namespace dts_fixture;
+using dts::CoreExtension;
+using dts::CoreSubbands;
+
+#define CHECK(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (false)
+
+// Two subframes. The first channel has a pulse in its upper band, the
+// second copies it by intensity coding. Revision 1 also corrects band 0.
+void set_header(Bits& b, unsigned revision) {
+    b.put(1, 0);
+    if (revision == 1) b.put(5, 0);
+    b.put(6, 32); b.put(6, 31); // Last independent band per channel
+    b.put(3, 0); b.put(3, 1);
+    b.put(3, 5); b.put(3, 5); // Linear scales
+    b.put(3, 7); b.put(3, 7); // Linear allocations
+    b.put(24, 0xffffff);
+}
+
+void audio(Bits& b, unsigned revision, unsigned allocation = 3, bool predict = false) {
+    const unsigned first = revision == 1 ? 0 : 32;
+    const unsigned bands = 33 + 32 - 2 * first;
+    for (unsigned sf = 0; sf < 2; ++sf) {
+        for (unsigned n = 0; n < bands; ++n) b.put(1, predict && sf == 0);
+        if (predict && sf == 0) b.put(12, 0); // D.10.1 address zero
+        for (unsigned n = 0; n < bands; ++n) b.put(3, allocation);
+        for (unsigned last : {32u, 31u})
+            for (unsigned n = first; n <= last; ++n)
+                b.put(6, n == 0 ? 62 : 46); // A full-scale correction crosses the Q23 limit.
+        b.put(3, 5); b.put(6, 0); // Joint gain 1
+        for (unsigned last : {32u, 31u}) {
+            for (unsigned n = first; n <= last; ++n) {
+                if (allocation == 0) continue;
+                if (allocation == 1) {
+                    b.put(10, 1);
+                    continue;
+                }
+                // Base-five packet, zero is digit 2. Opposite signs on
+                // opposite channels in the lower band.
+                const bool positive = (last == 32) != (sf == 1);
+                const int delta = n == 0 || n == 32 ? (positive ? 1 : -1) : 0;
+                b.put(10, static_cast<unsigned>(312 + delta)); b.put(10, 312);
+            }
+        }
+        b.put(16, 0xffff);
+    }
+}
+
+Bytes embedded(unsigned revision) {
+    auto packet = core(192 + 640);
+    packet[10] |= 0x50;
+    Bits tail;
+    tail.put(32, 0x1d95f262); tail.put(12, 639); tail.put(4, revision);
+    set_header(tail, revision);
+    audio(tail, revision);
+    CHECK(tail.data.size() <= 640);
+    std::ranges::copy(tail.data, packet.begin() + 192);
+    return packet;
+}
+
+// Tables 6-3/4. Include both nested header checksums and bound the
+// audio by its own set length, independently of the component length.
+Bytes external(unsigned allocation = 3, bool predict = false) {
+    Bits set;
+    set.put(7, 9);
+    set_header(set, 8);
+    set.crc();
+    CHECK(set.data.size() == 10);
+    Bits payload;
+    audio(payload, 8, allocation, predict);
+    Bits frame;
+    frame.put(32, 0x1d95f262); frame.put(6, 9); frame.put(4, 8);
+    frame.put(1, 1); frame.put(2, 0);
+    frame.put(12, 9 + static_cast<unsigned>(payload.data.size()));
+    frame.put(3, 1);
+    frame.crc(4);
+    frame.data.insert(frame.data.end(), set.data.begin(), set.data.end());
+    frame.data.insert(frame.data.end(), payload.data.begin(), payload.data.end());
+    return frame.data;
+}
+
+// Stereo Core followed by one external X96 component. The active asset
+// and speaker groups are inherited when static fields are omitted.
+Bytes access_unit(unsigned groups = 2, unsigned rate = 13, bool active = true, bool inherit = false) {
+    const auto payload = external();
+    const auto size = static_cast<unsigned>(payload.size());
+    Bits h;
+    h.put(32, 0x64582025); h.put(11, 0); h.put(8, 35); h.put(16, size + 35);
+    h.put(1, !inherit);
+    if (!inherit) {
+        h.put(2, 2); h.put(10, 0); h.put(1, 1); h.put(8, active); h.put(1, 0);
+    }
+    h.put(16, size - 1);
+    const auto end = h.count + 16 * 8;
+    h.put(9, 15); h.put(3, 0);
+    if (!inherit) {
+        h.put(3, 0); h.put(5, 23); h.put(4, rate); h.put(8, 1);
+        h.put(1, 1); h.put(1, 1); h.put(2, 0); h.put(4, groups); h.put(3, 0);
+    }
+    h.put(4, 0); h.put(12, 0x081); h.put(12, size - 1);
+    while (h.count < end) h.put(1, 0);
+    h.put(1, 1); h.put(5, 0);
+    h.data.resize(34);
+    h.crc(5);
+    auto bytes = core();
+    bytes.insert(bytes.end(), h.data.begin(), h.data.end());
+    bytes.insert(bytes.end(), payload.begin(), payload.end());
+    return bytes;
+}
+
+void presentation() {
+    using dts::CoreDecoder;
+    constexpr auto mode = CoreDecoder::Output::x96;
+    CoreDecoder decoder(mode);
+    const auto first = decoder.decode(access_unit());
+    CHECK(first && first.channels == 2 && first.sample_rate == 96000 && first.frames == 1024);
+    CHECK(first.pcm == CoreDecoder(mode).decode(embedded(8)).pcm);
+    const auto next = access_unit(2, 13, true, true);
+    CHECK(decoder.decode(next));
+    decoder.reset();
+    CHECK(!decoder.decode(next));
+    for (const auto& au : {access_unit(4), access_unit(2, 12), access_unit(2, 13, false)}) {
+        CHECK(inspect_dts_access_unit(au, true).status == DtsProbeStatus::frame_ready);
+        const auto result = CoreDecoder(mode).decode(au);
+        CHECK(!result && result.pcm.empty());
+    }
+    CHECK(CoreDecoder(mode).decode(embedded(9)).failure == DtsDecodeFailure::unsupported);
+}
+
+void vector_history() {
+    CoreSubbands decoder;
+    auto bytes = core();
+    bytes[10] |= 1; // HFLAG
+    const auto frame = probe_dts_frame(bytes, true).frame;
+    const auto vectors = decoder.decode(frame, CoreExtension::x96, external(1));
+    // HFREQ address 1 starts at -4 in Q4. With one group per subframe,
+    // both subframes start at the beginning of their respective vector.
+    const auto& plane = vectors.x96.at(0);
+    CHECK(plane.at(0)[32] == -36136 && plane.at(8)[32] == -36136);
+    const auto continuation = external(3, true);
+    const auto warm = decoder.decode(frame, CoreExtension::x96, continuation);
+    const auto cold = CoreSubbands{}.decode(frame, CoreExtension::x96, continuation);
+    CHECK(cold.x96[0][0][32] == 144544);
+    const auto dot = 9928LL * plane[15][32] - 2618LL * plane[14][32] -
+                     1093LL * plane[13][32] - 1263LL * plane[12][32];
+    CHECK(warm.x96[0][0][32] == 144544 + ((dot + 4096) >> 13));
+    for (unsigned i = 0; i < 16; ++i) CHECK(warm.x96[1][i][32] == warm.x96[0][i][32]);
+    bytes[10] &= 0xfe;
+    CHECK(decoder.decode(frame, CoreExtension::x96, continuation).x96 == cold.x96);
+}
+
+dts::CoreBands decode(const Bytes& packet, const Bytes& exss = {}) {
+    const auto probe = probe_dts_frame(packet, true);
+    CHECK(probe.status == DtsProbeStatus::frame_ready);
+    return CoreSubbands{}.decode(probe.frame, CoreExtension::x96, exss);
+}
+
+void waveform() {
+    const auto original = embedded(1);
+    const auto base = CoreSubbands{}.decode(probe_dts_frame(original, true).frame);
+    const auto low = decode(original);
+    const auto high = decode(embedded(8));
+    const auto outside = decode(core(), external());
+    CHECK(base.x96.empty() && low.channels == base.channels && high.channels == base.channels);
+    CHECK(low.x96.size() == 2 && high.x96.size() == 2 && outside.x96 == high.x96);
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        CHECK(low.x96[ch].size() == 16 && high.x96[ch].size() == 16);
+        for (unsigned i = 0; i < 16; ++i) {
+            const int sign = i == 0 ? 1 : i == 8 ? -1 : 0;
+            const int correction = (ch ? -sign : sign) * 8317638;
+            CHECK(low.x96[ch][i][0] == base.channels[ch][i][0] + correction);
+            CHECK(high.x96[ch][i][0] == base.channels[ch][i][0]);
+            const int pulse = sign * 144544;
+            CHECK(low.x96[ch][i][32] == pulse && high.x96[ch][i][32] == pulse);
+        }
+    }
+}
+
+void reject(const Bytes& component, bool unsupported = false) {
+    try {
+        (void)decode(core(), component);
+    } catch (std::string_view error) {
+        CHECK(error.starts_with("unsupported_") == unsupported);
+        return;
+    }
+    throw std::runtime_error("unexpected X96 output");
+}
+
+void boundaries() {
+    const auto data = external();
+    for (auto end = data.begin() + 1; end != data.end(); ++end) reject(Bytes(data.begin(), end));
+    for (unsigned i : {9U, 19U, static_cast<unsigned>(data.size() - 2)}) {
+        auto broken = data;
+        broken[i] ^= 0x80; // Component CRC, set CRC and final DSYNC
+        reject(broken);
+    }
+    reject({}, true);
+    reject(external(0), true); // Noise substitution has no deterministic XLL reference.
+}
+} // namespace
+
+int main() {
+    presentation();
+    waveform();
+    vector_history();
+    boundaries();
+}

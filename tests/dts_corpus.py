@@ -115,10 +115,15 @@ def check(tool, path, ffmpeg, native=False):
                 rms = compare_wave(path.parent / 'reference' / f'{path.stem}_LFE.wav',
                                    core, 3, rate, delay, length, False)
                 print(f'{path.stem} Core LFE vs independent WAV: RMS {rms:.3f} LSB')
-        if profile != 'hd_ma' or rate != 48000 or (has_core and stream[10] & 16):
-            return int(has_core), 0
-        mode = 'dts-xll-core' if has_core else 'dts-xll'
-        profile = 'native_xll_core' if has_core else 'native_xll_bed'
+        if profile == 'hd_ma':
+            mode = 'dts-xll-core' if has_core else 'dts-xll'
+            profile = 'native_xll_core' if has_core else 'native_xll_bed'
+        elif profile == 'es':
+            mode, profile = 'dts-es', 'native_es'
+        elif profile == '96_24' or path.stem.startswith('x96_xch_'):
+            mode, profile = 'dts-96-24', 'native_96_24'
+        else:
+            return int(has_core), 0, 0
     raw, meta = worker(tool, mode, stream, 'decode')
 
     roles = [ALIASES.get(s, s) for s in meta['speakers']]
@@ -132,7 +137,7 @@ def check(tool, path, ffmpeg, native=False):
             (rate, frames, channels, units) or delay + length > frames):
         raise AssertionError(f'{path} incompatible decoded presentation {meta}')
 
-    lossless = native or profile == 'hd_ma'
+    lossless = profile in ('hd_ma', 'native_xll_core', 'native_xll_bed')
     if meta['backend_profile'] != profile or (not lossless and meta['fallback_units']):
         raise AssertionError(f'{path} unexpected profile {meta["backend_profile"]}')
     pcm = list(struct.iter_unpack(f'<{channels}f', raw))
@@ -142,7 +147,27 @@ def check(tool, path, ffmpeg, native=False):
         scores.append(f'{role}={rms:.3f}')
     match = 'exact' if lossless else 'RMS (LSB) ' + ' '.join(scores)
     comparison = ''
-    if ffmpeg and not native:
+    if ffmpeg and native and not lossless:
+        args = [ffmpeg, '-nostdin', '-v', 'error', '-xerror']
+        cmd = ['-f', 'dts', '-i', '-', '-f', 'f32le', '-']
+        fixed = subprocess.check_output([*args, '-flags', '+bitexact', *cmd], input=stream)
+        # The 48 kHz Core and ES LFE use D.8. The 96/24 reader uses
+        # fixed 64x interpolation followed by the two-phase 2x filter.
+        if profile == 'native_es':
+            lfe = subprocess.check_output([*args, '-cpuflags', '0', *cmd], input=stream)
+        else:
+            lfe = fixed
+        if len(raw) != len(fixed) or len(raw) != len(lfe):
+            raise AssertionError(f'{path}: extension reference length mismatch')
+        fmt = f'<{channels}f'
+        for t, (actual, ref, low) in enumerate(zip(pcm, struct.iter_unpack(fmt, fixed), struct.iter_unpack(fmt, lfe))):
+            for i, role in enumerate(roles):
+                reference = (low if role == 'LFE' else ref)[layout.index(role)]
+                tolerance = 2 if role == 'LFE' and profile == 'native_es' else 0
+                if not abs(actual[i] - reference) * 2**23 <= tolerance:
+                    raise AssertionError(f'{path}: {role} extension mismatch at sample {t}')
+        comparison = ', extension reference matched'
+    elif ffmpeg and not native:
         reference = subprocess.check_output([
             ffmpeg, '-v', 'error', '-nostdin', '-xerror', '-cpuflags', '0',
             '-f', 'dts', '-i', 'pipe:0', '-f', 'f32le', 'pipe:1'], input=stream)
@@ -155,7 +180,7 @@ def check(tool, path, ffmpeg, native=False):
     print(f'{path.stem} {meta["backend_profile"]} {rate} Hz {channels} ch '
           f'{length} frames after {delay} delay, fallback {meta["fallback_units"]}, {match}{comparison}')
     if native:
-        return int(has_core), channels * length
+        return int(has_core), channels * length if lossless else 0, int(not lossless)
 
 
 if __name__ == '__main__':
@@ -163,14 +188,14 @@ if __name__ == '__main__':
     parser.add_argument('tool', type=Path)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--ffmpeg')
-    parser.add_argument('--native', action='store_true', help='verify the native Core and single-band XLL subset')
+    parser.add_argument('--native', action='store_true', help='verify native Core, XCh, X96 and all nine XLL streams')
     args = parser.parse_args()
     paths = sorted(args.directory.glob('*.dtshd'))
     if len(paths) != 19:
         parser.error(f'expected the 19 dcadec samples, found {len(paths)}')
     results = [check(args.tool.resolve(), path, args.ffmpeg, args.native) for path in paths]
     if args.native:
-        core_files, lossless_samples = map(sum, zip(*results))
-        if (core_files, lossless_samples) != (18, 57344):
-            raise AssertionError(f'unexpected native coverage: {core_files} Core, {lossless_samples} XLL samples')
-        print(f'{core_files} Core streams, {lossless_samples} independent lossless WAV samples exact')
+        core_files, lossless_samples, extensions = map(sum, zip(*results))
+        if (core_files, lossless_samples, extensions) != (18, 227328, 3):
+            raise AssertionError(f'unexpected coverage: {core_files} Core, {lossless_samples} XLL, {extensions} extended')
+        print(f'{core_files} Core streams, {extensions} extensions, {lossless_samples} independent WAV samples exact')

@@ -13,13 +13,14 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         return status;
     const bool scene = q.feature == OOA_CAP_SCENE_RENDER || q.feature == OOA_CAP_SCENE_BINAURAL;
     constexpr uint32_t scene_flags = OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE;
-    const bool native_core = q.required_flags == OOA_DTS_NATIVE_CORE ||
+    const bool native_core = q.required_flags == OOA_DTS_NATIVE_CORE || q.required_flags == OOA_DTS_NATIVE_XCH ||
                              q.required_flags == (OOA_DTS_NATIVE_CORE | OOA_SCENE_CLONEABLE);
     if (q.required_flags &&
         !(scene && (q.required_flags & ~scene_flags) == 0) &&
         !(q.feature == OOA_CAP_DTS_DECODE &&
           (q.required_flags == OOA_DTS_MODE1_SCENE || q.required_flags == OOA_DTS_HD_OBJECT_SCENE ||
-           q.required_flags == OOA_DTS_HD_EXPANDED_SOURCES || native_core || q.required_flags == OOA_DTS_NATIVE_VQ)) &&
+           q.required_flags == OOA_DTS_HD_EXPANDED_SOURCES || native_core || q.required_flags == OOA_DTS_NATIVE_VQ ||
+           q.required_flags == OOA_DTS_NATIVE_X96)) &&
         !(q.feature == OOA_CAP_DTS_UHD_OBJECTS &&
           (q.required_flags & ~(scene_flags | OOA_DTS_SELECT_OBJECTS)) == 0) &&
         !(q.feature == OOA_CAP_TRUEHD_DECODE && q.required_flags == OOA_TRUEHD_NATIVE_RATES) &&
@@ -38,6 +39,10 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         } else if (q.required_flags == OOA_DTS_NATIVE_VQ) {
 #ifdef OOA_HAVE_DTS_VQ
+            result.supported = 1;
+#endif
+        } else if (q.required_flags == OOA_DTS_NATIVE_X96) {
+#if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
             result.supported = 1;
 #endif
         } else {

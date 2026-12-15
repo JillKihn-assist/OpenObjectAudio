@@ -36,12 +36,13 @@ struct Bits {
 
 // TS 102 114 §5. Two 256-sample subframes, one active subband per
 // primary channel. Signed 8-bit samples, no predictors or Huffman coding.
-inline Bytes core(unsigned size = 192, bool surround = false, unsigned amplitude = 16) {
+inline Bytes core(unsigned size = 192, bool surround = false, unsigned amplitude = 16,
+                  unsigned frequency_code = 13) {
     const unsigned channels = surround ? 5 : 2;
     Bits b;
     b.put(32, 0x7ffe8001);
     b.put(7, 0x7e); b.put(7, 15); b.put(14, size - 1);
-    b.put(6, surround ? 9 : 2); b.put(4, 13); b.put(5, 29);
+    b.put(6, surround ? 9 : 2); b.put(4, frequency_code); b.put(5, 29);
     b.put(10, 0); b.put(2, surround ? 2 : 0); b.put(2, 0);
     b.put(4, 7); b.put(11, 0);
     b.put(4, 1); b.put(3, channels - 1);
@@ -91,7 +92,8 @@ struct HeightCoding {
 
 template <class Signal = decltype(&sample)>
 inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned storage,
-                        bool scalable = false, HeightCoding coding = {}, Signal signal = sample) {
+                        bool scalable = false, HeightCoding coding = {}, Signal signal = sample,
+                        unsigned rate_code = 12, unsigned segment_samples = 256) {
     const auto precision = [&](const Set& s) {
         return s.precision ? s.precision : coding.precision ? coding.precision : storage;
     };
@@ -103,7 +105,7 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
                              + (scalable ? 2 + s.channels : 0) + extra;
         h.put(10, bytes - 1); h.put(4, s.channels - 1);
         h.put(s.channels, (1U << s.channels) - 1 - s.residual);
-        h.put(5, precision(s) - 1); h.put(5, storage - 1); h.put(4, 12);
+        h.put(5, precision(s) - 1); h.put(5, storage - 1); h.put(4, rate_code);
         h.put(4, 0);
         if (s.mask) {
             h.put(1, !s.first_channel);
@@ -122,7 +124,7 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
         h.put(1, 0);
         for (unsigned c = 0; c < s.channels; ++c) h.put(6, 0);
         if (scalable) {
-            h.put(16, s.channels * 256 * coding.low_bits / 8);
+            h.put(16, s.channels * segment_samples * coding.low_bits / 8);
             for (unsigned c = 0; c < s.channels; ++c) h.put(4, coding.low_bits);
             h.put(4 * s.channels, 0); // No bit-width reduction.
         }
@@ -132,7 +134,8 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
     }
     Bits navi;
     for (unsigned block = 0; block < 2; ++block)
-        for (const auto& s : sets) navi.put(16, (block ? 0 : 1) + s.channels * 256 * precision(s) / 8);
+        for (const auto& s : sets)
+            navi.put(16, (block ? 0 : 1) + s.channels * segment_samples * precision(s) / 8);
     navi.crc();
     append(navi);
     const unsigned width = storage > 16 || sets.size() > 1 ? 5 : 4;
@@ -145,8 +148,8 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
             if (!block) segment.put(width, 0);
             segment.put(width, high_bits - 1);
             for (unsigned c = 0; c < s.channels; ++c)
-                for (unsigned i = 0; i < 256; ++i) {
-                    const auto v = signal(s.first_channel + c, i + block * 256);
+                for (unsigned i = 0; i < segment_samples; ++i) {
+                    const auto v = signal(s.first_channel + c, i + block * segment_samples);
                     const auto high = v >> coding.low_bits;
                     segment.put(high_bits, static_cast<unsigned>(high < 0 ? -2 * high - 1 : 2 * high));
                     low.put(coding.low_bits, static_cast<unsigned>(v));
@@ -172,12 +175,13 @@ inline BedMasks bed_masks(unsigned channels) {
     }
 }
 
-inline Bytes xll_frame(const Bytes& body, unsigned set_count, bool scalable = false) {
+inline Bytes xll_frame(const Bytes& body, unsigned set_count, bool scalable = false,
+                       unsigned log2_segment_samples = 8, unsigned band_crc = 0) {
     Bits common;
     common.put(32, 0x41a29547); common.put(4, 0);
     common.put(8, 13); common.put(5, 15); common.put(16, 13 + static_cast<unsigned>(body.size()));
-    common.put(4, set_count - 1); common.put(4, 1); common.put(4, 8);
-    common.put(5, 15); common.put(3, scalable); common.put(5, 10);
+    common.put(4, set_count - 1); common.put(4, 1); common.put(4, log2_segment_samples);
+    common.put(5, 15); common.put(2, band_crc); common.put(1, scalable); common.put(5, 10);
     if (scalable) common.put(4, 0); // Variable split point.
     common.crc(4);
     common.data.insert(common.data.end(), body.begin(), body.end());
@@ -211,20 +215,20 @@ inline Bytes xll(unsigned channels, unsigned bits, Heights heights, HeightCoding
 // TS 102 114 §7. One presentation with a single XLL asset in ExSS 0.
 inline Bytes wrap_xll(const Bytes& payload, unsigned channels, unsigned bits, bool with_core = false,
                       bool sync = true, unsigned duration = 512, bool static_fields = true,
-                      unsigned speaker_groups = 0) {
+                      unsigned speaker_groups = 0, unsigned rate_code = 12, unsigned reference_clock = 2) {
     const auto size = static_cast<unsigned>(payload.size());
     Bits h;
     h.put(32, 0x64582025); h.put(11, 0); h.put(8, 35); h.put(16, size + 35);
     h.put(1, static_fields);
     if (static_fields) {
-        h.put(2, 2); h.put(3, duration / 512 - 1); h.put(7, 0);
+        h.put(2, reference_clock); h.put(3, duration / 512 - 1); h.put(7, 0);
         h.put(1, 1); h.put(8, 1); h.put(1, 0);
     }
     h.put(16, size - 1);
     const auto end = h.count + 16 * 8;
     h.put(9, 15); h.put(3, 0);
     if (static_fields) {
-        h.put(3, 0); h.put(5, bits - 1); h.put(4, 12); h.put(8, channels - 1);
+        h.put(3, 0); h.put(5, bits - 1); h.put(4, rate_code); h.put(8, channels - 1);
         h.put(1, 1);
         if (channels > 2) h.put(1, 0);
         if (channels > 6) h.put(1, 0);

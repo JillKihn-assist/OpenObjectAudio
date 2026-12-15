@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fixtures/dts_mode1.hpp"
+#include "fixtures/dts_xch.hpp"
 #include "fixtures/dts_uhd_object_stream.hpp"
 #include "fixtures/dts_uhd_multipoint.hpp"
 #include "fixtures/dts_uhd_groups.hpp"
@@ -54,6 +55,40 @@ static Bytes predicted_core(unsigned frame, bool surround) {
     }
     b.data.resize(192);
     return b.data;
+}
+
+// TS 102 114 tables 5-21, 5-29 and 6-1. One full-rate front centre
+// channel with independent low and high pulses in each subframe.
+static Bytes x96_frame(unsigned index) {
+    Bits low, high;
+    low.put(32, 0x7ffe8001); low.put(7, 0x7e); low.put(7, 15); low.put(14, 1023);
+    low.put(6, 0); low.put(4, 13); low.put(5, 7);
+    low.put(5, 0); low.put(3, 2); low.put(1, 1); low.put(4, 0);
+    low.put(1, 0); low.put(4, 7); low.put(2, 0); low.put(3, 6); low.put(6, 0);
+    low.put(4, 1); low.put(3, 0); low.put(5, 30); low.put(5, 31);
+    low.put(5, 0); low.put(3, 5); low.put(3, 6); low.put(24, 0xffffff);
+    high.put(32, 0x1d95f262); high.put(12, 511); high.put(4, 8);
+    high.put(1, 0); high.put(6, 63); high.put(3, 0);
+    high.put(3, 5); high.put(3, 7); high.put(12, 0xfff);
+    for (unsigned sf : {0u, 1u}) {
+        low.put(5, 0);
+        for (Bits* bits : {&low, &high}) {
+            const bool upper = bits == &high;
+            bits->put(32, 0);
+            for (unsigned i = 0; i < 32; ++i) bits->put(upper ? 3 : 5, upper ? 3 : 2);
+            for (unsigned i = 0; i < 32; ++i) bits->put(6, 48 + index);
+            const unsigned pulse = upper ? 31 - index : index;
+            for (unsigned band = 0; band < 32; ++band) {
+                bits->put(10, band == pulse && !sf ? 313 : 312);
+                bits->put(10, band == pulse && sf ? 187 : 312);
+            }
+            bits->put(16, 0xffff);
+        }
+    }
+    low.data.resize(512);
+    high.data.resize(512);
+    mode1::append(low.data, high.data);
+    return low.data;
 }
 
 static Bytes scale_sweep() {
@@ -155,5 +190,11 @@ int main(int argc, char** argv) {
     Bytes stereo;
     for (unsigned i = 0; i < 3; ++i) mode1::append(stereo, predicted_core(i, false));
     write("adpcm.dts", stereo, 1);
+    Bytes high_rate;
+    for (unsigned i = 0; i < 3; ++i) mode1::append(high_rate, x96_frame(i));
+    write("x96.dts", high_rate, 1);
+    Bytes es;
+    for (unsigned i = 0; i < 3; ++i) mode1::append(es, xch(i));
+    write("xch.dts", es, 1);
     write("residual.dts", presentation(Heights::residual_bed), 1);
 }

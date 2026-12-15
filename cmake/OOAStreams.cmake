@@ -7,7 +7,7 @@ function(ooa_stream_module name)
 endfunction()
 
 ooa_stream_module(dts src/dts/probe.cpp src/dts/hd.cpp src/dts/access_unit.cpp
-    src/dts/framer.cpp src/dts/uhd_directory.cpp src/dts/uhd.cpp
+    src/dts/framer.cpp src/dts/uhd_directory.cpp src/dts/uhd.cpp src/dts/xll_synthesis.cpp
     src/dts/uhd_config.cpp src/dts/uhd_mp4.cpp src/dts/xll.cpp src/dts/xll_bed.cpp src/dts/height.cpp
     src/dts/hd_objects.cpp src/dts/hd_fold.cpp src/dts/hd_unfold.cpp src/dts/scene.cpp)
 ooa_stream_module(dts_uhd_scene src/dts/uhd_objects.cpp
@@ -39,12 +39,14 @@ if(OOA_DTS_CORE_TABLES_DIR)
     file(READ "${ooa_dts_pin_file}" ooa_dts_pin)
     string(JSON ooa_dts_expected_pdf GET "${ooa_dts_pin}" pdf_sha256)
     string(JSON ooa_dts_expected_header GET "${ooa_dts_pin}" header_sha256)
+    string(JSON ooa_dts_legacy_header GET "${ooa_dts_pin}" legacy_header_sha256)
     file(READ "${ooa_dts_table_receipt}" ooa_dts_provenance)
     string(JSON ooa_dts_pdf_hash GET "${ooa_dts_provenance}" pdf_sha256)
     string(JSON ooa_dts_recorded GET "${ooa_dts_provenance}" output_sha256 ooa_dts_tables.hpp)
     file(SHA256 "${ooa_dts_table_header}" ooa_dts_header_hash)
     if(NOT ooa_dts_pdf_hash STREQUAL ooa_dts_expected_pdf
-       OR NOT ooa_dts_header_hash STREQUAL ooa_dts_expected_header
+       OR (NOT ooa_dts_header_hash STREQUAL ooa_dts_expected_header AND
+           NOT ooa_dts_header_hash STREQUAL ooa_dts_legacy_header)
        OR NOT ooa_dts_recorded STREQUAL ooa_dts_header_hash)
         message(FATAL_ERROR "Regenerate DTS Core tables from ETSI TS 102 114 with tools/extract_dts_tables.py")
     endif()
@@ -52,6 +54,11 @@ if(OOA_DTS_CORE_TABLES_DIR)
         src/dts/core_synthesis.cpp)
     target_include_directories(ooa_dts_core PRIVATE "${OOA_DTS_CORE_TABLES_DIR}")
     target_link_libraries(ooa_dts_core PRIVATE ooa_dts)
+    # The earlier, pinned Annex D header stops at D.8. Only D.9 carries
+    # the 1024-tap prototype for double-rate references.
+    if(ooa_dts_header_hash STREQUAL ooa_dts_expected_header)
+        target_compile_definitions(ooa_dts_core PUBLIC OOA_HAVE_DTS_X96)
+    endif()
     # The receipt selects the configuration even when a directory is reused.
     string(JSON ooa_dts_vq_info ERROR_VARIABLE ooa_dts_vq_error GET "${ooa_dts_provenance}" vq)
     if(NOT ooa_dts_vq_error)
@@ -68,6 +75,11 @@ if(OOA_DTS_CORE_TABLES_DIR)
         endif()
         target_compile_definitions(ooa_dts_core PUBLIC OOA_HAVE_DTS_VQ)
         set(ooa_dts_vq_test_args --vq)
+        if(ooa_dts_header_hash STREQUAL ooa_dts_expected_header)
+            target_sources(ooa_dts_core PRIVATE src/dts/core_x96.cpp)
+            set(ooa_dts_x96_enabled TRUE)
+            set(ooa_dts_vq_test_args --x96)
+        endif()
     endif()
     target_link_libraries(ooa_streams PRIVATE ooa_dts_core)
     target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_DTS_CORE)
@@ -164,9 +176,12 @@ if(BUILD_TESTING)
         endforeach()
     endif()
     if(TARGET ooa_dts_core)
-        foreach(suite IN ITEMS dts_core dts_core_lfe dts_core_subbands dts_xll_residual)
+        foreach(suite IN ITEMS dts_core dts_core_lfe dts_core_subbands dts_xll_residual dts_xch)
             ooa_stream_test(${suite} ooa_dts_core)
         endforeach()
+        if(ooa_dts_x96_enabled)
+            ooa_stream_test(dts_x96 ooa_dts_core)
+        endif()
         target_include_directories(ooa_dts_core_lfe_tests PRIVATE "${OOA_DTS_CORE_TABLES_DIR}")
         add_test(NAME ooa.dts_core_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/streams_cli.py" $<TARGET_FILE:ooa_streams>
@@ -201,6 +216,8 @@ if(BUILD_TESTING)
         ooa_stream_test(codec_workers ooa_dts_decoder)
         target_link_libraries(ooa_codec_workers_tests PRIVATE ooa_eac3_backend)
     endif()
+    ooa_stream_test(dts_xll_bands ooa_dts)
+    ooa_stream_test(dts_xll_synthesis ooa_dts)
     foreach(suite IN ITEMS dts_mode1 dts_hd_sources dts_xll_bed)
         if(TARGET ooa_dts_decoder)
             ooa_stream_test(${suite} ooa_dts_decoder)
