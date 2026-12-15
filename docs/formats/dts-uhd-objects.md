@@ -1,6 +1,6 @@
-# DTS-UHD 的 XLL 点对象
+# DTS-UHD 的 XLL 点对象与 Ambisonics 声场
 
-这条 C++20 工作线程路径处理单流中 1 至 32 个音频呈现（AP）的 DTS-UHD 点对象。支持 32、44.1、48 kHz 的基准时钟，以及同频或双倍采样率的单频带 XLL。[原生采样组装](dts.md#xll-采样精度)支持 16 至 24 个有效位、分离低位和频带校验。对象与波形的身份来自帧目录、对象元数据及 XLL 声道集。
+这条 C++20 工作线程路径处理单流中 1 至 32 个音频呈现（AP）的点对象、Ambisonics 声场及两者的组合。支持 32、44.1、48 kHz 的基准时钟，以及同频或双倍采样率的单频带 XLL。[原生采样组装](dts.md#xll-采样精度)支持 16 至 24 个有效位、分离低位和频带校验。对象与波形的身份来自帧目录、对象元数据及 XLL 声道集。
 
 [ETSI TS 103 491 V1.2.1 附录 F.3–F.4](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=270) 定义了 Profile 3 的码流、MP4 样本条目和设备要求。此路径只覆盖其中一种 XLL 组合。Profile 3 的 MP4 条目为 `dtsy`、`DecoderProfileCode=1`。通用混合标志、容器类型和声道数量各自提供的信息有限，实际对象以元数据和解码波形为准。[全声道混合的 ACE 帧目录](dts-uhd.md)和 [DTS-HD 的固定 7.1.4 高度扩展](dts.md)使用各自的解析器。
 
@@ -13,7 +13,7 @@ ooa render input.dtsuhd --target 7.1.4 --output room.wav
 ooa render input.dtsuhd --target binaural --output headphones.wav
 ```
 
-`ooa_streams` 输出的 `signals` 是各源的身份与原始峰值，`objects` 给出对应信号及各次更新的绝对样本、物理坐标和线性增益。坐标为右、前、上三个正轴。编码时间码另列为 `time_code`。完整 CLI 通过 [C ABI 1.8](../HOST_API.md#dts-的-c-接口)读取场景，扬声器渲染要求 libear，双耳限 48 kHz，另须相应的 OAR 组件。用 `ooa capabilities` 检查实际构建。
+`ooa_streams` 输出的 `signals` 列出原始波形和适配后声场分量的身份与峰值。`hoa` 给出[声场适配矩阵](#ambisonics-声场)、增益和分量顺序。`objects` 给出对应信号及各次更新的绝对样本、物理坐标和线性增益。坐标为右、前、上三个正轴。编码时间码另列为 `time_code`。完整 CLI 通过 [C ABI 1.8](../HOST_API.md#dts-的-c-接口)读取场景，扬声器渲染要求 libear，双耳限 48 kHz，另须相应的 OAR 组件。用 `ooa capabilities` 检查实际构建。
 
 ## 选择节目
 
@@ -53,8 +53,9 @@ ooa render film.mp4 --stream 1 --target 7.1.4 --output room.wav
 
 `stream` 从 0 开始，取所有 `trak` 在 `moov` 中的顺序。上例选择第二轨。存在多条可读的 DTS-UHD 轨时要指定索引。与 IAMF 混合时默认沿用 IAMF 的选择规则，与 AC-3、E-AC-3 或 TrueHD 混合时可用 `--stream` 选中 DTS-UHD 轨。
 
-[ETSI TS 103 491 附录 B](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=251) 定义了样本条目和同步规则。当前文件读取器支持自包含的 `dtsy` 音轨，含一个 `udts` 配置、一个主流及 1 至 32 个呈现，`RepresentationType=6`。单个文件须包含初始化段和所需的媒体数据。配置中的 `decoder_profile=3` 表示容器声明，帧的 `dts_profile=9` 表示 C API 的 `OOA_DTS_UHD_XLL`。
+[ETSI TS 103 491 附录 B](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=251) 定义了样本条目和同步规则。当前文件读取器支持自包含的 `dtsy` 音轨，含一个 `udts` 配置、一个主流及 1 至 32 个呈现，`RepresentationType` 可为 4（声场）、6（点对象）或 7（混合），三者的 `ChannelMask` 均为零。单个文件须包含初始化段和所需的媒体数据。配置中的 `decoder_profile=3` 表示容器声明，帧的 `dts_profile=9` 表示 C API 的 `OOA_DTS_UHD_XLL`。
 
+- [表 B-8](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=254) 的表示类型描述默认节目。轨道记录的 `uhd_representation` 来自配置，`uhd_default_representation` 来自默认节目当前帧的活动内容。声场与点对象同时活动时为 7。混合轨可分时激活单一类型。声明为 4 的轨道出现活动点对象，或声明为 6 的轨道出现活动声场时，检查和区间读取均报告冲突。按对象 ID、非默认节目选择或当前没有活动内容时，仅核对已有的时钟、波形和目录信息。元数据中的类型 7 多点对象在容器中属于点对象。
 - `tracks` 分开列出声明的采样率、呈现总数、波形总数和 MP4 样本数。`dts_uhd_presentations` 给出首帧可选序号 `presentation`、原始索引 `index` 及可选的 16 字节 `id_tag`（十六进制）。默认节目解码失败时，若首帧目录仍与多呈现配置相符，`probe=first_access_unit_directory` 保留可选列表及原诊断。此时 `codec_supported=false` 只说明默认试解未通过，其他节目可分别用 `inspect` 检查。候选轨经首个访问单元的解码和对象绑定后，报告 `codec_supported=true` 和 `probe=first_access_unit`。完整性检查需执行 `inspect`。Profile 2 的 `dtsx` 可显示配置，码流工具支持[裸流与 MP4 的实验性 ACE 解码](dts-uhd.md)。
 - 每个 MP4 样本对应一个完整访问单元。`udts` 的呈现数和样本条目的波形数按整条流逐帧校验，计入未选节目。读取器检查样本在 `mdat` 内的范围、时长、同步标记和实际帧数据。每个轨道分片在各个 `mdat` 中使用的首帧都须同步。分片之间保留对象平滑历史。`source_byte` 和错误诊断中的 `byte` 使用文件字节位置。
 - `decode_time` 采用 `time_base` 的媒体刻度，`start_sample` 与对象更新采用 PCM 样本。媒体时钟须为 44.1 或 48 kHz 基准时钟的整数倍。PCM 采样率可以是基准值或两倍。例如，48 kHz 基准上 1,024 个周期的 96 kHz 音频产生 2,048 帧 PCM。
@@ -77,9 +78,29 @@ CLI 先顺序解码并渲染整条音轨，建立[稀疏检查点](../HOST_API.m
 ## 从码流到场景
 
 1. [`DtsUhdDirectoryProbe`](../../include/ooa/dts_uhd_directory.hpp) 逐帧确定各块边界，验证 FTOC 和显式携带的元数据 CRC。目录中的字节区间借用输入缓冲。取得 `frame_ready` 后，向 [`DtsUhdSceneDecoder::decode`](../../include/ooa/dts_uhd_scene.hpp) 传入该目录、时间轴编号和帧起始样本。
-2. [`DtsUhdObjects`](../../include/ooa/dts_uhd_objects.hpp) 按 AP 索引分别读取 `0x01` 元数据块。[表 7-22、7-23](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=92) 中，类型 6 为每条波形指定一个三维声源，类型 7 为一条波形指定多个三维声源。每个声源的场景身份由对象 ID 和对象内的源序号确定。
+2. [`DtsUhdObjects`](../../include/ooa/dts_uhd_objects.hpp) 按 AP 索引分别读取 `0x01` 元数据块。[表 7-22、7-23](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=92) 中，类型 4 包含一组构成声场的波形，类型 6 为每条波形指定一个三维声源，类型 7 为一条波形指定多个三维声源。每个声源的场景身份由对象 ID 和对象内的源序号确定。
 3. [`decode_dts_uhd_xll`](../../include/ooa/dts_uhd_xll.hpp) 读取 `0x40` 公共头及其后声道集。[表 4-2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=32) 将 XLL 的块内导航值定义为首条波形的声道索引。`0x41` 含一组，`0x42` 含两组，后者的声道索引跨组连续，NAVI 位于块尾。传入的逻辑块索引可以与传输次序不同。
-4. [场景绑定](../../src/dts/uhd_scene.cpp) 按逻辑音频块索引和声道索引匹配解码平面。选取节目时交付该节目及其依赖项所引用的波形，保留原始信号 ID。读取所有呈现时，每条波形都须有对象引用。多个活动对象可共用一条波形。活动对象的每个已登记索引生成一个 `MonoObject`。PCM 保留原始振幅，线性增益由对象状态承载。输出帧拥有平面和运动数据。预测帧要求时间轴编号一致、采样位置连续。发生错误、跳转或切流后，重置目录和场景解码器，从同步帧恢复。
+4. [场景绑定](../../src/dts/uhd_scene.cpp) 按逻辑音频块索引和声道索引匹配解码平面。选取节目时交付该节目及其依赖项所引用的波形，保留原始信号 ID。读取所有呈现时，每条波形都须有对象引用。多个活动对象可共用一条波形。活动点对象的每个已登记索引生成一个 `MonoObject`，增益由对象状态承载。每个活动声场生成一个 `HoaScene`，增益计入派生分量。原始 PCM 保留输入振幅。输出帧拥有平面和运动数据。预测帧要求时间轴编号一致、采样位置连续。发生错误、跳转或切流后，重置目录和场景解码器，从同步帧恢复。
+
+## Ambisonics 声场
+
+[TS 103 491 §7.8.11.18–19](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=104) 定义将编码波形转换成 AmbiX 的矩阵。每个类型 4 对象在一个逻辑 XLL 块中引用连续的 T 条波形。解码器按 `Y = g · A · X` 生成 ACN 顺序、SN3D 归一化的分量。X 是原始波形，A 是适配矩阵，g 为对象在当前 512 时钟周期内的线性增益。呈现增益在最终混合时另行应用。
+
+| 适配器 | 输入 | 输出规则 |
+| --- | --- | --- |
+| 0 | 完整 AmbiX | T = (N+1)²，N 为 0 至 4，保持 ACN 顺序 |
+| 1、2 | 水平 WXY 或完整 WXYZ | 一阶，依次为 kW、Y、Z、X。水平输入的 Z 行为零 |
+| 3 | 显式矩阵 | 1 至 4 阶。逐列传输掩码，最低位对应 ACN 0，置位行按升序读取符号和 6 位系数码，系数为带符号的两倍 Q15 表值 |
+| 4、5 | mH0V 或 mH1P | mH0V 允许零至四阶，mH1P 允许一至四阶。按 ACN 升序保留每阶的水平分量，mH1P 另含 ACN 2 |
+| 6 | mHnV | 按表 7-31 的九组输入数量确定 m、n。在阶 ℓ 保留度数绝对值至少为 ℓ−n 的分量，直至 m 阶 |
+
+具体实现以[表 7-31](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=105) 和[各模式的字段定义](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=109)共同确定矩阵。适配器 2 使用完整四列。适配器 4 的 m = (T−1)/2，5 的 m = (T−2)/2。6 的九种 T 为 8、12、15、16、20、21、24、27、32，其中 20、27、32 对应表中列出的五阶混合输入。正文范围至四阶，五阶仅覆盖这些表项。
+
+B 格式的 W 系数 k 取自 [ETSI 表 5-1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=37) 的常量 `62725 / 32768`。[AmbiX 论文 §4.2.1](https://ambisonics.iem.at/proceedings-of-the-ambisonics-symposium-2011/ambix-a-suggested-ambisonics-format#page=5) 的换算取 √2。两者相差约 2.63 dB，影响适配器 1、2 的全向分量。厂商码流上的约定待核对。
+
+`ooa_streams inspect dts-uhd-objects` 的 `hoa` 记录列出 `adapter`、`order`、`chunk`、`first_waveform`、`waveforms`、逐期 `gains` 和稀疏 `matrix`。其中 `input` 从对象第一条输入波形起编号。活动对象的 `acn_signals` 按 ACN 排列。每行都占有一个分量，空行对应数学零，确保[通用 HOA 渲染器](../rendering.md#hoa)按完整阶数归一化。点对象复用同一波形时仍读取独立的原始平面。
+
+带渲染例外矩阵（REM）的对象返回 `unsupported_dts_uhd_hoa_rendering_exception`。按[§7.8.11.19.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=110)，命中布局时 REM 直接处理原始波形，跳过 AmbiX 适配。该路径需要单独验证。
 
 ## 录音棚参考信息
 
@@ -240,6 +261,7 @@ ooa render input.dtsuhd --dts-new-points point-start --target 5.1 -o points.wav
 - [合成码流](../../tests/fixtures/dts_uhd_object_stream.hpp) 将两条不同的双极性信号编码进逻辑块 3。对象 7 指向声道 1，对象 11 指向声道 0。[集成测试](../../tests/dts_uhd_integration_tests.cpp) 对照六种采样率的逐样本 PCM、对象身份、增益、帧内换位和跨帧移动，另核对 96 kHz、8,192 样本帧的最后一次更新。[文件工具测试](../../tests/dts_cli.py) 在完整构建中检查九种扬声器布局的前方声像，在 5.1 检查移向环绕，在 5.1.2 和 7.1.2 检查移向顶侧。双耳测试把同一组参考波形写入 ADM，使用相同的虚拟扬声器与两种 OAR 滤波器，补偿 255 样本延迟后比较 PCM。
 - 类型 6 的波形数量按表 7-22 读取，编码值加一，表 7-32 按该数量提取逐源位置。[§7.8.11.17](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=104) 的字段出现条件与表 7-22 有出入。单波形和多波形均按两张语法表制样验证。
 - 场景路径限定单位半径的活动源。测试将全部 32 个平滑码写入合成同步帧，核对解码系数及 5.1 逐样本输出；另以预测帧核对对象重排、立即切换与非零平滑的互换。完整 DTS 点声源渲染器、商业编码器互通与硬件输出需另行验证。
+- [类型 4 合成流](../../tests/fixtures/dts_uhd_hoa.hpp)覆盖七种适配器、点声源与声场共享波形及跨帧增益。[声场测试](../../tests/dts_uhd_hoa_tests.cpp)核对 25×32 矩阵、九种 mHnV 组合、组切换、96 kHz 增益时刻与错误输入。[CLI](../../tests/dts_cli.py)对照独立的 EAR 系数和逐样本波形。[MP4](../../tests/dts_mp4_cli.py) 和[跳转测试](../../tests/dts_seek_cli.py)检查声明与实际帧冲突、交织和分片后的音频。
 - [增点码流](../../tests/fixtures/dts_uhd_new_points.hpp)覆盖同步帧与预测帧中途增点、停用和恢复。[点活动测试](../../tests/dts_uhd_point_activity_tests.cpp)重复同一同步帧，用指数响应核对 5.1 的逐样本输出，区分连续点、同号新点和复用波形。
 - [混合码流](../../tests/fixtures/dts_uhd_multipoint.hpp) 含一个三点共用波形的对象和一个独立中置对象。测试核对两条源波形、四个元素、点与对象的两级重排、位置继承、从前方转到环绕时的中置叠加和 5.1 全部样本。重复或越界的索引、截断的更新字段在元数据阶段返回错误。
 - [对象组测试](../../tests/dts_uhd_groups_tests.cpp) 核对嵌套掩码、成员替换、静态组继承和无效引用。共享波形用例在 5.1 布局中逐样本核对两个不同平滑系数的对象从分居左右到同时出现在左前方时的叠加电平。[点活动测试](../../tests/dts_uhd_point_activity_tests.cpp) 逐样本比较 5 → 3 → 5 点和 5 → 3 → 4 点的 5.1 输出，两种 4 点索引编码分别恢复左右环绕中的一路。[元数据测试](../../tests/dts_uhd_objects_tests.cpp) 覆盖 1 至 60 点、位宽继承与同步重置，以及两种位宽恰好读完相同位数却产生不同坐标的歧义输入。

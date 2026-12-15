@@ -1,6 +1,6 @@
 # Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 点对象与实验性 ACE 声道混音、ADM/BW64 读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
+`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
 
 ```python
 import sys
@@ -105,7 +105,7 @@ with library.dts_reader(
 | `"native_ace_v1"` | `library.can_decode_dts_native_ace()` | ABI 1.23。实验性 [DTS-UHD ACE 声道混音](#dts-uhd-ace-声道混音)，`profile` 为 `"uhd_ace"`。声道绑定完整时交付具名床 |
 | `"native_fixed_heights_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。只交付还原四路高度的 7.1.4 主床，缺少固定高度扩展时返回错误 |
 | `"native_hd_objects_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。在原生 Core 和 XLL 床上分离 DTS-HD 对象，覆盖 `"hd_objects_v1"` 的对象类型，含 D0 三分量和 D4 混合折叠 |
-| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 的单频带 XLL 波形、类型 6 点对象与类型 7 多点对象。以同步帧开始，活动源半径为 1，需显式给出平滑系数。该路径独立于 FFmpeg |
+| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 单频带 XLL。以同步帧开始，类型 6 和 7 的活动点源半径为 1，需显式给出平滑系数。ABI 1.30 起另支持[类型 4 Ambisonics 声场](#dts-uhd-类型-4-ambisonics-声场)。该路径独立于 FFmpeg |
 
 以下示例将 48 kHz 的连续码流渲染为 7.1.4。通用渲染需要 `scene_render`。声道床的输入扬声器顺序见 `frame.copy().elements[0].speakers`。
 
@@ -143,8 +143,9 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `uhd_selectable_indices` | 可直接选择的 AP 的原始编号，按升序排列 |
 | `uhd_presentation_index` | 当前所选 AP 的原始编号。按对象 ID 选择时为 `None` |
 | `uhd_presentation_indices` | 所选 AP 及其直接依赖项的原始编号。按对象选择时列出当前帧含所请求 ID 的 AP，全缺席时为 `()` |
-| `uhd_waveform_count` | 码流的波形总数，含未选 AP 的波形。实际交付的波形数见 `len(frame.copy().planes)` |
+| `uhd_waveform_count` | 码流中原始 XLL 波形的总数，含未选 AP 的波形。派生的 HOA 分量另计，`len(frame.copy().planes)` 统计实际交付的全部 PCM 平面 |
 | `uhd_studios` | ABI 1.29 起，当前参与呈现的[录音棚参考参数](#dts-uhd-录音棚参考参数)，按 AP 原始编号升序排列。无显式参数或使用旧库时为 `()` |
+| `uhd_default_representation` | ABI 1.30 起，`uhd_xll` 默认 AP 在当前 AU 的活动内容。4 为 Ambisonics 声场，6 为点对象，7 为两者混合。无活动元素、选择其他 AP 或按 ID 选择时为 0。旧库和其他 profile 返回 `None` |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。纯声道床和 ABI 1.11 之前的库在这两个字段上均给出 `None`。
 
@@ -304,6 +305,8 @@ if library.can_select_dts_uhd_presentation():
 
 `library.can_select_dts_uhd_presentation()` 与 `library.capability_report()["dts_uhd_presentation_selection"]` 一致。旧版 DTS-UHD 库仍可读取单呈现码流，显式传入序号会抛出 `ooa.CapabilityError`。序号接受 0 至 31 的整数，类型错误（含 `bool`）抛出 `TypeError`，越界或与 `object_ids` 同时指定抛出 `ValueError`。若码流缺少对应的可选 AP，读取时抛出 `ooa.Error`（`unsupported`）。
 
+读取默认 AP 或显式传入 `uhd_presentation=0` 时，`uhd_default_representation` 按 TS 103 491 表 B-8 报告本帧可确定的内容类型。此字段的 0 表示本帧无法判定默认 AP 的内容。检查一段码流时应逐帧读取。
+
 #### DTS-UHD 录音棚参考参数
 
 `frame.dts_info().uhd_studios` 中的每项都是 `ooa.dts.DtsUhdStudio`。同步帧显式声明的参考监听环境会在预测帧中沿用。按对象 ID 选择时，仅列出当前参与的 AP。参数用于检查制作时的监听条件，场景保留码流中的对象位置。
@@ -315,11 +318,33 @@ if library.can_select_dts_uhd_presentation():
 | `horizontal_angle_deg` | 参考屏幕的水平视角，30° 至 180°，步长 10° |
 | `aspect_ratio` | TS 103 491 表 7-17 的索引，0 为 Flat，1 为 Scope，2 为 HDTV，3 为 Full |
 
+### DTS-UHD 类型 4 Ambisonics 声场
+
+ABI 1.30 起，`presentation="uhd_objects"` 会自动将受支持的类型 4 声场交付为 `kind="hoa"` 的元素。`library.can_decode_dts_uhd_hoa()` 查询 `OOA_CAP_DTS_UHD_OBJECTS` 的 `OOA_DTS_UHD_HOA` 标志，结果与 `library.capability_report()["dts_uhd_hoa"]` 一致。旧库返回 `False`。
+
+每个元素的 `hoa_components` 与 `signal_ids` 一一对应。`HoaComponent.acn` 由球谐函数的阶 `n` 和度 `m` 计算，公式为 `n * (n + 1) + m`。归一化方式为 `"sn3d"`。元素 ID 为 `1 + 256 * object_id`，对应 ACN 分量的信号 ID 为 `65537 + 256 * object_id + acn`。
+
+支持 AmbiX、水平与完整 B 格式、显式适配矩阵及混合阶声场。B 格式的 W 分量按 TS 103 491 表 5-1 的常量乘以 `62725 / 32768`。输出保留完整阶数的所有 ACN 分量，适配矩阵中的空行对应全零平面。含渲染例外矩阵（REM）的声场会返回 `unsupported`。
+
+原始 XLL 平面保留输入波形。HOA 元素绑定的 PCM 平面已应用适配矩阵和对象线性增益。导出 AmbiX 时，依次读取元素绑定的 ACN 分量即可。渲染到扬声器或双耳时，将整个场景交给[通用渲染器](rendering.md#hoa)，呈现缩放由渲染器处理。
+
+```python
+if library.can_decode_dts_uhd_hoa():
+    with library.dts_reader(presentation="uhd_objects") as reader:
+        for frame in reader.decode(ooa.read_chunks("hoa.dtsuhd")):
+            with frame:
+                scene = frame.copy()
+            for element in scene.elements:
+                if element.kind == "hoa":
+                    for component, signal_id in zip(element.hoa_components, element.signal_ids):
+                        print(component.acn, scene.plane(signal_id)[:4])
+```
+
 ### DTS-UHD 点对象与组选择
 
 ABI 1.11 起，`uhd_xll` 帧返回两组 ID。可以先按默认选择读取 `available_ids`，再将所需 ID 传给新读取器的 `object_ids`。
 
-DTS-UHD 的 `elements` 列出活跃点对象，每个元素按 `signal_ids` 绑定波形。`updates` 给出绝对样本位置、笛卡尔坐标与线性增益。目标位置和增益在每个更新区间内保持恒定。32、44.1、48 kHz 时每个区间为 512 样本，64、88.2、96 kHz 时为 1,024 样本。PCM 保留解码波形，渲染器应用一次对象增益，并按 `Element.gain_smoothing` 逐样本平滑各扬声器增益。预测帧省略平滑参数时，沿用同一对象的上一值。
+DTS-UHD 的点对象以 `kind="object"` 出现在 `elements` 中，每个元素按 `signal_ids` 绑定波形。`updates` 给出绝对样本位置、笛卡尔坐标与线性增益。目标位置和增益在每个更新区间内保持恒定。32、44.1、48 kHz 时每个区间为 512 样本，64、88.2、96 kHz 时为 1,024 样本。PCM 保留解码波形，渲染器应用一次对象增益，并按 `Element.gain_smoothing` 逐样本平滑各扬声器增益。预测帧省略平滑参数时，沿用同一对象的上一值。
 
 `object_ids=None` 沿用码流默认选择。使用 `presentation="uhd_objects"` 时，可传入 1 至 32 个互异的码流 ID，例如 `library.dts_reader(presentation="uhd_objects", object_ids=[7, 11])`。ID 为 0 至 255 的整数，224 至 255 表示[对象组](formats/dts-uhd-objects.md#对象组)。类型错误（含 `bool`）抛出 `TypeError`，空列表、重复 ID、越界或呈现模式不匹配抛出 `ValueError`。在支持 DTS-UHD 的 ABI 1.8 至 1.10 库上显式选择对象时，封装抛出 `ooa.Error`（`unsupported`）。
 
@@ -620,5 +645,7 @@ ABI 1.27 测试覆盖两种呈现缩放映射、16 种档位组合和预测帧�
 ABI 1.28 测试使用三个 AP 和两路波形，核对可选序号、依赖项的对象列表更新、跨 AP 选取、缩放表选择、波形绑定和逐样本 PCM，并比较重置与克隆后的预测帧。
 
 ABI 1.29 测试分别按两种初始化约定将类型 7 的登记点数从 3 扩至 5、再扩至 7。核对每个时间点的方位、目标增益和波形绑定，以及部分点停用、恢复、左右互换、重置和分块克隆后的状态。另用三个 AP 验证录音棚参考参数在选择、预测帧继承和重置时的归属。
+
+ABI 1.30 测试覆盖一阶和二阶 AmbiX、水平及完整 B 格式、码流自带矩阵与三种混合阶映射。用独立生成的波形和逐段增益核对原始及 ACN 平面。渲染测试对照仅含 ACN 分量的参考场景，检查 Python 副本与原生帧的 5.1.2 输出，双耳可用时另比较耳机输出及尾音。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.29。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.30。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -8,7 +8,7 @@
 
 原生句柄属于创建它的库实例。读取、渲染、保留和释放同一帧时使用该实例的函数表。进程加载多份动态库时，跨库传递通用场景需复制信号、元素和运动数据，在目标库通过 `frame_create` 重建，并协商所需的处理参数。切换共享库版本前先释放原实例持有的全部句柄。
 
-默认构建可创建、持有和检查合成场景帧，也支持 TrueHD 和 DTS-UHD XLL 点对象的原生解码。E-AC-3 解码会话需要固定 FFmpeg 与 KISS FFT；完整 JOC 场景需要经校验的 ETSI 码表与 QMF 窗。renderer 需要固定 libear，ISF 另外需要标准矩阵。各项来源与构建步骤见 [README](../README.md) 的依赖链接。
+默认构建可创建、持有和检查合成场景帧，也支持 TrueHD 和 DTS-UHD XLL 点对象及声场的原生解码。E-AC-3 解码会话需要固定 FFmpeg 与 KISS FFT；完整 JOC 场景需要经校验的 ETSI 码表与 QMF 窗。renderer 需要固定 libear，ISF 另外需要标准矩阵。各项来源与构建步骤见 [README](../README.md) 的依赖链接。
 
 文件 CLI 复用同一 C 函数表。其 FFmpeg 前缀通过 `tools/build_ffmpeg_backend.py --with-file-io` 构建，仅启用本地文件协议；Boost.Program_options 与 Boost.JSON 通过 `tools/build_cli_boost.py` 从固定 1.92.0 本地源码包构建。
 
@@ -37,7 +37,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | --- | --- | --- |
 | `OOA_DTS_AUTO` | `OOA_CAP_DTS_DECODE`，四路高度另查 `OOA_CAP_DTS_FIXED_HEIGHTS` | Core 或 DTS-HD 具名声道。固定 7.1.4 要求逐帧验证高度扩展与兼容床 |
 | `OOA_DTS_COMPATIBILITY_BED` | `OOA_CAP_DTS_DECODE` | 保留原有高度折叠的兼容声道床 |
-| `OOA_DTS_UHD_OBJECTS` | `OOA_CAP_DTS_UHD_OBJECTS` | [多呈现 XLL 点对象](formats/dts-uhd-objects.md)及其逻辑块绑定，独立于 FFmpeg |
+| `OOA_DTS_UHD_OBJECTS` | `OOA_CAP_DTS_UHD_OBJECTS` | [多呈现 XLL 点对象与声场](formats/dts-uhd-objects.md)及其逻辑块绑定，独立于 FFmpeg |
 | `OOA_DTS_HD_MODE1_V1` | `OOA_CAP_DTS_DECODE`，查询标志 `OOA_DTS_MODE1_SCENE` | OOA 实验性 XLLX Mode 1 模型，交付 7.1.4 声道床和独立点对象，依赖 FFmpeg DCA |
 | `OOA_DTS_HD_OBJECTS_V1` | `OOA_CAP_DTS_DECODE`，查询标志 `OOA_DTS_HD_OBJECT_SCENE` | [HD Objects v1](#dts-hd-objects-v1)，包含 Mode 1 v1、5.1 单点和按位置估算折叠增益的 7.1.4 双点，依赖 FFmpeg DCA |
 | `OOA_DTS_HD_OBJECTS_V1`，配置标志 `OOA_DTS_HD_EXPANDED_SOURCES` | `OOA_CAP_DTS_DECODE`，单独查询 `OOA_DTS_HD_EXPANDED_SOURCES` | [扩展对象源](#dts-hd-扩展对象源)，在 HD Objects v1 上增加 D0 前方三分量和 D4 五点 |
@@ -250,6 +250,14 @@ ooa_dts_config cfg = {
 - 多 AP 帧调用 `dts_frame_info` 需要覆盖到 `ooa_dts_info.uhd_waveform_count`。单 AP 沿用旧结构前缀。读取新字段前核对 `written_size`。`uhd_presentation_count` 和 `uhd_waveform_count` 对应全流，`ooa_frame_info.signal_count` 对应该帧交付的平面数。
 - `uhd_selectable_mask` 保留原始可选位。`uhd_presentation_index` 和 `uhd_presentation_mask` 按[码流原始索引](formats/dts-uhd-objects.md#选择节目)报告所选 AP 和含依赖项的集合。按 ID 选择时，索引为 `UINT32_MAX`，掩码仅标出含所选 ID 的 AP。
 - C++ 的 `dts_uhd_config` 第四个参数及 `DtsUhdSeekIndex` 第七个参数为可选序号。`last_uhd_info()` 返回最近一次成功追加的 AU 信息，区间读取保持该值。
+
+### DTS-UHD Ambisonics 声场
+
+ABI 1.30 通过 `OOA_CAP_DTS_UHD_OBJECTS` 查询 `OOA_DTS_UHD_HOA`。该标志只用于能力查询。现有 `OOA_DTS_UHD_OBJECTS` 读取器按码流自动区分[声场](formats/dts-uhd-objects.md#ambisonics-声场)与点对象。完整 CLI 在 `ooa capabilities` 中报告 `dts_uhd_hoa`。
+
+- 每个活动声场对应一个 `OOA_HOA` 元素，ID 为 `1 + 256 × object_id`。`hoa_normalization` 为 `OOA_HOA_SN3D`，每个 `signal_ids[i]` 和 `hoa_components` 中同一序号的阶、度对应。按 ACN = 阶 × (阶 + 1) + 度取得分量编号。
+- 派生信号 ID 为 `65537 + 256 × object_id + ACN`。各分量已包含矩阵和对象增益。原始 XLL 波形仍可独立读取，`uhd_waveform_count` 只统计原始波形。`signal_count` 还包含本帧实际交付的派生平面。按场景元素混音可避免重复叠加。
+- `ooa_dts_info.written_size` 覆盖 `uhd_default_representation` 时，4、6、7 分别表示默认节目当前帧有声场、点对象或两者。无活动内容、选取其他节目、按 ID 读取或其他格式时为 0。
 
 ### DTS-UHD 对象选择
 
@@ -496,7 +504,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.14 增加 DTS-HD Objects v1 呈现值和查询标志，在 `ooa_dts_info` 尾部追加 `hd_fold`，继续沿用 1.12 函数表。ABI 1.15 增加 DTS-HD 扩展对象源的查询与配置标志，在 `ooa_dts_info` 尾部追加 `hd_declarations` 和 `hd_position_mask`。ABI 1.16 在 `ooa_dts_info` 尾部追加 `hd_au_flags`，沿用 1.12 函数表。ABI 1.17 增加原生 DTS Core 系列的独立查询标志和四个呈现值，沿用 1.16 的结构布局。ABI 1.18 增加原生 DTS 矢量表查询和读取器快照。ABI 1.19 增加 XCh、X96 独立查询和呈现值，沿用 1.18 的布局。ABI 1.20 增加 HRA 查询和呈现，沿用 1.19 的布局。ABI 1.21 增加原生 Express 查询和呈现值，沿用 1.20 的布局。ABI 1.22 增加声道床适配标志，结构和函数表布局保持不变。ABI 1.23 在 `dts_preroll` 后追加 `dts_ace_frame_info`，在 `ooa_dts_config` 末尾追加 `ace`。ABI 1.24 在 `ace` 之后增加由标志启用的 `express_presentation`，沿用 1.23 的函数表。ABI 1.25 在原有呈现、查询和帧标志中增加独立 XLL，沿用函数表和结构布局。ABI 1.26 增加多点对象索引标志，沿用 1.25 的布局。ABI 1.27 在 `ooa_frame_info`、`ooa_frame_desc` 和 `ooa_dts_info` 尾部追加输出增益与 DTS-UHD 原码字段，函数表保持不变。ABI 1.28 追加 DTS-UHD 节目序号和帧目录，沿用原函数表。ABI 1.29 添加新点登记选项、录音棚参考信息和逐元素的平滑重置字段，函数表保持不变。ABI 1.1 至 1.28 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.14 增加 DTS-HD Objects v1 呈现值和查询标志，在 `ooa_dts_info` 尾部追加 `hd_fold`，继续沿用 1.12 函数表。ABI 1.15 增加 DTS-HD 扩展对象源的查询与配置标志，在 `ooa_dts_info` 尾部追加 `hd_declarations` 和 `hd_position_mask`。ABI 1.16 在 `ooa_dts_info` 尾部追加 `hd_au_flags`，沿用 1.12 函数表。ABI 1.17 增加原生 DTS Core 系列的独立查询标志和四个呈现值，沿用 1.16 的结构布局。ABI 1.18 增加原生 DTS 矢量表查询和读取器快照。ABI 1.19 增加 XCh、X96 独立查询和呈现值，沿用 1.18 的布局。ABI 1.20 增加 HRA 查询和呈现，沿用 1.19 的布局。ABI 1.21 增加原生 Express 查询和呈现值，沿用 1.20 的布局。ABI 1.22 增加声道床适配标志，结构和函数表布局保持不变。ABI 1.23 在 `dts_preroll` 后追加 `dts_ace_frame_info`，在 `ooa_dts_config` 末尾追加 `ace`。ABI 1.24 在 `ace` 之后增加由标志启用的 `express_presentation`，沿用 1.23 的函数表。ABI 1.25 在原有呈现、查询和帧标志中增加独立 XLL，沿用函数表和结构布局。ABI 1.26 增加多点对象索引标志，沿用 1.25 的布局。ABI 1.27 在 `ooa_frame_info`、`ooa_frame_desc` 和 `ooa_dts_info` 尾部追加输出增益与 DTS-UHD 原码字段，函数表保持不变。ABI 1.28 追加 DTS-UHD 节目序号和帧目录，沿用原函数表。ABI 1.29 添加新点登记选项、录音棚参考信息和逐元素的平滑重置字段，函数表保持不变。ABI 1.30 追加声场能力查询与 `ooa_dts_info.uhd_default_representation`，复用已有 HOA 元素。ABI 1.1 至 1.29 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 
