@@ -105,7 +105,7 @@ with library.dts_reader(
 | `"native_ace_v1"` | `library.can_decode_dts_native_ace()` | ABI 1.23。实验性 [DTS-UHD ACE 声道混音](#dts-uhd-ace-声道混音)，`profile` 为 `"uhd_ace"`。声道绑定完整时交付具名床 |
 | `"native_fixed_heights_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。只交付还原四路高度的 7.1.4 主床，缺少固定高度扩展时返回错误 |
 | `"native_hd_objects_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。在原生 Core 和 XLL 床上分离 DTS-HD 对象，覆盖 `"hd_objects_v1"` 的对象类型，含 D0 三分量和 D4 混合折叠 |
-| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 单频带 XLL。以同步帧开始，类型 6 和 7 的活动点源需显式给出平滑系数。ABI 1.35 起支持[参考屏幕和径向范围](#参考屏幕和径向范围)。ABI 1.30 起支持[类型 4 Ambisonics 声场](#dts-uhd-类型-4-ambisonics-声场)，ABI 1.31 起支持[类型 0 声道床](#dts-uhd-类型-0-声道床)。该路径独立于 FFmpeg |
+| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 单频带 XLL。以同步帧开始，类型 6 和 7 的活动点源需显式给出平滑系数。支持[类型 4 Ambisonics 声场](#dts-uhd-类型-4-ambisonics-声场)（ABI 1.30）、[类型 0 声道床](#dts-uhd-类型-0-声道床)（1.31）、[参考屏幕和径向范围](#参考屏幕和径向范围)（1.35）及[对象调节](#dts-uhd-对象属性与交互范围)（1.36）。该路径独立于 FFmpeg |
 
 以下示例将 48 kHz 的连续码流渲染为 7.1.4。通用渲染需要 `scene_render`。声道床的输入扬声器顺序见 `frame.copy().elements[0].speakers`。
 
@@ -147,6 +147,7 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `uhd_studios` | ABI 1.29 起，当前参与呈现的[录音棚参考参数](#dts-uhd-录音棚参考参数)，按 AP 原始编号升序排列。无显式参数或使用旧库时为 `()` |
 | `uhd_default_representation` | ABI 1.30 起，`uhd_xll` 默认 AP 在当前 AU 的活动内容。4 为 Ambisonics 声场，6 为点对象，7 为混合。0 的含义取决于 `uhd_default_channel_mask`。旧库和其他 profile 返回 `None` |
 | `uhd_default_channel_mask` | ABI 1.31 起，默认 AP 仅有声道床活动时的表 B-5 扬声器掩码。其他 `uhd_xll` 帧为 0。旧库和其他 profile 返回 `None` |
+| `uhd_objects` | ABI 1.36 起，当前已解析的[对象属性与交互范围](#dts-uhd-对象属性与交互范围)。旧库和其他 profile 返回 `()` |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。非 UHD 的声道呈现和 ABI 1.11 之前的库在这两个字段上均给出 `None`。UHD 类型 0 的声道床保留对象 ID。
 
@@ -318,6 +319,44 @@ if library.can_select_dts_uhd_presentation():
 | `radius_m` | 参考球半径，即听音点到中置扬声器或屏幕的距离，3 至 18 米 |
 | `horizontal_angle_deg` | 参考屏幕的水平视角，30° 至 180°，步长 10° |
 | `aspect_ratio` | TS 103 491 表 7-17 的索引，0 为 Flat，1 为 Scope，2 为 HDTV，3 为 Full |
+
+### DTS-UHD 对象属性与交互范围
+
+`frame.dts_info().uhd_objects` 是 `ooa.dts.DtsUhdObject` 的元组，释放帧后仍可读取。一个多点对象只有一条记录，组 ID 只参与选择。预测帧沿用已解析的属性，其中可以包含当前停用的对象。用 `obj.object_id in meta.active_ids` 判断活动状态。
+
+| 字段 | 含义 |
+| --- | --- |
+| `object_id`、`presentation_index` | 对象 ID 和所属 AP 的原始编号 |
+| `object_type`、`importance` | TS 103 491 表 7-10 的内容类型描述符（0 表示未知）和重要性。点对象、声道床和声场的表示方式见场景元素 |
+| `loudness_code`、`integrated_loudness` | 6 位响度码和按表换算的 BS.1770 综合响度。缺省时均为 `None`，码值 0 有效 |
+| `match_replaced`、`match_similar` | 建议匹配被替换对象或同类对象的响度。缺省时均为 `None`。是否进行响度匹配由宿主决定 |
+| `interactive`、`limits_present` | 是否允许调节、是否显式指定范围。可调对象省略范围时仅允许提升最多 6 dB |
+| `max_boost_db`、`max_attenuation_db` | 最大提升和衰减量，均为非负数。衰减上限为 200 dB 时可静音 |
+| `max_azimuth_delta`、`max_elevation_delta` | 方位角和仰角的单向偏移上限，单位为度 |
+
+以下示例将可调对象 7 衰减 3 dB 并向左转 15°，适用于允许该范围的码流。
+
+```python
+from ooa.dts import UhdAdjustment
+
+if library.can_adjust_dts_uhd_objects():
+    changes = [UhdAdjustment(7, gain_db=-3, azimuth_delta=15)]
+    with library.dts_reader(presentation="uhd_objects", uhd_adjustments=changes) as reader:
+        for frame in reader.decode(ooa.read_chunks("input.dtsuhd")):
+            with frame:
+                meta = frame.dts_info()
+                for obj in meta.uhd_objects:
+                    if obj.object_id in meta.active_ids:
+                        print(obj.object_id, obj.integrated_loudness, obj.interactive)
+                for change in frame.copy().updates:
+                    print(change.element_id, change.first.gain, change.first.position)
+```
+
+`uhd_adjustments` 默认值为 `None`，显式传入时接受 1 至 224 条 `UhdAdjustment`。对象 ID 在 0 至 223 之间且互异。`gain_db` 范围为 −200 至 +12 dB，−200 表示静音。`azimuth_delta` 和 `elevation_delta` 范围均为 ±180°，向左和向上为正。三个调节量默认均为零。类型错误抛出 `TypeError`，空列表、重复 ID、超出上述范围或呈现模式不匹配抛出 `ValueError`。
+
+调节与 `object_ids` 或 `uhd_presentation` 选择独立，`reset()` 和 `clone()` 保留调节参数。对象缺席或停用时调节暂缓。活动对象禁止调节或超出码流限制时，读取抛出 `ooa.Error`（`invalid_argument`）。响度字段仅报告原始测量值和匹配请求。点对象调节作用于场景增益和方向，保留原始波形。点群旋转、极点和矩阵优先级见[对象响度与交互控制](formats/dts-uhd-objects.md#对象响度与交互控制)。
+
+`library.can_decode_dts_uhd_object_metadata()` 和 `library.can_adjust_dts_uhd_objects()` 对应 `capability_report()` 的 `dts_uhd_object_metadata` 与 `dts_uhd_adjustments`，均要求 ABI 1.36 及 `dts_uhd_objects`。旧版 DTS-UHD 库上显式传入调节时抛出 `ooa.CapabilityError`（`feature="dts_uhd_adjustments"`）。
 
 ### DTS-UHD 类型 0 声道床
 
@@ -757,5 +796,7 @@ ABI 1.33 测试逐样本核对类型 6 的双声源平滑混音与类型 7 的�
 ABI 1.34 测试核对单点和多点的吸附、扬声器排除、混音矩阵和各路增益历史。宽高扩散和弧形扩散使用 ADM 极坐标声源做逐样本对照。
 
 ABI 1.35 测试用 ADM 极坐标声源核对屏幕内外方向和不同半径的增益，覆盖零距离、双半径、时间间隔和预测帧继承。另用同一帧的多个区间核对屏幕映射、扬声器吸附和布局混音的处理顺序。
+
+ABI 1.36 测试用同一段 3,072 样本的 XLL 波形比较两组对象响度和匹配请求，核对原始波形、前方声像、向左偏移 30° 后的半幅输出与静音。另用组选择测试对象从停用变为活动时的权限检查。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

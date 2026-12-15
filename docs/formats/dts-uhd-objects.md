@@ -15,6 +15,32 @@ ooa render input.dtsuhd --target binaural --output headphones.wav
 
 `ooa_streams` 输出的 `signals` 列出原始波形、派生声道和适配后声场分量的身份与峰值。`beds` 列出声道床的扬声器、增益和活动信息。`hoa` 给出[声场适配矩阵](#ambisonics-声场)、增益和分量顺序。`objects` 给出对应信号及各次更新的绝对样本、物理坐标和线性增益。坐标为右、前、上三个正轴。编码时间码另列为 `time_code`。完整 CLI 通过 [DTS C 接口](../HOST_API.md#dts-的-c-接口)读取场景，扬声器渲染要求 libear，双耳限 48 kHz，另须相应的 OAR 组件。用 `ooa capabilities` 检查实际构建。
 
+## 对象响度与交互控制
+
+`ooa inspect` 和 `ooa_streams inspect dts-uhd-objects` 在每帧的 `uhd_objects` 中列出对象 ID、所属呈现索引、内容类别、重要性、`loudness` 和 `interaction`。同一对象的多个位置共用一条记录。可用 `ooa capabilities` 的 `dts_uhd_object_metadata` 和 `dts_uhd_adjustments` 查询读取与调节能力。宿主入口见 [C 与 C++](../HOST_API.md#dts-uhd-对象属性与调节) 和 [Python](../PYTHON.md#dts-uhd-对象属性与交互范围)。
+
+[ETSI TS 103 491 §7.8.11.9–12](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=97) 规定了两组独立的元数据。它们在对象首次登记时生效，预测帧继承，重新登记时按新定义读取。
+
+- `loudness` 包含 6 位原码、按 §5.2.2.3 换算的 BS.1770-4 综合响度及两个匹配请求。码 0 表示 −61 dB，码 63 表示 0 dB。缺失时整个字段为 `null`。替换对象时的响度匹配和同类对象的响度匹配由宿主处理。解码器保留原始电平。
+- `interaction` 为 `null` 表示对象禁止调节。允许交互但省略限值时，只允许提升至 +6 dB。显式增益上限取 0、3、6 或 12 dB，衰减上限取 0、3、6、9、12、20、30 或 200 dB，200 表示允许衰减至静音。类型 6、7 可分别限制方位角和仰角的偏移绝对值。类型 0、4 仅支持电平调节。
+
+对允许衰减 3 dB 且方位可调 15° 的对象 7，可向左移动 15° 并降低电平。
+
+```sh
+ooa inspect input.dtsuhd --dts-adjust 7,-3,15,0
+ooa render input.dtsuhd --dts-adjust 7,-3,15,0 --target 5.1 --output adjusted.wav
+```
+
+`--dts-adjust ID,GAIN_DB[,AZ,EL]` 可按不同对象重复。编号为 0 至 223，增益为 −200 至 +12 dB，−200 对应零增益。角度单位为度，向左、向上为正，范围均为 ±180°。用 `--dts-object` 或 `--dts-uhd-presentation` 选择输入。调节保留原有选择，对象缺席或停用时暂缓。活动对象超出权限时返回该 AU 的诊断。
+
+**OOA 的渲染规则**
+
+1. 每 512 个基准时钟周期按当时活动点的单位方向向量和确定中心方向。先在中心所在的竖直平面改变仰角，再绕竖直轴调整方位。仰角到达 ±90° 时止于极点。水平投影相互抵消时以首个活动点的原始方位确定竖直平面，方向和为零时参考仰角为 0°。同一旋转应用于全部点，保留点间夹角、半径和扩散参数。
+2. 增益按 `10^(GAIN_DB / 20)` 乘到对象在当前周期的线性增益上。原始 XLL 采样保持原值，共用同一波形的其他对象沿用各自设置。声道床的低频声道和声场适配后的 ACN 分量使用相同的对象增益。
+3. 命中[渲染例外矩阵](#渲染例外矩阵)时，矩阵指定输出方向，系数计入一次对象增益。回到位置渲染时使用调节后的方向。后续沿用空间控制、平滑和呈现缩放规则。
+
+ETSI 定义中心可移动的范围。上述点群旋转、极点处理与矩阵优先级采用 OOA 的实现约定，厂商输出待独立比对。
+
 ## 选择节目
 
 ```sh
@@ -295,7 +321,7 @@ ooa render input.dtsuhd --dts-new-points point-start --target 5.1 -o points.wav
 
 ## 单独读取对象元数据
 
-[`parse(metadata, sync_frame, duration_ticks)`](../../src/dts/uhd_objects.cpp) 单独处理可选 AP 0，接收含块 ID、已由目录剥离校验字的字节区间。多 AP 由场景解码器分派。传入帧目录的 `frame_duration`，取值为 512 至 4,096 个时钟周期，长度为 512 的整数倍。表 4-2 对 ACE 另有规定，其块内导航值选择 ACE 流集。
+[`parse(metadata, sync_frame, duration_ticks, interactive_limits)`](../../src/dts/uhd_objects.cpp) 单独处理可选 AP 0，接收含块 ID、已由目录剥离校验字的字节区间。多 AP 由场景解码器分派。同步帧传入帧目录的 `interactive_limits`，缺省为 `false`。后续帧继承该标志。对象属性从 `properties` 读取。传入帧目录的 `frame_duration`，取值为 512 至 4,096 个时钟周期，长度为 512 的整数倍。表 4-2 对 ACE 另有规定，其块内导航值选择 ACE 流集。
 
 | 输出 | 定义 |
 | --- | --- |
@@ -338,4 +364,16 @@ ooa render input.dtsuhd --dts-new-points point-start --target 5.1 -o points.wav
 - [增点码流](../../tests/fixtures/dts_uhd_new_points.hpp)覆盖同步帧与预测帧中途增点、停用和恢复。[点活动测试](../../tests/dts_uhd_point_activity_tests.cpp)重复同一同步帧，用指数响应核对 5.1 的逐样本输出，区分连续点、同号新点和复用波形。
 - [混合码流](../../tests/fixtures/dts_uhd_multipoint.hpp) 含一个三点共用波形的对象和一个独立中置对象。测试核对两条源波形、四个元素、点与对象的两级重排、位置继承、从前方转到环绕时的中置叠加和 5.1 全部样本。重复或越界的索引、截断的更新字段在元数据阶段返回错误。
 - [对象组测试](../../tests/dts_uhd_groups_tests.cpp) 核对嵌套掩码、成员替换、静态组继承和无效引用。共享波形用例在 5.1 布局中逐样本核对两个不同平滑系数的对象从分居左右到同时出现在左前方时的叠加电平。[点活动测试](../../tests/dts_uhd_point_activity_tests.cpp) 逐样本比较 5 → 3 → 5 点和 5 → 3 → 4 点的 5.1 输出，两种 4 点索引编码分别恢复左右环绕中的一路。[元数据测试](../../tests/dts_uhd_objects_tests.cpp) 覆盖 1 至 60 点、位宽继承与同步重置，以及两种位宽恰好读完相同位数却产生不同坐标的歧义输入。
-- [码流检查测试](../../tests/streams_cli.py) 覆盖全部 16 种呈现增益有无组合、预测帧继承及同步重置。[渲染测试](../../tests/dts_cli.py)用双极性信号与平滑系数的解析响应核对两套换算规则，另将滤波前已缩放的输入送入双耳渲染，逐样本核对跨帧输出。交互、分布式静态元数据和对象响度尚待实现。
+- [码流检查测试](../../tests/streams_cli.py) 覆盖全部 16 种呈现增益有无组合、预测帧继承及同步重置。[渲染测试](../../tests/dts_cli.py)用双极性信号与平滑系数的解析响应核对两套换算规则，另将滤波前已缩放的输入送入双耳渲染，逐样本核对跨帧输出。
+- [对象属性测试](../../tests/dts_uhd_objects_tests.cpp)覆盖全部 64 个响度码、限值组合及预测继承。[场景](../../tests/dts_uhd_scene_tests.cpp)、[点矩阵](../../tests/dts_uhd_point_rem_tests.cpp)与[声道床测试](../../tests/dts_uhd_bed_tests.cpp)用合成码流验证调节权限、静音、方向变化、共享矩阵与独立声场分量。分布式静态元数据、自动响度匹配和厂商互通仍待验证。
+
+用[音频结果校验工具](../VERIFY_AUDIO.md)复核 5.1 渲染时，可从[对象交互合成流](../../tests/fixtures/dts_uhd_interaction.hpp)的定义独立计算参考信号。以 48 kHz 生成 3,072 个采样点，令 `x[n] = (−1)^n × (1000 + n) / 32768`，从 n = 0 开始。输出顺序为左、右、中置、低频、左环绕、右环绕。表中只列有信号的声道。
+
+| 合成输入 | `--dts-adjust` | 参考输出 |
+| --- | --- | --- |
+| `loudness.dtsuhd` | 省略 | 中置 `x[n]` |
+| `interaction.dtsuhd` | `7,-6.020599913279624,30,0` | 左前 `x[n]/2` |
+| `interaction.dtsuhd` | `7,0,-30,0` | 右前 `x[n]` |
+| `interaction.dtsuhd` | `7,-200` | 全部静音 |
+
+这些参考来自信号定义。用[厂商工具](dts.md#厂商工具与验证范围)取得的输出另行登记其版本、输入、布局及电平处理。
