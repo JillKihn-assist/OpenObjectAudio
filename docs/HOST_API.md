@@ -56,7 +56,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 1. 对输入结构清零并设置 `struct_size`。`epoch` 标识时间轴，`start_sample` 为首个编码样本的有符号位置，`source_byte_offset` 为首个输入字节的位置。默认都为零。读取器以解码样本为时钟，容器的时间戳、编辑列表、预卷选择和裁剪由宿主管理。
 2. `OOA_ACCESS_UNIT` 每次传一个完整 AU。`OOA_BYTE_STREAM` 从同步边界起接受任意非空分块。每次 `dts_push` 最多交付一帧。按 `consumed_bytes` 推进，重投未消费后缀。Core/HD 判断扩展归属可能读取下一帧的少量前缀。该前缀已计入消费量，首个源字节位置和 AU 实际长度分别从 `frame_info` 与 `dts_frame_info` 读取。
 3. `OOA_NEED_INPUT` 表示本次字节都已接收。文件结束后循环调用 `dts_finish`，直至 `OOA_END`。两种调用只有 `OOA_OK` 交付非空帧。流错误后先读 `dts_diagnostic`，再调用 `dts_reset` 指定新时间轴及起点。预测帧依赖同步帧，使用 Core 残差的 XLL 需预卷才能恢复完整音频历史。
-4. `frame_info` 报告零起始 AU 序号、编码字节偏移、采样率、起点与长度。声道模式每个时间轴保持采样率和扬声器身份稳定。声道绑定完整时，元素为 `OOA_DIRECT_SPEAKERS`，按元素的 signal ID 与扬声器顺序关联平面。`standard_heights` 确认本帧实际还原四条高度信号。`compatibility_fallback` 标识已知降级或恢复。其他来源的帧调用 `dts_frame_info` 返回 `OOA_NOT_FOUND`。
+4. `frame_info` 报告零起始 AU 序号、编码字节偏移、采样率、起点与长度。同一时间轴保持采样率稳定。原生 XLL 等待帧的扬声器身份按当帧兼容床报告，恢复时可能切换到更宽的声道床。声道绑定完整时，元素为 `OOA_DIRECT_SPEAKERS`，按元素的 signal ID 与扬声器顺序关联平面。`standard_heights` 确认本帧实际还原四条高度信号。`compatibility_fallback` 标识已知降级或恢复。其他来源的帧调用 `dts_frame_info` 返回 `OOA_NOT_FOUND`。
 5. UHD 对象模式用 `OOA_OBJECT` 和 `OOA_PHYSICAL_LINEAR` 表达阶跃。每 512 个基准时钟周期对应 512 个同频样本或 1,024 个双倍采样率样本。返回的时间均以 PCM 样本计。源信号保留原始幅度，增益存于对象状态，渲染时应用一次。用 `frame_signal`、`frame_element` 和 `frame_update` 查询，身份按逻辑索引保持，允许传输次序改变。类型 7 的多个元素可指向同一个信号，须按元素 ID 跟踪位置和平滑状态。对象组切换时，活动元素集合可能改变，原始信号继续保留。活动对象中临时停用的点保留元素 ID，目标增益变为零。激活源与波形的对应关系详见[对象绑定规则](formats/dts-uhd-objects.md#从码流到场景)。
 6. 渲染时选用 `OOA_SCENE_PROFILE` 并核对 `OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。默认按声道床的角色匹配目标扬声器。目标布局不同时可选择[声道床适配](#声道床适配)。对象则按目标布局定位。双耳输出限 48 kHz，需处理滤波延迟与尾音。
 
@@ -122,9 +122,10 @@ ooa_status open_native_hd(const ooa_api_v1 *api, ooa_dts_reader **reader) {
 
 - `OOA_DTS_NATIVE_CORE` 仅用于能力查询。各原生呈现均要求 `ooa_dts_config.required_flags` 和 `object_count` 为零。原生 HD 对象直接包含 ABI 1.15 的扩展源，沿用点索引、波形、位置及逐帧折叠报告。含位置估算的声道床仍为近似值。
 - 原生 Core 和 FFmpeg DCA 可分别构建。ABI 1.17 库缺少原生 Core 表时，该查询返回 `OOA_OK` 和 `supported == 0`，创建原生读取器返回 `OOA_UNSUPPORTED`。旧库直接拒绝新查询标志。`OOA_CAP_DTS_DECODE` 的无标志查询、原有 HD 查询和 `OOA_CAP_DTS_FIXED_HEIGHTS` 继续报告 DCA 路径，`OOA_DTS_AUTO` 沿用原有选择。
-- 每个 AU 都需携带受支持的 Core。原生 XLL、固定高度和 HD 对象还要求同一 AU 中有完整的 XLL 主床。固定高度另需符合[四路高度绑定](formats/dts.md#固定-714-的数值规则)，HD 对象另需符合[对象扩展](formats/dts.md#dts-hd-objects-v1)的映射和波形。读取器按所选呈现交付，遇到超出范围的输入时通过 `dts_diagnostic` 报告失败阶段。
-- `dts_frame_info.profile` 在原生 Core 呈现中为 `OOA_DTS_CORE`，在原生 XLL、固定高度和 HD 对象呈现中为 `OOA_DTS_HD_MA`。宿主通过 `frame_info.intent`、`frame_element` 和 `hd_fold` 确认点对象及折叠方式。
-- 支持整包、字节流、[预卷](#dts-声道预卷)和重置。每个 AU 都推进 Core 滤波历史，包括主床各声道独立编码的 AU。切换采样率、Core 声道配置或 LFE 模式时先重置，再按解码顺序预卷。ABI 1.18 起可复制原生读取器，ABI 1.19 的 XCh 和 X96 保留各自的预测及合成历史。
+- 每个 AU 都需携带受支持的 Core。原生 XLL、固定高度和 HD 对象按 AU 时钟取得完整的 XLL 主床，支持[跨包重组](formats/dts.md#xll-跨包缓冲)。固定高度另需符合[四路高度绑定](formats/dts.md#固定-714-的数值规则)，HD 对象另需符合[对象扩展](formats/dts.md#dts-hd-objects-v1)的映射和波形。读取器按所选呈现交付，遇到超出范围的输入时通过 `dts_diagnostic` 报告失败阶段。
+- `dts_frame_info.profile` 在原生 Core 呈现中为 `OOA_DTS_CORE`，在成功恢复的原生 XLL、固定高度和 HD 对象帧中为 `OOA_DTS_HD_MA`。宿主通过 `frame_info.intent`、`frame_element` 和 `hd_fold` 确认点对象及折叠方式。
+- `OOA_DTS_NATIVE_XLL_CORE_V1` 和 `OOA_DTS_NATIVE_HD_OBJECTS_V1` 等待同步、缓冲或切流时，同速兼容帧报告 `OOA_BASE_AUDIO`、`compatibility_fallback=1` 及 `OOA_DTS_CORE` 或 `OOA_DTS_ES`。固定高度和跨采样率切入须先通过 `dts_preroll` 建立历史。若正式输出只有等待帧，`dts_finish` 返回 `OOA_TRUNCATED`。时间和字节偏移归属交付当帧，重组对象层的错误定位到交付 AU 起点。
+- 支持整包、字节流、[预卷](#dts-声道预卷)和重置。每个 AU 都推进 Core 滤波历史，包括主床各声道独立编码的 AU。原生 XLL 快照保存同步状态、剩余延迟和待用字节。仅靠 ExSS 静态映射无法恢复已提前发送的 XLL 前缀。切换采样率、Core 声道配置或 LFE 模式时先重置，再按解码顺序预卷。ABI 1.18 起可复制原生读取器，ABI 1.19 的 XCh 和 X96 保留各自的预测及合成历史。
 
 `OOA_CAP_DTS_DECODE` 的 `required_flags` 按下表查询。创建读取器时仍用零标志。
 
@@ -488,7 +489,7 @@ CLI 的原生扬声器目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1
 
 双耳渲染按 256 样本分块。CLI 补偿 255 个样本的渲染延迟（`segment.delay_samples` 和 `delay_compensated=true`），WAVE 与同一输入的原生扬声器输出等长。裸流保留解码器的前导和尾部时长，容器取 `codec_valid` 与包裁剪区间的交集。`frame.render` 保留 C 接口返回的帧时钟与有效区间。每块 PCM 的首样本对应源时钟上的 `start_sample - delay_samples`，所以 `written` 可包含上一帧的样本。每次配置结束时，`tail.samples` 记录渲染器实际排空的长度，`tail.written` 只列出补齐导出范围所需的切片。
 
-`ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。AC-3/E-AC-3 的 `codec_supported` 表示编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。DTS-UHD 和 DTS-HD 轨会试解首个访问单元，`probe=first_access_unit` 标明结果的范围。DTS-HD 的 `dts_profile_option` 给出可传给 `inspect` 或 `render` 的读取选项。`channels` 对 HRA 表示解码声道数，对 HD 对象表示兼容声道床的声道数。MOV 和 MP4 的 DTS 轨缺少可核对的资产声明和解码结果时，`channels` 为 `null`。
+`ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。AC-3/E-AC-3 的 `codec_supported` 表示编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。DTS-UHD 和 DTS-HD 轨试解首个访问单元时报告 `probe=first_access_unit`。原生 HD 对象有起始等待时试解到首个完整对象帧并报告 `probe=first_lossless_access_unit`。DTS-HD 的 `dts_profile_option` 给出可传给 `inspect` 或 `render` 的读取选项。`channels` 对 HRA 表示解码声道数，对 HD 对象表示兼容声道床的声道数。MOV 和 MP4 的 DTS 轨缺少可核对的资产声明和解码结果时，`channels` 为 `null`。
 
 `inspect`、`decode`、`render` 使用 `--stream N` 选择上述索引。只有一条受支持音频流时可省略，多条候选时需明确指定。显式选择不存在的流、非音频流或不支持的编码会报错。语言、标题和 default 标记供选择参考，未指定时沿用唯一候选规则。
 
