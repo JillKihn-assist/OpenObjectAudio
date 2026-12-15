@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/ac4_probe.hpp>
 #include <ooa/dts_access_unit.hpp>
+#include <ooa/dts_decoder.hpp>
 #include "../src/dts/hd_objects.hpp"
+#include "../src/dts/xll_bed.hpp"
 #include <ooa/dts_uhd_probe.hpp>
 #include <ooa/dts_uhd_scene.hpp>
 #include <ooa/eac3_access_unit.hpp>
 #include <ooa/mhas_probe.hpp>
 #include <ooa/transport.h>
-#ifdef OOA_HAVE_DCA
-#include <ooa/dts_decoder.hpp>
-#endif
 
 #ifdef OOA_HAVE_CODED_TRACK
 #include "../src/cli/media.hpp"
@@ -28,6 +27,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -41,7 +41,7 @@ using Bytes = std::span<const std::uint8_t>;
 #ifdef OOA_HAVE_CODED_TRACK
 cli::PacketCodec track_codec(std::string_view name) {
     using Params = const AVCodecParameters&;
-    if (name == "dts" || name == "dts-hd" || name == "dts-bed")
+    if (name == "dts" || name == "dts-hd" || name == "dts-bed" || name == "dts-xll")
         return {"DTS", [](Params p) { return p.codec_id == AV_CODEC_ID_DTS; }, nullptr, true};
     if (name == "truehd")
         return {"TrueHD", [](Params p) { return p.codec_id == AV_CODEC_ID_TRUEHD; }, nullptr, true};
@@ -434,7 +434,6 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
               << R"(,"bytes":)" << total << "}\n";
 }
 
-#ifdef OOA_HAVE_DCA
 const char* role_name(SpeakerRole role) {
     using enum SpeakerRole;
     switch (role) {
@@ -461,9 +460,10 @@ const char* role_name(SpeakerRole role) {
     }
 }
 
-void decode(Input& input, std::FILE* output, bool bed, std::optional<std::uint64_t> preroll,
+template<class Decoder>
+void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std::uint64_t> preroll,
             std::ostream& summary) {
-    DtsDecoder decoder(bed ? DtsPresentation::compatibility_bed : DtsPresentation::automatic);
+    constexpr bool native = std::is_same_v<Decoder, dts::XllBedDecoder>;
     DtsPcmProfile profile{};
     std::vector<SpeakerRole> roles;
     unsigned rate{};
@@ -472,7 +472,9 @@ void decode(Input& input, std::FILE* output, bool bed, std::optional<std::uint64
         const auto size = input.parse(inspect_dts_access_unit).consumed_bytes;
         const auto au = input.view().first(size);
         const bool warming = warmed < preroll.value_or(0);
-        auto block = warming ? decoder.preroll(au) : decoder.decode(au);
+        DtsPcmResult block;
+        if constexpr (native) block = decoder.decode(au);
+        else block = warming ? decoder.preroll(au) : decoder.decode(au);
         if (!block) fail(input.offset, block.error);
         if (warming) {
             ++warmed;
@@ -502,7 +504,8 @@ void decode(Input& input, std::FILE* output, bool bed, std::optional<std::uint64
     if (!units) fail(input.offset, "preroll leaves no audio to decode");
     constexpr const char* names[]{"mixed", "core", "es", "96_24", "hd_hra", "hd_ma",
                                   "hd_ma_x", "hd_ma_x_imax", "express"};
-    summary << R"({"format":"f32le","backend_profile":")" << names[static_cast<unsigned>(profile)]
+    const char* backend = native ? "native_xll_bed" : names[static_cast<unsigned>(profile)];
+    summary << R"({"format":"f32le","backend_profile":")" << backend
               << R"(","access_units":)" << units;
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
     summary << R"(,"fallback_units":)" << fallbacks
@@ -513,7 +516,6 @@ void decode(Input& input, std::FILE* output, bool bed, std::optional<std::uint64
         summary << (i ? ",\"" : "\"") << role_name(roles[i]) << '"';
     summary << "]}\n";
 }
-#endif
 
 template<class T>
 bool parse_count(std::string_view text, std::optional<T>& target) {
@@ -528,10 +530,12 @@ bool parse_count(std::string_view text, std::optional<T>& target) {
 constexpr const char* usage =
     "ooa_streams inspect dts|dts-uhd|dts-uhd-objects|ac4|mhas INPUT\n"
     "ooa_streams pack ac3|eac3|dts|dts-hd|truehd INPUT NEW.iec\n"
+    "ooa_streams decode "
 #ifdef OOA_HAVE_DCA
-    "ooa_streams decode dts|dts-bed INPUT NEW.f32le [--preroll N]\n"
-    "Preroll decodes the first N complete access units without writing their PCM.\n"
+    "dts|dts-bed|"
 #endif
+    "dts-xll INPUT NEW.f32le [--preroll N]\n"
+    "Preroll decodes the first N complete access units without writing their PCM.\n"
 #ifdef OOA_HAVE_CODED_TRACK
     "Append --coded-stream N for the original DTS, AC-3, E-AC-3 or TrueHD bytes of MKV/MP4/MOV track N.\n"
     "Uses coded order, including samples outside presentation edits.\n"
@@ -549,11 +553,12 @@ int main(int argc, char** argv) {
     const std::string_view format = argc > 2 ? argv[2] : "";
     const bool inspecting = action == "inspect";
     const bool packing = action == "pack";
-    bool decoding = false;
+    bool dca = false;
 #ifdef OOA_HAVE_DCA
-    decoding = action == "decode" && (format == "dts" || format == "dts-bed");
-    std::optional<std::uint64_t> preroll;
+    dca = format == "dts" || format == "dts-bed";
 #endif
+    const bool decoding = action == "decode" && (dca || format == "dts-xll");
+    std::optional<std::uint64_t> preroll;
     const int first_option = inspecting ? 4 : 5;
     const auto is_option = [](std::string_view arg) { return arg == "--preroll" || arg == "--coded-stream"; };
     if (!(inspecting || packing || decoding) || argc < first_option || (argc - first_option) % 2 ||
@@ -570,13 +575,11 @@ int main(int argc, char** argv) {
             return 2;
         }
 #endif
-#ifdef OOA_HAVE_DCA
         if (decoding && !preroll && std::string_view(argv[i]) == "--preroll") {
             if (parse_count(argv[i + 1], preroll)) continue;
             std::cerr << "expected a non-negative preroll access unit count\n";
             return 2;
         }
-#endif
         std::cerr << usage;
         return 2;
     }
@@ -592,8 +595,12 @@ int main(int argc, char** argv) {
             std::ostringstream summary;
             if (packing) pack(input, output, format, summary);
 #ifdef OOA_HAVE_DCA
-            else decode(input, output, format == "dts-bed", preroll, summary);
+            else if (dca) {
+                const auto mode = format == "dts-bed" ? DtsPresentation::compatibility_bed : DtsPresentation::automatic;
+                decode(input, output, DtsDecoder{mode}, preroll, summary);
+            }
 #endif
+            else decode(input, output, dts::XllBedDecoder{}, preroll, summary);
             const int error = std::fclose(output);
             output = nullptr;
             if (error) {

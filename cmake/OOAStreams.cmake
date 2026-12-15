@@ -8,7 +8,7 @@ endfunction()
 
 ooa_stream_module(dts src/dts/probe.cpp src/dts/hd.cpp src/dts/access_unit.cpp
     src/dts/framer.cpp src/dts/uhd_directory.cpp src/dts/uhd.cpp
-    src/dts/uhd_config.cpp src/dts/uhd_mp4.cpp src/dts/xll.cpp src/dts/height.cpp
+    src/dts/uhd_config.cpp src/dts/uhd_mp4.cpp src/dts/xll.cpp src/dts/xll_bed.cpp src/dts/height.cpp
     src/dts/hd_objects.cpp src/dts/hd_fold.cpp)
 ooa_stream_module(dts_uhd_scene src/dts/uhd_objects.cpp
     src/dts/uhd_xll.cpp src/dts/uhd_scene.cpp)
@@ -146,7 +146,7 @@ if(BUILD_TESTING)
         ooa_stream_test(codec_workers ooa_dts_decoder)
         target_link_libraries(ooa_codec_workers_tests PRIVATE ooa_eac3_backend)
     endif()
-    foreach(suite IN ITEMS dts_mode1 dts_hd_sources)
+    foreach(suite IN ITEMS dts_mode1 dts_hd_sources dts_xll_bed)
         if(TARGET ooa_dts_decoder)
             ooa_stream_test(${suite} ooa_dts_decoder)
             target_compile_definitions(ooa_${suite}_tests PRIVATE OOA_TEST_DCA)

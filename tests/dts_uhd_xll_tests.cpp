@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/dts_uhd_xll.hpp>
-#ifdef OOA_TEST_DCA
-#include <ooa/dts_decoder.hpp>
-#endif
+#include "../src/dts/xll_bed.hpp"
 
 #include "fixtures/dts_uhd_split.hpp"
 
@@ -67,10 +65,13 @@ void split_planes() {
         CHECK(result && result.sample_rate == 48000 && result.frames == 512);
         CHECK(result.signals.size() == 2);
         const float full_scale = static_cast<float>(1 << (cfg.precision - 1));
+        const auto stereo = split_frame(cfg, true);
+        const auto bed = dts::XllBedDecoder{}.decode(stereo);
+        CHECK(bed && bed.channels == 2 && bed.frames == 512);
 #ifdef OOA_TEST_DCA
         // The same predictions and residuals under a conventional stereo
         // ExSS header go through the separately implemented DCA backend.
-        const auto reference = DtsDecoder{}.decode(split_frame(cfg, true));
+        const auto reference = DtsDecoder{}.decode(stereo);
         CHECK(reference && reference.profile == DtsPcmProfile::hd_ma);
         CHECK(reference.channels == 2 && reference.frames == 512 && !reference.compatibility_fallback);
 #endif
@@ -82,6 +83,7 @@ void split_planes() {
                 const int source = dts_uhd_fixture::split_sample(ch, i, cfg.precision);
                 const int quantum = 1 << cfg.discarded[ch];
                 CHECK(signal.pcm[i] == static_cast<float>(source / quantum * quantum) / full_scale);
+                CHECK(signal.pcm[i] == bed.pcm[2 * i + ch]);
 #ifdef OOA_TEST_DCA
                 CHECK(signal.pcm[i] == reference.pcm[2 * i + ch]);
 #endif
@@ -92,6 +94,8 @@ void split_planes() {
     const auto reject_split = [](Split cfg) {
         const auto result = decode_frame(split_frame(cfg));
         CHECK(!result && !result.error.empty() && result.signals.empty());
+        const auto bed = dts::XllBedDecoder{}.decode(split_frame(cfg, true));
+        CHECK(!bed && bed.pcm.empty());
     };
     reject_split({.precision = 18, .storage = 16});
     reject_split({.fixed = true}); // Fixed split disagrees with channel 1.

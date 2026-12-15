@@ -132,6 +132,28 @@ class StreamFiles(unittest.TestCase):
             self.invoke(fmt, data[:-1], reject=True)
             self.invoke(fmt, b'', reject=True)
 
+    def test_native_xll_bed(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        def decode(name, *opts):
+            return subprocess.run([TOOL, 'decode', 'dts-xll', self.src.parent / name, self.dst, *opts],
+                                  capture_output=True, timeout=15)
+
+        for name in ('core.dts', 'd4-history.dts'):
+            # The latter has two complete frames before the first Core residual.
+            result = decode(name)
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse(result.stdout or self.dst.exists())
+
+        result = decode('d4-mixed.dts', '--preroll', '1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual((report['backend_profile'], report['frames'], report['height_units'],
+                          report['preroll_units'], report['fallback_units']), ('native_xll_bed', 512, 0, 1, 0))
+        self.assertEqual(report['speakers'], ['FL', 'FR', 'FC', 'LFE', 'Lss', 'Rss', 'Lsr', 'Rsr'])
+        expected = [(-1 if i % 2 else 1) * (1301 * c + i) / 2**23
+                    for i in range(512) for c in (2, 3, 1, 4, 5, 6, 7, 8)]
+        self.assertEqual(self.dst.read_bytes(), struct.pack('<4096f', *expected))
+
     def test_hd_extension_and_compatibility_inspection(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)
         data = (self.src.parent / 'd0.dts').read_bytes()

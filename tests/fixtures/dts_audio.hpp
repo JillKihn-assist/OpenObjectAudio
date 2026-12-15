@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <stdexcept>
 #include <vector>
 
 namespace dts_fixture {
@@ -77,6 +78,7 @@ inline int sample(unsigned coded_channel, unsigned i) {
 struct Set {
     unsigned channels, first_channel, mask;
     bool residual{};
+    unsigned precision{}; // Per-set override for mixed-resolution speaker feeds.
 };
 
 struct HeightCoding {
@@ -87,8 +89,9 @@ struct HeightCoding {
 template <class Signal = decltype(&sample)>
 inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned storage,
                         bool scalable = false, HeightCoding coding = {}, Signal signal = sample) {
-    const auto bits = coding.precision ? coding.precision : storage;
-    const auto high_bits = bits - coding.low_bits;
+    const auto precision = [&](const Set& s) {
+        return s.precision ? s.precision : coding.precision ? coding.precision : storage;
+    };
     const auto append = [&](const Bits& b) { frame.insert(frame.end(), b.data.begin(), b.data.end()); };
     for (const auto& s : sets) {
         Bits h;
@@ -96,7 +99,7 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
                              + (scalable ? 2 + s.channels : 0);
         h.put(10, bytes - 1); h.put(4, s.channels - 1);
         h.put(s.channels, (1U << s.channels) - 1 - s.residual);
-        h.put(5, bits - 1); h.put(5, storage - 1); h.put(4, 12);
+        h.put(5, precision(s) - 1); h.put(5, storage - 1); h.put(4, 12);
         h.put(4, 0);
         if (s.mask) {
             h.put(4, s.first_channel ? 3 : 0xb);
@@ -117,12 +120,13 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
     }
     Bits navi;
     for (unsigned block = 0; block < 2; ++block)
-        for (const auto& s : sets) navi.put(16, (block ? 0 : 1) + s.channels * 256 * bits / 8);
+        for (const auto& s : sets) navi.put(16, (block ? 0 : 1) + s.channels * 256 * precision(s) / 8);
     navi.crc();
     append(navi);
-    const unsigned width = storage > 16 ? 5 : 4;
+    const unsigned width = storage > 16 || sets.size() > 1 ? 5 : 4;
     for (unsigned block = 0; block < 2; ++block) {
         for (const auto& s : sets) {
+            const auto high_bits = precision(s) - coding.low_bits;
             Bits segment, low;
             if (block) segment.put(1, 0);
             segment.put(2, 2); // Common parameters, linear coding.
@@ -143,12 +147,36 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
 
 enum class Heights { none, original, residual_bed };
 
+// XLL identifies individual speakers, ExSS groups stereo pairs.
+struct BedMasks { unsigned speakers, groups; };
+
+inline BedMasks bed_masks(unsigned channels) {
+    switch (channels) {
+    case 1: return {0x001, 0x001}; // C
+    case 2: return {0x006, 0x002}; // L R
+    case 6: return {0x03f, 0x00f}; // C L R Ls Rs LFE
+    case 8: return {0x7a7, 0x84b}; // C L R LFE Lsr Rsr Lss Rss
+    default: throw std::invalid_argument("unknown DTS fixture layout");
+    }
+}
+
+inline Bytes xll_frame(const Bytes& body, unsigned set_count, bool scalable = false) {
+    Bits common;
+    common.put(32, 0x41a29547); common.put(4, 0);
+    common.put(8, 13); common.put(5, 15); common.put(16, 13 + static_cast<unsigned>(body.size()));
+    common.put(4, set_count - 1); common.put(4, 1); common.put(4, 8);
+    common.put(5, 15); common.put(3, scalable); common.put(5, 10);
+    if (scalable) common.put(4, 0); // Variable split point.
+    common.crc(4);
+    common.data.insert(common.data.end(), body.begin(), body.end());
+    return common.data;
+}
+
 inline Bytes xll(unsigned channels, unsigned bits, Heights heights, HeightCoding coding = {}) {
     Bytes body;
     const bool scalable = heights != Heights::none && coding.low_bits != 0;
     if (heights == Heights::none) {
-        // 7.1 coded order: C L R LFE Lsr Rsr Lss Rss.
-        append_sets(body, {{channels, 0, channels == 8 ? 0x7a7U : 6U}}, bits);
+        append_sets(body, {{channels, 0, bed_masks(channels).speakers}}, bits);
     } else {
         // Two bed sets: C L R LFE Lss Rss, then Lsr Rsr.
         append_sets(body, {{6, 0, 0x627, heights == Heights::residual_bed}, {2, 6, 0x180}},
@@ -165,15 +193,7 @@ inline Bytes xll(unsigned channels, unsigned bits, Heights heights, HeightCoding
         body.insert(body.end(), {0, 0});
         while ((14 + body.size()) % 4) body.push_back(0);
     }
-    Bits common;
-    common.put(32, 0x41a29547); common.put(4, 0);
-    common.put(8, 13); common.put(5, 15); common.put(16, 13 + static_cast<unsigned>(body.size()));
-    common.put(4, heights == Heights::none ? 0 : 1); common.put(4, 1); common.put(4, 8);
-    common.put(5, 15); common.put(3, scalable); common.put(5, 10);
-    if (scalable) common.put(4, 0); // Variable split point.
-    common.crc(4);
-    common.data.insert(common.data.end(), body.begin(), body.end());
-    return common.data;
+    return xll_frame(body, heights == Heights::none ? 1 : 2, scalable);
 }
 
 // TS 102 114 §7. One presentation with a single XLL asset in ExSS 0.
@@ -195,7 +215,7 @@ inline Bytes wrap_xll(const Bytes& payload, unsigned channels, unsigned bits, bo
         h.put(1, 1);
         if (channels > 2) h.put(1, 0);
         if (channels > 6) h.put(1, 0);
-        h.put(1, 1); h.put(2, 2); h.put(12, channels == 8 ? 0x84b : channels == 6 ? 0x00f : 2);
+        h.put(1, 1); h.put(2, 2); h.put(12, bed_masks(channels).groups);
         h.put(3, 0);
     }
     h.put(2, 0); h.put(2, with_core ? 0 : 1);

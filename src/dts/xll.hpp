@@ -29,9 +29,9 @@ inline constexpr unsigned rates[]{8000, 16000, 32000, 64000, 128000, 22050, 4410
 
 // TS 102 114 Table 8-1. The carriers bound the reader to the
 // CRC-protected fields between SYNCXLL and the checksum.
-inline unsigned read_common(auto& header, DtsXllFrame& xll) {
+inline void read_common(auto& header, DtsXllFrame& xll) {
     xll.version = header.read(4) + 1;
-    if (xll.version != 1) return 0;
+    if (xll.version != 1) return;
     header.read(8); // Header size, already used to locate the CRC.
     xll.byte_count = std::uint64_t{header.read(header.read(5) + 1)} + 1;
     xll.channel_sets = header.read(4) + 1;
@@ -40,9 +40,8 @@ inline unsigned read_common(auto& header, DtsXllFrame& xll) {
     xll.segment_size_bits = header.read(5) + 1;
     xll.band_crc = header.read(2);
     xll.scalable_lsb = header.read(1);
-    const auto mask_bits = header.read(5) + 1;
+    xll.mask_bits = header.read(5) + 1;
     if (xll.scalable_lsb) xll.fixed_lsb_width = header.read(4);
-    return mask_bits;
 }
 
 struct Predictor {
@@ -56,6 +55,8 @@ struct Split {
 
 struct ChannelSet {
     unsigned channels{}, bits{}, storage_bits{}, allocation_bits{}, max_order{};
+    unsigned speaker_mask{}; // Direct speaker feeds in the main XLL stream.
+    bool primary{};
     unsigned lsb_bytes{}; // Per segment, excluding any CRC.
     std::array<Split, 16> split{}; // Original channel order after pairwise reconstruction.
     std::array<unsigned, 16> order{};
@@ -65,10 +66,10 @@ struct ChannelSet {
 };
 
 // Independent single-band sets without a speaker mapping matrix.
-enum class Carrier { height, uhd, hd_objects };
+enum class Carrier { height, uhd, hd_objects, bed };
 ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier);
 
-// One set per HD extension layer, one or two per UHD audio chunk.
+// One set per HD extension layer, up to two per bed or UHD audio chunk.
 // The return value is any remaining payload after the final coded segment.
 Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<const ChannelSet> sets,
                       Carrier carrier);

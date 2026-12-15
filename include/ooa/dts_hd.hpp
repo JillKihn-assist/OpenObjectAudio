@@ -28,7 +28,7 @@ struct DtsHdComponent {
 // multiple ExSS contributions. Offsets are relative to the start of this ExSS.
 struct DtsXllFrame {
     unsigned version{}, channel_sets{}, segments{};
-    unsigned segment_size_bits{}, samples_per_segment{}, band_crc{}, fixed_lsb_width{};
+    unsigned segment_size_bits{}, samples_per_segment{}, band_crc{}, fixed_lsb_width{}, mask_bits{};
     bool scalable_lsb{};
     bool has_core_residual{}; // Complete v1 frame, any channel codes a lossy-core difference.
     // Union of explicit XLL speaker positions for a one-to-one ExSS asset.

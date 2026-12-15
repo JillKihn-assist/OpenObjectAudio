@@ -103,7 +103,7 @@ struct XllSpeakerMap {
 // Tables 8-1, 8-4 and Figure 8-4. Only the first indicated sync is inspected.
 // The ExSS size bounds our view even when a later frame completes this XLL frame.
 void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXllFrame& xll) {
-    const auto mask_bits = dts::xll::read_common(header, xll);
+    dts::xll::read_common(header, xll);
     if (xll.version != 1) return;
     if (xll.byte_count <= component.header_bytes) throw Failure{"exss_xll_frame_size"};
     if (xll.samples_per_segment > 512) throw Failure{"xll_segment_samples"};
@@ -131,7 +131,7 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
             throw Failure{"xll_segment_samples"};
         if (rate > 96000) single_band = false;
         fields.skip(2 + 2);
-        mapping.add(fields.bits, channels, mask_bits);
+        mapping.add(fields.bits, channels, xll.mask_bits);
         offset += size;
     }
     if (mapping.complete) xll.direct_speaker_mask = mapping.mask;

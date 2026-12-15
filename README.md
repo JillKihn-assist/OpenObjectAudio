@@ -16,7 +16,7 @@ ABI 1.7 增加 [TrueHD 读取器](docs/HOST_API.md#truehd-的-c-接口)。核心
 
 从 ABI 1.8 起，[DTS 读取器](docs/HOST_API.md#dts-的-c-接口)提供两条信号路径。默认构建原生解码 [DTS-UHD 单呈现 XLL 点对象](docs/formats/dts-uhd-objects.md)，保留独立波形、对象身份、增益和位置变化，支持[对象组切换](docs/formats/dts-uhd-objects.md#对象组)和共用一条波形的多个移动点。各点可以独立停用和恢复。完整 CLI 可从[普通和分片 MP4](docs/formats/dts-uhd-objects.md#mp4-和分片-mp4) 选取 `dtsy` 对象轨并按编辑列表渲染。ABI 1.9 进一步支持[逐对象扬声器增益平滑](docs/HOST_API.md#物理点对象增益平滑)。ABI 1.10 支持[随机访问和区间导出](docs/formats/dts-uhd-objects.md#按区间导出)。ABI 1.11 支持[按 ID 选择对象和组](docs/formats/dts-uhd-objects.md#选择对象和组)，多个对象可同时使用同一波形。带 DCA 的构建可读取 Core 和 DTS-HD，解码兼容声道床或还原[固定 7.1.4](docs/formats/dts.md)。实验性的 [DTS-HD Objects v1](docs/formats/dts.md#dts-hd-objects-v1) 可分离 5.1 床和一个点，或 7.1.4 床和最多五个点。ABI 1.15 的[扩展源](docs/formats/dts.md#lcr-分量与五点混合场景)可分别读取 D0 的三个前方分量，并标明 D4 各点中哪些折叠增益由位置估算。完整 CLI 支持从 [MKV、MOV 和普通或分片 MP4](docs/formats/dts.md#对象轨选取和区间导出)选取 DTS-HD 对象轨，按编辑后的采样位置导出扬声器或双耳片段。C11 和 Python 宿主可将场景帧交给同一个扬声器或双耳渲染器。
 
-独立工具 [`ooa_streams`](docs/formats/dts.md) 支持 DTS Core、DTS-HD 帧检查和声道解码，以及一种 48 kHz、24 位的固定 7.1.4 高度呈现。可逐帧检查 DTS-UHD 的对象运动，也提供 AC-4、MHAS 和 DTS-UHD 声道混合分帧检查。[传输模块](docs/TRANSPORT_API.md)通过独立 C11 接口把 AC-3、E-AC-3、DTS、DTS-HD 和 TrueHD 压缩数据封装为 IEC 61937 载波。设备接入与文件解码分开验收。
+独立工具 [`ooa_streams`](docs/formats/dts.md) 支持 DTS Core、DTS-HD 帧检查和声道解码，以及一种 48 kHz、24 位的固定 7.1.4 高度呈现。其中 [`decode dts-xll`](docs/formats/dts.md#原生-xll-主声道床) 可在完全省略 FFmpeg 的构建中独立解码无 Core 残差的单频带主声道床。工具还可逐帧检查 DTS-UHD 的对象运动，也提供 AC-4、MHAS 和 DTS-UHD 声道混合分帧检查。[传输模块](docs/TRANSPORT_API.md)通过独立 C11 接口把 AC-3、E-AC-3、DTS、DTS-HD 和 TrueHD 压缩数据封装为 IEC 61937 载波。设备接入与文件解码分开验收。
 
 ## 研发范围
 

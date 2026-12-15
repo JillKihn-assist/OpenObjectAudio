@@ -4,7 +4,7 @@
 
 ## 使用
 
-在仓库根目录运行。解析和打包只需 CMake 与 C++20 编译器。解码使用[既有 FFmpeg 9.0.2 配方](../../third_party/ffmpeg/README.md)生成的同一个前缀。
+在仓库根目录运行。裸流解析、打包和[独立 XLL 主床解码](#原生-xll-主声道床)使用 CMake 和 C++20 编译器。通用声道解码使用[既有 FFmpeg 9.0.2 配方](../../third_party/ffmpeg/README.md)生成的同一个前缀。
 
 ```sh
 python3 tools/build_ffmpeg_backend.py --archive /path/to/ffmpeg-9.0.2.tar.xz --output /tmp/ooa-ffmpeg
@@ -18,12 +18,29 @@ build/ooa_streams pack dts-hd input.dts output.iec
 
 工具与运行库可通过单独的安装组件一起迁移。先完成默认构建，再运行 `cmake --install build --config Release --component stream-tools --prefix /path/to/tools`。头文件及 CMake 导入目标通过 [transport 组件](../TRANSPORT_API.md#安装与链接)安装。两个组件均独立于默认 SDK 安装。
 
-省略 `OOA_FFMPEG_PREFIX` 或使用尚未启用 `dca` 的旧前缀时，工具提供 `inspect` 和 `pack`。以 `--help` 查看当前构建可用的命令。
+省略 `OOA_FFMPEG_PREFIX` 或使用尚未启用 `dca` 的旧前缀时，工具提供 `inspect`、`pack` 和 `decode dts-xll`。以 `--help` 查看当前构建可用的命令。
 
 - `inspect dts` 每个 AU 输出一行 JSON。偏移与长度以原文件字节计，`core_bytes` 包含物理打包开销。资产的采样率与位深是声明的上限。XLL 尾部长度包含对齐填充，`xll_tail_word` 为对齐后的首个大端 32 位字。完整直连帧的 `xll_speaker_mask` 报告 XLL 各声道集的显式位置并集。
 - `decode dts` 解码当前可验证的声道呈现。`decode dts-bed` 显式选择兼容声道，跳过高度展开。每种模式均写出小端 float32 交织 PCM，满幅为 1。按输出 JSON 的 `speakers` 数组解释通道顺序。7.1 顺序为 FL、FR、FC、LFE、Lss、Rss、Lsr、Rsr，7.1.4 追加 TFL、TFR、TBL、TBR。
 - `backend_profile` 是基础解码器的标识，`height_units` 是实际还原四路高度的 AU 数，`fallback_units` 统计检测到的恢复或降级。文件中多种后端标识记作 `mixed`。采样率或扬声器身份变化时停止，删除本次创建的文件。输出路径必须是新文件。
 - `pack dts` 只接收独立 Core。`pack dts-hd` 保留 Core、对齐字节和扩展子流。IEC 61937 输出是压缩数据载波，禁止按 PCM 播放。
+
+## 原生 XLL 主声道床
+
+`ooa_streams decode dts-xll` 只解出 DTS-HD MA 主 XLL 的兼容混音。以下构建从本地裸流导出小端 float32 交织 PCM，使用 OOA 自身的解码器。
+
+```sh
+cmake -S . -B build-native -DCMAKE_BUILD_TYPE=Release
+cmake --build build-native --target ooa_streams --parallel
+build-native/ooa_streams decode dts-xll input.dts bed.f32le
+```
+
+输出摘要包含 `backend_profile=native_xll_bed`、帧数、采样率和扬声器顺序。带文件 I/O 的构建还可使用 `--coded-stream N`。工具始终按编码顺序读取，`--preroll N` 用前 N 个 AU 建立静态映射并丢弃对应 PCM。
+
+- **载体**支持 ExSS 0 的一个呈现、一个资产，每个 AU 包含一个完整的 XLL v1 帧。Core 可随帧携带。所有主声道须独立编码。遇到依赖 Core 的残差、跨帧缓冲或多频带时返回错误，清理本次输出。通用 `decode dts-bed` 保留 DCA 路径。
+- **声道**支持一组主声道和至多一组补充声道，合计至多八路。使用一对一显式掩码、同一采样率、无下混系数的分层集合。[逐声道掩码](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=82)按各组独立解释，再与 [ExSS 成组映射](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=106)核对。单组 7.1 的 `0x7a7` 先编码后环绕再编码侧环绕。双组 `0x627` 和 `0x180` 先编码侧环绕再编码后环绕。两者导出的后四路都按 Lss、Rss、Lsr、Rsr 排列。
+- **精度**支持 16 和 24 位存储。按各组有效位数归一化。[拆分码流](#xll-采样精度)覆盖 16、18、20、24 位有效精度、预测、声道重排及可变低位宽度。
+- **范围**[主床测试](../../tests/dts_xll_bed_tests.cpp)核对 48 kHz 的单声道、双声道、5.1 和两种 7.1 编码。双组还覆盖前六路 20 位、后两路 16 位的混合精度，各组按独立信号公式校验。使用 D4 载荷时只交付主床，额外的高度和对象由对象呈现接口处理。当前入口为独立文件工具，宿主 ABI 的 `dts_decode` 仍表示带 DCA 的通用读取能力。
 
 ## 声道流预卷
 
@@ -184,13 +201,13 @@ ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-dir
 
 ## XLL 采样精度
 
-[原生 XLL 解码器](../../src/dts/xll.cpp)由 [DTS-UHD 对象](dts-uhd-objects.md)、固定高度扩展和 HD 对象扩展共用。对象支持 16 或 24 位存储，高度扩展要求 24 位存储。有效位数为 16 至存储位宽。依据 [TS 102 114 表 8-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=124)，分配码的长度取决于存储位宽与声道集数。浮点 PCM 的归一化按有效位数计算。
+[原生 XLL 解码器](../../src/dts/xll.cpp)由 [DTS-UHD 对象](dts-uhd-objects.md)、[原生主床](#原生-xll-主声道床)、固定高度扩展和 HD 对象扩展共用。对象支持 16 或 24 位存储，高度扩展要求 24 位存储。有效位数为 16 至存储位宽。依据 [TS 102 114 表 8-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=124)，分配码的长度取决于存储位宽与声道集数。浮点 PCM 的归一化按有效位数计算。
 
 [§§8.4–8.6](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=137) 的单频带数据以 NAVI 中每段、每组的长度为界。先解出高位并完成跨段预测和成对去相关，再按原始声道顺序合入无符号低位。支持固定与逐声道可变分割。每段的低位字节数必须与声道位宽及样本数一致。按公共头指示分别核对高位、低位的 CRC16。制作端若已削减位宽，解码器按剩余码字和削减量恢复量级，丢弃的低位信息无法还原。
 
 [§8.3.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=129) 的 WAV 移位文字和 [§8.6.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=149) 的输出字组装方向有差异。OOA 对照有符号母带与独立解码路径，按后者将有效整数左对齐到存储位宽。对于 20 位高度采样，先乘 16，再在 24 位域中对折叠分量舍入。[高度测试](../../tests/dts_decoder_tests.cpp)覆盖正负半单位边界和 16、18、20、24 位高度信号。
 
-[拆分码流测试](../../tests/dts_uhd_xll_tests.cpp)从两路双极性波形生成预测残差，涵盖极值、逆序配对、跨段继承、四种频带校验模式及位宽调整。完整构建还将同一组残差封成常规 ExSS 立体声，逐样本比对原生对象路径和 FFmpeg DCA 的输出。该对照验证波形恢复，私有对象关联和运动时序需另行验证。
+[拆分码流测试](../../tests/dts_uhd_xll_tests.cpp)从两路双极性波形生成预测残差，涵盖极值、逆序配对、跨段继承、四种频带校验模式及位宽调整。同一组残差另封成常规 ExSS 立体声，逐样本比对原生对象与原生主床。完整构建再核对 FFmpeg DCA 的输出。该对照验证波形恢复，私有对象关联和运动时序需另行验证。
 
 ## 复验
 

@@ -2,6 +2,7 @@
 #include <ooa/dts_decoder.hpp>
 #include <ooa/dts_access_unit.hpp>
 #include "height.hpp"
+#include "hd_layout.hpp"
 #include "hd_objects.hpp"
 #include "spatial_codes.hpp"
 
@@ -35,40 +36,7 @@ Profile profile_of(int profile) noexcept {
     }
 }
 
-struct HdLayout {
-    unsigned clock{}, duration{}, channels{}, groups{}, rate{}, bits{};
-};
-
-// DTS-HD static fields can be omitted on subsequent packets of the same stream.
-std::string_view configure(const DtsAccessUnitResult& unit, HdLayout& hd) noexcept {
-    if (unit.core.termination) return "unsupported DTS termination frame";
-    if (unit.core.encoder_version > 7) return "unsupported DTS encoder revision";
-    if (unit.core.audio_mode == 1) return "DTS dual mono needs programme selection";
-    if (!unit.has_hd()) {
-        hd = {};
-        return {};
-    }
-    const auto& frame = unit.hd;
-    if (frame.asset_count != 1 || frame.presentation_count != 1)
-        return "expected one DTS-HD presentation and one asset in ExSS 0";
-    const auto& asset = frame.assets[0];
-    if (asset.index != 0 || (frame.static_fields && frame.presentations[0].asset_masks[0] != 1))
-        return "expected active DTS-HD asset 0";
-    if (frame.static_fields) {
-        if (!asset.one_to_one) return "DTS-HD asset does not declare speaker feeds";
-        hd = {frame.reference_clock, frame.duration_samples, asset.channels, asset.channel_mask,
-              asset.sample_rate, asset.pcm_bits};
-    } else if (!hd.clock) {
-        return "missing initial DTS-HD static fields";
-    }
-    // TS 102 114 table 7-15. dca consumes an external Core, never an
-    // independent Core embedded in ExSS or auxiliary data as PCM.
-    if ((asset.component_mask & 0x010) || asset.coding_mode == 3)
-        return "unsupported DTS-HD embedded Core or auxiliary asset";
-    if ((asset.component_mask & 0x001) && !unit.has_core())
-        return "DTS-HD asset requires a Core substream";
-    return {};
-}
+using dts::HdLayout;
 
 bool fell_back(Profile profile, const DtsFrame& core, unsigned components) noexcept {
     if (components & 0x200)
@@ -172,11 +140,7 @@ DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUn
     output.frames = static_cast<unsigned>(frame.nb_samples);
     output.sample_rate = static_cast<unsigned>(frame.sample_rate);
     output.channels = static_cast<unsigned>(frame.ch_layout.nb_channels);
-    const auto matches_duration = [&](unsigned frames, unsigned rate) {
-        return std::uint64_t{output.frames} * rate == std::uint64_t{output.sample_rate} * frames;
-    };
-    if ((unit.has_core() && !matches_duration(unit.core.samples, unit.core.sample_rate)) ||
-        (hd.clock && !matches_duration(hd.duration, hd.clock)))
+    if (!hd.matches(unit, output.frames, output.sample_rate))
         return {.error = "DTS access unit duration mismatch", .failure = Failure::corrupt};
     if (output.compatibility_fallback) hd = {}; // The extension's speaker map no longer applies.
     if (hd.channels && output.channels != hd.channels)
@@ -312,7 +276,7 @@ struct DtsDecoder::State {
                     .failure = Failure::framing, .error_offset = unit.byte_offset};
         if (unit.consumed_bytes != bytes.size())
             return {.error = "trailing bytes after DTS access unit", .failure = Failure::framing, .error_offset = unit.consumed_bytes};
-        if (const auto error = configure(unit, hd); !error.empty())
+        if (const auto error = configure_hd(unit, hd); !error.empty())
             return {.error = error, .failure = Failure::unsupported};
         const auto& asset = unit.hd.assets[0];
         const auto exss = bytes.subspan(unit.exss_offset);
