@@ -73,6 +73,8 @@
 | FFmpeg和可用的系统E-AC-3解码器 | V2兼容层的PCM和布局 | 若FFmpeg是被测依赖，其CLI只提供接入一致性；增加另一实现作独立对照 |
 | [EBU ADM Renderer](https://github.com/ebu/ebu_adm_renderer) / [ITU-R BS.2127](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I) | 约定ADM语义的V5参考 | 固定版本、布局和共同支持的属性；OAMD到ADM转换另行验证 |
 | OpenJOC等公开作者实现 | JOC/OAMD差分诊断与覆盖线索 | 记录其绑定状态、profile和已知限制；沿用其算法时视作同源验证 |
+| [ETSI TS 103 491](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=74) | DTS-UHD 语法、节目测量及显式压缩曲线 | 独立构造码字与期望波形。[OOA 电平策略](formats/dts-uhd-objects.md#联动增益算法)另列算法约定 |
+| [DTS:X Encoder Suite 与 MediaPlayer](https://dts.com/insights/new-dtsx-tools-for-content-professionals/) | 厂商编码与播放质检候选 | 逐版本确认输入 profile、布局、呈现和 DRC 设置。逐样本验证需要可复现的离线 PCM 或厂商测试向量，记录声道顺序、延迟、处理开关和文件摘要。DTS-UHD 显式曲线的厂商对照待验证 |
 | [Dolby Reference Player](https://professionalsupport.dolby.com/s/dolby-reference-player?language=en_US) 或合法参考SDK | 载体与目标speaker render的外部对照 | 记录受支持的版本、配置、输出路径及许可；官方页面确认CLI和指定布局渲染，PCM离线导出命令需实际安装文档确认 |
 
 EAR的[软件许可证](https://github.com/ebu/ebu_adm_renderer/blob/master/LICENSE)为BSD-3-Clause-Clear；它提供ADM renderer参考。Dolby renderer语义、JOC对象映射与EAR之间的对应关系属于额外证明任务。

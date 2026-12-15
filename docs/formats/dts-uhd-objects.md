@@ -39,6 +39,37 @@ ooa render input.dtsuhd --target binaural --output headphones.wav
 
 [宿主接口](../HOST_API.md#dts-uhd-呈现响度与动态范围参数)和 [Python](../PYTHON.md#dts-uhd-呈现响度与动态范围参数) 提供上述参数。是否启用响度管理、选择哪档压缩由宿主决定。默认解码保留原始 PCM。
 
+## 播放电平
+
+`ooa_dts_uhd_v1` 通过 [C 接口](../HOST_API.md#dts-uhd-播放电平)和 [Python](../PYTHON.md#dts-uhd-播放电平)处理 XLL 完整呈现与声道绑定完整的 [ACE 混音](dts-uhd.md#内联响度与动态范围参数)。命令行的 `ooa render` 支持 XLL，可单独指定目标响度、动态范围档位，或同时启用两项。
+
+```sh
+ooa render input.dtsuhd --target 5.1 --dts-target-loudness -27 --dts-drc low --output mix.wav
+```
+
+- `--dts-target-loudness` 接受 −40 至 0 dB。取所选呈现中已到达的第一条完整节目测量（`asset_type=1`），将目标与测量之差作为增益。例如输入从 −24 变到 −32 dB，目标为 −27 dB 时，增益从 −3 变到 +5 dB。首包已有测量时即可生效。该值依据码流给出的响度，实际播放响度还取决于对象调节、布局和压缩。
+- `--dts-drc low|medium|high` 选择表 7-12 的档位。整组参数到齐且该档曲线索引为 15 时应用压缩。缺少节目测量时两项均旁路。预设曲线、缺省曲线及显式关闭分别报告，保留可用的响度调整。
+- 两个选项都隐含 `--dts-uhd`。可用 `--dts-uhd-presentation` 切换节目，也可用 `--dts-adjust` 调节对象。依赖节目的响度只适用于其自身。按 `--dts-object` 选取的对象集合缺少完整节目测量，启用该策略时命令拒绝这组参数。
+- 顺序渲染的 JSONL 首行记录策略和设置，逐帧 `dts_playback` 给出测量、增益及压缩状态。区间渲染按输入时间线恢复检测器与滤波历史，报告设置与输出区间。原始信号及帧元数据保持不变。
+
+### 联动增益算法
+
+[ETSI TS 103 491 图 7-1 和表 7-15](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=82) 给出显式曲线的形状和参数。以下检测方式、时间单位、缺省平滑和零压缩比处理是 OOA v1 的约定。厂商解码器的输出需另行对照。
+
+1. 先完成对象调节、布局混音与呈现增益。对每个采样时刻，取全部输出通道（含 LFE）的最大绝对值的平方 `P`。双耳渲染在 9.1.6 虚拟扬声器上测量和施加增益，之后进入耳机滤波器。扬声器的可选去相关延迟同样位于增益之后。
+2. 首个样本令包络 `E = P`。有平滑参数时，功率上升且 `P > E × 起动阈值` 用快起动，下降且 `P < E × 释放阈值` 用快释放，其他情况按方向使用慢参数。所选时间常数 `T` 取毫秒，采样率为 `fs`，更新为 `E = P + (E − P) × exp(−1000 / (fs × T))`。缺少平滑参数或 T 为零时直接取 P。
+3. 令节目测量为 `L`，相对电平为 `x = 10 log10(E) − L`，静音取负无穷。按上文七个参数的顺序，记为 `D, R1, R2, K, U, Ru, W`。输出的压缩增益 G 以 dB 表示。
+
+| 输入 | G |
+| --- | --- |
+| x < U | `max(x − U, W) × (1/Ru − 1)` |
+| U ≤ x ≤ D | 0 |
+| x > D | `min(x − D, K) × (1/R1 − 1) + max(x − D − K, 0) × (1/R2 − 1)` |
+
+当 R2 为零时沿用 R1。所有声道乘以同一系数 `10^((G + 目标增益) / 20)`。检测器只接收调整前的混音。输出为浮点 PCM，峰值可能超过满刻度，限幅由宿主决定。
+
+同一呈现连续使用显式曲线时，跨帧和同步点保留包络。换呈现、压缩旁路或重置时重新起算。克隆保留检测器历史。排空只输出已处理信号的尾部。见[采样级曲线测试](../../tests/mix_levels_tests.cpp)和[三组自写节目](../../tests/fixtures/dts_uhd_playback.hpp)。
+
 ## 对象响度与交互控制
 
 `ooa inspect` 和 `ooa_streams inspect dts-uhd-objects` 在每帧的 `uhd_objects` 中列出对象 ID、所属呈现索引、内容类别、重要性、`loudness` 和 `interaction`。同一对象的多个位置共用一条记录。可用 `ooa capabilities` 的 `dts_uhd_object_metadata` 和 `dts_uhd_adjustments` 查询读取与调节能力。宿主入口见 [C 与 C++](../HOST_API.md#dts-uhd-对象属性与调节) 和 [Python](../PYTHON.md#dts-uhd-对象属性与交互范围)。

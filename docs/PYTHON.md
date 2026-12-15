@@ -396,7 +396,43 @@ if library.can_decode_dts_uhd_static_metadata():
 
 `curve_index=None` 表示沿用默认曲线，0 表示显式关闭压缩。索引 15 才提供 15 位 `curve_code` 和七项 `curve_parameters`（TS 103 491 表 7-15），其余索引下这两项分别为 `None` 和 `()`。平滑参数独立于曲线。若有显式平滑，`smoothing_codes` 和 `smoothing_parameters` 依次给出快启动、慢启动、快释放、慢释放、启动阈值和释放阈值的原码和换算值，缺省时分别为 `None` 和 `()`。
 
-这些字段描述码流中的测量和设置。读取和场景渲染保留原有增益，响度归一化与动态范围压缩由宿主按播放策略处理。
+读取和默认渲染保留原有增益。ABI 1.38 起，宿主可以用这些参数启用[播放电平处理](#dts-uhd-播放电平)。
+
+### DTS-UHD 播放电平
+
+`profile="scene"` 渲染器可以为完整的 DTS-UHD XLL 节目或声道绑定完整的 ACE 全混音启用 OOA 的 `ooa_dts_uhd_v1` 策略。两个选项默认均为 `None`，可单独使用或一起使用。
+
+- `dts_target_loudness` 接受 −40 至 0 dB 的有限数值。增益为目标减去当前 AP 已公布的首项整节目测量值（`asset_type=1`）。例如测量 −24 dB、目标 −27 dB 时衰减 3 dB。增益随测量更新，正增益可使浮点输出超过满幅。
+- `dts_drc` 接受 `"low"`、`"medium"` 或 `"high"`，选择相应的动态范围压缩档。仅当节目测量可用且该档提供显式曲线（索引 15）时应用压缩。有自定义平滑参数时使用对应的包络，其余情况即时响应。
+
+```python
+if library.can_render_dts_uhd_playback():
+    with library.dts_reader(presentation="uhd_objects") as reader, library.renderer(
+            "5.1", sample_rate=48000, dts_target_loudness=-27, dts_drc="low") as renderer:
+        for frame in reader.decode(ooa.read_chunks("input.dtsuhd")):
+            with frame:
+                block = renderer.process(frame)
+            report = block.dts_playback
+            print(block.start_sample, report.measured_loudness, report.normalization_db, report.drc_status)
+```
+
+向 `process()` 传入读取器交付的原始 `DtsFrame`，保留节目身份和测量。XLL 可搭配 `uhd_presentation` 和 `uhd_adjustments`。用 `object_ids` 选择的子集、从 `frame.copy()` 重建的通用场景及其他格式会触发 `ooa.Error`（`unsupported`）。绑定待确定的 ACE 帧返回 `binding_unresolved`。
+
+检测器在布局混音、对象和呈现增益之后，取每个样本跨声道的峰值功率，以节目测量为参考。所有声道共同应用压缩增益和目标响度偏移。目标偏移只影响输出。双耳路径先处理 9.1.6 虚拟扬声器信号，再进行耳机滤波。原始 PCM 保持不变。`clone()` 继承设置和包络历史，`reset()` 保留设置并清空历史。
+
+`RenderedBlock.dts_playback` 为本次输入的 `ooa.render.DtsPlaybackInfo`。默认渲染和 `drain()` 排出的尾音上为 `None`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `presentation_index`、`measured_loudness` | 所选 AP 的原始编号和节目测量值。测量缺失时为 `None`，本帧保持原有电平 |
+| `normalization_db` | 本帧实际响度偏移，单位 dB |
+| `drc`、`drc_status` | 请求的档位（关闭时为 `"off"`）和实际处理状态 |
+| `drc_min_db`、`drc_max_db` | 本帧压缩增益的最小值与最大值，单位 dB，旁路时均为 0 |
+| `curve_index`、`custom_smoothing` | `none`、`preset` 和 `applied` 有曲线索引，仅 `applied` 有自定义平滑标志。其余值为 `None` |
+
+`drc_status` 可取 `disabled`（关闭）、`missing`（缺少节目测量）、`pending`（分包组装中）、`default`（未指定曲线）、`none`（曲线 0）、`preset`（预设 1 至 14）、`applied`（已应用曲线 15）。分包仍在组装时，目标响度可先使用首包中的整节目测量值。
+
+扬声器和双耳分别用 `library.can_render_dts_uhd_playback()` 和 `library.can_render_dts_uhd_playback("scene_binaural")` 查询，对应 `capability_report()` 中的 `dts_uhd_playback` 和 `dts_uhd_playback_binaural`。两者均要求 ABI 1.38、`dts_uhd_objects` 和相应的场景渲染能力。ACE 输入还需 `library.can_decode_dts_native_ace()`。旧库上显式启用策略时抛出 `ooa.CapabilityError`。
 
 ### DTS-UHD 类型 0 声道床
 
@@ -722,7 +758,7 @@ playback_screen = PolarScreen(width_azimuth=120, aspect_ratio=2)
 
 ### 创建与使用渲染器
 
-`library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None, cloneable=False, adapt_bed=False)` 创建 `ooa.render.Renderer`。扬声器目标包括 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4` 与 `9.1.6`，通用场景另有 `5.1.2-top-front`。`speakers` 给出输出顺序。
+`library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None, cloneable=False, adapt_bed=False, dts_target_loudness=None, dts_drc=None)` 创建 `ooa.render.Renderer`。扬声器目标包括 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4` 与 `9.1.6`，通用场景另有 `5.1.2-top-front`。`speakers` 给出输出顺序。最后两个选项用于 [DTS-UHD 播放电平](#dts-uhd-播放电平)。
 
 - `profile="scene"` 使用通用场景渲染器（`scene_render`）。`screen` 指定物理点映射、ADM screenRef 与 screenEdgeLock 使用的播放屏幕，可用 `"default"`（BS.2076 默认屏幕）、`ooa.scene.PolarScreen`、`CartesianScreen` 或 `None`（停用屏幕处理）。`decorrelate=True` 为 ADM diffuse 启用 BS.2127 去相关，增加 255 样本直达声延迟和 511 样本尾音。含 diffuse 的对象需要启用此项。
 - `profile="oamd"` 使用原生 OAMD 渲染器（`oamd_render`），消费 `decoder(intent="scene", native=True)` 交付的原生帧。`native_profile` 可选 `s420-s448-v2`、`ooa-room-v1`、`ooa-isf-reference-v1` 或 `ooa-isf-916-approx-v1`。各算法的适用范围见[原生渲染合同](rendering-oamd.md)。
@@ -840,5 +876,7 @@ ABI 1.35 测试用 ADM 极坐标声源核对屏幕内外方向和不同半径的
 ABI 1.36 测试用同一段 3,072 样本的 XLL 波形比较两组对象响度和匹配请求，核对原始波形、前方声像、向左偏移 30° 后的半幅输出与静音。另用组选择测试对象从停用变为活动时的权限检查。
 
 ABI 1.37 测试跟踪七帧中的静态参数，核对首包测量、跨帧组装、沿用、更新、克隆与重置，以及 7,168 个原始样本和 5.1 中置输出。
+
+ABI 1.38 测试逐样本核对显式曲线和目标偏移，覆盖依赖 AP 选择、ACE 前瞻、节目身份、平滑历史的克隆与重置，以及双耳排空时的报告边界。另在节目测量值切换处对比启用与关闭去相关的 5.1 输出，验证增益应用在 255 样本延迟之前。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。
