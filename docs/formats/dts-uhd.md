@@ -6,7 +6,7 @@
 
 `ooa_streams inspect dts-uhd INPUT` 检查帧目录（FTOC）和时钟，按声明长度跳过元数据及音频。此命令可在默认构建中使用。
 
-[SDK 配方](../SDK_BUILD.md#dts-uhd-ace-码流工具)的 `--config full --with-dts-ace` 启用实验性 ACE 解码。也可通过 CMake 单独构建，提供[第 10 章数值表](../../third_party/etsi/README.md#ts-103-491-的-ace-解码表)和双精度 KISS FFT。独立解码只依赖这两项和 OOA 自身模块。当前入口是码流工具，C ABI 1.22 的 DTS 能力保持原有范围。
+[SDK 配方](../SDK_BUILD.md#dts-uhd-ace-码流工具)的 `--config core --with-dts-ace` 启用实验性 ACE 解码。也可通过 CMake 单独构建，提供[第 10 章数值表](../../third_party/etsi/README.md#ts-103-491-的-ace-解码表)和双精度 KISS FFT。独立解码只依赖这两项和 OOA 自身模块。当前入口是码流工具，C ABI 1.22 的 DTS 能力保持原有范围。
 
 ```sh
 ooa_streams inspect dts-ace input.dtsx

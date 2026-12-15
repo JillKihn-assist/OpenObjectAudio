@@ -656,8 +656,11 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     install_root = final.parent
     build_type = "Debug" if args.variant == "sanitize" else "Release"
     passed = CONFIG_COMPONENTS[args.config]
+    joc_signal = "joc" in CONFIG_FEATURES[args.config]
     if args.with_dts_core and passed is not None:
         passed = (*passed, "etsi-dts-tables")
+    if args.with_dts_ace and passed is not None:
+        passed = (*passed, "kissfft", "etsi-dts-ace-tables")
     if passed is None:
         selected = every
     else:
@@ -706,6 +709,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     report["build_tree"] = prepare_tree(build_dir, tree_identity, log)
     configure = ["cmake", "-S", str(ROOT), "-B", str(build_dir), f"-DCMAKE_BUILD_TYPE={build_type}",
                  "-DOOA_BUILD_STREAMS=ON",
+                 f"-DOOA_BUILD_JOC_SIGNAL={'ON' if joc_signal else 'OFF'}",
                  f"-DOOA_ENABLE_SANITIZERS={'ON' if args.variant == 'sanitize' else 'OFF'}"]
     configure += [f"-D{variable}={prefixes.get(variable, '')}" for variable in PREFIX_VARIABLES]
     configure.append(f"-DOOA_ETSI_ISF_ARCHIVE={archives.get('etsi-isf', '')}")
@@ -914,7 +918,7 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--with-dts-vq", action="store_true",
                              help="include native DTS Core and the local ADPCM/HF/LFE response file from measure_dts_vq.py")
         command.add_argument("--with-dts-ace", action="store_true",
-                             help="enable experimental ACE in ooa_streams using a local ETSI TS 103 491 V1.2.1 PDF (full only)")
+                             help="enable experimental ACE in ooa_streams using KISS FFT and a local ETSI TS 103 491 V1.2.1 PDF")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],
                      help="directory of local materials (repeatable); optional only for core without --with-dts-core")
@@ -945,9 +949,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    if args.with_dts_ace and args.config != "full":
-        parser.error("--with-dts-ace requires --config full")
-    if (args.config != "core" or args.with_dts_core) and not args.materials:
+    if (args.config != "core" or args.with_dts_core or args.with_dts_ace) and not args.materials:
         parser.error(f"--config {args.config} needs --materials")
     if args.config != "core" and args.variant == "sanitize" and os.name == "nt":
         # The sanitizer flags of the dependency recipes are GCC/Clang options.

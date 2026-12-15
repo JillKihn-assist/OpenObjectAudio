@@ -49,17 +49,15 @@ VQ 构建通过 ABI 1.18 的 `OOA_DTS_NATIVE_VQ` 查询识别。仅使用 PDF �
 
 ### DTS-UHD ACE 码流工具
 
-`--config full --with-dts-ace` 为 `ooa_streams` 启用实验性 [ACE 解码](formats/dts-uhd.md)，复用完整配置的双精度 KISS FFT。默认关闭。它和 DTS Core、VQ 选项可以分别启用，也可以一起使用。ACE 的范围限于独立码流工具，`libooa` 的 C 接口和能力查询保持原有语义。
+所有 SDK 配置都可追加 `--with-dts-ace` 为 `ooa_streams` 启用实验性 [ACE 解码](formats/dts-uhd.md)。`core` 和 `adm-read` 只为码流工具增加双精度 KISS FFT 和 ACE 表，`read` 和 `full` 复用 JOC 已有的 KISS FFT。解码器支持裸流及普通、分片 MP4，独立于 FFmpeg。该选项与 DTS Core、VQ 可独立组合，宿主 C 接口保持原配置的能力。
 
-准备完整配置的材料、[ETSI TS 103 491 V1.2.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf) 的本地 PDF 和 Poppler 的 `pdftotext`。下例把工具安装到独立目录。
+下例只需 [KISS FFT 固定版本的源码包](../third_party/kissfft/pinned.json)、[ETSI TS 103 491 V1.2.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf) 的本地 PDF 和 Poppler 的 `pdftotext`。
 
 ```sh
-python3 -B tools/build_sdk.py materials --with-dts-ace \
-  --check /path/to/materials --check /path/to/standards
-python3 -B tools/build_sdk.py build --config full --with-dts-ace \
+python3 -B tools/build_sdk.py build --config core --with-dts-ace \
   --materials /path/to/materials --materials /path/to/standards \
   --cache /tmp/ooa-sdk/cache --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install
-cmake --install /tmp/ooa-sdk/build/full-release --config Release \
+cmake --install /tmp/ooa-sdk/build/core-release --config Release \
   --component stream-tools --prefix /tmp/ooa-sdk/streams
 ```
 

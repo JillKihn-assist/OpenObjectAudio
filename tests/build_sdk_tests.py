@@ -434,11 +434,7 @@ class BuildCommandTests(unittest.TestCase):
     def report(self, config="full"):
         return json.loads((self.trees / f"{config}-release" / "ooa-sdk-build.json").read_text())
 
-    def test_ace_is_an_opt_in_full_stream_tool(self):
-        for config in ("core", "adm-read", "read"):
-            with self.subTest(config=config), self.assertRaises(SystemExit) as refused:
-                self.build(config, ace=True)
-            self.assertEqual(refused.exception.code, 2)
+    def test_ace_is_an_opt_in_stream_tool(self):
         pdf = self.materials / "renamed.pdf"
         pdf.write_bytes(b"test standard")
         pin = self.repo / "third_party/etsi/dts-ace-pinned.json"
@@ -461,12 +457,24 @@ directory.mkdir()
         row = next(row for row in json.loads(output.getvalue()) if row["name"] == "etsi-dts-ace")
         self.assertEqual(row["needed_by"], ["etsi-dts-ace-tables"])
         self.assertEqual(Path(row["present"]), pdf)
-        self.assertEqual(self.build(ace=True), 0)
-        report = self.report()
-        self.assertEqual(report["features"], list(build_sdk.CONFIG_FEATURES["full"]))
-        configured = next(arg.split("=", 1)[1] for arg in report["cmake_configure"]
-                          if arg.startswith("-DOOA_DTS_ACE_TABLES_DIR="))
-        self.assertEqual((Path(configured) / "ooa_dts_ace.hpp").read_bytes(), pdf.read_bytes())
+        fft = build_sdk.Component("kissfft", ["alpha"], ["step.py", "recipe.txt"],
+                                  [["{python}", "step.py", "{prefix}", "{alpha}", str(self.base / "runs")]],
+                                  cmake="OOA_KISSFFT_PREFIX")
+        components = [fft, *build_sdk.components()]
+        with mock.patch.object(build_sdk, "components", lambda: components):
+            for config, features in build_sdk.CONFIG_FEATURES.items():
+                with self.subTest(config=config):
+                    self.assertEqual(self.build(config, ace=True), 0)
+                    report = self.report(config)
+                    self.assertEqual(report["features"], list(features))
+                    built = {c["component"]: Path(c["prefix"]) for c in report["components"]}
+                    if config == "core":
+                        self.assertEqual(set(built), {"kissfft", "etsi-dts-ace-tables"})
+                    flags = dict(arg[2:].split("=", 1) for arg in report["cmake_configure"] if arg.startswith("-D"))
+                    self.assertEqual(Path(flags["OOA_KISSFFT_PREFIX"]), built["kissfft"])
+                    self.assertEqual(flags["OOA_BUILD_JOC_SIGNAL"] == "ON", "joc" in features)
+                    tables = Path(flags["OOA_DTS_ACE_TABLES_DIR"])
+                    self.assertEqual((tables / "ooa_dts_ace.hpp").read_bytes(), pdf.read_bytes())
         self.assertEqual(self.build(), 0)
         self.assertNotIn("etsi-dts-ace", self.report()["materials"])
         self.assertIn("-DOOA_DTS_ACE_TABLES_DIR=", self.report()["cmake_configure"])
