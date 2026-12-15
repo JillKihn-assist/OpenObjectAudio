@@ -9,6 +9,10 @@ namespace ooa {
 
 enum class DtsUhdSceneStage { timeline, metadata, audio, binding };
 
+// TS 103 491 V1.2.1 Table 7-5 and §7.5.2.2 disagree on the dB origin.
+// Strict leaves explicit tables to inspect_unscaled until a rule is chosen.
+enum class DtsUhdScale { strict, table_25, text_19 };
+
 struct DtsUhdSceneResult {
     std::string_view error{};
     std::shared_ptr<const SceneFrame> frame{};
@@ -34,8 +38,10 @@ struct DtsUhdSceneResult {
 class DtsUhdSceneDecoder {
 public:
     DtsUhdSceneDecoder() = default;
-    explicit DtsUhdSceneDecoder(std::bitset<256> selected, DtsUhdIndexWidth width = DtsUhdIndexWidth::automatic)
-        : objects_(selected, width) {}
+    explicit DtsUhdSceneDecoder(std::bitset<256> selected, DtsUhdIndexWidth width = DtsUhdIndexWidth::automatic,
+                                DtsUhdScale scale = DtsUhdScale::strict)
+        : objects_(selected, width), scale_(scale) {}
+    [[nodiscard]] DtsUhdScale scale() const noexcept { return scale_; }
     [[nodiscard]] DtsUhdSceneResult decode(const DtsUhdDirectory& frame, std::uint64_t epoch,
                                            std::int64_t start_sample);
     // Diagnostics only. Exposes the source scene before presentation
@@ -49,6 +55,7 @@ public:
 private:
     DtsUhdSceneResult read(const DtsUhdDirectory&, std::uint64_t, std::int64_t, bool inspect_unscaled);
     DtsUhdObjects objects_;
+    DtsUhdScale scale_{};
     std::uint64_t epoch_{};
     std::optional<std::int64_t> next_sample_;
 };

@@ -34,7 +34,10 @@ struct ooa_dts_reader {
             using Width = ooa::DtsUhdIndexWidth;
             const auto width = c.required_flags & OOA_DTS_UHD_INDEX_LAST ? Width::last_index :
                                c.required_flags & OOA_DTS_UHD_INDEX_COUNT ? Width::count : Width::automatic;
-            uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected, width)});
+            using Scale = ooa::DtsUhdScale;
+            const auto scale = c.required_flags & OOA_DTS_UHD_SCALE_TABLE_25 ? Scale::table_25 :
+                               c.required_flags & OOA_DTS_UHD_SCALE_TEXT_19 ? Scale::text_19 : Scale::strict;
+            uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected, width, scale)});
             break;
         }
 #ifdef OOA_HAVE_DTS_LBR
@@ -231,6 +234,16 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
             return fail(r, code, stage, scene.error.data(), r.bytes);
         }
         metadata.profile = OOA_DTS_UHD_XLL;
+        if (const auto& table = scene.metadata.presentation_scale) {
+            metadata.uhd_scale_mode = r.uhd->decoder.scale() == ooa::DtsUhdScale::table_25
+                                         ? OOA_DTS_UHD_SCALE_TABLE_25 : OOA_DTS_UHD_SCALE_TEXT_19;
+            for (unsigned i = 0; i < table->size(); ++i) {
+                if (const auto code = (*table)[table->size() - 1 - i]) {
+                    metadata.uhd_scale_mask |= 1u << i;
+                    metadata.uhd_scale_codes[i] = *code;
+                }
+            }
+        }
         for (const auto& source : scene.metadata.sources) record(source.object_id, source.active);
         for (const auto& group : scene.metadata.groups) record(group.id, group.active);
         return deliver(r, std::move(scene.frame), metadata, OOA_COMPLETE_SCENE, out);
@@ -567,6 +580,8 @@ ooa_status OOA_CALL dts_diagnostic(const ooa_dts_reader* reader, ooa_diagnostic*
 ooa_status OOA_CALL dts_frame_info(const ooa_frame* frame, ooa_dts_info* out) noexcept {
     if (!frame || !out) return OOA_INVALID_ARGUMENT;
     if (!frame->dts.access_unit_bytes) return OOA_NOT_FOUND;
+    if (frame->dts.uhd_scale_mask && out->struct_size < OOA_END_FIELD(ooa_dts_info, uhd_scale_codes))
+        return OOA_ABI_MISMATCH;
     return output(out, frame->dts);
 }
 ooa_status OOA_CALL dts_ace_frame_info(const ooa_frame* frame, ooa_dts_ace_info* out) noexcept {

@@ -508,6 +508,10 @@ void fill_info(ooa_frame_info& out, const FrameInfo& info) {
 
 void build_native_views(ooa_frame&);
 void build_views(ooa_frame& frame) {
+    frame.output_gains.reserve(frame.scene->output_gains().size());
+    for (const auto& level : frame.scene->output_gains())
+        frame.output_gains.push_back({sizeof(ooa_output_gain), level.full_band_channels, level.gain});
+    frame.info.output_gains = array(frame.output_gains);
     for (const auto& b : frame.scene->data().blobs) {
         frame.blobs.push_back({0, 0, 0, b.format_namespace.c_str(), b.version, b.payload_id, b.access_unit,
                                b.source_byte_offset, b.source_bit_offset, b.bit_count, b.bytes.data(),
@@ -561,8 +565,21 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
         auto status = input(desc, d, OOA_END_FIELD(ooa_frame_desc, planes));
         if (status != OOA_OK)
             return status;
-        if (d.required_flags & ~uint32_t(OOA_FRAME_GAIN_SMOOTHING))
+        if (d.required_flags & ~uint32_t(OOA_FRAME_GAIN_SMOOTHING | OOA_FRAME_OUTPUT_GAINS))
             return OOA_UNSUPPORTED;
+        std::vector<OutputGain> levels;
+        if (d.required_flags & OOA_FRAME_OUTPUT_GAINS) {
+            if (d.struct_size < OOA_END_FIELD(ooa_frame_desc, output_gains)) return OOA_ABI_MISMATCH;
+            if (!d.output_gains.count) return OOA_INVALID_ARGUMENT;
+            status = each<ooa_output_gain>(d.output_gains, OOA_END_FIELD(ooa_output_gain, gain),
+                [&](const auto& level) -> ooa_status {
+                    levels.push_back({level.full_band_channels, level.gain});
+                    return OOA_OK;
+                });
+            if (status != OOA_OK) return status;
+        } else if (d.output_gains.count) {
+            return OOA_INVALID_ARGUMENT;
+        }
         if (d.codec_valid.begin_known > 1 || d.codec_valid.end_known > 1)
             return OOA_INVALID_ARGUMENT;
         SceneFrameData data;
@@ -599,7 +616,7 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
         });
         if (status != OOA_OK)
             return status;
-        auto result = SceneFrame::create(data, std::move(smoothing));
+        auto result = SceneFrame::create(data, std::move(smoothing), std::move(levels));
         if (!result)
             return OOA_INVALID_ARGUMENT;
         auto frame = std::make_unique<ooa_frame>();
@@ -619,6 +636,8 @@ void OOA_CALL frame_release(const ooa_frame* f) noexcept {
         delete f;
 }
 ooa_status OOA_CALL frame_info(const ooa_frame* f, ooa_frame_info* out) noexcept {
+    if (f && out && f->info.output_gains.count && out->struct_size < OOA_END_FIELD(ooa_frame_info, output_gains))
+        return OOA_ABI_MISMATCH;
     return f ? output(out, f->info) : OOA_INVALID_ARGUMENT;
 }
 ooa_status OOA_CALL frame_signal(const ooa_frame* f, uint32_t i, ooa_signal_view* out) noexcept {

@@ -51,6 +51,7 @@ struct ooa_frame {
     std::shared_ptr<const ooa::SceneFrame> scene;
     std::shared_ptr<const ooa::JocBoundFrame> bound;
     std::vector<ooa_signal_view> signals;
+    std::vector<ooa_output_gain> output_gains;
     std::vector<HostElement> elements;
     std::vector<HostUpdate> updates;
     std::vector<ooa_blob_view> blobs;
@@ -175,8 +176,10 @@ ooa_status OOA_CALL adm_complementary_group(const ooa_adm_metadata*, uint64_t, o
 ooa_status adm_screen(const ooa_adm_screen* input, ooa::AdmScreen& out);
 ooa_status render_target(const ooa_render_config&, ooa::SpeakerLayout&);
 constexpr bool dts_uhd_flags(uint32_t flags) {
-    const auto index = flags & ~OOA_DTS_SELECT_OBJECTS;
-    return !index || index == OOA_DTS_UHD_INDEX_LAST || index == OOA_DTS_UHD_INDEX_COUNT;
+    constexpr uint32_t indices = OOA_DTS_UHD_INDEX_LAST | OOA_DTS_UHD_INDEX_COUNT;
+    constexpr uint32_t scales = OOA_DTS_UHD_SCALE_TABLE_25 | OOA_DTS_UHD_SCALE_TEXT_19;
+    return !(flags & ~(indices | scales | OOA_DTS_SELECT_OBJECTS)) &&
+           (flags & indices) != indices && (flags & scales) != scales;
 }
 ooa_status OOA_CALL dts_clone(const ooa_dts_reader*, uint64_t, ooa_dts_reader**) noexcept;
 ooa_status OOA_CALL renderer_clone(const ooa_renderer*, uint64_t, ooa_renderer**) noexcept;

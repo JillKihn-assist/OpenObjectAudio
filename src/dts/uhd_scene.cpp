@@ -15,6 +15,19 @@ namespace {
 double smoothing_factor(unsigned index) {
     return std::round(9999.88 * std::tanh(0.154755 * index)) / 10000.0;
 }
+
+// TS 103 491 §7.5.1. A missing entry inherits the next larger one.
+// The bitstream orders the four layout classes from largest to smallest.
+std::vector<OutputGain> presentation_gains(const DtsUhdScaleCodes& codes, DtsUhdScale scale) {
+    const double origin = scale == DtsUhdScale::table_25 ? -25.0 : -19.0;
+    std::vector<OutputGain> gains{{2, 1}, {5, 1}, {7, 1}, {11, 1}};
+    double gain = 1;
+    for (std::size_t i = 0; i < codes.size(); ++i) {
+        if (codes[i]) gain = std::pow(10.0, (origin + *codes[i]) / 20.0);
+        gains[codes.size() - 1 - i].gain = gain;
+    }
+    return gains;
+}
 } // namespace
 
 DtsUhdSceneDecoder DtsUhdSceneDecoder::clone(std::uint64_t epoch) const {
@@ -59,8 +72,12 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     if (!frame.metadata.empty()) metadata = frame.metadata.front().bytes;
     auto objects = objects_.parse(metadata, frame.sync_frame, frame.frame_duration);
     if (!objects) return {objects.error, {}, DtsUhdSceneStage::metadata};
-    if (objects.presentation_scale && !inspect_unscaled)
-        return {"unsupported_dts_uhd_presentation_scale", {}, DtsUhdSceneStage::metadata};
+    std::vector<OutputGain> levels;
+    if (objects.presentation_scale && !inspect_unscaled) {
+        if (scale_ == DtsUhdScale::strict)
+            return {"unsupported_dts_uhd_presentation_scale", {}, DtsUhdSceneStage::metadata};
+        levels = presentation_gains(*objects.presentation_scale, scale_);
+    }
     auto audio = decode_dts_uhd_xll(frame);
     if (!audio) return {audio.error, {}, DtsUhdSceneStage::audio};
 
@@ -120,7 +137,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     }
     if (unbound) return {"unbound_dts_uhd_waveform"};
 
-    auto scene = SceneFrame::create(data, std::move(smoothing));
+    auto scene = SceneFrame::create(data, std::move(smoothing), std::move(levels));
     if (!scene) return {"invalid_dts_uhd_scene"};
     epoch_ = epoch;
     next_sample_ = start_sample + frame.samples;

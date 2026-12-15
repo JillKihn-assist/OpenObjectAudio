@@ -75,7 +75,8 @@ OOA_LAYOUT(ooa_frame_info,
     OOA_FIELD_END(carrier_timing), OOA_FIELD_END(downmix_known), OOA_FIELD_END(downmix_config),
     OOA_FIELD_END(signal_profile), OOA_FIELD_END(source_pts), OOA_FIELD_END(joc_error_known),
     OOA_FIELD_END(joc_error), OOA_FIELD_END(oamd_error_known), OOA_FIELD_END(oamd_error),
-    OOA_FIELD_END(inspect_joc_source), OOA_FIELD_END(inspect_oamd_source), OOA_FIELD_END(eac3_extension_type_a))
+    OOA_FIELD_END(inspect_joc_source), OOA_FIELD_END(inspect_oamd_source), OOA_FIELD_END(eac3_extension_type_a),
+    OOA_FIELD_END(output_gains))
 OOA_LAYOUT(ooa_signal_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(signal_id),
     OOA_FIELD_END(samples), OOA_FIELD_END(sample_count), OOA_FIELD_END(sample_stride))
@@ -180,10 +181,12 @@ OOA_LAYOUT(ooa_adm_direct_speaker_desc,
     OOA_FIELD_END(gain_ramp_reserved), OOA_FIELD_END(ramp_begin_sample), OOA_FIELD_END(ramp_end_sample),
     OOA_FIELD_END(ramp_begin_fraction), OOA_FIELD_END(ramp_end_fraction), OOA_FIELD_END(ramp_first_gain),
     OOA_FIELD_END(screen_edge_horizontal), OOA_FIELD_END(screen_edge_vertical))
+OOA_LAYOUT(ooa_output_gain,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(full_band_channels), OOA_FIELD_END(gain))
 OOA_LAYOUT(ooa_frame_desc,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(epoch), OOA_FIELD_END(sample_rate),
     OOA_FIELD_END(sample_count), OOA_FIELD_END(start_sample), OOA_FIELD_END(codec_valid), OOA_FIELD_END(planes),
-    OOA_FIELD_END(elements))
+    OOA_FIELD_END(elements), OOA_FIELD_END(output_gains))
 OOA_LAYOUT(ooa_render_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(profile), OOA_FIELD_END(sample_rate),
     OOA_FIELD_END(epoch), OOA_FIELD_END(layout), OOA_FIELD_END(speakers), OOA_FIELD_END(screen_known),
@@ -285,7 +288,8 @@ OOA_LAYOUT(ooa_dts_info,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(profile),
     OOA_FIELD_END(compatibility_fallback), OOA_FIELD_END(standard_heights), OOA_FIELD_END(access_unit_bytes),
     OOA_FIELD_END(available_ids), OOA_FIELD_END(active_ids), OOA_FIELD_END(hd_fold),
-    OOA_FIELD_END(hd_declarations), OOA_FIELD_END(hd_position_mask), OOA_FIELD_END(hd_au_flags))
+    OOA_FIELD_END(hd_declarations), OOA_FIELD_END(hd_position_mask), OOA_FIELD_END(hd_au_flags),
+    OOA_FIELD_END(uhd_scale_mode), OOA_FIELD_END(uhd_scale_mask), OOA_FIELD_END(uhd_scale_codes))
 OOA_LAYOUT(ooa_truehd_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(presentation), OOA_FIELD_END(layout),
     OOA_FIELD_END(epoch), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),

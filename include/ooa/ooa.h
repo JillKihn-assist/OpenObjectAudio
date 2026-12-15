@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 26u
+#define OOA_ABI_MINOR 27u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -71,6 +71,14 @@ typedef struct {
     const void* data;
     uint32_t count, stride;
 } ooa_array;
+/* ABI 1.27. Linear multiplier on the mix after object smoothing and
+   before speaker delay or binaural filtering. List in strictly increasing
+   order of positive full-band channel counts. Use the first threshold
+   at or above the target (2 for headphones), or the last if exceeded. */
+typedef struct {
+    uint32_t struct_size, full_band_channels;
+    double gain;
+} ooa_output_gain;
 /* Frame-relative half-open codec validity. Each unknown endpoint leaves that
    edge open for the host's source/container trim. */
 typedef struct {
@@ -353,6 +361,9 @@ typedef struct {
     ooa_payload_location inspect_joc_source, inspect_oamd_source;
     /* Valid when source_known. Set if any selected E-AC-3 syncframe in the owning group asserted type A. */
     uint32_t eac3_extension_type_a;
+    /* ABI 1.27. Borrowed ooa_output_gain entries. Empty means unity.
+       Signal samples and per-object gains exclude this factor. */
+    ooa_array output_gains;
 } ooa_frame_info;
 typedef struct {
     OOA_OUT_HEADER;
@@ -670,8 +681,9 @@ typedef struct {
     double gain_smoothing;
 } ooa_element_desc;
 /* OOA_CAP_DTS_UHD_OBJECTS accepts the first three query flags in combination
-   with at most one OOA_DTS_UHD_INDEX_* flag.
-   OOA_CAP_SCENE_RENDER and OOA_CAP_SCENE_BINAURAL accept the first two.
+   with at most one OOA_DTS_UHD_INDEX_* and one OOA_DTS_UHD_SCALE_* flag.
+   OOA_CAP_SCENE_RENDER and OOA_CAP_SCENE_BINAURAL accept the first two
+   and OOA_FRAME_OUTPUT_GAINS.
    Speaker scene rendering also accepts OOA_SCENE_ADAPT_BED.
    Older libraries reject unknown required flags. */
 enum {
@@ -734,7 +746,13 @@ enum {
        Type 7 source index width for n points at an update. Omit both
        to require unambiguous syntax. Select at most one per reader. */
     OOA_DTS_UHD_INDEX_LAST = 65536u,   /* bit_width(n - 1) */
-    OOA_DTS_UHD_INDEX_COUNT = 131072u  /* bit_width(n) */
+    OOA_DTS_UHD_INDEX_COUNT = 131072u, /* bit_width(n) */
+    /* ABI 1.27. Explicit DTS-UHD presentation scales. Select one rule
+       for OOA_DTS_UHD_OBJECTS and query OOA_CAP_DTS_UHD_OBJECTS with
+       the same flag. With neither flag, an explicit table is unsupported. */
+    OOA_DTS_UHD_SCALE_TABLE_25 = 262144u, /* TS 103 491 Table 7-5: code - 25 dB */
+    OOA_DTS_UHD_SCALE_TEXT_19 = 524288u,  /* Clause 7.5.2.2: code - 19 dB */
+    OOA_FRAME_OUTPUT_GAINS = 1048576u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -743,6 +761,9 @@ typedef struct {
     int64_t start_sample;
     ooa_range codec_valid;
     ooa_array planes, elements;
+    /* ABI 1.27. Set OOA_FRAME_OUTPUT_GAINS for a nonempty array of
+       ooa_output_gain entries. The frame copies the table. */
+    ooa_array output_gains;
 } ooa_frame_desc;
 /* Custom targets supply actual speaker roles and geometry in PCM order.
    Named layouts expand the published nominal geometry. Screen bottom-left,
@@ -1425,6 +1446,11 @@ typedef struct {
     /* ABI 1.16. Per-AU flags for HD objects and, from ABI 1.25,
        standalone XLL. Read only when written_size covers this field. */
     uint32_t hd_au_flags;
+    /* ABI 1.27. Explicit DTS-UHD scales only. Mode is the selected
+       OOA_DTS_UHD_SCALE_* flag. Bit i marks code i present, in order
+       2, 5, 7, 11 full-band channels. See ooa_frame_info.output_gains
+       for resolved multipliers. All fields zero without a table. */
+    uint32_t uhd_scale_mode, uhd_scale_mask, uhd_scale_codes[4];
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.

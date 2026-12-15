@@ -439,6 +439,59 @@ static ooa_status render_stereo(const scene* s, float out[2][samples]) {
     return status;
 }
 
+static void test_output_gains(void) {
+    const char* labels[] = {"private:unmapped", "M+030"};
+    scene s;
+    build(&s, labels);
+    struct extended_level { ooa_output_gain level; uint64_t extra; };
+    struct extended_level levels[] = {{{sizeof(ooa_output_gain), 1, 0.0}, 0},
+                                      {{sizeof(struct extended_level), 3, 0.25}, 9}};
+    s.frame.output_gains = (ooa_array)ARRAY(levels);
+    ooa_frame* frame;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    s.frame.required_flags = OOA_FRAME_OUTPUT_GAINS;
+    s.frame.struct_size = sizeof(s.frame) - 1;
+    CHECK(create(&s, &frame) == OOA_ABI_MISMATCH && !frame);
+    s.frame.struct_size = sizeof(s.frame);
+    levels[1].level.struct_size = sizeof(ooa_output_gain) - 1;
+    CHECK(create(&s, &frame) == OOA_ABI_MISMATCH && !frame);
+    levels[1].level.struct_size = sizeof(struct extended_level);
+    CHECK(create(&s, &frame) == OOA_OK);
+    levels[1].level.gain = 99;
+    ooa_frame_info info = INIT(ooa_frame_info);
+    CHECK(api.frame_info(frame, &info) == OOA_OK && info.output_gains.count == 2);
+    const ooa_output_gain* second = (const ooa_output_gain*)((const uint8_t*)info.output_gains.data +
+                                                            info.output_gains.stride);
+    CHECK(second->full_band_channels == 3 && second->gain == 0.25);
+
+    /* Repeat the mix through the copied table, with stereo between thresholds. */
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        float dry[2][samples], scaled[2][samples];
+        s.frame.output_gains = info.output_gains;
+        CHECK(render_stereo(&s, scaled) == OOA_OK);
+        s.frame.struct_size = (uint32_t)offsetof(ooa_frame_desc, output_gains);
+        s.frame.required_flags = 0;
+        CHECK(render_stereo(&s, dry) == OOA_OK);
+        CHECK(dry[0][0] != 0);
+        for (unsigned c = 0; c < 2; ++c)
+            for (unsigned i = 0; i < samples; ++i) CHECK(scaled[c][i] == dry[c][i] * 0.25f);
+    }
+    api.frame_release(frame);
+    s.frame.struct_size = sizeof(s.frame);
+    s.frame.required_flags = OOA_FRAME_OUTPUT_GAINS;
+    s.frame.output_gains = (ooa_array)ARRAY(levels);
+    const double invalid[] = {-1, INFINITY, NAN};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        levels[1].level.gain = invalid[i];
+        CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    }
+    levels[1].level.gain = 0;
+    levels[1].level.full_band_channels = 1;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    levels[0].level.full_band_channels = 0;
+    CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT && !frame);
+}
+
 static void test_cartesian(void) {
     const char* labels[2] = {"private:unmapped", "M+030"};
     scene s;
@@ -1912,6 +1965,7 @@ int main(int argc, char** argv) {
     test_create_and_query();
     test_prefixes_and_refusals();
     test_gain_smoothing();
+    if (api.abi_minor >= 27) test_output_gains();
     test_cartesian();
     test_extent();
     test_channel_lock();

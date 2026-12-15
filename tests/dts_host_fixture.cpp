@@ -100,7 +100,7 @@ static Bytes x96_frame(unsigned index) {
     return low.data;
 }
 
-static Bytes scale_sweep() {
+static Bytes scale_sweep(unsigned smoothing = 0) {
     using namespace dts_uhd_fixture::group_data;
     Bytes stream;
     const auto append = [&](const Bytes& au) { stream.insert(stream.end(), au.begin(), au.end()); };
@@ -113,8 +113,8 @@ static Bytes scale_sweep() {
             bit >>= 1;
         }
         sync.put(2, 0);
-        source(sync, 1, {100}, 60, false);
-        source(sync, 0, {140}, 54, false);
+        source(sync, 1, {100}, 60, false, true, smoothing);
+        source(sync, 0, {140}, 54, false, true, smoothing);
         append(access_unit(std::move(sync.data), 0));
         auto next = header(false, {11, 7});
         next.put(5, 0b11000); // Hold positions, gains and smoothing.
@@ -150,6 +150,7 @@ int main(int argc, char** argv) {
     write("groups.dtsuhd", dts_uhd_fixture::groups(), 1);
     write("shared.dtsuhd", dts_uhd_fixture::shared(), 1);
     write("scales.dtsuhd", scale_sweep(), 1);
+    write("scales-smooth.dtsuhd", scale_sweep(22), 1);
     write("point-activity.dtsuhd", dts_uhd_fixture::point_activity(), 1);
     write("split.dtsuhd", dts_uhd_fixture::split_frame({.band_crc = 2}), 2);
     write("multipoint.dtsuhd", dts_uhd_fixture::multipoint(), 1);
