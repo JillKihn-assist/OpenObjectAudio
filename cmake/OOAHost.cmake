@@ -15,6 +15,9 @@ endif()
 add_library(ooa_api_objects OBJECT
     src/api/api.cpp src/api/dts.cpp src/api/truehd.cpp src/api/decoder.cpp src/api/frame.cpp src/api/native.cpp src/api/probe.cpp src/api/render.cpp src/api/iamf.cpp src/api/iamf_host.cpp src/api/adm.cpp)
 target_link_libraries(ooa_api_objects PRIVATE ooa)
+if(TARGET ooa_dts_ace)
+    target_sources(ooa_api_objects PRIVATE src/api/dts_ace.cpp)
+endif()
 target_compile_definitions(ooa_api_objects PRIVATE OOA_BUILD_SHARED OOA_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(ooa_api_objects PROPERTIES CXX_EXTENSIONS OFF)
 set(ooa_host_modules ooa)
@@ -22,6 +25,7 @@ foreach(ooa_module_macro IN ITEMS
         "ooa_dts_decoder|OOA_HAVE_DTS"
         "ooa_dts_core|OOA_HAVE_DTS_CORE"
         "ooa_dts_lbr|OOA_HAVE_DTS_LBR"
+        "ooa_dts_ace|OOA_HAVE_DTS_ACE"
         "ooa_dts_uhd_scene|OOA_HAVE_DTS_UHD"
         "ooa_decoder_session|OOA_HAVE_DECODER"
         "ooa_joc_scene_binding|OOA_HAVE_BINDING"
@@ -148,6 +152,16 @@ if(BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/truehd_c_api.py" $<TARGET_FILE:ooa_dts_abi_compat>)
 
     add_executable(ooa_dts_host_fixture tests/dts_host_fixture.cpp)
+    add_executable(ooa_dts_ace_host_tests tests/dts_ace_host_tests.c)
+    target_compile_features(ooa_dts_ace_host_tests PRIVATE c_std_11)
+    set_target_properties(ooa_dts_ace_host_tests PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(ooa_dts_ace_host_tests PRIVATE ooa_shared)
+    if(TARGET ooa_dts_ace)
+        add_test(NAME ooa.dts_ace_host COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/dts_ace_host.py" $<TARGET_FILE:ooa_dts_ace_host_tests> $<TARGET_FILE:ooa_streams>)
+    else()
+        add_test(NAME ooa.dts_ace_host COMMAND ooa_dts_ace_host_tests)
+    endif()
     if(TARGET ooa_dts_lbr)
         set(ooa_express_fixture "${CMAKE_CURRENT_BINARY_DIR}/dts_express_frame.hpp")
         add_custom_command(OUTPUT "${ooa_express_fixture}"
@@ -439,7 +453,7 @@ if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
             ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
             ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_c_api_abi_1_7_tests ooa_c_api_abi_1_8_tests ooa_abi_1_5_stream_tests
-            ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_native_host_tests ooa_dts_uhd_host_tests ooa_dts_uhd_seek_host
+            ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_native_host_tests ooa_dts_ace_host_tests ooa_dts_uhd_host_tests ooa_dts_uhd_seek_host
             ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests

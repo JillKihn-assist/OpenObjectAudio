@@ -5,6 +5,9 @@
 #include "../dts/framer.hpp"
 #include <ooa/dts_uhd_scene.hpp>
 #include <bitset>
+#ifdef OOA_HAVE_DTS_ACE
+#include "dts_ace.hpp"
+#endif
 #if defined(OOA_HAVE_DTS) || defined(OOA_HAVE_DTS_CORE)
 #include <ooa/dts_scene.hpp>
 #endif
@@ -24,6 +27,9 @@ struct ooa_dts_reader {
     ooa_dts_reader(const ooa_dts_config& c, std::bitset<256> selected)
         : packets(c.input_mode == OOA_ACCESS_UNIT), epoch(c.epoch), origin(c.source_byte_offset), sample(c.start_sample) {
         switch (c.presentation) {
+#ifdef OOA_HAVE_DTS_ACE
+        case OOA_DTS_NATIVE_ACE_V1: ace = std::make_unique<host::AceStream>(c.ace); break;
+#endif
         case OOA_DTS_UHD_OBJECTS:
             uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected)});
             break;
@@ -66,6 +72,9 @@ struct ooa_dts_reader {
           epoch(new_epoch), origin(source.origin), bytes(source.bytes), au(source.au), sample(source.sample) {
         if (source.uhd)
             uhd.emplace(UhdStream{source.uhd->directory, source.uhd->decoder.clone(new_epoch)});
+#ifdef OOA_HAVE_DTS_ACE
+        if (source.ace) ace = std::make_unique<host::AceStream>(*source.ace);
+#endif
     }
 
     enum class Phase { initial, feeding, draining };
@@ -73,6 +82,9 @@ struct ooa_dts_reader {
     bool packets{};
     ooa::dts::Framer framer;
     std::optional<UhdStream> uhd;
+#ifdef OOA_HAVE_DTS_ACE
+    std::unique_ptr<host::AceStream> ace;
+#endif
 #ifdef OOA_HAVE_DTS_LBR
     std::optional<ooa::dts::LbrDecoder> express;
 #endif
@@ -115,7 +127,7 @@ using Phase = ooa_dts_reader::Phase;
 
 // Decoder diagnostics are null-terminated literals with static lifetime.
 ooa_status fail(ooa_dts_reader& r, ooa_status status, uint32_t stage,
-                const char* message, uint64_t offset) noexcept {
+                const char* message, uint64_t offset, unsigned ahead = 0) noexcept {
     auto& d = r.diagnostic;
     d.status = status;
     d.stage = stage;
@@ -125,8 +137,8 @@ ooa_status fail(ooa_dts_reader& r, ooa_status status, uint32_t stage,
     // source offset, AU number or sample position.
     if (r.phase == Phase::initial) return status;
     d.au_known = d.sample_known = 1;
-    d.access_unit = r.au;
-    d.sample = r.sample;
+    d.access_unit = r.au + (ahead != 0);
+    d.sample = r.sample + ahead;
     if (offset <= UINT64_MAX - r.origin) {
         d.byte_known = 1;
         d.source_byte_offset = r.origin + offset;
@@ -134,10 +146,10 @@ ooa_status fail(ooa_dts_reader& r, ooa_status status, uint32_t stage,
     return status;
 }
 
-ooa_status framing_error(ooa_dts_reader& r, std::string_view error, uint64_t offset) {
+ooa_status framing_error(ooa_dts_reader& r, std::string_view error, uint64_t offset, unsigned ahead = 0) {
     const auto code = error.starts_with("truncated_") ? OOA_TRUNCATED
                     : error.starts_with("unsupported_") ? OOA_UNSUPPORTED : OOA_CORRUPT;
-    return fail(r, code, OOA_STAGE_FRAMING, error.data(), offset);
+    return fail(r, code, OOA_STAGE_FRAMING, error.data(), offset, ahead);
 }
 
 #if defined(OOA_HAVE_DTS) || defined(OOA_HAVE_DTS_CORE)
@@ -158,14 +170,17 @@ ooa_status channel_error(ooa_dts_reader& r, const ooa::DtsPcmResult& pcm) {
 #endif
 
 ooa_status deliver(ooa_dts_reader& r, std::shared_ptr<const ooa::SceneFrame> scene,
-                   ooa_dts_info metadata, uint32_t intent, ooa_frame** out) {
+                   ooa_dts_info metadata, uint32_t intent, ooa_frame** out,
+                   const ooa_dts_ace_info* ace = nullptr) {
     auto frame = std::make_unique<ooa_frame>();
     frame->scene = std::move(scene);
     auto& info = frame->info;
     fill_info(info, frame->scene->data().info);
     info.profile = OOA_SCENE_PROFILE;
     info.intent = intent;
-    info.base_decoded = info.source_known = info.scene_bound = 1;
+    info.base_decoded = info.source_known = 1;
+    info.scene_bound = !ace || ace->binding != OOA_DTS_ACE_PARTIAL;
+    if (ace) frame->ace = std::make_unique<ooa_dts_ace_info>(*ace);
     info.sequence = info.access_unit = r.au;
     info.source_byte_offset = r.origin + r.bytes;
     frame->dts = metadata;
@@ -238,27 +253,103 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
 #endif
 }
 
+template<class Probe, class Frame>
+ooa::dts::Framer::Result uhd_packet(std::span<const uint8_t> packet, uint64_t offset, Probe& probe, Frame& frame) {
+    using Status = ooa::DtsProbeStatus;
+    auto parsed = probe.probe_frame(packet, true);
+    if (parsed.status != Status::frame_ready)
+        return {parsed.status, packet.size(), offset, parsed.error};
+    if (parsed.consumed_bytes != packet.size())
+        return {Status::error, packet.size(), offset + parsed.consumed_bytes, "trailing_dts_uhd_data"};
+    frame = std::move(parsed.frame);
+    return {Status::frame_ready, packet.size(), offset, {}, packet};
+}
+
+#ifdef OOA_HAVE_DTS_ACE
+ooa_status emit_ace(ooa_dts_reader& r, std::span<const ooa::dts::ace::Plane> block, ooa_frame** out) {
+    auto& ace = *r.ace;
+    auto scene = ace.scene(block, r.epoch, r.sample);
+    if (!scene)
+        return fail(r, OOA_BINDING_UNRESOLVED, OOA_STAGE_BINDING, "ACE scene binding failed", r.bytes);
+    ooa_dts_info metadata{};
+    metadata.profile = OOA_DTS_UHD_ACE;
+    metadata.access_unit_bytes = ace.pending_bytes;
+    ace.pending_bytes = 0;
+    return deliver(r, std::move(scene.frame), metadata, OOA_BASE_AUDIO, out, &ace.info);
+}
+
+ooa_status process_ace(ooa_dts_reader& r, std::span<const uint8_t> input, uint32_t* consumed, ooa_frame** out) {
+    using Status = ooa::DtsProbeStatus;
+    auto& ace = *r.ace;
+    const bool preroll = r.phase == Phase::initial;
+    // r.bytes and r.sample identify the next *output*. A framing or
+    // payload error, however, belongs to the AU after any pending PCM.
+    for (;;) {
+        const auto offset = r.bytes + ace.pending_bytes;
+        const unsigned ahead = ace.pending_bytes ? ace.info.lookahead_samples : 0;
+        ooa::DtsUhdFrame header;
+        const auto chunk = r.packets || preroll ? uhd_packet(input, offset, ace.probe, header)
+                                               : r.framer.read_uhd(input, ace.probe, header);
+        if (consumed) *consumed += static_cast<uint32_t>(chunk.consumed_bytes);
+        if (chunk.status == Status::need_more) return OOA_NEED_INPUT;
+        if (chunk.status == Status::error) return framing_error(r, chunk.error, chunk.byte_offset, ahead);
+        if (chunk.status == Status::end) {
+            if (!ace.pending_bytes) return OOA_END;
+            try {
+                return emit_ace(r, ace.decoder.finish(), out);
+            } catch (std::string_view error) {
+                return fail(r, OOA_CORRUPT, OOA_STAGE_BASE, error.data(), r.bytes);
+            }
+        }
+        if (!preroll) {
+            if (header.frame_bytes > UINT64_MAX - r.origin - offset)
+                return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_INPUT, "ACE byte offset overflow", offset, ahead);
+            if (r.sample + ahead > INT64_MAX - header.samples)
+                return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_TIMELINE, "ACE sample clock overflow", offset, ahead);
+        }
+        auto stage = OOA_STAGE_CARRIER;
+        std::span<const ooa::dts::ace::Plane> block;
+        try {
+            const auto packet = ooa::dts::ace::parse_packet(header, chunk.unit, ace.decoder.format());
+            if (!ace.info.channel_count) {
+                stage = OOA_STAGE_BINDING;
+                ace.bind(packet);
+            }
+            stage = OOA_STAGE_BASE;
+            block = ace.decoder.decode(packet, header.sync_frame);
+        } catch (std::string_view error) {
+            const auto status = stage == OOA_STAGE_BINDING ? OOA_BINDING_UNRESOLVED
+                              : error.starts_with("unsupported_") ? OOA_UNSUPPORTED : OOA_CORRUPT;
+            return fail(r, status, stage, error.data(), offset, ahead);
+        }
+        if (preroll) return OOA_OK;
+        // The first regular AU after preroll finishes the last warm-up
+        // block. Only audio queued by regular input has a timeline.
+        const auto status = ace.pending_bytes ? emit_ace(r, block, out) : OOA_NEED_INPUT;
+        ace.remember(header);
+        if (status != OOA_NEED_INPUT || chunk.consumed_bytes == input.size()) return status;
+        input = input.subspan(chunk.consumed_bytes);
+    }
+}
+#endif
+
 ooa_status process(ooa_dts_reader& r, std::span<const uint8_t> input, uint32_t* consumed,
                    ooa_frame** out) noexcept {
     const bool finish = input.empty();
     if (r.diagnostic.status != OOA_OK || (r.phase == Phase::draining && !finish)) return OOA_INVALID_STATE;
     r.phase = finish ? Phase::draining : Phase::feeding;
     const auto status = guarded([&]() -> ooa_status {
+#ifdef OOA_HAVE_DTS_ACE
+        if (r.ace) return process_ace(r, input, consumed, out);
+#endif
         ooa::DtsUhdDirectory directory;
-        if (r.packets) {
+        if (r.packets && !r.uhd) {
             if (finish) return OOA_END;
             *consumed = static_cast<uint32_t>(input.size());
-            if (r.uhd) {
-                auto parsed = r.uhd->directory.probe_frame(input, true);
-                if (parsed.status != ooa::DtsProbeStatus::frame_ready)
-                    return framing_error(r, parsed.error, r.bytes);
-                if (parsed.consumed_bytes != input.size())
-                    return framing_error(r, "trailing_dts_uhd_data", r.bytes + parsed.consumed_bytes);
-                directory = std::move(parsed.frame);
-            }
             return decode_unit(r, input, directory, out);
         }
-        const auto chunk = r.uhd ? r.framer.read_uhd(input, r.uhd->directory, directory)
+        const auto chunk = r.packets ? uhd_packet(input, r.bytes, r.uhd->directory, directory)
+                           : r.uhd ? r.framer.read_uhd(input, r.uhd->directory, directory)
                                  : finish ? r.framer.finish() : r.framer.push(input);
         if (consumed) *consumed = static_cast<uint32_t>(chunk.consumed_bytes);
         switch (chunk.status) {
@@ -285,13 +376,30 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
     if (c.required_flags && c.required_flags != OOA_DTS_SELECT_OBJECTS &&
         !(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES && c.presentation == OOA_DTS_HD_OBJECTS_V1))
         return OOA_UNSUPPORTED;
-    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_EXPRESS_V1)
+    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_ACE_V1)
         return OOA_INVALID_ARGUMENT;
+    if (c.presentation == OOA_DTS_NATIVE_ACE_V1) {
+#ifndef OOA_HAVE_DTS_ACE
+        return OOA_UNSUPPORTED;
+#else
+        if (c.ace.prediction > OOA_DTS_ACE_UNARY21 || c.ace.source_count > OOA_DTS_ACE_MAX_CHANNELS)
+            return OOA_INVALID_ARGUMENT;
+        std::bitset<OOA_LFE2 + 1> roles;
+        for (uint32_t i = 0; i < c.ace.source_count; ++i) {
+            const auto role = c.ace.source_roles[i];
+            if (role > OOA_LFE2 || role == OOA_CUSTOM || roles[role]) return OOA_INVALID_ARGUMENT;
+            roles.set(role);
+        }
+#endif
+    } else if (c.ace.prediction || c.ace.source_count) {
+        return OOA_INVALID_ARGUMENT;
+    }
 #ifndef OOA_HAVE_DTS
     if (c.presentation < OOA_DTS_NATIVE_CORE_V1 && c.presentation != OOA_DTS_UHD_OBJECTS) return OOA_UNSUPPORTED;
 #endif
 #ifndef OOA_HAVE_DTS_CORE
-    if (c.presentation >= OOA_DTS_NATIVE_CORE_V1) return OOA_UNSUPPORTED;
+    if (c.presentation >= OOA_DTS_NATIVE_CORE_V1 && c.presentation <= OOA_DTS_NATIVE_EXPRESS_V1)
+        return OOA_UNSUPPORTED;
 #else
 #if !defined(OOA_HAVE_DTS_X96) || !defined(OOA_HAVE_DTS_VQ)
     if (c.presentation == OOA_DTS_NATIVE_96_24_V1) return OOA_UNSUPPORTED;
@@ -328,13 +436,20 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 void OOA_CALL dts_destroy(ooa_dts_reader* reader) noexcept { delete reader; }
 
 ooa_status OOA_CALL dts_preroll(ooa_dts_reader* reader, const uint8_t* bytes, uint32_t count) noexcept {
-#if defined(OOA_HAVE_DTS) || defined(OOA_HAVE_DTS_CORE)
+#if defined(OOA_HAVE_DTS) || defined(OOA_HAVE_DTS_CORE) || defined(OOA_HAVE_DTS_ACE)
     if (!reader || !bytes || !count) return OOA_INVALID_ARGUMENT;
     if (reader->uhd) return OOA_UNSUPPORTED;
     if (reader->phase != Phase::initial || reader->diagnostic.status != OOA_OK) return OOA_INVALID_STATE;
     const auto status = guarded([&]() -> ooa_status {
+#ifdef OOA_HAVE_DTS_ACE
+        if (reader->ace) return process_ace(*reader, {bytes, count}, nullptr, nullptr);
+#endif
+#if defined(OOA_HAVE_DTS) || defined(OOA_HAVE_DTS_CORE)
         const auto pcm = reader->decode({bytes, count}, true);
         return pcm ? OOA_OK : channel_error(*reader, pcm);
+#else
+        return OOA_UNSUPPORTED;
+#endif
     });
     if (status < 0 && reader->diagnostic.status == OOA_OK)
         return fail(*reader, status, OOA_STAGE_BASE, "DTS preroll failed", 0);
@@ -377,6 +492,9 @@ ooa_status OOA_CALL dts_reset(ooa_dts_reader* reader, uint64_t epoch, int64_t sa
 #endif
 #ifdef OOA_HAVE_DTS_LBR
     if (reader->express) reader->express->reset();
+#endif
+#ifdef OOA_HAVE_DTS_ACE
+    if (reader->ace) *reader->ace = AceStream(reader->ace->options);
 #endif
     if (reader->uhd) {
         reader->uhd->directory.reset();
@@ -426,5 +544,10 @@ ooa_status OOA_CALL dts_frame_info(const ooa_frame* frame, ooa_dts_info* out) no
     if (!frame || !out) return OOA_INVALID_ARGUMENT;
     if (!frame->dts.access_unit_bytes) return OOA_NOT_FOUND;
     return output(out, frame->dts);
+}
+ooa_status OOA_CALL dts_ace_frame_info(const ooa_frame* frame, ooa_dts_ace_info* out) noexcept {
+    if (!frame || !out) return OOA_INVALID_ARGUMENT;
+    if (!frame->ace) return OOA_NOT_FOUND;
+    return output(out, *frame->ace);
 }
 } // namespace host

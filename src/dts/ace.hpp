@@ -29,8 +29,7 @@ struct Packet {
 
 Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous);
 
-// Measured across the full-range streams that carry coded bands, including
-// preroll. Excess whole bytes are useful when comparing allocation models.
+// Full-range streams with coded bands in a single AU or an accumulated run.
 struct AllocationStats {
     std::array<std::uint64_t, 6> models{};
     std::uint64_t streams_with_spare_bytes{};
@@ -38,6 +37,7 @@ struct AllocationStats {
     std::uint64_t over_budget_streams{};
     unsigned max_spare_bits{};
     int max_deficit_bits{};
+    AllocationStats& operator+=(const AllocationStats& other);
 };
 
 class Decoder {
@@ -59,6 +59,8 @@ public:
     // operation. A failed decode terminates this stream.
     std::span<const Plane> decode(const Packet&, bool sync);
     std::span<const Plane> finish();
+    const Format& format() const noexcept { return format_; }
+    // Statistics belong to the most recent input, one AU ahead of its PCM.
     const AllocationStats& allocation_stats() const noexcept { return stats_; }
 };
 

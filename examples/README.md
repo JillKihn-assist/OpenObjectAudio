@@ -29,6 +29,8 @@ ABI 1.8 分别报告三项 DTS 能力。
 
 [`c_dts.c`](c_dts.c) 展示 4 KiB 分块读取、保留未消费后缀、排空和场景帧释放。参数 `bed` 选择兼容声道，`objects` 选择 DTS-UHD 的 XLL 点对象。
 
+用 `--with-dts-ace` 构建时，`ace` 选择 ABI 1.23 的 [DTS-UHD 声道混合](../docs/HOST_API.md#dts-uhd-ace-声道混合)。示例打印前瞻样本数及角色已知的信号掩码。
+
 读取 DTS-HD 混合场景时，`mode1` 选择 ABI 1.13 的 [Mode 1 v1](../docs/formats/dts.md#dts-hd-mode-1-v1)，`hd-objects` 选择 ABI 1.14 的 [HD Objects v1](../docs/HOST_API.md#dts-hd-objects-v1)。后者还可读取 5.1 单点和 7.1.4 Mode 0 双点。ABI 1.15 库报告支持[扩展对象源](../docs/HOST_API.md#dts-hd-扩展对象源)时，示例自动启用 D0 前方三分量和 D4 五点，打印首帧的声明数、交付点数与位置估算掩码。
 
 示例按折叠方式统计 AU 数。位置估算与混合折叠使用近似增益。D0 三分量由一条声明交付中置、左、右三个独立点，宿主按位置识别各分量。
@@ -39,6 +41,7 @@ ABI 1.8 分别报告三项 DTS 能力。
 /tmp/ooa-examples/ooa_c_dts input.dts mode1
 /tmp/ooa-examples/ooa_c_dts input.dts hd-objects
 /tmp/ooa-examples/ooa_c_dts input.dtsuhd objects
+/tmp/ooa-examples/ooa_c_dts input.dtsx ace
 ```
 
 ## TrueHD 兼容呈现与第四呈现

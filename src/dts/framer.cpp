@@ -67,13 +67,16 @@ void Framer::reset() noexcept {
     closed_ = false;
 }
 
-Framer::Result Framer::read_uhd(std::span<const std::uint8_t> bytes,
-                                 DtsUhdDirectoryProbe& probe, DtsUhdDirectory& directory) {
+template<class Probe, class Frame>
+Framer::Result Framer::read_uhd(std::span<const std::uint8_t> bytes, Probe& probe, Frame& directory) {
     return advance(bytes, bytes.empty(), [&](auto& prefix, bool end) {
         auto result = probe.probe_frame(prefix, end);
         directory = std::move(result.frame);
         return result;
     });
 }
+
+template Framer::Result Framer::read_uhd(std::span<const std::uint8_t>, DtsUhdDirectoryProbe&, DtsUhdDirectory&);
+template Framer::Result Framer::read_uhd(std::span<const std::uint8_t>, DtsUhdProbe&, DtsUhdFrame&);
 
 } // namespace ooa::dts

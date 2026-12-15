@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: Apache-2.0
+// C11 client. The reference PCM uses coded order even for the external-map cases.
+#include <ooa/ooa.h>
+
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
+#define INIT(type) {.struct_size = sizeof(type)}
+
+enum { samples = 1024, max_units = 256 };
+static ooa_api_v1 api;
+static uint32_t channels, rate, units, offsets[max_units + 1];
+static uint8_t bytes[2048 * max_units];
+static float* reference;
+
+// The generator's signalling uses mask order. For externally bound mixes
+// it emits LFE and centre first, then the directional pairs in reverse.
+static const uint32_t layouts[11][10] = {
+    [1] = {OOA_CENTRE},
+    [2] = {OOA_FRONT_LEFT, OOA_FRONT_RIGHT},
+    [6] = {OOA_CENTRE, OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT, OOA_LFE},
+    [8] = {OOA_CENTRE, OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_LFE, OOA_REAR_LEFT, OOA_REAR_RIGHT,
+           OOA_SIDE_LEFT, OOA_SIDE_RIGHT},
+    [10] = {OOA_CENTRE, OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT, OOA_LFE,
+            OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT}
+};
+
+static void read_file(const char* path, void* buffer, size_t size) {
+    FILE* f = fopen(path, "rb");
+    CHECK(f && fread(buffer, 1, size, f) == size && fgetc(f) == EOF && !ferror(f));
+    CHECK(fclose(f) == 0);
+}
+
+static ooa_dts_reader* create(const ooa_dts_config* config) {
+    ooa_dts_reader* reader = NULL;
+    CHECK(api.dts_create(config, &reader) == OOA_OK && reader);
+    return reader;
+}
+
+static ooa_dts_reader* clone_reader(const ooa_dts_reader* reader, uint64_t epoch) {
+    ooa_dts_reader* copy = NULL;
+    CHECK(api.dts_clone(reader, epoch, &copy) == OOA_OK && copy && copy != reader);
+    return copy;
+}
+
+static uint32_t length(unsigned i) {
+    return offsets[i + 1] - offsets[i];
+}
+
+static void short_view(const ooa_frame* frame) {
+    ooa_dts_ace_info view = {.struct_size = offsetof(ooa_dts_ace_info, required_size)};
+    CHECK(api.dts_ace_frame_info(frame, &view) == OOA_ABI_MISMATCH);
+    // A capacity ending inside the role array exposes only the mask.
+    view.struct_size = offsetof(ooa_dts_ace_info, coded_roles) + sizeof(uint32_t);
+    view.coded_roles[0] = UINT32_MAX;
+    CHECK(api.dts_ace_frame_info(frame, &view) == OOA_OK);
+    CHECK(view.written_size == offsetof(ooa_dts_ace_info, coded_roles) && view.required_size >= sizeof(view));
+    CHECK(view.channel_count == channels && view.coded_roles[0] == UINT32_MAX);
+}
+
+static void verify(const ooa_frame* frame, const ooa_dts_config* cfg, unsigned i, unsigned cut) {
+    const unsigned external = cfg->ace.source_count != 0;
+    const unsigned bound = external || channels <= 2;
+    const uint32_t* declared = layouts[channels];
+    ooa_frame_info info = INIT(ooa_frame_info);
+    CHECK(api.frame_info(frame, &info) == OOA_OK);
+    CHECK(info.epoch == cfg->epoch && info.access_unit == i - cut && info.sequence == i - cut);
+    CHECK(info.source_known && info.source_byte_offset == cfg->source_byte_offset + offsets[i] - offsets[cut]);
+    CHECK(info.start_sample == cfg->start_sample + (int64_t)(i - cut) * samples);
+    CHECK(info.sample_count == samples && info.sample_rate == rate && !info.delay_samples);
+    CHECK(info.base_decoded && info.profile == OOA_SCENE_PROFILE && info.intent == OOA_BASE_AUDIO);
+    CHECK(info.scene_bound == bound && info.element_count == bound && info.signal_count == channels);
+    ooa_dts_info dts = INIT(ooa_dts_info);
+    CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.profile == OOA_DTS_UHD_ACE);
+    CHECK(dts.access_unit_bytes == length(i) && !dts.compatibility_fallback);
+    ooa_dts_ace_info ace = INIT(ooa_dts_ace_info);
+    CHECK(api.dts_ace_frame_info(frame, &ace) == OOA_OK && ace.written_size == sizeof(ace));
+    CHECK(ace.lookahead_samples == samples && ace.channel_count == channels && ace.prediction == cfg->ace.prediction);
+    CHECK(ace.sync_frame == (bytes[offsets[i]] == 0x40));
+    CHECK(ace.binding == (external ? OOA_DTS_ACE_EXTERNAL : bound ? OOA_DTS_ACE_UNIQUE : OOA_DTS_ACE_PARTIAL));
+    CHECK(ace.coded_known_mask == (bound ? (1u << channels) - 1 : 3));
+    if (!bound) CHECK(ace.coded_roles[0] == OOA_LFE && ace.coded_roles[1] == OOA_CENTRE);
+    if (channels == 1) {
+        CHECK(ace.allocation_models[1] == (i != 3));
+        CHECK(ace.streams_with_spare_bytes == (i == 0) && ace.nonzero_spare_streams == (i == 0));
+        CHECK((ace.max_spare_bits >= 8) == (i == 0));
+    }
+    ooa_element_view bed = INIT(ooa_element_view);
+    if (bound) {
+        CHECK(api.frame_element(frame, 0, &bed) == OOA_OK && bed.kind == OOA_DIRECT_SPEAKERS);
+        CHECK(bed.signal_count == channels && bed.signal_ids && bed.speakers.count == channels);
+        CHECK(bed.speakers.data && bed.speakers.stride >= sizeof(ooa_speaker));
+    } else CHECK(api.frame_element(frame, 0, &bed) == OOA_INVALID_ARGUMENT);
+
+    for (unsigned c = 0; c < channels; ++c) {
+        const ooa_speaker* speaker = &ace.declared[c];
+        CHECK(speaker->struct_size >= sizeof(*speaker) && speaker->role == declared[c]);
+        CHECK(speaker->position_known == (declared[c] != OOA_LFE));
+        if (channels == 10 && c >= 6) CHECK(speaker->elevation == 45);
+        ooa_signal_view signal = INIT(ooa_signal_view);
+        CHECK(api.frame_signal(frame, c, &signal) == OOA_OK && signal.samples);
+        CHECK(signal.sample_count == samples && signal.sample_stride == 1);
+        if (bound) {
+            const ooa_speaker* out = (const void*)((const uint8_t*)bed.speakers.data + c * bed.speakers.stride);
+            CHECK(out->role == declared[c] && bed.signal_ids[c] == signal.signal_id);
+            CHECK(ace.coded_roles[c] == (external ? cfg->ace.source_roles[c] : declared[c]));
+        } else CHECK(signal.signal_id == c + 1);
+        unsigned source = c;
+        if (external) {
+            for (source = 0; source < channels && cfg->ace.source_roles[source] != declared[c]; ++source) {}
+            CHECK(source < channels);
+        }
+        const float* pcm = reference + i * samples * channels + source;
+        for (unsigned n = 0; n < samples; ++n)
+            CHECK(!memcmp(signal.samples + n, pcm + n * channels, sizeof(float)));
+    }
+}
+
+static void drain(ooa_dts_reader* reader, const ooa_dts_config* cfg, unsigned cut) {
+    ooa_frame* last = NULL;
+    CHECK(api.dts_finish(reader, &last) == OOA_OK && last);
+    verify(last, cfg, units - 1, cut);
+    ooa_frame* out = last;
+    CHECK(api.dts_finish(reader, &out) == OOA_END && !out);
+    ooa_dts_reader* copy = reader;
+    CHECK(api.dts_clone(reader, cfg->epoch + 1, &copy) == OOA_INVALID_STATE && !copy);
+    api.frame_release(last);
+}
+
+static void render_surround(const ooa_frame* frame, const ooa_dts_config* source, unsigned au) {
+    const ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_SCENE_RENDER};
+    ooa_capability_info feature = INIT(ooa_capability_info);
+    CHECK(api.query_capability(&query, &feature) == OOA_OK);
+    if (!feature.supported) return;
+    const ooa_render_config cfg = {.struct_size = sizeof(cfg), .profile = OOA_SCENE_PROFILE,
+                                   .layout = OOA_5_1, .sample_rate = rate, .epoch = source->epoch};
+    ooa_renderer* renderer = NULL;
+    CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK && renderer);
+    float pcm[6][samples];
+    float* planes[6];
+    for (unsigned c = 0; c < 6; ++c) planes[c] = pcm[c];
+    const ooa_audio_buffer buffer = {sizeof(buffer), 6, samples, planes, NULL};
+    ooa_render_result result = INIT(ooa_render_result);
+    const ooa_status status = api.renderer_process(renderer, frame, &buffer, &result);
+    if (!source->ace.source_count) {
+        CHECK(status == OOA_BINDING_UNRESOLVED && !result.output_frames);
+        ooa_diagnostic diag = INIT(ooa_diagnostic);
+        CHECK(api.renderer_diagnostic(renderer, &diag) == OOA_OK && diag.status == OOA_BINDING_UNRESOLVED);
+        CHECK(diag.stage == OOA_STAGE_BINDING && diag.epoch == source->epoch);
+        CHECK(diag.au_known && diag.access_unit == au);
+        CHECK(diag.sample_known && diag.sample == source->start_sample + (int64_t)au * samples);
+        CHECK(diag.byte_known && diag.source_byte_offset == source->source_byte_offset + offsets[au]);
+    } else {
+        CHECK(status == OOA_OK && result.output_frames == samples);
+        for (unsigned c = 0; c < 6; ++c) {
+            ooa_speaker_view dst = INIT(ooa_speaker_view);
+            CHECK(api.renderer_speaker(renderer, c, &dst) == OOA_OK);
+            unsigned slot = 0;
+            while (slot < 6 && layouts[6][slot] != dst.speaker.role) ++slot;
+            ooa_signal_view signal = INIT(ooa_signal_view);
+            CHECK(api.frame_signal(frame, slot, &signal) == OOA_OK);
+            CHECK(!memcmp(pcm[c], signal.samples, sizeof(pcm[c])));
+        }
+    }
+    api.renderer_destroy(renderer);
+}
+
+static void packets(ooa_dts_config cfg) {
+    ooa_dts_reader* reader = create(&cfg);
+    const unsigned retained = 2; // A nonzero AU, sample clock and byte offset.
+    ooa_frame* held = NULL;
+    const ooa_dts_config initial = cfg;
+    const unsigned cuts[] = {0, 1, units - 1};
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        const unsigned cut = cuts[pass];
+        if (cut) {
+            cfg.epoch++;
+            cfg.start_sample = 37;
+            cfg.source_byte_offset += 900;
+            CHECK(api.dts_reset(reader, cfg.epoch, cfg.start_sample, cfg.source_byte_offset) == OOA_OK);
+            for (unsigned i = 0; i < cut; ++i)
+                CHECK(api.dts_preroll(reader, bytes + offsets[i], length(i)) == OOA_OK);
+            ooa_dts_reader* copy = clone_reader(reader, ++cfg.epoch);
+            ooa_frame* empty = held;
+            CHECK(api.dts_finish(reader, &empty) == OOA_END && !empty);
+            api.dts_destroy(reader);
+            reader = copy;
+        }
+        for (unsigned i = cut; i < units; ++i) {
+            ooa_frame* out = held;
+            uint32_t used;
+            const ooa_status status = api.dts_push(reader, bytes + offsets[i], length(i), &used, &out);
+            CHECK(used == length(i));
+            if (i == cut) {
+                CHECK(status == OOA_NEED_INPUT && !out);
+                CHECK(api.dts_preroll(reader, bytes, length(0)) == OOA_INVALID_STATE);
+                continue;
+            }
+            CHECK(status == OOA_OK && out);
+            verify(out, &cfg, i - 1, cut);
+            if (!pass && i - 1 == retained) held = out;
+            else api.frame_release(out);
+        }
+        drain(reader, &cfg, cut);
+    }
+    api.dts_destroy(reader);
+    verify(held, &initial, retained, 0);
+    short_view(held);
+    if (channels == 6) render_surround(held, &initial, retained);
+    api.frame_release(held);
+}
+
+static void chunks(ooa_dts_reader* reader, ooa_dts_config cfg, unsigned pos, unsigned cut, int whole) {
+    const uint32_t sizes[] = {1, 3, 11, 61, 2048};
+    uint32_t i = cut, step = 0;
+    while (pos < offsets[units]) {
+        const uint32_t left = offsets[units] - pos;
+        uint32_t n = whole ? left : sizes[step++ % 5];
+        if (n > left) n = left;
+        uint32_t used;
+        ooa_frame* out = NULL;
+        const ooa_status status = api.dts_push(reader, bytes + pos, n, &used, &out);
+        CHECK(used > 0 && used <= n);
+        pos += used;
+        if (status == OOA_NEED_INPUT) {
+            CHECK(!out && used == n);
+            continue;
+        }
+        CHECK(status == OOA_OK && out && i + 1 < units);
+        verify(out, &cfg, i++, cut);
+        api.frame_release(out);
+    }
+    CHECK(i == units - 1);
+    drain(reader, &cfg, cut);
+}
+
+static void split_stream(ooa_dts_config cfg) {
+    cfg.input_mode = OOA_BYTE_STREAM;
+    ooa_dts_reader* reader = create(&cfg);
+    const uint32_t split = offsets[1] + length(1) / 2;
+    ooa_frame* out = NULL;
+    uint32_t used;
+    CHECK(api.dts_push(reader, bytes, split, &used, &out) == OOA_NEED_INPUT && !out && used == split);
+    // The snapshot owns both the first pending PCM and the partial successor.
+    ooa_dts_reader* copy = clone_reader(reader, cfg.epoch + 1);
+    ooa_dts_reader* cut = clone_reader(copy, cfg.epoch + 2);
+    CHECK(api.dts_finish(cut, &out) == OOA_TRUNCATED && !out);
+    ooa_diagnostic diag = INIT(ooa_diagnostic);
+    CHECK(api.dts_diagnostic(cut, &diag) == OOA_OK && diag.status == OOA_TRUNCATED);
+    CHECK(diag.epoch == cfg.epoch + 2 && diag.au_known && diag.access_unit == 1);
+    CHECK(diag.sample_known && diag.sample == cfg.start_sample + samples);
+    CHECK(api.dts_push(cut, bytes, split, &used, &out) == OOA_INVALID_STATE && !out && !used);
+    CHECK(api.dts_reset(cut, cfg.epoch, cfg.start_sample, cfg.source_byte_offset) == OOA_OK);
+    CHECK(api.dts_preroll(cut, bytes, length(0)) == OOA_OK);
+    chunks(cut, cfg, offsets[1], 1, 0);
+    api.dts_destroy(cut);
+    chunks(reader, cfg, split, 0, 1);
+    api.dts_destroy(reader);
+    cfg.epoch++;
+    chunks(copy, cfg, split, 0, 0);
+    api.dts_destroy(copy);
+}
+
+static void packet_errors(ooa_dts_config cfg) {
+    ooa_dts_reader* reader = create(&cfg);
+    uint32_t used;
+    ooa_frame* out = NULL;
+    CHECK(api.dts_push(reader, bytes, offsets[2], &used, &out) == OOA_CORRUPT && !out && used == offsets[2]);
+    ooa_diagnostic diag = INIT(ooa_diagnostic);
+    CHECK(api.dts_diagnostic(reader, &diag) == OOA_OK && diag.stage == OOA_STAGE_FRAMING);
+    CHECK(diag.byte_known && diag.source_byte_offset == cfg.source_byte_offset + offsets[1]);
+    CHECK(api.dts_reset(reader, cfg.epoch, cfg.start_sample, cfg.source_byte_offset) == OOA_OK);
+    CHECK(api.dts_preroll(reader, bytes, offsets[1] - 1) == OOA_TRUNCATED);
+    CHECK(api.dts_diagnostic(reader, &diag) == OOA_OK && !diag.au_known && !diag.sample_known && !diag.byte_known);
+    CHECK(api.dts_finish(reader, &out) == OOA_INVALID_STATE && !out);
+    // The first AU fits exactly. Check the next input's coordinates
+    // while that first AU still awaits its lookahead.
+    for (int clock = 0; clock < 2; ++clock) {
+        const uint64_t origin = clock ? cfg.source_byte_offset : UINT64_MAX - length(0);
+        const int64_t start = clock ? INT64_MAX - samples : cfg.start_sample;
+        CHECK(api.dts_reset(reader, cfg.epoch, start, origin) == OOA_OK);
+        CHECK(api.dts_push(reader, bytes, length(0), &used, &out) == OOA_NEED_INPUT && !out);
+        CHECK(api.dts_push(reader, bytes + offsets[1], length(1), &used, &out) == OOA_LIMIT_EXCEEDED && !out);
+        CHECK(api.dts_diagnostic(reader, &diag) == OOA_OK && diag.au_known && diag.access_unit == 1);
+        CHECK(diag.stage == (clock ? OOA_STAGE_TIMELINE : OOA_STAGE_INPUT));
+        CHECK(diag.sample_known && diag.sample == start + samples);
+        CHECK(diag.byte_known && diag.source_byte_offset == origin + length(0));
+    }
+    api.dts_destroy(reader);
+
+    // Unique roles but a split pair: the mismatch becomes visible at the first sync AU.
+    const uint32_t roles[6] = {OOA_LFE, OOA_CENTRE, OOA_FRONT_LEFT, OOA_SURROUND_RIGHT,
+                               OOA_SURROUND_LEFT, OOA_FRONT_RIGHT};
+    cfg.ace.source_count = 6;
+    memcpy(cfg.ace.source_roles, roles, sizeof(roles));
+    reader = create(&cfg);
+    CHECK(api.dts_push(reader, bytes, length(0), &used, &out) == OOA_BINDING_UNRESOLVED && !out);
+    CHECK(api.dts_diagnostic(reader, &diag) == OOA_OK && diag.stage == OOA_STAGE_BINDING);
+    api.dts_destroy(reader);
+}
+
+static void contract(ooa_dts_config cfg, unsigned enabled) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE,
+                              .required_flags = OOA_DTS_NATIVE_ACE};
+    ooa_capability_info info = INIT(ooa_capability_info);
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    q.required_flags |= OOA_SCENE_CLONEABLE;
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    ooa_dts_reader* reader = (void*)&api;
+    if (!enabled) {
+        CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+        return;
+    }
+    cfg.ace.source_count = OOA_DTS_ACE_MAX_CHANNELS + 1;
+    CHECK(api.dts_create(&cfg, &reader) == OOA_INVALID_ARGUMENT && !reader);
+    cfg.ace.source_count = 0;
+    cfg.ace.prediction = UINT32_MAX;
+    CHECK(api.dts_create(&cfg, &reader) == OOA_INVALID_ARGUMENT && !reader);
+    // The 1.22 structure could end at object_ids or include four bytes of
+    // trailing padding. Neither size makes the next options group available.
+    cfg.ace.source_count = OOA_DTS_ACE_MAX_CHANNELS + 1;
+    const uint32_t old = offsetof(ooa_dts_config, ace);
+    const uint32_t sizes[] = {old, old + 4, old + sizeof(cfg.ace) - 1};
+    for (unsigned i = 0; i < 3; ++i) {
+        cfg.struct_size = sizes[i];
+        api.dts_destroy(create(&cfg));
+    }
+}
+
+int main(int argc, char** argv) {
+    CHECK(ooa_get_api(1, 23, sizeof(api), &api) == OOA_OK && api.dts_ace_frame_info);
+    ooa_dts_config cfg = {.struct_size = sizeof(cfg), .presentation = OOA_DTS_NATIVE_ACE_V1,
+                          .epoch = UINT64_C(0x100000001), .source_byte_offset = UINT64_C(0x200000005),
+                          .start_sample = -samples};
+    contract(cfg, argc > 1);
+    if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--enabled"))) return 0;
+    CHECK(argc >= 10 && argc <= 6 + max_units);
+    channels = (unsigned)strtoul(argv[3], NULL, 10);
+    rate = (unsigned)strtoul(argv[4], NULL, 10);
+    CHECK(channels == 1 || channels == 2 || channels == 6 || channels == 8 || channels == 10);
+    if (!strcmp(argv[5], "unary21")) cfg.ace.prediction = OOA_DTS_ACE_UNARY21;
+    units = (unsigned)argc - 6;
+    for (unsigned i = 0; i < units; ++i) {
+        const unsigned long n = strtoul(argv[6 + i], NULL, 10);
+        CHECK(n && n <= 2048);
+        offsets[i + 1] = offsets[i] + (uint32_t)n;
+    }
+    read_file(argv[1], bytes, offsets[units]);
+    const size_t size = (size_t)units * samples * channels * sizeof(float);
+    reference = malloc(size);
+    CHECK(reference);
+    read_file(argv[2], reference, size);
+    packets(cfg);
+    split_stream(cfg);
+    if (channels == 6) packet_errors(cfg);
+    if (channels > 2 && units == 4) {
+        cfg.ace.source_count = channels;
+        cfg.ace.source_roles[0] = OOA_LFE;
+        cfg.ace.source_roles[1] = OOA_CENTRE;
+        unsigned slot = channels;
+        for (unsigned i = 0; i < channels; ++i) {
+            if (layouts[channels][i] == OOA_CENTRE || layouts[channels][i] == OOA_LFE) continue;
+            slot -= 2;
+            cfg.ace.source_roles[slot] = layouts[channels][i];
+            cfg.ace.source_roles[slot + 1] = layouts[channels][++i];
+        }
+        packets(cfg);
+        split_stream(cfg);
+    }
+    free(reference);
+    return 0;
+}

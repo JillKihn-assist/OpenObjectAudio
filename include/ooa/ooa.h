@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 22u
+#define OOA_ABI_MINOR 23u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -718,7 +718,10 @@ enum {
        Preserve matching bed roles. Pan missing directional channels
        from explicit or nominal positions. Route LFE to LFE1 if present,
        omit it otherwise. May be combined with OOA_SCENE_CLONEABLE. */
-    OOA_SCENE_ADAPT_BED = 4096u
+    OOA_SCENE_ADAPT_BED = 4096u,
+    /* ABI 1.23. Query OOA_CAP_DTS_DECODE for the experimental Profile 2
+       full mix. May be combined with OOA_SCENE_CLONEABLE. */
+    OOA_DTS_NATIVE_ACE = 8192u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1304,7 +1307,10 @@ enum {
     /* ABI 1.21. Standalone ExSS 0 with a single LBR asset. Begin
        with decoder initialization. Reports OOA_DTS_EXPRESS and
        supports snapshots. Keep required_flags and object_count zero. */
-    OOA_DTS_NATIVE_EXPRESS_V1 = 12
+    OOA_DTS_NATIVE_EXPRESS_V1 = 12,
+    /* ABI 1.23. Experimental native UHD ACE. One AU of lookahead.
+       Channel PCM is available even with incomplete speaker binding. */
+    OOA_DTS_NATIVE_ACE_V1 = 13
 };
 /* ABI 1.14. How HD point contributions were removed from the bed. */
 enum {
@@ -1328,8 +1334,20 @@ enum { OOA_DTS_MAX_OBJECT_IDS = 32 };
 enum {
     OOA_DTS_UNKNOWN, OOA_DTS_CORE, OOA_DTS_ES, OOA_DTS_96_24,
     OOA_DTS_HD_HRA, OOA_DTS_HD_MA, OOA_DTS_HD_MA_X, OOA_DTS_HD_MA_X_IMAX, OOA_DTS_EXPRESS,
-    OOA_DTS_UHD_XLL
+    OOA_DTS_UHD_XLL, OOA_DTS_UHD_ACE
 };
+enum { OOA_DTS_ACE_MAX_CHANNELS = 10 };
+enum { OOA_DTS_ACE_UNIFORM11, OOA_DTS_ACE_UNARY21 };
+enum { OOA_DTS_ACE_UNIQUE, OOA_DTS_ACE_PARTIAL, OOA_DTS_ACE_EXTERNAL };
+/* ABI 1.23. An inline group, read only when fully covered by the
+   enclosing configuration. Zero selects Table 9-56 and coded order.
+   UNARY21 selects the experimental predictive allocation syntax.
+   To supply a verified ordering, list every role in coded order:
+   low frequency, singletons, then adjacent left/right pairs. */
+typedef struct {
+    uint32_t prediction, source_count;
+    uint32_t source_roles[OOA_DTS_ACE_MAX_CHANNELS];
+} ooa_dts_ace_options;
 /* Default: one complete access unit per push, automatic presentation.
    The sample clock and byte positions start at the supplied origins.
    Input is untrimmed. Supply codec history before the intended playback point. */
@@ -1347,6 +1365,8 @@ typedef struct {
        OOA_DTS_HD_EXPANDED_SOURCES, both with zero object_count. */
     uint32_t object_count;
     uint8_t object_ids[OOA_DTS_MAX_OBJECT_IDS];
+    /* ABI 1.23. OOA_DTS_NATIVE_ACE_V1 only. Keep object_count and flags zero. */
+    ooa_dts_ace_options ace;
 } ooa_dts_config;
 /* profile identifies the channel decoder label or native UHD XLL. standard_heights confirms four
    reconstructed height signals on this frame. compatibility_fallback reports
@@ -1371,6 +1391,22 @@ typedef struct {
        presentations. Read only when written_size covers this field. */
     uint32_t hd_au_flags;
 } ooa_dts_info;
+
+/* ABI 1.23. One record per output AU, including the last drained AU.
+   declared[] is in mask order. Bit n of coded_known_mask marks a valid
+   coded_roles[n]. UNIQUE keeps coded order. EXTERNAL outputs in declared
+   order. PARTIAL exposes coded planes only, with signal IDs 1..channel_count,
+   no elements and scene_bound=0. Rendering requires complete binding.
+   The allocation statistics describe this AU's full-range coded streams. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t prediction, binding, lookahead_samples, channel_count, coded_known_mask;
+    uint32_t coded_roles[OOA_DTS_ACE_MAX_CHANNELS];
+    ooa_speaker declared[OOA_DTS_ACE_MAX_CHANNELS];
+    uint32_t sync_frame, allocation_models[6];
+    uint32_t streams_with_spare_bytes, nonzero_spare_streams, max_spare_bits;
+    uint32_t over_budget_streams, max_deficit_bits;
+} ooa_dts_ace_info;
 
 /* create/receive clear the output handle before validation. Frame getters,
    retain and release may run concurrently while the caller owns a reference.
@@ -1567,7 +1603,8 @@ typedef struct {
        any partial input or pending audio. Release with the usual destroy
        function. The source must be live. Errors clear the destination.
        dts_clone accepts OOA_DTS_UHD_OBJECTS and, since ABI 1.18, supported
-       native Core presentations. It preserves decoder history, preroll
+       native Core presentations. ABI 1.23 adds native ACE including its
+       pending output AU. It preserves decoder history, preroll
        phase and partial input. These readers return OOA_INVALID_STATE once
        draining or after a stream error. DCA readers return OOA_UNSUPPORTED.
        renderer_clone accepts scene speakers and stationary scene binaural
@@ -1580,6 +1617,10 @@ typedef struct {
        No PCM is delivered and the first regular AU keeps the configured
        byte and sample origins. Reset after any stream error. */
     ooa_status(OOA_CALL* dts_preroll)(ooa_dts_reader*, const uint8_t*, uint32_t byte_count);
+    /* ABI 1.23. OOA_NOT_FOUND for other frames. ACE accepts dts_preroll
+       in both input modes. The first regular AU needs a successor or
+       dts_finish. Lookahead never shifts timestamps or adds PCM samples. */
+    ooa_status(OOA_CALL* dts_ace_frame_info)(const ooa_frame*, ooa_dts_ace_info*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

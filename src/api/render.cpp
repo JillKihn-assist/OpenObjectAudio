@@ -653,6 +653,14 @@ ooa_status OOA_CALL renderer_process(ooa_renderer* r, const ooa_frame* f, const 
         return OOA_INVALID_STATE;
     if (f->info.profile != r->profile)
         return OOA_UNSUPPORTED;
+    if (f->ace && !f->info.scene_bound) {
+        auto diagnostic = render_diagnostic(*r, f->info);
+        diagnostic.stage = OOA_STAGE_BINDING;
+        diagnostic.au_known = diagnostic.byte_known = 1;
+        diagnostic.access_unit = f->info.access_unit;
+        diagnostic.source_byte_offset = f->info.source_byte_offset;
+        return record_render(*r, diagnostic, OOA_BINDING_UNRESOLVED);
+    }
 #ifdef OOA_HAVE_IAMF
     if (r->oar) return oar_audio(*r, f, buffer, out);
 #endif

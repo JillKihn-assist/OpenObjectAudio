@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "../dts/ace.hpp"
+#include <ooa/ooa.h>
+#include <ooa/scene_frame.hpp>
+
+namespace host {
+
+// ACE needs one AU of lookahead. Keep the metadata of the pending PCM
+// separate from the decoder's most recently consumed input.
+struct AceStream {
+    explicit AceStream(const ooa_dts_ace_options& options);
+    ooa_dts_ace_options options;
+    ooa::DtsUhdProbe probe;
+    ooa::dts::ace::Decoder decoder;
+    ooa::SpeakerLayout output_layout;
+    std::vector<std::size_t> source_for_output;
+    ooa_dts_ace_info info{};
+    uint32_t pending_bytes{};
+
+    void bind(const ooa::dts::ace::Packet& packet);
+    void remember(const ooa::DtsUhdFrame& header);
+    ooa::SceneFrameResult scene(std::span<const ooa::dts::ace::Plane> pcm,
+                                uint64_t epoch, int64_t sample) const;
+};
+
+} // namespace host

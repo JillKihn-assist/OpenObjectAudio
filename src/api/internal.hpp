@@ -47,6 +47,7 @@ struct ooa_frame {
     mutable std::atomic<size_t> refs{1};
     ooa_frame_info info{};
     ooa_dts_info dts{}; // A nonzero access_unit_bytes identifies a DTS frame.
+    std::unique_ptr<ooa_dts_ace_info> ace;
     std::shared_ptr<const ooa::SceneFrame> scene;
     std::shared_ptr<const ooa::JocBoundFrame> bound;
     std::vector<ooa_signal_view> signals;
@@ -183,6 +184,7 @@ ooa_status OOA_CALL dts_finish(ooa_dts_reader*, ooa_frame**) noexcept;
 ooa_status OOA_CALL dts_reset(ooa_dts_reader*, uint64_t, int64_t, uint64_t) noexcept;
 ooa_status OOA_CALL dts_diagnostic(const ooa_dts_reader*, ooa_diagnostic*) noexcept;
 ooa_status OOA_CALL dts_frame_info(const ooa_frame*, ooa_dts_info*) noexcept;
+ooa_status OOA_CALL dts_ace_frame_info(const ooa_frame*, ooa_dts_ace_info*) noexcept;
 ooa_status OOA_CALL truehd_create(const ooa_truehd_config*, ooa_truehd_reader**) noexcept;
 void OOA_CALL truehd_destroy(ooa_truehd_reader*) noexcept;
 ooa_status OOA_CALL truehd_push(ooa_truehd_reader*, const uint8_t*, uint32_t, uint32_t*, ooa_truehd_block*) noexcept;

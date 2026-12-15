@@ -643,6 +643,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
                 std::ostream& summary) try {
     DtsUhdProbe probe;
     dts::ace::Decoder decoder(prediction);
+    dts::ace::AllocationStats stats;
     dts::ace::Format format;
     SpeakerLayout layout;
     dts::ace::ChannelOrder order;
@@ -667,6 +668,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
             order = dts::ace::channel_order(packet, source ? ace_source_order(*source, layout) : SpeakerLayout{});
         }
         emit(decoder.decode(packet, frame.sync_frame));
+        stats += decoder.allocation_stats();
         input.advance(frame.frame_bytes);
     }
     emit(decoder.finish());
@@ -676,7 +678,6 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
             << R"(,"lookahead_samples":1024,"sample_rate":)" << format.rate
             << R"(,"channels":)" << format.channels() << R"(,"frames":)" << units * 1024;
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
-    const auto& stats = decoder.allocation_stats();
     const auto& models = stats.models;
     summary << R"(,"allocation_prediction":")"
             << (prediction == dts::ace::Prediction::unary21 ? "unary21" : "uniform11")

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <ooa/dts_uhd_directory.hpp>
+#include <ooa/dts_uhd_probe.hpp>
 
 #include <cstddef>
 #include <vector>
@@ -25,8 +26,8 @@ public:
     [[nodiscard]] Result finish() noexcept;
     // The UHD directory owns the index history. On success its chunk spans
     // borrow this framer's buffer just like Result::unit. Empty input drains.
-    [[nodiscard]] Result read_uhd(std::span<const std::uint8_t> bytes,
-                                  DtsUhdDirectoryProbe& probe, DtsUhdDirectory& directory);
+    template<class Probe, class Frame>
+    [[nodiscard]] Result read_uhd(std::span<const std::uint8_t> bytes, Probe& probe, Frame& frame);
     // A live checkpoint needs the pending prefix but not the AU kept
     // alive for the last Result::unit.
     [[nodiscard]] Framer checkpoint() const {

@@ -268,11 +268,18 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(dts_create), OOA_FIELD_END(dts_destroy), OOA_FIELD_END(dts_push),
     OOA_FIELD_END(dts_finish), OOA_FIELD_END(dts_reset), OOA_FIELD_END(dts_diagnostic),
     OOA_FIELD_END(dts_frame_info), OOA_FIELD_END(dts_clone), OOA_FIELD_END(renderer_clone),
-    OOA_FIELD_END(dts_preroll))
+    OOA_FIELD_END(dts_preroll), OOA_FIELD_END(dts_ace_frame_info))
 OOA_LAYOUT(ooa_dts_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(input_mode),
     OOA_FIELD_END(presentation), OOA_FIELD_END(epoch), OOA_FIELD_END(start_sample), OOA_FIELD_END(source_byte_offset),
-    OOA_FIELD_END(object_count), OOA_FIELD_END(object_ids))
+    OOA_FIELD_END(object_count), OOA_FIELD_END(object_ids), OOA_FIELD_END(ace))
+OOA_LAYOUT(ooa_dts_ace_info,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(prediction), OOA_FIELD_END(binding), OOA_FIELD_END(lookahead_samples),
+    OOA_FIELD_END(channel_count), OOA_FIELD_END(coded_known_mask), OOA_FIELD_END(coded_roles),
+    OOA_FIELD_END(declared), OOA_FIELD_END(sync_frame), OOA_FIELD_END(allocation_models),
+    OOA_FIELD_END(streams_with_spare_bytes), OOA_FIELD_END(nonzero_spare_streams),
+    OOA_FIELD_END(max_spare_bits), OOA_FIELD_END(over_budget_streams), OOA_FIELD_END(max_deficit_bits))
 OOA_LAYOUT(ooa_dts_info,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(profile),
     OOA_FIELD_END(compatibility_fallback), OOA_FIELD_END(standard_heights), OOA_FIELD_END(access_unit_bytes),

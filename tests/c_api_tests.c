@@ -53,6 +53,9 @@ static void test_prefix(void) {
 #if OOA_ABI_MINOR >= 12
                            offsetof(ooa_api_v1, dts_preroll) + sizeof(api.dts_preroll),
 #endif
+#if OOA_ABI_MINOR >= 23
+                           offsetof(ooa_api_v1, dts_ace_frame_info) + sizeof(api.dts_ace_frame_info),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {
@@ -62,6 +65,9 @@ static void test_prefix(void) {
             CHECK(copied.written_size == ends[i] && copied.dts_frame_info == api.dts_frame_info);
             if (i) CHECK(copied.dts_clone == api.dts_clone);
             if (i >= 2) CHECK(copied.renderer_clone == api.renderer_clone);
+#if OOA_ABI_MINOR >= 23
+            if (i >= 3) CHECK(copied.dts_preroll == api.dts_preroll);
+#endif
             for (size_t j = ends[i]; j < sizeof(storage); ++j) CHECK(storage[j] == 0xcc);
         }
     }

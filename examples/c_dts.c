@@ -45,6 +45,16 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
         if (!packets) {
             printf("%u Hz, %u signals, %u elements, %u position updates in first AU\n",
                    info.sample_rate, info.signal_count, info.element_count, info.update_count);
+            if (metadata.profile == OOA_DTS_UHD_ACE) {
+                ooa_dts_ace_info ace = {.struct_size = sizeof(ace)};
+                if (api->dts_ace_frame_info(frame, &ace) != OOA_OK) {
+                    api->frame_release(frame);
+                    return 1;
+                }
+                printf("ACE lookahead %u samples, known coded channels 0x%x, %s\n",
+                       ace.lookahead_samples, ace.coded_known_mask,
+                       info.scene_bound ? "speaker bed" : "partial binding, coded PCM only");
+            }
             if (metadata.written_size >= offsetof(ooa_dts_info, hd_position_mask) + sizeof(metadata.hd_position_mask)
                 && metadata.hd_declarations)
                 printf("First AU has %u HD declarations, %u points, position mask 0x%x\n",
@@ -75,11 +85,12 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
 int main(int argc, char** argv) {
     ooa_dts_config cfg = {.struct_size = sizeof(cfg), .input_mode = OOA_BYTE_STREAM};
     if (argc == 3 && !strcmp(argv[2], "objects")) cfg.presentation = OOA_DTS_UHD_OBJECTS;
+    else if (argc == 3 && !strcmp(argv[2], "ace")) cfg.presentation = OOA_DTS_NATIVE_ACE_V1;
     else if (argc == 3 && !strcmp(argv[2], "bed")) cfg.presentation = OOA_DTS_COMPATIBILITY_BED;
     else if (argc == 3 && !strcmp(argv[2], "mode1")) cfg.presentation = OOA_DTS_HD_MODE1_V1;
     else if (argc == 3 && !strcmp(argv[2], "hd-objects")) cfg.presentation = OOA_DTS_HD_OBJECTS_V1;
     else if (argc != 2) {
-        fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|objects|mode1|hd-objects]\n");
+        fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|objects|ace|mode1|hd-objects]\n");
         return 2;
     }
     ooa_api_v1 api = {0};
@@ -87,6 +98,17 @@ int main(int argc, char** argv) {
         api.written_size < offsetof(ooa_api_v1, dts_frame_info) + sizeof(api.dts_frame_info)) {
         fprintf(stderr, "Requires libooa ABI 1.8\n");
         return 1;
+    }
+    if (cfg.presentation == OOA_DTS_NATIVE_ACE_V1) {
+        ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE,
+                                  .required_flags = OOA_DTS_NATIVE_ACE};
+        ooa_capability_info cap = {.struct_size = sizeof(cap)};
+        if (api.abi_minor < 23 ||
+            api.written_size < offsetof(ooa_api_v1, dts_ace_frame_info) + sizeof(api.dts_ace_frame_info) ||
+            api.query_capability(&q, &cap) != OOA_OK || !cap.supported) {
+            fprintf(stderr, "Requires libooa ABI 1.23 with native DTS-UHD ACE\n");
+            return 1;
+        }
     }
     if (cfg.presentation == OOA_DTS_HD_MODE1_V1 || cfg.presentation == OOA_DTS_HD_OBJECTS_V1) {
         const int mode1 = cfg.presentation == OOA_DTS_HD_MODE1_V1;

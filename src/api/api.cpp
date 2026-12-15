@@ -14,6 +14,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     constexpr uint32_t scene_flags = OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE;
     const bool native_core = q.required_flags == OOA_DTS_NATIVE_CORE || q.required_flags == OOA_DTS_NATIVE_XCH ||
                              q.required_flags == (OOA_DTS_NATIVE_CORE | OOA_SCENE_CLONEABLE);
+    const bool ace = (q.required_flags & ~OOA_SCENE_CLONEABLE) == OOA_DTS_NATIVE_ACE;
     if (q.required_flags &&
         !(q.feature == OOA_CAP_SCENE_RENDER && (q.required_flags & ~(scene_flags | OOA_SCENE_ADAPT_BED)) == 0) &&
         !(q.feature == OOA_CAP_SCENE_BINAURAL && (q.required_flags & ~scene_flags) == 0) &&
@@ -21,7 +22,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
           (q.required_flags == OOA_DTS_MODE1_SCENE || q.required_flags == OOA_DTS_HD_OBJECT_SCENE ||
            q.required_flags == OOA_DTS_HD_EXPANDED_SOURCES || native_core || q.required_flags == OOA_DTS_NATIVE_VQ ||
            q.required_flags == OOA_DTS_NATIVE_X96 || q.required_flags == OOA_DTS_NATIVE_HRA ||
-           q.required_flags == OOA_DTS_NATIVE_EXPRESS)) &&
+           q.required_flags == OOA_DTS_NATIVE_EXPRESS || ace)) &&
         !(q.feature == OOA_CAP_DTS_UHD_OBJECTS &&
           (q.required_flags & ~(scene_flags | OOA_DTS_SELECT_OBJECTS)) == 0) &&
         !(q.feature == OOA_CAP_TRUEHD_DECODE && q.required_flags == OOA_TRUEHD_NATIVE_RATES) &&
@@ -34,7 +35,11 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     result.library_version = OOA_VERSION_STRING;
     switch (q.feature) {
     case OOA_CAP_DTS_DECODE:
-        if (native_core) {
+        if (ace) {
+#ifdef OOA_HAVE_DTS_ACE
+            result.supported = 1;
+#endif
+        } else if (native_core) {
 #ifdef OOA_HAVE_DTS_CORE
             result.supported = 1;
 #endif
@@ -254,7 +259,8 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          dts_frame_info,
                          dts_clone,
                          renderer_clone,
-                         dts_preroll};
+                         dts_preroll,
+                         dts_ace_frame_info};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

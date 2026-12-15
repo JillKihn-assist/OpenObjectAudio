@@ -97,7 +97,18 @@ Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous
     return p;
 }
 
+AllocationStats& AllocationStats::operator+=(const AllocationStats& other) {
+    for (unsigned i = 0; i < models.size(); ++i) models[i] += other.models[i];
+    streams_with_spare_bytes += other.streams_with_spare_bytes;
+    nonzero_spare_streams += other.nonzero_spare_streams;
+    over_budget_streams += other.over_budget_streams;
+    max_spare_bits = std::max(max_spare_bits, other.max_spare_bits);
+    max_deficit_bits = std::max(max_deficit_bits, other.max_deficit_bits);
+    return *this;
+}
+
 std::span<const Plane> Decoder::decode(const Packet& p, bool sync) {
+    stats_ = {};
     const auto& fmt = p.format;
     const bool ready = !lanes_.empty();
     if (!ready) {
