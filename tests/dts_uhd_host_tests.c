@@ -560,12 +560,156 @@ static void index_widths(const char* dir, uint8_t* data) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 30
+/* The two-input vector uses a signed adaptor with a silent Z row.
+   The four- and nine-input vectors carry ACN/SN3D directly. */
+static double hoa_input(unsigned inputs, unsigned channel, unsigned sample) {
+    if (inputs == 2) return pcm(channel, sample);
+    const double magnitude = (1000 * (channel + 1) + sample) / 32768.0;
+    return ((sample >> channel) & 1u) ? -magnitude : magnitude;
+}
+
+static double hoa_output(unsigned inputs, unsigned acn, unsigned sample) {
+    static const unsigned levels[] = {32768, 23170, 23170, 16423, 16423, 32768};
+    const double level = levels[sample / tick] / 32768.0;
+    if (inputs != 2) return level * hoa_input(inputs, acn, sample);
+    const double a = pcm(0, sample), b = pcm(1, sample);
+    const double rows[] = {32846 * (a + b), 46340 * (a - b), 0, -32846 * b};
+    return level * rows[acn] / 32768.0;
+}
+
+static void hoa_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch, unsigned inputs, unsigned active,
+                      unsigned representation) {
+    enum { first_acn = 65537 + 256 * 7, samples = 2 * tick };
+    const unsigned components = !(active & (1u << 7)) ? 0 : inputs == 9 ? 9 : 4;
+    const unsigned point = (active >> 11) & 1u;
+    ooa_dts_info dts = {.struct_size = sizeof(dts)};
+    CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.profile == OOA_DTS_UHD_XLL);
+    CHECK(dts.uhd_waveform_count == inputs && dts.available_ids[0] == ((1u << 7) | (1u << 11)));
+    CHECK(dts.active_ids[0] == active && dts.uhd_default_representation == representation);
+    if (!au && representation) {
+        /* ABI 1.29 callers get the full studio array, leaving the new field untouched. */
+        ooa_dts_info prefix = {.struct_size = offsetof(ooa_dts_info, uhd_default_representation),
+                               .uhd_default_representation = UINT32_MAX};
+        CHECK(api.dts_frame_info(frame, &prefix) == OOA_OK && prefix.written_size == prefix.struct_size);
+        CHECK(prefix.required_size >= sizeof(dts) && prefix.uhd_default_representation == UINT32_MAX);
+        CHECK(prefix.uhd_waveform_count == inputs && prefix.active_ids[0] == active);
+    }
+    ooa_frame_info f = {.struct_size = sizeof(f)};
+    CHECK(api.frame_info(frame, &f) == OOA_OK && f.intent == OOA_COMPLETE_SCENE && f.scene_bound);
+    CHECK(f.epoch == stream_epoch && f.access_unit == au && f.start_sample == start + au * samples);
+    CHECK(f.sample_rate == 48000 && f.sample_count == samples && f.signal_count == inputs + components);
+    CHECK(f.element_count == (components != 0) + point && f.update_count == 2 * point);
+    unsigned seen = 0;
+    for (unsigned i = 0; i < f.element_count; ++i) {
+        ooa_element_view e = {.struct_size = sizeof(e)};
+        CHECK(api.frame_element(frame, i, &e) == OOA_OK && e.signal_ids);
+        if (e.kind == OOA_OBJECT) {
+            CHECK(e.element_id == 1 + 256 * 11 && e.signal_count == 1 && e.signal_ids[0] == first_signal);
+            seen |= 1u << 11;
+            continue;
+        }
+        CHECK(e.kind == OOA_HOA && e.element_id == 1 + 256 * 7 && e.hoa_normalization == OOA_HOA_SN3D);
+        CHECK(e.signal_count == components && e.hoa_components.count == components && !e.iamf_gains.count);
+        CHECK(e.hoa_components.data && e.hoa_components.stride >= sizeof(ooa_hoa_component));
+        for (unsigned acn = 0; acn < components; ++acn) {
+            const ooa_hoa_component* c = (const ooa_hoa_component*)
+                ((const unsigned char*)e.hoa_components.data + acn * e.hoa_components.stride);
+            const unsigned order = (unsigned)sqrt(acn);
+            CHECK(c->struct_size >= sizeof(*c) && c->struct_size <= e.hoa_components.stride);
+            CHECK(e.signal_ids[acn] == first_acn + acn && c->order == order);
+            CHECK(c->degree == (int)acn - (int)(order * (order + 1)));
+        }
+        seen |= 1u << 7;
+    }
+    CHECK(seen == active);
+    for (unsigned i = 0; i < f.update_count; ++i) {
+        ooa_update_view u = {.struct_size = sizeof(u)};
+        CHECK(api.frame_update(frame, i, &u) == OOA_OK && u.element_id == 1 + 256 * 11);
+        CHECK(u.absolute_time_known && u.begin_sample == f.start_sample + i * tick);
+        endpoint(u.first, 1, crossing, 0);
+    }
+    for (unsigned i = 0; i < f.signal_count; ++i) {
+        ooa_signal_view s = {.struct_size = sizeof(s)};
+        CHECK(api.frame_signal(frame, i, &s) == OOA_OK && s.samples && s.sample_count == samples);
+        CHECK(s.sample_stride == 1 && s.signal_id == (i < inputs ? first_signal + i : first_acn + i - inputs));
+        for (unsigned j = 0; j < samples; ++j) {
+            const unsigned index = au * samples + j;
+            /* The Q15 products fit exactly in double up to the final float conversion. */
+            const double expected = i < inputs ? hoa_input(inputs, i, index) : hoa_output(inputs, i - inputs, index);
+            CHECK(s.samples[j] == (float)expected);
+        }
+    }
+}
+
+static void hoa(const char* dir, uint8_t* data) {
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_DTS_UHD_OBJECTS,
+                                  .required_flags = OOA_DTS_UHD_HOA};
+    ooa_capability_info cap = {.struct_size = sizeof(cap)};
+    ooa_dts_config cfg = {.struct_size = sizeof(cfg), .input_mode = OOA_BYTE_STREAM, .epoch = epoch,
+        .presentation = OOA_DTS_UHD_OBJECTS, .required_flags = OOA_DTS_UHD_HOA, .start_sample = start,
+        .source_byte_offset = origin, .object_ids = {11, 7}};
+    ooa_dts_reader* reader = NULL;
+    CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader); /* Query only. */
+    if (api.abi_minor < 30) {
+        CHECK(api.query_capability(&query, &cap) == OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&query, &cap) == OOA_OK && cap.supported);
+    query.feature = OOA_CAP_DTS_DECODE;
+    CHECK(api.query_capability(&query, &cap) == OOA_UNSUPPORTED);
+    query.feature = OOA_CAP_DTS_UHD_OBJECTS;
+    query.required_flags |= OOA_DTS_SELECT_OBJECTS | OOA_SCENE_CLONEABLE;
+    CHECK(api.query_capability(&query, &cap) == OOA_OK && cap.supported);
+
+    /* Select the point sharing raw input A alone, then together with the
+       sound field. The point keeps the unscaled signal in both cases. */
+    enum { field = 1u << 7, point = 1u << 11 };
+    const struct { const char* name; unsigned inputs, selected, active, representation; } cases[] = {
+        {"hoa.dtsuhd", 4, 0, field, 4}, {"hoa-order2.dtsuhd", 9, 0, field, 4},
+        {"hoa-mixed.dtsuhd", 4, 0, field | point, 7}, {"hoa-matrix.dtsuhd", 2, 0, field, 4},
+        {"hoa-matrix.dtsuhd", 2, 1, point, 0}, {"hoa-matrix.dtsuhd", 2, 2, field | point, 0}
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const uint32_t size = load(dir, cases[i].name, data);
+        cfg.object_count = cases[i].selected;
+        cfg.required_flags = cfg.object_count ? OOA_DTS_SELECT_OBJECTS : 0;
+        CHECK(api.dts_create(&cfg, &reader) == OOA_OK && reader);
+        ooa_frame* frames[3] = {0};
+        uint32_t offset = 0, used;
+        for (unsigned au = 0; au < 3; ++au) {
+            if (au == 1) {
+                ooa_dts_reader* copy = NULL;
+                CHECK(api.dts_clone(reader, epoch + 1, &copy) == OOA_OK && copy);
+                api.dts_destroy(reader);
+                reader = copy;
+            }
+            CHECK(api.dts_push(reader, data + offset, size - offset, &used, &frames[au]) == OOA_OK && frames[au]);
+            CHECK(used && used <= size - offset);
+            offset += used;
+        }
+        ooa_frame* first = NULL;
+        CHECK(offset == size && api.dts_finish(reader, &first) == OOA_END && !first);
+        CHECK(api.dts_reset(reader, epoch + 2, start, origin) == OOA_OK);
+        CHECK(api.dts_push(reader, data, size, &used, &first) == OOA_OK && first);
+        api.dts_destroy(reader);
+        for (unsigned au = 0; au < 3; ++au) {
+            hoa_frame(frames[au], au, epoch + (au != 0), cases[i].inputs, cases[i].active, cases[i].representation);
+            api.frame_release(frames[au]);
+        }
+        hoa_frame(first, 0, epoch + 2, cases[i].inputs, cases[i].active, cases[i].representation);
+        api.frame_release(first);
+    }
+}
+#endif
+
 #if OOA_ABI_MINOR >= 29
 static void studio_frame(const ooa_frame* frame, unsigned au, unsigned ap, int by_id) {
     const unsigned id = ap == 2 ? 9 : 7;
     const unsigned channel = ap == 2;
     ooa_dts_info dts = {.struct_size = sizeof(dts)};
-    CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.written_size == sizeof(dts));
+    CHECK(api.dts_frame_info(frame, &dts) == OOA_OK);
+    CHECK(dts.written_size >= offsetof(ooa_dts_info, uhd_studios) + sizeof(dts.uhd_studios));
     CHECK(dts.uhd_presentation_count == 3 && dts.uhd_selectable_mask == 7 && dts.uhd_waveform_count == 2);
     CHECK(dts.uhd_presentation_index == (by_id ? UINT32_MAX : ap) && dts.uhd_presentation_mask == (1u << ap));
     CHECK(dts.active_ids[0] == (1u << id) && !dts.uhd_scale_mask);
@@ -633,12 +777,13 @@ static void studios(const char* dir, uint8_t* data) {
             /* The 1.28 prefix remains usable. Even space for 31 entries
                leaves the caller's entire studio array untouched. */
             const size_t prefix = offsetof(ooa_dts_info, uhd_studios);
-            for (size_t n = prefix; n < sizeof(ooa_dts_info); ++n) {
+            const size_t end = prefix + sizeof(((ooa_dts_info*)0)->uhd_studios);
+            for (size_t n = prefix; n < end; ++n) {
                 ooa_dts_info view;
                 memset(&view, 0xcc, sizeof(view));
                 view.struct_size = (uint32_t)n;
                 CHECK(api.dts_frame_info(sync, &view) == OOA_OK && view.written_size == prefix);
-                CHECK(view.required_size >= sizeof(view) && view.uhd_presentation_index == 2 && view.uhd_waveform_count == 2);
+                CHECK(view.required_size >= end && view.uhd_presentation_index == 2 && view.uhd_waveform_count == 2);
                 for (size_t i = prefix; i < sizeof(view); ++i) CHECK(((const uint8_t*)&view)[i] == 0xcc);
             }
         }
@@ -873,6 +1018,10 @@ static void presentation_frame(const ooa_frame* frame, unsigned au, uint64_t str
     CHECK(dts.uhd_presentation_count == 3 && dts.uhd_selectable_mask == 6 && dts.uhd_waveform_count == 2);
     CHECK(dts.uhd_presentation_index == ap && dts.uhd_presentation_mask == selected);
     CHECK(dts.available_ids[0] == available && dts.active_ids[0] == active);
+#if OOA_ABI_MINOR >= 30
+    /* AP1 is the default selectable programme, including an explicit ordinal 0. */
+    if (api.abi_minor >= 30) CHECK(dts.uhd_default_representation == (ap == 1 ? 6u : 0u));
+#endif
 
     ooa_frame_info info = {.struct_size = sizeof(info)};
     CHECK(api.frame_info(frame, &info) == OOA_OK && info.intent == OOA_COMPLETE_SCENE && info.scene_bound);
@@ -1085,6 +1234,9 @@ int main(int argc, char** argv) {
     CHECK(argc == 2 && ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     CHECK(supported(OOA_CAP_DTS_UHD_OBJECTS));
     static uint8_t data[capacity];
+#if OOA_ABI_MINOR >= 30
+    hoa(argv[1], data);
+#endif
 #if OOA_ABI_MINOR >= 29
     new_points(argv[1], data);
     if (api.abi_minor >= 29) studios(argv[1], data);

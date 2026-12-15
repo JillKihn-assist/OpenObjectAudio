@@ -402,6 +402,19 @@ class WrapperTests(unittest.TestCase):
                 self.library.dts_reader(presentation="uhd_objects", object_ids=[7])
             self.assertEqual(failure.exception.status_name, "unsupported")
 
+    def test_uhd_hoa_capability(self):
+        if self.library.abi < (1, 30) and not hasattr(self.library, "can_decode_dts_uhd_hoa"):
+            self.skipTest("installed Python package predates UHD Ambisonics")
+        report = self.library.capability_report()
+        available = report["features"]["dts_uhd_objects"]
+        self.assertEqual(report["dts_uhd_hoa"], available and self.library.abi >= (1, 30))
+        self.assertEqual(self.library.can_decode_dts_uhd_hoa(), report["dts_uhd_hoa"])
+        with patch.object(self.library, "abi", (1, 29)):
+            self.assertFalse(self.library.can_decode_dts_uhd_hoa())
+            if available:
+                with self.library.dts_reader(presentation="uhd_objects") as reader:
+                    self.assertIs(reader.finish(), ooa.END)
+
     def test_uhd_presentation_options(self):
         if self.library.abi < (1, 28) and not hasattr(self.library, "can_select_dts_uhd_presentation"):
             self.skipTest("installed Python package predates UHD presentation selection")
@@ -889,7 +902,13 @@ class DtsAceTests(unittest.TestCase):
 
 
 class DtsReaderTests(unittest.TestCase):
-    """Synthetic fixed heights, DTS-HD scenes and DTS-UHD point sources."""
+    """Synthetic fixed heights, DTS-HD scenes and DTS-UHD point sources and sound fields."""
+
+    # ACN destination per original waveform. The custom matrix mixes both inputs.
+    hoa_acns = {"hoa": (0, 1, 2, 3), "hoa-order2": tuple(range(9)), "hoa-matrix": (),
+                "hoa-b-horizontal": (0, 3, 1), "hoa-b": (0, 3, 1, 2),
+                "hoa-2h0v": (0, 1, 3, 4, 8), "hoa-2h1p": (0, 1, 2, 3, 4, 8),
+                "hoa-2h1v": (0, 1, 2, 3, 4, 5, 7, 8)}
 
     @classmethod
     def setUpClass(cls):
@@ -950,6 +969,9 @@ class DtsReaderTests(unittest.TestCase):
                 if cls.library.abi >= (1, 29):
                     cls.new_points = {name: (Path(directory) / f"new-points-{name}.dtsuhd").read_bytes()
                                       for name in ("defaults", "start")}
+                if cls.library.abi >= (1, 30):
+                    cls.hoa = {name: (Path(directory) / f"{name}.dtsuhd").read_bytes() for name in cls.hoa_acns}
+                    cls.hoa_mixed = (Path(directory) / "hoa-mixed.dtsuhd").read_bytes()
 
     def require(self, feature, *, minor=8):
         if not self.features[feature] or self.library.abi[1] < minor:
@@ -1618,6 +1640,129 @@ class DtsReaderTests(unittest.TestCase):
                     self.assertEqual(target.copy(), second.copy())
                     self.assertEqual(target.dts_info(), second.dts_info())
 
+    @classmethod
+    def hoa_reference(cls, name, start):
+        # TS 103 491 Tables 5-1 and 7-31. Work from the fixture's signed
+        # integer ramps and round to float32 only at the output planes.
+        acns = cls.hoa_acns[name]
+        count = 9 if len(acns) > 4 else 4
+        bases = [1000 * (i + 1) for i in range(len(acns))] if acns else [3000, 9000]
+        raw = tuple(array.array("f") for _ in bases)
+        adapted = tuple(array.array("f") for _ in range(count))
+        for t in range(start, start + 1024):
+            wave = [(base + t) * (-1 if (t >> i) & 1 else 1) for i, base in enumerate(bases)]
+            for plane, value in zip(raw, wave):
+                plane.append(value / 32768)
+            if name == "hoa-matrix":
+                a, b = wave
+                rows = [32846 * (a + b), 46340 * (a - b), 0, -32846 * b]
+            else:
+                rows = [0] * count
+                for acn, value in zip(acns, wave):
+                    rows[acn] = 32768 * value
+                if name.startswith("hoa-b"):
+                    rows[0] = 62725 * wave[0]
+            gain = (32768, 23170, 23170, 16423, 16423, 32768)[t // 512]
+            # Input sample, matrix coefficient and object gain are all Q15.
+            for plane, value in zip(adapted, rows):
+                plane.append(value * gain / (1 << 45))
+        return raw, adapted
+
+    def test_uhd_hoa_waveforms_and_acn_adaptation(self):
+        self.require("dts_uhd_objects", minor=30)
+        for name, payload in self.hoa.items():
+            with self.subTest(name=name), self.library.dts_reader(presentation="uhd_objects") as reader:
+                records = self.collect_dts(reader.decode([payload]))
+                self.assertEqual(len(records), 3)
+                for au, (_, meta, scene) in enumerate(records):
+                    raw, adapted = self.hoa_reference(name, au * 1024)
+                    self.assertEqual((meta.profile, meta.available_ids, meta.active_ids), ("uhd_xll", (7, 11), (7,)))
+                    self.assertEqual(meta.uhd_waveform_count, len(raw))
+                    self.assertEqual(meta.uhd_default_representation, 4)
+                    self.assertEqual((scene.start_sample, scene.sample_count, scene.sample_rate),
+                                     (1024 * au, 1024, 48000))
+                    element, = scene.elements
+                    self.assertEqual((element.id, element.kind, element.hoa_normalization), (1793, "hoa", "sn3d"))
+                    components = tuple(ooa.scene.HoaComponent(n, m) for n in range(math.isqrt(len(adapted)))
+                                       for m in range(-n, n + 1))
+                    self.assertEqual(element.hoa_components, components)
+                    self.assertEqual(element.signal_ids, tuple(65537 + 256 * 7 + c.acn for c in components))
+                    self.assertEqual(scene.signal_ids, tuple(range(769, 769 + len(raw))) + element.signal_ids)
+                    self.assertEqual(scene.planes[:len(raw)], raw)
+                    for signal, expected in zip(element.signal_ids, adapted):
+                        self.assertEqual(scene.plane(signal), expected)
+                    with ooa.render.create_native(self.library, scene) as rebuilt:
+                        self.assertEqual(rebuilt.copy(), scene)
+
+    def test_uhd_hoa_selection_and_predictive_clone(self):
+        self.require("dts_uhd_objects", minor=30)
+        payload = self.hoa["hoa-matrix"]
+        with self.library.dts_reader(presentation="uhd_objects", object_ids=[11]) as reader:
+            points = self.collect_dts(reader.decode([payload]))
+            self.assertEqual(len(points), 3)
+            for _, meta, scene in points:
+                self.assertEqual(meta.active_ids, (11,))
+                self.assertEqual(meta.uhd_default_representation, 0)
+                self.assertEqual(scene.signal_ids, (769, 770))
+                element, = scene.elements
+                self.assertEqual((element.kind, element.signal_ids), ("object", (769,)))
+        with self.library.dts_reader(presentation="uhd_objects", object_ids=[7, 11]) as reader:
+            records = self.collect_dts(reader.decode([payload]))
+            self.assertEqual(len(records), 3)
+            for _, meta, scene in records:
+                self.assertEqual(meta.active_ids, (7, 11))
+                self.assertEqual(meta.uhd_default_representation, 0)
+                self.assertCountEqual([e.kind for e in scene.elements], ("hoa", "object"))
+            reader.reset(epoch=9)
+            with next(reader.decode([payload])), reader.clone(0) as fork:
+                reader.close()
+                self.assertEqual(self.collect_dts(fork.decode([])), records[1:])
+
+    def test_uhd_default_representation_tracks_the_original_mix(self):
+        self.require("dts_uhd_objects", minor=30)
+        for payload, options, expected in (
+                (self.hoa_mixed, {}, 7),
+                (self.hoa_mixed, {"uhd_presentation": 0}, 7),
+                (self.hoa_mixed, {"object_ids": [7, 11]}, 0),
+                (self.presentations, {"uhd_presentation": 0}, 6),
+                (self.presentations, {"uhd_presentation": 1}, 0)):
+            with self.subTest(selection=options), self.library.dts_reader(
+                    presentation="uhd_objects", **options) as reader:
+                records = self.collect_dts(reader.decode([payload]))
+                self.assertTrue(records)
+                for _, meta, _ in records:
+                    self.assertEqual(meta.uhd_default_representation, expected)
+
+    def test_uhd_hoa_render_uses_only_adapted_planes(self):
+        self.require("dts_uhd_objects", minor=30)
+        self.require("scene_render")
+
+        def render(renderer, frames):
+            blocks = [renderer.process(frame) for frame in frames]
+            tail = renderer.drain()
+            if tail is not None:
+                blocks.append(tail)
+            renderer.reset(0)
+            return blocks
+
+        # An independent first-order AmbiX frame contains just W, Y, Z, X.
+        # It has no encoded planes and no object gain track.
+        components = tuple(ooa.scene.HoaComponent(n, m) for n, m in ((0, 0), (1, -1), (1, 0), (1, 1)))
+        field = ooa.scene.Element(1, "hoa", (1, 2, 3, 4), (), hoa_components=components, hoa_normalization="sn3d")
+        reference = [ooa.scene.SceneFrame(0, 48000, start, 1024, (None, None), field.signal_ids,
+                                          self.hoa_reference("hoa-matrix", start)[1], (field,))
+                     for start in (0, 1024, 2048)]
+        with self.library.dts_reader(presentation="uhd_objects") as reader:
+            a, b, c = reader.decode([self.hoa["hoa-matrix"]])
+        with a, b, c:
+            layouts = ["5.1.2", "binaural"] if self.features["scene_binaural"] else ["5.1.2"]
+            for layout in layouts:
+                with self.subTest(layout=layout), self.library.renderer(layout, sample_rate=48000) as renderer:
+                    expected = render(renderer, reference)
+                    self.assertTrue(any(any(plane) for block in expected for plane in block.planes))
+                    self.assertEqual(render(renderer, (a, b, c)), expected)
+                    self.assertEqual(render(renderer, (f.copy() for f in (a, b, c))), expected)
+
     def test_uhd_waveforms_follow_object_navigation_and_timed_positions(self):
         self.require("dts_uhd_objects")
         options = dict(presentation="uhd_objects", epoch=9, start_sample=-512, source_byte_offset=83)
@@ -1641,6 +1786,8 @@ class DtsReaderTests(unittest.TestCase):
                     expected_info = replace(expected_info, uhd_presentation_count=1, uhd_selectable_indices=(0,),
                                             uhd_presentation_indices=(0,), uhd_presentation_index=0,
                                             uhd_waveform_count=2)
+                if self.library.abi >= (1, 30):
+                    expected_info = replace(expected_info, uhd_default_representation=6)
                 self.assertEqual(frame.dts_info(), expected_info)
                 self.assertEqual(frame.info().source_byte_offset, 83 + n * size)
                 start = n * 1024 - 512

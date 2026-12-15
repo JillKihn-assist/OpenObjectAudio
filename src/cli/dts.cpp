@@ -48,6 +48,10 @@ bool has_uhd_presentations(const ooa_dts_info &dts) {
     return dts.written_size >= offsetof(ooa_dts_info, uhd_waveform_count) + sizeof(dts.uhd_waveform_count);
 }
 
+bool has_uhd_representation(const ooa_dts_info &dts) {
+    return dts.written_size >= offsetof(ooa_dts_info, uhd_default_representation) + sizeof(dts.uhd_default_representation);
+}
+
 void describe_uhd_choices(json::object &row, const ooa::dts::UhdConfig &entry, uint32_t selectable) {
     json::array choices;
     // A single presentation always has ordinal zero, even with a clear wire flag.
@@ -71,6 +75,8 @@ void describe_uhd_presentations(json::object &row, const ooa_dts_info &dts,
     row["uhd_presentation_mask"] = dts.uhd_presentation_mask;
     row["uhd_presentation_index"] = dts.uhd_presentation_index == UINT32_MAX
                                          ? json::value(nullptr) : json::value(dts.uhd_presentation_index);
+    if (has_uhd_representation(dts) && dts.uhd_default_representation)
+        row["uhd_default_representation"] = dts.uhd_default_representation;
     if (catalogue) describe_uhd_choices(row, *catalogue, dts.uhd_selectable_mask);
     if (dts.written_size >= offsetof(ooa_dts_info, uhd_studios) + sizeof(dts.uhd_studios)) {
         json::array studios;
@@ -130,6 +136,7 @@ void dts_tracks(const ooa_api_v1 &api, const fs::path &path, const DtsMovie &mov
                 row["waveforms"] = summary.waveforms;
                 row["presentations"] = summary.presentations;
                 row["decoder_profile"] = summary.profile;
+                row["uhd_representation"] = summary.representation;
             }
             if (has_metadata) {
                 const auto &metadata = other_tracks[summary.index];
@@ -294,8 +301,8 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
             element["speakers"] = std::move(e.at("speakers"));
             element["surround_side_pair"] = e.at("surround_side_pair");
         }
-        for (const auto *key : {"gain_smoothing", "reset_gain_history"})
-            if (const auto *field = e.if_contains(key)) element[key] = *field;
+        for (const auto *key : {"gain_smoothing", "reset_gain_history", "hoa_normalization", "hoa_components"})
+            if (auto *field = e.if_contains(key)) element[key] = std::move(*field);
         elements.push_back(std::move(element));
     }
     json::object row{{"type", "frame"},
@@ -366,12 +373,16 @@ std::span<const uint8_t> read_dts_sample(std::istream &file, const DtsTrack &tra
 void check_dts_sample(const DtsTrack &track, size_t packet, uint32_t rate, uint32_t count, uint32_t signals,
                       const ooa_dts_info &dts) {
     const auto &entry = track.entries.front();
-    // Annex B.2.2 describes the entire stream, including nonselectable presentations.
+    // Annex B.2.2 counts all XLL waveforms, including nonselectable
+    // presentations. Derived AmbiX planes belong only to the scene.
     // Before ABI 1.28 the single supported presentation exposed every waveform.
     const bool directory = has_uhd_presentations(dts);
     const auto presentations = directory ? dts.uhd_presentation_count : 1u;
     const auto waveforms = directory ? dts.uhd_waveform_count : signals;
-    if (rate != entry.sample_rate || presentations != entry.presentations || waveforms != entry.waveforms ||
+    const bool matches = has_uhd_representation(dts)
+                             ? ooa::dts::matches_uhd_representation(entry, dts.uhd_default_representation)
+                             : entry.representation == 6;
+    if (!matches || rate != entry.sample_rate || presentations != entry.presentations || waveforms != entry.waveforms ||
         count != entry.frame_ticks * (entry.sample_rate / entry.clock_rate))
         throw std::runtime_error("DTS-UHD access unit disagrees with udts at byte " +
                                  std::to_string(track.samples[packet].offset));

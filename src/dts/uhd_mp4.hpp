@@ -43,6 +43,7 @@ struct Mp4Summary : Mp4Result {
     std::vector<std::string> sample_entries;
     bool uhd{};
     unsigned profile{}, sample_rate{}, waveforms{}, presentations{}; // Signalling, including unsupported presentations.
+    unsigned representation{}; // Table B-8, as signalled for the default presentation.
 };
 
 struct Mp4File : Mp4Result {

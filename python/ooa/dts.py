@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Read DTS channel beds, experimental DTS-HD scenes, DTS-UHD point objects and ACE full mixes."""
+"""Read DTS channel beds, experimental DTS-HD scenes, DTS-UHD point objects, Ambisonics and ACE full mixes."""
 from __future__ import annotations
 
 import ctypes as C
@@ -56,7 +56,8 @@ class Info(C.Structure):
                              ("uhd_scale_mode", U32), ("uhd_scale_mask", U32), ("uhd_scale_codes", U32 * 4),
                              ("uhd_presentation_count", U32), ("uhd_selectable_mask", U32),
                              ("uhd_presentation_mask", U32), ("uhd_presentation_index", U32),
-                             ("uhd_waveform_count", U32), ("uhd_studios", UhdStudio * 32)]
+                             ("uhd_waveform_count", U32), ("uhd_studios", UhdStudio * 32),
+                             ("uhd_default_representation", U32)]
 
 
 class AceInfo(C.Structure):
@@ -125,8 +126,9 @@ class DtsInfo:
     uhd_selectable_indices: tuple[int, ...] | None = None
     uhd_presentation_indices: tuple[int, ...] | None = None  # AP and dependencies, or APs matching object IDs.
     uhd_presentation_index: int | None = None  # Raw AP index, absent for explicit object selection.
-    uhd_waveform_count: int | None = None  # Stream total, including unselected presentations.
+    uhd_waveform_count: int | None = None  # Original XLL waveforms across all APs, excluding derived HOA planes.
     uhd_studios: tuple[DtsUhdStudio, ...] = ()  # Explicit references in participating APs, in wire order.
+    uhd_default_representation: int | None = None  # Annex B type for this AU, 0 when undetermined.
 
 
 def _ids(words) -> tuple[int, ...]:
@@ -176,7 +178,7 @@ class DtsFrame(NativeFrame):
             scale_mode = UHD_SCALE_MODES.get(info.uhd_scale_mode, str(info.uhd_scale_mode))
             scale_mask = info.uhd_scale_mask
             scale_codes = tuple(c if scale_mask & (1 << i) else None for i, c in enumerate(info.uhd_scale_codes))
-        count = selectable = selected = index = waveforms = None
+        count = selectable = selected = index = waveforms = representation = None
         studios = ()
         if profile == "uhd_xll" and _has_field(info, "uhd_waveform_count"):
             count = info.uhd_presentation_count
@@ -188,12 +190,14 @@ class DtsFrame(NativeFrame):
             if _has_field(info, "uhd_studios"):
                 studios = tuple(DtsUhdStudio(i, s.radius_m, s.horizontal_angle_deg, s.aspect_ratio)
                                 for i, s in enumerate(info.uhd_studios) if s.radius_m)
+            if _has_field(info, "uhd_default_representation"):
+                representation = info.uhd_default_representation
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
                        available, active, fold, declarations, position_ids, static_fields, core_residual,
                        bool(flags & HD_XLL_MUTED), bool(flags & HD_XLL_FADE_IN), scale_mode, scale_mask, scale_codes,
                        uhd_presentation_count=count, uhd_selectable_indices=selectable,
                        uhd_presentation_indices=selected, uhd_presentation_index=index, uhd_waveform_count=waveforms,
-                       uhd_studios=studios)
+                       uhd_studios=studios, uhd_default_representation=representation)
 
     def ace_info(self) -> DtsAceInfo:
         """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
@@ -240,6 +244,8 @@ class DtsReader:
     uhd_scale="strict" rejects explicit presentation scales. With ABI 1.27,
     "table_25" and "text_19" map codes to dB relative to 25 and 19 respectively.
     Source PCM is unchanged. The scene renderer applies the selected output gain.
+    From ABI 1.30, uhd_objects also delivers type 4 sound fields as HOA
+    elements. Their ACN/SN3D planes include object gain and adaptation.
     hd_mode1_v1 requires a 7.1.4 bed with explicit fold rows. hd_objects_v1 also
     accepts a 5.1 bed or position-based folds and enables expanded sources when
     available (ABI 1.15). Both support preroll and deliver all points.

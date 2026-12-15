@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 29u
+#define OOA_ABI_MINOR 30u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -770,7 +770,10 @@ enum {
        always retain their previous presence flags and position. */
     OOA_DTS_UHD_NEW_POINT_DEFAULTS = 4194304u, /* No position fields. Unit radius, zero angles. */
     OOA_DTS_UHD_NEW_POINT_START = 8388608u,    /* Each new point carries initial position fields. */
-    OOA_FRAME_RESET_GAIN_HISTORY = 16777216u  /* ABI 1.29. Per-object smoothing reset in frame_create. */
+    OOA_FRAME_RESET_GAIN_HISTORY = 16777216u, /* ABI 1.29. Per-object smoothing reset in frame_create. */
+    /* ABI 1.30. Query OOA_CAP_DTS_UHD_OBJECTS for type 4 adaptation to
+       OOA_HOA. The reader follows the bitstream automatically. */
+    OOA_DTS_UHD_HOA = 33554432u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1493,6 +1496,11 @@ typedef struct {
        by wire index. Check written_size for the entire array. Source
        positions remain normalized to the authored sphere. */
     ooa_dts_uhd_studio uhd_studios[32];
+    /* ABI 1.30. Active content of this AU when decoding the default
+       presentation (TS 103 491 Table B-8): 4 HOA, 6 points, 7 mixed.
+       Zero for other selections, no active elements or other profiles.
+       uhd_waveform_count excludes derived ACN planes. */
+    uint32_t uhd_default_representation;
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.

@@ -140,6 +140,43 @@ class DtsMp4Tests(unittest.TestCase):
                                  [(2, [770])] * len(t.samples))
                 self.invoke("inspect", self.source, option, "2", reject=True)
 
+    def test_ambix_tracks_count_encoded_waveforms(self):
+        caps, = self.invoke("capabilities")
+        if not caps["dts_uhd_hoa"]:
+            # Older readers can decode the points but cannot validate a
+            # mixed-presentation declaration against the decoded frame.
+            self.reject(mp4(track(self.smooth, representation=7))[0])
+            return
+        cases = (("hoa-matrix", 2, 4, 4), ("hoa-order2", 9, 9, 4), ("hoa-mixed", 4, 4, 7))
+        streams, reference = [], []
+        for name, encoded, _, representation in cases:
+            path = self.work / f"{name}.dtsuhd"
+            streams.append(track(path, waveforms=encoded, representation=representation, repeat=2))
+            reference.append(self.render(path) * 2)
+        for fragmented in (False, True):
+            data, offsets = mp4(pcm_track(), *streams, fragmented=fragmented, fragment_size=3)
+            self.source.write_bytes(data)
+            directory = self.invoke("tracks", self.source)
+            for i, (name, encoded, acns, representation) in enumerate(cases, 1):
+                with self.subTest(stream=name, fragmented=fragmented):
+                    track_info = directory[i]
+                    self.assertTrue(track_info["codec_supported"])
+                    self.assertEqual((track_info["uhd_representation"], track_info["uhd_default_representation"]),
+                                     (representation, representation))
+                    self.assertEqual((track_info["waveforms"], track_info["uhd_waveform_count"]), (encoded, encoded))
+                    options = ("--stream", str(i))
+                    frames = [r for r in self.invoke("inspect", self.source, *options) if r["type"] == "frame"]
+                    self.assertEqual([r["source_byte"] for r in frames], offsets[i])
+                    self.assertEqual([len(r["signal_ids"]) for r in frames], [encoded + acns] * 6)
+                    self.assertEqual(self.render(self.source, *options), reference[i - 1])
+
+        # A scene's six planes include four derived ACNs. Declaring six
+        # XLL waveforms is invalid even though the scene has that width.
+        self.reject(mp4(replace(streams[0], waveforms=6))[0])
+        self.reject(mp4(track(self.work / "hoa-matrix.dtsuhd", representation=6))[0])
+        self.reject(mp4(track(self.work / "hoa-mixed.dtsuhd", waveforms=4, representation=4))[0])
+        self.reject(mp4(track(self.smooth, representation=4))[0])
+
     def test_point_initialization_is_specific_to_the_selected_track(self):
         caps, = self.invoke("capabilities")
         if not caps["dts_uhd_new_points"]:

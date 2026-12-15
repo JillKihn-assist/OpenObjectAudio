@@ -36,4 +36,20 @@ struct UhdConfigResult {
 // This checks speaker identities independently of coded stream order.
 [[nodiscard]] bool matches_ace_layout(const UhdConfig& config, std::span<const Speaker> layout) noexcept;
 
+// TS 103 491 Table B-8 describes the default presentation. Type 7 here
+// combines spatial representations, unlike a multipoint object in Table 7-23.
+// A mixed presentation may have only one kind active in a particular AU.
+// Zero means the default activity is unavailable, including at indexing time.
+[[nodiscard]] constexpr bool matches_uhd_representation(const UhdConfig& entry, unsigned active) noexcept {
+    switch (entry.representation) {
+    case 4: // Ambisonics
+    case 6: // 3D objects
+        return active == 0 || active == entry.representation;
+    case 7:
+        return active == 0 || active == 4 || active == 6 || active == 7;
+    default:
+        return false;
+    }
+}
+
 } // namespace ooa::dts

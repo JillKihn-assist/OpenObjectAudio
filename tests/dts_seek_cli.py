@@ -23,6 +23,7 @@ class DtsSeekTests(unittest.TestCase):
         cls.new_points = caps["dts_uhd_new_points"]
         cls.scale = caps["dts_uhd_presentation_scale"]
         cls.presentations = caps["dts_uhd_presentation_selection"]
+        cls.hoa = caps["dts_uhd_hoa"]
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -206,6 +207,26 @@ class DtsSeekTests(unittest.TestCase):
                     self.assertEqual(requests[0]["checkpoint_frame"], first_checkpoint)
                     self.assertEqual(wav_payload(self.wav),
                                      b"".join(clip(expected, a, a + n, channels) for a, n in cuts))
+
+    def test_ambix_gain_and_shared_waveform_across_edits(self):
+        if not self.hoa:
+            self.skipTest("requires DTS-UHD AmbiX")
+        raw = self.work / "repeated.dtsuhd"
+        raw.write_bytes((self.work / "hoa-matrix.dtsuhd").read_bytes() * 2)
+        # Restore adapter coefficients, inherited gain and the independent
+        # point on waveform 0. The default presentation remains HOA only.
+        edited = track(raw, representation=4, edits=((384, 1152), (2560, 2048), (5376, 768)))
+        cuts = [(2688, 448), (127, 2), (1151, 2), (1663, 513), (3199, 2), (0, 3968), (2688, 448)]
+        self.compare_edited_to_raw(raw, edited, cuts, 4096, object_ids=(7, 11), fragment_size=3)
+
+        # A pure soundfield followed by a field plus one point must be
+        # declared as mixed. Verify even the AUs outside a requested cut.
+        raw.write_bytes((self.work / "hoa.dtsuhd").read_bytes() + (self.work / "hoa-mixed.dtsuhd").read_bytes())
+        self.movie.write_bytes(mp4(track(raw, waveforms=4, representation=7), fragmented=True, fragment_size=3)[0])
+        self.compare(self.movie, [(3071, 2), (0, 1)], presentation=0)
+        self.movie.write_bytes(mp4(track(raw, waveforms=4, representation=4), fragmented=True, fragment_size=3)[0])
+        self.ranges.write_text("0 1\n", encoding="ascii")
+        self.reject("render", self.movie, "--target", "5.1.2", "--ranges", self.ranges, "-o", self.wav, "--overwrite")
 
     def test_new_points_across_birth_inactivity_and_sync(self):
         self.ranges.write_text("0 1\n", encoding="ascii")

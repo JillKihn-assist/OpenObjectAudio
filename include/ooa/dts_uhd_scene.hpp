@@ -17,7 +17,7 @@ struct DtsUhdSceneResult {
     std::string_view error{};
     std::shared_ptr<const SceneFrame> frame{};
     DtsUhdSceneStage stage{DtsUhdSceneStage::binding}; // Failing step on error.
-    DtsUhdObjectFrame metadata{}; // Includes inactive sources and groups in the decoded presentations.
+    DtsUhdObjectFrame metadata{}; // Includes inactive sources, sound fields and groups in the decoded presentations.
     std::uint32_t selectable_mask{}, presentation_mask{}; // Wire-index bits.
     std::optional<unsigned> presentation_index{}; // Empty for explicit object IDs.
     unsigned waveform_count{}; // All XLL waveforms before programme selection.
@@ -35,7 +35,10 @@ struct DtsUhdSceneResult {
 //
 // ElementId = 1 + 256 * object ID + source index.
 // SignalId  = 1 + 256 * logical audio chunk index + XLL channel index.
-// Planes carry decoded PCM. Active sources apply linear gain once through
+// Type 4 uses source index zero for the element. Its SN3D planes
+// (65537 + 256 * object ID + ACN) contain the adapted and gain-adjusted
+// harmonics. The original XLL planes remain available for other objects.
+// Point sources apply linear gain once through
 // their PhysicalRamp. Inactive objects contribute no scene elements.
 // Within an active type 7 object, temporarily inactive source indices
 // retain their ElementId with zero target gain for the smoothing filter.

@@ -44,6 +44,21 @@ struct DtsUhdSource {
     unsigned registration_offset{}; // Clock ticks before an index first joins within this AU.
 };
 
+// Type 4. A sparse column map from the original XLL waveforms to
+// (order + 1)^2 ACN/SN3D components. An omitted coefficient is zero.
+struct DtsUhdHoa {
+    struct Term {
+        unsigned input{}, acn{};
+        double coefficient{};
+    };
+    unsigned object_id{}, audio_chunk_index{}, first_waveform{}, waveform_count{};
+    unsigned adapter{}, order{};
+    std::vector<Term> terms;
+    std::vector<double> gains; // One linear gain per 512 clock ticks.
+    bool active{};
+    unsigned presentation_index{};
+};
+
 struct DtsUhdGroup {
     unsigned id{};
     bool fixed{}, default_active{}, active{};
@@ -72,6 +87,7 @@ struct DtsUhdObjectFrame {
     std::optional<DtsUhdScaleCodes> presentation_scale{};
     DtsUhdIndexWidth index_width{}; // Selected or uniquely resolved in this sync interval.
     std::vector<DtsUhdStudio> studios{};
+    std::vector<DtsUhdHoa> hoa{};
     explicit operator bool() const noexcept { return error.empty() && duration_ticks != 0; }
 };
 

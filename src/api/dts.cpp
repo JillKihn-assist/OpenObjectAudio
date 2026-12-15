@@ -261,7 +261,19 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
             for (unsigned id = 0; id < scene.catalogue_ids.size(); ++id)
                 if (scene.catalogue_ids[id]) record(id, false);
         }
-        for (const auto& source : scene.metadata.sources) record(source.object_id, source.active);
+        bool points = false, fields = false;
+        for (const auto& source : scene.metadata.sources) {
+            record(source.object_id, source.active);
+            points |= source.active;
+        }
+        for (const auto& field : scene.metadata.hoa) {
+            record(field.object_id, field.active);
+            fields |= field.active;
+        }
+        // Annex B describes the first selectable presentation. A single
+        // implicit AP can also have a clear selectable bit.
+        if (scene.presentation_index && !(scene.selectable_mask & ((1u << *scene.presentation_index) - 1)))
+            metadata.uhd_default_representation = fields ? (points ? 7u : 4u) : (points ? 6u : 0u);
         for (const auto& group : scene.metadata.groups) record(group.id, group.active);
         return deliver(r, std::move(scene.frame), metadata, OOA_COMPLETE_SCENE, out);
     }

@@ -7,6 +7,7 @@
 #include "fixtures/dts_uhd_object_stream.hpp"
 #include "fixtures/dts_uhd_multipoint.hpp"
 #include "fixtures/dts_uhd_groups.hpp"
+#include "fixtures/dts_uhd_hoa.hpp"
 #include "fixtures/dts_uhd_late.hpp"
 #include "fixtures/dts_uhd_metadata_parts.hpp"
 #include "fixtures/dts_uhd_new_points.hpp"
@@ -152,6 +153,15 @@ int main(int argc, char** argv) {
     write("movement.dtsuhd", movement({0, 0}), 1);
     write("smooth.dtsuhd", movement({22, 31}), 1);
     write("groups.dtsuhd", dts_uhd_fixture::groups(), 1);
+    write("hoa.dtsuhd", dts_uhd_fixture::hoa(0, 4), 1);
+    write("hoa-mixed.dtsuhd", dts_uhd_fixture::hoa(0, 4, true), 1);
+    write("hoa-order2.dtsuhd", dts_uhd_fixture::hoa(0, 9), 1);
+    write("hoa-b-horizontal.dtsuhd", dts_uhd_fixture::hoa(1, 3), 1);
+    write("hoa-b.dtsuhd", dts_uhd_fixture::hoa(2, 4), 1);
+    write("hoa-matrix.dtsuhd", dts_uhd_fixture::hoa(3, 2), 1);
+    write("hoa-2h0v.dtsuhd", dts_uhd_fixture::hoa(4, 5), 1);
+    write("hoa-2h1p.dtsuhd", dts_uhd_fixture::hoa(5, 6), 1);
+    write("hoa-2h1v.dtsuhd", dts_uhd_fixture::hoa(6, 8), 1);
     write("shared.dtsuhd", dts_uhd_fixture::shared(), 1);
     write("scales.dtsuhd", scale_sweep(), 1);
     write("presentations.dtsuhd", dts_uhd_fixture::presentations(), 1);

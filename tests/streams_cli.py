@@ -415,6 +415,30 @@ class StreamFiles(unittest.TestCase):
             self.invoke(codec, raw, options=opts, reject=True)
         self.invoke('dts-uhd', raw, options=(opt, '1'), reject=True)
 
+    def test_uhd_hoa(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        def read(name):
+            return self.invoke('dts-uhd-objects', (self.src.parent / name).read_bytes())
+
+        rows = read('hoa-matrix.dtsuhd')
+        self.assertEqual([r['hoa'][0]['gains'] for r in rows],
+                         [[1, 23170 / 32768], [23170 / 32768, 16423 / 32768], [16423 / 32768, 1]])
+        for row in rows:
+            field, = row['hoa']
+            self.assertEqual((field['object_id'], field['element_id'], field['adapter'], field['order']),
+                             (7, 1793, 3, 1))
+            self.assertEqual(field['acn_signals'], [s['signal_id'] for s in row['signals'][2:]])
+            self.assertEqual([(x['input'], x['acn'], x['coefficient'] * 32768) for x in field['matrix']],
+                             [(0, 0, 32846), (0, 1, 46340), (1, 0, 32846), (1, 1, -46340), (1, 3, -32846)])
+            self.assertEqual(row['signals'][4]['peak'], 0)
+            self.assertGreater(row['signals'][5]['peak'], 0)
+        for row in read('hoa-mixed.dtsuhd'):
+            point, = row['objects']
+            field, = row['hoa']
+            self.assertEqual((point['object_id'], point['signal_id']), (11, 769))
+            self.assertEqual((field['chunk'], field['first_waveform'], field['waveforms']), (3, 0, 4))
+            self.assertEqual(field['acn_signals'], [67329, 67330, 67331, 67332])
+
     def test_uhd_reference_studio(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)
         raw = (self.src.parent / 'late.dtsuhd').read_bytes()

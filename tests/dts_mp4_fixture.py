@@ -23,7 +23,8 @@ class Track:
     waveforms: int = 2
 
 
-def track(path, *, repeat=1, clock=None, edits=(), edit_version=0, presentations=1):
+def track(path, *, repeat=1, clock=None, edits=(), edit_version=0, presentations=1,
+          waveforms=2, representation=6):
     """Edits are (media start ticks, movie duration ticks) at unit speed."""
     raw = Path(path).read_bytes()
     # These synthetic ramps have no embedded syncwords. Both FTOCs and
@@ -37,16 +38,15 @@ def track(path, *, repeat=1, clock=None, edits=(), edit_version=0, presentations
     units = (raw[6] >> 5) + 1
     shift = raw[6] & 3
     duration_code = (1, 2, 4, 8).index(units)
-    # TS 103 491 Tables B-2..B-8 and F.3.3. Two 16-bit waveforms,
-    # twice their raw PCM size for the transport budget, all presentations,
-    # 3D objects, no speaker mask, stream 0, no expansion or ID tags.
-    payload_code = 1 + duration_code + shift
-    flags = (base == 48000) << 7 | shift << 5 | 6 << 2
+    # TS 103 491 Tables B-2..B-8. Round twice the 16-bit PCM size up
+    # to the next transport budget. Count only encoded waveforms.
+    payload_code = (waveforms - 1).bit_length() + duration_code + shift
+    flags = (base == 48000) << 7 | shift << 5 | representation << 2
     udts = pack(">BBIB", 4 | duration_code, payload_code << 5 | (presentations - 1), 0, flags)
     # Last StreamIndex bit, ExpansionBoxPresent, one IDTagPresent per AP.
     udts += bytes((2 + presentations + 7) // 8)
     return Track(samples * repeat, units * 512 * clock // base, base << shift,
-                 udts, clock, tuple(edits), edit_version)
+                 udts, clock, tuple(edits), edit_version, waveforms=waveforms)
 
 
 def pcm_track():

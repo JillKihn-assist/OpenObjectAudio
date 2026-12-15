@@ -70,6 +70,43 @@ def source_pair(i, gain=GAIN):
     return second, first
 
 
+# ACNs carried in XLL order. The custom two-channel matrix supplies W,Y,X.
+HOA_INPUTS = {"hoa": (0, 1, 2, 3), "hoa-order2": tuple(range(9)),
+              "hoa-b-horizontal": (0, 3, 1), "hoa-b": (0, 3, 1, 2),
+              "hoa-matrix": (0, 1), "hoa-2h0v": (0, 1, 3, 4, 8),
+              "hoa-2h1p": (0, 1, 2, 3, 4, 8), "hoa-2h1v": (0, 1, 2, 3, 4, 5, 7, 8)}
+
+
+def ambix_sample(name, i):
+    gain = (1, GAIN, GAIN, 16423 / 32768, 16423 / 32768, 1)[i // 512]
+    if name == "hoa-matrix":
+        b, a = source_pair(i, gain=1)
+        return [gain * v / 32768 for v in (32846 * (a + b), 46340 * (a - b), 0, -32846 * b)]
+    acns = HOA_INPUTS[name]
+    out = [0.0] * (4 if len(acns) <= 4 else 9)
+    for channel, acn in enumerate(acns):
+        sign = -1 if (i >> channel) & 1 else 1
+        out[acn] = sign * (1000 * (channel + 1) + i) / 32768 * gain
+    if name.startswith("hoa-b"):
+        out[0] *= 62725 / 32768  # TS 103 491 Table 5-1, SQRT2Q1DOT15.
+    return out
+
+
+def hoa_surround_matrix(count):
+    # Python EAR reference (fixtures/ear_hoa_reference.hpp), restricted
+    # to the transmitted order. Restore unit power in the N3D basis.
+    front = (0.233721511377, 0.289821220849, 0, 0.2867113923, 0.370178519878, 0, 0.121830360684, 0, -0.0377936578434)
+    centre = (0.154238059325, 0, 0, 0.247855517427, 0, 0, 0.159461696609, 0, 0.254263279619)
+    rear = (0.43604470155, 0.42090204809, 0, -0.401699632998, -0.0989484163348, 0, 0.0855436787074, 0, -0.0757183126692)
+
+    def mirror(row):
+        return tuple(-v if k in (1, 4, 5) else v for k, v in enumerate(row))
+
+    rows = (front, mirror(front), centre, (0,) * count, rear, mirror(rear))
+    power = sum(v * v / (2 * math.isqrt(k) + 1) for row in rows for k, v in enumerate(row[:count]))
+    return [[v / math.sqrt(power) for v in row[:count]] for row in rows]
+
+
 def scale_table(mask, reference):
     """Authoring order converted to 2, 5, 7 and 11 full-range channels."""
     codes = [code if mask & (1 << i) else None for i, code in enumerate((31, 25, 0, 19))]
@@ -873,6 +910,83 @@ class DtsCliTests(unittest.TestCase):
             self.assertFalse(refused.stdout)
             diagnostic = json.loads(refused.stderr.splitlines()[0])
             self.assertEqual((diagnostic["status"], diagnostic["au"], diagnostic["byte"]), (-4, 0, 0))
+
+    def test_hoa_signal_identities_and_speaker_mix(self):
+        supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 30
+        self.assertIs(self.caps["dts_uhd_hoa"], supported)
+        if not supported:
+            self.assertFalse(self.invoke("inspect", self.work / "hoa.dtsuhd", code=1).stdout)
+            return
+        for name, acns in HOA_INPUTS.items():
+            with self.subTest(adapter=name):
+                path = self.work / f"{name}.dtsuhd"
+                inspected = rows(self.invoke("inspect", path).stdout)
+                frames = [f for f in inspected if f["type"] == "frame"]
+                self.assertEqual([f["start_sample"] for f in frames], [0, 1024, 2048])
+                count = 4 if len(acns) <= 4 else 9
+                raw = [769 + c for c in range(len(acns))]
+                adapted = [65537 + 256 * 7 + k for k in range(count)]
+                components = []
+                for k, signal in enumerate(adapted):
+                    n = math.isqrt(k)
+                    components.append({"signal_id": signal, "acn": k, "order": n, "degree": k - n * (n + 1)})
+                for frame in frames:
+                    self.assertEqual(frame["uhd_default_representation"], 4)
+                    self.assertEqual(frame["uhd_waveform_count"], len(raw))
+                    self.assertEqual(frame["signal_ids"], raw + adapted)
+                    self.assertEqual((frame["dts_available_ids"], frame["dts_active_ids"]), ([7, 11], [7]))
+                    element, = frame["elements"]
+                    self.assertEqual((element["kind"], element["id"], element["signals"]), (6, 1793, adapted))
+                    self.assertEqual(element["hoa_normalization"], "sn3d")
+                    self.assertEqual(element["hoa_components"], components)
+                    self.assertFalse(frame["updates"])
+                if not self.features["scene_render"]:
+                    continue
+                rendered, _, pcm = self.render(path, "5.1")
+                self.assertEqual([r["elements"] for r in rendered if r["type"] == "frame"],
+                                 [r["elements"] for r in frames])
+                self.assertEqual([len(p) for p in pcm], [3072] * 6)
+                reference = [ambix_sample(name, i) for i in range(3072)]
+                for plane, weights in zip(pcm, hoa_surround_matrix(count)):
+                    expected = (sum(v * w for v, w in zip(s, weights)) for s in reference)
+                    self.assertLess(max(abs(a - e) for a, e in zip(plane, expected)), 2e-7)
+                if not (self.features["oamd_render"] or self.features["truehd_render"]):
+                    continue
+                # Horizontal playback cannot resolve ACNs 2, 5 and 7.
+                # Also check the Python EAR 5.1.4 top-front-left projection.
+                height = ((0.149546415, 0.143526594, 0.2939597347, 0.1461870486) if count == 4 else
+                          (0.1349075616, 0.129477011, 0.2651844981, 0.131877038, 0.1218772086,
+                           0.194913649, 0.1548803518, 0.1894873223, 0.02099237918))
+                _, _, wide = self.render(path, "5.1.4")
+                expected = (sum(v * w for v, w in zip(s, height)) for s in reference)
+                self.assertLess(max(abs(a - e) for a, e in zip(wide[6], expected)), 2e-7)
+
+    def test_hoa_and_point_share_the_original_waveform(self):
+        if not self.caps["dts_uhd_hoa"]:
+            self.skipTest("requires DTS-UHD AmbiX")
+        path = self.work / "hoa-mixed.dtsuhd"
+        frames = [r for r in rows(self.invoke("inspect", path).stdout) if r["type"] == "frame"]
+        for frame in frames:
+            self.assertEqual((frame["uhd_default_representation"], frame["dts_active_ids"]), (7, [7, 11]))
+            elements = {e["id"]: e for e in frame["elements"]}
+            self.assertEqual(elements[2817]["signals"], [769])
+            self.assertNotIn("hoa_components", elements[2817])
+            self.assertNotIn("hoa_normalization", elements[2817])
+        if not self.features["scene_render"]:
+            return
+        _, _, mix = self.render(path, "5.1")
+        _, _, field = self.render(path, "5.1", "--dts-object", "7")
+        report, _, point = self.render(path, "5.1", "--dts-object", "11")
+        for frame in (r for r in report if r["type"] == "frame"):
+            self.assertNotIn("uhd_default_representation", frame)
+            self.assertEqual(frame["signal_ids"], [769, 770, 771, 772])
+        # The shared FL sample keeps its original level through all six
+        # gain steps of the soundfield, including the second predictive AU.
+        for i in range(3072):
+            wave = (1000 + i) * (-1 if i & 1 else 1) / 32768
+            self.assertAlmostEqual(point[0][i], wave, delta=1e-7)
+            self.assertAlmostEqual(mix[0][i], field[0][i] + wave, delta=1e-7)
+        self.assertEqual(mix[1:], field[1:])
 
     def test_new_point_option_scope_and_strict_default(self):
         option = "--dts-new-points"

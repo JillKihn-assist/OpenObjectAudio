@@ -99,6 +99,12 @@ void layouts() {
         if (type <= 3) body[5] = 6;
         const auto result = parse_uhd_config("dtsy", entry(body));
         CHECK(result && result.config.representation == type && result.config.frame_ticks == 512);
+        // The default mix can change activity without changing its sample entry.
+        // A type 7 declaration still permits a point-only or field-only AU.
+        CHECK(matches_uhd_representation(result.config, 0) == (type == 4 || type == 6 || type == 7));
+        CHECK(matches_uhd_representation(result.config, 4) == (type == 4 || type == 7));
+        CHECK(matches_uhd_representation(result.config, 6) == (type == 6 || type == 7));
+        CHECK(matches_uhd_representation(result.config, 7) == (type == 7));
         if (type <= 3) invalid(entry(body, 1), 16);
         body[5] = type == 3 ? 3 : (type < 3 ? 0 : 6);
         invalid(entry(body), 38);

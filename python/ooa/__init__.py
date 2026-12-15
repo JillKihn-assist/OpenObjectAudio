@@ -75,6 +75,7 @@ DTS_SELECT_UHD_PRESENTATION = 2097152
 DTS_UHD_NEW_POINT_DEFAULTS = 4194304
 DTS_UHD_NEW_POINT_START = 8388608
 DTS_UHD_NEW_POINTS = {"object_defaults": DTS_UHD_NEW_POINT_DEFAULTS, "point_start": DTS_UHD_NEW_POINT_START}
+DTS_UHD_HOA = 33554432
 BASE_AUDIO = 1
 INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
@@ -485,6 +486,11 @@ class Library:
         return self.abi >= (1, 28) and bool(self._capability(
             FEATURES.index("dts_uhd_objects"), required_flags=DTS_SELECT_UHD_PRESENTATION).supported)
 
+    def can_decode_dts_uhd_hoa(self) -> bool:
+        """Whether uhd_objects can deliver type 4 Ambisonic elements in ACN/SN3D form."""
+        return self.abi >= (1, 30) and bool(self._capability(
+            FEATURES.index("dts_uhd_objects"), required_flags=DTS_UHD_HOA).supported)
+
     def _dts_uhd_modes(self, minor: int, choices: dict[str, int], mode: str | None) -> bool:
         if mode is not None and mode not in choices:
             raise ValueError(f"mode must be {' or '.join(choices)}")
@@ -577,6 +583,7 @@ class Library:
                 "dts_uhd_source_index": self.can_select_dts_uhd_source_index(),
                 "dts_uhd_new_points": self.can_select_dts_uhd_new_points(),
                 "dts_uhd_presentation_scale": self.can_select_dts_uhd_presentation_scale(),
+                "dts_uhd_hoa": self.can_decode_dts_uhd_hoa(),
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
                 "native_render_profile": native, "native_render_profiles": native_profiles,
@@ -622,7 +629,8 @@ class Library:
         native Core (1.17+), native Express (1.21), experimental UHD ACE (1.23),
         Express programme selection (1.24), standalone XLL (1.25), UHD type 7
         source index widths (1.26), UHD presentation scale mappings (1.27),
-        selectable UHD audio presentations (1.28) and type 7 point initialization (1.29).
+        selectable UHD audio presentations (1.28), type 7 point initialization (1.29)
+        and type 4 Ambisonic scenes (1.30).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,

@@ -5,6 +5,7 @@
 #include "uhd_fields.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <iterator>
@@ -32,6 +33,34 @@ std::vector<OutputGain> presentation_gains(const DtsUhdScaleCodes& codes, DtsUhd
         gains[codes.size() - 1 - i].gain = gain;
     }
     return gains;
+}
+// The HOA decoder normalizes over the entire basis. Even an empty
+// matrix row is part of that basis, as defined by §7.8.11.18.
+SceneElement adapt_hoa(const DtsUhdHoa& field, std::span<const std::span<const float>> waveforms,
+                       unsigned period, std::vector<SignalPlane>& planes) {
+    HoaScene scene;
+    const unsigned rows = (field.order + 1) * (field.order + 1);
+    scene.components.reserve(rows);
+    std::vector<double> sum(waveforms.front().size());
+    for (unsigned acn = 0; acn < rows; ++acn) {
+        const SignalId id{65537u + 256u * field.object_id + acn};
+        scene.components.push_back(hoa_acn_component(id, acn));
+        std::fill(sum.begin(), sum.end(), 0.0);
+        for (auto& term : field.terms) {
+            if (term.acn != acn) continue;
+            const auto samples = waveforms[term.input];
+            for (std::size_t i = 0; i < samples.size(); ++i)
+                sum[i] += term.coefficient * samples[i];
+        }
+        auto& pcm = planes.emplace_back(SignalPlane{id, {}}).samples;
+        pcm.resize(sum.size());
+        std::size_t i = 0;
+        for (double gain : field.gains) {
+            const auto end = i + period;
+            for (; i < end; ++i) pcm[i] = static_cast<float>(sum[i] * gain);
+        }
+    }
+    return {ElementId{1u + 256u * field.object_id}, std::move(scene)};
 }
 } // namespace
 
@@ -140,6 +169,10 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
             ids.set(source.object_id);
             source.presentation_index = i;
         }
+        for (auto& field : part.hoa) {
+            ids.set(field.object_id);
+            field.presentation_index = i;
+        }
         for (auto& group : part.groups) {
             ids.set(group.id);
             group.presentation_index = i;
@@ -162,6 +195,7 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
             objects.studios.insert(objects.studios.end(), part.studios.begin(), part.studios.end());
             if (objects.index_width != part.index_width) objects.index_width = DtsUhdIndexWidth::automatic;
             std::move(part.sources.begin(), part.sources.end(), std::back_inserter(objects.sources));
+            std::move(part.hoa.begin(), part.hoa.end(), std::back_inserter(objects.hoa));
             std::move(part.groups.begin(), part.groups.end(), std::back_inserter(objects.groups));
         }
     }
@@ -182,7 +216,8 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         (frame.sample_rate != frame.clock_rate && frame.sample_rate != 2ull * frame.clock_rate))
         return {"unsupported_dts_uhd_object_clock", {}, DtsUhdSceneStage::timeline};
     const auto samples_per_tick = frame.sample_rate / frame.clock_rate;
-    if (start_sample > std::numeric_limits<std::int64_t>::max() - frame.samples)
+    if (std::uint64_t{frame.frame_duration} * samples_per_tick != frame.samples ||
+        start_sample > std::numeric_limits<std::int64_t>::max() - frame.samples)
         return {"invalid_dts_uhd_scene_interval", {}, DtsUhdSceneStage::timeline};
     if (frame.interactive_limits) return {"unsupported_dts_uhd_interactive_limits", {}, DtsUhdSceneStage::metadata};
     DtsUhdSceneResult result;
@@ -203,36 +238,37 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     SceneFrameData data;
     data.info = {epoch, audio.sample_rate, start_sample, audio.frames, {}};
     result.waveform_count = static_cast<unsigned>(audio.signals.size());
-    data.planes.reserve(audio.signals.size());
     struct Waveform {
         SignalId signal;
+        std::span<const float> pcm;
         bool referenced{};
     };
     std::map<std::pair<unsigned, unsigned>, Waveform> signals;
     for (const auto& signal : audio.signals) {
         const SignalId id{1u + 256u * signal.chunk_index + signal.channel_index};
-        signals[{signal.chunk_index, signal.channel_index}] = {id};
+        signals[{signal.chunk_index, signal.channel_index}] = {id, signal.pcm};
     }
 
-    data.elements.reserve(objects.sources.size());
+    data.elements.reserve(objects.sources.size() + objects.hoa.size());
     ObjectSmoothing smoothing;
     GainHistoryResets resets;
     auto unbound = signals.size();
+    // A point and a sound field may both reference the same raw XLL
+    // waveform. Count it only once, even when one object is inactive.
+    const auto bind = [&](unsigned chunk, unsigned index) -> const Waveform* {
+        const auto it = signals.find({chunk, index});
+        if (it == signals.end()) return nullptr;
+        if (!std::exchange(it->second.referenced, true)) --unbound;
+        return &it->second;
+    };
     for (const auto& source : objects.sources) {
-        auto signal = signals.find({source.audio_chunk_index, source.waveform_index});
-        if (signal == signals.end()) return {"missing_dts_uhd_object_waveform"};
-        // TS 103 491 §7.8.7 and TS 103 584 §6.5.1: count each waveform
-        // once and mix each active object's gain and trajectory separately.
-        auto& waveform = signal->second;
-        if (!waveform.referenced) {
-            waveform.referenced = true;
-            --unbound;
-        }
+        const auto* waveform = bind(source.audio_chunk_index, source.waveform_index);
+        if (!waveform) return {"missing_dts_uhd_object_waveform"};
         if (!source.active) continue;
         if (!source.smoothing_code) return {"unsupported_dts_uhd_object_smoothing"};
 
         MonoObject object;
-        object.signal = waveform.signal;
+        object.signal = waveform->signal;
         for (const auto& point : source.points) {
             // TS 103 584 §§5.2.1, 5.2.4: azimuth increases to the right.
             // The target changes at the tick. Smoothing applies after
@@ -255,17 +291,31 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         }
         data.elements.push_back({element, std::move(object)});
     }
+    std::vector<SignalPlane> harmonics;
+    for (const auto& field : objects.hoa) {
+        std::array<std::span<const float>, 32> inputs;
+        for (unsigned ch = 0; ch < field.waveform_count; ++ch) {
+            const auto* waveform = bind(field.audio_chunk_index, field.first_waveform + ch);
+            if (!waveform) return {"missing_dts_uhd_object_waveform"};
+            inputs[ch] = waveform->pcm;
+        }
+        if (field.active)
+            data.elements.push_back(adapt_hoa(field, std::span(inputs).first(field.waveform_count),
+                                              512 * samples_per_tick, harmonics));
+    }
     // Other presentations may own the remaining waveforms in this XLL
     // frame. Keep the selected planes in stream order with their wire IDs.
     const auto all = UINT32_MAX >> (32 - frame.presentations.size());
     if (unbound && (result.presentation_mask == all || frame.presentations.size() == 1) &&
         std::ranges::none_of(readers_, [](const auto& reader) { return reader.skipped_.any(); }))
         return {"unbound_dts_uhd_waveform"};
+    data.planes.reserve(audio.signals.size() + harmonics.size());
     for (auto& signal : audio.signals) {
         const auto& wave = signals.at({signal.chunk_index, signal.channel_index});
         if (wave.referenced || selected_.any()) data.planes.push_back({wave.signal, std::move(signal.pcm)});
     }
 
+    std::move(harmonics.begin(), harmonics.end(), std::back_inserter(data.planes));
     auto scene = SceneFrame::create(data, std::move(smoothing), std::move(levels), std::move(resets));
     if (!scene) return {"invalid_dts_uhd_scene"};
     epoch_ = epoch;

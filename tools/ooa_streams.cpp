@@ -417,6 +417,49 @@ void print_uhd_presentation(const DtsUhdObjectFrame& metadata, bool multiple) {
     std::cout << ']';
 }
 
+// Expose the wire-to-ACN map separately from point source trajectories.
+// Raw signals retain their XLL IDs, even when a point shares a waveform.
+void print_uhd_hoa(const DtsUhdObjectFrame& metadata, const SceneFrame& scene, std::size_t element_index) {
+    if (metadata.hoa.empty()) return;
+    std::cout << R"(,"hoa":[)";
+    bool first = true;
+    for (const auto& field : metadata.hoa) {
+        if (!first) std::cout << ',';
+        first = false;
+        std::cout << R"({"object_id":)" << field.object_id
+                  << R"(,"presentation_index":)" << field.presentation_index
+                  << R"(,"active":)" << field.active << R"(,"adapter":)" << field.adapter
+                  << R"(,"order":)" << field.order << R"(,"chunk":)" << field.audio_chunk_index
+                  << R"(,"first_waveform":)" << field.first_waveform
+                  << R"(,"waveforms":)" << field.waveform_count << R"(,"gains":[)";
+        for (std::size_t i = 0; i < field.gains.size(); ++i) {
+            if (i) std::cout << ',';
+            std::cout << field.gains[i];
+        }
+        std::cout << R"(],"matrix":[)";
+        for (std::size_t i = 0; i < field.terms.size(); ++i) {
+            if (i) std::cout << ',';
+            const auto& term = field.terms[i];
+            std::cout << R"({"input":)" << term.input << R"(,"acn":)" << term.acn
+                      << R"(,"coefficient":)" << term.coefficient << '}';
+        }
+        std::cout << ']';
+        if (field.active) {
+            const auto& element = scene.data().elements.at(element_index++);
+            const auto& components = std::get<HoaScene>(element.content).components;
+            std::cout << R"(,"element_id":)" << static_cast<std::uint64_t>(element.id)
+                      << R"(,"acn_signals":[)";
+            for (std::size_t i = 0; i < components.size(); ++i) {
+                if (i) std::cout << ',';
+                std::cout << static_cast<std::uint64_t>(components[i].signal);
+            }
+            std::cout << ']';
+        }
+        std::cout << '}';
+    }
+    std::cout << ']';
+}
+
 void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<unsigned> presentation,
                          DtsUhdNewPoints new_points) {
     DtsUhdDirectoryProbe probe;
@@ -490,7 +533,9 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<uns
             }
             std::cout << "]}";
         }
-        std::cout << "]}\n";
+        std::cout << ']';
+        print_uhd_hoa(metadata, *scene.frame, element_index);
+        std::cout << "}\n";
         sample += frame.samples;
         input.advance(parsed.consumed_bytes);
     }

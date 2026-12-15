@@ -9,6 +9,7 @@
 #include <bit>
 #include <bitset>
 #include <cmath>
+#include <map>
 #include <ranges>
 #include <utility>
 
@@ -53,9 +54,95 @@ struct Fields {
 
 // §5.2.2.1: the three dB grids meet at -30 and -15 dB. Code 54 denotes
 // the equal-power coefficient, quantized from 1/sqrt(2), in Q15.
-double gain_for(unsigned code) {
-    if (code > 60) throw "invalid_dts_uhd_object_gain"sv;
+double gain_for(unsigned code, std::string_view error = "invalid_dts_uhd_object_gain"sv) {
+    if (code > 60) throw error;
     return code ? dts::gain_q15(code) / 32768.0 : 0.0;
+}
+
+// TS 103 491 §§7.8.11.18–19. Keep the matrix sparse and retain the
+// transmitted input order. Output rows are always indexed by ACN.
+DtsUhdHoa read_hoa(Fields& f, unsigned id, unsigned chunk, unsigned first, unsigned count) {
+    DtsUhdHoa field;
+    field.object_id = id;
+    field.audio_chunk_index = chunk;
+    field.first_waveform = first;
+    field.waveform_count = count;
+    field.adapter = f.read(3);
+    constexpr auto bad_count = "invalid_dts_uhd_hoa_waveforms"sv;
+    const auto identity = [&](unsigned acn) {
+        field.terms.push_back({static_cast<unsigned>(field.terms.size()), acn, 1});
+    };
+    switch (field.adapter) {
+    case 0: { // Complete (N + 1)^2 AmbiX basis.
+        const auto width = static_cast<unsigned>(std::sqrt(count));
+        if (width * width != count) throw bad_count;
+        field.order = width - 1;
+        for (unsigned acn = 0; acn < count; ++acn) identity(acn);
+        break;
+    }
+    case 1:
+    case 2:
+        if (count != field.adapter + 2) throw bad_count;
+        // Table 5-1's literal SQRT2Q1DOT15 differs from mathematical
+        // sqrt(2). Table 7-31 and §7.8.11.19.1 give WXY and WXYZ.
+        field.order = 1;
+        field.terms = {{0, 0, 62725.0 / 32768}, {1, 3, 1}, {2, 1, 1}};
+        if (count == 4) field.terms.push_back({3, 2, 1});
+        break;
+    case 3: {
+        field.order = f.read(2) + 1;
+        const unsigned rows = (field.order + 1) * (field.order + 1);
+        for (unsigned input = 0; input < count; ++input) {
+            // The low bit selects the first row. The signed Q1.15
+            // coefficient is twice the positive scale in §5.2.2.1.
+            for (unsigned mask = f.read(rows); mask; mask &= mask - 1) {
+                const double sign = f.read(1) ? -1.0 : 1.0;
+                const double scale = gain_for(f.read(6), "invalid_dts_uhd_hoa_coefficient"sv);
+                field.terms.push_back({input, static_cast<unsigned>(std::countr_zero(mask)), sign * 2 * scale});
+            }
+        }
+        break;
+    }
+    case 4:
+    case 5:
+    case 6: {
+        unsigned vertical = 0;
+        if (field.adapter == 6) {
+            // Table 7-31: mHnV has (m+1)^2 - (m-n)^2 inputs.
+            // The tabulated pairs cover 2 <= m <= 5, 1 <= n < m.
+            for (unsigned m = 2; m <= 5; ++m) {
+                for (unsigned n = 1; n < m; ++n) {
+                    if ((m + 1) * (m + 1) - (m - n) * (m - n) == count) {
+                        field.order = m;
+                        vertical = n;
+                    }
+                }
+            }
+            if (!vertical) throw bad_count;
+        } else {
+            const unsigned base = field.adapter == 4 ? 1 : 2; // mH0V or mH1P
+            // A horizontal field can be W alone. A Z component in
+            // mH1P requires at least first order.
+            if (count % 2 != base % 2 || (field.adapter == 5 && count < 4)) throw bad_count;
+            field.order = (count - base) / 2;
+            if (field.order > 4) throw "unsupported_dts_uhd_hoa_order"sv;
+        }
+        for (int n = 0; n <= static_cast<int>(field.order); ++n) {
+            for (int m = -n; m <= n; ++m) {
+                const auto acn = static_cast<unsigned>(n * (n + 1) + m);
+                if (n - std::abs(m) <= static_cast<int>(vertical) || (field.adapter == 5 && acn == 2))
+                    identity(acn);
+            }
+        }
+        break;
+    }
+    default:
+        throw "unsupported_dts_uhd_hoa_adapter"sv;
+    }
+    // §7.8.11.19.1: a rendering exception acts on the original
+    // waveforms and takes precedence over AmbiX adaptation.
+    if (f.read(1)) throw "unsupported_dts_uhd_hoa_rendering_exception"sv;
+    return field;
 }
 
 struct Source {
@@ -84,12 +171,15 @@ struct Object {
     double gain{1.0};
     std::optional<unsigned> smoothing;
     std::vector<Source> sources;
+    // The adapter is fixed for this object's lifetime. Checkpoints
+    // share it, while activity and gain prediction remain per reader.
+    std::shared_ptr<const DtsUhdHoa> hoa;
 
     // Tables 7-22 and 7-23: type 6 has one point per waveform. Type 7
     // carries a single waveform and signals its point count at each update.
-    void definition(Fields& f) {
+    void definition(unsigned id, Fields& f) {
         const auto representation = f.read(3);
-        if (representation != 6 && representation != 7) throw "unsupported_dts_uhd_representation"sv;
+        if (representation != 4 && representation != 6 && representation != 7) throw "unsupported_dts_uhd_representation"sv;
         multipoint = representation == 7;
         f.read(3); // Importance
         if (f.read(1)) {
@@ -104,6 +194,10 @@ struct Object {
         const auto count = multipoint ? 1u : f.variable({1, 3, 3, 4}) + 1;
         // An XLL chunk holds at most two 16-channel sets (Table 4-2).
         if (chunk > 255 || first_waveform + count > 32) throw "invalid_dts_uhd_object_navigation"sv;
+        if (representation == 4) {
+            hoa = std::make_shared<const DtsUhdHoa>(read_hoa(f, id, chunk, first_waveform, count));
+            return;
+        }
         if (f.read(2)) throw "unsupported_dts_uhd_renderer_config"sv;
         if (!multipoint) sources.resize(count);
     }
@@ -147,22 +241,31 @@ struct Object {
     // Tables 7-32 and 7-34. An omitted point inherits the *last* point,
     // including across frames. Inherited static objects consume no bits.
     void append(unsigned id, Fields& f, bool inherited, DtsUhdObjectFrame& out, bool emit) {
-        const bool start = sources.empty();
+        const bool start = !hoa && sources.empty();
         if (!inherited) {
             if (!f.read(1)) throw "unsupported_dts_uhd_renderer_type"sv;
             if (start) fixed = f.read(1) != 0;
             active = f.read(1) != 0;
-            if (start) definition(f);
+            if (start) definition(id, f);
         }
         const auto base = out.sources.size();
+        if (emit && hoa) {
+            auto& field = out.hoa.emplace_back(*hoa);
+            field.active = active;
+            field.gains.reserve(out.duration_ticks / 512);
+        }
         for (unsigned offset = 0; offset < out.duration_ticks; offset += 512) {
             const bool first = start && !offset;
             if (!inherited && (first || f.read(1))) {
                 if (fixed && !first) throw "unsupported_dts_uhd_static_update"sv;
                 if (const auto code = f.update(first, gain_present, 6)) gain = gain_for(*code);
-                positions(f, first);
+                if (!hoa) positions(f, first);
             }
             if (!emit) continue;
+            if (hoa) {
+                out.hoa.back().gains.push_back(gain);
+                continue;
+            }
             for (unsigned i = 0; i < sources.size(); ++i) {
                 if (base + i == out.sources.size()) {
                     const auto waveform = multipoint ? first_waveform : first_waveform + i;
@@ -189,7 +292,9 @@ struct Object {
             }
         }
         if (!inherited) {
-            if (const auto code = f.update(start, smoothing_present, 5)) smoothing = *code;
+            if (!hoa) {
+                if (const auto code = f.update(start, smoothing_present, 5)) smoothing = *code;
+            }
             if (f.read(1) && !f.bits.skip(f.variable({7, 9, 11, 13}) + 1)) throw truncated;
         }
         for (auto i = base; i < out.sources.size(); ++i) out.sources[i].smoothing_code = smoothing;
@@ -225,8 +330,10 @@ struct Group {
 struct DtsUhdObjects::State {
     unsigned duration_ticks{};
     IndexWidth index_width{};
-    std::array<Object, group_start> objects{};
-    std::array<Group, 256 - group_start> groups{};
+    // Only registered objects need prediction history. Ordered iteration
+    // also preserves the ID order of omitted static definitions.
+    std::map<unsigned, Object> objects;
+    std::map<unsigned, Group> groups;
     std::vector<unsigned> group_order;
     bool partitioned{};
     std::bitset<256> explicit_active;
@@ -234,7 +341,11 @@ struct DtsUhdObjects::State {
     std::optional<DtsUhdStudio> studio;
 
     bool fixed(unsigned id) const {
-        return id < group_start ? objects[id].fixed : groups[id - group_start].fixed;
+        const auto is_fixed = [id](const auto& entries) {
+            const auto it = entries.find(id);
+            return it != entries.end() && it->second.fixed;
+        };
+        return id < group_start ? is_fixed(objects) : is_fixed(groups);
     }
 
     void order_groups(std::vector<unsigned> packed, const std::bitset<256>& listed,
@@ -245,7 +356,7 @@ struct DtsUhdObjects::State {
             if (fixed(id)) inherited = true;
             else {
                 if (!has_chunk) throw "missing_dts_uhd_object_metadata"sv;
-                groups[id - group_start] = {};
+                groups.erase(id);
             }
         }
         if (!inherited && !partitioned) {
@@ -280,8 +391,9 @@ struct DtsUhdObjects::State {
         std::vector<unsigned> ordered;
         const auto visit = [&](const auto& self, unsigned id) -> void {
             if (done[id]) return;
-            const auto& group = groups[id - group_start];
-            if (visiting[id] || group.members.empty()) throw "invalid_dts_uhd_group_reference"sv;
+            const auto it = groups.find(id);
+            if (visiting[id] || it == groups.end()) throw "invalid_dts_uhd_group_reference"sv;
+            const auto& group = it->second;
             visiting.set(id);
             if (auto prior = before[id - group_start]) self(self, prior);
             for (auto member : group.members) {
@@ -304,13 +416,12 @@ struct DtsUhdObjects::State {
         // default. Resolve into a per-frame copy so that a later membership
         // change can reveal that default again.
         std::bitset<256> available, active;
-        for (unsigned id = 0; id < objects.size(); ++id) {
-            if (objects[id].sources.empty()) continue;
+        for (const auto& [id, object] : objects) {
             available.set(id);
-            active.set(id, objects[id].active);
+            active.set(id, object.active);
         }
         for (auto id : group_order) {
-            const auto& group = groups[id - group_start];
+            const auto& group = groups.at(id);
             for (auto member : group.members) {
                 if (!available[member]) throw "invalid_dts_uhd_group_reference"sv;
                 if (member < group_start) active.reset(member);
@@ -329,14 +440,15 @@ struct DtsUhdObjects::State {
         // reference takes the low bit. Both true and false overwrite.
         for (auto it = group_order.rbegin(); it != group_order.rend(); ++it) {
             if (!active[*it]) continue;
-            const auto& group = groups[*it - group_start];
+            const auto& group = groups.at(*it);
             for (unsigned bit = 0; bit < group.members.size(); ++bit)
                 active.set(group.members[bit], (group.mask >> bit) & 1U);
         }
         for (auto& source : result.sources) source.active = active[source.object_id];
+        for (auto& field : result.hoa) field.active = active[field.object_id];
         result.groups.reserve(group_order.size());
         for (auto id : group_order) {
-            const auto& group = groups[id - group_start];
+            const auto& group = groups.at(id);
             result.groups.push_back({id, group.fixed, group.active, active[id], group.mask, group.members});
         }
     }
@@ -387,14 +499,18 @@ struct DtsUhdObjects::State {
             const auto ids = chunk.packed();
             for (unsigned i = 0; i < ids.size(); ++i) {
                 const auto id = ids[i];
-                if (seen[id] || fixed(id)) throw "duplicate_dts_uhd_object"sv;
+                if (seen[id]) throw "duplicate_dts_uhd_object"sv;
                 // Table 7-2 addresses the packed list, including groups.
                 // Omitted static IDs retain their last transmitted flag.
                 if (mask) explicit_active.set(id, i < 32 && ((*mask >> i) & 1u));
                 if (id < group_start) {
-                    objects[id].append(id, f, false, result, emit);
+                    auto& object = objects[id];
+                    if (object.fixed) throw "duplicate_dts_uhd_object"sv;
+                    object.append(id, f, false, result, emit);
+                    if (object.fixed) fixed_here.set(id);
                 } else {
-                    auto& group = groups[id - group_start];
+                    auto& group = groups[id];
+                    if (group.fixed) throw "duplicate_dts_uhd_object"sv;
                     group.read(f);
                     // §7.3.2 requires a preceding member in this chunk.
                     // For an omitted static member keep the prior association,
@@ -407,11 +523,11 @@ struct DtsUhdObjects::State {
                         group.local_static.set(member);
                     }
                     group.local_static |= fixed_here;
+                    if (group.fixed) fixed_here.set(id);
                     packed.push_back(id);
                 }
                 location[id] = block;
                 local.set(id);
-                if (fixed(id)) fixed_here.set(id);
                 seen.set(id);
             }
             // §6.3.7 permits reserved fields before the chunk boundary.
@@ -419,13 +535,15 @@ struct DtsUhdObjects::State {
         // Resolve inheritance and retire missing dynamic IDs only once
         // for the complete AP, independently of the physical chunk order.
         const bool has_chunk = !chunks.empty();
-        for (unsigned id = 0; id < objects.size(); ++id) {
-            auto& object = objects[id];
-            if (seen[id] || object.sources.empty()) continue;
-            if (object.fixed) {
-                if (emit) object.append(id, f, true, result, true);
-            } else if (has_chunk) object = {}; // Table 7-16: deregister missing dynamic IDs.
-            else throw "missing_dts_uhd_object_metadata"sv;
+        for (auto it = objects.begin(); it != objects.end();) {
+            auto& [id, object] = *it;
+            if (!seen[id] && !object.fixed) {
+                if (!has_chunk) throw "missing_dts_uhd_object_metadata"sv;
+                it = objects.erase(it);
+                continue;
+            }
+            if (!seen[id] && emit) object.append(id, f, true, result, true);
+            ++it;
         }
         const auto* selection = selected.any() ? &selected : mask ? &explicit_active : nullptr;
         if (!group_order.empty() || !packed.empty()) order_groups(std::move(packed), seen, location, has_chunk);
@@ -477,7 +595,7 @@ DtsUhdObjectFrame DtsUhdObjects::parse_chunks(std::span<dts::ObjectChunk> chunks
     auto needed = selected_;
     if (state_) {
         for (auto id : std::views::reverse(state_->group_order)) {
-            const auto& group = state_->groups[id - group_start];
+            const auto& group = state_->groups.at(id);
             if (needed[id] || group.fixed)
                 for (auto member : group.members) needed.set(member);
         }
@@ -536,7 +654,9 @@ DtsUhdObjectFrame DtsUhdObjects::decode_chunks(std::span<const dts::ObjectChunk>
     std::unique_ptr<State> prior;
     if (!sync_frame && automatic) {
         const auto may_index = [&](unsigned id) {
-            return id < group_start && (next->objects[id].multipoint || next->objects[id].sources.empty());
+            if (id >= group_start) return false;
+            const auto it = next->objects.find(id);
+            return it == next->objects.end() || it->second.multipoint;
         };
         for (const auto& chunk : chunks) {
             if (!chunk.directory_only && std::ranges::any_of(chunk.packed(), may_index)) {

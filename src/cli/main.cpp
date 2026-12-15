@@ -100,7 +100,8 @@ void usage() {
                  "DTS scene render: --ranges FILE [--interval FRAMES] [--max-checkpoints N] exports ordered slices.\n"
                  "Each range line gives a zero-based start frame and positive count after movie edits.\n"
                  "DTS-HD flags accept raw, MKV, MP4 and MOV. Use --stream N for a container track.\n"
-                 "Use --stream N for DTS-UHD in MP4. Raw XLL objects use .dtsuhd, a UHD sync word or --dts-uhd.\n"
+                 "Use --stream N for DTS-UHD in MP4. Raw XLL scenes use .dtsuhd, a UHD sync word or --dts-uhd.\n"
+                 "When dts_uhd_hoa is available, supported type 4 soundfields are decoded as AmbiX automatically.\n"
                  "ooa decode INPUT [--stream N] [--programme N] (--base | --scene) --output FILE.wav [--overwrite]\n"
                  "ooa inspect ADM.wav [--programme APR_ID] [--complementary AO_ID]... [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render ADM.wav [--programme APR_ID] [--complementary AO_ID]... --target LAYOUT --output FILE.wav "
@@ -144,7 +145,7 @@ Options parse(int argc, char **argv) {
         flags.add_options()("stream", po::value<int>(), "zero-based container stream index");
     if (inspect || render) {
         flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id or DTS Express presentation")(
-            "dts-uhd", "read DTS-UHD XLL point objects")(
+            "dts-uhd", "read DTS-UHD XLL scenes")(
             "dts-uhd-presentation", po::value<int>(), "zero-based ordinal among selectable DTS-UHD presentations")(
             "dts-source-index", po::value<std::string>(), "DTS-UHD type 7 source index width")(
             "dts-new-points", po::value<std::string>(), "DTS-UHD type 7 late point registration convention")(
@@ -638,6 +639,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_hd_expanded_sources", dts_hd_expanded_sources(api)},
                      {"dts_uhd_object_selection", dts_selection_supported(api)},
                      {"dts_uhd_presentation_selection", dts_uhd_presentation_supported(api)},
+                     {"dts_uhd_hoa", api.abi_minor >= 30 && supports(api, OOA_CAP_DTS_UHD_OBJECTS, OOA_DTS_UHD_HOA)},
                      {"dts_uhd_source_index", dts_source_index_supported(api, OOA_DTS_UHD_INDEX_LAST) &&
                                               dts_source_index_supported(api, OOA_DTS_UHD_INDEX_COUNT)},
                      {"dts_uhd_new_points", dts_new_points_supported(api, OOA_DTS_UHD_NEW_POINT_DEFAULTS) &&
@@ -1213,7 +1215,7 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
         if (api.written_size < offsetof(ooa_api_v1, dts_frame_info) + sizeof(api.dts_frame_info))
             throw std::runtime_error("DTS-UHD requires libooa ABI 1.8");
         if (!supports(api, OOA_CAP_DTS_UHD_OBJECTS))
-            throw std::runtime_error("this libooa has no DTS-UHD XLL point object decoder (OOA_BUILD_STREAMS=ON)");
+            throw std::runtime_error("this libooa has no DTS-UHD XLL scene decoder (OOA_BUILD_STREAMS=ON)");
         if (!options.dts.object_ids.empty() && !dts_selection_supported(api))
             throw std::runtime_error("--dts-object requires libooa ABI 1.11 with DTS-UHD object selection");
         if (options.dts.uhd_presentation && !dts_uhd_presentation_supported(api))
