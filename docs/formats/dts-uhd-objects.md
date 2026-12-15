@@ -132,7 +132,23 @@ OOA 将 [TS 103 584 §5.2.4](https://www.etsi.org/deliver/etsi_ts/103500_103599/
 
 场景绑定器将每个有扩散的周期转换为帧内的半开采样区间。排除集合只含全频角色。单独选择前、后高度声道的某一层时保留该层坐标，同时排除两层时合并为一个无坐标的角色。两个命令行工具在元素或对象的 `point_controls` 中列出吸附角、模式、排除集合和扩散区间。[扬声器选择和功率分配](../rendering.md#物理点空间控制)采用 OOA 的渲染规则。
 
-底层 C++ 元数据接口通过 `DtsUhdSource::controls` 和 `DtsUhdPoint` 保留画面联动、主半径和辅助半径。活动点的场景绑定限于单位球。画面联动返回 `unsupported_dts_uhd_screen_link`，主半径偏离 1 返回 `unsupported_dts_uhd_object_radius`，辅助半径与单位主半径不同返回 `unsupported_dts_uhd_radial_spread`。
+## 画面联动与径向扩散
+
+[§7.8.11.16.6](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=104) 用一个标志关联音频对象和画面。每个关联点使用所属呈现的[录音棚参考信息](#录音棚参考信息)。OOA 以屏幕中心为正前方，画幅索引 0、1、2、3 分别取 1.85、2.39、1.78、1.90。省略声明的呈现使用 50° 和 2.39。主呈现和依赖呈现各自保留参考屏幕。
+
+[§7.8.11.28.2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=117) 的主半径代码 `k` 表示归一化距离。代码 0 至 32 取 `k/32`，33 至 63 取 `1 + ((k−32)/8)²`。乘以录音棚的 `radius_m` 可换算为米。[§7.8.11.28.5](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=118) 的辅助半径给出径向扩散的另一个端点。两个半径相等时声源位于单个距离，辅助半径省略时始终跟随主半径。
+
+ABI 1.35 的 [`point_geometry`](../HOST_API.md#物理点几何) 和两个检查工具提供 `screen` 与 `radii`。位置轨道保留原始单位方向，半径为零时仍能读取方位和仰角。只有主半径或辅助半径偏离 1 的周期才写入 `radii`，每条记录覆盖 512 或 1,024 个采样点。无联动且半径均为 1 的帧沿用原有元素视图。
+
+`ooa render` 默认将联动位置映射到正前方 58°、宽高比 1.78 的播放屏幕。选项 `--dts-screen` 仅用于 DTS-UHD 渲染，格式为 `水平视角,宽高比`，可追加 `,中心方位角,中心仰角`。角度单位为度，向左和向上为正。指定 `none` 保留原始方向。导出报告首行的 `dts_screen` 保存显式设置，关闭时值为 `null`。
+
+```sh
+ooa render scene.dtsuhd --target 5.1.2-top-front --dts-screen 80,1.78 --output screen.wav
+ooa render scene.dtsuhd --target binaural --dts-screen 60,2.39,10,0 --output offset.wav
+ooa render scene.dtsuhd --target 5.1 --dts-screen none --output original.wav
+```
+
+[TS 103 584 §5.2.1](https://www.etsi.org/deliver/etsi_ts/103500_103599/103584/01.01.01_60/ts_103584v010101p.pdf#page=16) 的点声源渲染范围为单位球。OOA 对屏幕区域、近场宽度、远场幅度与两端点的功率分配采用[公开的计算规则](../rendering.md#物理点几何)。与厂商渲染器的听感及逐声道等价性仍待对照。
 
 ## Ambisonics 声场
 
@@ -158,7 +174,7 @@ B 格式的 W 系数 k 取自 [ETSI 表 5-1](https://www.etsi.org/deliver/etsi_t
 
 [TS 103 491 §7.8.3](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=87) 定义参考监听环境。两个检查工具的 `uhd_studios` 按码流顺序列出当前参与且显式声明参数的呈现。每项包含原始呈现编号、参考球半径（3 至 18 米）、屏幕水平视角（30° 至 180°，每档 10°）及画幅索引（0 Flat、1 Scope、2 HDTV、3 Full）。缺省环境为 8 米、50°、Scope。
 
-同一呈现的分块须给出相同的环境，显式缺省值和省略声明可并存。预测帧继承同步帧的参数。画幅索引 4 至 7 为保留值。渲染沿用制作时的单位球坐标，屏幕适配由宿主决定。
+同一呈现的分块须给出相同的环境，显式缺省值和省略声明可并存。预测帧继承同步帧的参数。画幅索引 4 至 7 为保留值。[画面联动](#画面联动与径向扩散)使用点声源所属呈现的参考角和画幅。播放屏幕由宿主或命令行指定。
 
 ## 呈现增益
 
@@ -313,6 +329,7 @@ ooa render input.dtsuhd --dts-new-points point-start --target 5.1 -o points.wav
 - [合成码流](../../tests/fixtures/dts_uhd_object_stream.hpp) 将两条不同的双极性信号编码进逻辑块 3。对象 7 指向声道 1，对象 11 指向声道 0。[集成测试](../../tests/dts_uhd_integration_tests.cpp) 对照六种采样率的逐样本 PCM、对象身份、增益、帧内换位和跨帧移动，另核对 96 kHz、8,192 样本帧的最后一次更新。[文件工具测试](../../tests/dts_cli.py) 在完整构建中检查九种扬声器布局的前方声像，在 5.1 检查移向环绕，在 5.1.2 和 7.1.2 检查移向顶侧。双耳测试把同一组参考波形写入 ADM，使用相同的虚拟扬声器与两种 OAR 滤波器，补偿 255 样本延迟后比较 PCM。
 - 类型 6 的波形数量按表 7-22 读取，编码值加一，表 7-32 按该数量提取逐源位置。[§7.8.11.17](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=104) 的字段出现条件与表 7-22 有出入。单波形和多波形均按两张语法表制样验证。
 - 场景路径限定单位半径的活动源。测试将全部 32 个平滑码写入合成同步帧，核对解码系数及 5.1 逐样本输出；另以预测帧核对对象重排、立即切换与非零平滑的互换。完整 DTS 点声源渲染器、商业编码器互通与硬件输出需另行验证。
+- [几何测试码流](../../tests/fixtures/dts_uhd_enhanced.hpp)每 512 个时钟改变位置或距离。[场景绑定](../../tests/dts_uhd_scene_tests.cpp)核对多个呈现的参考屏幕、双倍采样率和半径预测。[命令行](../../tests/dts_cli.py)从输出增益反推方位与高度并核对径向功率。[随机读取](../../tests/dts_seek_cli.py)逐字节比较整段导出与跨同步点、普通及分片 MP4 编辑区间的结果。
 - [增强点对象码流](../../tests/fixtures/dts_uhd_enhanced.hpp)覆盖单点、多点、矩阵、宽高扩散和弧形扩散。[解析与绑定](../../tests/dts_uhd_enhanced_tests.cpp)核对预测、角度、两层高度掩码、重建和不支持的控制。[渲染测试](../../tests/renderer_tests.cpp)核对吸附、排除与平滑历史，[双耳测试](../../tests/scene_binaural_tests.cpp)核对虚拟扬声器上的路由。
 - [三维点对象码流](../../tests/fixtures/dts_uhd_point_rem.hpp)覆盖两波形对象和五个位置共享一条波形的对象。[绑定测试](../../tests/dts_uhd_point_rem_tests.cpp)核对保留与更换输入、暂时停用位置 0、矩阵换序和截断恢复。[文件测试](../../tests/dts_cli.py)逐样本对照立体声与 5.1 的矩阵切换和位置回退。
 - [同步帧切换测试](../../tests/dts_uhd_bed_tests.cpp)让一个活动声场和一个未选中的点对象交换波形，对照保持原绑定时的指数衰减。另用[跨帧 PCM 测试](../../tests/dts_cli.py)核对类型 0 和 4 的非零平滑、稀疏矩阵和瞬时切换。[区间读取](../../tests/dts_seek_cli.py)覆盖从检查点恢复及跨同步帧渲染。
@@ -321,4 +338,4 @@ ooa render input.dtsuhd --dts-new-points point-start --target 5.1 -o points.wav
 - [增点码流](../../tests/fixtures/dts_uhd_new_points.hpp)覆盖同步帧与预测帧中途增点、停用和恢复。[点活动测试](../../tests/dts_uhd_point_activity_tests.cpp)重复同一同步帧，用指数响应核对 5.1 的逐样本输出，区分连续点、同号新点和复用波形。
 - [混合码流](../../tests/fixtures/dts_uhd_multipoint.hpp) 含一个三点共用波形的对象和一个独立中置对象。测试核对两条源波形、四个元素、点与对象的两级重排、位置继承、从前方转到环绕时的中置叠加和 5.1 全部样本。重复或越界的索引、截断的更新字段在元数据阶段返回错误。
 - [对象组测试](../../tests/dts_uhd_groups_tests.cpp) 核对嵌套掩码、成员替换、静态组继承和无效引用。共享波形用例在 5.1 布局中逐样本核对两个不同平滑系数的对象从分居左右到同时出现在左前方时的叠加电平。[点活动测试](../../tests/dts_uhd_point_activity_tests.cpp) 逐样本比较 5 → 3 → 5 点和 5 → 3 → 4 点的 5.1 输出，两种 4 点索引编码分别恢复左右环绕中的一路。[元数据测试](../../tests/dts_uhd_objects_tests.cpp) 覆盖 1 至 60 点、位宽继承与同步重置，以及两种位宽恰好读完相同位数却产生不同坐标的歧义输入。
-- [码流检查测试](../../tests/streams_cli.py) 覆盖全部 16 种呈现增益有无组合、预测帧继承及同步重置。[渲染测试](../../tests/dts_cli.py)用双极性信号与平滑系数的解析响应核对两套换算规则，另将滤波前已缩放的输入送入双耳渲染，逐样本核对跨帧输出。画面联动、径向扩散、交互、分布式静态元数据和对象响度尚待实现。
+- [码流检查测试](../../tests/streams_cli.py) 覆盖全部 16 种呈现增益有无组合、预测帧继承及同步重置。[渲染测试](../../tests/dts_cli.py)用双极性信号与平滑系数的解析响应核对两套换算规则，另将滤波前已缩放的输入送入双耳渲染，逐样本核对跨帧输出。交互、分布式静态元数据和对象响度尚待实现。

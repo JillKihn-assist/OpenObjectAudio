@@ -105,7 +105,7 @@ with library.dts_reader(
 | `"native_ace_v1"` | `library.can_decode_dts_native_ace()` | ABI 1.23。实验性 [DTS-UHD ACE 声道混音](#dts-uhd-ace-声道混音)，`profile` 为 `"uhd_ace"`。声道绑定完整时交付具名床 |
 | `"native_fixed_heights_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。只交付还原四路高度的 7.1.4 主床，缺少固定高度扩展时返回错误 |
 | `"native_hd_objects_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。在原生 Core 和 XLL 床上分离 DTS-HD 对象，覆盖 `"hd_objects_v1"` 的对象类型，含 D0 三分量和 D4 混合折叠 |
-| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 单频带 XLL。以同步帧开始，类型 6 和 7 的活动点源半径为 1，需显式给出平滑系数。ABI 1.30 起支持[类型 4 Ambisonics 声场](#dts-uhd-类型-4-ambisonics-声场)，ABI 1.31 起支持[类型 0 声道床](#dts-uhd-类型-0-声道床)。该路径独立于 FFmpeg |
+| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 单频带 XLL。以同步帧开始，类型 6 和 7 的活动点源需显式给出平滑系数。ABI 1.35 起支持[参考屏幕和径向范围](#参考屏幕和径向范围)。ABI 1.30 起支持[类型 4 Ambisonics 声场](#dts-uhd-类型-4-ambisonics-声场)，ABI 1.31 起支持[类型 0 声道床](#dts-uhd-类型-0-声道床)。该路径独立于 FFmpeg |
 
 以下示例将 48 kHz 的连续码流渲染为 7.1.4。通用渲染需要 `scene_render`。声道床的输入扬声器顺序见 `frame.copy().elements[0].speakers`。
 
@@ -369,7 +369,7 @@ DTS-UHD 的点对象以 `kind="object"` 出现在 `elements` 中，每个元素�
 
 ABI 1.33 起，类型 6 和 7 的点对象可以携带[按布局生效的混音矩阵](#按布局替换混音)。`updates` 仍保留位置和增益，供其他布局使用。类型 6 的每个声源各自携带一行系数。类型 7 的多个点共用一条波形，首个槽位负责这条波形的整行系数，即使该槽位当前的空间增益为零。其他槽位保存同一组候选布局，`terms` 为空。复制场景时应保留这些空行，确保命中矩阵时共享波形只计入一次。
 
-ABI 1.34 起，`Element.point_controls` 可携带[扬声器吸附、排除和声源扩散](#物理点空间控制)。读取器沿用 `presentation="uhd_objects"`。该路径支持单位半径的点，屏幕关联和径向扩散会返回 `unsupported`。
+ABI 1.34 起，`Element.point_controls` 可携带[扬声器吸附、排除和声源扩散](#物理点空间控制)。ABI 1.35 起，`Element.point_geometry` 另行保存[参考屏幕和径向范围](#参考屏幕和径向范围)。读取器沿用 `presentation="uhd_objects"`。位置更新使用单位方向向量，即使声源半径为零，也可从该向量读取原始方向。
 
 `object_ids=None` 沿用码流默认选择。使用 `presentation="uhd_objects"` 时，可传入 1 至 32 个互异的码流 ID，例如 `library.dts_reader(presentation="uhd_objects", object_ids=[7, 11])`。ID 为 0 至 255 的整数，224 至 255 表示[对象组](formats/dts-uhd-objects.md#对象组)。类型错误（含 `bool`）抛出 `TypeError`，空列表、重复 ID、越界或呈现模式不匹配抛出 `ValueError`。在支持 DTS-UHD 的 ABI 1.8 至 1.10 库上显式选择对象时，封装抛出 `ooa.Error`（`unsupported`）。
 
@@ -619,11 +619,33 @@ point = replace(point, point_controls=controls)  # point 来自至少 512 个采
 
 用 `library.can_decode_dts_uhd_point_controls()` 查询 DTS-UHD 解码能力，报告键为 `dts_uhd_point_controls`。扬声器和双耳渲染能力分别用 `library.can_render_point_controls()` 与 `library.can_render_point_controls("scene_binaural")` 查询。复制帧时，Python 一并复制扬声器和扩散区间。重建含控制参数的帧时，封装设置 `OOA_FRAME_POINT_CONTROLS`，旧库会触发 `ooa.CapabilityError`（`feature="point_controls"`）。
 
+### 参考屏幕和径向范围
+
+ABI 1.35 起，物理点对象可以单独设置 `Element.point_geometry`，也可与 `point_controls` 同时使用。两者均要求所有运动为 `physical_linear` 且 `iamf_gains` 为空。命中布局混音时，矩阵直接给出目标增益，扬声器排除仍然有效。
+
+```python
+from dataclasses import replace
+from ooa.scene import PointGeometry, PointRadius, PointScreen, PolarScreen
+
+geometry = PointGeometry(
+    screen=PointScreen(width_azimuth=80, aspect_ratio=1.78),
+    radii=(PointRadius(0, 512, 0.5, 2),),
+)
+point = replace(point, point_geometry=geometry)
+playback_screen = PolarScreen(width_azimuth=120, aspect_ratio=2)
+```
+
+`PointScreen` 描述正前方的制作参考屏幕。水平全开角 `width_azimuth` 的单位为度，范围为 `(0, 180]`，`aspect_ratio` 是正的宽高比。将播放屏幕传给 `library.renderer(..., screen=playback_screen)`。OOA 在吸附和扩散前，把参考屏内的方位角、仰角分别线性映射到播放屏的角度区间。例如，两块屏幕都居中时，上例把水平 30° 映射到 45°。屏幕边缘参与映射，映射后的点只吸附到播放屏内的可用扬声器。屏外的点保留原方向。参考屏幕或播放屏幕为 `None` 时跳过映射。
+
+`PointRadius(begin, end, radius, radius_aux)` 的两个半径是有限非负的归一化距离。每项在帧内样本区间 `[begin, end)` 保持两个端点值。区间按时间排列，彼此分离或相邻，空隙处两个半径均取 1。OOA 对每个距离 `d` 使用 libear 距离 `min(d, 1)` 和幅度倍数 `1 / max(d, 1)`，按扬声器对两端的功率取平均。两个半径都为 2 时，输出幅度减半。
+
+用 `library.can_decode_dts_uhd_point_geometry()` 查询 DTS-UHD 解码能力，报告键为 `dts_uhd_point_geometry`。用 `library.can_render_point_geometry()` 查询扬声器渲染，传入 `"scene_binaural"` 查询双耳。旧库的帧复制后 `point_geometry` 默认为 `None`。重建几何参数时封装设置 `OOA_FRAME_POINT_GEOMETRY`，低于 ABI 1.35 的库会触发 `ooa.CapabilityError`（`feature="point_geometry"`）。
+
 ### 创建与使用渲染器
 
 `library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None, cloneable=False, adapt_bed=False)` 创建 `ooa.render.Renderer`。扬声器目标包括 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4` 与 `9.1.6`，通用场景另有 `5.1.2-top-front`。`speakers` 给出输出顺序。
 
-- `profile="scene"` 使用通用场景渲染器（`scene_render`）。`screen` 指定 ADM screenRef 与 screenEdgeLock 使用的实际屏幕，可用 `"default"`（BS.2076 默认屏幕）、`ooa.scene.PolarScreen`、`CartesianScreen` 或 `None`（保留原始位置）。`decorrelate=True` 为 ADM diffuse 启用 BS.2127 去相关，增加 255 样本直达声延迟和 511 样本尾音。含 diffuse 的对象需要启用此项。
+- `profile="scene"` 使用通用场景渲染器（`scene_render`）。`screen` 指定物理点映射、ADM screenRef 与 screenEdgeLock 使用的播放屏幕，可用 `"default"`（BS.2076 默认屏幕）、`ooa.scene.PolarScreen`、`CartesianScreen` 或 `None`（停用屏幕处理）。`decorrelate=True` 为 ADM diffuse 启用 BS.2127 去相关，增加 255 样本直达声延迟和 511 样本尾音。含 diffuse 的对象需要启用此项。
 - `profile="oamd"` 使用原生 OAMD 渲染器（`oamd_render`），消费 `decoder(intent="scene", native=True)` 交付的原生帧。`native_profile` 可选 `s420-s448-v2`、`ooa-room-v1`、`ooa-isf-reference-v1` 或 `ooa-isf-916-approx-v1`。各算法的适用范围见[原生渲染合同](rendering-oamd.md)。
 
 `process(frame)` 返回 Python 自有的 `RenderedBlock`。`native_profile` 为实际执行的原生算法 ID，通用场景为 `None`。`delay_samples` 给出渲染器延迟，解码器延迟见 `StreamConfig.delay_samples`。`filter_tail` 沿用输入帧的滤波尾帧标记，渲染器 `drain()` 排出的尾音也带此标记。`drain()` 结束输入，交付剩余尾音，排空后返回 `None`。`reset(epoch)` 清空历史并接受该 epoch 的帧。
@@ -733,5 +755,7 @@ ABI 1.32 测试用阶跃响应的闭式解，逐样本核对声道床和 HOA 的
 ABI 1.33 测试逐样本核对类型 6 的双声源平滑混音与类型 7 的五点共享波形。立体声与 5.1 在不同区间命中矩阵，手工场景另核对矩阵与物理点声像切换时的增益连续性。
 
 ABI 1.34 测试核对单点和多点的吸附、扬声器排除、混音矩阵和各路增益历史。宽高扩散和弧形扩散使用 ADM 极坐标声源做逐样本对照。
+
+ABI 1.35 测试用 ADM 极坐标声源核对屏幕内外方向和不同半径的增益，覆盖零距离、双半径、时间间隔和预测帧继承。另用同一帧的多个区间核对屏幕映射、扬声器吸附和布局混音的处理顺序。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

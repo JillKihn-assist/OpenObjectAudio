@@ -1,6 +1,6 @@
 # libooa C ABI 验收
 
-0.2.0 的 ABI 1.34 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+0.2.0 的 ABI 1.35 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
 
 ## 逐项核对
 
@@ -19,6 +19,10 @@
 | 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
 
 ## 原生 DTS 状态复制
+
+ABI 1.35 在元素末尾追加[物理点几何](HOST_API.md#物理点几何)。macOS arm64 的 `ooa_element_view` 由 176 增至 184 字节，`ooa_element_desc` 由 160 增至 168 字节。[C11 场景测试](../tests/scene_c_api_tests.c)核对旧容量、指针生命周期、数组步长、数值范围和复制后的实际增益。[读取器测试](../tests/dts_uhd_host_tests.c)覆盖屏幕、距离及无几何元素。1.34 和 1.35 的两版头文件与动态库已在 macOS arm64 上交叉运行这两组宿主。
+
+32 位平台在 `point_controls` 后保留一个字，避开 1.34 在 8 字节对齐下的尾部填充。i686 Windows 与 armv7 Linux 的视图和描述符中，`point_geometry` 偏移分别为 152 和 120 字节。上述 32 位结果为交叉编译的布局核对，运行时验证仍待补充。
 
 ABI 1.34 沿用函数表，扩展[物理点空间控制](HOST_API.md#物理点空间控制)。macOS arm64 上 `ooa_element_view` 从 168 字节增至 176 字节，`ooa_element_desc` 从 152 字节增至 160 字节。以 1.33、1.34 两版头文件与动态库交叉运行 [DTS-UHD](../tests/dts_uhd_host_tests.c) 与[场景](../tests/scene_c_api_tests.c) C 宿主。普通元素兼容旧视图。新库交付带控制参数的元素时，旧视图收到 `OOA_ABI_MISMATCH`。新视图另核对排除集合、扩散区间及释放原帧后的重建结果。
 
