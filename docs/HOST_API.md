@@ -46,7 +46,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | `OOA_DTS_NATIVE_FIXED_HEIGHTS_V1` | 同上 | 原生固定 7.1.4，交付 `OOA_BASE_AUDIO`。要求逐帧还原四路高度 |
 | `OOA_DTS_NATIVE_HD_OBJECTS_V1` | 同上 | 从原生 XLL 主床分离 HD 点对象，包含扩展对象源，交付 `OOA_COMPLETE_SCENE` |
 | `OOA_DTS_NATIVE_ES_V1` | `OOA_CAP_DTS_DECODE`，单独查询 `OOA_DTS_NATIVE_XCH` | XCh 独立后中置，`profile` 为 `OOA_DTS_ES` |
-| `OOA_DTS_NATIVE_96_24_V1` | `OOA_CAP_DTS_DECODE`，单独查询 `OOA_DTS_NATIVE_X96` | 96 kHz X96，`profile` 为 `OOA_DTS_96_24` |
+| `OOA_DTS_NATIVE_96_24_V1` | `OOA_CAP_DTS_DECODE`，单独查询 `OOA_DTS_NATIVE_X96` | 88.2 或 96 kHz X96，`profile` 为 `OOA_DTS_96_24` |
 | `OOA_DTS_NATIVE_HRA_V1` | `OOA_CAP_DTS_DECODE`，单独查询 `OOA_DTS_NATIVE_HRA` | [HRA](formats/dts.md#原生-dts-hd-hra) 具名声道床，`profile` 为 `OOA_DTS_HD_HRA` |
 | `OOA_DTS_NATIVE_EXPRESS_V1` | `OOA_CAP_DTS_DECODE`，单独查询 `OOA_DTS_NATIVE_EXPRESS` | 独立 LBR 声道床，`profile` 为 `OOA_DTS_EXPRESS` |
 | `OOA_DTS_NATIVE_ACE_V1` | `OOA_CAP_DTS_DECODE`，单独查询 `OOA_DTS_NATIVE_ACE` | [DTS-UHD ACE 声道混合](#dts-uhd-ace-声道混合)，`profile` 为 `OOA_DTS_UHD_ACE` |
@@ -129,7 +129,7 @@ ooa_status open_native_hd(const ooa_api_v1 *api, ooa_dts_reader **reader) {
 - 每个 AU 都需携带受支持的 Core。原生 XLL、固定高度和 HD 对象按 AU 时钟取得完整的 XLL 主床，支持[跨包重组](formats/dts.md#xll-跨包缓冲)。固定高度另需符合[四路高度绑定](formats/dts.md#固定-714-的数值规则)，HD 对象另需符合[对象扩展](formats/dts.md#dts-hd-objects-v1)的映射和波形。读取器按所选呈现交付，遇到超出范围的输入时通过 `dts_diagnostic` 报告失败阶段。
 - `dts_frame_info.profile` 在原生 Core 呈现中为 `OOA_DTS_CORE`，在成功恢复的原生 XLL、固定高度和 HD 对象帧中为 `OOA_DTS_HD_MA`。宿主通过 `frame_info.intent`、`frame_element` 和 `hd_fold` 确认点对象及折叠方式。
 - `OOA_DTS_NATIVE_XLL_CORE_V1` 和 `OOA_DTS_NATIVE_HD_OBJECTS_V1` 等待同步、缓冲或切流时，同速兼容帧报告 `OOA_BASE_AUDIO`、`compatibility_fallback=1` 及 `OOA_DTS_CORE` 或 `OOA_DTS_ES`。固定高度和跨采样率切入须先通过 `dts_preroll` 建立历史。若正式输出只有等待帧，`dts_finish` 返回 `OOA_TRUNCATED`。时间和字节偏移归属交付当帧，重组对象层的错误定位到交付 AU 起点。
-- 支持整包、字节流、[预卷](#dts-声道预卷)和重置。每个 AU 都推进 Core 滤波历史，包括主床各声道独立编码的 AU。原生 XLL 快照保存同步状态、剩余延迟和待用字节。仅靠 ExSS 静态映射无法恢复已提前发送的 XLL 前缀。切换采样率、Core 声道配置或 LFE 模式时先重置，再按解码顺序预卷。ABI 1.18 起可复制原生读取器，ABI 1.19 的 XCh 和 X96 保留各自的预测及合成历史。
+- 支持整包、字节流、[预卷](#dts-声道预卷)和重置。每个 AU 都推进 Core 滤波历史，包括主床各声道独立编码的 AU。原生 XLL 快照保存同步状态、剩余延迟和待用字节。仅靠 ExSS 静态映射无法恢复已提前发送的 XLL 前缀。切换采样率、Core 声道配置或 LFE 模式时先重置，再按解码顺序预卷。ABI 1.18 起可复制原生读取器，ABI 1.19 的 XCh 和 X96 保留各自的预测及合成历史。X96 还保留零分配子带的伪随机生成器状态。
 
 `OOA_CAP_DTS_DECODE` 的 `required_flags` 按下表查询。表中仅 Express 节目选择标志同时用于创建读取器。
 
@@ -143,7 +143,7 @@ ooa_status open_native_hd(const ooa_api_v1 *api, ooa_dts_reader **reader) {
 | `OOA_DTS_NATIVE_EXPRESS` | ABI 1.21，LBR 第 9 章表和独立原生读取器 | `dts_native_express` |
 | `OOA_DTS_SELECT_EXPRESS_PRESENTATION` | ABI 1.24，按 ExSS 0 节目索引选取一个独立 LBR 资产 | `dts_express_presentation_selection` |
 
-`start_sample` 和 `sample_count` 按输出时钟计。48 kHz Core 的 512 个样本对应 X96 的 1,024 个样本，或双频带 192 kHz XLL 的 2,048 个样本。HRA 的标识在 48 和 96 kHz 下相同，宿主按实际 `sample_rate` 及逐帧扬声器视图配置输出。高采样率 XLL 仍选择 `OOA_DTS_NATIVE_XLL_CORE_V1`。`OOA_DTS_NATIVE_CORE_V1` 保留原始 Core 布局和时钟。
+`start_sample` 和 `sample_count` 按输出时钟计。48 kHz Core 的 512 个样本对应 X96 的 1,024 个样本，或双频带 192 kHz XLL 的 2,048 个样本。HRA 在 44.1、48、88.2 和 96 kHz 下使用相同的标识，宿主按实际 `sample_rate` 及逐帧扬声器视图配置输出。高采样率 XLL 仍选择 `OOA_DTS_NATIVE_XLL_CORE_V1`。`OOA_DTS_NATIVE_CORE_V1` 保留原始 Core 布局和时钟。
 
 `dts_clone(reader, new_epoch, &copy)` 保留半包、预卷阶段、原始样本时钟、字节偏移、声道映射、预测及滤波状态和对象增益历史。副本与源分别拥有状态，可独立重置或销毁。排空或错误状态返回 `OOA_INVALID_STATE`。DCA 读取器返回 `OOA_UNSUPPORTED`。旧版库拒绝新增查询标志。缺少快照能力时，宿主可从流首预卷。
 
@@ -211,7 +211,7 @@ ABI 1.16 在 `ooa_dts_info.hd_au_flags` 中逐帧报告两项信息。宿主在�
 
 ### DTS-HD 的 C++20 索引
 
-安装的 [`ooa/dts_seek.hpp`](../include/ooa/dts_seek.hpp) 提供 `ooa::DtsHdSeekIndex`。DCA 对象呈现使用 ABI 1.16，`OOA_DTS_NATIVE_HD_OBJECTS_V1` 使用 ABI 1.17。原生 HRA 使用 ABI 1.20，Express 默认使用 ABI 1.21，显式指定节目使用 ABI 1.24。在工作线程通过 `OOA_CAP_DTS_DECODE` 确认所选呈现。另用 `OOA_SCENE_CLONEABLE` 查询目标的 `OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。构造函数接收场景渲染配置、HD 读取配置、检查点间隔和数量上限。读取配置使用 `OOA_ACCESS_UNIT`，epoch 由渲染配置指定。HD 对象为 48 kHz。HRA 用 `OOA_DTS_NATIVE_HRA_V1`，按解码时钟设置渲染采样率，普通声道床为 48 kHz，带 X96 的声道床为 96 kHz。Express 用 `OOA_DTS_NATIVE_EXPRESS_V1`，按所选节目的采样率创建索引，检查点保留音调尾部、预测、重叠和低频历史。双耳目标限 48 kHz。HRA 的检查点保存读取器与渲染器快照，包含后环绕预测、合成滤波及低频历史。按解码顺序调用 `append(offset, au)`，结束时调用 `finish()`。
+安装的 [`ooa/dts_seek.hpp`](../include/ooa/dts_seek.hpp) 提供 `ooa::DtsHdSeekIndex`。DCA 对象呈现使用 ABI 1.16，`OOA_DTS_NATIVE_HD_OBJECTS_V1` 使用 ABI 1.17。原生 HRA 使用 ABI 1.20，Express 默认使用 ABI 1.21，显式指定节目使用 ABI 1.24。在工作线程通过 `OOA_CAP_DTS_DECODE` 确认所选呈现。另用 `OOA_SCENE_CLONEABLE` 查询目标的 `OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。构造函数接收场景渲染配置、HD 读取配置、检查点间隔和数量上限。读取配置使用 `OOA_ACCESS_UNIT`，epoch 由渲染配置指定。HD 对象为 48 kHz。HRA 用 `OOA_DTS_NATIVE_HRA_V1`，按解码时钟设置渲染采样率，普通声道床为 44.1 或 48 kHz，带 X96 的声道床分别为 88.2 或 96 kHz。Express 用 `OOA_DTS_NATIVE_EXPRESS_V1`，按所选节目的采样率创建索引，检查点保留音调尾部、预测、重叠和低频历史。双耳目标限 48 kHz。HRA 的检查点保存读取器与渲染器快照，包含后环绕预测、合成滤波及低频历史。按解码顺序调用 `append(offset, au)`，结束时调用 `finish()`。
 
 `read(start, count, epoch, read_at, visit)` 使用相对首个 AU 的样本序号。容器编辑由宿主处理。传给 `read_at` 的偏移沿用 `append` 的值，允许离散的文件位置。它与读取配置的连续字节起点分开。回调恰好填写一个完整 AU。输出回调与下文的 UHD 索引一致。
 
