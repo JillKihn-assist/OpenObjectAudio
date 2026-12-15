@@ -554,7 +554,7 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 
 `SceneFrame` 可直接检查：`elements` 列出床（每路扬声器身份、侧环绕对）、对象、ADM DirectSpeakers 与原生 OAMD 床／ISF／动态对象，后者带 `native_slot`（床实例与角色、ISF 格式、环与序号、动态序号、LFE 旁路与 JOC 行）；`updates` 列出运动：类型、激活方式、整数与精确端点、首末位置与增益，OAMD 更新另有来源序号与斜坡长度；`sources` 列出 OAMD 来源：所在访问单元、字节与位偏移、生效样本与覆盖终点、对象与动态对象数、LFE、ISF 格式、原始负载与按位置记录的问题。
 
-`Element.gain_smoothing` 是上一采样点增益的权重 λ，取值范围为 `0 ≤ λ < 1`。默认值 0 使目标增益立即生效。仅 `kind="object"` 且全部运动为 `physical_linear` 的元素可设置非零值。对每个对象、每个扬声器，目标增益 `t[n]` 已含对象线性增益。渲染器从零开始，按 `g[n] = (1 − λ) × t[n] + λ × g[n−1]` 更新，再将当前样本乘以 `g[n]`。连续帧共用同一渲染器，历史按元素 ID 保留，元素顺序可以变化。调用 `reset(epoch)` 会清空历史。48 kHz 双耳输出先在 9.1.6 虚拟扬声器上进行平滑。
+`Element.gain_smoothing` 是上一采样点增益的权重 λ，取值范围为 `0 ≤ λ < 1`。默认值 0 使目标增益立即生效。运动全部为 `physical_linear` 的点对象可以设置非零值。ABI 1.32 起，带[替代混音](#按布局替换混音)的声道床和 HOA 元素也可以使用该字段。对每个对象、每个扬声器，目标增益 `t[n]` 已含对象线性增益。渲染器从零开始，按 `g[n] = (1 − λ) × t[n] + λ × g[n−1]` 更新，再将当前样本乘以 `g[n]`。连续帧共用同一渲染器，历史按元素 ID 保留，元素顺序可以变化。调用 `reset(epoch)` 会清空历史。48 kHz 双耳输出先在 9.1.6 虚拟扬声器上进行平滑。
 
 ABI 1.29 起，`Element.reset_gain_history=True` 令该元素在当前帧开始时从零增益重新平滑。其他元素继续使用各自的历史。该选项要求 `gain_smoothing` 大于 0，默认值为 `False`。
 
@@ -566,13 +566,23 @@ ABI 1.29 起，`Element.reset_gain_history=True` 令该元素在当前帧开始�
 
 ### 按布局替换混音
 
-ABI 1.31 起，`Element.layout_mixes` 保存声道床或 HOA 元素的替代混音，默认值为 `()`。DTS-UHD 读取器自动将支持的类型 0 和 4 渲染例外矩阵（REM）转换为这种形式，要求显式零平滑。`library.can_decode_dts_uhd_rem()` 对应 `capability_report()["dts_uhd_rem"]`。扬声器和双耳渲染能力分别由 `library.can_render_layout_mixes()` 和 `library.can_render_layout_mixes("scene_binaural")` 查询。
+ABI 1.31 起，`Element.layout_mixes` 保存声道床或 HOA 元素的替代混音，默认值为 `()`。DTS-UHD 读取器自动将支持的类型 0 和 4 渲染例外矩阵（REM）转换为这种形式。ABI 1.31 支持显式零平滑，ABI 1.32 起也支持显式非零平滑。可分别查询解码和渲染能力。
 
-每个 `ooa.scene.LayoutMix` 覆盖相对本帧起点的样本区间 `[begin, end)`。在 `speakers` 中按总线顺序给出具名全频扬声器，低频声道保留原有路由。`terms` 的每一项 `MixTerm(signal_id, output, gain)` 将帧内指定信号乘以有符号线性增益并累加到 `speakers[output]`。REM 直接引用原始波形，增益已含对象增益。空的 `terms` 令该元素的全频输出在此区间内静音。
+| 能力 | 布局混音 | 非零矩阵平滑 |
+| --- | --- | --- |
+| DTS-UHD 解码 | `library.can_decode_dts_uhd_rem()` | `library.can_decode_dts_uhd_rem_smoothing()` |
+| 扬声器渲染 | `library.can_render_layout_mixes()` | `library.can_render_layout_mix_smoothing()` |
+| 双耳渲染 | `library.can_render_layout_mixes("scene_binaural")` | `library.can_render_layout_mix_smoothing("scene_binaural")` |
+
+两项解码能力在 `library.capability_report()` 中的键为 `dts_uhd_rem` 和 `dts_uhd_rem_smoothing`。
+
+每个 `ooa.scene.LayoutMix` 覆盖相对本帧起点的样本区间 `[begin, end)`。在 `speakers` 中按总线顺序给出具名全频扬声器，低频声道保留原有路由。`terms` 的每一项 `MixTerm(signal_id, output, gain)` 将帧内指定信号乘以有符号线性增益并累加到 `speakers[output]`。REM 直接引用原始波形，目标系数已含对象增益。
 
 候选混音按时间排列，同一段的候选须连续且起止相同。默认要求全频扬声器集合匹配。`extend=True` 也接受包含这些扬声器的更大布局。`fallback=True` 只在该段没有匹配的主候选时生效。没有匹配项的区间按原有声道床或 HOA 路由渲染。双耳渲染按虚拟扬声器布局匹配。
 
-`frame.copy()` 复制扬声器、混音项及其时间范围。重建非空替代混音时，Python 设置 `OOA_FRAME_LAYOUT_MIXES`，旧库会抛出 `ooa.Error`（`unsupported`）。
+连续命中替代混音时，渲染器按元素 ID、原始信号 ID 和实际目标扬声器分别保存系数。扬声器在总线中的排列可以改变。每个采样点先按 `Element.gain_smoothing` 平滑系数，再乘以当前输入样本。只要原始信号仍在，矩阵中缺失的项就以零为目标。空的 `terms` 使所有替代混音系数逐渐衰减至零，λ 为 0 时直接归零。区间中断、没有匹配项、信号或元素消失时清空对应历史。`reset_gain_history=True` 可以在帧首主动重置该元素。DTS-UHD 解码器在同一对象改绑输入波形时为平滑矩阵设置此标志。
+
+`frame.copy()` 保留混音项、时间范围、平滑系数和重置标志。连续渲染的历史由渲染器持有，`renderer.clone(epoch)` 会复制历史。重建非空替代混音时，Python 设置 `OOA_FRAME_LAYOUT_MIXES`，非零平滑另加 `OOA_FRAME_GAIN_SMOOTHING`。重建带非零平滑的布局混音时，低于 ABI 1.32 的库会触发 `ooa.CapabilityError`（`feature="layout_mix_smoothing"`）。零平滑混音传给低于 ABI 1.31 的库会触发 `ooa.Error`（`unsupported`）。
 
 ### 创建与使用渲染器
 
@@ -682,5 +692,7 @@ ABI 1.29 测试分别按两种初始化约定将类型 7 的登记点数从 3 �
 ABI 1.30 测试覆盖一阶和二阶 AmbiX、水平及完整 B 格式、码流自带矩阵与三种混合阶映射。用独立生成的波形和逐段增益核对原始及 ACN 平面。渲染测试对照仅含 ACN 分量的参考场景，检查 Python 副本与原生帧的 5.1.2 输出，双耳可用时另比较耳机输出及尾音。
 
 ABI 1.31 测试覆盖单声道、立体声、5.1、7.1 和声道床与点对象共用波形的场景。分别核对声道床与 HOA 的立体声 REM、预测帧中的系数继承和增益变化，并比较原生帧与 Python 副本的输出。另有手工场景检查时间间隔、静音和候选优先级。
+
+ABI 1.32 测试用阶跃响应的闭式解，逐样本核对声道床和 HOA 的矩阵平滑，包括左右交换、稀疏更新、跨帧继承和恢复零平滑。手工场景另核对总线重排、未命中、空隙、元素消失和显式重置。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

@@ -15,9 +15,18 @@
 3. OOA 先选普通候选，再选 `fallback`。同一优先级取匹配声道数最多的候选，数量相同时取声明在前者。
 4. 在匹配区间逐样本累加各系数项，替换本元素的全频输出。原始信号可供其他元素继续使用。声道床的 LFE 沿独立路径送至可用的低频输出。未匹配时沿用元素原有渲染，最后统一应用场景输出增益。
 
+### 矩阵增益平滑
+
+声道床和 HOA 元素可以通过 `ObjectSmoothing` 指定矩阵平滑系数 λ。每个元素、输入信号和实际输出声道的组合保存一个增益。对同一组合先合并各项目标系数得到 t，在第 n 个采样点按 `g[n] = (1 − λ) × t + λ × g[n − 1]` 计算增益，随后乘以输入波形。历史从零开始。λ 为零时立即应用 t，末值仍可供下一帧使用。
+
+- 连续匹配时，缺项以零为目标，原始信号仍在时按 λ 衰减。矩阵行顺序变化沿用实际输出声道的历史。
+- 未匹配的区间恢复常规渲染并中断矩阵历史。信号平面消失、元素缺席或主动重置也会丢弃相应历史。输入身份变化时可将元素 ID 加入 `GainHistoryResets`。
+- 双耳输出在虚拟扬声器总线上平滑。被编解码器裁掉的样本仍推进系数，进入双耳滤波器的对应输入为静音。
+- 渲染器克隆保留系数。重置会清空历史。路由或数值错误发生时，本帧的新系数随失败结果一起丢弃。
+
 ## 物理点对象增益平滑
 
-`SceneFrame::create(data, smoothing)` 接受按 `ElementId` 索引的 `ObjectSmoothing`。每一项是物理点对象的指数平滑系数，范围为 `0 < λ < 1`。省略对应于零。`gain_smoothing(id)` 可查询当前值。复制场景时用 `SceneFrame::create(frame.data(), frame.smoothing(), frame.output_gains(), frame.gain_history_resets())` 保留平滑系数、输出增益和逐元素重置标志。
+`SceneFrame::create(data, smoothing)` 接受按 `ElementId` 索引的 `ObjectSmoothing`。物理点对象按 ID 指定指数平滑系数，范围为 `0 < λ < 1`。省略对应于零。`gain_smoothing(id)` 可查询当前值。复制场景时用 `SceneFrame::create(frame.data(), frame.smoothing(), frame.output_gains(), frame.gain_history_resets())` 保留平滑系数、输出增益和逐元素重置标志。
 
 声像器先根据当前位置和对象振幅得到每路扬声器的目标增益 `t[n]`。对每个元素和每路扬声器独立执行以下操作。
 
