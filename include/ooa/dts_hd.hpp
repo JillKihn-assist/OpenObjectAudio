@@ -66,6 +66,11 @@ struct DtsHdAsset {
     unsigned xll_buffer_bytes{}; // Declared peak-rate buffer at the first sync in this component.
     std::uint32_t xll_delay_frames{}; // Initial decoding delay when XLL sync is present.
     DtsXllFrame xll{};
+
+    // Table 7-7 places the optional in-asset Core before all extensions.
+    [[nodiscard]] unsigned first_extension_index() const noexcept {
+        return components[0].kind == DtsHdComponentKind::core ? 1u : 0u;
+    }
 };
 
 struct DtsHdPresentation {

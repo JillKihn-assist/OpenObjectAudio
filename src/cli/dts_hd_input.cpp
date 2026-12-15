@@ -38,14 +38,14 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
         if (!count) throw std::runtime_error("DTS-HD duration is not an integral number of samples");
         return *count;
     };
-    const auto xll_groups = [&] {
+    const auto dts_groups = [&] {
         return asset.channel_mask ? asset.channel_mask
             : ooa::dts::xll_speaker_groups(ooa::dts::immediate_xll_mask(asset));
     };
     if (!unit.has_core() && assets.size() == 1 && unit.hd.presentation_count == 1 &&
         asset.component_mask == static_cast<unsigned>(xll)) {
         return {.bytes = unit.consumed_bytes, .rate = asset.sample_rate, .frames = frames(asset.sample_rate),
-                .channels = asset.channels, .kind = DtsHdKind::xll, .channel_mask = xll_groups()};
+                .channels = asset.channels, .kind = DtsHdKind::xll, .channel_mask = dts_groups()};
     }
     if (!unit.has_core() &&
         std::ranges::find(assets, static_cast<unsigned>(lbr), &ooa::DtsHdAsset::component_mask) != assets.end()) {
@@ -71,6 +71,12 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
     const auto has = [&](auto component) { return asset.component_mask & static_cast<unsigned>(component); };
     const auto &base = unit.core;
     const bool embedded = base.extension_present && base.extension_id == 6;
+    if (base.in_exss && asset.component_mask == static_cast<unsigned>(core)) {
+        return {.bytes = unit.consumed_bytes, .rate = base.sample_rate, .frames = base.samples,
+                .channels = asset.channels, .kind = base.audio_mode == 1 ? DtsHdKind::dual_mono : DtsHdKind::core,
+                .channel_mask = asset.channel_mask, .core_rate = base.sample_rate, .core_frames = base.samples,
+                .construction = 19};
+    }
     if (unit.has_core() && !unit.has_hd()) {
         auto kind = DtsHdKind::core;
         if (base.audio_mode == 1) kind = DtsHdKind::dual_mono;
@@ -86,11 +92,12 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
     if (unit.has_core() && has(xll)) {
         // Table E-2. The timing of the compatible Core and the lossless
         // asset is identical, but their PCM rates can differ by 2x or 4x.
-        const auto construction = !base.extension_present ? 14u : base.extension_id == 0 ? 15u : 16u;
+        const auto construction = base.in_exss ? 21u : !base.extension_present ? 14u :
+                                  base.extension_id == 0 ? 15u : 16u;
         const bool pending = asset.xll_delay_frames || !asset.xll.navi_bytes;
         return {.bytes = unit.consumed_bytes, .rate = asset.sample_rate, .frames = frames(asset.sample_rate),
                 .channels = asset.channels, .kind = pending ? DtsHdKind::pending_xll : xll_kind(asset.xll),
-                .buffered_xll = pending || asset.xll_buffer_bytes != 0, .channel_mask = xll_groups(),
+                .buffered_xll = pending || asset.xll_buffer_bytes != 0, .channel_mask = dts_groups(),
                 .core_rate = base.sample_rate, .core_frames = base.samples, .construction = construction};
     }
     const bool hra = unit.has_core() && !has(xll) && (embedded || has(xxch) || has(x96) || has(xbr));
@@ -98,7 +105,8 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
     const unsigned factor = has(x96) ? 2 : 1;
     return {.bytes = unit.consumed_bytes, .rate = factor * base.sample_rate,
             .frames = factor * base.samples, .channels = asset.channels, .kind = DtsHdKind::hra,
-            .core_rate = base.sample_rate, .core_frames = base.samples};
+            .channel_mask = asset.channel_mask, .core_rate = base.sample_rate, .core_frames = base.samples,
+            .construction = base.in_exss && has(xxch) ? 20u : 0u};
 #else
     throw std::runtime_error("DTS-HD containers require OOA_BUILD_STREAMS=ON");
 #endif
@@ -199,13 +207,13 @@ DtsHdInput::DtsHdInput(const std::filesystem::path &path, std::optional<unsigned
                  if (unit.construction) {
                      clock.core_output_rate = unit.rate;
                      clock.core_construction = unit.construction;
-                     clock.xll_groups = unit.channel_mask;
+                     clock.dts_groups = unit.channel_mask;
                  } else if (unit.core_clock && unit.kind != DtsHdKind::hra) {
                      clock.core_output_rate = unit.rate;
                      clock.core_construction = unit.kind == DtsHdKind::x96 ? 4u : unit.kind == DtsHdKind::es ? 2u : 1u;
                  }
                  if (unit.assets > 1) clock.first_asset_rate = unit.first_asset_rate;
-                 if (unit.kind == DtsHdKind::xll) clock.xll_groups = unit.channel_mask;
+                 if (unit.kind == DtsHdKind::xll) clock.dts_groups = unit.channel_mask;
                  return clock;
              }) {}
 

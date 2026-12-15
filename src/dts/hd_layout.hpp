@@ -7,6 +7,9 @@
 
 namespace ooa::dts {
 
+// The ExSS directory has already verified the component sync and extent.
+std::string_view read_embedded_core(std::span<const std::uint8_t> component, DtsFrame& frame) noexcept;
+
 // TS 102 114 F.4.2.3. Convert a parsed ExSS interval to the asset's
 // sample clock, including intervals with only a partial contribution.
 inline std::optional<unsigned> exss_samples(unsigned duration, unsigned clock, unsigned rate) noexcept {
@@ -38,6 +41,12 @@ std::string_view select_lbr_asset(const DtsHdFrame& hd, std::optional<unsigned> 
 // An independent XLL asset can also be selected without that substream.
 inline bool matches_components(const DtsAccessUnitResult& unit, unsigned components) noexcept {
     const unsigned mask = unit.hd.assets[0].component_mask;
+    if (unit.core.in_exss) {
+        // Table E-2 constructions 20 and 21 each have one extension.
+        using enum DtsHdComponentKind;
+        return (components == static_cast<unsigned>(xxch) || components == static_cast<unsigned>(xll)) &&
+               mask == (components | static_cast<unsigned>(core));
+    }
     if (components == static_cast<unsigned>(DtsHdComponentKind::xll) && mask == components)
         return !unit.hd.assets[0].xll.has_core_residual;
     unsigned base = 0x001;

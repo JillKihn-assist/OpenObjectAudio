@@ -46,7 +46,9 @@ static void negotiate(void) {
 
     const uint32_t v12 = offsetof(ooa_transport_api_v1, create_dts_uhd);
     memset(&api, 0xa5, sizeof(api));
-    CHECK(ooa_transport_get_api(1, 3, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    const uint32_t v13 = offsetof(ooa_transport_api_v1, create_dts_compatible);
+    CHECK(ooa_transport_get_api(1, 4, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 3, v13 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 1, v12 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
     for (size_t i = 0; i < sizeof(api); ++i) CHECK(((unsigned char*)&api)[i] == 0xa5);
     CHECK(ooa_transport_get_api(1, 2, v12, &api) == OOA_TRANSPORT_OK);
@@ -55,6 +57,9 @@ static void negotiate(void) {
     CHECK(api.create(OOA_TRANSPORT_DTS_HD_2CH, &handle) == OOA_TRANSPORT_OK);
     CHECK(api.prepare_output(handle, 1) == OOA_TRANSPORT_OK);
     api.destroy(handle);
+    CHECK(ooa_transport_get_api(1, 3, v13, &api) == OOA_TRANSPORT_OK);
+    CHECK(api.abi_minor == 3 && api.written_size == v13 && api.create_dts_uhd && api.push_sequence);
+    for (size_t i = v13; i < sizeof(api); ++i) CHECK(((unsigned char*)&api)[i] == 0xa5);
     CHECK(ooa_transport_get_api(1, 2, v10, &old.table) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 1, sizeof(api), &api) == OOA_TRANSPORT_OK);
     CHECK(api.written_size == sizeof(api) && api.abi_minor >= 1);
@@ -362,6 +367,7 @@ int main(int argc, char** argv) {
     negotiate();
     ooa_transport* invalid;
     CHECK(api.create(0, &invalid) == OOA_TRANSPORT_INVALID_ARGUMENT && !invalid);
+    CHECK(api.create_dts_compatible(8, &invalid) == OOA_TRANSPORT_INVALID_ARGUMENT && !invalid);
     ac3(argv[1], 0);
     ac3(argv[2], 1);
     eac3_stream();

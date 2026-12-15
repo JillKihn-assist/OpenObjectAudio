@@ -56,7 +56,7 @@ using Bytes = std::span<const std::uint8_t>;
 #ifdef OOA_HAVE_CODED_TRACK
 cli::PacketCodec track_codec(std::string_view name) {
     using Params = const AVCodecParameters&;
-    if (name == "dts" || name == "dts-hd" || name == "dts-hd-2ch" || name == "dts-ace")
+    if (name == "dts" || name == "dts-compatible" || name == "dts-hd" || name == "dts-hd-2ch" || name == "dts-ace")
         return {"DTS", [](Params p) { return p.codec_id == AV_CODEC_ID_DTS; }, nullptr, true};
     if (name == "truehd")
         return {"TrueHD", [](Params p) { return p.codec_id == AV_CODEC_ID_TRUEHD; }, nullptr, true};
@@ -324,6 +324,8 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
                   << R"(,"packing":")" << packings[static_cast<unsigned>(core.packing)]
                   << R"(","core_rate_hz":)" << core.sample_rate << R"(,"core_samples":)" << core.samples
                   << R"(,"audio_mode":)" << core.audio_mode << R"(,"lfe":)" << core.lfe;
+        if (core.in_exss)
+            std::cout << R"(,"core_in_exss":true,"core_offset":)" << au.hd.assets[0].components[0].byte_offset;
         if (core.termination)
             std::cout << R"(,"core_padding_samples":)" << core.padding_samples()
                       << R"(,"core_output_samples":)" << core.samples + core.padding_samples();
@@ -337,7 +339,12 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
                   << R"(,"exss_ticks":)" << hd.duration_samples << R"(,"presentations":[)";
         for (unsigned i = 0; i < hd.presentation_count; ++i) {
             if (i) std::cout << ',';
-            std::cout << R"({"index":)" << i << R"(,"asset_mask":)" << hd.presentations[i].asset_masks[0] << '}';
+            const auto& p = hd.presentations[i];
+            std::cout << R"({"index":)" << i << R"(,"asset_mask":)" << p.asset_masks[0];
+            if (p.core_present)
+                std::cout << R"(,"compatible_core":{"substream":)" << p.core_substream
+                          << R"(,"asset":)" << p.core_asset << '}';
+            std::cout << '}';
         }
         std::cout << ']';
     }
@@ -351,6 +358,11 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
                       << R"(,"pcm_bits":)" << asset.pcm_bits;
         }
         for (const auto& component : std::span(asset.components).first(asset.component_count)) {
+            if (component.kind == DtsHdComponentKind::core) {
+                std::cout << R"(,"core_component_bytes":)" << component.byte_count
+                          << R"(,"core_sync_present":)" << component.sync_present;
+                continue;
+            }
             if (component.kind == DtsHdComponentKind::lbr) {
                 print_lbr(packet.subspan(au.exss_offset + component.byte_offset, component.byte_count),
                           component.header_bytes, hd);
@@ -849,22 +861,24 @@ std::size_t ac3_unit(Input& input, bool enhanced) {
 }
 
 void pack(Input& input, std::FILE* output, std::string_view format, std::ostream& summary,
-          std::uint16_t chunk_frames, std::optional<iec::UhdSequence> uhd) {
+          std::uint16_t chunk_frames, std::optional<iec::UhdSequence> uhd, std::optional<unsigned> presentation) {
     std::uint32_t type{};
     if (format == "ac3" || format == "eac3") type = OOA_TRANSPORT_AC3;
     else if (format == "dts") type = OOA_TRANSPORT_DTS_CORE;
     else if (format == "dts-hd") type = OOA_TRANSPORT_DTS_HD;
     else if (format == "dts-hd-2ch") type = OOA_TRANSPORT_DTS_HD_2CH;
     else if (format == "truehd") type = OOA_TRANSPORT_TRUEHD_MAT;
-    else if (!uhd) throw std::runtime_error("unknown transport format");
+    else if (!uhd && !presentation) throw std::runtime_error("unknown transport format");
 
     ooa_transport_api_v1 api{};
     ooa_transport* handle{};
-    const unsigned minor = uhd ? 3 : type == OOA_TRANSPORT_DTS_HD_2CH ? 2 : chunk_frames ? 1 : 0;
-    if (ooa_transport_get_api(1, minor, sizeof(api), &api) != OOA_TRANSPORT_OK ||
-        (uhd ? api.create_dts_uhd(uhd->channels, uhd->count, uhd->delay_factor, &handle)
-             : api.create(type, &handle)) != OOA_TRANSPORT_OK)
-        throw std::runtime_error("could not open the transport worker");
+    const unsigned minor = presentation ? 4 : uhd ? 3 : type == OOA_TRANSPORT_DTS_HD_2CH ? 2 : chunk_frames ? 1 : 0;
+    if (ooa_transport_get_api(1, minor, sizeof(api), &api) != OOA_TRANSPORT_OK)
+        throw std::runtime_error("transport ABI unavailable");
+    const auto opened = presentation ? api.create_dts_compatible(*presentation, &handle)
+                      : uhd ? api.create_dts_uhd(uhd->channels, uhd->count, uhd->delay_factor, &handle)
+                            : api.create(type, &handle);
+    if (opened != OOA_TRANSPORT_OK) throw std::runtime_error("could not open the transport worker");
     const std::unique_ptr<ooa_transport, decltype(api.destroy)> owner(handle, api.destroy);
     std::uint64_t units{}, bursts{}, total{}, reads{}, delivered{};
     std::uint32_t rate{};
@@ -928,9 +942,11 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
         while (drain()) {}
         if (delivered * channels * 2 != total) fail(input.offset, "incomplete carrier delivery");
     }
-    summary << R"({"format":")" << format << R"(","access_units":)" << units << R"(,"bursts":)" << bursts
+    summary << R"({"format":")" << (presentation ? "dts" : format)
+              << R"(","access_units":)" << units << R"(,"bursts":)" << bursts
               << R"(,"carrier_rate_hz":)" << rate << R"(,"carrier_channels":)" << channels
               << R"(,"bytes":)" << total;
+    if (presentation) summary << R"(,"core_presentation":)" << *presentation;
     if (uhd)
         summary << R"(,"bursts_per_au":)" << uhd->count << R"(,"delay_factor":)" << uhd->delay_factor;
     if (chunk_frames)
@@ -1205,6 +1221,7 @@ constexpr const char* usage =
     "DTS ACE is experimental. Multiple pairs keep coded order by default.\n"
 #endif
     "ooa_streams pack ac3|eac3|dts|dts-hd|dts-hd-2ch|truehd INPUT NEW.iec [--chunk-frames N]\n"
+    "ooa_streams pack dts-compatible INPUT NEW.iec --presentation N [--chunk-frames N]\n"
     "ooa_streams pack dts-uhd INPUT NEW.iec --delay-factor 1|2|4|8 [--bursts-per-au 1|2|4|8]\n"
     "    [--carrier-channels 2|8] [--chunk-frames N] [--coded-stream MP4_TRACK]\n"
     "Experimental raw DTS-UHD mapping. Defaults to 4 bursts and 8 carrier channels.\n"
@@ -1305,6 +1322,7 @@ int main(int argc, char** argv) {
     const bool decoding = action == "decode" && (dca || native_core || express || ace || format == "dts-xll");
     std::optional<std::uint64_t> preroll;
     const bool pack_uhd = packing && format == "dts-uhd";
+    const bool pack_core = packing && format == "dts-compatible";
     std::optional<unsigned> delay_factor, burst_count, carrier_channels;
     std::optional<std::uint16_t> chunk_frames;
     std::optional<unsigned> presentation;
@@ -1395,9 +1413,9 @@ int main(int argc, char** argv) {
             continue;
         }
 #endif
-        if (decoding && express && !presentation && std::string_view(argv[i]) == "--presentation") {
-            if (parse_count(argv[i + 1], presentation)) continue;
-            std::cerr << "expected a zero-based DTS Express presentation index\n";
+        if (((decoding && express) || pack_core) && !presentation && std::string_view(argv[i]) == "--presentation") {
+            if (parse_count(argv[i + 1], presentation) && (!pack_core || *presentation < 8)) continue;
+            std::cerr << "expected a zero-based DTS presentation index\n";
             return 2;
         }
 #ifdef OOA_HAVE_DTS_ACE
@@ -1430,6 +1448,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::optional<iec::UhdSequence> uhd;
+    if (pack_core && !presentation) {
+        std::cerr << "dts-compatible requires --presentation 0..7\n";
+        return 2;
+    }
     if (pack_uhd) {
         uhd = iec::UhdSequence{carrier_channels.value_or(8), burst_count.value_or(4), delay_factor.value_or(0)};
         if (!uhd->valid()) {
@@ -1454,7 +1476,7 @@ int main(int argc, char** argv) {
             output = std::fopen(argv[4], "wbx");
             if (!output) throw std::runtime_error("expected a new writable output file");
             std::ostringstream summary;
-            if (packing) pack(input, output, format, summary, chunk_frames.value_or(0), uhd);
+            if (packing) pack(input, output, format, summary, chunk_frames.value_or(0), uhd, presentation);
 #ifdef OOA_HAVE_DTS_ACE
             else if (ace) decode_ace(input, output, preroll, prediction.value_or(dts::ace::Prediction::uniform11),
                                      ace_source, summary);

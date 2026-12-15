@@ -21,12 +21,12 @@ def encode(ffmpeg, fmt, rate, channels, frames, kbps=None):
                                     '-strict', '-2', *bitrate, '-f', fmt, 'pipe:1'])
 
 
-def worker(tool, fmt, data, action='pack', reject=False):
+def worker(tool, fmt, data, action='pack', reject=False, options=()):
     with tempfile.TemporaryDirectory() as directory:
         src = Path(directory) / ('input.' + fmt)
         dst = Path(directory) / ('output.iec' if action == 'pack' else 'output.f32le')
         src.write_bytes(data)
-        result = subprocess.run([tool, action, fmt, src, dst], stdout=subprocess.PIPE,
+        result = subprocess.run([tool, action, fmt, src, dst, *options], stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE if reject else None)
         if reject:
             if result.returncode <= 0 or dst.exists():

@@ -12,7 +12,9 @@ from uuid import UUID
 from dts_ace import frame, spectral
 from dts_ace_mp4 import pair, track as ace_track
 from dts_express_container import express
+from dts_hd_mp4_cli import hd as core_track
 from dts_mp4_fixture import mp4, pcm_track, track
+from fixtures.dts_embedded import embedded, packet, split
 from truehd_eight import surround
 from truehd_probe import stereo
 from truehd_render_clock import stream
@@ -282,6 +284,47 @@ class Delivery(unittest.TestCase):
                              (4 * rate, 2, len(samples) * 16384))
             self.check_type_iv(path, data, 5, len(samples))
             self.run_tool(hdmi, '--wasapi-format', path, str(rate), '3', reject=True)
+
+    def test_compatible_core(self):
+        opts = ('--presentation', '0')
+        for name, kind, channels in [('ma-stereo', 19, 2), ('xxch-5', 20, 8), ('d4-history', 21, 8)]:
+            units = core_track(self.root / (name + '.dts')).samples
+            cores = b''.join(split(au)[0] for au in units)
+            source = b''.join(embedded(units, kind, channels))
+            path, _ = self.carrier('dts', cores)
+            reference = path.read_bytes()
+            for data in (cores, b''.join(units), source):
+                path, _ = self.carrier('dts-compatible', data, *opts)
+                self.assertTrue(path.read_bytes() == reference)
+            # Full Type IV retains the on-wire sync. Core extraction is explicit.
+            path, _ = self.carrier('dts-hd', source)
+            self.check_type_iv(path, source, 4, len(units))
+            self.reject_pack('dts', source)
+            self.reject_pack('dts-compatible', source)
+
+    def test_compatible_selection(self):
+        # Two independent stereo programmes with distinct subband amplitudes.
+        a, b, _ = core_track(self.root / 'core-varying.dts').samples
+        cores = [a, b]
+        both = packet(cores, order=(1, 0)) + packet(cores)
+        catalog = self.root / 'programmes.dts'
+        catalog.write_bytes(both)
+        entries = subprocess.check_output([streams, 'inspect', 'dts', catalog]).splitlines()
+        for line, order in zip(entries, ([1, 0], [0, 1])):
+            info = json.loads(line)
+            self.assertEqual([p['compatible_core']['asset'] for p in info['presentations']], [0, 1])
+            self.assertEqual([a['index'] for a in info['assets'] if a['core_sync_present']], order)
+        for i, core in enumerate(cores):
+            path, _ = self.carrier('dts-compatible', both, '--presentation', str(i))
+            chosen = path.read_bytes()
+            path, _ = self.carrier('dts', core * 2)
+            self.assertTrue(chosen == path.read_bytes())
+        opts = ('--presentation', '0')
+        for data in (packet(cores, links=(1, 0)), packet([a], sync=False),
+                     packet([a], links=(None,)), packet([a], declared=len(a) - 1),
+                     packet([a[:10]]), packet([a], rate=44100)):
+            self.reject_pack('dts-compatible', both + data, *opts)
+        self.reject_pack('dts-compatible', both, '--presentation', '2')
 
     def test_type_iv_sequence(self):
         # Pc = 0x411 can mean 512 ticks over eight lanes or 2048

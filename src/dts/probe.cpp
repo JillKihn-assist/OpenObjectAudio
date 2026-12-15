@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/dts_probe.hpp>
+#include "hd_layout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -61,7 +62,8 @@ std::string_view core_header(DtsFrame& frame, Bytes bytes) noexcept {
     std::array<std::uint8_t, core_prefix_size> h{};
     unpack(frame.packing, bytes, h);
     // The first two 14-bit words account for only 28 of the 32 sync bits.
-    if (h[3] != 1) return "invalid_dts_sync";
+    if ((frame.packing == DtsPacking::be14 || frame.packing == DtsPacking::le14) && h[3] != 1)
+        return "invalid_dts_sync";
 
     frame.termination = (h[4] & 0x80) == 0;
     frame.short_code = (h[4] >> 2) & 31;
@@ -112,6 +114,17 @@ std::string_view exss_header(DtsFrame& frame, Bytes bytes) noexcept {
 
 } // namespace
 
+std::string_view dts::read_embedded_core(Bytes component, DtsFrame& frame) noexcept {
+    if (component.size() < core_prefix_size) return "truncated_dts_core_header";
+    if (const auto error = core_header(frame, component); !error.empty()) return error;
+    // One synchronized Core frame per ExSS AU. No borrowing payload
+    // from the next coding component or splitting across access units.
+    if (frame.frame_bytes != component.size()) return "dts_exss_core_size_mismatch";
+    frame.bytes = component;
+    frame.in_exss = true;
+    return {};
+}
+
 DtsProbeResult probe_dts_frame(Bytes bytes, bool at_end) noexcept {
     if (at_end && bytes.empty()) return {DtsProbeStatus::end};
     if (bytes.size() < 4) return incomplete(at_end, 4, "truncated_dts_sync");
@@ -153,6 +166,11 @@ bool unpack_dts_core(const DtsFrame& frame, std::span<std::uint8_t> output) noex
     if (!size || frame.bytes.size() != size)
         return false;
     unpack(frame.packing, frame.bytes, output.first(frame.core_bytes));
+    if (frame.in_exss) {
+        // TS 102 114 §7.4.1. Restore only the destination copy.
+        constexpr std::uint8_t sync[]{0x7f, 0xfe, 0x80, 0x01};
+        std::ranges::copy(sync, output.begin());
+    }
     return true;
 }
 

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "iec61937_internal.hpp"
+#include "../dts/hd_layout.hpp"
 
 #include <ooa/bit_reader.hpp>
 #include <ooa/dts_probe.hpp>
 #include <ooa/eac3_access_unit.hpp>
 
+#include <algorithm>
 #include <optional>
 #include <utility>
 
@@ -150,14 +152,8 @@ Iec61937Result pack_iec61937_ac3(std::span<const std::uint8_t> access_unit) {
             au.info.sample_rate_hz, source_channels, blocks};
 }
 
-Iec61937Result pack_iec61937_dts_core(std::span<const std::uint8_t> input) {
-    const auto parsed = probe_dts_frame(input, true);
-    if (parsed.status == DtsProbeStatus::error) return {parsed.error};
-    const auto& frame = parsed.frame;
-    if (parsed.status != DtsProbeStatus::frame_ready || frame.kind != DtsFrameKind::core)
-        return {"expected a DTS core frame"};
-    if (parsed.consumed_bytes != input.size())
-        return {"trailing bytes after DTS core frame", parsed.consumed_bytes};
+namespace {
+Iec61937Result core_burst(const DtsFrame& frame) {
     if (frame.termination) return {"DTS termination frames are unsupported"};
 
     // IEC 61937-5 Table 1. The normal core coding window sets the period.
@@ -170,8 +166,9 @@ Iec61937Result pack_iec61937_dts_core(std::span<const std::uint8_t> input) {
     }
     if (frame.core_bytes > frame.samples * 4 - detail::iec61937_overhead)
         return {"DTS core frame exceeds burst capacity"};
+    auto input = frame.bytes;
     std::vector<std::uint8_t> normalized;
-    if (frame.packing != DtsPacking::be16) {
+    if (frame.in_exss || frame.packing != DtsPacking::be16) {
         normalized.resize(frame.core_bytes);
         if (!unpack_dts_core(frame, normalized)) return {"invalid DTS core packing"};
         input = normalized;
@@ -190,6 +187,54 @@ Iec61937Result pack_iec61937_dts_core(std::span<const std::uint8_t> input) {
             result.source_channels = channels[frame.audio_mode] + (frame.lfe != 0);
     }
     return result;
+}
+} // namespace
+
+Iec61937Result pack_iec61937_dts_core(std::span<const std::uint8_t> input) {
+    const auto parsed = probe_dts_frame(input, true);
+    if (parsed.status == DtsProbeStatus::error) return {parsed.error};
+    if (parsed.status != DtsProbeStatus::frame_ready || parsed.frame.kind != DtsFrameKind::core)
+        return {"expected a DTS core frame"};
+    if (parsed.consumed_bytes != input.size())
+        return {"trailing bytes after DTS core frame", parsed.consumed_bytes};
+    return core_burst(parsed.frame);
+}
+
+Iec61937Result pack_iec61937_dts_compatible(std::span<const std::uint8_t> input, unsigned index) {
+    const auto unit = inspect_dts_access_unit(input, true);
+    if (!unit.error.empty()) return {unit.error, unit.byte_offset};
+    if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != input.size())
+        return {"expected one DTS access unit", unit.consumed_bytes};
+    if (!unit.has_hd()) {
+        if (index) return {"standalone Core has one presentation"};
+        return core_burst(unit.core);
+    }
+
+    // TS 102 114 §7.5.2. The presentation points to an asset ID, not
+    // its position in the list of payloads. ExSS 0 is the only input here.
+    const auto& hd = unit.hd;
+    if (index >= hd.presentation_count) return {"DTS presentation unavailable", unit.exss_offset};
+    const auto& p = hd.presentations[index];
+    if (!p.core_present || p.core_substream || (hd.static_fields && !(p.asset_masks[0] & (1u << p.core_asset))))
+        return {"DTS presentation has no available compatible Core", unit.exss_offset};
+    const auto assets = std::span(hd.assets).first(hd.asset_count);
+    const auto asset = std::ranges::find(assets, p.core_asset, &DtsHdAsset::index);
+    if (asset == assets.end()) return {"missing DTS Core asset", unit.exss_offset};
+    if (!(asset->component_mask & static_cast<unsigned>(DtsHdComponentKind::core))) {
+        if (!p.core_asset && unit.has_core() && (asset->component_mask & 1)) return core_burst(unit.core);
+        return {"missing compatible DTS Core component", unit.exss_offset};
+    }
+    const auto& component = asset->components[0];
+    const auto at = unit.exss_offset + component.byte_offset;
+    if (!component.sync_present || (asset->component_mask & 0xf))
+        return {"expected a synchronized in-asset DTS Core", at};
+    if (unit.core.in_exss) return core_burst(unit.core);
+    DtsFrame frame;
+    if (const auto error = dts::read_embedded_core(input.subspan(at, component.byte_count), frame); !error.empty())
+        return {error, at};
+    if (hd.static_fields && frame.samples * hd.reference_clock != hd.duration_samples * frame.sample_rate)
+        return {"dts_substream_duration_mismatch", at};
+    return core_burst(frame);
 }
 
 } // namespace ooa

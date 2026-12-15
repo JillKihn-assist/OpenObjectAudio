@@ -12,6 +12,8 @@ import unittest
 from truehd_render_clock import stream
 from dts_cli import static_metadata
 from dts_express import wrap, content, subwoofer, tonal
+from dts_hd_mp4_cli import hd as core_track
+from fixtures.dts_embedded import embedded, packet, split
 from fixtures.dts_lbr_residual import chunk
 
 HERE = Path(__file__).parent
@@ -62,6 +64,34 @@ class DtsFiles(unittest.TestCase):
 
 
 class NativeCore(DtsFiles):
+    def test_in_asset_core(self):
+        for name, kind, channels, output in [('ma-stereo', 19, 2, 'dts-core'),
+                                              ('ma-stereo', 21, 2, 'dts-xll-core'),
+                                              ('fixed', 21, 8, 'dts-fixed-heights')]:
+            units = core_track(self.work / f'{name}.dts').samples
+            self.src.write_bytes(b''.join(units))
+            expected, reference = self.decode(codec=output)
+            if name == 'fixed':
+                # The 7.1 compatibility bed is coded independently of Core.
+                bed = self.decode(codec='dts-xll')
+            self.src.write_bytes(b''.join(embedded(units, kind, channels)))
+            info, actual = self.decode(codec=output)
+            self.assertEqual(info, expected)
+            self.assertTrue(any(reference) and actual == reference)
+            self.assertEqual(self.decode('--preroll', '1', codec=output)[1],
+                             reference[512 * info['channels'] * 4:])
+            if name == 'fixed':
+                self.assertEqual(self.decode(codec='dts-xll'), bed)
+            else:
+                self.decode(codec='dts-xll', code=1)
+
+        base = split(units[0])[0]
+        prefix = packet([base], channels=6)
+        for wrong in (packet([base], channels=2), packet([base], channels=6, sync=False),
+                      packet([base], channels=6, rate=44100), packet([base], channels=6, declared=191)):
+            self.src.write_bytes(prefix + wrong)
+            self.decode(codec='dts-core', code=1)
+
     def test_dual_mono_timing(self):
         self.src.write_bytes((self.work / 'core-varying.dts').read_bytes())
         _, stereo = self.decode(codec='dts-core')
@@ -107,6 +137,17 @@ class NativeCore(DtsFiles):
 
 
 class RearJoint(DtsFiles):
+    def test_in_asset_xxch(self):
+        for rate, name in [(48000, 'xxch-5'), (44100, '44100-xxch-5')]:
+            units = core_track(self.work / f'{name}.dts').samples
+            self.src.write_bytes(b''.join(units))
+            expected, reference = self.decode(codec='dts-hra')
+            self.src.write_bytes(b''.join(embedded(units, 20, 8, rate)))
+            info, actual = self.decode(codec='dts-hra')
+            self.assertEqual(info, expected)
+            self.assertTrue(actual == reference)
+            self.assertEqual(self.decode(codec='dts-core')[0]['channels'], 6)
+
     def test_numbering_controls(self):
         from dts_xxch_reference import compare, WaveError
 

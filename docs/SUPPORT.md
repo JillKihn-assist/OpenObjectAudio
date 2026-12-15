@@ -33,6 +33,7 @@
 | --- | --- | --- |
 | [DTS Core 与 DTS-HD](formats/dts.md) | 分帧、ExSS、XLL 导航。固定 FFmpeg 9.0.2 前缀启用 DCA 后，验证 Core、ES、96/24、HRA、MA、Express 的声道 PCM。文件配置可选取 MKV、MP4、MOV 编码流，支持[逐 AU 预卷](formats/dts.md#声道流预卷) | 有损分支与独立 WAV 的 LFE 和环绕差异见格式说明。IMAX 待独立验证。编码流模式保留所有编码样本 |
 | [DTS 原生 Core](formats/dts.md#原生-core-与-xll-残差) | ABI 1.17、Python、`ooa_streams decode dts-core`。可单独构建，支持常规帧、32 子带合成、LFE 64/128 倍插值。32、44.1、48 kHz 全频样本与定点参考对照 | 通过 ABI 1.18 单独查询 ADPCM 和高频 VQ。`dts-core` 保留兼容布局与采样率。ABI 1.41 支持[双单声道和终止帧](formats/dts.md#双单声道和终止帧)，[文件工具](formats/dts.md#core-文件选轨和跳转)支持裸流、MKV 和普通或分片 MP4 的选轨与区间导出，变长终止帧已验证裸流与 MKV |
+| [ExSS 内嵌 Core](formats/dts.md#exss-内嵌-core) | 原生解码覆盖构造 19 的 Core、20 的 XXCH 和 21 的 XLL，含 Core 残差、固定高度与对象。支持裸流、MKV、普通和分片 MP4 的选轨、编辑与跳转 | ExSS 0、单节目单资产、每 AU 一个完整同步 Core。多节目可按声明提取兼容载波。无同步分片、商业发行流待验证 |
 | [DTS-ES 和 96/24](formats/dts.md#原生-core-与-xll-残差) | ABI 1.19，`dts-es` 解出 XCh 后中置，`dts-96-24` 解出内嵌 X96 或外置 X96 配合 XCh 的 88.2 或 96 kHz PCM | XCh 要求 AMODE 9。X96 要求 44.1 或 48 kHz Core、D.9 和 VQ。零分配子带采用可复现的均匀噪声。128 倍低频插值已对照浮点参考 |
 | [原生 DTS Express](formats/dts.md#原生-dts-express) | ABI 1.21、Python、`ooa_streams decode dts-express` 与 `ooa render --dts-native-express`。LBR v8，8 至 48 kHz，含 5.1、带宽缩减、嵌入立体声的成组残差还原、预卷与快照。ABI 1.24、Python 和两种 CLI 均可[选择独立节目](formats/dts.md#express-节目选择)。ABI 1.40 可直接解码所选资产的[内嵌立体声](formats/dts.md#express-内嵌立体声)。支持裸流、MKV、普通和分片 MP4 的多采样率节目及区间导出 | 需第 9 章标准表。1/8 带宽含 TS1/TS2，Grid2 限中性值，44.1/48 kHz 独立立体声对支持可唯一解析的空间增益。每个所选节目限一个独立 LBR 资产。ECS 和延长帧已验证自写向量。多声道下混系数、跨组空间参数和多资产混合待支持。发行流仍需非静音对照 |
 | [原生 DTS-HD HRA](formats/dts.md#原生-dts-hd-hra) | ABI 1.20、Python、`ooa_streams decode dts-hra` 和 `ooa render --dts-native-hra`。44.1 或 48 kHz Core 配 XBR、内嵌或外置 XXCH、X96。覆盖 5.1、6.1、7.0、7.1，后环绕可合组或分组。支持 44.1/48/88.2/96 kHz 扬声器和 48 kHz 双耳区间导出 | ExSS 限单活动资产。XXCH 限侧环绕加后环绕。[联合编码](formats/dts.md#后环绕联合编码)可显式对照组内和 DCA 编号。低带第二组跨组引用、XBR 与 X96 同时使用待验证。有损低频与独立 WAV 存在差异 |
@@ -57,7 +58,7 @@
 | [DTS-UHD 随机访问](formats/dts-uhd-objects.md#按区间导出) | ABI 1.10 工作线程副本、C++20 宿主索引和 CLI 范围导出。裸流、普通和分片 MP4，与顺序输出逐样本对照 | 已建索引的 XLL 声道床、点对象与声场，双耳限 48 kHz 固定头位。动态头姿待验证。原生 Core/HD 快照见上行 |
 | [DTS-UHD 声道混合](formats/dts-uhd.md) | 默认检查 FTOC。可选 ABI 1.23、Python 和 `ooa_streams` 实验性 ACE 解码，单流集、44.1/48 kHz、自写 1/2/6/8/10 路波形和 234 AU 外部测试 | 宿主接收裸流或完整 AU，码流工具也支持 48 kHz 普通及分片 MP4。默认保留编码顺序。声道绑定完整时可渲染。掩蔽估算和多对立体声的自动绑定待独立参考 |
 | [AC-4](formats/ac4.md)、[MPEG-H](formats/mpegh.md) | 分别检查公共 TOC 前缀、MHAS 包头与载荷边界 | 音频解码与对象重构待实现 |
-| [IEC 61937](TRANSPORT_API.md) | 独立 C ABI 1.3，AC-3、E-AC-3/JOC、DTS Core、[DTS-HD 八通道与双通道](TRANSPORT_API.md#dts-hd-type-iv)、TrueHD MAT 封装、排空、按帧交付与离线检查 | 原始编码内容随载波保留。独立 XLL/LBR 及 [DTS-UHD 多突发](TRANSPORT_API.md#dts-uhd-多突发)限实验性封装。实时 MAT 2.0 编码待实现，HDMI 直通待实测 |
+| [IEC 61937](TRANSPORT_API.md) | 独立 C ABI 1.4，AC-3、E-AC-3/JOC、[DTS 兼容 Core](TRANSPORT_API.md#提取兼容-core)、[DTS-HD 八通道与双通道](TRANSPORT_API.md#dts-hd-type-iv)、TrueHD MAT 封装、排空、按帧交付与离线检查 | 原始编码内容随载波保留。独立 XLL/LBR 及 [DTS-UHD 多突发](TRANSPORT_API.md#dts-uhd-多突发)限实验性封装。实时 MAT 2.0 编码待实现，HDMI 直通待实测 |
 | macOS HDMI / DisplayPort | [`ooa_hdmi --check`](formats/hdmi.md) 核对载波、物理和虚拟格式，区分当前及可用路线 | 候选描述符用于诊断，接收端解码另验 |
 | Windows WASAPI | [跨平台生成 IEC 描述符](formats/hdmi.md)，Windows 端查询独占格式支持 | 已验证描述符字节与 Windows x64 交叉链接。实际驱动、时钟和接收端待验 |
 

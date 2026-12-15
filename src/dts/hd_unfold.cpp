@@ -35,8 +35,8 @@ std::optional<DtsPcmResult> HdUnfold::prepare(const DtsAccessUnitResult& unit,
     if (!channels) return {};
     // The native path resolves the frame due on this AU before unfolding.
     // DCA object extraction requires a complete, co-located frame.
-    if (unit.core.sample_rate != 48000 || asset.component_mask != 0x201 ||
-        asset.components[0].byte_count != asset.xll.byte_count || asset.xll_delay_frames ||
+    if (unit.core.sample_rate != 48000 || asset.component_mask != (unit.core.in_exss ? 0x210u : 0x201u) ||
+        asset.components[asset.first_extension_index()].byte_count != asset.xll.byte_count || asset.xll_delay_frames ||
         hd.rate != 48000 || hd.bits != 24 || hd.channels != channels ||
         hd.groups != (channels == 6 ? 0x00fu : 0x84bu) || hd.clock != 48000 || hd.duration != 512)
         return DtsPcmResult{.error = "unsupported DTS:X bed or timing, select compatibility_bed",

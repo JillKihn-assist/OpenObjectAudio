@@ -147,7 +147,7 @@ DtsPcmResult mute_interval(const HdLayout& layout) {
 DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const HdLayout& layout,
                         std::span<const CorePlane> core) try {
     const auto& asset = unit.hd.assets[0];
-    const auto& component = asset.components[0];
+    const auto& component = asset.components[asset.first_extension_index()];
     const auto& frame = asset.xll;
     if (!frame.navi_bytes ||
         frame.channel_sets > xll::max_sets || !frame.direct_speaker_mask || !frame.bands || frame.bands > 2)

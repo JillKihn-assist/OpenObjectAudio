@@ -98,6 +98,7 @@ struct ooa_transport {
     std::atomic<State> state{State::open};
     decltype(&ooa::pack_iec61937_ac3) pack{};
     std::optional<ooa::DtsHdBurstPacker> hd;
+    std::optional<unsigned> core_presentation;
     std::optional<Uhd> uhd;
     std::unique_ptr<ooa::TruehdMatPacker> mat;
     std::unique_ptr<OutputQueue> output;
@@ -152,6 +153,18 @@ ooa_transport_status OOA_TRANSPORT_CALL create_dts_uhd(std::uint32_t channels, s
     }
 }
 
+ooa_transport_status OOA_TRANSPORT_CALL create_dts_compatible(std::uint32_t presentation,
+                                                              ooa_transport** out) noexcept {
+    if (!out) return OOA_TRANSPORT_INVALID_ARGUMENT;
+    *out = nullptr;
+    if (presentation >= 8) return OOA_TRANSPORT_INVALID_ARGUMENT;
+    auto* handle = new (std::nothrow) ooa_transport;
+    if (!handle) return OOA_TRANSPORT_OUT_OF_MEMORY;
+    handle->core_presentation = presentation;
+    *out = handle;
+    return OOA_TRANSPORT_OK;
+}
+
 // Empty input is reserved for finish. Only MAT emits a pending tail.
 template<class Result>
 ooa_transport_status process(ooa_transport& h, std::span<const std::uint8_t> au,
@@ -192,7 +205,8 @@ ooa_transport_status process(ooa_transport& h, std::span<const std::uint8_t> au,
                 if (!error.empty()) return reject(error, h.offset);
             }
         } else if (!au.empty()) {
-            auto result = h.hd ? h.hd->push(au) : h.pack(au);
+            auto result = h.core_presentation ? ooa::pack_iec61937_dts_compatible(au, *h.core_presentation)
+                          : h.hd ? h.hd->push(au) : h.pack(au);
             if (!result.error.empty()) return reject(result.error, h.offset + result.byte_offset);
             // IEC 61937-3 §5.3.3 fixes the syncframe block count across bursts.
             if (h.ac3_blocks && h.ac3_blocks != result.blocks_per_syncframe)
@@ -292,13 +306,16 @@ ooa_transport_get_api(std::uint32_t major, std::uint32_t minor, std::uint32_t si
     if (!out) return OOA_TRANSPORT_INVALID_ARGUMENT;
     constexpr std::uint32_t v1_0 = offsetof(ooa_transport_api_v1, prepare_output);
     constexpr std::uint32_t v1_2 = offsetof(ooa_transport_api_v1, create_dts_uhd);
-    constexpr std::uint32_t v1_3 = sizeof(ooa_transport_api_v1);
-    const auto available = size >= v1_3 ? 3u : size >= v1_2 ? 2u : 0u;
-    if (major != OOA_TRANSPORT_ABI_MAJOR || size < v1_0 || minor > available)
+    constexpr std::uint32_t v1_3 = offsetof(ooa_transport_api_v1, create_dts_compatible);
+    constexpr std::uint32_t sizes[]{v1_0, v1_2, v1_2, v1_3, sizeof(ooa_transport_api_v1)};
+    static_assert(std::size(sizes) == OOA_TRANSPORT_ABI_MINOR + 1);
+    if (major != OOA_TRANSPORT_ABI_MAJOR || minor > OOA_TRANSPORT_ABI_MINOR || size < sizes[minor])
         return OOA_TRANSPORT_ABI_MISMATCH;
-    const ooa_transport_api_v1 api{available == 3 ? v1_3 : available == 2 ? v1_2 : v1_0, OOA_TRANSPORT_ABI_MAJOR,
+    auto available = OOA_TRANSPORT_ABI_MINOR;
+    while (size < sizes[available]) --available;
+    const ooa_transport_api_v1 api{sizes[available], OOA_TRANSPORT_ABI_MAJOR,
                                    available, create, push, finish, reset, destroy,
-                                   prepare_output, read_output, create_dts_uhd, push_sequence};
+                                   prepare_output, read_output, create_dts_uhd, push_sequence, create_dts_compatible};
     std::memcpy(out, &api, api.written_size);
     return OOA_TRANSPORT_OK;
 }

@@ -39,7 +39,7 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 | --- | --- | --- |
 | [AC-3 / E-AC-3 / JOC](docs/formats/eac3-joc.md) | 分帧、独立节目选择、基础声道解码、JOC 信号重构与 [OAMD 场景绑定](docs/formats/joc-scene-binding.md) | 基础 PCM、对象信号和空间渲染分别查询。支持的配置、相位模型和排除项见[首个稳定版本的候选范围](docs/PROFILE.md) |
 | [TrueHD](docs/formats/truehd.md) | 六档采样率的兼容呈现，最高 192 kHz。支持 MKV、MP4、分片与编辑列表 | 第四呈现的对象重构与渲染处于实验阶段，限 48 kHz。床、ISF、动态对象按来源绑定 |
-| [DTS Core、ES、96/24、Express、HD HRA / MA](docs/formats/dts.md) | [原生声道选轨与跳转](docs/formats/dts.md#core-文件选轨和跳转)、[Core 双单声道和终止帧](docs/formats/dts.md#双单声道和终止帧)、[Express 内嵌立体声](docs/formats/dts.md#express-内嵌立体声)、独立 XLL、[MA 声道床与固定 7.1.4 选轨](docs/formats/dts.md#带-core-的无损声道床与固定高度)、跨包恢复、[从首个无损帧起播](docs/formats/dts.md#从首个无损帧起播)和区间读取 | 各路径依赖不同的标准表和构建选项。[固定高度](docs/formats/dts.md#固定-714-的数值规则)与 [DTS-HD 动态对象](docs/formats/dts.md#dts-hd-objects-v1)分别验证 |
+| [DTS Core、ES、96/24、Express、HD HRA / MA](docs/formats/dts.md) | [原生声道选轨与跳转](docs/formats/dts.md#core-文件选轨和跳转)、[ExSS 内嵌 Core](docs/formats/dts.md#exss-内嵌-core)、[Core 双单声道和终止帧](docs/formats/dts.md#双单声道和终止帧)、[Express 内嵌立体声](docs/formats/dts.md#express-内嵌立体声)、独立 XLL、[MA 声道床与固定 7.1.4 选轨](docs/formats/dts.md#带-core-的无损声道床与固定高度)、跨包恢复、[从首个无损帧起播](docs/formats/dts.md#从首个无损帧起播)和区间读取 | 各路径依赖不同的标准表和构建选项。[固定高度](docs/formats/dts.md#固定-714-的数值规则)与 [DTS-HD 动态对象](docs/formats/dts.md#dts-hd-objects-v1)分别验证 |
 | [DTS-UHD XLL](docs/formats/dts-uhd-objects.md) | 多呈现、声道床、点对象、Ambisonics 声场、交互调节与随机访问 | [双频带](docs/formats/dts-uhd-objects.md#双频带波形重构)支持 128、176.4、192 kHz。普通和分片 MP4 的 `dtsy` 轨可用后两档。双耳限 48 kHz |
 | [DTS-UHD ACE](docs/formats/dts-uhd.md) | 实验性完整声道混合解码，输出编码顺序的波形和绑定状态 | 启用 `--with-dts-ace`。声道身份完整时才可渲染 |
 | [ADM / BW64](docs/formats/adm-bw64.md) | 节目与轨道选择、极坐标和 Cartesian 点对象、DirectSpeakers、分数采样时序、随机读取 | C 接口读取，实验性 C++ SDK 另提供写出能力 |
@@ -79,7 +79,7 @@ Moonwake 是首个集成客户端。OOA 独立维护源码、接口、测试与�
 
 ## 传输与设备
 
-独立的 [`ooa_transport_host`](docs/TRANSPORT_API.md) 使用 C ABI 1.3，将已有的 AC-3、E-AC-3/JOC、DTS Core、DTS-HD 和 TrueHD 压缩数据封装为 IEC 61937 载波。[DTS-HD Type IV](docs/TRANSPORT_API.md#dts-hd-type-iv) 可选择八通道或双通道载波，支持 32、44.1、48 kHz 基础时钟。TrueHD 使用 MAT 1.0。宿主可按完整周期或指定帧数取数据。
+独立的 [`ooa_transport_host`](docs/TRANSPORT_API.md) 使用 C ABI 1.4，将已有的 AC-3、E-AC-3/JOC、DTS Core、DTS-HD 和 TrueHD 压缩数据封装为 IEC 61937 载波。[DTS-HD Type IV](docs/TRANSPORT_API.md#dts-hd-type-iv) 可选择八通道或双通道载波，支持 32、44.1、48 kHz 基础时钟。旧接收机可按节目[提取兼容 Core](docs/TRANSPORT_API.md#提取兼容-core)。TrueHD 使用 MAT 1.0。宿主可按完整周期或指定帧数取数据。
 
 [DTS-UHD 多突发](docs/TRANSPORT_API.md#dts-uhd-多突发)提供实验性离线封装。工具可从裸流、普通 MP4 或分片 MP4 读取压缩帧，每帧拆为 1、2、4 或 8 个突发。接收机互通待验证。
 

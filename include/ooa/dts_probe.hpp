@@ -32,6 +32,10 @@ struct DtsFrame {
     unsigned exss_index{};
     bool large_header{};
     std::size_t header_bytes{}; // Includes sync and header CRC.
+
+    // Set by AU inspection for a Core component inside ExSS. bytes still
+    // points at the transmitted 0x02b09261 sync, unpack restores 0x7ffe8001.
+    bool in_exss{};
 };
 
 enum class DtsProbeStatus { need_more, frame_ready, end, error };

@@ -24,7 +24,7 @@ extern "C" {
 #endif
 
 #define OOA_TRANSPORT_ABI_MAJOR 1u
-#define OOA_TRANSPORT_ABI_MINOR 3u
+#define OOA_TRANSPORT_ABI_MINOR 4u
 
 typedef int32_t ooa_transport_status;
 enum {
@@ -133,6 +133,11 @@ typedef struct {
     /* Accepts all handle types. OUTPUT_FULL leaves the AU unconsumed. */
     ooa_transport_status(OOA_TRANSPORT_CALL* push_sequence)(ooa_transport*, const uint8_t* au,
         uint32_t byte_count, ooa_transport_sequence*);
+
+    /* ABI 1.4. Supply complete DTS AUs to push. Extract the selected
+       presentation's backward-compatible Core as IEC type I, II or III.
+       Index 0..7, fixed until destroy. A standalone Core uses index 0. */
+    ooa_transport_status(OOA_TRANSPORT_CALL* create_dts_compatible)(uint32_t presentation, ooa_transport** out);
 } ooa_transport_api_v1;
 
 /* Returns the largest complete table fitting table_size (at least the

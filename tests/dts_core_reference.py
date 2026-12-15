@@ -6,6 +6,32 @@ import struct
 import subprocess
 
 from streams_oracle import encode, worker
+from fixtures.dts_embedded import embedded
+
+
+def in_asset(tool, ff, data, rate, channels, original):
+    units = []
+    pos = 0
+    while pos < len(data):
+        if data[pos:pos + 4] != bytes.fromhex('7ffe8001'):
+            raise AssertionError('expected BE16 Core')
+        size = 1 + (int.from_bytes(data[pos+5:pos+8], 'big') >> 4 & 0x3fff)
+        units.append(data[pos:pos+size])
+        pos += size
+    source = b''.join(embedded(units, 19, channels, rate))
+    if worker(tool, 'dts-core', source, 'decode')[0] != original:
+        raise AssertionError('in-asset Core PCM differs from the separate substream')
+    # Compare the recovered IEC bytes with the muxer's original input.
+    # A 512-sample carrier reserves 16 bytes for the preamble and gap.
+    oversized = max(map(len, units)) > 2032
+    wire = worker(tool, 'dts-compatible', source, reject=oversized, options=('--presentation', '0'))
+    if oversized:
+        return 0
+    reference = subprocess.check_output([*ff, '-f', 'dts', '-i', 'pipe:0', '-c:a', 'copy',
+                                         '-f', 'spdif', 'pipe:1'], input=data)
+    if len(reference) != 2048 * len(units) or wire != reference:
+        raise AssertionError('recovered Core carrier differs from FFmpeg spdif')
+    return len(reference)
 
 
 def dual_mono(tool, ff, data, rate):
@@ -35,6 +61,7 @@ def compare(tool, ffmpeg):
                5: ['FL', 'FR', 'FC', 'Ls', 'Rs'], 6: ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs']}
     frames = 512 * 16
     signal_samples, sub_samples, mono_samples, peak = 0, 0, 0, 0
+    bursts, transmitted = 0, 0
     for rate in (32000, 44100, 48000):
         for kbps in (768, 1509):
             for count, roles in layouts.items():
@@ -45,6 +72,9 @@ def compare(tool, ffmpeg):
                 raw, info = worker(tool, 'dts-core', data, 'decode')
                 if (info['sample_rate'], info['frames'], info['speakers']) != (rate, frames, roles):
                     raise AssertionError(f'{label}: {info}')
+                size = in_asset(tool, ff, data, rate, count, raw)
+                bursts += bool(size)
+                transmitted += size
                 command = ['-f', 'dts', '-i', 'pipe:0', '-f', 'f32le', 'pipe:1']
                 fixed = subprocess.check_output([*ff, '-flags', '+bitexact', *command], input=data)
                 if len(raw) != len(fixed) or len(raw) != count * frames * 4:
@@ -72,6 +102,7 @@ def compare(tool, ffmpeg):
     print(f'30 streams, {signal_samples} primary samples exact, '
           f'{sub_samples} LFE samples with peak difference {peak:g} Q23 units')
     print(f'6 dual-mono streams, {mono_samples} selected A+B samples exact')
+    print(f'30 in-asset Core streams matched separate PCM, {bursts} IEC streams, {transmitted} bytes exact')
 
 
 if __name__ == '__main__':

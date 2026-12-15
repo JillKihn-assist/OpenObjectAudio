@@ -179,6 +179,8 @@ struct DtsDecoder::State {
                     .failure = Failure::framing, .error_offset = unit.byte_offset};
         if (unit.consumed_bytes != bytes.size())
             return {.error = "trailing bytes after DTS access unit", .failure = Failure::framing, .error_offset = unit.consumed_bytes};
+        if (unit.core.in_exss)
+            return {.error = "embedded DTS-HD Core requires the native reader", .failure = Failure::unsupported};
         if (const auto error = configure_hd(unit, hd); !error.empty())
             return {.error = error, .failure = Failure::unsupported};
         dts::HdExtension extension;

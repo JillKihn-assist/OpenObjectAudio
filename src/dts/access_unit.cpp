@@ -61,6 +61,19 @@ DtsAccessUnitResult inspect_dts_access_unit(Bytes bytes, bool at_end) noexcept {
     if (extension.status == DtsHdStatus::error) return invalid(unit.exss_offset, extension.error);
     unit.hd = extension.frame;
     if (unit.hd.index) return invalid(unit.exss_offset, "expected_dts_exss_zero");
+    const auto& asset = unit.hd.assets[0];
+    const auto& component = asset.components[0];
+    const auto& presentation = unit.hd.presentations[0];
+    // Table E-2, constructions 19..21. A multi-asset directory requires
+    // presentation selection. Never substitute its first Core by position.
+    if (!unit.has_core() && unit.hd.asset_count == 1 && unit.hd.presentation_count == 1 &&
+        asset.index == 0 && (!unit.hd.static_fields || presentation.asset_masks[0] == 1) &&
+        component.kind == DtsHdComponentKind::core && component.sync_present) {
+        if (asset.component_mask & 0x00f) return invalid(component.byte_offset, "conflicting_dts_core_location");
+        const auto data = bytes.subspan(component.byte_offset, component.byte_count);
+        if (const auto error = dts::read_embedded_core(data, unit.core); !error.empty())
+            return invalid(component.byte_offset, error);
+    }
     if (unit.has_core() && unit.hd.static_fields &&
         unit.core.samples * unit.hd.reference_clock != unit.hd.duration_samples * unit.core.sample_rate)
         return invalid(unit.exss_offset, "dts_substream_duration_mismatch");
@@ -126,9 +139,7 @@ std::string_view configure_hd(const DtsAccessUnitResult& unit, HdLayout& hd) noe
     if (asset.index != 0 || (frame.static_fields && frame.presentations[0].asset_masks[0] != 1))
         return "expected active DTS-HD asset 0";
     if (const auto error = hd.configure(frame, asset); !error.empty()) return error;
-    // TS 102 114 table 7-15. The supported presentation uses a separate
-    // Core substream when present.
-    if ((asset.component_mask & 0x010) || asset.coding_mode == 3)
+    if (((asset.component_mask & 0x010) && !unit.core.in_exss) || asset.coding_mode == 3)
         return "unsupported DTS-HD embedded Core or auxiliary asset";
     if ((asset.component_mask & 0x001) && !unit.has_core())
         return "DTS-HD asset requires a Core substream";

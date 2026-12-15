@@ -57,7 +57,8 @@ CoreExtensions read_extensions(const DtsAccessUnitResult& unit, std::span<const 
     const auto& asset = unit.hd.assets[0];
     CoreExtensions streams;
     unsigned mask{};
-    for (const auto& component : std::span(asset.components).first(asset.component_count)) {
+    const auto parts = std::span(asset.components).first(asset.component_count);
+    for (const auto& component : parts.subspan(asset.first_extension_index())) {
         const auto bytes = exss.subspan(component.byte_offset, component.byte_count);
         switch (component.kind) {
         case DtsHdComponentKind::x96: streams.x96 = bytes; break;
@@ -118,6 +119,8 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
         throw dual ? std::string_view("unsupported_dts_core_missing_dual_mono")
                    : std::string_view("unsupported_dts_core_select_dual_mono");
     if (frame.termination && unit.has_hd()) throw std::string_view("unsupported_dts_hd_termination");
+    if (frame.in_exss && frame.extension_present)
+        throw std::string_view("unsupported_dts_nested_core_extension");
     const bool bed = output_ == Output::xll || output_ == Output::fixed_heights || output_ == Output::objects;
     const auto& asset = unit.hd.assets[0];
     auto exss = bytes.subspan(unit.exss_offset);
@@ -145,6 +148,7 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
     const bool embedded_xxch = hra && frame.extension_present && frame.extension_id == 6;
     const bool use_external = (hra && unit.has_hd()) || (output_ == Output::x96 &&
         (asset.component_mask & static_cast<unsigned>(DtsHdComponentKind::x96)));
+    const bool core_asset = frame.in_exss && asset.component_mask == static_cast<unsigned>(DtsHdComponentKind::core);
     CoreExtensions external;
     if ((hra || output_ == Output::x96) && frame.sample_rate != 44100 && frame.sample_rate != 48000)
         throw std::string_view("unsupported_dts_extension_clock");
@@ -152,6 +156,9 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
         if (const auto error = configure_hd(unit, extension_layout_); !error.empty())
             return {.error = error, .failure = Failure::unsupported};
         external = read_extensions(unit, exss, !hra);
+    } else if (core_asset) {
+        if (const auto error = extension_layout_.configure(unit.hd, asset); !error.empty())
+            return {.error = error, .failure = Failure::unsupported};
     } else {
         if (hra && !embedded_xxch) throw std::string_view("unsupported_dts_hra_carrier");
         extension_layout_ = {};
@@ -184,8 +191,9 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
         return {.error = "DTS Core configuration changed, reset required", .failure = Failure::unsupported};
     const auto bands = subbands_.decode(frame, extension, external);
     const auto roles = bands.roles;
-    if (use_external && (extension_layout_.rate != rate || !extension_layout_.matches(unit, frames, rate) ||
-                         !matches_core(extension_layout_, roles, frame.lfe != 0)))
+    if ((use_external || core_asset) &&
+        (extension_layout_.rate != rate || !extension_layout_.matches(unit, frames, rate) ||
+         !matches_core(extension_layout_, roles, frame.lfe != 0)))
         throw std::string_view("invalid_dts_extension_layout");
     if (rate_ && (double_rate ? filters96_.size() : filters_.size()) != roles.size())
         throw std::string_view("unsupported_dts_core_channel_change");

@@ -13,8 +13,9 @@ XllBuffer::XllBuffer(const XllBuffer& source)
 
 XllBuffer::Selection XllBuffer::select(DtsHdAsset& asset, Bytes exss) {
     using namespace std::string_view_literals;
-    auto& component = asset.components[0];
-    if (asset.component_count != 1 || component.kind != DtsHdComponentKind::xll)
+    const auto index = asset.first_extension_index();
+    auto& component = asset.components[index];
+    if (asset.component_count != index + 1 || component.kind != DtsHdComponentKind::xll)
         throw "unsupported_dts_xll_components"sv;
     const bool transition = stream_ && *stream_ != asset.xll_stream_id;
     if (transition) *this = {};

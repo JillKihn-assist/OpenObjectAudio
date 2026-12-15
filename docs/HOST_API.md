@@ -125,6 +125,8 @@ ABI 1.24 支持[按节目选择](formats/dts.md#express-节目选择)。先对 `
 
 ### 原生 DTS Core 系列
 
+宿主可直接提交含 [ExSS 内嵌 Core](formats/dts.md#exss-内嵌-core) 的完整 AU。构造 19 用 `OOA_DTS_NATIVE_CORE_V1`，20 用 `OOA_DTS_NATIVE_HRA_V1`，21 按所需输出选择原生 XLL 主床、固定高度或 HD 对象。输入字节坐标以整个 AU 为准。渲染前的原始同步字由库处理。压缩输出另见[传输 ABI 1.4](TRANSPORT_API.md#提取兼容-core)。
+
 ABI 1.17 增加四种显式呈现，ABI 1.19 增加 DTS-ES 和 96/24，ABI 1.20 增加 HRA。构建时启用 `OOA_BUILD_STREAMS`，用 `OOA_DTS_CORE_TABLES_DIR` 指定通过校验的 DTS Core 表目录。宿主按上表分别查询所需的能力标志。
 
 ```c

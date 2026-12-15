@@ -11,7 +11,7 @@ struct DtsAccessUnitResult {
     std::size_t consumed_bytes{}, required_bytes{};
     std::size_t byte_offset{}; // Start of the failing substream or alignment.
     std::string_view error{};
-    DtsFrame core{}; // Borrows the input.
+    DtsFrame core{}; // Separate substream or a single synchronized ExSS asset. Borrows the input.
     DtsHdFrame hd{};
     std::size_t exss_offset{};
     [[nodiscard]] bool has_core() const noexcept { return core.frame_bytes != 0; }

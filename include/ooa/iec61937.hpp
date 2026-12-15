@@ -40,4 +40,9 @@ struct Iec61937Result {
 // Both byte orders and 14-bit packing are normalized to the core bitstream.
 [[nodiscard]] Iec61937Result pack_iec61937_dts_core(std::span<const std::uint8_t> frame);
 
+// Select the backward-compatible Core declared by one DTS-HD presentation.
+// A standalone Core is presentation zero. Extensions stay out of this carrier.
+[[nodiscard]] Iec61937Result pack_iec61937_dts_compatible(std::span<const std::uint8_t> access_unit,
+                                                         unsigned presentation);
+
 } // namespace ooa
