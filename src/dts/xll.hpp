@@ -30,10 +30,6 @@ struct Fields {
     }
 };
 
-// Tables 7-9 and 8-5.
-inline constexpr unsigned rates[]{8000, 16000, 32000, 64000, 128000, 22050, 44100, 88200,
-                                  176400, 352800, 12000, 24000, 48000, 96000, 192000, 384000};
-
 // The direct mapping is inspected before ExSS inheritance is available.
 // A decoder can revisit the embedded matrix while the AU is alive.
 struct Mapping {

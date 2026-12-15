@@ -11,4 +11,15 @@ namespace ooa {
 // must fit. Framing and ExSS navigation are checked, audio stays encoded.
 [[nodiscard]] Iec61937Result pack_iec61937_dts_hd(std::span<const std::uint8_t> access_unit);
 
+// In a stream, ExSS headers that omit static fields inherit the last
+// declared duration. Until that first declaration the Core sets the period.
+class DtsHdBurstPacker {
+  public:
+    [[nodiscard]] Iec61937Result push(std::span<const std::uint8_t> access_unit);
+    void reset() noexcept { declared_samples_ = 0; }
+
+  private:
+    unsigned declared_samples_{};
+};
+
 } // namespace ooa

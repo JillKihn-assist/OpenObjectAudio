@@ -12,7 +12,6 @@ namespace {
 using Bytes = std::span<const std::uint8_t>;
 using Kind = DtsHdComponentKind;
 struct Failure { std::string_view reason; };
-using dts::xll::rates;
 
 unsigned bit_count(unsigned mask) {
     return static_cast<unsigned>(std::popcount(mask));
@@ -113,7 +112,7 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
         const auto channels = fields.read(4) + 1;
         if (fields.read(channels) != (1U << channels) - 1) xll.has_core_residual = true;
         fields.skip(5 + 5);
-        const auto rate = rates[fields.read(4)];
+        const auto rate = dts_hd_sample_rates[fields.read(4)];
         // §8.3.1 defines the encoded count per band of the first channel set.
         if (i == 0 && rate <= 48000 && xll.samples_per_segment > 256)
             throw Failure{"xll_segment_samples"};
@@ -286,7 +285,7 @@ void read_mapping(Fields& fields, DtsHdAsset& asset, bool& stereo, bool& six) {
     if (fields.read(1)) fields.skip(24);
     if (fields.read(1)) fields.skip((fields.read(10) + 1) * 8);
     asset.pcm_bits = fields.read(5) + 1;
-    asset.sample_rate = rates[fields.read(4)];
+    asset.sample_rate = dts_hd_sample_rates[fields.read(4)];
     asset.channels = fields.read(8) + 1;
     asset.one_to_one = fields.read(1);
     if (!asset.one_to_one) {

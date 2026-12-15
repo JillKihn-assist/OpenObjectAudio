@@ -108,7 +108,8 @@ Iec61937Result pack_iec61937_ac3(std::span<const std::uint8_t> access_unit) {
     Eac3SyncframeReader reader(access_unit);
     std::vector<std::uint8_t> normalized;
     std::optional<unsigned> bsmod;
-    unsigned blocks = 0;
+    std::uint8_t blocks{};
+    std::uint32_t source_channels{};
     while (reader.position() < access_unit.size()) {
         const auto parsed = reader.next();
         const auto& header = parsed.frame.header;
@@ -121,12 +122,19 @@ Iec61937Result pack_iec61937_ac3(std::span<const std::uint8_t> access_unit) {
                 std::swap(words[i], words[i + 1]);
             frame = words;
         }
+        // ETSI TS 102 366, acmod. Each time group repeats the same
+        // configuration. Dependent streams may add or replace channels.
+        if (!offset && au.info.independent_substreams == 1 && !au.info.dependent_substreams) {
+            constexpr unsigned channels[]{2, 1, 2, 3, 3, 4, 4, 5};
+            source_channels = channels[header.audio_coding_mode] + header.lfe_on;
+        }
         if (header.stream_type == Eac3StreamType::ac3_core) {
             if (au.info.syncframe_count != 1)
                 return {"AC-3 requires one standalone syncframe", header.frame_bytes};
             const auto pc = static_cast<std::uint16_t>(1 | ((frame[5] & 7) << 8));
             return {{}, 0, detail::pack_iec61937_be(frame, header.sample_rate_hz, 2, 1536,
-                                                   pc, static_cast<std::uint16_t>(frame.size() * 8))};
+                                                   pc, static_cast<std::uint16_t>(frame.size() * 8)),
+                    header.sample_rate_hz, source_channels, header.audio_blocks};
         }
         if (header.stream_type == Eac3StreamType::dependent || header.substream_id != 0) continue;
         if (blocks && blocks != header.audio_blocks)
@@ -138,7 +146,8 @@ Iec61937Result pack_iec61937_ac3(std::span<const std::uint8_t> access_unit) {
     if (!normalized.empty()) access_unit = normalized;
     const auto pc = static_cast<std::uint16_t>(21 | (bsmod.value_or(0) << 8));
     return {{}, 0, detail::pack_iec61937_be(access_unit, au.info.sample_rate_hz * 4, 2,
-                                           enhanced_frames, pc, static_cast<std::uint16_t>(access_unit.size()))};
+                                           enhanced_frames, pc, static_cast<std::uint16_t>(access_unit.size())),
+            au.info.sample_rate_hz, source_channels, blocks};
 }
 
 Iec61937Result pack_iec61937_dts_core(std::span<const std::uint8_t> input) {
@@ -167,9 +176,20 @@ Iec61937Result pack_iec61937_dts_core(std::span<const std::uint8_t> input) {
         if (!unpack_dts_core(frame, normalized)) return {"invalid DTS core packing"};
         input = normalized;
     }
-    return {{}, 0, detail::pack_iec61937_be(input, frame.sample_rate, 2,
-                                           static_cast<std::uint16_t>(frame.samples), pc,
-                                           static_cast<std::uint16_t>(frame.core_bytes * 8))};
+    Iec61937Result result;
+    result.burst = detail::pack_iec61937_be(input, frame.sample_rate, 2,
+                                            static_cast<std::uint16_t>(frame.samples), pc,
+                                            static_cast<std::uint16_t>(frame.core_bytes * 8));
+    // ETSI TS 102 114 Tables 5-4 and 5-11. XCH and XXCH extend the
+    // layout at the Core rate. AMODE 16..63 are user-defined.
+    if (!frame.extension_present || frame.extension_id == 0 || frame.extension_id == 6)
+        result.source_rate_hz = frame.sample_rate;
+    if (!frame.extension_present) {
+        constexpr unsigned channels[]{1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7, 8, 8};
+        if (frame.audio_mode < std::size(channels))
+            result.source_channels = channels[frame.audio_mode] + (frame.lfe != 0);
+    }
+    return result;
 }
 
 } // namespace ooa

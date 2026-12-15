@@ -286,7 +286,8 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
     // Table 8-5. A set must match the clock directly. Interpolation,
     // replacement sets and explicit mapping matrices are outside this profile.
     if ((set.storage_bits != 16 && set.storage_bits != 24) || set.bits < 16 || set.bits > set.storage_bits ||
-        rates[frequency] != sample_rate || sample_rate > (carrier == Carrier::bed ? 192000U : 96000U) ||
+        dts_hd_sample_rates[frequency] != sample_rate ||
+        sample_rate > (carrier == Carrier::bed ? 192000U : 96000U) ||
         fields.read(4))
         throw std::string_view("unsupported_dts_xll_set");
     bool embedded{};

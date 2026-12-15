@@ -101,7 +101,7 @@ void decode(const Bytes& bytes, Example cfg) {
     frame.scalable_lsb = cfg.scalable;
     frame.mask_bits = 11;
     xll::Bytes data = bytes;
-    auto set = xll::read_set(data, frame, xll::rates[cfg.rate_code], xll::Carrier::bed);
+    auto set = xll::read_set(data, frame, dts_hd_sample_rates[cfg.rate_code], xll::Carrier::bed);
     CHECK(set.bands == 2 && set.channels == 2);
     std::int32_t samples[4][2 * segment_samples]{};
     for (unsigned ch = 0; ch < set.channels; ++ch) {

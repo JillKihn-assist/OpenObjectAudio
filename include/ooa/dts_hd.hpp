@@ -9,6 +9,11 @@
 
 namespace ooa {
 
+// ETSI TS 102 114 Tables 7-9 and 8-5. ExSS and XLL use the same indices.
+inline constexpr std::array<unsigned, 16> dts_hd_sample_rates{
+    8000, 16000, 32000, 64000, 128000, 22050, 44100, 88200,
+    176400, 352800, 12000, 24000, 48000, 96000, 192000, 384000};
+
 enum class DtsHdFold { none, explicit_rows, position, components, mixed };
 
 // Values match the ExSS portion of ETSI TS 102 114, Table 7-15.

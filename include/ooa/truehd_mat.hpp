@@ -26,6 +26,8 @@ class TruehdMatPacker {
     // Stuff the unused portion of the final period, preserving every AU.
     // Repeated calls emit nothing. Reset after an error or before a new stream.
     [[nodiscard]] TruehdMatResult finish();
+    [[nodiscard]] bool pending() const noexcept { return cursor_ != 0; }
+    [[nodiscard]] unsigned source_rate() const noexcept { return probe_.presentations().sample_rate; }
     void reset() noexcept;
 
   private:

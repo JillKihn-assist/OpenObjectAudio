@@ -24,6 +24,9 @@ struct Iec61937Result {
     std::string_view error{}; // Empty on success. Errors refer to static strings.
     std::size_t byte_offset{}; // Failing input frame or boundary.
     Iec61937Burst burst{}; // Owned output on success, empty on error.
+    // Zero when the requested presentation depends on an extension or asset.
+    std::uint32_t source_rate_hz{}, source_channels{};
+    std::uint8_t blocks_per_syncframe{}; // AC-3 / E-AC-3 primary.
 };
 
 // Offline packing checks framing and transport fields. The coded audio,

@@ -3,8 +3,8 @@
 
 #include "iec61937_internal.hpp"
 
+#include <ooa/dts_hd.hpp>
 #include <ooa/dts_hd_burst.hpp>
-#include <ooa/eac3_access_unit.hpp>
 #include <ooa/truehd_mat.hpp>
 
 #include <algorithm>
@@ -23,6 +23,18 @@ struct Inspection {
     Format format{};
     std::uint32_t rate_hz{};
     std::uint16_t channels{}, min_frames{}, max_frames{};
+    std::uint32_t source_rate_hz{}; // Zero when extension or presentation selection is needed.
+    std::uint32_t source_channels{}; // Zero for unknown or varying configurations.
+    std::uint64_t access_units{};
+    std::uint64_t carrier_frames() const noexcept { return channels ? bytes / (2 * channels) : 0; }
+
+    bool permits_source_rate(std::uint32_t hz) const noexcept {
+        if (source_rate_hz) return hz == source_rate_hz;
+        if (format == Format::dts_core) return hz == rate_hz || hz == 2 * rate_hz;
+        if (format == Format::dts_hd)
+            return std::ranges::find(dts_hd_sample_rates, hz) != dts_hd_sample_rates.end();
+        return false;
+    }
 
     void accept(const Iec61937Burst& burst) {
         if (!periods) {
@@ -75,6 +87,8 @@ class MatInspection {
             if (unit.size() == unit_bytes) {
                 const auto error = check(packer.push(unit), out);
                 if (!error.empty()) return error;
+                out.source_rate_hz = packer.source_rate();
+                ++out.access_units;
                 unit.clear();
             }
         }
@@ -108,6 +122,7 @@ class MatInspection {
         return out;
     };
     std::optional<MatInspection> mat;
+    DtsHdBurstPacker hd;
     std::uint8_t blocks{};
     std::vector<std::uint8_t> wire, au;
     const auto read_to = [&](std::size_t end) {
@@ -126,12 +141,20 @@ class MatInspection {
         if (word(wire, 0) != 0xf872 || word(wire, 2) != 0x4e1f) return fail("invalid IEC sync");
         const auto pc = word(wire, 4), pd = word(wire, 6);
         Format format;
+        unsigned period;
         switch (pc & 31) {
-        case 1: format = Format::ac3; break;
-        case 21: format = Format::eac3; break;
-        case 11: case 12: case 13: format = Format::dts_core; break;
-        case 17: format = Format::dts_hd; break;
-        case 22: format = Format::truehd_mat; break;
+        case 1: format = Format::ac3; period = 1536 * 4; break;
+        case 21: format = Format::eac3; period = 6144 * 4; break;
+        case 11: case 12: case 13:
+            format = Format::dts_core;
+            period = (512 * 4u) << ((pc & 31) - 11);
+            break;
+        case 17:
+            if (pc != 0x411 && pc != 0x511) return fail("unsupported DTS-HD period");
+            format = Format::dts_hd;
+            period = pc == 0x411 ? 32768 : 65536;
+            break;
+        case 22: format = Format::truehd_mat; period = detail::mat::period; break;
         default: return fail("unsupported IEC data type");
         }
         if ((out.periods || mat) && out.format != format) return fail("IEC format changed");
@@ -150,7 +173,9 @@ class MatInspection {
         const bool bits = format == Format::ac3 || format == Format::dts_core;
         if (!pd || (bits && pd % 8)) return fail("invalid IEC length");
         const auto payload = bits ? pd / 8 : pd;
-        if (!read_to(8 + payload + (payload & 1))) return fail("truncated IEC payload");
+        // Never let a malformed length consume the following period.
+        if (payload > period - detail::iec61937_overhead) return fail("invalid IEC length");
+        if (!read_to(period)) return fail("truncated IEC period");
         unsigned start = 8, size = payload;
         if (format == Format::dts_hd) {
             if (payload < 12) return fail("short DTS-HD wrapper");
@@ -160,21 +185,24 @@ class MatInspection {
         }
         au.resize(size);
         for (unsigned i = 0; i < size; ++i) au[i] = wire[start + (i ^ 1u)];
-        const auto pack = format == Format::dts_hd ? pack_iec61937_dts_hd :
-                          format == Format::dts_core ? pack_iec61937_dts_core : pack_iec61937_ac3;
-        const auto packed = pack(au);
+        const auto packed = format == Format::dts_hd ? hd.push(au) :
+                            format == Format::dts_core ? pack_iec61937_dts_core(au) : pack_iec61937_ac3(au);
         if (!packed.error.empty()) return fail(packed.error);
         const auto& burst = packed.burst;
         if (pc != burst.pc || pd != burst.pd) return fail("IEC preamble disagrees with payload");
-        if (!read_to(burst.bytes.size())) return fail("truncated IEC period");
         if (wire != burst.bytes) return fail("IEC payload or padding mismatch");
         if (out.periods && out.rate_hz != burst.carrier_rate_hz) return fail("carrier rate changed");
-        if (format == Format::eac3) {
-            const auto count = parse_eac3_syncframe_header(au).header.audio_blocks;
-            if (blocks && blocks != count) return fail("E-AC-3 block count changed");
-            blocks = count;
+        if (blocks && blocks != packed.blocks_per_syncframe) return fail("E-AC-3 block count changed");
+        blocks = packed.blocks_per_syncframe;
+        if (!out.periods) {
+            out.source_rate_hz = packed.source_rate_hz;
+            out.source_channels = packed.source_channels;
+        } else {
+            if (packed.source_rate_hz != out.source_rate_hz) out.source_rate_hz = 0;
+            if (packed.source_channels != out.source_channels) out.source_channels = 0;
         }
         out.accept(burst);
+        ++out.access_units;
     }
     if (mat) {
         const auto error = mat->finish(out);

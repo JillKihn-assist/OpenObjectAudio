@@ -5,10 +5,15 @@
 #include "iec61937_internal.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace ooa {
 
 Iec61937Result pack_iec61937_dts_hd(std::span<const std::uint8_t> au) {
+    return DtsHdBurstPacker{}.push(au);
+}
+
+Iec61937Result DtsHdBurstPacker::push(std::span<const std::uint8_t> au) {
     const auto parsed = inspect_dts_access_unit(au, true);
     if (parsed.status == DtsProbeStatus::error) return {parsed.error, parsed.byte_offset};
     const auto& core = parsed.core;
@@ -17,6 +22,10 @@ Iec61937Result pack_iec61937_dts_hd(std::span<const std::uint8_t> au) {
     if (parsed.consumed_bytes != au.size())
         return {"trailing data after DTS-HD access unit", parsed.consumed_bytes};
     if (!parsed.has_hd()) return {"missing DTS-HD ExSS", parsed.consumed_bytes};
+    // TS 102 114 §7.5.2, Table 7-2. inspect_dts_access_unit has already
+    // matched explicit ExSS durations to the 48 kHz Core clock.
+    if (!parsed.hd.static_fields && declared_samples_ && core.samples != declared_samples_)
+        return {"dts_substream_duration_mismatch", parsed.exss_offset};
     const auto assets = std::span(parsed.hd.assets).first(parsed.hd.asset_count);
     if (std::ranges::none_of(assets, &DtsHdAsset::component_count))
         return {"DTS-HD ExSS has no recognized audio component", parsed.exss_offset};
@@ -47,8 +56,9 @@ Iec61937Result pack_iec61937_dts_hd(std::span<const std::uint8_t> au) {
     payload[sizeof(prefix)] = static_cast<std::uint8_t>(au.size() >> 8);
     payload[sizeof(prefix) + 1] = static_cast<std::uint8_t>(au.size());
     std::ranges::copy(au, payload.begin() + wrapper);
-    return {{}, 0, detail::pack_iec61937_be(payload, 192000, 8, frames, pc,
-                                           static_cast<std::uint16_t>(pd))};
+    auto burst = detail::pack_iec61937_be(payload, 192000, 8, frames, pc, static_cast<std::uint16_t>(pd));
+    if (parsed.hd.static_fields) declared_samples_ = core.samples;
+    return {{}, 0, std::move(burst)};
 }
 
 } // namespace ooa

@@ -83,6 +83,41 @@ void boundaries() {
     }
 }
 
+void inherited_duration() {
+    constexpr unsigned core_bytes = 192;
+    const auto fragment = [](unsigned samples) {
+        auto au = dts_fixture::core(core_bytes);
+        au[5] = static_cast<std::uint8_t>((samples / 32 - 1) << 2);
+        const auto hd = dts_fixture::exss(2, 16, true, false, samples, false);
+        au.insert(au.end(), hd.begin(), hd.end());
+        return au;
+    };
+    const auto short_au = fragment(512), long_au = fragment(1024);
+    DtsHdBurstPacker packer;
+    const auto accept = [&](Bytes au, unsigned frames) {
+        const auto result = packer.push(au);
+        CHECK(result.error.empty() && result.burst.carrier_frames == frames);
+        CHECK(result.burst.bytes == pack_iec61937_dts_hd(au).burst.bytes);
+    };
+    const auto mismatch = [&](Bytes au) {
+        const auto result = packer.push(au);
+        CHECK(result.error == "dts_substream_duration_mismatch");
+        CHECK(result.byte_offset == core_bytes && result.burst.bytes.empty());
+    };
+
+    accept(unit(512, 76, 0xa77f), 2048);
+    accept(short_au, 2048);
+    // A rejected declaration must leave the previous duration in effect.
+    CHECK(!packer.push(unit(1024, 64477, 0x0c4a)).error.empty());
+    mismatch(long_au);
+    accept(unit(1024, 64, 0x1027), 4096);
+    accept(long_au, 4096);
+    mismatch(short_au);
+    packer.reset();
+    accept(short_au, 2048);
+    accept(long_au, 4096);
+}
+
 void require_complete_au() {
     auto au = dts_fixture::core(1024);
     const auto extension = dts_fixture::exss(2, 16, true);
@@ -119,6 +154,7 @@ void reject_core_only_asset() {
 
 int main() try {
     boundaries();
+    inherited_duration();
     require_complete_au();
     reject_core_only_asset();
 } catch (const std::exception& error) {

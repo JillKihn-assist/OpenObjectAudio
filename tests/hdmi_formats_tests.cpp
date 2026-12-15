@@ -115,6 +115,17 @@ void corrupt(const Data& file, std::initializer_list<std::size_t> offsets) {
     CHECK(!inspect(copy).error.empty());
 }
 
+void oversized_payload(Data period) {
+    // Pd = 65528 bits or bytes. Even the longest period needs eight
+    // zero bytes after the payload. Reject before reading past Pa..Pd.
+    period[6] = 0xf8;
+    period[7] = 0xff;
+    std::istringstream input(std::string(period.begin(), period.end()));
+    const auto result = ooa::iec::inspect_bursts(input);
+    CHECK(!result.error.empty() && result.bytes == 0);
+    CHECK(input.tellg() == 8);
+}
+
 void ac3_inspection() {
     auto frame = eac3_fixture::ac3_mono();
     const auto first = pack(ooa::pack_iec61937_ac3(frame));
@@ -142,6 +153,7 @@ void ac3_inspection() {
 
     CHECK(!inspect({}).error.empty());
     CHECK(!inspect(joined(file, {0x72, 0xf8})).error.empty());
+    oversized_payload(first);
     corrupt(file, {0, 3, 4, 5, 6, 7, 8, 500, 6144 + 4, 6144 + 5, 6144 + 6, 6144 + 9, file.size() - 1});
 }
 
@@ -176,6 +188,7 @@ void eac3_inspection() {
     CHECK(inspect(pair).error.empty());
     CHECK(!inspect(joined(pair, joc)).error.empty());
     CHECK(!inspect(joined(joc, pack(ooa::pack_iec61937_ac3(eac3_fixture::ac3_mono())))).error.empty());
+    oversized_payload(joc);
     corrupt(joc, {4, 6, 7, 8, 9, 10, 24575});
 }
 
@@ -187,8 +200,13 @@ void dts_inspection() {
     const auto result = inspect(joined(odd, longer));
     CHECK(result.error.empty() && result.format == Format::dts_core && result.periods == 2);
     CHECK(result.min_frames == 512 && result.max_frames == 1024);
+    CHECK(result.access_units == 2 && result.carrier_frames() == 512 + 1024);
     CHECK(route(result, std::array{ac3}, std::array{ac3}) == Evidence::unknown);
     corrupt(odd, {4, 6, 8, 200, odd.size() - 1});
+    oversized_payload(odd);
+    oversized_payload(longer);
+    core[5] = 63 << 2;
+    oversized_payload(pack(ooa::pack_iec61937_dts_core(core)));
 
     const auto unit = joined(dts_fixture::core(1024), dts_fixture::exss(2, 16, true));
     const auto file = pack(ooa::pack_iec61937_dts_hd(unit));
@@ -197,6 +215,25 @@ void dts_inspection() {
     CHECK(!packet_view(hd));
     CHECK(route(hd, std::array{mat}, std::array{mat}) == Evidence::unknown);
     corrupt(file, {4, 5, 6, 8, 17, 18, 19, 20, file.size() - 1});
+    oversized_payload(file);
+
+    const auto fragment = [](unsigned samples, bool declare) {
+        auto frame = dts_fixture::core();
+        frame[5] = static_cast<std::uint8_t>((samples / 32 - 1) << 2);
+        const auto exss = dts_fixture::exss(2, 16, true, false, samples, declare);
+        return pack(ooa::pack_iec61937_dts_hd(joined(frame, exss)));
+    };
+    const auto prefix = joined(file, fragment(512, false));
+    const auto inherited = fragment(1024, false);
+    const auto mismatch = inspect(joined(prefix, inherited));
+    CHECK(mismatch.error == "dts_substream_duration_mismatch" && mismatch.bytes == prefix.size());
+    CHECK(mismatch.periods == 2 && mismatch.carrier_frames() == 2 * 2048);
+    const auto declared = fragment(1024, true);
+    oversized_payload(declared);
+    const auto changed = inspect(joined(joined(prefix, declared), inherited));
+    CHECK(changed.error.empty() && changed.periods == 4 && changed.access_units == 4);
+    CHECK(changed.carrier_frames() == 2 * 2048 + 2 * 4096);
+    CHECK(changed.min_frames == 2048 && changed.max_frames == 4096);
 }
 
 void mat_inspection() {
