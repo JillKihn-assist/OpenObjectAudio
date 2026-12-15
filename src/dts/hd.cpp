@@ -297,6 +297,9 @@ void read_mapping(Fields& fields, DtsHdAsset& asset, bool& stereo, bool& six) {
     if (fields.read(1)) {
         width = (fields.read(2) + 1) * 4;
         asset.channel_mask = fields.read(width);
+        // A one-to-one asset has at least one feed. Reserve zero for an
+        // omitted mask so a declared empty layout cannot be inferred.
+        if (!asset.channel_mask) throw Failure{"exss_empty_speaker_mask"};
     }
     const unsigned sets = fields.read(3);
     if (sets && !width) throw Failure{"exss_missing_remap_mask"};

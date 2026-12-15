@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.19。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.20。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -47,6 +47,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | `OOA_DTS_NATIVE_HD_OBJECTS_V1` | 同上 | 从原生 XLL 主床分离 HD 点对象，包含扩展对象源，交付 `OOA_COMPLETE_SCENE` |
 | `OOA_DTS_NATIVE_ES_V1` | `OOA_CAP_DTS_DECODE`，单独查询 `OOA_DTS_NATIVE_XCH` | XCh 独立后中置，`profile` 为 `OOA_DTS_ES` |
 | `OOA_DTS_NATIVE_96_24_V1` | `OOA_CAP_DTS_DECODE`，单独查询 `OOA_DTS_NATIVE_X96` | 96 kHz X96，`profile` 为 `OOA_DTS_96_24` |
+| `OOA_DTS_NATIVE_HRA_V1` | `OOA_CAP_DTS_DECODE`，单独查询 `OOA_DTS_NATIVE_HRA` | [HRA](formats/dts.md#原生-dts-hd-hra) 具名声道床，`profile` 为 `OOA_DTS_HD_HRA` |
 
 读取器借用本次调用的输入字节。每次成功返回的 `ooa_frame*` 拥有独立 PCM 和空间状态，跨读取、重置和读取器销毁保持有效，用 `frame_release` 释放。调用过程如下。
 
@@ -61,7 +62,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 
 ### 原生 DTS Core 系列
 
-ABI 1.17 增加四种显式呈现，ABI 1.19 增加 DTS-ES 和 96/24。构建时启用 `OOA_BUILD_STREAMS`，用 `OOA_DTS_CORE_TABLES_DIR` 指定通过校验的 DTS Core 表目录。宿主按上表分别查询所需的能力标志。
+ABI 1.17 增加四种显式呈现，ABI 1.19 增加 DTS-ES 和 96/24，ABI 1.20 增加 HRA。构建时启用 `OOA_BUILD_STREAMS`，用 `OOA_DTS_CORE_TABLES_DIR` 指定通过校验的 DTS Core 表目录。宿主按上表分别查询所需的能力标志。
 
 ```c
 #include <ooa/ooa.h>
@@ -99,8 +100,9 @@ ooa_status open_native_hd(const ooa_api_v1 *api, ooa_dts_reader **reader) {
 | `OOA_DTS_NATIVE_CORE \| OOA_SCENE_CLONEABLE` | 各原生呈现的工作线程快照，支持整包与字节流 | `dts_native_clone` |
 | `OOA_DTS_NATIVE_XCH` | ABI 1.19，内嵌后中置扩展 | `dts_native_xch` |
 | `OOA_DTS_NATIVE_X96` | ABI 1.19，D.9 与 VQ 表均可用 | `dts_native_x96` |
+| `OOA_DTS_NATIVE_HRA` | ABI 1.20，含 D.2.2 的标准表和 VQ 表，支持 HRA 快照 | `dts_native_hra` |
 
-`start_sample` 和 `sample_count` 按输出时钟计。48 kHz Core 的 512 个样本对应 X96 的 1,024 个样本，或双频带 192 kHz XLL 的 2,048 个样本。高采样率 XLL 仍选择 `OOA_DTS_NATIVE_XLL_CORE_V1`。`OOA_DTS_NATIVE_CORE_V1` 保留原始 Core 布局和时钟。
+`start_sample` 和 `sample_count` 按输出时钟计。48 kHz Core 的 512 个样本对应 X96 的 1,024 个样本，或双频带 192 kHz XLL 的 2,048 个样本。HRA 的标识在 48 和 96 kHz 下相同，宿主按实际 `sample_rate` 及逐帧扬声器视图配置输出。高采样率 XLL 仍选择 `OOA_DTS_NATIVE_XLL_CORE_V1`。`OOA_DTS_NATIVE_CORE_V1` 保留原始 Core 布局和时钟。
 
 `dts_clone(reader, new_epoch, &copy)` 保留半包、预卷阶段、原始样本时钟、字节偏移、声道映射、预测及滤波状态和对象增益历史。副本与源分别拥有状态，可独立重置或销毁。排空或错误状态返回 `OOA_INVALID_STATE`。DCA 读取器返回 `OOA_UNSUPPORTED`。旧版库拒绝新增查询标志。缺少快照能力时，宿主可从流首预卷。
 
@@ -379,7 +381,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.14 增加 DTS-HD Objects v1 呈现值和查询标志，在 `ooa_dts_info` 尾部追加 `hd_fold`，继续沿用 1.12 函数表。ABI 1.15 增加 DTS-HD 扩展对象源的查询与配置标志，在 `ooa_dts_info` 尾部追加 `hd_declarations` 和 `hd_position_mask`。ABI 1.16 在 `ooa_dts_info` 尾部追加 `hd_au_flags`，沿用 1.12 函数表。ABI 1.17 增加原生 DTS Core 系列的独立查询标志和四个呈现值，沿用 1.16 的结构布局。ABI 1.18 增加原生 DTS 矢量表查询和读取器快照。ABI 1.19 增加 XCh、X96 独立查询和呈现值，沿用 1.18 的布局。ABI 1.1 至 1.18 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.14 增加 DTS-HD Objects v1 呈现值和查询标志，在 `ooa_dts_info` 尾部追加 `hd_fold`，继续沿用 1.12 函数表。ABI 1.15 增加 DTS-HD 扩展对象源的查询与配置标志，在 `ooa_dts_info` 尾部追加 `hd_declarations` 和 `hd_position_mask`。ABI 1.16 在 `ooa_dts_info` 尾部追加 `hd_au_flags`，沿用 1.12 函数表。ABI 1.17 增加原生 DTS Core 系列的独立查询标志和四个呈现值，沿用 1.16 的结构布局。ABI 1.18 增加原生 DTS 矢量表查询和读取器快照。ABI 1.19 增加 XCh、X96 独立查询和呈现值，沿用 1.18 的布局。ABI 1.20 增加 HRA 查询和呈现，沿用 1.19 的布局。ABI 1.1 至 1.19 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 

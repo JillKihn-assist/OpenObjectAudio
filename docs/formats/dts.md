@@ -42,13 +42,14 @@ build-core/ooa_streams decode dts-xll-core audio.dtshd bed.f32le --preroll 1
 | `OOA_DTS_NATIVE_CORE_V1` | `ooa_streams decode dts-core` | Core 本身的具名声道，摘要为 `native_core` |
 | `OOA_DTS_NATIVE_ES_V1` | `ooa_streams decode dts-es` | ABI 1.19，解出独立后中置，摘要为 `native_es` |
 | `OOA_DTS_NATIVE_96_24_V1` | `ooa_streams decode dts-96-24` | ABI 1.19，使用 D.9 与 VQ 表，摘要为 `native_96_24` |
+| `OOA_DTS_NATIVE_HRA_V1` | `ooa_streams decode dts-hra` | ABI 1.20，使用含 D.2.2 的标准表和 VQ 表，摘要为 `native_hra` |
 | `OOA_DTS_NATIVE_XLL_CORE_V1` | `ooa_streams decode dts-xll-core` | 完整 XLL 主床，摘要为 `native_xll_core` |
 | `OOA_DTS_NATIVE_FIXED_HEIGHTS_V1` | `ooa_streams decode dts-fixed-heights` | [固定 7.1.4](#固定-714-的数值规则)，摘要为 `native_fixed_heights`。缺少四路高度扩展时返回错误 |
 | `OOA_DTS_NATIVE_HD_OBJECTS_V1` | 完整 CLI 的 `ooa inspect` 或 `ooa render` 加 `--dts-native-objects` | [HD Objects v1](#dts-hd-objects-v1) 及扩展源。沿用逐点逆折叠和位置估算规则 |
 
 以上呈现均要求每个 AU 带可解码的 Core，遇到不支持的编码工具时停止。无 Core 的独立 XLL 主床使用下节入口。各呈现的能力查询见[宿主接口](../HOST_API.md#dts-的-c-接口)。
 
-**Core 信号。** 支持编码版本 0–7 的常规帧、AMODE 0 和 2–9、完整的八块子组。解码器处理线性、块码、Huffman、瞬态比例变化和联合编码，进行 32 子带定点合成，在 Q23 域还原和差声道。LFE 按 D.8 的 512 抽头滤波器进行 64 或 128 倍插值。输出处于播放增益之前。Core 的旧 CRC 字段按位宽跳过，子组同步字和样本总数参与校验。双单声道和终止帧待支持。带内嵌 XCh、X96 或 XXCH 的输入可显式选择 `dts-core`。解码器在最后一个主声道同步字之后校验扩展边界，输出主声道的采样率和布局。外置 XXCH 与 XBR 目前由 DCA 解码。
+**Core 信号。** 支持编码版本 0–7 的常规帧、AMODE 0 和 2–9、完整的八块子组。解码器处理线性、块码、Huffman、瞬态比例变化和联合编码，进行 32 子带定点合成，在 Q23 域还原和差声道。LFE 按 D.8 的 512 抽头滤波器进行 64 或 128 倍插值。输出处于播放增益之前。Core 的旧 CRC 字段按位宽跳过，子组同步字和样本总数参与校验。双单声道和终止帧待支持。带内嵌 XCh、X96 或 XXCH 的输入可显式选择 `dts-core`。解码器在最后一个主声道同步字之后校验扩展边界，输出主声道的采样率和布局。选择 `dts-hra` 可使用外置 XXCH 与 XBR。
 
 **XCh。** AMODE 9 的内嵌 XCh 使用主组子帧时序，单独解出 Cs。显式 ES 在声道和差还原后按矩阵标志从 Ls 和 Rs 扣除 Cs 的等功率分量。XLL 重建沿用折叠前的参考约定，按各组的下混矩阵撤销混合。
 
@@ -66,6 +67,18 @@ X = R + clip24(floor(C′ / 2^(24 − P + L) + 0.5)) × 2^L
 差值及折叠中间量可以超出 P 位。全速 PCM 须落在 P 位有符号范围内。按原始扬声器身份选取参考。在侧环绕加后环绕的 7.1 布局（掩码 `0x7a7`）中，Core 环绕对应侧环绕，后环绕独立编码。Ls、Rs 与 Lss、Rss 并存时，Core 环绕只对应 Ls、Rs。测量表配置下，`LFF=2` 的 64 倍定点参考用于恢复 LFE 差值。在不含差值的 AU 上也推进滤波历史。`LFF=1` 的 128 倍低频仅支持独立编码。
 
 **历史。** 重置后的合成器从零历史开始。即使当前 XLL 帧为独立编码，仍推进每路 Core 的滤波历史。精确切入需要提供前序 AU。原生路径可从流首直接合成首个残差帧，下面关于冷启动兼容床降级的规则适用于 DCA。
+
+## 原生 DTS-HD HRA
+
+`ooa_streams decode dts-hra` 选择 48 kHz Core 和 ExSS 0 的单个活动资产。首帧提供静态映射，后续 AU 可继承。组件掩码、采样率、帧长、扬声器组和声道数须与实际解码相符。输出是具有明确声道身份的 PCM，C 宿主使用 `OOA_DTS_NATIVE_HRA_V1`，Python 使用 `native_hra_v1`。
+
+| 组件 | 输出与约束 |
+| --- | --- |
+| [XBR](../../src/dts/core_xbr.cpp) | 48 kHz。读取每组的量化与比例因子，沿用对应主层的尺度表及逐子帧瞬态位置。按 D.2.2 量化步长解出修正信号，保存主层的预测历史后再叠加。内嵌 XCh 可另带一组修正 |
+| [XXCH](../../src/dts/core_xxch.cpp) | 外置单组 7.1。Core 掩码 `0x627`，附加组 `0x180`，交付顺序为 FL、FR、FC、LFE、Lss、Rss、Lsr、Rsr。与 XBR 并用时修正主组五路全频。内嵌 XXCH、多组级联和跨组低带联合编码待验证 |
+| [X96](../../src/dts/core_x96.cpp) | 96 kHz。覆盖 XCh 6.1 和外置 XXCH 7.1。后者分为五路和两路两组，已验证第二组 Rsr 以 `JOINX96=2` 引用同组 Lsr。其他分组与同时携带 XBR 的组合待验证 |
+
+启用 XXCH 内嵌下混时，先用 Q16 逆增益缩放包含 LFE 的六路 Core 信号，再扣除来自后环绕的各个分量，最后限制到 Q23。每项带符号的 Q15 系数先乘 Q16 逆增益再舍入。后环绕本身保持原增益。[声道测试](../../tests/dts_xxch_tests.cpp)核对矩阵开关、符号、舍入、和差与扬声器顺序。[XBR 测试](../../tests/dts_xbr_tests.cpp)核对瞬态、码字、分组和截断。HRA 的 LFE 支持 64 倍定点插值，96 kHz 输出再执行一次二倍插值。
 
 ## 原生 XLL 主声道床
 
@@ -307,6 +320,8 @@ python3 -B tests/streams_tracks.py build/ooa_streams "$work/vectors" --ffmpeg /p
 [dcadec 测试集 8665d57](https://github.com/foo86/dcadec-samples/tree/8665d5718888f2b9192516f86014cc3642ed653a) 提供 19 份有独立参考 WAV 的信号。[测试脚本](../../tests/dts_corpus.py)从容器中提取 `STRMDATA`，按 `AUPR-HDR` 的原始延迟、原长裁切，按扬声器身份对齐。
 
 原生 VQ 构建的验收用 `--native` 选择。18 份带 Core 的文件中，276,480 个全频样本与定点参考一致，低频与浮点参考最大差 1.5 个 Q23 单位。内嵌 XXCH 边界使用自写合成帧。另验 XCh 6.1、内嵌 X96 5.1 和外置 X96 配 XCh 6.1。三条有损轨的全频声道与定点参考一致，低频与独立 WAV 的 24 位 RMS 误差分别约为 990,187、736,404、736,404 LSB。
+
+六条 HRA 原始流（XBR、XBR 与 XCh、XXCH、XBR 与 XXCH、X96 与 XCh、X96 与 XXCH）共 181,248 个声道样本，按扬声器身份重排后与 FFmpeg 9.1 定点输出逐样本一致。三条原始 XXCH 样本的前置、环绕和差标志均为零。另在每条流上分别启用 SUMF、SUMS 或两者，FFmpeg 9.1 的输出保持原值。libooa 按 TS 102 114 C.3.5 还原和差，再撤销后环绕下混。这九组变体采用独立整数公式验收。对照独立 WAV，全频声道 24 位 RMS 误差约为 10 至 48 LSB，低频约为 734,073 至 739,664 LSB。
 
 九条 XLL 音轨共 227,328 个有效声道样本与独立 WAV 逐位一致。覆盖 48 kHz 的 5.1、6.1 和 7.1，96 kHz 的 5.1 和 7.1，以及两条 192 kHz 5.1。对照按每条轨道的起始延迟和原始长度裁切。
 

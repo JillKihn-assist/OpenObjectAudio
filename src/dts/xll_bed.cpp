@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "xll_bed.hpp"
+#include "hd_gain.hpp"
 #include "xll.hpp"
 #include "xll_synthesis.hpp"
 
@@ -44,15 +45,10 @@ Wide rounded(Wide value, unsigned shift) {
     return (value + ((Wide{1} << shift) / 2)) >> shift;
 }
 
-// TS 102 114 C.9 and D.11. The equal-power row uses the exact square
-// root instead of the nominal -3 dB. Scale codes start at -40 dB.
+// TS 102 114 C.9. A zero magnitude code means silence.
 double magnitude(unsigned code) {
     const unsigned level = code & 255;
-    if (!level) return 0;
-    const auto index = level - 1;
-    if (index == 216) return std::sqrt(0.5);
-    const double db = index < 60 ? index * 0.5 - 60 : index < 120 ? index * 0.25 - 45 : index * 0.125 - 30;
-    return std::pow(10.0, db / 20);
+    return level ? downmix_magnitude(level - 1) : 0;
 }
 
 // The matrix is triangular in transmission order. Each supplementary
@@ -136,7 +132,7 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     const auto& asset = unit.hd.assets[0];
     const auto& component = asset.components[0];
     const auto& frame = asset.xll;
-    if (!matches_components(unit, DtsHdComponentKind::xll) ||
+    if (!matches_components(unit, static_cast<unsigned>(DtsHdComponentKind::xll)) ||
         !frame.navi_bytes || component.byte_count != frame.byte_count || asset.xll_delay_frames ||
         frame.channel_sets > xll::max_sets || !frame.direct_speaker_mask || !frame.bands || frame.bands > 2)
         return {.error = "expected one complete one- or two-band XLL frame with direct speaker masks",

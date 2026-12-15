@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fixtures/dts_mode1.hpp"
+#include "fixtures/dts_xbr.hpp"
 #include "fixtures/dts_xch.hpp"
 #include "fixtures/dts_uhd_object_stream.hpp"
 #include "fixtures/dts_uhd_multipoint.hpp"
@@ -97,8 +98,8 @@ static Bytes scale_sweep() {
     const auto append = [&](const Bytes& au) { stream.insert(stream.end(), au.begin(), au.end()); };
     for (int mask = 15; mask >= 0; --mask) {
         auto sync = header(false, {7, 11}); // Supply the sync fields explicitly.
-        unsigned bit = 8;
-        for (unsigned code : {19, 0, 25, 31}) {
+        int bit = 8;
+        for (unsigned code : {19u, 0u, 25u, 31u}) {
             sync.put(1, (mask & bit) != 0);
             if (mask & bit) sync.put(5, code);
             bit >>= 1;
@@ -193,6 +194,9 @@ int main(int argc, char** argv) {
     Bytes high_rate;
     for (unsigned i = 0; i < 3; ++i) mode1::append(high_rate, x96_frame(i));
     write("x96.dts", high_rate, 1);
+    Bytes hra;
+    for (unsigned i = 0; i < 3; ++i) mode1::append(hra, xbr(i));
+    write("hra.dts", hra, 1);
     Bytes es;
     for (unsigned i = 0; i < 3; ++i) mode1::append(es, xch(i));
     write("xch.dts", es, 1);

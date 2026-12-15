@@ -17,6 +17,9 @@ _Static_assert(OOA_ABI_MINOR >= 18 && OOA_DTS_NATIVE_VQ == 128u, "ABI 1.18 DTS q
 _Static_assert(OOA_DTS_NATIVE_X96 == 256u && OOA_DTS_NATIVE_96_24_V1 == 9, "ABI 1.19 DTS 96/24");
 _Static_assert(OOA_DTS_NATIVE_XCH == 512u && OOA_DTS_NATIVE_ES_V1 == 10, "ABI 1.19 DTS-ES");
 #endif
+#if OOA_ABI_MINOR >= 20
+_Static_assert(OOA_DTS_NATIVE_HRA == 1024u && OOA_DTS_NATIVE_HRA_V1 == 11, "ABI 1.20 DTS-HD HRA");
+#endif
 
 enum { samples = 512, q23 = 8388608 };
 static const uint64_t epoch = UINT64_C(0x100000013), origin = UINT64_C(0x200000025);
@@ -336,19 +339,13 @@ static void reject_packet(ooa_dts_reader* reader, uint32_t bytes, uint32_t stage
 }
 
 #if OOA_ABI_MINOR >= 19
-static void core_extension(const char* dir, uint32_t presentation) {
-    // FFmpeg 9.1 -flags +bitexact, signed Q23 at the start, middle and
-    // end of each AU. X96 exercises the mono centre, XCh the back centre.
-    const int high[3][3] = {{-3, 388409, -145}, {-2, 20773, -11}, {-201, 890168, -240}};
-    const int back[3][3] = {{-11, 1444049, -703782}, {-776561, 777113, -139283}, {-121302, 116693, -91316}};
-    const int x96 = presentation == OOA_DTS_NATIVE_96_24_V1;
-    const int (*expected)[3] = x96 ? high : back;
-    const unsigned channels = x96 ? 1 : 7, frames = x96 ? 2 * samples : samples;
-    const uint32_t profile = x96 ? OOA_DTS_96_24 : OOA_DTS_ES;
+static void core_extension(const char* dir, const char* fixture, uint32_t presentation,
+                           uint32_t profile, unsigned channels, const int expected[3][3]) {
+    const unsigned frames = profile == OOA_DTS_96_24 ? 2 * samples : samples;
     ooa_dts_reader* reader = create(presentation, OOA_ACCESS_UNIT);
     load(dir, "core-varying.dts");
     reject_packet(reader, size / 3, OOA_STAGE_BASE);
-    load(dir, x96 ? "x96.dts" : "xch.dts");
+    load(dir, fixture);
     ooa_dts_reader* stream = create(presentation, OOA_BYTE_STREAM);
     uint32_t received = 0, offset = 0;
     for (unsigned i = 0; i < 3; ++i) {
@@ -477,10 +474,23 @@ static void hd(const char* dir, const struct hd_case* test, int dca) {
 }
 
 int main(int argc, char** argv) {
-    const uint32_t high_rate = argc == 3 && !strcmp(argv[2], "--x96");
+    const uint32_t hra = argc == 3 && !strcmp(argv[2], "--hra");
+    const uint32_t high_rate = hra || (argc == 3 && !strcmp(argv[2], "--x96"));
     CHECK(argc == 1 || argc == 2 || high_rate || (argc == 3 && !strcmp(argv[2], "--vq")));
     CHECK(ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     const uint32_t enabled = argc >= 2, vq = argc == 3;
+#if OOA_ABI_MINOR >= 20
+    if (api.abi_minor < 20) {
+        capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_HRA, OOA_UNSUPPORTED);
+        CHECK(!hra);
+    } else {
+        CHECK(capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_HRA, OOA_OK) == hra);
+        capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_HRA | OOA_DTS_NATIVE_CORE, OOA_UNSUPPORTED);
+        reject_config(OOA_DTS_NATIVE_HRA_V1, OOA_DTS_NATIVE_HRA, 0, OOA_UNSUPPORTED);
+        if (hra) reject_config(OOA_DTS_NATIVE_HRA_V1, 0, 1, OOA_INVALID_ARGUMENT);
+        else reject_config(OOA_DTS_NATIVE_HRA_V1, 0, 0, OOA_UNSUPPORTED);
+    }
+#endif
 #if OOA_ABI_MINOR >= 19
     if (api.abi_minor < 19) {
         capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_X96, OOA_UNSUPPORTED);
@@ -546,8 +556,15 @@ int main(int argc, char** argv) {
     }
     if (!enabled) return 0;
 #if OOA_ABI_MINOR >= 19
-    if (high_rate) core_extension(argv[1], OOA_DTS_NATIVE_96_24_V1);
-    if (api.abi_minor >= 19) core_extension(argv[1], OOA_DTS_NATIVE_ES_V1);
+    // FFmpeg 9.1 -flags +bitexact. Last channel, first/middle/last sample in Q23.
+    const int high[3][3] = {{-3, 388409, -145}, {-2, 20773, -11}, {-201, 890168, -240}};
+    const int back[3][3] = {{-11, 1444049, -703782}, {-776561, 777113, -139283}, {-121302, 116693, -91316}};
+    if (high_rate) core_extension(argv[1], "x96.dts", OOA_DTS_NATIVE_96_24_V1, OOA_DTS_96_24, 1, high);
+    if (api.abi_minor >= 19) core_extension(argv[1], "xch.dts", OOA_DTS_NATIVE_ES_V1, OOA_DTS_ES, 7, back);
+#if OOA_ABI_MINOR >= 20
+    const int right[3][3] = {{-10, 616048, 1645367}, {1486757, 1584882, 1741625}, {1569868, 1492608, 1652756}};
+    if (hra) core_extension(argv[1], "hra.dts", OOA_DTS_NATIVE_HRA_V1, OOA_DTS_HD_HRA, 2, right);
+#endif
 #endif
     core(argv[1], 0);
     if (vq) {

@@ -47,11 +47,11 @@ def indexed_rows(text, clause, width, size, first=0):
 
 
 def tables(text):
-    # D.1 gives linear levels and dB. D.2.1 gives exact Q22 and nominal decimal steps.
-    # Table 5-7 marks RATE=31 (the sole selector for D.2.2) as invalid.
+    # D.1 gives linear levels and dB. D.2 gives exact Q22 and nominal decimal steps.
+    # XBR subband assembly selects D.2.2 independently of the Core rate (Table 6-16).
     for clause, name, size, valid in (
         ("D.1.1", "scale6", 64, 63), ("D.1.2", "scale7", 128, 125),
-        ("D.2.1", "lossyStepQ22", 32, 27),
+        ("D.2.1", "lossyStepQ22", 32, 27), ("D.2.2", "losslessStepQ22", 32, 27),
     ):
         rows = indexed_rows(text, clause, 3, size)
         if any(row != ["invalid", "invalid"] for row in rows[valid:]):
@@ -114,7 +114,7 @@ def extract(pdf, output, vq=None):
     header += [dts_huffman.emit(text), "} // namespace ooa::dts::tables", ""]
     result = "\n".join(header).encode("ascii")
     provenance = {
-        "standard": STANDARD, "reference": "Annex D.1, D.2.1, D.3, D.5, D.8 and D.9",
+        "standard": STANDARD, "reference": "Annex D.1, D.2.1, D.2.2, D.3, D.5, D.8 and D.9",
         "source_url": SOURCE, "pdf_sha256": PDF_SHA256, "notice": NOTICE,
         "huffman_corrections": dts_huffman.CORRECTIONS,
         "jointQ17": "Reconstruction: round(2^17 * round(15625 * 10^((index-64)/40)) / 15625), ties to even. "

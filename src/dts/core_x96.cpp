@@ -35,7 +35,7 @@ struct Set {
     unsigned first{};
     std::span<Channel> channels;
 
-    void header(Fields& bits, unsigned revision) {
+    void header(Fields& bits, unsigned revision, bool rear_pair = false) {
         high = bits.read(1);
         first = revision < 8 ? bits.read(5) : 32;
         if (revision < 8 && first > 27) throw "invalid_dts_x96_start"sv;
@@ -46,6 +46,12 @@ struct Set {
         for (unsigned i = 0; i < channels.size(); ++i) {
             auto& ch = channels[i];
             ch.source = bits.read(3);
+            // The second set of the 5+2 XXCH layout numbers its rear
+            // pair from 2. Rsr with JOINX96=2 copies Lsr in this set.
+            if (rear_pair && ch.source) {
+                if (ch.source == 1) throw "unsupported_dts_x96_rear_source"sv;
+                --ch.source;
+            }
             if (ch.source > i || (ch.source && channels[ch.source - 1].end <= ch.end))
                 throw "invalid_dts_x96_joint_source"sv;
         }
@@ -175,6 +181,8 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
         if (header_size > data.size() || header_size * 8 < header.bits.position() + 16 ||
             !valid_crc(data.subspan(4, header_size - 4))) throw "invalid_dts_x96_header"sv;
         if (channels != output.channels.size()) throw "unsupported_dts_x96_channels"sv;
+        if (output.roles.back() == SpeakerRole::rear_right && (sets != 2 || counts[0] != 5))
+            throw "unsupported_dts_x96_rear_partition"sv;
         data = data.subspan(header_size);
     } else {
         // Table 6-1. The Core sync search has already checked FSIZE96.
@@ -199,7 +207,7 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
             if (size > payload.size() || (set_crc && (size <= 2 || !valid_crc(payload.first(size)))))
                 throw "invalid_dts_x96_set_header"sv;
             if (!bits.bits.limit(size * 8 - 7 - (set_crc ? 16 : 0))) throw "invalid_dts_x96_set_header"sv;
-            set.header(bits, revision);
+            set.header(bits, revision, output.roles[first_channel] == SpeakerRole::rear_left);
             bits = Fields{BitReader(payload.subspan(size))};
         } else {
             set.header(bits, revision);

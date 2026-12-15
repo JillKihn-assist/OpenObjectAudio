@@ -2,6 +2,9 @@
 #include "core_subbands.hpp"
 #include "core_huffman.hpp"
 #include "crc.hpp"
+#ifdef OOA_HAVE_DTS_HRA
+#include "core_xbr.hpp"
+#endif
 
 #include <ooa/bit_reader.hpp>
 #include <ooa_dts_tables.hpp>
@@ -230,6 +233,16 @@ std::array<int, 8> samples(Fields& bits, unsigned allocation, Codebook book) {
     return values;
 }
 
+// D.2. Keep 23 significant bits in the Q22 product before dequantizing.
+std::array<int, 8> dequantize(std::array<int, 8> values, int scale, int step) {
+    auto gain = std::int64_t{scale} * step;
+    const int digits = std::bit_width(static_cast<std::uint64_t>(gain));
+    const auto drop = std::max(0, digits - 23);
+    gain = (gain >> drop) << std::min(drop, 22);
+    for (auto& value : values) value = clip((value * gain + (1 << 21)) >> 22);
+    return values;
+}
+
 void read_group(Fields& bits, const Channel& ch, unsigned group, std::span<CoreBlock> blocks) {
     for (unsigned n = 0; n < ch.vq_start; ++n) {
         const auto& band = ch.data[n];
@@ -286,19 +299,17 @@ int core::scale_code(Fields& bits, unsigned book, int previous) {
 }
 
 std::array<int, 8> core::read_scalar(Fields& bits, unsigned allocation, Codebook book, int scale) {
-    auto values = samples(bits, allocation, book);
     if (book.adjustment) scale = clip((scale * book.adjustment) >> 4);
-    // D.2.1 gives a Q22 step. Retain 23 significant bits down to zero fractional bits.
-    auto gain = std::int64_t{scale} * tables::lossyStepQ22[allocation];
-    const int digits = std::bit_width(static_cast<std::uint64_t>(gain));
-    const auto drop = std::max(0, digits - 23);
-    gain = (gain >> drop) << std::min(drop, 22);
-    for (auto& value : values) value = clip((value * gain + (1 << 21)) >> 22);
-    return values;
+    return dequantize(samples(bits, allocation, book), scale, tables::lossyStepQ22[allocation]);
 }
 
-CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext,
-                               std::span<const std::uint8_t> exss_x96) {
+#ifdef OOA_HAVE_DTS_HRA
+std::array<int, 8> core::read_lossless(Fields& bits, unsigned allocation, int scale) {
+    return dequantize(samples(bits, allocation, {}), scale, tables::losslessStepQ22[allocation]);
+}
+#endif
+
+CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExtensions external) {
     std::vector<std::uint8_t> bytes(frame.core_bytes);
     if (!unpack_dts_core(frame, bytes)) throw "invalid_dts_core_packing"sv;
     // §5.4.2. The variable part starts after HFLAG. Legacy CRC words
@@ -324,11 +335,27 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext,
     if (count != output.roles.size()) throw "invalid_dts_core_channels"sv;
     const bool embedded_xch = frame.extension_present && frame.extension_id == 0;
     const bool xch = ext == CoreExtension::xch ||
-                     (ext == CoreExtension::x96 && !exss_x96.empty() && embedded_xch);
+                     (ext == CoreExtension::x96 && !external.x96.empty() && embedded_xch);
     if (xch) {
         if (!embedded_xch || mode != 9) throw "unsupported_dts_xch_carrier"sv;
         output.roles = es_order;
     }
+#ifdef OOA_HAVE_DTS_HRA
+    if (!external.xxch.empty()) {
+        using enum SpeakerRole;
+        static constexpr SpeakerRole order[]{centre, front_left, front_right, side_left, side_right,
+                                              rear_left, rear_right};
+        if (mode != 9 || frame.lfe != 2 || frame.extension_present)
+            throw "unsupported_dts_xxch_carrier"sv;
+        output.roles = order;
+    }
+    // XBR enhances the primary channels and an embedded Cs. The
+    // external XXCH rear pair carries its own complete waveforms.
+    std::array<XbrLink, 6> links{};
+    const unsigned covered = external.xbr.empty() ? 0 : count + (xch ? 1u : 0u);
+#else
+    if (!external.xxch.empty() || !external.xbr.empty()) throw "unsupported_dts_hra"sv;
+#endif
 #ifdef OOA_HAVE_DTS_VQ
     if (!(bytes[10] & 1)) history_.clear(); // HFLAG governs inter-frame ADPCM history.
     history_.resize(output.roles.size());
@@ -336,15 +363,13 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext,
     output.channels.resize(output.roles.size());
     for (auto& channel : output.channels) channel.resize(frame.blocks);
     output.lfe.resize(frame.blocks * frame.lfe / 4);
-    std::array<Channel, 6> storage{};
+    std::array<Channel, 7> storage{};
     std::array<unsigned, 16> group_counts{};
 
-    // Tables 6-18 to 6-20 reuse the Core channel coding and subframe
-    // partition. Only the primary stream carries RANGE and LFE samples.
-    const auto read_layer = [&](Fields& input, unsigned first, unsigned limit) {
+    // Tables 6-19/20 and 6-24/25 reuse the Core subframe partition.
+    // Only the primary stream carries RANGE and LFE samples.
+    const auto read_subframes = [&](Fields& input, unsigned first, unsigned limit) {
         const auto channels = std::span(storage).first(limit);
-        read_channels(input, channels, first);
-        if (crc) input.read(16);
         unsigned start = 0;
         for (unsigned sf = 0; sf < subframes; ++sf) {
             if (!first) {
@@ -355,6 +380,13 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext,
             const auto groups = group_counts[sf];
             const auto end = start + groups * 8;
             read_side_info(input, channels, first, groups);
+#ifdef OOA_HAVE_DTS_HRA
+            for (unsigned i = first; i < std::min(limit, covered); ++i) {
+                links[i].seven = channels[i].scale_book == 6;
+                for (unsigned n = 0; n < channels[i].vq_start; ++n)
+                    links[i].transient[sf][n] = static_cast<std::uint8_t>(channels[i].data[n].transition);
+            }
+#endif
             if (!first && dynamic) input.read(8);
             if (crc) input.read(16);
 #ifdef OOA_HAVE_DTS_VQ
@@ -386,7 +418,9 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext,
         }
         return start;
     };
-    if (read_layer(bits, 0, count) != frame.blocks) throw "invalid_dts_core_block_count"sv;
+    read_channels(bits, std::span(storage).first(count), 0);
+    if (crc) bits.read(16);
+    if (read_subframes(bits, 0, count) != frame.blocks) throw "invalid_dts_core_block_count"sv;
     std::span<const std::uint8_t> embedded;
     if (frame.extension_present)
         embedded = extension(frame, bytes, offset_bytes + (bits.bits.position() + 7) / 8);
@@ -395,19 +429,34 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext,
         Fields cs{BitReader(embedded.subspan(4))};
         cs.read(10);
         if (cs.read(4) != 1 || cs.read(3) != 0) throw "invalid_dts_xch_arrangement"sv;
-        read_layer(cs, count, count + 1);
+        read_channels(cs, std::span(storage).first(count + 1), count);
+        if (crc) cs.read(16);
+        read_subframes(cs, count, count + 1);
     }
+#ifdef OOA_HAVE_DTS_HRA
+    if (!external.xxch.empty()) {
+        const auto set = read_xxch(external.xxch, output.xxch);
+        Fields header{set.channels};
+        read_channels(header, storage, count);
+        if (storage[count].source || storage[count + 1].source)
+            throw "unsupported_dts_xxch_joint"sv;
+        Fields data{BitReader(set.audio)};
+        read_subframes(data, count, count + 2);
+    }
+    if (covered)
+        apply_xbr(external.xbr, std::span(output.channels).first(covered), std::span(links).first(covered),
+                  std::span(group_counts).first(subframes), sync_each);
+#endif
     if (ext == CoreExtension::x96) {
 #if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
-        const bool external = !exss_x96.empty();
-        if (external ? (frame.extension_present && !xch) : (embedded.empty() || frame.extension_id != 2))
+        const bool exss = !external.x96.empty();
+        if (exss ? (frame.extension_present && !xch) : (embedded.empty() || frame.extension_id != 2))
             throw "unsupported_dts_x96_carrier"sv;
         if (!(bytes[10] & 1)) history96_.clear();
         history96_.resize(output.roles.size());
-        decode_extension(output, external ? exss_x96 : embedded, external,
+        decode_extension(output, exss ? external.x96 : embedded, exss,
                          std::span(group_counts).first(subframes), crc, sync_each);
 #else
-        (void)exss_x96;
         throw "unsupported_dts_x96"sv;
 #endif
     } else {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/dts_hd.hpp>
 
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -72,6 +73,19 @@ void xll_navigation() {
     CHECK(x.navi_offset == 60 && x.navi_bytes == 3);
     CHECK(x.tail_offset == 68 && x.tail_bytes == 4);
     CHECK(x.aligned_tail_word == 0x12345678);
+
+    // Zero all four activity bits, keeping bSpkrMaskEnabled set and
+    // the ExSS CRC valid. Omitting the mask is a distinct encoding.
+    auto empty = data;
+    empty[18] = 0;
+    empty[30] = 0xb2; empty[31] = 0xe2;
+    reject(empty);
+    auto inferred = data;
+    const Data descriptor{0x60, 0x20, 0x04, 0xf0, 0x0c, 0x00, 0x08, 0xc0};
+    std::copy(descriptor.begin(), descriptor.end(), inferred.begin() + 17);
+    inferred[30] = 0xc9; inferred[31] = 0x25;
+    const auto stereo = parse(inferred).assets[0];
+    CHECK(!stereo.channel_mask && stereo.channels == 2 && stereo.xll.byte_count == 36);
 
     auto padded = data;
     padded[60] = 0x11; padded[61] = 0xe3; padded[62] = 0xe0; // Two 2-byte bands.

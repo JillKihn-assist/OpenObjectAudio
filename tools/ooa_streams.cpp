@@ -541,6 +541,9 @@ constexpr const char* usage =
 #endif
 #ifdef OOA_HAVE_DTS_CORE
     "dts-core|dts-es|dts-xll-core|dts-fixed-heights|"
+#ifdef OOA_HAVE_DTS_HRA
+    "dts-hra|"
+#endif
 #if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
     "dts-96-24|"
 #endif
@@ -574,6 +577,9 @@ int main(int argc, char** argv) {
     constexpr NativeMode native_modes[]{
         {"dts-core", Output::core, "native_core"},
         {"dts-es", Output::es, "native_es"},
+#ifdef OOA_HAVE_DTS_HRA
+        {"dts-hra", Output::hra, "native_hra"},
+#endif
 #if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
         {"dts-96-24", Output::x96, "native_96_24"},
 #endif

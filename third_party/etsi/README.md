@@ -16,11 +16,13 @@ python3 tools/extract_etsi_tables.py /path/to/ts_103420v010201p0.zip /tmp/ooa-et
 
 ## TS 102 114 的 DTS Core 解码表
 
-[TS 102 114 V1.6.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf) 附录 D.1、D.2.1、D.3、D.5、D.8、D.9 给出比例因子、量化步长、联合编码增益、Huffman 码和合成滤波器。构建工具使用 Poppler 的 `pdftotext -layout` 读取本地 PDF。输入及生成头文件的 SHA-256 见 [dts-pinned.json](dts-pinned.json)。
+[TS 102 114 V1.6.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf) 附录 D.1、D.2、D.3、D.5、D.8、D.9 给出比例因子、量化步长、联合编码增益、Huffman 码和合成滤波器。构建工具使用 Poppler 的 `pdftotext -layout` 读取本地 PDF。输入及生成头文件的 SHA-256 见 [dts-pinned.json](dts-pinned.json)。
 
 ```sh
 python3 -B tools/extract_dts_tables.py /path/to/ts_102114v010601p.pdf /tmp/ooa-dts-tables
 ```
+
+[D.2.1 与 D.2.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=217) 的量化步长取自 Q22 整数列，保留 ABITS 索引 0 至 26。Core 使用 D.2.1 的 `lossyStepQ22`。[表 6-16](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=70) 规定 XBR 使用 D.2.2 的 `losslessStepQ22` 还原子带残差，再将残差加到相应子带。
 
 D.9 的 1,024 个抽头从 1 开始编号。第 269 页重复印刷了第 160 项，生成器核对两处数值后只保留一次。生成器逐表校验索引和码树，按 [V1.2.1 第 76 页](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.02.01_60/ts_102114v010201p.pdf#page=76) 补齐 D.65 末四项，按[第 97 页](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.02.01_60/ts_102114v010201p.pdf#page=97) 还原 D.129 中缺失的负号。D.3 的半分贝步进按线性值复算并核对印刷精度。`provenance.json` 记录两处校订、增益公式和输出摘要。PDF 和生成表保留在本机构建目录。标准表的权利声明与仓库自有代码的许可分别记录。
 
@@ -33,7 +35,7 @@ D.9 的 1,024 个抽头从 1 开始编号。第 269 页重复印刷了第 160 �
 - 定点模式和标量浮点模式分别测量。每个系数到最近整数的距离须在 0.2 以内，取整后两次测量的全部 49,152 个值须一致。两种模式共用同一参考实现。
 - 另以 5.1 的负满幅低频脉冲测定 XLL 使用的 64 倍定点参考响应，保留 512 个 Q23 抽头。普通 Core 播放沿用 D.8。
 
-数据文件依次存放小端有符号 16 位预测系数、8 位高频样本和小端有符号 32 位低频响应，共 67,584 字节。测量脚本、提取脚本与 CMake 分别检查[固定摘要](dts-pinned.json)。生成数据留在本地。SDK 中的 `dts-core.vq` 记录来源、格式与摘要，标准数据与自有代码分开说明。
+数据文件依次存放小端有符号 16 位预测系数、8 位高频样本和小端有符号 32 位低频响应，共 67,584 字节。测量脚本、提取脚本与 CMake 分别检查[固定摘要](dts-pinned.json)。生成数据留在本地。SDK 构建选项 `--with-dts-vq` 使用下方的 `--vq` 提取命令，同时生成标准表与实测响应头文件。`dts-core.vq` 记录响应数据的来源、格式与摘要。
 
 ```sh
 python3 -B tools/measure_dts_vq.py /tmp/core-vq.bin --ffmpeg /path/to/ffmpeg

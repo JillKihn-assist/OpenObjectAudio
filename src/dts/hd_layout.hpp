@@ -19,10 +19,9 @@ std::string_view configure_hd(const DtsAccessUnitResult& unit, HdLayout& hd) noe
 
 // Table 7-15. The low four bits belong to the separate Core substream.
 // An independent XLL asset can also be selected without that substream.
-inline bool matches_components(const DtsAccessUnitResult& unit, DtsHdComponentKind kind) noexcept {
+inline bool matches_components(const DtsAccessUnitResult& unit, unsigned components) noexcept {
     const unsigned mask = unit.hd.assets[0].component_mask;
-    const unsigned component = static_cast<unsigned>(kind);
-    if (kind == DtsHdComponentKind::xll && mask == component)
+    if (components == static_cast<unsigned>(DtsHdComponentKind::xll) && mask == components)
         return !unit.hd.assets[0].xll.has_core_residual;
     unsigned base = 0x001;
     if (unit.core.extension_present) {
@@ -32,7 +31,7 @@ inline bool matches_components(const DtsAccessUnitResult& unit, DtsHdComponentKi
         default: return false;
         }
     }
-    return mask == (component | base);
+    return mask == (components | base);
 }
 
 } // namespace ooa::dts

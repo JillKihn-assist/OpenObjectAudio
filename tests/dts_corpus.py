@@ -120,11 +120,17 @@ def check(tool, path, ffmpeg, native=False):
             profile = 'native_xll_core' if has_core else 'native_xll_bed'
         elif profile == 'es':
             mode, profile = 'dts-es', 'native_es'
-        elif profile == '96_24' or path.stem.startswith('x96_xch_'):
+        elif profile == '96_24':
             mode, profile = 'dts-96-24', 'native_96_24'
+        elif profile == 'hd_hra':
+            mode, profile = 'dts-hra', 'native_hra'
         else:
             return int(has_core), 0, 0
     raw, meta = worker(tool, mode, stream, 'decode')
+    if native and path.stem.startswith('x96_xch_'):
+        explicit, details = worker(tool, 'dts-96-24', stream, 'decode')
+        if explicit != raw or details != dict(meta, backend_profile='native_96_24'):
+            raise AssertionError(f'{path}: X96 presentation differs from HRA')
 
     roles = [ALIASES.get(s, s) for s in meta['speakers']]
     channels = len(roles)
@@ -188,7 +194,7 @@ if __name__ == '__main__':
     parser.add_argument('tool', type=Path)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--ffmpeg')
-    parser.add_argument('--native', action='store_true', help='verify native Core, XCh, X96 and all nine XLL streams')
+    parser.add_argument('--native', action='store_true', help='verify native Core, XCh, X96, HRA and XLL streams')
     args = parser.parse_args()
     paths = sorted(args.directory.glob('*.dtshd'))
     if len(paths) != 19:
@@ -196,6 +202,6 @@ if __name__ == '__main__':
     results = [check(args.tool.resolve(), path, args.ffmpeg, args.native) for path in paths]
     if args.native:
         core_files, lossless_samples, extensions = map(sum, zip(*results))
-        if (core_files, lossless_samples, extensions) != (18, 227328, 3):
+        if (core_files, lossless_samples, extensions) != (18, 227328, 8):
             raise AssertionError(f'unexpected coverage: {core_files} Core, {lossless_samples} XLL, {extensions} extended')
         print(f'{core_files} Core streams, {extensions} extensions, {lossless_samples} independent WAV samples exact')

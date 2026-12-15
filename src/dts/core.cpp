@@ -42,10 +42,37 @@ bool matches_core(const HdLayout& layout, std::span<const SpeakerRole> roles, bo
         case front_left: case front_right: groups |= 0x002; break;
         case surround_left: case surround_right: groups |= 0x004; break;
         case back_centre: groups |= 0x010; break;
+        case side_left: case side_right: groups |= 0x800; break;
+        case rear_left: case rear_right: groups |= 0x040; break;
         default: return false;
         }
     }
     return layout.channels == roles.size() + has_lfe && (!layout.groups || layout.groups == groups);
+}
+
+// ExSS navigation has already bounded each component. Select the whole
+// declared channel presentation before advancing any prediction state.
+CoreExtensions read_extensions(const DtsAccessUnitResult& unit, std::span<const std::uint8_t> exss,
+                               bool x96_only) {
+    const auto& asset = unit.hd.assets[0];
+    CoreExtensions streams;
+    unsigned mask{};
+    for (const auto& component : std::span(asset.components).first(asset.component_count)) {
+        const auto bytes = exss.subspan(component.byte_offset, component.byte_count);
+        switch (component.kind) {
+        case DtsHdComponentKind::x96: streams.x96 = bytes; break;
+        case DtsHdComponentKind::xbr: streams.xbr = bytes; break;
+        case DtsHdComponentKind::xxch: streams.xxch = bytes; break;
+        default: throw std::string_view("unsupported_dts_hra_component");
+        }
+        mask |= static_cast<unsigned>(component.kind);
+    }
+    if (!mask || !matches_components(unit, mask) ||
+        (x96_only && mask != static_cast<unsigned>(DtsHdComponentKind::x96)) ||
+        (!streams.x96.empty() && !streams.xbr.empty()) ||
+        (unit.core.extension_present && (unit.core.extension_id != 0 || !streams.xxch.empty())))
+        throw std::string_view("unsupported_dts_hra_combination");
+    return streams;
 }
 
 DtsPcmResult interleave(unsigned rate, unsigned frames, std::span<const CorePlane> planes, DtsPcmProfile profile) {
@@ -55,7 +82,8 @@ DtsPcmResult interleave(unsigned rate, unsigned frames, std::span<const CorePlan
     result.frames = frames;
     result.channels = static_cast<unsigned>(planes.size());
     result.pcm.resize(frames * planes.size());
-    constexpr SpeakerRole order[]{front_left, front_right, centre, lfe, surround_left, surround_right, back_centre};
+    constexpr SpeakerRole order[]{front_left, front_right, centre, lfe, surround_left, surround_right,
+                                  back_centre, side_left, side_right, rear_left, rear_right};
     for (auto role : order) {
         const auto plane = std::ranges::find(planes, role, &CorePlane::role);
         if (plane == planes.end()) continue;
@@ -84,28 +112,30 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes) try {
     const bool bed = output_ == Output::xll || output_ == Output::fixed_heights || output_ == Output::objects;
     const auto& asset = unit.hd.assets[0];
     const auto exss = bytes.subspan(unit.exss_offset);
-    CoreExtension extension = CoreExtension::none;
-    std::span<const std::uint8_t> external;
-    if (output_ == Output::x96) {
-        extension = CoreExtension::x96;
-        if (unit.has_hd() && (asset.component_mask & static_cast<unsigned>(DtsHdComponentKind::x96))) {
-            if (const auto error = configure_hd(unit, extension_layout_); !error.empty())
-                return {.error = error, .failure = Failure::unsupported};
-            if (!matches_components(unit, DtsHdComponentKind::x96))
-                throw std::string_view("unsupported_dts_x96_asset");
-            const auto& component = asset.components[0];
-            external = exss.subspan(component.byte_offset, component.byte_count);
-        } else extension_layout_ = {};
-    } else if (output_ == Output::es || (bed && (asset.component_mask & 0x008))) {
-        extension = CoreExtension::xch;
+    const bool hra = output_ == Output::hra;
+#ifndef OOA_HAVE_DTS_HRA
+    if (hra) throw std::string_view("unsupported_dts_hra");
+#endif
+    const bool use_external = hra || (output_ == Output::x96 &&
+        (asset.component_mask & static_cast<unsigned>(DtsHdComponentKind::x96)));
+    CoreExtensions external;
+    if ((hra || output_ == Output::x96) && (frame.sample_rate != 48000 || frame.lfe == 1))
+        throw std::string_view("unsupported_dts_extension_clock_or_lfe");
+    if (use_external) {
+        if (!unit.has_hd()) throw std::string_view("unsupported_dts_hra_carrier");
+        if (const auto error = configure_hd(unit, extension_layout_); !error.empty())
+            return {.error = error, .failure = Failure::unsupported};
+        external = read_extensions(unit, exss, !hra);
+    } else {
+        extension_layout_ = {};
     }
+    CoreExtension extension = CoreExtension::none;
+    if (output_ == Output::x96 || !external.x96.empty()) extension = CoreExtension::x96;
+    else if (output_ == Output::es || ((bed || hra) && (asset.component_mask & 0x008)))
+        extension = CoreExtension::xch;
     // The XLL difference uses the interpolated Core before the lossy
-    // X96 correction. Only explicit 96/24 applies that correction.
+    // X96 correction. Apply that correction in 96/24 and HRA playback.
     bool double_rate = extension == CoreExtension::x96;
-    if (double_rate && frame.sample_rate != 48000)
-        throw std::string_view("unsupported_dts_x96_clock");
-    if (double_rate && frame.lfe == 1)
-        throw std::string_view("unsupported_dts_x96_lfe_128");
 #ifdef OOA_HAVE_DTS_X96
     // Independent channels need no reference. For other clocks add_core
     // rejects an actual residual when its plane length differs.
@@ -117,9 +147,9 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes) try {
         return {.error = "DTS Core configuration changed, reset required", .failure = Failure::unsupported};
     const auto bands = subbands_.decode(frame, extension, external);
     const auto roles = bands.roles;
-    if (!external.empty() && (extension_layout_.rate != rate || !extension_layout_.matches(unit, frames, rate) ||
-                              !matches_core(extension_layout_, roles, frame.lfe != 0)))
-        throw std::string_view("invalid_dts_x96_layout");
+    if (use_external && (extension_layout_.rate != rate || !extension_layout_.matches(unit, frames, rate) ||
+                         !matches_core(extension_layout_, roles, frame.lfe != 0)))
+        throw std::string_view("invalid_dts_extension_layout");
     if (rate_ && (double_rate ? filters96_.size() : filters_.size()) != roles.size())
         throw std::string_view("unsupported_dts_core_channel_change");
     if (!rate_) {
@@ -156,22 +186,27 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes) try {
     }
     if (bands.sum_front) sum_difference(planes, roles.front() == centre ? 1 : 0);
     const bool xch = roles.back() == back_centre && roles.size() == 6;
-    if (bands.sum_surround) sum_difference(planes, roles.size() - (xch ? 3 : 2));
+    if (bands.sum_surround) sum_difference(planes, frame.audio_mode == 9 ? 3 : 2);
     if (!bed && xch && bands.es) remove_back_centre(std::span(planes).last<3>());
-    if (lff_ && !bed && !double_rate) {
+    const bool fixed_lfe = bed || double_rate || hra;
+    if (lff_ && !fixed_lfe) {
         planes.push_back({lfe, std::vector<std::int32_t>(frame.samples)});
         lfe_.synthesize(bands.lfe, lff_, planes.back().samples);
     }
 #ifdef OOA_HAVE_DTS_VQ
     // Keep the XLL reference warm even when this AU codes LFE independently.
-    if (lff_ == 2 && (bed || double_rate)) {
+    if (lff_ == 2 && fixed_lfe) {
         planes.push_back({lfe, std::vector<std::int32_t>(frames)});
         if (double_rate) lfe_.reference96(bands.lfe, planes.back().samples);
         else lfe_.reference(bands.lfe, planes.back().samples);
     }
 #endif
+#ifdef OOA_HAVE_DTS_HRA
+    if (!external.xxch.empty()) restore_xxch(planes, bands.xxch);
+#endif
     if (!bed) {
-        const auto profile = output_ == Output::es ? DtsPcmProfile::es :
+        const auto profile = hra ? DtsPcmProfile::hd_hra :
+                             output_ == Output::es ? DtsPcmProfile::es :
                              output_ == Output::x96 ? DtsPcmProfile::core_96_24 : DtsPcmProfile::core;
         auto result = interleave(rate_, frames, planes, profile);
         failed_ = false;

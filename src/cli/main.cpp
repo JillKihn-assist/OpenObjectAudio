@@ -504,6 +504,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_native_vq", api.abi_minor >= 18 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_VQ)},
                      {"dts_native_x96", api.abi_minor >= 19 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_X96)},
                      {"dts_native_xch", api.abi_minor >= 19 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_XCH)},
+                     {"dts_native_hra", api.abi_minor >= 20 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_HRA)},
                      {"dts_native_clone", api.abi_minor >= 18 && supports(api, OOA_CAP_DTS_DECODE,
                                                                          OOA_DTS_NATIVE_CORE | OOA_SCENE_CLONEABLE)},
                      {"dts_native_hd_seek", dts_hd_seek_supported(api, false, native_objects)},

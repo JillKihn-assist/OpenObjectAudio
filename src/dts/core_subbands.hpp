@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#ifdef OOA_HAVE_DTS_HRA
+#include "core_xxch.hpp"
+#endif
+
 #include <ooa/bit_reader.hpp>
 #include <ooa/dts_probe.hpp>
 #include <ooa/speaker_layout.hpp>
@@ -18,7 +22,14 @@ using CoreBlock96 = std::array<std::int32_t, 64>;
 
 enum class CoreExtension { none, x96, xch };
 
+struct CoreExtensions {
+    std::span<const std::uint8_t> x96{}, xxch{}, xbr{};
+};
+
 struct CoreBands {
+#ifdef OOA_HAVE_DTS_HRA
+    XxchMix xxch{};
+#endif
     bool perfect{}, sum_front{}, sum_surround{}, es{};
     std::span<const SpeakerRole> roles;
     // Signed 24-bit values in Core transmission order, then by 32-sample block and band.
@@ -32,9 +43,9 @@ struct CoreBands {
 class CoreSubbands {
 public:
     // Probed Core frames of a single programme, in transmission order.
-    // An external X96 component includes its protected frame header.
+    // Each external component includes its protected frame header.
     [[nodiscard]] CoreBands decode(const DtsFrame& core, CoreExtension ext = CoreExtension::none,
-                                   std::span<const std::uint8_t> exss_x96 = {});
+                                   CoreExtensions external = {});
 
 private:
     std::vector<std::array<CoreBlock, 4>> history_;
@@ -80,6 +91,9 @@ struct Codebook {
 };
 
 std::array<int, 8> read_scalar(Fields& bits, unsigned allocation, Codebook book, int scale);
+#ifdef OOA_HAVE_DTS_HRA
+std::array<int, 8> read_lossless(Fields& bits, unsigned allocation, int scale);
+#endif
 int scale_code(Fields& bits, unsigned book, int previous);
 
 // C.3.3 and D.10.1. History contains the four most recent reconstructed

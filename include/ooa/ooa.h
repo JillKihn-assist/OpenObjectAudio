@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 19u
+#define OOA_ABI_MINOR 20u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -705,7 +705,10 @@ enum {
     OOA_DTS_NATIVE_X96 = 256u,
     /* ABI 1.19. Query OOA_CAP_DTS_DECODE with this flag alone for
        OOA_DTS_NATIVE_ES_V1 with a discrete XCh extension. */
-    OOA_DTS_NATIVE_XCH = 512u
+    OOA_DTS_NATIVE_XCH = 512u,
+    /* ABI 1.20. Query OOA_CAP_DTS_DECODE with this flag alone for
+       OOA_DTS_NATIVE_HRA_V1, independently of FFmpeg DCA. */
+    OOA_DTS_NATIVE_HRA = 1024u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1283,7 +1286,11 @@ enum {
     OOA_DTS_NATIVE_96_24_V1 = 9,
     /* ABI 1.19. Requires XCh and reports OOA_DTS_ES. Keep
        required_flags and object_count zero. */
-    OOA_DTS_NATIVE_ES_V1 = 10
+    OOA_DTS_NATIVE_ES_V1 = 10,
+    /* ABI 1.20. Requires a supported DTS-HD High Resolution Audio
+       extension. Returns a channel bed with profile OOA_DTS_HD_HRA.
+       Keep required_flags and object_count zero. */
+    OOA_DTS_NATIVE_HRA_V1 = 11
 };
 /* ABI 1.14. How HD point contributions were removed from the bed. */
 enum {

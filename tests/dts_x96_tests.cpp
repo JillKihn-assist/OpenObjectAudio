@@ -140,27 +140,27 @@ void vector_history() {
     auto bytes = core();
     bytes[10] |= 1; // HFLAG
     const auto frame = probe_dts_frame(bytes, true).frame;
-    const auto vectors = decoder.decode(frame, CoreExtension::x96, external(1));
+    const auto vectors = decoder.decode(frame, CoreExtension::x96, {.x96 = external(1)});
     // HFREQ address 1 starts at -4 in Q4. With one group per subframe,
     // both subframes start at the beginning of their respective vector.
     const auto& plane = vectors.x96.at(0);
     CHECK(plane.at(0)[32] == -36136 && plane.at(8)[32] == -36136);
     const auto continuation = external(3, true);
-    const auto warm = decoder.decode(frame, CoreExtension::x96, continuation);
-    const auto cold = CoreSubbands{}.decode(frame, CoreExtension::x96, continuation);
+    const auto warm = decoder.decode(frame, CoreExtension::x96, {.x96 = continuation});
+    const auto cold = CoreSubbands{}.decode(frame, CoreExtension::x96, {.x96 = continuation});
     CHECK(cold.x96[0][0][32] == 144544);
     const auto dot = 9928LL * plane[15][32] - 2618LL * plane[14][32] -
                      1093LL * plane[13][32] - 1263LL * plane[12][32];
     CHECK(warm.x96[0][0][32] == 144544 + ((dot + 4096) >> 13));
     for (unsigned i = 0; i < 16; ++i) CHECK(warm.x96[1][i][32] == warm.x96[0][i][32]);
     bytes[10] &= 0xfe;
-    CHECK(decoder.decode(frame, CoreExtension::x96, continuation).x96 == cold.x96);
+    CHECK(decoder.decode(frame, CoreExtension::x96, {.x96 = continuation}).x96 == cold.x96);
 }
 
 dts::CoreBands decode(const Bytes& packet, const Bytes& exss = {}) {
     const auto probe = probe_dts_frame(packet, true);
     CHECK(probe.status == DtsProbeStatus::frame_ready);
-    return CoreSubbands{}.decode(probe.frame, CoreExtension::x96, exss);
+    return CoreSubbands{}.decode(probe.frame, CoreExtension::x96, {.x96 = exss});
 }
 
 void waveform() {

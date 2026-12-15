@@ -760,7 +760,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}", features,
                 f"-DOOA_DTS_TEST_FIXTURE={dts_fixture or ''}",
                 f"-DOOA_EXPECT_DTS_NATIVE={'ON' if args.with_dts_core else 'OFF'}",
-                f"-DOOA_EXPECT_DTS_X96={'ON' if args.with_dts_vq else 'OFF'}",
+                f"-DOOA_EXPECT_DTS_HRA={'ON' if args.with_dts_vq else 'OFF'}",
                 f"-DOOA_ADM_FIXTURE_DIR={fixtures if adm_c_writer else ''}")
         # The C hosts shipped with ABI 1.4, with the inputs they were written for.
         consume("tests/abi/1.4/clients", scratch[6], "OpenObjectAudio", features)

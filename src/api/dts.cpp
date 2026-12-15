@@ -42,6 +42,9 @@ struct ooa_dts_reader {
 #if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
         case OOA_DTS_NATIVE_96_24_V1: native.emplace(ooa::dts::CoreDecoder::Output::x96); break;
 #endif
+#ifdef OOA_HAVE_DTS_HRA
+        case OOA_DTS_NATIVE_HRA_V1: native.emplace(ooa::dts::CoreDecoder::Output::hra); break;
+#endif
 #endif
         }
     }
@@ -267,15 +270,20 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
     if (c.required_flags && c.required_flags != OOA_DTS_SELECT_OBJECTS &&
         !(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES && c.presentation == OOA_DTS_HD_OBJECTS_V1))
         return OOA_UNSUPPORTED;
-    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_ES_V1)
+    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_HRA_V1)
         return OOA_INVALID_ARGUMENT;
 #ifndef OOA_HAVE_DTS
     if (c.presentation < OOA_DTS_NATIVE_CORE_V1 && c.presentation != OOA_DTS_UHD_OBJECTS) return OOA_UNSUPPORTED;
 #endif
 #ifndef OOA_HAVE_DTS_CORE
     if (c.presentation >= OOA_DTS_NATIVE_CORE_V1) return OOA_UNSUPPORTED;
-#elif !defined(OOA_HAVE_DTS_X96) || !defined(OOA_HAVE_DTS_VQ)
+#else
+#if !defined(OOA_HAVE_DTS_X96) || !defined(OOA_HAVE_DTS_VQ)
     if (c.presentation == OOA_DTS_NATIVE_96_24_V1) return OOA_UNSUPPORTED;
+#endif
+#ifndef OOA_HAVE_DTS_HRA
+    if (c.presentation == OOA_DTS_NATIVE_HRA_V1) return OOA_UNSUPPORTED;
+#endif
 #endif
     std::bitset<256> selected;
     if (c.required_flags == OOA_DTS_SELECT_OBJECTS) {
