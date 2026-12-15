@@ -94,7 +94,10 @@ class DtsHdContainerTests(unittest.TestCase):
             self.assertEqual(selected, self.render(self.work / "d4-mixed.dts")[0])
         core = (self.work / "core.dts").read_bytes()
         self.movie.write_bytes(matroska_tracks([dts_track()], [(1, 0, core, 0)]))
-        self.assertFalse(self.invoke("tracks", self.movie)[0]["codec_supported"])
+        row, = self.invoke("tracks", self.movie)
+        self.assertEqual(row["codec_supported"], self.caps["dts_native_core"])
+        if row["codec_supported"]:
+            self.assertEqual((row["channels"], row["dts_profile_option"]), (2, "--dts-native-core"))
         self.invoke("inspect", self.movie, OBJECTS, reject=True)
 
     def edited(self):

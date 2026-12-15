@@ -39,6 +39,16 @@ constexpr DtsHdProfile hd_objects{"dts-hd-objects", "dts_hd_objects_v1", "DTS-HD
                                    OOA_DTS_HD_OBJECT_SCENE, OOA_DTS_HD_OBJECTS_V1};
 constexpr DtsHdProfile native_objects{"dts-native-objects", "dts_native_hd_objects_v1", "Native DTS-HD Objects v1",
                                       17, OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_HD_OBJECTS_V1};
+constexpr DtsHdProfile native_core{"dts-native-core", "dts_native_core_v1", "Native DTS Core", 17,
+                                    OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_CORE_V1, DtsHdKind::core};
+constexpr DtsHdProfile mono_a{"dts-native-mono-a", "dts_native_mono_a_v1", "DTS dual mono A", 41,
+                              OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_MONO_A_V1, DtsHdKind::dual_mono};
+constexpr DtsHdProfile mono_b{"dts-native-mono-b", "dts_native_mono_b_v1", "DTS dual mono B", 41,
+                              OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_MONO_B_V1, DtsHdKind::dual_mono};
+constexpr DtsHdProfile native_es{"dts-native-es", "dts_native_es_v1", "Native DTS-ES", 19,
+                                  OOA_DTS_NATIVE_XCH, OOA_DTS_NATIVE_ES_V1, DtsHdKind::es};
+constexpr DtsHdProfile native_x96{"dts-native-96-24", "dts_native_96_24_v1", "Native DTS 96/24", 19,
+                                   OOA_DTS_NATIVE_X96, OOA_DTS_NATIVE_96_24_V1, DtsHdKind::x96};
 constexpr DtsHdProfile native_hra{"dts-native-hra", "dts_native_hra_v1", "Native DTS-HD HRA", 20,
                                  OOA_DTS_NATIVE_HRA, OOA_DTS_NATIVE_HRA_V1, DtsHdKind::hra};
 constexpr DtsHdProfile native_express{"dts-native-express", "dts_native_express_v1", "Native DTS Express", 21,
@@ -48,7 +58,8 @@ constexpr DtsHdProfile express_stereo{"dts-native-express-stereo", "dts_native_e
                                      OOA_DTS_NATIVE_EXPRESS_STEREO_V1, DtsHdKind::express};
 constexpr DtsHdProfile native_xll{"dts-native-xll", "dts_native_xll_v1", "Native standalone DTS-HD XLL", 25,
                                  OOA_DTS_NATIVE_XLL, OOA_DTS_NATIVE_XLL_V1, DtsHdKind::xll};
-constexpr DtsHdProfile dts_hd_profiles[] = {hd_mode1, hd_objects, native_objects, native_hra, native_express,
+constexpr DtsHdProfile dts_hd_profiles[] = {hd_mode1, hd_objects, native_objects, native_core, mono_a, mono_b,
+                                           native_es, native_x96, native_hra, native_express,
                                            express_stereo, native_xll};
 
 struct Options {
@@ -75,7 +86,8 @@ void usage() {
                  "ooa inspect INPUT.dts DTS_PROFILE [--stream N] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render INPUT.dts DTS_PROFILE [--stream N] --target LAYOUT [--adapt-bed | --binaural-filters NAME] "
                  "--output FILE.wav [--overwrite]\n"
-                 "DTS_PROFILE: --dts-hd-mode1 | --dts-hd-objects | --dts-native-objects | --dts-native-hra | "
+                 "DTS_PROFILE: --dts-native-core | --dts-native-mono-a | --dts-native-mono-b | --dts-native-es | "
+                 "--dts-native-96-24 | --dts-hd-mode1 | --dts-hd-objects | --dts-native-objects | --dts-native-hra | "
                  "--dts-native-express | --dts-native-express-stereo | --dts-native-xll\n"
                  "--dts-hd-mode1 selects the experimental OOA Mode 1 v1 model for DTS-HD "
                  "(7.1.4 bed and point objects).\n"
@@ -463,8 +475,7 @@ void describe_express_presentations(const fs::path &path, const ooa_api_v1 &api,
     if (preferred) row["dts_profile_option"] = std::string("--") + preferred->option;
 }
 
-// A DTS codec tag alone also covers channel-only and fixed-height audio.
-// Probe the selected presentation through the same explicit reader used by inspect.
+// Dispatch by the coded AU. A DTS codec tag alone does not identify a presentation.
 void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned stream, object &row) {
     const auto available = [&](const DtsHdProfile &profile) {
         return dts_hd_supported(api, profile) ? &profile : nullptr;
@@ -472,6 +483,7 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
     const auto *compat = available(hd_objects);
     if (!compat) compat = available(hd_mode1);
     const auto *native = available(native_objects);
+    const auto *core = available(native_core);
     const auto *hra = available(native_hra);
     const auto *express = available(native_express);
     const auto *xll = available(native_xll);
@@ -495,7 +507,10 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
         // A complete first frame can precede buffered contributions.
         // Only the native reader unfolds across their packet boundaries.
         if (unit.buffered_xll && native) compat = nullptr;
-        for (const auto *profile : {compat, native, hra, xll}) {
+        // The two mono selections share the same coding and layout. No
+        // programme is the default for a host that has not selected one.
+        for (const auto *profile : {compat, native, hra, xll, core, available(mono_a),
+                                    available(native_es), available(native_x96)}) {
             if (!profile || unit.kind != profile->kind) continue;
             try {
                 DtsOptions options;
@@ -505,7 +520,10 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
                 row["probe"] = first.delayed ? "first_lossless_access_unit" : "first_access_unit";
                 row["channels"] = first.channels;
                 row["sample_rate"] = first.sample_rate;
-                row["dts_profile_option"] = std::string("--") + profile->option;
+                if (unit.kind == DtsHdKind::dual_mono)
+                    row["dts_mono_options"] = json::array{std::string("--") + mono_a.option,
+                                                          std::string("--") + mono_b.option};
+                else row["dts_profile_option"] = std::string("--") + profile->option;
                 return;
             } catch (const std::runtime_error &) {
                 if (profile != compat || !native) throw;
@@ -721,7 +739,8 @@ bool scene_adapt_bed_supported(const ooa_api_v1 &api) {
 }
 #ifdef OOA_CLI_DTS
 bool dts_hd_seek_supported(const ooa_api_v1 &api, bool binaural, const DtsHdProfile &profile = hd_objects) {
-    const uint32_t flags = profile.kind == DtsHdKind::xll ? OOA_SCENE_CLONEABLE : 0;
+    const bool core = profile.kind == DtsHdKind::core || profile.kind == DtsHdKind::dual_mono;
+    const uint32_t flags = core || profile.kind == DtsHdKind::xll ? OOA_SCENE_CLONEABLE : 0;
     return api.abi_minor >= 16 && api.renderer_clone && dts_hd_supported(api, profile, flags) &&
            (profile.kind == DtsHdKind::objects ? api.dts_preroll != nullptr : api.dts_clone != nullptr) &&
            supports(api, binaural ? OOA_CAP_SCENE_BINAURAL : OOA_CAP_SCENE_RENDER, OOA_SCENE_CLONEABLE);
@@ -800,9 +819,11 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                             dts_new_points_supported(api, OOA_DTS_UHD_NEW_POINT_START)},
                      {"dts_uhd_presentation_scale", dts_scale_supported(api, OOA_DTS_UHD_SCALE_TABLE_25) &&
                                                    dts_scale_supported(api, OOA_DTS_UHD_SCALE_TEXT_19)},
-                     {"dts_native_core", dts_hd_supported(api, native_objects)},
-                     {"dts_native_dual_mono", api.abi_minor >= 41 && dts_hd_supported(api, native_objects)},
-                     {"dts_native_core_termination", api.abi_minor >= 41 && dts_hd_supported(api, native_objects)},
+                     {"dts_native_core", dts_hd_supported(api, native_core)},
+                     {"dts_native_dual_mono", dts_hd_supported(api, mono_a)},
+                     {"dts_native_core_termination", api.abi_minor >= 41 && dts_hd_supported(api, native_core)},
+                     {"dts_native_core_seek", dts_hd_seek_supported(api, false, native_core)},
+                     {"dts_native_core_binaural_seek", dts_hd_seek_supported(api, true, native_core)},
                      {"dts_native_vq", api.abi_minor >= 18 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_VQ)},
                      {"dts_native_x96", api.abi_minor >= 19 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_X96)},
                      {"dts_native_xch", api.abi_minor >= 19 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_XCH)},
@@ -1419,7 +1440,7 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
     options.dts_scene = true;
     const auto *track = movie ? &dts_track(*movie, options.stream) : nullptr;
     std::optional<DtsHdInput> hd;
-    if (container) hd.emplace(options.input, options.stream, options.dts.express_presentation);
+    if (container) hd.emplace(options.input, options.stream, options.dts.express_presentation, options.dts.hd->kind);
     Consumer(api, options).run_dts_scene(track, movie ? movie->movie_timescale : 0, hd ? &*hd : nullptr);
     return 0;
 }

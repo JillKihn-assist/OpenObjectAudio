@@ -166,6 +166,28 @@ ooa_streams decode dts-mono-b dialogue.dts second.f32le
 
 [对照程序](../../tests/dts_core_reference.py)将六条独立左右声道的编码流改标为 A+B，分别解出两个节目，98,304 个样本与独立运行的 FFmpeg 9.1 定点输出一致。[终止帧测试](../../tests/dts_core_tests.cpp)将 246 组自写立体声和 5.1 窗口与长帧前缀逐样本比较。实际发行流的末组编码与连续帧边界仍待核对。
 
+### Core 文件选轨和跳转
+
+完整 CLI 为每个呈现提供单独的选项。裸流直接指定选项。MKV、MP4 先用 `ooa tracks` 查询容器轨号，`dts_profile_option` 给出可用的解码选项。双单声道轨用 `dts_mono_options` 列出 A、B 两项。只有选定节目才会输出 PCM。
+
+| 码流 | `inspect` 和 `render` 选项 | 输出 |
+| --- | --- | --- |
+| Core | `--dts-native-core` | 兼容声道床，Core 时钟 |
+| 双单声道 | `--dts-native-mono-a` 或 `--dts-native-mono-b` | 选定的单声道和可选的 LFE |
+| 内嵌 XCh | `--dts-native-es` | 独立后中置，Core 时钟 |
+| 内嵌 X96 | `--dts-native-96-24` | 88.2 或 96 kHz，亦可显式选 Core 取得半速率兼容床 |
+
+```sh
+ooa tracks programme.mkv
+ooa inspect programme.mkv --stream 1 --dts-native-mono-a
+ooa render programme.mkv --stream 1 --dts-native-mono-b --adapt-bed --target 2.0 -o second.wav
+ooa render song.mp4 --dts-native-96-24 --target 2.0 --ranges cuts.tsv -o excerpts.wav
+```
+
+每行区间以导出时钟的起始样本、样本数两列表示。双耳目标限 48 kHz。索引保留当前解码器与渲染器的快照，可逆序读取或多次读取同一段。
+
+[文件测试](../../tests/dts_core_container.py)覆盖同一 Matroska Block 内多个包和多个 AU、跨终止帧的 DiscardPadding，以及普通和分片 MP4 的剪辑。MP4 的 `dtsc` 入口按 [TS 102 114 表 E-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=282) 核对 `ddts` 的构造号 1、2、4，帧时长和采样率采用完整呈现。分片 MP4 限每个样本一个固定时长 AU。变长终止帧的文件验证覆盖裸流与 MKV。
+
 ## XLL 跨包缓冲
 
 [ETSI TS 102 114 第 115–117 页](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=115)规定了 XLL 的峰值码率缓冲和起始解码延迟。一个 ExSS 包可以先补完上一帧，再携带完整的未来帧和下一帧的开头。[原生缓冲器](../../src/dts/xll_buffer.cpp)按帧长和声明的同步偏移分离这些数据。物理包与交付时钟分别处理。

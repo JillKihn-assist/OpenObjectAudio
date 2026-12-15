@@ -203,7 +203,8 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
             if (unit.empty()) break;
             if (!index) create(hd->sample_rate());
             if (packets && !hd->packet_offset()) packets->add(hd->container().packet_position(), hd->packet());
-            index->append(hd->source_offset(), unit);
+            if (index->append(hd->source_offset(), unit).sample_count != hd->current_frames())
+                throw std::runtime_error("decoded DTS-HD frame disagrees with track clock");
             for (const auto &slice : hd->windows()) {
                 if (!windows.empty() && windows.back().end == slice.begin) windows.back().end = slice.end;
                 else windows.push_back(slice);
@@ -212,7 +213,7 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     } else {
         raw_units(source, [](auto &framer, auto bytes) { return bytes.empty() ? framer.finish() : framer.push(bytes); },
                   [&](const auto &packet) {
-                      if (!index) create(dts_hd_unit(packet.unit, options.express_presentation).rate);
+                      if (!index) create(dts_hd_unit(packet.unit, options.express_presentation).output_rate(options.hd->kind));
                       index->append(packet.byte_offset, packet.unit);
                   });
     }

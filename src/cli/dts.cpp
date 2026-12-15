@@ -441,6 +441,9 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
     } else {
         row["standard_heights"] = bool(dts.standard_heights);
         row["compatibility_fallback"] = bool(dts.compatibility_fallback);
+        if (dts.written_size >= offsetof(ooa_dts_info, core_padding_samples) + sizeof(dts.core_padding_samples) &&
+            dts.core_padding_samples)
+            row["core_padding_samples"] = dts.core_padding_samples;
         if (dts.written_size >= offsetof(ooa_dts_info, hd_fold) + sizeof(dts.hd_fold)) {
             switch (dts.hd_fold) {
             case OOA_DTS_FOLD_EXPLICIT: row["hd_fold"] = "explicit"; break;
@@ -618,7 +621,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
         if (hd) {
             // Catalogue probes share the first AU on the container clock.
             // Each presentation can render a different sample count over the same interval.
-            const auto frames = hd->container().frames_per_au();
+            const auto frames = hd->current_frames();
             if (uint64_t{info.sample_count} * hd->sample_rate() != uint64_t{frames} * info.sample_rate ||
                 ((consume || !options.express_presentation) && info.sample_rate != hd->sample_rate()))
                 throw std::runtime_error("decoded DTS-HD frame disagrees with track clock");

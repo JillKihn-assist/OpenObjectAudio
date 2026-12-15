@@ -8,7 +8,7 @@
 
 namespace cli {
 
-enum class DtsHdKind { objects, hra, express, xll };
+enum class DtsHdKind { objects, hra, express, xll, core, dual_mono, es, x96 };
 
 // Timing comes from the coded AU, independently of the requested reader.
 // A multi-asset directory uses ExSS ticks until a presentation is selected.
@@ -19,7 +19,12 @@ struct DtsHdUnit {
     DtsHdKind kind;
     bool buffered_xll{};
     unsigned presentations{}, assets{}, first_asset_rate{}, channel_mask{};
+    bool core_clock{}; // Standalone Core can terminate between two ordinary AU boundaries.
     bool requires_presentation() const { return presentations > 1 || assets > 1; }
+    unsigned samples_at(unsigned rate, unsigned nominal) const;
+    unsigned output_rate(DtsHdKind selected) const {
+        return selected == DtsHdKind::core && kind == DtsHdKind::x96 ? rate / 2 : rate;
+    }
 };
 DtsHdUnit dts_hd_unit(std::span<const uint8_t> bytes, std::optional<unsigned> presentation = {});
 
@@ -29,8 +34,9 @@ DtsHdUnit dts_hd_unit(std::span<const uint8_t> bytes, std::optional<unsigned> pr
 class DtsHdInput {
   public:
     DtsHdInput(const std::filesystem::path &path, std::optional<unsigned> stream,
-               std::optional<unsigned> presentation = {});
+               std::optional<unsigned> presentation = {}, std::optional<DtsHdKind> selected = {});
     unsigned sample_rate() const { return input_.sample_rate(); }
+    unsigned current_frames() const { return frames_; }
     std::span<const uint8_t> next();
     const TimedAudioInput &container() const { return input_; }
     std::span<const uint8_t> packet() const { return packet_; }
@@ -44,6 +50,8 @@ class DtsHdInput {
     const std::vector<Window> &windows() const { return windows_; }
 
   private:
+    bool variable_clock_{};
+    unsigned frames_{};
     TimedAudioInput input_;
     std::span<const uint8_t> packet_, remaining_;
     size_t offset_{};

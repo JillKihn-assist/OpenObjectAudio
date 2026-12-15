@@ -151,26 +151,42 @@ protected:
             else if (input.required_flags & OOA_DTS_SELECT_OBJECTS) minor = 11;
         }
         const bool hra = Hd && input.presentation == OOA_DTS_NATIVE_HRA_V1;
+        const bool dual = Hd && (input.presentation == OOA_DTS_NATIVE_MONO_A_V1 ||
+                                 input.presentation == OOA_DTS_NATIVE_MONO_B_V1);
+        const bool core = dual || (Hd && input.presentation == OOA_DTS_NATIVE_CORE_V1);
+        const bool es = Hd && input.presentation == OOA_DTS_NATIVE_ES_V1;
+        const bool x96 = Hd && input.presentation == OOA_DTS_NATIVE_96_24_V1;
         const bool embedded = Hd && input.presentation == OOA_DTS_NATIVE_EXPRESS_STEREO_V1;
         const bool express = embedded || (Hd && input.presentation == OOA_DTS_NATIVE_EXPRESS_V1);
         const bool xll = Hd && input.presentation == OOA_DTS_NATIVE_XLL_V1;
-        const bool channel_bed = hra || express || xll;
+        const bool channel_bed = core || es || x96 || hra || express || xll;
         const bool native_objects = Hd && input.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1;
         if constexpr (Hd) {
             if (input.struct_size < offsetof(ooa_dts_config, source_byte_offset) + sizeof(input.source_byte_offset) ||
                 input.input_mode != OOA_ACCESS_UNIT)
                 throw std::invalid_argument("expected DTS-HD access units and reader origins");
             if (channel_bed) {
-                minor = xll ? 25 : express ? 21 : 20;
-                if (embedded) minor = 40;
-                else if (express && input.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) minor = 24;
-                if (express || xll) {
+                if (core || es) {
+                    minor = dual ? 41 : es ? 19 : 18;
+                    constexpr std::array rates{8000u, 11025u, 12000u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u};
+                    if (std::ranges::find(rates, rate_) == rates.end())
+                        throw std::invalid_argument("invalid DTS Core sample rate");
+                } else if (x96) {
+                    minor = 19;
+                    if (rate_ != 88200 && rate_ != 96000)
+                        throw std::invalid_argument("expected 88.2 or 96 kHz DTS 96/24 output");
+                } else if (express || xll) {
+                    minor = xll ? 25 : 21;
+                    if (embedded) minor = 40;
+                    else if (express && input.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) minor = 24;
                     constexpr std::array rates{8000u, 12000u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u,
                                                64000u, 88200u, 96000u, 128000u, 176400u, 192000u};
                     if ((express && rate_ > 48000) || std::ranges::find(rates, rate_) == rates.end())
                         throw std::invalid_argument(xll ? "invalid DTS XLL sample rate" : "invalid DTS Express sample rate");
-                } else if (rate_ != 44100 && rate_ != 48000 && rate_ != 88200 && rate_ != 96000) {
-                    throw std::invalid_argument("expected 44.1, 48, 88.2 or 96 kHz DTS-HD HRA output");
+                } else {
+                    minor = 20;
+                    if (rate_ != 44100 && rate_ != 48000 && rate_ != 88200 && rate_ != 96000)
+                        throw std::invalid_argument("expected 44.1, 48, 88.2 or 96 kHz DTS-HD HRA output");
                 }
                 if (config.layout == OOA_BINAURAL && rate_ != 48000)
                     throw std::invalid_argument("binaural rendering takes 48 kHz");
@@ -185,6 +201,8 @@ protected:
         if constexpr (Hd) {
             // Native channel readers always restore filter history from
             // a clone. Only object profiles can replay 512-sample AUs.
+            if ((core || es || x96) && !native_clone_supported(OOA_DTS_NATIVE_CORE))
+                throw std::invalid_argument("native Core seek requires decoder snapshots");
             if (xll && !native_clone_supported(OOA_DTS_NATIVE_XLL))
                 throw std::invalid_argument("standalone XLL seek requires decoder snapshots");
             if (!channel_bed && (!native_objects || !native_clone_supported(OOA_DTS_NATIVE_CORE)))
