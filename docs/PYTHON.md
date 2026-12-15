@@ -369,6 +369,8 @@ DTS-UHD 的点对象以 `kind="object"` 出现在 `elements` 中，每个元素�
 
 ABI 1.33 起，类型 6 和 7 的点对象可以携带[按布局生效的混音矩阵](#按布局替换混音)。`updates` 仍保留位置和增益，供其他布局使用。类型 6 的每个声源各自携带一行系数。类型 7 的多个点共用一条波形，首个槽位负责这条波形的整行系数，即使该槽位当前的空间增益为零。其他槽位保存同一组候选布局，`terms` 为空。复制场景时应保留这些空行，确保命中矩阵时共享波形只计入一次。
 
+ABI 1.34 起，`Element.point_controls` 可携带[扬声器吸附、排除和声源扩散](#物理点空间控制)。读取器沿用 `presentation="uhd_objects"`。该路径支持单位半径的点，屏幕关联和径向扩散会返回 `unsupported`。
+
 `object_ids=None` 沿用码流默认选择。使用 `presentation="uhd_objects"` 时，可传入 1 至 32 个互异的码流 ID，例如 `library.dts_reader(presentation="uhd_objects", object_ids=[7, 11])`。ID 为 0 至 255 的整数，224 至 255 表示[对象组](formats/dts-uhd-objects.md#对象组)。类型错误（含 `bool`）抛出 `TypeError`，空列表、重复 ID、越界或呈现模式不匹配抛出 `ValueError`。在支持 DTS-UHD 的 ABI 1.8 至 1.10 库上显式选择对象时，封装抛出 `ooa.Error`（`unsupported`）。
 
 读取器在创建时复制选择，`reset()` 和 `clone()` 均保留它。每帧先仅启用所选 ID，再按码流规则展开活动组。组掩码的 0 位也会关闭直接选中的成员。当前帧缺席的 ID 对该帧没有贡献。多个活动对象可以共享同一 PCM 平面，各自使用独立的位置和增益。
@@ -591,6 +593,32 @@ ABI 1.31 起，`Element.layout_mixes` 保存元素的替代混音，默认值为
 
 `frame.copy()` 保留混音项、时间范围、平滑系数和重置标志。连续渲染的历史由渲染器持有，`renderer.clone(epoch)` 会复制历史。重建非空替代混音时，Python 设置 `OOA_FRAME_LAYOUT_MIXES`，非零平滑另加 `OOA_FRAME_GAIN_SMOOTHING`。重建带矩阵的物理点要求 ABI 1.33，旧库会触发 `ooa.CapabilityError`（`feature="point_layout_mixes"`）。声道床和 HOA 的非零平滑混音要求 ABI 1.32，旧库会触发 `ooa.CapabilityError`（`feature="layout_mix_smoothing"`）。声道床和 HOA 的零平滑混音传给低于 ABI 1.31 的库会触发 `ooa.Error`（`unsupported`）。
 
+### 物理点空间控制
+
+ABI 1.34 起，运动全部为 `physical_linear` 且 `iamf_gains` 为空的点对象可以设置 `Element.point_controls`。默认值为 `None`。下例将前 512 个采样点的声源宽度设为 18°、高度设为 24°，并在整帧排除中置扬声器。
+
+```python
+from dataclasses import replace
+from ooa import Speaker
+from ooa.scene import PointControls, PointSpread
+
+controls = PointControls(
+    snap_angle=72,
+    excluded=(Speaker(2, "centre", 0, None),),
+    spreads=(PointSpread(0, 512, 18, 24),),
+)
+point = replace(point, point_controls=controls)  # point 来自至少 512 个采样点的场景帧
+```
+
+- 所有角度都以度为单位，范围为 0 至 360。`snap_angle` 是吸附区域的全开角。渲染器从可用的扬声器中选出最近者，夹角小于等于 `snap_angle / 2` 时将声源中心吸附到该方向。上例的吸附半径为 36°。默认值 0 保持原方向。
+- `excluded` 按具名全频扬声器的角色排除输出，并清空该路平滑历史。前后高度对分别匹配 60° 层与常规高度层，`position=None` 同时匹配两层。新增角色为 `top_rear_centre`、`bottom_front_centre`、`bottom_front_left` 和 `bottom_front_right`。命中[布局混音](#按布局替换混音)时只应用排除，其他矩阵系数保持原值。
+- `spreads` 按时间排列。每个 `PointSpread(begin, end, first, second)` 覆盖相对于帧首的半开采样区间 `[begin, end)`。区间须在帧内且互不重叠，间隔中恢复点声源。扩散作用于吸附后的声源中心。
+- 默认 `arc_cap=False`，`first` 和 `second` 分别作为 libear 极坐标声源的宽度和高度。`arc_cap=True` 时，OOA 将 `first` 度的恒纬弧等分为 `max(1, ceil(first / 10))` 段，在每段中点使用宽高同为 `second` 度的球冠，按扬声器等权平均各段的功率。
+
+双耳渲染在 OAR 的虚拟 9.1.6 布局上计算吸附和扩散。该布局的顶部扬声器仰角为 45°，前高声道方位为 ±45°。扬声器目标 `"9.1.6"` 的对应角度为 30° 和 ±30°。
+
+用 `library.can_decode_dts_uhd_point_controls()` 查询 DTS-UHD 解码能力，报告键为 `dts_uhd_point_controls`。扬声器和双耳渲染能力分别用 `library.can_render_point_controls()` 与 `library.can_render_point_controls("scene_binaural")` 查询。复制帧时，Python 一并复制扬声器和扩散区间。重建含控制参数的帧时，封装设置 `OOA_FRAME_POINT_CONTROLS`，旧库会触发 `ooa.CapabilityError`（`feature="point_controls"`）。
+
 ### 创建与使用渲染器
 
 `library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None, cloneable=False, adapt_bed=False)` 创建 `ooa.render.Renderer`。扬声器目标包括 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4` 与 `9.1.6`，通用场景另有 `5.1.2-top-front`。`speakers` 给出输出顺序。
@@ -703,5 +731,7 @@ ABI 1.31 测试覆盖单声道、立体声、5.1、7.1 和声道床与点对象�
 ABI 1.32 测试用阶跃响应的闭式解，逐样本核对声道床和 HOA 的矩阵平滑，包括左右交换、稀疏更新、跨帧继承和恢复零平滑。手工场景另核对总线重排、未命中、空隙、元素消失和显式重置。
 
 ABI 1.33 测试逐样本核对类型 6 的双声源平滑混音与类型 7 的五点共享波形。立体声与 5.1 在不同区间命中矩阵，手工场景另核对矩阵与物理点声像切换时的增益连续性。
+
+ABI 1.34 测试核对单点和多点的吸附、扬声器排除、混音矩阵和各路增益历史。宽高扩散和弧形扩散使用 ADM 极坐标声源做逐样本对照。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

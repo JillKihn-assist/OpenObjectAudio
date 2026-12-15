@@ -40,6 +40,8 @@ ooa_streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 
 若编码器记录了源顺序，可用 `--ace-source-order` 按编码顺序给出全部角色名，用逗号分隔。解码器核对角色集合、低频位置、单声道区域及每对的左右顺序。通过后 PCM 按 `declared_speakers` 顺序输出。合法排列之间的选择依赖外部记录。
 
+后中置高度 `TBC` 位于方位 180°、仰角 45°。下层前方 `BFC`、`BFL`、`BFR` 的方位依次为 0°、+45°、−45°，仰角均为 −30°。这四个角色按[表 B-5](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=253)映射到 MP4 中各自的扬声器位。声明层可识别 10.1 和 22.2 预设。Profile 2 的 ACE 波形解码仍限于最多 9 条全频和 1 条低频。
+
 下例的 5.1 测试流先编码环绕对，后编码前置对。输出顺序为 `FC,FL,FR,Ls,Rs,LFE`。
 
 ```sh
