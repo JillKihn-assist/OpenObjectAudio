@@ -34,6 +34,16 @@ ooa_streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 | `streams_with_spare_bytes`、`max_spare_bits` | 末轮精化后剩余至少一整字节的流数和最大剩余位数。其中尾部含非零位的流数另记为 `nonzero_spare_streams` |
 | `over_budget_streams`、`max_deficit_bits` | 首轮精化后，频带配额之和超出可用位数的流数与最大差额。后续逐带结算会重新分摊差额 |
 
+## 内联响度与动态范围参数
+
+[ETSI TS 103 491 表 7-7 至 7-9](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=74) 规定完整声道混合直接在同步帧中传输一组完整节目的响度测量和三档 DRC 参数。读取到最后一档参数后紧接对象表示和声道掩码，按位衔接。字段换算与 [XLL 呈现参数](dts-uhd-objects.md#呈现响度与动态范围参数)共用。预测帧继承当前设置，下一同步帧可更新或清空。默认 PCM 保留原始电平。
+
+`ooa_streams inspect dts-ace`、[C 接口](../HOST_API.md#dts-uhd-呈现响度与动态范围参数)及 [Python](../PYTHON.md#dts-uhd-呈现响度与动态范围参数)以 `uhd_static_metadata` 输出 0 或 1 条记录。内联数据以 `packet_bytes=0` 标记，`packet_count` 和 `packets_received` 均为 1。C 读取器在预读和末尾排空时，按实际交付 PCM 的访问单元返回对应参数。
+
+§7.5.2.1 规定完整声道混合省略四个呈现增益标志。读取器也兼容表 7-5 的四个零标志前缀。若同一组位可以解作带显式掩码的短头，亦可解作含内联响度的长头，两种解释均满足声道组成和对齐要求时返回 `unsupported_ace_metadata_prefix`。例如 `01 07 20 00 00` 的两种解释分别指向后上中置和前中置。
+
+[自写码流](../../tests/dts_ace.py)覆盖两种前缀、预测继承和新同步帧清空参数，使用相同音频载荷对比携带与省略参数时的解码结果。下文 AndroidX 样本的静态参数为空，适用于既有路径回归。
+
 ## 声道顺序
 
 默认保留编码顺序。低频流由唯一低频角色确定。只有一条单声道流或一条立体声流时，可分别确定对应的角色或左右声道对。多条同类流之间的对应关系需要额外的制作记录或测量。以 5.1.4 为例，通常能确认低频和中置，另八个位置保留为空。

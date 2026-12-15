@@ -105,7 +105,7 @@ with library.dts_reader(
 | `"native_ace_v1"` | `library.can_decode_dts_native_ace()` | ABI 1.23。实验性 [DTS-UHD ACE 声道混音](#dts-uhd-ace-声道混音)，`profile` 为 `"uhd_ace"`。声道绑定完整时交付具名床 |
 | `"native_fixed_heights_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。只交付还原四路高度的 7.1.4 主床，缺少固定高度扩展时返回错误 |
 | `"native_hd_objects_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。在原生 Core 和 XLL 床上分离 DTS-HD 对象，覆盖 `"hd_objects_v1"` 的对象类型，含 D0 三分量和 D4 混合折叠 |
-| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 单频带 XLL。以同步帧开始，类型 6 和 7 的活动点源需显式给出平滑系数。支持[类型 4 Ambisonics 声场](#dts-uhd-类型-4-ambisonics-声场)（ABI 1.30）、[类型 0 声道床](#dts-uhd-类型-0-声道床)（1.31）、[参考屏幕和径向范围](#参考屏幕和径向范围)（1.35）及[对象调节](#dts-uhd-对象属性与交互范围)（1.36）。该路径独立于 FFmpeg |
+| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 单频带 XLL。以同步帧开始，类型 6 和 7 的活动点源需显式给出平滑系数。支持[类型 4 Ambisonics 声场](#dts-uhd-类型-4-ambisonics-声场)（ABI 1.30）、[类型 0 声道床](#dts-uhd-类型-0-声道床)（1.31）、[参考屏幕和径向范围](#参考屏幕和径向范围)（1.35）、[对象调节](#dts-uhd-对象属性与交互范围)（1.36）及[呈现响度与动态范围参数](#dts-uhd-呈现响度与动态范围参数)（1.37）。该路径独立于 FFmpeg |
 
 以下示例将 48 kHz 的连续码流渲染为 7.1.4。通用渲染需要 `scene_render`。声道床的输入扬声器顺序见 `frame.copy().elements[0].speakers`。
 
@@ -148,6 +148,7 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `uhd_default_representation` | ABI 1.30 起，`uhd_xll` 默认 AP 在当前 AU 的活动内容。4 为 Ambisonics 声场，6 为点对象，7 为混合。0 的含义取决于 `uhd_default_channel_mask`。旧库和其他 profile 返回 `None` |
 | `uhd_default_channel_mask` | ABI 1.31 起，默认 AP 仅有声道床活动时的表 B-5 扬声器掩码。其他 `uhd_xll` 帧为 0。旧库和其他 profile 返回 `None` |
 | `uhd_objects` | ABI 1.36 起，当前已解析的[对象属性与交互范围](#dts-uhd-对象属性与交互范围)。旧库和其他 profile 返回 `()` |
+| `uhd_static_metadata` | ABI 1.37 起，`uhd_xll` 和 `uhd_ace` 按 AP 原始编号给出[呈现响度与动态范围参数](#dts-uhd-呈现响度与动态范围参数)。当前无记录、旧库和其他 profile 返回 `()` |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。非 UHD 的声道呈现和 ABI 1.11 之前的库在这两个字段上均给出 `None`。UHD 类型 0 的声道床保留对象 ID。
 
@@ -263,6 +264,8 @@ with library.dts_reader(presentation="hd_objects_v1") as reader:
 
 每个 AU 对应每声道 1,024 个样本。合成需要前瞻一个 AU。首个 `push()` 可接收完整 AU 并返回 `(len(unit), None)`。下一个 AU 使前一帧可用，`finish()` 交付最后一帧，`decode()` 自动排空。输出的 AU 序号、字节偏移、起始样本和统计量均指向实际交付的帧。前瞻保持源时钟和总样本数。
 
+ABI 1.37 起，可在 `frame.dts_info().uhd_static_metadata` 读取 ACE 同步帧内的[响度与动态范围参数](#dts-uhd-呈现响度与动态范围参数)。预测帧继承上一同步帧的参数，下一同步帧重新声明或清空。前瞻与排空时，参数跟随实际输出的 AU。
+
 ```python
 with library.dts_reader(presentation="native_ace_v1") as reader:
     for frame in reader.decode(ooa.read_chunks("mix.dtsx")):
@@ -357,6 +360,43 @@ if library.can_adjust_dts_uhd_objects():
 调节与 `object_ids` 或 `uhd_presentation` 选择独立，`reset()` 和 `clone()` 保留调节参数。对象缺席或停用时调节暂缓。活动对象禁止调节或超出码流限制时，读取抛出 `ooa.Error`（`invalid_argument`）。响度字段仅报告原始测量值和匹配请求。点对象调节作用于场景增益和方向，保留原始波形。点群旋转、极点和矩阵优先级见[对象响度与交互控制](formats/dts-uhd-objects.md#对象响度与交互控制)。
 
 `library.can_decode_dts_uhd_object_metadata()` 和 `library.can_adjust_dts_uhd_objects()` 对应 `capability_report()` 的 `dts_uhd_object_metadata` 与 `dts_uhd_adjustments`，均要求 ABI 1.36 及 `dts_uhd_objects`。旧版 DTS-UHD 库上显式传入调节时抛出 `ooa.CapabilityError`（`feature="dts_uhd_adjustments"`）。
+
+### DTS-UHD 呈现响度与动态范围参数
+
+每帧的 `uhd_static_metadata` 是 `ooa.dts.DtsUhdStaticMetadata` 快照元组，释放帧后仍可读取。两条解码路径各自报告能力。
+
+| 路径 | 能力条件 | 传送方式 |
+| --- | --- | --- |
+| XLL 通用混合 | `library.can_decode_dts_uhd_static_metadata()` 对应 `capability_report()["dts_uhd_static_metadata"]`，要求 ABI 1.37 及 `dts_uhd_objects` | 每个参与且可选的 AP 可以跨帧发送静态参数 |
+| ACE 全混音 | `library.abi >= (1, 37) and library.can_decode_dts_native_ace()` | 同步帧可直接携带 AP 0 的完整参数。`packet_count` 和 `packets_received` 均为 1，`packet_bytes` 为 0，`nominal`、`update`、`complete` 均为 `True` |
+
+```python
+if library.can_decode_dts_uhd_static_metadata():
+    with library.dts_reader(presentation="uhd_objects") as reader:
+        for frame in reader.decode(ooa.read_chunks("input.dtsuhd")):
+            with frame:
+                for ap in frame.dts_info().uhd_static_metadata:
+                    print(ap.presentation_index, len(ap.measurements), ap.measurement_count)
+                    for m in ap.measurements:
+                        print(m.asset_type, m.measurement_type, m.integrated_loudness)
+                    if ap.complete:
+                        print([profile.curve_index for profile in ap.profiles])
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `presentation_index` | 码流中的 AP 原始编号 |
+| `packet_count`、`packet_bytes`、`packets_received` | 本轮总包数、每包字节数和已收到的包数 |
+| `update`、`reused`、`complete` | 码流指示参数更新、沿用已知完整参数、当前参数已齐备。沿用时，收到首包即可有 `complete=True`。重置后若无历史参数，则重新组装 |
+| `nominal`、`offline` | `nominal=True` 表示简式描述。完整扩展描述的 `offline` 表示离线多遍测量（`True`）或实时测量（`False`），其余情况为 `None` |
+| `measurement_count`、`measurements` | 声明的测量项数与已可用的 `DtsUhdMeasurement` 元组。组装期间可读首项 |
+| `profiles` | 完整时按低、中、高压缩顺序给出三个 `DtsUhdDrcProfile`，组装期间为 `()` |
+
+每项测量含素材类型 `asset_type`、测量方法 `measurement_type`、6 位码 `loudness_code` 和综合响度 `integrated_loudness`。呈现响度和对象响度各有量化表，同一码值可对应不同响度。
+
+`curve_index=None` 表示沿用默认曲线，0 表示显式关闭压缩。索引 15 才提供 15 位 `curve_code` 和七项 `curve_parameters`（TS 103 491 表 7-15），其余索引下这两项分别为 `None` 和 `()`。平滑参数独立于曲线。若有显式平滑，`smoothing_codes` 和 `smoothing_parameters` 依次给出快启动、慢启动、快释放、慢释放、启动阈值和释放阈值的原码和换算值，缺省时分别为 `None` 和 `()`。
+
+这些字段描述码流中的测量和设置。读取和场景渲染保留原有增益，响度归一化与动态范围压缩由宿主按播放策略处理。
 
 ### DTS-UHD 类型 0 声道床
 
@@ -771,7 +811,7 @@ ABI 1.21 测试使用自写的 48 kHz 5.1 声道 `express.dts`，三个 AU 各�
 
 ABI 1.22 测试用独立脉冲核对中置、LFE 和左前声道到立体声的路由，比较快照续读与连续渲染。D4 混合场景测试将 7.1.4 床和五个点对象渲染到 5.1.2，逐样本比较解码器原生帧与 Python 副本的输出。
 
-ACE 测试使用[自写码流和独立余弦求和参考](../tests/dts_ace.py)核对双声道 PCM、前瞻与排空时钟，比较 10 路编码顺序和外部绑定后的逐声道 PCM，覆盖克隆、重置与预卷。
+ACE 测试使用[自写码流和独立余弦求和参考](../tests/dts_ace.py)核对双声道 PCM、前瞻与排空时钟，比较 10 路编码顺序和外部绑定后的逐声道 PCM，覆盖克隆、重置与预卷。静态参数测试核对预测继承、同步更新与清空，并逐样本比较同一信号携带和省略参数时的输出。
 
 ABI 1.24 测试在八节目 ExSS 中分别选择节目 0 和 7，连续两个 AU 的资产存放顺序相反。以单独解码的 48 kHz 5.1 和 24 kHz 立体声为参考，逐样本核对连续解码和重置、预卷、半包克隆后的输出。
 
@@ -798,5 +838,7 @@ ABI 1.34 测试核对单点和多点的吸附、扬声器排除、混音矩阵�
 ABI 1.35 测试用 ADM 极坐标声源核对屏幕内外方向和不同半径的增益，覆盖零距离、双半径、时间间隔和预测帧继承。另用同一帧的多个区间核对屏幕映射、扬声器吸附和布局混音的处理顺序。
 
 ABI 1.36 测试用同一段 3,072 样本的 XLL 波形比较两组对象响度和匹配请求，核对原始波形、前方声像、向左偏移 30° 后的半幅输出与静音。另用组选择测试对象从停用变为活动时的权限检查。
+
+ABI 1.37 测试跟踪七帧中的静态参数，核对首包测量、跨帧组装、沿用、更新、克隆与重置，以及 7,168 个原始样本和 5.1 中置输出。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

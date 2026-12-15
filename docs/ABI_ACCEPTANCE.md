@@ -1,6 +1,6 @@
 # libooa C ABI 验收
 
-0.2.0 的 ABI 1.36 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+0.2.0 的 ABI 1.37 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
 
 ## 逐项核对
 
@@ -19,6 +19,8 @@
 | 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
 
 ## 原生 DTS 状态复制
+
+ABI 1.37 保持函数表和输入配置布局，在 `ooa_dts_info` 尾部追加[呈现级静态参数数组](HOST_API.md#dts-uhd-呈现响度与动态范围参数)。macOS arm64 上该结构从 272 增至 288 字节。每条 `ooa_dts_uhd_static_metadata` 占 872 字节，包含 16 项测量和三档 DRC 的内联空间。[XLL 宿主](../tests/dts_uhd_host_tests.c)、[ACE 宿主](../tests/dts_ace_host_tests.c)和[索引测试](../tests/dts_uhd_seek_host.cpp)覆盖数组边界、帧所有权、分包、继承、预读、排空及随机读取。已在 macOS arm64 上以 1.36 和 1.37 的头文件及动态库双向核对既有输入。
 
 ABI 1.36 保持函数表布局，在 `ooa_dts_config` 和 `ooa_dts_info` 末尾分别增加[对象调节和属性数组](HOST_API.md#dts-uhd-对象属性与调节)。在 macOS arm64 上，两者从 136 和 256 字节增至 152 和 272 字节。新调节项为 32 字节，属性项为 72 字节。[C11 宿主](../tests/dts_uhd_host_tests.c)交叉加载 1.35 与 1.36，核对短前缀、数组步长、帧持有、重置、克隆、越界诊断、原始波形及 5.1 输出。[索引测试](../tests/dts_uhd_seek_host.cpp)核对末帧释放、区间读取与追加失败后保留的对象属性。
 

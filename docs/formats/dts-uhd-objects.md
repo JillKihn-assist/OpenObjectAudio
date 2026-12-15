@@ -15,6 +15,30 @@ ooa render input.dtsuhd --target binaural --output headphones.wav
 
 `ooa_streams` 输出的 `signals` 列出原始波形、派生声道和适配后声场分量的身份与峰值。`beds` 列出声道床的扬声器、增益和活动信息。`hoa` 给出[声场适配矩阵](#ambisonics-声场)、增益和分量顺序。`objects` 给出对应信号及各次更新的绝对样本、物理坐标和线性增益。坐标为右、前、上三个正轴。编码时间码另列为 `time_code`。完整 CLI 通过 [DTS C 接口](../HOST_API.md#dts-的-c-接口)读取场景，扬声器渲染要求 libear，双耳限 48 kHz，另须相应的 OAR 组件。用 `ooa capabilities` 检查实际构建。
 
+## 呈现响度与动态范围参数
+
+[ETSI TS 103 491 V1.2.1 §§7.6–7.7](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=74) 定义了整个音频呈现的响度测量和动态范围压缩（DRC）参数。两条检查命令在每帧的 `uhd_static_metadata` 数组中按码流索引列出参与解码、可选且携带参数的呈现。逐对象测量另见[对象响度与交互控制](#对象响度与交互控制)。
+
+同步帧给出分包数、每包字节数和更新标志。每个分包起于对象定义之前，可能从字节中间开始。当前语法最多使用 417 位，包括 16 组扩展测量和三档具有显式曲线及平滑参数的 DRC 配置。读取器最多缓存前 53 字节，按声明长度越过保留区域。单包总是更新。多包传输期间可按以下字段判断可用范围。
+
+| 情况 | `complete` | `reused` | 可读取的参数 |
+| --- | --- | --- | --- |
+| 新分组首包至末包前 | false | false | 声明数量与首组响度测量 |
+| 收齐全部数据 | true | false | 全部测量和低、中、高三档 DRC |
+| 更新位清零且同一呈现已有完整参数 | true | true | 从首包起沿用上次参数，继续计数并跳过本组各包 |
+
+每个呈现维护独立的分包进度。同一帧内一个呈现拆成多个 `0x01` 块时，OOA 要求各块重复相同的分包声明和字节，只推进一次进度。缺少仍待接收的预测帧分包会报告 `missing_dts_uhd_static_packet`，包长超过当前块时报告 `short_dts_uhd_static_packet`。整组收齐后字段仍被截断时报告 `short_dts_uhd_static_metadata`。
+
+检查点保留已收到的分包和生效参数。重置、换时间线或发生解码错误后从同步帧重新收集。若新同步帧提前到达，读取器舍弃旧的未完成分组。文件在分组中间结束时，已交付的首组读数仍带有未完成标志。帧边界检查与整段码流的规范一致性验收分开进行。
+
+**字段解释**
+
+- `measurements` 中的综合响度按 [§5.2.2.2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=37) 换算，码 0 至 63 对应 −40 至 0 dB。按表 7-9，名义描述含一项或三项，顺序为完整节目、全部对白、去对白节目。扩展描述含 1 至 16 项，每项用 5 位标记素材类型、4 位标记测量类型。保留原码供宿主识别保留值。§7.7.6.3 的列举顺序和 §7.7.6.5.2 的位宽说明与表 7-9 有差异，OOA 按该表读取。
+- `profiles` 中的曲线索引 0 表示无压缩，1 至 14 标识预定义曲线，15 携带 15 位显式码字。根据表 7-15，码字 0 至 22,679 可还原七个参数，依次为下行零增益区终点、两个下行压缩比、下行拐点、上行零增益区终点、上行压缩比及上行拐点。其余码字返回 `invalid_dts_uhd_drc_curve`。
+- 平滑参数保留六个码字和对应数值，顺序为快慢起动、快慢释放、起动阈值及释放阈值。起动阈值取功率表倒数。§5.2.2.4 起动表索引 57 的印刷值为 9，位于 18 和 20 之间，当前按印刷值交付。
+
+[宿主接口](../HOST_API.md#dts-uhd-呈现响度与动态范围参数)和 [Python](../PYTHON.md#dts-uhd-呈现响度与动态范围参数) 提供上述参数。是否启用响度管理、选择哪档压缩由宿主决定。默认解码保留原始 PCM。
+
 ## 对象响度与交互控制
 
 `ooa inspect` 和 `ooa_streams inspect dts-uhd-objects` 在每帧的 `uhd_objects` 中列出对象 ID、所属呈现索引、内容类别、重要性、`loudness` 和 `interaction`。同一对象的多个位置共用一条记录。可用 `ooa capabilities` 的 `dts_uhd_object_metadata` 和 `dts_uhd_adjustments` 查询读取与调节能力。宿主入口见 [C 与 C++](../HOST_API.md#dts-uhd-对象属性与调节) 和 [Python](../PYTHON.md#dts-uhd-对象属性与交互范围)。
@@ -365,7 +389,8 @@ ooa render input.dtsuhd --dts-new-points point-start --target 5.1 -o points.wav
 - [混合码流](../../tests/fixtures/dts_uhd_multipoint.hpp) 含一个三点共用波形的对象和一个独立中置对象。测试核对两条源波形、四个元素、点与对象的两级重排、位置继承、从前方转到环绕时的中置叠加和 5.1 全部样本。重复或越界的索引、截断的更新字段在元数据阶段返回错误。
 - [对象组测试](../../tests/dts_uhd_groups_tests.cpp) 核对嵌套掩码、成员替换、静态组继承和无效引用。共享波形用例在 5.1 布局中逐样本核对两个不同平滑系数的对象从分居左右到同时出现在左前方时的叠加电平。[点活动测试](../../tests/dts_uhd_point_activity_tests.cpp) 逐样本比较 5 → 3 → 5 点和 5 → 3 → 4 点的 5.1 输出，两种 4 点索引编码分别恢复左右环绕中的一路。[元数据测试](../../tests/dts_uhd_objects_tests.cpp) 覆盖 1 至 60 点、位宽继承与同步重置，以及两种位宽恰好读完相同位数却产生不同坐标的歧义输入。
 - [码流检查测试](../../tests/streams_cli.py) 覆盖全部 16 种呈现增益有无组合、预测帧继承及同步重置。[渲染测试](../../tests/dts_cli.py)用双极性信号与平滑系数的解析响应核对两套换算规则，另将滤波前已缩放的输入送入双耳渲染，逐样本核对跨帧输出。
-- [对象属性测试](../../tests/dts_uhd_objects_tests.cpp)覆盖全部 64 个响度码、限值组合及预测继承。[场景](../../tests/dts_uhd_scene_tests.cpp)、[点矩阵](../../tests/dts_uhd_point_rem_tests.cpp)与[声道床测试](../../tests/dts_uhd_bed_tests.cpp)用合成码流验证调节权限、静音、方向变化、共享矩阵与独立声场分量。分布式静态元数据、自动响度匹配和厂商互通仍待验证。
+- [对象属性测试](../../tests/dts_uhd_objects_tests.cpp)覆盖全部 64 个响度码、限值组合及预测继承。[场景](../../tests/dts_uhd_scene_tests.cpp)、[点矩阵](../../tests/dts_uhd_point_rem_tests.cpp)与[声道床测试](../../tests/dts_uhd_bed_tests.cpp)用合成码流验证调节权限、静音、方向变化、共享矩阵与独立声场分量。自动响度匹配和厂商互通仍待验证。
+- [静态参数测试](../../tests/dts_uhd_static_tests.cpp)核对测量、曲线、平滑与截断。[七帧合成流](../../tests/fixtures/dts_uhd_static.hpp)覆盖多包、复用、更新和最后一包后的预测帧。[场景测试](../../tests/dts_uhd_static_scene_tests.cpp)逐样本比较 7,168 个原始样本及 5.1 输出。
 
 用[音频结果校验工具](../VERIFY_AUDIO.md)复核 5.1 渲染时，可从[对象交互合成流](../../tests/fixtures/dts_uhd_interaction.hpp)的定义独立计算参考信号。以 48 kHz 生成 3,072 个采样点，令 `x[n] = (−1)^n × (1000 + n) / 32768`，从 n = 0 开始。输出顺序为左、右、中置、低频、左环绕、右环绕。表中只列有信号的声道。
 
