@@ -421,6 +421,8 @@ void scene_views(ooa_frame& f) {
     for (const auto& el : f.scene->data().elements) {
         auto& out = f.elements.emplace_back();
         out.view.element_id = uint64_t(el.id);
+        out.view.gain_smoothing = f.scene->gain_smoothing(el.id);
+        out.view.reset_gain_history = f.scene->gain_history_resets().contains(el.id);
         out.mix_data.reserve(el.layout_mixes.size());
         out.layout_mixes.reserve(el.layout_mixes.size());
         for (const auto& mix : el.layout_mixes) {
@@ -467,8 +469,6 @@ void scene_views(ooa_frame& f) {
         } else {
             const auto& obj = std::get<MonoObject>(el.content);
             out.view.kind = OOA_OBJECT;
-            out.view.gain_smoothing = f.scene->gain_smoothing(el.id);
-            out.view.reset_gain_history = f.scene->gain_history_resets().contains(el.id);
             out.signals.push_back(uint64_t(obj.signal));
             gains(obj.iamf_gains);
             const auto add = [&](const ObjectMotion& m, uint32_t activation) {

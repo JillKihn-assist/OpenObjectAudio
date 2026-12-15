@@ -347,8 +347,9 @@ struct SceneFrameResult {
     explicit operator bool() const noexcept { return frame != nullptr; }
 };
 
-// A positive coefficient below one filters the panned loudspeaker gains
-// of a physical object, once per PCM sample. Omitted objects use zero.
+// A positive coefficient below one filters the panned gains of a physical
+// object or the selected layout mix's signal-to-speaker gains, once per
+// PCM sample. Omitted elements switch immediately.
 using ObjectSmoothing = std::map<ElementId, double>;
 // Smoothed objects starting a new lifetime despite reusing an element ID.
 using GainHistoryResets = std::set<ElementId>;

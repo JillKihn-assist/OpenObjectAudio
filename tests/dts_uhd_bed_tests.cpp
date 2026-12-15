@@ -158,7 +158,7 @@ void sharing(Receiver mode) {
 // Two presentations in one stream use the same L/R waveforms. The
 // dependent AP offers a shared matrix; it must not leak into the other AP.
 // At 96 kHz a 512-tick period covers 1024 samples.
-void dependency(std::optional<unsigned> smoothing) {
+void dependency(std::optional<unsigned> smoothing, double lambda = 0.0) {
     auto donor = header(false, {7});
     donor.put(1, 0); // Studio absent, dependent AP has no scale header.
     define(donor, 14);
@@ -185,16 +185,77 @@ void dependency(std::optional<unsigned> smoothing) {
     const auto parsed = DtsUhdDirectoryProbe{}.probe_frame(bytes, true);
     CHECK(parsed.status == DtsProbeStatus::frame_ready);
     const auto scene = decoder().decode(parsed.frame, 1, 0);
-    if (smoothing != 0u) {
+    if (!smoothing) {
         CHECK(scene.error == "unsupported_dts_uhd_rem_smoothing");
         return;
     }
     CHECK(scene && scene.frame->data().elements.size() == 2);
-    CHECK(scene.frame->data().elements[1].layout_mixes.empty());
-    const auto& edits = scene.frame->data().elements[0].layout_mixes;
+    const auto& elements = scene.frame->data().elements;
+    CHECK(scene.frame->gain_smoothing(elements[0].id) == lambda);
+    CHECK(scene.frame->gain_smoothing(elements[1].id) == 0.0 && elements[1].layout_mixes.empty());
+    const auto& edits = elements[0].layout_mixes;
     CHECK(edits.size() == 2 && edits[0].begin == 0 && edits[0].end == 1024);
     CHECK(edits[1].begin == 1024 && edits[1].end == 2048 && edits[1].extend);
     CHECK(edits[1].terms.size() == 1 && edits[1].terms[0].gain == 16423.0 / 32768);
+}
+
+// Two adjacent sync frames. ID 7 either keeps its source or exchanges
+// it with inactive ID 11. Both raw XLL signals are present in both frames.
+void rebind(bool exchange) {
+    std::bitset<256> selection;
+    selection.set(7);
+    DtsUhdSceneDecoder stream(selection);
+#ifdef OOA_TEST_EAR_RENDERER
+    auto output = EarRenderer::create(make_layout(LayoutPreset::stereo), 48000, 1).renderer;
+    CHECK(output);
+#endif
+    for (unsigned au : {0u, 1u}) {
+        const unsigned channel = au && exchange ? 1 : 0;
+        auto md = header(true, {7, 11});
+        md.put(3, 0b101); md.put(3, 4); md.put(3, 7); md.put(1, 0);
+        variable(md, 3, {1, 4, 4, 8});
+        variable(md, channel, {3, 3, 4, 8});
+        md.put(4, 0); md.put(3, 0); md.put(1, 1); // Order zero, one waveform, REM.
+        md.put(1, 0); md.put(3, 0); md.put(1, 0); md.put(12, 2); md.put(1, 0);
+        md.put(2, au ? 0 : 1); // Remove the send on the second frame.
+        if (!au) md.put(6, 60);
+        md.put(2, 3); md.put(5, 31); md.put(1, 0);
+        group_data::source(md, 1 - channel, {140}, 60, true, false);
+        auto [common, set] = xll(512, au * 512);
+        const auto packet = uhd_fixture::frame(true, {md.data}, {{2, 0x40, common}, {3, 0x41, set}},
+                                               true, 512, 2, 0, {uhd_fixture::Presentation{}}, true);
+        const auto parsed = DtsUhdDirectoryProbe{}.probe_frame(packet, true);
+        CHECK(parsed.status == DtsProbeStatus::frame_ready);
+        if (au) {
+            // A failed packet invalidates prediction, but a replacement
+            // sync frame still follows the last scene sent to the renderer.
+            auto retry = stream.clone(au + 1);
+            auto truncated = parsed.frame;
+            truncated.audio.front().bytes = truncated.audio.front().bytes.first(4);
+            const auto failed = retry.decode(truncated, au + 1, au * 512);
+            CHECK(!failed && failed.stage == DtsUhdSceneStage::audio);
+            const auto recovered = retry.decode(parsed.frame, au + 1, au * 512);
+            CHECK(recovered && recovered.frame->data().elements.size() == 1);
+            const auto id = recovered.frame->data().elements.front().id;
+            CHECK(recovered.frame->gain_history_resets().contains(id) == exchange);
+        }
+        const auto scene = stream.decode(parsed.frame, au + 1, au * 512);
+        CHECK(scene && scene.frame->data().elements.size() == 1);
+        const auto& element = scene.frame->data().elements.front();
+        CHECK(scene.frame->gain_history_resets().contains(element.id) == (exchange && au));
+#ifdef OOA_TEST_EAR_RENDERER
+        auto rendered = output->process(*scene.frame);
+        CHECK(rendered.audio);
+        const auto& samples = scene.frame->plane(SignalId{769})->samples;
+        for (unsigned i = 0; i < 512; ++i) {
+            const auto gain = au == 0 ? 1 - std::pow(.9999, i + 1)
+                            : exchange ? 0 : (1 - std::pow(.9999, 512)) * std::pow(.9999, i + 1);
+            CHECK(std::abs(rendered.audio->planes[0][i] - gain * samples[i]) < 1e-8);
+        }
+        if (!au) output = output->clone(2);
+#endif
+        if (!au) stream = stream.clone(2);
+    }
 }
 
 void bad_matrix() {
@@ -217,8 +278,10 @@ void bad_matrix() {
 int main() try {
     masks();
     bad_matrix();
+    rebind(false);
+    rebind(true);
     dependency(0);
-    dependency(17);
+    dependency(17, 0.9897);
     dependency(std::nullopt);
     for (auto mode : {Receiver::shared, Receiver::local, Receiver::conflict}) sharing(mode);
     return 0;

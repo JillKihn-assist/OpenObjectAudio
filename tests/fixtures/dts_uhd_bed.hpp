@@ -5,7 +5,7 @@
 
 namespace dts_uhd_fixture {
 
-enum class BedMix { mono, stereo, five_one, seven_one, mixed, bed_rem, hoa_rem };
+enum class BedMix { mono, stereo, five_one, seven_one, mixed, bed_rem, hoa_rem, bed_smooth, hoa_smooth };
 
 // TS 103 491 Table 7-36. One signed stereo exception set. Encode the
 // same target mask at all four widths across the two input formats.
@@ -26,7 +26,11 @@ inline void stereo_exception(Bits& md, bool hoa, unsigned tick) {
             md.put(6, static_cast<unsigned>(code < 0 ? -code : code));
         }
     };
-    if (hoa) {
+    if (tick == 3) {
+        // Only C (or A) to the left. Smoothing must decay the missing terms.
+        input(60, 0);
+        md.put(hoa ? 2 : 8, 0);
+    } else if (hoa) {
         // The two original waveforms, before the four-channel adapter.
         input(60, -48); input(54, 60);
     } else {
@@ -35,11 +39,12 @@ inline void stereo_exception(Bits& md, bool hoa, unsigned tick) {
     }
 }
 
-// ID 7 spans three AUs with two metadata ticks per AU. After the
-// second tick the reversed stereo matrix stays in effect for an AU.
+// ID 7 spans three AUs with two metadata ticks per AU. The stereo matrix
+// reverses on the second tick and returns to its original state in AU 3.
 inline Bytes bed(BedMix mix) {
-    const bool hoa = mix == BedMix::hoa_rem;
-    const bool rem = hoa || mix == BedMix::bed_rem;
+    const bool hoa = mix == BedMix::hoa_rem || mix == BedMix::hoa_smooth;
+    const bool smooth = mix == BedMix::bed_smooth || mix == BedMix::hoa_smooth;
+    const bool rem = hoa || smooth || mix == BedMix::bed_rem;
     // Layout index and waveform count from Table 7-27.
     const unsigned layout = mix == BedMix::mono ? 0 : mix == BedMix::stereo ? 1
                             : mix == BedMix::seven_one ? 5 : 3;
@@ -70,7 +75,7 @@ inline Bytes bed(BedMix mix) {
 
         for (unsigned tick = 2 * au; tick < 2 * au + 2; ++tick) {
             const bool gain_update = tick == 0 || gains[tick] != gains[tick - 1];
-            const bool matrix_update = rem && (sync || tick == 4);
+            const bool matrix_update = rem && (sync || tick == 4 || (smooth && tick == 3));
             if (tick == 0) md.put(1, 1); // Gain present.
             else {
                 md.put(1, gain_update || matrix_update);
@@ -82,7 +87,10 @@ inline Bytes bed(BedMix mix) {
             if (matrix_update) stereo_exception(md, hoa, tick);
         }
         if (rem) {
-            if (sync) { md.put(2, 3); md.put(5, 0); } // Lambda = 0.
+            // The smooth streams inherit lambda 31 across the first AU
+            // boundary, then switch to immediate changes at sample 2048.
+            if (sync) { md.put(2, 3); md.put(5, smooth ? 31 : 0); }
+            else if (smooth && au == 2) { md.put(1, 1); md.put(5, 0); }
             else md.put(1, 0);
         }
         md.put(1, 0); // No object extension.

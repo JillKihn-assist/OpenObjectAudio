@@ -162,6 +162,8 @@ int main(int argc, char** argv) {
     write("bed-mixed.dtsuhd", dts_uhd_fixture::bed(BedMix::mixed), 1);
     write("bed-rem.dtsuhd", dts_uhd_fixture::bed(BedMix::bed_rem), 1);
     write("hoa-rem.dtsuhd", dts_uhd_fixture::bed(BedMix::hoa_rem), 1);
+    write("bed-smooth.dtsuhd", dts_uhd_fixture::bed(BedMix::bed_smooth), 1);
+    write("hoa-smooth.dtsuhd", dts_uhd_fixture::bed(BedMix::hoa_smooth), 1);
     write("hoa.dtsuhd", dts_uhd_fixture::hoa(0, 4), 1);
     write("hoa-mixed.dtsuhd", dts_uhd_fixture::hoa(0, 4, true), 1);
     write("hoa-order2.dtsuhd", dts_uhd_fixture::hoa(0, 9), 1);

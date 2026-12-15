@@ -149,6 +149,7 @@ DtsUhdSceneDecoder DtsUhdSceneDecoder::clone(std::uint64_t epoch) const {
 
 void DtsUhdSceneDecoder::reset() noexcept {
     readers_.clear();
+    mix_bindings_.clear();
     participating_ = 0;
     next_sample_.reset();
 }
@@ -376,6 +377,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     const unsigned period = 512 * samples_per_tick;
     std::vector<SignalPlane> derived;
     const auto shared = shared_matrices(objects.beds);
+    std::map<ElementId, MixBinding> bindings;
     const auto bind_multichannel = [&](const auto& object, unsigned count, const DtsUhdBed* bed,
                                        auto adapt) -> std::string_view {
         std::array<std::span<const float>, 32> inputs;
@@ -392,11 +394,25 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         if (!object.active) return {};
         if (bed && count > 1 && bed_order_ != DtsUhdBedOrder::mask)
             return "unsupported_dts_uhd_bed_order";
-        if (!object.rem.periods.empty() && object.rem.smoothing_code != 0u)
-            return "unsupported_dts_uhd_rem_smoothing";
         auto element = adapt(object, std::span(inputs).first(count), period, derived);
         if (!object.rem.periods.empty() || (bed && !shared.empty()))
             bind_mixes(element, object.rem, std::span(full_band).first(columns), object.gains, period, shared, bed);
+        // The sharing flag transfers coefficients, not the donor's per-object lambda.
+        if (!element.layout_mixes.empty()) {
+            if (!object.rem.periods.empty() && !object.rem.smoothing_code)
+                return "unsupported_dts_uhd_rem_smoothing";
+            const MixBinding binding{object.presentation_index, object.audio_chunk_index,
+                                     object.first_waveform, count, bed ? bed->channel_mask : 0u};
+            bindings.emplace(element.id, binding);
+            if (const auto code = object.rem.smoothing_code.value_or(0)) {
+                smoothing.emplace(element.id, smoothing_factor(code));
+                // A zero coefficient can decay on the same input, but never
+                // read an old slot that now belongs to a different signal.
+                const auto prior = mix_bindings_.find(element.id);
+                if (prior != mix_bindings_.end() && prior->second != binding)
+                    resets.insert(element.id);
+            }
+        }
         data.elements.push_back(std::move(element));
         return {};
     };
@@ -421,6 +437,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     std::move(derived.begin(), derived.end(), std::back_inserter(data.planes));
     auto scene = SceneFrame::create(data, std::move(smoothing), std::move(levels), std::move(resets));
     if (!scene) return {"invalid_dts_uhd_scene"};
+    mix_bindings_ = std::move(bindings);
     epoch_ = epoch;
     next_sample_ = start_sample + frame.samples;
     result.frame = std::move(scene.frame);

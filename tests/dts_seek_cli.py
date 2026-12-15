@@ -25,6 +25,7 @@ class DtsSeekTests(unittest.TestCase):
         cls.presentations = caps["dts_uhd_presentation_selection"]
         cls.hoa = caps["dts_uhd_hoa"]
         cls.bed = caps["dts_uhd_bed_mask_order"]
+        cls.rem_smoothing = caps["dts_uhd_rem_smoothing"]
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -233,21 +234,28 @@ class DtsSeekTests(unittest.TestCase):
             self.reject("render", self.smooth, "--target", "2.0", "--ranges", self.ranges,
                         "--dts-bed-order", "mask", "-o", self.wav)
             return
-        # AU 1 inherits the reversed output matrix. AU 2 restores the
-        # original matrix and changes gain midway through the frame.
-        cuts = [(1024, 768), (511, 3), (2047, 3), (2559, 2), (0, 3072), (1024, 768)]
-        for name in ("bed", "bed-rem", "hoa-rem"):
+        # Restore AU 1 with the reversed matrix. Smoothed cases switch
+        # to a sparse target at sample 1536 and stop smoothing at 2048.
+        cuts = [(1024, 768), (511, 3), (1535, 3), (2047, 3), (2559, 2), (0, 3072), (1024, 768)]
+        names = ["bed", "bed-rem", "hoa-rem"]
+        if self.rem_smoothing:
+            names.extend(("bed-smooth", "hoa-smooth"))
+        for name in names:
             with self.subTest(name=name):
                 path = self.work / f"{name}.dtsuhd"
                 options = ("--adapt-bed",) if name == "bed" else ()
-                order = None if name == "hoa-rem" else "mask"
-                ranges, _ = self.compare(path, cuts, *options, target="2.0",
+                order = "mask" if name.startswith("bed") else None
+                requests = cuts
+                if name.endswith("-smooth"):
+                    path.write_bytes(path.read_bytes() * 2)
+                    requests = [(3072, 64), (3071, 514), *cuts, (4096, 777), (3072, 64)]
+                ranges, _ = self.compare(path, requests, *options, target="2.0",
                                          bed_order=order, seek=("--interval", "1024"))
-                self.assertEqual(ranges[0]["checkpoint_frame"], 1024)
+                self.assertEqual(ranges[0]["checkpoint_frame"], requests[0][0])
                 expected = wav_payload(self.wav)
                 t = track(path, waveforms=6, representation=0, channel_mask=0x3f) if order else track(path, representation=4)
-                self.movie.write_bytes(mp4(t, fragmented=True)[0])
-                self.compare(self.movie, cuts, *options, target="2.0", bed_order=order)
+                self.movie.write_bytes(mp4(t, fragmented=True, fragment_size=3)[0])
+                self.compare(self.movie, requests, *options, target="2.0", bed_order=order)
                 self.assertEqual(wav_payload(self.wav), expected)
 
         raw = self.work / "repeated.dtsuhd"

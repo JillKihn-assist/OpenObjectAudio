@@ -280,6 +280,12 @@ FrameError validate_frame(const SceneFrameData& data, const ObjectSmoothing& smo
     for (const auto& element : data.elements) {
         if (element.id == ElementId{}) return FrameError::invalid_element_id;
         if (!elements.insert(element.id).second) return FrameError::duplicate_element_id;
+        const auto coefficient = smoothing.find(element.id);
+        if (coefficient != smoothing.end()) {
+            if (!(coefficient->second > 0.0 && coefficient->second < 1.0))
+                return FrameError::invalid_motion;
+            if (!element.layout_mixes.empty() || std::holds_alternative<MonoObject>(element.content)) --unbound;
+        }
         if (!element.layout_mixes.empty()) {
             const auto error = validate_mixes(element, signals, info.sample_count);
             if (error != FrameError::none) return error;
@@ -288,12 +294,10 @@ FrameError validate_frame(const SceneFrameData& data, const ObjectSmoothing& smo
             if (!signals.contains(object->signal)) return FrameError::unknown_signal;
             const auto error = validate_object(*object, info.start_sample, info.start_sample + info.sample_count);
             if (error != FrameError::none) return error;
-            if (const auto it = smoothing.find(element.id); it != smoothing.end()) {
+            if (coefficient != smoothing.end()) {
                 const auto physical = [](const ObjectMotion& m) { return std::holds_alternative<PhysicalRamp>(m); };
-                if (!(it->second > 0.0 && it->second < 1.0) || !physical(object->initial) ||
-                    !std::all_of(object->updates.begin(), object->updates.end(), physical))
+                if (!physical(object->initial) || !std::all_of(object->updates.begin(), object->updates.end(), physical))
                     return FrameError::invalid_motion;
-                --unbound;
             }
         } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
             if (bed->signals.size() != bed->layout.size() || !valid_bed_layout(*bed))

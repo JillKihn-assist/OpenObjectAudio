@@ -269,7 +269,7 @@ class LayoutMix:
     begin: int
     end: int
     speakers: Tuple[Speaker, ...]
-    terms: Tuple[MixTerm, ...] = ()  # An empty mix silences this interval.
+    terms: Tuple[MixTerm, ...] = ()  # An empty mix targets zero for all coefficients.
     extend: bool = False  # Accept output layouts with additional full-band speakers.
     fallback: bool = False  # Use only if no primary mix matches.
 
@@ -288,7 +288,7 @@ class Element:
     # HOA elements: one component per signal, and their normalisation (one of HOA_NORMALIZATIONS).
     hoa_components: Tuple[HoaComponent, ...] = ()
     hoa_normalization: Optional[str] = None
-    gain_smoothing: float = 0.0  # Physical objects: weight of the previous sample's loudspeaker gains.
+    gain_smoothing: float = 0.0  # Previous-sample weight for physical panning gains or layout mix coefficients.
     reset_gain_history: bool = False  # Start this element's smoothed gains at zero for this frame.
     layout_mixes: Tuple[LayoutMix, ...] = ()
 

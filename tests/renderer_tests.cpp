@@ -8,6 +8,7 @@
 #include <iostream>
 #include <limits>
 #include <numbers>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
@@ -2058,6 +2059,103 @@ void layout_mixes() {
     check(render(*renderer(left), hoa).planes[0] == std::vector<float>{2, -2, .5f, -1}, "full HOA replacement");
 }
 
+void smoothed_layout_mixes() {
+    const auto stereo = make_layout(LayoutPreset::stereo);
+    const SpeakerLayout swapped{stereo[1], stereo[0]}, left{stereo[0]};
+    const std::vector<float> a{1, -1, 2, -2, 1, .75f, 1, -1}, b{1, 2, -1, 1, -1, 1, 1, 2};
+    const std::vector<LayoutMix> mixes{
+        {0, 2, false, false, stereo, {{voice, 0, .25}, {voice, 0, .75}, {drum, 1, -1}}},
+        {2, 4, false, false, swapped, {{voice, 0, .5}, {drum, 1, -1}}},
+        {4, 5, true, false, left, {}},
+        {5, 6, false, false, left, {{drum, 0, 4}}},
+        {6, 8, false, false, stereo, {{voice, 0, 1}, {drum, 1, -1}}}};
+    // At sample 2 the old sends decay from +/-.75 as the new sends start.
+    // Sample 4 fades every send, including the omitted right bus. Sample 5
+    // uses the original bed and the next interval starts with a cold matrix.
+    constexpr float l[]{.5f, -.75f, 1.25f, -1.125f, .46875f, .75f, .5f, -.75f};
+    constexpr float r[]{-.5f, -1.5f, .875f, -.9375f, .28125f, 0, -.5f, -1.5f};
+    auto session = renderer(swapped);
+    const auto part = [&](unsigned start, unsigned count) {
+        SceneFrameData data{{7, 48000, start, count, {}},
+                            {{voice, {a.begin() + start, a.begin() + start + count}},
+                             {drum, {b.begin() + start, b.begin() + start + count}}},
+                            {{kit, DirectSpeakers{left, {voice}}}}, {}};
+        if (start % 2) std::ranges::reverse(data.planes);
+        for (auto mix : mixes) {
+            if (mix.begin >= start + count || mix.end <= start) continue;
+            mix.begin = std::max(mix.begin, start) - start;
+            mix.end = std::min(mix.end, start + count) - start;
+            data.elements[0].layout_mixes.push_back(std::move(mix));
+        }
+        const auto input = SceneFrame::create(data, {{kit, .5}});
+        check(bool(input), "smoothed layout intervals");
+        const auto got = session->process(*input.frame);
+        check(got.audio && std::ranges::equal(got.audio->planes[0], std::span(r).subspan(start, count)) &&
+              std::ranges::equal(got.audio->planes[1], std::span(l).subspan(start, count)),
+              "matrix smoothing follows signals and installed outputs through reordered intervals");
+    };
+    part(0, 8);
+    session->reset(7);
+    for (unsigned i = 0; i < 8; ++i) part(i, 1);
+}
+
+void layout_mix_history() {
+    const auto stereo = make_layout(LayoutPreset::stereo);
+    const DirectSpeakers bed{{stereo[0]}, {voice}};
+    const HoaScene hoa{{hoa_acn_component(voice, 0)}};
+    SceneFrameData data{{7, 48000, 0, 1, {}}, {{voice, {1}}, {drum, {1}}},
+                        {{kit, bed, {{0, 1, false, false, stereo, {{voice, 0, 1}}}}},
+                         {singer, hoa, {{0, 1, false, false, stereo, {{voice, 0, -.5}, {drum, 1, 1}}}}}}, {}};
+    auto live = renderer(stereo);
+    // Both elements use the same signal and output. The instantaneous
+    // coefficients seed separate filters before the common output gain.
+    const auto initial = SceneFrame::create(data, {}, {{2, .25}});
+    check(bool(initial), "instantaneous bed and HOA mix");
+    const auto first = live->process(*initial.frame);
+    check(first.audio && first.audio->planes[0][0] == .125f && first.audio->planes[1][0] == .25f,
+          "shared signal in two matrices");
+    ++data.info.start_sample;
+    std::ranges::reverse(data.elements);
+    for (auto& element : data.elements) element.layout_mixes[0].terms.clear();
+    data.planes.pop_back(); // Drop the raw drum plane for one frame.
+    const ObjectSmoothing both{{kit, .5}, {singer, .75}};
+    // A silent signal can mask overflow on a repeated route. Reject the
+    // coefficient sum without poisoning the next frame's decay.
+    auto overflow = data;
+    overflow.planes[0].samples[0] = 0;
+    overflow.elements[0].layout_mixes[0].terms.assign(2, LayoutMixTerm{voice, 0, 1e308});
+    for (const auto& mode : {ObjectSmoothing{}, both}) {
+        const auto silent = SceneFrame::create(overflow, mode);
+        check(bool(silent), "finite individual terms");
+        check(live->process(*silent.frame).error == RenderError::numeric_overflow, "repeat route overflow");
+    }
+    auto broken = data;
+    broken.elements.push_back({ElementId{99}, DirectSpeakers{{{SpeakerRole::side_left, {}, 0}}, {voice}}});
+    const auto bad = SceneFrame::create(broken, both);
+    check(bool(bad), "late routing failure after matrix selection");
+    const auto failed = live->process(*bad.frame);
+    check(failed.error == RenderError::missing_speaker && !failed.audio, "reject unmapped final bed");
+
+    const auto step = [&](float expected, const ObjectSmoothing& smoothing, GainHistoryResets resets = {}) {
+        const auto input = SceneFrame::create(data, smoothing, {}, std::move(resets));
+        check(bool(input), "bed and HOA smoothing history");
+        const auto out = live->process(*input.frame);
+        check(out.audio && out.audio->planes[0][0] == expected && out.audio->planes[1][0] == 0,
+              "matrix history by element and signal after retry, reset or absence");
+        ++data.info.start_sample;
+    };
+    step(.125f, both); // Retry: .5 - .375.
+    live = live->clone(++data.info.epoch);
+    check(bool(live), "clone with two matrix histories");
+    data.planes.push_back({drum, {1}});
+    step(-.28125f, both, {kit}); // Only the HOA decay survives the reset.
+    data.elements.erase(data.elements.begin());
+    data.elements[0].layout_mixes[0].terms = {{voice, 0, 1}};
+    step(.5f, {{kit, .5}});
+    data.elements.push_back({singer, hoa, {{0, 1, false, false, stereo, {{voice, 0, 1}}}}});
+    step(1.f, both); // .75 from the bed and .25 from the returning HOA.
+}
+
 void layout_mix_heights() {
     using enum SpeakerRole;
     const SpeakerLayout high{{top_front_left, PolarPosition{45, 45, 1}, 0}};
@@ -2248,6 +2346,8 @@ void hoa_directions_and_polarity() {
 int main() {
     try {
         layout_mixes();
+        smoothed_layout_mixes();
+        layout_mix_history();
         layout_mix_heights();
         layout_mix_delay();
         hoa_ear_reference();

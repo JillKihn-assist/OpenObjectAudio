@@ -561,11 +561,13 @@ static void index_widths(const char* dir, uint8_t* data) {
 #endif
 
 #if OOA_ABI_MINOR >= 30
+enum rem_kind { no_rem, stereo_rem, smooth_rem };
 struct mix_case {
     const char* name;
     unsigned inputs, selected, active, representation;
     const unsigned* roles; /* A bed's speaker order, or NULL for HOA. */
-    unsigned channel_mask, rem;
+    unsigned channel_mask;
+    enum rem_kind rem;
 };
 
 static double mix_input(unsigned inputs, unsigned channel, unsigned sample) {
@@ -589,10 +591,10 @@ static double mix_output(const struct mix_case* c, unsigned channel, unsigned sa
 }
 
 #if OOA_ABI_MINOR >= 31
-/* The stereo bus reverses on tick 1, stays reversed through the gain
-   change on tick 3 and returns to normal on tick 4. Terms address raw
-   XLL planes, excluding the bed's LFE and bypassing the HOA adaptor. */
-static void stereo_exception(ooa_array mixes, unsigned au, int bed) {
+/* The stereo bus reverses at tick 1. In the smoothed vectors, tick 3
+   retains only the first input on the left. Tick 4 restores both rows. */
+static void stereo_exception(ooa_array mixes, unsigned au, const struct mix_case* test) {
+    const int bed = test->roles != NULL;
     const double q = 23170.0 / 32768, p = 16423.0 / 32768;
     const double channels[][2] = {{q, q}, {1, 0}, {0, 1}, {p, 0}, {0, -p}};
     const double field[][2] = {{1, -p}, {q, 1}};
@@ -605,6 +607,12 @@ static void stereo_exception(ooa_array mixes, unsigned au, int bed) {
         CHECK(((const ooa_speaker*)bus)->role == OOA_FRONT_LEFT);
         CHECK(((const ooa_speaker*)(bus + m->speakers.stride))->role == OOA_FRONT_RIGHT);
         const unsigned step = 2 * au + i, swap = step >= 1 && step <= 3;
+        if (test->rem == smooth_rem && step == 3) {
+            const ooa_mix_term* t = m->terms.data;
+            CHECK(m->terms.count == 1 && t && t->signal_id == first_signal);
+            CHECK(t->output == 0 && t->gain == mix_level(step));
+            continue;
+        }
         unsigned seen = 0;
         CHECK(m->terms.count == (bed ? 6u : 4u) && m->terms.data);
         for (unsigned j = 0; j < m->terms.count; ++j) {
@@ -667,7 +675,10 @@ static void mix_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch
         for (unsigned ch = 0; ch < components; ++ch) CHECK(e.signal_ids[ch] == first_derived + ch);
 #if OOA_ABI_MINOR >= 31
         if (test->rem) {
-            stereo_exception(e.layout_mixes, au, test->roles != NULL);
+            /* AU 1 inherits lambda 31 and AU 2 explicitly switches it off. */
+            CHECK(e.gain_smoothing == (test->rem == smooth_rem && au < 2 ? 0.9999 : 0.0));
+            CHECK(!e.reset_gain_history);
+            stereo_exception(e.layout_mixes, au, test);
             e.struct_size = offsetof(ooa_element_view, layout_mixes);
             CHECK(api.frame_element(frame, i, &e) == OOA_ABI_MISMATCH);
         } else CHECK(!e.layout_mixes.count);
@@ -743,24 +754,42 @@ static void general_mixes(const char* dir, uint8_t* data) {
         cfg.required_flags = OOA_DTS_UHD_BED_MASK_ORDER;
         CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
     } else CHECK(api.query_capability(&query, &cap) == OOA_OK && cap.supported);
+#if OOA_ABI_MINOR >= 32
+    cfg.required_flags = OOA_LAYOUT_MIX_SMOOTHING;
+    CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+    query.required_flags |= OOA_LAYOUT_MIX_SMOOTHING;
+    if (api.abi_minor < 32) CHECK(api.query_capability(&query, &cap) == OOA_UNSUPPORTED);
+    else CHECK(api.query_capability(&query, &cap) == OOA_OK && cap.supported);
+    query.required_flags = OOA_LAYOUT_MIX_SMOOTHING;
+    query.feature = OOA_CAP_DTS_DECODE;
+    CHECK(api.query_capability(&query, &cap) == OOA_UNSUPPORTED);
+#endif
     const unsigned mono[] = {OOA_CENTRE}, stereo[] = {OOA_FRONT_LEFT, OOA_FRONT_RIGHT};
     const unsigned five[] = {OOA_CENTRE, OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT, OOA_LFE};
     const unsigned seven[] = {OOA_CENTRE, OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_LFE,
                               OOA_REAR_LEFT, OOA_REAR_RIGHT, OOA_SIDE_LEFT, OOA_SIDE_RIGHT};
 #endif
     const struct mix_case cases[] = {
-        {"hoa.dtsuhd", 4, 0, field, 4, NULL, 0, 0}, {"hoa-order2.dtsuhd", 9, 0, field, 4, NULL, 0, 0},
-        {"hoa-mixed.dtsuhd", 4, 0, field | point, 7, NULL, 0, 0}, {"hoa-matrix.dtsuhd", 2, 0, field, 4, NULL, 0, 0},
-        {"hoa-matrix.dtsuhd", 2, 1, point, 0, NULL, 0, 0}, {"hoa-matrix.dtsuhd", 2, 2, field | point, 0, NULL, 0, 0},
+        {"hoa.dtsuhd", 4, 0, field, 4, NULL, 0, no_rem}, {"hoa-order2.dtsuhd", 9, 0, field, 4, NULL, 0, no_rem},
+        {"hoa-mixed.dtsuhd", 4, 0, field | point, 7, NULL, 0, no_rem},
+        {"hoa-matrix.dtsuhd", 2, 0, field, 4, NULL, 0, no_rem},
+        {"hoa-matrix.dtsuhd", 2, 1, point, 0, NULL, 0, no_rem},
+        {"hoa-matrix.dtsuhd", 2, 2, field | point, 0, NULL, 0, no_rem},
 #if OOA_ABI_MINOR >= 31
-        {"bed-10.dtsuhd", 1, 0, field, 0, mono, 1, 0}, {"bed-20.dtsuhd", 2, 0, field, 0, stereo, 6, 0},
-        {"bed.dtsuhd", 6, 0, field, 0, five, 0x3f, 0}, {"bed-71.dtsuhd", 8, 0, field, 0, seven, 0x7a7, 0},
-        {"bed-mixed.dtsuhd", 6, 0, field | point, 7, five, 0, 0},
-        {"bed-rem.dtsuhd", 6, 0, field, 0, five, 0x3f, 1}, {"hoa-rem.dtsuhd", 2, 0, field, 4, NULL, 0, 1},
+        {"bed-10.dtsuhd", 1, 0, field, 0, mono, 1, no_rem}, {"bed-20.dtsuhd", 2, 0, field, 0, stereo, 6, no_rem},
+        {"bed.dtsuhd", 6, 0, field, 0, five, 0x3f, no_rem}, {"bed-71.dtsuhd", 8, 0, field, 0, seven, 0x7a7, no_rem},
+        {"bed-mixed.dtsuhd", 6, 0, field | point, 7, five, 0, no_rem},
+        {"bed-rem.dtsuhd", 6, 0, field, 0, five, 0x3f, stereo_rem},
+        {"hoa-rem.dtsuhd", 2, 0, field, 4, NULL, 0, stereo_rem},
+#endif
+#if OOA_ABI_MINOR >= 32
+        {"bed-smooth.dtsuhd", 6, 0, field, 0, five, 0x3f, smooth_rem},
+        {"hoa-smooth.dtsuhd", 2, 0, field, 4, NULL, 0, smooth_rem},
 #endif
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         if (api.abi_minor < 31 && (cases[i].roles || cases[i].rem)) continue;
+        if (api.abi_minor < 32 && cases[i].rem == smooth_rem) continue;
         const uint32_t size = load(dir, cases[i].name, data);
         cfg.object_count = cases[i].selected;
         cfg.required_flags = cfg.object_count ? OOA_DTS_SELECT_OBJECTS : 0;

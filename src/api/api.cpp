@@ -11,7 +11,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     auto status = input(query, q, OOA_END_FIELD(ooa_capability_query, feature));
     if (status != OOA_OK)
         return status;
-    constexpr uint32_t scene_flags = OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE | OOA_FRAME_RESET_GAIN_HISTORY;
+    constexpr uint32_t scene_flags = OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE |
+                                     OOA_FRAME_RESET_GAIN_HISTORY | OOA_LAYOUT_MIX_SMOOTHING;
     constexpr uint32_t render_flags = scene_flags | OOA_FRAME_OUTPUT_GAINS | OOA_FRAME_LAYOUT_MIXES;
     const bool native_core = q.required_flags == OOA_DTS_NATIVE_CORE || q.required_flags == OOA_DTS_NATIVE_XCH ||
                              q.required_flags == (OOA_DTS_NATIVE_CORE | OOA_SCENE_CLONEABLE);

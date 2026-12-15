@@ -78,6 +78,35 @@ def xll_inputs(count, i):
     return [(-1 if (i >> c) & 1 else 1) * (1000 * (c + 1) + i) / 32768 for c in range(count)]
 
 
+def rem_targets(bed, smooth):
+    """Dense stereo targets, one row per output and one column per original waveform."""
+    p = 16423 / 32768
+    if bed:
+        normal = ((GAIN, 1, 0, p, 0), (GAIN, 0, 1, 0, -p))  # C, L, R, Ls, Rs
+    else:
+        normal = ((1, GAIN), (-p, 1))  # A, B before the AmbiX adapter
+    for tick, gain in enumerate(TICK_GAINS):
+        rows = normal[::-1] if 1 <= tick <= 3 else normal
+        if smooth and tick == 3:
+            # Only the first waveform still feeds L. Every omitted term
+            # decays towards zero, including all previous contributions to R.
+            rows = ((1,) + (0,) * (len(normal[0]) - 1), (0,) * len(normal[0]))
+        yield [[gain * coefficient for coefficient in row] for row in rows]
+
+
+def rem_stereo(bed, targets, coefficients):
+    """Closed form for each 512-sample step, continuous across access units."""
+    levels = [[0.0] * len(row) for row in targets[0]]
+    for tick, target in enumerate(targets):
+        initial = levels
+        for n in range(512):
+            decay = coefficients[tick // 2] ** (n + 1)
+            levels = [[b + (a - b) * decay for a, b in zip(start, end)]
+                      for start, end in zip(initial, target)]
+            inputs = xll_inputs(6 if bed else 2, (tick % len(TICK_GAINS)) * 512 + n)
+            yield [sum(x * w for x, w in zip(inputs, row)) for row in levels]
+
+
 # ACNs carried in XLL order. The custom two-channel matrix supplies W,Y,X.
 HOA_INPUTS = {"hoa": (0, 1, 2, 3), "hoa-order2": tuple(range(9)),
               "hoa-b-horizontal": (0, 3, 1), "hoa-b": (0, 3, 1, 2),
@@ -1013,47 +1042,57 @@ class DtsCliTests(unittest.TestCase):
     def test_uhd_rendering_exceptions_use_original_waveforms(self):
         if not self.caps["dts_uhd_rem"]:
             self.skipTest("requires DTS-UHD rendering exceptions")
-        p = 16423 / 32768
-        # Each row routes an original XLL waveform into the stereo bus.
-        for name, plain, matrix in (("bed-rem", "bed", ((GAIN, GAIN), (1, 0), (0, 1), (p, 0), (0, -p))),
-                                    ("hoa-rem", "hoa-matrix", ((1, -p), (GAIN, 1)))):
-            with self.subTest(name=name):
-                path = self.work / f"{name}.dtsuhd"
-                bed = name == "bed-rem"
+        self.check_uhd_rendering_exceptions(smooth=False)
+
+    def test_uhd_rendering_exception_smoothing(self):
+        supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 32
+        self.assertIs(self.caps["dts_uhd_rem_smoothing"], supported)
+        if not supported:
+            self.assertFalse(self.invoke("inspect", self.work / "hoa-smooth.dtsuhd", code=1).stdout)
+            return
+        self.check_uhd_rendering_exceptions(smooth=True)
+
+    def check_uhd_rendering_exceptions(self, smooth):
+        repeats = 2 if smooth else 1
+        coefficients = (0.9999, 0.9999, 0) * repeats if smooth else (0, 0, 0)
+        suffix = "smooth" if smooth else "rem"
+        for kind, plain in (("bed", "bed"), ("hoa", "hoa-matrix")):
+            with self.subTest(kind=kind):
+                path = self.work / f"{kind}-{suffix}.dtsuhd"
+                bed = kind == "bed"
+                # The PCM ramp restarts at sync. The matching routes carry
+                # their last gains into the second occurrence.
+                if smooth:
+                    path.write_bytes(path.read_bytes() * repeats)
+                targets = list(rem_targets(bed, smooth)) * repeats
                 args = ("--dts-bed-order", "mask") if bed else ()
                 frames = [r for r in rows(self.invoke("inspect", path, *args).stdout) if r["type"] == "frame"]
-                self.assertEqual(len(frames), 3)
+                self.assertEqual(len(frames), len(coefficients))
                 for au, frame in enumerate(frames):
                     element, = frame["elements"]
+                    self.assertEqual(element.get("gain_smoothing", 0), coefficients[au])
                     mixes = element["layout_mixes"]
                     self.assertEqual([(m["begin"], m["end"]) for m in mixes], [(0, 512), (512, 1024)])
                     for tick, mix in enumerate(mixes, start=2 * au):
                         self.assertEqual([s["role"] for s in mix["speakers"]], [0, 1])
                         self.assertFalse(mix["extend"] or mix["fallback"])
-                        # The exchange at tick 1 is held for both ticks of AU 1.
-                        swap = 1 <= tick <= 3
-                        expected = {(769 + c, output ^ swap): gain * TICK_GAINS[tick]
-                                    for c, pair in enumerate(matrix) for output, gain in enumerate(pair) if gain}
+                        expected = {(769 + c, output): gain for output, row in enumerate(targets[tick])
+                                    for c, gain in enumerate(row) if gain}
                         self.assertEqual({(t["signal_id"], t["output"]): t["gain"] for t in mix["terms"]}, expected)
                 if not self.features["scene_render"]:
                     continue
                 rendered, _, pcm = self.render(path, "2.0", *args)
                 self.assertEqual([r["elements"] for r in rendered if r["type"] == "frame"],
                                  [r["elements"] for r in frames])
-                self.assertEqual([len(plane) for plane in pcm], [3072, 3072])
-                for i, samples in enumerate(zip(*pcm)):
-                    tick = i // 512
-                    values = xll_inputs(6 if bed else 2, i)
-                    stereo = [TICK_GAINS[tick] * sum(x * w for x, w in zip(values, weights))
-                              for weights in zip(*matrix)]
-                    if 1 <= tick <= 3:
-                        stereo.reverse()
+                self.assertEqual([len(plane) for plane in pcm], [3072 * repeats] * 2)
+                for i, stereo in enumerate(rem_stereo(bed, targets, coefficients)):
+                    samples = (pcm[0][i], pcm[1][i])
                     self.assertLess(max(abs(a - b) for a, b in zip(samples, stereo)), 1e-7, f"sample {i}")
                 # A matching exception supersedes bed adaptation. Other
                 # layouts retain the standard mix, including an independent LFE.
                 self.assertEqual(self.render(path, "2.0", *args, "--adapt-bed")[2], pcm)
                 normal = self.render(self.work / f"{plain}.dtsuhd", "5.1", *args)[2]
-                self.assertEqual(self.render(path, "5.1", *args)[2], normal)
+                self.assertEqual(self.render(path, "5.1", *args)[2], [plane * repeats for plane in normal])
 
     def test_hoa_signal_identities_and_speaker_mix(self):
         supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 30

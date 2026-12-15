@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 31u
+#define OOA_ABI_MINOR 32u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -383,7 +383,7 @@ typedef struct {
 typedef struct {
     uint32_t struct_size, begin, end, extend, fallback;
     ooa_array speakers; /* ooa_speaker, order defines the output indices. */
-    ooa_array terms;    /* ooa_mix_term. Empty represents silence. */
+    ooa_array terms;    /* ooa_mix_term. Missing terms target zero gain. */
 } ooa_layout_mix;
 /* speakers uses ooa_speaker; slot fields describe native bed instance/role,
    ISF format/ring/one-based number, or dynamic zero-based ordinal. */
@@ -414,9 +414,16 @@ typedef struct {
        target immediately. The renderer retains the last physical gain
        vector by element_id across consecutive frames, starting from zero
        on reset or introduction. A nonzero value requires a view through
-       this field, otherwise frame_element returns OOA_ABI_MISMATCH. */
+       this field, otherwise frame_element returns OOA_ABI_MISMATCH.
+       ABI 1.32 also smooths signed gains of selected layout_mixes on
+       OOA_DIRECT_SPEAKERS and OOA_HOA elements. History follows each
+       (element_id, signal_id, output speaker) across contiguous matches,
+       including the last gain when lambda is zero. Missing terms decay
+       toward zero while their signals remain available. A missing signal
+       drops its history. Unmatched intervals use ordinary rendering and
+       clear this element's matrix history. */
     double gain_smoothing;
-    /* ABI 1.29. Start this object's smoothing from zero at the start
+    /* ABI 1.29. Start this element's smoothing from zero at the start
        of this frame, even if its ID occurred in the preceding frame. */
     uint32_t reset_gain_history;
     ooa_array layout_mixes; /* ABI 1.31. ooa_layout_mix, valid while the frame lives. */
@@ -694,8 +701,10 @@ typedef struct {
     ooa_array hoa_components;
     uint32_t hoa_normalization, reserved_hoa;
     /* ABI 1.9: as in ooa_element_view. A shorter descriptor means zero.
-       Nonzero requires OOA_OBJECT with only OOA_PHYSICAL_LINEAR motions
-       and OOA_FRAME_GAIN_SMOOTHING in ooa_frame_desc.required_flags. */
+       Nonzero requires OOA_FRAME_GAIN_SMOOTHING in ooa_frame_desc.required_flags
+       and either OOA_OBJECT with only OOA_PHYSICAL_LINEAR motions or,
+       since ABI 1.32, OOA_DIRECT_SPEAKERS or OOA_HOA with nonempty
+       layout_mixes and OOA_FRAME_LAYOUT_MIXES. */
     double gain_smoothing;
     /* ABI 1.29. A reset (1) requires positive gain_smoothing and both
        OOA_FRAME_GAIN_SMOOTHING and OOA_FRAME_RESET_GAIN_HISTORY. */
@@ -704,7 +713,8 @@ typedef struct {
 } ooa_element_desc;
 /* Capability queries for OOA_CAP_DTS_UHD_OBJECTS, OOA_CAP_SCENE_RENDER
    and OOA_CAP_SCENE_BINAURAL accept OOA_FRAME_GAIN_SMOOTHING,
-   OOA_SCENE_CLONEABLE and OOA_FRAME_RESET_GAIN_HISTORY.
+   OOA_SCENE_CLONEABLE, OOA_FRAME_RESET_GAIN_HISTORY and
+   OOA_LAYOUT_MIX_SMOOTHING.
    DTS-UHD also accepts one optional selection (OOA_DTS_SELECT_OBJECTS or
    OOA_DTS_SELECT_UHD_PRESENTATION) and at most one flag each from
    OOA_DTS_UHD_INDEX_*, OOA_DTS_UHD_SCALE_* and OOA_DTS_UHD_NEW_POINT_*.
@@ -796,11 +806,14 @@ enum {
     /* ABI 1.31. Explicit XLL input convention for a channel-mask object.
        Waveforms follow Table 7-28 in increasing bit order, left before right. */
     OOA_DTS_UHD_BED_MASK_ORDER = 67108864u,
-    /* Query only. Type 0/4 rendering exceptions with explicit zero smoothing. */
+    /* Query only. Type 0/4 rendering exceptions with explicit zero smoothing.
+       Include OOA_LAYOUT_MIX_SMOOTHING to require nonzero smoothing. */
     OOA_DTS_UHD_REM = 134217728u,
     /* Query scene rendering or require in ooa_frame_desc for nonempty
        layout_mixes. Do not set in ooa_render_config. */
-    OOA_FRAME_LAYOUT_MIXES = 268435456u
+    OOA_FRAME_LAYOUT_MIXES = 268435456u,
+    /* ABI 1.32. Query only. Per-sample smoothing of layout mix gains. */
+    OOA_LAYOUT_MIX_SMOOTHING = 536870912u
 };
 typedef struct {
     uint32_t struct_size, required_flags;

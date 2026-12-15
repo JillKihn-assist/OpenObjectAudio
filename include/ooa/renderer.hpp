@@ -26,6 +26,7 @@ struct RenderResult {
 };
 
 class EarRenderer;
+namespace detail { struct LayoutMixHistory; }
 
 struct EarRendererOptions {
     // The reproduction screen for ADM screenRef and screenEdgeLock: by default
@@ -112,6 +113,7 @@ private:
     std::unique_ptr<AdmDirectPanner> adm_direct_;
     std::unique_ptr<Decorrelator> decorrelator_;
     std::unique_ptr<HoaDecoder> hoa_;
+    std::shared_ptr<const detail::LayoutMixHistory> mix_history_;
 };
 
 } // namespace ooa

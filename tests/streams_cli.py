@@ -441,6 +441,20 @@ class StreamFiles(unittest.TestCase):
             field, = row['hoa']
             self.assertEqual({t['signal_id'] for m in field['layout_mixes'] for t in m['terms']}, {769, 770})
 
+    def test_uhd_exception_smoothing_and_sparse_targets(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        for name, key, options in (('bed', 'beds', ('--dts-bed-order', 'mask')), ('hoa', 'hoa', ())):
+            with self.subTest(name=name):
+                raw = (self.src.parent / f'{name}-smooth.dtsuhd').read_bytes()
+                rows = self.invoke('dts-uhd-objects', raw, options=options)
+                elements = [row[key][0] for row in rows]
+                self.assertEqual([e.get('gain_smoothing', 0) for e in elements], [0.9999, 0.9999, 0])
+                # The report gives sparse targets, including the object gain.
+                # R still carries a decay in the rendered samples.
+                sparse = elements[1]['layout_mixes'][1]
+                self.assertEqual((sparse['begin'], sparse['end']), (512, 1024))
+                self.assertEqual(sparse['terms'], [dict(signal_id=769, output=0, gain=16423 / 32768)])
+
     def test_uhd_hoa(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)
         def read(name):

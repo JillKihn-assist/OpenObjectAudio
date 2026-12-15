@@ -113,7 +113,7 @@ Adapted adapt(const SceneFrame& frame, const SpeakerLayout& layout) {
         }
         if (!bed.layout.empty()) data.elements.push_back({element.id, std::move(bed)});
     }
-    return {SceneFrame::create(data, frame.smoothing(), {}, frame.gain_history_resets()).frame, {}};
+    return {detail::routed_frame(frame, data).frame, {}};
 }
 
 } // namespace
@@ -296,6 +296,7 @@ struct SceneBinauralRenderer::Backend {
     const BinauralFilterSet* selected;
     // The last accepted frame's panner, independent of the selected ear filters.
     const EarRenderer* previous_scene{};
+    std::shared_ptr<const detail::LayoutMixHistory> mix_history;
     bool retain_bed_history{};
     std::vector<std::unique_ptr<Instance>> instances; // At most one for a set.
     std::uint64_t position{};  // Feed samples taken.
@@ -313,6 +314,7 @@ struct SceneBinauralRenderer::Backend {
 
     void clear() noexcept {
         previous_scene = nullptr;
+        mix_history.reset();
         instances.clear();
         position = 0;
         filled = 0;
@@ -459,6 +461,7 @@ std::unique_ptr<SceneBinauralRenderer> SceneBinauralRenderer::clone(std::uint64_
     copy->next_sample_ = next_sample_;
     copy->rendered_ = rendered_;
     auto& target = *copy->backend_;
+    target.mix_history = source.mix_history;
     target.position = source.position;
     target.filled = source.filled;
     target.ready = source.ready;
@@ -561,7 +564,7 @@ RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
     if (!options_) return {RenderError::invalid_layout, {}};
     const auto& info = frame.data().info;
     if (auto error = check_frame(info); error != RenderError::none) return {error, {}};
-    const auto mixed = detail::apply_layout_mixes(frame, layout_, true);
+    auto mixed = detail::apply_layout_mixes(frame, layout_, backend_->mix_history.get(), true);
     if (mixed.error != RenderError::none) return {mixed.error, {}};
     const auto& source = mixed.frame ? *mixed.frame : frame;
     const auto adapted = adapt(source, layout_);
@@ -573,6 +576,7 @@ RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
     auto result = current.scene->process_continuing(adapted.frame ? *adapted.frame : source, *previous,
                                                     frame.output_gain(2));
     if (!result.audio) return result;
+    backend_->mix_history = std::move(mixed.history);
     backend_->previous_scene = current.scene.get();
     broken_ = true; // Once the selected path advances, a later failure requires reset.
     current.input = std::move(result.audio->planes);

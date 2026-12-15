@@ -1161,7 +1161,7 @@ EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::u
 
 EarRenderer::EarRenderer(const EarRenderer& source, std::uint64_t new_epoch)
     : target_(source.target_), sample_rate_(source.sample_rate_), epoch_(new_epoch), next_sample_(source.next_sample_),
-      adapt_bed_(source.adapt_bed_) {
+      adapt_bed_(source.adapt_bed_), mix_history_(source.mix_history_) {
     if (source.objects_) objects_ = std::make_unique<ObjectPanner>(*source.objects_);
     if (source.adm_direct_) adm_direct_ = std::make_unique<AdmDirectPanner>(*source.adm_direct_);
     if (source.hoa_) hoa_ = std::make_unique<HoaDecoder>(*source.hoa_);
@@ -1205,9 +1205,11 @@ RenderResult EarRenderer::process(const SceneFrame& frame) {
         });
         gain = frame.output_gain(static_cast<std::size_t>(channels));
     }
-    const auto mixed = detail::apply_layout_mixes(frame, target_);
+    auto mixed = detail::apply_layout_mixes(frame, target_, mix_history_.get());
     if (mixed.error != RenderError::none) return {mixed.error, {}};
-    return process_continuing(mixed.frame ? *mixed.frame : frame, *this, gain);
+    auto result = process_continuing(mixed.frame ? *mixed.frame : frame, *this, gain);
+    if (result.audio) mix_history_ = std::move(mixed.history);
+    return result;
 }
 
 RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarRenderer& previous, double output_gain) {
@@ -1297,6 +1299,7 @@ void EarRenderer::reset(std::uint64_t epoch) noexcept {
     epoch_ = epoch;
     next_sample_.reset();
     drained_ = false;
+    mix_history_.reset();
     if (objects_) objects_->history.clear();
     if (decorrelator_) decorrelator_->clear();
 }

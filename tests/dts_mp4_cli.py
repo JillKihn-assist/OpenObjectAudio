@@ -53,7 +53,7 @@ class DtsMp4Tests(unittest.TestCase):
         self.invoke("render", src, "--target", target, "--overwrite", "-o", self.wav, *options)
         report = rows(self.report.read_text(encoding="utf-8"))
         segment, = (r for r in report if r["type"] == "segment")
-        channels = 2 if target == "binaural" else 8
+        channels = 2 if target in ("2.0", "binaural") else 8
         self.assertEqual((segment["rate"], segment["channels"]), (rate, channels))
         pcm = wav_payload(self.wav)
         self.assertTrue(pcm)
@@ -181,6 +181,24 @@ class DtsMp4Tests(unittest.TestCase):
                     track(self.work / "bed-mixed.dtsuhd", waveforms=6, representation=0, channel_mask=0x3f)):
             self.source.write_bytes(mp4(bad)[0])
             self.invoke("inspect", self.source, *order, reject=True)
+
+    def test_uhd_mix_gains_advance_during_omitted_samples(self):
+        caps, = self.invoke("capabilities")
+        if not caps["dts_uhd_rem_smoothing"]:
+            self.skipTest("requires DTS-UHD rendering exception smoothing")
+        # Omit the matrix reversal and resume midway through the decay
+        # of the missing routes. The next window includes the switch to λ=0.
+        edits = ((128, 128), (1728, 192), (2047, 257))
+        bed = self.work / "bed-smooth.dtsuhd"
+        hoa = self.work / "hoa-smooth.dtsuhd"
+        streams = (track(bed, waveforms=6, representation=0, channel_mask=0x3f, edits=edits),
+                   track(hoa, representation=4, edits=edits))
+        self.source.write_bytes(mp4(*streams, movie_clock=48000)[0])
+        for i, (raw, args) in enumerate(((bed, ("--dts-bed-order", "mask")), (hoa, ()))):
+            with self.subTest(stream=i):
+                full = self.render(raw, *args, target="2.0")
+                expected = b"".join(clip(full, start, start + length, 2) for start, length in edits)
+                self.assertEqual(self.render(self.source, "--stream", str(i), *args, target="2.0"), expected)
 
     def test_ambix_tracks_count_encoded_waveforms(self):
         caps, = self.invoke("capabilities")

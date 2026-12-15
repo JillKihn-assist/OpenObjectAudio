@@ -928,8 +928,8 @@ void moving_head() {
     }
     // Compare a deferred small turn and a large turn ending less than
     // one degree from the initial orientation, including a new instance.
-    for (const auto [middle, last] : {std::pair{30.75, 31.5}, {0.75, 2.25}, {0.75, -0.75},
-                                      {31.0000005, 31.0000005}, {31.001, 31.001}}) {
+    for (const auto& [middle, last] : {std::pair{30.75, 31.5}, {0.75, 2.25}, {0.75, -0.75},
+                                       {31.0000005, 31.0000005}, {31.001, 31.001}}) {
         auto switched = binaural(256, {}, "oar-ambient"), fixed = binaural(256, {}, "oar-direct");
         for (auto* r : {switched.get(), fixed.get()}) {
             CHECK(r->add_head_pose(0, pose(30)) == RenderError::none);
@@ -1126,6 +1126,54 @@ void virtual_layout_mixes() {
     CHECK(render(*binaural(), replaced, total) == render(*binaural(), bed(signal, R::top_side_right), total));
 }
 
+void smoothed_virtual_layout_mix() {
+    constexpr double lambda = 127. / 128;
+    constexpr std::uint32_t total = 801;
+    constexpr auto role = SpeakerRole::top_side_right;
+    const auto stereo = make_layout(LayoutPreset::stereo);
+    const auto signal = noise(total, 91);
+    const auto source = bed(signal, SpeakerRole::surround_direct_right);
+    auto live = SceneBinauralRenderer::create({.epoch = epoch, .retain_bed_history = true}).renderer;
+    CHECK(live);
+    Ears actual;
+    std::vector<float> feed(total);
+    // Closed-form step response on the selected virtual feed. Both trimmed
+    // ends advance the coefficient, while only valid samples enter the HRTF.
+    struct Block { std::uint32_t end, skip, trim; double target; };
+    constexpr Block blocks[]{{317, 13, 0, 1}, {426, 0, 35, -.5}, {total, 17, 9, 0}};
+    double prior = 0;
+    std::uint32_t start = 0;
+    for (const auto& [end, skip, trim, target] : blocks) {
+        const auto count = end - start;
+        auto data = source(start, count);
+        if (start) data.info.epoch = epoch + 1;
+        data.info.codec_valid = {skip, count - trim};
+        auto& mixes = data.elements[0].layout_mixes;
+        mixes.push_back({0, count, false, false, stereo, {{voice, 0, 3}}});
+        mixes.push_back({0, count, true, false, {{role, {}, 0}}, {}});
+        if (target) mixes.back().terms.push_back({voice, 0, target});
+        const auto input = SceneFrame::create(data, {{singer, lambda}}, {{2, .5}, {15, 2}});
+        CHECK(input);
+        append(actual, live->process(*input.frame));
+        if (!start) {
+            // Clone in the middle of a filter block and discard the original.
+            live = live->clone(epoch + 1);
+            CHECK(live);
+        }
+        const auto coefficient = [&](unsigned age) { return target + (prior - target) * std::pow(lambda, age); };
+        for (auto i = skip; i < count - trim; ++i)
+            feed[start + i] = static_cast<float>(.5 * signal[start + i] * coefficient(i + 1));
+        prior = coefficient(count);
+        start = end;
+    }
+    append(actual, live->flush());
+    const auto expected = render(*binaural(), bed(feed, role), total);
+    for (std::size_t e = 0; e < 2; ++e) {
+        CHECK(peak(std::span(expected[e]).subspan(total)) > 0);
+        CHECK(largest_difference(actual[e], expected[e]) <= 2e-6 * peak(expected[e]));
+    }
+}
+
 // HOA elements and diffuse objects reach both ears through the scene renderer.
 void other_elements() {
     const auto signal = noise(9600, 17);
@@ -1173,6 +1221,7 @@ int main() {
         turning_is_smooth();
         codec_trim();
         virtual_layout_mixes();
+        smoothed_virtual_layout_mix();
         reused_element_id();
         other_elements();
     } catch (const std::exception& e) {

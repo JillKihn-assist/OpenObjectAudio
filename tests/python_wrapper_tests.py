@@ -429,6 +429,22 @@ class WrapperTests(unittest.TestCase):
                 self.library.dts_reader(presentation="uhd_objects", uhd_bed_order="mask")
             self.assertEqual(old.exception.feature, "dts_uhd_bed_mask_order" if available else "dts_uhd_objects")
 
+    def test_layout_mix_smoothing_capabilities(self):
+        if self.library.abi < (1, 32) and not hasattr(self.library, "can_render_layout_mix_smoothing"):
+            self.skipTest("installed Python package predates layout mix smoothing")
+        report = self.library.capability_report()
+        supported = report["features"]["dts_uhd_objects"] and self.library.abi >= (1, 32)
+        self.assertEqual(report["dts_uhd_rem_smoothing"], supported)
+        self.assertEqual(self.library.can_decode_dts_uhd_rem_smoothing(), supported)
+        for feature in ("scene_render", "scene_binaural"):
+            self.assertEqual(self.library.can_render_layout_mix_smoothing(feature),
+                             report["features"][feature] and self.library.abi >= (1, 32))
+        with self.assertRaises(ValueError):
+            self.library.can_render_layout_mix_smoothing("dts_uhd_objects")
+        with patch.object(self.library, "abi", (1, 31)):
+            self.assertFalse(self.library.can_decode_dts_uhd_rem_smoothing())
+            self.assertFalse(self.library.can_render_layout_mix_smoothing())
+
     def test_uhd_hoa_capability(self):
         if self.library.abi < (1, 30) and not hasattr(self.library, "can_decode_dts_uhd_hoa"):
             self.skipTest("installed Python package predates UHD Ambisonics")
@@ -1002,6 +1018,9 @@ class DtsReaderTests(unittest.TestCase):
                 if cls.library.abi >= (1, 31):
                     cls.uhd_beds = {name: (Path(directory) / f"{name}.dtsuhd").read_bytes() for name in
                                     ("bed-10", "bed-20", "bed", "bed-71", "bed-mixed", "bed-rem", "hoa-rem")}
+                if cls.library.abi >= (1, 32):
+                    for name in ("bed-smooth", "hoa-smooth"):
+                        cls.uhd_beds[name] = (Path(directory) / f"{name}.dtsuhd").read_bytes()
 
     def require(self, feature, *, minor=8):
         if not self.features[feature] or self.library.abi[1] < minor:
@@ -1791,6 +1810,51 @@ class DtsReaderTests(unittest.TestCase):
                 with self.library.dts_reader(presentation="uhd_objects", **options) as reader:
                     self.assertEqual([surround.process(s) for _, _, s in self.collect_dts(reader.decode([original]))],
                                      actual)
+
+    def test_uhd_rem_smoothing_across_sparse_updates_and_clone(self):
+        self.require("dts_uhd_objects", minor=32)
+        q, p = 23170 / 32768, 16423 / 32768
+        # A closed-form step response for three independent matrices:
+        # stereo, swapped stereo, and just the first waveform on the left.
+        targets = ((1, 0, 0), (0, q, 0), (0, q, 0), (0, 0, p), (p, 0, 0), (1, 0, 0))
+        for name in ("bed-smooth", "hoa-smooth"):
+            order = "mask" if name == "bed-smooth" else "strict"
+            with self.subTest(name=name), self.library.dts_reader(
+                    presentation="uhd_objects", uhd_bed_order=order) as reader:
+                a, b, c = reader.decode([self.uhd_beds[name]])
+                with a, b, c:
+                    copies = [frame.copy() for frame in (a, b, c)]
+                    self.assertEqual([s.elements[0].gain_smoothing for s in copies], [0.9999, 0.9999, 0])
+                    for scene in copies:
+                        with ooa.render.create_native(self.library, scene) as rebuilt:
+                            self.assertEqual(rebuilt.copy(), scene)
+                    if not self.features["scene_render"]:
+                        continue
+                    with self.library.renderer("2.0", sample_rate=48000) as stereo:
+                        blocks = [stereo.process(frame) for frame in (a, b, c)]
+                        stereo.reset(0)
+                        self.assertEqual(stereo.process(copies[0]), blocks[0])
+                        with stereo.clone(5) as branch:
+                            stereo.reset(0)
+                            self.assertEqual([branch.process(replace(s, epoch=5)) for s in copies[1:]], blocks[1:])
+                previous = (0, 0, 0)
+                for tick, target in enumerate(targets):
+                    weight = 0.9999 if tick < 4 else 0
+                    for offset in range(512):
+                        t = tick * 512 + offset
+                        au, i = divmod(t, 1024)
+                        decay = weight ** (offset + 1)
+                        normal, swap, sparse = (g + (prev - g) * decay for g, prev in zip(target, previous))
+                        if name == "hoa-smooth":
+                            x, y = copies[au].plane(769)[i], copies[au].plane(770)[i]
+                            left, right = x + q * y, y - p * x
+                        else:
+                            x, fl, fr, ls, rs = (copies[au].plane(769 + ch)[i] for ch in range(5))
+                            left, right = fl + q * x + p * ls, fr + q * x - p * rs
+                        expected = (normal * left + swap * right + sparse * x, normal * right + swap * left)
+                        for plane, level in zip(blocks[au].planes, expected):
+                            self.assertAlmostEqual(plane[i], level, delta=1e-7)
+                    previous = normal, swap, sparse
 
     @classmethod
     def hoa_reference(cls, name, start):
@@ -3002,6 +3066,52 @@ class SceneTests(unittest.TestCase):
                     block = renderer.process(restored)
                     self.assertEqual([list(p) for p in block.planes[:2]], expected)
                     self.assertFalse(any(any(plane) for plane in block.planes[2:]))
+
+    def test_layout_mix_smoothing_routes_gaps_and_reset(self):
+        S = ooa.scene
+        if self.library.abi < (1, 32) and not hasattr(self.library, "can_render_layout_mix_smoothing"):
+            self.skipTest("installed Python package predates layout mix smoothing")
+        left = ooa.Speaker(0, "front_left", 0, None)
+        right = ooa.Speaker(1, "front_right", 0, None)
+        stereo = (left, right)
+        primary = S.LayoutMix(0, 1, stereo, (S.MixTerm(12, 0, 1),))
+        bed = S.Element(7, "direct_speakers", (11,), (left,), gain_smoothing=0.5)
+
+        def frame(start, *mixes, reset=False):
+            element = replace(bed, layout_mixes=mixes, reset_gain_history=reset)
+            planes = (array.array("f", [0.125] * 3), array.array("f", [1] * 3))
+            return S.SceneFrame(0, 48000, start, 3, (None, None), (11, 12), planes, (element,))
+
+        # Reordering the bus keeps signal 12 on the same physical left
+        # speaker. Switching to signal 11 then starts a separate history.
+        first = frame(0, primary, S.LayoutMix(1, 2, (right, left), (S.MixTerm(12, 1, 1),)),
+                      S.LayoutMix(2, 3, stereo, (S.MixTerm(11, 0, 1),)))
+        with patch.object(self.library, "abi", (1, 31)), self.assertRaises(ooa.CapabilityError) as old:
+            ooa.render.create_native(self.library, first)
+        self.assertEqual(old.exception.feature, "layout_mix_smoothing")
+        if self.library.abi < (1, 32):
+            return
+        reset = frame(9, replace(primary, end=3), reset=True)
+        with ooa.render.create_native(self.library, reset) as native:
+            self.assertEqual(native.copy().elements, reset.elements)
+        if not self.library.can_render_layout_mix_smoothing():
+            return
+        # A matched empty matrix decays. A nonmatching one, an uncovered
+        # interval, or a missing element or signal ends that route's history.
+        second = frame(3, S.LayoutMix(0, 1, stereo), S.LayoutMix(1, 2, (left,)), replace(primary, begin=2, end=3))
+        gap = frame(6, replace(primary, begin=1, end=3))
+        missing = replace(reset, start_sample=12, elements=())
+        resumed = frame(15, replace(primary, end=3))
+        no_source = replace(frame(18, S.LayoutMix(0, 3, stereo)),
+                            signal_ids=(11,), planes=resumed.planes[:1])
+        restored = replace(resumed, start_sample=21)
+        with self.library.renderer("2.0", sample_rate=48000) as renderer:
+            for scene, expected in ((first, [0.5, 0.75, 0.4375]), (second, [0.21875, 0.125, 0.5]),
+                                    (gap, [0.125, 0.5, 0.75]), (reset, [0.5, 0.75, 0.875]),
+                                    (missing, [0, 0, 0]), (resumed, [0.5, 0.75, 0.875]),
+                                    (no_source, [0, 0, 0]), (restored, [0.5, 0.75, 0.875])):
+                block = renderer.process(scene)
+                self.assertEqual([list(p) for p in block.planes], [expected, [0, 0, 0]])
 
     def test_reset_gain_history_only_restarts_the_marked_object(self):
         scene = ooa.scene
