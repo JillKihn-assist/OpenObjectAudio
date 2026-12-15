@@ -6,8 +6,9 @@
 #include <ks.h>
 #include <ksmedia.h>
 #include <initguid.h>
-#include <functiondiscoverykeys_devpkey.h>
 #include <mmdeviceapi.h>
+#include <propkeydef.h>
+#include <functiondiscoverykeys_devpkey.h>
 
 #include <cstring>
 #include <iostream>
