@@ -176,7 +176,8 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
     fields.read(10);
     ChannelSet set;
     set.channels = fields.read(4) + 1;
-    if (fields.read(set.channels) != (1U << set.channels) - 1)
+    set.residual_mask = fields.read(set.channels) ^ ((1U << set.channels) - 1);
+    if (set.residual_mask && carrier != Carrier::bed)
         throw std::string_view("unsupported_dts_xll_residuals");
     set.bits = fields.read(5) + 1;
     set.storage_bits = fields.read(5) + 1;
@@ -287,9 +288,12 @@ Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<const Chan
     }
     for (const auto& set : sets) {
         const auto limit = 1 << (set.bits - 1);
-        for (auto samples : std::span(set.pcm).first(set.channels))
-            for (const auto sample : samples)
+        for (unsigned ch = 0; ch < set.channels; ++ch) {
+            // A difference can require one more bit than the reconstructed PCM.
+            if (set.residual_mask & (1u << ch)) continue;
+            for (const auto sample : set.pcm[ch])
                 if (sample < -limit || sample >= limit) throw std::string_view("dts_xll_pcm_range");
+        }
     }
     return remaining;
 }

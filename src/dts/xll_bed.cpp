@@ -2,6 +2,7 @@
 #include "xll_bed.hpp"
 #include "xll.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -24,7 +25,41 @@ constexpr struct {
     {0x080, 0x040, rear_left},  {0x100, 0x040, rear_right},
 };
 
-DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const HdLayout& layout) try {
+// Only the side + rear 7.1 presentation uses Core surrounds for Lss/Rss.
+// In layouts with dedicated Ls/Rs, those references belong to Ls/Rs.
+SpeakerRole core_role(SpeakerRole role, unsigned bed_mask) {
+    if (bed_mask == 0x7a7) {
+        if (role == side_left) return surround_left;
+        if (role == side_right) return surround_right;
+    }
+    return role;
+}
+
+// §8.5.5 restores the original channel order before the lossy signals are combined.
+void add_core(std::span<const CorePlane> core, SpeakerRole role, const xll::ChannelSet& set, unsigned ch) {
+    if (role == lfe)
+        throw std::string_view("unsupported_dts_xll_lfe_residual");
+    const auto reference = std::ranges::find(core, role, &CorePlane::role);
+    auto samples = set.pcm[ch];
+    if (reference == core.end() || reference->samples.size() != samples.size())
+        throw std::string_view("unsupported_dts_xll_core_binding");
+
+    // Restore the Core contribution at the MSB split point. The unsigned
+    // low words already assembled by decode_segments stay unchanged.
+    const unsigned shift = set.split[ch].shift;
+    const unsigned drop = 24 - set.bits + shift;
+    const auto half = (std::int64_t{1} << drop) / 2;
+    const auto limit = std::int64_t{1} << (set.bits - 1);
+    for (unsigned i = 0; i < samples.size(); ++i) {
+        const auto high = (reference->samples[i] + half) >> drop;
+        const auto combined = samples[i] + high * (std::int64_t{1} << shift);
+        if (combined < -limit || combined >= limit) throw std::string_view("dts_xll_pcm_range");
+        samples[i] = static_cast<std::int32_t>(combined);
+    }
+}
+
+DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const HdLayout& layout,
+                        std::span<const CorePlane> core) try {
     const auto& asset = unit.hd.assets[0];
     const auto& component = asset.components[0];
     const auto& frame = asset.xll;
@@ -33,7 +68,7 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
         frame.channel_sets > 2 || !frame.direct_speaker_mask)
         return {.error = "expected one complete single-band XLL frame with direct speaker masks",
                 .failure = Failure::unsupported};
-    if (frame.has_core_residual)
+    if (frame.has_core_residual && (core.empty() || layout.rate != unit.core.sample_rate))
         return {.error = "XLL residual requires decoded Core PCM", .failure = Failure::unsupported};
 
     const auto frames = frame.samples_per_segment * frame.segments;
@@ -86,7 +121,9 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
         for (const auto& set : used) {
             if (!(channel.bit & set.speaker_mask)) continue;
             // Channel order is local to each set, not the union of masks.
-            const auto source = std::popcount(set.speaker_mask & (channel.bit - 1));
+            const auto source = static_cast<unsigned>(std::popcount(set.speaker_mask & (channel.bit - 1)));
+            if (set.residual_mask & (1u << source))
+                add_core(core, core_role(channel.role, frame.direct_speaker_mask), set, source);
             const auto scale = std::ldexp(1.0f, 1 - static_cast<int>(set.bits));
             const auto dest = result.speakers.size();
             for (unsigned i = 0; i < frames; ++i)
@@ -105,12 +142,17 @@ DtsPcmResult XllBedDecoder::decode(xll::Bytes bytes) {
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
+    return decode(unit, bytes.subspan(unit.exss_offset), {});
+}
+
+DtsPcmResult XllBedDecoder::decode(const DtsAccessUnitResult& unit, xll::Bytes exss,
+                                   std::span<const CorePlane> core) {
     if (!unit.has_hd())
         return {.error = "expected an XLL extension substream", .failure = Failure::unsupported};
     auto next = layout_;
     if (const auto error = configure_hd(unit, next); !error.empty())
         return {.error = error, .failure = Failure::unsupported};
-    auto result = decode_bed(unit, bytes.subspan(unit.exss_offset), next);
+    auto result = decode_bed(unit, exss, next, core);
     if (result) layout_ = next;
     return result;
 }

@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "../src/dts/core_subbands.hpp"
+#include "../src/dts/core.hpp"
+#include "fixtures/dts_audio.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace {
+using namespace ooa;
+using dts_fixture::Bits;
+using dts_fixture::Bytes;
+
+#define CHECK(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (false)
+
+dts::CoreBands decode(const Bytes& bytes) {
+    const auto probe = probe_dts_frame(bytes, true);
+    CHECK(probe.status == DtsProbeStatus::frame_ready);
+    return dts::decode_core_bands(probe.frame);
+}
+
+void reject(const Bytes& bytes, std::string_view error) {
+    try {
+        (void)decode(bytes);
+    } catch (std::string_view reason) {
+        CHECK(reason == error);
+        return;
+    }
+    throw std::runtime_error("accepted invalid Core audio data");
+}
+
+void linear() {
+    const auto bands = decode(dts_fixture::core(192, true));
+    CHECK(!bands.perfect && bands.channels.size() == 5);
+    // SCALE7[110] = 1412538, STEP[11] = 146801 in Q22. Channel 3
+    // lands on a signed half-step after the step product is normalized.
+    constexpr int positive[]{791023, 1582046, 2373069, 3164093, 3955116};
+    constexpr int negative[]{-791023, -1582046, -2373069, -3164092, -3955116};
+    for (unsigned ch = 0; ch < 5; ++ch) {
+        CHECK(bands.channels[ch].size() == 16);
+        for (unsigned i = 0; i < 16; ++i)
+            CHECK(bands.channels[ch][i][0] == (i % 2 ? negative[ch] : positive[ch]));
+    }
+    const std::vector<std::int32_t> lfe{0, 157082, 0, -157083, 0, 157082, 0, -157083};
+    CHECK(bands.lfe == lfe);
+    CHECK(decode(dts_fixture::core(192, false, 127)).channels[0][1][0] == -6278746);
+}
+
+void pairs(bool surround) {
+    auto bytes = dts_fixture::core(192, surround, 25);
+    const auto coded = dts::CoreDecoder{}.decode(bytes);
+    if (surround) bytes[12] |= 0x30; // SUMF and SUMS
+    else bytes[8] |= 0x40; // AMODE=3 without SUMF
+    const auto output = dts::CoreDecoder{}.decode(bytes);
+    CHECK(coded && output && coded.channels == (surround ? 6u : 2u));
+    CHECK(coded.channels == output.channels && output.frames == coded.frames);
+    auto expected = coded.pcm;
+    bool clipped{};
+    for (unsigned i = 0; i < expected.size(); i += coded.channels) {
+        for (unsigned j = i; j < i + coded.channels; j += 4) {
+            const auto sum = coded.pcm[j], difference = coded.pcm[j + 1];
+            expected[j] = std::clamp(sum + difference, -1.0f, 1.0f - 0x1p-23f);
+            expected[j + 1] = std::clamp(sum - difference, -1.0f, 1.0f - 0x1p-23f);
+            clipped |= expected[j] != sum + difference;
+        }
+    }
+    CHECK(output.pcm == expected);
+    if (surround) CHECK(clipped);
+}
+
+// One 512-sample subframe, two groups. C12 encodes allocations 1
+// and 2. SA129 carries scale deltas +46, +1 across the transient, -2
+// for the next band. Each group ends with a separate DSYNC.
+Bytes transient(unsigned block = 312, unsigned transition = 1) {
+    Bits b;
+    b.put(32, 0x7ffe8001); b.put(7, 0x7f); b.put(7, 15); b.put(14, 95);
+    b.put(6, 0); b.put(4, 13); b.put(5, 29);
+    b.put(13, 0x808); // DYNF and ASPF
+    b.put(16, 0xdead); // Legacy HCRC
+    b.put(1, 1); b.put(4, 7); b.put(11, 0);
+    b.put(7, 0); b.put(5, 0); b.put(5, 1);
+    b.put(3, 0); b.put(2, 0); b.put(3, 0); b.put(3, 2);
+    b.put(24, 0x7fffff); // A3 and block code V5
+    b.put(2, 3); // A3 adjustment 23/16
+    b.put(16, 0xface); // AHCRC
+    b.put(2, 1); b.put(3, 0); b.put(2, 0);
+    b.put(2, 0); b.put(3, 7); // C12
+    if (transition == 1) b.put(2, 0b10); // A4
+    else b.put(3, 0b110);
+    b.put(1, 0);
+    b.put(14, 15061); b.put(3, 6); b.put(4, 15); // SA129
+    b.put(8, 127); b.put(16, 0xbeef); // RANGE, SICRC
+    for (unsigned i = 0; i < 2; ++i) {
+        b.put(4, 0b1011); b.put(6, 0); // A3 (+1, -1, six zeros)
+        b.put(10, 553); b.put(10, block); // V5 (+1, -2, 0, +2), then silence
+        b.put(16, 0xffff);
+    }
+    b.data.resize(96);
+    return b.data;
+}
+
+void huffman_and_blocks() {
+    const auto out = decode(transient());
+    CHECK(out.perfect && out.channels.size() == 1 && out.channels[0].size() == 16);
+    const auto& channel = out.channels[0];
+    for (unsigned i : {0u, 8u}) {
+        const auto magnitude = i ? 428280 : 332451;
+        CHECK(channel[i][0] == magnitude && channel[i + 1][0] == -magnitude);
+        constexpr int block[]{112202, -224404, 0, 224404, 0, 0, 0, 0};
+        for (unsigned j = 0; j < 8; ++j) CHECK(channel[i + j][1] == block[j]);
+    }
+    reject(transient(625), "invalid_dts_core_block_code"); // 5^4 is the first unused code.
+    reject(transient(312, 2), "invalid_dts_core_transition"); // TMODE=2 requires a third group.
+}
+
+Bytes joint(unsigned scale = 104, unsigned source = 1) {
+    Bits b;
+    b.put(32, 0x7ffe8001); b.put(7, 0x7e); b.put(7, 7); b.put(14, 95);
+    b.put(6, 2); b.put(4, 13); b.put(5, 29);
+    b.put(10, 0); b.put(2, 1); b.put(2, 0); // LFF=1
+    b.put(4, 7); b.put(11, 0);
+    b.put(4, 0); b.put(3, 1);
+    b.put(5, 2); b.put(5, 0); b.put(5, 3); b.put(5, 1); // 4 and 2 active subbands
+    b.put(3, 0); b.put(3, source); b.put(4, 0);
+    for (unsigned i = 0; i < 2; ++i) b.put(3, 6);
+    for (unsigned i = 0; i < 2; ++i) b.put(3, 5);
+    for (unsigned i = 0; i < 2; ++i) b.put(24, 0xffffff);
+    b.put(5, 0); b.put(6, 0); // One group, no prediction
+    b.put(16, 0x0022); b.put(8, 0);
+    b.put(7, scale); b.put(7, 95);
+    b.put(3, 0); b.put(3, 6); b.put(3, 5); // SA129 joint offsets +1, -1
+    b.put(16, 0x28d8); b.put(8, 90); // LFE (+40, -40)
+    b.put(10, 553); b.put(10, 312);
+    b.put(10, 311); b.put(10, 312);
+    b.put(16, 0xffff);
+    b.data.resize(96);
+    return b.data;
+}
+
+void intensity() {
+    const auto out = decode(joint());
+    const std::vector<std::int32_t> lfe{157082, -157083};
+    CHECK(out.channels.size() == 2 && out.lfe == lfe);
+    CHECK(out.channels[0][0][2] == 660693 && out.channels[0][0][3] == -211349);
+    // D.3 indices 65 and 63 have Q17 gains 138840 and 123740.
+    CHECK(out.channels[1][0][2] == 699849 && out.channels[1][1][2] == -1399698);
+    CHECK(out.channels[1][0][3] == -199526);
+    reject(joint(125), "invalid_dts_core_scale");
+    reject(joint(104, 2), "invalid_dts_core_joint_source");
+}
+
+void vector_codebooks() {
+    auto vq = dts_fixture::core();
+    vq[15] &= 0xfb; // First VQSUB moves from band 2 to band 1.
+    reject(vq, "unsupported_dts_core_high_frequency_vq");
+    auto adpcm = dts_fixture::core();
+    adpcm[25] |= 2; // PMODE at the start of the first subframe.
+    reject(adpcm, "unsupported_dts_core_adpcm");
+}
+} // namespace
+
+int main() {
+    linear();
+    pairs(false);
+    pairs(true);
+    huffman_and_blocks();
+    intensity();
+    vector_codebooks();
+}

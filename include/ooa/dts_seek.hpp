@@ -110,10 +110,12 @@ protected:
         if constexpr (Hd) {
             if (input.struct_size < offsetof(ooa_dts_config, source_byte_offset) + sizeof(input.source_byte_offset) ||
                 input.input_mode != OOA_ACCESS_UNIT || rate_ != 48000 ||
-                (input.presentation != OOA_DTS_HD_MODE1_V1 && input.presentation != OOA_DTS_HD_OBJECTS_V1))
+                (input.presentation != OOA_DTS_HD_MODE1_V1 && input.presentation != OOA_DTS_HD_OBJECTS_V1 &&
+                 input.presentation != OOA_DTS_NATIVE_HD_OBJECTS_V1))
                 throw std::invalid_argument("expected 48 kHz DTS-HD object access units and reader origins");
         }
-        check(ooa_get_api(1, Hd ? 16 : 10, sizeof(api_), &api_));
+        const unsigned minor = Hd ? (input.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 ? 17 : 16) : 10;
+        check(ooa_get_api(1, minor, sizeof(api_), &api_));
         input_.epoch = config.epoch;
         live_.reader = create(input_);
         config.required_flags |= OOA_SCENE_CLONEABLE;

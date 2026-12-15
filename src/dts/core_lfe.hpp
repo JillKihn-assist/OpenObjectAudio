@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <span>
+
+namespace ooa::dts {
+
+class CoreLfe {
+public:
+    // Dequantized Q23 samples. LFF 1 produces 128 samples per input, LFF 2 produces 64.
+    void synthesize(std::span<const std::int32_t> input, unsigned lfe_mode,
+                    std::span<std::int32_t> pcm);
+
+private:
+    std::array<std::int32_t, 8> history_{};
+};
+
+} // namespace ooa::dts

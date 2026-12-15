@@ -5,8 +5,11 @@
 #include "../dts/framer.hpp"
 #include <ooa/dts_uhd_scene.hpp>
 #include <bitset>
-#ifdef OOA_HAVE_DTS
+#if defined(OOA_HAVE_DTS) || defined(OOA_HAVE_DTS_CORE)
 #include <ooa/dts_scene.hpp>
+#endif
+#ifdef OOA_HAVE_DTS_CORE
+#include "../dts/core.hpp"
 #endif
 
 struct UhdStream {
@@ -15,27 +18,28 @@ struct UhdStream {
 };
 
 struct ooa_dts_reader {
-#ifdef OOA_HAVE_DTS
-    static ooa::DtsPresentation presentation(const ooa_dts_config& c) {
-        using enum ooa::DtsPresentation;
-        switch (c.presentation) {
-        case OOA_DTS_COMPATIBILITY_BED: return compatibility_bed;
-        case OOA_DTS_HD_MODE1_V1: return hd_mode1_v1;
-        case OOA_DTS_HD_OBJECTS_V1:
-            return c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES ? hd_expanded_sources : hd_objects_v1;
-        default: return automatic;
-        }
-    }
-#endif
-
     ooa_dts_reader(const ooa_dts_config& c, std::bitset<256> selected)
-        : packets(c.input_mode == OOA_ACCESS_UNIT),
-#ifdef OOA_HAVE_DTS
-          decoder(presentation(c)),
-#endif
-          epoch(c.epoch), origin(c.source_byte_offset), sample(c.start_sample) {
-        if (c.presentation == OOA_DTS_UHD_OBJECTS)
+        : packets(c.input_mode == OOA_ACCESS_UNIT), epoch(c.epoch), origin(c.source_byte_offset), sample(c.start_sample) {
+        switch (c.presentation) {
+        case OOA_DTS_UHD_OBJECTS:
             uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected)});
+            break;
+#ifdef OOA_HAVE_DTS
+        case OOA_DTS_AUTO: dca.emplace(ooa::DtsPresentation::automatic); break;
+        case OOA_DTS_COMPATIBILITY_BED: dca.emplace(ooa::DtsPresentation::compatibility_bed); break;
+        case OOA_DTS_HD_MODE1_V1: dca.emplace(ooa::DtsPresentation::hd_mode1_v1); break;
+        case OOA_DTS_HD_OBJECTS_V1:
+            dca.emplace(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES ? ooa::DtsPresentation::hd_expanded_sources
+                                                                        : ooa::DtsPresentation::hd_objects_v1);
+            break;
+#endif
+#ifdef OOA_HAVE_DTS_CORE
+        case OOA_DTS_NATIVE_CORE_V1: native.emplace(ooa::dts::CoreDecoder::Output::core); break;
+        case OOA_DTS_NATIVE_XLL_CORE_V1: native.emplace(ooa::dts::CoreDecoder::Output::xll); break;
+        case OOA_DTS_NATIVE_HD_OBJECTS_V1: native.emplace(ooa::dts::CoreDecoder::Output::objects); break;
+        case OOA_DTS_NATIVE_FIXED_HEIGHTS_V1: native.emplace(ooa::dts::CoreDecoder::Output::fixed_heights); break;
+#endif
+        }
     }
 
     ooa_dts_reader(const ooa_dts_reader& source, uint64_t new_epoch)
@@ -49,7 +53,23 @@ struct ooa_dts_reader {
     ooa::dts::Framer framer;
     std::optional<UhdStream> uhd;
 #ifdef OOA_HAVE_DTS
-    ooa::DtsDecoder decoder;
+    std::optional<ooa::DtsDecoder> dca;
+#endif
+#ifdef OOA_HAVE_DTS_CORE
+    std::optional<ooa::dts::CoreDecoder> native;
+#endif
+#if defined(OOA_HAVE_DTS) || defined(OOA_HAVE_DTS_CORE)
+    ooa::DtsPcmResult decode(std::span<const uint8_t> packet, [[maybe_unused]] bool preroll = false) {
+#ifdef OOA_HAVE_DTS
+#ifdef OOA_HAVE_DTS_CORE
+        if (native) return native->decode(packet);
+#endif
+        return preroll ? dca->preroll(packet) : dca->decode(packet);
+#else
+        return native->decode(packet);
+#endif
+    }
+
     uint32_t rate{};
     std::vector<ooa::SpeakerRole> roles;
 #endif
@@ -93,7 +113,7 @@ ooa_status framing_error(ooa_dts_reader& r, std::string_view error, uint64_t off
     return fail(r, code, OOA_STAGE_FRAMING, error.data(), offset);
 }
 
-#ifdef OOA_HAVE_DTS
+#if defined(OOA_HAVE_DTS) || defined(OOA_HAVE_DTS_CORE)
 ooa_status channel_error(ooa_dts_reader& r, const ooa::DtsPcmResult& pcm) {
     using enum ooa::DtsDecodeFailure;
     const auto offset = r.bytes + pcm.error_offset;
@@ -159,8 +179,8 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
         for (const auto& group : scene.metadata.groups) record(group.id, group.active);
         return deliver(r, std::move(scene.frame), metadata, OOA_COMPLETE_SCENE, out);
     }
-#ifdef OOA_HAVE_DTS
-    auto pcm = r.decoder.decode(packet);
+#if defined(OOA_HAVE_DTS) || defined(OOA_HAVE_DTS_CORE)
+    auto pcm = r.decode(packet);
     if (!pcm) return channel_error(r, pcm);
     // One epoch uses one sample clock and one speaker assignment.
     if (r.au && (r.rate != pcm.sample_rate || r.roles != pcm.speakers))
@@ -238,10 +258,13 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
     if (c.required_flags && c.required_flags != OOA_DTS_SELECT_OBJECTS &&
         !(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES && c.presentation == OOA_DTS_HD_OBJECTS_V1))
         return OOA_UNSUPPORTED;
-    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_HD_OBJECTS_V1)
+    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_FIXED_HEIGHTS_V1)
         return OOA_INVALID_ARGUMENT;
 #ifndef OOA_HAVE_DTS
-    if (c.presentation != OOA_DTS_UHD_OBJECTS) return OOA_UNSUPPORTED;
+    if (c.presentation < OOA_DTS_NATIVE_CORE_V1 && c.presentation != OOA_DTS_UHD_OBJECTS) return OOA_UNSUPPORTED;
+#endif
+#ifndef OOA_HAVE_DTS_CORE
+    if (c.presentation >= OOA_DTS_NATIVE_CORE_V1) return OOA_UNSUPPORTED;
 #endif
     std::bitset<256> selected;
     if (c.required_flags == OOA_DTS_SELECT_OBJECTS) {
@@ -268,12 +291,12 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 void OOA_CALL dts_destroy(ooa_dts_reader* reader) noexcept { delete reader; }
 
 ooa_status OOA_CALL dts_preroll(ooa_dts_reader* reader, const uint8_t* bytes, uint32_t count) noexcept {
-#ifdef OOA_HAVE_DTS
+#if defined(OOA_HAVE_DTS) || defined(OOA_HAVE_DTS_CORE)
     if (!reader || !bytes || !count) return OOA_INVALID_ARGUMENT;
     if (reader->uhd) return OOA_UNSUPPORTED;
     if (reader->phase != Phase::initial || reader->diagnostic.status != OOA_OK) return OOA_INVALID_STATE;
     const auto status = guarded([&]() -> ooa_status {
-        const auto pcm = reader->decoder.preroll({bytes, count});
+        const auto pcm = reader->decode({bytes, count}, true);
         return pcm ? OOA_OK : channel_error(*reader, pcm);
     });
     if (status < 0 && reader->diagnostic.status == OOA_OK)
@@ -310,7 +333,10 @@ ooa_status OOA_CALL dts_reset(ooa_dts_reader* reader, uint64_t epoch, int64_t sa
 #ifdef OOA_HAVE_DTS_UHD
     if (!reader) return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_DTS
-    reader->decoder.reset();
+    if (reader->dca) reader->dca->reset();
+#endif
+#ifdef OOA_HAVE_DTS_CORE
+    if (reader->native) reader->native->reset();
 #endif
     if (reader->uhd) {
         reader->uhd->directory.reset();

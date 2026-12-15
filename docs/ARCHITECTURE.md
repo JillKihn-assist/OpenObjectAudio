@@ -43,8 +43,12 @@ flowchart TD
     P --> T[DTS-HD 固定高度与逐点折叠]
     U --> V[原生 XLL 波形解码]
     T --> V
-    F --> XLLBed[ooa_streams 原生 XLL 兼容床]
-    XLLBed --> V
+    P --> CoreSynth[原生 Core 子带解码与合成]
+    CoreSynth -->|Core 声道| S
+    CoreSynth -->|定点参考| XLLBed[原生 XLL 兼容床]
+    V --> XLLBed
+    XLLBed --> W
+    XLLBed --> S
     T --> W[DTS-HD 逆折叠]
     V --> W
     B -->|5.1 或 7.1 兼容床| W
@@ -76,7 +80,7 @@ flowchart TD
 | `codecs/eac3` | 基础 E-AC-3 PCM、原始声道顺序、codec 延迟与增益状态 | `core`、选定 codec 后端 | codec 历史和输出队列 |
 | DTS 分帧和原生扩展 | Core、ExSS、XLL、DTS-UHD 分帧，固定高度、单层或双层对象波形、位置与折叠系数 | 核心位读取器和格式字段 | 帧边界、预测历史、声道组 |
 | DTS-UHD 对象解码 | 单呈现目录与元数据、对象与组选择、独立 XLL 源、波形到点对象的绑定 | 位读取器、XLL 预测与残差、场景 | 逻辑音频块、对象状态、采样时钟 |
-| DTS 声道解码 | 解码兼容床，按声道身份和样本时钟还原固定 7.1.4 或 5.1、7.1.4 床与对象 | DTS 分帧与高度、几何、与 E-AC-3 共用的编解码后端 | 解码历史、呈现选择、PCM |
+| DTS 声道解码 | 解码兼容床，按声道身份和样本时钟还原固定 7.1.4 或 5.1、7.1.4 床与对象 | DTS 分帧与高度、几何、原生 Core 或共用 FFmpeg 前缀中的 DCA 解码器 | 解码历史、呈现选择、PCM |
 | IEC 61937 封装 | 完整 AU 到载波周期 | 帧解析器、TrueHD 时钟 | 载波格式和待排空 MAT 周期 |
 | `codecs/joc` | QMF、重构参数和对象信号合成 | `core`、基础 PCM 与定界后的 JOC 数据 | 滤波、插值和重构历史 |
 | `adapters/joc_scene` | OAMD 到场景的身份绑定、时序、presentation 与语义记录 | `scene`、原生元数据 | 活跃对象、更新状态、绑定证据 |
@@ -90,7 +94,7 @@ flowchart TD
 
 `OOA_FFMPEG_PREFIX` 选择唯一的产品 FFmpeg 版本和构建。E-AC-3、DTS、IAMF 的 AAC 以及文件解封装按需链接相同的归档。IAMF 的 Opus/AAC 对照测试使用单独的测试配置。OOA 负责固定高度与 [HD 对象](formats/dts.md#dts-hd-objects-v1)的原生扩展解码和逆折叠。声道解码器对照 XLL 显式位置与 ExSS 布局，按波形身份扣除折叠分量。读取器按波形索引管理目标增益历史。D0 一个声明可绑定多个前方分量，D4 可逐点混用显式系数和位置估算。宿主通过 `hd_declarations`、`hd_fold` 和 `hd_position_mask` 读取对应关系。原始 DTS 帧和 XLL 声道组可独立验证。DTS-UHD 点对象分支由 OOA 读取目录、解码 XLL 和匹配逻辑信号，独立于 FFmpeg。两个分支在 `SceneFrame` 层汇合，宿主沿用原有帧引用和渲染接口。
 
-[原生 XLL 主床](../src/dts/xll_bed.cpp)和 DCA 适配器共用 ExSS 资产选择、静态字段继承与时长校验。工具显式选择 `dts-xll` 时，经公共 XLL 波形解码器恢复每个声道组，再按扬声器身份交织。通用兼容床及对象读取器继续通过 DCA 处理依赖 Core 的音频。文件解封装留在工具层。
+[原生 XLL 主床](../src/dts/xll_bed.cpp)和 DCA 适配器共用 ExSS 资产选择、静态字段继承与时长校验。工具显式选择 `dts-xll` 时，经公共 XLL 波形解码器恢复每个声道组，再按扬声器身份交织。选择[原生 Core](../src/dts/core.cpp)的读取器按流保存子带合成历史，在整数域为 XLL 提供逐声道参考。通用声道呈现由 DCA 提供兼容床。两者共用[逆折叠](../src/dts/hd_unfold.cpp)和场景绑定，读取器从创建到重置只使用选定的后端。文件解封装留在工具层。
 
 DTS-UHD 读取器持有宿主的 ID 选择。元数据解码器保存码流原有的活动标志和组引用，逐帧先应用选择再展开组。绑定器为每条波形保留一个 PCM 平面，按活动对象与点索引生成独立元素。C 帧通过 `dts_frame_info` 交付本帧可选和生效的 ID。渲染器只消费场景元素与信号。
 

@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "core_lfe.hpp"
+#include "core_synthesis.hpp"
+#include "xll_bed.hpp"
+#include "hd_unfold.hpp"
+
+namespace ooa::dts {
+
+// Serial decoder for one continuous programme. A change in Core channel
+// arrangement or sample clock requires a reset, including during preroll.
+class CoreDecoder {
+public:
+    enum class Output { core, xll, fixed_heights, objects };
+    explicit CoreDecoder(Output output = Output::core) : output_(output) {}
+    [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit);
+    void reset() noexcept;
+
+private:
+    Output output_;
+    std::vector<CoreSynthesis> filters_;
+    CoreLfe lfe_;
+    XllBedDecoder bed_;
+    HdUnfold unfold_;
+    unsigned rate_{}, mode_{}, lff_{};
+    bool failed_{};
+};
+
+} // namespace ooa::dts

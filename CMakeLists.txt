@@ -11,6 +11,7 @@ option(OOA_BUILD_FUZZERS "Link the parser fuzz targets with libFuzzer (Clang)" O
 set(OOA_FFMPEG_PREFIX "" CACHE PATH "Prefix built by tools/build_ffmpeg_backend.py")
 set(OOA_KISSFFT_PREFIX "" CACHE PATH "Prefix built by tools/build_kissfft.py")
 set(OOA_LIBEAR_PREFIX "" CACHE PATH "Prefix built by tools/build_libear.py")
+set(OOA_DTS_CORE_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_dts_tables.py")
 set(OOA_ETSI_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_etsi_tables.py")
 set(OOA_ETSI_ISF_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_etsi_isf_tables.py")
 set(OOA_ETSI_ISF_ARCHIVE "" CACHE FILEPATH "Local TS 103 190-2 archive for independent ISF table tests")
@@ -26,7 +27,7 @@ set(OOA_BW64_PREFIX "" CACHE PATH "Private libbw64 prefix built by third_party/b
 
 include(third_party/OOAReleasePaths.cmake)
 ooa_release_paths(${OOA_FFMPEG_PREFIX} ${OOA_KISSFFT_PREFIX} ${OOA_LIBEAR_PREFIX}
-    ${OOA_ETSI_TABLES_DIR} ${OOA_ETSI_ISF_TABLES_DIR} ${OOA_CLI_BOOST_PREFIX}
+    ${OOA_DTS_CORE_TABLES_DIR} ${OOA_ETSI_TABLES_DIR} ${OOA_ETSI_ISF_TABLES_DIR} ${OOA_CLI_BOOST_PREFIX}
     ${OOA_OAR_PREFIX} ${OOA_IAMF_PREFIX} ${OOA_ADM_PREFIX} ${OOA_BW64_PREFIX})
 if(APPLE)
     # Mach-O debug maps record the linker's absolute object and archive paths.

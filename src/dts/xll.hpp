@@ -56,6 +56,7 @@ struct Split {
 struct ChannelSet {
     unsigned channels{}, bits{}, storage_bits{}, allocation_bits{}, max_order{};
     unsigned speaker_mask{}; // Direct speaker feeds in the main XLL stream.
+    unsigned residual_mask{}; // Original set order. Each set bit needs the corresponding Core signal.
     bool primary{};
     unsigned lsb_bytes{}; // Per segment, excluding any CRC.
     std::array<Split, 16> split{}; // Original channel order after pairwise reconstruction.

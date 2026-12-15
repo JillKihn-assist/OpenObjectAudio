@@ -64,7 +64,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/ooa-toolchain.txt" "${selected}")
 """
 CMAKE_PROGRAMS = ("CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER", "CMAKE_LINKER", "CMAKE_AR")
 PREFIX_VARIABLES = ("OOA_FFMPEG_PREFIX", "OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ETSI_TABLES_DIR",
-                    "OOA_ETSI_ISF_TABLES_DIR", "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX",
+                    "OOA_DTS_CORE_TABLES_DIR", "OOA_ETSI_ISF_TABLES_DIR", "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX",
                     "OOA_OAR_PREFIX", "OOA_IAMF_PREFIX", "OOA_OPUS_REFERENCE_PREFIX")
 
 
@@ -604,8 +604,24 @@ def run(command: list[str], log, **kwargs) -> None:
         raise BuildError(f"command failed with exit {call.returncode}: {' '.join(map(str, command))}")
 
 
+def recipes(with_dts_core):
+    pins, parts = material_pins(), components()
+    if with_dts_core:
+        source = "third_party/etsi/dts-pinned.json"
+        dts = load_json(source)
+        pins["etsi-dts"] = material_row("etsi-dts", {
+            "project": dts["standard"], "archive_url": dts["source_url"],
+            "archive_sha256": dts["pdf_sha256"], "license": dts["notice"]})
+        parts.append(Component("etsi-dts-tables", ["etsi-dts"],
+                               [source, "tools/extract_dts_tables.py", "tools/extract_etsi_tables.py",
+                                "tools/dts_huffman.py"],
+                               [["{python}", "-B", "tools/extract_dts_tables.py", "{etsi-dts}", "{prefix}"]],
+                               variant_sensitive=False, cmake="OOA_DTS_CORE_TABLES_DIR"))
+    return pins, parts
+
+
 def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
-    pins = material_pins()
+    pins, every = recipes(args.with_dts_core)
     report: dict = {"tool": "build_sdk", "schema": SCHEMA, "config": args.config, "variant": args.variant,
                     "source": str(ROOT), "revision": source_revision(),
                     "paths": {"cache": str(cache_root), "build": str(build_dir), "install": str(final),
@@ -619,8 +635,9 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     name = f"{args.config}-{args.variant}"
     install_root = final.parent
     build_type = "Debug" if args.variant == "sanitize" else "Release"
-    every = components()
     passed = CONFIG_COMPONENTS[args.config]
+    if args.with_dts_core and passed is not None:
+        passed = (*passed, "etsi-dts-tables")
     if passed is None:
         selected = every
     else:
@@ -734,6 +751,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         features = f"-DOOA_EXPECTED_FEATURES={';'.join(CONFIG_FEATURES[args.config])}"
         consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}", features,
                 f"-DOOA_DTS_TEST_FIXTURE={dts_fixture or ''}",
+                f"-DOOA_EXPECT_DTS_NATIVE={'ON' if args.with_dts_core else 'OFF'}",
                 f"-DOOA_ADM_FIXTURE_DIR={fixtures if adm_c_writer else ''}")
         # The C hosts shipped with ABI 1.4, with the inputs they were written for.
         consume("tests/abi/1.4/clients", scratch[6], "OpenObjectAudio", features)
@@ -788,11 +806,11 @@ def write_report(build_dir: Path, report: dict, log) -> None:
 
 
 def materials(args) -> int:
-    pins = material_pins()
+    pins, every = recipes(args.with_dts_core)
     present = scan_materials([d.resolve() for d in args.check], pins) if args.check else {}
     rows = []
     for pin in pins.values():
-        users = [c.name for c in components() if pin["name"] in c.materials]
+        users = [c.name for c in every if pin["name"] in c.materials]
         row = {**pin, "needed_by": users}
         if args.check:
             row["present"] = str(present[pin["name"]]) if pin["name"] in present else None
@@ -867,9 +885,12 @@ def main(argv: list[str] | None = None) -> int:
                      help="core: native TrueHD decoding and DTS-UHD XLL objects; "
                           "read: core plus E-AC-3/JOC and DTS channel decoding and ADM reading; "
                           "adm-read: core plus ADM reading; full: every backend")
+    for command in (listing, sdk):
+        command.add_argument("--with-dts-core", action="store_true",
+                             help="include native DTS Core tables from a local ETSI TS 102 114 V1.6.1 PDF")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],
-                     help="directory of local archives (repeatable); required for every --config but core")
+                     help="directory of local materials (repeatable); optional only for core without --with-dts-core")
     sdk.add_argument("--cache", type=Path, required=True, help="reusable dependency prefixes")
     sdk.add_argument("--build", type=Path, required=True, help="OOA build trees, one per configuration")
     sdk.add_argument("--install", type=Path, required=True, help="installed SDKs, one per configuration")
@@ -895,7 +916,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    if args.config != "core" and not args.materials:
+    if (args.config != "core" or args.with_dts_core) and not args.materials:
         parser.error(f"--config {args.config} needs --materials")
     if args.config != "core" and args.variant == "sanitize" and os.name == "nt":
         # The sanitizer flags of the dependency recipes are GCC/Clang options.

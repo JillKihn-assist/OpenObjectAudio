@@ -9,7 +9,7 @@ endfunction()
 ooa_stream_module(dts src/dts/probe.cpp src/dts/hd.cpp src/dts/access_unit.cpp
     src/dts/framer.cpp src/dts/uhd_directory.cpp src/dts/uhd.cpp
     src/dts/uhd_config.cpp src/dts/uhd_mp4.cpp src/dts/xll.cpp src/dts/xll_bed.cpp src/dts/height.cpp
-    src/dts/hd_objects.cpp src/dts/hd_fold.cpp)
+    src/dts/hd_objects.cpp src/dts/hd_fold.cpp src/dts/hd_unfold.cpp src/dts/scene.cpp)
 ooa_stream_module(dts_uhd_scene src/dts/uhd_objects.cpp
     src/dts/uhd_xll.cpp src/dts/uhd_scene.cpp)
 target_link_libraries(ooa_dts_uhd_scene PUBLIC ooa_dts)
@@ -29,12 +29,41 @@ if(TARGET ooa_container_io)
     target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_CODED_TRACK)
 endif()
 
+# Local ETSI TS 102 114 V1.6.1 data, kept separate from the DCA backend.
+if(OOA_DTS_CORE_TABLES_DIR)
+    set(ooa_dts_pin_file "${PROJECT_SOURCE_DIR}/third_party/etsi/dts-pinned.json")
+    set(ooa_dts_table_header "${OOA_DTS_CORE_TABLES_DIR}/ooa_dts_tables.hpp")
+    set(ooa_dts_table_receipt "${OOA_DTS_CORE_TABLES_DIR}/provenance.json")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${ooa_dts_pin_file}" "${ooa_dts_table_header}" "${ooa_dts_table_receipt}")
+    file(READ "${ooa_dts_pin_file}" ooa_dts_pin)
+    string(JSON ooa_dts_expected_pdf GET "${ooa_dts_pin}" pdf_sha256)
+    string(JSON ooa_dts_expected_header GET "${ooa_dts_pin}" header_sha256)
+    file(READ "${ooa_dts_table_receipt}" ooa_dts_provenance)
+    string(JSON ooa_dts_pdf_hash GET "${ooa_dts_provenance}" pdf_sha256)
+    string(JSON ooa_dts_recorded GET "${ooa_dts_provenance}" output_sha256 ooa_dts_tables.hpp)
+    file(SHA256 "${ooa_dts_table_header}" ooa_dts_header_hash)
+    if(NOT ooa_dts_pdf_hash STREQUAL ooa_dts_expected_pdf
+       OR NOT ooa_dts_header_hash STREQUAL ooa_dts_expected_header
+       OR NOT ooa_dts_recorded STREQUAL ooa_dts_header_hash)
+        message(FATAL_ERROR "Regenerate DTS Core tables from ETSI TS 102 114 with tools/extract_dts_tables.py")
+    endif()
+    ooa_stream_module(dts_core src/dts/core.cpp src/dts/core_lfe.cpp src/dts/core_subbands.cpp
+        src/dts/core_synthesis.cpp)
+    target_include_directories(ooa_dts_core PRIVATE "${OOA_DTS_CORE_TABLES_DIR}")
+    target_link_libraries(ooa_dts_core PRIVATE ooa_dts)
+    target_link_libraries(ooa_streams PRIVATE ooa_dts_core)
+    target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_DTS_CORE)
+    install(FILES "${ooa_dts_table_receipt}" DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/dts-core"
+        COMPONENT stream-tools EXCLUDE_FROM_ALL)
+endif()
+
 # Reuse the exact backend already selected for E-AC-3 and IAMF/AAC.
 # Prefixes predating DCA still support inspection and transport.
 if(TARGET ooa_ffmpeg_dependencies)
     string(JSON ooa_codecs GET "${ooa_backend_manifest}" configure)
     if(ooa_codecs MATCHES "\"--enable-decoder=dca\"")
-        ooa_stream_module(dts_decoder src/dts/decoder.cpp src/dts/scene.cpp)
+        ooa_stream_module(dts_decoder src/dts/decoder.cpp)
         target_link_libraries(ooa_dts_decoder PRIVATE ooa_dts ooa_ffmpeg_dependencies)
     endif()
 endif()
@@ -116,6 +145,15 @@ if(BUILD_TESTING)
             target_link_libraries(ooa_${suite}_tests PRIVATE ooa_renderer)
             target_compile_definitions(ooa_${suite}_tests PRIVATE OOA_TEST_EAR_RENDERER)
         endforeach()
+    endif()
+    if(TARGET ooa_dts_core)
+        foreach(suite IN ITEMS dts_core dts_core_lfe dts_core_subbands dts_xll_residual)
+            ooa_stream_test(${suite} ooa_dts_core)
+        endforeach()
+        target_include_directories(ooa_dts_core_lfe_tests PRIVATE "${OOA_DTS_CORE_TABLES_DIR}")
+        add_test(NAME ooa.dts_core_cli COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/streams_cli.py" $<TARGET_FILE:ooa_streams>
+            $<TARGET_FILE:ooa_dts_host_fixture> NativeCore)
     endif()
     ooa_stream_test(ac4_probe ooa_ac4)
     ooa_stream_test(mhas_probe ooa_mhas)

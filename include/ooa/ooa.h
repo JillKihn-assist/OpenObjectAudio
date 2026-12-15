@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 16u
+#define OOA_ABI_MINOR 17u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -690,7 +690,10 @@ enum {
     /* ABI 1.15. Query OOA_CAP_DTS_DECODE with this flag alone. Set it
        in ooa_dts_config for OOA_DTS_HD_OBJECTS_V1 to enable expanded
        sources. Keep object_count zero. */
-    OOA_DTS_HD_EXPANDED_SOURCES = 32u
+    OOA_DTS_HD_EXPANDED_SOURCES = 32u,
+    /* ABI 1.17. Query OOA_CAP_DTS_DECODE with this flag alone for
+       the native Core presentations, independently of FFmpeg DCA. */
+    OOA_DTS_NATIVE_CORE = 64u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1254,14 +1257,21 @@ enum {
        D1 points. Use the same point IDs and read hd_fold on each AU.
        ABI 1.15 adds D0 front components and D4 points only when the
        reader sets OOA_DTS_HD_EXPANDED_SOURCES. */
-    OOA_DTS_HD_OBJECTS_V1 = 4
+    OOA_DTS_HD_OBJECTS_V1 = 4,
+    /* ABI 1.17. Each AU must carry a supported Core. Keep required_flags
+       and object_count zero. The HD object presentation includes expanded
+       sources and uses the same point IDs as HD_OBJECTS_V1. */
+    OOA_DTS_NATIVE_CORE_V1 = 5,       /* Core channels. */
+    OOA_DTS_NATIVE_XLL_CORE_V1 = 6,   /* XLL bed with Core residual support. */
+    OOA_DTS_NATIVE_HD_OBJECTS_V1 = 7, /* XLL bed and separate HD objects. */
+    OOA_DTS_NATIVE_FIXED_HEIGHTS_V1 = 8 /* Fixed 7.1.4 only, no compatibility fallback. */
 };
 /* ABI 1.14. How HD point contributions were removed from the bed. */
 enum {
     OOA_DTS_FOLD_NONE = 0,     /* Channel or UHD presentation. */
     OOA_DTS_FOLD_EXPLICIT = 1, /* Fold rows carried in the AU. */
     OOA_DTS_FOLD_POSITION = 2, /* Approximate VBAP gains from point positions. */
-    /* ABI 1.15, with OOA_DTS_HD_EXPANDED_SOURCES. */
+    /* ABI 1.15. Expanded HD sources, also included in native HD objects. */
     OOA_DTS_FOLD_COMPONENTS = 3, /* One declaration with separate C, L, R planes. */
     OOA_DTS_FOLD_MIXED = 4       /* Explicit rows and approximate position gains. */
 };
@@ -1306,10 +1316,10 @@ typedef struct {
     uint32_t profile, compatibility_fallback, standard_heights, access_unit_bytes;
     /* ABI 1.11. UHD object and group IDs including inherited definitions.
        ID n is bit (n % 32) of word (n / 32). active_ids reports effective
-       activity after selection and group masks. Both HD object presentations
+       activity after selection and group masks. All HD object presentations
        mark the delivered point indices in both sets, including each
-       component of an expanded source. AUTO and COMPATIBILITY_BED
-       leave both sets empty. */
+       component of an expanded source. Channel presentations leave
+       both sets empty. */
     uint32_t available_ids[8], active_ids[8];
     /* ABI 1.14. OOA_DTS_FOLD_* for this AU, independent of standard_heights. */
     uint32_t hd_fold;
@@ -1520,7 +1530,7 @@ typedef struct {
        speakers and stationary scene binaural with OOA_SCENE_CLONEABLE. */
     ooa_status(OOA_CALL* dts_clone)(const ooa_dts_reader*, uint64_t new_epoch, ooa_dts_reader**);
     ooa_status(OOA_CALL* renderer_clone)(const ooa_renderer*, uint64_t new_epoch, ooa_renderer**);
-    /* ABI 1.12. With OOA_CAP_DTS_DECODE, submit preceding Core/HD AUs in
+    /* ABI 1.12. With the selected Core/HD capability, submit preceding AUs in
        order after create/reset and before any push/finish. One complete
        AU per call in either input mode. Updates decoder history only.
        No PCM is delivered and the first regular AU keeps the configured

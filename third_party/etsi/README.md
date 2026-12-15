@@ -1,4 +1,6 @@
-# ETSI TS 103 420 电子附件
+# ETSI 标准表
+
+## TS 103 420 电子附件
 
 V1.2.1 的电子附件提供 Annex A.1 的六棵 JOC Huffman 树，以及 §7.4 的 QMF 原型窗口 QWIN（`prot64`）。固定来源、压缩包及包内 C 文件的 SHA-256 见 [pinned.json](pinned.json)。[ETSI 规范](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf)
 
@@ -11,6 +13,16 @@ python3 tools/extract_etsi_tables.py /path/to/ts_103420v010201p0.zip /tmp/ooa-et
 `ooa_etsi_tables.hpp` 保留六棵树的表名和 `prot64` 的原始 C float 字面量。树的正值指向子节点，负值编码符号 `-node-1`。根节点下标为零。`tables.json` 中的窗口值先舍入至 IEEE 754 binary32。`provenance.json` 记录版本、来源及两份输出的 SHA-256。CMake 将参与编译的头文件与生成记录和固定摘要核对，官方表测试通过其绝对路径包含该文件。已有输出可用同一条命令重新生成。提取和构建均可离线执行。
 
 规范及附件保留 ETSI 及其贡献者的权利。项目的 Apache-2.0 许可适用于提取工具及项目自有代码。ETSI Directives 第 53 版 Annex 6 §9.2 涵盖软件版权默认授权、贡献时声明的例外及专利权区分。使用或分发附件数据时应根据具体用途核对相应条款并保留来源。[ETSI Directives](https://portal.etsi.org/directives/53_ETSI_directives_sep_2026.pdf) · [ETSI IPR](https://www.etsi.org/resources/intellectual-property-rights/)
+
+## TS 102 114 的 DTS Core 解码表
+
+[TS 102 114 V1.6.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf) 附录 D.1、D.2.1、D.3、D.5、D.8 给出比例因子、量化步长、联合编码增益、Huffman 码和合成滤波器。构建工具使用 Poppler 的 `pdftotext -layout` 读取本地 PDF。输入及生成头文件的 SHA-256 见 [dts-pinned.json](dts-pinned.json)。
+
+```sh
+python3 -B tools/extract_dts_tables.py /path/to/ts_102114v010601p.pdf /tmp/ooa-dts-tables
+```
+
+生成器逐表校验索引和码树，按 [V1.2.1 第 76 页](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.02.01_60/ts_102114v010201p.pdf#page=76) 补齐 D.65 末四项，按[第 97 页](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.02.01_60/ts_102114v010201p.pdf#page=97) 还原 D.129 中缺失的负号。D.3 的半分贝步进按线性值复算并核对印刷精度。`provenance.json` 记录两处校订、增益公式和输出摘要。PDF 和生成表保留在本机构建目录。标准表的权利声明与仓库自有代码的许可分别记录。
 
 ## TS 103 190-2 的 ISF 系数
 

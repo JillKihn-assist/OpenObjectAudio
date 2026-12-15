@@ -19,7 +19,7 @@ def swap(data):
     return bytes(out)
 
 
-class DtsPreroll(unittest.TestCase):
+class DtsFiles(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -40,6 +40,34 @@ class DtsPreroll(unittest.TestCase):
         self.dst.unlink()
         return json.loads(result.stdout), pcm
 
+
+class NativeCore(DtsFiles):
+    def test_history_and_backend_selection(self):
+        for codec, name, profile, channels in (('dts-core', 'core-varying', 'native_core', 2),
+                                               ('dts-xll-core', 'residual', 'native_xll_core', 8),
+                                               ('dts-fixed-heights', 'fixed', 'native_fixed_heights', 12)):
+            with self.subTest(codec=codec):
+                data = (self.work / f'{name}.dts').read_bytes()
+                self.src.write_bytes(data * 3 if name == 'residual' else data)
+                report, pcm = self.decode(codec=codec)
+                self.assertEqual((report['backend_profile'], report['channels'], report['fallback_units']),
+                                 (profile, channels, 0))
+                self.assertEqual(len(pcm), 3 * 512 * channels * 4)
+                self.assertEqual(report['height_units'], 3 if channels == 12 else 0)
+                info, suffix = self.decode('--preroll', '1', codec=codec)
+                self.assertEqual((info['preroll_units'], info['frames']), (1, 1024))
+                self.assertEqual(suffix, pcm[512 * channels * 4:])
+                self.decode('--preroll', '3', codec=codec, code=1)
+                self.src.write_bytes(self.src.read_bytes()[:-1])
+                self.decode(codec=codec, code=1)
+        self.src.write_bytes((self.work / 'core.dts').read_bytes())
+        self.decode(codec='dts-xll-core', code=1)
+        self.src.write_bytes((self.work / 'bed-only.dts').read_bytes())
+        self.assertEqual(self.decode(codec='dts-xll-core')[0]['channels'], 8)
+        self.decode(codec='dts-fixed-heights', code=1)
+
+
+class DtsPreroll(DtsFiles):
     def test_core_history_and_output_range(self):
         self.src.write_bytes((self.work / 'core-varying.dts').read_bytes())
         report, pcm = self.decode()

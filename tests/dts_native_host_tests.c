@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: Apache-2.0
+// ABI 1.17: exercise the native DTS presentations through the installed C table.
+#include <ooa/ooa.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
+#define INIT(type) {.struct_size = sizeof(type)}
+
+_Static_assert(OOA_ABI_MINOR >= 17 && OOA_DTS_NATIVE_CORE == 64u && OOA_DTS_NATIVE_CORE_V1 == 5 &&
+               OOA_DTS_NATIVE_XLL_CORE_V1 == 6 && OOA_DTS_NATIVE_HD_OBJECTS_V1 == 7 &&
+               OOA_DTS_NATIVE_FIXED_HEIGHTS_V1 == 8, "ABI 1.17 DTS values");
+
+enum { samples = 512, q23 = 8388608 };
+static const uint64_t epoch = UINT64_C(0x100000013), origin = UINT64_C(0x200000025);
+static ooa_api_v1 api;
+static uint8_t data[192 * 1024];
+static uint32_t size;
+
+static void load(const char* dir, const char* name) {
+    char path[4096];
+    const int length = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    CHECK(length > 0 && (size_t)length < sizeof(path));
+    FILE* file = fopen(path, "rb");
+    CHECK(file);
+    size = (uint32_t)fread(data, 1, sizeof(data), file);
+    CHECK(size && feof(file) && !ferror(file) && fclose(file) == 0);
+}
+
+static uint32_t capability(uint32_t feature, uint32_t flags, ooa_status expected) {
+    const ooa_capability_query query = {.struct_size = sizeof(query), .feature = feature, .required_flags = flags};
+    ooa_capability_info info = INIT(ooa_capability_info);
+    CHECK(api.query_capability(&query, &info) == expected);
+    return info.supported;
+}
+
+static void reject_config(uint32_t presentation, uint32_t flags, uint32_t count, ooa_status expected) {
+    const ooa_dts_config cfg = {.struct_size = sizeof(cfg), .presentation = presentation,
+                                .required_flags = flags, .object_count = count};
+    ooa_dts_reader* reader = (void*)&api;
+    CHECK(api.dts_create(&cfg, &reader) == expected && !reader);
+}
+
+static ooa_dts_reader* create(uint32_t presentation, uint32_t mode) {
+    const ooa_dts_config cfg = {.struct_size = sizeof(cfg), .input_mode = mode, .presentation = presentation,
+                                .required_flags = presentation == OOA_DTS_HD_OBJECTS_V1 ? OOA_DTS_HD_EXPANDED_SOURCES : 0,
+                                .epoch = epoch, .start_sample = -samples, .source_byte_offset = origin};
+    ooa_dts_reader* reader = NULL;
+    CHECK(api.dts_create(&cfg, &reader) == OOA_OK && reader);
+    return reader;
+}
+
+static ooa_frame* packet(ooa_dts_reader* reader, uint32_t offset, uint32_t bytes) {
+    ooa_frame* frame = NULL;
+    uint32_t used;
+    CHECK(api.dts_push(reader, data + offset, bytes, &used, &frame) == OOA_OK && used == bytes && frame);
+    return frame;
+}
+
+static ooa_frame* next(ooa_dts_reader* stream, uint32_t* offset, uint32_t chunk) {
+    ooa_frame* frame = NULL;
+    while (*offset < size) {
+        const uint32_t n = size - *offset < chunk ? size - *offset : chunk;
+        uint32_t used;
+        const ooa_status status = api.dts_push(stream, data + *offset, n, &used, &frame);
+        CHECK(used && used <= n);
+        *offset += used;
+        if (status == OOA_OK && frame) return frame;
+        CHECK(status == OOA_NEED_INPUT && !frame && used == n);
+    }
+    CHECK(api.dts_finish(stream, &frame) == OOA_OK && frame);
+    return frame;
+}
+
+static ooa_signal_view signal_at(const ooa_frame* frame, unsigned ch) {
+    ooa_signal_view signal = INIT(ooa_signal_view);
+    CHECK(api.frame_signal(frame, ch, &signal) == OOA_OK && signal.samples);
+    CHECK(signal.sample_count == samples && signal.sample_stride == 1);
+    return signal;
+}
+
+static ooa_dts_info verify(const ooa_frame* frame, uint32_t index, uint32_t offset, uint32_t profile,
+                           unsigned channels, unsigned points) {
+    const uint32_t surround[] = {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
+                                 OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT};
+    const uint32_t wide[] = {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE, OOA_SIDE_LEFT, OOA_SIDE_RIGHT,
+                             OOA_REAR_LEFT, OOA_REAR_RIGHT, OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT,
+                             OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT};
+    const uint32_t* roles = channels == 6 ? surround : wide;
+    ooa_frame_info info = INIT(ooa_frame_info);
+    CHECK(api.frame_info(frame, &info) == OOA_OK && info.sample_rate == 48000 && info.sample_count == samples);
+    CHECK(info.epoch == epoch && info.start_sample == ((int64_t)index - 1) * samples);
+    CHECK(info.source_known && info.source_byte_offset == origin + offset && info.access_unit == index && info.sequence == index);
+    CHECK(info.base_decoded && info.scene_bound && info.profile == OOA_SCENE_PROFILE);
+    CHECK(info.intent == (points ? OOA_COMPLETE_SCENE : OOA_BASE_AUDIO));
+    CHECK(info.signal_count == channels + points && info.element_count == 1 + points && info.update_count == points);
+    ooa_dts_info details = INIT(ooa_dts_info);
+    CHECK(api.dts_frame_info(frame, &details) == OOA_OK && details.written_size >= sizeof(details));
+    CHECK(details.access_unit_bytes && details.access_unit_bytes <= size - offset && !details.compatibility_fallback);
+    CHECK(details.profile == profile);
+    CHECK(details.standard_heights == (channels == 12));
+    if (!points) CHECK(details.hd_fold == OOA_DTS_FOLD_NONE && !details.hd_declarations &&
+                       !details.hd_position_mask && !details.hd_au_flags);
+    for (unsigned i = 0; i < 8; ++i) {
+        const unsigned mask = i ? 0 : (1u << points) - 1;
+        CHECK(details.active_ids[i] == mask && details.available_ids[i] == mask);
+    }
+    ooa_element_view bed = INIT(ooa_element_view);
+    CHECK(api.frame_element(frame, 0, &bed) == OOA_OK && bed.kind == OOA_DIRECT_SPEAKERS && bed.element_id == 1);
+    CHECK(bed.signal_count == channels && bed.signal_ids && bed.speakers.count == channels && bed.speakers.data);
+    CHECK(bed.speakers.stride >= sizeof(ooa_speaker));
+    for (unsigned c = 0; c < channels; ++c) {
+        const ooa_speaker* speaker = (const void*)((const uint8_t*)bed.speakers.data + c * bed.speakers.stride);
+        CHECK(speaker->role == roles[c] && bed.signal_ids[c] == signal_at(frame, c).signal_id);
+    }
+    return details;
+}
+
+static void same_pcm(const ooa_frame* a, const ooa_frame* b, unsigned planes) {
+    for (unsigned i = 0; i < planes; ++i) {
+        const ooa_signal_view x = signal_at(a, i), y = signal_at(b, i);
+        CHECK(x.signal_id == y.signal_id && !memcmp(x.samples, y.samples, samples * sizeof(float)));
+    }
+}
+
+static void fixed_heights(const char* dir, uint32_t dca) {
+    load(dir, "fixed.dts");
+    ooa_dts_reader* reader = create(OOA_DTS_NATIVE_FIXED_HEIGHTS_V1, OOA_ACCESS_UNIT);
+    ooa_frame* first = packet(reader, 0, size / 3);
+    verify(first, 0, 0, OOA_DTS_HD_MA, 12, 0);
+    if (dca) {
+        ooa_dts_reader* legacy = create(OOA_DTS_AUTO, OOA_ACCESS_UNIT);
+        ooa_frame* reference = packet(legacy, 0, size / 3);
+        same_pcm(first, reference, 12);
+        api.frame_release(reference);
+        api.dts_destroy(legacy);
+    }
+    load(dir, "bed-only.dts");
+    ooa_frame* out = NULL;
+    uint32_t used;
+    CHECK(api.dts_push(reader, data, size, &used, &out) == OOA_UNSUPPORTED && !out);
+    CHECK(api.dts_reset(reader, epoch, -samples, origin) == OOA_OK);
+    CHECK(api.dts_push(reader, data, size, &used, &out) == OOA_UNSUPPORTED && !out);
+    api.dts_destroy(reader);
+    // The fixture's height ramps contribute at -3 dB to FL, FR, Lsr and Rsr.
+    const int start[] = {-5677, -5296, 1301, 5204, 6505, 7806, -1012, -631, 11709, 13010, 14311, 15612};
+    for (unsigned i = 0; i < 12; ++i) CHECK(signal_at(first, i).samples[0] * q23 == start[i]);
+    api.frame_release(first);
+}
+
+static void core(const char* dir) {
+    load(dir, "core-varying.dts");
+    // FFmpeg 9.1 -flags +bitexact, signed Q23 at the start, second
+    // subframe and end of each AU. Amplitudes change from 16 to 4 to 9.
+    const unsigned positions[] = {0, 256, 511};
+    const int reference[3][3][2] = {
+        {{-5, -10}, {308272, 616544}, {828941, 1657884}},
+        {{751307, 1502613}, {520107, 1040215}, {207230, 414459}},
+        {{187830, 375661}, {284161, 568322}, {466278, 932557}},
+    };
+    const uint32_t bytes = size / 3;
+    ooa_dts_reader* stream = create(OOA_DTS_NATIVE_CORE_V1, OOA_BYTE_STREAM);
+    ooa_dts_reader* reader = create(OOA_DTS_NATIVE_CORE_V1, OOA_ACCESS_UNIT);
+    ooa_frame* held[3];
+    uint32_t offset = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        held[i] = next(stream, &offset, 1);
+        CHECK(verify(held[i], i, i * bytes, OOA_DTS_CORE, 2, 0).access_unit_bytes == bytes);
+        for (unsigned ch = 0; ch < 2; ++ch) {
+            const float* pcm = signal_at(held[i], ch).samples;
+            for (unsigned j = 0; j < 3; ++j) CHECK(pcm[positions[j]] * q23 == reference[i][j][ch]);
+        }
+    }
+    ooa_frame* out = held[0];
+    CHECK(offset == size && api.dts_finish(stream, &out) == OOA_END && !out);
+    api.dts_destroy(stream);
+
+    // Starting directly at the second AU must differ from a warmed bank.
+    out = packet(reader, bytes, bytes);
+    CHECK(signal_at(out, 0).samples[0] != signal_at(held[1], 0).samples[0]);
+    api.frame_release(out);
+    CHECK(api.dts_preroll(reader, data, bytes) == OOA_INVALID_STATE);
+    CHECK(api.dts_reset(reader, epoch + 1, 37, origin + bytes) == OOA_OK);
+    CHECK(api.dts_preroll(reader, data, bytes) == OOA_OK);
+    for (unsigned i = 1; i < 3; ++i) {
+        out = packet(reader, i * bytes, bytes);
+        ooa_frame_info info = INIT(ooa_frame_info);
+        CHECK(api.frame_info(out, &info) == OOA_OK && info.epoch == epoch + 1 && info.access_unit == i - 1);
+        CHECK(info.start_sample == 37 + (i - 1) * samples && info.source_byte_offset == origin + i * bytes);
+        same_pcm(held[i], out, 2);
+        api.frame_release(out);
+    }
+    CHECK(api.dts_reset(reader, epoch, -samples, origin) == OOA_OK);
+    out = packet(reader, 0, bytes);
+    same_pcm(held[0], out, 2);
+    api.frame_release(out);
+    api.dts_destroy(reader);
+    for (unsigned i = 0; i < 3; ++i) api.frame_release(held[i]);
+}
+
+static void objects(const ooa_frame* frame, uint32_t au, unsigned channels, unsigned count) {
+    // dts_mode1.hpp assigns a distinct sequence to each point and, on
+    // 7.1.4, four height planes. The D1 waveforms have 20-bit precision.
+    const unsigned heights = channels == 12 ? 4 : 0;
+    for (unsigned i = 0; i < count + heights; ++i) {
+        const ooa_signal_view plane = signal_at(frame, i < count ? channels + i : 8 + i - count);
+        for (unsigned n = 0; n < samples; ++n) {
+            const int v = (int)((i + 1) * 701 + n + 187 * (au % 2));
+            CHECK(plane.samples[n] * (count == 2 ? 524288 : q23) == ((n >> i) & 1 ? -v : v));
+        }
+        if (i >= count) continue;
+        ooa_element_view point = INIT(ooa_element_view);
+        CHECK(api.frame_element(frame, 1 + i, &point) == OOA_OK && point.kind == OOA_OBJECT);
+        CHECK(point.signal_count == 1 && point.signal_ids && point.signal_ids[0] == plane.signal_id);
+        CHECK(point.element_id == 0x100u + i && plane.signal_id == point.element_id);
+        ooa_update_view update = INIT(ooa_update_view);
+        CHECK(api.frame_update(frame, i, &update) == OOA_OK && update.element_id == point.element_id);
+        CHECK(update.kind == OOA_PHYSICAL_LINEAR && update.activation == OOA_INITIAL && update.absolute_time_known);
+        CHECK(update.begin_sample == ((int64_t)au - 1) * samples && update.end_sample == update.begin_sample);
+        CHECK(update.first.gain == 1 && update.last.gain == 1);
+        if (count == 2 || (count == 5 && (i == 1 || i == 4))) {
+            const ooa_vec3 p = update.first.position;
+            CHECK(i + 1 == count ? p.x > 0 : p.x < 0);
+            CHECK(au % 2 ? p.z == 0 : p.z > .2 && p.z < .21);
+        }
+    }
+}
+
+static void require_extension(ooa_dts_reader* reader, uint32_t bytes, uint32_t stage) {
+    ooa_frame* frame = (void*)&api;
+    uint32_t used;
+    CHECK(api.dts_push(reader, data, bytes, &used, &frame) == OOA_UNSUPPORTED && !frame && used == bytes);
+    ooa_diagnostic diagnostic = INIT(ooa_diagnostic);
+    CHECK(api.dts_diagnostic(reader, &diagnostic) == OOA_OK && diagnostic.status == OOA_UNSUPPORTED);
+    CHECK(diagnostic.stage == stage && diagnostic.epoch == epoch && diagnostic.au_known && !diagnostic.access_unit);
+    CHECK(api.dts_push(reader, data, bytes, &used, &frame) == OOA_INVALID_STATE && !frame && !used);
+    CHECK(api.dts_reset(reader, epoch, -samples, origin) == OOA_OK);
+}
+
+struct hd_case {
+    const char* file;
+    unsigned channels, points, fold, position_mask, units;
+};
+
+static void hd(const char* dir, const struct hd_case* test, int dca) {
+    ooa_dts_reader* stream = create(OOA_DTS_NATIVE_HD_OBJECTS_V1, OOA_BYTE_STREAM);
+    ooa_dts_reader* seek = create(OOA_DTS_NATIVE_HD_OBJECTS_V1, OOA_ACCESS_UNIT);
+    ooa_dts_reader* core_reader = create(OOA_DTS_NATIVE_CORE_V1, OOA_ACCESS_UNIT);
+    ooa_dts_reader* xll = create(OOA_DTS_NATIVE_XLL_CORE_V1, OOA_ACCESS_UNIT);
+    ooa_dts_reader* legacy = dca ? create(OOA_DTS_HD_OBJECTS_V1, OOA_ACCESS_UNIT) : NULL;
+    const unsigned channels = test->channels, points = test->points;
+    const unsigned coded51[] = {1, 2, 0, 5, 3, 4};
+    const unsigned coded71[] = {1, 2, 0, 3, 4, 5, 6, 7};
+    const unsigned* coded = channels == 6 ? coded51 : coded71;
+    const unsigned bed_channels = channels == 6 ? 6 : 8;
+    const int history = test->fold == OOA_DTS_FOLD_MIXED;
+    if (history) {
+        load(dir, "core-varying.dts");
+        require_extension(xll, size / 3, OOA_STAGE_BASE);
+        load(dir, "fixed.dts");
+        require_extension(seek, size / 3, OOA_STAGE_RECONSTRUCTION);
+    }
+    load(dir, test->file);
+    uint32_t offset = 0, received = 0;
+    for (uint32_t au = 0; au < test->units; ++au) {
+        ooa_frame* scene = next(stream, &received, 113);
+        const ooa_dts_info details = verify(scene, au, offset, OOA_DTS_HD_MA, channels, points);
+        const int residual = history && au == 2;
+        const uint32_t flags = (history && au == 1 ? 0u : OOA_DTS_HD_STATIC_FIELDS) |
+                               (residual ? OOA_DTS_HD_CORE_RESIDUAL : 0u);
+        CHECK(details.hd_au_flags == flags && details.hd_position_mask == test->position_mask);
+        CHECK(details.hd_fold == test->fold);
+        CHECK(details.hd_declarations == (points == 3 ? 1u : points));
+        objects(scene, au, channels, points);
+        const uint32_t bytes = details.access_unit_bytes;
+        ooa_frame* base = packet(core_reader, offset, bytes);
+        ooa_frame* bed = packet(xll, offset, bytes);
+        CHECK(verify(base, au, offset, OOA_DTS_CORE, 6, 0).access_unit_bytes == bytes);
+        CHECK(verify(bed, au, offset, OOA_DTS_HD_MA, bed_channels, 0).access_unit_bytes == bytes);
+        // The first bit of the first XLL set selects a centre residual
+        // only in AU 2. Earlier independent sets must advance Core history.
+        const float* centre = signal_at(base, 2).samples;
+        // FFmpeg 9.1 -flags +bitexact on the three 192-byte Core frames.
+        if (residual) CHECK(centre[0] * q23 == 751303);
+        for (unsigned c = 0; c < bed_channels; ++c) {
+            const float* pcm = signal_at(bed, c).samples;
+            const float* unfolded = signal_at(scene, c).samples;
+            for (unsigned n = 0; n < samples; ++n) {
+                const int v = (int)((coded[c] + 1) * 1301 + n);
+                const float contribution = residual && c == 2 ? centre[n] * q23 : 0;
+                CHECK(pcm[n] * q23 == (n % 2 ? -v : v) + contribution);
+                // D0 5.1 AU 1 folds its only point into L at unity.
+                if (channels == 6 && au == 1) {
+                    const int point = (int)(701 + 187 + n);
+                    const int left = c == 0 ? (n % 2 ? -point : point) : 0;
+                    CHECK(unfolded[n] * q23 == (n % 2 ? -v : v) - left);
+                }
+            }
+        }
+        if (history && au < 2) {
+            CHECK(api.dts_preroll(seek, data + offset, bytes) == OOA_OK);
+        } else {
+            ooa_frame* replay = packet(seek, offset, bytes);
+            same_pcm(scene, replay, channels + points);
+            api.frame_release(replay);
+        }
+        if (legacy) {
+            ooa_frame* reference = packet(legacy, offset, bytes);
+            same_pcm(scene, reference, channels + points);
+            api.frame_release(reference);
+        }
+        api.frame_release(scene);
+        api.frame_release(base);
+        api.frame_release(bed);
+        offset += bytes;
+    }
+    ooa_frame* end = NULL;
+    CHECK(offset == size && received == size && api.dts_finish(stream, &end) == OOA_END && !end);
+    api.dts_destroy(stream);
+    api.dts_destroy(seek);
+    api.dts_destroy(core_reader);
+    api.dts_destroy(xll);
+    api.dts_destroy(legacy);
+}
+
+int main(int argc, char** argv) {
+    CHECK((argc == 1 || argc == 2) && ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
+    if (api.abi_minor < 17) {
+        capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_CORE, OOA_UNSUPPORTED);
+        CHECK(argc == 1);
+        return 0;
+    }
+    const uint32_t enabled = argc == 2;
+    CHECK(capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_CORE, OOA_OK) == enabled);
+    capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_CORE | OOA_DTS_HD_EXPANDED_SOURCES, OOA_UNSUPPORTED);
+    capability(OOA_CAP_DTS_FIXED_HEIGHTS, OOA_DTS_NATIVE_CORE, OOA_UNSUPPORTED);
+    capability(OOA_CAP_DTS_UHD_OBJECTS, OOA_DTS_NATIVE_CORE, OOA_UNSUPPORTED);
+    const uint32_t dca = capability(OOA_CAP_DTS_DECODE, 0, OOA_OK);
+    CHECK(capability(OOA_CAP_DTS_FIXED_HEIGHTS, 0, OOA_OK) == dca);
+    CHECK(capability(OOA_CAP_DTS_DECODE, OOA_DTS_HD_EXPANDED_SOURCES, OOA_OK) == dca);
+    if (!dca) reject_config(OOA_DTS_AUTO, 0, 0, OOA_UNSUPPORTED);
+    for (unsigned p = OOA_DTS_NATIVE_CORE_V1; p <= OOA_DTS_NATIVE_FIXED_HEIGHTS_V1; ++p) {
+        reject_config(p, OOA_DTS_NATIVE_CORE, 0, OOA_UNSUPPORTED);
+        reject_config(p, OOA_DTS_HD_EXPANDED_SOURCES, 0, OOA_UNSUPPORTED);
+        reject_config(p, OOA_DTS_SELECT_OBJECTS, 1, OOA_UNSUPPORTED);
+        if (enabled) reject_config(p, 0, 1, OOA_INVALID_ARGUMENT);
+        else reject_config(p, 0, 0, OOA_UNSUPPORTED);
+    }
+    if (!enabled) return 0;
+    core(argv[1]);
+    fixed_heights(argv[1], dca);
+    const struct hd_case cases[] = {
+        {"d3.dts", 12, 4, OOA_DTS_FOLD_EXPLICIT, 0, 2},
+        {"d0-51.dts", 6, 1, OOA_DTS_FOLD_EXPLICIT, 0, 2},
+        {"d1-position.dts", 12, 2, OOA_DTS_FOLD_POSITION, 3, 2},
+        {"d0-lcr.dts", 12, 3, OOA_DTS_FOLD_COMPONENTS, 0, 2},
+        {"d4-history.dts", 12, 5, OOA_DTS_FOLD_MIXED, 0x12, 8},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) hd(argv[1], &cases[i], dca);
+    return 0;
+}

@@ -17,6 +17,19 @@
 
 构建、安装和 CTest 都显式传递配置名（`--config Release|Debug`、`ctest -C`），程序按单配置或多配置生成器的目录布局查找，因此 `CMAKE_GENERATOR` 可以是 Unix Makefiles、Ninja 或 Ninja Multi-Config 等。Windows 上未设置时使用 CMake 默认的 Visual Studio 生成器。
 
+### 原生 DTS Core
+
+`--with-dts-core` 可用于四种配置。准备 [ETSI TS 102 114 V1.6.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf) 的本地 PDF 并将 Poppler 的 `pdftotext` 加入 `PATH`。下例构建仅使用原生编解码器的 SDK，并额外安装码流工具。
+
+```sh
+python3 -B tools/build_sdk.py build --config core --with-dts-core \
+  --materials /path/to/standards --cache build-cache \
+  --build build-sdk --install build-install
+cmake --install build-sdk/core-release --component stream-tools --prefix "$PWD/build-install/core-release"
+```
+
+构建脚本按[固定摘要](../third_party/etsi/dts-pinned.json)选取材料，缓存生成表，并将来源写入安装目录下的 `share/OpenObjectAudio/licenses/manifest.json` 的 `dts-core` 项。直接配置 CMake 时指定 [`OOA_DTS_CORE_TABLES_DIR`](formats/dts.md#原生-core-与-xll-残差)。宿主按 [ABI 1.17](HOST_API.md#dts-的-c-接口) 查询原生 Core 系列，原来的无标志 DTS 解码查询专指 DCA。切换配置后以实际加载的库为准。
+
 ### macOS 完整配置
 
 [macOS 完整 SDK 工作流](../.github/workflows/full-macos.yml)使用 `macos-26` arm64 runner、Apple Clang 与 Unix Makefiles 构建 Release。它从固定来源取得归档并核对 SHA-256，运行 CTest 与迁移后的独立 SDK 消费测试，另记录长流资源观测和重跑时的依赖缓存复用。

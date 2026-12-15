@@ -69,9 +69,31 @@ class DtsHdMp4Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 1 if reject else 0, (args, result.stderr))
         return result.stderr if reject else rows(result.stdout)
 
-    def render(self, path, target, *options):
-        self.invoke("render", path, OBJECTS, "--target", target, "-o", self.wav, "--overwrite", *options)
+    def render(self, path, target, *options, profile=OBJECTS):
+        self.invoke("render", path, profile, "--target", target, "-o", self.wav, "--overwrite", *options)
         return wav_payload(self.wav), rows(self.report.read_text(encoding="utf-8"))
+
+    def test_native_residual_across_fragment_edits(self):
+        if not self.caps["dts_native_hd_seek"] or not self.caps["features"]["scene_render"]:
+            self.skipTest("Native DTS-HD speaker seek unavailable")
+        raw = self.work / "d4-history.dts"
+        # Two AUs per fragment. The first edit straddles the residual at AU 2.
+        windows = [(1000, 1600), (3800, 4096)]
+        # Starts use the track's 96 kHz clock and durations use the movie's 90 kHz clock.
+        track = hd(raw, clock=96000, edits=tuple((a * 2, (b - a) * 15 // 8) for a, b in windows))
+        self.source.write_bytes(movie(pcm_track(), track, fragmented=True, fragment_size=2)[0])
+        cuts = [(880, 16), (20, 610), (0, 9), (20, 610)]
+        self.schedule.write_text("".join(f"{s} {n}\n" for s, n in cuts), encoding="ascii")
+        for target, channels in (("7.1.4", 12), ("binaural", 2)):
+            if channels == 2 and not self.caps["dts_native_hd_binaural_seek"]:
+                continue
+            with self.subTest(target=target):
+                full, _ = self.render(raw, target)
+                edited = b"".join(clip(full, a, b, channels) for a, b in windows)
+                pcm, report = self.render(self.source, target, "--stream", "1", "--ranges", self.schedule,
+                                          "--interval", "512", profile="--dts-native-objects")
+                self.assertEqual(report[0]["codec"], "dts_native_hd_objects_v1")
+                self.assertEqual(pcm, b"".join(clip(edited, s, s+n, channels) for s, n in cuts))
 
     def test_absolute_streams_and_physical_offsets(self):
         tracks = pcm_track(), hd(self.small, channels=6), hd(self.mode1)

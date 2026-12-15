@@ -284,6 +284,39 @@ class DtsCliTests(unittest.TestCase):
                     self.assertLess(max(abs(v - hd_rendered_left(i, 1, 4, 5, 24))
                                         for i, v in enumerate(pcm[0][512:])), 3e-8)
 
+    def test_native_objects_and_residual_ranges(self):
+        # The native decoder is an explicit choice, including in dual-backend builds.
+        option = "--dts-native-objects"
+        mixed = self.work / "d4-mixed.dts"
+        if not self.caps["dts_native_core"]:
+            self.assertFalse(self.invoke("inspect", mixed, option, code=1).stdout)
+            return
+        self.hd_frames(mixed, option, "dts_native_hd_objects_v1", BED_714, 5, "mixed",
+                       position_ids=(1, 4))
+        self.hd_frames(self.work / "d0-51.dts", option, "dts_native_hd_objects_v1", BED_51, 1, "explicit")
+        self.invoke("inspect", mixed, option, "--dts-hd-objects", code=2)
+        path = self.work / "d4-history.dts"
+        report = rows(self.invoke("inspect", path, option).stdout)
+        self.assertEqual([r["au"] for r in report if r.get("hd_core_residual")], [2])
+        self.assertEqual(report[-1]["frames"], 8)
+        segments = [(1536, 777), (4095, 1), (510, 633), (1536, 777)]
+        schedule = self.work / "ranges.txt"
+        schedule.write_text("".join(f"{s} {n}\n" for s, n in segments), encoding="ascii")
+        for layout, enabled in (("7.1.4", self.caps["dts_native_hd_seek"] and
+                                 (self.features["oamd_render"] or self.features["truehd_render"])),
+                                ("binaural", self.caps["dts_native_hd_binaural_seek"])):
+            if not enabled:
+                continue
+            with self.subTest(layout=layout):
+                _, _, pcm = self.render(path, layout, option)
+                if self.caps["dts_hd_expanded_sources"]:
+                    self.assertEqual(self.render(path, layout, "--dts-hd-objects")[2], pcm)
+                records, _, partial = self.render(path, layout, option, "--ranges", schedule, "--interval", "512")
+                self.assertEqual([r["decoder_preroll_frames"] for r in records if r["type"] == "range"],
+                                 [1536, 512, 0, 1536])
+                for plane, full in zip(partial, pcm):
+                    self.assertEqual(plane, [v for s, n in segments for v in full[s:s+n]])
+
     def test_mode1_speakers_and_binaural(self):
         if not self.caps["dts_hd_mode1_v1"]:
             self.skipTest("DTS-HD Mode 1 unavailable")

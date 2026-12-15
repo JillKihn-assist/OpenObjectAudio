@@ -4,6 +4,9 @@
 #include <ooa/dts_decoder.hpp>
 #include "../src/dts/hd_objects.hpp"
 #include "../src/dts/xll_bed.hpp"
+#ifdef OOA_HAVE_DTS_CORE
+#include "../src/dts/core.hpp"
+#endif
 #include <ooa/dts_uhd_probe.hpp>
 #include <ooa/dts_uhd_scene.hpp>
 #include <ooa/eac3_access_unit.hpp>
@@ -41,7 +44,7 @@ using Bytes = std::span<const std::uint8_t>;
 #ifdef OOA_HAVE_CODED_TRACK
 cli::PacketCodec track_codec(std::string_view name) {
     using Params = const AVCodecParameters&;
-    if (name == "dts" || name == "dts-hd" || name == "dts-bed" || name == "dts-xll")
+    if (name == "dts" || name == "dts-hd")
         return {"DTS", [](Params p) { return p.codec_id == AV_CODEC_ID_DTS; }, nullptr, true};
     if (name == "truehd")
         return {"TrueHD", [](Params p) { return p.codec_id == AV_CODEC_ID_TRUEHD; }, nullptr, true};
@@ -462,8 +465,7 @@ const char* role_name(SpeakerRole role) {
 
 template<class Decoder>
 void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std::uint64_t> preroll,
-            std::ostream& summary) {
-    constexpr bool native = std::is_same_v<Decoder, dts::XllBedDecoder>;
+            std::ostream& summary, const char* native = nullptr) {
     DtsPcmProfile profile{};
     std::vector<SpeakerRole> roles;
     unsigned rate{};
@@ -473,8 +475,9 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         const auto au = input.view().first(size);
         const bool warming = warmed < preroll.value_or(0);
         DtsPcmResult block;
-        if constexpr (native) block = decoder.decode(au);
-        else block = warming ? decoder.preroll(au) : decoder.decode(au);
+        if constexpr (std::is_same_v<Decoder, DtsDecoder>)
+            block = warming ? decoder.preroll(au) : decoder.decode(au);
+        else block = decoder.decode(au);
         if (!block) fail(input.offset, block.error);
         if (warming) {
             ++warmed;
@@ -504,7 +507,7 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     if (!units) fail(input.offset, "preroll leaves no audio to decode");
     constexpr const char* names[]{"mixed", "core", "es", "96_24", "hd_hra", "hd_ma",
                                   "hd_ma_x", "hd_ma_x_imax", "express"};
-    const char* backend = native ? "native_xll_bed" : names[static_cast<unsigned>(profile)];
+    const char* backend = native ? native : names[static_cast<unsigned>(profile)];
     summary << R"({"format":"f32le","backend_profile":")" << backend
               << R"(","access_units":)" << units;
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
@@ -534,6 +537,9 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_DCA
     "dts|dts-bed|"
 #endif
+#ifdef OOA_HAVE_DTS_CORE
+    "dts-core|dts-xll-core|dts-fixed-heights|"
+#endif
     "dts-xll INPUT NEW.f32le [--preroll N]\n"
     "Preroll decodes the first N complete access units without writing their PCM.\n"
 #ifdef OOA_HAVE_CODED_TRACK
@@ -557,7 +563,20 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_DCA
     dca = format == "dts" || format == "dts-bed";
 #endif
-    const bool decoding = action == "decode" && (dca || format == "dts-xll");
+#ifdef OOA_HAVE_DTS_CORE
+    using Output = dts::CoreDecoder::Output;
+    struct NativeMode { std::string_view name; Output mode; const char* profile; };
+    constexpr NativeMode native_modes[]{
+        {"dts-core", Output::core, "native_core"},
+        {"dts-xll-core", Output::xll, "native_xll_core"},
+        {"dts-fixed-heights", Output::fixed_heights, "native_fixed_heights"},
+    };
+    const auto native = std::ranges::find(native_modes, format, &NativeMode::name);
+    const bool native_core = native != std::end(native_modes);
+#else
+    constexpr bool native_core = false;
+#endif
+    const bool decoding = action == "decode" && (dca || native_core || format == "dts-xll");
     std::optional<std::uint64_t> preroll;
     const int first_option = inspecting ? 4 : 5;
     const auto is_option = [](std::string_view arg) { return arg == "--preroll" || arg == "--coded-stream"; };
@@ -589,7 +608,7 @@ int main(int argc, char** argv) {
             Input input(argv[3], format, stream);
             inspect(input, format);
         } else {
-            Input input(argv[3], format, stream);
+            Input input(argv[3], decoding ? "dts" : format, stream);
             output = std::fopen(argv[4], "wbx");
             if (!output) throw std::runtime_error("expected a new writable output file");
             std::ostringstream summary;
@@ -600,7 +619,11 @@ int main(int argc, char** argv) {
                 decode(input, output, DtsDecoder{mode}, preroll, summary);
             }
 #endif
-            else decode(input, output, dts::XllBedDecoder{}, preroll, summary);
+#ifdef OOA_HAVE_DTS_CORE
+            else if (native_core)
+                decode(input, output, dts::CoreDecoder{native->mode}, preroll, summary, native->profile);
+#endif
+            else decode(input, output, dts::XllBedDecoder{}, preroll, summary, "native_xll_bed");
             const int error = std::fclose(output);
             output = nullptr;
             if (error) {

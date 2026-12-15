@@ -17,7 +17,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         !(scene && (q.required_flags & ~scene_flags) == 0) &&
         !(q.feature == OOA_CAP_DTS_DECODE &&
           (q.required_flags == OOA_DTS_MODE1_SCENE || q.required_flags == OOA_DTS_HD_OBJECT_SCENE ||
-           q.required_flags == OOA_DTS_HD_EXPANDED_SOURCES)) &&
+           q.required_flags == OOA_DTS_HD_EXPANDED_SOURCES || q.required_flags == OOA_DTS_NATIVE_CORE)) &&
         !(q.feature == OOA_CAP_DTS_UHD_OBJECTS &&
           (q.required_flags & ~(scene_flags | OOA_DTS_SELECT_OBJECTS)) == 0) &&
         !(q.feature == OOA_CAP_TRUEHD_DECODE && q.required_flags == OOA_TRUEHD_NATIVE_RATES) &&
@@ -29,11 +29,21 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     ooa_capability_info result{};
     result.library_version = OOA_VERSION_STRING;
     switch (q.feature) {
+    case OOA_CAP_DTS_DECODE:
+        if (q.required_flags == OOA_DTS_NATIVE_CORE) {
+#ifdef OOA_HAVE_DTS_CORE
+            result.supported = 1;
+#endif
+        } else {
+#ifdef OOA_HAVE_DTS
+            result.supported = 1;
+#endif
+        }
+        break;
 #ifdef OOA_HAVE_DTS_UHD
     case OOA_CAP_DTS_UHD_OBJECTS:
 #endif
 #ifdef OOA_HAVE_DTS
-    case OOA_CAP_DTS_DECODE:
     case OOA_CAP_DTS_FIXED_HEIGHTS:
 #endif
     case OOA_CAP_TRUEHD_DECODE:

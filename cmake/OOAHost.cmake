@@ -20,6 +20,7 @@ set_target_properties(ooa_api_objects PROPERTIES CXX_EXTENSIONS OFF)
 set(ooa_host_modules ooa)
 foreach(ooa_module_macro IN ITEMS
         "ooa_dts_decoder|OOA_HAVE_DTS"
+        "ooa_dts_core|OOA_HAVE_DTS_CORE"
         "ooa_dts_uhd_scene|OOA_HAVE_DTS_UHD"
         "ooa_decoder_session|OOA_HAVE_DECODER"
         "ooa_joc_scene_binding|OOA_HAVE_BINDING"
@@ -158,6 +159,16 @@ if(BUILD_TESTING)
     set(dts_fixture_dir "${PROJECT_BINARY_DIR}/dts-fixtures")
     add_test(NAME ooa.dts_fixture COMMAND ooa_dts_host_fixture "${dts_fixture_dir}")
     set_tests_properties(ooa.dts_fixture PROPERTIES FIXTURES_SETUP dts_fixture)
+    add_executable(ooa_dts_native_host_tests tests/dts_native_host_tests.c)
+    target_compile_features(ooa_dts_native_host_tests PRIVATE c_std_11)
+    set_target_properties(ooa_dts_native_host_tests PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(ooa_dts_native_host_tests PRIVATE ooa_shared)
+    if(TARGET ooa_dts_core)
+        add_test(NAME ooa.dts_native_host COMMAND ooa_dts_native_host_tests "${dts_fixture_dir}")
+        set_tests_properties(ooa.dts_native_host PROPERTIES FIXTURES_REQUIRED dts_fixture)
+    else()
+        add_test(NAME ooa.dts_native_host COMMAND ooa_dts_native_host_tests)
+    endif()
     if(TARGET ooa_dts_decoder)
         add_test(NAME ooa.dts_host COMMAND ooa_dts_host_tests "${dts_fixture_dir}")
         set_tests_properties(ooa.dts_host PROPERTIES FIXTURES_REQUIRED dts_fixture)
@@ -415,7 +426,7 @@ if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
             ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
             ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_c_api_abi_1_7_tests ooa_c_api_abi_1_8_tests ooa_abi_1_5_stream_tests
-            ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_uhd_host_tests ooa_dts_uhd_seek_host
+            ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_native_host_tests ooa_dts_uhd_host_tests ooa_dts_uhd_seek_host
             ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests

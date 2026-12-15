@@ -82,6 +82,10 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | `"compatibility_bed"` | `dts_decode` | 编码中的兼容声道床，保留原有折叠 |
 | `"hd_mode1_v1"` | `library.can_decode_dts_mode1()` | ABI 1.13。仅接收 7.1.4 床与 1、2 或 4 个带显式折叠系数的 Mode 1 点对象 |
 | `"hd_objects_v1"` | `library.can_decode_dts_hd_objects()` | ABI 1.14。覆盖上一行，另支持 5.1 床与 1 个显式折叠的 D0 点，或 7.1.4 床与 2 个按位置估算折叠系数的 Mode 0 D1 点。ABI 1.15 可增加 [D0 前方三分量和 D4 混合折叠](#dts-hd-实验性对象场景) |
+| `"native_core_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。原生解码 Core 声道。带 ExSS 的 AU 也只交付 Core 声道 |
+| `"native_xll_core_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。原生解码主 XLL 声道床，按需将 Core 信号与 XLL 残差相加。保留对象折叠 |
+| `"native_fixed_heights_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。只交付还原四路高度的 7.1.4 主床，缺少固定高度扩展时返回错误 |
+| `"native_hd_objects_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。在原生 Core 和 XLL 床上分离 DTS-HD 对象，覆盖 `"hd_objects_v1"` 的对象类型，含 D0 三分量和 D4 混合折叠 |
 | `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 的单频带 XLL 波形、类型 6 点对象与类型 7 多点对象。以同步帧开始，活动源半径为 1，需显式给出平滑系数。该路径独立于 FFmpeg |
 
 以下示例将 48 kHz 的连续码流渲染为 7.1.4。通用渲染需要 `scene_render`。声道床的输入扬声器顺序见 `frame.copy().elements[0].speakers`。
@@ -114,13 +118,28 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。纯声道床和 ABI 1.11 之前的库在这两个字段上均给出 `None`。
 
-两种 DTS-HD 对象呈现从 ABI 1.15 起提供 `hd_declarations` 与 `hd_position_ids`，从 ABI 1.16 起提供 `hd_static_fields` 与 `hd_core_residual`。纯声道床、UHD 或旧版结构中缺失的字段返回 `None`。
+DTS-HD 对象呈现从 ABI 1.15 起提供 `hd_declarations` 与 `hd_position_ids`，从 ABI 1.16 起提供 `hd_static_fields` 与 `hd_core_residual`。纯声道床、UHD 或旧版结构中缺失的字段返回 `None`。
+
+### 原生 Core 与 XLL
+
+`library.can_decode_dts_native_core()` 单独查询 `OOA_CAP_DTS_DECODE` 的 `OOA_DTS_NATIVE_CORE` 标志。结果对应 `library.capability_report()["dts_native_core"]`，ABI 1.17 之前的库返回 `False`。原生后端与 FFmpeg DCA 可独立构建。`library.capabilities()["dts_decode"]` 仍表示 DCA 能力。仅含原生后端时请显式选择上表中的原生呈现，默认的 `"auto"` 需要 DCA。
+
+四种原生呈现都要求每个 AU 带有受支持的 Core。当前接受 AMODE 0、2 至 9 的完整 Core 帧。AMODE 1、Core 内部扩展、ADPCM 预测和高频 VQ 超出当前范围。带 XLL 的三种呈现还要求单频带、直接扬声器映射的主床。LFE 残差和下混矩阵暂未支持。详细格式边界见 [DTS](formats/dts.md)。
+
+```python
+if library.can_decode_dts_native_core():
+    with library.dts_reader(presentation="native_xll_core_v1") as reader:
+        for frame in reader.decode(ooa.read_chunks("input.dts")):
+            with frame:
+                scene = frame.copy()
+            print(scene.start_sample, [s.name for s in scene.elements[0].speakers])
+```
 
 ### DTS-HD 实验性对象场景
 
-两种呈现均需显式选择。`"auto"` 仍只交付声道。能力查询分别检查 ABI 版本和 `dts_decode` 的 `OOA_DTS_MODE1_SCENE` 或 `OOA_DTS_HD_OBJECT_SCENE` 标志，结果对应 `library.capability_report()` 顶层的 `dts_hd_mode1_v1` 和 `dts_hd_objects_v1`。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`，`feature` 为所选呈现名。两种呈现均支持 `preroll()`。调用 `clone()` 抛出 `ooa.Error`（`unsupported`），传入 `object_ids` 抛出 `ValueError`。
+三种 DTS-HD 对象呈现均需显式选择。`"auto"` 仍只交付声道。以 DCA 解码声道床的两种呈现分别查询 `OOA_DTS_MODE1_SCENE` 和 `OOA_DTS_HD_OBJECT_SCENE` 标志，结果对应 `library.capability_report()` 顶层的 `dts_hd_mode1_v1` 和 `dts_hd_objects_v1`。原生呈现使用上节的独立能力查询。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`，`feature` 为所选呈现名。三种呈现均支持 `preroll()`。调用 `clone()` 抛出 `ooa.Error`（`unsupported`），传入 `object_ids` 抛出 `ValueError`。
 
-ABI 1.15 起，`library.can_decode_dts_hd_expanded_sources()` 以 `OOA_DTS_HD_EXPANDED_SOURCES` 单独查询 `dts_decode`。结果也见 `library.capability_report()["dts_hd_expanded_sources"]`。当库支持时，Python 仅在创建 `"hd_objects_v1"` 读取器时自动启用以下两类 7.1.4 场景。旧库沿用 ABI 1.14 的范围。
+ABI 1.15 起，`library.can_decode_dts_hd_expanded_sources()` 以 `OOA_DTS_HD_EXPANDED_SOURCES` 单独查询 `dts_decode`。结果也见 `library.capability_report()["dts_hd_expanded_sources"]`。当库支持时，Python 在创建 `"hd_objects_v1"` 读取器时自动启用以下两类 7.1.4 场景。`"native_hd_objects_v1"` 直接支持这两类场景。
 
 - D0 前方三分量使用一个声明，按波形顺序交付三个独立点。根据位置区分中、左、右，`active_ids == (0, 1, 2)`。各分量以单位增益从对应床声道分离，`hd_fold == "components"`，`hd_position_ids == ()`。
 - D4 混合折叠使用五个声明，交付索引 0 至 4 的五个独立点。`hd_fold == "mixed"` 时，`hd_position_ids` 标出使用位置估算的点，其余点使用显式系数。同一 D4 序列为每个点保留最近的位置增益，插入显式行不会清除这个点的历史。
@@ -176,7 +195,7 @@ with library.dts_reader(presentation="uhd_objects") as reader:
 
 DTS-HD 对象帧的 `hd_static_fields` 只描述本 AU 是否提供静态映射。即使该字段为 `True`，解码仍可能依赖先前的 Core 采样和对象逆折叠增益。为复现连续解码的 PCM，含 Core 残差的序列可能需要从流起点预卷。
 
-`"auto"`、`"compatibility_bed"`、`"hd_mode1_v1"` 和 `"hd_objects_v1"` 均可预卷。两种输入模式下，每次预卷都需要一个完整 AU，接受 `bytes`、`bytearray` 或连续的 `memoryview`。调用成功返回 `None`，随后可以复用输入缓冲区。首次常规输入从 AU 0 开始，使用创建或重置时指定的 `epoch`、`start_sample` 和 `source_byte_offset`。
+所有 Core 和 DTS-HD 呈现均可显式预卷。原生解码器在每个 AU 更新 Core 滤波器历史，包括主 XLL 全部声道独立编码的 AU。两种输入模式下，每次预卷都需要一个完整 AU，接受 `bytes`、`bytearray` 或连续的 `memoryview`。调用成功返回 `None`，随后可以复用输入缓冲区。首次常规输入从 AU 0 开始，使用创建或重置时指定的 `epoch`、`start_sample` 和 `source_byte_offset`。
 
 ```python
 def decode_target(library, earlier_units, target, start_sample, byte_offset):
@@ -327,5 +346,7 @@ ABI 1.6 的原生双耳测试以同一份 `c_api_room.ec3` 为输入，将 `ooa-
 Mode 1 测试使用自写的 D3、D1 和 D0 两帧码流，分别核对 4、2、1 个点对象的信号绑定、逐样本 PCM、首个对象的方向变化和场景重建。启用通用场景渲染时，另比较原生帧和 Python 副本的 7.1.4 输出。ABI 1.14 测试还核对 5.1 D0 和 7.1.4 Mode 0 D1 的声道床、逐帧折叠方式、对象波形和位置。ABI 1.15 测试核对 D0 三分量和 D4 五点的声明数、位置估算索引、逐点 PCM 与方向，并验证 ABI 1.13、1.14 的信息结构前缀和 1.14 的读取范围。
 
 ABI 1.16 测试用八帧 D4 码流检查静态映射的继承和 Core 残差标志，比较连续读取与预卷前两帧后得到的六帧字节偏移、元数据、场景和各路 PCM，并检查 ABI 1.15 的信息结构前缀。
+
+ABI 1.17 测试对同一段 D4 码流分别读取原生 5.1 Core、7.1 XLL 床和 7.1.4 床加五点对象，并逐项对照连续解码和预卷输出。第三帧的 XLL 中置信号按 Core 中置信号加已知残差逐样本核对。原生对象测试另核对 D0 三分量和 D4 五个点的信号绑定、波形与位置。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

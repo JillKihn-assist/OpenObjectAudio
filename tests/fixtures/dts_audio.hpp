@@ -198,7 +198,8 @@ inline Bytes xll(unsigned channels, unsigned bits, Heights heights, HeightCoding
 
 // TS 102 114 §7. One presentation with a single XLL asset in ExSS 0.
 inline Bytes wrap_xll(const Bytes& payload, unsigned channels, unsigned bits, bool with_core = false,
-                      bool sync = true, unsigned duration = 512, bool static_fields = true) {
+                      bool sync = true, unsigned duration = 512, bool static_fields = true,
+                      unsigned speaker_groups = 0) {
     const auto size = static_cast<unsigned>(payload.size());
     Bits h;
     h.put(32, 0x64582025); h.put(11, 0); h.put(8, 35); h.put(16, size + 35);
@@ -215,7 +216,7 @@ inline Bytes wrap_xll(const Bytes& payload, unsigned channels, unsigned bits, bo
         h.put(1, 1);
         if (channels > 2) h.put(1, 0);
         if (channels > 6) h.put(1, 0);
-        h.put(1, 1); h.put(2, 2); h.put(12, bed_masks(channels).groups);
+        h.put(1, 1); h.put(2, 2); h.put(12, speaker_groups ? speaker_groups : bed_masks(channels).groups);
         h.put(3, 0);
     }
     h.put(2, 0); h.put(2, with_core ? 0 : 1);

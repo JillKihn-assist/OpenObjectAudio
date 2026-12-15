@@ -12,7 +12,10 @@ from . import (ACCESS_UNIT, BYTE_STREAM, DTS_HD_EXPANDED_SOURCES, END, I64, NEED
 from .scene import NativeFrame, _has_field
 
 PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x", "hd_ma_x_imax", "express", "uhd_xll")
-PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2, "hd_mode1_v1": 3, "hd_objects_v1": 4}
+NATIVE_PRESENTATIONS = {"native_core_v1": 5, "native_xll_core_v1": 6, "native_hd_objects_v1": 7,
+                        "native_fixed_heights_v1": 8}
+PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2, "hd_mode1_v1": 3, "hd_objects_v1": 4,
+                 **NATIVE_PRESENTATIONS}
 HD_FOLDS = {1: "explicit", 2: "position", 3: "components", 4: "mixed"}
 HD_STATIC_FIELDS = 1
 HD_CORE_RESIDUAL = 2
@@ -100,6 +103,8 @@ class DtsReader:
     hd_mode1_v1 requires a 7.1.4 bed with explicit fold rows. hd_objects_v1 also
     accepts a 5.1 bed or position-based folds and enables expanded sources when
     available (ABI 1.15). Both support preroll and deliver all points.
+    The native presentations (ABI 1.17) decode Core, the XLL bed, fixed
+    7.1.4 or HD objects independently of the FFmpeg DCA backend.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
@@ -128,6 +133,9 @@ class DtsReader:
                 raise CapabilityError(presentation)
             if library.can_decode_dts_hd_expanded_sources():
                 config.required_flags = DTS_HD_EXPANDED_SOURCES
+        elif presentation in NATIVE_PRESENTATIONS:
+            if not library.can_decode_dts_native_core():
+                raise CapabilityError(presentation)
         else:
             library.require("dts_uhd_objects" if presentation == "uhd_objects" else "dts_decode")
         config.input_mode = BYTE_STREAM if input_mode == "byte_stream" else ACCESS_UNIT

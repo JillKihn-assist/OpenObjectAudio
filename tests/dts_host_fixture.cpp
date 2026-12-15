@@ -101,6 +101,7 @@ int main(int argc, char** argv) {
     write("d1.dts", mode1::stream(2), 1);
     write("d3.dts", mode1::stream(4), 1);
     write("fixed.dts", presentation(Heights::original), 3);
+    write("bed-only.dts", presentation(Heights::none), 1);
     write("core.dts", core(), 3);
     Bytes varying;
     for (unsigned amplitude : {16u, 4u, 9u}) {

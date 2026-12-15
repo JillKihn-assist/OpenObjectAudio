@@ -28,6 +28,7 @@ from unittest.mock import patch
 import weakref
 
 TESTS = Path(__file__).resolve().parent
+NATIVE_DTS = ("native_core_v1", "native_xll_core_v1", "native_hd_objects_v1", "native_fixed_heights_v1")
 
 
 def preload_sanitizer(library):
@@ -234,8 +235,25 @@ class WrapperTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.library.dts_reader(**options)
 
+    def test_dts_native_core_capability(self):
+        supported = self.library.can_decode_dts_native_core()
+        self.assertEqual(self.library.capability_report()["dts_native_core"], supported)
+        for presentation in NATIVE_DTS:
+            with self.subTest(presentation=presentation):
+                if supported:
+                    with self.library.dts_reader(presentation=presentation) as reader:
+                        self.assertIs(reader.finish(), ooa.END)
+                else:
+                    with self.assertRaises(ooa.CapabilityError) as missing:
+                        self.library.dts_reader(presentation=presentation)
+                    self.assertEqual(missing.exception.feature, presentation)
+        with patch.object(self.library, "abi", (1, 16)):
+            self.assertFalse(self.library.can_decode_dts_native_core())
+            with self.assertRaises(ooa.CapabilityError):
+                self.library.dts_reader(presentation="native_core_v1")
+
     def test_dts_object_selection_arguments(self):
-        for presentation in ("auto", "compatibility_bed", "hd_mode1_v1", "hd_objects_v1"):
+        for presentation in ("auto", "compatibility_bed", "hd_mode1_v1", "hd_objects_v1", *NATIVE_DTS):
             with self.subTest(presentation=presentation), self.assertRaises(ValueError):
                 self.library.dts_reader(presentation=presentation, object_ids=[7])
         for ids, error in (([], ValueError), ([7, 7], ValueError), (range(33), ValueError),
@@ -490,11 +508,12 @@ class DtsReaderTests(unittest.TestCase):
             raise unittest.SkipTest("DTS inputs need --dts-fixture")
         cls.library = ooa.Library(library_path)
         cls.features = cls.library.capabilities()
+        cls.native_core = cls.library.can_decode_dts_native_core()
         with tempfile.TemporaryDirectory() as directory:
             subprocess.run([dts_fixture, directory], check=True)
             if cls.features["dts_decode"] and cls.library.abi >= (1, 12):
                 cls.core = (Path(directory) / "core-varying.dts").read_bytes()
-            if cls.features["dts_fixed_heights"]:
+            if cls.native_core or cls.features["dts_fixed_heights"]:
                 cls.raw = (Path(directory) / "fixed.dts").read_bytes()
                 cls.residual = (Path(directory) / "residual.dts").read_bytes()
                 cls.size = len(cls.raw) // 3
@@ -503,7 +522,7 @@ class DtsReaderTests(unittest.TestCase):
             if cls.library.can_decode_dts_hd_objects():
                 cls.hd_51 = (Path(directory) / "d0-51.dts").read_bytes()
                 cls.hd_position = (Path(directory) / "d1-position.dts").read_bytes()
-            if cls.library.can_decode_dts_hd_expanded_sources():
+            if cls.native_core or cls.library.can_decode_dts_hd_expanded_sources():
                 cls.hd_lcr = (Path(directory) / "d0-lcr.dts").read_bytes()
                 cls.hd_mixed = (Path(directory) / "d4-mixed.dts").read_bytes()
                 if cls.library.abi >= (1, 16):
@@ -789,16 +808,14 @@ class DtsReaderTests(unittest.TestCase):
                             "front_left", "front_right", "centre", "lfe", "surround_left", "surround_right"])
                     self.assert_hd_points(scene, au, ids, bits, positions[au])
 
-    def test_hd_expanded_sources(self):
-        if not self.library.can_decode_dts_hd_expanded_sources():
-            self.skipTest("requires DTS-HD expanded sources")
+    def assert_hd_expanded_sources(self, presentation):
         lcr = [(0, 0), (-30, 0), (30, 0)]
         mixed = ([(0, 25.5), (-34.5, 12), (-30, 0), (-145.5, 28.5), (34.5, 12)],
                  [(-110, 0), (-30, 0), (30, 0), (145.5, 27), (30, 0)])
         for raw, fold, declarations, positional, angles in (
                 (self.hd_lcr, "components", 1, (), (lcr, lcr)),
                 (self.hd_mixed, "mixed", 5, (1, 4), mixed)):
-            with self.library.dts_reader(presentation="hd_objects_v1") as reader:
+            with self.library.dts_reader(presentation=presentation) as reader:
                 first, second = reader.decode([raw])
             for au, frame in enumerate((first, second)):
                 with self.subTest(fold=fold, au=au), frame:
@@ -810,6 +827,10 @@ class DtsReaderTests(unittest.TestCase):
                     self.assertEqual((meta.standard_heights, len(scene.elements[0].speakers)), (True, 12))
                     self.assert_hd_points(scene, au, ids, 24, angles[au])
 
+    def test_hd_expanded_sources(self):
+        if not self.library.can_decode_dts_hd_expanded_sources():
+            self.skipTest("requires DTS-HD expanded sources")
+        self.assert_hd_expanded_sources("hd_objects_v1")
         with patch.object(self.library, "abi", (1, 14)), self.library.dts_reader(
                 presentation="hd_objects_v1") as old:
             self.assertFalse(self.library.can_decode_dts_hd_expanded_sources())
@@ -820,10 +841,7 @@ class DtsReaderTests(unittest.TestCase):
                 next(old.decode([self.hd_lcr]))
             self.assertEqual(failure.exception.status_name, "unsupported")
 
-    def test_hd_history_flags_and_preroll(self):
-        if self.library.abi < (1, 16) or not self.library.can_decode_dts_hd_expanded_sources():
-            self.skipTest("requires ABI 1.16 DTS-HD expanded sources")
-
+    def check_d4_preroll(self, presentation):
         def collect(reader, chunks):
             frames = []
             for frame in reader.decode(chunks):
@@ -831,17 +849,69 @@ class DtsReaderTests(unittest.TestCase):
                     frames.append((frame.info().source_byte_offset, frame.dts_info(), frame.copy()))
             return frames
 
-        with self.library.dts_reader(presentation="hd_objects_v1") as reader:
+        with self.library.dts_reader(presentation=presentation) as reader:
             reference = collect(reader, [self.hd_history])
         self.assertEqual(len(reference), 8)
-        self.assertEqual([(m.hd_static_fields, m.hd_core_residual) for _, m, _ in reference[:3]],
-                         [(True, False), (False, False), (True, True)])
         units = [self.hd_history[offset:offset + m.access_unit_bytes] for offset, m, _ in reference]
-        with self.library.dts_reader(presentation="hd_objects_v1", input_mode="access_unit",
+        with self.library.dts_reader(presentation=presentation, input_mode="access_unit",
                                      start_sample=1024, source_byte_offset=reference[2][0]) as reader:
             for unit in units[:2]:
                 reader.preroll(unit)
             self.assertEqual(collect(reader, units[2:]), reference[2:])
+        return reference
+
+    def test_hd_history_flags_and_preroll(self):
+        if self.library.abi < (1, 16) or not self.library.can_decode_dts_hd_expanded_sources():
+            self.skipTest("requires ABI 1.16 DTS-HD expanded sources")
+        reference = self.check_d4_preroll("hd_objects_v1")
+        self.assertEqual([(m.hd_static_fields, m.hd_core_residual) for _, m, _ in reference[:3]],
+                         [(True, False), (False, False), (True, True)])
+
+    def test_native_core_and_xll_residual(self):
+        if not self.native_core:
+            self.skipTest("requires native DTS Core")
+        core = self.check_d4_preroll("native_core_v1")
+        xll = self.check_d4_preroll("native_xll_core_v1")
+        coded = [self.coded_plane(c) for c in (1, 2, 0, 3, 4, 5, 6, 7)]
+        for au, ((offset, base, pcm), (bed_offset, meta, bed)) in enumerate(zip(core, xll)):
+            with self.subTest(au=au):
+                self.assertEqual((offset, base.access_unit_bytes), (bed_offset, meta.access_unit_bytes))
+                self.assertEqual((base.profile, meta.profile), ("core", "hd_ma"))
+                self.assertEqual([s.name for s in pcm.elements[0].speakers],
+                                 ["front_left", "front_right", "centre", "lfe", "surround_left", "surround_right"])
+                self.assertEqual([s.name for s in bed.elements[0].speakers],
+                                 ["front_left", "front_right", "centre", "lfe", "side_left", "side_right",
+                                  "rear_left", "rear_right"])
+                expected = coded.copy()
+                if au == 2:  # Only the centre in this AU carries a residual against the Core.
+                    self.assertTrue(any(pcm.planes[2]))
+                    expected[2] = array.array("f", (a + b for a, b in zip(coded[2], pcm.planes[2])))
+                self.assertEqual(bed.planes, tuple(expected))
+
+    def test_native_fixed_heights_with_residual(self):
+        if not self.native_core:
+            self.skipTest("requires native DTS Core")
+        with self.library.dts_reader(input_mode="access_unit", presentation="native_fixed_heights_v1") as reader:
+            cold, warm = reader.decode([self.residual, self.residual])
+        with cold, warm:
+            for frame in (cold, warm):
+                self.assertEqual(frame.dts_info(), ooa.dts.DtsInfo("hd_ma", False, True, len(self.residual)))
+                self.assertEqual(frame.copy().planes[8:], tuple(self.coded_plane(ch) for ch in range(8, 12)))
+            self.assertNotEqual(cold.copy().planes[2], warm.copy().planes[2])
+            if self.features["dts_fixed_heights"]:
+                with self.library.dts_reader(input_mode="access_unit") as dca:
+                    dca.preroll(self.residual)
+                    with next(dca.decode([self.residual])) as reference:
+                        self.assertEqual(warm.copy().planes, reference.copy().planes)
+
+    def test_native_hd_objects(self):
+        if not self.native_core:
+            self.skipTest("requires native DTS Core")
+        self.assert_hd_expanded_sources("native_hd_objects_v1")
+        reference = self.check_d4_preroll("native_hd_objects_v1")
+        _, meta, target = reference[2]
+        self.assertEqual((meta.hd_core_residual, meta.hd_position_ids), (True, (1, 4)))
+        self.assertEqual((target.start_sample, len(target.planes)), (1024, 17))
 
     def test_hd_mode1_preroll_and_presentation(self):
         if not self.library.can_decode_dts_mode1():

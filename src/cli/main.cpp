@@ -34,7 +34,9 @@ constexpr DtsHdProfile hd_mode1{"dts-hd-mode1", "dts_hd_mode1_v1", "DTS-HD Mode 
                                  OOA_DTS_MODE1_SCENE, OOA_DTS_HD_MODE1_V1};
 constexpr DtsHdProfile hd_objects{"dts-hd-objects", "dts_hd_objects_v1", "DTS-HD Objects v1", 14,
                                    OOA_DTS_HD_OBJECT_SCENE, OOA_DTS_HD_OBJECTS_V1};
-constexpr DtsHdProfile dts_hd_profiles[] = {hd_mode1, hd_objects};
+constexpr DtsHdProfile native_objects{"dts-native-objects", "dts_native_hd_objects_v1", "Native DTS-HD Objects v1",
+                                      17, OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_HD_OBJECTS_V1};
+constexpr DtsHdProfile dts_hd_profiles[] = {hd_mode1, hd_objects, native_objects};
 
 struct Options {
     std::string command, input, output, target;
@@ -57,8 +59,8 @@ void usage() {
                  "ooa tracks INPUT\n"
                  "ooa programmes INPUT [--stream N]\n"
                  "ooa inspect INPUT [--stream N] [--programme N | --presentation ID] [--output REPORT.jsonl] [--overwrite]\n"
-                 "ooa inspect INPUT.dts (--dts-hd-mode1 | --dts-hd-objects) [--output REPORT.jsonl] [--overwrite]\n"
-                 "ooa render INPUT.dts (--dts-hd-mode1 | --dts-hd-objects) --target LAYOUT "
+                 "ooa inspect INPUT.dts (--dts-hd-mode1 | --dts-hd-objects | --dts-native-objects) [--output REPORT.jsonl] [--overwrite]\n"
+                 "ooa render INPUT.dts (--dts-hd-mode1 | --dts-hd-objects | --dts-native-objects) --target LAYOUT "
                  "[--binaural-filters NAME] --output FILE.wav [--overwrite]\n"
                  "--dts-hd-mode1 selects the experimental OOA Mode 1 v1 model for DTS-HD "
                  "(7.1.4 bed and point objects).\n"
@@ -66,6 +68,7 @@ void usage() {
                  "and 7.1.4 with two Mode 0 points. When dts_hd_expanded_sources is available, this option also\n"
                  "reads LCR components and mixed fold modes. hd_position_ids lists points with approximate folds\n"
                  "when hd_fold is position or mixed. hd_declarations counts sources before expansion.\n"
+                 "--dts-native-objects selects the native Core and XLL decoders for HD objects.\n"
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render INPUT.dtsuhd [--dts-uhd] --target LAYOUT [--binaural-filters NAME] "
                  "--output FILE.wav [--overwrite]\n"
@@ -156,7 +159,7 @@ Options parse(int argc, char **argv) {
     o.dts_scene = vars.count("dts-uhd") || vars.count("dts-object");
     for (const auto &profile : dts_hd_profiles) {
         if (!vars.count(profile.option)) continue;
-        if (o.dts.hd) throw po::error("--dts-hd-mode1 and --dts-hd-objects are mutually exclusive");
+        if (o.dts.hd) throw po::error("select one DTS-HD presentation");
         if (o.dts_scene)
             throw po::error(std::string("--") + profile.option +
                             " is incompatible with --dts-uhd and --dts-object");
@@ -238,20 +241,25 @@ bool dts_hd_supported(const ooa_api_v1 &api, const DtsHdProfile &profile);
 // A DTS codec tag alone also covers channel-only and fixed-height audio.
 // Probe the first AU through the same explicit reader used by inspect.
 void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned stream, object &row) {
-    const auto *profile = dts_hd_supported(api, hd_objects) ? &hd_objects :
-                          dts_hd_supported(api, hd_mode1) ? &hd_mode1 : nullptr;
-    if (!profile) return;
-    try {
-        DtsHdInput hd(path, stream);
-        DtsOptions options;
-        options.hd = profile;
-        read_dts_scene(api, path, 1, nullptr, options, {}, &hd);
-        row["codec_supported"] = true;
-        row["probe"] = "first_access_unit";
-        row["channels"] = hd.compatibility_channels();
-        row["dts_profile_option"] = std::string("--") + profile->option;
-    } catch (const std::runtime_error &error) {
-        row["diagnostic"] = object{{"message", error.what()}};
+    // Prefer the default HD reader. A native reader can also recover a
+    // residual on the initial AU where DCA would require earlier history.
+    const auto& legacy = dts_hd_supported(api, hd_objects) ? hd_objects : hd_mode1;
+    for (const auto *profile : {&legacy, &native_objects}) {
+        if (!dts_hd_supported(api, *profile)) continue;
+        try {
+            DtsHdInput hd(path, stream);
+            DtsOptions options;
+            options.hd = profile;
+            read_dts_scene(api, path, 1, nullptr, options, {}, &hd);
+            row["codec_supported"] = true;
+            row["probe"] = "first_access_unit";
+            row["channels"] = hd.compatibility_channels();
+            row["dts_profile_option"] = std::string("--") + profile->option;
+            row.erase("diagnostic");
+            return;
+        } catch (const std::runtime_error &error) {
+            if (!row.contains("diagnostic")) row["diagnostic"] = object{{"message", error.what()}};
+        }
     }
 }
 
@@ -435,10 +443,10 @@ bool dts_selection_supported(const ooa_api_v1 &api) {
 bool dts_hd_supported(const ooa_api_v1 &api, const DtsHdProfile &profile) {
     return api.abi_minor >= profile.abi_minor && supports(api, OOA_CAP_DTS_DECODE, profile.query_flag);
 }
-bool dts_hd_seek_supported(const ooa_api_v1 &api, bool binaural) {
+bool dts_hd_seek_supported(const ooa_api_v1 &api, bool binaural, const DtsHdProfile &profile = hd_objects) {
 #ifdef OOA_CLI_DTS
     return api.abi_minor >= 16 && api.dts_preroll && api.renderer_clone &&
-           supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_HD_OBJECT_SCENE) &&
+           dts_hd_supported(api, profile) &&
            supports(api, binaural ? OOA_CAP_SCENE_BINAURAL : OOA_CAP_SCENE_RENDER, OOA_SCENE_CLONEABLE);
 #else
     return false;
@@ -492,6 +500,9 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"truehd_compatibility_rates", std::move(rates)},
                      {"dts_hd_expanded_sources", dts_hd_expanded_sources(api)},
                      {"dts_uhd_object_selection", dts_selection_supported(api)},
+                     {"dts_native_core", dts_hd_supported(api, native_objects)},
+                     {"dts_native_hd_seek", dts_hd_seek_supported(api, false, native_objects)},
+                     {"dts_native_hd_binaural_seek", dts_hd_seek_supported(api, true, native_objects)},
                      {"dts_hd_seek", dts_hd_seek_supported(api, false)},
                      {"dts_hd_binaural_seek", dts_hd_seek_supported(api, true)},
                      {"dts_uhd_seek", dts_seek_supported(api, false)},
@@ -1049,7 +1060,7 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
     }
     if (!options.dts.ranges_file.empty()) {
         const bool ears = options.target == "binaural";
-        if (options.dts.hd && !dts_hd_seek_supported(api, ears))
+        if (options.dts.hd && !dts_hd_seek_supported(api, ears, *options.dts.hd))
             throw std::runtime_error("DTS-HD ranges require libooa ABI 1.16 and cloneable scene rendering");
         if (!options.dts.hd && !dts_seek_supported(api, ears))
             throw std::runtime_error("DTS-UHD ranges require libooa ABI 1.10 with cloneable scene rendering");

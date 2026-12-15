@@ -12,7 +12,7 @@ from pathlib import Path
 
 
 def encode(ffmpeg, fmt, rate, channels, frames, kbps=None):
-    layout = {1: 'mono', 2: 'stereo', 6: '5.1(side)'}[channels]
+    layout = {1: 'mono', 2: 'stereo', 4: 'quad(side)', 5: '5.0(side)', 6: '5.1(side)'}[channels]
     tones = '|'.join(f'0.2*sin(2*PI*{f}*t)' for f in (437, 659, 337, 59, 907, 1201)[:channels])
     signal = f'aevalsrc={tones}:s={rate}:c={layout},atrim=end_sample={frames}'
     bitrate = ['-b:a', f'{kbps}k'] if kbps else []
