@@ -101,7 +101,9 @@ static void verify(const ooa_frame* f, uint32_t index, uint32_t bytes, uint32_t 
               !details.hd_declarations && !details.hd_position_mask);
 #endif
 #if OOA_ABI_MINOR >= 16
-    if (api.abi_minor >= 16) CHECK(details.written_size == sizeof(details) && !details.hd_au_flags);
+    if (api.abi_minor >= 16)
+        CHECK(details.written_size >= offsetof(ooa_dts_info, hd_au_flags) + sizeof(details.hd_au_flags) &&
+              !details.hd_au_flags);
 #endif
     verify_bed(f, channels);
     /* First signed 24-bit samples from dts_audio.hpp in playback order,
@@ -373,7 +375,8 @@ static void verify_fold(const ooa_dts_info* info, const struct hd_case* test) {
 #endif
 #if OOA_ABI_MINOR >= 16
     if (api.abi_minor >= 16)
-        CHECK(info->written_size == sizeof(*info) && info->hd_au_flags == OOA_DTS_HD_STATIC_FIELDS);
+        CHECK(info->written_size >= offsetof(ooa_dts_info, hd_au_flags) + sizeof(info->hd_au_flags) &&
+              info->hd_au_flags == OOA_DTS_HD_STATIC_FIELDS);
 #endif
 }
 #endif
@@ -603,7 +606,8 @@ static void hd_history(const char* dir) {
     for (unsigned au = 0; au < 8; ++au) {
         ooa_frame* frame = next_hd(stream, data, size, &received);
         ooa_dts_info dts = {.struct_size = sizeof(dts)};
-        CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.written_size == sizeof(dts));
+        CHECK(api.dts_frame_info(frame, &dts) == OOA_OK &&
+              dts.written_size >= offsetof(ooa_dts_info, hd_au_flags) + sizeof(dts.hd_au_flags));
         const uint32_t expected = (au == 1 ? 0u : OOA_DTS_HD_STATIC_FIELDS) |
                                   (au == 2 ? OOA_DTS_HD_CORE_RESIDUAL : 0u);
         CHECK(dts.hd_au_flags == expected);

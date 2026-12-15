@@ -322,6 +322,12 @@ int main(int argc, char** argv) {
         varying.insert(varying.end(), unit.begin(), unit.end());
     }
     write("core-varying.dts", varying, 1);
+    // Same two independent signals as the first two core-varying AUs.
+    // Split the second at a non-group boundary and align each tail.
+    Bytes dual = dual_mono(16);
+    mode1::append(dual, dual_mono(4, {10, 31}));
+    mode1::append(dual, dual_mono(4, {6, 1}));
+    write("core-dual.dts", dual, 1);
     Bytes stereo;
     for (unsigned i = 0; i < 3; ++i) mode1::append(stereo, predicted_core(i, false));
     write("adpcm.dts", stereo, 1);

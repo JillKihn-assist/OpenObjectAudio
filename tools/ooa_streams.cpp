@@ -310,6 +310,9 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
                   << R"(,"packing":")" << packings[static_cast<unsigned>(core.packing)]
                   << R"(","core_rate_hz":)" << core.sample_rate << R"(,"core_samples":)" << core.samples
                   << R"(,"audio_mode":)" << core.audio_mode << R"(,"lfe":)" << core.lfe;
+        if (core.termination)
+            std::cout << R"(,"core_padding_samples":)" << core.padding_samples()
+                      << R"(,"core_output_samples":)" << core.samples + core.padding_samples();
         if (core.extension_present) std::cout << R"(,"core_extension_id":)" << core.extension_id;
     }
     if (!au.has_hd()) return;
@@ -1187,7 +1190,7 @@ constexpr const char* usage =
     "dts|dts-bed|"
 #endif
 #ifdef OOA_HAVE_DTS_CORE
-    "dts-core|dts-es|dts-xll-core|dts-fixed-heights|"
+    "dts-core|dts-mono-a|dts-mono-b|dts-es|dts-xll-core|dts-fixed-heights|"
 #ifdef OOA_HAVE_DTS_LBR
     "dts-express|dts-express-stereo|"
 #endif
@@ -1200,6 +1203,9 @@ constexpr const char* usage =
 #endif
     "dts-xll INPUT NEW.f32le [--preroll N]\n"
     "Preroll decodes the first N complete access units without writing their PCM.\n"
+#ifdef OOA_HAVE_DTS_CORE
+    "For dual mono (AMODE 1), use dts-mono-a or dts-mono-b to select one programme.\n"
+#endif
 #ifdef OOA_HAVE_DTS_HRA
     "For dts-hra, --joint-coding local|dca selects set-local or DCA rear channel numbering.\n"
 #endif
@@ -1238,6 +1244,8 @@ int main(int argc, char** argv) {
     struct NativeMode { std::string_view name; Output mode; const char* profile; };
     constexpr NativeMode native_modes[]{
         {"dts-core", Output::core, "native_core"},
+        {"dts-mono-a", Output::mono_a, "native_mono_a"},
+        {"dts-mono-b", Output::mono_b, "native_mono_b"},
         {"dts-es", Output::es, "native_es"},
 #ifdef OOA_HAVE_DTS_HRA
         {"dts-hra", Output::hra, "native_hra"},

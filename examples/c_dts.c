@@ -11,7 +11,7 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
     uint8_t bytes[4096];
     uint32_t size = 0, pos = 0;
     uint64_t packets = 0, samples = 0, heights = 0, fallback = 0;
-    uint64_t muted = 0, faded = 0;
+    uint64_t muted = 0, faded = 0, padding = 0;
     uint64_t explicit_folds = 0, position_folds = 0, component_folds = 0, mixed_folds = 0;
     for (;;) {
         if (pos == size) {
@@ -63,6 +63,8 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
         }
         ++packets;
         samples += info.sample_count;
+        if (metadata.written_size >= offsetof(ooa_dts_info, core_padding_samples) + sizeof(metadata.core_padding_samples))
+            padding += metadata.core_padding_samples;
         heights += metadata.standard_heights;
         fallback += metadata.compatibility_fallback;
         if (metadata.written_size >= offsetof(ooa_dts_info, hd_au_flags) + sizeof(metadata.hd_au_flags)) {
@@ -82,6 +84,7 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
            packets, samples, heights, fallback);
     if (muted || faded)
         printf("Standalone XLL: %" PRIu64 " muted AUs, %" PRIu64 " fade-in AUs\n", muted, faded);
+    if (padding) printf("Core alignment: %" PRIu64 " samples included\n", padding);
     if (explicit_folds || position_folds || component_folds || mixed_folds)
         printf("HD object folds: %" PRIu64 " explicit AUs, %" PRIu64 " approximate position AUs, "
                "%" PRIu64 " component AUs, %" PRIu64 " mixed AUs\n",
@@ -94,6 +97,9 @@ int main(int argc, char** argv) {
     if (argc == 3 && !strcmp(argv[2], "objects")) cfg.presentation = OOA_DTS_UHD_OBJECTS;
     else if (argc == 3 && !strcmp(argv[2], "ace")) cfg.presentation = OOA_DTS_NATIVE_ACE_V1;
     else if (argc == 3 && !strcmp(argv[2], "bed")) cfg.presentation = OOA_DTS_COMPATIBILITY_BED;
+    else if (argc == 3 && !strcmp(argv[2], "core")) cfg.presentation = OOA_DTS_NATIVE_CORE_V1;
+    else if (argc == 3 && !strcmp(argv[2], "mono-a")) cfg.presentation = OOA_DTS_NATIVE_MONO_A_V1;
+    else if (argc == 3 && !strcmp(argv[2], "mono-b")) cfg.presentation = OOA_DTS_NATIVE_MONO_B_V1;
     else if (argc == 3 && !strcmp(argv[2], "xll")) cfg.presentation = OOA_DTS_NATIVE_XLL_V1;
     else if (argc == 3 && !strcmp(argv[2], "mode1")) cfg.presentation = OOA_DTS_HD_MODE1_V1;
     else if (argc == 3 && !strcmp(argv[2], "hd-objects")) cfg.presentation = OOA_DTS_HD_OBJECTS_V1;
@@ -108,7 +114,7 @@ int main(int argc, char** argv) {
             cfg.express_presentation = (uint32_t)(argv[3][0] - '0');
         }
     } else if (argc != 2) {
-        fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|xll|objects|ace|mode1|hd-objects|express [N]|express-stereo [N]]\n");
+        fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|core|mono-a|mono-b|xll|objects|ace|mode1|hd-objects|express [N]|express-stereo [N]]\n");
         return 2;
     }
     ooa_api_v1 api = {0};
@@ -116,6 +122,17 @@ int main(int argc, char** argv) {
         api.written_size < offsetof(ooa_api_v1, dts_frame_info) + sizeof(api.dts_frame_info)) {
         fprintf(stderr, "Requires libooa ABI 1.8\n");
         return 1;
+    }
+    if (cfg.presentation == OOA_DTS_NATIVE_CORE_V1 || cfg.presentation == OOA_DTS_NATIVE_MONO_A_V1 ||
+        cfg.presentation == OOA_DTS_NATIVE_MONO_B_V1) {
+        const uint32_t minor = cfg.presentation == OOA_DTS_NATIVE_CORE_V1 ? 17 : 41;
+        ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE,
+                                  .required_flags = OOA_DTS_NATIVE_CORE};
+        ooa_capability_info cap = {.struct_size = sizeof(cap)};
+        if (api.abi_minor < minor || api.query_capability(&q, &cap) != OOA_OK || !cap.supported) {
+            fprintf(stderr, "Requires libooa ABI 1.%u with native DTS Core\n", minor);
+            return 1;
+        }
     }
     if (cfg.presentation == OOA_DTS_NATIVE_EXPRESS_V1 || cfg.presentation == OOA_DTS_NATIVE_EXPRESS_STEREO_V1 ||
         cfg.presentation == OOA_DTS_NATIVE_XLL_V1) {

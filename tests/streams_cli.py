@@ -62,6 +62,25 @@ class DtsFiles(unittest.TestCase):
 
 
 class NativeCore(DtsFiles):
+    def test_dual_mono_timing(self):
+        self.src.write_bytes((self.work / 'core-varying.dts').read_bytes())
+        _, stereo = self.decode(codec='dts-core')
+        self.decode(codec='dts-mono-a', code=1)
+        self.src.write_bytes((self.work / 'core-dual.dts').read_bytes())
+        self.decode(codec='dts-core', code=1)
+        lines = subprocess.check_output([TOOL, 'inspect', 'dts', self.src]).splitlines()
+        frames = [json.loads(line) for line in lines]
+        self.assertEqual([(f['core_samples'], f['core_padding_samples'], f['core_output_samples'])
+                          for f in frames[1:]], [(320, 31, 351), (192, 1, 193)])
+        for ch, codec in enumerate(('dts-mono-a', 'dts-mono-b')):
+            with self.subTest(codec=codec):
+                info, pcm = self.decode(codec=codec)
+                self.assertEqual((info['speakers'], info['frames']), (['FC'], 1056))
+                plane = b''.join(stereo[i:i + 4] for i in range(4 * ch, 1024 * 8, 8))
+                expected = plane[:832 * 4] + bytes(31 * 4) + plane[832 * 4:] + bytes(4)
+                self.assertEqual(pcm, expected)
+                self.assertEqual(self.decode('--preroll', '2', codec=codec)[1], expected[-193 * 4:])
+
     def test_history_and_backend_selection(self):
         for codec, name, profile, channels in (('dts-core', 'core-varying', 'native_core', 2),
                                                ('dts-xll-core', 'residual', 'native_xll_core', 8),

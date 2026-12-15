@@ -80,7 +80,7 @@ private:
     std::vector<std::array<CoreBlock96, 4>> history96_;
     std::minstd_rand noise96_;
     void decode_extension(CoreBands& output, std::span<const std::uint8_t> data, bool external,
-                          std::span<const unsigned> groups, bool crc, bool sync_each);
+                          std::span<const unsigned> groups, unsigned blocks, bool crc, bool sync_each);
 };
 
 namespace core {

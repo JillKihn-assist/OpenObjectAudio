@@ -248,6 +248,14 @@ class WrapperTests(unittest.TestCase):
         supported = self.library.can_decode_dts_native_core()
         report = self.library.capability_report()
         self.assertEqual(report["dts_native_core"], supported)
+        if hasattr(self.library, "can_decode_dts_native_dual_mono"):
+            available = supported and self.library.abi >= (1, 41)
+            self.assertEqual(report["dts_native_dual_mono"], available)
+            self.assertEqual(report["dts_native_core_termination"], available)
+            with patch.object(self.library, "abi", (1, 40)):
+                for mode in ("native_mono_a_v1", "native_mono_b_v1"):
+                    with self.assertRaises(ooa.CapabilityError):
+                        self.library.dts_reader(presentation=mode)
         self.assertEqual(report["dts_native_vq"], self.library.can_decode_dts_native_vq())
         self.assertEqual(report["dts_native_x96"], self.library.can_decode_dts_native_x96())
         self.assertEqual(report["dts_native_xch"], self.library.can_decode_dts_native_xch())
@@ -1182,6 +1190,8 @@ class DtsReaderTests(unittest.TestCase):
                            for name in ("stereo", "96", "delay", "switch", "residual")}
             if cls.native_core or cls.native_express or (cls.features["dts_decode"] and cls.library.abi >= (1, 12)):
                 cls.core = (Path(directory) / "core-varying.dts").read_bytes()
+            if cls.native_core and cls.library.abi >= (1, 41):
+                cls.dual = (Path(directory) / "core-dual.dts").read_bytes()
             if cls.native_core or cls.features["dts_fixed_heights"]:
                 cls.raw = (Path(directory) / "fixed.dts").read_bytes()
                 cls.residual = (Path(directory) / "residual.dts").read_bytes()
@@ -1852,6 +1862,27 @@ class DtsReaderTests(unittest.TestCase):
             with reader.clone(frames[1][2].epoch) as resumed:
                 reader.close()
                 self.assertEqual(self.collect_dts(resumed.decode([coded[6144:]])), frames[1:])
+
+    def test_native_dual_mono_preroll(self):
+        if not self.native_core or self.library.abi < (1, 41):
+            self.skipTest("requires native Core dual mono")
+        size = len(self.dual) // 3
+        with self.library.dts_reader(presentation="native_core_v1") as stereo:
+            ref = self.collect_dts(stereo.decode([self.core]))
+        for ch, name in enumerate(("native_mono_a_v1", "native_mono_b_v1")):
+            with self.subTest(name=name), self.library.dts_reader(presentation=name) as reader:
+                first, mid, end = self.collect_dts(reader.decode([self.dual]))
+                self.assertEqual(first[2].planes, (ref[0][2].planes[ch],))
+                self.assertEqual((mid[2].start_sample, mid[2].sample_count, mid[1].core_padding_samples),
+                                 (512, 351, 31))
+                self.assertEqual((end[2].start_sample, end[2].sample_count, end[1].core_padding_samples),
+                                 (863, 193, 1))
+                self.assertEqual(mid[2].planes[0][:320] + end[2].planes[0][:192], ref[1][2].planes[ch])
+                reader.reset(start_sample=512, source_byte_offset=size)
+                reader.preroll(self.dual[:size])
+                self.assertEqual(reader.push(self.dual[size:size + 11]), (11, None))
+                with reader.clone(first[2].epoch) as copy:
+                    self.assertEqual(self.collect_dts(copy.decode([self.dual[size + 11:]])), [mid, end])
 
     def test_native_adpcm_preroll(self):
         if not self.native_vq:

@@ -48,7 +48,25 @@ void check_lfe(unsigned mode, unsigned spacing, const std::array<double, 512>& f
             reference[i * spacing + j] += input[i] * filter[j];
     for (unsigned i = 0; i < pcm.size(); ++i)
         CHECK(pcm[i] == static_cast<std::int32_t>(std::clamp(reference[i], -8388608.0, 8388607.0)));
+    // A 15-block tail cuts the final 64/128-phase interpolation cycle.
+    const auto partial = std::span(input).subspan(2 * count, count);
+    CoreLfe full, cut;
+    std::array<std::int32_t, samples> normal{};
+    std::array<std::int32_t, 15 * 32> tail{};
+    full.synthesize(partial, mode, normal);
+    cut.synthesize(partial, mode, tail);
+    CHECK(std::equal(tail.begin(), tail.end(), normal.begin()));
 #ifdef OOA_HAVE_DTS_VQ
+    std::array<std::int32_t, 2 * samples> high{};
+    std::array<std::int32_t, 2 * 15 * 32> high_tail{};
+    if (mode == 1) {
+        full.synthesize96(partial, high);
+        cut.synthesize96(partial, high_tail);
+    } else {
+        full.reference96(partial, high);
+        cut.reference96(partial, high_tail);
+    }
+    CHECK(std::equal(high_tail.begin(), high_tail.end(), high.begin()));
     if (mode == 1) {
         CoreLfe high;
         std::array<std::int32_t, samples * 2> doubled{};

@@ -54,8 +54,8 @@ void audio(Bits& b, unsigned revision, unsigned allocation = 3, bool predict = f
     }
 }
 
-Bytes embedded(unsigned revision, unsigned allocation = 3) {
-    auto packet = core(192 + 640);
+Bytes embedded(unsigned revision, unsigned allocation = 3, CoreWindow window = {}) {
+    auto packet = core(192 + 640, false, 16, 13, false, window);
     packet[10] |= 0x50;
     Bits tail;
     tail.put(32, 0x1d95f262); tail.put(12, 639); tail.put(4, revision);
@@ -180,6 +180,13 @@ void sample_clocks() {
         CHECK(alternate.decode(first).sample_rate == 96000);
     };
     for (const auto& unit : {embedded(1), embedded(8)}) compare(Mode::x96, unit, unit);
+    for (const auto allocation : {0u, 1u, 3u}) {
+        const auto full = CoreDecoder(Mode::x96).decode(embedded(8, allocation));
+        const auto tail = CoreDecoder(Mode::x96).decode(embedded(8, allocation, {9, 17}));
+        CHECK(tail && full && tail.frames == 2 * (288 + 17) && tail.core_padding_samples == 34);
+        CHECK(std::equal(tail.pcm.begin(), tail.pcm.begin() + 576 * 2, full.pcm.begin()));
+        CHECK(std::all_of(tail.pcm.begin() + 576 * 2, tail.pcm.end(), [](float x) { return !x; }));
+    }
     for (auto groups : {2u, 0x1fu}) {
         const auto first = access_unit(groups);
         const auto next = access_unit(groups, 13, true, true);

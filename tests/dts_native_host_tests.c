@@ -2,6 +2,7 @@
 // Native DTS presentations, prediction and worker snapshots.
 #include <ooa/ooa.h>
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -116,7 +117,9 @@ static ooa_dts_info verify(const ooa_frame* frame, uint64_t generation, uint32_t
     CHECK(info.intent == (points ? OOA_COMPLETE_SCENE : OOA_BASE_AUDIO));
     CHECK(info.signal_count == channels + points && info.element_count == 1 + points && info.update_count == points);
     ooa_dts_info details = INIT(ooa_dts_info);
-    CHECK(api.dts_frame_info(frame, &details) == OOA_OK && details.written_size >= sizeof(details));
+    CHECK(api.dts_frame_info(frame, &details) == OOA_OK);
+    CHECK(details.written_size == (details.required_size < sizeof(details) ? details.required_size : sizeof(details)));
+    CHECK(details.written_size >= offsetof(ooa_dts_info, hd_au_flags) + sizeof(details.hd_au_flags));
     CHECK(details.access_unit_bytes && details.access_unit_bytes <= size - offset && !details.compatibility_fallback);
     CHECK(details.profile == profile);
     CHECK(details.standard_heights == (channels == 12));
@@ -349,6 +352,56 @@ static void reject_packet(ooa_dts_reader* reader, uint32_t bytes, uint32_t stage
     CHECK(api.dts_push(reader, data, bytes, &used, &frame) == OOA_INVALID_STATE && !frame && !used);
     CHECK(api.dts_reset(reader, epoch, -samples, origin) == OOA_OK);
 }
+
+#if OOA_ABI_MINOR >= 41
+static void dual_mono(const char* dir) {
+    const uint32_t choices[] = {OOA_DTS_NATIVE_MONO_A_V1, OOA_DTS_NATIVE_MONO_B_V1};
+    const uint32_t counts[] = {512, 351, 193}, padding[] = {0, 31, 1};
+    ooa_dts_reader* stereo = create(OOA_DTS_NATIVE_CORE_V1, OOA_ACCESS_UNIT);
+    load(dir, "core-varying.dts");
+    const uint32_t bytes = size / 3;
+    ooa_frame* ref[2];
+    ref[0] = packet(stereo, 0, bytes);
+    ref[1] = packet(stereo, bytes, bytes);
+    CHECK(signal_at(ref[0], 0).samples[0] != signal_at(ref[0], 1).samples[0]);
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        ooa_dts_reader* r = create(choices[ch], OOA_BYTE_STREAM);
+        load(dir, "core-dual.dts");
+        uint32_t offset = 0;
+        int64_t start = -samples;
+        for (unsigned i = 0; i < 3; ++i) {
+            ooa_frame* frame = next(r, &offset, 1);
+            ooa_frame_info info = INIT(ooa_frame_info);
+            CHECK(api.frame_info(frame, &info) == OOA_OK && info.start_sample == start &&
+                  info.sample_count == counts[i] && info.source_byte_offset == origin + i * bytes);
+            ooa_dts_info d = {.struct_size = offsetof(ooa_dts_info, core_padding_samples),
+                              .core_padding_samples = UINT32_MAX};
+            CHECK(api.dts_frame_info(frame, &d) == OOA_OK && d.core_padding_samples == UINT32_MAX);
+            d.struct_size = sizeof(d);
+            CHECK(api.dts_frame_info(frame, &d) == OOA_OK && d.profile == OOA_DTS_CORE &&
+                  d.core_padding_samples == padding[i] && d.access_unit_bytes == bytes);
+            const float* expected = signal_at(ref[i != 0], ch).samples + (i == 2 ? 320 : 0);
+            const ooa_signal_view mono = plane(frame, 0, counts[i]);
+            CHECK(info.signal_count == 1 && mono.signal_id == OOA_CENTRE + 1);
+            CHECK(!memcmp(mono.samples, expected, (counts[i] - padding[i]) * sizeof(float)));
+            for (unsigned j = counts[i] - padding[i]; j < counts[i]; ++j) CHECK(mono.samples[j] == 0);
+            start += counts[i];
+            api.frame_release(frame);
+        }
+        api.dts_destroy(r);
+        r = create(choices[ch], OOA_ACCESS_UNIT);
+        load(dir, "core-varying.dts");
+        reject_packet(r, bytes, OOA_STAGE_BASE);
+        api.dts_destroy(r);
+    }
+    load(dir, "core-dual.dts");
+    CHECK(api.dts_reset(stereo, epoch, 0, origin) == OOA_OK);
+    reject_packet(stereo, bytes, OOA_STAGE_BASE);
+    api.dts_destroy(stereo);
+    api.frame_release(ref[0]);
+    api.frame_release(ref[1]);
+}
+#endif
 
 #if OOA_ABI_MINOR >= 19
 static void core_extension(const char* dir, const char* fixture, uint32_t presentation,
@@ -586,6 +639,15 @@ int main(int argc, char** argv) {
         if (enabled) reject_config(p, 0, 1, OOA_INVALID_ARGUMENT);
         else reject_config(p, 0, 0, OOA_UNSUPPORTED);
     }
+#if OOA_ABI_MINOR >= 41
+    if (api.abi_minor >= 41) {
+        if (enabled) dual_mono(argv[1]);
+        else {
+            reject_config(OOA_DTS_NATIVE_MONO_A_V1, 0, 0, OOA_UNSUPPORTED);
+            reject_config(OOA_DTS_NATIVE_MONO_B_V1, 0, 0, OOA_UNSUPPORTED);
+        }
+    }
+#endif
     if (!enabled) return 0;
 #if OOA_ABI_MINOR >= 19
     // FFmpeg 9.1 -flags +bitexact. Last channel, first/middle/last sample in Q23.

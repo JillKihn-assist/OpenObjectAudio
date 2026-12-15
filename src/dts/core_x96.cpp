@@ -159,14 +159,14 @@ struct Set {
                     }
             }
             // The predictor's input is the reconstructed residual only.
-            std::copy_n(blocks.end() - 4, 4, history[i].begin());
+            std::copy_n(pcm[base + i].begin() + start + count - 4, 4, history[i].begin());
         }
     }
 };
 } // namespace
 
 void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external,
-                                    std::span<const unsigned> groups, bool crc, bool sync_each) {
+                                    std::span<const unsigned> groups, unsigned blocks, bool crc, bool sync_each) {
     Fields header{BitReader(data)};
     if (header.read(32) != 0x1d95f262) throw "invalid_dts_x96_sync"sv;
     const auto header_size = external ? header.read(6) + 1 : header.read(12) + 1;
@@ -239,7 +239,7 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
             set.side_info(bits);
             if (crc) bits.read(16);
             set.audio(bits, pcm, start, n * 8, sync_each, noise96_);
-            set.reconstruct(output.x96, history, start, n * 8);
+            set.reconstruct(output.x96, history, start, std::min(n * 8, blocks - start));
             start += n * 8;
         }
         first_channel += counts[i];

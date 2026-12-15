@@ -120,6 +120,7 @@ build-core/ooa_streams decode dts-xll-core audio.dtshd bed.f32le --preroll 1
 | C 接口呈现 | 命令行 | 交付内容 |
 | --- | --- | --- |
 | `OOA_DTS_NATIVE_CORE_V1` | `ooa_streams decode dts-core` | Core 本身的具名声道，摘要为 `native_core` |
+| `OOA_DTS_NATIVE_MONO_A_V1`、`OOA_DTS_NATIVE_MONO_B_V1` | `ooa_streams decode dts-mono-a` 或 `dts-mono-b` | ABI 1.41，选择 A 或 B，摘要分别为 `native_mono_a` 与 `native_mono_b` |
 | `OOA_DTS_NATIVE_ES_V1` | `ooa_streams decode dts-es` | ABI 1.19，解出独立后中置，摘要为 `native_es` |
 | `OOA_DTS_NATIVE_96_24_V1` | `ooa_streams decode dts-96-24` | ABI 1.19，使用 D.9 与 VQ 表，摘要为 `native_96_24` |
 | `OOA_DTS_NATIVE_HRA_V1` | `ooa_streams decode dts-hra` | ABI 1.20，使用含 D.2.2 的标准表和 VQ 表，摘要为 `native_hra` |
@@ -129,7 +130,7 @@ build-core/ooa_streams decode dts-xll-core audio.dtshd bed.f32le --preroll 1
 
 以上呈现均要求每个 AU 带可解码的 Core，遇到不支持的编码工具时停止。无 Core 的独立 XLL 主床使用下节入口。各呈现的能力查询见[宿主接口](../HOST_API.md#dts-的-c-接口)。
 
-**Core 信号。** 支持编码版本 0–7 的常规帧、AMODE 0 和 2–9、完整的八块子组。解码器处理线性、块码、Huffman、瞬态比例变化和联合编码，进行 32 子带定点合成，在 Q23 域还原和差声道。LFE 按 D.8 的 512 抽头滤波器进行 64 或 128 倍插值。输出处于播放增益之前。Core 的旧 CRC 字段按位宽跳过，子组同步字和样本总数参与校验。双单声道和终止帧待支持。带内嵌 XCh、X96 或 XXCH 的输入可显式选择 `dts-core`。解码器在最后一个主声道同步字之后校验扩展边界，输出主声道的采样率和布局。选择 `dts-hra` 可解出内嵌或外置 XXCH 的后环绕。
+**Core 信号。** 支持编码版本 0–7，AMODE 0 至 9。解码器处理线性、块码、Huffman、瞬态比例变化和联合编码，进行 32 子带定点合成，在 Q23 域还原和差声道。LFE 按 D.8 的 512 抽头滤波器进行 64 或 128 倍插值。输出处于播放增益之前。Core 的旧 CRC 字段按位宽跳过，子组同步字和样本总数参与校验。带内嵌 XCh、X96 或 XXCH 的输入可显式选择 `dts-core`。解码器在最后一个主声道同步字之后校验扩展边界，输出主声道的采样率和布局。选择 `dts-hra` 可解出内嵌或外置 XXCH 的后环绕。
 
 **XCh。** AMODE 9 的内嵌 XCh 使用主组子帧时序，单独解出 Cs。显式 ES 在声道和差还原后按矩阵标志从 Ls 和 Rs 扣除 Cs 的等功率分量。XLL 重建沿用折叠前的参考约定，按各组的下混矩阵撤销混合。
 
@@ -149,6 +150,21 @@ X = R + clip24(floor(C′ / 2^(24 − P + L) + 0.5)) × 2^L
 差值及折叠中间量可以超出 P 位。全速 PCM 须落在 P 位有符号范围内。按原始扬声器身份选取参考。在侧环绕加后环绕的 7.1 布局（掩码 `0x7a7`）中，Core 环绕对应侧环绕，后环绕独立编码。Ls、Rs 与 Lss、Rss 并存时，Core 环绕只对应 Ls、Rs。测量表配置下，`LFF=2` 的 64 倍定点参考用于恢复 LFE 差值。在不含差值的 AU 上也推进滤波历史。`LFF=1` 的 128 倍低频仅支持独立编码。
 
 **历史。** 重置后的合成器从零历史开始。即使当前 XLL 帧为独立编码，仍推进每路 Core 的滤波历史。精确切入需要提供前序 AU。原生路径可从流首直接合成首个残差帧，下面关于冷启动兼容床降级的规则适用于 DCA。
+
+### 双单声道和终止帧
+
+[TS 102 114 表 5-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 将 AMODE 1 定义为两个单声道节目 A 和 B。读取器先还原两个节目的联合编码子带，再对选定节目进行合成并绑定到中置。LFE 保持独立输出。普通 Core 和 A/B 选择各有独立入口。
+
+```sh
+ooa_streams inspect dts dialogue.dts
+ooa_streams decode dts-mono-b dialogue.dts second.f32le
+```
+
+[第 5.4.2 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的编码窗口为 `32 × (NBLKS + 1)`。终止帧允许 6 至 128 个块，SHORT 取 0 至 30，在窗口末尾追加 `SHORT + 1` 个零样本对齐画面。内嵌 X96 的输出时钟和对齐长度均翻倍。`ooa_streams inspect dts` 用 Core 时钟报告窗口 `core_samples`、对齐长度 `core_padding_samples` 与两者之和 `core_output_samples`。[C 接口](../HOST_API.md#dts-core-节目和对齐)与 Python 则按输出时钟报告。
+
+[第 5.5、5.6 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=38)的最后一个子组按八块读取编码数据，PSC 标明其中的有效块数。OOA 要求 PSC 与窗口余数一致，核对 DSYNC，只让有效块推进预测和滤波历史。连续两个终止帧分别对齐。当前覆盖独立 Core 和内嵌 XCh、X96、XXCH。带 ExSS 的终止帧、DCA 后端与 IEC 61937 定周期封装保持原范围。
+
+[对照程序](../../tests/dts_core_reference.py)将六条独立左右声道的编码流改标为 A+B，分别解出两个节目，98,304 个样本与独立运行的 FFmpeg 9.1 定点输出一致。[终止帧测试](../../tests/dts_core_tests.cpp)将 246 组自写立体声和 5.1 窗口与长帧前缀逐样本比较。实际发行流的末组编码与连续帧边界仍待核对。
 
 ## XLL 跨包缓冲
 

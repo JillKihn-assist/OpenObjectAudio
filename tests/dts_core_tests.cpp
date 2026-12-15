@@ -51,6 +51,41 @@ void history() {
     CHECK(peak > 0.1f && peak < 0.2f && sub > 0.001f && sub < 0.01f);
 }
 
+void termination() {
+    // The transport still codes eight samples per subband. A complete
+    // 128-block frame contains the same prefix as every shorter window.
+    for (const bool surround : {false, true}) {
+        const auto make = [&](unsigned blocks, unsigned pad) {
+            return core(1280, surround, 13, 13, true, {blocks, pad});
+        };
+        const auto reference = CoreDecoder{}.decode(make(128, 0));
+        CHECK(reference && reference.frames == 4096);
+        for (unsigned n = 6; n <= 128; ++n) {
+            const auto pad = 1 + n % 31;
+            const auto tail = CoreDecoder{}.decode(make(n, pad));
+            CHECK(tail && tail.frames == n * 32 + pad && tail.speakers == reference.speakers);
+            CHECK(tail.pcm.size() == tail.frames * tail.channels);
+            const auto boundary = tail.pcm.begin() + n * 32 * tail.channels;
+            CHECK(std::equal(tail.pcm.begin(), boundary, reference.pcm.begin()));
+            CHECK(std::all_of(boundary, tail.pcm.end(), [](float sample) { return sample == 0; }));
+        }
+    }
+    // Two consecutive termination AUs carry the same alternating samples
+    // as one ordinary frame. Neither coded fill nor padding enters the QMF.
+    CoreDecoder reader;
+    const auto first = reader.decode(core(192, false, 16, 13, false, {10, 31}));
+    const auto last = reader.decode(core(192, false, 16, 13, false, {6, 1}));
+    const auto normal = CoreDecoder{}.decode(core());
+    CHECK(first && last && first.frames == 351 && last.frames == 193);
+    CHECK(std::equal(last.pcm.begin(), last.pcm.end() - 2, normal.pcm.begin() + 640));
+    auto bad = core(192, false, 16, 13, false, {10, 1});
+    bad[5] += 4; // Eleven blocks declared, two valid samples in the last group.
+    CHECK(CoreDecoder{}.decode(bad).failure == DtsDecodeFailure::corrupt);
+    bad = core();
+    bad[25] |= 4; // Nonzero PSC in the first subframe.
+    CHECK(CoreDecoder{}.decode(bad).failure == DtsDecodeFailure::corrupt);
+}
+
 // Tables 6-17, 6-1 and 6-21. Only the extension boundary is consumed
 // for compatible playback. The payload after each header is opaque.
 Bytes extended(unsigned id, unsigned offset = 168, bool legacy = false) {
@@ -148,6 +183,7 @@ void reject() {
 
 int main() {
     history();
+    termination();
     compatible_mix();
     extension_boundaries();
     reject();

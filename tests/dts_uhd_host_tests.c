@@ -2121,7 +2121,8 @@ static void pbr_frame(const ooa_frame* frame, unsigned au, unsigned rate, uint64
     CHECK(d.active_ids[0] == ((1u << 7) | (1u << 11)) && d.available_ids[0] == d.active_ids[0]);
     CHECK(object_at(d.uhd_objects, 0)->object_id == (au % 2 ? 11u : 7u));
     d.struct_size = sizeof(d);
-    CHECK(api.dts_frame_info(frame, &d) == OOA_OK && d.written_size == sizeof(d));
+    CHECK(api.dts_frame_info(frame, &d) == OOA_OK &&
+          d.written_size >= offsetof(ooa_dts_info, uhd_pbr) + sizeof(d.uhd_pbr));
     const ooa_dts_uhd_pbr* p = &d.uhd_pbr;
     /* AU 6 carries all but the last four bytes of AU 7's audio. */
     const unsigned payload[][8] = {

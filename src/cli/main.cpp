@@ -801,6 +801,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_uhd_presentation_scale", dts_scale_supported(api, OOA_DTS_UHD_SCALE_TABLE_25) &&
                                                    dts_scale_supported(api, OOA_DTS_UHD_SCALE_TEXT_19)},
                      {"dts_native_core", dts_hd_supported(api, native_objects)},
+                     {"dts_native_dual_mono", api.abi_minor >= 41 && dts_hd_supported(api, native_objects)},
+                     {"dts_native_core_termination", api.abi_minor >= 41 && dts_hd_supported(api, native_objects)},
                      {"dts_native_vq", api.abi_minor >= 18 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_VQ)},
                      {"dts_native_x96", api.abi_minor >= 19 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_X96)},
                      {"dts_native_xch", api.abi_minor >= 19 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_XCH)},

@@ -458,6 +458,14 @@ class Library:
         """Whether native Core, Core-backed XLL, fixed-height and HD object readers are available."""
         return self._dts_capability(17, DTS_NATIVE_CORE)
 
+    def can_decode_dts_native_dual_mono(self) -> bool:
+        """Whether a native reader can select programme A or B from AMODE 1."""
+        return self._dts_capability(41, DTS_NATIVE_CORE)
+
+    def can_decode_dts_native_core_termination(self) -> bool:
+        """Whether native Core supports partial groups and alignment at the end of a sequence."""
+        return self._dts_capability(41, DTS_NATIVE_CORE)
+
     def can_decode_dts_native_xll(self) -> bool:
         """Whether native_xll_v1 decodes an independent XLL bed without a Core stream."""
         return self._dts_capability(25, DTS_NATIVE_XLL)
@@ -648,6 +656,8 @@ class Library:
                 "dts_hd_objects_v1": self.can_decode_dts_hd_objects(),
                 "dts_hd_expanded_sources": self.can_decode_dts_hd_expanded_sources(),
                 "dts_native_core": self.can_decode_dts_native_core(),
+                "dts_native_dual_mono": self.can_decode_dts_native_dual_mono(),
+                "dts_native_core_termination": self.can_decode_dts_native_core_termination(),
                 "dts_native_xll": self.can_decode_dts_native_xll(),
                 "dts_native_xll_clone": self.can_clone_dts_native_xll(),
                 "dts_native_vq": self.can_decode_dts_native_vq(),
@@ -731,7 +741,7 @@ class Library:
         point spatial controls (1.34), point reference screens and radii (1.35),
         object metadata and user adjustments (1.36), presentation loudness and DRC metadata (1.37),
         UHD XLL peak bit rate buffering and decoder preroll (1.39),
-        and embedded Express stereo mixes (1.40).
+        embedded Express stereo mixes (1.40), dual mono and Core termination (1.41).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,

@@ -36,26 +36,33 @@ struct Bits {
     }
 };
 
-// TS 102 114 §5. Two 256-sample subframes, one active subband per
+struct CoreWindow {
+    unsigned blocks{16}, padding{};
+};
+
+// TS 102 114 §5. One group per subframe, one active subband per
 // primary channel. Signed 8-bit samples, no predictors or Huffman coding.
 inline Bytes core(unsigned size = 192, bool surround = false, unsigned amplitude = 16,
-                  unsigned frequency_code = 13, bool with_lfe = true) {
+                  unsigned frequency_code = 13, bool with_lfe = true, CoreWindow window = {}) {
     const unsigned channels = surround ? 5 : 2;
     const bool subwoofer = surround && with_lfe;
+    const unsigned groups = (window.blocks + 7) / 8;
     Bits b;
     b.put(32, 0x7ffe8001);
-    b.put(7, 0x7e); b.put(7, 15); b.put(14, size - 1);
+    b.put(7, window.padding ? (window.padding - 1) << 1 : 0x7e);
+    b.put(7, window.blocks - 1); b.put(14, size - 1);
     b.put(6, surround ? 9 : 2); b.put(4, frequency_code); b.put(5, 29);
     b.put(10, 0); b.put(2, subwoofer ? 2 : 0); b.put(2, 0);
     b.put(4, 7); b.put(11, 0);
-    b.put(4, 1); b.put(3, channels - 1);
+    b.put(4, groups - 1); b.put(3, channels - 1);
     b.put(5 * channels, 0);
     for (unsigned c = 0; c < channels; ++c) b.put(5, 1);
     b.put(5 * channels, 0);
     for (unsigned c = 0; c < 2 * channels; ++c) b.put(3, 6);
     for (unsigned c = 0; c < channels; ++c) b.put(24, 0xffffff);
-    for (unsigned block = 0; block < 2; ++block) {
-        b.put(5 + 2 * channels, 0);
+    for (unsigned block = 0; block < groups; ++block) {
+        b.put(2, 0); b.put(3, block + 1 == groups ? window.blocks % 8 : 0);
+        b.put(2 * channels, 0);
         for (unsigned c = 0; c < channels; ++c) b.put(10, 11 << 5);
         for (unsigned c = 0; c < channels; ++c) b.put(7, 110);
         if (subwoofer) {
@@ -71,6 +78,12 @@ inline Bytes core(unsigned size = 192, bool surround = false, unsigned amplitude
     }
     b.data.resize(size);
     return b.data;
+}
+
+inline Bytes dual_mono(unsigned amplitude, CoreWindow window = {}) {
+    auto bytes = core(192, false, amplitude, 13, false, window);
+    bytes[8] = (bytes[8] & 0x3f) | 0x40; // Table 5-4, A+B
+    return bytes;
 }
 
 // Retag a single big-endian Core AU with the 36-byte, single-asset

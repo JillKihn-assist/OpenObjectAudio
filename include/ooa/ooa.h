@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 40u
+#define OOA_ABI_MINOR 41u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1532,7 +1532,12 @@ enum {
        asset's embedded stereo pair as FL/FR, reporting OOA_DTS_EXPRESS.
        Requires LBR_FLAG_STEREO_DOWNMIX. Missing mix: OOA_UNSUPPORTED.
        Programme selection, preroll and cloning follow the original bed. */
-    OOA_DTS_NATIVE_EXPRESS_STEREO_V1 = 15
+    OOA_DTS_NATIVE_EXPRESS_STEREO_V1 = 15,
+    /* ABI 1.41 with OOA_DTS_NATIVE_CORE. Select A or B from AMODE 1.
+       Output centre and optional separate LFE. Keep required_flags and
+       object_count zero. Other AMODE values return OOA_UNSUPPORTED. */
+    OOA_DTS_NATIVE_MONO_A_V1 = 16,
+    OOA_DTS_NATIVE_MONO_B_V1 = 17
 };
 /* ABI 1.14. How HD point contributions were removed from the bed. */
 enum {
@@ -1744,6 +1749,10 @@ typedef struct {
        keeps its sample interval and object metadata, with base_decoded
        and scene_bound both zero. All fields are zero outside UHD PBR. */
     ooa_dts_uhd_pbr uhd_pbr;
+    /* ABI 1.41. Alignment samples following a native Core termination
+       window, per channel at the output rate. Included in sample_count.
+       Zero on normal frames and on all other carriers. */
+    uint32_t core_padding_samples;
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.

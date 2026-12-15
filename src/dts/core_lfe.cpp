@@ -34,6 +34,7 @@ void CoreLfe::synthesize(std::span<const std::int32_t> input, unsigned lfe_mode,
             for (unsigned i = 0; i < taps; ++i)
                 value += history_[i] * filter[i * factor + phase];
             *out++ = static_cast<std::int32_t>(std::clamp(value, -8388608.0, 8388607.0));
+            if (out == pcm.end()) return; // The last phase cycle may be partial.
         }
     }
 }
@@ -49,6 +50,7 @@ void CoreLfe::reference(std::span<const std::int32_t> input, std::span<std::int3
                 value += std::int64_t{history_[i]} * tables::lfeFixed[i * 64 + phase];
             const auto rounded = (value + (1 << 22)) >> 23;
             *out++ = static_cast<std::int32_t>(std::clamp<std::int64_t>(rounded, -8388608, 8388607));
+            if (out == pcm.end()) return;
         }
     }
 }
@@ -68,14 +70,14 @@ void CoreLfe::double_rate(std::span<std::int32_t> pcm, std::int64_t weight) {
 void CoreLfe::synthesize96(std::span<const std::int32_t> input, std::span<std::int32_t> pcm) {
     // For LFF 1, floating-point X96 impulse probes give phases at 1/4
     // and 3/4 of the interval between successive Core samples.
-    synthesize(input, 1, pcm.last(input.size() * 128));
+    synthesize(input, 1, pcm.last(pcm.size() / 2));
     double_rate(pcm, 1 << 21);
 }
 
 void CoreLfe::reference96(std::span<const std::int32_t> input, std::span<std::int32_t> pcm) {
     // TS 102 114 §6.2.4.7 places the 2x stage after 64x reconstruction.
     // XLL residual probes give complementary Q23 weights 2097471 and 6291137.
-    reference(input, pcm.last(input.size() * 64));
+    reference(input, pcm.last(pcm.size() / 2));
     double_rate(pcm, 2097471);
 }
 #endif

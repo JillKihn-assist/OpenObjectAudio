@@ -96,6 +96,7 @@ with library.dts_reader(
 | `"hd_mode1_v1"` | `library.can_decode_dts_mode1()` | ABI 1.13。仅接收 7.1.4 床与 1、2 或 4 个带显式折叠系数的 Mode 1 点对象 |
 | `"hd_objects_v1"` | `library.can_decode_dts_hd_objects()` | ABI 1.14。覆盖上一行，另支持 5.1 床与 1 个显式折叠的 D0 点，或 7.1.4 床与 2 个按位置估算折叠系数的 Mode 0 D1 点。ABI 1.15 可增加 [D0 前方三分量和 D4 混合折叠](#dts-hd-实验性对象场景) |
 | `"native_core_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。原生解码 Core 声道。带 ExSS 的 AU 也只交付 Core 声道 |
+| `"native_mono_a_v1"`、`"native_mono_b_v1"` | `library.can_decode_dts_native_dual_mono()` | ABI 1.41。分别选择 AMODE 1 的 A 或 B 节目，输出中置和可选的 LFE |
 | `"native_xll_core_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。解码携带 Core 的主 XLL 声道床，按需将 Core 信号与 XLL 残差相加。保留对象折叠。ABI 1.19 支持高采样率 XLL |
 | `"native_xll_v1"` | `library.can_decode_dts_native_xll()` | ABI 1.25。[独立 XLL 声道床](#独立-xll-声道床)，最多 8 声道，`profile` 为 `"hd_ma"` |
 | `"native_96_24_v1"` | `library.can_decode_dts_native_x96()` | ABI 1.19。解码带 X96 扩展的 Core，按 88.2 或 96 kHz 交付从有符号 Q23 归一化的声道 PCM，`profile` 为 `"core_96_24"` |
@@ -150,6 +151,7 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `uhd_default_channel_mask` | ABI 1.31 起，默认 AP 仅有声道床活动时的表 B-5 扬声器掩码。其他 `uhd_xll` 帧为 0。旧库和其他 profile 返回 `None` |
 | `uhd_objects` | ABI 1.36 起，当前已解析的[对象属性与交互范围](#dts-uhd-对象属性与交互范围)。旧库和其他 profile 返回 `()` |
 | `uhd_static_metadata` | ABI 1.37 起，`uhd_xll` 和 `uhd_ace` 按 AP 原始编号给出[呈现响度与动态范围参数](#dts-uhd-呈现响度与动态范围参数)。当前无记录、旧库和其他 profile 返回 `()` |
+| `core_padding_samples` | ABI 1.41 起，返回原生 Core [终止帧](formats/dts.md#双单声道和终止帧)的对齐样本数，已计入 `sample_count`。普通帧与旧库返回 0 |
 | `uhd_pbr` | ABI 1.39 起，使用[峰值码率缓冲](#dts-uhd-xll-峰值码率缓冲)的 XLL 帧返回 `DtsUhdPbr`。普通帧和旧库返回 `None` |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。非 UHD 的声道呈现和 ABI 1.11 之前的库在这两个字段上均给出 `None`。UHD 类型 0 的声道床保留对象 ID。
@@ -166,7 +168,7 @@ ABI 1.28 起，`uhd_xll` 帧提供从 `uhd_presentation_count` 到 `uhd_waveform
 
 `library.can_decode_dts_native_core()` 单独查询 `OOA_CAP_DTS_DECODE` 的 `OOA_DTS_NATIVE_CORE` 标志。结果对应 `library.capability_report()["dts_native_core"]`，ABI 1.17 之前的库返回 `False`。原生后端与 FFmpeg DCA 可独立构建。`library.capabilities()["dts_decode"]` 仍表示 DCA 能力。仅含原生后端时请显式选择上表中的原生呈现，默认的 `"auto"` 需要 DCA。
 
-Core、`"native_xll_core_v1"` 与 HRA 呈现要求每个 AU 带有受支持的 Core。当前接受 AMODE 0、2 至 9 的完整 Core 帧。`"native_core_v1"` 可提取带内嵌扩展的兼容 Core。选择 `"native_hra_v1"` 可解出内嵌或外置 XXCH 的后环绕，输出顺序按扬声器身份固定。`"native_96_24_v1"` 和 `"native_es_v1"` 分别要求 X96 和 XCh 扩展，输入普通 Core 时返回 `unsupported`。原生 XLL 主床支持[混合精度的分层及并行逆下混](formats/dts.md#分层与并行逆下混)，64 倍 LFE 残差另需 VQ 构建。详细格式边界见 [DTS](formats/dts.md)。
+Core、`"native_xll_core_v1"` 与 HRA 呈现要求每个 AU 带有受支持的 Core。常规声道床接受 AMODE 0、2 至 9。AMODE 1 须显式选择节目。`"native_core_v1"` 可提取带内嵌扩展的兼容 Core。选择 `"native_hra_v1"` 可解出内嵌或外置 XXCH 的后环绕，输出顺序按扬声器身份固定。`"native_96_24_v1"` 和 `"native_es_v1"` 分别要求 X96 和 XCh 扩展，输入普通 Core 时返回 `unsupported`。原生 XLL 主床支持[混合精度的分层及并行逆下混](formats/dts.md#分层与并行逆下混)，64 倍 LFE 残差另需 VQ 构建。详细格式边界见 [DTS](formats/dts.md)。
 
 `"native_hra_v1"` 要求 44.1 或 48 kHz Core 和内嵌 XXCH 或匹配的 ExSS 扩展。XBR 修正子带信号，XXCH 扩展声道，X96 将输出采样率加倍到 88.2 或 96 kHz。以 `frame.info().sample_rate` 和 `frame.copy().elements[0].speakers` 读取实际时钟和声道顺序。缺少构建能力时，创建读取器抛出 `ooa.CapabilityError`，其 `feature` 为 `"native_hra_v1"`。具备该能力的读取器收到仅含 Core 的 AU 时，解码返回 `unsupported`。
 
@@ -180,6 +182,8 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求每个 AU 带有受支持的 C
 
 | Python 查询 | `capability_report()` 顶层字段 | `OOA_CAP_DTS_DECODE` 查询标志 |
 | --- | --- | --- |
+| `library.can_decode_dts_native_dual_mono()` | `dts_native_dual_mono` | ABI 1.41。查询 `OOA_DTS_NATIVE_CORE` 并核对库版本 |
+| `library.can_decode_dts_native_core_termination()` | `dts_native_core_termination` | ABI 1.41。原生 Core 终止帧与最后一个部分子组 |
 | `library.can_decode_dts_native_vq()` | `dts_native_vq` | ABI 1.18。`OOA_DTS_NATIVE_VQ`。支持 ADPCM 预测、高频矢量量化（VQ）和 XLL 低频定点参考 |
 | `library.can_clone_dts_native_core()` | `dts_native_clone` | ABI 1.18。`OOA_DTS_NATIVE_CORE` 与 `OOA_SCENE_CLONEABLE` 按位或。适用于原生 Core、带 Core 的 XLL、HRA 与 Express 呈现，封装同时检查 `dts_clone` 入口 |
 | `library.can_decode_dts_native_x96()` | `dts_native_x96` | ABI 1.19。单独查询 `OOA_DTS_NATIVE_X96`。需要 D.9 合成表与 VQ 表 |

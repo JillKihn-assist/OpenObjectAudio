@@ -13,7 +13,7 @@ namespace ooa::dts {
 // arrangement or sample clock requires a reset, including during preroll.
 class CoreDecoder {
 public:
-    enum class Output { core, xll, fixed_heights, objects, x96, es, hra };
+    enum class Output { core, xll, fixed_heights, objects, x96, es, hra, mono_a, mono_b };
     explicit CoreDecoder(Output output = Output::core, core::JointCoding coding = core::JointCoding::automatic)
         : output_(output), subbands_(coding) {}
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit, bool preroll = false);

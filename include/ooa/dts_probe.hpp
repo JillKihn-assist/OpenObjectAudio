@@ -22,6 +22,7 @@ struct DtsFrame {
     unsigned sample_rate{}, blocks{}, samples{}; // Core clock and coding window (32 samples/block).
     bool termination{};
     unsigned short_code{}; // Raw SHORT. Termination padding is separate from the coding window.
+    [[nodiscard]] unsigned padding_samples() const noexcept { return termination ? short_code + 1 : 0; }
     unsigned audio_mode{}, lfe{}, rate_code{}; // AMODE, LFF, RATE.
     unsigned encoder_version{}; // VERNUM. Values above 7 indicate an incompatible revision.
     bool extension_present{};

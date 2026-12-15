@@ -28,6 +28,13 @@ auto hra(const Bytes& bytes) {
 void presentation() {
     const auto plain = hra(packet(xxch({.embedded = false})));
     const auto folded = hra(packet(xxch()));
+    CoreDecoder reader(CoreDecoder::Output::hra);
+    CHECK(reader.decode(embedded_xxch()));
+    auto next = reader;
+    const auto full = reader.decode(embedded_xxch());
+    const auto tail = next.decode(xxch_core(xxch(), 196, {13, 7}));
+    CHECK(full && tail && tail.frames == 423 && tail.channels == 8 && tail.core_padding_samples == 7);
+    CHECK(std::equal(tail.pcm.begin(), tail.pcm.begin() + 416 * 8, full.pcm.begin()));
     auto pairs = packet(xxch());
     pairs[12] |= 0x30; // C.3.5: SUMF and SUMS on the primary pairs
     const auto sums = hra(pairs);

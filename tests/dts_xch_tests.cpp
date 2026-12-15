@@ -24,6 +24,8 @@ int contribution(int cs) {
 
 void discrete() {
     CoreDecoder compatible, es{CoreDecoder::Output::es}, direct{CoreDecoder::Output::es};
+    const auto tail = CoreDecoder(CoreDecoder::Output::es).decode(xch(0, {11, 3}));
+    CHECK(tail && tail.frames == 355 && tail.speakers == order && tail.core_padding_samples == 3);
     // Q23 Cs samples measured with FFmpeg +bitexact, including filter history.
     constexpr int pulse[]{1789259, 377396, 212940};
     for (unsigned frame = 0; frame < 3; ++frame) {
@@ -34,6 +36,7 @@ void discrete() {
         CHECK(base && base.channels == 6);
         CHECK(decoded && decoded.profile == DtsPcmProfile::es && decoded.speakers == order);
         CHECK(decoded.frames == 512 && decoded.sample_rate == 48000 && decoded.channels == 7);
+        if (!frame) CHECK(std::equal(tail.pcm.begin(), tail.pcm.begin() + 352 * 7, decoded.pcm.begin()));
         CHECK(q23(decoded, 250, 6) == pulse[frame]);
         bytes[12] ^= 0xc0; // Table 5-17: change PCMR from 5 to 6, clearing ES.
         const auto plain = direct.decode(bytes);

@@ -74,6 +74,8 @@ struct ooa_dts_reader {
 #endif
 #ifdef OOA_HAVE_DTS_CORE
         case OOA_DTS_NATIVE_CORE_V1: native.emplace(ooa::dts::CoreDecoder::Output::core); break;
+        case OOA_DTS_NATIVE_MONO_A_V1: native.emplace(ooa::dts::CoreDecoder::Output::mono_a); break;
+        case OOA_DTS_NATIVE_MONO_B_V1: native.emplace(ooa::dts::CoreDecoder::Output::mono_b); break;
         case OOA_DTS_NATIVE_XLL_CORE_V1: native.emplace(ooa::dts::CoreDecoder::Output::xll); break;
         case OOA_DTS_NATIVE_HD_OBJECTS_V1: native.emplace(ooa::dts::CoreDecoder::Output::objects); break;
         case OOA_DTS_NATIVE_FIXED_HEIGHTS_V1: native.emplace(ooa::dts::CoreDecoder::Output::fixed_heights); break;
@@ -394,6 +396,7 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
         return fail(r, OOA_BINDING_UNRESOLVED, OOA_STAGE_BINDING, "DTS scene binding failed", r.bytes);
 
     metadata.profile = static_cast<uint32_t>(pcm.profile);
+    metadata.core_padding_samples = pcm.core_padding_samples;
     metadata.standard_heights = pcm.standard_heights;
     metadata.compatibility_fallback = pcm.compatibility_fallback;
     metadata.hd_fold = static_cast<uint32_t>(pcm.hd_fold);
@@ -552,7 +555,7 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
                !(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES && c.presentation == OOA_DTS_HD_OBJECTS_V1)) {
         return OOA_UNSUPPORTED;
     }
-    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_EXPRESS_STEREO_V1)
+    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_MONO_B_V1)
         return OOA_INVALID_ARGUMENT;
     if (c.presentation == OOA_DTS_NATIVE_ACE_V1) {
 #ifndef OOA_HAVE_DTS_ACE
@@ -577,7 +580,8 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
     if (express) return OOA_UNSUPPORTED;
 #endif
 #ifndef OOA_HAVE_DTS_CORE
-    if (c.presentation >= OOA_DTS_NATIVE_CORE_V1 && c.presentation <= OOA_DTS_NATIVE_HRA_V1)
+    if ((c.presentation >= OOA_DTS_NATIVE_CORE_V1 && c.presentation <= OOA_DTS_NATIVE_HRA_V1) ||
+        c.presentation == OOA_DTS_NATIVE_MONO_A_V1 || c.presentation == OOA_DTS_NATIVE_MONO_B_V1)
         return OOA_UNSUPPORTED;
 #else
 #if !defined(OOA_HAVE_DTS_X96) || !defined(OOA_HAVE_DTS_VQ)

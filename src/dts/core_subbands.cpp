@@ -69,11 +69,13 @@ constexpr SpeakerRole es_order[]{SpeakerRole::centre, SpeakerRole::front_left, S
 // of primary channels in the coding header. LFE is coded separately.
 std::span<const SpeakerRole> primary_order(unsigned mode) {
     using enum SpeakerRole;
+    static constexpr SpeakerRole programmes[]{centre, centre};
     static constexpr SpeakerRole stereo[]{front_left, front_right};
     static constexpr SpeakerRole front[]{centre, front_left, front_right};
     static constexpr SpeakerRole rear[]{centre, front_left, front_right, back_centre};
     switch (mode) {
     case 0: return std::span(front).first<1>();
+    case 1: return programmes;
     case 2: case 3: case 4: return stereo;
     case 5: return front;
     case 6: return std::span(rear).subspan<1>();
@@ -373,8 +375,11 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
     history_.resize(output.roles.size());
 #endif
     output.channels.resize(output.roles.size());
-    for (auto& channel : output.channels) channel.resize(frame.blocks);
-    output.lfe.resize(frame.blocks * frame.lfe / 4);
+    // Tables 5-28/29 still store a complete group for a partial tail.
+    // PSC counts the samples that contribute to synthesis in that group.
+    const unsigned coded_blocks = (frame.blocks + 7) & ~7u;
+    for (auto& channel : output.channels) channel.resize(coded_blocks);
+    output.lfe.resize(coded_blocks * frame.lfe / 4);
     std::array<Channel, 7> storage{};
     std::array<unsigned, 16> group_counts{};
 
@@ -386,7 +391,9 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
         for (unsigned sf = 0; sf < subframes; ++sf) {
             if (!first) {
                 group_counts[sf] = input.read(2) + 1;
-                if (input.read(3) || start + group_counts[sf] * 8 > frame.blocks)
+                const auto partial = input.read(3);
+                const auto expected = sf + 1 == subframes ? frame.blocks % 8 : 0u;
+                if (partial != expected || start + group_counts[sf] * 8 > coded_blocks)
                     throw "invalid_dts_core_subframe"sv;
             }
             const auto groups = group_counts[sf];
@@ -424,7 +431,7 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
 #ifdef OOA_HAVE_DTS_VQ
             // A jointly coded band can become independently predicted in the next frame.
             for (unsigned i = first; i < limit; ++i)
-                std::copy_n(output.channels[i].begin() + end - 4, 4, history_[i].begin());
+                std::copy_n(output.channels[i].begin() + std::min(end, frame.blocks) - 4, 4, history_[i].begin());
 #endif
             start = end;
         }
@@ -432,7 +439,7 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
     };
     read_channels(bits, std::span(storage).first(count), 0);
     if (crc) bits.read(16);
-    if (read_subframes(bits, 0, count) != frame.blocks) throw "invalid_dts_core_block_count"sv;
+    if (read_subframes(bits, 0, count) != coded_blocks) throw "invalid_dts_core_block_count"sv;
     std::span<const std::uint8_t> embedded;
     if (frame.extension_present)
         embedded = extension(frame, bytes, offset_bytes + (bits.bits.position() + 7) / 8);
@@ -484,12 +491,17 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
         if (!(bytes[10] & 1)) history96_.clear();
         history96_.resize(output.roles.size());
         decode_extension(output, exss ? external.x96 : embedded, exss,
-                         std::span(group_counts).first(subframes), crc, sync_each);
+                         std::span(group_counts).first(subframes), frame.blocks, crc, sync_each);
 #else
         throw "unsupported_dts_x96"sv;
 #endif
     } else {
         history96_.clear();
+    }
+    if (coded_blocks != frame.blocks) {
+        for (auto& channel : output.channels) channel.resize(frame.blocks);
+        for (auto& channel : output.x96) channel.resize(frame.blocks);
+        output.lfe.resize((frame.blocks * frame.lfe + 3) / 4);
     }
     return output;
 }

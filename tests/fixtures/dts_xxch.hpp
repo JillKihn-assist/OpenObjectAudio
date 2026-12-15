@@ -243,8 +243,8 @@ inline Bytes xxch_exss(bool in_core, Bytes rear, XxchLayer layer, bool correct_r
 }
 
 // 196 bytes align the syncword on both 32-bit and 28-bit boundaries.
-inline Bytes xxch_core(const Bytes& payload, unsigned offset = 196) {
-    auto bytes = core(offset + static_cast<unsigned>(payload.size()), true, 7);
+inline Bytes xxch_core(const Bytes& payload, unsigned offset = 196, CoreWindow window = {}) {
+    auto bytes = core(offset + static_cast<unsigned>(payload.size()), true, 7, 13, true, window);
     bytes[10] |= 0xd0; // EXT_AUDIO_ID 6 with EXT_AUDIO set.
     std::ranges::copy(payload, bytes.begin() + offset);
     return bytes;

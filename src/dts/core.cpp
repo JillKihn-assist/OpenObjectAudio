@@ -76,13 +76,17 @@ CoreExtensions read_extensions(const DtsAccessUnitResult& unit, std::span<const 
     return streams;
 }
 
-DtsPcmResult interleave(unsigned rate, unsigned frames, std::span<const CorePlane> planes, DtsPcmProfile profile) {
+DtsPcmResult interleave(unsigned rate, unsigned frames, unsigned padding,
+                        std::span<const CorePlane> planes, DtsPcmProfile profile) {
     DtsPcmResult result;
     result.profile = profile;
     result.sample_rate = rate;
-    result.frames = frames;
+    // §5.4.2. Alignment follows synthesis. Keep the zero tail out of
+    // predictor and filter history for a possible second termination AU.
+    result.core_padding_samples = padding;
+    result.frames = frames + padding;
     result.channels = static_cast<unsigned>(planes.size());
-    result.pcm.resize(frames * planes.size());
+    result.pcm.resize(result.frames * planes.size());
     constexpr SpeakerRole order[]{front_left, front_right, centre, lfe, surround_left, surround_right,
                                   back_centre, side_left, side_right, rear_left, rear_right};
     for (auto role : order) {
@@ -107,9 +111,13 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
     const auto& frame = unit.core;
-    if (!unit.has_core() || frame.termination || frame.blocks % 8 || frame.encoder_version > 7)
-        return {.error = "expected a DTS Core frame of complete subsubframes",
-                .failure = Failure::unsupported};
+    if (!unit.has_core() || frame.encoder_version > 7)
+        return {.error = "expected a supported DTS Core frame", .failure = Failure::unsupported};
+    const bool dual = output_ == Output::mono_a || output_ == Output::mono_b;
+    if (dual != (frame.audio_mode == 1))
+        throw dual ? std::string_view("unsupported_dts_core_missing_dual_mono")
+                   : std::string_view("unsupported_dts_core_select_dual_mono");
+    if (frame.termination && unit.has_hd()) throw std::string_view("unsupported_dts_hd_termination");
     const bool bed = output_ == Output::xll || output_ == Output::fixed_heights || output_ == Output::objects;
     const auto& asset = unit.hd.assets[0];
     auto exss = bytes.subspan(unit.exss_offset);
@@ -152,10 +160,10 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
         // Table 7-15. StreamConstruction 3 carries both components in
         // Core, so there is no ExSS asset to signal the component mask.
         const unsigned components = unit.has_hd() ? asset.component_mask : 0x003;
-        if (rate_ && (hra_components_ != components || hra_blocks_ != frame.blocks))
+        if (rate_ && (hra_components_ != components || (!frame.termination && hra_blocks_ && hra_blocks_ != frame.blocks)))
             throw std::string_view("unsupported_dts_hra_programme_change");
         hra_components_ = components;
-        hra_blocks_ = frame.blocks;
+        if (!frame.termination) hra_blocks_ = frame.blocks;
     }
     CoreExtension extension = CoreExtension::none;
     if (output_ == Output::x96 || !external.x96.empty()) extension = CoreExtension::x96;
@@ -192,6 +200,9 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
     std::vector<CorePlane> planes;
     planes.reserve(roles.size() + (lff_ != 0));
     for (std::size_t ch = 0; ch < roles.size(); ++ch) {
+        // Both programmes participate in joint coding. Select only after
+        // the subband decoder has reconstructed the shared bands.
+        if (dual && ch != (output_ == Output::mono_b ? 1u : 0u)) continue;
         auto& plane = planes.emplace_back(roles[ch], std::vector<std::int32_t>(frames));
         auto pcm = std::span(plane.samples);
         if (double_rate) {
@@ -248,7 +259,7 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
         const auto profile = hra ? DtsPcmProfile::hd_hra :
                              output_ == Output::x96 ? DtsPcmProfile::core_96_24 :
                              xch ? DtsPcmProfile::es : DtsPcmProfile::core;
-        auto result = interleave(rate_, frames, planes, profile);
+        auto result = interleave(rate_, frames, frame.padding_samples() * (double_rate ? 2 : 1), planes, profile);
         result.compatibility_fallback = waiting;
         failed_ = false;
         return result;

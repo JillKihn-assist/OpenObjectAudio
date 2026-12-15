@@ -9,9 +9,9 @@ namespace dts_fixture {
 
 // TS 102 114 §6.4. The 5.1 compatibility mix and Cs use two 256-sample
 // subframes. A moving pulse in Cs is independent of the surround tones.
-inline Bytes xch(unsigned frame) {
+inline Bytes xch(unsigned frame, CoreWindow window = {}) {
     constexpr unsigned primary = 192, extra = 128;
-    auto bytes = core(primary + extra, true, 10 + frame % 5);
+    auto bytes = core(primary + extra, true, 10 + frame % 5, 13, true, window);
     bytes[10] |= 0x10; // EXT_AUDIO, ID 0
     bytes[11] |= 1;
     bytes[12] |= 0x40; // PCMR = 5 (24-bit ES)

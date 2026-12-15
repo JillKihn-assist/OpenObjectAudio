@@ -19,7 +19,7 @@ PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x",
 NATIVE_PRESENTATIONS = {"native_core_v1": 5, "native_xll_core_v1": 6, "native_hd_objects_v1": 7,
                         "native_fixed_heights_v1": 8, "native_96_24_v1": 9, "native_es_v1": 10,
                         "native_hra_v1": 11, "native_express_v1": 12, "native_ace_v1": 13, "native_xll_v1": 14,
-                        "native_express_stereo_v1": 15}
+                        "native_express_stereo_v1": 15, "native_mono_a_v1": 16, "native_mono_b_v1": 17}
 EXPRESS_PRESENTATIONS = ("native_express_v1", "native_express_stereo_v1")
 PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2, "hd_mode1_v1": 3, "hd_objects_v1": 4,
                  **NATIVE_PRESENTATIONS}
@@ -100,7 +100,8 @@ class Info(C.Structure):
                              ("uhd_presentation_mask", U32), ("uhd_presentation_index", U32),
                              ("uhd_waveform_count", U32), ("uhd_studios", UhdStudio * 32),
                              ("uhd_default_representation", U32), ("uhd_default_channel_mask", U32),
-                             ("uhd_objects", Array), ("uhd_static_metadata", Array), ("uhd_pbr", UhdPbrStruct)]
+                             ("uhd_objects", Array), ("uhd_static_metadata", Array), ("uhd_pbr", UhdPbrStruct),
+                             ("core_padding_samples", U32)]
 
 
 class AceInfo(C.Structure):
@@ -252,6 +253,7 @@ class DtsInfo:
     uhd_objects: tuple[DtsUhdObject, ...] = ()
     uhd_static_metadata: tuple[DtsUhdStaticMetadata, ...] = ()
     uhd_pbr: DtsUhdPbr | None = None
+    core_padding_samples: int = 0  # Alignment at the output rate, included in sample_count.
 
 
 def _drc_profile(p: UhdDrcProfileStruct) -> DtsUhdDrcProfile:
@@ -368,7 +370,8 @@ class DtsFrame(NativeFrame):
                        uhd_presentation_indices=selected, uhd_presentation_index=index, uhd_waveform_count=waveforms,
                        uhd_studios=studios, uhd_default_representation=representation,
                        uhd_default_channel_mask=channel_mask, uhd_objects=objects, uhd_static_metadata=static_metadata,
-                       uhd_pbr=pbr)
+                       uhd_pbr=pbr, core_padding_samples=info.core_padding_samples
+                       if _has_field(info, "core_padding_samples") else 0)
 
     def ace_info(self) -> DtsAceInfo:
         """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
@@ -456,6 +459,9 @@ class DtsReader:
     available (ABI 1.15). Both support preroll and deliver all points.
     The native presentations (ABI 1.17) decode Core, the XLL bed, fixed
     7.1.4 or HD objects independently of the FFmpeg DCA backend.
+    ABI 1.41 adds native_mono_a_v1 and native_mono_b_v1 to select one
+    programme from a dual-mono Core. DtsInfo.core_padding_samples counts
+    the trailing alignment samples included in a Core termination frame.
     While XLL is buffering, native_xll_core_v1 and native_hd_objects_v1
     can deliver a same-rate Core or ES bed with compatibility_fallback.
     Read the current frame's speakers. For fixed heights or a higher
@@ -554,6 +560,9 @@ class DtsReader:
                 raise CapabilityError(presentation)
             if library.can_decode_dts_hd_expanded_sources():
                 config.required_flags = DTS_HD_EXPANDED_SOURCES
+        elif presentation in ("native_mono_a_v1", "native_mono_b_v1"):
+            if not library.can_decode_dts_native_dual_mono():
+                raise CapabilityError(presentation)
         elif presentation == "native_96_24_v1":
             if not library.can_decode_dts_native_x96():
                 raise CapabilityError(presentation)

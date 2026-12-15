@@ -137,6 +137,7 @@ void declarations() {
     put(data, 39, 7, 5);
     const auto tail = probe_dts_frame(data).frame;
     CHECK(tail.termination && tail.short_code == 17 && tail.blocks == 6 && tail.samples == 192);
+    CHECK(tail.padding_samples() == 18);
 
     auto large = exss(true, 4096, 1048576);
     const auto result = probe_dts_frame(large, true);
@@ -167,6 +168,7 @@ void malformed() {
         reject(Bytes(data).first(14));
     };
     field(33, 5, 30); // SHORT in normal frame.
+    field(32, 1, 0); // A termination frame needs a deficit code.
     field(39, 7, 4);
     field(39, 7, 16); // Non-power-of-two normal block count.
     field(66, 4, 15);

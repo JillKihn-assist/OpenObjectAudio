@@ -145,15 +145,32 @@ void intensity() {
     // D.3 indices 65 and 63 have Q17 gains 138840 and 123740.
     CHECK(out.channels[1][0][2] == 699849 && out.channels[1][1][2] == -1399698);
     CHECK(out.channels[1][0][3] == -199526);
+    // A and B share high bands through JOINX. Deliver only the selected
+    // programme as centre, with the separately coded LFE unchanged.
+    auto dual = joint();
+    dual[8] = (dual[8] & 0x3f) | 0x40;
+    const auto both = dts::CoreDecoder{}.decode(joint());
+    using Mode = dts::CoreDecoder::Output;
+    for (auto mode : {Mode::mono_a, Mode::mono_b}) {
+        const auto mono = dts::CoreDecoder(mode).decode(dual);
+        CHECK(mono && mono.speakers == std::vector<SpeakerRole>({SpeakerRole::centre, SpeakerRole::lfe}));
+        CHECK(mono.frames == both.frames && both.channels == 3);
+        for (unsigned i = 0; i < mono.frames; ++i) {
+            CHECK(mono.pcm[i * 2] == both.pcm[i * 3 + (mode == Mode::mono_b)]);
+            CHECK(mono.pcm[i * 2 + 1] == both.pcm[i * 3 + 2]);
+        }
+    }
+    dual[12] |= 0x20; // SUMF is incompatible with independent programmes.
+    CHECK(dts::CoreDecoder(Mode::mono_b).decode(dual).failure == DtsDecodeFailure::corrupt);
     reject(joint(125), "invalid_dts_core_scale");
     reject(joint(104, 2), "invalid_dts_core_joint_source");
 }
 
 // The first frame sends a 16-sample vector on the left and shares its
 // high band with the right. The next sends only two predictor indices.
-Bytes history_frame(bool predicted) {
+Bytes history_frame(bool predicted, unsigned blocks = 16) {
     Bits b;
-    b.put(32, 0x7ffe8001); b.put(7, 0x7e); b.put(7, 15); b.put(14, 95);
+    b.put(32, 0x7ffe8001); b.put(7, blocks == 16 ? 0x7e : 0); b.put(7, blocks - 1); b.put(14, 95);
     b.put(6, 2); b.put(4, 13); b.put(5, 29);
     b.put(13, predicted); b.put(1, 0); b.put(4, 7); b.put(11, 0);
     b.put(4, 0); b.put(3, 1);
@@ -162,7 +179,7 @@ Bytes history_frame(bool predicted) {
     b.put(6, predicted ? 0 : 1); b.put(4, 0); // JOINX, THUFF
     for (unsigned i = 0; i < 4; ++i) b.put(3, 6);
     for (unsigned i = 0; i < 2; ++i) b.put(24, 0xffffff);
-    b.put(2, 1); b.put(3, 0);
+    b.put(2, 1); b.put(3, blocks % 8);
     if (predicted) {
         b.put(6, 0b001001); b.put(24, 0); // PMODE, two PVQ=0
         b.put(30, 0); // No residual bits
@@ -210,6 +227,17 @@ void vector_codebooks() {
     const auto warm = read(predicted);
     CHECK(warm.channels[0][0][2] == -530240 && warm.channels[1][0][2] == -561665);
     CHECK(warm.channels[0][15][2] == -162114 && warm.channels[1][15][2] == -171722);
+    // Predictor 0 sees the final four valid samples in each channel,
+    // including the joint band. The discarded VQ suffix must not leak in.
+    const auto tail = read(history_frame(false, 9));
+    const auto next = read(history_frame(true, 11));
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        const auto& x = vector.channels[ch];
+        CHECK(tail.channels[ch].size() == 9 && next.channels[ch].size() == 11);
+        const auto predicted0 = (9928LL * x[8][2] - 2618LL * x[7][2] - 1093LL * x[6][2] -
+                                 1263LL * x[5][2] + 4096) >> 13;
+        CHECK(next.channels[ch][0][2] == predicted0);
+    }
     dts::CoreDecoder stream;
     CHECK(stream.decode(history_frame(false)));
     stream.reset();

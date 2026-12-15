@@ -49,6 +49,7 @@ struct DtsPcmResult {
     std::vector<DtsPoint> objects{}; // Separate mono planes, one position per AU.
     DtsDecodeFailure failure{};
     std::size_t error_offset{}; // Relative to this AU.
+    unsigned core_padding_samples{}; // Included in frames, per channel at the output sample rate.
     explicit operator bool() const noexcept { return profile != DtsPcmProfile::unknown; }
 };
 
