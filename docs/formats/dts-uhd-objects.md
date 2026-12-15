@@ -53,11 +53,33 @@ CLI 先顺序解码并渲染整条音轨，建立[稀疏检查点](../HOST_API.m
 3. [`decode_dts_uhd_xll`](../../include/ooa/dts_uhd_xll.hpp) 读取 `0x40` 公共头及其后声道集。[表 4-2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=32) 将 XLL 的块内导航值定义为首条波形的声道索引。`0x41` 含一组，`0x42` 含两组，后者的声道索引跨组连续，NAVI 位于块尾。传入的逻辑块索引可以与传输次序不同。
 4. [场景绑定](../../src/dts/uhd_scene.cpp) 按逻辑音频块索引和声道索引匹配解码平面。每条波形须有对象引用，允许多个活动对象同时引用。活动对象的每个已登记索引生成一个 `MonoObject`。PCM 保留原始振幅，线性增益由对象状态承载。输出帧拥有平面和运动数据。预测帧要求时间轴编号一致、采样位置连续。发生错误、跳转或切流后，重置目录和场景解码器，从同步帧恢复。
 
-输出属于呈现级整体缩放之前的对象场景。依据 [TS 103 491 §7.5.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=73)，呈现级解码器在缺省情况下还需计算整体缩放。OOA 保留每条源的原始 PCM，由通用场景渲染器应用一次对象增益。测试验证该合同，未覆盖呈现级防饱和、厂商渲染或 TS 103 584 全流程等价。
+## 呈现增益
 
-显式呈现增益由同步帧给出，后续预测帧继承。[表 7-5 与 §7.5.2.2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=73) 分别使用 −25 dB 和 −19 dB 作为起点。同一码值对应的振幅相差近一倍。C 读取器及其上层工具遇到显式增益时返回 `unsupported_dts_uhd_presentation_scale`。
+同步帧可携带四个布局档位的呈现增益，预测帧沿用最近的表。[TS 103 491 V1.2.1 第 73 页](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=73)中，表 7-5 与 §7.5.2.2 对五位码的起点相差 6 dB。OOA 提供两种显式规则。编码器约定未知时保留默认的严格模式。
 
-`ooa_streams inspect dts-uhd-objects` 可以单独检查缩放前的场景。存在显式增益时，`presentation_scale.applied` 为 `false`。`layouts` 按 11、7、5、2 个全频声道列出原码 `code` 与来源 `from_channels`。缺项继承上一个更大的档位，最高档缺省时以 `unity: true` 表示单位增益。四档都省略时采用解码器推导模式，输出中省略 `presentation_scale`。
+| `--dts-scale` | 有显式表的帧 | 码值 19 | 码值 25 |
+| --- | --- | --- | --- |
+| `strict`（默认） | 返回 `unsupported_dts_uhd_presentation_scale` | — | — |
+| `table-25` | 按表 7-5 的计算式，码值减 25 dB | −6 dB | 0 dB |
+| `text-19` | 依 §7.5.2.2，码值减 19 dB | 0 dB | +6 dB |
+
+选择已知的编码规则后，可以检查元数据、选择对象或分段导出。
+
+```sh
+ooa inspect input.dtsuhd --dts-scale table-25
+ooa render film.mp4 --stream 1 --dts-scale table-25 --target 5.1.2 -o speakers.wav
+ooa render input.dtsuhd --dts-scale text-19 --dts-object 7 --target binaural --ranges ranges.txt -o points.wav
+```
+
+[§7.5.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=72) 按目标全频声道数选择 2、5、7 或 11 档。恰好匹配时用本档，介于两档时向上取。例如 5.1.2 有七路全频，7.1.2 有九路，分别取 7 和 11 档。省略的档位继承相邻较大档，最大档省略时取单位增益。OOA 对超过 11 路全频的输出沿用 11 档，双耳按两耳取 2 档。这两处是 OOA 的边界约定。
+
+码值 0 是有效码。线性乘数按 `10^(dB/20)` 用双精度计算。每帧先合成各对象并平滑扬声器增益，再将呈现增益应用到当帧混音，最后进入延迟和滤波。原始 PCM、逐对象增益与历史尾音保持原值。正增益可能产生超过满幅的浮点样本，输出端应保留余量。
+
+四档全省略时，三种模式均保留原有电平。规范要求的解码器自主缩放、定点舍入和厂商等价性尚待验证。
+
+- `ooa_streams inspect dts-uhd-objects` 展示缩放前的场景。`presentation_scale.applied` 为 `false`，`layouts` 按码流顺序 11、7、5、2 给出原码与继承来源。
+- `ooa capabilities` 的 `dts_uhd_presentation_scale` 报告手动映射能力。完整 CLI 在输入行记录显式规则 `dts_scale`。有表的帧在 `presentation_scale` 中按宿主顺序 2、5、7、11 报告 `codes` 和 `gains`，缺席的原码为 `null`。同一场景可送往不同输出布局，各自选择乘数。
+- [C 和 C++ 接口](../HOST_API.md#dts-uhd-呈现增益)及 [Python 封装](../PYTHON.md#dts-uhd-呈现缩放)支持与对象选择、点索引规则、重置和快照组合使用。
 
 ## 对象组
 
@@ -155,4 +177,4 @@ ooa render input.dtsuhd --dts-source-index count --dts-object 7 --target 5.1 -o 
 - 场景路径限定单位半径的活动源。测试将全部 32 个平滑码写入合成同步帧，核对解码系数及 5.1 逐样本输出；另以预测帧核对对象重排、立即切换与非零平滑的互换。完整 DTS 点声源渲染器、商业编码器互通与硬件输出需另行验证。
 - [混合码流](../../tests/fixtures/dts_uhd_multipoint.hpp) 含一个三点共用波形的对象和一个独立中置对象。测试核对两条源波形、四个元素、点与对象的两级重排、位置继承、从前方转到环绕时的中置叠加和 5.1 全部样本。重复或越界的索引、截断的更新字段在元数据阶段返回错误。
 - [对象组测试](../../tests/dts_uhd_groups_tests.cpp) 核对嵌套掩码、成员替换、静态组继承和无效引用。共享波形用例在 5.1 布局中逐样本核对两个不同平滑系数的对象从分居左右到同时出现在左前方时的叠加电平。[点活动测试](../../tests/dts_uhd_point_activity_tests.cpp) 逐样本比较 5 → 3 → 5 点和 5 → 3 → 4 点的 5.1 输出，两种 4 点索引编码分别恢复左右环绕中的一路。[元数据测试](../../tests/dts_uhd_objects_tests.cpp) 覆盖 1 至 60 点、位宽继承与同步重置，以及两种位宽恰好读完相同位数却产生不同坐标的歧义输入。
-- [码流检查测试](../../tests/streams_cli.py) 覆盖全部 16 种呈现增益有无组合、预测帧继承及同步重置。渲染例外、扩展渲染参数、交互、分布式静态元数据和对象响度超出当前范围。
+- [码流检查测试](../../tests/streams_cli.py) 覆盖全部 16 种呈现增益有无组合、预测帧继承及同步重置。[渲染测试](../../tests/dts_cli.py)用双极性信号与平滑系数的解析响应核对两套换算规则，另将滤波前已缩放的输入送入双耳渲染，逐样本核对跨帧输出。渲染例外、扩展渲染参数、交互、分布式静态元数据和对象响度超出当前范围。
