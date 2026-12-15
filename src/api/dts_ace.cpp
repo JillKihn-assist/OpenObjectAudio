@@ -44,6 +44,7 @@ void AceStream::bind(const dts::ace::Packet& packet) {
 
 void AceStream::remember(const DtsUhdFrame& header) {
     pending_bytes = static_cast<uint32_t>(header.frame_bytes);
+    pending_static = decoder.format().static_metadata;
     info.sync_frame = header.sync_frame;
     const auto& stats = decoder.allocation_stats();
     for (unsigned i = 0; i < stats.models.size(); ++i)

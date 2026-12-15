@@ -723,7 +723,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
     json::array rates;
     for (const int rate : truehd_rates)
         if (truehd_rate_supported(api, rate)) rates.emplace_back(rate);
-    const bool uhd_metadata = api.abi_minor >= 36 && features.at("dts_uhd_objects").as_bool();
+    const bool uhd = features.at("dts_uhd_objects").as_bool();
     object report = {{"type", "capabilities"},
                      {"truehd_compatibility_rates", std::move(rates)},
                      {"scene_adapt_bed", scene_adapt_bed_supported(api)},
@@ -738,10 +738,11 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                                         OOA_DTS_UHD_REM | OOA_LAYOUT_MIX_SMOOTHING)},
                      {"dts_uhd_point_rem", api.abi_minor >= 33 &&
                                            supports(api, OOA_CAP_DTS_UHD_OBJECTS, OOA_DTS_UHD_REM | OOA_POINT_LAYOUT_MIXES)},
-                     {"dts_uhd_point_controls", api.abi_minor >= 34 && supports(api, OOA_CAP_DTS_UHD_OBJECTS)},
-                     {"dts_uhd_point_geometry", api.abi_minor >= 35 && supports(api, OOA_CAP_DTS_UHD_OBJECTS)},
-                     {"dts_uhd_object_metadata", uhd_metadata},
-                     {"dts_uhd_adjustments", uhd_metadata},
+                     {"dts_uhd_point_controls", api.abi_minor >= 34 && uhd},
+                     {"dts_uhd_point_geometry", api.abi_minor >= 35 && uhd},
+                     {"dts_uhd_object_metadata", api.abi_minor >= 36 && uhd},
+                     {"dts_uhd_adjustments", api.abi_minor >= 36 && uhd},
+                     {"dts_uhd_static_metadata", api.abi_minor >= 37 && uhd},
                      {"dts_uhd_source_index", dts_source_index_supported(api, OOA_DTS_UHD_INDEX_LAST) &&
                                               dts_source_index_supported(api, OOA_DTS_UHD_INDEX_COUNT)},
                      {"dts_uhd_new_points", dts_new_points_supported(api, OOA_DTS_UHD_NEW_POINT_DEFAULTS) &&

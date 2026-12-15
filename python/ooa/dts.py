@@ -64,6 +64,24 @@ class UhdObjectStruct(C.Structure):
         "max_azimuth_delta", "max_elevation_delta")] + [("integrated_loudness", F64)]
 
 
+class UhdMeasurementStruct(C.Structure):
+    _fields_ = [("loudness_code", U32), ("asset_type", U32), ("measurement_type", U32),
+                ("integrated_loudness", F64)]
+
+
+class UhdDrcProfileStruct(C.Structure):
+    _fields_ = [("curve_present", U32), ("curve_index", U32), ("curve_code", U32), ("smoothing_present", U32),
+                ("smoothing_codes", U32 * 6), ("curve_parameters", F64 * 7), ("smoothing_parameters", F64 * 6)]
+
+
+class UhdStaticMetadataStruct(C.Structure):
+    _fields_ = [(name, U32) for name in (
+        "struct_size", "presentation_index", "packet_count", "packet_bytes", "packets_received",
+        "update", "reused", "complete", "nominal", "measurement_count", "available_measurements",
+        "offline_present", "offline")] + [("measurements", UhdMeasurementStruct * 16),
+                                        ("profiles", UhdDrcProfileStruct * 3)]
+
+
 class Info(C.Structure):
     _fields_ = OUT_HEADER + [("profile", U32), ("compatibility_fallback", U32),
                              ("standard_heights", U32), ("access_unit_bytes", U32),
@@ -74,7 +92,7 @@ class Info(C.Structure):
                              ("uhd_presentation_mask", U32), ("uhd_presentation_index", U32),
                              ("uhd_waveform_count", U32), ("uhd_studios", UhdStudio * 32),
                              ("uhd_default_representation", U32), ("uhd_default_channel_mask", U32),
-                             ("uhd_objects", Array)]
+                             ("uhd_objects", Array), ("uhd_static_metadata", Array)]
 
 
 class AceInfo(C.Structure):
@@ -149,6 +167,42 @@ class DtsUhdObject:
 
 
 @dataclass(frozen=True)
+class DtsUhdMeasurement:
+    """Integrated loudness for one asset type within an audio presentation."""
+    loudness_code: int
+    asset_type: int
+    measurement_type: int
+    integrated_loudness: float
+
+
+@dataclass(frozen=True)
+class DtsUhdDrcProfile:
+    """Signalled curve and smoothing data, in TS 103 491 Tables 7-15 and 7-8 order."""
+    curve_index: int | None = None
+    curve_code: int | None = None
+    curve_parameters: tuple[float, ...] = ()
+    smoothing_codes: tuple[int, ...] | None = None
+    smoothing_parameters: tuple[float, ...] = ()
+
+
+@dataclass(frozen=True)
+class DtsUhdStaticMetadata:
+    """Snapshot of one presentation. measurement_count is declared, len(measurements) is available."""
+    presentation_index: int
+    packet_count: int
+    packet_bytes: int
+    packets_received: int
+    update: bool
+    reused: bool
+    complete: bool
+    nominal: bool
+    measurement_count: int
+    offline: bool | None
+    measurements: tuple[DtsUhdMeasurement, ...]
+    profiles: tuple[DtsUhdDrcProfile, ...]
+
+
+@dataclass(frozen=True)
 class DtsInfo:
     """Backend profile and the actual presentation delivered for one access unit."""
     profile: str
@@ -176,6 +230,29 @@ class DtsInfo:
     uhd_default_representation: int | None = None  # Annex B type for this AU, 0 for a bed or undetermined.
     uhd_default_channel_mask: int | None = None  # Table B-5 speaker bits for a pure default bed.
     uhd_objects: tuple[DtsUhdObject, ...] = ()
+    uhd_static_metadata: tuple[DtsUhdStaticMetadata, ...] = ()
+
+
+def _drc_profile(p: UhdDrcProfileStruct) -> DtsUhdDrcProfile:
+    index = p.curve_index if p.curve_present else None
+    return DtsUhdDrcProfile(index, p.curve_code if index == 15 else None,
+                            tuple(p.curve_parameters) if index == 15 else (),
+                            tuple(p.smoothing_codes) if p.smoothing_present else None,
+                            tuple(p.smoothing_parameters) if p.smoothing_present else ())
+
+
+def _uhd_static_metadata(values: Array) -> tuple[DtsUhdStaticMetadata, ...]:
+    result = []
+    for i in range(values.count):
+        r = UhdStaticMetadataStruct.from_address(values.data + i * values.stride)
+        measurements = tuple(DtsUhdMeasurement(m.loudness_code, m.asset_type, m.measurement_type, m.integrated_loudness)
+                             for m in r.measurements[:r.available_measurements])
+        result.append(DtsUhdStaticMetadata(
+            r.presentation_index, r.packet_count, r.packet_bytes, r.packets_received,
+            bool(r.update), bool(r.reused), bool(r.complete), bool(r.nominal), r.measurement_count,
+            bool(r.offline) if r.offline_present else None, measurements,
+            tuple(_drc_profile(p) for p in r.profiles) if r.complete else ()))
+    return tuple(result)
 
 
 def _uhd_objects(values: Array) -> tuple[DtsUhdObject, ...]:
@@ -238,7 +315,7 @@ class DtsFrame(NativeFrame):
             scale_mask = info.uhd_scale_mask
             scale_codes = tuple(c if scale_mask & (1 << i) else None for i, c in enumerate(info.uhd_scale_codes))
         count = selectable = selected = index = waveforms = representation = channel_mask = None
-        studios = objects = ()
+        studios = objects = static_metadata = ()
         if profile == "uhd_xll" and _has_field(info, "uhd_waveform_count"):
             count = info.uhd_presentation_count
             selectable = _ids((info.uhd_selectable_mask,))
@@ -255,13 +332,15 @@ class DtsFrame(NativeFrame):
                 channel_mask = info.uhd_default_channel_mask
             if _has_field(info, "uhd_objects"):
                 objects = _uhd_objects(info.uhd_objects)
+        if profile in ("uhd_xll", "uhd_ace") and _has_field(info, "uhd_static_metadata"):
+            static_metadata = _uhd_static_metadata(info.uhd_static_metadata)
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
                        available, active, fold, declarations, position_ids, static_fields, core_residual,
                        bool(flags & HD_XLL_MUTED), bool(flags & HD_XLL_FADE_IN), scale_mode, scale_mask, scale_codes,
                        uhd_presentation_count=count, uhd_selectable_indices=selectable,
                        uhd_presentation_indices=selected, uhd_presentation_index=index, uhd_waveform_count=waveforms,
                        uhd_studios=studios, uhd_default_representation=representation,
-                       uhd_default_channel_mask=channel_mask, uhd_objects=objects)
+                       uhd_default_channel_mask=channel_mask, uhd_objects=objects, uhd_static_metadata=static_metadata)
 
     def ace_info(self) -> DtsAceInfo:
         """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
@@ -340,6 +419,8 @@ class DtsReader:
     ABI 1.36 accepts one UhdAdjustment per distinct object ID (0..223).
     The decoder checks the stream's limits when the object becomes active.
     Reset and clone preserve the adjustments.
+    ABI 1.37 reports static loudness and DRC parameters for XLL presentations
+    and ACE full mixes in DtsInfo.uhd_static_metadata. They leave PCM unchanged.
     hd_mode1_v1 requires a 7.1.4 bed with explicit fold rows. hd_objects_v1 also
     accepts a 5.1 bed or position-based folds and enables expanded sources when
     available (ABI 1.15). Both support preroll and deliver all points.

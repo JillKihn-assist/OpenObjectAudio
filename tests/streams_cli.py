@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from truehd_render_clock import stream
+from dts_cli import static_metadata
 from dts_express import wrap, content, subwoofer, tonal
 from fixtures.dts_lbr_residual import chunk
 
@@ -498,6 +499,19 @@ class StreamFiles(unittest.TestCase):
             snap_angle=0, arc_cap=True, excluded=[], excluded_positions=[],
             spreads=[dict(begin=0, end=512, first=18, second=24),
                      dict(begin=512, end=1024, first=90, second=60)]))
+
+    def test_uhd_static_metadata_at_sync_and_prediction(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        raw = (self.src.parent / 'static.dtsuhd').read_bytes()
+        frames = self.invoke('dts-uhd-objects', raw)
+        self.assertEqual([r['sync'] for r in frames], [True, False, True, False, True, False, False])
+        self.assertEqual([r['uhd_static_metadata'] for r in frames], [static_metadata(i) for i in range(7)])
+        # Enter at the unchanged sync without an earlier set to reuse.
+        cold = self.invoke('dts-uhd-objects', raw[frames[2]['offset']:])
+        for i, frame in enumerate(cold[:2]):
+            expected, = static_metadata(i)
+            expected['update'] = False
+            self.assertEqual(frame['uhd_static_metadata'], [expected])
 
     def test_uhd_authored_object_properties_survive_prediction(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)

@@ -13,6 +13,7 @@
 enum { samples = 1024, max_units = 256 };
 static ooa_api_v1 api;
 static uint32_t channels, rate, units, offsets[max_units + 1];
+static int static_ld;
 static uint8_t bytes[2048 * max_units];
 static float* reference;
 
@@ -61,6 +62,34 @@ static void short_view(const ooa_frame* frame) {
     CHECK(view.channel_count == channels && view.coded_roles[0] == UINT32_MAX);
 }
 
+#if OOA_ABI_MINOR >= 37
+static void verify_static(const ooa_dts_info* dts, unsigned i) {
+    CHECK(dts->written_size >= offsetof(ooa_dts_info, uhd_static_metadata) + sizeof(ooa_array));
+    const ooa_array rows = dts->uhd_static_metadata;
+    if (i == 4) {
+        CHECK(!rows.count); /* Final sync clears the previous measurement. */
+        return;
+    }
+    const ooa_dts_uhd_static_metadata* md = rows.data;
+    CHECK(rows.count == 1 && md && md->struct_size >= sizeof(*md) && md->struct_size <= rows.stride);
+    CHECK(!md->presentation_index && md->packet_count == 1 && !md->packet_bytes && md->packets_received == 1);
+    CHECK(md->update && !md->reused && md->complete && md->nominal && !md->offline_present);
+    CHECK(md->measurement_count == 1 && md->available_measurements == 1);
+    const ooa_dts_uhd_measurement* m = md->measurements;
+    const int second = i >= 2;
+    CHECK(m->asset_type == 1 && m->measurement_type == (second ? 1u : 3u));
+    CHECK(m->loudness_code == (second ? 41u : 28u) && m->integrated_loudness == (second ? -20.5 : -24));
+    const ooa_dts_uhd_drc_profile* p = md->profiles;
+    CHECK(p[0].curve_present == (unsigned)second && p[0].smoothing_present == (unsigned)second);
+    if (second) {
+        CHECK(p[0].curve_index == 15 && p[0].curve_code == 11482 && p[0].curve_parameters[6] == -25);
+        CHECK(p[0].smoothing_codes[3] == 63 && p[0].smoothing_parameters[3] == 2000);
+    }
+    CHECK(p[1].curve_present && p[1].curve_index == (second ? 0u : 5u) && !p[1].smoothing_present);
+    CHECK(!p[2].curve_present && !p[2].smoothing_present);
+}
+#endif
+
 static void verify(const ooa_frame* frame, const ooa_dts_config* cfg, unsigned i, unsigned cut) {
     const unsigned external = cfg->ace.source_count != 0;
     const unsigned bound = external || channels <= 2;
@@ -76,6 +105,9 @@ static void verify(const ooa_frame* frame, const ooa_dts_config* cfg, unsigned i
     ooa_dts_info dts = INIT(ooa_dts_info);
     CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.profile == OOA_DTS_UHD_ACE);
     CHECK(dts.access_unit_bytes == length(i) && !dts.compatibility_fallback);
+#if OOA_ABI_MINOR >= 37
+    if (static_ld) verify_static(&dts, i);
+#endif
     ooa_dts_ace_info ace = INIT(ooa_dts_ace_info);
     CHECK(api.dts_ace_frame_info(frame, &ace) == OOA_OK && ace.written_size == sizeof(ace));
     CHECK(ace.lookahead_samples == samples && ace.channel_count == channels && ace.prediction == cfg->ace.prediction);
@@ -337,14 +369,18 @@ int main(int argc, char** argv) {
                           .start_sample = -samples};
     contract(cfg, argc > 1);
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--enabled"))) return 0;
-    CHECK(argc >= 10 && argc <= 6 + max_units);
+    CHECK(argc >= 10);
+    static_ld = !strcmp(argv[6], "--static-ld");
+    if (static_ld && api.abi_minor < 37) return 0;
+    const unsigned first_length = 6 + (unsigned)static_ld;
+    units = (unsigned)argc - first_length;
+    CHECK(units >= 4 && units <= max_units);
     channels = (unsigned)strtoul(argv[3], NULL, 10);
     rate = (unsigned)strtoul(argv[4], NULL, 10);
     CHECK(channels == 1 || channels == 2 || channels == 6 || channels == 8 || channels == 10);
     if (!strcmp(argv[5], "unary21")) cfg.ace.prediction = OOA_DTS_ACE_UNARY21;
-    units = (unsigned)argc - 6;
     for (unsigned i = 0; i < units; ++i) {
-        const unsigned long n = strtoul(argv[6 + i], NULL, 10);
+        const unsigned long n = strtoul(argv[first_length + i], NULL, 10);
         CHECK(n && n <= 2048);
         offsets[i + 1] = offsets[i] + (uint32_t)n;
     }

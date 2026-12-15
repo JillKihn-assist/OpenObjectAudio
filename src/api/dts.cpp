@@ -7,6 +7,7 @@
 #include "../dts/uhd_layout.hpp"
 #include <ooa/dts_scene.hpp>
 #include <ooa/dts_uhd_scene.hpp>
+#include <algorithm>
 #include <bitset>
 #include <stdexcept>
 #ifdef OOA_HAVE_DTS_ACE
@@ -221,9 +222,49 @@ ooa_dts_uhd_object object_view(const ooa::DtsUhdObjectProperties& object) {
     return result;
 }
 
+void build_static_views(ooa_frame& frame, std::span<const ooa::DtsUhdStaticMetadata> records) {
+    frame.uhd_static_metadata.reserve(records.size());
+    for (const auto& md : records) {
+        auto& row = frame.uhd_static_metadata.emplace_back();
+        row.struct_size = sizeof(row);
+        row.presentation_index = md.presentation_index;
+        row.packet_count = md.packet_count;
+        row.packet_bytes = md.packet_bytes;
+        row.packets_received = md.packets_received;
+        row.update = md.update;
+        row.reused = md.reused;
+        row.complete = md.complete;
+        row.nominal = md.nominal;
+        row.measurement_count = md.measurement_count;
+        row.available_measurements = static_cast<uint32_t>(md.measurements.size());
+        for (size_t i = 0; i < md.measurements.size(); ++i) {
+            const auto& m = md.measurements[i];
+            row.measurements[i] = {m.loudness_code, m.asset_type, m.measurement_type, m.integrated_loudness};
+        }
+        if (!md.complete) continue;
+        row.offline_present = md.offline.has_value();
+        row.offline = md.offline.value_or(false);
+        for (size_t i = 0; i < md.profiles.size(); ++i) {
+            const auto& p = md.profiles[i];
+            auto& out = row.profiles[i];
+            out.curve_present = p.curve_index.has_value();
+            out.curve_index = p.curve_index.value_or(0);
+            out.curve_code = p.curve_code;
+            std::ranges::copy(p.curve_parameters, out.curve_parameters);
+            if (p.smoothing_codes) {
+                out.smoothing_present = 1;
+                std::ranges::copy(*p.smoothing_codes, out.smoothing_codes);
+                std::ranges::copy(p.smoothing_parameters, out.smoothing_parameters);
+            }
+        }
+    }
+    frame.dts.uhd_static_metadata = array(frame.uhd_static_metadata);
+}
+
 ooa_status deliver(ooa_dts_reader& r, std::shared_ptr<const ooa::SceneFrame> scene,
                    ooa_dts_info metadata, uint32_t intent, ooa_frame** out,
                    const ooa_dts_ace_info* ace = nullptr,
+                   std::span<const ooa::DtsUhdStaticMetadata> records = {},
                    std::span<const ooa::DtsUhdObjectProperties> objects = {}) {
     auto frame = std::make_unique<ooa_frame>();
     frame->scene = std::move(scene);
@@ -243,6 +284,7 @@ ooa_status deliver(ooa_dts_reader& r, std::shared_ptr<const ooa::SceneFrame> sce
         for (const auto& object : objects) frame->uhd_objects.push_back(object_view(object));
         frame->dts.uhd_objects = array(frame->uhd_objects);
     }
+    if (!records.empty()) build_static_views(*frame, records);
     build_views(*frame);
     ++r.au;
     r.sample += info.sample_count;
@@ -325,7 +367,7 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
         }
         for (const auto& group : scene.metadata.groups) record(group.id, group.active);
         return deliver(r, std::move(scene.frame), metadata, OOA_COMPLETE_SCENE, out, nullptr,
-                       scene.metadata.properties);
+                       scene.metadata.static_metadata, scene.metadata.properties);
     }
     auto pcm = r.decode(packet);
     if (!pcm) return channel_error(r, pcm);
@@ -383,7 +425,8 @@ ooa_status emit_ace(ooa_dts_reader& r, std::span<const ooa::dts::ace::Plane> blo
     metadata.profile = OOA_DTS_UHD_ACE;
     metadata.access_unit_bytes = ace.pending_bytes;
     ace.pending_bytes = 0;
-    return deliver(r, std::move(scene.frame), metadata, OOA_BASE_AUDIO, out, &ace.info);
+    return deliver(r, std::move(scene.frame), metadata, OOA_BASE_AUDIO, out, &ace.info,
+                   {ace.pending_static.get(), ace.pending_static ? 1u : 0u});
 }
 
 ooa_status process_ace(ooa_dts_reader& r, std::span<const uint8_t> input, uint32_t* consumed, ooa_frame** out) {

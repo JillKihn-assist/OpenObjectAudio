@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 36u
+#define OOA_ABI_MINOR 37u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1600,6 +1600,34 @@ typedef struct {
     uint32_t max_azimuth_delta, max_elevation_delta;
     double integrated_loudness;
 } ooa_dts_uhd_object;
+/* ABI 1.37. Fixed inline records in ooa_dts_uhd_static_metadata.
+   Measurements describe the authored asset before playback adjustments. */
+typedef struct {
+    uint32_t loudness_code, asset_type, measurement_type;
+    double integrated_loudness;
+} ooa_dts_uhd_measurement;
+/* For curve_present and curve_index == 15, curve_code carries 15 bits
+   and curve_parameters follow TS 103 491 Table 7-15. With smoothing_present,
+   the six entries follow Table 7-8 order (fast/slow attack, fast/slow
+   release, then attack and release thresholds in the power domain). */
+typedef struct {
+    uint32_t curve_present, curve_index, curve_code, smoothing_present;
+    uint32_t smoothing_codes[6];
+    double curve_parameters[7], smoothing_parameters[6];
+} ooa_dts_uhd_drc_profile;
+/* One selectable presentation in wire order. measurement_count is the
+   declared count. Read only available_measurements rows, starting with
+   the first measurement during assembly. A complete set can be reused
+   before all packets arrive. Profiles are ordered low, medium, high,
+   and valid only when complete. Read offline only when offline_present is set.
+   ACE full mixes use one inline packet (packet_bytes = 0). */
+typedef struct {
+    uint32_t struct_size, presentation_index, packet_count, packet_bytes, packets_received;
+    uint32_t update, reused, complete, nominal;
+    uint32_t measurement_count, available_measurements, offline_present, offline;
+    ooa_dts_uhd_measurement measurements[16];
+    ooa_dts_uhd_drc_profile profiles[3];
+} ooa_dts_uhd_static_metadata;
 /* profile identifies the channel decoder label or native UHD XLL. standard_heights confirms four
    reconstructed height signals on this frame. compatibility_fallback reports
    known profile fallback or initial residual recovery, not sample accuracy. */
@@ -1654,6 +1682,11 @@ typedef struct {
        objects, excluding groups. Use active_ids to check activity.
        Check written_size for the complete array descriptor. */
     ooa_array uhd_objects;
+    /* ABI 1.37. Frame-owned ooa_dts_uhd_static_metadata entries for
+       participating XLL presentations or the ACE full mix. Metadata
+       follows the delivered PCM, including ACE lookahead and drain.
+       These descriptors leave PCM unchanged. */
+    ooa_array uhd_static_metadata;
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.

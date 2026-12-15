@@ -103,20 +103,25 @@ class DtsSeekIndex {
         Worker worker;
         Restart restart{};
     };
-    struct Scratch {
-        std::vector<float> pcm;
+    struct UhdRows {
         std::vector<ooa_dts_uhd_object> objects;
+        std::vector<ooa_dts_uhd_static_metadata> metadata;
 
-        // Copy just the known entry prefix before releasing the decoder frame.
-        void copy_objects(ooa_array rows) {
-            objects.resize(rows.count);
+        // Rebind each array to an owned copy of the known entry prefixes.
+        template<class T> static void copy(ooa_array& rows, std::vector<T>& dst) {
+            dst.resize(rows.count);
             auto* src = static_cast<const std::byte*>(rows.data);
-            for (auto& row : objects) {
+            for (auto& row : dst) {
                 std::memcpy(&row, src, sizeof(row));
                 row.struct_size = sizeof(row);
                 src += rows.stride;
             }
+            rows = dst.empty() ? ooa_array{} : ooa_array{dst.data(), rows.count, sizeof(T)};
         }
+    };
+    struct Scratch {
+        std::vector<float> pcm;
+        UhdRows rows;
         std::vector<float*> planes;
         std::vector<std::uint32_t> strides;
 
@@ -207,7 +212,7 @@ protected:
 
 public:
     using Cost = std::conditional_t<Hd, DtsHdSeekCost, DtsUhdSeekCost>;
-    // Metadata including object rows lives until the next successful
+    // Metadata including object and presentation rows lives until the next successful
     // append or destruction of the index. Range reads leave it intact.
     [[nodiscard]] const ooa_dts_info& last_uhd_info() const noexcept requires (!Hd) { return last_uhd_; }
 
@@ -239,11 +244,8 @@ public:
             }
             packets_.push_back(entry);
             if constexpr (!Hd) {
-                last_objects_.swap(scratch_.objects);
+                std::swap(last_rows_, scratch_.rows);
                 last_uhd_ = info;
-                if (!last_objects_.empty())
-                    last_uhd_.uhd_objects = {last_objects_.data(), static_cast<std::uint32_t>(last_objects_.size()),
-                                             sizeof(ooa_dts_uhd_object)};
             }
         } catch (...) {
             live_ = {};
@@ -333,7 +335,7 @@ private:
     std::uint32_t rate_, channels_{}, delay_{};
     bool finished_{};
     ooa_dts_info last_uhd_{};
-    std::vector<ooa_dts_uhd_object> last_objects_;
+    UhdRows last_rows_;
 
     void require_live() const {
         if (!live_.reader) throw std::logic_error(Hd ? "DTS-HD index closed" : "DTS-UHD index closed");
@@ -457,8 +459,8 @@ private:
             if constexpr (!std::is_same_v<std::remove_cvref_t<Check>, std::nullptr_t>)
                 validate(std::as_const(decoded), std::as_const(*info));
             if constexpr (!Hd) {
-                scratch.copy_objects(info->uhd_objects);
-                info->uhd_objects = {};
+                UhdRows::copy(info->uhd_objects, scratch.rows.objects);
+                UhdRows::copy(info->uhd_static_metadata, scratch.rows.metadata);
             }
         }
         auto buffer = scratch.prepare(decoded.sample_count, channels_);

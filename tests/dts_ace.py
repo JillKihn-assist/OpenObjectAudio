@@ -67,7 +67,8 @@ def payload_size(size):
     return f'1{size:02b}' if size < 4 else f'01{size-4:07b}'
 
 
-def frame(payload, stereo, *, sync=True, rate=48000, size_delta=0, compact=False, padding=0, mask=None):
+def frame(payload, stereo, *, sync=True, rate=48000, size_delta=0, compact=False, padding=0, mask=None,
+          metadata=None):
     # Tables 9-7 to 9-21. One stream set, de-emphasis disabled.
     marker = str(int(compact))
     ace = ('1101' + str(int(rate == 48000)) if sync else '0') + marker + str(int(padding > 0)) + marker
@@ -80,10 +81,32 @@ def frame(payload, stereo, *, sync=True, rate=48000, size_delta=0, compact=False
     if padding:
         audio += bytes([128 + padding]) + bytes(padding - 1) if compact else bytes(padding)
 
-    layout = bytes([1, 0, 8 if stereo else 0])
-    if mask is not None:
+    if metadata is not None:
+        layout = metadata
+    elif mask is not None:
         layout = bytes([1, 0]) + pack('01111' + f'{mask:032b}' + '00')
+    else:
+        layout = bytes([1, 0, 8 if stereo else 0])
     return wrap(audio, layout if sync else b'', rate)
+
+
+def static_frames(*, compat=False):
+    """Five stereo AUs. Each of two inline L&D sets spans a sync and its prediction."""
+    # §7.5.2.1 omits the four scale flags in a full mix. Table 7-5
+    # compatibility streams may signal their absence with four zeros.
+    prefix = '0' + ('0000' if compat else '') + '1'  # AP 0, inline static metadata.
+    layout = '000' + '0001' + '0'  # Type 0, stereo, default gain.
+    first = f'{28:06b}11' + '00' + '101010' + '00'  # Medium speech curve 5.
+    second = f'{41:06b}01' + '11111' + f'{11482:015b}' + '1'
+    second += ''.join(f'{code:06b}' for code in (5, 44, 20, 63, 33, 53))
+    second += '100000' + '00'  # Medium curve 0, high default.
+    payload = spectral(True, False)
+    following = frame(spectral(True, True), True, sync=False)
+
+    def sync(bits):
+        return frame(payload, True, metadata=b'\x01' + pack(prefix + bits + layout))
+
+    return sync(first), following, sync(second), following, frame(payload, True)
 
 
 def surround(pairs, predicted):
@@ -204,6 +227,40 @@ def check_tones(tool):
                 for ch, values in enumerate(expected(stereo, count)):
                     compare(pcm[ch::len(speakers)], values, ch)
             check_preroll(tool, data, pcm, len(speakers), [1, 2])
+
+
+def check_static_metadata(tool):
+    def profile(index):
+        return dict(curve_index=index, curve_code=None, curve_parameters=None,
+                    smoothing_codes=None, smoothing_parameters=None)
+
+    def metadata(code, kind, db, low, medium):
+        measurement = dict(loudness_code=code, asset_type=1, measurement_type=kind, integrated_loudness=db)
+        return [dict(presentation_index=0, packet_count=1, packet_bytes=0, packets_received=1,
+                     update=True, reused=False, complete=True, nominal=True, measurement_count=1, offline=None,
+                     measurements=[measurement], profiles=[low, profile(medium), profile(None)])]
+
+    explicit = dict(curve_index=15, curve_code=11482, curve_parameters=[10, 4, 8, 5, -5, 8, -25],
+                    smoothing_codes=[5, 44, 20, 63, 33, 53], smoothing_parameters=[1, 100, 100, 2000, 10, .01])
+    first = metadata(28, 3, -24, profile(None), 5)
+    second = metadata(41, 1, -20.5, explicit, 0)
+    sync = frame(spectral(True, False), True)
+    prediction = frame(spectral(True, True), True, sync=False)
+    _, plain = decode(tool, (sync + prediction) * 2 + sync)
+    for compat in (False, True):
+        data = b''.join(static_frames(compat=compat))
+        rows = inspect(tool, data)
+        if [row['uhd_static_metadata'] for row in rows] != [first, first, second, second, []]:
+            raise AssertionError(rows)
+        info, pcm = decode(tool, data)
+        if info['speakers'] != ['FL', 'FR'] or pcm.tobytes() != plain.tobytes():
+            raise AssertionError('inline metadata changed stereo PCM')
+        check_preroll(tool, data, pcm, 2, [1, 3, 4])
+
+    # A valid FTOC ends the metadata chunk before the 15-bit curve code.
+    # The ACE payload must remain inaccessible to the metadata parser.
+    short = b'\x01' + pack('01' + f'{28:06b}11' + '11111')
+    decode(tool, frame(spectral(True, False), True, metadata=short), reject=True)
 
 
 def check_prediction(tool):
@@ -365,6 +422,7 @@ if __name__ == '__main__':
     parser.add_argument('--androidx', type=Path, help='optional demuxed AndroidX DTS-UHD sample')
     args = parser.parse_args()
     check_tones(args.tool)
+    check_static_metadata(args.tool)
     check_prediction(args.tool)
     check_surround(args.tool)
     check_boundaries(args.tool)

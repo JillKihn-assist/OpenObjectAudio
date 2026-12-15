@@ -362,7 +362,62 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
     std::cout << ']';
 }
 
+void print_uhd_profile(const DtsUhdDrcProfile& p) {
+    const auto numbers = [](const auto& values) {
+        std::cout << '[';
+        for (std::size_t i = 0; i < values.size(); ++i)
+            std::cout << (i ? "," : "") << values[i];
+        std::cout << ']';
+    };
+    std::cout << R"({"curve_index":)";
+    if (p.curve_index) std::cout << *p.curve_index;
+    else std::cout << "null";
+    if (p.curve_index == 15) {
+        std::cout << R"(,"curve_code":)" << p.curve_code << R"(,"curve_parameters":)";
+        numbers(p.curve_parameters);
+    } else std::cout << R"(,"curve_code":null,"curve_parameters":null)";
+    if (p.smoothing_codes) {
+        std::cout << R"(,"smoothing_codes":)";
+        numbers(*p.smoothing_codes);
+        std::cout << R"(,"smoothing_parameters":)";
+        numbers(p.smoothing_parameters);
+    } else std::cout << R"(,"smoothing_codes":null,"smoothing_parameters":null)";
+    std::cout << '}';
+}
+
+void print_uhd_static_metadata(const DtsUhdStaticMetadata& s) {
+    std::cout << R"({"presentation_index":)" << s.presentation_index << R"(,"packet_count":)" << s.packet_count
+              << R"(,"packet_bytes":)" << s.packet_bytes << R"(,"packets_received":)" << s.packets_received
+              << R"(,"update":)" << s.update << R"(,"reused":)" << s.reused << R"(,"complete":)" << s.complete
+              << R"(,"nominal":)" << s.nominal << R"(,"measurement_count":)" << s.measurement_count
+              << R"(,"offline":)";
+    if (s.offline) std::cout << *s.offline;
+    else std::cout << "null";
+    std::cout << R"(,"measurements":[)";
+    for (std::size_t i = 0; i < s.measurements.size(); ++i) {
+        const auto& m = s.measurements[i];
+        if (i) std::cout << ',';
+        std::cout << R"({"loudness_code":)" << m.loudness_code << R"(,"asset_type":)" << m.asset_type
+                  << R"(,"measurement_type":)" << m.measurement_type
+                  << R"(,"integrated_loudness":)" << m.integrated_loudness << '}';
+    }
+    std::cout << R"(],"profiles":[)";
+    if (s.complete) {
+        for (std::size_t i = 0; i < s.profiles.size(); ++i) {
+            if (i) std::cout << ',';
+            print_uhd_profile(s.profiles[i]);
+        }
+    }
+    std::cout << "]}";
+}
+
 void print_uhd_presentation(const DtsUhdObjectFrame& metadata, bool multiple) {
+    std::cout << R"(,"uhd_static_metadata":[)";
+    for (std::size_t i = 0; i < metadata.static_metadata.size(); ++i) {
+        if (i) std::cout << ',';
+        print_uhd_static_metadata(metadata.static_metadata[i]);
+    }
+    std::cout << ']';
     std::cout << R"(,"uhd_objects":[)";
     for (std::size_t i = 0; i < metadata.properties.size(); ++i) {
         const auto& o = metadata.properties[i];
@@ -917,6 +972,7 @@ void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, con
 void inspect_ace(Input& input) try {
     DtsUhdProbe probe;
     dts::ace::Format previous;
+    std::cout << std::setprecision(17);
     while (input.next()) {
         const auto [frame, packet] = input.parse_ace(probe, previous);
         std::cout << R"({"offset":)" << input.offset;
@@ -931,6 +987,8 @@ void inspect_ace(Input& input) try {
             std::cout << R"({"channels":)" << (i < previous.mono ? 1 : 2)
                       << R"(,"bands":)" << previous.bands[i] << R"(,"bytes":)" << packet.payloads[i].size() << '}';
         }
+        std::cout << R"(],"uhd_static_metadata":[)";
+        if (previous.static_metadata) print_uhd_static_metadata(*previous.static_metadata);
         std::cout << ']';
         if (frame.sync_frame) print_ace_layout(std::cout, previous, packet.layout, dts::ace::channel_order(packet));
         std::cout << "}\n";

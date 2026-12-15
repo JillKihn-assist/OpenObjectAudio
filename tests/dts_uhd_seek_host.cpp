@@ -153,6 +153,44 @@ void check_metadata_lifetime(const std::array<Bytes, 2>& pair, ooa_render_config
 }
 #endif
 
+#if OOA_ABI_MINOR >= 37
+void check_static_rows(const std::filesystem::path& dir, ooa_render_config config) {
+    std::ifstream file(dir / "static.dtsuhd", std::ios::binary);
+    const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>{file}, {});
+    constexpr std::array<std::uint8_t, 4> sync{0x40, 0x41, 0x1b, 0xf2}, predictive{0x71, 0xc4, 0x42, 0xe8};
+    ooa::DtsUhdSeekIndex index(config, 1024);
+    Bytes remaining(data);
+    const auto last = [&]() -> const ooa_dts_uhd_static_metadata& {
+        const auto& rows = index.last_uhd_info().uhd_static_metadata;
+        require(rows.count == 1 && rows.stride == sizeof(ooa_dts_uhd_static_metadata));
+        return *static_cast<const ooa_dts_uhd_static_metadata*>(rows.data);
+    };
+    for (unsigned au = 0; au < 7; ++au) {
+        require(remaining.size() >= 4);
+        const auto tail = remaining.subspan(4);
+        const auto end = std::min(std::ranges::search(tail, sync).begin(),
+                                  std::ranges::search(tail, predictive).begin());
+        const Bytes packet(remaining.begin(), end);
+        index.append(data.size() - remaining.size(), packet);
+        remaining = remaining.subspan(packet.size());
+        const auto& row = last();
+        require(row.complete == (au != 0 && au != 4));
+        require(row.reused == (au == 2 || au == 3));
+        require(row.available_measurements == (row.complete ? (au < 4 ? 3u : 2u) : 1u));
+        require(row.measurements[0].integrated_loudness == (au < 4 ? -24.0 : -23.0));
+    }
+    require(remaining.empty());
+    index.finish();
+    const auto& before = last();
+    std::uint64_t frames = 0;
+    index.read(1300, 2600, config.epoch + 1, [&](std::uint64_t at, std::span<std::uint8_t> dst) {
+        const auto packet = Bytes(data).subspan(at, dst.size());
+        std::copy(packet.begin(), packet.end(), dst.begin());
+    }, [&](const auto&, Audio, unsigned, unsigned n) { frames += n; });
+    require(frames == 2600 && &before == &last() && last().profiles[0].curve_code == 11482);
+}
+#endif
+
 // A D4 fixture with inherited ExSS fields in AU 1 and a Core residual in AU 2.
 // Physical offsets are sparse, the reader clock and elementary byte origin are not.
 void exercise_hd(const std::filesystem::path& dir, ooa_render_config config) {
@@ -239,6 +277,9 @@ int main(int argc, char** argv) try {
     require(ooa_get_api(1, 10, sizeof(api), &api) == OOA_OK);
 #if OOA_ABI_MINOR >= 36
     if (api.abi_minor >= 36) check_metadata_lifetime(pair, config);
+#endif
+#if OOA_ABI_MINOR >= 37
+    if (api.abi_minor >= 37) check_static_rows(argv[1], config);
 #endif
     ooa_capability_query query{};
     query.struct_size = sizeof(query);

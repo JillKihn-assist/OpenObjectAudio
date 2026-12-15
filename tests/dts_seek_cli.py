@@ -30,6 +30,7 @@ class DtsSeekTests(unittest.TestCase):
         cls.point_controls = caps["dts_uhd_point_controls"]
         cls.point_geometry = caps["dts_uhd_point_geometry"]
         cls.adjustments = caps["dts_uhd_adjustments"]
+        cls.static_metadata = caps["dts_uhd_static_metadata"]
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -221,6 +222,16 @@ class DtsSeekTests(unittest.TestCase):
                     self.assertEqual(requests[0]["checkpoint_frame"], first_checkpoint)
                     self.assertEqual(wav_payload(self.wav),
                                      b"".join(clip(expected, a, a + n, channels) for a, n in cuts))
+
+    def test_static_metadata_checkpoints_and_reuse(self):
+        if not self.static_metadata:
+            self.skipTest("requires DTS-UHD static metadata")
+        raw = self.work / "static.dtsuhd"
+        # AU 2 reuses the preceding set. AU 4 starts an extended set in a
+        # second fragment. Restore AU 5 with only its first packet buffered.
+        edited = track(raw, waveforms=1, edits=((896, 2560), (4224, 2816)))
+        cuts = [(3456, 1025), (1151, 2), (2559, 2), (0, 5376), (3456, 1025)]
+        self.compare_edited_to_raw(raw, edited, cuts, 5120, fragment_size=4)
 
     def test_adjusted_object_checkpoints_across_edits(self):
         if not self.adjustments:

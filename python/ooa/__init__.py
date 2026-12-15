@@ -534,6 +534,10 @@ class Library:
         """Whether dts_reader accepts user adjustments for interactive UHD objects."""
         return self._dts_uhd_capability(36, 0)
 
+    def can_decode_dts_uhd_static_metadata(self) -> bool:
+        """Whether uhd_objects reports distributed loudness and DRC metadata for presentations."""
+        return self._dts_uhd_capability(37, 0)
+
     def _dts_uhd_modes(self, minor: int, choices: dict[str, int], mode: str | None) -> bool:
         if mode is not None and mode not in choices:
             raise ValueError(f"mode must be {' or '.join(choices)}")
@@ -656,6 +660,7 @@ class Library:
                 "dts_uhd_point_geometry": self.can_decode_dts_uhd_point_geometry(),
                 "dts_uhd_object_metadata": self.can_decode_dts_uhd_object_metadata(),
                 "dts_uhd_adjustments": self.can_adjust_dts_uhd_objects(),
+                "dts_uhd_static_metadata": self.can_decode_dts_uhd_static_metadata(),
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
                 "native_render_profile": native, "native_render_profiles": native_profiles,
@@ -706,7 +711,7 @@ class Library:
         type 4 Ambisonic scenes (1.30), type 0 channel beds and layout mixes (1.31),
         explicit rendering exception smoothing (1.32), point layout mixes (1.33),
         point spatial controls (1.34), point reference screens and radii (1.35),
-        and authored object metadata and user adjustments (1.36).
+        object metadata and user adjustments (1.36), and presentation loudness and DRC metadata (1.37).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,

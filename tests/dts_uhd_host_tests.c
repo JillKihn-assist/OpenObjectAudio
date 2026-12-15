@@ -454,6 +454,10 @@ static void selection(const char* dir, uint8_t* data) {
         const size_t objects = offsetof(ooa_dts_info, uhd_objects);
         if (room > objects && room < objects + sizeof(view.uhd_objects)) room = objects;
 #endif
+#if OOA_ABI_MINOR >= 37
+        const size_t metadata = offsetof(ooa_dts_info, uhd_static_metadata);
+        if (room > metadata && room < metadata + sizeof(view.uhd_static_metadata)) room = metadata;
+#endif
         CHECK(view.written_size == (n < active ? old : n < ids_end ? active : room - room % sizeof(uint32_t)));
         CHECK(view.required_size == info.required_size);
         CHECK(view.profile == OOA_DTS_UHD_XLL && view.access_unit_bytes > 0);
@@ -1688,8 +1692,8 @@ static void adjustment_config(void) {
     }
 }
 
-/* One centred dialogue signal. Offsetting by +30 degrees moves it to
-   the left speaker. Neither adjustment changes the decoded XLL plane. */
+static void dialogue_pcm(const ooa_frame* frame, unsigned au, uint64_t stream_epoch, unsigned adjusted);
+
 static void dialogue_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch, uint32_t flags) {
     const unsigned adjusted = (flags & OOA_DTS_UHD_ADJUSTMENTS) != 0;
     ooa_dts_info info = {.struct_size = sizeof(info)};
@@ -1705,6 +1709,15 @@ static void dialogue_frame(const ooa_frame* frame, unsigned au, uint64_t stream_
         CHECK(o->max_boost_db == 12 && o->max_attenuation_db == 200);
         CHECK(o->max_azimuth_delta == 45 && o->max_elevation_delta == 30);
     }
+#if OOA_ABI_MINOR >= 37
+    if (api.abi_minor >= 37) CHECK(!info.uhd_static_metadata.count);
+#endif
+    dialogue_pcm(frame, au, stream_epoch, adjusted);
+}
+
+/* One centred dialogue signal. Offsetting by +30 degrees moves it to
+   the left speaker. Neither metadata nor adjustments change the XLL plane. */
+static void dialogue_pcm(const ooa_frame* frame, unsigned au, uint64_t stream_epoch, unsigned adjusted) {
     const double scale = adjusted ? 0.5 : 1.0;
     for (unsigned step = 0; step < 2; ++step) {
         ooa_update_view u = {.struct_size = sizeof(u)};
@@ -1765,10 +1778,64 @@ static void dialogue(const char* dir, uint8_t* data, int adjusted) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 37
+static void static_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch, uint32_t flags) {
+    (void)flags;
+    ooa_dts_info info = {.struct_size = offsetof(ooa_dts_info, uhd_static_metadata)};
+    CHECK(api.dts_frame_info(frame, &info) == OOA_OK && info.written_size == info.struct_size);
+    CHECK(info.uhd_objects.count == 1 && object_at(info.uhd_objects, 0)->object_id == 7);
+    info.struct_size = sizeof(info);
+    CHECK(api.dts_frame_info(frame, &info) == OOA_OK);
+    CHECK(info.written_size >= offsetof(ooa_dts_info, uhd_static_metadata) + sizeof(info.uhd_static_metadata));
+    const ooa_array rows = info.uhd_static_metadata;
+    const ooa_dts_uhd_static_metadata* md = rows.data;
+    CHECK(rows.count == 1 && md && md->struct_size >= sizeof(*md) && md->struct_size <= rows.stride);
+    const int extended = au >= 4, reused = au == 2 || au == 3, complete = au != 0 && au != 4;
+    CHECK(md->presentation_index == 0 && md->packet_count == 2 && md->packet_bytes == (extended ? 7u : 3u));
+    CHECK(md->packets_received == (au == 6 ? 2u : 1u + au % 2));
+    CHECK(md->nominal == !extended && md->update == !reused && md->reused == (unsigned)reused);
+    CHECK(md->complete == (unsigned)complete && md->measurement_count == (extended ? 2u : 3u));
+    CHECK(md->available_measurements == (complete ? md->measurement_count : 1u));
+    CHECK(md->offline_present == (extended && complete));
+    if (md->offline_present) CHECK(md->offline);
+    const ooa_dts_uhd_measurement expected[][3] = {
+        {{28, 1, 3, -24}, {11, 2, 2, -29.5}, {41, 3, 1, -20.5}},
+        {{32, 1, 4, -23}, {0, 10, 5, -40}}
+    };
+    for (unsigned i = 0; i < md->available_measurements; ++i) {
+        const ooa_dts_uhd_measurement* m = &md->measurements[i];
+        const ooa_dts_uhd_measurement* ref = &expected[extended][i];
+        CHECK(m->loudness_code == ref->loudness_code && m->integrated_loudness == ref->integrated_loudness);
+        CHECK(m->asset_type == ref->asset_type && m->measurement_type == ref->measurement_type);
+    }
+    const ooa_dts_uhd_drc_profile* p = md->profiles;
+    CHECK(p[0].curve_present == (extended && complete) && p[0].smoothing_present == (extended && complete));
+    CHECK(p[1].curve_present == (unsigned)complete && !p[1].smoothing_present);
+    if (complete) CHECK(p[1].curve_index == (extended ? 0u : 5u));
+    CHECK(!p[2].curve_present && !p[2].smoothing_present);
+    if (extended && complete) {
+        const double curve[] = {10, 4, 8, 5, -5, 8, -25};
+        const unsigned codes[] = {5, 44, 20, 63, 33, 53};
+        const double smoothing[] = {1, 100, 100, 2000, 10, 0.01};
+        CHECK(p[0].curve_index == 15 && p[0].curve_code == 11482);
+        for (unsigned i = 0; i < 7; ++i) CHECK(p[0].curve_parameters[i] == curve[i]);
+        for (unsigned i = 0; i < 6; ++i) {
+            CHECK(p[0].smoothing_codes[i] == codes[i]);
+            CHECK(fabs(p[0].smoothing_parameters[i] - smoothing[i]) < 1e-12);
+        }
+    }
+    dialogue_pcm(frame, au, stream_epoch, 0);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     CHECK(supported(OOA_CAP_DTS_UHD_OBJECTS));
     static uint8_t data[capacity];
+#if OOA_ABI_MINOR >= 37
+    if (api.abi_minor >= 37)
+        indexed_stream(data, load(argv[1], "static.dtsuhd", data), 0, 7, static_frame);
+#endif
 #if OOA_ABI_MINOR >= 36
     adjustment_config();
     if (api.abi_minor >= 36) {

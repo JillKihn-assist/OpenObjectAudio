@@ -294,25 +294,59 @@ json::array object_ids(std::span<const uint32_t> words) {
     return ids;
 }
 
-json::array uhd_objects(const ooa_array &objects) {
+template <class T> json::array uhd_rows(const ooa_array &rows, json::object (*describe)(const T &)) {
     json::array result;
-    const auto *data = static_cast<const unsigned char *>(objects.data);
-    for (uint32_t i = 0; i < objects.count; ++i) {
-        const auto &o = *reinterpret_cast<const ooa_dts_uhd_object *>(data + size_t(i) * objects.stride);
-        json::object entry{{"object_id", o.object_id}, {"presentation_index", o.presentation_index},
-                           {"object_type", o.object_type}, {"importance", o.importance},
-                           {"loudness", nullptr}, {"interaction", nullptr}};
-        if (o.loudness_present)
-            entry["loudness"] = json::object{{"code", o.loudness_code}, {"integrated_loudness", o.integrated_loudness},
-                                             {"match_replaced", bool(o.match_replaced)}, {"match_similar", bool(o.match_similar)}};
-        if (o.interactive)
-            entry["interaction"] = json::object{{"limits_present", bool(o.limits_present)},
-                                                {"max_boost_db", o.max_boost_db}, {"max_attenuation_db", o.max_attenuation_db},
-                                                {"max_azimuth_delta", o.max_azimuth_delta},
-                                                {"max_elevation_delta", o.max_elevation_delta}};
-        result.push_back(std::move(entry));
-    }
+    const auto *data = static_cast<const unsigned char *>(rows.data);
+    for (uint32_t i = 0; i < rows.count; ++i)
+        result.push_back(describe(*reinterpret_cast<const T *>(data + size_t(i) * rows.stride)));
     return result;
+}
+
+json::object uhd_object(const ooa_dts_uhd_object &o) {
+    json::object entry{{"object_id", o.object_id}, {"presentation_index", o.presentation_index},
+                       {"object_type", o.object_type}, {"importance", o.importance},
+                       {"loudness", nullptr}, {"interaction", nullptr}};
+    if (o.loudness_present)
+        entry["loudness"] = json::object{{"code", o.loudness_code}, {"integrated_loudness", o.integrated_loudness},
+                                         {"match_replaced", bool(o.match_replaced)}, {"match_similar", bool(o.match_similar)}};
+    if (o.interactive)
+        entry["interaction"] = json::object{{"limits_present", bool(o.limits_present)},
+                                            {"max_boost_db", o.max_boost_db}, {"max_attenuation_db", o.max_attenuation_db},
+                                            {"max_azimuth_delta", o.max_azimuth_delta},
+                                            {"max_elevation_delta", o.max_elevation_delta}};
+    return entry;
+}
+
+json::object uhd_profile(const ooa_dts_uhd_drc_profile &p) {
+    json::object entry{{"curve_index", nullptr}, {"curve_code", nullptr}, {"curve_parameters", nullptr},
+                       {"smoothing_codes", nullptr}, {"smoothing_parameters", nullptr}};
+    if (p.curve_present) {
+        entry["curve_index"] = p.curve_index;
+        if (p.curve_index == 15) {
+            entry["curve_code"] = p.curve_code;
+            entry["curve_parameters"] = json::value_from(std::span(p.curve_parameters));
+        }
+    }
+    if (p.smoothing_present) {
+        entry["smoothing_codes"] = json::value_from(std::span(p.smoothing_codes));
+        entry["smoothing_parameters"] = json::value_from(std::span(p.smoothing_parameters));
+    }
+    return entry;
+}
+
+json::object uhd_static_metadata(const ooa_dts_uhd_static_metadata &s) {
+    json::array measurements, profiles;
+    for (const auto &m : std::span(s.measurements).first(s.available_measurements))
+        measurements.push_back({{"loudness_code", m.loudness_code}, {"asset_type", m.asset_type},
+                                {"measurement_type", m.measurement_type}, {"integrated_loudness", m.integrated_loudness}});
+    if (s.complete)
+        for (const auto &profile : s.profiles) profiles.push_back(uhd_profile(profile));
+    return {{"presentation_index", s.presentation_index}, {"packet_count", s.packet_count},
+            {"packet_bytes", s.packet_bytes}, {"packets_received", s.packets_received},
+            {"update", bool(s.update)}, {"reused", bool(s.reused)}, {"complete", bool(s.complete)},
+            {"nominal", bool(s.nominal)}, {"measurement_count", s.measurement_count},
+            {"offline", s.offline_present ? json::value(bool(s.offline)) : nullptr},
+            {"measurements", std::move(measurements)}, {"profiles", std::move(profiles)}};
 }
 
 json::object presentation_scale(const ooa_dts_info &dts, const ooa_frame_info &info) {
@@ -367,7 +401,9 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
     if (dts.profile == OOA_DTS_UHD_XLL) {
         describe_uhd_presentations(row, api, dts);
         if (dts.written_size >= offsetof(ooa_dts_info, uhd_objects) + sizeof(dts.uhd_objects))
-            row["uhd_objects"] = uhd_objects(dts.uhd_objects);
+            row["uhd_objects"] = uhd_rows(dts.uhd_objects, uhd_object);
+        if (dts.written_size >= offsetof(ooa_dts_info, uhd_static_metadata) + sizeof(dts.uhd_static_metadata))
+            row["uhd_static_metadata"] = uhd_rows(dts.uhd_static_metadata, uhd_static_metadata);
     } else {
         row["standard_heights"] = bool(dts.standard_heights);
         row["compatibility_fallback"] = bool(dts.compatibility_fallback);
@@ -555,7 +591,9 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
                 (standalone_xll && !info.base_decoded))
                 continue;
             if (!hd || options.hd->kind != DtsHdKind::objects) {
-                dts.uhd_objects = {}; // The track probe outlives this frame's metadata.
+                // The track probe outlives both arrays owned by this frame.
+                dts.uhd_objects = {};
+                dts.uhd_static_metadata = {};
                 return {info.sample_rate, info.signal_count, info.access_unit != 0, dts};
             }
             // A stream switch during warmup can replace the first ExSS layout.

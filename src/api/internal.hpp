@@ -62,6 +62,7 @@ struct ooa_frame {
     ooa_frame_info info{};
     ooa_dts_info dts{}; // A nonzero access_unit_bytes identifies a DTS frame.
     std::vector<ooa_dts_uhd_object> uhd_objects;
+    std::vector<ooa_dts_uhd_static_metadata> uhd_static_metadata;
     std::unique_ptr<ooa_dts_ace_info> ace;
     std::shared_ptr<const ooa::SceneFrame> scene;
     std::shared_ptr<const ooa::JocBoundFrame> bound;

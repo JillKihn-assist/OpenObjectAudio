@@ -477,6 +477,16 @@ class WrapperTests(unittest.TestCase):
         self.check_point_capability(35, "dts_uhd_point_geometry", self.library.can_decode_dts_uhd_point_geometry,
                                     self.library.can_render_point_geometry)
 
+    def test_uhd_static_metadata_capability(self):
+        if self.library.abi < (1, 37) and not hasattr(self.library, "can_decode_dts_uhd_static_metadata"):
+            self.skipTest("installed Python package predates UHD static metadata")
+        report = self.library.capability_report()
+        expected = self.library.abi >= (1, 37) and report["features"]["dts_uhd_objects"]
+        self.assertEqual(report["dts_uhd_static_metadata"], expected)
+        self.assertEqual(self.library.can_decode_dts_uhd_static_metadata(), expected)
+        with patch.object(self.library, "abi", (1, 36)):
+            self.assertFalse(self.library.can_decode_dts_uhd_static_metadata())
+
     def test_uhd_adjustment_options(self):
         if self.library.abi < (1, 36) and not hasattr(self.library, "can_adjust_dts_uhd_objects"):
             self.skipTest("installed Python package predates UHD adjustments")
@@ -880,6 +890,16 @@ class WrapperTests(unittest.TestCase):
         self.assertIn("centre", call.stdout)
 
 
+def uhd_drc_profiles():
+    """The ACE inline and XLL distributed fixtures signal the same two sets of DRC profiles."""
+    from ooa.dts import DtsUhdDrcProfile
+    curve = DtsUhdDrcProfile(15, 11482, (10, 4, 8, 5, -5, 8, -25),
+                             (5, 44, 20, 63, 33, 53), (1, 100, 100, 2000, 10, .01))
+    presets = (DtsUhdDrcProfile(), DtsUhdDrcProfile(5), DtsUhdDrcProfile())
+    custom = (curve, DtsUhdDrcProfile(0), DtsUhdDrcProfile())
+    return presets, custom
+
+
 class DtsAceTests(unittest.TestCase):
     """Full mixes with an analytic signal oracle, independent of the Core and DCA backends."""
 
@@ -891,6 +911,41 @@ class DtsAceTests(unittest.TestCase):
 
     def reader(self, **options):
         return self.library.dts_reader(presentation="native_ace_v1", **options)
+
+    def test_inline_static_metadata_follows_delivered_au(self):
+        if self.library.abi < (1, 37):
+            self.skipTest("ACE inline static metadata requires ABI 1.37")
+        from ooa.dts import DtsUhdMeasurement, DtsUhdStaticMetadata
+        presets, custom = uhd_drc_profiles()
+        first = DtsUhdStaticMetadata(0, 1, 0, 1, update=True, reused=False, complete=True, nominal=True,
+                                     measurement_count=1, offline=None, profiles=presets,
+                                     measurements=(DtsUhdMeasurement(28, 1, 3, -24),))
+        second = replace(first, measurements=(DtsUhdMeasurement(41, 1, 1, -20.5),), profiles=custom)
+        expected = [(first,), (first,), (second,), (second,), ()]
+
+        def decode(units):
+            metadata, pcm = [], []
+            with self.reader(input_mode="access_unit") as reader:
+                for frame in reader.decode(units):
+                    with frame:
+                        metadata.append(frame.dts_info().uhd_static_metadata)
+                        pcm.append(frame.copy().planes)
+            return metadata, pcm
+
+        # The final sync has the same audio as the first two, without static fields.
+        # Stop at AU 3 to drain inherited parameters, or at AU 4 to drain the cleared set.
+        for compat, count in ((False, 5), (True, 4)):
+            units = ace.static_frames(compat=compat)
+            plain = (units[4], units[1], units[4], units[3], units[4])
+            with self.subTest(compat=compat):
+                metadata, pcm = decode(units[:count])
+                self.assertEqual(metadata, expected[:count])
+                self.assertEqual(pcm, decode(plain[:count])[1])
+                with self.reader() as reader:
+                    reader.preroll(units[2])
+                    target, = reader.decode([units[3]])
+                    with target:
+                        self.assertEqual(target.dts_info().uhd_static_metadata, (second,))
 
     def test_lookahead_and_drained_frame_match_the_coded_tones(self):
         for rate, prediction, delta in ((44100, None, "000"), (48000, "unary21", "001")):
@@ -1094,6 +1149,8 @@ class DtsReaderTests(unittest.TestCase):
                 if cls.library.abi >= (1, 36):
                     cls.interaction = (Path(directory) / "interaction.dtsuhd").read_bytes()
                     cls.loudness = (Path(directory) / "loudness.dtsuhd").read_bytes()
+                if cls.library.abi >= (1, 37):
+                    cls.static_metadata = (Path(directory) / "static.dtsuhd").read_bytes()
 
     def require(self, feature, *, minor=8):
         if not self.features[feature] or self.library.abi[1] < minor:
@@ -2251,6 +2308,44 @@ class DtsReaderTests(unittest.TestCase):
                     self.assertTrue(any(any(plane) for block in expected for plane in block.planes))
                     self.assertEqual(render(renderer, (a, b, c)), expected)
                     self.assertEqual(render(renderer, (f.copy() for f in (a, b, c))), expected)
+
+    def test_uhd_static_metadata_and_unprocessed_pcm(self):
+        self.require("dts_uhd_objects", minor=37)
+        from ooa.dts import DtsUhdMeasurement, DtsUhdStaticMetadata
+        nominal = (DtsUhdMeasurement(28, 1, 3, -24), DtsUhdMeasurement(11, 2, 2, -29.5),
+                   DtsUhdMeasurement(41, 3, 1, -20.5))
+        extended = (DtsUhdMeasurement(32, 1, 4, -23), DtsUhdMeasurement(0, 10, 5, -40))
+        presets, custom = uhd_drc_profiles()
+        first = DtsUhdStaticMetadata(0, 2, 3, 1, update=True, reused=False, complete=False, nominal=True,
+                                     measurement_count=3, offline=None, measurements=nominal[:1], profiles=())
+        second = replace(first, packets_received=2, complete=True, measurements=nominal, profiles=presets)
+        reused = replace(second, packets_received=1, update=False, reused=True)
+        changed = replace(first, packet_bytes=7, nominal=False, measurement_count=2, measurements=extended[:1])
+        final = replace(changed, packets_received=2, complete=True, offline=True,
+                        measurements=extended, profiles=custom)
+        expected = (first, second, reused, replace(reused, packets_received=2), changed, final, final)
+        data = self.static_metadata
+        with self.library.dts_reader(presentation="uhd_objects") as reader:
+            records = self.collect_dts(reader.decode(data[i:i + 17] for i in range(0, len(data), 17)))
+        # Both measurements and nested DRC arrays must survive native frame release.
+        self.assertEqual([meta.uhd_static_metadata for _, meta, _ in records], [(entry,) for entry in expected])
+        wave = array.array("f", ((-1 if i & 1 else 1) * (1000 + i) / 32768 for i in range(7 * 1024)))
+        self.assertEqual(concatenate(scene for _, _, scene in records), [wave])
+        if self.features["scene_render"]:
+            with self.library.renderer("5.1", sample_rate=48000) as renderer:
+                output = concatenate(renderer.process(scene) for _, _, scene in records)
+            self.assertEqual(len(output), 6)
+            for ch, plane in enumerate(output):
+                self.assertEqual(len(plane), len(wave))
+                self.assertLess(max(abs(v - (x if ch == 2 else 0)) for v, x in zip(plane, wave)), 1e-6)
+        # A clone continues the first packet. After reset the unflagged set needs reassembly.
+        with self.library.dts_reader(presentation="uhd_objects") as reader:
+            with next(reader.decode([data])), reader.clone(0) as branch:
+                reader.reset()
+                self.assertEqual(self.collect_dts(branch.decode([])), records[1:])
+                cold = self.collect_dts(reader.decode([data[records[2][0]:]]))
+                self.assertEqual(cold[0][1].uhd_static_metadata, (replace(first, update=False),))
+                self.assertEqual(cold[1][1].uhd_static_metadata, (replace(second, update=False),))
 
     def test_uhd_object_metadata_and_adjustments(self):
         self.require("dts_uhd_objects", minor=36)

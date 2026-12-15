@@ -196,6 +196,29 @@ def object_options(ids):
     return [arg for value in ids for arg in ("--dts-object", str(value))]
 
 
+def static_metadata(au):
+    """Expected AP 0 metadata from the two authored packet sets in static.dtsuhd."""
+    nominal = au < 4
+    complete = au not in (0, 4)
+    reused = au in (2, 3)
+    rows = ((28, 1, 3, -24), (11, 2, 2, -29.5), (41, 3, 1, -20.5)) if nominal else ((32, 1, 4, -23), (0, 10, 5, -40))
+    measurements = [dict(loudness_code=code, asset_type=asset, measurement_type=kind, integrated_loudness=db)
+                    for code, asset, kind, db in rows]
+    profiles = []
+    if complete:
+        profiles = [dict(curve_index=index, curve_code=None, curve_parameters=None,
+                         smoothing_codes=None, smoothing_parameters=None)
+                    for index in ((None, 5, None) if nominal else (15, 0, None))]
+        if not nominal:
+            profiles[0].update(curve_code=11482, curve_parameters=[10, 4, 8, 5, -5, 8, -25],
+                               smoothing_codes=[5, 44, 20, 63, 33, 53], smoothing_parameters=[1, 100, 100, 2000, 10, .01])
+    return [dict(presentation_index=0, packet_count=2, packet_bytes=3 if nominal else 7,
+                 packets_received=(1, 2, 1, 2, 1, 2, 2)[au], update=not reused, reused=reused,
+                 complete=complete, nominal=nominal, measurement_count=len(rows),
+                 offline=True if complete and not nominal else None,
+                 measurements=measurements if complete else measurements[:1], profiles=profiles)]
+
+
 class DtsCliTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1271,6 +1294,39 @@ class DtsCliTests(unittest.TestCase):
                 wave, = xll_inputs(1, i)
                 self.assertLess(max(abs(p[i] - wave * g) for p, g in zip(pcm, row)), 1e-7, f"sample {i}")
         return gains
+
+    def test_uhd_static_metadata_and_unmodified_pcm(self):
+        supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 37
+        self.assertIs(self.caps["dts_uhd_static_metadata"], supported)
+        if not self.features["dts_uhd_objects"]:
+            return
+        plain = next(r for r in rows(self.invoke("inspect", self.objects).stdout) if r["type"] == "frame")
+        if not supported:
+            self.assertNotIn("uhd_static_metadata", plain)
+            return
+        self.assertEqual(plain["uhd_static_metadata"], [])
+        path = self.work / "static.dtsuhd"
+        report = rows(self.invoke("inspect", path).stdout)
+        frames = [r["uhd_static_metadata"] for r in report if r["type"] == "frame"]
+        self.assertEqual(frames, [static_metadata(i) for i in range(7)])
+        omitted = rows(self.invoke("inspect", path, "--dts-object", "0").stdout)
+        self.assertEqual([r["uhd_static_metadata"] for r in omitted if r["type"] == "frame"], [[]] * 7)
+        movie = self.work / "static.mp4"
+        for fragmented in (False, True):
+            data, _ = mp4(pcm_track(), track(path, waveforms=1), fragmented=fragmented, fragment_size=4)
+            movie.write_bytes(data)
+            tracks = rows(self.invoke("tracks", movie).stdout)
+            self.assertTrue(tracks[1]["codec_supported"])
+            selected = rows(self.invoke("inspect", movie, "--stream", "1").stdout)
+            self.assertEqual([r["uhd_static_metadata"] for r in selected if r["type"] == "frame"], frames)
+        if self.features["scene_render"]:
+            _, _, pcm = self.render(path, "5.1")
+            self.assertEqual([len(p) for p in pcm], [7168] * 6)
+            for channel, plane in enumerate(pcm):
+                if channel == 2:
+                    self.assertLess(max(abs(x - xll_inputs(1, i)[0]) for i, x in enumerate(plane)), 1e-7)
+                else:
+                    self.assertLess(max(map(abs, plane)), 1e-7)
 
     def test_uhd_adjustment_syntax_and_profile(self):
         path = self.work / "interaction.dtsuhd"

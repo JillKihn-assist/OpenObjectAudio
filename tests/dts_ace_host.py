@@ -8,9 +8,9 @@ import tempfile
 import dts_ace as ace
 
 
-def check(host, tool, units, channels, rate=48000, prediction='uniform11'):
+def check(host, tool, units, channels, rate=48000, prediction='uniform11', *, plain=None):
     stream = b''.join(units)
-    info, pcm = ace.decode(tool, stream, prediction=prediction)
+    info, pcm = ace.decode(tool, stream if plain is None else b''.join(plain), prediction=prediction)
     if (info['channels'] != channels or info['sample_rate'] != rate
             or len(pcm) != channels * ace.N * len(units)):
         raise AssertionError(info)
@@ -20,6 +20,7 @@ def check(host, tool, units, channels, rate=48000, prediction='uniform11'):
         source.write_bytes(stream)
         reference.write_bytes(pcm.tobytes())  # Native floats, interleaved in coded order.
         subprocess.run([host, source, reference, str(channels), str(rate), prediction,
+                        *(['--static-ld'] if plain is not None else []),
                         *(str(len(unit)) for unit in units)], check=True)
 
 
@@ -37,6 +38,13 @@ def main():
             ace.frame(ace.spectral(False, False), False),
             ace.frame(b'\x40', False, sync=False))
     check(args.host, args.tool, mono, 1)
+    # Compare against the same audio without L&D. Drain the inherited
+    # second set in one run and the sync AU clearing it in the other.
+    plain = ace.frame(ace.spectral(True, False), True)
+    for compat, count in ((True, 4), (False, 5)):
+        units = ace.static_frames(compat=compat)[:count]
+        check(args.host, args.tool, units, 2,
+              plain=[unit if i % 2 else plain for i, unit in enumerate(units)])
     for rate, prediction, delta in ((44100, 'uniform11', '000'), (48000, 'unary21', '001')):
         first = ace.frame(ace.spectral(True, False), True, rate=rate)
         second = ace.frame(ace.spectral(True, True, delta=delta), True, sync=False)

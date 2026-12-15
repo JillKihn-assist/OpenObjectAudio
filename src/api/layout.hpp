@@ -318,7 +318,7 @@ OOA_LAYOUT(ooa_dts_info,
     OOA_FIELD_END(uhd_presentation_count), OOA_FIELD_END(uhd_selectable_mask),
     OOA_FIELD_END(uhd_presentation_mask), OOA_FIELD_END(uhd_presentation_index), OOA_FIELD_END(uhd_waveform_count),
     OOA_FIELD_END(uhd_studios), OOA_FIELD_END(uhd_default_representation), OOA_FIELD_END(uhd_default_channel_mask),
-    OOA_FIELD_END(uhd_objects))
+    OOA_FIELD_END(uhd_objects), OOA_FIELD_END(uhd_static_metadata))
 OOA_LAYOUT(ooa_truehd_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(presentation), OOA_FIELD_END(layout),
     OOA_FIELD_END(epoch), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),

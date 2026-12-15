@@ -4,6 +4,7 @@
 #include "../dts/ace.hpp"
 #include <ooa/ooa.h>
 #include <ooa/scene_frame.hpp>
+#include <memory>
 
 namespace host {
 
@@ -18,6 +19,7 @@ struct AceStream {
     std::vector<std::size_t> source_for_output;
     ooa_dts_ace_info info{};
     uint32_t pending_bytes{};
+    std::shared_ptr<const ooa::DtsUhdStaticMetadata> pending_static;
 
     void bind(const ooa::dts::ace::Packet& packet);
     void remember(const ooa::DtsUhdFrame& header);
