@@ -560,7 +560,7 @@ RenderResult SceneBinauralRenderer::process_bed(RenderedAudio&& bed) {
     return render_ears(info);
 }
 
-RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
+RenderResult SceneBinauralRenderer::process_with_levels(const SceneFrame& frame, detail::MixLevels* levels) {
     if (!options_) return {RenderError::invalid_layout, {}};
     const auto& info = frame.data().info;
     if (auto error = check_frame(info); error != RenderError::none) return {error, {}};
@@ -574,7 +574,7 @@ RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
     const auto* previous = backend_->previous_scene ? backend_->previous_scene : current.scene.get();
     // Select for the two ears, irrespective of the virtual speaker layout.
     auto result = current.scene->process_continuing(adapted.frame ? *adapted.frame : source, *previous,
-                                                    frame.output_gain(2));
+                                                    frame.output_gain(2), levels);
     if (!result.audio) return result;
     backend_->mix_history = std::move(mixed.history);
     backend_->previous_scene = current.scene.get();

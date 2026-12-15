@@ -1736,6 +1736,9 @@ static void dialogue_pcm(const ooa_frame* frame, unsigned au, uint64_t stream_ep
     const ooa_audio_buffer buffer = {sizeof(buffer), 6, 2 * tick, planes, NULL};
     ooa_render_result out = {.struct_size = sizeof(out)};
     CHECK(api.renderer_process(renderer, frame, &buffer, &out) == OOA_OK && out.output_frames == 2 * tick);
+#if OOA_ABI_MINOR >= 38
+    if (api.abi_minor >= 38) CHECK(!out.dts_playback.active);
+#endif
     ooa_signal_view signal = {.struct_size = sizeof(signal)};
     CHECK(api.frame_signal(frame, 0, &signal) == OOA_OK && signal.sample_count == 2 * tick && signal.sample_stride == 1);
     for (unsigned i = 0; i < 2 * tick; ++i) {
@@ -1828,10 +1831,228 @@ static void static_frame(const ooa_frame* frame, unsigned au, uint64_t stream_ep
 }
 #endif
 
+#if OOA_ABI_MINOR >= 38
+static ooa_render_config level_config(void) {
+    const ooa_render_config cfg = {.struct_size = sizeof(cfg), .profile = OOA_SCENE_PROFILE,
+        .epoch = epoch, .sample_rate = 48000, .layout = OOA_5_1, .required_flags = OOA_RENDER_DTS_UHD_V1,
+        .dts_playback = {.target_known = 1, .target_loudness = -27}};
+    return cfg;
+}
+
+static void level_contract(void) {
+    ooa_render_config cfg = level_config();
+    ooa_renderer* renderer = NULL;
+    if (api.abi_minor < 38) {
+        CHECK(api.renderer_create(&cfg, &renderer) == OOA_UNSUPPORTED && !renderer);
+        return;
+    }
+    cfg.profile = OOA_OAMD_PROFILE;
+    CHECK(api.renderer_create(&cfg, &renderer) == OOA_UNSUPPORTED && !renderer);
+    cfg.profile = OOA_SCENE_PROFILE;
+    cfg.struct_size = offsetof(ooa_render_config, dts_playback) + sizeof(cfg.dts_playback) - 1;
+    CHECK(api.renderer_create(&cfg, &renderer) == OOA_ABI_MISMATCH && !renderer);
+    cfg.required_flags = 0;
+    CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK && renderer);
+    api.renderer_destroy(renderer);
+    cfg.struct_size = sizeof(cfg);
+    CHECK(api.renderer_create(&cfg, &renderer) == OOA_INVALID_ARGUMENT && !renderer);
+    cfg.required_flags = OOA_RENDER_DTS_UHD_V1;
+    const ooa_dts_playback invalid[] = {{0, 0, 0}, {2, 0, -24}, {0, 4, 0}, {0, OOA_DTS_DRC_LOW, -24},
+                                        {1, 0, -41}, {1, 0, 0.1}, {1, 0, NAN}, {1, 0, INFINITY}};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        cfg.dts_playback = invalid[i];
+        CHECK(api.renderer_create(&cfg, &renderer) == OOA_INVALID_ARGUMENT && !renderer);
+    }
+    cfg.dts_playback.target_known = 1;
+    for (int db = -40; db <= 0; db += 40) {
+        cfg.dts_playback.target_loudness = db;
+        CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK && renderer);
+        api.renderer_destroy(renderer);
+    }
+}
+
+enum { block = 2 * tick };
+static ooa_status levels(ooa_renderer* renderer, const ooa_frame* frame, float pcm[6][block],
+                         unsigned capacity_frames, ooa_render_result* result) {
+    float* channels[6];
+    for (unsigned i = 0; i < 6; ++i) channels[i] = pcm[i];
+    const ooa_audio_buffer output = {sizeof(output), 6, capacity_frames, channels, NULL};
+    return api.renderer_process(renderer, frame, &output, result);
+}
+
+/* The default high curve is unavailable. A first-packet measurement
+   still normalizes the signal while the remaining parameters assemble. */
+static void distributed_levels(const char* dir, uint8_t* data) {
+    const uint32_t size = load(dir, "static.dtsuhd", data);
+    ooa_render_config cfg = level_config();
+    cfg.dts_playback.drc = OOA_DTS_DRC_HIGH;
+    ooa_renderer* renderer = NULL;
+    CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK);
+    ooa_dts_reader* reader = create(OOA_BYTE_STREAM);
+    uint32_t offset = 0;
+    for (unsigned au = 0; au < 7; ++au) {
+        ooa_frame* frame = NULL;
+        uint32_t used;
+        CHECK(api.dts_push(reader, data + offset, size - offset, &used, &frame) == OOA_OK && frame);
+        offset += used;
+        ooa_render_result out = {.struct_size = sizeof(out)};
+        float pcm[6][block];
+        CHECK(levels(renderer, frame, pcm, block, &out) == OOA_OK && out.output_frames == block);
+        const ooa_dts_playback_info* p = &out.dts_playback;
+        CHECK(p->active && p->loudness_known && p->drc == OOA_DTS_DRC_HIGH);
+        CHECK(p->drc_status == (au == 0 || au == 4 ? OOA_DTS_DRC_PENDING : OOA_DTS_DRC_DEFAULT));
+        const double db = au < 4 ? -3 : -4;
+        CHECK(p->normalization_db == db && !p->drc_min_db && !p->drc_max_db);
+        const double scale = pow(10, db / 20);
+        for (unsigned i = 0; i < block; ++i) {
+            const unsigned t = block * au + i;
+            const double sample = (1000 + t) / ((t & 1) ? -32768.0 : 32768.0);
+            CHECK(fabs(pcm[2][i] - sample * scale) < 1e-7);
+        }
+        api.frame_release(frame);
+    }
+    api.renderer_destroy(renderer);
+    api.dts_destroy(reader);
+}
+
+/* Curve 11482: the ramp starts above the upward knee and crosses
+   the null region. The second measurement puts it past the downward knee. */
+static double instant_gain(double db) {
+    if (db < -5) return (-5 - db) * 7 / 8;
+    if (db <= 10) return 0;
+    if (db <= 15) return (10 - db) * 3 / 4;
+    return 11.25 + (db - 15) / 8 - db;
+}
+
+static void compression(const char* dir, uint8_t* data, int smooth) {
+    const uint32_t size = load(dir, smooth ? "playback.dtsuhd" : "playback-instant.dtsuhd", data);
+    ooa_render_config cfg = level_config();
+    if (smooth) cfg.dts_playback = (ooa_dts_playback){0};
+    cfg.dts_playback.drc = OOA_DTS_DRC_LOW;
+    ooa_renderer* renderer = NULL;
+    CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK);
+    ooa_dts_reader* reader = create(OOA_BYTE_STREAM);
+    uint32_t offset = 0;
+    ooa_frame* first = NULL;
+    float pcm[6][block], previous[6][block];
+    ooa_render_result out = {.struct_size = sizeof(out)};
+    /* The ramp is monotone and never exceeds ten times the tracked
+       power. Only the 100 ms slow attack applies, even across AU 4. */
+    const double hold = smooth ? exp(-1.0 / 4800) : 0;
+    double power = 0;
+    for (unsigned au = 0; au < 8; ++au) {
+        ooa_frame* frame = NULL;
+        uint32_t used;
+        CHECK(api.dts_push(reader, data + offset, size - offset, &used, &frame) == OOA_OK && frame);
+        offset += used;
+        if (au == 6) {
+            /* The original has history. A short destination followed by
+               retry must agree with the clone on every channel. */
+            ooa_renderer* copy = NULL;
+            CHECK(api.renderer_clone(renderer, epoch, &copy) == OOA_OK && copy);
+            CHECK(levels(renderer, frame, pcm, block - 1, &out) == OOA_BUFFER_TOO_SMALL);
+            CHECK(out.required_frames == block && !out.committed_frames && !out.dts_playback.active);
+            float expected[6][block];
+            CHECK(levels(copy, frame, expected, block, &out) == OOA_OK);
+            api.renderer_destroy(copy);
+            CHECK(levels(renderer, frame, pcm, block, &out) == OOA_OK && !memcmp(pcm, expected, sizeof(pcm)));
+        } else CHECK(levels(renderer, frame, pcm, block, &out) == OOA_OK);
+        const double measured = au < 4 ? -24 : -32;
+        const double norm = smooth ? 0 : -27 - measured;
+        const ooa_dts_playback_info* p = &out.dts_playback;
+        CHECK(out.written_size >= offsetof(ooa_render_result, dts_playback) + sizeof(*p));
+        CHECK(p->active && !p->presentation_index && p->loudness_known && p->measured_loudness == measured);
+        CHECK(p->normalization_db == norm && p->drc == OOA_DTS_DRC_LOW && p->drc_status == OOA_DTS_DRC_APPLIED);
+        CHECK(p->curve_index == 15 && p->custom_smoothing == (unsigned)smooth);
+        double low = INFINITY, high = -INFINITY;
+        for (unsigned i = 0; i < block; ++i) {
+            const double raw = (1000 + au * block + i) / ((i & 1) ? -32768.0 : 32768.0);
+            const double db = 20 * log10(pcm[2][i] / raw) - norm;
+            power = !au && !i ? raw * raw : hold * power + (1 - hold) * raw * raw;
+            CHECK(fabs(db - instant_gain(10 * log10(power) - measured)) < 1e-5);
+            if (db < low) low = db;
+            if (db > high) high = db;
+        }
+        CHECK(fabs(p->drc_min_db - low) < 1e-5 && fabs(p->drc_max_db - high) < 1e-5);
+        if (!au) {
+            first = frame;
+            memcpy(previous, pcm, sizeof(pcm));
+        } else api.frame_release(frame);
+    }
+    CHECK(api.renderer_drain(renderer, &out) == OOA_END && !out.dts_playback.active);
+    CHECK(api.renderer_reset(renderer, epoch) == OOA_OK);
+    out.struct_size = offsetof(ooa_render_result, dts_playback) + sizeof(out.dts_playback) - 1;
+    out.dts_playback.active = UINT32_MAX;
+    CHECK(levels(renderer, first, pcm, block, &out) == OOA_OK && !memcmp(previous, pcm, sizeof(pcm)));
+    CHECK(out.written_size == offsetof(ooa_render_result, dts_playback) && out.dts_playback.active == UINT32_MAX);
+    api.frame_release(first);
+    api.renderer_destroy(renderer);
+    api.dts_destroy(reader);
+}
+
+static void programme_selection(const char* dir, uint8_t* data) {
+    const uint32_t size = load(dir, "playback-aps.dtsuhd", data);
+    const ooa_dts_uhd_adjustment a = {.struct_size = sizeof(a), .object_id = 7, .gain_db = -6.020599913279624};
+    for (int subset = 0; subset < 2; ++subset) {
+        ooa_dts_config input = {.struct_size = sizeof(input), .input_mode = OOA_BYTE_STREAM,
+            .presentation = OOA_DTS_UHD_OBJECTS, .epoch = epoch, .required_flags = OOA_DTS_UHD_ADJUSTMENTS,
+            .uhd_adjustments = {&a, 1, sizeof(a)}};
+        if (subset) {
+            input.required_flags |= OOA_DTS_SELECT_OBJECTS;
+            input.object_count = 1;
+            input.object_ids[0] = 7;
+        } else {
+            input.required_flags |= OOA_DTS_SELECT_UHD_PRESENTATION;
+            input.uhd_presentation = 1;
+        }
+        ooa_dts_reader* reader = NULL;
+        CHECK(api.dts_create(&input, &reader) == OOA_OK);
+        ooa_frame* frame = NULL;
+        uint32_t used;
+        CHECK(api.dts_push(reader, data, size, &used, &frame) == OOA_OK && frame);
+        api.dts_destroy(reader);
+        ooa_render_config cfg = level_config();
+        ooa_renderer* renderer = NULL;
+        CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK);
+        float pcm[6][block];
+        ooa_render_result out = {.struct_size = sizeof(out)};
+        const ooa_status status = levels(renderer, frame, pcm, block, &out);
+        if (subset) {
+            CHECK(status == OOA_UNSUPPORTED && !out.dts_playback.active);
+            ooa_diagnostic d = {.struct_size = sizeof(d)};
+            CHECK(api.renderer_diagnostic(renderer, &d) == OOA_OK && d.stage == OOA_STAGE_SCENE_RENDER);
+        } else {
+            const ooa_dts_playback_info* p = &out.dts_playback;
+            CHECK(status == OOA_OK && p->active && p->presentation_index == 1);
+            CHECK(p->measured_loudness == -18 && p->normalization_db == -9 && p->drc_status == OOA_DTS_DRC_DISABLED);
+            const double multiplier = pow(10, -9.0 / 20);
+            for (unsigned i = 0; i < block; ++i) {
+                const double sample = (1000 + i) / ((i & 1) ? -32768.0 : 32768.0);
+                CHECK(fabs(pcm[0][i] - sample * multiplier) < 1e-7);
+                CHECK(fabs(pcm[2][i] - 0.5 * sample * multiplier) < 1e-7);
+            }
+        }
+        api.renderer_destroy(renderer);
+        api.frame_release(frame);
+    }
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     CHECK(supported(OOA_CAP_DTS_UHD_OBJECTS));
     static uint8_t data[capacity];
+#if OOA_ABI_MINOR >= 38
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        level_contract();
+        if (api.abi_minor >= 38) {
+            distributed_levels(argv[1], data);
+            compression(argv[1], data, 0);
+            compression(argv[1], data, 1);
+            programme_selection(argv[1], data);
+        }
+    }
+#endif
 #if OOA_ABI_MINOR >= 37
     if (api.abi_minor >= 37)
         indexed_stream(data, load(argv[1], "static.dtsuhd", data), 0, 7, static_frame);

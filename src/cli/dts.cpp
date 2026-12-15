@@ -256,6 +256,12 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
     }
     if (options.express_presentation) row["presentation"] = *options.express_presentation;
     if (options.uhd_presentation) row["dts_uhd_presentation"] = *options.uhd_presentation;
+    if (options.playback_enabled()) {
+        const auto &p = options.playback;
+        row["dts_playback"] = json::object{{"profile", "ooa_dts_uhd_v1"},
+                                            {"target_loudness", p.target_known ? json::value(p.target_loudness) : nullptr},
+                                            {"drc", dts_drc_names.at(p.drc)}};
+    }
     if (!options.ranges_file.empty()) row["export_extent"] = "ranges";
     if (!options.object_ids.empty()) row["dts_object_ids"] = json::value_from(options.object_ids);
     if (!options.adjustments.empty()) {
@@ -284,6 +290,19 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
         row["fragmented"] = track->fragmented;
     }
     return row;
+}
+
+json::object dts_playback_report(const ooa_render_result &result) {
+    const auto &p = result.dts_playback;
+    if (result.written_size < offsetof(ooa_render_result, dts_playback) + sizeof(p) || !p.active)
+        throw std::runtime_error("missing DTS-UHD playback report");
+    static constexpr std::array statuses{"disabled", "missing", "pending", "default", "none", "preset", "applied"};
+    return {{"presentation_index", p.presentation_index}, {"drc", dts_drc_names.at(p.drc)},
+            {"drc_status", statuses.at(p.drc_status)},
+            {"measured_loudness", p.loudness_known ? json::value(p.measured_loudness) : nullptr},
+            {"normalization_db", p.normalization_db}, {"drc_min_db", p.drc_min_db}, {"drc_max_db", p.drc_max_db},
+            {"curve_index", p.drc_status >= OOA_DTS_DRC_NONE ? json::value(p.curve_index) : nullptr},
+            {"custom_smoothing", p.drc_status == OOA_DTS_DRC_APPLIED ? json::value(bool(p.custom_smoothing)) : nullptr}};
 }
 
 namespace {

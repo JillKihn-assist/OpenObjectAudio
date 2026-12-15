@@ -216,7 +216,8 @@ OOA_LAYOUT(ooa_render_config,
     OOA_FIELD_END(cold_start_first_target), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),
     OOA_FIELD_END(adm_screen_mode), OOA_FIELD_END(adm_screen_reserved), OOA_FIELD_END(adm_screen),
     OOA_FIELD_END(decorrelation), OOA_FIELD_END(decorrelation_reserved),
-    OOA_FIELD_END(binaural_block_samples), OOA_FIELD_END(binaural_reserved), OOA_FIELD_END(binaural_filters))
+    OOA_FIELD_END(binaural_block_samples), OOA_FIELD_END(binaural_reserved), OOA_FIELD_END(binaural_filters),
+    OOA_FIELD_END(dts_playback))
 OOA_LAYOUT(ooa_audio_buffer,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(channel_count), OOA_FIELD_END(frame_capacity), OOA_FIELD_END(planes),
     OOA_FIELD_END(sample_strides))
@@ -224,7 +225,8 @@ OOA_LAYOUT(ooa_render_result,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(required_frames), OOA_FIELD_END(committed_frames), OOA_FIELD_END(output_frames),
     OOA_FIELD_END(start_sample), OOA_FIELD_END(epoch), OOA_FIELD_END(codec_valid), OOA_FIELD_END(delay_samples),
-    OOA_FIELD_END(filter_tail), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile))
+    OOA_FIELD_END(filter_tail), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),
+    OOA_FIELD_END(dts_playback))
 OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(abi_major),
     OOA_FIELD_END(abi_minor), OOA_FIELD_END(reserved), OOA_FIELD_END(query_capability),

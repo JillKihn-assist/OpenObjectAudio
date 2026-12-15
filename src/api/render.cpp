@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.hpp"
 #include <ooa/oamd_renderer.hpp>
+#ifdef OOA_HAVE_RENDERER
+#include "dts_playback.hpp"
+#endif
 #ifdef OOA_HAVE_SCENE_BINAURAL
 #include "../renderers/scene_binaural.hpp"
 #endif
@@ -21,6 +24,7 @@ struct ooa_renderer {
 #endif
 #ifdef OOA_HAVE_RENDERER
     std::unique_ptr<ooa::EarRenderer> scene;
+    std::optional<host::DtsPlayback> playback;
 #endif
 #ifdef OOA_HAVE_SCENE_BINAURAL
     std::unique_ptr<ooa::SceneBinauralRenderer> binaural;
@@ -498,6 +502,9 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
         uint32_t allowed_flags = 0;
         if (c.profile == OOA_SCENE_PROFILE) {
             allowed_flags = OOA_SCENE_CLONEABLE;
+#if defined(OOA_HAVE_RENDERER) && defined(OOA_HAVE_DTS_STREAMS)
+            allowed_flags |= OOA_RENDER_DTS_UHD_V1;
+#endif
             if (!binaural) allowed_flags |= OOA_SCENE_ADAPT_BED;
         }
         if (c.profile > OOA_OAMD_PROFILE || (c.required_flags & ~allowed_flags))
@@ -512,6 +519,18 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
         auto r = std::make_unique<ooa_renderer>();
         r->epoch = c.epoch;
         r->profile = c.profile;
+        const auto& playback = c.dts_playback;
+        if (c.required_flags & OOA_RENDER_DTS_UHD_V1) {
+            if (c.struct_size < OOA_END_FIELD(ooa_render_config, dts_playback)) return OOA_ABI_MISMATCH;
+            if (playback.target_known > 1 || playback.drc > OOA_DTS_DRC_HIGH ||
+                (!playback.target_known && (!playback.drc || playback.target_loudness != 0)) ||
+                !(playback.target_loudness >= -40 && playback.target_loudness <= 0)) return OOA_INVALID_ARGUMENT;
+#ifdef OOA_HAVE_RENDERER
+            r->playback.emplace().config = playback;
+#endif
+        } else if (playback.target_known || playback.drc || playback.target_loudness != 0) {
+            return OOA_INVALID_ARGUMENT;
+        }
         if (c.binaural_reserved || ((c.binaural_block_samples || c.binaural_filters) && !binaural))
             return OOA_INVALID_ARGUMENT;
         if (binaural) {
@@ -610,6 +629,7 @@ ooa_status OOA_CALL renderer_clone(const ooa_renderer* source, uint64_t epoch, o
         copy->profile = source->profile;
         copy->layout = source->layout;
 #ifdef OOA_HAVE_RENDERER
+        copy->playback = source->playback;
         if (source->scene) {
             copy->scene = source->scene->clone(epoch);
             if (!copy->scene) return OOA_UNSUPPORTED;
@@ -676,7 +696,15 @@ ooa_status OOA_CALL renderer_process(ooa_renderer* r, const ooa_frame* f, const 
         std::optional<RenderedAudio> audio;
         ooa_status scene_status = OOA_OK;
         if (r->profile == OOA_SCENE_PROFILE) visit_scene(*r, [&](auto& scene) {
+#ifdef OOA_HAVE_RENDERER
+            if (r->playback && !DtsPlayback::accepts(*f)) {
+                scene_status = OOA_UNSUPPORTED;
+                return;
+            }
+            auto v = r->playback ? r->playback->process(scene, *f, result.dts_playback) : scene.process(*f->scene);
+#else
             auto v = scene.process(*f->scene);
+#endif
             diagnostic.detail = int32_t(v.error);
             if (!v.audio) {
                 scene_status = map(v.error);
@@ -869,6 +897,9 @@ ooa_status OOA_CALL renderer_reset(ooa_renderer* r, uint64_t epoch) noexcept {
     }
 #endif
     visit_scene(*r, [&](auto& scene) { scene.reset(epoch); });
+#ifdef OOA_HAVE_RENDERER
+    if (r->playback) r->playback->power.reset();
+#endif
 #ifdef OOA_HAVE_OAMD_RENDERER
     if (r->native)
         r->native->reset(epoch);

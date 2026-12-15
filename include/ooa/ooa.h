@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 37u
+#define OOA_ABI_MINOR 38u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -900,6 +900,38 @@ typedef struct {
        ooa_output_gain entries. The frame copies the table. */
     ooa_array output_gains;
 } ooa_frame_desc;
+/* ABI 1.38. Set only in ooa_render_config.required_flags for OOA_SCENE_PROFILE.
+   Check abi_minor >= 38 and the relevant scene renderer and DTS decoder
+   capabilities. Supports complete DTS-UHD XLL programmes and bound ACE full
+   mixes. renderer_process returns OOA_UNSUPPORTED for object-ID selections. */
+#define OOA_RENDER_DTS_UHD_V1 UINT32_C(0x80000000)
+enum { OOA_DTS_DRC_OFF, OOA_DTS_DRC_LOW, OOA_DTS_DRC_MEDIUM, OOA_DTS_DRC_HIGH };
+/* Set target_known to 1 for a finite target_loudness in [-40, 0] dB.
+   Otherwise leave target_loudness at zero. The target and DRC mode may
+   be selected independently. */
+typedef struct {
+    uint32_t target_known, drc;
+    double target_loudness;
+} ooa_dts_playback;
+enum {
+    OOA_DTS_DRC_DISABLED, /* DRC off. */
+    OOA_DTS_DRC_MISSING,  /* Programme measurement unavailable. */
+    OOA_DTS_DRC_PENDING,  /* Distributed metadata still assembling. */
+    OOA_DTS_DRC_DEFAULT,  /* No custom curve for this mode. */
+    OOA_DTS_DRC_NONE,     /* Explicit no-compression curve. */
+    OOA_DTS_DRC_PRESET,   /* Named preset, bypassed. */
+    OOA_DTS_DRC_APPLIED   /* Explicit parameters applied. */
+};
+/* active indicates a successfully processed input with the policy enabled.
+   presentation_index is the XLL wire index or zero for an ACE full mix.
+   Check loudness_known before reading measured_loudness. curve_index is
+   valid for NONE (0), PRESET (1..14) and APPLIED (15). custom_smoothing
+   is valid for APPLIED. The DRC range excludes normalization_db. All
+   gains are in dB, with zero for bypass. */
+typedef struct {
+    uint32_t active, presentation_index, loudness_known, drc, drc_status, curve_index, custom_smoothing;
+    double measured_loudness, normalization_db, drc_min_db, drc_max_db;
+} ooa_dts_playback_info;
 /* Custom targets supply actual speaker roles and geometry in PCM order.
    Named layouts expand the published nominal geometry. Screen bottom-left,
    width and height use OAMD room coordinates (x right, y rear, z up).
@@ -951,6 +983,9 @@ typedef struct {
        binaural_filters lists, or NULL for oar-ambient. An unknown name, or any
        with another layout, returns OOA_INVALID_ARGUMENT. */
     const char* binaural_filters;
+    /* ABI 1.38. With OOA_RENDER_DTS_UHD_V1, specify a target or a DRC
+       mode, or both. Otherwise leave the entire group zero. */
+    ooa_dts_playback dts_playback;
 } ooa_render_config;
 enum { OOA_ADM_SCREEN_DEFAULT, OOA_ADM_SCREEN_GIVEN, OOA_ADM_SCREEN_NONE };
 /* Each channel needs (frame_capacity-1)*sample_stride+1 writable floats when
@@ -971,6 +1006,9 @@ typedef struct {
     uint32_t delay_samples, filter_tail;
     /* Actual native renderer instance, when present. */
     uint32_t native_profile_known, native_profile;
+    /* ABI 1.38. Per-input report, inactive on drain. Check written_size
+       for the complete group before reading it. */
+    ooa_dts_playback_info dts_playback;
 } ooa_render_result;
 
 /* ABI 1.2: the access unit at the start of an E-AC-3/AC-3 byte stream, framed

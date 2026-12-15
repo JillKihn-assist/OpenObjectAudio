@@ -4,7 +4,7 @@ add_library(ooa_adm_shared SHARED
     src/adm/reader.cpp
     src/adm/serial.cpp
     src/adm/writer.cpp
-    src/renderers/ear_renderer.cpp
+    ${ooa_renderer_sources}
     src/scene.cpp
     src/scene_frame.cpp
     src/speaker_layout.cpp

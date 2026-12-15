@@ -26,7 +26,7 @@ struct RenderResult {
 };
 
 class EarRenderer;
-namespace detail { struct LayoutMixHistory; }
+namespace detail { struct LayoutMixHistory; struct MixLevels; }
 
 struct EarRendererOptions {
     // Playback screen for linked physical points and ADM screenRef and
@@ -94,8 +94,11 @@ public:
 
 private:
     friend class SceneBinauralRenderer;
+    friend struct detail::MixLevels;
+    RenderResult process_with_levels(const SceneFrame&, detail::MixLevels*);
     // Filter changes preserve panning on the same virtual speaker layout.
-    RenderResult process_continuing(const SceneFrame& frame, const EarRenderer& previous, double output_gain);
+    RenderResult process_continuing(const SceneFrame& frame, const EarRenderer& previous, double output_gain,
+                                    detail::MixLevels* levels);
     struct ObjectPanner;
     struct AdmDirectPanner;
     struct Decorrelator;

@@ -14,6 +14,7 @@
 #include "fixtures/dts_uhd_late.hpp"
 #include "fixtures/dts_uhd_metadata_parts.hpp"
 #include "fixtures/dts_uhd_new_points.hpp"
+#include "fixtures/dts_uhd_playback.hpp"
 #include "fixtures/dts_uhd_point_activity.hpp"
 #include "fixtures/dts_uhd_point_rem.hpp"
 #include "fixtures/dts_uhd_presentations.hpp"
@@ -159,6 +160,10 @@ int main(int argc, char** argv) {
     write("smooth.dtsuhd", movement({22, 31}), 1);
     write("groups.dtsuhd", dts_uhd_fixture::groups(), 1);
     write("static.dtsuhd", dts_uhd_fixture::static_data::stream(), 1);
+    using dts_uhd_fixture::playback::Mix;
+    write("playback.dtsuhd", dts_uhd_fixture::playback::stream(Mix::smooth), 1);
+    write("playback-instant.dtsuhd", dts_uhd_fixture::playback::stream(Mix::instant), 1);
+    write("playback-aps.dtsuhd", dts_uhd_fixture::playback::stream(Mix::dependent), 1);
     using dts_uhd_fixture::Interaction;
     write("interaction.dtsuhd", dts_uhd_fixture::interaction(Interaction::adjustable), 1);
     write("loudness.dtsuhd", dts_uhd_fixture::interaction(Interaction::loudness), 1);

@@ -109,6 +109,9 @@ void usage() {
                  "DTS-UHD render: --dts-screen none|WIDTH,ASPECT[,AZ,EL] sets the playback screen for linked points.\n"
                  "WIDTH is the horizontal angle in degrees, ASPECT is width/height. The centre defaults to 0,0\n"
                  "(degrees, left/up positive). The default screen spans 58 degrees at aspect 1.78.\n"
+                 "DTS-UHD render: --dts-target-loudness DB (-40 to 0) and --dts-drc low|medium|high opt into\n"
+                 "ooa_dts_uhd_v1 independently. Both imply --dts-uhd and require a complete presentation\n"
+                 "(omit --dts-object). DRC applies explicit curves only. The default leaves levels unchanged.\n"
                  "DTS scene render: --ranges FILE [--interval FRAMES] [--max-checkpoints N] exports ordered slices.\n"
                  "Each range line gives a zero-based start frame and positive count after movie edits.\n"
                  "DTS-HD flags accept raw, MKV, MP4 and MOV. Use --stream N for a container track.\n"
@@ -242,6 +245,8 @@ Options parse(int argc, char **argv) {
     if (render)
         flags.add_options()("adapt-bed", po::bool_switch(&o.dts.adapt_bed), "adapt DTS bed to target speakers")(
             "dts-screen", po::value<std::string>(), "DTS-UHD playback screen")(
+            "dts-target-loudness", po::value<double>(), "DTS-UHD programme target in dB")(
+            "dts-drc", po::value<std::string>(), "DTS-UHD low, medium or high dynamic range control")(
             "ranges", po::value<std::string>(), "DTS scene PCM ranges after edits")(
             "interval", po::value<int64_t>(), "checkpoint interval in decoded PCM frames")(
             "max-checkpoints", po::value<int64_t>(), "maximum retained checkpoints including the origin");
@@ -255,9 +260,24 @@ Options parse(int argc, char **argv) {
                   .run(),
               vars);
     po::notify(vars);
+    if (vars.count("dts-target-loudness")) {
+        const auto target = vars["dts-target-loudness"].as<double>();
+        if (!(target >= -40 && target <= 0))
+            throw po::error("--dts-target-loudness expects a target in [-40,0] dB");
+        o.dts.playback.target_known = 1;
+        o.dts.playback.target_loudness = target;
+    }
+    if (vars.count("dts-drc")) {
+        const auto mode = std::ranges::find(dts_drc_names, vars["dts-drc"].as<std::string>());
+        if (mode == dts_drc_names.end() || mode == dts_drc_names.begin())
+            throw po::error("--dts-drc expects low, medium or high");
+        o.dts.playback.drc = static_cast<uint32_t>(mode - dts_drc_names.begin());
+    }
+    if (o.dts.playback_enabled() && vars.count("dts-object"))
+        throw po::error("--dts-target-loudness and --dts-drc require a complete presentation without --dts-object");
     o.dts_scene = vars.count("dts-uhd") || vars.count("dts-object") || vars.count("dts-uhd-presentation") ||
                   vars.count("dts-source-index") || vars.count("dts-new-points") || vars.count("dts-bed-order") ||
-                  vars.count("dts-scale") || vars.count("dts-screen") || vars.count("dts-adjust");
+                  vars.count("dts-scale") || vars.count("dts-screen") || vars.count("dts-adjust") || o.dts.playback_enabled();
     if (vars.count("dts-screen"))
         parse_dts_screen(vars["dts-screen"].as<std::string>(), o.dts);
     for (const auto &profile : dts_hd_profiles) {
@@ -724,6 +744,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
     for (const int rate : truehd_rates)
         if (truehd_rate_supported(api, rate)) rates.emplace_back(rate);
     const bool uhd = features.at("dts_uhd_objects").as_bool();
+    const bool playback = api.abi_minor >= 38 && uhd;
     object report = {{"type", "capabilities"},
                      {"truehd_compatibility_rates", std::move(rates)},
                      {"scene_adapt_bed", scene_adapt_bed_supported(api)},
@@ -743,6 +764,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_uhd_object_metadata", api.abi_minor >= 36 && uhd},
                      {"dts_uhd_adjustments", api.abi_minor >= 36 && uhd},
                      {"dts_uhd_static_metadata", api.abi_minor >= 37 && uhd},
+                     {"dts_uhd_playback", playback && features.at("scene_render").as_bool()},
+                     {"dts_uhd_playback_binaural", playback && features.at("scene_binaural").as_bool()},
                      {"dts_uhd_source_index", dts_source_index_supported(api, OOA_DTS_UHD_INDEX_LAST) &&
                                               dts_source_index_supported(api, OOA_DTS_UHD_INDEX_COUNT)},
                      {"dts_uhd_new_points", dts_new_points_supported(api, OOA_DTS_UHD_NEW_POINT_DEFAULTS) &&
@@ -1202,6 +1225,7 @@ class Consumer {
             count = rr.output_frames;
             valid = rr.codec_valid;
             delay = rr.delay_samples;
+            if (options_.dts.playback_enabled()) row["dts_playback"] = dts_playback_report(rr);
             row["render"] = object{{"start_sample", start},
                                    {"native_profile", rr.native_profile_known ? value(rr.native_profile) : value(nullptr)},
                                    {"output_frames", count},
@@ -1323,6 +1347,8 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
             throw std::runtime_error("DTS-UHD requires libooa ABI 1.8");
         if (!supports(api, OOA_CAP_DTS_UHD_OBJECTS))
             throw std::runtime_error("this libooa has no DTS-UHD XLL scene decoder (OOA_BUILD_STREAMS=ON)");
+        if (options.dts.playback_enabled() && api.abi_minor < 38)
+            throw std::runtime_error("--dts-target-loudness and --dts-drc require libooa ABI 1.38");
         if (!options.dts.adjustments.empty() && api.abi_minor < 36)
             throw std::runtime_error("--dts-adjust requires libooa ABI 1.36 with DTS-UHD object adjustments");
         if (!options.dts.object_ids.empty() && !dts_selection_supported(api))

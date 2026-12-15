@@ -90,6 +90,43 @@ static void verify_static(const ooa_dts_info* dts, unsigned i) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 38
+static void verify_levels(const ooa_frame* frame, uint64_t epoch, unsigned i) {
+    const ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_SCENE_RENDER};
+    ooa_capability_info cap = INIT(ooa_capability_info);
+    CHECK(api.query_capability(&query, &cap) == OOA_OK);
+    if (!cap.supported) return;
+    const ooa_render_config cfg = {.struct_size = sizeof(cfg), .profile = OOA_SCENE_PROFILE, .epoch = epoch,
+        .sample_rate = rate, .layout = OOA_STEREO, .required_flags = OOA_RENDER_DTS_UHD_V1,
+        .dts_playback = {.target_known = 1, .target_loudness = -27, .drc = OOA_DTS_DRC_MEDIUM}};
+    ooa_renderer* renderer = NULL;
+    CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK && renderer);
+    float pcm[2][samples];
+    float* planes[] = {pcm[0], pcm[1]};
+    const ooa_audio_buffer buffer = {sizeof(buffer), 2, samples, planes, NULL};
+    ooa_render_result out = INIT(ooa_render_result);
+    CHECK(api.renderer_process(renderer, frame, &buffer, &out) == OOA_OK && out.output_frames == samples);
+    const ooa_dts_playback_info* p = &out.dts_playback;
+    CHECK(p->active && !p->presentation_index && p->drc == OOA_DTS_DRC_MEDIUM);
+    CHECK(p->loudness_known == (i < 4) && !p->drc_min_db && !p->drc_max_db);
+    if (i < 4) {
+        CHECK(p->measured_loudness == (i < 2 ? -24 : -20.5));
+        CHECK(p->drc_status == (i < 2 ? OOA_DTS_DRC_PRESET : OOA_DTS_DRC_NONE));
+        CHECK(p->curve_index == (i < 2 ? 5u : 0u));
+    } else CHECK(p->drc_status == OOA_DTS_DRC_MISSING);
+    const double gain_db = i < 2 ? -3.0 : i < 4 ? -6.5 : 0;
+    CHECK(p->normalization_db == gain_db);
+    /* 10^(-3/20), 10^(-6.5/20), then unity after the clear. */
+    const double multiplier = i < 2 ? 0.7079457843841379 : i < 4 ? 0.47315125896148047 : 1;
+    for (unsigned n = 0; n < samples; ++n)
+        for (unsigned c = 0; c < 2; ++c) {
+            const double diff = pcm[c][n] - multiplier * reference[(i * samples + n) * 2 + c];
+            CHECK(-1e-7 < diff && diff < 1e-7);
+        }
+    api.renderer_destroy(renderer);
+}
+#endif
+
 static void verify(const ooa_frame* frame, const ooa_dts_config* cfg, unsigned i, unsigned cut) {
     const unsigned external = cfg->ace.source_count != 0;
     const unsigned bound = external || channels <= 2;
@@ -107,6 +144,9 @@ static void verify(const ooa_frame* frame, const ooa_dts_config* cfg, unsigned i
     CHECK(dts.access_unit_bytes == length(i) && !dts.compatibility_fallback);
 #if OOA_ABI_MINOR >= 37
     if (static_ld) verify_static(&dts, i);
+#endif
+#if OOA_ABI_MINOR >= 38
+    if (static_ld && api.abi_minor >= 38) verify_levels(frame, cfg->epoch, i);
 #endif
     ooa_dts_ace_info ace = INIT(ooa_dts_ace_info);
     CHECK(api.dts_ace_frame_info(frame, &ace) == OOA_OK && ace.written_size == sizeof(ace));
@@ -162,13 +202,16 @@ static void drain(ooa_dts_reader* reader, const ooa_dts_config* cfg, unsigned cu
     api.frame_release(last);
 }
 
-static void render_surround(const ooa_frame* frame, const ooa_dts_config* source, unsigned au) {
+static void render_surround(const ooa_frame* frame, const ooa_dts_config* source, unsigned au, uint32_t flags) {
     const ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_SCENE_RENDER};
     ooa_capability_info feature = INIT(ooa_capability_info);
     CHECK(api.query_capability(&query, &feature) == OOA_OK);
     if (!feature.supported) return;
-    const ooa_render_config cfg = {.struct_size = sizeof(cfg), .profile = OOA_SCENE_PROFILE,
-                                   .layout = OOA_5_1, .sample_rate = rate, .epoch = source->epoch};
+    ooa_render_config cfg = {.struct_size = sizeof(cfg), .profile = OOA_SCENE_PROFILE, .required_flags = flags,
+                             .layout = OOA_5_1, .sample_rate = rate, .epoch = source->epoch};
+#if OOA_ABI_MINOR >= 38
+    if (flags) cfg.dts_playback.drc = OOA_DTS_DRC_LOW;
+#endif
     ooa_renderer* renderer = NULL;
     CHECK(api.renderer_create(&cfg, &renderer) == OOA_OK && renderer);
     float pcm[6][samples];
@@ -241,7 +284,12 @@ static void packets(ooa_dts_config cfg) {
     api.dts_destroy(reader);
     verify(held, &initial, retained, 0);
     short_view(held);
-    if (channels == 6) render_surround(held, &initial, retained);
+    if (channels == 6) {
+        render_surround(held, &initial, retained, 0);
+#if OOA_ABI_MINOR >= 38
+        if (api.abi_minor >= 38) render_surround(held, &initial, retained, OOA_RENDER_DTS_UHD_V1);
+#endif
+    }
     api.frame_release(held);
 }
 

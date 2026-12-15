@@ -1328,6 +1328,94 @@ class DtsCliTests(unittest.TestCase):
                 else:
                     self.assertLess(max(map(abs, plane)), 1e-7)
 
+    def test_uhd_playback_options_and_abi(self):
+        uhd = self.caps["abi_minor"] >= 38 and self.features["dts_uhd_objects"]
+        self.assertIs(self.caps["dts_uhd_playback"], uhd and self.features["scene_render"])
+        self.assertIs(self.caps["dts_uhd_playback_binaural"], uhd and self.features["scene_binaural"])
+        path = self.work / "playback.dtsuhd"
+        args = ("render", path, "--target", "5.1", "-o", self.wav)
+        for value in ("-40.1", "0.01", "nan", "-inf"):
+            self.invoke(*args, "--dts-target-loudness", value, code=2)
+        for mode in ("off", "loud", "1"):
+            self.invoke(*args, "--dts-drc", mode, code=2)
+        for option in (("--dts-target-loudness", "-27"), ("--dts-drc", "low")):
+            self.invoke("inspect", path, *option, code=2)
+            self.invoke("decode", path, "--scene", "-o", self.wav, *option, code=2)
+            self.invoke(*args, "--dts-native-xll", *option, code=2)
+            self.invoke(*args, "--dts-object", "7", *option, code=2)
+            if not self.caps["dts_uhd_playback"]:
+                refused = self.invoke(*args, *option, code=1)
+                if self.features["dts_uhd_objects"] and self.caps["abi_minor"] < 38:
+                    self.assertIn("ABI 1.38", refused.stderr)
+        self.assertFalse(self.wav.exists() or self.sidecar.exists())
+
+    def test_uhd_playback_measurement_and_curve_availability(self):
+        if not self.caps["dts_uhd_playback"]:
+            self.skipTest("requires DTS-UHD playback levels")
+        path = self.work / "static.dtsuhd"
+        default, _, original = self.render(path, "5.1")
+        self.assertFalse(any("dts_playback" in row for row in default))
+        # The first packet already supplies the programme measurement.
+        # The next sync reuses its profile. AU 4 starts a new packet set.
+        for mode, states in (
+                ("off", ["disabled"] * 7),
+                ("medium", ["pending", "preset", "preset", "preset", "pending", "none", "none"]),
+                ("high", ["pending", "default", "default", "default", "pending", "default", "default"])):
+            options = () if mode == "off" else ("--dts-drc", mode)
+            report, _, pcm = self.render(path, "5.1", "--dts-target-loudness", "-27.5", *options)
+            self.assertEqual(report[0]["dts_playback"],
+                             dict(profile="ooa_dts_uhd_v1", target_loudness=-27.5, drc=mode))
+            frames = [r["dts_playback"] for r in report if r["type"] == "frame"]
+            self.assertEqual(len(frames), len(states))
+            for i, (p, state) in enumerate(zip(frames, states)):
+                measured = -24 if i < 4 else -23
+                gain = -27.5 - measured
+                self.assertEqual(p, dict(presentation_index=0, measured_loudness=measured, normalization_db=gain,
+                                         drc=mode, drc_status=state, drc_min_db=0, drc_max_db=0,
+                                         curve_index={"preset": 5, "none": 0}.get(state), custom_smoothing=None))
+                scale = 10 ** (gain / 20)
+                self.assertLess(max(abs(pcm[2][j] - original[2][j] * scale)
+                                    for j in range(i * 1024, (i + 1) * 1024)), 1e-7)
+        # Object loudness is not a measurement of the complete presentation.
+        path = self.work / "interaction.dtsuhd"
+        _, _, plain = self.render(path, "5.1", "--dts-adjust", "7,-3")
+        report, _, pcm = self.render(path, "5.1", "--dts-adjust", "7,-3", "--dts-target-loudness", "-40",
+                                     "--dts-drc", "low")
+        self.assertEqual(plain, pcm)
+        for row in report:
+            if row["type"] == "frame":
+                p = row["dts_playback"]
+                self.assertEqual((p["measured_loudness"], p["normalization_db"], p["drc_status"]), (None, 0, "missing"))
+
+    def test_uhd_playback_drc_gain_matches_pcm(self):
+        if not self.caps["dts_uhd_playback"]:
+            self.skipTest("requires DTS-UHD playback levels")
+        for custom, name in ((True, "playback"), (False, "playback-instant")):
+            path = self.work / (name + ".dtsuhd")
+            report, _, pcm = self.render(path, "5.1", "--dts-drc", "low")
+            self.assertEqual(report[0]["dts_playback"],
+                             dict(profile="ooa_dts_uhd_v1", target_loudness=None, drc="low"))
+            frames = [r["dts_playback"] for r in report if r["type"] == "frame"]
+            self.assertEqual((len(frames), len(pcm[2])), (8, 8192))
+            # Normalization changes the final multiplier, not the DRC detector input.
+            combined, _, normalized = self.render(path, "5.1", "--dts-drc", "low", "--dts-target-loudness", "-27")
+            levels = [r["dts_playback"] for r in combined if r["type"] == "frame"]
+            self.assertEqual(len(levels), len(frames))
+            for au, p in enumerate(frames):
+                self.assertEqual((p["presentation_index"], p["drc"], p["drc_status"], p["curve_index"],
+                                  p["custom_smoothing"]), (0, "low", "applied", 15, custom))
+                self.assertEqual((p["measured_loudness"], p["normalization_db"]), (-24 if au < 4 else -32, 0))
+                # The source has unit gain at C and a nonzero sample at every index.
+                gains = [20 * math.log10(pcm[2][i] / xll_inputs(1, i)[0]) for i in range(au * 1024, (au + 1) * 1024)]
+                self.assertAlmostEqual(p["drc_min_db"], min(gains), delta=2e-6)
+                self.assertAlmostEqual(p["drc_max_db"], max(gains), delta=2e-6)
+                delta = -27 - p["measured_loudness"]
+                self.assertEqual(levels[au], dict(p, normalization_db=delta))
+                scale = 10 ** (delta / 20)
+                self.assertLess(max(abs(normalized[2][i] - pcm[2][i] * scale)
+                                    for i in range(au * 1024, (au + 1) * 1024)), 1e-7)
+            self.assertLess(frames[-1]["drc_min_db"], -1)
+
     def test_uhd_adjustment_syntax_and_profile(self):
         path = self.work / "interaction.dtsuhd"
         for value in ("7", "7,", "7,0,1", "7,0,1,2,3", "7,0,1,2x", "7.5,0", "224,1", "7,nan", "7,1e999",

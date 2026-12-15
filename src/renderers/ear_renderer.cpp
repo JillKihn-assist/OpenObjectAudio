@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/renderer.hpp"
 #include "layout_mix.hpp"
+#include "mix_levels.hpp"
 #include "../adm_screen.hpp"
 #include "../nominal_speaker.hpp"
 #include "../sample_interpolation.hpp"
@@ -1378,6 +1379,10 @@ bool EarRenderer::supports_hoa() const noexcept { return hoa_ != nullptr; }
 bool EarRenderer::supports_adm_direct_speakers() const noexcept { return adm_direct_ != nullptr; }
 
 RenderResult EarRenderer::process(const SceneFrame& frame) {
+    return process_with_levels(frame, nullptr);
+}
+
+RenderResult EarRenderer::process_with_levels(const SceneFrame& frame, detail::MixLevels* levels) {
     double gain = 1;
     if (!frame.output_gains().empty()) {
         const auto channels = std::ranges::count_if(target_, [](const Speaker& s) {
@@ -1387,12 +1392,13 @@ RenderResult EarRenderer::process(const SceneFrame& frame) {
     }
     auto mixed = detail::apply_layout_mixes(frame, target_, mix_history_.get());
     if (mixed.error != RenderError::none) return {mixed.error, {}};
-    auto result = process_continuing(mixed.frame ? *mixed.frame : frame, *this, gain);
+    auto result = process_continuing(mixed.frame ? *mixed.frame : frame, *this, gain, levels);
     if (result.audio) mix_history_ = std::move(mixed.history);
     return result;
 }
 
-RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarRenderer& previous, double output_gain) {
+RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarRenderer& previous, double output_gain,
+                                             detail::MixLevels* levels) {
     const auto& data = frame.data();
     const auto& info = data.info;
     if (drained_) return {RenderError::drained, {}};
@@ -1437,6 +1443,9 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
     if (!apply_output_gain(out.planes, output_gain) ||
         (diffuse && output_gain != 1.0 && !apply_output_gain(*diffuse, output_gain)))
         return {RenderError::numeric_overflow, {}};
+    // DTS-UHD scenes use direct feeds. Processing before the optional
+    // delay also keeps each gain attached to its original input sample.
+    if (levels && !levels->apply(out)) return {RenderError::numeric_overflow, {}};
     if (decorrelator_) {
         auto history = decorrelator_->apply(out.planes, *diffuse);
         if (!history) return {RenderError::numeric_overflow, {}};

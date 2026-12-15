@@ -274,7 +274,8 @@ endif()
 
 if(OOA_LIBEAR_PREFIX)
     include(cmake/OOALibear.cmake)
-    add_library(ooa_renderer STATIC src/renderers/ear_renderer.cpp)
+    set(ooa_renderer_sources src/renderers/ear_renderer.cpp src/renderers/mix_levels.cpp)
+    add_library(ooa_renderer STATIC ${ooa_renderer_sources})
     target_link_libraries(ooa_renderer PUBLIC ooa PRIVATE ooa_libear)
     # Keep the pinned Boost headers ahead of inherited host include paths.
     target_include_directories(ooa_renderer BEFORE PRIVATE "${OOA_LIBEAR_PREFIX}/include")
@@ -287,6 +288,10 @@ if(OOA_LIBEAR_PREFIX)
         target_link_libraries(ooa_renderer_tests PRIVATE ooa_renderer)
         set_target_properties(ooa_renderer_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME ooa.renderer COMMAND ooa_renderer_tests)
+        add_executable(ooa_mix_levels_tests tests/mix_levels_tests.cpp)
+        target_link_libraries(ooa_mix_levels_tests PRIVATE ooa_renderer)
+        set_target_properties(ooa_mix_levels_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.mix_levels COMMAND ooa_mix_levels_tests)
     endif()
 
     # Native slot gains and interpolation are independent of the carrier.

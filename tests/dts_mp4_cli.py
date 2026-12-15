@@ -140,6 +140,31 @@ class DtsMp4Tests(unittest.TestCase):
                                  [(2, [770])] * len(t.samples))
                 self.invoke("inspect", self.source, option, "2", reject=True)
 
+    def test_uhd_playback_selects_measurement_from_requested_presentation(self):
+        caps, = self.invoke("capabilities")
+        if not caps["dts_uhd_playback"]:
+            self.skipTest("requires DTS-UHD playback levels")
+        path = self.work / "playback-aps.dtsuhd"
+        options = ("--dts-uhd-presentation", "1", "--dts-adjust", "7,-6", "--dts-target-loudness", "0")
+        reference = self.render(path, *options)
+        # AP 1 has a constant -18 dB measurement. Its dependency AP 0
+        # changes level midstream, but shares the programme's +18 dB gain.
+        self.assertEqual(len(reference), 8192 * 8 * 4)
+        for i, frame in enumerate(struct.iter_unpack("<8f", reference)):
+            sample = (-1 if i % 2 else 1) * (1000 + i) / 32768
+            self.assertAlmostEqual(frame[0], sample * 10 ** (18 / 20), delta=1e-6)
+            self.assertAlmostEqual(frame[2], sample * 10 ** (12 / 20), delta=1e-6)
+        audio = track(path, waveforms=1, presentations=2)
+        for fragmented in (False, True):
+            with self.subTest(fragmented=fragmented):
+                data, _ = mp4(pcm_track(), audio, fragmented=fragmented, fragment_size=4)
+                self.source.write_bytes(data)
+                self.assertEqual(self.render(self.source, "--stream", "1", *options), reference)
+                report = rows(self.report.read_text(encoding="utf-8"))
+                levels = [r["dts_playback"] for r in report if r["type"] == "frame"]
+                self.assertEqual([(p["presentation_index"], p["measured_loudness"], p["normalization_db"])
+                                  for p in levels], [(1, -18, 18)] * 8)
+
     def test_uhd_bed_sample_entry_and_active_layout(self):
         caps, = self.invoke("capabilities")
         if not caps["dts_uhd_bed_mask_order"]:

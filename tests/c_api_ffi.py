@@ -124,6 +124,15 @@ class ResultV11(C.Structure):
     _fields_ = ResultV10._fields_ + [("native_known", U), ("native_id", U)]
 
 
+class PlaybackInfo(C.Structure):
+    _fields_ = [(n, U) for n in ("active", "presentation", "known", "drc", "status", "curve", "smoothing")] + [
+        (n, C.c_double) for n in ("measured", "normalization", "drc_min", "drc_max")]
+
+
+class ResultV138(C.Structure):
+    _fields_ = ResultV11._fields_ + [("playback", PlaybackInfo)]
+
+
 class DecoderConfig(C.Structure):
     _fields_ = [(n, U) for n in ("size", "flags", "mode", "intent", "source", "clip")] + [("epoch", L)]
 
@@ -284,11 +293,13 @@ if feature(1) and feature(3):
         pcm = [(F * info.count)() for _ in range(6)]
         channels = (FP * 6)(*pcm)
         buffer = Buffer(C.sizeof(Buffer), 6, info.count, channels, None)
-        # An old or partial result and a 1.1 result must return the same PCM.
+        # A short capacity inside the 1.38 playback group leaves the whole group untouched.
         for capacity, written in ((C.sizeof(ResultV10), C.sizeof(ResultV10)),
                                   (ResultV11.native_id.offset + 2, ResultV11.native_id.offset),
-                                  (C.sizeof(ResultV11), C.sizeof(ResultV11))):
-            result = ResultV11()
+                                  (C.sizeof(ResultV11), C.sizeof(ResultV11)),
+                                  (C.sizeof(ResultV138) - 1, C.sizeof(ResultV11)),
+                                  (C.sizeof(ResultV138), C.sizeof(ResultV138))):
+            result = ResultV138()
             C.memset(C.byref(result), 0xA7, C.sizeof(result))
             result.size = capacity
             assert call("renderer_process", [P] * 4, renderer, f, C.byref(buffer), C.byref(result)) == 0
@@ -296,8 +307,10 @@ if feature(1) and feature(3):
             assert result.written == written and result.required == C.sizeof(result)
             if result.written >= ResultV11.native_known.offset + C.sizeof(U):
                 assert result.native_known == 1
-            if capacity == C.sizeof(result):
+            if result.written >= C.sizeof(ResultV11):
                 assert result.native_id == profile
+            if result.written == C.sizeof(result):
+                assert result.playback.active == 0
             else:
                 assert bytes(result)[result.written:] == bytes([0xA7]) * (C.sizeof(result) - result.written)
             for ch in range(4):

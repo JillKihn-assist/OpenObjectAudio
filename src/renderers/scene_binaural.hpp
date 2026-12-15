@@ -80,7 +80,8 @@ public:
     // first. A frame the scene renderer refuses returns its error. A refused
     // frame leaves the renderer as it was. After a failure inside liboar, an overflow of its
     // output or an exception, frames return backend_failure until reset().
-    [[nodiscard]] RenderResult process(const SceneFrame& frame);
+    [[nodiscard]] RenderResult process(const SceneFrame& frame) { return process_with_levels(frame, nullptr); }
+    [[nodiscard]] RenderResult process_with_levels(const SceneFrame&, detail::MixLevels*);
     // Takes the filter set for the frames that follow: their sound passes it
     // from the first sample on, while the sound before rings out through the
     // sets it entered. The set stays in effect across reset(). An unknown

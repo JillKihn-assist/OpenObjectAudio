@@ -22,13 +22,17 @@ from .scene import (EDGES, ELEMENT_KINDS, ELEMENT_POINT_FIELDS, HOA_NORMALIZATIO
                     IamfCurveStruct, IamfGainSubblockStruct, IamfGainTrackStruct, IamfPositionStruct, NativeFrame,
                     LayoutMix, LayoutMixStruct, MixTermStruct, ObjectParamsStruct, OptionalDouble, OutputGainStruct,
                     PointControls, PointControlsStruct, PointGeometry, PointGeometryStruct, PointRadiusStruct,
-                    PointSpreadStruct, PolarScreen, PolarZone, SceneFrame, ScreenStruct, Vec3, ZoneStruct, screen_struct)
+                    PointSpreadStruct, PolarScreen, PolarZone, SceneFrame, ScreenStruct, Vec3, ZoneStruct,
+                    _has_field, screen_struct)
 
 BUFFER_TOO_SMALL = -1
 FRAME_GAIN_SMOOTHING = 1
 FRAME_POINT_GEOMETRY = 4
 FRAME_RESET_GAIN_HISTORY = 16777216
 FRAME_POINT_CONTROLS = 2147483648
+RENDER_DTS_UHD_V1 = 0x80000000  # RenderConfig only.
+DTS_DRC_MODES = ("off", "low", "medium", "high")
+DTS_DRC_STATUSES = ("disabled", "missing", "pending", "default", "none", "preset", "applied")
 # Named layouts by the names the CLI uses: (ooa_layout value, channels).
 LAYOUTS = {"2.0": (1, 2), "5.1": (2, 6), "5.1.2-top-front": (3, 8), "5.1.2": (4, 8), "7.1.2": (5, 10),
            "7.1": (6, 8), "5.1.4": (7, 10), "7.1.4": (8, 12), "9.1.6": (9, 16), "binaural": (10, 2)}
@@ -42,10 +46,21 @@ class AudioBuffer(C.Structure):
                 ("planes", C.POINTER(C.POINTER(C.c_float))), ("sample_strides", C.POINTER(U32))]
 
 
+class DtsPlaybackConfig(C.Structure):
+    _fields_ = [("target_known", U32), ("drc", U32), ("target_loudness", F64)]
+
+
+class DtsPlaybackView(C.Structure):
+    _fields_ = [("active", U32), ("presentation_index", U32), ("loudness_known", U32),
+                ("drc", U32), ("drc_status", U32), ("curve_index", U32), ("custom_smoothing", U32),
+                ("measured_loudness", F64), ("normalization_db", F64), ("drc_min_db", F64), ("drc_max_db", F64)]
+
+
 class RenderResult(C.Structure):
     _fields_ = OUT_HEADER + [("required_frames", U32), ("committed_frames", U32), ("output_frames", U32),
                              ("start_sample", I64), ("epoch", U64), ("codec_valid", Range), ("delay_samples", U32),
-                             ("filter_tail", U32), ("native_profile_known", U32), ("native_profile", U32)]
+                             ("filter_tail", U32), ("native_profile_known", U32), ("native_profile", U32),
+                             ("dts_playback", DtsPlaybackView)]
 
 
 class RenderConfig(C.Structure):
@@ -55,7 +70,8 @@ class RenderConfig(C.Structure):
                 ("cold_start_first_target", U32), ("reserved_v1_padding", U32), ("native_profile_known", U32),
                 ("native_profile", U32), ("adm_screen_mode", U32), ("adm_screen_reserved", U32),
                 ("adm_screen", C.POINTER(ScreenStruct)), ("decorrelation", U32), ("decorrelation_reserved", U32),
-                ("binaural_block_samples", U32), ("binaural_reserved", U32), ("binaural_filters", C.c_char_p)]
+                ("binaural_block_samples", U32), ("binaural_reserved", U32), ("binaural_filters", C.c_char_p),
+                ("dts_playback", DtsPlaybackConfig)]
 
 
 class BinauralFiltersView(C.Structure):
@@ -178,6 +194,32 @@ def binaural_filters(library) -> Tuple[BinauralFilterSet, ...]:
 
 
 @dataclass(frozen=True)
+class DtsPlaybackInfo:
+    """Per-input report for ooa_dts_uhd_v1, before any output filter delay."""
+    presentation_index: int
+    drc: str
+    drc_status: str
+    measured_loudness: Optional[float]
+    normalization_db: float
+    drc_min_db: float
+    drc_max_db: float
+    curve_index: Optional[int] = None
+    custom_smoothing: Optional[bool] = None
+
+
+def _dts_playback(result: RenderResult) -> Optional[DtsPlaybackInfo]:
+    if not _has_field(result, "dts_playback") or not result.dts_playback.active:
+        return None
+    report = result.dts_playback
+    status = DTS_DRC_STATUSES[report.drc_status]
+    return DtsPlaybackInfo(report.presentation_index, DTS_DRC_MODES[report.drc], status,
+                           report.measured_loudness if report.loudness_known else None,
+                           report.normalization_db, report.drc_min_db, report.drc_max_db,
+                           report.curve_index if status in ("none", "preset", "applied") else None,
+                           bool(report.custom_smoothing) if status == "applied" else None)
+
+
+@dataclass(frozen=True)
 class RenderedBlock:
     """Rendered PCM owned by Python, one array('f') per output channel."""
     start_sample: int
@@ -186,6 +228,7 @@ class RenderedBlock:
     native_profile: Optional[int] = None  # The native OAMD algorithm that rendered it, when one did.
     delay_samples: int = 0  # Renderer delay, separate from the decoder's delay.
     filter_tail: bool = False  # Includes both decoder tail frames and the renderer's drain output.
+    dts_playback: Optional[DtsPlaybackInfo] = None
 
     @property
     def sample_count(self) -> int:
@@ -228,7 +271,7 @@ def render_call(library, channels: int, capacity: int, call, fail) -> Optional[R
         return RenderedBlock(result.start_sample, (valid.begin if valid.begin_known else None,
                                                    valid.end if valid.end_known else None), tuple(copies),
                              result.native_profile if result.native_profile_known else None,
-                             result.delay_samples, bool(result.filter_tail))
+                             result.delay_samples, bool(result.filter_tail), _dts_playback(result))
     fail(BUFFER_TOO_SMALL)
 
 
@@ -531,6 +574,11 @@ class Renderer:
     channels by direction and omits LFE when the target has no LFE. By
     default all bed speakers must match the output by identity.
 
+    For a full DTS-UHD presentation (ABI 1.38), dts_target_loudness sets a
+    target in [-40, 0] dB and dts_drc selects "low", "medium" or "high".
+    Either option enables ooa_dts_uhd_v1. Pass the original DtsFrame to
+    process() to retain programme-level metadata and check block.dts_playback.
+
     Layout "binaural" renders 48 kHz frames to the left and right ear through
     liboar (feature scene_binaural or oamd_binaural). The OAMD profile uses
     the selected native algorithm's 7.1.4 output as the virtual speaker feeds.
@@ -546,7 +594,8 @@ class Renderer:
                  native_profile: Optional[str] = None, cold_start_first_target: bool = False,
                  screen: Union[str, PolarScreen, CartesianScreen, None] = "default", decorrelate: bool = False,
                  binaural_block_samples: Optional[int] = None, binaural_filters: Optional[str] = None,
-                 cloneable: bool = False, adapt_bed: bool = False):
+                 cloneable: bool = False, adapt_bed: bool = False,
+                 dts_target_loudness: Optional[float] = None, dts_drc: Optional[str] = None):
         if layout not in LAYOUTS:
             raise ValueError(f"layout must be one of {', '.join(LAYOUTS)}")
         if profile not in PROFILES:
@@ -567,18 +616,36 @@ class Renderer:
         block = 256 if binaural_block_samples is None else unsigned("binaural_block_samples", binaural_block_samples, 32)
         if binaural and not 32 <= block <= 16384:
             raise ValueError("binaural_block_samples must be 32 to 16384")
+        config = sized(RenderConfig)
+        playback = dts_target_loudness is not None or dts_drc is not None
+        if playback:
+            if profile != "scene":
+                raise ValueError("DTS playback requires profile scene")
+            if dts_target_loudness is not None:
+                if isinstance(dts_target_loudness, bool) or not isinstance(dts_target_loudness, (int, float)):
+                    raise TypeError("dts_target_loudness must be a number")
+                if not -40 <= dts_target_loudness <= 0:
+                    raise ValueError("dts_target_loudness must be in -40..0")
+                config.dts_playback.target_known = 1
+                config.dts_playback.target_loudness = dts_target_loudness
+            if dts_drc is not None:
+                if dts_drc not in DTS_DRC_MODES[1:]:
+                    raise ValueError("dts_drc must be low, medium or high")
+                config.dts_playback.drc = DTS_DRC_MODES.index(dts_drc)
+            if not library.can_render_dts_uhd_playback("scene_binaural" if binaural else "scene_render"):
+                raise CapabilityError("dts_uhd_playback_binaural" if binaural else "dts_uhd_playback")
+            config.required_flags = RENDER_DTS_UHD_V1
         if adapt_bed:
             if not library.can_adapt_scene_bed():
                 raise CapabilityError("scene_adapt_bed")
-        else:
+        elif not playback:
             library.require(f"{profile}_binaural" if binaural else f"{profile}_render")
         self.library = library
         self.layout = layout
         self._handle = P()
-        config = sized(RenderConfig)
         if cloneable:
             library._entry("renderer_clone")
-            config.required_flags = SCENE_CLONEABLE
+            config.required_flags |= SCENE_CLONEABLE
         if adapt_bed:
             config.required_flags |= SCENE_ADAPT_BED
         config.profile = PROFILES[profile]

@@ -31,6 +31,7 @@ class DtsSeekTests(unittest.TestCase):
         cls.point_geometry = caps["dts_uhd_point_geometry"]
         cls.adjustments = caps["dts_uhd_adjustments"]
         cls.static_metadata = caps["dts_uhd_static_metadata"]
+        cls.playback = caps["dts_uhd_playback"]
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -54,7 +55,8 @@ class DtsSeekTests(unittest.TestCase):
         return wave[offset:offset+size], wav_payload(self.wav), rows(self.report.read_text(encoding="utf-8"))
 
     def compare(self, source, cuts, *options, target="5.1.2", rate=48000, seek=(), object_ids=(),
-                source_index=None, scale=None, presentation=None, new_points=None, bed_order=None, adjustments=()):
+                source_index=None, scale=None, presentation=None, new_points=None, bed_order=None, adjustments=(),
+                playback=None):
         options += tuple(f"--dts-object={value}" for value in object_ids)
         options += tuple("--dts-adjust=" + ",".join(map(str, values)) for values in adjustments)
         if source_index:
@@ -67,6 +69,9 @@ class DtsSeekTests(unittest.TestCase):
             options += ("--dts-scale", scale)
         if presentation is not None:
             options += ("--dts-uhd-presentation", str(presentation))
+        if playback:
+            loudness, drc = playback
+            options += ("--dts-target-loudness", str(loudness), "--dts-drc", drc)
         fmt, pcm, sequential = self.render(source, target, *options)
         channels = 2 if target == "binaural" else sum(map(int, target.split(".")))
         self.assertEqual(struct.unpack_from("<HI", fmt, 2), (channels, rate))
@@ -74,6 +79,12 @@ class DtsSeekTests(unittest.TestCase):
         lines = [f"{start}\t{count}" if i else f"{start} {count}" for i, (start, count) in enumerate(cuts)]
         self.ranges.write_text("\n".join(lines), encoding="ascii")
         actual_fmt, actual, report = self.render(source, target, *options, "--ranges", self.ranges, *seek)
+        if playback:
+            self.assertEqual(sequential[0]["dts_playback"],
+                             dict(profile="ooa_dts_uhd_v1", target_loudness=loudness, drc=drc))
+            self.assertEqual([r["dts_playback"] for r in report if "dts_playback" in r], [sequential[0]["dts_playback"]])
+            self.assertTrue(any(r["dts_playback"]["drc_status"] == "applied"
+                                for r in sequential if r["type"] == "frame"))
         for header in (sequential[0], report[0]):
             self.assertEqual(header.get("dts_object_ids"), list(object_ids) or None)
             self.assertEqual(header.get("dts_adjustments"),
@@ -203,10 +214,11 @@ class DtsSeekTests(unittest.TestCase):
 
     def compare_edited_to_raw(self, raw, edited, cuts, first_checkpoint, scale=None, *,
                               object_ids=(), presentation=None, fragment_size=4, new_points=None, bed_order=None,
-                              adjustments=()):
+                              adjustments=(), playback=None):
         # Apply the edit and range cuts to the raw render on a shared 48 kHz clock.
         options = dict(presentation=presentation, object_ids=object_ids, scale=scale,
-                       new_points=new_points, bed_order=bed_order, adjustments=adjustments, seek=("--interval", "512"))
+                       new_points=new_points, bed_order=bed_order, adjustments=adjustments, playback=playback,
+                       seek=("--interval", "512"))
         for target, channels in (("5.1.2", 8), ("binaural", 2)):
             if target == "binaural" and not self.features["scene_binaural"]:
                 continue
@@ -231,7 +243,19 @@ class DtsSeekTests(unittest.TestCase):
         # second fragment. Restore AU 5 with only its first packet buffered.
         edited = track(raw, waveforms=1, edits=((896, 2560), (4224, 2816)))
         cuts = [(3456, 1025), (1151, 2), (2559, 2), (0, 5376), (3456, 1025)]
-        self.compare_edited_to_raw(raw, edited, cuts, 5120, fragment_size=4)
+        self.compare_edited_to_raw(raw, edited, cuts, 5120, fragment_size=4,
+                                   playback=(-27, "low") if self.playback else None)
+
+    def test_uhd_playback_smoothing_checkpoint_after_resync(self):
+        if not self.playback:
+            self.skipTest("requires DTS-UHD playback levels")
+        # The second sync changes the measurement. Read AU 7 with a fully
+        # primed detector, jump back across sync, then restore it again.
+        raw = self.work / "playback.dtsuhd"
+        edited = track(raw, waveforms=1, edits=((1024, 2048), (3584, 4608)))
+        cuts = [(5632, 1024), (2559, 2), (2047, 4), (0, 6656), (5632, 1024)]
+        self.compare_edited_to_raw(raw, edited, cuts, 7168, playback=(-27, "low"),
+                                   adjustments=((7, 2.5, 15, 0),))
 
     def test_adjusted_object_checkpoints_across_edits(self):
         if not self.adjustments:

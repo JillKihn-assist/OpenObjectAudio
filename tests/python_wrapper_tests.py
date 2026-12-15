@@ -477,6 +477,29 @@ class WrapperTests(unittest.TestCase):
         self.check_point_capability(35, "dts_uhd_point_geometry", self.library.can_decode_dts_uhd_point_geometry,
                                     self.library.can_render_point_geometry)
 
+    def test_dts_uhd_playback_options(self):
+        if self.library.abi < (1, 38) and not hasattr(self.library, "can_render_dts_uhd_playback"):
+            self.skipTest("installed Python package predates DTS-UHD playback")
+        report = self.library.capability_report()
+        features = report["features"]
+        for feature, key, target in (("scene_render", "dts_uhd_playback", "5.1"),
+                                     ("scene_binaural", "dts_uhd_playback_binaural", "binaural")):
+            expected = self.library.abi >= (1, 38) and features["dts_uhd_objects"] and features[feature]
+            self.assertEqual(report[key], expected)
+            self.assertEqual(self.library.can_render_dts_uhd_playback(feature), expected)
+            with patch.object(self.library, "abi", (1, 37)):
+                self.assertFalse(self.library.can_render_dts_uhd_playback(feature))
+                with self.assertRaises(ooa.CapabilityError) as unavailable:
+                    self.library.renderer(target, sample_rate=48000, dts_drc="low")
+                self.assertEqual(unavailable.exception.feature, key)
+        for value, error in ((-41, ValueError), (1, ValueError), (float("nan"), ValueError), (True, TypeError)):
+            with self.subTest(value=value), self.assertRaises(error):
+                self.library.renderer("5.1", sample_rate=48000, dts_target_loudness=value)
+        with self.assertRaises(ValueError):
+            self.library.renderer("5.1", sample_rate=48000, dts_drc="unknown")
+        with self.assertRaises(ValueError):
+            self.library.renderer("5.1", sample_rate=48000, profile="oamd", dts_target_loudness=-27)
+
     def test_uhd_static_metadata_capability(self):
         if self.library.abi < (1, 37) and not hasattr(self.library, "can_decode_dts_uhd_static_metadata"):
             self.skipTest("installed Python package predates UHD static metadata")
@@ -947,6 +970,30 @@ class DtsAceTests(unittest.TestCase):
                     with target:
                         self.assertEqual(target.dts_info().uhd_static_metadata, (second,))
 
+    def test_ace_playback_tracks_output_after_lookahead(self):
+        if self.library.abi < (1, 38) or not self.library.can_render_dts_uhd_playback():
+            self.skipTest("requires DTS-UHD playback")
+        expected = ((-24, "default"), (-24, "default"), (-20.5, "applied"), (-20.5, "applied"), (None, "missing"))
+        with self.reader() as reader, self.library.renderer(
+                "2.0", sample_rate=48000, dts_target_loudness=-27, dts_drc="low") as renderer:
+            frames = list(reader.decode(ace.static_frames()))
+            self.assertEqual(len(frames), len(expected))
+            for frame, (loudness, status) in zip(frames, expected):
+                with frame:
+                    block = renderer.process(frame)
+                    info = block.dts_playback
+                    self.assertEqual((info.measured_loudness, info.drc_status), (loudness, status))
+                    self.assertEqual(info.normalization_db, -27 - loudness if loudness is not None else 0)
+                    if status != "applied":
+                        gain = 10 ** (info.normalization_db / 20)
+                        for raw, out in zip(frame.copy().planes, block.planes):
+                            self.assertLess(max(abs(x * gain - y) for x, y in zip(raw, out)), 1e-6)
+        with self.reader() as reader, self.library.renderer("5.1", sample_rate=48000, dts_drc="low") as renderer:
+            with next(reader.decode([ace.surround(4, False), ace.surround(4, True)])) as partial:
+                with self.assertRaises(ooa.Error) as unbound:
+                    renderer.process(partial)
+                self.assertEqual(unbound.exception.status_name, "binding_unresolved")
+
     def test_lookahead_and_drained_frame_match_the_coded_tones(self):
         for rate, prediction, delta in ((44100, None, "000"), (48000, "unary21", "001")):
             units = (ace.frame(ace.spectral(True, False), True, rate=rate),
@@ -1151,6 +1198,10 @@ class DtsReaderTests(unittest.TestCase):
                     cls.loudness = (Path(directory) / "loudness.dtsuhd").read_bytes()
                 if cls.library.abi >= (1, 37):
                     cls.static_metadata = (Path(directory) / "static.dtsuhd").read_bytes()
+                if cls.library.abi >= (1, 38):
+                    cls.playback = (Path(directory) / "playback.dtsuhd").read_bytes()
+                    cls.instant = (Path(directory) / "playback-instant.dtsuhd").read_bytes()
+                    cls.dependent = (Path(directory) / "playback-aps.dtsuhd").read_bytes()
 
     def require(self, feature, *, minor=8):
         if not self.features[feature] or self.library.abi[1] < minor:
@@ -2346,6 +2397,143 @@ class DtsReaderTests(unittest.TestCase):
                 cold = self.collect_dts(reader.decode([data[records[2][0]:]]))
                 self.assertEqual(cold[0][1].uhd_static_metadata, (replace(first, update=False),))
                 self.assertEqual(cold[1][1].uhd_static_metadata, (replace(second, update=False),))
+
+    def test_uhd_playback_preserves_source_and_applies_instant_curve(self):
+        self.require("dts_uhd_objects", minor=38)
+        self.require("scene_render")
+        with self.library.dts_reader(presentation="uhd_objects") as reader, self.library.renderer(
+                "5.1", sample_rate=48000, dts_target_loudness=-27, dts_drc="low") as playback, \
+                self.library.renderer("5.1", sample_rate=48000) as raw:
+            samples = 0
+            for au, frame in enumerate(reader.decode([self.instant])):
+                with frame:
+                    block = playback.process(frame)
+                    untouched = raw.process(frame)
+                    wave, = frame.copy().planes
+                self.assertIsNone(untouched.dts_playback)
+                self.assertEqual(untouched.planes[2], wave)
+                samples += len(wave)
+                # Curve 11482 leaves levels from -5 to +10 dB unchanged.
+                measured = -24 if au < 4 else -32
+                gains = []
+                for i, sample in enumerate(wave):
+                    x = 20 * math.log10(abs(sample)) - measured
+                    down = max(x - 10, 0)
+                    drc = -.75 * min(down, 5) - .875 * max(0, down - 5) - .875 * max(-25, min(0, x + 5))
+                    gains.append(drc)
+                    expected = sample * 10 ** ((-27 - measured + drc) / 20)
+                    self.assertAlmostEqual(block.planes[2][i], expected, delta=1e-6)
+                report = block.dts_playback
+                self.assertEqual((report.drc, report.drc_status, report.curve_index, report.custom_smoothing),
+                                 ("low", "applied", 15, False))
+                self.assertEqual((report.measured_loudness, report.normalization_db), (measured, -27 - measured))
+                self.assertAlmostEqual(report.drc_min_db, min(gains), delta=1e-5)
+                self.assertAlmostEqual(report.drc_max_db, max(gains), delta=1e-5)
+            self.assertEqual(samples, 8192)
+
+    def test_uhd_playback_precedes_decorrelator_delay(self):
+        self.require("dts_uhd_objects", minor=38)
+        self.require("scene_render")
+        options = dict(sample_rate=48000, dts_target_loudness=-27, dts_drc="low")
+        with self.library.dts_reader(presentation="uhd_objects") as reader, \
+                self.library.renderer("5.1", **options) as direct, \
+                self.library.renderer("5.1", decorrelate=True, **options) as delayed:
+            reference, output = [], []
+            for frame in reader.decode([self.instant]):
+                with frame:
+                    reference.append(direct.process(frame))
+                    output.append(delayed.process(frame))
+                self.assertEqual(output[-1].dts_playback, reference[-1].dts_playback)
+            # AU 4 changes the reference while 255 samples from AU 3 are still in flight.
+            self.assertEqual([b.dts_playback.normalization_db for b in reference], [-3] * 4 + [5] * 4)
+            tail = delayed.drain()
+            self.assertIsNone(tail.dts_playback)
+            output.append(tail)
+            self.assertIsNone(delayed.drain())
+            self.assertEqual((delayed.delay_samples, tail.sample_count), (255, 511))
+            prefix = array.array("f", [0]) * delayed.delay_samples
+            suffix = array.array("f", [0]) * (tail.sample_count - delayed.delay_samples)
+            for original, actual in zip(concatenate(reference), concatenate(output)):
+                self.assertEqual(actual, prefix + original + suffix)
+
+    def test_uhd_playback_uses_selected_presentation(self):
+        self.require("dts_uhd_objects", minor=38)
+        self.require("scene_render")
+        from ooa.dts import UhdAdjustment
+        from ooa.render import DtsPlaybackInfo
+        with self.library.dts_reader(presentation="uhd_objects", uhd_presentation=1,
+                                     uhd_adjustments=[UhdAdjustment(7, gain_db=-6)]) as reader, \
+                self.library.renderer("5.1", sample_rate=48000, dts_target_loudness=-24) as renderer, \
+                self.library.renderer("5.1", sample_rate=48000, dts_drc="low") as linked:
+            blocks = []
+            for frame in reader.decode([self.dependent]):
+                with frame:
+                    blocks.append(renderer.process(frame))
+                    compressed = linked.process(frame)
+                    # Object 7 is 6 dB below 11. A shared detector preserves their relative level.
+                    left, _, centre = compressed.planes[:3]
+                    self.assertLess(max(abs(l * 10 ** (-6 / 20) - c) for l, c in zip(left, centre)), 1e-6)
+                    if not compressed.start_sample:
+                        self.assertGreater(compressed.dts_playback.drc_max_db, 0)
+            self.assertEqual(len(blocks), 8)
+            for block in blocks:
+                self.assertEqual(block.dts_playback, DtsPlaybackInfo(1, "off", "disabled", -18, -6, 0, 0))
+                for ch, gain in ((0, -6), (2, -12)):
+                    for i, v in enumerate(block.planes[ch], block.start_sample):
+                        sample = (-1 if i & 1 else 1) * (1000 + i) / 32768
+                        self.assertAlmostEqual(v, sample * 10 ** (gain / 20), delta=1e-6)
+
+    def test_uhd_playback_rejects_missing_programme_identity(self):
+        self.require("dts_uhd_objects", minor=38)
+        self.require("scene_render")
+        with self.library.dts_reader(presentation="uhd_objects", object_ids=[7]) as reader, \
+                self.library.dts_reader(presentation="uhd_objects") as selected, \
+                self.library.renderer("5.1", sample_rate=48000, dts_drc="low") as renderer:
+            with next(reader.decode([self.instant])) as subset, next(selected.decode([self.instant])) as whole:
+                for frame in (subset, whole.copy()):
+                    with self.assertRaises(ooa.Error) as missing:
+                        renderer.process(frame)
+                    self.assertEqual(missing.exception.status_name, "unsupported")
+                if adm_fixtures is not None and self.features["adm_read"]:
+                    with self.library.adm_reader(adm_fixtures / "cartesian.wav", epoch=0) as adm, \
+                            adm.read_native() as native, self.assertRaises(ooa.Error) as wrong_codec:
+                        renderer.process(native)
+                    self.assertEqual(wrong_codec.exception.status_name, "unsupported")
+                self.assertEqual(renderer.process(whole).dts_playback.drc_status, "applied")
+
+    def test_uhd_playback_reports_and_history(self):
+        self.require("dts_uhd_objects", minor=38)
+        self.require("scene_render")
+        from ooa.render import DtsPlaybackInfo
+        with self.library.dts_reader(presentation="uhd_objects") as reader, \
+                self.library.renderer("5.1", sample_rate=48000, dts_drc="medium") as renderer:
+            reports = []
+            for frame in reader.decode([self.static_metadata]):
+                with frame:
+                    reports.append(renderer.process(frame).dts_playback)
+            pending = DtsPlaybackInfo(0, "medium", "pending", -24, 0, 0, 0)
+            preset = replace(pending, drc_status="preset", curve_index=5)
+            updated = replace(pending, measured_loudness=-23)
+            none = replace(updated, drc_status="none", curve_index=0)
+            self.assertEqual(reports, [pending, preset, preset, preset, updated, none, none])
+        layouts = ["5.1", "binaural"] if self.features["scene_binaural"] else ["5.1"]
+        for layout in layouts:
+            with self.subTest(layout=layout), self.library.dts_reader(presentation="uhd_objects") as reader, \
+                    self.library.renderer(layout, sample_rate=48000, cloneable=True, dts_drc="low") as renderer:
+                frames = list(reader.decode([self.playback]))
+                rendered = [renderer.process(f) for f in frames[:6]]
+                with renderer.clone(0) as branch:
+                    rendered.extend(renderer.process(f) for f in frames[6:])
+                    self.assertEqual([branch.process(f) for f in frames[6:]], rendered[6:])
+                    tail = renderer.drain()
+                    self.assertEqual(branch.drain(), tail)
+                    if layout == "binaural":
+                        self.assertIsNone(tail.dts_playback)
+                self.assertTrue(all(b.dts_playback.custom_smoothing for b in rendered))
+                renderer.reset(0)
+                for frame, expected in zip(frames, rendered):
+                    with frame:
+                        self.assertEqual(renderer.process(frame), expected)
 
     def test_uhd_object_metadata_and_adjustments(self):
         self.require("dts_uhd_objects", minor=36)
