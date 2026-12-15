@@ -9,6 +9,8 @@ import tempfile
 import unittest
 
 from truehd_render_clock import stream
+from dts_express import wrap, content, subwoofer, tonal
+from fixtures.dts_lbr_residual import chunk
 
 HERE = Path(__file__).parent
 
@@ -159,6 +161,31 @@ class StreamFiles(unittest.TestCase):
         for fmt, data in [('ac4', ac), ('dts-uhd', sync + predicted), ('mhas', packets)]:
             self.invoke(fmt, data[:-1], reject=True)
             self.invoke(fmt, b'', reject=True)
+
+    def test_express_initialization_and_chunks(self):
+        # Different high nibbles exercise the two 20-bit little-endian rates.
+        init = bytearray(wrap(subwoofer(96) + tonal(5), flags=0x0c))
+        init[47] = 0x25
+        init[50:52] = struct.pack('<H', 0x3412)
+        sync = wrap(content(), init=1, static=False)
+        continuation = wrap(content(), init=0, static=False)
+        ecs = chunk(11, '0' * 40)
+        multi = wrap(ecs + content(), flags=0x54)
+        both = wrap(ecs + content(), flags=0x74)
+        damaged = bytearray(multi)
+        damaged[-1] ^= 1
+        frames = self.invoke('dts', init + sync + continuation + multi + both + damaged)
+        first, sync, inherited, mixing, stereo, bad = [row['assets'][0]['lbr'] for row in frames]
+        self.assertEqual((first['original_bitrate'], first['scaled_bitrate']), (384000, 0x23412))
+        self.assertEqual((first['major'], first['minor'], first['speaker_mask']), (8, 1, 15))
+        self.assertEqual((first['sample_rate'], first['bandwidth'], first['samples']), (48000, '1/3', 6144))
+        self.assertEqual(sync, {'header': 'sync', 'ecs_bytes': 0})
+        self.assertEqual(inherited, {'header': 'continuation', 'ecs_bytes': 0})
+        self.assertEqual((mixing['stereo_downmix'], mixing['multichannel_downmix'], mixing['ecs_bytes']),
+                         (False, True, 5))
+        self.assertTrue(stereo['stereo_downmix'] and stereo['multichannel_downmix'])
+        self.assertEqual(bad['chunk_error'], 'invalid_dts_lbr_checksum')
+        self.assertNotIn('ecs_bytes', bad)
 
     def test_native_xll_bed(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)

@@ -2,13 +2,14 @@
 #pragma once
 
 #include <ooa/dts_decoder.hpp>
+#include <optional>
 
 namespace ooa::dts {
 
 // One LBR programme, including unapplied tonal envelopes and filter history.
 class LbrDecoder {
 public:
-    LbrDecoder();
+    explicit LbrDecoder(std::optional<unsigned> presentation = {});
     LbrDecoder(const LbrDecoder&);
     ~LbrDecoder();
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit);
@@ -16,6 +17,7 @@ public:
 
 private:
     struct State;
+    std::optional<unsigned> presentation_;
     std::unique_ptr<State> state_;
     bool failed_{};
 };

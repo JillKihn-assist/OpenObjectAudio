@@ -8,6 +8,8 @@ namespace ooa::dts {
 struct HdLayout {
     unsigned clock{}, duration{}, channels{}, groups{}, rate{}, bits{};
 
+    std::string_view configure(const DtsHdFrame& frame, const DtsHdAsset& asset) noexcept;
+
     bool matches(const DtsAccessUnitResult& unit, unsigned frames, unsigned sample_rate) const noexcept {
         return (!unit.has_core() || std::uint64_t{frames} * unit.core.sample_rate ==
                                     std::uint64_t{sample_rate} * unit.core.samples) &&

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "lbr_frame.hpp"
+
 #include <ooa_dts_lbr.hpp>
 
 #include <algorithm>
@@ -11,9 +13,6 @@
 #include <string_view>
 
 namespace ooa::dts::lbr {
-
-using Bytes = std::span<const std::uint8_t>;
-using Chunks = std::array<Bytes, 128>;
 
 // LBR audio fields are packed least significant bit first inside a
 // length-delimited chunk. The surrounding ExSS uses the MSB-first reader.

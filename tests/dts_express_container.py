@@ -11,7 +11,8 @@ import tempfile
 import unittest
 
 from cli_tests import box, ebml, matroska_tracks, mkv_audio, wav_payload
-from dts_express import subwoofer, tonal, wrap
+from dts_express import content, run, subwoofer, tonal, wrap
+from dts_express_presentations import multiplex
 from fixtures.dts_lbr_downmix import stereo_pairs
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, mp4, pcm_track
@@ -179,6 +180,23 @@ class ExpressContainers(unittest.TestCase):
         self.inspect(path, track, 0, [i * len(a[0]) for i in range(6)])
         if self.caps["features"]["scene_render"]:
             self.compare(path, track, 0, [(3120, 9216), (9216, 15312)])
+
+    def test_track_and_presentation_are_independent(self):
+        stereo = wrap(tonal(2), groups=2)
+        surround = wrap(content())
+        track = (stereo, surround)
+        frames = (multiplex(track), multiplex(track, order=(0, 1)), multiplex(track))
+        path = self.work / "programmes.mkv"
+        path.write_bytes(matroska_tracks(
+            [mkv_audio(b"A_DTS", channels=1), mkv_audio(b"A_DTS", channels=6)],
+            [(1, 0, wrap(tonal(1), groups=1), 0), (2, 0, frames, 0, "fixed", 256)]))
+        for index, unit in enumerate((surround, stereo)):
+            output = self.work / f"mix{index}.f32"
+            report, = self.invoke(streams, "decode", "dts-express", path, output,
+                                  "--presentation", str(index), "--coded-stream", "1", "--preroll", "1")
+            ref, pcm = run(streams, unit * 3, preroll=1)
+            self.assertEqual(report["speakers"], ref["speakers"])
+            self.assertEqual(output.read_bytes(), pcm)
 
     def test_rejects_misdeclared_tracks(self):
         track = express()

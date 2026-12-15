@@ -3,6 +3,8 @@
 #include <ooa/dts_access_unit.hpp>
 #include <ooa/dts_decoder.hpp>
 #include "../src/dts/hd_objects.hpp"
+#include "../src/dts/lbr_clock.hpp"
+#include "../src/dts/lbr_frame.hpp"
 #ifdef OOA_HAVE_DTS_ACE
 #include "../src/dts/ace.hpp"
 #include "../src/dts/ace_layout.hpp"
@@ -264,6 +266,42 @@ void print_hd_objects(const DtsXllFrame& xll, Bytes exss) {
     std::cout << "]}";
 }
 
+void print_lbr(Bytes data, std::size_t header, const DtsHdFrame& hd) {
+    const auto kind = header == 16 ? "init" : header ? "sync" : "continuation";
+    std::cout << R"(,"lbr":{"header":")" << kind << '"';
+    if (header == 16) {
+        const auto init = dts::lbr::read_initialization(data.first<16>());
+        constexpr const char* ratios[]{"reserved", "2/3", "1/2", "1/3", "1/4", "1", "1/8", "reserved"};
+        std::cout << R"(,"major":)" << (init.version >> 8) << R"(,"minor":)" << (init.version & 255)
+                  << R"(,"speaker_mask":)" << init.groups
+                  << R"(,"original_bitrate":)" << init.original_bitrate
+                  << R"(,"scaled_bitrate":)" << init.scaled_bitrate
+                  << R"(,"stereo_downmix":)" << bool(init.flags & 0x20)
+                  << R"(,"multichannel_downmix":)" << bool(init.flags & 0x40)
+                  << R"(,"bandwidth":")" << ratios[(init.flags >> 2) & 7] << '"';
+        if (init.rate) {
+            std::cout << R"(,"sample_rate":)" << init.rate;
+            const auto clock = dts::lbr_clock(init.rate, init.flags);
+            if (clock.frames) {
+                std::cout << R"(,"samples":)" << clock.frames;
+                if (hd.static_fields)
+                    std::cout << R"(,"duration_matches_exss":)"
+                              << (std::uint64_t{clock.frames} * hd.reference_clock ==
+                                  std::uint64_t{init.rate} * hd.duration_samples);
+            }
+        }
+    }
+    // The outer ExSS directory remains inspectable even if a component
+    // checksum fails. Never report a failed scan as an absent ECS.
+    try {
+        const auto chunks = dts::lbr::frame_chunks(data.subspan(header));
+        std::cout << R"(,"ecs_bytes":)" << chunks[11].size();
+    } catch (std::string_view reason) {
+        std::cout << R"(,"chunk_error":")" << reason << '"';
+    }
+    std::cout << '}';
+}
+
 void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
     if (au.has_core()) {
         constexpr const char* packings[]{"be16", "le16", "be14", "le14"};
@@ -276,7 +314,17 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
     }
     if (!au.has_hd()) return;
     const auto& hd = au.hd;
-    std::cout << R"(,"exss_bytes":)" << hd.byte_count << R"(,"assets":[)";
+    std::cout << R"(,"exss_bytes":)" << hd.byte_count;
+    if (hd.static_fields) {
+        std::cout << R"(,"exss_clock_hz":)" << hd.reference_clock
+                  << R"(,"exss_ticks":)" << hd.duration_samples << R"(,"presentations":[)";
+        for (unsigned i = 0; i < hd.presentation_count; ++i) {
+            if (i) std::cout << ',';
+            std::cout << R"({"index":)" << i << R"(,"asset_mask":)" << hd.presentations[i].asset_masks[0] << '}';
+        }
+        std::cout << ']';
+    }
+    std::cout << R"(,"assets":[)";
     for (unsigned i = 0; i < hd.asset_count; ++i) {
         const auto& asset = hd.assets[i];
         if (i) std::cout << ',';
@@ -286,6 +334,10 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
                       << R"(,"pcm_bits":)" << asset.pcm_bits;
         }
         for (const auto& component : std::span(asset.components).first(asset.component_count)) {
+            if (component.kind == DtsHdComponentKind::lbr) {
+                print_lbr(packet.subspan(au.exss_offset + component.byte_offset, component.byte_count),
+                          component.header_bytes, hd);
+            }
             if (component.kind != DtsHdComponentKind::xll) continue;
             std::cout << R"(,"xll_stream_id":)" << asset.xll_stream_id
                       << R"(,"xll_component_bytes":)" << component.byte_count;
@@ -800,6 +852,9 @@ constexpr const char* usage =
 #endif
     "dts-xll INPUT NEW.f32le [--preroll N]\n"
     "Preroll decodes the first N complete access units without writing their PCM.\n"
+#ifdef OOA_HAVE_DTS_LBR
+    "For dts-express, --presentation N selects a zero-based ExSS 0 presentation with one active LBR asset.\n"
+#endif
 #ifdef OOA_HAVE_DTS_ACE
     "For dts-ace, append --coded-stream N to select MP4 track N in coded order.\n"
     "decode dts-ace accepts --ace-prediction uniform11 (default) or unary21 (experimental).\n"
@@ -860,9 +915,11 @@ int main(int argc, char** argv) {
 #endif
     const bool decoding = action == "decode" && (dca || native_core || express || ace || format == "dts-xll");
     std::optional<std::uint64_t> preroll;
+    std::optional<unsigned> presentation;
     const int first_option = inspecting ? 4 : 5;
     const auto is_option = [](std::string_view arg) {
-        return arg == "--preroll" || arg == "--coded-stream" || arg == "--ace-prediction" || arg == "--ace-source-order";
+        return arg == "--preroll" || arg == "--coded-stream" || arg == "--presentation" ||
+               arg == "--ace-prediction" || arg == "--ace-source-order";
     };
     if (!(inspecting || packing || decoding) || argc < first_option || (argc - first_option) % 2 ||
         std::any_of(argv + 3, argv + first_option, is_option)) {
@@ -876,6 +933,11 @@ int main(int argc, char** argv) {
     const bool coded_track = ace && !packing;
 #endif
     for (int i = first_option; i < argc; i += 2) {
+        if (decoding && express && !presentation && std::string_view(argv[i]) == "--presentation") {
+            if (parse_count(argv[i + 1], presentation)) continue;
+            std::cerr << "expected a zero-based DTS Express presentation index\n";
+            return 2;
+        }
 #ifdef OOA_HAVE_DTS_ACE
         if (decoding && ace && !ace_source && std::string_view(argv[i]) == "--ace-source-order") {
             ace_source = argv[i + 1];
@@ -935,7 +997,7 @@ int main(int argc, char** argv) {
                 decode(input, output, dts::CoreDecoder{native->mode}, preroll, summary, native->profile);
 #endif
 #ifdef OOA_HAVE_DTS_LBR
-            else if (express) decode(input, output, dts::LbrDecoder{}, preroll, summary, "native_express");
+            else if (express) decode(input, output, dts::LbrDecoder{presentation}, preroll, summary, "native_express");
 #endif
             else decode(input, output, dts::XllBedDecoder{}, preroll, summary, "native_xll_bed");
             const int error = std::fclose(output);

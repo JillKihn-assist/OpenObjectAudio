@@ -78,6 +78,17 @@ DtsAccessUnitResult inspect_dts_access_unit(Bytes bytes, bool at_end) noexcept {
 
 namespace dts {
 // DTS-HD static fields can be omitted on subsequent packets of the same stream.
+std::string_view HdLayout::configure(const DtsHdFrame& frame, const DtsHdAsset& asset) noexcept {
+    if (frame.static_fields) {
+        if (!asset.one_to_one) return "DTS-HD asset does not declare speaker feeds";
+        *this = {frame.reference_clock, frame.duration_samples, asset.channels, asset.channel_mask,
+                 asset.sample_rate, asset.pcm_bits};
+    } else if (!clock) {
+        return "missing initial DTS-HD static fields";
+    }
+    return {};
+}
+
 std::string_view configure_hd(const DtsAccessUnitResult& unit, HdLayout& hd) noexcept {
     if (unit.core.termination) return "unsupported DTS termination frame";
     if (unit.core.encoder_version > 7) return "unsupported DTS encoder revision";
@@ -92,13 +103,7 @@ std::string_view configure_hd(const DtsAccessUnitResult& unit, HdLayout& hd) noe
     const auto& asset = frame.assets[0];
     if (asset.index != 0 || (frame.static_fields && frame.presentations[0].asset_masks[0] != 1))
         return "expected active DTS-HD asset 0";
-    if (frame.static_fields) {
-        if (!asset.one_to_one) return "DTS-HD asset does not declare speaker feeds";
-        hd = {frame.reference_clock, frame.duration_samples, asset.channels, asset.channel_mask,
-              asset.sample_rate, asset.pcm_bits};
-    } else if (!hd.clock) {
-        return "missing initial DTS-HD static fields";
-    }
+    if (const auto error = hd.configure(frame, asset); !error.empty()) return error;
     // TS 102 114 table 7-15. The supported presentation uses a separate
     // Core substream when present.
     if ((asset.component_mask & 0x010) || asset.coding_mode == 3)

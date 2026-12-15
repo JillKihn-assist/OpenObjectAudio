@@ -7,7 +7,7 @@ function(ooa_stream_module name)
 endfunction()
 
 ooa_stream_module(dts src/dts/probe.cpp src/dts/hd.cpp src/dts/access_unit.cpp
-    src/dts/framer.cpp src/dts/uhd_directory.cpp src/dts/uhd.cpp src/dts/xll_synthesis.cpp
+    src/dts/framer.cpp src/dts/lbr_frame.cpp src/dts/uhd_directory.cpp src/dts/uhd.cpp src/dts/xll_synthesis.cpp
     src/dts/uhd_config.cpp src/dts/uhd_mp4.cpp src/dts/xll.cpp src/dts/xll_buffer.cpp src/dts/xll_bed.cpp src/dts/height.cpp
     src/dts/hd_objects.cpp src/dts/hd_fold.cpp src/dts/hd_unfold.cpp src/dts/scene.cpp)
 ooa_stream_module(dts_uhd_scene src/dts/uhd_objects.cpp
@@ -251,6 +251,8 @@ if(BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/dts_express.py" $<TARGET_FILE:ooa_streams> --native)
         add_test(NAME ooa.dts_lbr_short_grid COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/dts_lbr_short_grid.py" $<TARGET_FILE:ooa_streams>)
+        add_test(NAME ooa.dts_express_presentations COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/dts_express_presentations.py" $<TARGET_FILE:ooa_streams>)
     endif()
     if(TARGET ooa_dts_core)
         foreach(suite IN ITEMS dts_core dts_core_lfe dts_core_subbands dts_xll_buffer dts_xll_residual dts_xch)
