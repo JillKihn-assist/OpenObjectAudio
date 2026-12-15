@@ -85,6 +85,12 @@ OOA_LAYOUT(ooa_mix_term,
 OOA_LAYOUT(ooa_layout_mix,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(begin), OOA_FIELD_END(end), OOA_FIELD_END(extend),
     OOA_FIELD_END(fallback), OOA_FIELD_END(speakers), OOA_FIELD_END(terms))
+OOA_LAYOUT(ooa_point_spread,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(begin), OOA_FIELD_END(end),
+    OOA_FIELD_END(first), OOA_FIELD_END(second))
+OOA_LAYOUT(ooa_point_controls,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(arc_cap), OOA_FIELD_END(snap_angle),
+    OOA_FIELD_END(excluded), OOA_FIELD_END(spreads))
 // The complete ABI 1.29/1.30 view includes tail padding before layout_mixes.
 OOA_LAYOUT(ooa_element_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
@@ -93,7 +99,8 @@ OOA_LAYOUT(ooa_element_view,
     OOA_FIELD_END(isf_format), OOA_FIELD_END(isf_ring), OOA_FIELD_END(isf_number), OOA_FIELD_END(dynamic_ordinal),
     OOA_FIELD_END(lfe_bypass), OOA_FIELD_END(joc_row), OOA_FIELD_END(iamf_gains), OOA_FIELD_END(hoa_components),
     OOA_FIELD_END(hoa_normalization), OOA_FIELD_END(reserved_hoa), OOA_FIELD_END(gain_smoothing),
-    OOA_FIELD_END(reset_gain_history), offsetof(T, layout_mixes), OOA_FIELD_END(layout_mixes))
+    OOA_FIELD_END(reset_gain_history), offsetof(T, layout_mixes), OOA_FIELD_END(layout_mixes),
+    OOA_FIELD_END(point_controls))
 OOA_LAYOUT(ooa_motion,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(kind), OOA_FIELD_END(begin_sample), OOA_FIELD_END(end_sample),
     OOA_FIELD_END(first), OOA_FIELD_END(last), OOA_FIELD_END(begin_fraction), OOA_FIELD_END(end_fraction),
@@ -178,7 +185,7 @@ OOA_LAYOUT(ooa_element_desc,
     OOA_FIELD_END(signal_count), OOA_FIELD_END(speakers), OOA_FIELD_END(motions), OOA_FIELD_END(surround_side_pair),
     OOA_FIELD_END(adm_direct_speaker), OOA_FIELD_END(iamf_gains), OOA_FIELD_END(hoa_components),
     OOA_FIELD_END(hoa_normalization), OOA_FIELD_END(reserved_hoa), OOA_FIELD_END(gain_smoothing),
-    OOA_FIELD_END(reset_gain_history), OOA_FIELD_END(layout_mixes))
+    OOA_FIELD_END(reset_gain_history), OOA_FIELD_END(layout_mixes), OOA_FIELD_END(point_controls))
 OOA_LAYOUT(ooa_adm_direct_speaker_desc,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(reserved), OOA_FIELD_END(azimuth), OOA_FIELD_END(elevation),
     OOA_FIELD_END(distance), OOA_FIELD_END(gain), OOA_FIELD_END(azimuth_min), OOA_FIELD_END(azimuth_max),

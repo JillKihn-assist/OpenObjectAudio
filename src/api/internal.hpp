@@ -23,6 +23,12 @@ struct HostElement {
     };
     std::vector<MixData> mix_data;
     std::vector<ooa_layout_mix> layout_mixes;
+    struct PointData {
+        ooa_point_controls view;
+        std::vector<ooa_speaker> excluded;
+        std::vector<ooa_point_spread> spreads;
+    };
+    std::unique_ptr<PointData> point;
 };
 struct HostUpdate {
     ooa_update_view view{};

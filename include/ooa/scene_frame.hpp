@@ -307,10 +307,25 @@ struct LayoutMix {
     std::vector<LayoutMixTerm> terms;
 };
 
+// Angles are full apertures in degrees. Spans can have gaps, during
+// which the source is a point. Snap and exclusions apply to the frame.
+struct PointSpread {
+    std::uint32_t begin{}, end{}; // Half-open sample offsets within the frame.
+    double first{}, second{};    // Width and height, or latitude arc and cap.
+};
+
+struct PointControls {
+    double snap_angle{};
+    bool arc_cap{};
+    SpeakerLayout excluded;
+    std::vector<PointSpread> spreads;
+};
+
 struct SceneElement {
     ElementId id{};
     std::variant<MonoObject, DirectSpeakers, AdmDirectSpeaker, HoaScene> content;
     std::vector<LayoutMix> layout_mixes{};
+    std::optional<PointControls> point_controls{};
 };
 
 struct NativeBlob {
@@ -339,7 +354,7 @@ enum class FrameError {
     invalid_signal_id, duplicate_signal_id, invalid_pcm_length, nonfinite_pcm,
     invalid_element_id, duplicate_element_id, unknown_signal, invalid_bed,
     invalid_motion, conflicting_update, invalid_blob, invalid_adm_direct_speaker, invalid_hoa, invalid_output_gains,
-    invalid_layout_mix
+    invalid_layout_mix, invalid_point_controls
 };
 
 class SceneFrame;

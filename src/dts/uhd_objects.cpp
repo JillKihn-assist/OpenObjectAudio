@@ -169,23 +169,38 @@ DtsUhdRem read_rem(Fields& f, unsigned count, bool channel_based) {
     return result;
 }
 
+double decode_radius(unsigned code) {
+    if (code <= 32) return code / 32.0;
+    const double distance = (code - 32.0) / 8;
+    return 1 + distance * distance;
+}
+
+unsigned spread_degrees(unsigned code) {
+    return code < 7 ? code * 3 : (code - 3) * 6;
+}
+
 struct Source {
-    bool radius{}, azimuth{}, elevation{};
+    bool radius{}, azimuth{}, elevation{}, radius_aux{}, spread_one{}, spread_two{};
     DtsUhdPoint point;
 
     // §7.8.11.28. Angles are signed Q1 degrees on a 1.5-degree grid.
-    void position(Fields& f, bool first, bool composite) {
+    void position(Fields& f, bool first, bool composite, bool enhanced) {
         // Tables 7-34 and 7-35: descriptor 17 tags each source once.
         if (first && composite && f.read(3) != 0)
             throw "unsupported_dts_uhd_renderer_source"sv;
-        if (const auto r = f.update(first, radius, 6)) {
-            const double distance = (*r - 32.0) / 8;
-            point.radius = *r <= 32 ? *r / 32.0 : 1 + distance * distance;
-        }
+        if (const auto r = f.update(first, radius, 6)) point.radius = decode_radius(*r);
         if (const auto a = f.update(first, azimuth, 8, false))
             point.azimuth_degrees = dts::azimuth_degrees(*a);
         if (const auto e = f.update(first, elevation, 7))
             point.elevation_degrees = dts::elevation_degrees(*e);
+        // Table 7-34. Each parameter has its own presence flag and
+        // prediction history. An absent auxiliary radius follows the source.
+        if (enhanced) {
+            if (const auto r = f.update(first, radius_aux, 6)) point.radius_aux = decode_radius(*r);
+            if (const auto a = f.update(first, spread_one, 6)) point.spread_one = spread_degrees(*a);
+            if (const auto b = f.update(first, spread_two, 6)) point.spread_two = spread_degrees(*b);
+        }
+        if (!radius_aux) point.radius_aux = point.radius;
     }
 };
 
@@ -195,6 +210,7 @@ struct Object {
     double gain{1.0};
     std::optional<unsigned> smoothing;
     std::vector<Source> sources;
+    std::optional<DtsUhdPointControls> controls;
     // The adapter is fixed for this object's lifetime. Checkpoints
     // share it, while activity and gain prediction remain per reader.
     std::shared_ptr<const DtsUhdHoa> hoa;
@@ -243,13 +259,19 @@ struct Object {
         // Table 7-30 signals the matrix and enhanced renderer separately.
         // Type 7 always has one input, regardless of how many positions it carries.
         if (f.read(1)) rem_inputs = count;
-        if (f.read(1)) throw "unsupported_dts_uhd_renderer_config"sv;
+        if (f.read(1)) {
+            auto& config = controls.emplace();
+            config.arc_cap = f.read(1) != 0;
+            if (f.read(1)) config.snap_angle = std::min(360u, 12u * f.read(5));
+            config.excluded_mask = f.variable({0, 12, 16, 20}, false);
+            config.screen_linked = f.read(1) != 0;
+        }
         if (!multipoint) sources.resize(count);
     }
 
     void positions(Fields& f, bool first) {
         if (!multipoint) {
-            for (auto& source : sources) source.position(f, first, composite);
+            for (auto& source : sources) source.position(f, first, composite, controls.has_value());
             return;
         }
         const auto count = f.variable({2, 3, 4, 5}) + 1;
@@ -278,7 +300,7 @@ struct Object {
             // New slots have no prior presence flags. Either retain
             // constructor defaults or read a complete initial definition.
             const bool define = first || (index >= registered && f.new_points == DtsUhdNewPoints::point_start);
-            sources[index].position(f, define, composite);
+            sources[index].position(f, define, composite, controls.has_value());
             sources[index].point.active = true;
         }
     }
@@ -335,6 +357,7 @@ struct Object {
                     auto& source = out.sources.emplace_back(DtsUhdSource{id, i, chunk, waveform, active});
                     source.registration_offset = offset;
                     source.rem = point_mixes;
+                    source.controls = controls;
                     source.points.reserve(out.duration_ticks / 512);
                     // A scene element spans the entire AU. Earlier ticks
                     // have zero target gain at the first known direction.

@@ -3,6 +3,7 @@
 
 #include <ooa/speaker_layout.hpp>
 
+#include <algorithm>
 #include <iterator>
 #include <string_view>
 
@@ -41,10 +42,10 @@ inline constexpr Group groups[] = {
     {side_left, 90, 0, side_right},
     {lfe2, 0, 0},
     {top_middle_left, 90, 45, top_middle_right},
-    {custom, 180, 45}, // rear centre height
+    {top_rear_centre, 180, 45},
     {top_rear_left, 135, 45, top_rear_right},
-    {custom, 0, -30}, // bottom centre
-    {custom, 45, -30}, // bottom pair
+    {bottom_front_centre, 0, -30},
+    {bottom_front_left, 45, -30, bottom_front_right},
     {top_front_left, 45, 60, top_front_right},
     {top_rear_left, 135, 60, top_rear_right},
 };
@@ -59,13 +60,12 @@ struct Channels {
     unsigned mono{}, stereo{}, low{};
 };
 
-inline Channels expand(unsigned mask, std::string_view unsupported) {
+inline Channels expand(unsigned mask) {
     Channels channels;
     auto& [layout, mono, stereo, low] = channels;
     for (unsigned i = 0; i < std::size(groups); ++i) {
         if (!(mask & (1u << i))) continue;
         const auto& group = groups[i];
-        if (group.first == custom) throw unsupported;
         if (group.first == lfe || group.first == lfe2) {
             layout.push_back({group.first, {}, 0});
             ++low;
@@ -88,10 +88,24 @@ inline Channels expand(unsigned mask, std::string_view unsupported) {
 [[nodiscard]] inline SpeakerLayout uhd_layout(unsigned mask) {
     using namespace std::string_view_literals;
     if (!uhd_layout_detail::valid_mask(mask)) throw "invalid_dts_uhd_channel_mask"sv;
-    auto layout = uhd_layout_detail::expand(mask, "unsupported_dts_uhd_speaker"sv).layout;
+    auto layout = uhd_layout_detail::expand(mask).layout;
     // Front and rear pairs at 45° and 60° share roles and cannot coexist.
     if (!validate_layout(layout, LayoutPurpose::source_description)) throw "unsupported_dts_uhd_speaker"sv;
     return layout;
+}
+
+// Exclusions identify a set of outputs, without a signal per channel.
+// When both height tiers of a role are excluded, a role-only entry
+// matches that output at either elevation. LFE is never a point feed.
+[[nodiscard]] inline SpeakerLayout uhd_exclusions(unsigned mask) {
+    const auto channels = uhd_layout_detail::expand(mask & ~uhd_lfe_bits);
+    SpeakerLayout excluded;
+    for (const auto& speaker : channels.layout) {
+        const auto prior = std::ranges::find(excluded, speaker.role, &Speaker::role);
+        if (prior == excluded.end()) excluded.push_back(speaker);
+        else prior->position.reset();
+    }
+    return excluded;
 }
 
 // Table B-5, one bit per speaker. Zero indicates an unrepresentable layout.

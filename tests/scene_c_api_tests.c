@@ -96,7 +96,8 @@ static void test_scene_capabilities(void) {
                 CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
             }
         }
-        query.required_flags |= UINT32_C(0x80000000);
+        /* ABI 1.34 uses this bit only in frame_create. */
+        query.required_flags = UINT32_C(0x80000000);
         CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
     }
     ooa_renderer* copy = (ooa_renderer*)1;
@@ -1832,7 +1833,7 @@ static void test_layout_mixes(void) {
     terms[0].term.gain = 17;
     bus[0].role = OOA_CENTRE;
     mixes[0].end = 1;
-    for (; v.struct_size < sizeof(v); ++v.struct_size)
+    for (; v.struct_size < offsetof(ooa_element_view, layout_mixes) + sizeof(v.layout_mixes); ++v.struct_size)
         CHECK(api.frame_element(frame, 0, &v) == OOA_ABI_MISMATCH && v.layout_mixes.count == UINT32_MAX);
     CHECK(api.frame_element(frame, 0, &v) == OOA_OK && v.layout_mixes.count == 2 && v.layout_mixes.data);
     const ooa_layout_mix* first = v.layout_mixes.data;
@@ -1999,6 +2000,106 @@ static void test_point_layout_mix(void) {
                 CHECK(fabs(out[c][i] - pcm[0][i] * expected[c][i]) < 1e-7);
     }
     api.frame_release(frame);
+}
+#endif
+
+#if OOA_ABI_MINOR >= 34
+static void test_point_controls(void) {
+    iamf_scene s;
+    build_iamf(&s);
+    ooa_point_controls controls = INIT(ooa_point_controls);
+    s.element.point_controls = &controls;
+    s.frame.required_flags = OOA_FRAME_POINT_CONTROLS;
+    ooa_frame* frame = NULL;
+    if (api.abi_minor < 34) {
+        CHECK(api.frame_create(&s.frame, &frame) == OOA_UNSUPPORTED && !frame);
+        return;
+    }
+    const ooa_array gains = s.element.iamf_gains;
+    s.element.iamf_gains = (ooa_array){0};
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame); /* IAMF motion. */
+    ooa_motion hold = INIT(ooa_motion);
+    hold.kind = OOA_PHYSICAL_LINEAR;
+    hold.begin_sample = hold.end_sample = s.frame.start_sample;
+    hold.first = hold.last = (ooa_endpoint){{-0.10452846326765347, 0.9945218953682733, 0}, 1};
+    s.element.motions = (ooa_array){&hold, 1, sizeof(hold)};
+    s.element.iamf_gains = gains;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    s.element.iamf_gains = (ooa_array){0};
+    s.frame.required_flags = 0;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+
+    /* An old descriptor has no controls even if a larger stride follows it. */
+    s.element.struct_size = offsetof(ooa_element_desc, point_controls);
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK && frame);
+    ooa_element_view view = {.struct_size = offsetof(ooa_element_view, point_controls), .point_controls = &controls};
+    CHECK(api.frame_element(frame, 0, &view) == OOA_OK && view.written_size == view.struct_size);
+    CHECK(view.point_controls == &controls);
+    api.frame_release(frame);
+    s.element.struct_size = sizeof(s.element);
+    s.frame.required_flags = OOA_FRAME_POINT_CONTROLS;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK && frame);
+    for (; view.struct_size < sizeof(view); ++view.struct_size)
+        CHECK(api.frame_element(frame, 0, &view) == OOA_ABI_MISMATCH && view.point_controls == &controls);
+    CHECK(api.frame_element(frame, 0, &view) == OOA_OK && view.point_controls);
+    CHECK(!view.point_controls->spreads.count && !view.point_controls->excluded.count);
+    api.frame_release(frame);
+
+    struct extended_spread { ooa_point_spread interval; uint64_t extra; };
+    struct extended_spread spans[] = {{{sizeof(ooa_point_spread), 0, 1, 18, 24}, 1},
+                                      {{sizeof(struct extended_spread), 2, samples, 360, 180}, 2}};
+    ooa_speaker centre = {sizeof(centre), OOA_CENTRE, 0, 1, 0, 0, 1};
+    controls.snap_angle = 72;
+    controls.excluded = (ooa_array){&centre, 1, sizeof(centre)};
+    controls.spreads = (ooa_array)ARRAY(spans);
+    controls.struct_size--;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_ABI_MISMATCH && !frame);
+    controls.struct_size++;
+    spans[0].interval.struct_size--;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_ABI_MISMATCH && !frame);
+    spans[0].interval.struct_size++;
+    controls.arc_cap = 2;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    controls.arc_cap = 1;
+    spans[1].interval.begin = 0;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    spans[1].interval.begin = 2;
+    centre.role = OOA_LFE;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    centre.role = OOA_CENTRE;
+
+    const ooa_speaker bus[] = {{sizeof(ooa_speaker), OOA_FRONT_LEFT}, {sizeof(ooa_speaker), OOA_FRONT_RIGHT}};
+    const ooa_mix_term term = {sizeof(term), 1, ids[0], -0.5};
+    const ooa_layout_mix mix = {sizeof(mix), 2, samples, 0, 0, ARRAY(bus), {&term, 1, sizeof(term)}};
+    s.element.layout_mixes = (ooa_array){&mix, 1, sizeof(mix)};
+    s.frame.required_flags |= OOA_FRAME_LAYOUT_MIXES;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK && frame);
+    controls.snap_angle = 0;
+    centre.role = OOA_FRONT_RIGHT;
+    spans[1].interval.first = 1;
+    CHECK(api.frame_element(frame, 0, &view) == OOA_OK && view.point_controls && view.layout_mixes.count == 1);
+    const ooa_point_controls* p = view.point_controls;
+    CHECK(p->struct_size >= sizeof(*p) && p->snap_angle == 72 && p->arc_cap == 1);
+    CHECK(p->excluded.count == 1 && p->excluded.data && p->spreads.count == 2 && p->spreads.data);
+    const ooa_speaker* excluded = p->excluded.data;
+    CHECK(excluded->role == OOA_CENTRE && excluded->position_known && excluded->distance == 1);
+    const ooa_point_spread* first = p->spreads.data;
+    const ooa_point_spread* last = (const ooa_point_spread*)((const uint8_t*)first + p->spreads.stride);
+    CHECK(first->begin == 0 && first->end == 1 && first->first == 18 && first->second == 24);
+    CHECK(last->begin == 2 && last->end == samples && last->first == 360 && last->second == 180);
+    s.element.point_controls = p;
+    s.element.layout_mixes = view.layout_mixes;
+    ooa_frame* copy = NULL;
+    CHECK(api.frame_create(&s.frame, &copy) == OOA_OK && copy);
+    api.frame_release(frame);
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        float out[2][samples];
+        render_iamf(copy, out);
+        /* The gap snaps to the left. The matrix replaces both spread and snap. */
+        CHECK(out[0][1] == pcm[0][1] && out[1][1] == 0);
+        for (int i = 2; i < samples; ++i) CHECK(out[0][i] == 0 && out[1][i] == -0.5f * pcm[0][i]);
+    }
+    api.frame_release(copy);
 }
 #endif
 
@@ -2340,6 +2441,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 33
     if (api.abi_minor >= 31) test_point_layout_mix();
+#endif
+#if OOA_ABI_MINOR >= 34
+    test_point_controls();
 #endif
     test_binaural();
     test_decorrelation_overflow();

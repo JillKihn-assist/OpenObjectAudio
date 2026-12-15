@@ -54,7 +54,7 @@ SpeakerLayout read_layout(std::span<const std::uint8_t> metadata,
                           unsigned mono_count, unsigned stereo_count, unsigned lfe_count) {
     Bits bits(metadata);
     const auto mask = read_mask(bits, mono_count == 1 && !stereo_count && !lfe_count);
-    auto channels = uhd_layout_detail::expand(mask, "unsupported_ace_speaker"sv);
+    auto channels = uhd_layout_detail::expand(mask);
     // F.2.2 limits the complete mix to nine full-band channels and one LFE.
     if (channels.mono + 2 * channels.stereo > 9 || channels.low > 1) throw "invalid_ace_profile2_layout"sv;
     if (channels.mono != mono_count || channels.stereo != stereo_count || channels.low != lfe_count)

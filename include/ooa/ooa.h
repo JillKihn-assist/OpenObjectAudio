@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 33u
+#define OOA_ABI_MINOR 34u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -190,7 +190,9 @@ enum {
     OOA_TOP_FRONT_CENTRE,
     OOA_TOP_SURROUND_LEFT,
     OOA_TOP_SURROUND_RIGHT,
-    OOA_LFE2
+    OOA_LFE2,
+    /* ABI 1.34. TS 103 491, Table 7-28. */
+    OOA_TOP_REAR_CENTRE, OOA_BOTTOM_FRONT_CENTRE, OOA_BOTTOM_FRONT_LEFT, OOA_BOTTOM_FRONT_RIGHT
 };
 /* ABI 1.5 adds OOA_HOA: higher-order Ambisonics components. */
 enum { OOA_DIRECT_SPEAKERS, OOA_OBJECT, OOA_OAMD_BED, OOA_OAMD_ISF, OOA_OAMD_DYNAMIC, OOA_ADM_DIRECT_SPEAKER, OOA_HOA };
@@ -387,6 +389,23 @@ typedef struct {
     ooa_array speakers; /* ooa_speaker, order defines the output indices. */
     ooa_array terms;    /* ooa_mix_term. Missing terms target zero gain. */
 } ooa_layout_mix;
+/* ABI 1.34. Ascending, non-overlapping [begin,end) sample intervals
+   relative to the frame start. Gaps are allowed. All angles are in
+   degrees, from 0 to 360. */
+typedef struct {
+    uint32_t struct_size, begin, end;
+    double first, second;
+} ooa_point_spread;
+/* OOA_OBJECT with only OOA_PHYSICAL_LINEAR motions and no IAMF gains.
+   arc_cap 0 selects width and height, 1 selects a constant-latitude
+   horizontal arc and a circular aperture. snap_angle is the full cone
+   angle. Matching layout mixes replace panning over their intervals. */
+typedef struct {
+    uint32_t struct_size, arc_cap;
+    double snap_angle;
+    ooa_array excluded; /* Named full-band ooa_speaker entries. Positions are optional. */
+    ooa_array spreads;  /* ooa_point_spread */
+} ooa_point_controls;
 /* speakers uses ooa_speaker; slot fields describe native bed instance/role,
    ISF format/ring/one-based number, or dynamic zero-based ordinal. */
 typedef struct {
@@ -437,6 +456,9 @@ typedef struct {
        temporarily inactive. Other slots carry empty rows for the same
        layouts and intervals so the renderer sums the shared feed once. */
     ooa_array layout_mixes;
+    /* ABI 1.34. Optional, valid while the frame lives. A shorter view
+       returns OOA_ABI_MISMATCH when controls are present. */
+    const ooa_point_controls* point_controls;
 } ooa_element_view;
 /* PHYSICAL_LINEAR uses Cartesian x right, y front, z up; ADM_POLAR uses
    azimuth in degrees (left positive), elevation in degrees, and distance;
@@ -720,6 +742,9 @@ typedef struct {
        OOA_FRAME_GAIN_SMOOTHING and OOA_FRAME_RESET_GAIN_HISTORY. */
     uint32_t reset_gain_history;
     ooa_array layout_mixes; /* ABI 1.31. Requires OOA_FRAME_LAYOUT_MIXES when populated. */
+    /* ABI 1.34. Borrowed during frame_create. A non-null pointer
+       requires OOA_FRAME_POINT_CONTROLS in ooa_frame_desc.required_flags. */
+    const ooa_point_controls* point_controls;
 } ooa_element_desc;
 /* Capability queries for OOA_CAP_DTS_UHD_OBJECTS, OOA_CAP_SCENE_RENDER
    and OOA_CAP_SCENE_BINAURAL accept OOA_FRAME_GAIN_SMOOTHING,
@@ -829,6 +854,9 @@ enum {
        require OOA_FRAME_LAYOUT_MIXES and the flags for any smoothing. */
     OOA_POINT_LAYOUT_MIXES = 1073741824u
 };
+/* ABI 1.34. For frame_create only. Check abi_minor >= 34 alongside the
+   required decoder or renderer capability. */
+#define OOA_FRAME_POINT_CONTROLS UINT32_C(0x80000000)
 typedef struct {
     uint32_t struct_size, required_flags;
     uint64_t epoch;

@@ -479,6 +479,26 @@ class StreamFiles(unittest.TestCase):
             self.assertEqual([len(m['terms']) for m in mixes], [count, 0, 0, 0, 0])
             self.assertEqual({t['signal_id'] for t in mixes[0]['terms']}, {769})
 
+    def test_uhd_point_controls_and_authored_positions(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        raw = (self.src.parent / 'enhanced-rem.dtsuhd').read_bytes()
+        frames = self.invoke('dts-uhd-objects', raw)
+        for frame in frames:
+            point, = frame['objects']
+            self.assertEqual(point['point_controls'], dict(
+                snap_angle=72, arc_cap=False, excluded=['FC'],
+                excluded_positions=[dict(azimuth=0, elevation=0)], spreads=[]))
+        # The renderer snaps to a speaker. Inspection keeps the authored angle.
+        first = frames[0]['objects'][0]['points'][0]
+        self.assertAlmostEqual(first['xyz'][0], math.sin(math.radians(-6)))
+        raw = (self.src.parent / 'enhanced-arc.dtsuhd').read_bytes()
+        frames = self.invoke('dts-uhd-objects', raw)
+        point, = frames[1]['objects']
+        self.assertEqual(point['point_controls'], dict(
+            snap_angle=0, arc_cap=True, excluded=[], excluded_positions=[],
+            spreads=[dict(begin=0, end=512, first=18, second=24),
+                     dict(begin=512, end=1024, first=90, second=60)]))
+
     def test_uhd_hoa(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)
         def read(name):

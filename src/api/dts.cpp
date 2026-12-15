@@ -471,10 +471,10 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 #else
         if (c.ace.prediction > OOA_DTS_ACE_UNARY21 || c.ace.source_count > OOA_DTS_ACE_MAX_CHANNELS)
             return OOA_INVALID_ARGUMENT;
-        std::bitset<OOA_LFE2 + 1> roles;
+        std::bitset<OOA_BOTTOM_FRONT_RIGHT + 1> roles;
         for (uint32_t i = 0; i < c.ace.source_count; ++i) {
             const auto role = c.ace.source_roles[i];
-            if (role > OOA_LFE2 || role == OOA_CUSTOM || roles[role]) return OOA_INVALID_ARGUMENT;
+            if (role > OOA_BOTTOM_FRONT_RIGHT || role == OOA_CUSTOM || roles[role]) return OOA_INVALID_ARGUMENT;
             roles.set(role);
         }
 #endif

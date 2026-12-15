@@ -1179,9 +1179,10 @@ void physical_mix_across_filters() {
     const auto stereo = make_layout(LayoutPreset::stereo);
     const SpeakerLayout high{{SpeakerRole::top_side_right, {}, 0}};
     const DirectSpeakers feeds{{stereo[0], stereo[1], high[0]}, {SignalId{1}, SignalId{2}, SignalId{3}}};
-    const ObjectState left{*to_cartesian({30, 0, 1}), .5}, right{*to_cartesian({-30, 0, 1}), 1.25};
-    // Only the middle frame uses the matrix. Its stereo candidate misses
-    // the virtual layout, leaving a signed send to the upper right speaker.
+    const ObjectState left{*to_cartesian({24, 0, 1}), .5}, right{*to_cartesian({-30, 0, 1}), 1.25};
+    // Snap to front left, then exclude it during a matrix replacement.
+    // The signed upper send bypasses the spread. Ordinary panning resumes
+    // after a checkpoint while both filter sets are ringing.
     struct Block { std::uint32_t end; const char* filters; std::array<double, 3> target; };
     constexpr std::array blocks{Block{317, "oar-ambient", {.5, 0, 0}},
                                 Block{596, "oar-direct", {0, 0, -.75}},
@@ -1202,11 +1203,15 @@ void physical_mix_across_filters() {
         const PhysicalRamp step{start, start, position, position};
         auto data = scene(signal, start, count, {singer, MonoObject{voice, step, {}, {}}});
         data.info.epoch = current;
+        if (!start) data.elements[0].point_controls = PointControls{16, false, {}, {}};
         const bool mixed = start == blocks[0].end;
         if (mixed) {
+            data.elements[0].point_controls = PointControls{30, true, {stereo[0]}, {{0, count, 80, 20}}};
             data.elements[0].layout_mixes = {{0, count, false, false, stereo, {{voice, 1, 3}}},
-                                             {0, count, true, false, high, {{voice, 0, -.75}}}};
+                                             {0, count, true, false, {high[0], stereo[0]},
+                                              {{voice, 0, -.75}, {voice, 1, 1}}}};
             data.info.codec_valid = {19, count - 23};
+            prior[0] = 0;
         }
         const auto input = SceneFrame::create(data, {{singer, lambda}});
         CHECK(input);

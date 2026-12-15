@@ -30,6 +30,14 @@ struct DtsUhdPoint {
     double radius{1.0}; // Normalized to the reference sphere.
     double gain{1.0};   // Linear object gain, before rendering.
     bool active{true};  // This slot belongs to the current set of positions.
+    double radius_aux{1.0};
+    unsigned spread_one{}, spread_two{}; // Degrees, TS 103 491 Table 7-34.
+};
+
+struct DtsUhdPointControls {
+    bool arc_cap{};
+    unsigned snap_angle{}, excluded_mask{}; // Full aperture in degrees, Table 7-28 bits.
+    bool screen_linked{};
 };
 
 struct DtsUhdRemTrack;
@@ -48,6 +56,7 @@ struct DtsUhdSource {
     unsigned registration_offset{}; // Clock ticks before an index first joins within this AU.
     // All sources of this object share its waveform-indexed matrices.
     std::shared_ptr<const DtsUhdRemTrack> rem{};
+    std::optional<DtsUhdPointControls> controls{};
 };
 
 // Table 7-36. Row indices count only full-band input waveforms.

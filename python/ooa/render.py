@@ -21,11 +21,13 @@ from .scene import (EDGES, ELEMENT_KINDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDAT
                     CartesianScreen, EndpointStruct, ExtentStruct, FractionStruct, HoaComponentStruct, IamfCurve,
                     IamfCurveStruct, IamfGainSubblockStruct, IamfGainTrackStruct, IamfPositionStruct, NativeFrame,
                     LayoutMix, LayoutMixStruct, MixTermStruct, ObjectParamsStruct, OptionalDouble, OutputGainStruct,
+                    PointControls, PointControlsStruct, PointSpreadStruct,
                     PolarScreen, PolarZone, SceneFrame, ScreenStruct, Vec3, ZoneStruct, screen_struct)
 
 BUFFER_TOO_SMALL = -1
 FRAME_GAIN_SMOOTHING = 1
 FRAME_RESET_GAIN_HISTORY = 16777216
+FRAME_POINT_CONTROLS = 2147483648
 # Named layouts by the names the CLI uses: (ooa_layout value, channels).
 LAYOUTS = {"2.0": (1, 2), "5.1": (2, 6), "5.1.2-top-front": (3, 8), "5.1.2": (4, 8), "7.1.2": (5, 10),
            "7.1": (6, 8), "5.1.4": (7, 10), "7.1.4": (8, 12), "9.1.6": (9, 16), "binaural": (10, 2)}
@@ -109,7 +111,8 @@ class ElementDesc(C.Structure):
                 ("signal_count", U32), ("speakers", Array), ("motions", Array), ("surround_side_pair", U32),
                 ("adm_direct_speaker", C.POINTER(DirectSpeakerDesc)), ("iamf_gains", Array),
                 ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32),
-                ("gain_smoothing", F64), ("reset_gain_history", U32), ("layout_mixes", Array)]
+                ("gain_smoothing", F64), ("reset_gain_history", U32), ("layout_mixes", Array),
+                ("point_controls", C.POINTER(PointControlsStruct))]
 
 
 class FrameDesc(C.Structure):
@@ -267,6 +270,19 @@ def _layout_mix_array(mixes: Sequence[LayoutMix], keep: list) -> Array:
     return Array(C.cast(values, P), len(values), C.sizeof(LayoutMixStruct))
 
 
+def _point_controls(controls: PointControls, keep: list) -> PointControlsStruct:
+    spreads = (PointSpreadStruct * len(controls.spreads))()
+    for value, spread in zip(spreads, controls.spreads):
+        value.struct_size = C.sizeof(PointSpreadStruct)
+        value.begin = unsigned("spread begin", spread.begin, 32)
+        value.end = unsigned("spread end", spread.end, 32)
+        value.first, value.second = spread.first, spread.second
+    keep.append(spreads)
+    return PointControlsStruct(C.sizeof(PointControlsStruct), int(controls.arc_cap), controls.snap_angle,
+                               _speaker_array(controls.excluded, keep),
+                               Array(C.cast(spreads, P), len(spreads), C.sizeof(PointSpreadStruct)))
+
+
 def create_native(library, frame: SceneFrame) -> NativeFrame:
     """Recreates a Python-owned SceneFrame in libooa (frame_create copies everything)."""
     if frame.binding_unresolved:
@@ -305,6 +321,13 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
         elif desc.gain_smoothing:
             required_flags |= FRAME_GAIN_SMOOTHING
         keep.append(ids)
+        if element.point_controls is not None:
+            if library.abi < (1, 34):
+                raise CapabilityError("point_controls")
+            required_flags |= FRAME_POINT_CONTROLS
+            controls = _point_controls(element.point_controls, keep)
+            keep.append(controls)
+            desc.point_controls = C.pointer(controls)
         if element.layout_mixes:
             if element.kind == "object" and library.abi < (1, 33):
                 raise CapabilityError("point_layout_mixes")

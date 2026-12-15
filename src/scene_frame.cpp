@@ -225,6 +225,30 @@ bool valid(const AdmDirectSpeaker& speaker) noexcept {
            finite_nonnegative(speaker.gain);
 }
 
+bool full_band_layout(const SpeakerLayout& layout) {
+    return validate_layout(layout, LayoutPurpose::source_description) &&
+           std::ranges::none_of(layout, [](const Speaker& speaker) {
+               using enum SpeakerRole;
+               return speaker.role == custom || speaker.role == lfe || speaker.role == lfe2;
+           });
+}
+
+bool valid_controls(const SceneElement& element, std::uint32_t count) {
+    const auto* point = std::get_if<MonoObject>(&element.content);
+    if (!point || !point->iamf_gains.empty()) return false;
+    const auto& controls = *element.point_controls;
+    const auto angle = [](double value) { return value >= 0 && value <= 360; };
+    if (!angle(controls.snap_angle) ||
+        (!controls.excluded.empty() && !full_band_layout(controls.excluded))) return false;
+    std::uint32_t end = 0;
+    for (const auto& spread : controls.spreads) {
+        if (spread.begin < end || spread.end <= spread.begin || spread.end > count ||
+            !angle(spread.first) || !angle(spread.second)) return false;
+        end = spread.end;
+    }
+    return true;
+}
+
 FrameError validate_mixes(const SceneElement& element, const std::unordered_set<SignalId>& signals,
                           std::uint32_t sample_count) {
     const auto* bed = std::get_if<DirectSpeakers>(&element.content);
@@ -241,13 +265,7 @@ FrameError validate_mixes(const SceneElement& element, const std::unordered_set<
             return FrameError::invalid_layout_mix;
         begin = mix.begin;
         end = mix.end;
-        if (!validate_layout(mix.layout, LayoutPurpose::source_description))
-            return FrameError::invalid_layout_mix;
-        for (const auto& speaker : mix.layout) {
-            using enum SpeakerRole;
-            if (speaker.role == custom || speaker.role == lfe || speaker.role == lfe2)
-                return FrameError::invalid_layout_mix;
-        }
+        if (!full_band_layout(mix.layout)) return FrameError::invalid_layout_mix;
         for (const auto& term : mix.terms) {
             if (term.output >= mix.layout.size() || !std::isfinite(term.gain))
                 return FrameError::invalid_layout_mix;
@@ -283,6 +301,8 @@ FrameError validate_frame(const SceneFrameData& data, const ObjectSmoothing& smo
     for (const auto& element : data.elements) {
         if (element.id == ElementId{}) return FrameError::invalid_element_id;
         if (!elements.insert(element.id).second) return FrameError::duplicate_element_id;
+        if (element.point_controls && !valid_controls(element, info.sample_count))
+            return FrameError::invalid_point_controls;
         const auto coefficient = smoothing.find(element.id);
         if (coefficient != smoothing.end()) {
             if (!(coefficient->second > 0.0 && coefficient->second < 1.0))
@@ -297,10 +317,12 @@ FrameError validate_frame(const SceneFrameData& data, const ObjectSmoothing& smo
             if (!signals.contains(object->signal)) return FrameError::unknown_signal;
             const auto error = validate_object(*object, info.start_sample, info.start_sample + info.sample_count);
             if (error != FrameError::none) return error;
-            if (coefficient != smoothing.end() || !element.layout_mixes.empty()) {
+            if (coefficient != smoothing.end() || !element.layout_mixes.empty() || element.point_controls) {
                 const auto physical = [](const ObjectMotion& m) { return std::holds_alternative<PhysicalRamp>(m); };
-                if (!physical(object->initial) || !std::all_of(object->updates.begin(), object->updates.end(), physical))
+                if (!physical(object->initial) || !std::all_of(object->updates.begin(), object->updates.end(), physical)) {
+                    if (element.point_controls) return FrameError::invalid_point_controls;
                     return element.layout_mixes.empty() ? FrameError::invalid_motion : FrameError::invalid_layout_mix;
+                }
             }
         } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
             if (bed->signals.size() != bed->layout.size() || !valid_bed_layout(*bed))

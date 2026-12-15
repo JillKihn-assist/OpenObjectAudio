@@ -48,7 +48,8 @@ ROLES = ["front_left", "front_right", "centre", "lfe", "surround_left", "surroun
          "top_side_right", "top_middle_left", "top_middle_right", "top_rear_left", "top_rear_right",
          "top_centre", "custom", "back_centre", "front_left_of_centre", "front_right_of_centre",
          "surround_direct_left", "surround_direct_right", "wide_left", "wide_right", "top_front_centre",
-         "top_surround_left", "top_surround_right", "lfe2"]
+         "top_surround_left", "top_surround_right", "lfe2", "top_rear_centre",
+         "bottom_front_centre", "bottom_front_left", "bottom_front_right"]
 ACCESS_UNIT, BYTE_STREAM = 0, 1
 SCENE_CLONEABLE = 2
 DTS_MODE1_SCENE = 8
@@ -514,6 +515,10 @@ class Library:
         """Whether uhd_objects can deliver rendering exceptions for type 6 and 7 points."""
         return self._dts_uhd_capability(33, POINT_LAYOUT_MIXES)
 
+    def can_decode_dts_uhd_point_controls(self) -> bool:
+        """Whether uhd_objects delivers point snapping, speaker exclusions and spread."""
+        return self._dts_uhd_capability(34, 0)
+
     def _dts_uhd_modes(self, minor: int, choices: dict[str, int], mode: str | None) -> bool:
         if mode is not None and mode not in choices:
             raise ValueError(f"mode must be {' or '.join(choices)}")
@@ -552,6 +557,10 @@ class Library:
     def can_render_point_layout_mixes(self, feature: str = "scene_render") -> bool:
         """Whether the scene renderer can replace physical point panning with layout mixes."""
         return self._scene_capability(feature, 33, POINT_LAYOUT_MIXES)
+
+    def can_render_point_controls(self, feature: str = "scene_render") -> bool:
+        """Whether the scene renderer applies the spatial controls of physical points."""
+        return self._scene_capability(feature, 34, 0)
 
     def can_decode_dts_native_ace(self) -> bool:
         """Whether native_ace_v1 can deliver DTS-UHD ACE PCM and its channel binding."""
@@ -624,6 +633,7 @@ class Library:
                 "dts_uhd_rem": self.can_decode_dts_uhd_rem(),
                 "dts_uhd_rem_smoothing": self.can_decode_dts_uhd_rem_smoothing(),
                 "dts_uhd_point_rem": self.can_decode_dts_uhd_point_rem(),
+                "dts_uhd_point_controls": self.can_decode_dts_uhd_point_controls(),
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
                 "native_render_profile": native, "native_render_profiles": native_profiles,
@@ -671,7 +681,8 @@ class Library:
         source index widths (1.26), UHD presentation scale mappings (1.27),
         selectable UHD audio presentations (1.28), type 7 point initialization (1.29),
         type 4 Ambisonic scenes (1.30), type 0 channel beds and layout mixes (1.31),
-        explicit rendering exception smoothing (1.32), and point layout mixes (1.33).
+        explicit rendering exception smoothing (1.32), point layout mixes (1.33),
+        and point spatial controls (1.34).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,

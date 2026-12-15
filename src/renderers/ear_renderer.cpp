@@ -372,18 +372,20 @@ struct ObjectCalculator {
 
     // The loudspeaker a channel-locked position moves to, if any lies within
     // max_distance. Distances within 1e-5 of the nearest count as equal.
-    const Loudspeaker* lock(const std::array<double, 3>& position, const AdmChannelLock& lock) const {
-        constexpr double tolerance = 1e-5;
+    const Loudspeaker* lock(const std::array<double, 3>& position, const AdmChannelLock& lock,
+                            std::span<const char> excluded = {}, double tolerance = 1e-5) const {
         const Loudspeaker* nearest = nullptr;
         double nearest_distance = std::numeric_limits<double>::infinity();
-        for (const auto& speaker : loudspeakers) {
+        const auto distance = [&](const Loudspeaker& speaker) {
+            if (!excluded.empty() && excluded[speaker.channel]) return std::numeric_limits<double>::infinity();
             const auto d = separation(position, speaker.position);
-            if (lock.max_distance && !(d < *lock.max_distance + tolerance)) continue;
-            nearest_distance = std::min(nearest_distance, d);
-        }
+            return lock.max_distance && d >= *lock.max_distance + tolerance
+                       ? std::numeric_limits<double>::infinity() : d;
+        };
+        for (const auto& speaker : loudspeakers)
+            nearest_distance = std::min(nearest_distance, distance(speaker));
         for (const auto& speaker : loudspeakers) {
-            const auto d = separation(position, speaker.position);
-            if (lock.max_distance && !(d < *lock.max_distance + tolerance)) continue;
+            const auto d = distance(speaker);
             if (d < nearest_distance + tolerance) {
                 nearest = &speaker; // The first in priority order.
                 break;
@@ -490,6 +492,10 @@ struct ObjectCalculator {
             diverge(azimuth, elevation, distance, state);
         }
         if (!state.zone_exclusion.empty()) exclude(state.zone_exclusion);
+        power_gains(gain, out);
+    }
+
+    void power_gains(double gain, Gains& out) const {
         for (std::size_t c = 0; c < power.size(); ++c) {
             const double value = std::sqrt(power[c]) * gain;
             if (!(std::abs(value) <= std::numeric_limits<float>::max())) throw RenderError::numeric_overflow;
@@ -504,11 +510,11 @@ struct ObjectCalculator {
     // loudspeaker or all are excluded, nothing changes.
     void exclude(const std::vector<AdmZone>& zones) {
         constexpr double eps = 1e-6;
-        std::vector<char> excluded(nominal.size());
+        std::vector<char> excluded(targets.size());
         for (std::size_t i = 0; i < nominal.size(); ++i) {
             const auto& n = nominal[i];
             for (const auto& zone : zones) {
-                excluded[i] |= std::visit([&](const auto& z) {
+                excluded[n.channel] |= std::visit([&](const auto& z) {
                     if constexpr (std::is_same_v<std::decay_t<decltype(z)>, AdmPolarZone>)
                         return n.elevation - eps < z.max_elevation && n.elevation + eps > z.min_elevation &&
                                (std::abs(n.elevation) > 90.0 - eps ||
@@ -521,14 +527,22 @@ struct ObjectCalculator {
             }
         }
         const auto count = std::count(excluded.begin(), excluded.end(), 1);
-        if (count == 0 || count == static_cast<std::ptrdiff_t>(excluded.size())) return;
+        if (count == 0 || count == static_cast<std::ptrdiff_t>(nominal.size())) return;
+        redistribute(excluded);
+    }
+
+    // Channel indices include LFE. Priority groups only contain full-band speakers.
+    void redistribute(std::span<const char> excluded) {
         moved.assign(power.size(), 0.0);
         for (std::size_t i = 0; i < nominal.size(); ++i) {
             for (const auto& group : groups[i]) {
-                const auto kept = std::count_if(group.begin(), group.end(), [&](auto j) { return !excluded[j]; });
+                const auto kept = std::count_if(group.begin(), group.end(), [&](auto j) {
+                    return !excluded[nominal[j].channel];
+                });
                 if (!kept) continue;
                 for (const auto j : group)
-                    if (!excluded[j]) moved[nominal[j].channel] += power[nominal[i].channel] / double(kept);
+                    if (!excluded[nominal[j].channel])
+                        moved[nominal[j].channel] += power[nominal[i].channel] / double(kept);
                 break;
             }
         }
@@ -572,7 +586,14 @@ struct ObjectCalculator {
               distance);
     }
 
-    void gains(const ObjectState& state, Gains& out) {
+    struct PointPanning {
+        double snap_chord{};
+        bool arc_cap{};
+        std::vector<char> excluded;
+        PointSpread spread{};
+    };
+
+    void gains(const ObjectState& state, Gains& out, const PointPanning& controls) {
         if (part == Part::diffuse) { // Physical objects have no diffuse part.
             std::fill(out.begin(), out.end(), 0.0f);
             return;
@@ -581,7 +602,32 @@ struct ObjectCalculator {
         const auto scale = std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)});
         if (scale == 0.0) throw RenderError::undefined_physical_direction;
         const auto direction = *to_polar({p.x / scale, p.y / scale, p.z / scale});
-        gains(direction.azimuth, direction.elevation, state.gain, out);
+        double az = direction.azimuth, el = direction.elevation;
+        if (controls.snap_chord > 0) {
+            if (const auto* speaker = lock(unit_vector(az, el), AdmChannelLock{controls.snap_chord},
+                                           controls.excluded, 1e-12)) {
+                az = speaker->azimuth;
+                el = speaker->elevation;
+            }
+        }
+        const auto& spread = controls.spread;
+        const double arc = controls.arc_cap ? spread.first : 0;
+        const AdmExtent extent{controls.arc_cap ? spread.second : spread.first, spread.second, 0};
+        if (!arc && controls.excluded.empty()) {
+            gains(az, el, state.gain, out, extent);
+            return;
+        }
+        // OOA's arc/cap rule uses equal-power midpoint quadrature at
+        // constant latitude. The circular cap uses the EAR polar panner.
+        const auto steps = std::max(1, static_cast<int>(std::ceil(arc / 10.0)));
+        power.assign(targets.size(), 0.0);
+        for (int i = 0; i < steps; ++i) {
+            const auto sample = std::remainder(az + arc * ((i + .5) / steps - .5), 360.0);
+            calculate(sample, el, 1, extent);
+            for (std::size_t c = 0; c < power.size(); ++c) power[c] += direct[c] * direct[c] / steps;
+        }
+        if (!controls.excluded.empty()) redistribute(controls.excluded);
+        power_gains(state.gain, out);
     }
 
     template <class State>
@@ -624,14 +670,14 @@ struct ObjectCalculator {
     }
 
     void render(const PhysicalRamp& ramp, const float* input, ObjectBuffer& out,
-                std::int64_t origin, std::int64_t sample, std::int64_t stop) {
+                std::int64_t origin, std::int64_t sample, std::int64_t stop, const PointPanning& controls) {
         Gains values(targets.size());
         for (; sample < std::min(stop, ramp.end_sample); ++sample) {
-            gains(sample_physical(ramp, sample), values);
+            gains(sample_physical(ramp, sample), values, controls);
             out.physical(input, sample - origin, 1, values);
         }
         if (sample < stop) {
-            gains(ramp.last, values);
+            gains(ramp.last, values, controls);
             out.physical(input, sample - origin, stop - sample, values);
         }
         // A subsequent frame may enable smoothing after an instantaneous step.
@@ -706,7 +752,8 @@ struct ObjectCalculator {
             else
                 buffer.previous.assign(targets.size(), 0.0);
         }
-        render_part(object, input, buffer, out, detail::select_mixes(element, out.layout));
+        render_part(object, input, buffer, out, detail::select_mixes(element, out.layout),
+                    element.point_controls ? &*element.point_controls : nullptr);
         if (std::holds_alternative<PhysicalRamp>(object.updates.empty() ? object.initial : object.updates.back()))
             next.emplace(id, std::move(buffer.previous));
         for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], out.planes[targets[c]]);
@@ -721,7 +768,25 @@ struct ObjectCalculator {
     }
 
     void render_part(const MonoObject& object, const float* input, ObjectBuffer& buffer, const RenderedAudio& out,
-                     std::span<const LayoutMix* const> mixes = {}) {
+                     std::span<const LayoutMix* const> mixes = {}, const PointControls* controls = nullptr) {
+        PointPanning panning;
+        std::span<const PointSpread> spreads;
+        if (controls) {
+            // The cap's angular radius is half its aperture. Compare unit
+            // vectors by chord length, independent of loudspeaker distance.
+            panning.snap_chord = 2 * std::sin(controls->snap_angle * std::numbers::pi / 720);
+            panning.arc_cap = controls->arc_cap;
+            spreads = controls->spreads;
+            for (const auto& speaker : controls->excluded) {
+                const auto pos = detail::mix_output(controls->excluded, out.layout, speaker);
+                if (pos == out.layout.end()) continue;
+                const auto channel = static_cast<std::size_t>(pos - out.layout.begin());
+                const auto feed = static_cast<std::size_t>(std::ranges::find(targets, channel) - targets.begin());
+                if (panning.excluded.empty()) panning.excluded.resize(targets.size());
+                panning.excluded[feed] = true;
+                if (buffer.lambda) buffer.previous[feed] = 0;
+            }
+        }
         const auto origin = out.info.start_sample;
         auto begin = origin;
         const ObjectMotion* active = &object.initial;
@@ -740,7 +805,26 @@ struct ObjectCalculator {
                     }
                     end = std::min(end, at);
                 }
-                std::visit([&](const auto& ramp) { render(ramp, input, buffer, origin, begin, end); }, *active);
+                if (controls) {
+                    const auto offset = static_cast<std::uint32_t>(begin - origin);
+                    while (!spreads.empty() && spreads.front().end <= offset) spreads = spreads.subspan(1);
+                    panning.spread = {};
+                    if (!spreads.empty()) {
+                        const auto& current = spreads.front();
+                        if (current.begin <= offset) {
+                            panning.spread = current;
+                            end = std::min(end, origin + current.end);
+                        } else {
+                            end = std::min(end, origin + current.begin);
+                        }
+                    }
+                }
+                std::visit([&](const auto& ramp) {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(ramp)>, PhysicalRamp>)
+                        render(ramp, input, buffer, origin, begin, end, panning);
+                    else
+                        render(ramp, input, buffer, origin, begin, end);
+                }, *active);
                 begin = end;
             }
         };
@@ -752,7 +836,9 @@ struct ObjectCalculator {
                 const auto channel = static_cast<std::size_t>(pos - out.layout.begin());
                 // The panner can order its channels differently from the host.
                 const auto feed = std::ranges::find(targets, channel);
-                auto& value = row[static_cast<std::size_t>(feed - targets.begin())];
+                const auto index = static_cast<std::size_t>(feed - targets.begin());
+                if (!panning.excluded.empty() && panning.excluded[index]) continue;
+                auto& value = row[index];
                 value += term.gain;
                 if (!std::isfinite(value)) throw RenderError::numeric_overflow;
             }

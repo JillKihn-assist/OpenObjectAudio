@@ -2156,6 +2156,74 @@ void layout_mix_history() {
     step(1.f, both); // .75 from the bed and .25 from the returning HOA.
 }
 
+void point_snap_and_exclusion() {
+    auto layout = make_layout(LayoutPreset::surround_5_1);
+    layout[4].position = PolarPosition{118, 10, 2.5};
+    auto session = renderer(layout);
+    const auto pan = [&](double azimuth, double elevation, double aperture, SpeakerLayout excluded = {}) {
+        session->reset(7);
+        const ObjectState state{*to_cartesian({azimuth, elevation, 4})};
+        auto data = point(0, 1, PhysicalRamp{0, 0, state, state});
+        data.elements[0].point_controls = PointControls{aperture, false, std::move(excluded), {}};
+        return render(*session, data).planes;
+    };
+    // The installed surround is about 4.2 degrees away in 3D. Its
+    // nominal direction and either single-axis distance give different cuts.
+    const auto free = pan(115, 7, 0);
+    check(free[4][0] < 1 && pan(115, 7, 8) == free, "outside the half aperture");
+    close(pan(115, 7, 10)[4][0], 1, 1e-6, "snap to installed direction");
+    close(pan(15, 0, 32)[2][0], 1, 1e-6, "centre wins equal-distance snap");
+    close(pan(5, 0, 52, {layout[2]})[0][0], 1, 1e-6, "nearest eligible speaker in the cap");
+
+    // Exclude the centre after it has accumulated gain. The centre's
+    // power splits between the front pair and its old gain vanishes.
+    session->reset(7);
+    const ObjectState centre{{0, 1, 0}};
+    const auto step = [&](int at, SpeakerLayout excluded, double pair, double middle) {
+        auto data = point(at, 1, PhysicalRamp{at, at, centre, centre});
+        if (!excluded.empty()) data.elements[0].point_controls = PointControls{0, false, std::move(excluded), {}};
+        const auto input = SceneFrame::create(data, {{singer, .5}});
+        check(bool(input), "controlled point frame");
+        const auto out = session->process(*input.frame);
+        check(bool(out.audio), "controlled point render");
+        for (unsigned c = 0; c < layout.size(); ++c)
+            close(out.audio->planes[c][0], c < 2 ? pair : c == 2 ? middle : 0, 1e-6, "exclusion and gain history");
+    };
+    step(0, {}, 0, .5);
+    step(1, {layout[2]}, std::sqrt(.125), 0);
+    step(2, {layout[0], layout[1], layout[2], layout[4], layout[5]}, 0, 0);
+    step(3, {}, 0, .5);
+}
+
+void point_spread_segments() {
+    auto session = renderer(seven_one_four_target());
+    const auto adm = [&](double azimuth, double width, double height) {
+        session->reset(7);
+        const AdmPolarState state{azimuth, 20, 1, .625, {width, height, 0}};
+        return render(*session, point(0, 1, AdmPolarRamp{0, 0, state, state})).planes;
+    };
+    const auto plain = adm(176, 0, 0), extent = adm(176, 27, 21);
+    // A 27-degree arc at elevation 20 has three 9-degree cells. The
+    // last centre crosses the rear seam. Each cell uses a circular cap.
+    const auto a = adm(167, 21, 21), b = adm(176, 21, 21), c = adm(-175, 21, 21);
+    const ObjectState state{*to_cartesian({176, 20, 3}), .625};
+    auto data = point(-2, 6, PhysicalRamp{-2, -2, state, state});
+    data.planes[0].samples = {-1, .5f, -1, .25f, -.5f, 1};
+    for (bool arc : {false, true}) {
+        session->reset(7);
+        data.elements[0].point_controls = PointControls{0, arc, {}, {{1, 3, 27, 21}, {4, 5, 27, 21}}};
+        const auto out = render(*session, data);
+        for (std::size_t ch = 0; ch < out.planes.size(); ++ch) {
+            const double cap = std::hypot(a[ch][0], b[ch][0], c[ch][0]) / std::sqrt(3.);
+            for (unsigned n = 0; n < 6; ++n) {
+                const bool active = n == 1 || n == 2 || n == 4;
+                const double gain = !active ? plain[ch][0] : arc ? cap : extent[ch][0];
+                close(out.planes[ch][n], gain * data.planes[0].samples[n], 2e-6, "segmented physical spread");
+            }
+        }
+    }
+}
+
 void physical_layout_mixes() {
     constexpr std::int64_t at = (INT64_C(1) << 53) + 13;
     const auto layout = make_layout(LayoutPreset::surround_5_1);
@@ -2454,6 +2522,8 @@ int main() {
         layout_mixes();
         smoothed_layout_mixes();
         layout_mix_history();
+        point_snap_and_exclusion();
+        point_spread_segments();
         physical_layout_mixes();
         physical_mix_transitions();
         physical_mix_admission();

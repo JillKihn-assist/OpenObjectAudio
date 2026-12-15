@@ -426,6 +426,33 @@ void print_uhd_speakers(const SpeakerLayout& speakers) {
     std::cout << ']';
 }
 
+void print_speaker_positions(std::ostream& out, const SpeakerLayout& speakers) {
+    out << '[';
+    for (std::size_t i = 0; i < speakers.size(); ++i) {
+        if (i) out << ',';
+        if (const auto pos = speakers[i].position)
+            out << R"({"azimuth":)" << pos->azimuth << R"(,"elevation":)" << pos->elevation << '}';
+        else out << "null";
+    }
+    out << ']';
+}
+
+void print_uhd_point_controls(const PointControls& controls) {
+    std::cout << R"(,"point_controls":{"snap_angle":)" << controls.snap_angle
+              << R"(,"arc_cap":)" << controls.arc_cap << R"(,"excluded":)";
+    print_uhd_speakers(controls.excluded);
+    std::cout << R"(,"excluded_positions":)";
+    print_speaker_positions(std::cout, controls.excluded);
+    std::cout << R"(,"spreads":[)";
+    for (std::size_t i = 0; i < controls.spreads.size(); ++i) {
+        const auto& spread = controls.spreads[i];
+        if (i) std::cout << ',';
+        std::cout << R"({"begin":)" << spread.begin << R"(,"end":)" << spread.end
+                  << R"(,"first":)" << spread.first << R"(,"second":)" << spread.second << '}';
+    }
+    std::cout << "]}";
+}
+
 void print_uhd_mixes(const SceneFrame& scene, const SceneElement& element) {
     if (scene.gain_history_resets().contains(element.id))
         std::cout << R"(,"reset_gain_history":true)";
@@ -586,6 +613,7 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<uns
                       << R"(,"object_id":)" << source.object_id << R"(,"source_index":)" << source.source_index;
             if (multiple) std::cout << R"(,"presentation_index":)" << source.presentation_index;
             print_uhd_mixes(*scene.frame, element);
+            if (element.point_controls) print_uhd_point_controls(*element.point_controls);
             std::cout << R"(,"points":[)";
             std::size_t tick{};
             const auto point = [&](const ObjectMotion& motion) {
@@ -778,6 +806,10 @@ const char* role_name(SpeakerRole role) {
     case lfe2: return "LFE2";
     case top_rear_left: return "TBL";
     case top_rear_right: return "TBR";
+    case top_rear_centre: return "TBC";
+    case bottom_front_centre: return "BFC";
+    case bottom_front_left: return "BFL";
+    case bottom_front_right: return "BFR";
     default: throw std::runtime_error("unknown output speaker");
     }
 }
@@ -813,16 +845,11 @@ void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, con
     summary << R"(,"declared_speakers":[)";
     for (std::size_t i = 0; i < layout.size(); ++i)
         summary << (i ? ",\"" : "\"") << role_name(layout[i].role) << '"';
-    summary << R"(],"declared_positions":[)";
-    for (std::size_t i = 0; i < layout.size(); ++i) {
-        if (i) summary << ',';
-        if (const auto pos = layout[i].position)
-            summary << R"({"azimuth":)" << pos->azimuth << R"(,"elevation":)" << pos->elevation << '}';
-        else summary << "null";
-    }
+    summary << R"(],"declared_positions":)";
+    print_speaker_positions(summary, layout);
     const bool supplied = !order.source_for_output.empty();
     const bool complete = std::ranges::all_of(order.coded_roles, [](auto r) { return r.has_value(); });
-    summary << R"(],"binding":")" << (supplied ? "external" : complete ? "unique" : "partial")
+    summary << R"(,"binding":")" << (supplied ? "external" : complete ? "unique" : "partial")
             << R"(","coded_speakers":[)";
     for (std::size_t i = 0; i < order.coded_roles.size(); ++i) {
         if (i) summary << ',';

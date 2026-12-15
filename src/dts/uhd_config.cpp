@@ -69,8 +69,12 @@ std::uint32_t speaker_bit(const Speaker& speaker) noexcept {
     case top_centre:            return 0x00080000;
     case top_middle_left:       return 0x00100000;
     case top_middle_right:      return 0x00200000;
+    case top_rear_centre:       return 0x00400000;
     case top_rear_left:         return upper(0x00800000, 0x40000000);
     case top_rear_right:        return upper(0x01000000, 0x80000000);
+    case bottom_front_centre:   return 0x02000000;
+    case bottom_front_left:     return 0x04000000;
+    case bottom_front_right:    return 0x08000000;
     default:                    return 0;
     }
 }

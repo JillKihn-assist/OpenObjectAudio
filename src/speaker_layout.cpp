@@ -16,7 +16,7 @@ bool same_identity(const Speaker& a, const Speaker& b) noexcept {
 }
 
 bool valid_role(SpeakerRole role) noexcept {
-    return role >= SpeakerRole::front_left && role <= SpeakerRole::lfe2;
+    return role >= SpeakerRole::front_left && role <= SpeakerRole::bottom_front_right;
 }
 
 bool is_lfe(SpeakerRole role) noexcept {

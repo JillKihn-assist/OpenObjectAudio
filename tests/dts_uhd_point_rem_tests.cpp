@@ -188,7 +188,7 @@ void continuity(bool multi, bool start_with_matrix) {
 void malformed() {
     auto enhanced = point_rem_data::definition(true);
     enhanced.put(2, 3); // REM and enhanced renderer.
-    CHECK(DtsUhdObjects{}.parse(enhanced.data, true, 512).error == "unsupported_dts_uhd_renderer_config");
+    CHECK(DtsUhdObjects{}.parse(enhanced.data, true, 512).error == "short_dts_uhd_object_metadata");
 
     auto pair = point_rem_data::definition(false);
     pair.put(2, 2); pair.put(1, 0); // Basic renderer, unity gain.

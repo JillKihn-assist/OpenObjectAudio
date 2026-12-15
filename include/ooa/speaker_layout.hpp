@@ -45,7 +45,8 @@ enum class SpeakerRole {
     surround_direct_left, surround_direct_right,
     wide_left, wide_right, top_front_centre,
     top_surround_left, top_surround_right, // E-AC-3 Lvs/Rvs.
-    lfe2
+    lfe2,
+    top_rear_centre, bottom_front_centre, bottom_front_left, bottom_front_right
 };
 
 struct Speaker {

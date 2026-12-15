@@ -312,7 +312,7 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
             element["surround_side_pair"] = e.at("surround_side_pair");
         }
         for (const auto *key : {"gain_smoothing", "reset_gain_history", "hoa_normalization", "hoa_components",
-                                "layout_mixes"})
+                                "layout_mixes", "point_controls"})
             if (auto *field = e.if_contains(key)) element[key] = std::move(*field);
         elements.push_back(std::move(element));
     }

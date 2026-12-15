@@ -561,13 +561,16 @@ static void index_widths(const char* dir, uint8_t* data) {
 #endif
 
 #if OOA_ABI_MINOR >= 30
-enum rem_kind { no_rem, stereo_rem, smooth_rem, point_rem, multipoint_rem, multipoint_smooth };
+enum mix_kind {
+    no_rem, stereo_rem, smooth_rem, point_rem, multipoint_rem, multipoint_smooth,
+    enhanced_snap, enhanced_multi, enhanced_width, enhanced_arc, enhanced_rem
+};
 struct mix_case {
     const char* name;
     unsigned inputs, selected, active, representation;
     const unsigned* roles; /* A bed's speaker order, or NULL for HOA. */
     unsigned channel_mask;
-    enum rem_kind rem;
+    enum mix_kind kind;
 };
 
 static double mix_input(unsigned inputs, unsigned channel, unsigned sample) {
@@ -607,7 +610,7 @@ static void stereo_exception(ooa_array mixes, unsigned au, const struct mix_case
         CHECK(((const ooa_speaker*)bus)->role == OOA_FRONT_LEFT);
         CHECK(((const ooa_speaker*)(bus + m->speakers.stride))->role == OOA_FRONT_RIGHT);
         const unsigned step = 2 * au + i, swap = step >= 1 && step <= 3;
-        if (test->rem == smooth_rem && step == 3) {
+        if (test->kind == smooth_rem && step == 3) {
             const ooa_mix_term* t = m->terms.data;
             CHECK(m->terms.count == 1 && t && t->signal_id == first_signal);
             CHECK(t->output == 0 && t->gain == mix_level(step));
@@ -631,7 +634,7 @@ static void stereo_exception(ooa_array mixes, unsigned au, const struct mix_case
 #if OOA_ABI_MINOR >= 33
 /* Type 6 has one row per signal. Type 7 keeps all five point identities
    even while slot zero is inactive. Only slot zero carries the shared row. */
-static void point_mixes(const ooa_frame* frame, const ooa_frame_info* f, unsigned au, enum rem_kind rem) {
+static void point_mixes(const ooa_frame* frame, const ooa_frame_info* f, unsigned au, enum mix_kind rem) {
     enum { first = 1 + 256 * 7 };
     const int multi = rem != point_rem;
     const int smooth = multi ? rem == multipoint_smooth : au < 2;
@@ -698,13 +701,73 @@ static void point_mixes(const ooa_frame* frame, const ooa_frame_info* f, unsigne
 }
 #endif
 
+#if OOA_ABI_MINOR >= 34
+/* The first and last ticks have zero spread. AU 1 inherits its first
+   angles from the previous AU and changes them at the second tick. */
+static void enhanced_points(const ooa_frame* frame, const ooa_frame_info* f, unsigned au, enum mix_kind kind) {
+    const int spread = kind == enhanced_width || kind == enhanced_arc;
+    const unsigned count = kind == enhanced_multi ? 3 : 1;
+    CHECK(f->element_count == count && f->update_count == 2 * count);
+    unsigned seen = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        ooa_element_view e = {.struct_size = offsetof(ooa_element_view, point_controls)};
+        CHECK(api.frame_element(frame, i, &e) == OOA_ABI_MISMATCH);
+        e.struct_size = sizeof(e);
+        CHECK(api.frame_element(frame, i, &e) == OOA_OK && e.kind == OOA_OBJECT);
+        CHECK(e.signal_count == 1 && e.signal_ids && e.signal_ids[0] == first_signal);
+        const uint64_t slot = e.element_id - (1 + 256 * 7);
+        CHECK(slot < count);
+        seen |= 1u << slot;
+        const ooa_point_controls* p = e.point_controls;
+        CHECK(p && p->struct_size >= sizeof(*p) && p->arc_cap == (kind == enhanced_arc));
+        CHECK(e.layout_mixes.count == (kind == enhanced_rem ? 2u : 0u));
+        if (spread) {
+            const unsigned angles[][2] = {{0, 0}, {18, 24}, {18, 24}, {90, 60}, {360, 180}, {0, 0}};
+            CHECK(p->snap_angle == 0 && !p->excluded.count);
+            CHECK(p->spreads.data && p->spreads.count == (au == 1 ? 2u : 1u));
+            for (unsigned j = 0; j < p->spreads.count; ++j) {
+                const unsigned period = j + (au == 0), step = 2 * au + period;
+                const uint8_t* base = p->spreads.data;
+                const ooa_point_spread* s = (const ooa_point_spread*)(base + j * p->spreads.stride);
+                CHECK(s->struct_size >= sizeof(*s) && s->begin == period * tick && s->end == (period + 1) * tick);
+                CHECK(s->first == angles[step][0] && s->second == angles[step][1]);
+            }
+        } else {
+            CHECK(p->snap_angle == 72 && !p->spreads.count);
+            CHECK(p->excluded.count == 1 && p->excluded.data);
+            CHECK(((const ooa_speaker*)p->excluded.data)->role == OOA_CENTRE);
+        }
+        /* The view retains the authored centre send alongside its exclusion. */
+        for (unsigned j = 0; j < e.layout_mixes.count; ++j) {
+            const uint8_t* base = e.layout_mixes.data;
+            const ooa_layout_mix* m = (const ooa_layout_mix*)(base + j * e.layout_mixes.stride);
+            CHECK(m->begin == j * tick && m->end == (j + 1) * tick);
+            CHECK(m->terms.count == 2 && m->terms.data && m->speakers.count == 5 && m->speakers.data);
+            unsigned targets = 0;
+            for (unsigned t = 0; t < m->terms.count; ++t) {
+                const uint8_t* terms = m->terms.data;
+                const ooa_mix_term* term = (const ooa_mix_term*)(terms + t * m->terms.stride);
+                CHECK(term->signal_id == first_signal && term->output < m->speakers.count);
+                const uint8_t* speakers = m->speakers.data;
+                const unsigned role = ((const ooa_speaker*)(speakers + term->output * m->speakers.stride))->role;
+                CHECK(role == OOA_CENTRE || role == OOA_FRONT_LEFT);
+                targets |= 1u << role;
+                CHECK(term->gain == (role == OOA_CENTRE ? 23170 : -23170) / 32768.0);
+            }
+            CHECK(targets == ((1u << OOA_CENTRE) | (1u << OOA_FRONT_LEFT)));
+        }
+    }
+    CHECK(seen == (1u << count) - 1);
+}
+#endif
+
 static void mix_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch, const struct mix_case* test) {
     enum { first_derived = 65537 + 256 * 7, samples = 2 * tick };
     const unsigned inputs = test->inputs, active = test->active;
     const int points_only = test->representation == 6;
     const unsigned components = points_only || !(active & (1u << 7)) ? 0 : test->roles ? inputs : inputs == 9 ? 9 : 4;
     const unsigned point = (active >> 11) & 1u;
-    const unsigned available = test->roles || test->rem ? active : (1u << 7) | (1u << 11);
+    const unsigned available = test->roles || test->kind ? active : (1u << 7) | (1u << 11);
     ooa_dts_info dts = {.struct_size = sizeof(dts)};
     CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.profile == OOA_DTS_UHD_XLL);
     CHECK(dts.uhd_waveform_count == inputs && dts.available_ids[0] == available);
@@ -742,9 +805,15 @@ static void mix_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch
             CHECK(s.samples[j] == (float)expected);
         }
     }
+#if OOA_ABI_MINOR >= 34
+    if (test->kind >= enhanced_snap) {
+        enhanced_points(frame, &f, au, test->kind);
+        return;
+    }
+#endif
 #if OOA_ABI_MINOR >= 33
     if (points_only) {
-        point_mixes(frame, &f, au, test->rem);
+        point_mixes(frame, &f, au, test->kind);
         return;
     }
 #endif
@@ -762,9 +831,9 @@ static void mix_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch
         seen |= 1u << 7;
         for (unsigned ch = 0; ch < components; ++ch) CHECK(e.signal_ids[ch] == first_derived + ch);
 #if OOA_ABI_MINOR >= 31
-        if (test->rem) {
+        if (test->kind != no_rem) {
             /* AU 1 inherits lambda 31 and AU 2 explicitly switches it off. */
-            CHECK(e.gain_smoothing == (test->rem == smooth_rem && au < 2 ? 0.9999 : 0.0));
+            CHECK(e.gain_smoothing == (test->kind == smooth_rem && au < 2 ? 0.9999 : 0.0));
             CHECK(!e.reset_gain_history);
             stereo_exception(e.layout_mixes, au, test);
             e.struct_size = offsetof(ooa_element_view, layout_mixes);
@@ -878,11 +947,19 @@ static void general_mixes(const char* dir, uint8_t* data) {
         {"multipoint-rem.dtsuhd", 1, 0, field, 6, NULL, 0, multipoint_rem},
         {"multipoint-rem-smooth.dtsuhd", 1, 0, field, 6, NULL, 0, multipoint_smooth},
 #endif
+#if OOA_ABI_MINOR >= 34
+        {"enhanced-snap.dtsuhd", 1, 0, field, 6, NULL, 0, enhanced_snap},
+        {"enhanced-multi.dtsuhd", 1, 0, field, 6, NULL, 0, enhanced_multi},
+        {"enhanced-width.dtsuhd", 1, 0, field, 6, NULL, 0, enhanced_width},
+        {"enhanced-arc.dtsuhd", 1, 0, field, 6, NULL, 0, enhanced_arc},
+        {"enhanced-rem.dtsuhd", 1, 0, field, 6, NULL, 0, enhanced_rem},
+#endif
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-        if (api.abi_minor < 31 && (cases[i].roles || cases[i].rem)) continue;
-        if (api.abi_minor < 32 && cases[i].rem == smooth_rem) continue;
+        if (api.abi_minor < 31 && (cases[i].roles || cases[i].kind)) continue;
+        if (api.abi_minor < 32 && cases[i].kind == smooth_rem) continue;
         if (api.abi_minor < 33 && cases[i].representation == 6) continue;
+        if (api.abi_minor < 34 && cases[i].kind >= enhanced_snap) continue;
         const uint32_t size = load(dir, cases[i].name, data);
         cfg.object_count = cases[i].selected;
         cfg.required_flags = cfg.object_count ? OOA_DTS_SELECT_OBJECTS : 0;

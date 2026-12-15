@@ -120,6 +120,28 @@ class AceMovies(unittest.TestCase):
             reference.byteswap()
         self.assertTrue(self.audio.read_bytes() == reference.tobytes())
 
+    def test_rear_height_and_lower_front(self):
+        # Table 7-28 groups a pair. Table B-5 addresses the two speakers separately.
+        for group, mask, names, coords in (
+            (0x4000, 0x00400000, ['TBC'], [(180, 45)]),
+            (0x10000, 0x02000000, ['BFC'], [(0, -30)]),
+            (0x20000, 0x0c000000, ['BFL', 'BFR'], [(45, -30), (-45, -30)]),
+        ):
+            stereo = len(names) == 2
+            payload = ace.spectral(stereo, False)
+            unit = ace.frame(payload, stereo, mask=group)
+            with self.subTest(speakers=names):
+                info, raw = ace.decode(tool, unit, source_order=','.join(names))
+                self.assertEqual(info['speakers'], names)
+                self.assertEqual(info['declared_positions'],
+                                 [dict(azimuth=a, elevation=e) for a, e in coords])
+                self.assertEqual(raw, ace.decode(tool, ace.frame(payload, stereo))[1])
+                source = track((unit,) * 2, mask)
+                movie, positions = mp4(source, fragmented=True, sync=False)
+                self.movie.write_bytes(movie)
+                self.check_track(source, 0, positions[0], 1)
+                self.reject(mp4(track((unit,), 6 if stereo else 1))[0])
+
     def test_same_size_masks_and_late_switch(self):
         # The two pairs share speaker role names, with 45 vs 60 degrees of elevation.
         first, second = [ace.frame(ace.spectral(True, False), True, mask=m)

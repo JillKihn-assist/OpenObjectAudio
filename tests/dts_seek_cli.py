@@ -27,6 +27,7 @@ class DtsSeekTests(unittest.TestCase):
         cls.bed = caps["dts_uhd_bed_mask_order"]
         cls.rem_smoothing = caps["dts_uhd_rem_smoothing"]
         cls.point_rem = caps["dts_uhd_point_rem"]
+        cls.point_controls = caps["dts_uhd_point_controls"]
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -289,6 +290,18 @@ class DtsSeekTests(unittest.TestCase):
                     requests, _ = self.compare(self.movie, cuts, "--stream", "1", target=target, seek=settings)
                     self.assertEqual(requests[0]["checkpoint_frame"], 2048)
                     self.assertEqual(wav_payload(self.wav), expected)
+
+    def test_uhd_point_controls_across_sync_and_edits(self):
+        if not self.point_controls:
+            self.skipTest("requires UHD point controls")
+        # At the next sync the same waveform changes from a spreading
+        # point to three snapping points. Cut through both kinds of update.
+        raw = self.work / "spatial.dtsuhd"
+        raw.write_bytes((self.work / "enhanced-arc.dtsuhd").read_bytes()
+                        + (self.work / "enhanced-multi.dtsuhd").read_bytes())
+        edited = track(raw, waveforms=1, edits=((384, 1536), (2048, 1536), (4096, 1024)))
+        cuts = [(3072, 512), (127, 2), (1535, 2), (2559, 2), (3583, 2), (0, 4096), (3072, 512)]
+        self.compare_edited_to_raw(raw, edited, cuts, 4096, object_ids=(7,), fragment_size=3)
 
     def test_ambix_gain_and_shared_waveform_across_edits(self):
         if not self.hoa:

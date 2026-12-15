@@ -105,13 +105,22 @@ class LayoutMixStruct(C.Structure):
                 ("speakers", Array), ("terms", Array)]
 
 
+class PointSpreadStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("begin", U32), ("end", U32), ("first", F64), ("second", F64)]
+
+
+class PointControlsStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("arc_cap", U32), ("snap_angle", F64), ("excluded", Array), ("spreads", Array)]
+
+
 class ElementView(C.Structure):
     _fields_ = OUT_HEADER + [
         ("element_id", U64), ("kind", U32), ("surround_side_pair", U32), ("signal_ids", C.POINTER(U64)),
         ("signal_count", U32), ("speakers", Array), ("bed_instance", U32), ("bed_role", U32), ("isf_format", U32),
         ("isf_ring", U32), ("isf_number", U32), ("dynamic_ordinal", U32), ("lfe_bypass", U32), ("joc_row", U32),
         ("iamf_gains", Array), ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32),
-        ("gain_smoothing", F64), ("reset_gain_history", U32), ("layout_mixes", Array)]
+        ("gain_smoothing", F64), ("reset_gain_history", U32), ("layout_mixes", Array),
+        ("point_controls", C.POINTER(PointControlsStruct))]
 
 
 class UpdateView(C.Structure):
@@ -275,6 +284,24 @@ class LayoutMix:
 
 
 @dataclass(frozen=True)
+class PointSpread:
+    """A pair of angles in degrees over frame-relative samples [begin, end)."""
+    begin: int
+    end: int
+    first: float
+    second: float
+
+
+@dataclass(frozen=True)
+class PointControls:
+    """Physical point controls. Spread angles are width and height, or latitude arc and cap opening."""
+    arc_cap: bool = False
+    snap_angle: float = 0.0  # Full opening in degrees. The snap radius is half this angle.
+    excluded: Tuple[Speaker, ...] = ()
+    spreads: Tuple[PointSpread, ...] = ()
+
+
+@dataclass(frozen=True)
 class Element:
     id: int
     kind: str  # One of ELEMENT_KINDS.
@@ -291,6 +318,7 @@ class Element:
     gain_smoothing: float = 0.0  # Previous-sample weight for physical panning gains or layout mix coefficients.
     reset_gain_history: bool = False  # Start this element's smoothed gains at zero for this frame.
     layout_mixes: Tuple[LayoutMix, ...] = ()
+    point_controls: Optional[PointControls] = None
 
 
 @dataclass(frozen=True)
@@ -536,6 +564,16 @@ def _layout_mixes(values: Array) -> Tuple[LayoutMix, ...]:
     return tuple(mixes)
 
 
+def _point_controls(element: ElementView) -> Optional[PointControls]:
+    if not _has_field(element, "point_controls") or not element.point_controls:
+        return None
+    controls = element.point_controls.contents
+    a = controls.spreads
+    rows = (PointSpreadStruct.from_address(a.data + i * a.stride) for i in range(a.count))
+    return PointControls(bool(controls.arc_cap), controls.snap_angle, _speakers(controls.excluded),
+                         tuple(PointSpread(s.begin, s.end, s.first, s.second) for s in rows))
+
+
 def copy_frame(library, frame) -> SceneFrame:
     """Copies a borrowed native frame; the caller keeps and releases its reference."""
     info = sized(FrameInfoStruct)
@@ -574,7 +612,8 @@ def copy_frame(library, frame) -> SceneFrame:
                                 speakers, direct, bool(e.surround_side_pair), slot, _iamf_gains(e.iamf_gains),
                                 components, normalization, e.gain_smoothing if _has_field(e, "gain_smoothing") else 0.0,
                                 _has_field(e, "reset_gain_history") and bool(e.reset_gain_history),
-                                _layout_mixes(e.layout_mixes) if _has_field(e, "layout_mixes") else ()))
+                                _layout_mixes(e.layout_mixes) if _has_field(e, "layout_mixes") else (),
+                                _point_controls(e)))
     updates = []
     for i in range(info.update_count):
         u = sized(UpdateView)

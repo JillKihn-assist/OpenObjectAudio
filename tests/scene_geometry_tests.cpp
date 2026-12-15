@@ -146,7 +146,8 @@ void extended_source_roles() {
     using enum SpeakerRole;
     const std::array directional{back_centre, front_left_of_centre, front_right_of_centre,
                                  surround_direct_left, surround_direct_right, wide_left, wide_right,
-                                 top_front_centre, top_surround_left, top_surround_right,
+                                 top_front_centre, top_surround_left, top_surround_right, top_rear_centre,
+                                 bottom_front_centre, bottom_front_left, bottom_front_right,
                                  top_side_left, top_side_right, top_rear_left, top_rear_right};
     SpeakerLayout channels{{lfe, {}, 0}, {lfe2, {}, 0}};
     require(static_cast<bool>(validate_layout(channels)), "LFE and LFE2 accept independent outputs");
@@ -170,7 +171,7 @@ void extended_source_roles() {
         require(reordered.source_for_target[i] == channels.size() - i - 1,
                 "each source reaches its distinct destination, including two LFE outputs");
     }
-    for (int unknown : {-1, static_cast<int>(lfe2) + 1}) {
+    for (int unknown : {-1, static_cast<int>(bottom_front_right) + 1}) {
         SpeakerLayout invalid{{static_cast<SpeakerRole>(unknown), {}, 0}};
         require(validate_layout(invalid, LayoutPurpose::source_description).error ==
                 LayoutError::invalid_identity, "source rejects out-of-range role");

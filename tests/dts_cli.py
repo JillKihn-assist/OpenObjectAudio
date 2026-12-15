@@ -1180,6 +1180,82 @@ class DtsCliTests(unittest.TestCase):
                         error = max(abs(p[i] - v) for p, v in zip(pcm, expected))
                         self.assertLess(error, 1e-7, f"sample {i}")
 
+    def test_uhd_snap_excludes_centre_from_panning_and_matrix(self):
+        supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 34
+        self.assertIs(self.caps["dts_uhd_point_controls"], supported)
+        if not supported:
+            self.assertFalse(self.invoke("inspect", self.work / "enhanced-snap.dtsuhd", code=1).stdout)
+            return
+        # The nearest eligible speaker switches from FL to FR at sample 1536.
+        snap = [(1, 0)] * 3 + [(0, 1)] * 3
+        multi = [(1, 1, 0, 0, int(t == 3), int(t != 3)) for t in range(6)]
+        for name, routing in (("snap", snap), ("multi", multi), ("rem", [(-GAIN, 0)] * 6)):
+            path = self.work / f"enhanced-{name}.dtsuhd"
+            frames = [r for r in rows(self.invoke("inspect", path).stdout) if r["type"] == "frame"]
+            self.assertEqual([f["start_sample"] for f in frames], [0, 1024, 2048])
+            for frame in frames:
+                self.assertEqual(len(frame["elements"]), 3 if name == "multi" else 1)
+                for point in frame["elements"]:
+                    self.assertEqual(point["signals"], [769])
+                    self.assertEqual(point["point_controls"], dict(
+                        snap_angle=72, arc_cap=False, spreads=[],
+                        excluded=[dict(role=2, name="centre", custom_id=0, polar=[0, 0, 1])]))
+                if name == "rem":
+                    # Keep both sends in the scene. The C send must be silent
+                    # on rendering, while stereo falls back to snapping.
+                    for mix in frame["elements"][0]["layout_mixes"]:
+                        self.assertEqual({t["output"]: t["gain"] for t in mix["terms"]}, {0: GAIN, 1: -GAIN})
+            if not self.features["scene_render"]:
+                continue
+            with self.subTest(stream=name):
+                _, _, planes = self.render(path, "5.1")
+                self.assertEqual([len(p) for p in planes], [3072] * 6)
+                stereo = self.render(path, "2.0")[2] if name == "rem" else ()
+                for i in range(3072):
+                    sample, = xll_inputs(1, i)
+                    for channel, gain in enumerate(routing[i // 512]):
+                        self.assertAlmostEqual(planes[channel][i], gain * sample, delta=1e-7)
+                    for channel, plane in enumerate(stereo):
+                        self.assertAlmostEqual(plane[i], snap[i // 512][channel] * sample, delta=1e-7)
+                for plane in planes[len(routing[0]):]:
+                    self.assertLess(max(map(abs, plane)), 1e-7)
+
+    def test_uhd_point_spread_intervals_and_output_energy(self):
+        if not self.caps["dts_uhd_point_controls"]:
+            self.skipTest("requires UHD point controls")
+        pairs = [(0, 0), (18, 24), (18, 24), (90, 60), (360, 180), (0, 0)]
+        for name in ("width", "arc"):
+            path = self.work / f"enhanced-{name}.dtsuhd"
+            frames = [r for r in rows(self.invoke("inspect", path).stdout) if r["type"] == "frame"]
+            self.assertEqual(len(frames), 3)
+            for au, frame in enumerate(frames):
+                point, = frame["elements"]
+                steps = pairs[2 * au:2 * au + 2]
+                spreads = [dict(begin=t * 512, end=(t + 1) * 512, first=a, second=b)
+                           for t, (a, b) in enumerate(steps) if a or b]
+                self.assertEqual(point["point_controls"], dict(
+                    snap_angle=0, arc_cap=name == "arc", excluded=[], spreads=spreads))
+            if not self.features["scene_render"]:
+                continue
+            _, _, planes = self.render(path, "5.1.2")
+            self.assertEqual([len(p) for p in planes], [3072] * 8)
+            for i in range(3072):
+                sample, = xll_inputs(1, i)
+                gains = [p[i] / sample for p in planes]
+                self.assertAlmostEqual(sum(g * g for g in gains), 1, delta=1e-5)
+                self.assertEqual(gains[3], 0)
+                if pairs[i // 512] == (0, 0):
+                    self.assertAlmostEqual(gains[2], 1, delta=1e-6)
+                else:
+                    for left in (0, 4, 6):
+                        self.assertAlmostEqual(gains[left], gains[left + 1], delta=1e-5)
+                    # The 90° arc distributes power over off-centre caps,
+                    # whereas the 90° × 60° extent still favours the centre.
+                    if i // 512 == 3:
+                        self.assertEqual(gains[0] > gains[2], name == "arc")
+                    if i // 512 == 4:
+                        self.assertGreater(min(gains[:3] + gains[4:]), 0.01)
+
     def test_hoa_signal_identities_and_speaker_mix(self):
         supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 30
         self.assertIs(self.caps["dts_uhd_hoa"], supported)

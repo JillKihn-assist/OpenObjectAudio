@@ -68,7 +68,11 @@ value speaker(const ooa_speaker &s) {
                                             "top_front_centre",
                                             "top_surround_left",
                                             "top_surround_right",
-                                            "lfe2"};
+                                            "lfe2",
+                                            "top_rear_centre",
+                                            "bottom_front_centre",
+                                            "bottom_front_left",
+                                            "bottom_front_right"};
     return object{
         {"role", s.role},
         {"name", s.role < std::size(names) ? names[s.role] : "unknown"},
@@ -198,6 +202,16 @@ array layout_mixes(ooa_array list) {
     }
     return mixes;
 }
+object point_controls(const ooa_point_controls &controls) {
+    array spreads;
+    for (uint32_t i = 0; i < controls.spreads.count; ++i) {
+        const auto &s = array_entry<ooa_point_spread>(controls.spreads, i);
+        spreads.emplace_back(object{{"begin", s.begin}, {"end", s.end},
+                                    {"first", number(s.first)}, {"second", number(s.second)}});
+    }
+    return {{"snap_angle", number(controls.snap_angle)}, {"arc_cap", bool(controls.arc_cap)},
+            {"excluded", speaker_list(controls.excluded)}, {"spreads", std::move(spreads)}};
+}
 value property(ooa_value v) {
     return object{{"origin", v.origin}, {"value", v.present ? number(v.value) : value(nullptr)}};
 }
@@ -312,6 +326,8 @@ object frame_metadata(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_f
             elements.back().as_object()["reset_gain_history"] = true;
         if (e.written_size >= offsetof(ooa_element_view, layout_mixes) + sizeof(e.layout_mixes) && e.layout_mixes.count)
             elements.back().as_object()["layout_mixes"] = layout_mixes(e.layout_mixes);
+        if (e.written_size >= offsetof(ooa_element_view, point_controls) + sizeof(e.point_controls) && e.point_controls)
+            elements.back().as_object()["point_controls"] = point_controls(*e.point_controls);
     }
     for (uint32_t i = 0; i < f.update_count; ++i) {
         auto u = sized<ooa_update_view>();

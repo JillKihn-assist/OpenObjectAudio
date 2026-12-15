@@ -384,6 +384,15 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         if (!source.active) continue;
         if (!source.smoothing_code) return {"unsupported_dts_uhd_object_smoothing"};
 
+        std::optional<PointControls> controls;
+        if (source.controls) {
+            const auto& config = *source.controls;
+            if (config.screen_linked) return {"unsupported_dts_uhd_screen_link"};
+            auto& spatial = controls.emplace();
+            spatial.snap_angle = config.snap_angle;
+            spatial.arc_cap = config.arc_cap;
+            spatial.excluded = dts::uhd_exclusions(config.excluded_mask);
+        }
         MonoObject object;
         object.signal = waveform->signal;
         for (const auto& point : source.points) {
@@ -391,6 +400,11 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
             // The target changes at the tick. Smoothing applies after
             // panning, independently on each speaker of the chosen layout.
             if (point.radius != 1.0) return {"unsupported_dts_uhd_object_radius"};
+            if (controls && point.radius_aux != point.radius) return {"unsupported_dts_uhd_radial_spread"};
+            if (controls && (point.spread_one || point.spread_two)) {
+                const auto begin = point.tick_offset * samples_per_tick;
+                controls->spreads.push_back({begin, begin + period, double(point.spread_one), double(point.spread_two)});
+            }
             const auto position = to_cartesian({-point.azimuth_degrees, point.elevation_degrees, point.radius});
             // All positions of a mono object share the same EMA coefficient.
             // A missing point contributes zero target gain while its previous
@@ -405,6 +419,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         bind_history(element, {source.presentation_index, source.audio_chunk_index, source.waveform_index, 1, 0},
                      *source.smoothing_code, source.registration_offset != 0);
         auto& point = data.elements.emplace_back(SceneElement{element, std::move(object)});
+        point.point_controls = std::move(controls);
         if (source.rem) bind_point_mixes(point, source, waveform->signal, period);
     }
     std::vector<SignalPlane> derived;

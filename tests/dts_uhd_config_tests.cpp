@@ -141,7 +141,13 @@ void general_mix_beds() {
     CHECK(uhd_channel_mask(uhd_layout(0x3790)) == 0x003f5840);
     CHECK(uhd_channel_mask(uhd_layout(uhd_presets[9])) == 0x0180a7a7);
     CHECK(uhd_channel_mask(ooa::SpeakerLayout{{centre, {}}, {top_side_left, {}}}) == 0);
-    for (const auto mask : {0u, 0x100000u, 0x40020u, 0x88000u, 0x4000u, 0x10000u, 0x20000u}) {
+    CHECK(uhd_channel_mask(uhd_layout(0x4000)) == 0x00400000);
+    CHECK(uhd_channel_mask(uhd_layout(0x10000)) == 0x02000000);
+    CHECK(uhd_channel_mask(uhd_layout(0x20000)) == 0x0c000000);
+    CHECK(uhd_layout(uhd_presets[8]).size() == 11);
+    const auto nhk = uhd_layout(uhd_presets[10]);
+    CHECK(nhk.size() == 24 && uhd_channel_mask(nhk) == 0x0ff9ffe7);
+    for (const auto mask : {0u, 0x100000u, 0x40020u, 0x88000u}) {
         try {
             (void)uhd_layout(mask);
             CHECK(false);

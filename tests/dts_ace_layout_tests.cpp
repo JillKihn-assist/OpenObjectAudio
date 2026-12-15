@@ -111,8 +111,8 @@ void invalid() {
     CHECK(failure({1, 0, 0x38}, 1, 0, 0) == "invalid_ace_stream_layout");
     CHECK(failure(metadata(7), 3, 3, 1) == "invalid_ace_stream_layout");
     CHECK(failure(metadata(9), 1, 5, 1) == "invalid_ace_profile2_layout");
-    CHECK(failure(metadata(8), 2, 4, 1) == "unsupported_ace_speaker");
-    CHECK(failure(metadata(10), 4, 9, 2) == "unsupported_ace_speaker");
+    CHECK(failure(metadata(8), 2, 4, 1) == "invalid_ace_profile2_layout");
+    CHECK(failure(metadata(10), 4, 9, 2) == "invalid_ace_profile2_layout");
     CHECK(failure(metadata(14, 0x100b), 1, 1, 2) == "invalid_ace_profile2_layout");
     CHECK(failure(metadata(14, 0), 0, 0, 0) == "invalid_ace_channel_mask");
     CHECK(failure(metadata(15, 0x80000003), 1, 1, 0) == "invalid_ace_channel_mask");
