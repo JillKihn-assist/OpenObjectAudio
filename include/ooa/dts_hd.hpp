@@ -58,6 +58,7 @@ struct DtsHdAsset {
     unsigned component_count{};
     std::array<DtsHdComponent, 6> components{}; // Known components within this ExSS only.
     unsigned xll_stream_id{};
+    unsigned xll_buffer_bytes{}; // Declared peak-rate buffer at the first sync in this component.
     std::uint32_t xll_delay_frames{}; // Initial decoding delay when XLL sync is present.
     DtsXllFrame xll{};
 };

@@ -132,8 +132,7 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     const auto& asset = unit.hd.assets[0];
     const auto& component = asset.components[0];
     const auto& frame = asset.xll;
-    if (!matches_components(unit, static_cast<unsigned>(DtsHdComponentKind::xll)) ||
-        !frame.navi_bytes || component.byte_count != frame.byte_count || asset.xll_delay_frames ||
+    if (!frame.navi_bytes ||
         frame.channel_sets > xll::max_sets || !frame.direct_speaker_mask || !frame.bands || frame.bands > 2)
         return {.error = "expected one complete one- or two-band XLL frame with direct speaker masks",
                 .failure = Failure::unsupported};
@@ -261,23 +260,44 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
 } // namespace
 
 DtsPcmResult XllBedDecoder::decode(xll::Bytes bytes) {
-    const auto unit = inspect_dts_access_unit(bytes, true);
+    return consume(bytes, false);
+}
+
+std::string_view XllBedDecoder::preroll(xll::Bytes bytes) {
+    return consume(bytes, true).error;
+}
+
+DtsPcmResult XllBedDecoder::consume(xll::Bytes bytes, bool preroll) try {
+    auto unit = inspect_dts_access_unit(bytes, true);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
-    return decode(unit, bytes.subspan(unit.exss_offset), {});
+    auto exss = bytes.subspan(unit.exss_offset);
+    if (const auto error = select(unit, exss); !error.empty())
+        return {.error = error, .failure = Failure::unsupported};
+    if (waiting_) {
+        if (preroll) return {};
+        return {.error = "initial XLL delay requires Core playback or preroll", .failure = Failure::unsupported};
+    }
+    return decode_selected(unit, exss, {});
+} catch (std::string_view error) {
+    return {.error = error, .failure = error.starts_with("unsupported_") ? Failure::unsupported : Failure::corrupt};
 }
 
-DtsPcmResult XllBedDecoder::decode(const DtsAccessUnitResult& unit, xll::Bytes exss,
-                                   std::span<const CorePlane> core) {
-    if (!unit.has_hd())
-        return {.error = "expected an XLL extension substream", .failure = Failure::unsupported};
-    auto next = layout_;
-    if (const auto error = configure_hd(unit, next); !error.empty())
-        return {.error = error, .failure = Failure::unsupported};
-    auto result = decode_bed(unit, exss, next, core);
-    if (result) layout_ = next;
-    return result;
+std::string_view XllBedDecoder::select(DtsAccessUnitResult& unit, xll::Bytes& exss) {
+    if (!unit.has_hd()) return "expected an XLL extension substream";
+    if (const auto error = configure_hd(unit, layout_); !error.empty()) return error;
+    auto& asset = unit.hd.assets[0];
+    exss = buffer_.select(asset, exss);
+    if (!matches_components(unit, static_cast<unsigned>(DtsHdComponentKind::xll)))
+        return "unsupported_dts_xll_components";
+    waiting_ = exss.empty();
+    return {};
+}
+
+DtsPcmResult XllBedDecoder::decode_selected(const DtsAccessUnitResult& unit, xll::Bytes exss,
+                                            std::span<const CorePlane> core) {
+    return decode_bed(unit, exss, layout_, core);
 }
 
 } // namespace ooa::dts

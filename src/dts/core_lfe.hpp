@@ -9,6 +9,8 @@ namespace ooa::dts {
 
 class CoreLfe {
 public:
+    // Preserve the lossy history when XLL supplies an independent LFE plane.
+    void advance(std::span<const std::int32_t> input);
     // Dequantized Q23 samples. LFF 1 produces 128 samples per input, LFF 2 produces 64.
     void synthesize(std::span<const std::int32_t> input, unsigned lfe_mode,
                     std::span<std::int32_t> pcm);
@@ -20,6 +22,7 @@ public:
 #endif
 
 private:
+    void push(std::int32_t sample);
     std::array<std::int32_t, 8> history_{};
 #ifdef OOA_HAVE_DTS_VQ
     std::int32_t previous_{};

@@ -10,6 +10,15 @@
 
 namespace ooa::dts {
 
+void CoreLfe::push(std::int32_t sample) {
+    std::copy_backward(history_.begin(), history_.end() - 1, history_.end());
+    history_[0] = sample;
+}
+
+void CoreLfe::advance(std::span<const std::int32_t> input) {
+    for (const auto sample : input) push(sample);
+}
+
 void CoreLfe::synthesize(std::span<const std::int32_t> input, unsigned lfe_mode,
                          std::span<std::int32_t> pcm) {
     // TS 102 114 C.3.7 and D.8. Each phase takes every 64th or 128th
@@ -19,8 +28,7 @@ void CoreLfe::synthesize(std::span<const std::int32_t> input, unsigned lfe_mode,
     const auto taps = filter.size() / factor;
     auto out = pcm.begin();
     for (const auto sample : input) {
-        std::copy_backward(history_.begin(), history_.begin() + taps - 1, history_.begin() + taps);
-        history_[0] = sample;
+        push(sample);
         for (unsigned phase = 0; phase < factor; ++phase) {
             double value = 0;
             for (unsigned i = 0; i < taps; ++i)
@@ -34,8 +42,7 @@ void CoreLfe::synthesize(std::span<const std::int32_t> input, unsigned lfe_mode,
 void CoreLfe::reference(std::span<const std::int32_t> input, std::span<std::int32_t> pcm) {
     auto out = pcm.begin();
     for (const auto sample : input) {
-        std::copy_backward(history_.begin(), history_.end() - 1, history_.end());
-        history_[0] = sample;
+        push(sample);
         for (unsigned phase = 0; phase < 64; ++phase) {
             std::int64_t value{};
             for (unsigned i = 0; i < history_.size(); ++i)

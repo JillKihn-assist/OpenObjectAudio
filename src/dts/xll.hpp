@@ -10,6 +10,10 @@ namespace ooa::dts::xll {
 using Bytes = std::span<const std::uint8_t>;
 inline constexpr unsigned max_sets = 3;
 
+// The contribution starts at SYNCXLL. A partial common header has
+// byte_count zero until its size and CRC are available.
+DtsXllFrame inspect_buffered(Bytes data, DtsHdComponent& component);
+
 struct Fields {
     BitReader bits;
 

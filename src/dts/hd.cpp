@@ -230,7 +230,7 @@ void read_navigation(Fields& fields, unsigned size_bits, Bytes bytes, DtsHdAsset
         if (nav.kind == Kind::xll) {
             component.sync_present = fields.read(1);
             if (component.sync_present) {
-                fields.skip(4);
+                asset.xll_buffer_bytes = fields.read(4) * 16384u;
                 asset.xll_delay_frames = fields.read(fields.read(5) + 1);
                 component.sync_offset = fields.read(size_bits);
             }
@@ -402,6 +402,18 @@ DtsHdResult parse_dts_hd(Bytes bytes) noexcept {
     } catch (const Failure& failure) {
         return {DtsHdStatus::error, 0, failure.reason};
     }
+}
+
+// Reuse the ExSS parser after a split common header, set or NAVI has
+// become contiguous. The saved offsets now start at the XLL sync word.
+DtsXllFrame dts::xll::inspect_buffered(Bytes data, DtsHdComponent& component) try {
+    component = {.kind = DtsHdComponentKind::xll, .byte_count = data.size(), .sync_present = true};
+    DtsXllFrame frame;
+    check_sync(component, data, 0x41a29547, frame);
+    if (frame.version > 1) throw std::string_view("unsupported_dts_xll_version");
+    return frame;
+} catch (const Failure& error) {
+    throw error.reason;
 }
 
 } // namespace ooa

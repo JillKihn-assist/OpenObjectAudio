@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/dts/xll.hpp"
 #include "../src/dts/xll_bed.hpp"
-#include "fixtures/dts_audio.hpp"
+#include "fixtures/dts_xll_buffer.hpp"
 
 #include <stdexcept>
 
@@ -138,6 +138,13 @@ void stereo_192k() {
     const auto out = decoder.decode(au);
     CHECK(out && out.sample_rate == 192000 && out.frames == 2048);
     CHECK(out.channels == 2 && out.speakers.size() == 2 && out.pcm.size() == 4096);
+    namespace pbr = dts_fixture::pbr;
+    dts::XllBedDecoder delayed;
+    const auto lead = pbr::packet({}, pbr::View(frame).first(8),
+                                  {.channels=2, .bits=16, .delay=1, .rate_code=14});
+    const auto rest = pbr::packet({}, pbr::View(frame).subspan(8), {.static_fields=false, .sync=false});
+    CHECK(delayed.preroll(lead).empty());
+    CHECK(delayed.decode(rest).pcm == out.pcm);
     CHECK(out.speakers[0] == SpeakerRole::front_left && out.speakers[1] == SpeakerRole::front_right);
 
     // FFmpeg 9.1 +bitexact, signed 16-bit PCM at the history tail,

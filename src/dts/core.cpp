@@ -99,10 +99,10 @@ DtsPcmResult interleave(unsigned rate, unsigned frames, std::span<const CorePlan
 
 void CoreDecoder::reset() noexcept { *this = CoreDecoder(output_); }
 
-DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes) try {
+DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool preroll) try {
     if (failed_) return {.error = "DTS Core decoder requires reset", .failure = Failure::backend};
     failed_ = true;
-    const auto unit = inspect_dts_access_unit(bytes, true);
+    auto unit = inspect_dts_access_unit(bytes, true);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
@@ -112,7 +112,21 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes) try {
                 .failure = Failure::unsupported};
     const bool bed = output_ == Output::xll || output_ == Output::fixed_heights || output_ == Output::objects;
     const auto& asset = unit.hd.assets[0];
-    const auto exss = bytes.subspan(unit.exss_offset);
+    auto exss = bytes.subspan(unit.exss_offset);
+    if (bed) {
+        if (const auto error = bed_.select(unit, exss); !error.empty())
+            return {.error = error, .failure = Failure::unsupported};
+    }
+    const bool waiting = bed_.waiting();
+    if (waiting) {
+        if (output_ == Output::fixed_heights && !preroll)
+            throw std::string_view("unsupported_dts_fixed_heights_require_xll_preroll");
+        if (bed_.layout().rate != frame.sample_rate &&
+            !(preroll && output_ == Output::xll && frame.sample_rate == 48000 &&
+              (bed_.layout().rate == 96000 || bed_.layout().rate == 192000)))
+            throw std::string_view("unsupported_dts_xll_delay_rate_change");
+        unfold_ = {};
+    }
     const bool hra = output_ == Output::hra;
 #ifndef OOA_HAVE_DTS_HRA
     if (hra) throw std::string_view("unsupported_dts_hra");
@@ -151,7 +165,11 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes) try {
 #ifdef OOA_HAVE_DTS_X96
     // Independent channels need no reference. For other clocks add_core
     // rejects an actual residual when its plane length differs.
-    if (bed && frame.sample_rate == 48000 && asset.xll.band_rate == 96000) double_rate = true;
+    if (bed && frame.sample_rate == 48000) {
+        // During explicit preroll even the common header may be split.
+        // Both supported 96 and 192 kHz layouts use a 96 kHz low band.
+        double_rate = waiting ? bed_.layout().rate > 48000 : asset.xll.band_rate == 96000;
+    }
 #endif
     const auto rate = frame.sample_rate * (double_rate ? 2 : 1);
     const auto frames = frame.samples * (double_rate ? 2 : 1);
@@ -199,49 +217,64 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes) try {
     if (bands.sum_front) sum_difference(planes, roles.front() == centre ? 1 : 0);
     const bool xch = roles.back() == back_centre && roles.size() == 6;
     if (bands.sum_surround) sum_difference(planes, frame.audio_mode == 9 ? 3 : 2);
-    if (!bed && xch && bands.es) remove_back_centre(std::span(planes).last<3>());
-    const bool fixed_lfe = bed || double_rate || hra;
+    if ((!bed || waiting) && xch && bands.es) remove_back_centre(std::span(planes).last<3>());
+    // At the Core rate, synthesize and reference advance the same
+    // history of raw LFE samples once each AU.
+    const bool fixed_lfe = (bed && !waiting) || double_rate || hra;
     if (lff_ && !fixed_lfe) {
         planes.push_back({lfe, std::vector<std::int32_t>(frame.samples)});
         lfe_.synthesize(bands.lfe, lff_, planes.back().samples);
     }
 #ifdef OOA_HAVE_DTS_VQ
     // Keep the XLL reference warm even when this AU codes LFE independently.
-    if (lff_ == 2 && fixed_lfe) {
+    else if (lff_ == 2) {
         planes.push_back({lfe, std::vector<std::int32_t>(frames)});
         if (double_rate) lfe_.reference96(bands.lfe, planes.back().samples);
         else lfe_.reference(bands.lfe, planes.back().samples);
     }
 #endif
+    else if (lff_) {
+        // Without a matching residual filter, retain the samples needed
+        // if a future stream switch exposes the compatible Core again.
+        lfe_.advance(bands.lfe);
+    }
 #ifdef OOA_HAVE_DTS_HRA
     for (const auto& mix : bands.xxch) restore_xxch(planes, mix);
 #endif
-    if (!bed) {
+    if (!bed || waiting) {
         const auto profile = hra ? DtsPcmProfile::hd_hra :
-                             output_ == Output::es ? DtsPcmProfile::es :
-                             output_ == Output::x96 ? DtsPcmProfile::core_96_24 : DtsPcmProfile::core;
+                             output_ == Output::x96 ? DtsPcmProfile::core_96_24 :
+                             xch ? DtsPcmProfile::es : DtsPcmProfile::core;
         auto result = interleave(rate_, frames, planes, profile);
+        result.compatibility_fallback = waiting;
         failed_ = false;
         return result;
     }
     // Every Core frame advances the filter bank, including AUs whose
     // XLL channels are all independent. A later residual uses that history.
-    auto result = bed_.decode(unit, exss, planes);
+    auto result = bed_.decode_selected(unit, exss, planes);
     if ((output_ == Output::objects || output_ == Output::fixed_heights) && result) {
         HdExtension hd;
         const auto presentation = output_ == Output::objects ? DtsPresentation::hd_expanded_sources
                                                               : DtsPresentation::automatic;
-        if (auto error = unfold_.prepare(unit, exss, bed_.layout(), presentation, hd))
+        if (auto error = unfold_.prepare(unit, exss, bed_.layout(), presentation, hd)) {
+            // A buffered tail need not lie in this packet. Attribute it
+            // to the delivery AU without inventing a physical tail offset.
+            if (exss.data() != bytes.data() + unit.exss_offset) error->error_offset = 0;
             return *error;
+        }
         if (output_ == Output::fixed_heights && !hd.fixed.present)
             return {.error = "expected a fixed four-channel DTS height extension",
                     .failure = Failure::unsupported_heights, .error_offset = unit.exss_offset};
         result = unfold_.apply(std::move(result), unit, hd);
     }
     failed_ = !result;
+    if (result && !preroll) delivered_xll_ = true;
     return result;
 } catch (std::string_view error) {
-    return {.error = error, .failure = error.starts_with("unsupported_") ? Failure::unsupported : Failure::corrupt};
+    const auto failure = error.starts_with("unsupported_") ? Failure::unsupported :
+                         error.starts_with("truncated_") ? Failure::framing : Failure::corrupt;
+    return {.error = error, .failure = failure};
 }
 
 } // namespace ooa::dts

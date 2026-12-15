@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/dts/core.hpp"
-#include "fixtures/dts_audio.hpp"
+#include "fixtures/dts_xll_buffer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -115,6 +115,17 @@ void double_rate_bed() {
         if (hz == 48000) {
             // DCA reference in signed 24-bit units after the independent AU.
             CHECK(next && next.sample_rate == 96000 && next.frames == 1024 && next.pcm.size() == 2048);
+            // A split common header gives no band rate during preroll.
+            // The ExSS clock must still warm the 64-band Core synthesis.
+            const auto whole = make_au(true);
+            const auto data = pbr::payload(whole), low = pbr::carrier(whole);
+            const auto start = pbr::packet(low, data.first(4), {.channels=2, .delay=1, .rate_code=13});
+            const auto rest = pbr::packet(low, data.subspan(4), {.static_fields=false, .sync=false});
+            CoreDecoder delayed{CoreDecoder::Output::xll};
+            CHECK(!delayed.decode(start));
+            delayed.reset();
+            CHECK(delayed.decode(start, true));
+            CHECK(delayed.decode(rest).pcm == next.pcm);
             CHECK(next.pcm[0] * 0x1p23 == 772737 && next.pcm[2 * 511] * 0x1p23 == 808429);
             CHECK(next.pcm[2 * 512] * 0x1p23 == 773249 && next.pcm[2 * 1023] * 0x1p23 == 807917);
             for (unsigned i = 0; i < next.frames; ++i)

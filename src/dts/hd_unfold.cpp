@@ -33,8 +33,8 @@ std::optional<DtsPcmResult> HdUnfold::prepare(const DtsAccessUnitResult& unit,
                             .failure = Failure::unsupported_heights, .error_offset = offset};
     started = true;
     if (!channels) return {};
-    // One complete XLL frame per AU keeps the verified tail and the decoded
-    // frame on the same clock. Buffered cross-AU XLL is a separate case.
+    // The native path resolves the frame due on this AU before unfolding.
+    // DCA object extraction requires a complete, co-located frame.
     if (unit.core.sample_rate != 48000 || asset.component_mask != 0x201 ||
         asset.components[0].byte_count != asset.xll.byte_count || asset.xll_delay_frames ||
         hd.rate != 48000 || hd.bits != 24 || hd.channels != channels ||

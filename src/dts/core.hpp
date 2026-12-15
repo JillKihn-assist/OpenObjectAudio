@@ -15,7 +15,9 @@ class CoreDecoder {
 public:
     enum class Output { core, xll, fixed_heights, objects, x96, es, hra };
     explicit CoreDecoder(Output output = Output::core) : output_(output) {}
-    [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit);
+    [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit, bool preroll = false);
+    bool waiting_for_xll() const noexcept { return bed_.waiting(); }
+    bool missing_xll() const noexcept { return waiting_for_xll() && !delivered_xll_; }
     void reset() noexcept;
 
 private:
@@ -30,7 +32,7 @@ private:
     unsigned rate_{}, mode_{}, lff_{};
     unsigned hra_components_{}, hra_blocks_{};
     CoreExtension extension_{};
-    bool failed_{};
+    bool failed_{}, delivered_xll_{};
 };
 
 } // namespace ooa::dts

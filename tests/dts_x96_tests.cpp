@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/dts/core.hpp"
-#include "fixtures/dts_audio.hpp"
+#include "fixtures/dts_xch.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -87,10 +87,32 @@ Bytes external(unsigned allocation = 3, bool predict = false) {
     return frame.data;
 }
 
-// Stereo Core followed by one external X96 component. The active asset
-// and speaker groups are inherited when static fields are omitted.
+// A six-channel X96 set over the nonzero XCh fixture. Each channel
+// ends at band 31, so the two subframes need only their DSYNC words.
+Bytes x96_over_xch() {
+    Bits set;
+    set.put(7, 23); set.put(1, 0);
+    for (unsigned ch = 0; ch < 6; ++ch) set.put(6, 31);
+    set.put(18, 0);
+    for (unsigned ch = 0; ch < 6; ++ch) set.put(3, 5);
+    for (unsigned ch = 0; ch < 6; ++ch) set.put(3, 7);
+    for (unsigned ch = 0; ch < 6; ++ch) set.put(12, 0xfff);
+    set.data.resize(22);
+    set.crc();
+    set.data.insert(set.data.end(), 4, 0xff);
+    Bits frame;
+    frame.put(32, 0x1d95f262); frame.put(6, 9); frame.put(4, 8);
+    frame.put(1, 1); frame.put(2, 0); frame.put(12, 27); frame.put(3, 5);
+    frame.crc(4);
+    frame.data.insert(frame.data.end(), set.data.begin(), set.data.end());
+    return frame.data;
+}
+
+// Core followed by one external X96 component. The active asset and
+// speaker groups are inherited when static fields are omitted.
 Bytes access_unit(unsigned groups = 2, unsigned rate = 13, bool active = true, bool inherit = false) {
-    const auto payload = external();
+    const bool es = groups == 0x1f;
+    const auto payload = es ? x96_over_xch() : external();
     const auto size = static_cast<unsigned>(payload.size());
     Bits h;
     h.put(32, 0x64582025); h.put(11, 0); h.put(8, 35); h.put(16, size + 35);
@@ -102,15 +124,17 @@ Bytes access_unit(unsigned groups = 2, unsigned rate = 13, bool active = true, b
     const auto end = h.count + 16 * 8;
     h.put(9, 15); h.put(3, 0);
     if (!inherit) {
-        h.put(3, 0); h.put(5, 23); h.put(4, rate); h.put(8, 1);
-        h.put(1, 1); h.put(1, 1); h.put(2, 0); h.put(4, groups); h.put(3, 0);
+        h.put(3, 0); h.put(5, 23); h.put(4, rate); h.put(8, es ? 6 : 1);
+        if (es) { h.put(4, 9); h.put(2, 2); h.put(12, groups); }
+        else { h.put(2, 3); h.put(2, 0); h.put(4, groups); }
+        h.put(3, 0);
     }
-    h.put(4, 0); h.put(12, 0x081); h.put(12, size - 1);
+    h.put(4, 0); h.put(12, es ? 0x089 : 0x081); h.put(12, size - 1);
     while (h.count < end) h.put(1, 0);
     h.put(1, 1); h.put(5, 0);
     h.data.resize(34);
     h.crc(5);
-    auto bytes = core();
+    auto bytes = es ? xch(0) : core();
     bytes.insert(bytes.end(), h.data.begin(), h.data.end());
     bytes.insert(bytes.end(), payload.begin(), payload.end());
     return bytes;
@@ -123,6 +147,9 @@ void presentation() {
     const auto first = decoder.decode(access_unit());
     CHECK(first && first.channels == 2 && first.sample_rate == 96000 && first.frames == 1024);
     CHECK(first.pcm == CoreDecoder(mode).decode(embedded(8)).pcm);
+    const auto expanded = CoreDecoder(mode).decode(access_unit(0x1f));
+    CHECK(expanded && expanded.profile == DtsPcmProfile::core_96_24 && expanded.sample_rate == 96000);
+    CHECK(expanded.channels == 7 && expanded.speakers.back() == SpeakerRole::back_centre);
     const auto next = access_unit(2, 13, true, true);
     CHECK(decoder.decode(next));
     decoder.reset();
