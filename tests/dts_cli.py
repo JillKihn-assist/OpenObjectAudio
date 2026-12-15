@@ -63,9 +63,9 @@ def lcr_surround_sample(index, retain_heights):
     return result + [tfl, tfr, tbl, tbr] if retain_heights else result
 
 
-def source_pair(i):
+def source_pair(i, gain=GAIN):
     """XLL waveforms in object order, with the authored gain applied once."""
-    first = (3000 + i) * (-1 if i & 1 else 1) / 32768 * GAIN
+    first = (3000 + i) * (-1 if i & 1 else 1) / 32768 * gain
     second = (9000 + i) * (-1 if i & 2 else 1) / 32768
     return second, first
 
@@ -621,8 +621,7 @@ class DtsCliTests(unittest.TestCase):
                 self.assertEqual((len(pcm), len(pcm[0])), (6, 2048))
                 for i, samples in enumerate(zip(*pcm)):
                     enabled = active[i // 512]
-                    shared = (9000 + i) * (-1 if i & 2 else 1) / 32768
-                    centre = (3000 + i) * (-1 if i & 1 else 1) / 32768
+                    shared, centre = source_pair(i, gain=1)
                     expected = (shared if 7 in enabled else 0, GAIN * shared if 11 in enabled else 0,
                                 centre if 15 in enabled else 0, 0, 0, 0)
                     self.assertLess(max(abs(v - e) for v, e in zip(samples, expected)), 1e-7, f"sample {i}")
@@ -634,6 +633,95 @@ class DtsCliTests(unittest.TestCase):
         self.assertEqual([[e["id"] for e in f["elements"]] for f in selected if f["type"] == "frame"],
                          [[1793]] * 4)
         self.invoke("inspect", movie, "--stream", "0", "--dts-object", "7", code=1)
+
+    def test_presentation_option_scope_and_availability(self):
+        option = "--dts-uhd-presentation"
+        for args in [(), ("-1",), ("32",), ("1.5",), ("0", option, "1"), ("0", "--dts-object", "7"),
+                     ("0", "--dts-native-objects"), ("0", "--presentation", "0"), ("0", "--programme", "0")]:
+            with self.subTest(args=args):
+                self.invoke("inspect", self.objects, option, *args, code=2)
+        self.invoke("tracks", self.objects, option, "0", code=2)
+        self.invoke("decode", self.objects, "--scene", "-o", self.wav, option, "0", code=2)
+        self.invoke("inspect", Path(__file__).with_name("c_api_room.ec3"), option, "0", code=1)
+        supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 28
+        self.assertIs(self.caps["dts_uhd_presentation_selection"], supported)
+        if not supported:
+            # Even ordinal zero needs a selection-aware library when explicitly requested.
+            if self.features["dts_uhd_objects"]:
+                self.invoke("inspect", self.objects)
+            self.assertFalse(self.invoke("inspect", self.objects, option, "0", code=1).stdout)
+            self.invoke("render", self.objects, "--target", "5.1", "-o", self.wav, option, "0", code=1)
+            self.assertFalse(self.wav.exists() or self.sidecar.exists())
+            return
+        path = self.work / "presentations.dtsuhd"
+        for ordinal in ("2", "31"):
+            result = self.invoke("inspect", path, option, ordinal, code=1)
+            self.assertFalse(result.stdout)
+            error = json.loads(result.stderr.splitlines()[0])
+            self.assertEqual((error["status"], error["au"], error["byte"]), (-4, 0, 0))
+
+    def test_selectable_presentations_and_dependency_masks(self):
+        if not self.caps["dts_uhd_presentation_selection"]:
+            self.skipTest("requires presentation selection")
+        path = self.work / "presentations.dtsuhd"
+        option = "--dts-uhd-presentation"
+        # AP0 is dependency-only. AP1's explicit list is held across a
+        # reversal of AP0's packing order at AU 2. AP2 uses only waveform 1.
+        first = [[7, 15], [11, 15]] * 2
+        azimuth = {7: -30, 11: 30, 15: 0, 21: 110}
+        cases = [((), None, 1, 3, [7, 11, 15], first),
+                 (("--dts-uhd", option, "0"), 0, 1, 3, [7, 11, 15], first),
+                 ((option, "1"), 1, 2, 4, [21], [[21]] * 4),
+                 (object_options((7, 21)), None, None, 5, [7, 11, 15, 21], [[7, 21]] * 4)]
+        for args, ordinal, index, mask, available, active in cases:
+            with self.subTest(args=args):
+                report = rows(self.invoke("inspect", path, *args).stdout)
+                self.assertEqual(report[0].get("dts_uhd_presentation"), ordinal)
+                frames = [r for r in report if r["type"] == "frame"]
+                self.assertEqual([r["start_sample"] for r in frames], [0, 512, 1024, 1536])
+                for row, ids in zip(frames, active):
+                    self.assertEqual((row["uhd_presentation_count"], row["uhd_selectable_mask"],
+                                      row["uhd_presentation_index"], row["uhd_presentation_mask"]),
+                                     (3, 6, index, mask))
+                    self.assertEqual((row["dts_available_ids"], row["dts_active_ids"]), (available, ids))
+                    self.assertEqual(row["uhd_waveform_count"], 2)
+                    self.assertEqual(row["signal_ids"], [770] if index == 2 else [769, 770])
+                    self.assertEqual({e["id"]: e["signals"] for e in row["elements"]},
+                                     {1 + 256 * n: [769 if n == 15 else 770] for n in ids})
+                    updates = {u["element_id"]: u for u in row["updates"]}
+                    for n in ids:
+                        self.check_point(updates[1 + 256 * n], azimuth[n], 0)
+                if not self.features["scene_render"]:
+                    continue
+                rendered, _, pcm = self.render(path, "5.1", *args)
+                self.assertEqual(rendered[0], report[0])
+                self.assertEqual([len(p) for p in pcm], [2048] * 6)
+                for i, samples in enumerate(zip(*pcm)):
+                    enabled = active[i // 512]
+                    shared, centre = source_pair(i, gain=1)
+                    expected = (shared if 7 in enabled else 0, shared if 11 in enabled else 0,
+                                centre if 15 in enabled else 0, 0, 0, shared if 21 in enabled else 0)
+                    self.assertLess(max(abs(v - e) for v, e in zip(samples, expected)), 1e-7, f"sample {i}")
+
+    def test_selected_presentation_uses_its_own_scale(self):
+        if not self.caps["dts_uhd_presentation_selection"]:
+            self.skipTest("requires presentation selection")
+        path = self.work / "presentation-scales.dtsuhd"
+        for ordinal, code, channel in ((0, 25, 2), (1, 19, 5)):
+            with self.subTest(ordinal=ordinal):
+                selection = ("--dts-uhd-presentation", str(ordinal), "--dts-source-index", "count")
+                self.invoke("inspect", path, *selection, code=1)
+                args = (*selection, "--dts-scale", "table-25")
+                report = rows(self.invoke("inspect", path, *args).stdout)
+                self.assertEqual([r["presentation_scale"]["codes"] for r in report if r["type"] == "frame"],
+                                 [[None, None, None, code]] * 4)
+                if not self.features["scene_render"]:
+                    continue
+                _, _, pcm = self.render(path, "5.1", *args)
+                factor = 10 ** ((code - 25) / 20)
+                self.assertEqual(len(pcm[channel]), 2048)
+                for i, sample in enumerate(pcm[channel]):
+                    self.assertAlmostEqual(sample, factor * source_pair(i, gain=1)[1 - ordinal], delta=1e-7)
 
     def test_source_index_scope_and_auto(self):
         option = "--dts-source-index"

@@ -50,7 +50,7 @@ ooa::DtsUhdSeekIndex build_uhd(std::ifstream &file, const DtsTrack *track, const
     const auto create = [&](uint32_t rate) {
         config.sample_rate = rate;
         index.emplace(config, options.interval, options.max_checkpoints, options.object_ids,
-                      options.source_index, options.scale);
+                      options.source_index, options.scale, options.uhd_presentation);
     };
     if (track) {
         const auto &entry = track->entries.front();
@@ -59,7 +59,7 @@ ooa::DtsUhdSeekIndex build_uhd(std::ifstream &file, const DtsTrack *track, const
         for (size_t i = 0; i < track->samples.size(); ++i) {
             const auto packet = read_dts_sample(file, *track, i, buffer);
             const auto info = index->append(track->samples[i].offset, packet);
-            check_dts_sample(*track, i, index->sample_rate(), info.sample_count, info.signal_count);
+            check_dts_sample(*track, i, index->sample_rate(), info.sample_count, info.signal_count, index->last_uhd_info());
         }
     } else {
         ooa::DtsUhdDirectoryProbe probe;

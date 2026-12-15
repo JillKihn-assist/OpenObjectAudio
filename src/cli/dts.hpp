@@ -27,6 +27,7 @@ struct DtsHdProfile {
 struct DtsOptions {
     const DtsHdProfile *hd{}; // Null selects DTS-UHD.
     std::optional<unsigned> express_presentation;
+    std::optional<uint32_t> uhd_presentation; // Ordinal among selectable presentations.
     bool adapt_bed{};
     std::vector<uint8_t> object_ids;
     uint32_t source_index{}; // UHD type 7 index-width flag, zero for automatic detection.
@@ -45,11 +46,13 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
                        const std::filesystem::path &wave, std::ostream &report);
 
 std::span<const uint8_t> read_dts_sample(std::istream &, const DtsTrack &, size_t packet, std::span<uint8_t>);
-void check_dts_sample(const DtsTrack &, size_t packet, uint32_t rate, uint32_t count, uint32_t signals);
+void check_dts_sample(const DtsTrack &, size_t packet, uint32_t rate, uint32_t count, uint32_t signals,
+                      const ooa_dts_info &dts);
 
 struct DtsTrackProbe {
     uint32_t sample_rate{}, channels{};
     bool delayed{};
+    ooa_dts_info dts{};
 };
 
 // The reader owns each frame for the duration of the callback.

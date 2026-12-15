@@ -94,6 +94,102 @@ class DtsMp4Tests(unittest.TestCase):
                 for args in ((), ("--dts-uhd", "--stream", "0"), ("--stream", "3")):
                     self.invoke("inspect", self.source, *args, reject=True)
 
+    def test_multiple_presentations_in_one_track(self):
+        caps, = self.invoke("capabilities")
+        if not caps["dts_uhd_presentation_selection"]:
+            self.skipTest("requires presentation selection")
+        raw = self.work / "presentations.dtsuhd"
+        t = track(raw, presentations=3, repeat=2)
+        option = "--dts-uhd-presentation"
+        default = self.render(raw) * 2
+        alternate = self.render(raw, option, "1") * 2
+        self.assertNotEqual(default, alternate)
+        for fragmented in (False, True):
+            with self.subTest(fragmented=fragmented):
+                choices = [{"presentation": 0, "index": 1}, {"presentation": 1, "index": 2}]
+                entry = t
+                if fragmented:
+                    # IDTagPresent bits address AP0 and AP2 in wire order.
+                    # Only the latter appears among the selectable presentations.
+                    tag = bytes(range(16))
+                    entry = replace(t, udts=t.udts[:-1] + b"\x28" + bytes(16) + tag)
+                    choices[1]["id_tag"] = tag.hex()
+                data, offsets = mp4(pcm_track(), entry, fragmented=fragmented, fragment_size=4)
+                self.source.write_bytes(data)
+                _, row = self.invoke("tracks", self.source)
+                self.assertTrue(row["codec_supported"])
+                self.assertEqual((row["presentations"], row["waveforms"], row["uhd_waveform_count"]), (3, 2, 2))
+                self.assertEqual((row["uhd_presentation_count"], row["uhd_selectable_mask"],
+                                  row["uhd_presentation_index"], row["uhd_presentation_mask"]), (3, 6, 1, 3))
+                self.assertEqual(row["dts_uhd_presentations"], choices)
+                self.assertEqual(self.render(self.source), default)
+                args = ("--stream", "1", option, "1")
+                self.assertEqual(self.render(self.source, *args), alternate)
+                header, *rest = self.invoke("inspect", self.source, *args)
+                self.assertEqual((header["stream"], header["dts_uhd_presentation"]), (1, 1))
+                frames = [r for r in rest if r["type"] == "frame"]
+                self.assertEqual([f["source_byte"] for f in frames], offsets[1])
+                self.assertEqual([(f["uhd_presentation_index"], f["signal_ids"]) for f in frames],
+                                 [(2, [770])] * len(t.samples))
+                self.invoke("inspect", self.source, option, "2", reject=True)
+
+    def test_track_choices_survive_default_scale_rejection(self):
+        caps, = self.invoke("capabilities")
+        if not caps["dts_uhd_presentation_selection"]:
+            self.skipTest("requires presentation selection")
+        raw = self.work / "presentation-scales.dtsuhd"
+        t = track(raw, presentations=3)
+        tag = bytes(range(16))
+        tagged = replace(t, udts=t.udts[:-1] + b"\x08" + tag)
+        # The default mix needs an explicit scale. Only a matching
+        # sample entry can supply tags for the selectable APs.
+        data, offsets = mp4(track(raw, presentations=2), tagged)
+        self.source.write_bytes(data)
+        mismatch, row = self.invoke("tracks", self.source)
+        self.assertNotIn("dts_uhd_presentations", mismatch)
+        self.assertFalse(row["codec_supported"])
+        self.assertEqual(row["diagnostic"], {"byte": offsets[1][0], "message": "unsupported_dts_uhd_presentation_scale"})
+        self.assertEqual((row["probe"], row["uhd_presentation_count"], row["uhd_selectable_mask"]),
+                         ("first_access_unit_directory", 3, 6))
+        self.assertEqual(row["dts_uhd_presentations"],
+                         [{"presentation": 0, "index": 1}, {"presentation": 1, "index": 2, "id_tag": tag.hex()}])
+        for key in ("uhd_presentation_index", "uhd_presentation_mask", "uhd_waveform_count"):
+            self.assertNotIn(key, row)
+        option = "--dts-uhd-presentation", str(row["dts_uhd_presentations"][1]["presentation"])
+        expected = self.render(raw, *option, "--dts-scale", "table-25")
+        self.assertEqual(self.render(self.source, "--stream", "1", *option, "--dts-scale", "table-25"), expected)
+
+    def test_track_counts_include_dependencies_and_unselected_waveforms(self):
+        caps, = self.invoke("capabilities")
+        if not caps["dts_uhd_presentation_selection"]:
+            self.skipTest("requires presentation selection")
+        path = self.work / "presentations.dtsuhd"
+        good = track(path, presentations=3)
+        # udts counts all APs, including AP0. AudioSampleEntry counts
+        # both waveforms, even though AP2 only sends one to the renderer.
+        for bad in (track(path, presentations=2), replace(good, waveforms=1)):
+            data, _ = mp4(bad, good, fragmented=True)
+            self.source.write_bytes(data)
+            tracks = self.invoke("tracks", self.source)
+            self.assertEqual([(r["stream"], r["codec_supported"]) for r in tracks], [(0, False), (1, True)])
+            self.invoke("inspect", self.source, "--stream", "0", "--dts-uhd-presentation", "1", reject=True)
+        # A later sync changes the total to one. Ordinal zero is still
+        # valid in the elementary stream, but the MP4 declaration is stale.
+        changed = self.work / "changed.dtsuhd"
+        changed.write_bytes(path.read_bytes() + self.smooth.read_bytes())
+        frames = self.invoke("inspect", changed, "--dts-uhd-presentation", "0")
+        self.assertEqual([r["uhd_presentation_index"] for r in frames if r["type"] == "frame"],
+                         [1, 1, 1, 1, 0, 0])
+        err = self.invoke("inspect", changed, "--dts-uhd-presentation", "1", reject=True)
+        diag = json.loads(err.splitlines()[0])
+        self.assertEqual((diag["status"], diag["au"], diag["sample"], diag["byte"]),
+                         (-4, 4, 2048, path.stat().st_size))
+        self.source.write_bytes(mp4(track(changed, presentations=3), fragmented=True, fragment_size=4)[0])
+        row, = self.invoke("tracks", self.source)
+        self.assertTrue(row["codec_supported"])
+        self.invoke("inspect", self.source, "--dts-uhd-presentation", "0", "-o", self.report, reject=True)
+        self.assertFalse(self.report.exists())
+
     def test_44100_base_clock(self):
         for rate in (44100, 88200):
             raw = self.work / f"objects-{rate}.dtsuhd"

@@ -42,7 +42,7 @@ struct Mp4Summary : Mp4Result {
     std::string handler;
     std::vector<std::string> sample_entries;
     bool uhd{};
-    unsigned profile{}, sample_rate{}, waveforms{}; // Signalling, including unsupported presentations.
+    unsigned profile{}, sample_rate{}, waveforms{}, presentations{}; // Signalling, including unsupported presentations.
 };
 
 struct Mp4File : Mp4Result {

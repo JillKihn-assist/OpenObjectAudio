@@ -20,6 +20,7 @@ json::value slot(const ooa_slot &);
 json::value speaker(const ooa_speaker &);
 json::object ear(uint32_t channel);
 json::array speaker_list(ooa_array);
+std::string hex_bytes(const uint8_t *bytes, uint64_t count);
 json::object configuration(const ooa_stream_config &, uint64_t accepted_epoch);
 json::object frame_metadata(const ooa_api_v1 &, const ooa_frame *, const ooa_frame_info &,
                             std::vector<Plane> &);

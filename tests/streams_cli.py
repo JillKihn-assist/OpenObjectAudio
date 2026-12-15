@@ -394,6 +394,27 @@ class StreamFiles(unittest.TestCase):
                          [[True, False, True, True], [False] * 4, [True] * 4])
         self.assertEqual([p['gain'] for p in points[1]], [0] * 4)
 
+    def test_uhd_selectable_programmes(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        raw = (self.src.parent / 'presentation-scales.dtsuhd').read_bytes()
+        codec, opt = 'dts-uhd-objects', '--dts-uhd-presentation'
+        first = self.invoke(codec, raw)
+        self.assertEqual(first, self.invoke(codec, raw, options=(opt, '0')))
+        second = self.invoke(codec, raw, options=(opt, '1'))
+        self.assertEqual([[(o['presentation_index'], o['object_id']) for o in row['objects']]
+                          for row in first], [[(0, 7), (1, 15)], [(0, 11), (1, 15)]] * 2)
+        for rows, index, mask, signals, code in ((first, 1, 3, [769, 770], 25), (second, 2, 4, [770], 19)):
+            self.assertEqual(len(rows), 4)
+            for row in rows:
+                self.assertEqual((row['uhd_presentation_count'], row['uhd_selectable_mask'],
+                                  row['uhd_presentation_index'], row['uhd_presentation_mask'],
+                                  row['uhd_waveform_count']), (3, 6, index, mask, 2))
+                self.assertEqual([p['signal_id'] for p in row['signals']], signals)
+                self.assertEqual(row['presentation_scale']['layouts'][0]['code'], code)
+        for opts in ((opt, '2'), (opt, '32'), (opt, '0', opt, '1')):
+            self.invoke(codec, raw, options=opts, reject=True)
+        self.invoke('dts-uhd', raw, options=(opt, '1'), reject=True)
+
     def test_uhd_index_conventions(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)
         raw = (self.src.parent / 'index-ambiguous.dtsuhd').read_bytes()

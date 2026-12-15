@@ -362,7 +362,7 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
     std::cout << ']';
 }
 
-void print_uhd_presentation(const DtsUhdObjectFrame& metadata) {
+void print_uhd_presentation(const DtsUhdObjectFrame& metadata, bool multiple) {
     if (metadata.presentation_scale) {
         constexpr unsigned channels[]{11, 7, 5, 2};
         std::cout << R"(,"presentation_scale":{"applied":false,"layouts":[)";
@@ -392,7 +392,9 @@ void print_uhd_presentation(const DtsUhdObjectFrame& metadata) {
         if (i) std::cout << ',';
         std::cout << R"({"id":)" << group.id << R"(,"static":)" << group.fixed
                   << R"(,"default_active":)" << group.default_active << R"(,"active":)" << group.active
-                  << R"(,"mask":)" << group.mask << R"(,"members":[)";
+                  << R"(,"mask":)" << group.mask;
+        if (multiple) std::cout << R"(,"presentation_index":)" << group.presentation_index;
+        std::cout << R"(,"members":[)";
         for (std::size_t j = 0; j < group.members.size(); ++j) {
             if (j) std::cout << ',';
             std::cout << group.members[j];
@@ -402,9 +404,9 @@ void print_uhd_presentation(const DtsUhdObjectFrame& metadata) {
     std::cout << ']';
 }
 
-void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width) {
+void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<unsigned> presentation) {
     DtsUhdDirectoryProbe probe;
-    DtsUhdSceneDecoder decoder({}, width);
+    DtsUhdSceneDecoder decoder({}, width, DtsUhdScale::strict, presentation);
     std::int64_t sample{};
     std::cout << std::setprecision(17);
     while (input.next()) {
@@ -420,7 +422,14 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width) {
         if (metadata.index_width != DtsUhdIndexWidth::automatic)
             std::cout << R"(,"dts_source_index":")"
                       << (metadata.index_width == DtsUhdIndexWidth::last_index ? "last-index" : "count") << '"';
-        print_uhd_presentation(metadata);
+        const bool multiple = frame.presentations.size() > 1;
+        if (multiple || presentation)
+            std::cout << R"(,"uhd_presentation_count":)" << frame.presentations.size()
+                      << R"(,"uhd_selectable_mask":)" << scene.selectable_mask
+                      << R"(,"uhd_presentation_index":)" << *scene.presentation_index
+                      << R"(,"uhd_presentation_mask":)" << scene.presentation_mask
+                      << R"(,"uhd_waveform_count":)" << scene.waveform_count;
+        print_uhd_presentation(metadata, multiple);
         std::cout << R"(,"signals":[)";
         bool first = true;
         for (const auto& plane : scene.frame->data().planes) {
@@ -443,6 +452,7 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width) {
             std::cout << R"({"element_id":)" << static_cast<std::uint64_t>(element.id)
                       << R"(,"signal_id":)" << static_cast<std::uint64_t>(object.signal)
                       << R"(,"object_id":)" << source.object_id << R"(,"source_index":)" << source.source_index;
+            if (multiple) std::cout << R"(,"presentation_index":)" << source.presentation_index;
             if (const auto lambda = scene.frame->gain_smoothing(element.id); lambda != 0.0)
                 std::cout << R"(,"gain_smoothing":)" << lambda;
             std::cout << R"(,"points":[)";
@@ -864,7 +874,7 @@ bool parse_count(std::string_view text, std::optional<T>& target) {
 
 constexpr const char* usage =
     "ooa_streams inspect dts|dts-uhd|ac4|mhas INPUT\n"
-    "ooa_streams inspect dts-uhd-objects INPUT [--dts-source-index auto|last-index|count]\n"
+    "ooa_streams inspect dts-uhd-objects INPUT [--dts-uhd-presentation N] [--dts-source-index auto|last-index|count]\n"
 #ifdef OOA_HAVE_DTS_ACE
     "ooa_streams inspect dts-ace INPUT\n"
     "DTS ACE is experimental. Multiple pairs keep coded order by default.\n"
@@ -966,7 +976,7 @@ int main(int argc, char** argv) {
     const auto is_option = [](std::string_view arg) {
         return arg == "--preroll" || arg == "--coded-stream" || arg == "--presentation" || arg == "--joint-coding" ||
                arg == "--ace-prediction" || arg == "--ace-source-order" || arg == "--chunk-frames" ||
-               arg == "--dts-source-index";
+               arg == "--dts-source-index" || arg == "--dts-uhd-presentation";
     };
     if (!(inspecting || packing || decoding) || argc < first_option || (argc - first_option) % 2 ||
         std::any_of(argv + 3, argv + first_option, is_option)) {
@@ -980,6 +990,12 @@ int main(int argc, char** argv) {
     const bool coded_track = ace && !packing;
 #endif
     for (int i = first_option; i < argc; i += 2) {
+        if (inspecting && format == "dts-uhd-objects" && !presentation &&
+            std::string_view(argv[i]) == "--dts-uhd-presentation") {
+            if (parse_count(argv[i + 1], presentation) && *presentation < 32) continue;
+            std::cerr << "expected a DTS-UHD selectable presentation in 0..31\n";
+            return 2;
+        }
         if (inspecting && format == "dts-uhd-objects" && !source_index &&
             std::string_view(argv[i]) == "--dts-source-index") {
             const std::string_view mode = argv[i + 1];
@@ -1052,7 +1068,7 @@ int main(int argc, char** argv) {
             else
 #endif
             if (format == "dts-uhd-objects")
-                inspect_uhd_objects(input, source_index.value_or(DtsUhdIndexWidth::automatic));
+                inspect_uhd_objects(input, source_index.value_or(DtsUhdIndexWidth::automatic), presentation);
             else inspect(input, format);
         } else {
             Input input(argv[3], decoding && !ace ? "dts" : format, stream);

@@ -62,6 +62,7 @@ struct UhdFormat {
         summary.profile = config.profile;
         summary.sample_rate = config.sample_rate;
         summary.waveforms = config.waveforms;
+        summary.presentations = config.presentations;
         local_media(info, config.data_reference_index, entry.offset);
         if (track.timescale % config.clock_rate)
             invalid(entry.offset, "DTS-UHD timescale must be a multiple of the base clock");
@@ -74,8 +75,8 @@ struct UhdFormat {
         } else {
             if (config.sample_rate > 2 * config.clock_rate)
                 fail(Issue::unsupported, entry.offset, "DTS-UHD XLL sampling multiplier exceeds 2");
-            if (config.profile != 3 || config.presentations != 1 || config.stream_index || config.representation != 6)
-                fail(Issue::unsupported, entry.offset, "expected one DTS-UHD Profile 3 3D object presentation");
+            if (config.profile != 3 || config.stream_index || config.representation != 6)
+                fail(Issue::unsupported, entry.offset, "expected a DTS-UHD Profile 3 3D object main stream");
         }
         track.entries.push_back(config);
     }

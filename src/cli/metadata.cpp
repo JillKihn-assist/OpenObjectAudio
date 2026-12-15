@@ -232,6 +232,7 @@ value state(const ooa_oamd_state *p) {
                   {"additional_bit_offset", s.additional_bit_offset},
                   {"additional_bit_count", s.additional_bit_count}};
 }
+} // namespace
 std::string hex_bytes(const uint8_t *bytes, uint64_t count) {
     static constexpr char digits[] = "0123456789abcdef";
     std::string result;
@@ -243,7 +244,6 @@ std::string hex_bytes(const uint8_t *bytes, uint64_t count) {
     }
     return result;
 }
-} // namespace
 object frame_metadata(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_info &f,
                       std::vector<Plane> &planes) {
     array signals, elements, updates, sources, controls, blobs, gains;
