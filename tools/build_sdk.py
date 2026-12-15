@@ -921,7 +921,7 @@ def main(argv: list[str] | None = None) -> int:
                              help="enable experimental ACE in ooa_streams using KISS FFT and a local ETSI TS 103 491 V1.2.1 PDF")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],
-                     help="directory of local materials (repeatable); optional only for core without --with-dts-core")
+                     help="directory of local materials (repeatable), optional only for core with no --with-dts-* options")
     sdk.add_argument("--cache", type=Path, required=True, help="reusable dependency prefixes")
     sdk.add_argument("--build", type=Path, required=True, help="OOA build trees, one per configuration")
     sdk.add_argument("--install", type=Path, required=True, help="installed SDKs, one per configuration")
