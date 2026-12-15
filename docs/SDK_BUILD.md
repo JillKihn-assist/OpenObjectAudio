@@ -85,13 +85,14 @@ CMAKE_GENERATOR='Unix Makefiles' python3 tools/build_sdk.py build --config full 
 
 - MSVC 的编译环境：在 x64 Native Tools 命令行中运行，或先执行 Visual Studio 的 `vcvars64.bat`。FFmpeg 的 MSVC 工具链从 `PATH` 调用 `cl`、`lib` 与 `link`，其余组件经 CMake 找到同一编译器。
 - MSYS2 的 `make` 与 `patch`（以及 MSYS2 自带的 `sh`），例如 `C:\msys64\usr\bin\pacman -S make patch diffutils`，并把 `C:\msys64\usr\bin` 追加到 `PATH` 末尾。只有 FFmpeg 配方使用它们：配方取 `PATH` 中第一个同时含有 `sh`、`make` 与 `patch` 的目录（单独的 MinGW `make` 或 Git 的 `sh` 不算），并让这个目录在 FFmpeg 的 configure 与 Makefile 中排在 Windows 自带的同名工具之前；FFmpeg 的 `compat/windows/mslink` 调用 `cl` 旁边的 `link.exe`，不会用到 MSYS2 的 `link`。
+- LLVM 的 [`llvm-objcopy`](https://llvm.org/docs/CommandGuide/llvm-objcopy.html) 需在 `PATH` 中。仅构建 FFmpeg 时使用。SDK 消费端沿用 MSVC。
 - Python 3.11 以上与 CMake。
 
 FFmpeg 以 `--toolchain=msvc` 和 `-MD` 构建（与 CMake 默认的 DLL C 运行库一致），静态库名为 `<名称>.lib`（如 `avcodec.lib`），configure 找到的系统库（如 `bcrypt`）记在收据中并由 CMake 链接。CLI 用的 Boost 以 `bootstrap.bat` 与 MSVC 工具集构建 64 位静态库（`--layout=system`，关闭自动链接）。libear 配方把 `-DEIGEN_MPL2_ONLY` 放在 `CMAKE_CXX_FLAGS_INIT`，保留 MSVC 默认的 `/EHsc /GR`。
 
 ```bat
 call "%ProgramFiles%\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-set PATH=%PATH%;C:\msys64\usr\bin
+set PATH=%PATH%;%ProgramFiles%\LLVM\bin;C:\msys64\usr\bin
 python tools\build_sdk.py build --config full --variant release --materials D:\ooa-materials ^
   --cache D:\ooa-cache --build D:\ooa-build --install D:\ooa-sdk --jobs 8
 ```
@@ -209,6 +210,8 @@ SDK 本身另外安装 `share/OpenObjectAudio/examples`：C 示例工程与 Pyth
 Release 构建在编译阶段映射源码、构建目录和依赖前缀，诊断信息保留文件名和相对目录。OpenObjectAudio、ADM、OAR 和 IAMF 的 CMake 工程共用 [OOAReleasePaths.cmake](../third_party/OOAReleasePaths.cmake)，分别探测 C 和 C++ 编译器的选项。macOS 的 Release 链接还会去掉调试映射中的对象文件和静态库路径。
 
 [FFmpeg 配方](../tools/build_ffmpeg_backend.py)在 `build/` 下以 `./src/configure` 配置，使用相对安装前缀 `..`，关闭默认调试符号。Windows 上的编译步骤通过 `CL` 为 MSVC 设置 `/d1trimfile`，裁掉头文件 `__FILE__` 中的构建目录。该参数只传给编译器，库内的 `FFMPEG_CONFIGURATION` 保留可迁移的配置命令。共享 CMake 文件和 FFmpeg 构建脚本分别计入相关组件的缓存身份。
+
+MSVC 的 COFF 目标文件还可能在 `.debug$S` 中记录本机对象路径。Windows 构建对安装前缀中的 FFmpeg 静态库执行 `llvm-objcopy --strip-debug`，然后计算收据摘要并链接。工具路径、版本和 SHA-256 参与缓存判定。最终 SDK 和静态库分别执行路径检查。
 
 `package` 检查打包工具所在的源码目录，以及报告记录的源码、缓存、构建、安装与材料目录，覆盖原样、正斜杠和 JSON 转义三种写法。文本文件命中时打包失败。二进制命中时，`package` 和 `verify-package --forbid` 在各自的 `build_paths_in_binaries` 里记录文件名和目录类别。Release 工作流通过 [sdk_release_paths.py](../tests/sdk_release_paths.py) 要求两份记录均为空，并检查 FFmpeg 静态库中的缓存路径。静态库检查也覆盖链接器按需省略的配置查询函数。
 

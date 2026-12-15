@@ -210,6 +210,7 @@ class CacheTests(unittest.TestCase):
         git.mkdir()
         msys.mkdir()
         tool(git, "sh", "git")
+        tool(git, "llvm-objcopy", "llvm 1")
         for name in build_ffmpeg_backend.POSIX_TOOLS:
             tool(msys, name, "msys 1")
         path = os.pathsep.join([str(git), str(msys), os.environ["PATH"]])
@@ -238,7 +239,12 @@ class CacheTests(unittest.TestCase):
         self.assertNotEqual(updated["key"], first["key"])
         self.cache.machine = machine()
         self.assertTrue(self.ensure()["reused"])
-        self.assertEqual(self.runs(), 2)
+        # The archive postprocessor is selected on the original PATH,
+        # independently of the directory that supplies the shell and make.
+        tool(git, "llvm-objcopy", "llvm 2")
+        self.cache.machine = machine()
+        self.assertFalse(self.ensure()["reused"])
+        self.assertEqual(self.runs(), 3)
 
     def test_target_platform_and_generator_select_a_new_build(self):
         first = self.ensure()

@@ -14,7 +14,7 @@ OOA 适配器从完整访问单元选定一个 independent 节目。观察器解
 
 ## 构建
 
-需要 Python 3.12+、C 编译器、make 和 patch。构建入口校验归档，使用独立输出目录，保存补丁、原始来源、完整配置和实际许可证信息。
+需要 Python 3.12+、C 编译器、make 和 patch。[Windows 构建](../../docs/SDK_BUILD.md#windows-完整配置)另需在 `PATH` 中提供 LLVM 的 `llvm-objcopy`，用于移除静态库的 COFF 调试记录。构建入口校验归档，使用独立输出目录，保存补丁、原始来源、完整配置和实际许可证信息。
 
 ```sh
 python3 tools/build_ffmpeg_backend.py \

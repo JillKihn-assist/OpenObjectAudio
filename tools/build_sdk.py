@@ -349,11 +349,12 @@ def cmake_selection() -> dict | None:
 
 
 def msys_selection() -> dict | None:
-    """The sh, make and patch FFmpeg's Windows recipe runs (build_ffmpeg_backend.msys_tools
-    on this PATH), each with its version and digest, and the MSYS2 runtime beside them."""
+    """FFmpeg's Windows tools, including the MSYS2 runtime and the COFF postprocessor."""
     tools = build_ffmpeg_backend.msys_tools(os.environ.get("PATH", ""))
     if not tools:
         return None
+    if objcopy := shutil.which("llvm-objcopy"):
+        tools["llvm-objcopy"] = objcopy
     selected = {name: {"path": os.path.realpath(path), "version": tool_output([path, "--version"]),
                        "sha256": digest_file(Path(path))} for name, path in tools.items()}
     runtime = Path(tools["sh"]).parent / "msys-2.0.dll"

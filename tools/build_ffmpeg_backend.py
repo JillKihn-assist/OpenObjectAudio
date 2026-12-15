@@ -91,11 +91,14 @@ def main():
         parser.error("--jobs must be positive")
     if digest(args.archive) != ARCHIVE_SHA256:
         parser.error(f"expected {RELEASE} archive SHA-256 {ARCHIVE_SHA256}")
+    windows = os.name == "nt"
+    objcopy = shutil.which("llvm-objcopy") if windows else None
+    if windows and not objcopy:
+        parser.error("building FFmpeg with MSVC needs llvm-objcopy on PATH to remove COFF debug records")
     output = args.output.resolve()
     if output.exists() and any(output.iterdir()):
         parser.error(f"output directory must be empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
-    windows = os.name == "nt"
     tools, env = posix_tools()
     build = output / "build"
     build.mkdir()
@@ -150,12 +153,18 @@ def main():
                  for name in ("FFMPEG_CONFIGURATION", "FFMPEG_LICENSE")}
     # FFmpeg names its MSVC static libraries <name>.lib and the others lib<name>.a.
     archive = (lambda name: f"{name}.lib") if windows else (lambda name: f"lib{name}.a")
-    files = [*patches, *([header] if header else []), output / "lib" / archive("avcodec"),
-             output / "lib" / archive("avutil"), output / "COPYING.LGPLv2.1"]
+    libraries = ["avcodec", "avutil"]
     if args.with_file_io:
-        files.append(output / "lib" / archive("avformat"))
+        libraries.append("avformat")
     if args.opus_reference:
-        files.append(output / "lib" / archive("swresample"))
+        libraries.append("swresample")
+    archives = [output / "lib" / archive(name) for name in libraries]
+    if objcopy:
+        # MSVC can retain absolute object names in CodeView .debug$S even
+        # in Release. Strip before hashing so consumers link the recorded bytes.
+        for path in archives:
+            subprocess.run([objcopy, "--strip-debug", str(path)], check=True)
+    files = [*patches, *([header] if header else []), *archives, output / "COPYING.LGPLv2.1"]
     # System libraries the static archives need, as configure found them.
     extralibs = {}
     for line in (build / "ffbuild" / "config.mak").read_text().splitlines():
