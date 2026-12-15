@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 21u
+#define OOA_ABI_MINOR 22u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -671,6 +671,7 @@ typedef struct {
 } ooa_element_desc;
 /* OOA_CAP_DTS_UHD_OBJECTS accepts the first three query flags in combination.
    OOA_CAP_SCENE_RENDER and OOA_CAP_SCENE_BINAURAL accept the first two.
+   Speaker scene rendering also accepts OOA_SCENE_ADAPT_BED.
    Older libraries reject unknown required flags. */
 enum {
     /* ABI 1.9. Required in ooa_frame_desc for nonzero gain_smoothing. */
@@ -711,7 +712,13 @@ enum {
     OOA_DTS_NATIVE_HRA = 1024u,
     /* ABI 1.21. Query OOA_CAP_DTS_DECODE with this flag alone for
        native LBR playback, independently of Core VQ and FFmpeg DCA. */
-    OOA_DTS_NATIVE_EXPRESS = 2048u
+    OOA_DTS_NATIVE_EXPRESS = 2048u,
+    /* ABI 1.22. Query OOA_CAP_SCENE_RENDER, then opt in through
+       ooa_render_config.required_flags for OOA_SCENE_PROFILE speakers.
+       Preserve matching bed roles. Pan missing directional channels
+       from explicit or nominal positions. Route LFE to LFE1 if present,
+       omit it otherwise. May be combined with OOA_SCENE_CLONEABLE. */
+    OOA_SCENE_ADAPT_BED = 4096u
 };
 typedef struct {
     uint32_t struct_size, required_flags;

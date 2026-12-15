@@ -259,6 +259,34 @@ void wide_and_height_targets_ear_reference() {
         auto session = renderer(layout);
         for (const auto& [label, gains] : *table)
             check_direct_pcm(*session, bed_speaker(label), gains, "Python EAR DirectSpeakers downmix");
+
+        // The same reference gains must apply to unpositioned, role-only beds.
+        // Excite each source in its own time slot and reverse the host order.
+        auto reversed = layout;
+        std::reverse(reversed.begin(), reversed.end());
+        auto adapted = EarRenderer::create(reversed, 48000, 7, {.adapt_bed = true});
+        check(bool(adapted.renderer), "speaker bed adaptation setup");
+        DirectSpeakers input;
+        SceneFrameData data;
+        data.info = {7, 48000, 0, std::size(bed), {}};
+        for (const auto& speaker : nine_one_six_target()) {
+            const auto slot = input.layout.size();
+            const SignalId id{slot + 1};
+            input.layout.push_back({speaker.role, {}, 0});
+            input.signals.push_back(id);
+            auto& plane = data.planes.emplace_back(id, std::vector<float>(std::size(bed)));
+            plane.samples[slot] = -0.5f;
+        }
+        data.elements.push_back({kit, std::move(input)});
+        const auto output = render(*adapted.renderer, data);
+        for (const auto& [label, gains] : *table) {
+            const auto it = std::find_if(std::begin(bed), std::end(bed),
+                [&](const auto& b) { return std::string_view(std::get<0>(b)) == label; });
+            const auto slot = it - std::begin(bed);
+            for (std::size_t c = 0; c < gains.size(); ++c)
+                close(output.planes[gains.size() - 1 - c][slot], -0.5 * gains[c], 1e-6,
+                      "adapted bed matches Python EAR in host order");
+        }
     }
 }
 
@@ -1424,6 +1452,36 @@ void bed_surround_reference() {
           "each bed resolves its own native surround reference");
 }
 
+void bed_adaptation() {
+    using enum SpeakerRole;
+    auto setup = EarRenderer::create(make_layout(LayoutPreset::surround_5_1), 48000, 7, {.adapt_bed = true});
+    check(bool(setup.renderer), "adapted bed renderer");
+    // Native side reference, explicitly positioned custom source, second
+    // LFE and an identity route with an off-axis source position.
+    SceneFrameData data;
+    data.info = {7, 48000, 10, 4, {}};
+    data.planes = {{voice, {1, -1, .25f, -.25f}}, {drum, {.5f, -.5f, 1, -1}}};
+    DirectSpeakers input{{{surround_right, {}, 0}, {custom, PolarPosition{30, 0, 2}, 18},
+                          {lfe2, PolarPosition{-30, 0, 1}, 0}, {front_left, PolarPosition{90, 0, 1}, 0}},
+                         {voice, drum, voice, voice}, SurroundReference::side_pair,
+                         {{{10, 14, {IamfCurveShape::linear, 0, -12}}}, {{10, 14, {IamfCurveShape::step, -3}}}}};
+    data.elements = {{kit, input}};
+    auto& bed = std::get<DirectSpeakers>(data.elements[0].content);
+    bed.layout[1] = {surround_direct_left, {}, 0};
+    rejects(*setup.renderer, data, RenderError::missing_speaker);
+    bed.layout[1] = input.layout[1];
+    const auto out = render(*setup.renderer, data);
+    for (std::size_t n = 0; n < 4; ++n) {
+        const double gain = std::pow(10., (-3. - 3. * n) / 20.);
+        const double v = data.planes[0].samples[n] * gain;
+        close(out.planes[0][n], v + data.planes[1].samples[n] * gain, 1e-6, "bed gains on summed routes");
+        close(out.planes[1][n], v * .367322643855, 1e-6, "side reference front contribution");
+        close(out.planes[3][n], v, 1e-6, "second LFE only reaches the installed LFE");
+        close(out.planes[5][n], v * .930093584169, 1e-6, "side reference surround contribution");
+        check(out.planes[2][n] == 0 && out.planes[4][n] == 0, "no cross-feed to centre or opposite surround");
+    }
+}
+
 void python_ear_reference() {
     // Complete, delay-aligned ObjectRenderer PCM for these two tracks and
     // three four-sample ADM blocks. Python EAR 5bb17b4278e8e67f24f90efb7a81a8aea7aed4f3,
@@ -2024,6 +2082,7 @@ int main() {
         hoa_directions_and_polarity();
         identities();
         bed_surround_reference();
+        bed_adaptation();
         adm_direct_ear_reference();
         wide_and_height_targets_ear_reference();
         cartesian_ear_reference();

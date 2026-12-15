@@ -890,6 +890,24 @@ class DtsReaderTests(unittest.TestCase):
                 next(old.decode([self.hd_lcr]))
             self.assertEqual(failure.exception.status_name, "unsupported")
 
+    def test_hd_mixed_bed_adapts_from_native_and_owned_frames(self):
+        self.require("scene_render", minor=22)
+        if not (self.native_core or self.library.can_decode_dts_hd_expanded_sources()):
+            self.skipTest("requires DTS-HD expanded sources")
+        presentation = "native_hd_objects_v1" if self.native_core else "hd_objects_v1"
+        with self.library.dts_reader(presentation=presentation) as reader, \
+                self.library.renderer("5.1.2", sample_rate=48000, adapt_bed=True) as native, \
+                self.library.renderer("5.1.2", sample_rate=48000, adapt_bed=True) as owned:
+            first, second = reader.decode([self.hd_mixed])
+            for frame in (first, second):
+                with frame:
+                    scene = frame.copy()
+                    block = native.process(frame)
+                self.assertEqual(owned.process(scene), block)
+                self.assertEqual(block.planes[3], scene.planes[3])  # Only the LFE signal goes to LFE.
+                self.assertEqual(len(block.planes), 8)
+                self.assertTrue(all(any(p) for p in block.planes))
+
     @staticmethod
     def collect_dts(frames):
         result = []
@@ -1794,6 +1812,44 @@ class SceneTests(unittest.TestCase):
         bad = replace(element, hoa_components=(S.HoaComponent(0, 0), S.HoaComponent(1, -2), S.HoaComponent(1, 1)))
         with self.assertRaises(ooa.Error):
             ooa.render.create_native(self.library, replace(frame, elements=(bad,)))
+
+    def test_scene_bed_adaptation_capability(self):
+        supported = self.library.can_adapt_scene_bed()
+        self.assertEqual(supported, self.library.abi >= (1, 22) and self.library.capabilities()["scene_render"])
+        self.assertEqual(self.library.capability_report()["scene_adapt_bed"], supported)
+        for target, profile in (("2.0", "oamd"), ("binaural", "scene")):
+            with self.subTest(target=target, profile=profile), self.assertRaises(ValueError):
+                self.library.renderer(target, sample_rate=48000, profile=profile, adapt_bed=True)
+        with patch.object(self.library, "abi", (1, 21)):
+            self.assertFalse(self.library.can_adapt_scene_bed())
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.renderer("2.0", sample_rate=48000, adapt_bed=True)
+            self.assertEqual(missing.exception.feature, "scene_adapt_bed")
+
+    def test_scene_bed_adaptation_and_clone(self):
+        if not self.library.can_adapt_scene_bed():
+            self.skipTest("requires ABI 1.22 scene bed adaptation")
+        # Excite C, LFE and L separately. Stereo receives a phantom centre,
+        # no LFE, and an unchanged left channel.
+        roles = ("centre", "lfe", "front_left")
+        speakers = tuple(ooa.Speaker(ooa.ROLES.index(name), name, 0, None) for name in roles)
+        bed = ooa.scene.Element(7, "direct_speakers", (11, 12, 13), speakers)
+        planes = tuple(array.array("f", p) for p in ((1, 0, 0), (0, .5, 0), (0, 0, -.25)))
+        frame = ooa.scene.SceneFrame(0, 48000, 0, 3, (None, None), bed.signal_ids, planes, (bed,))
+        with self.library.renderer("2.0", sample_rate=48000) as strict:
+            with self.assertRaises(ooa.Error) as refused:
+                strict.process(frame)
+            self.assertEqual(refused.exception.status_name, "unsupported")
+        with self.library.renderer("2.0", sample_rate=48000, adapt_bed=True, cloneable=True) as source:
+            left, right = source.process(frame).planes
+            self.assertAlmostEqual(left[0], math.sqrt(.5), places=6)
+            self.assertEqual(left[0], right[0])
+            self.assertEqual((list(left[1:]), list(right[1:])), ([0, -.25], [0, 0]))
+            branch = source.clone(9)
+            self.addCleanup(branch.close)
+            reference = source.process(replace(frame, start_sample=3))
+        with branch:
+            self.assertEqual(branch.process(replace(frame, epoch=9, start_sample=3)), reference)
 
     def test_scene_clone_continues_gain_and_sample_clock(self):
         self.require("scene_render")

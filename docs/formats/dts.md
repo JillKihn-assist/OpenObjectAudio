@@ -200,6 +200,17 @@ ooa render movie.mp4 --stream 1 --dts-hd-objects --target binaural \
 
 `ooa capabilities` 对 DCA 报告 `dts_hd_seek` 和 `dts_hd_binaural_seek`，对原生对象报告 `dts_native_hd_seek` 和 `dts_native_hd_binaural_seek`。区间文件每行给出起点和长度，以补偿延迟、拼接编辑后的 PCM 帧计，从 0 起，可乱序或重复读取。上例先导出第 1 秒起的 0.25 秒，再导出开头 0.5 秒。首次建表需顺序处理全轨。报告中的 `checkpoint_frame` 对应第一段的编码流采样位置，预卷和读量累计各段，含解码重试。详见 [宿主索引](../HOST_API.md#dts-hd-对象的-c20-索引)。
 
+### 适配扬声器布局
+
+`ooa capabilities` 报告 `scene_adapt_bed=true` 时可用 `--adapt-bed` 将混合场景导出到缺少部分源声道的扬声器布局。例如将 7.1.4 床和独立对象直接渲染到立体声，或从 MKV 的第二条轨道导出 5.1。
+
+```sh
+ooa render input.dts --dts-native-objects --adapt-bed --target 2.0 --output stereo.wav
+ooa render input.mkv --stream 1 --dts-hd-objects --adapt-bed --target 5.1 --output surround.wav
+```
+
+该选项适用于 `--dts-native-objects`、`--dts-hd-objects` 和 `--dts-hd-mode1`，可与 `--ranges` 合用。源端先做对象与高度的逆折叠，再按[声道床适配规则](../rendering.md#声道床适配)混音。位置独立的对象始终按目标几何渲染。立体声省略 LFE。JSONL 的 `segment` 记录 `adapt_bed=true`。默认要求目标扬声器覆盖全部床角色。
+
 ## DTS-HD Objects v1
 
 ABI 1.14 的 `OOA_DTS_HD_OBJECTS_V1` 接受下列 48 kHz、每 AU 512 个样本的访问单元。每个对象保留自己的单声道波形和位置。渲染后的目标布局与原始波形数量分别报告。
@@ -267,7 +278,7 @@ ooa render input.dts --dts-hd-mode1 --target 7.1.4 --output room.wav
 ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-direct --output ears.wav
 ```
 
-`ooa capabilities` 的 `dts_hd_mode1_v1` 表示读取能力。渲染另查目标布局和滤波器。扬声器输出需要完整容纳床的角色。双耳使用 48 kHz 场景渲染器。按 ID 筛选仅对 DTS-UHD 对象开放。
+`ooa capabilities` 的 `dts_hd_mode1_v1` 表示读取能力。渲染另查目标布局和滤波器。默认扬声器输出需要完整容纳床的角色，也可显式[适配扬声器布局](#适配扬声器布局)。双耳使用 48 kHz 场景渲染器。按 ID 筛选仅对 DTS-UHD 对象开放。
 
 ### 帧结构和信号
 

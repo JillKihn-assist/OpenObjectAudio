@@ -494,8 +494,13 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
         auto s = input(cfg, c, OOA_END_FIELD(ooa_render_config, layout));
         if (s != OOA_OK)
             return s;
-        if (c.profile > OOA_OAMD_PROFILE ||
-            (c.required_flags && (c.profile != OOA_SCENE_PROFILE || c.required_flags != OOA_SCENE_CLONEABLE)))
+        const bool binaural = c.layout == OOA_BINAURAL;
+        uint32_t allowed_flags = 0;
+        if (c.profile == OOA_SCENE_PROFILE) {
+            allowed_flags = OOA_SCENE_CLONEABLE;
+            if (!binaural) allowed_flags |= OOA_SCENE_ADAPT_BED;
+        }
+        if (c.profile > OOA_OAMD_PROFILE || (c.required_flags & ~allowed_flags))
             return OOA_UNSUPPORTED;
         s = validate_native_selection(c, c.profile == OOA_OAMD_PROFILE);
         if (s != OOA_OK)
@@ -507,7 +512,6 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
         auto r = std::make_unique<ooa_renderer>();
         r->epoch = c.epoch;
         r->profile = c.profile;
-        const bool binaural = c.layout == OOA_BINAURAL;
         if (c.binaural_reserved || ((c.binaural_block_samples || c.binaural_filters) && !binaural))
             return OOA_INVALID_ARGUMENT;
         if (binaural) {
@@ -554,6 +558,7 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
             if (c.screen_known || c.cold_start_first_target)
                 return OOA_UNSUPPORTED;
             EarRendererOptions options;
+            options.adapt_bed = (c.required_flags & OOA_SCENE_ADAPT_BED) != 0;
             if (auto st = scene_options(c, options); st != OOA_OK)
                 return st;
             auto setup = EarRenderer::create(r->layout, c.sample_rate, c.epoch, options);

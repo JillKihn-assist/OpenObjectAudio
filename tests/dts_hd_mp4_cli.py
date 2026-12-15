@@ -145,10 +145,13 @@ class DtsHdMp4Tests(unittest.TestCase):
         self.schedule.write_text("".join(f"{start} {n}\n" for start, n in cuts), encoding="ascii")
         raw = self.work / "continuous.dts"
         raw.write_bytes(self.small.read_bytes() * 8)
-        for target, channels, seek in (("5.1", 6, "dts_hd_seek"), ("binaural", 2, "dts_hd_binaural_seek")):
+        targets = [("5.1", 6, "dts_hd_seek", ()), ("binaural", 2, "dts_hd_binaural_seek", ())]
+        if self.caps["scene_adapt_bed"]:
+            targets.append(("2.0", 2, "dts_hd_seek", ("--adapt-bed",)))
+        for target, channels, seek, routing in targets:
             if target == "binaural" and not self.caps["features"]["scene_binaural"]:
                 continue
-            full, _ = self.render(raw, target)
+            full, _ = self.render(raw, target, *routing)
             self.assertEqual(len(full), 8192 * channels * 4)
             expected = b"".join(clip(full, a, b, channels) for a, b in ((2, 59), (4612, 4741), (8064, 8192)))
             for version, (clock, edits, siblings, settings) in enumerate(cases):
@@ -157,7 +160,7 @@ class DtsHdMp4Tests(unittest.TestCase):
                     self.source.write_bytes(movie(*siblings, track, **settings)[0])
                     index = len(siblings)
                     select = ("--stream", str(index)) if index > 1 else ()
-                    pcm, report = self.render(self.source, target, *select)
+                    pcm, report = self.render(self.source, target, *routing, *select)
                     self.assertEqual((report[0]["stream"], report[0]["time_base"]), (index, [1, clock]))
                     self.assertEqual((report[-1]["packets"], report[-1]["exported_samples"]), (16, 314))
                     written = [w for r in report for w in r.get("written", ())]
@@ -166,7 +169,7 @@ class DtsHdMp4Tests(unittest.TestCase):
                     self.assertEqual(pcm, expected)
                     if not self.caps[seek]:
                         continue
-                    actual, report = self.render(self.source, target, *select, "--ranges", self.schedule,
+                    actual, report = self.render(self.source, target, *routing, *select, "--ranges", self.schedule,
                                                  "--interval", "512", "--max-checkpoints", "16")
                     requests = [r for r in report if r["type"] == "range"]
                     self.assertEqual([(r["start"], r["count"]) for r in requests], cuts)

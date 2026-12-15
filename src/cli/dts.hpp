@@ -25,6 +25,7 @@ struct DtsHdProfile {
 
 struct DtsOptions {
     const DtsHdProfile *hd{}; // Null selects DTS-UHD.
+    bool adapt_bed{};
     std::vector<uint8_t> object_ids;
     std::string ranges_file;
     uint64_t interval{24000};

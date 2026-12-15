@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "scene_binaural.hpp"
+#include "../nominal_speaker.hpp"
 
 extern "C" {
 #include <oar.h>
@@ -37,23 +38,6 @@ Speaker speaker(SpeakerRole role, double azimuth, double elevation = 0) {
 void quiet_backend_logs() {
     static std::once_flag once;
     std::call_once(once, [] { absl::SetMinLogLevel(absl::LogSeverityAtLeast::kWarning); });
-}
-
-// The direction of a bed channel without a virtual loudspeaker of its role:
-// its own position, else the nominal BS.2051 direction of the role.
-std::optional<PolarPosition> bed_direction(const Speaker& channel, SpeakerRole role) {
-    if (channel.position) return channel.position;
-    using enum SpeakerRole;
-    switch (role) {
-    case surround_left: return PolarPosition{110, 0, 1};
-    case surround_right: return PolarPosition{-110, 0, 1};
-    case back_centre: return PolarPosition{180, 0, 1};
-    case top_front_centre: return PolarPosition{0, 45, 1};
-    case top_middle_left: return PolarPosition{90, 45, 1};
-    case top_middle_right: return PolarPosition{-90, 45, 1};
-    case top_centre: return PolarPosition{0, 90, 1};
-    default: return std::nullopt;
-    }
 }
 
 bool has_loudspeaker(const SpeakerLayout& layout, SpeakerRole role) {
@@ -117,7 +101,7 @@ Adapted adapt(const SceneFrame& frame, const SpeakerLayout& layout) {
                                                                      {signal},
                                                                      SurroundReference::as_labelled,
                                                                      original.iamf_gains}});
-            } else if (const auto direction = bed_direction(original.layout[i], role)) {
+            } else if (const auto direction = detail::bed_direction(original.layout[i], role)) {
                 const AdmPolarState state{direction->azimuth, direction->elevation};
                 data.elements.push_back({unused_id(), MonoObject{signal, AdmPolarRamp{info.start_sample, info.start_sample,
                                                                                      state, state},

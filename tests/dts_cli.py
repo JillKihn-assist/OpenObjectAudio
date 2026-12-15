@@ -48,6 +48,21 @@ def lcr_rendered_sample(index):
     return [v / 2**23 for v in mix + tops]
 
 
+def lcr_surround_sample(index, retain_heights):
+    # The C/L/R objects coincide with their original speakers. For each
+    # side at 90°, resolve against 30° and 110° by the sine rule. Each rear
+    # at 135° sits between the surrounds at 110° and 250°.
+    left, right, centre, lfe, ls, rs, lb, rb, tfl, tfr, tbl, tbr = lcr_rendered_sample(index)
+    if not retain_heights:
+        left, right, lb, rb = left + tfl, right + tfr, lb + tbl, rb + tbr
+    a, b = math.sin(math.radians(20)), math.sin(math.radians(60))
+    front, side = a / math.hypot(a, b), b / math.hypot(a, b)
+    near, far = math.cos(math.radians(25)), math.sin(math.radians(25))
+    result = [left + front * ls, right + front * rs, centre, lfe,
+              side * ls + near * lb + far * rb, side * rs + near * rb + far * lb]
+    return result + [tfl, tfr, tbl, tbr] if retain_heights else result
+
+
 def source_pair(i):
     """XLL waveforms in object order, with the authored gain applied once."""
     first = (3000 + i) * (-1 if i & 1 else 1) / 32768 * GAIN
@@ -242,6 +257,67 @@ class DtsCliTests(unittest.TestCase):
                     for channel, plane in enumerate(pcm[8:], 2):
                         self.assertEqual(plane[512:], [hd_wave(channel, i, 1, 20) / 2**23 for i in range(512)])
 
+    def test_adapt_bed(self):
+        enabled = self.caps["abi_minor"] >= 22 and self.features["scene_render"]
+        self.assertIs(self.caps["scene_adapt_bed"], enabled)
+        path = self.work / "d0-51.dts"
+        profiles = []
+        if self.caps["dts_hd_expanded_sources"]:
+            profiles.append("--dts-hd-objects")
+        if self.caps["dts_native_core"]:
+            profiles.append("--dts-native-objects")
+        if not enabled:
+            for option in profiles:
+                self.invoke("render", path, option, "--adapt-bed", "--target", "2.0", "-o", self.wav, code=1)
+                self.assertFalse(self.wav.exists() or self.sidecar.exists())
+            return
+        for option in profiles:
+            with self.subTest(option=option):
+                _, segment, stereo = self.render(path, "2.0", option, "--adapt-bed")
+                self.assertIs(segment["adapt_bed"], True)
+                self.assertEqual([len(plane) for plane in stereo], [1024, 1024])
+                # In AU 2 the point returns to L. Centre and the near
+                # surround play at -3 dB, with no contribution from LFE.
+                for ch, samples in enumerate(stereo):
+                    for i, actual in enumerate(samples[512:]):
+                        left_or_right = (2 + ch) * 1301 + i
+                        centre_and_surround = (5 + ch) * 1301 + 2 * i
+                        value = left_or_right + centre_and_surround / math.sqrt(2)
+                        self.assertAlmostEqual(actual, (-1 if i & 1 else 1) * value / 2**23, delta=1e-9)
+                _, strict, pcm = self.render(path, "5.1", option)
+                self.assertNotIn("adapt_bed", strict)
+                self.assertEqual(self.render(path, "5.1", option, "--adapt-bed")[2], pcm)
+
+                layouts = ["5.1"]
+                if self.features["oamd_render"] or self.features["truehd_render"]:
+                    layouts.append("5.1.4")
+                for layout in layouts:
+                    _, _, pcm = self.render(self.work / "d0-lcr.dts", layout, option, "--adapt-bed")
+                    self.assertEqual([len(p) for p in pcm], [1024] * (6 if layout == "5.1" else 10))
+                    for i, samples in enumerate(zip(*pcm)):
+                        wanted = lcr_surround_sample(i, layout == "5.1.4")
+                        self.assertLess(max(abs(v - w) for v, w in zip(samples, wanted)), 1e-9)
+
+    def test_adapt_bed_ranges(self):
+        if not self.caps["scene_adapt_bed"]:
+            self.skipTest("speaker bed adaptation unavailable")
+        schedule = self.work / "slices.txt"
+        schedule.write_text("777 53\n500 20\n777 53\n", encoding="ascii")
+        path = self.work / "d3.dts"
+        for option, seek in (("--dts-hd-mode1", "dts_hd_seek"), ("--dts-hd-objects", "dts_hd_seek"),
+                             ("--dts-native-objects", "dts_native_hd_seek")):
+            if not self.caps[seek]:
+                continue
+            with self.subTest(option=option):
+                args = (path, "5.1.2", option, "--adapt-bed")
+                _, _, pcm = self.render(*args)
+                self.assertEqual(len(pcm), 8)
+                self.assertTrue(all(any(plane) for plane in pcm))
+                report, segment, part = self.render(*args, "--ranges", schedule, "--interval", "512")
+                self.assertIs(segment["adapt_bed"], True)
+                self.assertEqual([r["checkpoint_frame"] for r in report if r["type"] == "range"], [512, 0, 512])
+                self.assertEqual(part, [p[777:830] + p[500:520] + p[777:830] for p in pcm])
+
     def test_hd_expanded_sources(self):
         enabled = self.caps["abi_minor"] >= 15 and self.features["dts_decode"]
         self.assertIs(self.caps["dts_hd_expanded_sources"], enabled)
@@ -380,6 +456,12 @@ class DtsCliTests(unittest.TestCase):
 
     def test_hd_option_scope(self):
         path = self.work / "d3.dts"
+        self.invoke("inspect", path, "--dts-hd-objects", "--adapt-bed", code=2)
+        for flags in ((), ("--dts-uhd",), ("--dts-object", "1")):
+            self.invoke("render", self.objects, *flags, "--adapt-bed", "--target", "2.0", "-o", self.wav,
+                        code=2)
+        self.invoke("render", path, "--dts-native-objects", "--adapt-bed", "--target", "binaural",
+                    "-o", self.wav, code=2)
         self.invoke("inspect", path, "--dts-hd-objects", "--dts-hd-mode1", code=2)
         for option in ("--dts-hd-mode1", "--dts-hd-objects"):
             for command in (("tracks", path), ("programmes", path), ("capabilities",),

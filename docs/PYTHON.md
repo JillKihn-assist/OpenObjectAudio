@@ -193,7 +193,7 @@ DTS-UHD 的 `elements` 列出活跃点对象，每个元素按 `signal_ids` 绑�
 
 读取器在创建时复制选择，`reset()` 和 `clone()` 均保留它。每帧先仅启用所选 ID，再按码流规则展开活动组。组掩码的 0 位也会关闭直接选中的成员。当前帧缺席的 ID 对该帧没有贡献。多个活动对象可以共享同一 PCM 平面，各自使用独立的位置和增益。
 
-类型 7 在首次登记的索引范围内支持点的停用和恢复，每次传输的点数取 3 至 60 之间且非 2 的幂的整数。暂时停用的点保留元素，目标增益为零。同一对象的各点拥有独立的 `Element.id` 和运动轨迹，共享同一个信号 ID。通过 `scene.plane(element.signal_ids[0])` 可取得共用的 PCM 平面。
+类型 7 在首次登记的索引范围内支持点的停用和恢复。点数为 2 的幂时，索引位宽须能从[对象元数据](formats/dts-uhd-objects.md)唯一确定。暂时停用的点保留元素，目标增益为零。同一对象的各点拥有独立的 `Element.id` 和运动轨迹，共享同一个信号 ID。通过 `scene.plane(element.signal_ids[0])` 可取得共用的 PCM 平面。
 
 ```python
 with library.dts_reader(presentation="uhd_objects") as reader:
@@ -312,14 +312,29 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 
 ABI 1.9 预览版通过元素结构尾部传递 `gain_smoothing`。复制旧库交付的短视图时，Python 按 `written_size` 判断字段是否完整，缺省值为 0。重建含非零平滑系数的 `SceneFrame` 时，Python 设置 `OOA_FRAME_GAIN_SMOOTHING`。缺少该功能的旧库在 `frame_create` 时返回 `unsupported`，封装抛出 `ooa.Error`。
 
-`library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None, cloneable=False)` 创建 `ooa.render.Renderer`。扬声器目标包括 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4` 与 `9.1.6`，通用场景另有 `5.1.2-top-front`。`speakers` 给出输出顺序。
+`library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None, cloneable=False, adapt_bed=False)` 创建 `ooa.render.Renderer`。扬声器目标包括 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4` 与 `9.1.6`，通用场景另有 `5.1.2-top-front`。`speakers` 给出输出顺序。
 
 - `profile="scene"` 使用通用场景渲染器（`scene_render`）。`screen` 指定 ADM screenRef 与 screenEdgeLock 使用的实际屏幕，可用 `"default"`（BS.2076 默认屏幕）、`ooa.scene.PolarScreen`、`CartesianScreen` 或 `None`（保留原始位置）。`decorrelate=True` 为 ADM diffuse 启用 BS.2127 去相关，增加 255 样本直达声延迟和 511 样本尾音。含 diffuse 的对象需要启用此项。
 - `profile="oamd"` 使用原生 OAMD 渲染器（`oamd_render`），消费 `decoder(intent="scene", native=True)` 交付的原生帧。`native_profile` 可选 `s420-s448-v2`、`ooa-room-v1`、`ooa-isf-reference-v1` 或 `ooa-isf-916-approx-v1`。各算法的适用范围见[原生渲染合同](rendering-oamd.md)。
 
 `process(frame)` 返回 Python 自有的 `RenderedBlock`。`native_profile` 为实际执行的原生算法 ID，通用场景为 `None`。`delay_samples` 给出渲染器延迟，解码器延迟见 `StreamConfig.delay_samples`。`filter_tail` 沿用输入帧的滤波尾帧标记，渲染器 `drain()` 排出的尾音也带此标记。`drain()` 结束输入，交付剩余尾音，排空后返回 `None`。`reset(epoch)` 清空历史并接受该 epoch 的帧。
 
-`renderer.clone(epoch)` 适用于 `profile="scene"`。副本从下一样本继续，保留布局、增益平滑和滤波历史。扬声器渲染器默认可克隆。双耳场景需在创建时设置 `cloneable=True`，为静止听者保留滤波器输入历史和待交付音频。调用 `add_head_pose()` 后，克隆会返回 `unsupported`，直到 `reset(epoch)` 清空姿态与历史。
+`renderer.clone(epoch)` 适用于 `profile="scene"`。副本从下一样本继续，保留布局、声道床适配设置、增益平滑和滤波历史。扬声器渲染器默认可克隆。双耳场景需在创建时设置 `cloneable=True`，为静止听者保留滤波器输入历史和待交付音频。调用 `add_head_pose()` 后，克隆会返回 `unsupported`，直到 `reset(epoch)` 清空姿态与历史。
+
+### 声道床适配
+
+通用场景的扬声器输出默认要求声道床的每个角色都能匹配目标。ABI 1.22 起可用 `adapt_bed=True` 把 7.1.4 声道床和点对象一起渲染到 5.1 或立体声。匹配的声道直通，其余全频声道按显式位置或角色的标称方向分配给目标扬声器。LFE 只送至专用低频输出，立体声中省略。点对象继续按自身轨迹渲染。
+
+`library.can_adapt_scene_bed()` 对应 `library.capability_report()["scene_adapt_bed"]`。旧库或缺少通用场景渲染器时返回 `False`，请求适配会抛出 `ooa.CapabilityError`，其 `feature` 为 `"scene_adapt_bed"`。双耳输出及 `profile="oamd"` 有独立的路由规则，传入 `adapt_bed=True` 会抛出 `ValueError`。
+
+```python
+if library.can_adapt_scene_bed() and library.can_decode_dts_native_core():
+    with library.dts_reader(presentation="native_hd_objects_v1") as reader, \
+            library.renderer("2.0", sample_rate=48000, adapt_bed=True) as renderer:
+        for frame in reader.decode(ooa.read_chunks("objects.dts")):
+            with frame:
+                left, right = renderer.process(frame).planes
+```
 
 ### 双耳输出
 
@@ -383,5 +398,7 @@ ABI 1.19 测试使用单声道 `x96.dts` 和 6.1 声道 `xch.dts`，核对 96 kH
 ABI 1.20 测试使用双声道 `hra.dts`。三个 48 kHz 访问单元各含 512 个样本，左右声道分别携带不同子带的 XBR 修正。测试将分块解码的两路 PCM 在子帧内及 AU 边界处与 FFmpeg 9.1 `-flags +bitexact` 的 Q23 参考值比较，并逐样本核对预卷和半包克隆后的续读结果。
 
 ABI 1.21 测试使用自写的 48 kHz 5.1 声道 `express.dts`，三个 AU 各含 4,096 个样本。测试用五个音调和一路 LFE 的频谱核对声道路由。将首个 AU 预卷后，分别按完整 AU 读取或在第二个 AU 的一半处克隆，核对后两帧的字节偏移、元数据、样本时钟及六路 PCM 与连续分块解码的结果。
+
+ABI 1.22 测试用独立脉冲核对中置、LFE 和左前声道到立体声的路由，比较快照续读与连续渲染。D4 混合场景测试将 7.1.4 床和五个点对象渲染到 5.1.2，逐样本比较解码器原生帧与 Python 副本的输出。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

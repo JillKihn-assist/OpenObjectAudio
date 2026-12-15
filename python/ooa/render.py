@@ -13,8 +13,9 @@ import ctypes as C
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple, Union
 
-from . import (END, F64, I32, I64, OK, OUT_HEADER, P, SCENE_CLONEABLE, STAGES, STATUS_NAMES, U32, U64, Array, ClosedError,
-               DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, signed, sized, speaker, unsigned)
+from . import (END, F64, I32, I64, OK, OUT_HEADER, P, SCENE_ADAPT_BED, SCENE_CLONEABLE, STAGES, STATUS_NAMES, U32, U64,
+               Array, CapabilityError, ClosedError, DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, signed,
+               sized, speaker, unsigned)
 from .scene import (EDGES, ELEMENT_KINDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDATE_KINDS,
                     CartesianScreen, EndpointStruct, ExtentStruct, FractionStruct, HoaComponentStruct, IamfCurve,
                     IamfCurveStruct, IamfGainSubblockStruct, IamfGainTrackStruct, IamfPositionStruct, NativeFrame,
@@ -430,6 +431,10 @@ class Renderer:
     delayed by delay_samples and drain() returns the tail_samples after the
     last frame; without it a diffuse object raises ooa.Error.
 
+    For scene loudspeakers, adapt_bed=True (ABI 1.22) routes unmatched bed
+    channels by direction and omits LFE when the target has no LFE. By
+    default all bed speakers must match the output by identity.
+
     Layout "binaural" renders 48 kHz frames to the left and right ear through
     liboar (feature scene_binaural or oamd_binaural). The OAMD profile uses
     the selected native algorithm's 7.1.4 output as the virtual speaker feeds.
@@ -445,7 +450,7 @@ class Renderer:
                  native_profile: Optional[str] = None, cold_start_first_target: bool = False,
                  screen: Union[str, PolarScreen, CartesianScreen, None] = "default", decorrelate: bool = False,
                  binaural_block_samples: Optional[int] = None, binaural_filters: Optional[str] = None,
-                 cloneable: bool = False):
+                 cloneable: bool = False, adapt_bed: bool = False):
         if layout not in LAYOUTS:
             raise ValueError(f"layout must be one of {', '.join(LAYOUTS)}")
         if profile not in PROFILES:
@@ -459,12 +464,18 @@ class Renderer:
         if cloneable and profile != "scene":
             raise ValueError("cloneable needs profile scene")
         binaural = layout == "binaural"
+        if adapt_bed and (profile != "scene" or binaural):
+            raise ValueError("adapt_bed needs profile scene and a loudspeaker layout")
         if (binaural_block_samples is not None or binaural_filters is not None) and not binaural:
             raise ValueError("binaural_block_samples and binaural_filters need layout binaural")
         block = 256 if binaural_block_samples is None else unsigned("binaural_block_samples", binaural_block_samples, 32)
         if binaural and not 32 <= block <= 16384:
             raise ValueError("binaural_block_samples must be 32 to 16384")
-        library.require(f"{profile}_binaural" if binaural else f"{profile}_render")
+        if adapt_bed:
+            if not library.can_adapt_scene_bed():
+                raise CapabilityError("scene_adapt_bed")
+        else:
+            library.require(f"{profile}_binaural" if binaural else f"{profile}_render")
         self.library = library
         self.layout = layout
         self._handle = P()
@@ -472,6 +483,8 @@ class Renderer:
         if cloneable:
             library._entry("renderer_clone")
             config.required_flags = SCENE_CLONEABLE
+        if adapt_bed:
+            config.required_flags |= SCENE_ADAPT_BED
         config.profile = PROFILES[profile]
         config.sample_rate = unsigned("sample_rate", sample_rate, 32)
         config.epoch = unsigned("epoch", epoch, 64)

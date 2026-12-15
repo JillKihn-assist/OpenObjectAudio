@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/renderer.hpp"
 #include "../adm_screen.hpp"
+#include "../nominal_speaker.hpp"
 #include "../sample_interpolation.hpp"
 
 #include <ear/bs2051.hpp>
@@ -213,33 +214,6 @@ bool finite_pcm(const Planes& planes) {
     return std::all_of(planes.begin(), planes.end(), [](const auto& plane) {
         return std::all_of(plane.begin(), plane.end(), [](float x) { return std::isfinite(x); });
     });
-}
-
-// Channels route by role. IAMF gains, summed in dB, scale every channel.
-void render_bed(const DirectSpeakers& bed, const SceneFrame& frame, RenderedAudio& out) {
-    std::vector<float> gain;
-    if (!bed.iamf_gains.empty()) {
-        gain.resize(out.info.sample_count);
-        for (std::uint32_t n = 0; n < out.info.sample_count; ++n) {
-            double db = 0.0;
-            for (const auto& track : bed.iamf_gains) db += iamf_gain_db_at(track, out.info.start_sample + n);
-            gain[n] = static_cast<float>(std::pow(10.0, db / 20.0));
-        }
-    }
-    for (std::size_t i = 0; i < bed.layout.size(); ++i) {
-        const auto role = bed.playback_role(i);
-        auto target = std::find_if(out.layout.begin(), out.layout.end(), [&](const Speaker& speaker) {
-            return role == speaker.role && bed.layout[i].custom_id == speaker.custom_id;
-        });
-        if (target == out.layout.end()) throw RenderError::missing_speaker;
-        const auto& signal = frame.plane(bed.signals[i])->samples;
-        auto& plane = out.planes[target - out.layout.begin()];
-        if (gain.empty()) {
-            mix(signal, plane);
-        } else {
-            for (std::size_t n = 0; n < signal.size(); ++n) plane[n] += signal[n] * gain[n];
-        }
-    }
 }
 
 void gains_at(const Gains& first, const Gains& last, std::uint64_t phase,
@@ -1069,6 +1043,57 @@ struct AdmDirectCalculator {
     }
 };
 
+// Identity routes bypass the panner. Missing roles use the same direct
+// calculator as ADM, with a direction but no authored pack or labels.
+void render_bed(const DirectSpeakers& bed, const SceneFrame& frame, RenderedAudio& out,
+                AdmDirectCalculator* fallback) {
+    std::vector<float> gain;
+    if (!bed.iamf_gains.empty()) {
+        gain.resize(out.info.sample_count);
+        for (std::uint32_t n = 0; n < out.info.sample_count; ++n) {
+            double db = 0.0;
+            for (const auto& track : bed.iamf_gains) db += iamf_gain_db_at(track, out.info.start_sample + n);
+            gain[n] = static_cast<float>(std::pow(10.0, db / 20.0));
+        }
+    }
+    for (std::size_t i = 0; i < bed.layout.size(); ++i) {
+        const auto role = bed.playback_role(i);
+        const auto& source = bed.layout[i];
+        const auto& signal = frame.plane(bed.signals[i])->samples;
+        const auto add = [&](std::size_t channel, float weight) {
+            auto& plane = out.planes[channel];
+            if (gain.empty()) {
+                mix(signal, plane, weight);
+            } else {
+                for (std::size_t n = 0; n < signal.size(); ++n)
+                    plane[n] += signal[n] * gain[n] * weight;
+            }
+        };
+        const auto target = std::find_if(out.layout.begin(), out.layout.end(), [&](const Speaker& speaker) {
+            return speaker.role == role && speaker.custom_id == source.custom_id;
+        });
+        if (target != out.layout.end()) {
+            add(target - out.layout.begin(), 1.0f);
+            continue;
+        }
+        if (!fallback) throw RenderError::missing_speaker;
+        if (role == SpeakerRole::lfe || role == SpeakerRole::lfe2) {
+            // LFE has no directional fallback, even for a positioned subwoofer.
+            const auto sub = std::ranges::find(out.layout, SpeakerRole::lfe, &Speaker::role);
+            if (sub != out.layout.end()) add(sub - out.layout.begin(), 1.0f);
+            continue;
+        }
+        const auto direction = detail::bed_direction(source, role);
+        if (!direction) throw RenderError::missing_speaker;
+        ear::DirectSpeakersTypeMetadata metadata;
+        metadata.position = ear::PolarSpeakerPosition{direction->azimuth, direction->elevation, 1.};
+        fallback->calculator.calculate(metadata, fallback->gains, [](const ear::Warning&) {});
+        for (std::size_t c = 0; c < fallback->targets.size(); ++c)
+            if (fallback->gains[c] != 0.0)
+                add(fallback->targets[c], static_cast<float>(fallback->gains[c]));
+    }
+}
+
 // A seek point shares the qualified geometry. Its mutable libear calculators
 // and HOA tables are private and built only when rendering resumes.
 template <class Calculator>
@@ -1101,7 +1126,7 @@ struct EarRenderer::HoaDecoder : Panner<HoaCalculator> {
 
 EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch,
                          const EarRendererOptions& options)
-    : target_(std::move(target)), sample_rate_(sample_rate), epoch_(epoch) {
+    : target_(std::move(target)), sample_rate_(sample_rate), epoch_(epoch), adapt_bed_(options.adapt_bed) {
     if (auto layout = panner_layout(target_)) {
         if (options.screen) layout->screen = detail::adm_screen_edges(*options.screen);
         auto profile = std::make_shared<const PannerLayout>(std::move(*layout));
@@ -1122,7 +1147,8 @@ EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::u
 }
 
 EarRenderer::EarRenderer(const EarRenderer& source, std::uint64_t new_epoch)
-    : target_(source.target_), sample_rate_(source.sample_rate_), epoch_(new_epoch), next_sample_(source.next_sample_) {
+    : target_(source.target_), sample_rate_(source.sample_rate_), epoch_(new_epoch), next_sample_(source.next_sample_),
+      adapt_bed_(source.adapt_bed_) {
     if (source.objects_) objects_ = std::make_unique<ObjectPanner>(*source.objects_);
     if (source.adm_direct_) adm_direct_ = std::make_unique<AdmDirectPanner>(*source.adm_direct_);
     if (source.hoa_) hoa_ = std::make_unique<HoaDecoder>(*source.hoa_);
@@ -1141,11 +1167,11 @@ RendererSetup EarRenderer::create(SpeakerLayout target, std::uint32_t sample_rat
     if (!validate_layout(target)) return {RenderError::invalid_layout, {}};
     if (sample_rate == 0) return {RenderError::invalid_sample_rate, {}};
     if (options.screen && !is_valid(*options.screen)) return {RenderError::invalid_screen, {}};
-    // Decorrelation filters are designed for BS.2051 loudspeaker names.
-    if (options.decorrelate && !panner_layout(target)) return {RenderError::unsupported_object_layout, {}};
     try {
         auto renderer =
             std::unique_ptr<EarRenderer>(new EarRenderer(std::move(target), sample_rate, epoch, options));
+        if ((options.decorrelate || options.adapt_bed) && !renderer->supports_adm_direct_speakers())
+            return {RenderError::unsupported_object_layout, {}};
         return {RenderError::none, std::move(renderer)};
     } catch (const std::bad_alloc&) {
         throw;
@@ -1184,7 +1210,7 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
                 objects_->get().render(element.id, *object, frame, *buffer, out, diffuse ? &*diffuse : nullptr,
                                        previous.objects_->history, next_gains);
             } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
-                render_bed(*bed, frame, out);
+                render_bed(*bed, frame, out, adapt_bed_ ? &adm_direct_->get() : nullptr);
             } else if (const auto* hoa = std::get_if<HoaScene>(&element.content)) {
                 if (!hoa_) return {RenderError::unsupported_hoa, {}, element.id};
                 hoa_->get().render(*hoa, frame, out);

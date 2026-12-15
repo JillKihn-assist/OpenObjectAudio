@@ -36,6 +36,9 @@ struct EarRendererOptions {
     // Without it, an object with nonzero diffuse returns
     // diffuse_without_decorrelation.
     bool decorrelate = false;
+    // Preserve identity matches and route missing bed channels by direction
+    // on qualified loudspeaker layouts. LFE needs a dedicated output.
+    bool adapt_bed = false;
 };
 
 struct RendererSetup {
@@ -104,6 +107,7 @@ private:
     std::uint64_t epoch_;
     std::optional<std::int64_t> next_sample_;
     bool drained_{};
+    bool adapt_bed_{};
     std::unique_ptr<ObjectPanner> objects_;
     std::unique_ptr<AdmDirectPanner> adm_direct_;
     std::unique_ptr<Decorrelator> decorrelator_;

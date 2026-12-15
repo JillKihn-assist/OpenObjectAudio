@@ -61,7 +61,7 @@ void usage() {
                  "ooa inspect INPUT [--stream N] [--programme N | --presentation ID] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa inspect INPUT.dts (--dts-hd-mode1 | --dts-hd-objects | --dts-native-objects) [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render INPUT.dts (--dts-hd-mode1 | --dts-hd-objects | --dts-native-objects) --target LAYOUT "
-                 "[--binaural-filters NAME] --output FILE.wav [--overwrite]\n"
+                 "[--adapt-bed | --binaural-filters NAME] --output FILE.wav [--overwrite]\n"
                  "--dts-hd-mode1 selects the experimental OOA Mode 1 v1 model for DTS-HD "
                  "(7.1.4 bed and point objects).\n"
                  "--dts-hd-objects selects experimental OOA HD Objects v1 for DTS-HD, adding 5.1 with one point\n"
@@ -69,6 +69,7 @@ void usage() {
                  "reads LCR components and mixed fold modes. hd_position_ids lists points with approximate folds\n"
                  "when hd_fold is position or mixed. hd_declarations counts sources before expansion.\n"
                  "--dts-native-objects selects the native Core and XLL decoders for HD objects.\n"
+                 "--adapt-bed pans missing DTS-HD bed channels to the target speakers. Stereo omits LFE.\n"
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render INPUT.dtsuhd [--dts-uhd] --target LAYOUT [--binaural-filters NAME] "
                  "--output FILE.wav [--overwrite]\n"
@@ -143,7 +144,8 @@ Options parse(int argc, char **argv) {
             "native-profile", po::value<std::string>(), "native OAMD rendering algorithm")(
             "binaural-filters", po::value(&o.binaural_filters), "named filter set of a binaural render");
     if (render)
-        flags.add_options()("ranges", po::value<std::string>(), "DTS scene PCM ranges after edits")(
+        flags.add_options()("adapt-bed", po::bool_switch(&o.dts.adapt_bed), "adapt DTS-HD bed to target speakers")(
+            "ranges", po::value<std::string>(), "DTS scene PCM ranges after edits")(
             "interval", po::value<int64_t>(), "checkpoint interval in decoded PCM frames")(
             "max-checkpoints", po::value<int64_t>(), "maximum retained checkpoints including the origin");
     po::positional_options_description position;
@@ -216,6 +218,8 @@ Options parse(int argc, char **argv) {
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
     if (render && !targets.contains(o.target)) throw po::error("unknown target layout");
+    if (o.dts.adapt_bed && (!o.dts.hd || o.target == "binaural"))
+        throw po::error("--adapt-bed requires a DTS-HD object presentation and speaker target");
     if (vars.count("binaural-filters") && (o.target != "binaural" || o.binaural_filters.empty()))
         throw po::error("--binaural-filters names a filter set for --target binaural");
     if (vars.count("native-profile")) {
@@ -443,6 +447,9 @@ bool dts_selection_supported(const ooa_api_v1 &api) {
 bool dts_hd_supported(const ooa_api_v1 &api, const DtsHdProfile &profile) {
     return api.abi_minor >= profile.abi_minor && supports(api, OOA_CAP_DTS_DECODE, profile.query_flag);
 }
+bool scene_adapt_bed_supported(const ooa_api_v1 &api) {
+    return api.abi_minor >= 22 && supports(api, OOA_CAP_SCENE_RENDER, OOA_SCENE_ADAPT_BED);
+}
 bool dts_hd_seek_supported(const ooa_api_v1 &api, bool binaural, const DtsHdProfile &profile = hd_objects) {
 #ifdef OOA_CLI_DTS
     return api.abi_minor >= 16 && api.dts_preroll && api.renderer_clone &&
@@ -498,6 +505,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
         if (truehd_rate_supported(api, rate)) rates.emplace_back(rate);
     object report = {{"type", "capabilities"},
                      {"truehd_compatibility_rates", std::move(rates)},
+                     {"scene_adapt_bed", scene_adapt_bed_supported(api)},
                      {"dts_hd_expanded_sources", dts_hd_expanded_sources(api)},
                      {"dts_uhd_object_selection", dts_selection_supported(api)},
                      {"dts_native_core", dts_hd_supported(api, native_objects)},
@@ -817,6 +825,7 @@ class Consumer {
     }
     void configure_renderer(uint32_t profile, uint32_t sample_rate) {
         auto rc = sized<ooa_render_config>();
+        if (options_.dts.adapt_bed) rc.required_flags = OOA_SCENE_ADAPT_BED;
         rc.epoch = epoch_;
         rc.profile = profile;
         rc.native_profile_known = options_.native_profile.has_value();
@@ -966,6 +975,7 @@ class Consumer {
                            {"target", render_ ? value(options_.target) : value(nullptr)}};
             if (render_ && (options_.dts_scene || options_.target == "binaural"))
                 segment["render_profile"] = info.profile == OOA_SCENE_PROFILE ? "scene" : "oamd";
+            if (options_.dts.adapt_bed) segment["adapt_bed"] = true;
             if (options_.target == "binaural") {
                 segment["virtual_layout"] = info.profile == OOA_SCENE_PROFILE ? "9.1.6" : "7.1.4";
                 segment["binaural_filters"] = options_.binaural_filters;
@@ -1059,6 +1069,8 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
     }
     if (options.command == "render" && !supports(api, OOA_CAP_SCENE_RENDER))
         throw std::runtime_error("DTS rendering requires the scene renderer (OOA_LIBEAR_PREFIX)");
+    if (options.dts.adapt_bed && !scene_adapt_bed_supported(api))
+        throw std::runtime_error("--adapt-bed requires libooa ABI 1.22 with speaker bed adaptation");
     if (options.target == "binaural") {
         if (!supports(api, OOA_CAP_SCENE_BINAURAL))
             throw std::runtime_error("this libooa has no scene binaural renderer");

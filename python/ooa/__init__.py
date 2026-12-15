@@ -60,6 +60,7 @@ DTS_NATIVE_X96 = 256
 DTS_NATIVE_XCH = 512
 DTS_NATIVE_HRA = 1024
 DTS_NATIVE_EXPRESS = 2048
+SCENE_ADAPT_BED = 4096
 BASE_AUDIO = 1
 INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
@@ -457,6 +458,11 @@ class Library:
         """Whether the native DTS backend can snapshot its supported presentations."""
         return "dts_clone" in self._calls and self._dts_capability(18, DTS_NATIVE_CORE | SCENE_CLONEABLE)
 
+    def can_adapt_scene_bed(self) -> bool:
+        """Whether the scene renderer can adapt a channel bed to another speaker layout."""
+        return self.abi >= (1, 22) and bool(self._capability(
+            FEATURES.index("scene_render"), required_flags=SCENE_ADAPT_BED).supported)
+
     def can_clone(self, feature: str) -> bool:
         """Whether this library supports snapshots of the given reader or scene renderer."""
         if feature not in ("dts_uhd_objects", "scene_render", "scene_binaural"):
@@ -486,6 +492,7 @@ class Library:
         truehd, truehd_profiles = profiles(TRUEHD_RENDER)
         uhd = self.can_clone("dts_uhd_objects")
         return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
+                "scene_adapt_bed": self.can_adapt_scene_bed(),
                 "dts_hd_mode1_v1": self.can_decode_dts_mode1(),
                 "dts_hd_objects_v1": self.can_decode_dts_hd_objects(),
                 "dts_hd_expanded_sources": self.can_decode_dts_hd_expanded_sources(),
@@ -512,13 +519,13 @@ class Library:
     def renderer(self, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: str | None = None, cold_start_first_target: bool = False, screen="default",
                  decorrelate: bool = False, binaural_block_samples: int | None = None,
-                 binaural_filters: str | None = None, cloneable: bool = False):
+                 binaural_filters: str | None = None, cloneable: bool = False, adapt_bed: bool = False):
         """A scene or native OAMD renderer for a named layout. See ooa.render.Renderer."""
         from .render import Renderer
         return Renderer(self, layout, sample_rate=sample_rate, epoch=epoch, profile=profile,
                         native_profile=native_profile, cold_start_first_target=cold_start_first_target,
                         screen=screen, decorrelate=decorrelate, binaural_block_samples=binaural_block_samples,
-                        binaural_filters=binaural_filters, cloneable=cloneable)
+                        binaural_filters=binaural_filters, cloneable=cloneable, adapt_bed=adapt_bed)
 
     def binaural_filters(self):
         """The named sets of binaural filters in the library (feature oar_render), as

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "oamd_gains.hpp"
+#include "../nominal_speaker.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,8 +29,8 @@ SpeakerLayout make_oamd_layout(OamdLayout preset) {
     }
     case OamdLayout::surround_5_1_4: {
         auto layout = make_layout(LayoutPreset::itu_2_5_0);
-        layout.push_back({Role::top_rear_left, PolarPosition{135, 30, 1}, 0});
-        layout.push_back({Role::top_rear_right, PolarPosition{-135, 30, 1}, 0});
+        layout.push_back(detail::nominal_speaker(Role::top_rear_left));
+        layout.push_back(detail::nominal_speaker(Role::top_rear_right));
         return layout;
     }
     case OamdLayout::surround_7_1_4: {
@@ -42,14 +43,14 @@ SpeakerLayout make_oamd_layout(OamdLayout preset) {
     case OamdLayout::surround_9_1_6: {
         // S448 Table A.9 gives these speakers BS.2051 positions M+60, U+030, U+90 and U+135.
         auto layout = make_oamd_layout(OamdLayout::surround_7_1);
-        layout.push_back({Role::wide_left, PolarPosition{60, 0, 1}, 0});
-        layout.push_back({Role::wide_right, PolarPosition{-60, 0, 1}, 0});
-        layout.push_back({Role::top_front_left, PolarPosition{30, 30, 1}, 0});
-        layout.push_back({Role::top_front_right, PolarPosition{-30, 30, 1}, 0});
-        layout.push_back({Role::top_side_left, PolarPosition{90, 30, 1}, 0});
-        layout.push_back({Role::top_side_right, PolarPosition{-90, 30, 1}, 0});
-        layout.push_back({Role::top_rear_left, PolarPosition{135, 30, 1}, 0});
-        layout.push_back({Role::top_rear_right, PolarPosition{-135, 30, 1}, 0});
+        layout.push_back(detail::nominal_speaker(Role::wide_left));
+        layout.push_back(detail::nominal_speaker(Role::wide_right));
+        layout.push_back(detail::nominal_speaker(Role::top_front_left));
+        layout.push_back(detail::nominal_speaker(Role::top_front_right));
+        layout.push_back(detail::nominal_speaker(Role::top_side_left));
+        layout.push_back(detail::nominal_speaker(Role::top_side_right));
+        layout.push_back(detail::nominal_speaker(Role::top_rear_left));
+        layout.push_back(detail::nominal_speaker(Role::top_rear_right));
         return layout;
     }
     }

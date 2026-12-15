@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/speaker_layout.hpp"
+#include "nominal_speaker.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -33,10 +34,6 @@ bool same_position(const Speaker& a, const Speaker& b) noexcept {
                       ac.y / scale - bc.y / scale,
                       ac.z / scale - bc.z / scale) <= 1e-9;
 }
-
-Speaker positioned(SpeakerRole role, double azimuth, double elevation = 0.0) {
-    return {role, PolarPosition{azimuth, elevation, 1.0}, 0};
-}
 } // namespace
 
 bool is_valid(CartesianPosition p) noexcept {
@@ -68,31 +65,31 @@ std::optional<PolarPosition> to_polar(CartesianPosition p) noexcept {
 }
 
 SpeakerLayout make_layout(LayoutPreset preset) {
-    SpeakerLayout speakers{positioned(SpeakerRole::front_left, 30.0),
-                           positioned(SpeakerRole::front_right, -30.0)};
+    using detail::nominal_speaker;
+    SpeakerLayout speakers{nominal_speaker(SpeakerRole::front_left), nominal_speaker(SpeakerRole::front_right)};
     if (preset == LayoutPreset::stereo) return speakers;
-    speakers.push_back(positioned(SpeakerRole::centre, 0.0));
-    speakers.push_back({SpeakerRole::lfe, std::nullopt, 0});
+    speakers.push_back(nominal_speaker(SpeakerRole::centre));
+    speakers.push_back(nominal_speaker(SpeakerRole::lfe));
     if (preset == LayoutPreset::surround_7_1_2_top_side) {
-        speakers.push_back(positioned(SpeakerRole::side_left, 90.0));
-        speakers.push_back(positioned(SpeakerRole::side_right, -90.0));
-        speakers.push_back(positioned(SpeakerRole::rear_left, 135.0));
-        speakers.push_back(positioned(SpeakerRole::rear_right, -135.0));
+        speakers.push_back(nominal_speaker(SpeakerRole::side_left));
+        speakers.push_back(nominal_speaker(SpeakerRole::side_right));
+        speakers.push_back(nominal_speaker(SpeakerRole::rear_left));
+        speakers.push_back(nominal_speaker(SpeakerRole::rear_right));
     } else {
-        speakers.push_back(positioned(SpeakerRole::surround_left, 110.0));
-        speakers.push_back(positioned(SpeakerRole::surround_right, -110.0));
+        speakers.push_back(nominal_speaker(SpeakerRole::surround_left));
+        speakers.push_back(nominal_speaker(SpeakerRole::surround_right));
     }
     switch (preset) {
     case LayoutPreset::surround_5_1:
         break;
     case LayoutPreset::itu_2_5_0:
-        speakers.push_back(positioned(SpeakerRole::top_front_left, 30.0, 30.0));
-        speakers.push_back(positioned(SpeakerRole::top_front_right, -30.0, 30.0));
+        speakers.push_back(nominal_speaker(SpeakerRole::top_front_left));
+        speakers.push_back(nominal_speaker(SpeakerRole::top_front_right));
         break;
     case LayoutPreset::surround_5_1_2_top_side:
     case LayoutPreset::surround_7_1_2_top_side:
-        speakers.push_back(positioned(SpeakerRole::top_side_left, 90.0, 30.0));
-        speakers.push_back(positioned(SpeakerRole::top_side_right, -90.0, 30.0));
+        speakers.push_back(nominal_speaker(SpeakerRole::top_side_left));
+        speakers.push_back(nominal_speaker(SpeakerRole::top_side_right));
         break;
     default:
         throw std::invalid_argument("unknown speaker layout preset");

@@ -113,6 +113,7 @@ void export_ranges(const Index &index, std::ifstream &source, std::ifstream &sch
                          {"target", target}, {"render_profile", "scene"}, {"speakers", std::move(speakers)},
                          {"delay_samples", index.delay_samples()}, {"delay_compensated", true}};
     if (target == "binaural") segment["binaural_filters"] = filters;
+    if (options.adapt_bed) segment["adapt_bed"] = true;
     emit(report, std::move(segment));
     std::vector<Plane> planes(index.channels());
     const auto write = [&](const ooa_render_result &, std::span<const float> pcm, uint32_t first, uint32_t count) {
@@ -182,6 +183,7 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
                              wave, report);
     }
     config.sample_rate = 48000;
+    if (options.adapt_bed) config.required_flags = OOA_SCENE_ADAPT_BED;
     ooa::DtsHdSeekIndex index(config, dts_reader_config(api, options), options.interval, options.max_checkpoints);
     std::optional<PacketSeekSource> packets;
     if (hd) {

@@ -45,6 +45,12 @@ static void test_scene_capabilities(void) {
         for (size_t j = 0; j < sizeof(flags) / sizeof(flags[0]); ++j) {
             query.required_flags = flags[j];
             CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == available);
+            query.required_flags |= OOA_SCENE_ADAPT_BED;
+            if (features[i] == OOA_CAP_SCENE_RENDER) {
+                CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == available);
+            } else {
+                CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+            }
         }
         query.required_flags |= UINT32_C(0x80000000);
         CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
@@ -58,12 +64,25 @@ static void test_scene_capabilities(void) {
     config.required_flags = OOA_SCENE_CLONEABLE;
     ooa_renderer* renderer = NULL;
     CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
+    config.required_flags = OOA_SCENE_ADAPT_BED;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
     if (supported(OOA_CAP_OAMD_RENDER)) {
         config.required_flags = 0;
         CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
         copy = renderer;
         CHECK(api.renderer_clone(renderer, 1, &copy) == OOA_UNSUPPORTED && !copy);
         api.renderer_destroy(renderer);
+    }
+    config.profile = OOA_SCENE_PROFILE;
+    config.layout = OOA_BINAURAL;
+    config.required_flags = OOA_SCENE_ADAPT_BED | OOA_SCENE_CLONEABLE;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
+    config.layout = OOA_STEREO;
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        CHECK(api.renderer_create(&config, &renderer) == OOA_OK && renderer);
+        api.renderer_destroy(renderer);
+    } else {
+        CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
     }
 }
 
