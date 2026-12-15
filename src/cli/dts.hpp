@@ -30,6 +30,7 @@ struct DtsOptions {
     bool adapt_bed{};
     std::vector<uint8_t> object_ids;
     uint32_t source_index{}; // UHD type 7 index-width flag, zero for automatic detection.
+    uint32_t scale{}; // UHD presentation scale mapping, zero for strict decoding.
     std::string ranges_file;
     uint64_t interval{24000};
     size_t max_checkpoints{128};

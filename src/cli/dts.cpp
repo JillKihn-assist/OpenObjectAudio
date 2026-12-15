@@ -128,6 +128,16 @@ std::vector<Window> dts_windows(const DtsTrack &track, uint32_t movie_clock) {
     return windows;
 }
 
+namespace {
+const char *scale_name(uint32_t mode) {
+    switch (mode) {
+    case OOA_DTS_UHD_SCALE_TABLE_25: return "table-25";
+    case OOA_DTS_UHD_SCALE_TEXT_19: return "text-19";
+    default: throw std::runtime_error("unknown DTS-UHD presentation scale mapping");
+    }
+}
+} // namespace
+
 json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_t sample_rate,
                        const DtsHdInput *hd) {
     json::object row{{"type", "input"}, {"codec", options.hd ? options.hd->codec : "dts_uhd"},
@@ -150,6 +160,7 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
     if (!options.object_ids.empty()) row["dts_object_ids"] = json::value_from(options.object_ids);
     if (options.source_index)
         row["dts_source_index"] = options.source_index == OOA_DTS_UHD_INDEX_LAST ? "last-index" : "count";
+    if (options.scale) row["dts_scale"] = scale_name(options.scale);
     if (track) {
         row["format"] = "dts-uhd-mp4";
         row["track_id"] = track->track_id;
@@ -165,6 +176,23 @@ json::array object_ids(std::span<const uint32_t> words) {
     for (size_t id = 0; id < words.size() * 32; ++id)
         if (words[id / 32] & (uint32_t{1} << (id % 32))) ids.emplace_back(id);
     return ids;
+}
+
+json::object presentation_scale(const ooa_dts_info &dts, const ooa_frame_info &info) {
+    const auto &outputs = info.output_gains;
+    if (info.written_size < offsetof(ooa_frame_info, output_gains) + sizeof(outputs) ||
+        outputs.count != std::size(dts.uhd_scale_codes))
+        throw std::runtime_error("incomplete DTS-UHD presentation gains");
+    // Both arrays use 2, 5, 7 and 11 full-band channels in that order.
+    // Preserve omitted codes alongside their gains resolved by the decoder.
+    json::array codes, gains;
+    const auto *data = static_cast<const unsigned char *>(outputs.data);
+    for (uint32_t i = 0; i < outputs.count; ++i) {
+        const auto *entry = reinterpret_cast<const ooa_output_gain *>(data + size_t(i) * outputs.stride);
+        codes.push_back(dts.uhd_scale_mask & (1u << i) ? json::value(dts.uhd_scale_codes[i]) : nullptr);
+        gains.emplace_back(entry->gain);
+    }
+    return {{"mode", scale_name(dts.uhd_scale_mode)}, {"codes", std::move(codes)}, {"gains", std::move(gains)}};
 }
 
 json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_info &info, bool standalone_xll) {
@@ -227,6 +255,9 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
         row["dts_available_ids"] = object_ids(dts.available_ids);
         row["dts_active_ids"] = object_ids(dts.active_ids);
     }
+    if (dts.written_size >= offsetof(ooa_dts_info, uhd_scale_codes) + sizeof(dts.uhd_scale_codes) &&
+        dts.uhd_scale_mode)
+        row["presentation_scale"] = presentation_scale(dts, info);
     return row;
 }
 } // namespace
@@ -263,7 +294,7 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
             config.express_presentation = *options.express_presentation;
         }
     } else {
-        config = ooa::dts_uhd_config(options.object_ids, options.source_index);
+        config = ooa::dts_uhd_config(options.object_ids, options.source_index, options.scale);
     }
     return config;
 }

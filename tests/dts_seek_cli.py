@@ -20,6 +20,7 @@ class DtsSeekTests(unittest.TestCase):
         cls.features = caps["features"]
         cls.selection = caps["dts_uhd_object_selection"]
         cls.source_index = caps["dts_uhd_source_index"]
+        cls.scale = caps["dts_uhd_presentation_scale"]
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -43,21 +44,23 @@ class DtsSeekTests(unittest.TestCase):
         return wave[offset:offset+size], wav_payload(self.wav), rows(self.report.read_text(encoding="utf-8"))
 
     def compare(self, source, cuts, *options, target="5.1.2", rate=48000, seek=(), object_ids=(),
-                source_index=None):
+                source_index=None, scale=None):
         options += tuple(f"--dts-object={value}" for value in object_ids)
         if source_index:
             options += ("--dts-source-index", source_index)
-        fmt, pcm, report = self.render(source, target, *options)
-        self.assertEqual(report[0].get("dts_object_ids"), list(object_ids) or None)
-        self.assertEqual(report[0].get("dts_source_index"), source_index)
+        if scale:
+            options += ("--dts-scale", scale)
+        fmt, pcm, sequential = self.render(source, target, *options)
         channels = 2 if target in ("2.0", "binaural") else 8
         self.assertEqual(struct.unpack_from("<HI", fmt, 2), (channels, rate))
-        self.assertEqual(len(pcm), report[-1]["exported_samples"] * channels * 4)
+        self.assertEqual(len(pcm), sequential[-1]["exported_samples"] * channels * 4)
         lines = [f"{start}\t{count}" if i else f"{start} {count}" for i, (start, count) in enumerate(cuts)]
         self.ranges.write_text("\n".join(lines), encoding="ascii")
         actual_fmt, actual, report = self.render(source, target, *options, "--ranges", self.ranges, *seek)
-        self.assertEqual(report[0].get("dts_object_ids"), list(object_ids) or None)
-        self.assertEqual(report[0].get("dts_source_index"), source_index)
+        for header in (sequential[0], report[0]):
+            self.assertEqual(header.get("dts_object_ids"), list(object_ids) or None)
+            self.assertEqual(header.get("dts_source_index"), source_index)
+            self.assertEqual(header.get("dts_scale"), scale)
         self.assertEqual(actual_fmt, fmt)
         requests = [row for row in report if row["type"] == "range"]
         self.assertEqual([(r["start"], r["count"]) for r in requests], cuts)
@@ -174,6 +177,37 @@ class DtsSeekTests(unittest.TestCase):
                 ranges, _ = self.compare(self.movie, cuts, "--stream", "1", object_ids=(7,),
                                          source_index=mode, seek=settings)
                 self.assertEqual([r["checkpoint_frame"] for r in ranges], [2560, 512, 2560, 0, 2560])
+
+    def test_scale_changes_across_edits_and_predictive_checkpoints(self):
+        raw = self.work / "scales-smooth.dtsuhd"
+        self.ranges.write_text("0 1\n", encoding="ascii")
+        self.reject("render", raw, "--target", "5.1.2", "--ranges", self.ranges, "-o", self.wav)
+        if not self.scale:
+            self.reject("render", self.smooth, "--target", "5.1.2", "--dts-scale", "table-25",
+                        "--ranges", self.ranges, "-o", self.wav)
+            return
+        # The edits retain changes in the stereo and seven-channel codes
+        # at edited frames 544 and 1280. Frame 2048 clears the table.
+        edits = ((480, 1024), (3840, 768), (15104, 1280))
+        edited = track(raw, edits=edits)
+        cuts = [(2047, 14), (1023, 2), (543, 4), (1279, 13), (3071, 1), (1791, 11), (1279, 13)]
+        for target, channels in (("5.1.2", 8), ("binaural", 2)):
+            if target == "binaural" and not self.features["scene_binaural"]:
+                continue
+            for mode in ("table-25", "text-19"):
+                _, full, _ = self.render(raw, target, "--dts-scale", mode, "--dts-object", "7")
+                expected = b"".join(clip(full, a, a + n, channels) for a, n in edits)
+                for fragmented in (False, True):
+                    with self.subTest(target=target, mode=mode, fragmented=fragmented):
+                        data, _ = mp4(pcm_track(), edited, movie_clock=48000,
+                                      fragmented=fragmented, fragment_size=4)
+                        self.movie.write_bytes(data)
+                        requests, _ = self.compare(self.movie, cuts, "--stream", "1", target=target,
+                                                   object_ids=(7,), source_index="count", scale=mode,
+                                                   seek=("--interval", "512"))
+                        self.assertEqual(requests[0]["checkpoint_frame"], 14848)
+                        self.assertEqual(wav_payload(self.wav),
+                                         b"".join(clip(expected, a, a + n, channels) for a, n in cuts))
 
     def test_binaural_history_and_delayed_tail(self):
         if not self.features["scene_binaural"]:

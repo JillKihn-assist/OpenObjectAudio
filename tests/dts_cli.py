@@ -70,6 +70,34 @@ def source_pair(i):
     return second, first
 
 
+def scale_table(mask, reference):
+    """Authoring order converted to 2, 5, 7 and 11 full-range channels."""
+    codes = [code if mask & (1 << i) else None for i, code in enumerate((31, 25, 0, 19))]
+    gains = []
+    for band in range(4):
+        code = next((c for c in codes[band:] if c is not None), reference)
+        gains.append(10 ** ((code - reference) / 20))
+    return codes, gains
+
+
+def scaled_pairs(reference, band):
+    # Each sync restarts the waveform, while the two object gains keep
+    # their smoothing history. The presentation gain changes in one step.
+    for section in range(16):
+        gain = scale_table(15 - section, reference)[1][band]
+        for i in range(1024):
+            level = gain * (1 - 0.9978 ** (section * 1024 + i + 1))
+            left, right = source_pair(i)
+            yield level * left, level * right
+
+
+def stereo_bed(pairs):
+    fmt = struct.pack("<HHIIHH", 3, 2, 48000, 48000 * 8, 8, 32)
+    chna = chna_chunk([(i, f"ATU_{i:08x}", f"AC_000100{i:02x}", "AP_00010002") for i in (1, 2)])
+    data = b"".join(struct.pack("<ff", *pair) for pair in pairs)
+    return wave_with_fact(fmt, len(data) // 8, data, chna)
+
+
 def crossing(index):
     i = index % 1024
     pair = source_pair(i)
@@ -739,10 +767,23 @@ class DtsCliTests(unittest.TestCase):
         self.assertFalse(wrong.stdout or self.wav.exists() or self.sidecar.exists())
 
     def test_explicit_presentation_scale_requires_a_mapping(self):
+        option = "--dts-scale"
+        for args in [(), ("unknown",), ("strict", "--dts-native-xll"), ("table-25", option, "text-19")]:
+            with self.subTest(args=args):
+                self.invoke("inspect", self.objects, option, *args, code=2)
+        self.invoke("tracks", self.objects, option, "table-25", code=2)
+        self.invoke("inspect", Path(__file__).with_name("c_api_room.ec3"), option, "strict", code=1)
+        supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 27
+        self.assertIs(self.caps["dts_uhd_presentation_scale"], supported)
+        if not supported:
+            for mode in ("table-25", "text-19"):
+                self.assertFalse(self.invoke("inspect", self.objects, option, mode, code=1).stdout)
         if not self.features["dts_uhd_objects"]:
-            self.skipTest("no DTS-UHD reader")
+            return
+        control = self.invoke("inspect", self.objects)
+        self.assertEqual(self.invoke("inspect", self.objects, option, "strict").stdout, control.stdout)
         path = self.work / "scales.dtsuhd"
-        commands = [("inspect", path)]
+        commands = [("inspect", path), ("inspect", path, option, "strict")]
         if self.features["scene_render"]:
             commands.append(("render", path, "--target", "5.1", "-o", self.wav))
         for command in commands:
@@ -751,6 +792,75 @@ class DtsCliTests(unittest.TestCase):
             self.assertEqual((error["status"], error["byte"], error["message"]),
                              (-4, 0, "unsupported_dts_uhd_presentation_scale"))
             self.assertFalse(result.stdout or self.wav.exists() or self.sidecar.exists())
+
+    def test_presentation_scale_metadata(self):
+        if not self.caps["dts_uhd_presentation_scale"]:
+            self.skipTest("requires presentation scale mapping")
+        # No recorded scales. An explicit mapping must keep the type 7
+        # interpretation and object selection unchanged on every AU.
+        selected = (self.work / "index-ambiguous.dtsuhd", "--dts-source-index", "count", "--dts-object", "7")
+        ordinary = rows(self.invoke("inspect", *selected).stdout)
+        mapped = rows(self.invoke("inspect", *selected, "--dts-scale", "table-25").stdout)
+        self.assertEqual(mapped, [dict(ordinary[0], dts_scale="table-25"), *ordinary[1:]])
+        for mode, reference in (("table-25", 25), ("text-19", 19)):
+            with self.subTest(mode=mode):
+                report = rows(self.invoke("inspect", self.work / "scales.dtsuhd", "--dts-scale", mode).stdout)
+                self.assertEqual(report[0]["dts_scale"], mode)
+                frames = [r for r in report if r["type"] == "frame"]
+                self.assertEqual(len(frames), 32)
+                for au, frame in enumerate(frames):
+                    # The predictive AU reverses object order. Scaling belongs
+                    # to the presentation and leaves each authored gain intact.
+                    self.assertEqual({u["element_id"]: u["first"]["gain"] for u in frame["updates"]},
+                                     {1793: 1, 2817: GAIN})
+                    mask = 15 - au // 2
+                    if not mask:
+                        self.assertNotIn("presentation_scale", frame)
+                        continue
+                    codes, gains = scale_table(mask, reference)
+                    scale = frame["presentation_scale"]
+                    self.assertEqual((scale["mode"], scale["codes"]), (mode, codes))
+                    self.assertEqual(len(scale["gains"]), 4)
+                    for actual, expected in zip(scale["gains"], gains):
+                        self.assertAlmostEqual(actual, expected, delta=1e-6)
+
+    def test_presentation_scale_after_smoothing(self):
+        if not (self.caps["dts_uhd_presentation_scale"] and self.features["scene_render"]):
+            self.skipTest("requires presentation scale mapping and a speaker renderer")
+        # The LFE does not contribute to the speaker count. Height speakers do.
+        layouts = {"2.0": 0, "5.1": 1, "5.1.2": 2, "7.1.2": 3}
+        if self.features["oamd_render"] or self.features["truehd_render"]:
+            layouts.update({"7.1": 2, "5.1.4": 3, "7.1.4": 3, "9.1.6": 3})
+        source = self.work / "scales-smooth.dtsuhd"
+        for mode, reference in (("table-25", 25), ("text-19", 19)):
+            for target, band in layouts.items():
+                with self.subTest(mode=mode, target=target):
+                    report, _, pcm = self.render(source, target, "--dts-scale", mode)
+                    self.assertEqual(report[0]["dts_scale"], mode)
+                    self.assertEqual((len(pcm), len(pcm[0])), (sum(map(int, target.split("."))), 16384))
+                    for channel, expected in enumerate(zip(*scaled_pairs(reference, band))):
+                        error = max(abs(v - e) for v, e in zip(pcm[channel], expected))
+                        self.assertLess(error, 3e-7)
+                    for plane in pcm[2:]:
+                        self.assertLess(max(map(abs, plane)), 1e-7)
+
+    def test_binaural_scale_precedes_filtering(self):
+        if not (self.caps["dts_uhd_presentation_scale"] and self.features["scene_binaural"]
+                and self.features["adm_read"]):
+            self.skipTest("requires presentation scale mapping, binaural rendering and ADM")
+        source = self.work / "scales-smooth.dtsuhd"
+        bed = self.work / "scaled.wav"
+        for mode, reference in (("table-25", 25), ("text-19", 19)):
+            with self.subTest(mode=mode):
+                # A pre-scaled stereo ADM bed keeps the previous filter tail
+                # at its original gain when the next sync switches levels.
+                bed.write_bytes(stereo_bed(scaled_pairs(reference, 0)))
+                _, _, delayed = self.render(bed, "binaural")
+                _, segment, ears = self.render(source, "binaural", "--dts-scale", mode)
+                delay = segment["delay_samples"]
+                self.assertEqual([len(p) for p in ears], [16384, 16384])
+                for actual, expected in zip(ears, delayed):
+                    self.assertLess(max(abs(v - e) for v, e in zip(actual, expected[delay:])), 2e-6)
 
     def test_loudspeakers_and_predictive_frame(self):
         if not (self.features["dts_uhd_objects"] and self.features["scene_render"]):
@@ -938,10 +1048,7 @@ class DtsCliTests(unittest.TestCase):
         # An independently authored ADM stereo bed feeds the same virtual
         # speakers. ADM exports the full delayed response including decay.
         reference = self.work / "reference.wav"
-        fmt = struct.pack("<HHIIHH", 3, 2, 48000, 48000 * 8, 8, 32)
-        chna = chna_chunk([(i, f"ATU_{i:08x}", f"AC_000100{i:02x}", "AP_00010002") for i in (1, 2)])
-        data = b"".join(struct.pack("<ff", *crossing(i)) for i in range(2048))
-        reference.write_bytes(wave_with_fact(fmt, 2048, data, chna))
+        reference.write_bytes(stereo_bed(crossing(i) for i in range(2048)))
         for name, length in (("oar-ambient", 8192), ("oar-direct", 256)):
             options = () if name == "oar-ambient" else ("--binaural-filters", name)
             report, segment, pcm = self.render(self.objects, "binaural", *options)
