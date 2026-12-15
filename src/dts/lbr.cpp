@@ -49,7 +49,7 @@ struct LbrDecoder::State {
     lbr::Lfe subwoofer;
     std::vector<lbr::Synthesis> filters;
 
-    DtsPcmResult render(const DtsAccessUnitResult& unit, Bytes data, std::size_t header) {
+    DtsPcmResult render(const DtsAccessUnitResult& unit, Bytes data, std::size_t header, lbr::Mix mix) {
         if (header == 16) {
             const auto next = initialization(lbr::read_initialization(data.first<16>()));
             if (config.rate && config != next) throw "unsupported_dts_lbr_config_change"sv;
@@ -66,25 +66,29 @@ struct LbrDecoder::State {
             layout.channels != channels || (layout.groups && groups != layout.groups))
             throw "invalid_dts_lbr_layout"sv;
 
-        // The leading stereo mix provides replacement residuals. It has
-        // coded channel numbers but no separate speaker in the original bed.
-        const auto first = stereo_downmix ? 2u : 0u;
-        const auto coded = first + full;
+        // TS 102 114 §9.6.6.2. The first pair is also an independent
+        // stereo presentation. Keep the coded width for the shared syntax.
+        const bool stereo = mix == lbr::Mix::embedded_stereo;
+        if (stereo && !stereo_downmix) throw "unsupported_dts_lbr_missing_stereo_downmix"sv;
+        const auto coded = full + (stereo_downmix ? 2u : 0u);
         const auto chunks = lbr::frame_chunks(data.subspan(header), (coded + 1) / 2);
         if (have_lfe != !chunks[10].empty()) throw "invalid_dts_lbr_lfe_chunk"sv;
         if (stereo_downmix != !chunks[11].empty()) throw "invalid_dts_lbr_downmix_chunk"sv;
-        std::vector<float> lines(coded_frames * coded), bands(coded_frames * coded);
-        tones.decode(chunks, coded, lines);
-        residual.decode(chunks, coded, rate, bitrate, bands, clock);
-        filters.resize(full);
-        std::vector<float> pcm(frames * channels);
-        for (unsigned i = 0; i < full; ++i) {
+        const auto first = stereo ? 0u : coded - full;
+        const auto mains = stereo ? 2u : full;
+        const auto outputs = stereo ? 2u : channels;
+        std::vector<float> lines(coded_frames * (first + mains)), bands(lines.size());
+        tones.decode(chunks, coded, lines, mix);
+        residual.decode(chunks, coded, rate, bitrate, bands, clock, mix);
+        filters.resize(mains);
+        std::vector<float> pcm(frames * outputs);
+        for (unsigned i = 0; i < mains; ++i) {
             const auto offset = (first + i) * coded_frames;
             filters[i].process(std::span(lines).subspan(offset, coded_frames),
                                std::span(bands).subspan(offset, coded_frames),
                                std::span(pcm).subspan(i * frames, frames));
         }
-        if (have_lfe) subwoofer.decode(chunks[10], bits, std::span(pcm).last(frames));
+        if (!stereo && have_lfe) subwoofer.decode(chunks[10], bits, std::span(pcm).last(frames));
 
         // LBR codes the front pair, surround pair, then any unpaired
         // centre. LFE is carried separately. Expose host speaker order.
@@ -93,18 +97,19 @@ struct LbrDecoder::State {
         result.profile = DtsPcmProfile::express;
         result.frames = frames;
         result.sample_rate = rate;
-        result.channels = channels;
+        result.channels = outputs;
         result.pcm.resize(pcm.size());
         const auto emit = [&](unsigned source, SpeakerRole role) {
             const auto dest = result.speakers.size();
             result.speakers.push_back(role);
             for (unsigned t = 0; t < frames; ++t)
-                result.pcm[t * channels + dest] = pcm[source * frames + t];
+                result.pcm[t * outputs + dest] = pcm[source * frames + t];
         };
-        if (groups & 2) {
+        if (stereo || (groups & 2)) {
             emit(0, front_left);
             emit(1, front_right);
         }
+        if (stereo) return result;
         if (groups & 1) emit(full - 1, centre);
         if (have_lfe) emit(full, SpeakerRole::lfe);
         if (groups & 4) {
@@ -116,10 +121,11 @@ struct LbrDecoder::State {
     }
 };
 
-LbrDecoder::LbrDecoder(std::optional<unsigned> presentation) : presentation_(presentation) {}
+LbrDecoder::LbrDecoder(std::optional<unsigned> presentation, lbr::Mix mix) : presentation_(presentation), mix_(mix) {}
 LbrDecoder::~LbrDecoder() = default;
 LbrDecoder::LbrDecoder(const LbrDecoder& other)
-    : presentation_(other.presentation_), state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr),
+    : presentation_(other.presentation_), mix_(other.mix_),
+      state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr),
       failed_(other.failed_) {}
 
 void LbrDecoder::reset() noexcept {
@@ -150,7 +156,7 @@ DtsPcmResult LbrDecoder::decode(Bytes bytes) {
     const auto& component = selected->components[0];
     try {
         auto result = state_->render(unit, bytes.subspan(component.byte_offset, component.byte_count),
-                                     component.header_bytes);
+                                     component.header_bytes, mix_);
         failed_ = false;
         return result;
     } catch (std::string_view error) {

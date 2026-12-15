@@ -84,7 +84,11 @@ static void independent(const char* path, unsigned id) {
 }
 
 static void verify(ooa_frame* frame, const ooa_dts_config* cfg, unsigned index, unsigned cut) {
-    const unsigned id = cfg->express_presentation, channels = id ? 2 : 6;
+    unsigned id = cfg->express_presentation;
+#if OOA_ABI_MINOR >= 40
+    if (cfg->presentation == OOA_DTS_NATIVE_EXPRESS_STEREO_V1) id = 1; /* Independent stereo reference. */
+#endif
+    const unsigned channels = id ? 2 : 6;
     const uint32_t roles[] = {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE, OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT};
     ooa_frame_info info = INIT(ooa_frame_info);
     CHECK(index < units && api.frame_info(frame, &info) == OOA_OK);
@@ -194,6 +198,11 @@ int main(int argc, char** argv) {
                           .required_flags = OOA_DTS_SELECT_EXPRESS_PRESENTATION, .start_sample = -samples,
                           .epoch = UINT64_C(0x100000003), .source_byte_offset = UINT64_C(0x200000017)};
     contract(cfg, argc == 4);
+#if OOA_ABI_MINOR >= 40
+    ooa_dts_config stereo = cfg;
+    stereo.presentation = OOA_DTS_NATIVE_EXPRESS_STEREO_V1;
+    if (api.abi_minor >= 40) contract(stereo, argc == 4);
+#endif
     if (argc == 1) return 0;
     read_file(argv[1], stream, sizeof(stream));
     for (unsigned id = 0; id < 2; ++id) {
@@ -202,6 +211,19 @@ int main(int argc, char** argv) {
         packets(cfg);
         split_stream(cfg);
         isolation(cfg);
+#if OOA_ABI_MINOR >= 40
+        if (api.abi_minor >= 40 && id == 1) {
+            packets(stereo);
+            split_stream(stereo);
+            // Programme 1 is ordinary stereo. Only programme 0 embeds a mix.
+            stereo.express_presentation = 1;
+            ooa_dts_reader* r = create(&stereo);
+            uint32_t used;
+            ooa_frame* out = NULL;
+            CHECK(api.dts_push(r, stream, pair_bytes, &used, &out) == OOA_UNSUPPORTED && !out);
+            api.dts_destroy(r);
+        }
+#endif
         for (unsigned i = 0; i < units; ++i) api.frame_release(reference[id][i]);
     }
     // A legal but absent index and a missing selector must not choose asset zero.

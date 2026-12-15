@@ -97,8 +97,8 @@ int main(int argc, char** argv) {
     else if (argc == 3 && !strcmp(argv[2], "xll")) cfg.presentation = OOA_DTS_NATIVE_XLL_V1;
     else if (argc == 3 && !strcmp(argv[2], "mode1")) cfg.presentation = OOA_DTS_HD_MODE1_V1;
     else if (argc == 3 && !strcmp(argv[2], "hd-objects")) cfg.presentation = OOA_DTS_HD_OBJECTS_V1;
-    else if ((argc == 3 || argc == 4) && !strcmp(argv[2], "express")) {
-        cfg.presentation = OOA_DTS_NATIVE_EXPRESS_V1;
+    else if ((argc == 3 || argc == 4) && (!strcmp(argv[2], "express") || !strcmp(argv[2], "express-stereo"))) {
+        cfg.presentation = !strcmp(argv[2], "express") ? OOA_DTS_NATIVE_EXPRESS_V1 : OOA_DTS_NATIVE_EXPRESS_STEREO_V1;
         if (argc == 4) {
             if (argv[3][0] < '0' || argv[3][0] > '7' || argv[3][1]) {
                 fprintf(stderr, "Expected a DTS Express programme index from 0 to 7\n");
@@ -108,7 +108,7 @@ int main(int argc, char** argv) {
             cfg.express_presentation = (uint32_t)(argv[3][0] - '0');
         }
     } else if (argc != 2) {
-        fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|xll|objects|ace|mode1|hd-objects|express [N]]\n");
+        fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|xll|objects|ace|mode1|hd-objects|express [N]|express-stereo [N]]\n");
         return 2;
     }
     ooa_api_v1 api = {0};
@@ -117,9 +117,11 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Requires libooa ABI 1.8\n");
         return 1;
     }
-    if (cfg.presentation == OOA_DTS_NATIVE_EXPRESS_V1 || cfg.presentation == OOA_DTS_NATIVE_XLL_V1) {
+    if (cfg.presentation == OOA_DTS_NATIVE_EXPRESS_V1 || cfg.presentation == OOA_DTS_NATIVE_EXPRESS_STEREO_V1 ||
+        cfg.presentation == OOA_DTS_NATIVE_XLL_V1) {
         const int xll = cfg.presentation == OOA_DTS_NATIVE_XLL_V1;
-        const uint32_t minor = xll ? 25 : cfg.required_flags ? 24 : 21;
+        const uint32_t minor = cfg.presentation == OOA_DTS_NATIVE_EXPRESS_STEREO_V1 ? 40 :
+                               xll ? 25 : cfg.required_flags ? 24 : 21;
         ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE,
                                   .required_flags = xll ? OOA_DTS_NATIVE_XLL :
                                       cfg.required_flags ? cfg.required_flags : OOA_DTS_NATIVE_EXPRESS};

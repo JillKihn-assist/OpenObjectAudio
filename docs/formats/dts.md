@@ -29,6 +29,20 @@ build/ooa_streams pack dts-hd input.dts output.iec
 
 `ooa_streams decode dts-express` 解码独立 ExSS 0 中的一个 LBR v8 资产，交付 `backend_profile=native_express` 的交织 float32 PCM。使用[标准表生成器](../../third_party/etsi/README.md#dts-express-解码表)或 SDK 的 `--with-dts-core` 选项。构建和解码均可省略 FFmpeg 与 Core VQ 测量文件。[C 接口](../HOST_API.md#原生-dts-express)选择 `OOA_DTS_NATIVE_EXPRESS_V1`，Python 选择 `native_express_v1`。
 
+### Express 内嵌立体声
+
+带 `LBR_FLAG_STEREO_DOWNMIX` 的资产在前两个编码声道存放独立混音。按 [ETSI TS 102 114 §9.6.6.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=188) 选择这对声道可直接取得 FL 和 FR。解码器按完整编码声道数读取共享音调与量化参数，只合成混音声道的音调、残差和滤波历史。两种呈现均核对帧边界、校验和与 ECS 选择信息。独立混音可在原声道床的环绕残差层缺失时使用。
+
+```sh
+ooa_streams decode dts-express-stereo input.dts stereo.f32le
+ooa tracks film.mkv
+ooa render film.mkv --stream 1 --dts-native-express-stereo --presentation 0 --target 2.0 --output stereo.wav
+```
+
+`ooa_streams` 报告 `backend_profile=native_express_stereo`。完整 CLI 的 `tracks` 在试解成功的轨道或节目上列出 `dts_embedded_stereo_option`。多节目按索引选择，每个节目限一个独立资产。普通双声道流用 `dts-express`，显式请求缺失的内嵌混音会返回 `unsupported_dts_lbr_missing_stereo_downmix`。多声道下混系数模式仍待验证。
+
+[合成码流](../../tests/dts_express.py)给混音和原声道床分配不同频率，再与独立编码的立体声逐样本比较。八帧混音音调与 FFmpeg 9.1 独立进程的左右声道对照得到 42.82 至 43.36 dB 信噪比。[容器测试](../../tests/dts_express_container.py)覆盖 MKV 内的资产换序、普通及分片 MP4 的编辑与跳转。商业发行流待验证。
+
 ### Express 节目选择
 
 `ooa_streams inspect dts` 在带静态字段的 AU 上列出 `presentations`。每个节目的 `asset_mask` 按资产 ID 编号，位 0 对应 `assets[].index=0`。例如掩码 2 选择 ID 1，即使它存放在第一项。节目和资产的语义见 [TS 102 114 第 7.5.2 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=99)。
@@ -78,7 +92,7 @@ ooa render film.mkv --stream 1 --dts-native-express --presentation 1 --target 2.
 
 44.1 和 48 kHz 的独立立体声对还可携带四带空间网格。读取器分别按有、无 Grid3 均值的语法解析两个最小值、每侧四个增益和字节对齐。只有一种读法能完整消费码字且满足字节对齐时才应用增益，增益码限 0 至 31，含均值的分支要求中性值。长零填充也可能构成合法增益，遇到歧义返回 `unsupported`。共享带每 32 点过渡到下一个增益，保留上帧的最后一组增益作为起点。TS2 完整编码的右声道优先使用自身残差。
 
-[嵌入立体声](../../src/dts/lbr_downmix.cpp)占用开头两个编码声道。原始声道按 ECS 表逐子带、每 32 个时域样本选择本地、混音左或混音右。目标声道使用自己的增益包络和预测历史。输出只含原始声道床。支持直接码、逐样本变长码和成组量化。完整本地带连续打包 128 个样本。部分借用时，每段本地 32 个样本独立打包，三级量化使用 7 个八位码字，五级量化使用 11 个七位码字。末组的多余数字只在本段内丢弃。替换区间的联合立体声、缺失的源区间或不完整的目标带暂不支持。
+[嵌入立体声](../../src/dts/lbr_downmix.cpp)占用开头两个编码声道。原始声道按 ECS 表逐子带、每 32 个时域样本选择本地、混音左或混音右。目标声道使用自己的增益包络和预测历史。默认呈现只输出原始声道床。支持直接码、逐样本变长码和成组量化。完整本地带连续打包 128 个样本。部分借用时，每段本地 32 个样本独立打包，三级量化使用 7 个八位码字，五级量化使用 11 个七位码字。末组的多余数字只在本段内丢弃。替换区间的联合立体声、缺失的源区间或不完整的目标带暂不支持。
 
 多声道下混标志 `0x40` 对应另一套系数语法。[表 9-38](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=188) 的 LFE 索引和后中置分支存在歧义。贡献波形与扬声器的绑定、符号和缩放顺序仍需独立参考，原生读取器对此返回不支持。
 

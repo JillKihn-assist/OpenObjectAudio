@@ -10,7 +10,7 @@ namespace ooa::dts::lbr {
 class Tones {
 public:
     // One programme. Each channel contains 32 consecutive MDCT spectra.
-    void decode(const Chunks& chunks, unsigned channels, std::span<float> output);
+    void decode(const Chunks& chunks, unsigned channels, std::span<float> output, Mix mix = Mix::original);
 
 private:
     std::vector<float> tail_;

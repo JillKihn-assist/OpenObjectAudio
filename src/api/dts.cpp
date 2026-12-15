@@ -54,11 +54,14 @@ struct ooa_dts_reader {
         }
 #ifdef OOA_HAVE_DTS_LBR
         case OOA_DTS_NATIVE_EXPRESS_V1:
-            if (c.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION)
-                express.emplace(c.express_presentation);
-            else
-                express.emplace();
+        case OOA_DTS_NATIVE_EXPRESS_STEREO_V1: {
+            std::optional<unsigned> programme;
+            if (c.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) programme = c.express_presentation;
+            using Mix = ooa::dts::lbr::Mix;
+            express.emplace(programme, c.presentation == OOA_DTS_NATIVE_EXPRESS_STEREO_V1
+                                           ? Mix::embedded_stereo : Mix::original);
             break;
+        }
 #endif
 #ifdef OOA_HAVE_DTS
         case OOA_DTS_AUTO: dca.emplace(ooa::DtsPresentation::automatic); break;
@@ -533,6 +536,8 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 #ifdef OOA_HAVE_DTS_STREAMS
     ooa_dts_config c{};
     if (auto status = input(config, c, sizeof(uint32_t)); status != OOA_OK) return status;
+    const bool express = c.presentation == OOA_DTS_NATIVE_EXPRESS_V1 ||
+                         c.presentation == OOA_DTS_NATIVE_EXPRESS_STEREO_V1;
     if (c.presentation == OOA_DTS_UHD_OBJECTS) {
         if (!dts_uhd_flags(c.required_flags & ~OOA_DTS_UHD_ADJUSTMENTS)) return OOA_UNSUPPORTED;
         if (c.required_flags & OOA_DTS_SELECT_UHD_PRESENTATION) {
@@ -540,14 +545,14 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
             if (c.uhd_presentation >= 32) return OOA_INVALID_ARGUMENT;
         }
     } else if (c.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) {
-        if (c.presentation != OOA_DTS_NATIVE_EXPRESS_V1) return OOA_UNSUPPORTED;
+        if (!express) return OOA_UNSUPPORTED;
         if (c.struct_size < OOA_END_FIELD(ooa_dts_config, express_presentation)) return OOA_ABI_MISMATCH;
         if (c.express_presentation >= 8) return OOA_INVALID_ARGUMENT;
     } else if (c.required_flags &&
                !(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES && c.presentation == OOA_DTS_HD_OBJECTS_V1)) {
         return OOA_UNSUPPORTED;
     }
-    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_XLL_V1)
+    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_EXPRESS_STEREO_V1)
         return OOA_INVALID_ARGUMENT;
     if (c.presentation == OOA_DTS_NATIVE_ACE_V1) {
 #ifndef OOA_HAVE_DTS_ACE
@@ -568,8 +573,11 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 #ifndef OOA_HAVE_DTS
     if (c.presentation < OOA_DTS_NATIVE_CORE_V1 && c.presentation != OOA_DTS_UHD_OBJECTS) return OOA_UNSUPPORTED;
 #endif
+#ifndef OOA_HAVE_DTS_LBR
+    if (express) return OOA_UNSUPPORTED;
+#endif
 #ifndef OOA_HAVE_DTS_CORE
-    if (c.presentation >= OOA_DTS_NATIVE_CORE_V1 && c.presentation <= OOA_DTS_NATIVE_EXPRESS_V1)
+    if (c.presentation >= OOA_DTS_NATIVE_CORE_V1 && c.presentation <= OOA_DTS_NATIVE_HRA_V1)
         return OOA_UNSUPPORTED;
 #else
 #if !defined(OOA_HAVE_DTS_X96) || !defined(OOA_HAVE_DTS_VQ)
@@ -577,9 +585,6 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 #endif
 #ifndef OOA_HAVE_DTS_HRA
     if (c.presentation == OOA_DTS_NATIVE_HRA_V1) return OOA_UNSUPPORTED;
-#endif
-#ifndef OOA_HAVE_DTS_LBR
-    if (c.presentation == OOA_DTS_NATIVE_EXPRESS_V1) return OOA_UNSUPPORTED;
 #endif
 #endif
     std::bitset<256> selected;

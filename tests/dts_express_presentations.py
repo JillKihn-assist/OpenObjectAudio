@@ -8,7 +8,7 @@ import struct
 import subprocess
 import tempfile
 
-from dts_express import content, run, subwoofer, tonal, wrap
+from dts_express import content, embedded_unit, run, subwoofer, tonal, wrap
 from fixtures.dts_lbr_residual import chunk, le
 
 
@@ -70,7 +70,9 @@ def reordered(units):
 
 def write_fixtures(directory):
     directory.mkdir(parents=True, exist_ok=True)
-    stereo, surround = units = programme_units()
+    # The independent stereo asset encodes the same tones as the first
+    # pair of the surround asset, using a different channel index width.
+    stereo, surround = units = wrap(tonal(2), groups=2), embedded_unit()
     frames = reordered(units)
     (directory / 'express-pair.dts').write_bytes(b''.join(frames))
     (directory / 'express-surround.dts').write_bytes(surround * len(frames))

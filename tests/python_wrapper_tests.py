@@ -343,6 +343,35 @@ class WrapperTests(unittest.TestCase):
                 with frame:
                     self.assertEqual(len(frame.copy().planes), 6)
 
+    def test_dts_express_embedded_pair(self):
+        if not hasattr(self.library, "can_decode_dts_native_express_stereo"):
+            self.skipTest("Python package predates embedded stereo")
+        mode = "native_express_stereo_v1"
+        available = self.library.abi >= (1, 40) and self.library.can_decode_dts_native_express()
+        self.assertEqual(self.library.capability_report()["dts_native_express_stereo"], available)
+        with patch.object(self.library, "abi", (1, 39)):
+            with self.assertRaises(ooa.CapabilityError):
+                self.library.dts_reader(presentation=mode)
+        if not available:
+            with self.assertRaises(ooa.CapabilityError):
+                self.library.dts_reader(presentation=mode)
+            return
+        coded = express.embedded_unit()
+        stereo = express.wrap(express.tonal(2), groups=2)
+        with self.library.dts_reader(presentation="native_express_v1") as direct:
+            expected = DtsReaderTests.collect_dts(direct.decode([stereo * 3]))
+        with self.library.dts_reader(presentation=mode, express_presentation=0, start_sample=4096,
+                                     source_byte_offset=len(stereo)) as reader:
+            reader.preroll(coded)
+            self.assertEqual(reader.push(coded[:19]), (19, None))
+            with reader.clone(0) as copy:
+                reader.reset()
+                got = DtsReaderTests.collect_dts(copy.decode([coded[19:] + coded]))
+                self.assertEqual(got, expected[1:])
+            with self.assertRaises(ooa.Error) as absent:
+                next(reader.decode([stereo]))
+            self.assertEqual(absent.exception.status_name, "unsupported")
+
     def test_dts_express_selection_pcm_and_checkpoint(self):
         if self.library.abi < (1, 24) or not self.library.can_select_dts_express_presentation():
             self.skipTest("requires DTS Express presentation selection")

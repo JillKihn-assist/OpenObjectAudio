@@ -151,7 +151,8 @@ protected:
             else if (input.required_flags & OOA_DTS_SELECT_OBJECTS) minor = 11;
         }
         const bool hra = Hd && input.presentation == OOA_DTS_NATIVE_HRA_V1;
-        const bool express = Hd && input.presentation == OOA_DTS_NATIVE_EXPRESS_V1;
+        const bool embedded = Hd && input.presentation == OOA_DTS_NATIVE_EXPRESS_STEREO_V1;
+        const bool express = embedded || (Hd && input.presentation == OOA_DTS_NATIVE_EXPRESS_V1);
         const bool xll = Hd && input.presentation == OOA_DTS_NATIVE_XLL_V1;
         const bool channel_bed = hra || express || xll;
         const bool native_objects = Hd && input.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1;
@@ -161,7 +162,8 @@ protected:
                 throw std::invalid_argument("expected DTS-HD access units and reader origins");
             if (channel_bed) {
                 minor = xll ? 25 : express ? 21 : 20;
-                if (express && input.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) minor = 24;
+                if (embedded) minor = 40;
+                else if (express && input.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) minor = 24;
                 if (express || xll) {
                     constexpr std::array rates{8000u, 12000u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u,
                                                64000u, 88200u, 96000u, 128000u, 176400u, 192000u};

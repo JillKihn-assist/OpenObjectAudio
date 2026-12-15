@@ -102,6 +102,7 @@ with library.dts_reader(
 | `"native_es_v1"` | `library.can_decode_dts_native_xch()` | ABI 1.19。解码带 XCh 扩展的 Core，交付独立后中置声道 `back_centre`，`profile` 为 `"es"` |
 | `"native_hra_v1"` | `library.can_decode_dts_native_hra()` | ABI 1.20。原生解码 DTS-HD High Resolution Audio 的具名声道床，`profile` 为 `"hd_hra"` |
 | `"native_express_v1"` | `library.can_decode_dts_native_express()` | ABI 1.21。原生解码 DTS Express（LBR）的具名声道床，`profile` 为 `"express"`。ABI 1.24 起可[按节目索引选择](#dts-express-节目选择) |
+| `"native_express_stereo_v1"` | `library.can_decode_dts_native_express_stereo()` | ABI 1.40。读取所选资产的[内嵌立体声](formats/dts.md#express-内嵌立体声)，交付 FL 和 FR。缺少内嵌混音时，读取返回 `unsupported` |
 | `"native_ace_v1"` | `library.can_decode_dts_native_ace()` | ABI 1.23。实验性 [DTS-UHD ACE 声道混音](#dts-uhd-ace-声道混音)，`profile` 为 `"uhd_ace"`。声道绑定完整时交付具名床 |
 | `"native_fixed_heights_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。只交付还原四路高度的 7.1.4 主床，缺少固定高度扩展时返回错误 |
 | `"native_hd_objects_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。在原生 Core 和 XLL 床上分离 DTS-HD 对象，覆盖 `"hd_objects_v1"` 的对象类型，含 D0 三分量和 D4 混合折叠 |
@@ -185,6 +186,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求每个 AU 带有受支持的 C
 | `library.can_decode_dts_native_xch()` | `dts_native_xch` | ABI 1.19。单独查询 `OOA_DTS_NATIVE_XCH`。基础原生 Core 构建即可解码 XCh，流中使用 ADPCM 或高频 VQ 时另需 VQ 表 |
 | `library.can_decode_dts_native_hra()` | `dts_native_hra` | ABI 1.20。单独查询 `OOA_DTS_NATIVE_HRA`。与 DCA 的 `dts_decode` 分别报告 |
 | `library.can_decode_dts_native_express()` | `dts_native_express` | ABI 1.21。单独查询 `OOA_DTS_NATIVE_EXPRESS`，对应独立的 LBR 声道解码能力 |
+| `library.can_decode_dts_native_express_stereo()` | `dts_native_express_stereo` | ABI 1.40。查询 `OOA_DTS_NATIVE_EXPRESS` 并核对库版本 |
 | `library.can_decode_dts_native_ace()` | `dts_native_ace` | ABI 1.23。`OOA_DTS_NATIVE_ACE`，同时核对 `dts_ace_frame_info` 入口 |
 | `library.can_clone_dts_native_ace()` | `dts_native_ace_clone` | ABI 1.23。`OOA_DTS_NATIVE_ACE` 与 `OOA_SCENE_CLONEABLE` 按位或 |
 | `library.can_select_dts_express_presentation()` | `dts_express_presentation_selection` | ABI 1.24。单独查询 `OOA_DTS_SELECT_EXPRESS_PRESENTATION`，用于选择 ExSS 0 中的独立节目 |
@@ -234,7 +236,7 @@ if library.can_select_dts_express_presentation():
 
 每个选中的节目须激活一个独立的 LBR 资产。解码器按资产 ID 跟踪节目，允许资产在各 AU 中的存放顺序变化。节目缺失、同时激活多个资产或连续解码中切换资产 ID 时，读取会抛出 `ooa.Error`（`unsupported`）。预卷时提交完整的复用 AU。`reset()` 和 `clone()` 保留节目索引，切换节目时创建新的读取器。
 
-`express_presentation` 仅适用于 `"native_express_v1"`。与其他呈现组合或索引越界会抛出 `ValueError`，传入布尔值或其他非整数会抛出 `TypeError`。仅支持单节目解码的库仍可使用默认参数，显式选择会抛出 `ooa.CapabilityError`，其 `feature` 为 `"dts_express_presentation_selection"`。
+`express_presentation` 适用于 `"native_express_v1"` 和 `"native_express_stereo_v1"`。与其他呈现组合或索引越界会抛出 `ValueError`，传入布尔值或其他非整数会抛出 `TypeError`。仅支持单节目解码的库仍可使用默认参数，显式选择会抛出 `ooa.CapabilityError`，其 `feature` 为 `"dts_express_presentation_selection"`。
 
 ### DTS-HD 实验性对象场景
 

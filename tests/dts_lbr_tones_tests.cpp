@@ -128,6 +128,26 @@ void secondary_phase() {
     }
 }
 
+void embedded_secondary() {
+    // Coded slot 4 leads the tone. The mix pair has only a secondary
+    // response in slot 0, one level quieter and half a turn behind.
+    const auto scales = pack("101001101001101001101001101001101001");
+    const auto group = pack("011011000101000" "001" "000" "000" "1" "00" "101010" "000" "011010");
+    Chunks chunks{};
+    chunks[14] = scales;
+    chunks[21] = group;
+    Tones all, mix;
+    std::vector<float> full(5 * 1024), pair(2 * 1024);
+    for (unsigned au = 0; au < 3; ++au) {
+        all.decode(chunks, 5, full);
+        mix.decode(chunks, 5, pair, Mix::embedded_stereo);
+        CHECK(std::equal(pair.begin(), pair.end(), full.begin()));
+        CHECK(std::any_of(pair.begin(), pair.begin() + 1024, [](float v) { return v != 0; }));
+        CHECK(std::all_of(pair.begin() + 1024, pair.end(), [](float v) { return v == 0; }));
+        chunks = {};
+    }
+}
+
 void boundaries() {
     std::array<float, 1024> lines{};
     Chunks chunks{};
@@ -158,5 +178,6 @@ void boundaries() {
 int main() {
     groups_and_envelopes();
     secondary_phase();
+    embedded_secondary();
     boundaries();
 }

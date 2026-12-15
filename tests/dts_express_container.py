@@ -11,7 +11,7 @@ import tempfile
 import unittest
 
 from cli_tests import box, ebml, matroska_tracks, mkv_audio, wav_payload
-from dts_express import content, run, subwoofer, tonal, wrap
+from dts_express import content, embedded_unit, run, subwoofer, tonal, wrap
 from dts_express_presentations import multiplex, programme_units, reordered
 from fixtures.dts_lbr_downmix import stereo_pairs
 from fixtures.dts_lbr_residual import chunk, le
@@ -20,6 +20,7 @@ from dts_mp4_fixture import Track, mp4, pcm_track
 
 
 OPTION = "--dts-native-express"
+STEREO = "--dts-native-express-stereo"
 
 
 def selection(stream, presentation):
@@ -94,14 +95,14 @@ class ExpressContainers(unittest.TestCase):
             self.assertEqual(report[0]["presentation"], presentation)
         return report[0]
 
-    def render(self, path, target, rate, channels, *options):
+    def render(self, path, target, rate, channels, *options, profile=OPTION):
         wave = self.work / "out.wav"
-        self.invoke(cli, "render", path, OPTION, "--target", target, *options, "-o", wave, "--overwrite")
+        self.invoke(cli, "render", path, profile, "--target", target, *options, "-o", wave, "--overwrite")
         data = wave.read_bytes()
         self.assertEqual(unpack_from("<HI", data, data.index(b"fmt ") + 10), (channels, rate))
         return wav_payload(wave)
 
-    def compare(self, path, track, stream, windows, binaural=False, *, presentation=None):
+    def compare(self, path, track, stream, windows, binaural=False, *, presentation=None, profile=OPTION):
         raw = self.work / "source.dts"
         raw.write_bytes(b"".join(track.samples))
         channels = 2 if binaural else track.waveforms
@@ -117,7 +118,7 @@ class ExpressContainers(unittest.TestCase):
         self.assertEqual(len(full), len(track.samples) * track.ticks * track.rate // track.clock * 4 * channels)
         expected = b"".join(clip(full, a, b, channels) for a, b in windows)
         selected = selection(stream, presentation)
-        rendered = self.render(path, target, track.rate, channels, *selected)
+        rendered = self.render(path, target, track.rate, channels, *selected, profile=profile)
         # An identity speaker mix can turn -0 into +0. Check every float,
         # then use the exact rendered bytes for random access.
         self.assertTrue(array("f", rendered) == array("f", expected),
@@ -129,7 +130,7 @@ class ExpressContainers(unittest.TestCase):
         schedule = self.work / "slices.txt"
         schedule.write_text("".join(f"{start} {n}\n" for start, n in cuts), encoding="ascii")
         slices = self.render(path, target, track.rate, channels, *selected,
-                             "--ranges", schedule, "--interval", "1024")
+                             "--ranges", schedule, "--interval", "1024", profile=profile)
         self.assertEqual(slices, b"".join(clip(rendered, a, a + n, channels) for a, n in cuts))
 
     def test_elementary_clocks(self):
@@ -181,6 +182,59 @@ class ExpressContainers(unittest.TestCase):
         if self.caps["features"]["scene_render"]:
             reference = replace(track, samples=units(direct))
             self.compare(path, reference, 0, [(0, 6144), (6144, 18432)])
+
+    def test_authored_stereo_selection(self):
+        self.assertTrue(self.caps["dts_native_express_stereo"])
+        mix = embedded_unit()
+        reference = express()
+        selected = replace(express(channels=6, edits=((192, 7200), (9000, 14000))), samples=(mix,) * 6)
+        for fragmented in (False, True):
+            path = self.work / "authored.mp4"
+            data, _ = movie(selected, movie_clock=48000, fragmented=fragmented, fragment_size=2)
+            path.write_bytes(data)
+            row, = self.invoke(cli, "tracks", path)
+            self.assertEqual((row["channels"], row["dts_profile_option"], row["dts_embedded_stereo_option"]),
+                             (6, OPTION, STEREO))
+            info, *records = self.invoke(cli, "inspect", path, STEREO)
+            self.assertEqual(info["codec"], "dts_native_express_stereo_v1")
+            self.assertEqual([r["signal_ids"] for r in records if r["type"] == "frame"], [[1, 2]] * 6)
+            windows = [(192, 7392), (9000, 23000)]
+            if self.caps["features"]["scene_render"]:
+                self.compare(path, reference, 0, windows, profile=STEREO)
+            if fragmented and self.caps["dts_native_express_stereo_binaural_seek"]:
+                self.compare(path, reference, 0, windows, binaural=True, profile=STEREO)
+
+        # Only the second presentation carries the mix. The physical asset
+        # order changes inside a single Matroska Block.
+        frames = reordered((mix, wrap(content())))
+        path = self.work / "authored.mkv"
+        path.write_bytes(matroska_tracks([mkv_entry(6)], [(1, 0, frames, 10000000, "fixed", 256)]))
+        row, = self.invoke(cli, "tracks", path)
+        a, b = row["dts_presentations"]
+        self.assertNotIn("dts_embedded_stereo_option", a)
+        self.assertEqual(b["dts_embedded_stereo_option"], STEREO)
+        if self.caps["features"]["scene_render"]:
+            self.compare(path, replace(reference, samples=reference.samples[:3]), 0,
+                         [(0, 4096), (4096, 12288 - 480)], presentation=1, profile=STEREO)
+        result = subprocess.run([cli, "inspect", path, STEREO, "--presentation", "0"], capture_output=True)
+        self.assertEqual(result.returncode, 1)
+
+    def test_authored_stereo_only_usable_mix(self):
+        path = self.work / "independent.mkv"
+        mix = embedded_unit(surround=chunk(81, "0" * 8))
+        path.write_bytes(matroska_tracks([mkv_entry(6)], [(1, 0, (mix,) * 3, 0, "fixed", 256)]))
+        row, = self.invoke(cli, "tracks", path)
+        self.assertTrue(row["codec_supported"])
+        self.assertEqual((row["channels"], row["dts_profile_option"], row["dts_embedded_stereo_option"]),
+                         (2, STEREO, STEREO))
+        self.invoke(cli, "inspect", path, row["dts_profile_option"])
+        self.assertEqual(subprocess.run([cli, "inspect", path, OPTION], capture_output=True).returncode, 1)
+
+        damaged = mix[:-1] + bytes([mix[-1] ^ 1])
+        path.write_bytes(matroska_tracks([mkv_entry(6)], [(1, 0, (damaged, mix, mix), 0, "fixed", 256)]))
+        row, = self.invoke(cli, "tracks", path)
+        self.assertFalse(row["codec_supported"])
+        self.assertNotIn("dts_embedded_stereo_option", row)
 
     def test_laced_matroska(self):
         # 24 kHz / 3072 PCM samples per AU. The first lace holds two AUs.

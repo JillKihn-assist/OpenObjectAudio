@@ -18,7 +18,9 @@ PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x",
             "uhd_xll", "uhd_ace")
 NATIVE_PRESENTATIONS = {"native_core_v1": 5, "native_xll_core_v1": 6, "native_hd_objects_v1": 7,
                         "native_fixed_heights_v1": 8, "native_96_24_v1": 9, "native_es_v1": 10,
-                        "native_hra_v1": 11, "native_express_v1": 12, "native_ace_v1": 13, "native_xll_v1": 14}
+                        "native_hra_v1": 11, "native_express_v1": 12, "native_ace_v1": 13, "native_xll_v1": 14,
+                        "native_express_stereo_v1": 15}
+EXPRESS_PRESENTATIONS = ("native_express_v1", "native_express_stereo_v1")
 PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2, "hd_mode1_v1": 3, "hd_objects_v1": 4,
                  **NATIVE_PRESENTATIONS}
 HD_FOLDS = {1: "explicit", 2: "position", 3: "components", 4: "mixed"}
@@ -468,6 +470,8 @@ class DtsReader:
     1.24, express_presentation selects index 0..7 in the presentation table.
     The selection survives reset and clone. Start with decoder initialization,
     either in preroll or the first regular unit.
+    native_express_stereo_v1 (ABI 1.40) selects the same programme's embedded
+    FL/FR mix. An asset without the stereo downmix flag returns unsupported.
     native_ace_v1 (ABI 1.23) decodes experimental DTS-UHD ACE with one AU
     of lookahead. ace_prediction selects uniform11 (default) or unary21.
     ace_source_order supplies verified speaker role codes in coded order.
@@ -493,8 +497,8 @@ class DtsReader:
             raise ValueError("ace_prediction and ace_source_order require presentation='native_ace_v1'")
         config = sized(Config)
         if express_presentation is not None:
-            if presentation != "native_express_v1":
-                raise ValueError("express_presentation requires presentation='native_express_v1'")
+            if presentation not in EXPRESS_PRESENTATIONS:
+                raise ValueError("express_presentation requires a native Express presentation")
             config.express_presentation = unsigned("express_presentation", express_presentation, 3)
             config.required_flags = DTS_SELECT_EXPRESS_PRESENTATION
         if uhd_presentation is not None:
@@ -562,8 +566,10 @@ class DtsReader:
         elif presentation == "native_xll_v1":
             if not library.can_decode_dts_native_xll():
                 raise CapabilityError(presentation)
-        elif presentation == "native_express_v1":
-            if not library.can_decode_dts_native_express():
+        elif presentation in EXPRESS_PRESENTATIONS:
+            enabled = (library.can_decode_dts_native_express_stereo() if presentation == "native_express_stereo_v1"
+                       else library.can_decode_dts_native_express())
+            if not enabled:
                 raise CapabilityError(presentation)
             if express_presentation is not None and not library.can_select_dts_express_presentation():
                 raise CapabilityError("dts_express_presentation_selection")

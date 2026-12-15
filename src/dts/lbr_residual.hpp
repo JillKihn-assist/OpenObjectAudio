@@ -11,11 +11,11 @@ namespace ooa::dts::lbr {
 
 class Residual {
 public:
-    // rate is the source PCM clock. Each coded channel, including the
-    // optional downmix pair, occupies clock.coded_frames in output.
+    // rate is the source PCM clock. Each retained channel occupies
+    // clock.coded_frames in output. channels counts all coded channels.
     // Bands contain 128 consecutive residual samples, initially zero.
     void decode(const Chunks& chunks, unsigned channels, unsigned rate, unsigned bitrate,
-                std::span<float> output, LbrClock clock = {});
+                std::span<float> output, LbrClock clock = {}, Mix mix = Mix::original);
 
 private:
     struct Predictor {

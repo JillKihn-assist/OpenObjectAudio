@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 39u
+#define OOA_ABI_MINOR 40u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -838,7 +838,7 @@ enum {
     OOA_DTS_NATIVE_ACE = 8192u,
     /* ABI 1.24. Query OOA_CAP_DTS_DECODE with this flag alone.
        Set the same flag in ooa_dts_config to select an independent
-       ExSS 0 programme in OOA_DTS_NATIVE_EXPRESS_V1. */
+       ExSS 0 programme in either native Express presentation. */
     OOA_DTS_SELECT_EXPRESS_PRESENTATION = 16384u,
     /* ABI 1.25. Query OOA_CAP_DTS_DECODE for standalone XLL channel
        decoding. Combine with OOA_SCENE_CLONEABLE for checkpoints. */
@@ -1527,7 +1527,12 @@ enum {
     /* ABI 1.25. Standalone ExSS 0 with an independent XLL bed, no Core.
        Keep required_flags and object_count zero. Reports OOA_DTS_HD_MA.
        See hd_au_flags for scheduled mute and stream-switch fade-in. */
-    OOA_DTS_NATIVE_XLL_V1 = 14
+    OOA_DTS_NATIVE_XLL_V1 = 14,
+    /* ABI 1.40 with OOA_DTS_NATIVE_EXPRESS. Decode the selected LBR
+       asset's embedded stereo pair as FL/FR, reporting OOA_DTS_EXPRESS.
+       Requires LBR_FLAG_STEREO_DOWNMIX. Missing mix: OOA_UNSUPPORTED.
+       Programme selection, preroll and cloning follow the original bed. */
+    OOA_DTS_NATIVE_EXPRESS_STEREO_V1 = 15
 };
 /* ABI 1.14. How HD point contributions were removed from the bed. */
 enum {

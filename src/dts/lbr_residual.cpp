@@ -339,7 +339,7 @@ struct Pair {
         return output.subspan(128 * (p.bands * ch + b)).first<128>();
     }
 
-    void grid1(Bits bits, unsigned additional_channels) {
+    void grid1(Bits bits, unsigned additional_channels, Mix mix) {
         // At 8/16/32 kHz the 2 kHz split occurs at band 4. The two
         // lower stereo envelopes are interleaved in the first layer.
         const auto first = channels == 1 ? 2u : p.min_mono;
@@ -348,9 +348,10 @@ struct Pair {
         data[0].grid.grid1(bits, first, p.bands);
         if (p.bands == 4) {
             // Two four-bit minima and eight variable codes need at least
-            // 16 bits. Only a standalone pair has no further channel images.
+            // 16 bits. A standalone or selected stereo pair needs only its own image.
             std::optional<ShortImage> direct, prefixed;
-            if (bits.remaining() >= 16 && first < p.bands && channels == 2 && !channel_start && !additional_channels) {
+            if (bits.remaining() >= 16 && first < p.bands && channels == 2 && !channel_start &&
+                (!additional_channels || mix == Mix::embedded_stereo)) {
                 direct = short_image(bits, false);
                 prefixed = short_image(bits, true);
             }
@@ -371,8 +372,9 @@ struct Pair {
         const unsigned minimum[]{bits.read(4), bits.read(4)};
         for (unsigned i = 0; i < p.bands / 4; ++i)
             for (unsigned c = 0; c < 2; ++c) data[c].balance[i] = gains(read_balance(bits, minimum[c]));
-        // Table 9-23. Pair zero can also carry a coarse image for
-        // other channels. Only neutral images are supported here.
+        // Table 9-23. Pair zero may end with a separate image for other
+        // channels. A stereo-only output has no use for those gains.
+        if (mix == Mix::embedded_stereo) return;
         if (bits.remaining() >= 8) {
             for (unsigned c = 0; c < additional_channels; ++c) {
                 if (bits.read(4)) throw "unsupported_dts_lbr_spatial"sv;
@@ -561,26 +563,27 @@ struct Pair {
 } // namespace
 
 void Residual::decode(const Chunks& chunks, unsigned channels, unsigned rate, unsigned bitrate,
-                      std::span<float> output, LbrClock clock) {
+                      std::span<float> output, LbrClock clock, Mix mix) {
     if (!clock.frames) clock = lbr_clock(rate);
     const auto frames = clock.coded_frames;
     const Profile profile(clock, channels, rate, bitrate);
     const StereoDownmix downmix(chunks[11], channels, profile.bands);
-    history_.resize(channels);
-    for (unsigned ch = 0; ch < channels; ch += 2) {
-        const auto count = std::min(2u, channels - ch);
+    const auto retained = mix == Mix::embedded_stereo ? 2u : channels;
+    history_.resize(retained);
+    for (unsigned ch = 0; ch < retained; ch += 2) {
+        const auto count = std::min(2u, retained - ch);
         const auto id = ch / 2;
         const auto g = chunks[48 + id], high = chunks[64 + id];
         const auto t1 = chunks[80 + id], t2 = chunks[96 + id];
         Pair pair{profile, count, output.subspan(ch * frames, count * frames), downmix, ch};
-        if (!g.empty()) pair.grid1(Bits(g), ch == 0 ? channels - count : 0);
+        if (!g.empty()) pair.grid1(Bits(g), ch == 0 ? channels - count : 0, mix);
         if (!high.empty()) pair.high(Bits(high), rate);
         if ((!t1.empty() && (g.empty() || high.empty())) || (!t2.empty() && t1.empty()))
             throw "unsupported_dts_lbr_residual_layers"sv;
         if (!t1.empty()) pair.times1(Bits(t1));
         if (!t2.empty()) pair.times2(Bits(t2));
 
-        if (!chunks[11].empty()) {
+        if (mix == Mix::original && !chunks[11].empty()) {
             if (!ch) {
                 pair.distribute(output, channels);
                 continue;

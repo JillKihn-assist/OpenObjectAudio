@@ -486,6 +486,10 @@ class Library:
         """Whether native_express_v1 can decode DTS Express (LBR) channel beds."""
         return self._dts_capability(21, DTS_NATIVE_EXPRESS)
 
+    def can_decode_dts_native_express_stereo(self) -> bool:
+        """Whether the reader can select an embedded LBR stereo mix."""
+        return self._dts_capability(40, DTS_NATIVE_EXPRESS)
+
     def can_select_dts_express_presentation(self) -> bool:
         """Whether native_express_v1 can select an ExSS presentation by index."""
         return self._dts_capability(24, DTS_SELECT_EXPRESS_PRESENTATION)
@@ -651,6 +655,7 @@ class Library:
                 "dts_native_xch": self.can_decode_dts_native_xch(),
                 "dts_native_hra": self.can_decode_dts_native_hra(),
                 "dts_native_express": self.can_decode_dts_native_express(),
+                "dts_native_express_stereo": self.can_decode_dts_native_express_stereo(),
                 "dts_express_presentation_selection": self.can_select_dts_express_presentation(),
                 "dts_native_ace": self.can_decode_dts_native_ace(),
                 "dts_native_ace_clone": self.can_clone_dts_native_ace(),
@@ -725,7 +730,8 @@ class Library:
         explicit rendering exception smoothing (1.32), point layout mixes (1.33),
         point spatial controls (1.34), point reference screens and radii (1.35),
         object metadata and user adjustments (1.36), presentation loudness and DRC metadata (1.37),
-        and UHD XLL peak bit rate buffering and decoder preroll (1.39).
+        UHD XLL peak bit rate buffering and decoder preroll (1.39),
+        and embedded Express stereo mixes (1.40).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,

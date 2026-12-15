@@ -76,10 +76,10 @@ void synthesize(std::span<float> current, std::span<float> tail, unsigned group,
     }
 }
 
-void decode_group(Bits& bits, unsigned group, const Scales& scales, unsigned channels,
+void decode_group(Bits& bits, unsigned group, const Scales& scales, unsigned channels, unsigned retained,
                   std::span<float> output, std::span<float> tail) {
-    const auto size = output.size() / channels;
-    const auto pending = tail.size() / channels;
+    const auto size = output.size() / retained;
+    const auto pending = tail.size() / retained;
     unsigned slot = 0, frequency = 0;
     while (slot < (16u >> group)) {
         const auto distance = read_distance(bits, group);
@@ -108,6 +108,9 @@ void decode_group(Bits& bits, unsigned group, const Scales& scales, unsigned cha
                 if (attenuation > level || offset >= 8)
                     throw std::string_view("invalid_dts_lbr_tonal_difference");
             }
+            // A tone led by a bed channel may also have a mix contribution.
+            // Consume all differential fields before selecting synthesis lanes.
+            if (ch >= retained) continue;
             synthesize(output.subspan(ch * size, size), tail.subspan(ch * pending, pending),
                        group, slot, frequency, level - attenuation, (phase - offset) & 7u);
         }
@@ -116,11 +119,12 @@ void decode_group(Bits& bits, unsigned group, const Scales& scales, unsigned cha
 
 } // namespace
 
-void Tones::decode(const Chunks& chunks, unsigned channels, std::span<float> output) {
-    const auto size = output.size() / channels;
+void Tones::decode(const Chunks& chunks, unsigned channels, std::span<float> output, Mix mix) {
+    const auto retained = mix == Mix::embedded_stereo ? 2u : channels;
+    const auto size = output.size() / retained;
     const auto pending = size / blocks * tail_blocks;
-    tail_.resize(channels * pending);
-    for (unsigned ch = 0; ch < channels; ++ch) {
+    tail_.resize(retained * pending);
+    for (unsigned ch = 0; ch < retained; ++ch) {
         auto plane = std::span(tail_).subspan(ch * pending, pending);
         std::copy_n(plane.begin(), size, output.subspan(ch * size).begin());
         const auto rest = plane.subspan(size);
@@ -138,7 +142,7 @@ void Tones::decode(const Chunks& chunks, unsigned channels, std::span<float> out
         for (unsigned id = 0; id < 5; ++id) {
             if (!chunks[17 + id].empty() || !chunks[23 + id].empty())
                 throw std::string_view("invalid_dts_lbr_tonal_combination");
-            decode_group(bits, 4 - id, scales, channels, output, tail_);
+            decode_group(bits, 4 - id, scales, channels, retained, output, tail_);
         }
         finish(bits);
         return;
@@ -157,7 +161,7 @@ void Tones::decode(const Chunks& chunks, unsigned channels, std::span<float> out
         if (a.empty() && b.empty()) continue;
         if (!a.empty() && !b.empty()) throw std::string_view("invalid_dts_lbr_tonal_combination");
         Bits bits(a.empty() ? b : a);
-        decode_group(bits, group, scales, channels, output, tail_);
+        decode_group(bits, group, scales, channels, retained, output, tail_);
         finish(bits);
     }
 }

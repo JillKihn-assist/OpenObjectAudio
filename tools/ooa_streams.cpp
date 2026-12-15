@@ -1189,7 +1189,7 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_DTS_CORE
     "dts-core|dts-es|dts-xll-core|dts-fixed-heights|"
 #ifdef OOA_HAVE_DTS_LBR
-    "dts-express|"
+    "dts-express|dts-express-stereo|"
 #endif
 #ifdef OOA_HAVE_DTS_HRA
     "dts-hra|"
@@ -1204,7 +1204,8 @@ constexpr const char* usage =
     "For dts-hra, --joint-coding local|dca selects set-local or DCA rear channel numbering.\n"
 #endif
 #ifdef OOA_HAVE_DTS_LBR
-    "For dts-express, --presentation N selects a zero-based ExSS 0 presentation with one active LBR asset.\n"
+    "For dts-express and dts-express-stereo, --presentation N selects one ExSS 0 programme.\n"
+    "dts-express-stereo requires an embedded stereo mix in the selected LBR asset.\n"
 #endif
 #ifdef OOA_HAVE_DTS_ACE
     "For dts-ace, append --coded-stream N to select MP4 track N in coded order.\n"
@@ -1255,7 +1256,8 @@ int main(int argc, char** argv) {
     constexpr bool native_core = false;
 #endif
 #ifdef OOA_HAVE_DTS_LBR
-    const bool express = format == "dts-express";
+    const bool express_stereo = format == "dts-express-stereo";
+    const bool express = format == "dts-express" || express_stereo;
 #else
     constexpr bool express = false;
 #endif
@@ -1417,7 +1419,11 @@ int main(int argc, char** argv) {
                 decode(input, output, dts::CoreDecoder{native->mode, coding}, preroll, summary, native->profile, joint);
 #endif
 #ifdef OOA_HAVE_DTS_LBR
-            else if (express) decode(input, output, dts::LbrDecoder{presentation}, preroll, summary, "native_express");
+            else if (express) {
+                using enum dts::lbr::Mix;
+                decode(input, output, dts::LbrDecoder{presentation, express_stereo ? embedded_stereo : original},
+                       preroll, summary, express_stereo ? "native_express_stereo" : "native_express");
+            }
 #endif
             else decode(input, output, dts::XllBedDecoder{}, preroll, summary, "native_xll_bed");
             const int error = std::fclose(output);

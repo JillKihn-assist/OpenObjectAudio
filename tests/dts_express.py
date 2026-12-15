@@ -77,6 +77,16 @@ def access_unit():
     return wrap(content())
 
 
+def embedded_unit(*, init=2, static=True, residual=b'', surround=b'', flags=0x14, sample_code=12):
+    # The full-band slots begin with two independently coded mix channels.
+    # The original channels carry five distinct, higher-frequency tones.
+    ecs = chunk(11, le(0, 7) * 2)
+    lfe = subwoofer(96 if flags in (4, 12) else 64)
+    # Table 9-20: full Grid3 detail for seven coded channels starts at 396 kb/s.
+    return wrap(ecs + lfe + tonal(7) + residual + surround, flags=flags | 0x20, bitrate=448000,
+                sample_code=sample_code, init=init, static=static)
+
+
 def write_header(path):
     # The C11 and Python host suites use the same deterministic input as the CLI.
     frame = access_unit()
@@ -246,13 +256,39 @@ def embedded(tool):
                  wrap(ecs + subwoofer(), flags=0x28)):
         run(tool, unit, reject=True)
 
+    mode = 'dts-express-stereo'
+    # Compare independent stereo coding to the authored mix, including
+    # inherited headers and the overlap of tones with residual impulses.
+    impulses = residual_chunks({(0, 127): 1, (12, 72): -1}, {(1, 18): -1, (17, 112): 1})
+    for code, flags in ((12, 0x14), (6, 8), (12, 4), (12, 12), (12, 16)):
+        residual = impulses if flags == 0x14 else b''
+        coded = b''.join(embedded_unit(flags=flags, sample_code=code, residual=residual,
+                                        init=init, static=init == 2) for init in (2, 1, 0))
+        stereo = wrap(tonal(2) + residual, groups=2, flags=flags, sample_code=code)
+        reference, expected = run(tool, stereo * 3)
+        info, pcm = run(tool, coded, mode)
+        assert info == dict(reference, backend_profile='native_express_stereo')
+        assert any(pcm) and pcm == expected
+        assert run(tool, coded, mode, preroll=1)[1] == expected[len(expected) // 3:]
+    # A stereo request must never synthesize a missing mix from the bed.
+    for data in (access_unit(), wrap(tonal(2), groups=2), wrap(content(), flags=0x34)):
+        run(tool, data, mode, reject=True)
+    # A missing prediction layer in the original bed does not take
+    # away a complete stereo pair. The frame checksum covers both.
+    broken_bed = embedded_unit(surround=chunk(81, '0' * 8))
+    run(tool, broken_bed, reject=True)
+    assert run(tool, broken_bed, mode)[1] == run(tool, embedded_unit(), mode)[1]
+    damaged = bytearray(broken_bed)
+    damaged[-1] ^= 1
+    run(tool, damaged, mode, reject=True)
+
 
 def reference(tool, ffmpeg):
     # Compare independent input processes. Neither executable shares the
     # other one's interpolation filter or IMDCT implementation.
-    def compare(label, unit, repeats, minimum):
+    def compare(label, unit, repeats, minimum, mode='dts-express'):
         stream = unit * repeats
-        info, raw = run(tool, stream)
+        info, raw = run(tool, stream, mode)
         ref = subprocess.check_output([ffmpeg, '-v', 'error', '-xerror', '-nostdin', '-f', 'dts',
                                        '-i', '-', '-f', 'f32le', '-'], input=stream)
         assert len(raw) == len(ref)
@@ -271,6 +307,7 @@ def reference(tool, ffmpeg):
         print(f'{label}: {len(actual)} samples, SNR {min(snr):.2f}..{max(snr):.2f} dB')
 
     compare('5.1 tones and LFE', access_unit(), 8, 42)
+    compare('embedded stereo tones', embedded_unit(), 8, 42, 'dts-express-stereo')
     for flags in (8, 16):
         compare(f'5.1 bandwidth 1/{flags // 4}', wrap(content(), flags=flags), 4, 40)
     for mask in range(1, 8):
