@@ -703,6 +703,94 @@ class DtsCliTests(unittest.TestCase):
                                 centre if 15 in enabled else 0, 0, 0, shared if 21 in enabled else 0)
                     self.assertLess(max(abs(v - e) for v, e in zip(samples, expected)), 1e-7, f"sample {i}")
 
+    def test_split_object_metadata_matches_one_chunk(self):
+        if not self.caps["dts_uhd_presentation_selection"]:
+            self.skipTest("requires the UHD presentation directory")
+        source = self.work / "parts.dtsuhd"
+        control = self.work / "parts-reference.dtsuhd"
+        # The static centre (16) is carried forward. Dynamic object 41
+        # registers in the first predictive frame using the other waveform.
+        for ids in ((), (41,), (16, 41)):
+            with self.subTest(objects=ids):
+                args = object_options(ids)
+                report = rows(self.invoke("inspect", source, *args).stdout)
+                frames = [r for r in report if r["type"] == "frame"]
+                self.assertEqual([f["start_sample"] for f in frames], [0, 512, 1024, 1536])
+                for au, frame in enumerate(frames):
+                    available = [7, 11, *range(16, 40)] + ([41] if au else [])
+                    active = [n for n in ids if n in available] if ids else [7, 11]
+                    self.assertEqual((frame["dts_available_ids"], frame["dts_active_ids"]), (available, active))
+                    self.assertEqual((frame["uhd_presentation_count"], frame["uhd_presentation_mask"]),
+                                     (1, int(bool(active))))
+                    self.assertEqual({e["id"]: e["signals"] for e in frame["elements"]},
+                                     {1 + 256 * n: [770 if n in (7, 41) else 769] for n in active})
+                if not self.features["scene_render"]:
+                    continue
+                _, _, pcm = self.render(source, "5.1", *args)
+                self.assertEqual([len(p) for p in pcm], [2048] * 6)
+                self.assertEqual(pcm, self.render(control, "5.1", *args)[2])
+                for i, samples in enumerate(zip(*pcm)):
+                    expected = [0.0] * 6
+                    if ids:
+                        late, fixed = source_pair(i, gain=1)
+                        expected[2] = (fixed if 16 in ids else 0) + (late if i >= 512 else 0)
+                    else:
+                        base = 4 if 512 <= i < 1536 else 0
+                        expected[base:base + 2] = source_pair(i)
+                    self.assertLess(max(abs(v - e) for v, e in zip(samples, expected)), 1e-7, f"sample {i}")
+
+    def test_late_object_reenters_with_new_signal_and_inherited_scale(self):
+        if not self.caps["dts_uhd_presentation_selection"]:
+            self.skipTest("requires presentation selection")
+        source = self.work / "late.dtsuhd"
+        selection = ("--dts-object", "21")
+        # AP1 carries the scale at sync. It first participates at AU 2.
+        refused = self.invoke("inspect", source, *selection, code=1)
+        diagnostic = json.loads(refused.stderr.splitlines()[0])
+        self.assertEqual((diagnostic["message"], diagnostic["au"], diagnostic["sample"]),
+                         ("unsupported_dts_uhd_presentation_scale", 2, 1024))
+        args = (*selection, "--dts-scale", "table-25")
+        frames = [f for f in rows(self.invoke("inspect", source, *args).stdout) if f["type"] == "frame"]
+        self.assertEqual([f["start_sample"] for f in frames], list(range(0, 3072, 512)))
+        for au, frame in enumerate(frames):
+            self.assertEqual(frame["signal_ids"], [769, 770])
+            self.assertIsNone(frame["uhd_presentation_index"])
+            # Before AP1 participates, AU 1 advertises only transmitted IDs.
+            # After participation the static centre remains visible at AU 4.
+            available = [7, 9, 11] if au == 1 else [7, 9, 11, 12]
+            if au in (0, 1, 4):
+                self.assertEqual(frame["dts_available_ids"], available)
+                self.assertEqual((frame["uhd_presentation_mask"], frame["dts_active_ids"]), (0, []))
+                self.assertNotIn("presentation_scale", frame)
+                self.assertFalse(frame["elements"] or frame["updates"])
+                continue
+            self.assertEqual(frame["dts_available_ids"], available + [21, 224])
+            self.assertEqual((frame["uhd_presentation_mask"], frame["dts_active_ids"]), (2, [21]))
+            self.assertEqual(frame["presentation_scale"]["codes"], [None, None, None, 19])
+            element, = frame["elements"]
+            self.assertEqual((element["id"], element["signals"]), (5377, [770] if au == 5 else [769]))
+            update, = frame["updates"]
+            self.check_point(update, 0 if au == 5 else 110, 0, gain=GAIN if au == 5 else 1)
+        if not self.features["scene_render"]:
+            return
+        _, _, solo = self.render(source, "5.1", *args)
+        _, _, group = self.render(source, "5.1", "--dts-object", "224", "--dts-scale", "table-25")
+        for pcm in (solo, group):
+            self.assertEqual([len(p) for p in pcm], [3072] * 6)
+        level = 10 ** (-6 / 20)
+        for i in range(3072):
+            au, local = divmod(i, 512)
+            wave1, wave0 = source_pair(i, gain=1)
+            # Group 224 activates 11 at FR, then 12 at C. Both return
+            # after the gap, with 11 inheriting the new FL position.
+            ramp = wave1 * (1 - 0.9978 ** (local + 1))
+            expected_solo = (0, 0, GAIN * wave1 if au == 5 else 0, 0, 0, wave0 if au in (2, 3) else 0)
+            expected_group = (ramp if au == 5 else 0, GAIN * ramp if au == 2 else 0,
+                              wave0 if au in (3, 5) else 0, 0, 0, 0)
+            for pcm, expected in ((solo, expected_solo), (group, expected_group)):
+                error = max(abs(p[i] - level * sample) for p, sample in zip(pcm, expected))
+                self.assertLess(error, 1e-7, f"sample {i}")
+
     def test_selected_presentation_uses_its_own_scale(self):
         if not self.caps["dts_uhd_presentation_selection"]:
             self.skipTest("requires presentation selection")

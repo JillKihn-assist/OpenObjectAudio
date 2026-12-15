@@ -922,6 +922,7 @@ class DtsReaderTests(unittest.TestCase):
                 if cls.library.abi >= (1, 28):
                     cls.presentations = (Path(directory) / "presentations.dtsuhd").read_bytes()
                     cls.presentation_scales = (Path(directory) / "presentation-scales.dtsuhd").read_bytes()
+                    cls.late = (Path(directory) / "late.dtsuhd").read_bytes()
 
     def require(self, feature, *, minor=8):
         if not self.features[feature] or self.library.abi[1] < minor:
@@ -1759,6 +1760,85 @@ class DtsReaderTests(unittest.TestCase):
                 with next(reader.decode([self.presentations])), reader.clone(0) as branch:
                     reader.close()
                     self.assertEqual(self.collect_dts(branch.decode([])), records[1:])
+
+    def test_uhd_late_object_and_group_prediction(self):
+        self.require("dts_uhd_objects", minor=28)
+        # AP1 initially contributes packed IDs only. Its static centre (12)
+        # rejoins the catalogue when this AP first participates at AU 2.
+        base = (7, 9, 11, 12)
+        full = base + (21, 224)
+        catalogue = (base, (7, 9, 11), full, full, base, full)
+        # ID -> (signal, azimuth, gain, smoothing). The FR update occurs
+        # before the first group definition and the FL update in the gap.
+        q = 23170 / 32768
+        centre = (769, 0, 1, 0)
+        surround = (769, 110, 1, 0)
+        cases = {
+            21: {2: {21: surround}, 3: {21: surround}, 5: {21: (770, 0, q, 0)}},
+            224: {2: {11: (770, 30, q, 0.9978)}, 3: {12: centre},
+                  5: {11: (770, -30, 1, 0.9978), 12: centre}},
+        }
+        for requested, updates in cases.items():
+            with self.subTest(requested=requested), self.library.dts_reader(
+                    presentation="uhd_objects", object_ids=[requested], uhd_scale="table_25") as reader:
+                frames = self.collect_dts(reader.decode([self.late]))
+                self.assertEqual(len(frames), 6)
+                for au, (_, meta, scene) in enumerate(frames):
+                    expected = updates.get(au, {})
+                    active = tuple(expected) + ((224,) if expected and requested == 224 else ())
+                    self.assertEqual((meta.available_ids, meta.active_ids), (catalogue[au], active))
+                    self.assertEqual(meta.uhd_presentation_indices, (1,) if expected else ())
+                    self.assertEqual(meta.uhd_scale_codes, (None, None, None, 19 if expected else None))
+                    self.assertEqual(tuple(c for c, _ in scene.output_gains), (2, 5, 7, 11) if expected else ())
+                    for _, gain in scene.output_gains:
+                        self.assertAlmostEqual(gain, 10 ** (-6 / 20), places=12)
+                    self.assertEqual((scene.start_sample, scene.sample_count), (au * 512, 512))
+                    self.assertEqual(scene.signal_ids, (769, 770))
+                    elements = {e.id >> 8: (e.signal_ids, e.gain_smoothing) for e in scene.elements}
+                    self.assertEqual(elements, {i: ((wave,), smoothing)
+                                                for i, (wave, _, _, smoothing) in expected.items()})
+                    states = {u.element_id >> 8: u.first for u in scene.updates}
+                    self.assertEqual(states.keys(), expected.keys())
+                    for i, (_, azimuth, level, _) in expected.items():
+                        angle = math.radians(azimuth)
+                        self.assertLess(math.dist(states[i].position, (math.sin(angle), math.cos(angle), 0)), 1e-6)
+                        self.assertEqual(states[i].gain, level)
+
+    def test_uhd_late_presentation_clone_and_scale_activation(self):
+        self.require("dts_uhd_objects", minor=28)
+        # The ordinal path follows AP1 from sync. Its default objects are
+        # precisely the ones requested below whenever the late IDs exist.
+        with self.library.dts_reader(presentation="uhd_objects", uhd_presentation=1, uhd_scale="table_25") as reader:
+            reference = self.collect_dts(reader.decode([self.late]))
+        with self.library.dts_reader(presentation="uhd_objects", object_ids=[21, 224], uhd_scale="table_25") as reader:
+            records = self.collect_dts(reader.decode([self.late]))
+            self.assertEqual(len(records), 6)
+            reader.reset(epoch=0)
+            data = io.BytesIO(self.late)
+            self.assertEqual(self.collect_dts(reader.decode(iter(lambda: data.read(37), b""))), records)
+            for index in (2, 3, 5):
+                self.assertEqual(records[index][2], reference[index][2])
+            # Fork in the first partial AU that needs the old AP history.
+            reader.reset(epoch=8)
+            for offset, meta, _ in records[:2]:
+                used, frame = reader.push(self.late[offset:offset + meta.access_unit_bytes])
+                with frame:
+                    self.assertEqual((used, frame.dts_info()), (meta.access_unit_bytes, meta))
+            offset = records[2][0]
+            self.assertEqual(reader.push(self.late[offset:offset + 13]), (13, None))
+            with reader.clone(0) as branch:
+                reader.close()
+                self.assertEqual(self.collect_dts(branch.decode([self.late[offset + 13:]])), records[2:])
+        # AP2 has studio metadata. Neither its syntax nor AP1's scale
+        # affects a strict reader until a matching AP is selected.
+        with self.library.dts_reader(presentation="uhd_objects", object_ids=[7]) as reader:
+            self.assertEqual([meta.active_ids for _, meta, _ in self.collect_dts(reader.decode([self.late]))],
+                             [(7,)] * 6)
+        with self.library.dts_reader(presentation="uhd_objects", object_ids=[224]) as reader:
+            with self.assertRaises(ooa.Error) as strict:
+                self.collect_dts(reader.decode([self.late]))
+            self.assertEqual((strict.exception.status_name, strict.exception.diagnostic["access_unit"]),
+                             ("unsupported", 2))
 
     def test_uhd_scale_follows_presentation_and_object_selection(self):
         self.require("dts_uhd_objects", minor=28)

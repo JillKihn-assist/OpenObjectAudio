@@ -22,6 +22,13 @@ def clip(pcm, begin, end, channels=8):
     return pcm[begin * stride:end * stride]
 
 
+def multipart_track(path, **options):
+    # Table B-4. Two metadata chunks and XLL share a single sample.
+    # MaxPayloadCode 5 reserves 65536 bytes for this one-presentation track.
+    t = track(path, **options)
+    return replace(t, udts=t.udts[:1] + b"\xa0" + t.udts[2:])
+
+
 class DtsMp4Tests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -132,6 +139,36 @@ class DtsMp4Tests(unittest.TestCase):
                 self.assertEqual([(f["uhd_presentation_index"], f["signal_ids"]) for f in frames],
                                  [(2, [770])] * len(t.samples))
                 self.invoke("inspect", self.source, option, "2", reject=True)
+
+    def test_multiple_metadata_chunks_share_one_mp4_sample(self):
+        caps, = self.invoke("capabilities")
+        if not caps["dts_uhd_presentation_selection"]:
+            self.skipTest("requires the UHD presentation directory")
+        raw = self.work / "parts.dtsuhd"
+        t = multipart_track(raw, repeat=2)
+        reference = self.render(self.work / "parts-reference.dtsuhd") * 2
+        # A 32 KiB limit would allow each metadata chunk separately but
+        # cannot hold the complete sync AU.
+        self.reject(mp4(replace(t, udts=t.udts[:1] + b"\x80" + t.udts[2:]))[0])
+        for fragmented in (False, True):
+            with self.subTest(fragmented=fragmented):
+                data, offsets = mp4(pcm_track(), t, fragmented=fragmented, fragment_size=4)
+                self.source.write_bytes(data)
+                _, row = self.invoke("tracks", self.source)
+                self.assertTrue(row["codec_supported"])
+                self.assertEqual((row["samples"], row["uhd_presentation_count"]), (8, 1))
+                frames = [f for f in self.invoke("inspect", self.source) if f["type"] == "frame"]
+                self.assertEqual([(f["source_byte"], f["access_unit_bytes"], f["start_sample"]) for f in frames],
+                                 [(offsets[1][i], len(s), 512 * i) for i, s in enumerate(t.samples)])
+                self.assertEqual(self.render(self.source), reference)
+                # The second metadata CRC precedes the XLL sync. Object 41
+                # only appears in predictive frames, so this AU has no match.
+                data[offsets[1][4] + t.samples[4].index(bytes.fromhex("41a29547")) - 1] ^= 1
+                self.source.write_bytes(data)
+                err = self.invoke("inspect", self.source, "--dts-object", "41", reject=True)
+                diagnostic = json.loads(err.splitlines()[0])
+                self.assertEqual((diagnostic["message"], diagnostic["au"], diagnostic["byte"], diagnostic["sample"]),
+                                 ("dts_uhd_metadata_crc", 4, offsets[1][4], 2048))
 
     def test_track_choices_survive_default_scale_rejection(self):
         caps, = self.invoke("capabilities")

@@ -7,6 +7,8 @@
 #include "fixtures/dts_uhd_object_stream.hpp"
 #include "fixtures/dts_uhd_multipoint.hpp"
 #include "fixtures/dts_uhd_groups.hpp"
+#include "fixtures/dts_uhd_late.hpp"
+#include "fixtures/dts_uhd_metadata_parts.hpp"
 #include "fixtures/dts_uhd_point_activity.hpp"
 #include "fixtures/dts_uhd_presentations.hpp"
 #include "fixtures/dts_uhd_split.hpp"
@@ -153,9 +155,12 @@ int main(int argc, char** argv) {
     write("scales.dtsuhd", scale_sweep(), 1);
     write("presentations.dtsuhd", dts_uhd_fixture::presentations(), 1);
     write("presentation-scales.dtsuhd", dts_uhd_fixture::presentations(true), 1);
+    write("late.dtsuhd", dts_uhd_fixture::late_presentations(), 1);
     write("scales-smooth.dtsuhd", scale_sweep(22), 1);
     write("point-activity.dtsuhd", dts_uhd_fixture::point_activity(), 1);
     write("split.dtsuhd", dts_uhd_fixture::split_frame({.band_crc = 2}), 2);
+    write("parts.dtsuhd", dts_uhd_fixture::metadata_parts(true), 1);
+    write("parts-reference.dtsuhd", dts_uhd_fixture::metadata_parts(false), 1);
     write("multipoint.dtsuhd", dts_uhd_fixture::multipoint(), 1);
     write("index-ambiguous.dtsuhd", dts_uhd_fixture::index_ambiguous(), 1);
     Bytes sweep;

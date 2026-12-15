@@ -723,6 +723,102 @@ static void presentation_frame(const ooa_frame* frame, unsigned au, uint64_t str
     CHECK(api.dts_frame_info(frame, &dts) == OOA_ABI_MISMATCH);
 }
 
+/* Dynamic IDs 7 and 11 move across chunk boundaries. The other modes
+   select late ID 41 alone or with static ID 16, both at the centre. */
+static void parts_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch, unsigned selection,
+                        uint32_t offset, uint32_t bytes) {
+    const uint64_t moving = (1u << 7) | (1u << 11);
+    const uint64_t late = au ? UINT64_C(1) << 41 : 0;
+    const uint64_t available = moving | (UINT64_C(0xffffff) << 16) | late;
+    const uint64_t active = selection ? late | (selection == 2 ? 1u << 16 : 0) : moving;
+    ooa_dts_info dts = {.struct_size = sizeof(dts)};
+    CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.access_unit_bytes == bytes);
+    CHECK(dts.uhd_presentation_count == 1 && dts.uhd_waveform_count == 2);
+    CHECK(dts.uhd_presentation_index == (selection ? UINT32_MAX : 0));
+    CHECK(dts.uhd_presentation_mask == (active != 0));
+    CHECK((((uint64_t)dts.available_ids[1] << 32) | dts.available_ids[0]) == available);
+    CHECK((((uint64_t)dts.active_ids[1] << 32) | dts.active_ids[0]) == active);
+
+    ooa_frame_info f = {.struct_size = sizeof(f)};
+    CHECK(api.frame_info(frame, &f) == OOA_OK && f.intent == OOA_COMPLETE_SCENE && f.scene_bound);
+    CHECK(f.epoch == stream_epoch && f.access_unit == au && f.start_sample == start + au * tick);
+    CHECK(f.source_known && f.source_byte_offset == origin + offset && f.sample_count == tick && f.signal_count == 2);
+    CHECK(f.element_count == (selection ? selection - (au == 0) : 2u) && f.update_count == f.element_count);
+    waveforms(frame, au * tick, tick);
+    uint64_t seen = 0;
+    for (unsigned i = 0; i < f.element_count; ++i) {
+        ooa_element_view e = {.struct_size = sizeof(e)};
+        ooa_update_view u = {.struct_size = sizeof(u)};
+        CHECK(api.frame_element(frame, i, &e) == OOA_OK && e.kind == OOA_OBJECT);
+        CHECK(api.frame_update(frame, i, &u) == OOA_OK && u.element_id == e.element_id);
+        const uint64_t id = e.element_id >> 8;
+        CHECK(id < 64 && e.element_id == 1 + 256 * id);
+        seen |= UINT64_C(1) << id;
+        const unsigned channel = id == 7 || id == 41;
+        CHECK(e.signal_count == 1 && e.signal_ids && e.signal_ids[0] == first_signal + channel);
+        if (selection) {
+            CHECK(u.first.position.x == 0 && u.first.position.y == 1 && u.first.position.z == 0);
+            CHECK(u.first.gain == 1);
+        } else {
+            endpoint(u.first, channel, surrounds, au == 1 || au == 2 ? tick : 0);
+        }
+    }
+    CHECK(seen == active);
+}
+
+static void metadata_parts(const char* dir, uint8_t* data) {
+    for (int split = 0; split <= 1; ++split) {
+        const uint32_t size = load(dir, split ? "parts.dtsuhd" : "parts-reference.dtsuhd", data);
+        uint32_t lengths[4] = {0};
+        for (unsigned count = 0; count <= 2; ++count) {
+            const ooa_dts_config cfg = {.struct_size = sizeof(cfg), .epoch = epoch, .start_sample = start,
+                .source_byte_offset = origin, .presentation = OOA_DTS_UHD_OBJECTS,
+                .input_mode = count == 1 ? OOA_ACCESS_UNIT : OOA_BYTE_STREAM,
+                .required_flags = count ? OOA_DTS_SELECT_OBJECTS : 0, .object_count = count, .object_ids = {41, 16}};
+            ooa_dts_reader* reader = NULL;
+            CHECK(api.dts_create(&cfg, &reader) == OOA_OK && reader);
+            uint32_t used, offset = 0;
+            ooa_frame* frame = NULL;
+            for (unsigned au = 0; au < 4; ++au) {
+                const uint32_t begin = offset;
+                if (au == 1) {
+                    /* Clone before ID 41 first appears, including a partial
+                       predictive header in the sliced input. */
+                    if (count == 2) {
+                        CHECK(api.dts_push(reader, data + offset, 5, &used, &frame) == OOA_NEED_INPUT);
+                        CHECK(used == 5 && !frame);
+                        offset += used;
+                    }
+                    ooa_dts_reader* copy = NULL;
+                    CHECK(api.dts_clone(reader, epoch + 1, &copy) == OOA_OK && copy);
+                    api.dts_destroy(reader);
+                    reader = copy;
+                }
+                ooa_status status;
+                do {
+                    uint32_t n = count == 1 ? lengths[au] : size - offset;
+                    if (count == 2 && n > 113) n = 113;
+                    status = api.dts_push(reader, data + offset, n, &used, &frame);
+                    CHECK(used && used <= n);
+                    offset += used;
+                    if (status == OOA_NEED_INPUT) CHECK(!frame && used == n && count == 2 && offset < size);
+                } while (status == OOA_NEED_INPUT);
+                CHECK(status == OOA_OK && frame);
+                if (!count) lengths[au] = offset - begin;
+                CHECK(offset - begin == lengths[au]);
+                parts_frame(frame, au, epoch + (au != 0), count, begin, lengths[au]);
+                api.frame_release(frame);
+            }
+            CHECK(offset == size && api.dts_finish(reader, &frame) == OOA_END && !frame);
+            CHECK(api.dts_reset(reader, epoch + 2, start, origin) == OOA_OK);
+            CHECK(api.dts_push(reader, data, lengths[0], &used, &frame) == OOA_OK && used == lengths[0] && frame);
+            api.dts_destroy(reader);
+            parts_frame(frame, 0, epoch + 2, count, 0, lengths[0]);
+            api.frame_release(frame);
+        }
+    }
+}
+
 static void presentations(const char* dir, uint8_t* data) {
     const uint32_t select = OOA_DTS_SELECT_UHD_PRESENTATION;
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_DTS_UHD_OBJECTS,
@@ -804,6 +900,7 @@ int main(int argc, char** argv) {
     static uint8_t data[capacity];
 #if OOA_ABI_MINOR >= 28
     presentations(argv[1], data);
+    if (api.abi_minor >= 28) metadata_parts(argv[1], data);
 #endif
 #if OOA_ABI_MINOR >= 27
     scales(argv[1], data);

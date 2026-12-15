@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from cli_tests import wav_payload, wave_planes
-from dts_mp4_cli import clip, rows
+from dts_mp4_cli import clip, multipart_track, rows
 from dts_mp4_fixture import mp4, pcm_track, track
 
 
@@ -182,7 +182,8 @@ class DtsSeekTests(unittest.TestCase):
                                          source_index=mode, seek=settings)
                 self.assertEqual([r["checkpoint_frame"] for r in ranges], [2560, 512, 2560, 0, 2560])
 
-    def compare_edited_to_raw(self, raw, edited, cuts, first_checkpoint, scale, *, object_ids=(), presentation=None):
+    def compare_edited_to_raw(self, raw, edited, cuts, first_checkpoint, scale=None, *,
+                              object_ids=(), presentation=None, fragment_size=4):
         # Apply the edit and range cuts to the raw render on a shared 48 kHz clock.
         options = dict(presentation=presentation, object_ids=object_ids, scale=scale, seek=("--interval", "512"))
         for target, channels in (("5.1.2", 8), ("binaural", 2)):
@@ -192,13 +193,37 @@ class DtsSeekTests(unittest.TestCase):
             expected = wav_payload(self.wav)
             for fragmented in (False, True):
                 with self.subTest(target=target, fragmented=fragmented):
-                    data, _ = mp4(pcm_track(), edited, movie_clock=48000, fragmented=fragmented, fragment_size=4)
+                    data, _ = mp4(pcm_track(), edited, movie_clock=48000,
+                                  fragmented=fragmented, fragment_size=fragment_size)
                     self.movie.write_bytes(data)
                     requests, _ = self.compare(self.movie, cuts, "--stream", "1", target=target,
                                                source_index="count", **options)
                     self.assertEqual(requests[0]["checkpoint_frame"], first_checkpoint)
                     self.assertEqual(wav_payload(self.wav),
                                      b"".join(clip(expected, a, a + n, channels) for a, n in cuts))
+
+    def test_multipart_track_matches_single_chunk_ranges(self):
+        if not self.presentations:
+            self.skipTest("requires the UHD presentation directory")
+        reference = self.work / "control.dtsuhd"
+        reference.write_bytes((self.work / "parts-reference.dtsuhd").read_bytes() * 2)
+        # The second sync at edited frame 1792 removes dynamic object 41.
+        # It returns at frame 2304. Static object 16 spans both transitions.
+        edits = ((128, 768), (1024, 1728), (3072, 1024))
+        edited = multipart_track(self.work / "parts.dtsuhd", repeat=2, edits=edits)
+        cuts = [(2304, 128), (383, 3), (1791, 514), (767, 2), (2495, 2), (0, 3520), (2304, 128)]
+        self.compare_edited_to_raw(reference, edited, cuts, 2560, object_ids=(16, 41))
+
+    def test_checkpoint_before_late_presentation_reentry(self):
+        if not self.presentations:
+            self.skipTest("requires presentation selection")
+        raw = self.work / "repeated.dtsuhd"
+        raw.write_bytes((self.work / "late.dtsuhd").read_bytes() * 2)
+        # Group 224 inherits the sync scale and a predictive position
+        # update. Restore directly before its first appearance in fragment 2.
+        edited = track(raw, presentations=3, edits=((256, 1600), (2080, 1536), (3904, 2240)))
+        cuts = [(3328, 512), (767, 512), (1599, 2), (2079, 513), (3135, 2), (0, 5376), (3328, 512)]
+        self.compare_edited_to_raw(raw, edited, cuts, 4096, "table-25", object_ids=(224,), fragment_size=6)
 
     def test_presentation_selection_survives_checkpoints_and_new_sync(self):
         self.ranges.write_text("0 1\n", encoding="ascii")
