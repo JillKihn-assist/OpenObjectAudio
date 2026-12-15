@@ -122,8 +122,8 @@ protected:
                     constexpr std::array rates{8000u, 12000u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u};
                     if (std::ranges::find(rates, rate_) == rates.end())
                         throw std::invalid_argument("invalid DTS Express sample rate");
-                } else if (rate_ != 48000 && rate_ != 96000) {
-                    throw std::invalid_argument("expected 48 or 96 kHz DTS-HD HRA output");
+                } else if (rate_ != 44100 && rate_ != 48000 && rate_ != 88200 && rate_ != 96000) {
+                    throw std::invalid_argument("expected 44.1, 48, 88.2 or 96 kHz DTS-HD HRA output");
                 }
                 if (config.layout == OOA_BINAURAL && rate_ != 48000)
                     throw std::invalid_argument("binaural rendering takes 48 kHz");
@@ -432,8 +432,8 @@ public:
 // ABI 1.16. The renderer sets the epoch. The HD reader supplies the
 // sample and byte origins of the first AU. ABI 1.18 native readers with clone
 // support resume alongside the renderer with zero decoder_preroll_frames.
-// ABI 1.20 native HRA requires clones and uses the output clock (96 kHz
-// with X96, 48 kHz otherwise). ABI 1.21 native Express snapshots include
+// ABI 1.20 native HRA requires clones and uses the output clock (44.1 or
+// 48 kHz Core, doubled by X96). ABI 1.21 native Express snapshots include
 // tonal and residual tails. ABI 1.24 also retains explicit Express
 // presentation selection at every checkpoint. Scene binaural requires 48 kHz.
 // Other readers rebuild decoder history separately. Cost counts all bytes

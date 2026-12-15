@@ -75,7 +75,7 @@ void usage() {
                  "reads LCR components and mixed fold modes. hd_position_ids lists points with approximate folds\n"
                  "when hd_fold is position or mixed. hd_declarations counts sources before expansion.\n"
                  "--dts-native-objects selects the native Core and XLL decoders for HD objects.\n"
-                 "--dts-native-hra selects the native 48 or 96 kHz DTS-HD High Resolution channel bed.\n"
+                 "--dts-native-hra selects a 44.1 or 48 kHz DTS-HD High Resolution bed (88.2 or 96 kHz with X96).\n"
                  "--dts-native-express [--presentation N] selects an ExSS 0 DTS Express channel bed.\n"
                  "For multiple presentations or assets, select a zero-based presentation (0-7).\n"
                  "--adapt-bed pans missing DTS-HD bed channels to the target speakers. Stereo omits LFE.\n"

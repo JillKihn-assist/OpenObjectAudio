@@ -17,6 +17,7 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <tuple>
 
 using namespace dts_fixture;
@@ -127,7 +128,7 @@ int main(int argc, char** argv) {
     if (argc != 2) return 2;
     const std::filesystem::path root(argv[1]);
     std::filesystem::create_directories(root);
-    const auto write = [&](const char* name, const Bytes& bytes, unsigned count) {
+    const auto write = [&](const std::filesystem::path& name, const Bytes& bytes, unsigned count) {
         std::ofstream file(root / name, std::ios::binary);
         file.exceptions(std::ios::failbit | std::ios::badbit);
         while (count--) file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -223,23 +224,34 @@ int main(int argc, char** argv) {
     Bytes high_rate;
     for (unsigned i = 0; i < 3; ++i) mode1::append(high_rate, x96_frame(i));
     write("x96.dts", high_rate, 1);
-    Bytes hra;
-    for (unsigned i = 0; i < 3; ++i) mode1::append(hra, xbr(i));
+    Bytes hra, hra_44100;
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto packet = xbr(i);
+        mode1::append(hra, packet);
+        mode1::append(hra_44100, clock_44100(packet));
+    }
     write("hra.dts", hra, 1);
+    write("44100-hra.dts", hra_44100, 1);
     // Table E-2. Send the same rear pair inside Core or in ExSS.
     for (auto [layer, inside, outside] : {
              std::tuple{XxchLayer::none, "xxch-3.dts", "xxch-5.dts"},
              std::tuple{XxchLayer::xbr, "xxch-8.dts", "xxch-9.dts"},
              std::tuple{XxchLayer::x96, "xxch-12.dts", "xxch-13.dts"}}) {
-        Bytes in_core, in_exss;
+        Bytes in_core, in_exss, in_core_44100, in_exss_44100;
         for (unsigned scale : {55u, 54u, 53u}) {
             const XxchMatrix mix{.scale = scale};
-            mode1::append(in_core, embedded_xxch(layer, mix));
-            mode1::append(in_exss, core(192, true, 7));
-            mode1::append(in_exss, xxch_exss(false, xxch(mix), layer));
+            const auto embedded = embedded_xxch(layer, mix);
+            auto external = core(192, true, 7);
+            mode1::append(external, xxch_exss(false, xxch(mix), layer));
+            mode1::append(in_core, embedded);
+            mode1::append(in_exss, external);
+            mode1::append(in_core_44100, clock_44100(embedded));
+            mode1::append(in_exss_44100, clock_44100(external));
         }
         write(inside, in_core, 1);
         write(outside, in_exss, 1);
+        write(std::string("44100-") + inside, in_core_44100, 1);
+        write(std::string("44100-") + outside, in_exss_44100, 1);
     }
 #ifdef OOA_HAVE_DTS_LBR
     write("express.dts", Bytes(std::begin(express_frame), std::end(express_frame)), 3);

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """DTS-HD HRA XXCH carriers on coded and edited MP4 and Matroska timelines."""
+from array import array
+from dataclasses import replace
 import json
 from pathlib import Path
 from struct import iter_unpack, pack, pack_into, unpack_from
@@ -8,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-from cli_tests import matroska_tracks, wav_payload
+from cli_tests import ebml, matroska_tracks, mkv_audio, wav_payload
 from dts_hd_container_cli import dts_track
 from dts_hd_mp4_cli import hd, movie
 from dts_mp4_cli import clip, rows
@@ -18,35 +20,45 @@ OPTION = "--dts-native-hra"
 HRA = ["FL", "FR", "FC", "LFE", "Lss", "Rss", "Lsr", "Rsr"]
 CORE = ["FL", "FR", "FC", "LFE", "Ls", "Rs"]
 STRIDE = len(HRA) * 4  # Interleaved float32.
-# Movie and media clocks in ticks of 1/48000 s, including for X96 tracks.
+# Starts are in Core ticks. Durations are in movie ticks.
 EDITS = ((128, 576), (1080, 408))
+PADDING_NS = 13_000_000
 
 
-def rate(code):
-    return 96000 if code in (12, 13) else 48000
+def rate(code, base=48000):
+    return 2 * base if code in (12, 13) else base
 
 
-def hra_movie(paths, fragmented):
+def block_frames(hz):
+    return 1024 if hz in (88200, 96000) else 512
+
+
+def hra_movie(paths, fragmented, base=48000, movie_clock=48000):
     # The shared dtsh writer supplies 7.1 and 24 bits. Set the actual
     # Core size, StreamConstruction and decoded AU clock (TS 102 114 E.2).
-    tracks = [hd(path, edits=EDITS) for path in paths.values()]
-    data, _ = movie(*tracks, movie_clock=48000, fragmented=fragmented, fragment_size=2)
+    tracks = [replace(hd(path, edits=EDITS), clock=base, rate=rate(code, base)) for code, path in paths.items()]
+    data, _ = movie(*tracks, movie_clock=movie_clock, fragmented=fragmented, fragment_size=2)
     cursor = data.index(b"moov")
     for code, track in zip(paths, tracks):
         cursor = data.index(b"ddts", cursor) + 4
         core_bytes = ((int.from_bytes(track.samples[0][5:8], "big") >> 4) & 0x3fff) + 1
-        duration = 1 if rate(code) == 96000 else 0
+        duration = int(track.rate != base)
         flags = duration << 30 | code << 25 | 1 << 24 | 9 << 18 | core_bytes << 4
-        pack_into(">I", data, cursor, rate(code))
+        bitrates = [len(sample) * 8 * base // 512 for sample in track.samples]
+        # E.2.2. The AudioSampleEntry signals the base, ddts the full PCM clock.
+        pack_into(">I", data, cursor - 12, base << 16)
+        pack_into(">III", data, cursor, track.rate, max(bitrates), sum(bitrates) // len(bitrates))
         pack_into(">I", data, cursor + 13, flags)
     return data
 
 
-def hra_matroska(paths):
-    headers = [dts_track().replace(pack(">d", 48000), pack(">d", rate(code))) for code in paths]
-    # Each block spans 32 ms. Trim 12 ms across two laces, once per block.
-    blocks = [(i, 0, hd(path).samples, pad, "ebml", 32)
-              for i, (path, pad) in enumerate(zip(paths.values(), (12_000_000, -12_000_000)), 1)]
+def hra_matroska(paths, base=48000):
+    headers = [dts_track().replace(pack(">d", 48000), pack(">d", rate(code, base))) for code in paths]
+    # Trim across two laces, once per Block. At 88.2 kHz the nearest
+    # sample to 13 ms differs from doubling the rounded Core trim.
+    block_ms = round(3 * 512 * 1000 / base)
+    blocks = [(i, 0, hd(path).samples, pad, "ebml", block_ms)
+              for i, (path, pad) in enumerate(zip(paths.values(), (PADDING_NS, -PADDING_NS)), 1)]
     return matroska_tracks(headers, blocks)
 
 
@@ -73,7 +85,7 @@ class HraContainers(unittest.TestCase):
     def inspect(self, path, hz, *options):
         report = rows(self.invoke(cli, "inspect", path, OPTION, *options))
         frames = [r for r in report if r["type"] == "frame"]
-        block = 512 * (hz // 48000)
+        block = block_frames(hz)
         self.assertEqual([(f["start_sample"], f["sample_count"], f["sample_rate"]) for f in frames],
                          [(i * block, block, hz) for i in range(3)])
         for frame in frames:
@@ -93,53 +105,88 @@ class HraContainers(unittest.TestCase):
         cuts = [(len(expected) // STRIDE - 1, 1), (boundary - 3, 12), (0, 15), (boundary - 3, 12)]
         schedule = src.with_suffix(".tsv")
         schedule.write_text("".join(f"{start} {count}\n" for start, count in cuts), encoding="ascii")
-        pcm = self.render(src, hz, *select, "--ranges", schedule, "--interval", str(512 * (hz // 48000)))
+        pcm = self.render(src, hz, *select, "--ranges", schedule, "--interval", str(block_frames(hz)))
         self.assertEqual(pcm, b"".join(clip(expected, a, a + n) for a, n in cuts))
 
-    def test_carriers(self):
+    def check_carriers(self, base, prefix, movie_clock):
         # Each construction in Table E-2 occurs once. Pair an embedded XXCH
         # with an external one and include both AU clocks in the last two files.
-        for name, codes, seek in (("ordinary.mp4", (3, 9), 3), ("fragmented.mp4", (5, 12), 12),
-                                  ("laced.mkv", (8, 13), 13)):
+        for name, codes in (("ordinary.mp4", (3, 9)), ("fragmented.mp4", (5, 12)), ("laced.mkv", (8, 13))):
             source = self.work / name
-            paths = {c: self.work / f"xxch-{c}.dts" for c in codes}
+            paths = {c: self.work / f"{prefix}xxch-{c}.dts" for c in codes}
             mkv = source.suffix == ".mkv"
-            source.write_bytes(hra_matroska(paths) if mkv else hra_movie(paths, name == "fragmented.mp4"))
+            data = hra_matroska(paths, base) if mkv else hra_movie(paths, name == "fragmented.mp4", base, movie_clock)
+            source.write_bytes(data)
             catalogue = rows(self.invoke(cli, "tracks", source))
             self.assertEqual(len(catalogue), len(paths))
             for i, (code, raw) in enumerate(paths.items()):
                 with self.subTest(container=name, construction=code):
-                    hz = rate(code)
-                    factor = hz // 48000
+                    hz = rate(code, base)
+                    factor = hz // base
                     row = catalogue[i]
+                    self.assertTrue(row["codec_supported"], row)
                     self.assertEqual((row["stream"], row["channels"], row["sample_rate"]), (i, 8, hz))
-                    self.assertTrue(row["codec_supported"])
                     self.assertEqual(row["dts_profile_option"], OPTION)
-                    for mode, clock, speakers in (("dts-hra", hz, HRA), ("dts-core", 48000, CORE)):
+                    full = self.render(raw, hz)
+                    for mode, clock, speakers in (("dts-hra", hz, HRA), ("dts-core", base, CORE)):
                         info, pcm = self.decode(mode, raw)
                         self.assertEqual((info["sample_rate"], info["speakers"]), (clock, speakers))
-                        self.assertEqual((info["access_units"], info["frames"]), (3, clock * 32 // 1000))
+                        self.assertEqual((info["access_units"], info["frames"]), (3, 3 * block_frames(clock)))
                         packed, coded = self.decode(mode, source, "--coded-stream", str(i))
                         self.assertEqual(packed, info)
                         self.assertTrue(coded == pcm, f"{mode} PCM differs from the elementary stream")
+                        if mode == "dts-hra":
+                            self.assertTrue(array("f", full) == array("f", pcm), "7.1 render changed the HRA samples")
 
                     select = ("--stream", str(i))
                     self.assertEqual(self.inspect(source, hz, *select), self.inspect(raw, hz))
-                    full = self.render(raw, hz)
                     block = 512 * factor
                     self.assertEqual(len(full), 3 * block * STRIDE)
                     self.assertTrue(all(any(ch) for ch in zip(*iter_unpack("<8f", full))))
                     if mkv:
-                        trim = 12 * hz // 1000
+                        trim = round(PADDING_NS * hz / 1_000_000_000)
                         start = 0 if i == 0 else trim
                         expected = clip(full, start, start + 3 * block - trim)
                         boundary = block - start % block
                     else:
-                        expected = b"".join(clip(full, a * factor, (a + n) * factor) for a, n in EDITS)
-                        boundary = EDITS[0][1] * factor
+                        # Each end rounds up on the decoded grid, including
+                        # the 90 kHz movie clock with 44.1/88.2 kHz audio.
+                        windows = [(a * factor, a * factor + (n * hz + movie_clock - 1) // movie_clock)
+                                   for a, n in EDITS]
+                        expected = b"".join(clip(full, a, b) for a, b in windows)
+                        boundary = windows[0][1] - windows[0][0]
                     self.assertTrue(self.render(source, hz, *select) == expected, "edited PCM mismatch")
-                    if code == seek:
-                        self.check_ranges(source, hz, select, expected, boundary)
+                    self.check_ranges(source, hz, select, expected, boundary)
+
+    def test_carriers(self):
+        self.check_carriers(48000, "", 48000)
+
+    def test_carriers_44100(self):
+        self.check_carriers(44100, "44100-", 90000)
+
+    def test_stereo_xbr_track_clocks(self):
+        # Equal AU sizes, different clocks. The third header mislabels
+        # 44.1 kHz as 48 kHz. The two valid tracks remain selectable.
+        raw = self.work / "44100-hra.dts"
+        a, b = hd(raw).samples, hd(self.work / "hra.dts").samples
+        stereo = mkv_audio(b"A_DTS", channels=2).replace(ebml("6264", b"\x10"), ebml("6264", b"\x18"))
+        source = self.work / "xbr.mkv"
+        source.write_bytes(matroska_tracks(
+            [stereo.replace(pack(">d", 48000), pack(">d", 44100)), stereo, stereo],
+            [(1, 0, a, 0, "fixed", 35), (2, 0, b, 0, "fixed", 32), (3, 0, a, 0, "fixed", 35)]))
+        catalogue = rows(self.invoke(cli, "tracks", source))
+        self.assertEqual([t["codec_supported"] for t in catalogue], [True, True, False])
+        self.assertEqual([(t["sample_rate"], t["channels"]) for t in catalogue[:2]], [(44100, 2), (48000, 2)])
+        _, reference = self.decode("dts-hra", raw)
+        schedule = source.with_suffix(".tsv")
+        schedule.write_text("1018 32\n12 517\n", encoding="ascii")
+        wave = source.with_suffix(".wav")
+        self.invoke(cli, "render", source, OPTION, "--stream", "0", "--target", "2.0", "-o", wave,
+                    "--ranges", schedule, "--interval", "512")
+        data = wave.read_bytes()
+        self.assertEqual(unpack_from("<HI", data, data.index(b"fmt ") + 10), (2, 44100))
+        expected = clip(reference, 1018, 1050, 2) + clip(reference, 12, 529, 2)
+        self.assertTrue(array("f", wav_payload(wave)) == array("f", expected))
 
     def test_stereo_ranges(self):
         caps = json.loads(self.invoke(cli, "capabilities"))
@@ -153,7 +200,7 @@ class HraContainers(unittest.TestCase):
                 src = self.work / f"xxch-{code}.dts"
                 wave = src.with_suffix(".wav")
                 schedule = src.with_suffix(".tsv")
-                frames = 1536 * (rate(code) // 48000)
+                frames = 3 * block_frames(rate(code))
                 args = [cli, "render", src, OPTION, "--target", target, *options, "--overwrite", "-o", wave]
                 self.invoke(*args)
                 full = wav_payload(wave)
@@ -162,6 +209,21 @@ class HraContainers(unittest.TestCase):
                 schedule.write_text(f"{frames - 17} 17\n300 800\n", encoding="ascii")
                 self.invoke(*args, "--ranges", schedule, "--interval", "512")
                 self.assertEqual(wav_payload(wave), full[-17 * 8:] + clip(full, 300, 1100, channels=2))
+
+    def test_binaural_requires_48000(self):
+        if not json.loads(self.invoke(cli, "capabilities"))["dts_native_hra_binaural_seek"]:
+            self.skipTest("DTS-HD HRA binaural seek unavailable")
+        schedule = self.work / "one.tsv"
+        schedule.write_text("0 12\n", encoding="ascii")
+        wave = self.work / "rejected.wav"
+        for code in (3, 12):
+            raw = self.work / f"44100-xxch-{code}.dts"
+            for options in ((), ("--ranges", schedule)):
+                with self.subTest(rate=rate(code, 44100), indexed=bool(options)):
+                    result = subprocess.run([cli, "render", raw, OPTION, "--target", "binaural",
+                                             *options, "-o", wave], capture_output=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertFalse(wave.exists())
 
     def test_wrong_clock_only_rejects_the_affected_track(self):
         paths = {c: self.work / f"xxch-{c}.dts" for c in (8, 13)}
