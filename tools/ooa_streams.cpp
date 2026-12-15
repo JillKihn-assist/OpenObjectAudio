@@ -5,6 +5,7 @@
 #include "../src/dts/hd_objects.hpp"
 #ifdef OOA_HAVE_DTS_ACE
 #include "../src/dts/ace.hpp"
+#include "../src/dts/ace_layout.hpp"
 #include "../src/dts/uhd_mp4.hpp"
 #endif
 #include "../src/dts/xll_bed.hpp"
@@ -556,7 +557,23 @@ void write_pcm(std::FILE* output, std::span<float> samples) {
 }
 
 #ifdef OOA_HAVE_DTS_ACE
-void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, const SpeakerLayout& layout) {
+SpeakerLayout ace_source_order(std::string_view names, const SpeakerLayout& layout) {
+    SpeakerLayout source;
+    for (;;) {
+        const auto end = names.find(',');
+        const auto speaker = std::ranges::find_if(layout, [&](const Speaker& s) {
+            return names.substr(0, end) == role_name(s.role);
+        });
+        if (speaker == layout.end() || source.size() == layout.size())
+            throw std::runtime_error("expected coded speaker names from declared_speakers");
+        source.push_back(*speaker);
+        if (end == names.npos) return source;
+        names.remove_prefix(end + 1);
+    }
+}
+
+void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, const SpeakerLayout& layout,
+                      const dts::ace::ChannelOrder& order) {
     summary << R"(,"declared_speakers":[)";
     for (std::size_t i = 0; i < layout.size(); ++i)
         summary << (i ? ",\"" : "\"") << role_name(layout[i].role) << '"';
@@ -567,10 +584,20 @@ void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, con
             summary << R"({"azimuth":)" << pos->azimuth << R"(,"elevation":)" << pos->elevation << '}';
         else summary << "null";
     }
+    const bool supplied = !order.source_for_output.empty();
+    const bool complete = std::ranges::all_of(order.coded_roles, [](auto r) { return r.has_value(); });
+    summary << R"(],"binding":")" << (supplied ? "external" : complete ? "unique" : "partial")
+            << R"(","coded_speakers":[)";
+    for (std::size_t i = 0; i < order.coded_roles.size(); ++i) {
+        if (i) summary << ',';
+        if (const auto role = order.coded_roles[i]) summary << '"' << role_name(*role) << '"';
+        else summary << "null";
+    }
     summary << R"(],"speakers":)";
-    if (layout.size() == 1 || (layout.size() == 2 && format.stereo == 1)) {
-        summary << "[\"" << role_name(layout[0].role) << '"';
-        if (layout.size() == 2) summary << ",\"" << role_name(layout[1].role) << '"';
+    if (complete) {
+        summary << '[';
+        for (std::size_t i = 0; i < layout.size(); ++i)
+            summary << (i ? ",\"" : "\"") << role_name(supplied ? layout[i].role : *order.coded_roles[i]) << '"';
         summary << ']';
     } else {
         // A channel mask alone does not bind multiple stereo streams to
@@ -603,7 +630,7 @@ void inspect_ace(Input& input) try {
                       << R"(,"bands":)" << previous.bands[i] << R"(,"bytes":)" << packet.payloads[i].size() << '}';
         }
         std::cout << ']';
-        if (frame.sync_frame) print_ace_layout(std::cout, previous, packet.layout);
+        if (frame.sync_frame) print_ace_layout(std::cout, previous, packet.layout, dts::ace::channel_order(packet));
         std::cout << "}\n";
         input.advance(frame.frame_bytes);
     }
@@ -612,26 +639,33 @@ void inspect_ace(Input& input) try {
 }
 
 void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> preroll,
-                dts::ace::Prediction prediction, std::ostream& summary) try {
+                dts::ace::Prediction prediction, std::optional<std::string_view> source,
+                std::ostream& summary) try {
     DtsUhdProbe probe;
     dts::ace::Decoder decoder(prediction);
     dts::ace::Format format;
     SpeakerLayout layout;
+    dts::ace::ChannelOrder order;
     std::uint64_t units = 0, warmed = 0;
     std::vector<float> interleaved;
     const auto emit = [&](std::span<const dts::ace::Plane> block) {
         if (block.empty()) return;
         if (warmed < preroll.value_or(0)) { ++warmed; return; }
         interleaved.resize(1024 * block.size());
-        for (std::size_t i = 0; i < 1024; ++i)
-            for (std::size_t c = 0; c < block.size(); ++c)
-                interleaved[i * block.size() + c] = block[c][i];
+        for (std::size_t c = 0; c < block.size(); ++c) {
+            const auto& plane = block[source ? order.source_for_output[c] : c];
+            for (std::size_t i = 0; i < 1024; ++i)
+                interleaved[i * block.size() + c] = plane[i];
+        }
         write_pcm(output, interleaved);
         ++units;
     };
     while (input.next()) {
         const auto [frame, packet] = input.parse_ace(probe, format);
-        if (layout.empty()) layout = packet.layout;
+        if (layout.empty()) {
+            layout = packet.layout;
+            order = dts::ace::channel_order(packet, source ? ace_source_order(*source, layout) : SpeakerLayout{});
+        }
         emit(decoder.decode(packet, frame.sync_frame));
         input.advance(frame.frame_bytes);
     }
@@ -655,7 +689,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
             << R"(,"max_spare_bits":)" << stats.max_spare_bits
             << R"(,"over_budget_streams":)" << stats.over_budget_streams
             << R"(,"max_deficit_bits":)" << stats.max_deficit_bits;
-    print_ace_layout(summary, format, layout);
+    print_ace_layout(summary, format, layout, order);
     summary << "}\n";
 } catch (std::string_view error) {
     fail(input.offset, error);
@@ -727,7 +761,7 @@ constexpr const char* usage =
     "ooa_streams inspect dts|dts-uhd|dts-uhd-objects|ac4|mhas INPUT\n"
 #ifdef OOA_HAVE_DTS_ACE
     "ooa_streams inspect dts-ace INPUT\n"
-    "DTS ACE is experimental. Multiple pairs are returned in coded order, without speaker binding.\n"
+    "DTS ACE is experimental. Multiple pairs keep coded order by default.\n"
 #endif
     "ooa_streams pack ac3|eac3|dts|dts-hd|truehd INPUT NEW.iec\n"
     "ooa_streams decode "
@@ -754,6 +788,7 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_DTS_ACE
     "For dts-ace, append --coded-stream N to select MP4 track N in coded order.\n"
     "decode dts-ace accepts --ace-prediction uniform11 (default) or unary21 (experimental).\n"
+    "Supply --ace-source-order NAME,NAME,... with known coded roles to export in declared order.\n"
 #endif
 #ifdef OOA_HAVE_CODED_TRACK
     "Append --coded-stream N for the original DTS, AC-3, E-AC-3 or TrueHD bytes of MKV/MP4/MOV track N.\n"
@@ -804,6 +839,7 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_DTS_ACE
     const bool ace = format == "dts-ace";
     std::optional<dts::ace::Prediction> prediction;
+    std::optional<std::string_view> ace_source;
 #else
     constexpr bool ace = false;
 #endif
@@ -811,7 +847,7 @@ int main(int argc, char** argv) {
     std::optional<std::uint64_t> preroll;
     const int first_option = inspecting ? 4 : 5;
     const auto is_option = [](std::string_view arg) {
-        return arg == "--preroll" || arg == "--coded-stream" || arg == "--ace-prediction";
+        return arg == "--preroll" || arg == "--coded-stream" || arg == "--ace-prediction" || arg == "--ace-source-order";
     };
     if (!(inspecting || packing || decoding) || argc < first_option || (argc - first_option) % 2 ||
         std::any_of(argv + 3, argv + first_option, is_option)) {
@@ -826,6 +862,10 @@ int main(int argc, char** argv) {
 #endif
     for (int i = first_option; i < argc; i += 2) {
 #ifdef OOA_HAVE_DTS_ACE
+        if (decoding && ace && !ace_source && std::string_view(argv[i]) == "--ace-source-order") {
+            ace_source = argv[i + 1];
+            continue;
+        }
         if (decoding && ace && !prediction && std::string_view(argv[i]) == "--ace-prediction") {
             const std::string_view value = argv[i + 1];
             if (value == "uniform11") prediction = dts::ace::Prediction::uniform11;
@@ -866,7 +906,8 @@ int main(int argc, char** argv) {
             std::ostringstream summary;
             if (packing) pack(input, output, format, summary);
 #ifdef OOA_HAVE_DTS_ACE
-            else if (ace) decode_ace(input, output, preroll, prediction.value_or(dts::ace::Prediction::uniform11), summary);
+            else if (ace) decode_ace(input, output, preroll, prediction.value_or(dts::ace::Prediction::uniform11),
+                                     ace_source, summary);
 #endif
 #ifdef OOA_HAVE_DCA
             else if (dca) {

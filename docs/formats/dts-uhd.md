@@ -25,13 +25,26 @@ ooa_streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 | 摘要字段 | 含义 |
 |---|---|
 | `declared_speakers`、`declared_positions` | 按掩码从低位到高位列出角色、方位角和仰角，左正右负，LFE 位置为空 |
-| `speakers` | 单声道或单独一对立体声的 PCM 顺序。其他组合为 `null` |
-| `stream_order` | 多组信号按低频、各单声道、各双声道流的先后顺序交付。每对内部保留编码索引 0、1。多对信号与具体扬声器对的绑定待独立测量 |
+| `speakers` | PCM 交织顺序对应的完整角色列表。存在未绑定的流时为 `null` |
+| `binding`、`coded_speakers` | `unique` 为结构唯一，`partial` 为部分已知，`external` 为外部指定。列表按原始编码顺序记录角色，待确认的位置为 `null` |
+| `stream_order` | 角色未完全确定时，按低频、各单声道、各双声道流的先后顺序交付。每对内部保留编码索引 0、1。多对信号与具体扬声器对的绑定待独立测量 |
 | `allocation_prediction` | 预测帧中位分配曲线参数的读取规则，整条流使用同一规则 |
 | `allocation_models` | 六种位分配模型在含编码频带的全频流中的出现次数，含预卷。下标对应表 10-14 的模型编号 |
 | `estimated_masking_streams` | 直接使用掩蔽估算的流数（模型 0、2、3）。后续预测流也可能受其影响 |
 | `streams_with_spare_bytes`、`max_spare_bits` | 末轮精化后剩余至少一整字节的流数和最大剩余位数。其中尾部含非零位的流数另记为 `nonzero_spare_streams` |
 | `over_budget_streams`、`max_deficit_bits` | 首轮精化后，频带配额之和超出可用位数的流数与最大差额。后续逐带结算会重新分摊差额 |
+
+## 声道顺序
+
+默认保留编码顺序。低频流由唯一低频角色确定。只有一条单声道流或一条立体声流时，可分别确定对应的角色或左右声道对。多条同类流之间的对应关系需要额外的制作记录或测量。以 5.1.4 为例，通常能确认低频和中置，另八个位置保留为空。
+
+若编码器记录了源顺序，可用 `--ace-source-order` 按编码顺序给出全部角色名，用逗号分隔。解码器核对角色集合、低频位置、单声道区域及每对的左右顺序。通过后 PCM 按 `declared_speakers` 顺序输出。合法排列之间的选择依赖外部记录。
+
+下例的 5.1 测试流先编码环绕对，后编码前置对。输出顺序为 `FC,FL,FR,Ls,Rs,LFE`。
+
+```sh
+ooa_streams decode dts-ace surround.dtsx mapped.f32le --ace-source-order LFE,FC,Ls,Rs,FL,FR
+```
 
 ## 位分配预测
 

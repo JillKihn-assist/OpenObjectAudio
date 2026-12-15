@@ -108,6 +108,18 @@ class AceMovies(unittest.TestCase):
                 self.check_track(valid, 1, positions[1], 1)
                 self.invoke('decode', 1, '--preroll', '2', reject=True)
 
+    def test_mapped_fragment_after_preroll(self):
+        source = track((ace.surround(2, False), ace.surround(2, True)) * 2, 0x3f)
+        movie, _ = mp4(pcm_track(), source, fragmented=True, fragment_size=2)
+        self.movie.write_bytes(movie)
+        coded = 'LFE,FC,Ls,Rs,FL,FR'
+        summary, = self.invoke('decode', 1, '--ace-source-order', coded, '--preroll', '2')
+        self.assertEqual(summary['speakers'], ['FC', 'FL', 'FR', 'Ls', 'Rs', 'LFE'])
+        _, reference = ace.decode(tool, b''.join(source.samples), preroll=2, source_order=coded)
+        if sys.byteorder == 'big':
+            reference.byteswap()
+        self.assertTrue(self.audio.read_bytes() == reference.tobytes())
+
     def test_same_size_masks_and_late_switch(self):
         # The two pairs share speaker role names, with 45 vs 60 degrees of elevation.
         first, second = [ace.frame(ace.spectral(True, False), True, mask=m)

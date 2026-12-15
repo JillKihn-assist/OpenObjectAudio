@@ -79,7 +79,7 @@ flowchart TD
 | `formats/eac3` | 同步帧、AU 分组、BSI、EMDF、OAMD/JOC payload 定界 | `core` | framing 缓冲、原生语法状态 |
 | `codecs/eac3` | 基础 E-AC-3 PCM、原始声道顺序、codec 延迟与增益状态 | `core`、选定 codec 后端 | codec 历史和输出队列 |
 | DTS 分帧和原生扩展 | Core、ExSS、XLL、DTS-UHD 分帧，固定高度、单层或双层对象波形、位置与折叠系数 | 核心位读取器和格式字段 | 帧边界、预测历史、声道组 |
-| [DTS-UHD ACE](formats/dts-uhd.md) | 完整声道混合的 FTOC、声道掩码、流集与独立波形恢复 | 共享 MP4 索引、位读取器、TS 103 491 数值表、双精度 KISS FFT | 按流保存预测、合成与前瞻状态。工具分开交付布局声明与编码顺序 |
+| [DTS-UHD ACE](formats/dts-uhd.md) | 完整声道混合的 FTOC、声道掩码、流集与独立波形恢复 | 共享 MP4 索引、位读取器、TS 103 491 数值表、双精度 KISS FFT | 按流保存预测、合成与前瞻状态。工具分开交付布局声明与编码顺序，可根据外部绑定重排 PCM |
 | DTS-UHD 对象解码 | 单呈现目录与元数据、对象与组选择、独立 XLL 源、波形到点对象的绑定 | 位读取器、XLL 预测与残差、场景 | 逻辑音频块、对象状态、采样时钟 |
 | DTS 声道解码 | 解码兼容床，按声道身份和样本时钟还原固定 7.1.4 或 5.1、7.1.4 床与对象 | DTS 分帧与高度、几何、原生 Core 或共用 FFmpeg 前缀中的 DCA 解码器 | 解码历史、呈现选择、PCM |
 | IEC 61937 封装 | 完整 AU 到载波周期 | 帧解析器、TrueHD 时钟 | 载波格式和待排空 MAT 周期 |

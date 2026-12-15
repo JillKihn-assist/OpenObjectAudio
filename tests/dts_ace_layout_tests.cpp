@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/dts/ace_layout.hpp"
+#include "../src/dts/ace.hpp"
 #include "fixtures/dts_audio.hpp"
 
 #include <iostream>
@@ -78,6 +79,26 @@ void beds() {
     }
 }
 
+void routing() {
+    using enum SpeakerRole;
+    using Roles = std::vector<std::optional<SpeakerRole>>;
+    dts::ace::Packet p;
+    p.format.lfe = p.format.mono = p.format.stereo = 1;
+    p.layout = read_layout(metadata(14, 0xb), 1, 1, 1);
+    const auto single = channel_order(p);
+    CHECK(single.coded_roles == Roles({lfe, centre, front_left, front_right}));
+    CHECK(single.source_for_output.empty());
+
+    // Two singletons have no automatic order. The sole pair stays bound.
+    p.format.mono = 2;
+    p.layout = read_layout(metadata(14, 0x1013), 2, 1, 1);
+    const auto multi = channel_order(p);
+    CHECK(multi.coded_roles == Roles({lfe2, std::nullopt, std::nullopt, front_left, front_right}));
+    const auto& d = p.layout;
+    const auto mapped = channel_order(p, SpeakerLayout{d[4], d[3], d[0], d[1], d[2]});
+    CHECK(mapped.source_for_output == std::vector<std::size_t>({2, 3, 4, 1, 0}));
+}
+
 void invalid() {
     const auto data = metadata(15, 0x802f);
     for (auto end = data.begin(); end != data.end(); ++end)
@@ -101,6 +122,7 @@ void invalid() {
 
 int main() try {
     beds();
+    routing();
     invalid();
 } catch (std::string_view error) {
     std::cerr << error << '\n';

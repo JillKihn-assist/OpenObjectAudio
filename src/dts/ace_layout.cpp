@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ace_layout.hpp"
-#include "ace_bits.hpp"
+#include "ace.hpp"
 
+#include <algorithm>
 #include <iterator>
 
 namespace ooa::dts::ace {
@@ -114,5 +115,37 @@ SpeakerLayout read_layout(std::span<const std::uint8_t> metadata,
     if (!validate_layout(layout, LayoutPurpose::source_description))
         throw "unsupported_ace_speaker"sv;
     return layout;
+}
+
+ChannelOrder channel_order(const Packet& sync, std::span<const Speaker> source) {
+    ChannelOrder order;
+    if (!source.empty()) {
+        auto permutation = make_channel_permutation(source, sync.layout);
+        if (!permutation) throw "invalid_ace_source_order"sv;
+        order.source_for_output = std::move(permutation.source_for_target);
+    }
+    const auto& format = sync.format;
+    order.coded_roles.resize(sync.layout.size());
+    for (std::size_t i = 0; i < sync.layout.size();) {
+        // read_layout emits each mask group left first, including when
+        // two different elevation flags use the same pair of role names.
+        const auto first = sync.layout[i].role;
+        const auto group = std::ranges::find(groups, first, &Group::first);
+        const bool pair = group->second != custom;
+        const bool bass = first == lfe || first == lfe2;
+        const unsigned width = pair ? 2 : 1;
+        const unsigned start = bass ? 0 : format.lfe + (pair ? format.mono : 0);
+        const unsigned count = bass ? format.lfe : pair ? format.stereo : format.mono;
+        if (!source.empty() || count == 1) {
+            const auto slot = source.empty() ? start : order.source_for_output[i];
+            if (!source.empty() && (slot < start || slot >= start + width * count ||
+                (pair && ((slot - start) % 2 || order.source_for_output[i + 1] != slot + 1))))
+                throw "invalid_ace_source_group"sv;
+            order.coded_roles[slot] = first;
+            if (pair) order.coded_roles[slot + 1] = group->second;
+        }
+        i += width;
+    }
+    return order;
 }
 } // namespace ooa::dts::ace

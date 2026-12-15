@@ -144,7 +144,7 @@ def inspect(tool, data):
     return reports
 
 
-def decode(tool, data, *, preroll=0, reject=False, prediction=None):
+def decode(tool, data, *, preroll=0, reject=False, prediction=None, source_order=None):
     with tempfile.TemporaryDirectory() as folder:
         source = Path(folder) / 'in.dtsx'
         target = Path(folder) / 'out.f32le'
@@ -152,6 +152,8 @@ def decode(tool, data, *, preroll=0, reject=False, prediction=None):
         command = [tool, 'decode', 'dts-ace', source, target]
         if prediction:
             command.extend(['--ace-prediction', prediction])
+        if source_order is not None:
+            command.extend(['--ace-source-order', source_order])
         if preroll:
             command.extend(['--preroll', str(preroll)])
         result = subprocess.run(command, capture_output=True)
@@ -253,7 +255,9 @@ def check_surround(tool):
             tones.extend(expected(True, 2, pair))
         # Channel identity is declared by the mask. Test the waveform
         # order independently, without assuming a pair-to-speaker map.
+        known = ['LFE', 'FC'] + [None] * (pairs * 2)
         if (info['speakers'] is not None or info['declared_speakers'] != layout.split() or
+                info['binding'] != 'partial' or info['coded_speakers'] != known or first['coded_speakers'] != known or
                 info['stream_order'] != order or info['channels'] != len(order)):
             raise AssertionError(info)
         for ch, values in enumerate(tones, 1):
@@ -263,6 +267,25 @@ def check_surround(tool):
         if not all(map(math.isfinite, bass)) or abs(sum(bass[:N]) / N - 4.48 / 128) > 1e-7:
             raise AssertionError('incorrect low-frequency level')
         check_preroll(tool, data, pcm, len(order), [1])
+        # The test encoder sends the pairs in reverse declaration order.
+        directional = [name for name in layout.split() if name not in ('LFE', 'FC')]
+        coded = ['LFE', 'FC']
+        for j in reversed(range(pairs)):
+            coded.extend(directional[2 * j:2 * j + 2])
+        for cut in (0, 1):
+            mapped, rendered = decode(tool, data, source_order=','.join(coded), preroll=cut)
+            if (mapped['binding'] != 'external' or mapped['coded_speakers'] != coded or
+                    mapped['speakers'] != layout.split()):
+                raise AssertionError(mapped)
+            for dst, name in enumerate(layout.split()):
+                src = coded.index(name) + cut * N * len(coded)
+                if rendered[dst::len(coded)] != pcm[src::len(coded)]:
+                    raise AssertionError(f'wrong source for {name} at cut {cut}')
+
+    for roles in ('FC,LFE,FL,FR,Ls,Rs', 'LFE,FC,FR,FL,Ls,Rs', 'LFE,FC,FL,Rs,Ls,FR',
+                  'LFE,FL,FC,FR,Ls,Rs', 'LFE,FC,FL,FR,FL,FR', 'LFE,FC,FL,FR',
+                  'LFE,FC,FL,FR,Lss,Rss', 'LFE,FC,FL,FR,Ls,Rs,', ''):
+        decode(tool, surround(2, False), source_order=roles, reject=True)
 
 
 def check_boundaries(tool):
