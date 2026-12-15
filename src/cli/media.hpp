@@ -51,8 +51,8 @@ class InputFile {
     // Coded-stream tools consume demuxed payloads directly, without sample
     // mapping or trimming. Choose this or read() for the lifetime of the input.
     bool read_demuxed(AVPacket *packet);
-    // For Matroska with complete AUs, inspect the next Block's first lace
-    // before reading the group. Null between laces and at EOF.
+    // Preview a queued MOV packet or the next Matroska Block's first
+    // lace without consuming it. Null between laces and at EOF.
     const AVPacket *peek_block_start();
     bool read(AVPacket *packet, PacketSamples &samples, bool apply_padding = true);
     const AVStream &stream() const { return *context_->streams[index_]; }

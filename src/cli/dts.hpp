@@ -44,8 +44,8 @@ std::span<const uint8_t> read_dts_sample(std::istream &, const DtsTrack &, size_
 void check_dts_sample(const DtsTrack &, size_t packet, uint32_t rate, uint32_t count, uint32_t signals);
 
 // The reader owns each frame for the duration of the callback.
-// An empty callback probes the first AU for the track catalogue.
-void read_dts_scene(const ooa_api_v1 &api, const std::filesystem::path &path, uint64_t epoch, const DtsTrack *track,
+// An empty callback returns the first decoded AU description for the track catalogue.
+ooa_frame_info read_dts_scene(const ooa_api_v1 &api, const std::filesystem::path &path, uint64_t epoch, const DtsTrack *track,
                     const DtsOptions &options,
                     const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume,
                     DtsHdInput *hd = nullptr);

@@ -2,6 +2,7 @@
 #include "fixtures/dts_mode1.hpp"
 #include "fixtures/dts_xbr.hpp"
 #include "fixtures/dts_xch.hpp"
+#include "fixtures/dts_xxch.hpp"
 #include "fixtures/dts_uhd_object_stream.hpp"
 #include "fixtures/dts_uhd_multipoint.hpp"
 #include "fixtures/dts_uhd_groups.hpp"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <tuple>
 
 using namespace dts_fixture;
 
@@ -200,6 +202,21 @@ int main(int argc, char** argv) {
     Bytes hra;
     for (unsigned i = 0; i < 3; ++i) mode1::append(hra, xbr(i));
     write("hra.dts", hra, 1);
+    // Table E-2. Send the same rear pair inside Core or in ExSS.
+    for (auto [layer, inside, outside] : {
+             std::tuple{XxchLayer::none, "xxch-3.dts", "xxch-5.dts"},
+             std::tuple{XxchLayer::xbr, "xxch-8.dts", "xxch-9.dts"},
+             std::tuple{XxchLayer::x96, "xxch-12.dts", "xxch-13.dts"}}) {
+        Bytes in_core, in_exss;
+        for (unsigned scale : {55u, 54u, 53u}) {
+            const XxchMatrix mix{.scale = scale};
+            mode1::append(in_core, embedded_xxch(layer, mix));
+            mode1::append(in_exss, core(192, true, 7));
+            mode1::append(in_exss, xxch_exss(false, xxch(mix), layer));
+        }
+        write(inside, in_core, 1);
+        write(outside, in_exss, 1);
+    }
 #ifdef OOA_HAVE_DTS_LBR
     write("express.dts", Bytes(std::begin(express_frame), std::end(express_frame)), 3);
 #endif

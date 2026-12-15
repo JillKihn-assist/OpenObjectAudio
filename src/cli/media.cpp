@@ -232,7 +232,7 @@ void InputFile::apply_block_padding(size_t laces) {
 }
 
 bool InputFile::read(AVPacket *packet, PacketSamples &samples, bool apply_padding) {
-    if (raw() || mov()) {
+    if (raw() || (mov() && pending_.empty())) {
         if (!read_demuxed(packet)) return false;
         // The AC-3 family BMFF decoder validates the six-block AU contract.
         samples = {};

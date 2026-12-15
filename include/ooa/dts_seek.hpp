@@ -107,17 +107,31 @@ protected:
         : input_(input), interval_(interval), limit_(max_checkpoints), rate_(config.sample_rate) {
         if (!interval || !max_checkpoints || config.profile != OOA_SCENE_PROFILE)
             throw std::invalid_argument("expected a scene target and positive checkpoint settings");
+        unsigned minor = 10;
+        const bool hra = Hd && input.presentation == OOA_DTS_NATIVE_HRA_V1;
+        const bool native_objects = Hd && input.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1;
         if constexpr (Hd) {
             if (input.struct_size < offsetof(ooa_dts_config, source_byte_offset) + sizeof(input.source_byte_offset) ||
-                input.input_mode != OOA_ACCESS_UNIT || rate_ != 48000 ||
-                (input.presentation != OOA_DTS_HD_MODE1_V1 && input.presentation != OOA_DTS_HD_OBJECTS_V1 &&
-                 input.presentation != OOA_DTS_NATIVE_HD_OBJECTS_V1))
-                throw std::invalid_argument("expected 48 kHz DTS-HD object access units and reader origins");
+                input.input_mode != OOA_ACCESS_UNIT)
+                throw std::invalid_argument("expected DTS-HD access units and reader origins");
+            if (hra) {
+                minor = 20;
+                if (rate_ != 48000 && rate_ != 96000)
+                    throw std::invalid_argument("expected 48 or 96 kHz DTS-HD HRA output");
+                if (config.layout == OOA_BINAURAL && rate_ != 48000)
+                    throw std::invalid_argument("binaural rendering takes 48 kHz; this stream has 96000 Hz");
+            } else {
+                minor = native_objects ? 17 : 16;
+                if (rate_ != 48000 || (!native_objects && input.presentation != OOA_DTS_HD_MODE1_V1 &&
+                                      input.presentation != OOA_DTS_HD_OBJECTS_V1))
+                    throw std::invalid_argument("expected 48 kHz DTS-HD object access units and reader origins");
+            }
         }
-        const unsigned minor = Hd ? (input.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 ? 17 : 16) : 10;
         check(ooa_get_api(1, minor, sizeof(api_), &api_));
         if constexpr (Hd) {
-            if (input.presentation != OOA_DTS_NATIVE_HD_OBJECTS_V1 || !native_clone_supported())
+            // HRA requires a reader clone. Only object presentations can
+            // reconstruct a checkpoint from 512-frame decoder preroll.
+            if (!hra && (!native_objects || !native_clone_supported()))
                 history_.emplace();
         }
         input_.epoch = config.epoch;
@@ -408,9 +422,11 @@ public:
         : DtsSeekIndex(config, dts_uhd_config(object_ids), interval, max_checkpoints) {}
 };
 
-// ABI 1.16. The renderer sets the epoch. The HD object reader supplies the
+// ABI 1.16. The renderer sets the epoch. The HD reader supplies the
 // sample and byte origins of the first AU. ABI 1.18 native readers with clone
 // support resume alongside the renderer with zero decoder_preroll_frames.
+// ABI 1.20 native HRA requires clones and uses the output clock (96 kHz
+// with X96, 48 kHz otherwise). Scene binaural requires 48 kHz.
 // Other readers rebuild decoder history separately. Cost counts all bytes
 // and decoder preroll submissions, including a retry. preroll_frames starts
 // at the renderer checkpoint, just as for UHD.

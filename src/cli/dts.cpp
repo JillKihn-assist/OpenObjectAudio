@@ -255,7 +255,7 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
     return config;
 }
 
-void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, const DtsTrack *track,
+ooa_frame_info read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, const DtsTrack *track,
                     const DtsOptions &options,
                     const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume,
                     DtsHdInput *hd) {
@@ -275,7 +275,7 @@ void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch,
     for (;;) {
         const auto *sample = track && packet < track->samples.size() ? &track->samples[packet] : nullptr;
         if (hd) {
-            remaining = hd->next();
+            remaining = consume ? hd->next() : hd->current();
         } else if (sample) {
             remaining = read_dts_sample(file, *track, packet, buffer);
         } else if (!track && remaining.empty() && !file.eof()) {
@@ -291,7 +291,7 @@ void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch,
                                                   &used, &raw);
         if (status == OOA_END) {
             if (!consume) throw std::runtime_error("DTS track has no audio frames");
-            return;
+            return {};
         }
         if (status != OOA_OK && status != OOA_NEED_INPUT) {
             auto d = sized<ooa_diagnostic>();
@@ -307,7 +307,10 @@ void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch,
             require(status, options.hd ? options.hd->name : "DTS-UHD");
         }
         remaining = remaining.subspan(used);
-        if (status == OOA_NEED_INPUT) continue;
+        if (status == OOA_NEED_INPUT) {
+            if (!consume) throw std::runtime_error("DTS probe needs more than one access unit");
+            continue;
+        }
         std::unique_ptr<ooa_frame, decltype(api.frame_release)> frame(raw, api.frame_release);
         auto info = sized<ooa_frame_info>();
         require(api.frame_info(frame.get(), &info), "frame_info");
@@ -316,9 +319,13 @@ void read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch,
             info.source_byte_offset = sample->offset;
             ++packet;
         }
-        if (hd) info.source_byte_offset = hd->source_offset();
+        if (hd) {
+            if (info.sample_rate != hd->sample_rate() || info.sample_count != hd->container().frames_per_au())
+                throw std::runtime_error("decoded DTS-HD frame disagrees with track clock");
+            info.source_byte_offset = hd->source_offset();
+        }
         elementary += used;
-        if (!consume) return;
+        if (!consume) return info;
         auto row = scene_frame(api, frame.get(), info);
         if (hd) {
             const auto &media = hd->container();

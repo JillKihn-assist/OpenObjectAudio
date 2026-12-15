@@ -22,10 +22,13 @@ struct AudioSlice {
 class TimedAudioInput {
   public:
     static bool recognizes(std::istream& input);
+    using AuFrames = unsigned (*)(std::span<const std::uint8_t>, int sample_rate);
     TimedAudioInput(const std::filesystem::path& path, std::optional<unsigned> stream_index,
-                    PacketCodec codec, unsigned frames_per_au);
+                    PacketCodec codec, AuFrames frames_per_au);
     ~TimedAudioInput();
     unsigned stream_index() const;
+    unsigned sample_rate() const;
+    unsigned frames_per_au() const;
     bool matroska() const;
     std::pair<int, int> time_base() const;
 

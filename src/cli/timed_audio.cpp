@@ -535,7 +535,7 @@ bool cli::TimedAudioInput::recognizes(std::istream& input) {
 
 struct cli::TimedAudioInput::State {
     cli::InputFile input;
-    const TrackClock audio_clock;
+    TrackClock audio_clock{};
     cli::Packet packet = cli::make_packet();
     std::optional<DemuxErrors> errors;
     Timeline timeline;
@@ -550,10 +550,17 @@ struct cli::TimedAudioInput::State {
     std::deque<Run> pending;
 
     State(const std::filesystem::path& path, std::optional<unsigned> stream_index,
-          PacketCodec codec, unsigned frames_per_au)
-        : input(path, stream_index, codec),
-          audio_clock(packet_clock(input.stream(), frames_per_au, codec.name)) {
+          PacketCodec codec, AuFrames frames_per_au)
+        : input(path, stream_index, codec) {
         if (!input.mov() && !input.matroska()) throw std::runtime_error("expected Matroska or MP4");
+        // Fragment durations use the clock of one AU, even if the
+        // first demuxed packet in a regular file contains several AUs.
+        select_track();
+        const auto* first = input.peek_block_start();
+        if (!first) throw std::runtime_error(std::string(codec.name) + " track has no packets");
+        const auto& stream = input.stream();
+        const auto frames = frames_per_au({first->data, size_t(first->size)}, stream.codecpar->sample_rate);
+        audio_clock = packet_clock(stream, frames, codec.name);
         open_timeline(path);
     }
 
@@ -565,21 +572,25 @@ struct cli::TimedAudioInput::State {
         if (!input.matroska() && (!input.mov() || input.stream().codecpar->codec_tag != MKTAG('m', 'l', 'p', 'a')))
             throw std::runtime_error("expected Matroska A_TRUEHD or MP4 mlpa");
         if (selection) segment.emplace(*selection);
+        select_track();
         open_timeline(path);
+    }
+
+    void select_track() {
+        input.discard_other_streams();
+        // FFmpeg skips unselected tracks before parsing their lacing.
+        if (input.matroska()) errors.emplace();
     }
 
     void open_timeline(const std::filesystem::path& path) {
         const auto& stream = input.stream();
         const auto& codec = *stream.codecpar;
-        input.discard_other_streams();
         if (input.mov()) {
             timeline = movie_timeline(path, stream, audio_clock);
         } else {
             // CodecDelay is track-wide. Block DiscardPadding is independent.
             if (codec.initial_padding < 0) throw std::runtime_error("invalid Matroska CodecDelay");
             timeline.windows.front().begin = codec.initial_padding;
-            // FFmpeg skips unselected tracks before parsing their lacing.
-            errors.emplace();
         }
     }
 
@@ -715,7 +726,7 @@ std::optional<std::int64_t> TruehdContainer::segment_pts() const {
 
 namespace cli {
 TimedAudioInput::TimedAudioInput(const std::filesystem::path& path, std::optional<unsigned> stream_index,
-                                 PacketCodec codec, unsigned frames_per_au)
+                                 PacketCodec codec, AuFrames frames_per_au)
     : state_(std::make_unique<State>(path, stream_index, codec, frames_per_au)) {}
 
 TimedAudioInput::TimedAudioInput(std::unique_ptr<State> state) : state_(std::move(state)) {}
@@ -724,6 +735,14 @@ TimedAudioInput::~TimedAudioInput() = default;
 
 unsigned TimedAudioInput::stream_index() const {
     return static_cast<unsigned>(state_->input.stream().index);
+}
+
+unsigned TimedAudioInput::sample_rate() const {
+    return static_cast<unsigned>(state_->audio_clock.pcm.den);
+}
+
+unsigned TimedAudioInput::frames_per_au() const {
+    return state_->audio_clock.frames_per_au;
 }
 
 bool TimedAudioInput::matroska() const {

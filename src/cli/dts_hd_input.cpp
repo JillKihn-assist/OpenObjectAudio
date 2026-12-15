@@ -6,30 +6,42 @@
 #endif
 
 namespace cli {
-namespace {
-constexpr unsigned samples_per_au = 512;
-
-size_t unit_size(std::span<const uint8_t> bytes, int64_t position, size_t offset) {
+DtsHdUnit dts_hd_unit(std::span<const uint8_t> bytes, int64_t position, size_t offset) {
 #ifdef OOA_CLI_DTS
     const auto unit = ooa::inspect_dts_access_unit(bytes, true);
     if (unit.status != ooa::DtsProbeStatus::frame_ready)
         throw std::runtime_error("invalid DTS-HD AU at packet position " + std::to_string(position) +
                                  ", offset " + std::to_string(offset + unit.byte_offset) +
                                  ": " + std::string(unit.error));
-    return unit.consumed_bytes;
+    using enum ooa::DtsHdComponentKind;
+    const auto &asset = unit.hd.assets[0];
+    const auto has = [&](auto component) { return asset.component_mask & static_cast<unsigned>(component); };
+    const bool embedded = unit.core.extension_present && unit.core.extension_id == 6;
+    const bool hra = unit.has_core() && !has(xll) && (embedded || has(xxch) || has(x96) || has(xbr));
+    // HD Objects v1 carries 512 samples at 48 kHz, including standalone XLL.
+    if (!hra) return {unit.consumed_bytes, 48000, 512, asset.channels, false};
+    const unsigned factor = has(x96) ? 2 : 1;
+    return {unit.consumed_bytes, factor * unit.core.sample_rate, factor * unit.core.samples, asset.channels, true};
 #else
     throw std::runtime_error("DTS-HD containers require OOA_BUILD_STREAMS=ON");
 #endif
 }
 
+namespace {
+unsigned track_frames(const DtsHdUnit &unit, int rate) {
+    if (unit.rate != static_cast<unsigned>(rate))
+        throw std::runtime_error(unit.hra ? "DTS-HD HRA access unit disagrees with the track sample rate"
+                                          : "DTS-HD object tracks require 48 kHz");
+    return unit.frames;
+}
+
 int64_t packet_samples(const AVPacket &packet, int rate) {
-    if (rate != 48000) throw std::runtime_error("DTS-HD object tracks require 48 kHz");
     std::span<const uint8_t> bytes(packet.data, packet.size);
     int64_t count = 0;
     while (!bytes.empty()) {
-        const auto n = unit_size(bytes, packet.pos, packet.size - bytes.size());
-        bytes = bytes.subspan(n);
-        count += samples_per_au;
+        const auto unit = dts_hd_unit(bytes, packet.pos, packet.size - bytes.size());
+        count += track_frames(unit, rate);
+        bytes = bytes.subspan(unit.bytes);
     }
     return count;
 }
@@ -40,19 +52,23 @@ bool dts(const AVCodecParameters &codec) {
 } // namespace
 
 DtsHdInput::DtsHdInput(const std::filesystem::path &path, std::optional<unsigned> stream)
-    : input_(path, stream, {"DTS-HD", dts, packet_samples, true}, samples_per_au) {}
+    : input_(path, stream, {"DTS-HD", dts, packet_samples, true},
+             [](std::span<const uint8_t> first, int rate) { return track_frames(dts_hd_unit(first), rate); }) {}
 
 std::span<const uint8_t> DtsHdInput::next() {
     if (remaining_.empty()) {
         elementary_ += packet_.size();
         packet_ = remaining_ = input_.next();
-        if (packet_.empty()) return {};
+        if (packet_.empty()) {
+            offset_ = 0;
+            return {};
+        }
         ++packets_;
     }
     offset_ = packet_.size() - remaining_.size();
+    const auto samples_per_au = input_.frames_per_au();
     const auto n = input_.packet_samples() == samples_per_au ? remaining_.size() :
-                   unit_size(remaining_, input_.packet_position(), offset_);
-    const auto unit = remaining_.first(n);
+                   dts_hd_unit(remaining_, input_.packet_position(), offset_).bytes;
     remaining_ = remaining_.subspan(n);
     windows_.clear();
     for (auto left = samples_per_au; left;) {
@@ -61,17 +77,7 @@ std::span<const uint8_t> DtsHdInput::next() {
         left -= slice.frames;
         samples_ += slice.frames;
     }
-    return unit;
-}
-
-// The first successfully decoded AU has a single asset with static fields.
-// A MOV ddts channel mask may lose channels in the demuxer.
-unsigned DtsHdInput::compatibility_channels() const {
-#ifdef OOA_CLI_DTS
-    return ooa::inspect_dts_access_unit(packet_, true).hd.assets[0].channels;
-#else
-    throw std::runtime_error("DTS-HD containers require OOA_BUILD_STREAMS=ON");
-#endif
+    return current();
 }
 
 uint64_t DtsHdInput::source_offset() const {
