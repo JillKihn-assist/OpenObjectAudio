@@ -22,16 +22,16 @@ def envelope(scale):
 
 
 def pulse(channel, band):
-    pos, sign, _ = PULSES[channel][band - 2]
+    pos, sign, _ = channel[band - 2]
     return '1' + '0' * pos + ('11' if sign > 0 else '10') + '0' * (127 - pos)
 
 
-def layers(rate, channels, bands, avg='11'):
+def layers(rate, channels, bands, avg='11', *, shared=False, ms=0, left=PULSES[0]):
     # Tables 9-22..27. At 32 kHz both channels of bands 2 and 3 are in
     # TS1. At 44.1/48 kHz the second pass carries the independent right.
     split = 4000 * 32 // rate if channels == 2 else 2
     mask = '0' * 8 if channels == 2 else ''
-    primary = PULSES if split == 4 else PULSES[:1]
+    primary = (left, PULSES[1]) if split == 4 else (left,)
     grid = ''.join(envelope(scale) for pair in zip(*primary) for _, _, scale in pair)
     upper = envelope(46) * 2 + '11' * 4 if bands == 8 else ''
     grid += upper if bands == 8 else avg
@@ -40,9 +40,9 @@ def layers(rate, channels, bands, avg='11'):
     high += (mask + SILENCE * channels) * 2 + envelope(46) * (2 * channels) + '0' * 16
     first = le(8, 4) * (8 * channels)
     for b in (2, 3):
-        first += mask + pulse(0, b)
+        first += (le(ms, 8) if channels == 2 else '') + pulse(left, b)
         if b < split:
-            first += pulse(1, b)
+            first += pulse(PULSES[1], b)
     first += GRID2
     second = ''
     if bands == 8:
@@ -50,17 +50,18 @@ def layers(rate, channels, bands, avg='11'):
         zero = '1' * 8 + mask + SILENCE
         first += zero * 2
         second = le(6, 3) + zero + le(7, 3) + zero
-    if channels == 2 and split < bands:
+    if channels == 2 and split < bands and not shared:
         second += ''.join(envelope(scale) for _, _, scale in PULSES[1][split - 2:]) + upper + GRID2
         for b in range(split, bands):
-            second += mask + pulse(1, b) if b < 4 else '1' * 8 + mask + SILENCE
+            second += mask + pulse(PULSES[1], b) if b < 4 else '1' * 8 + mask + SILENCE
         second += '0' * 24  # SecChPres lookahead
     return grid, high, first, second
 
 
-def stream(rate, channels, bands, parts):
+def stream(rate, channels, bands, parts, *, repeats=2, bitrate=384000):
     payload = b''.join(chunk(k, bits) for k, bits in zip((48, 64, 80, 96), parts) if bits)
-    return wrap(payload, groups=channels, sample_code=RATES[rate], flags=0x18 if bands == 4 else 0x10) * 2
+    return wrap(payload, groups=channels, sample_code=RATES[rate], flags=0x18 if bands == 4 else 0x10,
+                bitrate=bitrate) * repeats
 
 
 def window(t, size):
@@ -68,7 +69,7 @@ def window(t, size):
     return sqrt(u ** 3 * (10 - 15 * u + 6 * u ** 2))
 
 
-def reference(pulses, bands):
+def reference(pulses, bands, repeats=2):
     # Direct short MDCT and long IMDCT sums, independent of the decoder's
     # DCT-IV folding. Each impulse contributes to two overlapping windows.
     pcm = [0.] * 4096
@@ -80,7 +81,7 @@ def reference(pulses, bands):
             for i in range(256):
                 value = sum(x * cos(pi / 128 * (i + 64.5) * (4 * b + k + 0.5)) for k, x in enumerate(mdct))
                 pcm[128 * step + i] += sign * gain * window(t, 8) * window(i, 256) * value
-    return pcm * 2
+    return pcm * repeats
 
 
 def compare(raw, expected, minimum_db):
@@ -94,6 +95,17 @@ def compare(raw, expected, minimum_db):
         assert power > 0 and error <= power * 10 ** (-minimum_db / 10), (channel, error, power)
 
 
+def evaluate(tool, ffmpeg, rate, bands, data, expected):
+    info, raw = run(tool, data)
+    assert info['frames'] == len(expected[0]) and info['sample_rate'] == rate and info['channels'] == len(expected)
+    assert not info['fallback_units']
+    compare(raw, expected, 110)
+    if ffmpeg and bands == 8:
+        external = subprocess.check_output([ffmpeg, '-v', 'error', '-xerror', '-nostdin',
+                                            '-f', 'dts', '-i', '-', '-f', 'f32le', '-'], input=data)
+        compare(external, expected, 40)
+
+
 def projections(tool, ffmpeg):
     for bands in (4, 8):
         planes = [reference(pulses, bands) for pulses in PULSES]
@@ -102,14 +114,51 @@ def projections(tool, ffmpeg):
             for channels in (1, 2):
                 for avg in averages:
                     data = stream(rate, channels, bands, layers(rate, channels, bands, avg))
-                    info, raw = run(tool, data)
-                    assert info['frames'] == 8192 and info['sample_rate'] == rate and info['channels'] == channels
-                    assert not info['fallback_units']
-                    compare(raw, planes[:channels], 110)
-                    if ffmpeg and bands == 8:
-                        external = subprocess.check_output([ffmpeg, '-v', 'error', '-xerror', '-nostdin',
-                                                            '-f', 'dts', '-i', '-', '-f', 'f32le', '-'], input=data)
-                        compare(external, planes[:channels], 40)
+                    evaluate(tool, ffmpeg, rate, bands, data, planes[:channels])
+
+
+def spatial(tool, ffmpeg):
+    # Table 9-60. A static 2/5 balance followed by a ramp through
+    # L=[0,2,4,6], R=[1,3,5,7]. All AUs have only primary time samples.
+    fixed = le(2, 4) + le(5, 4) + '01' * 8
+    ramp = '0' * 8 + '01' '0001' '0011011' '001100010' + '0011010111' '0000' '1' '0010'
+    a, b = 2 ** 0.25, 2 ** -0.75
+    # Samples 8 and 116 are 1/4 and 5/8 through their respective ramps.
+    # The first starts at the previous AU's last balance. MS bit 0 flips R2.
+    probe = ((8, 1, 46), (116, -1, 44))
+    swept = (((3 * a + 1) / 4, (3 * 2 ** 0.75 + 5 * 2 ** 1.25) / 8),
+             (-(3 * b + 1) / 4, (3 * b + 5 * 2 ** -1.25) / 8))
+    for rate in (44100, 48000):
+        for bands in (4, 8):
+            data, expected = b'', [[], []]
+            for avg, image, pulses, gains in (
+                    ('11', fixed, PULSES[0], ((a, a), (b, b))),
+                    ('', ramp, probe, swept),
+                    ('', fixed, PULSES[0], ((a, a), (b, b))),
+                    ('', '0' * 8 + '01' * 8, probe, ((swept[0][0], 1), (swept[1][0], 1))),
+                    ('', '', probe, ((1, 1), (1, 1)))):
+                grid, high, first, second = layers(rate, 2, bands, avg, shared=True, ms=1, left=pulses)
+                if image:
+                    grid += image + ('01' * 8 if bands == 8 else '')
+                data += stream(rate, 2, bands, (grid, high, first, second), repeats=1, bitrate=64000)
+                for plane, factors in zip(expected, gains):
+                    scaled = [(t, sign * gain, scale) for (t, sign, scale), gain in zip(pulses, factors)]
+                    plane.extend(reference(scaled, bands, repeats=1))
+            evaluate(tool, ffmpeg, rate, bands, data, expected)
+
+    # A complete secondary band overrides the image locally. The next
+    # band ends early in TS2 and uses the image on the primary instead.
+    grid, high, first, second = layers(48000, 2, 4, '')
+    partial = stream(48000, 2, 4, (grid + fixed, high, first, second[:-128]))
+    pos, sign, scale = PULSES[0][1]
+    expected = [reference((p[0], (pos, sign * gain, scale)), 4) for p, gain in zip(PULSES, (a, b))]
+    compare(run(tool, partial)[1], expected, 110)
+
+    # A complete second interpretation with a non-neutral average is
+    # still ambiguous. Forty bits of zero fill also encode a stereo image.
+    two_readings = '0' * 8 + '0001' * 4 + '1' * 4
+    for suffix in ('10' + fixed, '11' + fixed[:-8], '11' + fixed + '1', two_readings, '0' * 40):
+        run(tool, stream(48000, 2, 4, (grid + suffix, high, first, '')), reject=True)
 
 
 def boundaries(tool):
@@ -140,4 +189,5 @@ if __name__ == '__main__':
     parser.add_argument('--ffmpeg')
     args = parser.parse_args()
     projections(args.ooa_streams, args.ffmpeg)
+    spatial(args.ooa_streams, args.ffmpeg)
     boundaries(args.ooa_streams)

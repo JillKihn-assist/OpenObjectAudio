@@ -234,13 +234,17 @@ unsigned read_samples(Bits& bits, unsigned level, Samples samples, const StereoD
     return 128;
 }
 
+bool zero_tail(Bits bits) {
+    while (bits.remaining() >= 8)
+        if (bits.read(8)) return false;
+    return !bits.read(static_cast<unsigned>(bits.remaining()));
+}
+
 // Complete high-grid and first time-sample layers can carry zero
 // lookahead after the final symbol, in addition to byte alignment.
-void end_of_layer(Bits& bits, bool zero_alignment = false) {
-    if (!zero_alignment && bits.remaining() < 8) return;
-    while (bits.remaining() >= 8)
-        if (bits.read(8)) throw "unsupported_dts_lbr_layer_data"sv;
-    if (bits.read(static_cast<unsigned>(bits.remaining()))) throw "unsupported_dts_lbr_layer_data"sv;
+void end_of_layer(Bits bits, bool zero_alignment = false) {
+    if ((zero_alignment || bits.remaining() >= 8) && !zero_tail(bits))
+        throw "unsupported_dts_lbr_layer_data"sv;
 }
 
 // Section 9.6.3.5. Asymmetric sine quantization around code 8,
@@ -271,11 +275,53 @@ float amplitude(int index) {
     return i < values.size() ? values[i] : 0.0f;
 }
 
+using Balance = std::array<float, 4>;
+using BalanceCodes = std::array<unsigned, 4>;
+
+BalanceCodes read_balance(Bits& bits, unsigned minimum) {
+    BalanceCodes codes{};
+    for (auto& code : codes) code = bits.variable(tables::stGrid) + minimum;
+    return codes;
+}
+
+Balance gains(const BalanceCodes& codes) {
+    Balance result{};
+    for (unsigned i = 0; i < codes.size(); ++i) {
+        const auto code = codes[i];
+        if (code > 31) throw "unsupported_dts_lbr_balance"sv;
+        const auto shift = static_cast<int>(code / 2);
+        const auto exponent = shift ? (2 * shift - 1) * (code & 1 ? -1 : 1) : 0;
+        result[i] = std::exp2(static_cast<float>(exponent) * 0.25f);
+    }
+    return result;
+}
+
+struct ShortImage {
+    std::array<BalanceCodes, 2> balance;
+    bool neutral_average;
+};
+
+// Table 9-23 counts one Grid 3 average at four bands. §9.6.3.3.6
+// leaves all four bands outside Grid 3. Check both bit positions through
+// the last stereo code and byte alignment before applying either image.
+std::optional<ShortImage> short_image(Bits bits, bool average) {
+    try {
+        ShortImage image{};
+        image.neutral_average = !average || bits.variable(tables::avgG3) == 16;
+        const unsigned minimum[]{bits.read(4), bits.read(4)};
+        for (unsigned c = 0; c < 2; ++c) image.balance[c] = read_balance(bits, minimum[c]);
+        if (bits.remaining() > 7 || !zero_tail(bits)) return {};
+        return image;
+    } catch (std::string_view) {
+        return {};
+    }
+}
+
 struct ChannelData {
     Grid grid;
     std::array<std::array<Coefficients, 2>, 3> filters{};
     std::array<unsigned, 32> coded{};
-    std::array<std::array<float, 4>, 8> balance{};
+    std::array<Balance, 8> balance{};
 };
 
 struct Pair {
@@ -301,30 +347,30 @@ struct Pair {
             for (auto& ch : data) read_envelope(bits, ch.grid.coarse[b]);
         data[0].grid.grid1(bits, first, p.bands);
         if (p.bands == 4) {
-            // §9.6.3.3.6 starts Grid 3 at band 4. Table 9-23 still
-            // counts one average for a four-band frame. Accept either
-            // zero fill or its neutral code (11), without a spatial suffix.
-            if (bits.remaining() >= 2) {
-                const auto code = bits.read(2);
-                if (code != 0 && code != 3) throw "unsupported_dts_lbr_short_grid"sv;
+            // Two four-bit minima and eight variable codes need at least
+            // 16 bits. Only a standalone pair has no further channel images.
+            std::optional<ShortImage> direct, prefixed;
+            if (bits.remaining() >= 16 && first < p.bands && channels == 2 && !channel_start && !additional_channels) {
+                direct = short_image(bits, false);
+                prefixed = short_image(bits, true);
             }
-            return end_of_layer(bits, true);
+            // Long zero fill can also spell eight non-neutral 0000 codes.
+            const auto code = bits.remaining() >= 2 ? bits.read(2) : 0u;
+            const bool empty = (code == 0 || code == 3) && zero_tail(bits);
+            if (empty + direct.has_value() + prefixed.has_value() != 1 || (prefixed && !prefixed->neutral_average))
+                throw "unsupported_dts_lbr_short_grid"sv;
+            if (empty) return;
+            const auto& image = direct ? *direct : *prefixed;
+            for (unsigned c = 0; c < 2; ++c) data[c].balance[0] = gains(image.balance[c]);
+            spatial = true;
+            return;
         }
         if (channels < 2) return end_of_layer(bits);
         if (bits.remaining() < 8) return;
         spatial = true;
         const unsigned minimum[]{bits.read(4), bits.read(4)};
-        for (unsigned i = 0; i < p.bands / 4; ++i) {
-            for (unsigned c = 0; c < 2; ++c) {
-                for (auto& a : data[c].balance[i]) {
-                    const auto code = bits.variable(tables::stGrid) + minimum[c];
-                    if (code > 31) throw "unsupported_dts_lbr_balance"sv;
-                    const auto shift = static_cast<int>(code / 2);
-                    const auto exponent = shift ? (2 * shift - 1) * (code & 1 ? -1 : 1) : 0;
-                    a = std::exp2(static_cast<float>(exponent) * 0.25f);
-                }
-            }
-        }
+        for (unsigned i = 0; i < p.bands / 4; ++i)
+            for (unsigned c = 0; c < 2; ++c) data[c].balance[i] = gains(read_balance(bits, minimum[c]));
         // Table 9-23. Pair zero can also carry a coarse image for
         // other channels. Only neutral images are supported here.
         if (bits.remaining() >= 8) {
