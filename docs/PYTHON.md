@@ -81,7 +81,7 @@ with library.dts_reader(
     input_mode="byte_stream", presentation="auto", object_ids=None,
     epoch=0, start_sample=0, source_byte_offset=0,
     ace_prediction=None, ace_source_order=None, express_presentation=None,
-    uhd_source_index="auto", uhd_scale="strict",
+    uhd_source_index="auto", uhd_scale="strict", uhd_presentation=None,
 ) as reader:
     for frame in reader.decode(ooa.read_chunks("input.dts")):
         with frame:
@@ -138,12 +138,19 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `uhd_scale_mode` | DTS-UHD 显式呈现缩放表使用的映射，值为 `"table_25"` 或 `"text_19"`。无表时为 `None` |
 | `uhd_scale_mask` | 低四位依次表示 2、5、7、11 个全频声道档是否有原始码值。无表时为 0 |
 | `uhd_scale_codes` | 按上述顺序排列的四个原始码值，缺项为 `None`。码值 0 有效 |
+| `uhd_presentation_count` | 码流中音频呈现（AP）的总数，含只能作为依赖项的 AP |
+| `uhd_selectable_indices` | 可直接选择的 AP 的原始编号，按升序排列 |
+| `uhd_presentation_index` | 当前所选 AP 的原始编号。按对象 ID 选择时为 `None` |
+| `uhd_presentation_indices` | 所选 AP 及其直接依赖项的原始编号。按对象选择时列出当前帧含所请求 ID 的 AP，全缺席时为 `()` |
+| `uhd_waveform_count` | 码流的波形总数，含未选 AP 的波形。实际交付的波形数见 `len(frame.copy().planes)` |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。纯声道床和 ABI 1.11 之前的库在这两个字段上均给出 `None`。
 
 DTS-HD 对象呈现从 ABI 1.15 起提供 `hd_declarations` 与 `hd_position_ids`，从 ABI 1.16 起提供 `hd_static_fields` 与 `hd_core_residual`。纯声道床、UHD 或旧版结构中缺失的字段返回 `None`。
 
 `xll_muted` 与 `xll_fade_in` 为互斥的布尔标志。其他呈现及 ABI 1.25 之前的库在这两项上均返回 `False`。
+
+ABI 1.28 起，`uhd_xll` 帧提供从 `uhd_presentation_count` 到 `uhd_waveform_count` 的五个字段。其他呈现及旧库在这五项上均返回 `None`。
 
 ### 原生 Core、XLL、HRA 与 Express
 
@@ -276,6 +283,25 @@ with library.dts_reader(presentation="native_ace_v1") as reader:
 
 两种输入模式均支持 `preroll()`。`clone(epoch)` 保留待交付的 AU 及合成历史。`reset()` 清空历史，保留预测模式和外部声道顺序。
 
+### DTS-UHD 音频呈现选择
+
+ABI 1.28 起，`presentation="uhd_objects"` 默认读取第一个可选 AP。传入 `uhd_presentation` 可在可选列表中按从 0 开始的序号选择。单 AP 码流即使可选标记为 0，也能用默认模式或序号 0 读取。此时 `uhd_selectable_indices` 按原始标记返回 `()`。
+
+例如，码流含三个 AP，AP 0 只能作为依赖项，`uhd_selectable_indices` 为 `(1, 2)`。此时 `uhd_presentation=0` 选中 AP 1，若它依赖 AP 0，`uhd_presentation_indices` 为 `(0, 1)`。传入 `uhd_presentation=1` 则选中 AP 2。
+
+```python
+if library.can_select_dts_uhd_presentation():
+    with library.dts_reader(presentation="uhd_objects", uhd_presentation=1) as reader:
+        for frame in reader.decode(ooa.read_chunks("presentations.dtsuhd")):
+            with frame:
+                meta = frame.dts_info()
+                print(meta.uhd_presentation_index, meta.uhd_presentation_indices, meta.active_ids)
+```
+
+按 AP 读取时，`available_ids` 包含所选 AP 及其依赖项中的对象和组，包括当前关闭的成员。场景仅交付这些 AP 引用的波形。显式指定 `object_ids` 时，`available_ids` 覆盖已解码 AP 的继承项和各 AP 当前打包的 ID，场景保留全部波形。[跨 AP 选择边界](formats/dts-uhd-objects.md#选择对象和组)也适用于 Python。两种选择互斥，均可配合 `uhd_source_index` 和 `uhd_scale` 使用，`reset()` 与 `clone()` 均保留选择。
+
+`library.can_select_dts_uhd_presentation()` 与 `library.capability_report()["dts_uhd_presentation_selection"]` 一致。旧版 DTS-UHD 库仍可读取单呈现码流，显式传入序号会抛出 `ooa.CapabilityError`。序号接受 0 至 31 的整数，类型错误（含 `bool`）抛出 `TypeError`，越界或与 `object_ids` 同时指定抛出 `ValueError`。若码流缺少对应的可选 AP，读取时抛出 `ooa.Error`（`unsupported`）。
+
 ### DTS-UHD 点对象与组选择
 
 ABI 1.11 起，`uhd_xll` 帧返回两组 ID。可以先按默认选择读取 `available_ids`，再将所需 ID 传给新读取器的 `object_ids`。
@@ -328,7 +354,7 @@ ABI 1.26 起，`library.can_select_dts_uhd_source_index("last_index")` 和 `libr
 
 `uhd_scale` 控制 `presentation="uhd_objects"` 如何解释同步帧内的显式缩放表。预测帧继承该表，下一同步帧重新声明。默认的 `"strict"` 遇到显式表会抛出 `ooa.Error`（`unsupported`）。码流省略整张表时，三种模式均保留原有增益。
 
-ABI 1.27 起可按编码器使用的[缩放规则](formats/dts-uhd-objects.md)选择映射。若传输码值为 `n`，`"table_25"` 对应 `n - 25` dB，`"text_19"` 对应 `n - 19` dB。相同码值的增益相差 6 dB。`object_ids`、`uhd_source_index` 和 `uhd_scale` 可同时指定。
+ABI 1.27 起可按编码器使用的[缩放规则](formats/dts-uhd-objects.md)选择映射。若传输码值为 `n`，`"table_25"` 对应 `n - 25` dB，`"text_19"` 对应 `n - 19` dB。相同码值的增益相差 6 dB。按对象跨 AP 选择时，在当前含所选 ID 且带显式缩放表的 AP 中，采用原始编号最高者的表。
 
 ```python
 if library.can_select_dts_uhd_presentation_scale("table_25"):
@@ -549,5 +575,7 @@ ABI 1.25 测试使用 48 kHz 立体声、5.1、7.1 和 96 kHz 立体声独立 XL
 ABI 1.26 测试使用一段有两种合法解读的类型 7 位置数据。按 `"last_index"` 读取时，第二个点的仰角为 −78°。按 `"count"` 读取时，第一个点的方位角为 −27°。两种解读共享相同的 PCM。测试还核对点停用时的增益、对象 ID 筛选、重置和克隆。
 
 ABI 1.27 测试覆盖两种呈现缩放映射、16 种档位组合和预测帧继承。测试核对原始码值、源 PCM 与场景增益表，并在渲染器可用时逐样本比较原生帧和 Python 副本的输出。
+
+ABI 1.28 测试使用三个 AP 和两路波形，核对可选序号、依赖项的对象列表更新、跨 AP 选取、缩放表选择、波形绑定和逐样本 PCM，并比较重置与克隆后的预测帧。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

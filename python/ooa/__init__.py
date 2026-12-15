@@ -71,6 +71,7 @@ DTS_UHD_SCALE_TABLE_25 = 262144
 DTS_UHD_SCALE_TEXT_19 = 524288
 DTS_UHD_SCALES = {"table_25": DTS_UHD_SCALE_TABLE_25, "text_19": DTS_UHD_SCALE_TEXT_19}
 FRAME_OUTPUT_GAINS = 1048576
+DTS_SELECT_UHD_PRESENTATION = 2097152
 BASE_AUDIO = 1
 INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
@@ -476,6 +477,11 @@ class Library:
         """Whether native_express_v1 can select an ExSS presentation by index."""
         return self._dts_capability(24, DTS_SELECT_EXPRESS_PRESENTATION)
 
+    def can_select_dts_uhd_presentation(self) -> bool:
+        """Whether uhd_objects accepts an ordinal among selectable audio presentations."""
+        return self.abi >= (1, 28) and bool(self._capability(
+            FEATURES.index("dts_uhd_objects"), required_flags=DTS_SELECT_UHD_PRESENTATION).supported)
+
     def _dts_uhd_modes(self, minor: int, choices: dict[str, int], mode: str | None) -> bool:
         if mode is not None and mode not in choices:
             raise ValueError(f"mode must be {' or '.join(choices)}")
@@ -560,6 +566,7 @@ class Library:
                 "dts_native_ace": self.can_decode_dts_native_ace(),
                 "dts_native_ace_clone": self.can_clone_dts_native_ace(),
                 "dts_native_clone": self.can_clone_dts_native_core(),
+                "dts_uhd_presentation_selection": self.can_select_dts_uhd_presentation(),
                 "dts_uhd_source_index": self.can_select_dts_uhd_source_index(),
                 "dts_uhd_presentation_scale": self.can_select_dts_uhd_presentation_scale(),
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
@@ -601,18 +608,19 @@ class Library:
                    object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                    source_byte_offset: int = 0, ace_prediction: str | None = None,
                    ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None,
-                   uhd_source_index: str = "auto", uhd_scale: str = "strict"):
+                   uhd_source_index: str = "auto", uhd_scale: str = "strict", uhd_presentation: int | None = None):
         """Read DTS (ABI 1.8), including UHD ID selection (1.11), HD objects (1.13+),
         native Core (1.17+), native Express (1.21), experimental UHD ACE (1.23),
         Express programme selection (1.24), standalone XLL (1.25), UHD type 7
-        source index widths (1.26) and UHD presentation scale mappings (1.27).
+        source index widths (1.26), UHD presentation scale mappings (1.27)
+        and selectable UHD audio presentations (1.28).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
                          start_sample=start_sample, source_byte_offset=source_byte_offset,
                          ace_prediction=ace_prediction, ace_source_order=ace_source_order,
                          express_presentation=express_presentation, uhd_source_index=uhd_source_index,
-                         uhd_scale=uhd_scale)
+                         uhd_scale=uhd_scale, uhd_presentation=uhd_presentation)
 
     def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0, complementary_objects=()):
         """Opens an ADM/BW64 source (a path, a bytes-like object or a seekable binary

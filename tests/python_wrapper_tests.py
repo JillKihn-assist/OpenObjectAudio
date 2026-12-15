@@ -400,6 +400,30 @@ class WrapperTests(unittest.TestCase):
                 self.library.dts_reader(presentation="uhd_objects", object_ids=[7])
             self.assertEqual(failure.exception.status_name, "unsupported")
 
+    def test_uhd_presentation_options(self):
+        if self.library.abi < (1, 28) and not hasattr(self.library, "can_select_dts_uhd_presentation"):
+            self.skipTest("installed Python package predates UHD presentation selection")
+        report = self.library.capability_report()
+        available = report["features"]["dts_uhd_objects"]
+        feature = "dts_uhd_presentation_selection"
+        self.assertEqual(report[feature], self.library.can_select_dts_uhd_presentation())
+        self.assertEqual(report[feature], available and self.library.abi >= (1, 28))
+        for value, error in ((-1, ValueError), (32, ValueError), (False, TypeError), (1.0, TypeError)):
+            with self.subTest(value=value), self.assertRaises(error):
+                self.library.dts_reader(presentation="uhd_objects", uhd_presentation=value)
+        with self.assertRaises(ValueError):
+            self.library.dts_reader(presentation="native_express_v1", uhd_presentation=0)
+        with self.assertRaises(ValueError):
+            self.library.dts_reader(presentation="uhd_objects", uhd_presentation=0, object_ids=[7])
+        with patch.object(self.library, "abi", (1, 27)):
+            self.assertFalse(self.library.can_select_dts_uhd_presentation())
+            with self.assertRaises(ooa.CapabilityError) as old:
+                self.library.dts_reader(presentation="uhd_objects", uhd_presentation=0)
+            self.assertEqual(old.exception.feature, feature if available else "dts_uhd_objects")
+            if available:
+                with self.library.dts_reader(presentation="uhd_objects") as reader:
+                    self.assertIs(reader.finish(), ooa.END)
+
     def test_uhd_source_index_options(self):
         if self.library.abi < (1, 26) and not hasattr(self.library, "can_select_dts_uhd_source_index"):
             self.skipTest("installed Python package predates UHD source index selection")
@@ -895,6 +919,9 @@ class DtsReaderTests(unittest.TestCase):
                 if cls.library.abi >= (1, 27):
                     cls.scales = (Path(directory) / "scales.dtsuhd").read_bytes()
                     cls.smooth_scales = (Path(directory) / "scales-smooth.dtsuhd").read_bytes()
+                if cls.library.abi >= (1, 28):
+                    cls.presentations = (Path(directory) / "presentations.dtsuhd").read_bytes()
+                    cls.presentation_scales = (Path(directory) / "presentation-scales.dtsuhd").read_bytes()
 
     def require(self, feature, *, minor=8):
         if not self.features[feature] or self.library.abi[1] < minor:
@@ -1581,7 +1608,12 @@ class DtsReaderTests(unittest.TestCase):
                 scene = frame.copy()
                 self.assertEqual(packet.copy(), scene)
                 ids = (7, 11) if self.library.abi >= (1, 11) else None
-                self.assertEqual(frame.dts_info(), ooa.dts.DtsInfo("uhd_xll", False, False, size, ids, ids))
+                expected_info = ooa.dts.DtsInfo("uhd_xll", False, False, size, ids, ids)
+                if self.library.abi >= (1, 28):
+                    expected_info = replace(expected_info, uhd_presentation_count=1, uhd_selectable_indices=(0,),
+                                            uhd_presentation_indices=(0,), uhd_presentation_index=0,
+                                            uhd_waveform_count=2)
+                self.assertEqual(frame.dts_info(), expected_info)
                 self.assertEqual(frame.info().source_byte_offset, 83 + n * size)
                 start = n * 1024 - 512
                 self.assertEqual((scene.epoch, scene.start_sample, scene.sample_count, scene.sample_rate),
@@ -1681,6 +1713,78 @@ class DtsReaderTests(unittest.TestCase):
                                  {shared: (770,), shared + 1: (770,), shared + 2: (770,), 1 + 11 * 256: (769,)})
                 with ooa.render.create_native(self.library, scene) as rebuilt:
                     self.assertEqual(rebuilt.copy(), scene)
+
+    def test_uhd_selectable_presentations(self):
+        self.require("dts_uhd_objects", minor=28)
+        with self.library.dts_reader(presentation="uhd_objects") as reader:
+            default = self.collect_dts(reader.decode([self.presentations]))
+        self.assertEqual(len(default), 4)
+        packets = [self.presentations[offset:offset + info.access_unit_bytes] for offset, info, _ in default]
+        with self.library.dts_reader(presentation="uhd_objects", uhd_presentation=0,
+                                     input_mode="access_unit") as reader:
+            self.assertEqual(self.collect_dts(reader.decode(packets)), default)
+        with self.library.dts_reader(presentation="uhd_objects", uhd_presentation=31,
+                                     input_mode="access_unit") as reader:
+            with self.assertRaises(ooa.Error) as missing:
+                reader.push(packets[0])
+            self.assertEqual(missing.exception.status_name, "unsupported")
+
+        # AP 0 supplies a shared waveform to AP 1. Its two object IDs
+        # change order halfway through the sequence. AP 2 stands alone.
+        for options, selected, included, ids, signals, activities in (
+                ({}, 1, (0, 1), (7, 11, 15), (769, 770), ((7, 15), (11, 15)) * 2),
+                ({"uhd_presentation": 1}, 2, (2,), (21,), (770,), ((21,),) * 4),
+                ({"object_ids": [7, 21]}, None, (0, 2), (7, 11, 15, 21), (769, 770), ((7, 21),) * 4),
+                ({"object_ids": [1]}, None, (), (7, 11, 15, 21), (769, 770), ((),) * 4)):
+            with self.subTest(options=options), self.library.dts_reader(
+                    presentation="uhd_objects", uhd_source_index="count", uhd_scale="table_25", **options) as reader:
+                records = self.collect_dts(reader.decode([self.presentations]))
+                self.assertEqual(len(records), 4)
+                for au, (_, meta, scene) in enumerate(records):
+                    self.assertEqual((meta.uhd_presentation_count, meta.uhd_selectable_indices), (3, (1, 2)))
+                    self.assertEqual((meta.uhd_presentation_index, meta.uhd_presentation_indices), (selected, included))
+                    self.assertEqual(meta.uhd_waveform_count, 2)
+                    self.assertCountEqual(scene.signal_ids, signals)
+                    active = activities[au]
+                    self.assertEqual((meta.available_ids, meta.active_ids), (ids, active))
+                    self.assertEqual({e.id: e.signal_ids for e in scene.elements},
+                                     {1 + 256 * i: (769 if i == 15 else 770,) for i in active})
+                    for signal in signals:
+                        channel = signal - 769
+                        base = 9000 if channel else 3000
+                        wave = array.array("f", ((-1 if (i >> channel) & 1 else 1) * (base + i) / 32768
+                                                 for i in range(512 * au, 512 * (au + 1))))
+                        self.assertEqual(scene.plane(signal), wave)
+                reader.reset(epoch=3)
+                with next(reader.decode([self.presentations])), reader.clone(0) as branch:
+                    reader.close()
+                    self.assertEqual(self.collect_dts(branch.decode([])), records[1:])
+
+    def test_uhd_scale_follows_presentation_and_object_selection(self):
+        self.require("dts_uhd_objects", minor=28)
+        # AP 1 and AP 2 each declare just the 11-channel class. Selecting
+        # objects across both takes the higher AP index, independent of ID order.
+        for options, included, code in (
+                ({"uhd_presentation": 0}, (0, 1), 25),
+                ({"uhd_presentation": 1}, (2,), 19),
+                ({"object_ids": [15]}, (1,), 25),
+                ({"object_ids": [21, 15]}, (1, 2), 19),
+                ({"object_ids": [7]}, (0,), None)):
+            with self.subTest(options=options), self.library.dts_reader(
+                    presentation="uhd_objects", uhd_scale="table_25",
+                    uhd_source_index="last_index", **options) as reader:
+                records = self.collect_dts(reader.decode([self.presentation_scales]))
+                self.assertEqual(len(records), 4)
+                for _, meta, scene in records:
+                    self.assertEqual(meta.uhd_presentation_indices, included)
+                    self.assertEqual(meta.uhd_scale_codes, (None, None, None, code))
+                    if code is None:
+                        self.assertEqual((meta.uhd_scale_mode, meta.uhd_scale_mask, scene.output_gains), (None, 0, ()))
+                    else:
+                        self.assertEqual((meta.uhd_scale_mode, meta.uhd_scale_mask), ("table_25", 8))
+                        self.assertEqual(tuple(ch for ch, _ in scene.output_gains), (2, 5, 7, 11))
+                        for _, gain in scene.output_gains:
+                            self.assertAlmostEqual(gain, 10 ** ((code - 25) / 20), places=12)
 
     def test_uhd_source_index_resolves_ambiguous_points(self):
         self.require("dts_uhd_objects", minor=26)

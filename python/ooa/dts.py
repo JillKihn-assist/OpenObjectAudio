@@ -8,8 +8,8 @@ from itertools import islice
 from typing import Iterable, Iterator
 
 from . import (ACCESS_UNIT, BYTE_STREAM, DTS_HD_EXPANDED_SOURCES, DTS_SELECT_EXPRESS_PRESENTATION,
-               DTS_UHD_SCALES, DTS_UHD_SOURCE_INDICES, END, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
-               CapabilityError, ClosedError, Error, Speaker, SpeakerStruct,
+               DTS_SELECT_UHD_PRESENTATION, DTS_UHD_SCALES, DTS_UHD_SOURCE_INDICES, END, I64, NEED_INPUT, OK,
+               OUT_HEADER, P, U32, U64, CapabilityError, ClosedError, Error, Speaker, SpeakerStruct,
                _decoder_diagnostic, signed, sized, speaker, unsigned)
 from .scene import NativeFrame, _has_field
 
@@ -41,7 +41,7 @@ class Config(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("input_mode", U32), ("presentation", U32),
                 ("epoch", U64), ("start_sample", I64), ("source_byte_offset", U64),
                 ("object_count", U32), ("object_ids", C.c_uint8 * MAX_OBJECT_IDS), ("ace", AceOptions),
-                ("express_presentation", U32)]
+                ("express_presentation", U32), ("uhd_presentation", U32)]
 
 
 class Info(C.Structure):
@@ -49,7 +49,10 @@ class Info(C.Structure):
                              ("standard_heights", U32), ("access_unit_bytes", U32),
                              ("available_ids", U32 * 8), ("active_ids", U32 * 8), ("hd_fold", U32),
                              ("hd_declarations", U32), ("hd_position_mask", U32), ("hd_au_flags", U32),
-                             ("uhd_scale_mode", U32), ("uhd_scale_mask", U32), ("uhd_scale_codes", U32 * 4)]
+                             ("uhd_scale_mode", U32), ("uhd_scale_mask", U32), ("uhd_scale_codes", U32 * 4),
+                             ("uhd_presentation_count", U32), ("uhd_selectable_mask", U32),
+                             ("uhd_presentation_mask", U32), ("uhd_presentation_index", U32),
+                             ("uhd_waveform_count", U32)]
 
 
 class AceInfo(C.Structure):
@@ -105,6 +108,11 @@ class DtsInfo:
     uhd_scale_mode: str | None = None
     uhd_scale_mask: int = 0
     uhd_scale_codes: tuple[int | None, ...] = (None,) * 4  # 2, 5, 7, 11 full-band channels.
+    uhd_presentation_count: int | None = None
+    uhd_selectable_indices: tuple[int, ...] | None = None
+    uhd_presentation_indices: tuple[int, ...] | None = None  # AP and dependencies, or APs matching object IDs.
+    uhd_presentation_index: int | None = None  # Raw AP index, absent for explicit object selection.
+    uhd_waveform_count: int | None = None  # Stream total, including unselected presentations.
 
 
 def _ids(words) -> tuple[int, ...]:
@@ -154,9 +162,19 @@ class DtsFrame(NativeFrame):
             scale_mode = UHD_SCALE_MODES.get(info.uhd_scale_mode, str(info.uhd_scale_mode))
             scale_mask = info.uhd_scale_mask
             scale_codes = tuple(c if scale_mask & (1 << i) else None for i, c in enumerate(info.uhd_scale_codes))
+        count = selectable = selected = index = waveforms = None
+        if profile == "uhd_xll" and _has_field(info, "uhd_waveform_count"):
+            count = info.uhd_presentation_count
+            selectable = _ids((info.uhd_selectable_mask,))
+            selected = _ids((info.uhd_presentation_mask,))
+            if info.uhd_presentation_index != 0xffffffff:
+                index = info.uhd_presentation_index
+            waveforms = info.uhd_waveform_count
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
                        available, active, fold, declarations, position_ids, static_fields, core_residual,
-                       bool(flags & HD_XLL_MUTED), bool(flags & HD_XLL_FADE_IN), scale_mode, scale_mask, scale_codes)
+                       bool(flags & HD_XLL_MUTED), bool(flags & HD_XLL_FADE_IN), scale_mode, scale_mask, scale_codes,
+                       uhd_presentation_count=count, uhd_selectable_indices=selectable,
+                       uhd_presentation_indices=selected, uhd_presentation_index=index, uhd_waveform_count=waveforms)
 
     def ace_info(self) -> DtsAceInfo:
         """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
@@ -188,8 +206,11 @@ def _buffer(data):
 class DtsReader:
     """Serial worker for a raw DTS stream or one complete access unit per push.
 
-    For uhd_objects, object_ids selects 1–32 distinct bitstream object or group IDs
-    before group masks apply. None uses stream defaults. Reset and clone keep the selection.
+    For uhd_objects, uhd_presentation selects a zero-based ordinal among selectable
+    audio presentations (ABI 1.28). The first selectable presentation is the default.
+    DtsInfo reports the corresponding raw bitstream indices.
+    Alternatively, object_ids selects 1–32 distinct bitstream object or group IDs
+    before group masks apply. Reset and clone keep the selection.
     Type 7 indices use automatic width detection by default. For a known encoder,
     uhd_source_index="last_index" uses (n - 1).bit_length() and "count" uses
     n.bit_length() for n active points. Both overrides require ABI 1.26.
@@ -228,7 +249,7 @@ class DtsReader:
                  object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                  source_byte_offset: int = 0, ace_prediction: str | None = None,
                  ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None,
-                 uhd_source_index: str = "auto", uhd_scale: str = "strict"):
+                 uhd_source_index: str = "auto", uhd_scale: str = "strict", uhd_presentation: int | None = None):
         self.library, self._handle = library, P()
         if input_mode not in ("byte_stream", "access_unit"):
             raise ValueError("input_mode must be byte_stream or access_unit")
@@ -242,7 +263,14 @@ class DtsReader:
                 raise ValueError("express_presentation requires presentation='native_express_v1'")
             config.express_presentation = unsigned("express_presentation", express_presentation, 3)
             config.required_flags = DTS_SELECT_EXPRESS_PRESENTATION
-        if object_ids is not None:
+        if uhd_presentation is not None:
+            if presentation != "uhd_objects":
+                raise ValueError("uhd_presentation requires presentation='uhd_objects'")
+            if object_ids is not None:
+                raise ValueError("uhd_presentation and object_ids are mutually exclusive")
+            config.uhd_presentation = unsigned("uhd_presentation", uhd_presentation, 5)
+            config.required_flags = DTS_SELECT_UHD_PRESENTATION
+        elif object_ids is not None:
             if presentation != "uhd_objects":
                 raise ValueError("object_ids requires presentation='uhd_objects'")
             ids = [unsigned("object ID", i, 8) for i in islice(object_ids, MAX_OBJECT_IDS + 1)]
@@ -307,6 +335,8 @@ class DtsReader:
                 raise CapabilityError(presentation)
         else:
             library.require("dts_uhd_objects" if presentation == "uhd_objects" else "dts_decode")
+            if uhd_presentation is not None and not library.can_select_dts_uhd_presentation():
+                raise CapabilityError("dts_uhd_presentation_selection")
             if uhd_source_index != "auto" and not library.can_select_dts_uhd_source_index(uhd_source_index):
                 raise CapabilityError("dts_uhd_source_index")
             if uhd_scale != "strict" and not library.can_select_dts_uhd_presentation_scale(uhd_scale):
