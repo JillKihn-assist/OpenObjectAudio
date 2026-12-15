@@ -1,6 +1,6 @@
 # libooa C ABI 验收
 
-0.2.0 的 ABI 1.32 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+0.2.0 的 ABI 1.33 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
 
 ## 逐项核对
 
@@ -19,6 +19,8 @@
 | 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
 
 ## 原生 DTS 状态复制
+
+ABI 1.33 增加查询位 `OOA_POINT_LAYOUT_MIXES`。macOS arm64 上以 1.32 和 1.33 两版头文件、两版动态库交叉运行 [DTS-UHD](../tests/dts_uhd_host_tests.c) 与[场景](../tests/scene_c_api_tests.c) C 宿主。新库验证逐波形的矩阵项、共享信号的空行和矩阵与位置渲染之间的平滑。旧库拒绝新查询位。C 结构和函数表大小保持不变。
 
 ABI 1.32 增加能力查询位 `OOA_LAYOUT_MIX_SMOOTHING`，沿用 1.31 结构和函数表。macOS arm64 上用 1.31 和 1.32 两版头文件与动态库交叉运行 [DTS-UHD](../tests/dts_uhd_host_tests.c) 和[场景](../tests/scene_c_api_tests.c) C 宿主。旧库拒绝新查询位。新库另验证非零矩阵的平滑参数、视图复制、跨帧增益和重置。
 

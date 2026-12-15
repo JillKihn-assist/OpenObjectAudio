@@ -367,6 +367,8 @@ ABI 1.11 起，`uhd_xll` 帧返回两组 ID。可以先按默认选择读取 `av
 
 DTS-UHD 的点对象以 `kind="object"` 出现在 `elements` 中，每个元素按 `signal_ids` 绑定波形。`updates` 给出绝对样本位置、笛卡尔坐标与线性增益。目标位置和增益在每个更新区间内保持恒定。32、44.1、48 kHz 时每个区间为 512 样本，64、88.2、96 kHz 时为 1,024 样本。PCM 保留解码波形，渲染器应用一次对象增益，并按 `Element.gain_smoothing` 逐样本平滑各扬声器增益。预测帧省略平滑参数时，沿用同一对象的上一值。
 
+ABI 1.33 起，类型 6 和 7 的点对象可以携带[按布局生效的混音矩阵](#按布局替换混音)。`updates` 仍保留位置和增益，供其他布局使用。类型 6 的每个声源各自携带一行系数。类型 7 的多个点共用一条波形，首个槽位负责这条波形的整行系数，即使该槽位当前的空间增益为零。其他槽位保存同一组候选布局，`terms` 为空。复制场景时应保留这些空行，确保命中矩阵时共享波形只计入一次。
+
 `object_ids=None` 沿用码流默认选择。使用 `presentation="uhd_objects"` 时，可传入 1 至 32 个互异的码流 ID，例如 `library.dts_reader(presentation="uhd_objects", object_ids=[7, 11])`。ID 为 0 至 255 的整数，224 至 255 表示[对象组](formats/dts-uhd-objects.md#对象组)。类型错误（含 `bool`）抛出 `TypeError`，空列表、重复 ID、越界或呈现模式不匹配抛出 `ValueError`。在支持 DTS-UHD 的 ABI 1.8 至 1.10 库上显式选择对象时，封装抛出 `ooa.Error`（`unsupported`）。
 
 读取器在创建时复制选择，`reset()` 和 `clone()` 均保留它。每帧先仅启用所选 ID，再按码流规则展开活动组。组掩码的 0 位也会关闭直接选中的成员。当前帧缺席的 ID 对该帧没有贡献。多个活动对象可以共享同一 PCM 平面，各自使用独立的位置和增益。
@@ -566,23 +568,28 @@ ABI 1.29 起，`Element.reset_gain_history=True` 令该元素在当前帧开始�
 
 ### 按布局替换混音
 
-ABI 1.31 起，`Element.layout_mixes` 保存声道床或 HOA 元素的替代混音，默认值为 `()`。DTS-UHD 读取器自动将支持的类型 0 和 4 渲染例外矩阵（REM）转换为这种形式。ABI 1.31 支持显式零平滑，ABI 1.32 起也支持显式非零平滑。可分别查询解码和渲染能力。
+ABI 1.31 起，`Element.layout_mixes` 保存元素的替代混音，默认值为 `()`。DTS-UHD 读取器自动将支持的渲染例外矩阵（REM）转换为这种形式。ABI 1.31 支持类型 0 和 4 的显式零平滑，ABI 1.32 增加显式非零平滑，ABI 1.33 增加类型 6 和 7 的物理点对象。
 
-| 能力 | 布局混音 | 非零矩阵平滑 |
+| 能力 | DTS-UHD 解码 | 场景渲染 |
 | --- | --- | --- |
-| DTS-UHD 解码 | `library.can_decode_dts_uhd_rem()` | `library.can_decode_dts_uhd_rem_smoothing()` |
-| 扬声器渲染 | `library.can_render_layout_mixes()` | `library.can_render_layout_mix_smoothing()` |
-| 双耳渲染 | `library.can_render_layout_mixes("scene_binaural")` | `library.can_render_layout_mix_smoothing("scene_binaural")` |
+| 声道床和 HOA 布局混音 | `library.can_decode_dts_uhd_rem()` | `library.can_render_layout_mixes()` |
+| 非零矩阵平滑 | `library.can_decode_dts_uhd_rem_smoothing()` | `library.can_render_layout_mix_smoothing()` |
+| 物理点布局混音 | `library.can_decode_dts_uhd_point_rem()` | `library.can_render_point_layout_mixes()` |
 
-两项解码能力在 `library.capability_report()` 中的键为 `dts_uhd_rem` 和 `dts_uhd_rem_smoothing`。
+场景渲染方法默认查询扬声器，传入 `"scene_binaural"` 查询双耳，例如 `library.can_render_point_layout_mixes("scene_binaural")`。三项解码能力在 `library.capability_report()` 中的键依次为 `dts_uhd_rem`、`dts_uhd_rem_smoothing` 和 `dts_uhd_point_rem`。
 
 每个 `ooa.scene.LayoutMix` 覆盖相对本帧起点的样本区间 `[begin, end)`。在 `speakers` 中按总线顺序给出具名全频扬声器，低频声道保留原有路由。`terms` 的每一项 `MixTerm(signal_id, output, gain)` 将帧内指定信号乘以有符号线性增益并累加到 `speakers[output]`。REM 直接引用原始波形，目标系数已含对象增益。
 
-候选混音按时间排列，同一段的候选须连续且起止相同。默认要求全频扬声器集合匹配。`extend=True` 也接受包含这些扬声器的更大布局。`fallback=True` 只在该段没有匹配的主候选时生效。没有匹配项的区间按原有声道床或 HOA 路由渲染。双耳渲染按虚拟扬声器布局匹配。
+候选混音按时间排列，同一段的候选须连续且起止相同。默认要求全频扬声器集合匹配。`extend=True` 也接受包含这些扬声器的更大布局。`fallback=True` 只在该段没有匹配的主候选时生效。没有匹配项的区间按元素原有路由渲染。双耳渲染按虚拟扬声器布局匹配。
 
-连续命中替代混音时，渲染器按元素 ID、原始信号 ID 和实际目标扬声器分别保存系数。扬声器在总线中的排列可以改变。每个采样点先按 `Element.gain_smoothing` 平滑系数，再乘以当前输入样本。只要原始信号仍在，矩阵中缺失的项就以零为目标。空的 `terms` 使所有替代混音系数逐渐衰减至零，λ 为 0 时直接归零。区间中断、没有匹配项、信号或元素消失时清空对应历史。`reset_gain_history=True` 可以在帧首主动重置该元素。DTS-UHD 解码器在同一对象改绑输入波形时为平滑矩阵设置此标志。
+每个采样点先按 `Element.gain_smoothing` 平滑系数，再乘以当前输入样本。矩阵中缺失的项以零为目标，空的 `terms` 让该元素的替代混音系数衰减至零。λ 为 0 时立即使用目标系数。
 
-`frame.copy()` 保留混音项、时间范围、平滑系数和重置标志。连续渲染的历史由渲染器持有，`renderer.clone(epoch)` 会复制历史。重建非空替代混音时，Python 设置 `OOA_FRAME_LAYOUT_MIXES`，非零平滑另加 `OOA_FRAME_GAIN_SMOOTHING`。重建带非零平滑的布局混音时，低于 ABI 1.32 的库会触发 `ooa.CapabilityError`（`feature="layout_mix_smoothing"`）。零平滑混音传给低于 ABI 1.31 的库会触发 `ooa.Error`（`unsupported`）。
+- 声道床和 HOA 连续命中时按元素 ID、原始信号 ID 和实际目标扬声器分别保存系数，扬声器在总线中的排列可以改变。区间中断、没有匹配项、信号或元素消失时清空对应历史。
+- 物理点要求所有运动均为 `physical_linear`，`iamf_gains` 为空，每项只引用元素自身的唯一信号。命中时用矩阵系数作为目标增益，其余时间用空间位置和增益计算目标值。两种路由共享同一元素的扬声器增益历史，跨帧切换也连续平滑。
+
+`reset_gain_history=True` 可以在帧首主动重置该元素。DTS-UHD 解码器在同一对象改绑输入波形时为平滑矩阵设置此标志。
+
+`frame.copy()` 保留混音项、时间范围、平滑系数和重置标志。连续渲染的历史由渲染器持有，`renderer.clone(epoch)` 会复制历史。重建非空替代混音时，Python 设置 `OOA_FRAME_LAYOUT_MIXES`，非零平滑另加 `OOA_FRAME_GAIN_SMOOTHING`。重建带矩阵的物理点要求 ABI 1.33，旧库会触发 `ooa.CapabilityError`（`feature="point_layout_mixes"`）。声道床和 HOA 的非零平滑混音要求 ABI 1.32，旧库会触发 `ooa.CapabilityError`（`feature="layout_mix_smoothing"`）。声道床和 HOA 的零平滑混音传给低于 ABI 1.31 的库会触发 `ooa.Error`（`unsupported`）。
 
 ### 创建与使用渲染器
 
@@ -694,5 +701,7 @@ ABI 1.30 测试覆盖一阶和二阶 AmbiX、水平及完整 B 格式、码流�
 ABI 1.31 测试覆盖单声道、立体声、5.1、7.1 和声道床与点对象共用波形的场景。分别核对声道床与 HOA 的立体声 REM、预测帧中的系数继承和增益变化，并比较原生帧与 Python 副本的输出。另有手工场景检查时间间隔、静音和候选优先级。
 
 ABI 1.32 测试用阶跃响应的闭式解，逐样本核对声道床和 HOA 的矩阵平滑，包括左右交换、稀疏更新、跨帧继承和恢复零平滑。手工场景另核对总线重排、未命中、空隙、元素消失和显式重置。
+
+ABI 1.33 测试逐样本核对类型 6 的双声源平滑混音与类型 7 的五点共享波形。立体声与 5.1 在不同区间命中矩阵，手工场景另核对矩阵与物理点声像切换时的增益连续性。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。
