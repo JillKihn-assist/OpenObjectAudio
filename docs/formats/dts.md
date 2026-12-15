@@ -420,9 +420,11 @@ ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-dir
 
 | 来源 | 可验证的内容 | 还需要的证据 |
 |---|---|---|
-| [DTS:X MediaPlayer](https://consumer.dts.com/production-tools/) | macOS 下对 DTS:X、DTS-HD、DTS Express 和 DTS Digital Surround 做专业质检，支持声道独听、下混监听和 Core Audio 路由 | 逐样本核对需要同一输入、指定呈现和未处理的多声道 PCM。公开说明未确认可直接导出 WAV |
-| [DTS:X Encoder Suite](https://consumer.dts.com/production-tools/) | 用已知母带生成 DTS-HD 或 DTS:X 码流，使用 Bitstream Tools 检查编码结果 | 保存原始声道、对象轨迹、编码设置与码流摘要。无损声道核对延迟、长度和扬声器顺序后再逐样本比较 |
-| [DTS Sound Unbound 的 DTS:X 解码器](https://consumer.dts.com/dts-sound-unbound-faq/) | 在使用系统解码器的 Windows 播放器中复核播放兼容性。DTS 提供试用与授权 | 确认播放器实际选中的解码器及版本。MKV 解封装、系统空间处理和设备输出分别记录 |
+| [DTS:X MediaPlayer](https://dts.com/insights/dts-announces-new-dtsx-tools-for-content-professionals/) | 对打包前的 DTS 音轨与视频做专业质检 | 确认工具版本支持目标码流及呈现。逐样本核对还需取得同一呈现、同一布局的未处理多声道 PCM。厂商公告未说明 WAV 导出能力 |
+| [DTS:X Encoder Suite](https://dts.com/insights/new-dtsx-tools-for-content-professionals/) | 用已知母带生成 DTS-HD 或 DTS:X 码流，在配套 MediaPlayer 中检查编码结果 | 保存原始声道、对象轨迹、编码设置与码流摘要。无损声道核对延迟、长度和扬声器顺序后再逐样本比较 |
+| [DTS Sound Unbound 的 DTS:X 解码器](https://dts.com/dts-sound-unbound-faq/) | 在使用系统解码器的 Windows 播放器中复核播放兼容性。DTS 提供试用与授权 | 确认播放器实际选中的解码器及版本。MKV 解封装、系统空间处理和设备输出分别记录 |
+
+[DTS-UHD 类型 7](dts-uhd-objects.md#新点的首次登记)的互通验证需要保留编码器版本、具体 profile、原始位置时间线与同一输入的参考输出。用已知方向的三个点开始，在帧中途加入左右环绕两点，随后停用并恢复这两点。核对首次出现时刻、声道增益及恢复时的平滑历史。同步帧复用同一编号时，分别检查延续点和新点。厂商播放器支持 DTS:X 这一项信息本身无法确定特定 profile 的参数读法。
 
 以 ETSI 语法、已知输入和独立数学公式建立可重复测试。FFmpeg、社区 dca 等用于差异定位。仅有 7.1.4 混音时，比较范围限于该布局的渲染结果。验证对象重构还需分离前的源信号、轨迹与时间基准。
 
