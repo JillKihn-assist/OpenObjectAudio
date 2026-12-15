@@ -285,6 +285,15 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
             std::cout << R"(,"sample_rate":)" << asset.sample_rate << R"(,"channels":)" << asset.channels
                       << R"(,"pcm_bits":)" << asset.pcm_bits;
         }
+        for (const auto& component : std::span(asset.components).first(asset.component_count)) {
+            if (component.kind != DtsHdComponentKind::xll) continue;
+            std::cout << R"(,"xll_stream_id":)" << asset.xll_stream_id
+                      << R"(,"xll_component_bytes":)" << component.byte_count;
+            if (component.sync_present)
+                std::cout << R"(,"xll_sync_offset":)" << component.sync_offset
+                          << R"(,"xll_delay_frames":)" << asset.xll_delay_frames
+                          << R"(,"xll_buffer_bytes":)" << asset.xll_buffer_bytes;
+        }
         const auto& xll = asset.xll;
         if (xll.navi_bytes) {
             if (xll.bands > 1)
@@ -708,16 +717,19 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         const auto size = input.parse(inspect_dts_access_unit).consumed_bytes;
         const auto au = input.view().first(size);
         const bool warming = warmed < preroll.value_or(0);
-        DtsPcmResult block;
-        if constexpr (std::is_same_v<Decoder, DtsDecoder>)
-            block = warming ? decoder.preroll(au) : decoder.decode(au);
-        else block = decoder.decode(au);
-        if (!block) fail(input.offset, block.error);
         if (warming) {
+            std::string_view error;
+            if constexpr (std::is_same_v<Decoder, dts::XllBedDecoder>) error = decoder.preroll(au);
+            else if constexpr (std::is_same_v<Decoder, DtsDecoder>) error = decoder.preroll(au).error;
+            else if constexpr (requires { decoder.decode(au, true); }) error = decoder.decode(au, true).error;
+            else error = decoder.decode(au).error;
+            if (!error.empty()) fail(input.offset, error);
             ++warmed;
             input.advance(size);
             continue;
         }
+        auto block = decoder.decode(au);
+        if (!block) fail(input.offset, block.error);
         if (!units) {
             rate = block.sample_rate;
             roles = block.speakers;
@@ -733,6 +745,8 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         input.advance(size);
     }
     if (!units) fail(input.offset, "preroll leaves no audio to decode");
+    if constexpr (requires { decoder.missing_xll(); })
+        if (decoder.missing_xll()) fail(input.offset, "truncated_dts_xll_initial_delay");
     constexpr const char* names[]{"mixed", "core", "es", "96_24", "hd_hra", "hd_ma",
                                   "hd_ma_x", "hd_ma_x_imax", "express"};
     const char* backend = native ? native : names[static_cast<unsigned>(profile)];

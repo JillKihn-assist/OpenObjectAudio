@@ -2,6 +2,7 @@
 #include "fixtures/dts_mode1.hpp"
 #include "fixtures/dts_xbr.hpp"
 #include "fixtures/dts_xch.hpp"
+#include "fixtures/dts_xll_buffer.hpp"
 #include "fixtures/dts_xxch.hpp"
 #include "fixtures/dts_uhd_object_stream.hpp"
 #include "fixtures/dts_uhd_multipoint.hpp"
@@ -13,6 +14,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <tuple>
@@ -159,16 +161,38 @@ int main(int argc, char** argv) {
     write("d0-lcr.dts", mode1::stream(3, mode1::Mapping::components), 1);
     write("d4-mixed.dts", mode1::stream(5, mode1::Mapping::mixed), 1);
     Bytes history, predicted;
-    for (unsigned i = 0; i < 8; ++i) {
+    std::array<Bytes, 8> complete;
+    for (unsigned i = 0; i < complete.size(); ++i) {
         const auto ext = mode1::tail(5, i % 2, 58, mode1::Mapping::mixed);
         auto au = mode1::packet(ext, i == 2, sample, false, i != 1);
         mode1::append(history, au);
+        complete[i] = au;
         const auto reference = predicted_core(i, true);
         std::copy(reference.begin(), reference.end(), au.begin());
         mode1::append(predicted, au);
     }
     write("d4-history.dts", history, 1);
     write("d4-predicted.dts", predicted, 1);
+    Bytes buffered;
+    for (const auto& au : pbr::split(complete)) mode1::append(buffered, au);
+    write("d4-pbr.dts", buffered, 1);
+    // A 5.1 asset contributes only its sync word before the switch to
+    // stream 1. The final AU inherits stream 1's 7.1 compatibility map.
+    const auto base = pbr::carrier(complete.front());
+    const auto xll = pbr::payload(complete.front());
+    auto switched = pbr::packet(base, xll.first(4), {.channels = 6, .delay = 1});
+    mode1::append(switched, pbr::packet(base, xll.first(4), {.delay = 1, .id = 1}));
+    mode1::append(switched, pbr::packet(base, xll.subspan(4), {.static_fields = false, .sync = false, .id = 1}));
+    write("d4-pbr-switch.dts", switched, 1);
+    // The first AU is co-located. The next AU already carries part of
+    // a future frame, and the last packet has no local XLL sync word.
+    auto prefetched = pbr::packet(base, xll);
+    const auto second = pbr::payload(complete[1]);
+    Bytes ahead(second.begin(), second.end());
+    ahead.insert(ahead.end(), xll.begin(), xll.begin() + 100);
+    mode1::append(prefetched, pbr::packet(base, ahead));
+    mode1::append(prefetched, pbr::packet(base, xll.subspan(100), {.sync = false}));
+    write("d4-pbr-prefetch.dts", prefetched, 1);
     // AU 2 fits the signed 24-bit domain with the incoming position ramp.
     // Decoded in isolation the inverse fold exceeds negative full scale.
     Bytes ramp;

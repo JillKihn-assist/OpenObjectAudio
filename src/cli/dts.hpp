@@ -43,9 +43,15 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
 std::span<const uint8_t> read_dts_sample(std::istream &, const DtsTrack &, size_t packet, std::span<uint8_t>);
 void check_dts_sample(const DtsTrack &, size_t packet, uint32_t rate, uint32_t count, uint32_t signals);
 
+struct DtsTrackProbe {
+    uint32_t sample_rate{}, channels{};
+    bool delayed{};
+};
+
 // The reader owns each frame for the duration of the callback.
-// An empty callback returns the first decoded AU description for the track catalogue.
-ooa_frame_info read_dts_scene(const ooa_api_v1 &api, const std::filesystem::path &path, uint64_t epoch, const DtsTrack *track,
+// An empty callback probes the selected presentation, advancing past
+// initial Core-only AUs when the native XLL object reader is buffering.
+DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const std::filesystem::path &path, uint64_t epoch, const DtsTrack *track,
                     const DtsOptions &options,
                     const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume,
                     DtsHdInput *hd = nullptr);

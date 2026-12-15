@@ -255,7 +255,7 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
     return config;
 }
 
-ooa_frame_info read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, const DtsTrack *track,
+DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, const DtsTrack *track,
                     const DtsOptions &options,
                     const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume,
                     DtsHdInput *hd) {
@@ -270,12 +270,14 @@ ooa_frame_info read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint6
     std::unique_ptr<ooa_dts_reader, decltype(api.dts_destroy)> reader(handle, api.dts_destroy);
     std::vector<uint8_t> buffer(track ? track->entries.front().max_payload : 32768);
     size_t packet = 0;
-    uint64_t elementary = 0;
+    uint64_t elementary = 0, source_end = 0;
     std::span<const uint8_t> remaining;
     for (;;) {
         const auto *sample = track && packet < track->samples.size() ? &track->samples[packet] : nullptr;
         if (hd) {
-            remaining = consume ? hd->next() : hd->current();
+            // The catalogue already selected the first AU. Later AUs can
+            // complete the delayed XLL frame, even within the same packet.
+            remaining = !consume && elementary == 0 ? hd->current() : hd->next();
         } else if (sample) {
             remaining = read_dts_sample(file, *track, packet, buffer);
         } else if (!track && remaining.empty() && !file.eof()) {
@@ -290,15 +292,22 @@ ooa_frame_info read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint6
                                    : api.dts_push(handle, remaining.data(), static_cast<uint32_t>(remaining.size()),
                                                   &used, &raw);
         if (status == OOA_END) {
+            if (!consume && elementary) throw std::runtime_error("DTS track ended before the first XLL object frame");
             if (!consume) throw std::runtime_error("DTS track has no audio frames");
             return {};
         }
         if (status != OOA_OK && status != OOA_NEED_INPUT) {
             auto d = sized<ooa_diagnostic>();
             if (api.dts_diagnostic(handle, &d) == OOA_OK) {
-                if (d.byte_known && !finish && (sample || hd))
-                    d.source_byte_offset = (sample ? sample->offset : hd->source_offset()) +
-                                           (d.source_byte_offset - elementary);
+                if (d.byte_known && (track || hd)) {
+                    if (finish) {
+                        if (d.source_byte_offset == elementary) d.source_byte_offset = source_end;
+                        else d.byte_known = 0;
+                    } else {
+                        d.source_byte_offset = (sample ? sample->offset : hd->source_offset()) +
+                                               (d.source_byte_offset - elementary);
+                    }
+                }
                 if (!consume && d.message) throw std::runtime_error(d.message);
                 auto row = diagnostic(d);
                 row["operation"] = finish ? "dts_finish" : "dts_push";
@@ -325,7 +334,22 @@ ooa_frame_info read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint6
             info.source_byte_offset = hd->source_offset();
         }
         elementary += used;
-        if (!consume) return info;
+        if (sample || hd) source_end = info.source_byte_offset + used;
+        if (!consume) {
+            if (config.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 && info.intent == OOA_BASE_AUDIO)
+                continue;
+            if (!hd || config.presentation == OOA_DTS_NATIVE_HRA_V1)
+                return {info.sample_rate, info.signal_count, false};
+            // A stream switch during warmup can replace the first ExSS layout.
+            // HD object scenes bind the bed first, including four unfolded
+            // heights when present. The catalogue counts the compatibility mix.
+            auto bed = sized<ooa_element_view>();
+            auto dts = sized<ooa_dts_info>();
+            require(api.frame_element(frame.get(), 0, &bed), "frame_element");
+            require(api.dts_frame_info(frame.get(), &dts), "dts_frame_info");
+            const auto channels = bed.signal_count - (dts.standard_heights ? 4u : 0u);
+            return {info.sample_rate, channels, info.access_unit != 0};
+        }
         auto row = scene_frame(api, frame.get(), info);
         if (hd) {
             const auto &media = hd->container();

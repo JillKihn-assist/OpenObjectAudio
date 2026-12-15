@@ -19,9 +19,10 @@ DtsHdUnit dts_hd_unit(std::span<const uint8_t> bytes, int64_t position, size_t o
     const bool embedded = unit.core.extension_present && unit.core.extension_id == 6;
     const bool hra = unit.has_core() && !has(xll) && (embedded || has(xxch) || has(x96) || has(xbr));
     // HD Objects v1 carries 512 samples at 48 kHz, including standalone XLL.
-    if (!hra) return {unit.consumed_bytes, 48000, 512, asset.channels, false};
+    if (!hra) return {unit.consumed_bytes, 48000, 512, asset.channels, false,
+                      unit.has_core() && has(xll) && asset.xll_buffer_bytes != 0};
     const unsigned factor = has(x96) ? 2 : 1;
-    return {unit.consumed_bytes, factor * unit.core.sample_rate, factor * unit.core.samples, asset.channels, true};
+    return {unit.consumed_bytes, factor * unit.core.sample_rate, factor * unit.core.samples, asset.channels, true, false};
 #else
     throw std::runtime_error("DTS-HD containers require OOA_BUILD_STREAMS=ON");
 #endif

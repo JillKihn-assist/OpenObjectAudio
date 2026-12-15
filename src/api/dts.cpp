@@ -101,11 +101,11 @@ struct ooa_dts_reader {
 #endif
 #ifdef OOA_HAVE_DTS
 #ifdef OOA_HAVE_DTS_CORE
-        if (native) return native->decode(packet);
+        if (native) return native->decode(packet, preroll);
 #endif
         return preroll ? dca->preroll(packet) : dca->decode(packet);
 #else
-        return native->decode(packet);
+        return native->decode(packet, preroll);
 #endif
     }
 
@@ -224,8 +224,13 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
 #if defined(OOA_HAVE_DTS) || defined(OOA_HAVE_DTS_CORE)
     auto pcm = r.decode(packet);
     if (!pcm) return channel_error(r, pcm);
-    // One epoch uses one sample clock and one speaker assignment.
-    if (r.au && (r.rate != pcm.sample_rate || r.roles != pcm.speakers))
+    // A scheduled Core-only interval can precede a wider XLL bed. Its
+    // speakers describe only the current frame, never the lossless layout.
+    bool waiting = false;
+#ifdef OOA_HAVE_DTS_CORE
+    waiting = r.native && r.native->waiting_for_xll();
+#endif
+    if (r.au && (r.rate != pcm.sample_rate || (!waiting && !r.roles.empty() && r.roles != pcm.speakers)))
         return fail(r, OOA_UNSUPPORTED, OOA_STAGE_TIMELINE, "DTS format changed within epoch", r.bytes);
     if (r.sample > INT64_MAX - pcm.frames)
         return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_TIMELINE, "DTS sample clock overflow", r.bytes);
@@ -242,10 +247,9 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
     if (pcm.hd_static_fields) metadata.hd_au_flags |= OOA_DTS_HD_STATIC_FIELDS;
     if (pcm.hd_core_residual) metadata.hd_au_flags |= OOA_DTS_HD_CORE_RESIDUAL;
     for (const auto& object : pcm.objects) record(object.index, true);
-    if (r.au == 0) {
-        r.roles = std::move(pcm.speakers);
-        r.rate = pcm.sample_rate;
-    }
+    r.rate = pcm.sample_rate;
+    if (waiting) r.roles.clear();
+    else if (!r.au || r.roles.empty()) r.roles = std::move(pcm.speakers);
     const auto intent = pcm.objects.empty() ? OOA_BASE_AUDIO : OOA_COMPLETE_SCENE;
     return deliver(r, std::move(scene.frame), metadata, intent, out);
 #else
@@ -360,6 +364,12 @@ ooa_status process(ooa_dts_reader& r, std::span<const uint8_t> input, uint32_t* 
         }
         return OOA_DEPENDENCY_ERROR;
     });
+#ifdef OOA_HAVE_DTS_CORE
+    // Preloaded bytes for a later AU do not extend the timeline. A
+    // stream ending entirely in Core recovery has no lossless result.
+    if (status == OOA_END && r.au && r.native && r.native->missing_xll())
+        return framing_error(r, "truncated_dts_xll_initial_delay", r.bytes);
+#endif
     if (status < 0 && r.diagnostic.status == OOA_OK)
         return fail(r, status, OOA_STAGE_HOST_DELIVERY, "DTS worker failed", r.bytes);
     return status;

@@ -1288,7 +1288,11 @@ enum {
     OOA_DTS_HD_OBJECTS_V1 = 4,
     /* ABI 1.17. Each AU must carry a supported Core. Keep required_flags
        and object_count zero. The HD object presentation includes expanded
-       sources and uses the same point IDs as HD_OBJECTS_V1. */
+       sources and uses the same point IDs as HD_OBJECTS_V1. During XLL
+       buffering or stream switches the native XLL bed and object readers
+       can return the current same-rate Core or ES bed. Check each frame's
+       compatibility_fallback, intent and speaker roles. Fixed heights and
+       higher-rate XLL use explicit preroll for initial buffering. */
     OOA_DTS_NATIVE_CORE_V1 = 5,       /* Core channels. */
     OOA_DTS_NATIVE_XLL_CORE_V1 = 6,   /* XLL bed with Core residual support. */
     OOA_DTS_NATIVE_HD_OBJECTS_V1 = 7, /* XLL bed and separate HD objects. */

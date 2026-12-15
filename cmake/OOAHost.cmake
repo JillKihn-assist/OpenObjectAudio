@@ -198,6 +198,11 @@ if(BUILD_TESTING)
     set_target_properties(ooa_dts_native_host_tests PROPERTIES C_EXTENSIONS OFF)
     target_link_libraries(ooa_dts_native_host_tests PRIVATE ooa_shared)
     if(TARGET ooa_dts_core)
+        add_executable(ooa_dts_xll_buffer_host_tests tests/dts_xll_buffer_host_tests.cpp)
+        target_compile_features(ooa_dts_xll_buffer_host_tests PRIVATE cxx_std_20)
+        set_target_properties(ooa_dts_xll_buffer_host_tests PROPERTIES CXX_EXTENSIONS OFF)
+        target_link_libraries(ooa_dts_xll_buffer_host_tests PRIVATE ooa_shared)
+        add_test(NAME ooa.dts_xll_buffer_host COMMAND ooa_dts_xll_buffer_host_tests)
         add_test(NAME ooa.dts_native_host COMMAND ooa_dts_native_host_tests "${dts_fixture_dir}" ${ooa_dts_vq_test_args})
         set_tests_properties(ooa.dts_native_host PROPERTIES FIXTURES_REQUIRED dts_fixture)
     else()
@@ -433,6 +438,11 @@ if(OOA_CLI_BOOST_PREFIX)
             add_test(NAME ooa.truehd_cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/truehd_cli.py"
                 $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_truehd_render> ${ooa_truehd_ear_test})
         endif()
+        if(TARGET ooa_dts_core)
+            add_test(NAME ooa.dts_xll_buffer_cli COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/dts_xll_buffer_cli.py"
+                $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_streams> $<TARGET_FILE:ooa_dts_host_fixture>)
+        endif()
         if(TARGET ooa_dts_uhd_scene AND TARGET ooa_renderer)
             if(ooa_dts_hra_enabled)
                 add_test(NAME ooa.dts_hra_container COMMAND "${Python3_EXECUTABLE}" -B
@@ -466,7 +476,7 @@ if(OOA_ENABLE_SANITIZERS)
             ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
             ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_c_api_abi_1_7_tests ooa_c_api_abi_1_8_tests ooa_abi_1_5_stream_tests
             ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_native_host_tests ooa_dts_ace_host_tests ooa_dts_uhd_host_tests ooa_dts_uhd_seek_host
-            ooa_dts_hra_seek_tests ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
+            ooa_dts_hra_seek_tests ooa_dts_xll_buffer_host_tests ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
             ooa_stream_lifetime_tests ooa_adm_lifetime_tests ooa_iamf_lifetime_tests ooa_cli ooa_cli_fixture)

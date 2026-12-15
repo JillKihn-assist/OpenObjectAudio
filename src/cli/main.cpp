@@ -246,7 +246,7 @@ void eac3_programme(Options &o) {
 bool dts_hd_supported(const ooa_api_v1 &api, const DtsHdProfile &profile);
 
 // A DTS codec tag alone also covers channel-only and fixed-height audio.
-// Probe the first AU through the same explicit reader used by inspect.
+// Probe the selected presentation through the same explicit reader used by inspect.
 void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned stream, object &row) {
     const auto available = [&](const DtsHdProfile &profile) {
         return dts_hd_supported(api, profile) ? &profile : nullptr;
@@ -263,8 +263,9 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
         if (unit.channels) row["channels"] = unit.channels;
         if (unit.hra && !hra)
             throw std::runtime_error("native DTS-HD HRA decoder unavailable");
-        // A native object reader can recover some first-AU residuals
-        // for which the compatibility reader requires earlier history.
+        // A complete first frame can precede buffered contributions.
+        // Only the native reader unfolds across their packet boundaries.
+        if (unit.buffered_xll && native) compat = nullptr;
         for (const auto *profile : {compat, native, hra}) {
             if (!profile || unit.hra != (profile == hra)) continue;
             try {
@@ -272,14 +273,13 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
                 options.hd = profile;
                 const auto first = read_dts_scene(api, path, 1, nullptr, options, {}, &hd);
                 row["codec_supported"] = true;
-                row["probe"] = "first_access_unit";
-                if (unit.hra) row["channels"] = first.signal_count;
+                row["probe"] = first.delayed ? "first_lossless_access_unit" : "first_access_unit";
+                row["channels"] = first.channels;
                 row["sample_rate"] = first.sample_rate;
                 row["dts_profile_option"] = std::string("--") + profile->option;
-                row.erase("diagnostic");
                 return;
-            } catch (const std::runtime_error &error) {
-                if (!row.contains("diagnostic")) row["diagnostic"] = object{{"message", error.what()}};
+            } catch (const std::runtime_error &) {
+                if (profile != compat || !native) throw;
             }
         }
     } catch (const std::runtime_error &error) {

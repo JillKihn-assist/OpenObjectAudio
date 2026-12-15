@@ -175,6 +175,10 @@ class DtsReader:
     available (ABI 1.15). Both support preroll and deliver all points.
     The native presentations (ABI 1.17) decode Core, the XLL bed, fixed
     7.1.4 or HD objects independently of the FFmpeg DCA backend.
+    While XLL is buffering, native_xll_core_v1 and native_hd_objects_v1
+    can deliver a same-rate Core or ES bed with compatibility_fallback.
+    Read the current frame's speakers. For fixed heights or a higher
+    XLL rate, preroll the initial delay before requesting output.
     ABI 1.18 reports native ADPCM/high-frequency VQ and clone support separately.
     native_96_24_v1 (ABI 1.19) requires X96 and uses the 96 kHz output clock.
     native_es_v1 (ABI 1.19) requires XCh and delivers a separate back centre.

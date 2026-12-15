@@ -12,7 +12,7 @@ namespace cli {
 struct DtsHdUnit {
     size_t bytes;
     unsigned rate, frames, channels;
-    bool hra;
+    bool hra, buffered_xll;
 };
 DtsHdUnit dts_hd_unit(std::span<const uint8_t> bytes, int64_t position = 0, size_t offset = 0);
 
