@@ -9,6 +9,7 @@
 #include "../dts/speaker_masks.hpp"
 #include "../dts/xll_bed.hpp"
 #include <algorithm>
+#include <array>
 #endif
 
 namespace cli {
@@ -19,19 +20,10 @@ DtsHdKind xll_kind(const ooa::DtsXllFrame &frame) {
     if (ooa::dts::height_prefix(frame)) return DtsHdKind::fixed_heights;
     return DtsHdKind::ma;
 }
-#endif
 
-DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offset,
-                  std::optional<unsigned> presentation = {}, int container_rate = 0) {
-#ifdef OOA_CLI_DTS
-    const auto unit = ooa::inspect_dts_access_unit(bytes, true);
-    if (unit.status != ooa::DtsProbeStatus::frame_ready)
-        throw std::runtime_error("invalid DTS-HD AU at packet position " + std::to_string(position) +
-                                 ", offset " + std::to_string(offset + unit.byte_offset) +
-                                 ": " + std::string(unit.error));
+DtsHdUnit classify(const ooa::DtsAccessUnitResult &unit) {
     using enum ooa::DtsHdComponentKind;
-    const auto &asset = unit.hd.assets[0];
-    const auto assets = std::span(unit.hd.assets).first(unit.hd.asset_count);
+    const auto &asset = unit.asset();
     const auto frames = [&](unsigned rate) {
         if (!unit.hd.static_fields) return 0u;
         const auto count = ooa::dts::exss_samples(unit.hd.duration_samples, unit.hd.reference_clock, rate);
@@ -42,32 +34,13 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
         return asset.channel_mask ? asset.channel_mask
             : ooa::dts::xll_speaker_groups(ooa::dts::immediate_xll_mask(asset));
     };
-    if (!unit.has_core() && assets.size() == 1 && unit.hd.presentation_count == 1 &&
-        asset.component_mask == static_cast<unsigned>(xll)) {
+    if (!unit.has_core() && asset.component_mask == static_cast<unsigned>(xll)) {
         return {.bytes = unit.consumed_bytes, .rate = asset.sample_rate, .frames = frames(asset.sample_rate),
                 .channels = asset.channels, .kind = DtsHdKind::xll, .channel_mask = dts_groups()};
     }
-    if (!unit.has_core() &&
-        std::ranges::find(assets, static_cast<unsigned>(lbr), &ooa::DtsHdAsset::component_mask) != assets.end()) {
-        // The transport spans the same time for all assets. Keep the ExSS
-        // clock while probing so that a bad unselected asset cannot round
-        // or invalidate another presentation's frame count.
-        if (unit.hd.asset_count > 1) {
-            if (container_rate && std::ranges::find(assets, static_cast<unsigned>(container_rate),
-                                                     &ooa::DtsHdAsset::sample_rate) == assets.end())
-                throw std::runtime_error("DTS Express track rate does not match any asset");
-            if (!presentation)
-                return {unit.consumed_bytes, unit.hd.reference_clock, unit.hd.duration_samples, 0, DtsHdKind::express,
-                        false, unit.hd.presentation_count, unit.hd.asset_count, asset.sample_rate};
-        }
-        const auto *selected = &asset;
-        if (presentation) {
-            const auto error = ooa::dts::select_lbr_asset(unit.hd, presentation, selected);
-            if (!error.empty()) throw std::runtime_error(std::string(error));
-        }
-        return {unit.consumed_bytes, selected->sample_rate, frames(selected->sample_rate), selected->channels, DtsHdKind::express,
-                false, unit.hd.presentation_count, unit.hd.asset_count, asset.sample_rate};
-    }
+    if (!unit.has_core() && asset.component_mask == static_cast<unsigned>(lbr))
+        return {.bytes = unit.consumed_bytes, .rate = asset.sample_rate, .frames = frames(asset.sample_rate),
+                .channels = asset.channels, .kind = DtsHdKind::express};
     const auto has = [&](auto component) { return asset.component_mask & static_cast<unsigned>(component); };
     const auto &base = unit.core;
     const bool embedded = base.extension_present && base.extension_id == 6;
@@ -107,6 +80,59 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
             .frames = factor * base.samples, .channels = asset.channels, .kind = DtsHdKind::hra,
             .channel_mask = asset.channel_mask, .core_rate = base.sample_rate, .core_frames = base.samples,
             .construction = base.in_exss && has(xxch) ? 20u : 0u};
+}
+
+// Table E-2. A multi-asset dtsh sample entry describes the first
+// physical asset, independently of the selected presentation.
+unsigned construction_for(const ooa::DtsHdAsset &asset) {
+    // Table 7-15 component masks in E-2 order. Zero denotes an unlisted combination.
+    constexpr std::array masks{
+        0x001u, 0x009u, 0x003u, 0x005u, // 1..4, Core substream only
+        0x041u, 0x021u, 0x029u, 0x023u, 0x061u, // 5..9, XXCH / XBR
+        0x081u, 0x089u, 0x083u, 0x0c1u, // 10..13, X96 in ExSS
+        0x201u, 0x209u, 0x205u, 0x200u, 0x100u, // 14..18, XLL / LBR
+        0x010u, 0x050u, 0x210u // 19..21, Core in ExSS
+    };
+    const auto match = std::ranges::find(masks, asset.component_mask);
+    return match == masks.end() ? 0 : static_cast<unsigned>(match - masks.begin()) + 1;
+}
+#endif
+
+DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offset,
+                  std::optional<unsigned> presentation = {}, int container_rate = 0) {
+#ifdef OOA_CLI_DTS
+    auto unit = ooa::dts::inspect_programmes(bytes, true);
+    if (unit.status != ooa::DtsProbeStatus::frame_ready)
+        throw std::runtime_error("invalid DTS-HD AU at packet position " + std::to_string(position) +
+                                 ", offset " + std::to_string(offset + unit.byte_offset) +
+                                 ": " + std::string(unit.error));
+    const auto &hd = unit.hd;
+    const auto assets = std::span(hd.assets).first(hd.asset_count);
+    const bool directory = hd.presentation_count > 1 || hd.asset_count > 1;
+    if (directory && container_rate && std::ranges::find(assets, static_cast<unsigned>(container_rate),
+                                                         &ooa::DtsHdAsset::sample_rate) == assets.end())
+        throw std::runtime_error("DTS-HD track rate does not match any asset");
+
+    // Unselected packets use the shared reference clock. Decoding a
+    // different programme must not depend on another asset's PCM clock.
+    DtsHdUnit result{};
+    if (directory && !presentation) {
+        result = {unit.consumed_bytes, hd.reference_clock, hd.duration_samples, 0, DtsHdKind::directory};
+    } else {
+        ooa::dts::ExssSelection selection{presentation};
+        if (const auto error = selection.apply(unit, bytes); !error.empty())
+            throw std::runtime_error(std::string(error));
+        result = classify(unit);
+        result.asset_index = unit.asset().index;
+    }
+    result.assets = hd.asset_count;
+    result.presentations = hd.presentation_count;
+    if (directory) {
+        const auto &first = assets.front();
+        result.directory_entry = DtsSampleEntry{first.sample_rate, construction_for(first), first.channel_mask,
+                                                hd.asset_count > 1};
+    }
+    return result;
 #else
     throw std::runtime_error("DTS-HD containers require OOA_BUILD_STREAMS=ON");
 #endif
@@ -131,7 +157,7 @@ bool dts(const AVCodecParameters &codec) {
 unsigned DtsHdUnit::samples_at(unsigned hz, unsigned nominal) const {
     if (core_clock && core_rate == hz) return core_frames;
     const bool compatible = hz == core_rate || (construction == 16 && hz == 2 * core_rate);
-    if (rate && assets <= 1 && rate != hz && !compatible)
+    if (rate && kind != DtsHdKind::directory && rate != hz && !compatible)
         throw std::runtime_error("DTS-HD access unit disagrees with the track sample rate");
     if (core_clock) return frames;
     // Inherited ExSS fields use the initial clock. A multi-asset packet
@@ -146,26 +172,30 @@ DtsHdUnit dts_hd_unit(std::span<const uint8_t> bytes, std::optional<unsigned> pr
     return inspect(bytes, 0, 0, presentation);
 }
 
-DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optional<unsigned> stream) {
+DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optional<unsigned> stream,
+                                   std::optional<unsigned> presentation) {
 #ifdef OOA_CLI_DTS
     std::optional<DtsHdInput> probe;
     std::ifstream file;
     DtsRawInput raw(file);
-    if (stream) probe.emplace(path, stream);
+    if (stream) probe.emplace(path, stream, presentation);
     else file.open(path, std::ios::binary);
     DtsXllStart start;
     ooa::dts::XllBedDecoder decoder;
+    ooa::dts::ExssSelection selection{presentation};
     try {
         for (;;) {
             const auto bytes = probe ? probe->next() : raw.next().unit;
             if (bytes.empty()) throw std::runtime_error("DTS track ended before the first lossless XLL frame");
-            auto unit = ooa::inspect_dts_access_unit(bytes, true);
+            auto unit = ooa::dts::inspect_programmes(bytes, true);
+            if (const auto error = selection.apply(unit, bytes); !error.empty())
+                throw std::runtime_error(std::string(error));
             if (!unit.has_core()) throw std::runtime_error("expected a Core-backed XLL presentation");
             auto exss = bytes.subspan(unit.exss_offset);
             if (const auto error = decoder.select(unit, exss); !error.empty())
                 throw std::runtime_error(std::string(error));
             if (!decoder.waiting()) {
-                start.kind = xll_kind(unit.hd.assets[0].xll);
+                start.kind = xll_kind(unit.asset().xll);
                 return start;
             }
             const auto &layout = decoder.layout();
@@ -195,7 +225,7 @@ DtsHdInput::DtsHdInput(const std::filesystem::path &path, std::optional<unsigned
                  // A standalone Core can advertise its base clock with
                  // embedded X96. ExSS tracks declare the asset clock even
                  // when this reader explicitly selects compatible Core.
-                 if (unit.assets <= 1 && unit.rate != track_rate &&
+                 if (!unit.requires_presentation() && unit.rate != track_rate &&
                      !(unit.core_clock && unit.core_rate == track_rate))
                      throw std::runtime_error("DTS-HD access unit disagrees with the track sample rate");
                  variable_clock_ = unit.core_clock;
@@ -204,16 +234,16 @@ DtsHdInput::DtsHdInput(const std::filesystem::path &path, std::optional<unsigned
                  const auto hz = unit.output_rate(selected.value_or(unit.kind));
                  const auto count = hz == unit.rate ? unit.frames : unit.core_frames * (hz / unit.core_rate);
                  TimedAudioInput::AuClock clock{hz, count};
-                 if (unit.construction) {
-                     clock.core_output_rate = unit.rate;
-                     clock.core_construction = unit.construction;
-                     clock.dts_groups = unit.channel_mask;
+                 if (unit.directory_entry) {
+                     clock.dts = unit.directory_entry;
+                 } else if (unit.construction) {
+                     clock.dts = DtsSampleEntry{unit.rate, unit.construction, unit.channel_mask, false};
                  } else if (unit.core_clock && unit.kind != DtsHdKind::hra) {
-                     clock.core_output_rate = unit.rate;
-                     clock.core_construction = unit.kind == DtsHdKind::x96 ? 4u : unit.kind == DtsHdKind::es ? 2u : 1u;
+                     const auto code = unit.kind == DtsHdKind::x96 ? 4u : unit.kind == DtsHdKind::es ? 2u : 1u;
+                     clock.dts = DtsSampleEntry{unit.rate, code, 0, false};
+                 } else if (unit.kind == DtsHdKind::xll) {
+                     clock.dts = DtsSampleEntry{unit.rate, 17, unit.channel_mask, false};
                  }
-                 if (unit.assets > 1) clock.first_asset_rate = unit.first_asset_rate;
-                 if (unit.kind == DtsHdKind::xll) clock.dts_groups = unit.channel_mask;
                  return clock;
              }) {}
 

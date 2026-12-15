@@ -8,7 +8,7 @@
 
 namespace cli {
 
-enum class DtsHdKind { objects, hra, express, xll, core, dual_mono, es, x96, ma, fixed_heights, pending_xll };
+enum class DtsHdKind { objects, hra, express, xll, core, dual_mono, es, x96, ma, fixed_heights, pending_xll, directory };
 
 // Timing comes from the coded AU, independently of the requested reader.
 // A multi-asset directory uses ExSS ticks until a presentation is selected.
@@ -18,9 +18,11 @@ struct DtsHdUnit {
     unsigned rate, frames, channels;
     DtsHdKind kind;
     bool buffered_xll{};
-    unsigned presentations{}, assets{}, first_asset_rate{}, channel_mask{};
+    unsigned presentations{}, assets{}, channel_mask{};
     bool core_clock{}; // Standalone Core can terminate between two ordinary AU boundaries.
     unsigned core_rate{}, core_frames{}, construction{};
+    unsigned asset_index{};
+    std::optional<DtsSampleEntry> directory_entry{};
     bool requires_presentation() const { return presentations > 1 || assets > 1; }
     unsigned samples_at(unsigned rate, unsigned nominal) const;
     unsigned output_rate(DtsHdKind selected) const {
@@ -37,7 +39,8 @@ struct DtsXllStart {
     int64_t samples{};
     bool audible{};
 };
-DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optional<unsigned> stream);
+DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optional<unsigned> stream,
+                                   std::optional<unsigned> presentation = {});
 
 // The demuxer counts complete AUs before distributing Matroska padding.
 // The scene reader consumes one AU at a time, keeping the packet location

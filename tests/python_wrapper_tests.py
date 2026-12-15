@@ -31,6 +31,7 @@ import weakref
 import dts_ace as ace
 import dts_express as express
 from dts_express_presentations import multiplex
+from fixtures import dts_embedded
 from fixtures.dts_lbr_downmix import stereo_pairs
 
 TESTS = Path(__file__).resolve().parent
@@ -321,6 +322,32 @@ class WrapperTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.library.dts_reader(presentation="native_xll_v1", **options)
 
+    def test_dts_exss_selection_capability_and_options(self):
+        if self.library.abi < (1, 42) and not hasattr(self.library, "can_select_dts_exss_presentation"):
+            self.skipTest("installed Python package predates ExSS selection")
+        feature = "dts_exss_presentation_selection"
+        selection = self.library.can_select_dts_exss_presentation()
+        self.assertEqual(self.library.capability_report()[feature], selection)
+        self.assertEqual(selection, self.library.abi >= (1, 42) and self.library.can_decode_dts_native_xll())
+        for value, error in ((-1, ValueError), (8, ValueError), (False, TypeError), (0.0, TypeError), ("0", TypeError)):
+            with self.subTest(value=value), self.assertRaises(error):
+                self.library.dts_reader(presentation="native_xll_v1", exss_presentation=value)
+        for other in ("auto", "compatibility_bed", "hd_objects_v1", "uhd_objects", "native_ace_v1"):
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                self.library.dts_reader(presentation=other, exss_presentation=0)
+        with self.assertRaises(ValueError):
+            self.library.dts_reader(presentation="native_express_v1", express_presentation=0, exss_presentation=0)
+        if self.library.can_decode_dts_native_xll():
+            with patch.object(self.library, "abi", (1, 41)):
+                self.assertFalse(self.library.can_select_dts_exss_presentation())
+                with self.assertRaises(ooa.CapabilityError) as old:
+                    self.library.dts_reader(presentation="native_xll_v1", exss_presentation=0)
+                self.assertEqual(old.exception.feature, feature)
+        if selection and not self.library.can_decode_dts_native_core():
+            with self.assertRaises(ooa.CapabilityError) as unsupported:
+                self.library.dts_reader(presentation="native_core_v1", exss_presentation=0)
+            self.assertEqual(unsupported.exception.feature, "native_core_v1")
+
     def test_dts_express_selection_capability_and_options(self):
         if self.library.abi < (1, 24) and not hasattr(self.library, "can_select_dts_express_presentation"):
             self.skipTest("installed Python package predates Express selection")
@@ -366,9 +393,10 @@ class WrapperTests(unittest.TestCase):
             return
         coded = express.embedded_unit()
         stereo = express.wrap(express.tonal(2), groups=2)
-        with self.library.dts_reader(presentation="native_express_v1") as direct:
+        with self.library.dts_reader(presentation="native_express_v1", express_presentation=0) as direct:
             expected = DtsReaderTests.collect_dts(direct.decode([stereo * 3]))
-        with self.library.dts_reader(presentation=mode, express_presentation=0, start_sample=4096,
+        selector = {"exss_presentation": 0} if self.library.abi >= (1, 42) else {"express_presentation": 0}
+        with self.library.dts_reader(presentation=mode, **selector, start_sample=4096,
                                      source_byte_offset=len(stereo)) as reader:
             reader.preroll(coded)
             self.assertEqual(reader.push(coded[:19]), (19, None))
@@ -414,6 +442,9 @@ class WrapperTests(unittest.TestCase):
                     self.assertEqual((a.copy(), b.copy()), reference)
                     self.assertEqual(b.info().source_byte_offset, len(first))
                     self.assertEqual(b.dts_info().access_unit_bytes, len(second))
+                    if self.library.abi >= (1, 42):
+                        for meta in (a.dts_info(), b.dts_info()):
+                            self.assertEqual((meta.exss_presentation, meta.exss_asset), (index, 7 - index))
                 reader.reset(epoch=7, start_sample=reference[1].start_sample, source_byte_offset=len(first))
                 reader.preroll(first)
                 half = len(second) // 2
@@ -425,6 +456,12 @@ class WrapperTests(unittest.TestCase):
                         self.assertEqual(frame.copy(), reference[1])
                         self.assertEqual(frame.info().access_unit, 0)
                         self.assertEqual(frame.info().source_byte_offset, len(first))
+            if self.library.abi >= (1, 42):
+                with self.library.dts_reader(presentation=mode, exss_presentation=index) as reader:
+                    a, b = reader.decode([first + second])
+                    with a, b:
+                        self.assertEqual((a.copy(), b.copy()), reference)
+                        self.assertEqual((b.dts_info().exss_presentation, b.dts_info().exss_asset), (index, 7 - index))
 
     def test_dts_object_selection_arguments(self):
         for presentation in ("auto", "compatibility_bed", "hd_mode1_v1", "hd_objects_v1", *NATIVE_DTS, "native_ace_v1"):
@@ -1188,7 +1225,8 @@ class DtsReaderTests(unittest.TestCase):
             if cls.native_xll:
                 cls.xll = {name: (Path(directory) / f"xll-{name}.dts").read_bytes()
                            for name in ("stereo", "96", "delay", "switch", "residual")}
-            if cls.native_core or cls.native_express or (cls.features["dts_decode"] and cls.library.abi >= (1, 12)):
+            if (cls.native_core or cls.native_express or cls.native_xll or
+                    (cls.features["dts_decode"] and cls.library.abi >= (1, 12))):
                 cls.core = (Path(directory) / "core-varying.dts").read_bytes()
             if cls.native_core and cls.library.abi >= (1, 41):
                 cls.dual = (Path(directory) / "core-dual.dts").read_bytes()
@@ -1862,6 +1900,46 @@ class DtsReaderTests(unittest.TestCase):
             with reader.clone(frames[1][2].epoch) as resumed:
                 reader.close()
                 self.assertEqual(self.collect_dts(resumed.decode([coded[6144:]])), frames[1:])
+
+    def test_exss_selection_standalone_xll(self):
+        if not self.native_xll or self.library.abi < (1, 42):
+            self.skipTest("requires standalone XLL with ExSS selection")
+        mode = "native_xll_v1"
+        with self.library.dts_reader(presentation=mode) as reader:
+            (offset, meta, pcm), = self.collect_dts(reader.decode([self.xll["stereo"]]))
+            self.assertEqual((meta.exss_presentation, meta.exss_asset), (None, None))
+        # Programme 0 selects independent XLL (ID 1) even in builds without a Core decoder.
+        _, xll = dts_embedded.split(self.xll["stereo"])
+        assets = [dts_embedded.asset(self.core[:192]), dts_embedded.asset(b"", kind=17, extra=xll)]
+        mixed = dts_embedded.multiplex(assets, order=(0, 1), masks=(2, 1), links=(None, 0))
+        with self.library.dts_reader(presentation=mode, exss_presentation=0) as reader:
+            selected, = self.collect_dts(reader.decode([mixed]))
+            expected = replace(meta, access_unit_bytes=len(mixed), exss_presentation=0, exss_asset=1)
+            self.assertEqual(selected, (offset, expected, pcm))
+
+    def test_exss_selection_follows_core_asset_across_reordering(self):
+        if not self.native_core or self.library.abi < (1, 42):
+            self.skipTest("requires native Core with ExSS selection")
+        mode = "native_core_v1"
+        cores = self.core[:192], self.core[192:384]
+        first = dts_embedded.packet(cores, order=(1, 0))
+        next_au = dts_embedded.packet(cores, order=(0, 1))
+        for index, core in enumerate(cores):
+            with self.library.dts_reader(presentation=mode) as reader:
+                ref = self.collect_dts(reader.decode([core * 2]))
+            with self.subTest(index=index), self.library.dts_reader(
+                    presentation=mode, exss_presentation=index) as reader:
+                selected = self.collect_dts(reader.decode([first + next_au]))
+                self.assertEqual([pcm for _, _, pcm in selected], [pcm for _, _, pcm in ref])
+                self.assertEqual([pos for pos, _, _ in selected], [0, len(first)])
+                for _, meta, _ in selected:
+                    self.assertEqual((meta.exss_presentation, meta.exss_asset), (index, index))
+                reader.reset(epoch=42, start_sample=512, source_byte_offset=len(first))
+                reader.preroll(first)
+                self.assertEqual(reader.push(next_au[:20]), (20, None))
+                with reader.clone(0) as copy:
+                    reader.close()
+                    self.assertEqual(self.collect_dts(copy.decode([next_au[20:]])), selected[1:])
 
     def test_native_dual_mono_preroll(self):
         if not self.native_core or self.library.abi < (1, 41):

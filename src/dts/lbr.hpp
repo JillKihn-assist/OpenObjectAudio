@@ -2,6 +2,7 @@
 #pragma once
 
 #include "lbr_frame.hpp"
+#include "hd_layout.hpp"
 #include <ooa/dts_decoder.hpp>
 #include <optional>
 
@@ -15,10 +16,11 @@ public:
     ~LbrDecoder();
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit);
     void reset() noexcept;
+    const ExssSelection& selection() const noexcept { return selection_; }
 
 private:
     struct State;
-    std::optional<unsigned> presentation_;
+    ExssSelection selection_;
     lbr::Mix mix_;
     std::unique_ptr<State> state_;
     bool failed_{};

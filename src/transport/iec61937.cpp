@@ -201,7 +201,7 @@ Iec61937Result pack_iec61937_dts_core(std::span<const std::uint8_t> input) {
 }
 
 Iec61937Result pack_iec61937_dts_compatible(std::span<const std::uint8_t> input, unsigned index) {
-    const auto unit = inspect_dts_access_unit(input, true);
+    auto unit = dts::inspect_programmes(input, true);
     if (!unit.error.empty()) return {unit.error, unit.byte_offset};
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != input.size())
         return {"expected one DTS access unit", unit.consumed_bytes};
@@ -212,7 +212,7 @@ Iec61937Result pack_iec61937_dts_compatible(std::span<const std::uint8_t> input,
 
     // TS 102 114 §7.5.2. The presentation points to an asset ID, not
     // its position in the list of payloads. ExSS 0 is the only input here.
-    const auto& hd = unit.hd;
+    auto& hd = unit.hd;
     if (index >= hd.presentation_count) return {"DTS presentation unavailable", unit.exss_offset};
     const auto& p = hd.presentations[index];
     if (!p.core_present || p.core_substream || (hd.static_fields && !(p.asset_masks[0] & (1u << p.core_asset))))
@@ -220,6 +220,10 @@ Iec61937Result pack_iec61937_dts_compatible(std::span<const std::uint8_t> input,
     const auto assets = std::span(hd.assets).first(hd.asset_count);
     const auto asset = std::ranges::find(assets, p.core_asset, &DtsHdAsset::index);
     if (asset == assets.end()) return {"missing DTS Core asset", unit.exss_offset};
+    if (hd.asset_count > 1) {
+        const auto error = dts::inspect_components(*asset, input.subspan(unit.exss_offset));
+        if (!error.empty()) return {error, unit.exss_offset + asset->byte_offset};
+    }
     if (!(asset->component_mask & static_cast<unsigned>(DtsHdComponentKind::core))) {
         if (!p.core_asset && unit.has_core() && (asset->component_mask & 1)) return core_burst(unit.core);
         return {"missing compatible DTS Core component", unit.exss_offset};

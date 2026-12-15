@@ -202,6 +202,7 @@ protected:
                     throw std::invalid_argument("expected 48 kHz DTS-HD object access units and reader origins");
             }
         }
+        if (Hd && input.required_flags == OOA_DTS_SELECT_EXSS_PRESENTATION) minor = 42;
         check(ooa_get_api(1, minor, sizeof(api_), &api_));
         if constexpr (Hd) {
             // Native channel readers always restore filter history from

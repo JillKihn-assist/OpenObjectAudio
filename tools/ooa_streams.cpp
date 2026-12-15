@@ -930,7 +930,8 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
         } else if (uhd) {
             size = static_cast<std::uint32_t>(input.uhd_size(framer));
         } else {
-            size = static_cast<std::uint32_t>(input.parse(inspect_dts_access_unit).consumed_bytes);
+            const auto inspect = presentation ? dts::inspect_programmes : inspect_dts_access_unit;
+            size = static_cast<std::uint32_t>(input.parse(inspect).consumed_bytes);
         }
         if (uhd) emit([&] { return api.push_sequence(handle, input.view().data(), size, &sequence); }, sequence);
         else emit([&] { return api.push(handle, input.view().data(), size, &result); }, result);
@@ -1147,7 +1148,7 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     unsigned rate{};
     std::uint64_t frames{}, units{}, fallbacks{}, heights{}, warmed{}, xll_muted{}, xll_faded{};
     while (input.next()) {
-        const auto size = input.parse(inspect_dts_access_unit).consumed_bytes;
+        const auto size = input.parse(dts::inspect_programmes).consumed_bytes;
         const auto au = input.view().first(size);
         const bool warming = warmed < preroll.value_or(0);
         if (warming) {
@@ -1190,6 +1191,12 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     summary << R"({"format":"f32le","backend_profile":")" << backend
               << R"(","access_units":)" << units;
     if (!joint.empty()) summary << R"(,"joint_coding":")" << joint << '"';
+    if constexpr (requires { decoder.selection(); }) {
+        const auto& selection = decoder.selection();
+        if (selection.asset_id)
+            summary << R"(,"presentation":)" << *selection.presentation
+                    << R"(,"asset_index":)" << *selection.asset_id;
+    }
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
     if constexpr (std::is_same_v<Decoder, dts::XllBedDecoder>)
         summary << R"(,"xll_muted_units":)" << xll_muted << R"(,"xll_fade_in_units":)" << xll_faded;
@@ -1253,7 +1260,6 @@ constexpr const char* usage =
     "For dts-hra, --joint-coding local|dca selects set-local or DCA rear channel numbering.\n"
 #endif
 #ifdef OOA_HAVE_DTS_LBR
-    "For dts-express and dts-express-stereo, --presentation N selects one ExSS 0 programme.\n"
     "dts-express-stereo requires an embedded stereo mix in the selected LBR asset.\n"
 #endif
 #ifdef OOA_HAVE_DTS_ACE
@@ -1265,6 +1271,7 @@ constexpr const char* usage =
     "Append --coded-stream N for the original DTS, AC-3, E-AC-3 or TrueHD bytes of MKV/MP4/MOV track N.\n"
     "Uses coded order, including samples outside presentation edits.\n"
 #endif
+    "For native DTS Core, XLL and Express, --presentation 0..7 selects one independent ExSS 0 programme.\n"
     "IEC bursts contain compressed data, never play them as PCM.\n";
 } // namespace
 
@@ -1413,8 +1420,9 @@ int main(int argc, char** argv) {
             continue;
         }
 #endif
-        if (((decoding && express) || pack_core) && !presentation && std::string_view(argv[i]) == "--presentation") {
-            if (parse_count(argv[i + 1], presentation) && (!pack_core || *presentation < 8)) continue;
+        if (((decoding && (express || native_core || format == "dts-xll")) || pack_core) &&
+            !presentation && std::string_view(argv[i]) == "--presentation") {
+            if (parse_count(argv[i + 1], presentation) && *presentation < 8) continue;
             std::cerr << "expected a zero-based DTS presentation index\n";
             return 2;
         }
@@ -1489,7 +1497,7 @@ int main(int argc, char** argv) {
 #endif
 #ifdef OOA_HAVE_DTS_CORE
             else if (native_core)
-                decode(input, output, dts::CoreDecoder{native->mode, coding}, preroll, summary, native->profile, joint);
+                decode(input, output, dts::CoreDecoder{native->mode, coding, presentation}, preroll, summary, native->profile, joint);
 #endif
 #ifdef OOA_HAVE_DTS_LBR
             else if (express) {
@@ -1498,7 +1506,7 @@ int main(int argc, char** argv) {
                        preroll, summary, express_stereo ? "native_express_stereo" : "native_express");
             }
 #endif
-            else decode(input, output, dts::XllBedDecoder{}, preroll, summary, "native_xll_bed");
+            else decode(input, output, dts::XllBedDecoder{presentation}, preroll, summary, "native_xll_bed");
             const int error = std::fclose(output);
             output = nullptr;
             if (error) {

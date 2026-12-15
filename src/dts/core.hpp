@@ -14,8 +14,10 @@ namespace ooa::dts {
 class CoreDecoder {
 public:
     enum class Output { core, xll, fixed_heights, objects, x96, es, hra, mono_a, mono_b };
-    explicit CoreDecoder(Output output = Output::core, core::JointCoding coding = core::JointCoding::automatic)
-        : output_(output), subbands_(coding) {}
+    explicit CoreDecoder(Output output = Output::core, core::JointCoding coding = core::JointCoding::automatic,
+                         std::optional<unsigned> presentation = {})
+        : output_(output), selection_{presentation}, subbands_(coding) {}
+    const ExssSelection& selection() const noexcept { return selection_; }
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit, bool preroll = false);
     bool waiting_for_xll() const noexcept { return bed_.waiting(); }
     bool missing_xll() const noexcept { return waiting_for_xll() && !delivered_xll_; }
@@ -23,6 +25,7 @@ public:
 
 private:
     Output output_;
+    ExssSelection selection_;
     CoreSubbands subbands_;
     std::vector<CoreSynthesis> filters_;
     std::vector<CoreSynthesis96> filters96_;

@@ -25,6 +25,24 @@ build/ooa_streams pack dts-hd input.dts output.iec
 - `backend_profile` 是基础解码器的标识，`height_units` 是实际还原四路高度的 AU 数，`fallback_units` 统计检测到的恢复或降级。文件中多种后端标识记作 `mixed`。采样率或扬声器身份变化时停止，删除本次创建的文件。输出路径必须是新文件。
 - `pack dts` 只接收独立 Core。`pack dts-compatible` 按[节目编号](../TRANSPORT_API.md#提取兼容-core)提取 Core。`pack dts-hd` 和 `pack dts-hd-2ch` 分别采用八通道与双通道 [Type IV 载波](../TRANSPORT_API.md#dts-hd-type-iv)。两者保留 Core、对齐字节和扩展子流，也可实验性封装独立 ExSS 0。4,096 刻度的 Express 使用双通道。IEC 61937 输出是压缩数据载波，禁止按 PCM 播放。
 
+## ExSS 0 节目选择
+
+从 `ooa tracks` 返回的 `dts_presentations` 中选择节目。`--stream` 指定容器轨号，`--presentation` 指定该轨的节目编号，两者从 0 开始。以下示例假定轨道 1 的第二个节目带有 Core。前两条命令检查目录与帧信息，第三条按编码顺序导出交织样本。
+
+```sh
+ooa tracks film.mkv
+ooa inspect film.mkv --stream 1 --dts-native-core --presentation 1
+ooa_streams decode dts-core film.mkv core.f32le --coded-stream 1 --presentation 1
+```
+
+按 [ETSI TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=99)，节目掩码的置位位置给出逻辑资产 ID。原生读取器接受 ExSS 0 中启用一个独立资产的节目，编号范围为 0 至 7。Core、HRA、带 Core 的 MA、固定高度、HD 对象、独立 XLL 与 Express 沿用各自的解码条件。节目启用多个资产时需要混合或替换规则，当前返回不支持。宿主接口见 [C](../HOST_API.md#exss-0-节目选择) 与 [Python](../PYTHON.md#exss-0-节目选择)。
+
+- 资产描述符可以逐 AU 换序。读取器按 ID 跟踪同一资产，保持滤波、预卷与跨包缓冲。连续读取期间遇到 ID 变化就停止。
+- 目录 CRC、资产边界和组件长度对整包有效。选择后只校验相应资产的组件头。未选资产的 XLL 头损坏只影响该资产的节目。`ooa_streams inspect dts` 则检查整个 AU。
+- MKV 和 MP4 按所选输出的采样率处理时间区间。普通与分片 MP4 的多资产轨使用 `dtsh`，按[附录 E](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=284)核对 `ddts` 的多资产标志和首个物理资产的构造、频率及帧时长。
+
+[合成测试](../../tests/dts_exss_presentations.py)将 48、96、192 kHz 的五个节目复用到同一轨道，逐个与独立码流对照 PCM、声道顺序和区间输出。商业发行流互通仍待验证。
+
 ## 原生 DTS Express
 
 `ooa_streams decode dts-express` 解码独立 ExSS 0 中的一个 LBR v8 资产，交付 `backend_profile=native_express` 的交织 float32 PCM。使用[标准表生成器](../../third_party/etsi/README.md#dts-express-解码表)或 SDK 的 `--with-dts-core` 选项。构建和解码均可省略 FFmpeg 与 Core VQ 测量文件。[C 接口](../HOST_API.md#原生-dts-express)选择 `OOA_DTS_NATIVE_EXPRESS_V1`，Python 选择 `native_express_v1`。
@@ -176,7 +194,7 @@ ooa_streams decode dts-mono-b dialogue.dts second.f32le
 | 20 | Core + XXCH | `--dts-native-hra` 输出含后环绕的声道床 |
 | 21 | Core + XLL | `--dts-native-xll-core` 恢复无损主床。按扩展内容可用 `--dts-native-fixed-heights` 或 `--dts-native-objects` |
 
-构造 20、21 也能显式选择兼容 Core。单节目、单资产使用 ExSS 0，Core 每个 AU 携带 [表 7-1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=94) 的同步字 `0x02b09261`。Core 帧长与组件长度须相等，时长由 Core 头和 ExSS 声明共同确定。Core 始终按当前 AU 参与滤波和残差恢复。XLL 可独立跨包，沿用[预卷和切换规则](#xll-跨包缓冲)。缺少同步字的 Core 分片、嵌套 Core 扩展及多资产 PCM 混合留待验证。
+构造 20、21 也能显式选择兼容 Core。在 ExSS 0 中可按[节目](#exss-0-节目选择)选取资产。Core 每个 AU 携带 [表 7-1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=94) 的同步字 `0x02b09261`。Core 帧长与组件长度须相等，时长由 Core 头和 ExSS 声明共同确定。Core 始终按当前 AU 参与滤波和残差恢复。XLL 可独立跨包，沿用[预卷和切换规则](#xll-跨包缓冲)。缺少同步字的 Core 分片、嵌套 Core 扩展及多资产 PCM 混合留待验证。
 
 MP4 和分片 MP4 使用 `dtsh`。表 E-3 将 `ddts.CoreLayout` 设为 31，`CoreSize` 为 0。工具还核对构造编号、时钟、帧长及声明的声道组。MKV 通过 `A_DTS` 读取。[文件回归](../../tests/dts_core_container.py)比较多段编辑、跨包 D4 对象、随机访问与独立 Core 子流的渲染结果。固定高度和动态对象分别测试。
 

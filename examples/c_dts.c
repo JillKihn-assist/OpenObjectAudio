@@ -46,6 +46,8 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
         if (!packets) {
             printf("%u Hz, %u signals, %u elements, %u position updates in first AU\n",
                    info.sample_rate, info.signal_count, info.element_count, info.update_count);
+            if (metadata.written_size >= offsetof(ooa_dts_info, exss) + sizeof(metadata.exss) && metadata.exss.present)
+                printf("ExSS programme %u, asset %u\n", metadata.exss.presentation, metadata.exss.asset);
             if (metadata.profile == OOA_DTS_UHD_ACE) {
                 ooa_dts_ace_info ace = {.struct_size = sizeof(ace)};
                 if (api->dts_ace_frame_info(frame, &ace) != OOA_OK) {
@@ -97,30 +99,43 @@ int main(int argc, char** argv) {
     if (argc == 3 && !strcmp(argv[2], "objects")) cfg.presentation = OOA_DTS_UHD_OBJECTS;
     else if (argc == 3 && !strcmp(argv[2], "ace")) cfg.presentation = OOA_DTS_NATIVE_ACE_V1;
     else if (argc == 3 && !strcmp(argv[2], "bed")) cfg.presentation = OOA_DTS_COMPATIBILITY_BED;
-    else if (argc == 3 && !strcmp(argv[2], "core")) cfg.presentation = OOA_DTS_NATIVE_CORE_V1;
-    else if (argc == 3 && !strcmp(argv[2], "mono-a")) cfg.presentation = OOA_DTS_NATIVE_MONO_A_V1;
-    else if (argc == 3 && !strcmp(argv[2], "mono-b")) cfg.presentation = OOA_DTS_NATIVE_MONO_B_V1;
-    else if (argc == 3 && !strcmp(argv[2], "xll")) cfg.presentation = OOA_DTS_NATIVE_XLL_V1;
     else if (argc == 3 && !strcmp(argv[2], "mode1")) cfg.presentation = OOA_DTS_HD_MODE1_V1;
     else if (argc == 3 && !strcmp(argv[2], "hd-objects")) cfg.presentation = OOA_DTS_HD_OBJECTS_V1;
-    else if ((argc == 3 || argc == 4) && (!strcmp(argv[2], "express") || !strcmp(argv[2], "express-stereo"))) {
-        cfg.presentation = !strcmp(argv[2], "express") ? OOA_DTS_NATIVE_EXPRESS_V1 : OOA_DTS_NATIVE_EXPRESS_STEREO_V1;
+    else if (argc != 2) {
+        static const struct { const char* name; uint32_t mode; } modes[] = {
+            {"core", OOA_DTS_NATIVE_CORE_V1}, {"mono-a", OOA_DTS_NATIVE_MONO_A_V1},
+            {"mono-b", OOA_DTS_NATIVE_MONO_B_V1}, {"xll", OOA_DTS_NATIVE_XLL_V1},
+            {"express", OOA_DTS_NATIVE_EXPRESS_V1}, {"express-stereo", OOA_DTS_NATIVE_EXPRESS_STEREO_V1}
+        };
+        for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i)
+            if ((argc == 3 || argc == 4) && !strcmp(argv[2], modes[i].name)) cfg.presentation = modes[i].mode;
+        if (!cfg.presentation) {
+            fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|objects|ace|mode1|hd-objects|(core|mono-a|mono-b|xll|express|express-stereo) [N]]\n");
+            return 2;
+        }
         if (argc == 4) {
             if (argv[3][0] < '0' || argv[3][0] > '7' || argv[3][1]) {
-                fprintf(stderr, "Expected a DTS Express programme index from 0 to 7\n");
+                fprintf(stderr, "Expected an ExSS programme index from 0 to 7\n");
                 return 2;
             }
-            cfg.required_flags = OOA_DTS_SELECT_EXPRESS_PRESENTATION;
-            cfg.express_presentation = (uint32_t)(argv[3][0] - '0');
+            const uint32_t id = (uint32_t)(argv[3][0] - '0');
+            if (cfg.presentation == OOA_DTS_NATIVE_EXPRESS_V1 || cfg.presentation == OOA_DTS_NATIVE_EXPRESS_STEREO_V1) {
+                cfg.required_flags = OOA_DTS_SELECT_EXPRESS_PRESENTATION;
+                cfg.express_presentation = id;
+            } else {
+                cfg.required_flags = OOA_DTS_SELECT_EXSS_PRESENTATION;
+                cfg.exss_presentation = id;
+            }
         }
-    } else if (argc != 2) {
-        fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|core|mono-a|mono-b|xll|objects|ace|mode1|hd-objects|express [N]|express-stereo [N]]\n");
-        return 2;
     }
     ooa_api_v1 api = {0};
     if (ooa_get_api(1, 8, sizeof(api), &api) != OOA_OK ||
         api.written_size < offsetof(ooa_api_v1, dts_frame_info) + sizeof(api.dts_frame_info)) {
         fprintf(stderr, "Requires libooa ABI 1.8\n");
+        return 1;
+    }
+    if (cfg.required_flags == OOA_DTS_SELECT_EXSS_PRESENTATION && api.abi_minor < 42) {
+        fprintf(stderr, "ExSS programme selection for Core and XLL requires libooa ABI 1.42\n");
         return 1;
     }
     if (cfg.presentation == OOA_DTS_NATIVE_CORE_V1 || cfg.presentation == OOA_DTS_NATIVE_MONO_A_V1 ||

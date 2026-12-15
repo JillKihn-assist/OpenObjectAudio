@@ -54,7 +54,7 @@ bool matches_core(const HdLayout& layout, std::span<const SpeakerRole> roles, bo
 // declared channel presentation before advancing any prediction state.
 CoreExtensions read_extensions(const DtsAccessUnitResult& unit, std::span<const std::uint8_t> exss,
                                bool x96_only) {
-    const auto& asset = unit.hd.assets[0];
+    const auto& asset = unit.asset();
     CoreExtensions streams;
     unsigned mask{};
     const auto parts = std::span(asset.components).first(asset.component_count);
@@ -102,15 +102,18 @@ DtsPcmResult interleave(unsigned rate, unsigned frames, unsigned padding,
 }
 } // namespace
 
-void CoreDecoder::reset() noexcept { *this = CoreDecoder(output_, subbands_.joint_coding()); }
+void CoreDecoder::reset() noexcept {
+    *this = CoreDecoder(output_, subbands_.joint_coding(), selection_.presentation);
+}
 
 DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool preroll) try {
     if (failed_) return {.error = "DTS Core decoder requires reset", .failure = Failure::backend};
     failed_ = true;
-    auto unit = inspect_dts_access_unit(bytes, true);
+    auto unit = inspect_programmes(bytes, true);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
+    if (const auto error = selection_.apply(unit, bytes); !error.empty()) throw error;
     const auto& frame = unit.core;
     if (!unit.has_core() || frame.encoder_version > 7)
         return {.error = "expected a supported DTS Core frame", .failure = Failure::unsupported};
@@ -122,7 +125,7 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
     if (frame.in_exss && frame.extension_present)
         throw std::string_view("unsupported_dts_nested_core_extension");
     const bool bed = output_ == Output::xll || output_ == Output::fixed_heights || output_ == Output::objects;
-    const auto& asset = unit.hd.assets[0];
+    const auto& asset = unit.asset();
     auto exss = bytes.subspan(unit.exss_offset);
     if (bed) {
         if (const auto error = bed_.select(unit, exss); !error.empty())

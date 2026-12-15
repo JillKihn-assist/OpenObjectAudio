@@ -3,6 +3,7 @@
 #include <ooa/dts_hd.hpp>
 #include <ooa/dts_probe.hpp>
 #include "crc.hpp"
+#include "hd_layout.hpp"
 #include "xll.hpp"
 
 #include <bit>
@@ -200,7 +201,13 @@ void check_sync(DtsHdComponent& component, Bytes data, unsigned expected, DtsXll
 }
 
 // Tables 7-1, 7-7 and 7-15. Low mask bits describe the separate core substream.
-void read_navigation(Fields& fields, unsigned size_bits, Bytes bytes, DtsHdAsset& asset) {
+constexpr struct { Kind kind; unsigned sync, width; } navigation[] = {
+    {Kind::core, 0x02b09261, 14}, {Kind::xbr, 0x655e315e, 14},
+    {Kind::xxch, 0x47004a03, 14}, {Kind::x96, 0x1d95f262, 12},
+    {Kind::lbr, 0x0a801921, 14}, {Kind::xll, 0x41a29547, 0}
+};
+
+void read_navigation(Fields& fields, unsigned size_bits, DtsHdAsset& asset) {
     asset.coding_mode = fields.read(2);
     switch (asset.coding_mode) {
     case 0: asset.component_mask = fields.read(12); break;
@@ -213,11 +220,6 @@ void read_navigation(Fields& fields, unsigned size_bits, Bytes bytes, DtsHdAsset
         return;
     }
 
-    constexpr struct { Kind kind; unsigned sync, width; } navigation[] = {
-        {Kind::core, 0x02b09261, 14}, {Kind::xbr, 0x655e315e, 14},
-        {Kind::xxch, 0x47004a03, 14}, {Kind::x96, 0x1d95f262, 12},
-        {Kind::lbr, 0x0a801921, 14}, {Kind::xll, 0x41a29547, 0}
-    };
     auto offset = asset.byte_offset;
     for (const auto& nav : navigation) {
         if (!(asset.component_mask & static_cast<unsigned>(nav.kind))) continue;
@@ -240,9 +242,6 @@ void read_navigation(Fields& fields, unsigned size_bits, Bytes bytes, DtsHdAsset
         } else {
             component.sync_present = true;
         }
-        if (component.sync_present)
-            check_sync(component, bytes.subspan(component.byte_offset, component.byte_count),
-                       nav.sync, asset.xll);
     }
     fields.skip(16 * bit_count(asset.component_mask & 0xc00U));
     if (asset.component_mask & static_cast<unsigned>(Kind::xll)) asset.xll_stream_id = fields.read(3);
@@ -361,7 +360,7 @@ void inspect(const DtsFrame& source, DtsHdFrame& frame) {
         bool stereo{}, six{};
         if (frame.static_fields) read_mapping(descriptor, asset, stereo, six);
         skip_dynamic(descriptor, mix, asset.channels, stereo, six);
-        read_navigation(descriptor, size_bits, source.bytes, asset);
+        read_navigation(descriptor, size_bits, asset);
         // Optional post-navigation mixing, DRC and reserved data stay in this descriptor.
     }
     // §§7.5.2–7.5.3.2. ExSS 0 can mix a supplemental asset with primary
@@ -386,7 +385,21 @@ void inspect(const DtsFrame& source, DtsHdFrame& frame) {
 }
 } // namespace
 
-DtsHdResult parse_dts_hd(Bytes bytes) noexcept {
+std::string_view dts::inspect_components(DtsHdAsset& asset, Bytes exss) noexcept try {
+    // Components follow the mask order used by read_navigation.
+    unsigned index{};
+    for (const auto& nav : navigation) {
+        if (!(asset.component_mask & static_cast<unsigned>(nav.kind))) continue;
+        auto& component = asset.components[index++];
+        if (component.sync_present)
+            check_sync(component, exss.subspan(component.byte_offset, component.byte_count), nav.sync, asset.xll);
+    }
+    return {};
+} catch (const Failure& failure) {
+    return failure.reason;
+}
+
+DtsHdResult dts::parse_exss_directory(Bytes bytes) noexcept {
     const auto probe = probe_dts_frame(bytes);
     if (probe.status == DtsProbeStatus::need_more)
         return {DtsHdStatus::need_input, probe.required_bytes};
@@ -397,11 +410,23 @@ DtsHdResult parse_dts_hd(Bytes bytes) noexcept {
     DtsHdResult result;
     try {
         inspect(probe.frame, result.frame);
+        if (result.frame.asset_count == 1)
+            if (auto error = inspect_components(result.frame.assets[0], bytes); !error.empty())
+                return {DtsHdStatus::error, 0, error};
         result.status = DtsHdStatus::frame_ready;
         return result;
     } catch (const Failure& failure) {
         return {DtsHdStatus::error, 0, failure.reason};
     }
+}
+
+DtsHdResult parse_dts_hd(Bytes bytes) noexcept {
+    auto result = dts::parse_exss_directory(bytes);
+    if (result.status == DtsHdStatus::frame_ready && result.frame.asset_count > 1)
+        for (auto& asset : std::span(result.frame.assets).first(result.frame.asset_count))
+            if (auto error = dts::inspect_components(asset, bytes); !error.empty())
+                return {DtsHdStatus::error, 0, error};
+    return result;
 }
 
 // Reuse the ExSS parser after a split common header, set or NAVI has

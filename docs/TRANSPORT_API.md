@@ -45,7 +45,7 @@ target_link_libraries(player PRIVATE OOA::transport_host)
 
 ## 提取兼容 Core
 
-宿主以最低次版本 4 协商函数表，调用 `create_dts_compatible(presentation, &handle)`。节目编号从零开始，范围为 0 至 7，创建后固定。每次 `push` 提交一个完整 DTS AU。独立 Core 使用节目 0。DTS-HD 按 [TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=101) 读取节目的兼容 Core 声明，按资产 ID 解析 ExSS 0。资产在相邻 AU 中交换物理顺序时，选择跟随节目。
+宿主以最低次版本 4 协商函数表，调用 `create_dts_compatible(presentation, &handle)`。节目编号从零开始，范围为 0 至 7，创建后固定。每次 `push` 提交一个完整 DTS AU。独立 Core 使用节目 0。DTS-HD 按 [TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=101) 读取节目的兼容 Core 声明，按资产 ID 解析 ExSS 0。资产在相邻 AU 中交换物理顺序时，选择跟随节目。提取时校验共用目录与所选资产的组件头，其他资产的 XLL 头校验独立。
 
 ```sh
 ooa_streams pack dts-compatible movie.mkv core.iec --coded-stream 1 --presentation 0

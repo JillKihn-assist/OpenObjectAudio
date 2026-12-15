@@ -31,7 +31,7 @@ struct DtsOptions {
     const DtsHdProfile *hd{}; // Null selects DTS-UHD.
     bool start_at_xll{};
     DtsXllStart xll_start;
-    std::optional<unsigned> express_presentation;
+    std::optional<unsigned> exss_presentation;
     std::optional<uint32_t> uhd_presentation; // Ordinal among selectable presentations.
     bool adapt_bed{};
     uint32_t screen_mode{OOA_ADM_SCREEN_DEFAULT};

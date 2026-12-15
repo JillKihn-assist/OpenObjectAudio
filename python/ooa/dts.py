@@ -8,8 +8,9 @@ from itertools import islice
 from typing import Iterable, Iterator
 
 from . import (ACCESS_UNIT, BYTE_STREAM, DTS_HD_EXPANDED_SOURCES, DTS_SELECT_EXPRESS_PRESENTATION,
-               DTS_SELECT_UHD_PRESENTATION, DTS_UHD_BED_MASK_ORDER, DTS_UHD_NEW_POINTS, DTS_UHD_SCALES,
-               DTS_UHD_SOURCE_INDICES, END, F64, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
+               DTS_SELECT_EXSS_PRESENTATION, DTS_SELECT_UHD_PRESENTATION, DTS_UHD_BED_MASK_ORDER,
+               DTS_UHD_NEW_POINTS, DTS_UHD_SCALES, DTS_UHD_SOURCE_INDICES, END, F64, I64, NEED_INPUT,
+               OK, OUT_HEADER, P, U32, U64,
                Array, CapabilityError, ClosedError, Error, Speaker, SpeakerStruct, _decoder_diagnostic,
                signed, sized, speaker, unsigned)
 from .scene import NativeFrame, _has_field
@@ -51,7 +52,8 @@ class Config(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("input_mode", U32), ("presentation", U32),
                 ("epoch", U64), ("start_sample", I64), ("source_byte_offset", U64),
                 ("object_count", U32), ("object_ids", C.c_uint8 * MAX_OBJECT_IDS), ("ace", AceOptions),
-                ("express_presentation", U32), ("uhd_presentation", U32), ("uhd_adjustments", Array)]
+                ("express_presentation", U32), ("uhd_presentation", U32), ("uhd_adjustments", Array),
+                ("exss_presentation", U32)]
 
 
 class UhdStudio(C.Structure):
@@ -90,6 +92,10 @@ class UhdPbrStruct(C.Structure):
         "buffer_bytes", "payload_bytes", "buffered_bytes", "muted")]
 
 
+class ExssSelection(C.Structure):
+    _fields_ = [("present", U32), ("presentation", U32), ("asset", U32)]
+
+
 class Info(C.Structure):
     _fields_ = OUT_HEADER + [("profile", U32), ("compatibility_fallback", U32),
                              ("standard_heights", U32), ("access_unit_bytes", U32),
@@ -101,7 +107,7 @@ class Info(C.Structure):
                              ("uhd_waveform_count", U32), ("uhd_studios", UhdStudio * 32),
                              ("uhd_default_representation", U32), ("uhd_default_channel_mask", U32),
                              ("uhd_objects", Array), ("uhd_static_metadata", Array), ("uhd_pbr", UhdPbrStruct),
-                             ("core_padding_samples", U32)]
+                             ("core_padding_samples", U32), ("reserved_after_padding", U32), ("exss", ExssSelection)]
 
 
 class AceInfo(C.Structure):
@@ -254,6 +260,8 @@ class DtsInfo:
     uhd_static_metadata: tuple[DtsUhdStaticMetadata, ...] = ()
     uhd_pbr: DtsUhdPbr | None = None
     core_padding_samples: int = 0  # Alignment at the output rate, included in sample_count.
+    exss_presentation: int | None = None  # Explicit ExSS 0 presentation index.
+    exss_asset: int | None = None  # Logical asset ID, independent of descriptor order.
 
 
 def _drc_profile(p: UhdDrcProfileStruct) -> DtsUhdDrcProfile:
@@ -363,6 +371,7 @@ class DtsFrame(NativeFrame):
                                 r.payload_bytes, r.buffered_bytes, bool(r.muted))
         if profile in ("uhd_xll", "uhd_ace") and _has_field(info, "uhd_static_metadata"):
             static_metadata = _uhd_static_metadata(info.uhd_static_metadata)
+        exss = info.exss if _has_field(info, "exss") and info.exss.present else None
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
                        available, active, fold, declarations, position_ids, static_fields, core_residual,
                        bool(flags & HD_XLL_MUTED), bool(flags & HD_XLL_FADE_IN), scale_mode, scale_mask, scale_codes,
@@ -371,7 +380,9 @@ class DtsFrame(NativeFrame):
                        uhd_studios=studios, uhd_default_representation=representation,
                        uhd_default_channel_mask=channel_mask, uhd_objects=objects, uhd_static_metadata=static_metadata,
                        uhd_pbr=pbr, core_padding_samples=info.core_padding_samples
-                       if _has_field(info, "core_padding_samples") else 0)
+                       if _has_field(info, "core_padding_samples") else 0,
+                       exss_presentation=exss.presentation if exss is not None else None,
+                       exss_asset=exss.asset if exss is not None else None)
 
     def ace_info(self) -> DtsAceInfo:
         """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
@@ -462,6 +473,9 @@ class DtsReader:
     ABI 1.41 adds native_mono_a_v1 and native_mono_b_v1 to select one
     programme from a dual-mono Core. DtsInfo.core_padding_samples counts
     the trailing alignment samples included in a Core termination frame.
+    ABI 1.42 accepts exss_presentation (0..7) for native Core, HD, XLL
+    and Express readers. The programme must select one independent asset.
+    DtsInfo.exss_asset reports its logical ID across changes in wire order.
     While XLL is buffering, native_xll_core_v1 and native_hd_objects_v1
     can deliver a same-rate Core or ES bed with compatibility_fallback.
     Read the current frame's speakers. For fixed heights or a higher
@@ -491,6 +505,7 @@ class DtsReader:
                  object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                  source_byte_offset: int = 0, ace_prediction: str | None = None,
                  ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None,
+                 exss_presentation: int | None = None,
                  uhd_source_index: str = "auto", uhd_scale: str = "strict", uhd_presentation: int | None = None,
                  uhd_new_points: str = "strict", uhd_bed_order: str = "strict",
                  uhd_adjustments: Iterable[UhdAdjustment] | None = None):
@@ -502,7 +517,14 @@ class DtsReader:
         if presentation != "native_ace_v1" and (ace_prediction is not None or ace_source_order is not None):
             raise ValueError("ace_prediction and ace_source_order require presentation='native_ace_v1'")
         config = sized(Config)
-        if express_presentation is not None:
+        if exss_presentation is not None:
+            if presentation not in NATIVE_PRESENTATIONS or presentation == "native_ace_v1":
+                raise ValueError("exss_presentation requires a native Core, HD, XLL or Express reader")
+            if express_presentation is not None:
+                raise ValueError("exss_presentation and express_presentation are mutually exclusive")
+            config.exss_presentation = unsigned("exss_presentation", exss_presentation, 3)
+            config.required_flags = DTS_SELECT_EXSS_PRESENTATION
+        elif express_presentation is not None:
             if presentation not in EXPRESS_PRESENTATIONS:
                 raise ValueError("express_presentation requires a native Express presentation")
             config.express_presentation = unsigned("express_presentation", express_presentation, 3)
@@ -613,6 +635,8 @@ class DtsReader:
                 raise CapabilityError("dts_uhd_presentation_scale")
             if uhd_adjustments is not None and not library.can_adjust_dts_uhd_objects():
                 raise CapabilityError("dts_uhd_adjustments")
+        if exss_presentation is not None and not library.can_select_dts_exss_presentation():
+            raise CapabilityError("dts_exss_presentation_selection")
         config.input_mode = BYTE_STREAM if input_mode == "byte_stream" else ACCESS_UNIT
         config.presentation = PRESENTATIONS[presentation]
         config.epoch, config.start_sample, config.source_byte_offset = _timeline(epoch, start_sample, source_byte_offset)

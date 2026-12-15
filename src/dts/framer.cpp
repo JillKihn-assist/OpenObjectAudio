@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "framer.hpp"
 
-#include <ooa/dts_access_unit.hpp>
+#include "hd_layout.hpp"
 
 #include <algorithm>
 
@@ -52,11 +52,11 @@ Framer::Result Framer::advance(std::span<const std::uint8_t> bytes, bool at_end,
 }
 
 Framer::Result Framer::push(std::span<const std::uint8_t> bytes) {
-    return advance(bytes, false, inspect_dts_access_unit);
+    return advance(bytes, false, inspect_programmes);
 }
 
 Framer::Result Framer::finish() noexcept {
-    return advance({}, true, inspect_dts_access_unit);
+    return advance({}, true, inspect_programmes);
 }
 
 void Framer::reset() noexcept {

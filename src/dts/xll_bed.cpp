@@ -146,7 +146,7 @@ DtsPcmResult mute_interval(const HdLayout& layout) {
 
 DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const HdLayout& layout,
                         std::span<const CorePlane> core) try {
-    const auto& asset = unit.hd.assets[0];
+    const auto& asset = unit.asset();
     const auto& component = asset.components[asset.first_extension_index()];
     const auto& frame = asset.xll;
     if (!frame.navi_bytes ||
@@ -256,10 +256,11 @@ DtsPcmResult XllBedDecoder::standalone(xll::Bytes bytes, bool preroll) {
 }
 
 DtsPcmResult XllBedDecoder::consume(xll::Bytes bytes, bool preroll, bool standalone_only) try {
-    auto unit = inspect_dts_access_unit(bytes, true);
+    auto unit = inspect_programmes(bytes, true);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
+    if (const auto error = selection_.apply(unit, bytes); !error.empty()) throw error;
     if (standalone_only && unit.has_core())
         return {.error = "standalone XLL expects ExSS without Core", .failure = Failure::unsupported};
     auto exss = bytes.subspan(unit.exss_offset);
@@ -292,7 +293,7 @@ DtsPcmResult XllBedDecoder::consume(xll::Bytes bytes, bool preroll, bool standal
 std::string_view XllBedDecoder::select(DtsAccessUnitResult& unit, xll::Bytes& exss) {
     if (!unit.has_hd()) return "expected an XLL extension substream";
     if (const auto error = configure_hd(unit, layout_); !error.empty()) return error;
-    auto& asset = unit.hd.assets[0];
+    auto& asset = unit.asset();
     const auto selection = buffer_.select(asset, exss);
     exss = selection.frame;
     if (!matches_components(unit, static_cast<unsigned>(DtsHdComponentKind::xll)))

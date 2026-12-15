@@ -11,7 +11,7 @@ using Failure = DtsDecodeFailure;
 std::optional<DtsPcmResult> HdUnfold::prepare(const DtsAccessUnitResult& unit,
     std::span<const std::uint8_t> exss, const HdLayout& hd, DtsPresentation presentation,
     HdExtension& extension) {
-    const auto& asset = unit.hd.assets[0];
+    const auto& asset = unit.asset();
     auto& [height, mode] = extension;
     if (presentation == DtsPresentation::automatic)
         height = dts::decode_height(asset, exss);
@@ -124,7 +124,7 @@ DtsPcmResult HdUnfold::apply(DtsPcmResult output, const DtsAccessUnitResult& uni
             output.hd_declarations = mode->declarations;
             output.hd_position_mask = mode->position_mask;
             output.hd_static_fields = unit.hd.static_fields;
-            output.hd_core_residual = unit.hd.assets[0].xll.has_core_residual;
+            output.hd_core_residual = unit.asset().xll.has_core_residual;
             output.objects.reserve(mode->count);
             for (unsigned j = 0; j < mode->count; ++j) {
                 const auto& point = mode->points[j];

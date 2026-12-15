@@ -85,6 +85,10 @@ static void independent(const char* path, unsigned id) {
 
 static void verify(ooa_frame* frame, const ooa_dts_config* cfg, unsigned index, unsigned cut) {
     unsigned id = cfg->express_presentation;
+#if OOA_ABI_MINOR >= 42
+    if (cfg->required_flags == OOA_DTS_SELECT_EXSS_PRESENTATION) id = cfg->exss_presentation;
+    const unsigned programme = id;
+#endif
 #if OOA_ABI_MINOR >= 40
     if (cfg->presentation == OOA_DTS_NATIVE_EXPRESS_STEREO_V1) id = 1; /* Independent stereo reference. */
 #endif
@@ -100,6 +104,16 @@ static void verify(ooa_frame* frame, const ooa_dts_config* cfg, unsigned index, 
     ooa_dts_info details = INIT(ooa_dts_info);
     CHECK(api.dts_frame_info(frame, &details) == OOA_OK && details.profile == OOA_DTS_EXPRESS);
     CHECK(details.access_unit_bytes == pair_bytes && !details.compatibility_fallback);
+#if OOA_ABI_MINOR >= 42
+    if (api.abi_minor >= 42) {
+        CHECK(details.exss.present && details.exss.presentation == programme && details.exss.asset == 1 - programme);
+        // A partial selection record must remain entirely outside the written prefix.
+        details.struct_size = offsetof(ooa_dts_info, exss) + sizeof(details.exss) - 1;
+        details.exss.present = UINT32_MAX;
+        CHECK(api.dts_frame_info(frame, &details) == OOA_OK && details.exss.present == UINT32_MAX &&
+              details.written_size == offsetof(ooa_dts_info, exss));
+    }
+#endif
     ooa_element_view bed = INIT(ooa_element_view);
     CHECK(api.frame_element(frame, 0, &bed) == OOA_OK && bed.kind == OOA_DIRECT_SPEAKERS);
     CHECK(bed.signal_ids && bed.signal_count == channels && bed.speakers.data && bed.speakers.count == channels);
@@ -211,6 +225,16 @@ int main(int argc, char** argv) {
         packets(cfg);
         split_stream(cfg);
         isolation(cfg);
+#if OOA_ABI_MINOR >= 42
+        if (api.abi_minor >= 42) {
+            ooa_dts_config selected = cfg;
+            selected.required_flags = OOA_DTS_SELECT_EXSS_PRESENTATION;
+            selected.exss_presentation = id;
+            selected.express_presentation = 1 - id;
+            packets(selected);
+            split_stream(selected);
+        }
+#endif
 #if OOA_ABI_MINOR >= 40
         if (api.abi_minor >= 40 && id == 1) {
             packets(stereo);

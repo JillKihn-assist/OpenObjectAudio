@@ -20,9 +20,7 @@ DtsAccessUnitResult invalid(std::size_t offset, std::string_view reason) noexcep
     return {DtsProbeStatus::error, 0, 0, offset, reason};
 }
 
-} // namespace
-
-DtsAccessUnitResult inspect_dts_access_unit(Bytes bytes, bool at_end) noexcept {
+DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, decltype(&parse_dts_hd) parse) noexcept {
     DtsAccessUnitResult unit;
     unit.status = DtsProbeStatus::frame_ready;
     if (bytes.size() < 4 || !possible_exss(bytes)) {
@@ -53,7 +51,7 @@ DtsAccessUnitResult inspect_dts_access_unit(Bytes bytes, bool at_end) noexcept {
         unit.exss_offset = first.consumed_bytes + padding;
     }
 
-    const auto extension = parse_dts_hd(bytes.subspan(unit.exss_offset));
+    const auto extension = parse(bytes.subspan(unit.exss_offset));
     if (extension.status == DtsHdStatus::need_input) {
         if (at_end) return invalid(unit.exss_offset, "truncated_dts_exss");
         return {DtsProbeStatus::need_more, 0, unit.exss_offset + extension.required_bytes};
@@ -90,25 +88,59 @@ DtsAccessUnitResult inspect_dts_access_unit(Bytes bytes, bool at_end) noexcept {
     return unit;
 }
 
+} // namespace
+
+DtsAccessUnitResult inspect_dts_access_unit(Bytes bytes, bool at_end) noexcept {
+    return inspect_au(bytes, at_end, parse_dts_hd);
+}
+
 namespace dts {
-std::string_view select_lbr_asset(const DtsHdFrame& hd, std::optional<unsigned> presentation,
-                                  const DtsHdAsset*& selected) noexcept {
-    selected = nullptr;
-    if (!presentation && (hd.presentation_count != 1 || hd.asset_count != 1))
-        return "DTS Express requires an explicit presentation";
-    const auto index = presentation.value_or(0);
-    if (index >= hd.presentation_count) return "DTS Express presentation unavailable";
-    // TS 102 114 Table 7-2 addresses assets by ID, independently of the
-    // order of descriptors and payloads in each access unit.
-    const auto mask = hd.static_fields ? hd.presentations[index].asset_masks[0] : 1u;
-    if (!std::has_single_bit(mask)) return "expected one active DTS Express asset";
+DtsAccessUnitResult inspect_programmes(Bytes bytes, bool at_end) noexcept {
+    return inspect_au(bytes, at_end, parse_exss_directory);
+}
+
+std::string_view ExssSelection::apply(DtsAccessUnitResult& unit, Bytes au) noexcept {
+    auto& hd = unit.hd;
+    if (!presentation) {
+        if (hd.presentation_count > 1 || hd.asset_count > 1)
+            return "unsupported_dts_exss_selection_required";
+        return {};
+    }
+    if (*presentation >= hd.presentation_count) return "unsupported_dts_exss_presentation";
+    // TS 102 114 Table 7-2. Each set bit names an asset ID. Two or
+    // more active assets require mixing or replacement instructions.
+    const auto mask = hd.static_fields ? hd.presentations[*presentation].asset_masks[0] : 1u;
+    if (!std::has_single_bit(mask)) return "unsupported_dts_exss_active_assets";
     const auto id = static_cast<unsigned>(std::countr_zero(mask));
     const auto assets = std::span(hd.assets).first(hd.asset_count);
-    const auto asset = std::ranges::find(assets, id, &DtsHdAsset::index);
-    if (id >= hd.asset_count || asset == assets.end() ||
-        asset->component_mask != static_cast<unsigned>(DtsHdComponentKind::lbr))
-        return "expected an independent LBR asset";
-    selected = &*asset;
+    const auto it = std::ranges::find(assets, id, &DtsHdAsset::index);
+    if (it == assets.end()) return "unsupported_dts_exss_external_asset";
+    if (asset_id && *asset_id != id) return "unsupported_dts_exss_asset_change";
+
+    if (hd.asset_count > 1) {
+        const auto error = inspect_components(*it, au.subspan(unit.exss_offset));
+        if (!error.empty()) return error;
+    }
+    const auto& component = it->components[0];
+    if (component.kind == DtsHdComponentKind::core) {
+        if (it->component_mask & 0xf) return "invalid_dts_exss_core_location";
+        if (!component.sync_present) return "unsupported_dts_exss_core_fragment";
+        if (!unit.core.in_exss) {
+            const auto bytes = au.subspan(unit.exss_offset + component.byte_offset, component.byte_count);
+            DtsFrame frame;
+            if (const auto error = read_embedded_core(bytes, frame); !error.empty()) return error;
+            if (hd.static_fields && frame.samples * hd.reference_clock != hd.duration_samples * frame.sample_rate)
+                return "invalid_dts_exss_core_duration";
+            unit.core = frame;
+        }
+    } else if (it->component_mask & 1) {
+        if (!unit.has_core() || id != 0) return "unsupported_dts_exss_missing_core";
+    } else {
+        // An independent asset does not inherit another programme's Core.
+        unit.core = {};
+    }
+    unit.asset_slot = static_cast<unsigned>(it - assets.begin());
+    asset_id = id;
     return {};
 }
 
@@ -133,11 +165,13 @@ std::string_view configure_hd(const DtsAccessUnitResult& unit, HdLayout& hd) noe
         return {};
     }
     const auto& frame = unit.hd;
-    if (frame.asset_count != 1 || frame.presentation_count != 1)
-        return "expected one DTS-HD presentation and one asset in ExSS 0";
-    const auto& asset = frame.assets[0];
-    if (asset.index != 0 || (frame.static_fields && frame.presentations[0].asset_masks[0] != 1))
-        return "expected active DTS-HD asset 0";
+    const auto& asset = unit.asset();
+    if (!unit.asset_slot) {
+        if (frame.asset_count != 1 || frame.presentation_count != 1)
+            return "expected one DTS-HD presentation and one asset in ExSS 0";
+        if (asset.index != 0 || (frame.static_fields && frame.presentations[0].asset_masks[0] != 1))
+            return "expected active DTS-HD asset 0";
+    }
     if (const auto error = hd.configure(frame, asset); !error.empty()) return error;
     if (((asset.component_mask & 0x010) && !unit.core.in_exss) || asset.coding_mode == 3)
         return "unsupported DTS-HD embedded Core or auxiliary asset";

@@ -258,13 +258,13 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
         row["byte_coordinates"] = media.matroska() ? "elementary" : "file";
         row["time_base"] = json::array{num, den};
         row["export_extent"] = "container_packet_intersections";
-        if (options.express_presentation) row["container_sample_rate"] = media.container_sample_rate();
+        if (options.exss_presentation) row["container_sample_rate"] = media.container_sample_rate();
     }
     if (options.xll_start.units) {
         row["xll_preroll_aus"] = options.xll_start.units;
         row["xll_preroll_samples"] = options.xll_start.samples;
     }
-    if (options.express_presentation) row["presentation"] = *options.express_presentation;
+    if (options.exss_presentation) row["presentation"] = *options.exss_presentation;
     if (options.uhd_presentation) row["dts_uhd_presentation"] = *options.uhd_presentation;
     if (options.playback_enabled()) {
         const auto &p = options.playback;
@@ -444,6 +444,10 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
         if (dts.written_size >= offsetof(ooa_dts_info, uhd_static_metadata) + sizeof(dts.uhd_static_metadata))
             row["uhd_static_metadata"] = uhd_rows(dts.uhd_static_metadata, uhd_static_metadata);
     } else {
+        if (dts.written_size >= offsetof(ooa_dts_info, exss) + sizeof(dts.exss) && dts.exss.present) {
+            row["exss_presentation"] = dts.exss.presentation;
+            row["exss_asset"] = dts.exss.asset;
+        }
         row["standard_heights"] = bool(dts.standard_heights);
         row["compatibility_fallback"] = bool(dts.compatibility_fallback);
         if (dts.written_size >= offsetof(ooa_dts_info, core_padding_samples) + sizeof(dts.core_padding_samples) &&
@@ -533,9 +537,14 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
         config.source_byte_offset = options.xll_start.bytes;
         if (config.presentation == OOA_DTS_HD_OBJECTS_V1 && dts_hd_expanded_sources(api))
             config.required_flags = OOA_DTS_HD_EXPANDED_SOURCES;
-        if (options.express_presentation) {
-            config.required_flags = OOA_DTS_SELECT_EXPRESS_PRESENTATION;
-            config.express_presentation = *options.express_presentation;
+        if (options.exss_presentation) {
+            if (options.hd->kind == DtsHdKind::express) {
+                config.required_flags = OOA_DTS_SELECT_EXPRESS_PRESENTATION;
+                config.express_presentation = *options.exss_presentation;
+            } else {
+                config.required_flags = OOA_DTS_SELECT_EXSS_PRESENTATION;
+                config.exss_presentation = *options.exss_presentation;
+            }
         }
     } else {
         config = ooa::dts_uhd_config(options.object_ids, options.source_index, options.scale,
@@ -659,7 +668,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             // Each presentation can render a different sample count over the same interval.
             const auto frames = hd->current_frames();
             if (uint64_t{info.sample_count} * hd->sample_rate() != uint64_t{frames} * info.sample_rate ||
-                ((consume || !options.express_presentation) && info.sample_rate != hd->sample_rate()))
+                ((consume || !options.exss_presentation) && info.sample_rate != hd->sample_rate()))
                 throw std::runtime_error("decoded DTS-HD frame disagrees with track clock");
             info.source_byte_offset = hd->source_offset();
         }

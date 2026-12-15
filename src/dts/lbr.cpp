@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "lbr.hpp"
-#include "hd_layout.hpp"
 #include "lbr_clock.hpp"
 #include "lbr_frame.hpp"
 #include "lbr_lfe.hpp"
@@ -42,7 +41,6 @@ Config initialization(const lbr::Initialization& init) {
 
 struct LbrDecoder::State {
     HdLayout layout;
-    unsigned asset_index{};
     Config config;
     lbr::Tones tones;
     lbr::Residual residual;
@@ -121,47 +119,45 @@ struct LbrDecoder::State {
     }
 };
 
-LbrDecoder::LbrDecoder(std::optional<unsigned> presentation, lbr::Mix mix) : presentation_(presentation), mix_(mix) {}
+LbrDecoder::LbrDecoder(std::optional<unsigned> presentation, lbr::Mix mix) : selection_{presentation}, mix_(mix) {}
 LbrDecoder::~LbrDecoder() = default;
 LbrDecoder::LbrDecoder(const LbrDecoder& other)
-    : presentation_(other.presentation_), mix_(other.mix_),
+    : selection_(other.selection_), mix_(other.mix_),
       state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr),
       failed_(other.failed_) {}
 
 void LbrDecoder::reset() noexcept {
     state_.reset();
+    selection_.asset_id.reset();
     failed_ = false;
 }
 
 DtsPcmResult LbrDecoder::decode(Bytes bytes) {
     if (failed_) return {.error = "DTS Express decoder requires reset", .failure = Failure::backend};
     failed_ = true;
-    const auto unit = inspect_dts_access_unit(bytes, true);
+    auto unit = inspect_programmes(bytes, true);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
-    if (unit.has_core() || !unit.has_hd())
+    if (const auto error = selection_.apply(unit, bytes); !error.empty())
+        return {.error = error, .failure = error.starts_with("unsupported_") ? Failure::unsupported : Failure::corrupt};
+    const auto& selected = unit.asset();
+    if (unit.has_core() || selected.component_mask != static_cast<unsigned>(DtsHdComponentKind::lbr) ||
+        (!unit.asset_slot && (selected.index || (unit.hd.static_fields && unit.hd.presentations[0].asset_masks[0] != 1))))
         return {.error = "expected one standalone LBR component", .failure = Failure::unsupported};
 
-    const auto& hd = unit.hd;
-    const DtsHdAsset* selected{};
-    if (const auto error = select_lbr_asset(hd, presentation_, selected); !error.empty())
-        return {.error = error, .failure = Failure::unsupported};
     if (!state_) state_ = std::make_unique<State>();
-    if (state_->layout.clock && state_->asset_index != selected->index)
-        return {.error = "DTS Express presentation changed asset", .failure = Failure::unsupported};
-    if (const auto error = state_->layout.configure(hd, *selected); !error.empty())
+    if (const auto error = state_->layout.configure(unit.hd, selected); !error.empty())
         return {.error = error, .failure = Failure::unsupported};
-    state_->asset_index = selected->index;
-    const auto& component = selected->components[0];
+    const auto& component = selected.components[0];
     try {
-        auto result = state_->render(unit, bytes.subspan(component.byte_offset, component.byte_count),
+        auto result = state_->render(unit, bytes.subspan(unit.exss_offset + component.byte_offset, component.byte_count),
                                      component.header_bytes, mix_);
         failed_ = false;
         return result;
     } catch (std::string_view error) {
         return {.error = error, .failure = error.starts_with("unsupported_") ? Failure::unsupported : Failure::corrupt,
-                .error_offset = component.byte_offset};
+                .error_offset = unit.exss_offset + component.byte_offset};
     }
 }
 

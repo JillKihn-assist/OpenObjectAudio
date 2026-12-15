@@ -26,6 +26,9 @@ inline DtsPcmResult packet_failure(std::string_view error) {
 // the reference filter bank or decoding any height or object extension.
 class XllBedDecoder {
 public:
+    XllBedDecoder() = default;
+    explicit XllBedDecoder(std::optional<unsigned> presentation) : selection_{presentation} {}
+    const ExssSelection& selection() const noexcept { return selection_; }
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit);
     [[nodiscard]] std::string_view preroll(std::span<const std::uint8_t> access_unit);
     [[nodiscard]] DtsPcmResult standalone(std::span<const std::uint8_t> access_unit, bool preroll);
@@ -37,9 +40,10 @@ public:
     bool muted() const noexcept { return waiting_; }
     bool fade_in() const noexcept { return fade_in_; }
     bool missing_xll() const noexcept { return waiting_ && !delivered_; }
-    void reset() noexcept { *this = {}; }
+    void reset() noexcept { *this = XllBedDecoder(selection_.presentation); }
 
 private:
+    ExssSelection selection_;
     DtsPcmResult consume(std::span<const std::uint8_t> access_unit, bool preroll, bool standalone_only);
     HdLayout layout_;
     bool waiting_{}, fade_pending_{}, fade_in_{}, delivered_{};

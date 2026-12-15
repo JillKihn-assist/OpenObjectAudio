@@ -498,6 +498,15 @@ if(OOA_CLI_BOOST_PREFIX)
     install(TARGETS ooa_cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 
+if(BUILD_TESTING AND ooa_dts_hra_enabled)
+    set(ooa_exss_args $<TARGET_FILE:ooa_streams> $<TARGET_FILE:ooa_dts_host_fixture>)
+    if(TARGET ooa_cli AND TARGET ooa_renderer)
+        list(APPEND ooa_exss_args --cli $<TARGET_FILE:ooa_cli>)
+    endif()
+    add_test(NAME ooa.dts_exss_presentations COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/dts_exss_presentations.py" ${ooa_exss_args})
+endif()
+
 if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
             ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests

@@ -7,7 +7,13 @@
 
 namespace ooa::dts {
 
-// The ExSS directory has already verified the component sync and extent.
+// A shared directory bounds offsets for every asset. For a
+// multi-asset AU validate the chosen payload after resolving the mask.
+DtsHdResult parse_exss_directory(std::span<const std::uint8_t> bytes) noexcept;
+DtsAccessUnitResult inspect_programmes(std::span<const std::uint8_t> bytes, bool at_end) noexcept;
+std::string_view inspect_components(DtsHdAsset& asset, std::span<const std::uint8_t> exss) noexcept;
+
+// The ExSS directory and component inspection already verified sync and extent.
 std::string_view read_embedded_core(std::span<const std::uint8_t> component, DtsFrame& frame) noexcept;
 
 // TS 102 114 F.4.2.3. Convert a parsed ExSS interval to the asset's
@@ -32,15 +38,18 @@ struct HdLayout {
 
 std::string_view configure_hd(const DtsAccessUnitResult& unit, HdLayout& hd) noexcept;
 
-// Resolve the ExSS 0 presentation to a borrowed, independent LBR asset.
-// The decoder and container clock must follow the same logical ID.
-std::string_view select_lbr_asset(const DtsHdFrame& hd, std::optional<unsigned> presentation,
-                                  const DtsHdAsset*& selected) noexcept;
+// Follow one independent asset by logical ID across descriptor reordering.
+// A clone retains the binding, a reset retains only the requested programme.
+struct ExssSelection {
+    std::optional<unsigned> presentation{}, asset_id{};
+
+    std::string_view apply(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au) noexcept;
+};
 
 // Table 7-15. The low four bits belong to the separate Core substream.
 // An independent XLL asset can also be selected without that substream.
 inline bool matches_components(const DtsAccessUnitResult& unit, unsigned components) noexcept {
-    const unsigned mask = unit.hd.assets[0].component_mask;
+    const unsigned mask = unit.asset().component_mask;
     if (unit.core.in_exss) {
         // Table E-2 constructions 20 and 21 each have one extension.
         using enum DtsHdComponentKind;
@@ -48,7 +57,7 @@ inline bool matches_components(const DtsAccessUnitResult& unit, unsigned compone
                mask == (components | static_cast<unsigned>(core));
     }
     if (components == static_cast<unsigned>(DtsHdComponentKind::xll) && mask == components)
-        return !unit.hd.assets[0].xll.has_core_residual;
+        return !unit.asset().xll.has_core_residual;
     unsigned base = 0x001;
     if (unit.core.extension_present) {
         switch (unit.core.extension_id) {

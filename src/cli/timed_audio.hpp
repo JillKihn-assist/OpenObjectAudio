@@ -18,6 +18,13 @@ struct AudioSlice {
     bool keep;
 };
 
+// TS 102 114 E.2. The first coded asset describes the sample entry
+// even when the selected programme has a different output clock.
+struct DtsSampleEntry {
+    unsigned rate, construction, groups;
+    bool multiple;
+};
+
 // Complete coded AUs in Matroska or MP4. Demux the original media timeline
 // (PacketCodec::ignore_editlist) so cuts are applied after decoding.
 class TimedAudioInput {
@@ -25,9 +32,7 @@ class TimedAudioInput {
     static bool recognizes(std::istream& input);
     struct AuClock {
         unsigned rate, frames;
-        unsigned first_asset_rate{}; // Multi-asset tracks only.
-        std::optional<unsigned> dts_groups{}; // Zero when the initial DTS group mask is unknown.
-        unsigned core_construction{}, core_output_rate{}; // TS 102 114 E.2, before any compatibility selection.
+        std::optional<DtsSampleEntry> dts{};
     };
     using ResolveClock = std::function<AuClock(std::span<const std::uint8_t>, int container_rate)>;
     TimedAudioInput(const std::filesystem::path& path, std::optional<unsigned> stream_index,

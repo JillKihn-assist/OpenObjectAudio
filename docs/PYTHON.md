@@ -80,7 +80,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 with library.dts_reader(
     input_mode="byte_stream", presentation="auto", object_ids=None,
     epoch=0, start_sample=0, source_byte_offset=0,
-    ace_prediction=None, ace_source_order=None, express_presentation=None,
+    ace_prediction=None, ace_source_order=None, express_presentation=None, exss_presentation=None,
     uhd_source_index="auto", uhd_scale="strict", uhd_presentation=None,
     uhd_new_points="strict", uhd_bed_order="strict",
 ) as reader:
@@ -151,8 +151,9 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `uhd_default_channel_mask` | ABI 1.31 起，默认 AP 仅有声道床活动时的表 B-5 扬声器掩码。其他 `uhd_xll` 帧为 0。旧库和其他 profile 返回 `None` |
 | `uhd_objects` | ABI 1.36 起，当前已解析的[对象属性与交互范围](#dts-uhd-对象属性与交互范围)。旧库和其他 profile 返回 `()` |
 | `uhd_static_metadata` | ABI 1.37 起，`uhd_xll` 和 `uhd_ace` 按 AP 原始编号给出[呈现响度与动态范围参数](#dts-uhd-呈现响度与动态范围参数)。当前无记录、旧库和其他 profile 返回 `()` |
-| `core_padding_samples` | ABI 1.41 起，返回原生 Core [终止帧](formats/dts.md#双单声道和终止帧)的对齐样本数，已计入 `sample_count`。普通帧与旧库返回 0 |
 | `uhd_pbr` | ABI 1.39 起，使用[峰值码率缓冲](#dts-uhd-xll-峰值码率缓冲)的 XLL 帧返回 `DtsUhdPbr`。普通帧和旧库返回 `None` |
+| `core_padding_samples` | ABI 1.41 起，返回原生 Core [终止帧](formats/dts.md#双单声道和终止帧)的对齐样本数，已计入 `sample_count`。普通帧与旧库返回 0 |
+| `exss_presentation`、`exss_asset` | ABI 1.42 起，显式选择的 ExSS 0 节目索引及对应的逻辑资产 ID。默认选择或旧库返回 `None` |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。非 UHD 的声道呈现和 ABI 1.11 之前的库在这两个字段上均给出 `None`。UHD 类型 0 的声道床保留对象 ID。
 
@@ -194,6 +195,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求每个 AU 带有受支持的 C
 | `library.can_decode_dts_native_ace()` | `dts_native_ace` | ABI 1.23。`OOA_DTS_NATIVE_ACE`，同时核对 `dts_ace_frame_info` 入口 |
 | `library.can_clone_dts_native_ace()` | `dts_native_ace_clone` | ABI 1.23。`OOA_DTS_NATIVE_ACE` 与 `OOA_SCENE_CLONEABLE` 按位或 |
 | `library.can_select_dts_express_presentation()` | `dts_express_presentation_selection` | ABI 1.24。单独查询 `OOA_DTS_SELECT_EXPRESS_PRESENTATION`，用于选择 ExSS 0 中的独立节目 |
+| `library.can_select_dts_exss_presentation()` | `dts_exss_presentation_selection` | ABI 1.42 且至少一个原生 ExSS 解码器可用。所选解码器的能力须另行查询 |
 | `library.can_decode_dts_native_xll()` | `dts_native_xll` | ABI 1.25。单独查询 `OOA_DTS_NATIVE_XLL`，对应独立 XLL 声道解码 |
 | `library.can_clone_dts_native_xll()` | `dts_native_xll_clone` | ABI 1.25。`OOA_DTS_NATIVE_XLL` 与 `OOA_SCENE_CLONEABLE` 按位或，同时检查 `dts_clone` 入口 |
 
@@ -208,9 +210,26 @@ if library.can_decode_dts_native_core():
             print(scene.start_sample, [s.name for s in scene.elements[0].speakers])
 ```
 
+### ExSS 0 节目选择
+
+ABI 1.42 起，`presentation` 指定原生解码方式，`exss_presentation` 指定码流节目表中从零开始的索引（0 至 7）。两项分别决定输出形式和音频来源。下面从第二个节目读取 Core 声道，并显示每帧实际使用的资产 ID。
+
+```python
+if library.can_select_dts_exss_presentation() and library.can_decode_dts_native_core():
+    with library.dts_reader(presentation="native_core_v1", exss_presentation=1) as reader:
+        for frame in reader.decode(ooa.read_chunks("programmes.dts")):
+            with frame:
+                meta, scene = frame.dts_info(), frame.copy()
+            print(meta.exss_presentation, meta.exss_asset, scene.start_sample, scene.sample_count)
+```
+
+可选用原生 Core、ES、96/24、HRA、带 Core 的 XLL、固定高度、HD 对象、独立 XLL 或 Express 呈现。每个选定的节目须指向一个独立资产。解码器按逻辑 ID 跟踪资产，允许它在相邻 AU 中改变存放顺序。预卷时提交整个复用 AU。`clone()` 和 `reset()` 保留节目索引，切换节目时另建读取器。DTS-UHD 使用[独立的节目选择参数](#dts-uhd-音频呈现选择)。
+
+同时传入 `exss_presentation` 和 `express_presentation`、索引越界或呈现不匹配会抛出 `ValueError`。布尔值和非整数会触发 `TypeError`。解码器可用但库缺少通用选择能力时，显式选择会抛出 `ooa.CapabilityError`，其 `feature` 为 `"dts_exss_presentation_selection"`。Express 也可沿用 [ABI 1.24 的入口](#dts-express-节目选择)，在 ABI 1.42 起同样返回节目和资产编号。
+
 ### 独立 XLL 声道床
 
-`presentation="native_xll_v1"` 接收无 Core 的独立 ExSS 0，每个 AU 只有一个节目和一个 XLL 资产。按 `scene.elements[0].speakers` 和 `signal_ids` 的对应关系读取[各扬声器的信号](formats/dts.md#声道组与位置)。所有声道须独立于 Core 编码，并直接映射到扬声器。启用 `OOA_BUILD_STREAMS` 即可使用，无需 FFmpeg DCA 或 Core 解码表。输入含 Core 的 AU 或依赖 Core 残差的资产时，读取会抛出 `ooa.Error`（`unsupported`）。
+`presentation="native_xll_v1"` 默认读取单节目、单资产 ExSS 0。含多个节目时用 [`exss_presentation`](#exss-0-节目选择) 选定一个独立 XLL 资产。按 `scene.elements[0].speakers` 和 `signal_ids` 的对应关系读取[各扬声器的信号](formats/dts.md#声道组与位置)。所有声道须独立于 Core 编码，并直接映射到扬声器。启用 `OOA_BUILD_STREAMS` 即可使用，无需 FFmpeg DCA 或 Core 解码表。选定资产带有 Core 或依赖 Core 残差时，读取会抛出 `ooa.Error`（`unsupported`）。
 
 ```python
 if library.can_decode_dts_native_xll():
@@ -227,7 +246,7 @@ if library.can_decode_dts_native_xll():
 
 ### DTS Express 节目选择
 
-默认的 `express_presentation=None` 要求码流只有一个节目和一个 LBR 资产。选择多节目码流中的第一项时，显式传入 `express_presentation=0`。索引取自 ExSS 0 节目表，范围为 0 至 7。以下示例读取第二个节目。
+默认读取单节目、单 LBR 资产的码流。选择多节目码流中的第一项时，显式传入 `express_presentation=0`。索引取自 ExSS 0 节目表，范围为 0 至 7。以下示例读取第二个节目。
 
 ```python
 if library.can_select_dts_express_presentation():

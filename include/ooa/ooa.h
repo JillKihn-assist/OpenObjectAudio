@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 41u
+#define OOA_ABI_MINOR 42u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -813,7 +813,7 @@ enum {
     OOA_DTS_NATIVE_CORE = 64u,
     /* ABI 1.18. Query OOA_CAP_DTS_DECODE with this flag alone for
        native Core ADPCM, high-frequency VQ and the 64x XLL LFE reference.
-       Native Core readers continue to use zero config flags. */
+       This flag applies only to ooa_capability_query. */
     OOA_DTS_NATIVE_VQ = 128u,
     /* ABI 1.19. Query OOA_CAP_DTS_DECODE with this flag alone for
        OOA_DTS_NATIVE_96_24_V1. X96 requires the native Core VQ tables. */
@@ -1493,8 +1493,10 @@ enum {
        ABI 1.15 adds D0 front components and D4 points only when the
        reader sets OOA_DTS_HD_EXPANDED_SOURCES. */
     OOA_DTS_HD_OBJECTS_V1 = 4,
-    /* ABI 1.17. Each AU must carry a supported Core. Keep required_flags
-       and object_count zero. The HD object presentation includes expanded
+    /* ABI 1.17. Each AU must carry a supported Core. Native Core modes
+       take zero flags by default or OOA_DTS_SELECT_EXSS_PRESENTATION
+       from ABI 1.42. Keep object_count zero.
+       The HD object presentation includes expanded
        sources and uses the same point IDs as HD_OBJECTS_V1. During XLL
        buffering or stream switches the native XLL bed and object readers
        can return the current same-rate Core or ES bed. Check each frame's
@@ -1505,16 +1507,13 @@ enum {
     OOA_DTS_NATIVE_HD_OBJECTS_V1 = 7, /* XLL bed and separate HD objects. */
     OOA_DTS_NATIVE_FIXED_HEIGHTS_V1 = 8, /* Fixed 7.1.4 only, no compatibility fallback. */
     /* ABI 1.19. Requires an X96 extension. Delivers 88.2 or 96 kHz channels
-       normalized from signed Q23 and reports OOA_DTS_96_24. Keep
-       required_flags and object_count zero. */
+       normalized from signed Q23 and reports OOA_DTS_96_24. */
     OOA_DTS_NATIVE_96_24_V1 = 9,
-    /* ABI 1.19. Requires XCh and reports OOA_DTS_ES. Keep
-       required_flags and object_count zero. */
+    /* ABI 1.19. Requires XCh and reports OOA_DTS_ES. */
     OOA_DTS_NATIVE_ES_V1 = 10,
     /* ABI 1.20. 44.1 or 48 kHz Core with embedded XXCH or supported ExSS
        extensions. Returns a named bed at the Core rate or twice that
-       rate with X96 (OOA_DTS_HD_HRA).
-       Keep required_flags and object_count zero. */
+       rate with X96 (OOA_DTS_HD_HRA). */
     OOA_DTS_NATIVE_HRA_V1 = 11,
     /* ABI 1.21. Standalone ExSS 0 with a single LBR asset by default.
        Begin with decoder initialization. Reports OOA_DTS_EXPRESS and
@@ -1525,7 +1524,7 @@ enum {
        Channel PCM is available even with incomplete speaker binding. */
     OOA_DTS_NATIVE_ACE_V1 = 13,
     /* ABI 1.25. Standalone ExSS 0 with an independent XLL bed, no Core.
-       Keep required_flags and object_count zero. Reports OOA_DTS_HD_MA.
+       Optional exss_presentation from ABI 1.42. Reports OOA_DTS_HD_MA.
        See hd_au_flags for scheduled mute and stream-switch fade-in. */
     OOA_DTS_NATIVE_XLL_V1 = 14,
     /* ABI 1.40 with OOA_DTS_NATIVE_EXPRESS. Decode the selected LBR
@@ -1534,8 +1533,8 @@ enum {
        Programme selection, preroll and cloning follow the original bed. */
     OOA_DTS_NATIVE_EXPRESS_STEREO_V1 = 15,
     /* ABI 1.41 with OOA_DTS_NATIVE_CORE. Select A or B from AMODE 1.
-       Output centre and optional separate LFE. Keep required_flags and
-       object_count zero. Other AMODE values return OOA_UNSUPPORTED. */
+       Output centre and optional separate LFE.
+       Other AMODE values return OOA_UNSUPPORTED. */
     OOA_DTS_NATIVE_MONO_A_V1 = 16,
     OOA_DTS_NATIVE_MONO_B_V1 = 17
 };
@@ -1584,6 +1583,10 @@ typedef struct {
    OOA_DTS_UHD_OBJECTS. Check abi_minor >= 36 and OOA_CAP_DTS_UHD_OBJECTS
    for availability. */
 #define OOA_DTS_UHD_ADJUSTMENTS UINT32_C(0x80000000)
+/* ABI 1.42. Scoped to ooa_dts_config.required_flags. For ExSS 0
+   programme selection check abi_minor >= 42 and the requested native
+   decoder capability. In queries this bit retains OOA_POINT_LAYOUT_MIXES. */
+#define OOA_DTS_SELECT_EXSS_PRESENTATION UINT32_C(0x40000000)
 /* One adjustment per distinct object ID (0..223). All values are finite.
    gain_db in [-200,12], with -200 denoting mute. Deltas in [-180,180]
    degrees, positive left and up. At each active occurrence, a request
@@ -1627,7 +1630,17 @@ typedef struct {
        ooa_dts_uhd_adjustment entries. dts_create copies the values.
        Reset and clone preserve them. Otherwise leave the array empty. */
     ooa_array uhd_adjustments;
+    /* ABI 1.42. With OOA_DTS_SELECT_EXSS_PRESENTATION, select one
+       independent ExSS 0 programme (0..7) with a native Core, Express
+       or standalone XLL reader. Keep object_count zero. The programme
+       survives reset. A clone also retains the bound logical asset ID. */
+    uint32_t exss_presentation;
 } ooa_dts_config;
+/* Explicit programme selection, including the 1.24 Express selector.
+   asset is the logical asset index, independent of descriptor order. */
+typedef struct {
+    uint32_t present, presentation, asset;
+} ooa_dts_exss_selection;
 /* ABI 1.29. Reference monitoring environment (TS 103 491 §7.8.3).
    Values are metres (3..18), degrees (30..180) and Table 7-17 index
    (0 flat, 1 scope, 2 HDTV, 3 full). A zero radius marks an empty entry. */
@@ -1753,6 +1766,9 @@ typedef struct {
        window, per channel at the output rate. Included in sample_count.
        Zero on normal frames and on all other carriers. */
     uint32_t core_padding_samples;
+    uint32_t reserved_after_padding; /* Preserve the complete ABI 1.41 prefix on 64-bit hosts. */
+    /* ABI 1.42. Check written_size for the complete group. */
+    ooa_dts_exss_selection exss;
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.
