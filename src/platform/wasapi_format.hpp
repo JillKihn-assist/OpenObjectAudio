@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "../transport/inspect_bursts.hpp"
+
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <stdexcept>
+
+namespace ooa::wasapi {
+
+// Content parameters describe the requested presentation. A 2- or 8-word
+// carrier alone cannot distinguish the decoded speaker layouts.
+struct Content {
+    std::uint32_t rate{}, mask{}, average_bytes_per_sec{};
+};
+
+// WAVEFORMATEXTENSIBLE_IEC61937, serialized independently of host packing.
+// https://learn.microsoft.com/windows/win32/coreaudio/representing-formats-for-iec-61937-transmissions
+inline std::array<std::uint8_t, 52> describe(const iec::Inspection& stream, Content content) {
+    using enum iec::Format;
+    if (!content.rate || !content.mask || (content.mask & ~0x3ffffu))
+        throw std::invalid_argument("expected a content rate and a WAVE speaker mask");
+    if (!stream.permits_source_rate(content.rate))
+        throw std::invalid_argument("content rate disagrees with the coded stream");
+    const auto channels = static_cast<unsigned>(std::popcount(content.mask));
+    if (stream.source_channels && channels != stream.source_channels)
+        throw std::invalid_argument("speaker count disagrees with the coded stream");
+    std::uint32_t subtype{};
+    switch (stream.format) {
+    case ac3: subtype = 0x92; break;
+    case dts_core: subtype = 0x08; break;
+    case eac3:
+        if (stream.rate_hz == 128000)
+            throw std::invalid_argument("HDMI does not support a 128 kHz E-AC-3 carrier");
+        subtype = 0x0a;
+        break;
+    case dts_hd: subtype = 0x0b; break;
+    case truehd_mat: subtype = 0x0c; break; // Dolby MLP (MAT 1.0).
+    }
+    std::array<std::uint8_t, 52> data{};
+    const auto put = [&](unsigned offset, std::uint32_t value, unsigned width = 4) {
+        for (unsigned i = 0; i < width; ++i) data[offset + i] = static_cast<std::uint8_t>(value >> (8 * i));
+    };
+    const auto stride = 2u * stream.channels;
+    put(0, 0xfffe, 2);
+    put(2, stream.channels, 2);
+    put(4, stream.rate_hz);
+    put(8, stream.rate_hz * stride);
+    put(12, stride, 2);
+    put(14, 16, 2);
+    put(16, 34, 2);
+    put(18, 16, 2);
+    put(20, content.mask);
+    put(24, subtype);
+    put(28, stream.format == ac3 || stream.format == dts_core ? 0 : 0x0cea, 2);
+    put(30, 0x0010, 2);
+    constexpr std::uint8_t tail[]{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71};
+    std::ranges::copy(tail, data.begin() + 32);
+    put(40, content.rate);
+    put(44, channels);
+    put(48, content.average_bytes_per_sec);
+    return data;
+}
+} // namespace ooa::wasapi

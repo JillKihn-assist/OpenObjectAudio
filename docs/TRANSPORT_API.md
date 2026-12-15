@@ -1,6 +1,6 @@
-# IEC 61937 离线封装接口
+# IEC 61937 封装与分帧交付
 
-`ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.0 函数表。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
+`ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.1 函数表。宿主可按完整周期接收载波，也可按回调需要的帧数读取。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
 
 宿主负责解封装、划分 AU 和选择输出路径。封装器在工作线程上运行，允许分配内存。它只生成字节流，不打开音频设备。HDMI 接收端能力、实际直通和硬件时序需单独验证。接口范围限于已有编码流，不提供 PCM 解码、对象渲染或 PCM 转 MAT 2.0。
 
@@ -34,6 +34,8 @@ target_link_libraries(player PRIVATE OOA::transport_host)
 
 同一条流的载波频率保持固定。E-AC-3 每个同步帧包含的音频块数在 AU 内及相邻 AU 之间保持一致。例如，前一个 AU 包含两个三块帧时，下一 AU 仍须由两个三块帧组成。改变频率或分组前先排空并重置句柄。TrueHD 时钟导致数据重叠或需要插入空周期时，封装器会拒绝该 AU。
 
+DTS-HD 的 ExSS 省略静态字段时，封装器用最近一次声明的时长核对当前 Core 帧。尚无声明时按当前 Core 时钟封装，新的显式声明可改变时长。依据 [ETSI TS 102 114 表 7-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf)。
+
 封装器按格式检查帧边界和传输字段。JOC 等扩展随压缩负载传递。成功封装仅说明输入满足相应的封装条件。
 
 `ooa_transport_burst.bytes` 含完整前导、负载和填充，按小端 16 位载波字交错排列。`byte_count = carrier_frames × carrier_channels × 2`，周期秒数为 `(double)carrier_frames / carrier_rate_hz`。载波通道数描述传输字排列，与节目声道布局无关。宿主须保持字节原样，避开音量、重采样和 PCM 混音路径。
@@ -42,20 +44,31 @@ target_link_libraries(player PRIVATE OOA::transport_host)
 
 ## 调用和生命周期
 
-1. 将主版本、最低次版本、函数表容量和地址传入 `ooa_transport_get_api`。主版本须一致，最低次版本须在库支持范围内，容量至少为完整 1.0 表。成功后 `written_size` 是写入字节数。失败时输出表保持原值。
-2. 用 `create` 创建句柄。一个句柄由宿主串行调用。成功的 `push` 消费整个 AU。AC-3、E-AC-3 和 DTS 每次返回一个周期。TrueHD MAT 每次返回零到两个周期，即使为零也应提交下一个 AU。
+1. 将主版本、最低次版本、函数表容量和地址传入 `ooa_transport_get_api`。库写入容量允许的最高完整版本，`abi_minor` 与 `written_size` 描述实际写入的表。原有 1.0 宿主仍收到截至 `destroy` 的 1.0 表。使用队列时传入最低次版本 1 和完整 1.1 表容量。协商失败时输出表保持原值。
+2. 用 `create` 创建句柄。一个工作线程依次调用 `push` 和 `finish`。成功的 `push` 消费整个 AU。AC-3、E-AC-3 和 DTS 每次返回一个周期。TrueHD MAT 每次返回零到两个周期，即使为零也应提交下一个 AU。
 3. 按顺序消费 `bursts[0 .. burst_count)`。宿主持有结果结构，`bytes` 和 `error` 指向库内存，借用至同一句柄下一次 `push`、`finish`、`reset` 或 `destroy`。跨调用保存或异步交付前复制所需内容。
 4. 流结束时调用一次 `finish`。TrueHD MAT 会填充并返回尚未发出的最后一个周期，空的 TrueHD 流会被拒绝。成功后重复调用返回零个周期。此时继续 `push` 需要先 `reset`。
-5. `reset` 保留格式，丢弃待输出数据，重置时钟和输入字节位置。卸载库之前用创建句柄的函数表调用 `destroy`。
+5. `reset` 保留格式和队列容量，丢弃待输出数据，重置时钟、ExSS 历史和输入字节位置。卸载库之前用创建句柄的函数表调用 `destroy`。
+
+## 按帧读取载波
+
+默认只交付完整周期。首次 `push` 前或 `reset` 后，调用 `prepare_output(handle, capacity_periods)` 启用队列。容量按周期计，零关闭队列。单个 TrueHD AU 最多同时结束两个 MAT 周期，每次提交前须有两个空位，排空尾部最多需要一个。其余格式每次提交需要一个空位。一个周期读完后才释放其位置。
+
+工作线程仍收到相同的借用视图。选择队列输出时，数据只从 `read_output` 交给下游，以免重复播放。一个消费线程可与工作线程并行。读取只复制已发布的完整载波帧，可跨多个周期。缓冲分配和回收由工作线程负责。调用 `prepare_output`、`reset` 或 `destroy` 前先停止两端。
+
+`read_output(handle, dst, capacity_bytes, &delivery)` 按字节接收容量。有数据时至少应容纳一帧，多余的零散字节保留原值。成功时 `byte_count` 可能小于容量，尾部由宿主处理。每次只推进实际交付的 `carrier_frames`。本次首帧从建流或重置后的第零帧起算，时间为 `first_carrier_frame / (double)carrier_rate_hz`。该时钟包括前导与间隔，独立于解码后 PCM 的时钟。
 
 `OOA_TRANSPORT_OK` 表示成功。失败时没有可消费的周期。
 
 | 状态 | 宿主处理 |
 | --- | --- |
-| `OOA_TRANSPORT_INVALID_ARGUMENT` | 检查格式、必需指针和输入长度。修正参数后可重试。 |
+| `OOA_TRANSPORT_OUTPUT_FULL` | 本次 `push` 或 `finish` 保持输入和时钟原样。消费端读出足够周期后，工作线程重试同一次调用。 |
+| `OOA_TRANSPORT_NEED_INPUT` | 暂无可读帧，消费端稍后再读。 |
+| `OOA_TRANSPORT_END` | `finish` 成功且队列已读完。 |
+| `OOA_TRANSPORT_INVALID_ARGUMENT` | 检查格式、必需指针、输入长度和缓冲容量。修正参数后可重试。 |
 | `OOA_TRANSPORT_ABI_MISMATCH` | 检查请求版本和表容量。 |
 | `OOA_TRANSPORT_REJECTED` | `error` 是以 NUL 结尾的诊断文本。`error_offset` 从创建或重置后的首字节算起，指向出错帧或边界。恢复前先重置。 |
-| `OOA_TRANSPORT_INVALID_STATE` | 句柄已结束或已失败。重置后从新流边界开始。 |
+| `OOA_TRANSPORT_INVALID_STATE` | 队列未启用、配置时机错误、结束后继续提交或处理已失败。处理失败后停止读取，重置后从新流边界开始。 |
 | `OOA_TRANSPORT_OUT_OF_MEMORY`、`OOA_TRANSPORT_INTERNAL_ERROR` | 创建失败时句柄为空。处理过程中失败时重置或销毁句柄。 |
 
 ## C11 示例
@@ -103,12 +116,15 @@ done:
 构建树和 `stream-tools` 安装组件的 `ooa_streams pack` 通过以上 C 函数表工作。格式参数为 `ac3`、`eac3`、`dts`、`dts-hd` 或 `truehd`，随后是输入路径和新的输出路径。文件配置可以在末尾指定 [`--coded-stream N`](formats/dts.md#读取容器中的原始轨道)。输出为包含前导、载荷和间隔的完整周期，JSON 报告单位数、周期数、载波率、通道数和文件长度。
 
 ```sh
-build/ooa_streams pack eac3 tests/c_api_room.ec3 room.iec
+build/ooa_streams pack eac3 tests/c_api_room.ec3 room.iec --chunk-frames 257
+build/ooa_hdmi --inspect room.iec
 build/ooa_streams pack truehd movie.thd movie.iec
 ```
+
+`--chunk-frames N` 通过队列交付，每次最多读取 1 至 65,535 帧。报告增加 `chunk_frames`、成功读取次数 `output_reads` 和总帧数 `carrier_frames`。分块大小只影响读取次数，载波字节保持一致。
 
 - AC-3 和 DTS Core 的 Pd 为有效位数，奇数长度末字节放在最后一个载波字的高位。E-AC-3 以字节计，保留主子流 bsmod 和原有 JOC 数据。短帧从 convsync 或 blkid 边界开始。非零 bsmod 与奇数 DTS 长度可能和 FFmpeg 9.1 的 spdif 封装不同。
 - DTS Core 需要留出前导与四个零子帧。512 样本对应 2048 字节载波周期，已占满周期的原始 DTS 帧无法再放入前导。DTS-HD Type IV 保留整个 AU，512 与 1024 样本的上限分别为 32732 与 65500 字节。[IEC 61937-5 修订说明](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=5)
 - TrueHD 使用 [FBA 的 input_timing](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=20)，按 16 位模时钟定位 AU，允许跨过中间标记和周期边界。时间重叠或空周期返回错误。`finish` 排出最后一个周期。[IEC 61937-9](https://preview.sist.si/sist-preview/22795/80fd06255a29447e9a2d41989a9cfa47/IEC-61937-9-2017.pdf#page=9)
 
-macOS 的 `ooa_hdmi` 列出 HDMI 与 DisplayPort 输出流的[可用物理格式](https://developer.apple.com/documentation/coreaudio/audiohardwarestream/availablephysicalformats)。运行 [`ooa_hdmi --check room.iec`](formats/hdmi.md) 可先校验载波，再逐流比对当前及可用的物理和虚拟格式。工具只读设备属性。`experimental_candidate` 仅表示字段与[公开观测](https://github.com/mpv-player/mpv/issues/18783)一致。工具保留设备上报的格式、采样率范围与查询错误，`passthrough` 始终为 `untested`。宿主需要在已确认的压缩格式下验证时钟与接收端，禁止将压缩载波送入常规 PCM 输出。
+[`ooa_hdmi`](formats/hdmi.md) 提供跨平台的载波校验与 Windows 描述符生成。显式运行 `--check` 时，macOS 比对 Core Audio 的物理和虚拟格式，Windows 查询 WASAPI 独占格式支持。报告的 `passthrough` 始终为 `untested`。时钟和接收端解码由宿主在已确认的压缩路径上另行验收。

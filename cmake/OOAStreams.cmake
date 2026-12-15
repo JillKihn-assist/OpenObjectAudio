@@ -159,11 +159,16 @@ if(TARGET ooa_dts_decoder)
     target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_DCA)
 endif()
 
+add_executable(ooa_hdmi tools/ooa_hdmi.cpp)
+target_compile_features(ooa_hdmi PRIVATE cxx_std_20)
+target_link_libraries(ooa_hdmi PRIVATE ooa_transport)
+set_target_properties(ooa_hdmi PROPERTIES CXX_EXTENSIONS OFF)
 if(APPLE)
-    add_executable(ooa_hdmi tools/ooa_hdmi.cpp)
-    target_compile_features(ooa_hdmi PRIVATE cxx_std_20)
-    target_link_libraries(ooa_hdmi PRIVATE ooa_transport "-framework CoreAudio")
-    set_target_properties(ooa_hdmi PROPERTIES CXX_EXTENSIONS OFF)
+    target_sources(ooa_hdmi PRIVATE src/platform/coreaudio_probe.cpp)
+    target_link_libraries(ooa_hdmi PRIVATE "-framework CoreAudio")
+elseif(WIN32)
+    target_sources(ooa_hdmi PRIVATE src/platform/wasapi_probe.cpp)
+    target_link_libraries(ooa_hdmi PRIVATE ole32)
 endif()
 
 # The C boundary has its own soname, exports and opt-in installation component.
@@ -174,7 +179,7 @@ target_include_directories(ooa_transport_host PUBLIC
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 set_target_properties(ooa_transport_host PROPERTIES CXX_EXTENSIONS OFF
-    EXPORT_NAME transport_host SOVERSION 1 VERSION 1.0.0)
+    EXPORT_NAME transport_host SOVERSION 1 VERSION 1.1.0)
 if(APPLE)
     target_link_options(ooa_transport_host PRIVATE "LINKER:-exported_symbol,_ooa_transport_get_api")
 elseif(UNIX)
@@ -196,10 +201,7 @@ install(FILES docs/formats/hdmi.md docs/formats/dts.md
 # Optional local tools carry the transport runtime. Installing the C SDK
 # alone remains independent of the file and decoding backends.
 ooa_tool_rpath(ooa_streams)
-set(ooa_stream_tools ooa_streams ooa_transport_host)
-if(TARGET ooa_hdmi)
-    list(APPEND ooa_stream_tools ooa_hdmi)
-endif()
+set(ooa_stream_tools ooa_streams ooa_transport_host ooa_hdmi)
 install(TARGETS ${ooa_stream_tools} COMPONENT stream-tools EXCLUDE_FROM_ALL)
 set(ooa_stream_docs "${CMAKE_INSTALL_DATADIR}/OOAStreams")
 install(FILES LICENSE docs/TRANSPORT_API.md DESTINATION "${ooa_stream_docs}"
@@ -324,6 +326,16 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME ooa.transport_host COMMAND ooa_transport_host_tests
         "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3" "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
+    # Link the worker directly so the allocation counter sees both sides
+    # of the API even with a two-level dynamic linker.
+    add_executable(ooa_transport_delivery_tests tests/transport_delivery_tests.cpp src/transport/host.cpp)
+    target_compile_definitions(ooa_transport_delivery_tests PRIVATE OOA_TRANSPORT_BUILD_SHARED)
+    target_link_libraries(ooa_transport_delivery_tests PRIVATE ooa_transport Threads::Threads)
+    set_target_properties(ooa_transport_delivery_tests PROPERTIES CXX_EXTENSIONS OFF)
+    add_test(NAME ooa.transport_delivery COMMAND ooa_transport_delivery_tests)
+    add_test(NAME ooa.transport_cli COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/transport_cli.py" $<TARGET_FILE:ooa_streams>
+        $<TARGET_FILE:ooa_hdmi> $<TARGET_FILE:ooa_dts_host_fixture>)
     add_test(NAME ooa.streams_cli COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/streams_cli.py" $<TARGET_FILE:ooa_streams>
         $<TARGET_FILE:ooa_dts_host_fixture> StreamFiles)

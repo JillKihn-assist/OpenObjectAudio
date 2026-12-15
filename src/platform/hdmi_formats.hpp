@@ -112,4 +112,8 @@ inline Evidence route(const iec::Inspection& stream, std::span<const StreamForma
     return Evidence::no_match;
 }
 
+#ifdef __APPLE__
+int report_devices(const iec::Inspection* input);
+#endif
+
 } // namespace ooa::hdmi

@@ -84,7 +84,7 @@ flowchart TD
 | [DTS-UHD ACE](formats/dts-uhd.md) | 完整声道混合的 FTOC、声道掩码、流集与独立波形恢复 | 共享 MP4 索引、位读取器、TS 103 491 数值表、双精度 KISS FFT | 按流保存预测、合成与前瞻状态。宿主与码流工具共用声道绑定规则。宿主将前瞻中的 AU 位置与逐帧统计随对应 PCM 一起交付 |
 | DTS-UHD 对象解码 | 单呈现目录与元数据、对象与组选择、独立 XLL 源、波形到点对象的绑定 | 位读取器、XLL 预测与残差、场景 | 逻辑音频块、对象状态、采样时钟 |
 | DTS 声道解码 | 解码兼容床，按声道身份和样本时钟还原固定 7.1.4 或 5.1、7.1.4 床与对象 | DTS 分帧与高度、几何、原生 Core、原生 Express 或共用 FFmpeg 前缀中的 DCA 解码器 | 解码历史、呈现选择、PCM |
-| IEC 61937 封装 | 完整 AU 到载波周期 | 帧解析器、TrueHD 时钟 | 载波格式和待排空 MAT 周期 |
+| IEC 61937 封装 | 完整 AU 到载波周期 | 帧解析器、TrueHD 时钟 | 载波格式、ExSS 时长、待排空 MAT 周期和可选交付队列 |
 | `codecs/joc` | QMF、重构参数和对象信号合成 | `core`、基础 PCM 与定界后的 JOC 数据 | 滤波、插值和重构历史 |
 | `adapters/joc_scene` | OAMD 到场景的身份绑定、时序、presentation 与语义记录 | `scene`、原生元数据 | 活跃对象、更新状态、绑定证据 |
 | `adm`、可选 BW64 I/O | 源文档、节目选择、pack 分配、轨道身份与精确时间；按块交付 PCM | `scene`、libadm、libbw64、Expat | 可定位输入、共享定义与谱系、不可变时间线、逻辑读取位置 |
@@ -109,7 +109,7 @@ DTS-HD 和 TrueHD 共享 [Matroska 与 MP4 时间轴](../src/cli/timed_audio.cpp
 
 DTS-UHD 的[宿主索引](../include/ooa/dts_seek.hpp)在完整访问单元边界同时保存解码与场景渲染状态。读取器负责逻辑块和对象预测，渲染器负责各对象的扬声器增益与双耳滤波历史。不可变布局在副本间共享，恢复后按需创建独立计算器。静态双耳检查点只保存有数据的完整声道块、当前未满块和待交付输出，按原环形缓冲位置恢复。文件读取与编辑时间轴由宿主管理。
 
-`ooa_transport_host` 通过独立的[传输 ABI](TRANSPORT_API.md)交付压缩载波，输入为已划分的访问单元。它与 `libooa` 各自持有句柄，调用方选择解码或原码封装。macOS 的 `ooa_hdmi` 进程只读设备属性，设备框架留在该可执行目标。
+`ooa_transport_host` 通过独立的[传输 ABI](TRANSPORT_API.md)交付压缩载波，输入为已划分的访问单元。它与 `libooa` 各自持有句柄，调用方选择解码或原码封装。启用队列后，工作线程发布整批周期并回收缓冲，单一消费线程按载波帧复制已发布的数据。平台查询只链接到 `ooa_hdmi`，macOS 使用 Core Audio，Windows 使用 WASAPI。离线载波检查与描述符生成可独立运行。
 
 ### 3.1 JOC 的首条处理路径
 

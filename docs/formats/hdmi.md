@@ -1,20 +1,36 @@
-# macOS HDMI 与 DisplayPort 载波检查
+# HDMI 与 DisplayPort 载波检查
 
-`ooa_hdmi` 读取 Core Audio 输出流的格式属性。`--check` 先验证一个完整的 [OOA IEC 61937 文件](../TRANSPORT_API.md)，再将载波与各输出流分别比对。工具只读属性，设备配置、启动和音频输出均由宿主负责。所有报告保留 `"passthrough":"untested"`。
+`ooa_hdmi` 校验单个封装句柄生成的 [IEC 61937 文件](../TRANSPORT_API.md)。`--inspect` 与 `--wasapi-format` 在各平台均可离线运行，跳过设备查询。`--check` 先验文件，再按平台查询输出格式。设备配置、启动和音频输出均由宿主负责。所有报告保留 `"passthrough":"untested"`。
+
+## 离线校验
 
 ```sh
 cmake -S . -B build -DOOA_BUILD_STREAMS=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target ooa_streams ooa_hdmi
-build/ooa_hdmi
 build/ooa_streams pack eac3 tests/c_api_room.ec3 room.iec
-build/ooa_hdmi --check room.iec
+build/ooa_hdmi --inspect room.iec
+build/ooa_hdmi --wasapi-format room.iec 48000 0x37
 ```
 
-## 读取报告
+`--inspect` 输出 `ooa.iec.v1`。工具从前导和长度还原 AU，用原封装器逐字节核对周期、包装头和填充。MAT 访问单元可跨越中间标记和周期边界，检查包括时钟与最终排空。音频有效性需另行解码检查。
+
+`input.access_units` 是压缩访问单元数，`periods` 是载波周期数，`carrier_frames` 是所有周期的载波帧数之和。总时长为 `carrier_frames / carrier_rate_hz` 秒。DTS 的周期可变，`min_carrier_frames` 和 `max_carrier_frames` 给出范围。
+
+`source_rate_hz` 和 `source_channels` 描述压缩节目的采样率与声道数。AC-3、单一独立子流的 E-AC-3 及无扩展的常规 DTS Core 可核对两项。DTS Core 使用 [ETSI TS 102 114 表 5-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的 AMODE 和 LFF。TrueHD、含多个子流的 E-AC-3 及 XCH、XXCH 只核对采样率。需要选择资产、解析扩展或全流数值不一致的字段为 `null`。
+
+## Windows 描述符与端点查询
+
+按[微软的 IEC 61937 格式定义](https://learn.microsoft.com/en-us/windows/win32/coreaudio/representing-formats-for-iec-61937-transmissions)，`--wasapi-format INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC]` 在 `ooa.wasapi.v1` 的 `requested.wave_format_hex` 中给出 52 字节的小端 `WAVEFORMATEXTENSIBLE_IEC61937`。前三个数字参数依次表示节目采样率、[扬声器掩码](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/channel-mask)和可选的每秒平均字节数（默认 0）。示例的 5.0 节目使用 `0x37`，载波为 192 kHz、双通道。掩码的置位数须与已知节目声道数相符，具体扬声器身份由宿主确认。码流中未确认的项目按请求值填写。
+
+格式子类型覆盖 AC-3、DTS Core、E-AC-3、DTS-HD 和 TrueHD（Dolby MLP，MAT 1.0）。对象扩展随载波保留。32 kHz 的 E-AC-3 对应 128 kHz 载波，允许离线封装，生成 HDMI 描述符时拒绝。X96 可请求 Core 时钟或其两倍。DTS-HD 的候选采样率限于 [ETSI TS 102 114 表 7-9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=106)，实际呈现由宿主选择。
+
+Windows 的 `ooa_hdmi --check room.iec 48000 0x37` 使用同一描述符，逐个查询活动播放端点的 [WASAPI 独占格式支持](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported)。`endpoints` 记录端点 ID、名称、外形类别和 HRESULT。`is_format_supported` 为 `true` 或 `false` 时表示驱动给出确定答复。查询失败时该值为 `null`，`error_at` 标出步骤，进程返回 1。驱动接受描述符后，接收端对实际节目的解码能力仍须另验。
+
+## macOS 输出流
 
 无参数时输出 `ooa.hdmi.v1`，列出每条输出流的 `physical_formats`。其中 `experimental_candidate` 只标识与[公开设备记录](https://github.com/mpv-player/mpv/issues/18783)一致的描述符。
 
-`--check` 输出 `ooa.hdmi.v2`。根字段 `input` 给出格式、周期数、总字节数、载波率、通道数和最短、最长周期帧数。每条流的 `available_route` 比较 [硬件侧可选格式](https://developer.apple.com/documentation/coreaudio/audiohardwarestream/availablephysicalformats) `physical_formats` 与 [IOProc 侧可选格式](https://developer.apple.com/documentation/coreaudio/audiohardwarestream/availablevirtualformats) `virtual_formats`。`current_route` 单独比较 `current_physical_format` 与 `current_virtual_format`。每个描述符的 `match` 只针对这一侧。两侧在同一流上以相同的格式 ID 同时匹配，才构成候选。
+`ooa_hdmi --check room.iec` 输出 `ooa.hdmi.v2`。每条流的 `available_route` 比较 [硬件侧可选格式](https://developer.apple.com/documentation/coreaudio/audiohardwarestream/availablephysicalformats) `physical_formats` 与 [IOProc 侧可选格式](https://developer.apple.com/documentation/coreaudio/audiohardwarestream/availablevirtualformats) `virtual_formats`。`current_route` 单独比较 `current_physical_format` 与 `current_virtual_format`。每个描述符的 `match` 只针对这一侧。两侧在同一流上以相同的格式 ID 同时匹配，才构成候选。
 
 | 路线结果 | 含义 |
 | --- | --- |
@@ -26,7 +42,7 @@ build/ooa_hdmi --check room.iec
 
 设备列表为空时，本次查询未发现可检查的输出流。属性查询失败时，`errors` 记录对象、属性和系统错误码，工具保留已读值并返回 1。文件打开或验证失败时，工具向标准错误报告问题并返回 1，跳过设备查询。参数错误返回 2。成功读取返回 0，匹配情况由每条流的结果给出。各属性按顺序读取，切换显示器或改变配置后应重新检查。
 
-## 格式和证据范围
+### Core Audio 格式和证据范围
 
 检查采用双通道交织小端 16 位载波，每帧 4 字节，标志固定为 `0x4c`。对于标准标志，这表示有符号整数、紧密排列和不可混音。固定采样率须与范围两端一致。可选格式中标为 `kAudioStreamAnyRate` 的范围须覆盖输入对应的确切频率。
 
@@ -40,7 +56,5 @@ build/ooa_hdmi --check room.iec
 `input.two_word_packet` 用双通道帧描述同一字节流。以 48 kHz 系列的 TrueHD MAT 为例，OOA 的 8 通道、192 kHz、3,840 帧与双通道、768 kHz、15,360 帧均为 61,440 字节、20 毫秒。换算保留每个字的顺序。44.1 kHz 系列换算为 705.6 kHz，超出上表的观测范围。DTS 的该字段为 `null`。
 
 AC-3 和 E-AC-3 的原始编码 ID `ac-3`、`ec-3` 与 IEC 载波分开处理。实验格式逐项保留原 ID。工具只核对载波，JOC、对象呈现和接收端解码需要单独验证。Apple 对[特定应用的 HDMI 直通说明](https://support.apple.com/zh-sg/guide/mac-help/mchle3a1461c/27/mac/27)适用于其中列出的应用、硬件和编码组合。
-
-检查范围限于同一个 OOA 封装句柄生成的连续周期。工具根据前导和长度还原访问单元，通过原封装器逐字节核对周期、包装头和填充。MAT 访问单元可跨越中间标记和周期边界，检查包括时钟与最终排空。封装器视为透传的数据保持原样，音频内容的有效性需另行解码检查。
 
 宿主须在独立验收中确认格式协商、时钟和实际接收端行为。缺少已验收的压缩路径时，可选择已有解码器输出 PCM 或停止播放。禁止把压缩载波作为 PCM 交给混音、音量或输出链路。

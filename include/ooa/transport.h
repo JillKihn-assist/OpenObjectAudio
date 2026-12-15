@@ -24,11 +24,14 @@ extern "C" {
 #endif
 
 #define OOA_TRANSPORT_ABI_MAJOR 1u
-#define OOA_TRANSPORT_ABI_MINOR 0u
+#define OOA_TRANSPORT_ABI_MINOR 1u
 
 typedef int32_t ooa_transport_status;
 enum {
     OOA_TRANSPORT_OK = 0,
+    OOA_TRANSPORT_OUTPUT_FULL = 1, /* Drain queued frames and retry the same push or finish. */
+    OOA_TRANSPORT_NEED_INPUT = 2,  /* No complete carrier frame is currently available. */
+    OOA_TRANSPORT_END = 3,         /* Successful finish and all queued frames delivered. */
     OOA_TRANSPORT_INVALID_ARGUMENT = -1,
     OOA_TRANSPORT_INVALID_STATE = -2,
     OOA_TRANSPORT_REJECTED = -3,
@@ -66,6 +69,15 @@ typedef struct {
     uint64_t error_offset;
 } ooa_transport_result;
 
+/* ABI 1.1. The clock counts interleaved carrier frames from zero after
+   create/reset, including preambles and padding. Time in seconds is
+   first_carrier_frame / (double)carrier_rate_hz. */
+typedef struct {
+    uint64_t first_carrier_frame;
+    uint32_t carrier_rate_hz, carrier_channels;
+    uint32_t carrier_frames, byte_count;
+} ooa_transport_delivery;
+
 /* Serial worker-thread API. Packing can allocate. No devices are opened.
    push borrows exactly one complete AU for this call. OK consumes it even
    when burst_count is zero. finish flushes in one call and is idempotent
@@ -79,10 +91,28 @@ typedef struct {
     ooa_transport_status(OOA_TRANSPORT_CALL* finish)(ooa_transport*, ooa_transport_result*);
     ooa_transport_status(OOA_TRANSPORT_CALL* reset)(ooa_transport*);
     void(OOA_TRANSPORT_CALL* destroy)(ooa_transport*);
+
+    /* ABI 1.1. Optional bounded output, in whole periods. Configure before
+       the first push or after reset. Zero disables it. MAT needs at least
+       two slots. The producer retains the 1.0 result views; use either the
+       views or the output queue for delivery. OUTPUT_FULL consumes nothing.
+       Stop both threads before prepare_output, reset or destroy. Reset
+       clears the queue and clock, retaining the selected capacity. */
+    ooa_transport_status(OOA_TRANSPORT_CALL* prepare_output)(ooa_transport*, uint16_t capacity_periods);
+
+    /* One consumer may read concurrently with a single push/finish producer.
+       No allocation or blocking. Copies whole carrier frames, up to the
+       capacity or the currently published prefix. On OK, byte_count may be
+       short; the remainder is untouched. On other statuses, out is zeroed
+       and dst is untouched. Never send IEC data to a PCM mixer. */
+    ooa_transport_status(OOA_TRANSPORT_CALL* read_output)(ooa_transport*, uint8_t* dst,
+                                                        uint32_t capacity_bytes, ooa_transport_delivery* out);
 } ooa_transport_api_v1;
 
-/* Request the complete 1.0 table or a larger compatible table. On failure
-   out_table is untouched. Release handles before unloading this library. */
+/* Returns the largest complete table fitting table_size (at least the
+   requested version). abi_minor describes the table actually written.
+   On failure out_table is untouched. Release handles
+   before unloading this library. */
 OOA_TRANSPORT_PUBLIC ooa_transport_status OOA_TRANSPORT_CALL
 ooa_transport_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size, void* out_table);
 

@@ -523,7 +523,8 @@ std::size_t ac3_unit(Input& input, bool enhanced) {
     }
 }
 
-void pack(Input& input, std::FILE* output, std::string_view format, std::ostream& summary) {
+void pack(Input& input, std::FILE* output, std::string_view format, std::ostream& summary,
+          std::uint16_t chunk_frames) {
     std::uint32_t type{};
     if (format == "ac3" || format == "eac3") type = OOA_TRANSPORT_AC3;
     else if (format == "dts") type = OOA_TRANSPORT_DTS_CORE;
@@ -533,22 +534,43 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
 
     ooa_transport_api_v1 api{};
     ooa_transport* handle{};
-    if (ooa_transport_get_api(1, 0, sizeof(api), &api) != OOA_TRANSPORT_OK ||
+    if (ooa_transport_get_api(1, chunk_frames ? 1 : 0, sizeof(api), &api) != OOA_TRANSPORT_OK ||
         api.create(type, &handle) != OOA_TRANSPORT_OK)
         throw std::runtime_error("could not open the transport worker");
     const std::unique_ptr<ooa_transport, decltype(api.destroy)> owner(handle, api.destroy);
-    std::uint64_t units{}, bursts{}, total{};
+    std::uint64_t units{}, bursts{}, total{}, reads{}, delivered{};
     std::uint32_t rate{};
     std::uint16_t channels{};
+    std::vector<std::uint8_t> chunk;
+    if (chunk_frames && api.prepare_output(handle, 3) != OOA_TRANSPORT_OK)
+        throw std::runtime_error("could not prepare the carrier queue");
+    const auto drain = [&] {
+        if (chunk.empty()) chunk.resize(chunk_frames * channels * 2u);
+        ooa_transport_delivery part{};
+        const auto status = api.read_output(handle, chunk.data(), static_cast<std::uint32_t>(chunk.size()), &part);
+        if (status == OOA_TRANSPORT_END) return false;
+        if (status != OOA_TRANSPORT_OK || part.first_carrier_frame != delivered)
+            fail(input.offset, "carrier delivery failed");
+        write_bytes(output, chunk.data(), part.byte_count);
+        delivered += part.carrier_frames;
+        ++reads;
+        return true;
+    };
     ooa_transport_result result{};
-    auto emit = [&](ooa_transport_status status) {
+    auto emit = [&](std::size_t size) {
+        ooa_transport_status status;
+        do {
+            status = size ? api.push(handle, input.view().data(), static_cast<std::uint32_t>(size), &result)
+                          : api.finish(handle, &result);
+            if (status == OOA_TRANSPORT_OUTPUT_FULL) drain();
+        } while (status == OOA_TRANSPORT_OUTPUT_FULL);
         if (status == OOA_TRANSPORT_REJECTED) fail(result.error_offset, result.error);
         if (status != OOA_TRANSPORT_OK) fail(input.offset, "transport worker failed");
         for (unsigned i = 0; i < result.burst_count; ++i) {
             const auto& burst = result.bursts[i];
             rate = burst.carrier_rate_hz;
             channels = burst.carrier_channels;
-            write_bytes(output, burst.bytes, burst.byte_count);
+            if (!chunk_frames) write_bytes(output, burst.bytes, burst.byte_count);
             total += burst.byte_count;
             ++bursts;
         }
@@ -565,14 +587,22 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
         } else {
             size = input.parse(inspect_dts_access_unit).consumed_bytes;
         }
-        emit(api.push(handle, input.view().data(), static_cast<std::uint32_t>(size), &result));
+        emit(size);
         input.advance(size);
         ++units;
     }
-    emit(api.finish(handle, &result));
+    emit(0);
+    if (chunk_frames && bursts) {
+        while (drain()) {}
+        if (delivered * channels * 2 != total) fail(input.offset, "incomplete carrier delivery");
+    }
     summary << R"({"format":")" << format << R"(","access_units":)" << units << R"(,"bursts":)" << bursts
               << R"(,"carrier_rate_hz":)" << rate << R"(,"carrier_channels":)" << channels
-              << R"(,"bytes":)" << total << "}\n";
+              << R"(,"bytes":)" << total;
+    if (chunk_frames)
+        summary << R"(,"chunk_frames":)" << chunk_frames << R"(,"output_reads":)" << reads
+                << R"(,"carrier_frames":)" << delivered;
+    summary << "}\n";
 }
 
 const char* role_name(SpeakerRole role) {
@@ -836,7 +866,7 @@ constexpr const char* usage =
     "ooa_streams inspect dts-ace INPUT\n"
     "DTS ACE is experimental. Multiple pairs keep coded order by default.\n"
 #endif
-    "ooa_streams pack ac3|eac3|dts|dts-hd|truehd INPUT NEW.iec\n"
+    "ooa_streams pack ac3|eac3|dts|dts-hd|truehd INPUT NEW.iec [--chunk-frames N]\n"
     "ooa_streams decode "
 #ifdef OOA_HAVE_DTS_ACE
     "dts-ace|"
@@ -926,11 +956,12 @@ int main(int argc, char** argv) {
 #endif
     const bool decoding = action == "decode" && (dca || native_core || express || ace || format == "dts-xll");
     std::optional<std::uint64_t> preroll;
+    std::optional<std::uint16_t> chunk_frames;
     std::optional<unsigned> presentation;
     const int first_option = inspecting ? 4 : 5;
     const auto is_option = [](std::string_view arg) {
         return arg == "--preroll" || arg == "--coded-stream" || arg == "--presentation" || arg == "--joint-coding" ||
-               arg == "--ace-prediction" || arg == "--ace-source-order";
+               arg == "--ace-prediction" || arg == "--ace-source-order" || arg == "--chunk-frames";
     };
     if (!(inspecting || packing || decoding) || argc < first_option || (argc - first_option) % 2 ||
         std::any_of(argv + 3, argv + first_option, is_option)) {
@@ -944,6 +975,11 @@ int main(int argc, char** argv) {
     const bool coded_track = ace && !packing;
 #endif
     for (int i = first_option; i < argc; i += 2) {
+        if (packing && !chunk_frames && std::string_view(argv[i]) == "--chunk-frames") {
+            if (parse_count(argv[i + 1], chunk_frames) && *chunk_frames) continue;
+            std::cerr << "expected a carrier frame count in 1..65535\n";
+            return 2;
+        }
 #ifdef OOA_HAVE_DTS_HRA
         if (decoding && format == "dts-hra" && joint.empty() && std::string_view(argv[i]) == "--joint-coding") {
             joint = argv[i + 1];
@@ -1004,7 +1040,7 @@ int main(int argc, char** argv) {
             output = std::fopen(argv[4], "wbx");
             if (!output) throw std::runtime_error("expected a new writable output file");
             std::ostringstream summary;
-            if (packing) pack(input, output, format, summary);
+            if (packing) pack(input, output, format, summary, chunk_frames.value_or(0));
 #ifdef OOA_HAVE_DTS_ACE
             else if (ace) decode_ace(input, output, preroll, prediction.value_or(dts::ace::Prediction::uniform11),
                                      ace_source, summary);

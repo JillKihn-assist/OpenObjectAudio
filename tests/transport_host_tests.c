@@ -15,6 +15,67 @@
 
 static ooa_transport_api_v1 api;
 
+static void negotiate(void) {
+    /* The prefix and caller-owned bytes are laid out by a 1.0 host. */
+    struct {
+        struct {
+            uint32_t written_size, abi_major, abi_minor;
+            ooa_transport_status(OOA_TRANSPORT_CALL* create)(uint32_t, ooa_transport**);
+            ooa_transport_status(OOA_TRANSPORT_CALL* push)(ooa_transport*, const uint8_t*, uint32_t,
+                                                          ooa_transport_result*);
+            ooa_transport_status(OOA_TRANSPORT_CALL* finish)(ooa_transport*, ooa_transport_result*);
+            ooa_transport_status(OOA_TRANSPORT_CALL* reset)(ooa_transport*);
+            void(OOA_TRANSPORT_CALL* destroy)(ooa_transport*);
+        } table;
+        uint8_t guard[sizeof(api)];
+    } old;
+    const uint32_t v10 = sizeof(old.table);
+    memset(&old, 0xa5, sizeof(old));
+    CHECK(ooa_transport_get_api(2, 0, v10, &old.table) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 2, sizeof(api), &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 0, v10 - 1, &old.table) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 1, v10, &old.table) == OOA_TRANSPORT_ABI_MISMATCH);
+    for (size_t i = 0; i < sizeof(old); ++i) CHECK(((unsigned char*)&old)[i] == 0xa5);
+    CHECK(ooa_transport_get_api(1, 0, v10, &old.table) == OOA_TRANSPORT_OK);
+    CHECK(old.table.written_size == v10 && old.table.abi_major == 1 && old.table.abi_minor == 0);
+    for (size_t i = 0; i < sizeof(old.guard); ++i) CHECK(old.guard[i] == 0xa5);
+    ooa_transport* handle;
+    CHECK(old.table.create(OOA_TRANSPORT_AC3, &handle) == OOA_TRANSPORT_OK);
+    old.table.destroy(handle);
+
+    CHECK(ooa_transport_get_api(1, 1, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 0, sizeof(api), &api) == OOA_TRANSPORT_OK);
+    CHECK(api.written_size == sizeof(api) && api.prepare_output && api.read_output);
+    CHECK(ooa_transport_get_api(OOA_TRANSPORT_ABI_MAJOR, OOA_TRANSPORT_ABI_MINOR,
+                                sizeof(api), &api) == OOA_TRANSPORT_OK);
+    CHECK(api.written_size == sizeof(api) && api.abi_major == 1 && api.abi_minor == 1);
+}
+
+static void no_output(ooa_transport* handle, uint32_t capacity, ooa_transport_status status) {
+    uint8_t bytes[16];
+    ooa_transport_delivery d;
+    CHECK(capacity <= sizeof(bytes));
+    memset(bytes, 0xa5, sizeof(bytes));
+    memset(&d, 0xa5, sizeof(d));
+    CHECK(api.read_output(handle, bytes, capacity, &d) == status);
+    CHECK(!d.first_carrier_frame && !d.carrier_rate_hz && !d.carrier_channels && !d.carrier_frames && !d.byte_count);
+    for (size_t i = 0; i < sizeof(bytes); ++i) CHECK(bytes[i] == 0xa5);
+}
+
+static void read_frames(ooa_transport* handle, uint32_t capacity, uint64_t start, uint32_t frames,
+                        uint32_t rate, uint32_t channels, const uint8_t* expected) {
+    static uint8_t bytes[2 * 61440 + 1];
+    ooa_transport_delivery d;
+    CHECK(capacity < sizeof(bytes));
+    memset(bytes, 0xa5, capacity + 1);
+    CHECK(api.read_output(handle, bytes, capacity, &d) == OOA_TRANSPORT_OK);
+    CHECK(d.first_carrier_frame == start && d.carrier_frames == frames);
+    CHECK(d.carrier_rate_hz == rate && d.carrier_channels == channels);
+    CHECK(d.byte_count == frames * channels * 2 && d.byte_count <= capacity);
+    CHECK(memcmp(bytes, expected, d.byte_count) == 0);
+    for (uint32_t i = d.byte_count; i <= capacity; ++i) CHECK(bytes[i] == 0xa5);
+}
+
 static unsigned word(const uint8_t* p) {
     return p[0] | ((unsigned)p[1] << 8);
 }
@@ -42,6 +103,8 @@ static void ac3(const char* path, int enhanced) {
     ooa_transport* handle;
     ooa_transport_result result;
     CHECK(api.create(OOA_TRANSPORT_AC3, &handle) == OOA_TRANSPORT_OK);
+    CHECK(api.prepare_output(handle, 2) == OOA_TRANSPORT_OK);
+    no_output(handle, 16, OOA_TRANSPORT_NEED_INPUT);
     CHECK(api.push(handle, au, size, &result) == OOA_TRANSPORT_OK);
     CHECK(result.burst_count == 1 && !result.error);
     const ooa_transport_burst* b = &result.bursts[0];
@@ -50,12 +113,21 @@ static void ac3(const char* path, int enhanced) {
     payload(b, 8, au, size);
     for (unsigned i = 8 + size; i < b->byte_count; ++i) CHECK(b->bytes[i] == 0);
 
+    read_frames(handle, 15, 0, 3, b->carrier_rate_hz, 2, b->bytes);
     CHECK(api.push(handle, au, size - 1, &result) == OOA_TRANSPORT_REJECTED);
     CHECK(!result.burst_count && !result.bursts[0].bytes && result.error && result.error_offset == size);
+    no_output(handle, 16, OOA_TRANSPORT_INVALID_STATE);
     CHECK(api.push(handle, au, size, &result) == OOA_TRANSPORT_INVALID_STATE);
     CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+    no_output(handle, 16, OOA_TRANSPORT_NEED_INPUT);
     CHECK(api.push(handle, au, size, &result) == OOA_TRANSPORT_OK && result.burst_count == 1);
+    read_frames(handle, b->byte_count + 4, 0, b->carrier_frames, b->carrier_rate_hz, 2, b->bytes);
     CHECK(api.finish(handle, &result) == OOA_TRANSPORT_OK && !result.burst_count);
+    no_output(handle, 16, OOA_TRANSPORT_END);
+    CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+    CHECK(api.prepare_output(handle, 0) == OOA_TRANSPORT_OK);
+    CHECK(api.push(handle, au, size, &result) == OOA_TRANSPORT_OK && result.burst_count == 1);
+    no_output(handle, 16, OOA_TRANSPORT_INVALID_STATE);
     api.destroy(handle);
 }
 
@@ -94,19 +166,42 @@ static void dts(void) {
     ooa_transport_result first, second;
     CHECK(api.create(OOA_TRANSPORT_DTS_CORE, &core) == OOA_TRANSPORT_OK);
     CHECK(api.create(OOA_TRANSPORT_DTS_HD, &hd) == OOA_TRANSPORT_OK);
+    CHECK(api.prepare_output(core, 1) == OOA_TRANSPORT_OK);
+    CHECK(api.prepare_output(hd, 1) == OOA_TRANSPORT_OK);
     CHECK(api.push(core, au, 1024, &first) == OOA_TRANSPORT_OK && first.burst_count == 1);
     CHECK(api.push(hd, au, sizeof(au), &second) == OOA_TRANSPORT_OK && second.burst_count == 1);
     carrier(&first.bursts[0], 48000, 2, 512, 11, 8192);
     payload(&first.bursts[0], 8, au, 1024);
     carrier(&second.bursts[0], 192000, 8, 2048, 0x0411, 0x0458);
     payload(&second.bursts[0], 20, au, sizeof(au));
+    no_output(hd, 15, OOA_TRANSPORT_INVALID_ARGUMENT);
+    read_frames(hd, 32768, 0, 2048, 192000, 8, second.bursts[0].bytes);
     CHECK(api.push(hd, au, 1024, &second) == OOA_TRANSPORT_REJECTED);
     CHECK(second.error && second.error_offset == sizeof(au) + 1024 && !second.burst_count);
+
+    /* Even one unread frame occupies the slot. Retry a different period
+       size and check both the carrier clock and the input byte offset. */
+    uint8_t saved[2048];
+    memcpy(saved, first.bursts[0].bytes, sizeof(saved));
+    read_frames(core, 2047, 0, 511, 48000, 2, saved);
+    au[5] = 0x7c; /* 32 blocks */
+    CHECK(api.push(core, au, 1024, &first) == OOA_TRANSPORT_OUTPUT_FULL);
+    CHECK(!first.burst_count && !first.bursts[0].bytes && !first.error);
+    read_frames(core, 8, 511, 1, 48000, 2, saved + 2044);
+    CHECK(api.push(core, au, 1024, &first) == OOA_TRANSPORT_OK && first.burst_count == 1);
+    carrier(&first.bursts[0], 48000, 2, 1024, 12, 8192);
+    payload(&first.bursts[0], 8, au, 1024);
+    read_frames(core, 4096, 512, 1024, 48000, 2, first.bursts[0].bytes);
+    au[5] = 0x3c;
     au[8] = 0xa1; /* 44.1 kHz core */
-    CHECK(api.push(core, au, 1024, &first) == OOA_TRANSPORT_REJECTED && first.error_offset == 1024);
+    CHECK(api.push(core, au, 1024, &first) == OOA_TRANSPORT_REJECTED && first.error_offset == 2048);
     CHECK(api.reset(core) == OOA_TRANSPORT_OK);
     CHECK(api.push(core, au, 1024, &first) == OOA_TRANSPORT_OK && first.burst_count == 1);
     carrier(&first.bursts[0], 44100, 2, 512, 11, 8192);
+    memcpy(saved, first.bursts[0].bytes, sizeof(saved));
+    CHECK(api.finish(core, &first) == OOA_TRANSPORT_OK && !first.burst_count);
+    read_frames(core, 2048, 0, 512, 44100, 2, saved);
+    no_output(core, 4, OOA_TRANSPORT_END);
     api.destroy(core);
     api.destroy(hd);
 }
@@ -121,16 +216,22 @@ static void mat(void) {
     for (unsigned i = 6; i < sizeof(late); ++i) late[i] = (uint8_t)(i + 1879);
     ooa_transport* handle;
     ooa_transport_result r;
+    enum { period = 61440 };
+    static uint8_t expected[3 * period];
     CHECK(api.create(OOA_TRANSPORT_TRUEHD_MAT, &handle) == OOA_TRANSPORT_OK);
     CHECK(api.push(handle, major, sizeof(major), &r) == OOA_TRANSPORT_OK && !r.burst_count);
     CHECK(api.push(handle, late, 0, &r) == OOA_TRANSPORT_INVALID_ARGUMENT);
     CHECK(api.push(handle, late, sizeof(late), &r) == OOA_TRANSPORT_OK && r.burst_count == 2);
-    for (unsigned i = 0; i < 2; ++i) carrier(&r.bursts[i], 192000, 8, 3840, 0x16, 61424);
+    for (unsigned i = 0; i < 2; ++i) {
+        carrier(&r.bursts[i], 192000, 8, 3840, 0x16, 61424);
+        memcpy(expected + i * period, r.bursts[i].bytes, period);
+    }
     payload(&r.bursts[0], 28, major, sizeof(major));
     payload(&r.bursts[1], 61384, late, 32);
     CHECK(api.finish(handle, &r) == OOA_TRANSPORT_OK && r.burst_count == 1);
     carrier(&r.bursts[0], 192000, 8, 3840, 0x16, 61424);
     payload(&r.bursts[0], 28, late + 32, sizeof(late) - 32);
+    memcpy(expected + 2 * period, r.bursts[0].bytes, period);
     CHECK(api.finish(handle, &r) == OOA_TRANSPORT_OK && !r.burst_count && !r.bursts[0].bytes);
     CHECK(api.push(handle, major, sizeof(major), &r) == OOA_TRANSPORT_INVALID_STATE);
     CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
@@ -142,17 +243,50 @@ static void mat(void) {
     CHECK(api.push(handle, major, sizeof(major), &r) == OOA_TRANSPORT_OK && !r.burst_count);
     CHECK(api.finish(handle, &r) == OOA_TRANSPORT_OK && r.burst_count == 1);
     payload(&r.bursts[0], 28, major, sizeof(major));
+
+    /* Queue the same stream. A partial read cannot make room for the
+       pending tail. Crossing the period boundary frees one slot, enough
+       for finish but not for another AU. */
+    CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+    CHECK(api.prepare_output(handle, 1) == OOA_TRANSPORT_INVALID_ARGUMENT);
+    CHECK(api.prepare_output(handle, 2) == OOA_TRANSPORT_OK);
+    CHECK(api.push(handle, major, sizeof(major), &r) == OOA_TRANSPORT_OK && !r.burst_count);
+    CHECK(api.prepare_output(handle, 0) == OOA_TRANSPORT_INVALID_STATE);
+    no_output(handle, 16, OOA_TRANSPORT_NEED_INPUT);
+    CHECK(api.push(handle, late, sizeof(late), &r) == OOA_TRANSPORT_OK && r.burst_count == 2);
+    for (unsigned i = 0; i < 2; ++i) {
+        carrier(&r.bursts[i], 192000, 8, 3840, 0x16, 61424);
+        CHECK(memcmp(r.bursts[i].bytes, expected + i * period, period) == 0);
+    }
+    read_frames(handle, period - 1, 0, 3839, 192000, 8, expected);
+    CHECK(api.finish(handle, &r) == OOA_TRANSPORT_OUTPUT_FULL);
+    CHECK(!r.burst_count && !r.bursts[0].bytes && !r.bursts[1].bytes && !r.error);
+    read_frames(handle, 32, 3839, 2, 192000, 8, expected + period - 16);
+    const uint8_t next[18] = {0xb0, 9, 7, 0x7f, 0x40, 6}; /* input_timing = 1919 */
+    CHECK(api.push(handle, next, sizeof(next), &r) == OOA_TRANSPORT_OUTPUT_FULL);
+    CHECK(api.finish(handle, &r) == OOA_TRANSPORT_OK && r.burst_count == 1);
+    carrier(&r.bursts[0], 192000, 8, 3840, 0x16, 61424);
+    CHECK(memcmp(r.bursts[0].bytes, expected + 2 * period, period) == 0);
+    CHECK(api.finish(handle, &r) == OOA_TRANSPORT_OK && !r.burst_count);
+    read_frames(handle, 2 * period, 3841, 7679, 192000, 8, expected + period + 16);
+    no_output(handle, 16, OOA_TRANSPORT_END);
+
+    /* Same arrival clock, but this AU ends exactly at the trailer.
+       Even with both slots full, finish needs no additional period. */
+    const uint8_t exact[32] = {0x20, 0x10, 7, 0x57, 0x40, 0x0d};
+    CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+    CHECK(api.push(handle, major, sizeof(major), &r) == OOA_TRANSPORT_OK);
+    CHECK(api.push(handle, exact, sizeof(exact), &r) == OOA_TRANSPORT_OK && r.burst_count == 2);
+    memcpy(expected + period, r.bursts[1].bytes, period);
+    CHECK(api.finish(handle, &r) == OOA_TRANSPORT_OK && !r.burst_count);
+    read_frames(handle, 2 * period, 0, 7680, 192000, 8, expected);
+    no_output(handle, 16, OOA_TRANSPORT_END);
     api.destroy(handle);
 }
 
 int main(int argc, char** argv) {
     CHECK(argc == 3);
-    CHECK(ooa_transport_get_api(2, 0, sizeof(api), &api) == OOA_TRANSPORT_ABI_MISMATCH);
-    CHECK(ooa_transport_get_api(1, 1, sizeof(api), &api) == OOA_TRANSPORT_ABI_MISMATCH);
-    CHECK(ooa_transport_get_api(1, 0, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
-    CHECK(ooa_transport_get_api(OOA_TRANSPORT_ABI_MAJOR, OOA_TRANSPORT_ABI_MINOR,
-                                sizeof(api), &api) == OOA_TRANSPORT_OK);
-    CHECK(api.written_size == sizeof(api) && api.abi_major == 1 && api.abi_minor == 0);
+    negotiate();
     ooa_transport* invalid;
     CHECK(api.create(0, &invalid) == OOA_TRANSPORT_INVALID_ARGUMENT && !invalid);
     ac3(argv[1], 0);

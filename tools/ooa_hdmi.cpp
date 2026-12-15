@@ -1,116 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../src/platform/wasapi_format.hpp"
+#ifdef __APPLE__
 #include "../src/platform/hdmi_formats.hpp"
+#elif defined(_WIN32)
+#include "../src/platform/wasapi_probe.hpp"
+#endif
 
-#include <CoreAudio/CoreAudio.h>
-
-#include <cmath>
+#include <charconv>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <limits>
-#include <optional>
 #include <string_view>
-#include <vector>
 
 namespace {
-using namespace ooa::hdmi;
 using ooa::iec::Inspection;
-
-static_assert(fourcc("lpcm") == kAudioFormatLinearPCM && fourcc("ac-3") == kAudioFormatAC3 &&
-              fourcc("cac3") == kAudioFormat60958AC3 && fourcc("ec-3") == kAudioFormatEnhancedAC3);
-static_assert((kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked |
-               kAudioFormatFlagIsNonMixable) == 0x4c);
-
-struct Error {
-    AudioObjectID object;
-    AudioObjectPropertySelector selector;
-    OSStatus status;
-};
-
-StreamFormat describe(const AudioStreamBasicDescription& f, AudioValueRange range) {
-    return {f.mFormatID, f.mFormatFlags, f.mSampleRate, range.mMinimum, range.mMaximum,
-            f.mChannelsPerFrame, f.mBitsPerChannel, f.mBytesPerFrame,
-            f.mFramesPerPacket, f.mBytesPerPacket};
-}
-
-struct Probe {
-    std::vector<Error> errors;
-
-    bool check(AudioObjectID object, AudioObjectPropertySelector selector, OSStatus status, bool valid_size) {
-        if (status == noErr && !valid_size) status = kAudioHardwareBadPropertySizeError;
-        if (status == noErr) return true;
-        errors.push_back({object, selector, status});
-        return false;
-    }
-
-    template<class T>
-    std::optional<T> value(AudioObjectID object, AudioObjectPropertySelector selector) {
-        const AudioObjectPropertyAddress address{selector, kAudioObjectPropertyScopeGlobal,
-                                                 kAudioObjectPropertyElementMain};
-        T result{};
-        UInt32 size = sizeof(result);
-        const auto status = AudioObjectGetPropertyData(object, &address, 0, nullptr, &size, &result);
-        if (!check(object, selector, status, size == sizeof(result))) return {};
-        return result;
-    }
-
-    template<class T>
-    std::vector<T> list(AudioObjectID object, AudioObjectPropertySelector selector,
-                        AudioObjectPropertyScope scope = kAudioObjectPropertyScopeGlobal) {
-        const AudioObjectPropertyAddress address{selector, scope, kAudioObjectPropertyElementMain};
-        UInt32 size{};
-        auto status = AudioObjectGetPropertyDataSize(object, &address, 0, nullptr, &size);
-        if (!check(object, selector, status, size % sizeof(T) == 0) || size == 0) return {};
-        std::vector<T> data(size / sizeof(T));
-        // A display can disappear between the size and data queries.
-        UInt32 used = size;
-        status = AudioObjectGetPropertyData(object, &address, 0, nullptr, &used, data.data());
-        if (!check(object, selector, status, used <= size && used % sizeof(T) == 0)) return {};
-        data.resize(used / sizeof(T));
-        return data;
-    }
-
-    std::vector<StreamFormat> available(AudioStreamID stream, AudioObjectPropertySelector selector) {
-        std::vector<StreamFormat> formats;
-        for (const auto& item : list<AudioStreamRangedDescription>(stream, selector))
-            formats.push_back(describe(item.mFormat, item.mSampleRateRange));
-        return formats;
-    }
-
-    std::optional<StreamFormat> current(AudioStreamID stream, AudioObjectPropertySelector selector) {
-        const auto f = value<AudioStreamBasicDescription>(stream, selector);
-        if (!f) return {};
-        return describe(*f, {f->mSampleRate, f->mSampleRate});
-    }
-};
-
-void write_fourcc(UInt32 code) {
-    char text[4];
-    for (unsigned i = 0; i < 4; ++i) {
-        const auto byte = (code >> (24 - 8 * i)) & 0xff;
-        if (byte < 0x20 || byte > 0x7e) {
-            std::cout << "null";
-            return;
-        }
-        text[i] = static_cast<char>(byte);
-    }
-    std::cout << std::quoted(std::string_view(text, 4));
-}
-
-void write_rate(double rate) {
-    if (std::isfinite(rate)) std::cout << rate;
-    else std::cout << "null";
-}
-
-std::string_view label(Evidence evidence) {
-    switch (evidence) {
-    case Evidence::documented: return "documented";
-    case Evidence::experimental: return "experimental";
-    case Evidence::pcm_only: return "pcm_only";
-    case Evidence::no_match: return "no_match";
-    case Evidence::unknown: return "unknown";
-    }
-}
 
 std::string_view label(ooa::iec::Format format) {
     using ooa::iec::Format;
@@ -121,134 +24,117 @@ std::string_view label(ooa::iec::Format format) {
     case Format::dts_hd: return "dts-hd";
     case Format::truehd_mat: return "truehd";
     }
-}
-
-void write_format(const StreamFormat& f, const Inspection* input) {
-    const auto description = classify(f);
-    std::cout << R"({"format_id":)" << f.id << R"(,"fourcc":)";
-    write_fourcc(f.id);
-    std::cout << R"(,"flags":)" << f.flags << R"(,"sample_rate":)";
-    write_rate(f.rate);
-    std::cout << R"(,"min_rate":)";
-    write_rate(f.min_rate);
-    std::cout << R"(,"max_rate":)";
-    write_rate(f.max_rate);
-    std::cout << R"(,"channels_per_frame":)" << f.channels
-              << R"(,"bits_per_channel":)" << f.bits_per_channel
-              << R"(,"bytes_per_frame":)" << f.bytes_per_frame
-              << R"(,"frames_per_packet":)" << f.frames_per_packet
-              << R"(,"bytes_per_packet":)" << f.bytes_per_packet
-              << R"(,"kind":)" << std::quoted(description.kind)
-              << R"(,"experimental_candidate":)";
-    if (description.experimental_candidate.empty()) std::cout << "null";
-    else std::cout << std::quoted(description.experimental_candidate);
-    if (input) std::cout << R"(,"match":)" << std::quoted(label(match(*input, f)));
-    std::cout << '}';
-}
-
-void write_formats(std::span<const StreamFormat> formats, const Inspection* input) {
-    std::cout << '[';
-    for (std::size_t i = 0; i < formats.size(); ++i) {
-        if (i) std::cout << ',';
-        write_format(formats[i], input);
-    }
-    std::cout << ']';
-}
-
-void write_stream(Probe& probe, AudioStreamID stream, const Inspection* input) {
-    const auto physical = probe.available(stream, kAudioStreamPropertyAvailablePhysicalFormats);
-    std::cout << R"({"stream_id":)" << stream << R"(,"physical_formats":)";
-    write_formats(physical, input);
-    if (input) {
-        const auto io = probe.available(stream, kAudioStreamPropertyAvailableVirtualFormats);
-        const auto p = probe.current(stream, kAudioStreamPropertyPhysicalFormat);
-        const auto v = probe.current(stream, kAudioStreamPropertyVirtualFormat);
-        const auto current = p && v ? route(*input, {&*p, 1}, {&*v, 1}) : Evidence::unknown;
-        std::cout << R"(,"virtual_formats":)";
-        write_formats(io, input);
-        std::cout << R"(,"current_physical_format":)";
-        if (p) write_format(*p, input);
-        else std::cout << "null";
-        std::cout << R"(,"current_virtual_format":)";
-        if (v) write_format(*v, input);
-        else std::cout << "null";
-        std::cout << R"(,"available_route":)" << std::quoted(label(route(*input, physical, io)))
-                  << R"(,"current_route":)" << std::quoted(label(current));
-    }
-    std::cout << '}';
+    return "unknown";
 }
 
 void write_input(const Inspection& input) {
     std::cout << R"(,"input":{"format":)" << std::quoted(label(input.format))
               << R"(,"periods":)" << input.periods << R"(,"bytes":)" << input.bytes
+              << R"(,"access_units":)" << input.access_units
               << R"(,"carrier_rate_hz":)" << input.rate_hz << R"(,"carrier_channels":)" << input.channels
+              << R"(,"carrier_frames":)" << input.carrier_frames()
               << R"(,"min_carrier_frames":)" << input.min_frames << R"(,"max_carrier_frames":)" << input.max_frames
-              << R"(,"two_word_packet":)";
-    if (const auto view = packet_view(input)) {
+              << R"(,"source_rate_hz":)";
+    if (input.source_rate_hz) std::cout << input.source_rate_hz;
+    else std::cout << "null";
+    std::cout << R"(,"source_channels":)";
+    if (input.source_channels) std::cout << input.source_channels;
+    else std::cout << "null";
+#ifdef __APPLE__
+    std::cout << R"(,"two_word_packet":)";
+    if (const auto view = ooa::hdmi::packet_view(input)) {
         std::cout << R"({"rate_hz":)" << view->rate_hz << R"(,"frames":)" << view->frames
                   << R"(,"bytes":)" << view->frames * 4 << '}';
     } else {
         std::cout << "null";
     }
+#endif
     std::cout << '}';
 }
 
-int report(const Inspection* input) {
-    Probe probe;
-    std::cout << std::setprecision(std::numeric_limits<double>::max_digits10)
-              << R"({"schema":")" << (input ? "ooa.hdmi.v2" : "ooa.hdmi.v1") << '"';
-    if (input) write_input(*input);
-    std::cout << R"(,"passthrough":"untested","devices":[)";
-    bool first = true;
-    for (auto device : probe.list<AudioDeviceID>(kAudioObjectSystemObject, kAudioHardwarePropertyDevices)) {
-        const auto type = probe.value<UInt32>(device, kAudioDevicePropertyTransportType);
-        if (type != kAudioDeviceTransportTypeHDMI && type != kAudioDeviceTransportTypeDisplayPort) continue;
-        if (!probe.value<UInt32>(device, kAudioDevicePropertyDeviceIsAlive).value_or(0)) continue;
-        const auto streams = probe.list<AudioStreamID>(device, kAudioDevicePropertyStreams,
-                                                       kAudioObjectPropertyScopeOutput);
-        if (streams.empty()) continue;
-        if (!first) std::cout << ',';
-        first = false;
-        std::cout << R"({"device_id":)" << device << R"(,"transport":")"
-                  << (type == kAudioDeviceTransportTypeHDMI ? "hdmi" : "displayport")
-                  << R"(","streams":[)";
-        for (std::size_t i = 0; i < streams.size(); ++i) {
-            if (i) std::cout << ',';
-            write_stream(probe, streams[i], input);
-        }
-        std::cout << "]}";
-    }
-    std::cout << R"(],"errors":[)";
-    for (std::size_t i = 0; i < probe.errors.size(); ++i) {
-        if (i) std::cout << ',';
-        const auto& error = probe.errors[i];
-        std::cout << R"({"object_id":)" << error.object << R"(,"selector":)";
-        write_fourcc(error.selector);
-        std::cout << R"(,"os_status":)" << error.status << '}';
-    }
-    std::cout << "]}\n" << std::flush;
-    return probe.errors.empty() && std::cout ? 0 : 1;
+std::uint32_t number(std::string_view text) {
+    std::uint32_t value{};
+    const bool hex = text.starts_with("0x") || text.starts_with("0X");
+    if (hex) text.remove_prefix(2);
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value, hex ? 16 : 10);
+    if (parsed.ec != std::errc{} || parsed.ptr != end)
+        throw std::invalid_argument("expected an unsigned decimal or hexadecimal integer");
+    return value;
 }
+
+constexpr const char* usage =
+    "ooa_hdmi --inspect INPUT.iec\n"
+    "ooa_hdmi --wasapi-format INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC]\n"
+    "These commands run offline. The speaker mask describes the requested decoded programme.\n"
+#ifdef __APPLE__
+    "ooa_hdmi [--check INPUT.iec]   Query Core Audio formats on HDMI and DisplayPort streams.\n"
+#elif defined(_WIN32)
+    "ooa_hdmi --check INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC]\n"
+    "Query exclusive WASAPI format support on active render endpoints.\n"
+#endif
+    ;
 } // namespace
 
-int main(int argc, char** argv) {
-    if (argc == 1) return report(nullptr);
-    if (argc == 3 && std::string_view(argv[1]) == "--check") {
+int main(int argc, char** argv) try {
+    const std::string_view mode = argc > 1 ? argv[1] : "";
+    const bool inspect = mode == "--inspect" && argc == 3;
+    const bool query = mode == "--check";
+    bool wasapi = mode == "--wasapi-format";
+    bool core_audio = false;
+#ifdef _WIN32
+    wasapi |= query;
+#elif defined(__APPLE__)
+    core_audio = argc == 1 || (query && argc == 3);
+#endif
+    if (!(core_audio || inspect || (wasapi && (argc == 5 || argc == 6)))) {
+        const bool help = mode == "--help" && argc == 2;
+        (help ? std::cout : std::cerr) << usage;
+        return help ? 0 : 2;
+    }
+    Inspection input;
+    if (argc > 1) {
         std::ifstream file(argv[2], std::ios::binary);
-        if (!file) {
-            std::cerr << "Cannot open IEC file\n";
-            return 1;
-        }
-        const auto input = ooa::iec::inspect_bursts(file);
+        if (!file) throw std::runtime_error("Cannot open IEC file");
+        input = ooa::iec::inspect_bursts(file);
         if (!input.error.empty()) {
             std::cerr << "IEC check failed after " << input.bytes << " verified bytes: " << input.error << '\n';
             return 1;
         }
-        return report(&input);
     }
-    const bool help = argc == 2 && std::string_view(argv[1]) == "--help";
-    (help ? std::cout : std::cerr)
-        << "Usage: ooa_hdmi [--check INPUT.iec]\n"
-           "List HDMI and DisplayPort formats or compare an OOA IEC 61937 file against them.\n";
-    return help ? 0 : 2;
+    const ooa::wasapi::Content content = wasapi
+        ? ooa::wasapi::Content{number(argv[3]), number(argv[4]), argc == 6 ? number(argv[5]) : 0}
+        : ooa::wasapi::Content{};
+    const auto descriptor = wasapi ? ooa::wasapi::describe(input, content) : std::array<std::uint8_t, 52>{};
+    const char* schema = inspect ? "ooa.iec.v1" : wasapi ? "ooa.wasapi.v1" :
+                         query ? "ooa.hdmi.v2" : "ooa.hdmi.v1";
+    std::cout << R"({"schema":")" << schema << R"(","passthrough":"untested")";
+    if (argc > 1) write_input(input);
+    int status{};
+    if (wasapi) {
+        std::cout << R"(,"requested":{"content_rate_hz":)" << content.rate
+                  << R"(,"speaker_mask":)" << content.mask
+                  << R"(,"content_channels":)" << std::popcount(content.mask)
+                  << R"(,"content_bytes_per_sec":)" << content.average_bytes_per_sec
+                  << R"(,"wave_format_hex":")";
+        constexpr char digits[] = "0123456789abcdef";
+        for (auto byte : descriptor) std::cout << digits[byte >> 4] << digits[byte & 15];
+        std::cout << "\"}";
+    }
+#ifdef __APPLE__
+    if (core_audio) status = ooa::hdmi::report_devices(query ? &input : nullptr);
+#elif defined(_WIN32)
+    if (query) {
+        std::cout << R"(,"endpoints":)";
+        status = ooa::wasapi::report_endpoints(descriptor);
+    }
+#endif
+    std::cout << "}\n" << std::flush;
+    return std::cout ? status : 1;
+} catch (const std::invalid_argument& error) {
+    std::cerr << error.what() << '\n';
+    return 2;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
 }
