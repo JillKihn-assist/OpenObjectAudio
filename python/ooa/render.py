@@ -13,14 +13,15 @@ import ctypes as C
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple, Union
 
-from . import (END, F64, I32, I64, OK, OUT_HEADER, P, SCENE_ADAPT_BED, SCENE_CLONEABLE, STAGES, STATUS_NAMES, U32, U64,
+from . import (END, F64, FRAME_OUTPUT_GAINS, I32, I64, OK, OUT_HEADER, P, SCENE_ADAPT_BED, SCENE_CLONEABLE,
+               STAGES, STATUS_NAMES, U32, U64,
                Array, CapabilityError, ClosedError, DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, signed,
                sized, speaker, unsigned)
 from .scene import (EDGES, ELEMENT_KINDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDATE_KINDS,
                     CartesianScreen, EndpointStruct, ExtentStruct, FractionStruct, HoaComponentStruct, IamfCurve,
                     IamfCurveStruct, IamfGainSubblockStruct, IamfGainTrackStruct, IamfPositionStruct, NativeFrame,
-                    ObjectParamsStruct, OptionalDouble, PolarScreen, PolarZone, SceneFrame, ScreenStruct, Vec3,
-                    ZoneStruct, screen_struct)
+                    ObjectParamsStruct, OptionalDouble, OutputGainStruct, PolarScreen, PolarZone, SceneFrame,
+                    ScreenStruct, Vec3, ZoneStruct, screen_struct)
 
 BUFFER_TOO_SMALL = -1
 FRAME_GAIN_SMOOTHING = 1
@@ -113,7 +114,7 @@ class ElementDesc(C.Structure):
 class FrameDesc(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("epoch", U64), ("sample_rate", U32),
                 ("sample_count", U32), ("start_sample", I64), ("codec_valid", Range), ("planes", Array),
-                ("elements", Array)]
+                ("elements", Array), ("output_gains", Array)]
 
 
 SIGNATURES = {
@@ -236,6 +237,8 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
     """Recreates a Python-owned SceneFrame in libooa (frame_create copies everything)."""
     if frame.binding_unresolved:
         raise Error("frame_create", -5)
+    if frame.output_gains and library.abi < (1, 27):
+        raise CapabilityError("frame_output_gains")
     sample_count = unsigned("sample_count", frame.sample_count, 32)
     plane_count = unsigned("plane_count", len(frame.planes), 32)
     if len(frame.signal_ids) != plane_count:
@@ -365,6 +368,13 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                              0 if end is None else unsigned("codec_valid end", end, 32))
     desc.planes = Array(C.cast(planes, P), plane_count, C.sizeof(PlaneDesc))
     desc.elements = Array(C.cast(elements, P), len(frame.elements), C.sizeof(ElementDesc))
+    if frame.output_gains:
+        desc.required_flags |= FRAME_OUTPUT_GAINS
+        count = unsigned("output gain count", len(frame.output_gains), 32)
+        gains = (OutputGainStruct * count)()
+        for i, (channels, gain) in enumerate(frame.output_gains):
+            gains[i] = OutputGainStruct(C.sizeof(OutputGainStruct), unsigned("full_band_channels", channels, 32), gain)
+        desc.output_gains = Array(C.cast(gains, P), count, C.sizeof(OutputGainStruct))
     out = P()
     status = _call(library, "frame_create", C.addressof(desc), C.byref(out))
     if status != OK:

@@ -81,7 +81,7 @@ with library.dts_reader(
     input_mode="byte_stream", presentation="auto", object_ids=None,
     epoch=0, start_sample=0, source_byte_offset=0,
     ace_prediction=None, ace_source_order=None, express_presentation=None,
-    uhd_source_index="auto",
+    uhd_source_index="auto", uhd_scale="strict",
 ) as reader:
     for frame in reader.decode(ooa.read_chunks("input.dts")):
         with frame:
@@ -135,6 +135,9 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `hd_core_residual` | `True` 表示主 XLL 至少一个声道编码了相对于 Core 的残差，`False` 表示所有主 XLL 声道均独立于 Core 编码 |
 | `xll_muted` | 独立 XLL 正在等待数据或切换流。该 AU 按声明的时长输出静音，`frame.info().base_decoded` 为 0 |
 | `xll_fade_in` | 独立 XLL 换流后首个可播放 AU 已应用线性淡入 |
+| `uhd_scale_mode` | DTS-UHD 显式呈现缩放表使用的映射，值为 `"table_25"` 或 `"text_19"`。无表时为 `None` |
+| `uhd_scale_mask` | 低四位依次表示 2、5、7、11 个全频声道档是否有原始码值。无表时为 0 |
+| `uhd_scale_codes` | 按上述顺序排列的四个原始码值，缺项为 `None`。码值 0 有效 |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。纯声道床和 ABI 1.11 之前的库在这两个字段上均给出 `None`。
 
@@ -321,6 +324,25 @@ if library.can_select_dts_uhd_source_index("last_index"):
 
 ABI 1.26 起，`library.can_select_dts_uhd_source_index("last_index")` 和 `library.can_select_dts_uhd_source_index("count")` 可分别查询两种规则。无参数调用与 `library.capability_report()["dts_uhd_source_index"]` 一致，两种均支持时返回 `True`。旧版 DTS-UHD 库仍可使用 `"auto"`，显式指定会抛出 `ooa.CapabilityError`（`feature="dts_uhd_source_index"`）。无效规则或在其他呈现中显式指定规则会抛出 `ValueError`。
 
+#### DTS-UHD 呈现缩放
+
+`uhd_scale` 控制 `presentation="uhd_objects"` 如何解释同步帧内的显式缩放表。预测帧继承该表，下一同步帧重新声明。默认的 `"strict"` 遇到显式表会抛出 `ooa.Error`（`unsupported`）。码流省略整张表时，三种模式均保留原有增益。
+
+ABI 1.27 起可按编码器使用的[缩放规则](formats/dts-uhd-objects.md)选择映射。若传输码值为 `n`，`"table_25"` 对应 `n - 25` dB，`"text_19"` 对应 `n - 19` dB。相同码值的增益相差 6 dB。`object_ids`、`uhd_source_index` 和 `uhd_scale` 可同时指定。
+
+```python
+if library.can_select_dts_uhd_presentation_scale("table_25"):
+    with library.dts_reader(presentation="uhd_objects", uhd_scale="table_25") as reader:
+        for frame in reader.decode(ooa.read_chunks("objects.dtsuhd")):
+            with frame:
+                meta, scene = frame.dts_info(), frame.copy()
+            print(meta.uhd_scale_codes, scene.output_gains)
+```
+
+`frame.dts_info()` 保留原始码值。`frame.copy().output_gains` 给出 2、5、7、11 个全频声道档对应的线性倍数，按 `10 ** (dB / 20)` 计算。缺项沿用最近的更大档位，更大档位都缺失时取 1。例如仅 5 声道档有码值 25，使用 `"text_19"` 时，2 和 5 声道档均为 +6 dB，7 和 11 声道档均为 0 dB。没有显式表时，`output_gains` 为空元组。
+
+`library.can_select_dts_uhd_presentation_scale()` 与 `library.capability_report()["dts_uhd_presentation_scale"]` 在两种映射都可用时返回 `True`。传入 `"table_25"` 或 `"text_19"` 可单独查询。旧版 DTS-UHD 库接受默认模式，显式请求映射会抛出 `ooa.CapabilityError`（`feature="dts_uhd_presentation_scale"`）。
+
 ### DTS 分块读取与重置
 
 `decode(chunks)` 自动重投剩余字节并排空到 `ooa.END`。手动调用 `push(data)` 时，返回值为 `(consumed, frame)`。需要更多输入时 `frame` 为 `None`，否则调用方接收一帧并继续提交自 `consumed` 起的剩余字节。输入结束后反复调用 `finish()`，逐帧取出剩余输出，直到返回 `ooa.END`。
@@ -425,6 +447,10 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 
 ABI 1.9 预览版通过元素结构尾部传递 `gain_smoothing`。复制旧库交付的短视图时，Python 按 `written_size` 判断字段是否完整，缺省值为 0。重建含非零平滑系数的 `SceneFrame` 时，Python 设置 `OOA_FRAME_GAIN_SMOOTHING`。缺少该功能的旧库在 `frame_create` 时返回 `unsupported`，封装抛出 `ooa.Error`。
 
+`SceneFrame.output_gains` 存放 `(全频声道数上限, 线性倍数)` 对。上限须为严格递增的正整数，倍数须有限且非负。通用场景渲染器按输出中的全频声道数选择第一个覆盖该数量的档位，超过最高档时沿用最后一档。LFE 不计入全频声道数，双耳输出按 2 声道选档。渲染器在对象平滑后、扬声器延迟或双耳滤波前对混音应用一次增益。源 PCM 和对象增益保持原值。
+
+用 `library.can_render_output_gains()` 查询扬声器输出，用 `library.can_render_output_gains("scene_binaural")` 查询双耳输出。`frame.info().output_gains` 借用原生帧内存。若要在释放原生帧后继续使用，先取 `frame.copy().output_gains`。重建场景时会保留各档增益。用 ABI 1.27 以前的库重建带非空增益表的场景，会抛出 `ooa.CapabilityError`（`feature="frame_output_gains"`）。
+
 `library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None, cloneable=False, adapt_bed=False)` 创建 `ooa.render.Renderer`。扬声器目标包括 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4` 与 `9.1.6`，通用场景另有 `5.1.2-top-front`。`speakers` 给出输出顺序。
 
 - `profile="scene"` 使用通用场景渲染器（`scene_render`）。`screen` 指定 ADM screenRef 与 screenEdgeLock 使用的实际屏幕，可用 `"default"`（BS.2076 默认屏幕）、`ooa.scene.PolarScreen`、`CartesianScreen` 或 `None`（保留原始位置）。`decorrelate=True` 为 ADM diffuse 启用 BS.2127 去相关，增加 255 样本直达声延迟和 511 样本尾音。含 diffuse 的对象需要启用此项。
@@ -521,5 +547,7 @@ ABI 1.24 测试在八节目 ExSS 中分别选择节目 0 和 7，连续两个 AU
 ABI 1.25 测试使用 48 kHz 立体声、5.1、7.1 和 96 kHz 立体声独立 XLL。测试核对各声道的有符号斜坡、等待静音和两次换流的淡入，并在预卷和接收半个 AU 后克隆，比较续读与连续解码的元数据和 PCM。
 
 ABI 1.26 测试使用一段有两种合法解读的类型 7 位置数据。按 `"last_index"` 读取时，第二个点的仰角为 −78°。按 `"count"` 读取时，第一个点的方位角为 −27°。两种解读共享相同的 PCM。测试还核对点停用时的增益、对象 ID 筛选、重置和克隆。
+
+ABI 1.27 测试覆盖两种呈现缩放映射、16 种档位组合和预测帧继承。测试核对原始码值、源 PCM 与场景增益表，并在渲染器可用时逐样本比较原生帧和 Python 副本的输出。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

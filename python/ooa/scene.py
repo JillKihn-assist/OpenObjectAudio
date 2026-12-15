@@ -34,6 +34,10 @@ class EndpointStruct(C.Structure):
     _fields_ = [("position", Vec3), ("gain", F64)]
 
 
+class OutputGainStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("full_band_channels", U32), ("gain", F64)]
+
+
 class SlotStruct(C.Structure):
     _fields_ = [(name, U32) for name in ("kind", "bed_instance", "bed_role", "isf_format", "isf_ring", "isf_number",
                                          "dynamic_ordinal")]
@@ -396,6 +400,7 @@ class SceneFrame:
     updates: Tuple[Update, ...] = ()
     sources: Tuple[Source, ...] = ()
     binding_unresolved: bool = False  # Decoder PCM with an incomplete signal-to-speaker mapping.
+    output_gains: Tuple[Tuple[int, float], ...] = ()  # Full-band channel thresholds and linear gains.
 
     def plane(self, signal_id: int) -> array.array:
         return self.planes[self.signal_ids.index(signal_id)]
@@ -564,10 +569,17 @@ def copy_frame(library, frame) -> SceneFrame:
                               s.dynamic_count, bool(s.lfe_present), s.isf_format if s.isf_format_known else None,
                               C.string_at(s.payload, s.payload_bytes) if s.payload and s.payload_bytes else b"",
                               tuple(issues)))
+    output_gains = []
+    if _has_field(info, "output_gains"):
+        gains = info.output_gains
+        for i in range(gains.count):
+            item = OutputGainStruct.from_address(gains.data + i * gains.stride)
+            output_gains.append((item.full_band_channels, item.gain))
     valid = info.codec_valid
     return SceneFrame(info.epoch, info.sample_rate, info.start_sample, info.sample_count,
                       (valid.begin if valid.begin_known else None, valid.end if valid.end_known else None),
-                      tuple(ids), tuple(planes), tuple(elements), tuple(updates), tuple(sources), unresolved)
+                      tuple(ids), tuple(planes), tuple(elements), tuple(updates), tuple(sources), unresolved,
+                      tuple(output_gains))
 
 
 class NativeFrame:
@@ -614,6 +626,7 @@ class NativeFrame:
             self.library.call("frame_release", handle)
 
     def info(self) -> FrameInfoStruct:
+        """The output_gains array borrows this frame's storage. Use copy() to retain its values."""
         info = sized(FrameInfoStruct)
         _check("frame_info", self.library.call("frame_info", self.handle(), C.addressof(info)))
         return info

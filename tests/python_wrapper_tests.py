@@ -429,6 +429,33 @@ class WrapperTests(unittest.TestCase):
                 self.library.dts_reader(presentation="uhd_objects", uhd_source_index="last_index")
             self.assertEqual(old.exception.feature, "dts_uhd_source_index")
 
+    def test_uhd_scale_options_and_output_gain_capabilities(self):
+        if self.library.abi < (1, 27) and not hasattr(self.library, "can_select_dts_uhd_presentation_scale"):
+            self.skipTest("installed Python package predates UHD presentation scales")
+        report = self.library.capability_report()
+        current = self.library.abi >= (1, 27)
+        supported = current and report["features"]["dts_uhd_objects"]
+        self.assertEqual(report["dts_uhd_presentation_scale"], supported)
+        self.assertEqual(self.library.can_select_dts_uhd_presentation_scale(), supported)
+        for feature in ("scene_render", "scene_binaural"):
+            self.assertEqual(self.library.can_render_output_gains(feature), current and report["features"][feature])
+        for mode in ("table_25", "text_19"):
+            self.assertEqual(self.library.can_select_dts_uhd_presentation_scale(mode), supported)
+            with self.assertRaises(ValueError):
+                self.library.dts_reader(presentation="native_ace_v1", uhd_scale=mode)
+        with self.assertRaises(ValueError):
+            self.library.dts_reader(presentation="uhd_objects", uhd_scale="unknown")
+        with self.assertRaises(ValueError):
+            self.library.can_select_dts_uhd_presentation_scale("unknown")
+        with self.assertRaises(ValueError):
+            self.library.can_render_output_gains("oamd_render")
+        if report["features"]["dts_uhd_objects"]:
+            with patch.object(self.library, "abi", (1, 26)):
+                self.assertFalse(self.library.can_select_dts_uhd_presentation_scale())
+                with self.assertRaises(ooa.CapabilityError) as missing:
+                    self.library.dts_reader(presentation="uhd_objects", uhd_scale="table_25")
+                self.assertEqual(missing.exception.feature, "dts_uhd_presentation_scale")
+
     def test_dts_native_ace_capability_and_options(self):
         report = self.library.capability_report()
         self.assertEqual(report["dts_native_ace"], self.library.can_decode_dts_native_ace())
@@ -865,6 +892,9 @@ class DtsReaderTests(unittest.TestCase):
                 cls.point_activity = (Path(directory) / "point-activity.dtsuhd").read_bytes()
                 if cls.library.abi >= (1, 26):
                     cls.ambiguous = (Path(directory) / "index-ambiguous.dtsuhd").read_bytes()
+                if cls.library.abi >= (1, 27):
+                    cls.scales = (Path(directory) / "scales.dtsuhd").read_bytes()
+                    cls.smooth_scales = (Path(directory) / "scales-smooth.dtsuhd").read_bytes()
 
     def require(self, feature, *, minor=8):
         if not self.features[feature] or self.library.abi[1] < minor:
@@ -1690,6 +1720,87 @@ class DtsReaderTests(unittest.TestCase):
                     reader.close()
                     self.assertEqual(self.collect_dts(copy.decode([self.ambiguous[7:]])), frames)
 
+    def test_uhd_scale_presence_inheritance_and_scene_copy(self):
+        self.require("dts_uhd_objects", minor=27)
+        with self.library.dts_reader(presentation="uhd_objects") as strict:
+            with self.assertRaises(ooa.Error) as rejected:
+                next(strict.decode([self.scales]))
+            self.assertEqual(rejected.exception.status_name, "unsupported")
+        # Each sync AU declares a different subset of 2, 5, 7 and 11.
+        # The following predictive AU inherits it and reorders the objects.
+        waves = [array.array("f", ((-1 if i & 2 else 1) * (9000 + i) / 32768
+                                   for i in range(start, start + 512))) for start in (0, 512)]
+        for mode, origin in (("table_25", 25), ("text_19", 19)):
+            with self.subTest(mode=mode), self.library.dts_reader(
+                    presentation="uhd_objects", uhd_scale=mode, uhd_source_index="count", object_ids=[7]) as reader:
+                frames = self.collect_dts(reader.decode([self.scales]))
+                self.assertEqual(len(frames), 32)
+                for i, (_, meta, scene) in enumerate(frames):
+                    mask = 15 - i // 2
+                    codes = tuple(c if mask & (1 << j) else None for j, c in enumerate((31, 25, 0, 19)))
+                    self.assertEqual((meta.uhd_scale_mode, meta.uhd_scale_mask, meta.uhd_scale_codes),
+                                     (mode if mask else None, mask, codes))
+                    self.assertEqual(meta.active_ids, (7,))
+                    self.assertEqual(scene.plane(770), waves[i % 2])
+                    self.assertEqual(tuple(ch for ch, _ in scene.output_gains), (2, 5, 7, 11) if mask else ())
+                    for j, (_, gain) in enumerate(scene.output_gains):
+                        code = next((c for c in codes[j:] if c is not None), origin)
+                        self.assertAlmostEqual(gain, 10 ** ((code - origin) / 20), places=12)
+                    with ooa.render.create_native(self.library, scene) as rebuilt:
+                        self.assertEqual(rebuilt.copy(), scene)
+
+    def test_uhd_scale_clone_and_multipoint_rebuild(self):
+        self.require("dts_uhd_objects", minor=27)
+        with self.library.dts_reader(presentation="uhd_objects", uhd_scale="table_25") as reader:
+            frames = reader.decode([self.smooth_scales])
+            with next(frames) as first:
+                gains = first.copy().output_gains
+            with reader.clone(42) as branch:
+                with next(branch.decode([])) as second:
+                    self.assertEqual(second.copy().output_gains, gains)
+                    self.assertEqual(second.dts_info().uhd_scale_mode, "table_25")
+        # A type 7 object keeps its per-point smoothing and its common
+        # waveform when attaching a mix gain table to a Python copy.
+        with self.library.dts_reader(presentation="uhd_objects", uhd_scale="text_19",
+                                     uhd_source_index="last_index", object_ids=[7]) as reader:
+            with next(reader.decode([self.ambiguous])) as first:
+                scene = first.copy()
+        self.assertEqual(scene.output_gains, ())
+        self.assertEqual([e.gain_smoothing for e in scene.elements], [0.9978, 0.9978])
+        scaled = replace(scene, output_gains=gains)
+        with ooa.render.create_native(self.library, scaled) as rebuilt:
+            self.assertEqual(rebuilt.copy(), scaled)
+
+    def test_uhd_scale_render_after_smoothing(self):
+        self.require("dts_uhd_objects", minor=27)
+        self.require("scene_render")
+        with self.library.dts_reader(presentation="uhd_objects", uhd_scale="table_25") as reader:
+            frames = reader.decode([self.smooth_scales])
+            with next(frames) as a, next(frames) as b, next(frames) as c:
+                copies = [a.copy(), b.copy(), c.copy()]
+                self.assertEqual([e.gain_smoothing for e in copies[0].elements], [0.9978, 0.9978])
+                # AU 3 drops the stereo code and inherits 0 dB from the 5-channel entry.
+                targets = [("2.0", (6, 6, 0)), ("5.1", (0,) * 3), ("5.1.2", (-25,) * 3)]
+                if self.features["oamd_render"] or self.features["truehd_render"]:
+                    targets.extend((("7.1.4", (-6,) * 3), ("9.1.6", (-6,) * 3)))
+                if self.library.can_render_output_gains("scene_binaural"):
+                    targets.append(("binaural", (6, 6, 0)))
+                for layout, levels in targets:
+                    with self.subTest(layout=layout), self.library.renderer(layout, sample_rate=48000) as renderer:
+                        direct = [renderer.process(frame) for frame in (a, b, c)]
+                        renderer.reset(0)
+                        self.assertEqual([renderer.process(scene) for scene in copies], direct)
+                        renderer.reset(0)
+                        # Scale the waveforms independently to keep smoothing
+                        # history intact and include the previous binaural tail.
+                        for scene, db, block in zip(copies, levels, direct):
+                            factor = 10 ** (db / 20)
+                            pcm = tuple(array.array("f", (x * factor for x in p)) for p in scene.planes)
+                            reference = renderer.process(replace(scene, planes=pcm, output_gains=()))
+                            self.assertTrue(any(any(plane) for plane in reference.planes))
+                            for actual, expected in zip(block.planes, reference.planes):
+                                self.assertLess(max(abs(x - y) for x, y in zip(actual, expected)), 2e-6)
+
     def test_uhd_group_switches_survive_chunking_and_clone(self):
         self.require("dts_uhd_objects")
         # Clone after the first mask switch, with the next AU split across chunks.
@@ -2491,6 +2602,25 @@ class SceneTests(unittest.TestCase):
                 ooa.render.create_native(self.library, replace(frame, elements=(bed,), updates=()))
         with ooa.render.create_native(self.library, frame) as native:
             self.assertEqual(native.copy().elements, frame.elements)
+
+    def test_output_gain_round_trip_and_legacy_rejection(self):
+        if self.library.abi < (1, 27) and not hasattr(ooa.scene.SceneFrame, "output_gains"):
+            self.skipTest("installed Python package predates frame output gains")
+        gains = ((2, 0.5), (5, 1.0), (7, 0.25), (11, 2.0))
+        speaker = ooa.Speaker(0, "front_left", 0, None)
+        bed = ooa.scene.Element(1, "direct_speakers", (3,), (speaker,))
+        frame = ooa.scene.SceneFrame(0, 48000, 0, 1, (0, 1), (3,), (array.array("f", [0.5]),), (bed,),
+                                     output_gains=gains)
+        with patch.object(self.library, "abi", (1, 26)), self.assertRaises(ooa.CapabilityError) as old:
+            ooa.render.create_native(self.library, frame)
+        self.assertEqual(old.exception.feature, "frame_output_gains")
+        if self.library.abi < (1, 27):
+            return
+        with ooa.render.create_native(self.library, frame) as native:
+            copy = native.copy()
+        self.assertEqual(copy.output_gains, gains)
+        with self.assertRaises(ValueError):
+            ooa.render.create_native(self.library, replace(frame, output_gains=((2 ** 32 + 2, 1.0),)))
 
     def test_python_pcm_rejects_invalid_planes_before_frame_create(self):
         frame = ooa.scene.SceneFrame(5, 48000, 0, 4, (None, None), (11, 12),

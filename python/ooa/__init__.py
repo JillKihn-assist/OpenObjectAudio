@@ -67,6 +67,10 @@ DTS_NATIVE_XLL = 32768
 DTS_UHD_INDEX_LAST = 65536
 DTS_UHD_INDEX_COUNT = 131072
 DTS_UHD_SOURCE_INDICES = {"last_index": DTS_UHD_INDEX_LAST, "count": DTS_UHD_INDEX_COUNT}
+DTS_UHD_SCALE_TABLE_25 = 262144
+DTS_UHD_SCALE_TEXT_19 = 524288
+DTS_UHD_SCALES = {"table_25": DTS_UHD_SCALE_TABLE_25, "text_19": DTS_UHD_SCALE_TEXT_19}
+FRAME_OUTPUT_GAINS = 1048576
 BASE_AUDIO = 1
 INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
@@ -157,7 +161,7 @@ class FrameInfoStruct(C.Structure):
         ("downmix_config", U32), ("signal_profile", U32), ("source_pts", Time), ("joc_error_known", U32),
         ("joc_error", U32), ("oamd_error_known", U32), ("oamd_error", U32),
         ("inspect_joc_source", PayloadLocation), ("inspect_oamd_source", PayloadLocation),
-        ("eac3_extension_type_a", U32)]
+        ("eac3_extension_type_a", U32), ("output_gains", Array)]
 
 
 class SignalView(C.Structure):
@@ -472,13 +476,27 @@ class Library:
         """Whether native_express_v1 can select an ExSS presentation by index."""
         return self._dts_capability(24, DTS_SELECT_EXPRESS_PRESENTATION)
 
+    def _dts_uhd_modes(self, minor: int, choices: dict[str, int], mode: str | None) -> bool:
+        if mode is not None and mode not in choices:
+            raise ValueError(f"mode must be {' or '.join(choices)}")
+        flags = choices.values() if mode is None else (choices[mode],)
+        return self.abi >= (1, minor) and all(self._capability(
+            FEATURES.index("dts_uhd_objects"), required_flags=flag).supported for flag in flags)
+
     def can_select_dts_uhd_source_index(self, mode: str | None = None) -> bool:
         """Query a type 7 index convention, or both when mode is omitted."""
-        if mode is not None and mode not in DTS_UHD_SOURCE_INDICES:
-            raise ValueError("mode must be last_index or count")
-        flags = DTS_UHD_SOURCE_INDICES.values() if mode is None else (DTS_UHD_SOURCE_INDICES[mode],)
-        return self.abi >= (1, 26) and all(self._capability(
-            FEATURES.index("dts_uhd_objects"), required_flags=flag).supported for flag in flags)
+        return self._dts_uhd_modes(26, DTS_UHD_SOURCE_INDICES, mode)
+
+    def can_select_dts_uhd_presentation_scale(self, mode: str | None = None) -> bool:
+        """Query an explicit presentation scale mapping, or both when mode is omitted."""
+        return self._dts_uhd_modes(27, DTS_UHD_SCALES, mode)
+
+    def can_render_output_gains(self, feature: str = "scene_render") -> bool:
+        """Whether the scene renderer applies the frame's layout-dependent gain."""
+        if feature not in ("scene_render", "scene_binaural"):
+            raise ValueError("feature must be scene_render or scene_binaural")
+        return self.abi >= (1, 27) and bool(self._capability(
+            FEATURES.index(feature), required_flags=FRAME_OUTPUT_GAINS).supported)
 
     def can_decode_dts_native_ace(self) -> bool:
         """Whether native_ace_v1 can deliver DTS-UHD ACE PCM and its channel binding."""
@@ -543,6 +561,7 @@ class Library:
                 "dts_native_ace_clone": self.can_clone_dts_native_ace(),
                 "dts_native_clone": self.can_clone_dts_native_core(),
                 "dts_uhd_source_index": self.can_select_dts_uhd_source_index(),
+                "dts_uhd_presentation_scale": self.can_select_dts_uhd_presentation_scale(),
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
                 "native_render_profile": native, "native_render_profiles": native_profiles,
@@ -582,17 +601,18 @@ class Library:
                    object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                    source_byte_offset: int = 0, ace_prediction: str | None = None,
                    ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None,
-                   uhd_source_index: str = "auto"):
+                   uhd_source_index: str = "auto", uhd_scale: str = "strict"):
         """Read DTS (ABI 1.8), including UHD ID selection (1.11), HD objects (1.13+),
         native Core (1.17+), native Express (1.21), experimental UHD ACE (1.23),
-        Express programme selection (1.24), standalone XLL (1.25) and explicit
-        UHD type 7 source index widths (1.26).
+        Express programme selection (1.24), standalone XLL (1.25), UHD type 7
+        source index widths (1.26) and UHD presentation scale mappings (1.27).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
                          start_sample=start_sample, source_byte_offset=source_byte_offset,
                          ace_prediction=ace_prediction, ace_source_order=ace_source_order,
-                         express_presentation=express_presentation, uhd_source_index=uhd_source_index)
+                         express_presentation=express_presentation, uhd_source_index=uhd_source_index,
+                         uhd_scale=uhd_scale)
 
     def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0, complementary_objects=()):
         """Opens an ADM/BW64 source (a path, a bytes-like object or a seekable binary

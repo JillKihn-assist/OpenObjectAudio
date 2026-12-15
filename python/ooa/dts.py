@@ -8,7 +8,7 @@ from itertools import islice
 from typing import Iterable, Iterator
 
 from . import (ACCESS_UNIT, BYTE_STREAM, DTS_HD_EXPANDED_SOURCES, DTS_SELECT_EXPRESS_PRESENTATION,
-               DTS_UHD_SOURCE_INDICES, END, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
+               DTS_UHD_SCALES, DTS_UHD_SOURCE_INDICES, END, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
                CapabilityError, ClosedError, Error, Speaker, SpeakerStruct,
                _decoder_diagnostic, signed, sized, speaker, unsigned)
 from .scene import NativeFrame, _has_field
@@ -25,6 +25,7 @@ HD_STATIC_FIELDS = 1
 HD_CORE_RESIDUAL = 2
 HD_XLL_MUTED = 4
 HD_XLL_FADE_IN = 8
+UHD_SCALE_MODES = {flag: name for name, flag in DTS_UHD_SCALES.items()}
 SELECT_OBJECTS = 4
 MAX_OBJECT_IDS = 32
 ACE_MAX_CHANNELS = 10
@@ -47,7 +48,8 @@ class Info(C.Structure):
     _fields_ = OUT_HEADER + [("profile", U32), ("compatibility_fallback", U32),
                              ("standard_heights", U32), ("access_unit_bytes", U32),
                              ("available_ids", U32 * 8), ("active_ids", U32 * 8), ("hd_fold", U32),
-                             ("hd_declarations", U32), ("hd_position_mask", U32), ("hd_au_flags", U32)]
+                             ("hd_declarations", U32), ("hd_position_mask", U32), ("hd_au_flags", U32),
+                             ("uhd_scale_mode", U32), ("uhd_scale_mask", U32), ("uhd_scale_codes", U32 * 4)]
 
 
 class AceInfo(C.Structure):
@@ -100,6 +102,9 @@ class DtsInfo:
     hd_core_residual: bool | None = None
     xll_muted: bool = False
     xll_fade_in: bool = False
+    uhd_scale_mode: str | None = None
+    uhd_scale_mask: int = 0
+    uhd_scale_codes: tuple[int | None, ...] = (None,) * 4  # 2, 5, 7, 11 full-band channels.
 
 
 def _ids(words) -> tuple[int, ...]:
@@ -144,9 +149,14 @@ class DtsFrame(NativeFrame):
             if declarations:
                 static_fields = bool(flags & HD_STATIC_FIELDS)
                 core_residual = bool(flags & HD_CORE_RESIDUAL)
+        scale_mode, scale_mask, scale_codes = None, 0, (None,) * 4
+        if _has_field(info, "uhd_scale_codes") and info.uhd_scale_mode:
+            scale_mode = UHD_SCALE_MODES.get(info.uhd_scale_mode, str(info.uhd_scale_mode))
+            scale_mask = info.uhd_scale_mask
+            scale_codes = tuple(c if scale_mask & (1 << i) else None for i, c in enumerate(info.uhd_scale_codes))
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
                        available, active, fold, declarations, position_ids, static_fields, core_residual,
-                       bool(flags & HD_XLL_MUTED), bool(flags & HD_XLL_FADE_IN))
+                       bool(flags & HD_XLL_MUTED), bool(flags & HD_XLL_FADE_IN), scale_mode, scale_mask, scale_codes)
 
     def ace_info(self) -> DtsAceInfo:
         """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
@@ -183,6 +193,9 @@ class DtsReader:
     Type 7 indices use automatic width detection by default. For a known encoder,
     uhd_source_index="last_index" uses (n - 1).bit_length() and "count" uses
     n.bit_length() for n active points. Both overrides require ABI 1.26.
+    uhd_scale="strict" rejects explicit presentation scales. With ABI 1.27,
+    "table_25" and "text_19" map codes to dB relative to 25 and 19 respectively.
+    Source PCM is unchanged. The scene renderer applies the selected output gain.
     hd_mode1_v1 requires a 7.1.4 bed with explicit fold rows. hd_objects_v1 also
     accepts a 5.1 bed or position-based folds and enables expanded sources when
     available (ABI 1.15). Both support preroll and deliver all points.
@@ -215,7 +228,7 @@ class DtsReader:
                  object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                  source_byte_offset: int = 0, ace_prediction: str | None = None,
                  ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None,
-                 uhd_source_index: str = "auto"):
+                 uhd_source_index: str = "auto", uhd_scale: str = "strict"):
         self.library, self._handle = library, P()
         if input_mode not in ("byte_stream", "access_unit"):
             raise ValueError("input_mode must be byte_stream or access_unit")
@@ -244,6 +257,12 @@ class DtsReader:
             if uhd_source_index not in DTS_UHD_SOURCE_INDICES:
                 raise ValueError("uhd_source_index must be auto, last_index or count")
             config.required_flags |= DTS_UHD_SOURCE_INDICES[uhd_source_index]
+        if uhd_scale != "strict":
+            if presentation != "uhd_objects":
+                raise ValueError("uhd_scale requires presentation='uhd_objects'")
+            if uhd_scale not in DTS_UHD_SCALES:
+                raise ValueError("uhd_scale must be strict, table_25 or text_19")
+            config.required_flags |= DTS_UHD_SCALES[uhd_scale]
         if presentation == "hd_mode1_v1":
             if not library.can_decode_dts_mode1():
                 raise CapabilityError(presentation)
@@ -290,6 +309,8 @@ class DtsReader:
             library.require("dts_uhd_objects" if presentation == "uhd_objects" else "dts_decode")
             if uhd_source_index != "auto" and not library.can_select_dts_uhd_source_index(uhd_source_index):
                 raise CapabilityError("dts_uhd_source_index")
+            if uhd_scale != "strict" and not library.can_select_dts_uhd_presentation_scale(uhd_scale):
+                raise CapabilityError("dts_uhd_presentation_scale")
         config.input_mode = BYTE_STREAM if input_mode == "byte_stream" else ACCESS_UNIT
         config.presentation = PRESENTATIONS[presentation]
         config.epoch, config.start_sample, config.source_byte_offset = _timeline(epoch, start_sample, source_byte_offset)
