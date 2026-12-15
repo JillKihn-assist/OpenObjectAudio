@@ -27,6 +27,7 @@ struct InputContextDelete {
 using InputContext = std::unique_ptr<AVFormatContext, InputContextDelete>;
 InputContext open_input(const std::filesystem::path &path, bool ignore_editlist = false);
 bool supported_audio(const AVCodecParameters &codec);
+bool is_mov(const AVFormatContext &context);
 
 struct PacketSamples {
     int64_t count{};

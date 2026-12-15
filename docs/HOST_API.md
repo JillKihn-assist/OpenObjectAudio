@@ -488,7 +488,7 @@ CLI 的原生扬声器目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1
 
 双耳渲染按 256 样本分块。CLI 补偿 255 个样本的渲染延迟（`segment.delay_samples` 和 `delay_compensated=true`），WAVE 与同一输入的原生扬声器输出等长。裸流保留解码器的前导和尾部时长，容器取 `codec_valid` 与包裁剪区间的交集。`frame.render` 保留 C 接口返回的帧时钟与有效区间。每块 PCM 的首样本对应源时钟上的 `start_sample - delay_samples`，所以 `written` 可包含上一帧的样本。每次配置结束时，`tail.samples` 记录渲染器实际排空的长度，`tail.written` 只列出补齐导出范围所需的切片。
 
-`ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。AC-3/E-AC-3 的 `codec_supported` 表示编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。DTS-UHD 和 DTS-HD 轨会试解首个访问单元，`probe=first_access_unit` 标明结果的范围。DTS-HD 的 `dts_profile_option` 给出可传给 `inspect` 或 `render` 的读取选项。`channels` 对 HRA 表示解码声道数，对 HD 对象表示兼容声道床的声道数。
+`ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。AC-3/E-AC-3 的 `codec_supported` 表示编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。DTS-UHD 和 DTS-HD 轨会试解首个访问单元，`probe=first_access_unit` 标明结果的范围。DTS-HD 的 `dts_profile_option` 给出可传给 `inspect` 或 `render` 的读取选项。`channels` 对 HRA 表示解码声道数，对 HD 对象表示兼容声道床的声道数。MOV 和 MP4 的 DTS 轨缺少可核对的资产声明和解码结果时，`channels` 为 `null`。
 
 `inspect`、`decode`、`render` 使用 `--stream N` 选择上述索引。只有一条受支持音频流时可省略，多条候选时需明确指定。显式选择不存在的流、非音频流或不支持的编码会报错。语言、标题和 default 标记供选择参考，未指定时沿用唯一候选规则。
 

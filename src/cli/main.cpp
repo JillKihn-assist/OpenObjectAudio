@@ -259,8 +259,7 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
     try {
         DtsHdInput hd(path, stream);
         const auto unit = dts_hd_unit(hd.next());
-        // MOV ddts masks can undercount channels. Object tracks advertise
-        // the compatibility mix, while HRA exposes the decoded bed.
+        // Object tracks advertise the compatibility mix. HRA exposes the decoded bed.
         if (unit.channels) row["channels"] = unit.channels;
         if (unit.hra && !hra)
             throw std::runtime_error("native DTS-HD HRA decoder unavailable");
@@ -296,6 +295,10 @@ std::vector<object> tracks(const fs::path &path, const ooa_api_v1& api) {
         const auto &codec = *stream.codecpar;
         const char *media_type = av_get_media_type_string(codec.codec_type);
         const bool audio = codec.codec_type == AVMEDIA_TYPE_AUDIO;
+        const bool dts = audio && codec.codec_id == AV_CODEC_ID_DTS;
+        // MOV converts only the low four ddts speaker groups. Use the
+        // asset or decoded bed below when the full layout is available.
+        const bool has_channels = audio && codec.ch_layout.nb_channels > 0 && !(dts && is_mov(*input));
         const auto metadata = [&](const char *key) -> value {
             const auto *entry = av_dict_get(stream.metadata, key, nullptr, 0);
             if (!entry || !*entry->value) return nullptr;
@@ -317,13 +320,11 @@ std::vector<object> tracks(const fs::path &path, const ooa_api_v1& api) {
                          {"codec_supported", supported_audio(codec) ||
                              (codec.codec_id == AV_CODEC_ID_TRUEHD && truehd_rate_supported(api, codec.sample_rate))},
                          {"sample_rate", audio && codec.sample_rate > 0 ? value(codec.sample_rate) : value(nullptr)},
-                         {"channels", audio && codec.ch_layout.nb_channels > 0
-                                          ? value(codec.ch_layout.nb_channels) : value(nullptr)},
+                         {"channels", has_channels ? value(codec.ch_layout.nb_channels) : value(nullptr)},
                          {"title", metadata("title")},
                          {"language", metadata("language")},
                          {"default", bool(stream.disposition & AV_DISPOSITION_DEFAULT)}});
-        if (audio && codec.codec_id == AV_CODEC_ID_DTS)
-            describe_dts_track(path, api, i, rows.back());
+        if (dts) describe_dts_track(path, api, i, rows.back());
     }
     return rows;
 }

@@ -164,16 +164,27 @@ class HraContainers(unittest.TestCase):
                 self.assertEqual(wav_payload(wave), full[-17 * 8:] + clip(full, 300, 1100, channels=2))
 
     def test_wrong_clock_only_rejects_the_affected_track(self):
-        # Preserve the X96 AU and change just its Matroska SamplingFrequency.
-        source = self.work / "wrong-clock.mkv"
-        data = hra_matroska({c: self.work / f"xxch-{c}.dts" for c in (8, 13)})
-        source.write_bytes(data.replace(pack(">d", 96000), pack(">d", 48000), 1))
-        good, bad = rows(self.invoke(cli, "tracks", source))
-        self.assertTrue(good["codec_supported"])
-        self.assertFalse(bad["codec_supported"])
-        result = subprocess.run([cli, "inspect", source, OPTION, "--stream", "1"], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(bad["diagnostic"]["message"], result.stderr.strip())
+        paths = {c: self.work / f"xxch-{c}.dts" for c in (8, 13)}
+        for name in ("laced.mkv", "ordinary.mp4", "fragmented.mp4"):
+            with self.subTest(container=name):
+                # Keep both AUs intact. Change only the X96 track's declared clock.
+                source = self.work / name
+                if source.suffix == ".mkv":
+                    data = hra_matroska(paths).replace(pack(">d", 96000), pack(">d", 48000), 1)
+                else:
+                    data = hra_movie(paths, name == "fragmented.mp4")
+                    second = data.index(b"ddts", data.index(b"ddts") + 4)
+                    pack_into(">I", data, second + 4, 48000)
+                source.write_bytes(data)
+                good, bad = rows(self.invoke(cli, "tracks", source))
+                self.assertTrue(good["codec_supported"])
+                self.assertEqual(good["channels"], 8)
+                self.assertFalse(bad["codec_supported"])
+                self.assertEqual(bad["channels"], 8 if source.suffix == ".mkv" else None)
+                result = subprocess.run([cli, "inspect", source, OPTION, "--stream", "1"],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(bad["diagnostic"]["message"], result.stderr.splitlines()[-1])
 
 
 if __name__ == "__main__":

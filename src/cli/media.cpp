@@ -54,8 +54,11 @@ Packet make_packet() {
 bool InputFile::raw() const {
     return std::string_view(format()) == "ac3" || std::string_view(format()) == "eac3";
 }
+bool is_mov(const AVFormatContext &context) {
+    return std::string_view(context.iformat->name).starts_with("mov,");
+}
 bool InputFile::mov() const {
-    return std::string_view(format()).starts_with("mov,");
+    return is_mov(*context_);
 }
 bool InputFile::matroska() const {
     return is_matroska(*context_);
