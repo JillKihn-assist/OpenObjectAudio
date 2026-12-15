@@ -469,12 +469,16 @@ foreach(tool IN ITEMS truehd_probe truehd_decode)
     endif()
 endforeach()
 if(BUILD_TESTING AND TARGET ooa_timed_audio AND TARGET ooa_truehd_render)
+    add_executable(ooa_timed_audio_inputs tests/timed_audio_inputs.cpp)
+    target_link_libraries(ooa_timed_audio_inputs PRIVATE ooa_timed_audio)
+    set_target_properties(ooa_timed_audio_inputs PROPERTIES CXX_EXTENSIONS OFF)
     add_test(NAME ooa.truehd_fragmented
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_fragmented.py"
                 $<TARGET_FILE:ooa_truehd_render> $<TARGET_FILE:ooa_truehd_decode>)
     add_test(NAME ooa.truehd_containers
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_containers.py"
-                $<TARGET_FILE:ooa_truehd_render> $<TARGET_FILE:ooa_truehd_decode> $<TARGET_FILE:ooa_truehd_probe> ${ooa_truehd_ear_test})
+                $<TARGET_FILE:ooa_truehd_render> $<TARGET_FILE:ooa_truehd_decode> $<TARGET_FILE:ooa_truehd_probe>
+                $<TARGET_FILE:ooa_timed_audio_inputs> ${ooa_truehd_ear_test})
 endif()
 function(ooa_tool_rpath target)
     if(UNIX)

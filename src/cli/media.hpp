@@ -48,7 +48,6 @@ class InputFile {
   public:
     InputFile(const std::filesystem::path &path, std::optional<unsigned> stream_index,
               PacketCodec codec = {"AC-3/E-AC-3", supported_audio, nullptr});
-    void discard_other_streams();
     // Coded-stream tools consume demuxed payloads directly, without sample
     // mapping or trimming. Choose this or read() for the lifetime of the input.
     bool read_demuxed(AVPacket *packet);

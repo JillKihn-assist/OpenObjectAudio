@@ -120,7 +120,6 @@ public:
             track_.emplace(path, stream, track_codec(format));
             if (!track_->matroska() && !track_->mov())
                 throw std::runtime_error("expected a Matroska, MP4 or MOV track");
-            track_->discard_other_streams();
             packet_ = cli::make_packet();
             return;
         }

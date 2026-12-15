@@ -6,6 +6,7 @@ extern "C" {
 }
 #include <algorithm>
 #include <charconv>
+#include <cstdarg>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -23,6 +24,27 @@ struct Dictionary {
 bool is_matroska(const AVFormatContext &context) {
     return std::string_view(context.iformat->name) == "matroska,webm";
 }
+
+// Matroska can log a truncated Block, resync and return clean EOF even
+// with AV_EF_EXPLODE. Limit the CLI's log hook to the synchronous read
+// of this input. Stream lifetimes can overlap during track selection.
+int read_packet(AVFormatContext *input, AVPacket *packet) {
+    if (!is_matroska(*input)) return av_read_frame(input, packet);
+    static thread_local AVFormatContext *active;
+    static thread_local bool failed;
+    active = input;
+    failed = false;
+    av_log_set_callback([](void *ctx, int level, const char *fmt, std::va_list args) {
+        if (active && ctx == active && level <= AV_LOG_ERROR) failed = true;
+        av_log_default_callback(ctx, level, fmt, args);
+    });
+    const int status = av_read_frame(input, packet);
+    av_log_set_callback(av_log_default_callback);
+    active = nullptr;
+    if (failed && (status >= 0 || status == AVERROR_EOF)) throw std::runtime_error("Matroska container demux error");
+    return status;
+}
+
 int64_t block_padding_ns(const AVPacket &packet) {
     size_t size = 0;
     const auto *data = av_packet_get_side_data(&packet, AV_PKT_DATA_STRINGS_METADATA, &size);
@@ -116,9 +138,8 @@ InputFile::InputFile(const fs::path &path, std::optional<unsigned> stream_index,
     const auto *par = stream().codecpar;
     if (av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_ENCRYPTION_INIT_INFO))
         throw std::runtime_error("encrypted audio track");
-}
-
-void InputFile::discard_other_streams() {
+    // Selection is final. Matroska can now skip the other tracks
+    // before interpreting their Block lacing and padding.
     for (unsigned i = 0; i < context_->nb_streams; ++i)
         if (context_->streams[i]->index != index_) context_->streams[i]->discard = AVDISCARD_ALL;
 }
@@ -126,7 +147,7 @@ void InputFile::discard_other_streams() {
 bool InputFile::read_demuxed(AVPacket *packet) {
     for (;;) {
         av_packet_unref(packet);
-        int status = av_read_frame(context_.get(), packet);
+        int status = read_packet(context_.get(), packet);
         if (status == AVERROR_EOF) {
             av_check(context_->pb->error, "read input");
             if (mov()) {
@@ -319,8 +340,8 @@ WaveFile::~WaveFile() {
 }
 void WaveFile::append(std::span<const Plane> planes, uint32_t offset, uint32_t count) {
     if (count == 0) return;
-    if (planes.size() != static_cast<size_t>(channels_) || !channels_ ||
-        count > std::numeric_limits<int>::max() / 4 / channels_ ||
+    if (planes.size() != static_cast<size_t>(channels_) || planes.empty() ||
+        count > std::numeric_limits<int>::max() / sizeof(float) / planes.size() ||
         written_ > std::numeric_limits<int64_t>::max() - count)
         throw std::runtime_error("WAVE block size overflow");
     av_frame_unref(frame_);

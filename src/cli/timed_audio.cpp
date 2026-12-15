@@ -11,7 +11,6 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cstdarg>
 #include <deque>
 #include <fstream>
 #include <map>
@@ -23,21 +22,6 @@ extern "C" {
 #include <vector>
 
 namespace {
-// In these single-input executables FFmpeg can report a truncated Matroska
-// Block as an error, discard it during resync, then return clean EOF. Keep
-// the error severity for the demux thread as well as the original diagnostic.
-struct DemuxErrors {
-    static inline thread_local bool failed{};
-    DemuxErrors() {
-        failed = false;
-        av_log_set_callback([](void* ctx, int level, const char* fmt, std::va_list args) {
-            if (level <= AV_LOG_ERROR) failed = true;
-            av_log_default_callback(ctx, level, fmt, args);
-        });
-    }
-    ~DemuxErrors() { av_log_set_callback(av_log_default_callback); }
-};
-
 bool truehd(const AVCodecParameters& codec) {
     return codec.codec_type == AVMEDIA_TYPE_AUDIO && codec.codec_id == AV_CODEC_ID_TRUEHD;
 }
@@ -577,7 +561,6 @@ struct cli::TimedAudioInput::State {
     cli::InputFile input;
     TrackClock audio_clock{};
     cli::Packet packet = cli::make_packet();
-    std::optional<DemuxErrors> errors;
     Timeline timeline;
     std::optional<TruehdSegment> segment;
     bool ended{};
@@ -595,7 +578,6 @@ struct cli::TimedAudioInput::State {
         if (!input.mov() && !input.matroska()) throw std::runtime_error("expected Matroska or MP4");
         // Fragment durations use the clock of one AU, even if the
         // first demuxed packet in a regular file contains several AUs.
-        select_track();
         const auto* first = input.peek_block_start();
         if (!first) throw std::runtime_error(std::string(codec.name) + " track has no packets");
         const auto& stream = input.stream();
@@ -612,14 +594,7 @@ struct cli::TimedAudioInput::State {
         if (!input.matroska() && (!input.mov() || input.stream().codecpar->codec_tag != MKTAG('m', 'l', 'p', 'a')))
             throw std::runtime_error("expected Matroska A_TRUEHD or MP4 mlpa");
         if (selection) segment.emplace(*selection);
-        select_track();
         open_timeline(path);
-    }
-
-    void select_track() {
-        input.discard_other_streams();
-        // FFmpeg skips unselected tracks before parsing their lacing.
-        if (input.matroska()) errors.emplace();
     }
 
     void open_timeline(const std::filesystem::path& path) {
@@ -735,7 +710,6 @@ struct cli::TimedAudioInput::State {
         const bool read = (!block || check_block_clock(*block)) &&
                           input.read(packet.get(), samples, !segment || !segment->skip,
                                      audio_clock.frames_per_au, audio_clock.pcm.den);
-        if (errors && DemuxErrors::failed) throw std::runtime_error(audio_clock.codec + " container demux error");
         if (!read) {
             if (timeline.fragment_runs && !timeline.fragment_runs->empty())
                 throw std::runtime_error("missing MP4 fragment samples");
@@ -817,7 +791,6 @@ std::span<const std::uint8_t> TimedAudioInput::next() {
     do {
         if (!state.read_packet()) {
             state.ended = true;
-            state.errors.reset();
             return {};
         }
     } while (state.segment && state.segment->skip);

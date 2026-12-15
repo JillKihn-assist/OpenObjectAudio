@@ -617,6 +617,20 @@ class FileConsumerTests(unittest.TestCase):
                              [tuple(row[k] for k in keys) for row in expected if row["type"] == kind])
         return wav
 
+    def test_mkv_corrupt_lacing_is_local_to_selected_track(self):
+        raw = self.raw.read_bytes()
+        pair = [raw[:len(raw) // 2]] * 2
+        blocks = [(1, 0, pair[0], 0), (1, 32, pair, 0, "fixed", 64), (2, 32, raw, 0)]
+        data = bytearray(matroska_tracks([mkv_audio(), mkv_audio()], blocks))
+        # The first track's two equal frames cannot divide into three laces.
+        data[data.index(mkv_block(1, 32, pair, "fixed")) + 4] = 2
+        path = self.work / "bad-lace.mka"
+        path.write_bytes(data)
+        self.run_cli("inspect", path, "--stream", "0", ok=False)
+        reference = self.work / "selected.mka"
+        reference.write_bytes(matroska([(32, raw, 0)]))
+        self.assert_selected_decode(path, reference, 1, 3072)
+
     def test_mkv_catalog_selects_absolute_indexes_and_track_padding(self):
         path = self.work / "languages.mka"
         a = self.raw.read_bytes()

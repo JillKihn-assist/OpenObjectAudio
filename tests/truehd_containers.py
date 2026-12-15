@@ -397,6 +397,11 @@ class ContainerTests(RenderCase):
         # demuxer EOF after the first eight complete AUs.
         complete = matroska((0, b''.join(units[:-1]), 0), (7, units[-1], 0))
         self.check(complete[:-1], None, '--frames', '1')
+        with tempfile.TemporaryDirectory() as tmp:
+            good, broken = Path(tmp) / 'complete.mkv', Path(tmp) / 'short.mkv'
+            good.write_bytes(complete)
+            broken.write_bytes(complete[:-1])
+            subprocess.run([self.inputs, good, broken], check=True, capture_output=True)
         for sign in (-1, 1):
             # The middle block is only 200 samples. There are enough
             # samples in the entire track to hide a misplaced 240-frame cut.
@@ -409,6 +414,7 @@ if __name__ == '__main__':
     ContainerTests.exe = sys.argv.pop(1)
     ContainerTests.decoder = sys.argv.pop(1)
     ContainerTests.probe = sys.argv.pop(1)
+    ContainerTests.inputs = sys.argv.pop(1)
     if '--binaural' in sys.argv:
         sys.argv.remove('--binaural')
     unittest.main()
