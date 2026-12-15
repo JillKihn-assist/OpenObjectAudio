@@ -82,6 +82,7 @@ with library.dts_reader(
     epoch=0, start_sample=0, source_byte_offset=0,
     ace_prediction=None, ace_source_order=None, express_presentation=None,
     uhd_source_index="auto", uhd_scale="strict", uhd_presentation=None,
+    uhd_new_points="strict",
 ) as reader:
     for frame in reader.decode(ooa.read_chunks("input.dts")):
         with frame:
@@ -143,6 +144,7 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `uhd_presentation_index` | 当前所选 AP 的原始编号。按对象 ID 选择时为 `None` |
 | `uhd_presentation_indices` | 所选 AP 及其直接依赖项的原始编号。按对象选择时列出当前帧含所请求 ID 的 AP，全缺席时为 `()` |
 | `uhd_waveform_count` | 码流的波形总数，含未选 AP 的波形。实际交付的波形数见 `len(frame.copy().planes)` |
+| `uhd_studios` | ABI 1.29 起，当前参与呈现的[录音棚参考参数](#dts-uhd-录音棚参考参数)，按 AP 原始编号升序排列。无显式参数或使用旧库时为 `()` |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。纯声道床和 ABI 1.11 之前的库在这两个字段上均给出 `None`。
 
@@ -302,6 +304,17 @@ if library.can_select_dts_uhd_presentation():
 
 `library.can_select_dts_uhd_presentation()` 与 `library.capability_report()["dts_uhd_presentation_selection"]` 一致。旧版 DTS-UHD 库仍可读取单呈现码流，显式传入序号会抛出 `ooa.CapabilityError`。序号接受 0 至 31 的整数，类型错误（含 `bool`）抛出 `TypeError`，越界或与 `object_ids` 同时指定抛出 `ValueError`。若码流缺少对应的可选 AP，读取时抛出 `ooa.Error`（`unsupported`）。
 
+#### DTS-UHD 录音棚参考参数
+
+`frame.dts_info().uhd_studios` 中的每项都是 `ooa.dts.DtsUhdStudio`。同步帧显式声明的参考监听环境会在预测帧中沿用。按对象 ID 选择时，仅列出当前参与的 AP。参数用于检查制作时的监听条件，场景保留码流中的对象位置。
+
+| 字段 | 含义 |
+| --- | --- |
+| `presentation_index` | AP 在码流中的原始编号 |
+| `radius_m` | 参考球半径，即听音点到中置扬声器或屏幕的距离，3 至 18 米 |
+| `horizontal_angle_deg` | 参考屏幕的水平视角，30° 至 180°，步长 10° |
+| `aspect_ratio` | TS 103 491 表 7-17 的索引，0 为 Flat，1 为 Scope，2 为 HDTV，3 为 Full |
+
 ### DTS-UHD 点对象与组选择
 
 ABI 1.11 起，`uhd_xll` 帧返回两组 ID。可以先按默认选择读取 `available_ids`，再将所需 ID 传给新读取器的 `object_ids`。
@@ -312,7 +325,7 @@ DTS-UHD 的 `elements` 列出活跃点对象，每个元素按 `signal_ids` 绑�
 
 读取器在创建时复制选择，`reset()` 和 `clone()` 均保留它。每帧先仅启用所选 ID，再按码流规则展开活动组。组掩码的 0 位也会关闭直接选中的成员。当前帧缺席的 ID 对该帧没有贡献。多个活动对象可以共享同一 PCM 平面，各自使用独立的位置和增益。
 
-类型 7 在首次登记的索引范围内支持点的停用和恢复。暂时停用的点保留元素，目标增益为零。同一对象的各点拥有独立的 `Element.id` 和运动轨迹，共享同一个信号 ID。通过 `scene.plane(element.signal_ids[0])` 可取得共用的 PCM 平面。
+类型 7 的各点拥有独立的 `Element.id` 和运动轨迹，共享同一个信号 ID。通过 `scene.plane(element.signal_ids[0])` 可取得共用的 PCM 平面。已登记的点暂时停用时保留元素，目标增益为零。恢复时按点索引继承位置及参数标志。对象开始后首次出现的索引由 [`uhd_new_points`](#类型-7-的新增点初始化) 控制。
 
 ```python
 with library.dts_reader(presentation="uhd_objects") as reader:
@@ -349,6 +362,32 @@ if library.can_select_dts_uhd_source_index("last_index"):
 ```
 
 ABI 1.26 起，`library.can_select_dts_uhd_source_index("last_index")` 和 `library.can_select_dts_uhd_source_index("count")` 可分别查询两种规则。无参数调用与 `library.capability_report()["dts_uhd_source_index"]` 一致，两种均支持时返回 `True`。旧版 DTS-UHD 库仍可使用 `"auto"`，显式指定会抛出 `ooa.CapabilityError`（`feature="dts_uhd_source_index"`）。无效规则或在其他呈现中显式指定规则会抛出 `ValueError`。
+
+#### 类型 7 的新增点初始化
+
+`uhd_new_points` 决定类型 7 对象在首次位置更新后如何登记新索引。默认保留严格模式。ABI 1.29 起，已知编码器约定时可显式选择另两种读法。两者消耗的比特数不同，选错可能影响后续点的位置和元数据。
+
+| `uhd_new_points` | 新索引的首次位置 |
+| --- | --- |
+| `"strict"`（默认） | 对象开始时登记全部点，后续新增索引会抛出 `ooa.Error`（`unsupported`） |
+| `"object_defaults"` | 读取索引后直接采用单位半径、正前方 `(0, 1, 0)`，位置字段占 0 位。需要显式声源标签的复合对象无法使用此约定 |
+| `"point_start"` | 每个新索引单独读取半径、方位角和仰角的存在标志及相应初值 |
+
+若新点在 AU 中途出现，场景从该 AU 的起始样本就保留此元素。首次出现之前的位置取该点的首个已知方向，目标增益为零。启用增益平滑的新点还会设置 `Element.reset_gain_history`，防止复用同一元素 ID 时带入先前的增益。例如在 48 kHz 的 1,024 样本 AU 中，新点从第二次位置更新开始发声，前 512 个样本内该点保持静音。已登记的点暂时停用后再恢复，仍沿用其平滑历史。
+
+```python
+if library.can_select_dts_uhd_new_points("point_start"):
+    with library.dts_reader(presentation="uhd_objects", uhd_new_points="point_start") as reader:
+        for frame in reader.decode(ooa.read_chunks("new-points-start.dtsuhd")):
+            with frame:
+                scene = frame.copy()
+            for u in scene.updates:
+                print(u.element_id, u.begin_sample, u.first.position, u.first.gain)
+```
+
+`library.can_select_dts_uhd_new_points(mode)` 可分别查询 `"object_defaults"` 和 `"point_start"`。无参数调用与 `library.capability_report()["dts_uhd_new_points"]` 一致，两种约定都支持时返回 `True`。旧版 DTS-UHD 库保留 `"strict"`，请求新约定会抛出 `ooa.CapabilityError`（`feature="dts_uhd_new_points"`）。无效约定或在其他呈现中请求新约定会抛出 `ValueError`。
+
+该选项可与索引位宽、呈现缩放、AP 或对象选择组合。`reset()` 保留约定并清空历史，`clone()` 同时保留约定和已登记点的历史。
 
 #### DTS-UHD 呈现缩放
 
@@ -471,7 +510,9 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 
 `Element.gain_smoothing` 是上一采样点增益的权重 λ，取值范围为 `0 ≤ λ < 1`。默认值 0 使目标增益立即生效。仅 `kind="object"` 且全部运动为 `physical_linear` 的元素可设置非零值。对每个对象、每个扬声器，目标增益 `t[n]` 已含对象线性增益。渲染器从零开始，按 `g[n] = (1 − λ) × t[n] + λ × g[n−1]` 更新，再将当前样本乘以 `g[n]`。连续帧共用同一渲染器，历史按元素 ID 保留，元素顺序可以变化。调用 `reset(epoch)` 会清空历史。48 kHz 双耳输出先在 9.1.6 虚拟扬声器上进行平滑。
 
-ABI 1.9 预览版通过元素结构尾部传递 `gain_smoothing`。复制旧库交付的短视图时，Python 按 `written_size` 判断字段是否完整，缺省值为 0。重建含非零平滑系数的 `SceneFrame` 时，Python 设置 `OOA_FRAME_GAIN_SMOOTHING`。缺少该功能的旧库在 `frame_create` 时返回 `unsupported`，封装抛出 `ooa.Error`。
+ABI 1.29 起，`Element.reset_gain_history=True` 令该元素在当前帧开始时从零增益重新平滑。其他元素继续使用各自的历史。该选项要求 `gain_smoothing` 大于 0，默认值为 `False`。
+
+复制旧库交付的短视图时，Python 按 `written_size` 判断字段是否完整。`gain_smoothing` 自 ABI 1.9 起可用，缺省为 0。`reset_gain_history` 缺省为 `False`。重建含非零平滑系数的 `SceneFrame` 时，Python 设置 `OOA_FRAME_GAIN_SMOOTHING`。含重置标记时会同时设置 `OOA_FRAME_RESET_GAIN_HISTORY`。旧库遇到未知标志时，`frame_create` 返回 `unsupported`，封装抛出 `ooa.Error`。
 
 `SceneFrame.output_gains` 存放 `(全频声道数上限, 线性倍数)` 对。上限须为严格递增的正整数，倍数须有限且非负。通用场景渲染器按输出中的全频声道数选择第一个覆盖该数量的档位，超过最高档时沿用最后一档。LFE 不计入全频声道数，双耳输出按 2 声道选档。渲染器在对象平滑后、扬声器延迟或双耳滤波前对混音应用一次增益。源 PCM 和对象增益保持原值。
 
@@ -577,5 +618,7 @@ ABI 1.26 测试使用一段有两种合法解读的类型 7 位置数据。按 `
 ABI 1.27 测试覆盖两种呈现缩放映射、16 种档位组合和预测帧继承。测试核对原始码值、源 PCM 与场景增益表，并在渲染器可用时逐样本比较原生帧和 Python 副本的输出。
 
 ABI 1.28 测试使用三个 AP 和两路波形，核对可选序号、依赖项的对象列表更新、跨 AP 选取、缩放表选择、波形绑定和逐样本 PCM，并比较重置与克隆后的预测帧。
+
+ABI 1.29 测试分别按两种初始化约定将类型 7 的登记点数从 3 扩至 5、再扩至 7。核对每个时间点的方位、目标增益和波形绑定，以及部分点停用、恢复、左右互换、重置和分块克隆后的状态。另用三个 AP 验证录音棚参考参数在选择、预测帧继承和重置时的归属。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

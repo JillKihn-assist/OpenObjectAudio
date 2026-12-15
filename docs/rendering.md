@@ -8,7 +8,7 @@
 
 ## 物理点对象增益平滑
 
-`SceneFrame::create(data, smoothing)` 接受按 `ElementId` 索引的 `ObjectSmoothing`。每一项是物理点对象的指数平滑系数，范围为 `0 < λ < 1`。省略对应于零。`gain_smoothing(id)` 可查询当前值。复制场景时用 `SceneFrame::create(frame.data(), frame.smoothing())` 保留系数。
+`SceneFrame::create(data, smoothing)` 接受按 `ElementId` 索引的 `ObjectSmoothing`。每一项是物理点对象的指数平滑系数，范围为 `0 < λ < 1`。省略对应于零。`gain_smoothing(id)` 可查询当前值。复制场景时用 `SceneFrame::create(frame.data(), frame.smoothing(), frame.output_gains(), frame.gain_history_resets())` 保留平滑系数、输出增益和逐元素重置标志。
 
 声像器先根据当前位置和对象振幅得到每路扬声器的目标增益 `t[n]`。对每个元素和每路扬声器独立执行以下操作。
 
@@ -17,7 +17,7 @@ g[n] = (1 - λ) × t[n] + λ × g[n - 1]
 out[n] += waveform[n] × g[n]
 ```
 
-新对象从零起步，静音样本照常推进状态。λ 为零时，最后一个目标增益作为下一帧的初值。相邻帧按元素 ID 衔接，元素排序和输入平面号可变。渲染器接受整帧时才提交历史，失败重试沿用上一成功帧的末值。物理对象离开活动集、渲染器重置或切换到新布局时，相关历史清空。双耳滤波器切换沿用同一组虚拟扬声器的增益，各滤波器独立排空卷积尾音。
+新对象从零起步，静音样本照常推进状态。`gain_history_resets()` 中的元素即使复用了上一帧的 ID，也从本帧首样本起清空各路平滑历史。其他元素及双耳卷积尾音照常延续。λ 为零时，最后一个目标增益作为下一帧的初值。相邻帧按元素 ID 衔接，元素排序和输入平面号可变。渲染器接受整帧时才提交历史，失败重试沿用上一成功帧的末值。物理对象离开活动集、渲染器重置或切换到新布局时，相关历史清空。双耳滤波器切换沿用同一组虚拟扬声器的增益，各滤波器独立排空卷积尾音。
 
 [渲染测试](../tests/renderer_tests.cpp)覆盖任意分块、静音、消失后重新出现和失败重试。[双耳测试](../tests/scene_binaural_tests.cpp)对照解析计算的扬声器信号，覆盖声源换位、裁剪、滤波器切换与尾音。
 

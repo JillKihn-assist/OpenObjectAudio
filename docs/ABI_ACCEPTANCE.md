@@ -1,6 +1,6 @@
 # libooa C ABI 验收
 
-0.2.0 的 ABI 1.28 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+0.2.0 的 ABI 1.29 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
 
 ## 逐项核对
 
@@ -19,6 +19,8 @@
 | 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
 
 ## 原生 DTS 状态复制
+
+ABI 1.29 保留函数表，在 `ooa_dts_info` 末尾追加录音棚参数，在元素视图和描述符末尾追加 `reset_gain_history`。[DTS-UHD 宿主](../tests/dts_uhd_host_tests.c)核对两种新点登记规则、克隆及数组的短前缀。[场景宿主](../tests/scene_c_api_tests.c)核对重置标志、缺字段拒绝与旧描述符步长。macOS arm64 上，1.28 的六个 DTS 宿主均可读取 1.29 库。旧场景测试将 `required_size` 固定为 144 字节，1.29 按约定报告 152 字节。两版头文件和库的交叉测试以 `written_size` 核对完整字段边界，用同一库的长、短视图核对 `required_size`。
 
 ABI 1.28 在 `ooa_dts_config` 末尾加入[节目选择](HOST_API.md#dts-uhd-节目选择)，在 `ooa_dts_info` 末尾加入呈现目录和波形总数，沿用 1.27 的函数表。[C11 宿主](../tests/dts_uhd_host_tests.c)覆盖选择标志、短前缀、共享波形、跨呈现对象、增益和克隆。macOS arm64 上用 1.27 与 1.28 两版宿主和库交叉加载，旧版视图可读取单呈现。多呈现要求完整目录字段，旧视图返回 `OOA_ABI_MISMATCH`。
 
