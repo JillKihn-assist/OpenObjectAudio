@@ -51,7 +51,7 @@ ADM/S-ADM 的范围由 [BS.2076](https://www.itu.int/rec/R-REC-BS.2076/en) 和 [
 | 顺序 | 首个交付范围 | 完成门槛 |
 | --- | --- | --- |
 | P0 | DTS 基础声道和固定高度 | Core、MA 与一种固定 7.1.4 路径已有逐样本验证。继续补有损分支的独立参考、随机定位、预卷与实际文件。[DTS-HD 对象](formats/dts.md#dts-hd-objects-v1)已有具名呈现的绑定与区间输出测试，发行流和连续轨迹仍需独立校验 |
-| P0 | [DTS-UHD XLL 点对象](formats/dts-uhd-objects.md) | 六种采样率的单呈现合成流已核对源波形、移动轨迹与目标 PCM。已验证逐扬声器增益平滑、组切换和已登记点的停用与恢复。[显式呈现增益](formats/dts-uhd-objects.md#呈现增益)支持两种码值起点和布局选档。缺省增益推导、商业码流及厂商互通待验证 |
+| P0 | [DTS-UHD XLL 点对象](formats/dts-uhd-objects.md) | 六种采样率的单呈现合成流已核对源波形、移动轨迹与目标 PCM。48 kHz 多呈现样本覆盖共享波形、依赖对象掩码、独立增益与区间渲染。已验证逐扬声器增益平滑、组切换和已登记点的停用与恢复。[显式呈现增益](formats/dts-uhd-objects.md#呈现增益)支持两种码值起点和布局选档。缺省增益推导、商业码流及厂商互通待验证 |
 | P0 | 压缩流直通 | 分离原始载荷、IEC 61937 周期和设备协商。已有离线封装与 macOS 只读查询，后续以硬件接收与回读验收 |
 | P0 | ADM/BW64 点对象与 DirectSpeakers 子集 | programme 选择、TrackUID 到实际 PCM 的绑定、精确 block 时间、分块与 seek 一致、独立渲染对照、可迁移 C11 与 C++ SDK |
 | P0 | 既有 JOC 与公共接口稳定性 | 新格式构建保留旧 C ABI、旧算法与布局行为；独立宿主和安装消费通过 |

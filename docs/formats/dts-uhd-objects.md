@@ -1,6 +1,6 @@
 # DTS-UHD 的 XLL 点对象
 
-这条 C++20 工作线程路径处理单流、单个可选呈现的 DTS-UHD 点对象。支持 32、44.1、48 kHz 的基准时钟，以及同频或双倍采样率的单频带 XLL。[原生采样组装](dts.md#xll-采样精度)支持 16 至 24 个有效位、分离低位和频带校验。对象与波形的身份来自帧目录、对象元数据及 XLL 声道集。
+这条 C++20 工作线程路径处理单流中 1 至 32 个音频呈现（AP）的 DTS-UHD 点对象。支持 32、44.1、48 kHz 的基准时钟，以及同频或双倍采样率的单频带 XLL。[原生采样组装](dts.md#xll-采样精度)支持 16 至 24 个有效位、分离低位和频带校验。对象与波形的身份来自帧目录、对象元数据及 XLL 声道集。
 
 [ETSI TS 103 491 V1.2.1 附录 F.3–F.4](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=270) 定义了 Profile 3 的码流、MP4 样本条目和设备要求。此路径只覆盖其中一种 XLL 组合。Profile 3 的 MP4 条目为 `dtsy`、`DecoderProfileCode=1`。通用混合标志、容器类型和声道数量各自提供的信息有限，实际对象以元数据和解码波形为准。[全声道混合的 ACE 帧目录](dts-uhd.md)和 [DTS-HD 的固定 7.1.4 高度扩展](dts.md)使用各自的解析器。
 
@@ -15,6 +15,27 @@ ooa render input.dtsuhd --target binaural --output headphones.wav
 
 `ooa_streams` 输出的 `signals` 是各源的身份与原始峰值，`objects` 给出对应信号及各次更新的绝对样本、物理坐标和线性增益。坐标为右、前、上三个正轴。编码时间码另列为 `time_code`。完整 CLI 通过 [C ABI 1.8](../HOST_API.md#dts-的-c-接口)读取场景，扬声器渲染要求 libear，双耳限 48 kHz，另须相应的 OAR 组件。用 `ooa capabilities` 检查实际构建。
 
+## 选择节目
+
+```sh
+ooa_streams inspect dts-uhd-objects input.dtsuhd --dts-uhd-presentation 1
+ooa inspect film.mp4 --stream 1 --dts-uhd-presentation 1
+ooa render film.mp4 --stream 1 --dts-uhd-presentation 1 --target 5.1 --output second.wav
+```
+
+`--stream` 选容器中的轨道，`--dts-uhd-presentation` 选该轨道内的节目。后者从 0 开始，只计可独立选择的 AP。默认播放第一个可选 AP。若全流只有一个 AP，即使可选位为零，它也对应序号 0。选择适用于整个读取器，目录在每个同步帧重新生效。指定的序号缺席时，读取器返回 `unsupported_dts_uhd_presentation`。
+
+例如，AP 0 提供共用素材，AP 1 和 AP 2 可独立选择。AP 1 需要 AP 0，AP 2 只使用自己的对象。此时 `uhd_presentation_count=3`，`uhd_selectable_mask=6`。
+
+| 可选序号 | 码流索引 `uhd_presentation_index` | 参与掩码 `uhd_presentation_mask` | 处理的 AP |
+| --- | --- | --- | --- |
+| 0 | 1 | 3 | 0、1 |
+| 1 | 2 | 4 | 2 |
+
+[§4.5.4](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=34) 和[表 6-16](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=57)规定了依赖关系。每个节目使用自身声明的低索引依赖集。依赖项可沿用默认对象，也可由节目提供显式掩码。掩码的低位对应当前帧第一个打包的对象或组。按[表 7-2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=69)先替换活动标志，再展开组。全零掩码关闭本次列出的所有对象和组。预测帧可继承掩码，打包顺序变化后按新顺序对应各位。省略的静态对象保留上次活动状态。
+
+每个参与的 AP 有独立的元数据历史。当前每帧每个参与 AP 支持一个 `0x01` 块，静态项可在预测帧中省略。多个 AP 的块可任意排列。校验完成后，场景解码跳过空块、后处理块、保留块以及其他节目的对象载荷。单个已选 AP 需要多块联合描述时返回 `unsupported_dts_uhd_split_presentation`。后处理块仍可从 C++ 帧目录读取。
+
 ## MP4 和分片 MP4
 
 ```sh
@@ -25,10 +46,10 @@ ooa render film.mp4 --stream 1 --target 7.1.4 --output room.wav
 
 `stream` 从 0 开始，取所有 `trak` 在 `moov` 中的顺序。上例选择第二轨。存在多条可读的 DTS-UHD 轨时要指定索引。与 IAMF 混合时默认沿用 IAMF 的选择规则，与 AC-3、E-AC-3 或 TrueHD 混合时可用 `--stream` 选中 DTS-UHD 轨。
 
-[ETSI TS 103 491 附录 B](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=251) 定义了样本条目和同步规则。当前文件读取器支持自包含的 `dtsy` 音轨，含一个 `udts` 配置、一个主流和一个呈现，`RepresentationType=6`。单个文件须包含初始化段和所需的媒体数据。配置中的 `decoder_profile=3` 表示容器声明，帧的 `dts_profile=9` 表示 C API 的 `OOA_DTS_UHD_XLL`。
+[ETSI TS 103 491 附录 B](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=251) 定义了样本条目和同步规则。当前文件读取器支持自包含的 `dtsy` 音轨，含一个 `udts` 配置、一个主流及 1 至 32 个呈现，`RepresentationType=6`。单个文件须包含初始化段和所需的媒体数据。配置中的 `decoder_profile=3` 表示容器声明，帧的 `dts_profile=9` 表示 C API 的 `OOA_DTS_UHD_XLL`。
 
-- `tracks` 分开列出声明的采样率、波形数和 MP4 样本数。候选轨经首个访问单元的解码和对象绑定后，报告 `codec_supported=true` 和 `probe=first_access_unit`。完整性检查需执行 `inspect`。Profile 2 的 `dtsx` 可显示配置，码流工具支持[裸流与 MP4 的实验性 ACE 解码](dts-uhd.md)。
-- 每个 MP4 样本对应一个完整访问单元。读取器检查样本在 `mdat` 内的范围、时长、同步标记和实际帧数据。每个轨道分片在各个 `mdat` 中使用的首帧都须同步。分片之间保留对象平滑历史。`source_byte` 和错误诊断中的 `byte` 使用文件字节位置。
+- `tracks` 分开列出声明的采样率、呈现总数、波形总数和 MP4 样本数。`dts_uhd_presentations` 给出首帧可选序号 `presentation`、原始索引 `index` 及可选的 16 字节 `id_tag`（十六进制）。默认节目解码失败时，若首帧目录仍与多呈现配置相符，`probe=first_access_unit_directory` 保留可选列表及原诊断。此时 `codec_supported=false` 只说明默认试解未通过，其他节目可分别用 `inspect` 检查。候选轨经首个访问单元的解码和对象绑定后，报告 `codec_supported=true` 和 `probe=first_access_unit`。完整性检查需执行 `inspect`。Profile 2 的 `dtsx` 可显示配置，码流工具支持[裸流与 MP4 的实验性 ACE 解码](dts-uhd.md)。
+- 每个 MP4 样本对应一个完整访问单元。`udts` 的呈现数和样本条目的波形数按整条流逐帧校验，计入未选节目。读取器检查样本在 `mdat` 内的范围、时长、同步标记和实际帧数据。每个轨道分片在各个 `mdat` 中使用的首帧都须同步。分片之间保留对象平滑历史。`source_byte` 和错误诊断中的 `byte` 使用文件字节位置。
 - `decode_time` 采用 `time_base` 的媒体刻度，`start_sample` 与对象更新采用 PCM 样本。媒体时钟须为 44.1 或 48 kHz 基准时钟的整数倍。PCM 采样率可以是基准值或两倍。例如，48 kHz 基准上 1,024 个周期的 96 kHz 音频产生 2,048 帧 PCM。
 - 当前媒体时间轴从零开始且连续。支持按时间顺序排列、互不重叠的等速媒体编辑。渲染保留预测和平滑所需的前序帧，补偿双耳延迟后按半开区间导出。空白插入、倒序、重复片段、外部媒体引用、分离的网络分片和多流组合留待后续支持。
 
@@ -49,13 +70,13 @@ CLI 先顺序解码并渲染整条音轨，建立[稀疏检查点](../HOST_API.m
 ## 从码流到场景
 
 1. [`DtsUhdDirectoryProbe`](../../include/ooa/dts_uhd_directory.hpp) 逐帧确定各块边界，验证 FTOC 和显式携带的元数据 CRC。目录中的字节区间借用输入缓冲。取得 `frame_ready` 后，向 [`DtsUhdSceneDecoder::decode`](../../include/ooa/dts_uhd_scene.hpp) 传入该目录、时间轴编号和帧起始样本。
-2. [`DtsUhdObjects`](../../include/ooa/dts_uhd_objects.hpp) 读取呈现 0 的单个 `0x01` 元数据块。[表 7-22、7-23](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=92) 中，类型 6 为每条波形指定一个三维声源，类型 7 为一条波形指定多个三维声源。每个声源的场景身份由对象 ID 和对象内的源序号确定。
+2. [`DtsUhdObjects`](../../include/ooa/dts_uhd_objects.hpp) 按 AP 索引分别读取 `0x01` 元数据块。[表 7-22、7-23](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=92) 中，类型 6 为每条波形指定一个三维声源，类型 7 为一条波形指定多个三维声源。每个声源的场景身份由对象 ID 和对象内的源序号确定。
 3. [`decode_dts_uhd_xll`](../../include/ooa/dts_uhd_xll.hpp) 读取 `0x40` 公共头及其后声道集。[表 4-2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=32) 将 XLL 的块内导航值定义为首条波形的声道索引。`0x41` 含一组，`0x42` 含两组，后者的声道索引跨组连续，NAVI 位于块尾。传入的逻辑块索引可以与传输次序不同。
-4. [场景绑定](../../src/dts/uhd_scene.cpp) 按逻辑音频块索引和声道索引匹配解码平面。每条波形须有对象引用，允许多个活动对象同时引用。活动对象的每个已登记索引生成一个 `MonoObject`。PCM 保留原始振幅，线性增益由对象状态承载。输出帧拥有平面和运动数据。预测帧要求时间轴编号一致、采样位置连续。发生错误、跳转或切流后，重置目录和场景解码器，从同步帧恢复。
+4. [场景绑定](../../src/dts/uhd_scene.cpp) 按逻辑音频块索引和声道索引匹配解码平面。选取节目时交付该节目及其依赖项所引用的波形，保留原始信号 ID。读取所有呈现时，每条波形都须有对象引用。多个活动对象可共用一条波形。活动对象的每个已登记索引生成一个 `MonoObject`。PCM 保留原始振幅，线性增益由对象状态承载。输出帧拥有平面和运动数据。预测帧要求时间轴编号一致、采样位置连续。发生错误、跳转或切流后，重置目录和场景解码器，从同步帧恢复。
 
 ## 呈现增益
 
-同步帧可携带四个布局档位的呈现增益，预测帧沿用最近的表。[TS 103 491 V1.2.1 第 73 页](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=73)中，表 7-5 与 §7.5.2.2 对五位码的起点相差 6 dB。OOA 提供两种显式规则。编码器约定未知时保留默认的严格模式。
+可选 AP 可在同步帧携带四个布局档位的呈现增益，预测帧沿用最近的表。多个参与 AP 提供显式表时，按 §7.5.1 采用其中码流索引最高的一张表。[TS 103 491 V1.2.1 第 73 页](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=73)中，表 7-5 与 §7.5.2.2 对五位码的起点相差 6 dB。OOA 提供两种显式规则。编码器约定未知时保留默认的严格模式。
 
 | `--dts-scale` | 有显式表的帧 | 码值 19 | 码值 25 |
 | --- | --- | --- | --- |
@@ -101,7 +122,7 @@ ooa render film.mp4 --stream 1 --dts-object 255 --target binaural --ranges range
 
 `--dts-object` 隐含 `--dts-uhd`，可重复指定 1 至 32 个不同的 ID。省略时沿用码流默认值。显式选择按 [TS 103 491 §6.3.6](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=48) 和 [§7.3](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=69) 先替换默认活动标志，再展开所选组。单独指定对象可直接启用它。同时选中组与成员时，组内的 0 位仍能关闭成员。输入报告中的 `dts_object_ids` 记录请求值。
 
-选项对整个读取器生效，适用于单个呈现的裸流、普通 MP4 和分片 MP4。各帧按 ID 匹配，缺席的 ID 在该帧没有贡献。最终没有活动对象时，场景保留原始信号、样本数和时间位置，双耳渲染器按原有滤波历史处理尾音。已登记但未启用的对象仍须具有合法的波形引用。
+`--dts-object` 可跨 AP 选择对象或组，与 `--dts-uhd-presentation` 互斥。多 AP 时按[§6.3.6](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=49)检查每个 AP 的 ID 列表。已解码的 AP 保留预测历史，跳过的 AP 仅贡献该帧列出的 ID。若某个已跳过的 AP 在预测帧中首次匹配，缺少其同步历史，返回 `unsupported_dts_uhd_late_presentation`。按 ID 选择时场景保留整条流的解码波形。选项对整个读取器生效，适用于裸流、普通 MP4 和分片 MP4。各帧按 ID 匹配，缺席的 ID 在该帧没有贡献。最终没有活动对象时，场景保留原始信号、样本数和时间位置，双耳渲染器按原有滤波历史处理尾音。已登记但未启用的对象仍须具有合法的波形引用。
 
 ## 单声道多点对象
 
@@ -146,7 +167,7 @@ ooa render input.dtsuhd --dts-source-index count --dts-object 7 --target 5.1 -o 
 
 ## 单独读取对象元数据
 
-[`parse(metadata, sync_frame, duration_ticks)`](../../src/dts/uhd_objects.cpp) 接收含块 ID、已由目录剥离校验字的字节区间。传入帧目录的 `frame_duration`，取值为 512 至 4,096 个时钟周期，长度为 512 的整数倍。表 4-2 对 ACE 另有规定，其块内导航值选择 ACE 流集。
+[`parse(metadata, sync_frame, duration_ticks)`](../../src/dts/uhd_objects.cpp) 单独处理可选 AP 0，接收含块 ID、已由目录剥离校验字的字节区间。多 AP 由场景解码器分派。传入帧目录的 `frame_duration`，取值为 512 至 4,096 个时钟周期，长度为 512 的整数倍。表 4-2 对 ACE 另有规定，其块内导航值选择 ACE 流集。
 
 | 输出 | 定义 |
 | --- | --- |
@@ -168,6 +189,8 @@ ooa render input.dtsuhd --dts-source-index count --dts-object 7 --target 5.1 -o 
 同步帧重新声明元数据，连续播放中相同的活动元素仍沿用渲染历史。恢复已有时间线时使用同一位置的读取器和渲染器副本。重置两端会从零开始建立平滑与滤波历史。非零系数由 [C ABI 1.9](../HOST_API.md#物理点对象增益平滑) 和 Python 元素字段 `gain_smoothing` 交付。两个检查工具只在值非零时输出该字段。
 
 ## 验证范围
+
+- [三呈现自写样本](../../tests/fixtures/dts_uhd_presentations.hpp)使用 48 kHz、两个节目、三份元数据和两条 XLL 波形。[宿主测试](../../tests/dts_uhd_host_tests.c)核对信号归属、掩码更新和克隆。[CLI](../../tests/dts_cli.py)逐样本核对 5.1 方位与幅度，[区间测试](../../tests/dts_seek_cli.py)比较分段和连续渲染。厂商参考解码器及发行码流的验证仍待补齐。
 
 - [随机访问测试](../../tests/dts_seek_cli.py) 按顺序导出结果逐字节核对裸流、普通与分片 MP4 的范围请求，包括预测帧、跨编辑段、双耳延迟、尾端、重复请求和显式对象选择。
 - [MP4 文件测试](../../tests/dts_mp4_cli.py) 对比普通与分片文件和对应裸流的渲染结果，覆盖 44.1、48、88.2、96 kHz、交织选轨、分片同步、跨时钟编辑、双耳尾音与中途失败时的文件保留。样本来自自写码流，商业编码器互通需要独立验证。
