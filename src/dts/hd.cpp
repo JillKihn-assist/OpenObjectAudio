@@ -76,9 +76,9 @@ struct XllSpeakerMap {
     dts::xll::MappingPrefix previous{};
     bool complete{true};
 
-    void add(BitReader& bits, unsigned channels, unsigned width) {
+    void add(BitReader& bits, unsigned channels, const DtsXllFrame& frame, Bytes following) {
         if (!complete) return;
-        const auto mapping = dts::xll::read_mapping(bits, channels, previous, width);
+        const auto mapping = dts::xll::read_mapping(bits, channels, previous, frame, following);
         complete = mapping && !(mask & mapping->speakers);
         if (!complete) return;
         mask |= mapping->speakers;
@@ -118,7 +118,7 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
             throw Failure{"xll_segment_samples"};
         fields.skip(2); // Sampling-frequency modifier.
         if (fields.read(2)) fields.skip(1); // Active replacement set.
-        mapping.add(fields.bits, channels, xll.mask_bits);
+        mapping.add(fields.bits, channels, xll, data.subspan(offset + size));
         // For higher rates the extra-band flag follows the speaker map.
         // The ExSS asset's maximum rate is not the coded band count.
         if (rate > 96000 && !mapping.complete) known = false;

@@ -49,12 +49,13 @@ struct MappingPrefix {
         if (map.primary) {
             ++primary_sets;
             primary += channels;
-            primary_matrix = map.coefficients;
+            primary_matrix |= map.coefficients;
         }
         hierarchical = map.hierarchical;
     }
 };
-std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingPrefix previous, unsigned width);
+std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingPrefix previous,
+                                    const DtsXllFrame& frame, Bytes following);
 
 // Table 8-4. The extra frequency band bit follows the channel mapping.
 inline unsigned read_band_count(BitReader& bits, unsigned rate) {

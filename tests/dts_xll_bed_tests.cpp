@@ -152,6 +152,24 @@ void split_primary() {
     const auto au = packet({pair, centre_set, sub, sides, rl, rr});
     const auto bed = dts::XllBedDecoder{}.decode(au);
     CHECK(bed && bed.channels == 8 && bed.frames == 512);
+    // A six-input Lo/Ro matrix may precede the last primary set. With
+    // an incorrect two-input count, codes 259 and 0 look like an enabled
+    // Ls/Rs mask (0x018) in the first header.
+    const unsigned reduction[]{497, 0, 0, 497, 259, 0, 497, 473, 0, 0, 0, 473};
+    const auto reduce = [](Set set, std::span<const unsigned> matrix) {
+        set.matrix = matrix;
+        set.embedded = false;
+        return set;
+    };
+    for (unsigned i = 0; i < 4; ++i) {
+        Set group[]{pair, centre_set, sub, sides};
+        group[i] = reduce(group[i], reduction);
+        const auto data = packet({group[0], group[1], group[2], group[3], rl, rr});
+        const auto unit = inspect_dts_access_unit(data, true);
+        CHECK(unit.status == DtsProbeStatus::frame_ready && unit.hd.assets[0].xll.direct_speaker_mask == 0x7a7);
+        const auto full = dts::XllBedDecoder{}.decode(data);
+        CHECK(full && full.speakers == bed.speakers && full.pcm == bed.pcm);
+    }
     for (unsigned i = 0; i < bed.frames; ++i) {
         for (unsigned c = 0; c < 8; ++c) {
             int expected = sample(c, i) * (c >= 6 ? 256 : c == 3 ? 16 : 1);
@@ -172,6 +190,7 @@ void split_primary() {
     unsupported({pair, centre_set, sub, sides, {.channels = 1, .first_channel = 6, .mask = 0x80, .matrix = left}, rr});
     const unsigned stereo[]{497, 0, 0, 497};
     unsupported({{.channels = 2, .first_channel = 0, .mask = 6, .matrix = stereo}, centre_set, sub, sides, rl, rr});
+    unsupported({reduce(pair, reduction), centre_set, reduce(sub, reduction), sides, rl, rr});
 }
 
 void primary_matrix() {
