@@ -192,7 +192,7 @@ python3 -B tests/dts_xxch_reference.py /tmp/xxch-check --decoder "解码器名�
 
 [核对程序](../../tests/dts_xxch_reference.py)校验输入摘要、3,072 帧及 WAVE 掩码 `0x63f`，要求两条对照只在右后环绕有区别。按归一化 float32 全声道样本精确匹配，结果为 `lsr`、`rss` 或 `null`。解码器标识由调用者提供。该项只判定当前工具对这条 5+2 高带码流的处理。FFmpeg 9.1 的定点输出匹配 `rss`，两路对照的右后环绕相差 3,068 个样本。
 
-[DTS:X MediaPlayer](https://dts.com/insights/dts-announces-new-dtsx-tools-for-content-professionals/) 是 DTS 发布的专业内容质检工具。公开资料尚未确认逐声道 PCM 导出能力。当前证据包括 ETSI 语法、合成信号和第三方解码器对照，DTS 授权工具的同输入结果仍待补充。
+上述编号实验仍缺相同输入的[厂商解码结果](#厂商工具与验证范围)。
 
 HRA 与 96/24 的 LFE 先恢复到 Core 采样率。带 X96 时再执行二倍插值，保留前一帧末样本。`LFF=2` 沿用 64 倍定点参考。`LFF=1` 用 D.8 的 128 倍 FIR。[第 6.2.4.7 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=63) 描述了 64 倍后的插值，128 倍路径的后级使用浮点脉冲对照得到的 1/4 和 3/4 两个相位。XLL 的低频差值仍限 64 倍定点参考。
 
@@ -382,7 +382,7 @@ D1 的两种形式由源声明区分。短式每个点携带四位选项值 1 �
 4. 位置选项 `0x20` 用同方位和左右各偏 45° 的三个水平探针，将虚拟点功率按 1、½、½ 加权分配。每行归一化。选项 `0x24` 将全部功率归给同方位真实点。合并功率并归一化，开方得到振幅增益。
 5. D1 连续位置帧在样本 `n = 0…511` 用 `previous + (target − previous) × n / 512` 扣除各点贡献。首次输入、重置后及显式行切回位置模式时直接使用当前目标值。预卷传递前一帧目标，包括建立 Core 残差历史的首帧。增益插值只作用于兼容混音的分离。D4 按[各点历史](#lcr-分量与五点混合场景)选择起始目标。交付的点位置在 AU 起点更新，整帧保持。
 
-[自写码流](../../tests/fixtures/dts_mode1.hpp)覆盖基础五种组合、D0 三分量与 D4 混合模式，共七种，每种两帧。与独立 [dca 0.9.0](https://github.com/harletty/harletty-bridge/tree/649fde121078ac78c054ff304a318c6b16e40bc9/dca) 对照的 192 个源平面共 98,304 个 float32 样本逐位相同，36 个位置的笛卡尔分量差小于 10⁻¹²。55,296 个分离后参考床样本的最大绝对差小于 10⁻⁹，18 组角度与选项的目标增益差小于 3 × 10⁻⁸。该对照只验证这些合成输入及指定实现。商业发行素材、连续运动的真实编码规律与商业渲染器的等价性仍待验证。
+[自写码流](../../tests/fixtures/dts_mode1.hpp)覆盖基础五种组合、D0 三分量与 D4 混合模式，共七种，每种两帧。与社区实现 [dca 0.9.0](https://github.com/harletty/harletty-bridge/tree/649fde121078ac78c054ff304a318c6b16e40bc9/dca) 对照的 192 个源平面共 98,304 个 float32 样本逐位相同，36 个位置的笛卡尔分量差小于 10⁻¹²。55,296 个分离后参考床样本的最大绝对差小于 10⁻⁹，18 组角度与选项的目标增益差小于 3 × 10⁻⁸。该对照只验证这些合成输入及指定实现。商业发行素材、连续运动的真实编码规律与商业渲染器的等价性仍待验证。
 
 ## DTS-HD Mode 1 v1
 
@@ -411,10 +411,20 @@ ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-dir
 
 [公开测量](https://github.com/harletty/harletty-bridge/blob/649fde121078ac78c054ff304a318c6b16e40bc9/docs/private-metadata-probe.md#mode-1-variable-data-and-waveform-validation)提供私有字段和部分增益的依据。增益码到表项的完整映射、逐项舍入和帧内保持是 OOA v1 的数值约定。验证分为两层。
 
-1. [合成码流](../../tests/fixtures/dts_mode1.hpp)每种对象数各两帧。与独立的 [dca 参考解码器](https://github.com/harletty/harletty-bridge/tree/649fde121078ac78c054ff304a318c6b16e40bc9/dca) 比对了 48 个兼容床平面、24 个高度平面、14 个对象平面和 14 个位置。D1 使用合成的 20 位扩展，D0、D3 为 24 位。
+1. [合成码流](../../tests/fixtures/dts_mode1.hpp)每种对象数各两帧。与社区实现 [dca 0.9.0](https://github.com/harletty/harletty-bridge/tree/649fde121078ac78c054ff304a318c6b16e40bc9/dca) 比对了 48 个兼容床平面、24 个高度平面、14 个对象平面和 14 个位置。D1 使用合成的 20 位扩展，D0、D3 为 24 位。
 2. [母带往返测试](../../tests/dts_mode1_tests.cpp)按上述规则将对象和高度混入已知 7.1 信号，解码后逐样本核对 12 路床及全部对象。另验两层长度、校验、映射与残差预卷。
 
 商业发行覆盖率、其他 D0/D1/D3 变体、多资产缓冲、辅助记录的替代呈现、连续插值和商业渲染器等价性仍待验证。
+
+## 厂商工具与验证范围
+
+| 来源 | 可验证的内容 | 还需要的证据 |
+|---|---|---|
+| [DTS:X MediaPlayer](https://consumer.dts.com/production-tools/) | macOS 下对 DTS:X、DTS-HD、DTS Express 和 DTS Digital Surround 做专业质检，支持声道独听、下混监听和 Core Audio 路由 | 逐样本核对需要同一输入、指定呈现和未处理的多声道 PCM。公开说明未确认可直接导出 WAV |
+| [DTS:X Encoder Suite](https://consumer.dts.com/production-tools/) | 用已知母带生成 DTS-HD 或 DTS:X 码流，使用 Bitstream Tools 检查编码结果 | 保存原始声道、对象轨迹、编码设置与码流摘要。无损声道核对延迟、长度和扬声器顺序后再逐样本比较 |
+| [DTS Sound Unbound 的 DTS:X 解码器](https://consumer.dts.com/dts-sound-unbound-faq/) | 在使用系统解码器的 Windows 播放器中复核播放兼容性。DTS 提供试用与授权 | 确认播放器实际选中的解码器及版本。MKV 解封装、系统空间处理和设备输出分别记录 |
+
+以 ETSI 语法、已知输入和独立数学公式建立可重复测试。FFmpeg、社区 dca 等用于差异定位。仅有 7.1.4 混音时，比较范围限于该布局的渲染结果。验证对象重构还需分离前的源信号、轨迹与时间基准。
 
 ## XLL 采样精度
 
