@@ -50,6 +50,36 @@ constexpr HdSpeaker hd_speaker(SpeakerRole role) noexcept {
     return {};
 }
 
+inline constexpr SpeakerRole es_order[]{SpeakerRole::centre, SpeakerRole::front_left, SpeakerRole::front_right,
+                                 SpeakerRole::surround_left, SpeakerRole::surround_right, SpeakerRole::back_centre};
+
+// TS 102 114 Table 5-4. The transmitted order also defines the number
+// of primary channels in the coding header. LFE is coded separately.
+inline std::span<const SpeakerRole> core_primary_order(unsigned mode) noexcept {
+    using enum SpeakerRole;
+    static constexpr SpeakerRole programmes[]{centre, centre};
+    static constexpr SpeakerRole stereo[]{front_left, front_right};
+    static constexpr SpeakerRole front[]{centre, front_left, front_right};
+    static constexpr SpeakerRole rear[]{centre, front_left, front_right, back_centre};
+    switch (mode) {
+    case 0: return std::span(front).first<1>();
+    case 1: return programmes;
+    case 2: case 3: case 4: return stereo;
+    case 5: return front;
+    case 6: return std::span(rear).subspan<1>();
+    case 7: return rear;
+    case 8: return std::span(es_order).subspan<1, 4>();
+    case 9: return std::span(es_order).first<5>();
+    default: return {};
+    }
+}
+
+inline bool matches_core(unsigned channels, unsigned groups, std::span<const SpeakerRole> roles, bool has_lfe) noexcept {
+    unsigned observed = has_lfe ? hd_speaker(SpeakerRole::lfe).group : 0;
+    for (const auto role : roles) observed |= hd_speaker(role).group;
+    return channels == roles.size() + has_lfe && (!groups || observed == groups);
+}
+
 // A group represents every feed in its pair. Refuse partial pairs or
 // speaker bits without an ExSS group rather than dropping a signal.
 constexpr unsigned xll_speaker_groups(unsigned mask) noexcept {

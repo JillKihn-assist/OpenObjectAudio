@@ -23,6 +23,7 @@ public:
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit, bool preroll = false);
     [[nodiscard]] DtsPcmResult decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au, bool preroll);
     bool waiting_for_xll() const noexcept { return bed_.waiting(); }
+    const HdLayout& xll_layout() const noexcept { return bed_.layout(); }
     bool missing_xll() const noexcept { return waiting_for_xll() && !delivered_xll_; }
     void reset() noexcept;
 

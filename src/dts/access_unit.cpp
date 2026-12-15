@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "hd_layout.hpp"
+#include "speaker_masks.hpp"
 
 #include <algorithm>
 #include <array>
@@ -154,6 +155,15 @@ std::string_view ExssSelection::select_asset(DtsAccessUnitResult& unit, Bytes au
     }
     unit.asset_slot = static_cast<unsigned>(it - assets.begin());
     return {};
+}
+
+bool mix_requires_preroll(const DtsAccessUnitResult& part) noexcept {
+    if (!part.has_core()) return false;
+    const auto& asset = part.asset();
+    if (part.core.sample_rate != asset.sample_rate) return true;
+    const auto roles = asset.component_mask & 0x008 ? std::span<const SpeakerRole>(es_order)
+                                                    : core_primary_order(part.core.audio_mode);
+    return !roles.empty() && !matches_core(asset.channels, asset.channel_mask, roles, part.core.lfe != 0);
 }
 
 // DTS-HD static fields can be omitted on subsequent packets of the same stream.

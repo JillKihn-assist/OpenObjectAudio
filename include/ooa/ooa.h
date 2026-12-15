@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 44u
+#define OOA_ABI_MINOR 45u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1560,9 +1560,11 @@ enum {
     /* At least one main XLL channel codes a difference from the Core.
        Reproducing continuous PCM may require all preceding AUs. */
     OOA_DTS_HD_CORE_RESIDUAL = 2u,
-    /* ABI 1.25. Standalone XLL only. Mutually exclusive. A scheduled
+    /* ABI 1.25. Standalone XLL. Mutually exclusive. A scheduled
        mute occupies the declared interval and has base_decoded=0.
-       The first playable AU after a stream ID change ramps to unity. */
+       The first playable AU after a stream ID change ramps to unity.
+       ABI 1.45: a mix sets each flag only when it applies to every
+       active asset. See exss_xll for individual assets. */
     OOA_DTS_HD_XLL_MUTED = 4u,
     OOA_DTS_HD_XLL_FADE_IN = 8u
 };
@@ -1662,6 +1664,13 @@ typedef struct {
 typedef struct {
     uint32_t requested_percent, asset_mask, rev2_mask, custom_mask;
 } ooa_dts_exss_drc;
+/* ABI 1.45. Per-AU XLL delivery in an ExSS mix, by logical asset ID.
+   asset_mask covers all active XLL assets. core_mask and muted_mask
+   identify compatible Core playback and standalone waiting respectively.
+   fade_in_mask marks the first standalone output after a stream switch. */
+typedef struct {
+    uint32_t asset_mask, core_mask, muted_mask, fade_in_mask;
+} ooa_dts_exss_xll;
 /* ABI 1.29. Reference monitoring environment (TS 103 491 §7.8.3).
    Values are metres (3..18), degrees (30..180) and Table 7-17 index
    (0 flat, 1 scope, 2 HDTV, 3 full). A zero radius marks an empty entry. */
@@ -1796,6 +1805,8 @@ typedef struct {
     uint32_t exss_asset_mask;
     /* ABI 1.44. OOA_DTS_EXSS_MIX only. Check written_size for the whole group. */
     ooa_dts_exss_drc exss_drc;
+    /* ABI 1.45. OOA_DTS_EXSS_MIX only. Check written_size for the whole group. */
+    ooa_dts_exss_xll exss_xll;
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.

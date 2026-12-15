@@ -57,6 +57,11 @@ bool has_uhd_pbr(const ooa_dts_info &dts) {
     return dts.written_size >= offsetof(ooa_dts_info, uhd_pbr) + sizeof(dts.uhd_pbr) && dts.uhd_pbr.enabled;
 }
 
+bool has_mix_xll(const ooa_api_v1 &api, const ooa_dts_info &dts) {
+    return api.abi_minor >= 45 && dts.profile == OOA_DTS_EXSS_MIX &&
+           dts.written_size >= offsetof(ooa_dts_info, exss_xll) + sizeof(dts.exss_xll);
+}
+
 bool has_uhd_channel_mask(const ooa_api_v1 &api, const ooa_dts_info &dts) {
     // On 64-bit hosts this field occupies tail padding in the 1.30 structure.
     return api.abi_minor >= 31 &&
@@ -457,6 +462,11 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
                                                {"asset_mask", drc.asset_mask}, {"rev2_mask", drc.rev2_mask},
                                                {"custom_mask", drc.custom_mask}};
             }
+            if (has_mix_xll(api, dts)) {
+                const auto &xll = dts.exss_xll;
+                row["exss_xll"] = json::object{{"asset_mask", xll.asset_mask}, {"core_mask", xll.core_mask},
+                                               {"muted_mask", xll.muted_mask}, {"fade_in_mask", xll.fade_in_mask}};
+            }
         }
         row["standard_heights"] = bool(dts.standard_heights);
         row["compatibility_fallback"] = bool(dts.compatibility_fallback);
@@ -478,7 +488,7 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
                 row["hd_static_fields"] = bool(dts.hd_au_flags & OOA_DTS_HD_STATIC_FIELDS);
                 row["hd_core_residual"] = bool(dts.hd_au_flags & OOA_DTS_HD_CORE_RESIDUAL);
             }
-            if (standalone_xll) {
+            if (standalone_xll || has_mix_xll(api, dts)) {
                 row["base_decoded"] = bool(info.base_decoded);
                 row["xll_muted"] = bool(dts.hd_au_flags & OOA_DTS_HD_XLL_MUTED);
                 row["xll_fade_in"] = bool(dts.hd_au_flags & OOA_DTS_HD_XLL_FADE_IN);
@@ -692,6 +702,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
         if (!consume) {
             if ((config.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 && info.intent == OOA_BASE_AUDIO) ||
                 (config.presentation == OOA_DTS_NATIVE_XLL_CORE_V1 && dts.compatibility_fallback) ||
+                (has_mix_xll(api, dts) && (dts.exss_xll.core_mask || dts.exss_xll.muted_mask)) ||
                 (standalone_xll && !info.base_decoded) || (has_uhd_pbr(dts) && dts.uhd_pbr.muted))
                 continue;
             if (!hd || options.hd->kind != DtsHdKind::objects) {

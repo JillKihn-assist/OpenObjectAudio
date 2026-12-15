@@ -9,7 +9,7 @@ def bits(*fields):
 
 
 def asset(core, *, kind=19, channels=2, rate=48000, extra=b'', static=True,
-          delay=0, offset=0, sync=True, declared=None):
+          delay=0, offset=0, sync=True, declared=None, stream_id=0):
     """Return one descriptor (without ID) and the matching payload."""
     body = b'' if kind in (5, 14, 17) else bytes.fromhex('02b09261') + core[4:]
     descriptor = ''
@@ -33,8 +33,9 @@ def asset(core, *, kind=19, channels=2, rate=48000, extra=b'', static=True,
     elif kind in (14, 17, 21):
         descriptor += bits((16, len(extra) - 1), (1, offset is not None))
         if offset is not None:
-            descriptor += bits((4, 4), (5, 0), (1, delay), (16, offset))
-        descriptor += '000'
+            width = max(1, delay.bit_length())
+            descriptor += bits((4, 4), (5, width - 1), (width, delay), (16, offset))
+        descriptor += bits((3, stream_id))
     return descriptor, body + extra
 
 

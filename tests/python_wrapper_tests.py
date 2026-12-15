@@ -31,9 +31,10 @@ import weakref
 import dts_ace as ace
 import dts_express as express
 from dts_express_presentations import multiplex
+from dts_hd_mp4_cli import hd
 from fixtures import dts_embedded
 from fixtures.dts_lbr_downmix import stereo_pairs
-from fixtures.dts_mix import Direct, Matrix, drc_mix, mix_au, stereo_mix
+from fixtures.dts_mix import Direct, Matrix, delayed_mix, drc_mix, mix_au, stereo_mix, xll_parts
 
 TESTS = Path(__file__).resolve().parent
 NATIVE_DTS = ("native_core_v1", "native_xll_core_v1", "native_hd_objects_v1", "native_fixed_heights_v1",
@@ -397,6 +398,15 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(missing.exception.feature, "dts_exss_mix_drc")
             with self.library.dts_reader(**options) as reader:
                 self.assertIs(reader.finish(), ooa.END)
+
+    def test_dts_exss_mix_xll_capability(self):
+        if self.library.abi < (1, 45) and not hasattr(self.library, "can_decode_dts_exss_mix_xll"):
+            self.skipTest("installed Python package predates ExSS mix XLL buffering")
+        enabled = self.library.can_decode_dts_exss_mix_xll()
+        self.assertEqual(enabled, self.library.abi >= (1, 45) and self.library.can_decode_dts_native_core())
+        self.assertEqual(self.library.capability_report()["dts_exss_mix_xll"], enabled)
+        with patch.object(self.library, "abi", (1, 44)):
+            self.assertFalse(self.library.can_decode_dts_exss_mix_xll())
 
     def test_dts_express_selection_capability_and_options(self):
         if self.library.abi < (1, 24) and not hasattr(self.library, "can_select_dts_express_presentation"):
@@ -1280,6 +1290,8 @@ class DtsReaderTests(unittest.TestCase):
                 cls.core = (Path(directory) / "core-varying.dts").read_bytes()
             if cls.native_core and cls.library.abi >= (1, 41):
                 cls.dual = (Path(directory) / "core-dual.dts").read_bytes()
+            if cls.native_core and cls.library.abi >= (1, 45):
+                cls.ma_stereo = hd(Path(directory) / "ma-stereo.dts").samples
             if cls.native_core or cls.features["dts_fixed_heights"]:
                 cls.raw = (Path(directory) / "fixed.dts").read_bytes()
                 cls.residual = (Path(directory) / "residual.dts").read_bytes()
@@ -2013,6 +2025,10 @@ class DtsReaderTests(unittest.TestCase):
                                  ("exss_mix", 0, 0, 3))
                 if self.library.abi >= (1, 44):
                     self.assertEqual(meta.exss_drc, ooa.dts.DtsExssDrc(100, 0, 0, 0))
+                if self.library.abi >= (1, 45):
+                    self.assertEqual(meta.exss_xll, ooa.dts.DtsExssXll(0, 0, 0, 0))
+                elif hasattr(meta, "exss_xll"):
+                    self.assertIsNone(meta.exss_xll)
                 self.assertEqual((scene.sample_rate, scene.start_sample, scene.sample_count), (48000, 512 * i, 512))
                 bed, = scene.elements
                 self.assertEqual([s.name for s in bed.speakers], ["front_left", "front_right"])
@@ -2044,6 +2060,8 @@ class DtsReaderTests(unittest.TestCase):
             without_mask = replace(complete, exss_asset_mask=None)
             if self.library.abi >= (1, 44):
                 without_mask = replace(without_mask, exss_drc=None)
+            if self.library.abi >= (1, 45):
+                without_mask = replace(without_mask, exss_xll=None)
             with patch.object(self.library, "abi", (1, 42)):
                 self.assertEqual(first.dts_info(), without_mask)
             prefix = ooa.dts.Info(struct_size=ooa.dts.Info.exss_asset_mask.offset, exss_asset_mask=255)
@@ -2095,12 +2113,100 @@ class DtsReaderTests(unittest.TestCase):
             self.assertEqual(complete.exss_drc, ooa.dts.DtsExssDrc(100, 3, 1, 0))
             self.assertEqual(second.dts_info().exss_drc, ooa.dts.DtsExssDrc(100, 0, 0, 2))
             without_drc = replace(complete, exss_drc=None)
+            if self.library.abi >= (1, 45):
+                without_drc = replace(without_drc, exss_xll=None)
             with patch.object(self.library, "abi", (1, 43)):
                 self.assertEqual(first.dts_info(), without_drc)
             field = ooa.dts.Info.exss_drc
             prefix = ooa.dts.Info(struct_size=field.offset + field.size - 1)
             with patch.object(ooa.dts, "sized", return_value=prefix):
                 self.assertEqual(first.dts_info(), without_drc)
+
+    def test_exss_delayed_xll_recovery_and_snapshot(self):
+        if not self.native_core or self.library.abi < (1, 45):
+            self.skipTest("requires XLL buffering in native ExSS mixes")
+        units = delayed_mix(self.ma_stereo)
+        with self.library.dts_reader(presentation="native_xll_core_v1") as reader:
+            ref = self.collect_dts(reader.decode(self.ma_stereo))
+            self.assertIsNone(ref[0][1].exss_xll)
+        with self.library.dts_reader(presentation="native_core_v1") as reader:
+            core, = self.collect_dts(reader.decode(self.ma_stereo[:1]))
+        with self.library.dts_reader(presentation="native_exss_mix_v1", exss_presentation=0) as reader:
+            mixed = self.collect_dts(reader.decode(units))
+            self.assertEqual(len(mixed), len(ref))
+            for i, (_, meta, scene) in enumerate(mixed):
+                # The second bed always plays XLL. Only the first one starts on Core.
+                self.assertEqual(meta.exss_xll, ooa.dts.DtsExssXll(3, int(i == 0), 0, 0))
+                self.assertEqual(meta.compatibility_fallback, i == 0)
+                primary = core[2] if i == 0 else ref[i][2]
+                for signal in scene.elements[0].signal_ids:
+                    summed = array.array("f", (a + b for a, b in zip(primary.plane(signal), ref[i][2].plane(signal))))
+                    self.assertEqual(scene.plane(signal), summed)
+            # A clone needs both the pending four-byte sync word and half of the next AU.
+            reader.reset(epoch=19, start_sample=512, source_byte_offset=len(units[0]))
+            reader.preroll(units[0])
+            half = len(units[1]) // 2
+            self.assertEqual(reader.push(units[1][:half]), (half, None))
+            with reader.clone(0) as branch:
+                reader.close()
+                self.assertEqual(self.collect_dts(branch.decode([units[1][half:], *units[2:]])), mixed[1:])
+
+    def test_exss_xll_incomplete_asset_and_short_view(self):
+        if not self.native_core or self.library.abi < (1, 45):
+            self.skipTest("requires XLL buffering in native ExSS mixes")
+        units = delayed_mix(self.ma_stereo)
+        with self.library.dts_reader(presentation="native_exss_mix_v1", exss_presentation=0,
+                                     input_mode="access_unit") as reader:
+            _, first = reader.push(units[0])
+            # Asset 1 played losslessly, but asset 0 never got past its initial delay.
+            with self.assertRaises(ooa.Error) as incomplete:
+                reader.finish()
+            self.assertEqual(incomplete.exception.status_name, "truncated")
+            reader.reset()
+            self.assertEqual(len(self.collect_dts(reader.decode(units))), len(units))
+        with first:
+            complete = first.dts_info()
+            self.assertEqual(complete.exss_xll, ooa.dts.DtsExssXll(3, 1, 0, 0))
+            old = replace(complete, exss_xll=None)
+            with patch.object(self.library, "abi", (1, 44)):
+                self.assertEqual(first.dts_info(), old)
+            field = ooa.dts.Info.exss_xll
+            prefix = ooa.dts.Info(struct_size=field.offset + field.size - 1)
+            with patch.object(ooa.dts, "sized", return_value=prefix):
+                self.assertEqual(first.dts_info(), old)
+
+    def test_exss_xll_switch_scopes_mute_and_fade_to_assets(self):
+        if not self.native_core or self.library.abi < (1, 45):
+            self.skipTest("requires XLL buffering in native ExSS mixes")
+        raw = self.xll["stereo"]
+        voice = xll_parts((raw,), kind=17, buffered=False) + xll_parts(
+            (raw, raw), kind=17, buffered=False, stream_id=1)
+        cores = tuple(self.core[i:i + 192] for i in range(0, len(self.core), 192))
+        with self.library.dts_reader(presentation="native_core_v1") as reader:
+            primary = self.collect_dts(reader.decode(cores))
+        for both in (False, True):
+            # Only IDs 1 and 3 participate. Their wire order changes at the switch.
+            units = [mix_au((cores[i], main, cores[i], extra), (None, None, None, Direct(61)),
+                            masks=(10, 1), order=(3, 2, 1, 0) if i == 1 else (0, 1, 2, 3))
+                     for i, (main, extra) in enumerate(zip(voice if both else cores, voice))]
+            mask = 10 if both else 8
+            with self.subTest(both=both), self.library.dts_reader(
+                    presentation="native_exss_mix_v1", exss_presentation=0) as reader:
+                frames = list(reader.decode(units))
+                self.assertEqual(len(frames), 3)
+                for i, frame in enumerate(frames):
+                    with frame:
+                        info, meta, scene = frame.info(), frame.dts_info(), frame.copy()
+                    self.assertEqual(meta.exss_xll, ooa.dts.DtsExssXll(
+                        mask, 0, mask if i == 1 else 0, mask if i == 2 else 0))
+                    self.assertFalse(meta.compatibility_fallback)
+                    self.assertEqual((meta.xll_muted, meta.xll_fade_in), (both and i == 1, both and i == 2))
+                    self.assertEqual(info.base_decoded, not (both and i == 1))
+                    if i == 1:
+                        if both:
+                            self.assertFalse(any(any(p) for p in scene.planes))
+                        else:
+                            self.assertEqual(scene.planes, primary[i][2].planes)
 
     def test_native_dual_mono_preroll(self):
         if not self.native_core or self.library.abi < (1, 41):

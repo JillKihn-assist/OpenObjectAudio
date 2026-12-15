@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "adm.hpp"
 #include "dts.hpp"
+#ifdef OOA_CLI_DTS
+#include "dts_raw.hpp"
+#endif
 #include "truehd.hpp"
 #include "native_options.hpp"
 #include "iamf.hpp"
@@ -109,7 +112,7 @@ void usage() {
                  "--dts-native-xll selects a standalone DTS-HD lossless bed without a Core substream.\n"
                  "--dts-native-xll-core decodes the DTS-HD MA bed using the Core reference where required.\n"
                  "--dts-native-fixed-heights requires the verified four-channel height extension for 7.1.4.\n"
-                 "--dts-start-at-xll starts a native Core-backed XLL presentation at its first lossless AU.\n"
+                 "--dts-start-at-xll starts when every active XLL asset has a complete frame.\n"
                  "--dts-native-express [--presentation N] selects an ExSS 0 DTS Express channel bed.\n"
                  "--dts-native-express-stereo [--presentation N] selects the asset's embedded stereo pair.\n"
                  "For native DTS-HD readers, --presentation 0..7 selects an ExSS 0 programme.\n"
@@ -246,7 +249,7 @@ Options parse(int argc, char **argv) {
         flags.add_options()("stream", po::value<int>(), "zero-based container stream index");
     if (inspect || render) {
         flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id or native DTS-HD presentation")(
-            "dts-start-at-xll", po::bool_switch(&o.dts.start_at_xll), "preroll initial compatible-only AUs")(
+            "dts-start-at-xll", po::bool_switch(&o.dts.start_at_xll), "preroll until all active XLL assets are ready")(
             "dts-mix-drc", po::value<int>(), "DTS-HD pre-mix DRC percentage")(
             "dts-uhd", "read DTS-UHD XLL scenes")(
             "dts-uhd-presentation", po::value<int>(), "zero-based ordinal among selectable DTS-UHD presentations")(
@@ -323,8 +326,10 @@ Options parse(int argc, char **argv) {
     }
     if (o.dts.start_at_xll && (!o.dts.hd || (o.dts.hd->presentation != OOA_DTS_NATIVE_XLL_CORE_V1 &&
         o.dts.hd->presentation != OOA_DTS_NATIVE_FIXED_HEIGHTS_V1 &&
-        o.dts.hd->presentation != OOA_DTS_NATIVE_HD_OBJECTS_V1)))
-        throw po::error("--dts-start-at-xll requires --dts-native-xll-core, --dts-native-fixed-heights or --dts-native-objects");
+        o.dts.hd->presentation != OOA_DTS_NATIVE_HD_OBJECTS_V1 &&
+        o.dts.hd->presentation != OOA_DTS_NATIVE_EXSS_MIX_V1)))
+        throw po::error("--dts-start-at-xll requires --dts-native-xll-core, --dts-native-fixed-heights, "
+                        "--dts-native-objects or --dts-native-mix");
     if (vars.count("dts-uhd-presentation")) {
         if (vars.count("dts-object"))
             throw po::error("--dts-uhd-presentation and --dts-object are mutually exclusive");
@@ -500,8 +505,8 @@ const DtsHdProfile *describe_dts_programme(const fs::path &path, const ooa_api_v
     const auto *xll = available(native_xll);
     const auto *mix = available(native_mix);
     DtsXllStart start;
-    if (unit.kind == DtsHdKind::pending_xll) {
-        start = first_xll_presentation(path, stream, id);
+    if (unit.kind == DtsHdKind::pending_xll || unit.mix_preroll) {
+        start = first_xll_presentation(path, stream, id, unit.kind);
         unit.kind = start.kind;
     }
     // Object tracks advertise the compatibility mix. Channel readers expose the decoded bed.
@@ -520,6 +525,8 @@ const DtsHdProfile *describe_dts_programme(const fs::path &path, const ooa_api_v
     // Only the native reader unfolds across their packet boundaries.
     if (unit.kind == DtsHdKind::mix && !mix)
         throw std::runtime_error("DTS-HD asset mixing requires libooa ABI 1.43 with the native Core decoder");
+    if (unit.kind == DtsHdKind::mix && unit.buffered_xll && api.abi_minor < 45)
+        throw std::runtime_error("buffered mixed XLL requires libooa ABI 1.45");
     if (id && api.abi_minor < 42)
         throw std::runtime_error("native DTS-HD presentation selection requires libooa ABI 1.42");
     if (id || (unit.buffered_xll && native)) compat = nullptr;
@@ -578,7 +585,8 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
                 entry["asset_index"] = selected.asset_index;
                 entry["asset_mask"] = selected.asset_mask;
                 std::optional<DtsHdInput> cursor;
-                if (selected.kind == DtsHdKind::pending_xll || selected.kind == DtsHdKind::xll) {
+                if (selected.kind == DtsHdKind::pending_xll || selected.kind == DtsHdKind::xll ||
+                    (selected.kind == DtsHdKind::mix && selected.buffered_xll)) {
                     cursor.emplace(path, stream, id);
                     cursor->next();
                 }
@@ -906,6 +914,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_exss_presentation_selection", exss_selection_supported(api)},
                      {"dts_native_exss_mix", dts_hd_supported(api, native_mix)},
                      {"dts_exss_mix_drc", api.abi_minor >= 44 && dts_hd_supported(api, native_mix)},
+                     {"dts_exss_mix_xll", api.abi_minor >= 45 && dts_hd_supported(api, native_mix)},
                      {"dts_native_exss_mix_seek", dts_hd_seek_supported(api, false, native_mix)},
                      {"dts_native_exss_mix_binaural_seek", dts_hd_seek_supported(api, true, native_mix)},
                      {"dts_native_xll", dts_hd_supported(api, native_xll)},
@@ -1465,6 +1474,13 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
         std::ifstream file(options.input, std::ios::binary);
         if (!file) throw std::runtime_error("cannot open DTS-HD input");
         container = TimedAudioInput::recognizes(file);
+#ifdef OOA_CLI_DTS
+        if (!container && options.dts.hd->kind == DtsHdKind::mix && !options.dts.start_at_xll) {
+            DtsRawInput raw(file);
+            if (dts_hd_unit(raw.next().unit, options.dts.exss_presentation).mix_preroll)
+                throw std::runtime_error("this mix needs XLL preroll; use --dts-start-at-xll");
+        }
+#endif
     }
     if ((!movie && !container && options.stream.value_or(0)) || options.programme_text || options.presentation || options.segment ||
         !options.complementary.empty())
@@ -1527,13 +1543,16 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
     const auto *track = movie ? &dts_track(*movie, options.stream) : nullptr;
     std::optional<DtsHdInput> hd;
     if (container) hd.emplace(options.input, options.stream, options.dts.exss_presentation, options.dts.hd->kind);
+    const bool mix = options.dts.hd && options.dts.hd->kind == DtsHdKind::mix;
+    if (mix && options.dts.start_at_xll && api.abi_minor < 45)
+        throw std::runtime_error("--dts-start-at-xll with --dts-native-mix requires libooa ABI 1.45");
     if (options.dts.start_at_xll || (hd && hd->needs_xll_preroll(options.dts.hd->kind))) {
         auto &start = options.dts.xll_start;
         start = first_xll_presentation(options.input, hd ? std::optional(hd->container().stream_index()) : std::nullopt,
-                                       options.dts.exss_presentation);
+                                       options.dts.exss_presentation, options.dts.hd->kind);
         if (start.audible && !options.dts.start_at_xll)
             throw std::runtime_error("this presentation needs XLL preroll; use --dts-start-at-xll to omit the "
-                                     "initial " + std::to_string(start.samples) + " samples or select compatible Core");
+                                     "initial " + std::to_string(start.samples) + " samples");
     }
     Consumer(api, options).run_dts_scene(track, movie ? movie->movie_timescale : 0, hd ? &*hd : nullptr);
     return 0;

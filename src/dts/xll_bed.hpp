@@ -12,6 +12,10 @@ struct CorePlane {
     std::vector<std::int32_t> samples; // Signed Q23 on the Core sample clock.
 };
 
+// Clock and routing only. A waiting mix can use these to update
+// coefficient history during preroll without synthesizing audio.
+[[nodiscard]] DtsPcmResult xll_interval(const HdLayout& layout);
+
 // The ExSS packet can be complete even when the lossless contribution
 // due on its clock is short. Both Core and standalone readers report it
 // at the framing stage.

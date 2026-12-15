@@ -90,9 +90,32 @@ ooa render film.mkv --stream 1 --dts-native-mix --presentation 0 --dts-mix-drc 3
 
 `ooa inspect` 和宿主接口按 AU 报告 [`exss_drc`](../HOST_API.md#exss-0-多资产混音)。`ooa_streams decode` 在输出摘要中合并全部交付 AU 的系数来源掩码，预卷仅更新解码历史。
 
+### 混音中的 XLL 延迟
+
+例如，电影原声和评论各有一条 XLL 码流，原声需要缓冲一个 AU，评论需要两个 AU。播放器从两条码流的同一时间点开始读取。按[第 115 至 117 页的缓冲和切流规则](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=115)，每条资产有自己的接收缓冲。描述符换序时，缓冲和滤波历史跟随逻辑资产 ID。
+
+| 时间 | 带 Core 的原声 | 独立 XLL 评论 |
+| --- | --- | --- |
+| AU 0 | 兼容 Core | 等待静音 |
+| AU 1 | XLL 主床 | 等待静音 |
+| AU 2 | XLL 主床 | XLL 评论 |
+
+默认播放保留片头。等待时，Core 或 ES 的采样率和扬声器布局须与完整资产一致。主轨实际使用带 ES 下混系数的 Core 时，副轨按该系数缩放。恢复 XLL 后停止这项缩放。独立 XLL 切换流 ID 时仅该资产静音，在首个可播放 AU 淡入。
+
+若要从所有活动 XLL 资产都已就绪的第一个 AU 起播，可按以下方式导出上例。等待期间仍处理其他轨道、Core 残差参考、矩阵和增益历史。
+
+```sh
+ooa render film.mkv --stream 1 --dts-native-mix --presentation 0 --dts-start-at-xll --target 2.0 --adapt-bed -o mix.wav
+ooa_streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 --preroll 2
+```
+
+兼容声道与完整资产的时钟或布局不同时，起播需要预卷。例如 48 kHz Core 配 192 kHz 主床，或 5.1 Core 配 7.1 主床。容器剪辑已完整裁去等待段时，文件工具自动预卷。其他情况下，`ooa tracks` 在该节目下给出 `dts_start_option`。按完整床建立预卷矩阵或安排独立 XLL 静音，需要 ExSS 声明完整的扬声器组。中途切流仍需保持可交付的时钟与布局。
+
+`ooa inspect` 按 AU 列出 [`exss_xll` 的四个掩码](../HOST_API.md#exss-0-多资产混音)。`ooa_streams decode` 输出各掩码在正式交付期间的按位或。`fallback_units` 统计至少一条资产使用兼容信号的 AU，`xll_muted_units` 与 `xll_fade_in_units` 只统计整组静音与整组淡入。任一活动 XLL 资产从未交付完整帧时，结束读取报告截断。
+
 ### 混音范围
 
-需启用原生 Core，并具备各参与资产所需的解码器。支持同一时钟、相同样本数的完整贡献，活动 ID 集、编码方式和声道身份在一次连续读取期间保持稳定。带 XLL 的输入取主声道床。兼容回退、等待静音、外部混音、跨 ExSS 和替换声道集仍待支持。输出为具名声道，HD 对象呈现另用专门入口。
+需启用原生 Core，并具备各参与资产所需的解码器。各资产的输出采样率和每 AU 样本数须相同，活动 ID 集、编码方式和声道身份在一次连续读取期间保持稳定。带 XLL 的输入取主声道床。外部混音、跨 ExSS 和替换声道集仍待支持。输出为具名声道，HD 对象呈现另用专门入口。
 
 [离线测试](../../tests/dts_exss_mix.py)用独立解码的波形计算逐样本期望值，覆盖 Core、HRA、带 Core 的 MA、独立 XLL 和 Express，包含三路混合、资产换序、矩阵继承、兼容 Core 传输、MKV、普通与分片 MP4 的裁剪和跳转。商业发行流和厂商混音器互通仍待核验。
 
@@ -292,7 +315,7 @@ ooa render movie.mkv --stream 1 --dts-native-fixed-heights --target 7.1.4 -o hei
 
 ### 从首个无损帧起播
 
-带 Core 的 DTS-HD 音轨可能把一个 XLL 帧分在多个访问单元（AU）中传输。默认的同采样率 MA 主床和动态对象路径会先播放兼容声道。只需无损段时，在 `ooa inspect` 或 `ooa render` 中选用 `--dts-start-at-xll`。此选项适用于 `--dts-native-xll-core`、`--dts-native-fixed-heights` 和 `--dts-native-objects`。
+带 Core 的 DTS-HD 音轨可能把一个 XLL 帧分在多个访问单元（AU）中传输。默认的同采样率 MA 主床和动态对象路径会先播放兼容声道。只需无损段时，在 `ooa inspect` 或 `ooa render` 中选用 `--dts-start-at-xll`。此选项适用于 `--dts-native-xll-core`、`--dts-native-fixed-heights`、`--dts-native-objects` 和[含 XLL 的混音节目](#混音中的-xll-延迟) `--dts-native-mix`。
 
 ```sh
 ooa tracks movie.mkv

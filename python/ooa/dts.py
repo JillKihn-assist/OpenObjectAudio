@@ -101,6 +101,10 @@ class ExssDrcStruct(C.Structure):
     _fields_ = [("requested_percent", U32), ("asset_mask", U32), ("rev2_mask", U32), ("custom_mask", U32)]
 
 
+class ExssXllStruct(C.Structure):
+    _fields_ = [("asset_mask", U32), ("core_mask", U32), ("muted_mask", U32), ("fade_in_mask", U32)]
+
+
 class Info(C.Structure):
     _fields_ = OUT_HEADER + [("profile", U32), ("compatibility_fallback", U32),
                              ("standard_heights", U32), ("access_unit_bytes", U32),
@@ -113,7 +117,7 @@ class Info(C.Structure):
                              ("uhd_default_representation", U32), ("uhd_default_channel_mask", U32),
                              ("uhd_objects", Array), ("uhd_static_metadata", Array), ("uhd_pbr", UhdPbrStruct),
                              ("core_padding_samples", U32), ("reserved_after_padding", U32), ("exss", ExssSelection),
-                             ("exss_asset_mask", U32), ("exss_drc", ExssDrcStruct)]
+                             ("exss_asset_mask", U32), ("exss_drc", ExssDrcStruct), ("exss_xll", ExssXllStruct)]
 
 
 class AceInfo(C.Structure):
@@ -245,6 +249,15 @@ class DtsExssDrc:
 
 
 @dataclass(frozen=True)
+class DtsExssXll:
+    """XLL contributions to one mixed AU. Bit i denotes logical asset i."""
+    asset_mask: int    # Active assets carrying XLL.
+    core_mask: int     # Playing the compatible Core during XLL recovery.
+    muted_mask: int    # Standalone assets waiting for a lossless frame.
+    fade_in_mask: int  # Standalone assets fading in after a stream switch.
+
+
+@dataclass(frozen=True)
 class DtsInfo:
     """Backend profile and the actual presentation delivered for one access unit."""
     profile: str
@@ -279,6 +292,7 @@ class DtsInfo:
     exss_asset: int | None = None  # Lowest active logical ID, independent of descriptor order.
     exss_asset_mask: int | None = None  # For exss_mix, bit i denotes logical asset i.
     exss_drc: DtsExssDrc | None = None
+    exss_xll: DtsExssXll | None = None
 
 
 def _drc_profile(p: UhdDrcProfileStruct) -> DtsUhdDrcProfile:
@@ -390,13 +404,16 @@ class DtsFrame(NativeFrame):
             static_metadata = _uhd_static_metadata(info.uhd_static_metadata)
         exss = info.exss if _has_field(info, "exss") and info.exss.present else None
         # The mask occupies ABI 1.42 tail padding on 64-bit hosts.
-        asset_mask = drc = None
+        asset_mask = drc = xll = None
         if profile == "exss_mix":
             if self.library.abi >= (1, 43) and _has_field(info, "exss_asset_mask"):
                 asset_mask = info.exss_asset_mask
             if self.library.abi >= (1, 44) and _has_field(info, "exss_drc"):
                 values = info.exss_drc
                 drc = DtsExssDrc(values.requested_percent, values.asset_mask, values.rev2_mask, values.custom_mask)
+            if self.library.abi >= (1, 45) and _has_field(info, "exss_xll"):
+                states = info.exss_xll
+                xll = DtsExssXll(states.asset_mask, states.core_mask, states.muted_mask, states.fade_in_mask)
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
                        available, active, fold, declarations, position_ids, static_fields, core_residual,
                        bool(flags & HD_XLL_MUTED), bool(flags & HD_XLL_FADE_IN), scale_mode, scale_mask, scale_codes,
@@ -407,7 +424,8 @@ class DtsFrame(NativeFrame):
                        uhd_pbr=pbr, core_padding_samples=info.core_padding_samples
                        if _has_field(info, "core_padding_samples") else 0,
                        exss_presentation=exss.presentation if exss is not None else None,
-                       exss_asset=exss.asset if exss is not None else None, exss_asset_mask=asset_mask, exss_drc=drc)
+                       exss_asset=exss.asset if exss is not None else None, exss_asset_mask=asset_mask,
+                       exss_drc=drc, exss_xll=xll)
 
     def ace_info(self) -> DtsAceInfo:
         """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
@@ -507,6 +525,8 @@ class DtsReader:
     ABI 1.44 accepts exss_mix_drc_percent (integer 0..100) for that mix.
     None uses the decoder default (100 on ABI 1.44). Zero disables pre-mix
     DRC. DtsInfo.exss_drc identifies the controls used for this AU.
+    ABI 1.45 exposes XLL recovery per mixed asset. DtsInfo.exss_xll
+    identifies the assets playing Core, waiting silently or fading in.
     While XLL is buffering, native_xll_core_v1 and native_hd_objects_v1
     can deliver a same-rate Core or ES bed with compatibility_fallback.
     Read the current frame's speakers. For fixed heights or a higher

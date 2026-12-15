@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sample-level checks for DTS-HD presentations that combine multiple active assets."""
 import argparse
+from itertools import product
 from math import sqrt
 from pathlib import Path
 from struct import iter_unpack, pack
@@ -15,7 +16,8 @@ from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
 from fixtures.dts_embedded import asset, bits, multiplex, split
-from fixtures.dts_mix import Direct, Matrix, core_aux, core_range, drc_mix, mix_au, stereo_mix
+from fixtures.dts_mix import (Direct, Matrix, core_aux, core_range, delayed_mix, drc_mix,
+                              mix_au, stereo_mix, xll_parts)
 
 
 IDENTITY = ((61, 0), (0, 61))
@@ -87,23 +89,24 @@ class MixedAudio(unittest.TestCase):
         report, data = self.decode(units, mode='core')
         return frames(data, report['channels'])
 
-    def compare(self, units, expected, *, index=0, mask=3, ticks=512, rate=48000, percent=None):
+    def compare(self, units, expected, *, index=0, mask=3, ticks=512, rate=48000, percent=None, preroll=0):
         opts = ('--presentation', str(index))
         if percent is not None:
             opts += ('--mix-drc', str(percent))
-        report, data = self.decode(units, *opts)
+        warmup = ('--preroll', str(preroll)) if preroll else ()
+        report, data = self.decode(units, *opts, *warmup)
         self.assertEqual(report['backend_profile'], 'native_exss_mix')
         self.assertEqual((report['presentation'], report['asset_index'], report['asset_mask']),
                          (index, (mask & -mask).bit_length() - 1, mask))
         self.assertEqual((report['sample_rate'], report['frames'], report['channels']),
-                         (rate, ticks * len(units), len(expected[0])))
+                         (rate, ticks * (len(units) - preroll), len(expected[0])))
         decoded = frames(data, report['channels'])
         self.assertEqual(len(decoded), len(expected))
         for i, (actual, reference) in enumerate(zip(decoded, expected)):
             for ch, (value, want) in enumerate(zip(actual, reference)):
                 self.assertAlmostEqual(value, want, delta=2e-7, msg=f'frame {i}, channel {ch}')
-        if len(units) > 1:
-            _, primed = self.decode(units, *opts, '--preroll', '1')
+        if len(units) > preroll + 1:
+            _, primed = self.decode(units, *opts, '--preroll', str(preroll + 1))
             self.assertEqual(primed, data[ticks * report['channels'] * 4:])
         return report
 
@@ -449,6 +452,139 @@ class MixedAudio(unittest.TestCase):
             expected = [(a[0] + l, a[1] + r, *a[2:]) for a, (l, r) in zip(frames(reference, 8), samples)]
             self.compare(units, expected)
 
+    def check_xll(self, report, assets, *, core=0, muted=0, faded=0, counts=(0, 0, 0)):
+        masks = report['exss_xll']
+        self.assertEqual((masks['asset_mask'], masks['core_mask'], masks['muted_mask'], masks['fade_in_mask']),
+                         (assets, core, muted, faded))
+        self.assertEqual((report['fallback_units'], report['xll_muted_units'], report['xll_fade_in_units']),
+                         counts)
+
+    def test_delayed_ma(self):
+        # Only asset 0 needs its compatible Core at startup. Both lossless
+        # copies use the current Core reference for the residual in AU 2.
+        ma = hd(self.root / 'ma-stereo.dts').samples
+        core = self.source([split(ma[0])[0]])
+        lossless = frames(self.decode(ma, mode='xll-core')[1])
+        expected = [(l + a, r + b) for (l, r), (a, b) in zip(core + lossless[512:], lossless)]
+        for external in (False, True):
+            with self.subTest(external=external):
+                units = delayed_mix(ma, external=external)
+                self.check_xll(self.compare(units, expected), 3, core=1, counts=(1, 0, 0))
+                self.check_xll(self.compare(units, expected[512:], preroll=1), 3)
+                self.decode(units[:1], '--presentation', '0', reject=True)
+
+    def test_wider_lossless_bed(self):
+        # A 5.1 compatible Core cannot feed the declared 7.1 mix matrix.
+        # The stereo commentary still advances through the initial AU.
+        ma = hd(self.root / 'fixed.dts').samples
+        main = frames(self.decode(ma, mode='xll-core')[1], 8)
+        expected = [(u[0] + l, u[1] + r, *u[2:]) for u, (l, r) in zip(main, self.source(self.cores))]
+        units = [mix_au(pair, (None, Direct(61)), channels=(8, 2), layouts=(0x84b,))
+                 for pair in zip(xll_parts(ma), self.cores)]
+        self.decode(units, '--presentation', '0', reject=True)
+        self.check_xll(self.compare(units, expected[512:], preroll=1), 1)
+
+    def test_delayed_core_downmix_level(self):
+        # The ES scale describes only the compatible signal. Keep the
+        # same AUX bytes in the Core when the full bed becomes available.
+        ma = hd(self.root / 'ma-stereo.dts').samples[:3]
+        encoded = [core_aux(split(u)[0], (127, 127), 192) + u[192:] for u in ma]
+        units = [mix_au(pair, (None, Direct(61))) for pair in zip(xll_parts(encoded), self.cores)]
+        reference = self.source([split(ma[0])[0]]) + frames(self.decode(ma, mode='xll-core')[1])[512:]
+        expected = [tuple(x + y * (gain(-6) / 32768 if i < 512 else 1) for x, y in zip(a, b))
+                    for i, (a, b) in enumerate(zip(reference, self.source(self.cores)))]
+        self.check_xll(self.compare(units, expected, percent=0), 1, core=1, counts=(1, 0, 0))
+
+    def test_ma_stream_switch(self):
+        # Discard the pending XLL header on a switch, but keep the filter
+        # state of the lossy asset for the first complete residual in AU 2.
+        ma = hd(self.root / 'ma-stereo.dts').samples[:3]
+        parts = xll_parts(ma)[:1] + xll_parts(ma[1:], buffered=False, stream_id=3)
+        units = [mix_au(pair, (None, Direct(61))) for pair in zip(self.cores, parts)]
+        core = self.source([split(u)[0] for u in ma[:2]])
+        lossless = frames(self.decode(ma, mode='xll-core')[1])
+        expected = [(l + a, r + b) for (l, r), (a, b)
+                    in zip(self.source(self.cores), core + lossless[1024:])]
+        self.check_xll(self.compare(units, expected), 2, core=2, counts=(2, 0, 0))
+
+    def test_independent_xll_delays(self):
+        # Asset 0 primes at AU 0 for AU 1. Asset 2 supplies a split header
+        # across three AUs, so its first waveform is due one AU later.
+        ma = hd(self.root / 'ma-stereo.dts').samples
+        first = xll_parts((ma[0], ma[1], ma[3]), kind=17)
+        standalone = (self.root / 'xll-stereo.dts').read_bytes()
+        second = split(standalone)[1]
+        units = []
+        for i, data in enumerate((second[:4], second[4:12], second[12:])):
+            extra = asset(b'', kind=17, static=False, delay=2, offset=None if i else 0, extra=data)
+            units.append(mix_au((first[i], self.cores[i], extra), (None, None, Direct(61)),
+                                masks=(5, 2), order=(2, 1, 0) if i == 1 else (0, 1, 2)))
+        main = frames(self.decode(ma, mode='xll-core')[1])
+        aux = frames(self.decode([standalone], mode='xll')[1])
+        expected = ((0., 0.),) * 512 + main[512:1024] + tuple(
+            (l + a, r + b) for (l, r), (a, b) in zip(main[1536:], aux))
+        self.check_xll(self.compare(units, expected, mask=5), 5, muted=5, counts=(0, 1, 0))
+        self.check_xll(self.compare(units, expected[512:], mask=5, preroll=1), 5, muted=4)
+        # Asset 0 already decoded a complete frame. The other active input
+        # must still complete by EOF and provide all its bytes when due.
+        self.decode(units[:2], '--presentation', '0', reject=True)
+        short = asset(b'', kind=17, static=False, offset=None, extra=second[12:-8])
+        units[2] = mix_au((first[2], self.cores[2], short), (None, None, Direct(61)), masks=(5, 2))
+        self.decode(units, '--presentation', '0', reject=True)
+
+    def test_xll_stream_switch(self):
+        # A standalone transition mutes only the switched input and fades
+        # it back over the next AU. A separate lossy input keeps playing.
+        xll = (self.root / 'xll-stereo.dts').read_bytes()
+        parts = (xll_parts([xll], kind=17, buffered=False) +
+                 xll_parts([xll, xll], kind=17, buffered=False, stream_id=1))
+        wave = frames(self.decode([xll], mode='xll')[1])
+        faded = tuple((l * i / 511, r * i / 511) for i, (l, r) in enumerate(wave))
+        signal = wave + ((0., 0.),) * 512 + faded
+        for both in (False, True):
+            with self.subTest(both=both):
+                main = parts if both else self.cores
+                units = [mix_au(pair, (None, Direct(61))) for pair in zip(main, parts)]
+                expected = [(l + a, r + b) for (l, r), (a, b)
+                            in zip(signal if both else self.source(main), signal)]
+                mask = 3 if both else 2
+                self.check_xll(self.compare(units, expected), mask, muted=mask, faded=mask,
+                               counts=(0, 1, 1) if both else (0, 0, 0))
+                if args.cli:
+                    src = self.root / 'switched.dts'
+                    src.write_bytes(b''.join(units))
+                    report = rows(subprocess.check_output([args.cli, 'inspect', src, '--dts-native-mix',
+                                                           '--presentation', '0'], text=True))
+                    decoded = [r for r in report if r['type'] == 'frame']
+                    self.assertEqual([(r['base_decoded'], r['xll_muted'], r['xll_fade_in']) for r in decoded],
+                                     [(True, False, False), (not both, both, False), (True, False, both)])
+                    self.assertEqual([r['exss_xll']['muted_mask'] for r in decoded], [0, mask, 0])
+                    self.assertEqual([r['exss_xll']['fade_in_mask'] for r in decoded], [0, 0, mask])
+
+    def test_high_rate_preroll(self):
+        # AU 0 alone carries the cross-feed matrix. Later AUs inherit the
+        # routes but use default DRC limits and their own frame coefficients.
+        matrix = Matrix(49, ((0, 61), (61, 0)), limit=1)
+        percent = 35
+        for clock, factor in product((32000, 44100, 48000), (2, 4)):
+            rate = clock * factor
+            ticks = 512 * factor
+            ma = hd(self.root / f'ma-{rate}.dts').samples
+            reference = frames(self.decode(ma, mode='xll-core')[1])[ticks:]
+            scale = gain(-6) / 32768 * drc_gain(-6, percent)
+            send = drc_gain(3, percent)
+            expected = [(l * scale + r * send, r * scale + l * send) for l, r in reference]
+            for delayed in (0, 1):
+                with self.subTest(rate=rate, delayed=delayed):
+                    parts = [xll_parts(ma, buffered=n == delayed) for n in (0, 1)]
+                    units = [mix_au(pair, (None, matrix if i == 0 else None), clock=clock, rates=(rate, rate),
+                                    drc=(127, 127) if i == 0 else (103, 139), order=(i % 2, 1 - i % 2))
+                             for i, pair in enumerate(zip(*parts))]
+                    self.decode(units, '--presentation', '0', reject=True)
+                    report = self.compare(units, expected, rate=rate, ticks=ticks, preroll=1, percent=percent)
+                    self.check_xll(report, 3)
+                    self.check_drc(report, 3, percent=percent)
+
     def test_express(self):
         path = self.root / 'express.dts'
         if not path.exists():
@@ -627,6 +763,135 @@ class MixedAudio(unittest.TestCase):
                 factor = rate // 48000
                 want = b''.join(clip(pcm, a * factor, (a + n) * factor, 2) for a, n in edits)
                 self.check_track(src, 0, want, rate, mask=6)
+
+    def check_xll_ranges(self, src, opts, expected, boundary):
+        dst, cuts = self.root / 'lossless.wav', self.root / 'intervals.txt'
+        cmd = [args.cli, 'render', src, *opts, '--target', '2.0', '--overwrite', '-o', dst]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+        self.assertTrue(frames(wav_payload(dst)) == frames(expected), 'wrong output across XLL acquisition')
+        # Jump back through the acquisition or edit boundary, then repeat.
+        reads = ((len(expected) // 8 - 23, 23), (boundary - 9, 51), (0, 11), (boundary - 9, 51))
+        cuts.write_text(''.join(f'{a} {n}\n' for a, n in reads), encoding='ascii')
+        subprocess.run([*cmd, '--ranges', cuts, '--interval', '256'], check=True, stdout=subprocess.DEVNULL)
+        want = b''.join(clip(expected, a, a + n, 2) for a, n in reads)
+        self.assertTrue(frames(wav_payload(dst)) == frames(want), 'wrong mixed PCM after seek')
+
+    def test_mixed_xll_matroska(self):
+        if not args.cli:
+            self.skipTest('requires file CLI')
+        ma = hd(self.root / 'ma-stereo.dts').samples[:3]
+        _, full = self.decode(ma, mode='xll-core')
+        _, core = self.decode([split(ma[0])[0]], mode='core')
+        standalone = ((self.root / 'xll-stereo.dts').read_bytes(),) * 3
+        _, independent = self.decode(standalone, mode='xll')
+        parts = xll_parts(standalone, kind=17)
+        commentary = tuple(mix_au(pair, (None, Direct(61))) for pair in zip(self.cores, parts))
+        _, primary = self.decode(self.cores, mode='core')
+        opts = ('--dts-native-mix', '--presentation', '0')
+        src = self.root / 'delayed.mkv'
+        # The first two AUs share one packet. Only the waiting contribution
+        # falls back to Core or silence. The other asset plays from sample 0.
+        for units, main, extra, mask, fallback, muted in (
+                (delayed_mix(ma), full, core + full[4096:], 3, 1, 0),
+                (commentary, primary, bytes(4096) + independent[4096:], 2, 0, 2)):
+            with self.subTest(xll_mask=mask):
+                lace = (units[0] + units[1], units[2])
+                src.write_bytes(matroska_tracks([mkv_entry(2)], [(1, 0, lace, 5_000_000, 'ebml', 32)]))
+                row, = rows(subprocess.check_output([args.cli, 'tracks', src], text=True))
+                mix = row['dts_presentations'][0]
+                self.assertTrue(mix['codec_supported'], mix)
+                self.assertEqual(mix['probe'], 'first_lossless_access_unit', mix)
+                self.assertNotIn('dts_start_option', mix)
+                report = rows(subprocess.check_output([args.cli, 'inspect', src, *opts], text=True))
+                decoded = [r for r in report if r['type'] == 'frame']
+                self.assertEqual([f['start_sample'] for f in decoded], [0, 512, 1024])
+                self.assertEqual([f['compatibility_fallback'] for f in decoded], [bool(fallback), False, False])
+                for i, frame in enumerate(decoded):
+                    self.assertTrue(frame['base_decoded'])
+                    self.assertEqual(frame['exss_xll'], dict(asset_mask=mask, core_mask=0 if i else fallback,
+                                                            muted_mask=0 if i else muted, fade_in_mask=0))
+                pcm = b''.join(pack('<ff', x + l, y + r) for (x, y), (l, r) in zip(frames(main), frames(extra)))
+                self.check_xll_ranges(src, opts, clip(pcm, 0, 1296, 2), 512)
+                self.check_xll_ranges(src, (*opts, '--dts-start-at-xll'), clip(pcm, 512, 1296, 2), 512)
+
+    def test_mixed_xll_programme_boundaries(self):
+        if not args.cli:
+            self.skipTest('requires file CLI')
+        ma = hd(self.root / 'ma-stereo.dts').samples[:3]
+        opts = ('--dts-native-mix', '--presentation', '0')
+        # Only programme 2 (the immediate MA asset alone) has a full frame.
+        prefix = self.root / 'prefix.mkv'
+        prefix.write_bytes(matroska_tracks([mkv_entry(2)], [(1, 0, delayed_mix(ma)[0], 0)]))
+        row, = rows(subprocess.check_output([args.cli, 'tracks', prefix], text=True))
+        self.assertEqual([p['codec_supported'] for p in row['dts_presentations']], [False, False, True])
+        # Table 5-4 AMODE 10 has no supported Core layout. Only programme 1
+        # requires that asset's compatible audio while its XLL is buffered.
+        first = bytearray(ma[0])
+        first[7] |= 2  # AMODE 2 -> 10
+        delayed = xll_parts((bytes(first), *ma[1:]))
+        units = tuple(mix_au(parts, (None, Direct(61), Direct(61)), masks=(3, 5))
+                      for parts in zip(self.cores, self.alt, delayed))
+        src = self.root / 'arrangement.mkv'
+        src.write_bytes(matroska_tracks([mkv_entry(2)], [(1, 0, units, 0, 'ebml', 32)]))
+        row, = rows(subprocess.check_output([args.cli, 'tracks', src], text=True))
+        normal, unsupported = row['dts_presentations']
+        self.assertTrue(normal['codec_supported'], normal)
+        self.assertFalse(unsupported['codec_supported'], unsupported)
+        self.assertEqual(unsupported['diagnostic']['message'], 'unsupported_dts_core_arrangement')
+        # A delayed inactive asset must never move the selected Core mix's origin.
+        src = self.root / 'inactive.dts'
+        src.write_bytes(b''.join(units))
+        report = rows(subprocess.check_output([args.cli, 'inspect', src, *opts], text=True))
+        self.assertEqual([r['start_sample'] for r in report if r['type'] == 'frame'], [0, 512, 1024])
+        result = subprocess.run([args.cli, 'inspect', src, *opts, '--dts-start-at-xll'], capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+
+    def test_mixed_xll_movie_edits(self):
+        if not args.cli:
+            self.skipTest('requires file CLI')
+        src = self.root / 'delayed.mp4'
+        start = '--dts-start-at-xll'
+        for rate, shift in ((96000, 1), (192000, 2)):
+            ma = hd(self.root / f'ma-{rate}.dts').samples
+            _, full = self.decode(ma, mode='xll-core')
+            reference = b''.join(pack('<ff', 2 * x, 2 * y) for x, y in frames(full))
+            # Asset 0 is immediately available. Asset 1 needs AU 0 to
+            # prime both its XLL buffer and its Core residual filter.
+            pairs = zip(xll_parts(ma, buffered=False), xll_parts(ma))
+            units = tuple(mix_au(pair, (None, Direct(61)), rates=(rate, rate),
+                                 order=(i % 2, 1 - i % 2)) for i, pair in enumerate(pairs))
+            raw = self.root / 'delayed.dts'
+            raw.write_bytes(b''.join(units))
+            self.check_xll_ranges(raw, ('--dts-native-mix', '--presentation', '0', start),
+                                  clip(reference, 512 << shift, 1536 << shift, 2), 512 << shift)
+            ddts = pack('>IIIBIHB', rate, 0, 0, 24, shift << 30 | 21 << 25 | 31 << 18, 2, 0x80)
+            for begin, fragmented in ((511, False), (544, True)):
+                with self.subTest(rate=rate, begin=begin):
+                    edits = ((begin, 400), (1040, 464))
+                    track = Track(units, 512, rate, ddts, 48000, edits, fourcc=b'dtsh')
+                    data, positions = movie(pcm_track(), track, movie_clock=48000,
+                                            fragmented=fragmented, fragment_size=1)
+                    src.write_bytes(data)
+                    row = rows(subprocess.check_output([args.cli, 'tracks', src], text=True))[1]
+                    mix = row['dts_presentations'][0]
+                    self.assertTrue(mix['codec_supported'], mix)
+                    self.assertEqual((mix['probe'], mix['sample_rate'], mix.get('dts_start_option')),
+                                     ('first_lossless_access_unit', rate, start if begin < 512 else None), mix)
+                    opts = ('--stream', '1', '--dts-native-mix', '--presentation', '0')
+                    if begin < 512:
+                        rejected = subprocess.run([args.cli, 'inspect', src, *opts], capture_output=True)
+                        self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                        opts += (start,)
+                    header, first, second, end = rows(subprocess.check_output([args.cli, 'inspect', src, *opts],
+                                                                             text=True))
+                    for item in (mix, header):
+                        self.assertEqual((item['xll_preroll_aus'], item['xll_preroll_samples']), (1, 512 << shift))
+                    self.assertEqual([f['source_byte'] for f in (first, second)], positions[1][1:])
+                    self.assertEqual([(f['au'], f['start_sample']) for f in (first, second)],
+                                     [(1, 512 << shift), (2, 1024 << shift)])
+                    self.assertEqual(end['frames'], 2)
+                    spans = [clip(reference, max(a, 512) << shift, (a + n) << shift, 2) for a, n in edits]
+                    self.check_xll_ranges(src, opts, b''.join(spans), len(spans[0]) // 8)
 
 
 if __name__ == '__main__':

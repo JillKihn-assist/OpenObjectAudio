@@ -2,6 +2,7 @@
 #include "core_subbands.hpp"
 #include "core_huffman.hpp"
 #include "crc.hpp"
+#include "speaker_masks.hpp"
 #ifdef OOA_HAVE_DTS_HRA
 #include "core_xbr.hpp"
 #endif
@@ -102,30 +103,6 @@ void read_rev2_aux(CoreBands& output, std::span<const std::uint8_t> bytes,
         output.drc = {.count = groups, .revision = 1};
         std::copy_n(data.begin() + index, groups, output.drc.codes.begin());
         return;
-    }
-}
-
-constexpr SpeakerRole es_order[]{SpeakerRole::centre, SpeakerRole::front_left, SpeakerRole::front_right,
-                                 SpeakerRole::surround_left, SpeakerRole::surround_right, SpeakerRole::back_centre};
-
-// TS 102 114 Table 5-4. The transmitted order also defines the number
-// of primary channels in the coding header. LFE is coded separately.
-std::span<const SpeakerRole> primary_order(unsigned mode) {
-    using enum SpeakerRole;
-    static constexpr SpeakerRole programmes[]{centre, centre};
-    static constexpr SpeakerRole stereo[]{front_left, front_right};
-    static constexpr SpeakerRole front[]{centre, front_left, front_right};
-    static constexpr SpeakerRole rear[]{centre, front_left, front_right, back_centre};
-    switch (mode) {
-    case 0: return std::span(front).first<1>();
-    case 1: return programmes;
-    case 2: case 3: case 4: return stereo;
-    case 5: return front;
-    case 6: return std::span(rear).subspan<1>();
-    case 7: return rear;
-    case 8: return std::span(es_order).subspan<1, 4>();
-    case 9: return std::span(es_order).first<5>();
-    default: throw "unsupported_dts_core_arrangement"sv;
     }
 }
 
@@ -376,7 +353,8 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
     if (pcm == 4 || pcm == 7) throw "invalid_dts_core_resolution"sv;
     output.es = (pcm & 1) != 0; // Table 5-17: matrixed surrounds.
     const auto mode = frame.audio_mode;
-    output.roles = primary_order(mode);
+    output.roles = core_primary_order(mode);
+    if (output.roles.empty()) throw "unsupported_dts_core_arrangement"sv;
     output.sum_front = bits.read(1) || mode == 3;
     output.sum_surround = bits.read(1);
     bits.read(4); // DIALNORM/UNSPEC, before any playback gain.

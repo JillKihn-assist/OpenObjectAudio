@@ -56,6 +56,12 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
                 printf("Pre-mix DRC requested %u%%, assets 0x%x, Rev2 0x%x, custom 0x%x\n",
                        metadata.exss_drc.requested_percent, metadata.exss_drc.asset_mask,
                        metadata.exss_drc.rev2_mask, metadata.exss_drc.custom_mask);
+            if (api->abi_minor >= 45 && metadata.profile == OOA_DTS_EXSS_MIX &&
+                metadata.written_size >= offsetof(ooa_dts_info, exss_xll) + sizeof(metadata.exss_xll) &&
+                metadata.exss_xll.asset_mask)
+                printf("XLL assets 0x%x, compatible Core 0x%x, muted 0x%x, fading in 0x%x\n",
+                       metadata.exss_xll.asset_mask, metadata.exss_xll.core_mask,
+                       metadata.exss_xll.muted_mask, metadata.exss_xll.fade_in_mask);
             if (metadata.profile == OOA_DTS_UHD_ACE) {
                 ooa_dts_ace_info ace = {.struct_size = sizeof(ace)};
                 if (api->dts_ace_frame_info(frame, &ace) != OOA_OK) {
@@ -93,7 +99,7 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
     printf("%" PRIu64 " AUs, %" PRIu64 " samples, %" PRIu64 " overhead AUs, %" PRIu64 " fallback AUs\n",
            packets, samples, heights, fallback);
     if (muted || faded)
-        printf("Standalone XLL: %" PRIu64 " muted AUs, %" PRIu64 " fade-in AUs\n", muted, faded);
+        printf("XLL: %" PRIu64 " muted AUs, %" PRIu64 " fade-in AUs\n", muted, faded);
     if (padding) printf("Core alignment: %" PRIu64 " samples included\n", padding);
     if (explicit_folds || position_folds || component_folds || mixed_folds)
         printf("HD object folds: %" PRIu64 " explicit AUs, %" PRIu64 " approximate position AUs, "

@@ -1170,6 +1170,7 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     unsigned rate{};
     std::uint64_t frames{}, units{}, fallbacks{}, heights{}, warmed{}, xll_muted{}, xll_faded{};
     unsigned drc_assets{}, drc_rev2{}, drc_custom{};
+    unsigned xll_assets{}, core_mask{}, muted_mask{}, fade_in_mask{};
     while (input.next()) {
         const auto size = input.parse(dts::inspect_programmes).consumed_bytes;
         const auto au = input.view().first(size);
@@ -1192,6 +1193,11 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
             drc_assets |= report.asset_mask;
             drc_rev2 |= report.rev2_mask;
             drc_custom |= report.custom_mask;
+            const auto& xll = decoder.xll_report();
+            xll_assets |= xll.asset_mask;
+            core_mask |= xll.core_mask;
+            muted_mask |= xll.muted_mask;
+            fade_in_mask |= xll.fade_in_mask;
         }
         if (!units) {
             rate = block.sample_rate;
@@ -1202,7 +1208,7 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         } else if (profile != block.profile) profile = DtsPcmProfile::unknown;
         if (block.standard_heights) ++heights;
         if (block.compatibility_fallback) ++fallbacks;
-        if constexpr (std::is_same_v<Decoder, dts::XllBedDecoder>) {
+        if constexpr (requires { decoder.muted(); decoder.fade_in(); }) {
             if (decoder.muted()) ++xll_muted;
             if (decoder.fade_in()) ++xll_faded;
         }
@@ -1230,10 +1236,13 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         summary << R"(,"asset_mask":)" << decoder.asset_mask()
                 << R"(,"exss_drc":{"requested_percent":)" << decoder.drc_report().requested_percent
                 << R"(,"asset_mask":)" << drc_assets << R"(,"rev2_mask":)" << drc_rev2
-                << R"(,"custom_mask":)" << drc_custom << '}';
+                << R"(,"custom_mask":)" << drc_custom << '}'
+                << R"(,"exss_xll":{"asset_mask":)" << xll_assets
+                << R"(,"core_mask":)" << core_mask << R"(,"muted_mask":)" << muted_mask
+                << R"(,"fade_in_mask":)" << fade_in_mask << '}';
     }
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
-    if constexpr (std::is_same_v<Decoder, dts::XllBedDecoder>)
+    if constexpr (requires { decoder.muted(); decoder.fade_in(); })
         summary << R"(,"xll_muted_units":)" << xll_muted << R"(,"xll_fade_in_units":)" << xll_faded;
     summary << R"(,"fallback_units":)" << fallbacks
               << R"(,"height_units":)" << heights

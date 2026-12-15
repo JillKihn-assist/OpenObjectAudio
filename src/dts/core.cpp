@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "core.hpp"
+#include "speaker_masks.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -31,23 +32,6 @@ void remove_back_centre(std::span<CorePlane, 3> surrounds) {
             samples[i] = static_cast<std::int32_t>(std::clamp<std::int64_t>(samples[i] - fold, -8388608, 8388607));
         }
     }
-}
-
-// Table 7-10. The Core arrangement determines complete speaker groups.
-bool matches_core(const HdLayout& layout, std::span<const SpeakerRole> roles, bool has_lfe) {
-    unsigned groups = has_lfe ? 0x008 : 0;
-    for (const auto role : roles) {
-        switch (role) {
-        case centre: groups |= 0x001; break;
-        case front_left: case front_right: groups |= 0x002; break;
-        case surround_left: case surround_right: groups |= 0x004; break;
-        case back_centre: groups |= 0x010; break;
-        case side_left: case side_right: groups |= 0x800; break;
-        case rear_left: case rear_right: groups |= 0x040; break;
-        default: return false;
-        }
-    }
-    return layout.channels == roles.size() + has_lfe && (!layout.groups || layout.groups == groups);
 }
 
 // ExSS navigation has already bounded each component. Select the whole
@@ -213,7 +197,7 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
     const auto roles = bands.roles;
     if ((use_external || core_asset) &&
         (extension_layout_.rate != rate || !extension_layout_.matches(unit, frames, rate) ||
-         !matches_core(extension_layout_, roles, frame.lfe != 0)))
+         !matches_core(extension_layout_.channels, extension_layout_.groups, roles, frame.lfe != 0)))
         throw std::string_view("invalid_dts_extension_layout");
     if (rate_ && (double_rate ? filters96_.size() : filters_.size()) != roles.size())
         throw std::string_view("unsupported_dts_core_channel_change");

@@ -120,9 +120,11 @@ void add_core(std::span<const CorePlane> core, SpeakerRole role, const xll::Chan
     }
 }
 
-// TS 102 114 §7.5. A standalone AU awaiting its lossless payload still
-// occupies one ExSS interval. Only an explicit speaker map can bind it.
-DtsPcmResult mute_interval(const HdLayout& layout) {
+} // namespace
+
+// TS 102 114 §7.5. A waiting AU still occupies one ExSS interval.
+// Only an explicit speaker map can bind it.
+DtsPcmResult xll_interval(const HdLayout& layout) {
     const auto frames = exss_samples(layout.duration, layout.clock, layout.rate);
     if (!frames) return {.error = "fractional XLL sample count", .failure = Failure::corrupt};
     if (*frames > 8192 || layout.rate > 192000 || layout.channels > Downmix::max_channels)
@@ -140,10 +142,10 @@ DtsPcmResult mute_interval(const HdLayout& layout) {
     result.sample_rate = layout.rate;
     result.channels = layout.channels;
     result.frames = *frames;
-    result.pcm.resize(result.frames * result.channels);
     return result;
 }
 
+namespace {
 DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const HdLayout& layout,
                         std::span<const CorePlane> core) try {
     const auto& asset = unit.asset();
@@ -272,7 +274,11 @@ DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes b
         return {.error = error, .failure = Failure::unsupported};
     if (waiting_) {
         if (preroll) return {};
-        if (!unit.has_core()) return mute_interval(layout_);
+        if (!unit.has_core()) {
+            auto interval = xll_interval(layout_);
+            interval.pcm.resize(interval.frames * interval.channels);
+            return interval;
+        }
         return {.error = "initial XLL delay requires Core playback or preroll", .failure = Failure::unsupported};
     }
     auto result = decode_selected(unit, exss, {});

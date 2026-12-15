@@ -158,12 +158,13 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `exss_presentation`、`exss_asset` | ABI 1.42 起，显式选择的 ExSS 0 节目索引及对应的逻辑资产 ID。多资产混音时 `exss_asset` 为最低活动 ID。默认选择或旧库返回 `None` |
 | `exss_asset_mask` | ABI 1.43 起，`exss_mix` 帧中参与混音的逻辑资产掩码，位 0 对应 ID 0。其他呈现和旧库返回 `None` |
 | `exss_drc` | ABI 1.44 起，`exss_mix` 帧返回 [DtsExssDrc](#exss-混音前动态范围压缩)，标明请求比例和本帧采用的压缩系数来源。其他呈现、旧库或短视图返回 `None` |
+| `exss_xll` | ABI 1.45 起，`exss_mix` 帧返回 [DtsExssXll](#exss-混音中的-xll-延迟)，按逻辑资产 ID 标明本帧的 XLL 播放状态。其他呈现、旧库或短视图返回 `None` |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。非 UHD 的声道呈现和 ABI 1.11 之前的库在这两个字段上均给出 `None`。UHD 类型 0 的声道床保留对象 ID。
 
 DTS-HD 对象呈现从 ABI 1.15 起提供 `hd_declarations` 与 `hd_position_ids`，从 ABI 1.16 起提供 `hd_static_fields` 与 `hd_core_residual`。纯声道床、UHD 或旧版结构中缺失的字段返回 `None`。
 
-`xll_muted` 与 `xll_fade_in` 为互斥的布尔标志。其他呈现及 ABI 1.25 之前的库在这两项上均返回 `False`。
+`xll_muted` 与 `xll_fade_in` 为互斥的布尔标志，适用于独立 XLL 和 ExSS 混音。在混音中，只有所有活动资产都静音等待或都在淡入时，对应的整帧标志才为 `True`。单路状态见 `exss_xll`。
 
 ABI 1.28 起，`uhd_xll` 帧提供从 `uhd_presentation_count` 到 `uhd_waveform_count` 的五个字段。其他呈现及旧库在这五项上均返回 `None`。
 
@@ -202,6 +203,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求每个 AU 带有受支持的 C
 | `library.can_select_dts_exss_presentation()` | `dts_exss_presentation_selection` | ABI 1.42 且至少一个原生 ExSS 解码器可用。所选解码器的能力须另行查询 |
 | `library.can_decode_dts_native_exss_mix()` | `dts_native_exss_mix` | ABI 1.43。查询 `OOA_DTS_NATIVE_CORE` 并核对库版本 |
 | `library.can_set_dts_exss_mix_drc()` | `dts_exss_mix_drc` | ABI 1.44，支持设置 ExSS 多资产混音前的动态范围压缩比例 |
+| `library.can_decode_dts_exss_mix_xll()` | `dts_exss_mix_xll` | ABI 1.45，支持 ExSS 混音中各路 XLL 的跨包缓冲 |
 | `library.can_decode_dts_native_xll()` | `dts_native_xll` | ABI 1.25。单独查询 `OOA_DTS_NATIVE_XLL`，对应独立 XLL 声道解码 |
 | `library.can_clone_dts_native_xll()` | `dts_native_xll_clone` | ABI 1.25。`OOA_DTS_NATIVE_XLL` 与 `OOA_SCENE_CLONEABLE` 按位或，同时检查 `dts_clone` 入口 |
 
@@ -265,6 +267,23 @@ if library.can_set_dts_exss_mix_drc():
 `DtsExssDrc.requested_percent` 保留请求值。三个掩码的位号对应逻辑资产 ID。`asset_mask` 标出提供自身压缩系数的资产，`rev2_mask` 标出其中使用 Rev2 系数的资产，`custom_mask` 标出提供共用自定义系数的混音阶段。请求 0% 时三个掩码均为零。完整的参与混音资产集合见 `DtsInfo.exss_asset_mask`。
 
 未指定比例时可继续使用 ABI 1.43 原有的多资产混音。显式指定比例且库缺少该能力时会抛出 `ooa.CapabilityError`，其 `feature` 为 `"dts_exss_mix_drc"`。布尔值和非整数会触发 `TypeError`，越界比例或与其他呈现搭配会触发 `ValueError`。
+
+#### ExSS 混音中的 XLL 延迟
+
+ABI 1.45 起，混音器按逻辑资产 ID 分别缓冲跨包的 XLL 帧。等待时，时钟与声道布局匹配的兼容 Core 可以继续播放，独立 XLL 保留该时段并静音。其余资产按原时钟参与混音。
+
+若兼容 Core 与目标采样率或声道布局不同，直接播放等待区间会得到 `unsupported`。请在首次 `push()` 或 `decode()` 前按顺序向 `reader.preroll()` 传入这段区间内的完整 AU。预卷保留各路解码和混音历史，`start_sample` 与 `source_byte_offset` 指向预卷后的首个输出 AU。
+
+`frame.dts_info().exss_xll` 返回四个整数掩码，每个掩码的第 `i` 位对应逻辑资产 `i`。
+
+| 掩码 | 置位含义 |
+| --- | --- |
+| `asset_mask` | 参与本次混音且携带 XLL |
+| `core_mask` | 等待 XLL 期间交付兼容 Core |
+| `muted_mask` | 独立 XLL 等待数据或切流，当前贡献静音 |
+| `fade_in_mask` | 独立 XLL 切流后首个可播放 AU 正在淡入 |
+
+例如，资产 0 已经播放无损音频，资产 1 是仍在等待的独立 XLL，则 `asset_mask == 0b11`、`muted_mask == 0b10`，`frame.info().base_decoded` 仍为真。混音的 `compatibility_fallback` 只表示有资产正在播放兼容 Core。若某一路从起始等待直到结束都未交付完整 XLL 帧，读取器在排空时报告 `truncated`。
 
 ### 独立 XLL 声道床
 

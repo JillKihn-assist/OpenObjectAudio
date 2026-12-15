@@ -167,6 +167,7 @@ struct ooa_dts_reader {
     bool missing_xll() const noexcept {
 #ifdef OOA_HAVE_DTS_CORE
         if (native) return native->missing_xll();
+        if (mix) return mix->missing_xll();
 #endif
         return xll && xll->missing_xll();
     }
@@ -429,6 +430,10 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
         metadata.exss_asset_mask = r.mix->asset_mask();
         const auto& drc = r.mix->drc_report();
         metadata.exss_drc = {drc.requested_percent, drc.asset_mask, drc.rev2_mask, drc.custom_mask};
+        const auto& xll = r.mix->xll_report();
+        metadata.exss_xll = {xll.asset_mask, xll.core_mask, xll.muted_mask, xll.fade_in_mask};
+        if (r.mix->muted()) metadata.hd_au_flags |= OOA_DTS_HD_XLL_MUTED;
+        if (r.mix->fade_in()) metadata.hd_au_flags |= OOA_DTS_HD_XLL_FADE_IN;
     }
 #endif
     metadata.standard_heights = pcm.standard_heights;

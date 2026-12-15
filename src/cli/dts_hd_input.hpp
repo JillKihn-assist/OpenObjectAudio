@@ -23,6 +23,7 @@ struct DtsHdUnit {
     unsigned core_rate{}, core_frames{}, construction{};
     unsigned asset_index{}, asset_mask{};
     std::optional<DtsSampleEntry> directory_entry{};
+    bool mix_preroll{};
     bool requires_presentation() const { return directory_entry.has_value(); }
     unsigned samples_at(unsigned rate, unsigned nominal) const;
     unsigned output_rate(DtsHdKind selected) const {
@@ -40,7 +41,7 @@ struct DtsXllStart {
     bool audible{};
 };
 DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optional<unsigned> stream,
-                                   std::optional<unsigned> presentation = {});
+                                   std::optional<unsigned> presentation, DtsHdKind kind);
 
 // The demuxer counts complete AUs before distributing Matroska padding.
 // The scene reader consumes one AU at a time, keeping the packet location
@@ -52,6 +53,7 @@ class DtsHdInput {
     unsigned sample_rate() const { return input_.sample_rate(); }
     unsigned current_frames() const { return frames_; }
     bool needs_xll_preroll(DtsHdKind selected) const {
+        if (selected == DtsHdKind::mix) return mix_preroll_;
         return pending_xll_ && (selected == DtsHdKind::fixed_heights || (selected == DtsHdKind::ma && high_rate_));
     }
     std::span<const uint8_t> next();
@@ -67,7 +69,7 @@ class DtsHdInput {
     const std::vector<Window> &windows() const { return windows_; }
 
   private:
-    bool variable_clock_{}, pending_xll_{}, high_rate_{};
+    bool variable_clock_{}, pending_xll_{}, high_rate_{}, mix_preroll_{};
     unsigned frames_{};
     TimedAudioInput input_;
     std::span<const uint8_t> packet_, remaining_;

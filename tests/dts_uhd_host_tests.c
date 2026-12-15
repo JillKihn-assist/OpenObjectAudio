@@ -517,6 +517,10 @@ static void selection(const char* dir, uint8_t* data) {
         const size_t drc = offsetof(ooa_dts_info, exss_drc);
         if (room > drc && room < drc + sizeof(view.exss_drc)) room = drc;
 #endif
+#if OOA_ABI_MINOR >= 45
+        const size_t xll = offsetof(ooa_dts_info, exss_xll);
+        if (room > xll && room < xll + sizeof(view.exss_xll)) room = xll;
+#endif
         CHECK(view.written_size == (n < active ? old : n < ids_end ? active : room - room % sizeof(uint32_t)));
         CHECK(view.required_size == info.required_size);
         CHECK(view.profile == OOA_DTS_UHD_XLL && view.access_unit_bytes > 0);
