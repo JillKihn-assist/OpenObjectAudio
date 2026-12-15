@@ -7,6 +7,14 @@
 
 namespace ooa::dts {
 
+// TS 102 114 F.4.2.3. Convert a parsed ExSS interval to the asset's
+// sample clock, including intervals with only a partial contribution.
+inline std::optional<unsigned> exss_samples(unsigned duration, unsigned clock, unsigned rate) noexcept {
+    const auto ticks = std::uint64_t{duration} * rate;
+    if (!clock || ticks % clock) return {};
+    return static_cast<unsigned>(ticks / clock);
+}
+
 struct HdLayout {
     unsigned clock{}, duration{}, channels{}, groups{}, rate{}, bits{};
 

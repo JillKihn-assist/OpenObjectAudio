@@ -12,23 +12,37 @@ struct CorePlane {
     std::vector<std::int32_t> samples; // Signed Q23 on the Core sample clock.
 };
 
+// The ExSS packet can be complete even when the lossless contribution
+// due on its clock is short. Both Core and standalone readers report it
+// at the framing stage.
+inline DtsPcmResult packet_failure(std::string_view error) {
+    using Failure = DtsDecodeFailure;
+    const auto failure = error.starts_with("unsupported_") ? Failure::unsupported :
+                         error.starts_with("truncated_") ? Failure::framing : Failure::corrupt;
+    return {.error = error, .failure = failure};
+}
+
 // Resolve the lossless frame on the current Core clock before selecting
 // the reference filter bank or decoding any height or object extension.
 class XllBedDecoder {
 public:
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit);
     [[nodiscard]] std::string_view preroll(std::span<const std::uint8_t> access_unit);
+    [[nodiscard]] DtsPcmResult standalone(std::span<const std::uint8_t> access_unit, bool preroll);
     [[nodiscard]] std::string_view select(DtsAccessUnitResult& unit, std::span<const std::uint8_t>& exss);
     [[nodiscard]] DtsPcmResult decode_selected(const DtsAccessUnitResult& unit,
         std::span<const std::uint8_t> exss, std::span<const CorePlane> core);
     const HdLayout& layout() const noexcept { return layout_; }
     bool waiting() const noexcept { return waiting_; }
+    bool muted() const noexcept { return waiting_; }
+    bool fade_in() const noexcept { return fade_in_; }
+    bool missing_xll() const noexcept { return waiting_ && !delivered_; }
     void reset() noexcept { *this = {}; }
 
 private:
-    DtsPcmResult consume(std::span<const std::uint8_t> access_unit, bool preroll);
+    DtsPcmResult consume(std::span<const std::uint8_t> access_unit, bool preroll, bool standalone_only);
     HdLayout layout_;
-    bool waiting_{};
+    bool waiting_{}, fade_pending_{}, fade_in_{}, delivered_{};
     XllBuffer buffer_;
 };
 

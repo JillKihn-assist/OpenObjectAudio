@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/dts/core.hpp"
 #include "fixtures/dts_xch.hpp"
-#include "fixtures/dts_xll_buffer.hpp"
+#include "fixtures/dts_xll_standalone.hpp"
 
+#include <algorithm>
 #include <array>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 using namespace ooa;
@@ -87,10 +89,75 @@ void independent() {
     const auto second = reader.decode(end);
     CHECK(first && second && first.pcm[0] == 10000 * 0x1p-23f && second.pcm[0] == 20000 * 0x1p-23f);
     reader.reset();
-    CHECK(!reader.decode(lead));
+    const auto muted = reader.decode(lead);
+    CHECK(muted && reader.muted() && reader.missing_xll() && !reader.fade_in());
+    CHECK(muted.frames == 512 && muted.sample_rate == 48000 && muted.speakers == first.speakers);
+    CHECK(muted.pcm == std::vector<float>(1024, 0));
+    CHECK(reader.decode(rest).pcm == first.pcm && !reader.muted() && !reader.missing_xll());
+    // One due frame has been consumed, but the next header is split.
+    auto copy = reader;
     reader.reset();
+    CHECK(copy.decode(end).pcm == second.pcm);
     CHECK(reader.decode(pbr::packet({}, join(a, View(b).first(8)), {.channels=2})).pcm == first.pcm);
     CHECK(reader.decode(end).pcm == second.pcm);
+}
+
+void long_delay() {
+    // More than eight bits of delay, with a single split frame. Exercising
+    // the last AU both ways distinguishes waiting from a late truncation.
+    constexpr unsigned delay = 260;
+    const auto data = standalone::waveform(2, 1);
+    dts::XllBedDecoder reader;
+    for (unsigned i = 0; i < delay; ++i) {
+        const auto unit = pbr::packet({}, View(data).subspan(4 * i, 4),
+                                      {.channels=2, .static_fields=!i, .sync=!i, .delay=delay});
+        const auto muted = reader.decode(unit);
+        CHECK(muted && reader.muted() && reader.missing_xll());
+        CHECK(muted.pcm.size() == 1024 && std::ranges::all_of(muted.pcm, [](float v) { return v == 0; }));
+    }
+    auto truncated = reader;
+    const auto rest = View(data).subspan(4 * delay);
+    constexpr pbr::Header continuation{.static_fields=false, .sync=false};
+    const auto actual = reader.decode(pbr::packet({}, rest, continuation));
+    const auto full = dts::XllBedDecoder{}.decode(pbr::packet({}, data, {.channels=2}));
+    CHECK(actual && full && actual.pcm == full.pcm && !reader.missing_xll());
+    const auto failed = truncated.decode(pbr::packet({}, rest.first(rest.size()-1), continuation));
+    CHECK(!failed && failed.failure == DtsDecodeFailure::framing && failed.pcm.empty());
+    truncated.reset();
+    CHECK(!truncated.missing_xll() && !truncated.muted());
+    CHECK(!truncated.decode(pbr::packet({}, rest, continuation)));
+}
+
+void switches() {
+    const auto units = standalone::switched();
+    dts::XllBedDecoder reader;
+    const auto normal = reader.decode(units[0]);
+    CHECK(normal && !reader.fade_in());
+    CHECK(reader.decode(units[1]) && reader.muted());
+    auto copy = reader;
+    // Switch a second time before the first stream's fade can run.
+    for (auto i : {4, 5}) {
+        const auto quiet = reader.decode(units[i]);
+        CHECK(quiet && reader.muted() && !reader.missing_xll() && !reader.fade_in());
+        CHECK(quiet.pcm == std::vector<float>(8 * 512, 0));
+    }
+    const auto resumed = [&](dts::XllBedDecoder& branch, unsigned index) {
+        for (auto au : {index, index + 1}) {
+            const auto frame = branch.decode(units[au]);
+            CHECK(frame && !branch.muted() && branch.fade_in() == (au == index));
+            // The first channel in the 7.1 mask is C. FL is coded second.
+            for (unsigned i = 0; i < 512; ++i) {
+                const auto raw = static_cast<int>(au * 10000 + 2 * 1301 + i) * (i % 2 ? -1 : 1);
+                const auto gain = au == index ? float(i) / 511 : 1.0f;
+                CHECK(frame.pcm.at(8 * i) == raw * 0x1p-23f * gain);
+            }
+        }
+    };
+    resumed(reader, 6);
+    resumed(copy, 2);
+    CHECK(reader.decode(units[1]) && reader.muted()); // Switch back, then cancel the fade.
+    reader.reset();
+    CHECK(reader.decode(units[0]).pcm == normal.pcm && !reader.fade_in() && !reader.muted());
 }
 
 void boundaries() {
@@ -126,5 +193,7 @@ int main() {
     schedule();
     es_recovery();
     independent();
+    long_delay();
+    switches();
     boundaries();
 }

@@ -127,6 +127,30 @@ void add_core(std::span<const CorePlane> core, SpeakerRole role, const xll::Chan
     }
 }
 
+// TS 102 114 §7.5. A standalone AU awaiting its lossless payload still
+// occupies one ExSS interval. Only an explicit speaker map can bind it.
+DtsPcmResult mute_interval(const HdLayout& layout) {
+    const auto frames = exss_samples(layout.duration, layout.clock, layout.rate);
+    if (!frames) return {.error = "fractional XLL sample count", .failure = Failure::corrupt};
+    if (*frames > 8192 || layout.rate > 192000 || layout.channels > Hierarchy::max_channels)
+        return {.error = "unsupported XLL mute interval", .failure = Failure::unsupported};
+    DtsPcmResult result;
+    unsigned groups{};
+    for (const auto& channel : order) {
+        if (!(channel.group & layout.groups)) continue;
+        groups |= channel.group;
+        result.speakers.push_back(channel.role);
+    }
+    if (groups != layout.groups || result.speakers.size() != layout.channels)
+        return {.error = "XLL mute requires a complete ExSS speaker map", .failure = Failure::unsupported};
+    result.profile = DtsPcmProfile::hd_ma;
+    result.sample_rate = layout.rate;
+    result.channels = layout.channels;
+    result.frames = *frames;
+    result.pcm.resize(result.frames * result.channels);
+    return result;
+}
+
 DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const HdLayout& layout,
                         std::span<const CorePlane> core) try {
     const auto& asset = unit.hd.assets[0];
@@ -260,38 +284,62 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
 } // namespace
 
 DtsPcmResult XllBedDecoder::decode(xll::Bytes bytes) {
-    return consume(bytes, false);
+    return consume(bytes, false, false);
 }
 
 std::string_view XllBedDecoder::preroll(xll::Bytes bytes) {
-    return consume(bytes, true).error;
+    return consume(bytes, true, false).error;
 }
 
-DtsPcmResult XllBedDecoder::consume(xll::Bytes bytes, bool preroll) try {
+DtsPcmResult XllBedDecoder::standalone(xll::Bytes bytes, bool preroll) {
+    return consume(bytes, preroll, true);
+}
+
+DtsPcmResult XllBedDecoder::consume(xll::Bytes bytes, bool preroll, bool standalone_only) try {
     auto unit = inspect_dts_access_unit(bytes, true);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
+    if (standalone_only && unit.has_core())
+        return {.error = "standalone XLL expects ExSS without Core", .failure = Failure::unsupported};
     auto exss = bytes.subspan(unit.exss_offset);
     if (const auto error = select(unit, exss); !error.empty())
         return {.error = error, .failure = Failure::unsupported};
     if (waiting_) {
         if (preroll) return {};
+        if (!unit.has_core()) return mute_interval(layout_);
         return {.error = "initial XLL delay requires Core playback or preroll", .failure = Failure::unsupported};
     }
-    return decode_selected(unit, exss, {});
+    auto result = decode_selected(unit, exss, {});
+    if (!result) return result;
+    delivered_ |= !preroll;
+    // The first due AU after a standalone stream change ramps from
+    // zero to unity. A cold start has no transition to fade.
+    if (fade_pending_) {
+        fade_pending_ = false;
+        fade_in_ = true;
+        for (unsigned i = 0; i < result.frames; ++i) {
+            const float gain = static_cast<float>(i) / static_cast<float>(result.frames - 1);
+            for (unsigned c = 0; c < result.channels; ++c)
+                result.pcm[i * result.channels + c] *= gain;
+        }
+    }
+    return result;
 } catch (std::string_view error) {
-    return {.error = error, .failure = error.starts_with("unsupported_") ? Failure::unsupported : Failure::corrupt};
+    return packet_failure(error);
 }
 
 std::string_view XllBedDecoder::select(DtsAccessUnitResult& unit, xll::Bytes& exss) {
     if (!unit.has_hd()) return "expected an XLL extension substream";
     if (const auto error = configure_hd(unit, layout_); !error.empty()) return error;
     auto& asset = unit.hd.assets[0];
-    exss = buffer_.select(asset, exss);
+    const auto selection = buffer_.select(asset, exss);
+    exss = selection.frame;
     if (!matches_components(unit, static_cast<unsigned>(DtsHdComponentKind::xll)))
         return "unsupported_dts_xll_components";
     waiting_ = exss.empty();
+    fade_in_ = false;
+    fade_pending_ = !unit.has_core() && (selection.switched || fade_pending_);
     return {};
 }
 

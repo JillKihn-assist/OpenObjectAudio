@@ -275,9 +275,7 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
     if (result && !preroll) delivered_xll_ = true;
     return result;
 } catch (std::string_view error) {
-    const auto failure = error.starts_with("unsupported_") ? Failure::unsupported :
-                         error.starts_with("truncated_") ? Failure::framing : Failure::corrupt;
-    return {.error = error, .failure = failure};
+    return packet_failure(error);
 }
 
 } // namespace ooa::dts

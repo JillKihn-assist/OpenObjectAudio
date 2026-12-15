@@ -2,7 +2,7 @@
 #include "fixtures/dts_mode1.hpp"
 #include "fixtures/dts_xbr.hpp"
 #include "fixtures/dts_xch.hpp"
-#include "fixtures/dts_xll_buffer.hpp"
+#include "fixtures/dts_xll_standalone.hpp"
 #include "fixtures/dts_xxch.hpp"
 #include "fixtures/dts_uhd_object_stream.hpp"
 #include "fixtures/dts_uhd_multipoint.hpp"
@@ -194,6 +194,19 @@ int main(int argc, char** argv) {
     mode1::append(prefetched, pbr::packet(base, ahead));
     mode1::append(prefetched, pbr::packet(base, xll.subspan(100), {.sync = false}));
     write("d4-pbr-prefetch.dts", prefetched, 1);
+    const auto independent = standalone::waveform(2, 0);
+    write("xll-stereo.dts", pbr::packet({}, independent, {.channels=2}), 1);
+    write("xll-short.dts", pbr::packet({}, pbr::View(independent).first(8), {.channels=2}), 1);
+    write("xll-residual.dts", pbr::packet({}, standalone::waveform(2, 0, true), {.channels=2}), 1);
+    Bytes xll_delay, xll_switch, xll_96;
+    for (const auto& au : standalone::delayed()) mode1::append(xll_delay, au);
+    for (const auto& au : standalone::switched()) mode1::append(xll_switch, au);
+    for (unsigned i = 0; i < 3; ++i)
+        mode1::append(xll_96, pbr::packet({}, standalone::waveform(2, i, false, true),
+                                          {.channels=2, .static_fields=i == 0, .rate_code=13}));
+    write("xll-delay.dts", xll_delay, 1);
+    write("xll-switch.dts", xll_switch, 1);
+    write("xll-96.dts", xll_96, 1);
     // AU 2 fits the signed 24-bit domain with the incoming position ramp.
     // Decoded in isolation the inverse fold exceeds negative full scale.
     Bytes ramp;

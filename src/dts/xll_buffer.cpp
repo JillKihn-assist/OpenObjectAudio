@@ -11,7 +11,7 @@ XllBuffer::XllBuffer(const XllBuffer& source)
       queue_(source.queue_.begin() + source.consumed_, source.queue_.end()),
       partial_(source.partial_ - source.consumed_) {}
 
-Bytes XllBuffer::select(DtsHdAsset& asset, Bytes exss) {
+XllBuffer::Selection XllBuffer::select(DtsHdAsset& asset, Bytes exss) {
     using namespace std::string_view_literals;
     auto& component = asset.components[0];
     if (asset.component_count != 1 || component.kind != DtsHdComponentKind::xll)
@@ -24,7 +24,7 @@ Bytes XllBuffer::select(DtsHdAsset& asset, Bytes exss) {
     auto offset = component.sync_offset;
     if (!synced_) {
         // A cold seek can land in the tail of an earlier lossless frame.
-        if (!component.sync_present) return {};
+        if (!component.sync_present) return {{}, transition};
         incoming = incoming.subspan(offset);
         offset = 0;
         synced_ = true;
@@ -42,7 +42,7 @@ Bytes XllBuffer::select(DtsHdAsset& asset, Bytes exss) {
     if (!delay_ && queue_.empty() && component.sync_present &&
         !component.sync_offset && component.byte_count == asset.xll.byte_count) {
         asset.xll_delay_frames = 0;
-        return transition ? Bytes{} : exss;
+        return {transition ? Bytes{} : exss, transition};
     }
 
     // Only the remainder after consuming this AU counts against the
@@ -73,6 +73,6 @@ Bytes XllBuffer::select(DtsHdAsset& asset, Bytes exss) {
         asset.xll_delay_frames = 0;
     }
     if (bytes.size() - consumed_ > capacity_) throw "dts_xll_buffer_capacity"sv;
-    return transition ? Bytes{} : bytes.first(consumed_);
+    return {transition ? Bytes{} : bytes.first(consumed_), transition};
 }
 } // namespace ooa::dts

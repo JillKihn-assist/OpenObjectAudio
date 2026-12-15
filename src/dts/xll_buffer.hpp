@@ -19,8 +19,12 @@ public:
 
     // Select the lossless frame due for this AU. On success the component
     // and NAVI offsets refer to the returned view until the next call.
-    // An empty view means the lossy stream alone is due.
-    std::span<const std::uint8_t> select(DtsHdAsset& asset, std::span<const std::uint8_t> exss);
+    // An empty view schedules a Core interval or a standalone mute.
+    struct Selection {
+        std::span<const std::uint8_t> frame;
+        bool switched;
+    };
+    Selection select(DtsHdAsset& asset, std::span<const std::uint8_t> exss);
 
 private:
     std::optional<unsigned> stream_;

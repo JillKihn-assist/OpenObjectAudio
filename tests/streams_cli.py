@@ -21,6 +21,22 @@ def swap(data):
     return bytes(out)
 
 
+def xll_ramps(order, count, frames, muted, faded):
+    """Independent Q23 ramps in playback order, indexed by the AU when due."""
+    sample = struct.Struct('<f')
+    row = struct.Struct(f'<{len(order)}f')
+    pcm = bytearray()
+    for au in range(count):
+        if au in muted:
+            pcm += bytes(frames * row.size)
+            continue
+        for i in range(frames):
+            gain = sample.unpack(sample.pack(i / (frames - 1)))[0] if au in faded else 1
+            scale = (-gain if i % 2 else gain) / 2**23
+            pcm += row.pack(*((1301 * (ch + 1) + 10000 * au + i) * scale for ch in order))
+    return pcm
+
+
 class DtsFiles(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -208,6 +224,48 @@ class StreamFiles(unittest.TestCase):
         expected = [(-1 if i % 2 else 1) * (1301 * c + i) / 2**23
                     for i in range(512) for c in (2, 3, 1, 4, 5, 6, 7, 8)]
         self.assertEqual(self.dst.read_bytes(), struct.pack('<4096f', *expected))
+
+    def test_standalone_xll_continuity(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        stereo = (0, 1)
+        cases = [('stereo', stereo, 1, 512, (), (), (0,)),
+                 ('96', stereo, 3, 1024, (), (), (0, 1)),
+                 ('delay', (1, 2, 0, 5, 3, 4), 3, 512, (0,), (), (0, 1)),
+                 ('switch', (1, 2, 0, 3, 6, 7, 4, 5), 8, 512, (1, 4, 5), (2, 6), (0, 1, 2, 3, 5, 6, 7))]
+        for name, order, count, frames, muted, faded, cuts in cases:
+            src = self.src.parent / f'xll-{name}.dts'
+            reference = xll_ramps(order, count, frames, muted, faded)
+            for start in cuts:
+                with self.subTest(source=name, preroll=start):
+                    args = ('--preroll', str(start)) if start else ()
+                    output = subprocess.check_output([TOOL, 'decode', 'dts-xll', src, self.dst, *args])
+                    pcm = self.dst.read_bytes()
+                    self.dst.unlink()
+                    info = json.loads(output)
+                    self.assertEqual((info['sample_rate'], info['channels'], info['frames'], info['fallback_units']),
+                                     (frames * 48000 // 512, len(order), (count - start) * frames, 0))
+                    self.assertEqual((info['access_units'], info.get('preroll_units', 0)), (count - start, start))
+                    self.assertEqual((info['xll_muted_units'], info['xll_fade_in_units']),
+                                     (sum(i >= start for i in muted), sum(i >= start for i in faded)))
+                    self.assertTrue(pcm == reference[start * frames * len(order) * 4:],
+                                    'XLL ramp, mute or fade differs from the authored signal')
+
+    def test_standalone_xll_rollback(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        delayed = (self.src.parent / 'xll-delay.dts').read_bytes()
+        switched = (self.src.parent / 'xll-switch.dts').read_bytes()
+        waiting = delayed[:self.invoke('dts', delayed)[0]['bytes']]
+        # Only the preroll contains a playable AU. The exported AU changes ID.
+        transition = switched[:self.invoke('dts', switched)[2]['offset']]
+        for name, data, skip in [('waiting', waiting, 0), ('only preroll', transition, 1),
+                                 ('truncated last AU', switched[:-1], 0),
+                                 ('missing core', (self.src.parent / 'xll-residual.dts').read_bytes(), 0)]:
+            with self.subTest(case=name):
+                self.src.write_bytes(data)
+                result = subprocess.run([TOOL, 'decode', 'dts-xll', self.src, self.dst,
+                                         '--preroll', str(skip)], capture_output=True)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertFalse(result.stdout or self.dst.exists())
 
     def test_hd_extension_and_compatibility_inspection(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)

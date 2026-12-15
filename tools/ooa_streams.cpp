@@ -764,7 +764,7 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     DtsPcmProfile profile{};
     std::vector<SpeakerRole> roles;
     unsigned rate{};
-    std::uint64_t frames{}, units{}, fallbacks{}, heights{}, warmed{};
+    std::uint64_t frames{}, units{}, fallbacks{}, heights{}, warmed{}, xll_muted{}, xll_faded{};
     while (input.next()) {
         const auto size = input.parse(inspect_dts_access_unit).consumed_bytes;
         const auto au = input.view().first(size);
@@ -791,6 +791,10 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         } else if (profile != block.profile) profile = DtsPcmProfile::unknown;
         if (block.standard_heights) ++heights;
         if (block.compatibility_fallback) ++fallbacks;
+        if constexpr (std::is_same_v<Decoder, dts::XllBedDecoder>) {
+            if (decoder.muted()) ++xll_muted;
+            if (decoder.fade_in()) ++xll_faded;
+        }
         write_pcm(output, block.pcm);
         frames += block.frames;
         ++units;
@@ -805,6 +809,8 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     summary << R"({"format":"f32le","backend_profile":")" << backend
               << R"(","access_units":)" << units;
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
+    if constexpr (std::is_same_v<Decoder, dts::XllBedDecoder>)
+        summary << R"(,"xll_muted_units":)" << xll_muted << R"(,"xll_fade_in_units":)" << xll_faded;
     summary << R"(,"fallback_units":)" << fallbacks
               << R"(,"height_units":)" << heights
               << R"(,"sample_rate":)" << rate << R"(,"frames":)" << frames

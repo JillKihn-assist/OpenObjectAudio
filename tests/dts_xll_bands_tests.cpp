@@ -4,6 +4,7 @@
 #include "fixtures/dts_xll_buffer.hpp"
 
 #include <stdexcept>
+#include <vector>
 
 namespace {
 using namespace ooa;
@@ -145,6 +146,12 @@ void stereo_192k() {
     const auto rest = pbr::packet({}, pbr::View(frame).subspan(8), {.static_fields=false, .sync=false});
     CHECK(delayed.preroll(lead).empty());
     CHECK(delayed.decode(rest).pcm == out.pcm);
+    delayed.reset();
+    const auto quiet = delayed.decode(lead);
+    CHECK(quiet && delayed.muted() && delayed.missing_xll());
+    CHECK(quiet.sample_rate == 192000 && quiet.frames == 2048 && quiet.speakers == out.speakers);
+    CHECK(quiet.pcm == std::vector<float>(4096, 0));
+    CHECK(delayed.decode(rest).pcm == out.pcm && !delayed.fade_in() && !delayed.missing_xll());
     CHECK(out.speakers[0] == SpeakerRole::front_left && out.speakers[1] == SpeakerRole::front_right);
 
     // FFmpeg 9.1 +bitexact, signed 16-bit PCM at the history tail,
