@@ -5,7 +5,6 @@
 #endif
 
 #include "fixtures/dts_uhd_multipoint.hpp"
-#include "fixtures/dts_uhd_groups.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -306,7 +305,23 @@ void presentation_dependencies() {
     CHECK(cleared && !cleared.metadata.groups.front().active && cleared.frame->data().elements.size() == 1);
     CHECK(cleared.frame->data().elements.front().id == ElementId{1 + 256 * 15});
 
-    CHECK(stream.decode(packet(true, {main, main}), 0).error == "unsupported_dts_uhd_split_presentation");
+    // Tables 6-2 and 7-2 pass the dependent AP mask to each chunk.
+    // The same LSB selects each chunk's first packed object.
+    const auto dependent = [](unsigned first_id, unsigned second_id, unsigned signal) {
+        auto b = header(false, {first_id, second_id});
+        b.put(1, 0);
+        source(b, signal, {100});
+        source(b, signal, {140});
+        return b.data;
+    };
+    aps[1].object_masks[0] = 1;
+    const auto paired = stream.decode(packet(true, {dependent(7, 8, 0), main, dependent(9, 10, 1)}), 0);
+    CHECK(paired && paired.frame->data().elements.size() == 3);
+    CHECK(paired.frame->data().elements[0].id == ElementId{1 + 256 * 7});
+    CHECK(paired.frame->data().elements[1].id == ElementId{1 + 256 * 9});
+    aps[1].object_masks[0] = 0;
+
+    CHECK(stream.decode(packet(true, {base.data, main, main}), 0).error == "duplicate_dts_uhd_object");
     CHECK(stream.decode(packet(true, {base.data, top(2, 15)}), 0).error == "invalid_dts_uhd_presentation_index");
     CHECK(stream.decode(packet(true, {base.data, top(1, 7)}), 0).error == "duplicate_dts_uhd_object");
     CHECK(stream.decode(packet(false, {}), 512).stage == DtsUhdSceneStage::timeline);
@@ -342,7 +357,7 @@ void presentation_dependencies() {
     CHECK(DtsUhdSceneDecoder(ids).decode(directory.frame, epoch, 0).error ==
           "unsupported_dts_uhd_distributed_metadata");
 
-    // A newly requested payload cannot inherit a skipped AP's history.
+    // A new ID can join a previously dormant AP between syncs.
     const auto valid = packet(true, {base.data, main, top(2, 21)});
     directory = stream.probe.probe_frame(valid, true);
     DtsUhdSceneDecoder late_reader(std::bitset<256>().set(23));
@@ -350,6 +365,14 @@ void presentation_dependencies() {
     const auto late = packet(false, {top(2, 23, false)});
     directory = stream.probe.probe_frame(late, true);
     CHECK(directory.status == DtsProbeStatus::frame_ready);
+    const auto joined = late_reader.decode(directory.frame, epoch, 512);
+    CHECK(joined && joined.presentation_mask == 4 && joined.frame->data().elements.size() == 1);
+    CHECK(joined.frame->data().elements.front().id == ElementId{1 + 256 * 23});
+    // The same late definition follows a sync with unsupported distributed
+    // parameters. The earlier frame can play, but AP 2 cannot be reconstructed.
+    directory = stream.probe.probe_frame(separate, true);
+    CHECK(late_reader.decode(directory.frame, epoch, 0));
+    directory = stream.probe.probe_frame(late, true);
     CHECK(late_reader.decode(directory.frame, epoch, 512).error == "unsupported_dts_uhd_late_presentation");
 
     // Exercise the high mask bit and all 31 direct dependencies at once.
@@ -370,6 +393,115 @@ void presentation_dependencies() {
     aps.resize(1);
     auto sole = stream.decode(packet(true, {base.data}), 0);
     CHECK(sole && !sole.selectable_mask && sole.presentation_index == 0 && sole.presentation_mask == 1);
+}
+
+void metadata_partitions() {
+    using namespace dts_uhd_fixture::group_data;
+    Stream stream;
+    const auto packet = [](bool sync, std::vector<Bytes> metadata) {
+        auto [common, set] = dts_uhd_fixture::xll();
+        return uhd_fixture::frame(sync, std::move(metadata),
+            {{2, 0x40, std::move(common), sync}, {3, 0x41, std::move(set), sync}}, true, 512, 2, 0, {{}}, true);
+    };
+
+    auto left = header(true, {7, 224});
+    source(left, 0, {100});
+    left.put(2, 1); members(left, {7}, 1); left.put(1, 0);
+    auto right = header(true, {11});
+    source(right, 1, {140});
+    CHECK(stream.decode(packet(true, {left.data, right.data}), 0));
+    // An omitted member keeps its binding when only the group is updated.
+    auto group = header(false, {224});
+    group.put(5, 0b10100);
+    const auto next = stream.decode(packet(false, {group.data}), 512);
+    CHECK(next && next.frame->data().elements.size() == 1);
+    CHECK(next.frame->data().elements.front().id == ElementId{1 + 256 * 11});
+    auto moved = header(false, {224});
+    moved.put(2, 3); members(moved, {11}, 1); moved.put(1, 0);
+    CHECK(stream.decode(packet(false, {moved.data}), 1024).error == "unsupported_dts_uhd_group_partition");
+
+    auto cross = header(true, {225});
+    cross.put(2, 3); members(cross, {7}, 1); cross.put(1, 0);
+    CHECK(stream.decode(packet(true, {left.data, cross.data, right.data}), 0).error ==
+          "invalid_dts_uhd_group_reference");
+
+    const auto scaled = [](unsigned object, unsigned wave, unsigned code) {
+        auto b = header(false, {object});
+        b.put(1, 1); b.put(5, code); b.put(5, 0);
+        source(b, wave, {120});
+        return b.data;
+    };
+    Stream diagnostic;
+    const auto gains = packet(true, {scaled(7, 0, 19), scaled(11, 1, 19)});
+    auto parsed = diagnostic.probe.probe_frame(gains, true);
+    const auto scene = diagnostic.decoder.inspect_unscaled(parsed.frame, epoch, 0);
+    CHECK(scene && scene.metadata.presentation_scale && scene.metadata.presentation_scale->at(0) == 19);
+    CHECK(stream.decode(packet(true, {scaled(7, 0, 19), scaled(11, 1, 25)}), 0).error ==
+          "unsupported_dts_uhd_conflicting_scales");
+    CHECK(stream.decode(packet(true, {scaled(7, 0, 19), right.data}), 0).error ==
+          "unsupported_dts_uhd_conflicting_scales");
+
+    // An explicitly selected object has no dependency on the other
+    // chunk's ambiguous type 7 convention. A later merged payload with
+    // an unresolved predictor must not be read as a fresh registration.
+    auto ambiguous = header(true, {7});
+    dts_uhd_fixture::ambiguous_source(ambiguous);
+    auto target = header(true, {13});
+    source(target, 0, {100}, 60, false);
+    const auto isolated = packet(true, {target.data, ambiguous.data});
+    CHECK(stream.decode(isolated, 0).error == "unsupported_dts_uhd_source_index_width");
+    Stream selected;
+    selected.decoder = DtsUhdSceneDecoder(std::bitset<256>().set(13));
+    auto selection = selected.decode(isolated, 0);
+    CHECK(selection && selection.frame->data().elements.size() == 1 && selection.catalogue_ids[7]);
+    CHECK(selection.frame->data().elements[0].id == ElementId{1 + 256 * 13});
+    auto hold = header(false, {13});
+    hold.put(5, 0b11000);
+    auto foreign = header(false, {7});
+    foreign.put(5, 0b11000);
+    selection = selected.decode(packet(false, {foreign.data, hold.data}), 512);
+    CHECK(selection && selection.frame->data().elements.size() == 1);
+    auto combined = header(false, {7, 13});
+    combined.put(5, 0b11000); combined.put(5, 0b11000);
+    CHECK(selected.decode(packet(false, {combined.data}), 1024).error == "unsupported_dts_uhd_object_history");
+    CHECK(selected.decode(packet(true, {target.data, right.data}), 0));
+
+    // Selecting 15 leaves group 224 silent. Its dynamic members still
+    // have to survive when the decoder skips an unrelated type 7 chunk.
+    auto independent = header(true, {15});
+    source(independent, 0, {100});
+    auto tree = header(true, {7, 11, 224});
+    source(tree, 0, {100}, 60, false);
+    source(tree, 1, {140}, 60, false);
+    tree.put(2, 3); members(tree, {7, 11}, 3); tree.put(1, 0);
+    auto members_held = header(false, {7, 11});
+    members_held.put(5, 0b11000); members_held.put(5, 0b11000);
+    auto unrelated = header(false, {13});
+    dts_uhd_fixture::ambiguous_source(unrelated);
+    selected.decoder = DtsUhdSceneDecoder(std::bitset<256>().set(15));
+    CHECK(selected.decode(packet(true, {independent.data, tree.data}), 0));
+    const auto retained = selected.decode(packet(false, {members_held.data, unrelated.data}), 512);
+    CHECK(retained && retained.metadata.sources.size() == 3 && retained.catalogue_ids[13]);
+    CHECK(retained.frame->data().elements.size() == 1);
+    CHECK(retained.frame->data().elements.front().id == ElementId{1 + 256 * 15});
+
+    // Type 7 width is first resolved in the *second* predictive chunk.
+    // Retrying with the wider index must replay the first registration too.
+    auto triplet = header(true, {7});
+    source(triplet, 1, {100, 120, 140}, 60, false, true, 6);
+    auto fixed = header(true, {11});
+    source(fixed, 0, {120});
+    CHECK(stream.decode(packet(true, {triplet.data, fixed.data}), 0));
+    auto added = header(false, {5});
+    source(added, 0, {100});
+    auto update = header(false, {7});
+    update.put(3, 7); update.put(1, 0); update.put(3, 0); // Hold gain, update a single point.
+    update.put(2, 2); update.put(1, 1); update.put(5, 12); update.put(1, 0);
+    update.put(2, 1);
+    const auto changed = stream.decode(packet(false, {added.data, update.data}), 512);
+    CHECK(changed && changed.metadata.index_width == DtsUhdIndexWidth::count);
+    CHECK(changed.metadata.sources.size() == 5 && changed.metadata.sources[0].object_id == 5);
+    CHECK(changed.metadata.sources[2].smoothing_code == 12 && changed.metadata.sources[2].points[0].active);
 }
 
 void rejected_bindings() {
@@ -401,6 +533,7 @@ int main() try {
     prediction_boundaries();
     shared_waveform();
     presentation_dependencies();
+    metadata_partitions();
     rejected_bindings();
     return 0;
 } catch (const std::exception& error) {

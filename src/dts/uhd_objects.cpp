@@ -9,6 +9,7 @@
 #include <bit>
 #include <bitset>
 #include <cmath>
+#include <ranges>
 #include <utility>
 
 namespace ooa {
@@ -132,7 +133,7 @@ struct Object {
 
     // Tables 7-32 and 7-34. An omitted point inherits the *last* point,
     // including across frames. Inherited static objects consume no bits.
-    void append(unsigned id, Fields& f, bool inherited, DtsUhdObjectFrame& out) {
+    void append(unsigned id, Fields& f, bool inherited, DtsUhdObjectFrame& out, bool emit) {
         const bool start = sources.empty();
         if (!inherited) {
             if (!f.read(1)) throw "unsupported_dts_uhd_renderer_type"sv;
@@ -148,6 +149,7 @@ struct Object {
                 if (const auto code = f.update(first, gain_present, 6)) gain = gain_for(*code);
                 positions(f, first);
             }
+            if (!emit) continue;
             for (unsigned i = 0; i < sources.size(); ++i) {
                 if (offset == 0) {
                     const auto waveform = multipoint ? first_waveform : first_waveform + i;
@@ -173,6 +175,7 @@ struct Object {
 struct Group {
     bool fixed{}, active{};
     std::vector<unsigned> members;
+    std::bitset<256> local_static; // Earlier static definitions known to share the group chunk.
     std::uint32_t mask{};
 
     void read(Fields& f) {
@@ -199,6 +202,7 @@ struct DtsUhdObjects::State {
     std::array<Object, group_start> objects{};
     std::array<Group, 256 - group_start> groups{};
     std::vector<unsigned> group_order;
+    bool partitioned{};
     std::bitset<256> explicit_active;
     std::optional<DtsUhdScaleCodes> presentation_scale;
 
@@ -206,33 +210,77 @@ struct DtsUhdObjects::State {
         return id < group_start ? objects[id].fixed : groups[id - group_start].fixed;
     }
 
-    void resolve(std::vector<unsigned> packed, const std::bitset<256>& listed,
-                 bool has_chunk, const std::bitset<256>* selection, DtsUhdObjectFrame& result) {
-        // Static groups are omitted from the predictive directory. Insert
-        // them after their surviving predecessors, not at stale numeric
-        // offsets: new groups can precede a parent's existing children.
-        auto slot = packed.begin();
+    void order_groups(std::vector<unsigned> packed, const std::bitset<256>& listed,
+                      std::array<unsigned, 256>& location, bool has_chunk) {
+        bool inherited = false;
         for (auto id : group_order) {
-            if (listed[id]) {
-                const auto it = std::find(slot, packed.end(), id);
-                if (it != packed.end()) slot = it + 1;
-            } else if (fixed(id)) {
-                slot = packed.insert(slot, id) + 1;
-            } else {
+            if (listed[id]) continue;
+            if (fixed(id)) inherited = true;
+            else {
                 if (!has_chunk) throw "missing_dts_uhd_object_metadata"sv;
                 groups[id - group_start] = {};
             }
         }
-        group_order = std::move(packed);
+        if (!inherited && !partitioned) {
+            group_order = std::move(packed);
+            return;
+        }
+
+        // §7.3.2. An omitted parent can connect two otherwise independent
+        // branches. All transmitted members of a connected hierarchy must
+        // reside in the same chunk, including indirect descendants.
+        std::array<unsigned, 256> parent{};
+        const auto root = [&](unsigned id) {
+            while (parent[id]) id = parent[id];
+            return id;
+        };
+        const auto connect = [&](unsigned id, unsigned member) {
+            const auto head = root(id), other = root(member);
+            if (other == head) return;
+            if (location[head] && location[other] && location[head] != location[other])
+                throw "invalid_dts_uhd_group_reference"sv;
+            if (location[other]) location[head] = location[other];
+            parent[other] = head;
+        };
+
+        // The old order supplies priority for inherited masks. Current
+        // within-chunk order and children-before-parent take precedence.
+        // There are at most 32 groups and each is visited once.
+        std::array<unsigned, 256 - group_start> before{};
+        for (std::size_t i = 1; i < packed.size(); ++i)
+            if (location[packed[i - 1]] == location[packed[i]]) before[packed[i] - group_start] = packed[i - 1];
+        std::bitset<256> visiting, done;
+        std::vector<unsigned> ordered;
+        const auto visit = [&](const auto& self, unsigned id) -> void {
+            if (done[id]) return;
+            const auto& group = groups[id - group_start];
+            if (visiting[id] || group.members.empty()) throw "invalid_dts_uhd_group_reference"sv;
+            visiting.set(id);
+            if (auto prior = before[id - group_start]) self(self, prior);
+            for (auto member : group.members) {
+                if (member >= group_start) self(self, member);
+                connect(id, member);
+            }
+            ordered.push_back(id);
+            done.set(id);
+        };
+        for (auto id : group_order)
+            if (listed[id] || fixed(id)) visit(visit, id);
+        for (auto id : packed) visit(visit, id);
+        group_order = std::move(ordered);
+    }
+
+    void resolve(const std::bitset<256>* selection, DtsUhdObjectFrame& result, bool emit) {
         if (group_order.empty() && !selection) return;
 
         // §7.8.11.1: an object named by any group ignores its standalone
         // default. Resolve into a per-frame copy so that a later membership
         // change can reveal that default again.
         std::bitset<256> available, active;
-        for (const auto& source : result.sources) {
-            available.set(source.object_id);
-            active.set(source.object_id, source.active);
+        for (unsigned id = 0; id < objects.size(); ++id) {
+            if (objects[id].sources.empty()) continue;
+            available.set(id);
+            active.set(id, objects[id].active);
         }
         for (auto id : group_order) {
             const auto& group = groups[id - group_start];
@@ -247,6 +295,7 @@ struct DtsUhdObjects::State {
         // Tables 6-7, 7-2: an explicit list replaces all defaults before
         // expansion. ID lookup also covers inherited static entries when
         // a predictive frame omits or reorders them.
+        if (!emit) return;
         if (selection) active = *selection;
 
         // Table 7-3: evaluate parents before children. The first encoded
@@ -265,36 +314,38 @@ struct DtsUhdObjects::State {
         }
     }
 
-    DtsUhdObjectFrame decode(Fields& f, std::span<const std::uint8_t> ids, bool sync, bool selectable,
-                             std::optional<std::uint32_t> mask,
-                             const std::bitset<256>& selected,
-                             std::unique_ptr<State>* checkpoint) {
+    void sync_header(Fields& f, bool selectable, bool first) {
+        if (selectable) {
+            // Table 7-5 is repeated in each selectable 0x01 header.
+            // §7.5.1 gives no priority between tables of the same AP.
+            DtsUhdScaleCodes codes{};
+            for (auto& code : codes)
+                if (f.read(1)) code = f.read(5);
+            if (!first && codes != presentation_scale.value_or(DtsUhdScaleCodes{}))
+                throw "unsupported_dts_uhd_conflicting_scales"sv;
+            if (std::any_of(codes.begin(), codes.end(), [](auto code) { return code.has_value(); }))
+                presentation_scale = codes;
+            if (f.read(1)) throw "unsupported_dts_uhd_distributed_metadata"sv;
+        }
+        if (f.read(1)) throw "unsupported_dts_uhd_studio_metadata"sv;
+    }
+
+    DtsUhdObjectFrame decode(Fields& f, std::span<const dts::ObjectChunk> chunks, bool sync,
+                             bool selectable, std::optional<std::uint32_t> mask,
+                             const std::bitset<256>& selected, bool emit) {
         DtsUhdObjectFrame result{.duration_ticks = duration_ticks};
         std::bitset<256> seen;
+        std::array<unsigned, 256> location{};
         std::vector<unsigned> packed;
-        const bool has_chunk = !ids.empty();
-        if (has_chunk) {
-            if (sync && selectable) {
-                // Table 7-5 interleaves presence flags and five-bit codes.
-                // All flags clear selects decoder-derived scaling.
-                DtsUhdScaleCodes codes{};
-                for (auto& code : codes)
-                    if (f.read(1)) code = f.read(5);
-                if (std::any_of(codes.begin(), codes.end(), [](auto code) { return code.has_value(); }))
-                    presentation_scale = codes;
-                if (f.read(1)) throw "unsupported_dts_uhd_distributed_metadata"sv;
-            }
-            if (sync) {
-                if (f.read(1)) throw "unsupported_dts_uhd_studio_metadata"sv;
-            } else if (checkpoint) {
-                // Only new objects or registered type 7 objects can introduce
-                // a source index. Ordinary type 6 motion updates stay in place.
-                const auto may_index = [&](unsigned id) {
-                    return id < group_start && (objects[id].multipoint || objects[id].sources.empty());
-                };
-                if (std::any_of(ids.begin(), ids.end(), may_index))
-                    *checkpoint = std::make_unique<State>(*this);
-            }
+        partitioned |= chunks.size() > 1;
+        unsigned block{};
+        for (const auto& chunk : chunks) {
+            ++block;
+            f.bits = chunk.body;
+            if (sync) sync_header(f, selectable, block == 1);
+            if (chunk.directory_only) continue;
+            std::bitset<256> local, fixed_here;
+            const auto ids = chunk.packed();
             for (unsigned i = 0; i < ids.size(); ++i) {
                 const auto id = ids[i];
                 if (seen[id] || fixed(id)) throw "duplicate_dts_uhd_object"sv;
@@ -302,27 +353,44 @@ struct DtsUhdObjects::State {
                 // Omitted static IDs retain their last transmitted flag.
                 if (mask) explicit_active.set(id, i < 32 && ((*mask >> i) & 1u));
                 if (id < group_start) {
-                    objects[id].append(id, f, false, result);
+                    objects[id].append(id, f, false, result, emit);
                 } else {
                     auto& group = groups[id - group_start];
                     group.read(f);
-                    for (auto member : group.members)
-                        if (!seen[member] && !fixed(member)) throw "invalid_dts_uhd_group_reference"sv;
+                    // §7.3.2 requires a preceding member in this chunk.
+                    // For an omitted static member keep the prior association,
+                    // never infer it from a chunk's position in the frame.
+                    for (auto member : group.members) {
+                        if (local[member]) continue;
+                        if (seen[member] || !fixed(member)) throw "invalid_dts_uhd_group_reference"sv;
+                        if (partitioned && !group.local_static[member])
+                            throw "unsupported_dts_uhd_group_partition"sv;
+                        group.local_static.set(member);
+                    }
+                    group.local_static |= fixed_here;
                     packed.push_back(id);
                 }
+                location[id] = block;
+                local.set(id);
+                if (fixed(id)) fixed_here.set(id);
                 seen.set(id);
             }
             // §6.3.7 permits reserved fields before the chunk boundary.
         }
+        // Resolve inheritance and retire missing dynamic IDs only once
+        // for the complete AP, independently of the physical chunk order.
+        const bool has_chunk = !chunks.empty();
         for (unsigned id = 0; id < objects.size(); ++id) {
             auto& object = objects[id];
             if (seen[id] || object.sources.empty()) continue;
-            if (object.fixed) object.append(id, f, true, result);
-            else if (has_chunk) object = {}; // Table 7-16: deregister missing dynamic IDs.
+            if (object.fixed) {
+                if (emit) object.append(id, f, true, result, true);
+            } else if (has_chunk) object = {}; // Table 7-16: deregister missing dynamic IDs.
             else throw "missing_dts_uhd_object_metadata"sv;
         }
         const auto* selection = selected.any() ? &selected : mask ? &explicit_active : nullptr;
-        resolve(std::move(packed), seen, has_chunk, selection, result);
+        if (!group_order.empty() || !packed.empty()) order_groups(std::move(packed), seen, location, has_chunk);
+        resolve(selection, result, emit);
         result.index_width = index_width = f.index_width;
         result.presentation_scale = presentation_scale;
         return result;
@@ -333,12 +401,13 @@ DtsUhdObjects::DtsUhdObjects() = default;
 DtsUhdObjects::DtsUhdObjects(std::bitset<256> selected, DtsUhdIndexWidth width)
     : selected_(selected), width_(width) {}
 DtsUhdObjects::DtsUhdObjects(const DtsUhdObjects& other)
-    : selected_(other.selected_), width_(other.width_), state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr) {}
+    : selected_(other.selected_), skipped_(other.skipped_), width_(other.width_),
+      state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr) {}
 DtsUhdObjects::~DtsUhdObjects() = default;
 DtsUhdObjects::DtsUhdObjects(DtsUhdObjects&&) noexcept = default;
 DtsUhdObjects& DtsUhdObjects::operator=(DtsUhdObjects&&) noexcept = default;
 
-void DtsUhdObjects::reset() noexcept { state_.reset(); }
+void DtsUhdObjects::reset() noexcept { state_.reset(); skipped_.reset(); }
 
 DtsUhdObjectFrame DtsUhdObjects::parse(std::span<const std::uint8_t> metadata,
                                        bool sync_frame, unsigned duration_ticks) {
@@ -353,17 +422,65 @@ DtsUhdObjectFrame DtsUhdObjects::parse(std::span<const std::uint8_t> metadata,
             return {.error = error};
         }
     }
-    return parse_body(chunk, sync_frame, duration_ticks, true, std::nullopt);
+    return parse_chunks(std::span(&chunk, chunk.count ? 1 : 0), sync_frame, duration_ticks, true, std::nullopt, true);
 }
 
-DtsUhdObjectFrame DtsUhdObjects::parse_body(const dts::ObjectChunk& chunk, bool sync_frame,
-                                             unsigned duration_ticks, bool selectable,
-                                             std::optional<std::uint32_t> mask) try {
+DtsUhdObjectFrame DtsUhdObjects::parse_chunks(std::span<dts::ObjectChunk> chunks, bool sync, unsigned ticks,
+                                              bool selectable, std::optional<std::uint32_t> mask, bool emit) {
+    if (sync) reset();
+    if (selected_.none() || !emit || (chunks.size() <= 1 && (!state_ || !state_->partitioned)))
+        return decode_chunks(chunks, sync, ticks, selectable, mask, emit);
+
+    // Table 6-7 selects whole chunks. Include group dependencies in
+    // reverse packing order. Static groups and their members persist
+    // through the sync interval even when inactive (§7.8.7).
+    auto needed = selected_;
+    if (state_) {
+        for (auto id : std::views::reverse(state_->group_order)) {
+            const auto& group = state_->groups[id - group_start];
+            if (needed[id] || group.fixed)
+                for (auto member : group.members) needed.set(member);
+        }
+    }
+    std::bitset<256> listed, optional;
+    for (auto& chunk : chunks) {
+        std::bitset<256> ids;
+        for (auto id : chunk.packed()) {
+            if (listed[id]) return {.error = "duplicate_dts_uhd_object"};
+            listed.set(id);
+            ids.set(id);
+        }
+        if ((ids & skipped_).any()) {
+            if ((ids & needed).any()) return {.error = "unsupported_dts_uhd_object_history"};
+            chunk.directory_only = true;
+            skipped_ |= ids;
+        } else if ((ids & needed).none()) {
+            optional |= ids;
+        }
+    }
+    // Prefer retaining the complete predictor for later registrations.
+    // If a disjoint payload uses unsupported syntax, retry only the selected
+    // chunks. Every scale header, ID list and checksum still participates.
+    if (optional.none())
+        return decode_chunks(chunks, sync, ticks, selectable, mask, emit);
+    auto prior = state_ ? std::make_unique<State>(*state_) : nullptr;
+    auto result = decode_chunks(chunks, sync, ticks, selectable, mask, emit);
+    if (result || !result.error.starts_with("unsupported_")) return result;
+    state_ = std::move(prior);
+    for (auto& chunk : chunks)
+        if (optional[chunk.ids.front()]) chunk.directory_only = true;
+    skipped_ |= optional;
+    return decode_chunks(chunks, sync, ticks, selectable, mask, emit);
+}
+
+DtsUhdObjectFrame DtsUhdObjects::decode_chunks(std::span<const dts::ObjectChunk> chunks, bool sync_frame,
+                                               unsigned duration_ticks, bool selectable,
+                                               std::optional<std::uint32_t> mask, bool emit) try {
     auto next = std::move(state_);
     if (sync_frame) {
         if (!duration_ticks || duration_ticks > 4096 || duration_ticks % 512)
             return {.error = "unsupported_dts_uhd_object_timing"};
-        if (!chunk.count) return {.error = truncated};
+        if (chunks.empty()) return {.error = truncated};
         next = std::make_unique<State>();
         next->duration_ticks = duration_ticks;
         next->index_width = width_;
@@ -373,29 +490,38 @@ DtsUhdObjectFrame DtsUhdObjects::parse_body(const dts::ObjectChunk& chunk, bool 
         return {.error = "invalid_dts_uhd_object_timing"};
     }
 
-    // Only the first power-of-two update can cause a second chunk parse.
-    // A locally valid position can misalign the following sampling points,
-    // smoothing code or group. Reserved tail bits are legal in either parse.
+    // A width retry must start before *any* of the AP's chunks mutate
+    // prediction state, even if the first type 7 update is in the last one.
     const bool automatic = next->index_width == IndexWidth::automatic;
     std::unique_ptr<State> prior;
+    if (!sync_frame && automatic) {
+        const auto may_index = [&](unsigned id) {
+            return id < group_start && (next->objects[id].multipoint || next->objects[id].sources.empty());
+        };
+        for (const auto& chunk : chunks) {
+            if (!chunk.directory_only && std::ranges::any_of(chunk.packed(), may_index)) {
+                prior = std::make_unique<State>(*next);
+                break;
+            }
+        }
+    }
     const auto attempt = [&](State& state, Fields& fields) -> DtsUhdObjectFrame {
         try {
-            return state.decode(fields, std::span(chunk.ids).first(chunk.count), sync_frame, selectable, mask, selected_,
-                                fields.index_width == IndexWidth::automatic ? &prior : nullptr);
+            return state.decode(fields, chunks, sync_frame, selectable, mask, selected_, emit);
         } catch (std::string_view error) {
             // Unsupported syntax is not evidence against a width convention.
             if (error.starts_with("unsupported_")) throw;
             return {.error = error};
         }
     };
-    Fields narrow{chunk.body, next->index_width};
+    Fields narrow{BitReader({}), next->index_width};
     auto result = attempt(*next, narrow);
     if (automatic && narrow.index_width != IndexWidth::automatic) {
         if (sync_frame) {
             prior = std::make_unique<State>();
             prior->duration_ticks = duration_ticks;
         }
-        Fields wide{chunk.body, IndexWidth::count};
+        Fields wide{BitReader({}), IndexWidth::count};
         auto other = attempt(*prior, wide);
         if (result && other) return {.error = "unsupported_dts_uhd_source_index_width"};
         if (other) {

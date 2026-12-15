@@ -44,8 +44,11 @@ inline std::string_view object_header(BitReader& bits, unsigned& index) noexcept
 // renderer-dependent payload. Empty IDs denote an omitted predictive chunk.
 struct ObjectChunk {
     BitReader body{{}};
-    std::array<std::uint8_t, 256> ids;
+    std::array<std::uint8_t, 256> ids{};
     unsigned count{};
+    bool directory_only{};
+
+    std::span<const std::uint8_t> packed() const { return std::span(ids).first(count); }
 
     std::string_view unpack(BitReader bits) noexcept {
         const auto size = variable(bits, {3, 4, 6, 8});

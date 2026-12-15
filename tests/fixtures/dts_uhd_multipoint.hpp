@@ -10,8 +10,7 @@ enum class MultipointCase { normal, duplicate_index, invalid_index, changed_coun
 // Table 7-32. Both readings of the 18-bit position field end at lambda.
 // One-bit indices place slot 1 at -78° elevation, two-bit indices place
 // slot 0 at -27° azimuth. The other point stays at the centre in each case.
-inline Bytes index_ambiguous() {
-    auto first = group_data::header(true, {7, 11});
+inline void ambiguous_source(Bits& first) {
     first.put(3, 0b101); // Dynamic, active.
     first.put(3, 7); first.put(3, 7); first.put(1, 0);
     uhd_fixture::variable(first, 3, {1, 4, 4, 8});
@@ -20,6 +19,11 @@ inline Bytes index_ambiguous() {
     uhd_fixture::variable(first, 1, {2, 3, 4, 5});
     first.put(18, 0b000101100110001000);
     first.put(2, 3); first.put(5, 22); first.put(1, 0);
+}
+
+inline Bytes index_ambiguous() {
+    auto first = group_data::header(true, {7, 11});
+    ambiguous_source(first);
     group_data::source(first, 0, {140}); // Static object 11 at +30°.
 
     auto hold = group_data::header(false, {7});

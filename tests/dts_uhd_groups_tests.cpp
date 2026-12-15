@@ -12,6 +12,8 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 using namespace ooa;
@@ -290,6 +292,103 @@ void inherited_parent() {
     CHECK(!objects.parse(missing.data, false, 512)); // Inactive parent 255 still refers to 224.
 }
 
+struct GroupStream {
+    DtsUhdDirectoryProbe probe;
+    DtsUhdSceneDecoder decoder;
+    unsigned sample{};
+
+    DtsUhdSceneResult next(std::vector<fixture::Bytes> chunks) {
+        const bool sync = sample == 0;
+        auto [common, set] = fixture::xll(512, sample);
+        const auto bytes = uhd_fixture::frame(sync, std::move(chunks),
+            {{2, 0x40, std::move(common), sync}, {3, 0x41, std::move(set), sync}}, true, 512, 2, 0, {{}}, true);
+        const auto au = probe.probe_frame(bytes, true);
+        CHECK(au.status == DtsProbeStatus::frame_ready);
+        auto scene = decoder.decode(au.frame, 1, sample);
+        sample += 512;
+        return scene;
+    }
+
+    void expect_front_pair(std::vector<fixture::Bytes> chunks, bool audible) {
+        const auto scene = next(std::move(chunks));
+        CHECK(scene && scene.frame->data().elements.size() == (audible ? 2u : 0u));
+#ifdef OOA_TEST_EAR_RENDERER
+        auto setup = EarRenderer::create(layout, 48000, 1);
+        CHECK(setup.renderer);
+        check_pcm(*setup.renderer, *scene.frame, sample - 512, [audible](SpeakerRole role, unsigned t) {
+            if (audible && role == SpeakerRole::front_left) return fixture::sample(0, t);
+            if (audible && role == SpeakerRole::front_right) return fixture::sample(1, t);
+            return 0;
+        });
+#endif
+    }
+};
+
+void partitioned_group_priority() {
+    // The two chunks exchange places. Static 224 must still precede
+    // its parent, or win a shared-member conflict by Table 7-3.
+    auto right = header(true, {11, 226});
+    source(right, 1, {140});
+    right.put(2, 1); members(right, {11}, 1); right.put(1, 0);
+    auto hold_right = header(false, {226}), hold_left = header(false, {225});
+    hold_right.put(4, 0b1000); hold_left.put(4, 0b1000);
+    for (bool shared : {false, true}) {
+        auto left = header(true, {7, 224, 225});
+        source(left, 0, {100});
+        left.put(2, shared ? 3 : 2); members(left, {7}, 1); left.put(1, 0);
+        left.put(2, 1); members(left, {shared ? 7u : 224u}, !shared); left.put(1, 0);
+        GroupStream stream;
+        stream.expect_front_pair({right.data, left.data}, true);
+        stream.expect_front_pair({hold_left.data, hold_right.data}, true);
+    }
+
+    // Dynamic 224 temporarily targets 11. Restoring its original mask
+    // must mute 7 again, even after the two groups stopped sharing it.
+    auto pair = header(true, {7, 11, 224, 225});
+    source(pair, 0, {100}, 60, true, false); source(pair, 1, {140}, 60, true, false);
+    pair.put(2, 1); members(pair, {7}, 0); pair.put(1, 0);
+    pair.put(2, 3); members(pair, {7}, 1); pair.put(1, 0);
+    auto quiet = header(true, {15}); source(quiet, 1, {120}, 60, true, false);
+    GroupStream stream;
+    stream.expect_front_pair({pair.data, quiet.data}, false);
+    for (unsigned id : {11u, 7u}) {
+        auto change = header(false, {224});
+        change.put(2, 3); members(change, {id}, id == 11); change.put(1, 0);
+        stream.expect_front_pair({change.data}, id == 11);
+    }
+}
+
+void partitioned_group_members() {
+    // Omitted static groups 224 and 225 connect their dynamic members
+    // through parent 226. The two leaves must stay in one physical chunk.
+    auto tree = header(true, {7, 11, 224, 225, 226});
+    source(tree, 0, {100}, 60, false); source(tree, 1, {140}, 60, false);
+    tree.put(2, 2); members(tree, {7}, 1); tree.put(1, 0);
+    tree.put(2, 2); members(tree, {11}, 1); tree.put(1, 0);
+    tree.put(2, 3); members(tree, {224, 225}, 3); tree.put(1, 0);
+    auto left = header(false, {7}), right = header(false, {11});
+    left.put(5, 0b11000); right.put(5, 0b11000);
+    GroupStream nested;
+    CHECK(nested.next({tree.data}));
+    CHECK(nested.next({left.data, right.data}).error == "invalid_dts_uhd_group_reference");
+
+    // A new static definition in a different chunk cannot inherit the
+    // previous occupant's association with 224 after ID 7 was retired.
+    auto first = header(true, {7, 11, 224});
+    source(first, 0, {100}, 60, false); source(first, 0, {120});
+    first.put(2, 1); members(first, {11}, 1); first.put(1, 0);
+    auto extra = header(true, {15}); source(extra, 1, {140});
+    auto hold = header(false, {224}); hold.put(4, 8);
+    auto fresh = header(false, {7}); source(fresh, 1, {140});
+    auto change = header(false, {224});
+    change.put(2, 3); members(change, {7}, 1); change.put(1, 0);
+    GroupStream reuse;
+    CHECK(reuse.next({first.data, extra.data}));
+    CHECK(reuse.next({hold.data}));
+    CHECK(reuse.next({hold.data, fresh.data}));
+    CHECK(reuse.next({change.data}).error == "unsupported_dts_uhd_group_partition");
+}
+
 void mask_width() {
     // §7.8.9.3 caps a group at 32 even though the last variable-length
     // tier has enough code space for 34. Exercise bit 31 and long IDs.
@@ -405,6 +504,8 @@ int main() try {
     overlap_and_mask_history();
     group_lifetime();
     inherited_parent();
+    partitioned_group_priority();
+    partitioned_group_members();
     mask_width();
     multipoint_mask();
     invalid_definitions();

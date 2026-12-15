@@ -83,11 +83,14 @@ public:
 
 private:
     friend class DtsUhdSceneDecoder;
-    DtsUhdObjectFrame parse_body(const dts::ObjectChunk& chunk, bool sync, unsigned ticks, bool selectable,
-                                 std::optional<std::uint32_t> object_mask);
+    DtsUhdObjectFrame parse_chunks(std::span<dts::ObjectChunk> chunks, bool sync, unsigned ticks,
+                                   bool selectable, std::optional<std::uint32_t> object_mask, bool emit);
+    DtsUhdObjectFrame decode_chunks(std::span<const dts::ObjectChunk> chunks, bool sync, unsigned ticks,
+                                   bool selectable, std::optional<std::uint32_t> object_mask, bool emit);
 
     struct State;
     std::bitset<256> selected_;
+    std::bitset<256> skipped_; // IDs with unavailable prediction history until the next sync.
     DtsUhdIndexWidth width_{};
     std::unique_ptr<State> state_;
 };

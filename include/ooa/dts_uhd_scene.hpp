@@ -63,6 +63,7 @@ private:
     DtsUhdSceneResult read(const DtsUhdDirectory&, std::uint64_t, std::int64_t, bool inspect_unscaled);
     std::string_view read_metadata(const DtsUhdDirectory&, DtsUhdSceneResult&);
     std::vector<DtsUhdObjects> readers_;
+    std::uint32_t participating_{}; // APs matched at least once in this sync interval.
     std::bitset<256> selected_;
     DtsUhdIndexWidth width_{};
     DtsUhdScale scale_{};
