@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/dts/core.hpp"
-#include "fixtures/dts_audio.hpp"
+#include "fixtures/dts_xxch.hpp"
 
+#include <ooa/bit_reader.hpp>
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 
 namespace {
@@ -12,72 +14,24 @@ using dts::CoreDecoder;
 using enum SpeakerRole;
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (false)
 
-struct Matrix {
-    bool embedded{true};
-    unsigned scale{55}, coefficient{119}, left{0x200}, right{0x400};
-};
-
-// Tables 6-21 to 6-25. Separate rear pulses and a single CRC-protected
-// set. The first two side feeds come from the compatible Core.
-Bytes xxch(Matrix mix = {}, unsigned layout = 0x627) {
-    Bits set;
-    set.put(7, 20); set.put(3, 1); set.put(5, 6); // Lsr/Rsr
-    set.put(1, 1); set.put(1, mix.embedded); set.put(6, mix.scale);
-    set.put(11, mix.left); set.put(11, mix.right);
-    set.put(7, mix.coefficient); set.put(7, mix.coefficient);
-    set.put(10, 0); set.put(5, 1); set.put(5, 1); set.put(10, 0);
-    for (unsigned i = 0; i < 4; ++i) set.put(3, 6);
-    set.put(24, 0xffffff); set.put(24, 0xffffff);
-    set.crc();
-    Bits audio;
-    for (unsigned sf = 0; sf < 2; ++sf) {
-        audio.put(4, 0);
-        for (unsigned c = 0; c < 2; ++c) audio.put(10, 11 << 5);
-        audio.put(7, 110); audio.put(7, 110);
-        for (unsigned c = 0; c < 2; ++c)
-            for (unsigned i = 0; i < 8; ++i) audio.put(8, i == c + sf ? (c ? 221 : 17) : 0);
-        audio.put(16, 0xffff);
-    }
-    Bits frame;
-    frame.put(32, 0x47004a03); frame.put(6, 10); frame.put(1, 1); frame.put(5, 10);
-    frame.put(2, 0); frame.put(14, static_cast<unsigned>(set.data.size() + audio.data.size()) - 1);
-    frame.put(11, layout); frame.crc(4);
-    frame.data.insert(frame.data.end(), set.data.begin(), set.data.end());
-    frame.data.insert(frame.data.end(), audio.data.begin(), audio.data.end());
-    return frame.data;
+Bytes packet(const Bytes& payload, XxchLayer layer = XxchLayer::none) {
+    auto bytes = core(192, true, 7);
+    const auto exss = xxch_exss(false, payload, layer);
+    bytes.insert(bytes.end(), exss.begin(), exss.end());
+    return bytes;
 }
 
-Bytes packet(const Bytes& payload) {
-    const auto size = static_cast<unsigned>(payload.size());
-    Bits h;
-    h.put(32, 0x64582025); h.put(11, 0); h.put(8, 35); h.put(16, size + 35);
-    h.put(1, 1); h.put(2, 2); h.put(10, 0); h.put(1, 1); h.put(8, 1); h.put(1, 0);
-    h.put(16, size - 1);
-    const auto end = h.count + 16 * 8;
-    h.put(9, 15); h.put(6, 0); h.put(5, 23); h.put(4, 12); h.put(8, 7);
-    h.put(4, 9); h.put(2, 2); h.put(12, 0x84b); h.put(3, 0);
-    h.put(4, 0); h.put(12, 0x041); h.put(14, size - 1);
-    while (h.count < end) h.put(1, 0);
-    h.put(1, 1);
-    h.data.resize(34);
-    h.crc(5);
-    auto result = core(192, true, 7);
-    result.insert(result.end(), h.data.begin(), h.data.end());
-    result.insert(result.end(), payload.begin(), payload.end());
-    return result;
-}
-
-auto decode(const Bytes& payload) {
-    return CoreDecoder{CoreDecoder::Output::hra}.decode(packet(payload));
+auto hra(const Bytes& bytes) {
+    return CoreDecoder{CoreDecoder::Output::hra}.decode(bytes);
 }
 
 void presentation() {
-    const auto plain = decode(xxch({.embedded = false}));
-    const auto folded = decode(xxch());
+    const auto plain = hra(packet(xxch({.embedded = false})));
+    const auto folded = hra(packet(xxch()));
     auto pairs = packet(xxch());
     pairs[12] |= 0x30; // C.3.5: SUMF and SUMS on the primary pairs
-    const auto sums = CoreDecoder{CoreDecoder::Output::hra}.decode(pairs);
-    const auto cross = decode(xxch({.scale = 41, .coefficient = 61, .left = 0x400, .right = 0x200}));
+    const auto sums = hra(pairs);
+    const auto cross = hra(packet(xxch({.scale = 41, .coefficient = 61, .left = 0x400, .right = 0x200})));
     const std::vector<SpeakerRole> order{front_left, front_right, centre, lfe, side_left, side_right,
                                          rear_left, rear_right};
     CHECK(plain && folded && sums && cross && plain.speakers == order && folded.speakers == order);
@@ -110,66 +64,214 @@ void presentation() {
     }
 }
 
-// Two X96 sets matching Core and XXCH respectively. Only Lsr codes
-// band 32. Rsr inherits its pulse at unity through JOINX96.
-void high_band() {
-    Bits sets[2];
-    for (unsigned s = 0; s < 2; ++s) {
-        auto& set = sets[s];
-        const unsigned channels = s ? 2 : 5;
-        set.put(7, s ? 9 : 19); set.put(1, 0);
-        for (unsigned i = 0; i < channels; ++i) set.put(6, s && !i ? 32 : 31);
-        for (unsigned i = 0; i < channels; ++i) set.put(3, s && i ? 2 : 0);
-        for (unsigned i = 0; i < channels; ++i) set.put(3, 5);
-        for (unsigned i = 0; i < channels; ++i) set.put(3, 7);
-        for (unsigned i = 0; i < channels; ++i) set.put(12, 0xfff);
-        set.crc();
-        Bits audio;
-        for (unsigned sf = 0; sf < 2; ++sf) {
-            if (s) {
-                audio.put(1, 0); audio.put(3, 3); audio.put(6, 46);
-                audio.put(3, 5); audio.put(6, 0);
-                audio.put(10, sf ? 311 : 313); audio.put(10, 312);
+// Table E-2. The same 7.1 programme, with the XXCH pair moved from
+// ExSS to Core. XBR in ExSS covers the channels of the Core substream:
+// keep its extra 2-channel set silent here so the corrections are equal.
+void carriers() {
+    using enum XxchLayer;
+    for (auto layer : {none, xbr, x96}) {
+        CoreDecoder inside{CoreDecoder::Output::hra}, outside{CoreDecoder::Output::hra};
+        CoreDecoder compatible, base;
+        const auto factor = layer == x96 ? 2u : 1u;
+        for (auto matrix : {XxchMatrix{}, XxchMatrix{.embedded = false},
+                            XxchMatrix{.scale = 41, .coefficient = 61, .left = 0x400, .right = 0x200}}) {
+            auto inner = embedded_xxch(layer, matrix, false);
+            auto outer = packet(xxch(matrix), layer);
+            auto primary = core(192, true, 7);
+            if (!matrix.embedded) {
+                for (auto* bytes : {&inner, &outer, &primary}) (*bytes)[12] |= 0x30;
             }
-            audio.put(16, 0xffff);
+            const auto expected = outside.decode(outer);
+            const auto actual = inside.decode(inner);
+            CHECK(expected && actual && actual.profile == DtsPcmProfile::hd_hra && !actual.compatibility_fallback);
+            CHECK(actual.frames == 512 * factor && actual.sample_rate == 48000 * factor);
+            CHECK(actual.channels == 8 && actual.speakers == expected.speakers && actual.pcm == expected.pcm);
+            const auto mix = compatible.decode(inner);
+            const auto ref = base.decode(primary);
+            CHECK(mix && ref && mix.profile == DtsPcmProfile::core && mix.channels == 6);
+            CHECK(mix.speakers == ref.speakers && mix.pcm == ref.pcm);
         }
-        set.data.insert(set.data.end(), audio.data.begin(), audio.data.end());
     }
-    Bits header;
-    header.put(32, 0x1d95f262); header.put(6, 11); header.put(4, 8);
-    header.put(1, 1); header.put(2, 1);
-    for (const auto& set : sets) header.put(12, static_cast<unsigned>(set.data.size()) - 1);
-    header.put(3, 4); header.put(3, 1);
-    header.crc(4);
-    for (const auto& set : sets) header.data.insert(header.data.end(), set.data.begin(), set.data.end());
+}
+
+void corrected_rears() {
+    // Independent correction in band 0 on each rear. D.2's allocation 2
+    // has step 1/2, and scale7[90] = 112202. Reuse only the synthesis
+    // filter for the reference, bypassing XBR unpacking and assembly.
+    const auto base = core(192, true, 7);
+    const auto frame = probe_dts_frame(base, true).frame;
+    const auto bands = dts::CoreSubbands{}.decode(frame, dts::CoreExtension::none, {.xxch = xxch()});
+    const auto corrected = hra(embedded_xxch(XxchLayer::xbr, {.embedded = false}));
+    CHECK(corrected && corrected.channels == 8);
+    for (unsigned c = 0; c < 2; ++c) {
+        dts::CoreSynthesis filter;
+        for (unsigned i = 0; i < 16; ++i) {
+            auto block = bands.channels[5 + c][i];
+            if (i % 8 == 0) block[0] += (i / 8 == c ? 56101 : -56101);
+            std::array<std::int32_t, 32> pcm;
+            filter.synthesize(block, bands.perfect, pcm);
+            for (unsigned j = 0; j < 32; ++j)
+                CHECK(corrected.pcm.at(8 * (32 * i + j) + 6 + c) == static_cast<float>(pcm[j]) * 0x1p-23f);
+        }
+    }
+    // FFmpeg 9.1 +bitexact, Q23: centre correction followed by removal
+    // of the corrected rears from the compatible surround pair.
+    const auto folded = hra(embedded_xxch(XxchLayer::xbr));
+    CHECK(folded && folded.pcm.at(8 * 250 + 2) * 0x1p23f == 516179);
+    CHECK(folded.pcm.at(8 * 250 + 4) * 0x1p23f == 877375 && folded.pcm.at(8 * 250 + 5) * 0x1p23f == 2604132);
+}
+
+// TS 102 114 §5.3: sign-extend each 14-bit transport word, padding the
+// last partial one. FSIZE continues to count only the logical bytes.
+Bytes packed14(const Bytes& data) {
+    BitReader input(data);
+    Bits packed;
+    while (input.remaining_bits()) {
+        const auto bits = static_cast<unsigned>(std::min<std::size_t>(input.remaining_bits(), 14));
+        std::uint64_t word;
+        CHECK(input.read(bits, word));
+        const auto payload = static_cast<unsigned>(word) << (14 - bits);
+        packed.put(16, payload | (payload & 0x2000 ? 0xc000 : 0));
+    }
+    return packed.data;
+}
+
+void packing() {
+    const auto original = embedded_xxch();
+    const auto expected = hra(packet(xxch()));
+    CHECK(expected);
+    for (auto bytes : {original, packed14(original)}) {
+        CHECK(hra(bytes).pcm == expected.pcm);
+        for (std::size_t i = 0; i < bytes.size(); i += 2) std::swap(bytes[i], bytes[i + 1]);
+        CHECK(hra(bytes).pcm == expected.pcm);
+    }
+    // Byte 192 is DWORD aligned but not on a 28-bit boundary.
+    const auto dword_only = xxch_core(xxch(), 192);
+    CHECK(hra(dword_only).pcm == expected.pcm);
+    CHECK(!hra(packed14(dword_only)));
+}
+
+void high_band() {
+    const auto header = xxch_x96();
     const auto base = core(192, true);
     const auto frame = probe_dts_frame(base, true).frame;
     const auto bands = dts::CoreSubbands{}.decode(frame, dts::CoreExtension::x96,
-                                                   {.x96 = header.data, .xxch = xxch()});
+                                                   {.x96 = header, .xxch = xxch()});
     CHECK(bands.x96.size() == 7);
     CHECK(bands.x96[5][0][32] == 144544 && bands.x96[5][8][32] == -144544);
     for (unsigned i = 0; i < 16; ++i) CHECK(bands.x96[6][i][32] == bands.x96[5][i][32]);
+    // FFmpeg 9.1 +bitexact at 96 kHz, Q23 Lsr/Rsr.
+    const auto output = hra(embedded_xxch(XxchLayer::x96));
+    CHECK(output && output.pcm.at(8 * 500 + 6) * 0x1p23f == 871505);
+    CHECK(output.pcm.at(8 * 500 + 7) * 0x1p23f == -297712);
+}
+
+Bytes partitioned(XxchLayer layer, bool in_core, RearCoding low, RearCoding high) {
+    using namespace xxch_sets;
+    const auto rear = low == RearCoding::pair ? xxch({.embedded = false}) :
+                      low == RearCoding::split ? extension(group(left), group(right)) :
+                                                 extension(group(right), group(left));
+    auto unit = in_core ? xxch_core(rear) : core(192, true, 7);
+    if (layer == XxchLayer::x96) unit[10] |= 1; // HFLAG preserves the rear predictors.
+    while (unit.size() % 4) unit.push_back(0);
+    const auto extra = xxch_exss(in_core, in_core ? Bytes{} : rear, layer, true, true, high);
+    unit.insert(unit.end(), extra.begin(), extra.end());
+    return unit;
+}
+
+void split_corrections() {
+    using enum RearCoding;
+    for (const auto layer : {XxchLayer::xbr, XxchLayer::x96}) {
+        for (bool in_core : {true, false}) {
+            if (layer == XxchLayer::xbr && !in_core) continue; // Only Core channels receive XBR.
+            const auto paired = partitioned(layer, in_core, pair, pair);
+            CoreDecoder baseline{CoreDecoder::Output::hra}, actual{CoreDecoder::Output::hra};
+            // Both residuals change sign between subframes and oppose
+            // each other. Move them with the same low-band speaker mask.
+            for (auto order : {reversed, split, pair, reversed}) {
+                const auto expected = baseline.decode(paired);
+                const auto frame = actual.decode(partitioned(layer, in_core, order, order));
+                CHECK(expected && frame && expected.speakers == frame.speakers && expected.pcm == frame.pcm);
+            }
+            if (layer == XxchLayer::x96) {
+                // FFmpeg 9.1 +bitexact with independent Lsr/Rsr and
+                // nonzero band-32 predictor history on the second AU.
+                baseline.reset();
+                for (const auto& ref : {std::array{953076, -469638}, std::array{927284, -449420}}) {
+                    const auto direct = baseline.decode(paired);
+                    for (unsigned c = 0; c < 2; ++c)
+                        CHECK(direct.pcm.at(8 * 500 + 6 + c) == static_cast<float>(ref[c]) * 0x1p-23f);
+                }
+                // Seven channels alone do not establish the association.
+                CHECK(!hra(partitioned(layer, in_core, reversed, pair)));
+                CHECK(!hra(partitioned(layer, in_core, pair, split)));
+            }
+        }
+    }
 }
 
 void boundaries() {
-    for (auto bytes : {xxch({.scale = 10}), xxch({.coefficient = 126}), xxch({.left = 0x80}),
-                       xxch({}, 0x3f)}) {
-        const auto result = decode(bytes);
+    const auto reject = [](const Bytes& data) {
+        const auto result = hra(data);
         CHECK(!result && result.pcm.empty());
-    }
+    };
+    const auto reject_both = [&](const Bytes& data) {
+        reject(packet(data));
+        reject(xxch_core(data));
+    };
+    for (auto bytes : {xxch({.scale = 10}), xxch({.coefficient = 126}), xxch({.left = 0x80}),
+                       xxch({}, 0x3f)}) reject_both(bytes);
     for (unsigned index : {10u, 31u, 53u}) {
         auto data = xxch();
         data[index] ^= 1;
-        CHECK(!decode(data));
+        reject_both(data);
+        if (index != 10) {
+            const auto compatible = CoreDecoder{}.decode(xxch_core(data));
+            CHECK(compatible && compatible.pcm == CoreDecoder{}.decode(core(192, true, 7)).pcm);
+        }
     }
     auto short_set = xxch();
     short_set.pop_back();
-    CHECK(!decode(short_set));
+    reject_both(short_set);
+    auto short_core = embedded_xxch();
+    short_core.pop_back();
+    reject(short_core);
+
+    // Deliberate sync alias after Core DSYNC. Its bad header checksum
+    // leaves the actual aligned and CRC-protected header in force.
+    auto alias = embedded_xxch();
+    std::copy_n(alias.begin() + 196, 11, alias.begin() + 168);
+    alias[168 + 10] ^= 1;
+    const auto expected = hra(packet(xxch()));
+    CHECK(expected && hra(alias).pcm == expected.pcm);
+    reject(xxch_core(xxch(), 197));
+    for (bool announced : {false, true}) {
+        auto duplicate = embedded_xxch();
+        while (duplicate.size() % 4) duplicate.push_back(0);
+        const auto extra = xxch_exss(announced, xxch(), XxchLayer::none);
+        duplicate.insert(duplicate.end(), extra.begin(), extra.end());
+        CHECK(inspect_dts_access_unit(duplicate, true).status == DtsProbeStatus::frame_ready);
+        reject(duplicate);
+    }
+
+    // A change of coding components can keep exactly the same channel
+    // count and output rate. Start the new programme from a clean state.
+    CoreDecoder stream{CoreDecoder::Output::hra};
+    CHECK(stream.decode(embedded_xxch()));
+    const auto next = embedded_xxch(XxchLayer::xbr);
+    CHECK(!stream.decode(next));
+    stream.reset();
+    const auto restarted = stream.decode(next);
+    CHECK(restarted && restarted.pcm == hra(next).pcm);
 }
 } // namespace
 
 int main() {
     presentation();
     high_band();
+    carriers();
+    corrected_rears();
+    split_corrections();
+    packing();
     boundaries();
 }

@@ -20,7 +20,7 @@ using CoreBlock = std::array<std::int32_t, 32>;
 
 using CoreBlock96 = std::array<std::int32_t, 64>;
 
-enum class CoreExtension { none, x96, xch };
+enum class CoreExtension { none, x96, xch, xxch };
 
 struct CoreExtensions {
     std::span<const std::uint8_t> x96{}, xxch{}, xbr{};
@@ -28,7 +28,7 @@ struct CoreExtensions {
 
 struct CoreBands {
 #ifdef OOA_HAVE_DTS_HRA
-    XxchMix xxch{};
+    std::vector<XxchMix> xxch;
 #endif
     bool perfect{}, sum_front{}, sum_surround{}, es{};
     std::span<const SpeakerRole> roles;

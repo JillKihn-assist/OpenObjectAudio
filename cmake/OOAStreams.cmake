@@ -260,6 +260,8 @@ if(BUILD_TESTING)
         if(ooa_dts_hra_enabled)
             ooa_stream_test(dts_xbr ooa_dts_core)
             ooa_stream_test(dts_xxch ooa_dts_core)
+            ooa_stream_test(dts_xxch_sets ooa_dts_core)
+            ooa_stream_test(dts_xxch_joint ooa_dts_core)
         endif()
         target_include_directories(ooa_dts_core_lfe_tests PRIVATE "${OOA_DTS_CORE_TABLES_DIR}")
         add_test(NAME ooa.dts_core_cli COMMAND "${Python3_EXECUTABLE}" -B

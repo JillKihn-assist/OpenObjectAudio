@@ -1300,8 +1300,8 @@ enum {
     /* ABI 1.19. Requires XCh and reports OOA_DTS_ES. Keep
        required_flags and object_count zero. */
     OOA_DTS_NATIVE_ES_V1 = 10,
-    /* ABI 1.20. Requires a supported DTS-HD High Resolution Audio
-       extension. Returns a channel bed with profile OOA_DTS_HD_HRA.
+    /* ABI 1.20. 48 kHz Core with embedded XXCH or supported ExSS
+       extensions. Returns a named bed at 48 or 96 kHz (OOA_DTS_HD_HRA).
        Keep required_flags and object_count zero. */
     OOA_DTS_NATIVE_HRA_V1 = 11,
     /* ABI 1.21. Standalone ExSS 0 with a single LBR asset. Begin

@@ -70,7 +70,8 @@ CoreExtensions read_extensions(const DtsAccessUnitResult& unit, std::span<const 
     if (!mask || !matches_components(unit, mask) ||
         (x96_only && mask != static_cast<unsigned>(DtsHdComponentKind::x96)) ||
         (!streams.x96.empty() && !streams.xbr.empty()) ||
-        (unit.core.extension_present && (unit.core.extension_id != 0 || !streams.xxch.empty())))
+        (unit.core.extension_present && (unit.core.extension_id == 2 || !streams.xxch.empty() ||
+                                         (x96_only && unit.core.extension_id != 0))))
         throw std::string_view("unsupported_dts_hra_combination");
     return streams;
 }
@@ -116,21 +117,32 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes) try {
 #ifndef OOA_HAVE_DTS_HRA
     if (hra) throw std::string_view("unsupported_dts_hra");
 #endif
-    const bool use_external = hra || (output_ == Output::x96 &&
+    const bool embedded_xxch = hra && frame.extension_present && frame.extension_id == 6;
+    const bool use_external = (hra && unit.has_hd()) || (output_ == Output::x96 &&
         (asset.component_mask & static_cast<unsigned>(DtsHdComponentKind::x96)));
     CoreExtensions external;
     if ((hra || output_ == Output::x96) && (frame.sample_rate != 48000 || frame.lfe == 1))
         throw std::string_view("unsupported_dts_extension_clock_or_lfe");
     if (use_external) {
-        if (!unit.has_hd()) throw std::string_view("unsupported_dts_hra_carrier");
         if (const auto error = configure_hd(unit, extension_layout_); !error.empty())
             return {.error = error, .failure = Failure::unsupported};
         external = read_extensions(unit, exss, !hra);
     } else {
+        if (hra && !embedded_xxch) throw std::string_view("unsupported_dts_hra_carrier");
         extension_layout_ = {};
+    }
+    if (hra) {
+        // Table 7-15. StreamConstruction 3 carries both components in
+        // Core, so there is no ExSS asset to signal the component mask.
+        const unsigned components = unit.has_hd() ? asset.component_mask : 0x003;
+        if (rate_ && (hra_components_ != components || hra_blocks_ != frame.blocks))
+            throw std::string_view("unsupported_dts_hra_programme_change");
+        hra_components_ = components;
+        hra_blocks_ = frame.blocks;
     }
     CoreExtension extension = CoreExtension::none;
     if (output_ == Output::x96 || !external.x96.empty()) extension = CoreExtension::x96;
+    else if (embedded_xxch) extension = CoreExtension::xxch;
     else if (output_ == Output::es || ((bed || hra) && (asset.component_mask & 0x008)))
         extension = CoreExtension::xch;
     // The XLL difference uses the interpolated Core before the lossy
@@ -202,7 +214,7 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes) try {
     }
 #endif
 #ifdef OOA_HAVE_DTS_HRA
-    if (!external.xxch.empty()) restore_xxch(planes, bands.xxch);
+    for (const auto& mix : bands.xxch) restore_xxch(planes, mix);
 #endif
     if (!bed) {
         const auto profile = hra ? DtsPcmProfile::hd_hra :

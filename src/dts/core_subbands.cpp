@@ -105,7 +105,7 @@ struct Channel {
 
 // Tables 5-21 and 6-18. XCh carries a separate header for Cs, while
 // JOINX still numbers its source in the preceding Core channels.
-void read_channels(Fields& bits, std::span<Channel> all, unsigned first) {
+void read_channels(Fields& bits, std::span<Channel> all, unsigned first, bool xxch = false) {
     auto channels = all.subspan(first);
     for (auto& ch : channels) {
         ch.count = bits.read(5) + 2;
@@ -121,6 +121,12 @@ void read_channels(Fields& bits, std::span<Channel> all, unsigned first) {
     for (unsigned i = 0; i < channels.size(); ++i) {
         auto& ch = channels[i];
         ch.source = bits.read(3); // JOINX is one-based and references an earlier channel.
+        if (xxch && ch.source) {
+            // For the 5+2 carrier JOINX=2 selects Lsr within the rear
+            // pair, as in X96. Index 1 has conflicting source conventions.
+            if (ch.source == 1) throw "unsupported_dts_xxch_joint"sv;
+            ch.source += first - 1;
+        }
         if (ch.source > first + i || (ch.source && all[ch.source - 1].count <= ch.count))
             throw "invalid_dts_core_joint_source"sv;
     }
@@ -340,21 +346,26 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
         if (!embedded_xch || mode != 9) throw "unsupported_dts_xch_carrier"sv;
         output.roles = es_order;
     }
+    const bool embedded_xxch = ext == CoreExtension::xxch ||
+        (ext == CoreExtension::x96 && !external.x96.empty() && frame.extension_present && frame.extension_id == 6);
 #ifdef OOA_HAVE_DTS_HRA
-    if (!external.xxch.empty()) {
+    const bool xxch = embedded_xxch || !external.xxch.empty();
+    if (xxch) {
         using enum SpeakerRole;
         static constexpr SpeakerRole order[]{centre, front_left, front_right, side_left, side_right,
                                               rear_left, rear_right};
-        if (mode != 9 || frame.lfe != 2 || frame.extension_present)
+        if (mode != 9 || frame.lfe == 1 ||
+            (embedded_xxch ? !frame.extension_present || frame.extension_id != 6 || !external.xxch.empty()
+                           : frame.extension_present))
             throw "unsupported_dts_xxch_carrier"sv;
         output.roles = order;
     }
-    // XBR enhances the primary channels and an embedded Cs. The
-    // external XXCH rear pair carries its own complete waveforms.
-    std::array<XbrLink, 6> links{};
-    const unsigned covered = external.xbr.empty() ? 0 : count + (xch ? 1u : 0u);
+    // XBR follows the full-band channels inside the Core substream.
+    std::array<XbrLink, 7> links{};
+    const auto covered = external.xbr.empty() ? 0u :
+        static_cast<unsigned>(external.xxch.empty() ? output.roles.size() : count);
 #else
-    if (!external.xxch.empty() || !external.xbr.empty()) throw "unsupported_dts_hra"sv;
+    if (embedded_xxch || !external.xxch.empty() || !external.xbr.empty()) throw "unsupported_dts_hra"sv;
 #endif
 #ifdef OOA_HAVE_DTS_VQ
     if (!(bytes[10] & 1)) history_.clear(); // HFLAG governs inter-frame ADPCM history.
@@ -434,23 +445,36 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
         read_subframes(cs, count, count + 1);
     }
 #ifdef OOA_HAVE_DTS_HRA
-    if (!external.xxch.empty()) {
-        const auto set = read_xxch(external.xxch, output.xxch);
-        Fields header{set.channels};
-        read_channels(header, storage, count);
-        if (storage[count].source || storage[count + 1].source)
-            throw "unsupported_dts_xxch_joint"sv;
-        Fields data{BitReader(set.audio)};
-        read_subframes(data, count, count + 2);
+    if (xxch) {
+        const auto sets = read_xxch(embedded_xxch ? embedded : external.xxch, frame.lfe != 0);
+        output.xxch.reserve(sets.size());
+        for (const auto& set : sets) {
+            const auto first = set.mix.first;
+            const auto limit = first + set.mix.count;
+            Fields header{set.channels};
+            read_channels(header, std::span(storage).first(limit), first, true);
+            Fields data{BitReader(set.audio)};
+            read_subframes(data, first, limit);
+            output.xxch.push_back(set.mix);
+        }
     }
-    if (covered)
+    if (covered) {
+        // Only the residual follows transmitted set order. QMF and
+        // prediction history are indexed by speaker across frames.
+        const bool reversed = embedded_xxch && output.xxch.front().first == 6;
+        if (reversed) {
+            std::swap(output.channels[5], output.channels[6]);
+            std::swap(links[5], links[6]);
+        }
         apply_xbr(external.xbr, std::span(output.channels).first(covered), std::span(links).first(covered),
                   std::span(group_counts).first(subframes), sync_each);
+        if (reversed) std::swap(output.channels[5], output.channels[6]);
+    }
 #endif
     if (ext == CoreExtension::x96) {
 #if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
         const bool exss = !external.x96.empty();
-        if (exss ? (frame.extension_present && !xch) : (embedded.empty() || frame.extension_id != 2))
+        if (exss ? (frame.extension_present && !xch && !embedded_xxch) : (embedded.empty() || frame.extension_id != 2))
             throw "unsupported_dts_x96_carrier"sv;
         if (!(bytes[10] & 1)) history96_.clear();
         history96_.resize(output.roles.size());

@@ -181,8 +181,15 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
         if (header_size > data.size() || header_size * 8 < header.bits.position() + 16 ||
             !valid_crc(data.subspan(4, header_size - 4))) throw "invalid_dts_x96_header"sv;
         if (channels != output.channels.size()) throw "unsupported_dts_x96_channels"sv;
-        if (output.roles.back() == SpeakerRole::rear_right && (sets != 2 || counts[0] != 5))
-            throw "unsupported_dts_x96_rear_partition"sv;
+#ifdef OOA_HAVE_DTS_HRA
+        if (!output.xxch.empty()) {
+            if (sets != 1 + output.xxch.size() || counts[0] != 5)
+                throw "unsupported_dts_x96_rear_partition"sv;
+            for (unsigned i = 1; i < sets; ++i)
+                if (counts[i] != output.xxch[i - 1].count)
+                    throw "unsupported_dts_x96_rear_partition"sv;
+        }
+#endif
         data = data.subspan(header_size);
     } else {
         // Table 6-1. The Core sync search has already checked FSIZE96.
@@ -195,6 +202,11 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
     for (auto& plane : output.x96) plane.resize(output.channels.front().size());
     unsigned first_channel{};
     for (unsigned i = 0; i < sets; ++i) {
+#ifdef OOA_HAVE_DTS_HRA
+        // Keep high-band predictors with their speakers when the two
+        // single-channel rear sets are transmitted in reverse order.
+        if (i && !output.xxch.empty()) first_channel = output.xxch[i - 1].first;
+#endif
         if (sizes[i] > data.size()) throw "invalid_dts_x96_set_size"sv;
         const auto payload = data.first(sizes[i]);
         data = data.subspan(sizes[i]);

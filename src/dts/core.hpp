@@ -28,6 +28,7 @@ private:
     XllBedDecoder bed_;
     HdUnfold unfold_;
     unsigned rate_{}, mode_{}, lff_{};
+    unsigned hra_components_{}, hra_blocks_{};
     CoreExtension extension_{};
     bool failed_{};
 };

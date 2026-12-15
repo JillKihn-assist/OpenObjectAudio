@@ -37,13 +37,14 @@ struct Bits {
 // TS 102 114 §5. Two 256-sample subframes, one active subband per
 // primary channel. Signed 8-bit samples, no predictors or Huffman coding.
 inline Bytes core(unsigned size = 192, bool surround = false, unsigned amplitude = 16,
-                  unsigned frequency_code = 13) {
+                  unsigned frequency_code = 13, bool with_lfe = true) {
     const unsigned channels = surround ? 5 : 2;
+    const bool subwoofer = surround && with_lfe;
     Bits b;
     b.put(32, 0x7ffe8001);
     b.put(7, 0x7e); b.put(7, 15); b.put(14, size - 1);
     b.put(6, surround ? 9 : 2); b.put(4, frequency_code); b.put(5, 29);
-    b.put(10, 0); b.put(2, surround ? 2 : 0); b.put(2, 0);
+    b.put(10, 0); b.put(2, subwoofer ? 2 : 0); b.put(2, 0);
     b.put(4, 7); b.put(11, 0);
     b.put(4, 1); b.put(3, channels - 1);
     b.put(5 * channels, 0);
@@ -55,7 +56,7 @@ inline Bytes core(unsigned size = 192, bool surround = false, unsigned amplitude
         b.put(5 + 2 * channels, 0);
         for (unsigned c = 0; c < channels; ++c) b.put(10, 11 << 5);
         for (unsigned c = 0; c < channels; ++c) b.put(7, 110);
-        if (surround) {
+        if (subwoofer) {
             b.put(32, 0x002800d8);
             b.put(8, 90);
         }
