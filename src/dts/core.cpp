@@ -117,22 +117,16 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
         if (const auto error = bed_.select(unit, exss); !error.empty())
             return {.error = error, .failure = Failure::unsupported};
     }
-    // §8.2.5. The low band of a two-band XLL frame has half the output
-    // rate. Use the ExSS clock even when a split header is still pending,
-    // so preroll and independent AUs advance the same synthesis history.
-    bool doubled_reference = false;
-#ifdef OOA_HAVE_DTS_X96
-    if (bed && frame.sample_rate >= 32000) {
-        const auto rate = bed_.layout().rate;
-        doubled_reference = rate == 2 * frame.sample_rate || rate == 4 * frame.sample_rate;
-    }
-#endif
+    // §8.2.5. A split header can declare the clock before the channel
+    // sets reveal whether the low band needs a Core reference.
+    const auto xll_rate = bed_.layout().rate;
+    const bool doubled_low_band = bed && frame.sample_rate >= 32000 &&
+        (xll_rate == 2 * frame.sample_rate || xll_rate == 4 * frame.sample_rate);
     const bool waiting = bed_.waiting();
     if (waiting) {
         if (output_ == Output::fixed_heights && !preroll)
             throw std::string_view("unsupported_dts_fixed_heights_require_xll_preroll");
-        if (bed_.layout().rate != frame.sample_rate &&
-            !(preroll && output_ == Output::xll && doubled_reference))
+        if (xll_rate != frame.sample_rate && !(preroll && output_ == Output::xll && doubled_low_band))
             throw std::string_view("unsupported_dts_xll_delay_rate_change");
         unfold_ = {};
     }
@@ -170,7 +164,12 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
         extension = CoreExtension::xch;
     // The XLL difference uses the interpolated Core before the lossy
     // X96 correction. Apply that correction in 96/24 and HRA playback.
-    const bool double_rate = extension == CoreExtension::x96 || doubled_reference;
+    bool double_rate = extension == CoreExtension::x96;
+#ifdef OOA_HAVE_DTS_X96
+    // Keep the D.9 bank warm during preroll and independent AUs. With
+    // older tables add_core rejects only channels that need this bank.
+    double_rate |= doubled_low_band;
+#endif
     const auto rate = frame.sample_rate * (double_rate ? 2 : 1);
     const auto frames = frame.samples * (double_rate ? 2 : 1);
     if (rate_ && (mode_ != frame.audio_mode || rate_ != rate || lff_ != frame.lfe || extension_ != extension))

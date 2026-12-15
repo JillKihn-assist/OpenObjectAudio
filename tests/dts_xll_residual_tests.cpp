@@ -153,9 +153,27 @@ void double_rate_bed() {
                 CHECK(bed.sample_rate == hz * (upper ? 4 : 2) && bed.frames == (upper ? 2048u : 1024u));
                 CHECK(bed.channels == 2 && bed.speakers == stereo && bed.pcm.size() == 2 * bed.frames);
             };
+            // At the split sync word the decoder cannot know whether any
+            // channel will require a Core reference. Independent XLL must
+            // still work on builds without the D.9 synthesis table.
+            const auto split = [&](const Bytes& whole) {
+                const auto data = pbr::payload(whole), low = pbr::carrier(whole);
+                const auto start = pbr::packet(low, data.first(4), {.channels=2, .delay=1, .rate_code=code,
+                                                                   .reference_clock=reference_clock});
+                const auto rest = pbr::packet(low, data.subspan(4), {.static_fields=false, .sync=false});
+                CoreDecoder delayed{CoreDecoder::Output::xll};
+                CHECK(!delayed.decode(start));
+                delayed.reset();
+                CHECK(delayed.decode(start, true));
+                return delayed.decode(rest);
+            };
             CoreDecoder reader{CoreDecoder::Output::xll};
-            const auto bed = reader.decode(make_au(false));
+            const auto independent = make_au(false);
+            const auto bed = reader.decode(independent);
             verify_bed(bed);
+            const auto independent_split = split(independent);
+            verify_bed(independent_split);
+            CHECK(independent_split.pcm == bed.pcm);
             CHECK(fingerprint(bed) == (upper ? UINT64_C(0x0c9ef6e072ef20f7) : UINT64_C(0xd11be0a32c5c0f25)));
             if (!upper)
                 for (unsigned i = 0; i < bed.frames; ++i)
@@ -164,6 +182,7 @@ void double_rate_bed() {
 
             const auto whole = make_au(true);
             const auto next = reader.decode(whole);
+            const auto resumed = split(whole);
 #ifdef OOA_HAVE_DTS_X96
             verify_bed(next);
             CHECK(fingerprint(next) == (upper ? UINT64_C(0xf31bb4dfa1dbc42a) : UINT64_C(0xe75a160876a13cc5)));
@@ -175,21 +194,11 @@ void double_rate_bed() {
             for (unsigned i = 0; i < next.frames; ++i)
                 CHECK(next.pcm[2 * i + 1] == bed.pcm[2 * i + 1]);
 
-            // A sync word alone gives no band rate. During preroll use
-            // the ExSS clock to warm the same 64-band Core synthesis.
-            const auto data = pbr::payload(whole), low = pbr::carrier(whole);
-            const auto start = pbr::packet(low, data.first(4), {.channels=2, .delay=1, .rate_code=code,
-                                                               .reference_clock=reference_clock});
-            const auto rest = pbr::packet(low, data.subspan(4), {.static_fields=false, .sync=false});
-            CoreDecoder delayed{CoreDecoder::Output::xll};
-            CHECK(!delayed.decode(start));
-            delayed.reset();
-            CHECK(delayed.decode(start, true));
-            const auto resumed = delayed.decode(rest);
             verify_bed(resumed);
             CHECK(resumed.pcm == next.pcm);
 #else
             CHECK(!next && next.failure == DtsDecodeFailure::unsupported && next.pcm.empty());
+            CHECK(!resumed && resumed.failure == next.failure && resumed.error == next.error && resumed.pcm.empty());
 #endif
         }
     }
