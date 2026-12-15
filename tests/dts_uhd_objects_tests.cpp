@@ -33,9 +33,11 @@ Bits header(bool sync, std::initializer_list<unsigned> ids) {
     return b;
 }
 
-void source(Bits& b, unsigned chunk, unsigned wave, bool fixed = false, unsigned type = 6) {
+void source(Bits& b, unsigned chunk, unsigned wave, bool fixed = false, unsigned type = 6,
+            bool composite = false) {
     b.put(1, 1); b.put(1, fixed); b.put(1, 1);
-    b.put(3, type); b.put(3, 7); b.put(1, 0);
+    b.put(3, type); b.put(3, 7); b.put(1, composite);
+    if (composite) b.put(6, 17);
     variable(b, chunk, {1, 4, 4, 8});
     variable(b, wave, {3, 3, 4, 8});
     b.put(2, 0); // No loudness or interaction.
@@ -101,27 +103,112 @@ void indexed_sources() {
         // Index in descending order, each source with a distinct azimuth.
         for (unsigned i = count; i-- > 0;) {
             md.put(width, i);
-            md.put(2, 1); md.put(8, 120 + i); md.put(1, 0);
+            // A single point consumes zero index bits here. Its radius
+            // presence flag would give an out-of-range one-bit index.
+            if (count == 1) md.put(2, 2);
+            else md.put(1, 0);
+            md.put(1, 1); md.put(8, 120 + i); md.put(1, 0);
         }
         md.put(1, 1); // Next tick updates only the first source, in ascending order.
         variable(md, count - 1, {2, 3, 4, 5});
         for (unsigned i = 0; i < count; ++i) {
             md.put(width, i);
+            if (count == 1) md.put(1, 0);
             md.put(1, i == 0);
             if (i == 0) md.put(8, 100);
         }
         md.put(2, 3); md.put(5, 0); md.put(1, 0);
         const auto parsed = decoder.parse(md.data, true, 1024);
-        if (std::has_single_bit(count)) {
-            CHECK(!parsed && parsed.error == "unsupported_dts_uhd_source_index_width");
-            continue;
-        }
         CHECK(parsed && parsed.sources.size() == count);
         for (unsigned i = 0; i < count; ++i) {
             const auto& point = parsed.sources[i];
             CHECK(point.waveform_index == 31 && point.source_index == i);
             CHECK(point.points.size() == 2 && point.points[0].azimuth_degrees == 1.5 * i);
             CHECK(point.points[1].azimuth_degrees == (i ? 1.5 * i : -30.0));
+        }
+    }
+}
+
+void width_evidence() {
+    DtsUhdObjects decoder;
+    const auto indexed = [](unsigned count) {
+        auto md = header(true, {7});
+        source(md, 3, 1, false, 7);
+        md.put(1, 0);
+        variable(md, count - 1, {2, 3, 4, 5});
+        return md;
+    };
+    // The same 18 bits end exactly at the smoothing flag either way.
+    // One-bit indices give elevation -78° on slot 1. Two-bit indices
+    // give azimuth -27° on slot 0. Neither interpretation can be chosen.
+    auto ambiguous = indexed(2);
+    ambiguous.put(18, 0b000101100110001000);
+    ambiguous.put(2, 0);
+    for (unsigned count : {2u, 4u, 8u, 16u, 32u}) {
+        auto md = indexed(count);
+        for (unsigned i = 0; i < count; ++i) {
+            // A narrower read sees duplicate slot zero on the second entry.
+            md.put(std::bit_width(count), i);
+            md.put(3, 0);
+        }
+        md.put(2, 3); md.put(5, 18); md.put(1, 0);
+        const auto first = decoder.parse(md.data, true, 512);
+        CHECK(first && first.sources.size() == count && first.sources.back().smoothing_code == 18);
+
+        // Slot 1 survives alone. Its single-bit index would be mistaken
+        // for a lambda update by the alternative zero-width reader.
+        auto next = header(false, {7});
+        next.put(3, 7);
+        next.put(3, 0);
+        next.put(1, 1);
+        next.put(2, 0);
+        auto copy = decoder;
+        const auto held = copy.parse(next.data, false, 512);
+        CHECK(held && held.sources.size() == count);
+        for (unsigned i = 0; i < count; ++i) {
+            CHECK(held.sources[i].source_index == i && held.sources[i].smoothing_code == 18);
+            CHECK(held.sources[i].points[0].active == (i == 1));
+        }
+        // A sync frame must not borrow the earlier width convention.
+        const auto both = decoder.parse(ambiguous.data, true, 512);
+        CHECK(!both && both.error == "unsupported_dts_uhd_source_index_width" && both.sources.empty());
+        CHECK(decoder.parse(next.data, false, 512).error == "dts_uhd_object_sync_required");
+    }
+}
+
+void composite_sources() {
+    DtsUhdObjects decoder;
+    for (unsigned type : {6u, 7u}) {
+        const unsigned count = type == 6 ? 1 : 3;
+        for (unsigned kind = 0; kind < 8; ++kind) {
+            auto md = header(true, {7});
+            source(md, 3, 1, false, type, true);
+            md.put(1, 0);
+            if (type == 7) md.put(3, 2);
+            for (unsigned i = count; i-- > 0;) {
+                if (type == 7) md.put(2, i);
+                md.put(3, i == 0 ? kind : 0); // Descriptor 17 source type.
+                md.put(2, 1); md.put(8, 100 + 20 * i); md.put(1, 0);
+            }
+            md.put(1, 1); // Second tick changes position without a source type.
+            if (type == 7) md.put(3, 2);
+            for (unsigned i = 0; i < count; ++i) {
+                if (type == 7) md.put(2, i);
+                md.put(1, 1); md.put(8, 140 - 20 * i);
+            }
+            md.put(2, 3); md.put(5, 0); md.put(1, 0);
+            const auto parsed = decoder.parse(md.data, true, 1024);
+            if (kind) {
+                CHECK(!parsed && parsed.error == "unsupported_dts_uhd_renderer_source");
+                continue;
+            }
+            CHECK(parsed && parsed.sources.size() == count);
+            for (unsigned i = 0; i < count; ++i) {
+                const auto& slot = parsed.sources[i];
+                CHECK(slot.source_index == i && slot.waveform_index == 1);
+                CHECK(slot.points[0].azimuth_degrees == 30.0 * i - 30.0);
+                CHECK(slot.points[1].azimuth_degrees == 30.0 - 30.0 * i);
+            }
         }
     }
 }
@@ -233,6 +320,8 @@ int main() try {
     navigation_and_motion();
     multiple_sources();
     indexed_sources();
+    width_evidence();
+    composite_sources();
     quantization();
     lifetime();
     malformed();

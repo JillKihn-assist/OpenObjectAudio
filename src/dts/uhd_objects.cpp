@@ -16,10 +16,14 @@ namespace {
 
 using namespace std::string_view_literals;
 constexpr auto truncated = "short_dts_uhd_object_metadata"sv;
+constexpr auto bad_index = "invalid_dts_uhd_source_index"sv;
 constexpr unsigned group_start = 224;
+
+enum class IndexWidth { unknown, last_index, count };
 
 struct Fields {
     BitReader bits;
+    IndexWidth index_width{};
 
     unsigned read(unsigned width) {
         std::uint64_t value;
@@ -57,7 +61,10 @@ struct Source {
     DtsUhdPoint point;
 
     // §7.8.11.28. Angles are signed Q1 degrees on a 1.5-degree grid.
-    void position(Fields& f, bool first) {
+    void position(Fields& f, bool first, bool composite) {
+        // Tables 7-34 and 7-35: descriptor 17 tags each source once.
+        if (first && composite && f.read(3) != 0)
+            throw "unsupported_dts_uhd_renderer_source"sv;
         if (const auto r = f.update(first, radius, 6)) {
             const double distance = (*r - 32.0) / 8;
             point.radius = *r <= 32 ? *r / 32.0 : 1 + distance * distance;
@@ -70,7 +77,7 @@ struct Source {
 };
 
 struct Object {
-    bool fixed{}, active{}, multipoint{}, gain_present{}, smoothing_present{};
+    bool fixed{}, active{}, multipoint{}, composite{}, gain_present{}, smoothing_present{};
     unsigned chunk{}, first_waveform{};
     double gain{1.0};
     std::optional<unsigned> smoothing;
@@ -85,7 +92,8 @@ struct Object {
         f.read(3); // Importance
         if (f.read(1)) {
             const auto type = f.read(f.read(1) ? 3 : 5);
-            if (type == 17 || type > 19) throw "unsupported_dts_uhd_object_type"sv;
+            if (type > 19) throw "unsupported_dts_uhd_object_type"sv;
+            composite = type == 17;
         }
         chunk = f.variable({1, 4, 4, 8});
         first_waveform = f.variable({3, 3, 4, 8});
@@ -98,27 +106,56 @@ struct Object {
         if (!multipoint) sources.resize(count);
     }
 
+    void indexed(Fields& f, std::vector<Source>& slots, bool first, unsigned count, unsigned width) const {
+        // Table 7-32 clears membership, not the stored parameters. A
+        // returning index uses the presence bits from object registration.
+        for (auto& source : slots) source.point.active = false;
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned index = f.read(width);
+            if (index >= slots.size() || slots[index].point.active) throw bad_index;
+            slots[index].position(f, first, composite);
+            slots[index].point.active = true;
+        }
+    }
+
     void positions(Fields& f, bool first) {
         if (!multipoint) {
-            for (auto& source : sources) source.position(f, first);
+            for (auto& source : sources) source.position(f, first, composite);
             return;
         }
         const auto count = f.variable({2, 3, 4, 5}) + 1;
-        // Table 7-32 names the width helper without defining its boundary
-        // convention. Decode only when count and last index need equal bits.
-        const unsigned width = std::bit_width(count);
-        if (std::has_single_bit(count)) throw "unsupported_dts_uhd_source_index_width"sv;
         if (first) sources.resize(count);
         else if (count > sources.size()) throw "unsupported_dts_uhd_source_count_change"sv;
-        // Table 7-32 clears membership, not the stored parameters. A
-        // returning index uses the presence bits from object registration.
-        for (auto& source : sources) source.point.active = false;
-        for (unsigned i = 0; i < count; ++i) {
-            const unsigned index = f.read(width);
-            if (index >= sources.size() || sources[index].point.active)
-                throw "invalid_dts_uhd_source_index"sv;
-            sources[index].position(f, first);
-            sources[index].point.active = true;
+
+        const auto narrow = static_cast<unsigned>(std::bit_width(count - 1));
+        const auto wide = static_cast<unsigned>(std::bit_width(count));
+        if (narrow == wide || f.index_width != IndexWidth::unknown)
+            return indexed(f, sources, first, count, f.index_width == IndexWidth::count ? wide : narrow);
+
+        // Table 7-32 leaves the width helper undefined at powers of two.
+        // Resolve it once per sync interval using this update alone. An
+        // unsupported feature cannot rule out a syntactically valid width.
+        const auto trial = [&](Fields& input, std::vector<Source>& slots, unsigned bits) {
+            try {
+                indexed(input, slots, first, count, bits);
+                return std::string_view{};
+            } catch (std::string_view error) {
+                if (error != bad_index && error != truncated) throw;
+                return error;
+            }
+        };
+        auto other = f;
+        auto alternative = sources;
+        const auto narrow_error = trial(f, sources, narrow);
+        const auto wide_error = trial(other, alternative, wide);
+        if (narrow_error.empty() && wide_error.empty()) throw "unsupported_dts_uhd_source_index_width"sv;
+        if (!narrow_error.empty() && !wide_error.empty()) throw narrow_error;
+        if (narrow_error.empty()) {
+            f.index_width = IndexWidth::last_index;
+        } else {
+            f = other;
+            sources = std::move(alternative);
+            f.index_width = IndexWidth::count;
         }
     }
 
@@ -187,6 +224,7 @@ struct Group {
 
 struct DtsUhdObjects::State {
     unsigned duration_ticks{};
+    IndexWidth index_width{};
     std::array<Object, group_start> objects{};
     std::array<Group, 256 - group_start> groups{};
     std::vector<unsigned> group_order;
@@ -256,6 +294,7 @@ struct DtsUhdObjects::State {
     }
 
     DtsUhdObjectFrame decode(Fields f, bool sync, const std::bitset<256>& selected) {
+        f.index_width = index_width;
         DtsUhdObjectFrame result{.duration_ticks = duration_ticks};
         std::bitset<256> seen;
         std::vector<unsigned> packed;
@@ -303,6 +342,7 @@ struct DtsUhdObjects::State {
             else throw "missing_dts_uhd_object_metadata"sv;
         }
         resolve(std::move(packed), seen, has_chunk, selected, result);
+        index_width = f.index_width;
         result.presentation_scale = presentation_scale;
         return result;
     }

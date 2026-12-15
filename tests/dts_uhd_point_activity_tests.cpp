@@ -22,7 +22,7 @@ constexpr double lambda = 0.9978;
 constexpr double initial_gain = 23170.0 / 32768;
 constexpr double reduced_gain = 16423.0 / 32768;
 
-void check_points(const DtsUhdObjectFrame& md, const SceneFrame& scene, unsigned au) {
+void check_points(const DtsUhdObjectFrame& md, const SceneFrame& scene, unsigned au, unsigned last = 0b11111) {
     CHECK(md.sources.size() == 6 && scene.data().elements.size() == 6);
     CHECK(scene.data().planes.size() == 2 && scene.data().info.sample_count == 2048);
     for (unsigned channel = 0; channel < 2; ++channel) {
@@ -44,7 +44,7 @@ void check_points(const DtsUhdObjectFrame& md, const SceneFrame& scene, unsigned
         CHECK(object.signal == SignalId{770});
         for (unsigned i = 0; i < 4; ++i) {
             const unsigned period = au * 4 + i;
-            const unsigned mask = period == 1 ? 0b01101 : au == 1 ? 0b01011 : 0b11111;
+            const unsigned mask = period == 1 ? 0b01101 : au == 1 ? 0b01011 : au == 2 ? last : 0b11111;
             const bool member = (mask & (1u << slot)) != 0;
             const double gain = au == 0 ? initial_gain : reduced_gain;
             constexpr int angles[]{-30, 0, 30, -110, 110};
@@ -87,7 +87,9 @@ void other_predictions(const DtsUhdObjects& prior) {
     unknown.put(3, 5);
     reject(unknown, "invalid_dts_uhd_source_index");
     reject(prediction(6), "unsupported_dts_uhd_source_count_change");
-    reject(prediction(4), "unsupported_dts_uhd_source_index_width");
+    auto neither = prediction(4);
+    neither.put(8, 0); // Duplicate slot zero under both widths.
+    reject(neither, "invalid_dts_uhd_source_index");
 
     // The returned point has update bits for radius, azimuth and elevation.
     // The inactive object still carries a new position for subsequent use.
@@ -117,7 +119,7 @@ void other_predictions(const DtsUhdObjects& prior) {
 // TS 103 584 §§5.2.4–5, 6.5.1. Compute the response of one smoother
 // per speaker for the shared waveform, from the authored 5.1 positions.
 // Each step has a closed form, independent of decoder or element state.
-double expected_gain(SpeakerRole role, unsigned sample) {
+double expected_gain(SpeakerRole role, unsigned sample, unsigned last) {
     using enum SpeakerRole;
     if (role == lfe) return 0;
     const auto step = [&](unsigned start, double gain) {
@@ -130,17 +132,19 @@ double expected_gain(SpeakerRole role, unsigned sample) {
         gain += step(2048, -initial_gain) + step(4096, reduced_gain);
     else
         gain += step(2048, reduced_gain - initial_gain);
+    if ((role == surround_left && !(last & 0x10)) || (role == surround_right && !(last & 0x08)))
+        gain -= step(4096, reduced_gain);
     return gain;
 }
 
-void check_render(const RenderedAudio& audio, unsigned au) {
+void check_render(const RenderedAudio& audio, unsigned au, unsigned last = 0b11111) {
     CHECK(audio.planes.size() == 6 && audio.layout.size() == 6);
     for (unsigned c = 0; c < 6; ++c) {
         const auto role = audio.layout[c].role;
         CHECK(audio.planes[c].size() == 2048);
         for (unsigned i = 0; i < 2048; ++i) {
             const unsigned sample = 2048 * au + i;
-            double expected = expected_gain(role, sample) * dts_uhd_fixture::sample(1, sample);
+            double expected = expected_gain(role, sample, last) * dts_uhd_fixture::sample(1, sample);
             if (role == SpeakerRole::centre) expected += dts_uhd_fixture::sample(0, sample);
             if (std::abs(audio.planes[c][i] - expected / 32768) < 1e-6) continue;
             throw std::runtime_error("5.1 channel " + std::to_string(c) + ", sample " + std::to_string(sample) +
@@ -150,6 +154,30 @@ void check_render(const RenderedAudio& audio, unsigned au) {
     }
 }
 #endif
+
+// At the third AU, restore one of the two missing points, or both while
+// dropping the other surround. The shared PCM continues at sample 4096.
+dts_uhd_fixture::Bytes four_points(bool wide) {
+    auto md = prediction(4);
+    if (wide) {
+        // The two-bit interpretation repeats index 0.
+        md.put(3, 0); md.put(1, 0);
+        md.put(3, 1);
+        md.put(3, 2); md.put(1, 0);
+        md.put(3, 4); md.put(3, 0);
+    } else {
+        // The three-bit interpretation starts at unregistered index 6.
+        md.put(2, 3); md.put(2, 0);
+        md.put(2, 2); md.put(1, 0);
+        md.put(2, 1);
+        md.put(2, 0); md.put(1, 0);
+    }
+    md.put(5, 0);
+    while ((13 + md.data.size() + 2) % 4) md.data.push_back(0);
+    auto [common, set] = dts_uhd_fixture::xll(2048, 4096);
+    return uhd_fixture::frame(false, {md.data},
+        {{2, 0x40, std::move(common), false}, {3, 0x41, std::move(set), false}}, true, 2048);
+}
 
 void activity() {
     const auto bytes = dts_uhd_fixture::point_activity();
@@ -178,6 +206,23 @@ void activity() {
 #endif
         if (au == 1) {
             other_predictions(objects);
+            for (bool wide : {false, true}) {
+                const unsigned last = wide ? 0b10111 : 0b01111;
+                const auto branch_bytes = four_points(wide);
+                auto branch_probe = probe;
+                const auto third = branch_probe.probe_frame(branch_bytes, true);
+                CHECK(third.status == DtsProbeStatus::frame_ready);
+                const auto decoded = decoder.clone(3).decode(third.frame, 3, 4096);
+                CHECK(decoded);
+                check_points(decoded.metadata, *decoded.frame, 2, last);
+#ifdef OOA_TEST_EAR_RENDERER
+                auto branch_renderer = renderer->clone(3);
+                CHECK(branch_renderer);
+                const auto branch_audio = branch_renderer->process(*decoded.frame);
+                CHECK(branch_audio.audio);
+                check_render(*branch_audio.audio, 2, last);
+#endif
+            }
             // Resume from a checkpoint while the missing points still decay.
             decoder = decoder.clone(++epoch);
 #ifdef OOA_TEST_EAR_RENDERER
