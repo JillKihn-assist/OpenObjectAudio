@@ -15,7 +15,8 @@ namespace ooa {
 // The backend profile for this decoded channel presentation. Inspect
 // standard_heights and objects separately for native extension output.
 enum class DtsPcmProfile {
-    unknown, core, es, core_96_24, hd_hra, hd_ma, hd_ma_x, hd_ma_x_imax, express
+    unknown, core, es, core_96_24, hd_hra, hd_ma, hd_ma_x, hd_ma_x_imax, express,
+    exss_mix = 11 // Values 9 and 10 are DTS-UHD in the host ABI.
 };
 
 // compatibility_bed selects the encoded bed before the DTS:X height unfold.

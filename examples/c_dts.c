@@ -48,6 +48,9 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
                    info.sample_rate, info.signal_count, info.element_count, info.update_count);
             if (metadata.written_size >= offsetof(ooa_dts_info, exss) + sizeof(metadata.exss) && metadata.exss.present)
                 printf("ExSS programme %u, asset %u\n", metadata.exss.presentation, metadata.exss.asset);
+            if (api->abi_minor >= 43 && metadata.profile == OOA_DTS_EXSS_MIX &&
+                metadata.written_size >= offsetof(ooa_dts_info, exss_asset_mask) + sizeof(metadata.exss_asset_mask))
+                printf("Mixed asset mask 0x%x\n", metadata.exss_asset_mask);
             if (metadata.profile == OOA_DTS_UHD_ACE) {
                 ooa_dts_ace_info ace = {.struct_size = sizeof(ace)};
                 if (api->dts_ace_frame_info(frame, &ace) != OOA_OK) {
@@ -103,14 +106,15 @@ int main(int argc, char** argv) {
     else if (argc == 3 && !strcmp(argv[2], "hd-objects")) cfg.presentation = OOA_DTS_HD_OBJECTS_V1;
     else if (argc != 2) {
         static const struct { const char* name; uint32_t mode; } modes[] = {
+            {"mix", OOA_DTS_NATIVE_EXSS_MIX_V1},
             {"core", OOA_DTS_NATIVE_CORE_V1}, {"mono-a", OOA_DTS_NATIVE_MONO_A_V1},
             {"mono-b", OOA_DTS_NATIVE_MONO_B_V1}, {"xll", OOA_DTS_NATIVE_XLL_V1},
             {"express", OOA_DTS_NATIVE_EXPRESS_V1}, {"express-stereo", OOA_DTS_NATIVE_EXPRESS_STEREO_V1}
         };
         for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i)
             if ((argc == 3 || argc == 4) && !strcmp(argv[2], modes[i].name)) cfg.presentation = modes[i].mode;
-        if (!cfg.presentation) {
-            fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|objects|ace|mode1|hd-objects|(core|mono-a|mono-b|xll|express|express-stereo) [N]]\n");
+        if (!cfg.presentation || (cfg.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1 && argc != 4)) {
+            fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|objects|ace|mode1|hd-objects|mix N|(core|mono-a|mono-b|xll|express|express-stereo) [N]]\n");
             return 2;
         }
         if (argc == 4) {
@@ -139,8 +143,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (cfg.presentation == OOA_DTS_NATIVE_CORE_V1 || cfg.presentation == OOA_DTS_NATIVE_MONO_A_V1 ||
-        cfg.presentation == OOA_DTS_NATIVE_MONO_B_V1) {
-        const uint32_t minor = cfg.presentation == OOA_DTS_NATIVE_CORE_V1 ? 17 : 41;
+        cfg.presentation == OOA_DTS_NATIVE_MONO_B_V1 || cfg.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1) {
+        const uint32_t minor = cfg.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1 ? 43 :
+                               cfg.presentation == OOA_DTS_NATIVE_CORE_V1 ? 17 : 41;
         ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE,
                                   .required_flags = OOA_DTS_NATIVE_CORE};
         ooa_capability_info cap = {.struct_size = sizeof(cap)};

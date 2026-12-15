@@ -23,7 +23,7 @@ set_target_properties(ooa_api_objects PROPERTIES CXX_EXTENSIONS OFF)
 set(ooa_host_modules ooa)
 foreach(ooa_module_macro IN ITEMS
         "ooa_dts_decoder|OOA_HAVE_DTS"
-        "ooa_dts_core|OOA_HAVE_DTS_CORE"
+        "ooa_dts_mix|OOA_HAVE_DTS_CORE"
         "ooa_dts_lbr|OOA_HAVE_DTS_LBR"
         "ooa_dts_ace|OOA_HAVE_DTS_ACE"
         "ooa_dts_uhd_scene|OOA_HAVE_DTS_STREAMS"
@@ -505,6 +505,8 @@ if(BUILD_TESTING AND ooa_dts_hra_enabled)
     endif()
     add_test(NAME ooa.dts_exss_presentations COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/dts_exss_presentations.py" ${ooa_exss_args})
+    add_test(NAME ooa.dts_exss_mix COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/dts_exss_mix.py" ${ooa_exss_args})
 endif()
 
 if(OOA_ENABLE_SANITIZERS)

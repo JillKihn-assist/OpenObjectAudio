@@ -15,6 +15,7 @@
 #endif
 #ifdef OOA_HAVE_DTS_CORE
 #include "../dts/core.hpp"
+#include "../dts/exss_mix.hpp"
 #endif
 #ifdef OOA_HAVE_DTS_LBR
 #include "../dts/lbr.hpp"
@@ -80,6 +81,7 @@ struct ooa_dts_reader {
 #endif
 #ifdef OOA_HAVE_DTS_CORE
         case OOA_DTS_NATIVE_CORE_V1: select_core(ooa::dts::CoreDecoder::Output::core); break;
+        case OOA_DTS_NATIVE_EXSS_MIX_V1: mix.emplace(*programme); break;
         case OOA_DTS_NATIVE_MONO_A_V1: select_core(ooa::dts::CoreDecoder::Output::mono_a); break;
         case OOA_DTS_NATIVE_MONO_B_V1: select_core(ooa::dts::CoreDecoder::Output::mono_b); break;
         case OOA_DTS_NATIVE_XLL_CORE_V1: select_core(ooa::dts::CoreDecoder::Output::xll); break;
@@ -102,7 +104,7 @@ struct ooa_dts_reader {
           express(source.express),
 #endif
 #ifdef OOA_HAVE_DTS_CORE
-          native(source.native),
+          native(source.native), mix(source.mix),
 #endif
           rate(source.rate), roles(source.roles),
           epoch(new_epoch), origin(source.origin), bytes(source.bytes), au(source.au), sample(source.sample) {
@@ -130,6 +132,7 @@ struct ooa_dts_reader {
 #endif
 #ifdef OOA_HAVE_DTS_CORE
     std::optional<ooa::dts::CoreDecoder> native;
+    std::optional<ooa::dts::ExssMixDecoder> mix;
 #endif
     ooa::DtsPcmResult decode(std::span<const uint8_t> packet, bool preroll = false) {
 #ifdef OOA_HAVE_DTS_LBR
@@ -137,6 +140,7 @@ struct ooa_dts_reader {
 #endif
 #ifdef OOA_HAVE_DTS_CORE
         if (native) return native->decode(packet, preroll);
+        if (mix) return mix->decode(packet, preroll);
 #endif
 #ifdef OOA_HAVE_DTS
         if (dca) return preroll ? dca->preroll(packet) : dca->decode(packet);
@@ -150,6 +154,7 @@ struct ooa_dts_reader {
         };
 #ifdef OOA_HAVE_DTS_CORE
         if (native) return describe(native->selection());
+        if (mix) return describe(mix->selection());
 #endif
 #ifdef OOA_HAVE_DTS_LBR
         if (express) return describe(express->selection());
@@ -417,6 +422,9 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
     metadata.profile = static_cast<uint32_t>(pcm.profile);
     metadata.core_padding_samples = pcm.core_padding_samples;
     metadata.exss = r.exss_selection();
+#ifdef OOA_HAVE_DTS_CORE
+    if (r.mix) metadata.exss_asset_mask = r.mix->asset_mask();
+#endif
     metadata.standard_heights = pcm.standard_heights;
     metadata.compatibility_fallback = pcm.compatibility_fallback;
     metadata.hd_fold = static_cast<uint32_t>(pcm.hd_fold);
@@ -580,7 +588,9 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
                !(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES && c.presentation == OOA_DTS_HD_OBJECTS_V1)) {
         return OOA_UNSUPPORTED;
     }
-    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_MONO_B_V1)
+    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_EXSS_MIX_V1)
+        return OOA_INVALID_ARGUMENT;
+    if (c.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1 && !c.required_flags)
         return OOA_INVALID_ARGUMENT;
     if (c.presentation == OOA_DTS_NATIVE_ACE_V1) {
 #ifndef OOA_HAVE_DTS_ACE
@@ -606,7 +616,8 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 #endif
 #ifndef OOA_HAVE_DTS_CORE
     if ((c.presentation >= OOA_DTS_NATIVE_CORE_V1 && c.presentation <= OOA_DTS_NATIVE_HRA_V1) ||
-        c.presentation == OOA_DTS_NATIVE_MONO_A_V1 || c.presentation == OOA_DTS_NATIVE_MONO_B_V1)
+        c.presentation == OOA_DTS_NATIVE_MONO_A_V1 || c.presentation == OOA_DTS_NATIVE_MONO_B_V1 ||
+        c.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1)
         return OOA_UNSUPPORTED;
 #else
 #if !defined(OOA_HAVE_DTS_X96) || !defined(OOA_HAVE_DTS_VQ)
@@ -717,6 +728,7 @@ ooa_status OOA_CALL dts_reset(ooa_dts_reader* reader, uint64_t epoch, int64_t sa
 #endif
 #ifdef OOA_HAVE_DTS_CORE
     if (reader->native) reader->native->reset();
+    if (reader->mix) reader->mix->reset();
 #endif
 #ifdef OOA_HAVE_DTS_LBR
     if (reader->express) reader->express->reset();

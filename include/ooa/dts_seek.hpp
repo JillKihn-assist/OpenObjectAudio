@@ -161,7 +161,8 @@ protected:
         const bool xll = Hd && input.presentation == OOA_DTS_NATIVE_XLL_V1;
         const bool ma = Hd && input.presentation == OOA_DTS_NATIVE_XLL_CORE_V1;
         const bool heights = Hd && input.presentation == OOA_DTS_NATIVE_FIXED_HEIGHTS_V1;
-        const bool channel_bed = core || es || x96 || hra || express || xll || ma || heights;
+        const bool mix = Hd && input.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1;
+        const bool channel_bed = core || es || x96 || hra || express || xll || ma || heights || mix;
         const bool native_objects = Hd && input.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1;
         if constexpr (Hd) {
             if (input.struct_size < offsetof(ooa_dts_config, source_byte_offset) + sizeof(input.source_byte_offset) ||
@@ -180,14 +181,15 @@ protected:
                 } else if (heights) {
                     minor = 18;
                     if (rate_ != 48000) throw std::invalid_argument("fixed DTS:X heights require 48 kHz");
-                } else if (express || xll || ma) {
-                    minor = ma ? 18 : xll ? 25 : 21;
+                } else if (express || xll || ma || mix) {
+                    minor = mix ? 43 : ma ? 18 : xll ? 25 : 21;
                     if (embedded) minor = 40;
                     else if (express && input.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) minor = 24;
                     constexpr std::array rates{8000u, 12000u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u,
                                                64000u, 88200u, 96000u, 128000u, 176400u, 192000u};
                     if ((express && rate_ > 48000) || std::ranges::find(rates, rate_) == rates.end())
-                        throw std::invalid_argument(express ? "invalid DTS Express sample rate" : "invalid DTS XLL sample rate");
+                        throw std::invalid_argument(express ? "invalid DTS Express sample rate" :
+                                                    mix ? "invalid DTS-HD mix sample rate" : "invalid DTS XLL sample rate");
                 } else {
                     minor = 20;
                     if (rate_ != 44100 && rate_ != 48000 && rate_ != 88200 && rate_ != 96000)
@@ -202,12 +204,12 @@ protected:
                     throw std::invalid_argument("expected 48 kHz DTS-HD object access units and reader origins");
             }
         }
-        if (Hd && input.required_flags == OOA_DTS_SELECT_EXSS_PRESENTATION) minor = 42;
+        if (Hd && input.required_flags == OOA_DTS_SELECT_EXSS_PRESENTATION) minor = std::max(minor, 42u);
         check(ooa_get_api(1, minor, sizeof(api_), &api_));
         if constexpr (Hd) {
             // Native channel readers always restore filter history from
             // a clone. Only object profiles can replay 512-sample AUs.
-            if ((core || es || x96 || ma || heights) && !native_clone_supported(OOA_DTS_NATIVE_CORE))
+            if ((core || es || x96 || ma || heights || mix) && !native_clone_supported(OOA_DTS_NATIVE_CORE))
                 throw std::invalid_argument("native Core seek requires decoder snapshots");
             if (xll && !native_clone_supported(OOA_DTS_NATIVE_XLL))
                 throw std::invalid_argument("standalone XLL seek requires decoder snapshots");
@@ -556,7 +558,8 @@ public:
 // 48 kHz Core, doubled by X96). ABI 1.21 native Express snapshots include
 // tonal and residual tails. ABI 1.24 also retains explicit Express
 // presentation selection at every checkpoint. ABI 1.25 standalone XLL
-// snapshots include pending contributions. Scene binaural requires 48 kHz.
+// snapshots include pending contributions. ABI 1.43 mix snapshots retain
+// each asset's history and the previous gains. Scene binaural requires 48 kHz.
 // Other readers rebuild decoder history separately. Cost counts all bytes
 // and decoder preroll submissions, including a retry. preroll_frames starts
 // at the renderer checkpoint, just as for UHD.

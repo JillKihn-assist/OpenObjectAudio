@@ -10,6 +10,7 @@
 #include "../dts/xll_bed.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #endif
 
 namespace cli {
@@ -50,7 +51,10 @@ DtsHdUnit classify(const ooa::DtsAccessUnitResult &unit) {
                 .channel_mask = asset.channel_mask, .core_rate = base.sample_rate, .core_frames = base.samples,
                 .construction = 19};
     }
-    if (unit.has_core() && !unit.has_hd()) {
+    // A primary asset may describe its separate Core in ExSS without
+    // carrying any of its coded components in the extension payload.
+    const bool separate_only = (asset.component_mask & 1u) && !(asset.component_mask & ~0x0fu);
+    if (unit.has_core() && (!unit.has_hd() || separate_only)) {
         auto kind = DtsHdKind::core;
         if (base.audio_mode == 1) kind = DtsHdKind::dual_mono;
         else if (embedded) kind = DtsHdKind::hra;
@@ -108,10 +112,25 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
                                  ": " + std::string(unit.error));
     const auto &hd = unit.hd;
     const auto assets = std::span(hd.assets).first(hd.asset_count);
-    const bool directory = hd.presentation_count > 1 || hd.asset_count > 1;
-    if (directory && container_rate && std::ranges::find(assets, static_cast<unsigned>(container_rate),
-                                                         &ooa::DtsHdAsset::sample_rate) == assets.end())
-        throw std::runtime_error("DTS-HD track rate does not match any asset");
+    const auto presentations = hd.presentation_count;
+    const bool directory = hd.requires_presentation();
+    // Selecting a Core-only primary removes the supplemental descriptors
+    // from the decoding view. Resolve the container description first.
+    std::optional<DtsSampleEntry> entry;
+    if (directory) {
+        if (unit.exss_offset && hd.has_external_primary()) {
+            const auto &core = unit.core;
+            const auto code = !core.extension_present ? 1u : core.extension_id == 0 ? 2u :
+                              core.extension_id == 6 ? 3u : core.extension_id == 2 ? 4u : 0u;
+            entry = DtsSampleEntry{core.sample_rate * (code == 4 ? 2u : 1u), code, 0, true};
+        } else {
+            const auto &first = assets.front();
+            entry = DtsSampleEntry{first.sample_rate, construction_for(first), first.channel_mask, hd.multiple_assets()};
+        }
+        const auto rate = static_cast<unsigned>(container_rate);
+        if (rate && rate != entry->rate && std::ranges::find(assets, rate, &ooa::DtsHdAsset::sample_rate) == assets.end())
+            throw std::runtime_error("DTS-HD track rate does not match any asset");
+    }
 
     // Unselected packets use the shared reference clock. Decoding a
     // different programme must not depend on another asset's PCM clock.
@@ -119,19 +138,21 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
     if (directory && !presentation) {
         result = {unit.consumed_bytes, hd.reference_clock, hd.duration_samples, 0, DtsHdKind::directory};
     } else {
-        ooa::dts::ExssSelection selection{presentation};
-        if (const auto error = selection.apply(unit, bytes); !error.empty())
-            throw std::runtime_error(std::string(error));
+        // A mix follows the lowest active ID, independently of the first
+        // physical asset used for ddts. The reader validates all contributions.
+        const auto mask = presentation && *presentation < hd.presentation_count
+                              ? hd.presentations[*presentation].asset_masks[0] : 0u;
+        const bool mix = std::popcount(mask) > 1;
+        const auto error = mix ? ooa::dts::ExssSelection::select_asset(unit, bytes, std::countr_zero(mask))
+                               : ooa::dts::ExssSelection{presentation}.apply(unit, bytes);
+        if (!error.empty()) throw std::runtime_error(std::string(error));
         result = classify(unit);
+        if (mix) result.kind = DtsHdKind::mix;
         result.asset_index = unit.asset().index;
+        result.asset_mask = mask;
     }
-    result.assets = hd.asset_count;
-    result.presentations = hd.presentation_count;
-    if (directory) {
-        const auto &first = assets.front();
-        result.directory_entry = DtsSampleEntry{first.sample_rate, construction_for(first), first.channel_mask,
-                                                hd.asset_count > 1};
-    }
+    result.presentations = presentations;
+    result.directory_entry = entry;
     return result;
 #else
     throw std::runtime_error("DTS-HD containers require OOA_BUILD_STREAMS=ON");

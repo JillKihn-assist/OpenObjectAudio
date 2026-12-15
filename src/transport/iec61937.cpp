@@ -219,8 +219,9 @@ Iec61937Result pack_iec61937_dts_compatible(std::span<const std::uint8_t> input,
         return {"DTS presentation has no available compatible Core", unit.exss_offset};
     const auto assets = std::span(hd.assets).first(hd.asset_count);
     const auto asset = std::ranges::find(assets, p.core_asset, &DtsHdAsset::index);
+    if (!p.core_asset && hd.has_external_primary() && unit.has_core()) return core_burst(unit.core);
     if (asset == assets.end()) return {"missing DTS Core asset", unit.exss_offset};
-    if (hd.asset_count > 1) {
+    if (hd.multiple_assets()) {
         const auto error = dts::inspect_components(*asset, input.subspan(unit.exss_offset));
         if (!error.empty()) return {error, unit.exss_offset + asset->byte_offset};
     }

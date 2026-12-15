@@ -35,6 +35,8 @@ ABI 1.8 分别报告三项 DTS 能力。
 
 ABI 1.42 起，`core`、`mono-a`、`mono-b` 和 `xll` 后可追加 [ExSS 节目编号](../docs/HOST_API.md#exss-0-节目选择)。例如 `ooa_c_dts input.dts core 1` 解码第二个节目的兼容声道，首帧报告节目与资产编号。
 
+ABI 1.43 起，`ooa_c_dts input.dts mix 0` 按第一个节目的[多资产混音规则](../docs/HOST_API.md#exss-0-多资产混音)解码。首帧报告主资产编号与活动资产掩码。需要原生 Core 和各路音频对应的解码器。
+
 包含 LBR 表的构建可用 `ooa_c_dts input.dts express` 读取单节目 [DTS Express](../docs/HOST_API.md#原生-dts-express) 裸流。ABI 1.24 起，在 `express` 后追加 0 至 7 的节目索引。例如 `ooa_c_dts input.dts express 0` 选择第一个节目。ABI 1.40 起，使用 `ooa_c_dts input.dts express-stereo 0` 读取该节目中单独编码的左右混音。
 
 用 `--with-dts-ace` 构建时，`ace` 选择 ABI 1.23 的 [DTS-UHD 声道混合](../docs/HOST_API.md#dts-uhd-ace-声道混合)。示例打印前瞻样本数及角色已知的信号掩码。

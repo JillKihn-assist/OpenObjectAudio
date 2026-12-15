@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 42u
+#define OOA_ABI_MINOR 43u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1536,7 +1536,12 @@ enum {
        Output centre and optional separate LFE.
        Other AMODE values return OOA_UNSUPPORTED. */
     OOA_DTS_NATIVE_MONO_A_V1 = 16,
-    OOA_DTS_NATIVE_MONO_B_V1 = 17
+    OOA_DTS_NATIVE_MONO_B_V1 = 17,
+    /* ABI 1.43. Select an ExSS 0 programme with multiple active
+       assets via OOA_DTS_SELECT_EXSS_PRESENTATION. Requires native
+       Core and each contributing bed's decoder. Delivers the authored
+       speaker mix at the common PCM clock. */
+    OOA_DTS_NATIVE_EXSS_MIX_V1 = 18
 };
 /* ABI 1.14. How HD point contributions were removed from the bed. */
 enum {
@@ -1565,7 +1570,7 @@ enum { OOA_DTS_MAX_OBJECT_IDS = 32 };
 enum {
     OOA_DTS_UNKNOWN, OOA_DTS_CORE, OOA_DTS_ES, OOA_DTS_96_24,
     OOA_DTS_HD_HRA, OOA_DTS_HD_MA, OOA_DTS_HD_MA_X, OOA_DTS_HD_MA_X_IMAX, OOA_DTS_EXPRESS,
-    OOA_DTS_UHD_XLL, OOA_DTS_UHD_ACE
+    OOA_DTS_UHD_XLL, OOA_DTS_UHD_ACE, OOA_DTS_EXSS_MIX
 };
 enum { OOA_DTS_ACE_MAX_CHANNELS = 10 };
 enum { OOA_DTS_ACE_UNIFORM11, OOA_DTS_ACE_UNARY21 };
@@ -1632,7 +1637,8 @@ typedef struct {
     ooa_array uhd_adjustments;
     /* ABI 1.42. With OOA_DTS_SELECT_EXSS_PRESENTATION, select one
        independent ExSS 0 programme (0..7) with a native Core, Express
-       or standalone XLL reader. Keep object_count zero. The programme
+       or standalone XLL reader. ABI 1.43 also uses this field for a
+       multi-asset mix. Keep object_count zero. The programme
        survives reset. A clone also retains the bound logical asset ID. */
     uint32_t exss_presentation;
 } ooa_dts_config;
@@ -1769,6 +1775,10 @@ typedef struct {
     uint32_t reserved_after_padding; /* Preserve the complete ABI 1.41 prefix on 64-bit hosts. */
     /* ABI 1.42. Check written_size for the complete group. */
     ooa_dts_exss_selection exss;
+    /* ABI 1.43. OOA_DTS_EXSS_MIX only. Each set bit identifies a
+       contributing asset. exss.asset is the lowest active ID. Check
+       abi_minor and written_size: this may occupy old tail padding. */
+    uint32_t exss_asset_mask;
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.

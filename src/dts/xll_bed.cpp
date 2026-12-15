@@ -255,14 +255,18 @@ DtsPcmResult XllBedDecoder::standalone(xll::Bytes bytes, bool preroll) {
     return consume(bytes, preroll, true);
 }
 
-DtsPcmResult XllBedDecoder::consume(xll::Bytes bytes, bool preroll, bool standalone_only) try {
+DtsPcmResult XllBedDecoder::consume(xll::Bytes bytes, bool preroll, bool standalone_only) {
     auto unit = inspect_programmes(bytes, true);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
-    if (const auto error = selection_.apply(unit, bytes); !error.empty()) throw error;
+    if (const auto error = selection_.apply(unit, bytes); !error.empty()) return packet_failure(error);
     if (standalone_only && unit.has_core())
         return {.error = "standalone XLL expects ExSS without Core", .failure = Failure::unsupported};
+    return decode_asset(unit, bytes, preroll);
+}
+
+DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes bytes, bool preroll) try {
     auto exss = bytes.subspan(unit.exss_offset);
     if (const auto error = select(unit, exss); !error.empty())
         return {.error = error, .failure = Failure::unsupported};

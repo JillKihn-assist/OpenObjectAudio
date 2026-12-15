@@ -508,6 +508,10 @@ class Library:
         return self.abi >= (1, 42) and (self.can_decode_dts_native_xll() or self.can_decode_dts_native_core()
                                        or self.can_decode_dts_native_express())
 
+    def can_decode_dts_native_exss_mix(self) -> bool:
+        """Whether native_exss_mix_v1 can mix the assets of a selected ExSS 0 programme."""
+        return self._dts_capability(43, DTS_NATIVE_CORE)
+
     def _dts_uhd_capability(self, minor: int, flag: int) -> bool:
         return self.abi >= (1, minor) and bool(self._capability(
             FEATURES.index("dts_uhd_objects"), required_flags=flag).supported)
@@ -674,6 +678,7 @@ class Library:
                 "dts_native_express_stereo": self.can_decode_dts_native_express_stereo(),
                 "dts_express_presentation_selection": self.can_select_dts_express_presentation(),
                 "dts_exss_presentation_selection": self.can_select_dts_exss_presentation(),
+                "dts_native_exss_mix": self.can_decode_dts_native_exss_mix(),
                 "dts_native_ace": self.can_decode_dts_native_ace(),
                 "dts_native_ace_clone": self.can_clone_dts_native_ace(),
                 "dts_native_clone": self.can_clone_dts_native_core(),
@@ -750,7 +755,7 @@ class Library:
         object metadata and user adjustments (1.36), presentation loudness and DRC metadata (1.37),
         UHD XLL peak bit rate buffering and decoder preroll (1.39),
         embedded Express stereo mixes (1.40), dual mono and Core termination (1.41),
-        and native ExSS 0 programme selection (1.42).
+        native ExSS 0 programme selection (1.42) and multi-asset mixing (1.43).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,

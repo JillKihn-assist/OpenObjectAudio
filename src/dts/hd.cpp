@@ -252,12 +252,7 @@ unsigned speakers(unsigned mask) {
     return bit_count(mask) + bit_count(mask & 0xae66U);
 }
 
-struct Mix {
-    unsigned count{};
-    std::array<unsigned, 4> outputs{};
-};
-
-void read_static(Fields& fields, DtsHdFrame& frame, Mix& mix) {
+void read_static(Fields& fields, DtsHdFrame& frame) {
     constexpr unsigned clocks[]{32000, 44100, 48000, 0};
     frame.reference_clock = clocks[fields.read(2)];
     if (!frame.reference_clock) throw Failure{"exss_reference_clock"};
@@ -273,8 +268,8 @@ void read_static(Fields& fields, DtsHdFrame& frame, Mix& mix) {
     if (fields.read(1)) {
         fields.skip(2);
         const unsigned width = (fields.read(2) + 1) * 4;
-        mix.count = fields.read(2) + 1;
-        for (unsigned i = 0; i < mix.count; ++i) mix.outputs[i] = speakers(fields.read(width));
+        frame.mix_count = fields.read(2) + 1;
+        for (unsigned i = 0; i < frame.mix_count; ++i) frame.mix_groups[i] = fields.read(width);
     }
 }
 
@@ -312,21 +307,34 @@ void read_mapping(Fields& fields, DtsHdAsset& asset, bool& stereo, bool& six) {
     }
 }
 
-void skip_dynamic(Fields& fields, const Mix& mix, unsigned channels, bool stereo, bool six) {
+void read_scales(Fields& fields, const DtsHdFrame& frame, DtsHdMix& mix) {
+    mix.per_channel = fields.read(1);
+    for (unsigned i = 0; i < frame.mix_count; ++i) {
+        mix.scale_bits[i] = static_cast<unsigned>(fields.bits.position());
+        fields.skip(6 * (mix.per_channel ? speakers(frame.mix_groups[i]) : 1));
+    }
+}
+
+void read_dynamic(Fields& fields, const DtsHdFrame& frame, DtsHdAsset& asset, bool stereo, bool six) {
     const bool drc = fields.read(1);
     if (drc) fields.skip(8);
     if (fields.read(1)) fields.skip(5);
     if (drc && stereo) fields.skip(8);
-    if (!mix.count || !fields.read(1)) return;
-    fields.skip(1 + 6);
-    fields.skip(fields.read(2) == 3 ? 8 : 3);
-    const bool per_channel = fields.read(1);
-    auto outputs = std::span(mix.outputs).first(mix.count);
-    for (auto count : outputs) fields.skip(6 * (per_channel ? count : 1));
-    const unsigned inputs = channels + (stereo ? 2 : 0) + (six ? 6 : 0);
-    for (auto count : outputs)
+    if (!frame.mix_count || !fields.read(1)) return;
+    auto& mix = asset.mix;
+    mix.matrix = true;
+    mix.external = fields.read(1);
+    mix.post_gain = fields.read(6);
+    mix.drc_mode = fields.read(2);
+    mix.drc_code = fields.read(mix.drc_mode == 3 ? 8 : 3);
+    read_scales(fields, frame, mix);
+    const unsigned inputs = asset.channels + (stereo ? 2 : 0) + (six ? 6 : 0);
+    for (unsigned i = 0; i < frame.mix_count; ++i) {
+        const auto count = speakers(frame.mix_groups[i]);
+        mix.map_bits[i] = static_cast<unsigned>(fields.bits.position());
         for (unsigned n = 0; n < inputs; ++n)
             fields.skip(6 * bit_count(fields.read(count)));
+    }
 }
 
 void inspect(const DtsFrame& source, DtsHdFrame& frame) {
@@ -339,8 +347,7 @@ void inspect(const DtsFrame& source, DtsHdFrame& frame) {
     Fields fields{BitReader(header.first(header.size() - 2))};
     fields.skip(32 + 8 + 2 + 1 + (source.large_header ? 12 : 8) + size_bits);
     frame.static_fields = fields.read(1);
-    Mix mix;
-    if (frame.static_fields) read_static(fields, frame, mix);
+    if (frame.static_fields) read_static(fields, frame);
     else frame.presentation_count = frame.asset_count = 1;
 
     auto assets = std::span(frame.assets).first(frame.asset_count);
@@ -359,14 +366,21 @@ void inspect(const DtsFrame& source, DtsHdFrame& frame) {
         used |= 1U << asset.index;
         bool stereo{}, six{};
         if (frame.static_fields) read_mapping(descriptor, asset, stereo, six);
-        skip_dynamic(descriptor, mix, asset.channels, stereo, six);
+        read_dynamic(descriptor, frame, asset, stereo, six);
         read_navigation(descriptor, size_bits, asset);
-        // Optional post-navigation mixing, DRC and reserved data stay in this descriptor.
+        if (frame.mix_count) {
+            auto& mix = asset.mix;
+            if (asset.one_to_one && !mix.matrix && descriptor.read(1)) {
+                mix.direct = true;
+                read_scales(descriptor, frame, mix);
+            }
+            mix.secondary = descriptor.read(1);
+        }
     }
     // §§7.5.2–7.5.3.2. ExSS 0 can mix a supplemental asset with primary
     // audio carried outside ExSS. A continuation omits the mixing flag.
     const bool external_primary = frame.index == 0 && !(used & 1U) &&
-                                  (mix.count || !frame.static_fields);
+                                  (frame.mix_count || !frame.static_fields);
     if (!external_primary && (used >> frame.asset_count)) throw Failure{"exss_asset_index"};
     const auto available = used | (external_primary ? 1U : 0U);
     auto presentations = std::span(frame.presentations).first(frame.presentation_count);
@@ -410,7 +424,7 @@ DtsHdResult dts::parse_exss_directory(Bytes bytes) noexcept {
     DtsHdResult result;
     try {
         inspect(probe.frame, result.frame);
-        if (result.frame.asset_count == 1)
+        if (!result.frame.multiple_assets())
             if (auto error = inspect_components(result.frame.assets[0], bytes); !error.empty())
                 return {DtsHdStatus::error, 0, error};
         result.status = DtsHdStatus::frame_ready;
@@ -422,7 +436,7 @@ DtsHdResult dts::parse_exss_directory(Bytes bytes) noexcept {
 
 DtsHdResult parse_dts_hd(Bytes bytes) noexcept {
     auto result = dts::parse_exss_directory(bytes);
-    if (result.status == DtsHdStatus::frame_ready && result.frame.asset_count > 1)
+    if (result.status == DtsHdStatus::frame_ready && result.frame.multiple_assets())
         for (auto& asset : std::span(result.frame.assets).first(result.frame.asset_count))
             if (auto error = dts::inspect_components(asset, bytes); !error.empty())
                 return {DtsHdStatus::error, 0, error};

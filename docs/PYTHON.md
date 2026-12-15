@@ -96,6 +96,7 @@ with library.dts_reader(
 | `"hd_mode1_v1"` | `library.can_decode_dts_mode1()` | ABI 1.13。仅接收 7.1.4 床与 1、2 或 4 个带显式折叠系数的 Mode 1 点对象 |
 | `"hd_objects_v1"` | `library.can_decode_dts_hd_objects()` | ABI 1.14。覆盖上一行，另支持 5.1 床与 1 个显式折叠的 D0 点，或 7.1.4 床与 2 个按位置估算折叠系数的 Mode 0 D1 点。ABI 1.15 可增加 [D0 前方三分量和 D4 混合折叠](#dts-hd-实验性对象场景) |
 | `"native_core_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。原生解码 Core 声道。带 ExSS 的 AU 也只交付 Core 声道 |
+| `"native_exss_mix_v1"` | `library.can_decode_dts_native_exss_mix()` | ABI 1.43。按 `exss_presentation` 指定的节目[混合多份资产](#exss-0-多资产混音)，交付具名声道床，`profile` 为 `"exss_mix"` |
 | `"native_mono_a_v1"`、`"native_mono_b_v1"` | `library.can_decode_dts_native_dual_mono()` | ABI 1.41。分别选择 AMODE 1 的 A 或 B 节目，输出中置和可选的 LFE |
 | `"native_xll_core_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。解码携带 Core 的主 XLL 声道床，按需将 Core 信号与 XLL 残差相加。保留对象折叠。ABI 1.19 支持高采样率 XLL |
 | `"native_xll_v1"` | `library.can_decode_dts_native_xll()` | ABI 1.25。[独立 XLL 声道床](#独立-xll-声道床)，最多 8 声道，`profile` 为 `"hd_ma"` |
@@ -153,7 +154,8 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `uhd_static_metadata` | ABI 1.37 起，`uhd_xll` 和 `uhd_ace` 按 AP 原始编号给出[呈现响度与动态范围参数](#dts-uhd-呈现响度与动态范围参数)。当前无记录、旧库和其他 profile 返回 `()` |
 | `uhd_pbr` | ABI 1.39 起，使用[峰值码率缓冲](#dts-uhd-xll-峰值码率缓冲)的 XLL 帧返回 `DtsUhdPbr`。普通帧和旧库返回 `None` |
 | `core_padding_samples` | ABI 1.41 起，返回原生 Core [终止帧](formats/dts.md#双单声道和终止帧)的对齐样本数，已计入 `sample_count`。普通帧与旧库返回 0 |
-| `exss_presentation`、`exss_asset` | ABI 1.42 起，显式选择的 ExSS 0 节目索引及对应的逻辑资产 ID。默认选择或旧库返回 `None` |
+| `exss_presentation`、`exss_asset` | ABI 1.42 起，显式选择的 ExSS 0 节目索引及对应的逻辑资产 ID。多资产混音时 `exss_asset` 为最低活动 ID。默认选择或旧库返回 `None` |
+| `exss_asset_mask` | ABI 1.43 起，`exss_mix` 帧中参与混音的逻辑资产掩码，位 0 对应 ID 0。其他呈现和旧库返回 `None` |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。非 UHD 的声道呈现和 ABI 1.11 之前的库在这两个字段上均给出 `None`。UHD 类型 0 的声道床保留对象 ID。
 
@@ -196,6 +198,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求每个 AU 带有受支持的 C
 | `library.can_clone_dts_native_ace()` | `dts_native_ace_clone` | ABI 1.23。`OOA_DTS_NATIVE_ACE` 与 `OOA_SCENE_CLONEABLE` 按位或 |
 | `library.can_select_dts_express_presentation()` | `dts_express_presentation_selection` | ABI 1.24。单独查询 `OOA_DTS_SELECT_EXPRESS_PRESENTATION`，用于选择 ExSS 0 中的独立节目 |
 | `library.can_select_dts_exss_presentation()` | `dts_exss_presentation_selection` | ABI 1.42 且至少一个原生 ExSS 解码器可用。所选解码器的能力须另行查询 |
+| `library.can_decode_dts_native_exss_mix()` | `dts_native_exss_mix` | ABI 1.43。查询 `OOA_DTS_NATIVE_CORE` 并核对库版本 |
 | `library.can_decode_dts_native_xll()` | `dts_native_xll` | ABI 1.25。单独查询 `OOA_DTS_NATIVE_XLL`，对应独立 XLL 声道解码 |
 | `library.can_clone_dts_native_xll()` | `dts_native_xll_clone` | ABI 1.25。`OOA_DTS_NATIVE_XLL` 与 `OOA_SCENE_CLONEABLE` 按位或，同时检查 `dts_clone` 入口 |
 
@@ -223,9 +226,24 @@ if library.can_select_dts_exss_presentation() and library.can_decode_dts_native_
             print(meta.exss_presentation, meta.exss_asset, scene.start_sample, scene.sample_count)
 ```
 
-可选用原生 Core、ES、96/24、HRA、带 Core 的 XLL、固定高度、HD 对象、独立 XLL 或 Express 呈现。每个选定的节目须指向一个独立资产。解码器按逻辑 ID 跟踪资产，允许它在相邻 AU 中改变存放顺序。预卷时提交整个复用 AU。`clone()` 和 `reset()` 保留节目索引，切换节目时另建读取器。DTS-UHD 使用[独立的节目选择参数](#dts-uhd-音频呈现选择)。
+原生 Core、ES、96/24、HRA、带 Core 的 XLL、固定高度、HD 对象、独立 XLL 和 Express 呈现要求选定节目只启用一个独立资产。多份资产共同构成一个节目时，使用[多资产混音](#exss-0-多资产混音)。解码器按逻辑 ID 跟踪资产，允许它在相邻 AU 中改变存放顺序。预卷时提交整个复用 AU。`clone()` 和 `reset()` 保留节目索引，切换节目时另建读取器。DTS-UHD 使用[独立的节目选择参数](#dts-uhd-音频呈现选择)。
 
 同时传入 `exss_presentation` 和 `express_presentation`、索引越界或呈现不匹配会抛出 `ValueError`。布尔值和非整数会触发 `TypeError`。解码器可用但库缺少通用选择能力时，显式选择会抛出 `ooa.CapabilityError`，其 `feature` 为 `"dts_exss_presentation_selection"`。Express 也可沿用 [ABI 1.24 的入口](#dts-express-节目选择)，在 ABI 1.42 起同样返回节目和资产编号。
+
+### ExSS 0 多资产混音
+
+若某个节目同时启用电影原声与评论音轨，显式选择 `"native_exss_mix_v1"` 并传入节目索引。读取器按码流的声道路由与增益混合采样率相同的资产。输出的 `scene.elements[0].speakers` 给出混音后的扬声器顺序。资产在码流中的排列可以变化，掩码始终使用逻辑 ID。例如 `0b101` 表示 ID 0 和 2 参与了混音。
+
+```python
+if library.can_decode_dts_native_exss_mix():
+    with library.dts_reader(presentation="native_exss_mix_v1", exss_presentation=0) as reader:
+        for frame in reader.decode(ooa.read_chunks("commentary.dts")):
+            with frame:
+                meta, scene = frame.dts_info(), frame.copy()
+            print(meta.exss_asset_mask, scene.start_sample, scene.sample_count)
+```
+
+首个节目也需要传入 `exss_presentation=0`。省略索引会抛出 `ValueError`。库缺少混音能力时，`ooa.CapabilityError.feature` 为 `"native_exss_mix_v1"`。混音能力查询只确认入口可用，参与混音的每份资产还需要相应的原生解码器。跳转时可预卷完整 AU 或克隆读取器，沿用各资产的合成历史和增益过渡状态。
 
 ### 独立 XLL 声道床
 

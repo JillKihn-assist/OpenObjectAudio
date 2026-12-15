@@ -13,12 +13,13 @@ namespace ooa::dts {
 // arrangement or sample clock requires a reset, including during preroll.
 class CoreDecoder {
 public:
-    enum class Output { core, xll, fixed_heights, objects, x96, es, hra, mono_a, mono_b };
+    enum class Output { core, xll, fixed_heights, objects, x96, es, hra, mono_a, mono_b, matrix_input };
     explicit CoreDecoder(Output output = Output::core, core::JointCoding coding = core::JointCoding::automatic,
                          std::optional<unsigned> presentation = {})
         : output_(output), selection_{presentation}, subbands_(coding) {}
     const ExssSelection& selection() const noexcept { return selection_; }
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit, bool preroll = false);
+    [[nodiscard]] DtsPcmResult decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au, bool preroll);
     bool waiting_for_xll() const noexcept { return bed_.waiting(); }
     bool missing_xll() const noexcept { return waiting_for_xll() && !delivered_xll_; }
     void reset() noexcept;

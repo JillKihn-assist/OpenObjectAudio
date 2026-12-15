@@ -548,6 +548,26 @@ int main(int argc, char** argv) {
     CHECK(argc == 1 || argc == 2 || high_rate || (argc == 3 && !strcmp(argv[2], "--vq")));
     CHECK(ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     const uint32_t enabled = argc >= 2, vq = argc == 3;
+#if OOA_ABI_MINOR >= 43
+    if (api.abi_minor >= 43) {
+        const uint32_t mode = OOA_DTS_NATIVE_EXSS_MIX_V1;
+        const uint32_t select = OOA_DTS_SELECT_EXSS_PRESENTATION;
+        reject_config(mode, OOA_DTS_SELECT_EXPRESS_PRESENTATION, 0, OOA_UNSUPPORTED);
+        if (enabled) {
+            reject_config(mode, 0, 0, OOA_INVALID_ARGUMENT);
+            reject_config(mode, select, 1, OOA_INVALID_ARGUMENT);
+            const ooa_dts_config cfg = {.struct_size = sizeof(cfg), .presentation = mode, .required_flags = select};
+            ooa_dts_reader* reader = NULL;
+            CHECK(api.dts_create(&cfg, &reader) == OOA_OK && reader);
+            load(argv[1], "core-varying.dts");
+            uint32_t used;
+            ooa_frame* frame = NULL;
+            CHECK(api.dts_push(reader, data, size / 3, &used, &frame) == OOA_UNSUPPORTED && !frame);
+            CHECK(used == size / 3);
+            api.dts_destroy(reader);
+        } else reject_config(mode, select, 0, OOA_UNSUPPORTED);
+    }
+#endif
 #if OOA_ABI_MINOR >= 42
     if (api.abi_minor >= 42) {
         const uint32_t select = OOA_DTS_SELECT_EXSS_PRESENTATION;

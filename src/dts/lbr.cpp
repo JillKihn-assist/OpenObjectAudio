@@ -141,6 +141,10 @@ DtsPcmResult LbrDecoder::decode(Bytes bytes) {
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
     if (const auto error = selection_.apply(unit, bytes); !error.empty())
         return {.error = error, .failure = error.starts_with("unsupported_") ? Failure::unsupported : Failure::corrupt};
+    return decode_asset(unit, bytes, false);
+}
+
+DtsPcmResult LbrDecoder::decode_asset(const DtsAccessUnitResult& unit, Bytes bytes, bool) {
     const auto& selected = unit.asset();
     if (unit.has_core() || selected.component_mask != static_cast<unsigned>(DtsHdComponentKind::lbr) ||
         (!unit.asset_slot && (selected.index || (unit.hd.static_fields && unit.hd.presentations[0].asset_masks[0] != 1))))

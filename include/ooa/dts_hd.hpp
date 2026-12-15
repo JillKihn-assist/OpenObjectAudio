@@ -49,6 +49,14 @@ struct DtsXllFrame {
     unsigned bands{}, band_rate{}; // Per-set count and base rate, zero for mixed or unknown clocks.
 };
 
+// Bit positions in the CRC-protected ExSS header. Each configuration
+// begins with main-channel scales and optionally a full-mix matrix.
+struct DtsHdMix {
+    bool matrix{}, direct{}, secondary{}, external{}, per_channel{};
+    unsigned post_gain{}, drc_mode{}, drc_code{};
+    std::array<unsigned, 4> scale_bits{}, map_bits{};
+};
+
 struct DtsHdAsset {
     unsigned index{};
     std::size_t byte_offset{}, byte_count{}; // Relative to the ExSS start.
@@ -66,6 +74,7 @@ struct DtsHdAsset {
     unsigned xll_buffer_bytes{}; // Declared peak-rate buffer at the first sync in this component.
     std::uint32_t xll_delay_frames{}; // Initial decoding delay when XLL sync is present.
     DtsXllFrame xll{};
+    DtsHdMix mix{};
 
     // Table 7-7 places the optional in-asset Core before all extensions.
     [[nodiscard]] unsigned first_extension_index() const noexcept {
@@ -88,6 +97,18 @@ struct DtsHdFrame {
     unsigned presentation_count{}, asset_count{};
     std::array<DtsHdPresentation, 8> presentations{};
     std::array<DtsHdAsset, 8> assets{}; // Wire order, use index for presentation masks.
+    unsigned mix_count{};
+    std::array<unsigned, 4> mix_groups{}; // Table 7-10, in signalled configuration order.
+    bool has_external_primary() const noexcept {
+        if (index || !mix_count) return false;
+        for (unsigned i = 0; i < asset_count; ++i)
+            if (!assets[i].index) return false;
+        return true;
+    }
+    bool multiple_assets() const noexcept { return asset_count > 1 || has_external_primary(); }
+    bool requires_presentation() const noexcept {
+        return presentation_count > 1 || multiple_assets();
+    }
 };
 
 enum class DtsHdStatus { need_input, frame_ready, error };

@@ -44,6 +44,8 @@ struct ExssSelection {
     std::optional<unsigned> presentation{}, asset_id{};
 
     std::string_view apply(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au) noexcept;
+    static std::string_view select_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au,
+                                         unsigned id) noexcept;
 };
 
 // Table 7-15. The low four bits belong to the separate Core substream.

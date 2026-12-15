@@ -33,6 +33,7 @@ import dts_express as express
 from dts_express_presentations import multiplex
 from fixtures import dts_embedded
 from fixtures.dts_lbr_downmix import stereo_pairs
+from fixtures.dts_mix import Direct, mix_au, stereo_mix
 
 TESTS = Path(__file__).resolve().parent
 NATIVE_DTS = ("native_core_v1", "native_xll_core_v1", "native_hd_objects_v1", "native_fixed_heights_v1",
@@ -347,6 +348,29 @@ class WrapperTests(unittest.TestCase):
             with self.assertRaises(ooa.CapabilityError) as unsupported:
                 self.library.dts_reader(presentation="native_core_v1", exss_presentation=0)
             self.assertEqual(unsupported.exception.feature, "native_core_v1")
+
+    def test_dts_exss_mix_capability_and_options(self):
+        if self.library.abi < (1, 43) and not hasattr(self.library, "can_decode_dts_native_exss_mix"):
+            self.skipTest("installed Python package predates ExSS mixing")
+        mode = "native_exss_mix_v1"
+        enabled = self.library.can_decode_dts_native_exss_mix()
+        self.assertEqual(enabled, self.library.abi >= (1, 43) and self.library.can_decode_dts_native_core())
+        self.assertEqual(self.library.capability_report()["dts_native_exss_mix"], enabled)
+        for options in ({}, {"express_presentation": 0}, {"exss_presentation": 8},
+                        {"exss_presentation": 0, "object_ids": [1]}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.library.dts_reader(presentation=mode, **options)
+        if not enabled:
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.dts_reader(presentation=mode, exss_presentation=0)
+            self.assertEqual(missing.exception.feature, mode)
+            return
+        with self.library.dts_reader(presentation=mode, exss_presentation=7) as reader:
+            self.assertIs(reader.finish(), ooa.END)
+        with patch.object(self.library, "abi", (1, 42)):
+            self.assertFalse(self.library.can_decode_dts_native_exss_mix())
+            with self.assertRaises(ooa.CapabilityError):
+                self.library.dts_reader(presentation=mode, exss_presentation=0)
 
     def test_dts_express_selection_capability_and_options(self):
         if self.library.abi < (1, 24) and not hasattr(self.library, "can_select_dts_express_presentation"):
@@ -1940,6 +1964,61 @@ class DtsReaderTests(unittest.TestCase):
                 with reader.clone(0) as copy:
                     reader.close()
                     self.assertEqual(self.collect_dts(copy.decode([next_au[20:]])), selected[1:])
+
+    def test_exss_mix_history(self):
+        if not self.native_core or self.library.abi < (1, 43):
+            self.skipTest("requires native ExSS mixing")
+        units = stereo_mix(self.core)
+        with self.library.dts_reader(presentation="native_core_v1", exss_presentation=0) as reader:
+            with self.assertRaises(ooa.Error) as missing:
+                self.collect_dts(reader.decode(units))
+            self.assertEqual(missing.exception.status_name, "unsupported")
+        # Separate streams preserve their own synthesis histories.
+        with self.library.dts_reader(presentation="native_core_v1") as reader:
+            primary = self.collect_dts(reader.decode([self.core]))
+            reader.reset()
+            secondary = self.collect_dts(reader.decode([self.core[192:] + self.core[:192]]))
+        with self.library.dts_reader(presentation="native_exss_mix_v1", exss_presentation=0) as reader:
+            frames = self.collect_dts(reader.decode([b"".join(units)]))
+            self.assertEqual(len(frames), 3)
+            for i, (offset, meta, scene) in enumerate(frames):
+                self.assertEqual(offset, sum(map(len, units[:i])))
+                self.assertEqual((meta.profile, meta.exss_presentation, meta.exss_asset, meta.exss_asset_mask),
+                                 ("exss_mix", 0, 0, 3))
+                self.assertEqual((scene.sample_rate, scene.start_sample, scene.sample_count), (48000, 512 * i, 512))
+                bed, = scene.elements
+                self.assertEqual([s.name for s in bed.speakers], ["front_left", "front_right"])
+                for signal in bed.signal_ids:
+                    main, extra = primary[i][2].plane(signal), secondary[i][2].plane(signal)
+                    for n, sample in enumerate(scene.plane(signal)):
+                        # AU 1 interpolates the primary gain from unity to silence.
+                        gain = (1., 1. - n / 512, 0.)[i]
+                        self.assertAlmostEqual(sample, gain * main[n] + extra[n], delta=2e-7)
+            reader.reset(start_sample=512, source_byte_offset=len(units[0]))
+            reader.preroll(units[0])
+            self.assertEqual(reader.push(units[1][:20]), (20, None))
+            with reader.clone(0) as resumed:
+                reader.close()
+                self.assertEqual(self.collect_dts(resumed.decode([units[1][20:], units[2]])), frames[1:])
+
+    def test_exss_mix_sparse_mask_and_short_view(self):
+        if not self.native_core or self.library.abi < (1, 43):
+            self.skipTest("requires native ExSS mixing")
+        a, b = self.core[:192], self.core[192:384]
+        unit = mix_au((a, a, b, b), (None, None, None, Direct(61)), order=(3, 2, 0, 1), masks=(1, 10))
+        with self.library.dts_reader(presentation="native_exss_mix_v1", exss_presentation=1,
+                                     input_mode="access_unit") as reader:
+            first, = reader.decode([unit])
+        with first:
+            complete = first.dts_info()
+            self.assertEqual((complete.exss_presentation, complete.exss_asset, complete.exss_asset_mask), (1, 1, 10))
+            # ABI 1.42 may write tail padding at the new field's offset.
+            without_mask = replace(complete, exss_asset_mask=None)
+            with patch.object(self.library, "abi", (1, 42)):
+                self.assertEqual(first.dts_info(), without_mask)
+            prefix = ooa.dts.Info(struct_size=ooa.dts.Info.exss_asset_mask.offset, exss_asset_mask=255)
+            with patch.object(ooa.dts, "sized", return_value=prefix):
+                self.assertEqual(first.dts_info(), without_mask)
 
     def test_native_dual_mono_preroll(self):
         if not self.native_core or self.library.abi < (1, 41):

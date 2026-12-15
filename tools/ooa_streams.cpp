@@ -14,6 +14,7 @@
 #include "../src/dts/xll_bed.hpp"
 #ifdef OOA_HAVE_DTS_CORE
 #include "../src/dts/core.hpp"
+#include "../src/dts/exss_mix.hpp"
 #endif
 #ifdef OOA_HAVE_DTS_LBR
 #include "../src/dts/lbr.hpp"
@@ -347,12 +348,22 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
             std::cout << '}';
         }
         std::cout << ']';
+        if (hd.mix_count) {
+            std::cout << R"(,"mix_output_masks":[)";
+            for (unsigned i = 0; i < hd.mix_count; ++i)
+                std::cout << (i ? "," : "") << hd.mix_groups[i];
+            std::cout << ']';
+        }
     }
     std::cout << R"(,"assets":[)";
     for (unsigned i = 0; i < hd.asset_count; ++i) {
         const auto& asset = hd.assets[i];
         if (i) std::cout << ',';
         std::cout << R"({"index":)" << asset.index << R"(,"component_mask":)" << asset.component_mask;
+        if (hd.mix_count) {
+            std::cout << R"(,"mix_metadata":")" << (asset.mix.matrix ? "matrix" : asset.mix.direct ? "direct" : "absent")
+                      << R"(","secondary_decoder":)" << (asset.mix.secondary ? "true" : "false");
+        }
         if (hd.static_fields) {
             std::cout << R"(,"sample_rate":)" << asset.sample_rate << R"(,"channels":)" << asset.channels
                       << R"(,"pcm_bits":)" << asset.pcm_bits;
@@ -1197,6 +1208,7 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
             summary << R"(,"presentation":)" << *selection.presentation
                     << R"(,"asset_index":)" << *selection.asset_id;
     }
+    if constexpr (requires { decoder.asset_mask(); }) summary << R"(,"asset_mask":)" << decoder.asset_mask();
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
     if constexpr (std::is_same_v<Decoder, dts::XllBedDecoder>)
         summary << R"(,"xll_muted_units":)" << xll_muted << R"(,"xll_fade_in_units":)" << xll_faded;
@@ -1240,7 +1252,7 @@ constexpr const char* usage =
     "dts|dts-bed|"
 #endif
 #ifdef OOA_HAVE_DTS_CORE
-    "dts-core|dts-mono-a|dts-mono-b|dts-es|dts-xll-core|dts-fixed-heights|"
+    "dts-core|dts-mix|dts-mono-a|dts-mono-b|dts-es|dts-xll-core|dts-fixed-heights|"
 #ifdef OOA_HAVE_DTS_LBR
     "dts-express|dts-express-stereo|"
 #endif
@@ -1307,7 +1319,7 @@ int main(int argc, char** argv) {
         {"dts-fixed-heights", Output::fixed_heights, "native_fixed_heights"},
     };
     const auto native = std::ranges::find(native_modes, format, &NativeMode::name);
-    const bool native_core = native != std::end(native_modes);
+    const bool native_core = native != std::end(native_modes) || format == "dts-mix";
     auto coding = dts::core::JointCoding::automatic;
     std::string_view joint;
 #else
@@ -1456,8 +1468,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::optional<iec::UhdSequence> uhd;
-    if (pack_core && !presentation) {
-        std::cerr << "dts-compatible requires --presentation 0..7\n";
+    if ((pack_core || (decoding && format == "dts-mix")) && !presentation) {
+        std::cerr << format << " requires --presentation 0..7\n";
         return 2;
     }
     if (pack_uhd) {
@@ -1496,6 +1508,8 @@ int main(int argc, char** argv) {
             }
 #endif
 #ifdef OOA_HAVE_DTS_CORE
+            else if (format == "dts-mix")
+                decode(input, output, dts::ExssMixDecoder{*presentation}, preroll, summary, "native_exss_mix");
             else if (native_core)
                 decode(input, output, dts::CoreDecoder{native->mode, coding, presentation}, preroll, summary, native->profile, joint);
 #endif

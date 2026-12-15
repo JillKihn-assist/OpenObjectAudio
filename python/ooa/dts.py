@@ -16,11 +16,12 @@ from . import (ACCESS_UNIT, BYTE_STREAM, DTS_HD_EXPANDED_SOURCES, DTS_SELECT_EXP
 from .scene import NativeFrame, _has_field
 
 PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x", "hd_ma_x_imax", "express",
-            "uhd_xll", "uhd_ace")
+            "uhd_xll", "uhd_ace", "exss_mix")
 NATIVE_PRESENTATIONS = {"native_core_v1": 5, "native_xll_core_v1": 6, "native_hd_objects_v1": 7,
                         "native_fixed_heights_v1": 8, "native_96_24_v1": 9, "native_es_v1": 10,
                         "native_hra_v1": 11, "native_express_v1": 12, "native_ace_v1": 13, "native_xll_v1": 14,
-                        "native_express_stereo_v1": 15, "native_mono_a_v1": 16, "native_mono_b_v1": 17}
+                        "native_express_stereo_v1": 15, "native_mono_a_v1": 16, "native_mono_b_v1": 17,
+                        "native_exss_mix_v1": 18}
 EXPRESS_PRESENTATIONS = ("native_express_v1", "native_express_stereo_v1")
 PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2, "hd_mode1_v1": 3, "hd_objects_v1": 4,
                  **NATIVE_PRESENTATIONS}
@@ -107,7 +108,8 @@ class Info(C.Structure):
                              ("uhd_waveform_count", U32), ("uhd_studios", UhdStudio * 32),
                              ("uhd_default_representation", U32), ("uhd_default_channel_mask", U32),
                              ("uhd_objects", Array), ("uhd_static_metadata", Array), ("uhd_pbr", UhdPbrStruct),
-                             ("core_padding_samples", U32), ("reserved_after_padding", U32), ("exss", ExssSelection)]
+                             ("core_padding_samples", U32), ("reserved_after_padding", U32), ("exss", ExssSelection),
+                             ("exss_asset_mask", U32)]
 
 
 class AceInfo(C.Structure):
@@ -261,7 +263,8 @@ class DtsInfo:
     uhd_pbr: DtsUhdPbr | None = None
     core_padding_samples: int = 0  # Alignment at the output rate, included in sample_count.
     exss_presentation: int | None = None  # Explicit ExSS 0 presentation index.
-    exss_asset: int | None = None  # Logical asset ID, independent of descriptor order.
+    exss_asset: int | None = None  # Lowest active logical ID, independent of descriptor order.
+    exss_asset_mask: int | None = None  # For exss_mix, bit i denotes logical asset i.
 
 
 def _drc_profile(p: UhdDrcProfileStruct) -> DtsUhdDrcProfile:
@@ -372,6 +375,10 @@ class DtsFrame(NativeFrame):
         if profile in ("uhd_xll", "uhd_ace") and _has_field(info, "uhd_static_metadata"):
             static_metadata = _uhd_static_metadata(info.uhd_static_metadata)
         exss = info.exss if _has_field(info, "exss") and info.exss.present else None
+        # The mask occupies ABI 1.42 tail padding on 64-bit hosts.
+        asset_mask = None
+        if profile == "exss_mix" and self.library.abi >= (1, 43) and _has_field(info, "exss_asset_mask"):
+            asset_mask = info.exss_asset_mask
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
                        available, active, fold, declarations, position_ids, static_fields, core_residual,
                        bool(flags & HD_XLL_MUTED), bool(flags & HD_XLL_FADE_IN), scale_mode, scale_mask, scale_codes,
@@ -382,7 +389,7 @@ class DtsFrame(NativeFrame):
                        uhd_pbr=pbr, core_padding_samples=info.core_padding_samples
                        if _has_field(info, "core_padding_samples") else 0,
                        exss_presentation=exss.presentation if exss is not None else None,
-                       exss_asset=exss.asset if exss is not None else None)
+                       exss_asset=exss.asset if exss is not None else None, exss_asset_mask=asset_mask)
 
     def ace_info(self) -> DtsAceInfo:
         """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
@@ -476,6 +483,9 @@ class DtsReader:
     ABI 1.42 accepts exss_presentation (0..7) for native Core, HD, XLL
     and Express readers. The programme must select one independent asset.
     DtsInfo.exss_asset reports its logical ID across changes in wire order.
+    ABI 1.43 adds native_exss_mix_v1 for programmes with multiple active
+    assets. Supply exss_presentation even for programme zero. The result
+    is one speaker bed with DtsInfo.exss_asset_mask identifying the inputs.
     While XLL is buffering, native_xll_core_v1 and native_hd_objects_v1
     can deliver a same-rate Core or ES bed with compatibility_fallback.
     Read the current frame's speakers. For fixed heights or a higher
@@ -524,6 +534,8 @@ class DtsReader:
                 raise ValueError("exss_presentation and express_presentation are mutually exclusive")
             config.exss_presentation = unsigned("exss_presentation", exss_presentation, 3)
             config.required_flags = DTS_SELECT_EXSS_PRESENTATION
+        elif presentation == "native_exss_mix_v1":
+            raise ValueError("native_exss_mix_v1 requires exss_presentation")
         elif express_presentation is not None:
             if presentation not in EXPRESS_PRESENTATIONS:
                 raise ValueError("express_presentation requires a native Express presentation")
@@ -618,6 +630,9 @@ class DtsReader:
                 config.ace.source_roles[:len(roles)] = roles
             if not library.can_decode_dts_native_ace():
                 raise CapabilityError(presentation)
+        elif presentation == "native_exss_mix_v1":
+            if not library.can_decode_dts_native_exss_mix():
+                raise CapabilityError(presentation)
         elif presentation in NATIVE_PRESENTATIONS:
             if not library.can_decode_dts_native_core():
                 raise CapabilityError(presentation)
@@ -635,7 +650,8 @@ class DtsReader:
                 raise CapabilityError("dts_uhd_presentation_scale")
             if uhd_adjustments is not None and not library.can_adjust_dts_uhd_objects():
                 raise CapabilityError("dts_uhd_adjustments")
-        if exss_presentation is not None and not library.can_select_dts_exss_presentation():
+        if (exss_presentation is not None and presentation != "native_exss_mix_v1"
+                and not library.can_select_dts_exss_presentation()):
             raise CapabilityError("dts_exss_presentation_selection")
         config.input_mode = BYTE_STREAM if input_mode == "byte_stream" else ACCESS_UNIT
         config.presentation = PRESENTATIONS[presentation]

@@ -106,14 +106,18 @@ void CoreDecoder::reset() noexcept {
     *this = CoreDecoder(output_, subbands_.joint_coding(), selection_.presentation);
 }
 
-DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool preroll) try {
+DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool preroll) {
     if (failed_) return {.error = "DTS Core decoder requires reset", .failure = Failure::backend};
     failed_ = true;
     auto unit = inspect_programmes(bytes, true);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
-    if (const auto error = selection_.apply(unit, bytes); !error.empty()) throw error;
+    if (const auto error = selection_.apply(unit, bytes); !error.empty()) return packet_failure(error);
+    return decode_asset(unit, bytes, preroll);
+}
+
+DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> bytes, bool preroll) try {
     const auto& frame = unit.core;
     if (!unit.has_core() || frame.encoder_version > 7)
         return {.error = "expected a supported DTS Core frame", .failure = Failure::unsupported};
@@ -151,7 +155,11 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
     const bool embedded_xxch = hra && frame.extension_present && frame.extension_id == 6;
     const bool use_external = (hra && unit.has_hd()) || (output_ == Output::x96 &&
         (asset.component_mask & static_cast<unsigned>(DtsHdComponentKind::x96)));
-    const bool core_asset = frame.in_exss && asset.component_mask == static_cast<unsigned>(DtsHdComponentKind::core);
+    // A descriptor can carry the Core bytes here or refer to the
+    // preceding Core alone. For a richer asset its channel count and
+    // rate describe the full presentation, not this compatible bed.
+    const bool core_asset = (frame.in_exss && asset.component_mask == static_cast<unsigned>(DtsHdComponentKind::core)) ||
+                            (asset.component_mask == 1 && !frame.extension_present);
     CoreExtensions external;
     if ((hra || output_ == Output::x96) && frame.sample_rate != 44100 && frame.sample_rate != 48000)
         throw std::string_view("unsupported_dts_extension_clock");
@@ -159,6 +167,13 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
         if (const auto error = configure_hd(unit, extension_layout_); !error.empty())
             return {.error = error, .failure = Failure::unsupported};
         external = read_extensions(unit, exss, !hra);
+    } else if (output_ == Output::matrix_input) {
+        // Table 7-11 type 000. Decode mono or L/R in coded order.
+        // The ExSS mixer assigns these signals to the output speakers.
+        if ((frame.audio_mode != 0 && frame.audio_mode != 2) || frame.lfe)
+            throw std::string_view("unsupported_dts_mix_input_order");
+        extension_layout_ = {unit.hd.reference_clock, unit.hd.duration_samples, asset.channels, 0,
+                             asset.sample_rate, asset.pcm_bits};
     } else if (core_asset) {
         if (const auto error = extension_layout_.configure(unit.hd, asset); !error.empty())
             return {.error = error, .failure = Failure::unsupported};

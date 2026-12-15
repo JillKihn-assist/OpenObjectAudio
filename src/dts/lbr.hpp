@@ -15,6 +15,7 @@ public:
     LbrDecoder(const LbrDecoder&);
     ~LbrDecoder();
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit);
+    [[nodiscard]] DtsPcmResult decode_asset(const DtsAccessUnitResult& unit, std::span<const std::uint8_t> au, bool);
     void reset() noexcept;
     const ExssSelection& selection() const noexcept { return selection_; }
 

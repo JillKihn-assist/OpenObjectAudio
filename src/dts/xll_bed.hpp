@@ -32,6 +32,7 @@ public:
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit);
     [[nodiscard]] std::string_view preroll(std::span<const std::uint8_t> access_unit);
     [[nodiscard]] DtsPcmResult standalone(std::span<const std::uint8_t> access_unit, bool preroll);
+    [[nodiscard]] DtsPcmResult decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au, bool preroll);
     [[nodiscard]] std::string_view select(DtsAccessUnitResult& unit, std::span<const std::uint8_t>& exss);
     [[nodiscard]] DtsPcmResult decode_selected(const DtsAccessUnitResult& unit,
         std::span<const std::uint8_t> exss, std::span<const CorePlane> core);

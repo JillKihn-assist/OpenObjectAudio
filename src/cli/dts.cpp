@@ -447,6 +447,9 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
         if (dts.written_size >= offsetof(ooa_dts_info, exss) + sizeof(dts.exss) && dts.exss.present) {
             row["exss_presentation"] = dts.exss.presentation;
             row["exss_asset"] = dts.exss.asset;
+            if (api.abi_minor >= 43 && dts.profile == OOA_DTS_EXSS_MIX &&
+                dts.written_size >= offsetof(ooa_dts_info, exss_asset_mask) + sizeof(dts.exss_asset_mask))
+                row["exss_asset_mask"] = dts.exss_asset_mask;
         }
         row["standard_heights"] = bool(dts.standard_heights);
         row["compatibility_fallback"] = bool(dts.compatibility_fallback);

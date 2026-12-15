@@ -102,7 +102,7 @@ DtsAccessUnitResult inspect_programmes(Bytes bytes, bool at_end) noexcept {
 std::string_view ExssSelection::apply(DtsAccessUnitResult& unit, Bytes au) noexcept {
     auto& hd = unit.hd;
     if (!presentation) {
-        if (hd.presentation_count > 1 || hd.asset_count > 1)
+        if (hd.requires_presentation())
             return "unsupported_dts_exss_selection_required";
         return {};
     }
@@ -112,12 +112,25 @@ std::string_view ExssSelection::apply(DtsAccessUnitResult& unit, Bytes au) noexc
     const auto mask = hd.static_fields ? hd.presentations[*presentation].asset_masks[0] : 1u;
     if (!std::has_single_bit(mask)) return "unsupported_dts_exss_active_assets";
     const auto id = static_cast<unsigned>(std::countr_zero(mask));
+    if (asset_id && *asset_id != id) return "unsupported_dts_exss_asset_change";
+    if (const auto error = select_asset(unit, au, id); !error.empty()) return error;
+    asset_id = id;
+    return {};
+}
+
+std::string_view ExssSelection::select_asset(DtsAccessUnitResult& unit, Bytes au, unsigned id) noexcept {
+    auto& hd = unit.hd;
     const auto assets = std::span(hd.assets).first(hd.asset_count);
     const auto it = std::ranges::find(assets, id, &DtsHdAsset::index);
+    // 7.5.3.2: a Core-only primary can precede an ExSS carrying only
+    // supplemental assets. Its channel arrangement comes from the Core.
+    if (!id && it == assets.end() && hd.mix_count && unit.has_core() && unit.exss_offset) {
+        hd = {};
+        return {};
+    }
     if (it == assets.end()) return "unsupported_dts_exss_external_asset";
-    if (asset_id && *asset_id != id) return "unsupported_dts_exss_asset_change";
 
-    if (hd.asset_count > 1) {
+    if (hd.multiple_assets()) {
         const auto error = inspect_components(*it, au.subspan(unit.exss_offset));
         if (!error.empty()) return error;
     }
@@ -140,7 +153,6 @@ std::string_view ExssSelection::apply(DtsAccessUnitResult& unit, Bytes au) noexc
         unit.core = {};
     }
     unit.asset_slot = static_cast<unsigned>(it - assets.begin());
-    asset_id = id;
     return {};
 }
 

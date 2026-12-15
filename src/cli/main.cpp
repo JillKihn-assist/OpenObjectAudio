@@ -63,9 +63,11 @@ constexpr DtsHdProfile native_ma{"dts-native-xll-core", "dts_native_xll_core_v1"
 constexpr DtsHdProfile native_heights{"dts-native-fixed-heights", "dts_native_fixed_heights_v1",
                                       "Native DTS:X fixed 7.1.4", 17, OOA_DTS_NATIVE_CORE,
                                       OOA_DTS_NATIVE_FIXED_HEIGHTS_V1, DtsHdKind::fixed_heights};
+constexpr DtsHdProfile native_mix{"dts-native-mix", "dts_native_exss_mix_v1", "Native DTS-HD ExSS mix", 43,
+                                  OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_EXSS_MIX_V1, DtsHdKind::mix};
 constexpr DtsHdProfile dts_hd_profiles[] = {hd_mode1, hd_objects, native_objects, native_core, mono_a, mono_b,
                                            native_es, native_x96, native_hra, native_express,
-                                           express_stereo, native_xll, native_ma, native_heights};
+                                           express_stereo, native_xll, native_ma, native_heights, native_mix};
 
 struct Options {
     std::string command, input, output, target;
@@ -88,13 +90,14 @@ void usage() {
                  "ooa tracks INPUT\n"
                  "ooa programmes INPUT [--stream N]\n"
                  "ooa inspect INPUT [--stream N] [--programme N | --presentation ID] [--output REPORT.jsonl] [--overwrite]\n"
-                 "ooa inspect INPUT.dts DTS_PROFILE [--stream N] [--output REPORT.jsonl] [--overwrite]\n"
-                 "ooa render INPUT.dts DTS_PROFILE [--stream N] --target LAYOUT [--adapt-bed | --binaural-filters NAME] "
+                 "ooa inspect INPUT.dts DTS_PROFILE [--stream N] [--presentation P] [--output REPORT.jsonl] [--overwrite]\n"
+                 "ooa render INPUT.dts DTS_PROFILE [--stream N] [--presentation P] --target LAYOUT "
+                 "[--adapt-bed | --binaural-filters NAME] "
                  "--output FILE.wav [--overwrite]\n"
                  "DTS_PROFILE: --dts-native-core | --dts-native-mono-a | --dts-native-mono-b | --dts-native-es | "
                  "--dts-native-96-24 | --dts-hd-mode1 | --dts-hd-objects | --dts-native-objects | --dts-native-hra | "
                  "--dts-native-express | --dts-native-express-stereo | --dts-native-xll | "
-                 "--dts-native-xll-core | --dts-native-fixed-heights\n"
+                 "--dts-native-xll-core | --dts-native-fixed-heights | --dts-native-mix\n"
                  "--dts-hd-mode1 selects the experimental OOA Mode 1 v1 model for DTS-HD "
                  "(7.1.4 bed and point objects).\n"
                  "--dts-hd-objects selects experimental OOA HD Objects v1 for DTS-HD, adding 5.1 with one point\n"
@@ -109,7 +112,8 @@ void usage() {
                  "--dts-start-at-xll starts a native Core-backed XLL presentation at its first lossless AU.\n"
                  "--dts-native-express [--presentation N] selects an ExSS 0 DTS Express channel bed.\n"
                  "--dts-native-express-stereo [--presentation N] selects the asset's embedded stereo pair.\n"
-                 "For native DTS-HD readers, --presentation 0..7 selects one independent ExSS 0 asset.\n"
+                 "For native DTS-HD readers, --presentation 0..7 selects an ExSS 0 programme.\n"
+                 "--dts-native-mix --presentation N combines the programme's active assets using its mix metadata.\n"
                  "--adapt-bed pans missing DTS-HD or DTS-UHD bed channels to the target speakers. Stereo omits LFE.\n"
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render INPUT.dtsuhd [--dts-uhd] --target LAYOUT [--adapt-bed | --binaural-filters NAME] "
@@ -154,7 +158,7 @@ void usage() {
                  "--stream N selects the container stream by index.\n"
                  "--segment N selects an independent TrueHD clock segment in MKV, starting at zero.\n"
                  "--programme N selects an independent E-AC-3 programme within that stream (0-7, default 0).\n"
-                 "--presentation ID selects an IAMF mix presentation by its mix_presentation_id "
+                 "For IAMF, --presentation ID selects a mix presentation by its mix_presentation_id "
                  "(default: the first in the stream).\n"
                  "programmes lists the independent programmes observed in the stream's first complete access unit,\n"
                  "or the mix presentations of a raw IAMF file.\n"
@@ -412,6 +416,8 @@ Options parse(int argc, char **argv) {
             o.presentation = static_cast<uint32_t>(id);
         }
     }
+    if (o.dts.hd && o.dts.hd->kind == DtsHdKind::mix && !o.dts.exss_presentation)
+        throw po::error("--dts-native-mix requires --presentation 0..7");
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
     if (render && !targets.contains(o.target)) throw po::error("unknown target layout");
@@ -439,7 +445,6 @@ void eac3_programme(Options &o) {
 }
 bool dts_hd_supported(const ooa_api_v1 &api, const DtsHdProfile &profile, uint32_t extra_flags = 0);
 bool express_selection_supported(const ooa_api_v1 &api);
-bool exss_selection_supported(const ooa_api_v1 &api);
 
 // Probe both outputs on the same AU. The embedded pair can be playable
 // independently of residual layers needed to recover the original bed.
@@ -485,6 +490,7 @@ const DtsHdProfile *describe_dts_programme(const fs::path &path, const ooa_api_v
     const auto *hra = available(native_hra);
     const auto *express = available(native_express);
     const auto *xll = available(native_xll);
+    const auto *mix = available(native_mix);
     DtsXllStart start;
     if (unit.kind == DtsHdKind::pending_xll) {
         start = first_xll_presentation(path, stream, id);
@@ -504,13 +510,15 @@ const DtsHdProfile *describe_dts_programme(const fs::path &path, const ooa_api_v
         throw std::runtime_error("native standalone DTS-HD XLL decoder unavailable");
     // A complete first frame can precede buffered contributions.
     // Only the native reader unfolds across their packet boundaries.
-    if (id && !exss_selection_supported(api))
+    if (unit.kind == DtsHdKind::mix && !mix)
+        throw std::runtime_error("DTS-HD asset mixing requires libooa ABI 1.43 with the native Core decoder");
+    if (id && api.abi_minor < 42)
         throw std::runtime_error("native DTS-HD presentation selection requires libooa ABI 1.42");
     if (id || (unit.buffered_xll && native)) compat = nullptr;
     // The two mono selections share the same coding and layout. No
     // programme is the default for a host that has not selected one.
     for (const auto *profile : {compat, native, hra, xll, available(native_ma), available(native_heights),
-                                core, available(mono_a),
+                                mix, core, available(mono_a),
                                 available(native_es), available(native_x96)}) {
         if (!profile || unit.kind != profile->kind) continue;
         try {
@@ -560,6 +568,7 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
             try {
                 const auto selected = dts_hd_unit(first, id);
                 entry["asset_index"] = selected.asset_index;
+                entry["asset_mask"] = selected.asset_mask;
                 std::optional<DtsHdInput> cursor;
                 if (selected.kind == DtsHdKind::pending_xll || selected.kind == DtsHdKind::xll) {
                     cursor.emplace(path, stream, id);
@@ -887,6 +896,9 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_native_express_stereo", dts_hd_supported(api, express_stereo)},
                      {"dts_express_presentation_selection", express_selection_supported(api)},
                      {"dts_exss_presentation_selection", exss_selection_supported(api)},
+                     {"dts_native_exss_mix", dts_hd_supported(api, native_mix)},
+                     {"dts_native_exss_mix_seek", dts_hd_seek_supported(api, false, native_mix)},
+                     {"dts_native_exss_mix_binaural_seek", dts_hd_seek_supported(api, true, native_mix)},
                      {"dts_native_xll", dts_hd_supported(api, native_xll)},
                      {"dts_native_xll_clone", dts_hd_supported(api, native_xll, OOA_SCENE_CLONEABLE)},
                      {"dts_native_ace", api.abi_minor >= 23 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE)},
@@ -1451,16 +1463,16 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
     if (options.base || options.native_profile || options.assume_au_offset)
         throw po::error("DTS scenes use the scene renderer without native OAMD options");
     if (const auto *hd = options.dts.hd) {
+        if (!dts_hd_supported(api, *hd))
+            throw std::runtime_error(std::string("--") + hd->option + " requires libooa ABI 1." +
+                                     std::to_string(hd->abi_minor) + " with the " + hd->name + " decoder");
         if (options.dts.exss_presentation) {
             if (hd->kind == DtsHdKind::express) {
                 if (!express_selection_supported(api))
                     throw std::runtime_error("DTS Express presentation selection requires libooa ABI 1.24");
-            } else if (!exss_selection_supported(api))
+            } else if (api.abi_minor < 42)
                 throw std::runtime_error("native DTS-HD presentation selection requires libooa ABI 1.42");
         }
-        if (!dts_hd_supported(api, *hd))
-            throw std::runtime_error(std::string("--") + hd->option + " requires libooa ABI 1." +
-                                     std::to_string(hd->abi_minor) + " with the " + hd->name + " decoder");
     } else {
         if (api.written_size < offsetof(ooa_api_v1, dts_frame_info) + sizeof(api.dts_frame_info))
             throw std::runtime_error("DTS-UHD requires libooa ABI 1.8");

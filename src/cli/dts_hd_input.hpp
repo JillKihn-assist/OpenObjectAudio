@@ -8,7 +8,7 @@
 
 namespace cli {
 
-enum class DtsHdKind { objects, hra, express, xll, core, dual_mono, es, x96, ma, fixed_heights, pending_xll, directory };
+enum class DtsHdKind { objects, hra, express, xll, core, dual_mono, es, x96, ma, fixed_heights, mix, pending_xll, directory };
 
 // Timing comes from the coded AU, independently of the requested reader.
 // A multi-asset directory uses ExSS ticks until a presentation is selected.
@@ -18,12 +18,12 @@ struct DtsHdUnit {
     unsigned rate, frames, channels;
     DtsHdKind kind;
     bool buffered_xll{};
-    unsigned presentations{}, assets{}, channel_mask{};
+    unsigned presentations{}, channel_mask{};
     bool core_clock{}; // Standalone Core can terminate between two ordinary AU boundaries.
     unsigned core_rate{}, core_frames{}, construction{};
-    unsigned asset_index{};
+    unsigned asset_index{}, asset_mask{};
     std::optional<DtsSampleEntry> directory_entry{};
-    bool requires_presentation() const { return presentations > 1 || assets > 1; }
+    bool requires_presentation() const { return directory_entry.has_value(); }
     unsigned samples_at(unsigned rate, unsigned nominal) const;
     unsigned output_rate(DtsHdKind selected) const {
         if (selected == DtsHdKind::x96 && construction == 16) return 2 * core_rate;

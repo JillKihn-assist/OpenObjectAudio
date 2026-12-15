@@ -35,13 +35,39 @@ ooa inspect film.mkv --stream 1 --dts-native-core --presentation 1
 ooa_streams decode dts-core film.mkv core.f32le --coded-stream 1 --presentation 1
 ```
 
-按 [ETSI TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=99)，节目掩码的置位位置给出逻辑资产 ID。原生读取器接受 ExSS 0 中启用一个独立资产的节目，编号范围为 0 至 7。Core、HRA、带 Core 的 MA、固定高度、HD 对象、独立 XLL 与 Express 沿用各自的解码条件。节目启用多个资产时需要混合或替换规则，当前返回不支持。宿主接口见 [C](../HOST_API.md#exss-0-节目选择) 与 [Python](../PYTHON.md#exss-0-节目选择)。
+按 [ETSI TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=99)，节目掩码的置位位置给出逻辑资产 ID。原生读取器接受 ExSS 0 中启用一个独立资产的节目，编号范围为 0 至 7。Core、HRA、带 Core 的 MA、固定高度、HD 对象、独立 XLL 与 Express 沿用各自的解码条件。启用多个资产时，用[多资产混音](#exss-0-多资产混音)读取完整节目。宿主接口见 [C](../HOST_API.md#exss-0-节目选择) 与 [Python](../PYTHON.md#exss-0-节目选择)。
 
 - 资产描述符可以逐 AU 换序。读取器按 ID 跟踪同一资产，保持滤波、预卷与跨包缓冲。连续读取期间遇到 ID 变化就停止。
 - 目录 CRC、资产边界和组件长度对整包有效。选择后只校验相应资产的组件头。未选资产的 XLL 头损坏只影响该资产的节目。`ooa_streams inspect dts` 则检查整个 AU。
 - MKV 和 MP4 按所选输出的采样率处理时间区间。普通与分片 MP4 的多资产轨使用 `dtsh`，按[附录 E](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=284)核对 `ddts` 的多资产标志和首个物理资产的构造、频率及帧时长。
 
 [合成测试](../../tests/dts_exss_presentations.py)将 48、96、192 kHz 的五个节目复用到同一轨道，逐个与独立码流对照 PCM、声道顺序和区间输出。商业发行流互通仍待验证。
+
+## ExSS 0 多资产混音
+
+同一节目可由电影原声和评论等多份编码音频组成。`ooa tracks` 在 `dts_presentations` 中列出节目，`asset_mask` 的各置位对应参与解码的逻辑资产 ID。若该项的 `dts_profile_option` 为 `--dts-native-mix`，可用以下命令读取轨道 1 的节目 0。
+
+```sh
+ooa inspect film.mkv --stream 1 --dts-native-mix --presentation 0
+ooa render film.mkv --stream 1 --dts-native-mix --presentation 0 --adapt-bed --target 2.0 -o mix.wav
+ooa_streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0
+```
+
+`ooa render` 应用容器编辑和目标布局。`ooa_streams` 保留编码顺序，写出主声道床布局的交织 float32。压缩传输通过[独立的兼容 Core 声明](../TRANSPORT_API.md#提取兼容-core)选择原始载荷。
+
+### 路由与增益
+
+[读取器](../../src/dts/exss_mix.cpp)按[第 7.5.2 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=99)从最低活动 ID 开始逐路混合。每份资产保留自己的预测和滤波历史。主音频可来自前置 Core，包括省略主资产描述符的形式。播放器按主床扬声器组选择一套输出配置。
+
+- 直接相加时，补充音频只送往同名声道。`bDecodeAssetInSecondaryDecoder` 为真时缩放之前的混合结果，为假时缩放当前资产。每个节目至多使用一个次解码器。
+- 矩阵模式读取完整声道床对应的映射。输入和输出按表 7-10 的组位从低到高排列，每对声道左先右后。例如 5.1 按 C、L、R、Ls、Rs、LFE 读取系数，再按声道身份关联 PCM。表 7-11 类型 000 的单声道或立体声 Core 补充信号按编码顺序送入矩阵。
+- 每一级先对之前的混合结果施加主声道缩放，再累加各路矩阵输出。最终只应用最高活动 ID 的后级增益。按[附录 C.5 至 C.7](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=210)使用 Q15 混音系数与 Q20 后级增益，浮点求和保留峰值。新系数从当前 AU 的首个样本开始线性过渡，下一 AU 的起点到达新值。省略更新时沿用同一资产的上次设置。
+
+### 混音范围
+
+需启用原生 Core，并具备各参与资产所需的解码器。支持同一时钟、相同样本数的完整贡献，活动 ID 集、编码方式和声道身份在一次连续读取期间保持稳定。带 XLL 的输入取主声道床。兼容回退、等待静音、外部混音、非零压缩限值、自定义混音前压缩、跨 ExSS 和替换声道集仍待支持。输出为具名声道，HD 对象呈现另用专门入口。
+
+[离线测试](../../tests/dts_exss_mix.py)用独立解码的波形计算逐样本期望值，覆盖 Core、HRA、带 Core 的 MA、独立 XLL 和 Express，包含三路混合、资产换序、矩阵继承、兼容 Core 传输、MKV、普通与分片 MP4 的裁剪和跳转。商业发行流和厂商混音器互通仍待核验。
 
 ## 原生 DTS Express
 
