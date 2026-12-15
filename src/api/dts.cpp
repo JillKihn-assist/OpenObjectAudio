@@ -197,6 +197,17 @@ ooa_status channel_error(ooa_dts_reader& r, const ooa::DtsPcmResult& pcm) {
     }
 }
 
+ooa_status uhd_error(ooa_dts_reader& r, const ooa::DtsUhdSceneResult& scene) {
+    using Stage = ooa::DtsUhdSceneStage;
+    const auto stage = scene.stage == Stage::audio ? OOA_STAGE_BASE :
+                       scene.stage == Stage::metadata ? OOA_STAGE_CARRIER :
+                       scene.stage == Stage::timeline ? OOA_STAGE_TIMELINE : OOA_STAGE_BINDING;
+    const auto code = scene.error.starts_with("dts_uhd_adjustment_") ? OOA_INVALID_ARGUMENT :
+                      scene.error.starts_with("unsupported_") ? OOA_UNSUPPORTED :
+                      scene.stage == Stage::binding ? OOA_BINDING_UNRESOLVED : OOA_CORRUPT;
+    return fail(r, code, stage, scene.error.data(), r.bytes);
+}
+
 ooa_dts_uhd_object object_view(const ooa::DtsUhdObjectProperties& object) {
     ooa_dts_uhd_object result{};
     result.struct_size = sizeof(result);
@@ -308,16 +319,7 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
         if (r.sample > INT64_MAX - directory.samples)
             return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_TIMELINE, "DTS sample clock overflow", r.bytes);
         auto scene = r.uhd->decoder.decode(directory, r.epoch, r.sample);
-        if (!scene) {
-            using Stage = ooa::DtsUhdSceneStage;
-            const auto stage = scene.stage == Stage::audio ? OOA_STAGE_BASE :
-                               scene.stage == Stage::metadata ? OOA_STAGE_CARRIER :
-                               scene.stage == Stage::timeline ? OOA_STAGE_TIMELINE : OOA_STAGE_BINDING;
-            const auto code = scene.error.starts_with("dts_uhd_adjustment_") ? OOA_INVALID_ARGUMENT :
-                              scene.error.starts_with("unsupported_") ? OOA_UNSUPPORTED :
-                              scene.stage == Stage::binding ? OOA_BINDING_UNRESOLVED : OOA_CORRUPT;
-            return fail(r, code, stage, scene.error.data(), r.bytes);
-        }
+        if (!scene) return uhd_error(r, scene);
         metadata.profile = OOA_DTS_UHD_XLL;
         if (const auto& p = directory.pbr)
             metadata.uhd_pbr = {1, p->sync_present, p->sync_offset_bytes, p->initial_delay_frames,
@@ -625,9 +627,16 @@ void OOA_CALL dts_destroy(ooa_dts_reader* reader) noexcept { delete reader; }
 ooa_status OOA_CALL dts_preroll(ooa_dts_reader* reader, const uint8_t* bytes, uint32_t count) noexcept {
 #ifdef OOA_HAVE_DTS_STREAMS
     if (!reader || !bytes || !count) return OOA_INVALID_ARGUMENT;
-    if (reader->uhd) return OOA_UNSUPPORTED;
     if (reader->phase != Phase::initial || reader->diagnostic.status != OOA_OK) return OOA_INVALID_STATE;
     const auto status = guarded([&]() -> ooa_status {
+        if (reader->uhd) {
+            ooa::DtsUhdDirectory directory;
+            const auto chunk = uhd_packet({bytes, count}, 0, reader->uhd->directory, directory);
+            if (chunk.status == ooa::DtsProbeStatus::error)
+                return framing_error(*reader, chunk.error, chunk.byte_offset);
+            const auto scene = reader->uhd->decoder.preroll(directory, reader->epoch, reader->sample);
+            return scene ? OOA_OK : uhd_error(*reader, scene);
+        }
 #ifdef OOA_HAVE_DTS_ACE
         if (reader->ace) return process_ace(*reader, {bytes, count}, nullptr, nullptr);
 #endif

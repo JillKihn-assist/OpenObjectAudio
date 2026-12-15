@@ -725,7 +725,7 @@ class Library:
         explicit rendering exception smoothing (1.32), point layout mixes (1.33),
         point spatial controls (1.34), point reference screens and radii (1.35),
         object metadata and user adjustments (1.36), presentation loudness and DRC metadata (1.37),
-        and automatic XLL peak bit rate buffering (1.39).
+        and UHD XLL peak bit rate buffering and decoder preroll (1.39).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,

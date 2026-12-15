@@ -1407,6 +1407,14 @@ static void scales(const char* dir, uint8_t* data) {
     uint32_t used;
     reader = create(OOA_BYTE_STREAM);
     CHECK(api.dts_push(reader, data, size, &used, &frame) == OOA_UNSUPPORTED && !frame);
+    if (api.abi_minor >= 39) {
+        /* The same unresolved scale must also fail during preroll. */
+        CHECK(api.dts_reset(reader, epoch, start, origin) == OOA_OK);
+        CHECK(api.dts_preroll(reader, data, used) == OOA_UNSUPPORTED);
+        ooa_diagnostic d = {.struct_size = sizeof(d)};
+        CHECK(api.dts_diagnostic(reader, &d) == OOA_OK && d.stage == OOA_STAGE_CARRIER);
+        CHECK(d.epoch == epoch && !d.au_known && !d.byte_known && !d.sample_known);
+    }
     api.dts_destroy(reader);
     const uint32_t modes[] = {OOA_DTS_UHD_SCALE_TABLE_25, OOA_DTS_UHD_SCALE_TEXT_19,
                               OOA_DTS_UHD_SCALE_TABLE_25 | OOA_DTS_SELECT_OBJECTS | OOA_DTS_UHD_INDEX_COUNT};
@@ -2141,6 +2149,31 @@ static void pbr_finish(ooa_dts_reader* reader, unsigned rate, unsigned next_au, 
     }
 }
 
+static void pbr_preroll(ooa_dts_reader* reader, const uint8_t* data, const uint32_t* offsets, unsigned rate) {
+    /* AU 7 only carries the final four XLL bytes. Warm up through AU 6
+       without consuming any of the last representable output interval. */
+    const unsigned samples = rate == 48000 ? tick : 4 * tick;
+    const uint32_t last = offsets[8] - offsets[7];
+    CHECK(api.dts_reset(reader, epoch, INT64_MAX - samples, UINT64_MAX - last) == OOA_OK);
+    for (unsigned i = 0; i < 7; ++i)
+        CHECK(api.dts_preroll(reader, data + offsets[i], offsets[i + 1] - offsets[i]) == OOA_OK);
+    ooa_dts_reader* branch = NULL;
+    CHECK(api.dts_clone(reader, epoch + 1, &branch) == OOA_OK);
+    CHECK(api.dts_reset(reader, epoch, start, origin) == OOA_OK);
+    uint32_t used;
+    ooa_frame* frame = NULL;
+    CHECK(api.dts_push(branch, data + offsets[7], last, &used, &frame) == OOA_OK && used == last && frame);
+    ooa_frame_info info = {.struct_size = sizeof(info)};
+    CHECK(api.frame_info(frame, &info) == OOA_OK && info.epoch == epoch + 1);
+    CHECK(info.access_unit == 0 && info.sequence == 0 && info.start_sample == INT64_MAX - samples);
+    CHECK(info.source_byte_offset == UINT64_MAX - last && info.sample_count == samples);
+    waveforms(frame, 7 * samples, samples);
+    api.frame_release(frame);
+    CHECK(api.dts_preroll(branch, data, offsets[1]) == OOA_INVALID_STATE);
+    CHECK(api.dts_finish(branch, &frame) == OOA_END && !frame);
+    api.dts_destroy(branch);
+}
+
 static void pbr_stream(const char* dir, uint8_t* data, unsigned rate) {
     const uint32_t size = load(dir, rate == 48000 ? "objects-pbr.dtsuhd" : "objects-192000-pbr.dtsuhd", data);
     uint32_t offsets[9] = {0};
@@ -2189,6 +2222,7 @@ static void pbr_stream(const char* dir, uint8_t* data, unsigned rate) {
         }
         CHECK(offsets[8] == size);
         pbr_finish(reader, rate, 8, size, OOA_END);
+        pbr_preroll(reader, data, offsets, rate);
         api.dts_destroy(reader);
     }
 }

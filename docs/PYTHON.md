@@ -636,7 +636,11 @@ def decode_target(library, earlier_units, target, start_sample, byte_offset):
             return frame.copy()
 ```
 
-首次 `push()` 接收字节后（包括部分 AU）或调用 `finish()` 后，再预卷会抛出 `ooa.Error`（`invalid_state`）。`"uhd_objects"` 返回 `unsupported`，ABI 1.12 之前的库返回 `abi_mismatch`。遇到预卷码流错误时，先调用 `reset()` 再输入。异常的 `diagnostic` 保留阶段与 epoch，`byte`、`sample`、`access_unit` 均为 `None`。
+首次 `push()` 接收字节后（包括部分 AU）或调用 `finish()` 后，再预卷会抛出 `ooa.Error`（`invalid_state`）。ABI 1.12 之前的库返回 `abi_mismatch`。遇到预卷码流错误时，先调用 `reset()` 再输入。异常的 `diagnostic` 保留阶段与 epoch，`byte`、`sample`、`access_unit` 均为 `None`。
+
+### DTS-UHD 对象预卷
+
+从 ABI 1.39 起，创建读取器时指定 `presentation="uhd_objects"` 即可沿用上述方法。预卷从同步 AU 开始，逐个提交目标之前的物理包，建立对象预测和 [XLL 预取](#dts-uhd-xll-峰值码率缓冲)。读取器可在预卷中途克隆。ABI 1.12 至 1.38 返回 `unsupported`。要保留动态范围、增益平滑和双耳滤波的历史，需[同时复制渲染器](#从同一帧继续解码与渲染)。
 
 ### 从同一帧继续解码与渲染
 

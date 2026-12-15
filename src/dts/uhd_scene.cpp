@@ -299,12 +299,17 @@ void DtsUhdSceneDecoder::reset() noexcept {
 
 DtsUhdSceneResult DtsUhdSceneDecoder::decode(const DtsUhdDirectory& frame, std::uint64_t epoch,
                                               std::int64_t start_sample) {
-    return read(frame, epoch, start_sample, false);
+    return read(frame, epoch, start_sample, Mode::decode);
+}
+
+DtsUhdSceneResult DtsUhdSceneDecoder::preroll(const DtsUhdDirectory& frame, std::uint64_t epoch,
+                                               std::int64_t first_sample) {
+    return read(frame, epoch, first_sample, Mode::preroll);
 }
 
 DtsUhdSceneResult DtsUhdSceneDecoder::inspect_unscaled(const DtsUhdDirectory& frame, std::uint64_t epoch,
                                                         std::int64_t start_sample) {
-    return read(frame, epoch, start_sample, true);
+    return read(frame, epoch, start_sample, Mode::inspect_unscaled);
 }
 
 std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame, DtsUhdSceneResult& result) {
@@ -436,10 +441,10 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
 }
 
 DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::uint64_t epoch,
-                                            std::int64_t start_sample, bool inspect_unscaled) {
+                                            std::int64_t clock, Mode mode) {
     // Only a completely bound frame can supply predictive state.
     const auto expected = std::exchange(next_sample_, std::nullopt);
-    if (epoch != epoch_ || expected != start_sample) {
+    if (epoch != epoch_ || expected != clock) {
         if (!frame.sync_frame) return {"dts_uhd_scene_sync_required", {}, DtsUhdSceneStage::timeline};
         // Discard uncommitted predictors. Rebinding still compares against
         // the last successful scene, which is what the renderer consumed.
@@ -452,16 +457,20 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
          frame.sample_rate != 4ull * frame.clock_rate))
         return {"unsupported_dts_uhd_object_clock", {}, DtsUhdSceneStage::timeline};
     const auto samples_per_tick = frame.sample_rate / frame.clock_rate;
+    // A preroll AU has no position on the output timeline. Its updates
+    // are AU-relative even when the caller's first sample is INT64_MIN.
+    const auto start_sample = mode == Mode::preroll ? 0 : clock;
     if (std::uint64_t{frame.frame_duration} * samples_per_tick != frame.samples ||
         start_sample > std::numeric_limits<std::int64_t>::max() - frame.samples)
         return {"invalid_dts_uhd_scene_interval", {}, DtsUhdSceneStage::timeline};
+    const auto next = mode == Mode::preroll ? clock : start_sample + frame.samples;
     DtsUhdSceneResult result;
     if (const auto error = read_metadata(frame, result); !error.empty())
         return {error, {}, DtsUhdSceneStage::metadata};
     const auto& objects = result.metadata;
     if (const auto error = check_adjustments(objects, adjustments_); !error.empty()) return {error};
     std::vector<OutputGain> levels;
-    if (objects.presentation_scale && !inspect_unscaled) {
+    if (objects.presentation_scale && mode != Mode::inspect_unscaled) {
         if (scale_ == DtsUhdScale::strict)
             return {"unsupported_dts_uhd_presentation_scale", {}, DtsUhdSceneStage::metadata};
         levels = presentation_gains(*objects.presentation_scale, scale_);
@@ -477,7 +486,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         if (!silent) return {"invalid_dts_uhd_scene"};
         mix_bindings_.clear();
         epoch_ = epoch;
-        next_sample_ = start_sample + frame.samples;
+        next_sample_ = next;
         result.frame = std::move(silent.frame);
         return result;
     }
@@ -640,7 +649,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     if (!scene) return {"invalid_dts_uhd_scene"};
     mix_bindings_ = std::move(bindings);
     epoch_ = epoch;
-    next_sample_ = start_sample + frame.samples;
+    next_sample_ = next;
     result.frame = std::move(scene.frame);
     return result;
 }

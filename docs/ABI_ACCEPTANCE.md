@@ -22,6 +22,8 @@
 
 ABI 1.39 在 `ooa_dts_info` 尾部追加 32 字节的 [`uhd_pbr`](HOST_API.md#dts-uhd-xll-峰值码率缓冲)，macOS arm64 的结构大小由 288 增至 320 字节。函数表和创建参数保持原布局。[C11 读取器](../tests/dts_uhd_host_tests.c)验证 1.38 前缀、物理 AU 与单字节输入、静音区间、克隆、重置和截断位置。[C++ 索引](../tests/dts_uhd_seek_host.cpp)从只含四字节音频的末包恢复。macOS arm64 上已用 1.38 头文件构建的消费者读取 1.39 的 PBR 码流，并用新宿主加载旧库回归既有输入。
 
+[读取器预卷](HOST_API.md#dts-uhd-对象预卷)复用 `dts_preroll`。C11 测试在 48 和 192 kHz 下预卷七包、克隆并重置原读取器。副本解码最后一包，首帧从 AU 0 开始，样本与字节区间的右端点分别为 `INT64_MAX` 和 `UINT64_MAX`。另核对预卷时的元数据错误。[Python 测试](../tests/python_wrapper_tests.py)逐包覆写已提交的输入缓冲，从不同预取位置继续，比较连续解码的波形和场景。
+
 ## DTS-UHD 播放电平
 
 ABI 1.38 保留函数表，在渲染配置与结果末尾分别追加[电平策略和逐帧报告](HOST_API.md#dts-uhd-播放电平)。macOS arm64 上 `ooa_render_config` 从 152 增至 168 字节，`ooa_render_result` 从 72 增至 136 字节。[独立 ctypes 消费者](../tests/c_api_ffi.py)检查旧前缀与截在新字段内部的容量，核对剩余字节及实际 PCM。[XLL](../tests/dts_uhd_host_tests.c) 与 [ACE](../tests/dts_ace_host_tests.c) 测试覆盖按呈现选择、重试、克隆、重置、预读和排空。macOS arm64 已用 1.37 与 1.38 的头文件及动态库双向核对，旧库拒绝新策略。默认配置的 54 份合成输入共 215,040 帧 5.1 WAVE 逐字节一致。

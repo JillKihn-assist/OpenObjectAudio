@@ -72,6 +72,10 @@ public:
     [[nodiscard]] DtsUhdScale scale() const noexcept { return scale_; }
     [[nodiscard]] DtsUhdSceneResult decode(const DtsUhdDirectory& frame, std::uint64_t epoch,
                                            std::int64_t start_sample);
+    // Validate and bind one preceding AU on its own zero-based clock.
+    // Use the same first_sample for all preroll AUs and the first decode.
+    [[nodiscard]] DtsUhdSceneResult preroll(const DtsUhdDirectory& frame, std::uint64_t epoch,
+                                            std::int64_t first_sample);
     // Diagnostics only. Exposes the source scene before presentation
     // scaling, including tables whose dB interpretation is unresolved.
     [[nodiscard]] DtsUhdSceneResult inspect_unscaled(const DtsUhdDirectory& frame, std::uint64_t epoch,
@@ -81,7 +85,8 @@ public:
     void reset() noexcept;
 
 private:
-    DtsUhdSceneResult read(const DtsUhdDirectory&, std::uint64_t, std::int64_t, bool inspect_unscaled);
+    enum class Mode { decode, preroll, inspect_unscaled };
+    DtsUhdSceneResult read(const DtsUhdDirectory&, std::uint64_t, std::int64_t, Mode);
     std::string_view read_metadata(const DtsUhdDirectory&, DtsUhdSceneResult&);
     // Logical waveform slots can be reused for another object at a sync
     // boundary even if the original object ID remains active.

@@ -1964,7 +1964,9 @@ typedef struct {
        order after create/reset and before any push/finish. One complete
        AU per call in either input mode. Updates decoder history only.
        No PCM is delivered and the first regular AU keeps the configured
-       byte and sample origins. Reset after any stream error. */
+       byte and sample origins. Reset after any stream error.
+       ABI 1.39 also accepts OOA_DTS_UHD_OBJECTS from a sync AU, including
+       PBR acquisition. Renderer history requires a separate checkpoint. */
     ooa_status(OOA_CALL* dts_preroll)(ooa_dts_reader*, const uint8_t*, uint32_t byte_count);
     /* ABI 1.23. OOA_NOT_FOUND for other frames. ACE accepts dts_preroll
        in both input modes. The first regular AU needs a successor or

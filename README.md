@@ -50,7 +50,7 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 
 ### DTS-UHD 跨包解码
 
-XLL [峰值码率缓冲](docs/formats/dts-uhd-objects.md#峰值码率缓冲)按播放时钟重组提前发送的音频。读取器和 CLI 自动识别分包，等待期间保留对象元数据和时间位置。`ooa inspect` 的 `uhd_pbr` 字段标出等待状态、同步位置和剩余字节数。
+XLL [峰值码率缓冲](docs/formats/dts-uhd-objects.md#峰值码率缓冲)按播放时钟重组提前发送的音频。读取器和 CLI 自动识别分包，等待期间保留对象元数据和时间位置。`ooa inspect` 的 `uhd_pbr` 字段标出等待状态、同步位置和剩余字节数。宿主可[预卷前序包](docs/HOST_API.md#dts-uhd-对象预卷)，从目标包开始接收场景。
 
 ### DTS-UHD 播放电平
 

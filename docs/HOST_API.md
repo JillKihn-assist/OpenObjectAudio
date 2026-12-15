@@ -211,7 +211,13 @@ ABI 1.12 的 `dts_preroll(reader, bytes, byte_count)` 为 `OOA_DTS_AUTO` 和 `OO
 2. 按顺序逐个提交同一条流中的前置 AU。即使读取器采用字节流模式，每次预卷也须传入一个完整 AU。成功返回 `OOA_OK`，解码器保留历史，调用方可以复用输入缓冲区。
 3. 从目标 AU 调用 `dts_push`，首个输出的 AU 序号和帧序号均从 0 开始。首次 `dts_push` 或 `dts_finish` 结束预卷阶段。已经提交部分前缀时再预卷会返回 `OOA_INVALID_STATE`，原输入仍可继续。
 
-损坏的预卷数据通过 `dts_diagnostic` 报告阶段和 epoch。前置 AU 位于正式时间轴之前，诊断中的字节、AU 和样本位置均标为未知。读取器需重置才能接收后续输入。DTS-UHD 点对象的预卷调用返回 `OOA_UNSUPPORTED`，该路径使用[检查点](#dts-uhd-随机访问)。
+损坏的预卷数据通过 `dts_diagnostic` 报告阶段和 epoch。前置 AU 位于正式时间轴之前，诊断中的字节、AU 和样本位置均标为未知。读取器需重置才能接收后续输入。
+
+### DTS-UHD 对象预卷
+
+ABI 1.39 起，`OOA_CAP_DTS_UHD_OBJECTS` 支持 `dts_preroll`。从同步 AU 开始，按发送顺序逐包提交到目标 AU 之前。预卷建立目录、对象预测、分包静态元数据和 XLL 预取状态。启用 [PBR](#dts-uhd-xll-峰值码率缓冲) 时，同步目录与音频标记可以分属不同 AU。目标仍在等待区间时，首个正式输出的 `uhd_pbr.muted` 为 1。
+
+预卷只推进读取器。需要复现连续渲染的平滑增益、动态范围包络或双耳滤波历史时，使用[读取器和渲染器的配对检查点](#dts-uhd-随机访问)。ABI 1.12 至 1.38 的 UHD 预卷返回 `OOA_UNSUPPORTED`。
 
 ### DTS-HD 对象的预卷起点
 

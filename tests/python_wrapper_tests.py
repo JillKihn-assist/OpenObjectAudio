@@ -1360,8 +1360,14 @@ class DtsReaderTests(unittest.TestCase):
 
     def test_preroll_framing_errors_have_no_output_position(self):
         self.require("dts_decode", minor=12)
-        unit = self.core[:192]
-        with self.library.dts_reader() as reader:
+        self.check_preroll_framing(self.core[:192], "auto")
+
+    def test_uhd_preroll_framing_errors_have_no_output_position(self):
+        self.require("dts_uhd_objects", minor=39)
+        self.check_preroll_framing(self.objects[:len(self.objects) // 2], "uhd_objects")
+
+    def check_preroll_framing(self, unit, presentation):
+        with self.library.dts_reader(presentation=presentation) as reader:
             for data, status in ((unit[:-1], "truncated"), (unit * 2, "corrupt")):
                 reader.reset(epoch=9, start_sample=150, source_byte_offset=90)
                 with self.assertRaises(ooa.Error) as failed:
@@ -1374,15 +1380,48 @@ class DtsReaderTests(unittest.TestCase):
                     reader.push(unit)
                 self.assertEqual(locked.exception.status_name, "invalid_state")
                 self.assertEqual(reader.diagnostic(), d)
+            reader.reset()
+            reader.preroll(unit)
 
-    def test_uhd_rejects_channel_preroll_without_consuming_input(self):
+    def test_uhd_preroll_at_a_new_origin(self):
         self.require("dts_uhd_objects", minor=12)
+        size = len(self.objects) // 2
         with self.library.dts_reader(presentation="uhd_objects") as reader, reader.clone(4) as branch:
-            with self.assertRaises(ooa.Error) as rejected:
-                branch.preroll(self.objects[:len(self.objects) // 2])
-            self.assertEqual(rejected.exception.status_name, "unsupported")
-            with next(branch.decode([self.objects])) as frame:
-                self.assertEqual((frame.info().epoch, frame.info().access_unit), (4, 0))
+            if self.library.abi < (1, 39):
+                with self.assertRaises(ooa.Error) as rejected:
+                    branch.preroll(self.objects[:size])
+                self.assertEqual(rejected.exception.status_name, "unsupported")
+                with next(branch.decode([self.objects])) as frame:
+                    self.assertEqual((frame.info().epoch, frame.info().access_unit), (4, 0))
+                return
+            reader.reset(epoch=4, start_sample=-1024)
+            expected = self.collect_dts(reader.decode([self.objects]))[1]
+            branch.preroll(self.objects[:size])
+            self.assertEqual(branch.push(self.objects[size:size + 2]), (2, None))
+            with self.assertRaises(ooa.Error) as late:
+                branch.preroll(self.objects[:size])
+            self.assertEqual(late.exception.status_name, "invalid_state")
+            frame, = branch.decode([self.objects[size + 2:]])
+            with frame:
+                self.assertEqual((frame.info().access_unit, frame.info().source_byte_offset), (0, 0))
+                self.assertEqual((frame.dts_info(), frame.copy()), expected[1:])
+
+    def test_uhd_preroll_pbr_and_predictors(self):
+        self.require("dts_uhd_objects", minor=39)
+        for stream, _ in self.uhd_pbr.values():
+            with self.library.dts_reader(presentation="uhd_objects") as reader:
+                reference = self.collect_dts(reader.decode([stream]))
+            units = [stream[pos:pos + info.access_unit_bytes] for pos, info, _ in reference]
+            for n in (1, 2, 3, 5, 7):
+                pos, _, scene = reference[n]
+                with self.subTest(rate=scene.sample_rate, unit=n), self.library.dts_reader(
+                        presentation="uhd_objects", input_mode="access_unit",
+                        start_sample=scene.start_sample, source_byte_offset=pos) as reader:
+                    for unit in units[:n]:
+                        scratch = bytearray(unit)
+                        reader.preroll(scratch)
+                        scratch[:] = bytes(len(unit))
+                    self.assertEqual(self.collect_dts(reader.decode(units[n:])), reference[n:])
 
     def test_truncated_stream_and_reset(self):
         self.require("dts_fixed_heights")
