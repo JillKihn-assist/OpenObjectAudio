@@ -105,7 +105,7 @@ with library.dts_reader(
 | `"native_ace_v1"` | `library.can_decode_dts_native_ace()` | ABI 1.23。实验性 [DTS-UHD ACE 声道混音](#dts-uhd-ace-声道混音)，`profile` 为 `"uhd_ace"`。声道绑定完整时交付具名床 |
 | `"native_fixed_heights_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。只交付还原四路高度的 7.1.4 主床，缺少固定高度扩展时返回错误 |
 | `"native_hd_objects_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。在原生 Core 和 XLL 床上分离 DTS-HD 对象，覆盖 `"hd_objects_v1"` 的对象类型，含 D0 三分量和 D4 混合折叠 |
-| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 单频带 XLL。以同步帧开始，类型 6 和 7 的活动点源需显式给出平滑系数。支持[类型 4 Ambisonics 声场](#dts-uhd-类型-4-ambisonics-声场)（ABI 1.30）、[类型 0 声道床](#dts-uhd-类型-0-声道床)（1.31）、[参考屏幕和径向范围](#参考屏幕和径向范围)（1.35）、[对象调节](#dts-uhd-对象属性与交互范围)（1.36）及[呈现响度与动态范围参数](#dts-uhd-呈现响度与动态范围参数)（1.37）。该路径独立于 FFmpeg |
+| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 单频带和双频带 XLL，最高 192 kHz。以同步帧开始，类型 6 和 7 的活动点源需显式给出平滑系数。支持[类型 4 Ambisonics 声场](#dts-uhd-类型-4-ambisonics-声场)（ABI 1.30）、[类型 0 声道床](#dts-uhd-类型-0-声道床)（1.31）、[参考屏幕和径向范围](#参考屏幕和径向范围)（1.35）、[对象调节](#dts-uhd-对象属性与交互范围)（1.36）及[呈现响度与动态范围参数](#dts-uhd-呈现响度与动态范围参数)（1.37）。该路径独立于 FFmpeg |
 
 以下示例将 48 kHz 的连续码流渲染为 7.1.4。通用渲染需要 `scene_render`。声道床的输入扬声器顺序见 `frame.copy().elements[0].speakers`。
 
@@ -480,7 +480,17 @@ if library.can_decode_dts_uhd_hoa():
 
 ABI 1.11 起，`uhd_xll` 帧返回两组 ID。可以先按默认选择读取 `available_ids`，再将所需 ID 传给新读取器的 `object_ids`。
 
-DTS-UHD 的点对象以 `kind="object"` 出现在 `elements` 中，每个元素按 `signal_ids` 绑定波形。`updates` 给出绝对样本位置、笛卡尔坐标与线性增益。目标位置和增益在每个更新区间内保持恒定。32、44.1、48 kHz 时每个区间为 512 样本，64、88.2、96 kHz 时为 1,024 样本。PCM 保留解码波形，渲染器应用一次对象增益，并按 `Element.gain_smoothing` 逐样本平滑各扬声器增益。预测帧省略平滑参数时，沿用同一对象的上一值。
+DTS-UHD 的点对象以 `kind="object"` 出现在 `elements` 中，每个元素按 `signal_ids` 绑定波形。`updates` 给出绝对样本位置、笛卡尔坐标与线性增益。目标位置和增益在每个更新区间内保持恒定。PCM 保留解码波形，渲染器应用一次对象增益，并按 `Element.gain_smoothing` 逐样本平滑各扬声器增益。预测帧省略平滑参数时，沿用同一对象的上一值。
+
+每个更新区间跨越帧目录时钟的 512 个周期。`start_sample`、`sample_count` 和位置更新都以实际输出 PCM 的采样率计数。
+
+| `frame.info().sample_rate`（Hz） | XLL 频带数 | 每个更新区间的样本数 | 单帧最多样本数 |
+| --- | --- | --- | --- |
+| 32,000、44,100、48,000 | 1 | 512 | 4,096 |
+| 64,000、88,200、96,000 | 1 | 1,024 | 8,192 |
+| 128,000、176,400、192,000 | 2 | 2,048 | 16,384 |
+
+`dts_uhd_objects` 表示已构建对象解码器，具体采样率和频带组合以实际解码结果为准。双频带 XLL 沿用 `presentation="uhd_objects"`，每条波形在 `frame.copy().plane(signal_id)` 中已经合成为全采样率 PCM。给扬声器渲染器传入 `sample_rate=frame.info().sample_rate`。[双耳输出](#双耳输出)要求 48 kHz，直接传入高采样率帧会返回 `invalid_argument`。
 
 ABI 1.33 起，类型 6 和 7 的点对象可以携带[按布局生效的混音矩阵](#按布局替换混音)。`updates` 仍保留位置和增益，供其他布局使用。类型 6 的每个声源各自携带一行系数。类型 7 的多个点共用一条波形，首个槽位负责这条波形的整行系数，即使该槽位当前的空间增益为零。其他槽位保存同一组候选布局，`terms` 为空。复制场景时应保留这些空行，确保命中矩阵时共享波形只计入一次。
 
@@ -880,3 +890,5 @@ ABI 1.37 测试跟踪七帧中的静态参数，核对首包测量、跨帧组�
 ABI 1.38 测试逐样本核对显式曲线和目标偏移，覆盖依赖 AP 选择、ACE 前瞻、节目身份、平滑历史的克隆与重置，以及双耳排空时的报告边界。另在节目测量值切换处对比启用与关闭去相关的 5.1 输出，验证增益应用在 255 样本延迟之前。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。
+
+四倍采样率测试覆盖 128、176.4 和 192 kHz 的同步帧和预测帧，以及 192 kHz、16,384 样本的单帧。释放原生帧后，测试逐样本核对 Python 副本的两条波形，检查 64 位样本时钟上的位置更新，并比较重建前后的 5.1 输出。

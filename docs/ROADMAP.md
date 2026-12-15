@@ -194,7 +194,7 @@ CLI 子命令按实际实现逐项提供：
 | P0 | [DTS-UHD 声道床与声场](formats/dts-uhd-objects.md#声道床与波形顺序) | 已验证显式声道顺序、类型 4 适配矩阵、跨帧增益、REM 系数平滑与输入换绑、混合场景及区间输出。后续用厂商码流和独立 PCM 核对输入顺序、矩阵切换与 B 格式的 W 电平，核实缺省平滑参数。已验证[点声源 REM](formats/dts-uhd-objects.md#三维点对象的矩阵)与位置渲染之间的平滑切换，以及[吸附、排除与两种扩散模式](formats/dts-uhd-objects.md#增强点对象控制)。[径向扩散与画面联动](formats/dts-uhd-objects.md#画面联动与径向扩散)已核对扬声器、双耳与区间渲染。下一步用厂商输出核对吸附边界、扩散增益、屏幕内外定位及距离响应 |
 | P0 | [DTS-UHD 对象交互](formats/dts-uhd-objects.md#对象响度与交互控制) | 已验证逐对象响度、增益与角度范围、点群旋转、矩阵与共享波形隔离。下一步用可追溯的编码器和参考输出核对移动边界与混音优先级，验证替换及同类对象响度匹配 |
 | P0 | [DTS-UHD 静态参数](formats/dts-uhd-objects.md#呈现响度与动态范围参数) | 已验证 XLL 分包、ACE 内联传输、三档压缩参数、跨同步帧复用和检查点恢复。[播放电平](formats/dts-uhd-objects.md#播放电平)已覆盖目标响度、显式曲线、联动检测、排空与区间读取。后续核对厂商编码器的扩展测量、预设曲线、检测时间常数和配对 PCM |
-| P0 | [DTS-UHD XLL 节目选择](formats/dts-uhd-objects.md#选择节目) | 单流多呈现、同一 AP 分块、直接依赖、显式对象掩码、预测帧首次选中对象、录音棚参考信息、[播放中新增点](formats/dts-uhd-objects.md#新点的首次登记)、MP4 目录及随机访问已用合成信号验证。下一步用外部编码器和独立输出核对新增点参数、分块、依赖掩码、增益及重同步 |
+| P0 | [DTS-UHD XLL 节目选择](formats/dts-uhd-objects.md#选择节目) | 单流多呈现、同一 AP 分块、直接依赖、显式对象掩码、预测帧首次选中对象、录音棚参考信息、[播放中新增点](formats/dts-uhd-objects.md#新点的首次登记)、MP4 目录及随机访问已用合成信号验证。[四倍频双频带](formats/dts-uhd-objects.md#双频带波形重构)已验证裸流、MP4、区间读取和扬声器 PCM。下一步用外部编码器和独立输出核对双频带、分块、依赖掩码、增益及重同步 |
 | P0 | [IEC 61937 与设备适配](TRANSPORT_API.md) | 已有独立 C 接口、压缩流封装、按帧交付与离线校验。macOS 和 Windows 可查询候选格式。后续实测宿主协商、时钟、接收端解码与切换恢复 |
 | P0 | ADM/BW64 | `adm_direct_polar_v1` 提供点对象和 ADM DirectSpeakers 的实际 TrackUID/PCM 绑定、programme、精确块时序、分块与 seek。通过 [C11 宿主接口](HOST_API.md#admbw64-的-c-接口)和实验性 C++ SDK 消费；以独立数值对照、安装迁移和各平台构建结果验收 |
 | P0 | 既有格式和接口 | 新依赖组合下保留 JOC 原生 profile、旧 C ABI 和独立宿主行为 |
