@@ -19,7 +19,7 @@ constexpr auto truncated = "short_dts_uhd_object_metadata"sv;
 constexpr auto bad_index = "invalid_dts_uhd_source_index"sv;
 constexpr unsigned group_start = 224;
 
-enum class IndexWidth { unknown, last_index, count };
+using IndexWidth = DtsUhdIndexWidth;
 
 struct Fields {
     BitReader bits;
@@ -106,18 +106,6 @@ struct Object {
         if (!multipoint) sources.resize(count);
     }
 
-    void indexed(Fields& f, std::vector<Source>& slots, bool first, unsigned count, unsigned width) const {
-        // Table 7-32 clears membership, not the stored parameters. A
-        // returning index uses the presence bits from object registration.
-        for (auto& source : slots) source.point.active = false;
-        for (unsigned i = 0; i < count; ++i) {
-            const unsigned index = f.read(width);
-            if (index >= slots.size() || slots[index].point.active) throw bad_index;
-            slots[index].position(f, first, composite);
-            slots[index].point.active = true;
-        }
-    }
-
     void positions(Fields& f, bool first) {
         if (!multipoint) {
             for (auto& source : sources) source.position(f, first, composite);
@@ -127,35 +115,18 @@ struct Object {
         if (first) sources.resize(count);
         else if (count > sources.size()) throw "unsupported_dts_uhd_source_count_change"sv;
 
-        const auto narrow = static_cast<unsigned>(std::bit_width(count - 1));
-        const auto wide = static_cast<unsigned>(std::bit_width(count));
-        if (narrow == wide || f.index_width != IndexWidth::unknown)
-            return indexed(f, sources, first, count, f.index_width == IndexWidth::count ? wide : narrow);
-
-        // Table 7-32 leaves the width helper undefined at powers of two.
-        // Resolve it once per sync interval using this update alone. An
-        // unsupported feature cannot rule out a syntactically valid width.
-        const auto trial = [&](Fields& input, std::vector<Source>& slots, unsigned bits) {
-            try {
-                indexed(input, slots, first, count, bits);
-                return std::string_view{};
-            } catch (std::string_view error) {
-                if (error != bad_index && error != truncated) throw;
-                return error;
-            }
-        };
-        auto other = f;
-        auto alternative = sources;
-        const auto narrow_error = trial(f, sources, narrow);
-        const auto wide_error = trial(other, alternative, wide);
-        if (narrow_error.empty() && wide_error.empty()) throw "unsupported_dts_uhd_source_index_width"sv;
-        if (!narrow_error.empty() && !wide_error.empty()) throw narrow_error;
-        if (narrow_error.empty()) {
+        // Table 7-32. Only powers of two distinguish the two width
+        // conventions. In automatic mode the caller checks both parses.
+        if (f.index_width == IndexWidth::automatic && std::has_single_bit(count))
             f.index_width = IndexWidth::last_index;
-        } else {
-            f = other;
-            sources = std::move(alternative);
-            f.index_width = IndexWidth::count;
+        const auto width = std::bit_width(f.index_width == IndexWidth::count ? count : count - 1);
+        // Clear membership while retaining the original presence bits.
+        for (auto& source : sources) source.point.active = false;
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned index = f.read(width);
+            if (index >= sources.size() || sources[index].point.active) throw bad_index;
+            sources[index].position(f, first, composite);
+            sources[index].point.active = true;
         }
     }
 
@@ -293,8 +264,8 @@ struct DtsUhdObjects::State {
         }
     }
 
-    DtsUhdObjectFrame decode(Fields f, bool sync, const std::bitset<256>& selected) {
-        f.index_width = index_width;
+    DtsUhdObjectFrame decode(Fields& f, bool sync, const std::bitset<256>& selected,
+                             std::unique_ptr<State>* checkpoint) {
         DtsUhdObjectFrame result{.duration_ticks = duration_ticks};
         std::bitset<256> seen;
         std::vector<unsigned> packed;
@@ -317,6 +288,14 @@ struct DtsUhdObjects::State {
                     presentation_scale = codes;
                 if (f.read(1)) throw "unsupported_dts_uhd_distributed_metadata"sv;
                 if (f.read(1)) throw "unsupported_dts_uhd_studio_metadata"sv;
+            } else if (checkpoint) {
+                // Only new objects or registered type 7 objects can introduce
+                // a source index. Ordinary type 6 motion updates stay in place.
+                const auto may_index = [&](unsigned id) {
+                    return id < group_start && (objects[id].multipoint || objects[id].sources.empty());
+                };
+                if (std::any_of(ids.begin(), ids.begin() + count, may_index))
+                    *checkpoint = std::make_unique<State>(*this);
             }
             for (unsigned i = 0; i < count; ++i) {
                 const auto id = ids[i];
@@ -342,16 +321,17 @@ struct DtsUhdObjects::State {
             else throw "missing_dts_uhd_object_metadata"sv;
         }
         resolve(std::move(packed), seen, has_chunk, selected, result);
-        index_width = f.index_width;
+        result.index_width = index_width = f.index_width;
         result.presentation_scale = presentation_scale;
         return result;
     }
 };
 
 DtsUhdObjects::DtsUhdObjects() = default;
-DtsUhdObjects::DtsUhdObjects(std::bitset<256> selected) : selected_(selected) {}
+DtsUhdObjects::DtsUhdObjects(std::bitset<256> selected, DtsUhdIndexWidth width)
+    : selected_(selected), width_(width) {}
 DtsUhdObjects::DtsUhdObjects(const DtsUhdObjects& other)
-    : selected_(other.selected_), state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr) {}
+    : selected_(other.selected_), width_(other.width_), state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr) {}
 DtsUhdObjects::~DtsUhdObjects() = default;
 DtsUhdObjects::DtsUhdObjects(DtsUhdObjects&&) noexcept = default;
 DtsUhdObjects& DtsUhdObjects::operator=(DtsUhdObjects&&) noexcept = default;
@@ -366,13 +346,44 @@ DtsUhdObjectFrame DtsUhdObjects::parse(std::span<const std::uint8_t> metadata,
             return {.error = "unsupported_dts_uhd_object_timing"};
         next = std::make_unique<State>();
         next->duration_ticks = duration_ticks;
+        next->index_width = width_;
     } else if (!next) {
         return {.error = "dts_uhd_object_sync_required"};
     } else if (duration_ticks != next->duration_ticks) {
         return {.error = "invalid_dts_uhd_object_timing"};
     }
-    auto result = next->decode(Fields{BitReader(metadata)}, sync_frame, selected_);
-    state_ = std::move(next);
+
+    // Only the first power-of-two update can cause a second chunk parse.
+    // A locally valid position can misalign the following sampling points,
+    // smoothing code or group. Reserved tail bits are legal in either parse.
+    const bool automatic = next->index_width == IndexWidth::automatic;
+    std::unique_ptr<State> prior;
+    const auto attempt = [&](State& state, Fields& fields) -> DtsUhdObjectFrame {
+        try {
+            return state.decode(fields, sync_frame, selected_,
+                                fields.index_width == IndexWidth::automatic ? &prior : nullptr);
+        } catch (std::string_view error) {
+            // Unsupported syntax is not evidence against a width convention.
+            if (error.starts_with("unsupported_")) throw;
+            return {.error = error};
+        }
+    };
+    Fields narrow{BitReader(metadata), next->index_width};
+    auto result = attempt(*next, narrow);
+    if (automatic && narrow.index_width != IndexWidth::automatic) {
+        if (sync_frame) {
+            prior = std::make_unique<State>();
+            prior->duration_ticks = duration_ticks;
+        }
+        Fields wide{BitReader(metadata), IndexWidth::count};
+        auto other = attempt(*prior, wide);
+        if (result && other) return {.error = "unsupported_dts_uhd_source_index_width"};
+        if (other) {
+            next = std::move(prior);
+            result = std::move(other);
+        }
+    }
+    if (result) state_ = std::move(next);
     return result;
 } catch (std::string_view error) {
     return {.error = error};

@@ -1,11 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "dts_uhd_object_stream.hpp"
+#include "dts_uhd_groups.hpp"
 
 namespace dts_uhd_fixture {
 
 enum class MultipointCase { normal, duplicate_index, invalid_index, changed_count, missing_flags };
+
+// Table 7-32. Both readings of the 18-bit position field end at lambda.
+// One-bit indices place slot 1 at -78° elevation, two-bit indices place
+// slot 0 at -27° azimuth. The other point stays at the centre in each case.
+inline Bytes index_ambiguous() {
+    auto first = group_data::header(true, {7, 11});
+    first.put(3, 0b101); // Dynamic, active.
+    first.put(3, 7); first.put(3, 7); first.put(1, 0);
+    uhd_fixture::variable(first, 3, {1, 4, 4, 8});
+    first.put(4, 1); first.put(4, 0); // Waveform 1, basic renderer.
+    first.put(1, 0); // Unity gain.
+    uhd_fixture::variable(first, 1, {2, 3, 4, 5});
+    first.put(18, 0b000101100110001000);
+    first.put(2, 3); first.put(5, 22); first.put(1, 0);
+    group_data::source(first, 0, {140}); // Static object 11 at +30°.
+
+    auto hold = group_data::header(false, {7});
+    hold.put(5, 0b11000); // Inherit both points and lambda.
+    auto one = group_data::header(false, {7});
+    one.put(3, 0b111);
+    uhd_fixture::variable(one, 0, {2, 3, 4, 5}); // Only slot 0 remains active.
+    // Zero or one index bit, hold the angle and lambda, no extension.
+    one.put(4, 0);
+    auto bytes = group_data::access_unit(std::move(first.data), 0);
+    unsigned index = 1;
+    for (auto* md : {&hold, &one}) {
+        const auto au = group_data::access_unit(std::move(md->data), index++);
+        bytes.insert(bytes.end(), au.begin(), au.end());
+    }
+    return bytes;
+}
 
 // TS 103 491 Tables 7-22, 7-32 and 7-34. Each frame covers 512 samples at
 // 48 kHz. Object 7 shares waveform 1 among three points. Object 11 uses

@@ -402,9 +402,9 @@ void print_uhd_presentation(const DtsUhdObjectFrame& metadata) {
     std::cout << ']';
 }
 
-void inspect_uhd_objects(Input& input) {
+void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width) {
     DtsUhdDirectoryProbe probe;
-    DtsUhdSceneDecoder decoder;
+    DtsUhdSceneDecoder decoder({}, width);
     std::int64_t sample{};
     std::cout << std::setprecision(17);
     while (input.next()) {
@@ -417,6 +417,9 @@ void inspect_uhd_objects(Input& input) {
                   << R"(,"sync":)" << frame.sync_frame << R"(,"sample_rate":)" << frame.sample_rate
                   << R"(,"start_sample":)" << sample << R"(,"samples":)" << frame.samples;
         if (frame.time_code) std::cout << R"(,"time_code":)" << *frame.time_code;
+        if (metadata.index_width != DtsUhdIndexWidth::automatic)
+            std::cout << R"(,"dts_source_index":")"
+                      << (metadata.index_width == DtsUhdIndexWidth::last_index ? "last-index" : "count") << '"';
         print_uhd_presentation(metadata);
         std::cout << R"(,"signals":[)";
         bool first = true;
@@ -465,7 +468,6 @@ void inspect_uhd_objects(Input& input) {
 }
 
 void inspect(Input& input, std::string_view format) {
-    if (format == "dts-uhd-objects") return inspect_uhd_objects(input);
     DtsUhdProbe uhd;
     while (input.next()) {
         std::size_t bytes{};
@@ -861,7 +863,8 @@ bool parse_count(std::string_view text, std::optional<T>& target) {
 }
 
 constexpr const char* usage =
-    "ooa_streams inspect dts|dts-uhd|dts-uhd-objects|ac4|mhas INPUT\n"
+    "ooa_streams inspect dts|dts-uhd|ac4|mhas INPUT\n"
+    "ooa_streams inspect dts-uhd-objects INPUT [--dts-source-index auto|last-index|count]\n"
 #ifdef OOA_HAVE_DTS_ACE
     "ooa_streams inspect dts-ace INPUT\n"
     "DTS ACE is experimental. Multiple pairs keep coded order by default.\n"
@@ -958,10 +961,12 @@ int main(int argc, char** argv) {
     std::optional<std::uint64_t> preroll;
     std::optional<std::uint16_t> chunk_frames;
     std::optional<unsigned> presentation;
+    std::optional<DtsUhdIndexWidth> source_index;
     const int first_option = inspecting ? 4 : 5;
     const auto is_option = [](std::string_view arg) {
         return arg == "--preroll" || arg == "--coded-stream" || arg == "--presentation" || arg == "--joint-coding" ||
-               arg == "--ace-prediction" || arg == "--ace-source-order" || arg == "--chunk-frames";
+               arg == "--ace-prediction" || arg == "--ace-source-order" || arg == "--chunk-frames" ||
+               arg == "--dts-source-index";
     };
     if (!(inspecting || packing || decoding) || argc < first_option || (argc - first_option) % 2 ||
         std::any_of(argv + 3, argv + first_option, is_option)) {
@@ -975,6 +980,18 @@ int main(int argc, char** argv) {
     const bool coded_track = ace && !packing;
 #endif
     for (int i = first_option; i < argc; i += 2) {
+        if (inspecting && format == "dts-uhd-objects" && !source_index &&
+            std::string_view(argv[i]) == "--dts-source-index") {
+            const std::string_view mode = argv[i + 1];
+            if (mode == "auto") source_index = DtsUhdIndexWidth::automatic;
+            else if (mode == "last-index") source_index = DtsUhdIndexWidth::last_index;
+            else if (mode == "count") source_index = DtsUhdIndexWidth::count;
+            else {
+                std::cerr << "expected a DTS-UHD source index convention: auto, last-index or count\n";
+                return 2;
+            }
+            continue;
+        }
         if (packing && !chunk_frames && std::string_view(argv[i]) == "--chunk-frames") {
             if (parse_count(argv[i + 1], chunk_frames) && *chunk_frames) continue;
             std::cerr << "expected a carrier frame count in 1..65535\n";
@@ -1034,7 +1051,9 @@ int main(int argc, char** argv) {
             if (ace) inspect_ace(input);
             else
 #endif
-                inspect(input, format);
+            if (format == "dts-uhd-objects")
+                inspect_uhd_objects(input, source_index.value_or(DtsUhdIndexWidth::automatic));
+            else inspect(input, format);
         } else {
             Input input(argv[3], decoding && !ace ? "dts" : format, stream);
             output = std::fopen(argv[4], "wbx");

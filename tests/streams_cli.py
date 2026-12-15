@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Elementary file boundaries, carrier recovery and output ownership."""
 import json
+import math
 from pathlib import Path
 import struct
 import subprocess
@@ -187,11 +188,12 @@ class StreamFiles(unittest.TestCase):
         self.src = Path(work.name) / 'in.bin'
         self.dst = Path(work.name) / 'out.iec'
 
-    def invoke(self, codec, data, *, pack=False, reject=False):
+    def invoke(self, codec, data, *, pack=False, reject=False, options=()):
         self.src.write_bytes(data)
         args = [TOOL, 'pack' if pack else 'inspect', codec, self.src]
         if pack:
             args.append(self.dst)
+        args.extend(options)
         result = subprocess.run(args, capture_output=True, timeout=15)
         if reject:
             self.assertGreater(result.returncode, 0, args)
@@ -391,6 +393,25 @@ class StreamFiles(unittest.TestCase):
         self.assertEqual([[p['active'] for p in ps] for ps in points],
                          [[True, False, True, True], [False] * 4, [True] * 4])
         self.assertEqual([p['gain'] for p in points[1]], [0] * 4)
+
+    def test_uhd_index_conventions(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        raw = (self.src.parent / 'index-ambiguous.dtsuhd').read_bytes()
+        codec, option = 'dts-uhd-objects', '--dts-source-index'
+        self.invoke(codec, raw, reject=True)
+        self.invoke(codec, raw, options=(option, 'auto'), reject=True)
+        self.invoke('dts-uhd', raw, options=(option, 'count'), reject=True)
+        self.invoke(codec, raw, options=(option, 'count', option, 'last-index'), reject=True)
+        for mode, slot, axis, angle in (('count', 0, 0, -27), ('last-index', 1, 2, -78)):
+            rows = self.invoke(codec, raw, options=(option, mode))
+            self.assertEqual([row['start_sample'] for row in rows], [0, 512, 1024])
+            for i, row in enumerate(rows):
+                self.assertEqual(row['dts_source_index'], mode)
+                sources = [o for o in row['objects'] if o['object_id'] == 7]
+                self.assertEqual([o['source_index'] for o in sources], [0, 1])
+                self.assertEqual(sources[0]['signal_id'], sources[1]['signal_id'])
+                self.assertEqual(sources[1]['points'][0]['active'], i < 2)
+                self.assertAlmostEqual(sources[slot]['points'][0]['xyz'][axis], math.sin(math.radians(angle)))
 
     def test_uhd_layout_scales(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)

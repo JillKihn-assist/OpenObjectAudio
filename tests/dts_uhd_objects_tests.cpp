@@ -130,6 +130,7 @@ void indexed_sources() {
 }
 
 void width_evidence() {
+    using Width = ooa::DtsUhdIndexWidth;
     DtsUhdObjects decoder;
     const auto indexed = [](unsigned count) {
         auto md = header(true, {7});
@@ -144,6 +145,74 @@ void width_evidence() {
     auto ambiguous = indexed(2);
     ambiguous.put(18, 0b000101100110001000);
     ambiguous.put(2, 0);
+
+    // Both readings of the first position are valid. With a zero-bit
+    // index the lambda's presence bit instead opens a truncated extension.
+    auto wide = indexed(1);
+    wide.put(4, 0);
+    wide.put(2, 3); wide.put(5, 18); wide.put(1, 0);
+    const auto inferred = decoder.parse(wide.data, true, 512);
+    CHECK(inferred && inferred.index_width == Width::count);
+    CHECK(inferred.sources[0].smoothing_code == 18);
+    DtsUhdObjects forced({}, Width::last_index);
+    CHECK(forced.parse(wide.data, true, 512).error == "short_dts_uhd_object_metadata");
+
+    // The inverse case. The first reserved bit follows an empty extension
+    // flag in the shorter reading. In the longer reading it starts an
+    // extension whose length cannot be read.
+    auto narrow = indexed(1);
+    narrow.put(6, 1);
+    const auto other = decoder.parse(narrow.data, true, 512);
+    CHECK(other && other.index_width == Width::last_index && !other.sources[0].smoothing_code);
+
+    // A predictive update can supply the first width evidence. It must
+    // retain the three previous positions and commit only the winning branch.
+    auto start = indexed(3);
+    for (unsigned i = 0; i < 3; ++i) {
+        start.put(2, i); start.put(2, 1); start.put(8, 100 + i * 20); start.put(1, 0);
+    }
+    start.put(2, 3); start.put(5, 6); start.put(1, 0);
+    CHECK(decoder.parse(start.data, true, 512).index_width == Width::automatic);
+    auto before = decoder;
+    auto update = header(false, {7});
+    update.put(3, 7); update.put(3, 0); // Update one slot.
+    update.put(1, 1); update.put(1, 0); // Slot 1, hold azimuth.
+    update.put(1, 1); update.put(5, 12); update.put(1, 0);
+    update.put(2, 1); // Reserved. A zero-bit index would open an extension here.
+    const auto changed = decoder.parse(update.data, false, 512);
+    CHECK(changed && changed.index_width == Width::count && changed.sources.size() == 3);
+    CHECK(changed.sources[1].smoothing_code == 12);
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto& p = changed.sources[i].points[0];
+        CHECK(p.active == (i == 1) && p.azimuth_degrees == 30.0 * i - 30.0);
+    }
+    auto alternate = header(false, {7});
+    alternate.put(3, 7); alternate.put(3, 0);
+    alternate.put(1, 1); alternate.put(8, 101); // Zero-bit index, new azimuth.
+    alternate.put(2, 0);
+    const auto alt = before.parse(alternate.data, false, 512);
+    CHECK(alt && alt.index_width == Width::last_index && alt.sources[0].points[0].azimuth_degrees == -28.5);
+    // Descriptor 17. Both widths are syntactically possible, but one
+    // places a one in the renderer source type. Lack of support for a
+    // reflection must never select the competing direct-sound reading.
+    for (unsigned count : {1u, 2u}) {
+        auto md = header(true, {7});
+        source(md, 3, 1, false, 7, true);
+        md.put(1, 0);
+        variable(md, count - 1, {2, 3, 4, 5});
+        if (count == 1) {
+            md.put(3, 0); md.put(2, 2); md.put(2, 0);
+        } else {
+            for (unsigned i : {1u, 0u}) {
+                md.put(2, i); md.put(3, 0); md.put(3, 0);
+            }
+        }
+        md.put(2, 3); md.put(6, 0);
+        DtsUhdObjects direct({}, count == 1 ? Width::last_index : Width::count);
+        CHECK(direct.parse(md.data, true, 512));
+        CHECK(decoder.parse(md.data, true, 512).error == "unsupported_dts_uhd_renderer_source");
+        CHECK(decoder.parse({}, false, 512).error == "dts_uhd_object_sync_required");
+    }
     for (unsigned count : {2u, 4u, 8u, 16u, 32u}) {
         auto md = indexed(count);
         for (unsigned i = 0; i < count; ++i) {
@@ -153,7 +222,8 @@ void width_evidence() {
         }
         md.put(2, 3); md.put(5, 18); md.put(1, 0);
         const auto first = decoder.parse(md.data, true, 512);
-        CHECK(first && first.sources.size() == count && first.sources.back().smoothing_code == 18);
+        CHECK(first && first.index_width == Width::count && first.sources.size() == count &&
+              first.sources.back().smoothing_code == 18);
 
         // Slot 1 survives alone. Its single-bit index would be mistaken
         // for a lambda update by the alternative zero-width reader.

@@ -12,6 +12,10 @@
 
 namespace ooa {
 
+// Table 7-32 uses a width function with an unspecified power-of-two
+// boundary. An explicit convention applies to every sync interval.
+enum class DtsUhdIndexWidth { automatic, last_index, count };
+
 struct DtsUhdPoint {
     unsigned tick_offset{}; // Frame-relative, in steps of 512 clock ticks.
     double azimuth_degrees{}, elevation_degrees{}; // Right and up are positive.
@@ -49,6 +53,7 @@ struct DtsUhdObjectFrame {
     std::vector<DtsUhdSource> sources{};
     std::vector<DtsUhdGroup> groups{};
     std::optional<DtsUhdScaleCodes> presentation_scale{};
+    DtsUhdIndexWidth index_width{}; // Selected or uniquely resolved in this sync interval.
     explicit operator bool() const noexcept { return error.empty() && duration_ticks != 0; }
 };
 
@@ -60,7 +65,7 @@ struct DtsUhdObjectFrame {
 class DtsUhdObjects {
 public:
     DtsUhdObjects();
-    explicit DtsUhdObjects(std::bitset<256> selected);
+    explicit DtsUhdObjects(std::bitset<256> selected, DtsUhdIndexWidth width = DtsUhdIndexWidth::automatic);
     DtsUhdObjects(const DtsUhdObjects&);
     ~DtsUhdObjects();
     DtsUhdObjects(DtsUhdObjects&&) noexcept;
@@ -74,6 +79,7 @@ public:
 private:
     struct State;
     std::bitset<256> selected_;
+    DtsUhdIndexWidth width_{};
     std::unique_ptr<State> state_;
 };
 

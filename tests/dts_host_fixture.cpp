@@ -153,6 +153,7 @@ int main(int argc, char** argv) {
     write("point-activity.dtsuhd", dts_uhd_fixture::point_activity(), 1);
     write("split.dtsuhd", dts_uhd_fixture::split_frame({.band_crc = 2}), 2);
     write("multipoint.dtsuhd", dts_uhd_fixture::multipoint(), 1);
+    write("index-ambiguous.dtsuhd", dts_uhd_fixture::index_ambiguous(), 1);
     Bytes sweep;
     for (unsigned code = 0; code < 32; ++code) {
         const auto unit = dts_uhd_fixture::frame(1024, false, {}, {31 - code, code});

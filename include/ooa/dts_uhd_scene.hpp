@@ -34,7 +34,8 @@ struct DtsUhdSceneResult {
 class DtsUhdSceneDecoder {
 public:
     DtsUhdSceneDecoder() = default;
-    explicit DtsUhdSceneDecoder(std::bitset<256> selected) : objects_(selected) {}
+    explicit DtsUhdSceneDecoder(std::bitset<256> selected, DtsUhdIndexWidth width = DtsUhdIndexWidth::automatic)
+        : objects_(selected, width) {}
     [[nodiscard]] DtsUhdSceneResult decode(const DtsUhdDirectory& frame, std::uint64_t epoch,
                                            std::int64_t start_sample);
     // Diagnostics only. Exposes the source scene before presentation
