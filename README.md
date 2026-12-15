@@ -4,7 +4,7 @@ Open-source object audio decoding, scene representation and spatial rendering.
 
 OpenObjectAudio（OOA）为播放器、音频工具和研究应用提供对象音频处理库 `libooa`。宿主可以读取每条源信号的 PCM、声道或对象身份、空间位置和增益变化，也可以将场景渲染到扬声器或耳机。音频设备、播放队列和用户界面由宿主管理。
 
-**0.2.0 开发预览 · C ABI 1.38 · C++20**
+**0.2.0 开发预览 · C ABI 1.39 · C++20**
 
 [支持矩阵](docs/SUPPORT.md) · [构建 SDK](docs/SDK_BUILD.md) · [C 接口与 CLI](docs/HOST_API.md) · [Python](docs/PYTHON.md) · [宿主示例](examples/README.md)
 
@@ -47,6 +47,10 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 | [AC-4](docs/formats/ac4.md) 和 [MPEG-H MHAS](docs/formats/mpegh.md) | 码流检查与分帧 | 暂限探测和结构信息 |
 
 不同渲染路径支持的布局不同，最高可达 9.1.6。查看[渲染规则](docs/rendering.md)、[原生房间模型](docs/rendering-oamd.md)和 [OOA 房间模型](docs/rendering-ooa-room.md)了解扬声器身份、坐标与增益语义。商业编码器互通和厂商渲染一致性按格式单独记录。
+
+### DTS-UHD 跨包解码
+
+XLL [峰值码率缓冲](docs/formats/dts-uhd-objects.md#峰值码率缓冲)按播放时钟重组提前发送的音频。读取器和 CLI 自动识别分包，等待期间保留对象元数据和时间位置。`ooa inspect` 的 `uhd_pbr` 字段标出等待状态、同步位置和剩余字节数。
 
 ### DTS-UHD 播放电平
 

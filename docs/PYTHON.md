@@ -143,12 +143,13 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `uhd_selectable_indices` | 可直接选择的 AP 的原始编号，按升序排列 |
 | `uhd_presentation_index` | 当前所选 AP 的原始编号。按对象 ID 选择时为 `None` |
 | `uhd_presentation_indices` | 所选 AP 及其直接依赖项的原始编号。按对象选择时列出当前帧含所请求 ID 的 AP，全缺席时为 `()` |
-| `uhd_waveform_count` | 码流中原始 XLL 波形的总数，含未选 AP 的波形。派生的声道床与 HOA 分量另计，`len(frame.copy().planes)` 统计实际交付的全部 PCM 平面 |
+| `uhd_waveform_count` | 当前 AU 解码的原始 XLL 波形总数，含未选 AP 的波形。PBR 起始等待时为 0。派生的声道床与 HOA 分量另计，`len(frame.copy().planes)` 统计实际交付的全部 PCM 平面 |
 | `uhd_studios` | ABI 1.29 起，当前参与呈现的[录音棚参考参数](#dts-uhd-录音棚参考参数)，按 AP 原始编号升序排列。无显式参数或使用旧库时为 `()` |
 | `uhd_default_representation` | ABI 1.30 起，`uhd_xll` 默认 AP 在当前 AU 的活动内容。4 为 Ambisonics 声场，6 为点对象，7 为混合。0 的含义取决于 `uhd_default_channel_mask`。旧库和其他 profile 返回 `None` |
 | `uhd_default_channel_mask` | ABI 1.31 起，默认 AP 仅有声道床活动时的表 B-5 扬声器掩码。其他 `uhd_xll` 帧为 0。旧库和其他 profile 返回 `None` |
 | `uhd_objects` | ABI 1.36 起，当前已解析的[对象属性与交互范围](#dts-uhd-对象属性与交互范围)。旧库和其他 profile 返回 `()` |
 | `uhd_static_metadata` | ABI 1.37 起，`uhd_xll` 和 `uhd_ace` 按 AP 原始编号给出[呈现响度与动态范围参数](#dts-uhd-呈现响度与动态范围参数)。当前无记录、旧库和其他 profile 返回 `()` |
+| `uhd_pbr` | ABI 1.39 起，使用[峰值码率缓冲](#dts-uhd-xll-峰值码率缓冲)的 XLL 帧返回 `DtsUhdPbr`。普通帧和旧库返回 `None` |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。非 UHD 的声道呈现和 ABI 1.11 之前的库在这两个字段上均给出 `None`。UHD 类型 0 的声道床保留对象 ID。
 
@@ -430,7 +431,7 @@ if library.can_render_dts_uhd_playback():
 | `drc_min_db`、`drc_max_db` | 本帧压缩增益的最小值与最大值，单位 dB，旁路时均为 0 |
 | `curve_index`、`custom_smoothing` | `none`、`preset` 和 `applied` 有曲线索引，仅 `applied` 有自定义平滑标志。其余值为 `None` |
 
-`drc_status` 可取 `disabled`（关闭）、`missing`（缺少节目测量）、`pending`（分包组装中）、`default`（未指定曲线）、`none`（曲线 0）、`preset`（预设 1 至 14）、`applied`（已应用曲线 15）。分包仍在组装时，目标响度可先使用首包中的整节目测量值。
+`drc_status` 可取 `disabled`（关闭）、`missing`（缺少节目测量）、`pending`（正在组装参数或等待 PBR 音频）、`default`（未指定曲线）、`none`（曲线 0）、`preset`（预设 1 至 14）、`applied`（已应用曲线 15）。分包仍在组装时，目标响度可先使用首包中的整节目测量值。
 
 扬声器和双耳分别用 `library.can_render_dts_uhd_playback()` 和 `library.can_render_dts_uhd_playback("scene_binaural")` 查询，对应 `capability_report()` 中的 `dts_uhd_playback` 和 `dts_uhd_playback_binaural`。两者均要求 ABI 1.38、`dts_uhd_objects` 和相应的场景渲染能力。ACE 输入还需 `library.can_decode_dts_native_ace()`。旧库上显式启用策略时抛出 `ooa.CapabilityError`。
 
@@ -475,6 +476,33 @@ if library.can_decode_dts_uhd_hoa():
                     for component, signal_id in zip(element.hoa_components, element.signal_ids):
                         print(component.acn, scene.plane(signal_id)[:4])
 ```
+
+### DTS-UHD XLL 峰值码率缓冲
+
+峰值码率平滑（PBR）允许一个物理访问单元（AU）提前传送后续帧的部分 XLL 音频。对象元数据仍对应当前帧。`presentation="uhd_objects"` 自动处理分包和预取，`input_mode="access_unit"` 每次接收一个完整的物理 AU。用 `library.can_decode_dts_uhd_pbr()` 或 `library.capability_report()["dts_uhd_pbr"]` 查询支持，要求 ABI 1.39 及 `dts_uhd_objects`。
+
+```python
+if library.can_decode_dts_uhd_pbr():
+    with library.dts_reader(presentation="uhd_objects") as reader:
+        for frame in reader.decode(ooa.read_chunks("input.dtsuhd")):
+            with frame:
+                info = frame.info()
+                pbr = frame.dts_info().uhd_pbr
+                if pbr is not None:
+                    print(info.start_sample, info.sample_count, pbr.muted, pbr.buffered_bytes)
+```
+
+| `ooa.dts.DtsUhdPbr` 字段 | 含义 |
+| --- | --- |
+| `sync_present`、`sync_offset_bytes` | 本次传输是否标记 XLL 同步字及其相对音频负载起点的字节偏移。无标记时偏移为 `None`，0 表示在负载开头 |
+| `initial_delay_frames` | 本次标记声明的起始等待帧数，缺少标记时为 `None`。连续播放中再次遇到标记时维持当前时钟 |
+| `buffer_bytes` | 首个标记声明的缓冲容量，单位为字节。容量未知时为 `None` |
+| `payload_bytes`、`buffered_bytes` | 当前 AU 实际传输的音频字节数和交付后留给后续帧的字节数。整个物理 AU 的大小见 `DtsInfo.access_unit_bytes` |
+| `muted` | 等待首个可解码 XLL 帧时为 `True`。独立 XLL 呈现的起始静音另见 `DtsInfo.xll_muted` |
+
+等待期间，每个物理 AU 仍交付一个占用完整时间区间的空场景。对象属性、活动 ID 和呈现信息保留，`base_decoded` 与 `scene_bound` 均为 0。此时 `frame.copy()` 的波形、元素、更新均为空。宿主应按 `info.sample_count` 推进时钟，连续渲染时也要提交这些帧。首个标记声明等待 N 帧时，从标记所在 AU 起计入 N 个静音区间，此前尚未收到标记的区间另计。
+
+`reader.clone(epoch)` 复制待解码音频和初始等待进度，`reset()` 清空两者。等待结束前调用 `finish()` 或读到文件末尾会抛出 `ooa.Error`（`truncated`）。已开始播放时，末尾剩余的预取字节不会延长时间线。
 
 ### DTS-UHD 点对象与组选择
 
@@ -888,6 +916,8 @@ ABI 1.36 测试用同一段 3,072 样本的 XLL 波形比较两组对象响度�
 ABI 1.37 测试跟踪七帧中的静态参数，核对首包测量、跨帧组装、沿用、更新、克隆与重置，以及 7,168 个原始样本和 5.1 中置输出。
 
 ABI 1.38 测试逐样本核对显式曲线和目标偏移，覆盖依赖 AP 选择、ACE 前瞻、节目身份、平滑历史的克隆与重置，以及双耳排空时的报告边界。另在节目测量值切换处对比启用与关闭去相关的 5.1 输出，验证增益应用在 255 样本延迟之前。
+
+ABI 1.39 测试用 48 和 192 kHz 的八帧码流核对 PBR 缓冲量、起始空场景及物理字节位置。进入播放后，逐帧比较普通流与分包流的波形、对象位置和 5.1 输出。另验证初始等待及跨帧预取时的克隆、重置与文件末尾行为。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。
 
