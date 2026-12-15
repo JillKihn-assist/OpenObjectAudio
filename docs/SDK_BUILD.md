@@ -206,7 +206,9 @@ SDK 本身另外安装 `share/OpenObjectAudio/examples`：C 示例工程与 Pyth
 
 ### 构建路径
 
-Release 构建在编译阶段映射源码、构建目录和依赖前缀，诊断信息保留文件名和相对目录。OpenObjectAudio、ADM、OAR 和 IAMF 的 CMake 工程共用 [OOAReleasePaths.cmake](../third_party/OOAReleasePaths.cmake)，分别探测 C 和 C++ 编译器的选项。macOS 的 Release 链接还会去掉调试映射中的对象文件和静态库路径。FFmpeg 在 `build/` 下以 `./src/configure` 配置，使用相对安装前缀 `..`，关闭默认调试符号。共享 CMake 文件和 FFmpeg 构建脚本分别计入相关组件的缓存身份。
+Release 构建在编译阶段映射源码、构建目录和依赖前缀，诊断信息保留文件名和相对目录。OpenObjectAudio、ADM、OAR 和 IAMF 的 CMake 工程共用 [OOAReleasePaths.cmake](../third_party/OOAReleasePaths.cmake)，分别探测 C 和 C++ 编译器的选项。macOS 的 Release 链接还会去掉调试映射中的对象文件和静态库路径。
+
+[FFmpeg 配方](../tools/build_ffmpeg_backend.py)在 `build/` 下以 `./src/configure` 配置，使用相对安装前缀 `..`，关闭默认调试符号。Windows 上的编译步骤通过 `CL` 为 MSVC 设置 `/d1trimfile`，裁掉头文件 `__FILE__` 中的构建目录。该参数只传给编译器，库内的 `FFMPEG_CONFIGURATION` 保留可迁移的配置命令。共享 CMake 文件和 FFmpeg 构建脚本分别计入相关组件的缓存身份。
 
 `package` 检查打包工具所在的源码目录，以及报告记录的源码、缓存、构建、安装与材料目录，覆盖原样、正斜杠和 JSON 转义三种写法。文本文件命中时打包失败。二进制命中时，`package` 和 `verify-package --forbid` 在各自的 `build_paths_in_binaries` 里记录文件名和目录类别。Release 工作流通过 [sdk_release_paths.py](../tests/sdk_release_paths.py) 要求两份记录均为空，并检查 FFmpeg 静态库中的缓存路径。静态库检查也覆盖链接器按需省略的配置查询函数。
 

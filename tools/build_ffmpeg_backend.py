@@ -133,6 +133,11 @@ def main():
     with (output / "configure.log").open("w") as log:
         subprocess.run([tools["sh"], *configure] if windows else configure, cwd=build, env=env, stdout=log,
                        stderr=subprocess.STDOUT, check=True)
+    if windows:
+        # MSVC can expand __FILE__ in included headers to an absolute path
+        # even with a relative source name. Pass the same trim as the CMake
+        # builds through CL so the path stays out of FFMPEG_CONFIGURATION.
+        env["CL"] = f'-d1trimfile:"{build}" {env.get("CL", "")}'.rstrip()
     with (output / "build.log").open("w") as log:
         subprocess.run([tools["make"], f"-j{args.jobs}", "install-libs", "install-headers"],
                        cwd=build, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
