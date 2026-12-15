@@ -8,6 +8,7 @@
 #include "fixtures/dts_uhd_multipoint.hpp"
 #include "fixtures/dts_uhd_groups.hpp"
 #include "fixtures/dts_uhd_point_activity.hpp"
+#include "fixtures/dts_uhd_presentations.hpp"
 #include "fixtures/dts_uhd_split.hpp"
 #ifdef OOA_HAVE_DTS_LBR
 #include "dts_express_frame.hpp"
@@ -150,6 +151,8 @@ int main(int argc, char** argv) {
     write("groups.dtsuhd", dts_uhd_fixture::groups(), 1);
     write("shared.dtsuhd", dts_uhd_fixture::shared(), 1);
     write("scales.dtsuhd", scale_sweep(), 1);
+    write("presentations.dtsuhd", dts_uhd_fixture::presentations(), 1);
+    write("presentation-scales.dtsuhd", dts_uhd_fixture::presentations(true), 1);
     write("scales-smooth.dtsuhd", scale_sweep(22), 1);
     write("point-activity.dtsuhd", dts_uhd_fixture::point_activity(), 1);
     write("split.dtsuhd", dts_uhd_fixture::split_frame({.band_crc = 2}), 2);

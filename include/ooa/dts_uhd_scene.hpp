@@ -17,7 +17,11 @@ struct DtsUhdSceneResult {
     std::string_view error{};
     std::shared_ptr<const SceneFrame> frame{};
     DtsUhdSceneStage stage{DtsUhdSceneStage::binding}; // Failing step on error.
-    DtsUhdObjectFrame metadata{}; // Includes inactive sources and groups.
+    DtsUhdObjectFrame metadata{}; // Includes inactive sources and groups in the decoded presentations.
+    std::uint32_t selectable_mask{}, presentation_mask{}; // Wire-index bits.
+    std::optional<unsigned> presentation_index{}; // Empty for explicit object IDs.
+    unsigned waveform_count{}; // All XLL waveforms before programme selection.
+    std::bitset<256> catalogue_ids{}; // Packed IDs in skipped object-list presentations.
     explicit operator bool() const noexcept { return frame != nullptr; }
 };
 
@@ -38,9 +42,12 @@ struct DtsUhdSceneResult {
 class DtsUhdSceneDecoder {
 public:
     DtsUhdSceneDecoder() = default;
+    // Choose either stream-wide IDs or an ordinal among selectable
+    // presentations. With neither, play the first selectable presentation.
     explicit DtsUhdSceneDecoder(std::bitset<256> selected, DtsUhdIndexWidth width = DtsUhdIndexWidth::automatic,
-                                DtsUhdScale scale = DtsUhdScale::strict)
-        : objects_(selected, width), scale_(scale) {}
+                                DtsUhdScale scale = DtsUhdScale::strict,
+                                std::optional<std::uint32_t> presentation = std::nullopt)
+        : selected_(selected), width_(width), scale_(scale), ordinal_(presentation) {}
     [[nodiscard]] DtsUhdScale scale() const noexcept { return scale_; }
     [[nodiscard]] DtsUhdSceneResult decode(const DtsUhdDirectory& frame, std::uint64_t epoch,
                                            std::int64_t start_sample);
@@ -54,8 +61,12 @@ public:
 
 private:
     DtsUhdSceneResult read(const DtsUhdDirectory&, std::uint64_t, std::int64_t, bool inspect_unscaled);
-    DtsUhdObjects objects_;
+    std::string_view read_metadata(const DtsUhdDirectory&, DtsUhdSceneResult&);
+    std::vector<DtsUhdObjects> readers_;
+    std::bitset<256> selected_;
+    DtsUhdIndexWidth width_{};
     DtsUhdScale scale_{};
+    std::optional<std::uint32_t> ordinal_;
     std::uint64_t epoch_{};
     std::optional<std::int64_t> next_sample_;
 };

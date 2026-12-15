@@ -2,7 +2,12 @@
 #include <ooa/dts_uhd_scene.hpp>
 #include <ooa/dts_uhd_xll.hpp>
 
+#include "uhd_fields.hpp"
+
+#include <algorithm>
+#include <bit>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <utility>
@@ -37,7 +42,7 @@ DtsUhdSceneDecoder DtsUhdSceneDecoder::clone(std::uint64_t epoch) const {
 }
 
 void DtsUhdSceneDecoder::reset() noexcept {
-    objects_.reset();
+    readers_.clear();
     next_sample_.reset();
 }
 
@@ -49,6 +54,117 @@ DtsUhdSceneResult DtsUhdSceneDecoder::decode(const DtsUhdDirectory& frame, std::
 DtsUhdSceneResult DtsUhdSceneDecoder::inspect_unscaled(const DtsUhdDirectory& frame, std::uint64_t epoch,
                                                         std::int64_t start_sample) {
     return read(frame, epoch, start_sample, true);
+}
+
+std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame, DtsUhdSceneResult& result) {
+    const auto count = frame.presentations.size();
+    if (!count || count > 32 || (!frame.sync_frame && readers_.size() != count))
+        return "invalid_dts_uhd_presentation_count";
+
+    // §6.4.9: number only the selectable presentations. The wire mask
+    // already enumerates all dependencies needed for the selected mix.
+    for (unsigned i = 0; i < count; ++i)
+        if (frame.presentations[i].selectable) result.selectable_mask |= 1u << i;
+    const auto all = UINT32_MAX >> (32 - count);
+    auto read_mask = all;
+    if (selected_.none()) {
+        auto candidates = count == 1 ? 1u : result.selectable_mask;
+        for (auto ordinal = ordinal_.value_or(0); candidates && ordinal; --ordinal)
+            candidates &= candidates - 1;
+        if (!candidates) return "unsupported_dts_uhd_presentation";
+        const auto index = static_cast<unsigned>(std::countr_zero(candidates));
+        result.presentation_index = index;
+        read_mask = result.presentation_mask = (1u << index) | frame.presentations[index].dependencies;
+    } else if (ordinal_) {
+        return "unsupported_dts_uhd_presentation";
+    }
+
+    if (frame.sync_frame) {
+        readers_.clear();
+        readers_.reserve(count);
+        for (unsigned i = 0; i < count; ++i) readers_.emplace_back(selected_, width_);
+    }
+
+    // Table 6-2: the directory already verified chunk extents and CRCs.
+    // Null, export and reserved chunks do not carry object definitions.
+    std::array<dts::ObjectChunk, 32> chunks;
+    std::uint32_t skipped = 0;
+    // Preserve the full single-AP catalogue (including static entries).
+    // With several APs, §6.3.6 allows skipping unrelated payloads
+    // after reading their ID lists. Keep predictive state for active APs.
+    const bool filter = selected_.any() && count > 1;
+    for (const auto& chunk : frame.metadata) {
+        if (!chunk.bytes.empty() && chunk.bytes.front() != 1) continue;
+        BitReader bits(chunk.bytes);
+        unsigned index;
+        if (auto error = dts::object_header(bits, index); !error.empty()) return error;
+        if (index >= count) return "invalid_dts_uhd_presentation_index";
+        const auto bit = 1u << index;
+        if (!(read_mask & bit)) continue;
+        auto& object = chunks[index];
+        if (object.count) return "unsupported_dts_uhd_split_presentation";
+        if (auto error = object.unpack(bits); !error.empty()) return error;
+        if (filter && !readers_[index].state_) {
+            std::bitset<256> ids;
+            for (auto id : std::span(object.ids).first(object.count)) ids.set(id);
+            if ((ids & selected_).none()) {
+                result.catalogue_ids |= ids;
+                skipped |= bit;
+                object.count = 0;
+                continue;
+            }
+        }
+        if (skipped & bit) return "unsupported_dts_uhd_split_presentation";
+    }
+
+    auto& objects = result.metadata;
+    std::bitset<256> registered;
+    for (unsigned i = 0; i < count; ++i) {
+        if (!(read_mask & (1u << i))) continue;
+        // Each reader carries active static objects and groups across
+        // predictive frames, even when the transmitted ID list is empty.
+        if (filter && !readers_[i].state_) {
+            if (!chunks[i].count) continue;
+            if (!frame.sync_frame) return "unsupported_dts_uhd_late_presentation";
+        }
+        std::optional<std::uint32_t> mask;
+        if (result.presentation_index) {
+            const auto& top = frame.presentations[*result.presentation_index];
+            if (top.explicit_lists & (1u << i)) mask = top.object_masks[i];
+        }
+        auto part = readers_[i].parse_body(chunks[i], frame.sync_frame,
+                                           frame.frame_duration, frame.presentations[i].selectable, mask);
+        if (!part) return part.error;
+
+        // IDs are stream-wide. Multiple point sources of one object and
+        // several different objects using the same waveform are both valid.
+        std::bitset<256> ids;
+        for (auto& source : part.sources) {
+            ids.set(source.object_id);
+            source.presentation_index = i;
+        }
+        for (auto& group : part.groups) {
+            ids.set(group.id);
+            group.presentation_index = i;
+        }
+        if ((registered & ids).any()) return "duplicate_dts_uhd_object";
+        registered |= ids;
+        if ((selected_ & ids).any()) result.presentation_mask |= 1u << i;
+        // §7.5.1: visit in increasing wire order. A participating AP
+        // with explicit scaling supersedes the preceding table.
+        if (!(result.presentation_mask & (1u << i))) part.presentation_scale.reset();
+        if (!objects) {
+            objects = std::move(part);
+        } else {
+            if (part.presentation_scale) objects.presentation_scale = part.presentation_scale;
+            if (objects.index_width != part.index_width) objects.index_width = DtsUhdIndexWidth::automatic;
+            std::move(part.sources.begin(), part.sources.end(), std::back_inserter(objects.sources));
+            std::move(part.groups.begin(), part.groups.end(), std::back_inserter(objects.groups));
+        }
+    }
+    if ((registered & result.catalogue_ids).any()) return "duplicate_dts_uhd_object";
+    objects.duration_ticks = frame.frame_duration;
+    return {};
 }
 
 DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::uint64_t epoch,
@@ -66,12 +182,10 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     if (start_sample > std::numeric_limits<std::int64_t>::max() - frame.samples)
         return {"invalid_dts_uhd_scene_interval", {}, DtsUhdSceneStage::timeline};
     if (frame.interactive_limits) return {"unsupported_dts_uhd_interactive_limits", {}, DtsUhdSceneStage::metadata};
-    if (frame.metadata.size() > 1) return {"unsupported_dts_uhd_multiple_metadata_chunks", {}, DtsUhdSceneStage::metadata};
-
-    std::span<const std::uint8_t> metadata;
-    if (!frame.metadata.empty()) metadata = frame.metadata.front().bytes;
-    auto objects = objects_.parse(metadata, frame.sync_frame, frame.frame_duration);
-    if (!objects) return {objects.error, {}, DtsUhdSceneStage::metadata};
+    DtsUhdSceneResult result;
+    if (const auto error = read_metadata(frame, result); !error.empty())
+        return {error, {}, DtsUhdSceneStage::metadata};
+    const auto& objects = result.metadata;
     std::vector<OutputGain> levels;
     if (objects.presentation_scale && !inspect_unscaled) {
         if (scale_ == DtsUhdScale::strict)
@@ -85,16 +199,16 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     // within the logical audio chunk, independently of chunk packing order.
     SceneFrameData data;
     data.info = {epoch, audio.sample_rate, start_sample, audio.frames, {}};
+    result.waveform_count = static_cast<unsigned>(audio.signals.size());
     data.planes.reserve(audio.signals.size());
     struct Waveform {
         SignalId signal;
         bool referenced{};
     };
     std::map<std::pair<unsigned, unsigned>, Waveform> signals;
-    for (auto& signal : audio.signals) {
+    for (const auto& signal : audio.signals) {
         const SignalId id{1u + 256u * signal.chunk_index + signal.channel_index};
         signals[{signal.chunk_index, signal.channel_index}] = {id};
-        data.planes.push_back({id, std::move(signal.pcm)});
     }
 
     data.elements.reserve(objects.sources.size());
@@ -135,13 +249,22 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
             smoothing.emplace(element, smoothing_factor(*source.smoothing_code));
         data.elements.push_back({element, std::move(object)});
     }
-    if (unbound) return {"unbound_dts_uhd_waveform"};
+    // Other presentations may own the remaining waveforms in this XLL
+    // frame. Keep the selected planes in stream order with their wire IDs.
+    const auto all = UINT32_MAX >> (32 - frame.presentations.size());
+    if (unbound && (result.presentation_mask == all || frame.presentations.size() == 1))
+        return {"unbound_dts_uhd_waveform"};
+    for (auto& signal : audio.signals) {
+        const auto& wave = signals.at({signal.chunk_index, signal.channel_index});
+        if (wave.referenced || selected_.any()) data.planes.push_back({wave.signal, std::move(signal.pcm)});
+    }
 
     auto scene = SceneFrame::create(data, std::move(smoothing), std::move(levels));
     if (!scene) return {"invalid_dts_uhd_scene"};
     epoch_ = epoch;
     next_sample_ = start_sample + frame.samples;
-    return {.frame = std::move(scene.frame), .metadata = std::move(objects)};
+    result.frame = std::move(scene.frame);
+    return result;
 }
 
 } // namespace ooa

@@ -37,7 +37,9 @@ struct ooa_dts_reader {
             using Scale = ooa::DtsUhdScale;
             const auto scale = c.required_flags & OOA_DTS_UHD_SCALE_TABLE_25 ? Scale::table_25 :
                                c.required_flags & OOA_DTS_UHD_SCALE_TEXT_19 ? Scale::text_19 : Scale::strict;
-            uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected, width, scale)});
+            std::optional<uint32_t> ordinal;
+            if (c.required_flags & OOA_DTS_SELECT_UHD_PRESENTATION) ordinal = c.uhd_presentation;
+            uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected, width, scale, ordinal)});
             break;
         }
 #ifdef OOA_HAVE_DTS_LBR
@@ -234,6 +236,11 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
             return fail(r, code, stage, scene.error.data(), r.bytes);
         }
         metadata.profile = OOA_DTS_UHD_XLL;
+        metadata.uhd_presentation_count = static_cast<uint32_t>(directory.presentations.size());
+        metadata.uhd_selectable_mask = scene.selectable_mask;
+        metadata.uhd_presentation_mask = scene.presentation_mask;
+        metadata.uhd_presentation_index = scene.presentation_index.value_or(UINT32_MAX);
+        metadata.uhd_waveform_count = scene.waveform_count;
         if (const auto& table = scene.metadata.presentation_scale) {
             metadata.uhd_scale_mode = r.uhd->decoder.scale() == ooa::DtsUhdScale::table_25
                                          ? OOA_DTS_UHD_SCALE_TABLE_25 : OOA_DTS_UHD_SCALE_TEXT_19;
@@ -243,6 +250,10 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
                     metadata.uhd_scale_codes[i] = *code;
                 }
             }
+        }
+        if (scene.catalogue_ids.any()) {
+            for (unsigned id = 0; id < scene.catalogue_ids.size(); ++id)
+                if (scene.catalogue_ids[id]) record(id, false);
         }
         for (const auto& source : scene.metadata.sources) record(source.object_id, source.active);
         for (const auto& group : scene.metadata.groups) record(group.id, group.active);
@@ -408,6 +419,10 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
     if (auto status = input(config, c, sizeof(uint32_t)); status != OOA_OK) return status;
     if (c.presentation == OOA_DTS_UHD_OBJECTS) {
         if (!dts_uhd_flags(c.required_flags)) return OOA_UNSUPPORTED;
+        if (c.required_flags & OOA_DTS_SELECT_UHD_PRESENTATION) {
+            if (c.struct_size < OOA_END_FIELD(ooa_dts_config, uhd_presentation)) return OOA_ABI_MISMATCH;
+            if (c.uhd_presentation >= 32) return OOA_INVALID_ARGUMENT;
+        }
     } else if (c.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) {
         if (c.presentation != OOA_DTS_NATIVE_EXPRESS_V1) return OOA_UNSUPPORTED;
         if (c.struct_size < OOA_END_FIELD(ooa_dts_config, express_presentation)) return OOA_ABI_MISMATCH;
@@ -580,6 +595,8 @@ ooa_status OOA_CALL dts_diagnostic(const ooa_dts_reader* reader, ooa_diagnostic*
 ooa_status OOA_CALL dts_frame_info(const ooa_frame* frame, ooa_dts_info* out) noexcept {
     if (!frame || !out) return OOA_INVALID_ARGUMENT;
     if (!frame->dts.access_unit_bytes) return OOA_NOT_FOUND;
+    if (frame->dts.uhd_presentation_count > 1 && out->struct_size < OOA_END_FIELD(ooa_dts_info, uhd_waveform_count))
+        return OOA_ABI_MISMATCH;
     if (frame->dts.uhd_scale_mask && out->struct_size < OOA_END_FIELD(ooa_dts_info, uhd_scale_codes))
         return OOA_ABI_MISMATCH;
     return output(out, frame->dts);

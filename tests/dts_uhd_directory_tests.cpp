@@ -12,6 +12,7 @@ using ooa::DtsUhdDirectoryProbe;
 using Status = ooa::DtsProbeStatus;
 using uhd_fixture::Audio;
 using uhd_fixture::Bytes;
+using uhd_fixture::Presentation;
 using uhd_fixture::frame;
 
 void check(bool ok, const char* expression, int line) {
@@ -53,6 +54,7 @@ void incremental() {
         CHECK(result.status == Status::frame_ready && result.consumed_bytes == input->size());
         const auto& f = result.frame;
         CHECK(f.frame_bytes == input->size() && f.ftoc_bytes == ftoc && f.sync_frame == sync);
+        CHECK(f.presentations.size() == 1 && f.presentations[0].selectable);
         CHECK(f.interactive_limits && f.clock_rate == 44100 && f.frame_duration == 1440);
         CHECK(f.sample_rate == 176400 && f.samples == 5760);
         CHECK(f.audio.size() == 2);
@@ -78,6 +80,88 @@ void incremental() {
     CHECK(low.status == Status::frame_ready && low.frame.frame_duration == 3072);
     CHECK(low.frame.clock_rate == 32000 && low.frame.sample_rate == 256000);
     CHECK(low.frame.samples == 24576 && low.frame.audio.empty() && low.frame.metadata.empty());
+}
+
+void presentation_lists() {
+    // Independently packed Tables 6-15 to 6-17. Four presentations, each
+    // explicit list uses a different tier. The last mask is UINT32_MAX.
+    const Bytes sync{0x40, 0x41, 0x1b, 0xf2, 0x55, 0x00, 0x10, 0x29, 0xc3, 0xd8, 0x07,
+                     0xee, 0x00, 0x00, 0xff, 0xff, 0xdf, 0xdd, 0xe0, 0x00, 0xdb, 0xc7};
+    const Bytes update{0x71, 0xc4, 0x42, 0xe8, 0x26, 0x04, 0xe0, 0x00, 0x75, 0xe6};
+    const Bytes hold{0x71, 0xc4, 0x42, 0xe8, 0x1c, 0x00, 0x78, 0xe8};
+    const auto verify = [](const ooa::DtsUhdDirectoryResult& result, bool updated) {
+        CHECK(result.status == Status::frame_ready);
+        const auto& p = result.frame.presentations;
+        CHECK(p.size() == 4 && !p[0].selectable && p[1].selectable && p[2].selectable && p[3].selectable);
+        CHECK(p[1].dependencies == 1 && p[1].explicit_lists == 1 && p[1].object_masks[0] == (updated ? 0u : 1u));
+        CHECK(p[2].dependencies == 3 && p[2].explicit_lists == 2 && p[2].object_masks[1] == 17);
+        CHECK(p[3].dependencies == 7 && p[3].explicit_lists == 5);
+        CHECK(p[3].object_masks[0] == (updated ? 7u : 272u) && p[3].object_masks[2] == UINT32_MAX);
+    };
+    DtsUhdDirectoryProbe probe;
+    const auto original = probe.probe_frame(sync);
+    verify(original, false);
+    auto copy = probe;
+    verify(probe.probe_frame(update), true);
+    verify(probe.probe_frame(hold), true);
+    verify(copy.probe_frame(hold), false);
+    verify(original, false);
+    verify(probe.probe_frame(sync), false);
+    // The 32-bit payload plus the capacity of the earlier tiers is 2^32.
+    const Bytes overflow{0x71, 0xc4, 0x42, 0xe8, 0x30, 0x7f, 0xff, 0xf7, 0xf7, 0x80, 0x00, 0x4b, 0x15};
+    CHECK(probe.probe_frame(overflow).status == Status::error);
+    CHECK(probe.probe_frame(hold).status == Status::error);
+    CHECK(copy.probe_frame(Bytes{0x71, 0xc4, 0x42, 0xe8, 0x1c, 0x7d, 0xd7, 0xd2}).status == Status::error);
+}
+
+void presentation_boundaries() {
+    DtsUhdDirectoryProbe probe;
+    std::vector<Presentation> group;
+    for (unsigned i = 0; i < 32; ++i) {
+        const auto all = (1u << i) - 1;
+        auto& last = group.emplace_back();
+        last.dependencies = last.explicit_lists = all;
+        for (unsigned k = 0; k < i; ++k) last.object_masks[k] = UINT32_MAX - (32 * i + k);
+        const auto data = frame(true, {{1, 2, 3}}, {{11, 0x40, {9}}}, true, 512, 2, 0, group, true);
+        const auto result = probe.probe_frame(data);
+        CHECK(result.status == Status::frame_ready && result.frame.presentations.size() == i + 1);
+        for (unsigned n = 0; n <= i; ++n) {
+            const auto& p = result.frame.presentations[n];
+            CHECK(p.dependencies == group[n].dependencies && p.explicit_lists == group[n].explicit_lists);
+            CHECK(p.object_masks == group[n].object_masks);
+        }
+        CHECK(result.frame.audio.size() == 1 && result.frame.audio[0].index == 11);
+        CHECK(result.frame.audio[0].bytes.data() == data.data() + data.size() - 1);
+        CHECK((data.size() - 1) % 4 == 0);
+    }
+    // A prediction updates the final dependency and changes the audio ID.
+    // Until the last byte arrives neither change may escape into the next AU.
+    const auto previous = group[31].object_masks[30];
+    group[31].updates = 1u << 30;
+    group[31].object_masks[30] = 0x80000000u;
+    const auto data = frame(false, {{1}}, {{11, 0x41, {2, 3}}}, true, 512, 2, 0, group);
+    group[31].updates = 0;
+    const auto hold = frame(false, {}, {{11, 0x41, {1}, false}}, false, 512, 2, 0, group);
+    const auto partial = probe.probe_frame(std::span(data).first(data.size() - 1));
+    CHECK(partial.status == Status::need_more && partial.required_bytes == data.size());
+    const auto before = probe.probe_frame(hold);
+    CHECK(before.frame.presentations.at(31).object_masks[30] == previous && before.frame.audio.at(0).id == 0x40);
+    CHECK(probe.probe_frame(data).status == Status::frame_ready);
+    const auto after = probe.probe_frame(hold);
+    CHECK(after.frame.presentations.at(31).object_masks == group[31].object_masks && after.frame.audio.at(0).id == 0x41);
+    auto corrupted = data;
+    corrupted[data.size() - 3] ^= 1; // Metadata CRC, after all explicit lists.
+    CHECK(probe.probe_frame(corrupted).status == Status::error);
+    CHECK(probe.probe_frame(hold).status == Status::error);
+
+    // Selection is a playback decision. Preserve the signalled flags.
+    for (unsigned n : {1u, 4u}) {
+        const std::vector<Presentation> unavailable(n, Presentation{false});
+        const auto fresh = probe.probe_frame(frame(true, {}, {}, false, 512, 2, 0, unavailable));
+        CHECK(fresh.status == Status::frame_ready && fresh.frame.presentations.size() == n);
+        for (const auto& p : fresh.frame.presentations)
+            CHECK(!p.selectable && !p.dependencies && !p.explicit_lists);
+    }
 }
 
 void index_lifetime() {
@@ -123,9 +207,13 @@ void malformed() {
     altered(5, 4);    // Major version 3.
     altered(6, 8);    // Reserved base duration.
     altered(7, 0x40); // Unused clock.
-    altered(12, 4);   // Presentation is not selectable.
-    altered(12, 8);   // Multiple presentations.
     altered(19, 0x10); // Peak bit rate smoothing.
+    // Valid checksum, 33 nonselectable presentations, then no chunks.
+    reject({0x40, 0x41, 0x1b, 0xf2, 0x3d, 0x00, 0x10, 0x3a, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a, 0x6d});
+    // The last dependency list flag and the 32-bit mask run past the FTOC.
+    reject({0x40, 0x41, 0x1b, 0xf2, 0x49, 0x00, 0x10, 0x3a, 0x80, 0x00,
+            0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xe6, 0xb9});
+    reject({0x40, 0x41, 0x1b, 0xf2, 0x2d, 0x00, 0x10, 0x28, 0x7f, 0xf0, 0x3b, 0x4a});
     // Valid FTOC CRC but no room for the end of the time code or the PBR flag.
     reject({0x40, 0x41, 0x1b, 0xf2, 0x34, 0x03, 0xf5, 0x3f, 0x13, 0x57, 0x9b, 0xd0, 0x06, 0xe9});
     reject({0x40, 0x41, 0x1b, 0xf2, 0x31, 0x00, 0x10, 0x10, 0x70, 0x04, 0x01, 0xe2, 0x17, 0x00});
@@ -167,6 +255,8 @@ void maximum_fields() {
 
 int main() try {
     incremental();
+    presentation_lists();
+    presentation_boundaries();
     index_lifetime();
     malformed();
     maximum_fields();

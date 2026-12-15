@@ -20,23 +20,53 @@ struct Audio {
 
 inline void variable(Bits& bits, unsigned value, std::array<unsigned, 4> widths = {2, 4, 6, 8}) {
     for (unsigned i = 0; i < widths.size(); ++i) {
-        const unsigned capacity = 1U << widths[i];
+        const auto capacity = std::uint64_t{1} << widths[i];
         if (value < capacity) {
             if (i != 3) bits.put(1, 0);
             bits.put(widths[i], value);
             return;
         }
         bits.put(1, 1);
-        value -= capacity;
+        value -= static_cast<unsigned>(capacity);
     }
     throw std::runtime_error("UHD fixture field exceeds capacity");
 }
 
-// General mix, version 2.0, a single selectable presentation (default 48 kHz).
+struct Presentation {
+    bool selectable{true};
+    std::uint32_t dependencies{}, explicit_lists{};
+    std::array<std::uint32_t, 32> object_masks{};
+    std::uint32_t updates{}; // Predictive frame only.
+};
+
+inline void write_presentations(Bits& b, bool sync, const std::vector<Presentation>& presentations) {
+    if (presentations.empty() || presentations.size() > 32)
+        throw std::runtime_error("invalid presentation count");
+    if (sync) variable(b, static_cast<unsigned>(presentations.size() - 1), {0, 2, 4, 5});
+    for (unsigned i = 0; i < presentations.size(); ++i) {
+        const auto& p = presentations[i];
+        if (sync) b.put(1, p.selectable);
+        if (!p.selectable) continue;
+        if (sync) {
+            b.put(i, p.dependencies);
+            for (unsigned k = 0; k < i; ++k)
+                if (p.dependencies & (1u << k)) b.put(1, (p.explicit_lists >> k) & 1u);
+        }
+        for (unsigned k = 0; k < i; ++k) {
+            if (!(p.explicit_lists & (1u << k))) continue;
+            const bool update = p.updates & (1u << k);
+            if (!sync) b.put(1, update);
+            if (sync || update) variable(b, p.object_masks[k], {4, 8, 16, 32});
+        }
+    }
+}
+
+// General mix, version 2.0, defaulting to one selectable presentation at 48 kHz.
 // Pass raw metadata starting at the chunk ID; optional CRCs are appended here.
 inline Bytes frame(bool sync, std::vector<Bytes> metadata, const std::vector<Audio>& audio,
                    bool md_crc = false, unsigned ticks = 512,
-                   unsigned clock_code = 2, unsigned rate_shift = 0) {
+                   unsigned clock_code = 2, unsigned rate_shift = 0,
+                   const std::vector<Presentation>& presentations = {Presentation{}}, bool align_audio = false) {
     if (md_crc) {
         for (auto& md : metadata) {
             Bits buf{std::move(md)};
@@ -52,8 +82,8 @@ inline Bytes frame(bool sync, std::vector<Bytes> metadata, const std::vector<Aud
             b.put(1, 0); b.put(1, 1); b.put(6, 0); // General mix, short version.
             b.put(2, 0); b.put(3, ticks / 512 - 1); b.put(2, clock_code);
             b.put(1, 0); b.put(2, rate_shift); b.put(2, 0); // No time code or interactivity limits.
-            b.put(2, 1); // One presentation, selectable.
         }
+        write_presentations(b, sync, presentations);
         variable(b, static_cast<unsigned>(metadata.size()));
         for (const auto& md : metadata) {
             variable(b, static_cast<unsigned>(md.size()), {6, 9, 12, 15});
@@ -67,6 +97,11 @@ inline Bytes frame(bool sync, std::vector<Bytes> metadata, const std::vector<Aud
             if (chunk.id) variable(b, static_cast<unsigned>(chunk.bytes.size()), {9, 11, 13, 16});
         }
         if (sync) b.put(1, 0); // No peak bit rate smoothing.
+        if (align_audio) {
+            std::size_t following = 2; // FTOC CRC and metadata precede the first audio chunk.
+            for (const auto& md : metadata) following += md.size();
+            while ((b.data.size() + following) % 4) b.data.push_back(0);
+        }
         b.crc();
         return b.data;
     };

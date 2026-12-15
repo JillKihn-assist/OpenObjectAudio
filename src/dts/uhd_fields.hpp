@@ -14,18 +14,54 @@ namespace ooa::dts {
 // ETSI TS 103 491 V1.2.1 §5.2.3.1. Prefixes 0, 10, 110, 111 select
 // consecutive ranges. Each preceding range contributes its full capacity.
 inline std::optional<unsigned> variable(BitReader& bits, std::array<unsigned, 4> widths) noexcept {
-    unsigned offset = 0;
+    std::uint64_t offset = 0;
     unsigned tier = 0;
     std::uint64_t value;
     while (tier < 3) {
         if (!bits.read(1, value)) return {};
         if (!value) break;
-        offset += 1U << widths[tier];
+        offset += std::uint64_t{1} << widths[tier];
         ++tier;
     }
-    if (!bits.read(widths[tier], value)) return {};
-    return offset + static_cast<unsigned>(value);
+    // An explicit object mask can use a full 32-bit final tier.
+    if (!bits.read(widths[tier], value) || offset + value > UINT32_MAX) return {};
+    return static_cast<unsigned>(offset + value);
 }
+
+// §6.3. The presentation index, not chunk position, identifies the
+// prediction history. Leave the cursor on the object count.
+inline std::string_view object_header(BitReader& bits, unsigned& index) noexcept {
+    std::uint64_t id;
+    if (!bits.read(8, id)) return "short_dts_uhd_object_metadata";
+    if (id != 1) return "unsupported_dts_uhd_metadata_chunk";
+    const auto ap = variable(bits, {0, 2, 4, 4});
+    if (!ap) return "short_dts_uhd_object_metadata";
+    index = *ap;
+    return {};
+}
+
+// Tables 6-6/7. The ID list can be inspected without interpreting the
+// renderer-dependent payload. Empty IDs denote an omitted predictive chunk.
+struct ObjectChunk {
+    BitReader body{{}};
+    std::array<std::uint8_t, 256> ids;
+    unsigned count{};
+
+    std::string_view unpack(BitReader bits) noexcept {
+        const auto size = variable(bits, {3, 4, 6, 8});
+        if (!size) return "short_dts_uhd_object_metadata";
+        if (*size >= ids.size()) return "invalid_dts_uhd_object_count";
+        count = *size + 1;
+        for (unsigned i = 0; i < count; ++i) {
+            std::uint64_t wide, id;
+            if (!bits.read(1, wide) || !bits.read(wide ? 8 : 4, id))
+                return "short_dts_uhd_object_metadata";
+            ids[i] = static_cast<std::uint8_t>(id);
+        }
+        body = bits;
+        return {};
+    }
+};
 
 enum class UhdMix { full_channel, general };
 

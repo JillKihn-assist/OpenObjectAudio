@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 27u
+#define OOA_ABI_MINOR 28u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -680,8 +680,9 @@ typedef struct {
        and OOA_FRAME_GAIN_SMOOTHING in ooa_frame_desc.required_flags. */
     double gain_smoothing;
 } ooa_element_desc;
-/* OOA_CAP_DTS_UHD_OBJECTS accepts the first three query flags in combination
-   with at most one OOA_DTS_UHD_INDEX_* and one OOA_DTS_UHD_SCALE_* flag.
+/* OOA_CAP_DTS_UHD_OBJECTS accepts the first two flags, one optional
+   selection (OOA_DTS_SELECT_OBJECTS or OOA_DTS_SELECT_UHD_PRESENTATION),
+   at most one OOA_DTS_UHD_INDEX_* and one OOA_DTS_UHD_SCALE_* flag.
    OOA_CAP_SCENE_RENDER and OOA_CAP_SCENE_BINAURAL accept the first two
    and OOA_FRAME_OUTPUT_GAINS.
    Speaker scene rendering also accepts OOA_SCENE_ADAPT_BED.
@@ -752,7 +753,9 @@ enum {
        the same flag. With neither flag, an explicit table is unsupported. */
     OOA_DTS_UHD_SCALE_TABLE_25 = 262144u, /* TS 103 491 Table 7-5: code - 25 dB */
     OOA_DTS_UHD_SCALE_TEXT_19 = 524288u,  /* Clause 7.5.2.2: code - 19 dB */
-    OOA_FRAME_OUTPUT_GAINS = 1048576u
+    OOA_FRAME_OUTPUT_GAINS = 1048576u,
+    /* ABI 1.28. Select a general-mix programme by its selectable ordinal. */
+    OOA_DTS_SELECT_UHD_PRESENTATION = 2097152u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1303,8 +1306,8 @@ typedef struct {
 /* ABI 1.8. A DTS reader returns one owned OOA_SCENE_PROFILE frame per AU.
    AUTO and COMPATIBILITY_BED return named DirectSpeakers.
    FIXED_HEIGHTS denotes the verified 48 kHz 7.1.4 presentation.
-   OOA_CAP_DTS_UHD_OBJECTS independently indicates support for the single
-   presentation UHD XLL point subset. Select it explicitly with
+   OOA_CAP_DTS_UHD_OBJECTS independently indicates support for the
+   general-mix UHD XLL point subset. Select it explicitly with
    OOA_DTS_UHD_OBJECTS. It does not require the Core/HD decode backend. */
 typedef struct ooa_dts_reader ooa_dts_reader;
 enum {
@@ -1423,6 +1426,11 @@ typedef struct {
        persists across reset and clone. Older structs may have padding
        at this offset, so a zero flag always ignores this field. */
     uint32_t express_presentation;
+    /* ABI 1.28. OOA_DTS_UHD_OBJECTS with OOA_DTS_SELECT_UHD_PRESENTATION.
+       Zero-based ordinal among selectable presentations (0..31). Defaults
+       to the first. Mutually exclusive with OOA_DTS_SELECT_OBJECTS.
+       Without the flag this field is ignored, including old tail padding. */
+    uint32_t uhd_presentation;
 } ooa_dts_config;
 /* profile identifies the channel decoder label or native UHD XLL. standard_heights confirms four
    reconstructed height signals on this frame. compatibility_fallback reports
@@ -1430,7 +1438,9 @@ typedef struct {
 typedef struct {
     OOA_OUT_HEADER;
     uint32_t profile, compatibility_fallback, standard_heights, access_unit_bytes;
-    /* ABI 1.11. UHD object and group IDs including inherited definitions.
+    /* ABI 1.11. UHD object and group IDs including inherited definitions
+       for decoded presentations. In multi-presentation object-list mode,
+       skipped presentations contribute their currently packed IDs only.
        ID n is bit (n % 32) of word (n / 32). active_ids reports effective
        activity after selection and group masks. All HD object presentations
        mark the delivered point indices in both sets, including each
@@ -1451,6 +1461,13 @@ typedef struct {
        2, 5, 7, 11 full-band channels. See ooa_frame_info.output_gains
        for resolved multipliers. All fields zero without a table. */
     uint32_t uhd_scale_mode, uhd_scale_mask, uhd_scale_codes[4];
+    /* ABI 1.28. General mix only. Indices and mask bits here refer to
+       wire order including nonselectable presentations. presentation_mask
+       includes direct dependencies. In object-list mode index is UINT32_MAX
+       and the mask identifies presentations containing requested IDs.
+       waveform_count covers all XLL channels before selection. */
+    uint32_t uhd_presentation_count, uhd_selectable_mask, uhd_presentation_mask;
+    uint32_t uhd_presentation_index, uhd_waveform_count;
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.

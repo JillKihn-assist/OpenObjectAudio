@@ -5,6 +5,7 @@
 #endif
 
 #include "fixtures/dts_uhd_multipoint.hpp"
+#include "fixtures/dts_uhd_groups.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -260,6 +261,117 @@ void shared_waveform() {
     }
 }
 
+void presentation_dependencies() {
+    using namespace dts_uhd_fixture::group_data;
+    // The lowest AP consists of a static group and two static sources.
+    // Selecting only the group routes the second source through its mask.
+    auto base = header(false, {7, 11, 224});
+    base.put(1, 0); // Nonselectable: only the studio flag.
+    source(base, 0, {100});
+    source(base, 1, {140});
+    base.put(2, 0b10);
+    members(base, {7, 11}, 2);
+    base.put(1, 0);
+    const auto top = [](unsigned index, unsigned object, bool sync = true) {
+        Bits b;
+        b.put(8, 1);
+        uhd_fixture::variable(b, index, {0, 2, 4, 4});
+        b.put(4, 0);
+        id(b, object);
+        if (sync) b.put(6, 0);
+        source(b, 0, {120});
+        return b.data;
+    };
+    std::vector<uhd_fixture::Presentation> aps(2);
+    aps[0].selectable = false;
+    aps[1].dependencies = aps[1].explicit_lists = 1;
+    aps[1].object_masks[0] = 4;
+    const auto packet = [&](bool sync, std::vector<Bytes> metadata) {
+        auto [common, set] = dts_uhd_fixture::xll(512);
+        return uhd_fixture::frame(sync, std::move(metadata),
+            {{2, 0x40, std::move(common), sync}, {3, 0x41, std::move(set), sync}}, true, 512, 2, 0, aps, true);
+    };
+    Stream stream;
+    const auto main = top(1, 15);
+    auto first = stream.decode(packet(true, {main, {0}, base.data, {2, 0x77}}), 0);
+    CHECK(first && first.presentation_index == 1 && first.presentation_mask == 3);
+    CHECK(first.metadata.groups.size() == 1 && first.metadata.groups.front().active);
+    CHECK(first.frame->data().elements.size() == 2);
+    CHECK(first.frame->data().elements.front().id == ElementId{1 + 256 * 11});
+    aps[1].updates = 1;
+    aps[1].object_masks[0] = 0;
+    auto next = stream.decode(packet(false, {}), 512);
+    CHECK(next && next.metadata.groups.front().active && next.frame->data().elements.size() == 2);
+    auto cleared = stream.decode(packet(true, {base.data, main}), 1024);
+    CHECK(cleared && !cleared.metadata.groups.front().active && cleared.frame->data().elements.size() == 1);
+    CHECK(cleared.frame->data().elements.front().id == ElementId{1 + 256 * 15});
+
+    CHECK(stream.decode(packet(true, {main, main}), 0).error == "unsupported_dts_uhd_split_presentation");
+    CHECK(stream.decode(packet(true, {base.data, top(2, 15)}), 0).error == "invalid_dts_uhd_presentation_index");
+    CHECK(stream.decode(packet(true, {base.data, top(1, 7)}), 0).error == "duplicate_dts_uhd_object");
+    CHECK(stream.decode(packet(false, {}), 512).stage == DtsUhdSceneStage::timeline);
+
+    // A selectable dependency's own dependencies belong to that other mix.
+    aps.resize(3);
+    aps[2].dependencies = 2;
+    DtsUhdSceneDecoder second({}, DtsUhdIndexWidth::automatic, DtsUhdScale::strict, 1);
+    const auto bytes = packet(true, {top(2, 21), main, base.data});
+    auto directory = stream.probe.probe_frame(bytes, true);
+    CHECK(directory.status == DtsProbeStatus::frame_ready);
+    auto pair = second.decode(directory.frame, epoch, 0);
+    CHECK(pair && pair.presentation_mask == 6 && pair.metadata.groups.empty());
+    CHECK(pair.frame->data().planes.size() == 1 && pair.frame->data().elements.size() == 2);
+
+    // Table 6-2: the body of an unrelated AP can require an unsupported
+    // rendering profile. Its header and ID list still enter the catalogue.
+    auto foreign = top(2, 21);
+    foreign.resize(4); // 25 bits through object 21, then four scale flags.
+    foreign.back() |= 4; // Distributed static metadata.
+    const auto separate = packet(true, {foreign, {0x7f}, main, base.data});
+    auto chosen = stream.decode(separate, 0);
+    CHECK(chosen && chosen.presentation_index == 1);
+    CHECK(stream.decode(packet(true, {main, foreign, base.data, top(2, 27)}), 0));
+    std::bitset<256> ids;
+    ids.set(15);
+    DtsUhdSceneDecoder explicit_ids(ids);
+    directory = stream.probe.probe_frame(separate, true);
+    auto by_id = explicit_ids.decode(directory.frame, epoch, 0);
+    CHECK(by_id && by_id.presentation_mask == 2 && by_id.catalogue_ids[21]);
+    CHECK(by_id.frame->data().elements.size() == 1 && by_id.frame->data().planes.size() == 2);
+    ids.set(21);
+    CHECK(DtsUhdSceneDecoder(ids).decode(directory.frame, epoch, 0).error ==
+          "unsupported_dts_uhd_distributed_metadata");
+
+    // A newly requested payload cannot inherit a skipped AP's history.
+    const auto valid = packet(true, {base.data, main, top(2, 21)});
+    directory = stream.probe.probe_frame(valid, true);
+    DtsUhdSceneDecoder late_reader(std::bitset<256>().set(23));
+    CHECK(late_reader.decode(directory.frame, epoch, 0));
+    const auto late = packet(false, {top(2, 23, false)});
+    directory = stream.probe.probe_frame(late, true);
+    CHECK(directory.status == DtsProbeStatus::frame_ready);
+    CHECK(late_reader.decode(directory.frame, epoch, 512).error == "unsupported_dts_uhd_late_presentation");
+
+    // Exercise the high mask bit and all 31 direct dependencies at once.
+    aps.assign(32, {});
+    std::vector<Bytes> bodies;
+    for (unsigned i = 31; i > 0; --i) bodies.push_back(top(i, 32 + i));
+    aps[0].selectable = false;
+    aps.back().dependencies = 0x7fffffffu;
+    bodies.push_back(base.data);
+    const auto many = packet(true, bodies);
+    directory = stream.probe.probe_frame(many, true);
+    CHECK(directory.status == DtsProbeStatus::frame_ready);
+    auto last = DtsUhdSceneDecoder({}, DtsUhdIndexWidth::automatic, DtsUhdScale::strict, 30)
+                    .decode(directory.frame, epoch, 0);
+    CHECK(last && last.presentation_index == 31 && last.presentation_mask == UINT32_MAX);
+    CHECK(last.frame->data().planes.size() == 2 && last.frame->data().elements.size() == 31);
+
+    aps.resize(1);
+    auto sole = stream.decode(packet(true, {base.data}), 0);
+    CHECK(sole && !sole.selectable_mask && sole.presentation_index == 0 && sole.presentation_mask == 1);
+}
+
 void rejected_bindings() {
     Stream stream;
     CHECK(stream.feed(true, {pair_metadata(16)}).error == "unsupported_dts_uhd_object_radius");
@@ -288,6 +400,7 @@ int main() try {
     smoothing_transition({}, false); // Both sources start with immediate steps.
     prediction_boundaries();
     shared_waveform();
+    presentation_dependencies();
     rejected_bindings();
     return 0;
 } catch (const std::exception& error) {

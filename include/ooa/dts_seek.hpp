@@ -19,15 +19,20 @@
 
 namespace ooa {
 
-// One selectable UHD presentation. The configuration owns its ID list.
+// The configuration owns its ID list or selectable presentation ordinal.
 // An older library rejects the selection flag instead of playing defaults.
 inline ooa_dts_config dts_uhd_config(std::span<const std::uint8_t> object_ids = {},
-                                     std::uint32_t source_index = 0, std::uint32_t scale = 0) {
+                                     std::uint32_t source_index = 0, std::uint32_t scale = 0,
+                                     std::optional<std::uint32_t> presentation = std::nullopt) {
     ooa_dts_config input{};
     input.struct_size = sizeof(input);
     input.presentation = OOA_DTS_UHD_OBJECTS;
     input.input_mode = OOA_ACCESS_UNIT;
     input.required_flags = source_index | scale;
+    if (presentation) {
+        input.required_flags |= OOA_DTS_SELECT_UHD_PRESENTATION;
+        input.uhd_presentation = *presentation;
+    }
     if (!object_ids.empty()) {
         if (object_ids.size() > OOA_DTS_MAX_OBJECT_IDS)
             throw std::invalid_argument("too many DTS-UHD object IDs");
@@ -111,7 +116,8 @@ protected:
             throw std::invalid_argument("expected a scene target and positive checkpoint settings");
         unsigned minor = 10;
         if constexpr (!Hd) {
-            if (input.required_flags & (OOA_DTS_UHD_SCALE_TABLE_25 | OOA_DTS_UHD_SCALE_TEXT_19)) minor = 27;
+            if (input.required_flags & OOA_DTS_SELECT_UHD_PRESENTATION) minor = 28;
+            else if (input.required_flags & (OOA_DTS_UHD_SCALE_TABLE_25 | OOA_DTS_UHD_SCALE_TEXT_19)) minor = 27;
             else if (input.required_flags & (OOA_DTS_UHD_INDEX_LAST | OOA_DTS_UHD_INDEX_COUNT)) minor = 26;
             else if (input.required_flags & OOA_DTS_SELECT_OBJECTS) minor = 11;
         }
@@ -176,6 +182,9 @@ protected:
 
 public:
     using Cost = std::conditional_t<Hd, DtsHdSeekCost, DtsUhdSeekCost>;
+    // Metadata for the last successfully indexed AU, independent of range reads.
+    [[nodiscard]] const ooa_dts_info& last_uhd_info() const noexcept requires (!Hd) { return last_uhd_; }
+
     struct PacketInfo { std::uint32_t sample_count, signal_count; };
 
     // The visitor borrows (result, interleaved block, first, count).
@@ -191,7 +200,7 @@ public:
         ooa_render_result result{};
         try {
             ooa_dts_info info{};
-            result = process(live_, offset, packet, scratch_, decoded, history_ ? &info : nullptr);
+            result = process(live_, offset, packet, scratch_, decoded, !Hd || history_ ? &info : nullptr);
             Packet entry{offset, static_cast<std::uint32_t>(packet.size())};
             if (history_) {
                 const auto first = history_->append(packets_.size(), info);
@@ -200,6 +209,7 @@ public:
                 entry.residual = (info.hd_au_flags & OOA_DTS_HD_CORE_RESIDUAL) != 0;
             }
             packets_.push_back(entry);
+            if constexpr (!Hd) last_uhd_ = info;
         } catch (...) {
             live_ = {};
             throw;
@@ -287,6 +297,7 @@ private:
     std::size_t limit_;
     std::uint32_t rate_, channels_{}, delay_{};
     bool finished_{};
+    ooa_dts_info last_uhd_{};
 
     void require_live() const {
         if (!live_.reader) throw std::logic_error(Hd ? "DTS-HD index closed" : "DTS-UHD index closed");
@@ -402,11 +413,9 @@ private:
         std::unique_ptr<ooa_frame, decltype(api_.frame_release)> frame(raw, api_.frame_release);
         decoded.struct_size = sizeof(decoded);
         check(api_.frame_info(raw, &decoded));
-        if constexpr (Hd) {
-            if (info) {
-                info->struct_size = sizeof(*info);
-                check(api_.dts_frame_info(raw, info));
-            }
+        if (info) {
+            info->struct_size = sizeof(*info);
+            check(api_.dts_frame_info(raw, info));
         }
         auto buffer = scratch.prepare(decoded.sample_count, channels_);
         ooa_render_result result{};
@@ -438,8 +447,9 @@ class DtsUhdSeekIndex : public detail::DtsSeekIndex<false> {
 public:
     explicit DtsUhdSeekIndex(ooa_render_config config, std::uint64_t interval = 24000,
                              std::size_t max_checkpoints = 128, std::span<const std::uint8_t> object_ids = {},
-                             std::uint32_t source_index = 0, std::uint32_t scale = 0)
-        : DtsSeekIndex(config, dts_uhd_config(object_ids, source_index, scale), interval, max_checkpoints) {}
+                             std::uint32_t source_index = 0, std::uint32_t scale = 0,
+                             std::optional<std::uint32_t> presentation = std::nullopt)
+        : DtsSeekIndex(config, dts_uhd_config(object_ids, source_index, scale, presentation), interval, max_checkpoints) {}
 };
 
 // ABI 1.16. The renderer sets the epoch. The HD reader supplies the

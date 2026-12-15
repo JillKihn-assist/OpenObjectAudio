@@ -12,6 +12,8 @@
 
 namespace ooa {
 
+namespace dts { struct ObjectChunk; }
+
 // Table 7-32 uses a width function with an unspecified power-of-two
 // boundary. An explicit convention applies to every sync interval.
 enum class DtsUhdIndexWidth { automatic, last_index, count };
@@ -34,6 +36,7 @@ struct DtsUhdSource {
     // source inherits the position parameters of its original index.
     std::vector<DtsUhdPoint> points{};
     std::optional<unsigned> smoothing_code{}; // nullopt: preset. 0: no smoothing.
+    unsigned presentation_index{}; // Wire index of the owning metadata chunk.
 };
 
 struct DtsUhdGroup {
@@ -41,6 +44,7 @@ struct DtsUhdGroup {
     bool fixed{}, default_active{}, active{};
     std::uint32_t mask{};
     std::vector<unsigned> members{};
+    unsigned presentation_index{};
 };
 
 // Table 7-5, in wire order for 11, 7, 5 and 2 full-bandwidth channels.
@@ -57,7 +61,8 @@ struct DtsUhdObjectFrame {
     explicit operator bool() const noexcept { return error.empty() && duration_ticks != 0; }
 };
 
-// Serial worker for a single selectable XLL presentation. Times are in
+// One prediction history per presentation. The standalone parser reads
+// a single selectable presentation at wire index 0. Times are in
 // FTOC clock ticks. Supply the 0x01 chunk with ID and without its verified CRC.
 // A predictive frame may omit the entire chunk (an empty span) when
 // every object and group is static. An empty selection uses the stream
@@ -77,6 +82,10 @@ public:
     void reset() noexcept;
 
 private:
+    friend class DtsUhdSceneDecoder;
+    DtsUhdObjectFrame parse_body(const dts::ObjectChunk& chunk, bool sync, unsigned ticks, bool selectable,
+                                 std::optional<std::uint32_t> object_mask);
+
     struct State;
     std::bitset<256> selected_;
     DtsUhdIndexWidth width_{};

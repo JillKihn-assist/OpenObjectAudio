@@ -178,7 +178,8 @@ ooa_status render_target(const ooa_render_config&, ooa::SpeakerLayout&);
 constexpr bool dts_uhd_flags(uint32_t flags) {
     constexpr uint32_t indices = OOA_DTS_UHD_INDEX_LAST | OOA_DTS_UHD_INDEX_COUNT;
     constexpr uint32_t scales = OOA_DTS_UHD_SCALE_TABLE_25 | OOA_DTS_UHD_SCALE_TEXT_19;
-    return !(flags & ~(indices | scales | OOA_DTS_SELECT_OBJECTS)) &&
+    constexpr uint32_t choices = OOA_DTS_SELECT_OBJECTS | OOA_DTS_SELECT_UHD_PRESENTATION;
+    return !(flags & ~(indices | scales | choices)) && (flags & choices) != choices &&
            (flags & indices) != indices && (flags & scales) != scales;
 }
 ooa_status OOA_CALL dts_clone(const ooa_dts_reader*, uint64_t, ooa_dts_reader**) noexcept;
