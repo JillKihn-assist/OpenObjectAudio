@@ -89,8 +89,18 @@ int main(int argc, char** argv) {
     else if (argc == 3 && !strcmp(argv[2], "bed")) cfg.presentation = OOA_DTS_COMPATIBILITY_BED;
     else if (argc == 3 && !strcmp(argv[2], "mode1")) cfg.presentation = OOA_DTS_HD_MODE1_V1;
     else if (argc == 3 && !strcmp(argv[2], "hd-objects")) cfg.presentation = OOA_DTS_HD_OBJECTS_V1;
-    else if (argc != 2) {
-        fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|objects|ace|mode1|hd-objects]\n");
+    else if ((argc == 3 || argc == 4) && !strcmp(argv[2], "express")) {
+        cfg.presentation = OOA_DTS_NATIVE_EXPRESS_V1;
+        if (argc == 4) {
+            if (argv[3][0] < '0' || argv[3][0] > '7' || argv[3][1]) {
+                fprintf(stderr, "Expected a DTS Express programme index from 0 to 7\n");
+                return 2;
+            }
+            cfg.required_flags = OOA_DTS_SELECT_EXPRESS_PRESENTATION;
+            cfg.express_presentation = (uint32_t)(argv[3][0] - '0');
+        }
+    } else if (argc != 2) {
+        fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|objects|ace|mode1|hd-objects|express [N]]\n");
         return 2;
     }
     ooa_api_v1 api = {0};
@@ -98,6 +108,16 @@ int main(int argc, char** argv) {
         api.written_size < offsetof(ooa_api_v1, dts_frame_info) + sizeof(api.dts_frame_info)) {
         fprintf(stderr, "Requires libooa ABI 1.8\n");
         return 1;
+    }
+    if (cfg.presentation == OOA_DTS_NATIVE_EXPRESS_V1) {
+        const uint32_t minor = cfg.required_flags ? 24 : 21;
+        ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE,
+                                  .required_flags = cfg.required_flags ? cfg.required_flags : OOA_DTS_NATIVE_EXPRESS};
+        ooa_capability_info cap = {.struct_size = sizeof(cap)};
+        if (api.abi_minor < minor || api.query_capability(&q, &cap) != OOA_OK || !cap.supported) {
+            fprintf(stderr, "Requires libooa ABI 1.%u with native DTS Express\n", minor);
+            return 1;
+        }
     }
     if (cfg.presentation == OOA_DTS_NATIVE_ACE_V1) {
         ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE,

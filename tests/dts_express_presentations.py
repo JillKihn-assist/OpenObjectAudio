@@ -59,13 +59,29 @@ def inspect(tool, stream):
         return [json.loads(line) for line in output.splitlines()]
 
 
-def check(tool):
-    stereo = wrap(tonal(2), groups=2)
-    surround = wrap(content())
-    units = (stereo, surround)
+def programme_units():
+    return wrap(tonal(2), groups=2), wrap(content())
+
+
+def reordered(units):
     first = multiplex(units)
-    second = multiplex(units, order=(0, 1))
-    stream = first + second + first
+    return first, multiplex(units, order=(0, 1)), first
+
+
+def write_fixtures(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    stereo, surround = units = programme_units()
+    frames = reordered(units)
+    (directory / 'express-pair.dts').write_bytes(b''.join(frames))
+    (directory / 'express-surround.dts').write_bytes(surround * len(frames))
+    (directory / 'express-stereo.dts').write_bytes(stereo * len(frames))
+
+
+def check(tool):
+    stereo, surround = units = programme_units()
+    frames = reordered(units)
+    first = frames[0]
+    stream = b''.join(frames)
     for index, unit in enumerate((surround, stereo)):
         reference, pcm = run(tool, unit * 3)
         assert any(pcm)
@@ -137,5 +153,11 @@ def check(tool):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('tool', help='ooa_streams executable')
-    check(parser.parse_args().tool)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('tool', nargs='?', help='ooa_streams executable')
+    mode.add_argument('--write-fixtures', type=Path, metavar='DIR')
+    args = parser.parse_args()
+    if args.write_fixtures:
+        write_fixtures(args.write_fixtures)
+    else:
+        check(args.tool)

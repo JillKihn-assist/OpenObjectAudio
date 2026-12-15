@@ -162,7 +162,9 @@ if(BUILD_TESTING)
     else()
         add_test(NAME ooa.dts_ace_host COMMAND ooa_dts_ace_host_tests)
     endif()
+    include(tests/dts_express_host.cmake)
     if(TARGET ooa_dts_lbr)
+        ooa_express_host_test(ooa.dts_express_host ooa_shared ON)
         set(ooa_express_fixture "${CMAKE_CURRENT_BINARY_DIR}/dts_express_frame.hpp")
         add_custom_command(OUTPUT "${ooa_express_fixture}"
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/dts_express.py"
@@ -173,6 +175,8 @@ if(BUILD_TESTING)
         target_include_directories(ooa_dts_host_fixture PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
         target_compile_definitions(ooa_dts_host_fixture PRIVATE OOA_HAVE_DTS_LBR)
         list(APPEND ooa_dts_vq_test_args --express)
+    else()
+        ooa_express_host_test(ooa.dts_express_host ooa_shared OFF)
     endif()
     target_compile_features(ooa_dts_host_fixture PRIVATE cxx_std_20)
     set_target_properties(ooa_dts_host_fixture PROPERTIES CXX_EXTENSIONS OFF)
@@ -479,7 +483,8 @@ if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
             ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
             ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_c_api_abi_1_7_tests ooa_c_api_abi_1_8_tests ooa_abi_1_5_stream_tests
-            ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_native_host_tests ooa_dts_ace_host_tests ooa_dts_uhd_host_tests ooa_dts_uhd_seek_host
+            ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_native_host_tests ooa_dts_ace_host_tests ooa_dts_express_host_tests
+            ooa_dts_uhd_host_tests ooa_dts_uhd_seek_host
             ooa_dts_hra_seek_tests ooa_dts_xll_buffer_host_tests ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests

@@ -3,6 +3,8 @@
 
 #include <ooa/dts_access_unit.hpp>
 
+#include <optional>
+
 namespace ooa::dts {
 
 struct HdLayout {
@@ -18,6 +20,11 @@ struct HdLayout {
 };
 
 std::string_view configure_hd(const DtsAccessUnitResult& unit, HdLayout& hd) noexcept;
+
+// Resolve the ExSS 0 presentation to a borrowed, independent LBR asset.
+// The decoder and container clock must follow the same logical ID.
+std::string_view select_lbr_asset(const DtsHdFrame& hd, std::optional<unsigned> presentation,
+                                  const DtsHdAsset*& selected) noexcept;
 
 // Table 7-15. The low four bits belong to the separate Core substream.
 // An independent XLL asset can also be selected without that substream.

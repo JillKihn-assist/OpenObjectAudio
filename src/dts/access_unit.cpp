@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 
 namespace ooa {
 namespace {
@@ -77,6 +78,27 @@ DtsAccessUnitResult inspect_dts_access_unit(Bytes bytes, bool at_end) noexcept {
 }
 
 namespace dts {
+std::string_view select_lbr_asset(const DtsHdFrame& hd, std::optional<unsigned> presentation,
+                                  const DtsHdAsset*& selected) noexcept {
+    selected = nullptr;
+    if (!presentation && (hd.presentation_count != 1 || hd.asset_count != 1))
+        return "DTS Express requires an explicit presentation";
+    const auto index = presentation.value_or(0);
+    if (index >= hd.presentation_count) return "DTS Express presentation unavailable";
+    // TS 102 114 Table 7-2 addresses assets by ID, independently of the
+    // order of descriptors and payloads in each access unit.
+    const auto mask = hd.static_fields ? hd.presentations[index].asset_masks[0] : 1u;
+    if (!std::has_single_bit(mask)) return "expected one active DTS Express asset";
+    const auto id = static_cast<unsigned>(std::countr_zero(mask));
+    const auto assets = std::span(hd.assets).first(hd.asset_count);
+    const auto asset = std::ranges::find(assets, id, &DtsHdAsset::index);
+    if (id >= hd.asset_count || asset == assets.end() ||
+        asset->component_mask != static_cast<unsigned>(DtsHdComponentKind::lbr))
+        return "expected an independent LBR asset";
+    selected = &*asset;
+    return {};
+}
+
 // DTS-HD static fields can be omitted on subsequent packets of the same stream.
 std::string_view HdLayout::configure(const DtsHdFrame& frame, const DtsHdAsset& asset) noexcept {
     if (frame.static_fields) {

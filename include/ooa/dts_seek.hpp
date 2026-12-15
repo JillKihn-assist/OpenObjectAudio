@@ -117,6 +117,7 @@ protected:
                 throw std::invalid_argument("expected DTS-HD access units and reader origins");
             if (hra || express) {
                 minor = express ? 21 : 20;
+                if (express && input.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) minor = 24;
                 if (express) {
                     constexpr std::array rates{8000u, 12000u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u};
                     if (std::ranges::find(rates, rate_) == rates.end())
@@ -433,7 +434,8 @@ public:
 // support resume alongside the renderer with zero decoder_preroll_frames.
 // ABI 1.20 native HRA requires clones and uses the output clock (96 kHz
 // with X96, 48 kHz otherwise). ABI 1.21 native Express snapshots include
-// tonal and residual tails. Scene binaural requires 48 kHz.
+// tonal and residual tails. ABI 1.24 also retains explicit Express
+// presentation selection at every checkpoint. Scene binaural requires 48 kHz.
 // Other readers rebuild decoder history separately. Cost counts all bytes
 // and decoder preroll submissions, including a retry. preroll_frames starts
 // at the renderer checkpoint, just as for UHD.

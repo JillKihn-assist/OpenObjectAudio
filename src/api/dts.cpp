@@ -34,7 +34,12 @@ struct ooa_dts_reader {
             uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected)});
             break;
 #ifdef OOA_HAVE_DTS_LBR
-        case OOA_DTS_NATIVE_EXPRESS_V1: express.emplace(); break;
+        case OOA_DTS_NATIVE_EXPRESS_V1:
+            if (c.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION)
+                express.emplace(c.express_presentation);
+            else
+                express.emplace();
+            break;
 #endif
 #ifdef OOA_HAVE_DTS
         case OOA_DTS_AUTO: dca.emplace(ooa::DtsPresentation::automatic); break;
@@ -383,9 +388,14 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 #ifdef OOA_HAVE_DTS_UHD
     ooa_dts_config c{};
     if (auto status = input(config, c, sizeof(uint32_t)); status != OOA_OK) return status;
-    if (c.required_flags && c.required_flags != OOA_DTS_SELECT_OBJECTS &&
-        !(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES && c.presentation == OOA_DTS_HD_OBJECTS_V1))
+    if (c.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) {
+        if (c.presentation != OOA_DTS_NATIVE_EXPRESS_V1) return OOA_UNSUPPORTED;
+        if (c.struct_size < OOA_END_FIELD(ooa_dts_config, express_presentation)) return OOA_ABI_MISMATCH;
+        if (c.express_presentation >= 8) return OOA_INVALID_ARGUMENT;
+    } else if (c.required_flags && c.required_flags != OOA_DTS_SELECT_OBJECTS &&
+               !(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES && c.presentation == OOA_DTS_HD_OBJECTS_V1)) {
         return OOA_UNSUPPORTED;
+    }
     if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_ACE_V1)
         return OOA_INVALID_ARGUMENT;
     if (c.presentation == OOA_DTS_NATIVE_ACE_V1) {

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 23u
+#define OOA_ABI_MINOR 24u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -721,7 +721,11 @@ enum {
     OOA_SCENE_ADAPT_BED = 4096u,
     /* ABI 1.23. Query OOA_CAP_DTS_DECODE for the experimental Profile 2
        full mix. May be combined with OOA_SCENE_CLONEABLE. */
-    OOA_DTS_NATIVE_ACE = 8192u
+    OOA_DTS_NATIVE_ACE = 8192u,
+    /* ABI 1.24. Query OOA_CAP_DTS_DECODE with this flag alone.
+       Set the same flag in ooa_dts_config to select an independent
+       ExSS 0 programme in OOA_DTS_NATIVE_EXPRESS_V1. */
+    OOA_DTS_SELECT_EXPRESS_PRESENTATION = 16384u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1308,9 +1312,10 @@ enum {
        extensions. Returns a named bed at 48 or 96 kHz (OOA_DTS_HD_HRA).
        Keep required_flags and object_count zero. */
     OOA_DTS_NATIVE_HRA_V1 = 11,
-    /* ABI 1.21. Standalone ExSS 0 with a single LBR asset. Begin
-       with decoder initialization. Reports OOA_DTS_EXPRESS and
-       supports snapshots. Keep required_flags and object_count zero. */
+    /* ABI 1.21. Standalone ExSS 0 with a single LBR asset by default.
+       Begin with decoder initialization. Reports OOA_DTS_EXPRESS and
+       supports snapshots. Keep object_count zero. See express_presentation
+       for explicit programme selection from ABI 1.24. */
     OOA_DTS_NATIVE_EXPRESS_V1 = 12,
     /* ABI 1.23. Experimental native UHD ACE. One AU of lookahead.
        Channel PCM is available even with incomplete speaker binding. */
@@ -1371,6 +1376,12 @@ typedef struct {
     uint8_t object_ids[OOA_DTS_MAX_OBJECT_IDS];
     /* ABI 1.23. OOA_DTS_NATIVE_ACE_V1 only. Keep object_count and flags zero. */
     ooa_dts_ace_options ace;
+    /* ABI 1.24. Zero-based ExSS 0 presentation, 0..7, read only with
+       OOA_DTS_SELECT_EXPRESS_PRESENTATION. The selected presentation
+       must activate a single independent LBR asset. The selection
+       persists across reset and clone. Older structs may have padding
+       at this offset, so a zero flag always ignores this field. */
+    uint32_t express_presentation;
 } ooa_dts_config;
 /* profile identifies the channel decoder label or native UHD XLL. standard_heights confirms four
    reconstructed height signals on this frame. compatibility_fallback reports

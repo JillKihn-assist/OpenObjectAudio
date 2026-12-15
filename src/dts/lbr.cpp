@@ -137,29 +137,16 @@ DtsPcmResult LbrDecoder::decode(Bytes bytes) {
     if (unit.has_core() || !unit.has_hd())
         return {.error = "expected one standalone LBR component", .failure = Failure::unsupported};
 
-    // Table 7-2 selects assets by ID. Descriptor and payload order can
-    // change while the chosen programme keeps its predictor history.
     const auto& hd = unit.hd;
-    if (!presentation_ && (hd.presentation_count != 1 || hd.asset_count != 1))
-        return {.error = "DTS Express requires an explicit presentation", .failure = Failure::unsupported};
-    const auto index = presentation_.value_or(0);
-    if (index >= hd.presentation_count)
-        return {.error = "DTS Express presentation unavailable", .failure = Failure::unsupported};
-    const auto mask = hd.static_fields ? hd.presentations[index].asset_masks[0] : 1u;
-    if (!std::has_single_bit(mask))
-        return {.error = "expected one active DTS Express asset", .failure = Failure::unsupported};
-    const auto id = static_cast<unsigned>(std::countr_zero(mask));
-    const auto assets = std::span(hd.assets).first(hd.asset_count);
-    const auto selected = std::ranges::find(assets, id, &DtsHdAsset::index);
-    if (id >= hd.asset_count || selected == assets.end() ||
-        selected->component_mask != static_cast<unsigned>(DtsHdComponentKind::lbr))
-        return {.error = "expected an independent LBR asset", .failure = Failure::unsupported};
+    const DtsHdAsset* selected{};
+    if (const auto error = select_lbr_asset(hd, presentation_, selected); !error.empty())
+        return {.error = error, .failure = Failure::unsupported};
     if (!state_) state_ = std::make_unique<State>();
-    if (state_->layout.clock && state_->asset_index != id)
+    if (state_->layout.clock && state_->asset_index != selected->index)
         return {.error = "DTS Express presentation changed asset", .failure = Failure::unsupported};
     if (const auto error = state_->layout.configure(hd, *selected); !error.empty())
         return {.error = error, .failure = Failure::unsupported};
-    state_->asset_index = id;
+    state_->asset_index = selected->index;
     const auto& component = selected->components[0];
     try {
         auto result = state_->render(unit, bytes.subspan(component.byte_offset, component.byte_count),

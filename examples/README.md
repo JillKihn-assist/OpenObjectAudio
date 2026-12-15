@@ -29,6 +29,8 @@ ABI 1.8 分别报告三项 DTS 能力。
 
 [`c_dts.c`](c_dts.c) 展示 4 KiB 分块读取、保留未消费后缀、排空和场景帧释放。参数 `bed` 选择兼容声道，`objects` 选择 DTS-UHD 的 XLL 点对象。
 
+包含 LBR 表的构建可用 `ooa_c_dts input.dts express` 读取单节目 [DTS Express](../docs/HOST_API.md#原生-dts-express) 裸流。ABI 1.24 起，在 `express` 后追加 0 至 7 的节目索引。例如 `ooa_c_dts input.dts express 0` 选择第一个节目。
+
 用 `--with-dts-ace` 构建时，`ace` 选择 ABI 1.23 的 [DTS-UHD 声道混合](../docs/HOST_API.md#dts-uhd-ace-声道混合)。示例打印前瞻样本数及角色已知的信号掩码。
 
 读取 DTS-HD 混合场景时，`mode1` 选择 ABI 1.13 的 [Mode 1 v1](../docs/formats/dts.md#dts-hd-mode-1-v1)，`hd-objects` 选择 ABI 1.14 的 [HD Objects v1](../docs/HOST_API.md#dts-hd-objects-v1)。后者还可读取 5.1 单点和 7.1.4 Mode 0 双点。ABI 1.15 库报告支持[扩展对象源](../docs/HOST_API.md#dts-hd-扩展对象源)时，示例自动启用 D0 前方三分量和 D4 五点，打印首帧的声明数、交付点数与位置估算掩码。

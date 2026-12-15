@@ -44,6 +44,7 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 
 - `-DOOA_TEST_FIXTURE=/path/to/build/ooa_cli_fixture` 生成多节目、多 dependent 与配置变化输入。
 - `-DOOA_DTS_TEST_FIXTURE=/path/to/build/ooa_dts_host_fixture` 生成 DTS 读取测试素材。启用 `dts_uhd_objects` 与 `scene_render` 时，`ooa.installed_dts_seek` 同时核验 C++20 随机访问宿主。
+- `-DOOA_EXPECT_DTS_LBR=ON` 让 `ooa.installed_dts_express` 用安装的 C11 头文件和库验证 ABI 1.24 的节目选择。用自写立体声与 5.1 逐样本核对分块读取、快照和预卷。`OFF` 验证能力查询与创建结果。
 - `-DOOA_EXPECT_DTS_ACE=ON` 或 `OFF` 让 `ooa.installed_dts_ace` 用安装的 ABI 1.23 头文件与库校验原生 ACE 的能力查询和读取器配置。此项独立于 DTS Core、DCA 与测试素材生成器。
 - `-DOOA_ADM_FIXTURE_DIR=/path/to/fixtures` 指定 `ooa_adm_c_api_fixture DIR` 写入的目录，验证 Python 的 ADM 读取。
 
