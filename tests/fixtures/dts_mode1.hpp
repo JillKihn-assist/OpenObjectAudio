@@ -140,7 +140,8 @@ inline Bytes layer(unsigned channels, unsigned first, unsigned frame, unsigned p
     common.put(8, single ? 1 : second ? 2 : 3); common.put(32, 0x34388c4f);
     common.put(4, 0); common.put(8, length - 1); common.put(5, size_width - 1);
     common.put(size_width, static_cast<unsigned>(size) - 1); common.put(4, 0);
-    common.put(4, std::countr_zero(512 / segment)); common.put(4, std::countr_zero(segment));
+    common.put(4, static_cast<unsigned>(std::countr_zero(512 / segment)));
+    common.put(4, static_cast<unsigned>(std::countr_zero(segment)));
     common.put(5, width - 1); common.put(2, 0); common.put(1, second);
     common.put(5, second ? 24 : channels - 1);
     if (second) common.put(4, 0);
@@ -187,7 +188,7 @@ inline Bytes packet(const Bytes& extension, bool residual = false, Signal bed = 
 
 inline Bytes stream(unsigned count, Mapping mapping = Mapping::rows) {
     Bytes data;
-    for (unsigned i : {0, 1})
+    for (unsigned i : {0u, 1u})
         append(data, packet(tail(count, i, 58, mapping), false, dts_fixture::sample, mapping == Mapping::five_one));
     return data;
 }

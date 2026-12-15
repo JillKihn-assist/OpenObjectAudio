@@ -51,6 +51,84 @@ void history() {
     CHECK(peak > 0.1f && peak < 0.2f && sub > 0.001f && sub < 0.01f);
 }
 
+// Tables 6-17, 6-1 and 6-21. Only the extension boundary is consumed
+// for compatible playback. The payload after each header is opaque.
+Bytes extended(unsigned id, unsigned offset = 168, bool legacy = false) {
+    constexpr unsigned size = 128;
+    auto data = core(offset + size, true);
+    data[10] |= static_cast<std::uint8_t>((id << 5) | 0x10);
+    Bits header;
+    if (id == 0) {
+        header.put(32, 0x5a5a5a5a);
+        header.put(10, legacy ? size : size - 1); header.put(4, 1);
+    } else if (id == 2) {
+        header.put(32, 0x1d95f262);
+        header.put(12, size - 1); header.put(4, 1);
+    } else {
+        header.put(32, 0x47004a03);
+        header.put(6, 10); header.put(1, 0); header.put(5, 10);
+        header.put(2, 0); header.put(14, size - 11 - 1);
+        header.put(11, 0x627); header.put(1, 0);
+        header.crc(4);
+    }
+    std::ranges::copy(header.data, data.begin() + offset);
+    return data;
+}
+
+void compatible_mix() {
+    CoreDecoder decoder, reference;
+    for (auto frame : {extended(0), extended(0, 168, true), extended(2), extended(6), core(192, true)}) {
+        const auto expected = reference.decode(core(192, true));
+        const auto result = decoder.decode(frame);
+        CHECK(result && result.profile == DtsPcmProfile::core && !result.compatibility_fallback);
+        CHECK(result.sample_rate == 48000 && result.frames == 512 && result.channels == 6);
+        CHECK(result.speakers == expected.speakers && result.pcm == expected.pcm);
+    }
+
+    auto frame = extended(0);
+    const auto hd = exss(8, 24, true, true, 512, true, Heights::original);
+    frame.insert(frame.end(), hd.begin(), hd.end());
+    CHECK(CoreDecoder{}.decode(frame).pcm == CoreDecoder{}.decode(core(192, true)).pcm);
+    for (auto target : {CoreDecoder::Output::xll, CoreDecoder::Output::objects, CoreDecoder::Output::fixed_heights}) {
+        const auto result = CoreDecoder{target}.decode(frame);
+        CHECK(!result && result.failure == DtsDecodeFailure::unsupported);
+    }
+}
+
+void extension_boundaries() {
+    for (unsigned id : {0u, 2u, 6u}) {
+        auto frame = extended(id);
+        frame[168 + 5] ^= 0x80; // Broken end distance or XXCH header CRC.
+        CHECK(CoreDecoder{}.decode(frame).failure == DtsDecodeFailure::corrupt);
+
+        // An aligned sync alias in the second block's linear samples has
+        // the wrong length/CRC. Its samples must survive in the Core.
+        frame = extended(id);
+        std::copy_n(frame.begin() + 168, 4, frame.begin() + 124);
+        const auto decoded = CoreDecoder{}.decode(frame);
+        frame[10] &= 0x0f;
+        CHECK(decoded && decoded.pcm == CoreDecoder{}.decode(frame).pcm);
+
+        // A real boundary at that position would put the final DSYNC in
+        // extension data. Even a decodable sample sequence must stop there.
+        auto overlap = extended(id, 124);
+        CHECK(CoreDecoder{}.decode(overlap).failure == DtsDecodeFailure::corrupt);
+        overlap[10] &= 0x0f;
+        CHECK(CoreDecoder{}.decode(overlap));
+    }
+    auto reserved = extended(0);
+    reserved[10] |= 0x20;
+    CHECK(CoreDecoder{}.decode(reserved).failure == DtsDecodeFailure::unsupported);
+    // Even a length that points to FSIZE can occur in the primary samples.
+    auto alias = extended(0);
+    std::copy_n(alias.begin() + 168, 4, alias.begin() + 124);
+    alias[128] = 171 >> 2;
+    alias[129] = 0xc4;
+    const auto output = CoreDecoder{}.decode(alias);
+    alias[10] &= 0x0f;
+    CHECK(output && output.pcm == CoreDecoder{}.decode(alias).pcm);
+}
+
 void reject() {
     auto invalid = core();
     invalid[47] ^= 1; // First DSYNC, complete declared frame.
@@ -70,5 +148,7 @@ void reject() {
 
 int main() {
     history();
+    compatible_mix();
+    extension_boundaries();
     reject();
 }

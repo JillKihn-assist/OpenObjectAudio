@@ -2,6 +2,9 @@
 #include "core_lfe.hpp"
 
 #include <ooa_dts_tables.hpp>
+#ifdef OOA_HAVE_DTS_VQ
+#include <ooa_dts_vq.hpp>
+#endif
 
 #include <algorithm>
 
@@ -26,5 +29,22 @@ void CoreLfe::synthesize(std::span<const std::int32_t> input, unsigned lfe_mode,
         }
     }
 }
+
+#ifdef OOA_HAVE_DTS_VQ
+void CoreLfe::reference(std::span<const std::int32_t> input, std::span<std::int32_t> pcm) {
+    auto out = pcm.begin();
+    for (const auto sample : input) {
+        std::copy_backward(history_.begin(), history_.end() - 1, history_.end());
+        history_[0] = sample;
+        for (unsigned phase = 0; phase < 64; ++phase) {
+            std::int64_t value{};
+            for (unsigned i = 0; i < history_.size(); ++i)
+                value += std::int64_t{history_[i]} * tables::lfeFixed[i * 64 + phase];
+            const auto rounded = (value + (1 << 22)) >> 23;
+            *out++ = static_cast<std::int32_t>(std::clamp<std::int64_t>(rounded, -8388608, 8388607));
+        }
+    }
+}
+#endif
 
 } // namespace ooa::dts

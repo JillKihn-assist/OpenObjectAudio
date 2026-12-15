@@ -44,8 +44,13 @@ struct ooa_dts_reader {
 
     ooa_dts_reader(const ooa_dts_reader& source, uint64_t new_epoch)
         : phase(source.phase), packets(source.packets), framer(source.framer.checkpoint()),
-          uhd(UhdStream{source.uhd->directory, source.uhd->decoder.clone(new_epoch)}),
-          epoch(new_epoch), origin(source.origin), bytes(source.bytes), au(source.au), sample(source.sample) {}
+#ifdef OOA_HAVE_DTS_CORE
+          native(source.native), rate(source.rate), roles(source.roles),
+#endif
+          epoch(new_epoch), origin(source.origin), bytes(source.bytes), au(source.au), sample(source.sample) {
+        if (source.uhd)
+            uhd.emplace(UhdStream{source.uhd->directory, source.uhd->decoder.clone(new_epoch)});
+    }
 
     enum class Phase { initial, feeding, draining };
     Phase phase{};
@@ -360,7 +365,9 @@ ooa_status OOA_CALL dts_clone(const ooa_dts_reader* reader, uint64_t new_epoch, 
     *out = nullptr;
 #ifdef OOA_HAVE_DTS_UHD
     if (!reader) return OOA_INVALID_ARGUMENT;
-    if (!reader->uhd) return OOA_UNSUPPORTED;
+#ifdef OOA_HAVE_DTS
+    if (reader->dca) return OOA_UNSUPPORTED;
+#endif
     if (reader->phase == Phase::draining || reader->diagnostic.status != OOA_OK) return OOA_INVALID_STATE;
     return guarded([&]() -> ooa_status {
         *out = new ooa_dts_reader(*reader, new_epoch);

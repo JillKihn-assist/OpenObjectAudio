@@ -24,6 +24,22 @@ python3 -B tools/extract_dts_tables.py /path/to/ts_102114v010601p.pdf /tmp/ooa-d
 
 生成器逐表校验索引和码树，按 [V1.2.1 第 76 页](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.02.01_60/ts_102114v010201p.pdf#page=76) 补齐 D.65 末四项，按[第 97 页](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.02.01_60/ts_102114v010201p.pdf#page=97) 还原 D.129 中缺失的负号。D.3 的半分贝步进按线性值复算并核对印刷精度。`provenance.json` 记录两处校订、增益公式和输出摘要。PDF 和生成表保留在本机构建目录。标准表的权利声明与仓库自有代码的许可分别记录。
 
+### DTS Core 响应测量
+
+[TS 102 114 附录 D.10](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=275) 定义了预测系数和高频矢量的尺寸与定点单位，省略了两张表的内容。[`measure_dts_vq.py`](../../tools/measure_dts_vq.py) 生成单声道测试帧，通过命令行读取外部参考解码器的 PCM。实测环境使用 FFmpeg 9.1。
+
+- 用完美重构滤波器的单位脉冲校准两个子带。每隔 32 个采样对齐的脉冲响应正交，投影值除以校准能量后得到对应的子带幅值。
+- 每个预测地址依次输入四种单脉冲历史，用首个预测样本分别测得四个 Q13 系数。每个高频地址用四个子组覆盖全部 32 个 Q4 样本。首个预测系数须与 D.10.1 的数值例 9928 一致。
+- 定点模式和标量浮点模式分别测量。每个系数到最近整数的距离须在 0.2 以内，取整后两次测量的全部 49,152 个值须一致。两种模式共用同一参考实现。
+- 另以 5.1 的负满幅低频脉冲测定 XLL 使用的 64 倍定点参考响应，保留 512 个 Q23 抽头。普通 Core 播放沿用 D.8。
+
+数据文件依次存放小端有符号 16 位预测系数、8 位高频样本和小端有符号 32 位低频响应，共 67,584 字节。测量脚本、提取脚本与 CMake 分别检查[固定摘要](dts-pinned.json)。生成数据留在本地。SDK 中的 `dts-core.vq` 记录来源、格式与摘要，标准数据与自有代码分开说明。
+
+```sh
+python3 -B tools/measure_dts_vq.py /tmp/core-vq.bin --ffmpeg /path/to/ffmpeg
+python3 -B tools/extract_dts_tables.py /path/to/ts_102114v010601p.pdf /tmp/ooa-dts-tables --vq /tmp/core-vq.bin
+```
+
 ## TS 103 190-2 的 ISF 系数
 
 TS 103 190-2 V1.2.1 §5.10.3 和 Annex A.2.1 给出六种堆叠环格式到十种目标布局的有符号矩阵。固定版本、附件和包内 C 源文件的摘要见 [isf-pinned.json](isf-pinned.json)。[ETSI 规范](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.02.01_60/ts_10319002v010201p.pdf)

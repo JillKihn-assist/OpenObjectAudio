@@ -237,16 +237,27 @@ class WrapperTests(unittest.TestCase):
 
     def test_dts_native_core_capability(self):
         supported = self.library.can_decode_dts_native_core()
-        self.assertEqual(self.library.capability_report()["dts_native_core"], supported)
+        report = self.library.capability_report()
+        self.assertEqual(report["dts_native_core"], supported)
+        self.assertEqual(report["dts_native_vq"], self.library.can_decode_dts_native_vq())
+        self.assertEqual(report["dts_native_clone"], self.library.can_clone_dts_native_core())
+        self.assertEqual(report["dts_native_clone"], supported and self.library.abi >= (1, 18))
         for presentation in NATIVE_DTS:
             with self.subTest(presentation=presentation):
                 if supported:
                     with self.library.dts_reader(presentation=presentation) as reader:
+                        if not report["dts_native_clone"]:
+                            with self.assertRaises(ooa.Error) as rejected:
+                                reader.clone(1)
+                            self.assertEqual(rejected.exception.status_name, "unsupported")
                         self.assertIs(reader.finish(), ooa.END)
                 else:
                     with self.assertRaises(ooa.CapabilityError) as missing:
                         self.library.dts_reader(presentation=presentation)
                     self.assertEqual(missing.exception.feature, presentation)
+        with patch.object(self.library, "abi", (1, 17)):
+            self.assertFalse(self.library.can_decode_dts_native_vq())
+            self.assertFalse(self.library.can_clone_dts_native_core())
         with patch.object(self.library, "abi", (1, 16)):
             self.assertFalse(self.library.can_decode_dts_native_core())
             with self.assertRaises(ooa.CapabilityError):
@@ -277,7 +288,8 @@ class WrapperTests(unittest.TestCase):
         for minor, size, dts, renderer in ((9, end, False, False),
                                            (10, ooa.Table.renderer_clone.offset - 1, False, False),
                                            (10, preroll.offset - 1, True, False),
-                                           (11, end, True, True), (12, end - 1, True, True)):
+                                           (11, end, True, True), (12, end - 1, True, True),
+                                           (18, ooa.Table.dts_clone.offset, False, False)):
             def prefix(major, minimum, capacity, out):
                 result = entry(major, minimum, min(capacity, size), out)
                 ctypes.cast(out, ctypes.POINTER(ooa.Table)).contents.abi_minor = minor
@@ -288,8 +300,10 @@ class WrapperTests(unittest.TestCase):
                 short = ooa.Library(library_path)
                 self.assertEqual(short.can_clone("scene_render"), renderer and features["scene_render"])
                 self.assertEqual(short.can_clone("dts_uhd_objects"), dts and features["dts_uhd_objects"])
-                with self.assertRaises(ooa.CapabilityError):
-                    short.dts_reader(presentation="hd_mode1_v1")
+                self.assertFalse(short.can_clone_dts_native_core())
+                if minor < 13:
+                    with self.assertRaises(ooa.CapabilityError):
+                        short.dts_reader(presentation="hd_mode1_v1")
                 if features["dts_decode"]:
                     with short.dts_reader() as reader:
                         with self.assertRaises(ooa.Error) as failure:
@@ -509,8 +523,11 @@ class DtsReaderTests(unittest.TestCase):
         cls.library = ooa.Library(library_path)
         cls.features = cls.library.capabilities()
         cls.native_core = cls.library.can_decode_dts_native_core()
+        cls.native_vq = cls.library.can_decode_dts_native_vq()
         with tempfile.TemporaryDirectory() as directory:
             subprocess.run([dts_fixture, directory], check=True)
+            if cls.native_vq:
+                cls.adpcm = (Path(directory) / "adpcm.dts").read_bytes()
             if cls.features["dts_decode"] and cls.library.abi >= (1, 12):
                 cls.core = (Path(directory) / "core-varying.dts").read_bytes()
             if cls.native_core or cls.features["dts_fixed_heights"]:
@@ -841,23 +858,24 @@ class DtsReaderTests(unittest.TestCase):
                 next(old.decode([self.hd_lcr]))
             self.assertEqual(failure.exception.status_name, "unsupported")
 
-    def check_d4_preroll(self, presentation):
-        def collect(reader, chunks):
-            frames = []
-            for frame in reader.decode(chunks):
-                with frame:
-                    frames.append((frame.info().source_byte_offset, frame.dts_info(), frame.copy()))
-            return frames
+    @staticmethod
+    def collect_dts(frames):
+        result = []
+        for frame in frames:
+            with frame:
+                result.append((frame.info().source_byte_offset, frame.dts_info(), frame.copy()))
+        return result
 
+    def check_d4_preroll(self, presentation):
         with self.library.dts_reader(presentation=presentation) as reader:
-            reference = collect(reader, [self.hd_history])
+            reference = self.collect_dts(reader.decode([self.hd_history]))
         self.assertEqual(len(reference), 8)
         units = [self.hd_history[offset:offset + m.access_unit_bytes] for offset, m, _ in reference]
         with self.library.dts_reader(presentation=presentation, input_mode="access_unit",
                                      start_sample=1024, source_byte_offset=reference[2][0]) as reader:
             for unit in units[:2]:
                 reader.preroll(unit)
-            self.assertEqual(collect(reader, units[2:]), reference[2:])
+            self.assertEqual(self.collect_dts(reader.decode(units[2:])), reference[2:])
         return reference
 
     def test_hd_history_flags_and_preroll(self):
@@ -912,6 +930,60 @@ class DtsReaderTests(unittest.TestCase):
         _, meta, target = reference[2]
         self.assertEqual((meta.hd_core_residual, meta.hd_position_ids), (True, (1, 4)))
         self.assertEqual((target.start_sample, len(target.planes)), (1024, 17))
+
+    def test_native_adpcm_preroll(self):
+        if not self.native_vq:
+            self.skipTest("requires native ADPCM")
+        size = len(self.adpcm) // 3
+        units = [self.adpcm[i:i + size] for i in range(0, len(self.adpcm), size)]
+        with self.library.dts_reader(presentation="native_core_v1", input_mode="access_unit") as reader:
+            first, second, third = self.collect_dts(reader.decode(units))
+            for _, meta, scene in (first, second, third):
+                self.assertEqual((meta.profile, scene.sample_count, len(scene.planes)), ("core", 512, 2))
+                self.assertTrue(all(any(plane) for plane in scene.planes))
+            reader.reset(epoch=9, start_sample=1024, source_byte_offset=2 * size)
+            reader.preroll(units[0])
+            with reader.clone(0) as branch:
+                branch.preroll(units[1])
+                self.assertEqual(self.collect_dts(branch.decode(units[2:])), [third])
+            reader.reset()
+            with next(reader.decode(units[1:])) as cold:
+                self.assertNotEqual(cold.copy().planes, second[2].planes)
+
+    def test_native_clone_after_preroll_and_partial_au(self):
+        if not self.library.can_clone_dts_native_core():
+            self.skipTest("requires native DTS snapshots")
+        for presentation, raw in (("native_core_v1", self.adpcm if self.native_vq else self.hd_history),
+                                  ("native_xll_core_v1", self.hd_history),
+                                  ("native_fixed_heights_v1", self.residual * 3),
+                                  ("native_hd_objects_v1", self.hd_history)):
+            with self.subTest(presentation=presentation), self.library.dts_reader(
+                    presentation=presentation, epoch=42) as reader:
+                reference = self.collect_dts(reader.decode([raw]))
+                split = reference[1][0]
+                half = reference[1][1].access_unit_bytes // 2
+                reader.reset(epoch=3, start_sample=512, source_byte_offset=split)
+                reader.preroll(raw[:split])
+                self.assertEqual(reader.push(raw[split:split + half]), (half, None))
+                with reader.clone(42) as branch:
+                    reader.close()
+                    self.assertEqual(self.collect_dts(branch.decode([raw[split + half:]])), reference[1:])
+
+    def test_native_hd_clone_keeps_pending_object_frames(self):
+        if not self.library.can_clone_dts_native_core():
+            self.skipTest("requires native DTS snapshots")
+        with self.library.dts_reader(presentation="native_hd_objects_v1") as reader:
+            frames = reader.decode([self.hd_history])
+            with next(frames), next(frames):
+                branch = reader.clone(37)
+            with branch:
+                reader.reset(epoch=37)
+                expected = self.collect_dts(reader.decode([self.hd_history]))[2:]
+                tail = branch.decode([])
+                with next(tail) as target:
+                    self.assertEqual((target.info().access_unit, target.dts_info().hd_position_ids), (2, (1, 4)))
+                    self.assertEqual(target.copy(), expected[0][2])
+                self.assertEqual(self.collect_dts(tail), expected[1:])
 
     def test_hd_mode1_preroll_and_presentation(self):
         if not self.library.can_decode_dts_mode1():

@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import struct
 import subprocess
 
 import dts_huffman
@@ -67,7 +68,27 @@ def tables(text):
         yield name, "double", [row[column] for row in fir]
 
 
-def extract(pdf, output):
+def vq_header(path):
+    data = checked(path.read_bytes(), PIN["vq"]["sha256"], path)
+    lines = ["// DTS Core ADPCM (Q13) and high-frequency subband (Q4) responses.",
+             "// XLL reference LFE impulse response (Q23).",
+             "#pragma once", "#include <cstdint>", "", "namespace ooa::dts::tables {"]
+    for name, count, width, fmt in (("adpcm", 4096, 4, "h"), ("highFreq", 1024, 32, "b")):
+        bits = struct.calcsize(fmt) * 8
+        size = count * width * (bits // 8)
+        lines.append(f"inline constexpr std::int{bits}_t {name}[{count}][{width}]{{")
+        for row in struct.iter_unpack(f"<{width}{fmt}", data[:size]):
+            lines.append("    {" + ", ".join(map(str, row)) + "},")
+        lines.append("};")
+        data = data[size:]
+    lines.append("inline constexpr std::int32_t lfeFixed[512]{")
+    for row in struct.iter_unpack("<8i", data):
+        lines.append("    " + ", ".join(map(str, row)) + ",")
+    lines += ["};", "} // namespace ooa::dts::tables", ""]
+    return checked("\n".join(lines).encode("ascii"), PIN["vq"]["header_sha256"], "DTS VQ header")
+
+
+def extract(pdf, output, vq=None):
     data = checked(pdf.read_bytes(), PDF_SHA256, pdf)
     text = subprocess.check_output(["pdftotext", "-layout", "-enc", "UTF-8", "-", "-"],
                                    input=data).decode("utf-8")
@@ -95,6 +116,11 @@ def extract(pdf, output):
         "output_sha256": {"ooa_dts_tables.hpp": hashlib.sha256(result).hexdigest()},
     }
     output.mkdir(parents=True, exist_ok=True)
+    if vq is not None:
+        vectors = vq_header(vq)
+        provenance["vq"] = PIN["vq"]
+        provenance["output_sha256"]["ooa_dts_vq.hpp"] = hashlib.sha256(vectors).hexdigest()
+        (output / "ooa_dts_vq.hpp").write_bytes(vectors)
     (output / "ooa_dts_tables.hpp").write_bytes(result)
     (output / "provenance.json").write_bytes((json.dumps(provenance, indent=2) + "\n").encode("ascii"))
 
@@ -103,8 +129,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pdf", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--vq", type=Path, help="local response file from tools/measure_dts_vq.py")
     args = parser.parse_args()
     try:
-        extract(args.pdf, args.output)
+        extract(args.pdf, args.output, args.vq)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")

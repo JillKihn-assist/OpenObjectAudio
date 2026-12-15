@@ -16,7 +16,7 @@ using dts_fixture::Bytes;
 dts::CoreBands decode(const Bytes& bytes) {
     const auto probe = probe_dts_frame(bytes, true);
     CHECK(probe.status == DtsProbeStatus::frame_ready);
-    return dts::decode_core_bands(probe.frame);
+    return dts::CoreSubbands{}.decode(probe.frame);
 }
 
 void reject(const Bytes& bytes, std::string_view error) {
@@ -149,13 +149,88 @@ void intensity() {
     reject(joint(104, 2), "invalid_dts_core_joint_source");
 }
 
+// The first frame sends a 16-sample vector on the left and shares its
+// high band with the right. The next sends only two predictor indices.
+Bytes history_frame(bool predicted) {
+    Bits b;
+    b.put(32, 0x7ffe8001); b.put(7, 0x7e); b.put(7, 15); b.put(14, 95);
+    b.put(6, 2); b.put(4, 13); b.put(5, 29);
+    b.put(13, predicted); b.put(1, 0); b.put(4, 7); b.put(11, 0);
+    b.put(4, 0); b.put(3, 1);
+    b.put(5, 1); b.put(5, predicted); // SUBS
+    b.put(5, predicted ? 2 : 1); b.put(5, predicted ? 2 : 1);
+    b.put(6, predicted ? 0 : 1); b.put(4, 0); // JOINX, THUFF
+    for (unsigned i = 0; i < 4; ++i) b.put(3, 6);
+    for (unsigned i = 0; i < 2; ++i) b.put(24, 0xffffff);
+    b.put(2, 1); b.put(3, 0);
+    if (predicted) {
+        b.put(6, 0b001001); b.put(24, 0); // PMODE, two PVQ=0
+        b.put(30, 0); // No residual bits
+    } else {
+        b.put(5, 0); b.put(20, 0); // No prediction or scalar samples
+        b.put(7, 98); // SCALE7 = 309030
+        b.put(3, 6); b.put(7, 1); // Joint gain +0.5 dB
+        b.put(10, 1); // HFREQ
+    }
+    b.put(16, 0xffff);
+    b.data.resize(96);
+    return b.data;
+}
+
+Bytes peak_prediction() {
+    Bits b;
+    b.put(32, 0x7ffe8001); b.put(7, 0x7e); b.put(7, 15); b.put(14, 95);
+    b.put(6, 0); b.put(4, 13); b.put(5, 29);
+    b.put(14, 0); b.put(4, 7); b.put(11, 0);
+    b.put(4, 1); b.put(3, 0);
+    b.put(5, 0); b.put(5, 1); b.put(5, 0);
+    b.put(3, 6); b.put(3, 6); b.put(24, 0xffffff);
+    for (unsigned i = 0; i < 2; ++i) {
+        b.put(5, 0); b.put(2, 1); b.put(12, 0); // PVQ=0 in band 1
+        b.put(10, 2); b.put(7, 116); // V5, SCALE7 = 3019952
+        b.put(10, 438); b.put(10, 576); // +1, 0, 0, +1, -1, -2, +1, +2
+        b.put(16, 0xffff);
+    }
+    b.data.resize(96);
+    return b.data;
+}
+
 void vector_codebooks() {
-    auto vq = dts_fixture::core();
-    vq[15] &= 0xfb; // First VQSUB moves from band 2 to band 1.
-    reject(vq, "unsupported_dts_core_high_frequency_vq");
-    auto adpcm = dts_fixture::core();
-    adpcm[25] |= 2; // PMODE at the start of the first subframe.
-    reject(adpcm, "unsupported_dts_core_adpcm");
+#ifdef OOA_HAVE_DTS_VQ
+    dts::CoreSubbands decoder;
+    const auto read = [&](const Bytes& bytes) {
+        const auto frame = probe_dts_frame(bytes, true);
+        CHECK(frame.status == DtsProbeStatus::frame_ready);
+        return decoder.decode(frame.frame);
+    };
+    const auto vector = read(history_frame(false));
+    CHECK(vector.channels[0][0][2] == -77257 && vector.channels[0][15][2] == -424916);
+    CHECK(vector.channels[1][15][2] == -450099);
+    auto predicted = history_frame(true);
+    const auto warm = read(predicted);
+    CHECK(warm.channels[0][0][2] == -530240 && warm.channels[1][0][2] == -561665);
+    CHECK(warm.channels[0][15][2] == -162114 && warm.channels[1][15][2] == -171722);
+    dts::CoreDecoder stream;
+    CHECK(stream.decode(history_frame(false)));
+    stream.reset();
+    const auto reset = stream.decode(predicted);
+    CHECK(reset && std::ranges::all_of(reset.pcm, [](float x) { return x == 0; }));
+    predicted[10] &= 0xfe; // Clear HFLAG
+    predicted[11] |= 6; // CHIST is independent copy metadata.
+    const auto cold = read(predicted);
+    for (const auto& channel : cold.channels)
+        for (const auto& block : channel) CHECK(block == dts::CoreBlock{});
+
+    const auto peak = decode(peak_prediction());
+    const auto& channel = peak.channels[0];
+    CHECK(channel[8][1] == 6060496); // History spans both subframes with HFLAG clear.
+    CHECK(channel[9][1] == 8388607);
+    CHECK(channel[14][1] == -8388608 + 3019952); // Prediction clips before addition.
+    CHECK(channel[15][1] == 542287);
+#else
+    reject(history_frame(false), "unsupported_dts_core_high_frequency_vq");
+    reject(peak_prediction(), "unsupported_dts_core_adpcm");
+#endif
 }
 } // namespace
 

@@ -295,13 +295,25 @@ class DtsCliTests(unittest.TestCase):
                        position_ids=(1, 4))
         self.hd_frames(self.work / "d0-51.dts", option, "dts_native_hd_objects_v1", BED_51, 1, "explicit")
         self.invoke("inspect", mixed, option, "--dts-hd-objects", code=2)
-        path = self.work / "d4-history.dts"
+        sources = ["d4-history.dts"]
+        if self.caps["dts_native_vq"]:
+            sources.append("d4-predicted.dts")
+        for name in sources:
+            with self.subTest(source=name):
+                self.check_native_ranges(self.work / name, option)
+
+    def check_native_ranges(self, path, option):
         report = rows(self.invoke("inspect", path, option).stdout)
         self.assertEqual([r["au"] for r in report if r.get("hd_core_residual")], [2])
         self.assertEqual(report[-1]["frames"], 8)
-        segments = [(1536, 777), (4095, 1), (510, 633), (1536, 777)]
+        sizes = [r["access_unit_bytes"] for r in report if r["type"] == "frame"]
+        # Start on the Core residual, then on a point that inherits its position.
+        # Include the delayed last sample, a crossing and a repeated request.
+        segments = [(1024, 129), (1536, 777), (4095, 1), (510, 633), (1536, 777)]
         schedule = self.work / "ranges.txt"
         schedule.write_text("".join(f"{s} {n}\n" for s, n in segments), encoding="ascii")
+        options = ("--ranges", schedule, "--interval", "512")
+        clone = self.caps["dts_native_clone"]
         for layout, enabled in (("7.1.4", self.caps["dts_native_hd_seek"] and
                                  (self.features["oamd_render"] or self.features["truehd_render"])),
                                 ("binaural", self.caps["dts_native_hd_binaural_seek"])):
@@ -311,11 +323,25 @@ class DtsCliTests(unittest.TestCase):
                 _, _, pcm = self.render(path, layout, option)
                 if self.caps["dts_hd_expanded_sources"]:
                     self.assertEqual(self.render(path, layout, "--dts-hd-objects")[2], pcm)
-                records, _, partial = self.render(path, layout, option, "--ranges", schedule, "--interval", "512")
-                self.assertEqual([r["decoder_preroll_frames"] for r in records if r["type"] == "range"],
-                                 [1536, 512, 0, 1536])
+                records, segment, partial = self.render(path, layout, option, *options)
+                requests = [r for r in records if r["type"] == "range"]
+                self.assertEqual(len(requests), len(segments))
+                delay = segment["delay_samples"]
+                self.assertEqual(delay > 0, layout == "binaural")
+                for row, (start, count), history in zip(requests, segments, (2, 3, 1, 0, 3)):
+                    packet, skip = divmod(start, 512)
+                    end = (start + count + delay + 511) // 512
+                    replay = 0 if clone else history
+                    self.assertEqual((row["checkpoint_frame"], row["preroll_frames"],
+                                      row["decoder_preroll_frames"], row["bytes_read"]),
+                                     (packet * 512, skip, replay * 512, sum(sizes[packet-replay:end])))
                 for plane, full in zip(partial, pcm):
                     self.assertEqual(plane, [v for s, n in segments for v in full[s:s+n]])
+                if clone and self.caps["dts_hd_expanded_sources"]:
+                    reference, _, dca = self.render(path, layout, "--dts-hd-objects", *options)
+                    self.assertEqual(partial, dca)
+                    self.assertLess(sum(r["bytes_read"] for r in requests),
+                                    sum(r["bytes_read"] for r in reference if r["type"] == "range"))
 
     def test_mode1_speakers_and_binaural(self):
         if not self.caps["dts_hd_mode1_v1"]:

@@ -30,6 +30,19 @@ cmake --install build-sdk/core-release --component stream-tools --prefix "$PWD/b
 
 构建脚本按[固定摘要](../third_party/etsi/dts-pinned.json)选取材料，缓存生成表，并将来源写入安装目录下的 `share/OpenObjectAudio/licenses/manifest.json` 的 `dts-core` 项。直接配置 CMake 时指定 [`OOA_DTS_CORE_TABLES_DIR`](formats/dts.md#原生-core-与-xll-残差)。宿主按 [ABI 1.17](HOST_API.md#dts-的-c-接口) 查询原生 Core 系列，原来的无标志 DTS 解码查询专指 DCA。切换配置后以实际加载的库为准。
 
+#### ADPCM、高频 VQ 和 XLL 低频参考
+
+`--with-dts-vq` 包含 `--with-dts-core`，并使用本地测量文件。先在备有 FFmpeg 命令行的机器上运行一次[测量脚本](../tools/measure_dts_vq.py)，把结果与 PDF 一起放入材料目录。只需传递这两份材料就能离线构建原生 SDK。生成过程与[校验方法](../third_party/etsi/README.md#dts-core-响应测量)可复现。
+
+```sh
+python3 -B tools/measure_dts_vq.py /path/to/standards/core-vq.bin
+python3 -B tools/build_sdk.py build --config core --with-dts-vq \
+  --materials /path/to/standards --cache build-cache \
+  --build build-sdk --install build-install
+```
+
+VQ 构建通过 ABI 1.18 的 `OOA_DTS_NATIVE_VQ` 查询识别。仅使用 PDF 的构建仍可复制原生读取器，遇到依赖码本或 64 倍低频残差的帧时返回 `OOA_UNSUPPORTED`。生成的头文件由 CMake 核对摘要。再次使用同一表目录时以最后一次成功生成的 `provenance.json` 为准。
+
 ### macOS 完整配置
 
 [macOS 完整 SDK 工作流](../.github/workflows/full-macos.yml)使用 `macos-26` arm64 runner、Apple Clang 与 Unix Makefiles 构建 Release。它从固定来源取得归档并核对 SHA-256，运行 CTest 与迁移后的独立 SDK 消费测试，另记录长流资源观测和重跑时的依赖缓存复用。

@@ -121,7 +121,23 @@ void channel_sets() {
     const auto rear = decode({{8, 0, 0x7a7}}, 0x10);
     CHECK(!rear && rear.pcm.empty());
     const auto sub = decode({{6, 0, 0x03f}}, 0x20);
+#ifdef OOA_HAVE_DTS_VQ
+    // A Core +bitexact reference for the first two 64x LFE impulses.
+    // The second AU needs filter history even when the first LFE was independent.
+    CoreDecoder warmed{CoreDecoder::Output::xll};
+    CHECK(warmed.decode(packet(prefix, {{6, 0, 0x03f}}, 0)));
+    const auto next = warmed.decode(packet(prefix, {{6, 0, 0x03f}}, 0x20));
+    CHECK(sub && next && sub.speakers[3] == lfe && next.speakers[3] == lfe);
+    constexpr struct { unsigned i; int first, second; } measurements[]{
+        {0, 0, 1700}, {63, 0, 138586}, {64, 114, 138586}, {127, 993, 1700},
+        {241, 6900, -48267}, {256, 28843, 1700}, {412, -88613, -89195}, {511, -1700, -1700}};
+    for (const auto [i, first, second] : measurements) {
+        CHECK(sub.pcm[6 * i + 3] * 0x1p23 == sample(5, i) + first);
+        CHECK(next.pcm[6 * i + 3] * 0x1p23 == sample(5, i) + second);
+    }
+#else
     CHECK(!sub && sub.failure == DtsDecodeFailure::unsupported && sub.pcm.empty());
+#endif
     const auto missing = CoreDecoder{CoreDecoder::Output::xll}.decode(packet({}, {{2, 0, 6}}, 1));
     CHECK(!missing && missing.pcm.empty());
 }

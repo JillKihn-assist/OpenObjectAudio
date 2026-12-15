@@ -2,17 +2,18 @@
 """Check the public-domain foo86/dcadec-samples corpus at 8665d5718888f2b9192516f86014cc3642ed653a.
 
 python3 -B tests/dts_corpus.py build/ooa_streams /path/to/dcadec-samples [--ffmpeg ffmpeg]
+python3 -B tests/dts_corpus.py build-core/ooa_streams /path/to/dcadec-samples --native --ffmpeg ffmpeg
 The corpus and optional reference executable must already be available locally.
 """
 
 import argparse
-import json
 import math
 import struct
 import subprocess
-import tempfile
 import wave
 from pathlib import Path
+
+from streams_oracle import worker
 
 
 # Native libavcodec channel order, using the corpus's mono WAV suffixes.
@@ -74,13 +75,51 @@ def compare_wave(path, pcm, channel, rate, delay, length, lossless):
     return math.sqrt(total / length)
 
 
-def check(tool, path, ffmpeg):
+def check_native_core(tool, path, stream, ffmpeg):
+    raw, meta = worker(tool, 'dts-core', stream, 'decode')
+    if (meta['backend_profile'] != 'native_core' or meta['height_units'] or meta['fallback_units'] or
+            meta['speakers'] != ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs'] or
+            (meta['frames'], meta['sample_rate'], meta['access_units']) != (3072, 48000, 6)):
+        raise AssertionError(f'{path}: unexpected Core presentation {meta}')
+    frames = list(struct.iter_unpack('<6f', raw))
+    if len(frames) != meta['frames'] or not all(any(ch) for ch in zip(*frames)):
+        raise AssertionError(f'{path}: truncated or silent Core output')
+    if ffmpeg:
+        args = [ffmpeg, '-v', 'error', '-nostdin', '-xerror', '-core_only', '1']
+        cmd = ['-f', 'dts', '-i', '-', '-f', 'f32le', '-']
+        fixed = subprocess.check_output([*args, '-flags', '+bitexact', *cmd], input=stream)
+        floating = subprocess.check_output([*args, '-cpuflags', '0', *cmd], input=stream)
+        if len(raw) != len(fixed) or len(raw) != len(floating):
+            raise AssertionError(f'{path}: Core reference length mismatch')
+        peak = 0
+        for i, (actual, ref, alt) in enumerate(zip(frames, struct.iter_unpack('<6f', fixed),
+                                                   struct.iter_unpack('<6f', floating))):
+            if actual[:3] != ref[:3] or actual[4:] != ref[4:]:
+                raise AssertionError(f'{path}: full-band Core difference at {i}')
+            peak = max(peak, abs(actual[3] - alt[3]) * 2**23)
+        if peak > 2:
+            raise AssertionError(f'{path}: LFE differs by {peak:g} Q23 units')
+        print(f'{path.stem} native_core 5 full-band channels exact, LFE peak {peak:g} Q23 units')
+    return frames
+
+
+def check(tool, path, ffmpeg, native=False):
     stream, profile, rate, units, block, delay, length = unpack(path)
-    with tempfile.TemporaryDirectory() as work:
-        src, dst = Path(work) / 'input.dts', Path(work) / 'output.f32le'
-        src.write_bytes(stream)
-        meta = json.loads(subprocess.check_output([tool, 'decode', 'dts', src, dst]))
-        raw = dst.read_bytes()
+    mode = 'dts'
+    if native:
+        has_core = stream.startswith(bytes.fromhex('7ffe8001'))
+        if has_core:
+            core = check_native_core(tool, path, stream, ffmpeg)
+            if profile == 'core':
+                # Standalone LFE filter choice differs from the corpus reference.
+                rms = compare_wave(path.parent / 'reference' / f'{path.stem}_LFE.wav',
+                                   core, 3, rate, delay, length, False)
+                print(f'{path.stem} Core LFE vs independent WAV: RMS {rms:.3f} LSB')
+        if profile != 'hd_ma' or rate != 48000 or (has_core and stream[10] & 16):
+            return int(has_core), 0
+        mode = 'dts-xll-core' if has_core else 'dts-xll'
+        profile = 'native_xll_core' if has_core else 'native_xll_bed'
+    raw, meta = worker(tool, mode, stream, 'decode')
 
     roles = [ALIASES.get(s, s) for s in meta['speakers']]
     channels = len(roles)
@@ -93,7 +132,7 @@ def check(tool, path, ffmpeg):
             (rate, frames, channels, units) or delay + length > frames):
         raise AssertionError(f'{path} incompatible decoded presentation {meta}')
 
-    lossless = profile == 'hd_ma'
+    lossless = native or profile == 'hd_ma'
     if meta['backend_profile'] != profile or (not lossless and meta['fallback_units']):
         raise AssertionError(f'{path} unexpected profile {meta["backend_profile"]}')
     pcm = list(struct.iter_unpack(f'<{channels}f', raw))
@@ -103,7 +142,7 @@ def check(tool, path, ffmpeg):
         scores.append(f'{role}={rms:.3f}')
     match = 'exact' if lossless else 'RMS (LSB) ' + ' '.join(scores)
     comparison = ''
-    if ffmpeg:
+    if ffmpeg and not native:
         reference = subprocess.check_output([
             ffmpeg, '-v', 'error', '-nostdin', '-xerror', '-cpuflags', '0',
             '-f', 'dts', '-i', 'pipe:0', '-f', 'f32le', 'pipe:1'], input=stream)
@@ -115,6 +154,8 @@ def check(tool, path, ffmpeg):
         comparison = ', FFmpeg exact'
     print(f'{path.stem} {meta["backend_profile"]} {rate} Hz {channels} ch '
           f'{length} frames after {delay} delay, fallback {meta["fallback_units"]}, {match}{comparison}')
+    if native:
+        return int(has_core), channels * length
 
 
 if __name__ == '__main__':
@@ -122,9 +163,14 @@ if __name__ == '__main__':
     parser.add_argument('tool', type=Path)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--ffmpeg')
+    parser.add_argument('--native', action='store_true', help='verify the native Core and single-band XLL subset')
     args = parser.parse_args()
     paths = sorted(args.directory.glob('*.dtshd'))
     if len(paths) != 19:
         parser.error(f'expected the 19 dcadec samples, found {len(paths)}')
-    for path in paths:
-        check(args.tool.resolve(), path, args.ffmpeg)
+    results = [check(args.tool.resolve(), path, args.ffmpeg, args.native) for path in paths]
+    if args.native:
+        core_files, lossless_samples = map(sum, zip(*results))
+        if (core_files, lossless_samples) != (18, 57344):
+            raise AssertionError(f'unexpected native coverage: {core_files} Core, {lossless_samples} XLL samples')
+        print(f'{core_files} Core streams, {lossless_samples} independent lossless WAV samples exact')

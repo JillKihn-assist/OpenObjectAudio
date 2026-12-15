@@ -6,6 +6,7 @@
 #include "fixtures/dts_uhd_point_activity.hpp"
 #include "fixtures/dts_uhd_split.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 
@@ -16,6 +17,43 @@ static Bytes presentation(Heights mode) {
     const auto extension = exss(8, 24, true, true, 512, true, mode);
     bytes.insert(bytes.end(), extension.begin(), extension.end());
     return bytes;
+}
+
+// Two bands per channel. The low band has a four-tap predictor, the
+// high band uses a new eight-sample prefix of a VQ row in each subframe.
+static Bytes predicted_core(unsigned frame, bool surround) {
+    const auto channels = surround ? 5u : 2u;
+    Bits b;
+    b.put(32, 0x7ffe8001); b.put(7, 0x7e); b.put(7, 15); b.put(14, 191);
+    b.put(6, surround ? 9 : 2); b.put(4, 13); b.put(5, 29);
+    b.put(10, 0); b.put(2, surround ? 2 : 0);
+    b.put(1, frame != 0); // HFLAG retains the preceding four samples.
+    b.put(1, 1); b.put(4, 7); b.put(11, 0);
+    b.put(4, 1); b.put(3, channels - 1);
+    for (unsigned ch = 0; ch < channels; ++ch) b.put(15, 0);
+    for (unsigned ch = 0; ch < channels; ++ch) b.put(3, 5);
+    for (unsigned ch = 0; ch < channels; ++ch) b.put(3, 6);
+    for (unsigned ch = 0; ch < channels; ++ch) b.put(24, 0xffffff);
+    for (unsigned sf = 0; sf < 2; ++sf) {
+        b.put(5, 0);
+        for (unsigned ch = 0; ch < channels; ++ch) b.put(2, 2);
+        for (unsigned ch = 0; ch < channels; ++ch) b.put(12, ch ? 4096 - ch : 0);
+        for (unsigned ch = 0; ch < channels; ++ch) b.put(5, 2);
+        for (unsigned ch = 0; ch < channels; ++ch) {
+            b.put(6, 40); b.put(6, 41);
+        }
+        for (unsigned ch = 0; ch < channels; ++ch) b.put(10, ch ? 1024 - ch - frame : 1 + sf);
+        if (surround) {
+            b.put(32, 0x002800d8);
+            b.put(8, 90);
+        }
+        for (unsigned ch = 0; ch < channels; ++ch) {
+            b.put(10, 312); b.put(10, ch ? 187 : 437); // Final digit -1 or +1.
+        }
+        b.put(16, 0xffff);
+    }
+    b.data.resize(192);
+    return b.data;
 }
 
 static Bytes scale_sweep() {
@@ -79,12 +117,17 @@ int main(int argc, char** argv) {
     write("coefficients.dtsuhd", sweep, 1);
     write("d0-lcr.dts", mode1::stream(3, mode1::Mapping::components), 1);
     write("d4-mixed.dts", mode1::stream(5, mode1::Mapping::mixed), 1);
-    Bytes history;
+    Bytes history, predicted;
     for (unsigned i = 0; i < 8; ++i) {
         const auto ext = mode1::tail(5, i % 2, 58, mode1::Mapping::mixed);
-        mode1::append(history, mode1::packet(ext, i == 2, sample, false, i != 1));
+        auto au = mode1::packet(ext, i == 2, sample, false, i != 1);
+        mode1::append(history, au);
+        const auto reference = predicted_core(i, true);
+        std::copy(reference.begin(), reference.end(), au.begin());
+        mode1::append(predicted, au);
     }
     write("d4-history.dts", history, 1);
+    write("d4-predicted.dts", predicted, 1);
     // AU 2 fits the signed 24-bit domain with the incoming position ramp.
     // Decoded in isolation the inverse fold exceeds negative full scale.
     Bytes ramp;
@@ -109,5 +152,8 @@ int main(int argc, char** argv) {
         varying.insert(varying.end(), unit.begin(), unit.end());
     }
     write("core-varying.dts", varying, 1);
+    Bytes stereo;
+    for (unsigned i = 0; i < 3; ++i) mode1::append(stereo, predicted_core(i, false));
+    write("adpcm.dts", stereo, 1);
     write("residual.dts", presentation(Heights::residual_bed), 1);
 }

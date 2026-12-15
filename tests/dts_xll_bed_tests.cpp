@@ -36,14 +36,14 @@ void verify(const DtsPcmResult& frame, std::initializer_list<Plane> planes, unsi
             const unsigned t = reverse ? 511 - i : i;
             const auto magnitude = static_cast<int>((coded + 1) * 1301 + t);
             const int expected = t % 2 ? -magnitude : magnitude;
-            CHECK(frame.pcm[i * frame.channels + dest] * (1u << (bits - 1)) == expected);
+            CHECK(static_cast<double>(frame.pcm[i * frame.channels + dest]) * (1u << (bits - 1)) == expected);
         }
         ++dest;
     }
 }
 
 void single_sets() {
-    for (unsigned bits : {16, 24}) {
+    for (unsigned bits : {16u, 24u}) {
         const auto check = [&](std::initializer_list<Plane> planes) {
             const auto au = exss(static_cast<unsigned>(planes.size()), bits);
             const auto decoded = dts::XllBedDecoder{}.decode(au);
@@ -63,7 +63,7 @@ void single_sets() {
 }
 
 void direct_sets() {
-    for (unsigned bits : {16, 24}) {
+    for (unsigned bits : {16u, 24u}) {
         Bytes body;
         append_sets(body, {{6, 0, 0x627}, {2, 6, 0x180}}, bits);
         const auto payload = xll_frame(body, 2);
@@ -95,8 +95,8 @@ void mixed_precision() {
     // The side and rear signals occupy the same storage width but have
     // different zero-dB references, even at the first sample of segment 2.
     for (unsigned i = 0; i < bed.frames; ++i) {
-        CHECK(bed.pcm[8 * i + 4] == sample(4, i) * 0x1p-19f);
-        CHECK(bed.pcm[8 * i + 6] == sample(6, i) * 0x1p-15f);
+        CHECK(bed.pcm[8 * i + 4] == sample(4, i) * 0x1p-19);
+        CHECK(bed.pcm[8 * i + 6] == sample(6, i) * 0x1p-15);
     }
 }
 
@@ -125,6 +125,62 @@ void d4_bed() {
     CHECK(reader.decode(first).pcm == a.pcm);
 }
 
+void hierarchical_mix() {
+    const auto decode = [](std::initializer_list<Set> sets, unsigned channels) {
+        Bytes body;
+        append_sets(body, sets, 24);
+        const auto packet = wrap_xll(xll_frame(body, static_cast<unsigned>(sets.size())), channels, 24);
+        return dts::XllBedDecoder{}.decode(packet);
+    };
+    // A transmitted primary Lo/Ro matrix does not alter the full mix.
+    unsigned stereo[]{256, 497, 256, 473, 256, 256, 256, 256, 497, 256, 473, 256};
+    verify(decode({{6, 0, 0x03f, false, 0, stereo}}, 6),
+           {{front_left, 1}, {front_right, 2}, {centre, 0}, {lfe, 5},
+            {surround_left, 3}, {surround_right, 4}}, 24);
+    stereo[0] = 511;
+    CHECK(!decode({{6, 0, 0x03f, false, 0, stereo}}, 6));
+
+    // Original order: L R | C LFE Lss Rss | Lsr Rsr. The first matrix
+    // is evaluated before the second one removes the folded rear feeds.
+    const auto layers = [&](unsigned scale, unsigned coefficient) {
+        const unsigned inner[]{scale, 256, 256, coefficient, 256, scale, 256, 256, 256, coefficient};
+        const unsigned outer[]{473, 256, 256, 473, 256, 256, 473, 256, 256,
+                               473, 256, 256, 473, 217, 256, 473, 256, 217};
+        return decode({{2, 0, 0x006}, {4, 2, 0x621, false, 0, inner}, {2, 6, 0x180, false, 0, outer}}, 8);
+    };
+    const auto scene = layers(101, 217);
+    CHECK(scene && scene.channels == 8);
+    const auto contribution = [](int signal, int gain) {
+        return static_cast<int>((std::int64_t{signal} * gain + 16384) >> 15);
+    };
+    for (unsigned i = 0; i < 512; ++i) {
+        for (unsigned side = 0; side < 2; ++side) {
+            const auto input = sample(4 + side, i);
+            CHECK(scene.pcm[8*i + side] * 0x1p23 == sample(side, i) - contribution(input, -231696));
+            CHECK(scene.pcm[8*i + 4 + side] * 0x1p23 == input - contribution(sample(6 + side, i), -32767));
+        }
+    }
+    CHECK(!layers(40, 217)); // Below the -40 dB scale floor.
+    CHECK(!layers(101, 242)); // Reserved coefficient.
+
+    // At the exact half-step the magnitude rounds up before the sign is applied.
+    const unsigned half[]{95, 241, 0, 0, 0, 497, 0, 0, 0, 0};
+    const auto pair = decode({{2, 0, 6}, {4, 2, 0x039, false, 0, half}}, 6);
+    CHECK(pair);
+    for (unsigned i = 0; i < 512; ++i)
+        CHECK(pair.pcm[6*i] * 0x1p23 == sample(0, i) - contribution(sample(2, i), -389449));
+    const auto direct = decode({{2, 0, 6}, {4, 2, 0x039, false, 0, half, false}}, 6);
+    verify(direct, {{front_left, 0}, {front_right, 1}, {centre, 2}, {lfe, 5},
+                    {surround_left, 3}, {surround_right, 4}}, 24);
+    const auto reduced = decode({{2, 0, 6, false, 20}, {4, 2, 0x039, false, 20, half}}, 6);
+    CHECK(reduced);
+    for (unsigned i = 0; i < pair.pcm.size(); ++i) CHECK(reduced.pcm[i] == pair.pcm[i] * 16);
+    const auto mismatched = decode({{2, 0, 6, false, 20}, {4, 2, 0x039, false, 16, half}}, 6);
+    CHECK(!mismatched && mismatched.failure == DtsDecodeFailure::unsupported);
+    const unsigned invalid[]{511, 0, 0, 0, 0, 497, 0, 0, 0, 0};
+    CHECK(!decode({{2, 0, 6}, {4, 2, 0x039, false, 0, invalid, false}}, 6));
+}
+
 void core_residuals() {
     for (bool small : {true, false}) {
         const auto tail = small ? mode1::tail(1, 0, 58, mode1::Mapping::five_one)
@@ -143,5 +199,6 @@ int main() {
     direct_sets();
     mixed_precision();
     d4_bed();
+    hierarchical_mix();
     core_residuals();
 }

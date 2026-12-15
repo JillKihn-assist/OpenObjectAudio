@@ -3,10 +3,12 @@
 
 #include <ooa/bit_reader.hpp>
 #include <ooa/dts_hd.hpp>
+#include <optional>
 
 namespace ooa::dts::xll {
 
 using Bytes = std::span<const std::uint8_t>;
+inline constexpr unsigned max_sets = 3;
 
 struct Fields {
     BitReader bits;
@@ -26,6 +28,15 @@ struct Fields {
 // Tables 7-9 and 8-5.
 inline constexpr unsigned rates[]{8000, 16000, 32000, 64000, 128000, 22050, 44100, 88200,
                                   176400, 352800, 12000, 24000, 48000, 96000, 192000, 384000};
+
+// The direct mapping is inspected before ExSS inheritance is available.
+// A decoder can revisit the embedded matrix while the AU is alive.
+struct Mapping {
+    bool primary{}, hierarchical{};
+    unsigned speakers{};
+    std::optional<Fields> embedded;
+};
+std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, unsigned preceding, unsigned width);
 
 // TS 102 114 Table 8-1. The carriers bound the reader to the
 // CRC-protected fields between SYNCXLL and the checksum.
@@ -58,6 +69,7 @@ struct ChannelSet {
     unsigned speaker_mask{}; // Direct speaker feeds in the main XLL stream.
     unsigned residual_mask{}; // Original set order. Each set bit needs the corresponding Core signal.
     bool primary{};
+    std::optional<Fields> downmix; // Borrowed supplementary matrix in original channel order.
     unsigned lsb_bytes{}; // Per segment, excluding any CRC.
     std::array<Split, 16> split{}; // Original channel order after pairwise reconstruction.
     std::array<unsigned, 16> order{};
@@ -66,11 +78,12 @@ struct ChannelSet {
     std::array<std::span<std::int32_t>, 16> pcm{}; // Signed source precision, one frame per original channel.
 };
 
-// Independent single-band sets without a speaker mapping matrix.
+// Main beds use direct speaker masks. Other carriers have their own bindings.
 enum class Carrier { height, uhd, hd_objects, bed };
-ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier);
+ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier,
+                    unsigned preceding = 0);
 
-// One set per HD extension layer, up to two per bed or UHD audio chunk.
+// One set per HD extension layer, up to three per bed and two per UHD audio chunk.
 // The return value is any remaining payload after the final coded segment.
 Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<const ChannelSet> sets,
                       Carrier carrier);

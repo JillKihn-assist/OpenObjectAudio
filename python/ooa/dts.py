@@ -105,6 +105,7 @@ class DtsReader:
     available (ABI 1.15). Both support preroll and deliver all points.
     The native presentations (ABI 1.17) decode Core, the XLL bed, fixed
     7.1.4 or HD objects independently of the FFmpeg DCA backend.
+    ABI 1.18 reports native ADPCM/high-frequency VQ and clone support separately.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
@@ -180,7 +181,8 @@ class DtsReader:
         return _decoder_diagnostic(self.library, "dts_diagnostic", self._live())
 
     def clone(self, epoch: int) -> DtsReader:
-        """Copy a live UHD object reader, including the rest of decode()'s current chunk.
+        """Copy a live UHD object reader or a native Core presentation (ABI 1.18).
+        The copy includes preroll history, partial AUs and the rest of decode()'s current chunk.
         Each reader needs its own subsequent chunks. A manual push() leaves its suffix
         with the caller. The epoch changes; byte, AU and sample positions are preserved.
         """

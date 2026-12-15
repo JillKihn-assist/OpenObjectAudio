@@ -604,7 +604,7 @@ def run(command: list[str], log, **kwargs) -> None:
         raise BuildError(f"command failed with exit {call.returncode}: {' '.join(map(str, command))}")
 
 
-def recipes(with_dts_core):
+def recipes(with_dts_core, with_dts_vq=False):
     pins, parts = material_pins(), components()
     if with_dts_core:
         source = "third_party/etsi/dts-pinned.json"
@@ -612,16 +612,23 @@ def recipes(with_dts_core):
         pins["etsi-dts"] = material_row("etsi-dts", {
             "project": dts["standard"], "archive_url": dts["source_url"],
             "archive_sha256": dts["pdf_sha256"], "license": dts["notice"]})
-        parts.append(Component("etsi-dts-tables", ["etsi-dts"],
+        inputs = ["etsi-dts"]
+        step = ["{python}", "-B", "tools/extract_dts_tables.py", "{etsi-dts}", "{prefix}"]
+        if with_dts_vq:
+            pins["dts-vq"] = {"name": "dts-vq", "project": dts["vq"]["reference"],
+                              "sha256": dts["vq"]["sha256"], "generator": dts["vq"]["method"]}
+            inputs.append("dts-vq")
+            step.extend(["--vq", "{dts-vq}"])
+        parts.append(Component("etsi-dts-tables", inputs,
                                [source, "tools/extract_dts_tables.py", "tools/extract_etsi_tables.py",
                                 "tools/dts_huffman.py"],
-                               [["{python}", "-B", "tools/extract_dts_tables.py", "{etsi-dts}", "{prefix}"]],
+                               [step],
                                variant_sensitive=False, cmake="OOA_DTS_CORE_TABLES_DIR"))
     return pins, parts
 
 
 def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
-    pins, every = recipes(args.with_dts_core)
+    pins, every = recipes(args.with_dts_core, args.with_dts_vq)
     report: dict = {"tool": "build_sdk", "schema": SCHEMA, "config": args.config, "variant": args.variant,
                     "source": str(ROOT), "revision": source_revision(),
                     "paths": {"cache": str(cache_root), "build": str(build_dir), "install": str(final),
@@ -674,7 +681,8 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         report["status"] = "missing_materials"
         write_report(build_dir, report, log)
         for pin in missing:
-            print(f"missing material {pin['name']}: {pin['url']} sha256 {pin['sha256']}", file=sys.stderr)
+            source = pin.get("url") or f"generate with {pin['generator']}"
+            print(f"missing material {pin['name']}: {source} sha256 {pin['sha256']}", file=sys.stderr)
         return 3
 
     env = variant_environment(args.variant)
@@ -752,6 +760,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}", features,
                 f"-DOOA_DTS_TEST_FIXTURE={dts_fixture or ''}",
                 f"-DOOA_EXPECT_DTS_NATIVE={'ON' if args.with_dts_core else 'OFF'}",
+                f"-DOOA_EXPECT_DTS_VQ={'ON' if args.with_dts_vq else 'OFF'}",
                 f"-DOOA_ADM_FIXTURE_DIR={fixtures if adm_c_writer else ''}")
         # The C hosts shipped with ABI 1.4, with the inputs they were written for.
         consume("tests/abi/1.4/clients", scratch[6], "OpenObjectAudio", features)
@@ -806,7 +815,7 @@ def write_report(build_dir: Path, report: dict, log) -> None:
 
 
 def materials(args) -> int:
-    pins, every = recipes(args.with_dts_core)
+    pins, every = recipes(args.with_dts_core, args.with_dts_vq)
     present = scan_materials([d.resolve() for d in args.check], pins) if args.check else {}
     rows = []
     for pin in pins.values():
@@ -888,6 +897,8 @@ def main(argv: list[str] | None = None) -> int:
     for command in (listing, sdk):
         command.add_argument("--with-dts-core", action="store_true",
                              help="include native DTS Core tables from a local ETSI TS 102 114 V1.6.1 PDF")
+        command.add_argument("--with-dts-vq", action="store_true",
+                             help="include native DTS Core and the local ADPCM/HF/LFE response file from measure_dts_vq.py")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],
                      help="directory of local materials (repeatable); optional only for core without --with-dts-core")
@@ -904,6 +915,8 @@ def main(argv: list[str] | None = None) -> int:
     import sdk_package
     sdk_package.add_commands(commands)
     args = parser.parse_args(argv)
+    if args.command in ("build", "materials") and args.with_dts_vq:
+        args.with_dts_core = True
     if args.command == "materials":
         return materials(args)
     if args.command in ("package", "verify-package"):

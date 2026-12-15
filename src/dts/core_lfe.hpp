@@ -12,6 +12,10 @@ public:
     // Dequantized Q23 samples. LFF 1 produces 128 samples per input, LFF 2 produces 64.
     void synthesize(std::span<const std::int32_t> input, unsigned lfe_mode,
                     std::span<std::int32_t> pcm);
+#ifdef OOA_HAVE_DTS_VQ
+    // The fixed 64x response is the reference for XLL difference signals.
+    void reference(std::span<const std::int32_t> input, std::span<std::int32_t> pcm);
+#endif
 
 private:
     std::array<std::int32_t, 8> history_{};

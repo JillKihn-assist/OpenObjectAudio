@@ -164,8 +164,37 @@ Bytes verify(Bytes part, std::string_view error) {
 }
 } // namespace
 
+// TS 102 114 Tables 8-4 and 8-8. Primary coefficients describe an optional
+// reduced output. Supplementary sets can be mixed into all preceding feeds.
+std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, unsigned preceding, unsigned width) {
+    constexpr unsigned outputs[]{1, 2, 2, 3, 3, 4, 4};
+    std::uint64_t primary, coefficients, embedded{}, type{}, hierarchy, enabled, mask;
+    if (!bits.read(1, primary) || !bits.read(1, coefficients)) return {};
+    if (coefficients && (!bits.read(1, embedded) ||
+        (primary && (!bits.read(3, type) || type >= std::size(outputs))))) return {};
+    if (!bits.read(1, hierarchy)) return {};
+    Mapping result{primary != 0, hierarchy != 0, 0, {}};
+    if (coefficients) {
+        const unsigned count = primary ? channels * outputs[type] : (channels + 1) * preceding;
+        if (!primary && embedded) result.embedded = Fields{bits};
+        // C.9 reserves magnitudes above 241. Each supplementary row
+        // starts with a scale in the narrower range from -40 dB to 0 dB.
+        for (unsigned i = 0; i < count; ++i) {
+            std::uint64_t code;
+            if (!bits.read(9, code)) return {};
+            const auto level = code & 255;
+            if (level > 241 || (!primary && i % (channels + 1) == 0 && level < 41)) return {};
+        }
+    }
+    if (!bits.read(1, enabled) || !enabled || !bits.read(width, mask) ||
+        static_cast<unsigned>(std::popcount(mask)) != channels) return {};
+    result.speakers = static_cast<unsigned>(mask);
+    return result;
+}
+
 // TS 102 114 Table 8-4. The input cursor advances by the protected header.
-ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier) {
+ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier,
+                    unsigned preceding) {
     Fields prefix{BitReader(data)};
     const auto bytes = prefix.read(10) + 1;
     if (bytes < 4 || bytes > data.size()) throw std::string_view("invalid_dts_xll_set_size");
@@ -188,10 +217,12 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
         rates[frequency] != sample_rate || sample_rate > 96000 || fields.read(4))
         throw std::string_view("unsupported_dts_xll_set");
     if (carrier == Carrier::bed) {
-        set.primary = fields.read(1);
-        // One-to-one hierarchical sets with no downmix coefficients.
-        if (fields.read(3) != 0b011) throw std::string_view("unsupported_dts_xll_bed_mapping");
-        set.speaker_mask = fields.read(frame.mask_bits);
+        const auto mapping = read_mapping(fields.bits, set.channels, preceding, frame.mask_bits);
+        if (!mapping || !mapping->hierarchical)
+            throw std::string_view("unsupported_dts_xll_bed_mapping");
+        set.primary = mapping->primary;
+        set.speaker_mask = mapping->speakers;
+        set.downmix = mapping->embedded;
     } else if (fields.read(carrier == Carrier::hd_objects ? 2 : 1)) {
         throw std::string_view("unsupported_dts_xll_set");
     }
@@ -274,7 +305,7 @@ Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<const Chan
         index.finish("invalid_dts_xll_navi_padding");
         return remaining;
     };
-    std::array<Segment, 2> state{};
+    std::array<Segment, max_sets> state{};
     const auto remaining = visit([&](unsigned start, unsigned j, Bytes high, Bytes) {
         if (frame.band_crc) high = verify(high, "dts_xll_msb_crc");
         state[j].decode(high, sets[j], start, frame.samples_per_segment);
@@ -286,11 +317,12 @@ Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<const Chan
             assemble(low, sets[j], start, frame.samples_per_segment);
         });
     }
+    // A folded bed can exceed its nominal precision before both the Core
+    // reference and higher channel sets have been restored.
+    if (carrier == Carrier::bed) return remaining;
     for (const auto& set : sets) {
         const auto limit = 1 << (set.bits - 1);
         for (unsigned ch = 0; ch < set.channels; ++ch) {
-            // A difference can require one more bit than the reconstructed PCM.
-            if (set.residual_mask & (1u << ch)) continue;
             for (const auto sample : set.pcm[ch])
                 if (sample < -limit || sample >= limit) throw std::string_view("dts_xll_pcm_range");
         }

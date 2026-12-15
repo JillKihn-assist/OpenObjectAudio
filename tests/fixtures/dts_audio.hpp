@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -79,6 +80,8 @@ struct Set {
     unsigned channels, first_channel, mask;
     bool residual{};
     unsigned precision{}; // Per-set override for mixed-resolution speaker feeds.
+    std::span<const unsigned> matrix{};
+    bool embedded{true};
 };
 
 struct HeightCoding {
@@ -95,14 +98,23 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
     const auto append = [&](const Bits& b) { frame.insert(frame.end(), b.data.begin(), b.data.end()); };
     for (const auto& s : sets) {
         Bits h;
+        const auto extra = s.matrix.empty() ? 0u : (9 * static_cast<unsigned>(s.matrix.size()) + 4 + 7) / 8;
         const unsigned bytes = (!s.mask ? 10 : s.channels > 2 ? 16 : 12)
-                             + (scalable ? 2 + s.channels : 0);
+                             + (scalable ? 2 + s.channels : 0) + extra;
         h.put(10, bytes - 1); h.put(4, s.channels - 1);
         h.put(s.channels, (1U << s.channels) - 1 - s.residual);
         h.put(5, precision(s) - 1); h.put(5, storage - 1); h.put(4, 12);
         h.put(4, 0);
         if (s.mask) {
-            h.put(4, s.first_channel ? 3 : 0xb);
+            h.put(1, !s.first_channel);
+            h.put(1, !s.matrix.empty());
+            if (!s.matrix.empty()) {
+                h.put(1, s.embedded);
+                if (!s.first_channel) h.put(3, 1); // Lo/Ro
+            }
+            h.put(1, 1); // Hierarchical
+            for (auto coef : s.matrix) h.put(9, coef);
+            h.put(1, 1);
             h.put(11, s.mask);
         } else {
             h.put(1, 0);

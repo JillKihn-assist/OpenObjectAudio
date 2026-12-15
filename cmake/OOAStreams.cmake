@@ -52,6 +52,23 @@ if(OOA_DTS_CORE_TABLES_DIR)
         src/dts/core_synthesis.cpp)
     target_include_directories(ooa_dts_core PRIVATE "${OOA_DTS_CORE_TABLES_DIR}")
     target_link_libraries(ooa_dts_core PRIVATE ooa_dts)
+    # The receipt selects the configuration even when a directory is reused.
+    string(JSON ooa_dts_vq_info ERROR_VARIABLE ooa_dts_vq_error GET "${ooa_dts_provenance}" vq)
+    if(NOT ooa_dts_vq_error)
+        set(ooa_dts_vq_header "${OOA_DTS_CORE_TABLES_DIR}/ooa_dts_vq.hpp")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ooa_dts_vq_header}")
+        file(SHA256 "${ooa_dts_vq_header}" ooa_dts_vq_hash)
+        string(JSON ooa_dts_vq_expected GET "${ooa_dts_pin}" vq)
+        string(JSON ooa_dts_vq_pinned GET "${ooa_dts_vq_expected}" header_sha256)
+        string(JSON ooa_dts_vq_recorded GET "${ooa_dts_provenance}" output_sha256 ooa_dts_vq.hpp)
+        if(NOT ooa_dts_vq_info STREQUAL ooa_dts_vq_expected
+           OR NOT ooa_dts_vq_hash STREQUAL ooa_dts_vq_pinned
+           OR NOT ooa_dts_vq_recorded STREQUAL ooa_dts_vq_hash)
+            message(FATAL_ERROR "Regenerate DTS Core vector tables with tools/extract_dts_tables.py --vq")
+        endif()
+        target_compile_definitions(ooa_dts_core PUBLIC OOA_HAVE_DTS_VQ)
+        set(ooa_dts_vq_test_args --vq)
+    endif()
     target_link_libraries(ooa_streams PRIVATE ooa_dts_core)
     target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_DTS_CORE)
     install(FILES "${ooa_dts_table_receipt}" DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/dts-core"

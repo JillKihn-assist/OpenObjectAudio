@@ -116,6 +116,10 @@ protected:
         }
         const unsigned minor = Hd ? (input.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 ? 17 : 16) : 10;
         check(ooa_get_api(1, minor, sizeof(api_), &api_));
+        if constexpr (Hd) {
+            if (input.presentation != OOA_DTS_NATIVE_HD_OBJECTS_V1 || !native_clone_supported())
+                history_.emplace();
+        }
         input_.epoch = config.epoch;
         live_.reader = create(input_);
         config.required_flags |= OOA_SCENE_CLONEABLE;
@@ -154,10 +158,10 @@ public:
         ooa_render_result result{};
         try {
             ooa_dts_info info{};
-            result = process(live_, offset, packet, scratch_, decoded, &info);
+            result = process(live_, offset, packet, scratch_, decoded, history_ ? &info : nullptr);
             Packet entry{offset, static_cast<std::uint32_t>(packet.size())};
-            if constexpr (Hd) {
-                const auto first = history_.append(packets_.size(), info);
+            if (history_) {
+                const auto first = history_->append(packets_.size(), info);
                 if (points_.back().packet == packets_.size())
                     points_.back().restart = {first, decoded.start_sample, decoded.source_byte_offset};
                 entry.residual = (info.hd_au_flags & OOA_DTS_HD_CORE_RESIDUAL) != 0;
@@ -225,8 +229,9 @@ public:
             cost.bytes_read += p.size;
             return bytes;
         };
-        if constexpr (Hd)
-            worker.reader = restore(point, start + count, epoch, load, cost);
+        if constexpr (Hd) {
+            if (history_) worker.reader = restore(point, start + count, epoch, load, cost);
+        }
         for (auto i = point.packet; count && i < packets_.size(); ++i) {
             ooa_frame_info decoded{};
             deliver(process(worker, packets_[i].offset, load(i), scratch, decoded));
@@ -239,7 +244,7 @@ public:
 private:
     ooa_api_v1 api_{};
     ooa_dts_config input_{};
-    DtsHdHistory history_;
+    std::optional<DtsHdHistory> history_; // Only readers that require AU replay.
     Worker live_;
     Scratch scratch_;
     std::vector<Packet> packets_;
@@ -274,9 +279,20 @@ private:
         return Reader(reader, api_.dts_destroy);
     }
 
+    bool native_clone_supported() const {
+        if (api_.abi_minor < 18) return false;
+        ooa_capability_query query{};
+        query.struct_size = sizeof(query);
+        query.feature = OOA_CAP_DTS_DECODE;
+        query.required_flags = OOA_DTS_NATIVE_CORE | OOA_SCENE_CLONEABLE;
+        ooa_capability_info info{};
+        info.struct_size = sizeof(info);
+        return api_.query_capability(&query, &info) == OOA_OK && info.supported;
+    }
+
     Worker clone(const Worker& source, std::uint64_t epoch) const {
         Worker result;
-        if constexpr (!Hd) {
+        if (!history_) {
             ooa_dts_reader* reader{};
             check(api_.dts_clone(source.reader.get(), epoch, &reader));
             result.reader = Reader(reader, api_.dts_destroy);
@@ -289,9 +305,9 @@ private:
 
     template<class Load>
     Reader restore(const Point& point, std::uint64_t end, std::uint64_t epoch, Load& load, Cost& cost) const {
-        // Both HD object profiles deliver exactly 512 samples per AU. A Core
+        // HD object profiles deliver exactly 512 samples per AU. A Core
         // residual anywhere in the replay, including decoder history and
-        // renderer lookahead, requires the full DCA history from the origin.
+        // renderer lookahead, requires the full Core history from the origin.
         constexpr std::uint64_t samples = 512;
         end += std::min<std::uint64_t>(delay_, frames_ - end);
         auto first = point.restart.packet;
@@ -393,10 +409,11 @@ public:
 };
 
 // ABI 1.16. The renderer sets the epoch. The HD object reader supplies the
-// sample and byte origins of the first AU. read() restores the renderer and
-// rebuilds decoder history separately. Cost counts all bytes and decoder
-// preroll submissions, including a retry. preroll_frames starts at the
-// renderer checkpoint, just as for UHD.
+// sample and byte origins of the first AU. ABI 1.18 native readers with clone
+// support resume alongside the renderer with zero decoder_preroll_frames.
+// Other readers rebuild decoder history separately. Cost counts all bytes
+// and decoder preroll submissions, including a retry. preroll_frames starts
+// at the renderer checkpoint, just as for UHD.
 class DtsHdSeekIndex : public detail::DtsSeekIndex<true> {
 public:
     DtsHdSeekIndex(ooa_render_config config, const ooa_dts_config& reader,

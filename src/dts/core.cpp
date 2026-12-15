@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "core.hpp"
-#include "core_subbands.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -52,13 +51,16 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes) try {
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
     const auto& frame = unit.core;
-    if (!unit.has_core() || frame.termination || frame.blocks % 8 || frame.extension_present ||
-        frame.encoder_version > 7)
-        return {.error = "expected an unextended DTS Core frame of complete subsubframes",
+    if (!unit.has_core() || frame.termination || frame.blocks % 8 || frame.encoder_version > 7)
+        return {.error = "expected a DTS Core frame of complete subsubframes",
                 .failure = Failure::unsupported};
+    // The compatible mix is sufficient only for explicit Core playback.
+    // XLL residuals can reference the extra channels or the higher rate.
+    if (frame.extension_present && output_ != Output::core)
+        return {.error = "unsupported DTS-HD dependency on a Core extension", .failure = Failure::unsupported};
     if (rate_ && (mode_ != frame.audio_mode || rate_ != frame.sample_rate || lff_ != frame.lfe))
         return {.error = "DTS Core configuration changed, reset required", .failure = Failure::unsupported};
-    const auto bands = decode_core_bands(frame);
+    const auto bands = subbands_.decode(frame);
     const auto roles = bands.roles;
     if (!rate_) {
         rate_ = frame.sample_rate;
@@ -78,10 +80,17 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes) try {
     }
     if (bands.sum_front) sum_difference(planes, roles.front() == centre ? 1 : 0);
     if (bands.sum_surround) sum_difference(planes, roles.size() - 2);
-    if (lff_) {
+    if (lff_ && output_ == Output::core) {
         planes.push_back({lfe, std::vector<std::int32_t>(frame.samples)});
         lfe_.synthesize(bands.lfe, lff_, planes.back().samples);
     }
+#ifdef OOA_HAVE_DTS_VQ
+    // Keep the XLL reference warm even when this AU codes LFE independently.
+    if (lff_ == 2 && output_ != Output::core) {
+        planes.push_back({lfe, std::vector<std::int32_t>(frame.samples)});
+        lfe_.reference(bands.lfe, planes.back().samples);
+    }
+#endif
     // Every Core frame advances the filter bank, including AUs whose
     // XLL channels are all independent. A later residual uses that history.
     auto result = output_ == Output::core ? interleave(rate_, frame.samples, planes) :

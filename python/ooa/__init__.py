@@ -55,6 +55,7 @@ DTS_MODE1_SCENE = 8
 DTS_HD_OBJECT_SCENE = 16
 DTS_HD_EXPANDED_SOURCES = 32
 DTS_NATIVE_CORE = 64
+DTS_NATIVE_VQ = 128
 BASE_AUDIO = 1
 INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
@@ -428,6 +429,14 @@ class Library:
         """Whether the native Core, XLL, fixed-height and HD object readers are available."""
         return self._dts_capability(17, DTS_NATIVE_CORE)
 
+    def can_decode_dts_native_vq(self) -> bool:
+        """Whether native Core decoding includes ADPCM and high-frequency vector quantization."""
+        return self._dts_capability(18, DTS_NATIVE_VQ)
+
+    def can_clone_dts_native_core(self) -> bool:
+        """Whether this library can snapshot all four native Core presentations."""
+        return "dts_clone" in self._calls and self._dts_capability(18, DTS_NATIVE_CORE | SCENE_CLONEABLE)
+
     def can_clone(self, feature: str) -> bool:
         """Whether this library supports snapshots of the given reader or scene renderer."""
         if feature not in ("dts_uhd_objects", "scene_render", "scene_binaural"):
@@ -461,6 +470,8 @@ class Library:
                 "dts_hd_objects_v1": self.can_decode_dts_hd_objects(),
                 "dts_hd_expanded_sources": self.can_decode_dts_hd_expanded_sources(),
                 "dts_native_core": self.can_decode_dts_native_core(),
+                "dts_native_vq": self.can_decode_dts_native_vq(),
+                "dts_native_clone": self.can_clone_dts_native_core(),
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
                 "native_render_profile": native, "native_render_profiles": native_profiles,

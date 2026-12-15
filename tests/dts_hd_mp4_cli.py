@@ -94,6 +94,17 @@ class DtsHdMp4Tests(unittest.TestCase):
                                           "--interval", "512", profile="--dts-native-objects")
                 self.assertEqual(report[0]["codec"], "dts_native_hd_objects_v1")
                 self.assertEqual(pcm, b"".join(clip(edited, s, s+n, channels) for s, n in cuts))
+                if self.caps["dts_native_clone"]:
+                    requests = [r for r in report if r["type"] == "range"]
+                    self.assertEqual([r["decoder_preroll_frames"] for r in requests], [0] * len(cuts))
+                    # The second request joins [1020, 1600) to [3800, 3830).
+                    # Restore at AUs 1 and 7, skipping the intervening gap.
+                    crossing = requests[1]
+                    delay = next(r["delay_samples"] for r in report if r["type"] == "segment")
+                    end = (1600 + delay + 511) // 512
+                    self.assertEqual((crossing["checkpoint_frame"], crossing["preroll_frames"],
+                                      crossing["bytes_read"]),
+                                     (512, 508 + 216, sum(map(len, track.samples[1:end])) + len(track.samples[7])))
 
     def test_absolute_streams_and_physical_offsets(self):
         tracks = pcm_track(), hd(self.small, channels=6), hd(self.mode1)

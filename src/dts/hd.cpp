@@ -78,25 +78,11 @@ struct XllSpeakerMap {
 
     void add(BitReader bits, unsigned channels, unsigned width) {
         if (!complete) return;
-        std::uint64_t primary, coefficients, hierarchical, type{}, enabled, positions;
-        constexpr unsigned outputs[]{1, 2, 2, 3, 3, 4, 4};
-        complete = false;
-        if (!bits.read(1, primary) || !bits.read(1, coefficients)) return;
-        if (coefficients) {
-            if (!bits.skip(1)) return; // Embedded downmix flag.
-            if (primary && (!bits.read(3, type) || type >= std::size(outputs))) return;
-        }
-        if (!bits.read(1, hierarchical)) return;
-        if (coefficients) {
-            const auto count = primary ? channels * outputs[type] : (channels + 1) * preceding;
-            if (!bits.skip(9 * count)) return;
-        }
-        if (!bits.read(1, enabled) || !enabled || !bits.read(width, positions)) return;
-        const auto speakers = static_cast<unsigned>(positions);
-        if (bit_count(speakers) != channels || (mask & speakers)) return;
-        mask |= speakers;
-        if (hierarchical) preceding += channels;
-        complete = true;
+        const auto mapping = dts::xll::read_mapping(bits, channels, preceding, width);
+        complete = mapping && !(mask & mapping->speakers);
+        if (!complete) return;
+        mask |= mapping->speakers;
+        if (mapping->hierarchical) preceding += channels;
     }
 };
 

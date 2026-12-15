@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 17u
+#define OOA_ABI_MINOR 18u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -676,8 +676,8 @@ enum {
     /* ABI 1.9. Required in ooa_frame_desc for nonzero gain_smoothing. */
     OOA_FRAME_GAIN_SMOOTHING = 1u,
     /* ABI 1.10. Set in ooa_render_config.required_flags to retain history for
-       stationary scene binaural playback. Speaker scenes and native DTS-UHD
-       object readers already retain the required state. */
+       stationary scene binaural playback. Speaker scenes and native DTS
+       readers already retain the required state. */
     OOA_SCENE_CLONEABLE = 2u,
     /* ABI 1.11. Required in ooa_dts_config for explicit UHD object IDs. */
     OOA_DTS_SELECT_OBJECTS = 4u,
@@ -692,8 +692,14 @@ enum {
        sources. Keep object_count zero. */
     OOA_DTS_HD_EXPANDED_SOURCES = 32u,
     /* ABI 1.17. Query OOA_CAP_DTS_DECODE with this flag alone for
-       the native Core presentations, independently of FFmpeg DCA. */
-    OOA_DTS_NATIVE_CORE = 64u
+       the native Core presentations, independently of FFmpeg DCA.
+       ABI 1.18. Combine with OOA_SCENE_CLONEABLE to query dts_clone
+       for all four native Core presentations. */
+    OOA_DTS_NATIVE_CORE = 64u,
+    /* ABI 1.18. Query OOA_CAP_DTS_DECODE with this flag alone for
+       native Core ADPCM, high-frequency VQ and the 64x XLL LFE reference.
+       Native Core readers continue to use zero config flags. */
+    OOA_DTS_NATIVE_VQ = 128u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1526,8 +1532,12 @@ typedef struct {
        changing just the epoch. The copy has independent ownership, including
        any partial input or pending audio. Release with the usual destroy
        function. The source must be live. Errors clear the destination.
-       dts_clone accepts OOA_DTS_UHD_OBJECTS. renderer_clone accepts scene
-       speakers and stationary scene binaural with OOA_SCENE_CLONEABLE. */
+       dts_clone accepts OOA_DTS_UHD_OBJECTS and, since ABI 1.18, all four
+       native Core presentations. It preserves decoder history, preroll
+       phase and partial input. These readers return OOA_INVALID_STATE once
+       draining or after a stream error. DCA readers return OOA_UNSUPPORTED.
+       renderer_clone accepts scene speakers and stationary scene binaural
+       with OOA_SCENE_CLONEABLE. */
     ooa_status(OOA_CALL* dts_clone)(const ooa_dts_reader*, uint64_t new_epoch, ooa_dts_reader**);
     ooa_status(OOA_CALL* renderer_clone)(const ooa_renderer*, uint64_t new_epoch, ooa_renderer**);
     /* ABI 1.12. With the selected Core/HD capability, submit preceding AUs in

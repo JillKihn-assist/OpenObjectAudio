@@ -2,6 +2,7 @@
 #pragma once
 
 #include "core_lfe.hpp"
+#include "core_subbands.hpp"
 #include "core_synthesis.hpp"
 #include "xll_bed.hpp"
 #include "hd_unfold.hpp"
@@ -19,6 +20,7 @@ public:
 
 private:
     Output output_;
+    CoreSubbands subbands_;
     std::vector<CoreSynthesis> filters_;
     CoreLfe lfe_;
     XllBedDecoder bed_;
