@@ -82,6 +82,12 @@ class UhdStaticMetadataStruct(C.Structure):
                                         ("profiles", UhdDrcProfileStruct * 3)]
 
 
+class UhdPbrStruct(C.Structure):
+    _fields_ = [(name, U32) for name in (
+        "enabled", "sync_present", "sync_offset_bytes", "initial_delay_frames",
+        "buffer_bytes", "payload_bytes", "buffered_bytes", "muted")]
+
+
 class Info(C.Structure):
     _fields_ = OUT_HEADER + [("profile", U32), ("compatibility_fallback", U32),
                              ("standard_heights", U32), ("access_unit_bytes", U32),
@@ -92,7 +98,7 @@ class Info(C.Structure):
                              ("uhd_presentation_mask", U32), ("uhd_presentation_index", U32),
                              ("uhd_waveform_count", U32), ("uhd_studios", UhdStudio * 32),
                              ("uhd_default_representation", U32), ("uhd_default_channel_mask", U32),
-                             ("uhd_objects", Array), ("uhd_static_metadata", Array)]
+                             ("uhd_objects", Array), ("uhd_static_metadata", Array), ("uhd_pbr", UhdPbrStruct)]
 
 
 class AceInfo(C.Structure):
@@ -203,6 +209,18 @@ class DtsUhdStaticMetadata:
 
 
 @dataclass(frozen=True)
+class DtsUhdPbr:
+    """Physical XLL payload and queue state after this AU. A muted frame retains its time interval."""
+    sync_present: bool
+    sync_offset_bytes: int | None
+    initial_delay_frames: int | None
+    buffer_bytes: int | None
+    payload_bytes: int
+    buffered_bytes: int
+    muted: bool
+
+
+@dataclass(frozen=True)
 class DtsInfo:
     """Backend profile and the actual presentation delivered for one access unit."""
     profile: str
@@ -231,6 +249,7 @@ class DtsInfo:
     uhd_default_channel_mask: int | None = None  # Table B-5 speaker bits for a pure default bed.
     uhd_objects: tuple[DtsUhdObject, ...] = ()
     uhd_static_metadata: tuple[DtsUhdStaticMetadata, ...] = ()
+    uhd_pbr: DtsUhdPbr | None = None
 
 
 def _drc_profile(p: UhdDrcProfileStruct) -> DtsUhdDrcProfile:
@@ -316,6 +335,7 @@ class DtsFrame(NativeFrame):
             scale_codes = tuple(c if scale_mask & (1 << i) else None for i, c in enumerate(info.uhd_scale_codes))
         count = selectable = selected = index = waveforms = representation = channel_mask = None
         studios = objects = static_metadata = ()
+        pbr = None
         if profile == "uhd_xll" and _has_field(info, "uhd_waveform_count"):
             count = info.uhd_presentation_count
             selectable = _ids((info.uhd_selectable_mask,))
@@ -332,6 +352,11 @@ class DtsFrame(NativeFrame):
                 channel_mask = info.uhd_default_channel_mask
             if _has_field(info, "uhd_objects"):
                 objects = _uhd_objects(info.uhd_objects)
+            if _has_field(info, "uhd_pbr") and info.uhd_pbr.enabled:
+                r = info.uhd_pbr
+                pbr = DtsUhdPbr(bool(r.sync_present), r.sync_offset_bytes if r.sync_present else None,
+                                r.initial_delay_frames if r.sync_present else None, r.buffer_bytes or None,
+                                r.payload_bytes, r.buffered_bytes, bool(r.muted))
         if profile in ("uhd_xll", "uhd_ace") and _has_field(info, "uhd_static_metadata"):
             static_metadata = _uhd_static_metadata(info.uhd_static_metadata)
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
@@ -340,7 +365,8 @@ class DtsFrame(NativeFrame):
                        uhd_presentation_count=count, uhd_selectable_indices=selectable,
                        uhd_presentation_indices=selected, uhd_presentation_index=index, uhd_waveform_count=waveforms,
                        uhd_studios=studios, uhd_default_representation=representation,
-                       uhd_default_channel_mask=channel_mask, uhd_objects=objects, uhd_static_metadata=static_metadata)
+                       uhd_default_channel_mask=channel_mask, uhd_objects=objects, uhd_static_metadata=static_metadata,
+                       uhd_pbr=pbr)
 
     def ace_info(self) -> DtsAceInfo:
         """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
@@ -421,6 +447,8 @@ class DtsReader:
     Reset and clone preserve the adjustments.
     ABI 1.37 reports static loudness and DRC parameters for XLL presentations
     and ACE full mixes in DtsInfo.uhd_static_metadata. They leave PCM unchanged.
+    ABI 1.39 automatically buffers XLL streams with peak bit rate smoothing.
+    DtsInfo.uhd_pbr.muted marks initial empty scenes. Keep their sample count.
     hd_mode1_v1 requires a 7.1.4 bed with explicit fold rows. hd_objects_v1 also
     accepts a 5.1 bed or position-based folds and enables expanded sources when
     available (ABI 1.15). Both support preroll and deliver all points.

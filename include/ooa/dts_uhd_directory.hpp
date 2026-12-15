@@ -4,6 +4,7 @@
 #include <ooa/dts_probe.hpp>
 
 #include <array>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -29,6 +30,14 @@ struct DtsUhdPresentation {
     std::array<std::uint32_t, 32> object_masks{};
 };
 
+struct DtsUhdPbr {
+    bool sync_present{};
+    unsigned sync_offset_bytes{}, initial_delay_frames{}; // Only when sync_present.
+    unsigned buffer_bytes{}; // Capacity, zero until the first XLL sync.
+    unsigned payload_bytes{}, buffered_bytes{}; // Physical contribution and retained bytes after this AU.
+    bool muted{};
+};
+
 struct DtsUhdDirectory {
     bool sync_frame{}, interactive_limits{};
     std::size_t frame_bytes{}, ftoc_bytes{};
@@ -36,9 +45,13 @@ struct DtsUhdDirectory {
     unsigned sample_rate{}, samples{};       // Hz and samples over the same interval.
     std::optional<std::uint64_t> time_code{}; // Raw 36-bit value when transmitted in this frame.
     std::vector<DtsUhdPresentation> presentations; // Wire order, including nonselectable entries.
-    // Wire order. All spans borrow the supplied input and outlive neither it nor its contents.
+    // Metadata and ordinary audio borrow the input. A smoothed AU owns
+    // its recovered audio across probe advances, copies and resets.
+    // During initial delay only the audio indices and IDs are available.
     std::vector<DtsUhdMetadataChunk> metadata;
     std::vector<DtsUhdAudioChunk> audio;
+    std::optional<DtsUhdPbr> pbr{};
+    std::shared_ptr<const std::vector<std::uint8_t>> recovered_audio{};
 };
 
 struct DtsUhdDirectoryResult {
@@ -49,7 +62,7 @@ struct DtsUhdDirectoryResult {
     DtsUhdDirectory frame{}; // Valid only on frame_ready.
 };
 
-// DTS-UHD 2.x, general mix, 1–32 presentations, no PBR smoothing.
+// DTS-UHD 2.x, general mix, 1–32 presentations. PBR supports XLL.
 // Supply consecutive frames at known boundaries. The FTOC and any metadata
 // CRCs are checked here. Payload interpretation belongs to the chunk decoders.
 // After reset, end or error, resume with a sync frame.
@@ -57,9 +70,18 @@ class DtsUhdDirectoryProbe {
 public:
     [[nodiscard]] DtsUhdDirectoryResult probe_frame(std::span<const std::uint8_t> bytes,
                                                     bool at_end = false);
+    [[nodiscard]] bool waiting_for_xll() const noexcept { return pbr_ && !pbr_->playing; }
     void reset() noexcept { *this = {}; }
 
 private:
+    struct PbrBuffer {
+        std::vector<std::uint8_t> bytes;
+        std::size_t partial{}; // First incomplete XLL header or frame.
+        unsigned capacity{}, delay{};
+        bool playing{};
+        std::string_view supply(DtsUhdDirectory&, std::span<const std::uint8_t> payload, unsigned logical);
+    };
+    std::optional<PbrBuffer> pbr_;
     bool interactive_limits_{};
     unsigned clock_rate_{}, frame_duration_{}, sample_rate_{};
     std::vector<DtsUhdPresentation> presentations_;

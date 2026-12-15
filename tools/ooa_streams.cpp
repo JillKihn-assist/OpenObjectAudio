@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <bitset>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -651,6 +652,38 @@ void print_uhd_hoa(const DtsUhdObjectFrame& metadata, const SceneFrame& scene, s
     std::cout << ']';
 }
 
+void print_uhd_pbr(const DtsUhdPbr& pbr, const DtsUhdObjectFrame& metadata) {
+    std::cout << R"(,"uhd_pbr":{"sync_present":)" << pbr.sync_present;
+    if (pbr.sync_present)
+        std::cout << R"(,"sync_offset_bytes":)" << pbr.sync_offset_bytes
+                  << R"(,"initial_delay_frames":)" << pbr.initial_delay_frames;
+    else
+        std::cout << R"(,"sync_offset_bytes":null,"initial_delay_frames":null)";
+    std::cout << R"(,"buffer_bytes":)";
+    if (pbr.buffer_bytes) std::cout << pbr.buffer_bytes;
+    else std::cout << "null";
+    std::cout << R"(,"payload_bytes":)" << pbr.payload_bytes << R"(,"buffered_bytes":)" << pbr.buffered_bytes
+              << R"(,"muted":)" << pbr.muted << R"(},"base_decoded":)" << !pbr.muted
+              << R"(,"scene_bound":)" << !pbr.muted;
+
+    // Activity belongs to the current metadata, including while the XLL
+    // buffer fills. Each object can have several sources but only one ID.
+    std::bitset<256> active;
+    for (const auto& source : metadata.sources) if (source.active) active.set(source.object_id);
+    for (const auto& field : metadata.hoa) if (field.active) active.set(field.object_id);
+    for (const auto& bed : metadata.beds) if (bed.active) active.set(bed.object_id);
+    for (const auto& group : metadata.groups) if (group.active) active.set(group.id);
+    std::cout << R"(,"dts_active_ids":[)";
+    bool first = true;
+    for (unsigned id = 0; id < active.size(); ++id) {
+        if (!active[id]) continue;
+        if (!first) std::cout << ',';
+        first = false;
+        std::cout << id;
+    }
+    std::cout << ']';
+}
+
 void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<unsigned> presentation,
                          DtsUhdNewPoints new_points, DtsUhdBedOrder bed_order) {
     DtsUhdDirectoryProbe probe;
@@ -675,13 +708,21 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<uns
             std::cout << R"(,"dts_source_index":")"
                       << (metadata.index_width == DtsUhdIndexWidth::last_index ? "last-index" : "count") << '"';
         const bool multiple = frame.presentations.size() > 1;
-        if (multiple || presentation)
+        if (frame.pbr) print_uhd_pbr(*frame.pbr, metadata);
+        if (multiple || presentation || frame.pbr)
             std::cout << R"(,"uhd_presentation_count":)" << frame.presentations.size()
                       << R"(,"uhd_selectable_mask":)" << scene.selectable_mask
                       << R"(,"uhd_presentation_index":)" << *scene.presentation_index
                       << R"(,"uhd_presentation_mask":)" << scene.presentation_mask
                       << R"(,"uhd_waveform_count":)" << scene.waveform_count;
         print_uhd_presentation(metadata, multiple);
+        // Advance the physical timeline once per AU, including initial delay.
+        sample += frame.samples;
+        input.advance(parsed.consumed_bytes);
+        if (frame.pbr && frame.pbr->muted) {
+            std::cout << R"(,"signals":[],"objects":[]})" << '\n';
+            continue;
+        }
         std::cout << R"(,"signals":[)";
         bool first = true;
         for (const auto& plane : scene.frame->data().planes) {
@@ -728,9 +769,8 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<uns
         print_uhd_hoa(metadata, *scene.frame, element_index);
         print_uhd_beds(metadata, *scene.frame, element_index);
         std::cout << "}\n";
-        sample += frame.samples;
-        input.advance(parsed.consumed_bytes);
     }
+    if (probe.waiting_for_xll()) fail(input.offset, "truncated_dts_uhd_initial_delay");
 }
 
 void inspect(Input& input, std::string_view format) {

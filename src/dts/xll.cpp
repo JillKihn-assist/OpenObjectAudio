@@ -293,6 +293,25 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingP
     return result;
 }
 
+std::optional<DtsXllFrame> read_uhd_header(Bytes data, bool exact) {
+    if (data.size() < 4) return {};
+    Fields prefix{BitReader(data)};
+    if (prefix.read(32) != 0x41a29547) throw std::string_view("invalid_dts_uhd_xll_sync");
+    if (data.size() < 6) return {};
+    prefix.read(4);
+    const auto size = prefix.read(8) + 1;
+    if (size < 7 || (exact && data.size() != size))
+        throw std::string_view("invalid_dts_uhd_xll_header_size");
+    if (data.size() < size) return {};
+    if (!valid_crc(data.subspan(4, size - 4))) throw std::string_view("dts_uhd_xll_header_crc");
+    Fields header{BitReader(data.subspan(4, size - 6))};
+    DtsXllFrame frame;
+    read_common(header, frame);
+    if (frame.version != 1) throw std::string_view("unsupported_dts_uhd_xll_frame");
+    if (frame.byte_count <= size) throw std::string_view("invalid_dts_uhd_xll_extent");
+    return frame;
+}
+
 // TS 102 114 Table 8-4. The input cursor advances by the protected header.
 ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier,
                     MappingPrefix previous) {

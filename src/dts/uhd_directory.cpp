@@ -2,6 +2,7 @@
 #include <ooa/dts_uhd_directory.hpp>
 
 #include "uhd_fields.hpp"
+#include "xll.hpp"
 
 #include <bit>
 #include <utility>
@@ -75,7 +76,81 @@ std::string_view read_presentations(BitReader& bits, DtsUhdDirectory& frame) {
     return {};
 }
 
+// TS 103 491 Table 6-26. Only the enable bit is inherited.
+std::string_view read_pbr(BitReader& bits, DtsUhdPbr& pbr) {
+    std::uint64_t code, size, marker;
+    if (!bits.read(2, code)) return short_ftoc;
+    const auto width = 9 + 3 * static_cast<unsigned>(code);
+    if (!bits.read(width, size) || !bits.read(1, marker)) return short_ftoc;
+    pbr.payload_bytes = static_cast<unsigned>(size + 1);
+    pbr.sync_present = marker != 0;
+    if (marker) {
+        std::uint64_t capacity, delay, offset;
+        if (!bits.read(2, capacity) || !bits.read(8, delay) || !bits.read(width - 2, offset)) return short_ftoc;
+        pbr.buffer_bytes = static_cast<unsigned>(capacity + 1) * 65536;
+        pbr.initial_delay_frames = static_cast<unsigned>(delay);
+        pbr.sync_offset_bytes = static_cast<unsigned>(offset) * 4;
+        if (pbr.sync_offset_bytes + 4 > pbr.payload_bytes) return "invalid_dts_uhd_pbr_offset";
+        if (pbr.buffer_bytes != 131072) return "unsupported_dts_uhd_pbr_capacity";
+    }
+    return {};
+}
+
 } // namespace
+
+// Physical payloads run ahead of the audio clock. The current directory
+// describes the logical bytes due at this tick, not the incoming split.
+std::string_view DtsUhdDirectoryProbe::PbrBuffer::supply(DtsUhdDirectory& frame, Bytes payload, unsigned logical) try {
+    auto& pbr = *frame.pbr;
+    unsigned offset = pbr.sync_offset_bytes;
+    if (!capacity) {
+        if (!pbr.sync_present) {
+            pbr.muted = true;
+            return {};
+        }
+        // Cold start may land in the tail of a previous XLL frame.
+        capacity = pbr.buffer_bytes;
+        delay = pbr.initial_delay_frames;
+        payload = payload.subspan(offset);
+        offset = 0;
+    }
+    pbr.buffer_bytes = capacity;
+    pbr.muted = delay != 0;
+    const unsigned due = pbr.muted ? 0 : logical;
+    const auto before = bytes.size();
+    const auto total = before + payload.size();
+    if (total < due) return "truncated_dts_uhd_pbr_audio";
+    if (total - due > capacity) return "dts_uhd_pbr_capacity";
+
+    // Follow CRC-protected frame lengths. An in-band sync pattern in
+    // residual data must never relocate the start of a frame.
+    bytes.insert(bytes.end(), payload.begin(), payload.end());
+    const Bytes queued(bytes);
+    auto first = total;
+    while (partial < total) {
+        const auto rest = queued.subspan(partial);
+        if (partial >= before && first == total && rest.size() >= 4) first = partial;
+        const auto header = dts::xll::read_uhd_header(rest, false);
+        if (!header || header->byte_count > rest.size()) break;
+        partial += static_cast<std::size_t>(header->byte_count);
+    }
+    if (first != (pbr.sync_present ? before + offset : total)) return "invalid_dts_uhd_pbr_offset";
+    if (delay) {
+        --delay;
+    } else {
+        if (!due || partial < due) return "truncated_dts_uhd_pbr_audio";
+        const auto header = dts::xll::read_uhd_header(queued, false);
+        if (header->byte_count != due) return "invalid_dts_uhd_xll_extent";
+        frame.recovered_audio = std::make_shared<const std::vector<std::uint8_t>>(bytes.begin(), bytes.begin() + due);
+        bytes.erase(bytes.begin(), bytes.begin() + due);
+        partial -= due;
+        playing = true;
+    }
+    pbr.buffered_bytes = static_cast<unsigned>(bytes.size());
+    return {};
+} catch (std::string_view error) {
+    return error;
+}
 
 DtsUhdDirectoryResult DtsUhdDirectoryProbe::probe_frame(Bytes bytes, bool at_end) {
     const auto invalid = [&](std::string_view error) {
@@ -87,6 +162,7 @@ DtsUhdDirectoryResult DtsUhdDirectoryProbe::probe_frame(Bytes bytes, bool at_end
         return DtsUhdDirectoryResult{Status::need_more, 0, required};
     };
     if (at_end && bytes.empty()) {
+        if (waiting_for_xll()) return invalid("truncated_dts_uhd_initial_delay");
         reset();
         return {Status::end};
     }
@@ -140,6 +216,8 @@ DtsUhdDirectoryResult DtsUhdDirectoryProbe::probe_frame(Bytes bytes, bool at_end
     if (!ac_count) return invalid(short_ftoc);
     if (*ac_count > 255) return invalid("invalid_dts_uhd_audio_count");
     frame.audio.reserve(*ac_count);
+    std::array<std::uint16_t, 255> lengths;
+    unsigned logical{};
     decltype(audio_ids_) current{};
     for (unsigned n = 0; n < *ac_count; ++n) {
         const auto index = variable(bits, {2, 4, 6, 8});
@@ -164,14 +242,35 @@ DtsUhdDirectoryResult DtsUhdDirectoryProbe::probe_frame(Bytes bytes, bool at_end
             if (*length == 0 || *length > 65535) return invalid("invalid_dts_uhd_audio_size");
             size = *length;
         }
-        frame.audio.push_back({*index, id, payload(size)});
+        lengths[n] = static_cast<std::uint16_t>(size);
+        logical += size;
+        frame.audio.push_back({*index, id, {}});
     }
-    if (ftoc.sync) {
-        std::uint64_t smoothing;
-        if (!bits.read(1, smoothing)) return invalid(short_ftoc);
-        if (smoothing) return invalid("unsupported_dts_uhd_pbr");
+    std::uint64_t smoothing = pbr_.has_value();
+    if (ftoc.sync && !bits.read(1, smoothing)) return invalid(short_ftoc);
+    if (smoothing) {
+        if (auto error = read_pbr(bits, frame.pbr.emplace()); !error.empty()) return invalid(error);
+        // §6.4.16.7: DWORD offsets originate at the first aligned byte
+        // after metadata, not necessarily at the metadata end.
+        frame.frame_bytes = (frame.frame_bytes + 3) & ~std::size_t{3};
     }
+    auto audio = payload(smoothing ? frame.pbr->payload_bytes : logical);
     if (bytes.size() < frame.frame_bytes) return incomplete(frame.frame_bytes);
+
+    // A need_more retry must not advance the buffer or the delay.
+    if (smoothing) {
+        if (!pbr_) pbr_.emplace();
+        if (auto error = pbr_->supply(frame, audio, logical); !error.empty()) return invalid(error);
+        if (frame.recovered_audio) audio = *frame.recovered_audio;
+    } else {
+        pbr_.reset();
+    }
+    if (!waiting_for_xll()) {
+        for (unsigned i = 0; i < frame.audio.size(); ++i) {
+            frame.audio[i].bytes = audio.first(lengths[i]);
+            audio = audio.subspan(lengths[i]);
+        }
+    }
 
     // Commit presentation updates and audio IDs together after every
     // chunk has arrived and all signalled checksums have passed.

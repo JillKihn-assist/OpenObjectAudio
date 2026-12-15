@@ -82,6 +82,10 @@ inline void read_common(auto& header, DtsXllFrame& xll) {
     if (xll.scalable_lsb) xll.fixed_lsb_width = header.read(4);
 }
 
+// TS 103 491 Table 4-2. One 0x40 common header. With a prefix of a
+// smoothed payload, return no value until its CRC is available.
+std::optional<DtsXllFrame> read_uhd_header(Bytes data, bool exact);
+
 struct Predictor {
     unsigned adaptive{}, fixed{};
     std::array<std::int32_t, 15> coefficients{};

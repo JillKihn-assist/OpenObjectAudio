@@ -97,22 +97,40 @@ Rotation rotation(std::span<const DtsUhdSource> sources, unsigned tick, const Dt
     return {std::cos(axis), std::sin(axis), std::cos(yaw), std::sin(yaw), std::cos(pitch), std::sin(pitch)};
 }
 
+// Interactivity belongs to the current metadata, including during PBR
+// acquisition. Only the actual gain and rotation require bound audio.
+std::string_view check_adjustments(const DtsUhdObjectFrame& objects, std::span<const DtsUhdAdjustment> requests) {
+    if (requests.empty()) return {};
+    std::bitset<256> active;
+    const auto collect = [&](const auto& entries) {
+        for (const auto& item : entries)
+            if (item.active) active.set(item.object_id);
+    };
+    collect(objects.sources);
+    collect(objects.hoa);
+    collect(objects.beds);
+    for (const auto& a : requests) {
+        if (!active[a.object_id]) continue;
+        const auto properties = std::ranges::find(objects.properties, a.object_id, &DtsUhdObjectProperties::object_id);
+        if (!properties->interaction) return "dts_uhd_adjustment_not_interactive";
+        const auto& limits = *properties->interaction;
+        if (a.gain_db > limits.max_boost_db || -a.gain_db > limits.max_attenuation_db ||
+            std::abs(a.azimuth_delta) > limits.max_azimuth_delta ||
+            std::abs(a.elevation_delta) > limits.max_elevation_delta)
+            return "dts_uhd_adjustment_out_of_range";
+    }
+    return {};
+}
+
 struct ObjectAdjustment {
     double gain{1};
     std::vector<Rotation> rotations;
 
-    std::string_view prepare(const DtsUhdObjectFrame& objects, unsigned id,
-                             std::span<const DtsUhdAdjustment> requests,
-                             std::span<const DtsUhdSource> sources = {}) {
+    void prepare(const DtsUhdObjectFrame& objects, unsigned id,
+                 std::span<const DtsUhdAdjustment> requests,
+                 std::span<const DtsUhdSource> sources = {}) {
         const auto a = std::ranges::find(requests, id, &DtsUhdAdjustment::object_id);
-        if (a == requests.end()) return {};
-        const auto properties = std::ranges::find(objects.properties, id, &DtsUhdObjectProperties::object_id);
-        if (!properties->interaction) return "dts_uhd_adjustment_not_interactive";
-        const auto& limits = *properties->interaction;
-        if (a->gain_db > limits.max_boost_db || -a->gain_db > limits.max_attenuation_db ||
-            std::abs(a->azimuth_delta) > limits.max_azimuth_delta ||
-            std::abs(a->elevation_delta) > limits.max_elevation_delta)
-            return "dts_uhd_adjustment_out_of_range";
+        if (a == requests.end()) return;
         gain = a->gain_db == -200 ? 0 : std::pow(10.0, a->gain_db / 20.0);
         if (a->azimuth_delta != 0 || a->elevation_delta != 0) {
             const auto end = std::ranges::find_if(sources, [id](const auto& s) { return s.object_id != id; });
@@ -120,7 +138,6 @@ struct ObjectAdjustment {
             for (unsigned tick = 0; tick < objects.duration_ticks / 512; ++tick)
                 rotations.push_back(rotation(sources, tick, *a));
         }
-        return {};
     }
 };
 
@@ -442,6 +459,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     if (const auto error = read_metadata(frame, result); !error.empty())
         return {error, {}, DtsUhdSceneStage::metadata};
     const auto& objects = result.metadata;
+    if (const auto error = check_adjustments(objects, adjustments_); !error.empty()) return {error};
     std::vector<OutputGain> levels;
     if (objects.presentation_scale && !inspect_unscaled) {
         if (scale_ == DtsUhdScale::strict)
@@ -450,11 +468,22 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     }
     auto audio = decode_dts_uhd_xll(frame);
     if (!audio) return {audio.error, {}, DtsUhdSceneStage::audio};
+    SceneFrameData data;
+    data.info = {epoch, audio.sample_rate, start_sample, audio.frames, {}};
+    if (audio.muted) {
+        // The metadata clock runs through acquisition. Advance predictors
+        // but do not bind future audio to the objects described here.
+        auto silent = SceneFrame::create(data, {}, std::move(levels));
+        if (!silent) return {"invalid_dts_uhd_scene"};
+        mix_bindings_.clear();
+        epoch_ = epoch;
+        next_sample_ = start_sample + frame.samples;
+        result.frame = std::move(silent.frame);
+        return result;
+    }
 
     // TS 103 491 Table 4-2: a navigation index identifies an XLL channel
     // within the logical audio chunk, independently of chunk packing order.
-    SceneFrameData data;
-    data.info = {epoch, audio.sample_rate, start_sample, audio.frames, {}};
     result.waveform_count = static_cast<unsigned>(audio.signals.size());
     struct Waveform {
         SignalId signal;
@@ -502,9 +531,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
 
         if (source.source_index == 0 && !adjustments_.empty()) {
             adjustment = {};
-            const auto error = adjustment.prepare(objects, source.object_id, adjustments_,
-                                                  std::span(objects.sources).subspan(i));
-            if (!error.empty()) return {error};
+            adjustment.prepare(objects, source.object_id, adjustments_, std::span(objects.sources).subspan(i));
         }
         std::optional<PointControls> controls;
         PointGeometry geometry;
@@ -568,7 +595,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         if (bed && count > 1 && bed_order_ != DtsUhdBedOrder::mask)
             return "unsupported_dts_uhd_bed_order";
         ObjectAdjustment level;
-        if (auto error = level.prepare(objects, object.object_id, adjustments_); !error.empty()) return error;
+        level.prepare(objects, object.object_id, adjustments_);
         std::span<const double> gains = object.gains;
         std::vector<double> adjusted;
         if (level.gain != 1) {

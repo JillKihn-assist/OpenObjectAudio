@@ -4,6 +4,7 @@
 #include "fixtures/dts_audio.hpp"
 
 #include <array>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -17,6 +18,27 @@ struct Audio {
     Bytes bytes;
     bool send_id{true};
 };
+
+// TS 103 491 Table 6-26. The directory still declares the logical
+// audio sizes for this AU. The physical payload can cross AU boundaries.
+struct Pbr {
+    Bytes payload;
+    std::optional<unsigned> sync_offset_bytes{};
+    unsigned delay_frames{}, buffer_kib{128};
+};
+
+inline void write_pbr(Bits& bits, const Pbr& pbr) {
+    unsigned width = 9;
+    while (width < 18 && pbr.payload.size() > (1u << width)) width += 3;
+    bits.put(2, (width - 9) / 3);
+    bits.put(width, static_cast<unsigned>(pbr.payload.size() - 1));
+    bits.put(1, pbr.sync_offset_bytes.has_value());
+    if (pbr.sync_offset_bytes) {
+        bits.put(2, pbr.buffer_kib / 64 - 1);
+        bits.put(8, pbr.delay_frames);
+        bits.put(width - 2, *pbr.sync_offset_bytes / 4);
+    }
+}
 
 inline void variable(Bits& bits, unsigned value, std::array<unsigned, 4> widths = {2, 4, 6, 8}) {
     for (unsigned i = 0; i < widths.size(); ++i) {
@@ -67,7 +89,7 @@ inline Bytes frame(bool sync, std::vector<Bytes> metadata, const std::vector<Aud
                    bool md_crc = false, unsigned ticks = 512,
                    unsigned clock_code = 2, unsigned rate_shift = 0,
                    const std::vector<Presentation>& presentations = {Presentation{}}, bool align_audio = false,
-                   bool interactive_limits = false) {
+                   bool interactive_limits = false, std::optional<Pbr> pbr = {}) {
     if (md_crc) {
         for (auto& md : metadata) {
             Bits buf{std::move(md)};
@@ -98,7 +120,8 @@ inline Bytes frame(bool sync, std::vector<Bytes> metadata, const std::vector<Aud
             if (sync || chunk.send_id) variable(b, chunk.id);
             if (chunk.id) variable(b, static_cast<unsigned>(chunk.bytes.size()), {9, 11, 13, 16});
         }
-        if (sync) b.put(1, 0); // No peak bit rate smoothing.
+        if (sync) b.put(1, pbr.has_value());
+        if (pbr) write_pbr(b, *pbr);
         if (align_audio) {
             std::size_t following = 2; // FTOC CRC and metadata precede the first audio chunk.
             for (const auto& md : metadata) following += md.size();
@@ -115,7 +138,12 @@ inline Bytes frame(bool sync, std::vector<Bytes> metadata, const std::vector<Aud
         bytes = header(size);
     }
     for (const auto& md : metadata) bytes.insert(bytes.end(), md.begin(), md.end());
-    for (const auto& ac : audio) bytes.insert(bytes.end(), ac.bytes.begin(), ac.bytes.end());
+    if (pbr) {
+        while (bytes.size() % 4) bytes.push_back(0); // §6.4.16.7.
+        bytes.insert(bytes.end(), pbr->payload.begin(), pbr->payload.end());
+    } else {
+        for (const auto& ac : audio) bytes.insert(bytes.end(), ac.bytes.begin(), ac.bytes.end());
+    }
     return bytes;
 }
 

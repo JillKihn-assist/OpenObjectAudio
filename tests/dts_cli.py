@@ -1387,6 +1387,21 @@ class DtsCliTests(unittest.TestCase):
                 p = row["dts_playback"]
                 self.assertEqual((p["measured_loudness"], p["normalization_db"], p["drc_status"]), (None, 0, "missing"))
 
+    def test_uhd_pbr_drc_starts_at_first_waveform(self):
+        if not (self.caps["dts_uhd_pbr"] and self.caps["dts_uhd_playback"]):
+            self.skipTest("requires DTS-UHD PBR and playback levels")
+        options = ("--dts-target-loudness", "-27", "--dts-drc", "low")
+        plain, _, reference = self.render(self.work / "playback.dtsuhd", "5.1", *options)
+        rows, _, delayed = self.render(self.work / "playback-pbr.dtsuhd", "5.1", *options)
+        wait, first = (r["dts_playback"] for r in rows if r["type"] == "frame")
+        self.assertEqual((wait["drc_status"], wait["measured_loudness"]), ("pending", -24))
+        self.assertEqual((wait["normalization_db"], wait["drc_min_db"], wait["drc_max_db"]), (0, 0, 0))
+        self.assertEqual(first, next(r["dts_playback"] for r in plain if r["type"] == "frame"))
+        self.assertTrue(any(reference[2][:1024]))
+        for plane, expected in zip(delayed, reference):
+            self.assertFalse(any(plane[:1024]))
+            self.assertEqual(plane[1024:], expected[:1024])
+
     def test_uhd_playback_drc_gain_matches_pcm(self):
         if not self.caps["dts_uhd_playback"]:
             self.skipTest("requires DTS-UHD playback levels")
@@ -2118,6 +2133,69 @@ class DtsCliTests(unittest.TestCase):
                 offset = 0 if i < 1024 else 6
                 expected[offset:offset + 2] = source_pair(i)
                 self.assertLess(max(abs(v - e) for v, e in zip(samples, expected)), 1e-6)
+
+    def test_uhd_pbr_physical_clock_and_current_objects(self):
+        supported = self.caps["abi_minor"] >= 39 and self.features["dts_uhd_objects"]
+        self.assertIs(self.caps["dts_uhd_pbr"], supported)
+        if not supported:
+            self.assertFalse(self.invoke("inspect", self.work / "objects-pbr.dtsuhd", code=1).stdout)
+            return
+        for name, rate, count in (("objects-pbr", 48000, 512), ("objects-192000-pbr", 192000, 2048)):
+            source = self.work / f"{name}.dtsuhd"
+            reference = self.work / f"{name}-reference.dtsuhd"
+            packets = track(source).samples
+            # Extract the logical XLL sizes from the unbuffered reference.
+            sizes = [len(p) - p.index(bytes.fromhex("41a29547")) for p in track(reference).samples]
+            offsets = [None, 8, None, sizes[3] - 512, sizes[4] - 12, None, 0, None]
+            delays = [None, 2, None, 1, 1, None, 0, None]
+            payloads = [12, 16, 504, sizes[3] - 512 + 12, sizes[4] - 12 + 1024,
+                        sizes[5] - 1024, sizes[6] + sizes[7] - 4, 4]
+            held = [0, 8, 512, 12, 1024, 0, sizes[7] - 4, 0]
+            report = rows(self.invoke("inspect", source).stdout)
+            frames = [r for r in report if r["type"] == "frame"]
+            self.assertEqual(len(frames), 8)
+            position = 0
+            for i, row in enumerate(frames):
+                muted = i < 3
+                self.assertEqual((row["au"], row["source_byte"], row["access_unit_bytes"]),
+                                 (i, position, len(packets[i])))
+                position += len(packets[i])
+                self.assertEqual((row["sample_rate"], row["start_sample"], row["sample_count"]), (rate, i * count, count))
+                self.assertEqual(row["uhd_pbr"], dict(sync_present=offsets[i] is not None,
+                    sync_offset_bytes=offsets[i], initial_delay_frames=delays[i], buffer_bytes=131072 if i else None,
+                    payload_bytes=payloads[i], buffered_bytes=held[i], muted=muted))
+                self.assertEqual((row["base_decoded"], row["scene_bound"], row["uhd_waveform_count"]),
+                                 (not muted, not muted, 0 if muted else 2))
+                self.assertEqual(row["dts_active_ids"], [7, 11])
+                self.assertEqual(sorted(o["object_id"] for o in row["uhd_objects"]), [7, 11])
+                self.assertEqual(row["signal_ids"], [] if muted else [769, 770])
+                self.assertEqual((len(row["elements"]), len(row["updates"])), (0, 0) if muted else (2, 2))
+            self.assertEqual(position, source.stat().st_size)
+            if not self.features["scene_render"]:
+                continue
+            ref, _, unbuffered = self.render(reference, "5.1", rate=rate)
+            self.assertFalse(any("uhd_pbr" in r for r in ref))
+            _, _, pcm = self.render(source, "5.1", rate=rate)
+            self.assertEqual([len(p) for p in pcm], [8 * count] * 6)
+            for plane, plain in zip(pcm, unbuffered):
+                self.assertFalse(any(plane[:3 * count]))
+                self.assertEqual(plane[3 * count:], plain[3 * count:])
+            # AU 3 uses the current surround positions, although its audio
+            # first arrived in AU 1 and crossed the AU 2 sync boundary.
+            for i in range(3 * count, 8 * count):
+                offset = 4 if (i // count) % 2 else 0
+                for ch, expected in enumerate(source_pair(i), offset):
+                    self.assertAlmostEqual(pcm[ch][i], expected, delta=1e-6)
+
+    def test_uhd_pbr_binaural_matches_encoded_silence(self):
+        if not (self.caps["dts_uhd_pbr"] and self.features["scene_binaural"]):
+            self.skipTest("requires PBR and binaural rendering")
+        _, baseline, plain = self.render(self.work / "objects-pbr-silence.dtsuhd", "binaural")
+        report, segment, pcm = self.render(self.work / "objects-pbr.dtsuhd", "binaural")
+        self.assertEqual([len(p) for p in pcm], [4096, 4096])
+        self.assertEqual(segment["delay_samples"], baseline["delay_samples"])
+        self.assertEqual([r["render"]["output_frames"] for r in report if r["type"] == "frame"], [512] * 8)
+        self.assertEqual(pcm, plain)
 
     def test_fourfold_rate_objects_and_full_length_frame(self):
         if not self.features["dts_uhd_objects"]:

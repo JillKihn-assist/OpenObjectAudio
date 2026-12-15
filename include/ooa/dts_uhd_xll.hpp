@@ -19,7 +19,8 @@ struct DtsUhdXllResult {
     std::string_view error{};
     unsigned sample_rate{}, frames{};
     std::vector<DtsUhdXllSignal> signals{};
-    explicit operator bool() const noexcept { return !signals.empty(); }
+    bool muted{}; // Scheduled PBR interval with no decoded signals.
+    explicit operator bool() const noexcept { return muted || !signals.empty(); }
 };
 
 // Worker operation. Supply one parsed directory with a complete XLL frame:

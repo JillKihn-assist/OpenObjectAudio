@@ -402,6 +402,59 @@ class DtsMp4Tests(unittest.TestCase):
                     self.check_frames(t, offsets, 0)
                     self.assertEqual(self.render(self.source, rate=rate), reference)
 
+    def test_pbr_probe_and_physical_packets(self):
+        caps, = self.invoke("capabilities")
+        if not caps["dts_uhd_pbr"]:
+            self.skipTest("requires DTS-UHD PBR")
+        for name in ("objects-pbr", "objects-192000-pbr"):
+            raw = self.work / (name + ".dtsuhd")
+            audio = track(raw)
+            full = self.render(raw, rate=audio.rate)
+            elementary = [r for r in self.invoke("inspect", raw) if r["type"] == "frame"]
+            for fragmented in (False, True):
+                with self.subTest(name=name, fragmented=fragmented):
+                    data, offsets = mp4(pcm_track(), audio, fragmented=fragmented, fragment_size=2)
+                    self.source.write_bytes(data)
+                    row = self.invoke("tracks", self.source)[1]
+                    self.assertEqual((row["codec_supported"], row["probe"], row["uhd_waveform_count"]),
+                                     (True, "first_lossless_access_unit", 2))
+                    opts = ("--stream", "1")
+                    frames = [r for r in self.invoke("inspect", self.source, *opts) if r["type"] == "frame"]
+                    self.assertEqual([r["source_byte"] for r in frames], offsets[1])
+                    self.assertEqual([r["access_unit_bytes"] for r in frames], list(map(len, audio.samples)))
+                    self.assertEqual([r["decode_time"] for r in frames], [i * audio.ticks for i in range(8)])
+                    self.assertEqual([r["uhd_pbr"] for r in frames], [r["uhd_pbr"] for r in elementary])
+                    self.assertEqual(self.render(self.source, *opts, rate=audio.rate), full)
+
+    def test_pbr_probe_defers_only_waveform_validation(self):
+        caps, = self.invoke("capabilities")
+        if not caps["dts_uhd_pbr"]:
+            self.skipTest("requires DTS-UHD PBR")
+        t = track(self.work / "objects-pbr.dtsuhd")
+        longer = replace(t, ticks=1024, udts=b"\x05" + t.udts[1:])
+        for fragmented in (False, True):
+            # The first physical packet supplies the clock. Waveform count
+            # becomes observable only when AU 3 finishes the first XLL frame.
+            for broken, packet in ((longer, 0), (replace(t, waveforms=1), 3)):
+                with self.subTest(fragmented=fragmented, packet=packet):
+                    data, offsets = mp4(broken, fragmented=fragmented, fragment_size=2)
+                    self.source.write_bytes(data)
+                    row, = self.invoke("tracks", self.source)
+                    self.assertFalse(row["codec_supported"])
+                    self.assertEqual(row["diagnostic"]["byte"], offsets[0][packet])
+                    self.invoke("inspect", self.source, reject=True)
+            short = replace(t, samples=t.samples[:3])
+            data, offsets = mp4(short, fragmented=fragmented, fragment_size=2)
+            self.source.write_bytes(data)
+            row, = self.invoke("tracks", self.source)
+            self.assertFalse(row["codec_supported"])
+            end = offsets[0][-1] + len(short.samples[-1])
+            self.assertEqual(row["diagnostic"], dict(byte=end, message="truncated_dts_uhd_initial_delay"))
+            error = json.loads(self.invoke("inspect", self.source, reject=True).splitlines()[0])
+            self.assertEqual((error["byte"], error["au"], error["sample"]), (end, 3, 1536))
+            self.invoke("render", self.source, "--target", "5.1", "-o", self.wav, reject=True)
+            self.assertFalse(self.wav.exists() or self.report.exists())
+
     def test_fourfold_rate_samples_and_fractional_edits(self):
         for rate in (176400, 192000):
             raw = self.work / f"objects-{rate}.dtsuhd"

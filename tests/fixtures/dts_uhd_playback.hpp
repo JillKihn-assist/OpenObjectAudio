@@ -72,4 +72,21 @@ inline Bytes stream(Mix mix) {
     return bytes;
 }
 
+// The first logical waveform of stream(Mix::smooth) arrives across
+// two physical AUs. Metadata is available throughout the initial wait.
+inline Bytes delayed() {
+    auto [common, set] = hoa_xll(1, 0);
+    const std::vector<uhd_fixture::Audio> chunks{{2, 0x40, common}, {3, 0x41, set}};
+    constexpr unsigned split = 8;
+    uhd_fixture::Pbr lead{Bytes(common.begin(), common.begin() + split), 0, 1};
+    uhd_fixture::Pbr tail{Bytes(common.begin() + split, common.end())};
+    tail.payload.insert(tail.payload.end(), set.begin(), set.end());
+    Bytes bytes = uhd_fixture::frame(true, {metadata(0, 0, true)}, chunks, true, 1024, 2, 0,
+                                     {uhd_fixture::Presentation{}}, false, true, std::move(lead));
+    const auto next = uhd_fixture::frame(false, {metadata(1, 0, true)}, chunks, true, 1024, 2, 0,
+                                         {uhd_fixture::Presentation{}}, false, true, std::move(tail));
+    bytes.insert(bytes.end(), next.begin(), next.end());
+    return bytes;
+}
+
 } // namespace dts_uhd_fixture::playback

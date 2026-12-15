@@ -500,6 +500,16 @@ class WrapperTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.library.renderer("5.1", sample_rate=48000, profile="oamd", dts_target_loudness=-27)
 
+    def test_uhd_pbr_capability(self):
+        if self.library.abi < (1, 39) and not hasattr(self.library, "can_decode_dts_uhd_pbr"):
+            self.skipTest("installed Python package predates UHD peak bit rate buffering")
+        report = self.library.capability_report()
+        expected = self.library.abi >= (1, 39) and report["features"]["dts_uhd_objects"]
+        self.assertEqual(report["dts_uhd_pbr"], expected)
+        self.assertEqual(self.library.can_decode_dts_uhd_pbr(), report["dts_uhd_pbr"])
+        with patch.object(self.library, "abi", (1, 38)):
+            self.assertFalse(self.library.can_decode_dts_uhd_pbr())
+
     def test_uhd_static_metadata_capability(self):
         if self.library.abi < (1, 37) and not hasattr(self.library, "can_decode_dts_uhd_static_metadata"):
             self.skipTest("installed Python package predates UHD static metadata")
@@ -1205,6 +1215,10 @@ class DtsReaderTests(unittest.TestCase):
                     cls.playback = (Path(directory) / "playback.dtsuhd").read_bytes()
                     cls.instant = (Path(directory) / "playback-instant.dtsuhd").read_bytes()
                     cls.dependent = (Path(directory) / "playback-aps.dtsuhd").read_bytes()
+                if cls.library.abi >= (1, 39):
+                    cls.uhd_pbr = {rate: tuple((Path(directory) / f"{prefix}-pbr{suffix}.dtsuhd").read_bytes()
+                                               for suffix in ("", "-reference"))
+                                   for rate, prefix in ((48000, "objects"), (192000, "objects-192000"))}
 
     def require(self, feature, *, minor=8):
         if not self.features[feature] or self.library.abi[1] < minor:
@@ -2675,6 +2689,96 @@ class DtsReaderTests(unittest.TestCase):
                     for actual, expected in zip(audio.planes[:2], front):
                         self.assertLess(max(abs(a - b) for a, b in zip(actual, expected)), 1e-6)
                     self.assertLess(max(abs(v) for plane in audio.planes[2:] for v in plane), 1e-6)
+
+    def test_uhd_pbr_delivery_and_timing(self):
+        self.require("dts_uhd_objects", minor=39)
+        from ooa.dts import DtsUhdPbr
+        for rate, (stream, plain) in self.uhd_pbr.items():
+            count = 512 * (rate // 48000)
+            origin = 2**35 + 7
+            options = dict(presentation="uhd_objects", start_sample=-3 * count, source_byte_offset=origin)
+            with self.subTest(rate=rate), self.library.dts_reader(**options) as reader:
+                reference = self.collect_dts(reader.decode([plain]))
+                reader.reset(epoch=0, start_sample=-3 * count, source_byte_offset=origin)
+                frames = list(reader.decode(stream[i:i + 59] for i in range(0, len(stream), 59)))
+                self.assertEqual((len(frames), len(reference)), (8, 8))
+                reader.close()
+                if self.features["scene_render"]:
+                    with self.library.renderer("5.1", sample_rate=rate) as renderer:
+                        # An empty scene still needs a full destination. Retry it on the same renderer.
+                        statuses = []
+
+                        def render_first(buffer, result):
+                            status = ooa.render._call(self.library, "renderer_process", renderer._live(),
+                                                      frames[0].handle(), buffer, result)
+                            statuses.append(status)
+                            return status
+
+                        first = ooa.render.render_call(self.library, 6, count - 1, render_first, self.fail)
+                        self.assertEqual(statuses, [ooa.render.BUFFER_TOO_SMALL, ooa.OK])
+                        output = [first] + [renderer.process(f) for f in frames[1:]]
+                    self.assertEqual([b.start_sample for b in output], [(i - 3) * count for i in range(8)])
+                    for block in output[:3]:
+                        self.assertEqual(block.sample_count, count)
+                        self.assertFalse(any(any(p) for p in block.planes))
+                    with self.library.renderer("5.1", sample_rate=rate) as renderer:
+                        self.assertEqual(output[3:], [renderer.process(s) for _, _, s in reference[3:]])
+                # Logical XLL lengths for AUs 3 through 7. The last physical payload is just four bytes.
+                au3, au4, au5, au6, au7 = (2080,) * 5 if rate == 48000 else (7012, 7076, 7140, 7328, 7652)
+                offsets = (None, 8, None, au3 - 512, au4 - 12, None, 0, None)
+                delays = (None, 2, None, 1, 1, None, 0, None)
+                sent = (12, 16, 504, au3 - 512 + 12, au4 - 12 + 1024, au5 - 1024, au6 + au7 - 4, 4)
+                buffered = (0, 8, 512, 12, 1024, 0, au7 - 4, 0)
+                position = origin
+                for i, (frame, (_, ref, original)) in enumerate(zip(frames, reference)):
+                    with frame:
+                        info, meta, scene = frame.info(), frame.dts_info(), frame.copy()
+                    self.assertIsNone(ref.uhd_pbr)
+                    self.assertEqual(meta.uhd_pbr, DtsUhdPbr(offsets[i] is not None, offsets[i], delays[i],
+                                                             131072 if i else None, sent[i], buffered[i], i < 3))
+                    self.assertEqual((info.access_unit, info.source_byte_offset), (i, position))
+                    position += meta.access_unit_bytes
+                    self.assertEqual((scene.start_sample, scene.sample_count, scene.sample_rate),
+                                     ((i - 3) * count, count, rate))
+                    self.assertEqual((meta.active_ids, meta.uhd_objects, meta.uhd_presentation_indices),
+                                     ((7, 11), ref.uhd_objects, (0,)))
+                    self.assertFalse(meta.xll_muted)
+                    self.assertEqual((info.base_decoded, info.scene_bound, meta.uhd_waveform_count),
+                                     (0, 0, 0) if i < 3 else (1, 1, 2))
+                    if i < 3:
+                        self.assertEqual((scene.planes, scene.elements, scene.updates), ((), (), ()))
+                    else:
+                        self.assertEqual(scene, original)
+                self.assertEqual(position - origin, len(stream))
+
+    def test_uhd_pbr_clone_reset_and_cut(self):
+        self.require("dts_uhd_objects", minor=39)
+        stream, plain = self.uhd_pbr[48000]
+        with self.library.dts_reader(presentation="uhd_objects") as reader:
+            reference = self.collect_dts(reader.decode([stream]))
+            # Both the native queue and the Python iterator's partial AU belong to the snapshot.
+            for n in (2, 7):
+                reader.reset(epoch=0)
+                offset, meta, _ = reference[n]
+                cut = offset + meta.access_unit_bytes - 1
+                iterator = reader.decode([stream[:cut]])
+                for _ in range(n):
+                    next(iterator).release()
+                with reader.clone(0) as branch:
+                    reader.reset()
+                    with next(reader.decode([plain])) as ordinary:
+                        self.assertIsNone(ordinary.dts_info().uhd_pbr)
+                    self.assertEqual(self.collect_dts(branch.decode([stream[cut:]])), reference[n:])
+            reader.reset(epoch=0)
+            deadline = reference[3][0]
+            with self.assertRaises(ooa.Error) as eof:
+                self.collect_dts(reader.decode([stream[:deadline]]))
+            diag = eof.exception.diagnostic
+            self.assertEqual((eof.exception.status_name, diag["access_unit"], diag["sample"], diag["byte"]),
+                             ("truncated", 3, 3 * 512, deadline))
+            reader.reset(epoch=0)
+            # The prefetched bytes of AU 7 have no time interval of their own.
+            self.assertEqual(self.collect_dts(reader.decode([stream[:reference[7][0]]])), reference[:7])
 
     def test_uhd_fourfold_clock_and_frame_copy(self):
         self.require("dts_uhd_objects")

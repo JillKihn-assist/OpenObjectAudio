@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/dts_uhd_xll.hpp>
 
-#include "crc.hpp"
 #include "xll.hpp"
 
 #include <array>
@@ -10,26 +9,28 @@ namespace ooa {
 namespace {
 namespace xll = dts::xll;
 
-// TS 103 491 Table 4-2. One XLL frame per FTOC interval, no PBR
-// smoothing. The logical size includes the common header and all sets.
+// TS 103 491 Table 4-2. After PBR reassembly each playable FTOC
+// interval carries one logical XLL frame, including all channel sets.
 DtsXllFrame read_frame(const DtsUhdDirectory& directory) {
     if (directory.audio.empty() || directory.audio.front().id == 0x41 || directory.audio.front().id == 0x42)
         throw std::string_view("missing_dts_uhd_xll_header");
     if (directory.audio.front().id != 0x40)
         throw std::string_view("unsupported_dts_uhd_audio_codec");
     const auto bytes = directory.audio.front().bytes;
-    xll::Fields prefix{BitReader(bytes)};
-    if (prefix.read(32) != 0x41a29547) throw std::string_view("invalid_dts_uhd_xll_sync");
-    prefix.read(4);
-    if (prefix.read(8) + 1 != bytes.size() || bytes.size() < 7)
-        throw std::string_view("invalid_dts_uhd_xll_header_size");
-    if (!dts::valid_crc(bytes.subspan(4))) throw std::string_view("dts_uhd_xll_header_crc");
-
-    DtsXllFrame frame;
-    xll::Fields header{BitReader(bytes.subspan(4, bytes.size() - 6))};
-    xll::read_common(header, frame);
-    if (frame.version != 1)
-        throw std::string_view("unsupported_dts_uhd_xll_frame");
+    std::uint64_t size = bytes.size();
+    unsigned count = 0;
+    for (const auto& chunk : std::span(directory.audio).subspan(1)) {
+        if (chunk.id != 0x41 && chunk.id != 0x42)
+            throw std::string_view("unsupported_dts_uhd_xll_chunk");
+        count += chunk.id == 0x41 ? 1 : 2;
+        size += chunk.bytes.size();
+    }
+    if (!count || count > 16) throw std::string_view("invalid_dts_uhd_xll_extent");
+    // Chunk IDs are known even when the waveforms are still in flight.
+    if (directory.pbr && directory.pbr->muted) return {};
+    const auto header = xll::read_uhd_header(bytes, true);
+    if (!header) throw std::string_view("truncated_dts_xll_data");
+    auto frame = *header;
     // TS 102 114 §8.3.1 counts segment samples per frequency band.
     // TS 103 491 §6.4.6 counts full-rate samples over the FTOC interval.
     if (directory.sample_rate > 192000) throw std::string_view("unsupported_dts_xll_bands");
@@ -39,14 +40,6 @@ DtsXllFrame read_frame(const DtsUhdDirectory& directory) {
         samples > 8192 || samples * frame.bands != directory.samples)
         throw std::string_view("invalid_dts_uhd_xll_duration");
 
-    std::uint64_t size = bytes.size();
-    unsigned count = 0;
-    for (const auto& chunk : std::span(directory.audio).subspan(1)) {
-        if (chunk.id != 0x41 && chunk.id != 0x42)
-            throw std::string_view("unsupported_dts_uhd_xll_chunk");
-        count += chunk.id == 0x41 ? 1 : 2;
-        size += chunk.bytes.size();
-    }
     if (size != frame.byte_count || count != frame.channel_sets)
         throw std::string_view("invalid_dts_uhd_xll_extent");
     return frame;
@@ -91,6 +84,10 @@ DtsUhdXllResult decode_dts_uhd_xll(const DtsUhdDirectory& directory) try {
     DtsUhdXllResult result;
     result.sample_rate = directory.sample_rate;
     result.frames = directory.samples;
+    if (directory.pbr && directory.pbr->muted) {
+        result.muted = true;
+        return result;
+    }
     for (const auto& chunk : std::span(directory.audio).subspan(1))
         decode_chunk(chunk, frame, result);
     return result;

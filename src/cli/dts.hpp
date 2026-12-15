@@ -82,5 +82,5 @@ struct DtsTrackProbe {
 DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const std::filesystem::path &path, uint64_t epoch, const DtsTrack *track,
                     const DtsOptions &options,
                     const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume,
-                    DtsHdInput *hd = nullptr);
+                    DtsHdInput *hd = nullptr, uint64_t *probe_offset = nullptr);
 } // namespace cli

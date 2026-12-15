@@ -764,6 +764,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_uhd_object_metadata", api.abi_minor >= 36 && uhd},
                      {"dts_uhd_adjustments", api.abi_minor >= 36 && uhd},
                      {"dts_uhd_static_metadata", api.abi_minor >= 37 && uhd},
+                     {"dts_uhd_pbr", api.abi_minor >= 39 && uhd},
                      {"dts_uhd_playback", playback && features.at("scene_render").as_bool()},
                      {"dts_uhd_playback_binaural", playback && features.at("scene_binaural").as_bool()},
                      {"dts_uhd_source_index", dts_source_index_supported(api, OOA_DTS_UHD_INDEX_LAST) &&

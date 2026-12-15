@@ -538,6 +538,10 @@ class Library:
         """Whether uhd_objects reports distributed loudness and DRC metadata for presentations."""
         return self._dts_uhd_capability(37, 0)
 
+    def can_decode_dts_uhd_pbr(self) -> bool:
+        """Whether uhd_objects buffers peak-bit-rate smoothed XLL payloads."""
+        return self._dts_uhd_capability(39, 0)
+
     def _dts_uhd_modes(self, minor: int, choices: dict[str, int], mode: str | None) -> bool:
         if mode is not None and mode not in choices:
             raise ValueError(f"mode must be {' or '.join(choices)}")
@@ -665,6 +669,7 @@ class Library:
                 "dts_uhd_object_metadata": self.can_decode_dts_uhd_object_metadata(),
                 "dts_uhd_adjustments": self.can_adjust_dts_uhd_objects(),
                 "dts_uhd_static_metadata": self.can_decode_dts_uhd_static_metadata(),
+                "dts_uhd_pbr": self.can_decode_dts_uhd_pbr(),
                 "dts_uhd_playback": self.can_render_dts_uhd_playback(),
                 "dts_uhd_playback_binaural": self.can_render_dts_uhd_playback("scene_binaural"),
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
@@ -719,7 +724,8 @@ class Library:
         type 4 Ambisonic scenes (1.30), type 0 channel beds and layout mixes (1.31),
         explicit rendering exception smoothing (1.32), point layout mixes (1.33),
         point spatial controls (1.34), point reference screens and radii (1.35),
-        object metadata and user adjustments (1.36), and presentation loudness and DRC metadata (1.37).
+        object metadata and user adjustments (1.36), presentation loudness and DRC metadata (1.37),
+        and automatic XLL peak bit rate buffering (1.39).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,

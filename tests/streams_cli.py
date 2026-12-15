@@ -198,7 +198,7 @@ class StreamFiles(unittest.TestCase):
         result = subprocess.run(args, capture_output=True, timeout=15)
         if reject:
             self.assertGreater(result.returncode, 0, args)
-            return
+            return result
         self.assertEqual(result.returncode, 0, result.stderr)
         return [json.loads(line) for line in result.stdout.splitlines()]
 
@@ -376,6 +376,46 @@ class StreamFiles(unittest.TestCase):
             self.assertLess(obj['points'][0]['xyz'][1], 0)
         self.invoke('dts-uhd-objects', coded[b['offset']:], reject=True)
         self.invoke('dts-uhd-objects', coded[:-1], reject=True)
+
+    def test_uhd_pbr_timeline(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        codec = 'dts-uhd-objects'
+        for name, step, lengths in [('objects', 512, (2080,) * 5),
+                                    ('objects-192000', 2048, (7012, 7076, 7140, 7328, 7652))]:
+            # Logical payloads 3..7 are split across physical AUs 1..7.
+            # The last AU contributes just the final four bytes.
+            a, b, c, d, e = lengths
+            offsets = (None, 8, None, a - 512, b - 12, None, 0, None)
+            delays = (None, 2, None, 1, 1, None, 0, None)
+            payload = (12, 16, 504, a - 512 + 12, b - 12 + 1024, c - 1024, d + e - 4, 4)
+            queued = (0, 8, 512, 12, 1024, 0, e - 4, 0)
+            raw = (self.src.parent / (name + '-pbr.dtsuhd')).read_bytes()
+            plain = (self.src.parent / (name + '-pbr-reference.dtsuhd')).read_bytes()
+            rows, reference = self.invoke(codec, raw), self.invoke(codec, plain)
+            self.assertEqual((len(rows), len(reference)), (8, 8))
+            pos = 0
+            for i, (row, ref) in enumerate(zip(rows, reference)):
+                self.assertNotIn('uhd_pbr', ref)
+                self.assertEqual((row['offset'], row['start_sample'], row['samples']), (pos, i * step, step))
+                pos += row['bytes']
+                self.assertEqual(row['uhd_pbr'], dict(sync_present=offsets[i] is not None,
+                    sync_offset_bytes=offsets[i], initial_delay_frames=delays[i], buffer_bytes=131072 if i else None,
+                    payload_bytes=payload[i], buffered_bytes=queued[i], muted=i < 3))
+                self.assertEqual((row['base_decoded'], row['scene_bound'], row['uhd_waveform_count']),
+                                 (i >= 3, i >= 3, 2 if i >= 3 else 0))
+                self.assertEqual(row['uhd_objects'], ref['uhd_objects'])
+                self.assertEqual((row['dts_active_ids'], row['uhd_presentation_mask']), ([7, 11], 1))
+                for field in ('objects', 'signals'):
+                    self.assertEqual(row[field], ref[field] if i >= 3 else [])
+            self.assertEqual(pos, len(raw))
+
+            # EOF during acquisition is distinct from a playable cut with
+            # bytes already queued for a future frame.
+            for n in (1, 3):
+                end = rows[n]['offset']
+                failed = self.invoke(codec, raw[:end], reject=True)
+                self.assertIn(f'byte {end}: truncated_dts_uhd_initial_delay', failed.stderr.decode())
+            self.assertEqual(self.invoke(codec, raw[:rows[7]['offset']]), rows[:7])
 
     def test_uhd_group_and_point_activity(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)

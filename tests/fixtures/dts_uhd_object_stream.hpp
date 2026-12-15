@@ -24,19 +24,21 @@ inline int sample(unsigned channel, unsigned i) {
 
 // TS 103 491 V1.2.1 Table 4-2 splits XLL across a common header (0x40)
 // and a channel set (0x41), with its NAVI at the end of the latter.
-inline std::pair<Bytes, Bytes> xll(unsigned samples = 512, unsigned first_sample = 0, unsigned rate_code = 12) {
+inline std::pair<Bytes, Bytes> xll(unsigned samples = 512, unsigned first_sample = 0,
+                                  unsigned rate_code = 12, bool silence = false) {
     const bool dual = rate_code == 4 || rate_code == 8 || rate_code == 14;
     if (!std::has_single_bit(samples) || samples < 512 || samples > (dual ? 16384u : 8192u))
         throw std::invalid_argument("XLL fixture duration");
 
     const unsigned band_samples = dual ? samples / 2 : samples;
     const unsigned segment_size = dual && band_samples >= 512 ? 512 : 256;
+    const auto value = [=](unsigned channel, unsigned i) { return silence ? 0 : sample(channel, first_sample + i); };
     Bytes data;
     Bits navi;
     if (dual) {
         bands::encode(data, navi, segment_size, {
-            bands::analyse(samples, [=](unsigned i) { return sample(0, first_sample + i); }),
-            bands::analyse(samples, [=](unsigned i) { return sample(1, first_sample + i); })});
+            bands::analyse(samples, [=](unsigned i) { return value(0, i); }),
+            bands::analyse(samples, [=](unsigned i) { return value(1, i); })});
     } else {
         // §§8.5.2.2–3. Common linear coding, no prediction. Later segments reuse ABIT=16.
         for (unsigned base = 0; base < samples; base += segment_size) {
@@ -50,7 +52,7 @@ inline std::pair<Bytes, Bytes> xll(unsigned samples = 512, unsigned first_sample
             }
             for (unsigned channel = 0; channel < 2; ++channel) {
                 for (unsigned i = base; i < base + segment_size; ++i) {
-                    const int v = sample(channel, first_sample + i);
+                    const int v = value(channel, i);
                     segment.put(16, static_cast<unsigned>(v < 0 ? -2 * v - 1 : 2 * v));
                 }
             }

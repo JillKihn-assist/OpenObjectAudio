@@ -2,6 +2,8 @@
 #include <ooa/dts_uhd_directory.hpp>
 
 #include "dts_uhd_directory_fixture.hpp"
+#include "fixtures/dts_uhd_pbr.hpp"
+#include <algorithm>
 
 #include <iostream>
 #include <string>
@@ -13,6 +15,8 @@ using Status = ooa::DtsProbeStatus;
 using uhd_fixture::Audio;
 using uhd_fixture::Bytes;
 using uhd_fixture::Presentation;
+using uhd_fixture::Pbr;
+namespace pbr = dts_uhd_fixture::pbr;
 using uhd_fixture::frame;
 
 void check(bool ok, const char* expression, int line) {
@@ -235,6 +239,107 @@ void malformed() {
     CHECK(probe.probe_frame(predictive).status == Status::error);
 }
 
+void buffered_payloads() {
+    for (unsigned delay : {0u, 1u, 2u}) {
+        auto packets = pbr::prefetch(delay);
+        DtsUhdDirectoryProbe probe;
+        ooa::DtsUhdDirectory retained;
+        for (unsigned au = 0; au < packets.size(); ++au) {
+            auto& packet = packets[au];
+            for (auto cut : {std::size_t{5}, packet.size() - 1}) {
+                const auto incomplete = probe.probe_frame(std::span(packet).first(cut));
+                CHECK(incomplete.status == Status::need_more);
+                CHECK(incomplete.required_bytes > cut && incomplete.required_bytes <= packet.size());
+                CHECK(probe.waiting_for_xll() == (au && au <= delay));
+            }
+            const auto result = probe.probe_frame(packet);
+            CHECK(result.status == Status::frame_ready && result.consumed_bytes == packet.size());
+            const auto& frame = result.frame;
+            CHECK(frame.pbr && frame.pbr->muted == (au < delay));
+            CHECK(frame.audio.size() == 2 && frame.audio[0].id == 0x40 && frame.audio[1].id == 0x41);
+            if (au < delay) {
+                CHECK(frame.audio[0].bytes.empty() && frame.audio[1].bytes.empty());
+                CHECK(frame.pbr->buffered_bytes == (au ? 512 : 8));
+            } else {
+                const auto expected = pbr::audio(au);
+                CHECK(std::ranges::equal(frame.audio[0].bytes, std::span(expected).first(16)));
+                CHECK(std::ranges::equal(frame.audio[1].bytes, std::span(expected).subspan(16)));
+                if (au == delay) retained = frame;
+            }
+        }
+        probe.reset();
+        packets.clear();
+        const auto expected = pbr::audio(delay);
+        CHECK(std::ranges::equal(retained.audio[1].bytes, std::span(expected).subspan(16)));
+    }
+
+    // A cold seek to the next FTOC sync skips the tail of logical AU 4.
+    // A continuous reader consumes it. Both reach the same AU 5.
+    const auto packets = pbr::units();
+    DtsUhdDirectoryProbe continuous;
+    for (unsigned au = 0; au < 4; ++au)
+        CHECK(continuous.probe_frame(packets[au]).status == Status::frame_ready);
+    auto cold = continuous;
+    cold.reset();
+    const auto warm = continuous.probe_frame(packets[4]);
+    const auto wait = cold.probe_frame(packets[4]);
+    CHECK(warm.status == Status::frame_ready && !warm.frame.pbr->muted);
+    CHECK(wait.status == Status::frame_ready && wait.frame.pbr->muted);
+    const auto a = continuous.probe_frame(packets[5]);
+    const auto b = cold.probe_frame(packets[5]);
+    CHECK(a.status == Status::frame_ready && b.status == Status::frame_ready);
+    CHECK(!a.frame.pbr->muted && !b.frame.pbr->muted);
+    CHECK(std::ranges::equal(a.frame.audio[1].bytes, b.frame.audio[1].bytes));
+    CHECK(continuous.probe_frame(packets[6]).frame.pbr->buffered_bytes == 2076);
+    auto detached = continuous;
+    CHECK(continuous.probe_frame({}, true).status == Status::end);
+    const auto tail = detached.probe_frame(packets[7]);
+    CHECK(tail.status == Status::frame_ready && tail.frame.pbr->payload_bytes == 4);
+    CHECK(tail.frame.pbr->buffered_bytes == 0);
+}
+
+void pbr_bounds() {
+    const auto source = pbr::audio(0);
+    auto repeated = [&](unsigned length) {
+        Bytes bytes;
+        while (bytes.size() < length) bytes.insert(bytes.end(), source.begin(), source.end());
+        bytes.resize(length);
+        return bytes;
+    };
+    // The 18-bit payload length can include both the current XLL frame
+    // and the full 128 KiB of future data.
+    const auto now = static_cast<unsigned>(source.size());
+    DtsUhdDirectoryProbe probe;
+    const auto current = pbr::packet(0, Pbr{repeated(now + 131072), 0});
+    const auto full = probe.probe_frame(current);
+    CHECK(full.status == Status::frame_ready && full.frame.pbr->buffered_bytes == 131072);
+    CHECK(full.frame.pbr->payload_bytes == now + 131072);
+    const auto reject = [](Pbr data, std::string_view reason) {
+        const auto bytes = pbr::packet(0, std::move(data));
+        const auto parsed = DtsUhdDirectoryProbe{}.probe_frame(bytes, true);
+        CHECK(parsed.status == Status::error && parsed.error == reason);
+    };
+    reject({repeated(now + 131076), 0}, "dts_uhd_pbr_capacity");
+    reject({repeated(131076), 0, 1}, "dts_uhd_pbr_capacity");
+    reject({source, 0, 0, 64}, "unsupported_dts_uhd_pbr_capacity");
+    reject({source, now}, "invalid_dts_uhd_pbr_offset");
+    reject({repeated(now - 4), 0}, "truncated_dts_uhd_pbr_audio");
+    auto corrupt = source;
+    corrupt[10] ^= 1;
+    reject({corrupt, 0, 1}, "dts_uhd_xll_header_crc");
+    // A sync-like word in the residual payload cannot become a new
+    // frame boundary, even when explicitly signalled by a later packet.
+    auto first = source;
+    first.resize(8);
+    probe.reset();
+    CHECK(probe.probe_frame(pbr::packet(0, Pbr{first, 0, 1})).status == Status::frame_ready);
+    Bytes rest(source.begin() + 8, source.end());
+    std::copy_n(source.begin(), 4, rest.begin() + 100);
+    CHECK(probe.probe_frame(pbr::packet(1, Pbr{rest, 100})).error == "invalid_dts_uhd_pbr_offset");
+    CHECK(!probe.waiting_for_xll());
+    CHECK(probe.probe_frame(pbr::packet(1, Pbr{rest})).status == Status::error);
+}
+
 void maximum_fields() {
     std::vector<Bytes> metadata(255, {1});
     metadata.back().resize(32765);
@@ -260,6 +365,8 @@ int main() try {
     index_lifetime();
     malformed();
     maximum_fields();
+    buffered_payloads();
+    pbr_bounds();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

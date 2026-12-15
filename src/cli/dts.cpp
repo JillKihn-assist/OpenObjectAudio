@@ -52,6 +52,10 @@ bool has_uhd_representation(const ooa_dts_info &dts) {
     return dts.written_size >= offsetof(ooa_dts_info, uhd_default_representation) + sizeof(dts.uhd_default_representation);
 }
 
+bool has_uhd_pbr(const ooa_dts_info &dts) {
+    return dts.written_size >= offsetof(ooa_dts_info, uhd_pbr) + sizeof(dts.uhd_pbr) && dts.uhd_pbr.enabled;
+}
+
 bool has_uhd_channel_mask(const ooa_api_v1 &api, const ooa_dts_info &dts) {
     // On 64-bit hosts this field occupies tail padding in the 1.30 structure.
     return api.abi_minor >= 31 &&
@@ -157,15 +161,16 @@ void dts_tracks(const ooa_api_v1 &api, const fs::path &path, const DtsMovie &mov
                 row["samples"] = it->samples.size();
                 row["fragmented"] = it->fragmented;
                 if (supports(api, OOA_CAP_DTS_UHD_OBJECTS) && !it->samples.empty()) {
+                    auto probe_offset = it->samples.front().offset;
                     const auto diagnostic = [&](const std::runtime_error &error) {
-                        row["diagnostic"] = json::object{{"byte", it->samples.front().offset}, {"message", error.what()}};
+                        row["diagnostic"] = json::object{{"byte", probe_offset}, {"message", error.what()}};
                     };
                     try {
                         dts_windows(*it, movie.movie_timescale);
-                        const auto probe = read_dts_scene(api, path, 1, &*it, {}, {});
+                        const auto probe = read_dts_scene(api, path, 1, &*it, {}, {}, nullptr, &probe_offset);
                         describe_uhd_presentations(row, api, probe.dts, &it->entries.front());
                         row["codec_supported"] = true;
-                        row["probe"] = "first_access_unit";
+                        row["probe"] = probe.delayed ? "first_lossless_access_unit" : "first_access_unit";
 #ifdef OOA_CLI_DTS
                     } catch (const UhdDirectoryOnly &error) {
                         diagnostic(error);
@@ -419,6 +424,16 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
                      {"updates", std::move(scene.at("updates"))}};
     if (dts.profile == OOA_DTS_UHD_XLL) {
         describe_uhd_presentations(row, api, dts);
+        if (has_uhd_pbr(dts)) {
+            const auto &p = dts.uhd_pbr;
+            row["base_decoded"] = bool(info.base_decoded);
+            row["uhd_pbr"] = json::object{
+                {"sync_present", bool(p.sync_present)},
+                {"sync_offset_bytes", p.sync_present ? json::value(p.sync_offset_bytes) : nullptr},
+                {"initial_delay_frames", p.sync_present ? json::value(p.initial_delay_frames) : nullptr},
+                {"buffer_bytes", p.buffer_bytes ? json::value(p.buffer_bytes) : nullptr},
+                {"payload_bytes", p.payload_bytes}, {"buffered_bytes", p.buffered_bytes}, {"muted", bool(p.muted)}};
+        }
         if (dts.written_size >= offsetof(ooa_dts_info, uhd_objects) + sizeof(dts.uhd_objects))
             row["uhd_objects"] = uhd_rows(dts.uhd_objects, uhd_object);
         if (dts.written_size >= offsetof(ooa_dts_info, uhd_static_metadata) + sizeof(dts.uhd_static_metadata))
@@ -487,8 +502,13 @@ void check_dts_sample(const ooa_api_v1 &api, const DtsTrack &track, size_t packe
                                    ooa::dts::matches_uhd_representation(entry, dts.uhd_default_representation,
                                                                        has_mask ? dts.uhd_default_channel_mask : 0u)
                              : entry.representation == 6;
+    // The physical sample and clock are known throughout PBR acquisition.
+    // Only a decoded XLL frame can confirm the waveform count.
+    const bool waiting = has_uhd_pbr(dts) && dts.uhd_pbr.muted;
+    const auto count = entry.frame_ticks * (entry.sample_rate / entry.clock_rate);
     if (!matches || frame.sample_rate != entry.sample_rate || presentations != entry.presentations ||
-        waveforms != entry.waveforms || frame.sample_count != entry.frame_ticks * (entry.sample_rate / entry.clock_rate))
+        (!waiting && waveforms != entry.waveforms) || dts.access_unit_bytes != track.samples[packet].size ||
+        frame.sample_count != count || frame.start_sample != static_cast<int64_t>(packet) * count)
         throw std::runtime_error("DTS-UHD access unit disagrees with udts at byte " +
                                  std::to_string(track.samples[packet].offset));
 }
@@ -513,7 +533,7 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
 DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64_t epoch, const DtsTrack *track,
                     const DtsOptions &options,
                     const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume,
-                    DtsHdInput *hd) {
+                    DtsHdInput *hd, uint64_t *probe_offset) {
     std::ifstream file;
     if (!hd) file.open(path, std::ios::binary);
     if (!hd && !file) throw std::runtime_error("cannot open DTS input: " + path.string());
@@ -530,6 +550,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
     std::span<const uint8_t> remaining;
     for (;;) {
         const auto *sample = track && packet < track->samples.size() ? &track->samples[packet] : nullptr;
+        if (probe_offset) *probe_offset = sample ? sample->offset : source_end;
         if (hd) {
             // The catalogue already selected the first AU. Later AUs can
             // complete the delayed XLL frame, even within the same packet.
@@ -566,7 +587,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
                 }
                 if (!consume && d.message) {
 #ifdef OOA_CLI_DTS
-                    if (sample) {
+                    if (sample && packet == 0) {
                         if (auto mask = probe_uhd_directory(track->entries.front(), remaining))
                             throw UhdDirectoryOnly(d.message, *mask);
                     }
@@ -607,7 +628,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
         if (sample || hd) source_end = info.source_byte_offset + used;
         if (!consume) {
             if ((config.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 && info.intent == OOA_BASE_AUDIO) ||
-                (standalone_xll && !info.base_decoded))
+                (standalone_xll && !info.base_decoded) || (has_uhd_pbr(dts) && dts.uhd_pbr.muted))
                 continue;
             if (!hd || options.hd->kind != DtsHdKind::objects) {
                 // The track probe outlives both arrays owned by this frame.

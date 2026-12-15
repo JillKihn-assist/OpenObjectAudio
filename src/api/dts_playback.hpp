@@ -34,6 +34,12 @@ struct DtsPlayback {
         if (m == measurements.end()) return;
         info.loudness_known = 1;
         levels.reference_db = info.measured_loudness = m->integrated_loudness;
+        // A measurement may arrive before the first playable waveform.
+        // Leave the detector unseeded and report only the authored value.
+        if (frame.dts.uhd_pbr.muted) {
+            if (config.drc) info.drc_status = OOA_DTS_DRC_PENDING;
+            return;
+        }
         if (config.target_known)
             levels.normalization_db = info.normalization_db = config.target_loudness - m->integrated_loudness;
         if (!config.drc) return;

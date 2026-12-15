@@ -92,6 +92,9 @@ static void verify_timed(const ooa_frame* frame, enum route route, unsigned au, 
     ooa_dts_info dts = {.struct_size = sizeof(dts)};
     CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.access_unit_bytes == bytes);
     CHECK(dts.profile == OOA_DTS_UHD_XLL && !dts.standard_heights && !dts.compatibility_fallback);
+#if OOA_ABI_MINOR >= 39
+    if (api.abi_minor >= 39) CHECK(!dts.uhd_pbr.enabled && !dts.uhd_pbr.muted);
+#endif
 #if OOA_ABI_MINOR >= 28
     if (api.abi_minor >= 28) {
         CHECK(dts.uhd_presentation_count == 1 && dts.uhd_selectable_mask == 1);
@@ -501,6 +504,10 @@ static void selection(const char* dir, uint8_t* data) {
 #if OOA_ABI_MINOR >= 37
         const size_t metadata = offsetof(ooa_dts_info, uhd_static_metadata);
         if (room > metadata && room < metadata + sizeof(view.uhd_static_metadata)) room = metadata;
+#endif
+#if OOA_ABI_MINOR >= 39
+        const size_t pbr = offsetof(ooa_dts_info, uhd_pbr);
+        if (room > pbr && room < pbr + sizeof(view.uhd_pbr)) room = pbr;
 #endif
         CHECK(view.written_size == (n < active ? old : n < ids_end ? active : room - room % sizeof(uint32_t)));
         CHECK(view.required_size == info.required_size);
@@ -2082,10 +2089,121 @@ static void programme_selection(const char* dir, uint8_t* data) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 39
+static void pbr_frame(const ooa_frame* frame, unsigned au, unsigned rate, uint64_t current_epoch,
+                      uint32_t offset, uint32_t bytes) {
+    const unsigned high = rate == 192000;
+    const unsigned samples = high ? 4 * tick : tick;
+    const unsigned muted = au < 3;
+    ooa_frame_info f = {.struct_size = sizeof(f)};
+    CHECK(api.frame_info(frame, &f) == OOA_OK && f.profile == OOA_SCENE_PROFILE);
+    CHECK(f.epoch == current_epoch && f.sequence == au && f.access_unit == au);
+    CHECK(f.sample_rate == rate && f.start_sample == start + au * samples && f.sample_count == samples);
+    CHECK(f.source_known && f.source_byte_offset == origin + offset);
+    CHECK(f.base_decoded == !muted && f.scene_bound == !muted);
+    CHECK(f.element_count == (muted ? 0u : 2u) && f.update_count == f.element_count && f.signal_count == f.element_count);
+    if (!muted) waveforms(frame, au * samples, samples);
+
+    /* An ABI 1.38 caller still sees authored IDs, including during acquisition. */
+    ooa_dts_info d = {.struct_size = offsetof(ooa_dts_info, uhd_pbr), .uhd_pbr = {.enabled = UINT32_MAX}};
+    CHECK(api.dts_frame_info(frame, &d) == OOA_OK && d.written_size == d.struct_size);
+    CHECK(d.uhd_pbr.enabled == UINT32_MAX && d.profile == OOA_DTS_UHD_XLL && !d.hd_au_flags);
+    CHECK(d.access_unit_bytes == bytes && d.uhd_presentation_mask == 1 && !d.uhd_presentation_index);
+    CHECK(d.uhd_waveform_count == f.signal_count && d.uhd_objects.count == 2);
+    CHECK(d.active_ids[0] == ((1u << 7) | (1u << 11)) && d.available_ids[0] == d.active_ids[0]);
+    CHECK(object_at(d.uhd_objects, 0)->object_id == (au % 2 ? 11u : 7u));
+    d.struct_size = sizeof(d);
+    CHECK(api.dts_frame_info(frame, &d) == OOA_OK && d.written_size == sizeof(d));
+    const ooa_dts_uhd_pbr* p = &d.uhd_pbr;
+    /* AU 6 carries all but the last four bytes of AU 7's audio. */
+    const unsigned payload[][8] = {
+        {12, 16, 504, 1580, 3092, 1056, 4156, 4},
+        {12, 16, 504, 6512, 8088, 6116, 14976, 4}
+    };
+    const unsigned buffered[] = {0, 8, 512, 12, 1024, 0, high ? 7648u : 2076u, 0};
+    const unsigned delay[] = {0, 2, 0, 1, 1, 0, 0, 0};
+    CHECK(p->enabled && p->muted == muted && p->buffer_bytes == (au ? 131072u : 0u));
+    CHECK(p->payload_bytes == payload[high][au] && p->buffered_bytes == buffered[au]);
+    CHECK(p->sync_present == (delay[au] != 0 || au == 6) && p->initial_delay_frames == delay[au]);
+    CHECK(p->sync_offset_bytes == (delay[au] ? payload[high][au] - buffered[au] : 0));
+}
+
+static void pbr_finish(ooa_dts_reader* reader, unsigned rate, unsigned next_au, uint32_t offset,
+                       ooa_status expected) {
+    ooa_frame* frame = NULL;
+    CHECK(api.dts_finish(reader, &frame) == expected && !frame);
+    if (expected == OOA_TRUNCATED) {
+        ooa_diagnostic d = {.struct_size = sizeof(d)};
+        CHECK(api.dts_diagnostic(reader, &d) == OOA_OK && d.status == OOA_TRUNCATED);
+        CHECK(d.stage == OOA_STAGE_FRAMING && d.au_known && d.access_unit == next_au);
+        CHECK(d.byte_known && d.source_byte_offset == origin + offset);
+        CHECK(d.sample_known && d.sample == start + next_au * (rate == 48000 ? tick : 4 * tick));
+    }
+}
+
+static void pbr_stream(const char* dir, uint8_t* data, unsigned rate) {
+    const uint32_t size = load(dir, rate == 48000 ? "objects-pbr.dtsuhd" : "objects-192000-pbr.dtsuhd", data);
+    uint32_t offsets[9] = {0};
+    for (unsigned packets = 0; packets <= 1; ++packets) {
+        ooa_dts_reader* reader = create(packets ? OOA_ACCESS_UNIT : OOA_BYTE_STREAM);
+        uint64_t current_epoch = epoch;
+        for (unsigned au = 0; au < 8; ++au) {
+            uint32_t next = offsets[au], used;
+            ooa_frame* frame = NULL;
+            ooa_status status;
+            do {
+                const uint32_t n = packets ? offsets[au + 1] - next : 1;
+                CHECK(n && n <= size - next);
+                status = api.dts_push(reader, data + next, n, &used, &frame);
+                CHECK(used == n);
+                next += used;
+                if (status == OOA_NEED_INPUT) CHECK(!packets && !frame);
+                if (!packets && next == size - 1) {
+                    /* A nearly complete prefetch still needs the last byte. */
+                    ooa_dts_reader* partial = NULL;
+                    CHECK(api.dts_clone(reader, current_epoch + 1, &partial) == OOA_OK && partial);
+                    pbr_finish(partial, rate, au, offsets[au], OOA_TRUNCATED);
+                    api.dts_destroy(partial);
+                }
+            } while (status == OOA_NEED_INPUT);
+            CHECK(status == OOA_OK && frame);
+            offsets[au + 1] = next;
+            pbr_frame(frame, au, rate, current_epoch, offsets[au], next - offsets[au]);
+            api.frame_release(frame);
+            if (packets || au == 7) continue;
+
+            /* Keep decoding from a snapshot. End the original stream at
+               every prefix, including the last waiting and prefetch AUs. */
+            ooa_dts_reader* copy = NULL;
+            CHECK(api.dts_clone(reader, current_epoch + 1, &copy) == OOA_OK && copy);
+            pbr_finish(reader, rate, au + 1, next, au < 3 ? OOA_TRUNCATED : OOA_END);
+            if (au == 2 || au == 6) {
+                CHECK(api.dts_reset(reader, epoch, start, origin) == OOA_OK);
+                CHECK(api.dts_push(reader, data, offsets[1], &used, &frame) == OOA_OK && used == offsets[1]);
+                pbr_frame(frame, 0, rate, epoch, 0, used);
+                api.frame_release(frame);
+            }
+            api.dts_destroy(reader);
+            reader = copy;
+            ++current_epoch;
+        }
+        CHECK(offsets[8] == size);
+        pbr_finish(reader, rate, 8, size, OOA_END);
+        api.dts_destroy(reader);
+    }
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     CHECK(supported(OOA_CAP_DTS_UHD_OBJECTS));
     static uint8_t data[capacity];
+#if OOA_ABI_MINOR >= 39
+    if (api.abi_minor >= 39) {
+        pbr_stream(argv[1], data, 48000);
+        pbr_stream(argv[1], data, 192000);
+    }
+#endif
 #if OOA_ABI_MINOR >= 38
     if (supported(OOA_CAP_SCENE_RENDER)) {
         level_contract();

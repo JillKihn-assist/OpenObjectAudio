@@ -14,6 +14,7 @@
 #include "fixtures/dts_uhd_late.hpp"
 #include "fixtures/dts_uhd_metadata_parts.hpp"
 #include "fixtures/dts_uhd_new_points.hpp"
+#include "fixtures/dts_uhd_pbr.hpp"
 #include "fixtures/dts_uhd_playback.hpp"
 #include "fixtures/dts_uhd_point_activity.hpp"
 #include "fixtures/dts_uhd_point_rem.hpp"
@@ -158,6 +159,11 @@ int main(int argc, char** argv) {
         write(name, stream, 1);
     }
     write("objects-192000-long.dtsuhd", dts_uhd_fixture::frame(4096, false, {2, 2, 14}), 1);
+    write("objects-pbr.dtsuhd", dts_uhd_fixture::pbr::stream(), 1);
+    write("objects-pbr-reference.dtsuhd", dts_uhd_fixture::pbr::stream({}, true), 1);
+    write("objects-pbr-silence.dtsuhd", dts_uhd_fixture::pbr::silence_reference(), 1);
+    write("objects-192000-pbr.dtsuhd", dts_uhd_fixture::pbr::stream({2, 2, 14}), 1);
+    write("objects-192000-pbr-reference.dtsuhd", dts_uhd_fixture::pbr::stream({2, 2, 14}, true), 1);
     write("heights.dtsuhd", dts_uhd_fixture::frame(1024, true), 1);
     const auto update = dts_uhd_fixture::surround_update();
     const auto movement = [&](dts_uhd_fixture::Smoothing smoothing) {
@@ -171,6 +177,7 @@ int main(int argc, char** argv) {
     write("static.dtsuhd", dts_uhd_fixture::static_data::stream(), 1);
     using dts_uhd_fixture::playback::Mix;
     write("playback.dtsuhd", dts_uhd_fixture::playback::stream(Mix::smooth), 1);
+    write("playback-pbr.dtsuhd", dts_uhd_fixture::playback::delayed(), 1);
     write("playback-instant.dtsuhd", dts_uhd_fixture::playback::stream(Mix::instant), 1);
     write("playback-aps.dtsuhd", dts_uhd_fixture::playback::stream(Mix::dependent), 1);
     using dts_uhd_fixture::Interaction;

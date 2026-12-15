@@ -32,11 +32,12 @@ enum class Motion { smooth, surrounds, crossing };
 
 // The two sources use different bipolar ramps. A short pair moves
 // front to rear, and the long AU exchanges left/right at clock tick 512.
-void check_quad_pcm(Audio pcm, Motion motion, unsigned packet) {
+void check_direct_pcm(Audio pcm, Motion motion, unsigned packet) {
     const bool crossing = motion == Motion::crossing;
-    const unsigned left = !crossing && packet ? 4 : 0;
-    for (unsigned i = 0; i < pcm.size() / 6; ++i) {
-        const unsigned t = crossing ? i : packet * 4 * tick + i;
+    const unsigned left = !crossing && packet % 2 ? 4 : 0;
+    const unsigned samples = static_cast<unsigned>(pcm.size() / 6);
+    for (unsigned i = 0; i < samples; ++i) {
+        const unsigned t = crossing ? i : packet * samples + i;
         const unsigned swap = crossing && i >= 4 * tick;
         const double a = (9000 + t) / ((t & 2) ? -32768.0 : 32768.0);
         const double b = (3000 + t) / ((t & 1) ? -32768.0 : 32768.0) * (23170.0 / 32768);
@@ -64,7 +65,7 @@ void exercise(const std::array<Bytes, 2>& pair, ooa_render_config config, Motion
         require(r.start_sample == static_cast<std::int64_t>(sequential.size() / channels));
         require(first == 0 && count == r.output_frames && pcm.size() == count * channels);
         require(r.filter_tail ? r.start_sample == static_cast<std::int64_t>(supplied * samples) : count == samples);
-        if (motion != Motion::smooth) check_quad_pcm(pcm, motion, supplied % 2);
+        if (motion != Motion::smooth) check_direct_pcm(pcm, motion, supplied % 2);
         sequential.insert(sequential.end(), pcm.begin(), pcm.end());
     };
 
@@ -196,10 +197,21 @@ void check_metadata_lifetime(const std::array<Bytes, 2>& pair, ooa_render_config
 #endif
 
 #if OOA_ABI_MINOR >= 37
+// These fixtures have FTOC markers only at the physical AU boundaries.
+Bytes take_packet(Bytes& remaining) {
+    constexpr std::array<std::uint8_t, 4> sync{0x40, 0x41, 0x1b, 0xf2}, predictive{0x71, 0xc4, 0x42, 0xe8};
+    require(remaining.size() >= 4);
+    const auto tail = remaining.subspan(4);
+    const auto end = std::min(std::ranges::search(tail, sync).begin(),
+                              std::ranges::search(tail, predictive).begin());
+    const Bytes packet(remaining.begin(), end);
+    remaining = remaining.subspan(packet.size());
+    return packet;
+}
+
 void check_static_rows(const std::filesystem::path& dir, ooa_render_config config) {
     std::ifstream file(dir / "static.dtsuhd", std::ios::binary);
     const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>{file}, {});
-    constexpr std::array<std::uint8_t, 4> sync{0x40, 0x41, 0x1b, 0xf2}, predictive{0x71, 0xc4, 0x42, 0xe8};
     ooa::DtsUhdSeekIndex index(config, 1024);
     Bytes remaining(data);
     const auto last = [&]() -> const ooa_dts_uhd_static_metadata& {
@@ -208,13 +220,8 @@ void check_static_rows(const std::filesystem::path& dir, ooa_render_config confi
         return *static_cast<const ooa_dts_uhd_static_metadata*>(rows.data);
     };
     for (unsigned au = 0; au < 7; ++au) {
-        require(remaining.size() >= 4);
-        const auto tail = remaining.subspan(4);
-        const auto end = std::min(std::ranges::search(tail, sync).begin(),
-                                  std::ranges::search(tail, predictive).begin());
-        const Bytes packet(remaining.begin(), end);
-        index.append(data.size() - remaining.size(), packet);
-        remaining = remaining.subspan(packet.size());
+        const auto at = data.size() - remaining.size();
+        index.append(at, take_packet(remaining));
         const auto& row = last();
         require(row.complete == (au != 0 && au != 4));
         require(row.reused == (au == 2 || au == 3));
@@ -230,6 +237,64 @@ void check_static_rows(const std::filesystem::path& dir, ooa_render_config confi
         std::copy(packet.begin(), packet.end(), dst.begin());
     }, [&](const auto&, Audio, unsigned, unsigned n) { frames += n; });
     require(frames == 2600 && &before == &last() && last().profiles[0].curve_code == 11482);
+}
+#endif
+
+#if OOA_ABI_MINOR >= 39
+void check_pbr_seek(const std::filesystem::path& dir, ooa_render_config config, unsigned rate) {
+    std::ifstream file(dir / (rate == 48000 ? "objects-pbr.dtsuhd" : "objects-192000-pbr.dtsuhd"), std::ios::binary);
+    const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>{file}, {});
+    Bytes remaining(data);
+    std::array<Bytes, 8> packets;
+    const unsigned samples = rate == 48000 ? 512 : 2048;
+    config.sample_rate = rate;
+    config.decorrelation = 0;
+    ooa::DtsUhdSeekIndex index(config, samples, packets.size());
+    const auto check_audio = [&](unsigned au, Audio pcm) {
+        require(pcm.size() == 6 * samples);
+        if (au < 3) require(std::ranges::all_of(pcm, [](float sample) { return sample == 0; }));
+        else check_direct_pcm(pcm, Motion::surrounds, au);
+    };
+    for (unsigned au = 0; au < packets.size(); ++au) {
+        packets[au] = take_packet(remaining);
+        const auto decoded = index.append(offset(au), packets[au],
+            [&](const ooa_render_result& r, Audio pcm, unsigned first, unsigned count) {
+                require(r.start_sample == au * samples && !first && count == samples);
+                check_audio(au, pcm);
+            });
+        require(decoded.sample_count == samples && decoded.signal_count == (au < 3 ? 0u : 2u));
+        const auto& d = index.last_uhd_info();
+        require(d.access_unit_bytes == packets[au].size() && d.uhd_pbr.enabled && d.uhd_pbr.muted == (au < 3));
+        require(index.frames() == (au + 1) * samples);
+    }
+    index.finish();
+    require(remaining.empty() && index.frames() == packets.size() * samples);
+
+    auto epoch = config.epoch;
+    const auto replay = [&](unsigned start, unsigned length) {
+        unsigned packet = start / samples, cursor = start;
+        require(index.checkpoint_frame(start) == packet * samples);
+        std::uint64_t bytes = 0;
+        ++epoch;
+        const auto cost = index.read(start, length, epoch, [&](std::uint64_t at, std::span<std::uint8_t> dst) {
+            require(at == offset(packet));
+            const auto src = packets.at(packet++);
+            require(dst.size() == src.size());
+            std::ranges::copy(src, dst.begin());
+            bytes += src.size();
+        }, [&](const ooa_render_result& r, Audio pcm, unsigned first, unsigned take) {
+            require(r.epoch == epoch && r.start_sample + first == cursor && take && first + take <= samples);
+            check_audio(cursor / samples, pcm);
+            cursor += take;
+        });
+        require(cursor == start + length && cost.bytes_read == bytes && cost.preroll_frames == start % samples);
+    };
+    // AU 7 transmits only the last four audio bytes. Its snapshot must
+    // already own the rest. Earlier reads also resume inside acquisition.
+    replay(7 * samples + 1, samples - 1);
+    replay(2 * samples + 1, 3 * samples);
+    replay(5 * samples - 1, samples + 2);
+    replay(7 * samples, 1);
 }
 #endif
 
@@ -323,6 +388,12 @@ int main(int argc, char** argv) try {
 #endif
 #if OOA_ABI_MINOR >= 37
     if (api.abi_minor >= 37) check_static_rows(argv[1], config);
+#endif
+#if OOA_ABI_MINOR >= 39
+    if (api.abi_minor >= 39) {
+        check_pbr_seek(argv[1], config, 48000);
+        check_pbr_seek(argv[1], config, 192000);
+    }
 #endif
     ooa_capability_query query{};
     query.struct_size = sizeof(query);

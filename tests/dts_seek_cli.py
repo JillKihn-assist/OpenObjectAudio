@@ -32,6 +32,7 @@ class DtsSeekTests(unittest.TestCase):
         cls.adjustments = caps["dts_uhd_adjustments"]
         cls.static_metadata = caps["dts_uhd_static_metadata"]
         cls.playback = caps["dts_uhd_playback"]
+        cls.pbr = caps["dts_uhd_pbr"]
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -507,6 +508,37 @@ class DtsSeekTests(unittest.TestCase):
 
     def test_default_options_and_stereo(self):
         self.compare(self.double, [(2047, 3), (4095, 1), (0, 4096)], target="2.0", rate=96000)
+
+    def test_uhd_pbr_checkpoint_and_filter_history(self):
+        if not self.pbr:
+            self.skipTest("requires DTS-UHD PBR")
+        # AU 3 starts with 512 bytes already buffered. The first edit ends
+        # within that AU, the last ends exactly at the end of the filter input.
+        raw = self.work / "objects-pbr.dtsuhd"
+        edited = track(raw, edits=((192, 1536), (2376, 1720)))
+        cuts = [(1344, 64), (320, 300), (1343, 3), (1535, 2), (3255, 1), (0, 3256), (1344, 64)]
+        self.compare_edited_to_raw(raw, edited, cuts, 1536, fragment_size=2)
+        # The final packet carries only the last DWORD of a 192 kHz AU.
+        requests, _ = self.compare(self.work / "objects-192000-pbr.dtsuhd",
+                                   [(14336, 2048), (6143, 2), (8191, 3), (0, 16384), (14336, 2048)],
+                                   rate=192000, seek=("--interval", "2048"))
+        self.assertEqual(requests[0]["checkpoint_frame"], 14336)
+
+    def test_uhd_pbr_cut_during_and_after_acquisition(self):
+        if not self.pbr:
+            self.skipTest("requires DTS-UHD PBR")
+        path = self.work / "objects-pbr.dtsuhd"
+        audio = track(path)
+        self.ranges.write_text("0 1\n", encoding="ascii")
+        cut = self.work / "cut.dtsuhd"
+        for n in (1, 3):
+            cut.write_bytes(b"".join(audio.samples[:n]))
+            self.reject("render", cut, "--target", "5.1", "-o", self.wav, "--ranges", self.ranges)
+        # AU 6 prefetches most of AU 7. No extra samples belong to this cut.
+        cut.write_bytes(b"".join(audio.samples[:7]))
+        _, full, _ = self.render(path, "5.1.2")
+        self.compare(cut, [(0, 3584)])
+        self.assertEqual(wav_payload(self.wav), clip(full, 0, 3584))
 
     def test_fourfold_rate_checkpoints_and_edited_movie(self):
         # The 32 kHz base clock is available only on elementary input.

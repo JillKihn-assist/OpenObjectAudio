@@ -5,6 +5,7 @@
 #endif
 
 #include "fixtures/dts_uhd_object_stream.hpp"
+#include "fixtures/dts_uhd_pbr.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -22,7 +23,7 @@ constexpr std::uint64_t epoch = 0x100000007;
 constexpr std::int64_t start = -123;
 constexpr double right_gain = 23170.0 / 32768; // TS 103 491 §5.2.2.1, index 54.
 
-// All streams carry the same two waveforms over 1,024 metadata ticks.
+// Each authored pair of periods carries the same two waveform identities.
 // At tick 512 the sources swap sides, move to the surrounds or rise to
 // the top-side pair. Channel 1 mirrors channel 0 about the median plane.
 enum class Route { cross, surround, top_side };
@@ -35,6 +36,7 @@ struct Targets {
 Targets targets(Route route, unsigned index) {
     using enum SpeakerRole;
     constexpr double cos30 = 0.8660254037844386;
+    if (route == Route::surround) index %= 1024; // Repeated front/surround AU pairs.
     if (index < 512) return {front_right, front_left, {0.5, cos30, 0}};
     if (route == Route::cross) return {front_left, front_right, {-0.5, cos30, 0}};
     if (route == Route::top_side) return {top_side_right, top_side_left, {cos30, 0, 0.5}};
@@ -107,7 +109,7 @@ void check_sources(const SceneFrame& scene, unsigned offset, unsigned length, Ro
 // Each authored direction coincides with an installed speaker. The expected
 // signal is the original PCM times the single authored object gain.
 void render(const std::vector<std::shared_ptr<const SceneFrame>>& scenes, Route route,
-            LayoutPreset preset, unsigned rate, unsigned multiplier) {
+            LayoutPreset preset, unsigned rate, unsigned multiplier, unsigned muted_samples = 0) {
     const auto layout = make_layout(preset);
     auto setup = EarRenderer::create(layout, rate, epoch);
     CHECK(setup.renderer && setup.renderer->supports_objects());
@@ -124,13 +126,15 @@ void render(const std::vector<std::shared_ptr<const SceneFrame>>& scenes, Route 
             for (std::size_t c = 0; c < layout.size(); ++c) {
                 const auto role = layout[c].role;
                 double expected = 0;
-                if (role == target.channel1) expected = pcm(1, index);
-                if (role == target.channel0) expected = pcm(0, index) * right_gain;
+                if (index >= muted_samples) {
+                    if (role == target.channel1) expected = pcm(1, index);
+                    if (role == target.channel0) expected = pcm(0, index) * right_gain;
+                }
                 CHECK(std::abs(audio.planes[c][i] - expected) < 1e-6);
             }
         }
     }
-    CHECK(index == 1024 * multiplier);
+    CHECK(index == (route == Route::surround ? scenes.size() * 512 : 1024) * multiplier);
 }
 #endif
 
@@ -202,6 +206,69 @@ void clock_boundaries() {
     CHECK(!rejected && rejected.stage == DtsUhdSceneStage::timeline && rejected.error == "unsupported_dts_uhd_object_clock");
 }
 
+void waiting_contract() {
+    // No XLL payload is due yet, but the FTOC still identifies the codec
+    // and the metadata still governs which adjustments are legal.
+    const auto packet = fixture::pbr::units().front();
+    auto parsed = DtsUhdDirectoryProbe{}.probe_frame(packet, true);
+    CHECK(parsed.status == DtsProbeStatus::frame_ready && parsed.frame.pbr->muted);
+    const DtsUhdAdjustment request{7, 3};
+    DtsUhdSceneDecoder adjusted({}, DtsUhdIndexWidth::automatic, DtsUhdScale::strict, {},
+        DtsUhdNewPoints::strict, DtsUhdBedOrder::strict, {&request, 1});
+    CHECK(adjusted.decode(parsed.frame, epoch, start).error == "dts_uhd_adjustment_not_interactive");
+    const auto reject = [&](std::string_view reason) {
+        const auto result = DtsUhdSceneDecoder{}.decode(parsed.frame, epoch, start);
+        CHECK(!result && result.stage == DtsUhdSceneStage::audio && result.error == reason);
+    };
+    parsed.frame.audio.front().id = 1;
+    reject("unsupported_dts_uhd_audio_codec");
+    parsed.frame.audio.front().id = 0x41;
+    reject("missing_dts_uhd_xll_header");
+    parsed.frame.audio.front().id = 0x40;
+    parsed.frame.audio.back().id = 2;
+    reject("unsupported_dts_uhd_xll_chunk");
+    parsed.frame.audio.clear();
+    reject("missing_dts_uhd_xll_header");
+}
+
+void buffered_scene(fixture::Rate codes, unsigned rate, unsigned multiplier) {
+    // The marker arrives in AU 1 and delays playback for two AUs. The
+    // current AU's metadata continues to predict through all three waits.
+    const auto packets = fixture::pbr::units(codes);
+    CHECK(packets.size() == 8);
+    const unsigned step = 512 * multiplier;
+    DtsUhdDirectoryProbe probe;
+    DtsUhdSceneDecoder decoder;
+    std::vector<std::shared_ptr<const SceneFrame>> scenes;
+    for (unsigned au = 0; au < packets.size(); ++au) {
+        const auto parsed = probe.probe_frame(packets[au], au + 1 == packets.size());
+        CHECK(parsed.status == DtsProbeStatus::frame_ready && parsed.consumed_bytes == packets[au].size());
+        CHECK(parsed.frame.pbr && parsed.frame.pbr->muted == (au < 3));
+        CHECK(probe.waiting_for_xll() == (au < 3));
+        const auto decoded = decoder.decode(parsed.frame, epoch, start + au * step);
+        CHECK(decoded && decoded.presentation_index == 0 && decoded.presentation_mask == 1);
+        CHECK(decoded.metadata.sources.size() == 2 && decoded.metadata.properties.size() == 2);
+        for (const auto& source : decoded.metadata.sources) {
+            CHECK(source.active && source.points.size() == 1);
+            const auto angle = au % 2 ? 110 : 30;
+            CHECK(source.points.front().azimuth_degrees == (source.object_id == 7 ? -angle : angle));
+        }
+        scenes.push_back(decoded.frame);
+        if (au < 3) {
+            const auto& data = decoded.frame->data();
+            CHECK(data.info.sample_rate == rate && data.info.sample_count == step);
+            CHECK(data.info.epoch == epoch && data.info.start_sample == start + au * step);
+            CHECK(decoded.waveform_count == 0 && data.planes.empty() && data.elements.empty());
+        } else {
+            CHECK(decoded.waveform_count == 2);
+            check_sources(*decoded.frame, au * step, step, Route::surround, rate, multiplier);
+        }
+    }
+#ifdef OOA_TEST_EAR_RENDERER
+    render(scenes, Route::surround, LayoutPreset::surround_5_1, rate, multiplier, 3 * step);
+#endif
+}
+
 } // namespace
 
 int main() try {
@@ -218,6 +285,9 @@ int main() try {
     longest_frame({2, 1, 13}, 96000, 2);
     longest_frame({2, 2, 14}, 192000, 4);
     clock_boundaries();
+    waiting_contract();
+    buffered_scene({2, 0, 12}, 48000, 1);
+    buffered_scene({2, 2, 14}, 192000, 4);
     // An XLL set at 48 kHz cannot supply the 96 kHz declared by the directory.
     const auto mismatch = fixture::frame(512, false, {2, 1, 12});
     const auto parsed = DtsUhdDirectoryProbe{}.probe_frame(mismatch, true);

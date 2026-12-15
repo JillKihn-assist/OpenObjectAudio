@@ -38,9 +38,10 @@ def track(path, *, repeat=1, clock=None, edits=(), edit_version=0, presentations
     units = (raw[6] >> 5) + 1
     shift = raw[6] & 3
     duration_code = (1, 2, 4, 8).index(units)
-    # TS 103 491 Tables B-2..B-8. Round twice the 16-bit PCM size up
-    # to the next transport budget. Count only encoded waveforms.
-    payload_code = (waveforms - 1).bit_length() + duration_code + shift
+    # Table B-4. PBR can put several logical frames in a physical AU.
+    # Reserve at least twice the nominal PCM size and fit every packet.
+    payload_code = max((waveforms - 1).bit_length() + duration_code + shift,
+                       (max(map(len, samples)) - 1).bit_length() - 11)
     flags = (base == 48000) << 7 | shift << 5 | representation << 2
     udts = pack(">BBIB", 4 | duration_code, payload_code << 5 | (presentations - 1), channel_mask, flags)
     # Last StreamIndex bit, ExpansionBoxPresent, one IDTagPresent per AP.

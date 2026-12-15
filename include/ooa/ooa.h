@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 38u
+#define OOA_ABI_MINOR 39u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -916,7 +916,7 @@ typedef struct {
 enum {
     OOA_DTS_DRC_DISABLED, /* DRC off. */
     OOA_DTS_DRC_MISSING,  /* Programme measurement unavailable. */
-    OOA_DTS_DRC_PENDING,  /* Distributed metadata still assembling. */
+    OOA_DTS_DRC_PENDING,  /* Waiting for distributed metadata or PBR audio. */
     OOA_DTS_DRC_DEFAULT,  /* No custom curve for this mode. */
     OOA_DTS_DRC_NONE,     /* Explicit no-compression curve. */
     OOA_DTS_DRC_PRESET,   /* Named preset, bypassed. */
@@ -1666,6 +1666,16 @@ typedef struct {
     ooa_dts_uhd_measurement measurements[16];
     ooa_dts_uhd_drc_profile profiles[3];
 } ooa_dts_uhd_static_metadata;
+/* ABI 1.39. DTS-UHD XLL peak bit rate smoothing, TS 103 491 §6.4.16.
+   With sync_present, sync_offset_bytes locates the sync word within
+   this audio payload and initial_delay_frames is its declared delay.
+   buffer_bytes is the capacity (zero until known), payload_bytes the
+   transmitted audio size, buffered_bytes the retained size after this AU.
+   muted marks a scheduled silent frame during initial acquisition. */
+typedef struct {
+    uint32_t enabled, sync_present, sync_offset_bytes, initial_delay_frames;
+    uint32_t buffer_bytes, payload_bytes, buffered_bytes, muted;
+} ooa_dts_uhd_pbr;
 /* profile identifies the channel decoder label or native UHD XLL. standard_heights confirms four
    reconstructed height signals on this frame. compatibility_fallback reports
    known profile fallback or initial residual recovery, not sample accuracy. */
@@ -1725,6 +1735,10 @@ typedef struct {
        follows the delivered PCM, including ACE lookahead and drain.
        These descriptors leave PCM unchanged. */
     ooa_array uhd_static_metadata;
+    /* ABI 1.39. Check written_size for this entire group. A muted AU
+       keeps its sample interval and object metadata, with base_decoded
+       and scene_bound both zero. All fields are zero outside UHD PBR. */
+    ooa_dts_uhd_pbr uhd_pbr;
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.

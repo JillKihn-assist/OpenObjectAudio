@@ -273,8 +273,8 @@ ooa_status deliver(ooa_dts_reader& r, std::shared_ptr<const ooa::SceneFrame> sce
     info.profile = OOA_SCENE_PROFILE;
     info.intent = intent;
     info.source_known = 1;
-    info.base_decoded = !(metadata.hd_au_flags & OOA_DTS_HD_XLL_MUTED);
-    info.scene_bound = !ace || ace->binding != OOA_DTS_ACE_PARTIAL;
+    info.base_decoded = !metadata.uhd_pbr.muted && !(metadata.hd_au_flags & OOA_DTS_HD_XLL_MUTED);
+    info.scene_bound = !metadata.uhd_pbr.muted && (!ace || ace->binding != OOA_DTS_ACE_PARTIAL);
     if (ace) frame->ace = std::make_unique<ooa_dts_ace_info>(*ace);
     info.sequence = info.access_unit = r.au;
     info.source_byte_offset = r.origin + r.bytes;
@@ -319,6 +319,9 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
             return fail(r, code, stage, scene.error.data(), r.bytes);
         }
         metadata.profile = OOA_DTS_UHD_XLL;
+        if (const auto& p = directory.pbr)
+            metadata.uhd_pbr = {1, p->sync_present, p->sync_offset_bytes, p->initial_delay_frames,
+                                p->buffer_bytes, p->payload_bytes, p->buffered_bytes, p->muted};
         metadata.uhd_presentation_count = static_cast<uint32_t>(directory.presentations.size());
         metadata.uhd_selectable_mask = scene.selectable_mask;
         metadata.uhd_presentation_mask = scene.presentation_mask;
