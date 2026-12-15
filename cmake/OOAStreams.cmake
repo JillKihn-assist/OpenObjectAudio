@@ -239,6 +239,8 @@ if(BUILD_TESTING)
         endforeach()
         add_test(NAME ooa.dts_ace COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/dts_ace.py" $<TARGET_FILE:ooa_streams>)
+        add_test(NAME ooa.dts_ace_mp4 COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/dts_ace_mp4.py" $<TARGET_FILE:ooa_streams>)
     endif()
     if(TARGET ooa_dts_lbr)
         foreach(suite IN ITEMS dts_lbr_lfe dts_lbr_synthesis dts_lbr_tones dts_lbr_residual)

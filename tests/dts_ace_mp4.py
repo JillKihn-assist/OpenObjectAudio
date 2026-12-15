@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Profile 2 MP4 sample boundaries, track selection and coded-order PCM."""
+import argparse
+from dataclasses import replace
+import json
+from pathlib import Path
+from struct import pack, pack_into
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import dts_ace as ace
+from dts_mp4_fixture import Track, mp4, pcm_track
+
+
+def description(mask):
+    # TS 103 491 Table B-2. One presentation, 1024 samples, 48 kHz,
+    # 2048-byte maximum payload, representation 0, no presentation tag.
+    return pack('>BBIBB', 1, 0, mask, 0x80, 0)
+
+
+def track(samples, mask, clock=48000):
+    return Track(samples, ace.N * clock // 48000, 48000, description(mask),
+                 clock, fourcc=b'dtsx', waveforms=bin(mask).count('1'))
+
+
+def pair(stereo=True):
+    return (ace.frame(ace.spectral(stereo, False), stereo),
+            ace.frame(ace.spectral(stereo, True), stereo, sync=False))
+
+
+class AceMovies(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.movie = Path(tmp.name) / 'mix.mp4'
+        self.audio = Path(tmp.name) / 'mix.f32le'
+
+    def invoke(self, action, stream, *options, reject=False):
+        args = [tool, action, 'dts-ace', self.movie]
+        if action == 'decode':
+            args.append(self.audio)
+        result = subprocess.run([*args, '--coded-stream', str(stream), *options], capture_output=True)
+        self.assertEqual(result.returncode, int(reject), (action, stream, result.stderr))
+        if reject:
+            self.assertFalse(self.audio.exists())
+            return
+        return list(map(json.loads, result.stdout.splitlines()))
+
+    def reject(self, movie, stream=0):
+        self.movie.write_bytes(movie)
+        self.invoke('inspect', stream, reject=True)
+        self.invoke('decode', stream, reject=True)
+
+    def check_track(self, source, stream, positions, cut):
+        raw = b''.join(source.samples)
+        reports = self.invoke('inspect', stream)
+        self.assertEqual([row['source_byte'] for row in reports], positions)
+        expected = ace.inspect(tool, raw)
+        self.assertEqual(len(expected), len(positions))
+        for row, au in zip(reports, expected):
+            # offset counts only bytes in the selected elementary stream.
+            self.assertEqual({key: row[key] for key in au}, au)
+        info, pcm = ace.decode(tool, raw)
+        if sys.byteorder == 'big':
+            pcm.byteswap()
+        reference = pcm.tobytes()
+        self.assertEqual(len(reference), source.waveforms * len(positions) * ace.N * 4)
+        for start in (0, cut):
+            options = ['--preroll', str(start)] if start else []
+            summary, = self.invoke('decode', stream, *options)
+            for key in ('channels', 'sample_rate', 'speakers', 'declared_positions'):
+                self.assertEqual(summary[key], info[key])
+            self.assertEqual(summary.get('stream_order'), info.get('stream_order'))
+            self.assertEqual(summary.get('preroll_units', 0), start)
+            self.assertEqual(summary['access_units'], len(positions) - start)
+            self.assertEqual(summary['frames'], (len(positions) - start) * ace.N)
+            self.assertTrue(self.audio.read_bytes() == reference[start * source.waveforms * ace.N * 4:],
+                            f'PCM differs from elementary stream {stream}, cut {start}')
+            self.audio.unlink()
+
+    def test_interleaved_coded_order(self):
+        # The leading PCM track occupies index 0. A partial edit on the
+        # second track must leave the coded samples and their timing intact.
+        tracks = [pcm_track(), replace(track(pair(False) * 2, 1, 96000), edits=((1024, 2880),)),
+                  track(pair() * 2, 6)]
+        for pairs, mask in ((2, 0x3f), (3, 0x7a7), (4, 0x0180a03f)):
+            tracks.append(track((ace.surround(pairs, False), ace.surround(pairs, True)) * 2, mask))
+        for opts in (dict(co64=True), dict(fragmented=True, fragment_size=2, sync='first')):
+            movie, positions = mp4(*tracks, **opts)
+            self.movie.write_bytes(movie)
+            for stream in range(1, len(tracks)):
+                with self.subTest(stream=stream, mode=opts):
+                    self.check_track(tracks[stream], stream, positions[stream], 1)
+            self.reject(movie, 0)
+            self.reject(movie, len(tracks))
+
+    def test_invalid_sibling_preserves_index(self):
+        valid = track(pair(), 6)
+        wrong_duration = replace(valid, ticks=ace.N + 1)
+        for fragmented in (False, True):
+            with self.subTest(fragmented=fragmented):
+                # B.3.2 permits a predictive AU in a separate mdat when unfragmented.
+                movie, positions = mp4(wrong_duration, valid, fragmented=fragmented,
+                                       separate_mdats=not fragmented)
+                self.reject(movie, 0)
+                self.check_track(valid, 1, positions[1], 1)
+                self.invoke('decode', 1, '--preroll', '2', reject=True)
+
+    def test_same_size_masks_and_late_switch(self):
+        # The two pairs share speaker role names, with 45 vs 60 degrees of elevation.
+        first, second = [ace.frame(ace.spectral(True, False), True, mask=m)
+                         for m in (0x20, 0x40000)]
+        for unit, mask, other in ((first, 0xa000, second), (second, 0x30000000, first)):
+            good = track((unit,) * 3, mask)
+            movie, positions = mp4(good, fragmented=True, separate_mdats=True, sync=False)
+            self.movie.write_bytes(movie)
+            self.check_track(good, 0, positions[0], 2)
+            self.reject(mp4(replace(good, samples=(other,)))[0])
+            # Two valid AUs yield PCM before the changed sync header. The
+            # worker must roll back an already partially written output.
+            self.reject(mp4(replace(good, samples=(unit, unit, other)), fragmented=True)[0])
+
+    def test_conflicts(self):
+        sync, pred = pair()
+        valid = track((sync, pred), 6)
+        wrong_rate = ace.frame(ace.spectral(True, False), True, rate=44100)
+        cases = {
+            'two AUs in one sample': replace(valid, samples=(sync + pred,)),
+            'sample ends one byte late': replace(valid, samples=(sync + pred[:1], pred[1:])),
+            'sample ends one byte early': replace(valid, samples=(sync[:-1], sync[-1:] + pred)),
+            'truncated last sample': replace(valid, samples=(sync, pred, pred[:-1])),
+            'wrong time base': replace(valid, clock=90000),
+            'predictive start': replace(valid, samples=(pred, sync)),
+            'waveform count': replace(valid, waveforms=1),
+            'different speaker pair': replace(valid, udts=description(0x18)),
+            'rate disagrees with payload': replace(valid, samples=(wrong_rate,)),
+            'different presentation': replace(valid, udts=description(6)[:6] + b'\x84\0'),
+            'two presentations': replace(valid, udts=b'\x01\x01' + description(6)[2:]),
+            'different profile': replace(valid, fourcc=b'dtsy', udts=bytes.fromhex('0540000000009800')),
+        }
+        for name, broken in cases.items():
+            with self.subTest(case=name):
+                self.reject(mp4(broken)[0])
+        for fragmented in (False, True):
+            # Implicit all-sync declarations conflict with the predictive AU.
+            self.reject(mp4(valid, fragmented=fragmented, sync=False)[0])
+            data, _ = mp4(valid, fragmented=fragmented)
+            self.reject(data.replace(b'mdat', b'free', 1))
+        self.reject(mp4(valid, fragmented=True, fragment_size=1)[0])
+        self.reject(mp4(valid, fragmented=True, separate_mdats=True)[0])
+        data, _ = mp4(replace(valid, samples=pair() * 2), fragmented=True, fragment_size=2)
+        pack_into('>Q', data, data.rindex(b'tfdt') + 8, 2 * ace.N + 1)
+        self.reject(data)
+
+    def test_androidx(self):
+        if not androidx:
+            self.skipTest('optional AndroidX elementary stream')
+        data = androidx.read_bytes()
+        rows = ace.inspect(tool, data)
+        self.assertEqual([i for i, row in enumerate(rows) if row['sync']], [0, 93, 187])
+        samples = tuple(data[r['offset']:r['offset'] + r['bytes']] for r in rows)
+        source = track(samples, 0x0180a03f)
+        for fragmented in (False, True):
+            movie, positions = mp4(pcm_track(), source, fragmented=fragmented, fragment_size=187)
+            self.movie.write_bytes(movie)
+            self.check_track(source, 1, positions[1], 93)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('tool')
+    parser.add_argument('--androidx', type=Path, help='optional demuxed AndroidX DTS-UHD sample')
+    args = parser.parse_args()
+    tool, androidx = args.tool, args.androidx
+    unittest.main(argv=[sys.argv[0]])

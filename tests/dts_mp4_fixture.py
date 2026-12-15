@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Self-authored DTS-UHD Profile 3 MP4s from dts_host_fixture.cpp."""
+"""Sample tables and fragments for DTS-UHD channel and object fixtures."""
 from dataclasses import dataclass
 from pathlib import Path
 from struct import pack
@@ -19,6 +19,8 @@ class Track:
     clock: int = 48000
     edits: tuple[tuple[int, int], ...] = ()
     edit_version: int = 0
+    fourcc: bytes = b"dtsy"
+    waveforms: int = 2
 
 
 def track(path, *, repeat=1, clock=None, edits=(), edit_version=0):
@@ -64,9 +66,9 @@ def _full(kind, body, *, version=0, flags=0):
 def _tables(t, offsets, co64, sync):
     # AudioSampleEntry signals the base clock, including at 88.2/96 kHz.
     base = 48000 if t.udts is None or t.udts[6] & 0x80 else 44100
-    entry = pack(">6xH8xHH4xI", 1, 2, 16, base << 16)
+    entry = pack(">6xH8xHH4xI", 1, t.waveforms, 16, base << 16)
     description = (_box(b"sowt", entry) if t.udts is None
-                   else _box(b"dtsy", entry + _box(b"udts", t.udts)))
+                   else _box(t.fourcc, entry + _box(b"udts", t.udts)))
     tables = _full(b"stsd", _words(1) + description)
     n = len(offsets)  # Empty tables for the fragmented initialization segment.
     tables += _full(b"stts", _words(1, n, t.ticks) if n else _words(0))

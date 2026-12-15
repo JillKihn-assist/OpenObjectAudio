@@ -5,6 +5,7 @@
 #include "../src/dts/hd_objects.hpp"
 #ifdef OOA_HAVE_DTS_ACE
 #include "../src/dts/ace.hpp"
+#include "../src/dts/uhd_mp4.hpp"
 #endif
 #include "../src/dts/xll_bed.hpp"
 #ifdef OOA_HAVE_DTS_CORE
@@ -66,6 +67,33 @@ cli::PacketCodec track_codec(std::string_view name) {
 // packet at a time. Offsets always refer to the selected elementary stream.
 class Input {
     std::ifstream file_;
+#ifdef OOA_HAVE_DTS_ACE
+    std::optional<dts::Mp4Track> ace_track_;
+    std::size_t ace_next_{};
+
+    bool open_ace_track(const char* path, unsigned stream) {
+        file_.open(path, std::ios::binary | std::ios::ate);
+        const auto size = file_.tellg();
+        if (size < 0) throw std::runtime_error("cannot open input");
+        auto movie = dts::read_uhd_mp4(size, [&](std::uint64_t pos, std::span<std::uint8_t> bytes) {
+            file_.seekg(static_cast<std::streamoff>(pos));
+            return bool(file_.read(reinterpret_cast<char*>(bytes.data()), bytes.size()));
+        }, dts::UhdTrackType::ace);
+        if (movie.status == dts::Mp4Result::Status::not_mp4) {
+            file_.close();
+            return false;
+        }
+        if (movie.status != dts::Mp4Result::Status::ok) fail(movie.error_offset, movie.message);
+        const auto track = std::ranges::find(movie.tracks, stream, &dts::Mp4Track::index);
+        if (track == movie.tracks.end()) {
+            for (const auto& entry : movie.all_tracks)
+                if (entry.index == stream && entry.uhd) fail(entry.error_offset, entry.message);
+            throw std::runtime_error("expected a DTS-UHD Profile 2 track");
+        }
+        ace_track_ = std::move(*track);
+        return true;
+    }
+#endif
 #ifdef OOA_HAVE_CODED_TRACK
     std::optional<cli::InputFile> track_;
     cli::Packet packet_;
@@ -79,6 +107,9 @@ public:
 
     Input(const char* path, [[maybe_unused]] std::string_view format,
           [[maybe_unused]] std::optional<unsigned> stream) {
+#ifdef OOA_HAVE_DTS_ACE
+        if (format == "dts-ace" && stream && open_ace_track(path, *stream)) return;
+#endif
 #ifdef OOA_HAVE_CODED_TRACK
         if (stream) {
             // Keep the original sample sequence, including MP4 pre-roll. A
@@ -90,6 +121,8 @@ public:
             packet_ = cli::make_packet();
             return;
         }
+#elif defined(OOA_HAVE_DTS_ACE)
+        if (stream) throw std::runtime_error("expected a DTS-UHD MP4 input");
 #endif
         file_.open(path, std::ios::binary);
         if (!file_) throw std::runtime_error("cannot open input");
@@ -103,6 +136,18 @@ public:
     void read() {
         buffer_.erase(buffer_.begin(), buffer_.begin() + first_);
         first_ = 0;
+#ifdef OOA_HAVE_DTS_ACE
+        if (ace_track_) {
+            end_ = ace_next_ == ace_track_->samples.size();
+            if (end_) return;
+            const auto& sample = ace_track_->samples[ace_next_++];
+            buffer_.resize(sample.size);
+            file_.seekg(static_cast<std::streamoff>(sample.offset));
+            if (!file_.read(reinterpret_cast<char*>(buffer_.data()), sample.size))
+                fail(sample.offset, "cannot read DTS-UHD sample");
+            return;
+        }
+#endif
 #ifdef OOA_HAVE_CODED_TRACK
         if (track_) {
             end_ = !track_->read_demuxed(packet_.get());
@@ -142,6 +187,30 @@ public:
             read();
         }
     }
+#ifdef OOA_HAVE_DTS_ACE
+    const dts::Mp4Sample* ace_sample() const {
+        return ace_track_ ? &ace_track_->samples[ace_next_ - 1] : nullptr;
+    }
+
+    auto parse_ace(DtsUhdProbe& probe, dts::ace::Format& format) {
+        // One complete AU per sample. A short sample cannot borrow bytes
+        // from its neighbour, even when the file stores them back to back.
+        const auto* sample = ace_sample();
+        const auto frame = parse([&](Bytes b, bool end) {
+            return probe.probe_frame(b, end || sample != nullptr);
+        }).frame;
+        auto packet = dts::ace::parse_packet(frame, view().first(frame.frame_bytes), format);
+        if (sample) {
+            const auto& config = ace_track_->entries.front();
+            if (frame.frame_bytes != sample->size || frame.sync_frame != sample->sync ||
+                frame.sample_rate != config.sample_rate ||
+                (frame.sync_frame && !dts::matches_ace_layout(config, packet.layout)))
+                fail(sample->offset, "ACE access unit disagrees with MP4 sample or udts");
+        }
+        format = packet.format;
+        return std::pair{frame, std::move(packet)};
+    }
+#endif
 };
 
 void write_bytes(std::FILE* output, const void* data, std::size_t size) {
@@ -520,10 +589,10 @@ void inspect_ace(Input& input) try {
     DtsUhdProbe probe;
     dts::ace::Format previous;
     while (input.next()) {
-        const auto frame = input.parse([&](Bytes b, bool end) { return probe.probe_frame(b, end); }).frame;
-        const auto packet = dts::ace::parse_packet(frame, input.view().first(frame.frame_bytes), previous);
-        previous = packet.format;
-        std::cout << R"({"offset":)" << input.offset << R"(,"bytes":)" << frame.frame_bytes
+        const auto [frame, packet] = input.parse_ace(probe, previous);
+        std::cout << R"({"offset":)" << input.offset;
+        if (const auto* sample = input.ace_sample()) std::cout << R"(,"source_byte":)" << sample->offset;
+        std::cout << R"(,"bytes":)" << frame.frame_bytes
                   << R"(,"sync":)" << frame.sync_frame << R"(,"sample_rate":)" << frame.sample_rate
                   << R"(,"samples":)" << frame.samples << R"(,"audio_bytes":)" << frame.audio_bytes
                   << R"(,"ace_header_bytes":)" << packet.header_bytes << R"(,"padding_bytes":)" << packet.padding
@@ -561,10 +630,8 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
         ++units;
     };
     while (input.next()) {
-        const auto frame = input.parse([&](Bytes b, bool end) { return probe.probe_frame(b, end); }).frame;
-        const auto packet = dts::ace::parse_packet(frame, input.view().first(frame.frame_bytes), format);
+        const auto [frame, packet] = input.parse_ace(probe, format);
         if (layout.empty()) layout = packet.layout;
-        format = packet.format;
         emit(decoder.decode(packet, frame.sync_frame));
         input.advance(frame.frame_bytes);
     }
@@ -677,6 +744,9 @@ constexpr const char* usage =
 #endif
     "dts-xll INPUT NEW.f32le [--preroll N]\n"
     "Preroll decodes the first N complete access units without writing their PCM.\n"
+#ifdef OOA_HAVE_DTS_ACE
+    "For dts-ace, append --coded-stream N to select MP4 track N in coded order.\n"
+#endif
 #ifdef OOA_HAVE_CODED_TRACK
     "Append --coded-stream N for the original DTS, AC-3, E-AC-3 or TrueHD bytes of MKV/MP4/MOV track N.\n"
     "Uses coded order, including samples outside presentation edits.\n"
@@ -738,14 +808,17 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::optional<unsigned> stream;
-    for (int i = first_option; i < argc; i += 2) {
 #ifdef OOA_HAVE_CODED_TRACK
-        if (!stream && std::string_view(argv[i]) == "--coded-stream") {
+    constexpr bool coded_track = true;
+#else
+    const bool coded_track = ace && !packing;
+#endif
+    for (int i = first_option; i < argc; i += 2) {
+        if (coded_track && !stream && std::string_view(argv[i]) == "--coded-stream") {
             if (parse_count(argv[i + 1], stream)) continue;
             std::cerr << "expected a zero-based stream index\n";
             return 2;
         }
-#endif
         if (decoding && !preroll && std::string_view(argv[i]) == "--preroll") {
             if (parse_count(argv[i + 1], preroll)) continue;
             std::cerr << "expected a non-negative preroll access unit count\n";
@@ -764,7 +837,7 @@ int main(int argc, char** argv) {
 #endif
                 inspect(input, format);
         } else {
-            Input input(argv[3], decoding ? "dts" : format, stream);
+            Input input(argv[3], decoding && !ace ? "dts" : format, stream);
             output = std::fopen(argv[4], "wbx");
             if (!output) throw std::runtime_error("expected a new writable output file");
             std::ostringstream summary;

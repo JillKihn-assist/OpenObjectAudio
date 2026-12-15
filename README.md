@@ -18,7 +18,7 @@ ABI 1.7 增加 [TrueHD 读取器](docs/HOST_API.md#truehd-的-c-接口)。核心
 
 有立体声或 5.1 音箱时，可用 `ooa render input.dts --dts-native-objects --adapt-bed --target 2.0 --output stereo.wav` 导出对象场景。按需将目标改为 `5.1`。ABI 1.22 的[声道床适配](docs/formats/dts.md#适配扬声器布局)保持原有对象定位，按目标布局分配缺少对应扬声器的床声道。
 
-[DTS-UHD Profile 2](docs/formats/dts-uhd.md) 的可选实验性解码器通过 `ooa_streams decode dts-ace input.dtsx audio.f32le` 导出声道混合的波形。用 `--with-dts-ace` 构建。多组立体声保留编码顺序，实际扬声器对及完整信号精度仍待验证。
+[DTS-UHD Profile 2](docs/formats/dts-uhd.md) 的可选实验性解码器通过 `ooa_streams decode dts-ace input.dtsx audio.f32le` 导出声道混合的波形。普通和分片 MP4 可追加 `--coded-stream N` 选轨。用 `--with-dts-ace` 构建。多组立体声保留编码顺序，实际扬声器对及完整信号精度仍待验证。
 
 从 ABI 1.17 起，构建 SDK 时可通过 [`--with-dts-core`](docs/SDK_BUILD.md#原生-dts-core) 启用[原生 Core 解码](docs/formats/dts.md#原生-core-与-xll-残差)。宿主显式选择 Core、带 Core 残差的 XLL 主床、固定 7.1.4 或 HD 对象。四者均可在没有 FFmpeg 的构建中处理裸流。[`--with-dts-vq`](docs/SDK_BUILD.md#原生-dts-core) 另外启用 ADPCM、高频矢量量化和 XLL 低频残差。原生读取器可在检查点保留预测和合成历史。ABI 1.19 增加 DTS-ES 后中置和 96/24 呈现，XLL 主床可重建双频带的 192 kHz PCM。ABI 1.20 的 [DTS-HD HRA](docs/formats/dts.md#原生-dts-hd-hra) 在 VQ 构建中解码 XBR、外置 XXCH 及受支持的 X96 组合。ABI 1.21 增加[原生 DTS Express](docs/formats/dts.md#原生-dts-express)，只需标准表即可解码支持范围内的独立 LBR 音轨。
 

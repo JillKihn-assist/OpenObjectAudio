@@ -47,7 +47,7 @@
 | [DTS-UHD XLL 点对象](formats/dts-uhd-objects.md) | 独立于 FFmpeg。32、44.1、48、64、88.2、96 kHz，单呈现，[16–24 个有效位的单频带 XLL](formats/dts.md#xll-采样精度)，描述符 17 的直接声、类型 6 点声源、[类型 7 的索引判定和点停用与恢复](formats/dts-uhd-objects.md#单声道多点对象)和[嵌套对象组](formats/dts-uhd-objects.md#对象组)。[按 ID 选择](formats/dts-uhd-objects.md#选择对象和组)支持 1–32 项，活动对象可共用波形。逻辑块与波形绑定、跨帧继承、位置与增益更新、扬声器输出或 48 kHz 双耳输出 | 单位球、32 个显式平滑码。位宽双解、未登记的新点及反射声仍待验证。显式呈现增益仅供检查。限自写码流验证。商业编码器互通、完整 Profile 3、DTS-HD 私有动态对象仍待验证 |
 | [DTS-UHD MP4](formats/dts-uhd-objects.md#mp4-和分片-mp4) | 完整 CLI 读取普通或分片 MP4 的单呈现 `dtsy` 点对象，支持 44.1、48、88.2、96 kHz、交织选轨和多段编辑 | 自包含文件、连续媒体时钟、单一配置。`dtsx` 仅报告配置。C 读取器接收解封装后的访问单元 |
 | [DTS-UHD 随机访问](formats/dts-uhd-objects.md#按区间导出) | ABI 1.10 工作线程副本、C++20 宿主索引和 CLI 范围导出。裸流、普通和分片 MP4，与顺序输出逐样本对照 | 已建索引的 XLL 点对象，双耳限 48 kHz 固定头位。动态头姿待验证。原生 Core/HD 快照见上行 |
-| [DTS-UHD 声道混合](formats/dts-uhd.md) | 默认检查 FTOC。可选 `ooa_streams` 实验性 ACE 解码，单流集、44.1/48 kHz、自写 1/2/6/8/10 路波形和 234 AU 外部测试 | 按编码顺序输出。掩蔽估算和多个立体声对的绑定仍待独立参考。限裸流工具，宿主 C ABI 与 Profile 3 对象路径保持独立 |
+| [DTS-UHD 声道混合](formats/dts-uhd.md) | 默认检查 FTOC。可选 `ooa_streams` 实验性 ACE 解码，单流集、44.1/48 kHz、自写 1/2/6/8/10 路波形和 234 AU 外部测试 | 按编码顺序输出。掩蔽估算和多个立体声对的绑定仍待独立参考。工具支持裸流和 48 kHz 普通及分片 MP4 的编码顺序，宿主 C ABI 与 Profile 3 对象路径保持独立 |
 | [AC-4](formats/ac4.md)、[MPEG-H](formats/mpegh.md) | 分别检查公共 TOC 前缀、MHAS 包头与载荷边界 | 音频解码与对象重构待实现 |
 | [IEC 61937](TRANSPORT_API.md) | C ABI 1.0，AC-3、E-AC-3/JOC、DTS Core、DTS-HD、TrueHD MAT 离线封装与排空 | 原始编码内容随载波保留。实时 MAT 2.0 编码与 HDMI 硬件直通待验 |
 | macOS HDMI / DisplayPort | [`ooa_hdmi --check`](formats/hdmi.md) 核对载波、物理和虚拟格式，区分当前及可用路线 | 候选描述符用于诊断，无法证明接收端已经解码 |

@@ -35,7 +35,8 @@ struct UhdFormat {
         static constexpr std::uint64_t max_samples = 1u << 24;
     };
     struct Extent { std::uint64_t begin, end; };
-    std::vector<Extent> media;
+    UhdTrackType type;
+    std::vector<Extent> media{};
     static constexpr auto composition_error = "composition offsets in a DTS-UHD track";
 
     static bool selected(const File& file) { return file.uhd_entry_seen; }
@@ -47,8 +48,8 @@ struct UhdFormat {
         return summary.uhd;
     }
 
-    static void configure(Track& track, Mp4Summary& summary, const std::vector<Box>& info,
-                          const std::vector<Box>& entries) {
+    void configure(Track& track, Mp4Summary& summary, const std::vector<Box>& info,
+                   const std::vector<Box>& entries) const {
         const auto& entry = entries.front();
         if (!summary.track_id || summary.handler != "soun" || !find(info, code("smhd")))
             invalid(entry.offset, "invalid DTS-UHD sound track");
@@ -64,10 +65,18 @@ struct UhdFormat {
         local_media(info, config.data_reference_index, entry.offset);
         if (track.timescale % config.clock_rate)
             invalid(entry.offset, "DTS-UHD timescale must be a multiple of the base clock");
-        if (config.sample_rate > 2 * config.clock_rate)
-            fail(Issue::unsupported, entry.offset, "DTS-UHD XLL sampling multiplier exceeds 2");
-        if (config.profile != 3 || config.presentations != 1 || config.stream_index || config.representation != 6)
-            fail(Issue::unsupported, entry.offset, "expected one DTS-UHD Profile 3 3D object presentation");
+        if (type == UhdTrackType::ace) {
+            // F.2.3 fixes a single main stream at 48 kHz with 1,024 ticks.
+            // parse_uhd_config checks that tuple. Accept a channel mask
+            // with exactly one presentation under the Annex B count rule.
+            if (config.profile != 2 || config.presentations != 1 || config.representation != 0)
+                fail(Issue::unsupported, entry.offset, "expected one DTS-UHD Profile 2 channel presentation");
+        } else {
+            if (config.sample_rate > 2 * config.clock_rate)
+                fail(Issue::unsupported, entry.offset, "DTS-UHD XLL sampling multiplier exceeds 2");
+            if (config.profile != 3 || config.presentations != 1 || config.stream_index || config.representation != 6)
+                fail(Issue::unsupported, entry.offset, "expected one DTS-UHD Profile 3 3D object presentation");
+        }
         track.entries.push_back(config);
     }
 
@@ -126,7 +135,7 @@ struct UhdFormat {
 };
 } // namespace
 
-Mp4File read_uhd_mp4(std::uint64_t size, const mp4::ReadAt& read) {
-    return mp4::read_index<UhdFormat>(size, read, {});
+Mp4File read_uhd_mp4(std::uint64_t size, const mp4::ReadAt& read, UhdTrackType type) {
+    return mp4::read_index(size, read, {}, UhdFormat{type});
 }
 } // namespace ooa::dts

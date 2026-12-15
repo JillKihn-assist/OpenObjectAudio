@@ -2,7 +2,7 @@
 
 [ETSI TS 103 491 V1.2.1 附录 F.2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=269) 的 Profile 2 使用一个完整声道混合，最多九路全频和一路 LFE。声道位置由掩码声明。通用混合中的独立信号与运动轨迹见 [XLL 点对象](dts-uhd-objects.md)。
 
-## 裸流工具
+## 码流工具
 
 `ooa_streams inspect dts-uhd INPUT` 检查帧目录（FTOC）和时钟，按声明长度跳过元数据及音频。此命令可在默认构建中使用。
 
@@ -12,9 +12,13 @@
 ooa_streams inspect dts-ace input.dtsx
 ooa_streams decode dts-ace input.dtsx audio.f32le
 ooa_streams decode dts-ace input.dtsx tail.f32le --preroll 93
+ooa_streams inspect dts-ace input.mp4 --coded-stream 1
+ooa_streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 ```
 
 `inspect dts-ace` 在 FTOC 之后继续核对元数据、流组成、带宽、各段长度和填充。同步帧列出布局。预测帧继承最近的配置。频谱、低频和时域信号由 `decode` 检查和恢复。输入须从同步帧开始。解码错误会报告当前 AU 的字节偏移，撤销本次创建的文件。
+
+普通 MP4 和分片 MP4 用 `--coded-stream N` 选择从零开始的文件轨道序号，计入视频及其他音轨。[原生索引](../../src/dts/uhd_mp4.cpp)核对 `dtsx`、`udts`、本地媒体范围与连续解码时间。接受单呈现、表示类型 0、48 kHz 和每样本 1,024 个采样点。呈现数按附录 B 的编码值加一解释。每个 MP4 样本应恰好包含一个 AU，样本表或分片标志应与同步字一致。每个同步帧的声道掩码按角色和仰角核对。检查结果中 `offset` 按选定轨道的裸流字节计，`source_byte` 为文件内的样本起点。输出保留全部编码样本，含编辑列表以外的预卷。
 
 `decode` 生成小端交织 float32 PCM，摘要标记为 `native_ace_experimental`。每 AU 交付每声道 1,024 个样本。下一帧为前一帧提供窗重叠与低频插值所需的样本，首帧只建立历史，末帧按相同窗长零延拓后交付一次。`--preroll N` 解码并丢弃前 N 个 AU 的输出，保留滤波和预测历史。时间按编码流计，容器裁剪与编辑另行处理。全频输出按 2⁻¹⁵ 换算，低频按其量化步长还原。样本保留浮点峰值，绝对电平仍待独立参考验证。
 
@@ -71,7 +75,10 @@ ooa_streams decode dts-ace input.dtsx tail.f32le --preroll 93
 ```sh
 ffmpeg -i sample_dts_uhd.ts -map 0:0 -c copy -f data input.dtsx
 python3 -B tests/dts_ace.py build/ooa_streams --androidx input.dtsx
+python3 -B tests/dts_ace_mp4.py build/ooa_streams --androidx input.dtsx
 ```
+
+[容器测试](../../tests/dts_ace_mp4.py)将自写信号和可选的 AndroidX 裸流分别封入普通与分片 MP4，比对完整解码及预卷后的 PCM 字节。覆盖多轨交织、错误同级轨、单字节样本边界偏移、错误同步标志、解码时间跳变与仰角冲突。
 
 AndroidX 裸流中 3 个同步帧均声明 5.1.4，与 TS 描述符中的掩码一致。解码交付 239,616 帧 48 kHz PCM，10 条信号均非静音。第 1、93、187、233 个 AU 起的预卷结果与顺序解码逐字节相同。0.2 至 1.7 秒内的 LFE 以 30 Hz 为主，投影峰值约 0.0993。
 

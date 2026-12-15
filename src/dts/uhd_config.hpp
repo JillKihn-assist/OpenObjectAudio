@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <ooa/speaker_layout.hpp>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -29,5 +31,9 @@ struct UhdConfigResult {
 // entry starts immediately after the sample entry box header.
 [[nodiscard]] UhdConfigResult parse_uhd_config(std::string_view fourcc,
                                               std::span<const std::uint8_t> entry) noexcept;
+
+// Compare the declared ACE layout to the selected Profile 2 sample entry.
+// This checks speaker identities independently of coded stream order.
+[[nodiscard]] bool matches_ace_layout(const UhdConfig& config, std::span<const Speaker> layout) noexcept;
 
 } // namespace ooa::dts

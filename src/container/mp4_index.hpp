@@ -163,7 +163,7 @@ struct Parser {
     using Track = typename Format::Track;
     using Sample = typename Format::Sample;
     using Limits = typename Format::Limits;
-    Format format{};
+    Format& format;
     std::uint64_t file_size;
     const Limits& limits;
     File& file;
@@ -172,8 +172,8 @@ struct Parser {
     std::map<std::uint32_t, std::uint64_t> next_time; // track_ID -> end of its samples so far
     std::set<std::uint32_t> dropped;                  // track_ID of audio tracks a fragment made unreadable
 
-    Parser(std::uint64_t size, const Limits& bounds, File& result)
-        : file_size(size), limits(bounds), file(result) {}
+    Parser(Format& adapter, std::uint64_t size, const Limits& bounds, File& result)
+        : format(adapter), file_size(size), limits(bounds), file(result) {}
 
     // An audio track whose fragment breaks a limit or a rule of its own is
     // dropped with the reason in its summary; the other tracks stay readable.
@@ -542,10 +542,11 @@ struct Parser {
 };
 
 template<class Format>
-typename Format::File read_index(std::uint64_t file_size, const ReadAt& read, const typename Format::Limits& limits) {
+typename Format::File read_index(std::uint64_t file_size, const ReadAt& read,
+                                 const typename Format::Limits& limits, Format format = {}) {
     typename Format::File file;
     try {
-        Parser<Format> parser{file_size, limits, file};
+        Parser<Format> parser{format, file_size, limits, file};
         auto load = [&](std::uint64_t offset, std::uint64_t size) {
             if (size > limits.max_box_bytes) fail(Issue::unsupported, offset, "box larger than the limit");
             std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));

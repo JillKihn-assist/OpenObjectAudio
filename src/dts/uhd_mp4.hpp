@@ -52,8 +52,12 @@ struct Mp4File : Mp4Result {
     bool uhd_entry_seen{};
 };
 
-// Index only. The elementary reader validates each access unit on consumption.
+enum class UhdTrackType { objects, ace };
+
+// Index only. Keep other profiles visible in all_tracks but only index
+// samples for the requested decoder. The caller verifies each access unit.
 Mp4File read_uhd_mp4(std::uint64_t size,
-                     const std::function<bool(std::uint64_t, std::span<std::uint8_t>)>& read);
+                     const std::function<bool(std::uint64_t, std::span<std::uint8_t>)>& read,
+                     UhdTrackType type = UhdTrackType::objects);
 
 } // namespace ooa::dts

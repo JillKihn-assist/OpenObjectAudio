@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/dts/uhd_config.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -104,6 +105,40 @@ void layouts() {
     }
 }
 
+void ace_layouts() {
+    using enum ooa::SpeakerRole;
+    const auto high = parse_uhd_config("dtsx", entry({1, 0, 1, 0x80, 0xa0, 0x3f, 0x80, 0}, 10));
+    const auto top = parse_uhd_config("dtsx", entry(channels, 10));
+    CHECK(high && top);
+    auto mix = ooa::make_layout(ooa::LayoutPreset::surround_5_1);
+    CHECK(!matches_ace_layout(high.config, mix));
+    mix.push_back({top_front_left, ooa::PolarPosition{45, 45}});
+    mix.push_back({top_front_right, ooa::PolarPosition{-45, 45}});
+    mix.push_back({top_rear_left, ooa::PolarPosition{135, 45}});
+    mix.push_back({top_rear_right, ooa::PolarPosition{-135, 45}});
+    CHECK(matches_ace_layout(high.config, mix));
+    CHECK(!matches_ace_layout(top.config, mix));
+    for (std::size_t i = 6; i < mix.size(); ++i) mix[i].position->elevation = 60;
+    CHECK(!matches_ace_layout(high.config, mix));
+    CHECK(matches_ace_layout(top.config, mix));
+    std::ranges::reverse(mix);
+    CHECK(matches_ace_layout(top.config, mix));
+    mix.front().position.reset();
+    CHECK(!matches_ace_layout(top.config, mix));
+
+    const auto surround = parse_uhd_config("dtsx", entry({1, 0, 0, 0, 7, 0xa7, 0x80, 0}, 8));
+    CHECK(surround);
+    ooa::SpeakerLayout sides{{centre, {}}, {front_left, {}}, {front_right, {}}, {lfe, {}},
+                             {side_left, {}}, {side_right, {}}, {rear_left, {}}, {rear_right, {}}};
+    CHECK(matches_ace_layout(surround.config, sides));
+    sides[3].role = lfe2;
+    CHECK(!matches_ace_layout(surround.config, sides));
+    sides[3].role = lfe;
+    sides[4].role = surround_left;
+    sides[5].role = surround_right;
+    CHECK(!matches_ace_layout(surround.config, sides));
+}
+
 void presentation_tags() {
     // 44.1 kHz x8, 32 presentations. Only indices 0 and 31 carry IDs.
     Bytes body{7, 0xdf, 0, 0, 0, 0, 0x7f, 0xe0, 0, 0, 0, 0x7f};
@@ -194,6 +229,7 @@ void audio_sample_entry() {
 int main() try {
     profiles();
     layouts();
+    ace_layouts();
     presentation_tags();
     box_boundaries();
     audio_sample_entry();

@@ -27,7 +27,7 @@ ooa render film.mp4 --stream 1 --target 7.1.4 --output room.wav
 
 [ETSI TS 103 491 附录 B](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=251) 定义了样本条目和同步规则。当前文件读取器支持自包含的 `dtsy` 音轨，含一个 `udts` 配置、一个主流和一个呈现，`RepresentationType=6`。单个文件须包含初始化段和所需的媒体数据。配置中的 `decoder_profile=3` 表示容器声明，帧的 `dts_profile=9` 表示 C API 的 `OOA_DTS_UHD_XLL`。
 
-- `tracks` 分开列出声明的采样率、波形数和 MP4 样本数。候选轨经首个访问单元的解码和对象绑定后，报告 `codec_supported=true` 和 `probe=first_access_unit`。完整性检查需执行 `inspect`。Profile 2 的 `dtsx` 可显示配置，裸流另有[实验性 ACE 解码](dts-uhd.md)。
+- `tracks` 分开列出声明的采样率、波形数和 MP4 样本数。候选轨经首个访问单元的解码和对象绑定后，报告 `codec_supported=true` 和 `probe=first_access_unit`。完整性检查需执行 `inspect`。Profile 2 的 `dtsx` 可显示配置，码流工具支持[裸流与 MP4 的实验性 ACE 解码](dts-uhd.md)。
 - 每个 MP4 样本对应一个完整访问单元。读取器检查样本在 `mdat` 内的范围、时长、同步标记和实际帧数据。每个轨道分片在各个 `mdat` 中使用的首帧都须同步。分片之间保留对象平滑历史。`source_byte` 和错误诊断中的 `byte` 使用文件字节位置。
 - `decode_time` 采用 `time_base` 的媒体刻度，`start_sample` 与对象更新采用 PCM 样本。媒体时钟须为 44.1 或 48 kHz 基准时钟的整数倍。PCM 采样率可以是基准值或两倍。例如，48 kHz 基准上 1,024 个周期的 96 kHz 音频产生 2,048 帧 PCM。
 - 当前媒体时间轴从零开始且连续。支持按时间顺序排列、互不重叠的等速媒体编辑。渲染保留预测和平滑所需的前序帧，补偿双耳延迟后按半开区间导出。空白插入、倒序、重复片段、外部媒体引用、分离的网络分片和多流组合留待后续支持。
