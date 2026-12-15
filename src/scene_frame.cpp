@@ -229,7 +229,9 @@ FrameError validate_mixes(const SceneElement& element, const std::unordered_set<
                           std::uint32_t sample_count) {
     const auto* bed = std::get_if<DirectSpeakers>(&element.content);
     const auto* hoa = std::get_if<HoaScene>(&element.content);
-    if ((!bed || !bed->iamf_gains.empty()) && (!hoa || !hoa->iamf_gains.empty()))
+    const auto* point = std::get_if<MonoObject>(&element.content);
+    if ((!bed || !bed->iamf_gains.empty()) && (!hoa || !hoa->iamf_gains.empty()) &&
+        (!point || !point->iamf_gains.empty()))
         return FrameError::invalid_layout_mix;
     std::uint32_t begin = 0, end = 0;
     for (const auto& mix : element.layout_mixes) {
@@ -250,6 +252,7 @@ FrameError validate_mixes(const SceneElement& element, const std::unordered_set<
             if (term.output >= mix.layout.size() || !std::isfinite(term.gain))
                 return FrameError::invalid_layout_mix;
             if (!signals.contains(term.signal)) return FrameError::unknown_signal;
+            if (point && term.signal != point->signal) return FrameError::invalid_layout_mix;
         }
     }
     return FrameError::none;
@@ -294,10 +297,10 @@ FrameError validate_frame(const SceneFrameData& data, const ObjectSmoothing& smo
             if (!signals.contains(object->signal)) return FrameError::unknown_signal;
             const auto error = validate_object(*object, info.start_sample, info.start_sample + info.sample_count);
             if (error != FrameError::none) return error;
-            if (coefficient != smoothing.end()) {
+            if (coefficient != smoothing.end() || !element.layout_mixes.empty()) {
                 const auto physical = [](const ObjectMotion& m) { return std::holds_alternative<PhysicalRamp>(m); };
                 if (!physical(object->initial) || !std::all_of(object->updates.begin(), object->updates.end(), physical))
-                    return FrameError::invalid_motion;
+                    return element.layout_mixes.empty() ? FrameError::invalid_motion : FrameError::invalid_layout_mix;
             }
         } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
             if (bed->signals.size() != bed->layout.size() || !valid_bed_layout(*bed))

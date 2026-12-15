@@ -455,6 +455,30 @@ class StreamFiles(unittest.TestCase):
                 self.assertEqual((sparse['begin'], sparse['end']), (512, 1024))
                 self.assertEqual(sparse['terms'], [dict(signal_id=769, output=0, gain=16423 / 32768)])
 
+    def test_uhd_point_exception_columns_and_shared_waveform(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        def inspect(name):
+            return self.invoke('dts-uhd-objects', (self.src.parent / name).read_bytes())
+
+        frames = inspect('point-rem.dtsuhd')
+        for frame in frames:
+            for source in frame['objects']:
+                for mix in source['layout_mixes']:
+                    for term in mix['terms']:
+                        self.assertEqual(term['signal_id'], source['signal_id'])
+        self.assertEqual([len(o['layout_mixes'][1]['terms']) for o in frames[1]['objects']], [1, 0])
+
+        # Slot 0 carries the shared stereo exception even during a period
+        # in which its own panning point is not active.
+        frame = inspect('multipoint-rem-smooth.dtsuhd')[1]
+        sources = sorted(frame['objects'], key=lambda o: o['source_index'])
+        self.assertFalse(sources[0]['points'][0]['active'])
+        self.assertEqual([s['gain_smoothing'] for s in sources], [0.9999] * 5)
+        for tick, count in enumerate((2, 1)):
+            mixes = [s['layout_mixes'][tick] for s in sources]
+            self.assertEqual([len(m['terms']) for m in mixes], [count, 0, 0, 0, 0])
+            self.assertEqual({t['signal_id'] for t in mixes[0]['terms']}, {769})
+
     def test_uhd_hoa(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)
         def read(name):

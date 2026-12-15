@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 32u
+#define OOA_ABI_MINOR 33u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -371,10 +371,12 @@ typedef struct {
     const float* samples;
     uint32_t sample_count, sample_stride;
 } ooa_signal_view;
-/* ABI 1.31. For one channel bed or HOA element, replace the full-band
-   contribution over [begin,end) samples relative to the frame. Each term
-   names a frame signal and an index in the output speaker array. Its
-   signed linear gain includes the source gain. No LFE in the mix bus. */
+/* ABI 1.31. Replace the full-band contribution of a channel bed or HOA
+   element over [begin,end) samples relative to the frame. Each term names
+   a frame signal and an index in the output speaker array. Its signed
+   linear gain includes the source gain. No LFE in the mix bus.
+   ABI 1.33 also accepts OOA_OBJECT with only OOA_PHYSICAL_LINEAR motions
+   and no IAMF gains. Each term must use the object's own signal. */
 typedef struct {
     uint32_t struct_size, output;
     uint64_t signal_id;
@@ -421,12 +423,20 @@ typedef struct {
        including the last gain when lambda is zero. Missing terms decay
        toward zero while their signals remain available. A missing signal
        drops its history. Unmatched intervals use ordinary rendering and
-       clear this element's matrix history. */
+       clear this element's matrix history.
+       ABI 1.33 physical objects use one gain history for both panning
+       and matching layout mixes. Mix gains replace the panner targets,
+       including the motion gain. */
     double gain_smoothing;
     /* ABI 1.29. Start this element's smoothing from zero at the start
        of this frame, even if its ID occurred in the preceding frame. */
     uint32_t reset_gain_history;
-    ooa_array layout_mixes; /* ABI 1.31. ooa_layout_mix, valid while the frame lives. */
+    /* ABI 1.31. ooa_layout_mix, valid while the frame lives.
+       ABI 1.33 DTS-UHD type 6 points each carry their own signal's row.
+       For type 7, slot zero holds the shared waveform's row even when
+       temporarily inactive. Other slots carry empty rows for the same
+       layouts and intervals so the renderer sums the shared feed once. */
+    ooa_array layout_mixes;
 } ooa_element_view;
 /* PHYSICAL_LINEAR uses Cartesian x right, y front, z up; ADM_POLAR uses
    azimuth in degrees (left positive), elevation in degrees, and distance;
@@ -713,8 +723,8 @@ typedef struct {
 } ooa_element_desc;
 /* Capability queries for OOA_CAP_DTS_UHD_OBJECTS, OOA_CAP_SCENE_RENDER
    and OOA_CAP_SCENE_BINAURAL accept OOA_FRAME_GAIN_SMOOTHING,
-   OOA_SCENE_CLONEABLE, OOA_FRAME_RESET_GAIN_HISTORY and
-   OOA_LAYOUT_MIX_SMOOTHING.
+   OOA_SCENE_CLONEABLE, OOA_FRAME_RESET_GAIN_HISTORY,
+   OOA_LAYOUT_MIX_SMOOTHING and OOA_POINT_LAYOUT_MIXES.
    DTS-UHD also accepts one optional selection (OOA_DTS_SELECT_OBJECTS or
    OOA_DTS_SELECT_UHD_PRESENTATION) and at most one flag each from
    OOA_DTS_UHD_INDEX_*, OOA_DTS_UHD_SCALE_* and OOA_DTS_UHD_NEW_POINT_*.
@@ -813,7 +823,11 @@ enum {
        layout_mixes. Do not set in ooa_render_config. */
     OOA_FRAME_LAYOUT_MIXES = 268435456u,
     /* ABI 1.32. Query only. Per-sample smoothing of layout mix gains. */
-    OOA_LAYOUT_MIX_SMOOTHING = 536870912u
+    OOA_LAYOUT_MIX_SMOOTHING = 536870912u,
+    /* ABI 1.33. Query only. Physical point layout mixes, including DTS-UHD
+       type 6 and 7 rendering exceptions. For frame_create continue to
+       require OOA_FRAME_LAYOUT_MIXES and the flags for any smoothing. */
+    OOA_POINT_LAYOUT_MIXES = 1073741824u
 };
 typedef struct {
     uint32_t struct_size, required_flags;

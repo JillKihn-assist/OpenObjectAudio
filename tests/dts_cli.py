@@ -94,7 +94,7 @@ def rem_targets(bed, smooth):
         yield [[gain * coefficient for coefficient in row] for row in rows]
 
 
-def rem_stereo(bed, targets, coefficients):
+def rem_pcm(input_count, targets, coefficients):
     """Closed form for each 512-sample step, continuous across access units."""
     levels = [[0.0] * len(row) for row in targets[0]]
     for tick, target in enumerate(targets):
@@ -103,7 +103,7 @@ def rem_stereo(bed, targets, coefficients):
             decay = coefficients[tick // 2] ** (n + 1)
             levels = [[b + (a - b) * decay for a, b in zip(start, end)]
                       for start, end in zip(initial, target)]
-            inputs = xll_inputs(6 if bed else 2, (tick % len(TICK_GAINS)) * 512 + n)
+            inputs = xll_inputs(input_count, (tick % len(TICK_GAINS)) * 512 + n)
             yield [sum(x * w for x, w in zip(inputs, row)) for row in levels]
 
 
@@ -1085,7 +1085,7 @@ class DtsCliTests(unittest.TestCase):
                 self.assertEqual([r["elements"] for r in rendered if r["type"] == "frame"],
                                  [r["elements"] for r in frames])
                 self.assertEqual([len(plane) for plane in pcm], [3072 * repeats] * 2)
-                for i, stereo in enumerate(rem_stereo(bed, targets, coefficients)):
+                for i, stereo in enumerate(rem_pcm(6 if bed else 2, targets, coefficients)):
                     samples = (pcm[0][i], pcm[1][i])
                     self.assertLess(max(abs(a - b) for a, b in zip(samples, stereo)), 1e-7, f"sample {i}")
                 # A matching exception supersedes bed adaptation. Other
@@ -1093,6 +1093,92 @@ class DtsCliTests(unittest.TestCase):
                 self.assertEqual(self.render(path, "2.0", *args, "--adapt-bed")[2], pcm)
                 normal = self.render(self.work / f"{plain}.dtsuhd", "5.1", *args)[2]
                 self.assertEqual(self.render(path, "5.1", *args)[2], [plane * repeats for plane in normal])
+
+    def test_uhd_point_mixes_follow_their_own_waveforms(self):
+        supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 33
+        self.assertIs(self.caps["dts_uhd_point_rem"], supported)
+        path = self.work / "point-rem.dtsuhd"
+        if not supported:
+            self.assertFalse(self.invoke("inspect", path, code=1).stdout)
+            return
+        # Type 6 sends the same stereo matrix as the two-input HOA case.
+        # Each element receives only its own column, including empty columns.
+        targets = list(rem_targets(bed=False, smooth=True))
+        coefficients = (0.9999, 0.9999, 0)
+        frames = [r for r in rows(self.invoke("inspect", path).stdout) if r["type"] == "frame"]
+        self.assertEqual([f["start_sample"] for f in frames], [0, 1024, 2048])
+        for au, frame in enumerate(frames):
+            self.assertEqual(frame["signal_ids"], [769, 770])
+            elements = {e["id"]: e for e in frame["elements"]}
+            self.assertEqual(set(elements), {1793, 1794})
+            for channel in range(2):
+                element = elements[1793 + channel]
+                self.assertEqual(element["signals"], [769 + channel])
+                self.assertEqual(element.get("gain_smoothing", 0), coefficients[au])
+                mixes = element["layout_mixes"]
+                self.assertEqual([(m["begin"], m["end"]) for m in mixes], [(0, 512), (512, 1024)])
+                for tick, mix in enumerate(mixes, 2 * au):
+                    expected = [{"signal_id": 769 + channel, "output": output, "gain": row[channel]}
+                                for output, row in enumerate(targets[tick]) if row[channel]]
+                    self.assertEqual(mix["terms"], expected)
+        if not self.features["scene_render"]:
+            return
+        rendered, _, stereo = self.render(path, "2.0")
+        self.assertEqual([r["elements"] for r in rendered if r["type"] == "frame"],
+                         [r["elements"] for r in frames])
+        _, _, surround = self.render(path, "5.1")
+        self.assertEqual([len(p) for p in stereo + surround], [3072] * 8)
+        # On a nonmatching layout the two points retain FL and FR.
+        direct = [((gain, 0), (0, gain)) for gain in TICK_GAINS]
+        for planes, matrix in ((stereo, targets), (surround, direct)):
+            for i, (left, right) in enumerate(rem_pcm(2, matrix, coefficients)):
+                self.assertAlmostEqual(planes[0][i], left, delta=1e-7)
+                self.assertAlmostEqual(planes[1][i], right, delta=1e-7)
+            for plane in planes[2:]:
+                self.assertLess(max(map(abs, plane)), 1e-7)
+
+    def test_uhd_multipoint_routes_the_shared_signal_once(self):
+        if not self.caps["dts_uhd_point_rem"]:
+            self.skipTest("requires UHD point rendering exceptions")
+        # All five points share one waveform. At tick 3 only 5.0 has an
+        # exception, so the three active points play at FL, FR, FL in stereo.
+        normal = (GAIN, -GAIN)
+        full = (1, 1, 1, 0, 1, 1)
+        sparse = (1, 1, 0, 0, 1, 0)
+        stereo = (normal, normal[::-1], normal[::-1], (2, 1), normal, normal)
+        surround = (full, sparse, sparse, (0, 0, -1, 0, 0, 0), full, full)
+        for name, decay in (("multipoint-rem", 0), ("multipoint-rem-smooth", 0.9999)):
+            path = self.work / f"{name}.dtsuhd"
+            frames = [r for r in rows(self.invoke("inspect", path).stdout) if r["type"] == "frame"]
+            self.assertEqual(len(frames), 3)
+            for au, frame in enumerate(frames):
+                self.assertEqual(frame["signal_ids"], [769])
+                elements = {e["id"]: e for e in frame["elements"]}
+                for slot in range(5):
+                    point = elements[1793 + slot]
+                    self.assertEqual(point["signals"], [769])
+                    self.assertEqual(point.get("gain_smoothing", 0), decay)
+                    mixes = point["layout_mixes"]
+                    self.assertEqual(len(mixes), 2)
+                    for tick, mix in enumerate(mixes, 2 * au):
+                        roles = [2, 0, 1, 4, 5] if tick == 3 else [0, 1]
+                        self.assertEqual([s["role"] for s in mix["speakers"]], roles)
+                        gains = (-1,) if tick == 3 else stereo[tick]
+                        terms = [{"signal_id": 769, "output": ch, "gain": gain * TICK_GAINS[tick]}
+                                 for ch, gain in enumerate(gains)] if slot == 0 else []
+                        self.assertEqual(mix["terms"], terms)
+            if not self.features["scene_render"]:
+                continue
+            for layout, routing in (("2.0", stereo), ("5.1", surround)):
+                with self.subTest(layout=layout, decay=decay):
+                    _, _, pcm = self.render(path, layout)
+                    self.assertEqual([len(p) for p in pcm], [3072] * len(routing[0]))
+                    # Identical coefficients let us sum the per-point targets
+                    # before solving the continuous response over each step.
+                    targets = [[(weight * gain,) for weight in row] for row, gain in zip(routing, TICK_GAINS)]
+                    for i, expected in enumerate(rem_pcm(1, targets, (decay,) * 3)):
+                        error = max(abs(p[i] - v) for p, v in zip(pcm, expected))
+                        self.assertLess(error, 1e-7, f"sample {i}")
 
     def test_hoa_signal_identities_and_speaker_mix(self):
         supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 30

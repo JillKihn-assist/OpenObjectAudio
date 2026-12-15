@@ -32,6 +32,8 @@ struct DtsUhdPoint {
     bool active{true};  // This slot belongs to the current set of positions.
 };
 
+struct DtsUhdRemTrack;
+
 // Zero-based indices. Type 6 advances the waveform with each source.
 // Type 7 carries distinct source indices sharing one waveform.
 struct DtsUhdSource {
@@ -44,6 +46,8 @@ struct DtsUhdSource {
     std::optional<unsigned> smoothing_code{}; // nullopt: preset. 0: no smoothing.
     unsigned presentation_index{}; // Wire index of the owning metadata chunk.
     unsigned registration_offset{}; // Clock ticks before an index first joins within this AU.
+    // All sources of this object share its waveform-indexed matrices.
+    std::shared_ptr<const DtsUhdRemTrack> rem{};
 };
 
 // Table 7-36. Row indices count only full-band input waveforms.

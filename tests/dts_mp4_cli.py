@@ -189,13 +189,16 @@ class DtsMp4Tests(unittest.TestCase):
         # Omit the matrix reversal and resume midway through the decay
         # of the missing routes. The next window includes the switch to λ=0.
         edits = ((128, 128), (1728, 192), (2047, 257))
-        bed = self.work / "bed-smooth.dtsuhd"
-        hoa = self.work / "hoa-smooth.dtsuhd"
-        streams = (track(bed, waveforms=6, representation=0, channel_mask=0x3f, edits=edits),
-                   track(hoa, representation=4, edits=edits))
+        cases = [("bed-smooth", 6, 0, 0x3f), ("hoa-smooth", 2, 4, 0)]
+        if caps["dts_uhd_point_rem"]:
+            cases.extend((("point-rem", 2, 6, 0), ("multipoint-rem-smooth", 1, 6, 0)))
+        streams = [track(self.work / f"{name}.dtsuhd", waveforms=count, representation=kind,
+                         channel_mask=mask, edits=edits) for name, count, kind, mask in cases]
         self.source.write_bytes(mp4(*streams, movie_clock=48000)[0])
-        for i, (raw, args) in enumerate(((bed, ("--dts-bed-order", "mask")), (hoa, ()))):
-            with self.subTest(stream=i):
+        for i, (name, _, kind, _) in enumerate(cases):
+            with self.subTest(stream=name):
+                raw = self.work / f"{name}.dtsuhd"
+                args = ("--dts-bed-order", "mask") if kind == 0 else ()
                 full = self.render(raw, *args, target="2.0")
                 expected = b"".join(clip(full, start, start + length, 2) for start, length in edits)
                 self.assertEqual(self.render(self.source, "--stream", str(i), *args, target="2.0"), expected)

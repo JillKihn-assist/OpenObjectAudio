@@ -19,6 +19,7 @@
 #include <limits>
 #include <map>
 #include <numbers>
+#include <span>
 #include <tuple>
 #include <string_view>
 #include <utility>
@@ -156,6 +157,13 @@ struct ObjectBuffer {
             }
             return;
         }
+        filter(input, offset, count, target);
+    }
+
+    // A physical target and a signed matrix row share the same per-feed
+    // state, including either side of a transition within a single frame.
+    template<class T>
+    void filter(const float* input, std::size_t offset, std::size_t count, const std::vector<T>& target) {
         for (std::size_t c = 0; c < target.size(); ++c) {
             const double step = (1.0 - lambda) * target[c];
             double g = previous[c];
@@ -685,8 +693,9 @@ struct ObjectCalculator {
         return scaled.data();
     }
 
-    void render(ElementId id, const MonoObject& object, const SceneFrame& frame, ObjectBuffer& buffer,
+    void render(const SceneElement& element, const MonoObject& object, const SceneFrame& frame, ObjectBuffer& buffer,
                 RenderedAudio& out, Planes* diffuse_bus, const History& prior, History& next) {
+        const auto id = element.id;
         part = Part::direct;
         const auto* input = input_of(object, frame, out.info);
         buffer.lambda = frame.gain_smoothing(id);
@@ -697,7 +706,7 @@ struct ObjectCalculator {
             else
                 buffer.previous.assign(targets.size(), 0.0);
         }
-        render_part(object, input, buffer, out);
+        render_part(object, input, buffer, out, detail::select_mixes(element, out.layout));
         if (std::holds_alternative<PhysicalRamp>(object.updates.empty() ? object.initial : object.updates.back()))
             next.emplace(id, std::move(buffer.previous));
         for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], out.planes[targets[c]]);
@@ -711,18 +720,45 @@ struct ObjectCalculator {
         for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], (*diffuse_bus)[targets[c]]);
     }
 
-    void render_part(const MonoObject& object, const float* input, ObjectBuffer& buffer, const RenderedAudio& out) {
+    void render_part(const MonoObject& object, const float* input, ObjectBuffer& buffer, const RenderedAudio& out,
+                     std::span<const LayoutMix* const> mixes = {}) {
         const auto origin = out.info.start_sample;
-        const ObjectMotion* active = &object.initial;
         auto begin = origin;
-        auto render_until = [&](std::int64_t stop) {
-            std::visit([&](const auto& ramp) { render(ramp, input, buffer, origin, begin, stop); },
-                       *active);
-            begin = stop;
+        const ObjectMotion* active = &object.initial;
+        auto update = object.updates.begin();
+        const auto render_until = [&](std::int64_t stop) {
+            // Updates covered by a matrix still determine the position
+            // and ramp phase when ordinary panning resumes.
+            while (begin < stop) {
+                auto end = stop;
+                if (update != object.updates.end()) {
+                    const auto at = std::visit([](const auto& ramp) { return ramp.begin_sample; }, *update);
+                    if (at <= begin) {
+                        active = &*update;
+                        ++update;
+                        continue;
+                    }
+                    end = std::min(end, at);
+                }
+                std::visit([&](const auto& ramp) { render(ramp, input, buffer, origin, begin, end); }, *active);
+                begin = end;
+            }
         };
-        for (const auto& update : object.updates) {
-            render_until(std::visit([](const auto& ramp) { return ramp.begin_sample; }, update));
-            active = &update;
+        for (const auto* mix : mixes) {
+            render_until(origin + mix->begin);
+            std::vector<double> row(targets.size());
+            for (const auto& term : mix->terms) {
+                const auto pos = detail::mix_output(mix->layout, out.layout, mix->layout[term.output]);
+                const auto channel = static_cast<std::size_t>(pos - out.layout.begin());
+                // The panner can order its channels differently from the host.
+                const auto feed = std::ranges::find(targets, channel);
+                auto& value = row[static_cast<std::size_t>(feed - targets.begin())];
+                value += term.gain;
+                if (!std::isfinite(value)) throw RenderError::numeric_overflow;
+            }
+            if (!buffer.lambda) buffer.previous.resize(row.size());
+            buffer.filter(input, mix->begin, mix->end - mix->begin, row);
+            begin = origin + mix->end;
         }
         render_until(origin + out.info.sample_count);
     }
@@ -1231,7 +1267,7 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
             if (const auto* object = std::get_if<MonoObject>(&element.content)) {
                 if (!objects_) return {RenderError::unsupported_object_layout, {}, element.id};
                 if (!buffer) buffer.emplace(target_.size(), info.sample_count);
-                objects_->get().render(element.id, *object, frame, *buffer, out, diffuse ? &*diffuse : nullptr,
+                objects_->get().render(element, *object, frame, *buffer, out, diffuse ? &*diffuse : nullptr,
                                        previous.objects_->history, next_gains);
             } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
                 render_bed(*bed, frame, out, adapt_bed_ ? &adm_direct_->get() : nullptr);

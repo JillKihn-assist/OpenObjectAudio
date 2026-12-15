@@ -292,6 +292,8 @@ struct HoaScene {
 
 // Layout-specific replacement of an element's full-band output. Each
 // term maps a frame signal directly to one index in the named bus.
+// A physical MonoObject can only route its own signal. Its matrix gains
+// replace the position-derived gains before per-speaker smoothing.
 struct LayoutMixTerm {
     SignalId signal{};
     std::uint32_t output{};

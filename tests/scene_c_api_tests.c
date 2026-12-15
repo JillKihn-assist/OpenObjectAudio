@@ -52,6 +52,11 @@ static void test_scene_capabilities(void) {
         OOA_LAYOUT_MIX_SMOOTHING | OOA_SCENE_CLONEABLE | OOA_FRAME_RESET_GAIN_HISTORY,
         OOA_LAYOUT_MIX_SMOOTHING | OOA_FRAME_LAYOUT_MIXES | OOA_FRAME_GAIN_SMOOTHING,
 #endif
+#if OOA_ABI_MINOR >= 33
+        OOA_POINT_LAYOUT_MIXES,
+        OOA_POINT_LAYOUT_MIXES | OOA_LAYOUT_MIX_SMOOTHING | OOA_SCENE_CLONEABLE,
+        OOA_POINT_LAYOUT_MIXES | OOA_FRAME_LAYOUT_MIXES,
+#endif
     };
     for (size_t i = 0; i < sizeof(features) / sizeof(features[0]); ++i) {
         const uint32_t available = (uint32_t)supported(features[i]);
@@ -59,6 +64,12 @@ static void test_scene_capabilities(void) {
         ooa_capability_info info = INIT(ooa_capability_info);
         for (size_t j = 0; j < sizeof(flags) / sizeof(flags[0]); ++j) {
             query.required_flags = flags[j];
+#if OOA_ABI_MINOR >= 33
+            if (api.abi_minor < 33 && (flags[j] & OOA_POINT_LAYOUT_MIXES)) {
+                CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+                continue;
+            }
+#endif
 #if OOA_ABI_MINOR >= 32
             if (api.abi_minor < 32 && (flags[j] & OOA_LAYOUT_MIX_SMOOTHING)) {
                 CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
@@ -111,6 +122,10 @@ static void test_scene_capabilities(void) {
     config.required_flags = OOA_SCENE_ADAPT_BED | OOA_SCENE_CLONEABLE;
     CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
     config.layout = OOA_STEREO;
+#if OOA_ABI_MINOR >= 33
+    config.required_flags = OOA_POINT_LAYOUT_MIXES;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
+#endif
 #if OOA_ABI_MINOR >= 32
     config.required_flags = OOA_LAYOUT_MIX_SMOOTHING;
     CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
@@ -1930,6 +1945,63 @@ static void test_layout_mix_smoothing(uint32_t kind) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 33
+/* Pan left at 1/4 gain, replace the two middle samples with a signed
+   right feed and then return to panning, keeping one continuous filter. */
+static void test_point_layout_mix(void) {
+    iamf_scene s;
+    build_iamf(&s);
+    const ooa_plane_desc planes[] = {s.plane, {sizeof(ooa_plane_desc), ids[1], pcm[1], 1}};
+    s.frame.planes = (ooa_array)ARRAY(planes);
+    const ooa_speaker bus[] = {{sizeof(ooa_speaker), OOA_FRONT_LEFT}, {sizeof(ooa_speaker), OOA_FRONT_RIGHT}};
+    ooa_mix_term term = {sizeof(term), 1, ids[0], -1};
+    const ooa_layout_mix mix = {sizeof(mix), 1, 3, 0, 0, ARRAY(bus), {&term, 1, sizeof(term)}};
+    s.element.layout_mixes = (ooa_array){&mix, 1, sizeof(mix)};
+    const ooa_array gains = s.element.iamf_gains;
+    s.element.iamf_gains = (ooa_array){0};
+    s.frame.required_flags = OOA_FRAME_LAYOUT_MIXES;
+    ooa_frame* frame = NULL;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame); /* IAMF motion. */
+    ooa_motion hold = INIT(ooa_motion);
+    hold.kind = OOA_PHYSICAL_LINEAR;
+    hold.begin_sample = hold.end_sample = s.frame.start_sample;
+    hold.first = hold.last = (ooa_endpoint){{-0.5, 0.8660254037844386, 0}, 0.25};
+    s.element.motions = (ooa_array){&hold, 1, sizeof(hold)};
+    if (api.abi_minor < 33) {
+        CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+        return;
+    }
+    s.element.iamf_gains = gains;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    s.element.iamf_gains = (ooa_array){0};
+    term.signal_id = ids[1]; /* Available in the frame, owned by a different signal. */
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    term.signal_id = ids[0];
+    s.frame.required_flags = OOA_POINT_LAYOUT_MIXES | OOA_FRAME_LAYOUT_MIXES;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_UNSUPPORTED && !frame);
+    s.frame.required_flags = 0;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    s.frame.required_flags = OOA_FRAME_LAYOUT_MIXES | OOA_FRAME_GAIN_SMOOTHING;
+    s.element.gain_smoothing = 0.5;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK && frame);
+    ooa_element_view v = {.struct_size = offsetof(ooa_element_view, layout_mixes)};
+    CHECK(api.frame_element(frame, 0, &v) == OOA_ABI_MISMATCH);
+    v.struct_size = sizeof(v);
+    CHECK(api.frame_element(frame, 0, &v) == OOA_OK && v.kind == OOA_OBJECT);
+    CHECK(v.gain_smoothing == 0.5 && v.layout_mixes.count == 1);
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        float out[2][samples];
+        render_iamf(frame, out);
+        const double expected[2][samples] = {{0.125, 0.0625, 0.03125, 0.140625},
+                                             {0, -0.5, -0.75, -0.375}};
+        for (int c = 0; c < 2; ++c)
+            for (int i = 0; i < samples; ++i)
+                CHECK(fabs(out[c][i] - pcm[0][i] * expected[c][i]) < 1e-7);
+    }
+    api.frame_release(frame);
+}
+#endif
+
 /* An HOA element made with frame_create reads back with its signals,
    components, normalisation and gain; a copy made from the view alone is the
    same; shorter views and invalid descriptions are refused. */
@@ -2265,6 +2337,9 @@ int main(int argc, char** argv) {
         test_layout_mix_smoothing(OOA_DIRECT_SPEAKERS);
         test_layout_mix_smoothing(OOA_HOA);
     }
+#endif
+#if OOA_ABI_MINOR >= 33
+    if (api.abi_minor >= 31) test_point_layout_mix();
 #endif
     test_binaural();
     test_decorrelation_overflow();

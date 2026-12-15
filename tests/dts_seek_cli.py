@@ -26,6 +26,7 @@ class DtsSeekTests(unittest.TestCase):
         cls.hoa = caps["dts_uhd_hoa"]
         cls.bed = caps["dts_uhd_bed_mask_order"]
         cls.rem_smoothing = caps["dts_uhd_rem_smoothing"]
+        cls.point_rem = caps["dts_uhd_point_rem"]
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -62,7 +63,7 @@ class DtsSeekTests(unittest.TestCase):
         if presentation is not None:
             options += ("--dts-uhd-presentation", str(presentation))
         fmt, pcm, sequential = self.render(source, target, *options)
-        channels = 2 if target in ("2.0", "binaural") else 8
+        channels = 2 if target == "binaural" else sum(map(int, target.split(".")))
         self.assertEqual(struct.unpack_from("<HI", fmt, 2), (channels, rate))
         self.assertEqual(len(pcm), sequential[-1]["exported_samples"] * channels * 4)
         lines = [f"{start}\t{count}" if i else f"{start} {count}" for i, (start, count) in enumerate(cuts)]
@@ -268,6 +269,26 @@ class DtsSeekTests(unittest.TestCase):
         self.movie.write_bytes(mp4(track(raw, waveforms=6, representation=0, channel_mask=0x627))[0])
         self.reject("render", self.movie, "--target", "5.1.2", "--dts-bed-order", "mask",
                     "--ranges", self.ranges, "-o", self.wav, "--overwrite")
+
+    def test_uhd_point_mix_checkpoints_at_panner_handoffs(self):
+        if not self.point_rem:
+            self.skipTest("requires UHD point rendering exceptions")
+        # The first cut starts just after the return to the stereo matrix.
+        # Other cuts span both handoffs and the next fragment's sync.
+        cuts = [(2048, 512), (1535, 3), (2047, 3), (3071, 513), (1024, 1025), (0, 6144), (2048, 512)]
+        for name, count in (("point-rem", 2), ("multipoint-rem-smooth", 1)):
+            raw = self.work / f"{name}.dtsuhd"
+            raw.write_bytes(raw.read_bytes() * 2)
+            stream = track(raw, waveforms=count)
+            self.movie.write_bytes(mp4(pcm_track(), stream, fragmented=True, fragment_size=3)[0])
+            for target in ("2.0", "5.1"):
+                with self.subTest(stream=name, target=target):
+                    settings = ("--interval", "1024")
+                    self.compare(raw, cuts, target=target, object_ids=(7,), seek=settings)
+                    expected = wav_payload(self.wav)
+                    requests, _ = self.compare(self.movie, cuts, "--stream", "1", target=target, seek=settings)
+                    self.assertEqual(requests[0]["checkpoint_frame"], 2048)
+                    self.assertEqual(wav_payload(self.wav), expected)
 
     def test_ambix_gain_and_shared_waveform_across_edits(self):
         if not self.hoa:

@@ -306,6 +306,8 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
             required_flags |= FRAME_GAIN_SMOOTHING
         keep.append(ids)
         if element.layout_mixes:
+            if element.kind == "object" and library.abi < (1, 33):
+                raise CapabilityError("point_layout_mixes")
             if element.gain_smoothing and library.abi < (1, 32):
                 raise CapabilityError("layout_mix_smoothing")
             required_flags |= FRAME_LAYOUT_MIXES

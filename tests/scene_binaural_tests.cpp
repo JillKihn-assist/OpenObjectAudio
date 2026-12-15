@@ -1174,6 +1174,73 @@ void smoothed_virtual_layout_mix() {
     }
 }
 
+void physical_mix_across_filters() {
+    constexpr double lambda = 255. / 256;
+    const auto stereo = make_layout(LayoutPreset::stereo);
+    const SpeakerLayout high{{SpeakerRole::top_side_right, {}, 0}};
+    const DirectSpeakers feeds{{stereo[0], stereo[1], high[0]}, {SignalId{1}, SignalId{2}, SignalId{3}}};
+    const ObjectState left{*to_cartesian({30, 0, 1}), .5}, right{*to_cartesian({-30, 0, 1}), 1.25};
+    // Only the middle frame uses the matrix. Its stereo candidate misses
+    // the virtual layout, leaving a signed send to the upper right speaker.
+    struct Block { std::uint32_t end; const char* filters; std::array<double, 3> target; };
+    constexpr std::array blocks{Block{317, "oar-ambient", {.5, 0, 0}},
+                                Block{596, "oar-direct", {0, 0, -.75}},
+                                Block{1107, "oar-ambient", {0, 1.25, 0}}};
+    const auto signal = noise(blocks.back().end, 73);
+    auto live = SceneBinauralRenderer::create({.epoch = epoch, .retain_bed_history = true}).renderer;
+    CHECK(live);
+    auto control = binaural();
+    Ears actual, expected;
+    std::array<double, 3> prior{};
+    std::uint32_t start = 0;
+    std::uint64_t current = epoch;
+    for (const auto& [end, filters, target] : blocks) {
+        CHECK(live->select_filters(filters) == RenderError::none);
+        CHECK(control->select_filters(filters) == RenderError::none);
+        const auto count = end - start;
+        const auto position = start ? right : left;
+        const PhysicalRamp step{start, start, position, position};
+        auto data = scene(signal, start, count, {singer, MonoObject{voice, step, {}, {}}});
+        data.info.epoch = current;
+        const bool mixed = start == blocks[0].end;
+        if (mixed) {
+            data.elements[0].layout_mixes = {{0, count, false, false, stereo, {{voice, 1, 3}}},
+                                             {0, count, true, false, high, {{voice, 0, -.75}}}};
+            data.info.codec_valid = {19, count - 23};
+        }
+        const auto input = SceneFrame::create(data, {{singer, lambda}});
+        CHECK(input);
+        append(actual, live->process(*input.frame));
+        if (mixed) {
+            live = live->clone(++current);
+            CHECK(live);
+        }
+
+        // The three step responses share one timeline across filter changes.
+        // Trim the waveforms only after advancing through the entire interval.
+        SceneFrameData reference{{epoch, rate, start, count, {}}, {}, {{singer, feeds}}, {}};
+        for (std::size_t ch = 0; ch < prior.size(); ++ch) {
+            const auto gain = [&](unsigned age) {
+                return target[ch] + (prior[ch] - target[ch]) * std::pow(lambda, age);
+            };
+            std::vector<float> samples(count);
+            for (unsigned n = 0; n < count; ++n)
+                if (!mixed || (n >= 19 && n < count - 23))
+                    samples[n] = static_cast<float>(signal[start + n] * gain(n + 1));
+            prior[ch] = gain(count);
+            reference.planes.push_back({feeds.signals[ch], std::move(samples)});
+        }
+        append(expected, control->process(*frame(reference)));
+        start = end;
+    }
+    append(actual, live->flush());
+    append(expected, control->flush());
+    for (std::size_t e = 0; e < 2; ++e) {
+        CHECK(peak(std::span(expected[e]).subspan(start)) > 0);
+        CHECK(largest_difference(actual[e], expected[e]) <= 2e-6 * peak(expected[e]));
+    }
+}
+
 // HOA elements and diffuse objects reach both ears through the scene renderer.
 void other_elements() {
     const auto signal = noise(9600, 17);
@@ -1222,6 +1289,7 @@ int main() {
         codec_trim();
         virtual_layout_mixes();
         smoothed_virtual_layout_mix();
+        physical_mix_across_filters();
         reused_element_id();
         other_elements();
     } catch (const std::exception& e) {

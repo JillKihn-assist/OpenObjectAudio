@@ -107,6 +107,33 @@ SharedRem shared_matrices(std::span<const DtsUhdBed> beds) {
     return result;
 }
 
+LayoutMix& add_mix(SceneElement& element, const DtsUhdRem::Matrix& matrix, unsigned tick,
+                   unsigned period, bool fallback = false) {
+    auto& mix = element.layout_mixes.emplace_back();
+    mix.begin = tick * period;
+    mix.end = mix.begin + period;
+    mix.extend = matrix.extend;
+    mix.fallback = fallback;
+    mix.layout = matrix.layout;
+    return mix;
+}
+
+// Table 7-36 indexes the inputs by waveform. For type 6 each point
+// takes its own row. Type 7 has only row zero, so all other positions
+// carry the matching bus with no sends. This also holds when position
+// zero is dormant: its ordinary point gain and its matrix are separate.
+void bind_point_mixes(SceneElement& element, const DtsUhdSource& source, SignalId signal, unsigned period) {
+    for (unsigned t = 0; t < source.points.size(); ++t) {
+        for (const auto& matrix : source.rem->periods[t]->matrices) {
+            auto& mix = add_mix(element, matrix, t, period);
+            for (const auto& term : matrix.terms) {
+                if (term.input == source.source_index)
+                    mix.terms.push_back({signal, term.output, term.coefficient * source.points[t].gain});
+            }
+        }
+    }
+}
+
 // Expand from raw XLL columns. In particular, the REM includes the
 // Ambisonics adapter already (§7.8.11.19.1), so it bypasses the ACN planes.
 void bind_mixes(SceneElement& element, const DtsUhdRemTrack& track, std::span<const SignalId> full_band,
@@ -124,12 +151,7 @@ void bind_mixes(SceneElement& element, const DtsUhdRemTrack& track, std::span<co
         }
         const auto append = [&](const DtsUhdRem& rem, bool fallback) {
             for (const auto& matrix : rem.matrices) {
-                auto& mix = element.layout_mixes.emplace_back();
-                mix.begin = t * period;
-                mix.end = mix.begin + period;
-                mix.extend = matrix.extend;
-                mix.fallback = fallback;
-                mix.layout = matrix.layout;
+                auto& mix = add_mix(element, matrix, t, period, fallback);
                 mix.terms.reserve(matrix.terms.size());
                 for (const auto& term : matrix.terms)
                     mix.terms.push_back({full_band[term.input], term.output, term.coefficient * gains[t]});
@@ -332,9 +354,21 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         signals[{signal.chunk_index, signal.channel_index}] = {id, signal.pcm};
     }
 
+    const unsigned period = 512 * samples_per_tick;
     data.elements.reserve(objects.sources.size() + objects.hoa.size() + objects.beds.size());
     ObjectSmoothing smoothing;
     GainHistoryResets resets;
+    std::map<ElementId, MixBinding> bindings;
+    // Both positional and matrix gains depend on the original input.
+    // Remember even instantaneous sends: the next AU can enable smoothing.
+    const auto bind_history = [&](ElementId id, const MixBinding& binding, unsigned code, bool newly_registered) {
+        bindings.emplace(id, binding);
+        if (!code) return;
+        smoothing.emplace(id, smoothing_factor(code));
+        const auto prior = mix_bindings_.find(id);
+        if (newly_registered || (prior != mix_bindings_.end() && prior->second != binding))
+            resets.insert(id);
+    };
     auto unbound = signals.size();
     // A point and a sound field may both reference the same raw XLL
     // waveform. Count it only once, even when one object is inactive.
@@ -368,16 +402,13 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
             else object.updates.emplace_back(step);
         }
         const ElementId element{1u + 256u * source.object_id + source.source_index};
-        if (*source.smoothing_code) {
-            smoothing.emplace(element, smoothing_factor(*source.smoothing_code));
-            if (source.registration_offset) resets.insert(element);
-        }
-        data.elements.push_back({element, std::move(object)});
+        bind_history(element, {source.presentation_index, source.audio_chunk_index, source.waveform_index, 1, 0},
+                     *source.smoothing_code, source.registration_offset != 0);
+        auto& point = data.elements.emplace_back(SceneElement{element, std::move(object)});
+        if (source.rem) bind_point_mixes(point, source, waveform->signal, period);
     }
-    const unsigned period = 512 * samples_per_tick;
     std::vector<SignalPlane> derived;
     const auto shared = shared_matrices(objects.beds);
-    std::map<ElementId, MixBinding> bindings;
     const auto bind_multichannel = [&](const auto& object, unsigned count, const DtsUhdBed* bed,
                                        auto adapt) -> std::string_view {
         std::array<std::span<const float>, 32> inputs;
@@ -401,17 +432,9 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         if (!element.layout_mixes.empty()) {
             if (!object.rem.periods.empty() && !object.rem.smoothing_code)
                 return "unsupported_dts_uhd_rem_smoothing";
-            const MixBinding binding{object.presentation_index, object.audio_chunk_index,
-                                     object.first_waveform, count, bed ? bed->channel_mask : 0u};
-            bindings.emplace(element.id, binding);
-            if (const auto code = object.rem.smoothing_code.value_or(0)) {
-                smoothing.emplace(element.id, smoothing_factor(code));
-                // A zero coefficient can decay on the same input, but never
-                // read an old slot that now belongs to a different signal.
-                const auto prior = mix_bindings_.find(element.id);
-                if (prior != mix_bindings_.end() && prior->second != binding)
-                    resets.insert(element.id);
-            }
+            bind_history(element.id, {object.presentation_index, object.audio_chunk_index, object.first_waveform,
+                                      count, bed ? bed->channel_mask : 0u},
+                         object.rem.smoothing_code.value_or(0), false);
         }
         data.elements.push_back(std::move(element));
         return {};

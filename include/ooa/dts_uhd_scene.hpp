@@ -77,7 +77,7 @@ private:
     // Logical waveform slots can be reused for another object at a sync
     // boundary even if the original object ID remains active.
     struct MixBinding {
-        unsigned presentation, chunk, first, count, bed_mask; // Zero mask for HOA.
+        unsigned presentation, chunk, first, count, bed_mask; // Zero mask for points and HOA.
         bool operator==(const MixBinding&) const = default;
     };
     std::map<ElementId, MixBinding> mix_bindings_;

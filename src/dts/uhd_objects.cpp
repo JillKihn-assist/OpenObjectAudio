@@ -240,7 +240,10 @@ struct Object {
             if (f.read(1)) rem_inputs = count;
             return;
         }
-        if (f.read(2)) throw "unsupported_dts_uhd_renderer_config"sv;
+        // Table 7-30 signals the matrix and enhanced renderer separately.
+        // Type 7 always has one input, regardless of how many positions it carries.
+        if (f.read(1)) rem_inputs = count;
+        if (f.read(1)) throw "unsupported_dts_uhd_renderer_config"sv;
         if (!multipoint) sources.resize(count);
     }
 
@@ -291,6 +294,7 @@ struct Object {
             if (start) definition(id, f);
         }
         const auto base = out.sources.size();
+        std::shared_ptr<DtsUhdRemTrack> point_mixes;
         DtsUhdRemTrack* track = nullptr;
         std::vector<double>* gains = nullptr;
         const auto publish = [&](auto& entry) {
@@ -298,10 +302,16 @@ struct Object {
             track = &entry.rem;
             gains = &entry.gains;
             gains->reserve(out.duration_ticks / 512);
-            if (rem_inputs) track->periods.reserve(out.duration_ticks / 512);
         };
         if (emit && hoa) publish(out.hoa.emplace_back(*hoa));
         if (emit && bed) publish(out.beds.emplace_back(*bed));
+        if (emit && rem_inputs) {
+            if (!track) {
+                point_mixes = std::make_shared<DtsUhdRemTrack>();
+                track = point_mixes.get();
+            }
+            track->periods.reserve(out.duration_ticks / 512);
+        }
         for (unsigned offset = 0; offset < out.duration_ticks; offset += 512) {
             const bool first = start && !offset;
             if (!inherited && (first || f.read(1))) {
@@ -314,9 +324,9 @@ struct Object {
                     rem = std::make_shared<const DtsUhdRem>(read_rem(f, rem_inputs, bool(bed)));
             }
             if (!emit) continue;
+            if (rem_inputs) track->periods.push_back(rem);
             if (gains) {
                 gains->push_back(gain);
-                if (rem_inputs) track->periods.push_back(rem);
                 continue;
             }
             for (unsigned i = 0; i < sources.size(); ++i) {
@@ -324,6 +334,7 @@ struct Object {
                     const auto waveform = multipoint ? first_waveform : first_waveform + i;
                     auto& source = out.sources.emplace_back(DtsUhdSource{id, i, chunk, waveform, active});
                     source.registration_offset = offset;
+                    source.rem = point_mixes;
                     source.points.reserve(out.duration_ticks / 512);
                     // A scene element spans the entire AU. Earlier ticks
                     // have zero target gain at the first known direction.

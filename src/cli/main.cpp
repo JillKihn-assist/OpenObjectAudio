@@ -658,6 +658,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_uhd_rem_smoothing", api.abi_minor >= 32 &&
                                                supports(api, OOA_CAP_DTS_UHD_OBJECTS,
                                                         OOA_DTS_UHD_REM | OOA_LAYOUT_MIX_SMOOTHING)},
+                     {"dts_uhd_point_rem", api.abi_minor >= 33 &&
+                                           supports(api, OOA_CAP_DTS_UHD_OBJECTS, OOA_DTS_UHD_REM | OOA_POINT_LAYOUT_MIXES)},
                      {"dts_uhd_source_index", dts_source_index_supported(api, OOA_DTS_UHD_INDEX_LAST) &&
                                               dts_source_index_supported(api, OOA_DTS_UHD_INDEX_COUNT)},
                      {"dts_uhd_new_points", dts_new_points_supported(api, OOA_DTS_UHD_NEW_POINT_DEFAULTS) &&

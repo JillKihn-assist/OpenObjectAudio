@@ -561,7 +561,7 @@ static void index_widths(const char* dir, uint8_t* data) {
 #endif
 
 #if OOA_ABI_MINOR >= 30
-enum rem_kind { no_rem, stereo_rem, smooth_rem };
+enum rem_kind { no_rem, stereo_rem, smooth_rem, point_rem, multipoint_rem, multipoint_smooth };
 struct mix_case {
     const char* name;
     unsigned inputs, selected, active, representation;
@@ -628,10 +628,81 @@ static void stereo_exception(ooa_array mixes, unsigned au, const struct mix_case
 }
 #endif
 
+#if OOA_ABI_MINOR >= 33
+/* Type 6 has one row per signal. Type 7 keeps all five point identities
+   even while slot zero is inactive. Only slot zero carries the shared row. */
+static void point_mixes(const ooa_frame* frame, const ooa_frame_info* f, unsigned au, enum rem_kind rem) {
+    enum { first = 1 + 256 * 7 };
+    const int multi = rem != point_rem;
+    const int smooth = multi ? rem == multipoint_smooth : au < 2;
+    const double q = 23170.0 / 32768, p = 16423.0 / 32768;
+    const double rows[][2] = {{1, -p}, {q, 1}};
+    CHECK(f->element_count == (multi ? 5u : 2u) && f->update_count == 2 * f->element_count);
+    unsigned seen = 0;
+    for (unsigned i = 0; i < f->element_count; ++i) {
+        ooa_element_view e = {.struct_size = sizeof(e)};
+        CHECK(api.frame_element(frame, i, &e) == OOA_OK && e.kind == OOA_OBJECT);
+        CHECK(e.element_id >= first && e.element_id < first + f->element_count);
+        const unsigned slot = (unsigned)(e.element_id - first);
+        const unsigned signal = first_signal + (multi ? 0 : slot);
+        seen |= 1u << slot;
+        CHECK(e.signal_count == 1 && e.signal_ids && e.signal_ids[0] == signal);
+        CHECK(e.gain_smoothing == (smooth ? 0.9999 : 0) && !e.reset_gain_history);
+        CHECK(e.layout_mixes.count == 2 && e.layout_mixes.data);
+        for (unsigned j = 0; j < 2; ++j) {
+            const unsigned step = 2 * au + j;
+            const uint8_t* base = e.layout_mixes.data;
+            const ooa_layout_mix* m = (const ooa_layout_mix*)(base + j * e.layout_mixes.stride);
+            CHECK(m->begin == j * tick && m->end == (j + 1) * tick && !m->extend && !m->fallback);
+            CHECK(m->speakers.count == (multi && step == 3 ? 5u : 2u) && m->speakers.data);
+            if (slot && (multi || step == 3)) {
+                CHECK(!m->terms.count);
+                continue;
+            }
+            CHECK(m->terms.count == (step == 3 ? 1u : 2u) && m->terms.data);
+            unsigned roles = 0;
+            for (unsigned k = 0; k < m->terms.count; ++k) {
+                const uint8_t* terms = m->terms.data;
+                const ooa_mix_term* t = (const ooa_mix_term*)(terms + k * m->terms.stride);
+                CHECK(t->signal_id == signal && t->output < m->speakers.count);
+                const uint8_t* speakers = m->speakers.data;
+                const unsigned role = ((const ooa_speaker*)(speakers + t->output * m->speakers.stride))->role;
+                if (step == 3) {
+                    CHECK(role == (multi ? OOA_CENTRE : OOA_FRONT_LEFT));
+                    CHECK(t->gain == (multi ? -1 : 1) * mix_level(step));
+                } else {
+                    CHECK(role == OOA_FRONT_LEFT || role == OOA_FRONT_RIGHT);
+                    const unsigned side = (role == OOA_FRONT_RIGHT) ^ (step == 1 || step == 2);
+                    roles |= 1u << side;
+                    CHECK(t->gain == (multi ? (side ? -q : q) : rows[slot][side]) * mix_level(step));
+                }
+            }
+            if (step != 3) CHECK(roles == 3);
+        }
+    }
+    CHECK(seen == (1u << f->element_count) - 1);
+    unsigned updates = 0;
+    for (unsigned i = 0; i < f->update_count; ++i) {
+        ooa_update_view u = {.struct_size = sizeof(u)};
+        CHECK(api.frame_update(frame, i, &u) == OOA_OK && u.kind == OOA_PHYSICAL_LINEAR);
+        CHECK(u.absolute_time_known && (u.activation == OOA_UPDATE || u.activation == OOA_INITIAL));
+        const unsigned period = u.activation == OOA_UPDATE, step = 2 * au + period;
+        const unsigned slot = (unsigned)(u.element_id - first);
+        CHECK(slot < f->element_count && u.begin_sample == start + step * tick);
+        updates |= 1u << (2 * slot + period);
+        const int inactive = multi && step >= 1 && step <= 3 && (slot == 0 || slot == 4);
+        CHECK(u.first.gain == (inactive ? 0 : mix_level(step)));
+        if (multi && step == 3 && slot == 3) CHECK(fabs(u.first.position.x + 0.5) < 1e-12);
+    }
+    CHECK(updates == (1u << f->update_count) - 1);
+}
+#endif
+
 static void mix_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch, const struct mix_case* test) {
     enum { first_derived = 65537 + 256 * 7, samples = 2 * tick };
     const unsigned inputs = test->inputs, active = test->active;
-    const unsigned components = !(active & (1u << 7)) ? 0 : test->roles ? inputs : inputs == 9 ? 9 : 4;
+    const int points_only = test->representation == 6;
+    const unsigned components = points_only || !(active & (1u << 7)) ? 0 : test->roles ? inputs : inputs == 9 ? 9 : 4;
     const unsigned point = (active >> 11) & 1u;
     const unsigned available = test->roles || test->rem ? active : (1u << 7) | (1u << 11);
     ooa_dts_info dts = {.struct_size = sizeof(dts)};
@@ -660,6 +731,23 @@ static void mix_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch
     CHECK(api.frame_info(frame, &f) == OOA_OK && f.intent == OOA_COMPLETE_SCENE && f.scene_bound);
     CHECK(f.epoch == stream_epoch && f.access_unit == au && f.start_sample == start + au * samples);
     CHECK(f.sample_rate == 48000 && f.sample_count == samples && f.signal_count == inputs + components);
+    for (unsigned i = 0; i < f.signal_count; ++i) {
+        ooa_signal_view s = {.struct_size = sizeof(s)};
+        CHECK(api.frame_signal(frame, i, &s) == OOA_OK && s.samples && s.sample_count == samples);
+        CHECK(s.sample_stride == 1 && s.signal_id == (i < inputs ? first_signal + i : first_derived + i - inputs));
+        for (unsigned j = 0; j < samples; ++j) {
+            const unsigned index = au * samples + j;
+            /* The Q15 products fit exactly in double up to the final float conversion. */
+            const double expected = i < inputs ? mix_input(inputs, i, index) : mix_output(test, i - inputs, index);
+            CHECK(s.samples[j] == (float)expected);
+        }
+    }
+#if OOA_ABI_MINOR >= 33
+    if (points_only) {
+        point_mixes(frame, &f, au, test->rem);
+        return;
+    }
+#endif
     CHECK(f.element_count == (components != 0) + point && f.update_count == 2 * point);
     unsigned seen = 0;
     for (unsigned i = 0; i < f.element_count; ++i) {
@@ -709,17 +797,6 @@ static void mix_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch
         CHECK(u.absolute_time_known && u.begin_sample == f.start_sample + i * tick);
         endpoint(u.first, 1, crossing, 0);
     }
-    for (unsigned i = 0; i < f.signal_count; ++i) {
-        ooa_signal_view s = {.struct_size = sizeof(s)};
-        CHECK(api.frame_signal(frame, i, &s) == OOA_OK && s.samples && s.sample_count == samples);
-        CHECK(s.sample_stride == 1 && s.signal_id == (i < inputs ? first_signal + i : first_derived + i - inputs));
-        for (unsigned j = 0; j < samples; ++j) {
-            const unsigned index = au * samples + j;
-            /* The Q15 products fit exactly in double up to the final float conversion. */
-            const double expected = i < inputs ? mix_input(inputs, i, index) : mix_output(test, i - inputs, index);
-            CHECK(s.samples[j] == (float)expected);
-        }
-    }
 }
 
 static void general_mixes(const char* dir, uint8_t* data) {
@@ -764,6 +841,16 @@ static void general_mixes(const char* dir, uint8_t* data) {
     query.feature = OOA_CAP_DTS_DECODE;
     CHECK(api.query_capability(&query, &cap) == OOA_UNSUPPORTED);
 #endif
+#if OOA_ABI_MINOR >= 33
+    cfg.required_flags = OOA_POINT_LAYOUT_MIXES;
+    CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+    query.required_flags = OOA_POINT_LAYOUT_MIXES;
+    CHECK(api.query_capability(&query, &cap) == OOA_UNSUPPORTED);
+    query.feature = OOA_CAP_DTS_UHD_OBJECTS;
+    query.required_flags |= OOA_DTS_UHD_REM | OOA_LAYOUT_MIX_SMOOTHING | OOA_SCENE_CLONEABLE;
+    if (api.abi_minor < 33) CHECK(api.query_capability(&query, &cap) == OOA_UNSUPPORTED);
+    else CHECK(api.query_capability(&query, &cap) == OOA_OK && cap.supported);
+#endif
     const unsigned mono[] = {OOA_CENTRE}, stereo[] = {OOA_FRONT_LEFT, OOA_FRONT_RIGHT};
     const unsigned five[] = {OOA_CENTRE, OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT, OOA_LFE};
     const unsigned seven[] = {OOA_CENTRE, OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_LFE,
@@ -786,10 +873,16 @@ static void general_mixes(const char* dir, uint8_t* data) {
         {"bed-smooth.dtsuhd", 6, 0, field, 0, five, 0x3f, smooth_rem},
         {"hoa-smooth.dtsuhd", 2, 0, field, 4, NULL, 0, smooth_rem},
 #endif
+#if OOA_ABI_MINOR >= 33
+        {"point-rem.dtsuhd", 2, 0, field, 6, NULL, 0, point_rem},
+        {"multipoint-rem.dtsuhd", 1, 0, field, 6, NULL, 0, multipoint_rem},
+        {"multipoint-rem-smooth.dtsuhd", 1, 0, field, 6, NULL, 0, multipoint_smooth},
+#endif
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         if (api.abi_minor < 31 && (cases[i].roles || cases[i].rem)) continue;
         if (api.abi_minor < 32 && cases[i].rem == smooth_rem) continue;
+        if (api.abi_minor < 33 && cases[i].representation == 6) continue;
         const uint32_t size = load(dir, cases[i].name, data);
         cfg.object_count = cases[i].selected;
         cfg.required_flags = cfg.object_count ? OOA_DTS_SELECT_OBJECTS : 0;

@@ -265,7 +265,7 @@ class MixTerm:
 
 @dataclass(frozen=True)
 class LayoutMix:
-    """Full-band replacement for one bed or HOA element over frame-relative samples [begin, end)."""
+    """Full-band replacement for a bed, HOA element or physical point over frame-relative samples [begin, end)."""
     begin: int
     end: int
     speakers: Tuple[Speaker, ...]

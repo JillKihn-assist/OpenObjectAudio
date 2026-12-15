@@ -426,16 +426,12 @@ void print_uhd_speakers(const SpeakerLayout& speakers) {
     std::cout << ']';
 }
 
-void print_uhd_smoothing(const SceneFrame& scene, ElementId id) {
-    if (scene.gain_history_resets().contains(id))
-        std::cout << R"(,"reset_gain_history":true)";
-    if (const auto lambda = scene.gain_smoothing(id); lambda != 0.0)
-        std::cout << R"(,"gain_smoothing":)" << lambda;
-}
-
 void print_uhd_mixes(const SceneFrame& scene, const SceneElement& element) {
+    if (scene.gain_history_resets().contains(element.id))
+        std::cout << R"(,"reset_gain_history":true)";
+    if (const auto lambda = scene.gain_smoothing(element.id); lambda != 0.0)
+        std::cout << R"(,"gain_smoothing":)" << lambda;
     if (element.layout_mixes.empty()) return;
-    print_uhd_smoothing(scene, element.id);
     std::cout << R"(,"layout_mixes":[)";
     bool first = true;
     for (const auto& mix : element.layout_mixes) {
@@ -589,7 +585,7 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<uns
                       << R"(,"signal_id":)" << static_cast<std::uint64_t>(object.signal)
                       << R"(,"object_id":)" << source.object_id << R"(,"source_index":)" << source.source_index;
             if (multiple) std::cout << R"(,"presentation_index":)" << source.presentation_index;
-            print_uhd_smoothing(*scene.frame, element.id);
+            print_uhd_mixes(*scene.frame, element);
             std::cout << R"(,"points":[)";
             std::size_t tick{};
             const auto point = [&](const ObjectMotion& motion) {

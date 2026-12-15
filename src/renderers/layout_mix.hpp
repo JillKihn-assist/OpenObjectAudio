@@ -79,7 +79,7 @@ inline SceneFrameResult routed_frame(const SceneFrame& frame, const SceneFrameDa
     auto resets = frame.gain_history_resets();
     if (!smoothing.empty()) {
         for (const auto& element : frame.data().elements) {
-            if (element.layout_mixes.empty()) continue;
+            if (element.layout_mixes.empty() || std::holds_alternative<MonoObject>(element.content)) continue;
             smoothing.erase(element.id);
             resets.erase(element.id);
         }
@@ -154,6 +154,12 @@ inline MixedFrame apply_layout_mixes(const SceneFrame& frame, const SpeakerLayou
     };
     for (auto it = source.elements.begin(); it != source.elements.end(); ++it) {
         const auto& input = *it;
+        // Point matrices and positional targets use the same panner
+        // history. Resolve them together in ObjectCalculator.
+        if (std::holds_alternative<MonoObject>(input.content)) {
+            if (data) data->elements.push_back(input);
+            continue;
+        }
         const auto mixes = select_mixes(input, target);
         if (mixes.empty()) {
             if (data) data->elements.push_back(input);

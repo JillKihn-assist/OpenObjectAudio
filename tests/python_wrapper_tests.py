@@ -445,6 +445,22 @@ class WrapperTests(unittest.TestCase):
             self.assertFalse(self.library.can_decode_dts_uhd_rem_smoothing())
             self.assertFalse(self.library.can_render_layout_mix_smoothing())
 
+    def test_point_layout_mix_capabilities(self):
+        if self.library.abi < (1, 33) and not hasattr(self.library, "can_render_point_layout_mixes"):
+            self.skipTest("installed Python package predates point layout mixes")
+        report = self.library.capability_report()
+        supported = report["features"]["dts_uhd_objects"] and self.library.abi >= (1, 33)
+        self.assertEqual(report["dts_uhd_point_rem"], supported)
+        self.assertEqual(self.library.can_decode_dts_uhd_point_rem(), supported)
+        for feature in ("scene_render", "scene_binaural"):
+            self.assertEqual(self.library.can_render_point_layout_mixes(feature),
+                             report["features"][feature] and self.library.abi >= (1, 33))
+        with self.assertRaises(ValueError):
+            self.library.can_render_point_layout_mixes("dts_uhd_objects")
+        with patch.object(self.library, "abi", (1, 32)):
+            self.assertFalse(self.library.can_decode_dts_uhd_point_rem())
+            self.assertFalse(self.library.can_render_point_layout_mixes())
+
     def test_uhd_hoa_capability(self):
         if self.library.abi < (1, 30) and not hasattr(self.library, "can_decode_dts_uhd_hoa"):
             self.skipTest("installed Python package predates UHD Ambisonics")
@@ -1021,6 +1037,9 @@ class DtsReaderTests(unittest.TestCase):
                 if cls.library.abi >= (1, 32):
                     for name in ("bed-smooth", "hoa-smooth"):
                         cls.uhd_beds[name] = (Path(directory) / f"{name}.dtsuhd").read_bytes()
+                if cls.library.abi >= (1, 33):
+                    cls.point_rem = (Path(directory) / "point-rem.dtsuhd").read_bytes()
+                    cls.multipoint_rem = (Path(directory) / "multipoint-rem.dtsuhd").read_bytes()
 
     def require(self, feature, *, minor=8):
         if not self.features[feature] or self.library.abi[1] < minor:
@@ -1817,15 +1836,25 @@ class DtsReaderTests(unittest.TestCase):
         # A closed-form step response for three independent matrices:
         # stereo, swapped stereo, and just the first waveform on the left.
         targets = ((1, 0, 0), (0, q, 0), (0, q, 0), (0, 0, p), (p, 0, 0), (1, 0, 0))
-        for name in ("bed-smooth", "hoa-smooth"):
+        streams = {name: self.uhd_beds[name] for name in ("bed-smooth", "hoa-smooth")}
+        if self.library.abi >= (1, 33):
+            streams["point-rem"] = self.point_rem
+        for name, data in streams.items():
             order = "mask" if name == "bed-smooth" else "strict"
             with self.subTest(name=name), self.library.dts_reader(
                     presentation="uhd_objects", uhd_bed_order=order) as reader:
-                a, b, c = reader.decode([self.uhd_beds[name]])
+                a, b, c = reader.decode([data])
                 with a, b, c:
                     copies = [frame.copy() for frame in (a, b, c)]
-                    self.assertEqual([s.elements[0].gain_smoothing for s in copies], [0.9999, 0.9999, 0])
-                    for scene in copies:
+                    for scene, weight in zip(copies, (0.9999, 0.9999, 0)):
+                        self.assertEqual({e.gain_smoothing for e in scene.elements}, {weight})
+                        if name == "point-rem":
+                            self.assertEqual([(e.id, e.signal_ids) for e in scene.elements],
+                                             [(1793, (769,)), (1794, (770,))])
+                            for e in scene.elements:
+                                self.assertEqual(len(e.layout_mixes), 2)
+                                self.assertTrue(all(t.signal_id == e.signal_ids[0]
+                                                    for m in e.layout_mixes for t in m.terms))
                         with ooa.render.create_native(self.library, scene) as rebuilt:
                             self.assertEqual(rebuilt.copy(), scene)
                     if not self.features["scene_render"]:
@@ -1845,7 +1874,7 @@ class DtsReaderTests(unittest.TestCase):
                         au, i = divmod(t, 1024)
                         decay = weight ** (offset + 1)
                         normal, swap, sparse = (g + (prev - g) * decay for g, prev in zip(target, previous))
-                        if name == "hoa-smooth":
+                        if name in ("hoa-smooth", "point-rem"):
                             x, y = copies[au].plane(769)[i], copies[au].plane(770)[i]
                             left, right = x + q * y, y - p * x
                         else:
@@ -1855,6 +1884,54 @@ class DtsReaderTests(unittest.TestCase):
                         for plane, level in zip(blocks[au].planes, expected):
                             self.assertAlmostEqual(plane[i], level, delta=1e-7)
                     previous = normal, swap, sparse
+
+    def test_uhd_multipoint_rem_routes_one_shared_waveform(self):
+        self.require("dts_uhd_objects", minor=33)
+        q, p = 23170 / 32768, 16423 / 32768
+        gains = (1, q, q, p, p, 1)
+        with self.library.dts_reader(presentation="uhd_objects") as reader:
+            a, b, c = reader.decode([self.multipoint_rem])
+        with a, b, c:
+            copies = [f.copy() for f in (a, b, c)]
+            for au, scene in enumerate(copies):
+                self.assertEqual([(e.id, e.signal_ids) for e in scene.elements],
+                                 [(1793 + i, (769,)) for i in range(5)])
+                first, *others = scene.elements
+                self.assertEqual(len(first.layout_mixes), 2)
+                # Slot zero carries the shared signal even when its physical
+                # point is inactive. Every other slot suppresses its own pan.
+                for i, mix in enumerate(first.layout_mixes):
+                    tick = au * 2 + i
+                    k = -q if tick in (1, 2) else q
+                    targets = {"centre": -1} if tick == 3 else {"front_left": k, "front_right": -k}
+                    self.assertEqual((mix.begin, mix.end), (512 * i, 512 * (i + 1)))
+                    self.assertCountEqual([(t.signal_id, mix.speakers[t.output].name, t.gain) for t in mix.terms],
+                                          [(769, speaker, level * gains[tick]) for speaker, level in targets.items()])
+                empty = tuple(replace(m, terms=()) for m in first.layout_mixes)
+                for point in others:
+                    self.assertEqual(point.layout_mixes, empty)
+                with ooa.render.create_native(self.library, scene) as rebuilt:
+                    self.assertEqual(rebuilt.copy(), scene)
+            if not self.features["scene_render"]:
+                return
+            for layout in ("2.0", "5.1"):
+                with self.library.renderer(layout, sample_rate=48000) as renderer:
+                    direct = concatenate(renderer.process(f) for f in (a, b, c))
+                    renderer.reset(0)
+                    self.assertEqual(concatenate(renderer.process(s) for s in copies), direct)
+                for t in range(3072):
+                    tick = t // 512
+                    sample = (-1 if t & 1 else 1) * (1000 + t) * gains[tick] / 32768
+                    if layout == "2.0":
+                        k = -q if tick in (1, 2) else q
+                        levels = (2, 1) if tick == 3 else (k, -k)
+                    elif tick == 3:
+                        levels = (0, 0, -1, 0, 0, 0)
+                    else:
+                        active = int(tick not in (1, 2))
+                        levels = (1, 1, active, 0, 1, active)
+                    for plane, level in zip(direct, levels):
+                        self.assertAlmostEqual(plane[t], level * sample, delta=1e-7)
 
     @classmethod
     def hoa_reference(cls, name, start):
@@ -3112,6 +3189,56 @@ class SceneTests(unittest.TestCase):
                                     (no_source, [0, 0, 0]), (restored, [0.5, 0.75, 0.875])):
                 block = renderer.process(scene)
                 self.assertEqual([list(p) for p in block.planes], [expected, [0, 0, 0]])
+
+    def test_point_layout_mix_preserves_panning_history(self):
+        S = ooa.scene
+        if self.library.abi < (1, 33) and not hasattr(self.library, "can_render_point_layout_mixes"):
+            self.skipTest("installed Python package predates point layout mixes")
+        stereo = (ooa.Speaker(0, "front_left", 0, None), ooa.Speaker(1, "front_right", 0, None))
+        mix = S.LayoutMix(1, 3, stereo, (S.MixTerm(3, 0, -1),))
+        right = S.Endpoint((0.5, 0.75 ** 0.5, 0), 0.5)
+
+        def frame(start, *mixes):
+            element = S.Element(7, "object", (3,), (), gain_smoothing=0.5, layout_mixes=mixes)
+            step = S.Update(7, "physical_linear", "initial", start, start, right, right)
+            pcm = (array.array("f", [1] * 4), array.array("f", [0] * 4))
+            return S.SceneFrame(0, 48000, start, 4, (0, 4), (3, 4), pcm, (element,), (step,))
+
+        first = frame(0, mix)
+        with patch.object(self.library, "abi", (1, 32)), self.assertRaises(ooa.CapabilityError) as old:
+            ooa.render.create_native(self.library, first)
+        self.assertEqual(old.exception.feature, "point_layout_mixes")
+        if self.library.abi < (1, 33):
+            return
+        # These motions, gains and signals are valid without a matrix.
+        # A point mix requires physical motion, its own signal and no IAMF.
+        foreign = replace(mix, terms=(S.MixTerm(4, 0, 1),))
+        gain = (S.IamfGainSubblock(0, 4, S.IamfCurve("step", -6, -6)),)
+        point = replace(first.elements[0], gain_smoothing=0)
+        adm = replace(first.updates[0], kind="adm_cartesian", begin_time=0, end_time=0)
+        for invalid in (frame(0, foreign), replace(first, elements=(replace(point, iamf_gains=(gain,)),)),
+                        replace(first, elements=(point,), updates=(adm,))):
+            original = replace(invalid.elements[0], layout_mixes=())
+            with ooa.render.create_native(self.library, replace(invalid, elements=(original,))) as native:
+                self.assertEqual(native.copy().elements, (original,))
+            with self.assertRaises(ooa.Error) as rejected:
+                ooa.render.create_native(self.library, invalid)
+            self.assertEqual(rejected.exception.status_name, "invalid_argument")
+        if not self.library.can_render_point_layout_mixes():
+            return
+        # Cover a gap, a nonmatching mono candidate, and whole frames
+        # with and without a matrix. Both routes update one gain history.
+        second = frame(4, replace(mix, begin=0, end=1), replace(mix, speakers=stereo[:1]),
+                       replace(mix, begin=3, end=4))
+        with self.library.renderer("2.0", sample_rate=48000) as renderer:
+            blocks = [renderer.process(first), renderer.process(second), renderer.process(frame(8))]
+        left_pcm, right_pcm = concatenate(blocks)
+        x = y = 0
+        for i in range(12):
+            a, b = (-1, 0) if i in (1, 2, 4, 7) else (0, 0.5)
+            x, y = (x + a) / 2, (y + b) / 2
+            self.assertAlmostEqual(left_pcm[i], x, delta=1e-7)
+            self.assertAlmostEqual(right_pcm[i], y, delta=1e-7)
 
     def test_reset_gain_history_only_restarts_the_marked_object(self):
         scene = ooa.scene

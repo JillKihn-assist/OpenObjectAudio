@@ -2156,6 +2156,112 @@ void layout_mix_history() {
     step(1.f, both); // .75 from the bed and .25 from the returning HOA.
 }
 
+void physical_layout_mixes() {
+    constexpr std::int64_t at = (INT64_C(1) << 53) + 13;
+    const auto layout = make_layout(LayoutPreset::surround_5_1);
+    const auto left = *to_cartesian({30, 0, 1}), right = *to_cartesian({-30, 0, 1});
+    auto source = point(at, 11, PhysicalRamp{at, at + 4, {left, .5}, {right, 1.5}});
+    source.planes[0].samples = {1, -1, .5f, 1, 0, 1, -1, 1, .25f, .5f, 1};
+    auto& object = std::get<MonoObject>(source.elements[0].content);
+    object.updates = {PhysicalRamp{at + 5, at + 9, {right, .25}, {left, .75}}};
+    // The first row order starts at Ls. The stereo-only candidate misses
+    // sample 2, and the second motion starts inside a matched interval.
+    source.elements[0].layout_mixes = {
+        {1, 2, false, false, {layout[4], layout[5], layout[2], layout[1], layout[0]},
+            {{voice, 0, -.5}, {voice, 4, .75}, {voice, 4, -.25}}},
+        {2, 3, false, false, make_layout(LayoutPreset::stereo), {{voice, 0, 4}}},
+        {3, 6, true, false, {layout[1]}, {{voice, 0, -.5}}},
+        {6, 7, true, false, {layout[0]}, {{voice, 0, .25}}},
+        {8, 9, true, false, {layout[0]}, {}}};
+    const ObjectState second{right, .25};
+    source.elements.push_back({kit, MonoObject{voice, PhysicalRamp{at, at, second, second}, {}}});
+    // The bed is routed first. Its empty full-band bus leaves only its LFE,
+    // while both objects still share the original voice plane.
+    source.planes.push_back({drum, std::vector<float>(11, .125f)});
+    const DirectSpeakers bed{{layout[0], layout[3]}, {drum, drum}};
+    source.elements.insert(source.elements.begin(), {ElementId{70}, bed, {{0, 11, true, false, {layout[0]}, {}}}});
+
+    // The two midpoints hit C with gains 1 and .5. All other positions
+    // heard directly are installed speaker directions. Targets in L,R,C,LFE,Ls,Rs order.
+    constexpr double targets[][6]{{.5}, {.5, 0, 0, 0, -.5}, {0, 0, 1}, {0, -.5}, {0, -.5},
+                                  {0, -.5}, {.25}, {0, 0, .5}, {}, {.75}, {.75}};
+    auto reordered = layout;
+    std::rotate(reordered.begin(), reordered.begin() + 3, reordered.end());
+    for (bool smooth : {false, true}) {
+        const auto input = SceneFrame::create(source, smooth ? ObjectSmoothing{{singer, .5}, {kit, .75}}
+                                                              : ObjectSmoothing{});
+        check(bool(input), "physical layout mix with staggered updates");
+        const auto out = renderer(reordered)->process(*input.frame);
+        check(bool(out.audio), "render physical matrix to reordered 5.1");
+        for (unsigned ch = 0; ch < 6; ++ch) {
+            double gain = 0;
+            for (unsigned i = 0; i < std::size(targets); ++i) {
+                gain = smooth ? .5 * (gain + targets[i][ch]) : targets[i][ch];
+                const double other = ch != 1 ? 0 : .25 * (smooth ? 1 - std::pow(.75, i + 1) : 1);
+                const double bass = ch == 3 ? .125 : 0;
+                close(out.audio->planes[(ch + 3) % 6][i], source.planes[0].samples[i] * (gain + other) + bass,
+                      1e-6, "one gain history for panned and matrix targets, independent shared source");
+            }
+        }
+    }
+}
+
+void physical_mix_transitions() {
+    const auto stereo = make_layout(LayoutPreset::stereo);
+    const ObjectState left{*to_cartesian({30, 0, 1})}, right{*to_cartesian({-30, 0, 1})};
+    auto live = renderer(stereo);
+    render(*live, point(-1, 1, PhysicalRamp{-1, -1, left, left}));
+    // A complete matrix supplies the direction even at the origin.
+    auto data = point(0, 1, PhysicalRamp{0, 0, {}, {}});
+    data.elements[0].layout_mixes = {{0, 1, false, false, stereo, {{voice, 1, -.5}}}};
+    auto broken = data;
+    broken.elements.push_back({kit, DirectSpeakers{{{SpeakerRole::side_left, {}, 0}}, {voice}}});
+    const auto process = [&](const SceneFrameData& d) {
+        const auto input = SceneFrame::create(d, {{singer, .5}});
+        check(bool(input), "physical object with a matrix target");
+        return live->process(*input.frame);
+    };
+    const auto failed = process(broken);
+    check(failed.error == RenderError::missing_speaker && !failed.audio, "failure after physical mix");
+    const auto retry = process(data);
+    check(retry.audio && retry.audio->planes[0][0] == .5f && retry.audio->planes[1][0] == -.25f,
+          "retry starts from the last accepted pan");
+    live = live->clone(11);
+    check(bool(live), "physical mix checkpoint");
+    auto next = point(1, 1, PhysicalRamp{1, 1, right, right});
+    next.info.epoch = 11;
+    const auto resumed = process(next);
+    check(resumed.audio && resumed.audio->planes[0][0] == .25f && resumed.audio->planes[1][0] == .375f,
+          "pan resumes the cloned matrix gains");
+    live->reset(7);
+    render(*live, data);
+    next.info.epoch = 7;
+    const auto seeded = process(next);
+    check(seeded.audio && seeded.audio->planes[0][0] == 0 && seeded.audio->planes[1][0] == .25f,
+          "instantaneous matrix seeds the next smoothed pan");
+}
+
+void physical_mix_admission() {
+    const ObjectState front{{0, 1, 0}, .5};
+    const auto base = point(0, 4, PhysicalRamp{0, 0, front, front});
+    const auto reject_mix = [](SceneFrameData data, SignalId input = voice) {
+        check(bool(SceneFrame::create(data)), "valid standalone point");
+        data.elements[0].layout_mixes = {{0, 4, false, false, make_layout(LayoutPreset::stereo),
+                                         {{voice, 0, 1}, {input, 1, -1}}}};
+        check(SceneFrame::create(data).error == FrameError::invalid_layout_mix, "invalid point matrix");
+    };
+    auto foreign = base;
+    foreign.planes.push_back({drum, {1, 0, 0, 0}});
+    reject_mix(foreign, drum);
+    auto gained = base;
+    std::get<MonoObject>(gained.elements[0].content).iamf_gains = {{{0, 4, {IamfCurveShape::step, -6}}}};
+    reject_mix(gained);
+    reject_mix(point(0, 4, AdmPolarRamp{0, 0, {}, {}}));
+    auto mixed = base;
+    std::get<MonoObject>(mixed.elements[0].content).updates = {AdmCartesianRamp{2, 2, {}, {}}};
+    reject_mix(mixed);
+}
+
 void layout_mix_heights() {
     using enum SpeakerRole;
     const SpeakerLayout high{{top_front_left, PolarPosition{45, 45, 1}, 0}};
@@ -2348,6 +2454,9 @@ int main() {
         layout_mixes();
         smoothed_layout_mixes();
         layout_mix_history();
+        physical_layout_mixes();
+        physical_mix_transitions();
+        physical_mix_admission();
         layout_mix_heights();
         layout_mix_delay();
         hoa_ear_reference();
