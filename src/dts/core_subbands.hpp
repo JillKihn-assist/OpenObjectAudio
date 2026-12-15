@@ -11,11 +11,34 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <random>
 #include <string_view>
 #include <vector>
 
 namespace ooa::dts {
+
+namespace core {
+enum class JointCoding { automatic, local, dca };
+
+struct JointSource {
+    unsigned channel{}, end{}; // One-based synthesis plane, exclusive coded band limit.
+};
+
+// TS 102 114 Tables 6-9 and 6-24 index within the set. In the DCA
+// convention the preceding full-band channel occupies index 1 instead.
+// Only directly coded bands can supply a joint signal.
+inline JointSource rear_source(JointCoding coding, unsigned code, unsigned end,
+                               JointSource previous, JointSource local) {
+    if (coding == JointCoding::local) return code == 1 ? local : JointSource{};
+    if (code == 2) return local;
+    if (code != 1) return {};
+    if (!previous.channel) throw std::string_view("unsupported_dts_xxch_joint");
+    if (coding == JointCoding::dca) return previous;
+    if (previous.end > end) throw std::string_view("unsupported_dts_xxch_joint");
+    return local;
+}
+} // namespace core
 
 using CoreBlock = std::array<std::int32_t, 32>;
 
@@ -43,12 +66,16 @@ struct CoreBands {
 
 class CoreSubbands {
 public:
+    explicit CoreSubbands(core::JointCoding coding = core::JointCoding::automatic) : coding_(coding) {}
+    core::JointCoding joint_coding() const noexcept { return coding_; }
+
     // Probed Core frames of a single programme, in transmission order.
     // Each external component includes its protected frame header.
     [[nodiscard]] CoreBands decode(const DtsFrame& core, CoreExtension ext = CoreExtension::none,
                                    CoreExtensions external = {});
 
 private:
+    core::JointCoding coding_;
     std::vector<std::array<CoreBlock, 4>> history_;
     std::vector<std::array<CoreBlock96, 4>> history96_;
     std::minstd_rand noise96_;

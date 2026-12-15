@@ -14,7 +14,8 @@ using Plane = std::vector<CoreBlock96>;
 using History = std::array<CoreBlock96, 4>;
 
 struct Channel {
-    unsigned end{}, source{}, scale_book{}, allocation_book{}, joint_book{};
+    unsigned end{}, scale_book{}, allocation_book{}, joint_book{};
+    core::JointSource source{};
     std::array<core::Codebook, 11> books{};
     std::array<unsigned, 64> allocation{};
     std::array<int, 64> scale{};
@@ -32,10 +33,10 @@ unsigned scale_book(Fields& bits) {
 // Scalar allocations start at 2 and use the Core books without ADJ.
 struct Set {
     bool high{};
-    unsigned first{};
+    unsigned first{}, base{};
     std::span<Channel> channels;
 
-    void header(Fields& bits, unsigned revision, bool rear_pair = false) {
+    void header(Fields& bits, unsigned revision, core::JointCoding coding, core::JointSource previous = {}) {
         high = bits.read(1);
         first = revision < 8 ? bits.read(5) : 32;
         if (revision < 8 && first > 27) throw "invalid_dts_x96_start"sv;
@@ -45,15 +46,15 @@ struct Set {
         }
         for (unsigned i = 0; i < channels.size(); ++i) {
             auto& ch = channels[i];
-            ch.source = bits.read(3);
-            // The second set of the 5+2 XXCH layout numbers its rear
-            // pair from 2. Rsr with JOINX96=2 copies Lsr in this set.
-            if (rear_pair && ch.source) {
-                if (ch.source == 1) throw "unsupported_dts_x96_rear_source"sv;
-                --ch.source;
+            const auto code = bits.read(3);
+            if (!code) continue;
+            if (previous.channel) {
+                const auto local = i ? core::JointSource{base + 1, channels.front().end} : core::JointSource{};
+                ch.source = core::rear_source(coding, code, ch.end, previous, local);
+            } else if (code <= i) {
+                ch.source = {base + code, channels[code - 1].end};
             }
-            if (ch.source > i || (ch.source && channels[ch.source - 1].end <= ch.end))
-                throw "invalid_dts_x96_joint_source"sv;
+            if (ch.source.end <= ch.end) throw "invalid_dts_x96_joint_source"sv;
         }
         for (auto& ch : channels) ch.scale_book = scale_book(bits);
         for (auto& ch : channels) ch.allocation_book = bits.read(3);
@@ -93,10 +94,9 @@ struct Set {
             }
         }
         for (auto& ch : channels)
-            if (ch.source) ch.joint_book = scale_book(bits);
+            if (ch.source.channel) ch.joint_book = scale_book(bits);
         for (auto& ch : channels) {
-            if (!ch.source) continue;
-            for (unsigned n = ch.end; n < channels[ch.source - 1].end; ++n) {
+            for (unsigned n = ch.end; n < ch.source.end; ++n) {
                 const int index = 64 + core::scale_code(bits, ch.joint_book, 0);
                 if (static_cast<unsigned>(index) >= tables::jointQ17.size()) throw "invalid_dts_x96_joint_scale"sv;
                 ch.scale[n] = tables::jointQ17[static_cast<unsigned>(index)];
@@ -147,12 +147,12 @@ struct Set {
     void reconstruct(std::span<Plane> pcm, std::span<History> history, unsigned start, unsigned count) const {
         for (unsigned i = 0; i < channels.size(); ++i) {
             const auto& ch = channels[i];
-            auto blocks = std::span(pcm[i]).subspan(start, count);
+            auto blocks = std::span(pcm[base + i]).subspan(start, count);
             for (unsigned n = first; n < ch.end; ++n)
                 if (ch.prediction[n]) core::predict_band(blocks, history[i], n, ch.prediction[n]);
-            if (ch.source) {
-                const auto src = ch.source - 1;
-                for (unsigned n = ch.end; n < channels[src].end; ++n)
+            if (ch.source.channel) {
+                const auto src = ch.source.channel - 1;
+                for (unsigned n = ch.end; n < ch.source.end; ++n)
                     for (unsigned j = 0; j < count; ++j) {
                         const auto value = std::int64_t{pcm[src][start + j][n]} * ch.scale[n];
                         blocks[j][n] = core::clip((value + (1 << 16)) >> 17);
@@ -190,11 +190,10 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
         if (channels != output.channels.size()) throw "unsupported_dts_x96_channels"sv;
 #ifdef OOA_HAVE_DTS_HRA
         if (!output.xxch.empty()) {
-            if (sets != 1 + output.xxch.size() || counts[0] != 5)
+            // The high band can split the rear pair into two single
+            // channels. Preserve any boundary already present in XXCH.
+            if (counts[0] != 5 || sets < 1 + output.xxch.size())
                 throw "unsupported_dts_x96_rear_partition"sv;
-            for (unsigned i = 1; i < sets; ++i)
-                if (counts[i] != output.xxch[i - 1].count)
-                    throw "unsupported_dts_x96_rear_partition"sv;
         }
 #endif
         data = data.subspan(header_size);
@@ -208,28 +207,29 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
     output.x96.resize(output.channels.size());
     for (auto& plane : output.x96) plane.resize(output.channels.front().size());
     unsigned first_channel{};
+    core::JointSource previous{};
     for (unsigned i = 0; i < sets; ++i) {
 #ifdef OOA_HAVE_DTS_HRA
         // Keep high-band predictors with their speakers when the two
         // single-channel rear sets are transmitted in reverse order.
-        if (i && !output.xxch.empty()) first_channel = output.xxch[i - 1].first;
+        if (i && output.xxch.size() == 2) first_channel = output.xxch[i - 1].first;
 #endif
         if (sizes[i] > data.size()) throw "invalid_dts_x96_set_size"sv;
         const auto payload = data.first(sizes[i]);
         data = data.subspan(sizes[i]);
         // Table 6-3 carries a three-bit channel count minus one per set.
         std::array<Channel, 8> channels{};
-        Set set{.channels = std::span(channels).first(counts[i])};
+        Set set{.base = first_channel, .channels = std::span(channels).first(counts[i])};
         Fields bits{BitReader(payload)};
         if (external) {
             const auto size = bits.read(7) + 1;
             if (size > payload.size() || (set_crc && (size <= 2 || !valid_crc(payload.first(size)))))
                 throw "invalid_dts_x96_set_header"sv;
             if (!bits.bits.limit(size * 8 - 7 - (set_crc ? 16 : 0))) throw "invalid_dts_x96_set_header"sv;
-            set.header(bits, revision, output.roles[first_channel] == SpeakerRole::rear_left);
+            set.header(bits, revision, coding_, previous);
             bits = Fields{BitReader(payload.subspan(size))};
         } else {
-            set.header(bits, revision);
+            set.header(bits, revision, coding_);
             if (crc) bits.read(16);
         }
         auto pcm = std::span(output.x96).subspan(first_channel, counts[i]);
@@ -239,10 +239,14 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
             set.side_info(bits);
             if (crc) bits.read(16);
             set.audio(bits, pcm, start, n * 8, sync_each, noise96_);
-            set.reconstruct(pcm, history, start, n * 8);
+            set.reconstruct(output.x96, history, start, n * 8);
             start += n * 8;
         }
         first_channel += counts[i];
+#ifdef OOA_HAVE_DTS_HRA
+        // Keep the actual source plane even when wire order is Rsr, Lsr.
+        if (!output.xxch.empty()) previous = {first_channel, set.channels.back().end};
+#endif
     }
     // §6.2.3. Retain the carry from adding the two signed Q23 signals.
     // The 64-band bank applies its own scaling to the combined input.

@@ -14,7 +14,8 @@ namespace ooa::dts {
 class CoreDecoder {
 public:
     enum class Output { core, xll, fixed_heights, objects, x96, es, hra };
-    explicit CoreDecoder(Output output = Output::core) : output_(output) {}
+    explicit CoreDecoder(Output output = Output::core, core::JointCoding coding = core::JointCoding::automatic)
+        : output_(output), subbands_(coding) {}
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit, bool preroll = false);
     bool waiting_for_xll() const noexcept { return bed_.waiting(); }
     bool missing_xll() const noexcept { return waiting_for_xll() && !delivered_xll_; }

@@ -2,32 +2,37 @@
 #include "../src/dts/core.hpp"
 #include "fixtures/dts_xxch.hpp"
 
+#include <bit>
 #include <stdexcept>
 
 namespace {
 using namespace ooa;
 using dts_fixture::Bits;
 using dts_fixture::Bytes;
+using dts::CoreDecoder;
+using dts::core::JointCoding;
+constexpr auto hra = CoreDecoder::Output::hra;
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (false)
 
-// Five distinct positive pulses in band 2. A Core reference, including
-// Rss immediately before the rear pair, is distinguishable from Lsr.
-Bytes primary() {
+// Core channels carry distinct positive pulses. An active bit puts
+// the pulse in band 2, otherwise band 1 is its last coded band.
+Bytes primary(unsigned active = 0x1f, bool lfe = true) {
     Bits b;
-    b.data = dts_fixture::core(192, true);
+    b.data = dts_fixture::core(192, true, 16, 13, lfe);
     b.data.resize(13); // Keep the fixed header through DIALNORM.
     b.count = 104;
     b.put(4, 1); b.put(3, 4);
-    for (unsigned c = 0; c < 5; ++c) b.put(5, 1);
-    for (unsigned c = 0; c < 5; ++c) b.put(5, 2);
+    const auto high = [&](unsigned c) { return (active >> c) & 1u; };
+    for (unsigned field : {0u, 1u})
+        for (unsigned c = 0; c < 5; ++c) b.put(5, field + high(c));
     b.put(25, 0);
     for (unsigned c = 0; c < 10; ++c) b.put(3, 6);
     for (unsigned c = 0; c < 5; ++c) b.put(24, 0xffffff);
     for (unsigned sf = 0; sf < 2; ++sf) {
-        b.put(20, 0);
-        for (unsigned c = 0; c < 5; ++c) b.put(15, 11);
+        b.put(15 + std::popcount(active), 0);
+        for (unsigned c = 0; c < 5; ++c) b.put(10 + 5 * high(c), 11);
         for (unsigned c = 0; c < 5; ++c) b.put(7, 110);
-        b.put(32, 0x002800d8); b.put(8, 90);
+        if (lfe) { b.put(32, 0x002800d8); b.put(8, 90); }
         for (unsigned c = 0; c < 5; ++c)
             for (unsigned i = 0; i < 8; ++i) b.put(8, i == c + sf ? 7 * (c + 1) : 0);
         b.put(16, 0xffff);
@@ -36,57 +41,78 @@ Bytes primary() {
     return b.data;
 }
 
-// Tables 6-21, 6-23 and 6-24. Rsr codes its own pulse in band 0 and
-// receives band 2 at unity, then +6 dB. The reverse case swaps roles.
-Bytes rear_pair(unsigned join, bool reverse = false, bool extra_band = true) {
+// Tables 6-21, 6-23 and 6-24. The target codes a pulse in band 0.
+// With JOINX disabled it also codes the Rss pulse directly in band 2.
+struct Rear {
+    unsigned join{1}, target{1}; // 0 = Lsr, 1 = Rsr
+    bool extra_band{true}; // Other rear channel reaches band 2.
+};
+
+Bytes rear_set(Rear rear, unsigned first, unsigned count) {
+    const auto end = first + count;
+    const auto high = [&](unsigned c) { return c == rear.target ? !rear.join : rear.extra_band; };
     Bits set;
-    set.put(7, 15); set.put(3, 1); set.put(5, 6); set.put(1, 0); // Lsr, Rsr, no downmix
-    const unsigned source = reverse ? 1 : 0;
-    for (unsigned field : {0u, 1u}) // SUBS, VQSUB
-        for (unsigned ch = 0; ch < 2; ++ch) set.put(5, field + (ch == source && extra_band));
-    set.put(3, reverse ? join : 0); set.put(3, reverse ? 0 : join);
-    set.put(4, 0);
-    for (unsigned i = 0; i < 4; ++i) set.put(3, 6);
-    set.put(24, 0xffffff); set.put(24, 0xffffff);
+    set.put(7, 0); set.put(3, count - 1);
+    set.put(5, count == 2 ? 6 : (2u << first)); set.put(1, 0); // No downmix.
+    for (unsigned field : {0u, 1u})
+        for (unsigned c = first; c < end; ++c) set.put(5, field + high(c));
+    for (unsigned c = first; c < end; ++c) set.put(3, c == rear.target ? rear.join : 0);
+    set.put(2 * count, 0);
+    for (unsigned i = 0; i < 2 * count; ++i) set.put(3, 6);
+    for (unsigned i = 0; i < count; ++i) set.put(24, 0xffffff);
+    set.data.front() |= static_cast<std::uint8_t>((set.data.size() + 1) << 1);
     set.crc();
     Bits audio;
     for (unsigned sf = 0; sf < 2; ++sf) {
-        audio.put(4 + extra_band, 0);
-        for (unsigned ch = 0; ch < 2; ++ch) {
-            if (ch == source) audio.put(extra_band ? 15 : 10, 11);
-            else audio.put(10, 11 << 5);
+        for (unsigned c = first; c < end; ++c) audio.put(2 + high(c), 0);
+        for (unsigned c = first; c < end; ++c) {
+            if (c == rear.target) {
+                audio.put(10, 11 << 5);
+                if (!rear.join) audio.put(5, 11);
+            } else audio.put(high(c) ? 15 : 10, 11);
         }
-        audio.put(7, 110); audio.put(7, 110);
-        audio.put(3, 5);
-        if (extra_band) audio.put(6, sf ? 12 : 0);
-        for (unsigned ch = 0; ch < 2; ++ch) {
-            const auto pulse = (ch == source ? 5u : 1u) + sf;
-            const auto value = ch == source ? 221u : 11u;
-            for (unsigned i = 0; i < 8; ++i) audio.put(8, i == pulse ? value : 0);
+        for (unsigned c = first; c < end; ++c) {
+            audio.put(7, 110);
+            if (c == rear.target && !rear.join) audio.put(7, 110);
+        }
+        if (rear.join && first <= rear.target && rear.target < end) {
+            audio.put(3, 5); audio.put(6, rear.extra_band && sf ? 12 : 0);
+        }
+        const auto pulse = [&](unsigned t, unsigned value) {
+            for (unsigned i = 0; i < 8; ++i) audio.put(8, i == t + sf ? value : 0);
+        };
+        for (unsigned c = first; c < end; ++c) {
+            if (c == rear.target) {
+                pulse(1, 11);
+                if (!rear.join) pulse(4, 35);
+            } else pulse(5, 221);
         }
         audio.put(16, 0xffff);
     }
-    Bits frame;
-    frame.put(32, 0x47004a03); frame.put(6, 10); frame.put(1, 1); frame.put(5, 10);
-    frame.put(2, 0); frame.put(14, static_cast<unsigned>(set.data.size() + audio.data.size()) - 1);
-    frame.put(11, 0x627); frame.crc(4);
-    frame.data.insert(frame.data.end(), set.data.begin(), set.data.end());
-    frame.data.insert(frame.data.end(), audio.data.begin(), audio.data.end());
-    return frame.data;
+    set.data.insert(set.data.end(), audio.data.begin(), audio.data.end());
+    return set.data;
 }
 
-DtsPcmResult decode(const Bytes& rear) {
-    auto packet = primary();
-    const auto exss = dts_fixture::xxch_exss(false, rear, dts_fixture::XxchLayer::none);
+Bytes rear_pair(Rear rear, bool lfe = true) {
+    return dts_fixture::xxch_sets::extension(rear_set(rear, 0, 2), {}, true, lfe);
+}
+
+Bytes access_unit(const Bytes& rear, unsigned active, bool lfe) {
+    auto packet = primary(active, lfe);
+    const auto exss = dts_fixture::xxch_exss(false, rear, dts_fixture::XxchLayer::none, true, lfe);
     packet.insert(packet.end(), exss.begin(), exss.end());
-    return dts::CoreDecoder{dts::CoreDecoder::Output::hra}.decode(packet);
+    return packet;
+}
+
+DtsPcmResult decode(const Bytes& rear, unsigned active = 0x1f, bool lfe = true) {
+    return CoreDecoder{hra}.decode(access_unit(rear, active, lfe));
 }
 
 void joint() {
     const auto bytes = primary();
     const auto probe = probe_dts_frame(bytes, true);
     CHECK(probe.status == DtsProbeStatus::frame_ready);
-    const auto rear = rear_pair(2);
+    const auto rear = rear_pair({2});
     const auto bands = dts::CoreSubbands{}.decode(probe.frame, dts::CoreExtension::none, {.xxch = rear});
     CHECK(bands.channels.size() == 7 && bands.channels[6].size() == 16);
     for (unsigned i = 0; i < 16; ++i) {
@@ -105,6 +131,70 @@ void joint() {
     CHECK(pcm(495, 5) == 3826 && pcm(495, 6) == 34263 && pcm(495, 7) == 117041);
 }
 
+void set_local() {
+    // Table 6-24 numbers the first channel of this set as JOINX=1.
+    // Only Lsr reaches band 2. The same waveform uses 2 in DCA ordering.
+    for (const bool lfe : {false, true}) {
+        const auto local = decode(rear_pair({1}, lfe), 0, lfe);
+        const auto reference = decode(rear_pair({2}, lfe), 0, lfe);
+        CHECK(local && reference && local.pcm == reference.pcm);
+        CHECK(local.speakers.back() == SpeakerRole::rear_right);
+        const auto right = local.channels - 1;
+        CHECK(local.pcm.at(250 * local.channels + right) * 0x1p23f == 114474);
+        CHECK(local.pcm.at(495 * local.channels + right) * 0x1p23f == 117041);
+    }
+    // Both Rss and Lsr carry the requested band. Choosing the indexing
+    // convention explicitly must select the corresponding signal.
+    const auto au = access_unit(rear_pair({1}), 0x1f, true);
+    const auto ambiguous = CoreDecoder{hra}.decode(au);
+    CHECK(!ambiguous && ambiguous.failure == DtsDecodeFailure::unsupported && ambiguous.pcm.empty());
+    CoreDecoder local{hra, JointCoding::local};
+    CoreDecoder dca{hra, JointCoding::dca};
+    const auto from_left = local.decode(au);
+    const auto from_side = dca.decode(au);
+    CHECK(from_left && from_side && from_left.pcm == decode(rear_pair({2})).pcm);
+    CHECK(from_side.pcm.at(250 * 8 + 7) * 0x1p23f == 158118);
+    CHECK(from_side.pcm.at(495 * 8 + 7) * 0x1p23f == 83488);
+    local.reset();
+    CHECK(local.decode(au).pcm == from_left.pcm);
+    const auto self = local.decode(access_unit(rear_pair({2}), 0x1f, true));
+    CHECK(!self && self.failure == DtsDecodeFailure::corrupt && self.pcm.empty());
+}
+
+void dca_order() {
+    // FFmpeg 9.1 single-set reference. JOINX=1 takes the last Core
+    // full-band channel (Rss), irrespective of the LFE bit.
+    for (const bool lfe : {false, true}) {
+        for (const auto target : {0u, 1u}) {
+            const Rear joint{1, target, false};
+            const auto encoded = rear_pair(joint, lfe);
+            const auto direct = decode(rear_pair({0, target, false}, lfe), 0x10, lfe);
+            const auto compat = [&](const Bytes& data) {
+                return CoreDecoder{hra, JointCoding::dca}.decode(access_unit(data, 0x10, lfe));
+            };
+            const auto copied = compat(encoded);
+            CHECK(direct && copied && copied.pcm == direct.pcm);
+            const auto channel = copied.channels - 2 + target;
+            CHECK(copied.pcm.at(250 * copied.channels + channel) * 0x1p23f == 158118);
+            CHECK(copied.pcm.at(495 * copied.channels + channel) * 0x1p23f == 83985);
+            const auto refused = decode(encoded, 0x10, lfe);
+            CHECK(!refused && refused.failure == DtsDecodeFailure::unsupported);
+            const auto missing = CoreDecoder{hra, JointCoding::local}.decode(access_unit(encoded, 0x10, lfe));
+            CHECK(!missing && missing.failure == DtsDecodeFailure::corrupt);
+
+            // Compare a split stream with the equivalent single-set
+            // signal. Only the first set has an established Core source.
+            const auto first = rear_set(joint, target, 1);
+            const auto other = rear_set(joint, 1 - target, 1);
+            using dts_fixture::xxch_sets::extension;
+            const auto split = compat(extension(first, other, true, lfe));
+            CHECK(split && split.pcm == direct.pcm);
+            const auto later = compat(extension(other, first, true, lfe));
+            CHECK(!later && later.failure == DtsDecodeFailure::unsupported && later.pcm.empty());
+        }
+    }
+}
+
 void reject(const Bytes& rear) {
     const auto frame = decode(rear);
     CHECK(!frame && frame.failure == DtsDecodeFailure::corrupt && frame.pcm.empty());
@@ -114,13 +204,10 @@ void reject(const Bytes& rear) {
 
 int main() {
     joint();
-    // Both Rss and Lsr carry band 2. A set-local reading of JOINX=1
-    // selects Lsr, while FFmpeg 9.1 copies Rss in this layout.
-    const auto ambiguous = decode(rear_pair(1));
-    CHECK(!ambiguous && ambiguous.failure == DtsDecodeFailure::unsupported && ambiguous.pcm.empty());
-    CHECK(ambiguous.error == "unsupported_dts_xxch_joint");
-    reject(rear_pair(3));               // Self-reference
-    reject(rear_pair(3, true));         // Later source
-    reject(rear_pair(6));               // Absolute Core + XXCH numbering
-    reject(rear_pair(2, false, false)); // No additional source subbands
+    set_local();
+    dca_order();
+    reject(rear_pair({3}));           // Self-reference
+    reject(rear_pair({3, 0}));        // Later source
+    reject(rear_pair({6}));           // Absolute Core + XXCH numbering
+    reject(rear_pair({2, 1, false})); // No additional source subbands
 }

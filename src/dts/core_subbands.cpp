@@ -105,7 +105,9 @@ struct Channel {
 
 // Tables 5-21 and 6-18. XCh carries a separate header for Cs, while
 // JOINX still numbers its source in the preceding Core channels.
-void read_channels(Fields& bits, std::span<Channel> all, unsigned first, bool xxch = false) {
+void read_channels(Fields& bits, std::span<Channel> all, unsigned first,
+                   std::optional<core::JointSource> previous = {},
+                   core::JointCoding coding = core::JointCoding::automatic) {
     auto channels = all.subspan(first);
     for (auto& ch : channels) {
         ch.count = bits.read(5) + 2;
@@ -121,13 +123,12 @@ void read_channels(Fields& bits, std::span<Channel> all, unsigned first, bool xx
     for (unsigned i = 0; i < channels.size(); ++i) {
         auto& ch = channels[i];
         ch.source = bits.read(3); // JOINX is one-based and references an earlier channel.
-        if (xxch && ch.source) {
-            // For the 5+2 carrier JOINX=2 selects Lsr within the rear
-            // pair, as in X96. Index 1 has conflicting source conventions.
-            if (ch.source == 1) throw "unsupported_dts_xxch_joint"sv;
-            ch.source += first - 1;
+        if (!ch.source) continue;
+        if (previous) {
+            const auto local = i ? core::JointSource{first + 1, channels.front().count} : core::JointSource{};
+            ch.source = core::rear_source(coding, ch.source, ch.count, *previous, local).channel;
         }
-        if (ch.source > first + i || (ch.source && all[ch.source - 1].count <= ch.count))
+        if (!ch.source || ch.source > first + i || all[ch.source - 1].count <= ch.count)
             throw "invalid_dts_core_joint_source"sv;
     }
     for (auto& ch : channels) ch.transient_book = bits.read(2);
@@ -452,7 +453,11 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
             const auto first = set.mix.first;
             const auto limit = first + set.mix.count;
             Fields header{set.channels};
-            read_channels(header, std::span(storage).first(limit), first, true);
+            // The measured low-band numbering covers the first XXCH
+            // set only. A second set has no established cross-set anchor.
+            const auto previous = output.xxch.empty()
+                ? core::JointSource{count, storage[count - 1].count} : core::JointSource{};
+            read_channels(header, std::span(storage).first(limit), first, previous, coding_);
             Fields data{BitReader(set.audio)};
             read_subframes(data, first, limit);
             output.xxch.push_back(set.mix);

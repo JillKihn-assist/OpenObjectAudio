@@ -118,6 +118,76 @@ void sample_clocks() {
     }
 }
 
+void joint_x96() {
+    using dts::core::JointCoding;
+    using enum JointCoding;
+    const auto bytes = core(192, true);
+    const auto frame = probe_dts_frame(bytes, true).frame;
+    const auto pair = xxch({.embedded = false});
+    const auto split = extension(group(left), group(right));
+    const auto reversed = extension(group(right), group(left));
+    constexpr X96Band rss{5}, lsr{1}, rsr{-1}, join{.join = 1};
+    const auto bands = [&](const Bytes& low, const Bytes& high, JointCoding coding = automatic) {
+        return dts::CoreSubbands{coding}.decode(frame, dts::CoreExtension::x96, {.x96 = high, .xxch = low}).x96;
+    };
+    // Distinct positions and signs in both subframes. A reference with
+    // all channels independently coded must reconstruct the same blocks.
+    const auto direct = bands(pair, xxch_x96(false, rss, lsr, rsr));
+    CHECK(direct.size() == 7);
+    for (unsigned i = 0; i < 16; ++i) {
+        const int pulse = i < 8 ? 144544 : -144544;
+        CHECK(direct[4][i][32] == (i % 8 == 1 ? pulse : 0));
+        CHECK(direct[5][i][32] == (i % 8 == 0 ? pulse : 0));
+        CHECK(direct[6][i][32] == (i % 8 == 0 ? -pulse : 0));
+    }
+    const auto reference = [&](X96Band side, X96Band l, X96Band r) {
+        return bands(pair, xxch_x96(false, side, l, r));
+    };
+    // Table 6-9. A set-local index of 1 selects Lsr. When Rss ends
+    // at band 31, that is the only source of band 32.
+    const auto both = xxch_x96(false, rss, lsr, join);
+    const auto previous = xxch_x96(false, rss, {}, join);
+    const auto only_local = xxch_x96(false, {}, lsr, join);
+    const auto second = xxch_x96(false, rss, lsr, {.join = 2});
+    CHECK(bands(pair, both, local) == reference(rss, lsr, lsr));
+    CHECK(bands(pair, only_local) == reference({}, lsr, lsr));
+    CHECK(bands(pair, second) == reference(rss, lsr, lsr));
+    // FFmpeg 9.1 +bitexact. In a 5+2 partition index 1 copies Rss
+    // even when Lsr carries the same number of bands.
+    CHECK(bands(pair, both, dca) == reference(rss, lsr, rss));
+    CHECK(bands(pair, previous, dca) == reference(rss, {}, rss));
+    CHECK(bands(pair, xxch_x96(false, rss, join, rsr), dca) == reference(rss, rss, rsr));
+    CHECK(bands(pair, second, dca) == reference(rss, lsr, lsr));
+
+    // 5+1+1. The previous set follows transmission order. Only the
+    // combined low-band pair is supported by the external reference.
+    for (const auto* low : {&pair, &split}) {
+        CHECK(bands(*low, xxch_x96(true, rss, join, rsr), dca) == reference(rss, rss, rsr));
+        CHECK(bands(*low, xxch_x96(true, rss, lsr, join), dca) == reference(rss, lsr, lsr));
+        CHECK(bands(*low, xxch_x96(true, {}, lsr, join), dca) == reference({}, lsr, lsr));
+    }
+    CHECK(bands(reversed, xxch_x96(true, rss, join, lsr), dca) == reference(rss, lsr, rss));
+    CHECK(bands(reversed, xxch_x96(true, rss, rsr, join), dca) == reference(rss, rsr, rsr));
+
+    const auto reject = [&](const Bytes& high, JointCoding coding, bool unsupported = false) {
+        try {
+            bands(pair, high, coding);
+        } catch (std::string_view error) {
+            CHECK(error.starts_with(unsupported ? "unsupported_" : "invalid_"));
+            return;
+        }
+        throw std::runtime_error("invalid X96 joint source accepted");
+    };
+    reject(both, automatic, true);
+    reject(previous, automatic, true);
+    reject(previous, local);
+    reject(second, local);
+    reject(only_local, dca);
+    reject(xxch_x96(false, {}, join, rsr), local); // Later channel only.
+    reject(xxch_x96(true, rss, {}, join), dca); // Cannot skip the preceding mono set.
+    reject(xxch_x96(true, rss, join, join), dca); // A copied band cannot extend the source range.
+}
+
 void boundaries() {
     const auto a = group(left), b = group(right);
     const auto valid = extension(a, b);
@@ -157,6 +227,7 @@ void boundaries() {
 int main() {
     packing();
     sample_clocks();
+    joint_x96();
     hierarchy(left, right);
     hierarchy(right, left);
     boundaries();

@@ -97,7 +97,7 @@ DtsPcmResult interleave(unsigned rate, unsigned frames, std::span<const CorePlan
 }
 } // namespace
 
-void CoreDecoder::reset() noexcept { *this = CoreDecoder(output_); }
+void CoreDecoder::reset() noexcept { *this = CoreDecoder(output_, subbands_.joint_coding()); }
 
 DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool preroll) try {
     if (failed_) return {.error = "DTS Core decoder requires reset", .failure = Failure::backend};

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <utility>
 
 namespace dts_fixture {
 
@@ -101,20 +102,27 @@ inline Bytes extension(const Bytes& first, const Bytes& second = {}, bool crc = 
 
 enum class RearCoding { joint, pair, split, reversed };
 
-// Joint coding shares a single band-32 pulse via JOINX96. Independent
-// coding keeps Lsr/Rsr opposite in polarity, as a pair or two mono sets.
-inline Bytes xxch_x96(RearCoding coding = RearCoding::joint) {
-    const bool joint = coding == RearCoding::joint;
-    const bool split = coding == RearCoding::split || coding == RearCoding::reversed;
+// In band 32, a base-five offset of +/-1 excites sample 0, +/-5 sample 1.
+// The next subframe reverses polarity. A joint channel sends only the gain.
+struct X96Band {
+    int pulse{};
+    unsigned join{};
+};
+
+inline Bytes xxch_x96(bool split, X96Band rss, X96Band first, X96Band second, bool prediction = false) {
+    const X96Band inputs[]{{}, {}, {}, {}, rss, first, second};
     const auto count = split ? 3u : 2u;
     Bits sets[3];
+    unsigned offset{};
     for (unsigned s = 0; s < count; ++s) {
         auto& set = sets[s];
         const unsigned channels = !s ? 5 : split ? 1 : 2;
-        const unsigned active = !s ? 0 : joint ? 1 : channels;
+        const auto group = std::span(inputs).subspan(offset, channels);
+        offset += channels;
+        const auto active = static_cast<unsigned>(std::ranges::count_if(group, &X96Band::pulse));
         set.put(7, !s ? 19 : split ? 6 : 9); set.put(1, 0);
-        for (unsigned i = 0; i < channels; ++i) set.put(6, i < active ? 32 : 31);
-        for (unsigned i = 0; i < channels; ++i) set.put(3, s && joint && i ? 2 : 0);
+        for (auto ch : group) set.put(6, ch.pulse ? 32 : 31);
+        for (auto ch : group) set.put(3, ch.join);
         for (unsigned i = 0; i < channels; ++i) set.put(3, 5);
         for (unsigned i = 0; i < channels; ++i) set.put(3, 7);
         for (unsigned i = 0; i < channels; ++i) set.put(12, 0xfff);
@@ -123,16 +131,17 @@ inline Bytes xxch_x96(RearCoding coding = RearCoding::joint) {
         for (unsigned sf = 0; sf < 2; ++sf) {
             // Each independent channel predicts band 32 from the end of
             // the preceding frame, with ADPCM coefficients from D.10.1.
-            const bool predict = !joint && !sf;
+            const bool predict = prediction && !sf;
             audio.put(active, predict ? (1u << active) - 1 : 0);
             if (predict) audio.put(12 * active, 0);
             for (unsigned c = 0; c < active; ++c) audio.put(3, 3);
             for (unsigned c = 0; c < active; ++c) audio.put(6, 46);
-            if (s && joint) { audio.put(3, 5); audio.put(6, 0); }
-            for (unsigned c = 0; c < active; ++c) {
-                const unsigned side = (s - 1 + c) ^ (coding == RearCoding::reversed);
-                audio.put(10, sf == side ? 313 : 311);
-                audio.put(10, !joint && sf ? (side ? 437 : 187) : 312);
+            for (auto ch : group) if (ch.join) audio.put(3, 5);
+            for (auto ch : group) if (ch.join) audio.put(6, 0); // D.3 index 64, unity
+            for (auto ch : group) {
+                if (!ch.pulse) continue;
+                audio.put(10, static_cast<unsigned>(312 + (sf ? -ch.pulse : ch.pulse)));
+                audio.put(10, prediction && sf ? (ch.pulse < 0 ? 437 : 187) : 312);
             }
             audio.put(16, 0xffff);
         }
@@ -149,6 +158,12 @@ inline Bytes xxch_x96(RearCoding coding = RearCoding::joint) {
     for (unsigned s = 0; s < count; ++s)
         header.data.insert(header.data.end(), sets[s].data.begin(), sets[s].data.end());
     return header.data;
+}
+
+inline Bytes xxch_x96(RearCoding coding = RearCoding::joint) {
+    if (coding == RearCoding::joint) return xxch_x96(false, {}, {1}, {.join = 2});
+    const int first = coding == RearCoding::reversed ? -1 : 1;
+    return xxch_x96(coding != RearCoding::pair, {}, {first}, {-first}, true);
 }
 
 // Tables 6-12..6-16. The first set adds a centre correction. Rear
@@ -194,10 +209,7 @@ enum class XxchLayer { none, xbr, x96 };
 
 // Table 7-15. ExSS 0 carries a single 7.1 asset. Bit 1 refers to XXCH
 // inside Core, bit 6 to a separate component in the current substream.
-inline Bytes xxch_exss(bool in_core, Bytes rear, XxchLayer layer, bool correct_rears = true,
-                       bool with_lfe = true, RearCoding coding = RearCoding::joint) {
-    auto residual = layer == XxchLayer::xbr ? xxch_xbr(in_core, correct_rears, coding) : Bytes{};
-    auto high = layer == XxchLayer::x96 ? xxch_x96(coding) : Bytes{};
+inline Bytes xxch_components(bool in_core, Bytes rear, Bytes residual, Bytes high, bool with_lfe) {
     while (residual.size() % 4) residual.push_back(0);
     while (!high.empty() && rear.size() % 4) rear.push_back(0);
     const auto size = static_cast<unsigned>(residual.size() + rear.size() + high.size());
@@ -221,6 +233,13 @@ inline Bytes xxch_exss(bool in_core, Bytes rear, XxchLayer layer, bool correct_r
     for (const auto* part : {&residual, &rear, &high})
         h.data.insert(h.data.end(), part->begin(), part->end());
     return h.data;
+}
+
+inline Bytes xxch_exss(bool in_core, Bytes rear, XxchLayer layer, bool correct_rears = true,
+                       bool with_lfe = true, RearCoding coding = RearCoding::joint) {
+    return xxch_components(in_core, std::move(rear),
+                           layer == XxchLayer::xbr ? xxch_xbr(in_core, correct_rears, coding) : Bytes{},
+                           layer == XxchLayer::x96 ? xxch_x96(coding) : Bytes{}, with_lfe);
 }
 
 // 196 bytes align the syncword on both 32-bit and 28-bit boundaries.
