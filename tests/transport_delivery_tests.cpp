@@ -207,10 +207,19 @@ void transfer(unsigned format, Units units) {
 } // namespace
 
 int main() {
-    CHECK(ooa_transport_get_api(1, 1, sizeof(api), &api) == OOA_TRANSPORT_OK);
+    CHECK(ooa_transport_get_api(1, 2, sizeof(api), &api) == OOA_TRANSPORT_OK);
     Units units;
     for (unsigned i = 0; i < 256; ++i) units.push_back(core(512u << (i % 3), i));
     transfer(OOA_TRANSPORT_DTS_CORE, std::move(units));
+    Units hd;
+    for (unsigned i = 0; i < 64; ++i) {
+        const auto samples = 512u << (i % 4);
+        auto au = core(samples, i);
+        const auto exss = dts_fixture::exss(2, 16, true, false, samples);
+        au.insert(au.end(), exss.begin(), exss.end());
+        hd.push_back(std::move(au));
+    }
+    transfer(OOA_TRANSPORT_DTS_HD_2CH, std::move(hd));
     transfer(OOA_TRANSPORT_TRUEHD_MAT, mat());
     return 0;
 }

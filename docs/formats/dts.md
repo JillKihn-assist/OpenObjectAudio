@@ -23,7 +23,7 @@ build/ooa_streams pack dts-hd input.dts output.iec
 - `inspect dts` 每个 AU 输出一行 JSON。偏移与长度以原文件字节计，`core_bytes` 包含物理打包开销。资产的采样率与位深是声明的上限。XLL 尾部长度包含对齐填充，`xll_tail_word` 为对齐后的首个大端 32 位字。完整直连帧的 `xll_speaker_mask` 报告 XLL 各声道集的显式位置并集。多频带帧的 `xll_bands` 和 `xll_band_rate` 分别给出每组频带数和单带采样率。
 - `decode dts` 解码当前可验证的声道呈现。`decode dts-bed` 显式选择兼容声道，跳过高度展开。每种模式均写出小端 float32 交织 PCM，满幅为 1。按输出 JSON 的 `speakers` 数组解释通道顺序。7.1 顺序为 FL、FR、FC、LFE、Lss、Rss、Lsr、Rsr，7.1.4 追加 TFL、TFR、TBL、TBR。
 - `backend_profile` 是基础解码器的标识，`height_units` 是实际还原四路高度的 AU 数，`fallback_units` 统计检测到的恢复或降级。文件中多种后端标识记作 `mixed`。采样率或扬声器身份变化时停止，删除本次创建的文件。输出路径必须是新文件。
-- `pack dts` 只接收独立 Core。`pack dts-hd` 保留 Core、对齐字节和扩展子流。IEC 61937 输出是压缩数据载波，禁止按 PCM 播放。
+- `pack dts` 只接收独立 Core。`pack dts-hd` 和 `pack dts-hd-2ch` 分别采用八通道与双通道 [Type IV 载波](../TRANSPORT_API.md#dts-hd-type-iv)。两者保留 Core、对齐字节和扩展子流，也可实验性封装独立 ExSS 0。4,096 刻度的 Express 使用双通道。IEC 61937 输出是压缩数据载波，禁止按 PCM 播放。
 
 ## 原生 DTS Express
 

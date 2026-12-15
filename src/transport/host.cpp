@@ -112,6 +112,7 @@ ooa_transport_status OOA_TRANSPORT_CALL create(std::uint32_t format, ooa_transpo
         case OOA_TRANSPORT_AC3: handle->pack = ooa::pack_iec61937_ac3; break;
         case OOA_TRANSPORT_DTS_CORE: handle->pack = ooa::pack_iec61937_dts_core; break;
         case OOA_TRANSPORT_DTS_HD: handle->hd.emplace(); break;
+        case OOA_TRANSPORT_DTS_HD_2CH: handle->hd.emplace(ooa::DtsHdBurstPacker::Carrier::two_channel); break;
         case OOA_TRANSPORT_TRUEHD_MAT: handle->mat = std::make_unique<ooa::TruehdMatPacker>(); break;
         default: return OOA_TRANSPORT_INVALID_ARGUMENT;
         }
@@ -245,7 +246,7 @@ ooa_transport_get_api(std::uint32_t major, std::uint32_t minor, std::uint32_t si
     if (major != OOA_TRANSPORT_ABI_MAJOR || minor > OOA_TRANSPORT_ABI_MINOR || size < (minor ? v1_1 : v1_0))
         return OOA_TRANSPORT_ABI_MISMATCH;
     const ooa_transport_api_v1 api{size >= v1_1 ? v1_1 : v1_0, OOA_TRANSPORT_ABI_MAJOR,
-                                   size >= v1_1 ? 1u : 0u, create, push, finish, reset, destroy,
+                                   size >= v1_1 ? OOA_TRANSPORT_ABI_MINOR : 0u, create, push, finish, reset, destroy,
                                    prepare_output, read_output};
     std::memcpy(out, &api, api.written_size);
     return OOA_TRANSPORT_OK;

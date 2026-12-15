@@ -14,7 +14,7 @@ build/ooa_hdmi --wasapi-format room.iec 48000 0x37
 
 `--inspect` 输出 `ooa.iec.v1`。工具从前导和长度还原 AU，用原封装器逐字节核对周期、包装头和填充。MAT 访问单元可跨越中间标记和周期边界，检查包括时钟与最终排空。音频有效性需另行解码检查。
 
-`input.access_units` 是压缩访问单元数，`periods` 是载波周期数，`carrier_frames` 是所有周期的载波帧数之和。总时长为 `carrier_frames / carrier_rate_hz` 秒。DTS 的周期可变，`min_carrier_frames` 和 `max_carrier_frames` 给出范围。
+`input.access_units` 是压缩访问单元数，`periods` 是载波周期数，`carrier_frames` 是所有周期的载波帧数之和。总时长为 `carrier_frames / carrier_rate_hz` 秒。DTS 的周期可变，`min_carrier_frames` 和 `max_carrier_frames` 给出范围。Type IV 用首个 AU 的时长与前导共同确定载波通道数。八通道报告 `dts-hd`，双通道报告 `dts-hd-2ch`，整条流沿用初始通道数与载波率。
 
 `source_rate_hz` 和 `source_channels` 描述压缩节目的采样率与声道数。AC-3、单一独立子流的 E-AC-3 及无扩展的常规 DTS Core 可核对两项。DTS Core 使用 [ETSI TS 102 114 表 5-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的 AMODE 和 LFF。TrueHD、含多个子流的 E-AC-3 及 XCH、XXCH 只核对采样率。需要选择资产、解析扩展或全流数值不一致的字段为 `null`。
 
@@ -22,7 +22,7 @@ build/ooa_hdmi --wasapi-format room.iec 48000 0x37
 
 按[微软的 IEC 61937 格式定义](https://learn.microsoft.com/en-us/windows/win32/coreaudio/representing-formats-for-iec-61937-transmissions)，`--wasapi-format INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC]` 在 `ooa.wasapi.v1` 的 `requested.wave_format_hex` 中给出 52 字节的小端 `WAVEFORMATEXTENSIBLE_IEC61937`。前三个数字参数依次表示节目采样率、[扬声器掩码](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/channel-mask)和可选的每秒平均字节数（默认 0）。示例的 5.0 节目使用 `0x37`，载波为 192 kHz、双通道。掩码的置位数须与已知节目声道数相符，具体扬声器身份由宿主确认。码流中未确认的项目按请求值填写。
 
-格式子类型覆盖 AC-3、DTS Core、E-AC-3、DTS-HD 和 TrueHD（Dolby MLP，MAT 1.0）。对象扩展随载波保留。32 kHz 的 E-AC-3 对应 128 kHz 载波，允许离线封装，生成 HDMI 描述符时拒绝。X96 可请求 Core 时钟或其两倍。DTS-HD 的候选采样率限于 [ETSI TS 102 114 表 7-9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=106)，实际呈现由宿主选择。
+格式子类型覆盖 AC-3、DTS Core、E-AC-3、DTS-HD 和 TrueHD（Dolby MLP，MAT 1.0）。对象扩展随载波保留。32 kHz 的 E-AC-3 对应 128 kHz 载波，允许离线封装，生成 HDMI 描述符时拒绝。X96 可请求 Core 时钟或其两倍。DTS-HD 的 [HBR 描述符](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/subformat-guids-for-compressed-audio-formats)仅为八通道 176.4 或 192 kHz 载波生成。双通道 Type IV 和 128 kHz 载波限离线检查。节目采样率须使每个周期对应整数个样本，候选值限于 [ETSI TS 102 114 表 7-9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=106)，实际呈现由宿主选择。
 
 Windows 的 `ooa_hdmi --check room.iec 48000 0x37` 使用同一描述符，逐个查询活动播放端点的 [WASAPI 独占格式支持](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported)。`endpoints` 记录端点 ID、名称、外形类别和 HRESULT。`is_format_supported` 为 `true` 或 `false` 时表示驱动给出确定答复。查询失败时该值为 `null`，`error_at` 标出步骤，进程返回 1。驱动接受描述符后，接收端对实际节目的解码能力仍须另验。
 

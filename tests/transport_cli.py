@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from uuid import UUID
 
+from dts_express_container import express
 from truehd_eight import surround
 from truehd_probe import stereo
 from truehd_render_clock import stream
@@ -131,6 +132,92 @@ class Delivery(unittest.TestCase):
             self.assertEqual(a['source_rate_hz'], rate)
             self.descriptor(path, '0000000c-0cea', 176400 if code >= 8 else 192000, 8, rate, 3, 2)
             self.run_tool(hdmi, '--wasapi-format', path, str(rate + 1), '3', reject=True)
+
+    def test_type_iv_clocks(self):
+        for rate in (32000, 44100, 48000):
+            for multiple in (2, 4):
+                data = (self.root / f'ma-{rate * multiple}.dts').read_bytes()
+                with self.subTest(rate=rate, multiple=multiple):
+                    path, a = self.carrier('dts-hd', data)
+                    self.assertEqual((a['carrier_rate_hz'], a['carrier_channels'], a['carrier_frames']),
+                                     (4 * rate, 8, 3 * 2048))
+                    self.check_type_iv(path, data, 4, 3)
+                    if rate == 32000:
+                        self.run_tool(hdmi, '--wasapi-format', path, str(rate * multiple), '3', reject=True)
+                    else:
+                        self.descriptor(path, '0000000b-0cea', 4 * rate, 8, rate * multiple, 3, 2)
+                        other = 48000 if rate == 44100 else 44100
+                        self.run_tool(hdmi, '--wasapi-format', path, str(other), '3', reject=True)
+                    if multiple == 2:
+                        path, a = self.carrier('dts-hd-2ch', data)
+                        self.assertEqual((a['carrier_rate_hz'], a['carrier_channels'], a['carrier_frames']),
+                                         (4 * rate, 2, 3 * 2048))
+                        self.check_type_iv(path, data, 2, 3)
+                    else:
+                        # A smaller carrier cannot silently replace XLL with Core.
+                        self.reject_pack('dts-hd-2ch', data)
+
+    def check_type_iv(self, path, data, code, count):
+        wire = path.read_bytes()
+        period = 2048 << code
+        self.assertEqual(len(wire), count * period)
+        restored = bytearray()
+        for at in range(0, len(wire), period):
+            pa, pb, pc, pd = struct.unpack_from('<4H', wire, at)
+            self.assertEqual((pa, pb, pc), (0xf872, 0x4e1f, 0x11 | code << 8))
+            size, = struct.unpack_from('<H', wire, at + 18)
+            self.assertEqual(pd, ((size + 35) // 16) * 16 - 8)
+            payload = bytearray(wire[at + 20:at + period])
+            payload[::2], payload[1::2] = payload[1::2], payload[::2]
+            self.assertFalse(any(payload[size:]))
+            restored.extend(payload[:size])
+        self.assertTrue(restored == data)
+
+    def reject_pack(self, mode, data):
+        source, dst = self.root / 'bad.dts', self.root / 'bad.iec'
+        source.write_bytes(data)
+        self.run_tool(streams, 'pack', mode, source, dst, reject=True)
+        self.assertFalse(dst.exists())
+
+    def test_independent_exss(self):
+        for name in ('xll-stereo', 'xll-delay', 'xll-switch'):
+            data = (self.root / (name + '.dts')).read_bytes()
+            path, a = self.carrier('dts-hd', data)
+            self.assertEqual((a['carrier_rate_hz'], a['carrier_channels']), (192000, 8))
+            self.check_type_iv(path, data, 4, a['periods'])
+        self.reject_pack('dts-hd', (self.root / 'xll-residual.dts').read_bytes())
+        for rate in (32000, 44100, 48000):
+            samples = express(rate).samples
+            data = b''.join(samples)
+            self.reject_pack('dts-hd', data)
+            self.reject_pack('dts-hd-2ch', samples[1])
+            path, a = self.carrier('dts-hd-2ch', data)
+            self.assertEqual((a['carrier_rate_hz'], a['carrier_channels'], a['carrier_frames']),
+                             (4 * rate, 2, len(samples) * 16384))
+            self.check_type_iv(path, data, 5, len(samples))
+            self.run_tool(hdmi, '--wasapi-format', path, str(rate), '3', reject=True)
+
+    def test_type_iv_sequence(self):
+        # Pc = 0x411 can mean 512 ticks over eight lanes or 2048
+        # ticks over two. A single output stream keeps one lane count.
+        def track(ticks):
+            return (self.root / f'ma-ticks-{ticks}.dts').read_bytes()
+        path, _ = self.carrier('dts-hd', track(512))
+        first = path.read_bytes()
+        path, a = self.carrier('dts-hd-2ch', b''.join(track(n) for n in (2048, 1024, 512, 4096)))
+        self.assertEqual((a['min_carrier_frames'], a['max_carrier_frames'], a['carrier_frames']),
+                         (2048, 16384, 3 * 4 * (2048 + 1024 + 512 + 4096)))
+        other = path.read_bytes()
+        self.assertEqual(first[:6], other[:6])
+        for wire in (first + other, other + first):
+            path.write_bytes(wire)
+            self.run_tool(hdmi, '--inspect', path, reject=True)
+        # A valid next declaration cannot change the active carrier clock.
+        changed = (self.root / 'ma-88200.dts').read_bytes()
+        self.reject_pack('dts-hd', track(512) + changed)
+        path, _ = self.carrier('dts-hd', changed)
+        path.write_bytes(first + path.read_bytes())
+        self.run_tool(hdmi, '--inspect', path, reject=True)
 
     def test_invalid_delivery_and_damaged_wire(self):
         src, dst = self.root / 'source.ac3', self.root / 'output.iec'

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare native Core-backed XLL beds with an external FFmpeg fixed-point decoder."""
+"""Compare native Core-backed XLL beds and Type IV carriers with an external FFmpeg."""
 import argparse
 from pathlib import Path
 import struct
@@ -25,6 +25,23 @@ def compare(args, root):
 
     def decode(data):
         return worker(args.tool, "dts-xll-core", data, "decode")[0]
+
+    def burst(name, clock, ticks, lanes):
+        data = source(name)
+        # Four IEC 60958 frames per HBR carrier frame, one for two lanes.
+        wire = subprocess.check_output([args.ffmpeg, "-nostdin", "-v", "error", "-f", "dts",
+                                        "-i", "pipe:0", "-c:a", "copy", "-dtshd_rate", str(clock * 2 * lanes),
+                                        "-f", "spdif", "pipe:1"], input=data)
+        mode = "dts-hd" if lanes == 8 else "dts-hd-2ch"
+        exact(f"{mode} {name}", worker(args.tool, mode, data), wire, 3 * 4 * ticks * 2 * lanes)
+
+    for clock in (32000, 44100, 48000):
+        for suffix in ("", "-split"):
+            burst(f"ma-{clock*2}{suffix}", clock, 512, 2)
+            burst(f"ma-{clock*2}{suffix}", clock, 512, 8)
+            burst(f"ma-{clock*4}{suffix}", clock, 512, 8)
+    for ticks in (512, 1024, 2048, 4096):
+        burst(f"ma-ticks-{ticks}", 48000, ticks, 2)
 
     for name, channels, frames in (("bed-only", 8, 512), ("fixed", 8, 1536), ("ma-stereo", 2, 2048),
                                    ("ma-96000", 2, 3072), ("ma-192000", 2, 6144),

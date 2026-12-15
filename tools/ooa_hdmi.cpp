@@ -15,20 +15,20 @@
 namespace {
 using ooa::iec::Inspection;
 
-std::string_view label(ooa::iec::Format format) {
+std::string_view label(const Inspection& input) {
     using ooa::iec::Format;
-    switch (format) {
+    switch (input.format) {
     case Format::ac3: return "ac3";
     case Format::eac3: return "eac3";
     case Format::dts_core: return "dts";
-    case Format::dts_hd: return "dts-hd";
+    case Format::dts_hd: return input.channels == 2 ? "dts-hd-2ch" : "dts-hd";
     case Format::truehd_mat: return "truehd";
     }
     return "unknown";
 }
 
 void write_input(const Inspection& input) {
-    std::cout << R"(,"input":{"format":)" << std::quoted(label(input.format))
+    std::cout << R"(,"input":{"format":)" << std::quoted(label(input))
               << R"(,"periods":)" << input.periods << R"(,"bytes":)" << input.bytes
               << R"(,"access_units":)" << input.access_units
               << R"(,"carrier_rate_hz":)" << input.rate_hz << R"(,"carrier_channels":)" << input.channels

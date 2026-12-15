@@ -49,12 +49,13 @@ void rejected(Bytes input) {
     CHECK(result.byte_offset <= input.size());
 }
 
-void verify(Bytes au, unsigned frames, unsigned pc, unsigned pd) {
-    const auto result = pack_iec61937_dts_hd(au);
+void verify(Bytes au, unsigned frames, unsigned pc, unsigned pd, unsigned lanes = 8) {
+    const auto result = lanes == 8 ? pack_iec61937_dts_hd(au)
+                                   : DtsHdBurstPacker(DtsHdBurstPacker::Carrier::two_channel).push(au);
     CHECK(result.error.empty());
     const auto& b = result.burst;
-    CHECK(b.carrier_rate_hz == 192000 && b.carrier_channels == 8);
-    CHECK(b.carrier_frames == frames && b.bytes.size() == frames * 16);
+    CHECK(b.carrier_rate_hz == 192000 && b.carrier_channels == lanes);
+    CHECK(b.carrier_frames == frames && b.bytes.size() == frames * lanes * 2);
     CHECK(b.pc == pc && b.pd == pd);
     const auto word = [&](unsigned i) -> unsigned { return b.bytes.at(i * 2) | (b.bytes.at(i * 2 + 1) << 8); };
     // FFmpeg 9.1 spdif -dtshd_rate 768000, little-endian words.
@@ -75,12 +76,46 @@ void boundaries() {
     verify(unit(1024, 64, 0x1027), 4096, 0x0511, 0x0458);
     verify(unit(512, 31708, 0xa34d), 2048, 0x0411, 0x7fe8);
     verify(unit(1024, 64476, 0xa3a3), 4096, 0x0511, 0xffe8);
+    verify(unit(1024, 64, 0x1027), 4096, 0x0311, 0x0458, 2);
+    verify(unit(2048, 64, 0xe016), 8192, 0x0411, 0x0458, 2);
     for (const auto& au : {unit(512, 31709, 0x0ca4), unit(1024, 64477, 0x0c4a),
                            unit(2048, 64, 0xe016)}) {
         const auto parsed = inspect_dts_access_unit(au, true);
         CHECK(parsed.status == DtsProbeStatus::frame_ready && parsed.has_hd());
         rejected(au);
     }
+}
+
+void standalone() {
+    using namespace dts_fixture;
+    // An incomplete XLL contribution still occupies the declared ExSS
+    // interval. Its payload length does not determine the carrier clock.
+    const auto packet = [](unsigned ticks, bool declare = true, unsigned clock = 1, unsigned bytes = 16) {
+        return wrap_xll(Data(bytes, 0x55), 2, 24, false, false, ticks, declare, 0, 7, clock);
+    };
+    DtsHdBurstPacker packer(DtsHdBurstPacker::Carrier::two_channel);
+    const auto inherited = packet(512, false);
+    CHECK(!packer.push(inherited).error.empty());
+    for (unsigned code : {2u, 3u, 4u, 5u}) {
+        const auto ticks = 128u << code;
+        const auto max_au = 16 * ticks - 36; // preamble, wrapper and 16-byte alignment
+        const auto result = packer.push(packet(ticks, true, 1, max_au - 36));
+        const auto& b = result.burst;
+        CHECK(result.error.empty() && b.pc == (code << 8 | 17));
+        CHECK(b.carrier_rate_hz == 176400 && b.carrier_channels == 2);
+        CHECK(b.carrier_frames == 4 * ticks && b.pd == 16 * ticks - 24);
+        CHECK(!packer.push(packet(ticks, true, 1, max_au - 35)).error.empty());
+        // Failed replacement of the clock or its duration is transactional.
+        CHECK(!packer.push(packet(1536, true, 2)).error.empty());
+        const auto next = packer.push(inherited);
+        CHECK(next.error.empty() && next.burst.carrier_rate_hz == 176400 && next.burst.pc == b.pc);
+        packer.reset();
+        CHECK(!packer.push(inherited).error.empty());
+    }
+    const auto absent = exss(2, 16, true, false, 512, false);
+    CHECK(packer.push(packet(512)).error.empty());
+    CHECK(!packer.push(absent).error.empty());
+    CHECK(packer.push(inherited).error.empty());
 }
 
 void inherited_duration() {
@@ -154,6 +189,7 @@ void reject_core_only_asset() {
 
 int main() try {
     boundaries();
+    standalone();
     inherited_duration();
     require_complete_au();
     reject_core_only_asset();

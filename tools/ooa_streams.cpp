@@ -55,7 +55,7 @@ using Bytes = std::span<const std::uint8_t>;
 #ifdef OOA_HAVE_CODED_TRACK
 cli::PacketCodec track_codec(std::string_view name) {
     using Params = const AVCodecParameters&;
-    if (name == "dts" || name == "dts-hd" || name == "dts-ace")
+    if (name == "dts" || name == "dts-hd" || name == "dts-hd-2ch" || name == "dts-ace")
         return {"DTS", [](Params p) { return p.codec_id == AV_CODEC_ID_DTS; }, nullptr, true};
     if (name == "truehd")
         return {"TrueHD", [](Params p) { return p.codec_id == AV_CODEC_ID_TRUEHD; }, nullptr, true};
@@ -840,12 +840,14 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
     if (format == "ac3" || format == "eac3") type = OOA_TRANSPORT_AC3;
     else if (format == "dts") type = OOA_TRANSPORT_DTS_CORE;
     else if (format == "dts-hd") type = OOA_TRANSPORT_DTS_HD;
+    else if (format == "dts-hd-2ch") type = OOA_TRANSPORT_DTS_HD_2CH;
     else if (format == "truehd") type = OOA_TRANSPORT_TRUEHD_MAT;
     else throw std::runtime_error("unknown transport format");
 
     ooa_transport_api_v1 api{};
     ooa_transport* handle{};
-    if (ooa_transport_get_api(1, chunk_frames ? 1 : 0, sizeof(api), &api) != OOA_TRANSPORT_OK ||
+    const unsigned minor = type == OOA_TRANSPORT_DTS_HD_2CH ? 2 : chunk_frames ? 1 : 0;
+    if (ooa_transport_get_api(1, minor, sizeof(api), &api) != OOA_TRANSPORT_OK ||
         api.create(type, &handle) != OOA_TRANSPORT_OK)
         throw std::runtime_error("could not open the transport worker");
     const std::unique_ptr<ooa_transport, decltype(api.destroy)> owner(handle, api.destroy);
@@ -1181,7 +1183,7 @@ constexpr const char* usage =
     "ooa_streams inspect dts-ace INPUT\n"
     "DTS ACE is experimental. Multiple pairs keep coded order by default.\n"
 #endif
-    "ooa_streams pack ac3|eac3|dts|dts-hd|truehd INPUT NEW.iec [--chunk-frames N]\n"
+    "ooa_streams pack ac3|eac3|dts|dts-hd|dts-hd-2ch|truehd INPUT NEW.iec [--chunk-frames N]\n"
     "ooa_streams decode "
 #ifdef OOA_HAVE_DTS_ACE
     "dts-ace|"

@@ -179,7 +179,7 @@ target_include_directories(ooa_transport_host PUBLIC
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 set_target_properties(ooa_transport_host PROPERTIES CXX_EXTENSIONS OFF
-    EXPORT_NAME transport_host SOVERSION 1 VERSION 1.1.0)
+    EXPORT_NAME transport_host SOVERSION 1 VERSION 1.2.0)
 if(APPLE)
     target_link_options(ooa_transport_host PRIVATE "LINKER:-exported_symbol,_ooa_transport_get_api")
 elseif(UNIX)

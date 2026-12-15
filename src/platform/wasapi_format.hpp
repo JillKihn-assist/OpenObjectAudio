@@ -36,7 +36,11 @@ inline std::array<std::uint8_t, 52> describe(const iec::Inspection& stream, Cont
             throw std::invalid_argument("HDMI does not support a 128 kHz E-AC-3 carrier");
         subtype = 0x0a;
         break;
-    case dts_hd: subtype = 0x0b; break;
+    case dts_hd:
+        if (stream.channels != 8 || (stream.rate_hz != 192000 && stream.rate_hz != 176400))
+            throw std::invalid_argument("expected an eight-channel 176.4 or 192 kHz DTS-HD HBR carrier");
+        subtype = 0x0b;
+        break;
     case truehd_mat: subtype = 0x0c; break; // Dolby MLP (MAT 1.0).
     }
     std::array<std::uint8_t, 52> data{};

@@ -79,7 +79,7 @@ Moonwake 是首个集成客户端。OOA 独立维护源码、接口、测试与�
 
 ## 传输与设备
 
-独立的 [`ooa_transport_host`](docs/TRANSPORT_API.md) 使用 C ABI 1.1，将已有的 AC-3、E-AC-3/JOC、DTS Core、DTS-HD 和 TrueHD 压缩数据封装为 IEC 61937 载波。TrueHD 使用 MAT 1.0。宿主可按完整周期或指定帧数取数据。
+独立的 [`ooa_transport_host`](docs/TRANSPORT_API.md) 使用 C ABI 1.2，将已有的 AC-3、E-AC-3/JOC、DTS Core、DTS-HD 和 TrueHD 压缩数据封装为 IEC 61937 载波。[DTS-HD Type IV](docs/TRANSPORT_API.md#dts-hd-type-iv) 可选择八通道或双通道载波，支持 32、44.1、48 kHz 基础时钟。TrueHD 使用 MAT 1.0。宿主可按完整周期或指定帧数取数据。
 
 [`ooa_hdmi`](docs/formats/hdmi.md) 提供离线载波检查、macOS Core Audio 和 Windows WASAPI 格式查询。设备协商、实际直通和接收端解码仍需硬件验收。实时 PCM 转 MAT 2.0 编码尚未提供。
 

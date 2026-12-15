@@ -310,6 +310,17 @@ int main(int argc, char** argv) {
     write("ma-xch.dts", es_bed, 1);
     write("ma-x96.dts", x96_bed, 1);
     write("ma-x96-upper.dts", x96_upper, 1);
+    // Long Type IV periods use two carrier lanes. Keep the base clock
+    // fixed while varying the duration of both Core and its XLL asset.
+    for (unsigned shift : {0u, 1u, 2u, 3u}) {
+        const auto samples = 512u << shift;
+        auto au = core(samples, false, 16, 13, false, {samples / 32});
+        Bytes body;
+        append_sets(body, {{2, 0, 6}}, 24, false, {}, sample, 12, 256, 11, samples / 256);
+        const auto xll = xll_frame(body, 1, false, 8, 0, 11, 1 + shift);
+        mode1::append(au, wrap_xll(xll, 2, 24, true, true, samples));
+        write("ma-ticks-" + std::to_string(samples) + ".dts", au, 3);
+    }
 
     write("xll-stereo.dts", pbr::packet({}, independent, {.channels=2}), 1);
     write("xll-short.dts", pbr::packet({}, pbr::View(independent).first(8), {.channels=2}), 1);

@@ -5,6 +5,7 @@
 #include "iec61937_internal.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <utility>
 
 namespace ooa {
@@ -17,38 +18,59 @@ Iec61937Result DtsHdBurstPacker::push(std::span<const std::uint8_t> au) {
     const auto parsed = inspect_dts_access_unit(au, true);
     if (parsed.status == DtsProbeStatus::error) return {parsed.error, parsed.byte_offset};
     const auto& core = parsed.core;
-    if (!parsed.has_core() || core.termination || core.sample_rate != 48000)
-        return {"DTS-HD requires a normal 48 kHz big-endian 16-bit core"};
     if (parsed.consumed_bytes != au.size())
         return {"trailing data after DTS-HD access unit", parsed.consumed_bytes};
     if (!parsed.has_hd()) return {"missing DTS-HD ExSS", parsed.consumed_bytes};
-    // TS 102 114 §7.5.2, Table 7-2. inspect_dts_access_unit has already
-    // matched explicit ExSS durations to the 48 kHz Core clock.
-    if (!parsed.hd.static_fields && declared_samples_ && core.samples != declared_samples_)
-        return {"dts_substream_duration_mismatch", parsed.exss_offset};
-    const auto assets = std::span(parsed.hd.assets).first(parsed.hd.asset_count);
+    const auto& hd = parsed.hd;
+    const auto assets = std::span(hd.assets).first(hd.asset_count);
     if (std::ranges::none_of(assets, &DtsHdAsset::component_count))
         return {"DTS-HD ExSS has no recognized audio component", parsed.exss_offset};
 
-    // IEC 61937-5:2006/AMD1:2019 Table 6, profile 0. Each eight-word
-    // carrier frame holds four IEC 60958 frames at an effective 768 kHz.
-    std::uint16_t pc{};
-    switch (core.samples) {
-    case 512: pc = 0x0411; break;  // 8192 IEC frames
-    case 1024: pc = 0x0511; break; // 16384 IEC frames
-    default: return {"unsupported DTS-HD burst period"};
+    // TS 102 114 §7.5.2, Tables 7-2 and 7-3. ExSS duration is measured
+    // in reference ticks, independent of the rate of any decoded asset.
+    if (!hd.static_fields && declared_clock_ && declared_core_ != parsed.has_core())
+        return {"DTS-HD inherited presentation changed Core presence", parsed.exss_offset};
+    unsigned clock = hd.static_fields ? hd.reference_clock : declared_clock_;
+    unsigned ticks = hd.static_fields ? hd.duration_samples : declared_ticks_;
+    if (parsed.has_core()) {
+        if (core.termination || (core.sample_rate != 32000 && core.sample_rate != 44100 && core.sample_rate != 48000))
+            return {"expected a normal 32, 44.1 or 48 kHz DTS-HD Core"};
+        // The AU parser already checked the explicit declaration.
+        if (!hd.static_fields && clock && core.samples * clock != ticks * core.sample_rate)
+            return {"dts_substream_duration_mismatch", parsed.exss_offset};
+        clock = core.sample_rate;
+        ticks = core.samples;
+    } else {
+        if (!clock) return {"standalone DTS-HD requires initial ExSS timing"};
+        const auto presentations = std::span(hd.presentations).first(hd.presentation_count);
+        if (std::ranges::any_of(presentations, &DtsHdPresentation::core_present))
+            return {"missing DTS-HD Core presentation"};
+        for (const auto& asset : assets) {
+            using enum DtsHdComponentKind;
+            if ((asset.component_mask != static_cast<unsigned>(xll) &&
+                 asset.component_mask != static_cast<unsigned>(lbr)) || asset.xll.has_core_residual)
+                return {"expected independent XLL or LBR", asset.byte_offset};
+        }
     }
 
+    // IEC 61937-5:2006/AMD1:2019 Table 6, profile 0. A carrier frame
+    // contains one or four IEC 60958 frames. Pc codes 6 and 7 are reserved.
+    const std::uint16_t channels = carrier_ == Carrier::two_channel ? 2 : 8;
+    const auto frames = ticks * 4;
+    const auto period = frames * (channels / 2);
+    if (ticks < 512 || !std::has_single_bit(period) || period > 16384)
+        return {"unsupported DTS-HD burst period"};
+    const auto pc = static_cast<std::uint16_t>(0x11 | ((std::countr_zero(period) - 9) << 8));
+
     // FFmpeg 9.1 spdif, -dtshd_rate 768000. The wrapper carries the
-    // unpadded AU length. Pd counts bytes through the next carrier frame
-    // boundary, excluding the eight-byte IEC preamble.
+    // unpadded AU length. Pd extends to a 16-byte boundary even for two
+    // lanes, excluding the eight-byte IEC preamble.
     constexpr std::uint8_t prefix[]{1, 0, 0, 0, 0, 0, 0, 0, 0xfe, 0xfe};
     constexpr std::size_t wrapper = sizeof(prefix) + 2;
-    constexpr std::size_t stride = 8 * 2;
-    const auto frames = static_cast<std::uint16_t>(core.samples * 4);
+    constexpr std::size_t alignment = 16;
     const auto used = 8 + wrapper + au.size();
-    const auto pd = ((used + stride - 1) / stride) * stride - 8;
-    if (pd > frames * stride - detail::iec61937_overhead)
+    const auto pd = ((used + alignment - 1) / alignment) * alignment - 8;
+    if (pd > period * 4 - detail::iec61937_overhead)
         return {"DTS-HD access unit exceeds burst capacity", parsed.exss_offset};
 
     std::vector<std::uint8_t> payload(wrapper + au.size());
@@ -56,8 +78,13 @@ Iec61937Result DtsHdBurstPacker::push(std::span<const std::uint8_t> au) {
     payload[sizeof(prefix)] = static_cast<std::uint8_t>(au.size() >> 8);
     payload[sizeof(prefix) + 1] = static_cast<std::uint8_t>(au.size());
     std::ranges::copy(au, payload.begin() + wrapper);
-    auto burst = detail::pack_iec61937_be(payload, 192000, 8, frames, pc, static_cast<std::uint16_t>(pd));
-    if (parsed.hd.static_fields) declared_samples_ = core.samples;
+    auto burst = detail::pack_iec61937_be(payload, clock * 4, channels, static_cast<std::uint16_t>(frames), pc,
+                                          static_cast<std::uint16_t>(pd));
+    if (hd.static_fields) {
+        declared_clock_ = hd.reference_clock;
+        declared_ticks_ = hd.duration_samples;
+        declared_core_ = parsed.has_core();
+    }
     return {{}, 0, std::move(burst)};
 }
 

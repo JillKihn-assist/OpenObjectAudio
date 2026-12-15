@@ -32,7 +32,7 @@ static void negotiate(void) {
     const uint32_t v10 = sizeof(old.table);
     memset(&old, 0xa5, sizeof(old));
     CHECK(ooa_transport_get_api(2, 0, v10, &old.table) == OOA_TRANSPORT_ABI_MISMATCH);
-    CHECK(ooa_transport_get_api(1, 2, sizeof(api), &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, OOA_TRANSPORT_ABI_MINOR + 1, sizeof(api), &api) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 0, v10 - 1, &old.table) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 1, v10, &old.table) == OOA_TRANSPORT_ABI_MISMATCH);
     for (size_t i = 0; i < sizeof(old); ++i) CHECK(((unsigned char*)&old)[i] == 0xa5);
@@ -44,11 +44,14 @@ static void negotiate(void) {
     old.table.destroy(handle);
 
     CHECK(ooa_transport_get_api(1, 1, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 2, v10, &old.table) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 1, sizeof(api), &api) == OOA_TRANSPORT_OK);
+    CHECK(api.written_size == sizeof(api) && api.abi_minor >= 1);
     CHECK(ooa_transport_get_api(1, 0, sizeof(api), &api) == OOA_TRANSPORT_OK);
     CHECK(api.written_size == sizeof(api) && api.prepare_output && api.read_output);
     CHECK(ooa_transport_get_api(OOA_TRANSPORT_ABI_MAJOR, OOA_TRANSPORT_ABI_MINOR,
                                 sizeof(api), &api) == OOA_TRANSPORT_OK);
-    CHECK(api.written_size == sizeof(api) && api.abi_major == 1 && api.abi_minor == 1);
+    CHECK(api.written_size == sizeof(api) && api.abi_major == 1 && api.abi_minor == OOA_TRANSPORT_ABI_MINOR);
 }
 
 static void no_output(ooa_transport* handle, uint32_t capacity, ooa_transport_status status) {
@@ -178,6 +181,18 @@ static void dts(void) {
     read_frames(hd, 32768, 0, 2048, 192000, 8, second.bursts[0].bytes);
     CHECK(api.push(hd, au, 1024, &second) == OOA_TRANSPORT_REJECTED);
     CHECK(second.error && second.error_offset == sizeof(au) + 1024 && !second.burst_count);
+
+    ooa_transport* pair;
+    CHECK(api.create(OOA_TRANSPORT_DTS_HD_2CH, &pair) == OOA_TRANSPORT_OK);
+    CHECK(api.prepare_output(pair, 1) == OOA_TRANSPORT_OK);
+    CHECK(api.push(pair, au, sizeof(au), &second) == OOA_TRANSPORT_OK && second.burst_count == 1);
+    carrier(&second.bursts[0], 192000, 2, 2048, 0x0211, 0x0458);
+    payload(&second.bursts[0], 20, au, sizeof(au));
+    read_frames(pair, 8192, 0, 2048, 192000, 2, second.bursts[0].bytes);
+    CHECK(api.reset(pair) == OOA_TRANSPORT_OK);
+    CHECK(api.push(pair, au, sizeof(au), &second) == OOA_TRANSPORT_OK);
+    read_frames(pair, 7, 0, 1, 192000, 2, second.bursts[0].bytes);
+    api.destroy(pair);
 
     /* Even one unread frame occupies the slot. Retry a different period
        size and check both the carrier clock and the input byte offset. */

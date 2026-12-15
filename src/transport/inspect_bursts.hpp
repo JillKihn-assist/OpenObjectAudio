@@ -3,7 +3,7 @@
 
 #include "iec61937_internal.hpp"
 
-#include <ooa/dts_hd.hpp>
+#include <ooa/dts_access_unit.hpp>
 #include <ooa/dts_hd_burst.hpp>
 #include <ooa/truehd_mat.hpp>
 
@@ -32,7 +32,8 @@ struct Inspection {
         if (source_rate_hz) return hz == source_rate_hz;
         if (format == Format::dts_core) return hz == rate_hz || hz == 2 * rate_hz;
         if (format == Format::dts_hd)
-            return std::ranges::find(dts_hd_sample_rates, hz) != dts_hd_sample_rates.end();
+            return std::ranges::find(dts_hd_sample_rates, hz) != dts_hd_sample_rates.end() &&
+                   (std::uint64_t{min_frames} * hz) % rate_hz == 0;
         return false;
     }
 
@@ -150,9 +151,10 @@ class MatInspection {
             period = (512 * 4u) << ((pc & 31) - 11);
             break;
         case 17:
-            if (pc != 0x411 && pc != 0x511) return fail("unsupported DTS-HD period");
+            if ((pc & 0xff) != 0x11 || (pc >> 8) < 2 || (pc >> 8) > 5)
+                return fail("unsupported DTS-HD period");
             format = Format::dts_hd;
-            period = pc == 0x411 ? 32768 : 65536;
+            period = 2048u << (pc >> 8);
             break;
         case 22: format = Format::truehd_mat; period = detail::mat::period; break;
         default: return fail("unsupported IEC data type");
@@ -185,6 +187,14 @@ class MatInspection {
         }
         au.resize(size);
         for (unsigned i = 0; i < size; ++i) au[i] = wire[start + (i ^ 1u)];
+        if (format == Format::dts_hd && !out.periods) {
+            // Pc is a period in two-word frames. Infer the fixed lane
+            // count from the first coded interval and keep it across AUs.
+            const auto first = inspect_dts_access_unit(au, true);
+            if (first.status != DtsProbeStatus::frame_ready) return fail(first.error);
+            const auto ticks = first.has_core() ? first.core.samples : first.hd.duration_samples;
+            if (period == ticks * 4 * 4) hd = DtsHdBurstPacker(DtsHdBurstPacker::Carrier::two_channel);
+        }
         const auto packed = format == Format::dts_hd ? hd.push(au) :
                             format == Format::dts_core ? pack_iec61937_dts_core(au) : pack_iec61937_ac3(au);
         if (!packed.error.empty()) return fail(packed.error);

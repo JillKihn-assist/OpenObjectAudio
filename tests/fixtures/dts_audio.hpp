@@ -111,7 +111,7 @@ inline int sample(unsigned coded_channel, unsigned i) {
     return i % 2 ? -value : value;
 }
 
-// TS 102 114 §8. Each set uses two linear-coded segments. A mask of
+// TS 102 114 §8. Each set uses linear-coded segments. A mask of
 // zero selects the separate, four-channel height set with implicit order.
 struct Set {
     unsigned channels, first_channel, mask;
@@ -132,7 +132,8 @@ struct HeightCoding {
 template <class Signal = decltype(&sample)>
 inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned storage,
                         bool scalable = false, HeightCoding coding = {}, Signal signal = sample,
-                        unsigned rate_code = 12, unsigned segment_samples = 256, unsigned mask_bits = 11) {
+                        unsigned rate_code = 12, unsigned segment_samples = 256, unsigned mask_bits = 11,
+                        unsigned segments = 2) {
     const auto width = [storage](const Set& s) { return s.storage ? s.storage : storage; };
     const auto precision = [&](const Set& s) {
         return s.precision ? s.precision : coding.precision ? coding.precision : width(s);
@@ -175,12 +176,12 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
         append(h);
     }
     Bits navi;
-    for (unsigned block = 0; block < 2; ++block)
+    for (unsigned block = 0; block < segments; ++block)
         for (const auto& s : sets)
             navi.put(16, (block ? 0 : 1) + s.channels * segment_samples * precision(s) / 8);
     navi.crc();
     append(navi);
-    for (unsigned block = 0; block < 2; ++block) {
+    for (unsigned block = 0; block < segments; ++block) {
         for (const auto& s : sets) {
             const unsigned allocation = width(s) > 16 || sets.size() > 1 ? 5 : 4;
             const auto high_bits = precision(s) - coding.low_bits;
@@ -218,11 +219,12 @@ inline BedMasks bed_masks(unsigned channels) {
 }
 
 inline Bytes xll_frame(const Bytes& body, unsigned set_count, bool scalable = false,
-                       unsigned log2_segment_samples = 8, unsigned band_crc = 0, unsigned mask_bits = 11) {
+                       unsigned log2_segment_samples = 8, unsigned band_crc = 0, unsigned mask_bits = 11,
+                       unsigned log2_segments = 1) {
     Bits common;
     common.put(32, 0x41a29547); common.put(4, 0);
     common.put(8, 13); common.put(5, 15); common.put(16, 13 + static_cast<unsigned>(body.size()));
-    common.put(4, set_count - 1); common.put(4, 1); common.put(4, log2_segment_samples);
+    common.put(4, set_count - 1); common.put(4, log2_segments); common.put(4, log2_segment_samples);
     common.put(5, 15); common.put(2, band_crc); common.put(1, scalable); common.put(5, mask_bits - 1);
     if (scalable) common.put(4, 0); // Variable split point.
     common.crc(4);

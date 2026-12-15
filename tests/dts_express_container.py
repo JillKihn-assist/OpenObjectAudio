@@ -165,6 +165,34 @@ class ExpressContainers(unittest.TestCase):
                     if fragmented and i == 2 and self.caps["dts_native_express_binaural_seek"]:
                         self.compare(path, track, i, windows, binaural=True)
 
+    def test_type_iv_coded_tracks(self):
+        # LBRDurationMod: 6144 samples at 48 kHz span 4096 ExSS ticks
+        # at 32 kHz. Both the movie clock and the PCM clock differ.
+        for track, carrier in ((express(44100), 176400), (express(48000, flags=0x04), 128000)):
+            raw = self.work / "coded.dts"
+            raw.write_bytes(b"".join(track.samples))
+            mkv = self.work / "coded.mkv"
+            mkv.write_bytes(matroska_tracks([mkv_entry(2, track.rate)], [
+                (1, 0, track.samples, -3_000_000, "fixed", round(6000 * track.ticks / track.rate))]))
+            choices = [(raw, ()), (mkv, ("--coded-stream", "0"))]
+            for frag in (False, True):
+                path = self.work / ("fragments.mp4" if frag else "edited.mp4")
+                edited = replace(track, edits=((track.ticks, 200),))
+                data, _ = movie(pcm_track(), edited, movie_clock=1000, fragmented=frag, fragment_size=2)
+                path.write_bytes(data)
+                choices.append((path, ("--coded-stream", "1")))
+            for src, options in choices:
+                dest = self.work / "coded.iec"
+                report, = self.invoke(streams, "pack", "dts-hd-2ch", src, dest, *options, "--chunk-frames", "257")
+                self.assertEqual((report["carrier_rate_hz"], report["carrier_frames"], report["access_units"]),
+                                 (carrier, 16384 * len(track.samples), len(track.samples)))
+                data = dest.read_bytes()
+                dest.unlink()
+                if src == raw:
+                    expected = data
+                else:
+                    self.assertTrue(data == expected, src.name)
+
     def test_embedded_stereo_history(self):
         # Seek in an extended 5.1 stream and compare with direct coding
         # of each original channel, including the predictor at each cut.

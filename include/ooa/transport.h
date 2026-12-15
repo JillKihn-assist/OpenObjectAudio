@@ -24,7 +24,7 @@ extern "C" {
 #endif
 
 #define OOA_TRANSPORT_ABI_MAJOR 1u
-#define OOA_TRANSPORT_ABI_MINOR 1u
+#define OOA_TRANSPORT_ABI_MINOR 2u
 
 typedef int32_t ooa_transport_status;
 enum {
@@ -43,8 +43,14 @@ enum {
 enum {
     OOA_TRANSPORT_AC3 = 1,    /* One AC-3 frame or one six-block E-AC-3 AU. */
     OOA_TRANSPORT_DTS_CORE,   /* One normal DTS core frame. */
-    OOA_TRANSPORT_DTS_HD,     /* 48 kHz BE16 core, alignment and one ExSS 0. */
-    OOA_TRANSPORT_TRUEHD_MAT  /* One FBA AU per push, starting at a major sync. */
+    OOA_TRANSPORT_DTS_HD,     /* DTS type IV, eight lanes. See below. */
+    OOA_TRANSPORT_TRUEHD_MAT, /* One FBA AU per push, starting at a major sync. */
+    /* ABI 1.2. Type IV single burst with two carrier lanes. Both HD
+       modes accept a normal BE16 Core plus ExSS 0, or independent
+       XLL/LBR in ExSS 0. The carrier rate is 4 times the 32, 44.1 or
+       48 kHz clock. Eight lanes allow 512/1024 ticks per AU. Two lanes
+       also allow 2048/4096 ticks, at a lower byte capacity per tick. */
+    OOA_TRANSPORT_DTS_HD_2CH
 };
 
 typedef struct ooa_transport ooa_transport;
