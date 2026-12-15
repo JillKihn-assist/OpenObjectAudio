@@ -212,6 +212,18 @@ object point_controls(const ooa_point_controls &controls) {
     return {{"snap_angle", number(controls.snap_angle)}, {"arc_cap", bool(controls.arc_cap)},
             {"excluded", speaker_list(controls.excluded)}, {"spreads", std::move(spreads)}};
 }
+object point_geometry(const ooa_point_geometry &geometry) {
+    value screen = nullptr;
+    if (geometry.screen_linked)
+        screen = object{{"width_azimuth", number(geometry.width_azimuth)}, {"aspect_ratio", number(geometry.aspect_ratio)}};
+    array radii;
+    for (uint32_t i = 0; i < geometry.radii.count; ++i) {
+        const auto &r = array_entry<ooa_point_radius>(geometry.radii, i);
+        radii.emplace_back(object{{"begin", r.begin}, {"end", r.end},
+                                  {"radius", number(r.radius)}, {"radius_aux", number(r.radius_aux)}});
+    }
+    return {{"screen", std::move(screen)}, {"radii", std::move(radii)}};
+}
 value property(ooa_value v) {
     return object{{"origin", v.origin}, {"value", v.present ? number(v.value) : value(nullptr)}};
 }
@@ -328,6 +340,8 @@ object frame_metadata(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_f
             elements.back().as_object()["layout_mixes"] = layout_mixes(e.layout_mixes);
         if (e.written_size >= offsetof(ooa_element_view, point_controls) + sizeof(e.point_controls) && e.point_controls)
             elements.back().as_object()["point_controls"] = point_controls(*e.point_controls);
+        if (e.written_size >= offsetof(ooa_element_view, point_geometry) + sizeof(e.point_geometry) && e.point_geometry)
+            elements.back().as_object()["point_geometry"] = point_geometry(*e.point_geometry);
     }
     for (uint32_t i = 0; i < f.update_count; ++i) {
         auto u = sized<ooa_update_view>();

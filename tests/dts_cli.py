@@ -1256,6 +1256,126 @@ class DtsCliTests(unittest.TestCase):
                     if i // 512 == 4:
                         self.assertGreater(min(gains[:3] + gains[4:]), 0.01)
 
+    def geometry_gains(self, path):
+        # Each point holds for 512 samples. Recover its speaker gains from
+        # the first sample and check the whole bipolar ramp against them.
+        _, _, pcm = self.render(path, "5.1.2-top-front")
+        self.assertEqual([len(p) for p in pcm], [4096] * 8)
+        self.assertFalse(any(pcm[3]))
+        gains = []
+        for start in range(0, 4096, 512):
+            sample, = xll_inputs(1, start)
+            row = [p[start] / sample for p in pcm]
+            gains.append(row)
+            for i in range(start, start + 512):
+                wave, = xll_inputs(1, i)
+                self.assertLess(max(abs(p[i] - wave * g) for p, g in zip(pcm, row)), 1e-7, f"sample {i}")
+        return gains
+
+    def test_uhd_screen_projection_preserves_authored_directions(self):
+        supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 35
+        self.assertIs(self.caps["dts_uhd_point_geometry"], supported)
+        path = self.work / "geometry-screen.dtsuhd"
+        if not supported:
+            self.assertFalse(self.invoke("inspect", path, code=1).stdout)
+            return
+        frames = [r for r in rows(self.invoke("inspect", path).stdout) if r["type"] == "frame"]
+        self.assertEqual(len(frames), 4)
+        directions = [(-30, 0), (30, 0), (30, 0), (60, 0), (0, 30), (0, 12), (-120, 0), (0, 0)]
+        for au, frame in enumerate(frames):
+            point, = frame["elements"]
+            self.assertEqual(point["point_geometry"], dict(screen=dict(width_azimuth=80, aspect_ratio=1.78), radii=[]))
+            self.assertEqual(len(frame["updates"]), 2)
+            for t, step in enumerate(frame["updates"], 2 * au):
+                self.check_point(step, *directions[t])
+        if not self.features["scene_render"]:
+            return
+        # Reconstruct the panned direction from the physical speaker vectors.
+        # The authored and playback screens subtend 80° and 58° respectively.
+        speakers = [(-30, 0), (30, 0), (0, 0), (0, 0), (-110, 0), (110, 0), (-30, 30), (30, 30)]
+        source_top, target_top = (math.atan(math.tan(math.radians(a)) / 1.78) for a in (40, 29))
+        for gains, (az, el) in zip(self.geometry_gains(path), directions):
+            x = y = z = 0
+            for gain, (a, b) in zip(gains, speakers):
+                a, b = math.radians(a), math.radians(b)
+                x += gain * math.sin(a) * math.cos(b)
+                y += gain * math.cos(a) * math.cos(b)
+                z += gain * math.sin(b)
+            if abs(az) <= 40 and abs(math.radians(el)) <= source_top:
+                az *= 29 / 40
+                el *= target_top / source_top
+            self.assertAlmostEqual(math.hypot(*gains), 1, delta=1e-6)
+            self.assertAlmostEqual(math.degrees(math.atan2(x, y)), az, delta=1e-5)
+            self.assertAlmostEqual(math.degrees(math.atan2(z, math.hypot(x, y))), el, delta=1e-5)
+
+    def test_uhd_playback_screen(self):
+        source = self.work / "geometry-screen.dtsuhd"
+        flag = "--dts-screen"
+        command = ("render", source, "--target", "5.1", "-o", self.wav, flag)
+        self.invoke("inspect", source, flag, "none", code=2)
+        for args in (("nan,1.78",), ("0,1",), ("60,0",), ("60,1,5",), ("60,1,0,0,0",),
+                     ("60:1",), ("180.1,2",), ("60,2,0,91",), ("none", "--dts-native-xll")):
+            with self.subTest(args=args):
+                self.invoke(*command, *args, code=2)
+                self.assertFalse(self.wav.exists() or self.sidecar.exists())
+        if not self.caps["dts_uhd_point_geometry"]:
+            self.invoke(*command, "none", code=1)
+            return
+        if not self.features["scene_render"]:
+            return
+
+        def render(value):
+            report, _, pcm = self.render(source, "5.1.2-top-front", flag, value)
+            return report[0]["dts_screen"], pcm
+
+        disabled, direct = render("none")
+        self.assertIsNone(disabled)
+        settings, same = render("80,1.78")
+        self.assertEqual(settings, dict(width_azimuth=80, aspect_ratio=1.78, azimuth=0, elevation=0))
+        for a, b in zip(direct, same):
+            self.assertLess(max(abs(x - y) for x, y in zip(a, b)), 1e-7)
+        # An off-centre display moves the authored centre to the left
+        # speaker. Positions outside the reference display stay in place.
+        settings, left = render("40,2.39,30,0")
+        self.assertEqual(settings, dict(width_azimuth=40, aspect_ratio=2.39, azimuth=30, elevation=0))
+        self.assertGreater(max(map(abs, direct[2][-512:])), .1)
+        self.assertEqual(left[0][-512:], direct[2][-512:])
+        for a, b in zip(direct, left):
+            self.assertEqual(a[3*512:5*512], b[3*512:5*512])
+        _, _, radial = self.render(self.work / "geometry-radial.dtsuhd", "5.1")
+        _, _, other = self.render(self.work / "geometry-radial.dtsuhd", "5.1", flag, "100,1.85")
+        self.assertEqual(radial, other)
+
+    def test_uhd_radius_distance_and_endpoint_power(self):
+        path = self.work / "geometry-radial.dtsuhd"
+        if not self.caps["dts_uhd_point_geometry"]:
+            self.assertFalse(self.invoke("inspect", path, code=1).stdout)
+            return
+        radii = [(0, 0), (.5, .5), (.5, .5), (1, 1), (2, 2), (.5, 2), (5, 1), (1, 1)]
+        frames = [r for r in rows(self.invoke("inspect", path).stdout) if r["type"] == "frame"]
+        self.assertEqual(len(frames), 4)
+        for au, frame in enumerate(frames):
+            point, = frame["elements"]
+            intervals = [dict(begin=t * 512, end=(t + 1) * 512, radius=r, radius_aux=s)
+                         for t, (r, s) in enumerate(radii[2 * au:2 * au + 2]) if (r, s) != (1, 1)]
+            self.assertEqual(point["point_geometry"], dict(screen=None, radii=intervals))
+            for step in frame["updates"]:
+                self.check_point(step, -30, 0)
+        if not self.features["scene_render"]:
+            return
+        gains = self.geometry_gains(path)
+        for row, (r, s) in zip(gains, radii):
+            power = (max(1, r) ** -2 + max(1, s) ** -2) / 2
+            self.assertAlmostEqual(math.hypot(*row) ** 2, power, delta=1e-6)
+        self.assertGreater(min(gains[0][:3] + gains[0][4:]), 0)
+        self.assertLess(gains[1][0], 1)
+        for tick, level in ((3, 1), (4, .5), (7, 1)):
+            self.assertAlmostEqual(gains[tick][0], level, delta=1e-6)
+        for near, inherited, far, mixed in zip(gains[1], gains[2], gains[4], gains[5]):
+            self.assertAlmostEqual(near, inherited, delta=1e-6)
+            self.assertAlmostEqual(mixed ** 2, (near ** 2 + far ** 2) / 2, delta=1e-6)
+        self.assertGreater(gains[6][2], 0)  # The final radial span also has angular extent.
+
     def test_hoa_signal_identities_and_speaker_mix(self):
         supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 30
         self.assertIs(self.caps["dts_uhd_hoa"], supported)

@@ -2224,6 +2224,91 @@ void point_spread_segments() {
     }
 }
 
+void point_screen_mapping() {
+    const auto layout = seven_one_four_target();
+    // This offset Cartesian display spans [0,45] in azimuth. Its top
+    // edge has z = 0.5 at horizontal distance hypot(.25,.5).
+    auto session = renderer(layout, AdmCartesianScreen{1, -.25, .5, .25, .5});
+    const double top = std::atan2(.5, std::hypot(.25, .5)) * 180 / std::numbers::pi;
+    PointScreen reference{90, std::sqrt(3.)}; // +/-45 by +/-30 degrees.
+    const auto compare = [&](double az, double el, double expected_az, double expected_el, double snap = 0.) {
+        session->reset(7);
+        const ObjectState state{*to_cartesian({az, el, 4})};
+        auto data = point(0, 1, PhysicalRamp{0, 0, state, state});
+        data.elements[0].point_geometry = PointGeometry{reference, {}};
+        if (snap) data.elements[0].point_controls = PointControls{snap};
+        const auto actual = render(*session, data);
+        session->reset(7);
+        const AdmPolarState target{expected_az, expected_el};
+        const auto expected = render(*session, point(0, 1, AdmPolarRamp{0, 0, target, target}));
+        for (std::size_t c = 0; c < layout.size(); ++c)
+            close(actual.planes[c][0], expected.planes[c][0], 1e-6, "screen-linked point direction");
+    };
+    compare(22.5, 15, 33.75, .75 * top);
+    compare(-45, 30, 0, top);
+    compare(46, 15, 46, 15);
+    compare(20, 31, 20, 31);
+    session = renderer(layout, std::nullopt);
+    compare(22.5, 15, 22.5, 15);
+    // At the left edge (25 degrees), the nearer front left at 30 is
+    // outside the display. A wider cap can reach the in-screen centre.
+    session = renderer(layout, AdmPolarScreen{1, 5, 0, 1, 40});
+    compare(45, 0, 25, 0, 16);
+    compare(45, 0, 0, 0, 60);
+    // The left speaker lies on the edge, its upper neighbour above it.
+    session = renderer(layout, AdmPolarScreen{1.2, 0, 0, 1, 60});
+    compare(45, 30, 30, 0, 60);
+    reference = {180, 1};
+    compare(90, 0, 30, 0);
+}
+
+void point_radius_and_spread() {
+    const auto layout = seven_one_four_target();
+    auto session = renderer(layout);
+    const auto adm = [&](double az, double distance, double diameter) {
+        session->reset(7);
+        const AdmPolarState state{az, 12, distance, .75, {diameter, diameter, 0}};
+        return render(*session, point(0, 1, AdmPolarRamp{0, 0, state, state})).planes;
+    };
+    const auto plain = adm(15, 1, 0), origin = adm(15, 0, 0);
+    // A 16-degree arc has two cell centres. At radius 2 their unit
+    // distance gains halve. The near endpoint widens each cell separately.
+    const auto a = adm(11, 1, 14), b = adm(19, 1, 14);
+    const auto near_a = adm(11, .35, 14), near_b = adm(19, .35, 14);
+    const ObjectState state{*to_cartesian({15, 12, 4}), .75};
+    auto data = point(-3, 8, PhysicalRamp{-3, -3, state, state});
+    data.planes[0].samples = {1, -.5f, 1, -.25f, 1, -1, .5f, 1};
+    auto& element = data.elements[0];
+    element.point_controls = PointControls{0, true, {}, {{1, 5, 16, 14}}};
+    element.point_geometry = PointGeometry{{}, {{2, 4, .35, 2}, {5, 7, 0, 0}}};
+    element.layout_mixes = {{3, 6, true, false, {layout[0]}, {{voice, 0, -.5}}}};
+    const auto input = SceneFrame::create(data, {{singer, .5}});
+    check(bool(input), "point with radius and spread");
+    session->reset(7);
+    const auto out = session->process(*input.frame);
+    check(bool(out.audio), "render point with radius and spread");
+    for (std::size_t c = 0; c < layout.size(); ++c) {
+        const double unit = std::hypot(a[c][0], b[c][0]) / std::sqrt(2.);
+        const double inner = std::hypot(near_a[c][0], near_b[c][0]) / std::sqrt(2.);
+        const double mixed = std::hypot(inner, .5 * unit) / std::sqrt(2.);
+        const double row = c == 0 ? -.5 : 0;
+        const double targets[]{plain[c][0], unit, mixed, row, row, row, origin[c][0], plain[c][0]};
+        double gain = 0;
+        for (std::size_t i = 0; i < std::size(targets); ++i) {
+            gain = .5 * (gain + targets[i]);
+            close(out.audio->planes[c][i], gain * data.planes[0].samples[i], 1e-6, "smoothed radial and matrix gains");
+        }
+    }
+
+    // The two endpoint amplitudes are 1 and 1/2 even at a scale where
+    // squaring the attenuation alone would underflow.
+    const ObjectState centre{{0, 1, 0}, 1e200};
+    auto scaled = point(0, 1, PhysicalRamp{0, 0, centre, centre});
+    scaled.elements[0].point_geometry = PointGeometry{{}, {{0, 1, 1e200, 2e200}}};
+    session->reset(7);
+    close(render(*session, scaled).planes[2][0], std::sqrt(.625), 1e-6, "radial scale invariance");
+}
+
 void physical_layout_mixes() {
     constexpr std::int64_t at = (INT64_C(1) << 53) + 13;
     const auto layout = make_layout(LayoutPreset::surround_5_1);
@@ -2524,6 +2609,8 @@ int main() {
         layout_mix_history();
         point_snap_and_exclusion();
         point_spread_segments();
+        point_screen_mapping();
+        point_radius_and_spread();
         physical_layout_mixes();
         physical_mix_transitions();
         physical_mix_admission();

@@ -1182,16 +1182,17 @@ void physical_mix_across_filters() {
     const auto stereo = make_layout(LayoutPreset::stereo);
     const SpeakerLayout high{{SpeakerRole::top_side_right, {}, 0}};
     const DirectSpeakers feeds{{stereo[0], stereo[1], high[0]}, {SignalId{1}, SignalId{2}, SignalId{3}}};
-    const ObjectState left{*to_cartesian({24, 0, 1}), .5}, right{*to_cartesian({-30, 0, 1}), 1.25};
-    // Snap to front left, then exclude it during a matrix replacement.
-    // The signed upper send bypasses the spread. Ordinary panning resumes
-    // after a checkpoint while both filter sets are ringing.
+    const ObjectState left{*to_cartesian({16, 0, 1}), 1}, right{*to_cartesian({-20, 0, 1}), 1.25};
+    // The wider playback screen maps 16 to 24 degrees before the snap.
+    // Radius 2 halves that gain, while the signed matrix bypasses both
+    // spread and radius. After cloning, -20 maps to front right at -30.
     struct Block { std::uint32_t end; const char* filters; std::array<double, 3> target; };
     constexpr std::array blocks{Block{317, "oar-ambient", {.5, 0, 0}},
                                 Block{596, "oar-direct", {0, 0, -.75}},
                                 Block{1107, "oar-ambient", {0, 1.25, 0}}};
     const auto signal = noise(blocks.back().end, 73);
-    auto live = SceneBinauralRenderer::create({.epoch = epoch, .retain_bed_history = true}).renderer;
+    auto live = SceneBinauralRenderer::create({.epoch = epoch, .options = {AdmPolarScreen{1, 0, 0, 1, 90}},
+                                              .retain_bed_history = true}).renderer;
     CHECK(live);
     auto control = binaural();
     Ears actual, expected;
@@ -1206,6 +1207,8 @@ void physical_mix_across_filters() {
         const PhysicalRamp step{start, start, position, position};
         auto data = scene(signal, start, count, {singer, MonoObject{voice, step, {}, {}}});
         data.info.epoch = current;
+        data.elements[0].point_geometry = PointGeometry{PointScreen{60, 1}, {}};
+        if (start < blocks[1].end) data.elements[0].point_geometry->radii = {{0, count, 2, 2}};
         if (!start) data.elements[0].point_controls = PointControls{16, false, {}, {}};
         const bool mixed = start == blocks[0].end;
         if (mixed) {

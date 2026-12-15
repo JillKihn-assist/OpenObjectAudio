@@ -29,8 +29,8 @@ class EarRenderer;
 namespace detail { struct LayoutMixHistory; }
 
 struct EarRendererOptions {
-    // The reproduction screen for ADM screenRef and screenEdgeLock: by default
-    // the BS.2076 default screen. Without a screen both change nothing.
+    // Playback screen for linked physical points and ADM screenRef and
+    // screenEdgeLock. The BS.2076 screen is the default. nullopt disables mapping.
     std::optional<AdmScreen> screen = AdmPolarScreen{};
     // BS.2127 decorrelation of the diffuse part of ADM objects. It delays all
     // output by delay_samples() and leaves tail_samples() after the input.

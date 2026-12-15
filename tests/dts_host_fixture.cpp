@@ -191,6 +191,9 @@ int main(int argc, char** argv) {
     write("enhanced-width.dtsuhd", dts_uhd_fixture::enhanced(Enhanced::width), 1);
     write("enhanced-arc.dtsuhd", dts_uhd_fixture::enhanced(Enhanced::arc), 1);
     write("enhanced-rem.dtsuhd", dts_uhd_fixture::enhanced(Enhanced::rem), 1);
+    using dts_uhd_fixture::GeometryCase;
+    write("geometry-screen.dtsuhd", dts_uhd_fixture::geometry(GeometryCase::screen), 1);
+    write("geometry-radial.dtsuhd", dts_uhd_fixture::geometry(GeometryCase::radial), 1);
     write("new-points-defaults.dtsuhd", dts_uhd_fixture::new_points(dts_uhd_fixture::NewPoint::defaults), 1);
     write("new-points-start.dtsuhd", dts_uhd_fixture::new_points(dts_uhd_fixture::NewPoint::start), 1);
     write("split.dtsuhd", dts_uhd_fixture::split_frame({.band_crc = 2}), 2);

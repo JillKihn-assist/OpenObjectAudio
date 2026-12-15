@@ -370,14 +370,25 @@ struct ObjectCalculator {
         return result;
     }
 
+    // Round trips through Cartesian coordinates can move a point by a
+    // few ulps at an angular boundary. Both screen edges are inclusive.
+    static bool contains(const detail::AdmScreenEdges& area, double az, double el) {
+        constexpr double eps = 1e-10;
+        return az >= area.right_azimuth - eps && az <= area.left_azimuth + eps &&
+               el >= area.bottom_elevation - eps && el <= area.top_elevation + eps;
+    }
+
     // The loudspeaker a channel-locked position moves to, if any lies within
     // max_distance. Distances within 1e-5 of the nearest count as equal.
     const Loudspeaker* lock(const std::array<double, 3>& position, const AdmChannelLock& lock,
-                            std::span<const char> excluded = {}, double tolerance = 1e-5) const {
+                            std::span<const char> excluded = {}, double tolerance = 1e-5,
+                            bool on_screen = false) const {
         const Loudspeaker* nearest = nullptr;
         double nearest_distance = std::numeric_limits<double>::infinity();
         const auto distance = [&](const Loudspeaker& speaker) {
-            if (!excluded.empty() && excluded[speaker.channel]) return std::numeric_limits<double>::infinity();
+            if ((!excluded.empty() && excluded[speaker.channel]) ||
+                (on_screen && !contains(*screen, speaker.azimuth, speaker.elevation)))
+                return std::numeric_limits<double>::infinity();
             const auto d = separation(position, speaker.position);
             return lock.max_distance && d >= *lock.max_distance + tolerance
                        ? std::numeric_limits<double>::infinity() : d;
@@ -591,7 +602,22 @@ struct ObjectCalculator {
         bool arc_cap{};
         std::vector<char> excluded;
         PointSpread spread{};
+        PointRadius radius{};
+        std::optional<detail::AdmScreenEdges> reference{};
     };
+
+    // OOA screen mapping is local to the authored rectangle. Positions
+    // outside it keep their direction and their normal snap candidates.
+    bool place_point(const PointPanning& controls, double& az, double& el) const {
+        if (!controls.reference || !contains(*controls.reference, az, el)) return false;
+        const auto& from = *controls.reference;
+        const auto fraction = [](double angle, double half) {
+            return half > 0 ? std::clamp(0.5 + 0.5 * (angle / half), 0.0, 1.0) : 0.5;
+        };
+        az = std::lerp(screen->right_azimuth, screen->left_azimuth, fraction(az, from.left_azimuth));
+        el = std::lerp(screen->bottom_elevation, screen->top_elevation, fraction(el, from.top_elevation));
+        return true;
+    }
 
     void gains(const ObjectState& state, Gains& out, const PointPanning& controls) {
         if (part == Part::diffuse) { // Physical objects have no diffuse part.
@@ -603,9 +629,10 @@ struct ObjectCalculator {
         if (scale == 0.0) throw RenderError::undefined_physical_direction;
         const auto direction = *to_polar({p.x / scale, p.y / scale, p.z / scale});
         double az = direction.azimuth, el = direction.elevation;
+        const bool linked = place_point(controls, az, el);
         if (controls.snap_chord > 0) {
             if (const auto* speaker = lock(unit_vector(az, el), AdmChannelLock{controls.snap_chord},
-                                           controls.excluded, 1e-12)) {
+                                           controls.excluded, 1e-12, linked)) {
                 az = speaker->azimuth;
                 el = speaker->elevation;
             }
@@ -613,21 +640,35 @@ struct ObjectCalculator {
         const auto& spread = controls.spread;
         const double arc = controls.arc_cap ? spread.first : 0;
         const AdmExtent extent{controls.arc_cap ? spread.second : spread.first, spread.second, 0};
-        if (!arc && controls.excluded.empty()) {
-            gains(az, el, state.gain, out, extent);
+        const auto& radial = controls.radius;
+        const bool interval = radial.radius != radial.radius_aux;
+        // OOA radial rule: EAR distance-dependent width inside the unit
+        // sphere, inverse-distance pressure outside. Average endpoint
+        // powers for radial spread, including at the listener.
+        if (!arc && !interval && controls.excluded.empty()) {
+            gains(az, el, state.gain / std::max(1.0, radial.radius), out, extent, std::min(1.0, radial.radius));
             return;
         }
         // OOA's arc/cap rule uses equal-power midpoint quadrature at
         // constant latitude. The circular cap uses the EAR polar panner.
         const auto steps = std::max(1, static_cast<int>(std::ceil(arc / 10.0)));
         power.assign(targets.size(), 0.0);
-        for (int i = 0; i < steps; ++i) {
-            const auto sample = std::remainder(az + arc * ((i + .5) / steps - .5), 360.0);
-            calculate(sample, el, 1, extent);
-            for (std::size_t c = 0; c < power.size(); ++c) power[c] += direct[c] * direct[c] / steps;
-        }
+        // Keep the common attenuation out of the squared terms. A large
+        // source gain and a large radius can have a finite, audible ratio.
+        const double scale_radius = std::max(1.0, std::min(radial.radius, radial.radius_aux));
+        const auto add_radius = [&](double radius) {
+            const double gain = scale_radius / std::max(1.0, radius);
+            for (int i = 0; i < steps; ++i) {
+                const auto sample = std::remainder(az + arc * ((i + .5) / steps - .5), 360.0);
+                calculate(sample, el, gain, extent, std::min(1.0, radius));
+                for (std::size_t c = 0; c < power.size(); ++c)
+                    power[c] += direct[c] * direct[c] / (interval ? 2 * steps : steps);
+            }
+        };
+        add_radius(radial.radius);
+        if (interval) add_radius(radial.radius_aux);
         if (!controls.excluded.empty()) redistribute(controls.excluded);
-        power_gains(state.gain, out);
+        power_gains(state.gain / scale_radius, out);
     }
 
     template <class State>
@@ -753,7 +794,8 @@ struct ObjectCalculator {
                 buffer.previous.assign(targets.size(), 0.0);
         }
         render_part(object, input, buffer, out, detail::select_mixes(element, out.layout),
-                    element.point_controls ? &*element.point_controls : nullptr);
+                    element.point_controls ? &*element.point_controls : nullptr,
+                    element.point_geometry ? &*element.point_geometry : nullptr);
         if (std::holds_alternative<PhysicalRamp>(object.updates.empty() ? object.initial : object.updates.back()))
             next.emplace(id, std::move(buffer.previous));
         for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], out.planes[targets[c]]);
@@ -768,9 +810,22 @@ struct ObjectCalculator {
     }
 
     void render_part(const MonoObject& object, const float* input, ObjectBuffer& buffer, const RenderedAudio& out,
-                     std::span<const LayoutMix* const> mixes = {}, const PointControls* controls = nullptr) {
+                     std::span<const LayoutMix* const> mixes = {}, const PointControls* controls = nullptr,
+                     const PointGeometry* geometry = nullptr) {
         PointPanning panning;
         std::span<const PointSpread> spreads;
+        std::span<const PointRadius> radii;
+        if (geometry) {
+            radii = geometry->radii;
+            if (geometry->screen && screen) {
+                const auto& ref = *geometry->screen;
+                const double w = ref.width_azimuth / 2;
+                const double a = w * std::numbers::pi / 180;
+                const double h = w == 90 ? 90 : std::atan2(std::sin(a), ref.aspect_ratio * std::cos(a))
+                                                   * 180 / std::numbers::pi;
+                panning.reference = detail::AdmScreenEdges{w, -w, -h, h};
+            }
+        }
         if (controls) {
             // The cap's angular radius is half its aperture. Compare unit
             // vectors by chord length, independent of loudspeaker distance.
@@ -805,20 +860,23 @@ struct ObjectCalculator {
                     }
                     end = std::min(end, at);
                 }
-                if (controls) {
+                // Geometry and angular controls may change independently,
+                // including while a replacement matrix was active.
+                const auto at_sample = [&](auto& spans, auto& value) {
                     const auto offset = static_cast<std::uint32_t>(begin - origin);
-                    while (!spreads.empty() && spreads.front().end <= offset) spreads = spreads.subspan(1);
-                    panning.spread = {};
-                    if (!spreads.empty()) {
-                        const auto& current = spreads.front();
-                        if (current.begin <= offset) {
-                            panning.spread = current;
-                            end = std::min(end, origin + current.end);
-                        } else {
-                            end = std::min(end, origin + current.begin);
-                        }
+                    while (!spans.empty() && spans.front().end <= offset) spans = spans.subspan(1);
+                    value = {};
+                    if (spans.empty()) return;
+                    const auto& current = spans.front();
+                    if (current.begin <= offset) {
+                        value = current;
+                        end = std::min(end, origin + current.end);
+                    } else {
+                        end = std::min(end, origin + current.begin);
                     }
-                }
+                };
+                if (controls) at_sample(spreads, panning.spread);
+                if (geometry) at_sample(radii, panning.radius);
                 std::visit([&](const auto& ramp) {
                     if constexpr (std::is_same_v<std::decay_t<decltype(ramp)>, PhysicalRamp>)
                         render(ramp, input, buffer, origin, begin, end, panning);

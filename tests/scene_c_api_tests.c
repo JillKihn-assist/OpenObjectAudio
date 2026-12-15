@@ -2039,7 +2039,7 @@ static void test_point_controls(void) {
     s.element.struct_size = sizeof(s.element);
     s.frame.required_flags = OOA_FRAME_POINT_CONTROLS;
     CHECK(api.frame_create(&s.frame, &frame) == OOA_OK && frame);
-    for (; view.struct_size < sizeof(view); ++view.struct_size)
+    for (; view.struct_size < offsetof(ooa_element_view, point_controls) + sizeof(view.point_controls); ++view.struct_size)
         CHECK(api.frame_element(frame, 0, &view) == OOA_ABI_MISMATCH && view.point_controls == &controls);
     CHECK(api.frame_element(frame, 0, &view) == OOA_OK && view.point_controls);
     CHECK(!view.point_controls->spreads.count && !view.point_controls->excluded.count);
@@ -2100,6 +2100,130 @@ static void test_point_controls(void) {
         for (int i = 2; i < samples; ++i) CHECK(out[0][i] == 0 && out[1][i] == -0.5f * pcm[0][i]);
     }
     api.frame_release(copy);
+}
+#endif
+
+#if OOA_ABI_MINOR >= 35
+/* Old callers pass sizeof, including any padding after the controls
+   pointer. A new pointer must start beyond that whole prefix. */
+#define END_134(T) (offsetof(T, point_controls) + sizeof(const ooa_point_controls*))
+#define SIZE_134(T) ((END_134(T) + _Alignof(T) - 1) / _Alignof(T) * _Alignof(T))
+_Static_assert(offsetof(ooa_element_view, point_geometry) >= SIZE_134(ooa_element_view), "ABI 1.34 view");
+_Static_assert(offsetof(ooa_element_desc, point_geometry) >= SIZE_134(ooa_element_desc), "ABI 1.34 descriptor");
+
+static void test_point_geometry(void) {
+    iamf_scene s;
+    build_iamf(&s);
+    ooa_point_geometry geometry = INIT(ooa_point_geometry);
+    s.element.point_geometry = &geometry;
+    s.frame.required_flags = OOA_FRAME_POINT_GEOMETRY;
+    ooa_frame* frame = NULL;
+    if (api.abi_minor < 35) {
+        CHECK(api.frame_create(&s.frame, &frame) == OOA_UNSUPPORTED && !frame);
+        return;
+    }
+
+    const ooa_array gains = s.element.iamf_gains;
+    s.element.iamf_gains = (ooa_array){0};
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame); /* IAMF motion. */
+    ooa_motion hold = INIT(ooa_motion);
+    hold.kind = OOA_PHYSICAL_LINEAR;
+    hold.begin_sample = hold.end_sample = s.frame.start_sample;
+    hold.first = hold.last = (ooa_endpoint){{-0.5, 0.8660254037844386, 0}, 1};
+    s.element.motions = (ooa_array){&hold, 1, sizeof(hold)};
+    s.element.iamf_gains = gains;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    s.element.iamf_gains = (ooa_array){0};
+    s.frame.required_flags = 0;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+
+    /* The final pointer is absent from ABI 1.34 descriptors and views. */
+    s.element.struct_size = SIZE_134(ooa_element_desc);
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK && frame);
+    ooa_element_view view = {.struct_size = SIZE_134(ooa_element_view), .point_geometry = &geometry};
+    CHECK(api.frame_element(frame, 0, &view) == OOA_OK && view.written_size == view.struct_size);
+    CHECK(view.point_geometry == &geometry);
+    api.frame_release(frame);
+    s.element.struct_size = sizeof(s.element);
+    s.frame.required_flags = OOA_FRAME_POINT_GEOMETRY;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK && frame);
+    const size_t end = offsetof(ooa_element_view, point_geometry) + sizeof(view.point_geometry);
+    for (; view.struct_size < end; ++view.struct_size)
+        CHECK(api.frame_element(frame, 0, &view) == OOA_ABI_MISMATCH && view.point_geometry == &geometry);
+    CHECK(api.frame_element(frame, 0, &view) == OOA_OK && view.point_geometry && !view.point_controls);
+    CHECK(!view.point_geometry->screen_linked && !view.point_geometry->radii.count);
+    api.frame_release(frame);
+
+    struct extended_radius { ooa_point_radius interval; uint64_t extra; };
+    struct extended_radius spans[] = {{{sizeof(ooa_point_radius), 0, 1, 0, 0}, 5},
+                                      {{sizeof(struct extended_radius), 2, samples, 0.5, 2}, 3}};
+    geometry.radii = (ooa_array)ARRAY(spans);
+    geometry.struct_size--;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_ABI_MISMATCH && !frame);
+    geometry.struct_size++;
+    spans[0].interval.struct_size--;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_ABI_MISMATCH && !frame);
+    spans[0].interval.struct_size++;
+    spans[1].interval.begin = 0;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    spans[1].interval.begin = 2;
+    spans[1].interval.radius_aux = NAN;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    spans[1].interval.radius_aux = 2;
+    geometry.width_azimuth = 80;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    geometry.width_azimuth = 0;
+    geometry.aspect_ratio = 1.78;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    geometry.screen_linked = 1;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    geometry.width_azimuth = 80;
+    geometry.screen_linked = 2;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    geometry.screen_linked = 1;
+
+    const ooa_point_controls controls = {.struct_size = sizeof(controls), .snap_angle = 36};
+    s.element.point_controls = &controls;
+    s.frame.required_flags |= OOA_FRAME_POINT_CONTROLS;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK && frame);
+    geometry.width_azimuth = 100;
+    spans[1].interval.radius = 9;
+    CHECK(api.frame_element(frame, 0, &view) == OOA_OK && view.point_geometry && view.point_controls);
+    CHECK(view.point_controls->snap_angle == 36);
+    s.element.point_controls = view.point_controls;
+    s.element.point_geometry = view.point_geometry;
+    ooa_frame* copy = NULL;
+    CHECK(api.frame_create(&s.frame, &copy) == OOA_OK && copy);
+    api.frame_release(frame);
+    CHECK(api.frame_element(copy, 0, &view) == OOA_OK && view.point_geometry && view.point_controls);
+    const ooa_point_geometry* g = view.point_geometry;
+    CHECK(g->struct_size >= sizeof(*g) && g->screen_linked && g->width_azimuth == 80 && g->aspect_ratio == 1.78);
+    CHECK(g->radii.count == 2 && g->radii.data && g->radii.stride >= sizeof(ooa_point_radius));
+    const ooa_point_radius* first = g->radii.data;
+    const ooa_point_radius* last = (const ooa_point_radius*)((const uint8_t*)first + g->radii.stride);
+    CHECK(first->begin == 0 && first->end == 1 && first->radius == 0 && first->radius_aux == 0);
+    CHECK(last->begin == 2 && last->end == samples && last->radius == 0.5 && last->radius_aux == 2);
+    api.frame_release(copy);
+
+    /* Normalized distances 2, gap, 4, 4 at the left speaker. */
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        geometry.screen_linked = 0;
+        geometry.width_azimuth = geometry.aspect_ratio = 0;
+        spans[0].interval.radius = spans[0].interval.radius_aux = 2;
+        spans[1].interval.radius = spans[1].interval.radius_aux = 4;
+        s.element.point_controls = NULL;
+        s.element.point_geometry = &geometry;
+        s.frame.required_flags = OOA_FRAME_POINT_GEOMETRY;
+        CHECK(api.frame_create(&s.frame, &frame) == OOA_OK && frame);
+        float out[2][samples];
+        render_iamf(frame, out);
+        const float gain[samples] = {0.5f, 1, 0.25f, 0.25f};
+        for (int i = 0; i < samples; ++i) {
+            CHECK(fabs(out[0][i] - gain[i] * pcm[0][i]) < 1e-7);
+            CHECK(fabs(out[1][i]) < 1e-7);
+        }
+        api.frame_release(frame);
+    }
 }
 #endif
 
@@ -2444,6 +2568,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 34
     test_point_controls();
+#endif
+#if OOA_ABI_MINOR >= 35
+    test_point_geometry();
 #endif
     test_binaural();
     test_decorrelation_overflow();

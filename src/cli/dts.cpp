@@ -262,6 +262,12 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
         row["dts_source_index"] = options.source_index == OOA_DTS_UHD_INDEX_LAST ? "last-index" : "count";
     if (options.new_points)
         row["dts_new_points"] = options.new_points == OOA_DTS_UHD_NEW_POINT_DEFAULTS ? "object-defaults" : "point-start";
+    if (options.screen_mode == OOA_ADM_SCREEN_NONE) row["dts_screen"] = nullptr;
+    if (options.screen_mode == OOA_ADM_SCREEN_GIVEN) {
+        const auto &s = options.screen;
+        row["dts_screen"] = json::object{{"width_azimuth", s.width_azimuth}, {"aspect_ratio", s.aspect_ratio},
+                                         {"azimuth", s.azimuth}, {"elevation", s.elevation}};
+    }
     if (options.bed_order) row["dts_bed_order"] = "mask";
     if (options.scale) row["dts_scale"] = scale_name(options.scale);
     if (track) {
@@ -312,7 +318,7 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
             element["surround_side_pair"] = e.at("surround_side_pair");
         }
         for (const auto *key : {"gain_smoothing", "reset_gain_history", "hoa_normalization", "hoa_components",
-                                "layout_mixes", "point_controls"})
+                                "layout_mixes", "point_controls", "point_geometry"})
             if (auto *field = e.if_contains(key)) element[key] = std::move(*field);
         elements.push_back(std::move(element));
     }

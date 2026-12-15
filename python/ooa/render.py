@@ -17,15 +17,16 @@ from . import (END, F64, FRAME_LAYOUT_MIXES, FRAME_OUTPUT_GAINS, I32, I64, OK, O
                SCENE_ADAPT_BED, SCENE_CLONEABLE, STAGES, STATUS_NAMES, U32, U64,
                Array, CapabilityError, ClosedError, DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, signed,
                sized, speaker, unsigned)
-from .scene import (EDGES, ELEMENT_KINDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDATE_KINDS,
+from .scene import (EDGES, ELEMENT_KINDS, ELEMENT_POINT_FIELDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDATE_KINDS,
                     CartesianScreen, EndpointStruct, ExtentStruct, FractionStruct, HoaComponentStruct, IamfCurve,
                     IamfCurveStruct, IamfGainSubblockStruct, IamfGainTrackStruct, IamfPositionStruct, NativeFrame,
                     LayoutMix, LayoutMixStruct, MixTermStruct, ObjectParamsStruct, OptionalDouble, OutputGainStruct,
-                    PointControls, PointControlsStruct, PointSpreadStruct,
-                    PolarScreen, PolarZone, SceneFrame, ScreenStruct, Vec3, ZoneStruct, screen_struct)
+                    PointControls, PointControlsStruct, PointGeometry, PointGeometryStruct, PointRadiusStruct,
+                    PointSpreadStruct, PolarScreen, PolarZone, SceneFrame, ScreenStruct, Vec3, ZoneStruct, screen_struct)
 
 BUFFER_TOO_SMALL = -1
 FRAME_GAIN_SMOOTHING = 1
+FRAME_POINT_GEOMETRY = 4
 FRAME_RESET_GAIN_HISTORY = 16777216
 FRAME_POINT_CONTROLS = 2147483648
 # Named layouts by the names the CLI uses: (ooa_layout value, channels).
@@ -111,8 +112,7 @@ class ElementDesc(C.Structure):
                 ("signal_count", U32), ("speakers", Array), ("motions", Array), ("surround_side_pair", U32),
                 ("adm_direct_speaker", C.POINTER(DirectSpeakerDesc)), ("iamf_gains", Array),
                 ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32),
-                ("gain_smoothing", F64), ("reset_gain_history", U32), ("layout_mixes", Array),
-                ("point_controls", C.POINTER(PointControlsStruct))]
+                ("gain_smoothing", F64), ("reset_gain_history", U32), ("layout_mixes", Array)] + ELEMENT_POINT_FIELDS
 
 
 class FrameDesc(C.Structure):
@@ -283,6 +283,23 @@ def _point_controls(controls: PointControls, keep: list) -> PointControlsStruct:
                                Array(C.cast(spreads, P), len(spreads), C.sizeof(PointSpreadStruct)))
 
 
+def _point_geometry(geometry: PointGeometry, keep: list) -> PointGeometryStruct:
+    radii = (PointRadiusStruct * len(geometry.radii))()
+    for value, interval in zip(radii, geometry.radii):
+        value.struct_size = C.sizeof(PointRadiusStruct)
+        value.begin = unsigned("radius begin", interval.begin, 32)
+        value.end = unsigned("radius end", interval.end, 32)
+        value.radius, value.radius_aux = interval.radius, interval.radius_aux
+    keep.append(radii)
+    result = sized(PointGeometryStruct)
+    if geometry.screen is not None:
+        result.screen_linked = 1
+        result.width_azimuth = geometry.screen.width_azimuth
+        result.aspect_ratio = geometry.screen.aspect_ratio
+    result.radii = Array(C.cast(radii, P), len(radii), C.sizeof(PointRadiusStruct))
+    return result
+
+
 def create_native(library, frame: SceneFrame) -> NativeFrame:
     """Recreates a Python-owned SceneFrame in libooa (frame_create copies everything)."""
     if frame.binding_unresolved:
@@ -321,6 +338,13 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
         elif desc.gain_smoothing:
             required_flags |= FRAME_GAIN_SMOOTHING
         keep.append(ids)
+        if element.point_geometry is not None:
+            if library.abi < (1, 35):
+                raise CapabilityError("point_geometry")
+            required_flags |= FRAME_POINT_GEOMETRY
+            geometry = _point_geometry(element.point_geometry, keep)
+            keep.append(geometry)
+            desc.point_geometry = C.pointer(geometry)
         if element.point_controls is not None:
             if library.abi < (1, 34):
                 raise CapabilityError("point_controls")
@@ -494,12 +518,14 @@ class Renderer:
 
     The renderer's epoch must match the frames'; reset(epoch) starts a new one.
     speakers gives the output order. Use as a context manager or call close().
-    The scene profile's screen is the reproduction screen for ADM screenRef and
-    screenEdgeLock: "default" (the BS.2076 default screen), a PolarScreen or
-    CartesianScreen, or None, with which neither changes a position. With
-    decorrelate the scene profile renders ADM diffuse (BS.2127): its output is
-    delayed by delay_samples and drain() returns the tail_samples after the
-    last frame; without it a diffuse object raises ooa.Error.
+    The scene profile's reproduction screen applies to ADM screenRef,
+    screenEdgeLock and screen-linked physical points. Choose "default"
+    (the BS.2076 screen), a PolarScreen or a CartesianScreen. None disables
+    screen mapping and edge lock.
+
+    Set decorrelate=True for ADM diffuse objects (BS.2127). This adds
+    delay_samples of latency and drain() returns the remaining tail_samples.
+    A diffuse object with decorrelation disabled raises ooa.Error.
 
     For scene loudspeakers, adapt_bed=True (ABI 1.22) routes unmatched bed
     channels by direction and omits LFE when the target has no LFE. By

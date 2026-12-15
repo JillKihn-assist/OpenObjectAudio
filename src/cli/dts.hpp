@@ -29,6 +29,8 @@ struct DtsOptions {
     std::optional<unsigned> express_presentation;
     std::optional<uint32_t> uhd_presentation; // Ordinal among selectable presentations.
     bool adapt_bed{};
+    uint32_t screen_mode{OOA_ADM_SCREEN_DEFAULT};
+    ooa_adm_screen screen{};
     std::vector<uint8_t> object_ids;
     uint32_t source_index{}; // UHD type 7 index-width flag, zero for automatic detection.
     uint32_t new_points{}; // UHD type 7 late registration convention, zero for strict decoding.
@@ -37,6 +39,12 @@ struct DtsOptions {
     std::string ranges_file;
     uint64_t interval{24000};
     size_t max_checkpoints{128};
+
+    void configure_renderer(ooa_render_config &config) const {
+        if (adapt_bed) config.required_flags |= OOA_SCENE_ADAPT_BED;
+        config.adm_screen_mode = screen_mode;
+        if (screen_mode == OOA_ADM_SCREEN_GIVEN) config.adm_screen = &screen;
+    }
 };
 
 ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &options);

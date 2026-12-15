@@ -445,37 +445,37 @@ class WrapperTests(unittest.TestCase):
             self.assertFalse(self.library.can_decode_dts_uhd_rem_smoothing())
             self.assertFalse(self.library.can_render_layout_mix_smoothing())
 
+    def check_point_capability(self, minor, key, decode, render):
+        report = self.library.capability_report()
+        supported = self.library.abi >= (1, minor)
+        expected = supported and report["features"]["dts_uhd_objects"]
+        self.assertEqual(report[key], expected)
+        self.assertEqual(decode(), expected)
+        for feature in ("scene_render", "scene_binaural"):
+            self.assertEqual(render(feature), supported and report["features"][feature])
+        with self.assertRaises(ValueError):
+            render("dts_uhd_objects")
+        with patch.object(self.library, "abi", (1, minor - 1)):
+            self.assertFalse(decode())
+            self.assertFalse(render())
+
     def test_point_layout_mix_capabilities(self):
         if self.library.abi < (1, 33) and not hasattr(self.library, "can_render_point_layout_mixes"):
             self.skipTest("installed Python package predates point layout mixes")
-        report = self.library.capability_report()
-        supported = report["features"]["dts_uhd_objects"] and self.library.abi >= (1, 33)
-        self.assertEqual(report["dts_uhd_point_rem"], supported)
-        self.assertEqual(self.library.can_decode_dts_uhd_point_rem(), supported)
-        for feature in ("scene_render", "scene_binaural"):
-            self.assertEqual(self.library.can_render_point_layout_mixes(feature),
-                             report["features"][feature] and self.library.abi >= (1, 33))
-        with self.assertRaises(ValueError):
-            self.library.can_render_point_layout_mixes("dts_uhd_objects")
-        with patch.object(self.library, "abi", (1, 32)):
-            self.assertFalse(self.library.can_decode_dts_uhd_point_rem())
-            self.assertFalse(self.library.can_render_point_layout_mixes())
+        self.check_point_capability(33, "dts_uhd_point_rem", self.library.can_decode_dts_uhd_point_rem,
+                                    self.library.can_render_point_layout_mixes)
 
     def test_point_control_capabilities(self):
         if self.library.abi < (1, 34) and not hasattr(self.library, "can_render_point_controls"):
             self.skipTest("installed Python package predates point controls")
-        report = self.library.capability_report()
-        expected = self.library.abi >= (1, 34) and report["features"]["dts_uhd_objects"]
-        self.assertEqual(report["dts_uhd_point_controls"], expected)
-        self.assertEqual(self.library.can_decode_dts_uhd_point_controls(), expected)
-        for feature in ("scene_render", "scene_binaural"):
-            self.assertEqual(self.library.can_render_point_controls(feature),
-                             self.library.abi >= (1, 34) and report["features"][feature])
-        with self.assertRaises(ValueError):
-            self.library.can_render_point_controls("dts_uhd_objects")
-        with patch.object(self.library, "abi", (1, 33)):
-            self.assertFalse(self.library.can_decode_dts_uhd_point_controls())
-            self.assertFalse(self.library.can_render_point_controls())
+        self.check_point_capability(34, "dts_uhd_point_controls", self.library.can_decode_dts_uhd_point_controls,
+                                    self.library.can_render_point_controls)
+
+    def test_point_geometry_capabilities(self):
+        if self.library.abi < (1, 35) and not hasattr(self.library, "can_render_point_geometry"):
+            self.skipTest("installed Python package predates point geometry")
+        self.check_point_capability(35, "dts_uhd_point_geometry", self.library.can_decode_dts_uhd_point_geometry,
+                                    self.library.can_render_point_geometry)
 
     def test_uhd_hoa_capability(self):
         if self.library.abi < (1, 30) and not hasattr(self.library, "can_decode_dts_uhd_hoa"):
@@ -985,6 +985,7 @@ class DtsReaderTests(unittest.TestCase):
                 "hoa-2h0v": (0, 1, 3, 4, 8), "hoa-2h1p": (0, 1, 2, 3, 4, 8),
                 "hoa-2h1v": (0, 1, 2, 3, 4, 5, 7, 8)}
     spread_angles = ((0, 0), (18, 24), (18, 24), (90, 60), (360, 180), (0, 0))
+    radius_pairs = ((0, 0), (0.5, 0.5), (0.5, 0.5), (1, 1), (2, 2), (0.5, 2), (5, 1), (1, 1))
 
     @classmethod
     def setUpClass(cls):
@@ -1060,6 +1061,9 @@ class DtsReaderTests(unittest.TestCase):
                 if cls.library.abi >= (1, 34):
                     cls.enhanced = {name: (Path(directory) / f"enhanced-{name}.dtsuhd").read_bytes()
                                     for name in ("snap", "multi", "width", "arc", "rem")}
+                if cls.library.abi >= (1, 35):
+                    cls.geometry = {name: (Path(directory) / f"geometry-{name}.dtsuhd").read_bytes()
+                                    for name in ("screen", "radial")}
 
     def require(self, feature, *, minor=8):
         if not self.features[feature] or self.library.abi[1] < minor:
@@ -2000,38 +2004,100 @@ class DtsReaderTests(unittest.TestCase):
                     for ch, plane in enumerate(pcm):
                         self.assertAlmostEqual(plane[t], targets.get(ch, 0) * wave, delta=1e-7)
 
+    def check_polar_power(self, payload, ticks, screen="default"):
+        # Each tick supplies independent ADM polar reference directions.
+        # Average power per feed, then apply the fixture's signed Q15 ramp.
+        S = ooa.scene
+        steps, spans = [], []
+        for endpoints in ticks:
+            spans.append(range(len(steps), len(steps) + len(endpoints)))
+            for end in endpoints:
+                n = len(steps)
+                steps.append(S.Update(7, "adm_polar", "update" if n else "initial", n, n, end, end, n, n))
+        impulse = array.array("f", [1] * len(steps))
+        scene = S.SceneFrame(0, 48000, 0, len(steps), (0, len(steps)), (3,), (impulse,),
+                             (S.Element(7, "object", (3,), ()),), tuple(steps))
+        with self.library.renderer("5.1.2", sample_rate=48000, screen=screen) as renderer:
+            reference = renderer.process(scene).planes
+            renderer.reset(0)
+            with self.library.dts_reader(presentation="uhd_objects") as reader:
+                records = self.collect_dts(reader.decode([payload]))
+            pcm = concatenate(renderer.process(f) for _, _, f in records)
+        for tick, indices in enumerate(spans):
+            for ch, plane in enumerate(reference):
+                gain = math.sqrt(sum(plane[i] ** 2 for i in indices) / len(indices))
+                for t in range(512 * tick, 512 * (tick + 1)):
+                    wave = (-1 if t & 1 else 1) * (1000 + t) / 32768
+                    self.assertAlmostEqual(pcm[ch][t], wave * gain, delta=1e-7)
+
     def test_uhd_point_spread_against_polar_extents(self):
         self.require("dts_uhd_objects", minor=34)
         self.require("scene_render")
-        S = ooa.scene
         for name in ("arc", "width"):
-            # A centred source at zero elevation. Reference its spread
-            # through ordinary ADM polar objects, one per arc midpoint.
-            steps, spans = [], []
+            ticks = []
             for first, second in self.spread_angles:
                 count = max(1, math.ceil(first / 10)) if name == "arc" else 1
-                spans.append(range(len(steps), len(steps) + count))
-                for i in range(count):
-                    angle = first * ((i + 0.5) / count - 0.5)
-                    extent = (second if name == "arc" else first, second, 0)
-                    end = S.Endpoint((angle, 0, 1), 1, extent)
-                    n = len(steps)
-                    steps.append(S.Update(7, "adm_polar", "update" if n else "initial", n, n, end, end, n, n))
-            impulse = array.array("f", [1] * len(steps))
-            scene = S.SceneFrame(0, 48000, 0, len(steps), (0, len(steps)), (3,), (impulse,),
-                                 (S.Element(7, "object", (3,), ()),), tuple(steps))
-            with self.subTest(name=name), self.library.renderer("5.1.2", sample_rate=48000) as renderer:
-                reference = renderer.process(scene).planes
-                renderer.reset(0)
-                with self.library.dts_reader(presentation="uhd_objects") as reader:
-                    records = self.collect_dts(reader.decode([self.enhanced[name]]))
-                pcm = concatenate(renderer.process(f) for _, _, f in records)
-                for tick, indices in enumerate(spans):
-                    for ch, plane in enumerate(reference):
-                        gain = math.sqrt(sum(plane[i] ** 2 for i in indices) / len(indices))
-                        for t in range(512 * tick, 512 * (tick + 1)):
-                            wave = (-1 if t & 1 else 1) * (1000 + t) / 32768
-                            self.assertAlmostEqual(pcm[ch][t], wave * gain, delta=1e-7)
+                extent = (second if name == "arc" else first, second, 0)
+                midpoints = (first * ((i + 0.5) / count - 0.5) for i in range(count))
+                ticks.append([ooa.scene.Endpoint((angle, 0, 1), 1, extent) for angle in midpoints])
+            with self.subTest(name=name):
+                self.check_polar_power(self.enhanced[name], ticks)
+
+    def test_uhd_point_geometry_copy_and_rebuild(self):
+        self.require("dts_uhd_objects", minor=35)
+        S = ooa.scene
+        for name, payload in self.geometry.items():
+            with self.subTest(name=name), self.library.dts_reader(presentation="uhd_objects") as reader:
+                frames = tuple(reader.decode(payload[i:i + 19] for i in range(0, len(payload), 19)))
+                self.assertEqual(len(frames), 4)
+                copies = [f.copy() for f in frames]
+                if self.features["scene_render"]:
+                    with self.library.renderer("5.1", sample_rate=48000) as renderer:
+                        native = concatenate(renderer.process(f) for f in frames)
+                for f in frames:
+                    f.release()
+                reader.close()
+                for au, scene in enumerate(copies):
+                    element, = scene.elements
+                    if name == "screen":
+                        expected = S.PointGeometry(screen=S.PointScreen(80, 1.78))
+                    else:
+                        pairs = self.radius_pairs[au * 2:au * 2 + 2]
+                        radii = tuple(S.PointRadius(i * 512, (i + 1) * 512, r, aux)
+                                      for i, (r, aux) in enumerate(pairs) if (r, aux) != (1, 1))
+                        expected = S.PointGeometry(radii=radii)
+                        if au == 3:
+                            self.assertEqual(element.point_controls.spreads, (S.PointSpread(0, 512, 60, 30),))
+                    self.assertEqual(element.point_geometry, expected)
+                    with ooa.render.create_native(self.library, scene) as rebuilt:
+                        self.assertEqual(rebuilt.copy(), scene)
+                if self.features["scene_render"]:
+                    with self.library.renderer("5.1", sample_rate=48000) as renderer:
+                        self.assertEqual(concatenate(renderer.process(s) for s in copies), native)
+
+    def test_uhd_point_geometry_against_polar_gains(self):
+        self.require("dts_uhd_objects", minor=35)
+        self.require("scene_render")
+        S = ooa.scene
+        radial = []
+        for tick, pair in enumerate(self.radius_pairs):
+            extent = (60, 30, 0) if tick == 6 else (0, 0, 0)
+            radial.append([S.Endpoint((30, 0, min(d, 1)), 1 / max(d, 1), extent) for d in pair])
+        self.check_polar_power(self.geometry["radial"], radial)
+
+        # The reference screen subtends 80 degrees. Angles outside its
+        # rectangle retain the authored direction, even with a wider screen.
+        authored = ((30, 0), (-30, 0), (-30, 0), (-60, 0), (0, 30), (0, 12), (120, 0), (0, 0))
+        screen = S.PolarScreen(width_azimuth=120, aspect_ratio=2)
+        y_scale = math.atan(math.tan(math.radians(60)) / 2) / math.atan(math.tan(math.radians(40)) / 1.78)
+        for target in (None, screen):
+            ticks = []
+            for i, (az, el) in enumerate(authored):
+                if target is not None and i in (0, 1, 2, 5):
+                    az, el = az * 1.5, el * y_scale
+                ticks.append([S.Endpoint((az, el, 1), 1)])
+            with self.subTest(screen=target):
+                self.check_polar_power(self.geometry["screen"], ticks, target)
 
     @classmethod
     def hoa_reference(cls, name, start):
@@ -3397,6 +3463,64 @@ class SceneTests(unittest.TestCase):
         left, right = concatenate(blocks)
         self.assertEqual(list(left), [0.5, 0.75, 0, 0, 0.5, 0.75])
         self.assertEqual(list(right), [-0.5 * (1 - 0.5 ** n) for n in range(1, 7)])
+
+    def test_point_geometry_roundtrip_and_legacy(self):
+        S = ooa.scene
+        if self.library.abi < (1, 35) and not hasattr(S, "PointGeometry"):
+            self.skipTest("installed Python package predates point geometry")
+        source = S.Endpoint((0, 1, 0), 1)
+        update = S.Update(7, "physical_linear", "initial", 0, 0, source, source)
+        radius = S.PointRadius(0, 2, 0, 5)
+        geometry = S.PointGeometry(S.PointScreen(180, 1.78), (radius, S.PointRadius(3, 4, 2, 0.5)))
+
+        def frame(value):
+            point = S.Element(7, "object", (3,), (), point_geometry=value)
+            return S.SceneFrame(0, 48000, 0, 4, (0, 4), (3,), (array.array("f", [1] * 4),), (point,), (update,))
+
+        with ooa.render.create_native(self.library, frame(None)) as native:
+            self.assertIsNone(native.copy().elements[0].point_geometry)
+        with patch.object(self.library, "abi", (1, 34)), self.assertRaises(ooa.CapabilityError) as old:
+            ooa.render.create_native(self.library, frame(geometry))
+        self.assertEqual(old.exception.feature, "point_geometry")
+        if self.library.abi < (1, 35):
+            return
+        for value in (S.PointGeometry(), geometry):
+            with ooa.render.create_native(self.library, frame(value)) as native:
+                copied = native.copy()
+            self.assertEqual(copied.elements[0].point_geometry, value)
+        for bad in (replace(radius, begin=2**32), replace(radius, end=2**32 + 2)):
+            with self.assertRaises(ValueError):
+                ooa.render.create_native(self.library, frame(S.PointGeometry(radii=(bad,))))
+        for bad in (S.PointGeometry(S.PointScreen(0, 1)), S.PointGeometry(S.PointScreen(181, 1)),
+                    S.PointGeometry(S.PointScreen(80, 0)), S.PointGeometry(radii=(radius, radius)),
+                    S.PointGeometry(radii=(replace(radius, end=5),)),
+                    S.PointGeometry(radii=(replace(radius, radius=-1),)),
+                    S.PointGeometry(radii=(replace(radius, radius_aux=math.inf),))):
+            with self.subTest(bad=bad), self.assertRaises(ooa.Error) as invalid:
+                ooa.render.create_native(self.library, frame(bad))
+            self.assertEqual(invalid.exception.status_name, "invalid_argument")
+
+    def test_point_geometry_precedes_snap_and_yields_to_a_layout_mix(self):
+        self.require("scene_render")
+        if self.library.abi < (1, 35):
+            self.skipTest("requires point geometry")
+        S = ooa.scene
+        angle = math.radians(16)
+        source = S.Endpoint((-math.sin(angle), math.cos(angle), 0), 1)
+        update = S.Update(7, "physical_linear", "initial", 0, 0, source, source)
+        geometry = S.PointGeometry(S.PointScreen(80, 1.78), (S.PointRadius(0, 2, 2, 2), S.PointRadius(3, 4, 4, 4)))
+        with self.library.renderer("5.1", sample_rate=48000, screen=S.PolarScreen(width_azimuth=120)) as renderer:
+            # Screen mapping moves 16° to 24°, within 7° of FL. Only
+            # sample 1 follows the signed right-hand send at full level.
+            mix = S.LayoutMix(1, 2, renderer.speakers[:2], (S.MixTerm(3, 1, -1),), extend=True)
+            point = S.Element(7, "object", (3,), (), layout_mixes=(mix,), point_controls=S.PointControls(snap_angle=14),
+                              point_geometry=geometry)
+            scene = S.SceneFrame(0, 48000, 0, 4, (0, 4), (3,), (array.array("f", [1] * 4),), (point,), (update,))
+            block = renderer.process(scene)
+        expected = ([0.5, 0, 1, 0.25], [0, -1, 0, 0], *([0] * 4 for _ in range(4)))
+        for actual, target in zip(block.planes, expected):
+            for value, level in zip(actual, target):
+                self.assertAlmostEqual(value, level, delta=1e-7)
 
     def test_reset_gain_history_only_restarts_the_marked_object(self):
         scene = ooa.scene

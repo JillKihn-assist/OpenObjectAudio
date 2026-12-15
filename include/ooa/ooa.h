@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 34u
+#define OOA_ABI_MINOR 35u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -406,6 +406,22 @@ typedef struct {
     ooa_array excluded; /* Named full-band ooa_speaker entries. Positions are optional. */
     ooa_array spreads;  /* ooa_point_spread */
 } ooa_point_controls;
+/* ABI 1.35. Nonnegative, finite radii normalized to the unit sphere.
+   Use ascending, non-overlapping [begin,end) sample intervals relative
+   to the frame start. Gaps have radius and radius_aux equal to 1. */
+typedef struct {
+    uint32_t struct_size, begin, end;
+    double radius, radius_aux;
+} ooa_point_radius;
+/* OOA_OBJECT with only OOA_PHYSICAL_LINEAR motions and no IAMF gains.
+   With screen_linked = 1, width_azimuth is the screen's horizontal angle
+   in degrees (0,180] and aspect_ratio is positive width/height.
+   With screen_linked = 0, both screen values must be zero. */
+typedef struct {
+    uint32_t struct_size, screen_linked;
+    double width_azimuth, aspect_ratio;
+    ooa_array radii; /* ooa_point_radius */
+} ooa_point_geometry;
 /* speakers uses ooa_speaker; slot fields describe native bed instance/role,
    ISF format/ring/one-based number, or dynamic zero-based ordinal. */
 typedef struct {
@@ -459,6 +475,12 @@ typedef struct {
     /* ABI 1.34. Optional, valid while the frame lives. A shorter view
        returns OOA_ABI_MISMATCH when controls are present. */
     const ooa_point_controls* point_controls;
+#if UINTPTR_MAX == UINT32_MAX
+    uint32_t reserved_after_controls; /* Covers possible ABI 1.34 tail padding. */
+#endif
+    /* ABI 1.35. Optional, valid while the frame lives. A shorter view
+       returns OOA_ABI_MISMATCH when geometry is present. */
+    const ooa_point_geometry* point_geometry;
 } ooa_element_view;
 /* PHYSICAL_LINEAR uses Cartesian x right, y front, z up; ADM_POLAR uses
    azimuth in degrees (left positive), elevation in degrees, and distance;
@@ -745,6 +767,12 @@ typedef struct {
     /* ABI 1.34. Borrowed during frame_create. A non-null pointer
        requires OOA_FRAME_POINT_CONTROLS in ooa_frame_desc.required_flags. */
     const ooa_point_controls* point_controls;
+#if UINTPTR_MAX == UINT32_MAX
+    uint32_t reserved_after_controls; /* Covers possible ABI 1.34 tail padding. */
+#endif
+    /* ABI 1.35. Borrowed during frame_create. A non-null pointer
+       requires OOA_FRAME_POINT_GEOMETRY in ooa_frame_desc.required_flags. */
+    const ooa_point_geometry* point_geometry;
 } ooa_element_desc;
 /* Capability queries for OOA_CAP_DTS_UHD_OBJECTS, OOA_CAP_SCENE_RENDER
    and OOA_CAP_SCENE_BINAURAL accept OOA_FRAME_GAIN_SMOOTHING,
@@ -857,6 +885,10 @@ enum {
 /* ABI 1.34. For frame_create only. Check abi_minor >= 34 alongside the
    required decoder or renderer capability. */
 #define OOA_FRAME_POINT_CONTROLS UINT32_C(0x80000000)
+/* ABI 1.35. Scoped to ooa_frame_desc.required_flags. For capabilities
+   check abi_minor >= 35 alongside the required decoder or renderer feature.
+   In DTS queries this bit continues to mean OOA_DTS_SELECT_OBJECTS. */
+#define OOA_FRAME_POINT_GEOMETRY 4u
 typedef struct {
     uint32_t struct_size, required_flags;
     uint64_t epoch;
@@ -886,11 +918,11 @@ typedef struct {
        the full native_profile field to select an algorithm. An unavailable
        selection or a selection on OOA_SCENE_PROFILE returns OOA_UNSUPPORTED. */
     uint32_t native_profile_known, native_profile;
-    /* ABI 1.5, OOA_SCENE_PROFILE: the reproduction screen for ADM screenRef
-       and screenEdgeLock. OOA_ADM_SCREEN_DEFAULT is the BS.2076 default
-       screen, OOA_ADM_SCREEN_GIVEN the one in adm_screen, and with
-       OOA_ADM_SCREEN_NONE neither changes a position. An invalid screen
-       returns OOA_INVALID_ARGUMENT. */
+    /* ABI 1.5, OOA_SCENE_PROFILE: the playback screen for ADM screenRef
+       and screenEdgeLock, and from 1.35 for linked physical points.
+       OOA_ADM_SCREEN_DEFAULT uses the BS.2076 screen, OOA_ADM_SCREEN_GIVEN
+       uses adm_screen, OOA_ADM_SCREEN_NONE disables screen mapping.
+       An invalid screen returns OOA_INVALID_ARGUMENT. */
     uint32_t adm_screen_mode, adm_screen_reserved;
     const ooa_adm_screen* adm_screen;
     /* ABI 1.5, OOA_SCENE_PROFILE: 1 decorrelates the diffuse part of ADM

@@ -33,8 +33,10 @@ struct DtsUhdSceneResult {
 // order. The caller sets the PCM timeline in samples within epoch. Start
 // with a sync frame after reset, failure or discontinuity. Objects and
 // type 7 points sharing an XLL waveform have the same SignalId and
-// distinct ElementIds. Active sources use unit radius and
-// an explicit smoothing code. A 512-tick step spans 512 or 1024 PCM samples
+// distinct ElementIds. The physical ramp carries the unit direction.
+// Point geometry preserves non-unit distances and linked source screens.
+// Active sources require an explicit smoothing code.
+// A 512-tick step spans 512 or 1024 PCM samples
 // at the original or doubled FTOC clock rate, respectively.
 //
 // ElementId = 1 + 256 * object ID + source index.

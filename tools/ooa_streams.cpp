@@ -453,6 +453,23 @@ void print_uhd_point_controls(const PointControls& controls) {
     std::cout << "]}";
 }
 
+void print_uhd_point_geometry(const PointGeometry& geometry) {
+    std::cout << R"(,"point_geometry":{"screen":)";
+    if (geometry.screen)
+        std::cout << R"({"width_azimuth":)" << geometry.screen->width_azimuth
+                  << R"(,"aspect_ratio":)" << geometry.screen->aspect_ratio << '}';
+    else
+        std::cout << "null";
+    std::cout << R"(,"radii":[)";
+    for (std::size_t i = 0; i < geometry.radii.size(); ++i) {
+        const auto& r = geometry.radii[i];
+        if (i) std::cout << ',';
+        std::cout << R"({"begin":)" << r.begin << R"(,"end":)" << r.end
+                  << R"(,"radius":)" << r.radius << R"(,"radius_aux":)" << r.radius_aux << '}';
+    }
+    std::cout << "]}";
+}
+
 void print_uhd_mixes(const SceneFrame& scene, const SceneElement& element) {
     if (scene.gain_history_resets().contains(element.id))
         std::cout << R"(,"reset_gain_history":true)";
@@ -614,6 +631,7 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<uns
             if (multiple) std::cout << R"(,"presentation_index":)" << source.presentation_index;
             print_uhd_mixes(*scene.frame, element);
             if (element.point_controls) print_uhd_point_controls(*element.point_controls);
+            if (element.point_geometry) print_uhd_point_geometry(*element.point_geometry);
             std::cout << R"(,"points":[)";
             std::size_t tick{};
             const auto point = [&](const ObjectMotion& motion) {

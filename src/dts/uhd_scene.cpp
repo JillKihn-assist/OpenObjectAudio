@@ -18,6 +18,15 @@
 namespace ooa {
 
 namespace {
+// TS 103 491 §7.8.3. Each participating presentation has its own
+// reference. A dependent presentation can use the implicit studio.
+PointScreen reference_screen(const DtsUhdObjectFrame& frame, unsigned presentation) {
+    const auto it = std::ranges::find(frame.studios, presentation, &DtsUhdStudio::presentation_index);
+    const auto studio = it == frame.studios.end() ? DtsUhdStudio{} : *it;
+    constexpr double aspects[]{1.85, 2.39, 1.78, 1.90}; // Table 7-17, reserved codes rejected by the parser.
+    return {double(studio.horizontal_angle_deg), aspects[studio.aspect_ratio]};
+}
+
 // Independent fit to the four-decimal grid in TS 103 491 §5.2.2.7.
 // Rounding after the fit reproduces all 32 transmitted coefficients.
 double smoothing_factor(unsigned index) {
@@ -385,9 +394,11 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         if (!source.smoothing_code) return {"unsupported_dts_uhd_object_smoothing"};
 
         std::optional<PointControls> controls;
+        PointGeometry geometry;
         if (source.controls) {
             const auto& config = *source.controls;
-            if (config.screen_linked) return {"unsupported_dts_uhd_screen_link"};
+            if (config.screen_linked)
+                geometry.screen = reference_screen(objects, source.presentation_index);
             auto& spatial = controls.emplace();
             spatial.snap_angle = config.snap_angle;
             spatial.arc_cap = config.arc_cap;
@@ -399,18 +410,19 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
             // TS 103 584 §§5.2.1, 5.2.4: azimuth increases to the right.
             // The target changes at the tick. Smoothing applies after
             // panning, independently on each speaker of the chosen layout.
-            if (point.radius != 1.0) return {"unsupported_dts_uhd_object_radius"};
-            if (controls && point.radius_aux != point.radius) return {"unsupported_dts_uhd_radial_spread"};
-            if (controls && (point.spread_one || point.spread_two)) {
-                const auto begin = point.tick_offset * samples_per_tick;
+            const auto begin = point.tick_offset * samples_per_tick;
+            if (point.radius != 1.0 || point.radius_aux != 1.0)
+                geometry.radii.push_back({begin, begin + period, point.radius, point.radius_aux});
+            if (controls && (point.spread_one || point.spread_two))
                 controls->spreads.push_back({begin, begin + period, double(point.spread_one), double(point.spread_two)});
-            }
-            const auto position = to_cartesian({-point.azimuth_degrees, point.elevation_degrees, point.radius});
+            // Preserve the authored direction at the listener and across a
+            // spread that reaches beyond the unit sphere.
+            const auto position = to_cartesian({-point.azimuth_degrees, point.elevation_degrees, 1.0});
             // All positions of a mono object share the same EMA coefficient.
             // A missing point contributes zero target gain while its previous
             // contribution decays. Dropping the element would cut off the decay.
             const ObjectState state{*position, point.active ? point.gain : 0.0};
-            const auto at = start_sample + point.tick_offset * samples_per_tick;
+            const auto at = start_sample + begin;
             const PhysicalRamp step{at, at, state, state};
             if (point.tick_offset == 0) object.initial = step;
             else object.updates.emplace_back(step);
@@ -420,6 +432,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
                      *source.smoothing_code, source.registration_offset != 0);
         auto& point = data.elements.emplace_back(SceneElement{element, std::move(object)});
         point.point_controls = std::move(controls);
+        if (geometry.screen || !geometry.radii.empty()) point.point_geometry = std::move(geometry);
         if (source.rem) bind_point_mixes(point, source, waveform->signal, period);
     }
     std::vector<SignalPlane> derived;

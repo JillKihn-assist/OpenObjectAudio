@@ -14,14 +14,17 @@ extern "C" {
 #include <libavutil/intreadwrite.h>
 }
 #include <algorithm>
-#include <charconv>
 #include <array>
+#include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <deque>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <optional>
+#include <sstream>
 #include <vector>
 
 namespace cli {
@@ -100,6 +103,9 @@ void usage() {
                  "Matching rendering exceptions replace the full-band mix before bed adaptation. LFE routes separately.\n"
                  "--dts-scale strict|table-25|text-19 implies --dts-uhd. The default, strict, rejects explicit\n"
                  "presentation scale tables. Choose table-25 for (code - 25) dB or text-19 for (code - 19) dB.\n"
+                 "DTS-UHD render: --dts-screen none|WIDTH,ASPECT[,AZ,EL] sets the playback screen for linked points.\n"
+                 "WIDTH is the horizontal angle in degrees, ASPECT is width/height. The centre defaults to 0,0\n"
+                 "(degrees, left/up positive). The default screen spans 58 degrees at aspect 1.78.\n"
                  "DTS scene render: --ranges FILE [--interval FRAMES] [--max-checkpoints N] exports ordered slices.\n"
                  "Each range line gives a zero-based start frame and positive count after movie edits.\n"
                  "DTS-HD flags accept raw, MKV, MP4 and MOV. Use --stream N for a container track.\n"
@@ -131,6 +137,38 @@ void usage() {
                  "--binaural-filters NAME selects the filter set of a binaural render; capabilities lists them\n"
                  "(default: oar-ambient for JOC, TrueHD, DTS scenes and ADM, each element's own for IAMF).\n";
 }
+void parse_dts_screen(const std::string &text, DtsOptions &options) {
+    if (text == "none") {
+        options.screen_mode = OOA_ADM_SCREEN_NONE;
+        return;
+    }
+    std::istringstream fields(text);
+    fields.imbue(std::locale::classic());
+    auto &screen = options.screen;
+    screen = sized<ooa_adm_screen>();
+    screen.kind = OOA_ADM_POLAR_SCREEN;
+    screen.distance = 1;
+    const auto next = [&] {
+        char comma;
+        double value;
+        if (!(fields >> comma) || comma != ',' || !(fields >> value))
+            throw po::error("--dts-screen expects none or WIDTH,ASPECT[,AZ,EL]");
+        return value;
+    };
+    if (!(fields >> screen.width_azimuth) || !(screen.width_azimuth > 0 && screen.width_azimuth <= 180))
+        throw po::error("--dts-screen width must be in (0,180] degrees");
+    screen.aspect_ratio = next();
+    if (!(screen.aspect_ratio > 0 && std::isfinite(screen.aspect_ratio)))
+        throw po::error("--dts-screen aspect ratio must be positive");
+    if (!fields.eof()) {
+        screen.azimuth = next();
+        screen.elevation = next();
+        if (!fields.eof() || !(std::abs(screen.azimuth) <= 180 && std::abs(screen.elevation) <= 90))
+            throw po::error("--dts-screen centre expects azimuth in [-180,180] and elevation in [-90,90]");
+    }
+    options.screen_mode = OOA_ADM_SCREEN_GIVEN;
+}
+
 Options parse(int argc, char **argv) {
     Options o;
     o.command = argv[1];
@@ -176,6 +214,7 @@ Options parse(int argc, char **argv) {
             "binaural-filters", po::value(&o.binaural_filters), "named filter set of a binaural render");
     if (render)
         flags.add_options()("adapt-bed", po::bool_switch(&o.dts.adapt_bed), "adapt DTS bed to target speakers")(
+            "dts-screen", po::value<std::string>(), "DTS-UHD playback screen")(
             "ranges", po::value<std::string>(), "DTS scene PCM ranges after edits")(
             "interval", po::value<int64_t>(), "checkpoint interval in decoded PCM frames")(
             "max-checkpoints", po::value<int64_t>(), "maximum retained checkpoints including the origin");
@@ -191,7 +230,9 @@ Options parse(int argc, char **argv) {
     po::notify(vars);
     o.dts_scene = vars.count("dts-uhd") || vars.count("dts-object") || vars.count("dts-uhd-presentation") ||
                   vars.count("dts-source-index") || vars.count("dts-new-points") || vars.count("dts-bed-order") ||
-                  vars.count("dts-scale");
+                  vars.count("dts-scale") || vars.count("dts-screen");
+    if (vars.count("dts-screen"))
+        parse_dts_screen(vars["dts-screen"].as<std::string>(), o.dts);
     for (const auto &profile : dts_hd_profiles) {
         if (!vars.count(profile.option)) continue;
         if (o.dts.hd) throw po::error("select one DTS-HD presentation");
@@ -661,6 +702,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_uhd_point_rem", api.abi_minor >= 33 &&
                                            supports(api, OOA_CAP_DTS_UHD_OBJECTS, OOA_DTS_UHD_REM | OOA_POINT_LAYOUT_MIXES)},
                      {"dts_uhd_point_controls", api.abi_minor >= 34 && supports(api, OOA_CAP_DTS_UHD_OBJECTS)},
+                     {"dts_uhd_point_geometry", api.abi_minor >= 35 && supports(api, OOA_CAP_DTS_UHD_OBJECTS)},
                      {"dts_uhd_source_index", dts_source_index_supported(api, OOA_DTS_UHD_INDEX_LAST) &&
                                               dts_source_index_supported(api, OOA_DTS_UHD_INDEX_COUNT)},
                      {"dts_uhd_new_points", dts_new_points_supported(api, OOA_DTS_UHD_NEW_POINT_DEFAULTS) &&
@@ -996,7 +1038,7 @@ class Consumer {
     }
     void configure_renderer(uint32_t profile, uint32_t sample_rate) {
         auto rc = sized<ooa_render_config>();
-        if (options_.dts.adapt_bed) rc.required_flags = OOA_SCENE_ADAPT_BED;
+        options_.dts.configure_renderer(rc);
         rc.epoch = epoch_;
         rc.profile = profile;
         rc.native_profile_known = options_.native_profile.has_value();
@@ -1251,6 +1293,8 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
             throw std::runtime_error("explicit --dts-new-points requires libooa ABI 1.29 with DTS-UHD point registration");
         if (options.dts.bed_order && !dts_bed_order_supported(api))
             throw std::runtime_error("--dts-bed-order mask requires libooa ABI 1.31 with DTS-UHD bed ordering");
+        if (options.dts.screen_mode != OOA_ADM_SCREEN_DEFAULT && api.abi_minor < 35)
+            throw std::runtime_error("--dts-screen requires libooa ABI 1.35 with DTS-UHD point geometry");
         if (options.dts.scale && !dts_scale_supported(api, options.dts.scale))
             throw std::runtime_error("explicit --dts-scale mapping requires libooa ABI 1.27 with DTS-UHD presentation scales");
     }

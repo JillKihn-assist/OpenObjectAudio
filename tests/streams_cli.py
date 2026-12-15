@@ -499,6 +499,23 @@ class StreamFiles(unittest.TestCase):
             spreads=[dict(begin=0, end=512, first=18, second=24),
                      dict(begin=512, end=1024, first=90, second=60)]))
 
+    def test_uhd_screen_and_radial_geometry(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        raw = (self.src.parent / 'geometry-screen.dtsuhd').read_bytes()
+        for frame in self.invoke('dts-uhd-objects', raw):
+            point, = frame['objects']
+            self.assertEqual(point['point_geometry'], dict(screen=dict(width_azimuth=80, aspect_ratio=1.78), radii=[]))
+        raw = (self.src.parent / 'geometry-radial.dtsuhd').read_bytes()
+        frames = self.invoke('dts-uhd-objects', raw)
+        point, = frames[2]['objects']
+        self.assertEqual(point['point_geometry'], dict(
+            screen=None, radii=[dict(begin=0, end=512, radius=2, radius_aux=2),
+                                dict(begin=512, end=1024, radius=.5, radius_aux=2)]))
+        # The direction remains available at the listener's position.
+        origin, = frames[0]['objects']
+        self.assertEqual(origin['point_geometry']['radii'][0]['radius'], 0)
+        self.assertAlmostEqual(origin['points'][0]['xyz'][0], -.5)
+
     def test_uhd_hoa(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)
         def read(name):

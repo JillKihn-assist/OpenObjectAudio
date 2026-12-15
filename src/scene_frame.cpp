@@ -236,15 +236,30 @@ bool full_band_layout(const SpeakerLayout& layout) {
 bool valid_controls(const SceneElement& element, std::uint32_t count) {
     const auto* point = std::get_if<MonoObject>(&element.content);
     if (!point || !point->iamf_gains.empty()) return false;
-    const auto& controls = *element.point_controls;
-    const auto angle = [](double value) { return value >= 0 && value <= 360; };
-    if (!angle(controls.snap_angle) ||
-        (!controls.excluded.empty() && !full_band_layout(controls.excluded))) return false;
-    std::uint32_t end = 0;
-    for (const auto& spread : controls.spreads) {
-        if (spread.begin < end || spread.end <= spread.begin || spread.end > count ||
-            !angle(spread.first) || !angle(spread.second)) return false;
-        end = spread.end;
+    const auto intervals = [count](const auto& spans, auto values_valid) {
+        std::uint32_t end = 0;
+        for (const auto& span : spans) {
+            if (span.begin < end || span.end <= span.begin || span.end > count || !values_valid(span))
+                return false;
+            end = span.end;
+        }
+        return true;
+    };
+    if (const auto& controls = element.point_controls) {
+        const auto angle = [](double value) { return value >= 0 && value <= 360; };
+        if (!angle(controls->snap_angle) ||
+            (!controls->excluded.empty() && !full_band_layout(controls->excluded))) return false;
+        if (!intervals(controls->spreads, [&](const PointSpread& s) { return angle(s.first) && angle(s.second); }))
+            return false;
+    }
+    if (const auto& geometry = element.point_geometry) {
+        if (const auto& screen = geometry->screen) {
+            if (!(screen->width_azimuth > 0 && screen->width_azimuth <= 180 &&
+                  screen->aspect_ratio > 0 && std::isfinite(screen->aspect_ratio))) return false;
+        }
+        if (!intervals(geometry->radii, [](const PointRadius& r) {
+                return finite_nonnegative(r.radius) && finite_nonnegative(r.radius_aux);
+            })) return false;
     }
     return true;
 }
@@ -301,7 +316,8 @@ FrameError validate_frame(const SceneFrameData& data, const ObjectSmoothing& smo
     for (const auto& element : data.elements) {
         if (element.id == ElementId{}) return FrameError::invalid_element_id;
         if (!elements.insert(element.id).second) return FrameError::duplicate_element_id;
-        if (element.point_controls && !valid_controls(element, info.sample_count))
+        const bool controlled = element.point_controls || element.point_geometry;
+        if (controlled && !valid_controls(element, info.sample_count))
             return FrameError::invalid_point_controls;
         const auto coefficient = smoothing.find(element.id);
         if (coefficient != smoothing.end()) {
@@ -317,10 +333,10 @@ FrameError validate_frame(const SceneFrameData& data, const ObjectSmoothing& smo
             if (!signals.contains(object->signal)) return FrameError::unknown_signal;
             const auto error = validate_object(*object, info.start_sample, info.start_sample + info.sample_count);
             if (error != FrameError::none) return error;
-            if (coefficient != smoothing.end() || !element.layout_mixes.empty() || element.point_controls) {
+            if (coefficient != smoothing.end() || !element.layout_mixes.empty() || controlled) {
                 const auto physical = [](const ObjectMotion& m) { return std::holds_alternative<PhysicalRamp>(m); };
                 if (!physical(object->initial) || !std::all_of(object->updates.begin(), object->updates.end(), physical)) {
-                    if (element.point_controls) return FrameError::invalid_point_controls;
+                    if (controlled) return FrameError::invalid_point_controls;
                     return element.layout_mixes.empty() ? FrameError::invalid_motion : FrameError::invalid_layout_mix;
                 }
             }

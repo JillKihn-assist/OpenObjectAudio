@@ -24,9 +24,11 @@ struct HostElement {
     std::vector<MixData> mix_data;
     std::vector<ooa_layout_mix> layout_mixes;
     struct PointData {
-        ooa_point_controls view;
+        ooa_point_controls controls;
         std::vector<ooa_speaker> excluded;
         std::vector<ooa_point_spread> spreads;
+        ooa_point_geometry geometry;
+        std::vector<ooa_point_radius> radii;
     };
     std::unique_ptr<PointData> point;
 };

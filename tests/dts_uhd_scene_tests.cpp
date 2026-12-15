@@ -5,6 +5,7 @@
 #endif
 
 #include "fixtures/dts_uhd_multipoint.hpp"
+#include "fixtures/dts_uhd_enhanced.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -521,7 +522,9 @@ void reference_studios() {
             b.put(4, (angle - 30) / 10);
             b.put(3, ratio);
         }
-        source(b, wave, {wave ? 140u : 100u});
+        dts_uhd_fixture::enhanced_data::object(b, dts_uhd_fixture::Enhanced::width, 0, 0, true, wave, true);
+        dts_uhd_fixture::enhanced_data::direction(b, wave ? 140 : 100, true);
+        b.put(2, 3); b.put(5, 0); b.put(1, 0);
         return b.data;
     };
     std::vector<uhd_fixture::Presentation> aps(2);
@@ -544,7 +547,23 @@ void reference_studios() {
     CHECK(held && held.metadata.studios == rooms);
     const auto implicit = stream.decode(packet(true, {part(0, 0, 0, 0, 0), part(1, 1, 0, 0, 0)}), 1024);
     CHECK(implicit && implicit.metadata.studios.empty());
-    CHECK(held.metadata.studios == rooms);
+    const auto check = [](const DtsUhdSceneResult& scene, unsigned id, double width, double ratio) {
+        const auto& elements = scene.frame->data().elements;
+        const auto it = std::ranges::find(elements, ElementId{1 + 256 * id}, &SceneElement::id);
+        CHECK(it != elements.end() && it->point_geometry && it->point_geometry->screen);
+        const auto& screen = *it->point_geometry->screen;
+        CHECK(screen.width_azimuth == width && screen.aspect_ratio == ratio);
+    };
+    for (const auto* result : {&initial, &held}) {
+        check(*result, 7, 180, 1.9);
+        check(*result, 11, 30, 1.85);
+    }
+    check(implicit, 7, 50, 2.39);
+    check(implicit, 11, 50, 2.39);
+    const auto mixed = stream.decode(packet(true, {part(0, 0, 0, 0, 0), main}), 1536);
+    CHECK(mixed);
+    check(mixed, 7, 50, 2.39);
+    check(mixed, 11, 30, 1.85);
     for (unsigned ratio = 4; ratio <= 7; ++ratio)
         CHECK(stream.decode(packet(true, {main, part(0, 0, 8, 50, ratio)}), 0).error ==
               "unsupported_dts_uhd_studio_aspect_ratio");
@@ -558,9 +577,30 @@ void reference_studios() {
           "unsupported_dts_uhd_conflicting_studios");
 }
 
+// Basic renderer metadata has no auxiliary endpoint. At 96 kHz each
+// 512-tick period covers 1,024 samples in the decoded frame.
+void basic_radius() {
+    for (auto [code, radius] : {std::pair{0u, 0.0}, {16u, 0.5}, {32u, 1.0}, {63u, 16.015625}}) {
+        auto [common, set] = dts_uhd_fixture::xll(2048, 0, 13);
+        const auto bytes = uhd_fixture::frame(true, {pair_metadata(code)},
+            {{2, 0x40, std::move(common)}, {3, 0x41, std::move(set)}}, true, 1024, 2, 1);
+        const auto result = Stream{}.decode(bytes, -1024);
+        CHECK(result && result.frame->data().elements.size() == 2);
+        const auto& first = result.frame->data().elements.front();
+        CHECK(!first.point_controls && !result.frame->data().elements.back().point_geometry);
+        CHECK(first.point_geometry.has_value() == (radius != 1.0));
+        if (!first.point_geometry) continue;
+        const auto& ranges = first.point_geometry->radii;
+        CHECK(ranges.size() == 2);
+        for (unsigned i = 0; i < 2; ++i) {
+            CHECK(ranges[i].begin == 1024 * i && ranges[i].end == 1024 * (i + 1));
+            CHECK(ranges[i].radius == radius && ranges[i].radius_aux == radius);
+        }
+    }
+}
+
 void rejected_bindings() {
     Stream stream;
-    CHECK(stream.feed(true, {pair_metadata(16)}).error == "unsupported_dts_uhd_object_radius");
     CHECK(stream.feed(true, {pair_metadata(32, {})}).error == "unsupported_dts_uhd_object_smoothing");
     CHECK(stream.feed(true, {pair_metadata()}, 0, epoch, 4).error == "missing_dts_uhd_object_waveform");
     // IDs 9 and 5 both point to the second waveform in chunk 3.
@@ -589,6 +629,7 @@ int main() try {
     presentation_dependencies();
     metadata_partitions();
     reference_studios();
+    basic_radius();
     rejected_bindings();
     return 0;
 } catch (const std::exception& error) {

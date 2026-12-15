@@ -285,6 +285,20 @@ ooa_status point_controls(const ooa_point_controls* input, PointControls& out) {
     });
 }
 
+ooa_status point_geometry(const ooa_point_geometry* input, PointGeometry& out) {
+    ooa_point_geometry geometry{};
+    if (auto st = host::input(input, geometry, OOA_END_FIELD(ooa_point_geometry, radii)); st != OOA_OK)
+        return st;
+    if (geometry.screen_linked == 1)
+        out.screen = PointScreen{geometry.width_azimuth, geometry.aspect_ratio};
+    else if (geometry.screen_linked || geometry.width_azimuth != 0 || geometry.aspect_ratio != 0)
+        return OOA_INVALID_ARGUMENT;
+    return each<ooa_point_radius>(geometry.radii, OOA_END_FIELD(ooa_point_radius, radius_aux), [&](const auto& r) {
+        out.radii.push_back({r.begin, r.end, r.radius, r.radius_aux});
+        return OOA_OK;
+    });
+}
+
 ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
     if (!input.signal_count || !input.signal_ids)
         return OOA_INVALID_ARGUMENT;
@@ -414,6 +428,10 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
         if (auto st = point_controls(input.point_controls, el.point_controls.emplace()); st != OOA_OK)
             return st;
     }
+    if (input.point_geometry) {
+        if (auto st = point_geometry(input.point_geometry, el.point_geometry.emplace()); st != OOA_OK)
+            return st;
+    }
     data.elements.push_back(std::move(el));
     return OOA_OK;
 }
@@ -443,9 +461,10 @@ void scene_views(ooa_frame& f) {
         out.view.element_id = uint64_t(el.id);
         out.view.gain_smoothing = f.scene->gain_smoothing(el.id);
         out.view.reset_gain_history = f.scene->gain_history_resets().contains(el.id);
+        if (el.point_controls || el.point_geometry)
+            out.point = std::make_unique<HostElement::PointData>();
         if (el.point_controls) {
             const auto& controls = *el.point_controls;
-            out.point = std::make_unique<HostElement::PointData>();
             auto& point = *out.point;
             point.excluded.reserve(controls.excluded.size());
             for (const auto& s : controls.excluded)
@@ -453,9 +472,20 @@ void scene_views(ooa_frame& f) {
             point.spreads.reserve(controls.spreads.size());
             for (const auto& s : controls.spreads)
                 point.spreads.push_back({sizeof(ooa_point_spread), s.begin, s.end, s.first, s.second});
-            point.view = {sizeof(ooa_point_controls), controls.arc_cap, controls.snap_angle,
-                          array(point.excluded), array(point.spreads)};
-            out.view.point_controls = &point.view;
+            point.controls = {sizeof(ooa_point_controls), controls.arc_cap, controls.snap_angle,
+                              array(point.excluded), array(point.spreads)};
+            out.view.point_controls = &point.controls;
+        }
+        if (el.point_geometry) {
+            const auto& geometry = *el.point_geometry;
+            auto& point = *out.point;
+            point.radii.reserve(geometry.radii.size());
+            for (const auto& r : geometry.radii)
+                point.radii.push_back({sizeof(ooa_point_radius), r.begin, r.end, r.radius, r.radius_aux});
+            point.geometry = {sizeof(ooa_point_geometry), geometry.screen.has_value(),
+                              geometry.screen ? geometry.screen->width_azimuth : 0.0,
+                              geometry.screen ? geometry.screen->aspect_ratio : 0.0, array(point.radii)};
+            out.view.point_geometry = &point.geometry;
         }
         out.mix_data.reserve(el.layout_mixes.size());
         out.layout_mixes.reserve(el.layout_mixes.size());
@@ -639,7 +669,7 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
             return status;
         if (d.required_flags & ~uint32_t(OOA_FRAME_GAIN_SMOOTHING | OOA_FRAME_OUTPUT_GAINS |
                                          OOA_FRAME_RESET_GAIN_HISTORY | OOA_FRAME_LAYOUT_MIXES |
-                                         OOA_FRAME_POINT_CONTROLS))
+                                         OOA_FRAME_POINT_CONTROLS | OOA_FRAME_POINT_GEOMETRY))
             return OOA_UNSUPPORTED;
         std::vector<OutputGain> levels;
         if (d.required_flags & OOA_FRAME_OUTPUT_GAINS) {
@@ -685,6 +715,8 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
             if (el.layout_mixes.count && !(d.required_flags & OOA_FRAME_LAYOUT_MIXES))
                 return OOA_INVALID_ARGUMENT;
             if (el.point_controls && !(d.required_flags & OOA_FRAME_POINT_CONTROLS))
+                return OOA_INVALID_ARGUMENT;
+            if (el.point_geometry && !(d.required_flags & OOA_FRAME_POINT_GEOMETRY))
                 return OOA_INVALID_ARGUMENT;
             if (el.gain_smoothing != 0) {
                 if (!(d.required_flags & OOA_FRAME_GAIN_SMOOTHING))
@@ -733,6 +765,8 @@ ooa_status OOA_CALL frame_element(const ooa_frame* f, uint32_t i, ooa_element_vi
     // A view without the gains would describe a gained object as unity, and
     // one without the HOA components an HOA element as plain signals.
     const auto& view = f->elements[i].view;
+    if (out && view.point_geometry && out->struct_size < OOA_END_FIELD(ooa_element_view, point_geometry))
+        return OOA_ABI_MISMATCH;
     if (out && view.point_controls && out->struct_size < OOA_END_FIELD(ooa_element_view, point_controls))
         return OOA_ABI_MISMATCH;
     if (out && view.layout_mixes.count && out->struct_size < OOA_END_FIELD(ooa_element_view, layout_mixes))

@@ -761,6 +761,63 @@ static void enhanced_points(const ooa_frame* frame, const ooa_frame_info* f, uns
 }
 #endif
 
+#if OOA_ABI_MINOR >= 35
+/* The screen stream uses the default programme. The radial stream
+   explicitly selects object 7 with the existing DTS selection flag. */
+static void geometry_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch, uint32_t flags) {
+    const int screen = !(flags & OOA_DTS_SELECT_OBJECTS);
+    ooa_frame_info f = {.struct_size = sizeof(f)};
+    CHECK(api.frame_info(frame, &f) == OOA_OK && f.scene_bound && f.epoch == stream_epoch);
+    CHECK(f.access_unit == au && f.start_sample == start + au * 2 * tick && f.sample_count == 2 * tick);
+    CHECK(f.element_count == 1 && f.signal_count == 1 && f.update_count == 2);
+    ooa_dts_info d = {.struct_size = sizeof(d)};
+    CHECK(api.dts_frame_info(frame, &d) == OOA_OK && d.active_ids[0] == (1u << 7));
+    CHECK(d.uhd_presentation_index == (screen ? 0 : UINT32_MAX) && d.uhd_waveform_count == 1);
+    ooa_element_view e = {.struct_size = offsetof(ooa_element_view, point_geometry)};
+    CHECK(api.frame_element(frame, 0, &e) == OOA_ABI_MISMATCH);
+    e.struct_size = sizeof(e);
+    CHECK(api.frame_element(frame, 0, &e) == OOA_OK && e.kind == OOA_OBJECT && e.element_id == 1 + 256 * 7);
+    CHECK(e.signal_count == 1 && e.signal_ids[0] == first_signal && e.point_controls && e.point_geometry);
+    const ooa_point_geometry* g = e.point_geometry;
+    CHECK(g->struct_size >= sizeof(*g) && g->screen_linked == (uint32_t)screen);
+    CHECK(g->width_azimuth == (screen ? 80 : 0) && g->aspect_ratio == (screen ? 1.78 : 0));
+    CHECK(e.point_controls->spreads.count == (!screen && au == 3));
+    if (e.point_controls->spreads.count) {
+        const ooa_point_spread* s = e.point_controls->spreads.data;
+        CHECK(s && s->begin == 0 && s->end == tick && s->first == 60 && s->second == 30);
+    }
+    const double radius[][2] = {{0, 0}, {0.5, 0.5}, {0.5, 0.5}, {1, 1}, {2, 2}, {0.5, 2}, {5, 1}, {1, 1}};
+    const int azimuth[] = {-30, 30, 30, 60, 0, 0, -120, 0};
+    const int elevation[] = {0, 0, 0, 0, 30, 12, 0, 0};
+    const double rad = 3.14159265358979323846 / 180;
+    unsigned entries = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        const unsigned step = 2 * au + i;
+        if (!screen && (radius[step][0] != 1 || radius[step][1] != 1)) {
+            CHECK(entries < g->radii.count && g->radii.data && g->radii.stride >= sizeof(ooa_point_radius));
+            const uint8_t* base = g->radii.data;
+            const ooa_point_radius* r = (const ooa_point_radius*)(base + entries * g->radii.stride);
+            CHECK(r->struct_size >= sizeof(*r) && r->begin == i * tick && r->end == (i + 1) * tick);
+            CHECK(r->radius == radius[step][0] && r->radius_aux == radius[step][1]);
+            ++entries;
+        }
+        /* Direction stays on the unit sphere even at radius zero. */
+        const double az = rad * (screen ? azimuth[step] : -30), el = rad * (screen ? elevation[step] : 0);
+        ooa_update_view u = {.struct_size = sizeof(u)};
+        CHECK(api.frame_update(frame, i, &u) == OOA_OK && u.element_id == e.element_id);
+        CHECK(u.begin_sample == f.start_sample + i * tick && u.first.gain == 1);
+        CHECK(fabs(u.first.position.x - sin(az) * cos(el)) < 1e-12);
+        CHECK(fabs(u.first.position.y - cos(az) * cos(el)) < 1e-12 && fabs(u.first.position.z - sin(el)) < 1e-12);
+    }
+    CHECK(g->radii.count == entries);
+    ooa_signal_view signal = {.struct_size = sizeof(signal)};
+    CHECK(api.frame_signal(frame, 0, &signal) == OOA_OK && signal.signal_id == first_signal);
+    CHECK(signal.samples && signal.sample_count == f.sample_count && signal.sample_stride == 1);
+    for (unsigned i = 0; i < f.sample_count; ++i)
+        CHECK(signal.samples[i] == mix_input(1, 0, au * f.sample_count + i));
+}
+#endif
+
 static void mix_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch, const struct mix_case* test) {
     enum { first_derived = 65537 + 256 * 7, samples = 2 * tick };
     const unsigned inputs = test->inputs, active = test->active;
@@ -1533,6 +1590,12 @@ int main(int argc, char** argv) {
     CHECK(argc == 2 && ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     CHECK(supported(OOA_CAP_DTS_UHD_OBJECTS));
     static uint8_t data[capacity];
+#if OOA_ABI_MINOR >= 35
+    if (api.abi_minor >= 35) {
+        indexed_stream(data, load(argv[1], "geometry-screen.dtsuhd", data), 0, 4, geometry_frame);
+        indexed_stream(data, load(argv[1], "geometry-radial.dtsuhd", data), OOA_DTS_SELECT_OBJECTS, 4, geometry_frame);
+    }
+#endif
 #if OOA_ABI_MINOR >= 30
     general_mixes(argv[1], data);
 #endif

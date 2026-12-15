@@ -134,6 +134,59 @@ void all_exclusions() {
     CHECK(speaker(SpeakerRole::bottom_front_right).position->azimuth == -45);
 }
 
+void geometry_stream(GeometryCase kind) {
+    constexpr int azimuth[]{-30, 30, 30, 60, 0, 0, -120, 0};
+    constexpr int elevation[]{0, 0, 0, 0, 30, 12, 0, 0};
+    constexpr double radius[]{0, .5, .5, 1, 2, .5, 5, 1};
+    constexpr double aux[]{0, .5, .5, 1, 2, 2, 1, 1};
+    const bool screen = kind == GeometryCase::screen;
+    const auto bytes = geometry(kind);
+    std::span<const std::uint8_t> remaining(bytes);
+    DtsUhdDirectoryProbe probe;
+    DtsUhdSceneDecoder decoder;
+    for (unsigned au = 0; au < 4; ++au) {
+        const auto packet = probe.probe_frame(remaining, true);
+        CHECK(packet.status == DtsProbeStatus::frame_ready);
+        const auto result = decoder.decode(packet.frame, 1, 1024 * au);
+        CHECK(result && result.frame->data().elements.size() == 1);
+        const auto& source = result.metadata.sources.at(0);
+        const auto& element = result.frame->data().elements[0];
+        CHECK(source.controls.value().screen_linked == screen);
+        CHECK(element.point_geometry && element.point_controls);
+        const auto& spatial = *element.point_geometry;
+        CHECK(spatial.screen.has_value() == screen);
+        if (screen) CHECK(spatial.screen->width_azimuth == 80 && spatial.screen->aspect_ratio == 1.78);
+        const auto& spreads = element.point_controls->spreads;
+        if (!screen && au == 3) {
+            CHECK(spreads.size() == 1 && spreads[0].begin == 0 && spreads[0].end == 512);
+            CHECK(spreads[0].first == 60 && spreads[0].second == 30);
+        } else CHECK(spreads.empty());
+        const auto& object = std::get<MonoObject>(element.content);
+        std::size_t spans = 0;
+        for (unsigned i = 0; i < 2; ++i) {
+            const unsigned t = au * 2 + i;
+            const auto& point = source.points.at(i);
+            const auto sample = 512 * t;
+            const auto state = sample_physical(std::get<PhysicalRamp>(motion_at(object, sample)), sample);
+            // Direction survives even at the origin. Distances live in separate spans.
+            const auto polar = to_polar(state.position);
+            CHECK(polar && std::abs(polar->distance - 1) < 1e-12);
+            CHECK(std::abs(polar->azimuth + (screen ? azimuth[t] : -30)) < 1e-10);
+            CHECK(std::abs(polar->elevation - (screen ? elevation[t] : 0)) < 1e-10);
+            if (screen) continue;
+            CHECK(point.radius == radius[t] && point.radius_aux == aux[t]);
+            if (radius[t] == 1 && aux[t] == 1) continue;
+            const auto& interval = spatial.radii.at(spans++);
+            CHECK(interval.begin == i * 512 && interval.end == (i + 1) * 512);
+            CHECK(interval.radius == radius[t] && interval.radius_aux == aux[t]);
+        }
+        CHECK(spatial.radii.size() == spans);
+        remaining = remaining.subspan(packet.consumed_bytes);
+        decoder = decoder.clone(1);
+    }
+    CHECK(remaining.empty());
+}
+
 void boundaries() {
     auto mask = enhanced_data::definition(Enhanced::snap, 31, 0x80000);
     mask.data.resize(mask.data.size() - 2); // Partial 20-bit exclusion mask.
@@ -144,27 +197,31 @@ void boundaries() {
 
     auto screen = enhanced_data::definition(Enhanced::snap, 0, 0, true);
     screen.put(7, 0); finish(screen);
-    const auto linked = DtsUhdObjects{}.parse(screen.data, true, 1024);
-    CHECK(linked && linked.sources.at(0).controls.value().screen_linked);
-    CHECK(bind(screen).error == "unsupported_dts_uhd_screen_link");
+    const auto linked = bind(screen);
+    CHECK(linked && linked.metadata.sources.at(0).controls.value().screen_linked);
+    const auto& reference = linked.frame->data().elements.at(0).point_geometry.value().screen.value();
+    CHECK(reference.width_azimuth == 50 && reference.aspect_ratio == 2.39);
 
     // A separately coded radius uses both the linear and quadratic ranges.
     auto radial = enhanced_data::definition(Enhanced::width, 0, 0);
     radial.put(3, 0); radial.put(2, 3); radial.put(6, 16); radial.put(2, 0);
     radial.put(2, 3); radial.put(6, 40);
     finish(radial);
-    const auto aux = DtsUhdObjects{}.parse(radial.data, true, 1024);
-    CHECK(aux && aux.sources.at(0).points.at(0).radius_aux == 0.5);
-    CHECK(aux.sources[0].points.at(1).radius_aux == 2.0);
-    CHECK(bind(radial).error == "unsupported_dts_uhd_radial_spread");
+    const auto aux = bind(radial);
+    CHECK(aux);
+    const auto& ranges = aux.frame->data().elements.at(0).point_geometry.value().radii;
+    CHECK(ranges.size() == 2 && ranges[0].radius == 1 && ranges[1].radius == 1);
+    CHECK(ranges[0].radius_aux == 0.5 && ranges[1].radius_aux == 2);
 
     auto follow = enhanced_data::definition(Enhanced::width, 0, 0);
     follow.put(2, 3); follow.put(6, 16); follow.put(5, 0);
     follow.put(2, 3); follow.put(6, 40);
     finish(follow);
-    const auto inherited = DtsUhdObjects{}.parse(follow.data, true, 1024);
-    CHECK(inherited && inherited.sources.at(0).points.at(0).radius_aux == 0.5);
-    CHECK(inherited.sources[0].points.at(1).radius_aux == 2.0);
+    const auto inherited = bind(follow);
+    CHECK(inherited);
+    const auto& same = inherited.frame->data().elements.at(0).point_geometry.value().radii;
+    CHECK(same.size() == 2 && same[0].radius == 0.5 && same[0].radius_aux == 0.5);
+    CHECK(same[1].radius == 2 && same[1].radius_aux == 2);
 }
 } // namespace
 
@@ -172,6 +229,8 @@ int main() try {
     masks();
     all_exclusions();
     boundaries();
+    geometry_stream(GeometryCase::screen);
+    geometry_stream(GeometryCase::radial);
     for (auto mode : {Enhanced::snap, Enhanced::multi, Enhanced::width, Enhanced::arc, Enhanced::rem})
         sequence(mode);
     return 0;

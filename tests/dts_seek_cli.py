@@ -28,6 +28,7 @@ class DtsSeekTests(unittest.TestCase):
         cls.rem_smoothing = caps["dts_uhd_rem_smoothing"]
         cls.point_rem = caps["dts_uhd_point_rem"]
         cls.point_controls = caps["dts_uhd_point_controls"]
+        cls.point_geometry = caps["dts_uhd_point_geometry"]
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -302,6 +303,35 @@ class DtsSeekTests(unittest.TestCase):
         edited = track(raw, waveforms=1, edits=((384, 1536), (2048, 1536), (4096, 1024)))
         cuts = [(3072, 512), (127, 2), (1535, 2), (2559, 2), (3583, 2), (0, 4096), (3072, 512)]
         self.compare_edited_to_raw(raw, edited, cuts, 4096, object_ids=(7,), fragment_size=3)
+
+    def test_uhd_screen_to_radius_at_sync(self):
+        if not self.point_geometry:
+            self.skipTest("requires UHD point geometry")
+        # Reuse the same element ID at sync. The saved state must drop the
+        # screen and carry both radial endpoints through the next edits.
+        raw = self.work / "geometry.dtsuhd"
+        raw.write_bytes((self.work / "geometry-screen.dtsuhd").read_bytes()
+                        + (self.work / "geometry-radial.dtsuhd").read_bytes())
+        edited = track(raw, waveforms=1, edits=((384, 1536), (3072, 1536), (5120, 3072)))
+        cuts = [(3072, 512), (127, 2), (2559, 2), (4095, 2), (4607, 2), (5119, 2), (0, 6144), (3072, 512)]
+        self.compare_edited_to_raw(raw, edited, cuts, 5120, object_ids=(7,), fragment_size=4)
+
+    def test_uhd_playback_screen_checkpoint(self):
+        if not self.point_geometry:
+            self.skipTest("requires UHD point geometry")
+        source = self.work / "geometry-screen.dtsuhd"
+        cuts = [(2816, 512), (510, 7), (1023, 3), (0, 4096), (2816, 512)]
+        for target in ("5.1.2", "binaural"):
+            if target == "binaural" and not self.features["scene_binaural"]:
+                continue
+            for screen in ("none", "88,1.85,12,0"):
+                with self.subTest(screen=screen, target=target):
+                    self.compare(source, cuts, "--dts-screen", screen, target=target, seek=("--interval", "512"))
+                    header = rows(self.report.read_text(encoding="utf-8"))[0]
+                    if screen == "none":
+                        self.assertIsNone(header["dts_screen"])
+                    else:
+                        self.assertEqual(header["dts_screen"]["azimuth"], 12)
 
     def test_ambix_gain_and_shared_waveform_across_edits(self):
         if not self.hoa:

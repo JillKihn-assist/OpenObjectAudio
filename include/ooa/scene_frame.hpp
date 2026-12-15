@@ -321,11 +321,30 @@ struct PointControls {
     std::vector<PointSpread> spreads;
 };
 
+// An authored reference screen centred on the front direction. Only
+// directions inside it are linked to the renderer's playback screen.
+struct PointScreen {
+    double width_azimuth{}, aspect_ratio{}; // Full horizontal angle in degrees, width/height.
+};
+
+// Radial endpoints relative to a unit listening sphere. Motion carries
+// the direction even at radius zero. Equal radii describe a single point.
+struct PointRadius {
+    std::uint32_t begin{}, end{};
+    double radius{1.0}, radius_aux{1.0};
+};
+
+struct PointGeometry {
+    std::optional<PointScreen> screen{};
+    std::vector<PointRadius> radii; // Frame-relative [begin, end). Gaps use unit radius.
+};
+
 struct SceneElement {
     ElementId id{};
     std::variant<MonoObject, DirectSpeakers, AdmDirectSpeaker, HoaScene> content;
     std::vector<LayoutMix> layout_mixes{};
     std::optional<PointControls> point_controls{};
+    std::optional<PointGeometry> point_geometry{};
 };
 
 struct NativeBlob {

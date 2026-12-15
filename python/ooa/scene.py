@@ -113,14 +113,30 @@ class PointControlsStruct(C.Structure):
     _fields_ = [("struct_size", U32), ("arc_cap", U32), ("snap_angle", F64), ("excluded", Array), ("spreads", Array)]
 
 
+class PointRadiusStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("begin", U32), ("end", U32), ("radius", F64), ("radius_aux", F64)]
+
+
+class PointGeometryStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("screen_linked", U32), ("width_azimuth", F64), ("aspect_ratio", F64),
+                ("radii", Array)]
+
+
+# Match both C element structures. 32-bit ABIs reserve a word after
+# point_controls so geometry always starts beyond the ABI 1.34 tail padding.
+ELEMENT_POINT_FIELDS = [("point_controls", C.POINTER(PointControlsStruct))]
+if C.sizeof(P) == 4:
+    ELEMENT_POINT_FIELDS.append(("reserved_after_controls", U32))
+ELEMENT_POINT_FIELDS.append(("point_geometry", C.POINTER(PointGeometryStruct)))
+
+
 class ElementView(C.Structure):
     _fields_ = OUT_HEADER + [
         ("element_id", U64), ("kind", U32), ("surround_side_pair", U32), ("signal_ids", C.POINTER(U64)),
         ("signal_count", U32), ("speakers", Array), ("bed_instance", U32), ("bed_role", U32), ("isf_format", U32),
         ("isf_ring", U32), ("isf_number", U32), ("dynamic_ordinal", U32), ("lfe_bypass", U32), ("joc_row", U32),
         ("iamf_gains", Array), ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32),
-        ("gain_smoothing", F64), ("reset_gain_history", U32), ("layout_mixes", Array),
-        ("point_controls", C.POINTER(PointControlsStruct))]
+        ("gain_smoothing", F64), ("reset_gain_history", U32), ("layout_mixes", Array)] + ELEMENT_POINT_FIELDS
 
 
 class UpdateView(C.Structure):
@@ -302,6 +318,29 @@ class PointControls:
 
 
 @dataclass(frozen=True)
+class PointScreen:
+    """Reference screen centred in front of the listener. Width is the full opening angle in degrees."""
+    width_azimuth: float
+    aspect_ratio: float
+
+
+@dataclass(frozen=True)
+class PointRadius:
+    """Two normalized source distances over frame-relative samples [begin, end)."""
+    begin: int
+    end: int
+    radius: float
+    radius_aux: float
+
+
+@dataclass(frozen=True)
+class PointGeometry:
+    """Optional reference screen and radial extent. Gaps use unit distance."""
+    screen: Optional[PointScreen] = None
+    radii: Tuple[PointRadius, ...] = ()
+
+
+@dataclass(frozen=True)
 class Element:
     id: int
     kind: str  # One of ELEMENT_KINDS.
@@ -319,6 +358,7 @@ class Element:
     reset_gain_history: bool = False  # Start this element's smoothed gains at zero for this frame.
     layout_mixes: Tuple[LayoutMix, ...] = ()
     point_controls: Optional[PointControls] = None
+    point_geometry: Optional[PointGeometry] = None
 
 
 @dataclass(frozen=True)
@@ -574,6 +614,16 @@ def _point_controls(element: ElementView) -> Optional[PointControls]:
                          tuple(PointSpread(s.begin, s.end, s.first, s.second) for s in rows))
 
 
+def _point_geometry(element: ElementView) -> Optional[PointGeometry]:
+    if not _has_field(element, "point_geometry") or not element.point_geometry:
+        return None
+    geometry = element.point_geometry.contents
+    screen = PointScreen(geometry.width_azimuth, geometry.aspect_ratio) if geometry.screen_linked else None
+    a = geometry.radii
+    rows = (PointRadiusStruct.from_address(a.data + i * a.stride) for i in range(a.count))
+    return PointGeometry(screen, tuple(PointRadius(r.begin, r.end, r.radius, r.radius_aux) for r in rows))
+
+
 def copy_frame(library, frame) -> SceneFrame:
     """Copies a borrowed native frame; the caller keeps and releases its reference."""
     info = sized(FrameInfoStruct)
@@ -613,7 +663,7 @@ def copy_frame(library, frame) -> SceneFrame:
                                 components, normalization, e.gain_smoothing if _has_field(e, "gain_smoothing") else 0.0,
                                 _has_field(e, "reset_gain_history") and bool(e.reset_gain_history),
                                 _layout_mixes(e.layout_mixes) if _has_field(e, "layout_mixes") else (),
-                                _point_controls(e)))
+                                _point_controls(e), _point_geometry(e)))
     updates = []
     for i in range(info.update_count):
         u = sized(UpdateView)

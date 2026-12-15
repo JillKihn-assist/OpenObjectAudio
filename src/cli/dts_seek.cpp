@@ -178,7 +178,7 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     config.profile = OOA_SCENE_PROFILE;
     config.layout = targets.at(target).first;
     if (config.layout == OOA_BINAURAL) config.binaural_filters = filters.c_str();
-    if (options.adapt_bed) config.required_flags = OOA_SCENE_ADAPT_BED;
+    options.configure_renderer(config);
     std::vector<Window> windows;
     if (!options.hd) {
         if (track) windows = dts_windows(*track, movie_clock);
