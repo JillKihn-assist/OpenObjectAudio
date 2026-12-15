@@ -12,7 +12,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     if (status != OOA_OK)
         return status;
     constexpr uint32_t scene_flags = OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE | OOA_FRAME_RESET_GAIN_HISTORY;
-    constexpr uint32_t render_flags = scene_flags | OOA_FRAME_OUTPUT_GAINS;
+    constexpr uint32_t render_flags = scene_flags | OOA_FRAME_OUTPUT_GAINS | OOA_FRAME_LAYOUT_MIXES;
     const bool native_core = q.required_flags == OOA_DTS_NATIVE_CORE || q.required_flags == OOA_DTS_NATIVE_XCH ||
                              q.required_flags == (OOA_DTS_NATIVE_CORE | OOA_SCENE_CLONEABLE);
     const bool ace = (q.required_flags & ~OOA_SCENE_CLONEABLE) == OOA_DTS_NATIVE_ACE;
@@ -27,7 +27,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
            q.required_flags == OOA_DTS_HD_EXPANDED_SOURCES || native_core || q.required_flags == OOA_DTS_NATIVE_VQ ||
            q.required_flags == OOA_DTS_NATIVE_X96 || q.required_flags == OOA_DTS_NATIVE_HRA ||
            express || ace || xll)) &&
-        !(q.feature == OOA_CAP_DTS_UHD_OBJECTS && dts_uhd_flags(q.required_flags & ~(scene_flags | OOA_DTS_UHD_HOA))) &&
+        !(q.feature == OOA_CAP_DTS_UHD_OBJECTS && dts_uhd_flags(q.required_flags & ~(scene_flags | OOA_DTS_UHD_HOA | OOA_DTS_UHD_REM))) &&
         !(q.feature == OOA_CAP_TRUEHD_DECODE && q.required_flags == OOA_TRUEHD_NATIVE_RATES) &&
         !(q.feature == OOA_CAP_TRUEHD_BINAURAL && q.required_flags == OOA_TRUEHD_CLONEABLE))
         return OOA_UNSUPPORTED;

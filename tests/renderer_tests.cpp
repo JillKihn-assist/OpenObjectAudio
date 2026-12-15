@@ -2001,6 +2001,101 @@ SceneFrameData hoa_scene(const std::vector<std::vector<float>>& signals,
     return data;
 }
 
+void layout_mixes() {
+    using enum SpeakerRole;
+    const auto stereo = make_layout(LayoutPreset::stereo);
+    const auto surround = make_layout(LayoutPreset::surround_5_1);
+    const SpeakerLayout left{stereo[0]}, swapped{stereo[1], stereo[0]};
+    const SpeakerLayout five{surround[0], surround[1], surround[2], surround[4], surround[5]};
+    const SignalId raw{UINT64_MAX};
+    SceneFrameData data{{7, 48000, -3, 6, {}},
+                        {{voice, std::vector<float>(6, 2)}, {drum, std::vector<float>(6, .125f)},
+                         {raw, {1, 2, 3, 4, 5, 6}}}, {}, {}};
+    // The same plane feeds another element. The matrix also reads a raw
+    // signal which the source bed itself does not use.
+    DirectSpeakers bed{surround, {voice, voice, voice, drum, voice, voice}};
+    data.elements = {{kit, bed, {
+        {0, 2, true, false, left, {{voice, 0, .5}}},
+        {0, 2, false, false, swapped, {{raw, 0, .5}, {voice, 0, -.25}, {raw, 1, -1}}},
+        {0, 2, false, false, stereo, {{drum, 0, 4}}},
+        {0, 2, false, false, five, {{raw, 2, 1}}},
+        {2, 4, false, true, stereo, {}},
+        {4, 6, false, true, stereo, {{voice, 1, 3}}},
+        {4, 6, true, false, left, {{raw, 0, 2}}}}},
+        {ElementId{UINT64_MAX}, DirectSpeakers{left, {voice}}}};
+    const auto source = frame(data);
+    const auto two = renderer(swapped)->process(*source);
+    check(two.audio && two.audio->planes[0] == std::vector<float>{0, .5f, 0, 0, 0, 0} &&
+          two.audio->planes[1] == std::vector<float>{1, 0, 2, 2, 12, 14},
+          "layout mix identity, rank, tie, empty bus and full replacement without LFE");
+    const auto six = renderer(surround)->process(*source);
+    check(six.audio && six.audio->planes[0] == std::vector<float>{2, 2, 4, 4, 12, 14} &&
+          six.audio->planes[2] == std::vector<float>{1, 2, 2, 2, 0, 0} &&
+          six.audio->planes[3] == data.planes[1].samples, "layout changes retain LFE and ordinary intervals");
+    for (unsigned c : {1u, 4u, 5u})
+        check(six.audio->planes[c] == std::vector<float>{0, 0, 2, 2, 0, 0}, "silent extra outputs");
+
+    data.elements[0].layout_mixes = {{1, 6, false, false, stereo, {}}};
+    rejects(*renderer(stereo), data, RenderError::missing_speaker);
+    bed.layout[3].role = lfe2;
+    data.elements = {{kit, bed, {{0, 6, false, false, five, {}}}}};
+    auto adapted = EarRenderer::create(surround, 48000, 7, {.adapt_bed = true});
+    check(adapted.renderer && render(*adapted.renderer, data).planes[3] == data.planes[1].samples,
+          "fold a second LFE independently of the full-band matrix");
+
+    auto hoa = hoa_scene({{1, -1, .25f, -.5f}});
+    const auto normal = render(*renderer(stereo), hoa);
+    hoa.elements[0].layout_mixes = {{1, 3, false, false, stereo, {{SignalId{1001}, 1, -.5}}}};
+    const auto mixed = render(*renderer(stereo), hoa);
+    for (unsigned c = 0; c < 2; ++c) {
+        auto expected = normal.planes[c];
+        expected[1] = c ? .5f : 0;
+        expected[2] = c ? -.125f : 0;
+        check(mixed.planes[c] == expected, "HOA decoding in gaps and direct signal in matched region");
+    }
+    // Fully covered HOA also renders on an identity-only speaker layout.
+    hoa.elements[0].layout_mixes = {{0, 4, false, false, left, {{SignalId{1001}, 0, 2}}}};
+    check(render(*renderer(left), hoa).planes[0] == std::vector<float>{2, -2, .5f, -1}, "full HOA replacement");
+}
+
+void layout_mix_heights() {
+    using enum SpeakerRole;
+    const SpeakerLayout high{{top_front_left, PolarPosition{45, 45, 1}, 0}};
+    const SpeakerLayout top{{top_front_left, PolarPosition{45, 60, 1}, 0}};
+    const SpeakerLayout middle{{top_middle_left, PolarPosition{90, 45, 1}, 0}};
+    const auto base = make_layout(LayoutPreset::stereo);
+    SceneFrameData data{{7, 48000, 0, 1, {}}, {{voice, {1}}}, {{kit, DirectSpeakers{base, {voice, voice}}, {
+        {0, 1, true, false, high, {{voice, 0, 1}}},
+        {0, 1, true, false, top, {{voice, 0, -1}}},
+        {0, 1, true, false, middle, {{voice, 0, .5}}}}}}, {}};
+    for (int order = 0; order < 2; ++order) {
+        auto front = make_layout(LayoutPreset::itu_2_5_0);
+        check(render(*renderer(front), data).planes[6][0] == 1, "prefer high front on the standard bus");
+        front[6].position = PolarPosition{45, 60, 1};
+        front[7].position = PolarPosition{-45, 60, 1};
+        check(render(*renderer(front), data).planes[6][0] == -1, "60 degree top has separate identity");
+        const auto side = make_layout(LayoutPreset::surround_5_1_2_top_side);
+        check(render(*renderer(side), data).planes[6][0] == .5f, "middle pair on a top-side bus");
+        std::ranges::reverse(data.elements[0].layout_mixes);
+    }
+}
+
+void layout_mix_delay() {
+    const auto layout = make_layout(LayoutPreset::stereo);
+    auto session = decorrelating(layout);
+    SceneFrameData data{{7, 48000, 0, 2, {}}, {{voice, {2, -4}}},
+                        {{kit, DirectSpeakers{{layout[0]}, {voice}},
+                          {{0, 2, false, false, layout, {{voice, 1, std::numeric_limits<float>::max()}}}}}}, {}};
+    rejects(*session, data, RenderError::numeric_overflow);
+    data.elements[0].layout_mixes[0].terms[0].gain = -.5;
+    const auto input = SceneFrame::create(data, {}, {{2, .25}});
+    check(bool(input) && session->process(*input.frame).audio.has_value(), "retry matrix at same clock");
+    auto tail = session->flush();
+    const auto offset = session->delay_samples() - 2;
+    check(tail.audio && tail.audio->planes[1][offset] == -.25f && tail.audio->planes[1][offset + 1] == .5f &&
+          tail.audio->planes[0] == std::vector<float>(session->tail_samples()), "output gain precedes direct delay");
+}
+
 struct HoaTarget {
     const char* name;
     SpeakerLayout layout;
@@ -2152,6 +2247,9 @@ void hoa_directions_and_polarity() {
 
 int main() {
     try {
+        layout_mixes();
+        layout_mix_heights();
+        layout_mix_delay();
         hoa_ear_reference();
         hoa_vertical_projection();
         hoa_directions_and_polarity();

@@ -39,14 +39,18 @@ struct UhdConfigResult {
 // TS 103 491 Table B-8 describes the default presentation. Type 7 here
 // combines spatial representations, unlike a multipoint object in Table 7-23.
 // A mixed presentation may have only one kind active in a particular AU.
-// Zero means the default activity is unavailable, including at indexing time.
-[[nodiscard]] constexpr bool matches_uhd_representation(const UhdConfig& entry, unsigned active) noexcept {
+// A nonzero Table B-5 mask distinguishes an active bed (type 0) from
+// unknown default activity (both values zero), including at indexing time.
+[[nodiscard]] constexpr bool matches_uhd_representation(const UhdConfig& entry, unsigned active,
+                                                        std::uint32_t mask = 0) noexcept {
     switch (entry.representation) {
+    case 0:
+        return active == 0 && (!mask || mask == entry.channel_mask);
     case 4: // Ambisonics
     case 6: // 3D objects
-        return active == 0 || active == entry.representation;
+        return !mask && (active == 0 || active == entry.representation);
     case 7:
-        return active == 0 || active == 4 || active == 6 || active == 7;
+        return active == 0 || active == 7 || (!mask && (active == 4 || active == 6));
     default:
         return false;
     }

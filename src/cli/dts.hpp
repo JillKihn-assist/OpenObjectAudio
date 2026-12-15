@@ -32,6 +32,7 @@ struct DtsOptions {
     std::vector<uint8_t> object_ids;
     uint32_t source_index{}; // UHD type 7 index-width flag, zero for automatic detection.
     uint32_t new_points{}; // UHD type 7 late registration convention, zero for strict decoding.
+    uint32_t bed_order{}; // UHD type 0 waveform order, zero for strict decoding.
     uint32_t scale{}; // UHD presentation scale mapping, zero for strict decoding.
     std::string ranges_file;
     uint64_t interval{24000};
@@ -47,8 +48,7 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
                        const std::filesystem::path &wave, std::ostream &report);
 
 std::span<const uint8_t> read_dts_sample(std::istream &, const DtsTrack &, size_t packet, std::span<uint8_t>);
-void check_dts_sample(const DtsTrack &, size_t packet, uint32_t rate, uint32_t count, uint32_t signals,
-                      const ooa_dts_info &dts);
+void check_dts_sample(const ooa_api_v1 &, const DtsTrack &, size_t packet, const ooa_frame_info &, const ooa_dts_info &);
 
 struct DtsTrackProbe {
     uint32_t sample_rate{}, channels{};

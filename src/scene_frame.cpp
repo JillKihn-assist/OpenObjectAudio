@@ -225,6 +225,36 @@ bool valid(const AdmDirectSpeaker& speaker) noexcept {
            finite_nonnegative(speaker.gain);
 }
 
+FrameError validate_mixes(const SceneElement& element, const std::unordered_set<SignalId>& signals,
+                          std::uint32_t sample_count) {
+    const auto* bed = std::get_if<DirectSpeakers>(&element.content);
+    const auto* hoa = std::get_if<HoaScene>(&element.content);
+    if ((!bed || !bed->iamf_gains.empty()) && (!hoa || !hoa->iamf_gains.empty()))
+        return FrameError::invalid_layout_mix;
+    std::uint32_t begin = 0, end = 0;
+    for (const auto& mix : element.layout_mixes) {
+        // Alternatives for one interval are adjacent and use equal bounds.
+        if (mix.begin >= mix.end || mix.end > sample_count ||
+            (mix.begin < end && (mix.begin != begin || mix.end != end)))
+            return FrameError::invalid_layout_mix;
+        begin = mix.begin;
+        end = mix.end;
+        if (!validate_layout(mix.layout, LayoutPurpose::source_description))
+            return FrameError::invalid_layout_mix;
+        for (const auto& speaker : mix.layout) {
+            using enum SpeakerRole;
+            if (speaker.role == custom || speaker.role == lfe || speaker.role == lfe2)
+                return FrameError::invalid_layout_mix;
+        }
+        for (const auto& term : mix.terms) {
+            if (term.output >= mix.layout.size() || !std::isfinite(term.gain))
+                return FrameError::invalid_layout_mix;
+            if (!signals.contains(term.signal)) return FrameError::unknown_signal;
+        }
+    }
+    return FrameError::none;
+}
+
 FrameError validate_frame(const SceneFrameData& data, const ObjectSmoothing& smoothing) {
     const auto& info = data.info;
     if (info.sample_rate == 0) return FrameError::invalid_sample_rate;
@@ -250,6 +280,10 @@ FrameError validate_frame(const SceneFrameData& data, const ObjectSmoothing& smo
     for (const auto& element : data.elements) {
         if (element.id == ElementId{}) return FrameError::invalid_element_id;
         if (!elements.insert(element.id).second) return FrameError::duplicate_element_id;
+        if (!element.layout_mixes.empty()) {
+            const auto error = validate_mixes(element, signals, info.sample_count);
+            if (error != FrameError::none) return error;
+        }
         if (const auto* object = std::get_if<MonoObject>(&element.content)) {
             if (!signals.contains(object->signal)) return FrameError::unknown_signal;
             const auto error = validate_object(*object, info.start_sample, info.start_sample + info.sample_count);

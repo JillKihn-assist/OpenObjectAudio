@@ -2,6 +2,7 @@
 #include <ooa/dts_uhd_objects.hpp>
 
 #include "uhd_fields.hpp"
+#include "uhd_layout.hpp"
 #include "spatial_codes.hpp"
 
 #include <algorithm>
@@ -36,8 +37,8 @@ struct Fields {
 
     unsigned id() { return read(read(1) ? 8 : 4); }
 
-    unsigned variable(std::array<unsigned, 4> widths) {
-        const auto value = dts::variable(bits, widths);
+    unsigned variable(std::array<unsigned, 4> widths, bool add_offset = true) {
+        const auto value = dts::variable(bits, widths, add_offset);
         if (!value) throw truncated;
         return *value;
     }
@@ -139,10 +140,33 @@ DtsUhdHoa read_hoa(Fields& f, unsigned id, unsigned chunk, unsigned first, unsig
     default:
         throw "unsupported_dts_uhd_hoa_adapter"sv;
     }
-    // §7.8.11.19.1: a rendering exception acts on the original
-    // waveforms and takes precedence over AmbiX adaptation.
-    if (f.read(1)) throw "unsupported_dts_uhd_hoa_rendering_exception"sv;
     return field;
+}
+
+// §7.8.11.29–30. Each set maps the original full-band waveforms to a
+// named output bus. Layout choice belongs to the destination renderer.
+DtsUhdRem read_rem(Fields& f, unsigned count, bool channel_based) {
+    DtsUhdRem result;
+    result.share = channel_based && f.read(1);
+    const unsigned sets = f.read(2) + 1;
+    result.matrices.reserve(sets);
+    for (unsigned i = 0; i < sets; ++i) {
+        const bool signed_coefficients = f.read(1);
+        const auto mask = f.variable({12, 16, 20, 32}, false);
+        if (mask & dts::uhd_lfe_bits) throw "invalid_dts_uhd_rem_channel_mask"sv;
+        auto& matrix = result.matrices.emplace_back();
+        matrix.layout = dts::uhd_layout(mask);
+        matrix.extend = f.read(1);
+        for (unsigned input = 0; input < count; ++input) {
+            for (auto bits = f.read(static_cast<unsigned>(matrix.layout.size())); bits; bits &= bits - 1) {
+                const auto output = static_cast<unsigned>(std::countr_zero(bits));
+                const double sign = signed_coefficients && f.read(1) ? -1.0 : 1.0;
+                const auto gain = gain_for(f.read(6), "invalid_dts_uhd_rem_coefficient"sv);
+                matrix.terms.push_back({input, output, sign * gain});
+            }
+        }
+    }
+    return result;
 }
 
 struct Source {
@@ -174,12 +198,16 @@ struct Object {
     // The adapter is fixed for this object's lifetime. Checkpoints
     // share it, while activity and gain prediction remain per reader.
     std::shared_ptr<const DtsUhdHoa> hoa;
+    std::shared_ptr<const DtsUhdBed> bed;
+    std::shared_ptr<const DtsUhdRem> rem;
+    unsigned rem_inputs{}; // Zero without a rendering exception.
 
     // Tables 7-22 and 7-23: type 6 has one point per waveform. Type 7
     // carries a single waveform and signals its point count at each update.
     void definition(unsigned id, Fields& f) {
         const auto representation = f.read(3);
-        if (representation != 4 && representation != 6 && representation != 7) throw "unsupported_dts_uhd_representation"sv;
+        if (representation != 0 && representation != 4 && representation != 6 && representation != 7)
+            throw "unsupported_dts_uhd_representation"sv;
         multipoint = representation == 7;
         f.read(3); // Importance
         if (f.read(1)) {
@@ -191,11 +219,25 @@ struct Object {
         first_waveform = f.variable({3, 3, 4, 8});
         if (f.read(1)) throw "unsupported_dts_uhd_object_loudness"sv;
         if (f.read(1)) throw "unsupported_dts_uhd_interaction"sv;
+        if (representation == 0) {
+            const auto index = f.read(4);
+            const auto mask = index < 14 ? dts::uhd_presets[index] : f.read(index == 14 ? 16 : 32);
+            auto layout = dts::uhd_layout(mask);
+            if (chunk > 255 || first_waveform + layout.size() > 32)
+                throw "invalid_dts_uhd_object_navigation"sv;
+            if (index >= 2 && f.read(1)) {
+                rem_inputs = static_cast<unsigned>(layout.size()) - std::popcount(mask & dts::uhd_lfe_bits);
+                if (!rem_inputs) throw "invalid_dts_uhd_rem_channel_mask"sv;
+            }
+            bed = std::make_shared<const DtsUhdBed>(DtsUhdBed{id, chunk, first_waveform, mask, std::move(layout), {}, false, 0, {}});
+            return;
+        }
         const auto count = multipoint ? 1u : f.variable({1, 3, 3, 4}) + 1;
         // An XLL chunk holds at most two 16-channel sets (Table 4-2).
         if (chunk > 255 || first_waveform + count > 32) throw "invalid_dts_uhd_object_navigation"sv;
         if (representation == 4) {
             hoa = std::make_shared<const DtsUhdHoa>(read_hoa(f, id, chunk, first_waveform, count));
+            if (f.read(1)) rem_inputs = count;
             return;
         }
         if (f.read(2)) throw "unsupported_dts_uhd_renderer_config"sv;
@@ -241,7 +283,7 @@ struct Object {
     // Tables 7-32 and 7-34. An omitted point inherits the *last* point,
     // including across frames. Inherited static objects consume no bits.
     void append(unsigned id, Fields& f, bool inherited, DtsUhdObjectFrame& out, bool emit) {
-        const bool start = !hoa && sources.empty();
+        const bool start = !hoa && !bed && sources.empty();
         if (!inherited) {
             if (!f.read(1)) throw "unsupported_dts_uhd_renderer_type"sv;
             if (start) fixed = f.read(1) != 0;
@@ -249,21 +291,32 @@ struct Object {
             if (start) definition(id, f);
         }
         const auto base = out.sources.size();
-        if (emit && hoa) {
-            auto& field = out.hoa.emplace_back(*hoa);
-            field.active = active;
-            field.gains.reserve(out.duration_ticks / 512);
-        }
+        DtsUhdRemTrack* track = nullptr;
+        std::vector<double>* gains = nullptr;
+        const auto publish = [&](auto& entry) {
+            entry.active = active;
+            track = &entry.rem;
+            gains = &entry.gains;
+            gains->reserve(out.duration_ticks / 512);
+            if (rem_inputs) track->periods.reserve(out.duration_ticks / 512);
+        };
+        if (emit && hoa) publish(out.hoa.emplace_back(*hoa));
+        if (emit && bed) publish(out.beds.emplace_back(*bed));
         for (unsigned offset = 0; offset < out.duration_ticks; offset += 512) {
             const bool first = start && !offset;
             if (!inherited && (first || f.read(1))) {
                 if (fixed && !first) throw "unsupported_dts_uhd_static_update"sv;
                 if (const auto code = f.update(first, gain_present, 6)) gain = gain_for(*code);
-                if (!hoa) positions(f, first);
+                if (!hoa && !bed) positions(f, first);
+                // Table 7-32 passes the object-start *frame* flag for
+                // every updated tick, even the second one in the first AU.
+                if (rem_inputs && (start || f.read(1)))
+                    rem = std::make_shared<const DtsUhdRem>(read_rem(f, rem_inputs, bool(bed)));
             }
             if (!emit) continue;
-            if (hoa) {
-                out.hoa.back().gains.push_back(gain);
+            if (gains) {
+                gains->push_back(gain);
+                if (rem_inputs) track->periods.push_back(rem);
                 continue;
             }
             for (unsigned i = 0; i < sources.size(); ++i) {
@@ -292,11 +345,12 @@ struct Object {
             }
         }
         if (!inherited) {
-            if (!hoa) {
+            if ((!hoa && !bed) || rem_inputs) {
                 if (const auto code = f.update(start, smoothing_present, 5)) smoothing = *code;
             }
             if (f.read(1) && !f.bits.skip(f.variable({7, 9, 11, 13}) + 1)) throw truncated;
         }
+        if (track) track->smoothing_code = smoothing;
         for (auto i = base; i < out.sources.size(); ++i) out.sources[i].smoothing_code = smoothing;
     }
 };
@@ -446,6 +500,7 @@ struct DtsUhdObjects::State {
         }
         for (auto& source : result.sources) source.active = active[source.object_id];
         for (auto& field : result.hoa) field.active = active[field.object_id];
+        for (auto& bed : result.beds) bed.active = active[bed.object_id];
         result.groups.reserve(group_order.size());
         for (auto id : group_order) {
             const auto& group = groups.at(id);

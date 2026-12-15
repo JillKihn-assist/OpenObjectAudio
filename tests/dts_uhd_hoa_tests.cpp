@@ -102,7 +102,7 @@ void matrix() {
     auto rem = header(true, {7});
     field(rem, 0, 4);
     rem.put(1, 1);
-    CHECK(DtsUhdObjects{}.parse(rem.data, true, 512).error == "unsupported_dts_uhd_hoa_rendering_exception");
+    CHECK(DtsUhdObjects{}.parse(rem.data, true, 512).error == "short_dts_uhd_object_metadata");
 }
 
 void group_selection() {

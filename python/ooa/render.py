@@ -13,15 +13,15 @@ import ctypes as C
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple, Union
 
-from . import (END, F64, FRAME_OUTPUT_GAINS, I32, I64, OK, OUT_HEADER, P, SCENE_ADAPT_BED, SCENE_CLONEABLE,
-               STAGES, STATUS_NAMES, U32, U64,
+from . import (END, F64, FRAME_LAYOUT_MIXES, FRAME_OUTPUT_GAINS, I32, I64, OK, OUT_HEADER, P,
+               SCENE_ADAPT_BED, SCENE_CLONEABLE, STAGES, STATUS_NAMES, U32, U64,
                Array, CapabilityError, ClosedError, DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, signed,
                sized, speaker, unsigned)
 from .scene import (EDGES, ELEMENT_KINDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDATE_KINDS,
                     CartesianScreen, EndpointStruct, ExtentStruct, FractionStruct, HoaComponentStruct, IamfCurve,
                     IamfCurveStruct, IamfGainSubblockStruct, IamfGainTrackStruct, IamfPositionStruct, NativeFrame,
-                    ObjectParamsStruct, OptionalDouble, OutputGainStruct, PolarScreen, PolarZone, SceneFrame,
-                    ScreenStruct, Vec3, ZoneStruct, screen_struct)
+                    LayoutMix, LayoutMixStruct, MixTermStruct, ObjectParamsStruct, OptionalDouble, OutputGainStruct,
+                    PolarScreen, PolarZone, SceneFrame, ScreenStruct, Vec3, ZoneStruct, screen_struct)
 
 BUFFER_TOO_SMALL = -1
 FRAME_GAIN_SMOOTHING = 1
@@ -109,7 +109,7 @@ class ElementDesc(C.Structure):
                 ("signal_count", U32), ("speakers", Array), ("motions", Array), ("surround_side_pair", U32),
                 ("adm_direct_speaker", C.POINTER(DirectSpeakerDesc)), ("iamf_gains", Array),
                 ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32),
-                ("gain_smoothing", F64), ("reset_gain_history", U32)]
+                ("gain_smoothing", F64), ("reset_gain_history", U32), ("layout_mixes", Array)]
 
 
 class FrameDesc(C.Structure):
@@ -234,6 +234,39 @@ def _fraction(part) -> FractionStruct:
                           unsigned("fraction denominator", part.denominator, 64))
 
 
+def _speaker_array(speakers: Sequence[Speaker], keep: list) -> Array:
+    values = (SpeakerStruct * len(speakers))()
+    for entry, speaker in zip(values, speakers):
+        entry.struct_size = C.sizeof(SpeakerStruct)
+        entry.role = unsigned("speaker role", speaker.role, 32)
+        entry.custom_id = unsigned("speaker custom_id", speaker.custom_id, 32)
+        if speaker.position is not None:
+            entry.position_known = 1
+            entry.azimuth, entry.elevation, entry.distance = speaker.position
+    keep.append(values)
+    return Array(C.cast(values, P), len(values), C.sizeof(SpeakerStruct))
+
+
+def _layout_mix_array(mixes: Sequence[LayoutMix], keep: list) -> Array:
+    values = (LayoutMixStruct * len(mixes))()
+    for entry, mix in zip(values, mixes):
+        entry.struct_size = C.sizeof(LayoutMixStruct)
+        entry.begin = unsigned("mix begin", mix.begin, 32)
+        entry.end = unsigned("mix end", mix.end, 32)
+        entry.extend, entry.fallback = int(mix.extend), int(mix.fallback)
+        entry.speakers = _speaker_array(mix.speakers, keep)
+        terms = (MixTermStruct * len(mix.terms))()
+        for value, term in zip(terms, mix.terms):
+            value.struct_size = C.sizeof(MixTermStruct)
+            value.signal_id = unsigned("mix signal_id", term.signal_id, 64)
+            value.output = unsigned("mix output", term.output, 32)
+            value.gain = term.gain
+        keep.append(terms)
+        entry.terms = Array(C.cast(terms, P), len(terms), C.sizeof(MixTermStruct))
+    keep.append(values)
+    return Array(C.cast(values, P), len(values), C.sizeof(LayoutMixStruct))
+
+
 def create_native(library, frame: SceneFrame) -> NativeFrame:
     """Recreates a Python-owned SceneFrame in libooa (frame_create copies everything)."""
     if frame.binding_unresolved:
@@ -272,17 +305,11 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
         elif desc.gain_smoothing:
             required_flags |= FRAME_GAIN_SMOOTHING
         keep.append(ids)
+        if element.layout_mixes:
+            required_flags |= FRAME_LAYOUT_MIXES
+            desc.layout_mixes = _layout_mix_array(element.layout_mixes, keep)
         if element.kind == "direct_speakers":
-            speakers = (SpeakerStruct * len(element.speakers))()
-            for n, s in enumerate(element.speakers):
-                speakers[n].struct_size = C.sizeof(SpeakerStruct)
-                speakers[n].role = unsigned("speaker role", s.role, 32)
-                speakers[n].custom_id = unsigned("speaker custom_id", s.custom_id, 32)
-                if s.position is not None:
-                    speakers[n].position_known = 1
-                    speakers[n].azimuth, speakers[n].elevation, speakers[n].distance = s.position
-            keep.append(speakers)
-            desc.speakers = Array(C.cast(speakers, P), len(element.speakers), C.sizeof(SpeakerStruct))
+            desc.speakers = _speaker_array(element.speakers, keep)
         elif element.kind == "object":
             updates = [u for u in frame.updates if u.element_id == element.id]
             motions = (Motion * len(updates))()

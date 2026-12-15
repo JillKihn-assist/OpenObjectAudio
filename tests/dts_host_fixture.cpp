@@ -7,6 +7,7 @@
 #include "fixtures/dts_uhd_object_stream.hpp"
 #include "fixtures/dts_uhd_multipoint.hpp"
 #include "fixtures/dts_uhd_groups.hpp"
+#include "fixtures/dts_uhd_bed.hpp"
 #include "fixtures/dts_uhd_hoa.hpp"
 #include "fixtures/dts_uhd_late.hpp"
 #include "fixtures/dts_uhd_metadata_parts.hpp"
@@ -153,6 +154,14 @@ int main(int argc, char** argv) {
     write("movement.dtsuhd", movement({0, 0}), 1);
     write("smooth.dtsuhd", movement({22, 31}), 1);
     write("groups.dtsuhd", dts_uhd_fixture::groups(), 1);
+    using dts_uhd_fixture::BedMix;
+    write("bed.dtsuhd", dts_uhd_fixture::bed(BedMix::five_one), 1);
+    write("bed-71.dtsuhd", dts_uhd_fixture::bed(BedMix::seven_one), 1);
+    write("bed-20.dtsuhd", dts_uhd_fixture::bed(BedMix::stereo), 1);
+    write("bed-10.dtsuhd", dts_uhd_fixture::bed(BedMix::mono), 1);
+    write("bed-mixed.dtsuhd", dts_uhd_fixture::bed(BedMix::mixed), 1);
+    write("bed-rem.dtsuhd", dts_uhd_fixture::bed(BedMix::bed_rem), 1);
+    write("hoa-rem.dtsuhd", dts_uhd_fixture::bed(BedMix::hoa_rem), 1);
     write("hoa.dtsuhd", dts_uhd_fixture::hoa(0, 4), 1);
     write("hoa-mixed.dtsuhd", dts_uhd_fixture::hoa(0, 4, true), 1);
     write("hoa-order2.dtsuhd", dts_uhd_fixture::hoa(0, 9), 1);

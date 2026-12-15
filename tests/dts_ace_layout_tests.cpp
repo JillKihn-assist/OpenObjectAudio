@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/dts/ace_layout.hpp"
 #include "../src/dts/ace.hpp"
+#include "../src/dts/uhd_layout.hpp"
 #include "fixtures/dts_audio.hpp"
 
 #include <iostream>
@@ -66,6 +67,10 @@ void beds() {
     CHECK(seven[4].position->azimuth == 150 && seven[7].position->azimuth == -90);
     const auto upper = read_layout(metadata(15, 0xc000f), 1, 4, 1);
     CHECK(upper.size() == 10 && upper[6].position->elevation == 60 && upper[9].position->azimuth == -135);
+    const auto dual = dts::uhd_layout(0x100b);
+    CHECK(dual.size() == 5 && dual[3].role == lfe && dual[4].role == lfe2);
+    CHECK(!dual[3].position && !dual[4].position);
+    CHECK(dts::uhd_layout(dts::uhd_presets[9]).size() == 12);
 
     for (const bool flags : {false, true}) {
         for (const int gain : {-2, -1, 60}) {
@@ -106,6 +111,8 @@ void invalid() {
     CHECK(failure({1, 0, 0x38}, 1, 0, 0) == "invalid_ace_stream_layout");
     CHECK(failure(metadata(7), 3, 3, 1) == "invalid_ace_stream_layout");
     CHECK(failure(metadata(9), 1, 5, 1) == "invalid_ace_profile2_layout");
+    CHECK(failure(metadata(8), 2, 4, 1) == "unsupported_ace_speaker");
+    CHECK(failure(metadata(10), 4, 9, 2) == "unsupported_ace_speaker");
     CHECK(failure(metadata(14, 0x100b), 1, 1, 2) == "invalid_ace_profile2_layout");
     CHECK(failure(metadata(14, 0), 0, 0, 0) == "invalid_ace_channel_mask");
     CHECK(failure(metadata(15, 0x80000003), 1, 1, 0) == "invalid_ace_channel_mask");

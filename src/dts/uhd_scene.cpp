@@ -3,6 +3,7 @@
 #include <ooa/dts_uhd_xll.hpp>
 
 #include "uhd_fields.hpp"
+#include "uhd_layout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <tuple>
 #include <utility>
 
 namespace ooa {
@@ -34,6 +36,31 @@ std::vector<OutputGain> presentation_gains(const DtsUhdScaleCodes& codes, DtsUhd
     }
     return gains;
 }
+
+// Type 0 and 4 elements can coexist with point objects that reuse their
+// original waveforms. Only the derived planes include the object gain.
+template <class Sample>
+void gain_plane(SignalPlane& plane, std::span<const Sample> input, std::span<const double> gains, unsigned period) {
+    plane.samples.resize(input.size());
+    std::size_t i = 0;
+    for (double gain : gains) {
+        const auto end = i + period;
+        for (; i < end; ++i) plane.samples[i] = static_cast<float>(input[i] * gain);
+    }
+}
+
+SceneElement adapt_bed(const DtsUhdBed& bed, std::span<const std::span<const float>> inputs,
+                       unsigned period, std::vector<SignalPlane>& planes) {
+    DirectSpeakers speakers;
+    speakers.layout = bed.layout;
+    for (unsigned ch = 0; ch < inputs.size(); ++ch) {
+        const SignalId id{65537u + 256u * bed.object_id + ch};
+        speakers.signals.push_back(id);
+        gain_plane(planes.emplace_back(SignalPlane{id, {}}), inputs[ch], bed.gains, period);
+    }
+    return {ElementId{1u + 256u * bed.object_id}, std::move(speakers)};
+}
+
 // The HOA decoder normalizes over the entire basis. Even an empty
 // matrix row is part of that basis, as defined by §7.8.11.18.
 SceneElement adapt_hoa(const DtsUhdHoa& field, std::span<const std::span<const float>> waveforms,
@@ -52,15 +79,65 @@ SceneElement adapt_hoa(const DtsUhdHoa& field, std::span<const std::span<const f
             for (std::size_t i = 0; i < samples.size(); ++i)
                 sum[i] += term.coefficient * samples[i];
         }
-        auto& pcm = planes.emplace_back(SignalPlane{id, {}}).samples;
-        pcm.resize(sum.size());
-        std::size_t i = 0;
-        for (double gain : field.gains) {
-            const auto end = i + period;
-            for (; i < end; ++i) pcm[i] = static_cast<float>(sum[i] * gain);
-        }
+        gain_plane(planes.emplace_back(SignalPlane{id, {}}), std::span<const double>(sum), field.gains, period);
     }
     return {ElementId{1u + 256u * field.object_id}, std::move(scene)};
+}
+
+// §7.8.11.30.2. Sharing is local to one AP, full-band mask and tick.
+// A conflicting pair cancels all sharing declarations for that key.
+using ShareKey = std::tuple<unsigned, unsigned, unsigned>;
+using SharedRem = std::map<ShareKey, const DtsUhdRem*>;
+
+ShareKey share_key(const DtsUhdBed& bed, unsigned tick) {
+    return {bed.presentation_index, bed.channel_mask & ~dts::uhd_lfe_bits, tick};
+}
+
+SharedRem shared_matrices(std::span<const DtsUhdBed> beds) {
+    SharedRem result;
+    for (const auto& bed : beds) {
+        if (!bed.active) continue;
+        for (unsigned tick = 0; tick < bed.rem.periods.size(); ++tick) {
+            const auto* rem = bed.rem.periods[tick].get();
+            if (!rem->share) continue;
+            auto [it, inserted] = result.emplace(share_key(bed, tick), rem);
+            if (!inserted) it->second = nullptr;
+        }
+    }
+    return result;
+}
+
+// Expand from raw XLL columns. In particular, the REM includes the
+// Ambisonics adapter already (§7.8.11.19.1), so it bypasses the ACN planes.
+void bind_mixes(SceneElement& element, const DtsUhdRemTrack& track, std::span<const SignalId> full_band,
+                std::span<const double> gains, unsigned period, const SharedRem& shared,
+                const DtsUhdBed* bed) {
+    for (unsigned t = 0; t < gains.size(); ++t) {
+        const auto* own = track.periods.empty() ? nullptr : track.periods[t].get();
+        const DtsUhdRem* other = nullptr;
+        if (bed && !shared.empty()) {
+            auto it = shared.find(share_key(*bed, t));
+            if (it != shared.end()) {
+                if (own && own->share) own = it->second;
+                else other = it->second;
+            }
+        }
+        const auto append = [&](const DtsUhdRem& rem, bool fallback) {
+            for (const auto& matrix : rem.matrices) {
+                auto& mix = element.layout_mixes.emplace_back();
+                mix.begin = t * period;
+                mix.end = mix.begin + period;
+                mix.extend = matrix.extend;
+                mix.fallback = fallback;
+                mix.layout = matrix.layout;
+                mix.terms.reserve(matrix.terms.size());
+                for (const auto& term : matrix.terms)
+                    mix.terms.push_back({full_band[term.input], term.output, term.coefficient * gains[t]});
+            }
+        };
+        if (own) append(*own, false);
+        if (other) append(*other, true);
+    }
 }
 } // namespace
 
@@ -173,6 +250,10 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
             ids.set(field.object_id);
             field.presentation_index = i;
         }
+        for (auto& bed : part.beds) {
+            ids.set(bed.object_id);
+            bed.presentation_index = i;
+        }
         for (auto& group : part.groups) {
             ids.set(group.id);
             group.presentation_index = i;
@@ -196,6 +277,7 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
             if (objects.index_width != part.index_width) objects.index_width = DtsUhdIndexWidth::automatic;
             std::move(part.sources.begin(), part.sources.end(), std::back_inserter(objects.sources));
             std::move(part.hoa.begin(), part.hoa.end(), std::back_inserter(objects.hoa));
+            std::move(part.beds.begin(), part.beds.end(), std::back_inserter(objects.beds));
             std::move(part.groups.begin(), part.groups.end(), std::back_inserter(objects.groups));
         }
     }
@@ -249,7 +331,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         signals[{signal.chunk_index, signal.channel_index}] = {id, signal.pcm};
     }
 
-    data.elements.reserve(objects.sources.size() + objects.hoa.size());
+    data.elements.reserve(objects.sources.size() + objects.hoa.size() + objects.beds.size());
     ObjectSmoothing smoothing;
     GainHistoryResets resets;
     auto unbound = signals.size();
@@ -291,31 +373,52 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         }
         data.elements.push_back({element, std::move(object)});
     }
-    std::vector<SignalPlane> harmonics;
-    for (const auto& field : objects.hoa) {
+    const unsigned period = 512 * samples_per_tick;
+    std::vector<SignalPlane> derived;
+    const auto shared = shared_matrices(objects.beds);
+    const auto bind_multichannel = [&](const auto& object, unsigned count, const DtsUhdBed* bed,
+                                       auto adapt) -> std::string_view {
         std::array<std::span<const float>, 32> inputs;
-        for (unsigned ch = 0; ch < field.waveform_count; ++ch) {
-            const auto* waveform = bind(field.audio_chunk_index, field.first_waveform + ch);
-            if (!waveform) return {"missing_dts_uhd_object_waveform"};
+        std::array<SignalId, 32> full_band;
+        unsigned columns = 0;
+        for (unsigned ch = 0; ch < count; ++ch) {
+            const auto* waveform = bind(object.audio_chunk_index, object.first_waveform + ch);
+            if (!waveform) return "missing_dts_uhd_object_waveform";
             inputs[ch] = waveform->pcm;
+            if (bed && (bed->layout[ch].role == SpeakerRole::lfe || bed->layout[ch].role == SpeakerRole::lfe2))
+                continue;
+            full_band[columns++] = waveform->signal;
         }
-        if (field.active)
-            data.elements.push_back(adapt_hoa(field, std::span(inputs).first(field.waveform_count),
-                                              512 * samples_per_tick, harmonics));
-    }
+        if (!object.active) return {};
+        if (bed && count > 1 && bed_order_ != DtsUhdBedOrder::mask)
+            return "unsupported_dts_uhd_bed_order";
+        if (!object.rem.periods.empty() && object.rem.smoothing_code != 0u)
+            return "unsupported_dts_uhd_rem_smoothing";
+        auto element = adapt(object, std::span(inputs).first(count), period, derived);
+        if (!object.rem.periods.empty() || (bed && !shared.empty()))
+            bind_mixes(element, object.rem, std::span(full_band).first(columns), object.gains, period, shared, bed);
+        data.elements.push_back(std::move(element));
+        return {};
+    };
+    for (const auto& field : objects.hoa)
+        if (auto error = bind_multichannel(field, field.waveform_count, nullptr, adapt_hoa); !error.empty())
+            return {error};
+    for (const auto& bed : objects.beds)
+        if (auto error = bind_multichannel(bed, static_cast<unsigned>(bed.layout.size()), &bed, adapt_bed);
+            !error.empty()) return {error};
     // Other presentations may own the remaining waveforms in this XLL
     // frame. Keep the selected planes in stream order with their wire IDs.
     const auto all = UINT32_MAX >> (32 - frame.presentations.size());
     if (unbound && (result.presentation_mask == all || frame.presentations.size() == 1) &&
         std::ranges::none_of(readers_, [](const auto& reader) { return reader.skipped_.any(); }))
         return {"unbound_dts_uhd_waveform"};
-    data.planes.reserve(audio.signals.size() + harmonics.size());
+    data.planes.reserve(audio.signals.size() + derived.size());
     for (auto& signal : audio.signals) {
         const auto& wave = signals.at({signal.chunk_index, signal.channel_index});
         if (wave.referenced || selected_.any()) data.planes.push_back({wave.signal, std::move(signal.pcm)});
     }
 
-    std::move(harmonics.begin(), harmonics.end(), std::back_inserter(data.planes));
+    std::move(derived.begin(), derived.end(), std::back_inserter(data.planes));
     auto scene = SceneFrame::create(data, std::move(smoothing), std::move(levels), std::move(resets));
     if (!scene) return {"invalid_dts_uhd_scene"};
     epoch_ = epoch;

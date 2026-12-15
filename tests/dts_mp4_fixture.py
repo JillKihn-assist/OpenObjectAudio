@@ -24,7 +24,7 @@ class Track:
 
 
 def track(path, *, repeat=1, clock=None, edits=(), edit_version=0, presentations=1,
-          waveforms=2, representation=6):
+          waveforms=2, representation=6, channel_mask=0):
     """Edits are (media start ticks, movie duration ticks) at unit speed."""
     raw = Path(path).read_bytes()
     # These synthetic ramps have no embedded syncwords. Both FTOCs and
@@ -42,7 +42,7 @@ def track(path, *, repeat=1, clock=None, edits=(), edit_version=0, presentations
     # to the next transport budget. Count only encoded waveforms.
     payload_code = (waveforms - 1).bit_length() + duration_code + shift
     flags = (base == 48000) << 7 | shift << 5 | representation << 2
-    udts = pack(">BBIB", 4 | duration_code, payload_code << 5 | (presentations - 1), 0, flags)
+    udts = pack(">BBIB", 4 | duration_code, payload_code << 5 | (presentations - 1), channel_mask, flags)
     # Last StreamIndex bit, ExpansionBoxPresent, one IDTagPresent per AP.
     udts += bytes((2 + presentations + 7) // 8)
     return Track(samples * repeat, units * 512 * clock // base, base << shift,

@@ -81,9 +81,9 @@ void usage() {
                  "--dts-native-xll selects a standalone DTS-HD lossless bed without a Core substream.\n"
                  "--dts-native-express [--presentation N] selects an ExSS 0 DTS Express channel bed.\n"
                  "For multiple presentations or assets, select a zero-based presentation (0-7).\n"
-                 "--adapt-bed pans missing DTS-HD bed channels to the target speakers. Stereo omits LFE.\n"
+                 "--adapt-bed pans missing DTS-HD or DTS-UHD bed channels to the target speakers. Stereo omits LFE.\n"
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
-                 "ooa render INPUT.dtsuhd [--dts-uhd] --target LAYOUT [--binaural-filters NAME] "
+                 "ooa render INPUT.dtsuhd [--dts-uhd] --target LAYOUT [--adapt-bed | --binaural-filters NAME] "
                  "--output FILE.wav [--overwrite]\n"
                  "DTS-UHD inspect/render: repeat --dts-object ID for 1 to 32 distinct object or group IDs (0-255).\n"
                  "This implies --dts-uhd and replaces the default selection before active group masks apply.\n"
@@ -95,6 +95,9 @@ void usage() {
                  "requires all type 7 indices at object start. For known encoder conventions, object-defaults\n"
                  "starts new indices at unit radius and zero angles without position fields. point-start reads\n"
                  "initial position fields for each new index. Returning indices retain their own state.\n"
+                 "--dts-bed-order strict|mask implies --dts-uhd. The default, strict, accepts single-channel beds.\n"
+                 "For known multichannel encoders, mask uses Table 7-28 low bit first and left before right.\n"
+                 "Matching rendering exceptions replace the full-band mix before bed adaptation. LFE routes separately.\n"
                  "--dts-scale strict|table-25|text-19 implies --dts-uhd. The default, strict, rejects explicit\n"
                  "presentation scale tables. Choose table-25 for (code - 25) dB or text-19 for (code - 19) dB.\n"
                  "DTS scene render: --ranges FILE [--interval FRAMES] [--max-checkpoints N] exports ordered slices.\n"
@@ -149,6 +152,7 @@ Options parse(int argc, char **argv) {
             "dts-uhd-presentation", po::value<int>(), "zero-based ordinal among selectable DTS-UHD presentations")(
             "dts-source-index", po::value<std::string>(), "DTS-UHD type 7 source index width")(
             "dts-new-points", po::value<std::string>(), "DTS-UHD type 7 late point registration convention")(
+            "dts-bed-order", po::value<std::string>(), "DTS-UHD type 0 bed waveform order")(
             "dts-scale", po::value<std::string>(), "DTS-UHD presentation scale mapping")(
             "dts-object", po::value<std::vector<std::string>>()->composing(), "select a DTS-UHD object or group");
         for (const auto &profile : dts_hd_profiles) flags.add_options()(profile.option, profile.name);
@@ -171,7 +175,7 @@ Options parse(int argc, char **argv) {
             "native-profile", po::value<std::string>(), "native OAMD rendering algorithm")(
             "binaural-filters", po::value(&o.binaural_filters), "named filter set of a binaural render");
     if (render)
-        flags.add_options()("adapt-bed", po::bool_switch(&o.dts.adapt_bed), "adapt DTS-HD bed to target speakers")(
+        flags.add_options()("adapt-bed", po::bool_switch(&o.dts.adapt_bed), "adapt DTS bed to target speakers")(
             "ranges", po::value<std::string>(), "DTS scene PCM ranges after edits")(
             "interval", po::value<int64_t>(), "checkpoint interval in decoded PCM frames")(
             "max-checkpoints", po::value<int64_t>(), "maximum retained checkpoints including the origin");
@@ -186,7 +190,8 @@ Options parse(int argc, char **argv) {
               vars);
     po::notify(vars);
     o.dts_scene = vars.count("dts-uhd") || vars.count("dts-object") || vars.count("dts-uhd-presentation") ||
-                  vars.count("dts-source-index") || vars.count("dts-new-points") || vars.count("dts-scale");
+                  vars.count("dts-source-index") || vars.count("dts-new-points") || vars.count("dts-bed-order") ||
+                  vars.count("dts-scale");
     for (const auto &profile : dts_hd_profiles) {
         if (!vars.count(profile.option)) continue;
         if (o.dts.hd) throw po::error("select one DTS-HD presentation");
@@ -214,6 +219,11 @@ Options parse(int argc, char **argv) {
         if (mode == "object-defaults") o.dts.new_points = OOA_DTS_UHD_NEW_POINT_DEFAULTS;
         else if (mode == "point-start") o.dts.new_points = OOA_DTS_UHD_NEW_POINT_START;
         else if (mode != "strict") throw po::error("--dts-new-points expects strict, object-defaults or point-start");
+    }
+    if (vars.count("dts-bed-order")) {
+        const auto &mode = vars["dts-bed-order"].as<std::string>();
+        if (mode == "mask") o.dts.bed_order = OOA_DTS_UHD_BED_MASK_ORDER;
+        else if (mode != "strict") throw po::error("--dts-bed-order expects strict or mask");
     }
     if (vars.count("dts-scale")) {
         const auto &mode = vars["dts-scale"].as<std::string>();
@@ -277,8 +287,8 @@ Options parse(int argc, char **argv) {
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
     if (render && !targets.contains(o.target)) throw po::error("unknown target layout");
-    if (o.dts.adapt_bed && (!o.dts.hd || o.target == "binaural"))
-        throw po::error("--adapt-bed requires a DTS-HD presentation and speaker target");
+    if (o.dts.adapt_bed && o.target == "binaural")
+        throw po::error("--adapt-bed requires a speaker target");
     if (vars.count("binaural-filters") && (o.target != "binaural" || o.binaural_filters.empty()))
         throw po::error("--binaural-filters names a filter set for --target binaural");
     if (vars.count("native-profile")) {
@@ -570,6 +580,9 @@ bool dts_source_index_supported(const ooa_api_v1 &api, uint32_t mode) {
 bool dts_new_points_supported(const ooa_api_v1 &api, uint32_t mode) {
     return api.abi_minor >= 29 && supports(api, OOA_CAP_DTS_UHD_OBJECTS, mode);
 }
+bool dts_bed_order_supported(const ooa_api_v1 &api) {
+    return api.abi_minor >= 31 && supports(api, OOA_CAP_DTS_UHD_OBJECTS, OOA_DTS_UHD_BED_MASK_ORDER);
+}
 bool dts_scale_supported(const ooa_api_v1 &api, uint32_t mode) {
     return api.abi_minor >= 27 && supports(api, OOA_CAP_DTS_UHD_OBJECTS, mode);
 }
@@ -640,6 +653,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_uhd_object_selection", dts_selection_supported(api)},
                      {"dts_uhd_presentation_selection", dts_uhd_presentation_supported(api)},
                      {"dts_uhd_hoa", api.abi_minor >= 30 && supports(api, OOA_CAP_DTS_UHD_OBJECTS, OOA_DTS_UHD_HOA)},
+                     {"dts_uhd_bed_mask_order", dts_bed_order_supported(api)},
+                     {"dts_uhd_rem", api.abi_minor >= 31 && supports(api, OOA_CAP_DTS_UHD_OBJECTS, OOA_DTS_UHD_REM)},
                      {"dts_uhd_source_index", dts_source_index_supported(api, OOA_DTS_UHD_INDEX_LAST) &&
                                               dts_source_index_supported(api, OOA_DTS_UHD_INDEX_COUNT)},
                      {"dts_uhd_new_points", dts_new_points_supported(api, OOA_DTS_UHD_NEW_POINT_DEFAULTS) &&
@@ -1154,8 +1169,12 @@ bool is_iamf_mp4(const fs::path &path) {
     return false;
 #endif
 }
+void reject_dts_options(const DtsOptions &options) {
+    if (!options.ranges_file.empty()) throw po::error("--ranges requires a DTS track");
+    if (options.adapt_bed) throw po::error("--adapt-bed requires a DTS track");
+}
 int run_iamf(const Options &options) {
-    if (!options.dts.ranges_file.empty()) throw po::error("--ranges requires a DTS object track");
+    reject_dts_options(options.dts);
     if (options.segment) throw po::error("--segment applies to Matroska TrueHD tracks");
     if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
     if (options.programme_text) throw po::error("--programme selects an E-AC-3 programme; use --presentation for IAMF");
@@ -1224,6 +1243,8 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
             throw std::runtime_error("manual --dts-source-index requires libooa ABI 1.26 with DTS-UHD source indexing");
         if (options.dts.new_points && !dts_new_points_supported(api, options.dts.new_points))
             throw std::runtime_error("explicit --dts-new-points requires libooa ABI 1.29 with DTS-UHD point registration");
+        if (options.dts.bed_order && !dts_bed_order_supported(api))
+            throw std::runtime_error("--dts-bed-order mask requires libooa ABI 1.31 with DTS-UHD bed ordering");
         if (options.dts.scale && !dts_scale_supported(api, options.dts.scale))
             throw std::runtime_error("explicit --dts-scale mapping requires libooa ABI 1.27 with DTS-UHD presentation scales");
     }
@@ -1354,7 +1375,7 @@ int main(int argc, char **argv) {
         const auto api = load_api();
         if (!options.input.empty()) {
             if (auto result = dispatch_native(api, options)) return *result;
-            if (!options.dts.ranges_file.empty()) throw po::error("--ranges requires a DTS object track");
+            reject_dts_options(options.dts);
             const auto source = truehd_source(options.input, options.stream, options.command == "tracks",
                                               supports(api, OOA_CAP_TRUEHD_DECODE));
             if (options.segment && source != TruehdSource::container)

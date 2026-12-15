@@ -44,13 +44,13 @@ void raw_units(std::ifstream &file, Next next, Visit visit) {
     }
 }
 
-ooa::DtsUhdSeekIndex build_uhd(std::ifstream &file, const DtsTrack *track, const DtsOptions &options,
-                               ooa_render_config config) {
+ooa::DtsUhdSeekIndex build_uhd(const ooa_api_v1 &api, std::ifstream &file, const DtsTrack *track,
+                               const DtsOptions &options, ooa_render_config config) {
     std::optional<ooa::DtsUhdSeekIndex> index;
     const auto create = [&](uint32_t rate) {
         config.sample_rate = rate;
         index.emplace(config, options.interval, options.max_checkpoints, options.object_ids,
-                      options.source_index, options.scale, options.uhd_presentation, options.new_points);
+                      options.source_index, options.scale, options.uhd_presentation, options.new_points, options.bed_order);
     };
     if (track) {
         const auto &entry = track->entries.front();
@@ -58,8 +58,10 @@ ooa::DtsUhdSeekIndex build_uhd(std::ifstream &file, const DtsTrack *track, const
         std::vector<uint8_t> buffer(entry.max_payload);
         for (size_t i = 0; i < track->samples.size(); ++i) {
             const auto packet = read_dts_sample(file, *track, i, buffer);
-            const auto info = index->append(track->samples[i].offset, packet);
-            check_dts_sample(*track, i, index->sample_rate(), info.sample_count, info.signal_count, index->last_uhd_info());
+            index->append(track->samples[i].offset, packet, [](const auto&...) {},
+                          [&](const ooa_frame_info &frame, const ooa_dts_info &dts) {
+                              check_dts_sample(api, *track, i, frame, dts);
+                          });
         }
     } else {
         ooa::DtsUhdDirectoryProbe probe;
@@ -176,14 +178,14 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     config.profile = OOA_SCENE_PROFILE;
     config.layout = targets.at(target).first;
     if (config.layout == OOA_BINAURAL) config.binaural_filters = filters.c_str();
+    if (options.adapt_bed) config.required_flags = OOA_SCENE_ADAPT_BED;
     std::vector<Window> windows;
     if (!options.hd) {
         if (track) windows = dts_windows(*track, movie_clock);
-        auto index = build_uhd(source, track, options, config);
+        auto index = build_uhd(api, source, track, options, config);
         return export_ranges(index, source, schedule, nullptr, windows, track, nullptr, options, target, filters,
                              wave, report);
     }
-    if (options.adapt_bed) config.required_flags = OOA_SCENE_ADAPT_BED;
     const auto reader = dts_reader_config(api, options);
     std::optional<ooa::DtsHdSeekIndex> index;
     const auto create = [&](uint32_t rate) {

@@ -10,7 +10,7 @@ namespace dts_uhd_fixture {
 // each channel's prediction fields. The matrix case uses the stereo pair.
 inline std::pair<Bytes, Bytes> hoa_xll(unsigned channels, unsigned first_sample = 0) {
     if (channels == 2) return xll(1024, first_sample);
-    if (channels < 3 || channels > 9) throw std::invalid_argument("HOA fixture channel count");
+    if (!channels || channels > 9) throw std::invalid_argument("HOA fixture channel count");
     Bits set, navi;
     set.put(10, 16); // 17-byte header + 5 bytes of segment overhead + 10-byte NAVI.
     set.put(4, channels - 1); set.put(channels, (1u << channels) - 1);

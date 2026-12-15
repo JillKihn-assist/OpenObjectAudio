@@ -415,6 +415,32 @@ class StreamFiles(unittest.TestCase):
             self.invoke(codec, raw, options=opts, reject=True)
         self.invoke('dts-uhd', raw, options=(opt, '1'), reject=True)
 
+    def test_uhd_bed_and_layout_mixes(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        codec, option = 'dts-uhd-objects', '--dts-bed-order'
+        data = (self.src.parent / 'bed-rem.dtsuhd').read_bytes()
+        for args in ((), (option, 'strict'), (option, 'guess'), (option, 'mask', option, 'mask')):
+            self.invoke(codec, data, options=args, reject=True)
+        self.invoke('dts-uhd', data, options=(option, 'mask'), reject=True)
+        rows = self.invoke(codec, data, options=(option, 'mask'))
+        self.assertEqual(len(rows), 3)
+        for au, row in enumerate(rows):
+            bed, = row['beds']
+            self.assertEqual((row['dts_bed_order'], bed['activity_mask']), ('mask', 15))
+            self.assertEqual(bed['speakers'], ['FC', 'FL', 'FR', 'Ls', 'Rs', 'LFE'])
+            self.assertEqual(bed['signals'], [s['signal_id'] for s in row['signals'][6:]])
+            self.assertEqual([m['begin'] for m in bed['layout_mixes']], [0, 512])
+            for tick, mix in enumerate(bed['layout_mixes']):
+                self.assertEqual(mix['speakers'], ['FL', 'FR'])
+                terms = [t for t in mix['terms'] if t['signal_id'] == 770]
+                self.assertEqual(terms, [dict(signal_id=770, output=int(1 <= 2 * au + tick <= 3),
+                                              gain=bed['gains'][tick])])
+                self.assertFalse(any(t['signal_id'] == 774 for t in mix['terms']))
+        raw = (self.src.parent / 'hoa-rem.dtsuhd').read_bytes()
+        for row in self.invoke(codec, raw):
+            field, = row['hoa']
+            self.assertEqual({t['signal_id'] for m in field['layout_mixes'] for t in m['terms']}, {769, 770})
+
     def test_uhd_hoa(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)
         def read(name):

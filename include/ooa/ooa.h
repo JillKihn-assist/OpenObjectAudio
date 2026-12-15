@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 30u
+#define OOA_ABI_MINOR 31u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -371,6 +371,20 @@ typedef struct {
     const float* samples;
     uint32_t sample_count, sample_stride;
 } ooa_signal_view;
+/* ABI 1.31. For one channel bed or HOA element, replace the full-band
+   contribution over [begin,end) samples relative to the frame. Each term
+   names a frame signal and an index in the output speaker array. Its
+   signed linear gain includes the source gain. No LFE in the mix bus. */
+typedef struct {
+    uint32_t struct_size, output;
+    uint64_t signal_id;
+    double gain;
+} ooa_mix_term;
+typedef struct {
+    uint32_t struct_size, begin, end, extend, fallback;
+    ooa_array speakers; /* ooa_speaker, order defines the output indices. */
+    ooa_array terms;    /* ooa_mix_term. Empty represents silence. */
+} ooa_layout_mix;
 /* speakers uses ooa_speaker; slot fields describe native bed instance/role,
    ISF format/ring/one-based number, or dynamic zero-based ordinal. */
 typedef struct {
@@ -405,6 +419,7 @@ typedef struct {
     /* ABI 1.29. Start this object's smoothing from zero at the start
        of this frame, even if its ID occurred in the preceding frame. */
     uint32_t reset_gain_history;
+    ooa_array layout_mixes; /* ABI 1.31. ooa_layout_mix, valid while the frame lives. */
 } ooa_element_view;
 /* PHYSICAL_LINEAR uses Cartesian x right, y front, z up; ADM_POLAR uses
    azimuth in degrees (left positive), elevation in degrees, and distance;
@@ -685,6 +700,7 @@ typedef struct {
     /* ABI 1.29. A reset (1) requires positive gain_smoothing and both
        OOA_FRAME_GAIN_SMOOTHING and OOA_FRAME_RESET_GAIN_HISTORY. */
     uint32_t reset_gain_history;
+    ooa_array layout_mixes; /* ABI 1.31. Requires OOA_FRAME_LAYOUT_MIXES when populated. */
 } ooa_element_desc;
 /* Capability queries for OOA_CAP_DTS_UHD_OBJECTS, OOA_CAP_SCENE_RENDER
    and OOA_CAP_SCENE_BINAURAL accept OOA_FRAME_GAIN_SMOOTHING,
@@ -692,7 +708,10 @@ typedef struct {
    DTS-UHD also accepts one optional selection (OOA_DTS_SELECT_OBJECTS or
    OOA_DTS_SELECT_UHD_PRESENTATION) and at most one flag each from
    OOA_DTS_UHD_INDEX_*, OOA_DTS_UHD_SCALE_* and OOA_DTS_UHD_NEW_POINT_*.
-   Both scene renderers accept OOA_FRAME_OUTPUT_GAINS.
+   DTS-UHD accepts OOA_DTS_UHD_BED_MASK_ORDER and query-only flags
+   OOA_DTS_UHD_HOA and OOA_DTS_UHD_REM.
+   Both scene renderers accept OOA_FRAME_OUTPUT_GAINS and
+   OOA_FRAME_LAYOUT_MIXES in capability queries.
    Speaker scene rendering also accepts OOA_SCENE_ADAPT_BED.
    Older libraries reject unknown required flags. */
 enum {
@@ -773,7 +792,15 @@ enum {
     OOA_FRAME_RESET_GAIN_HISTORY = 16777216u, /* ABI 1.29. Per-object smoothing reset in frame_create. */
     /* ABI 1.30. Query OOA_CAP_DTS_UHD_OBJECTS for type 4 adaptation to
        OOA_HOA. The reader follows the bitstream automatically. */
-    OOA_DTS_UHD_HOA = 33554432u
+    OOA_DTS_UHD_HOA = 33554432u,
+    /* ABI 1.31. Explicit XLL input convention for a channel-mask object.
+       Waveforms follow Table 7-28 in increasing bit order, left before right. */
+    OOA_DTS_UHD_BED_MASK_ORDER = 67108864u,
+    /* Query only. Type 0/4 rendering exceptions with explicit zero smoothing. */
+    OOA_DTS_UHD_REM = 134217728u,
+    /* Query scene rendering or require in ooa_frame_desc for nonempty
+       layout_mixes. Do not set in ooa_render_config. */
+    OOA_FRAME_LAYOUT_MIXES = 268435456u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1499,8 +1526,13 @@ typedef struct {
     /* ABI 1.30. Active content of this AU when decoding the default
        presentation (TS 103 491 Table B-8): 4 HOA, 6 points, 7 mixed.
        Zero for other selections, no active elements or other profiles.
-       uhd_waveform_count excludes derived ACN planes. */
+       uhd_waveform_count excludes derived bed and ACN planes. */
     uint32_t uhd_default_representation;
+    /* ABI 1.31. Table B-5 mask of an active channel-only default mix.
+       When representation is zero a nonzero mask identifies type 0.
+       Check abi_minor >= 31 as well as written_size. This member can
+       occupy the previous structure's tail padding. */
+    uint32_t uhd_default_channel_mask;
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.

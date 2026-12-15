@@ -17,6 +17,12 @@ struct HostElement {
     std::vector<ooa_iamf_gain_track> gain_tracks;
     std::vector<std::vector<ooa_iamf_gain_subblock>> gain_subblocks;
     std::vector<ooa_hoa_component> hoa_components; // An HOA element's, one per signal.
+    struct MixData {
+        std::vector<ooa_speaker> speakers;
+        std::vector<ooa_mix_term> terms;
+    };
+    std::vector<MixData> mix_data;
+    std::vector<ooa_layout_mix> layout_mixes;
 };
 struct HostUpdate {
     ooa_update_view view{};
@@ -180,7 +186,7 @@ constexpr bool dts_uhd_flags(uint32_t flags) {
     constexpr uint32_t scales = OOA_DTS_UHD_SCALE_TABLE_25 | OOA_DTS_UHD_SCALE_TEXT_19;
     constexpr uint32_t choices = OOA_DTS_SELECT_OBJECTS | OOA_DTS_SELECT_UHD_PRESENTATION;
     constexpr uint32_t points = OOA_DTS_UHD_NEW_POINT_DEFAULTS | OOA_DTS_UHD_NEW_POINT_START;
-    return !(flags & ~(indices | scales | choices | points)) &&
+    return !(flags & ~(indices | scales | choices | points | OOA_DTS_UHD_BED_MASK_ORDER)) &&
            (flags & points) != points && (flags & choices) != choices &&
            (flags & indices) != indices && (flags & scales) != scales;
 }

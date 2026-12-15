@@ -96,13 +96,22 @@ class HoaComponentStruct(C.Structure):
     _fields_ = [("struct_size", U32), ("order", U32), ("degree", I32), ("reserved", I32)]
 
 
+class MixTermStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("output", U32), ("signal_id", U64), ("gain", F64)]
+
+
+class LayoutMixStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("begin", U32), ("end", U32), ("extend", U32), ("fallback", U32),
+                ("speakers", Array), ("terms", Array)]
+
+
 class ElementView(C.Structure):
     _fields_ = OUT_HEADER + [
         ("element_id", U64), ("kind", U32), ("surround_side_pair", U32), ("signal_ids", C.POINTER(U64)),
         ("signal_count", U32), ("speakers", Array), ("bed_instance", U32), ("bed_role", U32), ("isf_format", U32),
         ("isf_ring", U32), ("isf_number", U32), ("dynamic_ordinal", U32), ("lfe_bypass", U32), ("joc_row", U32),
         ("iamf_gains", Array), ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32),
-        ("gain_smoothing", F64), ("reset_gain_history", U32)]
+        ("gain_smoothing", F64), ("reset_gain_history", U32), ("layout_mixes", Array)]
 
 
 class UpdateView(C.Structure):
@@ -247,6 +256,25 @@ class HoaComponent:
 
 
 @dataclass(frozen=True)
+class MixTerm:
+    """A frame signal scaled by a signed linear gain and routed to one bus speaker."""
+    signal_id: int
+    output: int  # Zero-based index in LayoutMix.speakers.
+    gain: float
+
+
+@dataclass(frozen=True)
+class LayoutMix:
+    """Full-band replacement for one bed or HOA element over frame-relative samples [begin, end)."""
+    begin: int
+    end: int
+    speakers: Tuple[Speaker, ...]
+    terms: Tuple[MixTerm, ...] = ()  # An empty mix silences this interval.
+    extend: bool = False  # Accept output layouts with additional full-band speakers.
+    fallback: bool = False  # Use only if no primary mix matches.
+
+
+@dataclass(frozen=True)
 class Element:
     id: int
     kind: str  # One of ELEMENT_KINDS.
@@ -262,6 +290,7 @@ class Element:
     hoa_normalization: Optional[str] = None
     gain_smoothing: float = 0.0  # Physical objects: weight of the previous sample's loudspeaker gains.
     reset_gain_history: bool = False  # Start this element's smoothed gains at zero for this frame.
+    layout_mixes: Tuple[LayoutMix, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -491,6 +520,22 @@ def _iamf_gains(gains: Array) -> Tuple[Tuple[IamfGainSubblock, ...], ...]:
     return tuple(tracks)
 
 
+def _speakers(values: Array) -> Tuple[Speaker, ...]:
+    return tuple(speaker(SpeakerStruct.from_address(values.data + i * values.stride)) for i in range(values.count))
+
+
+def _layout_mixes(values: Array) -> Tuple[LayoutMix, ...]:
+    mixes = []
+    for i in range(values.count):
+        mix = LayoutMixStruct.from_address(values.data + i * values.stride)
+        terms = mix.terms
+        entries = (MixTermStruct.from_address(terms.data + n * terms.stride) for n in range(terms.count))
+        mixes.append(LayoutMix(mix.begin, mix.end, _speakers(mix.speakers),
+                               tuple(MixTerm(t.signal_id, t.output, t.gain) for t in entries),
+                               bool(mix.extend), bool(mix.fallback)))
+    return tuple(mixes)
+
+
 def copy_frame(library, frame) -> SceneFrame:
     """Copies a borrowed native frame; the caller keeps and releases its reference."""
     info = sized(FrameInfoStruct)
@@ -512,8 +557,7 @@ def copy_frame(library, frame) -> SceneFrame:
     for i in range(info.element_count):
         e = sized(ElementView)
         _check("frame_element", library.call("frame_element", frame, i, C.addressof(e)))
-        speakers = tuple(speaker(SpeakerStruct.from_address(e.speakers.data + n * e.speakers.stride))
-                         for n in range(e.speakers.count))
+        speakers = _speakers(e.speakers)
         kind = ELEMENT_KINDS[e.kind] if e.kind < len(ELEMENT_KINDS) else str(e.kind)
         direct = _direct_speaker(library, frame, i) if e.kind == ADM_DIRECT_SPEAKER else None
         slot = None
@@ -529,7 +573,8 @@ def copy_frame(library, frame) -> SceneFrame:
         elements.append(Element(e.element_id, kind, tuple(e.signal_ids[n] for n in range(e.signal_count)),
                                 speakers, direct, bool(e.surround_side_pair), slot, _iamf_gains(e.iamf_gains),
                                 components, normalization, e.gain_smoothing if _has_field(e, "gain_smoothing") else 0.0,
-                                _has_field(e, "reset_gain_history") and bool(e.reset_gain_history)))
+                                _has_field(e, "reset_gain_history") and bool(e.reset_gain_history),
+                                _layout_mixes(e.layout_mixes) if _has_field(e, "layout_mixes") else ()))
     updates = []
     for i in range(info.update_count):
         u = sized(UpdateView)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "uhd_config.hpp"
+#include "uhd_layout.hpp"
 
 #include <ooa/bit_reader.hpp>
 
@@ -76,11 +77,19 @@ std::uint32_t speaker_bit(const Speaker& speaker) noexcept {
 
 } // namespace
 
-bool matches_ace_layout(const UhdConfig& config, std::span<const Speaker> layout) noexcept {
-    if (layout.size() != config.waveforms) return false;
+std::uint32_t uhd_channel_mask(std::span<const Speaker> layout) noexcept {
+    if (!validate_layout(layout, LayoutPurpose::source_description)) return 0;
     std::uint32_t mask = 0;
-    for (const auto& speaker : layout) mask |= speaker_bit(speaker);
-    return mask == config.channel_mask;
+    for (const auto& speaker : layout) {
+        const auto bit = speaker_bit(speaker);
+        if (!bit) return 0;
+        mask |= bit;
+    }
+    return mask;
+}
+
+bool matches_ace_layout(const UhdConfig& config, std::span<const Speaker> layout) noexcept {
+    return layout.size() == config.waveforms && config.channel_mask && uhd_channel_mask(layout) == config.channel_mask;
 }
 
 UhdConfigResult parse_uhd_config(std::string_view fourcc, Bytes entry) noexcept {
@@ -138,8 +147,10 @@ UhdConfigResult parse_uhd_config(std::string_view fourcc, Bytes entry) noexcept 
     if ((representation < 3 && !mask) || (representation == 3 && mask != 6) ||
         (representation > 3 && mask))
         return fail("invalid_dts_uhd_channel_mask", base + 2);
-    // ChannelMask describes the default presentation only.
-    if (mask && (config.profile == 2 || config.presentations == 1) &&
+    // B.2.2.2 counts all coded waveforms. Profile 3 beds can share signals
+    // or leave some inactive, so check the default mask and waveform count
+    // independently against the decoded access unit.
+    if (mask && (config.profile == 2 || (representation != 0 && config.presentations == 1)) &&
         std::popcount(mask) != static_cast<int>(config.waveforms))
         return fail("invalid_dts_uhd_waveforms", 16);
 

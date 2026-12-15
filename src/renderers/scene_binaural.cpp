@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "scene_binaural.hpp"
+#include "layout_mix.hpp"
 #include "../nominal_speaker.hpp"
 
 extern "C" {
@@ -560,13 +561,16 @@ RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
     if (!options_) return {RenderError::invalid_layout, {}};
     const auto& info = frame.data().info;
     if (auto error = check_frame(info); error != RenderError::none) return {error, {}};
-    const auto adapted = adapt(frame, layout_);
+    const auto mixed = detail::apply_layout_mixes(frame, layout_, true);
+    if (mixed.error != RenderError::none) return {mixed.error, {}};
+    const auto& source = mixed.frame ? *mixed.frame : frame;
+    const auto adapted = adapt(source, layout_);
     if (adapted.missing_speaker) return {RenderError::missing_speaker, {}, adapted.missing_speaker};
     if (auto error = prepare_filters(); error != RenderError::none) return {error, {}};
     auto& current = *backend_->find(filters());
     const auto* previous = backend_->previous_scene ? backend_->previous_scene : current.scene.get();
     // Select for the two ears, irrespective of the virtual speaker layout.
-    auto result = current.scene->process_continuing(adapted.frame ? *adapted.frame : frame, *previous,
+    auto result = current.scene->process_continuing(adapted.frame ? *adapted.frame : source, *previous,
                                                     frame.output_gain(2));
     if (!result.audio) return result;
     backend_->previous_scene = current.scene.get();

@@ -402,6 +402,33 @@ class WrapperTests(unittest.TestCase):
                 self.library.dts_reader(presentation="uhd_objects", object_ids=[7])
             self.assertEqual(failure.exception.status_name, "unsupported")
 
+    def test_uhd_bed_order_and_layout_mix_capabilities(self):
+        if self.library.abi < (1, 31) and not hasattr(self.library, "can_select_dts_uhd_bed_mask_order"):
+            self.skipTest("installed Python package predates UHD beds")
+        report = self.library.capability_report()
+        available = report["features"]["dts_uhd_objects"]
+        supported = available and self.library.abi >= (1, 31)
+        self.assertEqual(report["dts_uhd_bed_mask_order"], supported)
+        self.assertEqual(self.library.can_select_dts_uhd_bed_mask_order(), supported)
+        self.assertEqual(report["dts_uhd_rem"], supported)
+        self.assertEqual(self.library.can_decode_dts_uhd_rem(), supported)
+        for feature in ("scene_render", "scene_binaural"):
+            self.assertEqual(self.library.can_render_layout_mixes(feature),
+                             report["features"][feature] and self.library.abi >= (1, 31))
+        with self.assertRaises(ValueError):
+            self.library.can_render_layout_mixes("dts_uhd_objects")
+        with self.assertRaises(ValueError):
+            self.library.dts_reader(presentation="uhd_objects", uhd_bed_order="auto")
+        with self.assertRaises(ValueError):
+            self.library.dts_reader(presentation="native_xll_v1", uhd_bed_order="mask")
+        with patch.object(self.library, "abi", (1, 30)):
+            self.assertFalse(self.library.can_select_dts_uhd_bed_mask_order())
+            self.assertFalse(self.library.can_decode_dts_uhd_rem())
+            self.assertFalse(self.library.can_render_layout_mixes())
+            with self.assertRaises(ooa.CapabilityError) as old:
+                self.library.dts_reader(presentation="uhd_objects", uhd_bed_order="mask")
+            self.assertEqual(old.exception.feature, "dts_uhd_bed_mask_order" if available else "dts_uhd_objects")
+
     def test_uhd_hoa_capability(self):
         if self.library.abi < (1, 30) and not hasattr(self.library, "can_decode_dts_uhd_hoa"):
             self.skipTest("installed Python package predates UHD Ambisonics")
@@ -972,6 +999,9 @@ class DtsReaderTests(unittest.TestCase):
                 if cls.library.abi >= (1, 30):
                     cls.hoa = {name: (Path(directory) / f"{name}.dtsuhd").read_bytes() for name in cls.hoa_acns}
                     cls.hoa_mixed = (Path(directory) / "hoa-mixed.dtsuhd").read_bytes()
+                if cls.library.abi >= (1, 31):
+                    cls.uhd_beds = {name: (Path(directory) / f"{name}.dtsuhd").read_bytes() for name in
+                                    ("bed-10", "bed-20", "bed", "bed-71", "bed-mixed", "bed-rem", "hoa-rem")}
 
     def require(self, feature, *, minor=8):
         if not self.features[feature] or self.library.abi[1] < minor:
@@ -1640,6 +1670,128 @@ class DtsReaderTests(unittest.TestCase):
                     self.assertEqual(target.copy(), second.copy())
                     self.assertEqual(target.dts_info(), second.dts_info())
 
+    def test_uhd_bed_channel_mask_and_original_planes(self):
+        self.require("dts_uhd_objects", minor=31)
+        front = ("front_left", "front_right")
+        five = ("centre", *front, "surround_left", "surround_right", "lfe")
+        seven = ("centre", *front, "lfe", "rear_left", "rear_right", "side_left", "side_right")
+        gains = (32768, 23170, 23170, 16423, 16423, 32768)
+        for name, roles, mask in (("bed-10", ("centre",), 1), ("bed-20", front, 6), ("bed", five, 0x3f),
+                                  ("bed-71", seven, 0x7a7), ("bed-mixed", five, 0)):
+            raw = self.uhd_beds[name]
+            if len(roles) > 1:
+                with self.library.dts_reader(presentation="uhd_objects") as strict:
+                    with self.assertRaises(ooa.Error) as rejected:
+                        next(strict.decode([raw]))
+                    self.assertEqual(rejected.exception.status_name, "unsupported")
+            with self.subTest(name=name), self.library.dts_reader(
+                    presentation="uhd_objects", uhd_presentation=0, uhd_scale="table_25",
+                    uhd_bed_order="strict" if len(roles) == 1 else "mask") as reader:
+                records = self.collect_dts(reader.decode([raw]))
+                self.assertEqual(len(records), 3)
+                for au, (_, meta, scene) in enumerate(records):
+                    self.assertEqual((meta.uhd_default_representation, meta.uhd_default_channel_mask),
+                                     (7 if name == "bed-mixed" else 0, mask))
+                    self.assertEqual(meta.uhd_waveform_count, len(roles))
+                    bed, = (e for e in scene.elements if e.kind == "direct_speakers")
+                    self.assertEqual(bed.id, 1793)
+                    self.assertEqual(tuple(s.name for s in bed.speakers), roles)
+                    self.assertEqual(bed.signal_ids, tuple(65537 + 256 * 7 + i for i in range(len(roles))))
+                    if name == "bed-mixed":
+                        point, = (e for e in scene.elements if e.kind == "object")
+                        self.assertEqual((point.id, point.signal_ids), (2817, (769,)))
+                    for i, signal in enumerate(bed.signal_ids):
+                        base = (3000, 9000)[i] if len(roles) == 2 else 1000 * (i + 1)
+                        wave = array.array("f", ((-1 if (t >> i) & 1 else 1) * (base + t) / 32768
+                                                 for t in range(au * 1024, (au + 1) * 1024)))
+                        scaled = array.array("f", (x * gains[au * 2 + j // 512] / 32768 for j, x in enumerate(wave)))
+                        self.assertEqual(scene.plane(769 + i), wave)
+                        self.assertEqual(scene.plane(signal), scaled)
+                    with ooa.render.create_native(self.library, scene) as rebuilt:
+                        self.assertEqual(rebuilt.copy(), scene)
+
+        # A point sharing the first raw waveform needs no channel-order
+        # assumption when the multichannel bed itself is inactive.
+        with self.library.dts_reader(presentation="uhd_objects", object_ids=[11]) as reader:
+            points = self.collect_dts(reader.decode([self.uhd_beds["bed-mixed"]]))
+            self.assertEqual(len(points), 3)
+            for _, meta, scene in points:
+                self.assertEqual((meta.active_ids, meta.uhd_default_channel_mask), ((11,), 0))
+                self.assertEqual(scene.signal_ids, tuple(range(769, 775)))
+                point, = scene.elements
+                self.assertEqual((point.kind, point.signal_ids), ("object", (769,)))
+
+    def test_uhd_rem_inherits_matrix_and_tracks_gain(self):
+        self.require("dts_uhd_objects", minor=31)
+        q, p = 23170 / 32768, 16423 / 32768
+        gains = (1, q, q, p, p, 1)
+        # Each key is (original XLL signal, stereo output). HOA uses the
+        # two encoded signals, the bed omits the LFE from its downmix.
+        for name, matrix in (
+                ("hoa-rem", {(769, 0): 1, (769, 1): -p, (770, 0): q, (770, 1): 1}),
+                ("bed-rem", {(769, 0): q, (769, 1): q, (770, 0): 1, (771, 1): 1,
+                             (772, 0): p, (773, 1): -p})):
+            raw = self.uhd_beds[name]
+            with self.subTest(name=name), self.library.dts_reader(
+                    presentation="uhd_objects", object_ids=[7], uhd_bed_order="mask") as reader:
+                frames = self.collect_dts(reader.decode([raw]))
+                self.assertEqual(len(frames), 3)
+                for au, (_, meta, scene) in enumerate(frames):
+                    self.assertEqual((meta.uhd_default_representation, meta.uhd_default_channel_mask), (0, 0))
+                    element, = scene.elements
+                    self.assertEqual(len(element.layout_mixes), 2)
+                    for i, mix in enumerate(element.layout_mixes):
+                        tick = au * 2 + i
+                        self.assertEqual((mix.begin, mix.end, mix.extend, mix.fallback),
+                                         (i * 512, (i + 1) * 512, False, False))
+                        self.assertEqual([s.name for s in mix.speakers], ["front_left", "front_right"])
+                        reverse = 1 <= tick <= 3
+                        expected = [ooa.scene.MixTerm(signal, out ^ reverse, gain * gains[tick])
+                                    for (signal, out), gain in matrix.items()]
+                        self.assertCountEqual(mix.terms, expected)
+                    with ooa.render.create_native(self.library, scene) as rebuilt:
+                        self.assertEqual(rebuilt.copy(), scene)
+                reader.reset(epoch=8)
+                with next(reader.decode([raw])), reader.clone(0) as branch:
+                    reader.close()
+                    self.assertEqual(self.collect_dts(branch.decode([])), frames[1:])
+
+    def test_uhd_rem_render_uses_raw_waveforms_only_for_matching_layouts(self):
+        self.require("dts_uhd_objects", minor=31)
+        self.require("scene_render")
+        q, p = 23170 / 32768, 16423 / 32768
+        gains = (1, q, q, p, p, 1)
+        for name in ("hoa-rem", "bed-rem"):
+            options = {"uhd_bed_order": "mask"} if name == "bed-rem" else {}
+            with self.subTest(name=name), self.library.dts_reader(presentation="uhd_objects", **options) as reader:
+                a, b, c = reader.decode([self.uhd_beds[name]])
+                with a, b, c, self.library.renderer("2.0", sample_rate=48000) as stereo:
+                    direct = [stereo.process(frame) for frame in (a, b, c)]
+                    copies = [frame.copy() for frame in (a, b, c)]
+                    stereo.reset(0)
+                    self.assertEqual([stereo.process(scene) for scene in copies], direct)
+            for au, (scene, block) in enumerate(zip(copies, direct)):
+                for i in range(1024):
+                    tick = au * 2 + i // 512
+                    if name == "hoa-rem":
+                        x, y = scene.plane(769)[i], scene.plane(770)[i]
+                        left, right = x + q * y, y - p * x
+                    else:
+                        centre, fl, fr, ls, rs = (scene.plane(769 + ch)[i] for ch in range(5))
+                        left, right = fl + q * centre + p * ls, fr + q * centre - p * rs
+                    if 1 <= tick <= 3:
+                        left, right = right, left
+                    self.assertAlmostEqual(block.planes[0][i], left * gains[tick], delta=1e-7)
+                    self.assertAlmostEqual(block.planes[1][i], right * gains[tick], delta=1e-7)
+            # The stereo exception must leave 5.1 and its original LFE intact.
+            with self.library.renderer("5.1", sample_rate=48000) as surround:
+                actual = [surround.process(scene) for scene in copies]
+                surround.reset(0)
+                original = self.uhd_beds["bed"] if name == "bed-rem" else self.hoa["hoa-matrix"]
+                with self.library.dts_reader(presentation="uhd_objects", **options) as reader:
+                    self.assertEqual([surround.process(s) for _, _, s in self.collect_dts(reader.decode([original]))],
+                                     actual)
+
     @classmethod
     def hoa_reference(cls, name, start):
         # TS 103 491 Tables 5-1 and 7-31. Work from the fixture's signed
@@ -1788,6 +1940,8 @@ class DtsReaderTests(unittest.TestCase):
                                             uhd_waveform_count=2)
                 if self.library.abi >= (1, 30):
                     expected_info = replace(expected_info, uhd_default_representation=6)
+                if self.library.abi >= (1, 31):
+                    expected_info = replace(expected_info, uhd_default_channel_mask=0)
                 self.assertEqual(frame.dts_info(), expected_info)
                 self.assertEqual(frame.info().source_byte_offset, 83 + n * size)
                 start = n * 1024 - 512
@@ -2812,6 +2966,42 @@ class SceneTests(unittest.TestCase):
             reference = source.process(replace(frame, start_sample=3))
         with branch:
             self.assertEqual(branch.process(replace(frame, epoch=9, start_sample=3)), reference)
+
+    def test_layout_mix_candidates_gaps_silence_and_legacy_rejection(self):
+        S = ooa.scene
+        if self.library.abi < (1, 31) and not hasattr(S.Element, "layout_mixes"):
+            self.skipTest("installed Python package predates layout mixes")
+        left = ooa.Speaker(0, "front_left", 0, None)
+        right = ooa.Speaker(1, "front_right", 0, None)
+        mixes = (
+            S.LayoutMix(0, 1, (right,), (S.MixTerm(12, 0, -1),), extend=True, fallback=True),
+            S.LayoutMix(0, 1, (left, right), (S.MixTerm(12, 0, -0.5), S.MixTerm(11, 1, 0.25))),
+            S.LayoutMix(1, 2, (left, right)),
+            S.LayoutMix(2, 3, (right,), (S.MixTerm(12, 0, 0.5),), extend=True, fallback=True),
+        )
+        bed = S.Element(1, "direct_speakers", (11,), (left,), layout_mixes=mixes)
+        planes = (array.array("f", (1, 2, 3, 4)), array.array("f", (2, 4, 6, 8)))
+        scene = S.SceneFrame(0, 48000, -40, 4, (0, 4), (11, 12), planes, (bed,))
+        if self.library.abi < (1, 31):
+            with self.assertRaises(ooa.Error) as rejected:
+                ooa.render.create_native(self.library, scene)
+            self.assertEqual(rejected.exception.status_name, "unsupported")
+            return
+        with ooa.render.create_native(self.library, scene) as native:
+            restored = native.copy()
+        self.assertEqual(restored, scene)
+        for term in (S.MixTerm(12 + 2**64, 0, 1), S.MixTerm(12, 2**32, 1)):
+            invalid = replace(mixes[0], terms=(term,))
+            invalid_bed = replace(bed, layout_mixes=(invalid,))
+            with self.assertRaises(ValueError):
+                ooa.render.create_native(self.library, replace(scene, elements=(invalid_bed,)))
+        if self.library.can_render_layout_mixes():
+            for layout, expected in (("2.0", [[-1, 0, 0, 4], [0.25, 0, 3, 0]]),
+                                     ("5.1", [[0, 2, 0, 4], [-2, 0, 3, 0]])):
+                with self.library.renderer(layout, sample_rate=48000) as renderer:
+                    block = renderer.process(restored)
+                    self.assertEqual([list(p) for p in block.planes[:2]], expected)
+                    self.assertFalse(any(any(plane) for plane in block.planes[2:]))
 
     def test_reset_gain_history_only_restarts_the_marked_object(self):
         scene = ooa.scene

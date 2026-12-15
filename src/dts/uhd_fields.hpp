@@ -12,15 +12,17 @@
 namespace ooa::dts {
 
 // ETSI TS 103 491 V1.2.1 §5.2.3.1. Prefixes 0, 10, 110, 111 select
-// consecutive ranges. Each preceding range contributes its full capacity.
-inline std::optional<unsigned> variable(BitReader& bits, std::array<unsigned, 4> widths) noexcept {
+// widths. With the default flag each preceding range adds its capacity.
+// The REM mask uses the width alone (Table 7-36).
+inline std::optional<unsigned> variable(BitReader& bits, std::array<unsigned, 4> widths,
+                                        bool add_offset = true) noexcept {
     std::uint64_t offset = 0;
     unsigned tier = 0;
     std::uint64_t value;
     while (tier < 3) {
         if (!bits.read(1, value)) return {};
         if (!value) break;
-        offset += std::uint64_t{1} << widths[tier];
+        if (add_offset) offset += std::uint64_t{1} << widths[tier];
         ++tier;
     }
     // An explicit object mask can use a full 32-bit final tier.

@@ -24,6 +24,7 @@ class DtsSeekTests(unittest.TestCase):
         cls.scale = caps["dts_uhd_presentation_scale"]
         cls.presentations = caps["dts_uhd_presentation_selection"]
         cls.hoa = caps["dts_uhd_hoa"]
+        cls.bed = caps["dts_uhd_bed_mask_order"]
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -47,12 +48,14 @@ class DtsSeekTests(unittest.TestCase):
         return wave[offset:offset+size], wav_payload(self.wav), rows(self.report.read_text(encoding="utf-8"))
 
     def compare(self, source, cuts, *options, target="5.1.2", rate=48000, seek=(), object_ids=(),
-                source_index=None, scale=None, presentation=None, new_points=None):
+                source_index=None, scale=None, presentation=None, new_points=None, bed_order=None):
         options += tuple(f"--dts-object={value}" for value in object_ids)
         if source_index:
             options += ("--dts-source-index", source_index)
         if new_points:
             options += ("--dts-new-points", new_points)
+        if bed_order:
+            options += ("--dts-bed-order", bed_order)
         if scale:
             options += ("--dts-scale", scale)
         if presentation is not None:
@@ -68,6 +71,7 @@ class DtsSeekTests(unittest.TestCase):
             self.assertEqual(header.get("dts_object_ids"), list(object_ids) or None)
             self.assertEqual(header.get("dts_source_index"), source_index)
             self.assertEqual(header.get("dts_new_points"), new_points)
+            self.assertEqual(header.get("dts_bed_order"), bed_order)
             self.assertEqual(header.get("dts_scale"), scale)
             self.assertEqual(header.get("dts_uhd_presentation"), presentation)
         self.assertEqual(actual_fmt, fmt)
@@ -188,10 +192,10 @@ class DtsSeekTests(unittest.TestCase):
                 self.assertEqual([r["checkpoint_frame"] for r in ranges], [2560, 512, 2560, 0, 2560])
 
     def compare_edited_to_raw(self, raw, edited, cuts, first_checkpoint, scale=None, *,
-                              object_ids=(), presentation=None, fragment_size=4, new_points=None):
+                              object_ids=(), presentation=None, fragment_size=4, new_points=None, bed_order=None):
         # Apply the edit and range cuts to the raw render on a shared 48 kHz clock.
         options = dict(presentation=presentation, object_ids=object_ids, scale=scale,
-                       new_points=new_points, seek=("--interval", "512"))
+                       new_points=new_points, bed_order=bed_order, seek=("--interval", "512"))
         for target, channels in (("5.1.2", 8), ("binaural", 2)):
             if target == "binaural" and not self.features["scene_binaural"]:
                 continue
@@ -207,6 +211,55 @@ class DtsSeekTests(unittest.TestCase):
                     self.assertEqual(requests[0]["checkpoint_frame"], first_checkpoint)
                     self.assertEqual(wav_payload(self.wav),
                                      b"".join(clip(expected, a, a + n, channels) for a, n in cuts))
+
+    def test_validate_entry_before_attempting_stereo_routing(self):
+        if not self.bed:
+            self.skipTest("requires DTS-UHD channel beds")
+        # A centre-only bed has no route to strict stereo. Its contradictory
+        # channelcount must be diagnosed at the same byte with either reader.
+        bad = track(self.work / "bed-10.dtsuhd", waveforms=2, representation=0, channel_mask=1)
+        self.ranges.write_text("0 1\n", encoding="ascii")
+        for fragmented in (False, True):
+            data, offsets = mp4(bad, fragmented=fragmented)
+            self.movie.write_bytes(data)
+            for action in (("inspect", self.movie),
+                           ("render", self.movie, "--target", "2.0", "--ranges", self.ranges, "-o", self.wav)):
+                error = self.reject(*action)
+                self.assertIn(f"disagrees with udts at byte {offsets[0][0]}", error)
+
+    def test_uhd_bed_order_and_stereo_exception_checkpoints(self):
+        self.ranges.write_text("0 1\n", encoding="ascii")
+        if not self.bed:
+            self.reject("render", self.smooth, "--target", "2.0", "--ranges", self.ranges,
+                        "--dts-bed-order", "mask", "-o", self.wav)
+            return
+        # AU 1 inherits the reversed output matrix. AU 2 restores the
+        # original matrix and changes gain midway through the frame.
+        cuts = [(1024, 768), (511, 3), (2047, 3), (2559, 2), (0, 3072), (1024, 768)]
+        for name in ("bed", "bed-rem", "hoa-rem"):
+            with self.subTest(name=name):
+                path = self.work / f"{name}.dtsuhd"
+                options = ("--adapt-bed",) if name == "bed" else ()
+                order = None if name == "hoa-rem" else "mask"
+                ranges, _ = self.compare(path, cuts, *options, target="2.0",
+                                         bed_order=order, seek=("--interval", "1024"))
+                self.assertEqual(ranges[0]["checkpoint_frame"], 1024)
+                expected = wav_payload(self.wav)
+                t = track(path, waveforms=6, representation=0, channel_mask=0x3f) if order else track(path, representation=4)
+                self.movie.write_bytes(mp4(t, fragmented=True)[0])
+                self.compare(self.movie, cuts, *options, target="2.0", bed_order=order)
+                self.assertEqual(wav_payload(self.wav), expected)
+
+        raw = self.work / "repeated.dtsuhd"
+        raw.write_bytes((self.work / "bed-rem.dtsuhd").read_bytes() * 2)
+        edited = track(raw, waveforms=6, representation=0, channel_mask=0x3f,
+                       edits=((384, 1152), (2560, 2048), (5376, 768)))
+        cuts = [(2688, 448), (127, 2), (1151, 2), (1663, 513), (3199, 2), (0, 3968), (2688, 448)]
+        self.compare_edited_to_raw(raw, edited, cuts, 4096, bed_order="mask", fragment_size=3)
+
+        self.movie.write_bytes(mp4(track(raw, waveforms=6, representation=0, channel_mask=0x627))[0])
+        self.reject("render", self.movie, "--target", "5.1.2", "--dts-bed-order", "mask",
+                    "--ranges", self.ranges, "-o", self.wav, "--overwrite")
 
     def test_ambix_gain_and_shared_waveform_across_edits(self):
         if not self.hoa:
@@ -335,6 +388,7 @@ class DtsSeekTests(unittest.TestCase):
         result = subprocess.run([cli, *args], capture_output=True, text=True)
         self.assertIn(result.returncode, (1, 2), (args, result.stderr))
         self.assertEqual({p: p.read_bytes() for p in self.work.iterdir()}, before)
+        return result.stderr
 
     def test_reject_invalid_ranges_and_preserve_outputs(self):
         # Only 448 samples are visible, even though the source contains 1024.

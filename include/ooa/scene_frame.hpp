@@ -290,9 +290,25 @@ struct HoaScene {
     return {signal, static_cast<std::uint32_t>(n), static_cast<std::int32_t>(acn - n * (n + 1))};
 }
 
+// Layout-specific replacement of an element's full-band output. Each
+// term maps a frame signal directly to one index in the named bus.
+struct LayoutMixTerm {
+    SignalId signal{};
+    std::uint32_t output{};
+    double gain{};
+};
+
+struct LayoutMix {
+    std::uint32_t begin{}, end{}; // Half-open sample offsets within this frame.
+    bool extend{}, fallback{};    // Accept supersets; defer to a primary match.
+    SpeakerLayout layout;
+    std::vector<LayoutMixTerm> terms;
+};
+
 struct SceneElement {
     ElementId id{};
     std::variant<MonoObject, DirectSpeakers, AdmDirectSpeaker, HoaScene> content;
+    std::vector<LayoutMix> layout_mixes{};
 };
 
 struct NativeBlob {
@@ -320,7 +336,8 @@ enum class FrameError {
     none, invalid_sample_rate, invalid_interval, invalid_codec_range,
     invalid_signal_id, duplicate_signal_id, invalid_pcm_length, nonfinite_pcm,
     invalid_element_id, duplicate_element_id, unknown_signal, invalid_bed,
-    invalid_motion, conflicting_update, invalid_blob, invalid_adm_direct_speaker, invalid_hoa, invalid_output_gains
+    invalid_motion, conflicting_update, invalid_blob, invalid_adm_direct_speaker, invalid_hoa, invalid_output_gains,
+    invalid_layout_mix
 };
 
 class SceneFrame;

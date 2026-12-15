@@ -15,6 +15,7 @@ from dts_mp4_fixture import mp4, pcm_track, track
 
 
 GAIN = 23170 / 32768  # Q15 gain code 54 on waveform 0; waveform 1 is at unity.
+TICK_GAINS = (1, GAIN, GAIN, 16423 / 32768, 16423 / 32768, 1)
 BED_714 = [(0, "front_left"), (1, "front_right"), (2, "centre"), (3, "lfe"),
            (6, "side_left"), (7, "side_right"), (8, "rear_left"), (9, "rear_right"),
            (10, "top_front_left"), (11, "top_front_right"), (16, "top_rear_left"), (17, "top_rear_right")]
@@ -70,6 +71,13 @@ def source_pair(i, gain=GAIN):
     return second, first
 
 
+def xll_inputs(count, i):
+    """Unscaled XLL samples shared by the channel-bed and AmbiX vectors."""
+    if count == 2:
+        return source_pair(i, gain=1)[::-1]
+    return [(-1 if (i >> c) & 1 else 1) * (1000 * (c + 1) + i) / 32768 for c in range(count)]
+
+
 # ACNs carried in XLL order. The custom two-channel matrix supplies W,Y,X.
 HOA_INPUTS = {"hoa": (0, 1, 2, 3), "hoa-order2": tuple(range(9)),
               "hoa-b-horizontal": (0, 3, 1), "hoa-b": (0, 3, 1, 2),
@@ -78,15 +86,14 @@ HOA_INPUTS = {"hoa": (0, 1, 2, 3), "hoa-order2": tuple(range(9)),
 
 
 def ambix_sample(name, i):
-    gain = (1, GAIN, GAIN, 16423 / 32768, 16423 / 32768, 1)[i // 512]
+    gain = TICK_GAINS[i // 512]
     if name == "hoa-matrix":
         b, a = source_pair(i, gain=1)
         return [gain * v / 32768 for v in (32846 * (a + b), 46340 * (a - b), 0, -32846 * b)]
     acns = HOA_INPUTS[name]
     out = [0.0] * (4 if len(acns) <= 4 else 9)
-    for channel, acn in enumerate(acns):
-        sign = -1 if (i >> channel) & 1 else 1
-        out[acn] = sign * (1000 * (channel + 1) + i) / 32768 * gain
+    for acn, sample in zip(acns, xll_inputs(len(acns), i)):
+        out[acn] = sample * gain
     if name.startswith("hoa-b"):
         out[0] *= 62725 / 32768  # TS 103 491 Table 5-1, SQRT2Q1DOT15.
     return out
@@ -522,9 +529,10 @@ class DtsCliTests(unittest.TestCase):
     def test_hd_option_scope(self):
         path = self.work / "d3.dts"
         self.invoke("inspect", path, "--dts-hd-objects", "--adapt-bed", code=2)
-        for flags in ((), ("--dts-uhd",), ("--dts-object", "1")):
-            self.invoke("render", self.objects, *flags, "--adapt-bed", "--target", "2.0", "-o", self.wav,
-                        code=2)
+        self.invoke("render", Path(__file__).with_name("c_api_room.ec3"), "--adapt-bed",
+                    "--target", "2.0", "-o", self.wav, code=2)
+        self.invoke("render", self.objects, "--dts-uhd", "--adapt-bed", "--target", "binaural",
+                    "-o", self.wav, code=2)
         self.invoke("render", path, "--dts-native-objects", "--adapt-bed", "--target", "binaural",
                     "-o", self.wav, code=2)
         self.invoke("inspect", path, "--dts-hd-objects", "--dts-hd-mode1", code=2)
@@ -910,6 +918,142 @@ class DtsCliTests(unittest.TestCase):
             self.assertFalse(refused.stdout)
             diagnostic = json.loads(refused.stderr.splitlines()[0])
             self.assertEqual((diagnostic["status"], diagnostic["au"], diagnostic["byte"]), (-4, 0, 0))
+
+    def test_uhd_bed_order_scope_and_strict_default(self):
+        flag = "--dts-bed-order"
+        for args in ((), ("unknown",), ("strict", flag, "mask"), ("strict", "--dts-native-objects"),
+                     ("mask", "--presentation", "0")):
+            with self.subTest(args=args):
+                self.invoke("inspect", self.objects, flag, *args, code=2)
+        self.invoke("tracks", self.objects, flag, "mask", code=2)
+        self.invoke("decode", self.objects, flag, "mask", "--scene", "-o", self.wav, code=2)
+        self.invoke("inspect", Path(__file__).with_name("c_api_room.ec3"), flag, "strict", code=1)
+        supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 31
+        self.assertIs(self.caps["dts_uhd_bed_mask_order"], supported)
+        self.assertIs(self.caps["dts_uhd_rem"], supported)
+        if not supported:
+            self.assertFalse(self.invoke("inspect", self.objects, flag, "mask", code=1).stdout)
+            return
+        mono = self.work / "bed-10.dtsuhd"
+        self.assertEqual(self.invoke("inspect", mono, flag, "strict").stdout, self.invoke("inspect", mono).stdout)
+        # A solo point needs no ordering convention for the inactive bed.
+        solo = self.invoke("inspect", self.work / "bed-mixed.dtsuhd", "--dts-object", "11")
+        frames = [r for r in rows(solo.stdout) if r["type"] == "frame"]
+        self.assertEqual([r["dts_active_ids"] for r in frames], [[11]] * 3)
+        for frame in frames:
+            self.assertNotIn("uhd_default_channel_mask", frame)
+            self.assertNotIn("uhd_default_representation", frame)
+        for args in ((), (flag, "strict")):
+            result = self.invoke("inspect", self.work / "bed.dtsuhd", *args, code=1)
+            error = json.loads(result.stderr.splitlines()[0])
+            self.assertEqual((error["status"], error["au"], error["byte"]), (-4, 0, 0))
+            self.assertFalse(result.stdout)
+
+    def test_uhd_bed_speaker_identity_and_gain(self):
+        if not self.caps["dts_uhd_bed_mask_order"]:
+            self.skipTest("requires DTS-UHD channel beds")
+        # Table 7-28 orders C ahead of L/R. For 7.1 the rears precede
+        # the sides. The single-speaker bits below use Table B-5 instead.
+        cases = (("bed-10", "5.1", [2], 1), ("bed-20", "2.0", [0, 1], 6),
+                 ("bed", "5.1", [2, 0, 1, 4, 5, 3], 0x3f),
+                 ("bed-71", "7.1.2", [2, 0, 1, 3, 8, 9, 6, 7], 0x7a7),
+                 ("bed-mixed", "5.1", [2, 0, 1, 4, 5, 3], None))
+        for name, target, roles, mask in cases:
+            with self.subTest(bed=name):
+                path = self.work / f"{name}.dtsuhd"
+                args = () if len(roles) == 1 else ("--dts-bed-order", "mask")
+                report = rows(self.invoke("inspect", path, *args).stdout)
+                self.assertEqual(report[0].get("dts_bed_order"), "mask" if args else None)
+                frames = [r for r in report if r["type"] == "frame"]
+                self.assertEqual([f["start_sample"] for f in frames], [0, 1024, 2048])
+                wires = [769 + c for c in range(len(roles))]
+                scaled = [65537 + 7 * 256 + c for c in range(len(roles))]
+                for frame in frames:
+                    self.assertEqual(frame["uhd_default_representation"], 7 if mask is None else 0)
+                    if mask is not None:
+                        self.assertEqual(frame["uhd_default_channel_mask"], mask)
+                    self.assertEqual(frame["uhd_waveform_count"], len(wires))
+                    self.assertEqual(frame["signal_ids"], wires + scaled)
+                    elements = {e["id"]: e for e in frame["elements"]}
+                    bed = elements[1793]
+                    self.assertEqual((bed["kind"], bed["signals"]), (0, scaled))
+                    self.assertEqual([s["role"] for s in bed["speakers"]], roles)
+                    self.assertNotIn("layout_mixes", bed)
+                    if mask is None:
+                        self.assertEqual(elements[2817]["signals"], [769])
+                if not self.features["scene_render"]:
+                    continue
+                _, segment, pcm = self.render(path, target, *args)
+                outputs = [s["role"] for s in segment["speakers"]]
+                self.assertTrue(set(roles).issubset(outputs))
+                self.assertEqual([len(p) for p in pcm], [3072] * sum(map(int, target.split("."))))
+                for i, samples in enumerate(zip(*pcm)):
+                    inputs = xll_inputs(len(wires), i)
+                    expected = {role: value * TICK_GAINS[i // 512] for role, value in zip(roles, inputs)}
+                    if mask is None:
+                        expected[0] += inputs[0]  # The shared point keeps unity gain.
+                    error = max(abs(sample - expected.get(role, 0)) for role, sample in zip(outputs, samples))
+                    self.assertLess(error, 1e-7, f"sample {i}")
+
+    def test_uhd_missing_bed_roles_use_explicit_adaptation(self):
+        if not (self.caps["dts_uhd_bed_mask_order"] and self.caps["scene_adapt_bed"]):
+            self.skipTest("requires DTS-UHD bed adaptation")
+        path = self.work / "bed.dtsuhd"
+        args = ("--dts-bed-order", "mask")
+        self.invoke("render", path, *args, "--target", "2.0", "-o", self.wav, code=1)
+        _, segment, stereo = self.render(path, "2.0", *args, "--adapt-bed")
+        self.assertTrue(segment["adapt_bed"])
+        self.assertEqual([len(p) for p in stereo], [3072, 3072])
+        for i, samples in enumerate(zip(*stereo)):
+            centre, left, right, sl, sr, _ = xll_inputs(6, i)
+            for sample, direct, surround in zip(samples, (left, right), (sl, sr)):
+                value = direct + (centre + surround) / math.sqrt(2)
+                self.assertAlmostEqual(sample, value * TICK_GAINS[i // 512], delta=1e-7)
+
+    def test_uhd_rendering_exceptions_use_original_waveforms(self):
+        if not self.caps["dts_uhd_rem"]:
+            self.skipTest("requires DTS-UHD rendering exceptions")
+        p = 16423 / 32768
+        # Each row routes an original XLL waveform into the stereo bus.
+        for name, plain, matrix in (("bed-rem", "bed", ((GAIN, GAIN), (1, 0), (0, 1), (p, 0), (0, -p))),
+                                    ("hoa-rem", "hoa-matrix", ((1, -p), (GAIN, 1)))):
+            with self.subTest(name=name):
+                path = self.work / f"{name}.dtsuhd"
+                bed = name == "bed-rem"
+                args = ("--dts-bed-order", "mask") if bed else ()
+                frames = [r for r in rows(self.invoke("inspect", path, *args).stdout) if r["type"] == "frame"]
+                self.assertEqual(len(frames), 3)
+                for au, frame in enumerate(frames):
+                    element, = frame["elements"]
+                    mixes = element["layout_mixes"]
+                    self.assertEqual([(m["begin"], m["end"]) for m in mixes], [(0, 512), (512, 1024)])
+                    for tick, mix in enumerate(mixes, start=2 * au):
+                        self.assertEqual([s["role"] for s in mix["speakers"]], [0, 1])
+                        self.assertFalse(mix["extend"] or mix["fallback"])
+                        # The exchange at tick 1 is held for both ticks of AU 1.
+                        swap = 1 <= tick <= 3
+                        expected = {(769 + c, output ^ swap): gain * TICK_GAINS[tick]
+                                    for c, pair in enumerate(matrix) for output, gain in enumerate(pair) if gain}
+                        self.assertEqual({(t["signal_id"], t["output"]): t["gain"] for t in mix["terms"]}, expected)
+                if not self.features["scene_render"]:
+                    continue
+                rendered, _, pcm = self.render(path, "2.0", *args)
+                self.assertEqual([r["elements"] for r in rendered if r["type"] == "frame"],
+                                 [r["elements"] for r in frames])
+                self.assertEqual([len(plane) for plane in pcm], [3072, 3072])
+                for i, samples in enumerate(zip(*pcm)):
+                    tick = i // 512
+                    values = xll_inputs(6 if bed else 2, i)
+                    stereo = [TICK_GAINS[tick] * sum(x * w for x, w in zip(values, weights))
+                              for weights in zip(*matrix)]
+                    if 1 <= tick <= 3:
+                        stereo.reverse()
+                    self.assertLess(max(abs(a - b) for a, b in zip(samples, stereo)), 1e-7, f"sample {i}")
+                # A matching exception supersedes bed adaptation. Other
+                # layouts retain the standard mix, including an independent LFE.
+                self.assertEqual(self.render(path, "2.0", *args, "--adapt-bed")[2], pcm)
+                normal = self.render(self.work / f"{plain}.dtsuhd", "5.1", *args)[2]
+                self.assertEqual(self.render(path, "5.1", *args)[2], normal)
 
     def test_hoa_signal_identities_and_speaker_mix(self):
         supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 30

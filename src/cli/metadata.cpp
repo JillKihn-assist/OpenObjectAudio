@@ -134,11 +134,14 @@ uint64_t ordered_mask(const std::vector<uint32_t> &roles) {
     }
     return mask;
 }
+template <class T> static const T &array_entry(ooa_array list, uint32_t index) {
+    const auto *data = static_cast<const unsigned char *>(list.data);
+    return *reinterpret_cast<const T *>(data + size_t(index) * list.stride);
+}
 array speaker_list(ooa_array list) {
     array result;
-    auto data = static_cast<const unsigned char *>(list.data);
     for (uint32_t i = 0; i < list.count; ++i)
-        result.push_back(speaker(*reinterpret_cast<const ooa_speaker *>(data + size_t(i) * list.stride)));
+        result.push_back(speaker(array_entry<ooa_speaker>(list, i)));
     return result;
 }
 value slot(const ooa_slot &s) {
@@ -179,6 +182,21 @@ namespace {
 value number(double x) {
     if (std::isfinite(x)) return value(x);
     return value(std::isnan(x) ? "nan" : (x < 0 ? "-inf" : "+inf"));
+}
+array layout_mixes(ooa_array list) {
+    array mixes;
+    for (uint32_t i = 0; i < list.count; ++i) {
+        const auto &mix = array_entry<ooa_layout_mix>(list, i);
+        array terms;
+        for (uint32_t j = 0; j < mix.terms.count; ++j) {
+            const auto &term = array_entry<ooa_mix_term>(mix.terms, j);
+            terms.emplace_back(object{{"signal_id", term.signal_id}, {"output", term.output}, {"gain", number(term.gain)}});
+        }
+        mixes.emplace_back(object{{"begin", mix.begin}, {"end", mix.end}, {"extend", bool(mix.extend)},
+                                   {"fallback", bool(mix.fallback)}, {"speakers", speaker_list(mix.speakers)},
+                                   {"terms", std::move(terms)}});
+    }
+    return mixes;
 }
 value property(ooa_value v) {
     return object{{"origin", v.origin}, {"value", v.present ? number(v.value) : value(nullptr)}};
@@ -278,9 +296,8 @@ object frame_metadata(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_f
             auto &element = elements.back().as_object();
             element["hoa_normalization"] = e.hoa_normalization < std::size(names) ? names[e.hoa_normalization] : "unknown";
             array components;
-            const auto *data = static_cast<const unsigned char *>(e.hoa_components.data);
             for (uint32_t j = 0; j < e.hoa_components.count; ++j) {
-                const auto &c = *reinterpret_cast<const ooa_hoa_component *>(data + size_t(j) * e.hoa_components.stride);
+                const auto &c = array_entry<ooa_hoa_component>(e.hoa_components, j);
                 const auto n = static_cast<int>(c.order);
                 components.emplace_back(object{{"signal_id", e.signal_ids[j]}, {"order", c.order},
                                                {"degree", c.degree}, {"acn", n * (n + 1) + c.degree}});
@@ -293,6 +310,8 @@ object frame_metadata(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_f
         if (e.written_size >= offsetof(ooa_element_view, reset_gain_history) + sizeof(e.reset_gain_history) &&
             e.reset_gain_history)
             elements.back().as_object()["reset_gain_history"] = true;
+        if (e.written_size >= offsetof(ooa_element_view, layout_mixes) + sizeof(e.layout_mixes) && e.layout_mixes.count)
+            elements.back().as_object()["layout_mixes"] = layout_mixes(e.layout_mixes);
     }
     for (uint32_t i = 0; i < f.update_count; ++i) {
         auto u = sized<ooa_update_view>();

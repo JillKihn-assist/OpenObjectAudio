@@ -561,38 +561,91 @@ static void index_widths(const char* dir, uint8_t* data) {
 #endif
 
 #if OOA_ABI_MINOR >= 30
-/* The two-input vector uses a signed adaptor with a silent Z row.
-   The four- and nine-input vectors carry ACN/SN3D directly. */
-static double hoa_input(unsigned inputs, unsigned channel, unsigned sample) {
+struct mix_case {
+    const char* name;
+    unsigned inputs, selected, active, representation;
+    const unsigned* roles; /* A bed's speaker order, or NULL for HOA. */
+    unsigned channel_mask, rem;
+};
+
+static double mix_input(unsigned inputs, unsigned channel, unsigned sample) {
     if (inputs == 2) return pcm(channel, sample);
     const double magnitude = (1000 * (channel + 1) + sample) / 32768.0;
     return ((sample >> channel) & 1u) ? -magnitude : magnitude;
 }
 
-static double hoa_output(unsigned inputs, unsigned acn, unsigned sample) {
+static double mix_level(unsigned step) {
     static const unsigned levels[] = {32768, 23170, 23170, 16423, 16423, 32768};
-    const double level = levels[sample / tick] / 32768.0;
-    if (inputs != 2) return level * hoa_input(inputs, acn, sample);
-    const double a = pcm(0, sample), b = pcm(1, sample);
-    const double rows[] = {32846 * (a + b), 46340 * (a - b), 0, -32846 * b};
-    return level * rows[acn] / 32768.0;
+    return levels[step] / 32768.0;
 }
 
-static void hoa_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch, unsigned inputs, unsigned active,
-                      unsigned representation) {
-    enum { first_acn = 65537 + 256 * 7, samples = 2 * tick };
-    const unsigned components = !(active & (1u << 7)) ? 0 : inputs == 9 ? 9 : 4;
+static double mix_output(const struct mix_case* c, unsigned channel, unsigned sample) {
+    const double level = mix_level(sample / tick);
+    if (c->roles || c->inputs != 2) return level * mix_input(c->inputs, channel, sample);
+    /* The two-input HOA vector uses a signed adaptor with a silent Z row. */
+    const double a = pcm(0, sample), b = pcm(1, sample);
+    const double rows[] = {32846 * (a + b), 46340 * (a - b), 0, -32846 * b};
+    return level * rows[channel] / 32768.0;
+}
+
+#if OOA_ABI_MINOR >= 31
+/* The stereo bus reverses on tick 1, stays reversed through the gain
+   change on tick 3 and returns to normal on tick 4. Terms address raw
+   XLL planes, excluding the bed's LFE and bypassing the HOA adaptor. */
+static void stereo_exception(ooa_array mixes, unsigned au, int bed) {
+    const double q = 23170.0 / 32768, p = 16423.0 / 32768;
+    const double channels[][2] = {{q, q}, {1, 0}, {0, 1}, {p, 0}, {0, -p}};
+    const double field[][2] = {{1, -p}, {q, 1}};
+    CHECK(mixes.count == 2 && mixes.data && mixes.stride >= sizeof(ooa_layout_mix));
+    for (unsigned i = 0; i < mixes.count; ++i) {
+        const ooa_layout_mix* m = (const ooa_layout_mix*)((const uint8_t*)mixes.data + i * mixes.stride);
+        CHECK(m->begin == i * tick && m->end == (i + 1) * tick && !m->extend && !m->fallback);
+        CHECK(m->speakers.count == 2 && m->speakers.data);
+        const uint8_t* bus = m->speakers.data;
+        CHECK(((const ooa_speaker*)bus)->role == OOA_FRONT_LEFT);
+        CHECK(((const ooa_speaker*)(bus + m->speakers.stride))->role == OOA_FRONT_RIGHT);
+        const unsigned step = 2 * au + i, swap = step >= 1 && step <= 3;
+        unsigned seen = 0;
+        CHECK(m->terms.count == (bed ? 6u : 4u) && m->terms.data);
+        for (unsigned j = 0; j < m->terms.count; ++j) {
+            const ooa_mix_term* t = (const ooa_mix_term*)((const uint8_t*)m->terms.data + j * m->terms.stride);
+            CHECK(t->signal_id >= first_signal && t->signal_id < first_signal + (bed ? 5u : 2u) && t->output < 2);
+            const unsigned ch = (unsigned)(t->signal_id - first_signal), out = t->output ^ swap;
+            const unsigned bit = 1u << (2 * ch + out);
+            const double coefficient = bed ? channels[ch][out] : field[ch][out];
+            CHECK(!(seen & bit) && coefficient != 0 && t->gain == coefficient * mix_level(step));
+            seen |= bit;
+        }
+    }
+}
+#endif
+
+static void mix_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch, const struct mix_case* test) {
+    enum { first_derived = 65537 + 256 * 7, samples = 2 * tick };
+    const unsigned inputs = test->inputs, active = test->active;
+    const unsigned components = !(active & (1u << 7)) ? 0 : test->roles ? inputs : inputs == 9 ? 9 : 4;
     const unsigned point = (active >> 11) & 1u;
+    const unsigned available = test->roles || test->rem ? active : (1u << 7) | (1u << 11);
     ooa_dts_info dts = {.struct_size = sizeof(dts)};
     CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.profile == OOA_DTS_UHD_XLL);
-    CHECK(dts.uhd_waveform_count == inputs && dts.available_ids[0] == ((1u << 7) | (1u << 11)));
-    CHECK(dts.active_ids[0] == active && dts.uhd_default_representation == representation);
-    if (!au && representation) {
+    CHECK(dts.uhd_waveform_count == inputs && dts.available_ids[0] == available);
+    CHECK(dts.active_ids[0] == active && dts.uhd_default_representation == test->representation);
+#if OOA_ABI_MINOR >= 31
+    if (api.abi_minor >= 31) CHECK(dts.uhd_default_channel_mask == test->channel_mask);
+    if (!au && test->channel_mask) {
+        ooa_dts_info old = {.struct_size = offsetof(ooa_dts_info, uhd_default_channel_mask),
+                            .uhd_default_channel_mask = UINT32_MAX};
+        CHECK(api.dts_frame_info(frame, &old) == OOA_OK && old.written_size == old.struct_size);
+        CHECK(old.uhd_default_channel_mask == UINT32_MAX && old.uhd_waveform_count == inputs);
+    }
+#endif
+    if (!au && test->representation) {
         /* ABI 1.29 callers get the full studio array, leaving the new field untouched. */
         ooa_dts_info prefix = {.struct_size = offsetof(ooa_dts_info, uhd_default_representation),
                                .uhd_default_representation = UINT32_MAX};
         CHECK(api.dts_frame_info(frame, &prefix) == OOA_OK && prefix.written_size == prefix.struct_size);
-        CHECK(prefix.required_size >= sizeof(dts) && prefix.uhd_default_representation == UINT32_MAX);
+        CHECK(prefix.required_size >= prefix.struct_size + sizeof(prefix.uhd_default_representation));
+        CHECK(prefix.uhd_default_representation == UINT32_MAX);
         CHECK(prefix.uhd_waveform_count == inputs && prefix.active_ids[0] == active);
     }
     ooa_frame_info f = {.struct_size = sizeof(f)};
@@ -609,18 +662,34 @@ static void hoa_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch
             seen |= 1u << 11;
             continue;
         }
-        CHECK(e.kind == OOA_HOA && e.element_id == 1 + 256 * 7 && e.hoa_normalization == OOA_HOA_SN3D);
-        CHECK(e.signal_count == components && e.hoa_components.count == components && !e.iamf_gains.count);
+        CHECK(e.element_id == 1 + 256 * 7 && e.signal_count == components && !e.iamf_gains.count);
+        seen |= 1u << 7;
+        for (unsigned ch = 0; ch < components; ++ch) CHECK(e.signal_ids[ch] == first_derived + ch);
+#if OOA_ABI_MINOR >= 31
+        if (test->rem) {
+            stereo_exception(e.layout_mixes, au, test->roles != NULL);
+            e.struct_size = offsetof(ooa_element_view, layout_mixes);
+            CHECK(api.frame_element(frame, i, &e) == OOA_ABI_MISMATCH);
+        } else CHECK(!e.layout_mixes.count);
+        if (test->roles) {
+            CHECK(e.kind == OOA_DIRECT_SPEAKERS && e.speakers.count == inputs && e.speakers.data);
+            for (unsigned ch = 0; ch < inputs; ++ch) {
+                const uint8_t* ptr = (const uint8_t*)e.speakers.data + ch * e.speakers.stride;
+                CHECK(((const ooa_speaker*)ptr)->role == test->roles[ch]);
+            }
+            continue;
+        }
+#endif
+        CHECK(e.kind == OOA_HOA && e.hoa_normalization == OOA_HOA_SN3D && e.hoa_components.count == components);
         CHECK(e.hoa_components.data && e.hoa_components.stride >= sizeof(ooa_hoa_component));
         for (unsigned acn = 0; acn < components; ++acn) {
             const ooa_hoa_component* c = (const ooa_hoa_component*)
                 ((const unsigned char*)e.hoa_components.data + acn * e.hoa_components.stride);
             const unsigned order = (unsigned)sqrt(acn);
             CHECK(c->struct_size >= sizeof(*c) && c->struct_size <= e.hoa_components.stride);
-            CHECK(e.signal_ids[acn] == first_acn + acn && c->order == order);
+            CHECK(c->order == order);
             CHECK(c->degree == (int)acn - (int)(order * (order + 1)));
         }
-        seen |= 1u << 7;
     }
     CHECK(seen == active);
     for (unsigned i = 0; i < f.update_count; ++i) {
@@ -632,17 +701,17 @@ static void hoa_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch
     for (unsigned i = 0; i < f.signal_count; ++i) {
         ooa_signal_view s = {.struct_size = sizeof(s)};
         CHECK(api.frame_signal(frame, i, &s) == OOA_OK && s.samples && s.sample_count == samples);
-        CHECK(s.sample_stride == 1 && s.signal_id == (i < inputs ? first_signal + i : first_acn + i - inputs));
+        CHECK(s.sample_stride == 1 && s.signal_id == (i < inputs ? first_signal + i : first_derived + i - inputs));
         for (unsigned j = 0; j < samples; ++j) {
             const unsigned index = au * samples + j;
             /* The Q15 products fit exactly in double up to the final float conversion. */
-            const double expected = i < inputs ? hoa_input(inputs, i, index) : hoa_output(inputs, i - inputs, index);
+            const double expected = i < inputs ? mix_input(inputs, i, index) : mix_output(test, i - inputs, index);
             CHECK(s.samples[j] == (float)expected);
         }
     }
 }
 
-static void hoa(const char* dir, uint8_t* data) {
+static void general_mixes(const char* dir, uint8_t* data) {
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_DTS_UHD_OBJECTS,
                                   .required_flags = OOA_DTS_UHD_HOA};
     ooa_capability_info cap = {.struct_size = sizeof(cap)};
@@ -665,15 +734,46 @@ static void hoa(const char* dir, uint8_t* data) {
     /* Select the point sharing raw input A alone, then together with the
        sound field. The point keeps the unscaled signal in both cases. */
     enum { field = 1u << 7, point = 1u << 11 };
-    const struct { const char* name; unsigned inputs, selected, active, representation; } cases[] = {
-        {"hoa.dtsuhd", 4, 0, field, 4}, {"hoa-order2.dtsuhd", 9, 0, field, 4},
-        {"hoa-mixed.dtsuhd", 4, 0, field | point, 7}, {"hoa-matrix.dtsuhd", 2, 0, field, 4},
-        {"hoa-matrix.dtsuhd", 2, 1, point, 0}, {"hoa-matrix.dtsuhd", 2, 2, field | point, 0}
+#if OOA_ABI_MINOR >= 31
+    cfg.required_flags = OOA_DTS_UHD_REM;
+    CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+    query.required_flags |= OOA_DTS_UHD_BED_MASK_ORDER | OOA_DTS_UHD_REM;
+    if (api.abi_minor < 31) {
+        CHECK(api.query_capability(&query, &cap) == OOA_UNSUPPORTED);
+        cfg.required_flags = OOA_DTS_UHD_BED_MASK_ORDER;
+        CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+    } else CHECK(api.query_capability(&query, &cap) == OOA_OK && cap.supported);
+    const unsigned mono[] = {OOA_CENTRE}, stereo[] = {OOA_FRONT_LEFT, OOA_FRONT_RIGHT};
+    const unsigned five[] = {OOA_CENTRE, OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT, OOA_LFE};
+    const unsigned seven[] = {OOA_CENTRE, OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_LFE,
+                              OOA_REAR_LEFT, OOA_REAR_RIGHT, OOA_SIDE_LEFT, OOA_SIDE_RIGHT};
+#endif
+    const struct mix_case cases[] = {
+        {"hoa.dtsuhd", 4, 0, field, 4, NULL, 0, 0}, {"hoa-order2.dtsuhd", 9, 0, field, 4, NULL, 0, 0},
+        {"hoa-mixed.dtsuhd", 4, 0, field | point, 7, NULL, 0, 0}, {"hoa-matrix.dtsuhd", 2, 0, field, 4, NULL, 0, 0},
+        {"hoa-matrix.dtsuhd", 2, 1, point, 0, NULL, 0, 0}, {"hoa-matrix.dtsuhd", 2, 2, field | point, 0, NULL, 0, 0},
+#if OOA_ABI_MINOR >= 31
+        {"bed-10.dtsuhd", 1, 0, field, 0, mono, 1, 0}, {"bed-20.dtsuhd", 2, 0, field, 0, stereo, 6, 0},
+        {"bed.dtsuhd", 6, 0, field, 0, five, 0x3f, 0}, {"bed-71.dtsuhd", 8, 0, field, 0, seven, 0x7a7, 0},
+        {"bed-mixed.dtsuhd", 6, 0, field | point, 7, five, 0, 0},
+        {"bed-rem.dtsuhd", 6, 0, field, 0, five, 0x3f, 1}, {"hoa-rem.dtsuhd", 2, 0, field, 4, NULL, 0, 1},
+#endif
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        if (api.abi_minor < 31 && (cases[i].roles || cases[i].rem)) continue;
         const uint32_t size = load(dir, cases[i].name, data);
         cfg.object_count = cases[i].selected;
         cfg.required_flags = cfg.object_count ? OOA_DTS_SELECT_OBJECTS : 0;
+#if OOA_ABI_MINOR >= 31
+        if (cases[i].roles && cases[i].inputs > 1) {
+            reader = create(OOA_BYTE_STREAM);
+            ooa_frame* out = NULL;
+            uint32_t consumed;
+            CHECK(api.dts_push(reader, data, size, &consumed, &out) == OOA_UNSUPPORTED && !out);
+            api.dts_destroy(reader);
+            cfg.required_flags |= OOA_DTS_UHD_BED_MASK_ORDER;
+        }
+#endif
         CHECK(api.dts_create(&cfg, &reader) == OOA_OK && reader);
         ooa_frame* frames[3] = {0};
         uint32_t offset = 0, used;
@@ -694,10 +794,10 @@ static void hoa(const char* dir, uint8_t* data) {
         CHECK(api.dts_push(reader, data, size, &used, &first) == OOA_OK && first);
         api.dts_destroy(reader);
         for (unsigned au = 0; au < 3; ++au) {
-            hoa_frame(frames[au], au, epoch + (au != 0), cases[i].inputs, cases[i].active, cases[i].representation);
+            mix_frame(frames[au], au, epoch + (au != 0), &cases[i]);
             api.frame_release(frames[au]);
         }
-        hoa_frame(first, 0, epoch + 2, cases[i].inputs, cases[i].active, cases[i].representation);
+        mix_frame(first, 0, epoch + 2, &cases[i]);
         api.frame_release(first);
     }
 }
@@ -1235,7 +1335,7 @@ int main(int argc, char** argv) {
     CHECK(supported(OOA_CAP_DTS_UHD_OBJECTS));
     static uint8_t data[capacity];
 #if OOA_ABI_MINOR >= 30
-    hoa(argv[1], data);
+    general_mixes(argv[1], data);
 #endif
 #if OOA_ABI_MINOR >= 29
     new_points(argv[1], data);

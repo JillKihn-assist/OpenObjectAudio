@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/dts/uhd_config.hpp"
+#include "../src/dts/uhd_layout.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -101,13 +102,52 @@ void layouts() {
         CHECK(result && result.config.representation == type && result.config.frame_ticks == 512);
         // The default mix can change activity without changing its sample entry.
         // A type 7 declaration still permits a point-only or field-only AU.
-        CHECK(matches_uhd_representation(result.config, 0) == (type == 4 || type == 6 || type == 7));
+        CHECK(matches_uhd_representation(result.config, 0) == (type == 0 || type == 4 || type == 6 || type == 7));
+        CHECK(matches_uhd_representation(result.config, 0, 6) == (type == 0 || type == 7));
+        CHECK(matches_uhd_representation(result.config, 0, 1) == (type == 7));
         CHECK(matches_uhd_representation(result.config, 4) == (type == 4 || type == 7));
         CHECK(matches_uhd_representation(result.config, 6) == (type == 6 || type == 7));
         CHECK(matches_uhd_representation(result.config, 7) == (type == 7));
-        if (type <= 3) invalid(entry(body, 1), 16);
+        CHECK(matches_uhd_representation(result.config, 7, 6) == (type == 7));
+        if (type >= 1 && type <= 3) invalid(entry(body, 1), 16);
         body[5] = type == 3 ? 3 : (type < 3 ? 0 : 6);
         invalid(entry(body), 38);
+    }
+}
+
+void general_mix_beds() {
+    using namespace ooa::dts;
+    using enum ooa::SpeakerRole;
+    // A 5.1 default presentation with two extra, inactive waveforms.
+    const Bytes bed{5, 0x80, 0, 0, 0, 0x3f, 0x80, 0};
+    const auto sample = parse_uhd_config("dtsy", entry(bed, 8));
+    CHECK(sample && sample.config.waveforms == 8 && sample.config.presentations == 1);
+    CHECK(matches_uhd_representation(sample.config, 0, uhd_channel_mask(uhd_layout(0x00f))));
+    CHECK(!matches_uhd_representation(sample.config, 0, uhd_channel_mask(uhd_layout(0x04b))));
+    // A centre bed can use the first waveform of a stereo bed.
+    const auto shared = parse_uhd_config("dtsy", entry({5, 0x40, 0, 0, 0, 7, 0x80, 0}, 2));
+    CHECK(shared && shared.config.waveforms == 2 && matches_uhd_representation(shared.config, 0, 7));
+    invalid(entry(channels, 11), 16, "dtsx");
+
+    // B-5 gives symmetric partners separate bits and distinguishes
+    // high (45 degrees) from top (60 degrees) speakers.
+    auto high = uhd_layout(0x8020);
+    const auto top = uhd_layout(0xc0000);
+    CHECK(uhd_channel_mask(high) == 0x0180a000);
+    CHECK(uhd_channel_mask(top) == 0xf0000000);
+    high.push_back(top.front());
+    CHECK(uhd_channel_mask(high) == 0); // Duplicate named identity at a different angle.
+    CHECK(uhd_channel_mask(uhd_layout(0x1008)) == 0x00010020);
+    CHECK(uhd_channel_mask(uhd_layout(0x3790)) == 0x003f5840);
+    CHECK(uhd_channel_mask(uhd_layout(uhd_presets[9])) == 0x0180a7a7);
+    CHECK(uhd_channel_mask(ooa::SpeakerLayout{{centre, {}}, {top_side_left, {}}}) == 0);
+    for (const auto mask : {0u, 0x100000u, 0x40020u, 0x88000u, 0x4000u, 0x10000u, 0x20000u}) {
+        try {
+            (void)uhd_layout(mask);
+            CHECK(false);
+        } catch (std::string_view error) {
+            CHECK(error == (!mask || mask >= 0x100000u ? "invalid_dts_uhd_channel_mask" : "unsupported_dts_uhd_speaker"));
+        }
     }
 }
 
@@ -235,6 +275,7 @@ void audio_sample_entry() {
 int main() try {
     profiles();
     layouts();
+    general_mix_beds();
     ace_layouts();
     presentation_tags();
     box_boundaries();

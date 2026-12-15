@@ -43,6 +43,10 @@ static void test_scene_capabilities(void) {
         OOA_FRAME_RESET_GAIN_HISTORY,
         OOA_FRAME_RESET_GAIN_HISTORY | OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE,
 #endif
+#if OOA_ABI_MINOR >= 31
+        OOA_FRAME_LAYOUT_MIXES,
+        OOA_FRAME_LAYOUT_MIXES | OOA_FRAME_OUTPUT_GAINS | OOA_SCENE_CLONEABLE,
+#endif
     };
     for (size_t i = 0; i < sizeof(features) / sizeof(features[0]); ++i) {
         const uint32_t available = (uint32_t)supported(features[i]);
@@ -50,6 +54,12 @@ static void test_scene_capabilities(void) {
         ooa_capability_info info = INIT(ooa_capability_info);
         for (size_t j = 0; j < sizeof(flags) / sizeof(flags[0]); ++j) {
             query.required_flags = flags[j];
+#if OOA_ABI_MINOR >= 31
+            if ((flags[j] & OOA_FRAME_LAYOUT_MIXES) && (api.abi_minor < 31 || features[i] == OOA_CAP_DTS_UHD_OBJECTS)) {
+                CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+                continue;
+            }
+#endif
 #if OOA_ABI_MINOR >= 29
             if (api.abi_minor < 29 && (flags[j] & OOA_FRAME_RESET_GAIN_HISTORY)) {
                 CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
@@ -1727,6 +1737,99 @@ static void build_hoa(hoa_scene* s) {
     s->frame.elements = (ooa_array){&s->element, 1, sizeof(ooa_element_desc)};
 }
 
+#if OOA_ABI_MINOR >= 31
+/* The replacement bus lists R before L. Its second interval carries
+   no terms, so it silences both outputs for the last two samples. */
+static void test_layout_mixes(void) {
+    hoa_scene s;
+    build_hoa(&s);
+    s.element.iamf_gains = (ooa_array){0};
+    /* Signal 13 is a raw input used only by the matrix, outside the W element. */
+    s.element.signal_count = s.element.hoa_components.count = 1;
+    ooa_speaker bus[] = {{.struct_size = sizeof(ooa_speaker), .role = OOA_FRONT_RIGHT},
+                         {.struct_size = sizeof(ooa_speaker), .role = OOA_FRONT_LEFT}};
+    struct extended_term { ooa_mix_term term; uint64_t extra; };
+    struct extended_term terms[] = {{{sizeof(ooa_mix_term), 0, ids[0], -0.5}, 9},
+                                    {{sizeof(struct extended_term), 1, ids[2], 1.0}, 7}};
+    ooa_layout_mix mixes[] = {
+        {sizeof(ooa_layout_mix), 0, 2, 1, 0, ARRAY(bus), ARRAY(terms)},
+        {sizeof(ooa_layout_mix), 2, samples, 0, 1, ARRAY(bus), {0}}
+    };
+    s.element.layout_mixes = (ooa_array)ARRAY(mixes);
+    s.frame.required_flags = OOA_FRAME_LAYOUT_MIXES;
+    ooa_frame* frame = NULL;
+    if (api.abi_minor < 31) {
+        CHECK(api.frame_create(&s.frame, &frame) == OOA_UNSUPPORTED && !frame);
+        return;
+    }
+
+    /* Fields outside an older descriptor are ignored even with a larger stride. */
+    s.element.struct_size = offsetof(ooa_element_desc, layout_mixes);
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK && frame);
+    ooa_element_view v = INIT(ooa_element_view);
+    CHECK(api.frame_element(frame, 0, &v) == OOA_OK && !v.layout_mixes.count);
+    v.struct_size = offsetof(ooa_element_view, layout_mixes);
+    v.layout_mixes.count = UINT32_MAX;
+    CHECK(api.frame_element(frame, 0, &v) == OOA_OK && v.written_size == v.struct_size);
+    CHECK(v.layout_mixes.count == UINT32_MAX);
+    api.frame_release(frame);
+
+    s.element.struct_size = sizeof(s.element);
+    s.frame.required_flags = 0;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    s.frame.required_flags = OOA_FRAME_LAYOUT_MIXES;
+    mixes[0].struct_size--;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_ABI_MISMATCH && !frame);
+    mixes[0].struct_size++;
+    terms[0].term.struct_size--;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_ABI_MISMATCH && !frame);
+    terms[0].term.struct_size++;
+    mixes[1].fallback = 2;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    mixes[1].fallback = 1;
+    terms[1].term.signal_id = 999;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    terms[1].term.signal_id = ids[2];
+    ooa_element_desc pair[] = {s.element, s.element};
+    pair[1].struct_size = offsetof(ooa_element_desc, layout_mixes);
+    pair[1].element_id++;
+    pair[1].signal_ids = ids + 1;
+    s.frame.elements = (ooa_array)ARRAY(pair);
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK && frame);
+    ooa_element_view plain = INIT(ooa_element_view);
+    CHECK(api.frame_element(frame, 1, &plain) == OOA_OK && !plain.layout_mixes.count);
+    terms[0].term.gain = 17;
+    bus[0].role = OOA_CENTRE;
+    mixes[0].end = 1;
+    for (; v.struct_size < sizeof(v); ++v.struct_size)
+        CHECK(api.frame_element(frame, 0, &v) == OOA_ABI_MISMATCH && v.layout_mixes.count == UINT32_MAX);
+    CHECK(api.frame_element(frame, 0, &v) == OOA_OK && v.layout_mixes.count == 2 && v.layout_mixes.data);
+    const ooa_layout_mix* first = v.layout_mixes.data;
+    const ooa_layout_mix* last = (const ooa_layout_mix*)((const uint8_t*)first + v.layout_mixes.stride);
+    CHECK(first->begin == 0 && first->end == 2 && first->extend && !first->fallback);
+    CHECK(first->terms.count == 2 && first->speakers.count == 2);
+    CHECK(((const ooa_speaker*)first->speakers.data)->role == OOA_FRONT_RIGHT);
+    CHECK(((const ooa_mix_term*)first->terms.data)->gain == -0.5);
+    CHECK(last->begin == 2 && last->end == samples && !last->extend && last->fallback && !last->terms.count);
+
+    /* Rebuild with the borrowed arrays, then release their owner before rendering. */
+    s.frame.elements = (ooa_array){&s.element, 1, sizeof(s.element)};
+    s.element.layout_mixes = v.layout_mixes;
+    ooa_frame* copy = NULL;
+    CHECK(api.frame_create(&s.frame, &copy) == OOA_OK && copy);
+    api.frame_release(frame);
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        float out[2][samples];
+        render_iamf(copy, out);
+        for (int i = 0; i < samples; ++i) {
+            CHECK(out[0][i] == (i < 2 ? pcm[2][i] : 0));
+            CHECK(out[1][i] == (i < 2 ? -0.5f * pcm[0][i] : 0));
+        }
+    }
+    api.frame_release(copy);
+}
+#endif
+
 /* An HOA element made with frame_create reads back with its signals,
    components, normalisation and gain; a copy made from the view alone is the
    same; shorter views and invalid descriptions are refused. */
@@ -2054,6 +2157,9 @@ int main(int argc, char** argv) {
     test_iamf_motion();
     test_iamf_motion_on_sample_clock_limits();
     test_hoa();
+#if OOA_ABI_MINOR >= 31
+    test_layout_mixes();
+#endif
     test_binaural();
     test_decorrelation_overflow();
     test_decorrelation_tail_diagnostic();

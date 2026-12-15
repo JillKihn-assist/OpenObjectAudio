@@ -140,6 +140,48 @@ class DtsMp4Tests(unittest.TestCase):
                                  [(2, [770])] * len(t.samples))
                 self.invoke("inspect", self.source, option, "2", reject=True)
 
+    def test_uhd_bed_sample_entry_and_active_layout(self):
+        caps, = self.invoke("capabilities")
+        if not caps["dts_uhd_bed_mask_order"]:
+            # With no default mask field a manually selected point cannot
+            # validate a type 0 declaration on an older reader.
+            self.source.write_bytes(mp4(track(self.smooth, representation=0, channel_mask=6))[0])
+            self.invoke("inspect", self.source, "--dts-object", "7", reject=True)
+            return
+        cases = (("bed-10", 1, 0, 1), ("bed-rem", 6, 0, 0x3f), ("bed-mixed", 6, 7, 0), ("hoa-rem", 2, 4, 0))
+        streams, reference = [], []
+        order = ("--dts-bed-order", "mask")
+        for name, count, representation, mask in cases:
+            path = self.work / f"{name}.dtsuhd"
+            streams.append(track(path, waveforms=count, representation=representation, channel_mask=mask, repeat=2))
+            reference.append(self.render(path, *order) * 2)
+        for fragmented in (False, True):
+            data, offsets = mp4(*streams, fragmented=fragmented, fragment_size=3)
+            self.source.write_bytes(data)
+            directory = self.invoke("tracks", self.source)
+            for i, (name, count, representation, mask) in enumerate(cases):
+                with self.subTest(name=name, fragmented=fragmented):
+                    row = directory[i]
+                    self.assertEqual((row["waveforms"], row["uhd_representation"], row.get("uhd_channel_mask", 0)),
+                                     (count, representation, mask))
+                    # Catalogue probing uses strict order. A multi-channel
+                    # bed becomes readable after the caller supplies the order.
+                    self.assertEqual(row["codec_supported"], count != 6)
+                    args = ("--stream", str(i), "--dts-uhd-presentation", "0", *order)
+                    frames = [r for r in self.invoke("inspect", self.source, *args) if r["type"] == "frame"]
+                    self.assertEqual([f["source_byte"] for f in frames], offsets[i])
+                    self.assertEqual([f["uhd_default_representation"] for f in frames], [representation] * 6)
+                    self.assertEqual(self.render(self.source, *args), reference[i])
+
+        # Same speaker count, side pair in place of surrounds. Derived
+        # gain-adjusted planes must also stay out of channelcount.
+        bed = self.work / "bed.dtsuhd"
+        for bad in (track(bed, waveforms=6, representation=0, channel_mask=0x627),
+                    replace(streams[1], waveforms=12), track(bed, waveforms=6, representation=6),
+                    track(self.work / "bed-mixed.dtsuhd", waveforms=6, representation=0, channel_mask=0x3f)):
+            self.source.write_bytes(mp4(bad)[0])
+            self.invoke("inspect", self.source, *order, reject=True)
+
     def test_ambix_tracks_count_encoded_waveforms(self):
         caps, = self.invoke("capabilities")
         if not caps["dts_uhd_hoa"]:

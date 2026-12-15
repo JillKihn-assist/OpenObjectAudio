@@ -24,12 +24,12 @@ namespace ooa {
 inline ooa_dts_config dts_uhd_config(std::span<const std::uint8_t> object_ids = {},
                                      std::uint32_t source_index = 0, std::uint32_t scale = 0,
                                      std::optional<std::uint32_t> presentation = std::nullopt,
-                                     std::uint32_t new_points = 0) {
+                                     std::uint32_t new_points = 0, std::uint32_t bed_order = 0) {
     ooa_dts_config input{};
     input.struct_size = sizeof(input);
     input.presentation = OOA_DTS_UHD_OBJECTS;
     input.input_mode = OOA_ACCESS_UNIT;
-    input.required_flags = source_index | scale | new_points;
+    input.required_flags = source_index | scale | new_points | bed_order;
     if (presentation) {
         input.required_flags |= OOA_DTS_SELECT_UHD_PRESENTATION;
         input.uhd_presentation = *presentation;
@@ -117,7 +117,8 @@ protected:
             throw std::invalid_argument("expected a scene target and positive checkpoint settings");
         unsigned minor = 10;
         if constexpr (!Hd) {
-            if (input.required_flags & (OOA_DTS_UHD_NEW_POINT_DEFAULTS | OOA_DTS_UHD_NEW_POINT_START)) minor = 29;
+            if (input.required_flags & OOA_DTS_UHD_BED_MASK_ORDER) minor = 31;
+            else if (input.required_flags & (OOA_DTS_UHD_NEW_POINT_DEFAULTS | OOA_DTS_UHD_NEW_POINT_START)) minor = 29;
             else if (input.required_flags & OOA_DTS_SELECT_UHD_PRESENTATION) minor = 28;
             else if (input.required_flags & (OOA_DTS_UHD_SCALE_TABLE_25 | OOA_DTS_UHD_SCALE_TEXT_19)) minor = 27;
             else if (input.required_flags & (OOA_DTS_UHD_INDEX_LAST | OOA_DTS_UHD_INDEX_COUNT)) minor = 26;
@@ -192,8 +193,11 @@ public:
     // The visitor borrows (result, interleaved block, first, count).
     // Sequential delivery includes the leading delay and full filter tail.
     // A decoder or renderer error ends the build, not a read of its valid prefix.
-    template<class Visit>
-    PacketInfo append(std::uint64_t offset, std::span<const std::uint8_t> packet, Visit&& visit) {
+    // An optional UHD container check sees both decoded views before
+    // rendering, so an invalid packet never becomes part of the index.
+    template<class Visit, class Check = std::nullptr_t>
+    PacketInfo append(std::uint64_t offset, std::span<const std::uint8_t> packet, Visit&& visit,
+                      Check&& validate = nullptr) requires (!Hd || std::is_same_v<Check, std::nullptr_t>) {
         require_live();
         if (packet.empty() || packet.size() > UINT32_MAX || offset > UINT64_MAX - packet.size())
             throw std::invalid_argument(Hd ? "invalid DTS-HD access unit extent" : "invalid DTS-UHD access unit extent");
@@ -202,7 +206,7 @@ public:
         ooa_render_result result{};
         try {
             ooa_dts_info info{};
-            result = process(live_, offset, packet, scratch_, decoded, !Hd || history_ ? &info : nullptr);
+            result = process(live_, offset, packet, scratch_, decoded, !Hd || history_ ? &info : nullptr, validate);
             Packet entry{offset, static_cast<std::uint32_t>(packet.size())};
             if (history_) {
                 const auto first = history_->append(packets_.size(), info);
@@ -405,8 +409,10 @@ private:
         points_.push_back({frames_, packets_.size(), clone(live_, 0)});
     }
 
+    template<class Check = std::nullptr_t>
     ooa_render_result process(Worker& worker, std::uint64_t offset, std::span<const std::uint8_t> packet,
-                              Scratch& scratch, ooa_frame_info& decoded, ooa_dts_info* info = nullptr) const {
+                              Scratch& scratch, ooa_frame_info& decoded, ooa_dts_info* info = nullptr,
+                              Check&& validate = nullptr) const {
         ooa_frame* raw{};
         std::uint32_t used{};
         const auto status = api_.dts_push(worker.reader.get(), packet.data(),
@@ -418,6 +424,8 @@ private:
         if (info) {
             info->struct_size = sizeof(*info);
             check(api_.dts_frame_info(raw, info));
+            if constexpr (!std::is_same_v<std::remove_cvref_t<Check>, std::nullptr_t>)
+                validate(std::as_const(decoded), std::as_const(*info));
         }
         auto buffer = scratch.prepare(decoded.sample_count, channels_);
         ooa_render_result result{};
@@ -450,8 +458,9 @@ public:
     explicit DtsUhdSeekIndex(ooa_render_config config, std::uint64_t interval = 24000,
                              std::size_t max_checkpoints = 128, std::span<const std::uint8_t> object_ids = {},
                              std::uint32_t source_index = 0, std::uint32_t scale = 0,
-                             std::optional<std::uint32_t> presentation = std::nullopt, std::uint32_t new_points = 0)
-        : DtsSeekIndex(config, dts_uhd_config(object_ids, source_index, scale, presentation, new_points),
+                             std::optional<std::uint32_t> presentation = std::nullopt, std::uint32_t new_points = 0,
+                             std::uint32_t bed_order = 0)
+        : DtsSeekIndex(config, dts_uhd_config(object_ids, source_index, scale, presentation, new_points, bed_order),
                        interval, max_checkpoints) {}
 };
 

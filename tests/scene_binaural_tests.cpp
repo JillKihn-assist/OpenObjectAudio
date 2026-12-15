@@ -1071,6 +1071,61 @@ void codec_trim() {
     CHECK(ears == render(*binaural(), object(silenced, 60), 1024));
 }
 
+void virtual_layout_mixes() {
+    using R = SpeakerRole;
+    constexpr std::uint32_t total = 801;
+    const auto signal = noise(total, 891);
+    const SpeakerLayout right{{R::top_side_right, {}, 0}};
+    const auto stereo = make_layout(LayoutPreset::stereo);
+    auto full = SceneBinauralRenderer::virtual_layout();
+    std::erase_if(full, [](const Speaker& s) { return s.role == R::lfe; });
+    std::reverse(full.begin(), full.end()); // First output is top_side_right.
+
+    // The two-channel destination uses a 9.1.6 virtual layout. The original
+    // surround role needs adaptation only where the matrix leaves gaps.
+    const Scene source = [&](std::int64_t start, std::uint32_t count) {
+        auto data = bed(signal, R::surround_left)(start, count);
+        const auto offset = [&](std::int64_t t) {
+            return static_cast<std::uint32_t>(std::clamp<std::int64_t>(t - start, 0, count));
+        };
+        data.info.codec_valid = {offset(7), offset(788)};
+        auto& mixes = data.elements[0].layout_mixes;
+        for (const auto& [begin, end] : {std::pair{0, 349}, std::pair{426, 801}}) {
+            const auto a = offset(begin), b = offset(end);
+            if (a == b) continue;
+            mixes.push_back({a, b, false, false, stereo, {{voice, 0, 3}}});
+            mixes.push_back({a, b, true, false, right, {{voice, 0, .25}}});
+            if (!begin) mixes.push_back({a, b, false, false, full, {{voice, 0, -.5}}});
+        }
+        return data;
+    };
+    auto original = signal;
+    std::vector<float> remixed(total);
+    for (unsigned n = 0; n < total; ++n) {
+        if (n >= 349 && n < 426) continue;
+        original[n] = 0;
+        if (n >= 7 && n < 788) remixed[n] = signal[n] * (n < 349 ? -.5f : .25f);
+    }
+    const Scene control = [&](std::int64_t start, std::uint32_t count) {
+        auto data = bed(original, R::surround_left)(start, count);
+        data.planes.push_back({SignalId{82}, slice(remixed, start, count)});
+        data.elements.push_back({ElementId{20}, DirectSpeakers{right, {SignalId{82}}}});
+        return data;
+    };
+    const EarRendererOptions options{.decorrelate = true};
+    const auto expected = render(*binaural(128, options), control, total);
+    CHECK(render(*binaural(128, options), source, total) == expected);
+    CHECK(render(*binaural(128, options), source, total, {97, 257, 1, 71, 3}) == expected);
+
+    // Complete coverage bypasses a source role with no known direction.
+    const Scene replaced = [&](std::int64_t start, std::uint32_t count) {
+        auto data = bed(signal, R::surround_direct_right)(start, count);
+        data.elements[0].layout_mixes = {{0, count, true, false, right, {{voice, 0, 1}}}};
+        return data;
+    };
+    CHECK(render(*binaural(), replaced, total) == render(*binaural(), bed(signal, R::top_side_right), total));
+}
+
 // HOA elements and diffuse objects reach both ears through the scene renderer.
 void other_elements() {
     const auto signal = noise(9600, 17);
@@ -1117,6 +1172,7 @@ int main() {
         moving_head();
         turning_is_smooth();
         codec_trim();
+        virtual_layout_mixes();
         reused_element_id();
         other_elements();
     } catch (const std::exception& e) {

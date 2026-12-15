@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <ooa/speaker_layout.hpp>
+
 #include <array>
 #include <bitset>
 #include <cstdint>
@@ -44,6 +46,39 @@ struct DtsUhdSource {
     unsigned registration_offset{}; // Clock ticks before an index first joins within this AU.
 };
 
+// Table 7-36. Row indices count only full-band input waveforms.
+// Each update replaces all matrices, including their sharing policy.
+struct DtsUhdRem {
+    struct Term {
+        unsigned input{}, output{};
+        double coefficient{};
+    };
+    struct Matrix {
+        SpeakerLayout layout;
+        bool extend{};
+        std::vector<Term> terms;
+    };
+    bool share{};
+    std::vector<Matrix> matrices;
+};
+
+struct DtsUhdRemTrack {
+    // Empty without REM. Otherwise one immutable set per 512 clock ticks.
+    std::vector<std::shared_ptr<const DtsUhdRem>> periods;
+    std::optional<unsigned> smoothing_code;
+};
+
+// Type 0. The speaker list is the declared activity mask in bit order.
+// Associating it with consecutive XLL planes requires a known input order.
+struct DtsUhdBed {
+    unsigned object_id{}, audio_chunk_index{}, first_waveform{}, channel_mask{};
+    SpeakerLayout layout;
+    std::vector<double> gains;
+    bool active{};
+    unsigned presentation_index{};
+    DtsUhdRemTrack rem;
+};
+
 // Type 4. A sparse column map from the original XLL waveforms to
 // (order + 1)^2 ACN/SN3D components. An omitted coefficient is zero.
 struct DtsUhdHoa {
@@ -57,6 +92,7 @@ struct DtsUhdHoa {
     std::vector<double> gains; // One linear gain per 512 clock ticks.
     bool active{};
     unsigned presentation_index{};
+    DtsUhdRemTrack rem;
 };
 
 struct DtsUhdGroup {
@@ -88,6 +124,7 @@ struct DtsUhdObjectFrame {
     DtsUhdIndexWidth index_width{}; // Selected or uniquely resolved in this sync interval.
     std::vector<DtsUhdStudio> studios{};
     std::vector<DtsUhdHoa> hoa{};
+    std::vector<DtsUhdBed> beds{};
     explicit operator bool() const noexcept { return error.empty() && duration_ticks != 0; }
 };
 

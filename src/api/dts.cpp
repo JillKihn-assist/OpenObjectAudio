@@ -4,6 +4,7 @@
 #ifdef OOA_HAVE_DTS_STREAMS
 #include "../dts/framer.hpp"
 #include "../dts/xll_bed.hpp"
+#include "../dts/uhd_layout.hpp"
 #include <ooa/dts_scene.hpp>
 #include <ooa/dts_uhd_scene.hpp>
 #include <bitset>
@@ -42,7 +43,9 @@ struct ooa_dts_reader {
             using Points = ooa::DtsUhdNewPoints;
             const auto points = c.required_flags & OOA_DTS_UHD_NEW_POINT_DEFAULTS ? Points::object_defaults :
                                 c.required_flags & OOA_DTS_UHD_NEW_POINT_START ? Points::point_start : Points::strict;
-            uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected, width, scale, ordinal, points)});
+            using Order = ooa::DtsUhdBedOrder;
+            const auto order = c.required_flags & OOA_DTS_UHD_BED_MASK_ORDER ? Order::mask : Order::strict;
+            uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected, width, scale, ordinal, points, order)});
             break;
         }
 #ifdef OOA_HAVE_DTS_LBR
@@ -270,10 +273,21 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
             record(field.object_id, field.active);
             fields |= field.active;
         }
+        uint32_t channel_mask = 0;
+        for (const auto& bed : scene.metadata.beds) {
+            record(bed.object_id, bed.active);
+            if (bed.active) channel_mask |= ooa::dts::uhd_channel_mask(bed.layout);
+        }
         // Annex B describes the first selectable presentation. A single
         // implicit AP can also have a clear selectable bit.
-        if (scene.presentation_index && !(scene.selectable_mask & ((1u << *scene.presentation_index) - 1)))
-            metadata.uhd_default_representation = fields ? (points ? 7u : 4u) : (points ? 6u : 0u);
+        if (scene.presentation_index && !(scene.selectable_mask & ((1u << *scene.presentation_index) - 1))) {
+            if ((fields && points) || ((fields || points) && channel_mask))
+                metadata.uhd_default_representation = 7;
+            else if (fields || points)
+                metadata.uhd_default_representation = fields ? 4u : 6u;
+            else
+                metadata.uhd_default_channel_mask = channel_mask;
+        }
         for (const auto& group : scene.metadata.groups) record(group.id, group.active);
         return deliver(r, std::move(scene.frame), metadata, OOA_COMPLETE_SCENE, out);
     }

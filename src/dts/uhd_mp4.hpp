@@ -44,6 +44,7 @@ struct Mp4Summary : Mp4Result {
     bool uhd{};
     unsigned profile{}, sample_rate{}, waveforms{}, presentations{}; // Signalling, including unsupported presentations.
     unsigned representation{}; // Table B-8, as signalled for the default presentation.
+    std::uint32_t channel_mask{}; // Table B-5, one bit per declared speaker.
 };
 
 struct Mp4File : Mp4Result {

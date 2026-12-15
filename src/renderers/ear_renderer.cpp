@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/renderer.hpp"
+#include "layout_mix.hpp"
 #include "../adm_screen.hpp"
 #include "../nominal_speaker.hpp"
 #include "../sample_interpolation.hpp"
@@ -1204,7 +1205,9 @@ RenderResult EarRenderer::process(const SceneFrame& frame) {
         });
         gain = frame.output_gain(static_cast<std::size_t>(channels));
     }
-    return process_continuing(frame, *this, gain);
+    const auto mixed = detail::apply_layout_mixes(frame, target_);
+    if (mixed.error != RenderError::none) return {mixed.error, {}};
+    return process_continuing(mixed.frame ? *mixed.frame : frame, *this, gain);
 }
 
 RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarRenderer& previous, double output_gain) {

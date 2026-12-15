@@ -76,6 +76,9 @@ DTS_UHD_NEW_POINT_DEFAULTS = 4194304
 DTS_UHD_NEW_POINT_START = 8388608
 DTS_UHD_NEW_POINTS = {"object_defaults": DTS_UHD_NEW_POINT_DEFAULTS, "point_start": DTS_UHD_NEW_POINT_START}
 DTS_UHD_HOA = 33554432
+DTS_UHD_BED_MASK_ORDER = 67108864
+DTS_UHD_REM = 134217728
+FRAME_LAYOUT_MIXES = 268435456
 BASE_AUDIO = 1
 INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
@@ -481,22 +484,31 @@ class Library:
         """Whether native_express_v1 can select an ExSS presentation by index."""
         return self._dts_capability(24, DTS_SELECT_EXPRESS_PRESENTATION)
 
+    def _dts_uhd_capability(self, minor: int, flag: int) -> bool:
+        return self.abi >= (1, minor) and bool(self._capability(
+            FEATURES.index("dts_uhd_objects"), required_flags=flag).supported)
+
     def can_select_dts_uhd_presentation(self) -> bool:
         """Whether uhd_objects accepts an ordinal among selectable audio presentations."""
-        return self.abi >= (1, 28) and bool(self._capability(
-            FEATURES.index("dts_uhd_objects"), required_flags=DTS_SELECT_UHD_PRESENTATION).supported)
+        return self._dts_uhd_capability(28, DTS_SELECT_UHD_PRESENTATION)
 
     def can_decode_dts_uhd_hoa(self) -> bool:
         """Whether uhd_objects can deliver type 4 Ambisonic elements in ACN/SN3D form."""
-        return self.abi >= (1, 30) and bool(self._capability(
-            FEATURES.index("dts_uhd_objects"), required_flags=DTS_UHD_HOA).supported)
+        return self._dts_uhd_capability(30, DTS_UHD_HOA)
+
+    def can_select_dts_uhd_bed_mask_order(self) -> bool:
+        """Whether uhd_objects accepts the channel-mask order convention for type 0 beds."""
+        return self._dts_uhd_capability(31, DTS_UHD_BED_MASK_ORDER)
+
+    def can_decode_dts_uhd_rem(self) -> bool:
+        """Whether uhd_objects can deliver rendering exception matrices as layout mixes."""
+        return self._dts_uhd_capability(31, DTS_UHD_REM)
 
     def _dts_uhd_modes(self, minor: int, choices: dict[str, int], mode: str | None) -> bool:
         if mode is not None and mode not in choices:
             raise ValueError(f"mode must be {' or '.join(choices)}")
         flags = choices.values() if mode is None else (choices[mode],)
-        return self.abi >= (1, minor) and all(self._capability(
-            FEATURES.index("dts_uhd_objects"), required_flags=flag).supported for flag in flags)
+        return all(self._dts_uhd_capability(minor, flag) for flag in flags)
 
     def can_select_dts_uhd_source_index(self, mode: str | None = None) -> bool:
         """Query a type 7 index convention, or both when mode is omitted."""
@@ -510,12 +522,18 @@ class Library:
         """Query an explicit presentation scale mapping, or both when mode is omitted."""
         return self._dts_uhd_modes(27, DTS_UHD_SCALES, mode)
 
-    def can_render_output_gains(self, feature: str = "scene_render") -> bool:
-        """Whether the scene renderer applies the frame's layout-dependent gain."""
+    def _scene_capability(self, feature: str, minor: int, flag: int) -> bool:
         if feature not in ("scene_render", "scene_binaural"):
             raise ValueError("feature must be scene_render or scene_binaural")
-        return self.abi >= (1, 27) and bool(self._capability(
-            FEATURES.index(feature), required_flags=FRAME_OUTPUT_GAINS).supported)
+        return self.abi >= (1, minor) and bool(self._capability(FEATURES.index(feature), required_flags=flag).supported)
+
+    def can_render_output_gains(self, feature: str = "scene_render") -> bool:
+        """Whether the scene renderer applies the frame's layout-dependent gain."""
+        return self._scene_capability(feature, 27, FRAME_OUTPUT_GAINS)
+
+    def can_render_layout_mixes(self, feature: str = "scene_render") -> bool:
+        """Whether the scene renderer can apply per-element layout-specific mixes."""
+        return self._scene_capability(feature, 31, FRAME_LAYOUT_MIXES)
 
     def can_decode_dts_native_ace(self) -> bool:
         """Whether native_ace_v1 can deliver DTS-UHD ACE PCM and its channel binding."""
@@ -584,6 +602,8 @@ class Library:
                 "dts_uhd_new_points": self.can_select_dts_uhd_new_points(),
                 "dts_uhd_presentation_scale": self.can_select_dts_uhd_presentation_scale(),
                 "dts_uhd_hoa": self.can_decode_dts_uhd_hoa(),
+                "dts_uhd_bed_mask_order": self.can_select_dts_uhd_bed_mask_order(),
+                "dts_uhd_rem": self.can_decode_dts_uhd_rem(),
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
                 "native_render_profile": native, "native_render_profiles": native_profiles,
@@ -624,20 +644,21 @@ class Library:
                    source_byte_offset: int = 0, ace_prediction: str | None = None,
                    ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None,
                    uhd_source_index: str = "auto", uhd_scale: str = "strict", uhd_presentation: int | None = None,
-                   uhd_new_points: str = "strict"):
+                   uhd_new_points: str = "strict", uhd_bed_order: str = "strict"):
         """Read DTS (ABI 1.8), including UHD ID selection (1.11), HD objects (1.13+),
         native Core (1.17+), native Express (1.21), experimental UHD ACE (1.23),
         Express programme selection (1.24), standalone XLL (1.25), UHD type 7
         source index widths (1.26), UHD presentation scale mappings (1.27),
-        selectable UHD audio presentations (1.28), type 7 point initialization (1.29)
-        and type 4 Ambisonic scenes (1.30).
+        selectable UHD audio presentations (1.28), type 7 point initialization (1.29),
+        type 4 Ambisonic scenes (1.30), type 0 channel beds and layout mixes (1.31).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
                          start_sample=start_sample, source_byte_offset=source_byte_offset,
                          ace_prediction=ace_prediction, ace_source_order=ace_source_order,
                          express_presentation=express_presentation, uhd_source_index=uhd_source_index,
-                         uhd_scale=uhd_scale, uhd_presentation=uhd_presentation, uhd_new_points=uhd_new_points)
+                         uhd_scale=uhd_scale, uhd_presentation=uhd_presentation, uhd_new_points=uhd_new_points,
+                         uhd_bed_order=uhd_bed_order)
 
     def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0, complementary_objects=()):
         """Opens an ADM/BW64 source (a path, a bytes-like object or a seekable binary

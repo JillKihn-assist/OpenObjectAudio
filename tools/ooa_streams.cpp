@@ -417,9 +417,75 @@ void print_uhd_presentation(const DtsUhdObjectFrame& metadata, bool multiple) {
     std::cout << ']';
 }
 
+const char* role_name(SpeakerRole role);
+
+void print_uhd_speakers(const SpeakerLayout& speakers) {
+    std::cout << '[';
+    for (std::size_t i = 0; i < speakers.size(); ++i)
+        std::cout << (i ? ",\"" : "\"") << role_name(speakers[i].role) << '"';
+    std::cout << ']';
+}
+
+void print_uhd_mixes(const SceneElement& element) {
+    if (element.layout_mixes.empty()) return;
+    std::cout << R"(,"layout_mixes":[)";
+    bool first = true;
+    for (const auto& mix : element.layout_mixes) {
+        if (!first) std::cout << ',';
+        first = false;
+        std::cout << R"({"begin":)" << mix.begin << R"(,"end":)" << mix.end
+                  << R"(,"extend":)" << mix.extend << R"(,"fallback":)" << mix.fallback
+                  << R"(,"speakers":)";
+        print_uhd_speakers(mix.layout);
+        std::cout << R"(,"terms":[)";
+        for (std::size_t i = 0; i < mix.terms.size(); ++i) {
+            const auto& term = mix.terms[i];
+            if (i) std::cout << ',';
+            std::cout << R"({"signal_id":)" << static_cast<std::uint64_t>(term.signal)
+                      << R"(,"output":)" << term.output << R"(,"gain":)" << term.gain << '}';
+        }
+        std::cout << "]}";
+    }
+    std::cout << ']';
+}
+
+void print_uhd_beds(const DtsUhdObjectFrame& metadata, const SceneFrame& scene, std::size_t index) {
+    if (metadata.beds.empty()) return;
+    std::cout << R"(,"beds":[)";
+    bool first = true;
+    for (const auto& bed : metadata.beds) {
+        if (!first) std::cout << ',';
+        first = false;
+        std::cout << R"({"object_id":)" << bed.object_id << R"(,"presentation_index":)" << bed.presentation_index
+                  << R"(,"active":)" << bed.active << R"(,"chunk":)" << bed.audio_chunk_index
+                  << R"(,"first_waveform":)" << bed.first_waveform << R"(,"activity_mask":)" << bed.channel_mask
+                  << R"(,"speakers":)";
+        print_uhd_speakers(bed.layout);
+        std::cout << R"(,"gains":[)";
+        for (std::size_t i = 0; i < bed.gains.size(); ++i) {
+            if (i) std::cout << ',';
+            std::cout << bed.gains[i];
+        }
+        std::cout << ']';
+        if (bed.active) {
+            const auto& element = scene.data().elements.at(index++);
+            const auto& signals = std::get<DirectSpeakers>(element.content).signals;
+            std::cout << R"(,"element_id":)" << static_cast<std::uint64_t>(element.id) << R"(,"signals":[)";
+            for (std::size_t i = 0; i < signals.size(); ++i) {
+                if (i) std::cout << ',';
+                std::cout << static_cast<std::uint64_t>(signals[i]);
+            }
+            std::cout << ']';
+            print_uhd_mixes(element);
+        }
+        std::cout << '}';
+    }
+    std::cout << ']';
+}
+
 // Expose the wire-to-ACN map separately from point source trajectories.
 // Raw signals retain their XLL IDs, even when a point shares a waveform.
-void print_uhd_hoa(const DtsUhdObjectFrame& metadata, const SceneFrame& scene, std::size_t element_index) {
+void print_uhd_hoa(const DtsUhdObjectFrame& metadata, const SceneFrame& scene, std::size_t& element_index) {
     if (metadata.hoa.empty()) return;
     std::cout << R"(,"hoa":[)";
     bool first = true;
@@ -454,6 +520,7 @@ void print_uhd_hoa(const DtsUhdObjectFrame& metadata, const SceneFrame& scene, s
                 std::cout << static_cast<std::uint64_t>(components[i].signal);
             }
             std::cout << ']';
+            print_uhd_mixes(element);
         }
         std::cout << '}';
     }
@@ -461,9 +528,9 @@ void print_uhd_hoa(const DtsUhdObjectFrame& metadata, const SceneFrame& scene, s
 }
 
 void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<unsigned> presentation,
-                         DtsUhdNewPoints new_points) {
+                         DtsUhdNewPoints new_points, DtsUhdBedOrder bed_order) {
     DtsUhdDirectoryProbe probe;
-    DtsUhdSceneDecoder decoder({}, width, DtsUhdScale::strict, presentation, new_points);
+    DtsUhdSceneDecoder decoder({}, width, DtsUhdScale::strict, presentation, new_points, bed_order);
     std::int64_t sample{};
     std::cout << std::setprecision(17);
     while (input.next()) {
@@ -476,6 +543,7 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<uns
                   << R"(,"sync":)" << frame.sync_frame << R"(,"sample_rate":)" << frame.sample_rate
                   << R"(,"start_sample":)" << sample << R"(,"samples":)" << frame.samples;
         if (frame.time_code) std::cout << R"(,"time_code":)" << *frame.time_code;
+        if (bed_order == DtsUhdBedOrder::mask) std::cout << R"(,"dts_bed_order":"mask")";
         if (new_points != DtsUhdNewPoints::strict)
             std::cout << R"(,"dts_new_points":")"
                       << (new_points == DtsUhdNewPoints::object_defaults ? "object-defaults" : "point-start") << '"';
@@ -535,6 +603,7 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<uns
         }
         std::cout << ']';
         print_uhd_hoa(metadata, *scene.frame, element_index);
+        print_uhd_beds(metadata, *scene.frame, element_index);
         std::cout << "}\n";
         sample += frame.samples;
         input.advance(parsed.consumed_bytes);
@@ -939,7 +1008,7 @@ bool parse_count(std::string_view text, std::optional<T>& target) {
 constexpr const char* usage =
     "ooa_streams inspect dts|dts-uhd|ac4|mhas INPUT\n"
     "ooa_streams inspect dts-uhd-objects INPUT [--dts-uhd-presentation N] [--dts-source-index auto|last-index|count]\n"
-    "    [--dts-new-points strict|object-defaults|point-start]\n"
+    "    [--dts-new-points strict|object-defaults|point-start] [--dts-bed-order strict|mask]\n"
 #ifdef OOA_HAVE_DTS_ACE
     "ooa_streams inspect dts-ace INPUT\n"
     "DTS ACE is experimental. Multiple pairs keep coded order by default.\n"
@@ -1038,11 +1107,13 @@ int main(int argc, char** argv) {
     std::optional<unsigned> presentation;
     std::optional<DtsUhdIndexWidth> source_index;
     std::optional<DtsUhdNewPoints> new_points;
+    std::optional<DtsUhdBedOrder> bed_order;
     const int first_option = inspecting ? 4 : 5;
     const auto is_option = [](std::string_view arg) {
         return arg == "--preroll" || arg == "--coded-stream" || arg == "--presentation" || arg == "--joint-coding" ||
                arg == "--ace-prediction" || arg == "--ace-source-order" || arg == "--chunk-frames" ||
-               arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points";
+               arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
+               arg == "--dts-bed-order";
     };
     if (!(inspecting || packing || decoding) || argc < first_option || (argc - first_option) % 2 ||
         std::any_of(argv + 3, argv + first_option, is_option)) {
@@ -1061,6 +1132,17 @@ int main(int argc, char** argv) {
             if (parse_count(argv[i + 1], presentation) && *presentation < 32) continue;
             std::cerr << "expected a DTS-UHD selectable presentation in 0..31\n";
             return 2;
+        }
+        if (inspecting && format == "dts-uhd-objects" && !bed_order &&
+            std::string_view(argv[i]) == "--dts-bed-order") {
+            const std::string_view mode(argv[i + 1]);
+            if (mode == "strict") bed_order = DtsUhdBedOrder::strict;
+            else if (mode == "mask") bed_order = DtsUhdBedOrder::mask;
+            else {
+                std::cerr << "expected strict or mask for DTS-UHD bed order\n";
+                return 2;
+            }
+            continue;
         }
         if (inspecting && format == "dts-uhd-objects" && !new_points &&
             std::string_view(argv[i]) == "--dts-new-points") {
@@ -1147,7 +1229,7 @@ int main(int argc, char** argv) {
 #endif
             if (format == "dts-uhd-objects")
                 inspect_uhd_objects(input, source_index.value_or(DtsUhdIndexWidth::automatic), presentation,
-                                    new_points.value_or(DtsUhdNewPoints::strict));
+                                    new_points.value_or(DtsUhdNewPoints::strict), bed_order.value_or(DtsUhdBedOrder::strict));
             else inspect(input, format);
         } else {
             Input input(argv[3], decoding && !ace ? "dts" : format, stream);

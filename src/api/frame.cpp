@@ -251,6 +251,24 @@ std::optional<ooa_adm_object_params> object_params(const AdmPolarState& state,
     p.screen_edge_vertical = uint32_t(lock.vertical);
     return p;
 }
+ooa_status layout_mixes(ooa_array input, std::vector<LayoutMix>& out) {
+    return each<ooa_layout_mix>(input, OOA_END_FIELD(ooa_layout_mix, terms), [&](const auto& m) -> ooa_status {
+        if (m.extend > 1 || m.fallback > 1)
+            return OOA_INVALID_ARGUMENT;
+        auto& mix = out.emplace_back();
+        mix.begin = m.begin;
+        mix.end = m.end;
+        mix.extend = m.extend != 0;
+        mix.fallback = m.fallback != 0;
+        if (auto st = speakers(m.speakers, mix.layout); st != OOA_OK)
+            return st;
+        return each<ooa_mix_term>(m.terms, OOA_END_FIELD(ooa_mix_term, gain), [&](const auto& term) {
+            mix.terms.push_back({SignalId(term.signal_id), term.output, term.gain});
+            return OOA_OK;
+        });
+    });
+}
+
 ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
     if (!input.signal_count || !input.signal_ids)
         return OOA_INVALID_ARGUMENT;
@@ -374,6 +392,8 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
         el.content = std::move(hoa);
     } else
         return OOA_UNSUPPORTED;
+    if (auto st = layout_mixes(input.layout_mixes, el.layout_mixes); st != OOA_OK)
+        return st;
     data.elements.push_back(std::move(el));
     return OOA_OK;
 }
@@ -401,6 +421,18 @@ void scene_views(ooa_frame& f) {
     for (const auto& el : f.scene->data().elements) {
         auto& out = f.elements.emplace_back();
         out.view.element_id = uint64_t(el.id);
+        out.mix_data.reserve(el.layout_mixes.size());
+        out.layout_mixes.reserve(el.layout_mixes.size());
+        for (const auto& mix : el.layout_mixes) {
+            auto& data = out.mix_data.emplace_back();
+            data.speakers.reserve(mix.layout.size());
+            data.terms.reserve(mix.terms.size());
+            for (const auto& s : mix.layout)
+                data.speakers.push_back(speaker(s));
+            for (const auto& term : mix.terms)
+                data.terms.push_back({sizeof(ooa_mix_term), term.output, uint64_t(term.signal), term.gain});
+            out.layout_mixes.push_back({sizeof(ooa_layout_mix), mix.begin, mix.end, mix.extend, mix.fallback, {}, {}});
+        }
         const auto gains = [&](const std::vector<IamfGainTrack>& tracks) {
             for (const auto& track : tracks) {
                 auto& subblocks = out.gain_subblocks.emplace_back();
@@ -533,6 +565,11 @@ void build_views(ooa_frame& frame) {
             e.gain_tracks.push_back({sizeof(ooa_iamf_gain_track), 0, array(subblocks)});
         e.view.iamf_gains = array(e.gain_tracks);
         e.view.hoa_components = array(e.hoa_components);
+        for (size_t i = 0; i < e.layout_mixes.size(); ++i) {
+            e.layout_mixes[i].speakers = array(e.mix_data[i].speakers);
+            e.layout_mixes[i].terms = array(e.mix_data[i].terms);
+        }
+        e.view.layout_mixes = array(e.layout_mixes);
     }
     if (!frame.bound)
         std::stable_sort(frame.updates.begin(), frame.updates.end(), [](const auto& lhs, const auto& rhs) {
@@ -567,7 +604,7 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
         if (status != OOA_OK)
             return status;
         if (d.required_flags & ~uint32_t(OOA_FRAME_GAIN_SMOOTHING | OOA_FRAME_OUTPUT_GAINS |
-                                         OOA_FRAME_RESET_GAIN_HISTORY))
+                                         OOA_FRAME_RESET_GAIN_HISTORY | OOA_FRAME_LAYOUT_MIXES))
             return OOA_UNSUPPORTED;
         std::vector<OutputGain> levels;
         if (d.required_flags & OOA_FRAME_OUTPUT_GAINS) {
@@ -610,6 +647,8 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
         GainHistoryResets resets;
         status = each<ooa_element_desc>(d.elements, OOA_END_FIELD(ooa_element_desc, signal_count),
                                         [&](const auto& el) -> ooa_status {
+            if (el.layout_mixes.count && !(d.required_flags & OOA_FRAME_LAYOUT_MIXES))
+                return OOA_INVALID_ARGUMENT;
             if (el.gain_smoothing != 0) {
                 if (!(d.required_flags & OOA_FRAME_GAIN_SMOOTHING))
                     return OOA_INVALID_ARGUMENT;
@@ -657,6 +696,8 @@ ooa_status OOA_CALL frame_element(const ooa_frame* f, uint32_t i, ooa_element_vi
     // A view without the gains would describe a gained object as unity, and
     // one without the HOA components an HOA element as plain signals.
     const auto& view = f->elements[i].view;
+    if (out && view.layout_mixes.count && out->struct_size < OOA_END_FIELD(ooa_element_view, layout_mixes))
+        return OOA_ABI_MISMATCH;
     if (out && view.iamf_gains.count && out->struct_size < OOA_END_FIELD(ooa_element_view, iamf_gains))
         return OOA_ABI_MISMATCH;
     if (out && view.kind == OOA_HOA && out->struct_size < OOA_END_FIELD(ooa_element_view, hoa_normalization))

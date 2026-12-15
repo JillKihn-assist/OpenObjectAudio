@@ -52,6 +52,12 @@ bool has_uhd_representation(const ooa_dts_info &dts) {
     return dts.written_size >= offsetof(ooa_dts_info, uhd_default_representation) + sizeof(dts.uhd_default_representation);
 }
 
+bool has_uhd_channel_mask(const ooa_api_v1 &api, const ooa_dts_info &dts) {
+    // On 64-bit hosts this field occupies tail padding in the 1.30 structure.
+    return api.abi_minor >= 31 &&
+           dts.written_size >= offsetof(ooa_dts_info, uhd_default_channel_mask) + sizeof(dts.uhd_default_channel_mask);
+}
+
 void describe_uhd_choices(json::object &row, const ooa::dts::UhdConfig &entry, uint32_t selectable) {
     json::array choices;
     // A single presentation always has ordinal zero, even with a clear wire flag.
@@ -66,7 +72,7 @@ void describe_uhd_choices(json::object &row, const ooa::dts::UhdConfig &entry, u
     row["dts_uhd_presentations"] = std::move(choices);
 }
 
-void describe_uhd_presentations(json::object &row, const ooa_dts_info &dts,
+void describe_uhd_presentations(json::object &row, const ooa_api_v1 &api, const ooa_dts_info &dts,
                                 const ooa::dts::UhdConfig *catalogue = nullptr) {
     if (!has_uhd_presentations(dts)) return;
     row["uhd_waveform_count"] = dts.uhd_waveform_count;
@@ -75,8 +81,10 @@ void describe_uhd_presentations(json::object &row, const ooa_dts_info &dts,
     row["uhd_presentation_mask"] = dts.uhd_presentation_mask;
     row["uhd_presentation_index"] = dts.uhd_presentation_index == UINT32_MAX
                                          ? json::value(nullptr) : json::value(dts.uhd_presentation_index);
-    if (has_uhd_representation(dts) && dts.uhd_default_representation)
+    const auto mask = has_uhd_channel_mask(api, dts) ? dts.uhd_default_channel_mask : 0u;
+    if (has_uhd_representation(dts) && (dts.uhd_default_representation || mask))
         row["uhd_default_representation"] = dts.uhd_default_representation;
+    if (mask) row["uhd_default_channel_mask"] = mask;
     if (catalogue) describe_uhd_choices(row, *catalogue, dts.uhd_selectable_mask);
     if (dts.written_size >= offsetof(ooa_dts_info, uhd_studios) + sizeof(dts.uhd_studios)) {
         json::array studios;
@@ -137,6 +145,7 @@ void dts_tracks(const ooa_api_v1 &api, const fs::path &path, const DtsMovie &mov
                 row["presentations"] = summary.presentations;
                 row["decoder_profile"] = summary.profile;
                 row["uhd_representation"] = summary.representation;
+                if (summary.channel_mask) row["uhd_channel_mask"] = summary.channel_mask;
             }
             if (has_metadata) {
                 const auto &metadata = other_tracks[summary.index];
@@ -154,7 +163,7 @@ void dts_tracks(const ooa_api_v1 &api, const fs::path &path, const DtsMovie &mov
                     try {
                         dts_windows(*it, movie.movie_timescale);
                         const auto probe = read_dts_scene(api, path, 1, &*it, {}, {});
-                        describe_uhd_presentations(row, probe.dts, &it->entries.front());
+                        describe_uhd_presentations(row, api, probe.dts, &it->entries.front());
                         row["codec_supported"] = true;
                         row["probe"] = "first_access_unit";
 #ifdef OOA_CLI_DTS
@@ -253,6 +262,7 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
         row["dts_source_index"] = options.source_index == OOA_DTS_UHD_INDEX_LAST ? "last-index" : "count";
     if (options.new_points)
         row["dts_new_points"] = options.new_points == OOA_DTS_UHD_NEW_POINT_DEFAULTS ? "object-defaults" : "point-start";
+    if (options.bed_order) row["dts_bed_order"] = "mask";
     if (options.scale) row["dts_scale"] = scale_name(options.scale);
     if (track) {
         row["format"] = "dts-uhd-mp4";
@@ -301,7 +311,8 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
             element["speakers"] = std::move(e.at("speakers"));
             element["surround_side_pair"] = e.at("surround_side_pair");
         }
-        for (const auto *key : {"gain_smoothing", "reset_gain_history", "hoa_normalization", "hoa_components"})
+        for (const auto *key : {"gain_smoothing", "reset_gain_history", "hoa_normalization", "hoa_components",
+                                "layout_mixes"})
             if (auto *field = e.if_contains(key)) element[key] = std::move(*field);
         elements.push_back(std::move(element));
     }
@@ -320,7 +331,7 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
                      {"elements", std::move(elements)},
                      {"updates", std::move(scene.at("updates"))}};
     if (dts.profile == OOA_DTS_UHD_XLL) {
-        describe_uhd_presentations(row, dts);
+        describe_uhd_presentations(row, api, dts);
     } else {
         row["standard_heights"] = bool(dts.standard_heights);
         row["compatibility_fallback"] = bool(dts.compatibility_fallback);
@@ -370,20 +381,23 @@ std::span<const uint8_t> read_dts_sample(std::istream &file, const DtsTrack &tra
     return buffer.first(sample.size);
 }
 
-void check_dts_sample(const DtsTrack &track, size_t packet, uint32_t rate, uint32_t count, uint32_t signals,
-                      const ooa_dts_info &dts) {
+void check_dts_sample(const ooa_api_v1 &api, const DtsTrack &track, size_t packet,
+                      const ooa_frame_info &frame, const ooa_dts_info &dts) {
     const auto &entry = track.entries.front();
     // Annex B.2.2 counts all XLL waveforms, including nonselectable
-    // presentations. Derived AmbiX planes belong only to the scene.
+    // presentations. Derived bed and AmbiX planes belong only to the scene.
     // Before ABI 1.28 the single supported presentation exposed every waveform.
     const bool directory = has_uhd_presentations(dts);
     const auto presentations = directory ? dts.uhd_presentation_count : 1u;
-    const auto waveforms = directory ? dts.uhd_waveform_count : signals;
+    const auto waveforms = directory ? dts.uhd_waveform_count : frame.signal_count;
+    const bool has_mask = has_uhd_channel_mask(api, dts);
     const bool matches = has_uhd_representation(dts)
-                             ? ooa::dts::matches_uhd_representation(entry, dts.uhd_default_representation)
+                             ? (has_mask || entry.representation != 0) &&
+                                   ooa::dts::matches_uhd_representation(entry, dts.uhd_default_representation,
+                                                                       has_mask ? dts.uhd_default_channel_mask : 0u)
                              : entry.representation == 6;
-    if (!matches || rate != entry.sample_rate || presentations != entry.presentations || waveforms != entry.waveforms ||
-        count != entry.frame_ticks * (entry.sample_rate / entry.clock_rate))
+    if (!matches || frame.sample_rate != entry.sample_rate || presentations != entry.presentations ||
+        waveforms != entry.waveforms || frame.sample_count != entry.frame_ticks * (entry.sample_rate / entry.clock_rate))
         throw std::runtime_error("DTS-UHD access unit disagrees with udts at byte " +
                                  std::to_string(track.samples[packet].offset));
 }
@@ -400,7 +414,7 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
         }
     } else {
         config = ooa::dts_uhd_config(options.object_ids, options.source_index, options.scale,
-                                     options.uhd_presentation, options.new_points);
+                                     options.uhd_presentation, options.new_points, options.bed_order);
     }
     return config;
 }
@@ -485,7 +499,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
         auto dts = sized<ooa_dts_info>();
         require(api.dts_frame_info(frame.get(), &dts), "dts_frame_info");
         if (sample) {
-            check_dts_sample(*track, packet, info.sample_rate, info.sample_count, info.signal_count, dts);
+            check_dts_sample(api, *track, packet, info, dts);
             info.source_byte_offset = sample->offset;
             ++packet;
         }

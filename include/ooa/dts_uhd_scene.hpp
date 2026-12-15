@@ -13,6 +13,10 @@ enum class DtsUhdSceneStage { timeline, metadata, audio, binding };
 // Strict leaves explicit tables to inspect_unscaled until a rule is chosen.
 enum class DtsUhdScale { strict, table_25, text_19 };
 
+// TS 103 491 Table 4-2 specifies contiguous XLL waveforms. Mask order
+// is an explicit encoder convention for multichannel type 0 objects.
+enum class DtsUhdBedOrder { strict, mask };
+
 struct DtsUhdSceneResult {
     std::string_view error{};
     std::shared_ptr<const SceneFrame> frame{};
@@ -35,7 +39,9 @@ struct DtsUhdSceneResult {
 //
 // ElementId = 1 + 256 * object ID + source index.
 // SignalId  = 1 + 256 * logical audio chunk index + XLL channel index.
-// Type 4 uses source index zero for the element. Its SN3D planes
+// Types 0 and 4 use source index zero for the element. A type 0 bed
+// binds gain-adjusted signals 65537 + 256 * object ID + mask ordinal.
+// Type 4 SN3D planes
 // (65537 + 256 * object ID + ACN) contain the adapted and gain-adjusted
 // harmonics. The original XLL planes remain available for other objects.
 // Point sources apply linear gain once through
@@ -50,8 +56,10 @@ public:
     explicit DtsUhdSceneDecoder(std::bitset<256> selected, DtsUhdIndexWidth width = DtsUhdIndexWidth::automatic,
                                 DtsUhdScale scale = DtsUhdScale::strict,
                                 std::optional<std::uint32_t> presentation = std::nullopt,
-                                DtsUhdNewPoints new_points = DtsUhdNewPoints::strict)
-        : selected_(selected), width_(width), scale_(scale), ordinal_(presentation), new_points_(new_points) {}
+                                DtsUhdNewPoints new_points = DtsUhdNewPoints::strict,
+                                DtsUhdBedOrder bed_order = DtsUhdBedOrder::strict)
+        : selected_(selected), width_(width), scale_(scale), ordinal_(presentation), new_points_(new_points),
+          bed_order_(bed_order) {}
     [[nodiscard]] DtsUhdScale scale() const noexcept { return scale_; }
     [[nodiscard]] DtsUhdSceneResult decode(const DtsUhdDirectory& frame, std::uint64_t epoch,
                                            std::int64_t start_sample);
@@ -73,6 +81,7 @@ private:
     DtsUhdScale scale_{};
     std::optional<std::uint32_t> ordinal_;
     DtsUhdNewPoints new_points_{};
+    DtsUhdBedOrder bed_order_{};
     std::uint64_t epoch_{};
     std::optional<std::int64_t> next_sample_;
 };
