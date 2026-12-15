@@ -118,7 +118,7 @@ struct Grid {
     std::array<Factors, 32> detail{};
 
     void grid1(Bits& bits, unsigned first, unsigned bands) {
-        const auto size = bands == 32 ? 11u : bands == 16 ? 8u : 6u;
+        const auto size = bands == 32 ? 11u : bands == 16 ? 8u : std::min(bands, 6u);
         for (unsigned b = first; b < size; ++b) read_envelope(bits, coarse[b]);
         for (unsigned b = 4; b < bands; ++b)
             average[b] = 16 - static_cast<int>(bits.variable(tables::avgG3));
@@ -172,17 +172,26 @@ std::optional<unsigned> level8(Bits& bits) {
 }
 
 template<std::size_t Base>
-unsigned unpack(Bits& bits, Samples out, const std::array<double, Base>& levels) {
+unsigned unpack(Bits& bits, Samples out, const std::array<double, Base>& levels,
+                const StereoDownmix::Sources& sources) {
     constexpr unsigned group = Base == 3 ? 5 : 3;
     constexpr unsigned width = Base == 3 ? 8 : 7;
     constexpr unsigned limit = Base == 3 ? 243 : 125;
-    for (unsigned i = 0; i < out.size(); i += group) {
-        if (bits.remaining() < width) return i;
-        auto word = bits.read(width);
-        if (word >= limit) throw "invalid_dts_lbr_packed_samples"sv;
-        for (unsigned j = group; j-- > 0;) {
-            if (i + j < out.size()) out[i + j] = static_cast<float>(levels[word % Base]);
-            word /= Base;
+    // Table 9-28 carries excess digits through an ordinary band. In a
+    // mixed ECS band each local quarter has its own final codeword
+    // (V1.3.1 §9.4.8.4). Its unused digits must stay out of the next quarter.
+    const unsigned span = sources == StereoDownmix::Sources{} ? 128 : 32;
+    for (unsigned begin = 0; begin < out.size(); begin += span) {
+        if (sources[begin / 32]) continue;
+        const auto end = begin + span;
+        for (unsigned i = begin; i < end; i += group) {
+            if (bits.remaining() < width) return i;
+            auto word = bits.read(width);
+            if (word >= limit) throw "invalid_dts_lbr_packed_samples"sv;
+            for (unsigned j = group; j-- > 0;) {
+                if (i + j < end) out[i + j] = static_cast<float>(levels[word % Base]);
+                word /= Base;
+            }
         }
     }
     return 128;
@@ -193,12 +202,8 @@ unsigned read_samples(Bits& bits, unsigned level, Samples samples, const StereoD
     const auto method = bits.read(1);
     // TS 102 114 V1.3.1 §9.4.8.4. Replaced quarters still have a
     // band coding method, but contribute no local sample bits.
-    if (std::ranges::find(sources, 0u) == sources.end()) return 128;
-    if ((level == 2 && !method) || level == 3) {
-        if (sources != StereoDownmix::Sources{}) throw "unsupported_dts_lbr_packed_replacement"sv;
-        if (level == 2) return unpack(bits, samples, tables::residualLevels3);
-        return unpack(bits, samples, tables::residualLevels5);
-    }
+    if (level == 2 && !method) return unpack(bits, samples, tables::residualLevels3, sources);
+    if (level == 3) return unpack(bits, samples, tables::residualLevels5, sources);
     for (unsigned i = 0; i < samples.size(); ++i) {
         if (sources[i / 32]) continue;
         auto& x = samples[i];
@@ -231,8 +236,8 @@ unsigned read_samples(Bits& bits, unsigned level, Samples samples, const StereoD
 
 // Complete high-grid and first time-sample layers can carry zero
 // lookahead after the final symbol, in addition to byte alignment.
-void end_of_layer(Bits& bits) {
-    if (bits.remaining() < 8) return;
+void end_of_layer(Bits& bits, bool zero_alignment = false) {
+    if (!zero_alignment && bits.remaining() < 8) return;
     while (bits.remaining() >= 8)
         if (bits.read(8)) throw "unsupported_dts_lbr_layer_data"sv;
     if (bits.read(static_cast<unsigned>(bits.remaining()))) throw "unsupported_dts_lbr_layer_data"sv;
@@ -295,6 +300,16 @@ struct Pair {
         for (unsigned b = 2; b < first; ++b)
             for (auto& ch : data) read_envelope(bits, ch.grid.coarse[b]);
         data[0].grid.grid1(bits, first, p.bands);
+        if (p.bands == 4) {
+            // §9.6.3.3.6 starts Grid 3 at band 4. Table 9-23 still
+            // counts one average for a four-band frame. Accept either
+            // zero fill or its neutral code (11), without a spatial suffix.
+            if (bits.remaining() >= 2) {
+                const auto code = bits.read(2);
+                if (code != 0 && code != 3) throw "unsupported_dts_lbr_short_grid"sv;
+            }
+            return end_of_layer(bits, true);
+        }
         if (channels < 2) return end_of_layer(bits);
         if (bits.remaining() < 8) return;
         spatial = true;
@@ -372,14 +387,23 @@ struct Pair {
         end_of_layer(bits);
     }
 
+    // The first Grid 2 group is carried by both time-sample passes.
+    // On a four-band grid it maps to no coded samples (§9.6.3.3.5).
+    void first_temporal_grid(Bits& bits, unsigned channel) {
+        if (p.bands == 4) {
+            if (bits.read(8)) throw "unsupported_dts_lbr_short_grid"sv;
+        } else {
+            data[channel].grid.grid2(bits, 0, 1);
+        }
+    }
+
     void times1(Bits bits) {
         lpc(bits, 2);
         samples(bits, 2);
         samples(bits, 3);
-        data[0].grid.grid2(bits, 0, 1);
-        samples(bits, 4);
-        samples(bits, 5);
-        end_of_layer(bits);
+        first_temporal_grid(bits, 0);
+        for (unsigned b = 4; b < std::min(p.bands, 6u); ++b) samples(bits, b);
+        end_of_layer(bits, p.bands == 4);
     }
 
     void times2(Bits bits) {
@@ -390,16 +414,17 @@ struct Pair {
             if (bits.remaining() < 8) return;
             samples(bits, slot);
         }
-        if (channels == 2 && bits.remaining() >= 8) {
+        if (channels == 2 && p.min_mono < p.bands && bits.remaining() >= 8) {
             auto& grid = data[1].grid;
             grid.grid1(bits, p.min_mono, p.bands);
-            grid.grid2(bits, 0, groups);
+            first_temporal_grid(bits, 1);
+            grid.grid2(bits, 1, groups);
             for (unsigned slot = p.min_mono; slot < p.bands; ++slot) {
                 if (bits.remaining() < 20) return;
                 samples(bits, slot, true);
             }
         }
-        end_of_layer(bits);
+        end_of_layer(bits, p.bands == 4);
     }
 
     // ECS replaces time samples (V1.3.1 §9.4.8.4). Copy dequantized
@@ -502,9 +527,6 @@ void Residual::decode(const Chunks& chunks, unsigned channels, unsigned rate, un
         const auto g = chunks[48 + id], high = chunks[64 + id];
         const auto t1 = chunks[80 + id], t2 = chunks[96 + id];
         Pair pair{profile, count, output.subspan(ch * frames, count * frames), downmix, ch};
-        // The high layer only uses bands 0 and 1. The first time-sample
-        // layer in Table 9-22 requires the grid through band 5.
-        if (profile.bands < 6 && !g.empty()) throw "unsupported_dts_lbr_short_grid"sv;
         if (!g.empty()) pair.grid1(Bits(g), ch == 0 ? channels - count : 0);
         if (!high.empty()) pair.high(Bits(high), rate);
         if ((!t1.empty() && (g.empty() || high.empty())) || (!t2.empty() && t1.empty()))

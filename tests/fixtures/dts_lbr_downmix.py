@@ -2,43 +2,101 @@
 """Self-authored DTS Express embedded stereo pairs (TS 102 114 §9.6.6)."""
 from .dts_lbr_residual import chunk, le
 
+# Table 9-24 at 48 kHz. Profile 0xe0 covers all eight coded bands at 1/4 bandwidth.
+_BASES = {0xc0: (2, 2), 0xd8: (5, 3), 0xe0: (5, 5, 5, 5, 5, 3, 3, 3)}
 
-def _layers(signs, selectors, *, embedded=False):
-    # Two one-bit subbands, neutral LPC and constant gain. A copied quarter
-    # consumes no time samples, but each band keeps its coding-method bit.
+
+def _samples(quarters, sources, base):
+    local = [q for q, source in zip(quarters, sources) if not source]
+    if base == 2:
+        return ''.join(local)
+    # V1.3.1 §9.4.8.4. A mixed band restarts packing for every local
+    # quarter. The direct reference packs all 128 samples continuously.
+    if not any(sources):
+        local = [''.join(local)]
+    group, width = (3, 7) if base == 5 else (5, 8)
+    high = str(base - 1)
+    bits = ''
+    for signs in local:
+        digits = signs.replace('1', high)
+        for start in range(0, len(digits), group):
+            # Nonzero spare digits make leaks across a boundary visible in PCM.
+            word = digits[start:start + group].ljust(group, high)
+            bits += le(int(word, base), width)
+    return bits
+
+
+def _layers(signs, selectors, profile, *, embedded=False):
+    def samples(ch, band):
+        # The method bit remains even when the whole band is borrowed.
+        q = slice(4 * band, 4 * band + 4)
+        return '0' + _samples(signs[ch][q], selectors[ch][q], _BASES[profile][band])
+
+    def times(ch, band, mask):
+        grid3 = '1' * 8 if band >= 4 else ''
+        return grid3 + mask + samples(ch, band)
+
     data = b''
     for first in range(0, len(signs), 2):
+        pair = first // 2
         count = min(2, len(signs) - first)
+        mask = '0' * 8 if count == 2 else ''
         auxiliary = embedded and first == 0
         # Give the mix its own prediction and flat gain. The original
         # signals have an independent predictor and a rising envelope.
-        bits = le(0xc0, 8) + (le(7 if auxiliary else 9, 4) + le(8, 4) * 15) * (2 * count)
-        for start in (0, 4):
-            if count == 2:
-                bits += '0' * 8
-            for ch in range(first, first + count):
-                bits += '0' + ''.join(signs[ch][i] for i in range(start, start + 4) if not selectors[ch][i])
+        lpc = le(7 if auxiliary else 9, 4) + le(8, 4) * 7
+        bits = le(profile, 8) + (lpc + le(8, 4) * 8) * (2 * count)
+        for band in range(2):
+            bits += mask + ''.join(samples(ch, band) for ch in range(first, first + count))
         curve = '0011111010' + '0' + '1110101000100' + '0' + '0110010' + '0001' * 5
         envelope = '0001' * 8 if auxiliary else curve
-        data += chunk(64 + first // 2, bits + envelope * (2 * count))
+        data += chunk(64 + pair, bits + envelope * (2 * count))
+        if profile != 0xe0:
+            continue
+
+        # TS1 carries the primary of bands 2..5. TS2 sends 7 before 6
+        # and repeats this order for the secondary without the indices.
+        grid = envelope * 4 + '11' * 4
+        grid2 = '0' * 8
+
+        ts1 = lpc * count + times(first, 2, mask) + times(first, 3, mask)
+        ts1 += grid2 + times(first, 4, mask) + times(first, 5, mask)
+        ts2 = ''.join(le(b, 3) + times(first, b, mask) for b in (7, 6))
+        if count == 2:
+            ts2 += grid + grid2 + ''.join(times(first + 1, b, mask) for b in (2, 3, 4, 5, 7, 6))
+        data += chunk(48 + pair, grid) + chunk(80 + pair, ts1) + chunk(96 + pair, ts2)
     return data
 
 
-def stereo_pairs(groups, flags, wrap, lfe):
+def stereo_pairs(groups, flags, wrap, lfe, *, profile=0xc0):
     """Three AUs with ECS, and the same full-band channels coded directly."""
     full = (groups & 1) + (groups & 2) + ((groups & 4) >> 1)
     bass = lfe if groups & 8 else b''
     # Each channel has a distinct 32-sample sign pattern for each quarter.
-    signs = [[le(8 * ch + i + 1, 32) for i in range(8)] for ch in range(full + 2)]
-    local = [(0,) * 8] * (full + 2)
+    bands = len(_BASES[profile])
+    quarters = 4 * bands
+    signs = [[le(quarters * ch + i + 1, 32) for i in range(quarters)] for ch in range(full + 2)]
+    local = [(0,) * quarters] * (full + 2)
+
+    def selection(i):
+        if profile == 0xc0:
+            return [(i + q) % 3 for q in range(quarters)]
+        # Mix adjacent and separated local quarters with fully borrowed
+        # and fully local bands. Band 6 ends TS2 without secondary lookahead.
+        masks = [(0, 0, 1, 2), (0, 2, 0, 0), (0, 0, 0, 0), (1, 2, 2, 1), (2, 0, 0, 1)]
+        row = []
+        for b in range(bands):
+            row.extend((0,) * 4 if b == 6 else masks[(i + b) % len(masks)])
+        return row
+
     compressed = direct = b''
     for frame in range(3):
-        select = [[(frame + ch + i) % 3 for i in range(8)] for ch in range(full)]
+        select = [selection(frame + ch) for ch in range(full)]
         codes = ''.join(('0', '10', '11')[s] for row in select for s in row)
-        ecs = chunk(11, le(0, 7) + le(2, 7) + codes)
+        ecs = chunk(11, le(0, 7) + le(bands, 7) + codes)
         expanded = [[signs[s - 1 if s else ch][i] for i, s in enumerate(row)]
                     for ch, row in enumerate(select, 2)]
-        compressed += wrap(ecs + bass + _layers(signs, local[:2] + select, embedded=True),
+        compressed += wrap(ecs + bass + _layers(signs, local[:2] + select, profile, embedded=True),
                            groups=groups, flags=flags | 0x20)
-        direct += wrap(bass + _layers(expanded, local[2:]), groups=groups, flags=flags)
+        direct += wrap(bass + _layers(expanded, local[2:], profile), groups=groups, flags=flags)
     return compressed, direct

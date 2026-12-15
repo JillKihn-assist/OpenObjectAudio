@@ -415,7 +415,27 @@ void four_band_high() {
     high.bytes[0] = 0xc0;
     chunks[80] = high.bytes;
     reject(chunks, "unsupported_dts_lbr_residual_layers", 1, 0x18);
-    chunks[48] = high.bytes;
+    // The short grid covers only the two remaining envelopes. There is
+    // no high-frequency data after the first Grid 2 flag group.
+    Payload low, time;
+    low.code(flat);
+    low.code("01010"); // Band 3 starts at 18.
+    low.repeat("0001", 7);
+    time.repeat("0001", 8);
+    time.put(0, 1);
+    time.repeat("1", 128);
+    time.repeat("0", 129);
+    const auto marker = time.pos;
+    time.put(0, 8);
+    chunks[48] = low.bytes;
+    chunks[80] = time.bytes;
+    const auto clock = ooa::dts::lbr_clock(48000, 0x18);
+    std::array<float, 512> projected{};
+    Residual{}.decode(chunks, 1, 48000, 384000, projected, clock);
+    near(projected[256], 0.47 * gain);
+    near(projected[384], -0.94 * gain);
+    near(projected[511], -0.94 * gain);
+    time.bytes[marker / 8] |= 1u << (marker % 8);
     reject(chunks, "unsupported_dts_lbr_short_grid", 1, 0x18);
 
     // Profile 0x09 places the eight-level peak on band 1. Band 0
@@ -483,8 +503,40 @@ void replacements() {
     chunks[65] = {};
     reject(chunks, "unsupported_dts_lbr_replacement_target", 3, 0x10);
     chunks[65] = mono.bytes;
-    mono.bytes[0] = 0; // Packing across a replacement boundary.
-    reject(chunks, "unsupported_dts_lbr_packed_replacement", 3, 0x10);
+
+    // The local quarters contain 30 negative samples, one positive
+    // and one negative sample. The unused digits of their last word
+    // are positive. The following band is coded as one continuous run.
+    for (const bool ternary : {false, true}) {
+        const unsigned width = ternary ? 8 : 7;
+        const unsigned maximum = ternary ? 242 : 124;
+        Payload packed;
+        packed.put(ternary ? 0x40 : 0, 8);
+        packed.repeat("0001", 32);
+        packed.put(0, 1);
+        for (unsigned q = 0; q < 2; ++q) {
+            for (unsigned w = 0; w < (ternary ? 6u : 10u); ++w) packed.put(0, width);
+            packed.put(ternary ? 188 : 104, width); // 20222 base 3, 404 base 5
+        }
+        const auto cut = packed.bytes.size();
+        packed.put(0, 1);
+        for (unsigned w = 0; w < (ternary ? 26u : 43u); ++w) packed.put(maximum, width);
+        packed.repeat(flat, 2);
+        chunks[65] = packed.bytes;
+        Residual{}.decode(chunks, 3, 48000, 384000, out, ooa::dts::lbr_clock(48000, 0x10));
+        const auto peak = ternary ? 0.645 : 0.875;
+        for (unsigned i = 0; i < 128; ++i) {
+            const auto x = i < 32 || i >= 96 ? (i % 32 == 30 ? peak : -peak) : (i < 64 ? -0.47 : 0.47);
+            near(out[2048 + i], x * gain);
+            near(out[2048 + 128 + i], peak * gain);
+        }
+        chunks[65] = chunks[65].first(cut - 1);
+        reject(chunks, "truncated_dts_lbr_data", 3, 0x10);
+        packed.bytes[17] |= 0xfe; // First code starts one bit into this byte.
+        packed.bytes[18] |= 1;
+        chunks[65] = packed.bytes;
+        reject(chunks, "invalid_dts_lbr_packed_samples", 3, 0x10);
+    }
 
     // A fully replaced band keeps the coding-method bits. The following
     // local band must still decode at the right bit position.

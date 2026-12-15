@@ -223,12 +223,18 @@ def clocks(tool):
 
 
 def embedded(tool):
-    for groups, flags in [(3, 8), (6, 16), (7, 24), (11, 4), (14, 12), (15, 20)]:
+    def compare(groups, flags, profile=0xc0):
         lfe = subwoofer(96 if flags in (4, 12) else 64)
-        stream, direct = stereo_pairs(groups, flags, wrap, lfe)
+        stream, direct = stereo_pairs(groups, flags, wrap, lfe, profile=profile)
         info, raw = run(tool, stream)
         assert any(raw) and (info, raw) == run(tool, direct)
-        assert run(tool, stream, preroll=1)[1] == raw[len(raw) // 3:]
+        for n in (1, 2):
+            assert run(tool, stream, preroll=n)[1] == raw[n * len(raw) // 3:]
+
+    for groups, flags in [(3, 8), (6, 16), (7, 24), (11, 4), (14, 12), (15, 20)]:
+        compare(groups, flags)
+    compare(7, 20, 0xd8)  # Two different packed quantizers before the envelopes.
+    compare(7, 16, 0xe0)  # Both time-sample passes including reordered bands.
 
     # Auxiliary tones at 32 and 64 must stay out of the original 5.1 bed.
     ecs = chunk(11, le(0, 7) + le(32, 7) + '0' * (5 * 32 * 4))

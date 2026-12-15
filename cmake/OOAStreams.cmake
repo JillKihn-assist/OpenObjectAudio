@@ -249,6 +249,8 @@ if(BUILD_TESTING)
         endforeach()
         add_test(NAME ooa.dts_native_express COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/dts_express.py" $<TARGET_FILE:ooa_streams> --native)
+        add_test(NAME ooa.dts_lbr_short_grid COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/dts_lbr_short_grid.py" $<TARGET_FILE:ooa_streams>)
     endif()
     if(TARGET ooa_dts_core)
         foreach(suite IN ITEMS dts_core dts_core_lfe dts_core_subbands dts_xll_buffer dts_xll_residual dts_xch)
