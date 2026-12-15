@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Read DTS channel beds, experimental DTS-HD scenes and DTS-UHD point objects."""
+"""Read DTS channel beds, experimental DTS-HD scenes, DTS-UHD point objects and ACE full mixes."""
 from __future__ import annotations
 
 import ctypes as C
@@ -8,13 +8,15 @@ from itertools import islice
 from typing import Iterable, Iterator
 
 from . import (ACCESS_UNIT, BYTE_STREAM, DTS_HD_EXPANDED_SOURCES, END, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
-               CapabilityError, ClosedError, Error, _decoder_diagnostic, signed, sized, unsigned)
+               CapabilityError, ClosedError, Error, Speaker, SpeakerStruct, _decoder_diagnostic, signed, sized,
+               speaker, unsigned)
 from .scene import NativeFrame, _has_field
 
-PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x", "hd_ma_x_imax", "express", "uhd_xll")
+PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x", "hd_ma_x_imax", "express",
+            "uhd_xll", "uhd_ace")
 NATIVE_PRESENTATIONS = {"native_core_v1": 5, "native_xll_core_v1": 6, "native_hd_objects_v1": 7,
                         "native_fixed_heights_v1": 8, "native_96_24_v1": 9, "native_es_v1": 10,
-                        "native_hra_v1": 11, "native_express_v1": 12}
+                        "native_hra_v1": 11, "native_express_v1": 12, "native_ace_v1": 13}
 PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2, "hd_mode1_v1": 3, "hd_objects_v1": 4,
                  **NATIVE_PRESENTATIONS}
 HD_FOLDS = {1: "explicit", 2: "position", 3: "components", 4: "mixed"}
@@ -22,12 +24,19 @@ HD_STATIC_FIELDS = 1
 HD_CORE_RESIDUAL = 2
 SELECT_OBJECTS = 4
 MAX_OBJECT_IDS = 32
+ACE_MAX_CHANNELS = 10
+ACE_PREDICTIONS = ("uniform11", "unary21")
+ACE_BINDINGS = ("unique", "partial", "external")
+
+
+class AceOptions(C.Structure):
+    _fields_ = [("prediction", U32), ("source_count", U32), ("source_roles", U32 * ACE_MAX_CHANNELS)]
 
 
 class Config(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("input_mode", U32), ("presentation", U32),
                 ("epoch", U64), ("start_sample", I64), ("source_byte_offset", U64),
-                ("object_count", U32), ("object_ids", C.c_uint8 * MAX_OBJECT_IDS)]
+                ("object_count", U32), ("object_ids", C.c_uint8 * MAX_OBJECT_IDS), ("ace", AceOptions)]
 
 
 class Info(C.Structure):
@@ -35,6 +44,40 @@ class Info(C.Structure):
                              ("standard_heights", U32), ("access_unit_bytes", U32),
                              ("available_ids", U32 * 8), ("active_ids", U32 * 8), ("hd_fold", U32),
                              ("hd_declarations", U32), ("hd_position_mask", U32), ("hd_au_flags", U32)]
+
+
+class AceInfo(C.Structure):
+    _fields_ = OUT_HEADER + [
+        ("prediction", U32), ("binding", U32), ("lookahead_samples", U32), ("channel_count", U32),
+        ("coded_known_mask", U32), ("coded_roles", U32 * ACE_MAX_CHANNELS),
+        ("declared", SpeakerStruct * ACE_MAX_CHANNELS), ("sync_frame", U32), ("allocation_models", U32 * 6),
+        ("streams_with_spare_bytes", U32), ("nonzero_spare_streams", U32), ("max_spare_bits", U32),
+        ("over_budget_streams", U32), ("max_deficit_bits", U32)]
+
+
+@dataclass(frozen=True)
+class DtsAceInfo:
+    """ACE metadata for the delivered AU. coded_roles gives speaker role codes
+    in encoded order, with None for unknown roles. declared follows the channel
+    mask. Only external binding reorders the PCM into declaration order.
+    """
+    prediction: str
+    binding: str
+    lookahead_samples: int
+    coded_known_mask: int
+    coded_roles: tuple[int | None, ...]
+    declared: tuple[Speaker, ...]
+    sync_frame: bool
+    allocation_models: tuple[int, ...]
+    streams_with_spare_bytes: int
+    nonzero_spare_streams: int
+    max_spare_bits: int
+    over_budget_streams: int
+    max_deficit_bits: int
+
+    @property
+    def channel_count(self) -> int:
+        return len(self.coded_roles)
 
 
 @dataclass(frozen=True)
@@ -56,6 +99,17 @@ class DtsInfo:
 def _ids(words) -> tuple[int, ...]:
     return tuple(32 * index + bit for index, word in enumerate(words)
                  for bit in range(word.bit_length()) if word & (1 << bit))
+
+
+def _ace_frame_info(library, frame) -> AceInfo | None:
+    """Read the ACE record of a borrowed frame, or None for other sources."""
+    info = sized(AceInfo)
+    status = library.call("dts_ace_frame_info", frame, C.byref(info))
+    if status == -12:  # OOA_NOT_FOUND
+        return None
+    if status != OK:
+        raise Error("dts_ace_frame_info", status)
+    return info
 
 
 class DtsFrame(NativeFrame):
@@ -83,6 +137,21 @@ class DtsFrame(NativeFrame):
                 core_residual = bool(info.hd_au_flags & HD_CORE_RESIDUAL)
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
                        available, active, fold, declarations, position_ids, static_fields, core_residual)
+
+    def ace_info(self) -> DtsAceInfo:
+        """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
+        Other profiles raise ooa.Error with status not_found.
+        """
+        info = _ace_frame_info(self.library, self.handle())
+        if info is None:
+            raise Error("dts_ace_frame_info", -12)
+        roles = tuple(info.coded_roles[i] if info.coded_known_mask & (1 << i) else None
+                      for i in range(info.channel_count))
+        return DtsAceInfo(ACE_PREDICTIONS[info.prediction], ACE_BINDINGS[info.binding], info.lookahead_samples,
+                          info.coded_known_mask, roles, tuple(speaker(s) for s in info.declared[:info.channel_count]),
+                          bool(info.sync_frame), tuple(info.allocation_models), info.streams_with_spare_bytes,
+                          info.nonzero_spare_streams, info.max_spare_bits, info.over_budget_streams,
+                          info.max_deficit_bits)
 
 
 def _timeline(epoch: int, start_sample: int, source_byte_offset: int):
@@ -114,16 +183,23 @@ class DtsReader:
     native_express_v1 (ABI 1.21) decodes standalone ExSS 0 units with one LBR
     asset and delivers a named channel bed with profile express. Start with
     decoder initialization, either in preroll or the first regular unit.
+    native_ace_v1 (ABI 1.23) decodes experimental DTS-UHD ACE with one AU
+    of lookahead. ace_prediction selects uniform11 (default) or unary21.
+    ace_source_order supplies verified speaker role codes in coded order.
+    Without it, partial bindings deliver PCM without scene elements.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
                  object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
-                 source_byte_offset: int = 0):
+                 source_byte_offset: int = 0, ace_prediction: str | None = None,
+                 ace_source_order: Iterable[int] | None = None):
         self.library, self._handle = library, P()
         if input_mode not in ("byte_stream", "access_unit"):
             raise ValueError("input_mode must be byte_stream or access_unit")
         if presentation not in PRESENTATIONS:
             raise ValueError(f"presentation must be one of {', '.join(PRESENTATIONS)}")
+        if presentation != "native_ace_v1" and (ace_prediction is not None or ace_source_order is not None):
+            raise ValueError("ace_prediction and ace_source_order require presentation='native_ace_v1'")
         config = sized(Config)
         if object_ids is not None:
             if presentation != "uhd_objects":
@@ -153,6 +229,20 @@ class DtsReader:
                 raise CapabilityError(presentation)
         elif presentation == "native_express_v1":
             if not library.can_decode_dts_native_express():
+                raise CapabilityError(presentation)
+        elif presentation == "native_ace_v1":
+            if ace_prediction is not None:
+                if ace_prediction not in ACE_PREDICTIONS:
+                    raise ValueError(f"ace_prediction must be one of {', '.join(ACE_PREDICTIONS)}")
+                config.ace.prediction = ACE_PREDICTIONS.index(ace_prediction)
+            if ace_source_order is not None:
+                roles = [unsigned("ACE source role", role, 32)
+                         for role in islice(ace_source_order, ACE_MAX_CHANNELS + 1)]
+                if not 1 <= len(roles) <= ACE_MAX_CHANNELS:
+                    raise ValueError(f"ace_source_order must contain 1 to {ACE_MAX_CHANNELS} speaker roles")
+                config.ace.source_count = len(roles)
+                config.ace.source_roles[:len(roles)] = roles
+            if not library.can_decode_dts_native_ace():
                 raise CapabilityError(presentation)
         elif presentation in NATIVE_PRESENTATIONS:
             if not library.can_decode_dts_native_core():

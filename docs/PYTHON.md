@@ -1,6 +1,6 @@
 # Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 点对象、ADM/BW64 读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
+`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 点对象与实验性 ACE 声道混音、ADM/BW64 读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
 
 ```python
 import sys
@@ -72,9 +72,9 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 `Frame` 的 `planes` 是每个信号一个 `array('f')`，顺序与配置中的扬声器顺序一致；`signal_ids`、`start_sample`（源样本时钟）、`epoch`、`codec_valid`（帧内有效区间，未知端为 `None`）、`access_unit`、`source_byte_offset` 与 `filter_tail` 一并给出。库交付的帧在复制后立即释放，因此 Python 侧数据完全自有：关闭会话或丢弃库对象后仍然有效。会话只保留当前配置用于标注后续帧；确认新配置或 reset 后，旧配置只由已交付的帧继续持有，长时间反复 reset 不会累积。
 
-## DTS 声道、DTS-HD 场景与 DTS-UHD 点对象
+## DTS 声道、DTS-HD 场景与 DTS-UHD
 
-`library.dts_reader(input_mode="byte_stream", presentation="auto", object_ids=None, epoch=0, start_sample=0, source_byte_offset=0)` 创建 `ooa.dts.DtsReader`。基础读取需要 ABI 1.8，按 ID 选择 UHD 对象需要 ABI 1.11，声道预卷需要 ABI 1.12。Python 默认按任意长度的非空分块读取裸流。使用 `input_mode="access_unit"` 时，每块须包含一个完整的访问单元（AU）。调用方负责容器解封装、选择预卷范围与裁剪时间线。
+`library.dts_reader(input_mode="byte_stream", presentation="auto", object_ids=None, epoch=0, start_sample=0, source_byte_offset=0, ace_prediction=None, ace_source_order=None)` 创建 `ooa.dts.DtsReader`。基础读取需要 ABI 1.8，按 ID 选择 UHD 对象需要 ABI 1.11，声道预卷需要 ABI 1.12。Python 默认按任意长度的非空分块读取裸流。使用 `input_mode="access_unit"` 时，每块须包含一个完整的访问单元（AU）。调用方负责容器解封装、选择预卷范围与裁剪时间线。
 
 | `presentation` | 所需能力 | 场景内容 |
 | --- | --- | --- |
@@ -88,6 +88,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | `"native_es_v1"` | `library.can_decode_dts_native_xch()` | ABI 1.19。解码带 XCh 扩展的 Core，交付独立后中置声道 `back_centre`，`profile` 为 `"es"` |
 | `"native_hra_v1"` | `library.can_decode_dts_native_hra()` | ABI 1.20。原生解码 DTS-HD High Resolution Audio 的具名声道床，`profile` 为 `"hd_hra"` |
 | `"native_express_v1"` | `library.can_decode_dts_native_express()` | ABI 1.21。原生解码 DTS Express（LBR）的具名声道床，`profile` 为 `"express"` |
+| `"native_ace_v1"` | `library.can_decode_dts_native_ace()` | ABI 1.23。实验性 [DTS-UHD ACE 声道混音](#dts-uhd-ace-声道混音)，`profile` 为 `"uhd_ace"`。声道绑定完整时交付具名床 |
 | `"native_fixed_heights_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。只交付还原四路高度的 7.1.4 主床，缺少固定高度扩展时返回错误 |
 | `"native_hd_objects_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。在原生 Core 和 XLL 床上分离 DTS-HD 对象，覆盖 `"hd_objects_v1"` 的对象类型，含 D0 三分量和 D4 混合折叠 |
 | `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 的单频带 XLL 波形、类型 6 点对象与类型 7 多点对象。以同步帧开始，活动源半径为 1，需显式给出平滑系数。该路径独立于 FFmpeg |
@@ -143,11 +144,13 @@ Core、XLL 与 HRA 呈现要求每个 AU 带有受支持的 Core。当前接受 
 | Python 查询 | `capability_report()` 顶层字段 | `OOA_CAP_DTS_DECODE` 查询标志 |
 | --- | --- | --- |
 | `library.can_decode_dts_native_vq()` | `dts_native_vq` | ABI 1.18。`OOA_DTS_NATIVE_VQ`。支持 ADPCM 预测、高频矢量量化（VQ）和 XLL 低频定点参考 |
-| `library.can_clone_dts_native_core()` | `dts_native_clone` | ABI 1.18。`OOA_DTS_NATIVE_CORE` 与 `OOA_SCENE_CLONEABLE` 按位或。适用于库支持的各原生呈现，封装同时检查 `dts_clone` 入口 |
+| `library.can_clone_dts_native_core()` | `dts_native_clone` | ABI 1.18。`OOA_DTS_NATIVE_CORE` 与 `OOA_SCENE_CLONEABLE` 按位或。适用于原生 Core、XLL、HRA 与 Express 呈现，封装同时检查 `dts_clone` 入口 |
 | `library.can_decode_dts_native_x96()` | `dts_native_x96` | ABI 1.19。单独查询 `OOA_DTS_NATIVE_X96`。需要 D.9 合成表与 VQ 表 |
 | `library.can_decode_dts_native_xch()` | `dts_native_xch` | ABI 1.19。单独查询 `OOA_DTS_NATIVE_XCH`。基础原生 Core 构建即可解码 XCh，流中使用 ADPCM 或高频 VQ 时另需 VQ 表 |
 | `library.can_decode_dts_native_hra()` | `dts_native_hra` | ABI 1.20。单独查询 `OOA_DTS_NATIVE_HRA`。与 DCA 的 `dts_decode` 分别报告 |
 | `library.can_decode_dts_native_express()` | `dts_native_express` | ABI 1.21。单独查询 `OOA_DTS_NATIVE_EXPRESS`，对应独立的 LBR 声道解码能力 |
+| `library.can_decode_dts_native_ace()` | `dts_native_ace` | ABI 1.23。`OOA_DTS_NATIVE_ACE`，同时核对 `dts_ace_frame_info` 入口 |
+| `library.can_clone_dts_native_ace()` | `dts_native_ace_clone` | ABI 1.23。`OOA_DTS_NATIVE_ACE` 与 `OOA_SCENE_CLONEABLE` 按位或 |
 
 使用 ADPCM 时，`HFLAG` 为 1 的帧沿用前一帧的子带预测历史。要从这类帧继续解码，可按顺序[预卷](#dts-声道预卷)先前的 AU，或从保存了相应历史的读取器[克隆](#从同一帧继续解码与渲染)。
 
@@ -182,6 +185,37 @@ with library.dts_reader(presentation="hd_objects_v1") as reader:
         for i in info.active_ids:
             print(i, scene.start_sample, scene.plane(256 + i)[:4])
 ```
+
+### DTS-UHD ACE 声道混音
+
+`presentation="native_ace_v1"` 读取以同步帧开始的 [DTS-UHD ACE 全混音](formats/dts-uhd.md)。ABI 1.23 起，解码和克隆分别查询 `can_decode_dts_native_ace()` 与 `can_clone_dts_native_ace()`。两项能力独立于 DCA 和原生 Core。旧库对两项均返回 `False`，创建 ACE 读取器会抛出 `ooa.CapabilityError`。
+
+每个 AU 对应每声道 1,024 个样本。合成需要前瞻一个 AU。首个 `push()` 可接收完整 AU 并返回 `(len(unit), None)`。下一个 AU 使前一帧可用，`finish()` 交付最后一帧，`decode()` 自动排空。输出的 AU 序号、字节偏移、起始样本和统计量均指向实际交付的帧。前瞻保持源时钟和总样本数。
+
+```python
+with library.dts_reader(presentation="native_ace_v1") as reader:
+    for frame in reader.decode(ooa.read_chunks("mix.dtsx")):
+        with frame:
+            meta, scene = frame.ace_info(), frame.copy()
+        if scene.binding_unresolved:
+            print(scene.start_sample, meta.coded_roles, len(scene.planes))
+        else:
+            print(scene.start_sample, [s.name for s in scene.elements[0].speakers])
+```
+
+`frame.ace_info()` 返回 Python 自有的 `ooa.dts.DtsAceInfo`。`declared` 按声道掩码顺序给出 `Speaker`，含角色和已知位置。`coded_roles` 按编码顺序给出整数角色码，`coded_known_mask` 第 `i` 位为零时第 `i` 项为 `None`。`channel_count` 是声道数。在 ABI 1.23 及以上的库上，对其他 DTS 呈现调用此方法会抛出 `ooa.Error`（`not_found`）。
+
+| `binding` | PCM 顺序与场景 |
+| --- | --- |
+| `"unique"` | 角色可唯一确定。声道床与 PCM 均按编码顺序交付 |
+| `"partial"` | 至少一个编码声道的角色待确定。PCM 保持编码顺序，信号 ID 为 1 至 `channel_count`。`frame.info().scene_bound` 为 0，副本的 `binding_unresolved` 为 `True`，`elements` 为空。渲染原帧或副本会报告 `binding_unresolved` |
+| `"external"` | 由 `ace_source_order` 指定编码顺序，声道床与 PCM 均重排为 `declared` 顺序 |
+
+`ace_source_order` 接收来自编码器记录的完整角色码序列，最多 10 项。按低频、单声道、相邻左右对排列，可用 `ooa.ROLES.index("lfe")` 等取得角色码。声道掩码只给出声明顺序，多组声道对的编码顺序需单独确认。默认 `None` 使用码流本身能确定的绑定。
+
+`ace_prediction` 默认为 `"uniform11"`，可显式选择实验性的 `"unary21"`。`meta.prediction` 和 `meta.lookahead_samples` 给出实际模式与前瞻长度。`sync_frame` 标记同步帧。`allocation_models` 按模型 0 至 5 统计本 AU 的全频编码流。`streams_with_spare_bytes`、`nonzero_spare_streams` 和 `max_spare_bits` 记录剩余整字节的流数、含非零余位的流数及最大剩余位数。`over_budget_streams` 和 `max_deficit_bits` 记录超预算流数及最大缺口位数。
+
+两种输入模式均支持 `preroll()`。`clone(epoch)` 保留待交付的 AU 及合成历史。`reset()` 清空历史，保留预测模式和外部声道顺序。
 
 ### DTS-UHD 点对象与组选择
 
@@ -220,7 +254,7 @@ with library.dts_reader(presentation="uhd_objects") as reader:
 
 DTS-HD 对象帧的 `hd_static_fields` 只描述本 AU 是否提供静态映射。即使该字段为 `True`，解码仍可能依赖先前的 Core 采样和对象逆折叠增益。为复现连续解码的 PCM，含 Core 残差的序列可能需要从流起点预卷。
 
-Core、DTS-HD 与 Express 呈现均可显式预卷。原生 Core 解码器在每个 AU 更新 Core 滤波器历史，包括主 XLL 全部声道独立编码的 AU。原生 Express 读取器通过预卷建立 LBR 合成历史。两种输入模式下，每次预卷都需要一个完整 AU，接受 `bytes`、`bytearray` 或连续的 `memoryview`。调用成功返回 `None`，随后可以复用输入缓冲区。首次常规输入从 AU 0 开始，使用创建或重置时指定的 `epoch`、`start_sample` 和 `source_byte_offset`。
+Core、DTS-HD、Express 与 ACE 呈现均可显式预卷。原生 Core 解码器在每个 AU 更新 Core 滤波器历史，包括主 XLL 全部声道独立编码的 AU。原生 Express 读取器通过预卷建立 LBR 合成历史。两种输入模式下，每次预卷都需要一个完整 AU，接受 `bytes`、`bytearray` 或连续的 `memoryview`。调用成功返回 `None`，随后可以复用输入缓冲区。首次常规输入从 AU 0 开始，使用创建或重置时指定的 `epoch`、`start_sample` 和 `source_byte_offset`。
 
 ```python
 def decode_target(library, earlier_units, target, start_sample, byte_offset):
@@ -237,7 +271,7 @@ def decode_target(library, earlier_units, target, start_sample, byte_offset):
 
 ### 从同一帧继续解码与渲染
 
-`reader.clone(epoch)` 适用于 `"uhd_objects"` 和支持快照的原生 DTS 呈现，包括 `"native_express_v1"`。DCA 读取器及 ABI 1.17 的原生 Core 读取器调用 `clone()` 时抛出 `ooa.Error`（`unsupported`）。
+`reader.clone(epoch)` 适用于 `"uhd_objects"` 和支持快照的原生 DTS 呈现，包括 `"native_express_v1"` 和 `"native_ace_v1"`。DCA 读取器及 ABI 1.17 的原生 Core 读取器调用 `clone()` 时抛出 `ooa.Error`（`unsupported`）。
 
 副本使用指定的 uint64 epoch，保留输入模式、预测历史、已接收的部分 AU、字节位置、AU 序号和样本时钟。原生 Core 读取器还保留滤波器、XLL 映射和对象逆折叠历史。预卷期间创建的副本可继续提交预卷 AU。配套的通用场景渲染器应在处理完同一帧后调用 `renderer.clone(epoch)`。两个副本各自拥有原生句柄，原实例随后可以独立推进、重置或关闭。克隆在工作线程串行执行，时机为开始排空之前、实例仍可正常接收输入时。
 
@@ -400,5 +434,7 @@ ABI 1.20 测试使用双声道 `hra.dts`。三个 48 kHz 访问单元各含 512 
 ABI 1.21 测试使用自写的 48 kHz 5.1 声道 `express.dts`，三个 AU 各含 4,096 个样本。测试用五个音调和一路 LFE 的频谱核对声道路由。将首个 AU 预卷后，分别按完整 AU 读取或在第二个 AU 的一半处克隆，核对后两帧的字节偏移、元数据、样本时钟及六路 PCM 与连续分块解码的结果。
 
 ABI 1.22 测试用独立脉冲核对中置、LFE 和左前声道到立体声的路由，比较快照续读与连续渲染。D4 混合场景测试将 7.1.4 床和五个点对象渲染到 5.1.2，逐样本比较解码器原生帧与 Python 副本的输出。
+
+ACE 测试使用[自写码流和独立余弦求和参考](../tests/dts_ace.py)核对双声道 PCM、前瞻与排空时钟，比较 10 路编码顺序和外部绑定后的逐声道 PCM，覆盖克隆、重置与预卷。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

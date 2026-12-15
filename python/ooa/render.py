@@ -234,6 +234,8 @@ def _fraction(part) -> FractionStruct:
 
 def create_native(library, frame: SceneFrame) -> NativeFrame:
     """Recreates a Python-owned SceneFrame in libooa (frame_create copies everything)."""
+    if frame.binding_unresolved:
+        raise Error("frame_create", -5)
     sample_count = unsigned("sample_count", frame.sample_count, 32)
     plane_count = unsigned("plane_count", len(frame.planes), 32)
     if len(frame.signal_ids) != plane_count:

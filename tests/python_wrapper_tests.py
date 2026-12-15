@@ -28,6 +28,8 @@ import unittest
 from unittest.mock import patch
 import weakref
 
+import dts_ace as ace
+
 TESTS = Path(__file__).resolve().parent
 NATIVE_DTS = ("native_core_v1", "native_xll_core_v1", "native_hd_objects_v1", "native_fixed_heights_v1",
               "native_96_24_v1", "native_es_v1", "native_hra_v1", "native_express_v1")
@@ -287,7 +289,7 @@ class WrapperTests(unittest.TestCase):
                 self.library.dts_reader(presentation="native_core_v1")
 
     def test_dts_object_selection_arguments(self):
-        for presentation in ("auto", "compatibility_bed", "hd_mode1_v1", "hd_objects_v1", *NATIVE_DTS):
+        for presentation in ("auto", "compatibility_bed", "hd_mode1_v1", "hd_objects_v1", *NATIVE_DTS, "native_ace_v1"):
             with self.subTest(presentation=presentation), self.assertRaises(ValueError):
                 self.library.dts_reader(presentation=presentation, object_ids=[7])
         for ids, error in (([], ValueError), ([7, 7], ValueError), (range(33), ValueError),
@@ -298,6 +300,30 @@ class WrapperTests(unittest.TestCase):
             with self.assertRaises(ooa.Error) as failure:
                 self.library.dts_reader(presentation="uhd_objects", object_ids=[7])
             self.assertEqual(failure.exception.status_name, "unsupported")
+
+    def test_dts_native_ace_capability_and_options(self):
+        report = self.library.capability_report()
+        self.assertEqual(report["dts_native_ace"], self.library.can_decode_dts_native_ace())
+        self.assertEqual(report["dts_native_ace_clone"], self.library.can_clone_dts_native_ace())
+        if not report["dts_native_ace"]:
+            self.assertFalse(report["dts_native_ace_clone"])
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.dts_reader(presentation="native_ace_v1")
+            self.assertEqual(missing.exception.feature, "native_ace_v1")
+        with patch.object(self.library, "abi", (1, 22)):
+            self.assertFalse(self.library.can_decode_dts_native_ace())
+            self.assertFalse(self.library.can_clone_dts_native_ace())
+            with self.assertRaises(ooa.CapabilityError):
+                self.library.dts_reader(presentation="native_ace_v1")
+        for option in ({"ace_prediction": "uniform11"}, {"ace_source_order": [2]}):
+            with self.subTest(option=option), self.assertRaises(ValueError):
+                self.library.dts_reader(**option)
+        with self.assertRaises(ValueError):
+            self.library.dts_reader(presentation="native_ace_v1", ace_prediction="unknown")
+        for order, error in (((), ValueError), (range(11), ValueError), ((-1,), ValueError),
+                             ((1 << 32,), ValueError), ((True,), TypeError)):
+            with self.subTest(order=order), self.assertRaises(error):
+                self.library.dts_reader(presentation="native_ace_v1", ace_source_order=order)
 
     def test_clone_and_preroll_require_negotiated_entries(self):
         features = self.library.capabilities()
@@ -534,6 +560,129 @@ class WrapperTests(unittest.TestCase):
         _, frames = self.decode(TESTS / "c_api_mono.ac3")
         self.assertEqual([p.tobytes() for p in wav_planes(out)], [p.tobytes() for p in concatenate(frames)])
         self.assertIn("centre", call.stdout)
+
+
+class DtsAceTests(unittest.TestCase):
+    """Full mixes with an analytic signal oracle, independent of the Core and DCA backends."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.library = ooa.Library(library_path)
+        if not cls.library.can_decode_dts_native_ace():
+            raise unittest.SkipTest("this SDK has no DTS-UHD ACE decoder")
+
+    def reader(self, **options):
+        return self.library.dts_reader(presentation="native_ace_v1", **options)
+
+    def test_lookahead_and_drained_frame_match_the_coded_tones(self):
+        for rate, prediction, delta in ((44100, None, "000"), (48000, "unary21", "001")):
+            units = (ace.frame(ace.spectral(True, False), True, rate=rate),
+                     ace.frame(ace.spectral(True, True, delta=delta), True, sync=False),
+                     ace.frame(b"\x40", True, sync=False))
+            with self.reader(input_mode="access_unit", ace_prediction=prediction, start_sample=-27,
+                             epoch=6, source_byte_offset=2**36) as reader:
+                self.assertEqual(reader.push(units[0]), (len(units[0]), None))
+                used, first = reader.push(units[1])
+                self.assertEqual(used, len(units[1]))
+                second, last = reader.decode([units[2]])
+                self.assertIs(reader.finish(), ooa.END)
+            scenes = []
+            for i, frame in enumerate((first, second, last)):
+                with frame:
+                    info, meta, scene = frame.info(), frame.ace_info(), frame.copy()
+                    self.assertEqual(frame.dts_info(), ooa.dts.DtsInfo("uhd_ace", False, False, len(units[i])))
+                with self.assertRaises(ooa.ClosedError):
+                    frame.ace_info()
+                self.assertEqual((info.access_unit, info.source_byte_offset), (i, 2**36 + sum(map(len, units[:i]))))
+                self.assertEqual((scene.epoch, scene.start_sample, scene.sample_count, scene.sample_rate),
+                                 (6, -27 + ace.N * i, ace.N, rate))
+                self.assertEqual((meta.prediction, meta.lookahead_samples, meta.sync_frame),
+                                 (prediction or "uniform11", ace.N, i == 0))
+                self.assertEqual(meta.allocation_models, (0, int(i < 2), 0, 0, 0, 0))
+                self.assertEqual((meta.binding, meta.coded_known_mask, meta.coded_roles), ("unique", 3, (0, 1)))
+                self.assertTrue(info.scene_bound)
+                bed, = scene.elements
+                self.assertEqual((bed.kind, bed.speakers), ("direct_speakers", meta.declared))
+                scenes.append(scene)
+            pcm = concatenate(scenes)
+            for channel, values in enumerate(ace.expected(True, len(units))):
+                ace.compare(pcm[channel], values, channel)
+
+    def test_partial_pcm_and_verified_source_permutation(self):
+        units = (ace.surround(4, False), ace.surround(4, True))
+        # The fixture encodes LFE and centre first, then four pairs in
+        # reverse declaration order, with left before right in each pair.
+        names = ("centre", "front_left", "front_right", "surround_left", "surround_right", "lfe",
+                 "top_front_left", "top_front_right", "top_rear_left", "top_rear_right")
+        declared = tuple(map(ooa.ROLES.index, names))
+        order = tuple(declared[i] for i in (5, 0, 8, 9, 6, 7, 3, 4, 1, 2))
+        with self.reader() as reader, self.reader(ace_source_order=iter(order)) as mapped:
+            bare = list(reader.decode(units))
+            bound = list(mapped.decode([b"".join(units)]))
+        self.assertEqual((len(bare), len(bound)), (2, 2))
+        for raw, full in zip(bare, bound):
+            with raw, full:
+                partial, external = raw.ace_info(), full.ace_info()
+                self.assertEqual((raw.info().scene_bound, full.info().scene_bound), (0, 1))
+                self.assertEqual((partial.binding, partial.channel_count, partial.coded_known_mask), ("partial", 10, 3))
+                self.assertEqual(partial.coded_roles, order[:2] + (None,) * 8)
+                self.assertEqual(tuple(s.name for s in partial.declared), names)
+                self.assertIsNone(partial.declared[5].position)
+                self.assertEqual(partial.declared[6].position, (45, 45, 1))
+                self.assertEqual((external.binding, external.coded_roles, external.declared),
+                                 ("external", order, partial.declared))
+                pcm, scene = raw.copy(), full.copy()
+                self.assertEqual((pcm.elements, pcm.signal_ids), ((), tuple(range(1, 11))))
+                self.assertTrue(pcm.binding_unresolved)
+                borrowed = ooa.scene.copy_frame(self.library, raw.handle())
+                self.assertEqual(borrowed, pcm)
+                with self.assertRaises(ooa.Error) as unbound:
+                    ooa.render.create_native(self.library, borrowed)
+                self.assertEqual(unbound.exception.status_name, "binding_unresolved")
+                bed, = scene.elements
+                self.assertEqual((bed.speakers, bed.signal_ids), (external.declared, scene.signal_ids))
+                self.assertEqual(scene.planes, tuple(pcm.planes[order.index(role)] for role in declared))
+                if self.library.capabilities()["scene_render"]:
+                    for source, resolved in ((raw, full), (pcm, scene)):
+                        with self.library.renderer("5.1.4", sample_rate=48000) as renderer:
+                            with self.assertRaises(ooa.Error) as missing:
+                                renderer.process(source)
+                            self.assertEqual(missing.exception.status_name, "binding_unresolved")
+                            if source is raw:
+                                diagnostic = missing.exception.diagnostic
+                                self.assertEqual((diagnostic["stage"], diagnostic["sample"]),
+                                                 ("binding", pcm.start_sample))
+                            expected = tuple(pcm.planes[order.index(s.role)] for s in renderer.speakers)
+                            self.assertEqual(renderer.process(resolved).planes, expected)
+        # A complete set of roles can still contradict the coded pair direction.
+        with self.reader(ace_source_order=order[:-2] + order[-2:][::-1]) as wrong:
+            with self.assertRaises(ooa.Error) as mismatch:
+                wrong.push(units[0])
+            self.assertEqual((mismatch.exception.status_name, mismatch.exception.diagnostic["stage"]),
+                             ("binding_unresolved", "binding"))
+
+    def test_clone_pending_au_and_preroll_at_new_origin(self):
+        if not self.library.can_clone_dts_native_ace():
+            self.skipTest("this ACE reader cannot be cloned")
+        start = ace.frame(ace.spectral(False, False) + bytes(40) + b"\x01", False)
+        following = ace.frame(ace.spectral(False, True), False, sync=False)
+        with self.reader() as reader:
+            self.assertEqual(reader.push(start + following[:3]), (len(start) + 3, None))
+            with reader.clone(7) as branch:
+                reader.reset(epoch=8, start_sample=-123, source_byte_offset=999)
+                reader.preroll(start)
+                target, = reader.decode([following])
+                first, second = branch.decode([following[3:]])
+        with first, second, target:
+            meta = first.ace_info()
+            self.assertEqual((meta.streams_with_spare_bytes, meta.nonzero_spare_streams), (1, 1))
+            self.assertGreater(meta.max_spare_bits, 32)
+            self.assertEqual(second.ace_info().streams_with_spare_bytes, 0)
+            self.assertEqual(first.info().epoch, 7)
+            self.assertEqual(second.info().source_byte_offset, len(start))
+            self.assertEqual(target.ace_info(), second.ace_info())
+            self.assertEqual(target.copy(), replace(second.copy(), epoch=8, start_sample=-123))
+            self.assertEqual((target.info().access_unit, target.info().source_byte_offset), (0, 999))
 
 
 class DtsReaderTests(unittest.TestCase):

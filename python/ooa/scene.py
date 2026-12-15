@@ -395,6 +395,7 @@ class SceneFrame:
     elements: Tuple[Element, ...] = ()
     updates: Tuple[Update, ...] = ()
     sources: Tuple[Source, ...] = ()
+    binding_unresolved: bool = False  # Decoder PCM with an incomplete signal-to-speaker mapping.
 
     def plane(self, signal_id: int) -> array.array:
         return self.planes[self.signal_ids.index(signal_id)]
@@ -488,6 +489,13 @@ def copy_frame(library, frame) -> SceneFrame:
     """Copies a borrowed native frame; the caller keeps and releases its reference."""
     info = sized(FrameInfoStruct)
     _check("frame_info", library.call("frame_info", frame, C.addressof(info)))
+    # Empty scenes are valid. Preserve a missing speaker mapping only when
+    # the decoder explicitly reports a partial binding for this PCM.
+    unresolved = False
+    if info.signal_count and not info.element_count and "dts_ace_frame_info" in library._calls:
+        from .dts import ACE_BINDINGS, _ace_frame_info
+        ace = _ace_frame_info(library, frame)
+        unresolved = ace is not None and ACE_BINDINGS[ace.binding] == "partial"
     planes, ids = [], []
     for i in range(info.signal_count):
         view = sized(SignalView)
@@ -559,7 +567,7 @@ def copy_frame(library, frame) -> SceneFrame:
     valid = info.codec_valid
     return SceneFrame(info.epoch, info.sample_rate, info.start_sample, info.sample_count,
                       (valid.begin if valid.begin_known else None, valid.end if valid.end_known else None),
-                      tuple(ids), tuple(planes), tuple(elements), tuple(updates), tuple(sources))
+                      tuple(ids), tuple(planes), tuple(elements), tuple(updates), tuple(sources), unresolved)
 
 
 class NativeFrame:
