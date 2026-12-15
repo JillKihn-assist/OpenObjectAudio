@@ -51,30 +51,33 @@ double magnitude(unsigned code) {
     return level ? downmix_magnitude(level - 1) : 0;
 }
 
-// The matrix is triangular in transmission order. Each supplementary
-// set contributes to earlier sets, never to its own source signals.
-struct Hierarchy {
+struct Downmix {
     static constexpr unsigned max_channels = 8;
     std::array<Wide, max_channels> inverse{};
+    std::array<unsigned, max_channels> precision{};
     Wide removal[max_channels][max_channels]{};
+    bool parallel;
 
-    Hierarchy(std::span<const xll::ChannelSet> sets, unsigned total, bool upper = false) {
+    explicit Downmix(std::span<const xll::ChannelSet> sets, bool upper = false)
+        : parallel(!sets.back().map.hierarchical) {
         inverse.fill(65536);
         std::array<Wide, max_channels> forward;
         forward.fill(32768);
-        // Account for outer scaling before evaluating each inner downmix.
-        // At most two factors (100x each) enter any Core reference.
-        for (auto it = sets.rbegin(); it != sets.rend(); ++it) {
-            total -= it->channels;
-            if (!it->downmix || (upper && !it->upper_downmix)) continue;
-            auto fields = *it->downmix;
-            for (unsigned dest = 0; dest < total; ++dest) {
+        // Accumulate in encoder order. At most two factors (100x each)
+        // enter a Core reference, bounding a Q15 tap times int32 in int64.
+        for (std::size_t i = 0; i < sets.size(); ++i) {
+            const auto& set = sets[parallel ? i : sets.size() - i - 1];
+            const auto& map = set.map;
+            std::fill_n(precision.begin() + map.first, set.channels, set.bits);
+            if (map.primary || !map.embedded || (upper && !set.upper_downmix)) continue;
+            auto fields = *map.embedded;
+            for (unsigned dest = 0; dest < map.targets; ++dest) {
                 const auto code = fields.read(9);
                 const auto gain = magnitude(code);
                 const Wide inv = std::lround(65536 / gain);
                 const Wide sign = code & 256 ? 1 : -1;
-                for (unsigned ch = 0; ch < it->channels; ++ch) {
-                    const auto source = total + ch;
+                for (unsigned ch = 0; ch < set.channels; ++ch) {
+                    const auto source = map.first + ch;
                     const auto coeff = fields.read(9);
                     const Wide weight = std::lround(32768 * magnitude(coeff));
                     // Round the local magnitude before applying the row sign.
@@ -88,16 +91,21 @@ struct Hierarchy {
         }
     }
 
-    // §8.6.2. Reverse the embedded mixes from the lowest set upwards.
+    // Undo parallel sets last to first, hierarchical sets first to last.
     // A folded plane can exceed full scale until the last subtraction.
     void restore(std::span<std::int32_t> pcm, unsigned frames) const {
-        for (unsigned source = 1; source < pcm.size() / frames; ++source) {
+        const auto channels = static_cast<unsigned>(pcm.size() / frames);
+        for (unsigned n = 1; n < channels; ++n) {
+            const auto source = parallel ? channels - n : n;
             for (unsigned dest = 0; dest < source; ++dest) {
                 const auto gain = removal[source][dest];
                 if (!gain) continue;
+                // Convert the Q15 contribution directly to the destination
+                // grid. Rounding on the source grid first would lose low bits.
+                const auto shift = 15 + precision[source] - precision[dest];
                 for (unsigned i = 0; i < frames; ++i) {
                     auto& sample = pcm[dest * frames + i];
-                    const auto value = sample - rounded(gain * pcm[source * frames + i], 15);
+                    const auto value = sample - rounded(gain * pcm[source * frames + i], shift);
                     if (!std::in_range<std::int32_t>(value)) throw std::string_view("dts_xll_overflow");
                     sample = static_cast<std::int32_t>(value);
                 }
@@ -132,7 +140,7 @@ void add_core(std::span<const CorePlane> core, SpeakerRole role, const xll::Chan
 DtsPcmResult mute_interval(const HdLayout& layout) {
     const auto frames = exss_samples(layout.duration, layout.clock, layout.rate);
     if (!frames) return {.error = "fractional XLL sample count", .failure = Failure::corrupt};
-    if (*frames > 8192 || layout.rate > 192000 || layout.channels > Hierarchy::max_channels)
+    if (*frames > 8192 || layout.rate > 192000 || layout.channels > Downmix::max_channels)
         return {.error = "unsupported XLL mute interval", .failure = Failure::unsupported};
     DtsPcmResult result;
     unsigned groups{};
@@ -170,7 +178,7 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
 
     // A direct mask from the AU parser has one unique bit per coded channel
     // across all sets. Bound the allocation before constructing plane views.
-    if (frames > 8192 || layout.channels > Hierarchy::max_channels ||
+    if (frames > 8192 || layout.channels > Downmix::max_channels ||
         static_cast<unsigned>(std::popcount(frame.direct_speaker_mask)) != layout.channels)
         return {.error = "unsupported DTS-HD XLL bed size", .failure = Failure::unsupported};
     unsigned groups{}, active{};
@@ -190,13 +198,10 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     const auto plane_size = layout.channels * samples;
     auto planes = std::span(pcm).first(plane_size);
     auto upper = std::span(pcm).subspan(plane_size);
-    unsigned preceding{};
+    xll::MappingPrefix previous;
     for (auto& set : used) {
-        set = xll::read_set(data, frame, layout.rate, xll::Carrier::bed, preceding);
-        preceding += set.channels;
-        if (set.primary != (&set == used.data()))
-            return {.error = "expected one primary XLL set followed by supplementary feeds",
-                    .failure = Failure::unsupported};
+        set = xll::read_set(data, frame, layout.rate, xll::Carrier::bed, previous);
+        previous.add(set.map, set.channels);
         // ExSS reports the asset ceiling. The set carries its effective
         // precision independently of its 16- or 24-bit storage width.
         if (set.bits > layout.bits)
@@ -212,37 +217,34 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
             }
         }
     }
-    if (std::ranges::any_of(used, [](const auto& s) { return s.downmix.has_value(); }) &&
-        std::ranges::any_of(used, [&](const auto& s) { return s.bits != used.front().bits; }))
-        throw std::string_view("unsupported_dts_xll_downmix_precision");
+    if (previous.primary_sets > xll::max_primary || used.size() - previous.primary_sets > xll::max_supplementary)
+        throw std::string_view("unsupported_dts_xll_groups");
 
     // The following height/object extension, if any, is outside the coded bed.
     xll::decode_segments(data, frame, used, xll::Carrier::bed);
 
-    const Hierarchy mix(used, layout.channels);
+    const Downmix mix(used);
     DtsPcmResult result;
     result.profile = DtsPcmProfile::hd_ma;
     result.frames = frames;
     result.channels = layout.channels;
     result.sample_rate = layout.rate;
-    unsigned first{};
     for (const auto& set : used) {
         for (const auto& channel : order) {
-            if (!(channel.bit & set.speaker_mask)) continue;
-            const auto ch = static_cast<unsigned>(std::popcount(set.speaker_mask & (channel.bit - 1)));
+            if (!(channel.bit & set.map.speakers)) continue;
+            const auto ch = static_cast<unsigned>(std::popcount(set.map.speakers & (channel.bit - 1)));
             if (set.residual_mask & (1u << ch))
-                add_core(core, core_role(channel.role, frame.direct_speaker_mask), set, ch, mix.inverse[first + ch]);
+                add_core(core, core_role(channel.role, frame.direct_speaker_mask), set, ch, mix.inverse[set.map.first + ch]);
         }
-        first += set.channels;
     }
     mix.restore(std::span(pcm).first(plane_size), samples);
     std::vector<std::int32_t> joined;
     if (frame.bands == 2) {
-        const Hierarchy upper_mix(used, layout.channels, true);
+        const Downmix upper_mix(used, true);
         upper_mix.restore(std::span(pcm).subspan(plane_size), samples);
         // Decimator states use the original channel order and the upper
         // band's embedded mix. Reverse that mix before the first rotation.
-        std::array<std::int32_t, 7 * Hierarchy::max_channels> history{};
+        std::array<std::int32_t, 7 * Downmix::max_channels> history{};
         auto cursor = history.begin();
         for (const auto& set : used)
             for (const auto& row : std::span(set.history).first(set.channels))
@@ -259,8 +261,8 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     result.pcm.resize(pcm.size());
     for (const auto& channel : order) {
         for (const auto& set : used) {
-            if (!(channel.bit & set.speaker_mask)) continue;
-            const auto ch = static_cast<unsigned>(std::popcount(set.speaker_mask & (channel.bit - 1)));
+            if (!(channel.bit & set.map.speakers)) continue;
+            const auto ch = static_cast<unsigned>(std::popcount(set.map.speakers & (channel.bit - 1)));
             std::span<const std::int32_t> signal = set.pcm[ch];
             if (frame.bands == 2) {
                 xll::synthesize(signal, set.upper.pcm[ch], set.history[ch], joined);

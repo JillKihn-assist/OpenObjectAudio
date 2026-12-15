@@ -73,16 +73,17 @@ void check_channel_sets(Fields& fields, Kind kind, std::size_t data_bytes) {
 // for the decoder, which owns the static ExSS mapping across packets.
 // Other mappings still permit NAVI and payload inspection.
 struct XllSpeakerMap {
-    unsigned mask{}, preceding{};
+    unsigned mask{};
+    dts::xll::MappingPrefix previous{};
     bool complete{true};
 
     void add(BitReader& bits, unsigned channels, unsigned width) {
         if (!complete) return;
-        const auto mapping = dts::xll::read_mapping(bits, channels, preceding, width);
+        const auto mapping = dts::xll::read_mapping(bits, channels, previous, width);
         complete = mapping && !(mask & mapping->speakers);
         if (!complete) return;
         mask |= mapping->speakers;
-        if (mapping->hierarchical) preceding += channels;
+        previous.add(*mapping, channels);
     }
 };
 

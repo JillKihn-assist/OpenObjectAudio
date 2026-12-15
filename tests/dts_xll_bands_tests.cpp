@@ -169,10 +169,87 @@ void stereo_192k() {
     CHECK(!damaged && damaged.failure == DtsDecodeFailure::corrupt && damaged.pcm.empty());
     CHECK(damaged.error == "dts_xll_band_crc");
 }
+
+enum class Fold { none, low, both };
+
+// TS 102 114 Table 8-4. L/R and C share 24-bit storage. Encode each
+// signal in its own units, with an optional unity C contribution to L.
+Bytes mixed_192k(Fold fold, bool wide_centre) {
+    Bytes body, payload;
+    Bits navi;
+    const auto precision = [=](bool centre) { return centre == wide_centre ? 20u : 16u; };
+    for (bool centre : {false, true}) {
+        const unsigned channels = centre ? 1 : 2;
+        const bool embedded = centre && fold != Fold::none;
+        Bits h;
+        h.put(10, 17); h.put(4, channels - 1); h.put(channels, (1u << channels) - 1);
+        h.put(5, precision(centre) - 1); h.put(5, 23); h.put(4, 14); h.put(4, 0);
+        h.put(1, !centre); h.put(1, embedded);
+        if (embedded) h.put(1, 1);
+        h.put(1, 1); // Hierarchical.
+        if (embedded)
+            for (unsigned code : {497u, 497u, 497u, 0u}) h.put(9, code);
+        h.put(1, 1); h.put(11, centre ? 1 : 6);
+        h.put(1, 0); // Two bands, direct order, no predictors.
+        for (unsigned band = 0; band < 2; ++band) h.put(1 + 6 * channels, 0);
+        if (embedded) h.put(1, fold == Fold::both);
+        h.put(2, 0); // No split or width adjustment in the upper band.
+        h.data.resize(16);
+        h.crc();
+        body.insert(body.end(), h.data.begin(), h.data.end());
+    }
+    for (bool upper : {false, true}) {
+        const bool mix = upper ? fold == Fold::both : fold != Fold::none;
+        for (unsigned block = 0; block < 2; ++block) {
+            for (bool centre : {false, true}) {
+                const unsigned width = precision(centre);
+                const unsigned first = centre ? 2 : 0, end = centre ? 3 : 2;
+                const auto value = [&](unsigned ch, unsigned i) {
+                    int v = dts_fixture::sample(ch, i);
+                    if (mix && ch == 0) v += dts_fixture::sample(2, i);
+                    return v * (width == 20 ? 16 : 1);
+                };
+                Bits data;
+                if (block) data.put(1, 1);
+                else { data.put(2, 2); data.put(5, 0); data.put(5, width - 1); }
+                for (unsigned ch = first; ch < end; ++ch)
+                    for (unsigned i = 0; i < segment_samples; ++i) {
+                        const int v = value(ch, block * segment_samples + i + (upper ? 31 : 0));
+                        data.put(width, static_cast<unsigned>(v < 0 ? -2 * v - 1 : 2 * v));
+                    }
+                if (upper && !block) {
+                    data.put(5, 31);
+                    for (unsigned ch = first; ch < end; ++ch)
+                        for (unsigned i = 0; i < 7; ++i) data.put(32, static_cast<unsigned>(value(ch, 77 + i)));
+                }
+                navi.put(16, static_cast<unsigned>(data.data.size() - 1));
+                payload.insert(payload.end(), data.data.begin(), data.data.end());
+            }
+        }
+    }
+    navi.crc();
+    body.insert(body.end(), navi.data.begin(), navi.data.end());
+    body.insert(body.end(), payload.begin(), payload.end());
+    while ((14 + body.size()) % 4) body.push_back(0);
+    return dts_fixture::wrap_xll(dts_fixture::xll_frame(body, 2, false, 9), 3, 20, false, true, 512, true, 3, 14);
+}
+
+void mixed_precision() {
+    for (bool wide_centre : {false, true}) {
+        const auto direct = dts::XllBedDecoder{}.decode(mixed_192k(Fold::none, wide_centre));
+        CHECK(direct && direct.sample_rate == 192000 && direct.frames == 2048 && direct.channels == 3);
+        CHECK(direct.pcm.size() == 6144 && direct.pcm.front() != 0);
+        for (auto fold : {Fold::low, Fold::both}) {
+            const auto bed = dts::XllBedDecoder{}.decode(mixed_192k(fold, wide_centre));
+            CHECK(bed && bed.speakers == direct.speakers && bed.pcm == direct.pcm);
+        }
+    }
+}
 } // namespace
 
 int main() {
     stereo_192k();
+    mixed_precision();
     for (unsigned crc = 0; crc <= 3; ++crc)
         for (bool split : {false, true})
             decode(encode({crc, split}), {crc, split});

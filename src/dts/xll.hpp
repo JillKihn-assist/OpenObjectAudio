@@ -8,7 +8,8 @@
 namespace ooa::dts::xll {
 
 using Bytes = std::span<const std::uint8_t>;
-inline constexpr unsigned max_sets = 3;
+inline constexpr unsigned max_primary = 4, max_supplementary = 2;
+inline constexpr unsigned max_sets = max_primary + max_supplementary;
 
 // The contribution starts at SYNCXLL. A partial common header has
 // byte_count zero until its size and CRC are available.
@@ -36,11 +37,28 @@ inline constexpr unsigned rates[]{8000, 16000, 32000, 64000, 128000, 22050, 4410
 // The direct mapping is inspected before ExSS inheritance is available.
 // A decoder can revisit the embedded matrix while the AU is alive.
 struct Mapping {
-    bool primary{}, hierarchical{};
-    unsigned speakers{};
+    bool primary{}, hierarchical{}, coefficients{};
+    unsigned speakers{}, first{}, targets{};
     std::optional<Fields> embedded;
 };
-std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, unsigned preceding, unsigned width);
+
+// §8.6.2. A parallel matrix targets the primary group only. Its source
+// planes still follow every preceding set in the coded frame.
+struct MappingPrefix {
+    unsigned total{}, primary{}, primary_sets{};
+    bool primary_matrix{}, hierarchical{};
+
+    void add(const Mapping& map, unsigned channels) {
+        total += channels;
+        if (map.primary) {
+            ++primary_sets;
+            primary += channels;
+            primary_matrix = map.coefficients;
+        }
+        hierarchical = map.hierarchical;
+    }
+};
+std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingPrefix previous, unsigned width);
 
 // Table 8-4. The extra frequency band bit follows the channel mapping.
 inline unsigned read_band_count(BitReader& bits, unsigned rate) {
@@ -90,10 +108,8 @@ struct Band {
 // separately predicted upper band and a per-channel synthesis history.
 struct ChannelSet : Band {
     unsigned channels{}, bits{}, storage_bits{}, allocation_bits{};
-    unsigned speaker_mask{}; // Direct speaker feeds in the main XLL stream.
+    Mapping map{}; // Direct speaker feeds in the main XLL stream.
     unsigned residual_mask{}; // Original set order. Each set bit needs the corresponding Core signal.
-    bool primary{};
-    std::optional<Fields> downmix; // Borrowed supplementary matrix in original channel order.
     unsigned bands{1};
     Band upper{};
     bool upper_downmix{};
@@ -103,9 +119,9 @@ struct ChannelSet : Band {
 // Main beds use direct speaker masks. Other carriers have their own bindings.
 enum class Carrier { height, uhd, hd_objects, bed };
 ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier,
-                    unsigned preceding = 0);
+                    MappingPrefix previous = {});
 
-// One set per HD extension layer, up to three per bed and two per UHD audio chunk.
+// One set per HD extension layer, up to max_sets per bed and two per UHD audio chunk.
 // The return value is any remaining payload after the final coded segment.
 Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<ChannelSet> sets,
                       Carrier carrier);

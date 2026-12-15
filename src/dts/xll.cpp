@@ -226,17 +226,28 @@ Bytes verify(Bytes part, std::string_view error) {
 } // namespace
 
 // TS 102 114 Tables 8-4 and 8-8. Primary coefficients describe an optional
-// reduced output. Supplementary sets can be mixed into all preceding feeds.
-std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, unsigned preceding, unsigned width) {
+// reduced output. Supplementary rows include one scale per target channel.
+std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingPrefix previous, unsigned width) {
     constexpr unsigned outputs[]{1, 2, 2, 3, 3, 4, 4};
     std::uint64_t primary, coefficients, embedded{}, type{}, hierarchy, enabled, mask;
     if (!bits.read(1, primary) || !bits.read(1, coefficients)) return {};
     if (coefficients && (!bits.read(1, embedded) ||
         (primary && (!bits.read(3, type) || type >= std::size(outputs))))) return {};
     if (!bits.read(1, hierarchy)) return {};
-    Mapping result{primary != 0, hierarchy != 0, 0, {}};
+    // §8.3.2. A primary reduction matrix covers the entire primary
+    // group. Support it in the final primary header, where N is known.
+    const bool supplementary = previous.total != previous.primary;
+    if (primary) {
+        if (supplementary || previous.primary_matrix) return {};
+    } else if (!previous.primary || (supplementary && previous.hierarchical != (hierarchy != 0))) {
+        return {};
+    }
+    Mapping result{.primary = primary != 0, .hierarchical = hierarchy != 0, .coefficients = coefficients != 0,
+                   .first = previous.total, .targets = hierarchy ? previous.total : previous.primary,
+                   .embedded = {}};
     if (coefficients) {
-        const unsigned count = primary ? channels * outputs[type] : (channels + 1) * preceding;
+        const unsigned count = primary ? (previous.primary + channels) * outputs[type]
+                                       : (channels + 1) * result.targets;
         if (embedded) result.embedded = Fields{bits};
         // C.9 reserves magnitudes above 241. Each supplementary row
         // starts with a scale in the narrower range from -40 dB to 0 dB.
@@ -255,7 +266,7 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, unsigned
 
 // TS 102 114 Table 8-4. The input cursor advances by the protected header.
 ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier,
-                    unsigned preceding) {
+                    MappingPrefix previous) {
     Fields prefix{BitReader(data)};
     const auto bytes = prefix.read(10) + 1;
     if (bytes < 4 || bytes > data.size()) throw std::string_view("invalid_dts_xll_set_size");
@@ -280,12 +291,9 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
         throw std::string_view("unsupported_dts_xll_set");
     bool embedded{};
     if (carrier == Carrier::bed) {
-        const auto mapping = read_mapping(fields.bits, set.channels, preceding, frame.mask_bits);
-        if (!mapping || !mapping->hierarchical)
-            throw std::string_view("unsupported_dts_xll_bed_mapping");
-        set.primary = mapping->primary;
-        set.speaker_mask = mapping->speakers;
-        if (!set.primary) set.downmix = mapping->embedded;
+        const auto mapping = read_mapping(fields.bits, set.channels, previous, frame.mask_bits);
+        if (!mapping) throw std::string_view("unsupported_dts_xll_bed_mapping");
+        set.map = *mapping;
         embedded = mapping->embedded.has_value();
     } else if (fields.read(carrier == Carrier::hd_objects ? 2 : 1)) {
         throw std::string_view("unsupported_dts_xll_set");

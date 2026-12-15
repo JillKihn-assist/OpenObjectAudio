@@ -105,6 +105,9 @@ struct Set {
     unsigned precision{}; // Per-set override for mixed-resolution speaker feeds.
     std::span<const unsigned> matrix{};
     bool embedded{true};
+    unsigned storage{};
+    bool primary{}; // The first set is primary by default.
+    bool parallel{};
 };
 
 struct HeightCoding {
@@ -116,8 +119,9 @@ template <class Signal = decltype(&sample)>
 inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned storage,
                         bool scalable = false, HeightCoding coding = {}, Signal signal = sample,
                         unsigned rate_code = 12, unsigned segment_samples = 256) {
+    const auto width = [storage](const Set& s) { return s.storage ? s.storage : storage; };
     const auto precision = [&](const Set& s) {
-        return s.precision ? s.precision : coding.precision ? coding.precision : storage;
+        return s.precision ? s.precision : coding.precision ? coding.precision : width(s);
     };
     const auto append = [&](const Bits& b) { frame.insert(frame.end(), b.data.begin(), b.data.end()); };
     for (const auto& s : sets) {
@@ -127,16 +131,17 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
                              + (scalable ? 2 + s.channels : 0) + extra;
         h.put(10, bytes - 1); h.put(4, s.channels - 1);
         h.put(s.channels, (1U << s.channels) - 1 - s.residual);
-        h.put(5, precision(s) - 1); h.put(5, storage - 1); h.put(4, rate_code);
+        h.put(5, precision(s) - 1); h.put(5, width(s) - 1); h.put(4, rate_code);
         h.put(4, 0);
         if (s.mask) {
-            h.put(1, !s.first_channel);
+            const bool primary = !s.first_channel || s.primary;
+            h.put(1, primary);
             h.put(1, !s.matrix.empty());
             if (!s.matrix.empty()) {
                 h.put(1, s.embedded);
-                if (!s.first_channel) h.put(3, 1); // Lo/Ro
+                if (primary) h.put(3, 1); // Lo/Ro
             }
-            h.put(1, 1); // Hierarchical
+            h.put(1, !s.parallel);
             for (auto coef : s.matrix) h.put(9, coef);
             h.put(1, 1);
             h.put(11, s.mask);
@@ -160,15 +165,15 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
             navi.put(16, (block ? 0 : 1) + s.channels * segment_samples * precision(s) / 8);
     navi.crc();
     append(navi);
-    const unsigned width = storage > 16 || sets.size() > 1 ? 5 : 4;
     for (unsigned block = 0; block < 2; ++block) {
         for (const auto& s : sets) {
+            const unsigned allocation = width(s) > 16 || sets.size() > 1 ? 5 : 4;
             const auto high_bits = precision(s) - coding.low_bits;
             Bits segment, low;
             if (block) segment.put(1, 0);
             segment.put(2, 2); // Common parameters, linear coding.
-            if (!block) segment.put(width, 0);
-            segment.put(width, high_bits - 1);
+            if (!block) segment.put(allocation, 0);
+            segment.put(allocation, high_bits - 1);
             for (unsigned c = 0; c < s.channels; ++c)
                 for (unsigned i = 0; i < segment_samples; ++i) {
                     const auto v = signal(s.first_channel + c, i + block * segment_samples);

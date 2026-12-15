@@ -3,8 +3,10 @@
 #include "fixtures/dts_audio.hpp"
 #include "fixtures/dts_mode1.hpp"
 
+#include <ooa/dts_access_unit.hpp>
 #include <ooa/dts_decoder.hpp>
 
+#include <cmath>
 #include <initializer_list>
 #include <stdexcept>
 
@@ -100,6 +102,106 @@ void mixed_precision() {
     }
 }
 
+void mixed_contributions() {
+    // C to L at equal power, C to R at inverted unity. Compute in
+    // normalized amplitude so the expected result is independent of
+    // integer shifting, including exact positive and negative ties.
+    constexpr unsigned mix[]{497, 473, 0, 0, 0, 497, 241, 0, 0, 0};
+    for (unsigned target = 16; target <= 24; ++target) {
+        for (unsigned source = 16; source <= 24; ++source) {
+            const auto wave = [](unsigned c, unsigned i) {
+                if (c != 2) return sample(c, i);
+                const int v = 128 + static_cast<int>(i / 2);
+                return i % 2 ? -v : v;
+            };
+            Bytes body;
+            append_sets(body, {{2, 0, 6, false, target},
+                               {4, 2, 0x39, false, source, mix, true, source == 16 ? 16u : 24u}},
+                        24, false, {}, wave);
+            const auto bed = dts::XllBedDecoder{}.decode(wrap_xll(xll_frame(body, 2), 6, 24));
+            CHECK(bed && bed.channels == 6 && bed.frames == 512);
+            for (unsigned i = 0; i < bed.frames; ++i) {
+                const double c = double(wave(2, i)) / (1u << (source - 1));
+                CHECK(bed.pcm[6 * i + 2] == c);
+                for (unsigned side = 0; side < 2; ++side) {
+                    const double level = c * (side ? -1.0 : 23170.0 / 32768);
+                    const auto scale = 1u << (target - 1);
+                    CHECK(bed.pcm[6 * i + side] * scale == wave(side, i) - std::floor(level * scale + 0.5));
+                }
+            }
+        }
+    }
+}
+
+void split_primary() {
+    const auto packet = [](std::initializer_list<Set> sets) {
+        Bytes body;
+        append_sets(body, sets, 24);
+        return wrap_xll(xll_frame(body, static_cast<unsigned>(sets.size())), 8, 24);
+    };
+    // Four primary sets (LR, C, LFE, side) plus two rear feeds. Each
+    // rear reaches one side through a distinct row of the primary group.
+    const Set pair{2, 0, 6};
+    const Set centre_set{.channels = 1, .first_channel = 2, .mask = 1, .primary = true};
+    const Set sub{.channels = 1, .first_channel = 3, .mask = 0x20, .precision = 20, .primary = true};
+    const Set sides{.channels = 2, .first_channel = 4, .mask = 0x600, .primary = true};
+    const unsigned left[]{497, 0, 497, 0, 497, 0, 497, 0, 497, 497, 497, 0};
+    const unsigned right[]{497, 0, 497, 0, 497, 0, 497, 0, 497, 0, 497, 241};
+    const Set rl{.channels = 1, .first_channel = 6, .mask = 0x80, .matrix = left, .storage = 16, .parallel = true};
+    const Set rr{.channels = 1, .first_channel = 7, .mask = 0x100, .matrix = right, .storage = 16, .parallel = true};
+    const auto au = packet({pair, centre_set, sub, sides, rl, rr});
+    const auto bed = dts::XllBedDecoder{}.decode(au);
+    CHECK(bed && bed.channels == 8 && bed.frames == 512);
+    for (unsigned i = 0; i < bed.frames; ++i) {
+        for (unsigned c = 0; c < 8; ++c) {
+            int expected = sample(c, i) * (c >= 6 ? 256 : c == 3 ? 16 : 1);
+            if (c == 4) expected -= sample(6, i) * 256;
+            if (c == 5) expected += sample(7, i) * 256;
+            CHECK(bed.pcm[8 * i + c] * 0x1p23 == expected);
+        }
+    }
+
+    const auto unsupported = [&](std::initializer_list<Set> sets) {
+        const auto result = dts::XllBedDecoder{}.decode(packet(sets));
+        CHECK(!result && result.failure == DtsDecodeFailure::unsupported && result.pcm.empty());
+    };
+    // A fifth primary or a third supplementary set exceeds this profile.
+    unsupported({pair, centre_set, sub, sides, {.channels = 2, .first_channel = 6, .mask = 0x180, .primary = true}});
+    unsupported({pair, {2, 2, 0x21}, {2, 4, 0x600}, {2, 6, 0x180}});
+    unsupported({pair, {1, 2, 1}, sub, sides, rl, rr});
+    unsupported({pair, centre_set, sub, sides, {.channels = 1, .first_channel = 6, .mask = 0x80, .matrix = left}, rr});
+    const unsigned stereo[]{497, 0, 0, 497};
+    unsupported({{.channels = 2, .first_channel = 0, .mask = 6, .matrix = stereo}, centre_set, sub, sides, rl, rr});
+}
+
+void primary_matrix() {
+    // A Lo/Ro matrix at the end of a split primary group covers all
+    // three channels. Its last two coefficients look like a valid
+    // surround mask if parsed as a two-channel matrix.
+    unsigned stereo[]{497, 0, 0, 497, 259, 0};
+    const auto packet = [&] {
+        Bytes body;
+        append_sets(body, {{1, 0, 1, false, 20},
+                           {.channels = 2, .first_channel = 1, .mask = 6, .matrix = stereo,
+                            .embedded = false, .primary = true}}, 24);
+        return wrap_xll(xll_frame(body, 2), 3, 24, false, true, 512, true, 3);
+    };
+    const auto au = packet();
+    const auto unit = inspect_dts_access_unit(au, true);
+    CHECK(unit.status == DtsProbeStatus::frame_ready && unit.hd.assets[0].xll.direct_speaker_mask == 7);
+    const auto bed = dts::XllBedDecoder{}.decode(au);
+    CHECK(bed && bed.channels == 3 && bed.frames == 512);
+    for (unsigned i = 0; i < bed.frames; ++i) {
+        CHECK(bed.pcm[3 * i] == sample(1, i) * 0x1p-23);
+        CHECK(bed.pcm[3 * i + 1] == sample(2, i) * 0x1p-23);
+        CHECK(bed.pcm[3 * i + 2] == sample(0, i) * 0x1p-19);
+    }
+    stereo[5] = 511;
+    const auto bad = packet();
+    CHECK(!inspect_dts_access_unit(bad, true).hd.assets[0].xll.direct_speaker_mask);
+    CHECK(!dts::XllBedDecoder{}.decode(bad));
+}
+
 void d4_bed() {
     // The first set carries the sides. The second carries just the rears.
     const std::initializer_list<Plane> planes{
@@ -175,8 +277,9 @@ void hierarchical_mix() {
     const auto reduced = decode({{2, 0, 6, false, 20}, {4, 2, 0x039, false, 20, half}}, 6);
     CHECK(reduced);
     for (unsigned i = 0; i < pair.pcm.size(); ++i) CHECK(reduced.pcm[i] == pair.pcm[i] * 16);
-    const auto mismatched = decode({{2, 0, 6, false, 20}, {4, 2, 0x039, false, 16, half}}, 6);
-    CHECK(!mismatched && mismatched.failure == DtsDecodeFailure::unsupported);
+    // The same gain applied to a 16-bit source exceeds the 20-bit target.
+    const auto overload = decode({{2, 0, 6, false, 20}, {4, 2, 0x039, false, 16, half}}, 6);
+    CHECK(!overload && overload.failure == DtsDecodeFailure::corrupt && overload.pcm.empty());
     const unsigned invalid[]{511, 0, 0, 0, 0, 497, 0, 0, 0, 0};
     CHECK(!decode({{2, 0, 6}, {4, 2, 0x039, false, 0, invalid, false}}, 6));
 }
@@ -198,6 +301,9 @@ int main() {
     single_sets();
     direct_sets();
     mixed_precision();
+    mixed_contributions();
+    split_primary();
+    primary_matrix();
     d4_bed();
     hierarchical_mix();
     core_residuals();

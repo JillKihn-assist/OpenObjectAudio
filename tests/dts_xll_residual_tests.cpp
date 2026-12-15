@@ -85,6 +85,48 @@ void precision() {
     }
 }
 
+// L and C both carry differences from Core. C was folded into L at
+// unity and R at negative unity. Each contribution fits both precisions.
+void mixed_precision() {
+    constexpr unsigned fold[]{497, 497, 0, 0, 0, 497, 241, 0, 0, 0};
+    const auto prefix = core(192, true, 3);
+    CoreDecoder core_reader;
+    CHECK(core_reader.decode(prefix));
+    const auto base = core_reader.decode(prefix);
+    // FFmpeg 9.1 +bitexact, Q23 L and C on the second AU.
+    CHECK(base && base.pcm.at(0) * 0x1p23 == 281748 && base.pcm.at(2) * 0x1p23 == 140861);
+    struct Format { unsigned front, extra, low; };
+    constexpr Format formats[]{{24, 16, 0}, {24, 20, 4}, {20, 24, 4}, {16, 24, 8}};
+    const auto storage = [](unsigned bits) { return bits == 16 ? 16u : 24u; };
+    for (const auto [front, extra, low] : formats) {
+        const auto signal = [=](unsigned ch, unsigned i) {
+            return sample(ch, i) * (ch == 2 && extra > front ? 1 << (extra - front) : 1);
+        };
+        Bytes body;
+        append_sets(body, {{2, 0, 6, true, front, {}, true, storage(front)},
+                           {4, 2, 0x039, true, extra, fold, true, storage(extra)}},
+                    24, low != 0, {24, low}, signal);
+        const auto au = pbr::packet(prefix, xll_frame(body, 2, low != 0), {.channels = 6});
+        CoreDecoder reader{CoreDecoder::Output::xll};
+        CHECK(reader.decode(au, true));
+        const auto bed = reader.decode(au);
+        CHECK(bed && !bed.compatibility_fallback && bed.channels == 6 && bed.frames == 512);
+        // Compute in Q23. Only the Core contribution is quantized to the
+        // MSB grid of its own set before the two sets are combined.
+        const int left_unit = 1 << (24 - front), centre_unit = 1 << (24 - extra);
+        for (unsigned i = 0; i < 512; ++i) {
+            const auto reference = [&](unsigned ch, int unit) {
+                const int step = unit << low;
+                return std::floor(base.pcm[6 * i + ch] * 0x1p23 / step + 0.5) * step;
+            };
+            const auto centre_q23 = sample(2, i) * std::max(left_unit, centre_unit) + reference(2, centre_unit);
+            CHECK(bed.pcm[6 * i] * 0x1p23 == sample(0, i) * left_unit + reference(0, left_unit) - centre_q23);
+            CHECK(bed.pcm[6 * i + 1] * 0x1p23 == sample(1, i) * left_unit + centre_q23);
+            CHECK(bed.pcm[6 * i + 2] * 0x1p23 == centre_q23);
+        }
+    }
+}
+
 // TS 102 114 Table 8-4. In the stereo fixture the zero bits after the
 // speaker mask also encode two direct bands with no prediction or split.
 void add_upper_band(Bytes& body) {
@@ -325,6 +367,7 @@ void wide_residual(bool overflow) {
 
 int main() {
     precision();
+    mixed_precision();
     double_rate_bed();
     channel_sets();
     history();
