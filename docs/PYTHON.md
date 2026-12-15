@@ -129,7 +129,7 @@ DTS-HD 对象呈现从 ABI 1.15 起提供 `hd_declarations` 与 `hd_position_ids
 
 `library.can_decode_dts_native_core()` 单独查询 `OOA_CAP_DTS_DECODE` 的 `OOA_DTS_NATIVE_CORE` 标志。结果对应 `library.capability_report()["dts_native_core"]`，ABI 1.17 之前的库返回 `False`。原生后端与 FFmpeg DCA 可独立构建。`library.capabilities()["dts_decode"]` 仍表示 DCA 能力。仅含原生后端时请显式选择上表中的原生呈现，默认的 `"auto"` 需要 DCA。
 
-Core、XLL 与 HRA 呈现要求每个 AU 带有受支持的 Core。当前接受 AMODE 0、2 至 9 的完整 Core 帧。`"native_core_v1"` 可提取带内嵌扩展的兼容 Core。`"native_96_24_v1"` 和 `"native_es_v1"` 分别要求 X96 和 XCh 扩展，输入普通 Core 时返回 `unsupported`。原生 XLL 主床支持同精度分层逆下混，64 倍 LFE 残差另需 VQ 构建。详细格式边界见 [DTS](formats/dts.md)。
+Core、XLL 与 HRA 呈现要求每个 AU 带有受支持的 Core。当前接受 AMODE 0、2 至 9 的完整 Core 帧。`"native_core_v1"` 可提取带内嵌扩展的兼容 Core。选择 `"native_hra_v1"` 可解出内嵌或外置 XXCH 的后环绕，输出顺序按扬声器身份固定。带 X96 的 HRA 返回 96 kHz。`"native_96_24_v1"` 和 `"native_es_v1"` 分别要求 X96 和 XCh 扩展，输入普通 Core 时返回 `unsupported`。原生 XLL 主床支持同精度分层逆下混，64 倍 LFE 残差另需 VQ 构建。详细格式边界见 [DTS](formats/dts.md)。
 
 `"native_hra_v1"` 要求 48 kHz Core 和匹配的 ExSS 扩展。XBR 修正子带信号，XXCh 扩展声道，X96 将输出采样率提高到 96 kHz。以 `frame.info().sample_rate` 和 `frame.copy().elements[0].speakers` 读取实际时钟和声道顺序。缺少构建能力时，创建读取器抛出 `ooa.CapabilityError`，其 `feature` 为 `"native_hra_v1"`。具备该能力的读取器收到仅含 Core 的 AU 时，解码返回 `unsupported`。
 
