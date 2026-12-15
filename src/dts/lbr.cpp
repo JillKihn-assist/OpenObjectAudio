@@ -2,6 +2,7 @@
 #include "lbr.hpp"
 #include "hd_layout.hpp"
 #include "lbr_bits.hpp"
+#include "lbr_clock.hpp"
 #include "lbr_lfe.hpp"
 #include "lbr_residual.hpp"
 #include "lbr_synthesis.hpp"
@@ -17,7 +18,9 @@ using lbr::Bytes;
 using Failure = DtsDecodeFailure;
 
 struct Config {
-    unsigned rate{}, frames{}, groups{}, bits{}, bitrate{};
+    unsigned rate{}, groups{}, bits{}, bitrate{};
+    LbrClock clock;
+    bool stereo_downmix{};
     bool operator==(const Config&) const = default;
 };
 
@@ -32,14 +35,14 @@ Config initialization(Bytes data) {
     const auto groups = bits.read(16);
     if ((bits.read(16) >> 8) != 8) throw "unsupported_dts_lbr_version"sv;
     const auto flags = bits.read(8);
-    if ((flags & 0x1c) != 0x14) throw "unsupported_dts_lbr_bandlimit"sv;
-    if (flags & 0x60) throw "unsupported_dts_lbr_downmix"sv;
+    const auto clock = lbr_clock(rate, flags);
+    if (!clock.frames) throw "unsupported_dts_lbr_bandlimit"sv;
+    if (flags & 0x40) throw "unsupported_dts_lbr_multichannel_downmix"sv;
     if ((groups & ~0xfu) || !(groups & 7)) throw "unsupported_dts_lbr_speakers"sv;
     if (bool(flags & 2) != bool(groups & 8)) throw "invalid_dts_lbr_lfe_flag"sv;
     const auto high = bits.read(8);
     const auto original = bits.read(16) | ((high & 15) << 16);
-    return {rate, rate < 16000 ? 1024u : rate < 32000 ? 2048u : 4096u, groups,
-            flags & 1 ? 24u : 16u, original};
+    return {rate, groups, flags & 1 ? 24u : 16u, original, clock, bool(flags & 0x20)};
 }
 
 struct Chunk {
@@ -88,10 +91,9 @@ lbr::Chunks frame_chunks(Bytes data, unsigned full_channels) {
         const auto chunk = take_chunk(payload);
         const unsigned key = chunk.id;
         if (key == 0 || key == 1 || key == 12 || key == 13) continue;
-        if (key == 11) throw "unsupported_dts_lbr_downmix"sv;
         if (key >= 48 && key < 112) {
             if ((key & 15) >= (full_channels + 1) / 2) throw "invalid_dts_lbr_pair"sv;
-        } else if (key != 10 && key != 14 && (key < 16 || key > 27)) {
+        } else if (key != 10 && key != 11 && key != 14 && (key < 16 || key > 27)) {
             throw "unsupported_dts_lbr_chunk"sv;
         }
         if (chunk.data.empty() || !chunks[key].empty()) throw "invalid_dts_lbr_chunk"sv;
@@ -117,7 +119,8 @@ struct LbrDecoder::State {
         } else if (!config.rate) {
             throw "unsupported_dts_lbr_missing_init"sv;
         }
-        const auto [rate, frames, groups, bits, bitrate] = config;
+        const auto [rate, groups, bits, bitrate, clock, stereo_downmix] = config;
+        const auto [frames, coded_frames] = clock;
         const auto channels = static_cast<unsigned>(std::popcount(groups) + std::popcount(groups & 6));
         const bool have_lfe = groups & 8;
         const auto full = channels - have_lfe;
@@ -125,18 +128,23 @@ struct LbrDecoder::State {
             layout.channels != channels || (layout.groups && groups != layout.groups))
             throw "invalid_dts_lbr_layout"sv;
 
-        const auto chunks = frame_chunks(data.subspan(header), full);
+        // The leading stereo mix provides replacement residuals. It has
+        // coded channel numbers but no separate speaker in the original bed.
+        const auto first = stereo_downmix ? 2u : 0u;
+        const auto coded = first + full;
+        const auto chunks = frame_chunks(data.subspan(header), coded);
         if (have_lfe != !chunks[10].empty()) throw "invalid_dts_lbr_lfe_chunk"sv;
-        std::vector<float> lines(frames * full), bands(frames * full);
-        tones.decode(chunks, full, lines);
-        residual.decode(chunks, full, rate, bitrate, bands);
+        if (stereo_downmix != !chunks[11].empty()) throw "invalid_dts_lbr_downmix_chunk"sv;
+        std::vector<float> lines(coded_frames * coded), bands(coded_frames * coded);
+        tones.decode(chunks, coded, lines);
+        residual.decode(chunks, coded, rate, bitrate, bands, clock);
         filters.resize(full);
         std::vector<float> pcm(frames * channels);
         for (unsigned i = 0; i < full; ++i) {
-            const auto offset = i * frames;
-            filters[i].process(std::span(lines).subspan(offset, frames),
-                               std::span(bands).subspan(offset, frames),
-                               std::span(pcm).subspan(offset, frames));
+            const auto offset = (first + i) * coded_frames;
+            filters[i].process(std::span(lines).subspan(offset, coded_frames),
+                               std::span(bands).subspan(offset, coded_frames),
+                               std::span(pcm).subspan(i * frames, frames));
         }
         if (have_lfe) subwoofer.decode(chunks[10], bits, std::span(pcm).last(frames));
 
@@ -162,9 +170,9 @@ struct LbrDecoder::State {
         if (groups & 1) emit(full - 1, centre);
         if (have_lfe) emit(full, SpeakerRole::lfe);
         if (groups & 4) {
-            const auto first = groups & 2 ? 2u : 0u;
-            emit(first, surround_left);
-            emit(first + 1, surround_right);
+            const auto surround = groups & 2 ? 2u : 0u;
+            emit(surround, surround_left);
+            emit(surround + 1, surround_right);
         }
         return result;
     }

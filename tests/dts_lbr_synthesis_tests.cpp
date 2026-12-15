@@ -31,12 +31,12 @@ void add_line(std::vector<double>& pcm, unsigned n, unsigned step, unsigned line
     }
 }
 
-void check_filterbank(unsigned n) {
+void check_filterbank(unsigned n, unsigned coded) {
     const unsigned frames = 32 * n;
-    std::vector<float> tones(frames), residual(frames), actual(2 * frames);
+    std::vector<float> tones(32 * coded), residual(32 * coded), actual(2 * frames);
     std::vector<double> expected(2 * frames);
-    const unsigned line = n >= 64 ? 52 : n - 1;
-    tones[31 * n + line] = 800000;
+    const unsigned line = coded >= 64 ? 52 : coded - 1;
+    tones[31 * coded + line] = 800000;
     add_line(expected, n, 31, line, 800000);
 
     // Table 9-34. The final four residual samples contribute to the last
@@ -44,7 +44,7 @@ void check_filterbank(unsigned n) {
     constexpr double window[]{0.02281089288256, 0.41799773023326,
                               0.90844807089885, 0.99973979773034};
     constexpr double alias[]{0.30865828381746, 0.03806023374436};
-    for (unsigned b = 0; b < n / 4; ++b) {
+    for (unsigned b = 0; b < coded / 4; ++b) {
         const unsigned pos = b % 4;
         const float sample = b % 2 ? -230000.0f : 340000.0f;
         residual[b * 128 + 124 + pos] = sample;
@@ -53,14 +53,14 @@ void check_filterbank(unsigned n) {
             for (unsigned k = 0; k < 4; ++k) {
                 const double phase = pi * (2 * t + 5) * (2 * k + 1) / 16;
                 const double value = sample * window[std::min(t, 7 - t)] * std::cos(phase) *
-                                     std::sqrt(16.0 / n);
+                                     std::sqrt(16.0 / coded);
                 const unsigned bin = 4 * b + k;
                 // Project each impulse onto its own bin and any neighbour
                 // affected by the residual anti-alias filter.
                 if (k < 2 && b >= 13) {
                     add_line(expected, n, step, bin, value * (1 - alias[k]));
                     add_line(expected, n, step, 4 * b - 1 - k, value * alias[k]);
-                } else if (k >= 2 && b >= 12 && b + 1 < n / 4) {
+                } else if (k >= 2 && b >= 12 && b + 1 < coded / 4) {
                     add_line(expected, n, step, bin, value * (1 - alias[3 - k]));
                     add_line(expected, n, step, 4 * b + 7 - k, -value * alias[3 - k]);
                 } else {
@@ -72,7 +72,8 @@ void check_filterbank(unsigned n) {
 
     Synthesis synth;
     synth.process(tones, residual, std::span(actual).first(frames));
-    synth.process({}, {}, std::span(actual).last(frames));
+    std::ranges::fill(residual, 0.f);
+    synth.process({}, residual, std::span(actual).last(frames));
     for (unsigned i = 0; i < actual.size(); ++i)
         if (!(std::abs(actual[i] - expected[i]) < 1e-8))
             throw std::runtime_error("LBR filterbank differs from direct MDCT/IMDCT");
@@ -80,5 +81,14 @@ void check_filterbank(unsigned n) {
 } // namespace
 
 int main() {
-    for (unsigned n : {32u, 64u, 128u}) check_filterbank(n);
+    for (unsigned coded : {32u, 64u, 128u}) {
+        check_filterbank(coded, coded);
+        check_filterbank(coded * 3 / 2, coded);
+        if (coded <= 64) {
+            check_filterbank(coded * 2, coded);
+            check_filterbank(coded * 3, coded);
+        }
+    }
+    check_filterbank(128, 32);
+    check_filterbank(128, 16);
 }

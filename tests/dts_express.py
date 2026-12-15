@@ -12,12 +12,15 @@ import subprocess
 import sys
 import tempfile
 
+from fixtures.dts_lbr_downmix import stereo_pairs
 from fixtures.dts_lbr_residual import chunk, le, residual_chunks
 
 
-def extension_header(groups=15, sample_code=12, depth=24, static=True, sync=True):
+def extension_header(groups=15, sample_code=12, depth=24, static=True, sync=True, flags=0x14):
     # One ExSS 0 asset, coding mode 2. Duration is in reference clock cycles.
     clock = 0 if sample_code <= 2 else 1 if sample_code <= 6 else 2
+    if flags & 0x1c in (4, 12):
+        clock = 0  # 4096 ticks at 32 kHz = 6144 output samples at 48 kHz.
     channels = sum((1, 2, 2, 1)[bit] for bit in range(4) if groups & (1 << bit))
     fields = [(32, 0x64582025), (11, 0), (8, 35), (16, 4095), (1, int(static))]
     if static:
@@ -47,7 +50,7 @@ def wrap(payload, *, groups=15, sample_code=12, depth=24, bitrate=384000,
     data = payload + struct.pack('>BH', 0x80, fill) + bytes(fill)
     if checksum:
         data = struct.pack('>H', (sum(header) + sum(data)) & 0xffff) + data
-    return extension_header(groups, sample_code, depth, static, bool(init)) + config + header + data
+    return extension_header(groups, sample_code, depth, static, bool(init), flags) + config + header + data
 
 
 def tonal(channels):
@@ -58,12 +61,16 @@ def tonal(channels):
     return chunk(14, le(37, 6) * 6) + chunk(21, tones + '011010')
 
 
-def content():
+def subwoofer(count=64):
     # Table 9-53. Eight positive and eight negative deltas at 750 Hz.
     lfe = le(0x800000 + 1000000, 24) + le(95, 8)
-    for i in range(64):
+    for i in range(count):
         lfe += le((15 if i % 2 else 16) + (32 if i % 16 >= 8 else 0), 6)
-    return chunk(10, lfe) + tonal(5)
+    return chunk(10, lfe)
+
+
+def content():
+    return subwoofer() + tonal(5)
 
 
 def access_unit():
@@ -103,21 +110,26 @@ def check(tool, native):
             or info['fallback_units'] or info['sample_rate'] != 48000
             or info['speakers'] != ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs'] or len(samples) != 8 * 4096):
         raise AssertionError(info)
-    bins = (32, 64, 160, 4, 96, 128)
-    for channel, plane in enumerate(zip(*samples[-4096:])):
-        power = []
-        for k in bins:
-            c = 2 * math.cos(2 * math.pi * k / 4096)
-            a = b = 0.
-            for sample in plane:
-                a, b = sample + c * a - b, a
-            power.append(a * a + b * b - c * a * b)
-        if not power[channel] > max(1., *power[:channel], *power[channel + 1:]):
-            raise AssertionError((info['speakers'][channel], power))
+    check_planes(samples[-4096:], (32, 64, 160, 4, 96, 128))
     if native:
         continuation(tool, raw)
         residual(tool)
         clocks(tool)
+        embedded(tool)
+
+
+def amplitude(samples, k):
+    c = 2 * math.cos(2 * math.pi * k / len(samples))
+    a = b = 0.
+    for sample in samples:
+        a, b = sample + c * a - b, a
+    return 2 * math.sqrt(a * a + b * b - c * a * b) / len(samples)
+
+
+def check_planes(samples, bins):
+    for channel, plane in enumerate(zip(*samples)):
+        levels = [amplitude(plane, k) for k in bins]
+        assert levels[channel] > max(0.01, *levels[:channel], *levels[channel + 1:]), (channel, levels)
 
 
 def continuation(tool, raw):
@@ -177,10 +189,56 @@ def clocks(tool):
              (11, 24000), (2, 32000), (6, 44100), (12, 48000)]
     for code, rate in rates:
         size = 1024 if rate < 16000 else 2048 if rate < 32000 else 4096
-        stream = wrap(tonal(1), groups=1, sample_code=code, depth=16) * 4
+        modes = [(0x14, size)]
+        if rate >= 16000:
+            modes.append((0x08, size))
+        if rate >= 32000:
+            modes.extend([(0x10, size), (0x18, size)])
+        if rate in (12000, 24000, 48000):
+            modes.append((0x04, size * 3 // 2))
+        if rate in (24000, 48000):
+            modes.append((0x0c, size * 3 // 2))
+        for flags, count in modes:
+            first = wrap(tonal(1), groups=1, sample_code=code, depth=16, flags=flags)
+            stream = first + wrap(tonal(1), groups=1, static=False, init=0) * 3
+            info, raw = run(tool, stream)
+            assert info['sample_rate'] == rate and info['frames'] == 4 * count and info['speakers'] == ['FC']
+            plane = [x for x, in struct.iter_unpack('<f', raw[-4 * count:])]
+            assert 0.026 < amplitude(plane, 32) < 0.027, (flags, rate)
+            assert run(tool, stream, preroll=2)[1] == raw[8 * count:]
+
+    # Table 9-58, group 4. The last valid 11-line kernel and the first
+    # kernel to spill above the coded band, on the same 48 kHz clock.
+    scales = chunk(14, le(37, 6) * 6)
+    for flags, last, outside in [(0x18, '15043648c002', '1504364ac002'),       # 351 / 352
+                                 (0x10, '15048248062c', '15048258062c'),       # 863 / 864
+                                 (0x08, '15058232196001', '15058272196001')]:  # 1887 / 1888
+        unit = wrap(scales + bytes.fromhex(last), groups=1, flags=flags)
+        assert any(run(tool, unit * 2)[1])
+        run(tool, wrap(scales + bytes.fromhex(outside), groups=1, flags=flags), reject=True)
+    for code, flags in [(12, 0), (12, 0x1c), (10, 0x0c), (0, 8), (1, 16), (11, 24), (6, 4)]:
+        run(tool, wrap(tonal(1), groups=1, sample_code=code, flags=flags), reject=True)
+    longer = wrap(tonal(1), groups=1, flags=4)
+    run(tool, extension_header(groups=1) + longer[36:], reject=True)
+
+
+def embedded(tool):
+    for groups, flags in [(3, 8), (6, 16), (7, 24), (11, 4), (14, 12), (15, 20)]:
+        lfe = subwoofer(96 if flags in (4, 12) else 64)
+        stream, direct = stereo_pairs(groups, flags, wrap, lfe)
         info, raw = run(tool, stream)
-        assert info['sample_rate'] == rate and info['frames'] == 4 * size and info['speakers'] == ['FC']
-        assert any(raw) and run(tool, stream, preroll=2)[1] == raw[8 * size:]
+        assert any(raw) and (info, raw) == run(tool, direct)
+        assert run(tool, stream, preroll=1)[1] == raw[len(raw) // 3:]
+
+    # Auxiliary tones at 32 and 64 must stay out of the original 5.1 bed.
+    ecs = chunk(11, le(0, 7) + le(32, 7) + '0' * (5 * 32 * 4))
+    stream = wrap(ecs + subwoofer() + tonal(7), flags=0x34) * 4
+    info, raw = run(tool, stream)
+    assert info['speakers'] == ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs']
+    check_planes(list(struct.iter_unpack('<6f', raw[-4096 * 24:])), (96, 128, 224, 4, 160, 192))
+    for unit in (wrap(ecs + content()), wrap(content(), flags=0x34), wrap(content(), flags=0x54),
+                 wrap(ecs + subwoofer(), flags=0x28)):
+        run(tool, unit, reject=True)
 
 
 def reference(tool, ffmpeg):
@@ -207,6 +265,8 @@ def reference(tool, ffmpeg):
         print(f'{label}: {len(actual)} samples, SNR {min(snr):.2f}..{max(snr):.2f} dB')
 
     compare('5.1 tones and LFE', access_unit(), 8, 42)
+    for flags in (8, 16):
+        compare(f'5.1 bandwidth 1/{flags // 4}', wrap(content(), flags=flags), 4, 40)
     for mask in range(1, 8):
         count = (mask & 1) + (mask & 2) + ((mask & 4) >> 1)
         compare(f'full-band groups {mask}', wrap(tonal(count), groups=mask), 4, 42)

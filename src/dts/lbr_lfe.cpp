@@ -39,13 +39,14 @@ constexpr Filter x64{7.831601294329620e-6, {
 void Lfe::decode(Bytes chunk, unsigned bits, std::span<float> pcm) {
     const bool wide = bits == 24;
     const unsigned width = wide ? 6 : 4;
-    // Table 9-36 ratios produce 64 codes per frame at all LBR clocks.
+    // Apply the Table 9-36 ratio on the output clock. This gives 64 codes
+    // normally and 96 with the 3/2 duration modifier in E.2.2.3.2.
     // §9.6.5.2's fixed 64x yields shorter chunks below 28 kHz.
     const auto bytes = [&](std::size_t codes) { return bits / 8 + 1 + codes * width / 8; };
-    const bool full = chunk.size() == bytes(64);
-    const auto count = full ? 64u : pcm.size() / 64;
+    const unsigned table_factor = pcm.size() < 2048 ? 16 : pcm.size() < 4096 ? 32 : 64;
+    const unsigned factor = chunk.size() == bytes(pcm.size() / 64) ? 64 : table_factor;
+    const auto count = pcm.size() / factor;
     if (chunk.size() != bytes(count)) throw std::string_view("invalid_dts_lbr_lfe_size");
-    const auto factor = full ? static_cast<unsigned>(pcm.size() / 64) : 64u;
 
     // Tables 9-36 and 9-37. Both predictor and residual use sign-magnitude.
     Bits data(chunk);

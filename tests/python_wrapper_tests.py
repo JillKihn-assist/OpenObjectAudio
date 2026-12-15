@@ -29,6 +29,8 @@ from unittest.mock import patch
 import weakref
 
 import dts_ace as ace
+import dts_express as express
+from fixtures.dts_lbr_downmix import stereo_pairs
 
 TESTS = Path(__file__).resolve().parent
 NATIVE_DTS = ("native_core_v1", "native_xll_core_v1", "native_hd_objects_v1", "native_fixed_heights_v1",
@@ -1199,6 +1201,21 @@ class DtsReaderTests(unittest.TestCase):
             levels = [abs(sum(x * cmath.exp(2j * math.pi * k * n / len(plane))
                               for n, x in enumerate(plane))) for k in bins]
             self.assertGreater(levels[channel], max(1., *levels[:channel], *levels[channel + 1:]), channel)
+
+    def test_native_express_extended_checkpoint(self):
+        if not self.native_express:
+            self.skipTest("requires native DTS Express")
+        coded, direct = stereo_pairs(15, 0x0c, express.wrap, express.subwoofer(96))
+        frames = self.assert_native_extension("native_express_v1", direct, "express", 48000, 6144,
+                                              ["front_left", "front_right", "centre", "lfe",
+                                               "surround_left", "surround_right"])
+        with self.library.dts_reader(presentation="native_express_v1", epoch=5,
+                                     start_sample=0, source_byte_offset=73 + 4096) as reader:
+            reader.preroll(coded[:4096])
+            self.assertEqual(reader.push(coded[4096:6144]), (2048, None))
+            with reader.clone(frames[1][2].epoch) as resumed:
+                reader.close()
+                self.assertEqual(self.collect_dts(resumed.decode([coded[6144:]])), frames[1:])
 
     def test_native_adpcm_preroll(self):
         if not self.native_vq:

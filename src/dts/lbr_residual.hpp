@@ -2,6 +2,7 @@
 #pragma once
 
 #include "lbr_bits.hpp"
+#include "lbr_clock.hpp"
 
 #include <random>
 #include <vector>
@@ -10,10 +11,11 @@ namespace ooa::dts::lbr {
 
 class Residual {
 public:
-    // One program, full-band channels only. Destination is zero-initialized,
-    // channel-major, then 128 consecutive time samples per frequency band.
+    // rate is the source PCM clock. Each coded channel, including the
+    // optional downmix pair, occupies clock.coded_frames in output.
+    // Bands contain 128 consecutive residual samples, initially zero.
     void decode(const Chunks& chunks, unsigned channels, unsigned rate, unsigned bitrate,
-                std::span<float> output);
+                std::span<float> output, LbrClock clock = {});
 
 private:
     struct Predictor {

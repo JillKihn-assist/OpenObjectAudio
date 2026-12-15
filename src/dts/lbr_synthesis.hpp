@@ -6,8 +6,8 @@
 
 namespace ooa::dts::lbr {
 
-// One channel, one sample rate. Each AU carries 32 successive WavSyn spectra
-// and 128 time samples per residual band. Empty inputs still advance the tails.
+// One channel. The 32 WavSyn spectra and 128 samples per residual band
+// use the coded bandwidth. PCM uses the original sampling frequency.
 class Synthesis {
 public:
     void process(std::span<const float> tones, std::span<const float> residual,
@@ -15,7 +15,7 @@ public:
 
 private:
     std::array<std::array<float, 4>, 32> history_{};
-    std::array<double, 64> overlap_{};
+    std::array<double, 96> overlap_{};
 };
 
 } // namespace ooa::dts::lbr

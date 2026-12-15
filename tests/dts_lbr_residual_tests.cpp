@@ -37,10 +37,11 @@ void near(double got, double expected) {
     CHECK(std::abs(got - expected) <= std::max(1e-7, 1e-6 * std::abs(expected)));
 }
 
-void reject(const Chunks& chunks, std::string_view reason, unsigned channels = 1) {
-    std::vector<float> out(4096 * channels);
+void reject(const Chunks& chunks, std::string_view reason, unsigned channels = 1, unsigned flags = 0x14) {
+    const auto clock = ooa::dts::lbr_clock(48000, flags);
+    std::vector<float> out(clock.coded_frames * channels);
     try {
-        Residual{}.decode(chunks, channels, 48000, 384000, out);
+        Residual{}.decode(chunks, channels, 48000, 384000, out, clock);
     } catch (std::string_view error) {
         CHECK(error == reason);
         return;
@@ -307,6 +308,212 @@ void low_rate_pair() {
     CHECK(out[896] < 0);
 }
 
+// Table 9-20 uses the residual clock. These encoded 48 kHz programmes
+// have the same grid as independent, full-band streams at the lower rate.
+void reduced_grid(unsigned flags, unsigned rate, unsigned bands, unsigned split, unsigned wide) {
+    const auto groups = bands == 32 ? 3u : bands == 16 ? 2u : 1u;
+    const auto coarse = bands == 32 ? 11u : bands == 16 ? 8u : 6u;
+    const auto width = bands == 32 ? 5u : bands == 16 ? 4u : 3u;
+    const auto end = std::min(bands, 28000 * bands / rate);
+    Payload low, high, time, tail;
+    low.repeat(flat, coarse - 2 + split - 2);
+    low.repeat("11", bands - 4);
+    // Profile 0xe0. The final five-level slot is 6 for 500 Hz bands
+    // or 4 for 750 Hz bands. Following slots have three levels.
+    const auto samples = [&](Payload& body, unsigned band, bool right) {
+        body.put(0, 1);
+        if (band < wide) body.repeat(right ? "0011111" : "0000000", 43); // 124
+        else body.repeat(right ? "01001111" : "00000000", 26); // 242
+    };
+    high.put(0xe0, 8);
+    high.repeat("0001", 64);
+    for (unsigned b = 0; b < 2; ++b) {
+        high.put(0, 8);
+        samples(high, b, false);
+        samples(high, b, true);
+    }
+    high.repeat(flat, 4);
+    time.repeat("0001", 16);
+    const auto detail = [&](Payload& body, unsigned b) {
+        if (b == 12) body.repeat("1", 8 * (bands - 12));
+        else if (b >= 4 && b < 12) body.repeat("1", 8);
+    };
+    for (unsigned b = 2; b < 6; ++b) {
+        if (b == 4) time.put(0, 8);
+        detail(time, b);
+        time.put(0, 8);
+        samples(time, b, false);
+        if (b < split) samples(time, b, true);
+    }
+    tail.put(0, 8 * (groups - 1));
+    for (unsigned b = 6; b < end; ++b) {
+        tail.put(b, width);
+        detail(tail, b);
+        tail.put(0, 8);
+        samples(tail, b, false);
+    }
+    tail.repeat(flat, coarse - split);
+    tail.repeat("11", bands - 4);
+    tail.put(0, 8 * groups);
+    for (unsigned b = split; b < bands; ++b) {
+        if (b >= end) tail.put(b, width);
+        detail(tail, b);
+        tail.put(0, 8);
+        if (b >= end) {
+            tail.put(0, 8);
+            samples(tail, b, false);
+        }
+        samples(tail, b, true);
+    }
+    tail.put(0, 24);
+    Chunks chunks{};
+    chunks[48] = low.bytes;
+    chunks[64] = high.bytes;
+    chunks[80] = time.bytes;
+    chunks[96] = tail.bytes;
+    const auto frames = 128 * bands;
+    std::vector<float> out(2 * frames), reference(2 * frames);
+    Residual{}.decode(chunks, 2, 48000, 384000, out, ooa::dts::lbr_clock(48000, flags));
+    Residual{}.decode(chunks, 2, rate, 384000, reference);
+    CHECK(out == reference);
+    for (unsigned b = 0; b < bands; ++b) {
+        // The last short-grid cells interpolate toward the next empty knot.
+        const int scale = bands == 8 && b == 7 ? 10 :
+                          bands == 16 && b == 14 ? 12 : bands == 16 && b == 15 ? 9 : 16;
+        const auto x = (b < wide ? 0.875 : 0.645) * std::exp2(scale / 2.0 - 1.75);
+        near(out[128 * b], -x);
+        near(out[frames + 128 * b], -out[128 * b]);
+    }
+}
+
+void four_band_high() {
+    Payload high;
+    high.put(0xc0, 8);
+    high.repeat("0001", 32);
+    high.repeat("0", 129);
+    high.put(0, 1);
+    high.repeat("1", 128);
+    high.repeat(flat, 2);
+    Chunks chunks{};
+    chunks[64] = high.bytes;
+    for (unsigned peak = 0; peak < 8; ++peak) {
+        high.bytes[0] = static_cast<std::uint8_t>(0xc0 | peak);
+        if (peak >= 4) {
+            reject(chunks, "unsupported_dts_lbr_peak_band", 1, 0x18);
+            continue;
+        }
+        for (unsigned rate : {32000u, 44100u, 48000u}) {
+            std::array<float, 512> out{};
+            Residual{}.decode(chunks, 1, rate, 384000, out, ooa::dts::lbr_clock(rate, 0x18));
+            for (unsigned i = 0; i < 128; ++i) {
+                near(out[i], -0.47 * gain);
+                near(out[128 + i], 0.47 * gain);
+            }
+            CHECK(std::ranges::all_of(std::span(out).subspan(256), [](float x) { return x == 0; }));
+        }
+    }
+    high.bytes[0] = 0xc0;
+    chunks[80] = high.bytes;
+    reject(chunks, "unsupported_dts_lbr_residual_layers", 1, 0x18);
+    chunks[48] = high.bytes;
+    reject(chunks, "unsupported_dts_lbr_short_grid", 1, 0x18);
+
+    // Profile 0x09 places the eight-level peak on band 1. Band 0
+    // receives the packed five-level quantizer previously on band 1.
+    Payload swap;
+    swap.put(0x09, 8);
+    swap.repeat("0001", 32);
+    swap.put(0, 1);
+    swap.repeat("0011111", 43);
+    swap.put(0, 1);
+    swap.repeat("000", 128);
+    swap.repeat(flat, 2);
+    chunks = {};
+    chunks[64] = swap.bytes;
+    std::array<float, 512> out{};
+    Residual{}.decode(chunks, 1, 48000, 384000, out, ooa::dts::lbr_clock(48000, 0x18));
+    near(out[127], 0.875 * gain);
+    near(out[128], -0.625 * gain);
+}
+
+void replacements() {
+    // An extra mono signal after the mix pair. The outer two quarters
+    // are local, the middle two borrow the left and right residuals.
+    Payload high, mono, ecs;
+    high.put(0xc0, 8);
+    high.repeat("0001", 64);
+    for (unsigned b = 0; b < 2; ++b) {
+        high.put(0, 8);
+        high.repeat("0", 129);
+        high.put(0, 1);
+        high.repeat("1", 128);
+    }
+    high.repeat(flat, 4);
+    mono.put(0xc0, 8);
+    mono.repeat("0001", 32);
+    mono.put(0, 1);
+    mono.repeat("1", 32);
+    mono.repeat("0", 32);
+    mono.put(0, 1);
+    mono.repeat("1", 128);
+    mono.repeat(flat, 2);
+    ecs.put(0, 7);
+    ecs.put(1, 7);
+    ecs.code("0" "10" "11" "0");
+    Chunks chunks{};
+    chunks[11] = ecs.bytes;
+    chunks[64] = high.bytes;
+    chunks[65] = mono.bytes;
+    std::array<float, 3 * 1024> out{};
+    Residual{}.decode(chunks, 3, 48000, 384000, out, ooa::dts::lbr_clock(48000, 0x10));
+    for (unsigned i = 0; i < 128; ++i) {
+        near(out[2048 + i], ((i / 32) % 2 ? -0.47 : 0.47) * gain);
+        near(out[2048 + 128 + i], 0.47 * gain);
+    }
+
+    // Only the destination's predictor acts on the copied samples.
+    high.bytes[1] ^= 1;
+    std::array<float, 3 * 1024> alternate{};
+    Residual{}.decode(chunks, 3, 48000, 384000, alternate, ooa::dts::lbr_clock(48000, 0x10));
+    CHECK(std::equal(out.begin() + 2048, out.end(), alternate.begin() + 2048));
+    high.bytes[1] ^= 1;
+    chunks[64] = {};
+    reject(chunks, "unsupported_dts_lbr_replacement_source", 3, 0x10);
+    chunks[64] = high.bytes;
+    chunks[65] = {};
+    reject(chunks, "unsupported_dts_lbr_replacement_target", 3, 0x10);
+    chunks[65] = mono.bytes;
+    mono.bytes[0] = 0; // Packing across a replacement boundary.
+    reject(chunks, "unsupported_dts_lbr_packed_replacement", 3, 0x10);
+
+    // A fully replaced band keeps the coding-method bits. The following
+    // local band must still decode at the right bit position.
+    Payload two, paired;
+    two.put(0, 7);
+    two.put(1, 7);
+    two.repeat("11", 4);
+    two.repeat("10", 4);
+    paired.put(0xc0, 8);
+    paired.repeat("0001", 64);
+    const auto mask = paired.bytes.size();
+    paired.put(0, 8);
+    paired.put(0, 2);
+    paired.put(0, 8);
+    paired.repeat("0", 129 * 2);
+    paired.repeat(flat, 4);
+    chunks[11] = two.bytes;
+    chunks[65] = paired.bytes;
+    std::array<float, 4 * 1024> stereo_out{};
+    Residual{}.decode(chunks, 4, 48000, 384000, stereo_out, ooa::dts::lbr_clock(48000, 0x10));
+    for (unsigned i = 0; i < 128; ++i) {
+        near(stereo_out[2048 + i], 0.47 * gain);
+        near(stereo_out[3072 + i], -0.47 * gain);
+        near(stereo_out[2048 + 128 + i], -0.47 * gain);
+        near(stereo_out[3072 + 128 + i], -0.47 * gain);
+    }
+    paired.bytes[mask] = 1;
+    reject(chunks, "unsupported_dts_lbr_stereo_replacement", 4, 0x10);
+}
 } // namespace
 
 int main() {
@@ -316,4 +523,10 @@ int main() {
     grids();
     stereo();
     low_rate_pair();
+    reduced_grid(0x04, 32000, 32, 4, 7);
+    reduced_grid(0x08, 24000, 16, 2, 5);
+    reduced_grid(0x0c, 16000, 16, 4, 7);
+    reduced_grid(0x10, 12000, 8, 2, 5);
+    four_band_high();
+    replacements();
 }

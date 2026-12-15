@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "lbr_residual.hpp"
+#include "lbr_downmix.hpp"
 
 #include <bit>
 #include <cmath>
@@ -16,12 +17,15 @@ using Samples = std::span<float, 128>;
 // TS 102 114 Tables 9-20 and 9-24. The profile is per channel pair.
 // Reordering changes the destination band, not the quantizer in the coded slot.
 struct Profile {
-    unsigned bands, min_mono, max_mono, detail;
+    unsigned bands, clock_bands, min_mono, max_mono, detail;
     std::array<unsigned, 32> levels{};
 
-    Profile(unsigned count, unsigned channels, unsigned rate, unsigned bitrate) : bands(count) {
+    Profile(LbrClock clock, unsigned channels, unsigned rate, unsigned bitrate)
+        : bands(clock.coded_frames / 128), clock_bands(clock.frames / 128) {
+        // Coded rate / coded bands = source rate / (output frames / 128).
+        // Keep this ratio exact for 2/3 and 1/3 bandwidth streams.
         const auto base = 500 + 250 * channels;
-        const auto from_khz = [&](unsigned k) { return std::min(bands, bands * 2000 * k / rate); };
+        const auto from_khz = [&](unsigned k) { return std::min(bands, clock_bands * 2000 * k / rate); };
         min_mono = from_khz(2);
         max_mono = from_khz(14);
         detail = from_khz(bitrate >= 176 * base ? 24 : bitrate >= 100 * base ? 18 : 16);
@@ -31,7 +35,7 @@ struct Profile {
         const auto level = (code >> 3) & 7;
         const auto slope = code >> 6;
         for (unsigned b = 0; b < bands; ++b) {
-            const auto f = 12 * b * rate / (1000 * bands);
+            const auto f = 12 * b * rate / (1000 * clock_bands);
             const auto snr = 18000 / (f + 100 + 40 * slope) + 20 * level;
             levels[b] = snr <= 95 ? 1 : snr <= 140 ? 2 : snr <= 180 ? 3 : snr <= 230 ? 4 : 5;
         }
@@ -43,8 +47,10 @@ struct Profile {
             {1, 2, 5, 3, 0, 4, 6, 7}, {1, 2, 2, 5, 3, 0, 4, 6},
             {1, 2, 2, 6, 5, 3, 0, 4}, {1, 2, 2, 6, 5, 4, 0, 3}
         };
+        const auto peak = code & 7;
+        if (peak >= bands) throw "unsupported_dts_lbr_peak_band"sv;
         const auto base = levels;
-        for (unsigned i = 0; i < 8; ++i) levels[i] = base[source[code & 7][i]];
+        for (unsigned i = 0; i < std::min(bands, 8u); ++i) levels[i] = base[source[peak][i]];
     }
 };
 
@@ -182,12 +188,19 @@ unsigned unpack(Bits& bits, Samples out, const std::array<double, Base>& levels)
     return 128;
 }
 
-unsigned read_samples(Bits& bits, unsigned level, Samples samples) {
+unsigned read_samples(Bits& bits, unsigned level, Samples samples, const StereoDownmix::Sources& sources) {
     if (!bits.remaining()) return 0;
     const auto method = bits.read(1);
-    if (level == 2 && !method) return unpack(bits, samples, tables::residualLevels3);
-    if (level == 3) return unpack(bits, samples, tables::residualLevels5);
+    // TS 102 114 V1.3.1 §9.4.8.4. Replaced quarters still have a
+    // band coding method, but contribute no local sample bits.
+    if (std::ranges::find(sources, 0u) == sources.end()) return 128;
+    if ((level == 2 && !method) || level == 3) {
+        if (sources != StereoDownmix::Sources{}) throw "unsupported_dts_lbr_packed_replacement"sv;
+        if (level == 2) return unpack(bits, samples, tables::residualLevels3);
+        return unpack(bits, samples, tables::residualLevels5);
+    }
     for (unsigned i = 0; i < samples.size(); ++i) {
+        if (sources[i / 32]) continue;
         auto& x = samples[i];
         switch (level) {
             case 1:
@@ -264,6 +277,8 @@ struct Pair {
     Profile p;
     unsigned channels;
     std::span<float> output;
+    const StereoDownmix& downmix;
+    unsigned channel_start;
     std::array<ChannelData, 2> data{};
     std::array<unsigned, 32> ms{}, lr{};
     std::array<unsigned, 32> order{};
@@ -336,7 +351,7 @@ struct Pair {
         if (channels == 2 && !first) ms[b] = bits.read(8);
         if (second) lr[b] = bits.read(8);
         for (unsigned c = first; c < end; ++c) {
-            const auto count = read_samples(bits, p.levels[slot], band(c, b));
+            const auto count = read_samples(bits, p.levels[slot], band(c, b), downmix.sources(channel_start + c, b));
             if (count != 128 && !second && slot < 6) throw "truncated_dts_lbr_data"sv;
             data[c].coded[b] = count;
         }
@@ -385,6 +400,40 @@ struct Pair {
             }
         }
         end_of_layer(bits);
+    }
+
+    // ECS replaces time samples (V1.3.1 §9.4.8.4). Copy dequantized
+    // samples before applying each channel's scale grid (§9.6.3.6)
+    // and predictor. Local decoding skips exactly these quarters.
+    void distribute(std::span<float> planes, unsigned total) {
+        for (unsigned ch = 2; ch < total; ++ch) {
+            for (unsigned b = 0; b < p.bands; ++b) {
+                const auto sources = downmix.sources(ch, b);
+                for (unsigned q = 0; q < sources.size(); ++q) {
+                    if (!sources[q]) continue;
+                    const auto c = sources[q] - 1;
+                    if (data[c].coded[b] < 32 * (q + 1) || ((ms[b] | lr[b]) & (3u << (2 * q))))
+                        throw "unsupported_dts_lbr_replacement_source"sv;
+                    const auto dest = 128 * (ch * p.bands + b) + 32 * q;
+                    std::copy_n(band(c, b).begin() + 32 * q, 32, planes.begin() + dest);
+                }
+            }
+        }
+    }
+
+    void check_replacements() const {
+        for (unsigned b = 0; b < p.bands; ++b) {
+            for (unsigned c = 0; c < channels; ++c) {
+                const auto sources = downmix.sources(channel_start + c, b);
+                for (unsigned q = 0; q < sources.size(); ++q) {
+                    if (!sources[q]) continue;
+                    if (data[c].coded[b] < 128) throw "unsupported_dts_lbr_replacement_target"sv;
+                    if (((ms[b] | lr[b]) & (3u << (2 * q))) ||
+                        (channels == 2 && b >= p.min_mono && data[1].coded[b] < 128))
+                        throw "unsupported_dts_lbr_stereo_replacement"sv;
+                }
+            }
+        }
     }
 
     void reconstruct(unsigned c, unsigned b, std::minstd_rand& noise) {
@@ -441,22 +490,35 @@ struct Pair {
 } // namespace
 
 void Residual::decode(const Chunks& chunks, unsigned channels, unsigned rate, unsigned bitrate,
-                      std::span<float> output) {
-    const auto frames = static_cast<unsigned>(output.size() / channels);
-    const Profile profile(frames / 128, channels, rate, bitrate);
+                      std::span<float> output, LbrClock clock) {
+    if (!clock.frames) clock = lbr_clock(rate);
+    const auto frames = clock.coded_frames;
+    const Profile profile(clock, channels, rate, bitrate);
+    const StereoDownmix downmix(chunks[11], channels, profile.bands);
     history_.resize(channels);
     for (unsigned ch = 0; ch < channels; ch += 2) {
         const auto count = std::min(2u, channels - ch);
         const auto id = ch / 2;
         const auto g = chunks[48 + id], high = chunks[64 + id];
         const auto t1 = chunks[80 + id], t2 = chunks[96 + id];
-        Pair pair{profile, count, output.subspan(ch * frames, count * frames)};
+        Pair pair{profile, count, output.subspan(ch * frames, count * frames), downmix, ch};
+        // The high layer only uses bands 0 and 1. The first time-sample
+        // layer in Table 9-22 requires the grid through band 5.
+        if (profile.bands < 6 && !g.empty()) throw "unsupported_dts_lbr_short_grid"sv;
         if (!g.empty()) pair.grid1(Bits(g), ch == 0 ? channels - count : 0);
         if (!high.empty()) pair.high(Bits(high), rate);
         if ((!t1.empty() && (g.empty() || high.empty())) || (!t2.empty() && t1.empty()))
             throw "unsupported_dts_lbr_residual_layers"sv;
         if (!t1.empty()) pair.times1(Bits(t1));
         if (!t2.empty()) pair.times2(Bits(t2));
+
+        if (!chunks[11].empty()) {
+            if (!ch) {
+                pair.distribute(output, channels);
+                continue;
+            }
+            pair.check_replacements();
+        }
 
         if (!g.empty() || !high.empty()) {
             for (unsigned b = 0; b < profile.bands; ++b) {
