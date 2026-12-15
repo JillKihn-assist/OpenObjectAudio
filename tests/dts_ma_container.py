@@ -19,6 +19,7 @@ from dts_mp4_fixture import Track, pcm_track
 MA = "--dts-native-xll-core"
 HEIGHTS = "--dts-native-fixed-heights"
 CORE = "--dts-native-core"
+START = "--dts-start-at-xll"
 
 
 def track(path, rate, channels, *, construction=14, count=512):
@@ -122,10 +123,96 @@ class MasterAudio(unittest.TestCase):
         self.assertEqual([f["compatibility_fallback"] for f in frames], [True, False, False, False])
         if self.caps["dts_native_xll_core_seek"]:
             self.compare(mkv, MA, 2, 48000, reference[:-240 * 8], 512)
+            self.compare(mkv, MA, 2, 48000, reference[4096:-240 * 8], 512, START)
         prefix = self.root / "prefix.mkv"
         prefix.write_bytes(matroska_tracks([mkv_entry(2)], [(1, 0, coded[0], 0)]))
         self.assertFalse(self.run_cli("tracks", prefix)[0]["codec_supported"])
         self.run_cli("inspect", prefix, MA, reject=True)
+        self.run_cli("inspect", prefix, MA, START, reject=True)
+
+    def test_lossless_origin(self):
+        # AU 0 contributes only part of AU 1. At high rates the first
+        # delivered residual needs the Core filters warmed by AU 0.
+        cases = [("fixed", HEIGHTS, 48000, 512, 12)]
+        if self.caps["dts_native_x96"]:
+            cases.extend((f"ma-{hz}", MA, hz, 1024 if hz <= 96000 else 2048, 2)
+                         for hz in (64000, 88200, 96000, 128000, 176400, 192000))
+        for name, option, hz, count, channels in cases:
+            with self.subTest(stream=name):
+                raw = self.root / (name + "-split.dts")
+                original = self.root / (name + ".dts")
+                frames = hd(raw).samples
+                reference = self.reference(original, "dts-fixed-heights" if option == HEIGHTS else "dts-xll-core")
+                expected = clip(reference, count, 3 * count, channels)
+                mkv = self.root / "warmup.mkv"
+                mkv.write_bytes(matroska_tracks([mkv_entry(8 if channels == 12 else 2, hz)],
+                                [(1, 0, (frames[0] + frames[1], frames[2]), 0, "xiph", 32)]))
+                row, = self.run_cli("tracks", mkv)
+                self.assertEqual((row.get("dts_profile_option"), row.get("dts_start_option"),
+                                  row.get("channels"), row.get("xll_preroll_samples")),
+                                 (option, START, channels, count), row)
+                for src in (mkv, raw):
+                    self.run_cli("inspect", src, option, reject=True)
+                    header, first, second, end = self.run_cli("inspect", src, option, START)
+                    self.assertEqual((header["xll_preroll_aus"], header["xll_preroll_samples"]), (1, count))
+                    self.assertEqual([(f["au"], f["source_byte"], f["start_sample"]) for f in (first, second)],
+                                     [(1, len(frames[0]), count), (2, len(frames[0] + frames[1]), count * 2)])
+                    self.assertEqual(end["frames"], 2)
+                    if self.caps["dts_native_xll_core_seek"]:
+                        self.compare(src, option, channels, hz, expected, count, START)
+                if option == HEIGHTS and self.caps["dts_native_fixed_heights_binaural_seek"]:
+                    ears = self.render(raw, option, 2, hz, START, ears=True)
+                    self.assertEqual(len(ears), 2 * count * 8)
+                    self.compare(mkv, option, 2, hz, ears, count, START, ears=True)
+
+    def test_hidden_preroll(self):
+        # Start within AU 1. Edits already removed the entire wait, so
+        # selecting the requested profile alone must preserve all audible PCM.
+        for name, option, hz, count, channels in [("fixed", HEIGHTS, 48000, 512, 12),
+                                                   ("ma-192000", MA, 192000, 2048, 2)]:
+            if hz > 48000 and not self.caps["dts_native_x96"]:
+                continue
+            raw = self.root / (name + "-split.dts")
+            ref = self.reference(self.root / (name + ".dts"),
+                                 "dts-fixed-heights" if option == HEIGHTS else "dts-xll-core")
+            t = track(raw, hz, 8 if channels == 12 else 2, count=count)
+            scale = count // 512
+            # CodecDelay covers AU 0 and the first 1/3 ms of AU 1.
+            # Leading Block padding is shorter and overlaps the same cut.
+            mkv = self.root / "delay.mkv"
+            entry = mkv_entry(8 if channels == 12 else 2, hz, codec_delay_ns=11_000_000)
+            mkv.write_bytes(matroska_tracks([entry], [(1, 0, t.samples, -8_000_000, "xiph", 32)]))
+            row, = self.run_cli("tracks", mkv)
+            self.assertEqual(row.get("dts_profile_option"), option, row)
+            self.assertNotIn("dts_start_option", row)
+            if self.caps["dts_native_xll_core_seek"]:
+                self.compare(mkv, option, channels, hz, clip(ref, 528 * scale, 3 * count, channels),
+                             496 * scale)
+            src = self.root / "trimmed.mp4"
+            for fragmented in (False, True):
+                for begin in (511, 544):
+                    edits = ((begin, 400), (1040, 464))
+                    data, positions = movie(pcm_track(), replace(t, edits=edits), movie_clock=48000,
+                                            fragmented=fragmented, fragment_size=1)
+                    pack_into(">I", data, data.index(b"ddts") - 8, 48000 << 16)
+                    src.write_bytes(data)
+                    row = self.run_cli("tracks", src)[1]
+                    self.assertEqual(row["probe"], "first_lossless_access_unit")
+                    self.assertEqual(row.get("dts_start_option"), START if begin < 512 else None)
+                    opts = ("--stream", "1")
+                    if begin < 512:
+                        self.run_cli("inspect", src, option, *opts, reject=True)
+                        opts += (START,)
+                    header, first, second, _ = self.run_cli("inspect", src, option, *opts)
+                    self.assertEqual(header["xll_preroll_samples"], count)
+                    self.assertEqual([first["source_byte"], second["source_byte"]], positions[1][1:])
+                    if self.caps["dts_native_xll_core_seek"]:
+                        length = (begin + 400) * scale
+                        expected = clip(ref, max(begin, 512) * scale, length, channels) + clip(
+                            ref, 1040 * scale, 1504 * scale, channels)
+                        self.compare(src, option, channels, hz, expected, length - max(begin, 512) * scale, *opts)
+        invalid = subprocess.run([cli, "inspect", self.root / "core.dts", CORE, START], capture_output=True)
+        self.assertEqual(invalid.returncode, 2)
 
     def test_ma_clocks_and_edits(self):
         cases = [("ma-stereo", 48000, 512, 14, 2), ("ma-xch", 48000, 512, 15, 8),

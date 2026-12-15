@@ -277,10 +277,16 @@ int main(int argc, char** argv) {
                                             std::tuple{44100u, 8u, 7u, 1u},
                                             std::tuple{48000u, 13u, 13u, 2u}}) {
         for (bool upper : {false, true}) {
-            Bytes stream;
-            for (unsigned n = 0; n < 3; ++n)
-                mode1::append(stream, ma::high_rate_bed(base_code, code + upper, ref, upper, n == 1, n == 0));
-            write("ma-" + std::to_string(rate * (upper ? 4 : 2)) + ".dts", stream, 1);
+            Bytes stream, split;
+            std::array<Bytes, 3> units;
+            for (unsigned n = 0; n < units.size(); ++n) {
+                units[n] = ma::high_rate_bed(base_code, code + upper, ref, upper, n == 1, n == 0);
+                mode1::append(stream, units[n]);
+            }
+            for (const auto& au : pbr::split(units, 2, 4, code + upper, ref)) mode1::append(split, au);
+            const auto name = "ma-" + std::to_string(rate * (upper ? 4 : 2));
+            write(name + ".dts", stream, 1);
+            write(name + "-split.dts", split, 1);
         }
     }
     Bytes smoothed, ordinary;
@@ -348,7 +354,11 @@ int main(int argc, char** argv) {
     write("d0.dts", mode1::stream(1), 1);
     write("d1.dts", mode1::stream(2), 1);
     write("d3.dts", mode1::stream(4), 1);
-    write("fixed.dts", presentation(Heights::original), 3);
+    const auto fixed = presentation(Heights::original);
+    write("fixed.dts", fixed, 3);
+    Bytes fixed_split;
+    for (const auto& au : pbr::split(std::array{fixed, fixed, fixed})) mode1::append(fixed_split, au);
+    write("fixed-split.dts", fixed_split, 1);
     write("bed-only.dts", presentation(Heights::none), 1);
     write("core.dts", core(), 3);
     Bytes varying;

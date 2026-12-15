@@ -2,11 +2,10 @@
 #include "dts.hpp"
 #include "native_options.hpp"
 #include "packet_seek_source.hpp"
-#include "../dts/framer.hpp"
+#include "dts_raw.hpp"
 #include <ooa/dts_seek.hpp>
 
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <fstream>
 #include <sstream>
@@ -21,27 +20,6 @@ uint64_t number(std::string_view text) {
     if (result.ec != std::errc{} || result.ptr != end)
         throw std::invalid_argument("expected a nonnegative integer in --ranges");
     return n;
-}
-
-template<class Next, class Visit>
-void raw_units(std::ifstream &file, Next next, Visit visit) {
-    ooa::dts::Framer framer;
-    std::array<uint8_t, 32768> buffer;
-    std::span<const uint8_t> bytes;
-    for (;;) {
-        if (bytes.empty() && !file.eof()) {
-            file.read(reinterpret_cast<char *>(buffer.data()), buffer.size());
-            if (file.bad() || (file.fail() && !file.eof())) throw std::runtime_error("DTS input read failed");
-            bytes = std::span(buffer).first(static_cast<size_t>(file.gcount()));
-        }
-        const auto packet = next(framer, bytes);
-        if (packet.status == ooa::DtsProbeStatus::end) break;
-        if (packet.status == ooa::DtsProbeStatus::error)
-            throw std::runtime_error(std::string(packet.error) + " at byte " + std::to_string(packet.byte_offset));
-        bytes = bytes.subspan(packet.consumed_bytes);
-        if (packet.status == ooa::DtsProbeStatus::need_more) continue;
-        visit(packet);
-    }
 }
 
 ooa::DtsUhdSeekIndex build_uhd(const ooa_api_v1 &api, std::ifstream &file, const DtsTrack *track,
@@ -67,11 +45,13 @@ ooa::DtsUhdSeekIndex build_uhd(const ooa_api_v1 &api, std::ifstream &file, const
     } else {
         ooa::DtsUhdDirectoryProbe probe;
         ooa::DtsUhdDirectory directory;
-        raw_units(file, [&](auto &framer, auto bytes) { return framer.read_uhd(bytes, probe, directory); },
-                  [&](const auto &packet) {
-                      if (!index) create(directory.sample_rate);
-                      index->append(packet.byte_offset, packet.unit);
-                  });
+        DtsRawInput raw(file);
+        for (;;) {
+            const auto packet = raw.next([&](auto &framer, auto bytes) { return framer.read_uhd(bytes, probe, directory); });
+            if (packet.unit.empty()) break;
+            if (!index) create(directory.sample_rate);
+            index->append(packet.byte_offset, packet.unit);
+        }
     }
     if (!index || !index->decoded_frames()) throw std::runtime_error("DTS-UHD input produced no frames");
     index->finish();
@@ -196,6 +176,7 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     // Native channel beds take their clock from the first AU.
     if (options.hd->kind == DtsHdKind::objects) create(48000);
     std::optional<PacketSeekSource> packets;
+    auto leading = options.xll_start.units;
     if (hd) {
         if (hd->container().matroska()) packets.emplace(source, true);
         for (;;) {
@@ -203,19 +184,33 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
             if (unit.empty()) break;
             if (!index) create(hd->sample_rate());
             if (packets && !hd->packet_offset()) packets->add(hd->container().packet_position(), hd->packet());
+            if (leading) {
+                index->preroll(hd->source_offset(), unit);
+                --leading;
+                continue;
+            }
             if (index->append(hd->source_offset(), unit).sample_count != hd->current_frames())
                 throw std::runtime_error("decoded DTS-HD frame disagrees with track clock");
-            for (const auto &slice : hd->windows()) {
+            for (auto slice : hd->windows()) {
+                // Container windows are absolute. The index starts at the
+                // first delivered AU, even when edits cut into that AU.
+                slice.begin -= reader.start_sample;
+                slice.end -= reader.start_sample;
                 if (!windows.empty() && windows.back().end == slice.begin) windows.back().end = slice.end;
                 else windows.push_back(slice);
             }
         }
     } else {
-        raw_units(source, [](auto &framer, auto bytes) { return bytes.empty() ? framer.finish() : framer.push(bytes); },
-                  [&](const auto &packet) {
-                      if (!index) create(dts_hd_unit(packet.unit, options.express_presentation).output_rate(options.hd->kind));
-                      index->append(packet.byte_offset, packet.unit);
-                  });
+        DtsRawInput raw(source);
+        for (;;) {
+            const auto packet = raw.next();
+            if (packet.unit.empty()) break;
+            if (!index) create(dts_hd_unit(packet.unit, options.express_presentation).output_rate(options.hd->kind));
+            if (leading) {
+                index->preroll(packet.byte_offset, packet.unit);
+                --leading;
+            } else index->append(packet.byte_offset, packet.unit);
+        }
     }
     if (!index || !index->decoded_frames()) throw std::runtime_error("DTS-HD input produced no frames");
     index->finish();

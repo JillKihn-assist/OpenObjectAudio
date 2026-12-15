@@ -241,7 +241,7 @@ void check_static_rows(const std::filesystem::path& dir, ooa_render_config confi
 #endif
 
 #if OOA_ABI_MINOR >= 39
-void check_pbr_seek(const std::filesystem::path& dir, ooa_render_config config, unsigned rate) {
+void check_pbr_seek(const std::filesystem::path& dir, ooa_render_config config, unsigned rate, unsigned origin) {
     std::ifstream file(dir / (rate == 48000 ? "objects-pbr.dtsuhd" : "objects-192000-pbr.dtsuhd"), std::ios::binary);
     const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>{file}, {});
     Bytes remaining(data);
@@ -257,23 +257,34 @@ void check_pbr_seek(const std::filesystem::path& dir, ooa_render_config config, 
     };
     for (unsigned au = 0; au < packets.size(); ++au) {
         packets[au] = take_packet(remaining);
+        if (au < origin) {
+            index.preroll(offset(au), packets[au]);
+            require(index.frames() == 0);
+            continue;
+        }
         const auto decoded = index.append(offset(au), packets[au],
             [&](const ooa_render_result& r, Audio pcm, unsigned first, unsigned count) {
-                require(r.start_sample == au * samples && !first && count == samples);
+                require(r.start_sample == (au - origin) * samples && !first && count == samples);
                 check_audio(au, pcm);
             });
         require(decoded.sample_count == samples && decoded.signal_count == (au < 3 ? 0u : 2u));
         const auto& d = index.last_uhd_info();
         require(d.access_unit_bytes == packets[au].size() && d.uhd_pbr.enabled && d.uhd_pbr.muted == (au < 3));
-        require(index.frames() == (au + 1) * samples);
+        require(index.frames() == (au + 1 - origin) * samples);
+        if (au == origin) {
+            try {
+                index.preroll(offset(0), packets[0]);
+                require(false);
+            } catch (const std::logic_error&) {}
+        }
     }
     index.finish();
-    require(remaining.empty() && index.frames() == packets.size() * samples);
+    require(remaining.empty() && index.frames() == (packets.size() - origin) * samples);
 
     auto epoch = config.epoch;
     const auto replay = [&](unsigned start, unsigned length) {
-        unsigned packet = start / samples, cursor = start;
-        require(index.checkpoint_frame(start) == packet * samples);
+        unsigned packet = origin + start / samples, cursor = start;
+        require(index.checkpoint_frame(start) == (packet - origin) * samples);
         std::uint64_t bytes = 0;
         ++epoch;
         const auto cost = index.read(start, length, epoch, [&](std::uint64_t at, std::span<std::uint8_t> dst) {
@@ -284,14 +295,16 @@ void check_pbr_seek(const std::filesystem::path& dir, ooa_render_config config, 
             bytes += src.size();
         }, [&](const ooa_render_result& r, Audio pcm, unsigned first, unsigned take) {
             require(r.epoch == epoch && r.start_sample + first == cursor && take && first + take <= samples);
-            check_audio(cursor / samples, pcm);
+            check_audio(origin + cursor / samples, pcm);
             cursor += take;
         });
         require(cursor == start + length && cost.bytes_read == bytes && cost.preroll_frames == start % samples);
     };
     // AU 7 transmits only the last four audio bytes. Its snapshot must
     // already own the rest. Earlier reads also resume inside acquisition.
-    replay(7 * samples + 1, samples - 1);
+    replay((7 - origin) * samples + 1, samples - 1);
+    replay(0, (8 - origin) * samples);
+    if (origin) return;
     replay(2 * samples + 1, 3 * samples);
     replay(5 * samples - 1, samples + 2);
     replay(7 * samples, 1);
@@ -391,8 +404,10 @@ int main(int argc, char** argv) try {
 #endif
 #if OOA_ABI_MINOR >= 39
     if (api.abi_minor >= 39) {
-        check_pbr_seek(argv[1], config, 48000);
-        check_pbr_seek(argv[1], config, 192000);
+        for (unsigned origin : {0u, 3u, 7u}) {
+            check_pbr_seek(argv[1], config, 48000, origin);
+            check_pbr_seek(argv[1], config, 192000, origin);
+        }
     }
 #endif
     ooa_capability_query query{};

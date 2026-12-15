@@ -201,7 +201,24 @@ ooa render movie.mkv --stream 1 --dts-native-fixed-heights --target 7.1.4 -o hei
 
 两种呈现均支持裸流、MKV、普通和分片 MP4。MP4 的 `dtsh` 按[表 E-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=282) 校验构造号 14、15、16（Core、内嵌 XCh、内嵌 X96 分别搭配 XLL）、帧时长及 XLL 声道组。容器时钟描述完整资产，编辑和跳转按选定呈现的输出采样率计算。对同一段 512 个 48 kHz Core 样本，96/24 输出 1,024 个 96 kHz 样本，双频带 MA 输出 2,048 个 192 kHz 样本。
 
-`ooa capabilities` 分别给出 `dts_native_xll_core_seek` 和 `dts_native_fixed_heights_seek`，双耳对应后缀为 `_binaural_seek`，限 48 kHz。原生索引保存读取器和渲染器快照。[文件测试](../../tests/dts_ma_container.py)核对多段编辑、逆序与重复读取、起始等待和错误轨道声明。固定高度或高采样率主床若需先等待 XLL，使用宿主 `dts_preroll` 或 `ooa_streams decode` 的 `--preroll N` 覆盖等待期。
+`ooa capabilities` 分别给出 `dts_native_xll_core_seek` 和 `dts_native_fixed_heights_seek`，双耳对应后缀为 `_binaural_seek`，限 48 kHz。原生索引保存读取器和渲染器快照。[文件测试](../../tests/dts_ma_container.py)核对多段编辑、逆序与重复读取、起始等待和错误轨道声明。固定高度和高采样率主床的起始等待可由[宿主索引](../HOST_API.md#dts-hd-的-c20-索引)或文件工具预卷。
+
+### 从首个无损帧起播
+
+带 Core 的 DTS-HD 音轨可能把一个 XLL 帧分在多个访问单元（AU）中传输。默认的同采样率 MA 主床和动态对象路径会先播放兼容声道。只需无损段时，在 `ooa inspect` 或 `ooa render` 中选用 `--dts-start-at-xll`。此选项适用于 `--dts-native-xll-core`、`--dts-native-fixed-heights` 和 `--dts-native-objects`。
+
+```sh
+ooa tracks movie.mkv
+ooa render movie.mkv --stream 1 --dts-native-fixed-heights --dts-start-at-xll --target 7.1.4 -o heights.wav
+ooa inspect concert.dtshd --dts-native-xll-core --dts-start-at-xll
+```
+
+固定高度要求四路高度信号齐备，高采样率 MA 主床要求解码时钟稳定。两者需要预卷时，`tracks` 会在实际试解后报告 `xll_preroll_aus` 和 `xll_preroll_samples`。后者按无损输出采样率计，覆盖剪辑前的完整等待期。
+
+- MP4 编辑、MKV 的 CodecDelay 或 DiscardPadding 已裁去全部等待段时，工具自动预卷，保留剪辑中的每个样本。
+- 剪辑包含等待段时，目录会额外给出 `dts_start_option`。将它和 `dts_profile_option` 一同传入命令行，明确同意省略片头的兼容声道音频。需要保留这段音频时可选择 `--dts-native-core` 导出完整兼容声道。
+
+预卷按码流的实际同步与切流顺序建立解码历史。报告保留原始 AU 序号、字节位置与样本时钟，`--ranges` 从剪辑后的首个输出样本起计。双耳滤波从首个交付帧开始。该选项只改变起点，播放中途的切流继续使用各呈现原有的规则。
 
 ## XLL 跨包缓冲
 

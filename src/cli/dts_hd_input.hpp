@@ -29,9 +29,15 @@ struct DtsHdUnit {
     }
 };
 DtsHdUnit dts_hd_unit(std::span<const uint8_t> bytes, std::optional<unsigned> presentation = {});
-// For split XLL frames, classify the first complete payload before
-// selecting the decoder that will verify the track from the beginning.
-DtsHdKind first_xll_presentation(const std::filesystem::path &path, unsigned stream);
+// Measure the prefix on the lossless clock, before edits. An edit can
+// already exclude every compatible-only sample from the presentation.
+struct DtsXllStart {
+    DtsHdKind kind{};
+    uint64_t units{}, bytes{};
+    int64_t samples{};
+    bool audible{};
+};
+DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optional<unsigned> stream);
 
 // The demuxer counts complete AUs before distributing Matroska padding.
 // The scene reader consumes one AU at a time, keeping the packet location
@@ -42,6 +48,9 @@ class DtsHdInput {
                std::optional<unsigned> presentation = {}, std::optional<DtsHdKind> selected = {});
     unsigned sample_rate() const { return input_.sample_rate(); }
     unsigned current_frames() const { return frames_; }
+    bool needs_xll_preroll(DtsHdKind selected) const {
+        return pending_xll_ && (selected == DtsHdKind::fixed_heights || (selected == DtsHdKind::ma && high_rate_));
+    }
     std::span<const uint8_t> next();
     const TimedAudioInput &container() const { return input_; }
     std::span<const uint8_t> packet() const { return packet_; }
@@ -55,7 +64,7 @@ class DtsHdInput {
     const std::vector<Window> &windows() const { return windows_; }
 
   private:
-    bool variable_clock_{};
+    bool variable_clock_{}, pending_xll_{}, high_rate_{};
     unsigned frames_{};
     TimedAudioInput input_;
     std::span<const uint8_t> packet_, remaining_;

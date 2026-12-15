@@ -103,6 +103,32 @@ class BufferedXll(unittest.TestCase):
         frames = self.inspect(src)
         self.assertEqual([r["compatibility_fallback"] for r in frames], [True, True, False])
         self.assertEqual([len(r["signal_ids"]) for r in frames], [6, 6, 17])
+        # The initial stream's partial frame was abandoned. A single
+        # delay value from its first header cannot locate the first scene.
+        header, first, end = rows(self.invoke(cli, "inspect", src, OBJECTS, "--dts-start-at-xll"))
+        self.assertEqual((header["xll_preroll_aus"], header["xll_preroll_samples"]), (2, 1024))
+        self.assertEqual(first, frames[2])
+        self.assertEqual(end["frames"], 1)
+
+    def test_object_preroll_and_seek(self):
+        if not (self.caps["dts_native_hd_seek"] and self.caps["scene_adapt_bed"]):
+            self.skipTest("native object seek unavailable")
+        option = "--dts-start-at-xll"
+        original, _ = self.render(self.raw, "5.1")
+        for src, (_, windows) in self.sources.items():
+            with self.subTest(source=src.name):
+                pcm, report = self.render(src, "5.1", option)
+                expected = b"".join(clip(original, max(a, 512), b, 6) for a, b in windows)
+                self.assertTrue(pcm == expected, "object audio changed after initial preroll")
+                frames = [r for r in report if r["type"] == "frame"]
+                self.assertEqual((frames[0]["au"], frames[0]["start_sample"]), (1, 512))
+                self.assertEqual([r["au"] for r in frames if r["hd_core_residual"]], [2])
+                schedule = self.work / "origin.tsv"
+                schedule.write_text("505 27\n0 33\n1000 220\n0 33\n", encoding="ascii")
+                actual, report = self.render(src, "5.1", option, "--ranges", schedule, "--interval", "512")
+                self.assertEqual(actual, clip(pcm, 505, 532, 6) + clip(pcm, 0, 33, 6) +
+                                 clip(pcm, 1000, 1220, 6) + clip(pcm, 0, 33, 6))
+                self.assertEqual(report[0]["xll_preroll_samples"], 512)
 
     def test_buffer_declared_before_first_split(self):
         track = hd(self.work / "d4-pbr-prefetch.dts")
@@ -125,12 +151,13 @@ class BufferedXll(unittest.TestCase):
         data[data.rindex(bytes.fromhex("0334388c4f")) - 1] ^= 1
         src = self.work / "corrupt.mp4"
         src.write_bytes(data)
-        result = subprocess.run([cli, "inspect", src, OBJECTS], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 1)
-        error, = (json.loads(line) for line in result.stderr.splitlines() if line.startswith("{"))
         offsets, _ = self.sources[self.work / "fragmented.mp4"]
-        self.assertEqual((error["status"], error["au"], error["sample"], error["byte"]),
-                         (-6, 7, 7 * 512, offsets[-1]))
+        for opts in ((), ("--dts-start-at-xll",)):
+            result = subprocess.run([cli, "inspect", src, OBJECTS, *opts], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            error, = (json.loads(line) for line in result.stderr.splitlines() if line.startswith("{"))
+            self.assertEqual((error["status"], error["au"], error["sample"], error["byte"]),
+                             (-6, 7, 7 * 512, offsets[-1]))
 
     def test_probe_and_assignment(self):
         reference = self.inspect(self.whole)

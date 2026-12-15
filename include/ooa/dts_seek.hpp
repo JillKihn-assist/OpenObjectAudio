@@ -232,7 +232,6 @@ protected:
                 ++channels_;
             }
         }
-        points_.push_back({0, 0, clone(live_, config.epoch)});
     }
 
 public:
@@ -242,6 +241,25 @@ public:
     [[nodiscard]] const ooa_dts_info& last_uhd_info() const noexcept requires (!Hd) { return last_uhd_; }
 
     struct PacketInfo { std::uint32_t sample_count, signal_count; };
+
+    // Prime a cloneable reader before its first indexed AU. As with
+    // dts_preroll, the supplied byte and sample origins refer to the first
+    // regular AU. Preroll packets never enter the range address space.
+    void preroll(std::uint64_t offset, std::span<const std::uint8_t> packet) {
+        require_live();
+        if (!packets_.empty()) throw std::logic_error("DTS preroll must precede append");
+        if (history_) throw std::logic_error("DTS preroll requires a cloneable reader");
+        if constexpr (!Hd) {
+            if (api_.abi_minor < 39) throw std::logic_error("DTS-UHD preroll requires ABI 1.39");
+        }
+        if (packet.empty() || packet.size() > UINT32_MAX)
+            throw std::invalid_argument("invalid DTS preroll access unit");
+        const auto status = api_.dts_preroll(live_.reader.get(), packet.data(), static_cast<std::uint32_t>(packet.size()));
+        if (status != OOA_OK) {
+            auto worker = std::move(live_);
+            check_packet(status, worker.reader, offset);
+        }
+    }
 
     // The visitor borrows (result, interleaved block, first, count).
     // Sequential delivery includes the leading delay and full filter tail.
@@ -254,7 +272,8 @@ public:
         require_live();
         if (packet.empty() || packet.size() > UINT32_MAX || offset > UINT64_MAX - packet.size())
             throw std::invalid_argument(Hd ? "invalid DTS-HD access unit extent" : "invalid DTS-UHD access unit extent");
-        if (limit_ > 1 && frames_ - points_.back().frame >= interval_) save();
+        // Capture pending XLL bytes and Core filter history at output zero.
+        if (points_.empty() || (limit_ > 1 && frames_ - points_.back().frame >= interval_)) save();
         ooa_frame_info decoded{};
         ooa_render_result result{};
         try {
@@ -513,7 +532,8 @@ private:
 } // namespace detail
 
 // ABI 1.10. Clone both workers at each checkpoint. Packet offsets can refer
-// directly to interleaved MP4 samples in the caller's source.
+// directly to interleaved MP4 samples in the caller's source. With ABI
+// 1.39, preroll can retain XLL and object history before frame zero.
 class DtsUhdSeekIndex : public detail::DtsSeekIndex<false> {
 public:
     explicit DtsUhdSeekIndex(ooa_render_config config, std::uint64_t interval = 24000,

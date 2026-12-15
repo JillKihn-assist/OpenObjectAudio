@@ -87,7 +87,7 @@ inline Bytes packet(View core, View data, Header h = {}) {
 // AU 0 primes XLL. AU i completes XLL i against Core i, then starts
 // XLL i+1. The last AU carries only a continuation, without another sync.
 inline std::vector<Bytes> split(std::span<const Bytes> ordinary, unsigned channels = 8,
-                                std::size_t prefix = 0) {
+                                std::size_t prefix = 0, unsigned rate_code = 12, unsigned reference_clock = 2) {
     std::vector<Bytes> packets;
     View tail;
     for (std::size_t i = 0; i < ordinary.size(); ++i) {
@@ -102,7 +102,8 @@ inline std::vector<Bytes> split(std::span<const Bytes> ordinary, unsigned channe
             tail = next.subspan(count);
         }
         packets.push_back(packet(carrier(ordinary[i]), data, {.channels = channels, .static_fields = i == 0,
-                                 .sync = sync, .delay = 1, .offset = offset}));
+                                 .sync = sync, .delay = 1, .offset = offset, .rate_code = rate_code,
+                                 .reference_clock = reference_clock}));
     }
     return packets;
 }

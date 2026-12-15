@@ -106,6 +106,7 @@ void usage() {
                  "--dts-native-xll selects a standalone DTS-HD lossless bed without a Core substream.\n"
                  "--dts-native-xll-core decodes the DTS-HD MA bed using the Core reference where required.\n"
                  "--dts-native-fixed-heights requires the verified four-channel height extension for 7.1.4.\n"
+                 "--dts-start-at-xll starts a native Core-backed XLL presentation at its first lossless AU.\n"
                  "--dts-native-express [--presentation N] selects an ExSS 0 DTS Express channel bed.\n"
                  "--dts-native-express-stereo [--presentation N] selects the asset's embedded stereo pair.\n"
                  "For multiple presentations or assets, select a zero-based presentation (0-7).\n"
@@ -240,6 +241,7 @@ Options parse(int argc, char **argv) {
         flags.add_options()("stream", po::value<int>(), "zero-based container stream index");
     if (inspect || render) {
         flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id or DTS Express presentation")(
+            "dts-start-at-xll", po::bool_switch(&o.dts.start_at_xll), "preroll initial compatible-only AUs")(
             "dts-uhd", "read DTS-UHD XLL scenes")(
             "dts-uhd-presentation", po::value<int>(), "zero-based ordinal among selectable DTS-UHD presentations")(
             "dts-source-index", po::value<std::string>(), "DTS-UHD type 7 source index width")(
@@ -313,6 +315,10 @@ Options parse(int argc, char **argv) {
         o.dts.hd = &profile;
         o.dts_scene = true;
     }
+    if (o.dts.start_at_xll && (!o.dts.hd || (o.dts.hd->presentation != OOA_DTS_NATIVE_XLL_CORE_V1 &&
+        o.dts.hd->presentation != OOA_DTS_NATIVE_FIXED_HEIGHTS_V1 &&
+        o.dts.hd->presentation != OOA_DTS_NATIVE_HD_OBJECTS_V1)))
+        throw po::error("--dts-start-at-xll requires --dts-native-xll-core, --dts-native-fixed-heights or --dts-native-objects");
     if (vars.count("dts-uhd-presentation")) {
         if (vars.count("dts-object"))
             throw po::error("--dts-uhd-presentation and --dts-object are mutually exclusive");
@@ -499,8 +505,11 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
     try {
         DtsHdInput hd(path, stream);
         auto unit = dts_hd_unit(hd.next());
-        if (unit.kind == DtsHdKind::pending_xll)
-            unit.kind = first_xll_presentation(path, stream);
+        DtsXllStart start;
+        if (unit.kind == DtsHdKind::pending_xll) {
+            start = first_xll_presentation(path, stream);
+            unit.kind = start.kind;
+        }
         if (unit.requires_presentation())
             return describe_express_presentations(path, api, hd, unit.presentations, row);
         // Object tracks advertise the compatibility mix. Channel readers expose the decoded bed.
@@ -526,11 +535,17 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
             try {
                 DtsOptions options;
                 options.hd = profile;
+                if (hd.needs_xll_preroll(profile->kind)) options.xll_start = start;
                 const auto first = read_dts_scene(api, path, 1, nullptr, options, {}, &hd);
                 row["codec_supported"] = true;
                 row["probe"] = first.delayed ? "first_lossless_access_unit" : "first_access_unit";
                 row["channels"] = first.channels;
                 row["sample_rate"] = first.sample_rate;
+                if (options.xll_start.units) {
+                    row["xll_preroll_aus"] = start.units;
+                    row["xll_preroll_samples"] = start.samples;
+                    if (start.audible) row["dts_start_option"] = "--dts-start-at-xll";
+                }
                 if (unit.kind == DtsHdKind::dual_mono)
                     row["dts_mono_options"] = json::array{std::string("--") + mono_a.option,
                                                           std::string("--") + mono_b.option};
@@ -1456,6 +1471,13 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
     const auto *track = movie ? &dts_track(*movie, options.stream) : nullptr;
     std::optional<DtsHdInput> hd;
     if (container) hd.emplace(options.input, options.stream, options.dts.express_presentation, options.dts.hd->kind);
+    if (options.dts.start_at_xll || (hd && hd->needs_xll_preroll(options.dts.hd->kind))) {
+        auto &start = options.dts.xll_start;
+        start = first_xll_presentation(options.input, hd ? std::optional(hd->container().stream_index()) : std::nullopt);
+        if (start.audible && !options.dts.start_at_xll)
+            throw std::runtime_error("this presentation needs XLL preroll; use --dts-start-at-xll to omit the "
+                                     "initial " + std::to_string(start.samples) + " samples or select compatible Core");
+    }
     Consumer(api, options).run_dts_scene(track, movie ? movie->movie_timescale : 0, hd ? &*hd : nullptr);
     return 0;
 }

@@ -2,6 +2,7 @@
 #include "dts_hd_input.hpp"
 #include "media.hpp"
 #ifdef OOA_CLI_DTS
+#include "dts_raw.hpp"
 #include "../dts/hd_layout.hpp"
 #include "../dts/hd_objects.hpp"
 #include "../dts/height.hpp"
@@ -137,19 +138,36 @@ DtsHdUnit dts_hd_unit(std::span<const uint8_t> bytes, std::optional<unsigned> pr
     return inspect(bytes, 0, 0, presentation);
 }
 
-DtsHdKind first_xll_presentation(const std::filesystem::path &path, unsigned stream) {
+DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optional<unsigned> stream) {
 #ifdef OOA_CLI_DTS
-    DtsHdInput probe(path, stream);
+    std::optional<DtsHdInput> probe;
+    std::ifstream file;
+    DtsRawInput raw(file);
+    if (stream) probe.emplace(path, stream);
+    else file.open(path, std::ios::binary);
+    DtsXllStart start;
     ooa::dts::XllBedDecoder decoder;
     try {
         for (;;) {
-            const auto bytes = probe.next();
+            const auto bytes = probe ? probe->next() : raw.next().unit;
             if (bytes.empty()) throw std::runtime_error("DTS track ended before the first lossless XLL frame");
             auto unit = ooa::inspect_dts_access_unit(bytes, true);
+            if (!unit.has_core()) throw std::runtime_error("expected a Core-backed XLL presentation");
             auto exss = bytes.subspan(unit.exss_offset);
             if (const auto error = decoder.select(unit, exss); !error.empty())
                 throw std::runtime_error(std::string(error));
-            if (!decoder.waiting()) return xll_kind(unit.hd.assets[0].xll);
+            if (!decoder.waiting()) {
+                start.kind = xll_kind(unit.hd.assets[0].xll);
+                return start;
+            }
+            const auto &layout = decoder.layout();
+            const auto frames = ooa::dts::exss_samples(layout.duration, layout.clock, layout.rate);
+            if (!frames || !layout.matches(unit, *frames, layout.rate))
+                throw std::runtime_error("DTS-HD preroll duration mismatch");
+            start.audible |= !probe || !probe->windows().empty();
+            start.samples += *frames;
+            start.bytes += bytes.size();
+            ++start.units;
         }
     } catch (std::string_view error) {
         throw std::runtime_error(std::string(error));
@@ -173,6 +191,8 @@ DtsHdInput::DtsHdInput(const std::filesystem::path &path, std::optional<unsigned
                      !(unit.core_clock && unit.core_rate == track_rate))
                      throw std::runtime_error("DTS-HD access unit disagrees with the track sample rate");
                  variable_clock_ = unit.core_clock;
+                 pending_xll_ = unit.kind == DtsHdKind::pending_xll;
+                 high_rate_ = unit.rate != unit.core_rate;
                  const auto hz = unit.output_rate(selected.value_or(unit.kind));
                  const auto count = hz == unit.rate ? unit.frames : unit.core_frames * (hz / unit.core_rate);
                  TimedAudioInput::AuClock clock{hz, count};

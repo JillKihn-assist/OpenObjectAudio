@@ -244,7 +244,9 @@ ABI 1.16 在 `ooa_dts_info.hd_au_flags` 中逐帧报告两项信息。宿主在�
 
 安装的 [`ooa/dts_seek.hpp`](../include/ooa/dts_seek.hpp) 提供 `ooa::DtsHdSeekIndex`。DCA 对象呈现使用 ABI 1.16，`OOA_DTS_NATIVE_HD_OBJECTS_V1` 使用 ABI 1.17。原生 Core、[带 Core 的 XLL 主床和固定 7.1.4](formats/dts.md#带-core-的无损声道床与固定高度)索引使用 ABI 1.18，要求读取器支持 `OOA_DTS_NATIVE_CORE | OOA_SCENE_CLONEABLE`。ES 与 96/24 使用 ABI 1.19，双单声道与终止帧使用 ABI 1.41。原生 HRA 使用 ABI 1.20，Express 默认使用 ABI 1.21，显式指定节目使用 ABI 1.24，内嵌立体声使用 ABI 1.40，独立 XLL 使用 ABI 1.25。在工作线程通过 `OOA_CAP_DTS_DECODE` 确认所选呈现。另用 `OOA_SCENE_CLONEABLE` 查询目标的 `OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。构造函数接收场景渲染配置、HD 读取配置、检查点间隔和数量上限。读取配置使用 `OOA_ACCESS_UNIT`，epoch 由渲染配置指定。HD 对象为 48 kHz。HRA 用 `OOA_DTS_NATIVE_HRA_V1`，按解码时钟设置渲染采样率，普通声道床为 44.1 或 48 kHz，带 X96 的声道床分别为 88.2 或 96 kHz。Express 用 `OOA_DTS_NATIVE_EXPRESS_V1`，按所选节目的采样率创建索引，检查点保留音调尾部、预测、重叠和低频历史。双耳目标限 48 kHz。HRA 的检查点保存读取器与渲染器快照，包含后环绕预测、合成滤波及低频历史。按解码顺序调用 `append(offset, au)`，结束时调用 `finish()`。
 
-`read(start, count, epoch, read_at, visit)` 使用相对首个 AU 的样本序号。容器编辑由宿主处理。传给 `read_at` 的偏移沿用 `append` 的值，允许离散的文件位置。它与读取配置的连续字节起点分开。回调恰好填写一个完整 AU。输出回调与下文的 UHD 索引一致。
+`read(start, count, epoch, read_at, visit)` 使用相对首个 `append` 的样本序号。容器编辑由宿主处理。传给 `read_at` 的偏移沿用 `append` 的值，允许离散的文件位置。它与读取配置的连续字节起点分开。回调恰好填写一个完整 AU。输出回调与下文的 UHD 索引一致。
+
+使用可复制的原生读取器时，可在首次 `append` 前按顺序调用 `index.preroll(offset, au)`。每次提交一个完整 AU，`offset` 用于定位预卷错误。`ooa_dts_config.start_sample` 和 `source_byte_offset` 指向首个正式 AU。预卷只推进解码器，首个检查点保留预取的字节、Core 合成滤波与对象历史。区间回读从检查点恢复，宿主只需为正式 AU 提供 `read_at` 数据。DCA 等依靠重放恢复的读取器无法保存该起点。预卷解码出错后重新建表。
 
 返回值中的 `preroll_frames` 从渲染检查点计到目标样本。`decoder_preroll_frames` 只统计检查点前为恢复解码状态提交的 PCM 帧数，包含冷启动逆折叠超出范围后从头重放的开销。`bytes_read` 统计全部已读编码字节。索引在 ABI 1.18 及以上查询原生克隆能力。可用时，检查点同时保留读取器和渲染器，`decoder_preroll_frames` 为 0。旧版与 DCA 路径按 AU 重放，遇到 Core 差值时可能需要回到流首。
 
@@ -495,6 +497,7 @@ const auto cost = index.read(start, count, epoch, read_at,
     });
 ```
 
+- ABI 1.39 起，`DtsUhdSeekIndex::preroll(offset, au)` 可在首次 `append` 前建立[对象预测与 XLL 预取状态](#dts-uhd-对象预卷)。首个正式 AU 对应样本 0。预卷期间的渲染器保持初始状态。[宿主测试](../tests/dts_uhd_seek_host.cpp)以 48 和 192 kHz 检查等待期结束及末帧跨包两种起点。
 - `read_at(uint64_t offset, std::span<uint8_t> bytes)` 应填满整个区间，读取失败时抛出异常。请求的起点与长度以编辑前的 PCM 帧计。返回的 `preroll_frames` 为检查点到起点的距离，`bytes_read` 为重放实际读取的压缩字节数。
 - `append` 与 `finish` 可接收同样的回调，同步交付含延迟和完整尾音的顺序输出。回调中的 PCM 只在本次调用内有效。每次调用串行执行。
 - `decoded_frames()` 返回已解码的长度。构建期间，`frames()` 是已扣除待输出延迟的可读前缀。调用 `finish()` 后可读至原始 PCM 末尾。`read` 会补偿延迟并从排空块取回末端样本。
@@ -714,6 +717,8 @@ CLI 的原生扬声器目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1
 双耳渲染按 256 样本分块。CLI 补偿 255 个样本的渲染延迟（`segment.delay_samples` 和 `delay_compensated=true`），WAVE 与同一输入的原生扬声器输出等长。裸流保留解码器的前导和尾部时长，容器取 `codec_valid` 与包裁剪区间的交集。`frame.render` 保留 C 接口返回的帧时钟与有效区间。每块 PCM 的首样本对应源时钟上的 `start_sample - delay_samples`，所以 `written` 可包含上一帧的样本。每次配置结束时，`tail.samples` 记录渲染器实际排空的长度，`tail.written` 只列出补齐导出范围所需的切片。
 
 `ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。AC-3/E-AC-3 的 `codec_supported` 表示编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。DTS-UHD 和 DTS-HD 轨试解首个访问单元时报告 `probe=first_access_unit`。原生 HD 对象、带 Core 的 MA 主床或独立 XLL 有起始等待时试解到首个实际 XLL 输出帧并报告 `probe=first_lossless_access_unit`。DTS-HD 的 `dts_profile_option` 给出可传给 `inspect` 或 `render` 的读取选项。`channels` 对 MA 主床、固定高度、独立 XLL、HRA 与 Express 表示解码声道数，对 HD 对象表示兼容声道床的声道数。MOV 和 MP4 的 DTS 轨缺少可核对的资产声明和解码结果时，`channels` 为 `null`。
+
+带 Core 的 MA 与固定高度轨若返回 `dts_start_option`，从首个无损帧导出时须一并提供此选项。等待段已由容器剪辑完全裁去时自动预卷。实际预卷的 AU 数与样本数见 [XLL 起播规则](formats/dts.md#从首个无损帧起播)。
 
 [Core 轨道](formats/dts.md#core-文件选轨和跳转)按实际码流区分普通声道、内嵌 XCh 与 X96。双单声道的 `dts_mono_options` 列出两个独立选项，`channels` 表示每个选项的输出声道数。解码终止帧时，`inspect` 报告 `core_padding_samples`。
 

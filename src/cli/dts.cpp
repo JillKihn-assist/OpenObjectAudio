@@ -2,6 +2,7 @@
 #include "dts.hpp"
 #include <ooa/dts_seek.hpp>
 #ifdef OOA_CLI_DTS
+#include "dts_raw.hpp"
 #include <ooa/dts_uhd_directory.hpp>
 #endif
 #include <algorithm>
@@ -258,6 +259,10 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
         row["time_base"] = json::array{num, den};
         row["export_extent"] = "container_packet_intersections";
         if (options.express_presentation) row["container_sample_rate"] = media.container_sample_rate();
+    }
+    if (options.xll_start.units) {
+        row["xll_preroll_aus"] = options.xll_start.units;
+        row["xll_preroll_samples"] = options.xll_start.samples;
     }
     if (options.express_presentation) row["presentation"] = *options.express_presentation;
     if (options.uhd_presentation) row["dts_uhd_presentation"] = *options.uhd_presentation;
@@ -524,6 +529,8 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
     auto config = sized<ooa_dts_config>();
     if (options.hd) {
         config.presentation = options.hd->presentation;
+        config.start_sample = options.xll_start.samples;
+        config.source_byte_offset = options.xll_start.bytes;
         if (config.presentation == OOA_DTS_HD_OBJECTS_V1 && dts_hd_expanded_sources(api))
             config.required_flags = OOA_DTS_HD_EXPANDED_SOURCES;
         if (options.express_presentation) {
@@ -547,13 +554,19 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
     auto config = dts_reader_config(api, options);
     const bool standalone_xll = config.presentation == OOA_DTS_NATIVE_XLL_V1;
     config.epoch = epoch;
-    if (!track && !hd) config.input_mode = OOA_BYTE_STREAM;
+    const auto &start = options.xll_start;
+    if (!track && !hd && !start.units) config.input_mode = OOA_BYTE_STREAM;
+#ifdef OOA_CLI_DTS
+    std::optional<DtsRawInput> split;
+    if (!hd && start.units) split.emplace(file);
+#endif
     ooa_dts_reader *handle{};
     require(api.dts_create(&config, &handle), "dts_create");
     std::unique_ptr<ooa_dts_reader, decltype(api.dts_destroy)> reader(handle, api.dts_destroy);
-    std::vector<uint8_t> buffer(track ? track->entries.front().max_payload : 32768);
+    std::vector<uint8_t> buffer(track ? track->entries.front().max_payload : config.input_mode == OOA_BYTE_STREAM ? 32768 : 0);
     size_t packet = 0;
     uint64_t elementary = 0, source_end = 0;
+    uint64_t primed = 0;
     std::span<const uint8_t> remaining;
     for (;;) {
         const auto *sample = track && packet < track->samples.size() ? &track->samples[packet] : nullptr;
@@ -564,10 +577,27 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             remaining = !consume && elementary == 0 ? hd->current() : hd->next();
         } else if (sample) {
             remaining = read_dts_sample(file, *track, packet, buffer);
+#ifdef OOA_CLI_DTS
+        } else if (split) {
+            remaining = split->next().unit;
+#endif
         } else if (!track && remaining.empty() && !file.eof()) {
             file.read(reinterpret_cast<char *>(buffer.data()), buffer.size());
             if (file.bad() || (file.fail() && !file.eof())) throw std::runtime_error("DTS input read failed");
             remaining = std::span(buffer).first(static_cast<size_t>(file.gcount()));
+        }
+        if (primed < start.units) {
+            const auto offset = hd ? hd->source_offset() : elementary;
+            const auto status = api.dts_preroll(handle, remaining.data(), static_cast<uint32_t>(remaining.size()));
+            if (status != OOA_OK) {
+                auto d = sized<ooa_diagnostic>();
+                api.dts_diagnostic(handle, &d);
+                throw std::runtime_error(std::string(d.message ? d.message : "DTS preroll failed") +
+                                         " in preroll AU " + std::to_string(primed) + " at byte " + std::to_string(offset));
+            }
+            elementary += remaining.size();
+            ++primed;
+            continue;
         }
         ooa_frame *raw{};
         uint32_t used{};
@@ -583,6 +613,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
         if (status != OOA_OK && status != OOA_NEED_INPUT) {
             auto d = sized<ooa_diagnostic>();
             if (api.dts_diagnostic(handle, &d) == OOA_OK) {
+                if (d.au_known) d.access_unit += primed;
                 if (d.byte_known && (track || hd)) {
                     if (finish) {
                         if (d.source_byte_offset == elementary) d.source_byte_offset = source_end;
@@ -615,6 +646,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
         std::unique_ptr<ooa_frame, decltype(api.frame_release)> frame(raw, api.frame_release);
         auto info = sized<ooa_frame_info>();
         require(api.frame_info(frame.get(), &info), "frame_info");
+        info.access_unit += primed;
         auto dts = sized<ooa_dts_info>();
         require(api.dts_frame_info(frame.get(), &dts), "dts_frame_info");
         if (sample) {

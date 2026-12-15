@@ -29,6 +29,8 @@ inline constexpr std::array dts_drc_names{"off", "low", "medium", "high"};
 
 struct DtsOptions {
     const DtsHdProfile *hd{}; // Null selects DTS-UHD.
+    bool start_at_xll{};
+    DtsXllStart xll_start;
     std::optional<unsigned> express_presentation;
     std::optional<uint32_t> uhd_presentation; // Ordinal among selectable presentations.
     bool adapt_bed{};
