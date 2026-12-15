@@ -15,33 +15,50 @@ DtsHdUnit dts_hd_unit(std::span<const uint8_t> bytes, int64_t position, size_t o
                                  ": " + std::string(unit.error));
     using enum ooa::DtsHdComponentKind;
     const auto &asset = unit.hd.assets[0];
+    if (!unit.has_core() && asset.component_mask == static_cast<unsigned>(lbr)) {
+        // TS 102 114 F.4.2.3. The ExSS reference clock can differ from
+        // the decoded PCM rate, including for the 3/2-duration LBR modes.
+        unsigned frames{};
+        if (unit.hd.static_fields) {
+            const auto ticks = unit.hd.duration_samples * asset.sample_rate;
+            if (ticks % unit.hd.reference_clock)
+                throw std::runtime_error("DTS Express duration is not an integral number of samples");
+            frames = ticks / unit.hd.reference_clock;
+        }
+        return {unit.consumed_bytes, asset.sample_rate, frames, asset.channels, DtsHdKind::express};
+    }
     const auto has = [&](auto component) { return asset.component_mask & static_cast<unsigned>(component); };
     const bool embedded = unit.core.extension_present && unit.core.extension_id == 6;
     const bool hra = unit.has_core() && !has(xll) && (embedded || has(xxch) || has(x96) || has(xbr));
     // HD Objects v1 carries 512 samples at 48 kHz, including standalone XLL.
-    if (!hra) return {unit.consumed_bytes, 48000, 512, asset.channels, false,
+    if (!hra) return {unit.consumed_bytes, 48000, 512, asset.channels, DtsHdKind::objects,
                       unit.has_core() && has(xll) && asset.xll_buffer_bytes != 0};
     const unsigned factor = has(x96) ? 2 : 1;
-    return {unit.consumed_bytes, factor * unit.core.sample_rate, factor * unit.core.samples, asset.channels, true, false};
+    return {unit.consumed_bytes, factor * unit.core.sample_rate, factor * unit.core.samples, asset.channels, DtsHdKind::hra};
 #else
     throw std::runtime_error("DTS-HD containers require OOA_BUILD_STREAMS=ON");
 #endif
 }
 
 namespace {
-unsigned track_frames(const DtsHdUnit &unit, int rate) {
+unsigned track_frames(const DtsHdUnit &unit, int rate, unsigned frames_per_au = 0) {
+    if (unit.kind == DtsHdKind::express && !unit.rate) {
+        if (!frames_per_au) throw std::runtime_error("missing initial DTS Express static fields");
+        return frames_per_au;
+    }
     if (unit.rate != static_cast<unsigned>(rate))
-        throw std::runtime_error(unit.hra ? "DTS-HD HRA access unit disagrees with the track sample rate"
-                                          : "DTS-HD object tracks require 48 kHz");
+        throw std::runtime_error("DTS-HD access unit disagrees with the track sample rate");
+    if (frames_per_au && unit.frames != frames_per_au)
+        throw std::runtime_error("DTS-HD access unit duration changed within the track");
     return unit.frames;
 }
 
-int64_t packet_samples(const AVPacket &packet, int rate) {
+int64_t packet_samples(const AVPacket &packet, int rate, unsigned frames_per_au) {
     std::span<const uint8_t> bytes(packet.data, packet.size);
     int64_t count = 0;
     while (!bytes.empty()) {
         const auto unit = dts_hd_unit(bytes, packet.pos, packet.size - bytes.size());
-        count += track_frames(unit, rate);
+        count += track_frames(unit, rate, frames_per_au);
         bytes = bytes.subspan(unit.bytes);
     }
     return count;

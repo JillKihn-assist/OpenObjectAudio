@@ -37,8 +37,10 @@ constexpr DtsHdProfile hd_objects{"dts-hd-objects", "dts_hd_objects_v1", "DTS-HD
 constexpr DtsHdProfile native_objects{"dts-native-objects", "dts_native_hd_objects_v1", "Native DTS-HD Objects v1",
                                       17, OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_HD_OBJECTS_V1};
 constexpr DtsHdProfile native_hra{"dts-native-hra", "dts_native_hra_v1", "Native DTS-HD HRA", 20,
-                                 OOA_DTS_NATIVE_HRA, OOA_DTS_NATIVE_HRA_V1};
-constexpr DtsHdProfile dts_hd_profiles[] = {hd_mode1, hd_objects, native_objects, native_hra};
+                                 OOA_DTS_NATIVE_HRA, OOA_DTS_NATIVE_HRA_V1, DtsHdKind::hra};
+constexpr DtsHdProfile native_express{"dts-native-express", "dts_native_express_v1", "Native DTS Express", 21,
+                                     OOA_DTS_NATIVE_EXPRESS, OOA_DTS_NATIVE_EXPRESS_V1, DtsHdKind::express};
+constexpr DtsHdProfile dts_hd_profiles[] = {hd_mode1, hd_objects, native_objects, native_hra, native_express};
 
 struct Options {
     std::string command, input, output, target;
@@ -61,9 +63,11 @@ void usage() {
                  "ooa tracks INPUT\n"
                  "ooa programmes INPUT [--stream N]\n"
                  "ooa inspect INPUT [--stream N] [--programme N | --presentation ID] [--output REPORT.jsonl] [--overwrite]\n"
-                 "ooa inspect INPUT.dts (--dts-hd-mode1 | --dts-hd-objects | --dts-native-objects | --dts-native-hra) [--output REPORT.jsonl] [--overwrite]\n"
-                 "ooa render INPUT.dts (--dts-hd-mode1 | --dts-hd-objects | --dts-native-objects | --dts-native-hra) --target LAYOUT "
-                 "[--adapt-bed | --binaural-filters NAME] --output FILE.wav [--overwrite]\n"
+                 "ooa inspect INPUT.dts DTS_PROFILE [--stream N] [--output REPORT.jsonl] [--overwrite]\n"
+                 "ooa render INPUT.dts DTS_PROFILE [--stream N] --target LAYOUT [--adapt-bed | --binaural-filters NAME] "
+                 "--output FILE.wav [--overwrite]\n"
+                 "DTS_PROFILE: --dts-hd-mode1 | --dts-hd-objects | --dts-native-objects | --dts-native-hra | "
+                 "--dts-native-express\n"
                  "--dts-hd-mode1 selects the experimental OOA Mode 1 v1 model for DTS-HD "
                  "(7.1.4 bed and point objects).\n"
                  "--dts-hd-objects selects experimental OOA HD Objects v1 for DTS-HD, adding 5.1 with one point\n"
@@ -72,6 +76,7 @@ void usage() {
                  "when hd_fold is position or mixed. hd_declarations counts sources before expansion.\n"
                  "--dts-native-objects selects the native Core and XLL decoders for HD objects.\n"
                  "--dts-native-hra selects the native 48 or 96 kHz DTS-HD High Resolution channel bed.\n"
+                 "--dts-native-express selects the standalone DTS Express (LBR) channel bed.\n"
                  "--adapt-bed pans missing DTS-HD bed channels to the target speakers. Stereo omits LFE.\n"
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render INPUT.dtsuhd [--dts-uhd] --target LAYOUT [--binaural-filters NAME] "
@@ -255,19 +260,22 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
     if (!compat) compat = available(hd_mode1);
     const auto *native = available(native_objects);
     const auto *hra = available(native_hra);
-    if (!compat && !native && !hra) return;
+    const auto *express = available(native_express);
+    if (!compat && !native && !hra && !express) return;
     try {
         DtsHdInput hd(path, stream);
         const auto unit = dts_hd_unit(hd.next());
-        // Object tracks advertise the compatibility mix. HRA exposes the decoded bed.
+        // Object tracks advertise the compatibility mix. Channel readers expose the decoded bed.
         if (unit.channels) row["channels"] = unit.channels;
-        if (unit.hra && !hra)
+        if (unit.kind == DtsHdKind::hra && !hra)
             throw std::runtime_error("native DTS-HD HRA decoder unavailable");
+        if (unit.kind == DtsHdKind::express && !express)
+            throw std::runtime_error("native DTS Express decoder unavailable");
         // A complete first frame can precede buffered contributions.
         // Only the native reader unfolds across their packet boundaries.
         if (unit.buffered_xll && native) compat = nullptr;
-        for (const auto *profile : {compat, native, hra}) {
-            if (!profile || unit.hra != (profile == hra)) continue;
+        for (const auto *profile : {compat, native, hra, express}) {
+            if (!profile || unit.kind != profile->kind) continue;
             try {
                 DtsOptions options;
                 options.hd = profile;
@@ -475,7 +483,7 @@ bool scene_adapt_bed_supported(const ooa_api_v1 &api) {
 bool dts_hd_seek_supported(const ooa_api_v1 &api, bool binaural, const DtsHdProfile &profile = hd_objects) {
 #ifdef OOA_CLI_DTS
     return api.abi_minor >= 16 && api.renderer_clone && dts_hd_supported(api, profile) &&
-           (profile.presentation == OOA_DTS_NATIVE_HRA_V1 ? api.dts_clone != nullptr : api.dts_preroll != nullptr) &&
+           (profile.kind == DtsHdKind::objects ? api.dts_preroll != nullptr : api.dts_clone != nullptr) &&
            supports(api, binaural ? OOA_CAP_SCENE_BINAURAL : OOA_CAP_SCENE_RENDER, OOA_SCENE_CLONEABLE);
 #else
     return false;
@@ -535,7 +543,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_native_x96", api.abi_minor >= 19 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_X96)},
                      {"dts_native_xch", api.abi_minor >= 19 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_XCH)},
                      {"dts_native_hra", api.abi_minor >= 20 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_HRA)},
-                     {"dts_native_express", api.abi_minor >= 21 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_EXPRESS)},
+                     {"dts_native_express", dts_hd_supported(api, native_express)},
                      {"dts_native_ace", api.abi_minor >= 23 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE)},
                      {"dts_native_ace_clone", api.abi_minor >= 23 && supports(api, OOA_CAP_DTS_DECODE,
                                                         OOA_DTS_NATIVE_ACE | OOA_SCENE_CLONEABLE)},
@@ -543,6 +551,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                                                          OOA_DTS_NATIVE_CORE | OOA_SCENE_CLONEABLE)},
                      {"dts_native_hra_seek", dts_hd_seek_supported(api, false, native_hra)},
                      {"dts_native_hra_binaural_seek", dts_hd_seek_supported(api, true, native_hra)},
+                     {"dts_native_express_seek", dts_hd_seek_supported(api, false, native_express)},
+                     {"dts_native_express_binaural_seek", dts_hd_seek_supported(api, true, native_express)},
                      {"dts_native_hd_seek", dts_hd_seek_supported(api, false, native_objects)},
                      {"dts_native_hd_binaural_seek", dts_hd_seek_supported(api, true, native_objects)},
                      {"dts_hd_seek", dts_hd_seek_supported(api, false)},

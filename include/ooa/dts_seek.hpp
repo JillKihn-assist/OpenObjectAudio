@@ -109,17 +109,23 @@ protected:
             throw std::invalid_argument("expected a scene target and positive checkpoint settings");
         unsigned minor = 10;
         const bool hra = Hd && input.presentation == OOA_DTS_NATIVE_HRA_V1;
+        const bool express = Hd && input.presentation == OOA_DTS_NATIVE_EXPRESS_V1;
         const bool native_objects = Hd && input.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1;
         if constexpr (Hd) {
             if (input.struct_size < offsetof(ooa_dts_config, source_byte_offset) + sizeof(input.source_byte_offset) ||
                 input.input_mode != OOA_ACCESS_UNIT)
                 throw std::invalid_argument("expected DTS-HD access units and reader origins");
-            if (hra) {
-                minor = 20;
-                if (rate_ != 48000 && rate_ != 96000)
+            if (hra || express) {
+                minor = express ? 21 : 20;
+                if (express) {
+                    constexpr std::array rates{8000u, 12000u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u};
+                    if (std::ranges::find(rates, rate_) == rates.end())
+                        throw std::invalid_argument("invalid DTS Express sample rate");
+                } else if (rate_ != 48000 && rate_ != 96000) {
                     throw std::invalid_argument("expected 48 or 96 kHz DTS-HD HRA output");
+                }
                 if (config.layout == OOA_BINAURAL && rate_ != 48000)
-                    throw std::invalid_argument("binaural rendering takes 48 kHz; this stream has 96000 Hz");
+                    throw std::invalid_argument("binaural rendering takes 48 kHz");
             } else {
                 minor = native_objects ? 17 : 16;
                 if (rate_ != 48000 || (!native_objects && input.presentation != OOA_DTS_HD_MODE1_V1 &&
@@ -129,9 +135,9 @@ protected:
         }
         check(ooa_get_api(1, minor, sizeof(api_), &api_));
         if constexpr (Hd) {
-            // HRA requires a reader clone. Only object presentations can
-            // reconstruct a checkpoint from 512-frame decoder preroll.
-            if (!hra && (!native_objects || !native_clone_supported()))
+            // Native channel readers always restore filter history from
+            // a clone. Only object profiles can replay 512-sample AUs.
+            if (!hra && !express && (!native_objects || !native_clone_supported()))
                 history_.emplace();
         }
         input_.epoch = config.epoch;
@@ -426,7 +432,8 @@ public:
 // sample and byte origins of the first AU. ABI 1.18 native readers with clone
 // support resume alongside the renderer with zero decoder_preroll_frames.
 // ABI 1.20 native HRA requires clones and uses the output clock (96 kHz
-// with X96, 48 kHz otherwise). Scene binaural requires 48 kHz.
+// with X96, 48 kHz otherwise). ABI 1.21 native Express snapshots include
+// tonal and residual tails. Scene binaural requires 48 kHz.
 // Other readers rebuild decoder history separately. Cost counts all bytes
 // and decoder preroll submissions, including a retry. preroll_frames starts
 // at the renderer checkpoint, just as for UHD.

@@ -189,8 +189,8 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
         config.sample_rate = rate;
         index.emplace(config, reader, options.interval, options.max_checkpoints);
     };
-    // Only HRA needs the first AU to distinguish Core and X96 clocks.
-    if (reader.presentation != OOA_DTS_NATIVE_HRA_V1) create(48000);
+    // Native channel beds take their clock from the first AU.
+    if (options.hd->kind == DtsHdKind::objects) create(48000);
     std::optional<PacketSeekSource> packets;
     if (hd) {
         if (hd->container().matroska()) packets.emplace(source, true);

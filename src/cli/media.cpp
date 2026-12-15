@@ -234,14 +234,14 @@ void InputFile::apply_block_padding(size_t laces) {
     }
 }
 
-bool InputFile::read(AVPacket *packet, PacketSamples &samples, bool apply_padding) {
+bool InputFile::read(AVPacket *packet, PacketSamples &samples, bool apply_padding, unsigned frames_per_au) {
     if (raw() || (mov() && pending_.empty())) {
         if (!read_demuxed(packet)) return false;
         // The AC-3 family BMFF decoder validates the six-block AU contract.
         samples = {};
         if (mov()) {
             const auto rate = stream().codecpar->sample_rate;
-            samples = {count_packet_samples_ ? count_packet_samples_(*packet, rate) : 6 * 256, 0};
+            samples = {count_packet_samples_ ? count_packet_samples_(*packet, rate, frames_per_au) : 6 * 256, 0};
         }
         return true;
     }
@@ -261,7 +261,7 @@ bool InputFile::read(AVPacket *packet, PacketSamples &samples, bool apply_paddin
             for (size_t i = 0; i < count; ++i) {
                 auto &entry = pending_[i];
                 entry.rate = stream().codecpar->sample_rate;
-                entry.samples = {count_packet_samples_(*entry.packet, entry.rate), 0};
+                entry.samples = {count_packet_samples_(*entry.packet, entry.rate, frames_per_au), 0};
             }
         } else {
             // A split syncframe may need bytes beyond the last packet in this group.

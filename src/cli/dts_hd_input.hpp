@@ -8,11 +8,15 @@
 
 namespace cli {
 
+enum class DtsHdKind { objects, hra, express };
+
 // Timing comes from the coded AU, independently of the requested reader.
+// Zero Express rate and frames indicate inherited ExSS static fields.
 struct DtsHdUnit {
     size_t bytes;
     unsigned rate, frames, channels;
-    bool hra, buffered_xll;
+    DtsHdKind kind;
+    bool buffered_xll{};
 };
 DtsHdUnit dts_hd_unit(std::span<const uint8_t> bytes, int64_t position = 0, size_t offset = 0);
 

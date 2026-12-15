@@ -75,7 +75,7 @@ TruehdRate truehd_rate(int rate) {
 
 // Count nominal frames before the demuxer distributes Block padding across
 // laces. The decoder emits only the valid prefix of a terminating AU.
-std::int64_t truehd_samples(const AVPacket& packet, int rate) {
+std::int64_t truehd_samples(const AVPacket& packet, int rate, unsigned frames_per_au) {
     const auto clock = truehd_rate(rate);
     std::span<const std::uint8_t> bytes(packet.data, static_cast<std::size_t>(packet.size));
     std::int64_t count = 0;
@@ -86,7 +86,7 @@ std::int64_t truehd_samples(const AVPacket& packet, int rate) {
         if (AV_RB32(bytes.data() + 4) == 0xf8726fba &&
             (length == 8 || (bytes[8] >> 4) != clock.rate_code))
             throw std::runtime_error("TrueHD major sync disagrees with track sample rate");
-        count += clock.frames_per_au;
+        count += frames_per_au;
         bytes = bytes.subspan(length);
     }
     return count;
@@ -396,6 +396,31 @@ std::deque<FragmentRun> fragment_index(Box data, Box extensions, const AVStream&
     return audio_runs;
 }
 
+// TS 102 114 E.2.2.3. MOV exposes the nominal frame size but drops
+// LBRDurationMod. Check the selected dtse entry against the ExSS clock.
+void check_express_clock(Box track, unsigned frames_per_au) {
+    const auto child = [](Box parent, const char (&name)[5]) {
+        auto box = parent.next(name);
+        if (!box) throw std::runtime_error(std::string("missing MP4 box ") + name);
+        return *box;
+    };
+    const auto media = child(track, "mdia");
+    const auto info = child(media, "minf");
+    auto table = child(child(info, "stbl"), "stsd");
+    if (table.field(4, 4) != 1) throw std::runtime_error("expected one DTS Express sample description");
+    table.begin += 8;
+    auto entry = child(table, "dtse");
+    if (entry.end - entry.begin < 28) throw std::runtime_error("truncated DTS Express sample entry");
+    entry.begin += 28; // AudioSampleEntry
+    const auto ddts = entry.next("ddts");
+    if (!ddts) return; // Older tracks rely on the coded AU.
+    const auto flags = ddts->field(13, 1);
+    const auto nominal = 512u << (flags >> 6);
+    const auto frames = ddts->field(19, 1) & 0x40 ? nominal * 3 / 2 : nominal;
+    if (((flags >> 1) & 31) != 18 || frames != frames_per_au)
+        throw std::runtime_error("DTS Express ddts description disagrees with the coded access unit");
+}
+
 // media_time uses the track timescale, segment_duration the movie timescale.
 Timeline movie_timeline(const std::filesystem::path& path, const AVStream& stream, const TrackClock& audio_clock) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -420,6 +445,8 @@ Timeline movie_timeline(const std::filesystem::path& path, const AVStream& strea
         track.emplace(*candidate);
     }
     if (!track) throw std::runtime_error("missing MP4 track header");
+    if (stream.codecpar->codec_tag == MKTAG('d', 't', 's', 'e'))
+        check_express_clock(*track, audio_clock.frames_per_au);
     Timeline timeline;
     if (extensions) timeline.fragment_runs = fragment_index(data, *extensions, stream, track_ids, audio_clock);
     auto edits = track->next("edts");
@@ -693,7 +720,7 @@ struct cli::TimedAudioInput::State {
         cli::PacketSamples samples;
         const auto* block = input.matroska() ? input.peek_block_start() : nullptr;
         const bool read = (!block || check_block_clock(*block)) &&
-                          input.read(packet.get(), samples, !segment || !segment->skip);
+                          input.read(packet.get(), samples, !segment || !segment->skip, audio_clock.frames_per_au);
         if (errors && DemuxErrors::failed) throw std::runtime_error(audio_clock.codec + " container demux error");
         if (!read) {
             if (timeline.fragment_runs && !timeline.fragment_runs->empty())

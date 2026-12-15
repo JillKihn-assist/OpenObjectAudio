@@ -438,6 +438,10 @@ if(OOA_CLI_BOOST_PREFIX)
             add_test(NAME ooa.truehd_cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/truehd_cli.py"
                 $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_truehd_render> ${ooa_truehd_ear_test})
         endif()
+        if(TARGET ooa_dts_lbr)
+            add_test(NAME ooa.dts_express_container COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/dts_express_container.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_streams>)
+        endif()
         if(TARGET ooa_dts_core)
             add_test(NAME ooa.dts_xll_buffer_cli COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/dts_xll_buffer_cli.py"

@@ -40,7 +40,7 @@ struct PacketSamples {
 struct PacketCodec {
     const char *name;
     bool (*supports)(const AVCodecParameters &);
-    int64_t (*sample_count)(const AVPacket &, int sample_rate);
+    int64_t (*sample_count)(const AVPacket &, int sample_rate, unsigned frames_per_au);
     bool ignore_editlist{};
 };
 
@@ -55,7 +55,7 @@ class InputFile {
     // Preview a queued MOV packet or the next Matroska Block's first
     // lace without consuming it. Null between laces and at EOF.
     const AVPacket *peek_block_start();
-    bool read(AVPacket *packet, PacketSamples &samples, bool apply_padding = true);
+    bool read(AVPacket *packet, PacketSamples &samples, bool apply_padding = true, unsigned frames_per_au = 0);
     const AVStream &stream() const { return *context_->streams[index_]; }
     const char *format() const { return context_->iformat->name; }
     bool raw() const;

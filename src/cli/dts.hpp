@@ -21,6 +21,7 @@ std::vector<Window> dts_windows(const DtsTrack &track, uint32_t movie_clock);
 struct DtsHdProfile {
     const char *option, *codec, *name;
     uint32_t abi_minor, query_flag, presentation;
+    DtsHdKind kind{DtsHdKind::objects};
 };
 
 struct DtsOptions {

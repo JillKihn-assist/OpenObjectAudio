@@ -338,7 +338,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
         if (!consume) {
             if (config.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 && info.intent == OOA_BASE_AUDIO)
                 continue;
-            if (!hd || config.presentation == OOA_DTS_NATIVE_HRA_V1)
+            if (!hd || options.hd->kind != DtsHdKind::objects)
                 return {info.sample_rate, info.signal_count, false};
             // A stream switch during warmup can replace the first ExSS layout.
             // HD object scenes bind the bed first, including four unfolded
