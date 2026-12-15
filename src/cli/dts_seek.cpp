@@ -208,7 +208,7 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     } else {
         raw_units(source, [](auto &framer, auto bytes) { return bytes.empty() ? framer.finish() : framer.push(bytes); },
                   [&](const auto &packet) {
-                      if (!index) create(dts_hd_unit(packet.unit).rate);
+                      if (!index) create(dts_hd_unit(packet.unit, options.express_presentation).rate);
                       index->append(packet.byte_offset, packet.unit);
                   });
     }

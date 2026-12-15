@@ -49,15 +49,16 @@ struct TrackClock {
     // mlpa fragments use the PCM clock. Other tracks may express the same
     // AU in a different integral number of media ticks.
     unsigned fragment_ticks{frames_per_au};
+    unsigned first_asset_rate{};
 };
 
-TrackClock packet_clock(const AVStream& stream, unsigned frames_per_au, const char* codec) {
-    const AVRational pcm{1, stream.codecpar->sample_rate};
-    if (pcm.den <= 0) throw std::runtime_error("invalid " + std::string(codec) + " track sample rate");
+TrackClock packet_clock(const AVStream& stream, cli::TimedAudioInput::AuClock clock, const char* codec) {
+    const AVRational pcm{1, static_cast<int>(clock.rate)};
+    if (stream.codecpar->sample_rate <= 0) throw std::runtime_error("invalid " + std::string(codec) + " track sample rate");
     // trun durations are uint32_t. fragment_index checks exact agreement
     // with the coded AU before using the duration for any fragment.
-    const auto ticks = av_rescale_q(frames_per_au, pcm, stream.time_base);
-    return {pcm, frames_per_au, codec, static_cast<unsigned>(ticks)};
+    const auto ticks = av_rescale_q(clock.frames, pcm, stream.time_base);
+    return {pcm, clock.frames, codec, static_cast<unsigned>(ticks), clock.first_asset_rate};
 }
 
 struct TruehdRate {
@@ -397,8 +398,9 @@ std::deque<FragmentRun> fragment_index(Box data, Box extensions, const AVStream&
 }
 
 // TS 102 114 E.2.2.3. MOV exposes the nominal frame size but drops
-// LBRDurationMod. Check the selected dtse entry against the ExSS clock.
-void check_express_clock(Box track, unsigned frames_per_au) {
+// LBRDurationMod. Multi-asset ddts describes the first asset. Its PCM
+// sample count and the selected presentation must span the same time.
+void check_express_clock(Box track, const TrackClock& clock) {
     const auto child = [](Box parent, const char (&name)[5]) {
         auto box = parent.next(name);
         if (!box) throw std::runtime_error(std::string("missing MP4 box ") + name);
@@ -409,15 +411,22 @@ void check_express_clock(Box track, unsigned frames_per_au) {
     auto table = child(child(info, "stbl"), "stsd");
     if (table.field(4, 4) != 1) throw std::runtime_error("expected one DTS Express sample description");
     table.begin += 8;
-    auto entry = child(table, "dtse");
+    const bool multiple = clock.first_asset_rate != 0;
+    auto entry = multiple ? child(table, "dtsh") : child(table, "dtse");
     if (entry.end - entry.begin < 28) throw std::runtime_error("truncated DTS Express sample entry");
     entry.begin += 28; // AudioSampleEntry
     const auto ddts = entry.next("ddts");
-    if (!ddts) return; // Older tracks rely on the coded AU.
+    if (!ddts && !multiple) return; // Older tracks rely on the coded AU.
+    if (!ddts) throw std::runtime_error("missing multi-asset DTS Express ddts");
+    const auto rate = ddts->field(0, 4);
+    if (multiple && rate != clock.first_asset_rate)
+        throw std::runtime_error("DTS Express ddts rate disagrees with the first asset");
     const auto flags = ddts->field(13, 1);
+    const auto modifiers = ddts->field(19, 1);
     const auto nominal = 512u << (flags >> 6);
-    const auto frames = ddts->field(19, 1) & 0x40 ? nominal * 3 / 2 : nominal;
-    if (((flags >> 1) & 31) != 18 || frames != frames_per_au)
+    const auto frames = modifiers & 0x40 ? nominal * 3 / 2 : nominal;
+    if (((flags >> 1) & 31) != 18 || bool(modifiers & 0x80) != multiple ||
+        std::uint64_t{frames} * clock.pcm.den != rate * clock.frames_per_au)
         throw std::runtime_error("DTS Express ddts description disagrees with the coded access unit");
 }
 
@@ -445,8 +454,8 @@ Timeline movie_timeline(const std::filesystem::path& path, const AVStream& strea
         track.emplace(*candidate);
     }
     if (!track) throw std::runtime_error("missing MP4 track header");
-    if (stream.codecpar->codec_tag == MKTAG('d', 't', 's', 'e'))
-        check_express_clock(*track, audio_clock.frames_per_au);
+    if (audio_clock.first_asset_rate || stream.codecpar->codec_tag == MKTAG('d', 't', 's', 'e'))
+        check_express_clock(*track, audio_clock);
     Timeline timeline;
     if (extensions) timeline.fragment_runs = fragment_index(data, *extensions, stream, track_ids, audio_clock);
     auto edits = track->next("edts");
@@ -577,7 +586,7 @@ struct cli::TimedAudioInput::State {
     std::deque<Run> pending;
 
     State(const std::filesystem::path& path, std::optional<unsigned> stream_index,
-          PacketCodec codec, AuFrames frames_per_au)
+          PacketCodec codec, const ResolveClock& resolve)
         : input(path, stream_index, codec) {
         if (!input.mov() && !input.matroska()) throw std::runtime_error("expected Matroska or MP4");
         // Fragment durations use the clock of one AU, even if the
@@ -586,8 +595,8 @@ struct cli::TimedAudioInput::State {
         const auto* first = input.peek_block_start();
         if (!first) throw std::runtime_error(std::string(codec.name) + " track has no packets");
         const auto& stream = input.stream();
-        const auto frames = frames_per_au({first->data, size_t(first->size)}, stream.codecpar->sample_rate);
-        audio_clock = packet_clock(stream, frames, codec.name);
+        const auto clock = resolve({first->data, size_t(first->size)}, stream.codecpar->sample_rate);
+        audio_clock = packet_clock(stream, clock, codec.name);
         open_timeline(path);
     }
 
@@ -617,7 +626,7 @@ struct cli::TimedAudioInput::State {
         } else {
             // CodecDelay is track-wide. Block DiscardPadding is independent.
             if (codec.initial_padding < 0) throw std::runtime_error("invalid Matroska CodecDelay");
-            timeline.windows.front().begin = codec.initial_padding;
+            timeline.windows.front().begin = av_rescale(codec.initial_padding, audio_clock.pcm.den, codec.sample_rate);
         }
     }
 
@@ -720,7 +729,8 @@ struct cli::TimedAudioInput::State {
         cli::PacketSamples samples;
         const auto* block = input.matroska() ? input.peek_block_start() : nullptr;
         const bool read = (!block || check_block_clock(*block)) &&
-                          input.read(packet.get(), samples, !segment || !segment->skip, audio_clock.frames_per_au);
+                          input.read(packet.get(), samples, !segment || !segment->skip,
+                                     audio_clock.frames_per_au, audio_clock.pcm.den);
         if (errors && DemuxErrors::failed) throw std::runtime_error(audio_clock.codec + " container demux error");
         if (!read) {
             if (timeline.fragment_runs && !timeline.fragment_runs->empty())
@@ -753,8 +763,8 @@ std::optional<std::int64_t> TruehdContainer::segment_pts() const {
 
 namespace cli {
 TimedAudioInput::TimedAudioInput(const std::filesystem::path& path, std::optional<unsigned> stream_index,
-                                 PacketCodec codec, AuFrames frames_per_au)
-    : state_(std::make_unique<State>(path, stream_index, codec, frames_per_au)) {}
+                                 PacketCodec codec, const ResolveClock& resolve)
+    : state_(std::make_unique<State>(path, stream_index, codec, resolve)) {}
 
 TimedAudioInput::TimedAudioInput(std::unique_ptr<State> state) : state_(std::move(state)) {}
 
@@ -766,6 +776,10 @@ unsigned TimedAudioInput::stream_index() const {
 
 unsigned TimedAudioInput::sample_rate() const {
     return static_cast<unsigned>(state_->audio_clock.pcm.den);
+}
+
+unsigned TimedAudioInput::container_sample_rate() const {
+    return static_cast<unsigned>(state_->input.stream().codecpar->sample_rate);
 }
 
 unsigned TimedAudioInput::frames_per_au() const {

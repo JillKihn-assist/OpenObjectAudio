@@ -143,7 +143,9 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
         row["byte_coordinates"] = media.matroska() ? "elementary" : "file";
         row["time_base"] = json::array{num, den};
         row["export_extent"] = "container_packet_intersections";
+        if (options.express_presentation) row["container_sample_rate"] = media.container_sample_rate();
     }
+    if (options.express_presentation) row["presentation"] = *options.express_presentation;
     if (!options.ranges_file.empty()) row["export_extent"] = "ranges";
     if (!options.object_ids.empty()) row["dts_object_ids"] = json::value_from(options.object_ids);
     if (track) {
@@ -249,6 +251,10 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
         config.presentation = options.hd->presentation;
         if (config.presentation == OOA_DTS_HD_OBJECTS_V1 && dts_hd_expanded_sources(api))
             config.required_flags = OOA_DTS_HD_EXPANDED_SOURCES;
+        if (options.express_presentation) {
+            config.required_flags = OOA_DTS_SELECT_EXPRESS_PRESENTATION;
+            config.express_presentation = *options.express_presentation;
+        }
     } else {
         config = ooa::dts_uhd_config(options.object_ids);
     }
@@ -329,7 +335,11 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             ++packet;
         }
         if (hd) {
-            if (info.sample_rate != hd->sample_rate() || info.sample_count != hd->container().frames_per_au())
+            // Catalogue probes share the first AU on the container clock.
+            // Each presentation can render a different sample count over the same interval.
+            const auto frames = hd->container().frames_per_au();
+            if (uint64_t{info.sample_count} * hd->sample_rate() != uint64_t{frames} * info.sample_rate ||
+                ((consume || !options.express_presentation) && info.sample_rate != hd->sample_rate()))
                 throw std::runtime_error("decoded DTS-HD frame disagrees with track clock");
             info.source_byte_offset = hd->source_offset();
         }

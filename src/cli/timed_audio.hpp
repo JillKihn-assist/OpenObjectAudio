@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iosfwd>
 #include <memory>
 #include <optional>
@@ -22,12 +23,17 @@ struct AudioSlice {
 class TimedAudioInput {
   public:
     static bool recognizes(std::istream& input);
-    using AuFrames = unsigned (*)(std::span<const std::uint8_t>, int sample_rate);
+    struct AuClock {
+        unsigned rate, frames;
+        unsigned first_asset_rate{}; // Multi-asset tracks only.
+    };
+    using ResolveClock = std::function<AuClock(std::span<const std::uint8_t>, int container_rate)>;
     TimedAudioInput(const std::filesystem::path& path, std::optional<unsigned> stream_index,
-                    PacketCodec codec, AuFrames frames_per_au);
+                    PacketCodec codec, const ResolveClock& resolve);
     ~TimedAudioInput();
     unsigned stream_index() const;
     unsigned sample_rate() const;
+    unsigned container_sample_rate() const;
     unsigned frames_per_au() const;
     bool matroska() const;
     std::pair<int, int> time_base() const;

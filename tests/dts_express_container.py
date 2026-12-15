@@ -12,13 +12,27 @@ import unittest
 
 from cli_tests import box, ebml, matroska_tracks, mkv_audio, wav_payload
 from dts_express import content, run, subwoofer, tonal, wrap
-from dts_express_presentations import multiplex
+from dts_express_presentations import multiplex, programme_units, reordered
 from fixtures.dts_lbr_downmix import stereo_pairs
+from fixtures.dts_lbr_residual import chunk, le
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, mp4, pcm_track
 
 
 OPTION = "--dts-native-express"
+
+
+def selection(stream, presentation):
+    args = ["--stream", str(stream)]
+    if presentation is not None:
+        args += ["--presentation", str(presentation)]
+    return args
+
+
+def mkv_entry(channels, rate=48000, *, codec_delay_ns=None):
+    header = mkv_audio(b"A_DTS", channels=channels, codec_delay_ns=codec_delay_ns)
+    header = header.replace(ebml("6264", b"\x10"), ebml("6264", b"\x18"))
+    return header.replace(pack(">d", 48000), pack(">d", rate))
 
 
 def express(rate=48000, *, channels=2, flags=0x14, edits=()):
@@ -45,7 +59,8 @@ def movie(*tracks, **kwargs):
         if not track.udts:
             continue
         base = 44100 if track.rate in (22050, 44100) else 32000 if track.rate in (16000, 32000) else 48000
-        entry = box("dtse", pack(">6xH8xHH4xI", 1, track.waveforms, 16, base << 16) + box("ddts", track.udts))
+        entry = box(track.fourcc.decode("ascii"),
+                    pack(">6xH8xHH4xI", 1, track.waveforms, 16, base << 16) + box("ddts", track.udts))
         start = data.index(box("udts", track.udts)) - 36
         data[start:start+len(entry)] = entry
     return data, offsets
@@ -64,8 +79,8 @@ class ExpressContainers(unittest.TestCase):
         self.assertEqual(out.returncode, 0, (args, out.stderr))
         return rows(out.stdout)
 
-    def inspect(self, path, track, stream, offsets):
-        report = self.invoke(cli, "inspect", path, OPTION, "--stream", str(stream))
+    def inspect(self, path, track, stream, offsets, *, presentation=None):
+        report = self.invoke(cli, "inspect", path, OPTION, *selection(stream, presentation))
         self.assertEqual((report[0]["stream"], report[0]["sample_rate"]), (stream, track.rate))
         self.assertEqual(report[0]["codec"], "dts_native_express_v1")
         frames = [row for row in report if row["type"] == "frame"]
@@ -75,6 +90,9 @@ class ExpressContainers(unittest.TestCase):
             self.assertEqual((row["start_sample"], row["sample_count"]), (i * count, count))
             self.assertEqual((row["dts_profile"], row["compatibility_fallback"]), (8, False))
             self.assertEqual(row["signal_ids"], list(range(1, track.waveforms + 1)))
+        if presentation is not None:
+            self.assertEqual(report[0]["presentation"], presentation)
+        return report[0]
 
     def render(self, path, target, rate, channels, *options):
         wave = self.work / "out.wav"
@@ -83,7 +101,7 @@ class ExpressContainers(unittest.TestCase):
         self.assertEqual(unpack_from("<HI", data, data.index(b"fmt ") + 10), (channels, rate))
         return wav_payload(wave)
 
-    def compare(self, path, track, stream, windows, binaural=False):
+    def compare(self, path, track, stream, windows, binaural=False, *, presentation=None):
         raw = self.work / "source.dts"
         raw.write_bytes(b"".join(track.samples))
         channels = 2 if binaural else track.waveforms
@@ -98,7 +116,7 @@ class ExpressContainers(unittest.TestCase):
         self.assertTrue(any(array("f", full)))
         self.assertEqual(len(full), len(track.samples) * track.ticks * track.rate // track.clock * 4 * channels)
         expected = b"".join(clip(full, a, b, channels) for a, b in windows)
-        selected = ("--stream", str(stream))
+        selected = selection(stream, presentation)
         rendered = self.render(path, target, track.rate, channels, *selected)
         # An identity speaker mix can turn -0 into +0. Check every float,
         # then use the exact rendered bytes for random access.
@@ -171,10 +189,8 @@ class ExpressContainers(unittest.TestCase):
         a = track.samples
         blocks = [(1, 0, (a[0] + a[1], a[2]), -130000000, "ebml", 384),
                   (1, 384, a[3:], 130000000, "fixed", 384)]
-        header = mkv_audio(b"A_DTS", channels=2).replace(ebml("6264", b"\x10"), ebml("6264", b"\x18"))
-        header = header.replace(pack(">d", 48000), pack(">d", track.rate))
         path = self.work / "laced.mkv"
-        path.write_bytes(matroska_tracks([header], blocks))
+        path.write_bytes(matroska_tracks([mkv_entry(2, track.rate)], blocks))
         row, = self.invoke(cli, "tracks", path)
         self.assertEqual((row["channels"], row["sample_rate"], row["dts_profile_option"]), (2, 24000, OPTION))
         self.inspect(path, track, 0, [i * len(a[0]) for i in range(6)])
@@ -182,13 +198,11 @@ class ExpressContainers(unittest.TestCase):
             self.compare(path, track, 0, [(3120, 9216), (9216, 15312)])
 
     def test_track_and_presentation_are_independent(self):
-        stereo = wrap(tonal(2), groups=2)
-        surround = wrap(content())
-        track = (stereo, surround)
-        frames = (multiplex(track), multiplex(track, order=(0, 1)), multiplex(track))
+        stereo, surround = track = programme_units()
+        frames = reordered(track)
         path = self.work / "programmes.mkv"
         path.write_bytes(matroska_tracks(
-            [mkv_audio(b"A_DTS", channels=1), mkv_audio(b"A_DTS", channels=6)],
+            [mkv_entry(1), mkv_entry(6)],
             [(1, 0, wrap(tonal(1), groups=1), 0), (2, 0, frames, 0, "fixed", 256)]))
         for index, unit in enumerate((surround, stereo)):
             output = self.work / f"mix{index}.f32"
@@ -197,6 +211,133 @@ class ExpressContainers(unittest.TestCase):
             ref, pcm = run(streams, unit * 3, preroll=1)
             self.assertEqual(report["speakers"], ref["speakers"])
             self.assertEqual(output.read_bytes(), pcm)
+
+    def reject_selection(self, path, stream, index, status=1):
+        args = [path, OPTION, *selection(stream, index)]
+        result = subprocess.run([cli, "inspect", *args], capture_output=True)
+        self.assertEqual(result.returncode, status, (args, result.stderr))
+        if self.caps["features"]["scene_render"]:
+            target = self.work / "rejected.wav"
+            result = subprocess.run([cli, "render", *args, "--target", "5.1", "-o", target],
+                                    capture_output=True)
+            self.assertEqual(result.returncode, status, (args, result.stderr))
+            self.assertFalse(target.exists())
+
+    def check_programmes(self, path, references, offsets, cuts, *, stream=0, clock=None, container_rate=48000):
+        if clock:
+            row = self.invoke(cli, "tracks", path)[stream]
+            self.assertTrue(row["codec_supported"] and row["dts_presentation_required"], row)
+            self.assertEqual((row["stream"], row["dts_profile_option"], row["channels"], row["sample_rate"]),
+                             (stream, OPTION, None, container_rate))
+            self.assertEqual([(p["presentation"], p["codec_supported"], p["sample_rate"], p["channels"], p["probe"])
+                              for p in row["dts_presentations"]],
+                             [(i, True, r.rate, r.waveforms, "first_access_unit") for i, r in enumerate(references)])
+        self.reject_selection(path, stream, None)
+        for index, (reference, windows) in enumerate(zip(references, cuts)):
+            with self.subTest(path=path.name, presentation=index):
+                head = self.inspect(path, reference, stream, offsets, presentation=index)
+                self.assertEqual(head["time_base"], [1, clock or reference.rate])
+                if clock:
+                    self.assertEqual(head["container_sample_rate"], container_rate)
+                if self.caps["features"]["scene_render"]:
+                    self.compare(path, reference, stream, windows, presentation=index)
+
+    def test_multirate_presentations(self):
+        # The same 4096 ExSS ticks carry either 4096 or 2048 PCM frames.
+        # Distinct gains expose whole-AU displacements in the PCM comparison.
+        def scaled(channels, level):
+            scales = chunk(14, le(level, 6) * 6)
+            return scales + tonal(channels)[len(scales):]
+
+        high = replace(express(channels=6), samples=tuple(
+            wrap(subwoofer() + scaled(5, 37 - i)) for i in range(6)))
+        low = replace(express(24000), samples=tuple(
+            wrap(scaled(2, 32 + i), groups=2, sample_code=11) for i in range(6)))
+
+        # Physical order flips on every AU. The programme IDs stay fixed.
+        def frames_for(order):
+            return tuple(multiplex(units, order=order if i % 2 == 0 else order[::-1])
+                         for i, units in enumerate(zip(low.samples, high.samples)))
+
+        frames = frames_for((1, 0))
+        offsets = [i * len(frames[0]) for i in range(len(frames))]
+
+        raw = self.work / "programmes.dts"
+        raw.write_bytes(b"".join(frames))
+        self.check_programmes(raw, (high, low), offsets,
+                              ([(0, 4096), (4096, 24576)], [(0, 2048), (2048, 12288)]))
+        self.reject_selection(raw, 0, 2)
+        self.reject_selection(raw, 0, 8, status=2)
+
+        # The track delay is six 48 kHz samples or three 24 kHz samples.
+        # Both Block trims span more than one AU of their lace.
+        mkv = self.work / "programmes.mkv"
+        mkv.write_bytes(matroska_tracks(
+            [mkv_entry(1), mkv_entry(6, codec_delay_ns=125000)],
+            [(1, 0, wrap(tonal(1), groups=1), 0),
+             (2, 0, frames[:3], 120000000, "fixed", 256),
+             (2, 256, frames[3:], -130000000, "ebml", 256)]))
+        self.check_programmes(mkv, (high, low), offsets,
+                              ([(6, 6528), (18528, 24576)], [(3, 3264), (9264, 12288)]), stream=1, clock=1000)
+
+        # TS 102 114 E.2.2.3.2. A multi-asset dtsh entry describes the first
+        # physical asset. Edit starts use 90 kHz, durations use 48 kHz.
+        cuts = ([(193, 7394), (11363, 21166)], [(97, 3697), (5682, 10583)])
+        for fragmented, first, sequence in ((False, high, frames), (True, low, frames_for((0, 1)))):
+            multi = replace(first, samples=sequence, fourcc=b"dtsh", udts=first.udts[:-1] + b"\x80",
+                            clock=90000, ticks=7680, edits=((361, 7201), (21304, 9803)))
+            path = self.work / ("fragmented.mp4" if fragmented else "programmes.mp4")
+            data, positions = movie(pcm_track(), multi, movie_clock=48000, fragmented=fragmented, fragment_size=2)
+            path.write_bytes(data)
+            self.check_programmes(path, (high, low), positions[1], cuts,
+                                  stream=1, clock=90000, container_rate=first.rate)
+            if fragmented and self.caps["dts_native_express_binaural_seek"]:
+                self.compare(path, high, 1, cuts[0], binaural=True, presentation=0)
+
+            # Reject missing multi-asset signalling or a description of
+            # the selected asset when it differs from the first on disk.
+            invalid = first.udts if not fragmented else high.udts[:17] + multi.udts[17:]
+            data, _ = movie(replace(multi, udts=invalid), movie_clock=48000, fragmented=fragmented)
+            path.write_bytes(data)
+            self.reject_selection(path, 0, 0)
+
+    def test_presentation_failures_are_local(self):
+        stereo, surround = programme_units()
+        damaged = bytearray(surround)
+        damaged[-1] ^= 1
+        # 44.1 kHz would give the first asset a different AU duration.
+        wrong_rate = wrap(content(), sample_code=6)
+        path = self.work / "damaged.mkv"
+        header = mkv_entry(6)
+        for reason, bad in (("checksum", multiplex((stereo, damaged))),
+                            ("first asset clock", multiplex((stereo, wrong_rate))),
+                            ("mixed assets", multiplex((stereo, surround), masks=(3, 1)))):
+            with self.subTest(reason=reason):
+                path.write_bytes(matroska_tracks([header], [(1, 0, (bad,) * 3, 0, "fixed", 256)]))
+                row, = self.invoke(cli, "tracks", path)
+                self.assertTrue(row["codec_supported"] and row["dts_presentation_required"], row)
+                invalid, valid = row["dts_presentations"]
+                self.assertFalse(invalid["codec_supported"])
+                self.assertTrue(invalid["diagnostic"]["message"])
+                self.assertTrue(valid["codec_supported"])
+                self.reject_selection(path, 0, 0)
+                reference = replace(express(), samples=(stereo,) * 3)
+                self.inspect(path, reference, 0, [0, len(bad), 2 * len(bad)], presentation=1)
+                if self.caps["features"]["scene_render"]:
+                    self.compare(path, reference, 0, [(0, 4096), (4096, 12288)], presentation=1)
+
+        # A track clock matching neither asset cannot describe this stream.
+        path.write_bytes(matroska_tracks([mkv_entry(6, 32000)], [(1, 0, reordered((stereo, surround)), 0, "fixed", 256)]))
+        row, = self.invoke(cli, "tracks", path)
+        self.assertFalse(row["codec_supported"])
+        self.reject_selection(path, 0, 0)
+
+        # Both assets have identical PCM and the first descriptor still
+        # supplies presentation zero. A change of logical ID breaks continuity.
+        raw = self.work / "changed.dts"
+        pair = (surround, surround)
+        raw.write_bytes(multiplex(pair) + multiplex(pair, masks=(1, 2), order=(0, 1)))
+        self.reject_selection(raw, 0, 0)
 
     def test_rejects_misdeclared_tracks(self):
         track = express()

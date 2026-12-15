@@ -76,7 +76,8 @@ void usage() {
                  "when hd_fold is position or mixed. hd_declarations counts sources before expansion.\n"
                  "--dts-native-objects selects the native Core and XLL decoders for HD objects.\n"
                  "--dts-native-hra selects the native 48 or 96 kHz DTS-HD High Resolution channel bed.\n"
-                 "--dts-native-express selects the standalone DTS Express (LBR) channel bed.\n"
+                 "--dts-native-express [--presentation N] selects an ExSS 0 DTS Express channel bed.\n"
+                 "For multiple presentations or assets, select a zero-based presentation (0-7).\n"
                  "--adapt-bed pans missing DTS-HD bed channels to the target speakers. Stereo omits LFE.\n"
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render INPUT.dtsuhd [--dts-uhd] --target LAYOUT [--binaural-filters NAME] "
@@ -129,7 +130,7 @@ Options parse(int argc, char **argv) {
     if (consume || catalogue)
         flags.add_options()("stream", po::value<int>(), "zero-based container stream index");
     if (inspect || render) {
-        flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id")(
+        flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id or DTS Express presentation")(
             "dts-uhd", "read DTS-UHD XLL point objects")(
             "dts-object", po::value<std::vector<std::string>>()->composing(), "select a DTS-UHD object or group");
         for (const auto &profile : dts_hd_profiles) flags.add_options()(profile.option, profile.name);
@@ -219,9 +220,15 @@ Options parse(int argc, char **argv) {
     if (vars.count("programme")) o.programme_text = vars["programme"].as<std::string>();
     if (vars.count("presentation")) {
         const auto id = vars["presentation"].as<int64_t>();
-        if (id < 0 || id > int64_t{UINT32_MAX}) throw po::error("--presentation must be an integer from 0 to 4294967295");
-        if (o.programme_text) throw po::error("--programme selects an E-AC-3 programme and --presentation an IAMF one");
-        o.presentation = static_cast<uint32_t>(id);
+        if (o.programme_text) throw po::error("--programme and --presentation are mutually exclusive");
+        if (o.dts.hd && o.dts.hd->kind == DtsHdKind::express) {
+            if (id < 0 || id > 7) throw po::error("DTS Express --presentation must be an integer from 0 to 7");
+            o.dts.express_presentation = static_cast<unsigned>(id);
+        } else {
+            if (id < 0 || id > int64_t{UINT32_MAX})
+                throw po::error("--presentation must be an integer from 0 to 4294967295");
+            o.presentation = static_cast<uint32_t>(id);
+        }
     }
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
@@ -249,6 +256,37 @@ void eac3_programme(Options &o) {
     o.programme = static_cast<uint32_t>(id);
 }
 bool dts_hd_supported(const ooa_api_v1 &api, const DtsHdProfile &profile);
+bool express_selection_supported(const ooa_api_v1 &api);
+
+void describe_express_presentations(const fs::path &path, const ooa_api_v1 &api, DtsHdInput &hd,
+                                    unsigned count, object &row) {
+    row["channels"] = nullptr;
+    row["dts_presentation_required"] = true;
+    if (!express_selection_supported(api))
+        throw std::runtime_error("DTS Express presentation selection requires libooa ABI 1.24");
+    json::array entries;
+    bool available = false;
+    for (unsigned id = 0; id < count; ++id) {
+        object entry{{"presentation", id}, {"codec_supported", false}};
+        try {
+            DtsOptions options;
+            options.hd = &native_express;
+            options.express_presentation = id;
+            const auto first = read_dts_scene(api, path, 1, nullptr, options, {}, &hd);
+            entry["codec_supported"] = true;
+            entry["probe"] = "first_access_unit";
+            entry["channels"] = first.channels;
+            entry["sample_rate"] = first.sample_rate;
+            available = true;
+        } catch (const std::runtime_error &error) {
+            entry["diagnostic"] = object{{"message", error.what()}};
+        }
+        entries.push_back(std::move(entry));
+    }
+    row["dts_presentations"] = std::move(entries);
+    row["codec_supported"] = available;
+    if (available) row["dts_profile_option"] = std::string("--") + native_express.option;
+}
 
 // A DTS codec tag alone also covers channel-only and fixed-height audio.
 // Probe the selected presentation through the same explicit reader used by inspect.
@@ -265,6 +303,8 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
     try {
         DtsHdInput hd(path, stream);
         const auto unit = dts_hd_unit(hd.next());
+        if (unit.requires_presentation())
+            return describe_express_presentations(path, api, hd, unit.presentations, row);
         // Object tracks advertise the compatibility mix. Channel readers expose the decoded bed.
         if (unit.channels) row["channels"] = unit.channels;
         if (unit.kind == DtsHdKind::hra && !hra)
@@ -477,6 +517,9 @@ bool dts_selection_supported(const ooa_api_v1 &api) {
 bool dts_hd_supported(const ooa_api_v1 &api, const DtsHdProfile &profile) {
     return api.abi_minor >= profile.abi_minor && supports(api, OOA_CAP_DTS_DECODE, profile.query_flag);
 }
+bool express_selection_supported(const ooa_api_v1 &api) {
+    return api.abi_minor >= 24 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_SELECT_EXPRESS_PRESENTATION);
+}
 bool scene_adapt_bed_supported(const ooa_api_v1 &api) {
     return api.abi_minor >= 22 && supports(api, OOA_CAP_SCENE_RENDER, OOA_SCENE_ADAPT_BED);
 }
@@ -544,6 +587,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_native_xch", api.abi_minor >= 19 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_XCH)},
                      {"dts_native_hra", api.abi_minor >= 20 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_HRA)},
                      {"dts_native_express", dts_hd_supported(api, native_express)},
+                     {"dts_express_presentation_selection", express_selection_supported(api)},
                      {"dts_native_ace", api.abi_minor >= 23 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE)},
                      {"dts_native_ace_clone", api.abi_minor >= 23 && supports(api, OOA_CAP_DTS_DECODE,
                                                         OOA_DTS_NATIVE_ACE | OOA_SCENE_CLONEABLE)},
@@ -1093,6 +1137,8 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
     if (options.base || options.native_profile || options.assume_au_offset)
         throw po::error("DTS scenes use the scene renderer without native OAMD options");
     if (const auto *hd = options.dts.hd) {
+        if (options.dts.express_presentation && !express_selection_supported(api))
+            throw std::runtime_error("DTS Express presentation selection requires libooa ABI 1.24");
         if (!dts_hd_supported(api, *hd))
             throw std::runtime_error(std::string("--") + hd->option + " requires libooa ABI 1." +
                                      std::to_string(hd->abi_minor) + " with the " + hd->name + " decoder");
@@ -1124,7 +1170,7 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
     options.dts_scene = true;
     const auto *track = movie ? &dts_track(*movie, options.stream) : nullptr;
     std::optional<DtsHdInput> hd;
-    if (container) hd.emplace(options.input, options.stream);
+    if (container) hd.emplace(options.input, options.stream, options.dts.express_presentation);
     Consumer(api, options).run_dts_scene(track, movie ? movie->movie_timescale : 0, hd ? &*hd : nullptr);
     return 0;
 }
