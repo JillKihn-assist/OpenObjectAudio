@@ -59,6 +59,7 @@ DTS_NATIVE_VQ = 128
 DTS_NATIVE_X96 = 256
 DTS_NATIVE_XCH = 512
 DTS_NATIVE_HRA = 1024
+DTS_NATIVE_EXPRESS = 2048
 BASE_AUDIO = 1
 INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
@@ -448,8 +449,12 @@ class Library:
         """Whether native_hra_v1 can decode DTS-HD High Resolution Audio beds."""
         return self._dts_capability(20, DTS_NATIVE_HRA)
 
+    def can_decode_dts_native_express(self) -> bool:
+        """Whether native_express_v1 can decode DTS Express (LBR) channel beds."""
+        return self._dts_capability(21, DTS_NATIVE_EXPRESS)
+
     def can_clone_dts_native_core(self) -> bool:
-        """Whether this library can snapshot its supported native Core presentations."""
+        """Whether the native DTS backend can snapshot its supported presentations."""
         return "dts_clone" in self._calls and self._dts_capability(18, DTS_NATIVE_CORE | SCENE_CLONEABLE)
 
     def can_clone(self, feature: str) -> bool:
@@ -489,6 +494,7 @@ class Library:
                 "dts_native_x96": self.can_decode_dts_native_x96(),
                 "dts_native_xch": self.can_decode_dts_native_xch(),
                 "dts_native_hra": self.can_decode_dts_native_hra(),
+                "dts_native_express": self.can_decode_dts_native_express(),
                 "dts_native_clone": self.can_clone_dts_native_core(),
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
@@ -528,7 +534,9 @@ class Library:
     def dts_reader(self, *, input_mode: str = "byte_stream", presentation: str = "auto",
                    object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                    source_byte_offset: int = 0):
-        """Read DTS (ABI 1.8), including UHD ID selection (1.11), HD objects (1.13+) and native Core (1.17)."""
+        """Read DTS (ABI 1.8), including UHD ID selection (1.11), HD objects (1.13+),
+        native Core (1.17+) and native Express (1.21).
+        """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
                          start_sample=start_sample, source_byte_offset=source_byte_offset)

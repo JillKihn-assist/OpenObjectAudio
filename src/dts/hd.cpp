@@ -179,6 +179,7 @@ void check_sync(DtsHdComponent& component, Bytes data, unsigned expected, DtsXll
         const unsigned format = fields.read(8);
         if (format == 2) fields.skip(11 * 8); // Decoder initialization, Table 9-1.
         else if (format != 1) throw Failure{"exss_lbr_header_type"};
+        component.header_bytes = fields.bits.position() / 8;
         return;
     }
 

@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "lbr_residual.hpp"
+
+#include <bit>
+#include <cmath>
+#include <numbers>
+#include <optional>
+
+namespace ooa::dts::lbr {
+namespace {
+using namespace std::string_view_literals;
+using Coefficients = std::array<double, 8>;
+using Factors = std::array<int, 8>;
+using Samples = std::span<float, 128>;
+
+// TS 102 114 Tables 9-20 and 9-24. The profile is per channel pair.
+// Reordering changes the destination band, not the quantizer in the coded slot.
+struct Profile {
+    unsigned bands, min_mono, max_mono, detail;
+    std::array<unsigned, 32> levels{};
+
+    Profile(unsigned count, unsigned channels, unsigned rate, unsigned bitrate) : bands(count) {
+        const auto base = 500 + 250 * channels;
+        const auto from_khz = [&](unsigned k) { return std::min(bands, bands * 2000 * k / rate); };
+        min_mono = from_khz(2);
+        max_mono = from_khz(14);
+        detail = from_khz(bitrate >= 176 * base ? 24 : bitrate >= 100 * base ? 18 : 16);
+    }
+
+    void quantizers(unsigned code, unsigned rate) {
+        const auto level = (code >> 3) & 7;
+        const auto slope = code >> 6;
+        for (unsigned b = 0; b < bands; ++b) {
+            const auto f = 12 * b * rate / (1000 * bands);
+            const auto snr = 18000 / (f + 100 + 40 * slope) + 20 * level;
+            levels[b] = snr <= 95 ? 1 : snr <= 140 ? 2 : snr <= 180 ? 3 : snr <= 230 ? 4 : 5;
+        }
+        // The peak selector reallocates the first eight slots. In slots
+        // 6..7 the peak can be transmitted as an explicit band index.
+        constexpr unsigned source[8][8]{
+            {0, 1, 2, 3, 4, 5, 6, 7}, {1, 0, 2, 3, 4, 5, 6, 7},
+            {3, 1, 0, 2, 4, 5, 6, 7}, {1, 2, 3, 0, 4, 5, 6, 7},
+            {1, 2, 5, 3, 0, 4, 6, 7}, {1, 2, 2, 5, 3, 0, 4, 6},
+            {1, 2, 2, 6, 5, 3, 0, 4}, {1, 2, 2, 6, 5, 4, 0, 3}
+        };
+        const auto base = levels;
+        for (unsigned i = 0; i < 8; ++i) levels[i] = base[source[code & 7][i]];
+    }
+};
+
+// Table 9-29. Interpolate signed deltas toward the preceding knot.
+void read_envelope(Bits& bits, Factors& f) {
+    f[0] = static_cast<int>(bits.variable(tables::fstRsdAmp));
+    for (unsigned pos = 0; pos < 7;) {
+        const auto step = bits.variable(tables::rsdAppx) + 1;
+        if (step > 7 - pos) throw "invalid_dts_lbr_grid_distance"sv;
+        const auto d = static_cast<int>(bits.variable(tables::rsdAmp));
+        const auto delta = (d & 1) ? (d + 1) / 2 : -(d / 2);
+        for (unsigned i = 1; i <= step; ++i)
+            f[pos + i] = f[pos] + delta * static_cast<int>(i) / static_cast<int>(step);
+        pos += step;
+    }
+}
+
+int escape(Bits& bits) {
+    const auto value = bits.escape();
+    if (value > 56) throw "invalid_dts_lbr_grid_value"sv;
+    return static_cast<int>(value);
+}
+
+// Tables 9-27 and 9-30. Decode each bit of the prefix once, including
+// the suffixes of the two five-bit escape prefixes 10111 and 00111.
+int grid2_value(Bits& bits) {
+    if (!bits.read(1)) return bits.read(1) ? 1 : 2;
+    if (bits.read(1)) return 0;
+    for (int i = 3; i <= 5; ++i)
+        if (!bits.read(1)) return i;
+    for (int i = 6; i <= 9; ++i)
+        if (bits.read(1)) return i;
+    switch (bits.read(2)) {
+        case 0: return 10;
+        case 3: return 11;
+        case 2: return bits.read(1) ? 16 : 12;
+    }
+    if (!bits.read(1)) {
+        if (bits.read(1)) return 17;
+        return bits.read(1) ? 13 : 18;
+    }
+    if (!bits.read(1)) return 14;
+    return bits.read(1) ? escape(bits) : 15;
+}
+
+int grid3_value(Bits& bits) {
+    if (bits.read(1)) return 16;
+    if (bits.read(1)) return 15;
+    if (!bits.read(1)) return 17;
+    if (!bits.read(1)) return 14;
+    if (!bits.read(1)) return 18;
+    if (!bits.read(1)) return 13;
+    if (bits.read(1)) return 19;
+    if (!bits.read(1)) return 12;
+    if (bits.read(1)) return 20;
+    if (!bits.read(1)) return 11;
+    if (bits.read(1)) return 21;
+    return bits.read(1) ? escape(bits) : 10;
+}
+
+struct Grid {
+    std::array<Factors, 11> coarse{};
+    std::array<std::array<int, 64>, 3> temporal{};
+    std::array<int, 32> average{};
+    std::array<Factors, 32> detail{};
+
+    void grid1(Bits& bits, unsigned first, unsigned bands) {
+        const auto size = bands == 32 ? 11u : bands == 16 ? 8u : 6u;
+        for (unsigned b = first; b < size; ++b) read_envelope(bits, coarse[b]);
+        for (unsigned b = 4; b < bands; ++b)
+            average[b] = 16 - static_cast<int>(bits.variable(tables::avgG3));
+    }
+
+    void grid2(Bits& bits, unsigned first, unsigned last) {
+        for (unsigned b = first; b < last; ++b)
+            for (unsigned i = 0; i < 64; i += 8)
+                if (bits.read(1))
+                    for (unsigned j = i; j < i + 8; ++j) temporal[b][j] = grid2_value(bits);
+    }
+
+    void grid3(Bits& bits, unsigned band) {
+        for (auto& v : detail[band]) v = 16 - grid3_value(bits);
+    }
+
+    // Interpolate the overlapping Grid 1 envelopes at the centers of
+    // the 32-band grid in Q7. Bands 4 and 5 share the same envelope.
+    int scale(unsigned b, unsigned pair) const {
+        constexpr unsigned centers[]{0, 1, 2, 3, 4, 6, 9, 13, 18, 24, 31};
+        const auto block = pair / 8;
+        if (b < 4) return coarse[b][block];
+        unsigned k = 4;
+        while (centers[k] < b) ++k;
+        int value = coarse[k][block];
+        if (b == 5) value = coarse[4][block];
+        else if (b != centers[k]) {
+            const auto width = centers[k] - centers[k - 1];
+            const auto weight = static_cast<int>((128 * (b - centers[k - 1]) + width / 2) / width);
+            value = ((128 - weight) * coarse[k - 1][block] + weight * value) >> 7;
+        }
+        return value + average[b] + detail[b][block] - temporal[b < 10 ? 0 : b < 18 ? 1 : 2][pair];
+    }
+};
+
+// Table 9-28, nCodeVal. The symbol at the root beginning with '1'
+// takes two bits; the two longest positive codes take six.
+std::optional<unsigned> level8(Bits& bits) {
+    if (bits.remaining() < 2) return {};
+    const auto start = bits.read(2);
+    if (start & 1) return start == 1 ? 2 : 3;
+    if (start == 2) {
+        if (!bits.remaining()) return {};
+        return bits.read(1) ? 0 : 4;
+    }
+    for (auto index : {1u, 5u, 6u, 7u}) {
+        if (!bits.remaining()) return {};
+        if (!bits.read(1)) return index;
+    }
+    return 4;
+}
+
+template<std::size_t Base>
+unsigned unpack(Bits& bits, Samples out, const std::array<double, Base>& levels) {
+    constexpr unsigned group = Base == 3 ? 5 : 3;
+    constexpr unsigned width = Base == 3 ? 8 : 7;
+    constexpr unsigned limit = Base == 3 ? 243 : 125;
+    for (unsigned i = 0; i < out.size(); i += group) {
+        if (bits.remaining() < width) return i;
+        auto word = bits.read(width);
+        if (word >= limit) throw "invalid_dts_lbr_packed_samples"sv;
+        for (unsigned j = group; j-- > 0;) {
+            if (i + j < out.size()) out[i + j] = static_cast<float>(levels[word % Base]);
+            word /= Base;
+        }
+    }
+    return 128;
+}
+
+unsigned read_samples(Bits& bits, unsigned level, Samples samples) {
+    if (!bits.remaining()) return 0;
+    const auto method = bits.read(1);
+    if (level == 2 && !method) return unpack(bits, samples, tables::residualLevels3);
+    if (level == 3) return unpack(bits, samples, tables::residualLevels5);
+    for (unsigned i = 0; i < samples.size(); ++i) {
+        auto& x = samples[i];
+        switch (level) {
+            case 1:
+                if (!bits.remaining()) return i;
+                x = static_cast<float>(tables::residualQuant10[bits.read(1)]);
+                break;
+            case 2:
+                if (!bits.remaining()) return i;
+                if (bits.read(1)) {
+                    if (!bits.remaining()) return i;
+                    x = static_cast<float>(tables::residualQuant16[bits.read(1)]);
+                } else x = 0;
+                break;
+            case 4: {
+                const auto index = level8(bits);
+                if (!index) return i;
+                x = static_cast<float>(tables::residualLevels8[*index]);
+                break;
+            }
+            case 5:
+                if (bits.remaining() < 4) return i;
+                x = static_cast<float>(tables::residualLevels16[bits.read(4)]);
+                break;
+        }
+    }
+    return 128;
+}
+
+// Complete high-grid and first time-sample layers can carry zero
+// lookahead after the final symbol, in addition to byte alignment.
+void end_of_layer(Bits& bits) {
+    if (bits.remaining() < 8) return;
+    while (bits.remaining() >= 8)
+        if (bits.read(8)) throw "unsupported_dts_lbr_layer_data"sv;
+    if (bits.read(static_cast<unsigned>(bits.remaining()))) throw "unsupported_dts_lbr_layer_data"sv;
+}
+
+// Section 9.6.3.5. Asymmetric sine quantization around code 8,
+// followed by the reflection-to-direct step-up recursion.
+Coefficients read_lpc(Bits& bits) {
+    Coefficients a{};
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto code = static_cast<int>(bits.read(4)) - 8;
+        const auto k = std::sin(std::numbers::pi * code / (code < 0 ? 17 : 15));
+        const auto previous = a;
+        for (unsigned j = 0; j < i; ++j) a[j] += k * previous[i - 1 - j];
+        a[i] = k;
+    }
+    return a;
+}
+
+// The residual grid has half-octave index steps with two low-end
+// reconstruction levels. This scale is distinct from tonal amplitudes.
+float amplitude(int index) {
+    static const auto values = [] {
+        std::array<float, 56> a{0.125f, 0.375f};
+        for (unsigned i = 2; i < a.size(); ++i) a[i] = std::exp2(0.5f * static_cast<float>(i) - 1.75f);
+        return a;
+    }();
+    // Apply both differential corrections before the range decision.
+    // A grid cell outside the 56 active steps has zero gain.
+    const auto i = static_cast<unsigned>(index);
+    return i < values.size() ? values[i] : 0.0f;
+}
+
+struct ChannelData {
+    Grid grid;
+    std::array<std::array<Coefficients, 2>, 3> filters{};
+    std::array<unsigned, 32> coded{};
+    std::array<std::array<float, 4>, 8> balance{};
+};
+
+struct Pair {
+    Profile p;
+    unsigned channels;
+    std::span<float> output;
+    std::array<ChannelData, 2> data{};
+    std::array<unsigned, 32> ms{}, lr{};
+    std::array<unsigned, 32> order{};
+    bool spatial{};
+
+    Samples band(unsigned ch, unsigned b) {
+        return output.subspan(128 * (p.bands * ch + b)).first<128>();
+    }
+
+    void grid1(Bits bits, unsigned additional_channels) {
+        // At 8/16/32 kHz the 2 kHz split occurs at band 4. The two
+        // lower stereo envelopes are interleaved in the first layer.
+        const auto first = channels == 1 ? 2u : p.min_mono;
+        for (unsigned b = 2; b < first; ++b)
+            for (auto& ch : data) read_envelope(bits, ch.grid.coarse[b]);
+        data[0].grid.grid1(bits, first, p.bands);
+        if (channels < 2) return end_of_layer(bits);
+        if (bits.remaining() < 8) return;
+        spatial = true;
+        const unsigned minimum[]{bits.read(4), bits.read(4)};
+        for (unsigned i = 0; i < p.bands / 4; ++i) {
+            for (unsigned c = 0; c < 2; ++c) {
+                for (auto& a : data[c].balance[i]) {
+                    const auto code = bits.variable(tables::stGrid) + minimum[c];
+                    if (code > 31) throw "unsupported_dts_lbr_balance"sv;
+                    const auto shift = static_cast<int>(code / 2);
+                    const auto exponent = shift ? (2 * shift - 1) * (code & 1 ? -1 : 1) : 0;
+                    a = std::exp2(static_cast<float>(exponent) * 0.25f);
+                }
+            }
+        }
+        // Table 9-23. Pair zero can also carry a coarse image for
+        // other channels. Only neutral images are supported here.
+        if (bits.remaining() >= 8) {
+            for (unsigned c = 0; c < additional_channels; ++c) {
+                if (bits.read(4)) throw "unsupported_dts_lbr_spatial"sv;
+                for (unsigned i = 0; i < p.bands; ++i)
+                    if (bits.variable(tables::stGrid)) throw "unsupported_dts_lbr_spatial"sv;
+            }
+            if (bits.remaining() >= 8) throw "unsupported_dts_lbr_spatial"sv;
+        }
+    }
+
+    void lpc(Bits& bits, unsigned b) {
+        for (unsigned c = 0; c < channels; ++c) {
+            auto& filters = data[c].filters[b];
+            filters[0] = read_lpc(bits);
+            filters[1] = b == 2 ? filters[0] : read_lpc(bits);
+        }
+    }
+
+    // Tables 9-22..28. In the partial-mono range the first pass
+    // transmits a single signal. A second pass can add the other channel
+    // using the same permutation. Higher bands carry both consecutively.
+    void samples(Bits& bits, unsigned slot, bool second = false) {
+        const bool shared = channels == 2 && slot >= p.min_mono && slot < p.max_mono;
+        const unsigned first = second && shared ? 1 : 0;
+        const unsigned end = shared ? first + 1 : channels;
+        const auto width = static_cast<unsigned>(std::bit_width(p.bands - 1));
+        const auto b = first ? order[slot] : slot < 6 ? slot : bits.read(width);
+        if (data[first].coded[b]) throw "invalid_dts_lbr_band_order"sv;
+        order[slot] = b;
+        auto& grid = data[first].grid;
+        if (slot == 12) {
+            for (unsigned i = 4; i < p.detail; ++i)
+                if (!data[first].coded[i]) grid.grid3(bits, i);
+        } else if (slot < 12 && b >= 4) {
+            grid.grid3(bits, b);
+        }
+        if (channels == 2 && !first) ms[b] = bits.read(8);
+        if (second) lr[b] = bits.read(8);
+        for (unsigned c = first; c < end; ++c) {
+            const auto count = read_samples(bits, p.levels[slot], band(c, b));
+            if (count != 128 && !second && slot < 6) throw "truncated_dts_lbr_data"sv;
+            data[c].coded[b] = count;
+        }
+        // SecChPres (Table 9-28) commits a complete secondary subband
+        // only while the partial-mono pass still has its lookahead.
+        if (first && bits.remaining() < 20) data[1].coded[b] = 0;
+    }
+
+    void high(Bits bits, unsigned rate) {
+        p.quantizers(bits.read(8), rate);
+        lpc(bits, 0);
+        lpc(bits, 1);
+        samples(bits, 0);
+        samples(bits, 1);
+        for (unsigned b = 0; b < 2; ++b)
+            for (unsigned c = 0; c < channels; ++c)
+                read_envelope(bits, data[c].grid.coarse[b]);
+        end_of_layer(bits);
+    }
+
+    void times1(Bits bits) {
+        lpc(bits, 2);
+        samples(bits, 2);
+        samples(bits, 3);
+        data[0].grid.grid2(bits, 0, 1);
+        samples(bits, 4);
+        samples(bits, 5);
+        end_of_layer(bits);
+    }
+
+    void times2(Bits bits) {
+        const auto groups = p.bands == 32 ? 3u : p.bands == 16 ? 2u : 1u;
+        data[0].grid.grid2(bits, 1, groups);
+        const auto end = channels == 1 ? p.bands : p.max_mono;
+        for (unsigned slot = 6; slot < end; ++slot) {
+            if (bits.remaining() < 8) return;
+            samples(bits, slot);
+        }
+        if (channels == 2 && bits.remaining() >= 8) {
+            auto& grid = data[1].grid;
+            grid.grid1(bits, p.min_mono, p.bands);
+            grid.grid2(bits, 0, groups);
+            for (unsigned slot = p.min_mono; slot < p.bands; ++slot) {
+                if (bits.remaining() < 20) return;
+                samples(bits, slot, true);
+            }
+        }
+        end_of_layer(bits);
+    }
+
+    void reconstruct(unsigned c, unsigned b, std::minstd_rand& noise) {
+        auto out = band(c, b);
+        const auto& ch = data[c];
+        if (ch.coded[b] < 128) {
+            if (b < 2) return;
+            // Tables 9-28 and 9-32 allow a scaled TS2 layer to end
+            // inside a band. The noise floor rises over bands 2..5.
+            const float peak = (std::numbers::pi_v<float> / 16) * static_cast<float>(std::min(4u, b - 1));
+            constexpr float unit = 2.0f / static_cast<float>(std::minstd_rand::max());
+            for (auto& x : out.subspan(ch.coded[b])) x = peak * (static_cast<float>(noise()) * unit - 1);
+        }
+        for (unsigned i = 0; i < 64; ++i) {
+            const auto gain = amplitude(ch.grid.scale(b, i));
+            out[2 * i] *= gain;
+            out[2 * i + 1] *= gain;
+        }
+    }
+
+    void stereo(unsigned b, float left, float right) {
+        auto l = band(0, b), r = band(1, b);
+        for (unsigned i = 0; i < 128; ++i) {
+            const auto flag = 1u << (i / 16);
+            if (b < p.min_mono) {
+                if (ms[b] & flag) {
+                    const auto sum = (l[i] + r[i]) * 0.5f;
+                    r[i] = (l[i] - r[i]) * 0.5f;
+                    l[i] = sum;
+                }
+            } else if (data[1].coded[b] == 128) {
+                if (lr[b] & flag) {
+                    std::swap(l[i], r[i]);
+                    if (ms[b] & flag) r[i] = -r[i];
+                }
+            } else if (spatial) {
+                const auto group = (b - 2) / 4;
+                const auto next_l = data[0].balance[group][i / 32];
+                const auto next_r = data[1].balance[group][i / 32];
+                const auto fraction = static_cast<float>(i % 32) / 32;
+                r[i] = l[i] * std::lerp(right, next_r, fraction) * (ms[b] & flag ? -1 : 1);
+                l[i] *= std::lerp(left, next_l, fraction);
+                if (i % 32 == 31) {
+                    left = next_l;
+                    right = next_r;
+                }
+            } else {
+                r[i] = l[i];
+            }
+        }
+    }
+};
+
+} // namespace
+
+void Residual::decode(const Chunks& chunks, unsigned channels, unsigned rate, unsigned bitrate,
+                      std::span<float> output) {
+    const auto frames = static_cast<unsigned>(output.size() / channels);
+    const Profile profile(frames / 128, channels, rate, bitrate);
+    history_.resize(channels);
+    for (unsigned ch = 0; ch < channels; ch += 2) {
+        const auto count = std::min(2u, channels - ch);
+        const auto id = ch / 2;
+        const auto g = chunks[48 + id], high = chunks[64 + id];
+        const auto t1 = chunks[80 + id], t2 = chunks[96 + id];
+        Pair pair{profile, count, output.subspan(ch * frames, count * frames)};
+        if (!g.empty()) pair.grid1(Bits(g), ch == 0 ? channels - count : 0);
+        if (!high.empty()) pair.high(Bits(high), rate);
+        if ((!t1.empty() && (g.empty() || high.empty())) || (!t2.empty() && t1.empty()))
+            throw "unsupported_dts_lbr_residual_layers"sv;
+        if (!t1.empty()) pair.times1(Bits(t1));
+        if (!t2.empty()) pair.times2(Bits(t2));
+
+        if (!g.empty() || !high.empty()) {
+            for (unsigned b = 0; b < profile.bands; ++b) {
+                if (b >= 2 && g.empty()) continue;
+                pair.reconstruct(0, b, noise_);
+                if (count == 2) {
+                    if (b < profile.min_mono || pair.data[1].coded[b] == 128) pair.reconstruct(1, b, noise_);
+                    const auto group = b < 2 ? 0 : (b - 2) / 4;
+                    pair.stereo(b, history_[ch].balance[group], history_[ch + 1].balance[group]);
+                }
+            }
+        }
+
+        // Predictor updates lag the coded residual by 16 subband samples.
+        // The preceding frame's last selector still applies to samples 0..15.
+        for (unsigned c = 0; c < count; ++c) {
+            // Each four-band group shares one continuous gain ramp,
+            // including intervals whose secondary channel was complete.
+            for (unsigned i = 0; i < profile.bands / 4; ++i)
+                history_[ch + c].balance[i] = pair.spatial ? pair.data[c].balance[i].back() : 1.0f;
+            for (unsigned b = 0; b < 3; ++b) {
+                auto& [taps, delay] = history_[ch + c].lpc[b];
+                const auto& filters = pair.data[c].filters[b];
+                auto out = pair.band(c, b);
+                for (unsigned i = 0; i < out.size(); ++i) {
+                    if (i == 16 || i == 80) taps = filters[i / 64];
+                    double value = out[i];
+                    for (unsigned j = 0; j < 8; ++j) value -= taps[j] * delay[j];
+                    std::move_backward(delay.begin(), delay.end() - 1, delay.end());
+                    delay.front() = value;
+                    out[i] = static_cast<float>(value);
+                    if (!std::isfinite(out[i])) throw "invalid_dts_lbr_prediction"sv;
+                }
+            }
+        }
+    }
+}
+
+} // namespace ooa::dts::lbr

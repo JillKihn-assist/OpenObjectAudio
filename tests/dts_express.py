@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Self-contained 5.1 DTS Express tone and LFE routing test (TS 102 114 §9)."""
+"""Self-authored DTS Express access units and decoder checks (TS 102 114 §§7, 9)."""
+import argparse
+from array import array
 from binascii import crc_hqx
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -9,55 +12,97 @@ import subprocess
 import sys
 import tempfile
 
+from fixtures.dts_lbr_residual import chunk, le, residual_chunks
 
-def extension_header():
-    # One 4096-sample ExSS 0, one 24-bit 48 kHz asset, coding mode 2 (LBR).
-    fields = [(32, 0x64582025), (11, 0), (8, 35), (16, 4095),
-              (1, 1), (2, 2), (3, 7), (7, 0), (1, 1), (8, 1), (1, 0),
-              (16, 4059), (9, 15), (3, 0), (3, 0), (5, 23), (4, 12), (8, 5),
-              (1, 1), (1, 0), (1, 1), (2, 0), (4, 15), (3, 0), (2, 0),
-              (2, 2), (14, 4059), (1, 1), (2, 0)]
+
+def extension_header(groups=15, sample_code=12, depth=24, static=True, sync=True):
+    # One ExSS 0 asset, coding mode 2. Duration is in reference clock cycles.
+    clock = 0 if sample_code <= 2 else 1 if sample_code <= 6 else 2
+    channels = sum((1, 2, 2, 1)[bit] for bit in range(4) if groups & (1 << bit))
+    fields = [(32, 0x64582025), (11, 0), (8, 35), (16, 4095), (1, int(static))]
+    if static:
+        fields += [(2, clock), (3, 7), (7, 0), (1, 1), (8, 1), (1, 0)]
+    fields += [(16, 4059), (9, 15), (3, 0)]
+    if static:
+        fields += [(3, 0), (5, depth - 1), (4, sample_code), (8, channels - 1), (1, 1)]
+        if channels > 2:
+            fields += [(1, 0)]
+        fields += [(1, 1), (2, 0), (4, groups), (3, 0)]
+    fields += [(2, 0), (2, 2), (14, 4059), (1, int(sync))]
     bits = ''.join(f'{value:0{width}b}' for width, value in fields)
     header = int(bits.ljust(34 * 8, '0'), 2).to_bytes(34, 'big')
     return header + struct.pack('>H', crc_hqx(header[5:], 0xffff))
 
 
-def access_unit():
-    def le(value, width):
-        return f'{value:0{width}b}'[::-1]
+def wrap(payload, *, groups=15, sample_code=12, depth=24, bitrate=384000,
+         init=2, static=True, checksum=True, flags=0x14):
+    config = struct.pack('>IB', 0x0a801921, init) if init else b''
+    if init == 2:
+        flags |= int(depth == 24) | (2 if groups & 8 else 0)
+        config += struct.pack('<BHHBBHH', sample_code, groups, 0x0801, flags, (bitrate >> 16) * 17,
+                              bitrate & 65535, bitrate & 65535)
+    size = 4096 - 36 - len(config) - 3
+    header = struct.pack('>BH', 0x84 if checksum else 0x86, size)
+    fill = size - (2 if checksum else 0) - len(payload) - 3
+    data = payload + struct.pack('>BH', 0x80, fill) + bytes(fill)
+    if checksum:
+        data = struct.pack('>H', (sum(header) + sum(data)) & 0xffff) + data
+    return extension_header(groups, sample_code, depth, static, bool(init)) + config + header + data
 
-    def chunk(kind, bits):
-        payload = int(bits[::-1], 2).to_bytes((len(bits) + 7) // 8, 'little')
-        return bytes((kind, len(payload))) + payload
 
-    rate = 384000
-    config = struct.pack('>IBB', 0x0a801921, 2, 12) + struct.pack(
-        '<HHBBHH', 15, 0x0801, 0x17, (rate >> 16) * 17, rate & 65535, rate & 65535)
-    header = struct.pack('>BH', 0x84, 4096 - 36 - len(config) - 3)
+def tonal(channels):
+    # §9.6.2.3. Successive frequency steps of 64, each routed to one channel.
+    width = (channels - 1).bit_length()
+    tones = ''.join('010001' + le(5, 4) + (le(i, width) if width else '') + '0' * (5 + channels)
+                    for i in range(channels))
+    return chunk(14, le(37, 6) * 6) + chunk(21, tones + '011010')
+
+
+def content():
     # Table 9-53. Eight positive and eight negative deltas at 750 Hz.
     lfe = le(0x800000 + 1000000, 24) + le(95, 8)
     for i in range(64):
         lfe += le((15 if i % 2 else 16) + (32 if i % 16 >= 8 else 0), 6)
-    # §9.6.2.3. Successive frequency steps of 64, each routed to one channel.
-    tones = ''.join('010001' + le(5, 4) + le(i, 3) + '0000000000' for i in range(5))
-    data = chunk(10, lfe) + chunk(14, le(37, 6) * 6) + chunk(21, tones + '011010')
-    fill = 4096 - 36 - len(config) - len(header) - 2 - len(data) - 3
-    data += struct.pack('>BH', 0x80, fill) + bytes(fill)
-    checksum = struct.pack('>H', (sum(header) + sum(data)) & 0xffff)
-    return extension_header() + config + header + checksum + data
+    return chunk(10, lfe) + tonal(5)
 
 
-def check(tool):
+def access_unit():
+    return wrap(content())
+
+
+def write_header(path):
+    # The C11 and Python host suites use the same deterministic input as the CLI.
+    frame = access_unit()
+    values = ','.join(map(str, frame.rstrip(b'\0')))
+    path.write_text(f'constexpr unsigned char express_frame[{len(frame)}]{{{values}}};\n', encoding='ascii')
+
+
+def run(tool, stream, mode='dts-express', *, preroll=0, reject=False):
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / 'test.dts'
         target = Path(directory) / 'test.f32le'
-        source.write_bytes(access_unit() * 8)
-        info = json.loads(subprocess.check_output([tool, 'decode', 'dts', source, target]))
-        samples = list(struct.iter_unpack('<6f', target.read_bytes()))
-    if (info['backend_profile'] != 'express' or info['fallback_units'] or info['sample_rate'] != 48000
+        source.write_bytes(stream)
+        result = subprocess.run([tool, 'decode', mode, source, target, '--preroll', str(preroll)], capture_output=True)
+        if reject:
+            if result.returncode != 1 or target.exists():
+                raise AssertionError(f'unexpected output for invalid LBR stream: {result}')
+            return
+        if result.returncode:
+            raise AssertionError(result.stderr)
+        meta = json.loads(result.stdout)
+        pcm = target.read_bytes()
+        if len(pcm) != meta['channels'] * meta['frames'] * 4:
+            raise AssertionError(meta)
+        return meta, pcm
+
+
+def check(tool, native):
+    info, raw = run(tool, access_unit() * 8, 'dts-express' if native else 'dts')
+    samples = list(struct.iter_unpack('<6f', raw))
+    if (info['backend_profile'] != ('native_express' if native else 'express')
+            or info['fallback_units'] or info['sample_rate'] != 48000
             or info['speakers'] != ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs'] or len(samples) != 8 * 4096):
         raise AssertionError(info)
-    # Compare the six frequency bins over one period after filter warmup.
     bins = (32, 64, 160, 4, 96, 128)
     for channel, plane in enumerate(zip(*samples[-4096:])):
         power = []
@@ -69,7 +114,139 @@ def check(tool):
             power.append(a * a + b * b - c * a * b)
         if not power[channel] > max(1., *power[:channel], *power[channel + 1:]):
             raise AssertionError((info['speakers'][channel], power))
+    if native:
+        continuation(tool, raw)
+        residual(tool)
+        clocks(tool)
+
+
+def continuation(tool, raw):
+    data = content()
+    first = access_unit()
+    for tail in (b'\0', b'\x80', b'\x80\0'):
+        short = data + tail
+        unit = (first[:52] + bytes([6, len(short)]) + short).ljust(4096, b'\0')
+        assert run(tool, unit)[1] == raw[:4096 * 6 * 4]
+    for init in (1, 0):
+        rest = wrap(data, init=init, static=False, checksum=False)
+        stream = first + rest * 7
+        assert run(tool, stream)[1] == raw
+        assert run(tool, stream, preroll=3)[1] == raw[3 * 4096 * 6 * 4:]
+        run(tool, wrap(data, init=init), reject=True)
+    bad_sum = bytearray(first)
+    bad_sum[55] ^= 1
+    for invalid in (bad_sum, wrap(data, flags=8), wrap(data + chunk(14, le(1, 6) * 6)),
+                    wrap(data[54:]), wrap(bytes.fromhex('950fff')), wrap(data, sample_code=13)):
+        run(tool, first + invalid, reject=True)
+
+
+def residual(tool):
+    def signal(left, right=None):
+        channels = 1 if right is None else 2
+        unit = wrap(residual_chunks(left, right), groups=channels)
+        meta, raw = run(tool, unit * 2)
+        assert meta['channels'] == channels and meta['frames'] == 8192
+        return list(zip(*struct.iter_unpack(f'<{channels}f', raw)))
+
+    # Separated all-band impulses exercise both members of a coded pair
+    # and the two halves of the time-sample data. Compare to isolated mono.
+    left = {(i, 32): 1 for i in range(32)}
+    right = {(i, 64): 1 for i in range(32)}
+    a, b = signal(left, right)
+    assert a == signal(left)[0] and b == signal(right)[0]
+    for plane, centre in ((a, 1152), (b, 2176)):
+        assert max(range(4096), key=lambda i: abs(plane[i])) == centre
+        assert 0.8 < abs(plane[centre]) < 0.9
+    assert not any(signal({})[0])
+
+    # The two layers share one synthesis bank. An impulse near the end
+    # of the AU has a nonzero response in the next, otherwise quiet AU.
+    late = residual_chunks({(i, 127): (-1) ** i for i in range(32)})
+
+    def mix(data):
+        stream = wrap(data, groups=1) + wrap(b'', groups=1) * 2
+        return list(struct.iter_unpack('<f', run(tool, stream)[1]))
+
+    wave, tone, both = mix(late), mix(tonal(1)), mix(late + tonal(1))
+    assert max(abs(x) for x, in wave[4096:]) > 0.01
+    assert max(abs(x + y - z) for (x,), (y,), (z,) in zip(wave, tone, both)) < 1e-6
+
+
+def clocks(tool):
+    rates = [(0, 8000), (10, 12000), (1, 16000), (5, 22050),
+             (11, 24000), (2, 32000), (6, 44100), (12, 48000)]
+    for code, rate in rates:
+        size = 1024 if rate < 16000 else 2048 if rate < 32000 else 4096
+        stream = wrap(tonal(1), groups=1, sample_code=code, depth=16) * 4
+        info, raw = run(tool, stream)
+        assert info['sample_rate'] == rate and info['frames'] == 4 * size and info['speakers'] == ['FC']
+        assert any(raw) and run(tool, stream, preroll=2)[1] == raw[8 * size:]
+
+
+def reference(tool, ffmpeg):
+    # Compare independent input processes. Neither executable shares the
+    # other one's interpolation filter or IMDCT implementation.
+    def compare(label, unit, repeats, minimum):
+        stream = unit * repeats
+        info, raw = run(tool, stream)
+        ref = subprocess.check_output([ffmpeg, '-v', 'error', '-xerror', '-nostdin', '-f', 'dts',
+                                       '-i', '-', '-f', 'f32le', '-'], input=stream)
+        assert len(raw) == len(ref)
+        actual = array('f', raw)
+        expected = array('f', ref)
+        if sys.byteorder == 'big':
+            actual.byteswap()
+            expected.byteswap()
+        snr = []
+        for ch in range(info['channels']):
+            x, y = actual[ch::info['channels']], expected[ch::info['channels']]
+            power = sum(s * s for s in y)
+            error = sum((a - b) ** 2 for a, b in zip(x, y))
+            assert power > 0 and error <= power * 10 ** (-minimum / 10), (label, ch, power, error)
+            snr.append(10 * math.log10(power / error) if error else math.inf)
+        print(f'{label}: {len(actual)} samples, SNR {min(snr):.2f}..{max(snr):.2f} dB')
+
+    compare('5.1 tones and LFE', access_unit(), 8, 42)
+    for mask in range(1, 8):
+        count = (mask & 1) + (mask & 2) + ((mask & 4) >> 1)
+        compare(f'full-band groups {mask}', wrap(tonal(count), groups=mask), 4, 42)
+    left = {(i, 32 + 3 * i): (-1) ** i for i in range(32)}
+    right = {(31 - i, 32 + 3 * i): 1 for i in range(32)}
+    compare('stereo residuals', wrap(residual_chunks(left, right), groups=2), 2, 43)
+
+
+def androidx(tool, path):
+    # Near-silence, suitable for framing and reproducibility of the
+    # inter-frame state. Musical amplitude is tested with the probes above.
+    stream = path.read_bytes()
+    if hashlib.sha256(stream).hexdigest() != '333aecf780dcc450457ee26980ccf888783a8456e99f2a2c6e34922e8eeedabf':
+        raise ValueError('expected the demuxed sample_dts_hd.ts from AndroidX media PR 275')
+    meta, raw = run(tool, stream)
+    assert meta['backend_profile'] == 'native_express' and meta['fallback_units'] == 0
+    assert meta['access_units'] == 11 and meta['frames'] == 45056 and meta['sample_rate'] == 48000
+    assert meta['speakers'] == ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs']
+    for (value,) in struct.iter_unpack('<f', raw):
+        assert abs(value) < 1e-5
+    for n in (1, 5, 10):
+        assert run(tool, stream, preroll=n)[1] == raw[n * 4096 * 6 * 4:]
+    print('AndroidX: 11 AUs, 45,056 frames, three preroll cuts exact')
 
 
 if __name__ == '__main__':
-    check(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('tool', nargs='?')
+    parser.add_argument('--native', action='store_true')
+    parser.add_argument('--ffmpeg', help='optional reference executable for --native')
+    parser.add_argument('--androidx', type=Path, help='optional demuxed AndroidX LBR sample')
+    parser.add_argument('--write-header', type=Path)
+    args = parser.parse_args()
+    if args.write_header:
+        write_header(args.write_header)
+    elif args.tool:
+        check(args.tool, args.native)
+        if args.ffmpeg:
+            reference(args.tool, args.ffmpeg)
+        if args.androidx:
+            androidx(args.tool, args.androidx)
+    else:
+        parser.error('provide ooa_streams or --write-header')

@@ -7,6 +7,9 @@
 #include "fixtures/dts_uhd_groups.hpp"
 #include "fixtures/dts_uhd_point_activity.hpp"
 #include "fixtures/dts_uhd_split.hpp"
+#ifdef OOA_HAVE_DTS_LBR
+#include "dts_express_frame.hpp"
+#endif
 
 #include <algorithm>
 #include <filesystem>
@@ -197,6 +200,9 @@ int main(int argc, char** argv) {
     Bytes hra;
     for (unsigned i = 0; i < 3; ++i) mode1::append(hra, xbr(i));
     write("hra.dts", hra, 1);
+#ifdef OOA_HAVE_DTS_LBR
+    write("express.dts", Bytes(std::begin(express_frame), std::end(express_frame)), 3);
+#endif
     Bytes es;
     for (unsigned i = 0; i < 3; ++i) mode1::append(es, xch(i));
     write("xch.dts", es, 1);

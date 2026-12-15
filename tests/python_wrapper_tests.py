@@ -7,6 +7,7 @@ inputs. PCM references come from the installed `ooa` CLI when the SDK has one.
 """
 import argparse
 import array
+import cmath
 import ctypes
 from dataclasses import replace
 from fractions import Fraction
@@ -29,7 +30,7 @@ import weakref
 
 TESTS = Path(__file__).resolve().parent
 NATIVE_DTS = ("native_core_v1", "native_xll_core_v1", "native_hd_objects_v1", "native_fixed_heights_v1",
-              "native_96_24_v1", "native_es_v1", "native_hra_v1")
+              "native_96_24_v1", "native_es_v1", "native_hra_v1", "native_express_v1")
 
 
 def preload_sanitizer(library):
@@ -245,10 +246,11 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(report["dts_native_xch"], self.library.can_decode_dts_native_xch())
         self.assertEqual(report["dts_native_xch"], supported and self.library.abi >= (1, 19))
         self.assertEqual(report["dts_native_hra"], self.library.can_decode_dts_native_hra())
+        self.assertEqual(report["dts_native_express"], self.library.can_decode_dts_native_express())
         self.assertEqual(report["dts_native_clone"], self.library.can_clone_dts_native_core())
         self.assertEqual(report["dts_native_clone"], supported and self.library.abi >= (1, 18))
         extensions = {"native_96_24_v1": report["dts_native_x96"], "native_es_v1": report["dts_native_xch"],
-                      "native_hra_v1": report["dts_native_hra"]}
+                      "native_hra_v1": report["dts_native_hra"], "native_express_v1": report["dts_native_express"]}
         for presentation in NATIVE_DTS:
             with self.subTest(presentation=presentation):
                 if extensions.get(presentation, supported):
@@ -262,6 +264,10 @@ class WrapperTests(unittest.TestCase):
                     with self.assertRaises(ooa.CapabilityError) as missing:
                         self.library.dts_reader(presentation=presentation)
                     self.assertEqual(missing.exception.feature, presentation)
+        with patch.object(self.library, "abi", (1, 20)):
+            self.assertFalse(self.library.can_decode_dts_native_express())
+            with self.assertRaises(ooa.CapabilityError):
+                self.library.dts_reader(presentation="native_express_v1")
         with patch.object(self.library, "abi", (1, 19)):
             self.assertFalse(self.library.can_decode_dts_native_hra())
             with self.assertRaises(ooa.CapabilityError):
@@ -541,6 +547,7 @@ class DtsReaderTests(unittest.TestCase):
         cls.features = cls.library.capabilities()
         cls.native_core = cls.library.can_decode_dts_native_core()
         cls.native_vq = cls.library.can_decode_dts_native_vq()
+        cls.native_express = cls.library.can_decode_dts_native_express()
         with tempfile.TemporaryDirectory() as directory:
             subprocess.run([dts_fixture, directory], check=True)
             if cls.native_vq:
@@ -551,7 +558,9 @@ class DtsReaderTests(unittest.TestCase):
                 cls.xch = (Path(directory) / "xch.dts").read_bytes()
             if cls.library.can_decode_dts_native_hra():
                 cls.hra = (Path(directory) / "hra.dts").read_bytes()
-            if cls.native_core or (cls.features["dts_decode"] and cls.library.abi >= (1, 12)):
+            if cls.native_express:
+                cls.express = (Path(directory) / "express.dts").read_bytes()
+            if cls.native_core or cls.native_express or (cls.features["dts_decode"] and cls.library.abi >= (1, 12)):
                 cls.core = (Path(directory) / "core-varying.dts").read_bytes()
             if cls.native_core or cls.features["dts_fixed_heights"]:
                 cls.raw = (Path(directory) / "fixed.dts").read_bytes()
@@ -1004,6 +1013,26 @@ class DtsReaderTests(unittest.TestCase):
             self.assertEqual(tuple(scene.plane(signal)[sample] * (1 << 23)
                                    for signal in scene.elements[0].signal_ids), pair, n)
 
+    def test_native_express_bed(self):
+        if not self.native_express:
+            self.skipTest("requires native DTS Express")
+        frames = self.assert_native_extension("native_express_v1", self.express, "express", 48000, 4096,
+                                              ["front_left", "front_right", "centre", "lfe",
+                                               "surround_left", "surround_right"])
+        units = [self.express[start:start + 4096] for start in range(0, len(self.express), 4096)]
+        with self.library.dts_reader(presentation="native_express_v1", input_mode="access_unit",
+                                     source_byte_offset=frames[1][0]) as reader:
+            reader.preroll(units[0])
+            self.assertEqual(self.collect_dts(reader.decode(units[1:])), frames[1:])
+        # Each channel carries a distinct frequency. Check routing after synthesis warmup.
+        _, _, scene = frames[-1]
+        bins = (32, 64, 160, 4, 96, 128)
+        for channel, signal in enumerate(scene.elements[0].signal_ids):
+            plane = scene.plane(signal)
+            levels = [abs(sum(x * cmath.exp(2j * math.pi * k * n / len(plane))
+                              for n, x in enumerate(plane))) for k in bins]
+            self.assertGreater(levels[channel], max(1., *levels[:channel], *levels[channel + 1:]), channel)
+
     def test_native_adpcm_preroll(self):
         if not self.native_vq:
             self.skipTest("requires native ADPCM")
@@ -1036,6 +1065,8 @@ class DtsReaderTests(unittest.TestCase):
             cases.append(("native_es_v1", self.xch))
         if self.library.can_decode_dts_native_hra():
             cases.append(("native_hra_v1", self.hra))
+        if self.native_express:
+            cases.append(("native_express_v1", self.express))
         for presentation, raw in cases:
             with self.subTest(presentation=presentation), self.library.dts_reader(
                     presentation=presentation, epoch=42) as reader:

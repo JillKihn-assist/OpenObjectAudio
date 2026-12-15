@@ -25,6 +25,27 @@ build/ooa_streams pack dts-hd input.dts output.iec
 - `backend_profile` 是基础解码器的标识，`height_units` 是实际还原四路高度的 AU 数，`fallback_units` 统计检测到的恢复或降级。文件中多种后端标识记作 `mixed`。采样率或扬声器身份变化时停止，删除本次创建的文件。输出路径必须是新文件。
 - `pack dts` 只接收独立 Core。`pack dts-hd` 保留 Core、对齐字节和扩展子流。IEC 61937 输出是压缩数据载波，禁止按 PCM 播放。
 
+## 原生 DTS Express
+
+`ooa_streams decode dts-express` 解码独立 ExSS 0 中的一个 LBR v8 资产，交付 `backend_profile=native_express` 的交织 float32 PCM。使用[标准表生成器](../../third_party/etsi/README.md#dts-express-解码表)或 SDK 的 `--with-dts-core` 选项。构建和解码均可省略 FFmpeg 与 Core VQ 测量文件。[C 接口](../HOST_API.md#原生-dts-express)选择 `OOA_DTS_NATIVE_EXPRESS_V1`，Python 选择 `native_express_v1`。
+
+| 采样率 | 每个访问单元的输出样本数，每声道 |
+| --- | ---: |
+| 8、12 kHz | 1,024 |
+| 16、22.05、24 kHz | 2,048 |
+| 32、44.1、48 kHz | 4,096 |
+
+[读取器](../../src/dts/lbr.cpp)按第一帧的 ExSS 静态声明和 LBR 初始化建立解码状态。后续帧可以只携带同步头或沿用已有同步。适用范围为全带宽、16 或 24 位、一个活动资产，扬声器组由前置左右、前中置、环绕左右和可选 LFE 组成。完整 5.1 顺序为 FL、FR、FC、LFE、Ls、Rs。带宽缩减、嵌入下混、非中性的附加空间网格和多资产混合待验证。重置后需重新提供初始化帧。精确跳转应保留前序滤波、预测和噪声序列的状态。
+
+### Express 的数值规则
+
+- [音调](../../src/dts/lbr_tones.cpp)按五组时频分辨率读取主声道和各次声道的幅度、相位差。支持合并和分组传输。音调延迟 11 个子帧，最长包络延伸至后两个 AU。
+- [残差](../../src/dts/lbr_residual.cpp)按声道对解析增益网格、时域样本及线性预测。按原始码率选择配置，量化等级跟随编码位置，再把样本分配到目标子带。可缩减的第二层时域块在完整码字处结束，缺失的高频样本使用可复现的噪声序列。序列具有读取器私有状态。
+- [合成滤波器](../../src/dts/lbr_synthesis.cpp)将残差的短 MDCT 与音调谱相加，执行逆变换、加窗与重叠相加。长窗按表 9-51 的半样本中心计算。高频抵消的方向按独立子带脉冲的泄漏符号验证。极低电平、窗函数和噪声序列会造成与外部解码器的差异。
+- [LFE](../../src/dts/lbr_lfe.cpp)使用帧内 ADPCM 预测和连续的十阶椭圆插值滤波器。48 kHz 下为 64 倍插值，通带至 120 Hz。表 9-36 和第 9.6.5.2 节对低采样率的倍数有不同描述。OOA 按块长选择每帧 64 个差值对应的 16、32 或 64 倍插值，或较短块对应的固定 64 倍。单个节目内保持相同倍数。低采样率 LFE 已核对独立数学向量，外部解码对照限 48 kHz。
+
+[TS 102 114 第 9 章](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=155)中有几处需要结合码流判定。表 9-18 的转义宽度取三位字段加一，依据音调距离、幅度、相位和残差的直接码与转义码对照。表 9-59 的相位列和幅差列有重叠，重建码字和依据记录在标准表来源清单。表 9-24 中前八个量化位置的等级按实测的峰值子带选择器确定。这些规则的适用范围以测试向量为限。
+
 ## 原生 Core 与 XLL 残差
 
 [原生 Core 解码器](../../src/dts/core.cpp)按流保存滤波器状态，能独立交付 Core PCM、含残差的兼容床、固定 7.1.4 和带对象的场景。构建时使用本地 [ETSI TS 102 114 V1.6.1 标准表](../../third_party/etsi/README.md#ts-102-114-的-dts-core-解码表)。下例仅需 C++20、CMake、Python 和 Poppler 的 `pdftotext`。
@@ -333,8 +354,28 @@ python3 -B tests/dts_corpus.py build-core/ooa_streams /path/to/dcadec-samples --
 
 - 9 份 XLL 无损信号的 61 个声道与独立 WAV 逐位一致。
 - 另外 10 份覆盖 Core、ES、96/24、HRA。与 FFmpeg 9.1 的标量声道输出逐样本一致。两者共享解码器来源。对独立 WAV，LFE 的主要差异可由 FIR 与 IIR 插值选择复现，XCh 侧环绕大误差集中在反折叠前超满幅的样本。OOA 保留后端的浮点余量。
-- Express 的单独实验使用[自写 ExSS 和 LBR 码流](../../tests/dts_express.py)，包含五条独立音调与一路 LFE 数据，核对 48 kHz、5.1、每帧 4096 个样本的通道身份。另一份 [AndroidX 测试流](https://github.com/androidx/media/pull/275)接近静音，单独用于分帧。
 
 ```sh
 python3 -B tests/dts_corpus.py build/ooa_streams /path/to/dcadec-samples --ffmpeg /path/to/ffmpeg
+```
+
+### Express 对照
+
+[自写 ExSS 和 LBR 码流](../../tests/dts_express.py)覆盖八种时钟、独立初始化与继承、校验和、预卷、五个不同频率的主声道以及 LFE。48 kHz 的 5.1 信号与 FFmpeg 9.1 对照，各路信噪比为 42.82 至 57.23 dB。[立体声残差](../../tests/fixtures/dts_lbr_residual.py)在 32 个子带依次激励，两路为 44.19 和 44.35 dB。声道分离、极性、跨帧延续和时钟单独验收。
+
+```sh
+python3 -B tests/dts_express.py build-core/ooa_streams --native --ffmpeg ffmpeg
+```
+
+[量化档位对照](../../tests/dts_express_quantizers.py)使用 NumPy，覆盖八个采样率、全部 256 个量化配置和两种编码顺序。每组先测定当前解码器的单带脉冲响应，再由混合信号拟合各带增量，用于判断量化档位及目标子带。两种解码器的滤波器和增益差异由前述波形对照单独衡量。
+
+```sh
+python3 -B tests/dts_express_quantizers.py build-core/ooa_streams --ffmpeg ffmpeg
+```
+
+[AndroidX 的 LBR 样本](https://github.com/androidx/media/blob/289a0c6d93fd8639783d5d23a2070c39f3a53f86/libraries/test_data/src/test/assets/media/ts/sample_dts_hd.ts)接近静音，适合检查资产选择、扩展头、分层数据和重复读取。11 个 AU 共解出 45,056 帧 48 kHz 5.1 PCM。三个预卷位置的输出与完整顺序读取逐字节相同。样本由测试方本地提供，非静音参考见上面的合成信号。
+
+```sh
+ffmpeg -i sample_dts_hd.ts -map 0:a:0 -c copy -f data express.dts
+python3 -B tests/dts_express.py build-core/ooa_streams --native --androidx express.dts
 ```

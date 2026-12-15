@@ -11,6 +11,9 @@
 #ifdef OOA_HAVE_DTS_CORE
 #include "../dts/core.hpp"
 #endif
+#ifdef OOA_HAVE_DTS_LBR
+#include "../dts/lbr.hpp"
+#endif
 
 struct UhdStream {
     ooa::DtsUhdDirectoryProbe directory;
@@ -24,6 +27,9 @@ struct ooa_dts_reader {
         case OOA_DTS_UHD_OBJECTS:
             uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected)});
             break;
+#ifdef OOA_HAVE_DTS_LBR
+        case OOA_DTS_NATIVE_EXPRESS_V1: express.emplace(); break;
+#endif
 #ifdef OOA_HAVE_DTS
         case OOA_DTS_AUTO: dca.emplace(ooa::DtsPresentation::automatic); break;
         case OOA_DTS_COMPATIBILITY_BED: dca.emplace(ooa::DtsPresentation::compatibility_bed); break;
@@ -51,6 +57,9 @@ struct ooa_dts_reader {
 
     ooa_dts_reader(const ooa_dts_reader& source, uint64_t new_epoch)
         : phase(source.phase), packets(source.packets), framer(source.framer.checkpoint()),
+#ifdef OOA_HAVE_DTS_LBR
+          express(source.express),
+#endif
 #ifdef OOA_HAVE_DTS_CORE
           native(source.native), rate(source.rate), roles(source.roles),
 #endif
@@ -64,6 +73,9 @@ struct ooa_dts_reader {
     bool packets{};
     ooa::dts::Framer framer;
     std::optional<UhdStream> uhd;
+#ifdef OOA_HAVE_DTS_LBR
+    std::optional<ooa::dts::LbrDecoder> express;
+#endif
 #ifdef OOA_HAVE_DTS
     std::optional<ooa::DtsDecoder> dca;
 #endif
@@ -72,6 +84,9 @@ struct ooa_dts_reader {
 #endif
 #if defined(OOA_HAVE_DTS) || defined(OOA_HAVE_DTS_CORE)
     ooa::DtsPcmResult decode(std::span<const uint8_t> packet, [[maybe_unused]] bool preroll = false) {
+#ifdef OOA_HAVE_DTS_LBR
+        if (express) return express->decode(packet);
+#endif
 #ifdef OOA_HAVE_DTS
 #ifdef OOA_HAVE_DTS_CORE
         if (native) return native->decode(packet);
@@ -270,7 +285,7 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
     if (c.required_flags && c.required_flags != OOA_DTS_SELECT_OBJECTS &&
         !(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES && c.presentation == OOA_DTS_HD_OBJECTS_V1))
         return OOA_UNSUPPORTED;
-    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_HRA_V1)
+    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_EXPRESS_V1)
         return OOA_INVALID_ARGUMENT;
 #ifndef OOA_HAVE_DTS
     if (c.presentation < OOA_DTS_NATIVE_CORE_V1 && c.presentation != OOA_DTS_UHD_OBJECTS) return OOA_UNSUPPORTED;
@@ -283,6 +298,9 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 #endif
 #ifndef OOA_HAVE_DTS_HRA
     if (c.presentation == OOA_DTS_NATIVE_HRA_V1) return OOA_UNSUPPORTED;
+#endif
+#ifndef OOA_HAVE_DTS_LBR
+    if (c.presentation == OOA_DTS_NATIVE_EXPRESS_V1) return OOA_UNSUPPORTED;
 #endif
 #endif
     std::bitset<256> selected;
@@ -356,6 +374,9 @@ ooa_status OOA_CALL dts_reset(ooa_dts_reader* reader, uint64_t epoch, int64_t sa
 #endif
 #ifdef OOA_HAVE_DTS_CORE
     if (reader->native) reader->native->reset();
+#endif
+#ifdef OOA_HAVE_DTS_LBR
+    if (reader->express) reader->express->reset();
 #endif
     if (reader->uhd) {
         reader->uhd->directory.reset();

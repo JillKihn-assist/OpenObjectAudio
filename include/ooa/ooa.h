@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 20u
+#define OOA_ABI_MINOR 21u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -708,7 +708,10 @@ enum {
     OOA_DTS_NATIVE_XCH = 512u,
     /* ABI 1.20. Query OOA_CAP_DTS_DECODE with this flag alone for
        OOA_DTS_NATIVE_HRA_V1, independently of FFmpeg DCA. */
-    OOA_DTS_NATIVE_HRA = 1024u
+    OOA_DTS_NATIVE_HRA = 1024u,
+    /* ABI 1.21. Query OOA_CAP_DTS_DECODE with this flag alone for
+       native LBR playback, independently of Core VQ and FFmpeg DCA. */
+    OOA_DTS_NATIVE_EXPRESS = 2048u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1290,7 +1293,11 @@ enum {
     /* ABI 1.20. Requires a supported DTS-HD High Resolution Audio
        extension. Returns a channel bed with profile OOA_DTS_HD_HRA.
        Keep required_flags and object_count zero. */
-    OOA_DTS_NATIVE_HRA_V1 = 11
+    OOA_DTS_NATIVE_HRA_V1 = 11,
+    /* ABI 1.21. Standalone ExSS 0 with a single LBR asset. Begin
+       with decoder initialization. Reports OOA_DTS_EXPRESS and
+       supports snapshots. Keep required_flags and object_count zero. */
+    OOA_DTS_NATIVE_EXPRESS_V1 = 12
 };
 /* ABI 1.14. How HD point contributions were removed from the bed. */
 enum {

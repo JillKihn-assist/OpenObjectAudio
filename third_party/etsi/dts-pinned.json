@@ -4,6 +4,7 @@
   "pdf_sha256": "29f9e50575e48bfe55222c5f004088af379bc9a6c65274ed975a81dca10647ba",
   "notice": "Copyright (c) ETSI 2019 and European Broadcasting Union 2019. All rights reserved.",
   "header_sha256": "0b8c1704d56c1987f649c2e27af78a986c145bd73f0edd65e0e99b2452b5096f",
+  "lbr_header_sha256": "2648f1ae9df9248c6024a2d0394cd1d49797bd91a393d312f2488a6857e7b328",
   "d9_header_sha256": "324d706c7eeb32f38b802dfc4030ae7782c54b514a65851ee7ac131df552914e",
   "legacy_header_sha256": "4ff7d309d201c2cd0b232ef1e41cc764a0bf50224e867640f418b35e8d1a0697",
   "vq": {

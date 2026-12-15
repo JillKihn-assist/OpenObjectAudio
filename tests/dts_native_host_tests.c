@@ -20,6 +20,9 @@ _Static_assert(OOA_DTS_NATIVE_XCH == 512u && OOA_DTS_NATIVE_ES_V1 == 10, "ABI 1.
 #if OOA_ABI_MINOR >= 20
 _Static_assert(OOA_DTS_NATIVE_HRA == 1024u && OOA_DTS_NATIVE_HRA_V1 == 11, "ABI 1.20 DTS-HD HRA");
 #endif
+#if OOA_ABI_MINOR >= 21
+_Static_assert(OOA_DTS_NATIVE_EXPRESS == 2048u && OOA_DTS_NATIVE_EXPRESS_V1 == 12, "ABI 1.21 DTS Express");
+#endif
 
 enum { samples = 512, q23 = 8388608 };
 static const uint64_t epoch = UINT64_C(0x100000013), origin = UINT64_C(0x200000025);
@@ -105,7 +108,8 @@ static ooa_dts_info verify(const ooa_frame* frame, uint64_t generation, uint32_t
     const unsigned factor = profile == OOA_DTS_96_24 ? 2 : 1;
     ooa_frame_info info = INIT(ooa_frame_info);
     CHECK(api.frame_info(frame, &info) == OOA_OK);
-    CHECK(info.sample_rate == 48000 * factor && info.sample_count == samples * factor);
+    CHECK(info.sample_rate == 48000 * factor);
+    CHECK(info.sample_count == (profile == OOA_DTS_EXPRESS ? 4096u : samples * factor));
     CHECK(info.epoch == generation && info.start_sample == (int64_t)index * info.sample_count - samples);
     CHECK(info.source_known && info.source_byte_offset == origin + offset && info.access_unit == index && info.sequence == index);
     CHECK(info.base_decoded && info.scene_bound && info.profile == OOA_SCENE_PROFILE);
@@ -133,11 +137,15 @@ static ooa_dts_info verify(const ooa_frame* frame, uint64_t generation, uint32_t
     return details;
 }
 
-static void same_pcm(const ooa_frame* a, const ooa_frame* b, unsigned planes) {
+static void compare_pcm(const ooa_frame* a, const ooa_frame* b, unsigned planes, unsigned frames) {
     for (unsigned i = 0; i < planes; ++i) {
-        const ooa_signal_view x = signal_at(a, i), y = signal_at(b, i);
-        CHECK(x.signal_id == y.signal_id && !memcmp(x.samples, y.samples, samples * sizeof(float)));
+        const ooa_signal_view x = plane(a, i, frames), y = plane(b, i, frames);
+        CHECK(x.signal_id == y.signal_id && !memcmp(x.samples, y.samples, frames * sizeof(float)));
     }
+}
+
+static void same_pcm(const ooa_frame* a, const ooa_frame* b, unsigned planes) {
+    compare_pcm(a, b, planes, samples);
 }
 
 static ooa_dts_reader* snapshot(ooa_dts_reader* reader, uint64_t generation) {
@@ -151,14 +159,18 @@ static void objects(const ooa_frame* frame, uint32_t au, unsigned channels, unsi
 // Fork after the first AU with half of the next AU already accepted.
 // D4 AU 1 inherits the ExSS map. AU 2 then consumes Core residuals.
 static void split_stream(uint32_t presentation, unsigned channels, unsigned points) {
-    const uint32_t profile = presentation == OOA_DTS_NATIVE_CORE_V1 ? OOA_DTS_CORE : OOA_DTS_HD_MA;
+    uint32_t profile = presentation == OOA_DTS_NATIVE_CORE_V1 ? OOA_DTS_CORE : OOA_DTS_HD_MA;
+#if OOA_ABI_MINOR >= 21
+    if (presentation == OOA_DTS_NATIVE_EXPRESS_V1) profile = OOA_DTS_EXPRESS;
+#endif
+    const unsigned frames = profile == OOA_DTS_EXPRESS ? 4096u : samples;
     ooa_dts_reader* source = create(presentation, OOA_BYTE_STREAM);
     uint32_t consumed = 0, used;
     ooa_frame* first = next(source, &consumed, size);
     uint32_t offset = verify(first, epoch, 0, 0, profile, channels, points).access_unit_bytes;
-    const ooa_signal_view held = signal_at(first, 0);
-    float saved[samples];
-    memcpy(saved, held.samples, sizeof(saved));
+    const ooa_signal_view held = plane(first, 0, frames);
+    float saved[4096];
+    memcpy(saved, held.samples, frames * sizeof(float));
     const uint32_t split = offset + offset / 2;
     CHECK(consumed < split && split < size);
     ooa_frame* out = first;
@@ -174,7 +186,7 @@ static void split_stream(uint32_t presentation, unsigned channels, unsigned poin
     CHECK(api.dts_finish(cut, &out) == OOA_TRUNCATED && !out);
     ooa_diagnostic d = INIT(ooa_diagnostic);
     CHECK(api.dts_diagnostic(cut, &d) == OOA_OK && d.stage == OOA_STAGE_FRAMING && d.epoch == epoch + 2);
-    CHECK(d.au_known && d.access_unit == 1 && d.sample_known && d.sample == 0);
+    CHECK(d.au_known && d.access_unit == 1 && d.sample_known && d.sample == (int64_t)frames - samples);
     ooa_dts_reader* invalid = cut;
     CHECK(api.dts_clone(cut, epoch + 3, &invalid) == OOA_INVALID_STATE && !invalid);
     api.dts_destroy(cut);
@@ -190,7 +202,7 @@ static void split_stream(uint32_t presentation, unsigned channels, unsigned poin
         const ooa_dts_info b = verify(out, epoch + 1, i, offset, profile, channels, points);
         CHECK(a.access_unit_bytes == b.access_unit_bytes && a.hd_au_flags == b.hd_au_flags);
         CHECK(a.hd_fold == b.hd_fold && a.hd_position_mask == b.hd_position_mask);
-        same_pcm(reference, out, channels + points);
+        compare_pcm(reference, out, channels + points, frames);
         if (points) objects(out, i, channels, points);
         offset += a.access_unit_bytes;
         api.frame_release(reference);
@@ -198,7 +210,7 @@ static void split_stream(uint32_t presentation, unsigned channels, unsigned poin
     }
     api.dts_destroy(copy);
     verify(first, epoch, 0, 0, profile, channels, points);
-    CHECK(!memcmp(saved, held.samples, sizeof(saved)));
+    CHECK(!memcmp(saved, held.samples, frames * sizeof(float)));
     api.frame_release(first);
 }
 
@@ -474,11 +486,31 @@ static void hd(const char* dir, const struct hd_case* test, int dca) {
 }
 
 int main(int argc, char** argv) {
+#if OOA_ABI_MINOR >= 21
+    const uint32_t express = argc >= 3 && !strcmp(argv[argc - 1], "--express");
+    if (express) --argc;
+#endif
     const uint32_t hra = argc == 3 && !strcmp(argv[2], "--hra");
     const uint32_t high_rate = hra || (argc == 3 && !strcmp(argv[2], "--x96"));
     CHECK(argc == 1 || argc == 2 || high_rate || (argc == 3 && !strcmp(argv[2], "--vq")));
     CHECK(ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     const uint32_t enabled = argc >= 2, vq = argc == 3;
+#if OOA_ABI_MINOR >= 21
+    if (api.abi_minor < 21) {
+        capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_EXPRESS, OOA_UNSUPPORTED);
+        CHECK(!express);
+    } else {
+        const uint32_t flag = OOA_DTS_NATIVE_EXPRESS;
+        CHECK(capability(OOA_CAP_DTS_DECODE, flag, OOA_OK) == express);
+        capability(OOA_CAP_DTS_DECODE, flag | OOA_DTS_NATIVE_CORE, OOA_UNSUPPORTED);
+        reject_config(OOA_DTS_NATIVE_EXPRESS_V1, flag, 0, OOA_UNSUPPORTED);
+        if (express) {
+            reject_config(OOA_DTS_NATIVE_EXPRESS_V1, 0, 1, OOA_INVALID_ARGUMENT);
+            load(argv[1], "express.dts");
+            split_stream(OOA_DTS_NATIVE_EXPRESS_V1, 6, 0);
+        } else reject_config(OOA_DTS_NATIVE_EXPRESS_V1, 0, 0, OOA_UNSUPPORTED);
+    }
+#endif
 #if OOA_ABI_MINOR >= 20
     if (api.abi_minor < 20) {
         capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_HRA, OOA_UNSUPPORTED);

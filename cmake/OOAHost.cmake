@@ -21,6 +21,7 @@ set(ooa_host_modules ooa)
 foreach(ooa_module_macro IN ITEMS
         "ooa_dts_decoder|OOA_HAVE_DTS"
         "ooa_dts_core|OOA_HAVE_DTS_CORE"
+        "ooa_dts_lbr|OOA_HAVE_DTS_LBR"
         "ooa_dts_uhd_scene|OOA_HAVE_DTS_UHD"
         "ooa_decoder_session|OOA_HAVE_DECODER"
         "ooa_joc_scene_binding|OOA_HAVE_BINDING"
@@ -147,6 +148,18 @@ if(BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/truehd_c_api.py" $<TARGET_FILE:ooa_dts_abi_compat>)
 
     add_executable(ooa_dts_host_fixture tests/dts_host_fixture.cpp)
+    if(TARGET ooa_dts_lbr)
+        set(ooa_express_fixture "${CMAKE_CURRENT_BINARY_DIR}/dts_express_frame.hpp")
+        add_custom_command(OUTPUT "${ooa_express_fixture}"
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/dts_express.py"
+                --write-header "${ooa_express_fixture}"
+            DEPENDS "${PROJECT_SOURCE_DIR}/tests/dts_express.py"
+                    "${PROJECT_SOURCE_DIR}/tests/fixtures/dts_lbr_residual.py" VERBATIM)
+        target_sources(ooa_dts_host_fixture PRIVATE "${ooa_express_fixture}")
+        target_include_directories(ooa_dts_host_fixture PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+        target_compile_definitions(ooa_dts_host_fixture PRIVATE OOA_HAVE_DTS_LBR)
+        list(APPEND ooa_dts_vq_test_args --express)
+    endif()
     target_compile_features(ooa_dts_host_fixture PRIVATE cxx_std_20)
     set_target_properties(ooa_dts_host_fixture PROPERTIES CXX_EXTENSIONS OFF)
     add_executable(ooa_dts_host_tests tests/dts_host_tests.c)

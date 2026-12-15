@@ -621,7 +621,7 @@ def recipes(with_dts_core, with_dts_vq=False):
             step.extend(["--vq", "{dts-vq}"])
         parts.append(Component("etsi-dts-tables", inputs,
                                [source, "tools/extract_dts_tables.py", "tools/extract_etsi_tables.py",
-                                "tools/dts_huffman.py"],
+                                "tools/dts_huffman.py", "tools/extract_dts_lbr.py"],
                                [step],
                                variant_sensitive=False, cmake="OOA_DTS_CORE_TABLES_DIR"))
     return pins, parts
@@ -760,6 +760,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}", features,
                 f"-DOOA_DTS_TEST_FIXTURE={dts_fixture or ''}",
                 f"-DOOA_EXPECT_DTS_NATIVE={'ON' if args.with_dts_core else 'OFF'}",
+                f"-DOOA_EXPECT_DTS_LBR={'ON' if args.with_dts_core else 'OFF'}",
                 f"-DOOA_EXPECT_DTS_HRA={'ON' if args.with_dts_vq else 'OFF'}",
                 f"-DOOA_ADM_FIXTURE_DIR={fixtures if adm_c_writer else ''}")
         # The C hosts shipped with ABI 1.4, with the inputs they were written for.

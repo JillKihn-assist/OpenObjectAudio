@@ -7,6 +7,9 @@
 #ifdef OOA_HAVE_DTS_CORE
 #include "../src/dts/core.hpp"
 #endif
+#ifdef OOA_HAVE_DTS_LBR
+#include "../src/dts/lbr.hpp"
+#endif
 #include <ooa/dts_uhd_probe.hpp>
 #include <ooa/dts_uhd_scene.hpp>
 #include <ooa/eac3_access_unit.hpp>
@@ -541,6 +544,9 @@ constexpr const char* usage =
 #endif
 #ifdef OOA_HAVE_DTS_CORE
     "dts-core|dts-es|dts-xll-core|dts-fixed-heights|"
+#ifdef OOA_HAVE_DTS_LBR
+    "dts-express|"
+#endif
 #ifdef OOA_HAVE_DTS_HRA
     "dts-hra|"
 #endif
@@ -591,7 +597,12 @@ int main(int argc, char** argv) {
 #else
     constexpr bool native_core = false;
 #endif
-    const bool decoding = action == "decode" && (dca || native_core || format == "dts-xll");
+#ifdef OOA_HAVE_DTS_LBR
+    const bool express = format == "dts-express";
+#else
+    constexpr bool express = false;
+#endif
+    const bool decoding = action == "decode" && (dca || native_core || express || format == "dts-xll");
     std::optional<std::uint64_t> preroll;
     const int first_option = inspecting ? 4 : 5;
     const auto is_option = [](std::string_view arg) { return arg == "--preroll" || arg == "--coded-stream"; };
@@ -637,6 +648,9 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_DTS_CORE
             else if (native_core)
                 decode(input, output, dts::CoreDecoder{native->mode}, preroll, summary, native->profile);
+#endif
+#ifdef OOA_HAVE_DTS_LBR
+            else if (express) decode(input, output, dts::LbrDecoder{}, preroll, summary, "native_express");
 #endif
             else decode(input, output, dts::XllBedDecoder{}, preroll, summary, "native_xll_bed");
             const int error = std::fclose(output);

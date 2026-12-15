@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "../src/dts/lbr_residual.hpp"
+
+#include <cmath>
+#include <numbers>
+#include <stdexcept>
+
+namespace {
+using namespace ooa::dts::lbr;
+#define CHECK(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (false)
+
+struct Payload {
+    std::vector<std::uint8_t> bytes;
+    unsigned pos{};
+
+    void put(unsigned value, unsigned width) {
+        for (unsigned i = 0; i < width; ++i, ++pos) {
+            if (pos % 8 == 0) bytes.push_back(0);
+            bytes.back() |= static_cast<std::uint8_t>(((value >> i) & 1) << (pos % 8));
+        }
+    }
+
+    void code(std::string_view word) {
+        for (const char bit : word) put(bit == '1', 1);
+    }
+
+    void repeat(std::string_view word, unsigned n) {
+        for (unsigned i = 0; i < n; ++i) code(word);
+    }
+};
+
+// Table 9-59. First value 16, then seven unit distances with zero delta.
+constexpr std::string_view flat = "00010001000100010001000100010001";
+constexpr double gain = 76.10925536017415; // 2^6.25
+
+void near(double got, double expected) {
+    CHECK(std::abs(got - expected) <= std::max(1e-7, 1e-6 * std::abs(expected)));
+}
+
+void reject(const Chunks& chunks, std::string_view reason, unsigned channels = 1) {
+    std::vector<float> out(4096 * channels);
+    try {
+        Residual{}.decode(chunks, channels, 48000, 384000, out);
+    } catch (std::string_view error) {
+        CHECK(error == reason);
+        return;
+    }
+    throw std::runtime_error("accepted malformed LBR residual");
+}
+
+void envelopes() {
+    Payload high;
+    high.put(0xc0, 8); // one-bit quantizers
+    high.repeat("0001", 32); // neutral reflection coefficients
+    high.repeat("0", 129);
+    high.code("0");
+    high.repeat("1", 128);
+    // Knots 16, 19, 16, 16. The intermediate values truncate signed deltas.
+    high.code("0001" "101111" "11100111" "0001");
+    // Escaped first value 16 and escaped distance 7.
+    high.code("0011111011" "001" "00001" "11111" "010" "011" "001");
+    Chunks chunks{};
+    chunks[64] = high.bytes;
+    std::array<float, 4096> out{};
+    Residual{}.decode(chunks, 1, 48000, 384000, out);
+    constexpr int scales[]{16, 17, 19, 19, 18, 17, 16, 16};
+    for (unsigned i = 0; i < 128; ++i) {
+        near(out[i], -0.47 * std::exp2(scales[i / 16] / 2.0 - 1.75));
+        near(out[i + 128], 0.47 * gain);
+    }
+    chunks[64] = chunks[64].first(high.bytes.size() - 1);
+    reject(chunks, "truncated_dts_lbr_data");
+
+    Payload bad;
+    bad.code("0001" "11111" "010" "111"); // distance 8 exceeds seven intervals
+    chunks[48] = bad.bytes;
+    reject(chunks, "invalid_dts_lbr_grid_distance");
+}
+
+void prediction() {
+    Payload high;
+    high.put(0x40, 8); // three-level quantizers
+    high.put(7, 4);
+    high.put(10, 4);
+    high.repeat("0001", 6);
+    high.put(5, 4);
+    high.repeat("0001", 23);
+    high.code("1"); // variable-length samples, pulses at 15 and 127
+    high.repeat("0", 15);
+    high.code("11");
+    high.repeat("0", 111);
+    high.code("10");
+    high.code("0"); // direct packing, descending powers of three
+    high.put(191, 8); // digits 2,1,0,0,2
+    for (unsigned i = 1; i < 26; ++i) high.put(121, 8);
+    high.repeat(flat, 2);
+
+    Chunks chunks{};
+    chunks[64] = high.bytes;
+    Residual decoder;
+    std::array<float, 4096> out{}, tail{}, replay{};
+    decoder.decode(chunks, 1, 48000, 384000, out);
+    const auto pulse = 0.645 * gain;
+    const auto a = std::sin(std::numbers::pi / 17);
+    const auto b = std::sin(2 * std::numbers::pi / 15);
+    near(out[15], pulse);
+    near(out[16], pulse * a * (1 + b));
+    near(out[17], pulse * (a * a * (1 + b) * (1 + b) - b));
+    near(out[127], -pulse);
+    constexpr int signs[]{1, 0, -1, -1, 1};
+    for (unsigned i = 0; i < 5; ++i) near(out[128 + i], signs[i] * pulse);
+
+    auto copy = decoder;
+    decoder.decode({}, 1, 48000, 384000, tail);
+    copy.decode({}, 1, 48000, 384000, replay);
+    CHECK(tail == replay);
+    for (unsigned i = 0; i < 16; ++i)
+        near(tail[i], -pulse * std::pow(std::sin(3 * std::numbers::pi / 17), i + 1));
+    CHECK(std::ranges::all_of(std::span(tail).subspan(16), [](float x) { return x == 0; }));
+}
+
+void entropy() {
+    Payload hi;
+    hi.put(0x10, 8);
+    hi.repeat("0001", 32);
+    // Includes both forms of code 4 and the long codes for 6 and 7.
+    hi.code("0" "011" "000" "10" "11" "010" "0010" "00110" "001110" "001111");
+    hi.repeat("11", 119);
+    hi.code("0");
+    hi.repeat("11", 128);
+    hi.repeat(flat, 2);
+    Chunks chunks{};
+    chunks[64] = hi.bytes;
+    std::array<float, 4096> out{};
+    Residual{}.decode(chunks, 1, 48000, 384000, out);
+    constexpr double q[]{-1, -0.625, -7.0 / 24, 0, .25, .5, .75, 1, .25};
+    for (unsigned i = 0; i < 9; ++i) near(out[i], gain * q[i]);
+
+    Payload invalid;
+    invalid.put(0, 8);
+    invalid.repeat("0001", 32);
+    invalid.code("0");
+    invalid.put(125, 7); // 5^3
+    chunks[64] = invalid.bytes;
+    reject(chunks, "invalid_dts_lbr_packed_samples");
+}
+
+void grids() {
+    Payload low, high, time;
+    low.repeat(flat, 9);
+    low.code("10"); // band 4 average 14
+    low.repeat("11", 27);
+    high.put(0xc0, 8);
+    high.repeat("0001", 32);
+    high.repeat("0", 258);
+    high.repeat(flat, 2);
+    time.repeat("0001", 8);
+    time.repeat("0", 258);
+    // Grid 2 at times 32..47. First two samples have correction 2,
+    // then 1, 3, 4, 5, 6, 7, then an escaped correction 8.
+    time.code("001" "00" "01" "100" "1010" "10110" "101111" "1011101"
+              "10111000010111" "110" "0001" "00000");
+    time.code("11" "01" "11111"); // Grid 3 code 15, times 32..47
+    time.repeat("0", 129);
+    time.repeat("1", 8);
+    time.repeat("0", 129);
+    Chunks chunks{};
+    chunks[48] = low.bytes;
+    chunks[64] = high.bytes;
+    chunks[80] = time.bytes;
+    std::array<float, 4096> out{};
+    Residual{}.decode(chunks, 1, 48000, 384000, out);
+    constexpr unsigned corrections[]{2, 1, 3, 4, 5, 6, 7, 8};
+    for (unsigned i = 0; i < 16; ++i) {
+        const auto shift = 3.0 - corrections[i / 2];
+        near(out[4 * 128 + 32 + i], -0.47 * gain * std::exp2(shift / 2));
+        near(out[5 * 128 + 32 + i], -0.47 * gain * std::exp2((shift - 3) / 2));
+    }
+
+    Payload order;
+    order.put(0, 16);
+    order.put(7, 5);
+    order.repeat("1", 8);
+    order.repeat("0", 129);
+    order.put(7, 5);
+    chunks[96] = order.bytes;
+    reject(chunks, "invalid_dts_lbr_band_order");
+
+    // A scaled TS2 ends ten samples into the reordered band. The
+    // coded prefix survives and only its suffix receives fresh noise.
+    Payload scaled;
+    scaled.put(0, 16);
+    scaled.put(7, 5);
+    scaled.repeat("1", 8);
+    scaled.put(0, 1);
+    scaled.repeat("1", 10);
+    chunks[96] = scaled.bytes;
+    Residual decoder;
+    std::array<float, 4096> next{}, replay{};
+    decoder.decode(chunks, 1, 48000, 384000, out);
+    auto snapshot = decoder;
+    decoder.decode(chunks, 1, 48000, 384000, next);
+    snapshot.decode(chunks, 1, 48000, 384000, replay);
+    CHECK(next == replay);
+    for (unsigned i = 0; i < 10; ++i) near(out[7 * 128 + i], 0.47 * gain);
+    CHECK(out[7 * 128 + 10] != next[7 * 128 + 10]);
+
+    // An explicit invalid symbol in the same layer must fail.
+    Payload malformed;
+    malformed.put(0, 16);
+    malformed.put(6, 5);
+    malformed.code("001111010101" "101"); // Grid3 escape, six bits
+    malformed.put(57, 6);
+    chunks[96] = malformed.bytes;
+    reject(chunks, "invalid_dts_lbr_grid_value");
+}
+
+void stereo() {
+    Payload high, low, time;
+    high.put(0xc0, 8);
+    high.repeat("0001", 64);
+    for (unsigned b = 0; b < 2; ++b) {
+        high.put(4, 8); // mid/side on samples 32..47
+        high.repeat("0", 129);
+        high.put(0, 1);
+        high.repeat("1", 128);
+    }
+    high.repeat(flat, 4);
+    high.put(0, 24); // complete layer with zero lookahead
+    low.repeat(flat, 9);
+    low.repeat("11", 28);
+    low.put(2, 4);
+    low.put(5, 4);
+    low.repeat("01", 64); // balance codes 2 and 5
+    time.repeat("0001", 16);
+    for (unsigned b = 2; b <= 5; ++b) {
+        if (b == 4) time.put(0, 8);
+        if (b >= 4) time.repeat("1", 8);
+        time.put(4, 8); // partial mono with right polarity inversion
+        time.put(0, 1);
+        time.repeat("1", 128);
+    }
+    Chunks chunks{};
+    chunks[48] = low.bytes;
+    chunks[64] = high.bytes;
+    chunks[80] = time.bytes;
+    Residual decoder;
+    std::array<float, 8192> out{};
+    decoder.decode(chunks, 2, 48000, 384000, out);
+    const auto peak = gain * 0.47;
+    near(out[31], -peak);
+    near(out[4096 + 31], peak);
+    near(out[32], 0);
+    near(out[4096 + 32], -peak);
+    const auto left = std::exp2(0.25), right = std::exp2(-0.75);
+    for (unsigned b = 2; b <= 5; ++b) {
+        const auto base = b * 128;
+        near(out[base + 16], peak * (1 + left) / 2);
+        near(out[base + 4096 + 32], -peak * right);
+        near(out[base + 4096 + 48], peak * right);
+    }
+    decoder.decode(chunks, 2, 48000, 384000, out);
+    near(out[2 * 128], peak * left); // previous frame's final balance
+
+    // The first pair may carry another coarse image for the centre.
+    low.put(1, 4);
+    low.repeat("01", 32);
+    chunks[48] = low.bytes;
+    reject(chunks, "unsupported_dts_lbr_spatial", 3);
+}
+
+void low_rate_pair() {
+    // At 8 kHz the 2 kHz transition is at subband 4. The first
+    // grid stores L2, R2, L3, R3 and then the shared higher bands.
+    Payload low, high, time, tail;
+    low.code(flat);
+    low.code("01010"); // R2 starts at 18
+    low.repeat("0001", 7);
+    low.repeat(flat, 4);
+    low.repeat("11", 4);
+    high.put(0xc0, 8);
+    high.repeat("0001", 64);
+    high.repeat("0", 2 * (8 + 2 * 129));
+    high.repeat(flat, 4);
+    time.repeat("0001", 16);
+    time.repeat("0", 2 * (8 + 2 * 129));
+    time.put(0, 8);
+    for (unsigned b : {4u, 5u, 7u, 6u}) {
+        auto& payload = b < 6 ? time : tail;
+        if (b >= 6) payload.put(b, 3);
+        payload.repeat("1", 8);
+        payload.put(0, 9);
+        payload.repeat(b == 6 ? "1" : "0", 128);
+    }
+    Chunks chunks{};
+    chunks[48] = low.bytes;
+    chunks[64] = high.bytes;
+    chunks[80] = time.bytes;
+    chunks[96] = tail.bytes;
+    std::array<float, 2048> out{};
+    Residual{}.decode(chunks, 2, 8000, 128000, out);
+    near(out[256], -0.47 * gain);
+    near(out[1024 + 256], -0.94 * gain);
+    near(out[384], -0.47 * gain);
+    near(out[1024 + 384], -0.47 * gain);
+    near(out[768], 0.47 * gain);
+    CHECK(out[896] < 0);
+}
+
+} // namespace
+
+int main() {
+    envelopes();
+    prediction();
+    entropy();
+    grids();
+    stereo();
+    low_rate_pair();
+}

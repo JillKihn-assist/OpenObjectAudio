@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Extract Core decoder tables from a local ETSI TS 102 114 V1.6.1 PDF."""
+"""Extract Core and Express tables from a local ETSI TS 102 114 V1.6.1 PDF."""
 import argparse
 from decimal import Decimal
 import hashlib
@@ -11,6 +11,7 @@ import struct
 import subprocess
 
 import dts_huffman
+import extract_dts_lbr
 from extract_etsi_tables import checked
 
 PIN = json.loads((Path(__file__).resolve().parents[1] / "third_party/etsi/dts-pinned.json").read_text(encoding="utf-8"))
@@ -113,13 +114,16 @@ def extract(pdf, output, vq=None):
         header.append("};")
     header += [dts_huffman.emit(text), "} // namespace ooa::dts::tables", ""]
     result = "\n".join(header).encode("ascii")
+    lbr = checked(extract_dts_lbr.emit(text).encode("ascii"), PIN["lbr_header_sha256"], "DTS LBR header")
     provenance = {
         "standard": STANDARD, "reference": "Annex D.1, D.2.1, D.2.2, D.3, D.5, D.8 and D.9",
         "source_url": SOURCE, "pdf_sha256": PDF_SHA256, "notice": NOTICE,
         "huffman_corrections": dts_huffman.CORRECTIONS,
+        "lbr": {"reference": "Clause 9.9", "notes": extract_dts_lbr.NOTES},
         "jointQ17": "Reconstruction: round(2^17 * round(15625 * 10^((index-64)/40)) / 15625), ties to even. "
                     "The intermediate gain matches D.3 to six significant digits.",
-        "output_sha256": {"ooa_dts_tables.hpp": hashlib.sha256(result).hexdigest()},
+        "output_sha256": {"ooa_dts_tables.hpp": hashlib.sha256(result).hexdigest(),
+                          "ooa_dts_lbr.hpp": PIN["lbr_header_sha256"]},
     }
     output.mkdir(parents=True, exist_ok=True)
     if vq is not None:
@@ -128,6 +132,7 @@ def extract(pdf, output, vq=None):
         provenance["output_sha256"]["ooa_dts_vq.hpp"] = hashlib.sha256(vectors).hexdigest()
         (output / "ooa_dts_vq.hpp").write_bytes(vectors)
     (output / "ooa_dts_tables.hpp").write_bytes(result)
+    (output / "ooa_dts_lbr.hpp").write_bytes(lbr)
     (output / "provenance.json").write_bytes((json.dumps(provenance, indent=2) + "\n").encode("ascii"))
 
 

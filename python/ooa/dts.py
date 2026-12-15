@@ -14,7 +14,7 @@ from .scene import NativeFrame, _has_field
 PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x", "hd_ma_x_imax", "express", "uhd_xll")
 NATIVE_PRESENTATIONS = {"native_core_v1": 5, "native_xll_core_v1": 6, "native_hd_objects_v1": 7,
                         "native_fixed_heights_v1": 8, "native_96_24_v1": 9, "native_es_v1": 10,
-                        "native_hra_v1": 11}
+                        "native_hra_v1": 11, "native_express_v1": 12}
 PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2, "hd_mode1_v1": 3, "hd_objects_v1": 4,
                  **NATIVE_PRESENTATIONS}
 HD_FOLDS = {1: "explicit", 2: "position", 3: "components", 4: "mixed"}
@@ -111,6 +111,9 @@ class DtsReader:
     native_es_v1 (ABI 1.19) requires XCh and delivers a separate back centre.
     native_hra_v1 (ABI 1.20) requires a supported DTS-HD High Resolution Audio
     extension and delivers a named channel bed with profile hd_hra.
+    native_express_v1 (ABI 1.21) decodes standalone ExSS 0 units with one LBR
+    asset and delivers a named channel bed with profile express. Start with
+    decoder initialization, either in preroll or the first regular unit.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
@@ -147,6 +150,9 @@ class DtsReader:
                 raise CapabilityError(presentation)
         elif presentation == "native_hra_v1":
             if not library.can_decode_dts_native_hra():
+                raise CapabilityError(presentation)
+        elif presentation == "native_express_v1":
+            if not library.can_decode_dts_native_express():
                 raise CapabilityError(presentation)
         elif presentation in NATIVE_PRESENTATIONS:
             if not library.can_decode_dts_native_core():
@@ -195,7 +201,7 @@ class DtsReader:
         return _decoder_diagnostic(self.library, "dts_diagnostic", self._live())
 
     def clone(self, epoch: int) -> DtsReader:
-        """Copy a live UHD object reader or a native Core presentation (ABI 1.18).
+        """Copy a live UHD object reader or a supported native DTS reader (ABI 1.18+).
         The copy includes preroll history, partial AUs and the rest of decode()'s current chunk.
         Each reader needs its own subsequent chunks. A manual push() leaves its suffix
         with the caller. The epoch changes; byte, AU and sample positions are preserved.
