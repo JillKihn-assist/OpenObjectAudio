@@ -21,7 +21,7 @@ def pack(bits):
     return int(bits.ljust(size * 8, '0'), 2).to_bytes(size, 'big')
 
 
-def spectral(stereo, predicted, pair=0):
+def spectral(stereo, predicted, pair=0, *, delta='000'):
     # Full coding, no LTS, long transform, no hole filling, no Golomb boost.
     bits = '10001'
     # Tables 9-46 and 10-8. Only band zero has a nonzero residual.
@@ -36,7 +36,7 @@ def spectral(stereo, predicted, pair=0):
     bits += '1' if predicted else '11110'  # 16 of 17 bands uncoded
     if stereo:
         bits += ('1' if predicted else '0000') + '101'  # full-frame L/R, equal quotas
-    bits += '01' + ('000' if predicted else '1') + '0000'  # basic curve 0, no adjustments
+    bits += '01' + (delta if predicted else '1') + '0000'  # basic curve, no adjustments
 
     if stereo:
         # Twelve remaining bits. The two left pulses coincide in one
@@ -144,12 +144,14 @@ def inspect(tool, data):
     return reports
 
 
-def decode(tool, data, *, preroll=0, reject=False):
+def decode(tool, data, *, preroll=0, reject=False, prediction=None):
     with tempfile.TemporaryDirectory() as folder:
         source = Path(folder) / 'in.dtsx'
         target = Path(folder) / 'out.f32le'
         source.write_bytes(data)
         command = [tool, 'decode', 'dts-ace', source, target]
+        if prediction:
+            command.extend(['--ace-prediction', prediction])
         if preroll:
             command.extend(['--preroll', str(preroll)])
         result = subprocess.run(command, capture_output=True)
@@ -173,9 +175,9 @@ def compare(actual, values, channel):
         raise AssertionError(f'channel {channel} peak absolute error {error}')
 
 
-def check_preroll(tool, data, pcm, channels, cuts):
+def check_preroll(tool, data, pcm, channels, cuts, prediction=None):
     for cut in cuts:
-        info, tail = decode(tool, data, preroll=cut)
+        info, tail = decode(tool, data, preroll=cut, prediction=prediction)
         if (info['preroll_units'] != cut or info['frames'] * channels != len(tail) or
                 tail.tobytes() != pcm[cut * N * channels:].tobytes()):
             raise AssertionError(f'preroll lost synthesis state at AU {cut}')
@@ -200,6 +202,31 @@ def check_tones(tool):
                 for ch, values in enumerate(expected(stereo, count)):
                     compare(pcm[ch::len(speakers)], values, ch)
             check_preroll(tool, data, pcm, len(speakers), [1, 2])
+
+
+def check_prediction(tool):
+    # In a one-band signal the slope only changes the header. A three-bit
+    # unary symbol leaves exactly the same bits for the spectral pulses.
+    start = frame(spectral(True, False), True)
+    more = frame(spectral(True, True, delta='001'), True, sync=False)
+    info, pcm = decode(tool, start + more, prediction='unary21')
+    if info['allocation_prediction'] != 'unary21' or info['over_budget_streams']:
+        raise AssertionError(info)
+    for ch, values in enumerate(expected(True, 2)):
+        compare(pcm[ch::2], values, ch)
+
+    # Saturate the only coded band and both refinement passes. A lone
+    # set bit in the final byte belongs to the unread suffix.
+    payload = spectral(False, False) + bytes(40)
+    signals = []
+    for bit in (0, 1):
+        info, pcm = decode(tool, frame(payload + bytes([bit]), False))
+        if (info['streams_with_spare_bytes'] != 1 or info['max_spare_bits'] <= 32
+                or info['nonzero_spare_streams'] != bit):
+            raise AssertionError(info)
+        signals.append(pcm)
+    if signals[0] != signals[1]:
+        raise AssertionError('unused payload tail influenced synthesis')
 
 
 def check_surround(tool):
@@ -298,6 +325,14 @@ def check_androidx(tool, path):
     if not 0.09 < peak < 0.11 or peak ** 2 < 0.99 * 2 * power:
         raise AssertionError(f'unexpected LFE tone, 30 Hz peak {peak}, total power {power}')
     check_preroll(tool, data, pcm, 10, [1, 93, 187, 233])
+    alt, trial = decode(tool, data, prediction='unary21')
+    if (info['allocation_prediction'] != 'uniform11' or len(trial) != len(pcm)
+            or not all(map(math.isfinite, trial)) or trial[::10] != pcm[::10] or trial == pcm):
+        raise AssertionError('prediction must only affect the full-range signals')
+    check_preroll(tool, data, trial, 10, [139, 165], prediction='unary21')
+    for report in (info, alt):
+        print(report['allocation_prediction'], report['nonzero_spare_streams'], 'nonzero tails,',
+              report['over_budget_streams'], 'negative initial balances')
     print(f'AndroidX 234 AUs, 239616 frames, 30 Hz peak {peak:.6f}, four preroll cuts exact')
 
 
@@ -307,6 +342,7 @@ if __name__ == '__main__':
     parser.add_argument('--androidx', type=Path, help='optional demuxed AndroidX DTS-UHD sample')
     args = parser.parse_args()
     check_tones(args.tool)
+    check_prediction(args.tool)
     check_surround(args.tool)
     check_boundaries(args.tool)
     if args.androidx:

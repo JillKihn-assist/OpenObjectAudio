@@ -12,7 +12,7 @@ using namespace ooa::dts::ace;
 
 // Literal MSB-first codewords. The remaining capacity belongs to the bands.
 Stream decode(std::string_view code, unsigned channels = 1, const Stream* prev = nullptr,
-              unsigned bytes = 10) {
+              unsigned bytes = 10, Prediction prediction = Prediction::uniform11) {
     dts_fixture::Bits packet;
     for (char c : code)
         if (c != ' ') packet.put(1, c == '1');
@@ -22,6 +22,7 @@ Stream decode(std::string_view code, unsigned channels = 1, const Stream* prev =
     Stream s;
     s.channels = s.active = channels;
     s.predictive = prev != nullptr;
+    s.prediction = prediction;
     s.effective_bands = 17;
     const auto& config = tables::bands(s.rate);
     for (unsigned b = 0; b < s.effective_bands; ++b) {
@@ -34,6 +35,22 @@ Stream decode(std::string_view code, unsigned channels = 1, const Stream* prev =
     read_allocation(input, s, prev);
     CHECK(input.used() == packet.count);
     return s;
+}
+
+void prediction() {
+    const auto ref = decode("11100 110 1 001 1 01");
+    CHECK(ref.parameter == 10);
+    // The two alphabets both map a zero delta back to the reference.
+    // Truncated unary omits the stop bit for its final symbol (20).
+    const auto standard = decode("1 01 000 0000", 1, &ref);
+    const auto unary = decode("1 01 1 0000", 1, &ref, 10, Prediction::unary21);
+    CHECK(standard.parameter == 10 && unary.parameter == 10);
+    const auto low = decode("1 01 00000000000000000000 0000", 1, &ref, 10, Prediction::unary21);
+    const auto high = decode("1 01 00000000000000000001 0000", 1, &ref, 10, Prediction::unary21);
+    CHECK(low.parameter == 0 && high.parameter == 20);
+    CHECK(low.alloc[2] > high.alloc[2]);
+    // Reflect the alphabet when the predictor is at the upper boundary.
+    CHECK(decode("1 01 01 0000", 1, &high, 10, Prediction::unary21).parameter == 19);
 }
 
 void curves() {
@@ -101,6 +118,7 @@ void stereo() {
 
 int main() {
     curves();
+    prediction();
     differential();
     stereo();
 }

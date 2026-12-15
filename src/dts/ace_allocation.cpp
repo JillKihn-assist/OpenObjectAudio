@@ -164,8 +164,15 @@ void read_allocation(Bits& input, Stream& s, const Stream* previous) {
     if (s.channels == 2) stereo_modes(input, s, previous);
     s.model = input.uniform(6);
     const bool basic = s.model == 5 && input.flag();
-    if (s.model < 4 || basic)
-        s.parameter = s.predictive ? center_map(11, previous->parameter, input.uniform(11)) : input.unary(11);
+    if (s.model < 4 || basic) {
+        // Table 9-56 specifies 11 symbols. The optional experimental
+        // prediction uses the full slope range of Table 9-62 and a
+        // truncated unary delta. Both share the same sync syntax.
+        if (!s.predictive) s.parameter = input.unary(11);
+        else if (s.prediction == Prediction::unary21)
+            s.parameter = center_map(21, previous->parameter, input.unary(21));
+        else s.parameter = center_map(11, previous->parameter, input.uniform(11));
+    }
 
     if (s.model == 4) {
         if (s.predictive) {

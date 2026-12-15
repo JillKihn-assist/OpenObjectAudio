@@ -8,9 +8,11 @@
 namespace ooa::dts::ace {
 using Plane = std::array<float, 1024>;
 template<class T> using Bands = std::array<T,22>;
+enum class Prediction { uniform11, unary21 };
 struct Stream {
     unsigned rate{48000}, channels{1}, effective_bands{22};
     bool predictive{}, deemphasis{};
+    Prediction prediction{Prediction::uniform11};
     unsigned coding_mode{}, first{}, active{1}, coded_bands{};
     bool short_frame{}, highres{}, shf{}, thf{};
     unsigned lag{}, conditioning{};

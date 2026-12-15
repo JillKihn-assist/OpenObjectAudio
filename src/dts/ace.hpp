@@ -34,7 +34,10 @@ Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous
 struct AllocationStats {
     std::array<std::uint64_t, 6> models{};
     std::uint64_t streams_with_spare_bytes{};
+    std::uint64_t nonzero_spare_streams{};
+    std::uint64_t over_budget_streams{};
     unsigned max_spare_bits{};
+    int max_deficit_bits{};
 };
 
 class Decoder {
@@ -47,9 +50,11 @@ class Decoder {
     LfeState bass_{};
     std::vector<Lane> lanes_;
     std::vector<Plane> output_;
+    Prediction prediction_;
     AllocationStats stats_;
     std::span<const Plane> pcm();
 public:
+    explicit Decoder(Prediction prediction = Prediction::uniform11) : prediction_(prediction) {}
     // One lookahead AU. Output borrows decoder storage until the next
     // operation. A failed decode terminates this stream.
     std::span<const Plane> decode(const Packet&, bool sync);

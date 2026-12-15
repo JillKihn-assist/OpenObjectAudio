@@ -612,9 +612,9 @@ void inspect_ace(Input& input) try {
 }
 
 void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> preroll,
-                std::ostream& summary) try {
+                dts::ace::Prediction prediction, std::ostream& summary) try {
     DtsUhdProbe probe;
-    dts::ace::Decoder decoder;
+    dts::ace::Decoder decoder(prediction);
     dts::ace::Format format;
     SpeakerLayout layout;
     std::uint64_t units = 0, warmed = 0;
@@ -642,12 +642,19 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
             << R"(,"lookahead_samples":1024,"sample_rate":)" << format.rate
             << R"(,"channels":)" << format.channels() << R"(,"frames":)" << units * 1024;
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
-    const auto& [models, spare, max_spare] = decoder.allocation_stats();
-    summary << R"(,"allocation_models":[)";
+    const auto& stats = decoder.allocation_stats();
+    const auto& models = stats.models;
+    summary << R"(,"allocation_prediction":")"
+            << (prediction == dts::ace::Prediction::unary21 ? "unary21" : "uniform11")
+            << R"(","allocation_models":[)";
     for (std::size_t i = 0; i < models.size(); ++i)
         summary << (i ? "," : "") << models[i];
     summary << R"(],"estimated_masking_streams":)" << models[0] + models[2] + models[3]
-            << R"(,"streams_with_spare_bytes":)" << spare << R"(,"max_spare_bits":)" << max_spare;
+            << R"(,"streams_with_spare_bytes":)" << stats.streams_with_spare_bytes
+            << R"(,"nonzero_spare_streams":)" << stats.nonzero_spare_streams
+            << R"(,"max_spare_bits":)" << stats.max_spare_bits
+            << R"(,"over_budget_streams":)" << stats.over_budget_streams
+            << R"(,"max_deficit_bits":)" << stats.max_deficit_bits;
     print_ace_layout(summary, format, layout);
     summary << "}\n";
 } catch (std::string_view error) {
@@ -746,6 +753,7 @@ constexpr const char* usage =
     "Preroll decodes the first N complete access units without writing their PCM.\n"
 #ifdef OOA_HAVE_DTS_ACE
     "For dts-ace, append --coded-stream N to select MP4 track N in coded order.\n"
+    "decode dts-ace accepts --ace-prediction uniform11 (default) or unary21 (experimental).\n"
 #endif
 #ifdef OOA_HAVE_CODED_TRACK
     "Append --coded-stream N for the original DTS, AC-3, E-AC-3 or TrueHD bytes of MKV/MP4/MOV track N.\n"
@@ -795,13 +803,16 @@ int main(int argc, char** argv) {
 #endif
 #ifdef OOA_HAVE_DTS_ACE
     const bool ace = format == "dts-ace";
+    std::optional<dts::ace::Prediction> prediction;
 #else
     constexpr bool ace = false;
 #endif
     const bool decoding = action == "decode" && (dca || native_core || express || ace || format == "dts-xll");
     std::optional<std::uint64_t> preroll;
     const int first_option = inspecting ? 4 : 5;
-    const auto is_option = [](std::string_view arg) { return arg == "--preroll" || arg == "--coded-stream"; };
+    const auto is_option = [](std::string_view arg) {
+        return arg == "--preroll" || arg == "--coded-stream" || arg == "--ace-prediction";
+    };
     if (!(inspecting || packing || decoding) || argc < first_option || (argc - first_option) % 2 ||
         std::any_of(argv + 3, argv + first_option, is_option)) {
         std::cerr << usage;
@@ -814,6 +825,18 @@ int main(int argc, char** argv) {
     const bool coded_track = ace && !packing;
 #endif
     for (int i = first_option; i < argc; i += 2) {
+#ifdef OOA_HAVE_DTS_ACE
+        if (decoding && ace && !prediction && std::string_view(argv[i]) == "--ace-prediction") {
+            const std::string_view value = argv[i + 1];
+            if (value == "uniform11") prediction = dts::ace::Prediction::uniform11;
+            else if (value == "unary21") prediction = dts::ace::Prediction::unary21;
+            else {
+                std::cerr << "expected uniform11 or unary21 for ACE prediction\n";
+                return 2;
+            }
+            continue;
+        }
+#endif
         if (coded_track && !stream && std::string_view(argv[i]) == "--coded-stream") {
             if (parse_count(argv[i + 1], stream)) continue;
             std::cerr << "expected a zero-based stream index\n";
@@ -843,7 +866,7 @@ int main(int argc, char** argv) {
             std::ostringstream summary;
             if (packing) pack(input, output, format, summary);
 #ifdef OOA_HAVE_DTS_ACE
-            else if (ace) decode_ace(input, output, preroll, summary);
+            else if (ace) decode_ace(input, output, preroll, prediction.value_or(dts::ace::Prediction::uniform11), summary);
 #endif
 #ifdef OOA_HAVE_DCA
             else if (dca) {

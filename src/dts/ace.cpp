@@ -124,14 +124,27 @@ std::span<const Plane> Decoder::decode(const Packet& p, bool sync) {
         s.effective_bands = fmt.bands[i];
         s.deemphasis = fmt.deemphasis;
         s.predictive = !sync;
+        s.prediction = prediction_;
         if (sync) s.seed ^= 0x9e3779b9u * (i + 1);
         else s.seed = lane.previous.seed;
         Bits bits(p.payloads[i]);
         decode_stream(bits, s, sync ? nullptr : &lane.previous);
         if (s.coding_mode != 1 && s.coded_bands) {
             ++stats_.models[s.model];
-            if (bits.left() >= 8) ++stats_.streams_with_spare_bytes;
+            if (s.unallocated < 0) {
+                ++stats_.over_budget_streams;
+                stats_.max_deficit_bits = std::max(stats_.max_deficit_bits, -s.unallocated);
+            }
             stats_.max_spare_bits = std::max(stats_.max_spare_bits, bits.left());
+            if (bits.left() >= 8) {
+                ++stats_.streams_with_spare_bytes;
+                while (bits.left()) {
+                    if (bits.read(std::min(32u, bits.left()))) {
+                        ++stats_.nonzero_spare_streams;
+                        break;
+                    }
+                }
+            }
         }
         synthesize(s, lane.synthesis, dest.first(s.channels));
         dest = dest.subspan(s.channels);
