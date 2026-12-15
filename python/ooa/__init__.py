@@ -62,6 +62,7 @@ DTS_NATIVE_HRA = 1024
 DTS_NATIVE_EXPRESS = 2048
 SCENE_ADAPT_BED = 4096
 DTS_NATIVE_ACE = 8192
+DTS_SELECT_EXPRESS_PRESENTATION = 16384
 BASE_AUDIO = 1
 INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
@@ -455,6 +456,10 @@ class Library:
         """Whether native_express_v1 can decode DTS Express (LBR) channel beds."""
         return self._dts_capability(21, DTS_NATIVE_EXPRESS)
 
+    def can_select_dts_express_presentation(self) -> bool:
+        """Whether native_express_v1 can select an ExSS presentation by index."""
+        return self._dts_capability(24, DTS_SELECT_EXPRESS_PRESENTATION)
+
     def can_decode_dts_native_ace(self) -> bool:
         """Whether native_ace_v1 can deliver DTS-UHD ACE PCM and its channel binding."""
         return "dts_ace_frame_info" in self._calls and self._dts_capability(23, DTS_NATIVE_ACE)
@@ -511,6 +516,7 @@ class Library:
                 "dts_native_xch": self.can_decode_dts_native_xch(),
                 "dts_native_hra": self.can_decode_dts_native_hra(),
                 "dts_native_express": self.can_decode_dts_native_express(),
+                "dts_express_presentation_selection": self.can_select_dts_express_presentation(),
                 "dts_native_ace": self.can_decode_dts_native_ace(),
                 "dts_native_ace_clone": self.can_clone_dts_native_ace(),
                 "dts_native_clone": self.can_clone_dts_native_core(),
@@ -552,14 +558,16 @@ class Library:
     def dts_reader(self, *, input_mode: str = "byte_stream", presentation: str = "auto",
                    object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                    source_byte_offset: int = 0, ace_prediction: str | None = None,
-                   ace_source_order: Iterable[int] | None = None):
+                   ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None):
         """Read DTS (ABI 1.8), including UHD ID selection (1.11), HD objects (1.13+),
-        native Core (1.17+), native Express (1.21) and experimental UHD ACE (1.23).
+        native Core (1.17+), native Express (1.21), experimental UHD ACE (1.23)
+        and Express programme selection (1.24).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
                          start_sample=start_sample, source_byte_offset=source_byte_offset,
-                         ace_prediction=ace_prediction, ace_source_order=ace_source_order)
+                         ace_prediction=ace_prediction, ace_source_order=ace_source_order,
+                         express_presentation=express_presentation)
 
     def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0, complementary_objects=()):
         """Opens an ADM/BW64 source (a path, a bytes-like object or a seekable binary

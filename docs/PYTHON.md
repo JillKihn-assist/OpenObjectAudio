@@ -74,7 +74,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## DTS 声道、DTS-HD 场景与 DTS-UHD
 
-`library.dts_reader(input_mode="byte_stream", presentation="auto", object_ids=None, epoch=0, start_sample=0, source_byte_offset=0, ace_prediction=None, ace_source_order=None)` 创建 `ooa.dts.DtsReader`。基础读取需要 ABI 1.8，按 ID 选择 UHD 对象需要 ABI 1.11，声道预卷需要 ABI 1.12。Python 默认按任意长度的非空分块读取裸流。使用 `input_mode="access_unit"` 时，每块须包含一个完整的访问单元（AU）。调用方负责容器解封装、选择预卷范围与裁剪时间线。
+`library.dts_reader(input_mode="byte_stream", presentation="auto", object_ids=None, epoch=0, start_sample=0, source_byte_offset=0, ace_prediction=None, ace_source_order=None, express_presentation=None)` 创建 `ooa.dts.DtsReader`。基础读取需要 ABI 1.8，按 ID 选择 UHD 对象需要 ABI 1.11，声道预卷需要 ABI 1.12。Python 默认按任意长度的非空分块读取裸流。使用 `input_mode="access_unit"` 时，每块须包含一个完整的访问单元（AU）。调用方负责容器解封装、选择预卷范围与裁剪时间线。
 
 | `presentation` | 所需能力 | 场景内容 |
 | --- | --- | --- |
@@ -87,7 +87,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | `"native_96_24_v1"` | `library.can_decode_dts_native_x96()` | ABI 1.19。解码带 X96 扩展的 Core，按 96 kHz 交付从有符号 Q23 归一化的声道 PCM，`profile` 为 `"core_96_24"` |
 | `"native_es_v1"` | `library.can_decode_dts_native_xch()` | ABI 1.19。解码带 XCh 扩展的 Core，交付独立后中置声道 `back_centre`，`profile` 为 `"es"` |
 | `"native_hra_v1"` | `library.can_decode_dts_native_hra()` | ABI 1.20。原生解码 DTS-HD High Resolution Audio 的具名声道床，`profile` 为 `"hd_hra"` |
-| `"native_express_v1"` | `library.can_decode_dts_native_express()` | ABI 1.21。原生解码 DTS Express（LBR）的具名声道床，`profile` 为 `"express"` |
+| `"native_express_v1"` | `library.can_decode_dts_native_express()` | ABI 1.21。原生解码 DTS Express（LBR）的具名声道床，`profile` 为 `"express"`。ABI 1.24 起可[按节目索引选择](#dts-express-节目选择) |
 | `"native_ace_v1"` | `library.can_decode_dts_native_ace()` | ABI 1.23。实验性 [DTS-UHD ACE 声道混音](#dts-uhd-ace-声道混音)，`profile` 为 `"uhd_ace"`。声道绑定完整时交付具名床 |
 | `"native_fixed_heights_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。只交付还原四路高度的 7.1.4 主床，缺少固定高度扩展时返回错误 |
 | `"native_hd_objects_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。在原生 Core 和 XLL 床上分离 DTS-HD 对象，覆盖 `"hd_objects_v1"` 的对象类型，含 D0 三分量和 D4 混合折叠 |
@@ -137,7 +137,7 @@ Core、XLL 与 HRA 呈现要求每个 AU 带有受支持的 Core。当前接受 
 
 请按解码后的采样率解释 `start_sample` 和 `sample_count`。对应 512 个 48 kHz Core 样本的 AU，96 kHz 输出为 1,024 个样本，192 kHz 输出为 2,048 个样本。高采样率 XLL 仍使用 `"native_xll_core_v1"`。从 48 kHz Core 合成 96 kHz 参考信号需要 D.9 合成表，解码 X96 扩展还需要 VQ 表。`frame.info().sample_rate` 给出实际输出采样率。
 
-`"native_express_v1"` 接收仅含一个 LBR 资产的独立 ExSS 0 访问单元，无需 Core 码流、FFmpeg DCA 或 VQ 表。创建或重置读取器后，从含解码器初始化信息的 AU 开始读取。跳转时可从该 AU 开始[预卷](#dts-声道预卷)。场景交付原始声道床。每帧使用 `scene.sample_count` 推进时钟，2/3 和 1/3 带宽在 48 kHz 下每声道为 6,144 个样本。详见[时钟与嵌入立体声](formats/dts.md#原生-dts-express)。
+`"native_express_v1"` 接收独立的 ExSS 0 访问单元，无需 Core 码流、FFmpeg DCA 或 VQ 表。创建或重置读取器后，从含解码器初始化信息的 AU 开始读取。跳转时可从该 AU 开始[预卷](#dts-声道预卷)。场景交付原始声道床。每帧使用 `scene.sample_count` 推进时钟，2/3 和 1/3 带宽在 48 kHz 下每声道为 6,144 个样本。详见[时钟与嵌入立体声](formats/dts.md#原生-dts-express)。
 
 [构建 SDK](SDK_BUILD.md#原生-dts-core) 时使用 `--with-dts-core` 或 `--with-dts-vq` 生成包含 LBR 的解码表。复用旧版表时，以 `library.can_decode_dts_native_express()` 为准。缺少该能力时，创建读取器抛出 `ooa.CapabilityError`，其 `feature` 为 `"native_express_v1"`。
 
@@ -153,6 +153,7 @@ Core、XLL 与 HRA 呈现要求每个 AU 带有受支持的 Core。当前接受 
 | `library.can_decode_dts_native_express()` | `dts_native_express` | ABI 1.21。单独查询 `OOA_DTS_NATIVE_EXPRESS`，对应独立的 LBR 声道解码能力 |
 | `library.can_decode_dts_native_ace()` | `dts_native_ace` | ABI 1.23。`OOA_DTS_NATIVE_ACE`，同时核对 `dts_ace_frame_info` 入口 |
 | `library.can_clone_dts_native_ace()` | `dts_native_ace_clone` | ABI 1.23。`OOA_DTS_NATIVE_ACE` 与 `OOA_SCENE_CLONEABLE` 按位或 |
+| `library.can_select_dts_express_presentation()` | `dts_express_presentation_selection` | ABI 1.24。单独查询 `OOA_DTS_SELECT_EXPRESS_PRESENTATION`，用于选择 ExSS 0 中的独立节目 |
 
 使用 ADPCM 时，`HFLAG` 为 1 的帧沿用前一帧的子带预测历史。要从这类帧继续解码，可按顺序[预卷](#dts-声道预卷)先前的 AU，或从保存了相应历史的读取器[克隆](#从同一帧继续解码与渲染)。
 
@@ -164,6 +165,23 @@ if library.can_decode_dts_native_core():
                 scene = frame.copy()
             print(scene.start_sample, [s.name for s in scene.elements[0].speakers])
 ```
+
+### DTS Express 节目选择
+
+默认的 `express_presentation=None` 要求码流只有一个节目和一个 LBR 资产。选择多节目码流中的第一项时，显式传入 `express_presentation=0`。索引取自 ExSS 0 节目表，范围为 0 至 7。以下示例读取第二个节目。
+
+```python
+if library.can_select_dts_express_presentation():
+    with library.dts_reader(presentation="native_express_v1", express_presentation=1) as reader:
+        for frame in reader.decode(ooa.read_chunks("programmes.dts")):
+            with frame:
+                scene = frame.copy()
+            print(scene.start_sample, scene.sample_rate, [s.name for s in scene.elements[0].speakers])
+```
+
+每个选中的节目须激活一个独立的 LBR 资产。解码器按资产 ID 跟踪节目，允许资产在各 AU 中的存放顺序变化。节目缺失、同时激活多个资产或连续解码中切换资产 ID 时，读取会抛出 `ooa.Error`（`unsupported`）。预卷时提交完整的复用 AU。`reset()` 和 `clone()` 保留节目索引，切换节目时创建新的读取器。
+
+`express_presentation` 仅适用于 `"native_express_v1"`。与其他呈现组合或索引越界会抛出 `ValueError`，传入布尔值或其他非整数会抛出 `TypeError`。仅支持单节目解码的库仍可使用默认参数，显式选择会抛出 `ooa.CapabilityError`，其 `feature` 为 `"dts_express_presentation_selection"`。
 
 ### DTS-HD 实验性对象场景
 
@@ -438,5 +456,7 @@ ABI 1.21 测试使用自写的 48 kHz 5.1 声道 `express.dts`，三个 AU 各�
 ABI 1.22 测试用独立脉冲核对中置、LFE 和左前声道到立体声的路由，比较快照续读与连续渲染。D4 混合场景测试将 7.1.4 床和五个点对象渲染到 5.1.2，逐样本比较解码器原生帧与 Python 副本的输出。
 
 ACE 测试使用[自写码流和独立余弦求和参考](../tests/dts_ace.py)核对双声道 PCM、前瞻与排空时钟，比较 10 路编码顺序和外部绑定后的逐声道 PCM，覆盖克隆、重置与预卷。
+
+ABI 1.24 测试在八节目 ExSS 中分别选择节目 0 和 7，连续两个 AU 的资产存放顺序相反。以单独解码的 48 kHz 5.1 和 24 kHz 立体声为参考，逐样本核对连续解码和重置、预卷、半包克隆后的输出。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

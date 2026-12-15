@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Iterable, Iterator
 
-from . import (ACCESS_UNIT, BYTE_STREAM, DTS_HD_EXPANDED_SOURCES, END, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
-               CapabilityError, ClosedError, Error, Speaker, SpeakerStruct, _decoder_diagnostic, signed, sized,
-               speaker, unsigned)
+from . import (ACCESS_UNIT, BYTE_STREAM, DTS_HD_EXPANDED_SOURCES, DTS_SELECT_EXPRESS_PRESENTATION, END, I64,
+               NEED_INPUT, OK, OUT_HEADER, P, U32, U64, CapabilityError, ClosedError, Error, Speaker, SpeakerStruct,
+               _decoder_diagnostic, signed, sized, speaker, unsigned)
 from .scene import NativeFrame, _has_field
 
 PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x", "hd_ma_x_imax", "express",
@@ -36,7 +36,8 @@ class AceOptions(C.Structure):
 class Config(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("input_mode", U32), ("presentation", U32),
                 ("epoch", U64), ("start_sample", I64), ("source_byte_offset", U64),
-                ("object_count", U32), ("object_ids", C.c_uint8 * MAX_OBJECT_IDS), ("ace", AceOptions)]
+                ("object_count", U32), ("object_ids", C.c_uint8 * MAX_OBJECT_IDS), ("ace", AceOptions),
+                ("express_presentation", U32)]
 
 
 class Info(C.Structure):
@@ -184,9 +185,11 @@ class DtsReader:
     native_es_v1 (ABI 1.19) requires XCh and delivers a separate back centre.
     native_hra_v1 (ABI 1.20) requires a supported DTS-HD High Resolution Audio
     extension and delivers a named channel bed with profile hd_hra.
-    native_express_v1 (ABI 1.21) decodes standalone ExSS 0 units with one LBR
-    asset and delivers a named channel bed with profile express. Start with
-    decoder initialization, either in preroll or the first regular unit.
+    native_express_v1 (ABI 1.21) decodes standalone ExSS 0 into a named channel
+    bed. By default it requires one presentation and one LBR asset. With ABI
+    1.24, express_presentation selects index 0..7 in the presentation table.
+    The selection survives reset and clone. Start with decoder initialization,
+    either in preroll or the first regular unit.
     native_ace_v1 (ABI 1.23) decodes experimental DTS-UHD ACE with one AU
     of lookahead. ace_prediction selects uniform11 (default) or unary21.
     ace_source_order supplies verified speaker role codes in coded order.
@@ -196,7 +199,7 @@ class DtsReader:
     def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
                  object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                  source_byte_offset: int = 0, ace_prediction: str | None = None,
-                 ace_source_order: Iterable[int] | None = None):
+                 ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None):
         self.library, self._handle = library, P()
         if input_mode not in ("byte_stream", "access_unit"):
             raise ValueError("input_mode must be byte_stream or access_unit")
@@ -205,6 +208,11 @@ class DtsReader:
         if presentation != "native_ace_v1" and (ace_prediction is not None or ace_source_order is not None):
             raise ValueError("ace_prediction and ace_source_order require presentation='native_ace_v1'")
         config = sized(Config)
+        if express_presentation is not None:
+            if presentation != "native_express_v1":
+                raise ValueError("express_presentation requires presentation='native_express_v1'")
+            config.express_presentation = unsigned("express_presentation", express_presentation, 3)
+            config.required_flags = DTS_SELECT_EXPRESS_PRESENTATION
         if object_ids is not None:
             if presentation != "uhd_objects":
                 raise ValueError("object_ids requires presentation='uhd_objects'")
@@ -234,6 +242,8 @@ class DtsReader:
         elif presentation == "native_express_v1":
             if not library.can_decode_dts_native_express():
                 raise CapabilityError(presentation)
+            if express_presentation is not None and not library.can_select_dts_express_presentation():
+                raise CapabilityError("dts_express_presentation_selection")
         elif presentation == "native_ace_v1":
             if ace_prediction is not None:
                 if ace_prediction not in ACE_PREDICTIONS:

@@ -30,6 +30,7 @@ import weakref
 
 import dts_ace as ace
 import dts_express as express
+from dts_express_presentations import multiplex
 from fixtures.dts_lbr_downmix import stereo_pairs
 
 TESTS = Path(__file__).resolve().parent
@@ -289,6 +290,82 @@ class WrapperTests(unittest.TestCase):
             self.assertFalse(self.library.can_decode_dts_native_core())
             with self.assertRaises(ooa.CapabilityError):
                 self.library.dts_reader(presentation="native_core_v1")
+
+    def test_dts_express_selection_capability_and_options(self):
+        if self.library.abi < (1, 24) and not hasattr(self.library, "can_select_dts_express_presentation"):
+            self.skipTest("installed Python package predates Express selection")
+        mode = "native_express_v1"
+        feature = "dts_express_presentation_selection"
+        available = self.library.can_decode_dts_native_express()
+        selection = self.library.can_select_dts_express_presentation()
+        self.assertEqual(self.library.capability_report()[feature], selection)
+        self.assertEqual(selection, available and self.library.abi >= (1, 24))
+        for value, error in ((-1, ValueError), (8, ValueError), (True, TypeError), ("1", TypeError), (1.0, TypeError)):
+            with self.subTest(value=value), self.assertRaises(error):
+                self.library.dts_reader(presentation=mode, express_presentation=value)
+        for other in ("auto", "native_core_v1", "native_ace_v1", "uhd_objects"):
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                self.library.dts_reader(presentation=other, express_presentation=0)
+        if not available:
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.dts_reader(presentation=mode, express_presentation=0)
+            self.assertEqual(missing.exception.feature, mode)
+            return
+        with patch.object(self.library, "abi", (1, 23)):
+            self.assertFalse(self.library.can_select_dts_express_presentation())
+            with self.assertRaises(ooa.CapabilityError) as old:
+                self.library.dts_reader(presentation=mode, express_presentation=0)
+            self.assertEqual(old.exception.feature, feature)
+            with self.library.dts_reader(presentation=mode) as reader:
+                frame, = reader.decode([express.access_unit()])
+                with frame:
+                    self.assertEqual(len(frame.copy().planes), 6)
+
+    def test_dts_express_selection_pcm_and_checkpoint(self):
+        if self.library.abi < (1, 24) or not self.library.can_select_dts_express_presentation():
+            self.skipTest("requires DTS Express presentation selection")
+        mode = "native_express_v1"
+        # Programme 0 selects the 48 kHz surround asset 7 and programme 7
+        # selects 24 kHz stereo asset 0. AU 2 reverses their physical slots.
+        surround = express.access_unit()
+        stereo = express.wrap(express.tonal(2), groups=2, sample_code=11)
+        mono = express.wrap(express.tonal(1), groups=1)
+        units = (stereo,) + (mono,) * 6 + (surround,)
+        order = range(8)
+        masks = tuple(1 << i for i in reversed(order))
+        first = multiplex(units, masks=masks, order=order[::-1])
+        second = multiplex(units, masks=masks, order=order)
+        for index, packet in ((None, first), (1, units[0])):
+            with self.library.dts_reader(presentation=mode, input_mode="access_unit",
+                                         express_presentation=index) as reader:
+                with self.assertRaises(ooa.Error) as rejected:
+                    reader.push(packet)
+                self.assertEqual(rejected.exception.status_name, "unsupported")
+
+        for index, unit in ((0, surround), (7, stereo)):
+            with self.library.dts_reader(presentation=mode) as direct:
+                a, b = direct.decode([unit * 2])
+                with a, b:
+                    reference = a.copy(), b.copy()
+                self.assertTrue(all(any(plane) for plane in reference[1].planes))
+            with self.subTest(index=index), self.library.dts_reader(
+                    presentation=mode, express_presentation=index) as reader:
+                a, b = reader.decode([first + second])
+                with a, b:
+                    self.assertEqual((a.copy(), b.copy()), reference)
+                    self.assertEqual(b.info().source_byte_offset, len(first))
+                    self.assertEqual(b.dts_info().access_unit_bytes, len(second))
+                reader.reset(epoch=7, start_sample=reference[1].start_sample, source_byte_offset=len(first))
+                reader.preroll(first)
+                half = len(second) // 2
+                self.assertEqual(reader.push(second[:half]), (half, None))
+                with reader.clone(0) as branch:
+                    reader.close()
+                    frame, = branch.decode([second[half:]])
+                    with frame:
+                        self.assertEqual(frame.copy(), reference[1])
+                        self.assertEqual(frame.info().access_unit, 0)
+                        self.assertEqual(frame.info().source_byte_offset, len(first))
 
     def test_dts_object_selection_arguments(self):
         for presentation in ("auto", "compatibility_bed", "hd_mode1_v1", "hd_objects_v1", *NATIVE_DTS, "native_ace_v1"):
