@@ -26,7 +26,7 @@ foreach(ooa_module_macro IN ITEMS
         "ooa_dts_core|OOA_HAVE_DTS_CORE"
         "ooa_dts_lbr|OOA_HAVE_DTS_LBR"
         "ooa_dts_ace|OOA_HAVE_DTS_ACE"
-        "ooa_dts_uhd_scene|OOA_HAVE_DTS_UHD"
+        "ooa_dts_uhd_scene|OOA_HAVE_DTS_STREAMS"
         "ooa_decoder_session|OOA_HAVE_DECODER"
         "ooa_joc_scene_binding|OOA_HAVE_BINDING"
         "ooa_renderer|OOA_HAVE_RENDERER"
@@ -190,6 +190,16 @@ if(BUILD_TESTING)
     set(dts_fixture_dir "${PROJECT_BINARY_DIR}/dts-fixtures")
     add_test(NAME ooa.dts_fixture COMMAND ooa_dts_host_fixture "${dts_fixture_dir}")
     set_tests_properties(ooa.dts_fixture PROPERTIES FIXTURES_SETUP dts_fixture)
+    add_executable(ooa_dts_standalone_xll_host_tests tests/dts_standalone_xll_host_tests.c)
+    target_compile_features(ooa_dts_standalone_xll_host_tests PRIVATE c_std_11)
+    set_target_properties(ooa_dts_standalone_xll_host_tests PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(ooa_dts_standalone_xll_host_tests PRIVATE ooa_shared)
+    if(TARGET ooa_dts_uhd_scene)
+        add_test(NAME ooa.dts_standalone_xll_host COMMAND ooa_dts_standalone_xll_host_tests "${dts_fixture_dir}")
+        set_tests_properties(ooa.dts_standalone_xll_host PROPERTIES FIXTURES_REQUIRED dts_fixture)
+    else()
+        add_test(NAME ooa.dts_standalone_xll_host COMMAND ooa_dts_standalone_xll_host_tests)
+    endif()
     if(ooa_dts_hra_enabled AND TARGET ooa_renderer)
         add_executable(ooa_dts_hra_seek_tests tests/dts_hra_seek_tests.cpp)
         target_compile_features(ooa_dts_hra_seek_tests PRIVATE cxx_std_20)
@@ -428,6 +438,9 @@ if(OOA_CLI_BOOST_PREFIX)
         set(ooa_cli_test_args --cli "$<TARGET_FILE:ooa_cli>" --fixture "$<TARGET_FILE:ooa_cli_fixture>")
         if(TARGET ooa_dts_uhd_scene)
             list(APPEND ooa_cli_test_args --dts-uhd --dts-fixture "$<TARGET_FILE:ooa_dts_host_fixture>")
+            add_test(NAME ooa.dts_standalone_xll_cli COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/dts_standalone_xll_cli.py"
+                $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_streams> $<TARGET_FILE:ooa_dts_host_fixture>)
         endif()
         if(TARGET ooa_dts_decoder)
             list(APPEND ooa_cli_test_args --dts)
@@ -485,7 +498,8 @@ if(OOA_ENABLE_SANITIZERS)
             ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_c_api_abi_1_7_tests ooa_c_api_abi_1_8_tests ooa_abi_1_5_stream_tests
             ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_native_host_tests ooa_dts_ace_host_tests ooa_dts_express_host_tests
             ooa_dts_uhd_host_tests ooa_dts_uhd_seek_host
-            ooa_dts_hra_seek_tests ooa_dts_xll_buffer_host_tests ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
+            ooa_dts_hra_seek_tests ooa_dts_xll_buffer_host_tests ooa_dts_standalone_xll_host_tests
+            ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
             ooa_stream_lifetime_tests ooa_adm_lifetime_tests ooa_iamf_lifetime_tests ooa_cli ooa_cli_fixture)

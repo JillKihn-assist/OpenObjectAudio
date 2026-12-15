@@ -52,7 +52,7 @@ struct DtsTrackProbe {
 
 // The reader owns each frame for the duration of the callback.
 // An empty callback probes the selected presentation, advancing past
-// initial Core-only AUs when the native XLL object reader is buffering.
+// initial Core-only or muted AUs until the first XLL frame is decoded.
 DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const std::filesystem::path &path, uint64_t epoch, const DtsTrack *track,
                     const DtsOptions &options,
                     const std::function<void(const ooa_frame *, const ooa_frame_info &, json::object)> &consume,

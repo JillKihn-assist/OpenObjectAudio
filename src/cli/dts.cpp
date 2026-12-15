@@ -165,7 +165,7 @@ json::array object_ids(std::span<const uint32_t> words) {
     return ids;
 }
 
-json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_info &info) {
+json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_info &info, bool standalone_xll) {
     auto dts = sized<ooa_dts_info>();
     require(api.dts_frame_info(frame, &dts), "dts_frame_info");
     std::vector<Plane> planes;
@@ -210,6 +210,11 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
         if (dts.written_size >= offsetof(ooa_dts_info, hd_au_flags) + sizeof(dts.hd_au_flags)) {
             row["hd_static_fields"] = bool(dts.hd_au_flags & OOA_DTS_HD_STATIC_FIELDS);
             row["hd_core_residual"] = bool(dts.hd_au_flags & OOA_DTS_HD_CORE_RESIDUAL);
+            if (standalone_xll) {
+                row["base_decoded"] = bool(info.base_decoded);
+                row["xll_muted"] = bool(dts.hd_au_flags & OOA_DTS_HD_XLL_MUTED);
+                row["xll_fade_in"] = bool(dts.hd_au_flags & OOA_DTS_HD_XLL_FADE_IN);
+            }
         }
         if (dts.written_size >= offsetof(ooa_dts_info, hd_position_mask) + sizeof(dts.hd_position_mask)) {
             row["hd_declarations"] = dts.hd_declarations;
@@ -269,6 +274,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
     if (!hd) file.open(path, std::ios::binary);
     if (!hd && !file) throw std::runtime_error("cannot open DTS input: " + path.string());
     auto config = dts_reader_config(api, options);
+    const bool standalone_xll = config.presentation == OOA_DTS_NATIVE_XLL_V1;
     config.epoch = epoch;
     if (!track && !hd) config.input_mode = OOA_BYTE_STREAM;
     ooa_dts_reader *handle{};
@@ -298,7 +304,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
                                    : api.dts_push(handle, remaining.data(), static_cast<uint32_t>(remaining.size()),
                                                   &used, &raw);
         if (status == OOA_END) {
-            if (!consume && elementary) throw std::runtime_error("DTS track ended before the first XLL object frame");
+            if (!consume && elementary) throw std::runtime_error("DTS track ended before the first lossless XLL frame");
             if (!consume) throw std::runtime_error("DTS track has no audio frames");
             return {};
         }
@@ -346,10 +352,11 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
         elementary += used;
         if (sample || hd) source_end = info.source_byte_offset + used;
         if (!consume) {
-            if (config.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 && info.intent == OOA_BASE_AUDIO)
+            if ((config.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 && info.intent == OOA_BASE_AUDIO) ||
+                (standalone_xll && !info.base_decoded))
                 continue;
             if (!hd || options.hd->kind != DtsHdKind::objects)
-                return {info.sample_rate, info.signal_count, false};
+                return {info.sample_rate, info.signal_count, info.access_unit != 0};
             // A stream switch during warmup can replace the first ExSS layout.
             // HD object scenes bind the bed first, including four unfolded
             // heights when present. The catalogue counts the compatibility mix.
@@ -360,7 +367,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             const auto channels = bed.signal_count - (dts.standard_heights ? 4u : 0u);
             return {info.sample_rate, channels, info.access_unit != 0};
         }
-        auto row = scene_frame(api, frame.get(), info);
+        auto row = scene_frame(api, frame.get(), info, standalone_xll);
         if (hd) {
             const auto &media = hd->container();
             row["packet"] = hd->packet_count() - 1;

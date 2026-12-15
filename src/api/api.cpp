@@ -15,6 +15,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     const bool native_core = q.required_flags == OOA_DTS_NATIVE_CORE || q.required_flags == OOA_DTS_NATIVE_XCH ||
                              q.required_flags == (OOA_DTS_NATIVE_CORE | OOA_SCENE_CLONEABLE);
     const bool ace = (q.required_flags & ~OOA_SCENE_CLONEABLE) == OOA_DTS_NATIVE_ACE;
+    const bool xll = (q.required_flags & ~OOA_SCENE_CLONEABLE) == OOA_DTS_NATIVE_XLL;
     const bool express = q.required_flags == OOA_DTS_NATIVE_EXPRESS ||
                          q.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION;
     if (q.required_flags &&
@@ -24,7 +25,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
           (q.required_flags == OOA_DTS_MODE1_SCENE || q.required_flags == OOA_DTS_HD_OBJECT_SCENE ||
            q.required_flags == OOA_DTS_HD_EXPANDED_SOURCES || native_core || q.required_flags == OOA_DTS_NATIVE_VQ ||
            q.required_flags == OOA_DTS_NATIVE_X96 || q.required_flags == OOA_DTS_NATIVE_HRA ||
-           express || ace)) &&
+           express || ace || xll)) &&
         !(q.feature == OOA_CAP_DTS_UHD_OBJECTS &&
           (q.required_flags & ~(scene_flags | OOA_DTS_SELECT_OBJECTS)) == 0) &&
         !(q.feature == OOA_CAP_TRUEHD_DECODE && q.required_flags == OOA_TRUEHD_NATIVE_RATES) &&
@@ -37,7 +38,11 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     result.library_version = OOA_VERSION_STRING;
     switch (q.feature) {
     case OOA_CAP_DTS_DECODE:
-        if (ace) {
+        if (xll) {
+#ifdef OOA_HAVE_DTS_STREAMS
+            result.supported = 1;
+#endif
+        } else if (ace) {
 #ifdef OOA_HAVE_DTS_ACE
             result.supported = 1;
 #endif
@@ -67,7 +72,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         }
         break;
-#ifdef OOA_HAVE_DTS_UHD
+#ifdef OOA_HAVE_DTS_STREAMS
     case OOA_CAP_DTS_UHD_OBJECTS:
 #endif
 #ifdef OOA_HAVE_DTS

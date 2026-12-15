@@ -8,11 +8,11 @@
 
 namespace cli {
 
-enum class DtsHdKind { objects, hra, express };
+enum class DtsHdKind { objects, hra, express, xll };
 
 // Timing comes from the coded AU, independently of the requested reader.
 // A multi-asset directory uses ExSS ticks until a presentation is selected.
-// Zero Express rate and frames indicate inherited ExSS static fields.
+// Zero rate and frames indicate inherited ExSS static fields.
 struct DtsHdUnit {
     size_t bytes;
     unsigned rate, frames, channels;

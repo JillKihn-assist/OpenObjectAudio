@@ -11,6 +11,7 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
     uint8_t bytes[4096];
     uint32_t size = 0, pos = 0;
     uint64_t packets = 0, samples = 0, heights = 0, fallback = 0;
+    uint64_t muted = 0, faded = 0;
     uint64_t explicit_folds = 0, position_folds = 0, component_folds = 0, mixed_folds = 0;
     for (;;) {
         if (pos == size) {
@@ -64,6 +65,10 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
         samples += info.sample_count;
         heights += metadata.standard_heights;
         fallback += metadata.compatibility_fallback;
+        if (metadata.written_size >= offsetof(ooa_dts_info, hd_au_flags) + sizeof(metadata.hd_au_flags)) {
+            muted += (metadata.hd_au_flags & OOA_DTS_HD_XLL_MUTED) != 0;
+            faded += (metadata.hd_au_flags & OOA_DTS_HD_XLL_FADE_IN) != 0;
+        }
         if (metadata.written_size >= offsetof(ooa_dts_info, hd_fold) + sizeof(metadata.hd_fold)) {
             explicit_folds += metadata.hd_fold == OOA_DTS_FOLD_EXPLICIT;
             position_folds += metadata.hd_fold == OOA_DTS_FOLD_POSITION;
@@ -75,6 +80,8 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
     if (!packets) return 1;
     printf("%" PRIu64 " AUs, %" PRIu64 " samples, %" PRIu64 " overhead AUs, %" PRIu64 " fallback AUs\n",
            packets, samples, heights, fallback);
+    if (muted || faded)
+        printf("Standalone XLL: %" PRIu64 " muted AUs, %" PRIu64 " fade-in AUs\n", muted, faded);
     if (explicit_folds || position_folds || component_folds || mixed_folds)
         printf("HD object folds: %" PRIu64 " explicit AUs, %" PRIu64 " approximate position AUs, "
                "%" PRIu64 " component AUs, %" PRIu64 " mixed AUs\n",
@@ -87,6 +94,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && !strcmp(argv[2], "objects")) cfg.presentation = OOA_DTS_UHD_OBJECTS;
     else if (argc == 3 && !strcmp(argv[2], "ace")) cfg.presentation = OOA_DTS_NATIVE_ACE_V1;
     else if (argc == 3 && !strcmp(argv[2], "bed")) cfg.presentation = OOA_DTS_COMPATIBILITY_BED;
+    else if (argc == 3 && !strcmp(argv[2], "xll")) cfg.presentation = OOA_DTS_NATIVE_XLL_V1;
     else if (argc == 3 && !strcmp(argv[2], "mode1")) cfg.presentation = OOA_DTS_HD_MODE1_V1;
     else if (argc == 3 && !strcmp(argv[2], "hd-objects")) cfg.presentation = OOA_DTS_HD_OBJECTS_V1;
     else if ((argc == 3 || argc == 4) && !strcmp(argv[2], "express")) {
@@ -100,7 +108,7 @@ int main(int argc, char** argv) {
             cfg.express_presentation = (uint32_t)(argv[3][0] - '0');
         }
     } else if (argc != 2) {
-        fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|objects|ace|mode1|hd-objects|express [N]]\n");
+        fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|xll|objects|ace|mode1|hd-objects|express [N]]\n");
         return 2;
     }
     ooa_api_v1 api = {0};
@@ -109,13 +117,15 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Requires libooa ABI 1.8\n");
         return 1;
     }
-    if (cfg.presentation == OOA_DTS_NATIVE_EXPRESS_V1) {
-        const uint32_t minor = cfg.required_flags ? 24 : 21;
+    if (cfg.presentation == OOA_DTS_NATIVE_EXPRESS_V1 || cfg.presentation == OOA_DTS_NATIVE_XLL_V1) {
+        const int xll = cfg.presentation == OOA_DTS_NATIVE_XLL_V1;
+        const uint32_t minor = xll ? 25 : cfg.required_flags ? 24 : 21;
         ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE,
-                                  .required_flags = cfg.required_flags ? cfg.required_flags : OOA_DTS_NATIVE_EXPRESS};
+                                  .required_flags = xll ? OOA_DTS_NATIVE_XLL :
+                                      cfg.required_flags ? cfg.required_flags : OOA_DTS_NATIVE_EXPRESS};
         ooa_capability_info cap = {.struct_size = sizeof(cap)};
         if (api.abi_minor < minor || api.query_capability(&q, &cap) != OOA_OK || !cap.supported) {
-            fprintf(stderr, "Requires libooa ABI 1.%u with native DTS Express\n", minor);
+            fprintf(stderr, "Requires libooa ABI 1.%u with %s\n", minor, xll ? "standalone XLL" : "native DTS Express");
             return 1;
         }
     }

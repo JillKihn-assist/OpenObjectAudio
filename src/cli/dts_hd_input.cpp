@@ -19,6 +19,15 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
     using enum ooa::DtsHdComponentKind;
     const auto &asset = unit.hd.assets[0];
     const auto assets = std::span(unit.hd.assets).first(unit.hd.asset_count);
+    const auto frames = [&](unsigned rate) {
+        if (!unit.hd.static_fields) return 0u;
+        const auto count = ooa::dts::exss_samples(unit.hd.duration_samples, unit.hd.reference_clock, rate);
+        if (!count) throw std::runtime_error("DTS-HD duration is not an integral number of samples");
+        return *count;
+    };
+    if (!unit.has_core() && assets.size() == 1 && unit.hd.presentation_count == 1 &&
+        asset.component_mask == static_cast<unsigned>(xll))
+        return {unit.consumed_bytes, asset.sample_rate, frames(asset.sample_rate), asset.channels, DtsHdKind::xll};
     if (!unit.has_core() &&
         std::ranges::find(assets, static_cast<unsigned>(lbr), &ooa::DtsHdAsset::component_mask) != assets.end()) {
         // The transport spans the same time for all assets. Keep the ExSS
@@ -37,22 +46,13 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
             const auto error = ooa::dts::select_lbr_asset(unit.hd, presentation, selected);
             if (!error.empty()) throw std::runtime_error(std::string(error));
         }
-        // TS 102 114 F.4.2.3. The ExSS reference clock can differ from
-        // the decoded PCM rate, including for the 3/2-duration LBR modes.
-        unsigned frames{};
-        if (unit.hd.static_fields) {
-            const auto ticks = unit.hd.duration_samples * selected->sample_rate;
-            if (ticks % unit.hd.reference_clock)
-                throw std::runtime_error("DTS Express duration is not an integral number of samples");
-            frames = ticks / unit.hd.reference_clock;
-        }
-        return {unit.consumed_bytes, selected->sample_rate, frames, selected->channels, DtsHdKind::express,
+        return {unit.consumed_bytes, selected->sample_rate, frames(selected->sample_rate), selected->channels, DtsHdKind::express,
                 false, unit.hd.presentation_count, unit.hd.asset_count, asset.sample_rate};
     }
     const auto has = [&](auto component) { return asset.component_mask & static_cast<unsigned>(component); };
     const bool embedded = unit.core.extension_present && unit.core.extension_id == 6;
     const bool hra = unit.has_core() && !has(xll) && (embedded || has(xxch) || has(x96) || has(xbr));
-    // HD Objects v1 carries 512 samples at 48 kHz, including standalone XLL.
+    // HD Objects v1 carries 512 samples at 48 kHz.
     if (!hra) return {unit.consumed_bytes, 48000, 512, asset.channels, DtsHdKind::objects,
                       unit.has_core() && has(xll) && asset.xll_buffer_bytes != 0};
     const unsigned factor = has(x96) ? 2 : 1;
@@ -93,10 +93,11 @@ DtsHdInput::DtsHdInput(const std::filesystem::path &path, std::optional<unsigned
     : input_(path, stream, {"DTS-HD", dts, packet_samples, true},
              [presentation](std::span<const uint8_t> first, int rate) {
                  const auto unit = inspect(first, 0, 0, presentation, rate);
-                 if (!unit.rate) throw std::runtime_error("missing initial DTS Express static fields");
+                 if (!unit.rate) throw std::runtime_error("missing initial DTS-HD static fields");
                  if (unit.assets <= 1 && unit.rate != static_cast<unsigned>(rate))
                      throw std::runtime_error("DTS-HD access unit disagrees with the track sample rate");
-                 return TimedAudioInput::AuClock{unit.rate, unit.frames, unit.assets > 1 ? unit.first_asset_rate : 0};
+                 return TimedAudioInput::AuClock{unit.rate, unit.frames, unit.assets > 1 ? unit.first_asset_rate : 0,
+                                                unit.kind == DtsHdKind::xll};
              }) {}
 
 std::span<const uint8_t> DtsHdInput::next() {

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 24u
+#define OOA_ABI_MINOR 25u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -725,7 +725,10 @@ enum {
     /* ABI 1.24. Query OOA_CAP_DTS_DECODE with this flag alone.
        Set the same flag in ooa_dts_config to select an independent
        ExSS 0 programme in OOA_DTS_NATIVE_EXPRESS_V1. */
-    OOA_DTS_SELECT_EXPRESS_PRESENTATION = 16384u
+    OOA_DTS_SELECT_EXPRESS_PRESENTATION = 16384u,
+    /* ABI 1.25. Query OOA_CAP_DTS_DECODE for standalone XLL channel
+       decoding. Combine with OOA_SCENE_CLONEABLE for checkpoints. */
+    OOA_DTS_NATIVE_XLL = 32768u
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1320,7 +1323,11 @@ enum {
     OOA_DTS_NATIVE_EXPRESS_V1 = 12,
     /* ABI 1.23. Experimental native UHD ACE. One AU of lookahead.
        Channel PCM is available even with incomplete speaker binding. */
-    OOA_DTS_NATIVE_ACE_V1 = 13
+    OOA_DTS_NATIVE_ACE_V1 = 13,
+    /* ABI 1.25. Standalone ExSS 0 with an independent XLL bed, no Core.
+       Keep required_flags and object_count zero. Reports OOA_DTS_HD_MA.
+       See hd_au_flags for scheduled mute and stream-switch fade-in. */
+    OOA_DTS_NATIVE_XLL_V1 = 14
 };
 /* ABI 1.14. How HD point contributions were removed from the bed. */
 enum {
@@ -1338,7 +1345,12 @@ enum {
     OOA_DTS_HD_STATIC_FIELDS = 1u,
     /* At least one main XLL channel codes a difference from the Core.
        Reproducing continuous PCM may require all preceding AUs. */
-    OOA_DTS_HD_CORE_RESIDUAL = 2u
+    OOA_DTS_HD_CORE_RESIDUAL = 2u,
+    /* ABI 1.25. Standalone XLL only. Mutually exclusive. A scheduled
+       mute occupies the declared interval and has base_decoded=0.
+       The first playable AU after a stream ID change ramps to unity. */
+    OOA_DTS_HD_XLL_MUTED = 4u,
+    OOA_DTS_HD_XLL_FADE_IN = 8u
 };
 enum { OOA_DTS_MAX_OBJECT_IDS = 32 };
 enum {
@@ -1403,8 +1415,8 @@ typedef struct {
        delivered point index using position-derived inverse folding.
        Both fields are zero for channel and UHD presentations. */
     uint32_t hd_declarations, hd_position_mask;
-    /* ABI 1.16. Per-AU flags for HD objects. Zero for channel and UHD
-       presentations. Read only when written_size covers this field. */
+    /* ABI 1.16. Per-AU flags for HD objects and, from ABI 1.25,
+       standalone XLL. Read only when written_size covers this field. */
     uint32_t hd_au_flags;
 } ooa_dts_info;
 

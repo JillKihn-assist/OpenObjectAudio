@@ -50,6 +50,7 @@ struct TrackClock {
     // AU in a different integral number of media ticks.
     unsigned fragment_ticks{frames_per_au};
     unsigned first_asset_rate{};
+    bool standalone_xll{};
 };
 
 TrackClock packet_clock(const AVStream& stream, cli::TimedAudioInput::AuClock clock, const char* codec) {
@@ -58,7 +59,7 @@ TrackClock packet_clock(const AVStream& stream, cli::TimedAudioInput::AuClock cl
     // trun durations are uint32_t. fragment_index checks exact agreement
     // with the coded AU before using the duration for any fragment.
     const auto ticks = av_rescale_q(clock.frames, pcm, stream.time_base);
-    return {pcm, clock.frames, codec, static_cast<unsigned>(ticks), clock.first_asset_rate};
+    return {pcm, clock.frames, codec, static_cast<unsigned>(ticks), clock.first_asset_rate, clock.standalone_xll};
 }
 
 struct TruehdRate {
@@ -400,7 +401,7 @@ std::deque<FragmentRun> fragment_index(Box data, Box extensions, const AVStream&
 // TS 102 114 E.2.2.3. MOV exposes the nominal frame size but drops
 // LBRDurationMod. Multi-asset ddts describes the first asset. Its PCM
 // sample count and the selected presentation must span the same time.
-void check_express_clock(Box track, const TrackClock& clock) {
+void check_dts_clock(Box track, const TrackClock& clock) {
     const auto child = [](Box parent, const char (&name)[5]) {
         auto box = parent.next(name);
         if (!box) throw std::runtime_error(std::string("missing MP4 box ") + name);
@@ -409,15 +410,15 @@ void check_express_clock(Box track, const TrackClock& clock) {
     const auto media = child(track, "mdia");
     const auto info = child(media, "minf");
     auto table = child(child(info, "stbl"), "stsd");
-    if (table.field(4, 4) != 1) throw std::runtime_error("expected one DTS Express sample description");
+    if (table.field(4, 4) != 1) throw std::runtime_error("expected one DTS-HD sample description");
     table.begin += 8;
     const bool multiple = clock.first_asset_rate != 0;
-    auto entry = multiple ? child(table, "dtsh") : child(table, "dtse");
-    if (entry.end - entry.begin < 28) throw std::runtime_error("truncated DTS Express sample entry");
+    auto entry = clock.standalone_xll ? child(table, "dtsl") : multiple ? child(table, "dtsh") : child(table, "dtse");
+    if (entry.end - entry.begin < 28) throw std::runtime_error("truncated DTS-HD sample entry");
     entry.begin += 28; // AudioSampleEntry
     const auto ddts = entry.next("ddts");
-    if (!ddts && !multiple) return; // Older tracks rely on the coded AU.
-    if (!ddts) throw std::runtime_error("missing multi-asset DTS Express ddts");
+    if (!ddts && !multiple && !clock.standalone_xll) return; // Legacy single-asset Express.
+    if (!ddts) throw std::runtime_error("missing DTS-HD ddts");
     const auto rate = ddts->field(0, 4);
     if (multiple && rate != clock.first_asset_rate)
         throw std::runtime_error("DTS Express ddts rate disagrees with the first asset");
@@ -425,9 +426,11 @@ void check_express_clock(Box track, const TrackClock& clock) {
     const auto modifiers = ddts->field(19, 1);
     const auto nominal = 512u << (flags >> 6);
     const auto frames = modifiers & 0x40 ? nominal * 3 / 2 : nominal;
-    if (((flags >> 1) & 31) != 18 || bool(modifiers & 0x80) != multiple ||
+    const auto construction = clock.standalone_xll ? 17u : 18u;
+    if (((flags >> 1) & 31) != construction || bool(modifiers & 0x80) != multiple ||
+        (clock.standalone_xll && (modifiers & 0x40)) ||
         std::uint64_t{frames} * clock.pcm.den != rate * clock.frames_per_au)
-        throw std::runtime_error("DTS Express ddts description disagrees with the coded access unit");
+        throw std::runtime_error("DTS-HD ddts description disagrees with the coded access unit");
 }
 
 // media_time uses the track timescale, segment_duration the movie timescale.
@@ -454,8 +457,9 @@ Timeline movie_timeline(const std::filesystem::path& path, const AVStream& strea
         track.emplace(*candidate);
     }
     if (!track) throw std::runtime_error("missing MP4 track header");
-    if (audio_clock.first_asset_rate || stream.codecpar->codec_tag == MKTAG('d', 't', 's', 'e'))
-        check_express_clock(*track, audio_clock);
+    if (audio_clock.standalone_xll || audio_clock.first_asset_rate ||
+        stream.codecpar->codec_tag == MKTAG('d', 't', 's', 'e'))
+        check_dts_clock(*track, audio_clock);
     Timeline timeline;
     if (extensions) timeline.fragment_runs = fragment_index(data, *extensions, stream, track_ids, audio_clock);
     auto edits = track->next("edts");
