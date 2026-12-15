@@ -95,7 +95,7 @@ flowchart TD
 
 表中的目录是目标职责映射，迁移可随功能实现分批完成。启用 ADM 的 `libooa` 与实验性 C++ 套件的 `libooa_adm` 共享读取器实现，各自链接固定依赖并独立安装。C 接口借用宿主的同步 `read_at` 数据源，向宿主交付独立持有的帧和元数据。C++ 套件接收独占流或打开文件，公共头使用第一方和标准库类型。
 
-`OOA_FFMPEG_PREFIX` 选择唯一的产品 FFmpeg 版本和构建。E-AC-3、DTS、IAMF 的 AAC 以及文件解封装按需链接相同的归档。IAMF 的 Opus/AAC 对照测试使用单独的测试配置。OOA 负责固定高度与 [HD 对象](formats/dts.md#dts-hd-objects-v1)的原生扩展解码和逆折叠。声道解码器对照 XLL 显式位置与 ExSS 布局，按波形身份扣除折叠分量。读取器按波形索引管理目标增益历史。D0 一个声明可绑定多个前方分量，D4 可逐点混用显式系数和位置估算。宿主通过 `hd_declarations`、`hd_fold` 和 `hd_position_mask` 读取对应关系。原始 DTS 帧和 XLL 声道组可独立验证。DTS-UHD 点对象分支由 OOA 读取目录、解码 XLL 和匹配逻辑信号，独立于 FFmpeg。两个分支在 `SceneFrame` 层汇合，宿主沿用原有帧引用和渲染接口。
+`OOA_FFMPEG_PREFIX` 选择唯一的产品 FFmpeg 版本和构建。E-AC-3、DTS、IAMF 的 AAC 以及文件解封装按需链接相同的归档。完整 CLI 通过动态加载的 `libooa` 调用 C ABI，文件适配器单独链接静态 `libavformat` 及其依赖。因此两个二进制可以各自包含同版的部分 `libavcodec` 和 `libavutil` 代码。FFmpeg 对象的分配和释放都由创建它的模块负责。原生 DTS 的 `core` 配置可独立于 FFmpeg 构建。IAMF 的 Opus/AAC 对照测试使用单独的测试配置。OOA 负责固定高度与 [HD 对象](formats/dts.md#dts-hd-objects-v1)的原生扩展解码和逆折叠。声道解码器对照 XLL 显式位置与 ExSS 布局，按波形身份扣除折叠分量。读取器按波形索引管理目标增益历史。D0 一个声明可绑定多个前方分量，D4 可逐点混用显式系数和位置估算。宿主通过 `hd_declarations`、`hd_fold` 和 `hd_position_mask` 读取对应关系。原始 DTS 帧和 XLL 声道组可独立验证。DTS-UHD 点对象分支由 OOA 读取目录、解码 XLL 和匹配逻辑信号，独立于 FFmpeg。两个分支在 `SceneFrame` 层汇合，宿主沿用原有帧引用和渲染接口。
 
 [原生 Express](../src/dts/lbr.cpp) 与 Core 各自维护一个节目的解码状态。Express 复用 ExSS 的资产导航、静态字段继承和时长检查。LBR 组件内按块长与校验和分出音调、残差与独立低频。音调和残差使用编码带宽，合成滤波器及低频插值使用输出时钟。内嵌立体声的两个辅助声道提供反量化残差片段，原始声道各自应用增益网格和预测后合成 PCM。工作线程快照复制滤波历史、待合成频谱、预测延迟与噪声生成器状态。宿主通过原有的具名声道场景接口取样。
 

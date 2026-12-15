@@ -248,6 +248,17 @@ int main(int argc, char** argv) {
     }
     write("hra.dts", hra, 1);
     write("44100-hra.dts", hra_44100, 1);
+    // Only the Rsr high band changes. Compare JOINX96=1 with two
+    // independently coded controls through the same external decoder.
+    const auto high_band = [&](const char* name, X96Band right) {
+        auto packet = core(192, true, 2);
+        mode1::append(packet, xxch_components(false, xxch({.embedded = false}), {},
+                                               xxch_x96(false, {5}, {1}, right), true));
+        write(name, packet, 3);
+    };
+    high_band("xxch-join.dts", {.join = 1});
+    high_band("xxch-lsr.dts", {1});
+    high_band("xxch-rss.dts", {5});
     // Table E-2. Send the same rear pair inside Core or in ExSS.
     for (auto [layer, inside, outside] : {
              std::tuple{XxchLayer::none, "xxch-3.dts", "xxch-5.dts"},

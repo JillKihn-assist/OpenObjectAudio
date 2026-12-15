@@ -161,11 +161,38 @@ X = R + clip24(floor(C′ / 2^(24 − P + L) + 0.5)) × 2^L
 | 内嵌于 Core | 3 | 8，修正七路全频 | 12 |
 | 外置于 ExSS | 5 | 9，修正主组五路全频 | 13 |
 
-- [XXCH](../../src/dts/core_xxch.cpp) 支持 7.0 和 7.1。Core 掩码分别为 `0x607` 和 `0x627`。后环绕可合成一组 `0x180`，也可分为 `0x080` 和 `0x100` 两组。输出固定为 FL、FR、FC、可选 LFE、Lss、Rss、Lsr、Rsr。预测与滤波历史跟随扬声器身份。合组时已验证 Rsr 用 `JOINX=2` 引用 Lsr，`JOINX=1` 的源身份和跨组引用待验证。
+- [XXCH](../../src/dts/core_xxch.cpp) 支持 7.0 和 7.1。Core 掩码分别为 `0x607` 和 `0x627`。后环绕可合成一组 `0x180`，也可分为 `0x080` 和 `0x100` 两组。输出固定为 FL、FR、FC、可选 LFE、Lss、Rss、Lsr、Rsr。预测与滤波历史跟随扬声器身份。联合编码的编号约定见[后环绕联合编码](#后环绕联合编码)。
 - [XBR](../../src/dts/core_xbr.cpp) 沿用主层的尺度表和瞬态位置，按 D.2.2 量化步长解出残差。保存预测历史后，按编码顺序叠加修正。内嵌 XCh 的后中置可另带一组修正。
-- [X96](../../src/dts/core_x96.cpp) 支持 XCh 6.1，以及内嵌或外置 XXCH 的 5+2、5+1+1 分组。高带分组与后环绕组顺序一致。合组时已验证 Rsr 用 `JOINX96=2` 引用 Lsr。X96 与 XBR 同时使用待验证。
+- [X96](../../src/dts/core_x96.cpp) 支持 XCh 6.1，以及内嵌或外置 XXCH 的 5+2、5+1+1 分组。低带合组时，高带可按同一顺序分为两个单声道组。低带拆分时，高带保留分组边界及传输顺序。X96 与 XBR 同时使用待验证。
 
 启用 XXCH 下混时，先还原第一组折入 Core 的信号，再还原第二组折入 Core 和第一组的信号。每一级用 Q16 逆增益缩放此前各组，含已声明的 LFE，再扣除后环绕贡献并限制到 Q23。每项带符号的 Q15 系数先乘 Q16 逆增益再舍入。
+
+#### 后环绕联合编码
+
+[ETSI TS 102 114 表 6-24](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=87) 和[表 6-9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=59) 在当前组内按索引减一选择源。联合编码从目标已编码频带的上界开始，读到源的直接编码上界。上带的增益、预测历史和联合信号都在合入低带前处理。
+
+后环绕成对时，Rsr 的源有两种编号惯例。下表同时适用于低带 `JOINX` 和上带 `JOINX96`。编号零表示独立编码。
+
+| 模式 | 编号 1 | 编号 2 |
+|---|---|---|
+| 默认，含宿主 API | 仅 Lsr 能提供新增频带时取 Lsr。Rss 也能供给时返回 unsupported | 沿用成对声道的 Lsr 绑定 |
+| `--joint-coding local` | 按组内顺序取 Lsr | 拒绝自引用 |
+| `--joint-coding dca` | 取此前一组的末路全频声道 Rss | 取 Lsr |
+
+两个显式选项仅用于 `ooa_streams decode dts-hra`，摘要中的 `joint_coding` 记录所选约定。两种模式均由 OOA 解码。DCA 约定来自 FFmpeg 9.1 的输出对照。在该约定下，首个后环绕声道也可用编号 1 引用 Rss。上带拆组时，第二个单声道组的编号 1 引用前一个单声道组，按传输顺序确定实际扬声器。低带拆组时，第二组跨组引用仍待验证。
+
+**外部解码器核对。** [测试生成器](../../tests/dts_host_fixture.cpp)生成三条 96 kHz、7.1、各 3 AU 的码流。`xxch-join.dts` 的 Rsr 使用 `JOINX96=1`，`xxch-lsr.dts` 与 `xxch-rss.dts` 分别直接编码两条候选脉冲。用同一版本的解码器和相同设置分别导出同名 WAVE，保持原采样率和 7.1 声道顺序，关闭重映射、响度处理、重采样和抖动。
+
+```sh
+cmake --build build --target ooa_dts_host_fixture
+build/ooa_dts_host_fixture /tmp/xxch-check
+# 将三个 WAVE 输出放在对应码流旁边
+python3 -B tests/dts_xxch_reference.py /tmp/xxch-check --decoder "解码器名称与版本"
+```
+
+[核对程序](../../tests/dts_xxch_reference.py)校验输入摘要、3,072 帧及 WAVE 掩码 `0x63f`，要求两条对照只在右后环绕有区别。按归一化 float32 全声道样本精确匹配，结果为 `lsr`、`rss` 或 `null`。解码器标识由调用者提供。该项只判定当前工具对这条 5+2 高带码流的处理。FFmpeg 9.1 的定点输出匹配 `rss`，两路对照的右后环绕相差 3,068 个样本。
+
+[DTS:X MediaPlayer](https://dts.com/insights/dts-announces-new-dtsx-tools-for-content-professionals/) 是 DTS 发布的专业内容质检工具。公开资料尚未确认逐声道 PCM 导出能力。当前证据包括 ETSI 语法、合成信号和第三方解码器对照，DTS 授权工具的同输入结果仍待补充。
 
 HRA 与 96/24 的 LFE 先恢复到 Core 采样率。带 X96 时再执行二倍插值，保留前一帧末样本。`LFF=2` 沿用 64 倍定点参考。`LFF=1` 用 D.8 的 128 倍 FIR。[第 6.2.4.7 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=63) 描述了 64 倍后的插值，128 倍路径的后级使用浮点脉冲对照得到的 1/4 和 3/4 两个相位。XLL 的低频差值仍限 64 倍定点参考。
 

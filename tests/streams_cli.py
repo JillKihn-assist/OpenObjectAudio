@@ -85,6 +85,44 @@ class NativeCore(DtsFiles):
         self.decode(codec='dts-fixed-heights', code=1)
 
 
+class RearJoint(DtsFiles):
+    def test_numbering_controls(self):
+        from dts_xxch_reference import compare, WaveError
+
+        def render(case, *args, code=0):
+            self.src = self.work / f'xxch-{case}.dts'
+            return self.decode(*args, codec='dts-hra', code=code)
+
+        def export(case, pcm):
+            # Write in WAVE mask order (rears before sides).
+            samples = b''.join(struct.pack('<8f', *v[:4], *v[6:], *v[4:6])
+                               for v in struct.iter_unpack('<8f', pcm))
+            fmt = struct.pack('<HHIIHHHHI', 0xfffe, 8, 96000, 96000 * 32, 32, 32, 22, 32, 0x63f)
+            fmt += bytes.fromhex('0300000000001000800000aa00389b71')
+            path = self.work / f'xxch-{case}.wav'
+            path.write_bytes(b'RIFF' + struct.pack('<I', 60 + len(samples)) + b'WAVEfmt ' +
+                             struct.pack('<I', 40) + fmt + b'data' + struct.pack('<I', len(samples)) + samples)
+
+        render('join', code=1)
+        render('join', '--joint-coding', 'invalid', code=2)
+        render('join', '--joint-coding', 'local', '--joint-coding', 'dca', code=2)
+        self.decode('--joint-coding', 'dca', codec='dts-core', code=2)
+        controls = {case: render(case)[1] for case in ('lsr', 'rss')}
+        for case, pcm in controls.items():
+            export(case, pcm)
+        for coding, role in [('local', 'lsr'), ('dca', 'rss')]:
+            report, pcm = render('join', '--joint-coding', coding)
+            self.assertEqual(report['joint_coding'], coding)
+            self.assertEqual(pcm, controls[role])
+            export('join', pcm)
+            self.assertEqual(compare(self.work)['joinx96_1_matches'], role)
+        export('join', bytes(len(pcm)))
+        self.assertIsNone(compare(self.work)['joinx96_1_matches'])
+        export('rss', controls['lsr'])
+        with self.assertRaises(WaveError):
+            compare(self.work)
+
+
 class DtsPreroll(DtsFiles):
     def test_core_history_and_output_range(self):
         self.src.write_bytes((self.work / 'core-varying.dts').read_bytes())

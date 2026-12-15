@@ -759,7 +759,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
 
 template<class Decoder>
 void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std::uint64_t> preroll,
-            std::ostream& summary, const char* native = nullptr) {
+            std::ostream& summary, const char* native = nullptr, std::string_view joint = {}) {
     DtsPcmProfile profile{};
     std::vector<SpeakerRole> roles;
     unsigned rate{};
@@ -807,6 +807,7 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     const char* backend = native ? native : names[static_cast<unsigned>(profile)];
     summary << R"({"format":"f32le","backend_profile":")" << backend
               << R"(","access_units":)" << units;
+    if (!joint.empty()) summary << R"(,"joint_coding":")" << joint << '"';
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
     if constexpr (std::is_same_v<Decoder, dts::XllBedDecoder>)
         summary << R"(,"xll_muted_units":)" << xll_muted << R"(,"xll_fade_in_units":)" << xll_faded;
@@ -857,6 +858,9 @@ constexpr const char* usage =
 #endif
     "dts-xll INPUT NEW.f32le [--preroll N]\n"
     "Preroll decodes the first N complete access units without writing their PCM.\n"
+#ifdef OOA_HAVE_DTS_HRA
+    "For dts-hra, --joint-coding local|dca selects set-local or DCA rear channel numbering.\n"
+#endif
 #ifdef OOA_HAVE_DTS_LBR
     "For dts-express, --presentation N selects a zero-based ExSS 0 presentation with one active LBR asset.\n"
 #endif
@@ -903,6 +907,8 @@ int main(int argc, char** argv) {
     };
     const auto native = std::ranges::find(native_modes, format, &NativeMode::name);
     const bool native_core = native != std::end(native_modes);
+    auto coding = dts::core::JointCoding::automatic;
+    std::string_view joint;
 #else
     constexpr bool native_core = false;
 #endif
@@ -923,7 +929,7 @@ int main(int argc, char** argv) {
     std::optional<unsigned> presentation;
     const int first_option = inspecting ? 4 : 5;
     const auto is_option = [](std::string_view arg) {
-        return arg == "--preroll" || arg == "--coded-stream" || arg == "--presentation" ||
+        return arg == "--preroll" || arg == "--coded-stream" || arg == "--presentation" || arg == "--joint-coding" ||
                arg == "--ace-prediction" || arg == "--ace-source-order";
     };
     if (!(inspecting || packing || decoding) || argc < first_option || (argc - first_option) % 2 ||
@@ -938,6 +944,18 @@ int main(int argc, char** argv) {
     const bool coded_track = ace && !packing;
 #endif
     for (int i = first_option; i < argc; i += 2) {
+#ifdef OOA_HAVE_DTS_HRA
+        if (decoding && format == "dts-hra" && joint.empty() && std::string_view(argv[i]) == "--joint-coding") {
+            joint = argv[i + 1];
+            if (joint == "local") coding = dts::core::JointCoding::local;
+            else if (joint == "dca") coding = dts::core::JointCoding::dca;
+            else {
+                std::cerr << "expected local or dca for XXCH joint coding\n";
+                return 2;
+            }
+            continue;
+        }
+#endif
         if (decoding && express && !presentation && std::string_view(argv[i]) == "--presentation") {
             if (parse_count(argv[i + 1], presentation)) continue;
             std::cerr << "expected a zero-based DTS Express presentation index\n";
@@ -999,7 +1017,7 @@ int main(int argc, char** argv) {
 #endif
 #ifdef OOA_HAVE_DTS_CORE
             else if (native_core)
-                decode(input, output, dts::CoreDecoder{native->mode}, preroll, summary, native->profile);
+                decode(input, output, dts::CoreDecoder{native->mode, coding}, preroll, summary, native->profile, joint);
 #endif
 #ifdef OOA_HAVE_DTS_LBR
             else if (express) decode(input, output, dts::LbrDecoder{presentation}, preroll, summary, "native_express");
