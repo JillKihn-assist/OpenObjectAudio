@@ -16,12 +16,14 @@ PROFILES = ("unknown", "core", "es", "core_96_24", "hd_hra", "hd_ma", "hd_ma_x",
             "uhd_xll", "uhd_ace")
 NATIVE_PRESENTATIONS = {"native_core_v1": 5, "native_xll_core_v1": 6, "native_hd_objects_v1": 7,
                         "native_fixed_heights_v1": 8, "native_96_24_v1": 9, "native_es_v1": 10,
-                        "native_hra_v1": 11, "native_express_v1": 12, "native_ace_v1": 13}
+                        "native_hra_v1": 11, "native_express_v1": 12, "native_ace_v1": 13, "native_xll_v1": 14}
 PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2, "hd_mode1_v1": 3, "hd_objects_v1": 4,
                  **NATIVE_PRESENTATIONS}
 HD_FOLDS = {1: "explicit", 2: "position", 3: "components", 4: "mixed"}
 HD_STATIC_FIELDS = 1
 HD_CORE_RESIDUAL = 2
+HD_XLL_MUTED = 4
+HD_XLL_FADE_IN = 8
 SELECT_OBJECTS = 4
 MAX_OBJECT_IDS = 32
 ACE_MAX_CHANNELS = 10
@@ -95,6 +97,8 @@ class DtsInfo:
     hd_position_ids: tuple[int, ...] | None = None
     hd_static_fields: bool | None = None
     hd_core_residual: bool | None = None
+    xll_muted: bool = False
+    xll_fade_in: bool = False
 
 
 def _ids(words) -> tuple[int, ...]:
@@ -133,11 +137,15 @@ class DtsFrame(NativeFrame):
             declarations = info.hd_declarations
             if _has_field(info, "hd_position_mask"):
                 position_ids = _ids((info.hd_position_mask,))
-            if _has_field(info, "hd_au_flags"):
-                static_fields = bool(info.hd_au_flags & HD_STATIC_FIELDS)
-                core_residual = bool(info.hd_au_flags & HD_CORE_RESIDUAL)
+        flags = 0
+        if _has_field(info, "hd_au_flags"):
+            flags = info.hd_au_flags
+            if declarations:
+                static_fields = bool(flags & HD_STATIC_FIELDS)
+                core_residual = bool(flags & HD_CORE_RESIDUAL)
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
-                       available, active, fold, declarations, position_ids, static_fields, core_residual)
+                       available, active, fold, declarations, position_ids, static_fields, core_residual,
+                       bool(flags & HD_XLL_MUTED), bool(flags & HD_XLL_FADE_IN))
 
     def ace_info(self) -> DtsAceInfo:
         """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
@@ -194,6 +202,9 @@ class DtsReader:
     of lookahead. ace_prediction selects uniform11 (default) or unary21.
     ace_source_order supplies verified speaker role codes in coded order.
     Without it, partial bindings deliver PCM without scene elements.
+    native_xll_v1 (ABI 1.25) decodes a single independent XLL asset without
+    Core, up to eight channels. Check dts_info().xll_muted during startup
+    or a stream change and xll_fade_in when the new stream becomes audible.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
@@ -238,6 +249,9 @@ class DtsReader:
                 raise CapabilityError(presentation)
         elif presentation == "native_hra_v1":
             if not library.can_decode_dts_native_hra():
+                raise CapabilityError(presentation)
+        elif presentation == "native_xll_v1":
+            if not library.can_decode_dts_native_xll():
                 raise CapabilityError(presentation)
         elif presentation == "native_express_v1":
             if not library.can_decode_dts_native_express():

@@ -83,7 +83,8 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | `"hd_mode1_v1"` | `library.can_decode_dts_mode1()` | ABI 1.13。仅接收 7.1.4 床与 1、2 或 4 个带显式折叠系数的 Mode 1 点对象 |
 | `"hd_objects_v1"` | `library.can_decode_dts_hd_objects()` | ABI 1.14。覆盖上一行，另支持 5.1 床与 1 个显式折叠的 D0 点，或 7.1.4 床与 2 个按位置估算折叠系数的 Mode 0 D1 点。ABI 1.15 可增加 [D0 前方三分量和 D4 混合折叠](#dts-hd-实验性对象场景) |
 | `"native_core_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。原生解码 Core 声道。带 ExSS 的 AU 也只交付 Core 声道 |
-| `"native_xll_core_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。原生解码主 XLL 声道床，按需将 Core 信号与 XLL 残差相加。保留对象折叠。ABI 1.19 支持高采样率 XLL |
+| `"native_xll_core_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。解码携带 Core 的主 XLL 声道床，按需将 Core 信号与 XLL 残差相加。保留对象折叠。ABI 1.19 支持高采样率 XLL |
+| `"native_xll_v1"` | `library.can_decode_dts_native_xll()` | ABI 1.25。[独立 XLL 声道床](#独立-xll-声道床)，最多 8 声道，`profile` 为 `"hd_ma"` |
 | `"native_96_24_v1"` | `library.can_decode_dts_native_x96()` | ABI 1.19。解码带 X96 扩展的 Core，按 88.2 或 96 kHz 交付从有符号 Q23 归一化的声道 PCM，`profile` 为 `"core_96_24"` |
 | `"native_es_v1"` | `library.can_decode_dts_native_xch()` | ABI 1.19。解码带 XCh 扩展的 Core，交付独立后中置声道 `back_centre`，`profile` 为 `"es"` |
 | `"native_hra_v1"` | `library.can_decode_dts_native_hra()` | ABI 1.20。原生解码 DTS-HD High Resolution Audio 的具名声道床，`profile` 为 `"hd_hra"` |
@@ -120,10 +121,14 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `hd_position_ids` | 按位置估算折叠系数的点索引，按升序排列。空元组 `()` 表示本帧所有点均使用其他折叠方式 |
 | `hd_static_fields` | `True` 表示本 AU 携带 ExSS 静态映射，`False` 表示沿用此前的映射 |
 | `hd_core_residual` | `True` 表示主 XLL 至少一个声道编码了相对于 Core 的残差，`False` 表示所有主 XLL 声道均独立于 Core 编码 |
+| `xll_muted` | 独立 XLL 正在等待数据或切换流。该 AU 按声明的时长输出静音，`frame.info().base_decoded` 为 0 |
+| `xll_fade_in` | 独立 XLL 换流后首个可播放 AU 已应用线性淡入 |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。纯声道床和 ABI 1.11 之前的库在这两个字段上均给出 `None`。
 
 DTS-HD 对象呈现从 ABI 1.15 起提供 `hd_declarations` 与 `hd_position_ids`，从 ABI 1.16 起提供 `hd_static_fields` 与 `hd_core_residual`。纯声道床、UHD 或旧版结构中缺失的字段返回 `None`。
+
+`xll_muted` 与 `xll_fade_in` 为互斥的布尔标志。其他呈现及 ABI 1.25 之前的库在这两项上均返回 `False`。
 
 ### 原生 Core、XLL、HRA 与 Express
 
@@ -131,11 +136,11 @@ DTS-HD 对象呈现从 ABI 1.15 起提供 `hd_declarations` 与 `hd_position_ids
 
 `library.can_decode_dts_native_core()` 单独查询 `OOA_CAP_DTS_DECODE` 的 `OOA_DTS_NATIVE_CORE` 标志。结果对应 `library.capability_report()["dts_native_core"]`，ABI 1.17 之前的库返回 `False`。原生后端与 FFmpeg DCA 可独立构建。`library.capabilities()["dts_decode"]` 仍表示 DCA 能力。仅含原生后端时请显式选择上表中的原生呈现，默认的 `"auto"` 需要 DCA。
 
-Core、XLL 与 HRA 呈现要求每个 AU 带有受支持的 Core。当前接受 AMODE 0、2 至 9 的完整 Core 帧。`"native_core_v1"` 可提取带内嵌扩展的兼容 Core。选择 `"native_hra_v1"` 可解出内嵌或外置 XXCH 的后环绕，输出顺序按扬声器身份固定。`"native_96_24_v1"` 和 `"native_es_v1"` 分别要求 X96 和 XCh 扩展，输入普通 Core 时返回 `unsupported`。原生 XLL 主床支持同精度分层逆下混，64 倍 LFE 残差另需 VQ 构建。详细格式边界见 [DTS](formats/dts.md)。
+Core、`"native_xll_core_v1"` 与 HRA 呈现要求每个 AU 带有受支持的 Core。当前接受 AMODE 0、2 至 9 的完整 Core 帧。`"native_core_v1"` 可提取带内嵌扩展的兼容 Core。选择 `"native_hra_v1"` 可解出内嵌或外置 XXCH 的后环绕，输出顺序按扬声器身份固定。`"native_96_24_v1"` 和 `"native_es_v1"` 分别要求 X96 和 XCh 扩展，输入普通 Core 时返回 `unsupported`。原生 XLL 主床支持同精度分层逆下混，64 倍 LFE 残差另需 VQ 构建。详细格式边界见 [DTS](formats/dts.md)。
 
 `"native_hra_v1"` 要求 44.1 或 48 kHz Core 和内嵌 XXCH 或匹配的 ExSS 扩展。XBR 修正子带信号，XXCH 扩展声道，X96 将输出采样率加倍到 88.2 或 96 kHz。以 `frame.info().sample_rate` 和 `frame.copy().elements[0].speakers` 读取实际时钟和声道顺序。缺少构建能力时，创建读取器抛出 `ooa.CapabilityError`，其 `feature` 为 `"native_hra_v1"`。具备该能力的读取器收到仅含 Core 的 AU 时，解码返回 `unsupported`。
 
-请按解码后的采样率解释 `start_sample` 和 `sample_count`。对应 512 个 48 kHz Core 样本的 AU，96 kHz 输出为 1,024 个样本，192 kHz 输出为 2,048 个样本。高采样率 XLL 仍使用 `"native_xll_core_v1"`。合成倍频 Core 参考信号需要 D.9 合成表，解码 X96 扩展还需要 VQ 表。`frame.info().sample_rate` 给出实际输出采样率。
+请按解码后的采样率解释 `start_sample` 和 `sample_count`。对应 512 个 48 kHz Core 样本的 AU，96 kHz 输出为 1,024 个样本，192 kHz 输出为 2,048 个样本。带 Core 的高采样率 XLL 仍使用 `"native_xll_core_v1"`。合成倍频 Core 参考信号需要 D.9 合成表，解码 X96 扩展还需要 VQ 表。`frame.info().sample_rate` 给出实际输出采样率。
 
 `"native_express_v1"` 接收独立的 ExSS 0 访问单元，无需 Core 码流、FFmpeg DCA 或 VQ 表。创建或重置读取器后，从含解码器初始化信息的 AU 开始读取。跳转时可从该 AU 开始[预卷](#dts-声道预卷)。场景交付原始声道床。每帧使用 `scene.sample_count` 推进时钟，2/3 和 1/3 带宽在 48 kHz 下每声道为 6,144 个样本。详见[时钟与嵌入立体声](formats/dts.md#原生-dts-express)。
 
@@ -146,7 +151,7 @@ Core、XLL 与 HRA 呈现要求每个 AU 带有受支持的 Core。当前接受 
 | Python 查询 | `capability_report()` 顶层字段 | `OOA_CAP_DTS_DECODE` 查询标志 |
 | --- | --- | --- |
 | `library.can_decode_dts_native_vq()` | `dts_native_vq` | ABI 1.18。`OOA_DTS_NATIVE_VQ`。支持 ADPCM 预测、高频矢量量化（VQ）和 XLL 低频定点参考 |
-| `library.can_clone_dts_native_core()` | `dts_native_clone` | ABI 1.18。`OOA_DTS_NATIVE_CORE` 与 `OOA_SCENE_CLONEABLE` 按位或。适用于原生 Core、XLL、HRA 与 Express 呈现，封装同时检查 `dts_clone` 入口 |
+| `library.can_clone_dts_native_core()` | `dts_native_clone` | ABI 1.18。`OOA_DTS_NATIVE_CORE` 与 `OOA_SCENE_CLONEABLE` 按位或。适用于原生 Core、带 Core 的 XLL、HRA 与 Express 呈现，封装同时检查 `dts_clone` 入口 |
 | `library.can_decode_dts_native_x96()` | `dts_native_x96` | ABI 1.19。单独查询 `OOA_DTS_NATIVE_X96`。需要 D.9 合成表与 VQ 表 |
 | `library.can_decode_dts_native_xch()` | `dts_native_xch` | ABI 1.19。单独查询 `OOA_DTS_NATIVE_XCH`。基础原生 Core 构建即可解码 XCh，流中使用 ADPCM 或高频 VQ 时另需 VQ 表 |
 | `library.can_decode_dts_native_hra()` | `dts_native_hra` | ABI 1.20。单独查询 `OOA_DTS_NATIVE_HRA`。与 DCA 的 `dts_decode` 分别报告 |
@@ -154,6 +159,8 @@ Core、XLL 与 HRA 呈现要求每个 AU 带有受支持的 Core。当前接受 
 | `library.can_decode_dts_native_ace()` | `dts_native_ace` | ABI 1.23。`OOA_DTS_NATIVE_ACE`，同时核对 `dts_ace_frame_info` 入口 |
 | `library.can_clone_dts_native_ace()` | `dts_native_ace_clone` | ABI 1.23。`OOA_DTS_NATIVE_ACE` 与 `OOA_SCENE_CLONEABLE` 按位或 |
 | `library.can_select_dts_express_presentation()` | `dts_express_presentation_selection` | ABI 1.24。单独查询 `OOA_DTS_SELECT_EXPRESS_PRESENTATION`，用于选择 ExSS 0 中的独立节目 |
+| `library.can_decode_dts_native_xll()` | `dts_native_xll` | ABI 1.25。单独查询 `OOA_DTS_NATIVE_XLL`，对应独立 XLL 声道解码 |
+| `library.can_clone_dts_native_xll()` | `dts_native_xll_clone` | ABI 1.25。`OOA_DTS_NATIVE_XLL` 与 `OOA_SCENE_CLONEABLE` 按位或，同时检查 `dts_clone` 入口 |
 
 使用 ADPCM 时，`HFLAG` 为 1 的帧沿用前一帧的子带预测历史。要从这类帧继续解码，可按顺序[预卷](#dts-声道预卷)先前的 AU，或从保存了相应历史的读取器[克隆](#从同一帧继续解码与渲染)。
 
@@ -165,6 +172,23 @@ if library.can_decode_dts_native_core():
                 scene = frame.copy()
             print(scene.start_sample, [s.name for s in scene.elements[0].speakers])
 ```
+
+### 独立 XLL 声道床
+
+`presentation="native_xll_v1"` 接收无 Core 的独立 ExSS 0，每个 AU 只有一个节目和一个 XLL 资产。所有声道须独立于 Core 编码，并直接映射到扬声器。启用 `OOA_BUILD_STREAMS` 即可使用，无需 FFmpeg DCA 或 Core 解码表。输入含 Core 的 AU 或依赖 Core 残差的资产时，读取会抛出 `ooa.Error`（`unsupported`）。
+
+```python
+if library.can_decode_dts_native_xll():
+    with library.dts_reader(presentation="native_xll_v1") as reader:
+        for frame in reader.decode(ooa.read_chunks("standalone.dts")):
+            with frame:
+                meta, scene = frame.dts_info(), frame.copy()
+            print(scene.start_sample, scene.sample_count, meta.xll_muted, meta.xll_fade_in)
+```
+
+按每帧的 `scene.sample_count` 推进时间线，包括等待和切换期间的静音。初始延迟结束后，首个完整帧按原增益交付。流 ID 改变时，切换当帧和后续等待帧静音。新流首个到期的可播放帧按 `i / (N - 1)` 淡入，`i` 从 0 到每声道样本数 `N` 减 1。交付的 PCM 已包含这个增益。
+
+`preroll()` 推进缓冲和换流状态。`clone(epoch)` 保留已接收的片段和待执行的淡入。`reset()` 清空历史。若正式交付的帧全部为等待或切换产生的静音，`finish()` 或 `decode()` 排空时会抛出 `ooa.Error`（`truncated`）。预卷期间解出的音频只用于建立历史。
 
 ### DTS Express 节目选择
 
@@ -458,5 +482,7 @@ ABI 1.22 测试用独立脉冲核对中置、LFE 和左前声道到立体声的�
 ACE 测试使用[自写码流和独立余弦求和参考](../tests/dts_ace.py)核对双声道 PCM、前瞻与排空时钟，比较 10 路编码顺序和外部绑定后的逐声道 PCM，覆盖克隆、重置与预卷。
 
 ABI 1.24 测试在八节目 ExSS 中分别选择节目 0 和 7，连续两个 AU 的资产存放顺序相反。以单独解码的 48 kHz 5.1 和 24 kHz 立体声为参考，逐样本核对连续解码和重置、预卷、半包克隆后的输出。
+
+ABI 1.25 测试使用 48 kHz 立体声、5.1、7.1 和 96 kHz 立体声独立 XLL。测试核对各声道的有符号斜坡、等待静音和两次换流的淡入，并在预卷和接收半个 AU 后克隆，比较续读与连续解码的元数据和 PCM。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

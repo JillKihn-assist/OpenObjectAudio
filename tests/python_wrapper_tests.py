@@ -291,6 +291,26 @@ class WrapperTests(unittest.TestCase):
             with self.assertRaises(ooa.CapabilityError):
                 self.library.dts_reader(presentation="native_core_v1")
 
+    def test_dts_native_xll_capability(self):
+        if self.library.abi < (1, 25) and not hasattr(self.library, "can_decode_dts_native_xll"):
+            self.skipTest("installed Python package predates standalone XLL")
+        report = self.library.capability_report()
+        self.assertEqual(report["dts_native_xll"], self.library.can_decode_dts_native_xll())
+        self.assertEqual(report["dts_native_xll_clone"], self.library.can_clone_dts_native_xll())
+        if not report["dts_native_xll"]:
+            self.assertFalse(report["dts_native_xll_clone"])
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.dts_reader(presentation="native_xll_v1")
+            self.assertEqual(missing.exception.feature, "native_xll_v1")
+        with patch.object(self.library, "abi", (1, 24)):
+            self.assertFalse(self.library.can_decode_dts_native_xll())
+            self.assertFalse(self.library.can_clone_dts_native_xll())
+            with self.assertRaises(ooa.CapabilityError):
+                self.library.dts_reader(presentation="native_xll_v1")
+        for options in ({"object_ids": [7]}, {"express_presentation": 0}, {"ace_prediction": "uniform11"}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.library.dts_reader(presentation="native_xll_v1", **options)
+
     def test_dts_express_selection_capability_and_options(self):
         if self.library.abi < (1, 24) and not hasattr(self.library, "can_select_dts_express_presentation"):
             self.skipTest("installed Python package predates Express selection")
@@ -776,6 +796,7 @@ class DtsReaderTests(unittest.TestCase):
         cls.native_core = cls.library.can_decode_dts_native_core()
         cls.native_vq = cls.library.can_decode_dts_native_vq()
         cls.native_express = cls.library.can_decode_dts_native_express()
+        cls.native_xll = cls.library.abi >= (1, 25) and cls.library.can_decode_dts_native_xll()
         with tempfile.TemporaryDirectory() as directory:
             subprocess.run([dts_fixture, directory], check=True)
             if cls.native_vq:
@@ -788,6 +809,9 @@ class DtsReaderTests(unittest.TestCase):
                 cls.hra = (Path(directory) / "hra.dts").read_bytes()
             if cls.native_express:
                 cls.express = (Path(directory) / "express.dts").read_bytes()
+            if cls.native_xll:
+                cls.xll = {name: (Path(directory) / f"xll-{name}.dts").read_bytes()
+                           for name in ("stereo", "96", "delay", "switch", "residual")}
             if cls.native_core or cls.native_express or (cls.features["dts_decode"] and cls.library.abi >= (1, 12)):
                 cls.core = (Path(directory) / "core-varying.dts").read_bytes()
             if cls.native_core or cls.features["dts_fixed_heights"]:
@@ -1183,6 +1207,88 @@ class DtsReaderTests(unittest.TestCase):
                     self.assertTrue(any(pcm.planes[2]))
                     expected[2] = array.array("f", (a + b for a, b in zip(coded[2], pcm.planes[2])))
                 self.assertEqual(bed.planes, tuple(expected))
+
+    def test_standalone_xll_pcm_and_transitions(self):
+        if not self.native_xll:
+            self.skipTest("requires standalone XLL")
+        stereo = ["front_left", "front_right"]
+        front = stereo + ["centre", "lfe"]
+        layouts = {2: stereo, 6: front + ["surround_left", "surround_right"],
+                   8: front + ["side_left", "side_right", "rear_left", "rear_right"]}
+        # Signal order and signed ramps are defined by dts_xll_standalone.hpp.
+        for name, rate, count, order, muted, faded in (
+                ("stereo", 48000, 1, (0, 1), (), ()),
+                ("96", 96000, 3, (0, 1), (), ()),
+                ("delay", 48000, 3, (1, 2, 0, 5, 3, 4), (0,), ()),
+                ("switch", 48000, 8, (1, 2, 0, 3, 6, 7, 4, 5), (1, 4, 5), (2, 6))):
+            raw = self.xll[name]
+            size = 512 * (rate // 48000)
+            with self.subTest(name=name), self.library.dts_reader(presentation="native_xll_v1") as reader:
+                chunks = (raw[i:i + 71] for i in range(0, len(raw), 71))
+                frames = list(reader.decode(chunks))
+                self.assertEqual(len(frames), count)
+                offset = 0
+                for au, frame in enumerate(frames):
+                    with frame:
+                        header, meta, scene = frame.info(), frame.dts_info(), frame.copy()
+                    self.assertEqual((header.access_unit, header.source_byte_offset), (au, offset))
+                    offset += meta.access_unit_bytes
+                    self.assertEqual(meta, ooa.dts.DtsInfo("hd_ma", False, False, meta.access_unit_bytes,
+                                                           xll_muted=au in muted, xll_fade_in=au in faded))
+                    self.assertEqual(header.base_decoded, au not in muted)
+                    self.assertEqual((scene.sample_rate, scene.sample_count, scene.start_sample), (rate, size, au * size))
+                    bed, = scene.elements
+                    self.assertEqual([s.name for s in bed.speakers], layouts[len(order)])
+                    for channel, signal in zip(order, bed.signal_ids):
+                        plane = scene.plane(signal)
+                        if au in muted:
+                            self.assertFalse(any(plane))
+                            continue
+                        start = (channel + 1) * 1301 + au * 10000
+                        ramp = ((start + i) * (-1 if i % 2 else 1) for i in range(size))
+                        if au in faded:
+                            ramp = (value * i / (size - 1) for i, value in enumerate(ramp))
+                        error = max(abs(x * (1 << 23) - target) for x, target in zip(plane, ramp))
+                        self.assertLessEqual(error, 0.01 if au in faded else 0.)
+                self.assertEqual(offset, len(raw))
+
+    def test_standalone_xll_finish_and_reset(self):
+        if not self.native_xll:
+            self.skipTest("requires standalone XLL")
+        with self.library.dts_reader(presentation="native_xll_v1", input_mode="access_unit") as reader:
+            # The first AU holds a 40-byte ExSS header and eight XLL bytes.
+            _, muted = reader.push(self.xll["delay"][:48])
+            with muted:
+                self.assertTrue(muted.dts_info().xll_muted)
+            with self.assertRaises(ooa.Error) as incomplete:
+                reader.finish()
+            self.assertEqual(incomplete.exception.status_name, "truncated")
+            reader.reset()
+            with self.assertRaises(ooa.Error) as residual:
+                reader.push(self.xll["residual"])
+            self.assertEqual(residual.exception.status_name, "unsupported")
+            reader.reset(epoch=5)
+            frame, = reader.decode([self.xll["stereo"]])
+            with frame:
+                self.assertEqual(frame.info().epoch, 5)
+                self.assertFalse(frame.dts_info().xll_muted)
+
+    def test_standalone_xll_clone_pending_fade(self):
+        if not self.native_xll or not self.library.can_clone_dts_native_xll():
+            self.skipTest("requires standalone XLL snapshots")
+        raw = self.xll["switch"]
+        with self.library.dts_reader(presentation="native_xll_v1") as reader:
+            reference = self.collect_dts(reader.decode([raw]))
+            # AU 5 continues the common header after switching streams.
+            split, meta, scene = reference[5]
+            reader.reset(epoch=7, start_sample=scene.start_sample, source_byte_offset=split)
+            for offset, previous, _ in reference[:5]:
+                reader.preroll(raw[offset:offset + previous.access_unit_bytes])
+            half = meta.access_unit_bytes // 2
+            self.assertEqual(reader.push(raw[split:split + half]), (half, None))
+            with reader.clone(0) as branch:
+                reader.close()
+                self.assertEqual(self.collect_dts(branch.decode([raw[split + half:]])), reference[5:])
 
     def test_native_fixed_heights_with_residual(self):
         if not self.native_core:

@@ -63,6 +63,7 @@ DTS_NATIVE_EXPRESS = 2048
 SCENE_ADAPT_BED = 4096
 DTS_NATIVE_ACE = 8192
 DTS_SELECT_EXPRESS_PRESENTATION = 16384
+DTS_NATIVE_XLL = 32768
 BASE_AUDIO = 1
 INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
@@ -433,8 +434,16 @@ class Library:
         return self._dts_capability(15, DTS_HD_EXPANDED_SOURCES)
 
     def can_decode_dts_native_core(self) -> bool:
-        """Whether the native Core, XLL, fixed-height and HD object readers are available."""
+        """Whether native Core, Core-backed XLL, fixed-height and HD object readers are available."""
         return self._dts_capability(17, DTS_NATIVE_CORE)
+
+    def can_decode_dts_native_xll(self) -> bool:
+        """Whether native_xll_v1 decodes an independent XLL bed without a Core stream."""
+        return self._dts_capability(25, DTS_NATIVE_XLL)
+
+    def can_clone_dts_native_xll(self) -> bool:
+        """Whether native_xll_v1 can snapshot buffered audio and stream transitions."""
+        return "dts_clone" in self._calls and self._dts_capability(25, DTS_NATIVE_XLL | SCENE_CLONEABLE)
 
     def can_decode_dts_native_vq(self) -> bool:
         """Whether native Core decoding includes ADPCM and high-frequency vector quantization."""
@@ -511,6 +520,8 @@ class Library:
                 "dts_hd_objects_v1": self.can_decode_dts_hd_objects(),
                 "dts_hd_expanded_sources": self.can_decode_dts_hd_expanded_sources(),
                 "dts_native_core": self.can_decode_dts_native_core(),
+                "dts_native_xll": self.can_decode_dts_native_xll(),
+                "dts_native_xll_clone": self.can_clone_dts_native_xll(),
                 "dts_native_vq": self.can_decode_dts_native_vq(),
                 "dts_native_x96": self.can_decode_dts_native_x96(),
                 "dts_native_xch": self.can_decode_dts_native_xch(),
@@ -561,7 +572,7 @@ class Library:
                    ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None):
         """Read DTS (ABI 1.8), including UHD ID selection (1.11), HD objects (1.13+),
         native Core (1.17+), native Express (1.21), experimental UHD ACE (1.23)
-        and Express programme selection (1.24).
+        Express programme selection (1.24) and standalone XLL (1.25).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
