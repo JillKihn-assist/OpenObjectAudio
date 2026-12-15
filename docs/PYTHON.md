@@ -137,7 +137,7 @@ Core、XLL 与 HRA 呈现要求每个 AU 带有受支持的 Core。当前接受 
 
 请按解码后的采样率解释 `start_sample` 和 `sample_count`。对应 512 个 48 kHz Core 样本的 AU，96 kHz 输出为 1,024 个样本，192 kHz 输出为 2,048 个样本。高采样率 XLL 仍使用 `"native_xll_core_v1"`。从 48 kHz Core 合成 96 kHz 参考信号需要 D.9 合成表，解码 X96 扩展还需要 VQ 表。`frame.info().sample_rate` 给出实际输出采样率。
 
-`"native_express_v1"` 接收仅含一个 LBR 资产的独立 ExSS 0 访问单元，无需 Core 码流、FFmpeg DCA 或 VQ 表。创建或重置读取器后，从含解码器初始化信息的 AU 开始读取。跳转时可从该 AU 开始[预卷](#dts-声道预卷)。
+`"native_express_v1"` 接收仅含一个 LBR 资产的独立 ExSS 0 访问单元，无需 Core 码流、FFmpeg DCA 或 VQ 表。创建或重置读取器后，从含解码器初始化信息的 AU 开始读取。跳转时可从该 AU 开始[预卷](#dts-声道预卷)。场景交付原始声道床。每帧使用 `scene.sample_count` 推进时钟，2/3 和 1/3 带宽在 48 kHz 下每声道为 6,144 个样本。详见[时钟与嵌入立体声](formats/dts.md#原生-dts-express)。
 
 [构建 SDK](SDK_BUILD.md#原生-dts-core) 时使用 `--with-dts-core` 或 `--with-dts-vq` 生成包含 LBR 的解码表。复用旧版表时，以 `library.can_decode_dts_native_express()` 为准。缺少该能力时，创建读取器抛出 `ooa.CapabilityError`，其 `feature` 为 `"native_express_v1"`。
 

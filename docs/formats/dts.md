@@ -29,20 +29,29 @@ build/ooa_streams pack dts-hd input.dts output.iec
 
 `ooa_streams decode dts-express` 解码独立 ExSS 0 中的一个 LBR v8 资产，交付 `backend_profile=native_express` 的交织 float32 PCM。使用[标准表生成器](../../third_party/etsi/README.md#dts-express-解码表)或 SDK 的 `--with-dts-core` 选项。构建和解码均可省略 FFmpeg 与 Core VQ 测量文件。[C 接口](../HOST_API.md#原生-dts-express)选择 `OOA_DTS_NATIVE_EXPRESS_V1`，Python 选择 `native_express_v1`。
 
-| 采样率 | 每个访问单元的输出样本数，每声道 |
-| --- | ---: |
-| 8、12 kHz | 1,024 |
-| 16、22.05、24 kHz | 2,048 |
-| 32、44.1、48 kHz | 4,096 |
+[读取器](../../src/dts/lbr.cpp)从首帧的 ExSS 静态字段和 LBR 初始化取得扬声器、采样率及帧长。后续可只传同步头或沿用原有同步。支持 16、24 位，扬声器组为前置左右、前中置、环绕左右和可选 LFE。完整 5.1 的顺序为 FL、FR、FC、LFE、Ls、Rs。重置后需重新提供初始化帧。
 
-[读取器](../../src/dts/lbr.cpp)按第一帧的 ExSS 静态声明和 LBR 初始化建立解码状态。后续帧可以只携带同步头或沿用已有同步。适用范围为全带宽、16 或 24 位、一个活动资产，扬声器组由前置左右、前中置、环绕左右和可选 LFE 组成。完整 5.1 顺序为 FL、FR、FC、LFE、Ls、Rs。带宽缩减、嵌入下混、非中性的附加空间网格和多资产混合待验证。重置后需重新提供初始化帧。精确跳转应保留前序滤波、预测和噪声序列的状态。
+[带宽标志](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=158)决定编码频带。[LBRDurationMod](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=283)描述 2/3 与 1/3 带宽的时长修正。下表按输入采样率依次列出每声道、每个 AU 的输出样本数。各档输出均保持原采样率。
+
+| 编码带宽 | 采样率（kHz） | 每声道输出样本数 |
+| --- | --- | --- |
+| 全带宽 | 8、12 / 16、22.05、24 / 32、44.1、48 | 1,024 / 2,048 / 4,096 |
+| 1/2 | 16、22.05、24 / 32、44.1、48 | 2,048 / 4,096 |
+| 1/4 | 32、44.1、48 | 4,096 |
+| 1/8 | 32、44.1、48 | 4,096 |
+| 2/3 | 12 / 24 / 48 | 1,536 / 3,072 / 6,144 |
+| 1/3 | 24 / 48 | 3,072 / 6,144 |
+
+[帧长](../../src/dts/lbr_clock.hpp)需与 ExSS 参考时钟精确对应。1/8 带宽为四子带模式，支持音调、LFE 和前两带的高优先级残差层，峰值子带为 0 至 3。含 Grid1 或后续时域层的四子带流返回不支持。
+
+[嵌入立体声](../../src/dts/lbr_downmix.cpp)占用开头两个编码声道。原始声道按 ECS 表逐子带、每 32 个时域样本选择本地、混音左或混音右。目标声道使用自己的增益包络和预测历史。输出只含原始声道床。支持直接码和逐样本变长码的部分替换，以及整带替换。跨替换边界的成组量化、替换区间的联合立体声、缺失的源区间或不完整的目标带暂不支持。多声道下混系数、非中性跨组空间网格及多资产混合待验证。
 
 ### Express 的数值规则
 
 - [音调](../../src/dts/lbr_tones.cpp)按五组时频分辨率读取主声道和各次声道的幅度、相位差。支持合并和分组传输。音调延迟 11 个子帧，最长包络延伸至后两个 AU。
 - [残差](../../src/dts/lbr_residual.cpp)按声道对解析增益网格、时域样本及线性预测。按原始码率选择配置，量化等级跟随编码位置，再把样本分配到目标子带。可缩减的第二层时域块在完整码字处结束，缺失的高频样本使用可复现的噪声序列。序列具有读取器私有状态。
-- [合成滤波器](../../src/dts/lbr_synthesis.cpp)将残差的短 MDCT 与音调谱相加，执行逆变换、加窗与重叠相加。长窗按表 9-51 的半样本中心计算。高频抵消的方向按独立子带脉冲的泄漏符号验证。极低电平、窗函数和噪声序列会造成与外部解码器的差异。
-- [LFE](../../src/dts/lbr_lfe.cpp)使用帧内 ADPCM 预测和连续的十阶椭圆插值滤波器。48 kHz 下为 64 倍插值，通带至 120 Hz。表 9-36 和第 9.6.5.2 节对低采样率的倍数有不同描述。OOA 按块长选择每帧 64 个差值对应的 16、32 或 64 倍插值，或较短块对应的固定 64 倍。单个节目内保持相同倍数。低采样率 LFE 已核对独立数学向量，外部解码对照限 48 kHz。
+- [合成滤波器](../../src/dts/lbr_synthesis.cpp)将残差的短 MDCT 与音调谱相加，执行逆变换、加窗与重叠相加。短变换按编码子带数归一化，长变换按输出帧长选择 32、48、64、96、128 或 192 条谱线，窗函数按表 9-51 的半样本中心计算。高频抵消的方向按独立子带脉冲的泄漏符号验证。极低电平、窗函数和噪声序列会造成与外部解码器的差异。
+- [LFE](../../src/dts/lbr_lfe.cpp)使用帧内 ADPCM 预测和连续的十阶椭圆插值滤波器。48 kHz 下为 64 倍插值，通带至 120 Hz。表 9-36 和第 9.6.5.2 节对低采样率的倍数有不同描述。OOA 按块长选择 16、32 或 64 倍插值，常规帧使用 64 个差值，延长帧使用 96 个。低采样率的短块采用固定 64 倍插值。单个节目内保持相同倍数。低采样率 LFE 已核对独立数学向量，外部解码对照限 48 kHz。
 
 [TS 102 114 第 9 章](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=155)中有几处需要结合码流判定。表 9-18 的转义宽度取三位字段加一，依据音调距离、幅度、相位和残差的直接码与转义码对照。表 9-59 的相位列和幅差列有重叠，重建码字和依据记录在标准表来源清单。表 9-24 中前八个量化位置的等级按实测的峰值子带选择器确定。这些规则的适用范围以测试向量为限。
 
@@ -199,11 +208,12 @@ build/ooa_streams pack dts-hd movie.mkv track.iec --coded-stream 1
 
 ## DTS-HD 选轨和区间导出
 
-完整 CLI 的 `--dts-native-objects`、`--dts-hd-objects` 和 `--dts-hd-mode1` 可读取 48 kHz 裸流，以及本地 MKV、MOV、普通 MP4 和分片 MP4 中符合对应呈现的音轨。`--dts-native-hra` 从同类文件读取 48 或 96 kHz 声道床。用 `ooa tracks` 查看从 0 开始的绝对流编号。多条 DTS 音轨需要 `--stream N`。
+完整 CLI 的 `--dts-native-objects`、`--dts-hd-objects` 和 `--dts-hd-mode1` 可读取 48 kHz 裸流，以及本地 MKV、MOV、普通 MP4 和分片 MP4 中符合对应呈现的音轨。`--dts-native-hra` 从同类文件读取 48 或 96 kHz 声道床。`--dts-native-express` 支持裸流、Matroska 和普通或分片 MP4。MP4 的 `dtse` 轨限单一采样描述。存在 `ddts` 时核对构造类型 18、时长和延长标志，缺省时从 ExSS 与轨道时钟确认。用 `ooa tracks` 查看从 0 开始的绝对流编号。多条 DTS 音轨需要 `--stream N`。
 
 ```sh
 ooa tracks movie.mkv
 ooa render concert.mp4 --stream 1 --dts-native-hra --target 7.1 --output bed.wav
+ooa render music.mkv --dts-native-express --target 5.1 --output mix.wav
 ooa inspect movie.mkv --stream 1 --dts-hd-objects
 ooa render movie.mkv --stream 1 --dts-hd-objects --target 7.1.4 --output full.wav
 printf '48000 12000\n0 24000\n' > excerpts.txt
@@ -216,7 +226,7 @@ ooa render movie.mp4 --stream 1 --dts-hd-objects --target binaural \
 - **MKV** 支持一个包内多个完整 AU，以及 Xiph、EBML 和定长分帧。按整块分配 `DiscardPadding`，保留范围与轨道 `CodecDelay` 之后的样本取交集。`source_byte` 按拼接后的编码流计数，`packet_position` 和 `packet_offset` 分别给出块位置和解封装包内偏移。区间导出要求包字节能在原文件中定位。去头压缩等需要解封装器重建字节的输入可顺序读取。
 - **MP4 和 MOV** 支持依次排列、互不重叠的 1 倍速媒体段。编辑起点用媒体时钟，时长用电影时钟。按两个绝对端点向上取整至 PCM 样本。末段允许小于一个电影刻度的时长取整。普通和分片文件都校验编辑范围。`source_byte` 为文件偏移。分片要求每个样本一个完整 AU，媒体时钟能以整数刻度表示其时长，例如 48 kHz 下的 512 样本与 96 kHz 下的 1,024 样本在 90 kHz 时钟下均为 960 刻度。
 
-`ooa capabilities` 对 DCA 报告 `dts_hd_seek` 和 `dts_hd_binaural_seek`，对原生对象报告 `dts_native_hd_seek` 和 `dts_native_hd_binaural_seek`，对 HRA 报告 `dts_native_hra_seek` 和 `dts_native_hra_binaural_seek`。双耳目标限 48 kHz。区间文件每行给出起点和长度，以补偿延迟、拼接编辑后的 PCM 帧计，从 0 起，可乱序或重复读取。上例先导出第 1 秒起的 0.25 秒，再导出开头 0.5 秒。首次建表需顺序处理全轨。报告中的 `checkpoint_frame` 对应第一段的编码流采样位置，预卷和读量累计各段，含解码重试。详见 [宿主索引](../HOST_API.md#dts-hd-的-c20-索引)。
+`ooa capabilities` 对 DCA 报告 `dts_hd_seek` 和 `dts_hd_binaural_seek`，对原生对象报告 `dts_native_hd_seek` 和 `dts_native_hd_binaural_seek`，对 HRA 报告 `dts_native_hra_seek` 和 `dts_native_hra_binaural_seek`，对 Express 报告 `dts_native_express_seek` 和 `dts_native_express_binaural_seek`。双耳目标限 48 kHz。区间文件每行给出起点和长度，以补偿延迟、拼接编辑后的 PCM 帧计，从 0 起，可乱序或重复读取。上例先导出第 1 秒起的 0.25 秒，再导出开头 0.5 秒。首次建表需顺序处理全轨。报告中的 `checkpoint_frame` 对应第一段的编码流采样位置，预卷和读量累计各段，含解码重试。详见 [宿主索引](../HOST_API.md#dts-hd-的-c20-索引)。
 
 ### 适配扬声器布局
 
@@ -227,7 +237,7 @@ ooa render input.dts --dts-native-objects --adapt-bed --target 2.0 --output ster
 ooa render input.mkv --stream 1 --dts-hd-objects --adapt-bed --target 5.1 --output surround.wav
 ```
 
-该选项适用于 `--dts-native-hra`、`--dts-native-objects`、`--dts-hd-objects` 和 `--dts-hd-mode1`，可与 `--ranges` 合用。源端先做对象与高度的逆折叠，再按[声道床适配规则](../rendering.md#声道床适配)混音。位置独立的对象始终按目标几何渲染。立体声省略 LFE。JSONL 的 `segment` 记录 `adapt_bed=true`。默认要求目标扬声器覆盖全部床角色。
+该选项适用于 `--dts-native-express`、`--dts-native-hra`、`--dts-native-objects`、`--dts-hd-objects` 和 `--dts-hd-mode1`，可与 `--ranges` 合用。源端先做对象与高度的逆折叠，再按[声道床适配规则](../rendering.md#声道床适配)混音。位置独立的对象始终按目标几何渲染。立体声省略 LFE。JSONL 的 `segment` 记录 `adapt_bed=true`。默认要求目标扬声器覆盖全部床角色。
 
 ## DTS-HD Objects v1
 
@@ -396,7 +406,11 @@ python3 -B tests/dts_corpus.py build/ooa_streams /path/to/dcadec-samples --ffmpe
 
 ### Express 对照
 
-[自写 ExSS 和 LBR 码流](../../tests/dts_express.py)覆盖八种时钟、独立初始化与继承、校验和、预卷、五个不同频率的主声道以及 LFE。48 kHz 的 5.1 信号与 FFmpeg 9.1 对照，各路信噪比为 42.82 至 57.23 dB。[立体声残差](../../tests/fixtures/dts_lbr_residual.py)在 32 个子带依次激励，两路为 44.19 和 44.35 dB。声道分离、极性、跨帧延续和时钟单独验收。
+[自写 ExSS 和 LBR 码流](../../tests/dts_express.py)覆盖八种时钟、独立初始化与继承、校验和、预卷、五个不同频率的主声道以及 LFE。48 kHz 的 5.1 信号与 FFmpeg 9.1 对照，各路信噪比为 42.82 至 57.23 dB。[立体声残差](../../tests/fixtures/dts_lbr_residual.py)在 32 个子带依次激励，两路为 44.19 和 44.35 dB。半带宽和四分之一带宽的 48 kHz 5.1 对照为 42.83 至 57.23 dB。FFmpeg 9.1 作为独立进程提供对照。
+
+[合成器测试](../../tests/dts_lbr_synthesis_tests.cpp)用直接 MDCT 与 IMDCT 计算跨帧脉冲响应，覆盖 12 种编码与输出变换长度组合。[ECS 信号](../../tests/fixtures/dts_lbr_downmix.py)分别编码借用片段和逐声道独立片段，比较不同包络、预测和预卷下的 PCM。替换顺序依据 [V1.3.1 第 9.4.8.4、9.4.10 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.03.01_60/ts_102114v010301p.pdf#page=158)和 V1.6.1 第 9.6.3.6 节，先替换反量化样本再应用目标包络。ECS、2/3、1/3 和 1/8 带宽的验证限于自写向量和公式，仍需独立发行码流对照。
+
+[容器测试](../../tests/dts_express_container.py)核对静态字段继承、同包多 AU、Matroska 跨帧裁剪、MP4 多轨编辑与重复跳转。48 kHz 双耳路径逐样本比较顺序导出与跨编辑点的切片。
 
 ```sh
 python3 -B tests/dts_express.py build-core/ooa_streams --native --ffmpeg ffmpeg
