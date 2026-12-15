@@ -174,6 +174,10 @@ ooa_status OOA_CALL iamf_mp4_locate(const ooa_iamf_mp4*, uint32_t, uint64_t, ooa
 ooa_status OOA_CALL adm_complementary_group(const ooa_adm_metadata*, uint64_t, ooa_adm_complementary_group_view*) noexcept;
 ooa_status adm_screen(const ooa_adm_screen* input, ooa::AdmScreen& out);
 ooa_status render_target(const ooa_render_config&, ooa::SpeakerLayout&);
+constexpr bool dts_uhd_flags(uint32_t flags) {
+    const auto index = flags & ~OOA_DTS_SELECT_OBJECTS;
+    return !index || index == OOA_DTS_UHD_INDEX_LAST || index == OOA_DTS_UHD_INDEX_COUNT;
+}
 ooa_status OOA_CALL dts_clone(const ooa_dts_reader*, uint64_t, ooa_dts_reader**) noexcept;
 ooa_status OOA_CALL renderer_clone(const ooa_renderer*, uint64_t, ooa_renderer**) noexcept;
 ooa_status OOA_CALL dts_preroll(ooa_dts_reader*, const uint8_t*, uint32_t) noexcept;

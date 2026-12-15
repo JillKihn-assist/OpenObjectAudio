@@ -19,6 +19,7 @@ class DtsSeekTests(unittest.TestCase):
         caps = json.loads(subprocess.check_output([cli, "capabilities"]))
         cls.features = caps["features"]
         cls.selection = caps["dts_uhd_object_selection"]
+        cls.source_index = caps["dts_uhd_source_index"]
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -41,10 +42,14 @@ class DtsSeekTests(unittest.TestCase):
         size, = struct.unpack_from("<I", wave, offset - 4)
         return wave[offset:offset+size], wav_payload(self.wav), rows(self.report.read_text(encoding="utf-8"))
 
-    def compare(self, source, cuts, *options, target="5.1.2", rate=48000, seek=(), object_ids=()):
+    def compare(self, source, cuts, *options, target="5.1.2", rate=48000, seek=(), object_ids=(),
+                source_index=None):
         options += tuple(f"--dts-object={value}" for value in object_ids)
+        if source_index:
+            options += ("--dts-source-index", source_index)
         fmt, pcm, report = self.render(source, target, *options)
         self.assertEqual(report[0].get("dts_object_ids"), list(object_ids) or None)
+        self.assertEqual(report[0].get("dts_source_index"), source_index)
         channels = 2 if target in ("2.0", "binaural") else 8
         self.assertEqual(struct.unpack_from("<HI", fmt, 2), (channels, rate))
         self.assertEqual(len(pcm), report[-1]["exported_samples"] * channels * 4)
@@ -52,6 +57,7 @@ class DtsSeekTests(unittest.TestCase):
         self.ranges.write_text("\n".join(lines), encoding="ascii")
         actual_fmt, actual, report = self.render(source, target, *options, "--ranges", self.ranges, *seek)
         self.assertEqual(report[0].get("dts_object_ids"), list(object_ids) or None)
+        self.assertEqual(report[0].get("dts_source_index"), source_index)
         self.assertEqual(actual_fmt, fmt)
         requests = [row for row in report if row["type"] == "range"]
         self.assertEqual([(r["start"], r["count"]) for r in requests], cuts)
@@ -148,6 +154,26 @@ class DtsSeekTests(unittest.TestCase):
                                                "--stream", "1", object_ids=ids, seek=settings)
                     self.assertEqual(requests[0]["checkpoint_frame"], 1536)
                     self.assertEqual(clip(wav_payload(self.wav), 514, 1538), edited)
+
+    def test_source_index_across_sync_and_predictive_checkpoints(self):
+        if not self.source_index:
+            self.skipTest("requires source index selection")
+        raw = self.work / "index-ambiguous.dtsuhd"
+        # Copy [384,896) and [2048,3072). The second sync occurs inside
+        # the omitted interval and must retain the supplied width convention.
+        edited = track(raw, repeat=2, edits=((384, 960), (2048, 1920)))
+        self.movie.write_bytes(mp4(pcm_track(), edited, fragmented=True, fragment_size=3)[0])
+        self.ranges.write_text("0 1\n", encoding="ascii")
+        self.reject("render", raw, "--target", "5.1.2", "--ranges", self.ranges, "-o", self.wav)
+        cuts = [(1024, 137), (511, 2), (1535, 1), (0, 1536), (1024, 137)]
+        settings = ("--interval", "512")
+        for mode in ("count", "last-index"):
+            with self.subTest(mode=mode):
+                ranges, _ = self.compare(raw, cuts, source_index=mode, seek=settings)
+                self.assertEqual(ranges[0]["checkpoint_frame"], 1024)
+                ranges, _ = self.compare(self.movie, cuts, "--stream", "1", object_ids=(7,),
+                                         source_index=mode, seek=settings)
+                self.assertEqual([r["checkpoint_frame"] for r in ranges], [2560, 512, 2560, 0, 2560])
 
     def test_binaural_history_and_delayed_tail(self):
         if not self.features["scene_binaural"]:

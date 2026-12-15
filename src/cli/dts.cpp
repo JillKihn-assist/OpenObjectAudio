@@ -148,6 +148,8 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
     if (options.express_presentation) row["presentation"] = *options.express_presentation;
     if (!options.ranges_file.empty()) row["export_extent"] = "ranges";
     if (!options.object_ids.empty()) row["dts_object_ids"] = json::value_from(options.object_ids);
+    if (options.source_index)
+        row["dts_source_index"] = options.source_index == OOA_DTS_UHD_INDEX_LAST ? "last-index" : "count";
     if (track) {
         row["format"] = "dts-uhd-mp4";
         row["track_id"] = track->track_id;
@@ -261,7 +263,7 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
             config.express_presentation = *options.express_presentation;
         }
     } else {
-        config = ooa::dts_uhd_config(options.object_ids);
+        config = ooa::dts_uhd_config(options.object_ids, options.source_index);
     }
     return config;
 }

@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Iterable, Iterator
 
-from . import (ACCESS_UNIT, BYTE_STREAM, DTS_HD_EXPANDED_SOURCES, DTS_SELECT_EXPRESS_PRESENTATION, END, I64,
-               NEED_INPUT, OK, OUT_HEADER, P, U32, U64, CapabilityError, ClosedError, Error, Speaker, SpeakerStruct,
+from . import (ACCESS_UNIT, BYTE_STREAM, DTS_HD_EXPANDED_SOURCES, DTS_SELECT_EXPRESS_PRESENTATION,
+               DTS_UHD_SOURCE_INDICES, END, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
+               CapabilityError, ClosedError, Error, Speaker, SpeakerStruct,
                _decoder_diagnostic, signed, sized, speaker, unsigned)
 from .scene import NativeFrame, _has_field
 
@@ -179,6 +180,9 @@ class DtsReader:
 
     For uhd_objects, object_ids selects 1–32 distinct bitstream object or group IDs
     before group masks apply. None uses stream defaults. Reset and clone keep the selection.
+    Type 7 indices use automatic width detection by default. For a known encoder,
+    uhd_source_index="last_index" uses (n - 1).bit_length() and "count" uses
+    n.bit_length() for n active points. Both overrides require ABI 1.26.
     hd_mode1_v1 requires a 7.1.4 bed with explicit fold rows. hd_objects_v1 also
     accepts a 5.1 bed or position-based folds and enables expanded sources when
     available (ABI 1.15). Both support preroll and deliver all points.
@@ -210,7 +214,8 @@ class DtsReader:
     def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
                  object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                  source_byte_offset: int = 0, ace_prediction: str | None = None,
-                 ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None):
+                 ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None,
+                 uhd_source_index: str = "auto"):
         self.library, self._handle = library, P()
         if input_mode not in ("byte_stream", "access_unit"):
             raise ValueError("input_mode must be byte_stream or access_unit")
@@ -233,6 +238,12 @@ class DtsReader:
             config.required_flags = SELECT_OBJECTS
             config.object_count = len(ids)
             config.object_ids[:len(ids)] = ids
+        if uhd_source_index != "auto":
+            if presentation != "uhd_objects":
+                raise ValueError("uhd_source_index requires presentation='uhd_objects'")
+            if uhd_source_index not in DTS_UHD_SOURCE_INDICES:
+                raise ValueError("uhd_source_index must be auto, last_index or count")
+            config.required_flags |= DTS_UHD_SOURCE_INDICES[uhd_source_index]
         if presentation == "hd_mode1_v1":
             if not library.can_decode_dts_mode1():
                 raise CapabilityError(presentation)
@@ -277,6 +288,8 @@ class DtsReader:
                 raise CapabilityError(presentation)
         else:
             library.require("dts_uhd_objects" if presentation == "uhd_objects" else "dts_decode")
+            if uhd_source_index != "auto" and not library.can_select_dts_uhd_source_index(uhd_source_index):
+                raise CapabilityError("dts_uhd_source_index")
         config.input_mode = BYTE_STREAM if input_mode == "byte_stream" else ACCESS_UNIT
         config.presentation = PRESENTATIONS[presentation]
         config.epoch, config.start_sample, config.source_byte_offset = _timeline(epoch, start_sample, source_byte_offset)

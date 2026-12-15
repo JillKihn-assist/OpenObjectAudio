@@ -89,7 +89,27 @@ ooa render film.mp4 --stream 1 --dts-object 255 --target binaural --ranges range
 
 点数编码覆盖 1 至 60。首次登记的索引须为 0 至 n−1 的排列。后续更新可以列出位宽可表示的已登记索引，单次更新内各索引唯一。例如，先登记 5 个点再启用 4 个时，2 位索引只能引用 0 至 3，3 位索引还可以引用 4。新增未登记索引的参数初始化规则待验证。
 
-[表 7-32 与 §7.8.11.22.5](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=112) 未给出位宽函数的边界定义。OOA 以同步帧为界，在首次遇到 1、2、4、8、16、32 点之一时，分别按 `bit_width(n - 1)` 和 `bit_width(n)` 试读本次位置更新。只有一条路径可读完且另一条出现截断、重复索引或越界时，才采用该位宽规则。后续更新与读取器副本沿用此规则。两种均可读时返回 `unsupported_dts_uhd_source_index_width`。这是 OOA 的兼容策略，独立编码器在这些边界上的行为仍待验证。
+[表 7-32 与 §7.8.11.22.5](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=112) 依据本次更新的点数 n 确定索引位宽，未明确位宽函数在 2 的幂处的取值。两种读法只在 n 为 1、2、4、8、16、32 时有差别。
+
+| `--dts-source-index` | 规则 | n = 1 / 2 / 4 时的位数 |
+| --- | --- | --- |
+| `auto`（默认） | 在每个同步区间首次遇到边界点数时，用两种规则分别解析整个元数据块 | 由码流确定 |
+| `last-index` | `bit_width(n - 1)` | 0 / 1 / 2 |
+| `count` | `bit_width(n)` | 1 / 2 / 3 |
+
+自动模式核对位置、后续采样点、平滑参数、扩展长度和对象组引用。只有一种读法符合语法时，后续更新和读取器副本沿用它。两种均成立时返回 `unsupported_dts_uhd_source_index_width`。保留位可以出现在块尾。遇到尚未实现的合法功能时保留该诊断，避免根据解码器的功能范围猜测位宽。
+
+仅在编码器规则已知时指定读法。两种读法有可能都能解码，得到的声源位置却不同。下例适用于以点数计算位宽的码流。
+
+```sh
+ooa_streams inspect dts-uhd-objects input.dtsuhd --dts-source-index count
+ooa inspect input.dtsuhd --dts-source-index count
+ooa render input.dtsuhd --dts-source-index count --dts-object 7 --target 5.1 -o points.wav
+```
+
+`ooa_streams` 在规则已确定的帧中报告 `dts_source_index`。完整 CLI 的 `ooa capabilities` 通过 `dts_uhd_source_index` 报告手动选择能力，`inspect` 和 `render` 在输入记录中标出显式规则。规则同样适用于普通和分片 MP4、区间导出、[C 与 C++ 宿主](../HOST_API.md#dts-uhd-点索引位宽)及 [Python 读取器](../PYTHON.md#类型-7-的点索引位宽)。
+
+[双解码测试](../../tests/fixtures/dts_uhd_multipoint.hpp)的两个点共用一条波形。`last-index` 将第二个点的仰角解为 −78°，`count` 将第一个点的方位角解为 −27°。这组自写信号用于验证坐标、点停用、波形绑定和渲染差异。厂商编码器实际采用的位宽仍待核对。
 
 对类型 6 和 7 的复合多声源对象（描述符 17），[表 7-34 与表 7-35](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=115) 规定在首个采样点逐源读取 3 位声源类别。当前仅接收全部为直接声的组合。反射声、混响及保留类别返回 `unsupported_dts_uhd_renderer_source`。
 

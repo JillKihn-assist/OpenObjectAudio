@@ -30,9 +30,13 @@ struct ooa_dts_reader {
 #ifdef OOA_HAVE_DTS_ACE
         case OOA_DTS_NATIVE_ACE_V1: ace = std::make_unique<host::AceStream>(c.ace); break;
 #endif
-        case OOA_DTS_UHD_OBJECTS:
-            uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected)});
+        case OOA_DTS_UHD_OBJECTS: {
+            using Width = ooa::DtsUhdIndexWidth;
+            const auto width = c.required_flags & OOA_DTS_UHD_INDEX_LAST ? Width::last_index :
+                               c.required_flags & OOA_DTS_UHD_INDEX_COUNT ? Width::count : Width::automatic;
+            uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected, width)});
             break;
+        }
 #ifdef OOA_HAVE_DTS_LBR
         case OOA_DTS_NATIVE_EXPRESS_V1:
             if (c.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION)
@@ -389,11 +393,13 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 #ifdef OOA_HAVE_DTS_STREAMS
     ooa_dts_config c{};
     if (auto status = input(config, c, sizeof(uint32_t)); status != OOA_OK) return status;
-    if (c.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) {
+    if (c.presentation == OOA_DTS_UHD_OBJECTS) {
+        if (!dts_uhd_flags(c.required_flags)) return OOA_UNSUPPORTED;
+    } else if (c.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) {
         if (c.presentation != OOA_DTS_NATIVE_EXPRESS_V1) return OOA_UNSUPPORTED;
         if (c.struct_size < OOA_END_FIELD(ooa_dts_config, express_presentation)) return OOA_ABI_MISMATCH;
         if (c.express_presentation >= 8) return OOA_INVALID_ARGUMENT;
-    } else if (c.required_flags && c.required_flags != OOA_DTS_SELECT_OBJECTS &&
+    } else if (c.required_flags &&
                !(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES && c.presentation == OOA_DTS_HD_OBJECTS_V1)) {
         return OOA_UNSUPPORTED;
     }
@@ -433,8 +439,7 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 #endif
 #endif
     std::bitset<256> selected;
-    if (c.required_flags == OOA_DTS_SELECT_OBJECTS) {
-        if (c.presentation != OOA_DTS_UHD_OBJECTS) return OOA_UNSUPPORTED;
+    if (c.required_flags & OOA_DTS_SELECT_OBJECTS) {
         if (c.struct_size < OOA_END_FIELD(ooa_dts_config, object_ids)) return OOA_ABI_MISMATCH;
         if (!c.object_count || c.object_count > OOA_DTS_MAX_OBJECT_IDS) return OOA_INVALID_ARGUMENT;
         for (uint32_t i = 0; i < c.object_count; ++i) {

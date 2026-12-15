@@ -162,9 +162,9 @@ class DtsCliTests(unittest.TestCase):
                               for u in row["updates"]], [(p, 0, n * 512, n * 512) for p in points])
         return frames
 
-    def check_point(self, step, azimuth, elevation):
+    def check_point(self, step, azimuth, elevation, gain=1):
         self.assertEqual(step["first"], step["last"])
-        self.assertEqual(step["first"]["gain"], 1)
+        self.assertEqual(step["first"]["gain"], gain)
         az, el = map(math.radians, (azimuth, elevation))
         position = (math.sin(az) * math.cos(el), math.cos(az) * math.cos(el), math.sin(el))
         for actual, expected in zip(step["first"]["position"], position):
@@ -606,6 +606,78 @@ class DtsCliTests(unittest.TestCase):
         self.assertEqual([[e["id"] for e in f["elements"]] for f in selected if f["type"] == "frame"],
                          [[1793]] * 4)
         self.invoke("inspect", movie, "--stream", "0", "--dts-object", "7", code=1)
+
+    def test_source_index_scope_and_auto(self):
+        option = "--dts-source-index"
+        for values in [(), ("unknown",), ("count", option, "last-index"), ("auto", "--dts-native-objects")]:
+            with self.subTest(values=values):
+                self.invoke("inspect", self.objects, option, *values, code=2)
+        self.invoke("tracks", self.objects, option, "count", code=2)
+        self.invoke("decode", self.objects, "--scene", "-o", self.wav, option, "count", code=2)
+        wrong = self.invoke("inspect", Path(__file__).with_name("c_api_room.ec3"), option, "auto", code=1)
+        self.assertFalse(wrong.stdout)
+
+        supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 26
+        self.assertIs(self.caps["dts_uhd_source_index"], supported)
+        if not supported:
+            # A readable, unambiguous file must still reject an unavailable override.
+            for mode in ("last-index", "count"):
+                self.assertFalse(self.invoke("inspect", self.objects, option, mode, code=1).stdout)
+        if not self.features["dts_uhd_objects"]:
+            return
+        control = self.invoke("inspect", self.objects)
+        self.assertEqual(self.invoke("inspect", self.objects, option, "auto").stdout, control.stdout)
+        source = self.work / "index-ambiguous.dtsuhd"
+        for options in ((), (option, "auto")):
+            refused = self.invoke("inspect", source, *options, code=1)
+            self.assertFalse(refused.stdout)
+            diagnostic = json.loads(refused.stderr.splitlines()[0])
+            self.assertEqual((diagnostic["status"], diagnostic["au"], diagnostic["byte"]), (-4, 0, 0))
+
+    def test_manual_source_index_and_panning(self):
+        if not self.caps["dts_uhd_source_index"]:
+            self.skipTest("requires source index selection")
+        source = self.work / "index-ambiguous.dtsuhd"
+        for mode, first, second in (("last-index", (0, 0), (0, -78)), ("count", (-27, 0), (0, 0))):
+            with self.subTest(mode=mode):
+                options = ("--dts-source-index", mode, "--dts-object", "7")
+                report = rows(self.invoke("inspect", source, *options).stdout)
+                self.assertEqual((report[0]["dts_source_index"], report[0]["dts_object_ids"]), (mode, [7]))
+                frames = [r for r in report if r["type"] == "frame"]
+                self.assertEqual([r["start_sample"] for r in frames], [0, 512, 1024])
+                for i, frame in enumerate(frames):
+                    self.assertEqual((frame["dts_available_ids"], frame["dts_active_ids"]), ([7, 11], [7]))
+                    self.assertEqual({e["id"]: (e["signals"], e["gain_smoothing"]) for e in frame["elements"]},
+                                     {1793: ([770], 0.9978), 1794: ([770], 0.9978)})
+                    updates = {u["element_id"]: u for u in frame["updates"]}
+                    self.check_point(updates[1793], *first)
+                    self.check_point(updates[1794], *second, gain=0 if i == 2 else 1)
+                if not self.features["scene_render"]:
+                    continue
+                rendered, _, pcm = self.render(source, "5.1", *options)
+                self.assertEqual(rendered[0], report[0])
+                self.assertEqual([len(plane) for plane in pcm], [1536] * 6)
+                # Slot 1 leaves at sample 1024. Its gain decays while slot 0
+                # continues to rise. Both slots reference the same signed ramp.
+                a, b = math.sin(math.radians(27)), math.sin(math.radians(3))
+                for n, samples in enumerate(zip(*pcm), 1):
+                    wave = source_pair(n - 1)[0]
+                    live = wave * (1 - 0.9978 ** n)
+                    fading = wave * (1 - 0.9978 ** min(n, 1024)) * 0.9978 ** max(0, n - 1024)
+                    if mode == "count":
+                        # Slot 0 lies between FL and C, slot 1 is at C.
+                        scale = live / math.hypot(a, b)
+                        expected = (scale * a, 0, scale * b + fading, 0, 0, 0)
+                        self.assertLess(max(abs(v - e) for v, e in zip(samples, expected)), 1e-7)
+                    else:
+                        # Remove the centre point to measure the other point's
+                        # constant-power, left/right symmetric projection below C.
+                        left, right, centre, lfe, sl, sr = samples
+                        self.assertEqual(lfe, 0)
+                        self.assertAlmostEqual(left, right, delta=1e-7)
+                        self.assertAlmostEqual(sl, sr, delta=1e-7)
+                        power = math.hypot(left, right, centre - live, sl, sr)
+                        self.assertAlmostEqual(power, abs(fading), delta=1e-7)
 
     def test_shared_object_mix_matches_solos(self):
         if not (self.caps["dts_uhd_object_selection"] and self.features["scene_render"]):

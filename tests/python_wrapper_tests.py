@@ -400,6 +400,35 @@ class WrapperTests(unittest.TestCase):
                 self.library.dts_reader(presentation="uhd_objects", object_ids=[7])
             self.assertEqual(failure.exception.status_name, "unsupported")
 
+    def test_uhd_source_index_options(self):
+        if self.library.abi < (1, 26) and not hasattr(self.library, "can_select_dts_uhd_source_index"):
+            self.skipTest("installed Python package predates UHD source index selection")
+        report = self.library.capability_report()
+        available = report["features"]["dts_uhd_objects"]
+        supported = available and self.library.abi >= (1, 26)
+        self.assertEqual(report["dts_uhd_source_index"], supported)
+        self.assertEqual(self.library.can_select_dts_uhd_source_index(), supported)
+        for mode in ("last_index", "count"):
+            self.assertEqual(self.library.can_select_dts_uhd_source_index(mode), supported)
+            with self.assertRaises(ValueError):
+                self.library.dts_reader(presentation="native_ace_v1", uhd_source_index=mode)
+        with self.assertRaises(ValueError):
+            self.library.dts_reader(presentation="uhd_objects", uhd_source_index="unknown")
+        with self.assertRaises(ValueError):
+            self.library.can_select_dts_uhd_source_index("unknown")
+        if not available:
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.dts_reader(presentation="uhd_objects", uhd_source_index="count")
+            self.assertEqual(missing.exception.feature, "dts_uhd_objects")
+            return
+        with patch.object(self.library, "abi", (1, 25)):
+            self.assertFalse(self.library.can_select_dts_uhd_source_index())
+            with self.library.dts_reader(presentation="uhd_objects", uhd_source_index="auto") as reader:
+                self.assertIs(reader.finish(), ooa.END)
+            with self.assertRaises(ooa.CapabilityError) as old:
+                self.library.dts_reader(presentation="uhd_objects", uhd_source_index="last_index")
+            self.assertEqual(old.exception.feature, "dts_uhd_source_index")
+
     def test_dts_native_ace_capability_and_options(self):
         report = self.library.capability_report()
         self.assertEqual(report["dts_native_ace"], self.library.can_decode_dts_native_ace())
@@ -834,6 +863,8 @@ class DtsReaderTests(unittest.TestCase):
                 cls.multipoint = (Path(directory) / "multipoint.dtsuhd").read_bytes()
                 cls.groups = (Path(directory) / "groups.dtsuhd").read_bytes()
                 cls.point_activity = (Path(directory) / "point-activity.dtsuhd").read_bytes()
+                if cls.library.abi >= (1, 26):
+                    cls.ambiguous = (Path(directory) / "index-ambiguous.dtsuhd").read_bytes()
 
     def require(self, feature, *, minor=8):
         if not self.features[feature] or self.library.abi[1] < minor:
@@ -1620,6 +1651,44 @@ class DtsReaderTests(unittest.TestCase):
                                  {shared: (770,), shared + 1: (770,), shared + 2: (770,), 1 + 11 * 256: (769,)})
                 with ooa.render.create_native(self.library, scene) as rebuilt:
                     self.assertEqual(rebuilt.copy(), scene)
+
+    def test_uhd_source_index_resolves_ambiguous_points(self):
+        self.require("dts_uhd_objects", minor=26)
+        with self.library.dts_reader(presentation="uhd_objects") as reader:
+            with self.assertRaises(ooa.Error) as ambiguous:
+                next(reader.decode([self.ambiguous]))
+            self.assertEqual(ambiguous.exception.status_name, "unsupported")
+
+        # Both widths consume the same bits. One lowers point 1 by 78
+        # degrees, the other shifts point 0 left by 27 degrees.
+        front = (0., 1., 0.)
+        down, left = math.radians(78), math.radians(27)
+        positions = {"last_index": (front, (0., math.cos(down), -math.sin(down))),
+                     "count": ((-math.sin(left), math.cos(left), 0.), front)}
+        for mode, expected in positions.items():
+            with self.subTest(mode=mode), self.library.dts_reader(
+                    presentation="uhd_objects", uhd_source_index=mode, object_ids=[7]) as reader:
+                frames = self.collect_dts(reader.decode([self.ambiguous]))
+                self.assertEqual(len(frames), 3)
+                for index, (_, info, scene) in enumerate(frames):
+                    self.assertEqual((info.available_ids, info.active_ids), ((7, 11), (7,)))
+                    self.assertEqual({e.id: e.signal_ids for e in scene.elements}, {1793: (770,), 1794: (770,)})
+                    states = {u.element_id: u.first for u in scene.updates}
+                    for slot, position in enumerate(expected):
+                        state = states[1793 + slot]
+                        self.assertLess(math.dist(state.position, position), 1e-6)
+                        self.assertEqual(state.gain, 0 if index == 2 and slot == 1 else 1)
+                    start = 512 * index
+                    wave = array.array("f", ((-1 if i & 2 else 1) * (9000 + i) / 32768
+                                             for i in range(start, start + 512)))
+                    self.assertEqual(scene.plane(770), wave)
+                # Clone before the first index is decoded. Both policy and
+                # object selection must survive reset and a partial sync AU.
+                reader.reset(epoch=8)
+                self.assertEqual(reader.push(self.ambiguous[:7]), (7, None))
+                with reader.clone(0) as copy:
+                    reader.close()
+                    self.assertEqual(self.collect_dts(copy.decode([self.ambiguous[7:]])), frames)
 
     def test_uhd_group_switches_survive_chunking_and_clone(self):
         self.require("dts_uhd_objects")

@@ -26,8 +26,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
            q.required_flags == OOA_DTS_HD_EXPANDED_SOURCES || native_core || q.required_flags == OOA_DTS_NATIVE_VQ ||
            q.required_flags == OOA_DTS_NATIVE_X96 || q.required_flags == OOA_DTS_NATIVE_HRA ||
            express || ace || xll)) &&
-        !(q.feature == OOA_CAP_DTS_UHD_OBJECTS &&
-          (q.required_flags & ~(scene_flags | OOA_DTS_SELECT_OBJECTS)) == 0) &&
+        !(q.feature == OOA_CAP_DTS_UHD_OBJECTS && dts_uhd_flags(q.required_flags & ~scene_flags)) &&
         !(q.feature == OOA_CAP_TRUEHD_DECODE && q.required_flags == OOA_TRUEHD_NATIVE_RATES) &&
         !(q.feature == OOA_CAP_TRUEHD_BINAURAL && q.required_flags == OOA_TRUEHD_CLONEABLE))
         return OOA_UNSUPPORTED;

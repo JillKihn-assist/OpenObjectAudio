@@ -74,7 +74,19 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## DTS 声道、DTS-HD 场景与 DTS-UHD
 
-`library.dts_reader(input_mode="byte_stream", presentation="auto", object_ids=None, epoch=0, start_sample=0, source_byte_offset=0, ace_prediction=None, ace_source_order=None, express_presentation=None)` 创建 `ooa.dts.DtsReader`。基础读取需要 ABI 1.8，按 ID 选择 UHD 对象需要 ABI 1.11，声道预卷需要 ABI 1.12。Python 默认按任意长度的非空分块读取裸流。使用 `input_mode="access_unit"` 时，每块须包含一个完整的访问单元（AU）。调用方负责容器解封装、选择预卷范围与裁剪时间线。
+`library.dts_reader()` 创建 `ooa.dts.DtsReader`。基础读取需要 ABI 1.8，按 ID 选择 UHD 对象需要 ABI 1.11，声道预卷需要 ABI 1.12。Python 默认按任意长度的非空分块读取裸流。使用 `input_mode="access_unit"` 时，每块须包含一个完整的访问单元（AU）。调用方负责容器解封装、选择预卷范围与裁剪时间线。
+
+```python
+with library.dts_reader(
+    input_mode="byte_stream", presentation="auto", object_ids=None,
+    epoch=0, start_sample=0, source_byte_offset=0,
+    ace_prediction=None, ace_source_order=None, express_presentation=None,
+    uhd_source_index="auto",
+) as reader:
+    for frame in reader.decode(ooa.read_chunks("input.dts")):
+        with frame:
+            print(frame.dts_info().profile)
+```
 
 | `presentation` | 所需能力 | 场景内容 |
 | --- | --- | --- |
@@ -271,7 +283,7 @@ DTS-UHD 的 `elements` 列出活跃点对象，每个元素按 `signal_ids` 绑�
 
 读取器在创建时复制选择，`reset()` 和 `clone()` 均保留它。每帧先仅启用所选 ID，再按码流规则展开活动组。组掩码的 0 位也会关闭直接选中的成员。当前帧缺席的 ID 对该帧没有贡献。多个活动对象可以共享同一 PCM 平面，各自使用独立的位置和增益。
 
-类型 7 在首次登记的索引范围内支持点的停用和恢复。点数为 2 的幂时，索引位宽须能从[对象元数据](formats/dts-uhd-objects.md)唯一确定。暂时停用的点保留元素，目标增益为零。同一对象的各点拥有独立的 `Element.id` 和运动轨迹，共享同一个信号 ID。通过 `scene.plane(element.signal_ids[0])` 可取得共用的 PCM 平面。
+类型 7 在首次登记的索引范围内支持点的停用和恢复。暂时停用的点保留元素，目标增益为零。同一对象的各点拥有独立的 `Element.id` 和运动轨迹，共享同一个信号 ID。通过 `scene.plane(element.signal_ids[0])` 可取得共用的 PCM 平面。
 
 ```python
 with library.dts_reader(presentation="uhd_objects") as reader:
@@ -285,6 +297,29 @@ with library.dts_reader(presentation="uhd_objects") as reader:
         for update in scene.updates:
             print(update.element_id, update.begin_sample, update.first.position, update.first.gain)
 ```
+
+#### 类型 7 的点索引位宽
+
+`uhd_source_index` 决定如何读取[多点对象](formats/dts-uhd-objects.md#单声道多点对象)的位置索引。`n` 是本次位置更新列出的点数。两种位宽只在 `n` 为 1、2、4、8、16、32 时有差别，例如两个点的索引可占 1 位或 2 位。
+
+| `uhd_source_index` | 读取规则 |
+| --- | --- |
+| `"auto"`（默认） | 在每个同步区间内自动判定。两种解释都成立时抛出 `ooa.Error`（`unsupported`），诊断消息为 `unsupported_dts_uhd_source_index_width` |
+| `"last_index"` | 按 `(n - 1).bit_length()` 读取。只有一个点时索引占 0 位 |
+| `"count"` | 按 `n.bit_length()` 读取。只有一个点时索引占 1 位 |
+
+已知编码器的位宽规则时，可在 `presentation="uhd_objects"` 下显式指定。两种规则都能读通的码流可能得到不同的空间位置。`reset()` 和 `clone()` 会保留显式规则与对象选择。
+
+```python
+if library.can_select_dts_uhd_source_index("last_index"):
+    with library.dts_reader(presentation="uhd_objects", object_ids=[7],
+                            uhd_source_index="last_index") as reader:
+        for frame in reader.decode(ooa.read_chunks("objects.dtsuhd")):
+            with frame:
+                print([u.first.position for u in frame.copy().updates])
+```
+
+ABI 1.26 起，`library.can_select_dts_uhd_source_index("last_index")` 和 `library.can_select_dts_uhd_source_index("count")` 可分别查询两种规则。无参数调用与 `library.capability_report()["dts_uhd_source_index"]` 一致，两种均支持时返回 `True`。旧版 DTS-UHD 库仍可使用 `"auto"`，显式指定会抛出 `ooa.CapabilityError`（`feature="dts_uhd_source_index"`）。无效规则或在其他呈现中显式指定规则会抛出 `ValueError`。
 
 ### DTS 分块读取与重置
 
@@ -484,5 +519,7 @@ ACE 测试使用[自写码流和独立余弦求和参考](../tests/dts_ace.py)�
 ABI 1.24 测试在八节目 ExSS 中分别选择节目 0 和 7，连续两个 AU 的资产存放顺序相反。以单独解码的 48 kHz 5.1 和 24 kHz 立体声为参考，逐样本核对连续解码和重置、预卷、半包克隆后的输出。
 
 ABI 1.25 测试使用 48 kHz 立体声、5.1、7.1 和 96 kHz 立体声独立 XLL。测试核对各声道的有符号斜坡、等待静音和两次换流的淡入，并在预卷和接收半个 AU 后克隆，比较续读与连续解码的元数据和 PCM。
+
+ABI 1.26 测试使用一段有两种合法解读的类型 7 位置数据。按 `"last_index"` 读取时，第二个点的仰角为 −78°。按 `"count"` 读取时，第一个点的方位角为 −27°。两种解读共享相同的 PCM。测试还核对点停用时的增益、对象 ID 筛选、重置和克隆。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。
