@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/dts/core.hpp"
 #include "fixtures/dts_xll_buffer.hpp"
+#include "fixtures/dts_xll_ma.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -127,36 +128,6 @@ void mixed_precision() {
     }
 }
 
-// TS 102 114 Table 8-4. In the stereo fixture the zero bits after the
-// speaker mask also encode two direct bands with no prediction or split.
-void add_upper_band(Bytes& body) {
-    // Extend the two 16-bit low-band NAVI entries and replace their CRC.
-    constexpr unsigned header = 12;
-    Bits navi;
-    navi.data.assign(body.begin() + header, body.begin() + header + 4);
-    navi.count = 32;
-    body.erase(body.begin() + header, body.begin() + header + 6);
-    for (unsigned block : {0u, 1u}) {
-        Bits data;
-        if (block) data.put(1, 1); // Reuse the first segment's parameters.
-        else { data.put(2, 2); data.put(5, 0); data.put(5, 15); }
-        for (unsigned ch : {2u, 3u})
-            for (unsigned i = 0; i < 512; ++i) {
-                const int v = sample(ch, block * 512 + i);
-                data.put(16, static_cast<unsigned>(v < 0 ? -2 * v - 1 : 2 * v));
-            }
-        if (!block) {
-            data.put(5, 31);
-            for (unsigned ch : {4u, 5u})
-                for (unsigned i = 0; i < 7; ++i) data.put(32, static_cast<unsigned>(sample(ch, i)));
-        }
-        navi.put(16, static_cast<unsigned>(data.data.size()) - 1);
-        body.insert(body.end(), data.data.begin(), data.data.end());
-    }
-    navi.crc();
-    body.insert(body.begin() + header, navi.data.begin(), navi.data.end());
-}
-
 // FNV-1a over interleaved Q23 words. FFmpeg 9.1 +bitexact decodes the
 // residual directly at 96 and 192 kHz. For each other clock, decode the
 // same Core with an embedded X96 ending at band 31, add the resulting
@@ -181,14 +152,7 @@ void double_rate_bed() {
         for (const bool upper : {false, true}) {
             const unsigned code = xll_code + upper;
             const auto make_au = [&](bool residual) {
-                Bytes body;
-                append_sets(body, {{2, 0, 6, residual}}, 24, false, {}, sample, code, 512);
-                if (upper) add_upper_band(body);
-                const auto xll = xll_frame(body, 1, false, 9);
-                const auto hd = wrap_xll(xll, 2, 24, true, true, 512, true, 0, code, reference_clock);
-                auto au = core(192, false, 16, core_code);
-                au.insert(au.end(), hd.begin(), hd.end());
-                return au;
+                return ma::high_rate_bed(core_code, code, reference_clock, upper, residual);
             };
             const auto verify_bed = [&](const DtsPcmResult& bed) {
                 CHECK(bed && bed.profile == DtsPcmProfile::hd_ma && !bed.compatibility_fallback);

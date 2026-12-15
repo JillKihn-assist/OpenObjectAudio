@@ -453,8 +453,12 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
             }
         }
         if (dts.written_size >= offsetof(ooa_dts_info, hd_au_flags) + sizeof(dts.hd_au_flags)) {
-            row["hd_static_fields"] = bool(dts.hd_au_flags & OOA_DTS_HD_STATIC_FIELDS);
-            row["hd_core_residual"] = bool(dts.hd_au_flags & OOA_DTS_HD_CORE_RESIDUAL);
+            // These flags describe HD object frames. A channel-only
+            // presentation does not report which XLL channels use Core.
+            if (dts.hd_declarations || dts.profile != OOA_DTS_HD_MA) {
+                row["hd_static_fields"] = bool(dts.hd_au_flags & OOA_DTS_HD_STATIC_FIELDS);
+                row["hd_core_residual"] = bool(dts.hd_au_flags & OOA_DTS_HD_CORE_RESIDUAL);
+            }
             if (standalone_xll) {
                 row["base_decoded"] = bool(info.base_decoded);
                 row["xll_muted"] = bool(dts.hd_au_flags & OOA_DTS_HD_XLL_MUTED);
@@ -631,6 +635,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
         if (sample || hd) source_end = info.source_byte_offset + used;
         if (!consume) {
             if ((config.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 && info.intent == OOA_BASE_AUDIO) ||
+                (config.presentation == OOA_DTS_NATIVE_XLL_CORE_V1 && dts.compatibility_fallback) ||
                 (standalone_xll && !info.base_decoded) || (has_uhd_pbr(dts) && dts.uhd_pbr.muted))
                 continue;
             if (!hd || options.hd->kind != DtsHdKind::objects) {

@@ -463,6 +463,9 @@ if(OOA_CLI_BOOST_PREFIX)
             add_test(NAME ooa.dts_core_container COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/dts_core_container.py"
                 $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_streams> $<TARGET_FILE:ooa_dts_host_fixture>)
+            add_test(NAME ooa.dts_ma_container COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/dts_ma_container.py"
+                $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_streams> $<TARGET_FILE:ooa_dts_host_fixture>)
             add_test(NAME ooa.dts_xll_buffer_cli COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/dts_xll_buffer_cli.py"
                 $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_streams> $<TARGET_FILE:ooa_dts_host_fixture>)

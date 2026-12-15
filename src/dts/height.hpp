@@ -5,6 +5,10 @@
 
 namespace ooa::dts {
 
+inline bool height_prefix(const DtsXllFrame& frame) {
+    return frame.aligned_tail_word == 0x02000850;
+}
+
 struct HeightResult {
     bool present{}; // Complete fixed-layout 7.1.4 extension.
     std::string_view error{}; // Empty when the extension is absent or valid.

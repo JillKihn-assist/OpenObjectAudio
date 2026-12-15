@@ -124,8 +124,8 @@ build-core/ooa_streams decode dts-xll-core audio.dtshd bed.f32le --preroll 1
 | `OOA_DTS_NATIVE_ES_V1` | `ooa_streams decode dts-es` | ABI 1.19，解出独立后中置，摘要为 `native_es` |
 | `OOA_DTS_NATIVE_96_24_V1` | `ooa_streams decode dts-96-24` | ABI 1.19，使用 D.9 与 VQ 表，摘要为 `native_96_24` |
 | `OOA_DTS_NATIVE_HRA_V1` | `ooa_streams decode dts-hra` | ABI 1.20，使用含 D.2.2 的标准表和 VQ 表，摘要为 `native_hra` |
-| `OOA_DTS_NATIVE_XLL_CORE_V1` | `ooa_streams decode dts-xll-core` | 完整 XLL 主床，摘要为 `native_xll_core` |
-| `OOA_DTS_NATIVE_FIXED_HEIGHTS_V1` | `ooa_streams decode dts-fixed-heights` | [固定 7.1.4](#固定-714-的数值规则)，摘要为 `native_fixed_heights`。缺少四路高度扩展时返回错误 |
+| `OOA_DTS_NATIVE_XLL_CORE_V1` | `ooa_streams decode dts-xll-core` 或 `ooa render --dts-native-xll-core` | 完整 XLL 主床，摘要为 `native_xll_core` |
+| `OOA_DTS_NATIVE_FIXED_HEIGHTS_V1` | `ooa_streams decode dts-fixed-heights` 或 `ooa render --dts-native-fixed-heights` | [固定 7.1.4](#固定-714-的数值规则)，摘要为 `native_fixed_heights`。缺少四路高度扩展时返回错误 |
 | `OOA_DTS_NATIVE_HD_OBJECTS_V1` | 完整 CLI 的 `ooa inspect` 或 `ooa render` 加 `--dts-native-objects` | [HD Objects v1](#dts-hd-objects-v1) 及扩展源。沿用逐点逆折叠和位置估算规则 |
 
 以上呈现均要求每个 AU 带可解码的 Core，遇到不支持的编码工具时停止。无 Core 的独立 XLL 主床使用下节入口。各呈现的能力查询见[宿主接口](../HOST_API.md#dts-的-c-接口)。
@@ -187,6 +187,21 @@ ooa render song.mp4 --dts-native-96-24 --target 2.0 --ranges cuts.tsv -o excerpt
 每行区间以导出时钟的起始样本、样本数两列表示。双耳目标限 48 kHz。索引保留当前解码器与渲染器的快照，可逆序读取或多次读取同一段。
 
 [文件测试](../../tests/dts_core_container.py)覆盖同一 Matroska Block 内多个包和多个 AU、跨终止帧的 DiscardPadding，以及普通和分片 MP4 的剪辑。MP4 的 `dtsc` 入口按 [TS 102 114 表 E-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=282) 核对 `ddts` 的构造号 1、2、4，帧时长和采样率采用完整呈现。分片 MP4 限每个样本一个固定时长 AU。变长终止帧的文件验证覆盖裸流与 MKV。
+
+### 带 Core 的无损声道床与固定高度
+
+`ooa tracks` 区分 MA 声道床、固定 7.1.4 和动态对象。若 XLL 跨包，读取器先按同步偏移和声明的延迟拼出首个完整帧，辨认扩展类型，再从轨道起点用对应解码器试解。扩展校验失败的轨道会给出诊断。固定高度的 `channels` 为 12，包含四路独立恢复的高度信号。显式选择主床可以单独导出同一音轨中的兼容混音。
+
+```sh
+ooa tracks movie.mkv
+ooa inspect movie.mkv --stream 1 --dts-native-xll-core
+ooa render movie.mkv --stream 1 --dts-native-xll-core --target 7.1 -o bed.wav
+ooa render movie.mkv --stream 1 --dts-native-fixed-heights --target 7.1.4 -o heights.wav
+```
+
+两种呈现均支持裸流、MKV、普通和分片 MP4。MP4 的 `dtsh` 按[表 E-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=282) 校验构造号 14、15、16（Core、内嵌 XCh、内嵌 X96 分别搭配 XLL）、帧时长及 XLL 声道组。容器时钟描述完整资产，编辑和跳转按选定呈现的输出采样率计算。对同一段 512 个 48 kHz Core 样本，96/24 输出 1,024 个 96 kHz 样本，双频带 MA 输出 2,048 个 192 kHz 样本。
+
+`ooa capabilities` 分别给出 `dts_native_xll_core_seek` 和 `dts_native_fixed_heights_seek`，双耳对应后缀为 `_binaural_seek`，限 48 kHz。原生索引保存读取器和渲染器快照。[文件测试](../../tests/dts_ma_container.py)核对多段编辑、逆序与重复读取、起始等待和错误轨道声明。固定高度或高采样率主床若需先等待 XLL，使用宿主 `dts_preroll` 或 `ooa_streams decode` 的 `--preroll N` 覆盖等待期。
 
 ## XLL 跨包缓冲
 
@@ -377,7 +392,7 @@ ooa render movie.mp4 --stream 1 --dts-hd-objects --target binaural \
   --ranges excerpts.txt --interval 24000 --max-checkpoints 128 --output excerpts.wav
 ```
 
-目录的 `probe=first_access_unit` 表示首个 AU 已经由 `dts_profile_option` 指示的读取器解码。声明 XLL 缓冲的 Core 轨优先试用原生对象读取器。若有起始等待，`probe=first_lossless_access_unit` 表示已读到首个完整对象帧。对象轨的 `channels` 取该帧的兼容声道数，HRA 的 `channels` 来自解码后的声道床。实际场景的各条信号与点对象见 `inspect`，输出声道见渲染报告。完整扫描还会校验后续的时钟、绑定和扩展。容器需能由固定的 FFmpeg 后端解封装。部分带 IAMF 伴随轨的 MP4 会在打开时失败。
+目录的 `probe=first_access_unit` 表示首个 AU 已经由 `dts_profile_option` 指示的读取器解码。声明 XLL 缓冲的对象轨优先试用原生对象读取器。若有起始等待，`probe=first_lossless_access_unit` 表示已解出首个完整 XLL 帧。对象轨的 `channels` 取该帧的兼容声道数，HRA 的 `channels` 来自解码后的声道床。实际场景的各条信号与点对象见 `inspect`，输出声道见渲染报告。完整扫描还会校验后续的时钟、绑定和扩展。容器需能由固定的 FFmpeg 后端解封装。部分带 IAMF 伴随轨的 MP4 会在打开时失败。
 
 - **MKV** 支持一个包内多个完整 AU，以及 Xiph、EBML 和定长分帧。按整块分配 `DiscardPadding`，保留范围与轨道 `CodecDelay` 之后的样本取交集。`source_byte` 按拼接后的编码流计数，`packet_position` 和 `packet_offset` 分别给出块位置和解封装包内偏移。区间导出要求包字节能在原文件中定位。去头压缩等需要解封装器重建字节的输入可顺序读取。
 - **MP4 和 MOV** 支持依次排列、互不重叠的 1 倍速媒体段。编辑起点用媒体时钟，时长用电影时钟。按两个绝对端点向上取整至 PCM 样本。末段允许小于一个电影刻度的时长取整。普通和分片文件都校验编辑范围。`source_byte` 为文件偏移。分片要求每个样本一个完整 AU，媒体时钟能以整数刻度表示其时长，例如 48 kHz 下的 512 样本与 96 kHz 下的 1,024 样本在 90 kHz 时钟下均为 960 刻度。44.1 或 88.2 kHz 轨可用 44.1 kHz 媒体时钟，两种帧都对应 512 刻度。
@@ -517,6 +532,12 @@ ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-dir
 ## 复验
 
 默认的 C++ 测试用自写比特流检查分帧、CRC、残差、声道身份、恢复与重置。`tests/streams_oracle.py` 可用单独安装的 FFmpeg 命令行生成 Core 信号，比较 PCM 与压缩载波。该工具仅在运行对照时使用。
+
+[带 Core 的 XLL 对照](../../tests/dts_ma_reference.py)使用自写码流和外部 FFmpeg 9.1 的 `+bitexact` 输出。按扬声器身份重排后，七条流的 54,272 个声道样本逐字节一致。固定高度样例只比较 7.1 主床。另两条流的起播各相差一个 AU。首帧使用中置残差时，FFmpeg 在 AU 0 输出 Core。同步字后拆包且声明等待一帧时，FFmpeg 在 AU 1 仍输出 Core。测试对照独立的 Core 解码结果，分别用已知整数差值和完整 XLL 流验证 OOA 在这两帧上的输出，其余 AU 逐字节一致。
+
+```sh
+python3 -B tests/dts_ma_reference.py build-core/ooa_streams build-core/ooa_dts_host_fixture
+```
 
 原生 Core 的参考测试使用外部 FFmpeg 进程，运行时解码库可独立构建。`--native` 的语料对照使用同一套测量表构建。
 

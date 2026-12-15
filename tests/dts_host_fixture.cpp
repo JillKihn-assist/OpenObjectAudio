@@ -3,6 +3,7 @@
 #include "fixtures/dts_xbr.hpp"
 #include "fixtures/dts_xch.hpp"
 #include "fixtures/dts_xll_standalone.hpp"
+#include "fixtures/dts_xll_ma.hpp"
 #include "fixtures/dts_xxch.hpp"
 #include "fixtures/dts_uhd_object_stream.hpp"
 #include "fixtures/dts_uhd_multipoint.hpp"
@@ -270,6 +271,40 @@ int main(int argc, char** argv) {
     mode1::append(prefetched, pbr::packet(base, xll.subspan(100), {.sync = false}));
     write("d4-pbr-prefetch.dts", prefetched, 1);
     const auto independent = standalone::waveform(2, 0);
+    // Each AU spans 512 Core samples. The first full-rate pair
+    // warms the filter for the residual on the second, inherited AU.
+    for (auto [rate, base_code, code, ref] : {std::tuple{32000u, 3u, 3u, 0u},
+                                            std::tuple{44100u, 8u, 7u, 1u},
+                                            std::tuple{48000u, 13u, 13u, 2u}}) {
+        for (bool upper : {false, true}) {
+            Bytes stream;
+            for (unsigned n = 0; n < 3; ++n)
+                mode1::append(stream, ma::high_rate_bed(base_code, code + upper, ref, upper, n == 1, n == 0));
+            write("ma-" + std::to_string(rate * (upper ? 4 : 2)) + ".dts", stream, 1);
+        }
+    }
+    Bytes smoothed, ordinary;
+    std::array<Bytes, 4> packets;
+    for (unsigned i = 0; i < packets.size(); ++i) {
+        packets[i] = pbr::packet(core(), standalone::waveform(2, i, i == 2), {.channels = 2});
+        mode1::append(ordinary, packets[i]);
+    }
+    for (const auto& packet : pbr::split(packets, 2, 4)) mode1::append(smoothed, packet);
+    write("ma-stereo.dts", ordinary, 1);
+    write("ma-split.dts", smoothed, 1);
+    Bytes es_bed, x96_bed, x96_upper;
+    const auto upper_pair = ma::high_rate_bed(13, 14, 2, true, false);
+    for (unsigned i = 0; i < 3; ++i) {
+        mode1::append(es_bed, pbr::packet(xch(i), standalone::waveform(8, i)));
+        mode1::append(x96_bed, pbr::packet(x96_frame(i), standalone::waveform(1, i, false, true),
+                                          {.channels = 1, .rate_code = 13}));
+        mode1::append(x96_upper, pbr::packet(x96_frame(i), pbr::payload(upper_pair),
+                                            {.channels = 2, .rate_code = 14}));
+    }
+    write("ma-xch.dts", es_bed, 1);
+    write("ma-x96.dts", x96_bed, 1);
+    write("ma-x96-upper.dts", x96_upper, 1);
+
     write("xll-stereo.dts", pbr::packet({}, independent, {.channels=2}), 1);
     write("xll-short.dts", pbr::packet({}, pbr::View(independent).first(8), {.channels=2}), 1);
     write("xll-residual.dts", pbr::packet({}, standalone::waveform(2, 0, true), {.channels=2}), 1);

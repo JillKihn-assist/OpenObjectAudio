@@ -63,7 +63,10 @@ inline Bytes packet(View core, View data, Header h = {}) {
         b.put(3, 0);
     }
     b.put(2, 0); b.put(2, core.empty() ? 1 : 0);
-    if (!core.empty()) b.put(12, (core[10] & 0xf0) == 0x10 ? 0x209 : 0x201);
+    if (!core.empty()) {
+        const auto extension = core[10] & 0xf0;
+        b.put(12, extension == 0x10 ? 0x209 : extension == 0x50 ? 0x205 : 0x201);
+    }
     b.put(width, n - 1); b.put(1, h.sync);
     if (h.sync) {
         const auto delay_bits = std::bit_width(h.delay | 1u);

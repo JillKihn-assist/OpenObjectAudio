@@ -399,8 +399,9 @@ void check_dts_clock(Box track, const TrackClock& clock) {
     if (table.field(4, 4) != 1) throw std::runtime_error("expected one DTS-HD sample description");
     table.begin += 8;
     const bool multiple = clock.first_asset_rate != 0;
-    auto entry = clock.core_construction ? child(table, "dtsc") :
-                 clock.xll_groups ? child(table, "dtsl") : multiple ? child(table, "dtsh") : child(table, "dtse");
+    const bool core_xll = clock.core_construction && clock.xll_groups;
+    auto entry = multiple || core_xll ? child(table, "dtsh") : clock.core_construction ? child(table, "dtsc") :
+                 clock.xll_groups ? child(table, "dtsl") : child(table, "dtse");
     if (entry.end - entry.begin < 28) throw std::runtime_error("truncated DTS-HD sample entry");
     entry.begin += 28; // AudioSampleEntry
     const auto ddts = entry.next("ddts");

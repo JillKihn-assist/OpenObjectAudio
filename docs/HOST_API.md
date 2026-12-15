@@ -44,7 +44,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | `OOA_DTS_NATIVE_XLL_V1` | `OOA_CAP_DTS_DECODE`，单独查询 `OOA_DTS_NATIVE_XLL` | [独立 XLL](#独立-xll-声道床)，`profile` 为 `OOA_DTS_HD_MA` |
 | `OOA_DTS_NATIVE_CORE_V1` | `OOA_CAP_DTS_DECODE`，单独查询 `OOA_DTS_NATIVE_CORE` | 原生 Core 具名声道，交付 `OOA_BASE_AUDIO` |
 | `OOA_DTS_NATIVE_MONO_A_V1`、`OOA_DTS_NATIVE_MONO_B_V1` | ABI 1.41 且 `OOA_DTS_NATIVE_CORE` 可用 | AMODE 1 的 A 或 B 节目，交付中置和可选的独立 LFE |
-| `OOA_DTS_NATIVE_XLL_CORE_V1` | 同上 | 原生 XLL 主床，支持按声道身份合成 Core 差值，交付 `OOA_BASE_AUDIO` |
+| `OOA_DTS_NATIVE_XLL_CORE_V1` | ABI 1.17，`OOA_CAP_DTS_DECODE` 查询 `OOA_DTS_NATIVE_CORE` | 原生 XLL 主床，支持按声道身份合成 Core 差值，交付 `OOA_BASE_AUDIO` |
 | `OOA_DTS_NATIVE_FIXED_HEIGHTS_V1` | 同上 | 原生固定 7.1.4，交付 `OOA_BASE_AUDIO`。要求逐帧还原四路高度 |
 | `OOA_DTS_NATIVE_HD_OBJECTS_V1` | 同上 | 从原生 XLL 主床分离 HD 点对象，包含扩展对象源，交付 `OOA_COMPLETE_SCENE` |
 | `OOA_DTS_NATIVE_ES_V1` | `OOA_CAP_DTS_DECODE`，单独查询 `OOA_DTS_NATIVE_XCH` | XCh 独立后中置，`profile` 为 `OOA_DTS_ES` |
@@ -242,7 +242,7 @@ ABI 1.16 在 `ooa_dts_info.hd_au_flags` 中逐帧报告两项信息。宿主在�
 
 ### DTS-HD 的 C++20 索引
 
-安装的 [`ooa/dts_seek.hpp`](../include/ooa/dts_seek.hpp) 提供 `ooa::DtsHdSeekIndex`。DCA 对象呈现使用 ABI 1.16，`OOA_DTS_NATIVE_HD_OBJECTS_V1` 使用 ABI 1.17。原生 Core 索引使用 ABI 1.18，ES 与 96/24 使用 ABI 1.19，双单声道与终止帧使用 ABI 1.41。原生 HRA 使用 ABI 1.20，Express 默认使用 ABI 1.21，显式指定节目使用 ABI 1.24，内嵌立体声使用 ABI 1.40，独立 XLL 使用 ABI 1.25。在工作线程通过 `OOA_CAP_DTS_DECODE` 确认所选呈现。另用 `OOA_SCENE_CLONEABLE` 查询目标的 `OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。构造函数接收场景渲染配置、HD 读取配置、检查点间隔和数量上限。读取配置使用 `OOA_ACCESS_UNIT`，epoch 由渲染配置指定。HD 对象为 48 kHz。HRA 用 `OOA_DTS_NATIVE_HRA_V1`，按解码时钟设置渲染采样率，普通声道床为 44.1 或 48 kHz，带 X96 的声道床分别为 88.2 或 96 kHz。Express 用 `OOA_DTS_NATIVE_EXPRESS_V1`，按所选节目的采样率创建索引，检查点保留音调尾部、预测、重叠和低频历史。双耳目标限 48 kHz。HRA 的检查点保存读取器与渲染器快照，包含后环绕预测、合成滤波及低频历史。按解码顺序调用 `append(offset, au)`，结束时调用 `finish()`。
+安装的 [`ooa/dts_seek.hpp`](../include/ooa/dts_seek.hpp) 提供 `ooa::DtsHdSeekIndex`。DCA 对象呈现使用 ABI 1.16，`OOA_DTS_NATIVE_HD_OBJECTS_V1` 使用 ABI 1.17。原生 Core、[带 Core 的 XLL 主床和固定 7.1.4](formats/dts.md#带-core-的无损声道床与固定高度)索引使用 ABI 1.18，要求读取器支持 `OOA_DTS_NATIVE_CORE | OOA_SCENE_CLONEABLE`。ES 与 96/24 使用 ABI 1.19，双单声道与终止帧使用 ABI 1.41。原生 HRA 使用 ABI 1.20，Express 默认使用 ABI 1.21，显式指定节目使用 ABI 1.24，内嵌立体声使用 ABI 1.40，独立 XLL 使用 ABI 1.25。在工作线程通过 `OOA_CAP_DTS_DECODE` 确认所选呈现。另用 `OOA_SCENE_CLONEABLE` 查询目标的 `OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。构造函数接收场景渲染配置、HD 读取配置、检查点间隔和数量上限。读取配置使用 `OOA_ACCESS_UNIT`，epoch 由渲染配置指定。HD 对象为 48 kHz。HRA 用 `OOA_DTS_NATIVE_HRA_V1`，按解码时钟设置渲染采样率，普通声道床为 44.1 或 48 kHz，带 X96 的声道床分别为 88.2 或 96 kHz。Express 用 `OOA_DTS_NATIVE_EXPRESS_V1`，按所选节目的采样率创建索引，检查点保留音调尾部、预测、重叠和低频历史。双耳目标限 48 kHz。HRA 的检查点保存读取器与渲染器快照，包含后环绕预测、合成滤波及低频历史。按解码顺序调用 `append(offset, au)`，结束时调用 `finish()`。
 
 `read(start, count, epoch, read_at, visit)` 使用相对首个 AU 的样本序号。容器编辑由宿主处理。传给 `read_at` 的偏移沿用 `append` 的值，允许离散的文件位置。它与读取配置的连续字节起点分开。回调恰好填写一个完整 AU。输出回调与下文的 UHD 索引一致。
 
@@ -713,7 +713,7 @@ CLI 的原生扬声器目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1
 
 双耳渲染按 256 样本分块。CLI 补偿 255 个样本的渲染延迟（`segment.delay_samples` 和 `delay_compensated=true`），WAVE 与同一输入的原生扬声器输出等长。裸流保留解码器的前导和尾部时长，容器取 `codec_valid` 与包裁剪区间的交集。`frame.render` 保留 C 接口返回的帧时钟与有效区间。每块 PCM 的首样本对应源时钟上的 `start_sample - delay_samples`，所以 `written` 可包含上一帧的样本。每次配置结束时，`tail.samples` 记录渲染器实际排空的长度，`tail.written` 只列出补齐导出范围所需的切片。
 
-`ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。AC-3/E-AC-3 的 `codec_supported` 表示编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。DTS-UHD 和 DTS-HD 轨试解首个访问单元时报告 `probe=first_access_unit`。原生 HD 对象或独立 XLL 有起始等待时试解到首个实际 XLL 输出帧并报告 `probe=first_lossless_access_unit`。DTS-HD 的 `dts_profile_option` 给出可传给 `inspect` 或 `render` 的读取选项。`channels` 对独立 XLL、HRA 与 Express 表示解码声道数，对 HD 对象表示兼容声道床的声道数。MOV 和 MP4 的 DTS 轨缺少可核对的资产声明和解码结果时，`channels` 为 `null`。
+`ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。AC-3/E-AC-3 的 `codec_supported` 表示编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。DTS-UHD 和 DTS-HD 轨试解首个访问单元时报告 `probe=first_access_unit`。原生 HD 对象、带 Core 的 MA 主床或独立 XLL 有起始等待时试解到首个实际 XLL 输出帧并报告 `probe=first_lossless_access_unit`。DTS-HD 的 `dts_profile_option` 给出可传给 `inspect` 或 `render` 的读取选项。`channels` 对 MA 主床、固定高度、独立 XLL、HRA 与 Express 表示解码声道数，对 HD 对象表示兼容声道床的声道数。MOV 和 MP4 的 DTS 轨缺少可核对的资产声明和解码结果时，`channels` 为 `null`。
 
 [Core 轨道](formats/dts.md#core-文件选轨和跳转)按实际码流区分普通声道、内嵌 XCh 与 X96。双单声道的 `dts_mono_options` 列出两个独立选项，`channels` 表示每个选项的输出声道数。解码终止帧时，`inspect` 报告 `core_padding_samples`。
 

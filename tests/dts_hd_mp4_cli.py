@@ -196,7 +196,10 @@ class DtsHdMp4Tests(unittest.TestCase):
         data, offsets = movie(fixed, late, fragmented=True, fragment_size=2)
         self.source.write_bytes(data)
         catalog = self.invoke("tracks", self.source)
-        self.assertEqual([r["codec_supported"] for r in catalog], [False, True])
+        self.assertEqual([r["codec_supported"] for r in catalog], [self.caps["dts_native_core"], True])
+        if self.caps["dts_native_core"]:
+            self.assertEqual((catalog[0]["dts_profile_option"], catalog[0]["channels"]),
+                             ("--dts-native-fixed-heights", 12))
         self.report.write_bytes(b"previous report")
         err = self.invoke("inspect", self.source, OBJECTS, "--stream", "1", "--overwrite", "-o", self.report,
                           reject=True)

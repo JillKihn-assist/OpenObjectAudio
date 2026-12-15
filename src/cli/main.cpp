@@ -58,9 +58,14 @@ constexpr DtsHdProfile express_stereo{"dts-native-express-stereo", "dts_native_e
                                      OOA_DTS_NATIVE_EXPRESS_STEREO_V1, DtsHdKind::express};
 constexpr DtsHdProfile native_xll{"dts-native-xll", "dts_native_xll_v1", "Native standalone DTS-HD XLL", 25,
                                  OOA_DTS_NATIVE_XLL, OOA_DTS_NATIVE_XLL_V1, DtsHdKind::xll};
+constexpr DtsHdProfile native_ma{"dts-native-xll-core", "dts_native_xll_core_v1", "Native DTS-HD MA bed", 17,
+                                 OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_XLL_CORE_V1, DtsHdKind::ma};
+constexpr DtsHdProfile native_heights{"dts-native-fixed-heights", "dts_native_fixed_heights_v1",
+                                      "Native DTS:X fixed 7.1.4", 17, OOA_DTS_NATIVE_CORE,
+                                      OOA_DTS_NATIVE_FIXED_HEIGHTS_V1, DtsHdKind::fixed_heights};
 constexpr DtsHdProfile dts_hd_profiles[] = {hd_mode1, hd_objects, native_objects, native_core, mono_a, mono_b,
                                            native_es, native_x96, native_hra, native_express,
-                                           express_stereo, native_xll};
+                                           express_stereo, native_xll, native_ma, native_heights};
 
 struct Options {
     std::string command, input, output, target;
@@ -88,7 +93,8 @@ void usage() {
                  "--output FILE.wav [--overwrite]\n"
                  "DTS_PROFILE: --dts-native-core | --dts-native-mono-a | --dts-native-mono-b | --dts-native-es | "
                  "--dts-native-96-24 | --dts-hd-mode1 | --dts-hd-objects | --dts-native-objects | --dts-native-hra | "
-                 "--dts-native-express | --dts-native-express-stereo | --dts-native-xll\n"
+                 "--dts-native-express | --dts-native-express-stereo | --dts-native-xll | "
+                 "--dts-native-xll-core | --dts-native-fixed-heights\n"
                  "--dts-hd-mode1 selects the experimental OOA Mode 1 v1 model for DTS-HD "
                  "(7.1.4 bed and point objects).\n"
                  "--dts-hd-objects selects experimental OOA HD Objects v1 for DTS-HD, adding 5.1 with one point\n"
@@ -98,6 +104,8 @@ void usage() {
                  "--dts-native-objects selects the native Core and XLL decoders for HD objects.\n"
                  "--dts-native-hra selects a 44.1 or 48 kHz DTS-HD High Resolution bed (88.2 or 96 kHz with X96).\n"
                  "--dts-native-xll selects a standalone DTS-HD lossless bed without a Core substream.\n"
+                 "--dts-native-xll-core decodes the DTS-HD MA bed using the Core reference where required.\n"
+                 "--dts-native-fixed-heights requires the verified four-channel height extension for 7.1.4.\n"
                  "--dts-native-express [--presentation N] selects an ExSS 0 DTS Express channel bed.\n"
                  "--dts-native-express-stereo [--presentation N] selects the asset's embedded stereo pair.\n"
                  "For multiple presentations or assets, select a zero-based presentation (0-7).\n"
@@ -490,7 +498,9 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
     if (!compat && !native && !hra && !express && !xll) return;
     try {
         DtsHdInput hd(path, stream);
-        const auto unit = dts_hd_unit(hd.next());
+        auto unit = dts_hd_unit(hd.next());
+        if (unit.kind == DtsHdKind::pending_xll)
+            unit.kind = first_xll_presentation(path, stream);
         if (unit.requires_presentation())
             return describe_express_presentations(path, api, hd, unit.presentations, row);
         // Object tracks advertise the compatibility mix. Channel readers expose the decoded bed.
@@ -509,7 +519,8 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
         if (unit.buffered_xll && native) compat = nullptr;
         // The two mono selections share the same coding and layout. No
         // programme is the default for a host that has not selected one.
-        for (const auto *profile : {compat, native, hra, xll, core, available(mono_a),
+        for (const auto *profile : {compat, native, hra, xll, available(native_ma), available(native_heights),
+                                    core, available(mono_a),
                                     available(native_es), available(native_x96)}) {
             if (!profile || unit.kind != profile->kind) continue;
             try {
@@ -739,7 +750,7 @@ bool scene_adapt_bed_supported(const ooa_api_v1 &api) {
 }
 #ifdef OOA_CLI_DTS
 bool dts_hd_seek_supported(const ooa_api_v1 &api, bool binaural, const DtsHdProfile &profile = hd_objects) {
-    const bool core = profile.kind == DtsHdKind::core || profile.kind == DtsHdKind::dual_mono;
+    const bool core = profile.query_flag == OOA_DTS_NATIVE_CORE && profile.kind != DtsHdKind::objects;
     const uint32_t flags = core || profile.kind == DtsHdKind::xll ? OOA_SCENE_CLONEABLE : 0;
     return api.abi_minor >= 16 && api.renderer_clone && dts_hd_supported(api, profile, flags) &&
            (profile.kind == DtsHdKind::objects ? api.dts_preroll != nullptr : api.dts_clone != nullptr) &&
@@ -846,6 +857,10 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_native_express_stereo_binaural_seek", dts_hd_seek_supported(api, true, express_stereo)},
                      {"dts_native_xll_seek", dts_hd_seek_supported(api, false, native_xll)},
                      {"dts_native_xll_binaural_seek", dts_hd_seek_supported(api, true, native_xll)},
+                     {"dts_native_xll_core_seek", dts_hd_seek_supported(api, false, native_ma)},
+                     {"dts_native_xll_core_binaural_seek", dts_hd_seek_supported(api, true, native_ma)},
+                     {"dts_native_fixed_heights_seek", dts_hd_seek_supported(api, false, native_heights)},
+                     {"dts_native_fixed_heights_binaural_seek", dts_hd_seek_supported(api, true, native_heights)},
                      {"dts_native_hd_seek", dts_hd_seek_supported(api, false, native_objects)},
                      {"dts_native_hd_binaural_seek", dts_hd_seek_supported(api, true, native_objects)},
                      {"dts_hd_seek", dts_hd_seek_supported(api, false)},

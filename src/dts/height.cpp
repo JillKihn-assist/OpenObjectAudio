@@ -9,7 +9,7 @@ namespace ooa::dts {
 
 HeightResult decode_height(const DtsHdAsset& asset, xll::Bytes exss) noexcept try {
     const auto& frame = asset.xll;
-    if (frame.aligned_tail_word != 0x02000850) return {};
+    if (!height_prefix(frame)) return {};
     if (frame.channel_sets != 2 || frame.samples_per_segment < 2 || frame.samples_per_segment > 256 ||
         std::uint64_t{frame.samples_per_segment} * frame.segments != 512)
         return {false, "unsupported_dts_height_frame"};
