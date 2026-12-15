@@ -1,6 +1,6 @@
 # IEC 61937 封装与分帧交付
 
-`ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.2 函数表。宿主可按完整周期接收载波，也可按回调需要的帧数读取。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
+`ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.3 函数表。宿主可按完整周期接收载波，也可按回调需要的帧数读取。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
 
 宿主负责解封装、划分 AU 和选择输出路径。封装器在工作线程上运行，允许分配内存。它只生成字节流，不打开音频设备。HDMI 接收端能力、实际直通和硬件时序需单独验证。接口范围限于已有编码流，不提供 PCM 解码、对象渲染或 PCM 转 MAT 2.0。
 
@@ -23,7 +23,7 @@ target_link_libraries(player PRIVATE OOA::transport_host)
 
 ## 输入和载波
 
-每个句柄在创建时选定一种格式。每次 `push` 提交一个非空、完整的 AU，数据在调用期间有效。
+每个句柄在创建时选定一种格式。每次 `push` 或 `push_sequence` 提交一个非空、完整的 AU，数据在调用期间有效。
 
 | 格式 | 一个 AU 的内容 | 成功时的载波 |
 | --- | --- | --- |
@@ -31,6 +31,7 @@ target_link_libraries(player PRIVATE OOA::transport_host)
 | `OOA_TRANSPORT_DTS_CORE` | 一个正常 DTS core 帧，含 512、1,024 或 2,048 个采样。支持 14/16 位和两种字节序。 | 双通道，沿用源采样率和帧长。 |
 | `OOA_TRANSPORT_DTS_HD` | Core 与 ExSS 0，或实验性的独立 XLL / LBR。512 或 1,024 个基础时钟刻度。 | 八通道，2,048 或 4,096 帧。 |
 | `OOA_TRANSPORT_DTS_HD_2CH` | ABI 1.2。相同的 AU 格式，另支持 2,048 和 4,096 个刻度。 | 双通道，2,048 至 16,384 帧。 |
+| `create_dts_uhd` | ABI 1.3。完整混音或通用混合的一个物理 AU，首帧须同步。 | 实验性 Type IV profile 1，双通道或八通道，每个 AU 传输 1、2、4 或 8 个周期。 |
 | `OOA_TRANSPORT_TRUEHD_MAT` | 一个 TrueHD FBA AU。首个 AU 须含 major sync。保持采样率和流顺序，以首个 `input_timing` 为时钟起点。 | 八通道、3,840 帧。44.1 kHz 系列用 176.4 kHz，48 kHz 系列用 192 kHz。 |
 
 同一条流的载波频率保持固定。E-AC-3 每个同步帧包含的音频块数在 AU 内及相邻 AU 之间保持一致。例如，前一个 AU 包含两个三块帧时，下一 AU 仍须由两个三块帧组成。改变频率或分组前先排空并重置句柄。TrueHD 时钟导致数据重叠或需要插入空周期时，封装器会拒绝该 AU。
@@ -43,7 +44,7 @@ target_link_libraries(player PRIVATE OOA::transport_host)
 
 ## DTS-HD Type IV
 
-[IEC 61937-5 修订版表 6](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=6) 定义 Type IV 的周期和模式。OOA 使用 profile 0，每个周期装入一个完整 AU。两种载波都使用基础时钟的四倍，即 128、176.4 或 192 kHz。双通道与八通道描述交错的传输字数，压缩节目的扬声器布局保持原样。
+[IEC 61937-5 修订版表 6](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=6) 定义 Type IV 的周期和模式。DTS-HD 使用 profile 0，每个周期装入一个完整 AU。两种载波都使用基础时钟的四倍，即 128、176.4 或 192 kHz。双通道与八通道描述交错的传输字数，压缩节目的扬声器布局保持原样。
 
 | 每 AU 基础刻度 | 每周期载波帧数 | 八通道 `pc` / 最大 AU 字节数 | 双通道 `pc` / 最大 AU 字节数 |
 | ---: | ---: | ---: | ---: |
@@ -58,17 +59,38 @@ target_link_libraries(player PRIVATE OOA::transport_host)
 
 仓库中的 `tests/dts_ma_reference.py` 使用 FFmpeg 9.1 的 `spdif` 复用器。带 Core 的 22 组自写输入覆盖三种基础时钟、四种帧长、完整与跨包 XLL，共 1,695,744 个载波字节一致。独立 ExSS 的验证覆盖原始 AU 还原、容器选轨、时长与队列交付。该路径仍需独立封装器或接收机参考。设备映射范围见 [HDMI 与 DisplayPort](formats/hdmi.md)。
 
+## DTS-UHD 多突发
+
+[IEC 61937-5 修订版 §5.3.5.2、表 7](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=8) 规定 Type IV profile 1 的周期和控制字节。一个序列正好承载一个音频帧。这里的 profile 1 表示传输模式，DTS-UHD 的 Profile 2 和 3 描述编码内容。
+
+宿主以最低次版本 3 协商函数表，调用 `create_dts_uhd(channels, bursts_per_au, delay_factor, &handle)`。通道数为 2 或 8。每帧突发数和延迟因子分别可取 1、2、4 或 8。三个参数在句柄生命周期内固定。每次 `push_sequence` 返回一个 `ooa_transport_sequence`，其中包含整组周期。原有的 `push` 对该句柄返回 `OOA_TRANSPORT_INVALID_ARGUMENT`。结束时仍调用 `finish` 并传入 `ooa_transport_result`，空流或 XLL 仍在等待初始音频时返回错误。
+
+OOA 采用实验性的原始帧映射。以下载荷约定已用自写码流离线验证，仍需与独立封装器、接收机比对。
+
+- 帧目录（FTOC）确定物理 AU 边界。完整混音和通用混合分别从首帧识别，预测帧继承相应历史。跨帧预取的 XLL 字节保留发送顺序。
+- 载波频率为基础时钟的 4 倍。每个突发的载波帧数为 `4 × 帧刻度 / 突发数`。再乘以 `通道数 / 2` 得到以 IEC 60958 帧计的周期，必须为 512 至 16,384 之间的二次幂。例如 48 kHz、512 刻度、八通道、四突发时，每个周期为 512 个载波帧、2,048 个 IEC 帧，Pc 为 `0x0a11`。
+- AU 从 FTOC 首字节开始均分，余数从第一段起逐段多分一个字节。每段至少一个字节，前置一个 MBControl。Pd 计入该控制字节。每周期保留 8 字节前导和至少 8 字节零间隔。奇数长度末字节位于最后一个载波字的高位。
+- MBControl 的最高位为零，位 6–5 记录突发数的二进制对数，位 4–2 记录从零开始的序号，位 1–0 按 8、4、2、1 的次序编码延迟因子。按规范计算的名义总延迟为 `帧时长 × (1 + 1 / 延迟因子)`。调用方显式选择因子，设备延迟需实测。
+
+文件工具默认使用八通道、四突发，必须指定 `--delay-factor`。默认构建支持裸流及普通和分片 MP4 的 `dtsx`、`dtsy` 轨。`--coded-stream` 按从零开始的文件轨序号选轨，保留编辑区间外的压缩帧。MP4 样本边界、同步标记、时钟和帧长须与帧目录吻合。该路径仅检查封装所需的结构，音频解码和对象绑定另行验证。
+
+```sh
+build/ooa_streams pack dts-uhd input.dtsuhd output.iec --delay-factor 2 --bursts-per-au 4 --carrier-channels 8
+build/ooa_streams pack dts-uhd movie.mp4 track.iec --coded-stream 1 --delay-factor 2 --chunk-frames 257
+build/ooa_hdmi --inspect track.iec
+```
+
 ## 调用和生命周期
 
-1. 将主版本、最低次版本、函数表容量和地址传入 `ooa_transport_get_api`。库写入容量允许的最高完整版本，`abi_minor` 与 `written_size` 描述实际写入的表。原有 1.0 宿主仍收到截至 `destroy` 的 1.0 表。使用队列时最低次版本为 1，使用新增的 DTS-HD 时钟、独立 ExSS 或双通道载波时为 2。1.2 与 1.1 共用相同的函数表布局。协商失败时输出表保持原值。
-2. 用 `create` 创建句柄。一个工作线程依次调用 `push` 和 `finish`。成功的 `push` 消费整个 AU。AC-3、E-AC-3 和 DTS 每次返回一个周期。TrueHD MAT 每次返回零到两个周期，即使为零也应提交下一个 AU。
-3. 按顺序消费 `bursts[0 .. burst_count)`。宿主持有结果结构，`bytes` 和 `error` 指向库内存，借用至同一句柄下一次 `push`、`finish`、`reset` 或 `destroy`。跨调用保存或异步交付前复制所需内容。
+1. 将主版本、最低次版本、函数表容量和地址传入 `ooa_transport_get_api`。库写入容量允许的最高完整版本，`abi_minor` 与 `written_size` 描述实际写入的表。原有 1.0 宿主仍收到截至 `destroy` 的 1.0 表。使用队列时最低次版本为 1，使用新增的 DTS-HD 时钟、独立 ExSS 或双通道载波时为 2。1.2 与 1.1 共用相同的函数表布局。1.3 在表尾追加 `create_dts_uhd` 和 `push_sequence`。协商失败时输出表保持原值。
+2. 用 `create` 创建句柄。一个工作线程依次调用 `push` 和 `finish`。成功的 `push` 消费整个 AU。AC-3、E-AC-3、DTS Core 和 DTS-HD 每次返回一个周期。DTS-UHD 通过 `push_sequence` 提交，其他格式也可使用此函数。TrueHD MAT 每次返回零到两个周期，即使为零也应提交下一个 AU。
+3. 按顺序消费 `bursts[0 .. burst_count)`。宿主持有结果结构，`bytes` 和 `error` 指向库内存，借用至同一句柄下一次 `push`、`push_sequence`、`finish`、`reset` 或 `destroy`。跨调用保存或异步交付前复制所需内容。
 4. 流结束时调用一次 `finish`。TrueHD MAT 会填充并返回尚未发出的最后一个周期，空的 TrueHD 流会被拒绝。成功后重复调用返回零个周期。此时继续 `push` 需要先 `reset`。
 5. `reset` 保留格式和队列容量，丢弃待输出数据，重置时钟、ExSS 历史和输入字节位置。卸载库之前用创建句柄的函数表调用 `destroy`。
 
 ## 按帧读取载波
 
-默认只交付完整周期。首次 `push` 前或 `reset` 后，调用 `prepare_output(handle, capacity_periods)` 启用队列。容量按周期计，零关闭队列。单个 TrueHD AU 最多同时结束两个 MAT 周期，每次提交前须有两个空位，排空尾部最多需要一个。其余格式每次提交需要一个空位。一个周期读完后才释放其位置。
+默认只交付完整周期。首次 `push` 前或 `reset` 后，调用 `prepare_output(handle, capacity_periods)` 启用队列。容量按周期计，零关闭队列。单个 TrueHD AU 最多同时结束两个 MAT 周期，每次提交前须有两个空位，排空尾部最多需要一个。DTS-UHD 每次需为整组突发预留空位。其余格式每次提交需要一个空位。一个周期读完后才释放其位置。
 
 工作线程仍收到相同的借用视图。选择队列输出时，数据只从 `read_output` 交给下游，以免重复播放。一个消费线程可与工作线程并行。读取只复制已发布的完整载波帧，可跨多个周期。缓冲分配和回收由工作线程负责。调用 `prepare_output`、`reset` 或 `destroy` 前先停止两端。
 
@@ -78,7 +100,7 @@ target_link_libraries(player PRIVATE OOA::transport_host)
 
 | 状态 | 宿主处理 |
 | --- | --- |
-| `OOA_TRANSPORT_OUTPUT_FULL` | 本次 `push` 或 `finish` 保持输入和时钟原样。消费端读出足够周期后，工作线程重试同一次调用。 |
+| `OOA_TRANSPORT_OUTPUT_FULL` | 本次 `push`、`push_sequence` 或 `finish` 保持输入和时钟原样。消费端读出足够周期后，工作线程重试同一次调用。 |
 | `OOA_TRANSPORT_NEED_INPUT` | 暂无可读帧，消费端稍后再读。 |
 | `OOA_TRANSPORT_END` | `finish` 成功且队列已读完。 |
 | `OOA_TRANSPORT_INVALID_ARGUMENT` | 检查格式、必需指针、输入长度和缓冲容量。修正参数后可重试。 |
@@ -129,7 +151,7 @@ done:
 
 ## 文件工具与物理格式
 
-构建树和 `stream-tools` 安装组件的 `ooa_streams pack` 通过以上 C 函数表工作。格式参数为 `ac3`、`eac3`、`dts`、`dts-hd`、`dts-hd-2ch` 或 `truehd`，随后是输入路径和新的输出路径。文件配置可以在末尾指定 [`--coded-stream N`](formats/dts.md#读取容器中的原始轨道)。输出为包含前导、载荷和间隔的完整周期，JSON 报告单位数、周期数、载波率、通道数和文件长度。
+构建树和 `stream-tools` 安装组件的 `ooa_streams pack` 通过以上 C 函数表工作。格式参数为 `ac3`、`eac3`、`dts`、`dts-hd`、`dts-hd-2ch`、`dts-uhd` 或 `truehd`，随后是输入路径和新的输出路径。文件配置可以在末尾指定 [`--coded-stream N`](formats/dts.md#读取容器中的原始轨道)。输出为包含前导、载荷和间隔的完整周期，JSON 报告单位数、周期数、载波率、通道数和文件长度。
 
 ```sh
 build/ooa_streams pack eac3 tests/c_api_room.ec3 room.iec --chunk-frames 257

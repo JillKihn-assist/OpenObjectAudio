@@ -54,7 +54,7 @@ struct Mp4File : Mp4Result {
     bool uhd_entry_seen{};
 };
 
-enum class UhdTrackType { objects, ace };
+enum class UhdTrackType { objects, ace, transport };
 
 // Index only. Keep other profiles visible in all_tracks but only index
 // samples for the requested decoder. The caller verifies each access unit.

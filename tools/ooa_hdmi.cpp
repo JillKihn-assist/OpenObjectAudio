@@ -22,6 +22,7 @@ std::string_view label(const Inspection& input) {
     case Format::eac3: return "eac3";
     case Format::dts_core: return "dts";
     case Format::dts_hd: return input.channels == 2 ? "dts-hd-2ch" : "dts-hd";
+    case Format::dts_uhd: return "dts-uhd";
     case Format::truehd_mat: return "truehd";
     }
     return "unknown";
@@ -40,6 +41,8 @@ void write_input(const Inspection& input) {
     std::cout << R"(,"source_channels":)";
     if (input.source_channels) std::cout << input.source_channels;
     else std::cout << "null";
+    if (input.format == ooa::iec::Format::dts_uhd)
+        std::cout << R"(,"bursts_per_au":)" << input.bursts_per_au << R"(,"delay_factor":)" << input.delay_factor;
 #ifdef __APPLE__
     std::cout << R"(,"two_word_packet":)";
     if (const auto view = ooa::hdmi::packet_view(input)) {

@@ -4,6 +4,8 @@
 
 [ETSI TS 103 491 V1.2.1 附录 F.3–F.4](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=270) 定义了 Profile 3 的码流、MP4 样本条目和设备要求。此路径只覆盖其中一种 XLL 组合。Profile 3 的 MP4 条目为 `dtsy`、`DecoderProfileCode=1`。通用混合标志、容器类型和声道数量各自提供的信息有限，实际对象以元数据和解码波形为准。[全声道混合的 ACE 帧目录](dts-uhd.md)和 [DTS-HD 的固定 7.1.4 高度扩展](dts.md)使用各自的解析器。
 
+[IEC 61937 多突发封装](../TRANSPORT_API.md#dts-uhd-多突发)按物理 AU 传输通用混合流，保留峰值码率缓冲的发送顺序。
+
 ## 检查与渲染
 
 ```sh

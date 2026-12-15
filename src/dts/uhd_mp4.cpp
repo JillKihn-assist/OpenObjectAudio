@@ -68,7 +68,7 @@ struct UhdFormat {
         local_media(info, config.data_reference_index, entry.offset);
         if (track.timescale % config.clock_rate)
             invalid(entry.offset, "DTS-UHD timescale must be a multiple of the base clock");
-        if (type == UhdTrackType::ace) {
+        if (type == UhdTrackType::ace || (type == UhdTrackType::transport && config.profile == 2)) {
             // F.2.3 fixes a single main stream at 48 kHz with 1,024 ticks.
             // parse_uhd_config checks that tuple. Accept a channel mask
             // with exactly one presentation under the Annex B count rule.

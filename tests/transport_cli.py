@@ -9,7 +9,10 @@ import tempfile
 import unittest
 from uuid import UUID
 
+from dts_ace import frame, spectral
+from dts_ace_mp4 import pair, track as ace_track
 from dts_express_container import express
+from dts_mp4_fixture import mp4, pcm_track, track
 from truehd_eight import surround
 from truehd_probe import stereo
 from truehd_render_clock import stream
@@ -35,16 +38,16 @@ class Delivery(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
-    def carrier(self, name, data):
+    def carrier(self, name, data, *opts):
         source = self.root / 'raw.bin'
         source.write_bytes(data)
         direct = self.root / 'direct.iec'
         chunked = self.root / 'chunked.iec'
         direct.unlink(missing_ok=True)
-        info = self.run_tool(streams, 'pack', name, source, direct)
+        info = self.run_tool(streams, 'pack', name, source, direct, *opts)
         reference = direct.read_bytes()
         for frames in (1, 257, 8191):
-            result = self.run_tool(streams, 'pack', name, source, chunked, '--chunk-frames', str(frames))
+            result = self.run_tool(streams, 'pack', name, source, chunked, *opts, '--chunk-frames', str(frames))
             self.assertEqual(chunked.read_bytes(), reference)
             chunked.unlink()
             self.assertEqual(result.pop('chunk_frames'), frames)
@@ -173,11 +176,94 @@ class Delivery(unittest.TestCase):
             restored.extend(payload[:size])
         self.assertTrue(restored == data)
 
-    def reject_pack(self, mode, data):
+    def reject_pack(self, mode, data, *opts):
         source, dst = self.root / 'bad.dts', self.root / 'bad.iec'
         source.write_bytes(data)
-        self.run_tool(streams, 'pack', mode, source, dst, reject=True)
+        self.run_tool(streams, 'pack', mode, source, dst, *opts, reject=True)
         self.assertFalse(dst.exists())
+
+    def check_multi(self, samples, clock, ticks, rate, lanes, count, factor):
+        path, info = self.carrier('dts-uhd', b''.join(samples), '--carrier-channels', str(lanes),
+                                  '--bursts-per-au', str(count), '--delay-factor', str(factor))
+        self.assertEqual((info['source_rate_hz'], info['carrier_rate_hz'], info['carrier_channels']),
+                         (rate, clock * 4, lanes))
+        self.assertEqual((info['access_units'], info['periods'], info['bursts_per_au'], info['delay_factor']),
+                         (len(samples), len(samples) * count, count, factor))
+        wire = path.read_bytes()
+        # Table 6 counts two-word frames, independent of the number of lanes.
+        period = ticks * 4 * lanes * 2 // count
+        code = (2048, 4096, 8192, 16384, 32768, 65536).index(period)
+        control = (1, 2, 4, 8).index(count) * 32 + (8, 4, 2, 1).index(factor)
+        self.assertEqual(len(wire), period * count * len(samples))
+        for n, sample in enumerate(samples):
+            restored = bytearray()
+            for i in range(count):
+                at = (n * count + i) * period
+                pa, pb, pc, pd = struct.unpack_from('<4H', wire, at)
+                self.assertEqual((pa, pb, pc), (0xf872, 0x4e1f, 0x811 + 256 * code))
+                self.assertEqual(pd, 1 + len(sample) // count + (i < len(sample) % count))
+                payload = bytearray(wire[at + 8:at + period])
+                payload[::2], payload[1::2] = payload[1::2], payload[::2]
+                self.assertEqual(payload[0], control + 4 * i)
+                self.assertFalse(any(payload[pd:]))
+                restored.extend(payload[1:pd])
+            self.assertTrue(restored == sample)
+        self.run_tool(hdmi, '--wasapi-format', path, str(rate), '3', reject=True)
+
+    def test_multi_burst(self):
+        for count, factor in ((1, 2), (2, 1), (4, 8), (8, 4)):
+            samples = tuple(frame(spectral(True, i), True, sync=not i, rate=44100) for i in (False, True))
+            self.check_multi(samples, 44100, 1024, 44100, 2, count, factor)
+        for name, rate, clock in (('pbr', 48000, 48000), ('192000-pbr', 192000, 48000),
+                                  ('176400', 176400, 44100), ('192000-long', 192000, 48000)):
+            audio = track(self.root / f'objects-{name}.dtsuhd')
+            self.check_multi(audio.samples, clock, audio.ticks, rate, 8, 4, 2)
+        data = (self.root / 'objects-128000.dtsuhd').read_bytes()
+        _, info = self.carrier('dts-uhd', data, '--delay-factor', '1')
+        self.assertEqual((info['carrier_rate_hz'], info['carrier_frames']), (128000, 4096))
+
+    def test_multi_mp4(self):
+        samples = pair()
+        tracks = [pcm_track(), ace_track(samples * 2, 6), track(self.root / 'objects-192000-pbr.dtsuhd')]
+        opts = ('--delay-factor', '4')
+        for index, t in enumerate(tracks[1:], 1):
+            path, _ = self.carrier('dts-uhd', b''.join(t.samples), *opts)
+            reference = path.read_bytes()
+            for fragmented in (False, True):
+                movie, _ = mp4(*tracks, fragmented=fragmented, fragment_size=2)
+                path, _ = self.carrier('dts-uhd', movie, *opts, '--coded-stream', str(index))
+                self.assertTrue(reference == path.read_bytes())
+        # Same concatenated elementary stream, wrong MP4 sample boundary.
+        short = ace_track((samples[0][:-1], samples[0][-1:] + samples[1]), 6)
+        for movie in (mp4(short)[0], mp4(tracks[1], sync=False)[0], mp4(tracks[0])[0]):
+            self.reject_pack('dts-uhd', movie, *opts, '--coded-stream', '0')
+
+    def test_multi_reject(self):
+        opts = ('--delay-factor', '2')
+        data = b''.join(pair())
+        self.reject_pack('dts-uhd', data)
+        self.reject_pack('dts-uhd', data, *opts, '--bursts-per-au', '3')
+        self.reject_pack('dts-uhd', data[:-1], *opts)
+        # Eight bursts on two lanes would require a reserved 256-frame period.
+        short = track(self.root / 'objects-pbr.dtsuhd')
+        self.reject_pack('dts-uhd', b''.join(short.samples), *opts, '--carrier-channels', '2',
+                         '--bursts-per-au', '8')
+        self.reject_pack('dts-uhd', short.samples[0], *opts)
+        self.reject_pack('dts-uhd', data + b''.join(short.samples), *opts)
+        large = (self.root / 'objects-192000-long.dtsuhd').read_bytes()
+        self.reject_pack('dts-uhd', large, *opts, '--bursts-per-au', '2')
+        path, _ = self.carrier('dts-uhd', data, *opts)
+        wire = path.read_bytes()
+        period = 16384
+        for pos, mask in ((5, 4), (8, 1), (9, 128), (period + 9, 4), (period + 9, 32),
+                          (period + 9, 1), (period - 1, 1)):
+            bad = bytearray(wire)
+            bad[pos] ^= mask
+            path.write_bytes(bad)
+            self.run_tool(hdmi, '--inspect', path, reject=True)
+        for bad in (wire[:-period], wire[:period] + wire[2 * period:], wire[:-1]):
+            path.write_bytes(bad)
+            self.run_tool(hdmi, '--inspect', path, reject=True)
 
     def test_independent_exss(self):
         for name in ('xll-stereo', 'xll-delay', 'xll-switch'):

@@ -8,8 +8,9 @@
 #ifdef OOA_HAVE_DTS_ACE
 #include "../src/dts/ace.hpp"
 #include "../src/dts/ace_layout.hpp"
-#include "../src/dts/uhd_mp4.hpp"
 #endif
+#include "../src/dts/uhd_mp4.hpp"
+#include "../src/transport/dts_uhd_burst.hpp"
 #include "../src/dts/xll_bed.hpp"
 #ifdef OOA_HAVE_DTS_CORE
 #include "../src/dts/core.hpp"
@@ -71,18 +72,17 @@ cli::PacketCodec track_codec(std::string_view name) {
 // packet at a time. Offsets always refer to the selected elementary stream.
 class Input {
     std::ifstream file_;
-#ifdef OOA_HAVE_DTS_ACE
-    std::optional<dts::Mp4Track> ace_track_;
-    std::size_t ace_next_{};
+    std::optional<dts::Mp4Track> uhd_track_;
+    std::size_t uhd_next_{};
 
-    bool open_ace_track(const char* path, unsigned stream) {
+    bool open_uhd_track(const char* path, unsigned stream, dts::UhdTrackType type) {
         file_.open(path, std::ios::binary | std::ios::ate);
         const auto size = file_.tellg();
         if (size < 0) throw std::runtime_error("cannot open input");
         auto movie = dts::read_uhd_mp4(size, [&](std::uint64_t pos, std::span<std::uint8_t> bytes) {
             file_.seekg(static_cast<std::streamoff>(pos));
             return bool(file_.read(reinterpret_cast<char*>(bytes.data()), bytes.size()));
-        }, dts::UhdTrackType::ace);
+        }, type);
         if (movie.status == dts::Mp4Result::Status::not_mp4) {
             file_.close();
             return false;
@@ -92,12 +92,12 @@ class Input {
         if (track == movie.tracks.end()) {
             for (const auto& entry : movie.all_tracks)
                 if (entry.index == stream && entry.uhd) fail(entry.error_offset, entry.message);
-            throw std::runtime_error("expected a DTS-UHD Profile 2 track");
+            throw std::runtime_error(type == dts::UhdTrackType::ace ? "expected a DTS-UHD Profile 2 track"
+                                                                     : "expected a DTS-UHD track");
         }
-        ace_track_ = std::move(*track);
+        uhd_track_ = std::move(*track);
         return true;
     }
-#endif
 #ifdef OOA_HAVE_CODED_TRACK
     std::optional<cli::InputFile> track_;
     cli::Packet packet_;
@@ -111,9 +111,12 @@ public:
 
     Input(const char* path, [[maybe_unused]] std::string_view format,
           [[maybe_unused]] std::optional<unsigned> stream) {
-#ifdef OOA_HAVE_DTS_ACE
-        if (format == "dts-ace" && stream && open_ace_track(path, *stream)) return;
-#endif
+        if (stream && format == "dts-uhd") {
+            if (!open_uhd_track(path, *stream, dts::UhdTrackType::transport))
+                throw std::runtime_error("expected a DTS-UHD MP4 input");
+            return;
+        }
+        if (stream && format == "dts-ace" && open_uhd_track(path, *stream, dts::UhdTrackType::ace)) return;
 #ifdef OOA_HAVE_CODED_TRACK
         if (stream) {
             // Keep the original sample sequence, including MP4 pre-roll. A
@@ -139,18 +142,16 @@ public:
     void read() {
         buffer_.erase(buffer_.begin(), buffer_.begin() + first_);
         first_ = 0;
-#ifdef OOA_HAVE_DTS_ACE
-        if (ace_track_) {
-            end_ = ace_next_ == ace_track_->samples.size();
+        if (uhd_track_) {
+            end_ = uhd_next_ == uhd_track_->samples.size();
             if (end_) return;
-            const auto& sample = ace_track_->samples[ace_next_++];
+            const auto& sample = uhd_track_->samples[uhd_next_++];
             buffer_.resize(sample.size);
             file_.seekg(static_cast<std::streamoff>(sample.offset));
             if (!file_.read(reinterpret_cast<char*>(buffer_.data()), sample.size))
                 fail(sample.offset, "cannot read DTS-UHD sample");
             return;
         }
-#endif
 #ifdef OOA_HAVE_CODED_TRACK
         if (track_) {
             end_ = !track_->read_demuxed(packet_.get());
@@ -190,21 +191,34 @@ public:
             read();
         }
     }
-#ifdef OOA_HAVE_DTS_ACE
-    const dts::Mp4Sample* ace_sample() const {
-        return ace_track_ ? &ace_track_->samples[ace_next_ - 1] : nullptr;
+    const dts::Mp4Sample* uhd_sample() const {
+        return uhd_track_ ? &uhd_track_->samples[uhd_next_ - 1] : nullptr;
     }
 
+    std::size_t uhd_size(dts::UhdFramer& framer) {
+        const auto* sample = uhd_sample();
+        const auto unit = parse([&](Bytes b, bool end) { return framer.probe(b, end || sample != nullptr); });
+        if (sample) {
+            const auto& config = uhd_track_->entries.front();
+            if (unit.consumed_bytes != sample->size || unit.sync != sample->sync ||
+                unit.full_channel != (config.profile == 2) || unit.clock != config.clock_rate ||
+                unit.ticks != config.frame_ticks || unit.sample_rate != config.sample_rate)
+                fail(sample->offset, "DTS-UHD access unit disagrees with MP4 sample or udts");
+        }
+        return unit.consumed_bytes;
+    }
+
+#ifdef OOA_HAVE_DTS_ACE
     auto parse_ace(DtsUhdProbe& probe, dts::ace::Format& format) {
         // One complete AU per sample. A short sample cannot borrow bytes
         // from its neighbour, even when the file stores them back to back.
-        const auto* sample = ace_sample();
+        const auto* sample = uhd_sample();
         const auto frame = parse([&](Bytes b, bool end) {
             return probe.probe_frame(b, end || sample != nullptr);
         }).frame;
         auto packet = dts::ace::parse_packet(frame, view().first(frame.frame_bytes), format);
         if (sample) {
-            const auto& config = ace_track_->entries.front();
+            const auto& config = uhd_track_->entries.front();
             if (frame.frame_bytes != sample->size || frame.sync_frame != sample->sync ||
                 frame.sample_rate != config.sample_rate ||
                 (frame.sync_frame && !dts::matches_ace_layout(config, packet.layout)))
@@ -835,27 +849,28 @@ std::size_t ac3_unit(Input& input, bool enhanced) {
 }
 
 void pack(Input& input, std::FILE* output, std::string_view format, std::ostream& summary,
-          std::uint16_t chunk_frames) {
+          std::uint16_t chunk_frames, std::optional<iec::UhdSequence> uhd) {
     std::uint32_t type{};
     if (format == "ac3" || format == "eac3") type = OOA_TRANSPORT_AC3;
     else if (format == "dts") type = OOA_TRANSPORT_DTS_CORE;
     else if (format == "dts-hd") type = OOA_TRANSPORT_DTS_HD;
     else if (format == "dts-hd-2ch") type = OOA_TRANSPORT_DTS_HD_2CH;
     else if (format == "truehd") type = OOA_TRANSPORT_TRUEHD_MAT;
-    else throw std::runtime_error("unknown transport format");
+    else if (!uhd) throw std::runtime_error("unknown transport format");
 
     ooa_transport_api_v1 api{};
     ooa_transport* handle{};
-    const unsigned minor = type == OOA_TRANSPORT_DTS_HD_2CH ? 2 : chunk_frames ? 1 : 0;
+    const unsigned minor = uhd ? 3 : type == OOA_TRANSPORT_DTS_HD_2CH ? 2 : chunk_frames ? 1 : 0;
     if (ooa_transport_get_api(1, minor, sizeof(api), &api) != OOA_TRANSPORT_OK ||
-        api.create(type, &handle) != OOA_TRANSPORT_OK)
+        (uhd ? api.create_dts_uhd(uhd->channels, uhd->count, uhd->delay_factor, &handle)
+             : api.create(type, &handle)) != OOA_TRANSPORT_OK)
         throw std::runtime_error("could not open the transport worker");
     const std::unique_ptr<ooa_transport, decltype(api.destroy)> owner(handle, api.destroy);
     std::uint64_t units{}, bursts{}, total{}, reads{}, delivered{};
     std::uint32_t rate{};
     std::uint16_t channels{};
     std::vector<std::uint8_t> chunk;
-    if (chunk_frames && api.prepare_output(handle, 3) != OOA_TRANSPORT_OK)
+    if (chunk_frames && api.prepare_output(handle, uhd ? uhd->count : 3) != OOA_TRANSPORT_OK)
         throw std::runtime_error("could not prepare the carrier queue");
     const auto drain = [&] {
         if (chunk.empty()) chunk.resize(chunk_frames * channels * 2u);
@@ -869,12 +884,10 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
         ++reads;
         return true;
     };
-    ooa_transport_result result{};
-    auto emit = [&](std::size_t size) {
+    auto emit = [&](auto submit, auto& result) {
         ooa_transport_status status;
         do {
-            status = size ? api.push(handle, input.view().data(), static_cast<std::uint32_t>(size), &result)
-                          : api.finish(handle, &result);
+            status = submit();
             if (status == OOA_TRANSPORT_OUTPUT_FULL) drain();
         } while (status == OOA_TRANSPORT_OUTPUT_FULL);
         if (status == OOA_TRANSPORT_REJECTED) fail(result.error_offset, result.error);
@@ -888,8 +901,11 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
             ++bursts;
         }
     };
+    ooa_transport_result result{};
+    ooa_transport_sequence sequence{};
+    dts::UhdFramer framer;
     while (input.next()) {
-        std::size_t size{};
+        std::uint32_t size{};
         if (type == OOA_TRANSPORT_TRUEHD_MAT) {
             const auto header = input.peek(2);
             if (header.size() < 2) fail(input.offset, "truncated TrueHD length");
@@ -897,14 +913,17 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
             if (size < 8 || input.peek(size).size() < size) fail(input.offset, "invalid TrueHD length");
         } else if (type == OOA_TRANSPORT_AC3) {
             size = ac3_unit(input, format == "eac3");
+        } else if (uhd) {
+            size = static_cast<std::uint32_t>(input.uhd_size(framer));
         } else {
-            size = input.parse(inspect_dts_access_unit).consumed_bytes;
+            size = static_cast<std::uint32_t>(input.parse(inspect_dts_access_unit).consumed_bytes);
         }
-        emit(size);
+        if (uhd) emit([&] { return api.push_sequence(handle, input.view().data(), size, &sequence); }, sequence);
+        else emit([&] { return api.push(handle, input.view().data(), size, &result); }, result);
         input.advance(size);
         ++units;
     }
-    emit(0);
+    emit([&] { return api.finish(handle, &result); }, result);
     if (chunk_frames && bursts) {
         while (drain()) {}
         if (delivered * channels * 2 != total) fail(input.offset, "incomplete carrier delivery");
@@ -912,6 +931,8 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
     summary << R"({"format":")" << format << R"(","access_units":)" << units << R"(,"bursts":)" << bursts
               << R"(,"carrier_rate_hz":)" << rate << R"(,"carrier_channels":)" << channels
               << R"(,"bytes":)" << total;
+    if (uhd)
+        summary << R"(,"bursts_per_au":)" << uhd->count << R"(,"delay_factor":)" << uhd->delay_factor;
     if (chunk_frames)
         summary << R"(,"chunk_frames":)" << chunk_frames << R"(,"output_reads":)" << reads
                 << R"(,"carrier_frames":)" << delivered;
@@ -1021,7 +1042,7 @@ void inspect_ace(Input& input) try {
     while (input.next()) {
         const auto [frame, packet] = input.parse_ace(probe, previous);
         std::cout << R"({"offset":)" << input.offset;
-        if (const auto* sample = input.ace_sample()) std::cout << R"(,"source_byte":)" << sample->offset;
+        if (const auto* sample = input.uhd_sample()) std::cout << R"(,"source_byte":)" << sample->offset;
         std::cout << R"(,"bytes":)" << frame.frame_bytes
                   << R"(,"sync":)" << frame.sync_frame << R"(,"sample_rate":)" << frame.sample_rate
                   << R"(,"samples":)" << frame.samples << R"(,"audio_bytes":)" << frame.audio_bytes
@@ -1184,6 +1205,9 @@ constexpr const char* usage =
     "DTS ACE is experimental. Multiple pairs keep coded order by default.\n"
 #endif
     "ooa_streams pack ac3|eac3|dts|dts-hd|dts-hd-2ch|truehd INPUT NEW.iec [--chunk-frames N]\n"
+    "ooa_streams pack dts-uhd INPUT NEW.iec --delay-factor 1|2|4|8 [--bursts-per-au 1|2|4|8]\n"
+    "    [--carrier-channels 2|8] [--chunk-frames N] [--coded-stream MP4_TRACK]\n"
+    "Experimental raw DTS-UHD mapping. Defaults to 4 bursts and 8 carrier channels.\n"
     "ooa_streams decode "
 #ifdef OOA_HAVE_DTS_ACE
     "dts-ace|"
@@ -1280,6 +1304,8 @@ int main(int argc, char** argv) {
 #endif
     const bool decoding = action == "decode" && (dca || native_core || express || ace || format == "dts-xll");
     std::optional<std::uint64_t> preroll;
+    const bool pack_uhd = packing && format == "dts-uhd";
+    std::optional<unsigned> delay_factor, burst_count, carrier_channels;
     std::optional<std::uint16_t> chunk_frames;
     std::optional<unsigned> presentation;
     std::optional<DtsUhdIndexWidth> source_index;
@@ -1290,7 +1316,8 @@ int main(int argc, char** argv) {
         return arg == "--preroll" || arg == "--coded-stream" || arg == "--presentation" || arg == "--joint-coding" ||
                arg == "--ace-prediction" || arg == "--ace-source-order" || arg == "--chunk-frames" ||
                arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
-               arg == "--dts-bed-order";
+               arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
+               arg == "--carrier-channels";
     };
     if (!(inspecting || packing || decoding) || argc < first_option || (argc - first_option) % 2 ||
         std::any_of(argv + 3, argv + first_option, is_option)) {
@@ -1299,9 +1326,9 @@ int main(int argc, char** argv) {
     }
     std::optional<unsigned> stream;
 #ifdef OOA_HAVE_CODED_TRACK
-    constexpr bool coded_track = true;
+    const bool coded_track = format != "dts-uhd" || packing;
 #else
-    const bool coded_track = ace && !packing;
+    const bool coded_track = (ace && !packing) || pack_uhd;
 #endif
     for (int i = first_option; i < argc; i += 2) {
         if (inspecting && format == "dts-uhd-objects" && !presentation &&
@@ -1344,6 +1371,12 @@ int main(int argc, char** argv) {
                 return 2;
             }
             continue;
+        }
+        if (pack_uhd) {
+            const std::string_view opt = argv[i];
+            if (opt == "--delay-factor" && !delay_factor && parse_count(argv[i + 1], delay_factor)) continue;
+            if (opt == "--bursts-per-au" && !burst_count && parse_count(argv[i + 1], burst_count)) continue;
+            if (opt == "--carrier-channels" && !carrier_channels && parse_count(argv[i + 1], carrier_channels)) continue;
         }
         if (packing && !chunk_frames && std::string_view(argv[i]) == "--chunk-frames") {
             if (parse_count(argv[i + 1], chunk_frames) && *chunk_frames) continue;
@@ -1396,6 +1429,14 @@ int main(int argc, char** argv) {
         std::cerr << usage;
         return 2;
     }
+    std::optional<iec::UhdSequence> uhd;
+    if (pack_uhd) {
+        uhd = iec::UhdSequence{carrier_channels.value_or(8), burst_count.value_or(4), delay_factor.value_or(0)};
+        if (!uhd->valid()) {
+            std::cerr << "expected --delay-factor and bursts per AU in 1,2,4,8 and 2 or 8 carrier channels\n";
+            return 2;
+        }
+    }
     std::FILE* output{};
     try {
         if (inspecting) {
@@ -1413,7 +1454,7 @@ int main(int argc, char** argv) {
             output = std::fopen(argv[4], "wbx");
             if (!output) throw std::runtime_error("expected a new writable output file");
             std::ostringstream summary;
-            if (packing) pack(input, output, format, summary, chunk_frames.value_or(0));
+            if (packing) pack(input, output, format, summary, chunk_frames.value_or(0), uhd);
 #ifdef OOA_HAVE_DTS_ACE
             else if (ace) decode_ace(input, output, preroll, prediction.value_or(dts::ace::Prediction::uniform11),
                                      ace_source, summary);

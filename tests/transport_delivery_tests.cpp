@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/transport.h>
+#include "dts_uhd_directory_fixture.hpp"
 #include "fixtures/dts_audio.hpp"
 
 #include <array>
@@ -81,9 +82,23 @@ Units mat() {
     return units;
 }
 
-ooa_transport_status submit(ooa_transport* h, const Bytes& unit, ooa_transport_result& result) {
-    return unit.empty() ? api.finish(h, &result)
-                        : api.push(h, unit.data(), static_cast<std::uint32_t>(unit.size()), &result);
+// Zero selects the configurable multi-burst constructor in this harness.
+constexpr unsigned uhd = 0;
+
+ooa_transport* create(unsigned format) {
+    ooa_transport* handle{};
+    const auto status = format == uhd ? api.create_dts_uhd(8, 8, 2, &handle) : api.create(format, &handle);
+    CHECK(status == OOA_TRANSPORT_OK);
+    return handle;
+}
+
+ooa_transport_status submit(ooa_transport* h, const Bytes& unit, ooa_transport_sequence& result) {
+    if (!unit.empty()) return api.push_sequence(h, unit.data(), static_cast<std::uint32_t>(unit.size()), &result);
+    ooa_transport_result tail{};
+    const auto status = api.finish(h, &tail);
+    result.burst_count = tail.burst_count;
+    for (unsigned i = 0; i < tail.burst_count; ++i) result.bursts[i] = tail.bursts[i];
+    return status;
 }
 
 struct Reference {
@@ -91,12 +106,11 @@ struct Reference {
     std::uint32_t rate{}, channels{}, first_period{};
 
     Reference(unsigned format, const Units& units) {
-        ooa_transport* h{};
         const auto before = allocations;
-        CHECK(api.create(format, &h) == OOA_TRANSPORT_OK);
+        auto* h = create(format);
         CHECK(allocations != before); // Confirm the linked host uses the counted allocation functions.
         for (const auto& unit : units) {
-            ooa_transport_result result{};
+            ooa_transport_sequence result{};
             CHECK(submit(h, unit, result) == OOA_TRANSPORT_OK);
             for (const auto& b : std::span(result.bursts, result.burst_count)) {
                 if (bytes.empty()) {
@@ -144,12 +158,37 @@ struct Consumer {
     }
 };
 
+// Fill all eight periods exactly, then exceed the sequence budget by a byte.
+// Each opaque chunk keeps its final variable-width length tier.
+void multi_capacity() {
+    constexpr unsigned capacity = 8 * (32768 - 16 - 1);
+    std::vector<uhd_fixture::Audio> chunks;
+    for (unsigned i = 0; i < 4; ++i)
+        chunks.push_back({i, 0x40, Bytes(65535, static_cast<std::uint8_t>(i + 1))});
+    const auto make = [&] { return uhd_fixture::frame(true, {}, chunks, false, 4096, 2, 2); };
+    chunks.back().bytes.resize(65535 - (make().size() - capacity));
+    const auto au = make();
+    CHECK(au.size() == capacity);
+    auto* handle = create(uhd);
+    ooa_transport_sequence result{};
+    CHECK(submit(handle, au, result) == OOA_TRANSPORT_OK && result.burst_count == 8);
+    std::size_t cursor{};
+    for (const auto& burst : result.bursts) {
+        CHECK(burst.byte_count == 32768 && burst.pd == 32752);
+        for (unsigned i = 1; i < burst.pd; ++i) CHECK(burst.bytes[8 + (i ^ 1)] == au[cursor++]);
+    }
+    CHECK(cursor == au.size());
+    chunks.back().bytes.push_back(0);
+    CHECK(submit(handle, make(), result) == OOA_TRANSPORT_REJECTED);
+    CHECK(!result.burst_count && result.error_offset == capacity);
+    api.destroy(handle);
+}
+
 void transfer(unsigned format, Units units) {
     units.emplace_back(); // finish
     const Reference ref(format, units);
-    ooa_transport* h{};
-    CHECK(api.create(format, &h) == OOA_TRANSPORT_OK);
-    CHECK(api.prepare_output(h, 3) == OOA_TRANSPORT_OK);
+    auto* h = create(format);
+    CHECK(api.prepare_output(h, format == uhd ? 11 : 3) == OOA_TRANSPORT_OK);
     Consumer consumer{h, ref};
     const auto stride = 2 * ref.channels;
     CHECK(consumer.read(stride) == OOA_TRANSPORT_NEED_INPUT);
@@ -162,7 +201,7 @@ void transfer(unsigned format, Units units) {
     std::atomic<bool> full{};
     std::thread producer([&] {
         for (const auto& unit : units) {
-            ooa_transport_result result{};
+            ooa_transport_sequence result{};
             while (true) {
                 const auto status = submit(h, unit, result);
                 if (status == OOA_TRANSPORT_OK) break;
@@ -194,7 +233,7 @@ void transfer(unsigned format, Units units) {
     if (format == OOA_TRANSPORT_DTS_CORE) {
         ooa_transport_result result{};
         CHECK(api.reset(h) == OOA_TRANSPORT_OK);
-        CHECK(submit(h, units.front(), result) == OOA_TRANSPORT_OK);
+        CHECK(api.push(h, units.front().data(), units.front().size(), &result) == OOA_TRANSPORT_OK);
         consumer.cursor = 0;
         CHECK(consumer.read(stride) == OOA_TRANSPORT_OK);
         CHECK(api.push(h, units[1].data(), 5, &result) == OOA_TRANSPORT_REJECTED);
@@ -207,7 +246,8 @@ void transfer(unsigned format, Units units) {
 } // namespace
 
 int main() {
-    CHECK(ooa_transport_get_api(1, 2, sizeof(api), &api) == OOA_TRANSPORT_OK);
+    CHECK(ooa_transport_get_api(1, 3, sizeof(api), &api) == OOA_TRANSPORT_OK);
+    multi_capacity();
     Units units;
     for (unsigned i = 0; i < 256; ++i) units.push_back(core(512u << (i % 3), i));
     transfer(OOA_TRANSPORT_DTS_CORE, std::move(units));
@@ -220,6 +260,14 @@ int main() {
         hd.push_back(std::move(au));
     }
     transfer(OOA_TRANSPORT_DTS_HD_2CH, std::move(hd));
+    Units mix{{0x40,0x41,0x1b,0xf2,0x2a,0x18,0x03,0x20,0x60,0x73,0x6e}};
+    mix.front().resize(26);
+    for (unsigned i = 0; i < 64; ++i) {
+        Bytes predictive{0x71,0xc4,0x42,0xe8,0x14,0x0b};
+        predictive.resize(17, static_cast<std::uint8_t>(i));
+        mix.push_back(std::move(predictive));
+    }
+    transfer(uhd, std::move(mix));
     transfer(OOA_TRANSPORT_TRUEHD_MAT, mat());
     return 0;
 }

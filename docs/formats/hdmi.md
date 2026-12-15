@@ -12,9 +12,11 @@ build/ooa_hdmi --inspect room.iec
 build/ooa_hdmi --wasapi-format room.iec 48000 0x37
 ```
 
-`--inspect` 输出 `ooa.iec.v1`。工具从前导和长度还原 AU，用原封装器逐字节核对周期、包装头和填充。MAT 访问单元可跨越中间标记和周期边界，检查包括时钟与最终排空。音频有效性需另行解码检查。
+`--inspect` 输出 `ooa.iec.v1`。工具从前导和长度还原 AU。单突发和 MAT 通过重新封装核对周期、包装头和填充。MAT 访问单元可跨越中间标记和周期边界，检查包括时钟与最终排空。音频有效性需另行解码检查。
 
-`input.access_units` 是压缩访问单元数，`periods` 是载波周期数，`carrier_frames` 是所有周期的载波帧数之和。总时长为 `carrier_frames / carrier_rate_hz` 秒。DTS 的周期可变，`min_carrier_frames` 和 `max_carrier_frames` 给出范围。Type IV 用首个 AU 的时长与前导共同确定载波通道数。八通道报告 `dts-hd`，双通道报告 `dts-hd-2ch`，整条流沿用初始通道数与载波率。
+`input.access_units` 是压缩访问单元数，`periods` 是载波周期数，`carrier_frames` 是所有周期的载波帧数之和。总时长为 `carrier_frames / carrier_rate_hz` 秒。DTS 的周期可变，`min_carrier_frames` 和 `max_carrier_frames` 给出范围。Type IV 单突发用首个 AU 的时长与前导共同确定载波通道数。八通道报告 `dts-hd`，双通道报告 `dts-hd-2ch`，整条流沿用初始通道数与载波率。
+
+[DTS-UHD 多突发](../TRANSPORT_API.md#dts-uhd-多突发)报告 `dts-uhd`、每个 AU 的突发数 `bursts_per_au` 和延迟因子 `delay_factor`。检查器核对控制字节、分片顺序、长度与补零，重组后按帧目录核对边界、时钟和序列总时长。仅完整序列计入有效周期。此实验映射限离线检查，尚无对应的 WASAPI 描述符或 Core Audio 格式。
 
 `source_rate_hz` 和 `source_channels` 描述压缩节目的采样率与声道数。AC-3、单一独立子流的 E-AC-3 及无扩展的常规 DTS Core 可核对两项。DTS Core 使用 [ETSI TS 102 114 表 5-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的 AMODE 和 LFF。TrueHD、含多个子流的 E-AC-3 及 XCH、XXCH 只核对采样率。需要选择资产、解析扩展或全流数值不一致的字段为 `null`。
 

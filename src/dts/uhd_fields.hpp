@@ -74,17 +74,18 @@ struct UhdFtoc {
     bool sync{};
     std::size_t size{}, required{};
     std::string_view error{};
+    UhdMix mix{};
 };
 
 // §6.4.3–6.4.6. Bound all subsequent reads to the declared FTOC, excluding
 // its CRC. Only full-channel predictive frames omit the checksum.
 inline UhdFtoc read_ftoc(std::span<const std::uint8_t> bytes, BitReader& bits,
-                         UhdMix mix, bool initialized) noexcept {
+                         std::optional<UhdMix> mix, bool initialized) noexcept {
     std::uint64_t word;
     if (!bits.read(32, word)) return {.required = 4};
     const bool sync = word == 0x40411bf2;
     if (!sync && word != 0x71c442e8) return {.error = "invalid_dts_uhd_sync"};
-    if (!sync && !initialized) return {.error = "dts_uhd_sync_required"};
+    if (!sync && (!initialized || !mix)) return {.error = "dts_uhd_sync_required"};
 
     const auto length = variable(bits, {5, 8, 10, 12});
     if (!length) return {.required = 6}; // The length code fits in 15 bits.
@@ -98,9 +99,11 @@ inline UhdFtoc read_ftoc(std::span<const std::uint8_t> bytes, BitReader& bits,
     if (sync) {
         std::uint64_t full;
         if (!bits.read(1, full)) return {.error = "short_dts_uhd_ftoc"};
-        if (full != (mix == UhdMix::full_channel)) return {.error = "unsupported_dts_uhd_mix"};
+        const auto declared = full ? UhdMix::full_channel : UhdMix::general;
+        if (mix && declared != *mix) return {.error = "unsupported_dts_uhd_mix"};
+        mix = declared;
     }
-    return {.sync = sync, .size = size};
+    return {.sync = sync, .size = size, .mix = *mix};
 }
 
 } // namespace ooa::dts

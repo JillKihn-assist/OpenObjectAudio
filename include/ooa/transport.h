@@ -24,7 +24,7 @@ extern "C" {
 #endif
 
 #define OOA_TRANSPORT_ABI_MAJOR 1u
-#define OOA_TRANSPORT_ABI_MINOR 2u
+#define OOA_TRANSPORT_ABI_MINOR 3u
 
 typedef int32_t ooa_transport_status;
 enum {
@@ -75,6 +75,15 @@ typedef struct {
     uint64_t error_offset;
 } ooa_transport_result;
 
+/* ABI 1.3. Same lifetime as ooa_transport_result, with room for a
+   complete Type IV profile 1 sequence. */
+typedef struct {
+    ooa_transport_burst bursts[8];
+    uint32_t burst_count;
+    const char* error;
+    uint64_t error_offset;
+} ooa_transport_sequence;
+
 /* ABI 1.1. The clock counts interleaved carrier frames from zero after
    create/reset, including preambles and padding. Time in seconds is
    first_carrier_frame / (double)carrier_rate_hz. */
@@ -113,6 +122,17 @@ typedef struct {
        and dst is untouched. Never send IEC data to a PCM mixer. */
     ooa_transport_status(OOA_TRANSPORT_CALL* read_output)(ooa_transport*, uint8_t* dst,
                                                         uint32_t capacity_bytes, ooa_transport_delivery* out);
+
+    /* ABI 1.3. Experimental raw DTS-UHD multi-burst mapping, starting at
+       a sync AU. Choose 2 or 8 carrier channels. bursts_per_au and
+       delay_factor independently take 1, 2, 4 or 8. When enabled the
+       queue must hold at least one whole sequence. Use push_sequence
+       instead of push. finish and reset retain their existing types. */
+    ooa_transport_status(OOA_TRANSPORT_CALL* create_dts_uhd)(uint32_t carrier_channels,
+        uint32_t bursts_per_au, uint32_t delay_factor, ooa_transport** out);
+    /* Accepts all handle types. OUTPUT_FULL leaves the AU unconsumed. */
+    ooa_transport_status(OOA_TRANSPORT_CALL* push_sequence)(ooa_transport*, const uint8_t* au,
+        uint32_t byte_count, ooa_transport_sequence*);
 } ooa_transport_api_v1;
 
 /* Returns the largest complete table fitting table_size (at least the

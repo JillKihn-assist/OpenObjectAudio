@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/transport.h>
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,7 +44,17 @@ static void negotiate(void) {
     CHECK(old.table.create(OOA_TRANSPORT_AC3, &handle) == OOA_TRANSPORT_OK);
     old.table.destroy(handle);
 
-    CHECK(ooa_transport_get_api(1, 1, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    const uint32_t v12 = offsetof(ooa_transport_api_v1, create_dts_uhd);
+    memset(&api, 0xa5, sizeof(api));
+    CHECK(ooa_transport_get_api(1, 3, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 1, v12 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    for (size_t i = 0; i < sizeof(api); ++i) CHECK(((unsigned char*)&api)[i] == 0xa5);
+    CHECK(ooa_transport_get_api(1, 2, v12, &api) == OOA_TRANSPORT_OK);
+    CHECK(api.written_size == v12 && api.abi_minor == 2);
+    for (size_t i = v12; i < sizeof(api); ++i) CHECK(((unsigned char*)&api)[i] == 0xa5);
+    CHECK(api.create(OOA_TRANSPORT_DTS_HD_2CH, &handle) == OOA_TRANSPORT_OK);
+    CHECK(api.prepare_output(handle, 1) == OOA_TRANSPORT_OK);
+    api.destroy(handle);
     CHECK(ooa_transport_get_api(1, 2, v10, &old.table) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 1, sizeof(api), &api) == OOA_TRANSPORT_OK);
     CHECK(api.written_size == sizeof(api) && api.abi_minor >= 1);
@@ -299,6 +310,53 @@ static void mat(void) {
     api.destroy(handle);
 }
 
+static void uhd(void) {
+    uint8_t sync[26] = {0x40,0x41,0x1b,0xf2,0x2a,0x18,0x03,0x20,0x60,0x73,0x6e};
+    const uint8_t next[17] = {0x71,0xc4,0x42,0xe8,0x14,0x0b};
+    for (unsigned i = 11; i < sizeof(sync); ++i) sync[i] = (uint8_t)i;
+    ooa_transport* handle;
+    ooa_transport_result old;
+    ooa_transport_sequence result;
+    CHECK(api.create_dts_uhd(4, 8, 1, &handle) == OOA_TRANSPORT_INVALID_ARGUMENT && !handle);
+    CHECK(api.create_dts_uhd(8, 16, 1, &handle) == OOA_TRANSPORT_INVALID_ARGUMENT && !handle);
+    CHECK(api.create_dts_uhd(8, 8, 3, &handle) == OOA_TRANSPORT_INVALID_ARGUMENT && !handle);
+    CHECK(api.create_dts_uhd(8, 8, 4, &handle) == OOA_TRANSPORT_OK);
+    CHECK(api.prepare_output(handle, 7) == OOA_TRANSPORT_INVALID_ARGUMENT);
+    CHECK(api.prepare_output(handle, 8) == OOA_TRANSPORT_OK);
+    CHECK(api.push(handle, sync, sizeof(sync), &old) == OOA_TRANSPORT_INVALID_ARGUMENT && !old.burst_count);
+    CHECK(api.push_sequence(handle, sync, sizeof(sync), &result) == OOA_TRANSPORT_OK);
+    CHECK(result.burst_count == 8);
+    static uint8_t wire[65536];
+    unsigned cursor = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        const ooa_transport_burst* b = &result.bursts[i];
+        const unsigned n = i < 2 ? 4 : 3;
+        carrier(b, 192000, 8, 512, 0x0a11, 1 + n);
+        CHECK(b->bytes[9] == (0x61 | (i << 2)));
+        for (unsigned j = 1; j <= n; ++j) CHECK(b->bytes[8 + (j ^ 1)] == sync[cursor++]);
+        memcpy(wire + 8192 * i, b->bytes, 8192);
+    }
+    CHECK(cursor == sizeof(sync));
+    read_frames(handle, sizeof(wire) - 16, 0, 4095, 192000, 8, wire);
+    CHECK(api.push_sequence(handle, next, sizeof(next), &result) == OOA_TRANSPORT_OUTPUT_FULL);
+    CHECK(!result.burst_count && !result.error);
+    read_frames(handle, 16, 4095, 1, 192000, 8, wire + sizeof(wire) - 16);
+    CHECK(api.push_sequence(handle, next, sizeof(next), &result) == OOA_TRANSPORT_OK && result.burst_count == 8);
+    CHECK(api.finish(handle, &old) == OOA_TRANSPORT_OK && !old.burst_count);
+    CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+    no_output(handle, 16, OOA_TRANSPORT_NEED_INPUT);
+    CHECK(api.push_sequence(handle, next, sizeof(next), &result) == OOA_TRANSPORT_REJECTED);
+    CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+    CHECK(api.finish(handle, &old) == OOA_TRANSPORT_REJECTED);
+    CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+    uint8_t combined[sizeof(sync) + sizeof(next)];
+    memcpy(combined, sync, sizeof(sync));
+    memcpy(combined + sizeof(sync), next, sizeof(next));
+    CHECK(api.push_sequence(handle, combined, sizeof(combined), &result) == OOA_TRANSPORT_REJECTED);
+    CHECK(result.error_offset == sizeof(sync) && !result.burst_count);
+    api.destroy(handle);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 3);
     negotiate();
@@ -308,6 +366,7 @@ int main(int argc, char** argv) {
     ac3(argv[2], 1);
     eac3_stream();
     dts();
+    uhd();
     mat();
     return 0;
 }

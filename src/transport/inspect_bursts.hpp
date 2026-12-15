@@ -2,6 +2,7 @@
 #pragma once
 
 #include "iec61937_internal.hpp"
+#include "dts_uhd_burst.hpp"
 
 #include <ooa/dts_access_unit.hpp>
 #include <ooa/dts_hd_burst.hpp>
@@ -15,7 +16,7 @@
 namespace ooa::iec {
 
 // A file produced by one transport handle. DTS periods can change length.
-enum class Format { ac3, eac3, dts_core, dts_hd, truehd_mat };
+enum class Format { ac3, eac3, dts_core, dts_hd, truehd_mat, dts_uhd };
 
 struct Inspection {
     std::string_view error{};
@@ -26,6 +27,7 @@ struct Inspection {
     std::uint32_t source_rate_hz{}; // Zero when extension or presentation selection is needed.
     std::uint32_t source_channels{}; // Zero for unknown or varying configurations.
     std::uint64_t access_units{};
+    unsigned bursts_per_au{}, delay_factor{};
     std::uint64_t carrier_frames() const noexcept { return channels ? bytes / (2 * channels) : 0; }
 
     bool permits_source_rate(std::uint32_t hz) const noexcept {
@@ -37,16 +39,20 @@ struct Inspection {
         return false;
     }
 
-    void accept(const Iec61937Burst& burst) {
+    void accept(std::uint32_t rate, std::uint16_t lanes, std::uint16_t frames, unsigned count = 1) {
         if (!periods) {
-            rate_hz = burst.carrier_rate_hz;
-            channels = burst.carrier_channels;
-            min_frames = burst.carrier_frames;
+            rate_hz = rate;
+            channels = lanes;
+            min_frames = frames;
         }
-        min_frames = std::min(min_frames, burst.carrier_frames);
-        max_frames = std::max(max_frames, burst.carrier_frames);
-        ++periods;
-        bytes += burst.bytes.size();
+        min_frames = std::min(min_frames, frames);
+        max_frames = std::max(max_frames, frames);
+        periods += count;
+        bytes += count * frames * lanes * 2u;
+    }
+
+    void accept(const Iec61937Burst& burst) {
+        accept(burst.carrier_rate_hz, burst.carrier_channels, burst.carrier_frames);
     }
 };
 
@@ -55,6 +61,62 @@ using Bytes = std::span<const std::uint8_t>;
 inline unsigned word(Bytes data, std::size_t pos) {
     return data[pos] | (unsigned{data[pos + 1]} << 8);
 }
+
+// Recover one physical AU at a time. Count periods only after the entire
+// sequence, including its FTOC and carrier duration, has been verified.
+class UhdInspection {
+    dts::UhdFramer framer_;
+    std::vector<std::uint8_t> au_;
+    unsigned next_{}, first_size_{}, previous_size_{}, period_bytes_{};
+
+public:
+    std::string_view push(Bytes wire, unsigned pd, Inspection& out) {
+        if (pd < 2) return "empty DTS-UHD fragment";
+        const unsigned control = wire[9];
+        const unsigned count = 1u << ((control >> 5) & 3);
+        const unsigned factor = 8u >> (control & 3);
+        if ((control & 0x80) || ((control >> 2) & 7) != next_) return "invalid DTS-UHD burst index";
+        if (!out.periods && !next_) {
+            out.bursts_per_au = count;
+            out.delay_factor = factor;
+        }
+        if (count != out.bursts_per_au || factor != out.delay_factor)
+            return "DTS-UHD multi-burst configuration changed";
+        if (!next_) {
+            first_size_ = previous_size_ = pd;
+            period_bytes_ = static_cast<unsigned>(wire.size());
+        }
+        if (period_bytes_ != wire.size() || pd > previous_size_ || pd + 1 < first_size_)
+            return "inconsistent DTS-UHD fragments";
+        previous_size_ = pd;
+        for (unsigned i = 1; i < pd; ++i) au_.push_back(wire[8 + (i ^ 1u)]);
+        for (unsigned i = pd; i < period_bytes_ - 8; ++i)
+            if (wire[8 + (i ^ 1u)]) return "nonzero DTS-UHD padding";
+        if (++next_ != count) return {};
+
+        const auto frame = framer_.probe(au_, true);
+        if (!frame.error.empty()) return frame.error;
+        if (frame.consumed_bytes != au_.size()) return "multiple AUs in DTS-UHD sequence";
+        const auto frames = frame.ticks * 4;
+        const auto bytes = period_bytes_ * count;
+        const auto lanes = bytes / (frames * 2);
+        if ((lanes != 2 && lanes != 8) || frames * lanes * 2 != bytes || frames % count)
+            return "DTS-UHD carrier duration mismatch";
+        if (out.periods && (out.channels != lanes || out.rate_hz != frame.clock * 4))
+            return "DTS-UHD carrier changed";
+        out.source_rate_hz = frame.sample_rate;
+        out.accept(frame.clock * 4, static_cast<std::uint16_t>(lanes), static_cast<std::uint16_t>(frames / count), count);
+        ++out.access_units;
+        next_ = 0;
+        au_.clear();
+        return {};
+    }
+
+    std::string_view finish() const {
+        if (next_) return "truncated DTS-UHD sequence";
+        return framer_.finish();
+    }
+};
 
 // MAT places variable-length FBA units across two data regions per period.
 // Recover whole units, then let the existing packer verify the FIFO clock,
@@ -123,6 +185,7 @@ class MatInspection {
         return out;
     };
     std::optional<MatInspection> mat;
+    std::optional<UhdInspection> uhd;
     DtsHdBurstPacker hd;
     std::uint8_t blocks{};
     std::vector<std::uint8_t> wire, au;
@@ -151,6 +214,11 @@ class MatInspection {
             period = (512 * 4u) << ((pc & 31) - 11);
             break;
         case 17:
+            if ((pc & ~0x700u) == 0x811 && ((pc >> 8) & 7) <= 5) {
+                format = Format::dts_uhd;
+                period = 2048u << ((pc >> 8) & 7);
+                break;
+            }
             if ((pc & 0xff) != 0x11 || (pc >> 8) < 2 || (pc >> 8) > 5)
                 return fail("unsupported DTS-HD period");
             format = Format::dts_hd;
@@ -159,7 +227,7 @@ class MatInspection {
         case 22: format = Format::truehd_mat; period = detail::mat::period; break;
         default: return fail("unsupported IEC data type");
         }
-        if ((out.periods || mat) && out.format != format) return fail("IEC format changed");
+        if ((out.periods || mat || uhd) && out.format != format) return fail("IEC format changed");
         out.format = format;
         if (format == Format::truehd_mat) {
             if (pc != 22 || pd != detail::mat::period - detail::iec61937_overhead)
@@ -178,6 +246,12 @@ class MatInspection {
         // Never let a malformed length consume the following period.
         if (payload > period - detail::iec61937_overhead) return fail("invalid IEC length");
         if (!read_to(period)) return fail("truncated IEC period");
+        if (format == Format::dts_uhd) {
+            if (!uhd) uhd.emplace();
+            const auto error = uhd->push(wire, pd, out);
+            if (!error.empty()) return fail(error);
+            continue;
+        }
         unsigned start = 8, size = payload;
         if (format == Format::dts_hd) {
             if (payload < 12) return fail("short DTS-HD wrapper");
@@ -213,6 +287,10 @@ class MatInspection {
         }
         out.accept(burst);
         ++out.access_units;
+    }
+    if (uhd) {
+        const auto error = uhd->finish();
+        if (!error.empty()) return fail(error);
     }
     if (mat) {
         const auto error = mat->finish(out);

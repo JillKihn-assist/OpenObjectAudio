@@ -41,6 +41,7 @@ inline std::array<std::uint8_t, 52> describe(const iec::Inspection& stream, Cont
             throw std::invalid_argument("expected an eight-channel 176.4 or 192 kHz DTS-HD HBR carrier");
         subtype = 0x0b;
         break;
+    case dts_uhd: throw std::invalid_argument("no verified WASAPI mapping for DTS-UHD multi-burst");
     case truehd_mat: subtype = 0x0c; break; // Dolby MLP (MAT 1.0).
     }
     std::array<std::uint8_t, 52> data{};
