@@ -3,6 +3,9 @@
 #include <ooa/dts_access_unit.hpp>
 #include <ooa/dts_decoder.hpp>
 #include "../src/dts/hd_objects.hpp"
+#ifdef OOA_HAVE_DTS_ACE
+#include "../src/dts/ace.hpp"
+#endif
 #include "../src/dts/xll_bed.hpp"
 #ifdef OOA_HAVE_DTS_CORE
 #include "../src/dts/core.hpp"
@@ -47,7 +50,7 @@ using Bytes = std::span<const std::uint8_t>;
 #ifdef OOA_HAVE_CODED_TRACK
 cli::PacketCodec track_codec(std::string_view name) {
     using Params = const AVCodecParameters&;
-    if (name == "dts" || name == "dts-hd")
+    if (name == "dts" || name == "dts-hd" || name == "dts-ace")
         return {"DTS", [](Params p) { return p.codec_id == AV_CODEC_ID_DTS; }, nullptr, true};
     if (name == "truehd")
         return {"TrueHD", [](Params p) { return p.codec_id == AV_CODEC_ID_TRUEHD; }, nullptr, true};
@@ -462,11 +465,128 @@ const char* role_name(SpeakerRole role) {
     case top_front_right: return "TFR";
     case top_front_centre: return "TFC";
     case top_centre: return "TC";
+    case top_middle_left: return "TML";
+    case top_middle_right: return "TMR";
+    case wide_left: return "WL";
+    case wide_right: return "WR";
+    case lfe2: return "LFE2";
     case top_rear_left: return "TBL";
     case top_rear_right: return "TBR";
     default: throw std::runtime_error("unknown output speaker");
     }
 }
+
+void write_pcm(std::FILE* output, std::span<float> samples) {
+    static_assert(sizeof(float) == 4);
+    if constexpr (std::endian::native == std::endian::big) {
+        auto data = std::as_writable_bytes(std::span(samples));
+        for (std::size_t i = 0; i < data.size(); i += 4)
+            std::reverse(data.begin() + i, data.begin() + i + 4);
+    }
+    write_bytes(output, samples.data(), samples.size() * sizeof(float));
+}
+
+#ifdef OOA_HAVE_DTS_ACE
+void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, const SpeakerLayout& layout) {
+    summary << R"(,"declared_speakers":[)";
+    for (std::size_t i = 0; i < layout.size(); ++i)
+        summary << (i ? ",\"" : "\"") << role_name(layout[i].role) << '"';
+    summary << R"(],"declared_positions":[)";
+    for (std::size_t i = 0; i < layout.size(); ++i) {
+        if (i) summary << ',';
+        if (const auto pos = layout[i].position)
+            summary << R"({"azimuth":)" << pos->azimuth << R"(,"elevation":)" << pos->elevation << '}';
+        else summary << "null";
+    }
+    summary << R"(],"speakers":)";
+    if (layout.size() == 1 || (layout.size() == 2 && format.stereo == 1)) {
+        summary << "[\"" << role_name(layout[0].role) << '"';
+        if (layout.size() == 2) summary << ",\"" << role_name(layout[1].role) << '"';
+        summary << ']';
+    } else {
+        // A channel mask alone does not bind multiple stereo streams to
+        // particular speaker pairs. Preserve their coded order explicitly.
+        summary << R"(null,"stream_order":[)";
+        if (format.lfe) summary << R"("lfe",)";
+        for (unsigned i = 0; i < format.mono; ++i)
+            summary << (i ? "," : "") << "\"mono_" << i << '"';
+        for (unsigned i = 0; i < format.stereo; ++i)
+            summary << (i || format.mono ? "," : "") << "\"pair_" << i << "_0\",\"pair_" << i << "_1\"";
+        summary << ']';
+    }
+}
+
+void inspect_ace(Input& input) try {
+    DtsUhdProbe probe;
+    dts::ace::Format previous;
+    while (input.next()) {
+        const auto frame = input.parse([&](Bytes b, bool end) { return probe.probe_frame(b, end); }).frame;
+        const auto packet = dts::ace::parse_packet(frame, input.view().first(frame.frame_bytes), previous);
+        previous = packet.format;
+        std::cout << R"({"offset":)" << input.offset << R"(,"bytes":)" << frame.frame_bytes
+                  << R"(,"sync":)" << frame.sync_frame << R"(,"sample_rate":)" << frame.sample_rate
+                  << R"(,"samples":)" << frame.samples << R"(,"audio_bytes":)" << frame.audio_bytes
+                  << R"(,"ace_header_bytes":)" << packet.header_bytes << R"(,"padding_bytes":)" << packet.padding
+                  << R"(,"lfe_bytes":)" << packet.lfe.size() << R"(,"streams":[)";
+        for (unsigned i = 0; i < previous.streams(); ++i) {
+            if (i) std::cout << ',';
+            std::cout << R"({"channels":)" << (i < previous.mono ? 1 : 2)
+                      << R"(,"bands":)" << previous.bands[i] << R"(,"bytes":)" << packet.payloads[i].size() << '}';
+        }
+        std::cout << ']';
+        if (frame.sync_frame) print_ace_layout(std::cout, previous, packet.layout);
+        std::cout << "}\n";
+        input.advance(frame.frame_bytes);
+    }
+} catch (std::string_view error) {
+    fail(input.offset, error);
+}
+
+void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> preroll,
+                std::ostream& summary) try {
+    DtsUhdProbe probe;
+    dts::ace::Decoder decoder;
+    dts::ace::Format format;
+    SpeakerLayout layout;
+    std::uint64_t units = 0, warmed = 0;
+    std::vector<float> interleaved;
+    const auto emit = [&](std::span<const dts::ace::Plane> block) {
+        if (block.empty()) return;
+        if (warmed < preroll.value_or(0)) { ++warmed; return; }
+        interleaved.resize(1024 * block.size());
+        for (std::size_t i = 0; i < 1024; ++i)
+            for (std::size_t c = 0; c < block.size(); ++c)
+                interleaved[i * block.size() + c] = block[c][i];
+        write_pcm(output, interleaved);
+        ++units;
+    };
+    while (input.next()) {
+        const auto frame = input.parse([&](Bytes b, bool end) { return probe.probe_frame(b, end); }).frame;
+        const auto packet = dts::ace::parse_packet(frame, input.view().first(frame.frame_bytes), format);
+        if (layout.empty()) layout = packet.layout;
+        format = packet.format;
+        emit(decoder.decode(packet, frame.sync_frame));
+        input.advance(frame.frame_bytes);
+    }
+    emit(decoder.finish());
+    if (!units) fail(input.offset, "preroll leaves no audio to decode");
+
+    summary << R"({"format":"f32le","backend_profile":"native_ace_experimental","access_units":)" << units
+            << R"(,"lookahead_samples":1024,"sample_rate":)" << format.rate
+            << R"(,"channels":)" << format.channels() << R"(,"frames":)" << units * 1024;
+    if (preroll) summary << R"(,"preroll_units":)" << warmed;
+    const auto& [models, spare, max_spare] = decoder.allocation_stats();
+    summary << R"(,"allocation_models":[)";
+    for (std::size_t i = 0; i < models.size(); ++i)
+        summary << (i ? "," : "") << models[i];
+    summary << R"(],"estimated_masking_streams":)" << models[0] + models[2] + models[3]
+            << R"(,"streams_with_spare_bytes":)" << spare << R"(,"max_spare_bits":)" << max_spare;
+    print_ace_layout(summary, format, layout);
+    summary << "}\n";
+} catch (std::string_view error) {
+    fail(input.offset, error);
+}
+#endif
 
 template<class Decoder>
 void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std::uint64_t> preroll,
@@ -498,13 +618,7 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         } else if (profile != block.profile) profile = DtsPcmProfile::unknown;
         if (block.standard_heights) ++heights;
         if (block.compatibility_fallback) ++fallbacks;
-        static_assert(sizeof(float) == 4);
-        if constexpr (std::endian::native == std::endian::big) {
-            auto data = std::as_writable_bytes(std::span(block.pcm));
-            for (std::size_t i = 0; i < data.size(); i += 4)
-                std::reverse(data.begin() + i, data.begin() + i + 4);
-        }
-        write_bytes(output, block.pcm.data(), block.pcm.size() * sizeof(float));
+        write_pcm(output, block.pcm);
         frames += block.frames;
         ++units;
         input.advance(size);
@@ -537,8 +651,15 @@ bool parse_count(std::string_view text, std::optional<T>& target) {
 
 constexpr const char* usage =
     "ooa_streams inspect dts|dts-uhd|dts-uhd-objects|ac4|mhas INPUT\n"
+#ifdef OOA_HAVE_DTS_ACE
+    "ooa_streams inspect dts-ace INPUT\n"
+    "DTS ACE is experimental. Multiple pairs are returned in coded order, without speaker binding.\n"
+#endif
     "ooa_streams pack ac3|eac3|dts|dts-hd|truehd INPUT NEW.iec\n"
     "ooa_streams decode "
+#ifdef OOA_HAVE_DTS_ACE
+    "dts-ace|"
+#endif
 #ifdef OOA_HAVE_DCA
     "dts|dts-bed|"
 #endif
@@ -602,7 +723,12 @@ int main(int argc, char** argv) {
 #else
     constexpr bool express = false;
 #endif
-    const bool decoding = action == "decode" && (dca || native_core || express || format == "dts-xll");
+#ifdef OOA_HAVE_DTS_ACE
+    const bool ace = format == "dts-ace";
+#else
+    constexpr bool ace = false;
+#endif
+    const bool decoding = action == "decode" && (dca || native_core || express || ace || format == "dts-xll");
     std::optional<std::uint64_t> preroll;
     const int first_option = inspecting ? 4 : 5;
     const auto is_option = [](std::string_view arg) { return arg == "--preroll" || arg == "--coded-stream"; };
@@ -632,13 +758,20 @@ int main(int argc, char** argv) {
     try {
         if (inspecting) {
             Input input(argv[3], format, stream);
-            inspect(input, format);
+#ifdef OOA_HAVE_DTS_ACE
+            if (ace) inspect_ace(input);
+            else
+#endif
+                inspect(input, format);
         } else {
             Input input(argv[3], decoding ? "dts" : format, stream);
             output = std::fopen(argv[4], "wbx");
             if (!output) throw std::runtime_error("expected a new writable output file");
             std::ostringstream summary;
             if (packing) pack(input, output, format, summary);
+#ifdef OOA_HAVE_DTS_ACE
+            else if (ace) decode_ace(input, output, preroll, summary);
+#endif
 #ifdef OOA_HAVE_DCA
             else if (dca) {
                 const auto mode = format == "dts-bed" ? DtsPresentation::compatibility_bed : DtsPresentation::automatic;

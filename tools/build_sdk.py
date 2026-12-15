@@ -64,7 +64,8 @@ file(WRITE "${CMAKE_BINARY_DIR}/ooa-toolchain.txt" "${selected}")
 """
 CMAKE_PROGRAMS = ("CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER", "CMAKE_LINKER", "CMAKE_AR")
 PREFIX_VARIABLES = ("OOA_FFMPEG_PREFIX", "OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ETSI_TABLES_DIR",
-                    "OOA_DTS_CORE_TABLES_DIR", "OOA_ETSI_ISF_TABLES_DIR", "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX",
+                    "OOA_DTS_CORE_TABLES_DIR", "OOA_DTS_ACE_TABLES_DIR", "OOA_ETSI_ISF_TABLES_DIR",
+                    "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX",
                     "OOA_OAR_PREFIX", "OOA_IAMF_PREFIX", "OOA_OPUS_REFERENCE_PREFIX")
 
 
@@ -604,14 +605,19 @@ def run(command: list[str], log, **kwargs) -> None:
         raise BuildError(f"command failed with exit {call.returncode}: {' '.join(map(str, command))}")
 
 
-def recipes(with_dts_core, with_dts_vq=False):
+def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False):
     pins, parts = material_pins(), components()
-    if with_dts_core:
-        source = "third_party/etsi/dts-pinned.json"
+
+    def pdf_material(name, source):
         dts = load_json(source)
-        pins["etsi-dts"] = material_row("etsi-dts", {
+        pins[name] = material_row(name, {
             "project": dts["standard"], "archive_url": dts["source_url"],
             "archive_sha256": dts["pdf_sha256"], "license": dts["notice"]})
+        return dts
+
+    if with_dts_core:
+        source = "third_party/etsi/dts-pinned.json"
+        dts = pdf_material("etsi-dts", source)
         inputs = ["etsi-dts"]
         step = ["{python}", "-B", "tools/extract_dts_tables.py", "{etsi-dts}", "{prefix}"]
         if with_dts_vq:
@@ -624,11 +630,18 @@ def recipes(with_dts_core, with_dts_vq=False):
                                 "tools/dts_huffman.py", "tools/extract_dts_lbr.py"],
                                [step],
                                variant_sensitive=False, cmake="OOA_DTS_CORE_TABLES_DIR"))
+    if with_dts_ace:
+        source = "third_party/etsi/dts-ace-pinned.json"
+        pdf_material("etsi-dts-ace", source)
+        parts.append(Component("etsi-dts-ace-tables", ["etsi-dts-ace"],
+                               [source, "tools/extract_dts_ace.py", "tools/extract_etsi_tables.py"],
+                               [["{python}", "-B", "tools/extract_dts_ace.py", "{etsi-dts-ace}", "{prefix}"]],
+                               variant_sensitive=False, cmake="OOA_DTS_ACE_TABLES_DIR"))
     return pins, parts
 
 
 def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
-    pins, every = recipes(args.with_dts_core, args.with_dts_vq)
+    pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace)
     report: dict = {"tool": "build_sdk", "schema": SCHEMA, "config": args.config, "variant": args.variant,
                     "source": str(ROOT), "revision": source_revision(),
                     "paths": {"cache": str(cache_root), "build": str(build_dir), "install": str(final),
@@ -816,7 +829,7 @@ def write_report(build_dir: Path, report: dict, log) -> None:
 
 
 def materials(args) -> int:
-    pins, every = recipes(args.with_dts_core, args.with_dts_vq)
+    pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace)
     present = scan_materials([d.resolve() for d in args.check], pins) if args.check else {}
     rows = []
     for pin in pins.values():
@@ -900,6 +913,8 @@ def main(argv: list[str] | None = None) -> int:
                              help="include native DTS Core tables from a local ETSI TS 102 114 V1.6.1 PDF")
         command.add_argument("--with-dts-vq", action="store_true",
                              help="include native DTS Core and the local ADPCM/HF/LFE response file from measure_dts_vq.py")
+        command.add_argument("--with-dts-ace", action="store_true",
+                             help="enable experimental ACE in ooa_streams using a local ETSI TS 103 491 V1.2.1 PDF (full only)")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],
                      help="directory of local materials (repeatable); optional only for core without --with-dts-core")
@@ -930,6 +945,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     if args.jobs < 1:
         parser.error("--jobs must be positive")
+    if args.with_dts_ace and args.config != "full":
+        parser.error("--with-dts-ace requires --config full")
     if (args.config != "core" or args.with_dts_core) and not args.materials:
         parser.error(f"--config {args.config} needs --materials")
     if args.config != "core" and args.variant == "sanitize" and os.name == "nt":

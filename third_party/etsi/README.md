@@ -48,6 +48,18 @@ python3 -B tools/measure_dts_vq.py /tmp/core-vq.bin --ffmpeg /path/to/ffmpeg
 python3 -B tools/extract_dts_tables.py /path/to/ts_102114v010601p.pdf /tmp/ooa-dts-tables --vq /tmp/core-vq.bin
 ```
 
+## TS 103 491 的 ACE 解码表
+
+[TS 103 491 V1.2.1 第 10 章](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=219)给出 ACE 的频带、长时合成、对数增益、向量量化和低频插值表。[提取器](../../tools/extract_dts_ace.py)使用 Poppler 的 `pdftotext` 读取本地 PDF，分别按[固定摘要](dts-ace-pinned.json)校验原文件和生成头文件。
+
+```sh
+python3 -B tools/extract_dts_ace.py /path/to/ts_103491v010201p.pdf /tmp/ooa-ace-tables
+```
+
+生成的 `ooa_dts_ace.hpp` 只供本地构建使用。`ooa-dts-ace.json` 记录版本、来源、表号、权利声明和摘要。表 10-5 的 44.1 kHz 配置中，频带索引 6、9、10（从 0 起）的 `log_band_size` 与相应频带宽度的二进制对数有出入，提取器保留表中原值。
+
+使用 [SDK 配方](../../docs/SDK_BUILD.md#dts-uhd-ace-码流工具)时选择 `--config full --with-dts-ace`。直接配置 CMake 时为码流工具指定 `OOA_DTS_ACE_TABLES_DIR=/tmp/ooa-ace-tables` 和双精度 KISS FFT 的 `OOA_KISSFFT_PREFIX`。来源声明及适用条件随标准数据保留。
+
 ## TS 103 190-2 的 ISF 系数
 
 TS 103 190-2 V1.2.1 §5.10.3 和 Annex A.2.1 给出六种堆叠环格式到十种目标布局的有符号矩阵。固定版本、附件和包内 C 源文件的摘要见 [isf-pinned.json](isf-pinned.json)。[ETSI 规范](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.02.01_60/ts_10319002v010201p.pdf)

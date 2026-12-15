@@ -421,16 +421,58 @@ class BuildCommandTests(unittest.TestCase):
             if self.fail_c_consumer:
                 raise build_sdk.BuildError("installed C consumer failed")
 
-    def build(self, config="full", cache=None, trees=None, sdks=None, *, skip_tests=False):
+    def build(self, config="full", cache=None, trees=None, sdks=None, *, skip_tests=False, ace=False):
         arguments = ["build", "--config", config, "--materials", str(self.materials), "--cache",
                      str(cache or self.cache), "--build", str(trees or self.trees), "--install", str(sdks or self.sdks)]
         if skip_tests:
             arguments.append("--skip-tests")
+        if ace:
+            arguments.append("--with-dts-ace")
         with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
             return build_sdk.main(arguments)
 
     def report(self, config="full"):
         return json.loads((self.trees / f"{config}-release" / "ooa-sdk-build.json").read_text())
+
+    def test_ace_is_an_opt_in_full_stream_tool(self):
+        for config in ("core", "adm-read", "read"):
+            with self.subTest(config=config), self.assertRaises(SystemExit) as refused:
+                self.build(config, ace=True)
+            self.assertEqual(refused.exception.code, 2)
+        pdf = self.materials / "renamed.pdf"
+        pdf.write_bytes(b"test standard")
+        pin = self.repo / "third_party/etsi/dts-ace-pinned.json"
+        pin.parent.mkdir(parents=True)
+        pin.write_text(json.dumps(dict(standard="ACE", source_url="local", notice="test",
+                                       pdf_sha256=build_sdk.digest_file(pdf))))
+        # Exercise the real material selection and cache with a local table generator.
+        tools = self.repo / "tools"
+        tools.mkdir()
+        (tools / "extract_etsi_tables.py").touch()
+        (tools / "extract_dts_ace.py").write_text("""
+import sys
+from pathlib import Path
+source, directory = map(Path, sys.argv[1:])
+directory.mkdir()
+(directory / "ooa_dts_ace.hpp").write_bytes(source.read_bytes())
+""")
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(build_sdk.main(["materials", "--with-dts-ace", "--check", str(self.materials)]), 0)
+        row = next(row for row in json.loads(output.getvalue()) if row["name"] == "etsi-dts-ace")
+        self.assertEqual(row["needed_by"], ["etsi-dts-ace-tables"])
+        self.assertEqual(Path(row["present"]), pdf)
+        self.assertEqual(self.build(ace=True), 0)
+        report = self.report()
+        self.assertEqual(report["features"], list(build_sdk.CONFIG_FEATURES["full"]))
+        configured = next(arg.split("=", 1)[1] for arg in report["cmake_configure"]
+                          if arg.startswith("-DOOA_DTS_ACE_TABLES_DIR="))
+        self.assertEqual((Path(configured) / "ooa_dts_ace.hpp").read_bytes(), pdf.read_bytes())
+        self.assertEqual(self.build(), 0)
+        self.assertNotIn("etsi-dts-ace", self.report()["materials"])
+        self.assertIn("-DOOA_DTS_ACE_TABLES_DIR=", self.report()["cmake_configure"])
+        pdf.write_bytes(b"changed")
+        self.assertEqual(self.build(ace=True), 3)
+        self.assertEqual([m["name"] for m in self.report()["missing_materials"]], ["etsi-dts-ace"])
 
     def test_empty_build_tree_suite_cannot_publish_a_tested_sdk(self):
         # Let CTest inspect the empty build tree produced by the scripted compiler.
@@ -888,8 +930,8 @@ class PinTests(unittest.TestCase):
                     self.assertNotEqual(after[name], updated[name], name)
 
     def test_every_full_component_material_is_pinned(self):
-        pins = build_sdk.material_pins()
-        for component in build_sdk.components():
+        pins, components = build_sdk.recipes(with_dts_core=True, with_dts_vq=True, with_dts_ace=True)
+        for component in components:
             for material in component.materials:
                 self.assertIn(material, pins)
                 self.assertRegex(pins[material]["sha256"], "^[0-9a-f]{64}$")

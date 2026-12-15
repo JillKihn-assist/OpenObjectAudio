@@ -47,6 +47,24 @@ ABI 1.19 的 `OOA_DTS_NATIVE_XCH` 对应 Core 表构建。`OOA_DTS_NATIVE_X96` �
 
 VQ 构建通过 ABI 1.18 的 `OOA_DTS_NATIVE_VQ` 查询识别。仅使用 PDF 的构建仍可复制原生读取器，遇到依赖码本或 64 倍低频残差的帧时返回 `OOA_UNSUPPORTED`。生成的头文件由 CMake 核对摘要。再次使用同一表目录时以最后一次成功生成的 `provenance.json` 为准。
 
+### DTS-UHD ACE 码流工具
+
+`--config full --with-dts-ace` 为 `ooa_streams` 启用实验性 [ACE 解码](formats/dts-uhd.md)，复用完整配置的双精度 KISS FFT。默认关闭。它和 DTS Core、VQ 选项可以分别启用，也可以一起使用。ACE 的范围限于独立码流工具，`libooa` 的 C 接口和能力查询保持原有语义。
+
+准备完整配置的材料、[ETSI TS 103 491 V1.2.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf) 的本地 PDF 和 Poppler 的 `pdftotext`。下例把工具安装到独立目录。
+
+```sh
+python3 -B tools/build_sdk.py materials --with-dts-ace \
+  --check /path/to/materials --check /path/to/standards
+python3 -B tools/build_sdk.py build --config full --with-dts-ace \
+  --materials /path/to/materials --materials /path/to/standards \
+  --cache /tmp/ooa-sdk/cache --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install
+cmake --install /tmp/ooa-sdk/build/full-release --config Release \
+  --component stream-tools --prefix /tmp/ooa-sdk/streams
+```
+
+材料标识 `etsi-dts-ace` 按 PDF 摘要匹配。`etsi-dts-ace-tables` 缓存[第 10 章数值表](../third_party/etsi/README.md#ts-103-491-的-ace-解码表)，Release 与 sanitize 可复用同一份。安装来源记录位于 `share/OOAStreams/dts-ace/ooa-dts-ace.json`。
+
 ### macOS 完整配置
 
 [macOS 完整 SDK 工作流](../.github/workflows/full-macos.yml)使用 `macos-26` arm64 runner、Apple Clang 与 Unix Makefiles 构建 Release。它从固定来源取得归档并核对 SHA-256，运行 CTest 与迁移后的独立 SDK 消费测试，另记录长流资源观测和重跑时的依赖缓存复用。

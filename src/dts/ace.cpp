@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "ace.hpp"
+#include "ace_layout.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace ooa::dts::ace {
+namespace {
+using namespace std::string_view_literals;
+
+void composition(Bits& bits, Format& fmt) {
+    // Table 9-17. Each preset describes groups of streams, not speaker assignments.
+    constexpr unsigned counts[][3]{
+        {0,1,0}, {0,0,1}, {1,1,2}, {1,1,3}, {1,1,5},
+        {0,1,2}, {0,0,4}, {1,1,4}, {1,2,3}, {1,2,4}};
+    const auto count = [&] { return bits.limits({1,1,2,2,2,4,4,16}); };
+    const auto code = count();
+    if (code < std::size(counts)) {
+        fmt.lfe = counts[code][0];
+        fmt.mono = counts[code][1];
+        fmt.stereo = counts[code][2];
+    } else if (code == 10) {
+        fmt.lfe = count();
+        if (fmt.lfe > 1 || (fmt.lfe && count())) throw "unsupported_ace_lfe_count"sv;
+        fmt.mono = count();
+        fmt.stereo = count();
+    } else throw "invalid_ace_composition"sv;
+    if (!fmt.streams() || fmt.mono + fmt.stereo * 2 > 9) throw "unsupported_ace_channel_count"sv;
+    constexpr unsigned band_count[]{17, 19, 21, 22};
+    if (fmt.streams() > 1 && !bits.flag()) {
+        const auto mono = band_count[bits.read(2)];
+        const auto stereo = band_count[bits.read(2)];
+        for (unsigned i = 0; i < fmt.streams(); ++i) fmt.bands[i] = i < fmt.mono ? mono : stereo;
+    } else {
+        for (unsigned i = 0; i < fmt.streams(); ++i) fmt.bands[i] = band_count[bits.read(2)];
+    }
+}
+
+unsigned low_size(Bits& bits) {
+    const unsigned prefix = bits.read(5);
+    if (prefix < 24) return prefix;
+    const unsigned value = 24 + ((prefix - 24) << 5) + bits.read(5);
+    return value == 279 ? value + bits.read(22) : value;
+}
+} // namespace
+
+Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous) {
+    const auto audio = unit.last(frame.audio_bytes);
+    Bits bits(audio);
+    if (bits.flag() != frame.sync_frame) throw "ace_sync_mismatch"sv;
+    Packet p;
+    auto& fmt = p.format;
+    if (frame.sync_frame) {
+        fmt.deemphasis = !bits.flag();
+        if (!fmt.deemphasis && bits.flag()) throw "unsupported_ace_deemphasis"sv;
+        if (!bits.flag()) throw "unsupported_ace_frame_duration"sv;
+        fmt.rate = bits.flag() ? 48000 : 44100;
+        if (fmt.rate != frame.sample_rate) throw "ace_sample_rate_mismatch"sv;
+    } else {
+        fmt = previous;
+    }
+    // The compact full-mix syntax observed in TS carries one-bit set
+    // markers and a trailing padding record. Table 8-16 codes zero as 0.
+    const auto compact = bits.flag();
+    const auto padded = bits.flag();
+    if (bits.flag() != compact || (!frame.sync_frame && fmt.compact != compact))
+        throw "unsupported_ace_stream_sets"sv;
+    fmt.compact = compact;
+    if (frame.sync_frame) {
+        composition(bits, fmt);
+        p.layout = read_layout(unit.subspan(frame.ftoc_bytes, frame.metadata_bytes), fmt.mono, fmt.stereo, fmt.lfe);
+    }
+
+    const auto lfe_bytes = fmt.lfe ? low_size(bits) : 0;
+    std::array<unsigned, 9> sizes{};
+    for (unsigned i = 0; i < fmt.streams(); ++i)
+        sizes[i] = bits.vlc({2, 7, 9, 13}, {24, 32});
+    if (padded && !compact) p.padding = bits.vlc({7, 31});
+    if (bits.read((8 - bits.used() % 8) % 8)) throw "invalid_ace_header_alignment"sv;
+    p.header_bytes = bits.used() / 8;
+    auto rest = audio.subspan(p.header_bytes);
+    const auto take = [&](unsigned n) {
+        if (!n || n > rest.size()) throw "invalid_ace_stream_size"sv;
+        const auto payload = rest.first(n);
+        rest = rest.subspan(n);
+        return payload;
+    };
+    if (fmt.lfe) p.lfe = take(lfe_bytes);
+    for (unsigned i = 0; i < fmt.streams(); ++i) p.payloads[i] = take(sizes[i]);
+    if (padded && compact) {
+        Bits trailer(rest);
+        p.padding = trailer.vlc({7, 31});
+        if (p.padding < trailer.used() / 8) throw "invalid_ace_padding"sv;
+    }
+    if (p.padding != rest.size()) throw "invalid_ace_payload_length"sv;
+    return p;
+}
+
+std::span<const Plane> Decoder::decode(const Packet& p, bool sync) {
+    const auto& fmt = p.format;
+    const bool ready = !lanes_.empty();
+    if (!ready) {
+        if (!sync) throw "ace_sync_required"sv;
+        lanes_.resize(fmt.streams());
+        output_.resize(fmt.channels());
+        layout_ = p.layout;
+    } else if (sync && (fmt.rate != format_.rate || fmt.lfe != format_.lfe ||
+                        fmt.mono != format_.mono || fmt.stereo != format_.stereo ||
+                        !make_channel_permutation(layout_, p.layout))) {
+        throw "unsupported_ace_format_change"sv;
+    }
+    format_ = fmt;
+    if (fmt.lfe) {
+        Bits bits(p.lfe);
+        decode_lfe(bits, bass_, output_[0], !sync);
+    }
+    auto dest = std::span(output_).subspan(fmt.lfe);
+    for (unsigned i = 0; i < fmt.streams(); ++i) {
+        auto& lane = lanes_[i];
+        Stream s;
+        s.channels = i < fmt.mono ? 1 : 2;
+        s.rate = fmt.rate;
+        s.effective_bands = fmt.bands[i];
+        s.deemphasis = fmt.deemphasis;
+        s.predictive = !sync;
+        if (sync) s.seed ^= 0x9e3779b9u * (i + 1);
+        else s.seed = lane.previous.seed;
+        Bits bits(p.payloads[i]);
+        decode_stream(bits, s, sync ? nullptr : &lane.previous);
+        if (s.coding_mode != 1 && s.coded_bands) {
+            ++stats_.models[s.model];
+            if (bits.left() >= 8) ++stats_.streams_with_spare_bytes;
+            stats_.max_spare_bits = std::max(stats_.max_spare_bits, bits.left());
+        }
+        synthesize(s, lane.synthesis, dest.first(s.channels));
+        dest = dest.subspan(s.channels);
+        lane.previous = std::move(s);
+    }
+    return ready ? pcm() : std::span<const Plane>{};
+}
+
+std::span<const Plane> Decoder::finish() {
+    if (lanes_.empty()) return {};
+    if (format_.lfe) flush_lfe(bass_, output_[0]);
+    auto dest = std::span(output_).subspan(format_.lfe);
+    for (auto& lane : lanes_) {
+        Stream tail;
+        tail.rate = format_.rate;
+        tail.channels = lane.previous.channels;
+        tail.short_frame = lane.synthesis.short_frame;
+        synthesize(tail, lane.synthesis, dest.first(tail.channels));
+        dest = dest.subspan(tail.channels);
+    }
+    lanes_.clear();
+    return pcm();
+}
+
+std::span<const Plane> Decoder::pcm() {
+    for (unsigned i = format_.lfe; i < output_.size(); ++i)
+        for (auto& sample : output_[i]) sample *= 0x1p-15f;
+    for (const auto& channel : output_)
+        for (auto sample : channel)
+            if (!std::isfinite(sample)) throw "invalid_ace_pcm"sv;
+    return output_;
+}
+
+} // namespace ooa::dts::ace

@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "../src/dts/ace_layout.hpp"
+#include "fixtures/dts_audio.hpp"
+
+#include <iostream>
+#include <string_view>
+
+namespace {
+using namespace ooa;
+using namespace std::string_view_literals;
+using dts_fixture::Bytes;
+using dts::ace::read_layout;
+
+void check(bool result, int line) {
+    if (!result) throw std::runtime_error("ACE layout test at line " + std::to_string(line));
+}
+#define CHECK(c) check((c), __LINE__)
+
+Bytes metadata(unsigned index, unsigned mask = 0, bool scale_flags = true, int gain = -1) {
+    dts_fixture::Bits b;
+    b.put(8, 1);
+    b.put(1, 0); // Presentation zero.
+    if (scale_flags) b.put(4, 0);
+    b.put(4, 0); // No static loudness, channel-based object.
+    b.put(4, index);
+    if (index >= 14) b.put(index == 14 ? 16 : 32, mask);
+    if (index >= 2) b.put(1, 0);
+    b.put(1, gain != -1);
+    if (gain != -1) {
+        b.put(1, gain >= 0);
+        if (gain >= 0) b.put(6, static_cast<unsigned>(gain));
+    }
+    return b.data;
+}
+
+std::string_view failure(const Bytes& bytes, unsigned mono, unsigned stereo, unsigned low) {
+    try {
+        (void)read_layout(bytes, mono, stereo, low);
+    } catch (std::string_view reason) {
+        return reason;
+    }
+    return {};
+}
+
+void beds() {
+    using enum SpeakerRole;
+    constexpr SpeakerRole expected[]{centre, front_left, front_right, surround_left, surround_right,
+                                     lfe, top_front_left, top_front_right, top_rear_left, top_rear_right};
+    constexpr int azimuth[]{0, 30, -30, 110, -110, 0, 45, -45, 135, -135};
+    for (const auto& data : {Bytes{1, 0, 0x38}, metadata(7, 0, false), metadata(14, 0x802f),
+                             metadata(15, 0x802f, false), metadata(15, 0x802f)}) {
+        const auto channels = read_layout(data, 1, 4, 1);
+        CHECK(channels.size() == std::size(expected));
+        for (unsigned i = 0; i < channels.size(); ++i) {
+            CHECK(channels[i].role == expected[i]);
+            const auto position = channels[i].position;
+            CHECK(position.has_value() == (i != 5));
+            if (!position) continue;
+            CHECK(position->azimuth == azimuth[i]);
+            CHECK(position->elevation == (i < 6 ? 0 : 45));
+        }
+    }
+    const auto seven = read_layout(metadata(5), 1, 3, 1);
+    CHECK(seven.size() == 8 && seven[4].role == rear_left && seven[6].role == side_left);
+    CHECK(seven[4].position->azimuth == 150 && seven[7].position->azimuth == -90);
+    const auto upper = read_layout(metadata(15, 0xc000f), 1, 4, 1);
+    CHECK(upper.size() == 10 && upper[6].position->elevation == 60 && upper[9].position->azimuth == -135);
+
+    for (const bool flags : {false, true}) {
+        for (const int gain : {-2, -1, 60}) {
+            const auto single = read_layout(metadata(0, 0, flags, gain), 1, 0, 0);
+            CHECK(single.size() == 1 && single[0].role == centre);
+            const auto lr = read_layout(metadata(1, 0, flags, gain), 0, 1, 0);
+            CHECK(lr.size() == 2 && lr[0].role == front_left && lr[1].role == front_right);
+        }
+        for (const int gain : {0, 35, 59, 63})
+            CHECK(failure(metadata(0, 0, flags, gain), 1, 0, 0) == "unsupported_ace_object_gain");
+    }
+}
+
+void invalid() {
+    const auto data = metadata(15, 0x802f);
+    for (auto end = data.begin(); end != data.end(); ++end)
+        CHECK(failure(Bytes(data.begin(), end), 1, 4, 1) == "short_ace_payload");
+    CHECK(failure({1, 0, 0x38}, 1, 0, 0) == "invalid_ace_stream_layout");
+    CHECK(failure(metadata(7), 3, 3, 1) == "invalid_ace_stream_layout");
+    CHECK(failure(metadata(9), 1, 5, 1) == "invalid_ace_profile2_layout");
+    CHECK(failure(metadata(14, 0x100b), 1, 1, 2) == "invalid_ace_profile2_layout");
+    CHECK(failure(metadata(14, 0), 0, 0, 0) == "invalid_ace_channel_mask");
+    CHECK(failure(metadata(15, 0x80000003), 1, 1, 0) == "invalid_ace_channel_mask");
+    CHECK(failure(metadata(15, 0x40020), 0, 2, 0) == "unsupported_ace_speaker");
+    CHECK(failure({1, 0, 0x3c}, 1, 4, 1) == "unsupported_ace_rendering_exception");
+    // Four zero scale flags, representation type 1, layout 1. Treating it
+    // as an ordinary short stereo record would lose the matrix semantics.
+    CHECK(failure({1, 0, 0x88}, 0, 1, 0) == "unsupported_ace_metadata_suffix");
+    CHECK(failure({1, 0x80, 0}, 1, 0, 0) == "invalid_ace_presentation_index");
+    CHECK(failure({2, 0, 0}, 1, 0, 0) == "unsupported_ace_metadata_chunk");
+    CHECK(failure({1, 0x40, 0}, 1, 0, 0) == "unsupported_ace_presentation");
+}
+} // namespace
+
+int main() try {
+    beds();
+    invalid();
+} catch (std::string_view error) {
+    std::cerr << error << '\n';
+    return 1;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

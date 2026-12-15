@@ -1,10 +1,40 @@
-# DTS-UHD 声道混合帧检查
+# DTS-UHD 声道混合与 ACE
 
-本页限定完整声道混合的 ACE 目录。通用混合中的独立信号与运动轨迹见 [XLL 点对象](dts-uhd-objects.md)。
+[ETSI TS 103 491 V1.2.1 附录 F.2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=269) 的 Profile 2 使用一个完整声道混合，最多九路全频和一路 LFE。声道位置由掩码声明。通用混合中的独立信号与运动轨迹见 [XLL 点对象](dts-uhd-objects.md)。
 
-`ooa_streams inspect dts-uhd INPUT` 逐帧读取从同步帧开始的 DTS-UHD 裸流，输出字节偏移、帧长、同步标志、采样率、标称样本数以及帧目录（FTOC）、元数据和音频三段的长度。TS、MP4 等容器需先解封装。
+## 裸流工具
 
-检查范围是 [ETSI TS 103 491 V1.2.1 附录 F.2.2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=269) 中可由帧目录确认的 Profile 2 特征。声道混合标志为 1，只有一个呈现，每帧包含一个类型为 `0x01` 的 ACE 音频块。元数据与音频块按声明长度跳过。完整 Profile 2 合规验证还需检查声道掩码、最多 9 个全频声道与 1 个 LFE、ACE 语法以及相应容器的声明。DTS-HD 扩展子流中的 DTS:X 标识属于另一种载体。此检查器未提供 ACE 解码、Profile 3 对象绑定或空间渲染。
+`ooa_streams inspect dts-uhd INPUT` 检查帧目录（FTOC）和时钟，按声明长度跳过元数据及音频。此命令可在默认构建中使用。
+
+[SDK 配方](../SDK_BUILD.md#dts-uhd-ace-码流工具)的 `--config full --with-dts-ace` 启用实验性 ACE 解码。也可通过 CMake 单独构建，提供[第 10 章数值表](../../third_party/etsi/README.md#ts-103-491-的-ace-解码表)和双精度 KISS FFT。独立解码只依赖这两项和 OOA 自身模块。当前入口是码流工具，C ABI 1.22 的 DTS 能力保持原有范围。
+
+```sh
+ooa_streams inspect dts-ace input.dtsx
+ooa_streams decode dts-ace input.dtsx audio.f32le
+ooa_streams decode dts-ace input.dtsx tail.f32le --preroll 93
+```
+
+`inspect dts-ace` 在 FTOC 之后继续核对元数据、流组成、带宽、各段长度和填充。同步帧列出布局。预测帧继承最近的配置。频谱、低频和时域信号由 `decode` 检查和恢复。输入须从同步帧开始。解码错误会报告当前 AU 的字节偏移，撤销本次创建的文件。
+
+`decode` 生成小端交织 float32 PCM，摘要标记为 `native_ace_experimental`。每 AU 交付每声道 1,024 个样本。下一帧为前一帧提供窗重叠与低频插值所需的样本，首帧只建立历史，末帧按相同窗长零延拓后交付一次。`--preroll N` 解码并丢弃前 N 个 AU 的输出，保留滤波和预测历史。时间按编码流计，容器裁剪与编辑另行处理。全频输出按 2⁻¹⁵ 换算，低频按其量化步长还原。样本保留浮点峰值，绝对电平仍待独立参考验证。
+
+| 摘要字段 | 含义 |
+|---|---|
+| `declared_speakers`、`declared_positions` | 按掩码从低位到高位列出角色、方位角和仰角，左正右负，LFE 位置为空 |
+| `speakers` | 单声道或单独一对立体声的 PCM 顺序。其他组合为 `null` |
+| `stream_order` | 多组信号按低频、各单声道、各双声道流的先后顺序交付。每对内部保留编码索引 0、1。多对信号与具体扬声器对的绑定待独立测量 |
+| `allocation_models` | 六种位分配模型在含编码频带的全频流中的出现次数，含预卷。下标对应表 10-14 的模型编号 |
+| `estimated_masking_streams` | 直接使用掩蔽估算的流数（模型 0、2、3）。后续预测流也可能受其影响 |
+| `streams_with_spare_bytes`、`max_spare_bits` | 末轮精化后剩余至少一整字节的流数和最大剩余位数。用于定位位分配差异 |
+
+## 实验性解码规则
+
+- [流头与布局](../../src/dts/ace.cpp)支持一个流集、静态声道掩码和单位增益。每条流在自己的字节范围内解析。表 8-16 的单流集和 ID 零码均为 0。实测另有两处均为 1 的紧凑形式，填充长度存于尾段首部且计入尾段总长。支持两种形式的字节对齐、长度校验和预测继承。跨同步帧保留相同几何下的合成历史。
+- [频谱头和精化](../../src/dts/ace_stream.cpp)按 17、19、21 或 22 个频带处理。表 9-41 的直接延迟采用 1,020 个符号加 3，预测位 1 复用系数。表 9-46 的频率预测项跨带累积。流间噪声使用不同的确定性种子。
+- [频带分配](../../src/dts/ace_allocation.cpp)的表 9-63 调用了缺少定义的掩蔽计算。OOA 用每带对数均方根与相邻较强频带之差的正部估算突出量，取各有效声道的最大值，乘以该带总频点数。调整量受逐带上限和流预算约束。表 9-57 的步数上限用每带最大预算除以量化步长向上取整。模型 4 从上帧首轮精化前的预算恢复差分。模型切换时的预算偏差会改变向量边界和音色。
+- [立体声与量化](../../src/dts/ace_bands.cpp)使用左右分离或中侧编码。中侧单分量带数允许 0 至有效频带数，全部为单分量时省略其余频带的选择位。单分量采用一位选择侧或中。双分量按和差变换逐路归一。[向量解码器](../../src/dts/ace_vq.cpp)使用递归分区和无符号金字塔索引，镜像表 10-19 的半表，按有效符号数量读取正负号。
+- [时域合成](../../src/dts/ace_synthesis.cpp)以 KISS FFT 计算 DCT-IV。表 9-114 的反序作用在时域输出。反转输入会把低频搬到高频。用独立的 2,048 点加窗 MDCT 分析 500 Hz 和 1,250 Hz 叠加信号，时间反序的往返信噪比超过 120 dB。这一对照只衡量变换本身。
+- [低频合成](../../src/dts/ace_lfe.cpp)对每帧 16 个低速样本解码，用表 10-20 的半核镜像成 1,024 抽头并作 64 倍插值。表 9-31 缺少预测量化系数值。实验模型将非零有符号码的幅度加 0.5、除以 32，取双曲正切并舍入至 Q16，恢复符号后递推二阶预测系数。
 
 ## 帧边界与时间
 
@@ -35,3 +65,14 @@
 [`ooa.dts_uhd`](../../tests/dts_uhd_tests.cpp) 使用自写 FTOC 和占位载荷，覆盖四档变长码、时间码、逐字节截断、CRC 损坏、嵌入同步字、跨帧继承与重置。
 
 外部对照使用 AndroidX Media 的 [TS 样本](https://github.com/androidx/media/blob/8c6678b657ede1e7883fc164ef73ed483c7796c3/libraries/test_data/src/test/assets/media/ts/sample_dts_uhd.ts) 和[逐帧记录](https://github.com/androidx/media/blob/8c6678b657ede1e7883fc164ef73ed483c7796c3/libraries/test_data/src/test/assets/extractordumps/ts/sample_dts_uhd.ts.0.dump)。提取出的 179,682 字节裸流共 234 帧，3 个同步帧的 11 字节 FTOC 均在音频块长度字段后直接进入 CRC。231 个预测帧中，27 个 FTOC 长 6 字节，204 个长 7 字节。逐帧长度、同步标志与 Java `Arrays.hashCode(byte[])` 均吻合。按 48,000 Hz 累计的帧起点向下取整到微秒后与参考逐帧相同。此对照验证分帧与标称时间，PCM 和声道身份需单独验证。
+
+[自写音频测试](../../tests/dts_ace.py)使用单频带脉冲、独立左右向量和低频直流，按完整 2N 窗余弦和计算参考 PCM。覆盖 44.1/48 kHz、1/2/6/8/10 路、预卷、尾窗、两种填充、几何变化与错误回滚。单独的[合成测试](../../tests/dts_ace_synthesis_tests.cpp)覆盖长短窗切换和长时预测。
+
+```sh
+ffmpeg -i sample_dts_uhd.ts -map 0:0 -c copy -f data input.dtsx
+python3 -B tests/dts_ace.py build/ooa_streams --androidx input.dtsx
+```
+
+AndroidX 裸流中 3 个同步帧均声明 5.1.4，与 TS 描述符中的掩码一致。解码交付 239,616 帧 48 kHz PCM，10 条信号均非静音。第 1、93、187、233 个 AU 起的预卷结果与顺序解码逐字节相同。0.2 至 1.7 秒内的 LFE 以 30 Hz 为主，投影峰值约 0.0993。
+
+1,170 条全频流中 483 条直接使用掩蔽估算，29 条精化后仍余至少一字节，最多 131 位。该样本可验证时序、读数和重复性。缺少原始母带及独立解码 PCM，主声道保真度、多个立体声对的实际分配和完整 Profile 2 互通仍待验证。

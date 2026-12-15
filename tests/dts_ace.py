@@ -1,0 +1,313 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Self-authored DTS-UHD full mixes and an analytic single-bin PCM oracle."""
+import argparse
+from array import array
+from binascii import crc_hqx
+import hashlib
+import json
+import math
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+N = 1024
+
+
+def pack(bits):
+    size = (len(bits) + 7) // 8
+    return int(bits.ljust(size * 8, '0'), 2).to_bytes(size, 'big')
+
+
+def spectral(stereo, predicted, pair=0):
+    # Full coding, no LTS, long transform, no hole filling, no Golomb boost.
+    bits = '10001'
+    # Tables 9-46 and 10-8. Only band zero has a nonzero residual.
+    # Mono starts at +9, stereo at +3 and +1. The next frame adds
+    # residuals 0 or (-1, -1) to the time predictors.
+    channels = 2 if stereo else 1
+    if predicted:
+        bits += ('001001' if stereo else '01') + '1' * (16 * channels)
+    else:
+        bits += ('0101011' if stereo else '0100001') + '01' * channels + '1' * (15 * channels)
+    bits += '000'  # fixed time-frequency resolution, no conditioning
+    bits += '1' if predicted else '11110'  # 16 of 17 bands uncoded
+    if stereo:
+        bits += ('1' if predicted else '0000') + '101'  # full-frame L/R, equal quotas
+    bits += '01' + ('000' if predicted else '1') + '0000'  # basic curve 0, no adjustments
+
+    if stereo:
+        # Twelve remaining bits. The two left pulses coincide in one
+        # bin. Rank them by counting all shapes with earlier pulses.
+        # Six remaining bits permit a single right pulse and two late
+        # refinement bits, one per channel.
+        left = pair if predicted else 3 - pair
+        right = 7 - left
+        rank = math.comb(9, 2) - math.comb(9 - left, 2)
+        bits += f'{rank:05b}{int(predicted)}{right:03b}{int(not predicted)}01'
+    else:
+        # Four remaining bits. One signed pulse in bin 3, then bin 5.
+        bits += '1010' if predicted else '0111'
+    assert len(bits) % 8 == 0
+    return pack(bits)
+
+
+def wrap(audio, layout=b'', rate=48000):
+    # §6.4. The FTOC covers one presentation and a single ACE chunk.
+    if layout:
+        fields = '0010101' + '00001' + ('10' if rate == 48000 else '01') + '000'
+        nav = bytes.fromhex('40411bf2') + pack(fields + f'0{len(layout):06b}0010{len(audio):09b}')
+        return nav + struct.pack('>H', crc_hqx(nav, 0xffff)) + layout + audio
+    return bytes.fromhex('71c442e8') + pack(f'0001010{len(audio):09b}') + audio
+
+
+def payload_size(size):
+    return f'1{size:02b}' if size < 4 else f'01{size-4:07b}'
+
+
+def frame(payload, stereo, *, sync=True, rate=48000, size_delta=0, compact=False, padding=0, mask=None):
+    # Tables 9-7 to 9-21. One stream set, de-emphasis disabled.
+    marker = str(int(compact))
+    ace = ('1101' + str(int(rate == 48000)) if sync else '0') + marker + str(int(padding > 0)) + marker
+    if sync:
+        ace += ('10' if stereo else '0') + '00'
+    ace += payload_size(len(payload) + size_delta)
+    if padding and not compact:
+        ace += f'1{padding:07b}'
+    audio = pack(ace) + payload
+    if padding:
+        audio += bytes([128 + padding]) + bytes(padding - 1) if compact else bytes(padding)
+
+    layout = bytes([1, 0, 8 if stereo else 0])
+    if mask is not None:
+        layout = bytes([1, 0]) + pack('01111' + f'{mask:032b}' + '00')
+    return wrap(audio, layout if sync else b'', rate)
+
+
+def surround(pairs, predicted):
+    # Configurations 5.1, 7.1 and 5.1.4. The LFE is a constant 1 at
+    # the native rate (8-bit resolution, 0 dB, Rice parameter 7).
+    lfe = pack('0' * 9 + '111' + '00000010' * 16)
+    streams = [spectral(False, predicted)]
+    streams.extend(spectral(True, predicted, i) for i in range(pairs))
+    code, preset = {2: ('1100', 3), 3: ('1101', 5), 4: ('111110', 7)}[pairs]
+    header = '0000' if predicted else '11011000' + code + '00000'
+    header += f'{len(lfe):05b}' + ''.join(payload_size(len(s)) for s in streams)
+    audio = pack(header) + lfe + b''.join(streams)
+    return wrap(audio, b'' if predicted else bytes([1, 0, preset << 3]))
+
+
+def reference(tones):
+    # Direct IMDCT, one basis function per block. Accumulate complete
+    # length-2N windows, then keep the middle N samples per input frame.
+    pcm = [0.] * ((len(tones) + 1) * N)
+    for block, (index, amplitude) in enumerate(tones):
+        for t in range(2 * N):
+            phase = math.pi * (t + .5) / N
+            window = math.sin(math.pi / 2 * math.sin(phase / 2) ** 2)
+            line = math.cos((phase + math.pi / 2) * (index + .5))
+            pcm[block * N + t] += window * line * amplitude * math.sqrt(2 / N) / 32768
+    return pcm[N // 2:-N // 2]
+
+
+def expected(stereo, count, pair=0):
+    # First-band offset 8.85546875, predictive coefficient 614/1024.
+    # Late refinement indices (0,1) add (-1/4, +1/4) to the stereo norms.
+    offset = 8.85546875
+    if stereo:
+        initial = [(3 - pair, 2 ** (offset + 2.75)), (4 + pair, -2 ** (offset + 1.25))]
+        following = [(pair, -2 ** (offset + math.floor(614 * 2.75) / 1024 - 1.25)),
+                     (7 - pair, 2 ** (offset + math.floor(614 * 1.25) / 1024 - .75))]
+    else:
+        initial = [(3, -2 ** (offset + 9))]
+        following = [(5, 2 ** (offset + 614 * 9 / 1024))]
+    return [reference([a, b, (0, 0)][:count]) for a, b in zip(initial, following)]
+
+
+def inspect(tool, data):
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / 'in.dtsx'
+        source.write_bytes(data)
+        rows = subprocess.check_output([tool, 'inspect', 'dts-ace', source]).splitlines()
+    reports = list(map(json.loads, rows))
+    offset = 0
+    for row in reports:
+        payload = row['lfe_bytes'] + sum(s['bytes'] for s in row['streams'])
+        if (row['offset'] != offset or row['samples'] != N or
+                row['audio_bytes'] != row['ace_header_bytes'] + payload + row['padding_bytes']):
+            raise AssertionError(row)
+        offset += row['bytes']
+    if offset != len(data):
+        raise AssertionError('incomplete access unit coverage')
+    return reports
+
+
+def decode(tool, data, *, preroll=0, reject=False):
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / 'in.dtsx'
+        target = Path(folder) / 'out.f32le'
+        source.write_bytes(data)
+        command = [tool, 'decode', 'dts-ace', source, target]
+        if preroll:
+            command.extend(['--preroll', str(preroll)])
+        result = subprocess.run(command, capture_output=True)
+        if reject:
+            if result.returncode != 1 or target.exists():
+                raise AssertionError(f'unexpected result for invalid ACE stream: {result}')
+            return
+        if result.returncode:
+            raise AssertionError(result.stderr)
+        pcm = array('f', target.read_bytes())
+        if sys.byteorder == 'big':
+            pcm.byteswap()
+        return json.loads(result.stdout), pcm
+
+
+def compare(actual, values, channel):
+    if len(actual) != len(values) or not all(map(math.isfinite, actual)):
+        raise AssertionError(f'invalid PCM in channel {channel}')
+    error = max(abs(a - b) for a, b in zip(actual, values))
+    if error > 2e-6 * max(map(abs, values)):
+        raise AssertionError(f'channel {channel} peak absolute error {error}')
+
+
+def check_preroll(tool, data, pcm, channels, cuts):
+    for cut in cuts:
+        info, tail = decode(tool, data, preroll=cut)
+        if (info['preroll_units'] != cut or info['frames'] * channels != len(tail) or
+                tail.tobytes() != pcm[cut * N * channels:].tobytes()):
+            raise AssertionError(f'preroll lost synthesis state at AU {cut}')
+
+
+def check_tones(tool):
+    for stereo in (False, True):
+        speakers = ['FL', 'FR'] if stereo else ['FC']
+        for rate in (44100, 48000):
+            start = frame(spectral(stereo, False), stereo, rate=rate)
+            more = frame(spectral(stereo, True), stereo, sync=False)
+            quiet = frame(b'\x40', stereo, sync=False)  # coding off, no LTS
+            for count, data in enumerate((start, start + more, start + more + quiet), 1):
+                info, pcm = decode(tool, data)
+                if (info['backend_profile'] != 'native_ace_experimental' or info['sample_rate'] != rate or
+                        info['lookahead_samples'] != N or info['access_units'] != count or
+                        info['allocation_models'] != [0, min(2, count), 0, 0, 0, 0] or
+                        info['estimated_masking_streams'] or info['streams_with_spare_bytes'] or
+                        info['speakers'] != speakers or info['frames'] != count * N or
+                        info['channels'] != len(speakers) or len(pcm) != count * N * len(speakers)):
+                    raise AssertionError(info)
+                for ch, values in enumerate(expected(stereo, count)):
+                    compare(pcm[ch::len(speakers)], values, ch)
+            check_preroll(tool, data, pcm, len(speakers), [1, 2])
+
+
+def check_surround(tool):
+    declarations = {2: 'FC FL FR Ls Rs LFE', 3: 'FC FL FR LFE Lsr Rsr Lss Rss',
+                    4: 'FC FL FR Ls Rs LFE TFL TFR TBL TBR'}
+    for pairs, layout in declarations.items():
+        start = surround(pairs, False)
+        data = start + surround(pairs, True)
+        first, following = inspect(tool, data)
+        if not first['sync'] or following['sync'] or following['offset'] != len(start):
+            raise AssertionError('ACE sync boundary')
+        for row, mono, stereo in ((first, 6, 10), (following, 5, 9)):
+            streams = [(s['channels'], s['bands'], s['bytes']) for s in row['streams']]
+            if row['lfe_bytes'] != 18 or streams != [(1, 17, mono)] + [(2, 17, stereo)] * pairs:
+                raise AssertionError(row)
+        sub = first['declared_speakers'].index('LFE')
+        if first['declared_positions'][sub] is not None:
+            raise AssertionError('LFE has no fixed direction')
+        info, pcm = decode(tool, data)
+        order = ['lfe', 'mono_0']
+        tones = expected(False, 2)
+        for pair in range(pairs):
+            order.extend([f'pair_{pair}_0', f'pair_{pair}_1'])
+            tones.extend(expected(True, 2, pair))
+        # Channel identity is declared by the mask. Test the waveform
+        # order independently, without assuming a pair-to-speaker map.
+        if (info['speakers'] is not None or info['declared_speakers'] != layout.split() or
+                info['stream_order'] != order or info['channels'] != len(order)):
+            raise AssertionError(info)
+        for ch, values in enumerate(tones, 1):
+            compare(pcm[ch::len(order)], values, ch)
+        # Check the low-pass DC gain over all 64 phases, before flush.
+        bass = pcm[::len(order)]
+        if not all(map(math.isfinite, bass)) or abs(sum(bass[:N]) / N - 4.48 / 128) > 1e-7:
+            raise AssertionError('incorrect low-frequency level')
+        check_preroll(tool, data, pcm, len(order), [1])
+
+
+def check_boundaries(tool):
+    start = frame(spectral(True, False), True)
+    more = frame(spectral(True, True), True, sync=False)
+    data = start + more
+    plain = decode(tool, start)[1]
+    for compact in (False, True):
+        for padding in (1, 7):
+            padded = frame(spectral(True, False), True, compact=compact, padding=padding)
+            row, = inspect(tool, padded)
+            if row['padding_bytes'] != padding or row['ace_header_bytes'] != (3 if compact else 4):
+                raise AssertionError(row)
+            if decode(tool, padded)[1] != plain:
+                raise AssertionError('padding changed PCM')
+
+    # Two valid TFL/TFR pairs with different elevations (45 and 60
+    # degrees). A continuous output cannot silently change geometry.
+    tops = [frame(spectral(True, False), True, mask=m) for m in (0x20, 0x40000)]
+    for unit, elevation in zip(tops, (45, 60)):
+        info, pcm = decode(tool, unit)
+        positions = [{'azimuth': a, 'elevation': elevation} for a in (45, -45)]
+        if info['speakers'] != ['TFL', 'TFR'] or info['declared_positions'] != positions or pcm != plain:
+            raise AssertionError(info)
+    decode(tool, b''.join(tops), reject=True)
+
+    corrupt = bytearray(start)
+    corrupt[9] ^= 1
+    for invalid in (corrupt, more, start[:-1], data[:-1], start + frame(b'\x40', False),
+                    frame(spectral(True, False), True, mask=1),
+                    frame(spectral(True, False), True, size_delta=-1),
+                    frame(spectral(True, False), True, size_delta=1),
+                    start + more + frame(b'\x80', True, sync=False)):
+        decode(tool, invalid, reject=True)
+    decode(tool, data, preroll=2, reject=True)
+
+
+def check_androidx(tool, path):
+    # External regression for the documented sample. The 30 Hz observation
+    # and repeated reads check continuity; this sample has no PCM oracle.
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != '3b1d5cbb9f7350fb19ddd2904ce746ae9a526a2cab9fefd7592c2892a5706919':
+        raise ValueError('expected the demuxed sample_dts_uhd.ts from AndroidX Media')
+    reports = inspect(tool, data)
+    if len(reports) != 234 or [i for i, row in enumerate(reports) if row['sync']] != [0, 93, 187]:
+        raise AssertionError('unexpected AndroidX sync points')
+    info, pcm = decode(tool, data)
+    if (sum(info['allocation_models']) != 234 * 5 or not info['estimated_masking_streams'] or
+            info['sample_rate'] != 48000 or info['channels'] != 10 or info['access_units'] != 234 or
+            info['frames'] != 234 * N or len(pcm) != 234 * N * 10 or info['stream_order'][0] != 'lfe'):
+        raise AssertionError(info)
+    if not all(map(math.isfinite, pcm)) or not all(any(pcm[i::10]) for i in range(10)):
+        raise AssertionError('invalid or silent channel')
+    # Project 45 complete cycles between 0.2 and 1.7 s onto both phases.
+    bass = pcm[9600 * 10:81600 * 10:10]
+    step = math.tau * 30 / 48000
+    components = [sum(v * f(i * step) for i, v in enumerate(bass)) for f in (math.cos, math.sin)]
+    peak = 2 * math.hypot(*components) / len(bass)
+    power = sum(x * x for x in bass) / len(bass)
+    if not 0.09 < peak < 0.11 or peak ** 2 < 0.99 * 2 * power:
+        raise AssertionError(f'unexpected LFE tone, 30 Hz peak {peak}, total power {power}')
+    check_preroll(tool, data, pcm, 10, [1, 93, 187, 233])
+    print(f'AndroidX 234 AUs, 239616 frames, 30 Hz peak {peak:.6f}, four preroll cuts exact')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('tool')
+    parser.add_argument('--androidx', type=Path, help='optional demuxed AndroidX DTS-UHD sample')
+    args = parser.parse_args()
+    check_tones(args.tool)
+    check_surround(args.tool)
+    check_boundaries(args.tool)
+    if args.androidx:
+        check_androidx(args.tool, args.androidx)
