@@ -16,6 +16,8 @@ constexpr Speaker nominal_speaker(SpeakerRole role) noexcept {
     case front_left: return at(30);
     case front_right: return at(-30);
     case centre: return at(0);
+    case front_left_of_centre: return at(15);
+    case front_right_of_centre: return at(-15);
     case wide_left: return at(60);
     case wide_right: return at(-60);
     case side_left: return at(90);

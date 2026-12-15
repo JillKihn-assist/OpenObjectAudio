@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -118,7 +119,7 @@ struct HeightCoding {
 template <class Signal = decltype(&sample)>
 inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned storage,
                         bool scalable = false, HeightCoding coding = {}, Signal signal = sample,
-                        unsigned rate_code = 12, unsigned segment_samples = 256) {
+                        unsigned rate_code = 12, unsigned segment_samples = 256, unsigned mask_bits = 11) {
     const auto width = [storage](const Set& s) { return s.storage ? s.storage : storage; };
     const auto precision = [&](const Set& s) {
         return s.precision ? s.precision : coding.precision ? coding.precision : width(s);
@@ -128,7 +129,8 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
         Bits h;
         const auto extra = s.matrix.empty() ? 0u : (9 * static_cast<unsigned>(s.matrix.size()) + 4 + 7) / 8;
         const unsigned bytes = (!s.mask ? 10 : s.channels > 2 ? 16 : 12)
-                             + (scalable ? 2 + s.channels : 0) + extra;
+                             + (scalable ? 2 + s.channels : 0) + extra
+                             + (mask_bits > 11 ? (mask_bits - 11 + 7) / 8 : 0);
         h.put(10, bytes - 1); h.put(4, s.channels - 1);
         h.put(s.channels, (1U << s.channels) - 1 - s.residual);
         h.put(5, precision(s) - 1); h.put(5, width(s) - 1); h.put(4, rate_code);
@@ -144,7 +146,7 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
             h.put(1, !s.parallel);
             for (auto coef : s.matrix) h.put(9, coef);
             h.put(1, 1);
-            h.put(11, s.mask);
+            h.put(mask_bits, s.mask);
         } else {
             h.put(1, 0);
         }
@@ -203,12 +205,12 @@ inline BedMasks bed_masks(unsigned channels) {
 }
 
 inline Bytes xll_frame(const Bytes& body, unsigned set_count, bool scalable = false,
-                       unsigned log2_segment_samples = 8, unsigned band_crc = 0) {
+                       unsigned log2_segment_samples = 8, unsigned band_crc = 0, unsigned mask_bits = 11) {
     Bits common;
     common.put(32, 0x41a29547); common.put(4, 0);
     common.put(8, 13); common.put(5, 15); common.put(16, 13 + static_cast<unsigned>(body.size()));
     common.put(4, set_count - 1); common.put(4, 1); common.put(4, log2_segment_samples);
-    common.put(5, 15); common.put(2, band_crc); common.put(1, scalable); common.put(5, 10);
+    common.put(5, 15); common.put(2, band_crc); common.put(1, scalable); common.put(5, mask_bits - 1);
     if (scalable) common.put(4, 0); // Variable split point.
     common.crc(4);
     common.data.insert(common.data.end(), body.begin(), body.end());
@@ -242,7 +244,7 @@ inline Bytes xll(unsigned channels, unsigned bits, Heights heights, HeightCoding
 // TS 102 114 §7. One presentation with a single XLL asset in ExSS 0.
 inline Bytes wrap_xll(const Bytes& payload, unsigned channels, unsigned bits, bool with_core = false,
                       bool sync = true, unsigned duration = 512, bool static_fields = true,
-                      unsigned speaker_groups = 0, unsigned rate_code = 12, unsigned reference_clock = 2) {
+                      std::optional<unsigned> speaker_groups = 0, unsigned rate_code = 12, unsigned reference_clock = 2) {
     const auto size = static_cast<unsigned>(payload.size());
     Bits h;
     h.put(32, 0x64582025); h.put(11, 0); h.put(8, 35); h.put(16, size + 35);
@@ -259,7 +261,13 @@ inline Bytes wrap_xll(const Bytes& payload, unsigned channels, unsigned bits, bo
         h.put(1, 1);
         if (channels > 2) h.put(1, 0);
         if (channels > 6) h.put(1, 0);
-        h.put(1, 1); h.put(2, 2); h.put(12, speaker_groups ? speaker_groups : bed_masks(channels).groups);
+        // nullopt omits the group field. Zero selects the fixture preset.
+        h.put(1, speaker_groups.has_value());
+        if (speaker_groups) {
+            const unsigned groups = *speaker_groups ? *speaker_groups : bed_masks(channels).groups;
+            const unsigned width = groups > 0xfff ? 16 : 12;
+            h.put(2, width / 4 - 1); h.put(width, groups);
+        }
         h.put(3, 0);
     }
     h.put(2, 0); h.put(2, with_core ? 0 : 1);

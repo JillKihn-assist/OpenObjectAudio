@@ -217,9 +217,25 @@ ooa render music.mkv --stream 1 --dts-native-xll --target 7.1 --output bed.wav
 ```
 
 - **载体**支持 ExSS 0 的一个呈现、一个资产，按 AU 时钟从[跨包缓冲](#xll-跨包缓冲)取出完整 XLL v1 帧。码流工具 `ooa_streams decode dts-xll` 也可从随附 Core 的访问单元中提取独立编码的主声道。支持单频带与双频带。遇到依赖 Core 的残差或四频带时返回错误，清理本次输出。通用 `decode dts-bed` 保留 DCA 路径。
-- **声道**一至四个主集合排在前面，随后可有一至两个补充集合，合计至多八路。各集合使用一对一显式掩码、相同的采样率和频带数。[逐声道掩码](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=82)按各组独立解释，再与 [ExSS 成组映射](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=106)核对。单组 7.1 的 `0x7a7` 先编码后环绕再编码侧环绕。双组 `0x627` 和 `0x180` 先编码侧环绕再编码后环绕。两者导出的后四路都按 Lss、Rss、Lsr、Rsr 排列。
+- **声道**一至四个主集合排在前面，随后可有一至两个补充集合，合计至多八路。各集合使用一对一显式掩码、相同的采样率和频带数。[逐声道掩码](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=82)按各组独立解释，再与 [ExSS 成组映射](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=108)核对。单组 7.1 的 `0x7a7` 先编码后环绕再编码侧环绕。双组 `0x627` 和 `0x180` 先编码侧环绕再编码后环绕。两者导出的后四路都按 Lss、Rss、Lsr、Rsr 排列。
 - **精度**支持 16 和 24 位存储。按各组有效位数归一化。[拆分码流](#xll-采样精度)覆盖 16、18、20、24 位有效精度、预测、声道重排及可变低位宽度。
 - **范围**[主床测试](../../tests/dts_xll_bed_tests.cpp)核对 48 kHz 的单声道、双声道、5.1 和两种 7.1 编码。双组还覆盖前六路 20 位、后两路 16 位的混合精度，各组按独立信号公式校验。使用 D4 载荷时只交付主床，额外的高度和对象由对象呈现接口处理。[独立 XLL 宿主](../../tests/dts_standalone_xll_host_tests.c)与[容器测试](../../tests/dts_standalone_xll_cli.py)核对初始静音、换流及恢复、帧时钟、错误归属和随机读取。
+
+### 声道组与位置
+
+原生 XLL 的[扬声器映射](../../src/dts/speaker_masks.hpp)将 16 个 ExSS 组对应到 25 个位置。单个声道床最多八路。每个双声道组要求左右齐全。XLL 的独立位置位按各自的集合编号，输出按扬声器身份排列。以下三个直接映射的声道床均为八路。
+
+| 布局 | XLL 逐声道掩码 | ExSS 与 MP4 组掩码 | 原生输出顺序 |
+|---|---|---|---|
+| 7.1 | `0x7a7` | `0x84b` | FL、FR、FC、LFE、Lss、Rss、Lsr、Rsr |
+| 5.1.2 前高 | `0xa03f` | `0x2f` | FL、FR、FC、LFE、Ls、Rs、TFL、TFR |
+| 中置与七路高度 | `0x1c8e001` | `0xc1a1` | FC、TFL、TFR、TFC、TC、TBL、TBR、TBC |
+
+普通和分片 MP4 的 `ddts.ChannelLayout` 使用[表 E-5](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=283) 的组掩码。独立 XLL 轨的首个 AU 优先取 ExSS 的显式掩码。ExSS 省略分组时，可由当前到期、起始同步且带完整直接映射的 XLL 帧推导分组。两边都有非零声明且冲突时，`tracks` 将该轨标记为不可用，检查和导出返回错误。前高 5.1.2 的直接输出目标是 `5.1.2-top-front`。
+
+兼容声道解码也使用当前可核对的 XLL 分组区分 Ls/Rs 和 Lss/Rss。延迟帧、非零同步偏移与 Core 恢复期间保留各自的时序和映射。不同后端的声道顺序可以不同，逐路比较时按角色对齐。
+
+参考 WAVE 使用[微软的扬声器位定义](https://learn.microsoft.com/en-us/windows/win32/api/mmreg/ns-mmreg-waveformatextensible)。例如后中置高度 TBC 对应的 WAVE 位为 `0x10000`，XLL 位为 `0x00400000`，ExSS 组位为 `0x4000`。[音频校验工具](../../tools/verify_audio.py)按 WAVE 掩码的置位顺序核对参考及导出文件。
 
 ### 双频带合成
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "xll_bed.hpp"
 #include "hd_gain.hpp"
+#include "speaker_masks.hpp"
 #include "xll.hpp"
 #include "xll_synthesis.hpp"
 
@@ -14,20 +15,6 @@ namespace ooa::dts {
 namespace {
 using Failure = DtsDecodeFailure;
 using enum SpeakerRole;
-
-// TS 102 114 Tables 6-22 and 7-10. The XLL mask has one bit per
-// speaker. The ExSS group mask uses a single bit for a left/right pair.
-constexpr struct {
-    unsigned bit, group;
-    SpeakerRole role;
-} order[] = {
-    {0x002, 0x002, front_left}, {0x004, 0x002, front_right},
-    {0x001, 0x001, centre},     {0x020, 0x008, lfe},
-    {0x008, 0x004, surround_left}, {0x010, 0x004, surround_right},
-    {0x040, 0x010, back_centre},
-    {0x200, 0x800, side_left},  {0x400, 0x800, side_right},
-    {0x080, 0x040, rear_left},  {0x100, 0x040, rear_right},
-};
 
 // Only the side + rear 7.1 presentation uses Core surrounds for Lss/Rss.
 // In layouts with dedicated Ls/Rs, those references belong to Ls/Rs.
@@ -144,7 +131,7 @@ DtsPcmResult mute_interval(const HdLayout& layout) {
         return {.error = "unsupported XLL mute interval", .failure = Failure::unsupported};
     DtsPcmResult result;
     unsigned groups{};
-    for (const auto& channel : order) {
+    for (const auto& channel : hd_speakers) {
         if (!(channel.group & layout.groups)) continue;
         groups |= channel.group;
         result.speakers.push_back(channel.role);
@@ -181,14 +168,8 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     if (frames > 8192 || layout.channels > Downmix::max_channels ||
         static_cast<unsigned>(std::popcount(frame.direct_speaker_mask)) != layout.channels)
         return {.error = "unsupported DTS-HD XLL bed size", .failure = Failure::unsupported};
-    unsigned groups{}, active{};
-    for (const auto& channel : order) {
-        if (channel.bit & frame.direct_speaker_mask) groups |= channel.group;
-    }
-    for (const auto& channel : order) {
-        if (channel.group & groups) active |= channel.bit;
-    }
-    if (active != frame.direct_speaker_mask || (layout.groups && groups != layout.groups))
+    const unsigned groups = xll_speaker_groups(frame.direct_speaker_mask);
+    if (!groups || (layout.groups && groups != layout.groups))
         return {.error = "unsupported or inconsistent XLL speaker assignment", .failure = Failure::unsupported};
 
     auto data = exss.subspan(component.byte_offset, component.byte_count).subspan(component.header_bytes);
@@ -230,7 +211,7 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     result.channels = layout.channels;
     result.sample_rate = layout.rate;
     for (const auto& set : used) {
-        for (const auto& channel : order) {
+        for (const auto& channel : hd_speakers) {
             if (!(channel.bit & set.map.speakers)) continue;
             const auto ch = static_cast<unsigned>(std::popcount(set.map.speakers & (channel.bit - 1)));
             if (set.residual_mask & (1u << ch))
@@ -259,7 +240,7 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
         joined.resize(frames);
     }
     result.pcm.resize(pcm.size());
-    for (const auto& channel : order) {
+    for (const auto& channel : hd_speakers) {
         for (const auto& set : used) {
             if (!(channel.bit & set.map.speakers)) continue;
             const auto ch = static_cast<unsigned>(std::popcount(set.map.speakers & (channel.bit - 1)));

@@ -288,7 +288,10 @@ void bed_channels_without_loudspeakers() {
     expect(bed(signal, R::surround_left), object(signal, 110));
     expect(bed(signal, R::surround_right), object(signal, -110));
     expect(bed(signal, R::back_centre), object(signal, 180));
+    expect(bed(signal, R::front_left_of_centre), object(signal, 15));
+    expect(bed(signal, R::front_right_of_centre), object(signal, -15));
     expect(bed(signal, R::top_front_centre), object(signal, 0, 45));
+    expect(bed(signal, R::top_rear_centre), object(signal, 180, 45));
     expect(bed(signal, R::top_centre), object(signal, 0, 90));
     expect(bed(signal, R::top_middle_left), object(signal, 90, 45));
     expect(bed(signal, R::top_middle_right), object(signal, -90, 45));

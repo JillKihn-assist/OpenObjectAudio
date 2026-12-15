@@ -2,6 +2,7 @@
 #include <ooa/dts_decoder.hpp>
 #include <ooa/dts_access_unit.hpp>
 #include "hd_unfold.hpp"
+#include "speaker_masks.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -45,29 +46,29 @@ bool fell_back(Profile profile, const DtsFrame& core, unsigned components) noexc
 
 struct Channel {
     AVChannel id;
-    SpeakerRole role;
-    unsigned group; // TS 102 114 table 7-10.
+    dts::HdSpeaker speaker;
 };
 
 // Output order is independent of libavcodec's native order (backs before sides).
 constexpr Channel order[] = {
-    {AV_CHAN_FRONT_LEFT, SpeakerRole::front_left, 0x002},
-    {AV_CHAN_FRONT_RIGHT, SpeakerRole::front_right, 0x002},
-    {AV_CHAN_FRONT_CENTER, SpeakerRole::centre, 0x001},
-    {AV_CHAN_LOW_FREQUENCY, SpeakerRole::lfe, 0x008},
-    {AV_CHAN_SIDE_LEFT, SpeakerRole::side_left, 0x800},
-    {AV_CHAN_SIDE_RIGHT, SpeakerRole::side_right, 0x800},
-    {AV_CHAN_BACK_LEFT, SpeakerRole::rear_left, 0x040},
-    {AV_CHAN_BACK_RIGHT, SpeakerRole::rear_right, 0x040},
-    {AV_CHAN_BACK_CENTER, SpeakerRole::back_centre, 0x010},
-    {AV_CHAN_FRONT_LEFT_OF_CENTER, SpeakerRole::front_left_of_centre, 0x200},
-    {AV_CHAN_FRONT_RIGHT_OF_CENTER, SpeakerRole::front_right_of_centre, 0x200},
-    {AV_CHAN_TOP_FRONT_LEFT, SpeakerRole::top_front_left, 0x020},
-    {AV_CHAN_TOP_FRONT_RIGHT, SpeakerRole::top_front_right, 0x020},
-    {AV_CHAN_TOP_FRONT_CENTER, SpeakerRole::top_front_centre, 0x080},
-    {AV_CHAN_TOP_CENTER, SpeakerRole::top_centre, 0x100},
-    {AV_CHAN_TOP_BACK_LEFT, SpeakerRole::top_rear_left, 0x8000},
-    {AV_CHAN_TOP_BACK_RIGHT, SpeakerRole::top_rear_right, 0x8000},
+    {AV_CHAN_FRONT_LEFT, dts::hd_speaker(SpeakerRole::front_left)},
+    {AV_CHAN_FRONT_RIGHT, dts::hd_speaker(SpeakerRole::front_right)},
+    {AV_CHAN_FRONT_CENTER, dts::hd_speaker(SpeakerRole::centre)},
+    {AV_CHAN_LOW_FREQUENCY, dts::hd_speaker(SpeakerRole::lfe)},
+    {AV_CHAN_SIDE_LEFT, dts::hd_speaker(SpeakerRole::side_left)},
+    {AV_CHAN_SIDE_RIGHT, dts::hd_speaker(SpeakerRole::side_right)},
+    {AV_CHAN_BACK_LEFT, dts::hd_speaker(SpeakerRole::rear_left)},
+    {AV_CHAN_BACK_RIGHT, dts::hd_speaker(SpeakerRole::rear_right)},
+    {AV_CHAN_BACK_CENTER, dts::hd_speaker(SpeakerRole::back_centre)},
+    {AV_CHAN_FRONT_LEFT_OF_CENTER, dts::hd_speaker(SpeakerRole::front_left_of_centre)},
+    {AV_CHAN_FRONT_RIGHT_OF_CENTER, dts::hd_speaker(SpeakerRole::front_right_of_centre)},
+    {AV_CHAN_TOP_FRONT_LEFT, dts::hd_speaker(SpeakerRole::top_front_left)},
+    {AV_CHAN_TOP_FRONT_RIGHT, dts::hd_speaker(SpeakerRole::top_front_right)},
+    {AV_CHAN_TOP_FRONT_CENTER, dts::hd_speaker(SpeakerRole::top_front_centre)},
+    {AV_CHAN_TOP_CENTER, dts::hd_speaker(SpeakerRole::top_centre)},
+    {AV_CHAN_TOP_BACK_LEFT, dts::hd_speaker(SpeakerRole::top_rear_left)},
+    {AV_CHAN_TOP_BACK_RIGHT, dts::hd_speaker(SpeakerRole::top_rear_right)},
+    {AV_CHAN_TOP_BACK_CENTER, dts::hd_speaker(SpeakerRole::top_rear_centre)},
 };
 
 template <class T>
@@ -78,7 +79,7 @@ void interleave(const std::uint8_t* data, float scale, DtsPcmResult& output, std
 }
 
 DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUnitResult& unit,
-                        HdLayout hd, unsigned reference_channels, bool fixed) {
+                        HdLayout hd, unsigned reference_channels, bool fixed, bool recovering) {
     if (frame.decode_error_flags || (frame.flags & AV_FRAME_FLAG_CORRUPT))
         return {.error = "corrupt DTS output", .failure = Failure::corrupt};
     if (profile == Profile::unknown || frame.ch_layout.order != AV_CHANNEL_ORDER_NATIVE)
@@ -103,19 +104,26 @@ DtsPcmResult copy_frame(const AVFrame& frame, Profile profile, const DtsAccessUn
                     .failure = Failure::unsupported_heights};
     }
 
-    // dca exports both Ls/Rs and Lss/Rss as AV_CHAN_SIDE_*. Use the
-    // declared assignment when available, otherwise the native bed layout.
+    // DCA aliases Ls/Rs and Lss/Rss to AV_CHAN_SIDE_*. A direct XLL
+    // assignment can disambiguate them even when ExSS omits its mask.
+    if (!output.compatibility_fallback && !recovering) {
+        if (const auto mask = dts::immediate_xll_mask(unit.hd.assets[0])) {
+            const unsigned groups = dts::xll_speaker_groups(mask);
+            if (!groups || (hd.groups && groups != hd.groups))
+                return {.error = "unsupported or inconsistent XLL speaker assignment", .failure = Failure::unsupported};
+            hd.groups = groups;
+        }
+    }
     const bool sides = hd.groups ? (hd.groups & 0x800) != 0
                                  : (frame.ch_layout.u.mask & AV_CH_BACK_LEFT) != 0;
     unsigned groups = 0;
     output.pcm.resize(static_cast<std::size_t>(output.frames) * output.channels);
-    for (auto channel : order) {
-        const auto index = av_channel_layout_index_from_channel(&frame.ch_layout, channel.id);
+    for (auto [id, channel] : order) {
+        const auto index = av_channel_layout_index_from_channel(&frame.ch_layout, id);
         if (index < 0) continue;
         if (!sides && channel.group == 0x800) {
-            channel.group = 0x004;
-            channel.role = channel.id == AV_CHAN_SIDE_LEFT ? SpeakerRole::surround_left
-                                                           : SpeakerRole::surround_right;
+            channel = dts::hd_speaker(id == AV_CHAN_SIDE_LEFT ? SpeakerRole::surround_left
+                                                              : SpeakerRole::surround_right);
         }
         groups |= channel.group;
         const auto* data = frame.extended_data[index];
@@ -197,7 +205,7 @@ struct DtsDecoder::State {
         if (presentation == DtsPresentation::automatic && profile == Profile::hd_ma_x && !unfold.has_reference())
             return {.error = "unverified DTS:X height payload, select compatibility_bed", .failure = Failure::unsupported_heights};
         const auto reference = !recovering && unfold.has_reference() ? hd.channels : 0;
-        auto bed = copy_frame(*frame, profile, unit, hd, reference, extension.fixed.present);
+        auto bed = copy_frame(*frame, profile, unit, hd, reference, extension.fixed.present, recovering);
         auto result = unfold.apply(std::move(bed), unit, extension, recovering);
         if (result && recovering) result.compatibility_fallback = true;
         if (avcodec_receive_frame(context, frame) != AVERROR(EAGAIN))

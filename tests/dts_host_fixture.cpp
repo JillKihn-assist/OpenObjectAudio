@@ -255,6 +255,19 @@ int main(int argc, char** argv) {
     Bytes xll_parallel;
     for (unsigned i = 0; i < 3; ++i) mode1::append(xll_parallel, standalone::parallel(i));
     write("xll-parallel.dts", xll_parallel, 1);
+    // Eight feeds as 5.1 plus Lh/Rh. Later AUs inherit the group mask.
+    Bytes xll_high, xll_high_implicit;
+    for (unsigned i = 0; i < 3; ++i) {
+        Bytes body;
+        append_sets(body, {{8, 0, 0xa03f}}, 24, false, {},
+                    [i](unsigned c, unsigned t) { return sample(c, 10000 * i + t); }, 12, 256, 16);
+        while ((14 + body.size()) % 4) body.push_back(0);
+        const auto payload = xll_frame(body, 1, false, 8, 0, 16);
+        mode1::append(xll_high, wrap_xll(payload, 8, 24, false, true, 512, i == 0, 0x2f));
+        mode1::append(xll_high_implicit, wrap_xll(payload, 8, 24, false, true, 512, i == 0, std::nullopt));
+    }
+    write("xll-top-front.dts", xll_high, 1);
+    write("xll-top-front-implicit.dts", xll_high_implicit, 1);
     // AU 2 fits the signed 24-bit domain with the incoming position ramp.
     // Decoded in isolation the inverse fold exceeds negative full scale.
     Bytes ramp;

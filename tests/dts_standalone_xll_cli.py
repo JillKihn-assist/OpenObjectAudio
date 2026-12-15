@@ -20,7 +20,7 @@ from dts_mp4_fixture import Track, pcm_track
 OPTION = "--dts-native-xll"
 
 
-def standalone(path, channels, rate=48000):
+def standalone(path, channels, rate=48000, *, layout=None):
     # TS 102 114 Table 7-2. Short headers give the size of each physical
     # AU, including the ones carrying only a fragment of an XLL frame.
     data = path.read_bytes()
@@ -31,7 +31,8 @@ def standalone(path, channels, rate=48000):
         data = data[size:]
     # Table E-2, construction 17. Both rates span 960 media ticks at 90 kHz.
     flags = (rate == 96000) << 30 | 17 << 25 | 31 << 18
-    layout = {2: 2, 6: 0x0f, 8: 0x84b}[channels]
+    if layout is None:
+        layout = {2: 2, 6: 0x0f, 8: 0x84b}[channels]
     ddts = pack(">IIIBIHB", rate, 0, 0, 24, flags, layout, 0)
     return Track(tuple(units), 960, rate, ddts, clock=90000, fourcc=b"dtsl", waveforms=channels)
 
@@ -79,9 +80,11 @@ class StandaloneXll(unittest.TestCase):
         if offsets is None:
             offsets = list(accumulate(sizes, initial=0))[:-1]
         self.assertEqual([(r["source_byte"], r["access_unit_bytes"]) for r in frames], list(zip(offsets, sizes)))
-        # Signal identity follows the speaker role. 7.1 uses side and rear
-        # pairs in place of the 5.1 surrounds, including during muted AUs.
-        signals = [1, 2, 3, 4, 7, 8, 9, 10] if channels == 8 else list(range(1, channels + 1))
+        # Eight-channel beds can carry different signals even during muted AUs.
+        groups = unpack_from(">H", track.udts, 17)[0]
+        target, signals = {2: ("2.0", [1, 2]), 0xf: ("5.1", [1, 2, 3, 4, 5, 6]),
+                           0x2f: ("5.1.2-top-front", [1, 2, 3, 4, 5, 6, 11, 12]),
+                           0x84b: ("7.1", [1, 2, 3, 4, 7, 8, 9, 10])}[groups]
         for i, r in enumerate(frames):
             self.assertEqual((r["au"], r["start_sample"], r["sample_count"], r["sample_rate"]),
                              (i, i * count, count, rate))
@@ -91,7 +94,6 @@ class StandaloneXll(unittest.TestCase):
             self.assertEqual(r["signal_ids"], signals)
         if not self.caps["features"]["scene_render"]:
             return
-        target = {2: "2.0", 6: "5.1", 8: "7.1"}[channels]
         if binaural:
             target, channels = "binaural", 2
         expected = b"".join(clip(reference, a, b, channels) for a, b in windows)
@@ -149,6 +151,25 @@ class StandaloneXll(unittest.TestCase):
                 path = self.work / "delay.mp4"
                 path.write_bytes(data)
                 self.check_source(path, track, pcm, whole, stream=1, offsets=positions[1], muted=muted)
+
+    def test_top_front_bed(self):
+        source = self.work / "xll-top-front.dts"
+        track = standalone(source, 8, layout=0x2f)
+        expected = pack("<12288f", *((-1 if i % 2 else 1) * (1301 * c + 10000 * au + i) / 2**23
+                                    for au in range(3) for i in range(512) for c in (2, 3, 1, 6, 4, 5, 7, 8)))
+        self.assertTrue(self.decoded("top-front") == expected)
+        self.check_source(source, track, expected, [(0, 1536)])
+        mkv = self.work / "top-front.mkv"
+        mkv.write_bytes(matroska_tracks([mkv_entry(8, 48000)], [(1, 0, track.samples, 0, "ebml", 32)]))
+        self.check_source(mkv, track, expected, [(0, 1536)])
+        implicit = standalone(self.work / "xll-top-front-implicit.dts", 8, layout=0x2f)
+        for candidate in (track, implicit):
+            for fragmented in (False, True):
+                with self.subTest(fragmented=fragmented, implicit=candidate is implicit):
+                    data, positions = movie(pcm_track(), candidate, fragmented=fragmented, fragment_size=1)
+                    path = self.work / "top-front.mp4"
+                    path.write_bytes(data)
+                    self.check_source(path, candidate, expected, [(0, 1536)], offsets=positions[1], stream=1)
 
     def test_switch_edits_and_seek(self):
         changes = dict(muted=(1, 4, 5), faded=(2, 6))
@@ -223,6 +244,16 @@ class StandaloneXll(unittest.TestCase):
                 row, = self.invoke("tracks", path)
                 self.assertFalse(row["codec_supported"], row)
                 self.reject(path)
+        # The sample entry says 7.1 but the audio carries 5.1.2. Both
+        # have eight channels and the same clock.
+        for name in ("xll-top-front.dts", "xll-top-front-implicit.dts"):
+            mismatched = standalone(self.work / name, 8, layout=0x84b)
+            for fragmented in (False, True):
+                with self.subTest(source=name, fragmented=fragmented):
+                    path.write_bytes(movie(mismatched, fragmented=fragmented, fragment_size=1)[0])
+                    row, = self.invoke("tracks", path)
+                    self.assertFalse(row["codec_supported"], row)
+                    self.reject(path)
         wrong = self.work / "rate.mkv"
         wrong.write_bytes(matroska_tracks([mkv_entry(2, 48000)], [(1, 0, self.high.samples, 0, "fixed", 32)]))
         self.reject(wrong)

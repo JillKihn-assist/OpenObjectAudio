@@ -75,7 +75,7 @@ ABI 1.22 支持在 `OOA_SCENE_PROFILE` 扬声器渲染器上选择[跨布局路�
 
 ABI 1.25 支持[无 Core 的 DTS-HD MA 声道床](formats/dts.md#原生-xll-主声道床)。启用 `OOA_BUILD_STREAMS` 即可使用，解码独立于 FFmpeg 和 Core 表。对 `OOA_CAP_DTS_DECODE` 单独查询 `OOA_DTS_NATIVE_XLL`，需要复制读取器时再组合 `OOA_SCENE_CLONEABLE`。配置使用 `presentation = OOA_DTS_NATIVE_XLL_V1`，`required_flags` 和 `object_count` 均为零。带 Core 的主床选择 `OOA_DTS_NATIVE_XLL_CORE_V1`。
 
-每个 AU 交付一个 `OOA_BASE_AUDIO` 帧，扬声器顺序由 `OOA_DIRECT_SPEAKERS` 给出。查询 `dts_frame_info`，在 `written_size` 覆盖 `hd_au_flags` 后读取两个互斥标志。
+每个 AU 交付一个 `OOA_BASE_AUDIO` 帧，扬声器顺序由 `OOA_DIRECT_SPEAKERS` 给出。原生解码可从 [25 个具名位置](formats/dts.md#声道组与位置)读取至多八路。按角色关联信号，例如前高 5.1.2 与 7.1 都有八路，最后两路分别为前高和后环绕。查询 `dts_frame_info`，在 `written_size` 覆盖 `hd_au_flags` 后读取两个互斥标志。
 
 | 帧标志 | PCM 和时间轴 |
 | --- | --- |

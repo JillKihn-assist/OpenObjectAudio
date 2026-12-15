@@ -201,7 +201,7 @@ if library.can_decode_dts_native_core():
 
 ### 独立 XLL 声道床
 
-`presentation="native_xll_v1"` 接收无 Core 的独立 ExSS 0，每个 AU 只有一个节目和一个 XLL 资产。所有声道须独立于 Core 编码，并直接映射到扬声器。启用 `OOA_BUILD_STREAMS` 即可使用，无需 FFmpeg DCA 或 Core 解码表。输入含 Core 的 AU 或依赖 Core 残差的资产时，读取会抛出 `ooa.Error`（`unsupported`）。
+`presentation="native_xll_v1"` 接收无 Core 的独立 ExSS 0，每个 AU 只有一个节目和一个 XLL 资产。按 `scene.elements[0].speakers` 和 `signal_ids` 的对应关系读取[各扬声器的信号](formats/dts.md#声道组与位置)。所有声道须独立于 Core 编码，并直接映射到扬声器。启用 `OOA_BUILD_STREAMS` 即可使用，无需 FFmpeg DCA 或 Core 解码表。输入含 Core 的 AU 或依赖 Core 残差的资产时，读取会抛出 `ooa.Error`（`unsupported`）。
 
 ```python
 if library.can_decode_dts_native_xll():

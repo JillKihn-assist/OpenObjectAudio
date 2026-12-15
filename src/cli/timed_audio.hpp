@@ -26,7 +26,7 @@ class TimedAudioInput {
     struct AuClock {
         unsigned rate, frames;
         unsigned first_asset_rate{}; // Multi-asset tracks only.
-        bool standalone_xll{};
+        std::optional<unsigned> xll_groups{}; // Standalone XLL. Zero when the initial group mask is unknown.
     };
     using ResolveClock = std::function<AuClock(std::span<const std::uint8_t>, int container_rate)>;
     TimedAudioInput(const std::filesystem::path& path, std::optional<unsigned> stream_index,

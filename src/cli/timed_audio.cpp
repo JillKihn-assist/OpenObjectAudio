@@ -34,7 +34,7 @@ struct TrackClock {
     // AU in a different integral number of media ticks.
     unsigned fragment_ticks{frames_per_au};
     unsigned first_asset_rate{};
-    bool standalone_xll{};
+    std::optional<unsigned> xll_groups{};
 };
 
 TrackClock packet_clock(const AVStream& stream, cli::TimedAudioInput::AuClock clock, const char* codec) {
@@ -43,7 +43,7 @@ TrackClock packet_clock(const AVStream& stream, cli::TimedAudioInput::AuClock cl
     // trun durations are uint32_t. fragment_index checks exact agreement
     // with the coded AU before using the duration for any fragment.
     const auto ticks = av_rescale_q(clock.frames, pcm, stream.time_base);
-    return {pcm, clock.frames, codec, static_cast<unsigned>(ticks), clock.first_asset_rate, clock.standalone_xll};
+    return {pcm, clock.frames, codec, static_cast<unsigned>(ticks), clock.first_asset_rate, clock.xll_groups};
 }
 
 struct TruehdRate {
@@ -397,22 +397,29 @@ void check_dts_clock(Box track, const TrackClock& clock) {
     if (table.field(4, 4) != 1) throw std::runtime_error("expected one DTS-HD sample description");
     table.begin += 8;
     const bool multiple = clock.first_asset_rate != 0;
-    auto entry = clock.standalone_xll ? child(table, "dtsl") : multiple ? child(table, "dtsh") : child(table, "dtse");
+    auto entry = clock.xll_groups ? child(table, "dtsl") : multiple ? child(table, "dtsh") : child(table, "dtse");
     if (entry.end - entry.begin < 28) throw std::runtime_error("truncated DTS-HD sample entry");
     entry.begin += 28; // AudioSampleEntry
     const auto ddts = entry.next("ddts");
-    if (!ddts && !multiple && !clock.standalone_xll) return; // Legacy single-asset Express.
+    if (!ddts && !multiple && !clock.xll_groups) return; // Legacy single-asset Express.
     if (!ddts) throw std::runtime_error("missing DTS-HD ddts");
     const auto rate = ddts->field(0, 4);
     if (multiple && rate != clock.first_asset_rate)
         throw std::runtime_error("DTS Express ddts rate disagrees with the first asset");
+    // Tables E-5 and 7-10 share group bits. Channel count alone
+    // cannot distinguish a 7.1 assignment from 5.1 plus heights.
+    if (clock.xll_groups && *clock.xll_groups) {
+        const auto layout = ddts->field(17, 2);
+        if (layout && layout != *clock.xll_groups)
+            throw std::runtime_error("DTS-HD ddts speaker groups disagree with the coded XLL bed");
+    }
     const auto flags = ddts->field(13, 1);
     const auto modifiers = ddts->field(19, 1);
     const auto nominal = 512u << (flags >> 6);
     const auto frames = modifiers & 0x40 ? nominal * 3 / 2 : nominal;
-    const auto construction = clock.standalone_xll ? 17u : 18u;
+    const auto construction = clock.xll_groups ? 17u : 18u;
     if (((flags >> 1) & 31) != construction || bool(modifiers & 0x80) != multiple ||
-        (clock.standalone_xll && (modifiers & 0x40)) ||
+        (clock.xll_groups && (modifiers & 0x40)) ||
         std::uint64_t{frames} * clock.pcm.den != rate * clock.frames_per_au)
         throw std::runtime_error("DTS-HD ddts description disagrees with the coded access unit");
 }
@@ -441,7 +448,7 @@ Timeline movie_timeline(const std::filesystem::path& path, const AVStream& strea
         track.emplace(*candidate);
     }
     if (!track) throw std::runtime_error("missing MP4 track header");
-    if (audio_clock.standalone_xll || audio_clock.first_asset_rate ||
+    if (audio_clock.xll_groups || audio_clock.first_asset_rate ||
         stream.codecpar->codec_tag == MKTAG('d', 't', 's', 'e'))
         check_dts_clock(*track, audio_clock);
     Timeline timeline;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "uhd_config.hpp"
 #include "uhd_layout.hpp"
+#include "speaker_masks.hpp"
 
 #include <ooa/bit_reader.hpp>
 
@@ -40,42 +41,21 @@ UhdConfigResult fail(std::string_view error, std::size_t offset) noexcept {
 // 60 degrees respectively share OOA roles.
 std::uint32_t speaker_bit(const Speaker& speaker) noexcept {
     using enum SpeakerRole;
-    const auto upper = [&](std::uint32_t high, std::uint32_t top) -> std::uint32_t {
-        if (!speaker.position) return 0u;
-        if (speaker.position->elevation == 45) return high;
+    const auto high = [&](std::uint32_t top) -> std::uint32_t {
+        if (!speaker.position) return 0;
         if (speaker.position->elevation == 60) return top;
-        return 0u;
+        if (speaker.position->elevation == 45) return hd_speaker(speaker.role).bit;
+        return 0;
     };
     switch (speaker.role) {
-    case centre:                return 0x00000001;
-    case front_left:            return 0x00000002;
-    case front_right:           return 0x00000004;
-    case surround_left:         return 0x00000008;
-    case surround_right:        return 0x00000010;
-    case lfe:                   return 0x00000020;
-    case back_centre:           return 0x00000040;
-    case rear_left:             return 0x00000080;
-    case rear_right:            return 0x00000100;
-    case side_left:             return 0x00000200;
-    case side_right:            return 0x00000400;
-    case front_left_of_centre:  return 0x00000800;
-    case front_right_of_centre: return 0x00001000;
-    case top_front_left:        return upper(0x00002000, 0x10000000);
-    case top_front_centre:      return 0x00004000;
-    case top_front_right:       return upper(0x00008000, 0x20000000);
-    case lfe2:                  return 0x00010000;
-    case wide_left:             return 0x00020000;
-    case wide_right:            return 0x00040000;
-    case top_centre:            return 0x00080000;
-    case top_middle_left:       return 0x00100000;
-    case top_middle_right:      return 0x00200000;
-    case top_rear_centre:       return 0x00400000;
-    case top_rear_left:         return upper(0x00800000, 0x40000000);
-    case top_rear_right:        return upper(0x01000000, 0x80000000);
-    case bottom_front_centre:   return 0x02000000;
-    case bottom_front_left:     return 0x04000000;
-    case bottom_front_right:    return 0x08000000;
-    default:                    return 0;
+    case bottom_front_centre: return 0x02000000;
+    case bottom_front_left:   return 0x04000000;
+    case bottom_front_right:  return 0x08000000;
+    case top_front_left:      return high(0x10000000);
+    case top_front_right:     return high(0x20000000);
+    case top_rear_left:       return high(0x40000000);
+    case top_rear_right:      return high(0x80000000);
+    default:                  return hd_speaker(speaker.role).bit;
     }
 }
 

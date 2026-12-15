@@ -18,7 +18,7 @@ struct DtsHdUnit {
     unsigned rate, frames, channels;
     DtsHdKind kind;
     bool buffered_xll{};
-    unsigned presentations{}, assets{}, first_asset_rate{};
+    unsigned presentations{}, assets{}, first_asset_rate{}, channel_mask{};
     bool requires_presentation() const { return presentations > 1 || assets > 1; }
 };
 DtsHdUnit dts_hd_unit(std::span<const uint8_t> bytes, std::optional<unsigned> presentation = {});

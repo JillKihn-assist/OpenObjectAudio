@@ -89,6 +89,47 @@ void direct_sets() {
     }
 }
 
+void extended_speaker_assignments() {
+    // Table 6-22 places Ch between Lh and Rh. The output groups each
+    // pair together. Use distinct ramps to catch any change of source.
+    const auto packet = [](unsigned mask, std::optional<unsigned> groups, unsigned width) {
+        Bytes body;
+        append_sets(body, {{8, 0, mask}}, 24, false, {}, sample, 12, 256, width);
+        return wrap_xll(xll_frame(body, 1, false, 8, 0, width), 8, 24, false, true, 512, true, groups);
+    };
+    const auto high = packet(0x1c8e001, 0xc1a1, 25);
+    const auto decoded = dts::XllBedDecoder{}.decode(high);
+    verify(decoded, {{centre, 0}, {top_front_left, 1}, {top_front_right, 3}, {top_front_centre, 2},
+                     {top_centre, 4}, {top_rear_left, 6}, {top_rear_right, 7}, {top_rear_centre, 5}}, 24);
+#ifdef OOA_TEST_DCA
+    const auto compatibility = DtsDecoder{}.decode(high);
+    CHECK(compatibility && compatibility.speakers == decoded.speakers && compatibility.pcm == decoded.pcm);
+#endif
+    const auto pairs = packet(0x371820, 0x3608, 32);
+    verify(dts::XllBedDecoder{}.decode(pairs),
+           {{lfe, 0}, {front_left_of_centre, 1}, {front_right_of_centre, 2}, {lfe2, 3},
+            {wide_left, 4}, {wide_right, 5}, {top_middle_left, 6}, {top_middle_right, 7}}, 24);
+    // No rear pair to disambiguate Lss/Rss from Ls/Rs in DCA's WAVE layout.
+    const auto omitted = packet(0x4667, std::nullopt, 15);
+    const auto conflict = packet(0x4667, 0x9f, 15);
+    verify(dts::XllBedDecoder{}.decode(omitted),
+           {{front_left, 1}, {front_right, 2}, {centre, 0}, {lfe, 3}, {back_centre, 4},
+            {side_left, 5}, {side_right, 6}, {top_front_centre, 7}}, 24);
+    CHECK(!dts::XllBedDecoder{}.decode(conflict));
+#ifdef OOA_TEST_DCA
+    verify(DtsDecoder{}.decode(omitted),
+           {{front_left, 1}, {front_right, 2}, {centre, 0}, {lfe, 3}, {side_left, 5},
+            {side_right, 6}, {back_centre, 4}, {top_front_centre, 7}}, 24);
+    CHECK(!DtsDecoder{}.decode(conflict));
+#endif
+    // Equal counts cannot substitute another singleton or half a pair.
+    for (auto au : {packet(0x1c8e001, 0x91a1, 25), packet(0x371820, 0x6608, 32),
+                    packet(0x1c8c003, 0xc1a1, 25)}) {
+        const auto rejected = dts::XllBedDecoder{}.decode(au);
+        CHECK(!rejected && rejected.pcm.empty() && rejected.speakers.empty());
+    }
+}
+
 void mixed_precision() {
     Bytes body;
     append_sets(body, {{6, 0, 0x627, false, 20}, {2, 6, 0x180, false, 16}}, 24);
@@ -319,6 +360,7 @@ void core_residuals() {
 int main() {
     single_sets();
     direct_sets();
+    extended_speaker_assignments();
     mixed_precision();
     mixed_contributions();
     split_primary();

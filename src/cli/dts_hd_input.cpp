@@ -3,6 +3,7 @@
 #include "media.hpp"
 #ifdef OOA_CLI_DTS
 #include "../dts/hd_layout.hpp"
+#include "../dts/speaker_masks.hpp"
 #include <algorithm>
 #endif
 
@@ -26,8 +27,12 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
         return *count;
     };
     if (!unit.has_core() && assets.size() == 1 && unit.hd.presentation_count == 1 &&
-        asset.component_mask == static_cast<unsigned>(xll))
-        return {unit.consumed_bytes, asset.sample_rate, frames(asset.sample_rate), asset.channels, DtsHdKind::xll};
+        asset.component_mask == static_cast<unsigned>(xll)) {
+        const unsigned groups = asset.channel_mask ? asset.channel_mask
+            : ooa::dts::xll_speaker_groups(ooa::dts::immediate_xll_mask(asset));
+        return {.bytes = unit.consumed_bytes, .rate = asset.sample_rate, .frames = frames(asset.sample_rate),
+                .channels = asset.channels, .kind = DtsHdKind::xll, .channel_mask = groups};
+    }
     if (!unit.has_core() &&
         std::ranges::find(assets, static_cast<unsigned>(lbr), &ooa::DtsHdAsset::component_mask) != assets.end()) {
         // The transport spans the same time for all assets. Keep the ExSS
@@ -96,8 +101,10 @@ DtsHdInput::DtsHdInput(const std::filesystem::path &path, std::optional<unsigned
                  if (!unit.rate) throw std::runtime_error("missing initial DTS-HD static fields");
                  if (unit.assets <= 1 && unit.rate != static_cast<unsigned>(rate))
                      throw std::runtime_error("DTS-HD access unit disagrees with the track sample rate");
-                 return TimedAudioInput::AuClock{unit.rate, unit.frames, unit.assets > 1 ? unit.first_asset_rate : 0,
-                                                unit.kind == DtsHdKind::xll};
+                 TimedAudioInput::AuClock clock{unit.rate, unit.frames};
+                 if (unit.assets > 1) clock.first_asset_rate = unit.first_asset_rate;
+                 if (unit.kind == DtsHdKind::xll) clock.xll_groups = unit.channel_mask;
+                 return clock;
              }) {}
 
 std::span<const uint8_t> DtsHdInput::next() {
