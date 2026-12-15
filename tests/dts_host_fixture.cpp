@@ -207,6 +207,9 @@ int main(int argc, char** argv) {
     write("xll-delay.dts", xll_delay, 1);
     write("xll-switch.dts", xll_switch, 1);
     write("xll-96.dts", xll_96, 1);
+    Bytes xll_parallel;
+    for (unsigned i = 0; i < 3; ++i) mode1::append(xll_parallel, standalone::parallel(i));
+    write("xll-parallel.dts", xll_parallel, 1);
     // AU 2 fits the signed 24-bit domain with the incoming position ramp.
     // Decoded in isolation the inverse fold exceeds negative full scale.
     Bytes ramp;

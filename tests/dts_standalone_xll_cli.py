@@ -47,6 +47,7 @@ class StandaloneXll(unittest.TestCase):
         cls.switch = standalone(cls.work / "xll-switch.dts", 8)
         cls.delay = standalone(cls.work / "xll-delay.dts", 6)
         cls.high = standalone(cls.work / "xll-96.dts", 2, 96000)
+        cls.parallel = standalone(cls.work / "xll-parallel.dts", 6)
 
     def invoke(self, *args):
         result = subprocess.run([cli, *args], text=True, capture_output=True)
@@ -128,12 +129,13 @@ class StandaloneXll(unittest.TestCase):
         self.assertTrue(any(pcm))
         return pcm
 
-    def test_initial_delay_and_high_rate(self):
+    def test_initial_delay_high_rate_and_parallel_mix(self):
         self.assertTrue(self.caps["dts_native_xll"])
         self.assertTrue(self.caps["dts_native_xll_clone"])
         if self.caps["features"]["scene_render"]:
             self.assertTrue(self.caps["dts_native_xll_seek"])
-        for name, track, muted in (("delay", self.delay, (0,)), ("96", self.high, ())):
+        for name, track, muted in (("delay", self.delay, (0,)), ("96", self.high, ()),
+                                   ("parallel", self.parallel, ())):
             with self.subTest(source=name):
                 pcm = self.decoded(name)
                 factor = track.rate // 48000

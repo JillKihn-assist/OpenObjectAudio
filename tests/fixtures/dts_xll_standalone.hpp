@@ -5,6 +5,29 @@
 
 namespace dts_fixture::standalone {
 
+// §8.6.2.3. Both parallel matrices address L/R. The first folds in
+// 24-bit C, the second folds in the 16-bit surrounds. With two -3 dB
+// scales their effective Q15 gains are 32767 and ±65536 respectively.
+inline Bytes parallel(unsigned au) {
+    constexpr unsigned centre[]{473, 473, 473, 473};
+    constexpr unsigned surround[]{473, 497, 0, 0, 473, 0, 241, 0};
+    Bytes body;
+    append_sets(body, {{2, 0, 6},
+                       {.channels = 1, .first_channel = 2, .mask = 1, .matrix = centre, .parallel = true},
+                       {.channels = 3, .first_channel = 3, .mask = 0x38, .matrix = surround,
+                        .storage = 16, .parallel = true}},
+                24, false, {}, [au](unsigned channel, unsigned i) {
+                    const unsigned t = i + 1000 * au;
+                    if (channel >= 3) return sample(channel, t);
+                    const int c = 16 * sample(0, t);
+                    if (channel == 2) return c;
+                    const int fold = (32767 * c + 16384) >> 15;
+                    return sample(channel + 1, t) + fold + (channel ? -512 : 512) * sample(channel + 3, t);
+                });
+    while ((14 + body.size()) % 4) body.push_back(0);
+    return wrap_xll(xll_frame(body, 3), 6, 24);
+}
+
 // Assign a different signed ramp to each channel and presentation time.
 // Index each waveform by the AU where it is due, even if sent earlier.
 inline Bytes waveform(unsigned channels, unsigned au, bool residual = false, bool high = false) {
