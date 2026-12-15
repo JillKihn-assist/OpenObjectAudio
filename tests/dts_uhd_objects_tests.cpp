@@ -129,6 +129,75 @@ void indexed_sources() {
     }
 }
 
+void point_registration() {
+    using Width = ooa::DtsUhdIndexWidth;
+    using Rule = ooa::DtsUhdNewPoints;
+    // Register one new point at a time. Putting it first on the wire
+    // also checks that existing presence flags stay at their indices.
+    for (auto width : {Width::last_index, Width::count}) {
+        for (auto rule : {Rule::object_defaults, Rule::point_start}) {
+            DtsUhdObjects reader({}, width, rule);
+            for (unsigned n = 1; n <= 60; ++n) {
+                auto md = header(n == 1, {7});
+                if (n == 1) {
+                    source(md, 3, 1, false, 7);
+                    md.put(1, 0); // Unity gain for the object's lifetime.
+                } else md.put(3, 7); // Active, update positions.
+                variable(md, n - 1, {2, 3, 4, 5});
+                const auto bits = std::bit_width(width == Width::count ? n : n - 1);
+                for (unsigned i = n; i-- > 0;) {
+                    md.put(bits, i);
+                    if (i && rule == Rule::object_defaults) continue;
+                    if (i == n - 1) {
+                        md.put(2, 1); md.put(8, 100 + i); md.put(1, 0);
+                    } else md.put(1, 0); // Hold azimuth.
+                }
+                if (n == 1) { md.put(2, 3); md.put(5, 22); }
+                else md.put(1, 0);
+                md.put(1, 0);
+                const auto frame = reader.parse(md.data, n == 1, 512);
+                CHECK(frame && frame.sources.size() == n);
+                for (unsigned i = 0; i < n; ++i) {
+                    const auto& s = frame.sources[i];
+                    CHECK(s.source_index == i && s.waveform_index == 1 && s.smoothing_code == 22);
+                    CHECK(s.points.size() == 1 && s.points.front().active);
+                    const auto angle = i && rule == Rule::object_defaults ? 0.0 : 1.5 * i - 30.0;
+                    CHECK(s.points[0].azimuth_degrees == angle && s.points[0].radius == 1.0);
+                }
+            }
+        }
+    }
+
+    // Composite points need a type tag. Only the explicit point-start
+    // convention can signal a new direct sound in a later update.
+    auto sync = header(true, {7});
+    source(sync, 3, 0, false, 7, true);
+    sync.put(1, 0); sync.put(3, 0); // Unity gain, one point, zero index bits.
+    sync.put(6, 0); // Direct, default position.
+    sync.put(2, 3); sync.put(5, 0); sync.put(1, 0);
+    auto next = header(false, {7});
+    next.put(3, 7); next.put(3, 2);
+    next.put(2, 1); next.put(3, 0); next.put(2, 1); next.put(8, 140); next.put(1, 0);
+    next.put(2, 0); // Returning slot 0 has no position bits.
+    next.put(2, 2);
+    DtsUhdObjects defaults({}, Width::last_index, Rule::object_defaults);
+    CHECK(defaults.parse(sync.data, true, 512));
+    CHECK(defaults.parse(next.data, false, 512).error == "unsupported_dts_uhd_renderer_source");
+    DtsUhdObjects points({}, Width::last_index, Rule::point_start);
+    CHECK(points.parse(sync.data, true, 512));
+    auto branch = points;
+    auto reflection = next;
+    reflection.put(3, 1); reflection.put(5, 0);
+    CHECK(branch.parse(reflection.data, false, 512).error == "unsupported_dts_uhd_renderer_source");
+    CHECK(!branch.parse(next.data, false, 512));
+    next.put(3, 0); next.put(2, 1); next.put(8, 100); next.put(1, 0);
+    next.put(2, 0); // Hold lambda, no extension.
+    const auto regular = points.parse(next.data, false, 512);
+    CHECK(regular && regular.sources.size() == 3);
+    CHECK(regular.sources[1].points[0].azimuth_degrees == 30);
+    CHECK(regular.sources[2].points[0].azimuth_degrees == -30);
+}
+
 void width_evidence() {
     using Width = ooa::DtsUhdIndexWidth;
     DtsUhdObjects decoder;
@@ -390,6 +459,7 @@ int main() try {
     navigation_and_motion();
     multiple_sources();
     indexed_sources();
+    point_registration();
     width_evidence();
     composite_sources();
     quantization();

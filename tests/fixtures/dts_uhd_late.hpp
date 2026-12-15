@@ -51,8 +51,8 @@ inline Bytes late_presentations() {
             part.put(1, 0); // No group extension.
         }
 
-        // AP2 carries a reference studio (§7.8.3). Readers selecting
-        // objects in other APs can skip its unsupported metadata.
+        // AP2 signals the reference studio at sync (§7.8.3). The five
+        // predictive AUs inherit it for selections that include AP2.
         auto studio = chunk(2, {9});
         if (sync) {
             studio.put(5, 0); studio.put(1, 1);

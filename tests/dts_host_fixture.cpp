@@ -9,6 +9,7 @@
 #include "fixtures/dts_uhd_groups.hpp"
 #include "fixtures/dts_uhd_late.hpp"
 #include "fixtures/dts_uhd_metadata_parts.hpp"
+#include "fixtures/dts_uhd_new_points.hpp"
 #include "fixtures/dts_uhd_point_activity.hpp"
 #include "fixtures/dts_uhd_presentations.hpp"
 #include "fixtures/dts_uhd_split.hpp"
@@ -158,6 +159,8 @@ int main(int argc, char** argv) {
     write("late.dtsuhd", dts_uhd_fixture::late_presentations(), 1);
     write("scales-smooth.dtsuhd", scale_sweep(22), 1);
     write("point-activity.dtsuhd", dts_uhd_fixture::point_activity(), 1);
+    write("new-points-defaults.dtsuhd", dts_uhd_fixture::new_points(dts_uhd_fixture::NewPoint::defaults), 1);
+    write("new-points-start.dtsuhd", dts_uhd_fixture::new_points(dts_uhd_fixture::NewPoint::start), 1);
     write("split.dtsuhd", dts_uhd_fixture::split_frame({.band_crc = 2}), 2);
     write("parts.dtsuhd", dts_uhd_fixture::metadata_parts(true), 1);
     write("parts-reference.dtsuhd", dts_uhd_fixture::metadata_parts(false), 1);

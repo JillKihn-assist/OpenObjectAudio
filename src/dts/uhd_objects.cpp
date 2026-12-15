@@ -25,6 +25,7 @@ using IndexWidth = DtsUhdIndexWidth;
 struct Fields {
     BitReader bits;
     IndexWidth index_width{};
+    DtsUhdNewPoints new_points{};
 
     unsigned read(unsigned width) {
         std::uint64_t value;
@@ -41,7 +42,7 @@ struct Fields {
     }
 
     // TS 103 491 §5.2.3.2. Presence persists for the lifetime of the
-    // object. Only azimuth requires a first code without an update flag.
+    // parameter. Only azimuth requires a first code without an update flag.
     std::optional<unsigned> update(bool first, bool& present, unsigned width,
                                    bool predefined = true) {
         if (first) present = read(1) != 0;
@@ -113,8 +114,17 @@ struct Object {
             return;
         }
         const auto count = f.variable({2, 3, 4, 5}) + 1;
-        if (first) sources.resize(count);
-        else if (count > sources.size()) throw "unsupported_dts_uhd_source_count_change"sv;
+        // §7.8.11.22.5: the transmitted count is the current active
+        // population. Only growth beyond the stored list registers IDs.
+        const auto registered = sources.size();
+        if (count > registered) {
+            if (!first && f.new_points == DtsUhdNewPoints::strict)
+                throw "unsupported_dts_uhd_source_count_change"sv;
+            // Composite sources require an explicit direct-sound tag.
+            if (!first && composite && f.new_points == DtsUhdNewPoints::object_defaults)
+                throw "unsupported_dts_uhd_renderer_source"sv;
+            sources.resize(count);
+        }
 
         // Table 7-32. Only powers of two distinguish the two width
         // conventions. In automatic mode the caller checks both parses.
@@ -126,7 +136,10 @@ struct Object {
         for (unsigned i = 0; i < count; ++i) {
             const unsigned index = f.read(width);
             if (index >= sources.size() || sources[index].point.active) throw bad_index;
-            sources[index].position(f, first, composite);
+            // New slots have no prior presence flags. Either retain
+            // constructor defaults or read a complete initial definition.
+            const bool define = first || (index >= registered && f.new_points == DtsUhdNewPoints::point_start);
+            sources[index].position(f, define, composite);
             sources[index].point.active = true;
         }
     }
@@ -151,10 +164,23 @@ struct Object {
             }
             if (!emit) continue;
             for (unsigned i = 0; i < sources.size(); ++i) {
-                if (offset == 0) {
+                if (base + i == out.sources.size()) {
                     const auto waveform = multipoint ? first_waveform : first_waveform + i;
                     auto& source = out.sources.emplace_back(DtsUhdSource{id, i, chunk, waveform, active});
+                    source.registration_offset = offset;
                     source.points.reserve(out.duration_ticks / 512);
+                    // A scene element spans the entire AU. Earlier ticks
+                    // have zero target gain at the first known direction.
+                    if (offset) {
+                        for (const auto& earlier : out.sources[base].points) {
+                            if (earlier.tick_offset == offset) break;
+                            auto silent = sources[i].point;
+                            silent.tick_offset = earlier.tick_offset;
+                            silent.gain = earlier.gain;
+                            silent.active = false;
+                            source.points.push_back(silent);
+                        }
+                    }
                 }
                 auto point = sources[i].point;
                 point.tick_offset = offset;
@@ -205,6 +231,7 @@ struct DtsUhdObjects::State {
     bool partitioned{};
     std::bitset<256> explicit_active;
     std::optional<DtsUhdScaleCodes> presentation_scale;
+    std::optional<DtsUhdStudio> studio;
 
     bool fixed(unsigned id) const {
         return id < group_start ? objects[id].fixed : groups[id - group_start].fixed;
@@ -327,7 +354,19 @@ struct DtsUhdObjects::State {
                 presentation_scale = codes;
             if (f.read(1)) throw "unsupported_dts_uhd_distributed_metadata"sv;
         }
-        if (f.read(1)) throw "unsupported_dts_uhd_studio_metadata"sv;
+        // Table 7-16. The studio flag applies to every general-mix
+        // presentation, including a nonselectable dependency.
+        const bool present = f.read(1);
+        DtsUhdStudio reference;
+        if (present) {
+            reference.radius_m = static_cast<std::uint8_t>(3 + f.read(4));
+            reference.horizontal_angle_deg = static_cast<std::uint8_t>(30 + 10 * f.read(4));
+            reference.aspect_ratio = static_cast<std::uint8_t>(f.read(3));
+            if (reference.aspect_ratio > 3) throw "unsupported_dts_uhd_studio_aspect_ratio"sv;
+        }
+        if (!first && reference != studio.value_or(DtsUhdStudio{}))
+            throw "unsupported_dts_uhd_conflicting_studios"sv;
+        if (present) studio = reference;
     }
 
     DtsUhdObjectFrame decode(Fields& f, std::span<const dts::ObjectChunk> chunks, bool sync,
@@ -393,15 +432,16 @@ struct DtsUhdObjects::State {
         resolve(selection, result, emit);
         result.index_width = index_width = f.index_width;
         result.presentation_scale = presentation_scale;
+        if (emit && studio) result.studios.push_back(*studio);
         return result;
     }
 };
 
 DtsUhdObjects::DtsUhdObjects() = default;
-DtsUhdObjects::DtsUhdObjects(std::bitset<256> selected, DtsUhdIndexWidth width)
-    : selected_(selected), width_(width) {}
+DtsUhdObjects::DtsUhdObjects(std::bitset<256> selected, DtsUhdIndexWidth width, DtsUhdNewPoints new_points)
+    : selected_(selected), width_(width), new_points_(new_points) {}
 DtsUhdObjects::DtsUhdObjects(const DtsUhdObjects& other)
-    : selected_(other.selected_), skipped_(other.skipped_), width_(other.width_),
+    : selected_(other.selected_), skipped_(other.skipped_), width_(other.width_), new_points_(other.new_points_),
       state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr) {}
 DtsUhdObjects::~DtsUhdObjects() = default;
 DtsUhdObjects::DtsUhdObjects(DtsUhdObjects&&) noexcept = default;
@@ -514,14 +554,14 @@ DtsUhdObjectFrame DtsUhdObjects::decode_chunks(std::span<const dts::ObjectChunk>
             return {.error = error};
         }
     };
-    Fields narrow{BitReader({}), next->index_width};
+    Fields narrow{BitReader({}), next->index_width, new_points_};
     auto result = attempt(*next, narrow);
     if (automatic && narrow.index_width != IndexWidth::automatic) {
         if (sync_frame) {
             prior = std::make_unique<State>();
             prior->duration_ticks = duration_ticks;
         }
-        Fields wide{BitReader({}), IndexWidth::count};
+        Fields wide{BitReader({}), IndexWidth::count, new_points_};
         auto other = attempt(*prior, wide);
         if (result && other) return {.error = "unsupported_dts_uhd_source_index_width"};
         if (other) {

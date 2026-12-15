@@ -36,14 +36,26 @@ static const uint64_t ids[3] = {11, 12, 13};
 
 static void test_scene_capabilities(void) {
     const uint32_t features[] = {OOA_CAP_SCENE_RENDER, OOA_CAP_SCENE_BINAURAL, OOA_CAP_DTS_UHD_OBJECTS};
-    const uint32_t flags[] = {OOA_FRAME_GAIN_SMOOTHING, OOA_SCENE_CLONEABLE,
-                              OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE};
+    const uint32_t flags[] = {
+        OOA_FRAME_GAIN_SMOOTHING, OOA_SCENE_CLONEABLE,
+        OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE,
+#if OOA_ABI_MINOR >= 29
+        OOA_FRAME_RESET_GAIN_HISTORY,
+        OOA_FRAME_RESET_GAIN_HISTORY | OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE,
+#endif
+    };
     for (size_t i = 0; i < sizeof(features) / sizeof(features[0]); ++i) {
         const uint32_t available = (uint32_t)supported(features[i]);
         ooa_capability_query query = {sizeof(query), features[i], 0};
         ooa_capability_info info = INIT(ooa_capability_info);
         for (size_t j = 0; j < sizeof(flags) / sizeof(flags[0]); ++j) {
             query.required_flags = flags[j];
+#if OOA_ABI_MINOR >= 29
+            if (api.abi_minor < 29 && (flags[j] & OOA_FRAME_RESET_GAIN_HISTORY)) {
+                CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+                continue;
+            }
+#endif
             CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == available);
             query.required_flags |= OOA_SCENE_ADAPT_BED;
             if (features[i] == OOA_CAP_SCENE_RENDER) {
@@ -86,6 +98,66 @@ static void test_scene_capabilities(void) {
     }
 }
 
+#if OOA_ABI_MINOR >= 29
+static void test_reset_gain_history(ooa_frame_desc desc, ooa_element_desc element) {
+    const uint32_t flags = OOA_FRAME_RESET_GAIN_HISTORY | OOA_FRAME_GAIN_SMOOTHING;
+    const uint32_t prefix = offsetof(ooa_element_view, reset_gain_history);
+    ooa_element_view view = INIT(ooa_element_view);
+    ooa_frame* frame = NULL;
+    desc.elements = (ooa_array){&element, 1, sizeof(element)};
+    element.reset_gain_history = 1;
+    if (api.abi_minor < 29) {
+        desc.required_flags = flags;
+        CHECK(api.frame_create(&desc, &frame) == OOA_UNSUPPORTED && !frame);
+        return;
+    }
+
+    /* A 1.28 descriptor ends with the coefficient. Bytes past that
+       prefix cannot request a reset, even with a larger stride. */
+    element.struct_size = offsetof(ooa_element_desc, reset_gain_history);
+    CHECK(api.frame_create(&desc, &frame) == OOA_OK && frame);
+    CHECK(api.frame_element(frame, 0, &view) == OOA_OK && !view.reset_gain_history);
+    view.struct_size = prefix;
+    view.reset_gain_history = UINT32_MAX;
+    CHECK(api.frame_element(frame, 0, &view) == OOA_OK && view.written_size == prefix);
+    CHECK(view.gain_smoothing == element.gain_smoothing && view.reset_gain_history == UINT32_MAX);
+    api.frame_release(frame);
+
+    element.struct_size = sizeof(element);
+    CHECK(api.frame_create(&desc, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    desc.required_flags = OOA_FRAME_RESET_GAIN_HISTORY;
+    CHECK(api.frame_create(&desc, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    desc.required_flags = flags;
+    CHECK(api.frame_create(&desc, &frame) == OOA_OK && frame);
+    element.reset_gain_history = 0; /* The frame owns the reset request. */
+    for (uint32_t n = prefix; n < prefix + sizeof(view.reset_gain_history); ++n) {
+        view.struct_size = n;
+        CHECK(api.frame_element(frame, 0, &view) == OOA_ABI_MISMATCH && view.reset_gain_history == UINT32_MAX);
+    }
+    view.struct_size = prefix + sizeof(view.reset_gain_history);
+    CHECK(api.frame_element(frame, 0, &view) == OOA_OK && view.written_size == view.struct_size);
+    CHECK(view.reset_gain_history == 1 && view.gain_smoothing == element.gain_smoothing);
+    api.frame_release(frame);
+
+    element.reset_gain_history = 2;
+    CHECK(api.frame_create(&desc, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    element.reset_gain_history = 1;
+    element.gain_smoothing = 0;
+    CHECK(api.frame_create(&desc, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    ooa_motion polar = INIT(ooa_motion);
+    polar.kind = OOA_ADM_POLAR;
+    polar.begin_sample = polar.end_sample = desc.start_sample;
+    polar.first = polar.last = (ooa_endpoint){{30, 0, 1}, 1};
+    element.motions = (ooa_array){&polar, 1, sizeof(polar)};
+    element.reset_gain_history = 0;
+    CHECK(api.frame_create(&desc, &frame) == OOA_OK && frame);
+    api.frame_release(frame);
+    element.reset_gain_history = 1;
+    element.gain_smoothing = 0.75;
+    CHECK(api.frame_create(&desc, &frame) == OOA_INVALID_ARGUMENT && !frame);
+}
+#endif
+
 static void test_gain_smoothing(void) {
     /* A descriptor ending before the coefficient still gives immediate
        gain changes, even with nonzero bytes after the old prefix. */
@@ -113,9 +185,11 @@ static void test_gain_smoothing(void) {
     ooa_element_view view = INIT(ooa_element_view);
     CHECK(api.frame_element(first, 0, &view) == OOA_OK && view.gain_smoothing == 0);
     const uint32_t prefix = (uint32_t)offsetof(ooa_element_view, gain_smoothing);
+    const uint32_t coefficient_end = prefix + sizeof(view.gain_smoothing);
     ooa_element_view old = {.struct_size = prefix, .gain_smoothing = -1};
     CHECK(api.frame_element(first, 0, &old) == OOA_OK && old.written_size == prefix &&
-          old.required_size == sizeof(old) && old.gain_smoothing == -1);
+          old.required_size == view.required_size && old.gain_smoothing == -1);
+    if (api.abi_minor == OOA_ABI_MINOR) CHECK(view.required_size == sizeof(view));
 
     /* Same identity, now at the right speaker, with target amplitudes
        1, 1/2, 0, 0. Smoothing acts on each speaker gain before the PCM. */
@@ -126,12 +200,15 @@ static void test_gain_smoothing(void) {
     motions[0].last.gain = 0;
     CHECK(api.frame_create(&desc, &second) == OOA_INVALID_ARGUMENT && !second);
     desc.required_flags = OOA_FRAME_GAIN_SMOOTHING;
+#if OOA_ABI_MINOR >= 29
+    test_reset_gain_history(desc, element);
+#endif
     CHECK(api.frame_create(&desc, &second) == OOA_OK);
     element.gain_smoothing = 0;
-    CHECK(api.frame_element(second, 0, &view) == OOA_OK && view.written_size == sizeof(view) &&
-          view.gain_smoothing == 0.75);
+    CHECK(api.frame_element(second, 0, &view) == OOA_OK && view.gain_smoothing == 0.75);
+    CHECK(view.written_size == (view.required_size < sizeof(view) ? view.required_size : sizeof(view)));
     CHECK(api.frame_element(second, 0, &old) == OOA_ABI_MISMATCH);
-    old.struct_size = sizeof(old) - 1;
+    old.struct_size = coefficient_end - 1;
     CHECK(api.frame_element(second, 0, &old) == OOA_ABI_MISMATCH && old.gain_smoothing == -1);
 
     if (supported(OOA_CAP_SCENE_RENDER)) {

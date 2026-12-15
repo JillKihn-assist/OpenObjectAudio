@@ -20,6 +20,7 @@ class DtsSeekTests(unittest.TestCase):
         cls.features = caps["features"]
         cls.selection = caps["dts_uhd_object_selection"]
         cls.source_index = caps["dts_uhd_source_index"]
+        cls.new_points = caps["dts_uhd_new_points"]
         cls.scale = caps["dts_uhd_presentation_scale"]
         cls.presentations = caps["dts_uhd_presentation_selection"]
 
@@ -45,10 +46,12 @@ class DtsSeekTests(unittest.TestCase):
         return wave[offset:offset+size], wav_payload(self.wav), rows(self.report.read_text(encoding="utf-8"))
 
     def compare(self, source, cuts, *options, target="5.1.2", rate=48000, seek=(), object_ids=(),
-                source_index=None, scale=None, presentation=None):
+                source_index=None, scale=None, presentation=None, new_points=None):
         options += tuple(f"--dts-object={value}" for value in object_ids)
         if source_index:
             options += ("--dts-source-index", source_index)
+        if new_points:
+            options += ("--dts-new-points", new_points)
         if scale:
             options += ("--dts-scale", scale)
         if presentation is not None:
@@ -63,6 +66,7 @@ class DtsSeekTests(unittest.TestCase):
         for header in (sequential[0], report[0]):
             self.assertEqual(header.get("dts_object_ids"), list(object_ids) or None)
             self.assertEqual(header.get("dts_source_index"), source_index)
+            self.assertEqual(header.get("dts_new_points"), new_points)
             self.assertEqual(header.get("dts_scale"), scale)
             self.assertEqual(header.get("dts_uhd_presentation"), presentation)
         self.assertEqual(actual_fmt, fmt)
@@ -183,9 +187,10 @@ class DtsSeekTests(unittest.TestCase):
                 self.assertEqual([r["checkpoint_frame"] for r in ranges], [2560, 512, 2560, 0, 2560])
 
     def compare_edited_to_raw(self, raw, edited, cuts, first_checkpoint, scale=None, *,
-                              object_ids=(), presentation=None, fragment_size=4):
+                              object_ids=(), presentation=None, fragment_size=4, new_points=None):
         # Apply the edit and range cuts to the raw render on a shared 48 kHz clock.
-        options = dict(presentation=presentation, object_ids=object_ids, scale=scale, seek=("--interval", "512"))
+        options = dict(presentation=presentation, object_ids=object_ids, scale=scale,
+                       new_points=new_points, seek=("--interval", "512"))
         for target, channels in (("5.1.2", 8), ("binaural", 2)):
             if target == "binaural" and not self.features["scene_binaural"]:
                 continue
@@ -201,6 +206,25 @@ class DtsSeekTests(unittest.TestCase):
                     self.assertEqual(requests[0]["checkpoint_frame"], first_checkpoint)
                     self.assertEqual(wav_payload(self.wav),
                                      b"".join(clip(expected, a, a + n, channels) for a, n in cuts))
+
+    def test_new_points_across_birth_inactivity_and_sync(self):
+        self.ranges.write_text("0 1\n", encoding="ascii")
+        args = ("--target", "5.1.2", "--ranges", self.ranges, "-o", self.wav)
+        if not self.new_points:
+            self.reject("render", self.smooth, "--dts-new-points", "point-start", *args)
+            return
+        # Births at edited frames 128 and 1152, reduced activity at 1664,
+        # mirrored return at 2048, and the second sync at 3072.
+        edits = ((384, 1792), (2816, 2560), (6016, 2176))
+        cuts = [(2048, 320), (127, 2), (1151, 2), (1663, 4), (1791, 2), (3071, 3),
+                (3583, 2), (4351, 2), (0, 6528), (2048, 320)]
+        raw = self.work / "repeated.dtsuhd"
+        for name, mode in (("defaults", "object-defaults"), ("start", "point-start")):
+            with self.subTest(mode=mode):
+                raw.write_bytes((self.work / f"new-points-{name}.dtsuhd").read_bytes() * 2)
+                self.reject("render", raw, "--dts-new-points", "strict", "--overwrite", *args)
+                self.compare_edited_to_raw(raw, track(raw, edits=edits), cuts, 3072, "table-25",
+                                           object_ids=(7,), new_points=mode)
 
     def test_multipart_track_matches_single_chunk_ranges(self):
         if not self.presentations:

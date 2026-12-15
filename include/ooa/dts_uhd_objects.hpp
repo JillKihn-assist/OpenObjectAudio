@@ -18,6 +18,10 @@ namespace dts { struct ObjectChunk; }
 // boundary. An explicit convention applies to every sync interval.
 enum class DtsUhdIndexWidth { automatic, last_index, count };
 
+// TS 103 491 Tables 7-32 and 7-34 leave initial presence for later
+// registrations unspecified. An explicit rule applies only to new indices.
+enum class DtsUhdNewPoints { strict, object_defaults, point_start };
+
 struct DtsUhdPoint {
     unsigned tick_offset{}; // Frame-relative, in steps of 512 clock ticks.
     double azimuth_degrees{}, elevation_degrees{}; // Right and up are positive.
@@ -37,6 +41,7 @@ struct DtsUhdSource {
     std::vector<DtsUhdPoint> points{};
     std::optional<unsigned> smoothing_code{}; // nullopt: preset. 0: no smoothing.
     unsigned presentation_index{}; // Wire index of the owning metadata chunk.
+    unsigned registration_offset{}; // Clock ticks before an index first joins within this AU.
 };
 
 struct DtsUhdGroup {
@@ -51,6 +56,14 @@ struct DtsUhdGroup {
 // The raw five-bit codes have no assumed dB offset.
 using DtsUhdScaleCodes = std::array<std::optional<unsigned>, 4>;
 
+// Reference geometry from TS 103 491 §7.8.3. Default members represent
+// the implicit studio. The frame lists only transmitted declarations.
+struct DtsUhdStudio {
+    unsigned presentation_index{};
+    std::uint8_t radius_m{8}, horizontal_angle_deg{50}, aspect_ratio{1};
+    bool operator==(const DtsUhdStudio&) const = default;
+};
+
 struct DtsUhdObjectFrame {
     std::string_view error{};
     unsigned duration_ticks{};
@@ -58,6 +71,7 @@ struct DtsUhdObjectFrame {
     std::vector<DtsUhdGroup> groups{};
     std::optional<DtsUhdScaleCodes> presentation_scale{};
     DtsUhdIndexWidth index_width{}; // Selected or uniquely resolved in this sync interval.
+    std::vector<DtsUhdStudio> studios{};
     explicit operator bool() const noexcept { return error.empty() && duration_ticks != 0; }
 };
 
@@ -70,7 +84,8 @@ struct DtsUhdObjectFrame {
 class DtsUhdObjects {
 public:
     DtsUhdObjects();
-    explicit DtsUhdObjects(std::bitset<256> selected, DtsUhdIndexWidth width = DtsUhdIndexWidth::automatic);
+    explicit DtsUhdObjects(std::bitset<256> selected, DtsUhdIndexWidth width = DtsUhdIndexWidth::automatic,
+                           DtsUhdNewPoints new_points = DtsUhdNewPoints::strict);
     DtsUhdObjects(const DtsUhdObjects&);
     ~DtsUhdObjects();
     DtsUhdObjects(DtsUhdObjects&&) noexcept;
@@ -92,6 +107,7 @@ private:
     std::bitset<256> selected_;
     std::bitset<256> skipped_; // IDs with unavailable prediction history until the next sync.
     DtsUhdIndexWidth width_{};
+    DtsUhdNewPoints new_points_{};
     std::unique_ptr<State> state_;
 };
 

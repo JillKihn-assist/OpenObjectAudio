@@ -690,8 +690,11 @@ struct ObjectCalculator {
         const auto* input = input_of(object, frame, out.info);
         buffer.lambda = frame.gain_smoothing(id);
         if (buffer.lambda != 0.0) {
-            if (const auto it = prior.find(id); it != prior.end()) buffer.previous = it->second;
-            else buffer.previous.assign(targets.size(), 0.0);
+            const auto it = prior.find(id);
+            if (it != prior.end() && !frame.gain_history_resets().contains(id))
+                buffer.previous = it->second;
+            else
+                buffer.previous.assign(targets.size(), 0.0);
         }
         render_part(object, input, buffer, out);
         if (std::holds_alternative<PhysicalRamp>(object.updates.empty() ? object.initial : object.updates.back()))

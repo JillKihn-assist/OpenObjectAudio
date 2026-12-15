@@ -436,6 +436,7 @@ void scene_views(ooa_frame& f) {
             const auto& obj = std::get<MonoObject>(el.content);
             out.view.kind = OOA_OBJECT;
             out.view.gain_smoothing = f.scene->gain_smoothing(el.id);
+            out.view.reset_gain_history = f.scene->gain_history_resets().contains(el.id);
             out.signals.push_back(uint64_t(obj.signal));
             gains(obj.iamf_gains);
             const auto add = [&](const ObjectMotion& m, uint32_t activation) {
@@ -565,7 +566,8 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
         auto status = input(desc, d, OOA_END_FIELD(ooa_frame_desc, planes));
         if (status != OOA_OK)
             return status;
-        if (d.required_flags & ~uint32_t(OOA_FRAME_GAIN_SMOOTHING | OOA_FRAME_OUTPUT_GAINS))
+        if (d.required_flags & ~uint32_t(OOA_FRAME_GAIN_SMOOTHING | OOA_FRAME_OUTPUT_GAINS |
+                                         OOA_FRAME_RESET_GAIN_HISTORY))
             return OOA_UNSUPPORTED;
         std::vector<OutputGain> levels;
         if (d.required_flags & OOA_FRAME_OUTPUT_GAINS) {
@@ -605,6 +607,7 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
         if (status != OOA_OK)
             return status;
         ObjectSmoothing smoothing;
+        GainHistoryResets resets;
         status = each<ooa_element_desc>(d.elements, OOA_END_FIELD(ooa_element_desc, signal_count),
                                         [&](const auto& el) -> ooa_status {
             if (el.gain_smoothing != 0) {
@@ -612,11 +615,16 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
                     return OOA_INVALID_ARGUMENT;
                 smoothing.emplace(ElementId(el.element_id), el.gain_smoothing);
             }
+            if (el.reset_gain_history) {
+                if (el.reset_gain_history > 1 || !(d.required_flags & OOA_FRAME_RESET_GAIN_HISTORY))
+                    return OOA_INVALID_ARGUMENT;
+                resets.emplace(ElementId(el.element_id));
+            }
             return make_element(el, data);
         });
         if (status != OOA_OK)
             return status;
-        auto result = SceneFrame::create(data, std::move(smoothing), std::move(levels));
+        auto result = SceneFrame::create(data, std::move(smoothing), std::move(levels), std::move(resets));
         if (!result)
             return OOA_INVALID_ARGUMENT;
         auto frame = std::make_unique<ooa_frame>();
@@ -652,6 +660,8 @@ ooa_status OOA_CALL frame_element(const ooa_frame* f, uint32_t i, ooa_element_vi
     if (out && view.iamf_gains.count && out->struct_size < OOA_END_FIELD(ooa_element_view, iamf_gains))
         return OOA_ABI_MISMATCH;
     if (out && view.kind == OOA_HOA && out->struct_size < OOA_END_FIELD(ooa_element_view, hoa_normalization))
+        return OOA_ABI_MISMATCH;
+    if (out && view.reset_gain_history && out->struct_size < OOA_END_FIELD(ooa_element_view, reset_gain_history))
         return OOA_ABI_MISMATCH;
     if (out && view.gain_smoothing != 0 && out->struct_size < OOA_END_FIELD(ooa_element_view, gain_smoothing))
         return OOA_ABI_MISMATCH;

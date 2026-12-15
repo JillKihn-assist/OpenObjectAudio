@@ -791,6 +791,42 @@ class DtsCliTests(unittest.TestCase):
                 error = max(abs(p[i] - level * sample) for p, sample in zip(pcm, expected))
                 self.assertLess(error, 1e-7, f"sample {i}")
 
+    def test_reference_studio_follows_the_participating_presentation(self):
+        if self.caps["abi_minor"] < 29 or not self.features["dts_uhd_objects"]:
+            self.skipTest("requires UHD reference studio metadata")
+        late = (self.work / "late.dtsuhd").read_bytes()
+        path = self.work / "studio.dtsuhd"
+        path.write_bytes(late * 2)
+        declaration = [{"presentation_index": 2, "radius_m": 8, "horizontal_angle_deg": 50, "aspect_ratio": 1}]
+        # AP2 object 9 is FL, AP0 object 7 is C. Only AP2 has a studio.
+        for args, active in ((("--dts-uhd-presentation", "2"), 9), (("--dts-object", "9"), 9),
+                             (("--dts-object", "7"), 7)):
+            with self.subTest(args=args):
+                frames = [f for f in rows(self.invoke("inspect", path, *args).stdout) if f["type"] == "frame"]
+                self.assertEqual([f["start_sample"] for f in frames], list(range(0, 6144, 512)))
+                for frame in frames:
+                    self.assertEqual(frame["dts_active_ids"], [active])
+                    if active == 9:
+                        self.assertEqual(frame["uhd_studios"], declaration)
+                    else:
+                        self.assertNotIn("uhd_studios", frame)
+                if not self.features["scene_render"]:
+                    continue
+                rendered, _, pcm = self.render(path, "5.1", *args)
+                self.assertEqual([f.get("uhd_studios") for f in rendered if f["type"] == "frame"],
+                                 [f.get("uhd_studios") for f in frames])
+                self.assertEqual([len(p) for p in pcm], [6144] * 6)
+                for i, samples in enumerate(zip(*pcm)):
+                    left, centre = source_pair(i % 3072, gain=1)
+                    expected = (left if active == 9 else 0, 0, centre if active == 7 else 0, 0, 0, 0)
+                    self.assertLess(max(abs(v - e) for v, e in zip(samples, expected)), 1e-7, f"sample {i}")
+
+        # A new sync clears the declaration until AP2 returns.
+        path.write_bytes(late + (self.work / "parts-reference.dtsuhd").read_bytes() + late)
+        report = rows(self.invoke("inspect", path, "--dts-object", "9").stdout)
+        self.assertEqual(["uhd_studios" in f for f in report if f["type"] == "frame"],
+                         [True] * 6 + [False] * 4 + [True] * 6)
+
     def test_selected_presentation_uses_its_own_scale(self):
         if not self.caps["dts_uhd_presentation_selection"]:
             self.skipTest("requires presentation selection")
@@ -837,6 +873,83 @@ class DtsCliTests(unittest.TestCase):
             self.assertFalse(refused.stdout)
             diagnostic = json.loads(refused.stderr.splitlines()[0])
             self.assertEqual((diagnostic["status"], diagnostic["au"], diagnostic["byte"]), (-4, 0, 0))
+
+    def test_new_point_option_scope_and_strict_default(self):
+        option = "--dts-new-points"
+        for args in [(), ("auto",), ("strict", "--dts-native-objects"),
+                     ("object-defaults", option, "point-start"), ("point-start", "--programme", "0")]:
+            with self.subTest(args=args):
+                self.invoke("inspect", self.objects, option, *args, code=2)
+        self.invoke("tracks", self.objects, option, "strict", code=2)
+        self.invoke("decode", self.objects, "--scene", "-o", self.wav, option, "point-start", code=2)
+        self.invoke("inspect", Path(__file__).with_name("c_api_room.ec3"), option, "strict", code=1)
+        supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 29
+        self.assertIs(self.caps["dts_uhd_new_points"], supported)
+        if not supported:
+            for mode in ("object-defaults", "point-start"):
+                self.assertFalse(self.invoke("inspect", self.objects, option, mode, code=1).stdout)
+        if not self.features["dts_uhd_objects"]:
+            return
+        self.assertEqual(self.invoke("inspect", self.objects, option, "strict").stdout,
+                         self.invoke("inspect", self.objects).stdout)
+        for name in ("new-points-defaults.dtsuhd", "new-points-start.dtsuhd"):
+            for args in ((), (option, "strict")):
+                with self.subTest(name=name, args=args):
+                    refused = self.invoke("inspect", self.work / name, *args, code=1)
+                    error = json.loads(refused.stderr.splitlines()[0])
+                    self.assertFalse(refused.stdout)
+                    self.assertEqual((error["message"], error["au"], error["sample"]),
+                                     ("unsupported_dts_uhd_source_count_change", 0, 0))
+
+    def test_new_point_positions_and_smoothed_mix(self):
+        if not self.caps["dts_uhd_new_points"]:
+            self.skipTest("requires type 7 point initialization")
+        active = (7, 31, 31, 127, 13, 13, 127, 127)
+        for name, mode, later in (("defaults", "object-defaults", (0, 0, 0, 0)),
+                                  ("start", "point-start", (-110, 110, -30, 30))):
+            with self.subTest(mode=mode):
+                path = self.work / f"new-points-{name}.dtsuhd"
+                args = ("--dts-new-points", mode, "--dts-source-index", "last-index", "--dts-object", "7")
+                report = rows(self.invoke("inspect", path, *args).stdout)
+                self.assertEqual(report[0]["dts_new_points"], mode)
+                frames = [r for r in report if r["type"] == "frame"]
+                self.assertEqual([r["start_sample"] for r in frames], [0, 1024, 2048, 3072])
+                angles = (-30, 0, 30, *later)
+                targets = []
+                for au, frame in enumerate(frames):
+                    count = 5 if au == 0 else 7
+                    self.assertEqual({e["id"]: (e["signals"], e["gain_smoothing"]) for e in frame["elements"]},
+                                     {1793 + slot: ([770], 0.9978) for slot in range(count)})
+                    updates = {(u["element_id"], u["begin_sample"]): u for u in frame["updates"]}
+                    self.assertEqual(len(frame["updates"]), count * 2)
+                    for tick in (2 * au, 2 * au + 1):
+                        audible = []
+                        for slot, angle in enumerate(angles[:count]):
+                            direction = -angle if tick >= 6 else angle
+                            enabled = active[tick] & (1 << slot)
+                            self.check_point(updates[1793 + slot, tick * 512], direction, 0, GAIN if enabled else 0)
+                            if enabled:
+                                audible.append(direction)
+                        targets.append([GAIN * audible.count(a) for a in (-30, 30, 0, None, -110, 110)])
+                if not self.features["scene_render"]:
+                    continue
+                rendered, _, pcm = self.render(path, "5.1", *args)
+                self.assertEqual(rendered[0], report[0])
+                self.assertEqual([len(p) for p in pcm], [4096] * 6)
+                # All slots share a waveform and coefficient. The summed
+                # speaker gain has a closed-form response to each 512-sample
+                # step, including the decay when a registered slot goes quiet.
+                levels = [0.0] * 6
+                for tick, target in enumerate(targets):
+                    initial = levels
+                    for n in range(512):
+                        decay = 0.9978 ** (n + 1)
+                        levels = [end + (start - end) * decay for start, end in zip(initial, target)]
+                        i = tick * 512 + n
+                        wave = source_pair(i)[0]
+                        error = max(abs(p[i] - wave * g) for p, g in zip(pcm, levels))
+                        # Up to five independently rounded float32 terms meet at C.
+                        self.assertLess(error, 4e-7, f"sample {i}")
 
     def test_manual_source_index_and_panning(self):
         if not self.caps["dts_uhd_source_index"]:

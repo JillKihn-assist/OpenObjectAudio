@@ -112,7 +112,7 @@ Adapted adapt(const SceneFrame& frame, const SpeakerLayout& layout) {
         }
         if (!bed.layout.empty()) data.elements.push_back({element.id, std::move(bed)});
     }
-    return {SceneFrame::create(data, frame.smoothing()).frame, {}};
+    return {SceneFrame::create(data, frame.smoothing(), {}, frame.gain_history_resets()).frame, {}};
 }
 
 } // namespace

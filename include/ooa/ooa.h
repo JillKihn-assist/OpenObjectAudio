@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 28u
+#define OOA_ABI_MINOR 29u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -402,6 +402,9 @@ typedef struct {
        on reset or introduction. A nonzero value requires a view through
        this field, otherwise frame_element returns OOA_ABI_MISMATCH. */
     double gain_smoothing;
+    /* ABI 1.29. Start this object's smoothing from zero at the start
+       of this frame, even if its ID occurred in the preceding frame. */
+    uint32_t reset_gain_history;
 } ooa_element_view;
 /* PHYSICAL_LINEAR uses Cartesian x right, y front, z up; ADM_POLAR uses
    azimuth in degrees (left positive), elevation in degrees, and distance;
@@ -679,12 +682,17 @@ typedef struct {
        Nonzero requires OOA_OBJECT with only OOA_PHYSICAL_LINEAR motions
        and OOA_FRAME_GAIN_SMOOTHING in ooa_frame_desc.required_flags. */
     double gain_smoothing;
+    /* ABI 1.29. A reset (1) requires positive gain_smoothing and both
+       OOA_FRAME_GAIN_SMOOTHING and OOA_FRAME_RESET_GAIN_HISTORY. */
+    uint32_t reset_gain_history;
 } ooa_element_desc;
-/* OOA_CAP_DTS_UHD_OBJECTS accepts the first two flags, one optional
-   selection (OOA_DTS_SELECT_OBJECTS or OOA_DTS_SELECT_UHD_PRESENTATION),
-   at most one OOA_DTS_UHD_INDEX_* and one OOA_DTS_UHD_SCALE_* flag.
-   OOA_CAP_SCENE_RENDER and OOA_CAP_SCENE_BINAURAL accept the first two
-   and OOA_FRAME_OUTPUT_GAINS.
+/* Capability queries for OOA_CAP_DTS_UHD_OBJECTS, OOA_CAP_SCENE_RENDER
+   and OOA_CAP_SCENE_BINAURAL accept OOA_FRAME_GAIN_SMOOTHING,
+   OOA_SCENE_CLONEABLE and OOA_FRAME_RESET_GAIN_HISTORY.
+   DTS-UHD also accepts one optional selection (OOA_DTS_SELECT_OBJECTS or
+   OOA_DTS_SELECT_UHD_PRESENTATION) and at most one flag each from
+   OOA_DTS_UHD_INDEX_*, OOA_DTS_UHD_SCALE_* and OOA_DTS_UHD_NEW_POINT_*.
+   Both scene renderers accept OOA_FRAME_OUTPUT_GAINS.
    Speaker scene rendering also accepts OOA_SCENE_ADAPT_BED.
    Older libraries reject unknown required flags. */
 enum {
@@ -755,7 +763,14 @@ enum {
     OOA_DTS_UHD_SCALE_TEXT_19 = 524288u,  /* Clause 7.5.2.2: code - 19 dB */
     OOA_FRAME_OUTPUT_GAINS = 1048576u,
     /* ABI 1.28. Select a general-mix programme by its selectable ordinal. */
-    OOA_DTS_SELECT_UHD_PRESENTATION = 2097152u
+    OOA_DTS_SELECT_UHD_PRESENTATION = 2097152u,
+    /* ABI 1.29. Type 7 indices first registered after the object's first
+       tick. Use only with a known encoder convention. Without a flag the
+       reader requires registration at object start. Returning points
+       always retain their previous presence flags and position. */
+    OOA_DTS_UHD_NEW_POINT_DEFAULTS = 4194304u, /* No position fields. Unit radius, zero angles. */
+    OOA_DTS_UHD_NEW_POINT_START = 8388608u,    /* Each new point carries initial position fields. */
+    OOA_FRAME_RESET_GAIN_HISTORY = 16777216u  /* ABI 1.29. Per-object smoothing reset in frame_create. */
 };
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -1432,6 +1447,12 @@ typedef struct {
        Without the flag this field is ignored, including old tail padding. */
     uint32_t uhd_presentation;
 } ooa_dts_config;
+/* ABI 1.29. Reference monitoring environment (TS 103 491 §7.8.3).
+   Values are metres (3..18), degrees (30..180) and Table 7-17 index
+   (0 flat, 1 scope, 2 HDTV, 3 full). A zero radius marks an empty entry. */
+typedef struct {
+    uint8_t radius_m, horizontal_angle_deg, aspect_ratio;
+} ooa_dts_uhd_studio;
 /* profile identifies the channel decoder label or native UHD XLL. standard_heights confirms four
    reconstructed height signals on this frame. compatibility_fallback reports
    known profile fallback or initial residual recovery, not sample accuracy. */
@@ -1468,6 +1489,10 @@ typedef struct {
        waveform_count covers all XLL channels before selection. */
     uint32_t uhd_presentation_count, uhd_selectable_mask, uhd_presentation_mask;
     uint32_t uhd_presentation_index, uhd_waveform_count;
+    /* ABI 1.29. Explicit studio metadata of participating presentations
+       by wire index. Check written_size for the entire array. Source
+       positions remain normalized to the authored sphere. */
+    ooa_dts_uhd_studio uhd_studios[32];
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.

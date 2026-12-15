@@ -39,7 +39,10 @@ struct ooa_dts_reader {
                                c.required_flags & OOA_DTS_UHD_SCALE_TEXT_19 ? Scale::text_19 : Scale::strict;
             std::optional<uint32_t> ordinal;
             if (c.required_flags & OOA_DTS_SELECT_UHD_PRESENTATION) ordinal = c.uhd_presentation;
-            uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected, width, scale, ordinal)});
+            using Points = ooa::DtsUhdNewPoints;
+            const auto points = c.required_flags & OOA_DTS_UHD_NEW_POINT_DEFAULTS ? Points::object_defaults :
+                                c.required_flags & OOA_DTS_UHD_NEW_POINT_START ? Points::point_start : Points::strict;
+            uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected, width, scale, ordinal, points)});
             break;
         }
 #ifdef OOA_HAVE_DTS_LBR
@@ -241,6 +244,9 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
         metadata.uhd_presentation_mask = scene.presentation_mask;
         metadata.uhd_presentation_index = scene.presentation_index.value_or(UINT32_MAX);
         metadata.uhd_waveform_count = scene.waveform_count;
+        for (const auto& studio : scene.metadata.studios)
+            metadata.uhd_studios[studio.presentation_index] = {
+                studio.radius_m, studio.horizontal_angle_deg, studio.aspect_ratio};
         if (const auto& table = scene.metadata.presentation_scale) {
             metadata.uhd_scale_mode = r.uhd->decoder.scale() == ooa::DtsUhdScale::table_25
                                          ? OOA_DTS_UHD_SCALE_TABLE_25 : OOA_DTS_UHD_SCALE_TEXT_19;

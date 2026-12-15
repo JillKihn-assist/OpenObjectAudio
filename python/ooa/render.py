@@ -25,6 +25,7 @@ from .scene import (EDGES, ELEMENT_KINDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDAT
 
 BUFFER_TOO_SMALL = -1
 FRAME_GAIN_SMOOTHING = 1
+FRAME_RESET_GAIN_HISTORY = 16777216
 # Named layouts by the names the CLI uses: (ooa_layout value, channels).
 LAYOUTS = {"2.0": (1, 2), "5.1": (2, 6), "5.1.2-top-front": (3, 8), "5.1.2": (4, 8), "7.1.2": (5, 10),
            "7.1": (6, 8), "5.1.4": (7, 10), "7.1.4": (8, 12), "9.1.6": (9, 16), "binaural": (10, 2)}
@@ -108,7 +109,7 @@ class ElementDesc(C.Structure):
                 ("signal_count", U32), ("speakers", Array), ("motions", Array), ("surround_side_pair", U32),
                 ("adm_direct_speaker", C.POINTER(DirectSpeakerDesc)), ("iamf_gains", Array),
                 ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32),
-                ("gain_smoothing", F64)]
+                ("gain_smoothing", F64), ("reset_gain_history", U32)]
 
 
 class FrameDesc(C.Structure):
@@ -265,7 +266,10 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                            C.cast(ids, C.POINTER(U64)), len(element.signal_ids))
         desc.surround_side_pair = int(element.surround_side_pair)
         desc.gain_smoothing = element.gain_smoothing
-        if desc.gain_smoothing:
+        if element.reset_gain_history:
+            desc.reset_gain_history = 1
+            required_flags |= FRAME_GAIN_SMOOTHING | FRAME_RESET_GAIN_HISTORY
+        elif desc.gain_smoothing:
             required_flags |= FRAME_GAIN_SMOOTHING
         keep.append(ids)
         if element.kind == "direct_speakers":

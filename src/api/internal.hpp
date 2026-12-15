@@ -179,7 +179,9 @@ constexpr bool dts_uhd_flags(uint32_t flags) {
     constexpr uint32_t indices = OOA_DTS_UHD_INDEX_LAST | OOA_DTS_UHD_INDEX_COUNT;
     constexpr uint32_t scales = OOA_DTS_UHD_SCALE_TABLE_25 | OOA_DTS_UHD_SCALE_TEXT_19;
     constexpr uint32_t choices = OOA_DTS_SELECT_OBJECTS | OOA_DTS_SELECT_UHD_PRESENTATION;
-    return !(flags & ~(indices | scales | choices)) && (flags & choices) != choices &&
+    constexpr uint32_t points = OOA_DTS_UHD_NEW_POINT_DEFAULTS | OOA_DTS_UHD_NEW_POINT_START;
+    return !(flags & ~(indices | scales | choices | points)) &&
+           (flags & points) != points && (flags & choices) != choices &&
            (flags & indices) != indices && (flags & scales) != scales;
 }
 ooa_status OOA_CALL dts_clone(const ooa_dts_reader*, uint64_t, ooa_dts_reader**) noexcept;

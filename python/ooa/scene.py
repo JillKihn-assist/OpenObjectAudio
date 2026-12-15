@@ -102,7 +102,7 @@ class ElementView(C.Structure):
         ("signal_count", U32), ("speakers", Array), ("bed_instance", U32), ("bed_role", U32), ("isf_format", U32),
         ("isf_ring", U32), ("isf_number", U32), ("dynamic_ordinal", U32), ("lfe_bypass", U32), ("joc_row", U32),
         ("iamf_gains", Array), ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32),
-        ("gain_smoothing", F64)]
+        ("gain_smoothing", F64), ("reset_gain_history", U32)]
 
 
 class UpdateView(C.Structure):
@@ -261,6 +261,7 @@ class Element:
     hoa_components: Tuple[HoaComponent, ...] = ()
     hoa_normalization: Optional[str] = None
     gain_smoothing: float = 0.0  # Physical objects: weight of the previous sample's loudspeaker gains.
+    reset_gain_history: bool = False  # Start this element's smoothed gains at zero for this frame.
 
 
 @dataclass(frozen=True)
@@ -527,7 +528,8 @@ def copy_frame(library, frame) -> SceneFrame:
             normalization = HOA_NORMALIZATIONS[e.hoa_normalization]
         elements.append(Element(e.element_id, kind, tuple(e.signal_ids[n] for n in range(e.signal_count)),
                                 speakers, direct, bool(e.surround_side_pair), slot, _iamf_gains(e.iamf_gains),
-                                components, normalization, e.gain_smoothing if _has_field(e, "gain_smoothing") else 0.0))
+                                components, normalization, e.gain_smoothing if _has_field(e, "gain_smoothing") else 0.0,
+                                _has_field(e, "reset_gain_history") and bool(e.reset_gain_history)))
     updates = []
     for i in range(info.update_count):
         u = sized(UpdateView)

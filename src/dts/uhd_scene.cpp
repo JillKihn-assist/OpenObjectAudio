@@ -84,7 +84,7 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
         participating_ = 0;
         readers_.clear();
         readers_.reserve(count);
-        for (unsigned i = 0; i < count; ++i) readers_.emplace_back(selected_, width_);
+        for (unsigned i = 0; i < count; ++i) readers_.emplace_back(selected_, width_, new_points_);
     }
 
     // Table 6-2: the directory already verified chunk extents and CRCs.
@@ -149,11 +149,17 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
         if ((selected_ & ids).any()) result.presentation_mask |= 1u << i;
         // §7.5.1: visit in increasing wire order. A participating AP
         // with explicit scaling supersedes the preceding table.
-        if (!(result.presentation_mask & (1u << i))) part.presentation_scale.reset();
+        if (!(result.presentation_mask & (1u << i))) {
+            part.presentation_scale.reset();
+            part.studios.clear();
+        } else if (!part.studios.empty()) {
+            part.studios.front().presentation_index = i;
+        }
         if (!objects) {
             objects = std::move(part);
         } else {
             if (part.presentation_scale) objects.presentation_scale = part.presentation_scale;
+            objects.studios.insert(objects.studios.end(), part.studios.begin(), part.studios.end());
             if (objects.index_width != part.index_width) objects.index_width = DtsUhdIndexWidth::automatic;
             std::move(part.sources.begin(), part.sources.end(), std::back_inserter(objects.sources));
             std::move(part.groups.begin(), part.groups.end(), std::back_inserter(objects.groups));
@@ -210,6 +216,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
 
     data.elements.reserve(objects.sources.size());
     ObjectSmoothing smoothing;
+    GainHistoryResets resets;
     auto unbound = signals.size();
     for (const auto& source : objects.sources) {
         auto signal = signals.find({source.audio_chunk_index, source.waveform_index});
@@ -242,8 +249,10 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
             else object.updates.emplace_back(step);
         }
         const ElementId element{1u + 256u * source.object_id + source.source_index};
-        if (*source.smoothing_code)
+        if (*source.smoothing_code) {
             smoothing.emplace(element, smoothing_factor(*source.smoothing_code));
+            if (source.registration_offset) resets.insert(element);
+        }
         data.elements.push_back({element, std::move(object)});
     }
     // Other presentations may own the remaining waveforms in this XLL
@@ -257,7 +266,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         if (wave.referenced || selected_.any()) data.planes.push_back({wave.signal, std::move(signal.pcm)});
     }
 
-    auto scene = SceneFrame::create(data, std::move(smoothing), std::move(levels));
+    auto scene = SceneFrame::create(data, std::move(smoothing), std::move(levels), std::move(resets));
     if (!scene) return {"invalid_dts_uhd_scene"};
     epoch_ = epoch;
     next_sample_ = start_sample + frame.samples;

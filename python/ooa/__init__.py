@@ -72,6 +72,9 @@ DTS_UHD_SCALE_TEXT_19 = 524288
 DTS_UHD_SCALES = {"table_25": DTS_UHD_SCALE_TABLE_25, "text_19": DTS_UHD_SCALE_TEXT_19}
 FRAME_OUTPUT_GAINS = 1048576
 DTS_SELECT_UHD_PRESENTATION = 2097152
+DTS_UHD_NEW_POINT_DEFAULTS = 4194304
+DTS_UHD_NEW_POINT_START = 8388608
+DTS_UHD_NEW_POINTS = {"object_defaults": DTS_UHD_NEW_POINT_DEFAULTS, "point_start": DTS_UHD_NEW_POINT_START}
 BASE_AUDIO = 1
 INTENTS = {"inspect": 0, "base": 1, "scene": 2}
 CLIP_ENCODED_DOWNMIX = 0
@@ -493,6 +496,10 @@ class Library:
         """Query a type 7 index convention, or both when mode is omitted."""
         return self._dts_uhd_modes(26, DTS_UHD_SOURCE_INDICES, mode)
 
+    def can_select_dts_uhd_new_points(self, mode: str | None = None) -> bool:
+        """Query an initialization convention for new type 7 points, or both when omitted."""
+        return self._dts_uhd_modes(29, DTS_UHD_NEW_POINTS, mode)
+
     def can_select_dts_uhd_presentation_scale(self, mode: str | None = None) -> bool:
         """Query an explicit presentation scale mapping, or both when mode is omitted."""
         return self._dts_uhd_modes(27, DTS_UHD_SCALES, mode)
@@ -568,6 +575,7 @@ class Library:
                 "dts_native_clone": self.can_clone_dts_native_core(),
                 "dts_uhd_presentation_selection": self.can_select_dts_uhd_presentation(),
                 "dts_uhd_source_index": self.can_select_dts_uhd_source_index(),
+                "dts_uhd_new_points": self.can_select_dts_uhd_new_points(),
                 "dts_uhd_presentation_scale": self.can_select_dts_uhd_presentation_scale(),
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
@@ -608,19 +616,20 @@ class Library:
                    object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                    source_byte_offset: int = 0, ace_prediction: str | None = None,
                    ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None,
-                   uhd_source_index: str = "auto", uhd_scale: str = "strict", uhd_presentation: int | None = None):
+                   uhd_source_index: str = "auto", uhd_scale: str = "strict", uhd_presentation: int | None = None,
+                   uhd_new_points: str = "strict"):
         """Read DTS (ABI 1.8), including UHD ID selection (1.11), HD objects (1.13+),
         native Core (1.17+), native Express (1.21), experimental UHD ACE (1.23),
         Express programme selection (1.24), standalone XLL (1.25), UHD type 7
-        source index widths (1.26), UHD presentation scale mappings (1.27)
-        and selectable UHD audio presentations (1.28).
+        source index widths (1.26), UHD presentation scale mappings (1.27),
+        selectable UHD audio presentations (1.28) and type 7 point initialization (1.29).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
                          start_sample=start_sample, source_byte_offset=source_byte_offset,
                          ace_prediction=ace_prediction, ace_source_order=ace_source_order,
                          express_presentation=express_presentation, uhd_source_index=uhd_source_index,
-                         uhd_scale=uhd_scale, uhd_presentation=uhd_presentation)
+                         uhd_scale=uhd_scale, uhd_presentation=uhd_presentation, uhd_new_points=uhd_new_points)
 
     def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0, complementary_objects=()):
         """Opens an ADM/BW64 source (a path, a bytes-like object or a seekable binary

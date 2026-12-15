@@ -363,6 +363,19 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
 }
 
 void print_uhd_presentation(const DtsUhdObjectFrame& metadata, bool multiple) {
+    if (!metadata.studios.empty()) {
+        std::cout << R"(,"uhd_studios":[)";
+        bool first = true;
+        for (const auto& studio : metadata.studios) {
+            if (!first) std::cout << ',';
+            first = false;
+            std::cout << R"({"presentation_index":)" << studio.presentation_index
+                      << R"(,"radius_m":)" << unsigned(studio.radius_m)
+                      << R"(,"horizontal_angle_deg":)" << unsigned(studio.horizontal_angle_deg)
+                      << R"(,"aspect_ratio":)" << unsigned(studio.aspect_ratio) << '}';
+        }
+        std::cout << ']';
+    }
     if (metadata.presentation_scale) {
         constexpr unsigned channels[]{11, 7, 5, 2};
         std::cout << R"(,"presentation_scale":{"applied":false,"layouts":[)";
@@ -404,9 +417,10 @@ void print_uhd_presentation(const DtsUhdObjectFrame& metadata, bool multiple) {
     std::cout << ']';
 }
 
-void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<unsigned> presentation) {
+void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<unsigned> presentation,
+                         DtsUhdNewPoints new_points) {
     DtsUhdDirectoryProbe probe;
-    DtsUhdSceneDecoder decoder({}, width, DtsUhdScale::strict, presentation);
+    DtsUhdSceneDecoder decoder({}, width, DtsUhdScale::strict, presentation, new_points);
     std::int64_t sample{};
     std::cout << std::setprecision(17);
     while (input.next()) {
@@ -419,6 +433,9 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<uns
                   << R"(,"sync":)" << frame.sync_frame << R"(,"sample_rate":)" << frame.sample_rate
                   << R"(,"start_sample":)" << sample << R"(,"samples":)" << frame.samples;
         if (frame.time_code) std::cout << R"(,"time_code":)" << *frame.time_code;
+        if (new_points != DtsUhdNewPoints::strict)
+            std::cout << R"(,"dts_new_points":")"
+                      << (new_points == DtsUhdNewPoints::object_defaults ? "object-defaults" : "point-start") << '"';
         if (metadata.index_width != DtsUhdIndexWidth::automatic)
             std::cout << R"(,"dts_source_index":")"
                       << (metadata.index_width == DtsUhdIndexWidth::last_index ? "last-index" : "count") << '"';
@@ -453,6 +470,8 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<uns
                       << R"(,"signal_id":)" << static_cast<std::uint64_t>(object.signal)
                       << R"(,"object_id":)" << source.object_id << R"(,"source_index":)" << source.source_index;
             if (multiple) std::cout << R"(,"presentation_index":)" << source.presentation_index;
+            if (scene.frame->gain_history_resets().contains(element.id))
+                std::cout << R"(,"reset_gain_history":true)";
             if (const auto lambda = scene.frame->gain_smoothing(element.id); lambda != 0.0)
                 std::cout << R"(,"gain_smoothing":)" << lambda;
             std::cout << R"(,"points":[)";
@@ -875,6 +894,7 @@ bool parse_count(std::string_view text, std::optional<T>& target) {
 constexpr const char* usage =
     "ooa_streams inspect dts|dts-uhd|ac4|mhas INPUT\n"
     "ooa_streams inspect dts-uhd-objects INPUT [--dts-uhd-presentation N] [--dts-source-index auto|last-index|count]\n"
+    "    [--dts-new-points strict|object-defaults|point-start]\n"
 #ifdef OOA_HAVE_DTS_ACE
     "ooa_streams inspect dts-ace INPUT\n"
     "DTS ACE is experimental. Multiple pairs keep coded order by default.\n"
@@ -972,11 +992,12 @@ int main(int argc, char** argv) {
     std::optional<std::uint16_t> chunk_frames;
     std::optional<unsigned> presentation;
     std::optional<DtsUhdIndexWidth> source_index;
+    std::optional<DtsUhdNewPoints> new_points;
     const int first_option = inspecting ? 4 : 5;
     const auto is_option = [](std::string_view arg) {
         return arg == "--preroll" || arg == "--coded-stream" || arg == "--presentation" || arg == "--joint-coding" ||
                arg == "--ace-prediction" || arg == "--ace-source-order" || arg == "--chunk-frames" ||
-               arg == "--dts-source-index" || arg == "--dts-uhd-presentation";
+               arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points";
     };
     if (!(inspecting || packing || decoding) || argc < first_option || (argc - first_option) % 2 ||
         std::any_of(argv + 3, argv + first_option, is_option)) {
@@ -995,6 +1016,18 @@ int main(int argc, char** argv) {
             if (parse_count(argv[i + 1], presentation) && *presentation < 32) continue;
             std::cerr << "expected a DTS-UHD selectable presentation in 0..31\n";
             return 2;
+        }
+        if (inspecting && format == "dts-uhd-objects" && !new_points &&
+            std::string_view(argv[i]) == "--dts-new-points") {
+            const std::string_view mode = argv[i + 1];
+            if (mode == "strict") new_points = DtsUhdNewPoints::strict;
+            else if (mode == "object-defaults") new_points = DtsUhdNewPoints::object_defaults;
+            else if (mode == "point-start") new_points = DtsUhdNewPoints::point_start;
+            else {
+                std::cerr << "expected strict, object-defaults or point-start for new DTS-UHD points\n";
+                return 2;
+            }
+            continue;
         }
         if (inspecting && format == "dts-uhd-objects" && !source_index &&
             std::string_view(argv[i]) == "--dts-source-index") {
@@ -1068,7 +1101,8 @@ int main(int argc, char** argv) {
             else
 #endif
             if (format == "dts-uhd-objects")
-                inspect_uhd_objects(input, source_index.value_or(DtsUhdIndexWidth::automatic), presentation);
+                inspect_uhd_objects(input, source_index.value_or(DtsUhdIndexWidth::automatic), presentation,
+                                    new_points.value_or(DtsUhdNewPoints::strict));
             else inspect(input, format);
         } else {
             Input input(argv[3], decoding && !ace ? "dts" : format, stream);

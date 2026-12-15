@@ -415,6 +415,45 @@ class StreamFiles(unittest.TestCase):
             self.invoke(codec, raw, options=opts, reject=True)
         self.invoke('dts-uhd', raw, options=(opt, '1'), reject=True)
 
+    def test_uhd_reference_studio(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        raw = (self.src.parent / 'late.dtsuhd').read_bytes()
+        codec = 'dts-uhd-objects'
+        frames = self.invoke(codec, raw, options=('--dts-uhd-presentation', '2'))
+        self.assertEqual(len(frames), 6)
+        for row in frames:
+            self.assertEqual(row['uhd_studios'], [dict(presentation_index=2, radius_m=8,
+                                                        horizontal_angle_deg=50, aspect_ratio=1)])
+            self.assertEqual([obj['object_id'] for obj in row['objects']], [9])
+        for row in self.invoke(codec, raw):
+            self.assertNotIn('uhd_studios', row)
+
+    def test_uhd_new_point_positions(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        codec, flag = 'dts-uhd-objects', '--dts-new-points'
+        for suffix, rule in (('defaults', 'object-defaults'), ('start', 'point-start')):
+            data = (self.src.parent / f'new-points-{suffix}.dtsuhd').read_bytes()
+            for opts in ((), (flag, 'strict'), (flag, 'guess'), (flag, rule, flag, rule)):
+                self.invoke(codec, data, options=opts, reject=True)
+            self.invoke('dts-uhd', data, options=(flag, rule), reject=True)
+            frames = self.invoke(codec, data, options=(flag, rule, '--dts-uhd-presentation', '0'))
+            self.assertEqual([row['dts_new_points'] for row in frames], [rule] * 4)
+            self.assertEqual([len(row['objects']) for row in frames], [5, 7, 7, 7])
+            resets = [sorted(o['source_index'] for o in row['objects'] if o.get('reset_gain_history'))
+                      for row in frames]
+            self.assertEqual(resets, [[3, 4], [5, 6], [], []])
+            angle = math.radians(-110 if suffix == 'start' else 0)
+            for au, index in ((0, 3), (1, 5)):
+                item = next(o for o in frames[au]['objects'] if o['source_index'] == index)
+                self.assertEqual((item['element_id'], item['signal_id']), (1793 + index, 770))
+                before, first = item['points']
+                self.assertEqual((before['sample'], before['active'], before['gain']), (au * 1024, False, 0))
+                self.assertEqual((first['sample'], first['active'], first['gain']),
+                                 (au * 1024 + 512, True, 23170 / 32768))
+                self.assertEqual(before['xyz'], first['xyz'])
+            slot = next(o for o in frames[0]['objects'] if o['source_index'] == 3)
+            self.assertAlmostEqual(slot['points'][1]['xyz'][0], math.sin(angle))
+
     def test_uhd_index_conventions(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)
         raw = (self.src.parent / 'index-ambiguous.dtsuhd').read_bytes()

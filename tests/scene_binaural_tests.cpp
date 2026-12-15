@@ -1025,6 +1025,35 @@ void turning_is_smooth() {
     CHECK(worst[still] < -100 && worst[turning] < -55 && worst[late] < -45);
 }
 
+// A new lifetime for the same ID must sound like a distinct object,
+// including the old HRTF tail and the codec-valid input window.
+void reused_element_id() {
+    const auto signal = noise(1024, 12);
+    const auto listen = [&](ElementId second, bool reset) {
+        auto renderer = binaural();
+        Ears ears;
+        for (int start : {0, 512}) {
+            const auto id = start == 0 ? singer : second;
+            const ObjectState position{*to_cartesian({start == 0 ? 30.0 : -30.0, 0, 1}), 1};
+            const PhysicalRamp step{start, start, position, position};
+            auto data = scene(signal, start, 512, {id, MonoObject{voice, step, {}, {}}});
+            GainHistoryResets resets;
+            if (start) {
+                data.info.codec_valid = {17, 490};
+                if (reset) resets.insert(id);
+            }
+            const auto input = SceneFrame::create(data, {{id, .9978}}, {}, resets);
+            CHECK(input);
+            append(ears, renderer->process(*input.frame));
+        }
+        append(ears, renderer->flush());
+        return ears;
+    };
+    const auto fresh = listen(ElementId{20}, false);
+    CHECK(listen(singer, true) == fresh);
+    CHECK(listen(singer, false) != fresh);
+}
+
 // Codec-invalid samples are silent before the filters spread them.
 void codec_trim() {
     const auto signal = noise(1024, 9);
@@ -1088,6 +1117,7 @@ int main() {
         moving_head();
         turning_is_smooth();
         codec_trim();
+        reused_element_id();
         other_elements();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

@@ -5,6 +5,7 @@
 #endif
 
 #include "fixtures/dts_uhd_point_activity.hpp"
+#include "fixtures/dts_uhd_new_points.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -24,6 +25,7 @@ constexpr double reduced_gain = 16423.0 / 32768;
 
 void check_points(const DtsUhdObjectFrame& md, const SceneFrame& scene, unsigned au, unsigned last = 0b11111) {
     CHECK(md.sources.size() == 6 && scene.data().elements.size() == 6);
+    CHECK(scene.gain_history_resets().empty());
     CHECK(scene.data().planes.size() == 2 && scene.data().info.sample_count == 2048);
     for (unsigned channel = 0; channel < 2; ++channel) {
         const auto* plane = scene.plane(SignalId{769 + channel});
@@ -116,6 +118,46 @@ void other_predictions(const DtsUhdObjects& prior) {
 }
 
 #ifdef OOA_TEST_EAR_RENDERER
+// Repeat the sync AU. Indices 0..2 remain continuous. The other two
+// indices reuse their IDs but first appear halfway through each AU.
+void repeated_sync() {
+    using dts_uhd_fixture::NewPoint;
+    using enum SpeakerRole;
+    for (auto policy : {NewPoint::defaults, NewPoint::start}) {
+        const bool positioned = policy == NewPoint::start;
+        const auto bytes = dts_uhd_fixture::new_points(policy);
+        DtsUhdDirectoryProbe probe;
+        const auto result = probe.probe_frame(bytes, true);
+        CHECK(result.status == DtsProbeStatus::frame_ready && result.frame.sync_frame);
+        DtsUhdSceneDecoder decoder({}, DtsUhdIndexWidth::automatic, DtsUhdScale::strict, std::nullopt,
+                                   positioned ? DtsUhdNewPoints::point_start : DtsUhdNewPoints::object_defaults);
+        auto renderer = EarRenderer::create(make_layout(LayoutPreset::surround_5_1), 48000, 1).renderer;
+        CHECK(renderer);
+        const GainHistoryResets restarts{ElementId{1796}, ElementId{1797}};
+        for (unsigned au = 0; au < 2; ++au) {
+            const auto scene = decoder.decode(result.frame, 1, au * 1024);
+            CHECK(scene && scene.frame->gain_history_resets() == restarts);
+            const auto rendered = renderer->process(*scene.frame);
+            CHECK(rendered.audio && rendered.audio->planes.size() == 6);
+            const auto& audio = *rendered.audio;
+            for (unsigned c = 0; c < 6; ++c) {
+                const auto role = audio.layout[c].role;
+                CHECK(audio.planes[c].size() == 1024);
+                for (unsigned i = 0; i < 1024; ++i) {
+                    const auto front = 1 - std::pow(lambda, au * 1024 + i + 1);
+                    const auto added = i < 512 ? 0.0 : 1 - std::pow(lambda, i - 512 + 1);
+                    double gain = 0;
+                    if (role == front_left || role == front_right || role == centre) gain = front;
+                    if (positioned && (role == surround_left || role == surround_right)) gain = added;
+                    if (!positioned && role == centre) gain += 2 * added;
+                    const auto expected = gain * initial_gain * dts_uhd_fixture::sample(1, i) / 32768;
+                    CHECK(std::abs(audio.planes[c][i] - expected) < 1e-6);
+                }
+            }
+        }
+    }
+}
+
 // TS 103 584 §§5.2.4–5, 6.5.1. Compute the response of one smoother
 // per speaker for the shared waveform, from the authored 5.1 positions.
 // Each step has a closed form, independent of decoder or element state.
@@ -238,6 +280,9 @@ void activity() {
 
 int main() try {
     activity();
+#ifdef OOA_TEST_EAR_RENDERER
+    repeated_sync();
+#endif
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

@@ -504,6 +504,60 @@ void metadata_partitions() {
     CHECK(changed.metadata.sources[2].smoothing_code == 12 && changed.metadata.sources[2].points[0].active);
 }
 
+void reference_studios() {
+    using namespace dts_uhd_fixture::group_data;
+    // The selected AP and its nonselectable dependency can describe
+    // different physical rooms. Both objects remain on the unit sphere.
+    const auto part = [](unsigned ap, unsigned wave, unsigned radius, unsigned angle, unsigned ratio) {
+        Bits b;
+        b.put(8, 1);
+        uhd_fixture::variable(b, ap, {0, 2, 4, 4});
+        b.put(4, 0);
+        id(b, wave ? 11 : 7);
+        if (ap) b.put(5, 0); // Scale and distributed flags only in the selectable AP.
+        b.put(1, radius != 0);
+        if (radius) {
+            b.put(4, radius - 3);
+            b.put(4, (angle - 30) / 10);
+            b.put(3, ratio);
+        }
+        source(b, wave, {wave ? 140u : 100u});
+        return b.data;
+    };
+    std::vector<uhd_fixture::Presentation> aps(2);
+    aps[0].selectable = false;
+    aps[1].dependencies = 1;
+    const auto packet = [&](bool sync, std::vector<Bytes> md) {
+        auto [common, set] = dts_uhd_fixture::xll();
+        return uhd_fixture::frame(sync, std::move(md),
+            {{2, 0x40, std::move(common), sync}, {3, 0x41, std::move(set), sync}}, true, 512, 2, 0, aps, true);
+    };
+    Stream stream;
+    const auto main = part(1, 1, 3, 30, 0);
+    const auto base = part(0, 0, 18, 180, 3);
+    const auto initial = stream.decode(packet(true, {main, base}), 0);
+    const std::vector<DtsUhdStudio> rooms{{0, 18, 180, 3}, {1, 3, 30, 0}};
+    CHECK(initial && initial.metadata.studios == rooms);
+    CHECK(initial.metadata.sources[0].points[0].radius == 1.0);
+    CHECK(initial.metadata.sources[1].points[0].radius == 1.0);
+    const auto held = stream.decode(packet(false, {}), 512);
+    CHECK(held && held.metadata.studios == rooms);
+    const auto implicit = stream.decode(packet(true, {part(0, 0, 0, 0, 0), part(1, 1, 0, 0, 0)}), 1024);
+    CHECK(implicit && implicit.metadata.studios.empty());
+    CHECK(held.metadata.studios == rooms);
+    for (unsigned ratio = 4; ratio <= 7; ++ratio)
+        CHECK(stream.decode(packet(true, {main, part(0, 0, 8, 50, ratio)}), 0).error ==
+              "unsupported_dts_uhd_studio_aspect_ratio");
+
+    aps.resize(1);
+    const auto omitted = part(0, 1, 0, 0, 0);
+    const auto same = stream.decode(packet(true, {omitted, part(0, 0, 8, 50, 1)}), 0);
+    CHECK(same && same.metadata.studios.size() == 1 && same.metadata.studios[0] == DtsUhdStudio{});
+    CHECK(stream.decode(packet(true, {base, omitted}), 0).error == "unsupported_dts_uhd_conflicting_studios");
+    CHECK(stream.decode(packet(true, {part(0, 1, 18, 180, 2), base}), 0).error ==
+          "unsupported_dts_uhd_conflicting_studios");
+}
+
 void rejected_bindings() {
     Stream stream;
     CHECK(stream.feed(true, {pair_metadata(16)}).error == "unsupported_dts_uhd_object_radius");
@@ -534,6 +588,7 @@ int main() try {
     shared_waveform();
     presentation_dependencies();
     metadata_partitions();
+    reference_studios();
     rejected_bindings();
     return 0;
 } catch (const std::exception& error) {

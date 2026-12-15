@@ -91,6 +91,10 @@ void usage() {
                  "count only selectable entries. Use either this option or --dts-object.\n"
                  "--dts-source-index auto|last-index|count implies --dts-uhd. For N sources in type 7 metadata,\n"
                  "last-index uses bit_width(N-1) and count uses bit_width(N). The default is auto.\n"
+                 "--dts-new-points strict|object-defaults|point-start implies --dts-uhd. The default, strict,\n"
+                 "requires all type 7 indices at object start. For known encoder conventions, object-defaults\n"
+                 "starts new indices at unit radius and zero angles without position fields. point-start reads\n"
+                 "initial position fields for each new index. Returning indices retain their own state.\n"
                  "--dts-scale strict|table-25|text-19 implies --dts-uhd. The default, strict, rejects explicit\n"
                  "presentation scale tables. Choose table-25 for (code - 25) dB or text-19 for (code - 19) dB.\n"
                  "DTS scene render: --ranges FILE [--interval FRAMES] [--max-checkpoints N] exports ordered slices.\n"
@@ -143,6 +147,7 @@ Options parse(int argc, char **argv) {
             "dts-uhd", "read DTS-UHD XLL point objects")(
             "dts-uhd-presentation", po::value<int>(), "zero-based ordinal among selectable DTS-UHD presentations")(
             "dts-source-index", po::value<std::string>(), "DTS-UHD type 7 source index width")(
+            "dts-new-points", po::value<std::string>(), "DTS-UHD type 7 late point registration convention")(
             "dts-scale", po::value<std::string>(), "DTS-UHD presentation scale mapping")(
             "dts-object", po::value<std::vector<std::string>>()->composing(), "select a DTS-UHD object or group");
         for (const auto &profile : dts_hd_profiles) flags.add_options()(profile.option, profile.name);
@@ -180,7 +185,7 @@ Options parse(int argc, char **argv) {
               vars);
     po::notify(vars);
     o.dts_scene = vars.count("dts-uhd") || vars.count("dts-object") || vars.count("dts-uhd-presentation") ||
-                  vars.count("dts-source-index") || vars.count("dts-scale");
+                  vars.count("dts-source-index") || vars.count("dts-new-points") || vars.count("dts-scale");
     for (const auto &profile : dts_hd_profiles) {
         if (!vars.count(profile.option)) continue;
         if (o.dts.hd) throw po::error("select one DTS-HD presentation");
@@ -202,6 +207,12 @@ Options parse(int argc, char **argv) {
         if (mode == "last-index") o.dts.source_index = OOA_DTS_UHD_INDEX_LAST;
         else if (mode == "count") o.dts.source_index = OOA_DTS_UHD_INDEX_COUNT;
         else if (mode != "auto") throw po::error("--dts-source-index expects auto, last-index or count");
+    }
+    if (vars.count("dts-new-points")) {
+        const auto &mode = vars["dts-new-points"].as<std::string>();
+        if (mode == "object-defaults") o.dts.new_points = OOA_DTS_UHD_NEW_POINT_DEFAULTS;
+        else if (mode == "point-start") o.dts.new_points = OOA_DTS_UHD_NEW_POINT_START;
+        else if (mode != "strict") throw po::error("--dts-new-points expects strict, object-defaults or point-start");
     }
     if (vars.count("dts-scale")) {
         const auto &mode = vars["dts-scale"].as<std::string>();
@@ -555,6 +566,9 @@ bool dts_uhd_presentation_supported(const ooa_api_v1 &api) {
 bool dts_source_index_supported(const ooa_api_v1 &api, uint32_t mode) {
     return api.abi_minor >= 26 && supports(api, OOA_CAP_DTS_UHD_OBJECTS, mode);
 }
+bool dts_new_points_supported(const ooa_api_v1 &api, uint32_t mode) {
+    return api.abi_minor >= 29 && supports(api, OOA_CAP_DTS_UHD_OBJECTS, mode);
+}
 bool dts_scale_supported(const ooa_api_v1 &api, uint32_t mode) {
     return api.abi_minor >= 27 && supports(api, OOA_CAP_DTS_UHD_OBJECTS, mode);
 }
@@ -626,6 +640,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_uhd_presentation_selection", dts_uhd_presentation_supported(api)},
                      {"dts_uhd_source_index", dts_source_index_supported(api, OOA_DTS_UHD_INDEX_LAST) &&
                                               dts_source_index_supported(api, OOA_DTS_UHD_INDEX_COUNT)},
+                     {"dts_uhd_new_points", dts_new_points_supported(api, OOA_DTS_UHD_NEW_POINT_DEFAULTS) &&
+                                            dts_new_points_supported(api, OOA_DTS_UHD_NEW_POINT_START)},
                      {"dts_uhd_presentation_scale", dts_scale_supported(api, OOA_DTS_UHD_SCALE_TABLE_25) &&
                                                    dts_scale_supported(api, OOA_DTS_UHD_SCALE_TEXT_19)},
                      {"dts_native_core", dts_hd_supported(api, native_objects)},
@@ -1204,6 +1220,8 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
             throw std::runtime_error("--dts-uhd-presentation requires libooa ABI 1.28 with DTS-UHD presentation selection");
         if (options.dts.source_index && !dts_source_index_supported(api, options.dts.source_index))
             throw std::runtime_error("manual --dts-source-index requires libooa ABI 1.26 with DTS-UHD source indexing");
+        if (options.dts.new_points && !dts_new_points_supported(api, options.dts.new_points))
+            throw std::runtime_error("explicit --dts-new-points requires libooa ABI 1.29 with DTS-UHD point registration");
         if (options.dts.scale && !dts_scale_supported(api, options.dts.scale))
             throw std::runtime_error("explicit --dts-scale mapping requires libooa ABI 1.27 with DTS-UHD presentation scales");
     }

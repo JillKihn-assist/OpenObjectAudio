@@ -72,6 +72,18 @@ void describe_uhd_presentations(json::object &row, const ooa_dts_info &dts,
     row["uhd_presentation_index"] = dts.uhd_presentation_index == UINT32_MAX
                                          ? json::value(nullptr) : json::value(dts.uhd_presentation_index);
     if (catalogue) describe_uhd_choices(row, *catalogue, dts.uhd_selectable_mask);
+    if (dts.written_size >= offsetof(ooa_dts_info, uhd_studios) + sizeof(dts.uhd_studios)) {
+        json::array studios;
+        for (uint32_t i = 0; i < dts.uhd_presentation_count; ++i) {
+            const auto &studio = dts.uhd_studios[i];
+            if (!studio.radius_m) continue;
+            studios.emplace_back(json::object{{"presentation_index", i},
+                                              {"radius_m", studio.radius_m},
+                                              {"horizontal_angle_deg", studio.horizontal_angle_deg},
+                                              {"aspect_ratio", studio.aspect_ratio}});
+        }
+        if (!studios.empty()) row["uhd_studios"] = std::move(studios);
+    }
 }
 
 #ifdef OOA_CLI_DTS
@@ -232,6 +244,8 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
     if (!options.object_ids.empty()) row["dts_object_ids"] = json::value_from(options.object_ids);
     if (options.source_index)
         row["dts_source_index"] = options.source_index == OOA_DTS_UHD_INDEX_LAST ? "last-index" : "count";
+    if (options.new_points)
+        row["dts_new_points"] = options.new_points == OOA_DTS_UHD_NEW_POINT_DEFAULTS ? "object-defaults" : "point-start";
     if (options.scale) row["dts_scale"] = scale_name(options.scale);
     if (track) {
         row["format"] = "dts-uhd-mp4";
@@ -280,7 +294,8 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
             element["speakers"] = std::move(e.at("speakers"));
             element["surround_side_pair"] = e.at("surround_side_pair");
         }
-        if (const auto *lambda = e.if_contains("gain_smoothing")) element["gain_smoothing"] = *lambda;
+        for (const auto *key : {"gain_smoothing", "reset_gain_history"})
+            if (const auto *field = e.if_contains(key)) element[key] = *field;
         elements.push_back(std::move(element));
     }
     json::object row{{"type", "frame"},
@@ -373,7 +388,8 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
             config.express_presentation = *options.express_presentation;
         }
     } else {
-        config = ooa::dts_uhd_config(options.object_ids, options.source_index, options.scale, options.uhd_presentation);
+        config = ooa::dts_uhd_config(options.object_ids, options.source_index, options.scale,
+                                     options.uhd_presentation, options.new_points);
     }
     return config;
 }

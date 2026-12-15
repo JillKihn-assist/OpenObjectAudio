@@ -23,12 +23,13 @@ namespace ooa {
 // An older library rejects the selection flag instead of playing defaults.
 inline ooa_dts_config dts_uhd_config(std::span<const std::uint8_t> object_ids = {},
                                      std::uint32_t source_index = 0, std::uint32_t scale = 0,
-                                     std::optional<std::uint32_t> presentation = std::nullopt) {
+                                     std::optional<std::uint32_t> presentation = std::nullopt,
+                                     std::uint32_t new_points = 0) {
     ooa_dts_config input{};
     input.struct_size = sizeof(input);
     input.presentation = OOA_DTS_UHD_OBJECTS;
     input.input_mode = OOA_ACCESS_UNIT;
-    input.required_flags = source_index | scale;
+    input.required_flags = source_index | scale | new_points;
     if (presentation) {
         input.required_flags |= OOA_DTS_SELECT_UHD_PRESENTATION;
         input.uhd_presentation = *presentation;
@@ -116,7 +117,8 @@ protected:
             throw std::invalid_argument("expected a scene target and positive checkpoint settings");
         unsigned minor = 10;
         if constexpr (!Hd) {
-            if (input.required_flags & OOA_DTS_SELECT_UHD_PRESENTATION) minor = 28;
+            if (input.required_flags & (OOA_DTS_UHD_NEW_POINT_DEFAULTS | OOA_DTS_UHD_NEW_POINT_START)) minor = 29;
+            else if (input.required_flags & OOA_DTS_SELECT_UHD_PRESENTATION) minor = 28;
             else if (input.required_flags & (OOA_DTS_UHD_SCALE_TABLE_25 | OOA_DTS_UHD_SCALE_TEXT_19)) minor = 27;
             else if (input.required_flags & (OOA_DTS_UHD_INDEX_LAST | OOA_DTS_UHD_INDEX_COUNT)) minor = 26;
             else if (input.required_flags & OOA_DTS_SELECT_OBJECTS) minor = 11;
@@ -448,8 +450,9 @@ public:
     explicit DtsUhdSeekIndex(ooa_render_config config, std::uint64_t interval = 24000,
                              std::size_t max_checkpoints = 128, std::span<const std::uint8_t> object_ids = {},
                              std::uint32_t source_index = 0, std::uint32_t scale = 0,
-                             std::optional<std::uint32_t> presentation = std::nullopt)
-        : DtsSeekIndex(config, dts_uhd_config(object_ids, source_index, scale, presentation), interval, max_checkpoints) {}
+                             std::optional<std::uint32_t> presentation = std::nullopt, std::uint32_t new_points = 0)
+        : DtsSeekIndex(config, dts_uhd_config(object_ids, source_index, scale, presentation, new_points),
+                       interval, max_checkpoints) {}
 };
 
 // ABI 1.16. The renderer sets the epoch. The HD reader supplies the

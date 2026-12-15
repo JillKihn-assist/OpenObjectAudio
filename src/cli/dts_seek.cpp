@@ -50,7 +50,7 @@ ooa::DtsUhdSeekIndex build_uhd(std::ifstream &file, const DtsTrack *track, const
     const auto create = [&](uint32_t rate) {
         config.sample_rate = rate;
         index.emplace(config, options.interval, options.max_checkpoints, options.object_ids,
-                      options.source_index, options.scale, options.uhd_presentation);
+                      options.source_index, options.scale, options.uhd_presentation, options.new_points);
     };
     if (track) {
         const auto &entry = track->entries.front();

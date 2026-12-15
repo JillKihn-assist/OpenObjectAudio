@@ -50,7 +50,9 @@ def preload_sanitizer(library):
         resource = subprocess.check_output(["clang", "-print-resource-dir"], text=True).strip()
         env = dict(os.environ, OOA_PY_ASAN_LOADED="1")
         env["DYLD_INSERT_LIBRARIES"] = str(Path(resource, "lib", "darwin", names[0]))
-        env["ASAN_OPTIONS"] = env.get("ASAN_OPTIONS", "") + ":detect_leaks=0"
+        # The example and the second-library test spawn Python processes
+        # that also load the instrumented library through ctypes.
+        env["ASAN_OPTIONS"] = env.get("ASAN_OPTIONS", "") + ":detect_leaks=0:strip_env=0"
         os.execve(sys.executable, [sys.executable, *sys.argv], env)
     if platform.system() != "Linux":
         return
@@ -452,6 +454,28 @@ class WrapperTests(unittest.TestCase):
             with self.assertRaises(ooa.CapabilityError) as old:
                 self.library.dts_reader(presentation="uhd_objects", uhd_source_index="last_index")
             self.assertEqual(old.exception.feature, "dts_uhd_source_index")
+
+    def test_uhd_new_point_options(self):
+        if self.library.abi < (1, 29) and not hasattr(self.library, "can_select_dts_uhd_new_points"):
+            self.skipTest("installed Python package predates UHD point initialization")
+        report = self.library.capability_report()
+        available = report["features"]["dts_uhd_objects"]
+        supported = available and self.library.abi >= (1, 29)
+        self.assertEqual(report["dts_uhd_new_points"], supported)
+        self.assertEqual(self.library.can_select_dts_uhd_new_points(), supported)
+        with self.assertRaises(ValueError):
+            self.library.dts_reader(presentation="uhd_objects", uhd_new_points="auto")
+        with self.assertRaises(ValueError):
+            self.library.can_select_dts_uhd_new_points("auto")
+        for mode in ("object_defaults", "point_start"):
+            self.assertEqual(self.library.can_select_dts_uhd_new_points(mode), supported)
+            with self.assertRaises(ValueError):
+                self.library.dts_reader(presentation="native_ace_v1", uhd_new_points=mode)
+            with patch.object(self.library, "abi", (1, 28)):
+                self.assertFalse(self.library.can_select_dts_uhd_new_points(mode))
+                with self.assertRaises(ooa.CapabilityError) as old:
+                    self.library.dts_reader(presentation="uhd_objects", uhd_new_points=mode)
+                self.assertEqual(old.exception.feature, "dts_uhd_new_points" if available else "dts_uhd_objects")
 
     def test_uhd_scale_options_and_output_gain_capabilities(self):
         if self.library.abi < (1, 27) and not hasattr(self.library, "can_select_dts_uhd_presentation_scale"):
@@ -923,6 +947,9 @@ class DtsReaderTests(unittest.TestCase):
                     cls.presentations = (Path(directory) / "presentations.dtsuhd").read_bytes()
                     cls.presentation_scales = (Path(directory) / "presentation-scales.dtsuhd").read_bytes()
                     cls.late = (Path(directory) / "late.dtsuhd").read_bytes()
+                if cls.library.abi >= (1, 29):
+                    cls.new_points = {name: (Path(directory) / f"new-points-{name}.dtsuhd").read_bytes()
+                                      for name in ("defaults", "start")}
 
     def require(self, feature, *, minor=8):
         if not self.features[feature] or self.library.abi[1] < minor:
@@ -1829,8 +1856,7 @@ class DtsReaderTests(unittest.TestCase):
             with reader.clone(0) as branch:
                 reader.close()
                 self.assertEqual(self.collect_dts(branch.decode([self.late[offset + 13:]])), records[2:])
-        # AP2 has studio metadata. Neither its syntax nor AP1's scale
-        # affects a strict reader until a matching AP is selected.
+        # AP1's scale applies only while a requested ID is present.
         with self.library.dts_reader(presentation="uhd_objects", object_ids=[7]) as reader:
             self.assertEqual([meta.active_ids for _, meta, _ in self.collect_dts(reader.decode([self.late]))],
                              [(7,)] * 6)
@@ -1839,6 +1865,34 @@ class DtsReaderTests(unittest.TestCase):
                 self.collect_dts(reader.decode([self.late]))
             self.assertEqual((strict.exception.status_name, strict.exception.diagnostic["access_unit"]),
                              ("unsupported", 2))
+
+    def test_uhd_reference_studio_follows_participating_presentations(self):
+        self.require("dts_uhd_objects", minor=29)
+        # Only AP2 transmits its studio, once at sync. The environment
+        # remains associated with its wire index under object selection.
+        for options, indices in (({"uhd_presentation": 0}, (0,)), ({"uhd_presentation": 2}, (2,)),
+                                 ({"object_ids": [7]}, (0,)), ({"object_ids": [7, 9]}, (0, 2))):
+            with self.subTest(options=options), self.library.dts_reader(
+                    presentation="uhd_objects", **options) as reader:
+                records = self.collect_dts(reader.decode([self.late]))
+                self.assertEqual(len(records), 6)
+                expected = (ooa.dts.DtsUhdStudio(2, 8, 50, 1),) if 2 in indices else ()
+                for _, meta, _ in records:
+                    self.assertEqual((meta.uhd_presentation_indices, meta.uhd_studios), (indices, expected))
+
+        with self.library.dts_reader(presentation="uhd_objects", object_ids=[9]) as reader:
+            frames = reader.decode([self.late])
+            with next(frames) as first, reader.clone(1) as branch:
+                reader.reset()
+                with next(reader.decode([self.presentations])) as other:
+                    self.assertEqual(other.dts_info().uhd_studios, ())
+                studio = first.dts_info().uhd_studios
+                self.assertEqual(studio, (ooa.dts.DtsUhdStudio(2, 8, 50, 1),))
+                tail = self.collect_dts(branch.decode([]))
+                self.assertEqual(len(tail), 5)
+                for _, meta, scene in tail:
+                    self.assertEqual((meta.active_ids, meta.uhd_studios), ((9,), studio))
+                    self.assertEqual(scene.elements[0].signal_ids, (770,))
 
     def test_uhd_scale_follows_presentation_and_object_selection(self):
         self.require("dts_uhd_objects", minor=28)
@@ -1903,6 +1957,54 @@ class DtsReaderTests(unittest.TestCase):
                 with reader.clone(0) as copy:
                     reader.close()
                     self.assertEqual(self.collect_dts(copy.decode([self.ambiguous[7:]])), frames)
+
+    def test_uhd_new_points_across_ticks_and_cloned_frames(self):
+        self.require("dts_uhd_objects", minor=29)
+        # Two 512-sample ticks per AU. Points 3/4 and 5/6 first appear
+        # halfway through AUs 0 and 1. AU 3 reactivates and mirrors them.
+        masks = (7, 31, 31, 127, 13, 13, 127, 127)
+        for mode, raw, angles, selection in (
+                ("object_defaults", self.new_points["defaults"], (-30, 0, 30, 0, 0, 0, 0),
+                 {"object_ids": [7], "uhd_source_index": "count"}),
+                ("point_start", self.new_points["start"], (-30, 0, 30, -110, 110, -30, 30),
+                 {"uhd_presentation": 0, "uhd_source_index": "last_index"})):
+            with self.library.dts_reader(presentation="uhd_objects") as strict:
+                with self.assertRaises(ooa.Error) as rejected:
+                    next(strict.decode([raw]))
+                self.assertEqual(rejected.exception.status_name, "unsupported")
+            with self.subTest(mode=mode), self.library.dts_reader(
+                    presentation="uhd_objects", uhd_new_points=mode, uhd_scale="table_25", **selection) as reader:
+                frames = self.collect_dts(reader.decode([raw]))
+                self.assertEqual(len(frames), 4)
+                for au, (_, meta, scene) in enumerate(frames):
+                    count = 5 if au == 0 else 7
+                    self.assertEqual((meta.available_ids, meta.active_ids), ((7, 11), (7,)))
+                    self.assertEqual({e.id: (e.signal_ids, e.gain_smoothing) for e in scene.elements},
+                                     {1793 + i: ((770,), 0.9978) for i in range(count)})
+                    self.assertEqual({e.id - 1793 for e in scene.elements if e.reset_gain_history},
+                                     ({3, 4}, {5, 6}, set(), set())[au])
+                    states = {(u.begin_sample, u.element_id): u.first for u in scene.updates}
+                    self.assertEqual(len(states), 2 * count)
+                    for tick in (2 * au, 2 * au + 1):
+                        for i in range(count):
+                            point = states[tick * 512, 1793 + i]
+                            angle = math.radians(-angles[i] if tick >= 6 else angles[i])
+                            self.assertLess(math.dist(point.position, (math.sin(angle), math.cos(angle), 0)), 1e-6)
+                            self.assertEqual(point.gain, 23170 / 32768 if masks[tick] & (1 << i) else 0)
+                    with ooa.render.create_native(self.library, scene) as rebuilt:
+                        self.assertEqual(rebuilt.copy(), scene)
+                # The branch must inherit point definitions and the rule
+                # used for the next registration, partway through AU 1.
+                reader.reset(epoch=8)
+                cut = frames[1][0]
+                used, first = reader.push(raw[:cut])
+                with first:
+                    self.assertEqual(used, cut)
+                    self.assertEqual(first.copy(), replace(frames[0][2], epoch=8))
+                self.assertEqual(reader.push(raw[cut:cut + 13]), (13, None))
+                with reader.clone(0) as branch:
+                    reader.close()
+                    self.assertEqual(self.collect_dts(branch.decode([raw[cut + 13:]])), frames[1:])
 
     def test_uhd_scale_presence_inheritance_and_scene_copy(self):
         self.require("dts_uhd_objects", minor=27)
@@ -2563,6 +2665,42 @@ class SceneTests(unittest.TestCase):
             reference = source.process(replace(frame, start_sample=3))
         with branch:
             self.assertEqual(branch.process(replace(frame, epoch=9, start_sample=3)), reference)
+
+    def test_reset_gain_history_only_restarts_the_marked_object(self):
+        scene = ooa.scene
+        if self.library.abi < (1, 29) and not hasattr(scene.Element, "reset_gain_history"):
+            self.skipTest("installed Python package predates per-element gain reset")
+
+        def frame(start, restart=False):
+            elements = tuple(scene.Element(i, "object", (3,), (), gain_smoothing=0.5,
+                                           reset_gain_history=restart and i == 1) for i in (1, 2))
+            updates = []
+            for element, x in zip(elements, (-0.5, 0.5)):
+                gain = 0.0 if element.reset_gain_history else 1.0
+                point = scene.Endpoint((x, 0.75 ** 0.5, 0), gain)
+                updates.append(scene.Update(element.id, "physical_linear", "initial", start, start, point, point))
+            return scene.SceneFrame(0, 48000, start, 1, (0, 1), (3,), (array.array("f", [1]),),
+                                    elements, tuple(updates))
+
+        marked = frame(1, restart=True)
+        if self.library.abi < (1, 29):
+            with ooa.render.create_native(self.library, frame(0)) as old:
+                self.assertEqual(old.copy().elements, frame(0).elements)
+            with self.assertRaises(ooa.Error) as rejected:
+                ooa.render.create_native(self.library, marked)
+            self.assertEqual(rejected.exception.status_name, "unsupported")
+            return
+        with ooa.render.create_native(self.library, marked) as native:
+            restored = native.copy()
+        self.assertEqual(restored.elements, marked.elements)
+        if self.library.capabilities()["scene_render"]:
+            # A reused ID on the left starts silent. The right continues
+            # its step response from the previous frame on the same PCM.
+            with self.library.renderer("5.1", sample_rate=48000) as renderer:
+                for f, left, right in ((frame(0), 0.5, 0.5), (restored, 0, 0.75), (frame(2), 0.5, 0.875)):
+                    block = renderer.process(f)
+                    self.assertAlmostEqual(block.planes[0][0], left)
+                    self.assertAlmostEqual(block.planes[1][0], right)
 
     def test_scene_clone_continues_gain_and_sample_clock(self):
         self.require("scene_render")

@@ -423,6 +423,10 @@ static void selection(const char* dir, uint8_t* data) {
         const size_t codes = offsetof(ooa_dts_info, uhd_scale_codes);
         if (room > codes && room < codes + sizeof(view.uhd_scale_codes)) room = codes;
 #endif
+#if OOA_ABI_MINOR >= 29
+        const size_t studios = offsetof(ooa_dts_info, uhd_studios);
+        if (room > studios && room < studios + sizeof(view.uhd_studios)) room = studios;
+#endif
         CHECK(view.written_size == (n < active ? old : n < ids_end ? active : room - room % sizeof(uint32_t)));
         CHECK(view.required_size == info.required_size);
         CHECK(view.profile == OOA_DTS_UHD_XLL && view.access_unit_bytes > 0);
@@ -480,6 +484,40 @@ static void indexed_frame(const ooa_frame* frame, unsigned au, uint64_t stream_e
     CHECK(seen == (1u << count) - 1);
 }
 
+static void indexed_stream(const uint8_t* data, uint32_t size, uint32_t flags, unsigned units,
+                           void (*inspect)(const ooa_frame*, unsigned, uint64_t, uint32_t)) {
+    const ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_DTS_UHD_OBJECTS,
+        .required_flags = flags | OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE};
+    ooa_capability_info cap = {.struct_size = sizeof(cap)};
+    const ooa_dts_config cfg = {.struct_size = sizeof(cfg), .input_mode = OOA_BYTE_STREAM, .epoch = epoch,
+        .presentation = OOA_DTS_UHD_OBJECTS, .required_flags = flags, .start_sample = start,
+        .source_byte_offset = origin, .object_count = (flags & OOA_DTS_SELECT_OBJECTS) != 0, .object_ids = {7}};
+    ooa_dts_reader* reader = NULL;
+    CHECK(api.query_capability(&query, &cap) == OOA_OK && cap.supported);
+    CHECK(api.dts_create(&cfg, &reader) == OOA_OK && reader);
+    uint32_t used, offset = 0;
+    ooa_frame* frame = NULL;
+    for (unsigned au = 0; au < units; ++au) {
+        CHECK(api.dts_push(reader, data + offset, size - offset, &used, &frame) == OOA_OK && frame);
+        CHECK(used && used <= size - offset);
+        offset += used;
+        inspect(frame, au, epoch + (au != 0), flags);
+        api.frame_release(frame);
+        if (!au) {
+            ooa_dts_reader* copy = NULL;
+            CHECK(api.dts_clone(reader, epoch + 1, &copy) == OOA_OK && copy);
+            api.dts_destroy(reader);
+            reader = copy;
+        }
+    }
+    CHECK(offset == size && api.dts_finish(reader, &frame) == OOA_END && !frame);
+    CHECK(api.dts_reset(reader, epoch + 2, start, origin) == OOA_OK);
+    CHECK(api.dts_push(reader, data, size, &used, &frame) == OOA_OK && frame);
+    inspect(frame, 0, epoch + 2, flags);
+    api.frame_release(frame);
+    api.dts_destroy(reader);
+}
+
 static void index_widths(const char* dir, uint8_t* data) {
     const uint32_t both = OOA_DTS_UHD_INDEX_LAST | OOA_DTS_UHD_INDEX_COUNT;
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_DTS_UHD_OBJECTS,
@@ -517,34 +555,183 @@ static void index_widths(const char* dir, uint8_t* data) {
     const uint32_t modes[] = {OOA_DTS_UHD_INDEX_LAST, OOA_DTS_UHD_INDEX_COUNT,
                               OOA_DTS_UHD_INDEX_LAST | OOA_DTS_SELECT_OBJECTS,
                               OOA_DTS_UHD_INDEX_COUNT | OOA_DTS_SELECT_OBJECTS};
-    query.feature = OOA_CAP_DTS_UHD_OBJECTS;
-    cfg.presentation = OOA_DTS_UHD_OBJECTS;
-    for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
-        cfg.required_flags = modes[i];
-        cfg.object_count = (modes[i] & OOA_DTS_SELECT_OBJECTS) != 0;
-        query.required_flags = modes[i] | OOA_FRAME_GAIN_SMOOTHING | OOA_SCENE_CLONEABLE;
-        CHECK(api.query_capability(&query, &cap) == OOA_OK && cap.supported);
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i)
+        indexed_stream(data, size, modes[i], 3, indexed_frame);
+}
+#endif
+
+#if OOA_ABI_MINOR >= 29
+static void studio_frame(const ooa_frame* frame, unsigned au, unsigned ap, int by_id) {
+    const unsigned id = ap == 2 ? 9 : 7;
+    const unsigned channel = ap == 2;
+    ooa_dts_info dts = {.struct_size = sizeof(dts)};
+    CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.written_size == sizeof(dts));
+    CHECK(dts.uhd_presentation_count == 3 && dts.uhd_selectable_mask == 7 && dts.uhd_waveform_count == 2);
+    CHECK(dts.uhd_presentation_index == (by_id ? UINT32_MAX : ap) && dts.uhd_presentation_mask == (1u << ap));
+    CHECK(dts.active_ids[0] == (1u << id) && !dts.uhd_scale_mask);
+    for (unsigned i = 0; i < 32; ++i) {
+        const ooa_dts_uhd_studio studio = dts.uhd_studios[i];
+        if (ap == 2 && i == ap)
+            CHECK(studio.radius_m == 8 && studio.horizontal_angle_deg == 50 && studio.aspect_ratio == 1);
+        else
+            CHECK(!studio.radius_m && !studio.horizontal_angle_deg && !studio.aspect_ratio);
+    }
+
+    ooa_frame_info f = {.struct_size = sizeof(f)};
+    CHECK(api.frame_info(frame, &f) == OOA_OK && f.access_unit == au && f.start_sample == start + au * tick);
+    CHECK(f.epoch == epoch + (au != 0) && f.scene_bound);
+    CHECK(f.sample_count == tick && f.element_count == 1 && f.update_count == 1 && !f.output_gains.count);
+    CHECK(f.signal_count == (by_id ? 2u : 1u));
+    if (by_id) waveforms(frame, au * tick, tick);
+    else CHECK(waveform_at(frame, 0, au * tick, tick) == channel);
+    ooa_element_view e = {.struct_size = sizeof(e)};
+    CHECK(api.frame_element(frame, 0, &e) == OOA_OK && e.element_id == 1 + 256 * id);
+    CHECK(e.signal_count == 1 && e.signal_ids && e.signal_ids[0] == first_signal + channel);
+    ooa_update_view u = {.struct_size = sizeof(u)};
+    CHECK(api.frame_update(frame, 0, &u) == OOA_OK && u.element_id == e.element_id);
+    CHECK(fabs(u.first.position.x - (channel ? -0.5 : 0.0)) < 1e-12);
+    CHECK(fabs(u.first.position.y - (channel ? 0.8660254037844386 : 1.0)) < 1e-12);
+    CHECK(u.first.position.z == 0 && u.first.gain == 1);
+}
+
+static void studios(const char* dir, uint8_t* data) {
+    _Static_assert(sizeof(ooa_dts_uhd_studio) == 3 && offsetof(ooa_dts_uhd_studio, radius_m) == 0 &&
+                   offsetof(ooa_dts_uhd_studio, horizontal_angle_deg) == 1 &&
+                   offsetof(ooa_dts_uhd_studio, aspect_ratio) == 2, "ABI 1.29 studio triplet");
+    const uint32_t size = load(dir, "late.dtsuhd", data);
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        const unsigned ap = mode % 2 ? 2 : 0;
+        const int by_id = mode >= 2;
+        const ooa_dts_config cfg = {.struct_size = sizeof(cfg), .presentation = OOA_DTS_UHD_OBJECTS,
+            .input_mode = OOA_BYTE_STREAM, .start_sample = start, .epoch = epoch,
+            .required_flags = by_id ? OOA_DTS_SELECT_OBJECTS : OOA_DTS_SELECT_UHD_PRESENTATION,
+            .uhd_presentation = ap, .object_count = by_id, .object_ids = {ap == 2 ? 9 : 7}};
+        ooa_dts_reader* reader = NULL;
         CHECK(api.dts_create(&cfg, &reader) == OOA_OK && reader);
         uint32_t offset = 0;
-        for (unsigned au = 0; au < 3; ++au) {
+        ooa_frame *frame = NULL, *sync = NULL;
+        for (unsigned au = 0; au < 6; ++au) {
+            uint32_t used;
             CHECK(api.dts_push(reader, data + offset, size - offset, &used, &frame) == OOA_OK && frame);
             CHECK(used && used <= size - offset);
             offset += used;
-            indexed_frame(frame, au, epoch + (au != 0), modes[i]);
-            api.frame_release(frame);
             if (!au) {
+                sync = frame;
                 ooa_dts_reader* copy = NULL;
                 CHECK(api.dts_clone(reader, epoch + 1, &copy) == OOA_OK && copy);
                 api.dts_destroy(reader);
                 reader = copy;
+            } else {
+                studio_frame(frame, au, ap, by_id);
+                api.frame_release(frame);
             }
         }
         CHECK(offset == size && api.dts_finish(reader, &frame) == OOA_END && !frame);
-        CHECK(api.dts_reset(reader, epoch + 2, start, origin) == OOA_OK);
-        CHECK(api.dts_push(reader, data, size, &used, &frame) == OOA_OK && frame);
-        indexed_frame(frame, 0, epoch + 2, modes[i]);
-        api.frame_release(frame);
         api.dts_destroy(reader);
+        studio_frame(sync, 0, ap, by_id);
+        if (ap == 2 && !by_id) {
+            /* The 1.28 prefix remains usable. Even space for 31 entries
+               leaves the caller's entire studio array untouched. */
+            const size_t prefix = offsetof(ooa_dts_info, uhd_studios);
+            for (size_t n = prefix; n < sizeof(ooa_dts_info); ++n) {
+                ooa_dts_info view;
+                memset(&view, 0xcc, sizeof(view));
+                view.struct_size = (uint32_t)n;
+                CHECK(api.dts_frame_info(sync, &view) == OOA_OK && view.written_size == prefix);
+                CHECK(view.required_size >= sizeof(view) && view.uhd_presentation_index == 2 && view.uhd_waveform_count == 2);
+                for (size_t i = prefix; i < sizeof(view); ++i) CHECK(((const uint8_t*)&view)[i] == 0xcc);
+            }
+        }
+        api.frame_release(sync);
+    }
+}
+
+static void growing_frame(const ooa_frame* frame, unsigned au, uint64_t stream_epoch, uint32_t flags) {
+    const unsigned active[] = {7, 31, 31, 127, 13, 13, 127, 127};
+    const int degrees[] = {-30, 0, 30, -110, 110, -30, 30};
+    const unsigned count = au ? 7 : 5;
+    const unsigned first = 1 + 256 * 7;
+    ooa_frame_info f = {.struct_size = sizeof(f)};
+    CHECK(api.frame_info(frame, &f) == OOA_OK && f.scene_bound && f.signal_count == 2);
+    CHECK(f.epoch == stream_epoch && f.access_unit == au && f.start_sample == start + au * 2 * tick);
+    CHECK(f.sample_rate == 48000 && f.sample_count == 2 * tick && f.element_count == count);
+    CHECK(f.update_count == 2 * count);
+    waveforms(frame, au * 2 * tick, 2 * tick);
+    unsigned elements = 0, steps[2] = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        ooa_element_view e = {.struct_size = sizeof(e)};
+        CHECK(api.frame_element(frame, i, &e) == OOA_OK && e.kind == OOA_OBJECT);
+        CHECK(e.element_id >= first && e.element_id < first + count);
+        CHECK(e.signal_count == 1 && e.signal_ids && e.signal_ids[0] == first_signal + 1);
+        CHECK(e.gain_smoothing == 0.9978);
+        const unsigned slot = (unsigned)(e.element_id - first);
+        const unsigned born = (au == 0 && slot >= 3) || (au == 1 && slot >= 5);
+        CHECK(e.reset_gain_history == born);
+        e.struct_size = offsetof(ooa_element_view, reset_gain_history);
+        CHECK(api.frame_element(frame, i, &e) == (born ? OOA_ABI_MISMATCH : OOA_OK));
+        elements |= 1u << slot;
+    }
+    CHECK(elements == (1u << count) - 1);
+    for (unsigned i = 0; i < f.update_count; ++i) {
+        ooa_update_view u = {.struct_size = sizeof(u)};
+        CHECK(api.frame_update(frame, i, &u) == OOA_OK && u.kind == OOA_PHYSICAL_LINEAR);
+        CHECK(u.element_id >= first && u.element_id < first + count);
+        const unsigned slot = (unsigned)(u.element_id - first);
+        const unsigned step = u.activation == OOA_UPDATE;
+        CHECK(step || u.activation == OOA_INITIAL);
+        CHECK(u.absolute_time_known && u.begin_sample == f.start_sample + step * tick && u.end_sample == u.begin_sample);
+        steps[step] |= 1u << slot;
+        /* A new slot starts the AU silent at its first known direction.
+           Shrinkage keeps that direction available for the later return. */
+        const int angle = slot >= 3 && (flags & OOA_DTS_UHD_NEW_POINT_DEFAULTS) ? 0 : degrees[slot];
+        const double azimuth = (au == 3 ? -angle : angle) * 3.14159265358979323846 / 180;
+        const double target = (active[2 * au + step] & (1u << slot)) ? 23170.0 / 32768 : 0;
+        CHECK(fabs(u.first.position.x - sin(azimuth)) < 1e-12 && fabs(u.first.position.y - cos(azimuth)) < 1e-12);
+        CHECK(u.first.position.z == 0 && u.first.gain == target && u.last.gain == target);
+        CHECK(u.last.position.x == u.first.position.x && u.last.position.y == u.first.position.y && u.last.position.z == 0);
+    }
+    CHECK(steps[0] == elements && steps[1] == elements);
+}
+
+static void new_points(const char* dir, uint8_t* data) {
+    const uint32_t defaults = OOA_DTS_UHD_NEW_POINT_DEFAULTS, initial = OOA_DTS_UHD_NEW_POINT_START;
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_DTS_UHD_OBJECTS};
+    ooa_capability_info cap = {.struct_size = sizeof(cap)};
+    ooa_dts_config cfg = {.struct_size = sizeof(cfg), .presentation = OOA_DTS_UHD_OBJECTS};
+    ooa_dts_reader* reader = NULL;
+    query.required_flags = cfg.required_flags = defaults | initial;
+    CHECK(api.query_capability(&query, &cap) == OOA_UNSUPPORTED);
+    CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+    cfg.required_flags = OOA_FRAME_RESET_GAIN_HISTORY;
+    CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t policy = i ? initial : defaults;
+        if (api.abi_minor < 29) {
+            query.required_flags = cfg.required_flags = policy;
+            CHECK(api.query_capability(&query, &cap) == OOA_UNSUPPORTED);
+            CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+            continue;
+        }
+        const uint32_t size = load(dir, i ? "new-points-start.dtsuhd" : "new-points-defaults.dtsuhd", data);
+        reader = create(OOA_BYTE_STREAM);
+        ooa_frame* frame = NULL;
+        uint32_t used;
+        CHECK(api.dts_push(reader, data, size, &used, &frame) == OOA_UNSUPPORTED && !frame);
+        ooa_diagnostic d = {.struct_size = sizeof(d)};
+        CHECK(api.dts_diagnostic(reader, &d) == OOA_OK && d.stage == OOA_STAGE_CARRIER && d.au_known && !d.access_unit);
+        api.dts_destroy(reader);
+
+        /* In these two vectors, the opposite convention misaligns the
+           remaining indices within the first AU. */
+        const uint32_t first = used;
+        CHECK(first && first < size);
+        cfg.required_flags = i ? defaults : initial;
+        CHECK(api.dts_create(&cfg, &reader) == OOA_OK && reader);
+        CHECK(api.dts_push(reader, data, first, &used, &frame) == OOA_CORRUPT && !frame && used == first);
+        api.dts_destroy(reader);
+        indexed_stream(data, size, policy, 4, growing_frame);
+        indexed_stream(data, size, policy | OOA_DTS_SELECT_OBJECTS | OOA_DTS_UHD_INDEX_COUNT |
+                       OOA_DTS_UHD_SCALE_TABLE_25, 4, growing_frame);
     }
 }
 #endif
@@ -898,6 +1085,10 @@ int main(int argc, char** argv) {
     CHECK(argc == 2 && ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     CHECK(supported(OOA_CAP_DTS_UHD_OBJECTS));
     static uint8_t data[capacity];
+#if OOA_ABI_MINOR >= 29
+    new_points(argv[1], data);
+    if (api.abi_minor >= 29) studios(argv[1], data);
+#endif
 #if OOA_ABI_MINOR >= 28
     presentations(argv[1], data);
     if (api.abi_minor >= 28) metadata_parts(argv[1], data);

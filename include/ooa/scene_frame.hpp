@@ -6,6 +6,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <variant>
@@ -332,6 +333,8 @@ struct SceneFrameResult {
 // A positive coefficient below one filters the panned loudspeaker gains
 // of a physical object, once per PCM sample. Omitted objects use zero.
 using ObjectSmoothing = std::map<ElementId, double>;
+// Smoothed objects starting a new lifetime despite reusing an element ID.
+using GainHistoryResets = std::set<ElementId>;
 
 // One gain per output size, ordered by strictly increasing upper bounds.
 // This scales the mixture once, independently of individual object history.
@@ -350,6 +353,11 @@ public:
     [[nodiscard]] static OOA_CPP_PUBLIC SceneFrameResult create(const SceneFrameData& input,
                                                                 ObjectSmoothing smoothing,
                                                                 std::vector<OutputGain> output_gains);
+    [[nodiscard]] static OOA_CPP_PUBLIC SceneFrameResult create(const SceneFrameData& input,
+                                                                ObjectSmoothing smoothing,
+                                                                std::vector<OutputGain> output_gains,
+                                                                GainHistoryResets resets);
+    [[nodiscard]] const GainHistoryResets& gain_history_resets() const noexcept { return resets_; }
     [[nodiscard]] const SceneFrameData& data() const noexcept { return data_; }
     [[nodiscard]] const ObjectSmoothing& smoothing() const noexcept { return smoothing_; }
     [[nodiscard]] const std::vector<OutputGain>& output_gains() const noexcept { return output_gains_; }
@@ -364,13 +372,16 @@ public:
     }
     [[nodiscard]] OOA_CPP_PUBLIC const SignalPlane* plane(SignalId id) const noexcept;
 private:
-    SceneFrame(const SceneFrameData& input, ObjectSmoothing smoothing, std::vector<OutputGain> output_gains)
-        : data_(input), smoothing_(std::move(smoothing)), output_gains_(std::move(output_gains)) {}
+    SceneFrame(const SceneFrameData& input, ObjectSmoothing smoothing, std::vector<OutputGain> output_gains,
+               GainHistoryResets resets)
+        : data_(input), smoothing_(std::move(smoothing)), output_gains_(std::move(output_gains)),
+          resets_(std::move(resets)) {}
     SceneFrame(const SceneFrame&) = delete;
     SceneFrame& operator=(const SceneFrame&) = delete;
     SceneFrameData data_;
     ObjectSmoothing smoothing_;
     std::vector<OutputGain> output_gains_;
+    GainHistoryResets resets_;
 };
 
 // Borrowed from a validated frame, with sample in the frame's half-open interval.

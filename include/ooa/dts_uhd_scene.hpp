@@ -46,8 +46,9 @@ public:
     // presentations. With neither, play the first selectable presentation.
     explicit DtsUhdSceneDecoder(std::bitset<256> selected, DtsUhdIndexWidth width = DtsUhdIndexWidth::automatic,
                                 DtsUhdScale scale = DtsUhdScale::strict,
-                                std::optional<std::uint32_t> presentation = std::nullopt)
-        : selected_(selected), width_(width), scale_(scale), ordinal_(presentation) {}
+                                std::optional<std::uint32_t> presentation = std::nullopt,
+                                DtsUhdNewPoints new_points = DtsUhdNewPoints::strict)
+        : selected_(selected), width_(width), scale_(scale), ordinal_(presentation), new_points_(new_points) {}
     [[nodiscard]] DtsUhdScale scale() const noexcept { return scale_; }
     [[nodiscard]] DtsUhdSceneResult decode(const DtsUhdDirectory& frame, std::uint64_t epoch,
                                            std::int64_t start_sample);
@@ -68,6 +69,7 @@ private:
     DtsUhdIndexWidth width_{};
     DtsUhdScale scale_{};
     std::optional<std::uint32_t> ordinal_;
+    DtsUhdNewPoints new_points_{};
     std::uint64_t epoch_{};
     std::optional<std::int64_t> next_sample_;
 };

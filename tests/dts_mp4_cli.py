@@ -140,6 +140,42 @@ class DtsMp4Tests(unittest.TestCase):
                                  [(2, [770])] * len(t.samples))
                 self.invoke("inspect", self.source, option, "2", reject=True)
 
+    def test_point_initialization_is_specific_to_the_selected_track(self):
+        caps, = self.invoke("capabilities")
+        if not caps["dts_uhd_new_points"]:
+            self.skipTest("requires type 7 point initialization")
+        modes = ("object-defaults", "point-start")
+        sources = []
+        for name in ("defaults", "start"):
+            raw = self.work / f"twice-{name}.dtsuhd"
+            raw.write_bytes((self.work / f"new-points-{name}.dtsuhd").read_bytes() * 2)
+            sources.append(raw)
+        reference = [self.render(path, "--dts-new-points", mode) for path, mode in zip(sources, modes)]
+        self.assertNotEqual(reference[0], reference[1])
+        for fragmented in (False, True):
+            data, offsets = mp4(pcm_track(), *map(track, sources), fragmented=fragmented, fragment_size=4)
+            self.source.write_bytes(data)
+            directory = self.invoke("tracks", self.source)
+            for i, (mode, other, expected) in enumerate(zip(modes, reversed(modes), reference), 1):
+                with self.subTest(fragmented=fragmented, mode=mode):
+                    # Strict probing has no instruction for the new indices.
+                    self.assertFalse(directory[i]["codec_supported"])
+                    self.assertEqual(directory[i]["diagnostic"],
+                                     {"byte": offsets[i][0], "message": "unsupported_dts_uhd_source_count_change"})
+                    args = ("--stream", str(i), "--dts-uhd-presentation", "0", "--dts-new-points")
+                    header, *rest = self.invoke("inspect", self.source, *args, mode)
+                    self.assertEqual((header["stream"], header["dts_new_points"]), (i, mode))
+                    frames = [f for f in rest if f["type"] == "frame"]
+                    self.assertEqual([f["source_byte"] for f in frames], offsets[i])
+                    self.assertEqual([len(f["elements"]) for f in frames], [5, 7, 7, 7] * 2)
+                    self.assertEqual(self.render(self.source, *args, mode), expected)
+                    # The opposite interpretation gives duplicate or out-of-range
+                    # indices in these two streams. An override must stay fixed.
+                    err = self.invoke("inspect", self.source, *args, other, reject=True)
+                    diagnostic = json.loads(err.splitlines()[0])
+                    self.assertEqual((diagnostic["message"], diagnostic["byte"]),
+                                     ("invalid_dts_uhd_source_index", offsets[i][0]))
+
     def test_multiple_metadata_chunks_share_one_mp4_sample(self):
         caps, = self.invoke("capabilities")
         if not caps["dts_uhd_presentation_selection"]:

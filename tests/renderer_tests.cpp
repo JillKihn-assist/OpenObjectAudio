@@ -1602,6 +1602,12 @@ void smoothing_lifecycle() {
     broken.elements.push_back({kit, DirectSpeakers{{{SpeakerRole::side_left, {}, 0}}, {voice}}});
     const auto rejected = session->process(*smoothed(broken));
     check(rejected.error == RenderError::missing_speaker && !rejected.audio, "late failure");
+    const auto reused = SceneFrame::create(next, {{singer, .5}}, {}, {singer});
+    auto restarted = session->clone(7);
+    check(reused && restarted, "new object with the same element id");
+    const auto start = restarted->process(*reused.frame);
+    check(start.audio && start.audio->planes[0][0] == 0 && start.audio->planes[1][0] == .5f,
+          "reused element starts with zero gain history");
     const auto retry = session->process(*smoothed(next));
     check(retry.audio && retry.audio->planes[0][0] == .4375f && retry.audio->planes[1][0] == .5f,
           "failed render must not advance panning history");
