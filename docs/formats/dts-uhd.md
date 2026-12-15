@@ -6,7 +6,7 @@
 
 `ooa_streams inspect dts-uhd INPUT` 检查帧目录（FTOC）和时钟，按声明长度跳过元数据及音频。此命令可在默认构建中使用。
 
-[SDK 配方](../SDK_BUILD.md#dts-uhd-ace-码流工具)的 `--config core --with-dts-ace` 启用实验性 ACE 解码。也可通过 CMake 单独构建，提供[第 10 章数值表](../../third_party/etsi/README.md#ts-103-491-的-ace-解码表)和双精度 KISS FFT。独立解码只依赖这两项和 OOA 自身模块。当前入口是码流工具，C ABI 1.22 的 DTS 能力保持原有范围。
+[SDK 配方](../SDK_BUILD.md#dts-uhd-ace)的 `--config core --with-dts-ace` 启用实验性 ACE 解码。也可通过 CMake 单独构建，提供[第 10 章数值表](../../third_party/etsi/README.md#ts-103-491-的-ace-解码表)和双精度 KISS FFT。独立解码只依赖这两项和 OOA 自身模块。[C ABI 1.23](../HOST_API.md#dts-uhd-ace-声道混合) 和 [Python](../PYTHON.md#dts-uhd-ace-声道混音) 使用相同的原生解码器，容器选轨由宿主负责。
 
 ```sh
 ooa_streams inspect dts-ace input.dtsx
@@ -97,7 +97,10 @@ ooa_streams decode dts-ace surround.dtsx mapped.f32le --ace-source-order LFE,FC,
 ffmpeg -i sample_dts_uhd.ts -map 0:0 -c copy -f data input.dtsx
 python3 -B tests/dts_ace.py build/ooa_streams --androidx input.dtsx
 python3 -B tests/dts_ace_mp4.py build/ooa_streams --androidx input.dtsx
+python3 -B tests/dts_ace_host.py build/ooa_dts_ace_host_tests build/ooa_streams --androidx input.dtsx
 ```
+
+[C11 宿主](../../tests/dts_ace_host_tests.c)用同一组信号核对整包与字节流输出、前瞻、末尾排空、读到半包时克隆、预卷及错误诊断。具有扬声器渲染能力的构建还逐路核对按外部顺序绑定的 5.1 输出。未确认的声道对仅交付 PCM。
 
 [容器测试](../../tests/dts_ace_mp4.py)将自写信号和可选的 AndroidX 裸流分别封入普通与分片 MP4，比对完整解码及预卷后的 PCM 字节。覆盖多轨交织、错误同级轨、单字节样本边界偏移、错误同步标志、解码时间跳变与仰角冲突。
 
