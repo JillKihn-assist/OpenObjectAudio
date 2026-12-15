@@ -3,6 +3,7 @@
 
 #include "uhd_fields.hpp"
 #include "uhd_layout.hpp"
+#include "uhd_static.hpp"
 #include "spatial_codes.hpp"
 
 #include <algorithm>
@@ -587,19 +588,82 @@ struct DtsUhdObjects::State {
         }
     }
 
-    void sync_header(Fields& f, bool selectable, bool first) {
-        if (selectable) {
-            // Table 7-5 is repeated in each selectable 0x01 header.
-            // §7.5.1 gives no priority between tables of the same AP.
-            DtsUhdScaleCodes codes{};
-            for (auto& code : codes)
-                if (f.read(1)) code = f.read(5);
-            if (!first && codes != presentation_scale.value_or(DtsUhdScaleCodes{}))
-                throw "unsupported_dts_uhd_conflicting_scales"sv;
-            if (std::any_of(codes.begin(), codes.end(), [](auto code) { return code.has_value(); }))
-                presentation_scale = codes;
-            if (f.read(1)) throw "unsupported_dts_uhd_distributed_metadata"sv;
+    // Tables 7-7 and 7-8. Even a 4673-packet block needs at most 417
+    // meaningful bits: 16 extended sets and three explicit DRC profiles.
+    // The declared packet length still governs the start of the object body.
+    DtsUhdStaticMetadata ld;
+    static constexpr unsigned prefix_bits = 5 + 16 * 15 + 1 + 3 * (1 + 4 + 15 + 1 + 6 * 6);
+    std::array<std::uint8_t, (prefix_bits + 7) / 8> prefix{};
+
+    void start_static(Fields& f, bool first, const State* previous) {
+        const bool present = f.read(1);
+        const unsigned count = present ? f.variable({0, 6, 9, 12}) + 1 : 0;
+        const unsigned size = present ? f.variable({5, 7, 9, 11}) + 3 : 0;
+        const bool update = present && (count == 1 || f.read(1));
+        if (!first) {
+            if (count != ld.packet_count || size != ld.packet_bytes || update != ld.update)
+                throw "unsupported_dts_uhd_conflicting_static_metadata"sv;
+            return;
         }
+        if (!present) return;
+        if (!update && previous && previous->ld.complete) {
+            ld = previous->ld;
+            ld.reused = true;
+            ld.packets_received = 0;
+        }
+        ld.packet_count = count;
+        ld.packet_bytes = size;
+        ld.update = update;
+    }
+
+    void append_static(Fields& packet) {
+        const auto offset = ld.packets_received++ * ld.packet_bytes;
+        if (ld.reused) return;
+        const auto end = std::min<std::size_t>(prefix.size(), offset + ld.packet_bytes);
+        for (std::size_t i = offset; i < end; ++i) prefix[i] = static_cast<std::uint8_t>(packet.read(8));
+        ld.complete = ld.packets_received == ld.packet_count;
+        if (ld.packets_received == 1 || ld.complete) {
+            ld.measurements.clear();
+            dts::read_static_parameters(std::span(prefix).first(end), ld, !ld.complete);
+        }
+    }
+
+    // Process one packet per AP and frame before any object-body retries.
+    // Repeated headers in split chunks must describe the same packet.
+    void headers(std::span<dts::ObjectChunk> chunks, bool sync, bool selectable, const State* previous) {
+        if (!sync && ld.packets_received == ld.packet_count) return;
+        std::optional<Fields> packet;
+        for (auto& chunk : chunks) {
+            const bool first = &chunk == chunks.data();
+            Fields f{chunk.body};
+            if (sync && selectable) {
+                DtsUhdScaleCodes codes{};
+                for (auto& code : codes)
+                    if (f.read(1)) code = f.read(5);
+                if (!first && codes != presentation_scale.value_or(DtsUhdScaleCodes{}))
+                    throw "unsupported_dts_uhd_conflicting_scales"sv;
+                if (std::ranges::any_of(codes, [](auto code) { return code.has_value(); }))
+                    presentation_scale = codes;
+                start_static(f, first, previous);
+            }
+            if (ld.packets_received < ld.packet_count) {
+                auto candidate = f;
+                if (!f.bits.skip(ld.packet_bytes * 8)) throw "short_dts_uhd_static_packet"sv;
+                if (packet) {
+                    auto reference = *packet;
+                    for (unsigned i = 0; i < ld.packet_bytes; ++i)
+                        if (candidate.read(8) != reference.read(8))
+                            throw "unsupported_dts_uhd_conflicting_static_metadata"sv;
+                } else packet = candidate;
+            }
+            if (sync) read_studio(f, first);
+            chunk.body = f.bits;
+        }
+        if (packet) append_static(*packet);
+        else if (ld.packets_received < ld.packet_count) throw "missing_dts_uhd_static_packet"sv;
+    }
+
+    void read_studio(Fields& f, bool first) {
         // Table 7-16. The studio flag applies to every general-mix
         // presentation, including a nonselectable dependency.
         const bool present = f.read(1);
@@ -615,8 +679,8 @@ struct DtsUhdObjects::State {
         if (present) studio = reference;
     }
 
-    DtsUhdObjectFrame decode(Fields& f, std::span<const dts::ObjectChunk> chunks, bool sync,
-                             bool selectable, std::optional<std::uint32_t> mask,
+    DtsUhdObjectFrame decode(Fields& f, std::span<const dts::ObjectChunk> chunks,
+                             std::optional<std::uint32_t> mask,
                              const std::bitset<256>& selected, bool emit) {
         DtsUhdObjectFrame result{.duration_ticks = duration_ticks};
         std::bitset<256> seen;
@@ -627,7 +691,6 @@ struct DtsUhdObjects::State {
         for (const auto& chunk : chunks) {
             ++block;
             f.bits = chunk.body;
-            if (sync) sync_header(f, selectable, block == 1);
             if (chunk.directory_only) continue;
             std::bitset<256> local, fixed_here;
             const auto ids = chunk.packed();
@@ -685,6 +748,7 @@ struct DtsUhdObjects::State {
         result.index_width = index_width = f.index_width;
         result.presentation_scale = presentation_scale;
         if (emit && studio) result.studios.push_back(*studio);
+        if (emit && ld.packet_count) result.static_metadata.push_back(ld);
         return result;
     }
 };
@@ -720,33 +784,42 @@ DtsUhdObjectFrame DtsUhdObjects::parse(std::span<const std::uint8_t> metadata,
 
 DtsUhdObjectFrame DtsUhdObjects::parse_chunks(std::span<dts::ObjectChunk> chunks, bool sync, unsigned ticks,
                                               bool selectable, std::optional<std::uint32_t> mask, bool emit,
-                                              bool interactive_limits) {
-    if (sync) reset();
-    const auto decode = [&] { return decode_chunks(chunks, sync, ticks, selectable, mask, emit, interactive_limits); };
-    if (selected_.none() || !emit || (chunks.size() <= 1 && (!state_ || !state_->partitioned)))
+                                              bool interactive_limits) try {
+    if (sync) {
+        auto previous = std::move(state_);
+        skipped_.reset();
+        if (!ticks || ticks > 4096 || ticks % 512) throw "unsupported_dts_uhd_object_timing"sv;
+        if (chunks.empty()) throw truncated;
+        state_ = std::make_unique<State>(ticks, width_, interactive_limits);
+        state_->headers(chunks, true, selectable, previous.get());
+    } else {
+        if (!state_) throw "dts_uhd_object_sync_required"sv;
+        if (ticks != state_->duration_ticks) throw "invalid_dts_uhd_object_timing"sv;
+        state_->headers(chunks, false, selectable, nullptr);
+    }
+    const auto decode = [&] { return decode_chunks(chunks, mask, emit); };
+    if (selected_.none() || !emit || (chunks.size() <= 1 && !state_->partitioned))
         return decode();
 
     // Table 6-7 selects whole chunks. Include group dependencies in
     // reverse packing order. Static groups and their members persist
     // through the sync interval even when inactive (§7.8.7).
     auto needed = selected_;
-    if (state_) {
-        for (auto id : std::views::reverse(state_->group_order)) {
-            const auto& group = state_->groups.at(id);
-            if (needed[id] || group.fixed)
-                for (auto member : group.members) needed.set(member);
-        }
+    for (auto id : std::views::reverse(state_->group_order)) {
+        const auto& group = state_->groups.at(id);
+        if (needed[id] || group.fixed)
+            for (auto member : group.members) needed.set(member);
     }
     std::bitset<256> listed, optional;
     for (auto& chunk : chunks) {
         std::bitset<256> ids;
         for (auto id : chunk.packed()) {
-            if (listed[id]) return {.error = "duplicate_dts_uhd_object"};
+            if (listed[id]) throw "duplicate_dts_uhd_object"sv;
             listed.set(id);
             ids.set(id);
         }
         if ((ids & skipped_).any()) {
-            if ((ids & needed).any()) return {.error = "unsupported_dts_uhd_object_history"};
+            if ((ids & needed).any()) throw "unsupported_dts_uhd_object_history"sv;
             chunk.directory_only = true;
             skipped_ |= ids;
         } else if ((ids & needed).none()) {
@@ -757,7 +830,7 @@ DtsUhdObjectFrame DtsUhdObjects::parse_chunks(std::span<dts::ObjectChunk> chunks
     // If a disjoint payload uses unsupported syntax, retry only the selected
     // chunks. Every scale header, ID list and checksum still participates.
     if (optional.none()) return decode();
-    auto prior = state_ ? std::make_unique<State>(*state_) : nullptr;
+    auto prior = std::make_unique<State>(*state_);
     auto result = decode();
     if (result || !result.error.starts_with("unsupported_")) return result;
     state_ = std::move(prior);
@@ -765,29 +838,20 @@ DtsUhdObjectFrame DtsUhdObjects::parse_chunks(std::span<dts::ObjectChunk> chunks
         if (optional[chunk.ids.front()]) chunk.directory_only = true;
     skipped_ |= optional;
     return decode();
+} catch (std::string_view error) {
+    reset();
+    return {.error = error};
 }
 
-DtsUhdObjectFrame DtsUhdObjects::decode_chunks(std::span<const dts::ObjectChunk> chunks, bool sync_frame,
-                                               unsigned duration_ticks, bool selectable,
-                                               std::optional<std::uint32_t> mask, bool emit,
-                                               bool interactive_limits) try {
+DtsUhdObjectFrame DtsUhdObjects::decode_chunks(std::span<const dts::ObjectChunk> chunks,
+                                               std::optional<std::uint32_t> mask, bool emit) try {
     auto next = std::move(state_);
-    if (sync_frame) {
-        if (!duration_ticks || duration_ticks > 4096 || duration_ticks % 512)
-            return {.error = "unsupported_dts_uhd_object_timing"};
-        if (chunks.empty()) return {.error = truncated};
-        next = std::make_unique<State>(duration_ticks, width_, interactive_limits);
-    } else if (!next) {
-        return {.error = "dts_uhd_object_sync_required"};
-    } else if (duration_ticks != next->duration_ticks) {
-        return {.error = "invalid_dts_uhd_object_timing"};
-    }
 
     // A width retry must start before *any* of the AP's chunks mutate
     // prediction state, even if the first type 7 update is in the last one.
     const bool automatic = next->index_width == IndexWidth::automatic;
     std::unique_ptr<State> prior;
-    if (!sync_frame && automatic) {
+    if (automatic) {
         const auto may_index = [&](unsigned id) {
             if (id >= group_start) return false;
             const auto it = next->objects.find(id);
@@ -802,7 +866,7 @@ DtsUhdObjectFrame DtsUhdObjects::decode_chunks(std::span<const dts::ObjectChunk>
     }
     const auto attempt = [&](State& state, Fields& fields) -> DtsUhdObjectFrame {
         try {
-            return state.decode(fields, chunks, sync_frame, selectable, mask, selected_, emit);
+            return state.decode(fields, chunks, mask, selected_, emit);
         } catch (std::string_view error) {
             // Unsupported syntax is not evidence against a width convention.
             if (error.starts_with("unsupported_")) throw;
@@ -812,7 +876,6 @@ DtsUhdObjectFrame DtsUhdObjects::decode_chunks(std::span<const dts::ObjectChunk>
     Fields narrow{BitReader({}), next->index_width, new_points_, next->interactive_limits};
     auto result = attempt(*next, narrow);
     if (automatic && narrow.index_width != IndexWidth::automatic) {
-        if (sync_frame) prior = std::make_unique<State>(duration_ticks, IndexWidth::count, interactive_limits);
         Fields wide{BitReader({}), IndexWidth::count, new_points_, prior->interactive_limits};
         auto other = attempt(*prior, wide);
         if (result && other) return {.error = "unsupported_dts_uhd_source_index_width"};

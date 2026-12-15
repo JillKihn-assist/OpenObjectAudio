@@ -2,6 +2,7 @@
 #include "ace_layout.hpp"
 #include "ace.hpp"
 #include "uhd_layout.hpp"
+#include "uhd_static.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -15,55 +16,75 @@ using enum SpeakerRole;
 using uhd_layout_detail::Group;
 using uhd_layout_detail::groups;
 
-unsigned read_mask(Bits& bits, bool mono) {
-    // Full mix has one presentation (index 0), one implicit static object
-    // (ID 256), and no transmitted object navigation or interaction fields.
-    if (bits.read(8) != 1) throw "unsupported_ace_metadata_chunk"sv;
-    if (bits.flag()) throw "invalid_ace_presentation_index"sv;
-    // Table 7-5 carries four absent-scale bits, §7.5.2.1 omits them.
-    // Both supported forms have four zero bits: either the scale flags
-    // or the absence of loudness metadata and representation type 0.
-    if (bits.read(4)) throw "unsupported_ace_presentation"sv;
-    auto index = bits.read(4);
-    bool omitted = index != 0;
-    if (!omitted) {
-        // The second nibble may begin with a short-form mono gain flag.
-        // Its leading 1 would select a multichannel preset (8..13) or
-        // an explicit mask (14..15) requiring at least 16 further bits.
-        auto longer = bits;
-        const auto extended = longer.read(4);
-        omitted = mono && extended >= 8 && longer.left() < 16;
-        if (!omitted) {
-            bits = longer;
-            index = extended;
-        }
-    }
+SpeakerLayout mask_layout(Bits bits, unsigned index, const Format& fmt, bool strict_end) {
     const auto mask = index < std::size(uhd_presets) ? uhd_presets[index] : bits.read(index == 14 ? 16 : 32);
     if (!uhd_layout_detail::valid_mask(mask)) throw "invalid_ace_channel_mask"sv;
     if (index >= 2 && bits.flag()) throw "unsupported_ace_rendering_exception"sv;
     if (bits.flag() && bits.flag() && bits.read(6) != 60) throw "unsupported_ace_object_gain"sv;
-    // A longer record could be a different representation carrying its own
-    // channel mask. Restrict the omitted-flags form to zero alignment.
-    if (omitted && (bits.left() >= 8 || bits.read(bits.left())))
+    // The alternative header can carry a different object representation.
+    if (strict_end && (bits.left() >= 8 || bits.read(bits.left())))
         throw "unsupported_ace_metadata_suffix"sv;
-    return mask;
-}
-} // namespace
-
-SpeakerLayout read_layout(std::span<const std::uint8_t> metadata,
-                          unsigned mono_count, unsigned stereo_count, unsigned lfe_count) {
-    Bits bits(metadata);
-    const auto mask = read_mask(bits, mono_count == 1 && !stereo_count && !lfe_count);
     auto channels = uhd_layout_detail::expand(mask);
     // F.2.2 limits the complete mix to nine full-band channels and one LFE.
     if (channels.mono + 2 * channels.stereo > 9 || channels.low > 1) throw "invalid_ace_profile2_layout"sv;
-    if (channels.mono != mono_count || channels.stereo != stereo_count || channels.low != lfe_count)
+    if (channels.mono != fmt.mono || channels.stereo != fmt.stereo || channels.low != fmt.lfe)
         throw "invalid_ace_stream_layout"sv;
     // Front and rear height pairs at 45 and 60 degrees have distinct
     // positions but share OOA roles. A layout containing both needs new IDs.
     if (!validate_layout(channels.layout, LayoutPurpose::source_description))
         throw "unsupported_ace_speaker"sv;
     return std::move(channels.layout);
+}
+
+SpeakerLayout with_loudness(Bits bits, Format& fmt, bool compatibility) {
+    auto parameters = read_full_mix_parameters(bits.cursor());
+    if (bits.read(3)) throw "unsupported_ace_presentation"sv;
+    const auto index = bits.read(4);
+    auto layout = mask_layout(bits, index, fmt, compatibility);
+    fmt.static_metadata = std::make_shared<const DtsUhdStaticMetadata>(std::move(parameters));
+    return layout;
+}
+} // namespace
+
+SpeakerLayout read_layout(std::span<const std::uint8_t> metadata, Format& fmt) {
+    Bits bits(metadata);
+    if (bits.read(8) != 1) throw "unsupported_ace_metadata_chunk"sv;
+    if (bits.flag()) throw "invalid_ace_presentation_index"sv;
+    // §7.5.2.1 omits the four scale flags. Table 7-5 also occurs on
+    // the wire with four zero flags before the static metadata flag.
+    if (bits.flag()) return with_loudness(bits, fmt, false);
+    if (bits.read(3)) throw "unsupported_ace_presentation"sv;
+    auto longer = bits;
+    const auto index = bits.read(4);
+    if (!index) {
+        // Mono with explicit gain can resemble the longer form. Only
+        // the short form can identify a single channel in this case.
+        auto suffix = bits;
+        const auto extended = suffix.read(4);
+        if (fmt.mono == 1 && !fmt.stereo && !fmt.lfe && extended >= 8 && suffix.left() < 16)
+            return mask_layout(bits, 0, fmt, true);
+        return mask_layout(suffix, extended, fmt, false);
+    }
+    // Presets 8..13 and explicit masks 14..15 start with the same one
+    // bit as the longer form's L&D flag. Its minimum record is 23 bits
+    // (flag, 8-bit measurement, 6 profile flags, representation, mask, gain).
+    if (index < 8 || longer.left() < 23) return mask_layout(bits, index, fmt, true);
+    longer.skip(1);
+    // A short preset ends in at most 20 bits including alignment. Only
+    // an explicit 16/32-bit mask can overlap a complete L&D record.
+    if (index < 14) return with_loudness(longer, fmt, true);
+    SpeakerLayout compact;
+    try {
+        compact = mask_layout(bits, index, fmt, true);
+    } catch (std::string_view) {
+        return with_loudness(longer, fmt, true);
+    }
+    try {
+        with_loudness(longer, fmt, true);
+    } catch (std::string_view) {
+        return compact;
+    }
+    throw "unsupported_ace_metadata_prefix"sv;
 }
 
 ChannelOrder channel_order(const Packet& sync, std::span<const Speaker> source) {

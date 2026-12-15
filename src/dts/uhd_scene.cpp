@@ -315,9 +315,11 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
 
     if (frame.sync_frame) {
         participating_ = 0;
-        readers_.clear();
+        // §4.3.2 retains complete static parameters across consecutive
+        // sync frames. Each reader owns the history of just one wire AP.
+        if (readers_.size() > count) readers_.resize(count);
         readers_.reserve(count);
-        for (unsigned i = 0; i < count; ++i) readers_.emplace_back(selected_, width_, new_points_);
+        while (readers_.size() < count) readers_.emplace_back(selected_, width_, new_points_);
     }
 
     // Table 6-2: the directory already verified chunk extents and CRCs.
@@ -343,7 +345,10 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
     auto& objects = result.metadata;
     std::bitset<256> registered;
     for (unsigned i = 0; i < count; ++i) {
-        if (!(read_mask & (1u << i))) continue;
+        if (!(read_mask & (1u << i))) {
+            if (frame.sync_frame) readers_[i].reset();
+            continue;
+        }
         // An ID can first appear in a predictive AU. Keep the predictor
         // and scale table ready for that AP, but publish only the directory
         // until it participates. Errors in unrelated payloads stay local.
@@ -388,8 +393,10 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
         if (!(result.presentation_mask & (1u << i))) {
             part.presentation_scale.reset();
             part.studios.clear();
-        } else if (!part.studios.empty()) {
-            part.studios.front().presentation_index = i;
+            part.static_metadata.clear();
+        } else {
+            if (!part.studios.empty()) part.studios.front().presentation_index = i;
+            if (!part.static_metadata.empty()) part.static_metadata.front().presentation_index = i;
         }
         if (!objects) {
             objects = std::move(part);
@@ -397,6 +404,8 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
             if (part.presentation_scale) objects.presentation_scale = part.presentation_scale;
             objects.studios.insert(objects.studios.end(), part.studios.begin(), part.studios.end());
             if (objects.index_width != part.index_width) objects.index_width = DtsUhdIndexWidth::automatic;
+            std::move(part.static_metadata.begin(), part.static_metadata.end(),
+                      std::back_inserter(objects.static_metadata));
             std::move(part.properties.begin(), part.properties.end(), std::back_inserter(objects.properties));
             std::move(part.sources.begin(), part.sources.end(), std::back_inserter(objects.sources));
             std::move(part.hoa.begin(), part.hoa.end(), std::back_inserter(objects.hoa));
@@ -413,8 +422,12 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
                                             std::int64_t start_sample, bool inspect_unscaled) {
     // Only a completely bound frame can supply predictive state.
     const auto expected = std::exchange(next_sample_, std::nullopt);
-    if (!frame.sync_frame && (epoch != epoch_ || expected != start_sample))
-        return {"dts_uhd_scene_sync_required", {}, DtsUhdSceneStage::timeline};
+    if (epoch != epoch_ || expected != start_sample) {
+        if (!frame.sync_frame) return {"dts_uhd_scene_sync_required", {}, DtsUhdSceneStage::timeline};
+        // Discard uncommitted predictors. Rebinding still compares against
+        // the last successful scene, which is what the renderer consumed.
+        readers_.clear();
+    }
     // TS 103 491 §§6.4.6.9, 7.8.11.21. Metadata is sampled on the FTOC
     // clock. Only the bound scene is expressed in decoded PCM samples.
     if (!frame.clock_rate ||

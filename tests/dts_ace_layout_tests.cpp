@@ -11,7 +11,14 @@ namespace {
 using namespace ooa;
 using namespace std::string_view_literals;
 using dts_fixture::Bytes;
-using dts::ace::read_layout;
+
+SpeakerLayout read_layout(const Bytes& bytes, unsigned mono, unsigned stereo, unsigned low) {
+    dts::ace::Format fmt;
+    fmt.mono = mono;
+    fmt.stereo = stereo;
+    fmt.lfe = low;
+    return dts::ace::read_layout(bytes, fmt);
+}
 
 void check(bool result, int line) {
     if (!result) throw std::runtime_error("ACE layout test at line " + std::to_string(line));
@@ -104,6 +111,31 @@ void routing() {
     CHECK(mapped.source_for_output == std::vector<std::size_t>({2, 3, 4, 1, 0}));
 }
 
+void inline_loudness() {
+    for (bool prefix : {false, true}) {
+        dts_fixture::Bits b;
+        b.put(8, 1); b.put(1, 0);
+        if (prefix) b.put(4, 0);
+        b.put(1, 1); b.put(6, 28); b.put(2, 3); b.put(6, 0);
+        b.put(3, 0); b.put(4, 3); b.put(2, 0); // 5.1, no matrix, unity.
+        dts::ace::Format fmt;
+        fmt.mono = 1;
+        fmt.stereo = 2;
+        fmt.lfe = 1;
+        const auto layout = dts::ace::read_layout(b.data, fmt);
+        CHECK(layout.size() == 6 && fmt.static_metadata);
+        CHECK(fmt.static_metadata->complete && fmt.static_metadata->packet_bytes == 0);
+        CHECK(fmt.static_metadata->measurements[0].integrated_loudness == -24);
+        CHECK(fmt.static_metadata->measurements[0].measurement_type == 3);
+    }
+    // 16-bit mask naming just top rear centre. The same bits carry
+    // a valid longer L&D header and a front centre, both mono.
+    const auto dual = metadata(14, 0x4000, false);
+    CHECK(failure(dual, 1, 0, 0) == "unsupported_ace_metadata_prefix");
+    // A 16-bit mask can also be the only valid interpretation.
+    CHECK(read_layout(metadata(14, 0x000b, false), 1, 1, 1).size() == 4);
+}
+
 void invalid() {
     const auto data = metadata(15, 0x802f);
     for (auto end = data.begin(); end != data.end(); ++end)
@@ -123,12 +155,14 @@ void invalid() {
     CHECK(failure({1, 0, 0x88}, 0, 1, 0) == "unsupported_ace_metadata_suffix");
     CHECK(failure({1, 0x80, 0}, 1, 0, 0) == "invalid_ace_presentation_index");
     CHECK(failure({2, 0, 0}, 1, 0, 0) == "unsupported_ace_metadata_chunk");
-    CHECK(failure({1, 0x40, 0}, 1, 0, 0) == "unsupported_ace_presentation");
+    CHECK(failure({1, 0x40, 0}, 1, 0, 0) == "short_ace_payload");
+    CHECK(failure({1, 0x20, 0}, 1, 0, 0) == "unsupported_ace_presentation");
 }
 } // namespace
 
 int main() try {
     beds();
+    inline_loudness();
     routing();
     invalid();
 } catch (std::string_view error) {

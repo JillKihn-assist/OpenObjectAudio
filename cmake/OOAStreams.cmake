@@ -7,7 +7,7 @@ function(ooa_stream_module name)
 endfunction()
 
 ooa_stream_module(dts src/dts/probe.cpp src/dts/hd.cpp src/dts/access_unit.cpp
-    src/dts/framer.cpp src/dts/lbr_frame.cpp src/dts/uhd_directory.cpp src/dts/uhd.cpp src/dts/xll_synthesis.cpp
+    src/dts/framer.cpp src/dts/lbr_frame.cpp src/dts/uhd_directory.cpp src/dts/uhd.cpp src/dts/uhd_static.cpp src/dts/xll_synthesis.cpp
     src/dts/uhd_config.cpp src/dts/uhd_mp4.cpp src/dts/xll.cpp src/dts/xll_buffer.cpp src/dts/xll_bed.cpp src/dts/height.cpp
     src/dts/hd_objects.cpp src/dts/hd_fold.cpp src/dts/hd_unfold.cpp src/dts/scene.cpp)
 ooa_stream_module(dts_uhd_scene src/dts/uhd_objects.cpp
@@ -51,7 +51,7 @@ if(OOA_DTS_ACE_TABLES_DIR)
         src/dts/ace_stream.cpp src/dts/ace_allocation.cpp src/dts/ace_bands.cpp
         src/dts/ace_vq.cpp src/dts/ace_synthesis.cpp src/dts/ace_lfe.cpp)
     target_include_directories(ooa_dts_ace PUBLIC "${OOA_DTS_ACE_TABLES_DIR}")
-    target_link_libraries(ooa_dts_ace PRIVATE kissfft::kissfft-double)
+    target_link_libraries(ooa_dts_ace PRIVATE ooa_dts kissfft::kissfft-double)
     target_link_libraries(ooa_streams PRIVATE ooa_dts_ace)
     target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_DTS_ACE)
     install(FILES "${ace_receipt}" DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/dts-ace"
@@ -226,11 +226,11 @@ if(BUILD_TESTING)
     foreach(suite IN ITEMS dts_probe dts_hd dts_uhd dts_uhd_config dts_access_unit dts_height dts_framer)
         ooa_stream_test(${suite} ooa_dts)
     endforeach()
-    foreach(suite IN ITEMS dts_uhd_directory dts_uhd_objects dts_uhd_hoa dts_uhd_bed dts_uhd_point_rem dts_uhd_enhanced dts_uhd_xll dts_uhd_scene dts_uhd_integration dts_uhd_groups dts_uhd_point_activity)
+    foreach(suite IN ITEMS dts_uhd_directory dts_uhd_objects dts_uhd_static dts_uhd_static_scene dts_uhd_hoa dts_uhd_bed dts_uhd_point_rem dts_uhd_enhanced dts_uhd_xll dts_uhd_scene dts_uhd_integration dts_uhd_groups dts_uhd_point_activity)
         ooa_stream_test(${suite} ooa_dts_uhd_scene)
     endforeach()
     if(TARGET ooa_renderer)
-        foreach(suite IN ITEMS dts_uhd_bed dts_uhd_point_rem dts_uhd_scene dts_uhd_integration dts_uhd_groups dts_uhd_point_activity)
+        foreach(suite IN ITEMS dts_uhd_bed dts_uhd_point_rem dts_uhd_static_scene dts_uhd_scene dts_uhd_integration dts_uhd_groups dts_uhd_point_activity)
             target_link_libraries(ooa_${suite}_tests PRIVATE ooa_renderer)
             target_compile_definitions(ooa_${suite}_tests PRIVATE OOA_TEST_EAR_RENDERER)
         endforeach()

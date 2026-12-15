@@ -4,6 +4,8 @@
 #include "ace_lfe.hpp"
 #include "ace_stream.hpp"
 #include <ooa/dts_uhd_probe.hpp>
+#include <ooa/dts_uhd_objects.hpp>
+#include <memory>
 #include <ooa/speaker_layout.hpp>
 #include <vector>
 
@@ -15,6 +17,7 @@ struct Format {
     unsigned rate{}, lfe{}, mono{}, stereo{};
     bool deemphasis{}, compact{};
     std::array<unsigned, 9> bands{};
+    std::shared_ptr<const DtsUhdStaticMetadata> static_metadata;
     unsigned streams() const { return mono + stereo; }
     unsigned channels() const { return lfe + mono + 2 * stereo; }
 };

@@ -18,6 +18,7 @@
 #include "fixtures/dts_uhd_point_rem.hpp"
 #include "fixtures/dts_uhd_presentations.hpp"
 #include "fixtures/dts_uhd_split.hpp"
+#include "fixtures/dts_uhd_static.hpp"
 #ifdef OOA_HAVE_DTS_LBR
 #include "dts_express_frame.hpp"
 #endif
@@ -157,6 +158,7 @@ int main(int argc, char** argv) {
     write("movement.dtsuhd", movement({0, 0}), 1);
     write("smooth.dtsuhd", movement({22, 31}), 1);
     write("groups.dtsuhd", dts_uhd_fixture::groups(), 1);
+    write("static.dtsuhd", dts_uhd_fixture::static_data::stream(), 1);
     using dts_uhd_fixture::Interaction;
     write("interaction.dtsuhd", dts_uhd_fixture::interaction(Interaction::adjustable), 1);
     write("loudness.dtsuhd", dts_uhd_fixture::interaction(Interaction::loudness), 1);

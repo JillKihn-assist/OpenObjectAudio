@@ -151,6 +151,33 @@ struct DtsUhdObjectProperties {
     bool operator==(const DtsUhdObjectProperties&) const = default;
 };
 
+// TS 103 491 §§7.6–7.7. Presentation measurements use the table in
+// §5.2.2.2. The asset and measurement types are the original indices.
+struct DtsUhdMeasurement {
+    unsigned loudness_code{}, asset_type{}, measurement_type{};
+    double integrated_loudness{};
+    bool operator==(const DtsUhdMeasurement&) const = default;
+};
+
+struct DtsUhdDrcProfile {
+    std::optional<unsigned> curve_index{};
+    unsigned curve_code{}; // Explicit index 15 only.
+    std::array<double, 7> curve_parameters{}; // Table 7-15 order.
+    std::optional<std::array<unsigned, 6>> smoothing_codes{};
+    std::array<double, 6> smoothing_parameters{}; // Fast/slow attack, fast/slow release, thresholds.
+    bool operator==(const DtsUhdDrcProfile&) const = default;
+};
+
+struct DtsUhdStaticMetadata {
+    unsigned presentation_index{}, packet_count{}, packet_bytes{}, packets_received{};
+    bool update{}, reused{}, complete{}, nominal{};
+    unsigned measurement_count{}; // Declared count. Only the first is available during assembly.
+    std::optional<bool> offline{}; // Extended description, once complete.
+    std::vector<DtsUhdMeasurement> measurements{};
+    std::array<DtsUhdDrcProfile, 3> profiles{}; // Low, medium and high, once complete.
+    bool operator==(const DtsUhdStaticMetadata&) const = default;
+};
+
 struct DtsUhdObjectFrame {
     std::string_view error{};
     unsigned duration_ticks{};
@@ -163,6 +190,7 @@ struct DtsUhdObjectFrame {
     std::vector<DtsUhdBed> beds{};
     // One entry per decoded object, including inactive and inherited objects.
     std::vector<DtsUhdObjectProperties> properties{};
+    std::vector<DtsUhdStaticMetadata> static_metadata{}; // One entry per participating AP with L&D data.
     explicit operator bool() const noexcept { return error.empty() && duration_ticks != 0; }
 };
 
@@ -170,8 +198,9 @@ struct DtsUhdObjectFrame {
 // a single selectable presentation at wire index 0. Times are in
 // FTOC clock ticks. Supply the 0x01 chunk with ID and without its verified CRC.
 // A predictive frame may omit the entire chunk (an empty span) when
-// every object and group is static. An empty selection uses the stream
-// defaults. Otherwise the selected IDs seed activity before group expansion.
+// all objects are fixed and all static packets have arrived. A sync
+// frame can reuse the preceding complete L&D block. Reset on a seek.
+// An empty selection uses the stream defaults. Otherwise the selected IDs seed activity before group expansion.
 class DtsUhdObjects {
 public:
     DtsUhdObjects();
@@ -193,9 +222,8 @@ private:
     DtsUhdObjectFrame parse_chunks(std::span<dts::ObjectChunk> chunks, bool sync, unsigned ticks,
                                    bool selectable, std::optional<std::uint32_t> object_mask, bool emit,
                                    bool interactive_limits = false);
-    DtsUhdObjectFrame decode_chunks(std::span<const dts::ObjectChunk> chunks, bool sync, unsigned ticks,
-                                   bool selectable, std::optional<std::uint32_t> object_mask, bool emit,
-                                   bool interactive_limits);
+    DtsUhdObjectFrame decode_chunks(std::span<const dts::ObjectChunk> chunks,
+                                   std::optional<std::uint32_t> object_mask, bool emit);
 
     struct State;
     std::bitset<256> selected_;

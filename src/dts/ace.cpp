@@ -69,7 +69,7 @@ Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous
     fmt.compact = compact;
     if (frame.sync_frame) {
         composition(bits, fmt);
-        p.layout = read_layout(unit.subspan(frame.ftoc_bytes, frame.metadata_bytes), fmt.mono, fmt.stereo, fmt.lfe);
+        p.layout = read_layout(unit.subspan(frame.ftoc_bytes, frame.metadata_bytes), fmt);
     }
 
     const auto lfe_bytes = fmt.lfe ? low_size(bits) : 0;

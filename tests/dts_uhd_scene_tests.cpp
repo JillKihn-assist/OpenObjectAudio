@@ -7,6 +7,7 @@
 #include "fixtures/dts_uhd_multipoint.hpp"
 #include "fixtures/dts_uhd_enhanced.hpp"
 #include "fixtures/dts_uhd_interaction.hpp"
+#include "fixtures/dts_uhd_static.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -339,8 +340,8 @@ void presentation_dependencies() {
     CHECK(pair && pair.presentation_mask == 6 && pair.metadata.groups.empty());
     CHECK(pair.frame->data().planes.size() == 1 && pair.frame->data().elements.size() == 2);
 
-    // Table 6-2: the body of an unrelated AP can require an unsupported
-    // rendering profile. Its header and ID list still enter the catalogue.
+    // Table 6-2: a truncated static header in an unrelated AP leaves
+    // its packed object IDs available for the catalogue.
     auto foreign = top(2, 21);
     foreign.resize(4); // 25 bits through object 21, then four scale flags.
     foreign.back() |= 4; // Distributed static metadata.
@@ -357,7 +358,7 @@ void presentation_dependencies() {
     CHECK(by_id.frame->data().elements.size() == 1 && by_id.frame->data().planes.size() == 2);
     ids.set(21);
     CHECK(DtsUhdSceneDecoder(ids).decode(directory.frame, epoch, 0).error ==
-          "unsupported_dts_uhd_distributed_metadata");
+          "short_dts_uhd_object_metadata");
 
     // A new ID can join a previously dormant AP between syncs.
     const auto valid = packet(true, {base.data, main, top(2, 21)});
@@ -370,7 +371,7 @@ void presentation_dependencies() {
     const auto joined = late_reader.decode(directory.frame, epoch, 512);
     CHECK(joined && joined.presentation_mask == 4 && joined.frame->data().elements.size() == 1);
     CHECK(joined.frame->data().elements.front().id == ElementId{1 + 256 * 23});
-    // The same late definition follows a sync with unsupported distributed
+    // The same late definition follows a sync with truncated distributed
     // parameters. The earlier frame can play, but AP 2 cannot be reconstructed.
     directory = stream.probe.probe_frame(separate, true);
     CHECK(late_reader.decode(directory.frame, epoch, 0));
@@ -395,6 +396,136 @@ void presentation_dependencies() {
     aps.resize(1);
     auto sole = stream.decode(packet(true, {base.data}), 0);
     CHECK(sole && !sole.selectable_mask && sole.presentation_index == 0 && sole.presentation_mask == 1);
+}
+
+// One 0x01 header per chunk. Repeated headers describe the same packet
+// even when the partition order changes or multiple APs interleave.
+Bits static_chunk(unsigned ap, unsigned object, bool sync, std::span<const std::uint8_t> bytes,
+                  unsigned packets = 2, bool update = true) {
+    Bits md;
+    md.put(8, 1);
+    uhd_fixture::variable(md, ap, {0, 2, 4, 4});
+    md.put(4, 0);
+    dts_uhd_fixture::group_data::id(md, object);
+    if (sync) {
+        md.put(5, 1);
+        uhd_fixture::variable(md, packets - 1, {0, 6, 9, 12});
+        uhd_fixture::variable(md, static_cast<unsigned>(bytes.size()) - 3, {5, 7, 9, 11});
+        if (packets > 1) md.put(1, update);
+    }
+    for (auto v : bytes) md.put(8, v);
+    if (sync) {
+        md.put(1, 1); md.put(4, 6); md.put(4, 3); md.put(3, 2); // Reference studio, after payload.
+        dts_uhd_fixture::group_data::source(md, ap, {120}, 60, false);
+    } else md.put(5, 0b11000);
+    return md;
+}
+
+void static_partitions() {
+    const auto a = dts_uhd_fixture::static_data::nominal();
+    const auto b = dts_uhd_fixture::static_data::extended();
+    const auto body = [](unsigned ap, unsigned id, const Bytes& data, unsigned packet, bool update = true) {
+        const auto width = data.size() / 2;
+        return static_chunk(ap, id, packet == 0, std::span(data).subspan(packet * width, width), 2, update).data;
+    };
+    const auto packet = [](bool sync, std::vector<Bytes> chunks) {
+        auto [common, set] = dts_uhd_fixture::xll();
+        std::vector<uhd_fixture::Presentation> aps(2);
+        aps[1].dependencies = 1;
+        return uhd_fixture::frame(sync, std::move(chunks),
+            {{2, 0x40, std::move(common), sync}, {3, 0x41, std::move(set), sync}}, true, 512, 2, 0, aps, true);
+    };
+    Stream stream;
+    stream.decoder = DtsUhdSceneDecoder({}, {}, {}, 1);
+    const auto first = packet(true, {body(1, 15, b, 0), body(0, 7, a, 0), body(0, 11, a, 0)});
+    const auto second = packet(false, {body(0, 11, a, 1), body(1, 15, b, 1), body(0, 7, a, 1)});
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto frame = stream.decode(i ? second : first, 512 * i);
+        CHECK(frame && frame.frame->data().elements.size() == 3);
+        const auto& rows = frame.metadata.static_metadata;
+        CHECK(rows.size() == 2 && rows[0].presentation_index == 0 && rows[1].presentation_index == 1);
+        CHECK(rows[0].packets_received == i + 1 && rows[1].packets_received == i + 1);
+        CHECK(rows[0].complete == bool(i) && rows[1].complete == bool(i));
+        CHECK(rows[0].measurements[0].integrated_loudness == -24 && rows[1].measurements[0].integrated_loudness == -23);
+        CHECK(frame.metadata.studios.size() == 2 && frame.metadata.studios[0].radius_m == 9);
+    }
+    // Disjoint APs have distinct caches. The first fragment of an unchanged
+    // block keeps all prior measurements, even after repartitioning.
+    const auto repeat = packet(true, {body(0, 7, a, 0, false), body(1, 15, b, 0, false)});
+    const auto resume = stream.decode(repeat, 1024);
+    CHECK(resume && resume.metadata.static_metadata[0].reused && resume.metadata.static_metadata[1].reused);
+    CHECK(resume.metadata.static_metadata[0].measurements.size() == 3);
+    CHECK(resume.metadata.static_metadata[1].profiles[0].curve_code == 11482);
+
+    // Repeated payloads must agree even when object selection skips a body.
+    const auto changed = packet(true, {body(1, 15, b, 0), body(0, 7, a, 0), body(0, 11, b, 0)});
+    CHECK(stream.decode(changed, 1536).error == "unsupported_dts_uhd_conflicting_static_metadata");
+    const auto recovered = stream.decode(repeat, 2048);
+    CHECK(recovered && !recovered.metadata.static_metadata[0].complete && !recovered.metadata.static_metadata[1].reused);
+    auto other = a;
+    other[3] ^= 1;
+    const auto bad = packet(false, {body(0, 11, other, 1), body(1, 15, b, 1), body(0, 7, a, 1)});
+    stream.decoder = DtsUhdSceneDecoder(std::bitset<256>().set(7));
+    const auto selected = stream.decode(first, 0);
+    CHECK(selected && selected.metadata.static_metadata.size() == 1);
+    CHECK(stream.decode(bad, 512).error == "unsupported_dts_uhd_conflicting_static_metadata");
+}
+
+void static_packet_bounds() {
+    DtsUhdObjects parser;
+    auto bytes = dts_uhd_fixture::static_data::nominal();
+    const auto part = std::span<const std::uint8_t>(bytes).first(3);
+    const auto sync = static_chunk(0, 7, true, part);
+    CHECK(parser.parse(sync.data, true, 512));
+    CHECK(parser.parse({}, false, 512).error == "missing_dts_uhd_static_packet");
+    CHECK(parser.parse(sync.data, true, 512));
+    const auto cut = static_chunk(0, 7, false, part.first(1));
+    CHECK(parser.parse(cut.data, false, 512).error == "short_dts_uhd_static_packet");
+    CHECK(parser.parse(cut.data, false, 512).error == "dts_uhd_object_sync_required");
+    // Declared length ends before the final curve, even though valid
+    // object bits and the containing chunk's byte alignment follow it.
+    const auto short_block = static_chunk(0, 7, true, part, 1);
+    CHECK(parser.parse(short_block.data, true, 512).error == "short_dts_uhd_static_metadata");
+
+    // The last threshold bit is bit 417 of the largest defined block.
+    // Split it over two packets and include a nonzero reserved suffix.
+    Bits longest;
+    longest.put(5, 15);
+    for (unsigned i = 0; i < 16; ++i) {
+        longest.put(6, 28);
+        longest.put(5, i + 1);
+        longest.put(4, 4);
+    }
+    longest.put(1, 0);
+    for (unsigned i = 0; i < 3; ++i) {
+        longest.put(5, 31);
+        longest.put(15, 22679);
+        longest.put(1, 1);
+        longest.put(30, 0);
+        longest.put(6, 63);
+    }
+    longest.data.resize(54, 0xff);
+    const auto full = std::span<const std::uint8_t>(longest.data);
+    const auto preview = parser.parse(static_chunk(0, 7, true, full.first(27)).data, true, 512);
+    CHECK(preview && preview.static_metadata.front().measurements.size() == 1);
+    const auto resolved = parser.parse(static_chunk(0, 7, false, full.last(27)).data, false, 512);
+    CHECK(resolved && resolved.static_metadata.front().measurements.size() == 16);
+    const auto& high = resolved.static_metadata.front().profiles[2];
+    CHECK(high.curve_code == 22679 && high.smoothing_parameters.back() == 0.001);
+
+    // The valid fields end long before the reserved suffix. The object
+    // must remain readable while the packet counter continues to advance.
+    bytes.resize(2722, 0xab);
+    const auto wide = static_chunk(0, 7, true, bytes, 4673);
+    const auto biggest = parser.parse(wide.data, true, 512);
+    CHECK(biggest && biggest.sources.size() == 1 && biggest.static_metadata[0].packet_count == 4673);
+    CHECK(biggest.static_metadata[0].packet_bytes == 2722 && !biggest.static_metadata[0].complete);
+    const auto hold = static_chunk(0, 7, false, bytes);
+    const auto next = parser.parse(hold.data, false, 512);
+    CHECK(next && next.sources[0].active && next.static_metadata[0].packets_received == 2);
+    const auto complete = parser.parse(static_chunk(0, 7, true, bytes, 1).data, true, 512);
+    CHECK(complete && complete.static_metadata[0].profiles[1].curve_index == 5);
+    CHECK(complete.sources[0].waveform_index == 0 && complete.studios[0].aspect_ratio == 2);
 }
 
 void metadata_partitions() {
@@ -720,6 +851,8 @@ int main() try {
     shared_waveform();
     presentation_dependencies();
     metadata_partitions();
+    static_partitions();
+    static_packet_bounds();
     reference_studios();
     basic_radius();
     object_interaction();

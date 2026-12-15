@@ -13,6 +13,7 @@ class Bits {
     BitReader reader;
 public:
     explicit Bits(Bytes data) : reader(data) {}
+    BitReader& cursor() noexcept { return reader; }
     unsigned used() const noexcept { return static_cast<unsigned>(reader.position()); }
     unsigned left() const noexcept { return static_cast<unsigned>(reader.remaining_bits()); }
     unsigned read(unsigned n);
