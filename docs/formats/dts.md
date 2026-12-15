@@ -141,10 +141,12 @@ X = R + clip24(floor(C′ / 2^(24 − P + L) + 0.5)) × 2^L
 [ETSI TS 102 114 第 115–117 页](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=115)规定了 XLL 的峰值码率缓冲和起始解码延迟。一个 ExSS 包可以先补完上一帧，再携带完整的未来帧和下一帧的开头。[原生缓冲器](../../src/dts/xll_buffer.cpp)按帧长和声明的同步偏移分离这些数据。物理包与交付时钟分别处理。
 
 - `ooa_streams inspect dts` 报告资产的 `xll_stream_id` 和本包的 `xll_component_bytes`。有同步字时还报告 `xll_sync_offset`、`xll_delay_frames` 和 `xll_buffer_bytes`。同步偏移从本包 XLL 组件起点计。缓冲上限按声明值计算，最高 240 KiB。
-- 首次同步时跳过前一帧的尾部，按声明的 AU 数等待。已同步时继续收取无同步字的片段，后续同步头的初始延迟仅供重新切入使用。每个到期的 XLL 帧使用当前 AU 的 Core 参考信号。主床、固定高度与对象扩展共用同一重组帧。
+- 首次同步时跳过前一帧的尾部，按声明的 AU 数等待。已同步时继续收取无同步字的片段，后续同步头的初始延迟仅供重新切入使用。依赖 Core 残差的 XLL 帧使用当前 AU 的 Core 参考信号。主床、固定高度与对象扩展共用同一重组帧。
 - `dts-xll-core` 和 `--dts-native-objects` 在同采样率的等待期间交付实际 Core 或 ES 声道。切换流 ID 时清除旧 XLL 和对象位置历史，保留连续的 Core 滤波状态，切换当帧输出兼容声道。跨包交付的时间与字节归属以当前 AU 为准。
-- `dts-xll`、`dts-fixed-heights` 及采样率变化的 XLL 主床需要用 `--preroll N` 覆盖起始等待。无头 PCM 文件要求声道顺序固定，兼容床和完整床不同时也应预卷。独立 XLL 的初始静音及切流淡入尚待实现。
-- 到期时帧数据不足、同步偏移与帧长冲突或待用字节超过缓冲上限会终止解码。只有兼容帧而无有效 XLL 帧时，正式导出失败。已交付过完整帧的流按最后一个 AU 结束，提前到达的后续字节不增加输出时长。
+- 无 Core 的独立 XLL 在初始同步等待和流 ID 切换帧交付静音。等待时长按 ExSS 的参考时钟与每 AU 的刻度数换算，输出使用资产采样率和已声明的扬声器组。交付静音需要完整的 ExSS 声道位置。单纯起始延迟到期后按原增益交付第一帧。
+- 流 ID 改变时丢弃旧流的待用字节。新流需要继续缓冲时，静音延续到首个可播放 AU。按[第 117 页的切流规则](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=117)，该 AU 做淡入。OOA 对各声道使用相同的线性增益 `g(i) = i / (N − 1)`，其中 `N` 是该 AU 的每声道样本数，首样本为零，末样本恢复原增益。再次换流会重新安排淡入，重置会清除该状态。
+- 带 Core 的输入使用 `dts-xll`、`dts-fixed-heights` 或高采样率 XLL 主床时，用 `--preroll N` 覆盖起始等待。无头 PCM 文件要求声道顺序固定，兼容床和完整床不同时也应预卷。
+- 到期时帧数据不足、同步偏移与帧长冲突或待用字节超过缓冲上限会终止解码。正式输出全是兼容帧或等待静音时，结束读取报告截断。有效 XLL 帧即使信号本身为零也算成功交付。已交付过完整帧的流按最后一个 AU 结束，提前到达的后续字节不增加输出时长。
 
 [调度测试](../../tests/dts_xll_buffer_tests.cpp)覆盖两帧延迟、无同步续包、同包多帧、公共头拆分、后中置和错误边界。[宿主测试](../../tests/dts_xll_buffer_host_tests.cpp)对照 D4 的五个点对象、Core 残差、快照、重置与切流。[文件测试](../../tests/dts_xll_buffer_cli.py)检查 MKV 和普通、分片 MP4 的选轨、剪辑、双耳与扬声器区间渲染。
 
@@ -177,12 +179,20 @@ cmake --build build-native --target ooa_streams --parallel
 build-native/ooa_streams decode dts-xll input.dts bed.f32le
 ```
 
-输出摘要包含 `backend_profile=native_xll_bed`、帧数、采样率和扬声器顺序。带文件 I/O 的构建还可使用 `--coded-stream N`。工具始终按编码顺序读取，`--preroll N` 用前 N 个 AU 建立静态映射并丢弃对应 PCM。
+输出摘要包含 `backend_profile=native_xll_bed`、帧数、采样率和扬声器顺序。`xll_muted_units` 和 `xll_fade_in_units` 分别统计正式输出中的等待或切换静音、换流淡入 AU。带文件 I/O 的构建还可使用 `--coded-stream N`。工具始终按编码顺序读取，`--preroll N` 用前 N 个 AU 建立静态映射并丢弃对应 PCM。
 
-- **载体**支持 ExSS 0 的一个呈现、一个资产，按 AU 时钟从[跨包缓冲](#xll-跨包缓冲)取出完整 XLL v1 帧。Core 可随帧携带。所有主声道须独立编码。支持单频带与双频带。遇到依赖 Core 的残差或四频带时返回错误，清理本次输出。通用 `decode dts-bed` 保留 DCA 路径。
+[C ABI 1.25](../HOST_API.md#独立-xll-声道床)、[Python](../PYTHON.md#独立-xll-声道床) 和 `ooa --dts-native-xll` 接收无 Core 的独立 XLL。裸流和 MKV 每 AU 支持至多 8,192 个样本。普通和分片 MP4 使用 `dtsl` 与 `ddts`，核对构造 17、单资产、时钟及声明的帧长（至多 4,096 个样本）。`tracks` 会越过等待帧，探测到实际解码的声道床后才报告可用。区间导出按编辑后的时间轴计入静音和淡入，检查点保留未送出的 XLL 字节和换流状态。
+
+```sh
+ooa inspect music.dts --dts-native-xll
+ooa tracks music.mkv
+ooa render music.mkv --stream 1 --dts-native-xll --target 7.1 --output bed.wav
+```
+
+- **载体**支持 ExSS 0 的一个呈现、一个资产，按 AU 时钟从[跨包缓冲](#xll-跨包缓冲)取出完整 XLL v1 帧。码流工具 `ooa_streams decode dts-xll` 也可从随附 Core 的访问单元中提取独立编码的主声道。支持单频带与双频带。遇到依赖 Core 的残差或四频带时返回错误，清理本次输出。通用 `decode dts-bed` 保留 DCA 路径。
 - **声道**支持一组主声道和至多两组补充声道，合计至多八路。使用一对一显式掩码和同采样率的分层集合。[逐声道掩码](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=82)按各组独立解释，再与 [ExSS 成组映射](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=106)核对。单组 7.1 的 `0x7a7` 先编码后环绕再编码侧环绕。双组 `0x627` 和 `0x180` 先编码侧环绕再编码后环绕。两者导出的后四路都按 Lss、Rss、Lsr、Rsr 排列。
 - **精度**支持 16 和 24 位存储。按各组有效位数归一化。[拆分码流](#xll-采样精度)覆盖 16、18、20、24 位有效精度、预测、声道重排及可变低位宽度。
-- **范围**[主床测试](../../tests/dts_xll_bed_tests.cpp)核对 48 kHz 的单声道、双声道、5.1 和两种 7.1 编码。双组还覆盖前六路 20 位、后两路 16 位的混合精度，各组按独立信号公式校验。使用 D4 载荷时只交付主床，额外的高度和对象由对象呈现接口处理。当前入口为独立文件工具，宿主 ABI 的 `dts_decode` 仍表示带 DCA 的通用读取能力。
+- **范围**[主床测试](../../tests/dts_xll_bed_tests.cpp)核对 48 kHz 的单声道、双声道、5.1 和两种 7.1 编码。双组还覆盖前六路 20 位、后两路 16 位的混合精度，各组按独立信号公式校验。使用 D4 载荷时只交付主床，额外的高度和对象由对象呈现接口处理。[独立 XLL 宿主](../../tests/dts_standalone_xll_host_tests.c)与[容器测试](../../tests/dts_standalone_xll_cli.py)核对初始静音、换流及恢复、帧时钟、错误归属和随机读取。
 
 ### 双频带合成
 
@@ -266,7 +276,7 @@ ooa render movie.mp4 --stream 1 --dts-hd-objects --target binaural \
 - **MKV** 支持一个包内多个完整 AU，以及 Xiph、EBML 和定长分帧。按整块分配 `DiscardPadding`，保留范围与轨道 `CodecDelay` 之后的样本取交集。`source_byte` 按拼接后的编码流计数，`packet_position` 和 `packet_offset` 分别给出块位置和解封装包内偏移。区间导出要求包字节能在原文件中定位。去头压缩等需要解封装器重建字节的输入可顺序读取。
 - **MP4 和 MOV** 支持依次排列、互不重叠的 1 倍速媒体段。编辑起点用媒体时钟，时长用电影时钟。按两个绝对端点向上取整至 PCM 样本。末段允许小于一个电影刻度的时长取整。普通和分片文件都校验编辑范围。`source_byte` 为文件偏移。分片要求每个样本一个完整 AU，媒体时钟能以整数刻度表示其时长，例如 48 kHz 下的 512 样本与 96 kHz 下的 1,024 样本在 90 kHz 时钟下均为 960 刻度。44.1 或 88.2 kHz 轨可用 44.1 kHz 媒体时钟，两种帧都对应 512 刻度。
 
-`ooa capabilities` 对 DCA 报告 `dts_hd_seek` 和 `dts_hd_binaural_seek`，对原生对象报告 `dts_native_hd_seek` 和 `dts_native_hd_binaural_seek`，对 HRA 报告 `dts_native_hra_seek` 和 `dts_native_hra_binaural_seek`，对 Express 报告 `dts_native_express_seek` 和 `dts_native_express_binaural_seek`。双耳目标限 48 kHz。区间文件每行给出起点和长度，以补偿延迟、拼接编辑后的 PCM 帧计，从 0 起，可乱序或重复读取。上例先导出第 1 秒起的 0.25 秒，再导出开头 0.5 秒。首次建表需顺序处理全轨。报告中的 `checkpoint_frame` 对应第一段的编码流采样位置，预卷和读量累计各段，含解码重试。详见 [宿主索引](../HOST_API.md#dts-hd-的-c20-索引)。
+`ooa capabilities` 对 DCA 报告 `dts_hd_seek` 和 `dts_hd_binaural_seek`，对原生对象报告 `dts_native_hd_seek` 和 `dts_native_hd_binaural_seek`，对独立 XLL 报告 `dts_native_xll_seek` 和 `dts_native_xll_binaural_seek`，对 HRA 报告 `dts_native_hra_seek` 和 `dts_native_hra_binaural_seek`，对 Express 报告 `dts_native_express_seek` 和 `dts_native_express_binaural_seek`。双耳目标限 48 kHz。区间文件每行给出起点和长度，以补偿延迟、拼接编辑后的 PCM 帧计，从 0 起，可乱序或重复读取。上例先导出第 1 秒起的 0.25 秒，再导出开头 0.5 秒。首次建表需顺序处理全轨。报告中的 `checkpoint_frame` 对应第一段的编码流采样位置，预卷和读量累计各段，含解码重试。详见 [宿主索引](../HOST_API.md#dts-hd-的-c20-索引)。
 
 ### 适配扬声器布局
 

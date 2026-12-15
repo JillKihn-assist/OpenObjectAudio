@@ -1,6 +1,6 @@
 # OpenObjectAudio 支持范围
 
-库版本 0.2.0，C ABI 1.24，开发预览。范围按输入解码、对象绑定、渲染算法与构建能力分别说明；首个稳定版依照[路线图 M6](ROADMAP.md)验收，候选范围与逐项证据见[首个稳定 profile](PROFILE.md)。
+库版本 0.2.0，C ABI 1.25，开发预览。范围按输入解码、对象绑定、渲染算法与构建能力分别说明；首个稳定版依照[路线图 M6](ROADMAP.md)验收，候选范围与逐项证据见[首个稳定 profile](PROFILE.md)。
 
 ## 载体与节目
 
@@ -37,7 +37,7 @@
 | [原生 DTS Express](formats/dts.md#原生-dts-express) | ABI 1.21、Python、`ooa_streams decode dts-express` 与 `ooa render --dts-native-express`。LBR v8，8 至 48 kHz，含 5.1、带宽缩减、嵌入立体声的成组残差还原、预卷与快照。ABI 1.24、Python 和两种 CLI 均可[选择独立节目](formats/dts.md#express-节目选择)。支持裸流、MKV、普通和分片 MP4 的多采样率节目及区间导出 | 需第 9 章标准表。1/8 带宽含 TS1/TS2，Grid2 限中性值，44.1/48 kHz 独立立体声对支持可唯一解析的空间增益。每个所选节目限一个独立 LBR 资产。ECS 和延长帧已验证自写向量。多声道下混系数、跨组空间参数和多资产混合待支持。发行流仍需非静音对照 |
 | [原生 DTS-HD HRA](formats/dts.md#原生-dts-hd-hra) | ABI 1.20、Python、`ooa_streams decode dts-hra` 和 `ooa render --dts-native-hra`。44.1 或 48 kHz Core 配 XBR、内嵌或外置 XXCH、X96。覆盖 5.1、6.1、7.0、7.1，后环绕可合组或分组。支持 44.1/48/88.2/96 kHz 扬声器和 48 kHz 双耳区间导出 | ExSS 限单活动资产。XXCH 限侧环绕加后环绕。跨组联合编码、XBR 与 X96 同时使用待验证。有损低频与独立 WAV 存在差异 |
 | [原生 XLL 残差与 HD 对象](formats/dts.md#原生-core-与-xll-残差) | `dts-xll-core` 解出含全频 Core 差值的主床。C 和 Python 还可选择 HD 对象，完整 CLI 用 `--dts-native-objects`。支持[跨包缓冲与同速 Core 过渡](formats/dts.md#xll-跨包缓冲) | 每个 AU 带受支持的 Core，直接映射的单、双频带 XLL。低带可用同速或 48 → 96 kHz Core 参考。32 → 64 和 44.1 → 88.2 kHz 的倍频参考为实验性扩展，已核对分步重构。测量表支持 64 倍 LFE 残差。128 倍 LFE 须独立编码。对象沿用 HD Objects v1 的折叠规则与证据范围 |
-| [DTS-HD 原生 XLL 主床](formats/dts.md#原生-xll-主声道床) | 独立工具 `ooa_streams decode dts-xll`。原生解码 1–3 组、至多八路的单、双频带兼容混音，裸流无需 FFmpeg | 合成向量覆盖 48 kHz 单声道、立体声、5.1 和 7.1，以及 192 kHz 立体声。限独立声道和直接映射。支持跨包重组，初始等待须显式预卷。支持同精度分层逆下混。带 Core 差值时用 `dts-xll-core` |
+| [DTS-HD 原生 XLL 主床](formats/dts.md#原生-xll-主声道床) | ABI 1.25、Python、`ooa_streams decode dts-xll` 与 `ooa render --dts-native-xll`。无 Core 时支持跨包重组、等待静音、切流淡入及检查点。裸流、MKV 和普通或分片 MP4。单、双频带至 192 kHz，1–3 组共至多八路 | 限独立编码及直接映射，同精度分层逆下混。交付等待静音需要明确的 ExSS 声道掩码。双耳限 48 kHz。带 Core 差值时用 `dts-xll-core` |
 | [DTS:X 固定高度](formats/dts.md#固定-714-的数值规则) | DCA 自动呈现或原生 `dts-fixed-heights`。特定 48 kHz、24 位、每 AU 512 样本的 7.1.4 呈现。独立解码四路高度、移除兼容床中的折叠信号。原生固定高度要求每个 AU 都有四路高度。兼容床呈现可单独交付 7.1 | 合成母带逐样本对照。DCA 冷启动残差需要预卷。通用对象定位、动态轨迹与商业发行覆盖待验 |
 | [DTS-HD Objects v1](formats/dts.md#dts-hd-objects-v1) | 在双层 Mode 1 基础上增加单层 D0 的 5.1 床加一点，以及 D1 Mode 0 的 7.1.4 床加两点。逐帧报告折叠方式 | 单层 D0 使用显式行。D1 Mode 0 按位置估算，连续帧与预卷传递增益。商业发行流及极区动态轨迹待验 |
 | [DTS-HD 扩展源](formats/dts.md#lcr-分量与五点混合场景) | 7.1.4 床加 D0 的 C、L、R 三条分量或 D4 的五个点。区分声明数和波形数，报告位置估算项 | 自写码流和独立解码器对照。D4 按索引保留位置目标。真实发行流的混合模式与连续运动仍待核对 |
@@ -94,7 +94,7 @@ JOC 的 [48 kHz 双耳输出](HOST_API.md#原生双耳输出)由原生 7.1.4 渲
 | 默认核心 `core` | 提供帧创建、持有和查询，以及 TrueHD 裸流与 DTS-UHD XLL 点对象解码。能力为 `truehd_decode`、`dts_uhd_objects`。直接配置 CMake 时可用 `OOA_BUILD_STREAMS=OFF` 关闭 DTS 模块 |
 | 仅读取构建 | `adm-read` 在核心上增加 `adm_read`。`read` 进一步增加 `decode`、`joc`、`dts_decode` 和 `dts_fixed_heights`。两者的渲染入口都返回 `OOA_UNSUPPORTED` |
 | 完整构建 | 使用固定的解码、渲染、ADM、IAMF/OAR 和 CLI 依赖，具体组件见 [SDK 构建入口](SDK_BUILD.md) |
-| C ABI | C11 头文件、版本化函数表、旧结构前缀及不可变帧。ABI 1.2 新增 `access_unit_probe`，ABI 1.3 追加 IAMF/OAR，ABI 1.4 追加 ADM 读取及视图，ABI 1.5 追加 IAMF 描述符目录与 MP4 中 IAMF 轨的样本表。ABI 1.6 增加原生双耳与扬声器渲染计划，ABI 1.7 增加 TrueHD 读取器，ABI 1.8 增加 DTS 读取器，ABI 1.9 为物理对象增加增益平滑，ABI 1.10 加入读取器和场景渲染器的状态复制。ABI 1.11 为 DTS 增加对象与组选择、可选与生效 ID 位集。ABI 1.12 增加 DTS 声道预卷。ABI 1.13 增加 DTS-HD Mode 1 呈现和查询，1.14 增加 HD Objects v1 和逐帧折叠方式，1.15 增加扩展源及逐点折叠信息，1.16 增加 HD 对象预卷标志，1.17 增加原生 Core 系列查询和呈现，1.18 增加 VQ 查询和原生 DTS 快照，1.19 至 1.21 依次增加 ES 与 96/24、HRA、Express。ABI 1.22 新增场景扬声器的声道床适配标志。ABI 1.23 增加 ACE 配置组与帧视图。ABI 1.24 增加 Express 节目选择。按 ABI 1.1 至 1.23 头文件编译的宿主沿用原表前缀；ABI 1.4 发布时的 C 宿主保存在 [`tests/abi/1.4/clients`](../tests/abi/1.4/clients/README.md)，源码与已编译二进制都在当前库上验证；当前为预发布兼容验证阶段 |
+| C ABI | C11 头文件、版本化函数表、旧结构前缀及不可变帧。ABI 1.2 新增 `access_unit_probe`，ABI 1.3 追加 IAMF/OAR，ABI 1.4 追加 ADM 读取及视图，ABI 1.5 追加 IAMF 描述符目录与 MP4 中 IAMF 轨的样本表。ABI 1.6 增加原生双耳与扬声器渲染计划，ABI 1.7 增加 TrueHD 读取器，ABI 1.8 增加 DTS 读取器，ABI 1.9 为物理对象增加增益平滑，ABI 1.10 加入读取器和场景渲染器的状态复制。ABI 1.11 为 DTS 增加对象与组选择、可选与生效 ID 位集。ABI 1.12 增加 DTS 声道预卷。ABI 1.13 增加 DTS-HD Mode 1 呈现和查询，1.14 增加 HD Objects v1 和逐帧折叠方式，1.15 增加扩展源及逐点折叠信息，1.16 增加 HD 对象预卷标志，1.17 增加原生 Core 系列查询和呈现，1.18 增加 VQ 查询和原生 DTS 快照，1.19 至 1.21 依次增加 ES 与 96/24、HRA、Express。ABI 1.22 新增场景扬声器的声道床适配标志。ABI 1.23 增加 ACE 配置组与帧视图。ABI 1.24 增加 Express 节目选择，ABI 1.25 增加独立 XLL 呈现与帧标志。按 ABI 1.1 至 1.24 头文件编译的宿主沿用原表前缀；ABI 1.4 发布时的 C 宿主保存在 [`tests/abi/1.4/clients`](../tests/abi/1.4/clients/README.md)，源码与已编译二进制都在当前库上验证；当前为预发布兼容验证阶段 |
 | Python 封装 | 安装在 `share/OpenObjectAudio/python` 的 ctypes 封装，提供 E-AC-3 基础与完整场景解码、DTS 具名声道与 DTS-UHD 点对象、ADM/BW64 读取（节目、TrackUID 与 CHNA 等元数据、场景帧、seek）、IAMF 解码（描述符目录、presentation 选择、原生参数）、场景检查（对象、床、运动与 OAMD 来源），以及通用场景（扬声器与双耳）、原生 OAMD 与 OAR 扬声器／双耳渲染、reset 与排空；数据缺省复制为 Python 对象，渲染所需的库内帧以显式持有的引用交付，并报告所加载库的 ABI、版本、全部能力（含 ADM、IAMF、OAR）与原生渲染算法；播放与设备输出不在范围内，见 [PYTHON.md](PYTHON.md) |
 | 构建与校验工具 | [`tools/build_sdk.py`](SDK_BUILD.md) 从本地固定材料构建核心、仅读取、核心加 ADM 读取或完整 SDK 并验证安装；[`tools/verify_audio.py`](VERIFY_AUDIO.md) 按清单比较 CLI 输出与参考 |
 | 线程 | 解码会话、读取器与 renderer 在宿主工作线程串行调用；`OOA_CAP_REALTIME` 为 false。回调消费准备好的 PCM 或执行 `OOA_CAP_OAMD_PREPARE` 的[扬声器计划](HOST_API.md#工作线程准备与回调执行) |
