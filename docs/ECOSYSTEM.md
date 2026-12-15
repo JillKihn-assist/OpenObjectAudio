@@ -14,7 +14,7 @@ flowchart LR
     L --> M[宿主检查并配置设备]
     B --> N[DTS 兼容床与固定高度]
     N --> D
-    B --> O[DTS-UHD XLL 点对象、Ambisonics 与定时元数据]
+    B --> O[DTS-UHD XLL 声道床、点对象、Ambisonics 与定时元数据]
     O --> D
     B --> C[源信号与原生元数据绑定]
     C --> D[拥有型场景帧与精确时间]
@@ -51,7 +51,7 @@ ADM/S-ADM 的范围由 [BS.2076](https://www.itu.int/rec/R-REC-BS.2076/en) 和 [
 | 顺序 | 首个交付范围 | 完成门槛 |
 | --- | --- | --- |
 | P0 | DTS 基础声道和固定高度 | Core、MA 与一种固定 7.1.4 路径已有逐样本验证。继续补有损分支的独立参考、随机定位、预卷与实际文件。[DTS-HD 对象](formats/dts.md#dts-hd-objects-v1)已有具名呈现的绑定与区间输出测试，发行流和连续轨迹仍需独立校验 |
-| P0 | [DTS-UHD XLL 点对象与声场](formats/dts-uhd-objects.md) | 六种采样率的单呈现合成流已核对源波形、移动轨迹与目标 PCM。48 kHz 样本覆盖多呈现、元数据分块、预测帧首次匹配、共享波形、依赖对象掩码、独立增益与区间渲染。[类型 4 声场](formats/dts-uhd-objects.md#ambisonics-声场)已核对七种适配器和混合输出。已验证录音棚参考参数、逐扬声器增益平滑、组切换和已登记点的停用与恢复。[帧中途新增点](formats/dts-uhd-objects.md#新点的首次登记)限已知编码约定。[显式呈现增益](formats/dts-uhd-objects.md#呈现增益)支持两种码值起点和布局选档。缺省增益推导、商业码流及厂商互通待验证 |
+| P0 | [DTS-UHD XLL 声道床、点对象与声场](formats/dts-uhd-objects.md) | 六种采样率的单呈现合成流已核对源波形、移动轨迹与目标 PCM。48 kHz 样本覆盖多呈现、元数据分块、预测帧首次匹配、共享波形、依赖对象掩码、独立增益与区间渲染。[类型 4 声场](formats/dts-uhd-objects.md#ambisonics-声场)已核对七种适配器和混合输出。[类型 0 声道床](formats/dts-uhd-objects.md#声道床与波形顺序)和声场已核对显式零平滑 REM，声道床的多声道输入顺序由宿主指定。已验证录音棚参考参数、逐扬声器增益平滑、组切换和已登记点的停用与恢复。[帧中途新增点](formats/dts-uhd-objects.md#新点的首次登记)限已知编码约定。[显式呈现增益](formats/dts-uhd-objects.md#呈现增益)支持两种码值起点和布局选档。缺省增益推导、商业码流及厂商互通待验证 |
 | P0 | 压缩流直通 | 分离原始载荷、IEC 61937 周期和设备协商。已有离线封装与 macOS 只读查询，后续以硬件接收与回读验收 |
 | P0 | ADM/BW64 点对象与 DirectSpeakers 子集 | programme 选择、TrackUID 到实际 PCM 的绑定、精确 block 时间、分块与 seek 一致、独立渲染对照、可迁移 C11 与 C++ SDK |
 | P0 | 既有 JOC 与公共接口稳定性 | 新格式构建保留旧 C ABI、旧算法与布局行为；独立宿主和安装消费通过 |
@@ -89,7 +89,7 @@ IAMF 场景元素的系数 PCM 带有 ACN 身份，可直接交由 OAR 渲染，
 
 [TrueHD 离线工具](formats/truehd.md)提供部分 48 kHz 兼容呈现与第四呈现的 PCM，按源列区分床、ISF 与动态对象，核对内嵌和外部 OAMD 的槽位与时间，并按内嵌时间驱动扬声器及双耳渲染。C ABI 1.7 接收裸流，CLI 另处理 MKV 和 MP4。MPEG-H 的公开 `mpeghdec` 接口目前以目标 PCM 和交互信息为主。分帧边界见 [MHAS](formats/mpegh.md)、[AC-4](formats/ac4.md) 和 [DTS-UHD](formats/dts-uhd.md)。[mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec/tree/r4.0.1) 可作为目标 PCM 的候选对照。
 
-[固定 7.1.4](formats/dts.md)只交付具名声道。[DTS-UHD XLL 路径](formats/dts-uhd-objects.md)按逻辑块和声道索引绑定点声源与声场，C ABI 1.8 可逐帧读取信号、位置、运动和增益，1.30 提供声场分量和默认节目类型。DTS:X Pro 的大布局处理、Neural:X 的上混、Virtual:X 的虚拟化以及 Headphone:X 和 Ultra 的设备体验各自需要独立的验收条件。OOA 以具体算法名和输出能力描述相应研究，品牌名称只用于区分技术范围。[DTS 技术说明](https://dts.com/dts-x/)
+[固定 7.1.4](formats/dts.md)只交付具名声道。[DTS-UHD XLL 路径](formats/dts-uhd-objects.md)按逻辑块和声道索引绑定声道床、点声源与声场，C ABI 1.8 可逐帧读取信号、位置、运动和增益，1.30 提供声场分量和默认节目类型，1.31 提供声道床顺序和布局混音。DTS:X Pro 的大布局处理、Neural:X 的上混、Virtual:X 的虚拟化以及 Headphone:X 和 Ultra 的设备体验各自需要独立的验收条件。OOA 以具体算法名和输出能力描述相应研究，品牌名称只用于区分技术范围。[DTS 技术说明](https://dts.com/dts-x/)
 
 [TrueHD 的 MAT 封装](TRANSPORT_API.md)搬运既有压缩 AU。实时 MAT 2.0 需要从 PCM 与元数据构造不同的输入，验证时钟、反馈延迟和接收端行为，见 [Dolby 家庭影院技术说明第 12 页](https://professional.dolby.com/siteassets/tv/home/dolby-atmos/dolby-atmos-for-home-theater.pdf#page=12)。
 

@@ -280,7 +280,7 @@ build/ooa_streams pack dts-hd movie.mkv track.iec --coded-stream 1
 | [访问单元](../../include/ooa/dts_access_unit.hpp) | 单个 Core、单个 ExSS 0、或大端 16 位 Core 加 0–3 个零字节对齐和 ExSS 0 | 按 32 位边界关联子流。多 ExSS、时长冲突和截断有明确诊断 |
 | [基础 PCM](../../include/ooa/dts_decoder.hpp) | FFmpeg 9.0.2 的 `dca`，每个输入 AU 一帧输出，按真实扬声器重排 | 非零向量覆盖 Core、ES、96/24、HRA、MA 与 Express。XLL 无损测试含 16/24 位与 48/96/192 kHz。IMAX 的独立声道证据待补 |
 | [四路高度](../../src/dts/height.cpp) | OOA 原生解析 XLL 尾部的固定四声道组，按整数域逆折叠交付 7.1.4 | 限下述 48 kHz、24 位配置。动态对象、任意位置元数据与其他折叠参数另行验证 |
-| [DTS-UHD](dts-uhd.md) | 独立 `inspect dts-uhd`，验证一种 Profile 2 声道混合的帧目录和连续帧时钟 | 可选 `dts-ace` 检查流组成并按编码顺序解码多路波形。[XLL 点对象](dts-uhd-objects.md)由独立的对象路径解码 |
+| [DTS-UHD](dts-uhd.md) | 独立 `inspect dts-uhd`，验证一种 Profile 2 声道混合的帧目录和连续帧时钟 | 可选 `dts-ace` 检查流组成并按编码顺序解码多路波形。[XLL 声道床、点对象与声场](dts-uhd-objects.md)由独立的场景路径解码 |
 
 流式调用 `inspect_dts_access_unit(bytes, at_end)` 时，`need_more` 保留全部前缀。连续文件可能需要下一帧的头部来确定当前 Core 是否附带扩展。独立包传入 `at_end=true`，并核对 `consumed_bytes` 等于包长。每条流持有一个 `DtsDecoder`，同一实例串行调用，结果拥有 PCM 和扬声器表。切流、错误或跳转后重置解码器并从可独立解码的位置预卷。
 
@@ -423,6 +423,8 @@ ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-dir
 | [DTS:X MediaPlayer](https://dts.com/insights/dts-announces-new-dtsx-tools-for-content-professionals/) | 对打包前的 DTS 音轨与视频做专业质检 | 确认工具版本支持目标码流及呈现。逐样本核对还需取得同一呈现、同一布局的未处理多声道 PCM。厂商公告未说明 WAV 导出能力 |
 | [DTS:X Encoder Suite](https://dts.com/insights/new-dtsx-tools-for-content-professionals/) | 用已知母带生成 DTS-HD 或 DTS:X 码流，在配套 MediaPlayer 中检查编码结果 | 保存原始声道、对象轨迹、编码设置与码流摘要。无损声道核对延迟、长度和扬声器顺序后再逐样本比较 |
 | [DTS Sound Unbound 的 DTS:X 解码器](https://dts.com/dts-sound-unbound-faq/) | 在使用系统解码器的 Windows 播放器中复核播放兼容性。DTS 提供试用与授权 | 确认播放器实际选中的解码器及版本。MKV 解封装、系统空间处理和设备输出分别记录 |
+
+[DTS-UHD 声道床](dts-uhd-objects.md#声道床与波形顺序)的互通测试应记录工具版本、Profile、节目、帧率和采样率。给每个输入声道写入时刻和极性各异的脉冲，用母带核对原始 XLL 波形的身份。对声道床和 Ambisonics 声场分别选取一个命中[渲染例外矩阵](dts-uhd-objects.md#渲染例外矩阵)的布局和一个未命中的布局。保留两次解码的声道标签、采样延迟、增益处理设置及 PCM，单独比较矩阵切换点和低频声道。当前覆盖来自公开规范和合成码流，厂商工具的对应 Profile 和输出仍待核对。
 
 [DTS-UHD 类型 7](dts-uhd-objects.md#新点的首次登记)的互通验证需要保留编码器版本、具体 profile、原始位置时间线与同一输入的参考输出。用已知方向的三个点开始，在帧中途加入左右环绕两点，随后停用并恢复这两点。核对首次出现时刻、声道增益及恢复时的平滑历史。同步帧复用同一编号时，分别检查延续点和新点。厂商播放器支持 DTS:X 这一项信息本身无法确定特定 profile 的参数读法。
 

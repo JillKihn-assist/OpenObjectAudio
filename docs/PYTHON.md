@@ -1,6 +1,6 @@
 # Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
+`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
 
 ```python
 import sys
@@ -82,7 +82,7 @@ with library.dts_reader(
     epoch=0, start_sample=0, source_byte_offset=0,
     ace_prediction=None, ace_source_order=None, express_presentation=None,
     uhd_source_index="auto", uhd_scale="strict", uhd_presentation=None,
-    uhd_new_points="strict",
+    uhd_new_points="strict", uhd_bed_order="strict",
 ) as reader:
     for frame in reader.decode(ooa.read_chunks("input.dts")):
         with frame:
@@ -105,7 +105,7 @@ with library.dts_reader(
 | `"native_ace_v1"` | `library.can_decode_dts_native_ace()` | ABI 1.23。实验性 [DTS-UHD ACE 声道混音](#dts-uhd-ace-声道混音)，`profile` 为 `"uhd_ace"`。声道绑定完整时交付具名床 |
 | `"native_fixed_heights_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。只交付还原四路高度的 7.1.4 主床，缺少固定高度扩展时返回错误 |
 | `"native_hd_objects_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。在原生 Core 和 XLL 床上分离 DTS-HD 对象，覆盖 `"hd_objects_v1"` 的对象类型，含 D0 三分量和 D4 混合折叠 |
-| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 单频带 XLL。以同步帧开始，类型 6 和 7 的活动点源半径为 1，需显式给出平滑系数。ABI 1.30 起另支持[类型 4 Ambisonics 声场](#dts-uhd-类型-4-ambisonics-声场)。该路径独立于 FFmpeg |
+| `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 单频带 XLL。以同步帧开始，类型 6 和 7 的活动点源半径为 1，需显式给出平滑系数。ABI 1.30 起支持[类型 4 Ambisonics 声场](#dts-uhd-类型-4-ambisonics-声场)，ABI 1.31 起支持[类型 0 声道床](#dts-uhd-类型-0-声道床)。该路径独立于 FFmpeg |
 
 以下示例将 48 kHz 的连续码流渲染为 7.1.4。通用渲染需要 `scene_render`。声道床的输入扬声器顺序见 `frame.copy().elements[0].speakers`。
 
@@ -143,11 +143,12 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `uhd_selectable_indices` | 可直接选择的 AP 的原始编号，按升序排列 |
 | `uhd_presentation_index` | 当前所选 AP 的原始编号。按对象 ID 选择时为 `None` |
 | `uhd_presentation_indices` | 所选 AP 及其直接依赖项的原始编号。按对象选择时列出当前帧含所请求 ID 的 AP，全缺席时为 `()` |
-| `uhd_waveform_count` | 码流中原始 XLL 波形的总数，含未选 AP 的波形。派生的 HOA 分量另计，`len(frame.copy().planes)` 统计实际交付的全部 PCM 平面 |
+| `uhd_waveform_count` | 码流中原始 XLL 波形的总数，含未选 AP 的波形。派生的声道床与 HOA 分量另计，`len(frame.copy().planes)` 统计实际交付的全部 PCM 平面 |
 | `uhd_studios` | ABI 1.29 起，当前参与呈现的[录音棚参考参数](#dts-uhd-录音棚参考参数)，按 AP 原始编号升序排列。无显式参数或使用旧库时为 `()` |
-| `uhd_default_representation` | ABI 1.30 起，`uhd_xll` 默认 AP 在当前 AU 的活动内容。4 为 Ambisonics 声场，6 为点对象，7 为两者混合。无活动元素、选择其他 AP 或按 ID 选择时为 0。旧库和其他 profile 返回 `None` |
+| `uhd_default_representation` | ABI 1.30 起，`uhd_xll` 默认 AP 在当前 AU 的活动内容。4 为 Ambisonics 声场，6 为点对象，7 为混合。0 的含义取决于 `uhd_default_channel_mask`。旧库和其他 profile 返回 `None` |
+| `uhd_default_channel_mask` | ABI 1.31 起，默认 AP 仅有声道床活动时的表 B-5 扬声器掩码。其他 `uhd_xll` 帧为 0。旧库和其他 profile 返回 `None` |
 
-`available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。纯声道床和 ABI 1.11 之前的库在这两个字段上均给出 `None`。
+`available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。非 UHD 的声道呈现和 ABI 1.11 之前的库在这两个字段上均给出 `None`。UHD 类型 0 的声道床保留对象 ID。
 
 DTS-HD 对象呈现从 ABI 1.15 起提供 `hd_declarations` 与 `hd_position_ids`，从 ABI 1.16 起提供 `hd_static_fields` 与 `hd_core_residual`。纯声道床、UHD 或旧版结构中缺失的字段返回 `None`。
 
@@ -305,7 +306,7 @@ if library.can_select_dts_uhd_presentation():
 
 `library.can_select_dts_uhd_presentation()` 与 `library.capability_report()["dts_uhd_presentation_selection"]` 一致。旧版 DTS-UHD 库仍可读取单呈现码流，显式传入序号会抛出 `ooa.CapabilityError`。序号接受 0 至 31 的整数，类型错误（含 `bool`）抛出 `TypeError`，越界或与 `object_ids` 同时指定抛出 `ValueError`。若码流缺少对应的可选 AP，读取时抛出 `ooa.Error`（`unsupported`）。
 
-读取默认 AP 或显式传入 `uhd_presentation=0` 时，`uhd_default_representation` 按 TS 103 491 表 B-8 报告本帧可确定的内容类型。此字段的 0 表示本帧无法判定默认 AP 的内容。检查一段码流时应逐帧读取。
+读取默认 AP 或显式传入 `uhd_presentation=0` 时，`uhd_default_representation` 按 TS 103 491 表 B-8 报告本帧可确定的内容类型。ABI 1.31 起，类型为 0 且 `uhd_default_channel_mask` 非零表示纯声道床。两项均为 0 表示本帧无法确定默认 AP 的内容，例如没有活动元素、选择其他 AP 或按 ID 选择。检查一段码流时应逐帧读取。
 
 #### DTS-UHD 录音棚参考参数
 
@@ -318,13 +319,33 @@ if library.can_select_dts_uhd_presentation():
 | `horizontal_angle_deg` | 参考屏幕的水平视角，30° 至 180°，步长 10° |
 | `aspect_ratio` | TS 103 491 表 7-17 的索引，0 为 Flat，1 为 Scope，2 为 HDTV，3 为 Full |
 
+### DTS-UHD 类型 0 声道床
+
+ABI 1.31 起，`presentation="uhd_objects"` 可以读取声道床。默认的 `uhd_bed_order="strict"` 直接接受单声道，遇到顺序未确定的多声道床时抛出 `ooa.Error`（`unsupported`）。已知编码器采用 TS 103 491 表 7-28 的掩码顺序时，可指定 `uhd_bed_order="mask"`。该约定从最低有效位开始，每对声道左声道在前。以 5.1 为例，声道组掩码 `0x0f` 依次展开为 C、L、R、Ls、Rs、LFE1。表 B-5 为每个扬声器分配一个比特，同一组扬声器对应 `uhd_default_channel_mask=0x3f`。
+
+```python
+if library.can_select_dts_uhd_bed_mask_order():
+    with library.dts_reader(presentation="uhd_objects", uhd_bed_order="mask") as reader:
+        for frame in reader.decode(ooa.read_chunks("bed.dtsuhd")):
+            with frame:
+                scene = frame.copy()
+            for bed in scene.elements:
+                if bed.kind == "direct_speakers":
+                    for speaker, signal_id in zip(bed.speakers, bed.signal_ids):
+                        print(speaker.name, scene.plane(signal_id)[:4])
+```
+
+声道床的元素 ID 为 `1 + 256 * object_id`，第 `i` 路信号 ID 为 `65537 + 256 * object_id + i`，从 0 开始计数。各声道平面已应用对象线性增益，原始 XLL 波形仍可独立读取。应按 `bed.speakers` 与 `bed.signal_ids` 的对应关系取样。`reset()` 和 `clone()` 保留所选顺序。
+
+`library.can_select_dts_uhd_bed_mask_order()` 对应 `capability_report()["dts_uhd_bed_mask_order"]`。旧库显式请求掩码顺序时抛出 `ooa.CapabilityError`。其他读取模式下指定 `"mask"` 或传入未知顺序时抛出 `ValueError`。
+
 ### DTS-UHD 类型 4 Ambisonics 声场
 
 ABI 1.30 起，`presentation="uhd_objects"` 会自动将受支持的类型 4 声场交付为 `kind="hoa"` 的元素。`library.can_decode_dts_uhd_hoa()` 查询 `OOA_CAP_DTS_UHD_OBJECTS` 的 `OOA_DTS_UHD_HOA` 标志，结果与 `library.capability_report()["dts_uhd_hoa"]` 一致。旧库返回 `False`。
 
 每个元素的 `hoa_components` 与 `signal_ids` 一一对应。`HoaComponent.acn` 由球谐函数的阶 `n` 和度 `m` 计算，公式为 `n * (n + 1) + m`。归一化方式为 `"sn3d"`。元素 ID 为 `1 + 256 * object_id`，对应 ACN 分量的信号 ID 为 `65537 + 256 * object_id + acn`。
 
-支持 AmbiX、水平与完整 B 格式、显式适配矩阵及混合阶声场。B 格式的 W 分量按 TS 103 491 表 5-1 的常量乘以 `62725 / 32768`。输出保留完整阶数的所有 ACN 分量，适配矩阵中的空行对应全零平面。含渲染例外矩阵（REM）的声场会返回 `unsupported`。
+支持 AmbiX、水平与完整 B 格式、显式适配矩阵及混合阶声场。B 格式的 W 分量按 TS 103 491 表 5-1 的常量乘以 `62725 / 32768`。输出保留完整阶数的所有 ACN 分量，适配矩阵中的空行对应全零平面。ABI 1.31 起，特定目标布局可使用[渲染例外矩阵](#按布局替换混音)。
 
 原始 XLL 平面保留输入波形。HOA 元素绑定的 PCM 平面已应用适配矩阵和对象线性增益。导出 AmbiX 时，依次读取元素绑定的 ACN 分量即可。渲染到扬声器或双耳时，将整个场景交给[通用渲染器](rendering.md#hoa)，呈现缩放由渲染器处理。
 
@@ -543,6 +564,18 @@ ABI 1.29 起，`Element.reset_gain_history=True` 令该元素在当前帧开始�
 
 用 `library.can_render_output_gains()` 查询扬声器输出，用 `library.can_render_output_gains("scene_binaural")` 查询双耳输出。`frame.info().output_gains` 借用原生帧内存。若要在释放原生帧后继续使用，先取 `frame.copy().output_gains`。重建场景时会保留各档增益。用 ABI 1.27 以前的库重建带非空增益表的场景，会抛出 `ooa.CapabilityError`（`feature="frame_output_gains"`）。
 
+### 按布局替换混音
+
+ABI 1.31 起，`Element.layout_mixes` 保存声道床或 HOA 元素的替代混音，默认值为 `()`。DTS-UHD 读取器自动将支持的类型 0 和 4 渲染例外矩阵（REM）转换为这种形式，要求显式零平滑。`library.can_decode_dts_uhd_rem()` 对应 `capability_report()["dts_uhd_rem"]`。扬声器和双耳渲染能力分别由 `library.can_render_layout_mixes()` 和 `library.can_render_layout_mixes("scene_binaural")` 查询。
+
+每个 `ooa.scene.LayoutMix` 覆盖相对本帧起点的样本区间 `[begin, end)`。在 `speakers` 中按总线顺序给出具名全频扬声器，低频声道保留原有路由。`terms` 的每一项 `MixTerm(signal_id, output, gain)` 将帧内指定信号乘以有符号线性增益并累加到 `speakers[output]`。REM 直接引用原始波形，增益已含对象增益。空的 `terms` 令该元素的全频输出在此区间内静音。
+
+候选混音按时间排列，同一段的候选须连续且起止相同。默认要求全频扬声器集合匹配。`extend=True` 也接受包含这些扬声器的更大布局。`fallback=True` 只在该段没有匹配的主候选时生效。没有匹配项的区间按原有声道床或 HOA 路由渲染。双耳渲染按虚拟扬声器布局匹配。
+
+`frame.copy()` 复制扬声器、混音项及其时间范围。重建非空替代混音时，Python 设置 `OOA_FRAME_LAYOUT_MIXES`，旧库会抛出 `ooa.Error`（`unsupported`）。
+
+### 创建与使用渲染器
+
 `library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None, cloneable=False, adapt_bed=False)` 创建 `ooa.render.Renderer`。扬声器目标包括 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4` 与 `9.1.6`，通用场景另有 `5.1.2-top-front`。`speakers` 给出输出顺序。
 
 - `profile="scene"` 使用通用场景渲染器（`scene_render`）。`screen` 指定 ADM screenRef 与 screenEdgeLock 使用的实际屏幕，可用 `"default"`（BS.2076 默认屏幕）、`ooa.scene.PolarScreen`、`CartesianScreen` 或 `None`（保留原始位置）。`decorrelate=True` 为 ADM diffuse 启用 BS.2127 去相关，增加 255 样本直达声延迟和 511 样本尾音。含 diffuse 的对象需要启用此项。
@@ -647,5 +680,7 @@ ABI 1.28 测试使用三个 AP 和两路波形，核对可选序号、依赖项�
 ABI 1.29 测试分别按两种初始化约定将类型 7 的登记点数从 3 扩至 5、再扩至 7。核对每个时间点的方位、目标增益和波形绑定，以及部分点停用、恢复、左右互换、重置和分块克隆后的状态。另用三个 AP 验证录音棚参考参数在选择、预测帧继承和重置时的归属。
 
 ABI 1.30 测试覆盖一阶和二阶 AmbiX、水平及完整 B 格式、码流自带矩阵与三种混合阶映射。用独立生成的波形和逐段增益核对原始及 ACN 平面。渲染测试对照仅含 ACN 分量的参考场景，检查 Python 副本与原生帧的 5.1.2 输出，双耳可用时另比较耳机输出及尾音。
+
+ABI 1.31 测试覆盖单声道、立体声、5.1、7.1 和声道床与点对象共用波形的场景。分别核对声道床与 HOA 的立体声 REM、预测帧中的系数继承和增益变化，并比较原生帧与 Python 副本的输出。另有手工场景检查时间间隔、静音和候选优先级。
 
 DTS-UHD 点对象测试核对两路独立波形的绑定、增益与帧内位置变化。启用场景渲染时另核对声道床的 7.1.4 和 7.1 输出，以及点对象在 5.1 中的逐样本路由。`smooth.dtsuhd` 将两个对象从前方移到环绕，并颠倒第二帧的元素顺序。测试用阶跃响应的闭式解核对两种平滑系数下的输出，同时比较原生帧和 Python 副本渲染出的 PCM。

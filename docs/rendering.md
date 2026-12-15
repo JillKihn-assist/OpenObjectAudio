@@ -6,6 +6,15 @@
 
 直接声路径支持物理点对象、ADM polar 与 Cartesian 对象（含 width/height/depth 尺寸）的扬声器增益 ramp，以及 DirectSpeakers 的身份路由。输出拥有独立存储，保留目标顺序、媒体区间和 codec-valid 信息。算法延迟与尾部为零；开启去相关以渲染 ADM diffuse 时，延迟为 255、尾部为 511 个样本，见[下文](#adm-diffuse)。场景帧中的 HOA 元素（`HoaScene`）按 BS.2127 的 AllRAD 设计解码到扬声器，见[下文](#hoa)。同时构建 libear 与 liboar 时，同样的场景帧可渲染为双耳输出，见[下文](#双耳输出)。OAMD 的原生位置、size、zone、snap 等工具由[原生房间 renderer](rendering-oamd.md)执行。
 
+## 按布局替换混音
+
+工作线程在声道床适配和 HOA 解码之前选择 `layout_mixes`。扬声器输出按目标布局选择，双耳输出按滤波前的虚拟扬声器布局选择。适用元素为不带 IAMF 增益轨的 DirectSpeakers 和 HOA。读取及重建见[宿主接口](HOST_API.md#按布局替换混音)。
+
+1. 候选按帧内半开区间 `[begin, end)` 分组，单位为样本。组内起止点相同，组间按时间排列、互不重叠，可留空隙。
+2. 比较具名全频扬声器。默认精确匹配，`extend` 允许目标另有其他角色。前后高度的 60° 顶部位置与 30°、45° 高度层分别匹配。顶中对在目标缺少同名角色且矩阵未占用顶侧对时可匹配顶侧对。
+3. OOA 先选普通候选，再选 `fallback`。同一优先级取匹配声道数最多的候选，数量相同时取声明在前者。
+4. 在匹配区间逐样本累加各系数项，替换本元素的全频输出。原始信号可供其他元素继续使用。声道床的 LFE 沿独立路径送至可用的低频输出。未匹配时沿用元素原有渲染，最后统一应用场景输出增益。
+
 ## 物理点对象增益平滑
 
 `SceneFrame::create(data, smoothing)` 接受按 `ElementId` 索引的 `ObjectSmoothing`。每一项是物理点对象的指数平滑系数，范围为 `0 < λ < 1`。省略对应于零。`gain_smoothing(id)` 可查询当前值。复制场景时用 `SceneFrame::create(frame.data(), frame.smoothing(), frame.output_gains(), frame.gain_history_resets())` 保留平滑系数、输出增益和逐元素重置标志。
