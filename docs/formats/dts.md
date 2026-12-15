@@ -29,6 +29,22 @@ build/ooa_streams pack dts-hd input.dts output.iec
 
 `ooa_streams decode dts-express` 解码独立 ExSS 0 中的一个 LBR v8 资产，交付 `backend_profile=native_express` 的交织 float32 PCM。使用[标准表生成器](../../third_party/etsi/README.md#dts-express-解码表)或 SDK 的 `--with-dts-core` 选项。构建和解码均可省略 FFmpeg 与 Core VQ 测量文件。[C 接口](../HOST_API.md#原生-dts-express)选择 `OOA_DTS_NATIVE_EXPRESS_V1`，Python 选择 `native_express_v1`。
 
+### Express 节目选择
+
+`ooa_streams inspect dts` 在带静态字段的 AU 上列出 `presentations`。每个节目的 `asset_mask` 按资产 ID 编号，位 0 对应 `assets[].index=0`。例如掩码 2 选择 ID 1，即使它存放在第一项。节目和资产的语义见 [TS 102 114 第 7.5.2 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=99)。
+
+```sh
+ooa_streams inspect dts programme.dts
+ooa_streams decode dts-express programme.dts music.f32le --presentation 0
+ooa_streams decode dts-express film.mkv commentary.f32le --coded-stream 1 --presentation 1
+```
+
+`--coded-stream` 选择容器轨道，`--presentation` 选择该轨道的 ExSS 0 节目，两个编号都从 0 起算。多节目或多资产时需指定节目。每个所选节目必须只启用一个独立 LBR 资产。解码按逻辑 ID 延续预测和滤波状态，支持资产表换序。选中资产 ID 改变或其帧校验失败时停止导出。容器解封装保留编码顺序和编辑区间外的音频。C ABI、Python 和 `ooa render` 仍接收单节目单资产。
+
+每项资产的 `lbr.header` 标识初始化、仅同步或延续帧。`init` 带有版本、采样率、扬声器掩码、带宽、原始及缩减后码率、立体声与多声道下混标志。`samples` 是按 LBR 初始化参数推算的每声道样本数。若同时有 ExSS 静态时钟，`duration_matches_exss` 将这个时长与 `exss_ticks / exss_clock_hz` 比较。冲突时仍能查看声明，解码器会拒绝该节目。同步与延续帧只报告当帧携带的数据。`ecs_bytes` 是嵌入声道集的载荷字节数，零表示缺省。块长度或校验和异常时以 `chunk_error` 记录原因。结构检查独立于解码表，`multichannel_downmix=true` 仅表明码流声明了多声道下混。
+
+### Express 采样率与带宽
+
 [读取器](../../src/dts/lbr.cpp)从首帧的 ExSS 静态字段和 LBR 初始化取得扬声器、采样率及帧长。后续可只传同步头或沿用原有同步。支持 16、24 位，扬声器组为前置左右、前中置、环绕左右和可选 LFE。完整 5.1 的顺序为 FL、FR、FC、LFE、Ls、Rs。重置后需重新提供初始化帧。
 
 [带宽标志](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=158)决定编码频带。[LBRDurationMod](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=283)描述 2/3 与 1/3 带宽的时长修正。下表按输入采样率依次列出每声道、每个 AU 的输出样本数。各档输出均保持原采样率。
@@ -42,9 +58,13 @@ build/ooa_streams pack dts-hd input.dts output.iec
 | 2/3 | 12 / 24 / 48 | 1,536 / 3,072 / 6,144 |
 | 1/3 | 24 / 48 | 3,072 / 6,144 |
 
-[帧长](../../src/dts/lbr_clock.hpp)需与 ExSS 参考时钟精确对应。1/8 带宽为四子带模式，支持音调、LFE 和前两带的高优先级残差层，峰值子带为 0 至 3。含 Grid1 或后续时域层的四子带流返回不支持。
+[帧长](../../src/dts/lbr_clock.hpp)需与 ExSS 参考时钟精确对应。1/8 带宽为四子带模式，峰值子带为 0 至 3。高优先级层给出前两带，TS1 处理第 2、3 带（从零计）。32 kHz 下这两带在 TS1 内分别编码左右声道。44.1 和 48 kHz 下 TS2 可提供独立的右声道，缺失时沿用主声道。
 
-[嵌入立体声](../../src/dts/lbr_downmix.cpp)占用开头两个编码声道。原始声道按 ECS 表逐子带、每 32 个时域样本选择本地、混音左或混音右。目标声道使用自己的增益包络和预测历史。输出只含原始声道床。支持直接码和逐样本变长码的部分替换，以及整带替换。跨替换边界的成组量化、替换区间的联合立体声、缺失的源区间或不完整的目标带暂不支持。多声道下混系数、非中性跨组空间网格及多资产混合待验证。
+四带规则按 [表 9-22 至 9-27](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=172)和第 9.6.3.3.5、9.6.3.3.6 节限定。表 9-22 仍列出超出四带范围的第 4、5 带，表 9-23 保留一个 Grid3 均值，正文则从第 4 带开始映射 Grid2 和 Grid3。OOA 只读取实际编码带，Grid2 限八个零标志，Grid1 包络后允许零填充或中性均值码 `11` 加零填充。额外的空间网格存在不同增益解释，暂不接受。
+
+[嵌入立体声](../../src/dts/lbr_downmix.cpp)占用开头两个编码声道。原始声道按 ECS 表逐子带、每 32 个时域样本选择本地、混音左或混音右。目标声道使用自己的增益包络和预测历史。输出只含原始声道床。支持直接码、逐样本变长码和成组量化。完整本地带连续打包 128 个样本。部分借用时，每段本地 32 个样本独立打包，三级量化使用 7 个八位码字，五级量化使用 11 个七位码字。末组的多余数字只在本段内丢弃。替换区间的联合立体声、缺失的源区间或不完整的目标带暂不支持。
+
+多声道下混标志 `0x40` 对应另一套系数语法。[表 9-38](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=188) 的 LFE 索引和后中置分支存在歧义。贡献波形与扬声器的绑定、符号和缩放顺序仍需独立参考，原生读取器对此返回不支持。
 
 ### Express 的数值规则
 
@@ -410,10 +430,14 @@ python3 -B tests/dts_corpus.py build/ooa_streams /path/to/dcadec-samples --ffmpe
 
 [合成器测试](../../tests/dts_lbr_synthesis_tests.cpp)用直接 MDCT 与 IMDCT 计算跨帧脉冲响应，覆盖 12 种编码与输出变换长度组合。[ECS 信号](../../tests/fixtures/dts_lbr_downmix.py)分别编码借用片段和逐声道独立片段，比较不同包络、预测和预卷下的 PCM。替换顺序依据 [V1.3.1 第 9.4.8.4、9.4.10 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.03.01_60/ts_102114v010301p.pdf#page=158)和 V1.6.1 第 9.6.3.6 节，先替换反量化样本再应用目标包络。ECS、2/3、1/3 和 1/8 带宽的验证限于自写向量和公式，仍需独立发行码流对照。
 
+[四带脉冲](../../tests/dts_lbr_short_grid.py)用直接变换公式核对单声道、独立左右、共享和截短的次声道。相同频率的八带投影可另与 FFmpeg 9.1 对照。四带分支和成组替换仍需其他编码器验证。[多节目测试](../../tests/dts_express_presentations.py)将立体声与 5.1 在相邻 AU 中交换存放顺序，按节目逐样本对照独立解码和预卷输出。另以八个节目验证掩码高位及同一参考时钟下的多种采样率。
+
 [容器测试](../../tests/dts_express_container.py)核对静态字段继承、同包多 AU、Matroska 跨帧裁剪、MP4 多轨编辑与重复跳转。48 kHz 双耳路径逐样本比较顺序导出与跨编辑点的切片。
 
 ```sh
 python3 -B tests/dts_express.py build-core/ooa_streams --native --ffmpeg ffmpeg
+python3 -B tests/dts_lbr_short_grid.py build-core/ooa_streams --ffmpeg ffmpeg
+python3 -B tests/dts_express_presentations.py build-core/ooa_streams
 ```
 
 [量化档位对照](../../tests/dts_express_quantizers.py)使用 NumPy，覆盖八个采样率、全部 256 个量化配置和两种编码顺序。每组先测定当前解码器的单带脉冲响应，再由混合信号拟合各带增量，用于判断量化档位及目标子带。两种解码器的滤波器和增益差异由前述波形对照单独衡量。

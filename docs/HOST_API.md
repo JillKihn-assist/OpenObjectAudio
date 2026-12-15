@@ -72,7 +72,7 @@ ABI 1.22 支持在 `OOA_SCENE_PROFILE` 扬声器渲染器上选择[跨布局路�
 
 ### 原生 DTS Express
 
-ABI 1.21 增加独立 [LBR 解码](formats/dts.md#原生-dts-express)。选择 `OOA_DTS_NATIVE_EXPRESS_V1` 时保持配置标志和对象数为零。首个 AU 需带 ExSS 静态字段及 LBR 解码器初始化。随后可沿用上一帧的配置。每个 AU 通常输出 1,024、2,048 或 4,096 个样本。2/3、1/3 带宽的帧长增加 50%，最大为 6,144 个样本。宿主按 `frame_info` 的 `sample_rate` 与 `sample_count` 分配输出，按原始声道床的扬声器身份取样。呈现交付 `OOA_BASE_AUDIO`，原有 `OOA_DTS_AUTO` 保留 DCA 语义。
+ABI 1.21 增加独立 [LBR 解码](formats/dts.md#原生-dts-express)。选择 `OOA_DTS_NATIVE_EXPRESS_V1` 时保持配置标志和对象数为零。宿主读取器接收单节目单资产，独立节目选择见[码流工具](formats/dts.md#express-节目选择)。首个 AU 需带 ExSS 静态字段及 LBR 解码器初始化。随后可沿用上一帧的配置。每个 AU 通常输出 1,024、2,048 或 4,096 个样本。2/3、1/3 带宽的帧长增加 50%，最大为 6,144 个样本。宿主按 `frame_info` 的 `sample_rate` 与 `sample_count` 分配输出，按原始声道床的扬声器身份取样。呈现交付 `OOA_BASE_AUDIO`，原有 `OOA_DTS_AUTO` 保留 DCA 语义。
 
 支持 `dts_preroll`、`dts_clone` 和 `dts_reset`。跳转时从初始化帧顺序预卷，或从已建立历史的快照继续。读取器报错后需重置并重新初始化。工作线程使用该路径，音频回调只消费准备好的 PCM。
 
