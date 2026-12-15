@@ -400,6 +400,52 @@ void delay_and_tail() {
     }
 }
 
+void output_gain_history() {
+    struct Block { std::uint32_t end; float gain; SpeakerRole role; };
+    constexpr std::array blocks{Block{517, .25f, SpeakerRole::front_right},
+                                Block{780, 2.f, SpeakerRole::front_right},
+                                Block{937, .5f, SpeakerRole::surround_left}};
+    const auto signal = noise(blocks.back().end, 73);
+    auto live = SceneBinauralRenderer::create({.epoch = epoch, .retain_bed_history = true}).renderer;
+    CHECK(live);
+    auto control = binaural();
+    std::unique_ptr<SceneBinauralRenderer> resumed;
+    // A checkpoint with a partly filled 256-sample block retains the gain
+    // of the old samples. Only the new samples use the next two-ear gain.
+    std::uint32_t start = 0;
+    for (const auto& [end, gain, role] : blocks) {
+        const std::vector<OutputGain> levels{{1, .125}, {2, gain}, {15, .75}};
+        // Cover both the direct virtual feed and a bed channel that needs
+        // conversion to a positioned object. The first frame also has trim.
+        auto source = bed(signal, role)(start, end - start);
+        if (!start) source.info.codec_valid.begin = 17;
+        const auto input = SceneFrame::create(source, {}, levels);
+        CHECK(input);
+        const auto got = live->process(*input.frame);
+        CHECK(got.audio);
+        if (!start) {
+            resumed = live->clone(epoch + 1);
+            CHECK(resumed);
+        } else {
+            source.info.epoch = epoch + 1;
+            const auto replay = SceneFrame::create(source, {}, levels);
+            CHECK(replay);
+            const auto copy = resumed->process(*replay.frame);
+            CHECK(copy.audio && copy.audio->planes == got.audio->planes);
+            source.info.epoch = epoch;
+        }
+        for (auto& x : source.planes[0].samples) x *= gain;
+        const auto expected = control->process(*frame(source));
+        CHECK(expected.audio && got.audio->planes == expected.audio->planes);
+        start = end;
+    }
+    const auto tail = live->flush(), copy = resumed->flush(), expected = control->flush();
+    CHECK(tail.audio && copy.audio && expected.audio && copy.audio->info.epoch == epoch + 1);
+    CHECK(tail.audio->info.start_sample == start && tail.audio->info.sample_count == live->tail_samples());
+    CHECK(tail.audio->planes == expected.audio->planes && copy.audio->planes == expected.audio->planes);
+    CHECK(peak(expected.audio->planes[0]) > 0 && peak(expected.audio->planes[1]) > 0);
+}
+
 // The division into frames changes no sample.
 void frame_division() {
     const auto signal = noise(5000, 5);
@@ -1032,6 +1078,7 @@ int main() {
         bed_channels_without_loudspeakers();
         directions();
         delay_and_tail();
+        output_gain_history();
         frame_division();
         lifecycle();
         filter_switching();

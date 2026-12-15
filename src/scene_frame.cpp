@@ -319,9 +319,21 @@ SceneFrameResult SceneFrame::create(const SceneFrameData& input) {
 }
 
 SceneFrameResult SceneFrame::create(const SceneFrameData& input, ObjectSmoothing smoothing) {
+    return create(input, std::move(smoothing), {});
+}
+
+SceneFrameResult SceneFrame::create(const SceneFrameData& input, ObjectSmoothing smoothing,
+                                    std::vector<OutputGain> output_gains) {
+    std::uint32_t previous{};
+    for (const auto& level : output_gains) {
+        if (level.full_band_channels <= previous || !std::isfinite(level.gain) || level.gain < 0)
+            return {FrameError::invalid_output_gains, {}};
+        previous = level.full_band_channels;
+    }
     const auto error = validate_frame(input, smoothing);
     if (error != FrameError::none) return {error, {}};
-    return {FrameError::none, std::shared_ptr<const SceneFrame>(new const SceneFrame(input, std::move(smoothing)))};
+    return {FrameError::none, std::shared_ptr<const SceneFrame>(
+        new const SceneFrame(input, std::move(smoothing), std::move(output_gains)))};
 }
 
 const SignalPlane* SceneFrame::plane(SignalId id) const noexcept {

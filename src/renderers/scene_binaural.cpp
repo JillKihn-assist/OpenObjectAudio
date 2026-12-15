@@ -565,7 +565,9 @@ RenderResult SceneBinauralRenderer::process(const SceneFrame& frame) {
     if (auto error = prepare_filters(); error != RenderError::none) return {error, {}};
     auto& current = *backend_->find(filters());
     const auto* previous = backend_->previous_scene ? backend_->previous_scene : current.scene.get();
-    auto result = current.scene->process_continuing(adapted.frame ? *adapted.frame : frame, *previous);
+    // Select for the two ears, irrespective of the virtual speaker layout.
+    auto result = current.scene->process_continuing(adapted.frame ? *adapted.frame : frame, *previous,
+                                                    frame.output_gain(2));
     if (!result.audio) return result;
     backend_->previous_scene = current.scene.get();
     broken_ = true; // Once the selected path advances, a later failure requires reset.

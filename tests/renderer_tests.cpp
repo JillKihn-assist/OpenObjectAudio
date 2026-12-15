@@ -1437,6 +1437,47 @@ void identities() {
     }
 }
 
+void output_gain_targets() {
+    using enum SpeakerRole;
+    const std::vector<OutputGain> gains{{2, .25}, {5, .5}, {8, .75}, {9, 1.5}};
+    SceneFrameData data{{7, 48000, 0, 2, {}}, {{voice, {1, -.5f}}, {drum, {-.25f, .125f}}},
+                        {{kit, DirectSpeakers{make_layout(LayoutPreset::stereo), {voice, drum}}}}, {}};
+    const auto input = SceneFrame::create(data, {}, gains);
+    check(bool(input), "bed with output gains");
+    // Reuse the same two signals. Seven full-band outputs fall between
+    // thresholds, and the eleven in 7.1.4 exceed the last threshold.
+    const auto verify = [&](const SpeakerLayout& target, float level) {
+        const auto out = renderer(target)->process(*input.frame);
+        check(out.audio && out.audio->planes.size() == target.size(), "output gain target");
+        for (std::size_t ch = 0; ch < target.size(); ++ch)
+            for (std::size_t n = 0; n < 2; ++n)
+                check(out.audio->planes[ch][n] == (ch < 2 ? data.planes[ch].samples[n] * level : 0),
+                      "output gain selected by installed full-band channels");
+    };
+    verify(make_layout(LayoutPreset::stereo), .25f);
+    verify(make_layout(LayoutPreset::surround_5_1), .5f);
+    verify(make_layout(LayoutPreset::itu_2_5_0), .75f);
+    verify(make_layout(LayoutPreset::surround_7_1_2_top_side), 1.5f);
+    verify(seven_one_four_target(), 1.5f);
+
+    const auto too_loud = SceneFrame::create(data, {}, {{2, 2.0 * std::numeric_limits<float>::max()}});
+    auto retry = renderer(make_layout(LayoutPreset::stereo));
+    check(too_loud && retry->process(*too_loud.frame).error == RenderError::numeric_overflow,
+          "reject an unrepresentable scaled sample");
+    check(retry->process(*input.frame).audio.has_value(), "failed scaling leaves the sample clock intact");
+
+    // Both LFE feeds receive the selected gain and leave the threshold at two.
+    auto target = make_layout(LayoutPreset::stereo);
+    target.push_back({lfe, {}, 0});
+    target.push_back({lfe2, {}, 0});
+    data.elements[0].content = DirectSpeakers{target, {voice, drum, drum, voice}};
+    const auto bass = SceneFrame::create(data, {}, gains);
+    check(bool(bass), "dual LFE bed with output gains");
+    const auto out = renderer(target)->process(*bass.frame);
+    check(out.audio && out.audio->planes[2][0] == -.0625f && out.audio->planes[3][0] == .25f,
+          "output gain on both LFE feeds");
+}
+
 void bed_surround_reference() {
     using Role = SpeakerRole;
     const auto surround = make_layout(LayoutPreset::surround_5_1)[4];
@@ -1586,6 +1627,34 @@ void smoothing_lifecycle() {
                              whole.audio->planes[c].begin() + offset), "smoothed ramp partition");
         offset += count;
     }
+}
+
+void output_gain_history() {
+    const auto layout = make_layout(LayoutPreset::surround_5_1);
+    auto actual = decorrelating(layout), control = decorrelating(layout);
+    const ObjectState left{*to_cartesian({30, 0, 1})}, right{*to_cartesian({-30, 0, 1})};
+    AdmPolarState centre{0, 0};
+    centre.diffuse = .5;
+    // The object turns during a muted frame. Scale the control PCM by
+    // powers of two for an exact comparison through the delay and FIR.
+    std::int64_t start = 0;
+    for (const auto& [count, gain] : {std::pair{37u, .25f}, {11u, 0.f}, {282u, 2.f}, {23u, .5f}}) {
+        const auto position = start ? right : left;
+        auto source = point(start, count, PhysicalRamp{start, start, position, position});
+        source.elements.push_back({kit, MonoObject{voice, AdmPolarRamp{0, 0, centre, centre}, {}}});
+        const auto input = SceneFrame::create(source, {{singer, .9375}}, {{2, .125}, {5, gain}, {9, .75}});
+        for (auto& x : source.planes.front().samples) x *= gain;
+        const auto reference = SceneFrame::create(source, {{singer, .9375}});
+        check(input && reference, "output gain and smoothing frames");
+        const auto got = actual->process(*input.frame), expected = control->process(*reference.frame);
+        check(got.audio && expected.audio && got.audio->planes == expected.audio->planes,
+              "frame gain preserves object history and precedes decorrelation");
+        start += count;
+    }
+    const auto tail = actual->flush(), expected = control->flush();
+    check(tail.audio && expected.audio && tail.audio->planes == expected.audio->planes &&
+              tail.audio->info.start_sample == start && tail.audio->planes[1][0] != 0,
+          "pending direct and diffuse samples keep their input gains");
 }
 
 void clone_lifecycle() {
@@ -2081,6 +2150,7 @@ int main() {
         hoa_vertical_projection();
         hoa_directions_and_polarity();
         identities();
+        output_gain_targets();
         bed_surround_reference();
         bed_adaptation();
         adm_direct_ear_reference();
@@ -2104,6 +2174,7 @@ int main() {
         python_ear_reference();
         motion_and_updates();
         smoothing_lifecycle();
+        output_gain_history();
         clone_lifecycle();
         split_equivalence();
         speaker_geometry();

@@ -319,7 +319,7 @@ enum class FrameError {
     none, invalid_sample_rate, invalid_interval, invalid_codec_range,
     invalid_signal_id, duplicate_signal_id, invalid_pcm_length, nonfinite_pcm,
     invalid_element_id, duplicate_element_id, unknown_signal, invalid_bed,
-    invalid_motion, conflicting_update, invalid_blob, invalid_adm_direct_speaker, invalid_hoa
+    invalid_motion, conflicting_update, invalid_blob, invalid_adm_direct_speaker, invalid_hoa, invalid_output_gains
 };
 
 class SceneFrame;
@@ -333,6 +333,13 @@ struct SceneFrameResult {
 // of a physical object, once per PCM sample. Omitted objects use zero.
 using ObjectSmoothing = std::map<ElementId, double>;
 
+// One gain per output size, ordered by strictly increasing upper bounds.
+// This scales the mixture once, independently of individual object history.
+struct OutputGain {
+    std::uint32_t full_band_channels;
+    double gain;
+};
+
 class SceneFrame final {
 public:
     // Worker operation. Copies PCM and metadata into independent storage.
@@ -340,20 +347,30 @@ public:
     [[nodiscard]] static OOA_CPP_PUBLIC SceneFrameResult create(const SceneFrameData& input);
     [[nodiscard]] static OOA_CPP_PUBLIC SceneFrameResult create(const SceneFrameData& input,
                                                                 ObjectSmoothing smoothing);
+    [[nodiscard]] static OOA_CPP_PUBLIC SceneFrameResult create(const SceneFrameData& input,
+                                                                ObjectSmoothing smoothing,
+                                                                std::vector<OutputGain> output_gains);
     [[nodiscard]] const SceneFrameData& data() const noexcept { return data_; }
     [[nodiscard]] const ObjectSmoothing& smoothing() const noexcept { return smoothing_; }
+    [[nodiscard]] const std::vector<OutputGain>& output_gains() const noexcept { return output_gains_; }
+    [[nodiscard]] double output_gain(std::size_t full_band_channels) const noexcept {
+        for (const auto& level : output_gains_)
+            if (full_band_channels <= level.full_band_channels) return level.gain;
+        return output_gains_.empty() ? 1.0 : output_gains_.back().gain;
+    }
     [[nodiscard]] double gain_smoothing(ElementId id) const noexcept {
         const auto it = smoothing_.find(id);
         return it == smoothing_.end() ? 0.0 : it->second;
     }
     [[nodiscard]] OOA_CPP_PUBLIC const SignalPlane* plane(SignalId id) const noexcept;
 private:
-    SceneFrame(const SceneFrameData& input, ObjectSmoothing smoothing)
-        : data_(input), smoothing_(std::move(smoothing)) {}
+    SceneFrame(const SceneFrameData& input, ObjectSmoothing smoothing, std::vector<OutputGain> output_gains)
+        : data_(input), smoothing_(std::move(smoothing)), output_gains_(std::move(output_gains)) {}
     SceneFrame(const SceneFrame&) = delete;
     SceneFrame& operator=(const SceneFrame&) = delete;
     SceneFrameData data_;
     ObjectSmoothing smoothing_;
+    std::vector<OutputGain> output_gains_;
 };
 
 // Borrowed from a validated frame, with sample in the frame's half-open interval.

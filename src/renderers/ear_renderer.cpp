@@ -210,10 +210,19 @@ void mix(const std::vector<float>& signal, std::vector<float>& out, float gain =
     for (std::size_t i = 0; i < signal.size(); ++i) out[i] += signal[i] * gain;
 }
 
-bool finite_pcm(const Planes& planes) {
-    return std::all_of(planes.begin(), planes.end(), [](const auto& plane) {
-        return std::all_of(plane.begin(), plane.end(), [](float x) { return std::isfinite(x); });
-    });
+bool apply_output_gain(Planes& planes, double gain) {
+    for (auto& plane : planes) {
+        if (gain == 1.0) {
+            if (!std::ranges::all_of(plane, [](float v) { return std::isfinite(v); })) return false;
+            continue;
+        }
+        for (auto& sample : plane) {
+            const double value = sample * gain;
+            if (!(std::abs(value) <= std::numeric_limits<float>::max())) return false;
+            sample = static_cast<float>(value);
+        }
+    }
+    return true;
 }
 
 void gains_at(const Gains& first, const Gains& last, std::uint64_t phase,
@@ -1185,10 +1194,17 @@ bool EarRenderer::supports_hoa() const noexcept { return hoa_ != nullptr; }
 bool EarRenderer::supports_adm_direct_speakers() const noexcept { return adm_direct_ != nullptr; }
 
 RenderResult EarRenderer::process(const SceneFrame& frame) {
-    return process_continuing(frame, *this);
+    double gain = 1;
+    if (!frame.output_gains().empty()) {
+        const auto channels = std::ranges::count_if(target_, [](const Speaker& s) {
+            return s.role != SpeakerRole::lfe && s.role != SpeakerRole::lfe2;
+        });
+        gain = frame.output_gain(static_cast<std::size_t>(channels));
+    }
+    return process_continuing(frame, *this, gain);
 }
 
-RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarRenderer& previous) {
+RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarRenderer& previous, double output_gain) {
     const auto& data = frame.data();
     const auto& info = data.info;
     if (drained_) return {RenderError::drained, {}};
@@ -1228,7 +1244,11 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
             return {RenderError::backend_failure, {}, element.id};
         }
     }
-    if (!finite_pcm(out.planes)) return {RenderError::numeric_overflow, {}};
+    // Commit the current presentation level before delay and FIR history.
+    // A later gain change must leave samples already in the filters intact.
+    if (!apply_output_gain(out.planes, output_gain) ||
+        (diffuse && output_gain != 1.0 && !apply_output_gain(*diffuse, output_gain)))
+        return {RenderError::numeric_overflow, {}};
     if (decorrelator_) {
         auto history = decorrelator_->apply(out.planes, *diffuse);
         if (!history) return {RenderError::numeric_overflow, {}};

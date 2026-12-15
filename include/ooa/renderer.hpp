@@ -94,7 +94,7 @@ public:
 private:
     friend class SceneBinauralRenderer;
     // Filter changes preserve panning on the same virtual speaker layout.
-    RenderResult process_continuing(const SceneFrame& frame, const EarRenderer& previous);
+    RenderResult process_continuing(const SceneFrame& frame, const EarRenderer& previous, double output_gain);
     struct ObjectPanner;
     struct AdmDirectPanner;
     struct Decorrelator;
