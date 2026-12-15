@@ -434,7 +434,7 @@ class BuildCommandTests(unittest.TestCase):
     def report(self, config="full"):
         return json.loads((self.trees / f"{config}-release" / "ooa-sdk-build.json").read_text())
 
-    def test_ace_is_an_opt_in_stream_tool(self):
+    def test_ace_adds_an_independent_native_decoder_to_each_sdk(self):
         pdf = self.materials / "renamed.pdf"
         pdf.write_bytes(b"test standard")
         pin = self.repo / "third_party/etsi/dts-ace-pinned.json"
@@ -461,12 +461,16 @@ directory.mkdir()
                                   [["{python}", "step.py", "{prefix}", "{alpha}", str(self.base / "runs")]],
                                   cmake="OOA_KISSFFT_PREFIX")
         components = [fft, *build_sdk.components()]
+        installed = ["cmake", "-S", str(self.repo / "tests/installed")]
         with mock.patch.object(build_sdk, "components", lambda: components):
             for config, features in build_sdk.CONFIG_FEATURES.items():
                 with self.subTest(config=config):
+                    self.commands.clear()
                     self.assertEqual(self.build(config, ace=True), 0)
                     report = self.report(config)
                     self.assertEqual(report["features"], list(features))
+                    consumer = next(c for c in self.commands if c[:3] == installed)
+                    self.assertIn("-DOOA_EXPECT_DTS_ACE=ON", consumer)
                     built = {c["component"]: Path(c["prefix"]) for c in report["components"]}
                     if config == "core":
                         self.assertEqual(set(built), {"kissfft", "etsi-dts-ace-tables"})
@@ -475,7 +479,10 @@ directory.mkdir()
                     self.assertEqual(flags["OOA_BUILD_JOC_SIGNAL"] == "ON", "joc" in features)
                     tables = Path(flags["OOA_DTS_ACE_TABLES_DIR"])
                     self.assertEqual((tables / "ooa_dts_ace.hpp").read_bytes(), pdf.read_bytes())
+        self.commands.clear()
         self.assertEqual(self.build(), 0)
+        consumer = next(c for c in self.commands if c[:3] == installed)
+        self.assertIn("-DOOA_EXPECT_DTS_ACE=OFF", consumer)
         self.assertNotIn("etsi-dts-ace", self.report()["materials"])
         self.assertIn("-DOOA_DTS_ACE_TABLES_DIR=", self.report()["cmake_configure"])
         pdf.write_bytes(b"changed")
@@ -1068,6 +1075,33 @@ class PackageTests(unittest.TestCase):
             name = package.name.removesuffix(".tar.gz")
             metadata = json.loads(archive.extractfile(f"{name}/{sdk_package.METADATA}").read())
         self.assertEqual(metadata["features"], ["truehd_decode"])
+
+    def test_ace_sdk_matches_installed_receipts_and_materials(self):
+        materials = {"etsi-dts-ace": "a" * 64, "kissfft": "b" * 64}
+        metadata = {"abi": {"major": 1, "minor": 22}, "materials": materials,
+                    "dependencies": {}, "licenses": []}
+        # 1.22 used these two materials only for the optional stream tools.
+        self.assertIsNone(sdk_package.ace_enabled(metadata))
+        metadata["abi"]["minor"] = 23
+        self.assertFalse(sdk_package.ace_enabled({**metadata, "materials": {}}))
+        with self.assertRaises(build_sdk.BuildError):
+            sdk_package.ace_enabled(metadata)
+        table = {"pdf_sha256": materials["etsi-dts-ace"]}
+        fft = {"archive_sha256": materials["kissfft"]}
+        for key in ("kissfft", "qmf-kissfft"):
+            with self.subTest(key=key):
+                metadata["dependencies"] = {"dts-ace": table, key: fft}
+                metadata["licenses"] = [f"share/OpenObjectAudio/licenses/{key}/{name}"
+                                        for name in ("BSD-3-Clause", "COPYING")]
+                self.assertTrue(sdk_package.ace_enabled(metadata))
+                with self.assertRaises(build_sdk.BuildError):
+                    sdk_package.ace_enabled({**metadata, "licenses": metadata["licenses"][:1]})
+        for name in materials:
+            with self.assertRaises(build_sdk.BuildError):
+                sdk_package.ace_enabled({**metadata, "materials": {**materials, name: "c" * 64}})
+        metadata["dependencies"]["kissfft"] = fft
+        with self.assertRaises(build_sdk.BuildError):
+            sdk_package.ace_enabled(metadata)
 
     def test_zip_package_is_reproducible_and_unpacks_to_its_checksums(self):
         (self.sdk / "lib/libooa.so.0").unlink(missing_ok=True)

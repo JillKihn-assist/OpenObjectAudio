@@ -776,6 +776,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         features = f"-DOOA_EXPECTED_FEATURES={';'.join(CONFIG_FEATURES[args.config])}"
         consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}", features,
                 f"-DOOA_DTS_TEST_FIXTURE={dts_fixture or ''}",
+                f"-DOOA_EXPECT_DTS_ACE={'ON' if args.with_dts_ace else 'OFF'}",
                 f"-DOOA_EXPECT_DTS_NATIVE={'ON' if args.with_dts_core else 'OFF'}",
                 f"-DOOA_EXPECT_DTS_LBR={'ON' if args.with_dts_core else 'OFF'}",
                 f"-DOOA_EXPECT_DTS_HRA={'ON' if args.with_dts_vq else 'OFF'}",
@@ -918,7 +919,8 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--with-dts-vq", action="store_true",
                              help="include native DTS Core and the local ADPCM/HF/LFE response file from measure_dts_vq.py")
         command.add_argument("--with-dts-ace", action="store_true",
-                             help="enable experimental ACE in ooa_streams using KISS FFT and a local ETSI TS 103 491 V1.2.1 PDF")
+                             help="enable experimental ACE in libooa and ooa_streams using KISS FFT "
+                                  "and a local ETSI TS 103 491 V1.2.1 PDF")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],
                      help="directory of local materials (repeatable), optional only for core with no --with-dts-* options")

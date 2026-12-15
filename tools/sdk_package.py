@@ -63,6 +63,29 @@ def header_abi(header: Path) -> dict:
     return {part: int(match.group(1)) for part, match in found.items()}
 
 
+def ace_enabled(metadata: dict) -> bool | None:
+    """Before ABI 1.23 the ACE materials were consumed only by the stream tool."""
+    abi = metadata["abi"]
+    if (abi["major"], abi["minor"]) < (1, 23):
+        return None
+    dependencies, materials = metadata["dependencies"], metadata["materials"]
+    if "etsi-dts-ace" not in materials and "dts-ace" not in dependencies:
+        return False
+    pdf = materials.get("etsi-dts-ace")
+    if not pdf or dependencies.get("dts-ace", {}).get("pdf_sha256") != pdf:
+        raise BuildError("DTS ACE table receipt differs from the SDK materials")
+    fft = set(dependencies).intersection({"kissfft", "qmf-kissfft"})
+    if len(fft) != 1:
+        raise BuildError("expected one KISS FFT receipt for DTS ACE")
+    key = fft.pop()
+    if "kissfft" not in materials or dependencies[key].get("archive_sha256") != materials["kissfft"]:
+        raise BuildError("KISS FFT receipt differs from the SDK materials")
+    for name in ("COPYING", "BSD-3-Clause"):
+        if f"share/OpenObjectAudio/licenses/{key}/{name}" not in metadata["licenses"]:
+            raise BuildError(f"missing KISS FFT license file {name}")
+    return True
+
+
 def forbidden_roots(labelled: dict[str, list[str]]) -> list[tuple[str, bytes]]:
     """Byte strings that would place a file on the build machine: each absolute path as
     written natively, with forward slashes, and escaped as in JSON."""
@@ -118,6 +141,8 @@ def read_report(args) -> tuple[dict, Path]:
 
 def readme(metadata: dict, archive: str) -> str:
     features = ", ".join(f"`{name}`" for name in metadata["features"]) or "无（不含可选模块）"
+    if ace_enabled(metadata):
+        features += ", `dts_native_ace`（通过 `OOA_DTS_NATIVE_ACE` 查询）"
     source = metadata["source"]
     commit = source["commit"] or "未知"
     return f"""# OpenObjectAudio {metadata["version"]} SDK（{metadata["configuration"]}，{metadata["platform_tag"]}）
@@ -525,6 +550,7 @@ def verify(args) -> int:
     manifest = json.loads((root / "share/OpenObjectAudio/licenses/manifest.json").read_text())
     if manifest != metadata["dependencies"]:
         raise BuildError(f"dependency manifest differs from {METADATA}")
+    ace = ace_enabled(metadata)
     library_sha = manifest["OpenObjectAudio"]["sha256"]
     if header_abi(root / "include/ooa/ooa.h") != metadata["abi"]:
         raise BuildError(f"include/ooa/ooa.h does not declare ABI {metadata['abi']}")
@@ -583,6 +609,8 @@ def verify(args) -> int:
         problems.append(f"Python reports ABI {python_report['abi_major']}.{python_report['abi_minor']}, version "
                         f"{python_report['library_version']} and {python_report['features']}")
     result["python"] = python_report
+    if ace is not None and python_report.get("dts_native_ace") != ace:
+        problems.append(f"Python reports dts_native_ace={python_report.get('dts_native_ace')}, package {ace}")
 
     cli = root / "bin" / ("ooa.exe" if os.name == "nt" else "ooa")
     components = build_sdk.CONFIG_COMPONENTS[metadata["configuration"]]
@@ -591,6 +619,8 @@ def verify(args) -> int:
     if cli.is_file():
         cli_report = run_json([str(cli), "capabilities", "--library-path"], env, "ooa capabilities", work)
         check_library(cli_report, "ooa capabilities", root, present["files"], library_sha)
+        if ace is not None and cli_report.get("dts_native_ace") != ace:
+            problems.append(f"ooa capabilities reports dts_native_ace={cli_report.get('dts_native_ace')}, package {ace}")
         if cli_report["features"] != c_report["features"] or [cli_report["abi_major"], cli_report["abi_minor"]] != abi \
                 or cli_report["library_version"] != metadata["version"]:
             problems.append(f"ooa capabilities reports {cli_report['features']}")

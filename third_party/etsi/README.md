@@ -58,7 +58,9 @@ python3 -B tools/extract_dts_ace.py /path/to/ts_103491v010201p.pdf /tmp/ooa-ace-
 
 生成的 `ooa_dts_ace.hpp` 只供本地构建使用。`ooa-dts-ace.json` 记录版本、来源、表号、权利声明和摘要。表 10-5 的 44.1 kHz 配置中，频带索引 6、9、10（从 0 起）的 `log_band_size` 与相应频带宽度的二进制对数有出入，提取器保留表中原值。
 
-使用 [SDK 配方](../../docs/SDK_BUILD.md#dts-uhd-ace-码流工具)时选择 `--config core --with-dts-ace`。直接配置 CMake 时为码流工具指定 `OOA_DTS_ACE_TABLES_DIR=/tmp/ooa-ace-tables` 和双精度 KISS FFT 的 `OOA_KISSFFT_PREFIX`。仅供 ACE 使用时可设 `OOA_BUILD_JOC_SIGNAL=OFF`。来源声明及适用条件随标准数据保留。
+使用 [SDK 配方](../../docs/SDK_BUILD.md#dts-uhd-ace)时选择 `--config core --with-dts-ace`。直接配置 CMake 时保持 `OOA_BUILD_STREAMS=ON`，指定 `OOA_DTS_ACE_TABLES_DIR=/tmp/ooa-ace-tables` 和[双精度 KISS FFT](../kissfft/pinned.json) 的 `OOA_KISSFFT_PREFIX`。仅供 ACE 使用时可设 `OOA_BUILD_JOC_SIGNAL=OFF`。
+
+ABI 1.23 起，`libooa` 与码流工具使用相同的 ACE 表。SDK 在 `share/OpenObjectAudio/licenses/manifest.json` 的 `dts-ace` 项保留来源和权利声明。单独安装 `stream-tools` 时，来源记录为 `share/OOAStreams/dts-ace/ooa-dts-ace.json`。KISS FFT 的 BSD-3-Clause 许可适用于 FFT 实现，标准数据的使用条件见原始文档。
 
 ## TS 103 190-2 的 ISF 系数
 

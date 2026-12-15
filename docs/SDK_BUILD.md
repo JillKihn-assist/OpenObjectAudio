@@ -47,9 +47,11 @@ ABI 1.19 的 `OOA_DTS_NATIVE_XCH` 对应 Core 表构建。`OOA_DTS_NATIVE_X96` �
 
 VQ 构建通过 ABI 1.18 的 `OOA_DTS_NATIVE_VQ` 查询识别。仅使用 PDF 的构建仍可复制原生读取器，遇到依赖码本或 64 倍低频残差的帧时返回 `OOA_UNSUPPORTED`。生成的头文件由 CMake 核对摘要。再次使用同一表目录时以最后一次成功生成的 `provenance.json` 为准。
 
-### DTS-UHD ACE 码流工具
+### DTS-UHD ACE
 
-所有 SDK 配置都可追加 `--with-dts-ace` 为 `ooa_streams` 启用实验性 [ACE 解码](formats/dts-uhd.md)。`core` 和 `adm-read` 只为码流工具增加双精度 KISS FFT 和 ACE 表，`read` 和 `full` 复用 JOC 已有的 KISS FFT。解码器支持裸流及普通、分片 MP4，独立于 FFmpeg。该选项与 DTS Core、VQ 可独立组合，宿主 C 接口保持原配置的能力。
+四种配置均可追加 `--with-dts-ace`，为 `libooa` 和 `ooa_streams` 启用实验性 [ACE 解码](formats/dts-uhd.md)。`core` 和 `adm-read` 增加双精度 KISS FFT 和 ACE 表，`read` 和 `full` 复用 JOC 已有的 KISS FFT。该选项独立于 FFmpeg、原生 DTS Core 与 VQ。
+
+从 ABI 1.23 起，宿主以 `OOA_CAP_DTS_DECODE` 和 `required_flags = OOA_DTS_NATIVE_ACE` 查询支持状态，未启用时查询成功且 `supported = 0`。支持时可用 `OOA_DTS_NATIVE_ACE_V1` 读取访问单元或连续字节流。无标志的 `dts_decode` 仍指 DCA。`ooa_streams` 另可从普通或分片 MP4 中选择 `dtsx` 音轨。
 
 下例只需 [KISS FFT 固定版本的源码包](../third_party/kissfft/pinned.json)、[ETSI TS 103 491 V1.2.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf) 的本地 PDF 和 Poppler 的 `pdftotext`。
 
@@ -61,7 +63,9 @@ cmake --install /tmp/ooa-sdk/build/core-release --config Release \
   --component stream-tools --prefix /tmp/ooa-sdk/streams
 ```
 
-材料标识 `etsi-dts-ace` 按 PDF 摘要匹配。`etsi-dts-ace-tables` 缓存[第 10 章数值表](../third_party/etsi/README.md#ts-103-491-的-ace-解码表)，Release 与 sanitize 可复用同一份。安装来源记录位于 `share/OOAStreams/dts-ace/ooa-dts-ace.json`。
+材料标识 `etsi-dts-ace` 按 PDF 摘要匹配。`etsi-dts-ace-tables` 缓存[第 10 章数值表](../third_party/etsi/README.md#ts-103-491-的-ace-解码表)，Release 与 sanitize 可复用同一份。
+
+SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记录表号、来源、权利声明和摘要。KISS FFT 的归档摘要与 BSD-3-Clause 许可只安装一份。与 JOC 共用时沿用 `qmf-kissfft`，单独用于 ACE 时为 `kissfft`。`verify-package` 会核对材料、许可文件及 Python 和可用 CLI 报告的 `dts_native_ace`。上例第二条命令单独安装码流工具，其表来源记录位于 `share/OOAStreams/dts-ace/ooa-dts-ace.json`。
 
 ### macOS 完整配置
 
@@ -135,7 +139,11 @@ python3 tools/build_sdk.py build --config full --materials /path/to/materials \
 - `BUILD/<配置>-<变体>`：libooa 构建树、构建树身份记录 `ooa-sdk-tree.json`，以及本次运行的报告 `ooa-sdk-build.json`。
 - `INSTALL/<配置>-<变体>`：安装好的 SDK。安装先写入同级私有目录，迁移到带空格的路径后运行消费测试，全部通过才替换同名旧 SDK；失败时删除未发布的副本与消费端构建树，原有 SDK 保持不变。
 
-每次安装运行[通用 C11、ctypes 与 Python 消费测试](../tests/installed/README.md)，含以冻结头文件编译的旧宿主；随后以所建配置的能力运行 [ABI 1.4 发布时的全部 C 宿主](../tests/abi/1.4/clients/README.md)（通用 C API、播放宿主，以及按能力启用的解码、渲染、ADM 与 IAMF 宿主和示例）；Python 消费测试按配置声明的能力核对所装库的报告：`core` 全部不可用，`read` 只有 `decode`、`joc`、`adm_read`，`adm-read` 只有 `adm_read`，`full` 除 `realtime` 外全部可用，带 CLI 时还与 `ooa capabilities` 的输出逐字段比较。带 CLI 的构建可通过 `ooa_cli_fixture` 生成额外的多节目输入。启用相应模块时，安装流程还运行 [ADM C++](../tests/installed_adm/README.md)、[ADM C11](../tests/installed_adm_c/README.md)、[IAMF/OAR C++](../tests/installed_iamf/README.md)及 [IAMF/OAR C11](../tests/installed_iamf_c/README.md) 消费测试。素材生成使用构建树中的程序，独立 C11 工程链接迁移后的 `OOA::ooa`。`--skip-tests` 只跳过构建树中的 CTest，安装消费测试始终执行。
+每次安装运行[通用 C11、ctypes 与 Python 消费测试](../tests/installed/README.md)，含以冻结头文件编译的旧宿主。随后运行 [ABI 1.4 发布时的全部 C 宿主](../tests/abi/1.4/clients/README.md)，按当前配置启用解码、渲染、ADM 与 IAMF 宿主和示例。
+
+Python 消费测试按[各配置声明的能力](../tools/build_sdk.py)核对安装库。四种配置均提供 TrueHD 解码和 DTS-UHD XLL 对象读取。CLI 可用时还与 `ooa capabilities` 逐字段比较。ACE 的独立开关由 C11 宿主通过带标志的能力查询验证。带 CLI 的构建可通过 `ooa_cli_fixture` 生成额外的多节目输入。
+
+启用相应模块时，安装流程还运行 [ADM C++](../tests/installed_adm/README.md)、[ADM C11](../tests/installed_adm_c/README.md)、[IAMF/OAR C++](../tests/installed_iamf/README.md)及 [IAMF/OAR C11](../tests/installed_iamf_c/README.md) 消费测试。素材生成使用构建树中的程序，独立 C11 工程链接迁移后的 `OOA::ooa`。`--skip-tests` 只跳过构建树中的 CTest，安装消费测试始终执行。
 
 ## 缓存身份
 
